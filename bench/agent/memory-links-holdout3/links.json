@@ -1,0 +1,229 @@
+{
+ "nodes": {
+  "gareth": [
+   "Gareth",
+   "Gareth Pryce",
+   "stepdad",
+   "my stepdad"
+  ],
+  "penarth": [
+   "Penarth"
+  ],
+  "bronwen": [
+   "Bronwen",
+   "carer"
+  ],
+  "noor": [
+   "Noor",
+   "Noor Qureshi",
+   "sister-in-law",
+   "my sister-in-law"
+  ],
+  "crumb": [
+   "Crumb & Co",
+   "Crumb"
+  ],
+  "elsie": [
+   "Elsie",
+   "niece",
+   "my niece"
+  ],
+  "haddad": [
+   "Mr Haddad",
+   "Haddad",
+   "tutor"
+  ],
+  "ollie_g": [
+   "Ollie",
+   "godson",
+   "my godson"
+  ],
+  "ollie_b": [
+   "Ollie Brennan",
+   "Ollie",
+   "Brennan",
+   "colleague",
+   "my colleague"
+  ],
+  "femi": [
+   "Femi",
+   "Femi Adebayo",
+   "best friend",
+   "my best friend",
+   "best mate"
+  ],
+  "bath": [
+   "Bath"
+  ],
+  "vance": [
+   "Dr Imogen Vance",
+   "Dr Vance",
+   "Imogen Vance",
+   "Vance",
+   "therapist",
+   "my therapist"
+  ],
+  "marcus": [
+   "Marcus",
+   "ex",
+   "my ex"
+  ],
+  "glasgow": [
+   "Glasgow"
+  ],
+  "rhys": [
+   "Rhys",
+   "gardener"
+  ],
+  "pemberton": [
+   "Mrs Pemberton",
+   "Pemberton",
+   "landlady",
+   "my landlady"
+  ],
+  "clementine": [
+   "Clementine",
+   "Clem",
+   "rabbit",
+   "our rabbit"
+  ],
+  "ngozi": [
+   "Ngozi",
+   "climbing coach",
+   "coach"
+  ],
+  "bloc_yard": [
+   "Bloc Yard"
+  ],
+  "london": [
+   "London"
+  ]
+ },
+ "items": {
+  "daily/2025-03-03.md:1": [
+   "gareth"
+  ],
+  "daily/2025-03-05.md:1": [
+   "elsie"
+  ],
+  "daily/2025-03-08.md:1": [
+   "femi"
+  ],
+  "daily/2025-03-11.md:1": [
+   "rhys"
+  ],
+  "daily/2025-03-14.md:1": [
+   "clementine"
+  ],
+  "daily/2025-03-18.md:1": [],
+  "daily/2025-03-20.md:1": [
+   "ollie_b"
+  ],
+  "facts/bloc-yard-hours.md:7": [
+   "bloc_yard"
+  ],
+  "facts/brennan-colleague.md:7": [
+   "ollie_b"
+  ],
+  "facts/brennan-last-day.md:7": [
+   "ollie_b"
+  ],
+  "facts/bronwen-carer.md:7": [
+   "bronwen",
+   "gareth"
+  ],
+  "facts/bronwen-phone.md:7": [
+   "bronwen"
+  ],
+  "facts/cello.md:7": [],
+  "facts/clementine-hay.md:7": [
+   "clementine"
+  ],
+  "facts/clementine-rabbit.md:7": [
+   "clementine"
+  ],
+  "facts/coach-london.md:7": [
+   "london"
+  ],
+  "facts/crumb-closed.md:7": [
+   "crumb"
+  ],
+  "facts/elsie-niece.md:7": [
+   "elsie"
+  ],
+  "facts/femi-best-friend.md:7": [
+   "femi"
+  ],
+  "facts/femi-wedding.md:7": [
+   "femi",
+   "bath"
+  ],
+  "facts/gareth-knee.md:7": [
+   "gareth"
+  ],
+  "facts/gareth-stepdad.md:7": [
+   "gareth",
+   "penarth"
+  ],
+  "facts/gareth-tea.md:7": [
+   "gareth"
+  ],
+  "facts/haddad-elsie.md:7": [
+   "haddad",
+   "elsie"
+  ],
+  "facts/haddad-fee.md:7": [
+   "haddad"
+  ],
+  "facts/lactose.md:7": [],
+  "facts/marcus-ex.md:7": [
+   "marcus"
+  ],
+  "facts/marcus-glasgow.md:7": [
+   "marcus",
+   "glasgow"
+  ],
+  "facts/ngozi-coach.md:7": [
+   "ngozi",
+   "bloc_yard"
+  ],
+  "facts/noor-coriander.md:7": [
+   "noor"
+  ],
+  "facts/noor-sil.md:7": [
+   "noor",
+   "crumb"
+  ],
+  "facts/ollie-born.md:7": [
+   "ollie_g"
+  ],
+  "facts/ollie-dinosaurs.md:7": [
+   "ollie_g"
+  ],
+  "facts/ollie-godson.md:7": [
+   "ollie_g",
+   "femi"
+  ],
+  "facts/pemberton-landlady.md:7": [
+   "pemberton"
+  ],
+  "facts/pemberton-rent.md:7": [
+   "pemberton"
+  ],
+  "facts/rhys-fee.md:7": [
+   "rhys"
+  ],
+  "facts/rhys-gardener.md:7": [
+   "rhys"
+  ],
+  "facts/vance-cancel.md:7": [
+   "vance"
+  ],
+  "facts/vance-sessions.md:7": [
+   "vance"
+  ],
+  "facts/vance-therapist.md:7": [
+   "vance"
+  ]
+ }
+}

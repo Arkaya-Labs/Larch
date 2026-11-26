@@ -1,0 +1,396 @@
+{
+ "nodes": {
+  "matteo": [
+   "Matteo",
+   "Matteo Lind",
+   "Teo",
+   "husband",
+   "my husband"
+  ],
+  "fenwick": [
+   "Fenwick & Strand",
+   "Fenwick"
+  ],
+  "ingrid": [
+   "Ingrid",
+   "Ingrid Lind",
+   "mother-in-law",
+   "my mother-in-law"
+  ],
+  "freya": [
+   "Freya",
+   "Freya Marsh",
+   "sister",
+   "my sister"
+  ],
+  "isla": [
+   "Isla",
+   "niece",
+   "my niece"
+  ],
+  "dev": [
+   "Dev"
+  ],
+  "ada": [
+   "Ada",
+   "daughter",
+   "my daughter"
+  ],
+  "felix": [
+   "Felix",
+   "son",
+   "my son"
+  ],
+  "kaur": [
+   "Mrs Kaur",
+   "Kaur"
+  ],
+  "bill": [
+   "Bill",
+   "Bill Hartley"
+  ],
+  "will": [
+   "Will",
+   "Will Danvers"
+  ],
+  "tom": [
+   "Tom",
+   "Tom Pickering"
+  ],
+  "sanjay": [
+   "Sanjay",
+   "Sanjay Mehta"
+  ],
+  "sato": [
+   "Dr Sato",
+   "Sato",
+   "dentist",
+   "my dentist"
+  ]
+ },
+ "items": {
+  "daily/2025-09-01.md:1": [],
+  "daily/2025-09-03.md:1": [
+   "matteo",
+   "ada",
+   "felix"
+  ],
+  "daily/2025-09-05.md:1": [],
+  "daily/2025-09-07.md:1": [
+   "matteo"
+  ],
+  "daily/2025-09-08.md:1": [],
+  "daily/2025-09-10.md:1": [
+   "freya"
+  ],
+  "daily/2025-09-12.md:1": [
+   "matteo"
+  ],
+  "daily/2025-09-15.md:1": [],
+  "daily/2025-09-18.md:1": [
+   "matteo"
+  ],
+  "daily/2025-09-22.md:1": [
+   "bill"
+  ],
+  "daily/2025-09-25.md:1": [
+   "matteo"
+  ],
+  "daily/2025-09-26.md:1": [],
+  "daily/2025-09-29.md:1": [
+   "ada"
+  ],
+  "daily/2025-10-01.md:1": [
+   "sanjay"
+  ],
+  "daily/2025-10-02.md:1": [
+   "matteo"
+  ],
+  "daily/2025-10-05.md:1": [
+   "freya",
+   "isla"
+  ],
+  "daily/2025-10-07.md:1": [
+   "ada"
+  ],
+  "daily/2025-10-09.md:1": [
+   "matteo",
+   "felix"
+  ],
+  "daily/2025-10-12.md:1": [],
+  "daily/2025-10-14.md:1": [
+   "matteo"
+  ],
+  "daily/2025-10-16.md:1": [],
+  "daily/2025-10-18.md:1": [
+   "freya"
+  ],
+  "daily/2025-10-20.md:1": [
+   "matteo",
+   "ingrid"
+  ],
+  "daily/2025-10-23.md:1": [],
+  "daily/2025-10-25.md:1": [],
+  "daily/2025-10-27.md:1": [
+   "matteo"
+  ],
+  "daily/2025-10-28.md:1": [
+   "freya",
+   "isla"
+  ],
+  "daily/2025-10-30.md:1": [
+   "felix"
+  ],
+  "daily/2025-11-01.md:1": [
+   "freya"
+  ],
+  "daily/2025-11-03.md:1": [
+   "matteo"
+  ],
+  "daily/2025-11-06.md:1": [
+   "sanjay"
+  ],
+  "daily/2025-11-09.md:1": [
+   "matteo"
+  ],
+  "daily/2025-11-10.md:1": [],
+  "daily/2025-11-12.md:1": [
+   "freya"
+  ],
+  "daily/2025-11-15.md:1": [
+   "matteo",
+   "felix"
+  ],
+  "daily/2025-11-18.md:1": [],
+  "daily/2025-11-20.md:1": [
+   "felix"
+  ],
+  "daily/2025-11-21.md:1": [
+   "matteo"
+  ],
+  "daily/2025-11-24.md:1": [],
+  "daily/2025-11-25.md:1": [
+   "freya",
+   "dev"
+  ],
+  "daily/2025-11-28.md:1": [
+   "matteo"
+  ],
+  "daily/2025-12-01.md:1": [],
+  "daily/2025-12-03.md:1": [
+   "felix",
+   "ada"
+  ],
+  "daily/2025-12-04.md:1": [
+   "matteo"
+  ],
+  "daily/2025-12-08.md:1": [
+   "ada"
+  ],
+  "daily/2025-12-10.md:1": [
+   "matteo"
+  ],
+  "daily/2025-12-12.md:1": [],
+  "daily/2025-12-15.md:1": [
+   "matteo"
+  ],
+  "daily/2025-12-17.md:1": [
+   "isla"
+  ],
+  "daily/2025-12-20.md:1": [
+   "freya",
+   "isla"
+  ],
+  "daily/2025-12-23.md:1": [
+   "matteo",
+   "ingrid"
+  ],
+  "daily/2025-12-29.md:1": [],
+  "daily/2025-12-30.md:1": [],
+  "daily/2026-01-04.md:1": [
+   "matteo",
+   "will"
+  ],
+  "daily/2026-01-06.md:1": [
+   "sanjay"
+  ],
+  "daily/2026-01-08.md:1": [],
+  "daily/2026-01-09.md:1": [
+   "matteo",
+   "freya"
+  ],
+  "daily/2026-01-12.md:1": [
+   "felix"
+  ],
+  "daily/2026-01-15.md:1": [
+   "matteo",
+   "fenwick"
+  ],
+  "daily/2026-01-17.md:1": [
+   "freya"
+  ],
+  "daily/2026-01-19.md:1": [
+   "freya"
+  ],
+  "daily/2026-01-21.md:1": [
+   "matteo"
+  ],
+  "daily/2026-01-22.md:1": [],
+  "daily/2026-01-25.md:1": [],
+  "daily/2026-01-28.md:1": [
+   "matteo"
+  ],
+  "daily/2026-01-30.md:1": [],
+  "daily/2026-02-01.md:1": [
+   "freya"
+  ],
+  "daily/2026-02-03.md:1": [
+   "matteo",
+   "ingrid"
+  ],
+  "daily/2026-02-05.md:1": [],
+  "daily/2026-02-08.md:1": [
+   "matteo"
+  ],
+  "daily/2026-02-10.md:1": [
+   "felix"
+  ],
+  "daily/2026-02-11.md:1": [],
+  "daily/2026-02-12.md:1": [],
+  "daily/2026-02-14.md:1": [
+   "matteo"
+  ],
+  "daily/2026-02-16.md:1": [
+   "freya"
+  ],
+  "daily/2026-02-18.md:1": [],
+  "daily/2026-02-19.md:1": [
+   "matteo"
+  ],
+  "daily/2026-02-19.md:2": [
+   "felix"
+  ],
+  "daily/2026-02-22.md:1": [],
+  "daily/2026-02-24.md:1": [
+   "bill"
+  ],
+  "daily/2026-02-25.md:1": [
+   "matteo",
+   "ada"
+  ],
+  "daily/2026-02-26.md:1": [
+   "tom"
+  ],
+  "daily/2026-02-26.md:2": [],
+  "daily/2026-02-27.md:1": [],
+  "daily/2026-02-28.md:1": [
+   "ada"
+  ],
+  "daily/2026-03-01.md:1": [
+   "freya"
+  ],
+  "daily/2026-03-02.md:1": [
+   "matteo"
+  ],
+  "daily/2026-03-03.md:1": [],
+  "daily/2026-03-03.md:2": [],
+  "daily/2026-03-04.md:1": [],
+  "daily/2026-03-04.md:2": [],
+  "daily/2026-03-05.md:1": [
+   "tom"
+  ],
+  "daily/2026-03-06.md:1": [
+   "matteo"
+  ],
+  "daily/2026-03-06.md:2": [
+   "will"
+  ],
+  "daily/2026-03-07.md:1": [],
+  "daily/2026-03-08.md:1": [],
+  "daily/2026-03-08.md:2": [
+   "freya"
+  ],
+  "daily/2026-03-09.md:1": [
+   "sanjay"
+  ],
+  "daily/2026-03-09.md:2": [
+   "bill"
+  ],
+  "daily/2026-03-10.md:1": [
+   "will"
+  ],
+  "daily/2026-03-10.md:2": [
+   "matteo",
+   "ada"
+  ],
+  "daily/2026-03-10.md:3": [
+   "freya",
+   "ada"
+  ],
+  "daily/2026-03-11.md:1": [
+   "matteo",
+   "felix"
+  ],
+  "daily/2026-03-11.md:2": [
+   "freya"
+  ],
+  "facts/ada-piano.md:7": [
+   "ada",
+   "kaur"
+  ],
+  "facts/ada-school.md:7": [
+   "ada"
+  ],
+  "facts/anniversary.md:7": [],
+  "facts/bill-friend.md:7": [
+   "bill"
+  ],
+  "facts/bill-mobile.md:7": [
+   "bill"
+  ],
+  "facts/commute.md:7": [],
+  "facts/dentist.md:7": [
+   "sato"
+  ],
+  "facts/electricity-bill.md:7": [],
+  "facts/felix-cats.md:7": [
+   "felix"
+  ],
+  "facts/felix-swim.md:7": [
+   "felix"
+  ],
+  "facts/freya-midwife.md:7": [
+   "freya"
+  ],
+  "facts/freya-sister.md:7": [
+   "freya"
+  ],
+  "facts/green-bin.md:7": [],
+  "facts/ingrid-harrogate.md:7": [
+   "ingrid"
+  ],
+  "facts/isla-six.md:7": [
+   "freya",
+   "isla"
+  ],
+  "facts/matteo-birthday.md:7": [
+   "matteo"
+  ],
+  "facts/matteo-husband.md:7": [
+   "matteo",
+   "fenwick"
+  ],
+  "facts/matteo-shellfish.md:7": [
+   "matteo"
+  ],
+  "facts/passport.md:7": [],
+  "facts/router-password.md:7": [],
+  "facts/tom-neighbour.md:7": [
+   "tom"
+  ],
+  "facts/will-friend.md:7": [
+   "will"
+  ],
+  "facts/work.md:7": []
+ }
+}
