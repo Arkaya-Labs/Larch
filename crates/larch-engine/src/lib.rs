@@ -1378,15 +1378,26 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
         None => Weights::of(&header),
     };
     *weights.budget.lock().expect("load budget") = (opts.max_context, opts.kv_pool_fraction);
-    // Inkling 2 loads whole onto the device with a short-convolution state slot per seat; the fit
-    // after the load sizes the KV pool from what it leaves.
+    // Inkling 2 loads whole onto the device. Its state slots (the short convolutions and the window
+    // ring, about 194 MB a slot on m15) go to as many seats as leave the headroom and one full
+    // context's pool; the fit after the load sizes the pool from what they leave.
     // shortcut: no host experts, drafter or check spares (Inkling has none of them yet); plan them
     // here when it gains them.
     if c.arch == larch_model::Arch::Inkling2Loop {
-        let seqs = weights.seqs.clone();
+        let (seqs, budget) = (weights.seqs.clone(), weights.budget.clone());
         let load: Loader = Box::new(move |dev: &Device, s: &Stream, rows| {
+            let props = |d| device_props(d).map_err(|e| LoadError::Backend(e.code()));
             let mut m = larch_model::Inkling::load(&path, dev, s, rows)?;
-            m.alloc_state(s, seqs.load(Ordering::Relaxed).max(1))?;
+            m.alloc_state(s, 1)?;
+            let after = props(dev)?;
+            let (ctx, fraction) = *budget.lock().expect("load budget");
+            let need = fit::serving_need(&after, m.config(), ctx, fraction, 0, true, 1);
+            let more = after.vram_free.saturating_sub(need) / m.slot_bytes().max(1);
+            let seats = u64::from(seqs.load(Ordering::Relaxed).max(1));
+            let slots = (1 + more).min(seats) as u32;
+            if slots > 1 {
+                m.alloc_state(s, slots)?;
+            }
             Ok(Box::new(m) as Box<dyn Model>)
         });
         return Ok((load, Some(weights)));

@@ -5079,6 +5079,12 @@ impl Engine {
         // rows, gathered here so neither a replay nor an eager pass reads them back from the device.
         let ids = &packed[at[0]..at[0] + token_rows];
         loaded.model.embed_tokens(&self.s, ids)?;
+        if hybrid && !multi {
+            let (slots, lens) = (&packed[..seq_rows], &packed[seq_rows..2 * seq_rows]);
+            let positions = &packed[at[1]..at[1] + token_rows];
+            let kv_slots = &packed[at[2]..at[2] + token_rows];
+            (loaded.model).state_rows(&self.s, slots, lens, positions, kv_slots, width)?;
+        }
         let replayed = if !runs.is_empty() {
             let v = loaded
                 .vision

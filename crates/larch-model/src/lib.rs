@@ -306,6 +306,23 @@ pub trait Model: Send {
         Ok(())
     }
 
+    /// The host step before each forward pass of a model with state slots, beside
+    /// [`Model::embed_tokens`] and called as it is: each sequence's state slot and rows (as
+    /// [`StateBatch`] holds them), each row's position and KV slot (as [`StepBatch`]'s, -1 a padding
+    /// row's) and the block table's width, for a model that keeps attention history in its slots
+    /// (Inkling 2's window ring). Nothing for any other model.
+    fn state_rows(
+        &self,
+        _s: &Stream,
+        _slots: &[i32],
+        _lens: &[i32],
+        _positions: &[i32],
+        _kv_slots: &[i32],
+        _width: usize,
+    ) -> Result<(), KError> {
+        Ok(())
+    }
+
     /// Adds `d` to the router logits of every later forward; `None` restores the base model exactly.
     /// A model without routers, or one that cannot take deltas, answers `Unsupported`.
     fn set_router_deltas(&mut self, _s: &Stream, _d: Option<&RouterDeltas>) -> Result<(), KError> {

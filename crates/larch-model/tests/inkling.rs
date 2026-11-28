@@ -198,6 +198,10 @@ impl Run {
             head_dim: self.model.config().head_dim,
             dtype: DType::F16,
         };
+        // The window ring's addresses, as the engine gives them before each pass.
+        let ring = (&state_slots, &state_lens, &pos, &kv_slots, per as usize);
+        let (sl, ln, ps, ks, w) = ring;
+        self.model.state_rows(&self.s, sl, ln, ps, ks, w).unwrap();
         if let Err(e) = self
             .model
             .forward_state(&self.s, &batch, &state, &pool, &logits, None)
@@ -442,6 +446,23 @@ fn every_split_of_a_sequence_agrees() {
     same(&whole, &rows, "decode after a prefill");
 }
 
+/// A sequence decoded a token a step far past its window ring (the tiny model's: 6 blocks, 96 positions)
+/// gives its prefill's logits, the ring wrapping three times.
+#[test]
+fn decode_past_the_window_ring_agrees() {
+    let p = tiny_file("ring");
+    let mut run = Run::new(&p);
+    std::fs::remove_file(&p).unwrap();
+    let toks = tokens(300, 4);
+    let whole = run.sequence(3, &toks, ROWS as usize);
+    run.model.reset_state(&run.s, 3).unwrap();
+    let mut rows = run.step(&[prefill(3, 0, &toks[..1])]);
+    for (i, &t) in toks.iter().enumerate().skip(1) {
+        rows.extend(run.step(&[decode(3, i as i32, t)]));
+    }
+    same(&whole, &rows, "decode past the ring");
+}
+
 /// Four sequences decoding in one step, beside a prefill chunk of a fifth, each give their own run's logits.
 #[test]
 fn sequences_in_one_step_are_independent() {
@@ -580,7 +601,8 @@ fn gguf_step_times() {
 /// [`prefill_matches_llama_cpp`] with the calibrated bound and margin given (oracle-calibrate's), each prompt
 /// from a reset state in one of D16's ways (LARCH_ORACLE_MODE): `prefill` (the default), 64-row chunks;
 /// `chunked`, 16-row chunks (a draft check's width); `decode`, one token a step through the decode rows;
-/// `parallel`, [`PARALLEL`] prompts in flight in their own slots, a decode row each a step. Each step's rows
+/// `parallel`, [`PARALLEL`] prompts in flight in their own slots (LARCH_ORACLE_PARALLEL: as many as the
+/// device holds, each slot's window ring taking about 181 MB on m15), a decode row each a step. Each step's rows
 /// shrink to their top 64 as they arrive, so a long prompt never holds its whole logits.
 /// LARCH_ORACLE_DEVICE (an ordinal) runs it on a GPU; the CPU reference takes hours on m15.
 /// LARCH_ORACLE_PROMPTS caps the prompts, LARCH_ORACLE_MAX_TOKENS their length (each slot's KV holds the longest:
@@ -615,7 +637,10 @@ fn gguf_matches_llama_cpp() {
         "prefill" => (ROWS as usize, 1),
         "chunked" => (16, 1),
         "decode" => (1, 1),
-        "parallel" => (1, PARALLEL),
+        "parallel" => (
+            1,
+            std::env::var("LARCH_ORACLE_PARALLEL").map_or(PARALLEL, |n| n.parse().unwrap()),
+        ),
         m => panic!("LARCH_ORACLE_MODE {m}: prefill, chunked, decode or parallel"),
     };
     let longest = d.prompts.iter().map(|p| p.tokens.len()).max().unwrap_or(1) as i64;

@@ -42,6 +42,8 @@ const ROUTE_EPS: f32 = 1e-20;
 const MMVQ_ROWS: i64 = 16;
 /// The controllers: Q, K, V and FFN (llama.cpp's `LOOP_CTRL_*` order).
 const CTRLS: usize = 4;
+/// Tokens a KV block holds: the engine's pool blocks, and the window ring's.
+const BLOCK: u32 = 16;
 
 /// Inkling 2's hyperparameters, as llama.cpp's `load_arch_hparams` reads and checks them.
 #[derive(Clone, Debug, PartialEq)]
@@ -263,13 +265,17 @@ impl InklingCfg {
         self.layers.div_ceil(self.block) + 1
     }
 
-    /// The config the engine and the [`Model`] trait read: every visit a layer of the KV pool.
+    /// The config the engine and the [`Model`] trait read: every visit a layer, and every full visit a
+    /// layer of the KV pool (the window visits keep theirs in the state slots' rings).
     pub(crate) fn model_config(&self) -> ModelConfig {
-        let visits = self.visits_count().expect("checked");
+        let full = (visits(self).iter())
+            .filter(|v| !self.swa[v.layer as usize])
+            .count();
         ModelConfig {
             arch: Arch::Inkling2Loop,
-            n_layers: visits,
-            kv_layers: visits,
+            n_layers: self.visits_count().expect("checked"),
+            // The pool pages at least one layer, which a model without full visits leaves unread.
+            kv_layers: (full as u32).max(1),
             d_model: self.d_model,
             n_heads: self.heads,
             n_kv_heads: self.kv_heads,
@@ -411,6 +417,24 @@ struct Scratch {
     ids_iota: Buffer,
 }
 
+/// The window visits' K and V (Part E): in each state slot a ring of `blocks` 16-token blocks. A row
+/// at position p writes its slot's block (p / 16) mod `blocks`, and a sequence's block table maps its
+/// block j to its slot's j mod `blocks`. A ring holds the window and one step's rows of a sequence plus
+/// the block the window starts in, so no step overwrites a position its window still reads, and the
+/// paged pool keeps only the full visits (m15: 32 KiB a token instead of 192).
+struct Ring {
+    /// f16 `[window visits][slots * blocks * 16][kv_heads][head_dim]`, each of K and V.
+    k: Buffer,
+    v: Buffer,
+    blocks: u32,
+    /// i32: the step's ring KV slot of each row from byte 0, its block table `[seqs, width]` from
+    /// byte `table`; [`Model::state_rows`] writes both before each pass.
+    addr: Buffer,
+    table: u64,
+    /// The widest block table `addr` holds.
+    width: u32,
+}
+
 /// Inkling 2 Mini on a device: weights, scratch for `max_rows` rows and the short convolutions' state.
 pub struct Inkling {
     cfg: ModelConfig,
@@ -425,6 +449,11 @@ pub struct Inkling {
     layers: Vec<Layer>,
     loops: Vec<LoopW>,
     visits: Vec<Visit>,
+    /// Each visit's layer in the KV pool (a full visit) or in the ring (a window visit), and the
+    /// window visits.
+    kv_at: Vec<u32>,
+    windows: u32,
+    ring: Option<Ring>,
     tok_embd: W,
     tok_norm: W,
     output: W,
@@ -784,9 +813,21 @@ impl Inkling {
         let sc = Scratch::alloc(dev, s, &ink, rows).map_err(backend)?;
         s.sync().map_err(backend)?;
         let cfg = ink.model_config();
+        // Full visits number the pool's layers, window visits the ring's.
+        let mut n = [0u32; 2];
+        let kv_at = (visits(&ink).iter())
+            .map(|v| {
+                let w = usize::from(ink.swa[v.layer as usize]);
+                n[w] += 1;
+                n[w] - 1
+            })
+            .collect();
         Ok(Inkling {
             cfg,
             visits: visits(&ink),
+            kv_at,
+            windows: n[1],
+            ring: None,
             ink,
             w,
             hi,
@@ -815,26 +856,85 @@ impl Inkling {
         &self.ink
     }
 
-    /// Bytes one state slot takes: every visit's short-convolution history.
+    /// Bytes one state slot takes: every visit's short-convolution history, and its window ring.
     pub fn slot_bytes(&self) -> u64 {
+        self.conv_bytes() + 2 * u64::from(self.windows) * self.ring_layer_bytes()
+    }
+
+    /// One slot's short-convolution history, every visit.
+    fn conv_bytes(&self) -> u64 {
         u64::from(self.cfg.n_layers)
             * u64::from(self.ink.conv - 1)
             * u64::from(self.ink.channels())
             * 2
     }
 
-    /// Allocates `slots` zeroed slots of the short convolutions' state, replacing any.
+    /// Blocks of a slot's ring: the window and a step's rows (at most the scratch's), plus the block
+    /// the window starts in.
+    fn ring_blocks(&self) -> u32 {
+        (self.ink.window + self.sc.rows as u32).div_ceil(BLOCK) + 1
+    }
+
+    /// One slot's ring of one window visit, K or V.
+    fn ring_layer_bytes(&self) -> u64 {
+        u64::from(self.ring_blocks() * BLOCK * self.ink.kv_heads * self.ink.head_dim) * 2
+    }
+
+    /// Allocates `slots` zeroed slots of the short convolutions' state and the window visits' rings,
+    /// replacing any.
     pub fn alloc_state(&mut self, s: &Stream, slots: u32) -> Result<(), LoadError> {
-        let bytes = self
-            .slot_bytes()
+        let bad = LoadError::Backend(KError::InvalidArg.code());
+        let zeroed = |bytes: u64| -> Result<Buffer, LoadError> {
+            let buf = Buffer::alloc(s.device(), bytes).map_err(backend)?;
+            // In pieces: a ring is hundreds of MB.
+            let piece = bytes.min(64 << 20);
+            let zero = vec![0u8; piece as usize];
+            for at in (0..bytes).step_by(piece as usize) {
+                let n = piece.min(bytes - at) as usize;
+                s.upload(&buf, at, &zero[..n]).map_err(backend)?;
+            }
+            Ok(buf)
+        };
+        (self.state, self.ring) = (None, None);
+        let conv = self
+            .conv_bytes()
             .checked_mul(u64::from(slots))
-            .filter(|&b| b > 0)
-            .ok_or(LoadError::Backend(KError::InvalidArg.code()))?;
-        let buf = Buffer::alloc(s.device(), bytes).map_err(backend)?;
-        s.upload(&buf, 0, &vec![0u8; bytes as usize])
-            .map_err(backend)?;
-        self.state = Some((buf, slots));
+            .filter(|&b| b > 0);
+        let conv = zeroed(conv.ok_or(bad)?)?;
+        if self.windows > 0 {
+            let n = u64::from(self.windows) * u64::from(slots);
+            let bytes = self.ring_layer_bytes().checked_mul(n).ok_or(bad)?;
+            let width = self.ink.ctx_train.div_ceil(BLOCK);
+            let table = (self.sc.rows as u64 * 4).next_multiple_of(16);
+            let addr = table + u64::from(slots) * u64::from(width) * 4;
+            self.ring = Some(Ring {
+                k: zeroed(bytes)?,
+                v: zeroed(bytes)?,
+                blocks: self.ring_blocks(),
+                addr: Buffer::alloc(s.device(), addr).map_err(backend)?,
+                table,
+                width,
+            });
+        }
+        self.state = Some((conv, slots));
         Ok(())
+    }
+
+    /// The ring as a KV pool, the window visits its layers.
+    fn ring_pool(&self) -> Result<KvPool<'_>, KError> {
+        let (r, (_, slots)) = (self.ring.as_ref())
+            .zip(self.state.as_ref())
+            .ok_or(KError::InvalidArg)?;
+        Ok(KvPool {
+            k: &r.k,
+            v: &r.v,
+            n_blocks: slots * r.blocks,
+            block_tokens: BLOCK,
+            n_layers: self.windows,
+            n_kv_heads: self.ink.kv_heads,
+            head_dim: self.ink.head_dim,
+            dtype: DType::F16,
+        })
     }
 
     fn conv_state(&self) -> Result<ConvState<'_>, KError> {
@@ -848,16 +948,25 @@ impl Inkling {
         })
     }
 
-    /// Byte ranges of `slot` in the state buffer, one per visit.
-    fn slot_ranges(&self, slot: u32) -> Result<Vec<(u64, u64)>, KError> {
-        let (_, slots) = self.state.as_ref().ok_or(KError::InvalidArg)?;
+    /// `slot`'s state as (buffer, byte offset, bytes): its short-convolution history, one range a
+    /// visit, then its ring's K and V, one range a window visit each.
+    fn slot_ranges(&self, slot: u32) -> Result<Vec<(&Buffer, u64, u64)>, KError> {
+        let (buf, slots) = self.state.as_ref().ok_or(KError::InvalidArg)?;
         if slot >= *slots {
             return Err(KError::InvalidArg);
         }
-        let per = self.slot_bytes() / u64::from(self.cfg.n_layers);
-        Ok((0..u64::from(self.cfg.n_layers))
-            .map(|v| ((v * u64::from(*slots) + u64::from(slot)) * per, per))
-            .collect())
+        let at = |layer: u64, per: u64| (layer * u64::from(*slots) + u64::from(slot)) * per;
+        let per = self.conv_bytes() / u64::from(self.cfg.n_layers);
+        let mut out: Vec<_> = (0..u64::from(self.cfg.n_layers))
+            .map(|v| (buf, at(v, per), per))
+            .collect();
+        if let Some(r) = &self.ring {
+            let per = self.ring_layer_bytes();
+            for b in [&r.k, &r.v] {
+                out.extend((0..u64::from(self.windows)).map(|w| (b, at(w, per), per)));
+            }
+        }
+        Ok(out)
     }
 
     /// `out = x · wᵀ`: quant weights by mmvq in slices of [`MMVQ_ROWS`], f16 ones by gemm.
@@ -1107,7 +1216,21 @@ impl Inkling {
         self.linear(s, &l.sink, hq, &sink)?;
         let gate = t16(&sc.gate, &[rows, qd])?;
         self.linear(s, &l.gate, hq, &gate)?;
-        ops::kv_write(s, &k3, &v3, &b.slot_ids, kv, v)?;
+        // A window visit keeps K and V in the slots' rings (Part E), a full visit in the paged pool.
+        let at = self.kv_at[v as usize];
+        let (pool, kv_slots, table) = match (l.swa, &self.ring) {
+            (true, Some(r)) => {
+                let shape = b.block_table.shape();
+                (
+                    self.ring_pool()?,
+                    Tensor::new(&r.addr, 0, DType::I32, &[rows])?,
+                    Tensor::new(&r.addr, r.table, DType::I32, shape)?,
+                )
+            }
+            _ => (*kv, b.slot_ids, b.block_table),
+        };
+        let kv = &pool;
+        ops::kv_write(s, &k3, &v3, &kv_slots, kv, at)?;
 
         // Attention: decode rows in decode's form, then the prefill chunks as spans.
         let attn = t16(&sc.attn, &[rows, h, hd])?;
@@ -1120,8 +1243,8 @@ impl Inkling {
                 s,
                 &q3.rows(0, nd)?,
                 kv,
-                v,
-                &b.block_table.rows(0, nd)?,
+                at,
+                &table.rows(0, nd)?,
                 &b.seq_lens,
                 None,
                 &rel3.rows(0, nd)?,
@@ -1139,8 +1262,8 @@ impl Inkling {
                 s,
                 &q3.rows(nd, np)?,
                 kv,
-                v,
-                &b.block_table.rows(nd, seqs)?,
+                at,
+                &table.rows(nd, seqs)?,
                 &b.prefill_q_start,
                 Some(&b.prefill_q_len),
                 &rel3.rows(nd, np)?,
@@ -1542,9 +1665,10 @@ impl Model for Inkling {
     }
 
     fn reset_state(&mut self, s: &Stream, slot: u32) -> Result<(), KError> {
-        let (buf, _) = self.state.as_ref().ok_or(KError::InvalidArg)?;
-        for (off, bytes) in self.slot_ranges(slot)? {
-            s.upload(buf, off, &vec![0u8; bytes as usize])?;
+        let ranges = self.slot_ranges(slot)?;
+        let zero = vec![0u8; ranges.iter().map(|r| r.2).max().unwrap_or(0) as usize];
+        for (buf, off, bytes) in ranges {
+            s.upload(buf, off, &zero[..bytes as usize])?;
         }
         Ok(())
     }
@@ -1563,9 +1687,8 @@ impl Model for Inkling {
         if out.len() != self.state_size() {
             return Err(KError::InvalidArg);
         }
-        let (buf, _) = self.state.as_ref().ok_or(KError::InvalidArg)?;
         let mut at = 0;
-        for (off, bytes) in self.slot_ranges(slot)? {
+        for (buf, off, bytes) in self.slot_ranges(slot)? {
             s.download(buf, off, &mut out[at..at + bytes as usize])?;
             at += bytes as usize;
         }
@@ -1576,13 +1699,60 @@ impl Model for Inkling {
         if bytes.len() != self.state_size() {
             return Err(KError::InvalidArg);
         }
-        let (buf, _) = self.state.as_ref().ok_or(KError::InvalidArg)?;
         let mut at = 0;
-        for (off, n) in self.slot_ranges(slot)? {
+        for (buf, off, n) in self.slot_ranges(slot)? {
             s.upload(buf, off, &bytes[at..at + n as usize])?;
             at += n as usize;
         }
         Ok(())
+    }
+
+    /// Writes the step's ring addresses ([`Ring`]): each row's ring slot, -1 where its pool slot is,
+    /// and each sequence's block table.
+    fn state_rows(
+        &self,
+        s: &Stream,
+        slots: &[i32],
+        lens: &[i32],
+        positions: &[i32],
+        kv_slots: &[i32],
+        width: usize,
+    ) -> Result<(), KError> {
+        let Some(r) = &self.ring else {
+            return Ok(());
+        };
+        let (_, n) = self.state.as_ref().ok_or(KError::InvalidArg)?;
+        let rows = positions.len();
+        let fits = slots.len() == lens.len()
+            && kv_slots.len() == rows
+            && rows as i64 <= self.sc.rows
+            && width <= r.width as usize
+            && slots.iter().all(|&s| s >= 0 && (s as u32) < *n)
+            && lens.iter().all(|&l| l >= 0)
+            && lens.iter().map(|&l| l as usize).sum::<usize>() == rows
+            && positions.iter().all(|&p| p >= 0);
+        if !fits {
+            return Err(KError::InvalidArg);
+        }
+        let (blocks, span) = (r.blocks as i32, (r.blocks * BLOCK) as i32);
+        let mut row = 0;
+        let mut ids = Vec::with_capacity(4 * rows);
+        for (&slot, &len) in slots.iter().zip(lens) {
+            for _ in 0..len {
+                let id = match kv_slots[row] {
+                    k if k < 0 => -1,
+                    _ => slot * span + positions[row] % span,
+                };
+                ids.extend(id.to_le_bytes());
+                row += 1;
+            }
+        }
+        let table: Vec<u8> = (slots.iter())
+            .flat_map(|&slot| (0..width as i32).map(move |j| slot * blocks + j % blocks))
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        s.upload(&r.addr, 0, &ids)?;
+        s.upload(&r.addr, r.table, &table)
     }
 }
 
