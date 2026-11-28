@@ -300,9 +300,13 @@ struct short_conv_args {
   float scale;
 };
 /// attn_rel: simdgroup (split, q head, row), up to ATTN_REL_MAX_NREL relative dims; attn_args' strides and geometry,
-/// with mask, rel_q, rel_w and sink. decode: larch.h's decode form, row r its own sequence at lens[r] - 1. Each row uses at most min(splits, its positions / ATTN_SPLIT_POS) splits, and
+/// with mask, rel_q, rel_w and sink. decode: larch.h's decode form, row r its own sequence at lens[r] - 1. Each row uses at most min(splits, its positions / ATTN_REL_SPLIT_POS) splits, and
 /// never fewer than 1, so a row's bits depend only on its own positions and the call's splits.
 #define ATTN_REL_MAX_NREL 128
+/// attn_rel's positions a split (vv_attn_split's ATTN_SPLIT_POS is 128): 64 gives a 1,024-position decode row its
+/// 16 splits, 128 simdgroups (M5 Pro, 28 Nov, 24 q and 8 kv heads of 128: 1 row 63 -> 43 us, 8 rows 180 -> 179;
+/// 32 a split with up to 32 or 64 splits: 41-45 us and 190-213).
+#define ATTN_REL_SPLIT_POS 64
 struct attn_rel_args {
   attn_args at;
   u64 mask_rs, relq_rs, relw_rs, sink_rs;
