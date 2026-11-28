@@ -404,7 +404,7 @@ kernel void vv_attn_rel(bytes_in q [[buffer(0)]], device const half* kp [[buffer
   const uint end = p + 1;  // the row's window ends at its own position (0 for a padding row: p wrapped)
   const uint lo = ra.window && end > ra.window ? end - ra.window : 0;
   const uint bits = ra.has_mask ? uint(at<int>(mask, ra.mask_rs, r)) : 0;
-  const uint n = hi > lo ? hi - lo : 0, used = max(1u, min(a.splits, n / ATTN_SPLIT_POS));
+  const uint n = hi > lo ? hi - lo : 0, used = max(1u, min(a.splits, n / ATTN_REL_SPLIT_POS));
   const uint b0 = split < used ? lo + uint(u64(n) * split / used) : hi;
   const uint b1 = split < used ? lo + uint(u64(n) * (split + 1) / used) : hi;
   device float* dst = partial + ((u64(r) * a.heads + hh) * a.splits + split) * a.partial_stride;
@@ -495,7 +495,7 @@ kernel void attn_rel_group(bytes_in q [[buffer(0)]], device const half* kp [[buf
   const uint end = p + 1;
   const uint lo = ra.window && end > ra.window ? end - ra.window : 0;
   const uint bits = ra.has_mask ? uint(at<int>(mask, ra.mask_rs, r)) : 0;
-  const uint n = hi > lo ? hi - lo : 0, used = max(1u, min(a.splits, n / ATTN_SPLIT_POS));
+  const uint n = hi > lo ? hi - lo : 0, used = max(1u, min(a.splits, n / ATTN_REL_SPLIT_POS));
   const uint b0 = split < used ? lo + uint(u64(n) * split / used) : hi;
   const uint b1 = split < used ? lo + uint(u64(n) * (split + 1) / used) : hi;
   const auto dst = [&](uint g) { return partial + ((u64(r) * a.heads + h0 + g) * a.splits + split) * a.partial_stride; };
