@@ -114,16 +114,23 @@ void deq_q3_k(bytes_in b, int c, thread float* y) {
 // f = 2 (c % 4) and f + 1, every item j and e; Q3_K's value bit for bit, deq_q3_k's f32 expression (d times the
 // scale, times code - 4). The fast kernels read it in place; this serves the others (embed, dequant, prefill).
 void deq_nq3(bytes_in b, int c, thread float* y) {
-  const uint u = uint(c) / 4, m = uint(c) % 4, h = u % 2;
-  const uint2 sc = nq3_scales(b + nq3_scales_at(u), h);
+  const uint u = uint(c) / 4, m = uint(c) % 4;
+  const uint2 sc = nq3_scales(b + nq3_scales_at(u), u % 2);
   const float d = h16(b + nq3_d_at(u / 2));
-  for (uint t = 0; t < 32; ++t) {
-    const uint f = 2 * m + t / 16, j = t % 16 / 4, e = t % 4, P = 2 * f + e / 2, hi = 16 * (e % 2);
+  // Groups f = 2 m and 2 m + 1 (inputs 16 f .. + 15 of the unit) take one scale each.
+  const float dl[2] = {d * float(int(as_type<uchar4>(m < 2 ? sc.x : sc.y)[2 * m % 4]) - 32),
+                       d * float(int(as_type<uchar4>(m < 2 ? sc.x : sc.y)[2 * m % 4 + 1]) - 32)};
+  for (uint j = 0; j < 4; ++j) {  // item j: elements 16 ff + 4 j + e of the sub-block, its three words once
     device const uint* cw = (device const uint*)(b + nq3_codes_at(u, j));
-    const uint code = P < 15 ? cw[P / 5] >> (3 * (P % 5) + hi) & 7
-                             : (cw[0] >> (15 + hi) & 1) | (cw[1] >> (15 + hi) & 1) << 1 | (cw[2] >> (15 + hi) & 1) << 2;
-    const float dl = d * float(int(as_type<uchar4>(f < 4 ? sc.x : sc.y)[f % 4]) - 32);
-    y[t] = dl * float(int(code) - 4);
+    const uint w0 = cw[0], w1 = cw[1], w2 = cw[2];
+    for (uint ff = 0; ff < 2; ++ff)
+      for (uint e = 0; e < 4; ++e) {
+        const uint P = 4 * m + 2 * ff + e / 2, hi = 16 * (e % 2);
+        const uint w = P < 5 ? w0 : P < 10 ? w1 : w2;
+        const uint code = P < 15 ? w >> (3 * (P % 5) + hi) & 7
+                                 : (w0 >> (15 + hi) & 1) | (w1 >> (15 + hi) & 1) << 1 | (w2 >> (15 + hi) & 1) << 2;
+        y[16 * ff + 4 * j + e] = dl[ff] * float(int(code) - 4);
+      }
   }
 }
 
