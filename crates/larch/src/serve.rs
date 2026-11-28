@@ -30,7 +30,7 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
     io::{self, BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream, ToSocketAddrs},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, PoisonError,
         mpsc::{self, RecvTimeoutError},
@@ -78,7 +78,8 @@ const RECENT_ROWS: usize = 50;
 /// `larch serve` options.
 #[derive(Args)]
 pub struct Options {
-    /// GGUF to load.
+    /// GGUF to load: a path, a file in Larch's models folder, an Ollama model (`qwen3.5:9b`), or a
+    /// file name another app downloaded, read in place.
     #[arg(short = 'm', long)]
     pub model: PathBuf,
     /// Explicit reference/debug mode.
@@ -125,22 +126,28 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
         "--host {} is reachable from other machines: set LARCH_API_KEY first",
         opts.host
     );
-    let name = opts.name.clone().unwrap_or_else(|| {
-        let stem = opts.model.file_stem().map(|s| s.to_string_lossy());
-        stem.map_or("larch".into(), String::from)
-    });
+    let model = crate::find_model(&opts.model)?;
+    if model != opts.model {
+        writeln!(
+            err,
+            "larch: {} is {}",
+            opts.model.display(),
+            model.display()
+        )?;
+    }
+    let name = served_name(&opts.model, &model, opts.name.as_deref());
     let device = if opts.cpu {
         larch_kernels::CPU
     } else {
         opts.device.unwrap_or(0)
     };
     // The facade keeps only the compiled template; the XML body is read off its source.
-    let file = File::open(&opts.model).with_context(|| opts.model.display().to_string())?;
+    let file = File::open(&model).with_context(|| model.display().to_string())?;
     let gguf = Gguf::read(BufReader::new(&file), file.metadata()?.len())?;
     let template = gguf.get("tokenizer.chat_template").and_then(|t| t.as_str());
     let xml = template.is_some_and(toolcall::xml_body);
     drop(gguf);
-    let mut load = LoadOptions::new(opts.model, device);
+    let mut load = LoadOptions::new(model, device);
     load.on_fault = larch_engine::OnFault::Exit;
     load.knob_overrides = opts
         .set
@@ -178,6 +185,17 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
     };
     serve(&server, listener);
     Ok(())
+}
+
+/// The name `/v1/models` lists for `-m model`, found at `path`: `name` (`--name`) when given, else
+/// the name the model was found by (an Ollama model's file name is a hash), else the file name
+/// without `.gguf`.
+pub(crate) fn served_name(model: &Path, path: &Path, name: Option<&str>) -> String {
+    match name {
+        Some(name) => name.to_owned(),
+        None if model != path => model.to_string_lossy().into_owned(),
+        None => (path.file_stem()).map_or("larch".into(), |s| s.to_string_lossy().into_owned()),
+    }
 }
 
 /// A request's tools as [`Server::tools`] settles them: the tools to render, the format their calls

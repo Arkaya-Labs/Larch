@@ -1,0 +1,327 @@
+//! `larch launch`: one command runs a coding agent on a local model. It uses the `larch serve`
+//! already listening on the port, or starts one that lives as long as the agent, then runs the
+//! agent with the settings that point it there. Several agents launched on one port share one
+//! server, which batches them in one engine. The user's own configuration files are never edited:
+//! each agent gets its settings through its environment or its command line.
+
+use std::{
+    env,
+    ffi::OsString,
+    io::{self, Read, Write},
+    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, bail};
+use clap::Args;
+use serde_json::{Value, json};
+
+use crate::supervise::{ADDR_VAR, Event, tee_stderr};
+
+/// A local server answers at once; a port with nothing on it refuses at once.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// `larch launch` options.
+#[derive(Args)]
+pub struct Options {
+    /// The agent: `claude` (Claude Code), `codex` (Codex CLI) or `opencode`.
+    #[arg(value_parser = ["claude", "codex", "opencode"])]
+    pub agent: String,
+    /// The model to serve when no `larch serve` runs on the port, as `larch serve -m` takes it (a
+    /// path, a file in Larch's models folder, an Ollama model such as `qwen3.5:9b`, or a file name
+    /// another app downloaded). With a server running, it must be the model that server serves.
+    #[arg(short = 'm', long)]
+    pub model: Option<PathBuf>,
+    /// The port of the `larch serve` to use or start, on 127.0.0.1.
+    #[arg(long, default_value_t = 8080)]
+    pub port: u16,
+    /// Arguments passed to the agent, after `--`.
+    #[arg(last = true)]
+    pub args: Vec<OsString>,
+}
+
+/// Runs the agent to its end and returns its exit code. A server this command started stops with
+/// it, however this process ends: the server is tied to it as `larch supervise` ties its child.
+pub fn run(opts: Options, err: &mut impl Write) -> Result<i32> {
+    let key = env::var("LARCH_API_KEY").ok().filter(|k| !k.is_empty());
+    let mut started = None;
+    let name = match (served(opts.port, key.as_deref())?, &opts.model) {
+        (Some(name), None) => name,
+        (Some(name), Some(model)) => {
+            let path = crate::find_model(model)?;
+            let wanted = crate::serve::served_name(model, &path, None);
+            if name != wanted {
+                bail!(
+                    "larch serve on port {} serves {name}, not {wanted}: stop it, leave out -m, \
+                     or pass another --port",
+                    opts.port
+                );
+            }
+            name
+        }
+        (None, None) => bail!(
+            "no larch serve on port {}: pass -m with the model to serve (a path, or a name such \
+             as qwen3.5:9b)",
+            opts.port
+        ),
+        (None, Some(model)) => {
+            started = Some(start(model, opts.port, err)?);
+            served(opts.port, key.as_deref())?
+                .context("larch serve started but its /v1/models lists no model")?
+        }
+    };
+    let base = format!("http://127.0.0.1:{}", opts.port);
+    writeln!(err, "larch: {} on {name} at {base}", opts.agent)?;
+    let mut agent = agent_command(&opts.agent, &base, &name, key.as_deref());
+    agent.args(&opts.args);
+    let status = match agent.status() {
+        Ok(status) => status,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            bail!(
+                "{} is not on PATH; {}",
+                opts.agent,
+                install_hint(&opts.agent)
+            )
+        }
+        Err(e) => return Err(e).with_context(|| format!("running {}", opts.agent)),
+    };
+    if let Some((guard, mut server)) = started {
+        // The server exits once its guard connection closes; reap it.
+        drop(guard);
+        server.wait()?;
+    }
+    // A signal ending the agent is the shell's 128 + its number; one code is enough here.
+    Ok(status.code().unwrap_or(1))
+}
+
+/// The model `larch serve` on 127.0.0.1:`port` lists, None when nothing listens there. Something
+/// else on the port is an error, never a server to use.
+fn served(port: u16, key: Option<&str>) -> Result<Option<String>> {
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let Ok(mut conn) = TcpStream::connect_timeout(&addr, PROBE_TIMEOUT) else {
+        return Ok(None);
+    };
+    conn.set_read_timeout(Some(PROBE_TIMEOUT))?;
+    let auth = key.map_or(String::new(), |k| format!("Authorization: Bearer {k}\r\n"));
+    write!(
+        conn,
+        "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth}Connection: close\r\n\r\n"
+    )?;
+    let mut reply = String::new();
+    // Capped: whatever else listens there may never stop talking.
+    let read = (&mut conn).take(1 << 20).read_to_string(&mut reply);
+    let id = read.ok().and_then(|_| {
+        let (head, body) = reply.split_once("\r\n\r\n")?;
+        let ok = head.starts_with("HTTP/1.1 200");
+        let json: Value = serde_json::from_str(body).ok().filter(|_| ok)?;
+        json["data"][0]["id"].as_str().map(String::from)
+    });
+    match id {
+        Some(id) => Ok(Some(id)),
+        None if reply.starts_with("HTTP/1.1 401") => {
+            bail!("larch serve on port {port} refused the key: set LARCH_API_KEY to its key")
+        }
+        None => bail!("port {port} is in use by something other than larch serve: pass --port"),
+    }
+}
+
+/// Starts `larch serve -m model` on `port` and waits until it is ready, with its stderr on ours.
+/// The returned listener is its guard: the server exits once the listener is gone.
+fn start(
+    model: &Path,
+    port: u16,
+    err: &mut impl Write,
+) -> Result<(TcpListener, std::process::Child)> {
+    let guard = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    writeln!(
+        err,
+        "larch: starting larch serve -m {} --port {port}",
+        model.display()
+    )?;
+    let mut server = Command::new(env::current_exe()?)
+        .arg("serve")
+        .arg("-m")
+        .arg(model)
+        .args(["--port", &port.to_string()])
+        .env(ADDR_VAR, guard.local_addr()?.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("starting larch serve")?;
+    let stderr = server.stderr.take().context("larch serve's stderr")?;
+    let (tx, ready) = mpsc::channel();
+    let begun = Instant::now();
+    thread::Builder::new()
+        .name("larch-serve-stderr".into())
+        .spawn(move || tee_stderr(stderr, begun, &tx))?;
+    // The sender goes with the thread, at the server's last stderr byte: it exited unready.
+    if !matches!(ready.recv(), Ok(Event::Ready(_))) {
+        let status = server.wait()?;
+        bail!("larch serve exited before it was ready ({status})");
+    }
+    Ok((guard, server))
+}
+
+/// The command that runs `agent` against the server at `base` serving `name`.
+fn agent_command(agent: &str, base: &str, name: &str, key: Option<&str>) -> Command {
+    let mut cmd = Command::new(agent);
+    match agent {
+        // Claude Code as an LLM gateway client, as the top of serve.rs explains:
+        // code.claude.com/docs/en/llm-gateway.
+        "claude" => {
+            cmd.env("ANTHROPIC_BASE_URL", base)
+                .env("ANTHROPIC_AUTH_TOKEN", key.unwrap_or("larch"))
+                .env("ANTHROPIC_DEFAULT_OPUS_MODEL", name)
+                .env("ANTHROPIC_DEFAULT_SONNET_MODEL", name)
+                .env("ANTHROPIC_DEFAULT_HAIKU_MODEL", name)
+                .env("CLAUDE_CODE_ATTRIBUTION_HEADER", "0");
+        }
+        // A model provider through Codex's `-c` overrides (codex-rs/utils/cli/src/config_override.rs:
+        // dotted keys, TOML values). Codex speaks only the Responses API (`wire_api`'s one value,
+        // codex-rs/model-provider-info).
+        "codex" => {
+            let set = |k: &str, v: &str| ["-c".to_owned(), format!("{k}={}", json!(v))];
+            cmd.args(set("model_provider", "larch"))
+                .args(set("model_providers.larch.name", "Larch"))
+                .args(set("model_providers.larch.base_url", &format!("{base}/v1")))
+                .args(set("model", name));
+            if key.is_some() {
+                cmd.args(set("model_providers.larch.env_key", "LARCH_API_KEY"));
+            }
+        }
+        // An OpenAI-compatible provider as OpenCode's provider docs configure llama-server
+        // (opencode.ai/docs/providers), inline through OPENCODE_CONFIG_CONTENT (opencode.ai/docs/config).
+        _ => {
+            let mut options = json!({ "baseURL": format!("{base}/v1") });
+            if let Some(key) = key {
+                options["apiKey"] = json!(key);
+            }
+            let config = json!({
+                "provider": { "larch": {
+                    "npm": "@ai-sdk/openai-compatible",
+                    "name": "Larch",
+                    "options": options,
+                    "models": { name: { "name": name } },
+                }},
+                "model": format!("larch/{name}"),
+            });
+            cmd.env("OPENCODE_CONFIG_CONTENT", config.to_string());
+        }
+    }
+    cmd
+}
+
+/// How to install `agent`, from its own install instructions.
+fn install_hint(agent: &str) -> &'static str {
+    match agent {
+        "claude" => "install Claude Code: https://code.claude.com/docs/en/setup",
+        "codex" => "install Codex CLI: npm install -g @openai/codex",
+        _ => "install OpenCode: https://opencode.ai/docs",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env_of(cmd: &Command, key: &str) -> Option<String> {
+        let mut envs = cmd.get_envs();
+        let value = envs.find(|(k, _)| *k == key)?.1?;
+        Some(value.to_string_lossy().into_owned())
+    }
+
+    #[test]
+    fn claude_points_every_model_at_the_server() {
+        let cmd = agent_command("claude", "http://127.0.0.1:9", "qwen3.5:9b", None);
+        assert_eq!(cmd.get_program(), "claude");
+        assert_eq!(
+            env_of(&cmd, "ANTHROPIC_BASE_URL").unwrap(),
+            "http://127.0.0.1:9"
+        );
+        assert_eq!(env_of(&cmd, "ANTHROPIC_AUTH_TOKEN").unwrap(), "larch");
+        for tier in ["OPUS", "SONNET", "HAIKU"] {
+            let var = format!("ANTHROPIC_DEFAULT_{tier}_MODEL");
+            assert_eq!(env_of(&cmd, &var).unwrap(), "qwen3.5:9b");
+        }
+        assert_eq!(env_of(&cmd, "CLAUDE_CODE_ATTRIBUTION_HEADER").unwrap(), "0");
+        let keyed = agent_command("claude", "http://127.0.0.1:9", "m", Some("k"));
+        assert_eq!(env_of(&keyed, "ANTHROPIC_AUTH_TOKEN").unwrap(), "k");
+    }
+
+    #[test]
+    fn codex_gets_a_provider_on_its_command_line() {
+        let args = |key| {
+            let cmd = agent_command("codex", "http://127.0.0.1:9", "m", key);
+            (cmd.get_args().map(|a| a.to_string_lossy().into_owned())).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            args(None),
+            [
+                "-c",
+                r#"model_provider="larch""#,
+                "-c",
+                r#"model_providers.larch.name="Larch""#,
+                "-c",
+                r#"model_providers.larch.base_url="http://127.0.0.1:9/v1""#,
+                "-c",
+                r#"model="m""#,
+            ]
+        );
+        assert_eq!(
+            args(Some("k")).last().unwrap(),
+            r#"model_providers.larch.env_key="LARCH_API_KEY""#
+        );
+    }
+
+    #[test]
+    fn opencode_gets_an_inline_provider() {
+        let cmd = agent_command("opencode", "http://127.0.0.1:9", "m", Some("k"));
+        let config: Value =
+            serde_json::from_str(&env_of(&cmd, "OPENCODE_CONFIG_CONTENT").unwrap()).unwrap();
+        assert_eq!(config["model"], "larch/m");
+        let larch = &config["provider"]["larch"];
+        assert_eq!(larch["npm"], "@ai-sdk/openai-compatible");
+        assert_eq!(larch["options"]["baseURL"], "http://127.0.0.1:9/v1");
+        assert_eq!(larch["options"]["apiKey"], "k");
+        assert_eq!(larch["models"]["m"]["name"], "m");
+    }
+
+    /// A one-shot server on a free port that answers every request with `reply`.
+    fn answering(reply: &'static str) -> u16 {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut head = [0u8; 1024];
+            let _ = conn.read(&mut head);
+            conn.write_all(reply.as_bytes()).unwrap();
+        });
+        port
+    }
+
+    #[test]
+    fn a_running_server_is_found_and_anything_else_refused() {
+        let larch = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n\
+                     {\"object\":\"list\",\"data\":[{\"id\":\"m12\",\"object\":\"model\"}]}";
+        assert_eq!(
+            served(answering(larch), None).unwrap().as_deref(),
+            Some("m12")
+        );
+        let other = "HTTP/1.1 404 Not Found\r\n\r\nnope";
+        let e = served(answering(other), None).unwrap_err().to_string();
+        assert!(e.contains("something other than larch serve"), "{e}");
+        let locked = "HTTP/1.1 401 Unauthorized\r\n\r\n{}";
+        let e = served(answering(locked), None).unwrap_err().to_string();
+        assert!(e.contains("LARCH_API_KEY"), "{e}");
+        // A port nothing listens on: bound, then let go.
+        let free = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        assert_eq!(served(port, None).unwrap(), None);
+    }
+}

@@ -24,7 +24,7 @@ const FAULT_EXIT: i32 = 3;
 pub const READY_LINE: &str = "larch: ready";
 
 /// Set by `run` for its child: the address of the supervisor's guard listener.
-const ADDR_VAR: &str = "LARCH_SUPERVISOR_ADDR";
+pub(crate) const ADDR_VAR: &str = "LARCH_SUPERVISOR_ADDR";
 /// How long a child waits to reach its supervisor's guard before giving up.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -62,7 +62,7 @@ fn next_delay(
 }
 
 /// What `run` waits on while a child runs.
-enum Event {
+pub(crate) enum Event {
     /// The child printed `READY_LINE`, this long after its spawn.
     Ready(Duration),
     /// The child exited: its status, and the wall-clock time and instant when `wait()` returned.
@@ -71,7 +71,7 @@ enum Event {
 
 /// Copies the child's stderr to ours and sends `Event::Ready` on the first `READY_LINE`; returns
 /// its last non-empty line.
-fn tee_stderr(
+pub(crate) fn tee_stderr(
     stderr: ChildStderr,
     start: Instant,
     ready_tx: &mpsc::Sender<Event>,

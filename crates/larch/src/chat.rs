@@ -27,7 +27,8 @@ use crate::{
 /// CLI chat options; sampling defaults are resolved by the facade at each turn.
 #[derive(Args)]
 pub struct Options {
-    /// GGUF to load.
+    /// GGUF to load: a path, a file in Larch's models folder, an Ollama model (`qwen3.5:9b`), or a
+    /// file name another app downloaded, read in place.
     #[arg(short = 'm', long)]
     pub model: PathBuf,
     /// DFlash drafter GGUF for the model, or `mtp` for its own MTP block (speculative decoding);
@@ -941,7 +942,7 @@ pub fn run(
     err: &mut impl Write,
 ) -> Result<()> {
     let mut load = LoadOptions::new(
-        opts.model,
+        crate::find_model(&opts.model)?,
         if opts.cpu {
             larch_kernels::CPU
         } else {

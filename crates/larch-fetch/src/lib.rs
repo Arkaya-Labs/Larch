@@ -19,6 +19,9 @@ use std::{
     time::Duration,
 };
 
+mod models;
+pub use models::{find_model, model_files, ollama_models, other_model_dirs, split_part};
+
 const CHUNK: u64 = 4 << 20;
 
 /// Whether a canonical executable belongs to an installation and must hold its lock.

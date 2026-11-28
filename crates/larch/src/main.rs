@@ -24,6 +24,8 @@ enum Cmd {
     },
     /// Serve the model over OpenAI's and Anthropic's HTTP APIs.
     Serve(larch::serve::Options),
+    /// Run a coding agent (Claude Code, Codex CLI, OpenCode) on a model `larch serve` serves.
+    Launch(larch::launch::Options),
     /// The fixed benchmark against llama.cpp and Ollama (architecture 16).
     Bench(larch::bench::Options),
     /// llama.cpp's teacher-forced dump against the engine in each D16 mode; exit 0 pass, 1 gate
@@ -94,6 +96,7 @@ fn main() -> anyhow::Result<()> {
             let _install_lock = larch_fetch::hold_install_lock()?;
             larch::serve::run(opts, &mut io::stderr())
         }
+        Cmd::Launch(opts) => std::process::exit(larch::launch::run(opts, &mut io::stderr())?),
         Cmd::Bench(opts) => {
             let _install_lock = larch_fetch::hold_install_lock()?;
             larch::bench::run(opts, &mut io::stdout().lock())
