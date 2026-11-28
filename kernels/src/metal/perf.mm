@@ -56,6 +56,7 @@ void usage() {
   std::puts("  metal_perf linear --device ORDINAL --format FORMAT --m ROWS --n COLS --k WIDTH --iterations COUNT");
   std::puts("  metal_perf attn-decode --device ORDINAL --rows ROWS --seq-len TOKENS --heads HEADS --kv-heads HEADS "
             "--head-dim DIM --splits 0..16 --scale SCALE --iterations COUNT");
+  std::puts("  metal_perf attn-rel-decode (attn-decode's options) --window 0|TOKENS");
   std::puts("  metal_perf attn-prefill --device ORDINAL --rows CHUNK --seq-len TOKENS --heads HEADS --kv-heads HEADS "
             "--head-dim DIM --scale SCALE --iterations COUNT");
   std::puts("  metal_perf sample --device ORDINAL --rows ROWS --vocab IDS --top-k 0..64 --iterations COUNT");
@@ -69,7 +70,7 @@ arguments parse_arguments(int argc, char** argv) {
   if (parsed.mode != "copy" && parsed.mode != "mmvq" && parsed.mode != "st" && parsed.mode != "mmvq-id" && parsed.mode != "add" && parsed.mode != "dequant" &&
       parsed.mode != "attn-decode" &&
       parsed.mode != "attn-prefill" && parsed.mode != "gemm" && parsed.mode != "linear" && parsed.mode != "sample" &&
-      parsed.mode != "gemm-f32")
+      parsed.mode != "gemm-f32" && parsed.mode != "attn-rel-decode")
     fail("unknown measurement mode '" + parsed.mode + "'");
   for (int index = 2; index < argc; ++index) {
     const std::string flag = argv[index];
@@ -864,9 +865,16 @@ void run_linear(const arguments& parsed) {
               flops / double(elapsed_ns) / 1000.0);
 }
 
-void run_attention(const arguments& parsed) {
-  require_only(parsed, {"--device", "--rows", "--seq-len", "--heads", "--kv-heads", "--head-dim", "--splits",
-                        "--scale", "--iterations"});
+// attn-decode: larch_attn_decode; attn-rel-decode: larch_attn_rel's decode form at the same shape, with inkling2's
+// relative bias (n_rel 32, extent 1,024), sinks and --window.
+void run_attention(const arguments& parsed, bool rel) {
+  if (rel)
+    require_only(parsed, {"--device", "--rows", "--seq-len", "--heads", "--kv-heads", "--head-dim", "--splits",
+                          "--scale", "--iterations", "--window"});
+  else
+    require_only(parsed, {"--device", "--rows", "--seq-len", "--heads", "--kv-heads", "--head-dim", "--splits",
+                          "--scale", "--iterations"});
+  const uint64_t window = rel ? bounded(parsed, "--window", 0, 8192) : 0;
   const uint64_t ordinal = bounded(parsed, "--device", 0, std::numeric_limits<int32_t>::max());
   const uint64_t rows = bounded(parsed, "--rows", 1, 16);
   const uint64_t sequence_length = bounded(parsed, "--seq-len", 1, 8192);
@@ -921,13 +929,26 @@ void run_attention(const arguments& parsed) {
   const larch_tensor seq_lens = tensor(lens_buffer, LARCH_I32, 1, {dimension(rows, "--rows")}, {1});
   const larch_kv_pool pool = {key_buffer, value_buffer, static_cast<uint32_t>(rows * blocks), static_cast<uint32_t>(block_tokens),
                                1, static_cast<uint32_t>(kv_heads), static_cast<uint32_t>(head_dim), LARCH_F16, 0};
-  check(larch_attn_decode(run.stream, &q, &pool, &block_table, &seq_lens, static_cast<uint32_t>(splits), scale, &out),
-        run.device, "attn-decode warmup");
-  run.sync("attn-decode warmup");
+  constexpr int64_t n_rel = 32, extent = 1024;
+  const int64_t r = dimension(rows, "--rows"), h = dimension(heads, "--heads");
+  const uint64_t rel_bytes = uint64_t(r * h * n_rel * 2 + extent * n_rel * 4 + r * h * 4);
+  larch_buffer* rel_buffer = run.allocate(rel_bytes, "attn_rel extras");
+  run.zero(rel_buffer, rel_bytes, "attn_rel extras upload");
+  const larch_tensor rel_q = tensor(rel_buffer, LARCH_F16, 3, {r, h, n_rel}, {h * n_rel, n_rel, 1});
+  larch_tensor rel_w = tensor(rel_buffer, LARCH_F32, 2, {extent, n_rel}, {n_rel, 1}),
+               sink = tensor(rel_buffer, LARCH_F32, 2, {r, h}, {h, 1});
+  rel_w.offset = uint64_t(r * h * n_rel * 2);
+  sink.offset = rel_w.offset + uint64_t(extent * n_rel * 4);
+  const auto call = [&] {
+    return rel ? larch_attn_rel(run.stream, &q, &pool, &block_table, &seq_lens, nullptr, nullptr, &rel_q, &rel_w, &sink,
+                                static_cast<uint32_t>(window), static_cast<uint32_t>(splits), scale, &out)
+               : larch_attn_decode(run.stream, &q, &pool, &block_table, &seq_lens, static_cast<uint32_t>(splits), scale,
+                                   &out);
+  };
+  check(call(), run.device, "attention warmup");
+  run.sync("attention warmup");
   const uint64_t elapsed_ns = gpu_elapsed(run, [&] {
-    for (uint64_t iteration = 0; iteration < iterations; ++iteration)
-      check(larch_attn_decode(run.stream, &q, &pool, &block_table, &seq_lens, static_cast<uint32_t>(splits), scale, &out),
-            run.device, "larch_attn_decode");
+    for (uint64_t iteration = 0; iteration < iterations; ++iteration) check(call(), run.device, "attention");
   });
   const uint64_t kv_bytes_per_iteration =
       product(product(product(product(rows, heads, "attention rows and heads"), sequence_length, "attention positions"), head_dim,
@@ -936,9 +957,10 @@ void run_attention(const arguments& parsed) {
   const uint64_t logical_kv_bytes = product(kv_bytes_per_iteration, iterations, "attention logical key/value bytes");
   const uint64_t decoded_rows = product(rows, iterations, "attention decoded rows");
   const double rows_per_second = static_cast<double>(decoded_rows) * 1e9 / static_cast<double>(elapsed_ns);
-  std::printf("mode=attn-decode device=%llu rows=%llu seq_len=%llu heads=%llu kv_heads=%llu head_dim=%llu splits=%llu "
+  std::printf("mode=%s device=%llu rows=%llu seq_len=%llu heads=%llu kv_heads=%llu head_dim=%llu splits=%llu "
               "iterations=%llu gpu_ns=%llu logical_kv_gbps=%.6f decoded_rows_per_s=%.6f\n",
-              static_cast<unsigned long long>(ordinal), static_cast<unsigned long long>(rows),
+              rel ? "attn-rel-decode" : "attn-decode", static_cast<unsigned long long>(ordinal),
+              static_cast<unsigned long long>(rows),
               static_cast<unsigned long long>(sequence_length), static_cast<unsigned long long>(heads),
               static_cast<unsigned long long>(kv_heads), static_cast<unsigned long long>(head_dim),
               static_cast<unsigned long long>(splits), static_cast<unsigned long long>(iterations),
@@ -1064,7 +1086,7 @@ int main(int argc, char** argv) {
       else if (parsed.mode == "gemm-f32") run_gemm(parsed, true);
       else if (parsed.mode == "linear") run_linear(parsed);
       else if (parsed.mode == "sample") run_sample(parsed);
-      else run_attention(parsed);
+      else run_attention(parsed, parsed.mode == "attn-rel-decode");
       return 0;
     } catch (const std::exception& error) {
       std::fprintf(stderr, "metal_perf: %s\n", error.what());
