@@ -17,6 +17,8 @@ const ROWS: u32 = 64;
 const BLOCK: i64 = 16;
 const CTX: i64 = 512;
 const SEQS: u32 = 5;
+/// Prompts in flight in the GGUF gate's `parallel` mode (D16's eight).
+const PARALLEL: usize = 8;
 /// The generated models' seed and the sha256 of their bytes, which the committed dumps were made from.
 const SEED: u64 = 7;
 const TINY_SHA256: &str = "68f4332972f4a574326b547b32d9d615c83d81b81d2309b249e25ebf068ec300";
@@ -520,16 +522,72 @@ fn write_tiny_ggufs() {
     std::fs::write(dir.join("tiny-nvfp4.gguf"), tiny::inkling_gguf_nvfp4(SEED)).unwrap();
 }
 
+/// Step times of an `inkling2_loop` GGUF on a device: each of 1 and 8 sequences prefilled to
+/// LARCH_STEP_CONTEXT positions (default 1,024) in 64-row chunks, then LARCH_STEP_DECODES decode steps (default
+/// 32) of a row each; prints the median prefill chunk and decode step, logits download included (as the
+/// engine's sampler reads them). For the speed briefs' before and after, not a gate.
+///   LARCH_ORACLE_GGUF=<gguf> LARCH_ORACLE_DEVICE=<ordinal>
+///   cargo test --release -p larch-model --test inkling -- --ignored --nocapture gguf_step_times
+#[test]
+#[ignore = "needs an inkling2_loop GGUF: LARCH_ORACLE_GGUF"]
+fn gguf_step_times() {
+    let num = |k: &str, d: usize| std::env::var(k).map_or(d, |v| v.parse().unwrap());
+    let gguf = PathBuf::from(std::env::var("LARCH_ORACLE_GGUF").unwrap());
+    let ordinal = std::env::var("LARCH_ORACLE_DEVICE").map_or(CPU, |o| o.parse().unwrap());
+    let (ctx, decodes) = (
+        num("LARCH_STEP_CONTEXT", 1024),
+        num("LARCH_STEP_DECODES", 32),
+    );
+    let median = |mut v: Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
+    for seqs in [1usize, 8] {
+        let mut run = Run::on(&gguf, ordinal, (ctx + decodes) as i64, seqs as u32);
+        let mut chunks = Vec::new();
+        for s in 0..seqs {
+            run.model.reset_state(&run.s, s as u32).unwrap();
+            let toks = tokens(ctx, s as i32);
+            for start in (0..ctx).step_by(ROWS as usize) {
+                let end = (start + ROWS as usize).min(ctx);
+                let t = std::time::Instant::now();
+                run.step(&[prefill(s as i32, start as i32, &toks[start..end])]);
+                chunks.push(t.elapsed().as_secs_f64() * 1e3);
+            }
+        }
+        let mut steps = Vec::new();
+        for i in 0..decodes {
+            let parts: Vec<Part> = (0..seqs)
+                .map(|s| decode(s as i32, (ctx + i) as i32, (i % 256) as i32))
+                .collect();
+            let t = std::time::Instant::now();
+            run.step(&parts);
+            steps.push(t.elapsed().as_secs_f64() * 1e3);
+        }
+        eprintln!(
+            "{seqs} sequences at {ctx} positions: prefill chunk of {ROWS} rows {:.1} ms (median of {}), decode step {:.2} ms (median of {decodes}): {:.1} tok/s",
+            median(chunks.clone()),
+            chunks.len(),
+            median(steps.clone()),
+            seqs as f64 * 1e3 / median(steps)
+        );
+    }
+}
+
 /// m15 (or another `inkling2_loop` GGUF) against its llama-logits dump, by the gate of
 /// [`prefill_matches_llama_cpp`] with the calibrated bound and margin given (oracle-calibrate's), each prompt
-/// one prefill in 64-row chunks from a reset state. LARCH_ORACLE_DEVICE (an ordinal) runs it on a GPU; the CPU
-/// reference takes hours on m15. LARCH_ORACLE_PROMPTS caps the prompts.
+/// from a reset state in one of D16's ways (LARCH_ORACLE_MODE): `prefill` (the default), 64-row chunks;
+/// `chunked`, 16-row chunks (a draft check's width); `decode`, one token a step through the decode rows;
+/// `parallel`, [`PARALLEL`] prompts in flight in their own slots, a decode row each a step. Each step's rows
+/// shrink to their top 64 as they arrive, so a long prompt never holds its whole logits.
+/// LARCH_ORACLE_DEVICE (an ordinal) runs it on a GPU; the CPU reference takes hours on m15.
+/// LARCH_ORACLE_PROMPTS caps the prompts.
 ///   LARCH_ORACLE_GGUF=<gguf> LARCH_ORACLE_DUMP=<dump.jsonl> LARCH_ORACLE_BOUND=<bound>
-///   LARCH_ORACLE_MARGIN=<nats> [LARCH_ORACLE_DEVICE=<ordinal>]
-///   cargo test --release -p larch-model --test inkling -- --ignored --nocapture gguf_prefill
+///   LARCH_ORACLE_MARGIN=<nats> [LARCH_ORACLE_DEVICE=<ordinal>] [LARCH_ORACLE_MODE=<mode>]
+///   cargo test --release -p larch-model --test inkling -- --ignored --nocapture gguf_matches
 #[test]
 #[ignore = "needs an inkling2_loop GGUF and its llama-logits dump: LARCH_ORACLE_GGUF and LARCH_ORACLE_DUMP"]
-fn gguf_prefill_matches_llama_cpp() {
+fn gguf_matches_llama_cpp() {
     let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k} is not set"));
     let gguf = PathBuf::from(env("LARCH_ORACLE_GGUF"));
     let f = File::open(env("LARCH_ORACLE_DUMP")).unwrap();
@@ -544,19 +602,47 @@ fn gguf_prefill_matches_llama_cpp() {
         Ok(d.prompts.len())
     );
     let ordinal = std::env::var("LARCH_ORACLE_DEVICE").map_or(CPU, |o| o.parse().unwrap());
+    let mode = std::env::var("LARCH_ORACLE_MODE").unwrap_or_else(|_| "prefill".into());
+    let (chunk, seqs) = match mode.as_str() {
+        "prefill" => (ROWS as usize, 1),
+        "chunked" => (16, 1),
+        "decode" => (1, 1),
+        "parallel" => (1, PARALLEL),
+        m => panic!("LARCH_ORACLE_MODE {m}: prefill, chunked, decode or parallel"),
+    };
     let longest = d.prompts.iter().map(|p| p.tokens.len()).max().unwrap_or(1) as i64;
-    let mut run = Run::on(&gguf, ordinal, longest, 1);
-    let rows: Vec<Vec<Top>> = d
+    let mut run = Run::on(&gguf, ordinal, longest, seqs as u32);
+    let toks: Vec<Vec<i32>> = d
         .prompts
         .iter()
-        .map(|pr| {
-            let toks: Vec<i32> = pr.tokens.iter().map(|&t| t as i32).collect();
-            run.sequence(0, &toks, ROWS as usize)
-                .iter()
-                .map(|l| top64(l))
-                .collect()
-        })
+        .map(|p| p.tokens.iter().map(|&t| t as i32).collect())
         .collect();
+    let mut rows: Vec<Vec<Top>> = vec![Vec::new(); toks.len()];
+    for (g, group) in toks.chunks(seqs).enumerate() {
+        for s in 0..group.len() {
+            run.model.reset_state(&run.s, s as u32).unwrap();
+        }
+        let len = group.iter().map(Vec::len).max().unwrap_or(0);
+        for start in (0..len).step_by(chunk) {
+            let live: Vec<(usize, &[i32])> = group
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| start < t.len())
+                .map(|(s, t)| (s, &t[start..(start + chunk).min(t.len())]))
+                .collect();
+            let parts: Vec<Part> = live
+                .iter()
+                .map(|&(s, t)| match chunk {
+                    1 => decode(s as i32, start as i32, t[0]),
+                    _ => prefill(s as i32, start as i32, t),
+                })
+                .collect();
+            let mut out = run.step(&parts).into_iter();
+            for &(s, t) in &live {
+                rows[g * seqs + s].extend(out.by_ref().take(t.len()).map(|l| top64(&l)));
+            }
+        }
+    }
     let (bound, margin): (f64, f64) = (
         env("LARCH_ORACLE_BOUND").parse().unwrap(),
         env("LARCH_ORACLE_MARGIN").parse().unwrap(),
