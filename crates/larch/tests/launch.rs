@@ -2,11 +2,9 @@
 
 use std::{
     fs,
-    io::{Read, Write},
     net::TcpListener,
     path::{Path, PathBuf},
     process::{Command, Output},
-    thread,
 };
 
 /// A folder of this test's own, empty.
@@ -108,7 +106,11 @@ fn launch_without_a_server_or_a_model_says_what_to_pass() {
 #[cfg(unix)]
 #[test]
 fn launch_runs_claude_against_a_running_server() {
-    use std::os::unix::fs::PermissionsExt;
+    use std::{
+        io::{Read, Write},
+        os::unix::fs::PermissionsExt,
+        thread,
+    };
     let home = scratch("claude");
     let bin = home.join("bin");
     fs::create_dir_all(&bin).unwrap();
