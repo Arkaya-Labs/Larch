@@ -1298,7 +1298,8 @@ larch_status mmvq_id(larch_stream* vs, const larch_tensor* w_quant, const larch_
     // ponytail: grouped only up to k = 1024 MOE_GROUP_T (qwen3moe's 2048); raise MOE_GROUP_T when a model's k does.
     // Drafter mode runs per pair at any row count, 1-row decode included, so a row's bits never depend on the rows
     // beside it (the engine's check steps send up to 32 rows a call).
-    if (s->check || pairs < MOE_GROUP_PAIRS * experts || experts > MOE_ROUTE_MAX || w.cols > 1024 * MOE_GROUP_T) {
+    const bool tiled = ks(vs).mmvq_id_mm[0][w.dtype] || ks(vs).mmvq_id_mm_sg[w.dtype];  // walk k in steps: any width
+    if (s->check || pairs < MOE_GROUP_PAIRS * experts || experts > MOE_ROUTE_MAX || (w.cols > 1024 * MOE_GROUP_T && !tiled)) {
       id<MTLComputePipelineState> narrow = w.cols < 1024 ? ks(vs).mmvq_id1n[w.dtype] : nil;
       const int64_t cols = MMVQ1_SG * (narrow ? MMVQ1N_C : MMVQ1_NR);
       if (id<MTLComputePipelineState> one = narrow ? narrow : ks(vs).mmvq_id1[w.dtype])
