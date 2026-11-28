@@ -30,8 +30,10 @@ pub struct Options {
     /// GGUF to load.
     #[arg(short = 'm', long)]
     pub model: PathBuf,
-    /// DFlash drafter GGUF for the model, or `mtp` for its own MTP block (speculative decoding);
-    /// LARCH_DRAFTER when unset.
+    /// DFlash drafter GGUF for the model, or `mtp` for its own MTP block (speculative decoding):
+    /// the load keeps it at the most guessing chats, up to four, whose memory costs no chat, else
+    /// at one, and loads without it where one would not fit on the GPU (LARCH_GUESS_CHATS sets the
+    /// count by hand); LARCH_DRAFTER when unset.
     #[arg(long)]
     pub drafter: Option<PathBuf>,
     /// A drafter kept only where it costs no chat (`--drafter` wins); LARCH_DRAFTER_AUTO if unset.

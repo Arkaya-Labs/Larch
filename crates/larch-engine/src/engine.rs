@@ -38,7 +38,8 @@ use crate::guard::{Guard, Target};
 use crate::guess::{Draft, DraftStep, drafted};
 use crate::sample::{CANDIDATES, Row, check, top};
 use crate::sched::{
-    BLOCK_TOKENS, Limits, Logit, PinnedChain, Policy, Sampled, Scheduler, Seq, StepPlan, TAP_SEATS,
+    BLOCK_TOKENS, Denied, Limits, Logit, PinnedChain, Policy, Sampled, Scheduler, Seq, StepPlan,
+    TAP_SEATS,
 };
 use crate::suffix::SuffixDrafter;
 use crate::{
@@ -78,11 +79,12 @@ pub(crate) fn check_spares(opts: &EngineOptions, block: Option<u32>) -> u32 {
     (guess_count(opts, drafted, true) + 1).min(Transformer::CHECK_ROWS)
 }
 
-/// The spare states a recurrent load with `opts` and `checks` [`check_spares`] asks for: one for
-/// each sequence a step may check ([`EngineOptions::guess_chats`]), as a check snapshots into one
-/// whatever its rows; the model holds at most [`Transformer::CHECK_SLOTS`].
-pub(crate) fn state_spares(opts: &EngineOptions, checks: u32) -> u32 {
-    checks.min(opts.guess_seqs())
+/// The spare states a recurrent load with `checks` [`check_spares`] asks for: one for each of its
+/// `chats` guessing chats, the sequences a step may check ([`EngineOptions::guess_chats`]), as a
+/// check snapshots into one whatever its rows; the model holds at most
+/// [`Transformer::CHECK_SLOTS`].
+pub(crate) fn state_spares(checks: u32, chats: u32) -> u32 {
+    checks.min(chats)
 }
 
 /// [`guess_count`] for a loaded model.
@@ -571,6 +573,23 @@ pub(crate) struct Engine {
     demand: Demand,
     /// A demand switch waits for the started requests ([`Engine::switch_seats`]).
     switch: Option<Switch>,
+    /// The stretch of steps under memory pressure, if one is on ([`Engine::watch_pressure`]).
+    pressure: Option<Pressure>,
+}
+
+/// Steps in a row whose queue waited on memory ([`Engine::watch_pressure`]): from `since` (ns),
+/// those whose first waiting request was refused KV blocks or every seat was taken, and the
+/// running sequences preempted for blocks.
+// ponytail: logged only (LARCH_PRESSURE_LOG=1), the drafter switch's trigger once a Mac replay
+// shows it holds past a second in the drafter's slow multi-chat runs and not in the others.
+#[derive(Clone, Copy, Debug)]
+struct Pressure {
+    since: u64,
+    steps: u32,
+    kv: u32,
+    seats: u32,
+    preempted: u32,
+    most_waiting: usize,
 }
 
 /// What a documents reload replaced ([`ReloadChange::documents`]).
@@ -648,6 +667,8 @@ struct Loaded {
     info: Published,
     /// The drafter, with `EngineOptions::drafter`.
     draft: Option<Draft>,
+    /// The most sequences a step checks ([`crate::sched::Scheduler::guess_chats`]).
+    guess_chats: u32,
     /// The state slots a planned load paid host layers for (`Weights::asked`); None when the
     /// loader did not plan (a custom loader, forced host layers).
     seats_planned: Option<u32>,
@@ -1643,8 +1664,14 @@ impl Loaded {
         };
         // An automatic drafter serves only where the load kept it (`larch_drafter_auto`).
         if let (Some(auto), Some(l)) = (opts.auto_drafter().cloned(), planned) {
-            opts.drafter = l.auto.is_some_and(|a| a.2).then_some(auto);
+            opts.drafter = l.auto.is_some_and(|a| a.kept).then_some(auto);
         }
+        // The sequences a step checks: a hand-set count, else the draft seats the plan took (one
+        // where no plan ran, as a custom loader's).
+        let guess_chats = match planned {
+            Some(l) if l.rows != 0 && opts.guess_auto() => l.draft_seats.max(1),
+            _ => opts.guess_seqs(),
+        };
         let chunk_cap = rows - seqs_cap;
         let chunk = &mut cfg.values[knob_id::PREFILL_CHUNK_TOKENS as usize];
         *chunk = chunk.min(chunk_cap as f64);
@@ -1674,7 +1701,7 @@ impl Loaded {
         let checks = check_spares(opts, drafter.as_ref().map(DflashDrafter::block));
         if checks > 0 {
             let model = partial.model.as_mut().expect("loaded model");
-            model.alloc_checks(s, state_spares(opts, checks))?;
+            model.alloc_checks(s, state_spares(checks, guess_chats))?;
         }
         if vision
             .as_ref()
@@ -1839,6 +1866,26 @@ impl Loaded {
                 plan.graph_arena_bytes,
             );
         }
+        // An automatic drafter's plan again at the KV blocks this fit gave (the plan's own fit
+        // reserves no scratch or graphs): against every seat's full context as they are, against
+        // the plain plan's blocks moved by as many.
+        if let Some(a) = planned.and_then(|l| l.auto).filter(|a| a.kept) {
+            let kv = |w: crate::fit::Chats| w.kv_blocks;
+            let shift = a.with.map_or(0, kv).saturating_sub(plan.kv_blocks);
+            let without = crate::fit::Chats {
+                kv_blocks: a.without.kv_blocks.saturating_sub(shift),
+                ..a.without
+            };
+            let with = a.with.map(|w| crate::fit::Chats {
+                kv_blocks: plan.kv_blocks,
+                ..w
+            });
+            let checked = crate::AutoPlan { without, ..a }.recheck(with);
+            eprintln!(
+                "larch_guess_plan,plan={:?},checked={checked:?},guess_chats={guess_chats},kv_blocks={}/{},target={}",
+                a.plan, plan.kv_blocks, without.kv_blocks, a.target
+            );
+        }
         cfg.values[knob_id::MAX_CONTEXT as usize] = f64::from(max_context);
         let fraction = &mut cfg.values[knob_id::KV_POOL_FRACTION as usize];
         if *fraction as f32 != opts.kv_pool_fraction {
@@ -1983,6 +2030,7 @@ impl Loaded {
         let free_before = before_vision.saturating_sub(vision_bytes);
         Ok(Self {
             seats_planned,
+            guess_chats,
             file,
             free_before,
             host_layers: (weights.as_ref()).map_or(0, |w| w.host_layers.load(Ordering::Relaxed)),
@@ -2212,6 +2260,7 @@ impl Engine {
             auto: !seats_asked && !documents && std::env::var_os("LARCH_EXPERT_CACHE").is_none(),
             demand: Demand::default(),
             switch: None,
+            pressure: None,
             opts,
         };
         e.warm_up();
@@ -2219,7 +2268,7 @@ impl Engine {
         e.sched.pace_decode(backend == Backend::Metal);
         e.sched.pin_mark = e.opts.pin_mark.unwrap_or(crate::sched::PIN_MARK);
         e.sched.guess_max = guess_max(&e.opts, e.loaded.as_ref().expect("loaded engine"));
-        e.sched.guess_chats = e.opts.guess_seqs() as usize;
+        e.sched.guess_chats = e.loaded.as_ref().expect("loaded engine").guess_chats as usize;
         e.sched.configure_prefix_cache(if cache_compatible {
             e.opts.prefix_cache_blocks
         } else {
@@ -3606,7 +3655,7 @@ impl Engine {
             self.sched.reset_pool(loaded.info.deployment.kv_pool_blocks);
             self.sched.set_state_slots(loaded.model.state_slots());
             self.sched.guess_max = guess_max(&opts, &loaded);
-            self.sched.guess_chats = opts.guess_seqs() as usize;
+            self.sched.guess_chats = loaded.guess_chats as usize;
             self.sched.configure_prefix_cache(if cache_compatible {
                 opts.prefix_cache_blocks
             } else {
@@ -4049,6 +4098,51 @@ impl Engine {
         }
     }
 
+    /// Follows memory pressure from `plan`, made at `now` (ns): at least two requests that never
+    /// started wait, and the first waiting one was refused KV blocks or every seat was taken, or a
+    /// running sequence was preempted for blocks. A stretch ends at the first step without it;
+    /// LARCH_PRESSURE_LOG=1 logs each one (`larch_pressure`).
+    fn watch_pressure(&mut self, plan: &StepPlan, now: u64) {
+        let waiting = self.sched.unstarted();
+        let kv = plan.denied == Some(Denied::Kv);
+        let seats = plan.denied == Some(Denied::Seats);
+        let preempted = plan.preempted_for_blocks;
+        if waiting < 2 || !(kv || seats || preempted > 0) {
+            if let Some(p) = self.pressure.take()
+                && std::env::var("LARCH_PRESSURE_LOG").is_ok_and(|v| v == "1")
+            {
+                let l = self.loaded.as_ref().expect("loaded engine");
+                eprintln!(
+                    "larch_pressure,ms={},steps={},kv={},seats={},preempted={},most_waiting={},guess_chats={},drafter={},state_slots={},kv_blocks={}",
+                    now.saturating_sub(p.since) / 1_000_000,
+                    p.steps,
+                    p.kv,
+                    p.seats,
+                    p.preempted,
+                    p.most_waiting,
+                    l.guess_chats,
+                    u8::from(l.draft.is_some()),
+                    l.model.state_slots(),
+                    l.info.deployment.kv_pool_blocks
+                );
+            }
+            return;
+        }
+        let p = self.pressure.get_or_insert(Pressure {
+            since: now,
+            steps: 0,
+            kv: 0,
+            seats: 0,
+            preempted: 0,
+            most_waiting: 0,
+        });
+        p.steps += 1;
+        p.kv += u32::from(kv);
+        p.seats += u32::from(seats);
+        p.preempted += preempted;
+        p.most_waiting = p.most_waiting.max(waiting);
+    }
+
     /// What a switch's reload would undo or stop: router deltas (applied or waiting), an open
     /// A/B or a guardrail watch, `max_batch_seqs` held under many chats (by gait or an arm), a
     /// person's reload or seats.
@@ -4193,6 +4287,7 @@ impl Engine {
             }
             None => self.sched.schedule_with(&lim, start, None),
         };
+        self.watch_pressure(&plan, start);
         // The plan's reclaims reach the ring before anything below can fail, so no span ever names
         // a ReclaimEvent that was not written.
         self.flush_spans();
@@ -9266,15 +9361,70 @@ mod tests {
             (n_auto, auto.model.state_slots()),
             (n, plain.model.state_slots())
         );
-        let (with, without, kept) = l.auto.expect("planned");
+        let a = l.auto.expect("planned");
+        let with = a.with.expect("fits with host layers");
         assert!(
-            !kept && with.host_layers > without.host_layers,
-            "{with:?} {without:?}"
+            !a.kept
+                && a.plan == crate::fit::Guessing::Plain
+                && with.host_layers > a.without.host_layers,
+            "{a:?}"
         );
-        assert!(
-            big.draft.is_some() && l_big.auto.is_some_and(|a| a.2),
-            "roomy"
-        );
+        let a = l_big.auto.expect("planned");
+        assert!(big.draft.is_some() && a.kept, "roomy: {a:?}");
+        // With the guessing chats left to the load, a roomy card takes all four.
+        if std::env::var_os("LARCH_GUESS_CHATS").is_none() {
+            assert_eq!(a.plan, crate::fit::Guessing::Keeps(4));
+            assert_eq!(
+                (big.guess_chats, big.draft.as_ref().unwrap().seats()),
+                (4, 4)
+            );
+        }
+    }
+
+    /// From a card short of the drafter's host layers to a roomy one, the load follows its plan:
+    /// without the drafter at the plain load's chats, at one guessing chat that costs state
+    /// slots, or at the most guessing chats (four on a roomy card) that cost none.
+    #[test]
+    fn a_drafter_loads_at_the_guessing_chats_memory_leaves() {
+        if std::env::var_os("LARCH_GUESS_CHATS").is_some() {
+            return; // a hand-set count plans that count only
+        }
+        use crate::fit::Guessing;
+        let (props, c, bytes, l, slot) = fake_cuda_terms();
+        let need = |beside, seats| {
+            crate::fit::serving_need(&props, &c, tiny::CTX, 0.85, beside, false, seats)
+        };
+        let short = bytes + need(reserve_at(&l, slot, 1), 1) + crate::FREE_SWING;
+        let dflash = std::env::temp_dir().join(format!("larch-sweep-{}.gguf", std::process::id()));
+        std::fs::write(&dflash, tiny::dflash_gguf(7)).unwrap();
+        let roomy = |_, _| 1 << 30;
+        let mut seen = Vec::new();
+        for before in (0..=40).step_by(4).map(|i| short + i * (2 << 20)) {
+            let (ld, _, n, l) = fake_cuda_seats(before, roomy, None, None, Some(dflash.clone()));
+            let a = l.auto.expect("planned");
+            let seats = ld.draft.as_ref().map(crate::guess::Draft::seats);
+            let slots = ld.model.state_slots();
+            match a.plan {
+                Guessing::Plain => {
+                    assert_eq!(seats, None, "{before}");
+                    assert_eq!((n, slots), (a.without.host_layers, a.without.state_slots));
+                    assert_eq!(ld.guess_chats, 1);
+                }
+                Guessing::Switchable => {
+                    assert_eq!((seats, ld.guess_chats), (Some(1), 1), "{before}");
+                    assert!(slots < a.without.state_slots && n <= a.without.host_layers);
+                }
+                Guessing::Keeps(k) => {
+                    assert_eq!((seats, ld.guess_chats), (Some(k as usize), k), "{before}");
+                    assert_eq!((n, slots), (a.without.host_layers, a.without.state_slots));
+                }
+            }
+            seen.push(a.plan);
+        }
+        std::fs::remove_file(&dflash).unwrap();
+        assert_eq!(seen.first(), Some(&Guessing::Plain), "{seen:?}");
+        assert!(seen.contains(&Guessing::Switchable), "{seen:?}");
+        assert_eq!(seen.last(), Some(&Guessing::Keeps(4)), "{seen:?}");
     }
 
     /// A hand-set seat count re-plans only a planned hybrid with host experts, and only when the
@@ -11529,14 +11679,14 @@ mod tests {
             }
         }
 
-        /// At the default of one guessing chat a recurrent load holds one spare state and a
-        /// drafter load one draft cache, the requests check one at a time (only while one
-        /// decodes), and the output is unchanged.
+        /// With the guessing chats left to the load (the default) and no plan to pick them (a
+        /// custom loader), a recurrent load holds one spare state and a drafter load one draft
+        /// cache, the requests check one at a time, and the output is unchanged.
         #[test]
         fn one_guessing_chat_holds_one_spare_and_checks_alone() {
             let chats = EngineOptions::new(PathBuf::new(), CPU).guess_chats;
             assert!(
-                chats == 1 || std::env::var_os("LARCH_GUESS_CHATS").is_some(),
+                chats == 0 || std::env::var_os("LARCH_GUESS_CHATS").is_some(),
                 "{chats}"
             );
             for seed in 0..2 {
@@ -11545,7 +11695,7 @@ mod tests {
                 let refs = refs(&reqs, &plain);
                 let (mut e, h) = engine_chats(
                     CPU,
-                    1,
+                    0,
                     Arch::Qwen35,
                     8,
                     Box::new(Oracle(refs, seed)),
@@ -11566,7 +11716,7 @@ mod tests {
             let draft = Some(Drafted::Dflash(0));
             let (e, _h) = engine_chats(
                 CPU,
-                1,
+                0,
                 Arch::Qwen35,
                 0,
                 Box::new(PromptLookup),

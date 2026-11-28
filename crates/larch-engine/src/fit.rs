@@ -391,12 +391,56 @@ pub(crate) struct Chats {
     pub(crate) kv_blocks: u32,
 }
 
-/// Whether an automatic drafter stays: its load (`with`) serves the chats the load `without` it
-/// does, at no more host layers and no fewer state slots. Its KV blocks are its cost, so they
-/// do not decide (24 GB M5, 15 Nov: 8 chats ran one after another on its 1 slot, 123.5 to 73.0
-/// tok/s).
-pub(crate) fn drafter_keeps(with: Chats, without: Chats) -> bool {
-    with.host_layers <= without.host_layers && with.state_slots >= without.state_slots
+/// Whether a drafter's plan (`with`) costs no chat against the plan `without` it: no more host
+/// layers, no fewer state slots (24 GB M5, 15 Nov: 8 chats ran one after another on its 1 slot,
+/// 123.5 to 73.0 tok/s), and the KV blocks without it up to `target`, the blocks every seat's
+/// full context takes (24 GB M5, 28 Nov: 8 chats on the 164 blocks four guessing chats left of
+/// 1,762 waited 20.8 s for a first token, and ran at 0.64x). A plain pool short of `target`
+/// lends the drafter no block.
+pub(crate) fn costs_no_chat(with: Chats, without: Chats, target: u32) -> bool {
+    with.host_layers <= without.host_layers
+        && with.state_slots >= without.state_slots
+        && with.kv_blocks >= without.kv_blocks.min(target)
+}
+
+/// What a load does with its drafter ([`plan_guessing`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Guessing {
+    /// Keeps it at this many guessing chats, which cost no chat ([`costs_no_chat`]).
+    Keeps(u32),
+    /// Keeps it at one guessing chat that costs chats, at no more host layers: the engine may
+    /// turn the drafter off for a burst of chats.
+    Switchable,
+    /// Loads without it.
+    Plain,
+}
+
+/// The plan for a drafter, from the plans `plan(k)` at `k` guessing chats (None where one does
+/// not fit) and the plan `without` it: the most of `counts` (largest first) that costs no chat;
+/// else, where `switch`, one guessing chat that fits at no more host layers (a host layer slows
+/// every step by about the drafter's gain, which no switch for waiting chats would see); else
+/// none. Also the chats of the plan it takes (or the last one tried).
+pub(crate) fn plan_guessing<E>(
+    counts: impl IntoIterator<Item = u32>,
+    switch: bool,
+    without: Chats,
+    target: u32,
+    mut plan: impl FnMut(u32) -> Result<Option<Chats>, E>,
+) -> Result<(Guessing, Option<Chats>), E> {
+    let mut last = None;
+    for k in counts {
+        last = plan(k)?;
+        match last {
+            Some(with) if costs_no_chat(with, without, target) => {
+                return Ok((Guessing::Keeps(k), last));
+            }
+            Some(with) if k == 1 && switch && with.host_layers <= without.host_layers => {
+                return Ok((Guessing::Switchable, last));
+            }
+            _ => {}
+        }
+    }
+    Ok((Guessing::Plain, last))
 }
 
 /// [`larch_model::Placement::cpu_expert_layers`] for a load onto `before`: 0 when the `weights`
@@ -960,27 +1004,95 @@ mod tests {
         assert_eq!(refused, Err("refused"));
     }
 
-    /// An automatic drafter stays at the plain load's host layers and state slots, whatever its
-    /// KV blocks; one state slot fewer or one host layer more drops it.
-    #[test]
-    fn an_automatic_drafter_stays_only_where_it_costs_no_chat() {
-        let chats = |host_layers, state_slots, kv_blocks| super::Chats {
+    fn chats(host_layers: u32, state_slots: u32, kv_blocks: u32) -> super::Chats {
+        super::Chats {
             host_layers,
             state_slots,
             kv_blocks,
-        };
-        let plain = chats(0, 8, 1762);
+        }
+    }
+
+    /// A drafter costs no chat at the plain load's host layers and state slots and its KV blocks
+    /// up to every seat's full context; one block below the target, one state slot fewer or one
+    /// host layer more costs one. A plain pool below the target lends no block.
+    #[test]
+    fn a_drafter_costs_no_chat_only_at_the_plain_plans_chats() {
+        use super::costs_no_chat;
+        // 8 seats of a 2,560-token context: 160 blocks each.
+        let (plain, target) = (chats(0, 8, 1762), 1280);
         assert!(
-            super::drafter_keeps(chats(0, 8, 581), plain),
-            "same slots and layers"
+            costs_no_chat(chats(0, 8, 1280), plain, target),
+            "at the target"
+        );
+        assert!(costs_no_chat(chats(0, 8, 1281), plain, target), "above it");
+        assert!(
+            !costs_no_chat(chats(0, 8, 1279), plain, target),
+            "one block below"
         );
         assert!(
-            !super::drafter_keeps(chats(0, 1, 1762), plain),
+            !costs_no_chat(chats(0, 1, 1762), plain, target),
             "fewer slots"
         );
         assert!(
-            !super::drafter_keeps(chats(1, 8, 1762), plain),
+            !costs_no_chat(chats(1, 8, 1762), plain, target),
             "more host layers"
+        );
+        let short = chats(0, 8, 900);
+        assert!(
+            costs_no_chat(chats(0, 8, 900), short, target),
+            "the plain pool, below the target"
+        );
+        assert!(
+            !costs_no_chat(chats(0, 8, 899), short, target),
+            "one block of it"
+        );
+    }
+
+    /// The most guessing chats that cost no chat, from four down; else one that fits at no more
+    /// host layers where the switch is allowed; else none. A hand-set count plans that count only.
+    #[test]
+    fn a_drafter_takes_the_most_guessing_chats_that_cost_no_chat() {
+        use super::{Guessing, plan_guessing};
+        let (plain, target) = (chats(0, 8, 1762), 1280);
+        // Each guessing chat takes 300 blocks of a pool of `room`.
+        let plan = |room: u32| {
+            move |k: u32| Ok::<_, ()>(room.checked_sub(300 * k).map(|kv| chats(0, 8, kv)))
+        };
+        let auto = || (1..=4).rev();
+        let pick = |room, switch| {
+            plan_guessing(auto(), switch, plain, target, plan(room))
+                .unwrap()
+                .0
+        };
+        assert_eq!(pick(2480, true), Guessing::Keeps(4), "a big pool");
+        assert_eq!(pick(2479, true), Guessing::Keeps(3));
+        assert_eq!(pick(1580, true), Guessing::Keeps(1));
+        assert_eq!(
+            pick(1579, true),
+            Guessing::Switchable,
+            "one chat costs blocks"
+        );
+        assert_eq!(pick(1579, false), Guessing::Plain, "no switch here");
+        assert_eq!(
+            pick(299, true),
+            Guessing::Plain,
+            "one guessing chat does not fit"
+        );
+        let hand = plan_guessing([2], true, plain, target, plan(2479)).unwrap();
+        assert_eq!(hand, (Guessing::Keeps(2), Some(chats(0, 8, 1879))));
+        let hand = plan_guessing([2], true, plain, target, plan(1580))
+            .unwrap()
+            .0;
+        assert_eq!(hand, Guessing::Plain, "a hand-set count costing blocks");
+        let layer = |k: u32| Ok::<_, ()>(Some(chats(1, 8, 1762 - k)));
+        let one = plan_guessing(auto(), true, plain, target, layer).unwrap().0;
+        assert_eq!(one, Guessing::Plain, "a host layer more");
+        let slots = |k: u32| Ok::<_, ()>(Some(chats(0, 8 - k, 1762)));
+        let one = plan_guessing(auto(), true, plain, target, slots).unwrap().0;
+        assert_eq!(
+            one,
+            Guessing::Switchable,
+            "a state slot fewer: chats wait, the switch sees it"
         );
     }
 

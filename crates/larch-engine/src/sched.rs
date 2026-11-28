@@ -675,6 +675,18 @@ pub(crate) struct Limits {
     pub(crate) logit_rows: usize,
 }
 
+/// Why the queue did not move on a step ([`StepPlan::denied`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Denied {
+    /// The first waiting request's start would pass the KV watermark or find too few free and
+    /// reclaimable blocks, or a running prompt's next chunk found too few.
+    Kv,
+    /// Every seat is taken: `max_batch_seqs`, or a hybrid's state slots below it.
+    Seats,
+    /// Anything else: the prefill budget, a busy tap seat, an image waiting for its tile, a hold.
+    Other,
+}
+
 /// What one step runs. Rows are the decode sequences (one token each) then the prefill chunks.
 #[derive(Debug, Default)]
 pub(crate) struct StepPlan {
@@ -682,6 +694,11 @@ pub(crate) struct StepPlan {
     /// (request, first position, tokens).
     pub(crate) prefill: Vec<(u64, usize, usize)>,
     pub(crate) n_preempted: u32,
+    /// Of `n_preempted`, those preempted for blocks, not by a cut of `max_batch_seqs`.
+    pub(crate) preempted_for_blocks: u32,
+    /// Why requests that never started still wait after this plan, None when none waits. The
+    /// starts stop at the first that waits, so its reason stands for the queue.
+    pub(crate) denied: Option<Denied>,
     pub(crate) n_reclaimed: u32,
     /// `EngineSample.cap_blocked_ready`.
     pub(crate) cap_blocked: u32,
@@ -814,8 +831,8 @@ pub(crate) struct Scheduler {
     draft_conf: Vec<f32>,
     /// The most guesses a sequence's check step tries; 0 turns guessing off.
     pub(crate) guess_max: usize,
-    /// The most decoding sequences a step checks beside ([`crate::EngineOptions::guess_chats`]):
-    /// past them a step decodes plainly.
+    /// The most sequences a step checks (the load's guessing chats, [`crate::EngineOptions::guess_chats`]),
+    /// however many decode: the rest decode a row each, and the measured cost sizes each check.
     pub(crate) guess_chats: usize,
     /// Every sequence's check rounds of this load, whose acceptance a new request starts from.
     accept: Hits,
@@ -1388,6 +1405,13 @@ impl Scheduler {
         self.waiting.len()
     }
 
+    /// The waiting requests that never started: preempted ones count as started.
+    pub(crate) fn unstarted(&self) -> usize {
+        (self.waiting.iter())
+            .filter(|id| self.reqs[id].t_admit == 0)
+            .count()
+    }
+
     pub(crate) fn n_running(&self) -> usize {
         self.running.len()
     }
@@ -1755,6 +1779,15 @@ impl Scheduler {
             }
         }
         self.snapshots(&mut plan);
+        // A request that never started and waits past this plan: why, where the passes above
+        // reported nothing (a guess step feeds no prompt; a paced or spent budget is not memory).
+        if plan.denied.is_none() && self.unstarted() > 0 {
+            let full = self.running.len() >= lim.max_batch_seqs;
+            plan.denied = Some(if full { Denied::Seats } else { Denied::Other });
+        }
+        if self.unstarted() == 0 {
+            plan.denied = None;
+        }
         plan
     }
 
@@ -1905,8 +1938,12 @@ impl Scheduler {
                 continue;
             }
             let n_kv = self.reqs[&id].seq.n_kv;
-            // A recurrent model's checks share its free spares: each takes one at most.
+            // At most `guess_chats` sequences check; a recurrent model's checks also share its
+            // free spares, each taking one at most.
             let mut left = plan.guess_room - plan.guessed;
+            if plan.prefill.len() >= self.guess_chats {
+                left = 0;
+            }
             if self.state_slots > 0
                 && let Some(free) = self.check_spares
                 && plan.prefill.len() >= free
@@ -1939,6 +1976,7 @@ impl Scheduler {
                 // preemption churn under prefill_first.
                 plan.unplan(victim);
                 self.preempt(victim, plan);
+                plan.preempted_for_blocks += 1;
                 if victim == id {
                     break;
                 }
@@ -1953,9 +1991,9 @@ impl Scheduler {
     /// teacher-forced run observes (its rows take the spare logits rows), or while a prompt has
     /// rows to feed (`used` tokens planned, a chunk to continue, a request that could start): a
     /// check step holds only decode rows and checks, which the model computes as decode rows
-    /// (`StepBatch::check`), so prompts never wait on guesses, or past [`Self::guess_chats`]
-    /// decoding sequences. Else the room left up to [`CHECK_ROWS`] beside one row a decoding
-    /// sequence, within the logits rows past one a seat.
+    /// (`StepBatch::check`), so prompts never wait on guesses. Else the room left up to
+    /// [`CHECK_ROWS`] beside one row a decoding sequence, within the logits rows past one a seat;
+    /// [`Self::decode_rows`] checks at most [`Self::guess_chats`] sequences in it.
     fn guess_room(&self, lim: &Limits, used: usize, decoding: usize) -> usize {
         let prompts = used > 0
             || (!self.waiting.is_empty() && self.running.len() < lim.max_batch_seqs)
@@ -1965,7 +2003,6 @@ impl Scheduler {
             });
         if prompts
             || self.guess_max == 0
-            || decoding > self.guess_chats
             || self.checkable == Some(false)
             || self.reqs.values().any(|r| r.observe)
             || guess_off()
@@ -2230,9 +2267,11 @@ impl Scheduler {
                 // An older victim moves this row, and the ones after it, one seat down.
                 i -= usize::from(self.running[..at].contains(&victim));
                 self.preempt(victim, plan);
+                plan.preempted_for_blocks += 1;
                 fits = self.grow(id, n_kv + len, &mut plan.n_reclaimed);
             }
             if !fits {
+                plan.denied.get_or_insert(Denied::Kv);
                 return false;
             }
             plan.prefill.push((id, n_kv, len));
@@ -2273,6 +2312,7 @@ impl Scheduler {
                     .count()
                     >= TAP_SEATS
                 {
+                    plan.denied.get_or_insert(Denied::Other);
                     return false;
                 }
             }
@@ -2284,8 +2324,12 @@ impl Scheduler {
                     usize::MAX
                 })
                 .min(self.piece(id));
-            let Some((start, len)) = self.start(id, most, lim, &mut plan.n_reclaimed) else {
-                return false;
+            let (start, len) = match self.start(id, most, lim, &mut plan.n_reclaimed) {
+                Ok(fit) => fit,
+                Err(denied) => {
+                    plan.denied.get_or_insert(denied);
+                    return false;
+                }
             };
             if observe {
                 *extra -= len - 1;
@@ -2349,7 +2393,7 @@ impl Scheduler {
         budget: usize,
         lim: &Limits,
         reclaimed: &mut u32,
-    ) -> Option<(usize, usize)> {
+    ) -> Result<(usize, usize), Denied> {
         let Fit {
             global,
             reuse,
@@ -2363,8 +2407,9 @@ impl Scheduler {
             match self.fit(id, budget, lim) {
                 Ok(fit) => break fit,
                 // Short of blocks that pins hold: a pin gives way before the request waits for them.
-                Err(true) if !self.reqs[&id].reads_pin && self.unpin_oldest() => {}
-                Err(_) => return None,
+                Err(Some(true)) if !self.reqs[&id].reads_pin && self.unpin_oldest() => {}
+                Err(Some(_)) => return Err(Denied::Kv),
+                Err(None) => return Err(Denied::Other),
             }
         };
         let r = &self.reqs[&id];
@@ -2423,13 +2468,14 @@ impl Scheduler {
             self.grow(id, reuse + len, reclaimed),
             "checked before acquisition"
         );
-        Some((reuse, len))
+        Ok((reuse, len))
     }
 
     /// The match [`Self::start`] would commit for request `id`, and the chunk of at most `budget`
-    /// tokens it would get, or `Err` when that chunk does not fit (see `start`): true when only
-    /// blocks are short. Changes nothing.
-    fn fit(&self, id: u64, budget: usize, lim: &Limits) -> Result<Fit, bool> {
+    /// tokens it would get, or `Err` when that chunk does not fit (see `start`): None when an
+    /// image waits for its tile, else short of blocks, true when pins going cold would make the
+    /// room. Changes nothing.
+    fn fit(&self, id: u64, budget: usize, lim: &Limits) -> Result<Fit, Option<bool>> {
         let r = &self.reqs[&id];
         let prompt = &r.seq.tokens;
         let parked = self.parked.get(&r.session);
@@ -2527,7 +2573,7 @@ impl Scheduler {
         ));
         let len = self.image_chunk(id, reuse, len);
         if len == 0 {
-            return Err(false);
+            return Err(None);
         }
         let need = blocks_for(reuse + len).saturating_sub(retained.len());
         let live: HashSet<_> = self
@@ -2556,10 +2602,10 @@ impl Scheduler {
         if need > room {
             // True when pins going cold would make the room ([`Self::start`]).
             let with_pins = self.blocks.free.len() + self.reclaimable_with(&reserved, true);
-            return Err(need <= with_pins);
+            return Err(Some(need <= with_pins));
         }
         if need + decoding > room || (!self.running.is_empty() && live.len() + newly_live > high) {
-            return Err(false);
+            return Err(Some(false));
         }
         Ok(Fit {
             global,
@@ -3988,7 +4034,7 @@ mod tests {
         let before = s.blocks.refs.clone();
         let mut reclaimed = 0;
         let tight = lim(Policy::DecodeFirst, 8, 512, 0.01);
-        assert_eq!(s.start(3, 512, &tight, &mut reclaimed), None);
+        assert_eq!(s.start(3, 512, &tight, &mut reclaimed), Err(Denied::Kv));
         assert_eq!(s.blocks.refs, before);
         assert_eq!(reclaimed, 0);
         assert_eq!(s.reqs[&3].cached, 0);
@@ -4626,6 +4672,47 @@ mod tests {
         assert_eq!((plan.n_reclaimed, s.parked[&5].blocks.len()), (0, 2));
     }
 
+    /// Each plan says why requests that never started still wait: too few KV blocks, every seat
+    /// taken, or anything else (here the prompt budget); nothing once none waits. A running
+    /// sequence preempted for blocks counts apart from one a cut of `max_batch_seqs` sends back.
+    #[test]
+    fn the_plan_says_why_the_queue_waits() {
+        let denied = |blocks: u32, lim: Limits, n: u64| {
+            let mut s = Scheduler::new(blocks);
+            for id in 1..=n {
+                let (r, _, _) = req(id, (0..64).collect(), 4, 0);
+                s.admit(r);
+            }
+            let plan = s.schedule(&lim, 1);
+            (plan.denied, s.unstarted())
+        };
+        let roomy = lim(Policy::DecodeFirst, 8, 512, 0.95);
+        // 64 tokens take 4 of 8 blocks; a second start would pass the watermark.
+        assert_eq!(denied(8, roomy, 3), (Some(Denied::Kv), 2));
+        assert_eq!(
+            denied(64, lim(Policy::DecodeFirst, 1, 512, 0.95), 3),
+            (Some(Denied::Seats), 2)
+        );
+        assert_eq!(
+            denied(64, lim(Policy::DecodeFirst, 8, 64, 0.95), 3),
+            (Some(Denied::Other), 2)
+        );
+        assert_eq!(denied(64, roomy, 3), (None, 0));
+        // Two sequences on 9 blocks: the first to grow past its fourth block takes the last one,
+        // and the other is preempted for one.
+        let mut s = Scheduler::new(9);
+        for id in 1..=2 {
+            let (r, _, _) = req(id, (0..64).collect(), 40, 0);
+            s.admit(r);
+        }
+        let (full, mut t) = (lim(Policy::DecodeFirst, 8, 512, 1.0), 0);
+        let preempted = (0..40)
+            .map(|_| step(&mut s, &full, &[1], &mut t))
+            .find(|plan| plan.n_preempted > 0)
+            .expect("a preemption");
+        assert_eq!(preempted.preempted_for_blocks, preempted.n_preempted);
+    }
+
     /// 4.5: max_batch_seqs bounds the running set under every policy, and a live cut preempts the
     /// newest sequences on the next step.
     #[test]
@@ -4646,6 +4733,8 @@ mod tests {
             assert_eq!(s.n_running(), 4);
             let plan = step(&mut s, &lim(policy, 2, 512, 0.95), &[1], &mut t);
             assert_eq!((plan.n_preempted, s.n_running()), (2, 2));
+            assert_eq!(plan.preempted_for_blocks, 0, "a cut is not short of memory");
+            assert_eq!(plan.denied, Some(Denied::Seats));
             assert_eq!(s.running, vec![10, 11], "the newest went back to the queue");
             run_all(&mut s, &lim(policy, 2, 512, 0.95), &[1], &mut t);
             for rx in rxs {
@@ -5729,6 +5818,11 @@ mod tests {
         let ids = |plan: &StepPlan| plan.prefill.iter().map(|p| p.0).collect::<Vec<_>>();
         let plan = s.schedule(&lim, 1);
         assert_eq!(ids(&plan), (1..=seats).collect::<Vec<_>>());
+        assert_eq!(
+            plan.denied,
+            Some(Denied::Other),
+            "a busy tap seat is not memory"
+        );
         s.complete(&plan, Vec::new(), 1);
         s.check();
         let plan = s.schedule(&lim, 2);
@@ -5874,7 +5968,7 @@ mod tests {
         admit_all(&mut s, &[(1, 48, bg), (2, 48, fg), (3, 48, fg)], 1);
         // Seat them by hand with 32, 16 and 8 tokens of KV in 2, 1 and 1 blocks: the pool is full.
         for (id, n) in [(1, 32), (2, 16), (3, 8)] {
-            assert!(s.start(id, n, &limits, &mut 0).is_some());
+            assert!(s.start(id, n, &limits, &mut 0).is_ok());
             s.waiting.retain(|&w| w != id);
             s.running.push(id);
             // As `complete` records the chunk.
@@ -6280,17 +6374,21 @@ mod tests {
         assert_eq!(checks, 0, "{:?}", s.tot.guess_k);
     }
 
-    /// Past [`Scheduler::guess_chats`] decoding sequences a step checks nothing: two chats at a
-    /// limit of one decode plainly, at a limit of two the step checks.
+    /// A step checks at most [`Scheduler::guess_chats`] sequences, however many decode: of three
+    /// decoding chats, one checks at a limit of one and two at a limit of two, and the rest decode
+    /// a row each.
     #[test]
-    fn no_check_past_the_guessing_chats() {
-        for (chats, guessed) in [(1, 0), (2, 4)] {
-            let (mut s, limits, _rx) = guessing(64, &[(1, 3), (2, 3)]);
-            s.guess_chats = chats;
+    fn at_most_the_guessing_chats_check() {
+        for chats in [1, 2] {
+            let (mut s, limits, _rx) = guessing(64, &[(1, 3), (2, 3), (3, 3)]);
+            (s.guess_chats, s.drafter) = (chats, Box::new(GuessRight));
             let plan = s.schedule(&limits, 1);
-            s.complete(&plan, [token(1), token(2)], 1);
+            s.complete(&plan, [token(1), token(2), token(3)], 1);
             let plan = s.schedule(&limits, 2);
-            assert_eq!((plan.guessed, plan.decoding), (guessed, 2), "{chats}");
+            assert_eq!(plan.decoding, 3, "{chats}");
+            assert_eq!(plan.prefill.len(), chats, "{chats}");
+            assert_eq!(plan.decode.len(), 3 - chats, "{chats}");
+            assert!(plan.guessed > 0, "{chats}");
         }
     }
 

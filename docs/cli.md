@@ -38,7 +38,7 @@ again. The conversation kept their attention state (the KV cache) from the previ
 | `--device <n>` | GPU ordinal. The default is 0 |
 | `--no-keep-kv` | Don't keep the conversation's state between turns. Each turn computes the whole prompt again |
 | `--mmproj <file>` | Vision projector GGUF for the model, so images in a resumed chat are seen again |
-| `--drafter <file>` | Draft model GGUF for speculative decoding, or `mtp` to use the model's own MTP block |
+| `--drafter <file>` | Draft model GGUF for speculative decoding, or `mtp` to use the model's own MTP block. The load keeps it at the most guessing chats (up to four) whose memory costs no chat, else at one, and loads without it where one would not fit on the GPU; `LARCH_GUESS_CHATS` sets the count by hand |
 | `--cpu` | Run on the CPU reference |
 | `--resume <id>` | Continue the transcript with this ID |
 | `--data-dir <dir>` | Base directory for transcripts |
