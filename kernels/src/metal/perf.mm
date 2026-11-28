@@ -47,7 +47,8 @@ struct arguments {
 void usage() {
   std::puts("usage:");
   std::puts("  metal_perf copy --device ORDINAL --bytes BYTES --iterations COUNT");
-  std::puts("  metal_perf mmvq --device ORDINAL --format FORMAT --rows ROWS --n COLS --k WIDTH --iterations COUNT");
+  std::puts("  metal_perf mmvq --device ORDINAL --format FORMAT --rows ROWS --n COLS --k WIDTH --iterations COUNT "
+            "[--copies C]");
   std::puts("  metal_perf st --device ORDINAL --format FORMAT|all --n COLS --k WIDTH --iterations COUNT");
   std::puts("  metal_perf dequant --device ORDINAL --format FORMAT --n ROWS --k WIDTH --iterations COUNT");
   std::puts("  metal_perf mmvq-id --device ORDINAL --format FORMAT --experts COUNT --rows ROWS --slots USED --n COLS "
@@ -431,10 +432,13 @@ void run_dequant(const arguments& parsed) {
 }
 
 void run_mmvq(const arguments& parsed) {
-  require_only(parsed, {"--device", "--format", "--rows", "--n", "--k", "--iterations"});
+  require_only(parsed, {"--device", "--format", "--rows", "--n", "--k", "--iterations", "--copies"});
   const uint64_t ordinal = bounded(parsed, "--device", 0, std::numeric_limits<int32_t>::max());
   const quant_format quant = format(required(parsed, "--format"));
   const uint64_t rows = bounded(parsed, "--rows", 1, 16);
+  // --copies C (default 1): C weight copies, iteration i reading copy i % C, so with C x the weight past the
+  // system cache each call reads from memory, as a model step's once-per-step weights do.
+  const uint64_t copies = parsed.values.count("--copies") ? bounded(parsed, "--copies", 1, 4096) : 1;
   const uint64_t n = bounded(parsed, "--n", 1, kMaxDimension);
   const uint64_t k = bounded(parsed, "--k", 1, kMaxDimension);
   const uint64_t iterations = bounded(parsed, "--iterations", 1, kMaxIterations);
@@ -445,15 +449,15 @@ void run_mmvq(const arguments& parsed) {
   const uint64_t x_bytes = product(product(rows, k, "mmvq x elements"), 2, "mmvq x bytes");
   const uint64_t out_bytes = product(product(rows, n, "mmvq output elements"), 2, "mmvq output bytes");
   session run(ordinal);
-  larch_buffer* weights = run.allocate(weight_bytes, "mmvq weights");
+  larch_buffer* weights = run.allocate(product(weight_bytes, copies, "mmvq weight copies"), "mmvq weights");
   larch_buffer* x = run.allocate(x_bytes, "mmvq x");
   larch_buffer* out = run.allocate(out_bytes, "mmvq output");
-  run.zero(weights, weight_bytes, "mmvq weight upload");
+  run.zero(weights, weight_bytes * copies, "mmvq weight upload");
   run.zero(x, x_bytes, "mmvq x upload");
   run.sync("mmvq setup");
 
-  const larch_tensor weight = tensor(weights, quant.dtype, 2, {dimension(n, "--n"), dimension(k, "--k")},
-                                      {dimension(k / quant.block_elements, "--k"), 1});
+  larch_tensor weight = tensor(weights, quant.dtype, 2, {dimension(n, "--n"), dimension(k, "--k")},
+                                {dimension(k / quant.block_elements, "--k"), 1});
   const larch_tensor activation = tensor(x, LARCH_F16, 2, {dimension(rows, "--rows"), dimension(k, "--k")},
                                           {dimension(k, "--k"), 1});
   const larch_tensor output = tensor(out, LARCH_F16, 2, {dimension(rows, "--rows"), dimension(n, "--n")},
@@ -461,8 +465,10 @@ void run_mmvq(const arguments& parsed) {
   check(larch_mmvq(run.stream, &weight, &activation, nullptr, &output), run.device, "mmvq warmup");
   run.sync("mmvq warmup");
   const uint64_t elapsed_ns = gpu_elapsed(run, [&] {
-    for (uint64_t iteration = 0; iteration < iterations; ++iteration)
+    for (uint64_t iteration = 0; iteration < iterations; ++iteration) {
+      weight.offset = (iteration % copies) * weight_bytes;
       check(larch_mmvq(run.stream, &weight, &activation, nullptr, &output), run.device, "larch_mmvq");
+    }
   });
   const uint64_t logical_weight_bytes = product(weight_bytes, iterations, "mmvq logical weight bytes");
   std::printf("mode=mmvq device=%llu format=%s rows=%llu n=%llu k=%llu iterations=%llu gpu_ns=%llu "
