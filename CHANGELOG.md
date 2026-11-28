@@ -8,6 +8,8 @@ before 1.0, a minor version can change interfaces and file formats.
 Fixes for the Mac install.
 
 ### Install
+- macOS: a disk image, `larch-installer-aarch64-apple-darwin.dmg`, holds Larch Setup, so a Mac
+  installs without the terminal. It replaces the zip of Larch Setup and is listed in `SHA256SUMS`.
 - macOS: the install command no longer needs `python3`, so a Mac without Apple's command line
   developer tools installs without first downloading them.
 - The installer window wraps a long install path inside its box.
