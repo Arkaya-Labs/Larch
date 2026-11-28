@@ -4,6 +4,7 @@
 
 use std::fs::File;
 use std::io::BufReader;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use larch_kernels::{Buffer, CPU, DType, Device, KvPool, Stream, Tensor};
@@ -581,7 +582,8 @@ fn gguf_step_times() {
 /// `parallel`, [`PARALLEL`] prompts in flight in their own slots, a decode row each a step. Each step's rows
 /// shrink to their top 64 as they arrive, so a long prompt never holds its whole logits.
 /// LARCH_ORACLE_DEVICE (an ordinal) runs it on a GPU; the CPU reference takes hours on m15.
-/// LARCH_ORACLE_PROMPTS caps the prompts.
+/// LARCH_ORACLE_PROMPTS caps the prompts; LARCH_ORACLE_SAVE=<path> writes the run's top 64 rows there as the
+/// dump's prompt lines.
 ///   LARCH_ORACLE_GGUF=<gguf> LARCH_ORACLE_DUMP=<dump.jsonl> LARCH_ORACLE_BOUND=<bound>
 ///   LARCH_ORACLE_MARGIN=<nats> [LARCH_ORACLE_DEVICE=<ordinal>] [LARCH_ORACLE_MODE=<mode>]
 ///   cargo test --release -p larch-model --test inkling -- --ignored --nocapture gguf_matches
@@ -641,6 +643,14 @@ fn gguf_matches_llama_cpp() {
             for &(s, t) in &live {
                 rows[g * seqs + s].extend(out.by_ref().take(t.len()).map(|l| top64(&l)));
             }
+        }
+    }
+    // The run's rows as the dump's prompt lines, for a position-by-position look at a miss.
+    if let Ok(path) = std::env::var("LARCH_ORACLE_SAVE") {
+        let mut f = std::io::BufWriter::new(File::create(path).unwrap());
+        for (i, (t, r)) in toks.iter().zip(&rows).enumerate() {
+            let line = serde_json::json!({ "index": i, "tokens": t, "top64": r });
+            writeln!(f, "{line}").unwrap();
         }
     }
     let (bound, margin): (f64, f64) = (
