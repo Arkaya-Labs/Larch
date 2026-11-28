@@ -1186,10 +1186,14 @@ void mmvq_rows(larch_stream* vs, const view& w, const view& x, const view& b, co
     groups(stream, ks(vs).mmvq_nax_nq3, {input(w), input(x), input_or(b, at(w)), at(o)}, a, (w.rows + 31) / 32, 256);
     return;
   }
-  // Q8_0 and Q6_K (2-byte aligned w), Q4_K and Q5_K (4-byte aligned w) at 2-16 rows: the same NAX plan on GGUF
-  // blocks.
-  if (x.rows >= 2 && x.rows <= 16 && !(w.cols % 128) && !(x.off % 16) && !(x.rs % 16) && !(w.off % 2) &&
-      !(w.rs % 2)) {
+  // Q8_0 and Q6_K (2-byte aligned w), Q4_K and Q5_K (4-byte aligned w): the same NAX plan on GGUF blocks, where
+  // it beat the other kernels with weights read from memory (M5, metal_perf mmvq --copies, 28 Nov): Q8_0 and Q6_K
+  // from 4 rows (Q8_0 512 x 2048 at 8 rows 23.4 -> 12.5 us, lm_head 3352 -> 3179), Q5_K from 4 rows at n >= 4096
+  // (8192 x 2048 116 -> 104 us; at n 512 and 2048 it lost 7-27 %), Q4_K only at 16 rows (2048 x 4096 82 -> 58 us,
+  // 2-8 rows lost 16-30 %). At 2 rows every format lost.
+  const bool nax_rows = x.rows == 16 || (x.rows >= 4 && x.rows <= 16 && w.dtype != LARCH_Q4_K &&
+                                          (w.dtype != LARCH_Q5_K || w.rows >= 4096));
+  if (nax_rows && !(w.cols % 128) && !(x.off % 16) && !(x.rs % 16) && !(w.off % 2) && !(w.rs % 2)) {
     const bool k_whole = !(w.cols % 256), w4 = !(w.off % 4) && !(w.rs % 4);
     const id<MTLComputePipelineState> nax = w.dtype == LARCH_Q8_0               ? ks(vs).mmvq_nax_q8_0
                                             : w.dtype == LARCH_Q6_K && k_whole    ? ks(vs).mmvq_nax_q6_k
