@@ -107,18 +107,24 @@ fn served(port: u16, key: Option<&str>) -> Result<Option<String>> {
     };
     conn.set_read_timeout(Some(PROBE_TIMEOUT))?;
     let auth = key.map_or(String::new(), |k| format!("Authorization: Bearer {k}\r\n"));
-    write!(
-        conn,
+    // One write: serve reads the whole head before it answers.
+    let request = format!(
         "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth}Connection: close\r\n\r\n"
-    )?;
+    );
+    conn.write_all(request.as_bytes())?;
     let mut reply = String::new();
-    // Capped: whatever else listens there may never stop talking.
+    // Capped: whatever else listens there may never stop talking. A reset after the reply (a peer
+    // that closes at once) still leaves the reply to judge; only an empty one is a failed read.
     let read = (&mut conn).take(1 << 20).read_to_string(&mut reply);
-    let id = read.ok().and_then(|_| {
-        let (head, body) = reply.split_once("\r\n\r\n")?;
-        let ok = head.starts_with("HTTP/1.1 200");
-        let json: Value = serde_json::from_str(body).ok().filter(|_| ok)?;
-        json["data"][0]["id"].as_str().map(String::from)
+    if let Err(e) = read
+        && reply.is_empty()
+    {
+        return Err(e).with_context(|| format!("reading the reply on port {port}"));
+    }
+    let id = reply.split_once("\r\n\r\n").and_then(|(head, body)| {
+        let json: Value = serde_json::from_str(body).ok()?;
+        let id = json["data"][0]["id"].as_str().map(String::from);
+        id.filter(|_| head.starts_with("HTTP/1.1 200"))
     });
     match id {
         Some(id) => Ok(Some(id)),
@@ -291,14 +297,22 @@ mod tests {
         assert_eq!(larch["models"]["m"]["name"], "m");
     }
 
+    /// Reads a request up to the end of its head, as serve does before it answers.
+    fn read_head(conn: &mut TcpStream) {
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") && conn.read(&mut byte).is_ok_and(|n| n == 1) {
+            head.push(byte[0]);
+        }
+    }
+
     /// A one-shot server on a free port that answers every request with `reply`.
     fn answering(reply: &'static str) -> u16 {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         thread::spawn(move || {
             let (mut conn, _) = listener.accept().unwrap();
-            let mut head = [0u8; 1024];
-            let _ = conn.read(&mut head);
+            read_head(&mut conn);
             conn.write_all(reply.as_bytes()).unwrap();
         });
         port

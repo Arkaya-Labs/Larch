@@ -126,8 +126,12 @@ fn launch_runs_claude_against_a_running_server() {
     let port = listener.local_addr().unwrap().port();
     thread::spawn(move || {
         let (mut conn, _) = listener.accept().unwrap();
-        let mut head = [0u8; 1024];
-        let _ = conn.read(&mut head);
+        // The whole head, as serve reads it, before the answer.
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") && conn.read(&mut byte).is_ok_and(|n| n == 1) {
+            head.push(byte[0]);
+        }
         let body = r#"{"object":"list","data":[{"id":"m12","object":"model"}]}"#;
         let reply = format!(
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
