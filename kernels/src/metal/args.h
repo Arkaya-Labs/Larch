@@ -17,6 +17,13 @@ struct ew_args {
   u32 cols;
 };
 
+/// fused_moe_down's tail (vv_moe_down_tail): x (f32) += the gated shared expert's f16 output, then += the routed
+/// experts' weighted f16 sum, each as vv_sigmoid_mul and vv_add compute it. shared 0: no shared expert.
+struct moe_tail_args {
+  u64 x_rs, sh_rs, gate_rs, t_rs;
+  u32 shared;
+};
+
 /// rmsnorm and qk_norm: `heads` groups of n elements per row, each normalised on its own.
 struct rms_args {
   u64 x_rs, w_rs, out_rs;

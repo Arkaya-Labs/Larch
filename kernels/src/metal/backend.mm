@@ -44,6 +44,9 @@ struct kernels {
   // nq3's own kernels: 1 row (ops.metal), 2-16 rows (attn_full_nax.metal; nil without macOS 26.2 and the tensor
   // API), and per-pair mmvq_id for k from 1024 and under it. Its other ops take the generic decoder's kernels.
   id<MTLComputePipelineState> mmvq1_nq3, mmvq_nax_nq3, mmvq_id_nq3[2];
+  // fused_moe_gate_up's per-pair kernels (mmvq_id1, mmvq_id1n and nq3's, both sums then silu_mul's expression):
+  // the K-quants and nq3, nil for the others; _n is under 1024 wide, as mmvq_id picks it.
+  id<MTLComputePipelineState> moe_gu[DTYPES], moe_gu_n[DTYPES];
   // mmvq_verify's staged tile at 8, 16 and 32 rows (vv_mmvq_st, staged.metal): Q3_K to Q8_0 on Apple GPU family 10,
   // nil elsewhere
   id<MTLComputePipelineState> mmvq_st[3][DTYPES];
@@ -58,7 +61,7 @@ struct kernels {
   id<MTLComputePipelineState> attn_flash_sg[3];  // head_dim up to 64, 128 and 256
   id<MTLComputePipelineState> gemm, gemv, gemm_tensor, gemm_tensor_deep, rmsnorm, qk_norm, rope, silu_mul, add, kv_write, attn, attn_split,
       attn_split_reduce, sp_copy, sp_penalty, sp_part, sp_merge, moe_route, moe_group, moe_gather, moe_reduce,
-      sigmoid_mul, gdn_conv, gdn, gdn1, layernorm, gelu, rope_multi, draft_conv, attn_in;
+      sigmoid_mul, gdn_conv, gdn, gdn1, layernorm, gelu, rope_multi, draft_conv, attn_in, moe_down_tail;
   id<MTLComputePipelineState> attn_full_sg[2], attn_full_nax;  // head_dim 64 and 72; NAX 64, nil without the tensor API
   // Paged prefill attention on NAX fragments, head_dim exactly 64, 128 and 256 (attn_full_nax.metal); nil without
   // macOS 26.2 and the tensor API, or with LARCH_METAL_ATTN_NAX=0
@@ -124,6 +127,7 @@ struct mtl_stream : larch_stream {
   id<MTLBuffer> attn_scratch;  // split-K attention's f32 partials, grown on demand; nil before
   id<MTLBuffer> sp_parts;      // sample_prep's partials (vv_sp_part), grown on demand; nil before
   id<MTLBuffer> moe_scratch;   // grouped mmvq_id's pair lists and weighted partials, grown on demand; nil before
+  mtl_buffer fuse{};  // fused_moe_down's two f16 [rows, d] outputs, grown on demand; buf nil before
   id<MTLBuffer> st_parts, st_counters;  // mmvq_verify's K-split parts and per-tile counters (zero between calls); nil before
   id<MTLComputeCommandEncoder> enc;  // open on cb for every dispatch until a blit or commit; nil when none
   // A dequant this stream deferred (see dequant()): w's and out's buffers, offsets and row strides, w's shape and
@@ -425,6 +429,8 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
         k.mmvq1[t] = pipe(std::string("vv_mmvq1_") + dtype_name[t], 32 * MMVQ1_SG);
         k.mmvq_id1[t] = pipe(std::string("vv_mmvq_id1_") + dtype_name[t], 32 * MMVQ1_SG);
         if (fed.moe_narrow) k.mmvq_id1n[t] = opt(std::string("vv_mmvq_id1n_") + dtype_name[t], 32 * MMVQ1_SG);
+        k.moe_gu[t] = pipe(std::string("vv_moe_gu_") + dtype_name[t], 32 * MMVQ1_SG);
+        if (fed.moe_narrow) k.moe_gu_n[t] = opt(std::string("vv_moe_gu_n_") + dtype_name[t], 32 * MMVQ1_SG);
       }
       // G1's best step (M5, 14 Nov): 32 inputs for the K-quants, 128 for Q8_0. All three row tiles or none, so a format
       // never changes kernel with the row count.
@@ -452,6 +458,8 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
     k.mmvq1_nq3 = pipe("vv_mmvq1_nq3", 64);
     k.mmvq_id_nq3[0] = pipe("vv_mmvq_id1_nq3", 64);
     k.mmvq_id_nq3[1] = pipe("vv_mmvq_id1n_nq3", 64);
+    k.moe_gu[LARCH_NQ3] = pipe("vv_moe_gu_nq3", 64);
+    k.moe_gu_n[LARCH_NQ3] = pipe("vv_moe_gu_n_nq3", 64);
     k.gemm = pipe("vv_gemm", 128);
     k.gemv = pipe("vv_gemv", 32 * GEMV_SG);
     if (tensor_forced || tensor_timed) {  // timed and nil: simdgroup GEMM without a race
@@ -483,6 +491,7 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
     k.rope_multi = pipe("vv_rope_multi", 256);  // each
     k.draft_conv = pipe("vv_draft_conv", 256);  // each
     k.attn_in = pipe("vv_attn_in", 256);
+    k.moe_down_tail = pipe("vv_moe_down_tail", 256);  // each
     // MLX attention's constants: no mask, causal, sinks, window or lse; unaligned, so the last query and key
     // blocks always take the bounds-checked loads (a uniform branch per block, nothing on whole blocks).
     MTLFunctionConstantValues* dense = [MTLFunctionConstantValues new];
@@ -1615,6 +1624,71 @@ larch_status kv_write(larch_stream* vs, const larch_tensor* k, const larch_tenso
   });
 }
 
+// mmvq_id of gate_w and of up_w and their silu_mul in one kernel where mmvq_id would run per (row, slot) pair: the
+// same kernel's sums for each, each rounded to f16 as mmvq_id stores it, then silu_mul's expression, so the bytes are
+// the sequence's. Elsewhere (a prefill, mixed formats, formats without the kernel) UNSUPPORTED: the sequence runs.
+larch_status fused_moe_gate_up(larch_stream* vs, const larch_tensor* gate_w, const larch_tensor* up_w,
+                               const larch_tensor* x_f16, const larch_tensor* ids_i32, const larch_tensor* out) {
+  return run("fused_moe_gate_up", [&] {
+    const auto c = cpu::check_fused_moe_gate_up(sizer(vs), gate_w, up_w, x_f16, ids_i32, out);
+    const view g = c.gate.w, u = c.up.w, x = c.gate.x, ids = c.gate.ids, o = c.gate.out;
+    const int64_t slots = ids.cols, n = o.shape[o.ndim - 1], experts = g.rows / n, pairs = x.rows * slots;
+    if (g.rows > UINT32_MAX || g.cols > UINT32_MAX || pairs > int64_t(UINT32_MAX))
+      throw unsupported("fused_moe_gate_up: a dimension or rows x slots of 2^32 or more");
+    mtl_stream* s = static_cast<mtl_stream*>(vs);
+    // mmvq_id's per-pair test, so the fused call takes the kernel the sequence would.
+    const bool per_pair = s->check || pairs < MOE_GROUP_PAIRS * experts || experts > MOE_ROUTE_MAX ||
+                          g.cols > 1024 * MOE_GROUP_T;
+    if (!per_pair || g.dtype != u.dtype || g.rs != u.rs) throw unsupported("fused_moe_gate_up: not one per-pair format");
+    const bool nq3 = g.dtype == LARCH_NQ3;
+    const id<MTLComputePipelineState> narrow = g.cols < 1024 ? ks(vs).moe_gu_n[g.dtype] : nil;
+    const id<MTLComputePipelineState> pso = narrow ? narrow : ks(vs).moe_gu[g.dtype];
+    if (!pso) throw unsupported("fused_moe_gate_up: no fused kernel for this format");
+    writable(o);
+    const id_args a{x.rs, x.ndim == 3 ? uint64_t(g.cols) * 2 : 0, g.rs, ids.rs, 0, o.rs, uint64_t(n) * 2, 0, u32(n),
+                    u32(g.cols), u32(slots), 0, 0, 0, u32(experts), u32(x.rows)};
+    const int64_t cols = nq3 ? 8 : MMVQ1_SG * (narrow ? MMVQ1N_C : MMVQ1_NR);
+    groups(s, pso, {input(g), input(x), input(ids), input(g), input(u), at(o)}, a, (n + cols - 1) / cols,
+           nq3 ? 64 : 32 * MMVQ1_SG, pairs);
+  });
+}
+
+// The shared expert's mmvq and the routed experts' weighted mmvq_id into scratch, then one vv_moe_down_tail for the
+// shared gate's sigmoid_mul and both adds: the sequence's kernels and arithmetic, so its bytes, in 3 dispatches of 5.
+larch_status fused_moe_down(larch_stream* vs, const larch_tensor* down_w, const larch_tensor* act,
+                            const larch_tensor* ids, const larch_tensor* weights, const larch_tensor* shared_w,
+                            const larch_tensor* shared_act, const larch_tensor* shared_gate, const larch_tensor* x) {
+  auto* s = static_cast<mtl_stream*>(vs);
+  cpu::fused_down_checked c;
+  int64_t rows = 0, d = 0;
+  larch_status st = run("fused_moe_down", [&] {
+    c = cpu::check_fused_moe_down(sizer(vs), down_w, act, ids, weights, shared_w, shared_act, shared_gate, x);
+    writable(view(c.x));
+    rows = c.x.rows, d = c.x.cols;
+    const uint64_t bytes = uint64_t(rows * d) * 4;  // two f16 [rows, d]
+    if (rows && (!s->fuse.buf || s->fuse.bytes < bytes)) {  // work queued with the old buffer keeps it alive
+      if (bytes > s->dev->dev.maxBufferLength) throw std::bad_alloc();
+      s->fuse.buf = [s->dev->dev newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+      if (!s->fuse.buf) throw std::bad_alloc();
+      s->fuse.ops = vv_metal_ops();
+      s->fuse.bytes = static_cast<larch_buffer&>(s->fuse).bytes = bytes;
+    }
+  });
+  if (st || !rows) return st;
+  const uint64_t one = uint64_t(rows * d) * 2;
+  const larch_tensor sh{&s->fuse, 0, LARCH_F16, 2, {rows, d}, {d, 1}}, t{&s->fuse, one, LARCH_F16, 2, {rows, d}, {d, 1}};
+  if (shared_w && (st = mmvq(vs, shared_w, shared_act, nullptr, &sh))) return st;
+  if ((st = mmvq_id(vs, down_w, act, ids, nullptr, weights, &t))) return st;
+  return run("fused_moe_down", [&] {
+    const view xv = c.x;
+    const arg sa{s->fuse.buf, 0, one}, ta{s->fuse.buf, one, one};
+    each(s, ks(vs).moe_down_tail, {at(xv), input(sa), shared_w ? input(view(c.shared_gate)) : input(sa), input(ta)},
+         moe_tail_args{xv.rs, uint64_t(d) * 2, shared_w ? uint64_t(c.shared_gate.row_bytes) : 0, uint64_t(d) * 2,
+                       shared_w ? 1u : 0u},
+         d, rows);
+  });
+}
+
 // The gated split, both norms, rope and the KV write in one vv_attn_in, which takes each step's arithmetic, so its
 // bytes are the sequence's. Head dims past ATTN_IN_HD answer UNSUPPORTED.
 larch_status fused_attn_in(larch_stream* vs, const larch_tensor* q_in, const larch_tensor* k, const larch_tensor* v,
@@ -1908,6 +1982,8 @@ static const vv_ops table = {
     .gelu = gelu,
     .attn_full = attn_full,
     .rope_multi = rope_multi,
+    .fused_moe_gate_up = fused_moe_gate_up,
+    .fused_moe_down = fused_moe_down,
     .fused_attn_in = fused_attn_in,
     .draft_conv = draft_conv,
 };

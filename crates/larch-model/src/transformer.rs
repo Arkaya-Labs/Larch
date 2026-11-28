@@ -94,8 +94,9 @@ const FUSED: Fused = Fused {
     attn_in: true,
     gdn: false,
 };
-/// Metal's fused entries on by default: attn_in alone, the only one Metal runs (the others answer UNSUPPORTED). It
-/// gives the sequence's bytes (kernels/tests/fused.cpp) and drops the gated split's two selector gemms.
+/// Metal's fused entries on by default: attn_in alone. It gives the sequence's bytes (kernels/tests/fused.cpp) and
+/// drops the gated split's two selector gemms. Metal also runs moe (opt-in, [`fused_defaults`]); the others answer
+/// UNSUPPORTED.
 const METAL_FUSED: Fused = Fused {
     attn_in: true,
     ..NO_FUSED
@@ -140,7 +141,12 @@ fn quant_gemm_device(backend: Backend, arch_code: u32, profiled: bool) -> bool {
 fn fused_defaults(backend: Backend, arch_code: u32) -> Fused {
     match backend {
         Backend::Cuda if arch_code == 120 => FUSED,
-        Backend::Metal => METAL_FUSED,
+        // LARCH_METAL_FUSED_MOE=1: Metal's fused_moe_gate_up and fused_moe_down (the sequence's bytes, fewer
+        // dispatches), opt-in until a bench on the Mac shows the gain.
+        Backend::Metal => Fused {
+            moe: std::env::var("LARCH_METAL_FUSED_MOE").is_ok_and(|v| v == "1"),
+            ..METAL_FUSED
+        },
         _ => NO_FUSED,
     }
 }

@@ -744,11 +744,18 @@ kernel void mmvq_id(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], bytes_in
   }
 }
 
+// fused_moe_gate_up's activation from a column's gate and up sums: each rounded to f16 as mmvq_id stores it, then
+// vv_silu_mul's expression, so the fused bytes are the sequence's.
+static inline float silu_gu(float g, float u) {
+  const float gh = float(half(g)), uh = float(half(u));
+  return gh / (1.0f + exp(-gh)) * uh;
+}
+
 // mmvq_id for Q3_K, Q4_K, Q5_K and Q6_K (BYTES 110, 144, 176 and 210) up to the grouped kernel's row counts: mmvq1's wide-load sums
 // over MMVQ1_NR columns of the chosen expert per simdgroup, for one (row, slot) pair or, weighted, one row over
 // its slots in ascending order. mmvq_id's one column per simdgroup decodes byte by byte, and at qwen3moe's
 // down projection (k = 768) leaves 8 of 32 lanes idle.
-template <int BYTES>
+template <int BYTES, bool GU = false>
 kernel void mmvq_id1(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], bytes_in ids [[buffer(2)]],
                      bytes_in bias [[buffer(3)]], bytes_in wt [[buffer(4)]], device uchar* out [[buffer(5)]],
                      constant id_args& a [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
@@ -760,7 +767,9 @@ kernel void mmvq_id1(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], bytes_i
   float acc[MMVQ1_NR] = {};
   for (uint j = first; j < last; ++j) {
     const uint e = uint(at<int>(ids + r * a.ids_rs, 4, j));
-    bytes_in we = w + u64(e) * a.n * a.w_rs, xr = x + r * a.x_rs + j * a.x_slot_rs;
+    float gv[MMVQ1_NR] = {};  // GU: the gate's sums, before pass 1's up
+    for (short pass = 0; pass < (GU ? 2 : 1); ++pass) {
+    bytes_in we = (GU && pass ? wt : w) + u64(e) * a.n * a.w_rs, xr = x + r * a.x_rs + j * a.x_slot_rs;
     float sum[MMVQ1_NR] = {};
     if (BYTES == 110)
       mmvq1_q3_k_sum(we, a.w_rs, n0, a.n, a.k, xr, lane, sum);
@@ -770,9 +779,14 @@ kernel void mmvq_id1(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], bytes_i
       mmvq1_q5_k_sum(we, a.w_rs, n0, a.n, a.k, xr, lane, sum);
     else
       mmvq1_q6_k_sum(we, a.w_rs, n0, a.n, a.k, xr, lane, sum);
+    if (GU && !pass) {
+      for (short c = 0; c < MMVQ1_NR; ++c) gv[c] = simd_sum(sum[c]);
+      continue;
+    }
     for (short c = 0; c < MMVQ1_NR; ++c) {
       const uint n = min(n0 + c, a.n - 1);
       float v = simd_sum(sum[c]);
+      if (GU) v = silu_gu(gv[c], v);
       if (a.has_bias) v += at<float>(bias, a.bias_rs, e * a.n + n);
       if (a.weighted) {
         acc[c] += at<float>(wt + r * a.wt_rs, 4, j) * v;
@@ -783,6 +797,7 @@ kernel void mmvq_id1(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], bytes_i
         else
           ((device half*)o)[n] = half(v);
       }
+    }
     }
   }
   for (short c = 0; a.weighted && !lane && c < MMVQ1_NR && n0 + c < a.n; ++c) {
@@ -927,7 +942,7 @@ kernel void vv_mmvq1_nq3(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], byt
 // step of 1024 inputs, lane l item l % 4 of unit l / 4) or 4 (512 inputs, lane l fragments 4 (l % 2) .. + 3 of item
 // l / 2 % 4 of unit l / 8, all 32 lanes busy at k 512). x is read with packed loads (larch.h promises 2-byte
 // alignment only).
-template <short FH, short RS>
+template <short FH, short RS, bool GU = false>
 kernel void mmvq_id_nq3(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], bytes_in ids [[buffer(2)]],
                         bytes_in bias [[buffer(3)]], bytes_in wt [[buffer(4)]], device uchar* out [[buffer(5)]],
                         constant id_args& a [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
@@ -942,7 +957,9 @@ kernel void mmvq_id_nq3(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], byte
   float acc[RS] = {};
   for (uint s = first; s < last; ++s) {
     const uint e = uint(at<int>(ids + r * a.ids_rs, 4, s));
-    bytes_in we = w + u64(e) * a.n * a.w_rs;
+    float gv[RS] = {};  // GU: the gate's sums, before pass 1's up
+    for (short pass = 0; pass < (GU ? 2 : 1); ++pass) {
+    bytes_in we = (GU && pass ? wt : w) + u64(e) * a.n * a.w_rs;
     device const half* xr = (device const half*)(x + r * a.x_rs + s * a.x_slot_rs);
     bytes_in wr[RS];
 #pragma clang loop unroll(full)
@@ -979,9 +996,14 @@ kernel void mmvq_id_nq3(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], byte
       }
     }
 #pragma clang loop unroll(full)
+    if (GU && !pass) {
+      for (short c = 0; c < RS; ++c) gv[c] = simd_sum(sum[c]);
+      continue;
+    }
     for (short c = 0; c < RS; ++c) {
       const uint n = min(n0 + c, a.n - 1);
       float v = simd_sum(sum[c]);
+      if (GU) v = silu_gu(gv[c], v);
       if (a.has_bias) v += at<float>(bias, a.bias_rs, e * a.n + n);
       if (a.weighted) {
         acc[c] += at<float>(wt + r * a.wt_rs, 4, s) * v;
@@ -992,6 +1014,7 @@ kernel void mmvq_id_nq3(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], byte
         else
           ((device half*)o)[n] = half(v);
       }
+    }
     }
   }
   for (short c = 0; a.weighted && !lane && c < RS && n0 + c < a.n; ++c) {
@@ -1009,6 +1032,9 @@ template [[host_name("vv_mmvq_id1_nq3_c2")]] kernel mmvq_id_nq3_t mmvq_id_nq3<8,
 template [[host_name("vv_mmvq_id1n_nq3_c2")]] kernel mmvq_id_nq3_t mmvq_id_nq3<4, 2>;
 template [[host_name("vv_mmvq_id1_nq3_c8")]] kernel mmvq_id_nq3_t mmvq_id_nq3<8, 8>;
 template [[host_name("vv_mmvq_id1n_nq3_c8")]] kernel mmvq_id_nq3_t mmvq_id_nq3<4, 8>;
+// fused_moe_gate_up: gate in w, up in wt (unused there), the activation out.
+template [[host_name("vv_moe_gu_nq3")]] kernel mmvq_id_nq3_t mmvq_id_nq3<8, 4, true>;
+template [[host_name("vv_moe_gu_n_nq3")]] kernel mmvq_id_nq3_t mmvq_id_nq3<4, 4, true>;
 
 // Prototype for metal_perf affine-q3 only (no backend path): dense mmvq on Q3_K rewritten exactly into an MLX-style
 // affine 3-bit layout, on MLX's qmv_fast plan (quantized.h qmv_fast_impl and qdot<3>: 2 simdgroups of 4 columns, 16
@@ -1081,7 +1107,7 @@ kernel void vv_mmvq_aq3(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], devi
 // g, g + groups, ... of its columns' MMVQ1N_C x k / 256, so every group gets k / 256 units at any k. A unit runs
 // mmvq1's sum on one block of one column, with the lane's place in its group as mmvq1 gives it. As in MLX's
 // gather_qmv, all 32 lanes work at any expert width.
-template <int BYTES>
+template <int BYTES, bool GU = false>
 kernel void mmvq_id1n(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], bytes_in ids [[buffer(2)]],
                       bytes_in bias [[buffer(3)]], bytes_in wt [[buffer(4)]], device uchar* out [[buffer(5)]],
                       constant id_args& a [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
@@ -1099,7 +1125,9 @@ kernel void mmvq_id1n(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], bytes_
   float acc[C] = {};
   for (uint j = first; j < last; ++j) {
     const uint e = uint(at<int>(ids + r * a.ids_rs, 4, j));
-    bytes_in we = w + u64(e) * a.n * a.w_rs, xr = x + r * a.x_rs + j * a.x_slot_rs;
+    float gv[C] = {};  // GU: the gate's sums, before pass 1's up
+    for (short pass = 0; pass < (GU ? 2 : 1); ++pass) {
+    bytes_in we = (GU && pass ? wt : w) + u64(e) * a.n * a.w_rs, xr = x + r * a.x_rs + j * a.x_slot_rs;
     float sum[C] = {};
     for (uint u = g; u < C * nb; u += G) {
       const uint c = u / nb, ib = u % nb, col = min(n0 + c, a.n - 1);  // a ragged tail recomputes column n - 1
@@ -1116,9 +1144,14 @@ kernel void mmvq_id1n(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], bytes_
 #pragma clang loop unroll(full)
       for (short cc = 0; cc < C; ++cc) sum[cc] += cc == short(c) ? s[0] : 0.0f;
     }
+    if (GU && !pass) {
+      for (short c = 0; c < C; ++c) gv[c] = simd_sum(sum[c]);
+      continue;
+    }
     for (short c = 0; c < C; ++c) {
       const uint n = min(n0 + c, a.n - 1);
       float v = simd_sum(sum[c]);
+      if (GU) v = silu_gu(gv[c], v);
       if (a.has_bias) v += at<float>(bias, a.bias_rs, e * a.n + n);
       if (a.weighted) {
         acc[c] += at<float>(wt + r * a.wt_rs, 4, j) * v;
@@ -1129,6 +1162,7 @@ kernel void mmvq_id1n(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], bytes_
         else
           ((device half*)o)[n] = half(v);
       }
+    }
     }
   }
   for (short c = 0; a.weighted && !lane && c < C && n0 + c < a.n; ++c) {
@@ -1311,6 +1345,14 @@ template [[host_name("vv_mmvq_id1n_q3_k")]] kernel decltype(mmvq_id1n<110>) mmvq
 template [[host_name("vv_mmvq_id1n_q4_k")]] kernel decltype(mmvq_id1n<144>) mmvq_id1n<144>;
 template [[host_name("vv_mmvq_id1n_q5_k")]] kernel decltype(mmvq_id1n<176>) mmvq_id1n<176>;
 template [[host_name("vv_mmvq_id1n_q6_k")]] kernel decltype(mmvq_id1n<210>) mmvq_id1n<210>;
+template [[host_name("vv_moe_gu_q3_k")]] kernel decltype(mmvq_id1<110>) mmvq_id1<110, true>;
+template [[host_name("vv_moe_gu_n_q3_k")]] kernel decltype(mmvq_id1n<110>) mmvq_id1n<110, true>;
+template [[host_name("vv_moe_gu_q4_k")]] kernel decltype(mmvq_id1<144>) mmvq_id1<144, true>;
+template [[host_name("vv_moe_gu_n_q4_k")]] kernel decltype(mmvq_id1n<144>) mmvq_id1n<144, true>;
+template [[host_name("vv_moe_gu_q5_k")]] kernel decltype(mmvq_id1<176>) mmvq_id1<176, true>;
+template [[host_name("vv_moe_gu_n_q5_k")]] kernel decltype(mmvq_id1n<176>) mmvq_id1n<176, true>;
+template [[host_name("vv_moe_gu_q6_k")]] kernel decltype(mmvq_id1<210>) mmvq_id1<210, true>;
+template [[host_name("vv_moe_gu_n_q6_k")]] kernel decltype(mmvq_id1n<210>) mmvq_id1n<210, true>;
 template [[host_name("vv_mmvq_mma8_q3_k")]] kernel mmvq_mma_t mmvq_mma<110, deq16p_q3_k, 1>;
 template [[host_name("vv_mmvq_mma16_q3_k")]] kernel mmvq_mma_t mmvq_mma<110, deq16p_q3_k, 2>;
 template [[host_name("vv_mmvq_mma8_q5_k")]] kernel mmvq_mma_t mmvq_mma<176, deq16_q5_k, 1>;
@@ -2082,6 +2124,21 @@ kernel void vv_sigmoid_mul(bytes_in x [[buffer(0)]], bytes_in gate [[buffer(1)]]
   const float v = ((device const half*)(x + g.y * a.rs0))[g.x];
   const float z = ((device const half*)(gate + g.y * a.rs1))[a.cols == 1 ? 0 : g.x];
   ((device half*)(out + g.y * a.rs2))[g.x] = half(v * (1.0f / (1.0f + exp(-z))));
+}
+
+/// fused_moe_down's tail: thread (column, row) runs vv_sigmoid_mul on the shared expert's output and vv_add of it into
+/// x, then vv_add of the routed sum, the sequence's arithmetic in its order.
+kernel void vv_moe_down_tail(device uchar* x [[buffer(0)]], bytes_in sh [[buffer(1)]], bytes_in gate [[buffer(2)]],
+                             bytes_in t [[buffer(3)]], constant moe_tail_args& a [[buffer(4)]],
+                             uint2 g [[thread_position_in_grid]]) {
+  device float* xr = (device float*)(x + g.y * a.x_rs);
+  float v = xr[g.x];
+  if (a.shared) {
+    const float s = ((device const half*)(sh + g.y * a.sh_rs))[g.x];
+    const float z = *(device const half*)(gate + g.y * a.gate_rs);
+    v = v + float(half(s * (1.0f / (1.0f + exp(-z)))));
+  }
+  xr[g.x] = v + float(((device const half*)(t + g.y * a.t_rs))[g.x]);
 }
 
 // The first row of sequence s: the q_lens before it.
