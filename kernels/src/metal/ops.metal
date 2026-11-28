@@ -59,6 +59,28 @@ void deq_q5_0(bytes_in b, int, thread float* y) {
   }
 }
 
+// ggml_ue4m3_to_fp32 (larch.h's NVFP4 scale): an unsigned E4M3 at half its value, 0x00 and 0x7F decoding to 0. Every
+// step is exact, so the scale is the CPU reference's bit for bit.
+float ue4m3(uchar x) {
+  if (x == 0 || x == 0x7F) return 0.0f;
+  const int e = (x >> 3) & 0xF, m = x & 7;
+  return (e == 0 ? ldexp(float(m), -9) : ldexp(1.0f + float(m) / 8.0f, e - 7)) * 0.5f;
+}
+
+// NVFP4 (64 weights in 36 bytes): sub-block c is scale groups 2c and 2c + 1, 16 weights each, weight j < 8 of group s
+// the low nibble of byte 4 + 8 s + j and weight j + 8 its high nibble, kvalues_mxfp4[code] times the group's scale.
+constant char kvalues_mxfp4[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+void deq_nvfp4(bytes_in b, int c, thread float* y) {
+  for (int h = 0; h < 2; ++h) {
+    const int s = 2 * c + h;
+    const float d = ue4m3(b[s]);
+    for (int j = 0; j < 8; ++j) {
+      y[16 * h + j] = float(kvalues_mxfp4[b[4 + 8 * s + j] & 0xF]) * d;
+      y[16 * h + j + 8] = float(kvalues_mxfp4[b[4 + 8 * s + j] >> 4]) * d;
+    }
+  }
+}
+
 // The 6-bit scale and min of sub-block j of a Q4_K/Q5_K block (ggml's get_scale_min_k4).
 static void scale_min_k4(int j, bytes_in q, thread float& sc, thread float& m) {
   if (j < 4) {
@@ -980,6 +1002,7 @@ QUANT(q6_k, 256, 210)
 QUANT(q8_0, 32, 34)
 QUANT(q4_0, 32, 18)
 QUANT(q5_0, 32, 22)
+QUANT(nvfp4, 64, 36)
 typedef decltype(mmvq_mma<144, deq16_q4_k, 1>) mmvq_mma_t;
 template [[host_name("vv_mmvq_id1_q3_k")]] kernel decltype(mmvq_id1<110>) mmvq_id1<110>;
 template [[host_name("vv_mmvq_id1_q4_k")]] kernel decltype(mmvq_id1<144>) mmvq_id1<144>;
@@ -1420,6 +1443,7 @@ template [[host_name("vv_mmvq_id_mm64x32p_q3_k")]] kernel mmvq_id_mm_t mmvq_id_m
 GEMM_Q(q8_0, 32, 34)
 GEMM_Q(q4_0, 32, 18)
 GEMM_Q(q5_0, 32, 22)
+GEMM_Q(nvfp4, 64, 36)
 
 // The simdgroup-matrix tile of vv_gemm_qs and vv_mmvq_id_mm_sg: c[m][n] += xs[m][:] . ws[n][:] over KC, both f16
 // rows L halves apart in threadgroup memory. Simdgroup sg owns rows 16 (sg / 2) .. + 15 and columns 32 (sg % 2)
@@ -1562,6 +1586,7 @@ GEMM_QS(q6_k, 256, 210)
 GEMM_QS(q8_0, 32, 34)
 GEMM_QS(q4_0, 32, 18)
 GEMM_QS(q5_0, 32, 22)
+GEMM_QS(nvfp4, 64, 36)
 
 // rmsnorm: threadgroup r normalises row r: out = x / sqrt(mean(x^2) + eps) * w, stored as T (half: vv_rmsnorm,
 // float: vv_rmsnorm_f32, the same sums). Each thread writes only elements it read itself.

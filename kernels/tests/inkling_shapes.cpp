@@ -343,6 +343,44 @@ static void f32_ops() {
     }
 }
 
+// NVFP4 at UD-Q4_K_XL's shapes (the experts of layers 0-19): gate-up 128 x [2,304, 2,304] from one x row, out f32 per
+// slot; down 128 x [2,304, 1,152] from x per slot, the weighted sum in f16; at a decode row, a draft check and (down)
+// a 64-row slice whose 512 pairs Metal groups by expert. Then mmvq at its row tiles and dequant. The tolerances are
+// ops.cpp's for the same entries and outputs.
+static pair nvfp4_matrix(int64_t rows, int64_t k) {  // random blocks; a quant row's stride counts blocks (larch.h)
+  const bytes b = quant(LARCH_NVFP4, rows, k, g);
+  pair p = tensor(LARCH_NVFP4, {rows, k}, b.data(), b.size());
+  for (larch_tensor& t : p.t) t.stride[0] = k / block_of(LARCH_NVFP4);
+  return p;
+}
+static void nvfp4() {
+  constexpr int64_t E = 128, K = 8, D = 2304, F = 1152;
+  const pair gw = nvfp4_matrix(E * 2 * F, D), dw = nvfp4_matrix(E * D, F);
+  std::uniform_int_distribution<int32_t> pick(0, int32_t(E - 1));
+  for (const int64_t rows : {1, 16, 64}) {
+    std::vector<int32_t> ids(size_t(rows * K));
+    for (int32_t& e : ids) e = pick(g);
+    const pair it = i32({rows, K}, ids), x = f16({rows, D}, halves(size_t(rows * D), g)),
+               go = out(LARCH_F32, {rows, K, 2 * F});
+    const std::string n = " x" + std::to_string(rows);
+    if (rows <= 16 &&
+        both([&](int i) { return larch_mmvq_id(sides[i].st, &gw.t[i], &x.t[i], &it.t[i], nullptr, nullptr, &go.t[i]); }))
+      near_ref(("mmvq_id nvfp4 gate-up" + n).c_str(), go, 1e-3);
+    const pair xs = f16({rows, K, F}, halves(size_t(rows * K * F), g)), wt = f32({rows, K}, uniform(size_t(rows * K), 0, 1)),
+               dout = out(LARCH_F16, {rows, D});
+    if (both([&](int i) { return larch_mmvq_id(sides[i].st, &dw.t[i], &xs.t[i], &it.t[i], nullptr, &wt.t[i], &dout.t[i]); }))
+      near_ref(("mmvq_id nvfp4 down" + n).c_str(), dout, 2e-3);
+  }
+  constexpr int64_t N = 67;
+  const pair w = nvfp4_matrix(N, D), dq = out(LARCH_F16, {N, D});
+  for (const int64_t rows : {1, 3, 8, 16}) {
+    const pair x = f16({rows, D}, halves(size_t(rows * D), g)), o = out(LARCH_F32, {rows, N});
+    if (both([&](int i) { return larch_mmvq(sides[i].st, &w.t[i], &x.t[i], nullptr, &o.t[i]); }))
+      near_ref(("mmvq nvfp4 x" + std::to_string(rows)).c_str(), o, 1e-3);
+  }
+  if (both([&](int i) { return larch_dequant(sides[i].st, &w.t[i], &dq.t[i]); })) near_ref("dequant nvfp4", dq, 1e-3);
+}
+
 static void softcap() {
   constexpr int64_t ROWS = 3, V = 201024;
   const pair x = f32({ROWS, V}, uniform(ROWS * V, -200, 200)), o = out(LARCH_F32, {ROWS, V});
@@ -373,6 +411,7 @@ int main() {
   attention(1024, 0, true);
   softcap();
   f32_ops();
+  nvfp4();
   for (side& s : sides) {
     for (larch_buffer* b : s.owned) larch_buffer_free(b);
     larch_stream_destroy(s.st);

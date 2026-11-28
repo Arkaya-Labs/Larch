@@ -31,23 +31,25 @@ extern "C" const std::size_t larch_nax_metallib_len;
 
 /// Every kernel of ops.metal as a pipeline, built at open. A per-dtype slot is nil where the op has no
 /// kernel for that dtype; the op's host checks rule those dtypes out first.
+constexpr int DTYPES = LARCH_NVFP4 + 1;  // the per-dtype tables' length: one slot per larch_dtype
+
 struct kernels {
-  id<MTLComputePipelineState> embed[LARCH_Q3_K + 1], dequant[LARCH_Q3_K + 1], mmvq[LARCH_Q3_K + 1];
-  id<MTLComputePipelineState> mmvq_mm[2][LARCH_Q3_K + 1];  // up to 8 and up to 16 rows
-  id<MTLComputePipelineState> mmvq_ext[2][LARCH_Q3_K + 1];  // up to 4 and up to 8 rows
-  id<MTLComputePipelineState> mmvq1[LARCH_Q3_K + 1];        // 1 row: Q3_K, Q4_K, Q5_K and Q6_K, nil for the others
-  id<MTLComputePipelineState> mmvq_mma[2][LARCH_Q3_K + 1];  // up to 8 and up to 16 rows: Q4_K and Q6_K
+  id<MTLComputePipelineState> embed[DTYPES], dequant[DTYPES], mmvq[DTYPES];
+  id<MTLComputePipelineState> mmvq_mm[2][DTYPES];  // up to 8 and up to 16 rows
+  id<MTLComputePipelineState> mmvq_ext[2][DTYPES];  // up to 4 and up to 8 rows
+  id<MTLComputePipelineState> mmvq1[DTYPES];        // 1 row: Q3_K, Q4_K, Q5_K and Q6_K, nil for the others
+  id<MTLComputePipelineState> mmvq_mma[2][DTYPES];  // up to 8 and up to 16 rows: Q4_K and Q6_K
   // mmvq_verify's staged tile at 8, 16 and 32 rows (vv_mmvq_st, staged.metal): Q3_K to Q8_0 on Apple GPU family 10,
   // nil elsewhere
-  id<MTLComputePipelineState> mmvq_st[3][LARCH_Q3_K + 1];
-  id<MTLComputePipelineState> gemm_q[2][2][LARCH_Q3_K + 1];  // [rows > GEMM_Q_M_SMALL][k <= n]; nil: none
-  id<MTLComputePipelineState> mmvq_id[LARCH_Q3_K + 1], mmvq_id_grouped[LARCH_Q3_K + 1];
-  id<MTLComputePipelineState> mmvq_id_mm[2][LARCH_Q3_K + 1];  // the tensor path's grouped mmvq_id, [64 x 32 tile]
-  id<MTLComputePipelineState> mmvq_id1[LARCH_Q3_K + 1];  // Q3_K, Q4_K, Q5_K and Q6_K, nil for the others
-  id<MTLComputePipelineState> mmvq_id1n[LARCH_Q3_K + 1];  // the same formats, for experts under 1024 wide
+  id<MTLComputePipelineState> mmvq_st[3][DTYPES];
+  id<MTLComputePipelineState> gemm_q[2][2][DTYPES];  // [rows > GEMM_Q_M_SMALL][k <= n]; nil: none
+  id<MTLComputePipelineState> mmvq_id[DTYPES], mmvq_id_grouped[DTYPES];
+  id<MTLComputePipelineState> mmvq_id_mm[2][DTYPES];  // the tensor path's grouped mmvq_id, [64 x 32 tile]
+  id<MTLComputePipelineState> mmvq_id1[DTYPES];  // Q3_K, Q4_K, Q5_K and Q6_K, nil for the others
+  id<MTLComputePipelineState> mmvq_id1n[DTYPES];  // the same formats, for experts under 1024 wide
   id<MTLComputePipelineState> attn_flash[3];                 // head_dim up to 64, 128 and 256
   // The simdgroup-matrix kernels for GPUs without the tensor API; nil when LARCH_METAL_SIMD_KERNELS=0.
-  id<MTLComputePipelineState> gemm_qs[LARCH_Q3_K + 1], mmvq_id_mm_sg[LARCH_Q3_K + 1];
+  id<MTLComputePipelineState> gemm_qs[DTYPES], mmvq_id_mm_sg[DTYPES];
   id<MTLComputePipelineState> attn_flash_sg[3];  // head_dim up to 64, 128 and 256
   id<MTLComputePipelineState> gemm, gemv, gemm_tensor, gemm_tensor_deep, rmsnorm, qk_norm, rope, silu_mul, add, kv_write, attn, attn_split,
       gemm_f32, gemv_f32, gemv_f32_narrow, rmsnorm_f32,  // gemm_ex and rmsnorm_f32 (f32 in and out)
@@ -259,9 +261,9 @@ static uint32_t gpu_cores(id<MTLDevice> dev) {
 }
 
 // The suffix of a per-dtype kernel's name in ops.metal.
-static const char* const dtype_name[] = {"f32",  "f16",  "bf16", "i32",  "q4_k",     "q5_k",
-                                         "q6_k", "q8_0", "q4_0", "q5_0", "fp8_e4m3", "q3_k"};
-static_assert(std::size(dtype_name) == LARCH_Q3_K + 1, "one name per larch_dtype");
+static const char* const dtype_name[] = {"f32",  "f16",  "bf16", "i32",      "q4_k", "q5_k", "q6_k",
+                                         "q8_0", "q4_0", "q5_0", "fp8_e4m3", "q3_k", "q2_k", "nvfp4"};
+static_assert(std::size(dtype_name) == DTYPES, "one name per larch_dtype");
 
 // Apple's figures (6.4); the Rust side reports them as Estimated. Unknown chips get 0 (Missing).
 static float peak_gbps(NSString* name, uint32_t cores) {
@@ -396,7 +398,8 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
     };
     kernels k{};
     for (const larch_dtype t :
-         {LARCH_F32, LARCH_F16, LARCH_Q3_K, LARCH_Q4_K, LARCH_Q5_K, LARCH_Q6_K, LARCH_Q8_0, LARCH_Q4_0, LARCH_Q5_0}) {
+         {LARCH_F32, LARCH_F16, LARCH_Q3_K, LARCH_Q4_K, LARCH_Q5_K, LARCH_Q6_K, LARCH_Q8_0, LARCH_Q4_0, LARCH_Q5_0,
+          LARCH_NVFP4}) {
       k.embed[t] = pipe(std::string("vv_embed_") + dtype_name[t], 256);  // each
       if (!cpu::is_quant(t)) continue;
       k.dequant[t] = pipe(std::string("vv_dequant_") + dtype_name[t], 256);  // each
@@ -410,7 +413,7 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
       }
       // G1's best step (M5, 14 Nov): 32 inputs for the K-quants, 128 for Q8_0. All three row tiles or none, so a format
       // never changes kernel with the row count.
-      if (tensor_capable && !tensor_off && t != LARCH_Q4_0 && t != LARCH_Q5_0) {
+      if (tensor_capable && !tensor_off && t != LARCH_Q4_0 && t != LARCH_Q5_0 && t != LARCH_NVFP4) {
         auto& st_tiles = k.mmvq_st;
         for (int m = 0; m < 3; ++m)
           st_tiles[m][t] = opt(std::string("vv_mmvq_st") + (t == LARCH_Q8_0 ? "128" : "32") + "_m" +
@@ -531,7 +534,7 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
     if (d->tensor_gemm) {  // only for the tensor path: nil keeps the shallow tile, and the deferred dequant
       d->k.gemm_tensor_deep = opt("vv_gemm_tensor_deep", 32 * GEMM_TENSOR_DEEP_SG);
       for (const larch_dtype t :
-           {LARCH_Q3_K, LARCH_Q4_K, LARCH_Q5_K, LARCH_Q6_K, LARCH_Q8_0, LARCH_Q4_0, LARCH_Q5_0})
+           {LARCH_Q3_K, LARCH_Q4_K, LARCH_Q5_K, LARCH_Q6_K, LARCH_Q8_0, LARCH_Q4_0, LARCH_Q5_0, LARCH_NVFP4})
         for (int v = 0; v < 4; ++v) {
           const int big = v / 2, narrow = v % 2;
           d->k.gemm_q[big][narrow][t] = opt(
@@ -539,7 +542,7 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
               GEMM_Q_SG * 32);
         }
       for (const larch_dtype t :
-           {LARCH_Q3_K, LARCH_Q4_K, LARCH_Q5_K, LARCH_Q6_K, LARCH_Q8_0, LARCH_Q4_0, LARCH_Q5_0})
+           {LARCH_Q3_K, LARCH_Q4_K, LARCH_Q5_K, LARCH_Q6_K, LARCH_Q8_0, LARCH_Q4_0, LARCH_Q5_0, LARCH_NVFP4})
         for (int tall = 0; tall < 2; ++tall)
           d->k.mmvq_id_mm[tall][t] =
               opt(std::string(tall ? "vv_mmvq_id_mm64x32_" : "vv_mmvq_id_mm_") + dtype_name[t], MOE_MM_SG * 32);
@@ -2026,7 +2029,7 @@ static const vv_ops table = {
     .qk_norm = qk_norm,
     .sample_prep = sample_prep,
     // ponytail: no Q2_K kernels; add them to the per-dtype kernels when a mixed-expert file must run on Metal.
-    .no_weights = 1u << LARCH_Q2_K | 1u << LARCH_NVFP4,
+    .no_weights = 1u << LARCH_Q2_K,
     .mmvq_verify = mmvq_verify,
     .mmvq_id = mmvq_id,
     .sigmoid_mul = sigmoid_mul,
