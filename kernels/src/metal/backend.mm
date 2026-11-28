@@ -56,7 +56,7 @@ struct kernels {
       attn_split_reduce, sp_copy, sp_penalty, sp_part, sp_merge, moe_route, moe_group, moe_gather, moe_reduce,
       sigmoid_mul, gdn_conv, gdn, gdn1, layernorm, gelu, rope_multi, draft_conv;
   // Inkling 2's entries (inkling.metal)
-  id<MTLComputePipelineState> short_conv, clip_norm, depth_mix, loop_gate, situ_mul, moe_route_sigmoid, attn_rel,
+  id<MTLComputePipelineState> short_conv, short_conv_rows, short_conv_state, clip_norm, depth_mix, loop_gate, situ_mul, moe_route_sigmoid, attn_rel,
       attn_rel_reduce, softcap;
   id<MTLComputePipelineState> attn_full_sg[2], attn_full_nax;  // head_dim 64 and 72; NAX 64, nil without the tensor API
   id<MTLComputePipelineState> gdn_chunk[2];  // head_dim 64 and 128; nil when LARCH_METAL_GDN_CHUNK=0
@@ -468,6 +468,8 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
     k.rope_multi = pipe("vv_rope_multi", 256);  // each
     k.draft_conv = pipe("vv_draft_conv", 256);  // each
     k.short_conv = pipe("vv_short_conv", 256);  // each, as are loop_gate, situ_mul and softcap
+    k.short_conv_rows = pipe("vv_short_conv_rows", 256);  // each, as is short_conv_state
+    k.short_conv_state = pipe("vv_short_conv_state", 256);
     k.loop_gate = pipe("vv_loop_gate", 256);
     k.situ_mul = pipe("vv_situ_mul", 256);
     k.softcap = pipe("vv_softcap", 256);
@@ -1845,10 +1847,15 @@ larch_status short_conv(larch_stream* vs, const larch_tensor* x, const larch_ten
                                u32(xv.cols), state->kernel, state->channels, offset, dv.b ? u32(dv.shape[1]) : 1u,
                                dv.b ? 1u : 0u, dv.dtype == LARCH_F32 ? 1u : 0u, rv.b ? 1u : 0u,
                                o.dtype == LARCH_F32 ? 1u : 0u, snaps.b ? 1u : 0u, scale};
-    each(static_cast<mtl_stream*>(vs), ks(vs).short_conv,
-         {input(xv), input(wv), input_or(dv, at(xv)), input_or(rv, at(xv)), at(st), input(slots), input(lens),
-          input_or(snaps, at(lens)), at(o)},
-         args, xv.cols, slots.rows);
+    auto* s = static_cast<mtl_stream*>(vs);
+    const std::initializer_list<arg> bind = {input(xv),    input(wv),  input_or(dv, at(xv)), input_or(rv, at(xv)),
+                                             at(st),       input(slots), input(lens), input_or(snaps, at(lens)), at(o)};
+    if (xv.rows <= slots.rows * SHORT_CONV_WALK_ROWS) {  // decode: one dispatch, a thread a sequence
+      each(s, ks(vs).short_conv, bind, args, xv.cols, slots.rows);
+      return;
+    }
+    each(s, ks(vs).short_conv_rows, bind, args, xv.cols, xv.rows);
+    each(s, ks(vs).short_conv_state, {input(xv), at(st), input(slots), input(lens)}, args, xv.cols, slots.rows);
   });
 }
 

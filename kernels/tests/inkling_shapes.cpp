@@ -167,6 +167,69 @@ static void short_conv(bool dyn, larch_dtype out_t) {
   same_bytes("short_conv state", bufs, state.size());
 }
 
+// A conv state of `slots` slots over all `channels` on each side, from the same bytes.
+static void conv_states(const bytes& b, uint32_t slots, uint32_t channels, larch_conv_state cs[2]) {
+  for (int i = 0; i < 2; ++i) {
+    larch_buffer* buf = nullptr;
+    OK(larch_buffer_alloc(sides[i].dev, b.size(), &buf));
+    OK(larch_upload(sides[i].st, buf, 0, b.data(), b.size()));
+    sides[i].owned.push_back(buf);
+    cs[i] = {buf, slots, 1, 0, 4, channels};
+  }
+}
+
+// The FFN's convolution (C 2,304, f32 out into the residual) past the walk's rows: a 16-row draft with a snapshot
+// after every row, against the reference and, on GPU 0, against the same rows decoded a call each (the walk), which
+// must give the same bits; then sequences of 1, 2 and 509 rows, whose first rows read the old state.
+static void short_conv_rows() {
+  constexpr int64_t C = 2304, K = 4, SLOTS = 20, DRAFT = 16;
+  const bytes state = halves(size_t(SLOTS * (K - 1) * C), g);
+  const pair wt = f32({C, K}, uniform(C * K, -1, 1));
+  {
+    std::vector<int32_t> snaps(DRAFT);
+    std::iota(snaps.begin(), snaps.end(), 4);
+    const pair xt = f16({DRAFT, C}, halves(DRAFT * C, g)), rt = f32({DRAFT, C}, uniform(DRAFT * C, -4, 4)),
+               sl = i32({1}, {1}), ln = i32({1}, {int32_t(DRAFT)}), sn = i32({DRAFT}, snaps), ot = out(LARCH_F32, {DRAFT, C});
+    larch_conv_state cs[2], walk[2];
+    conv_states(state, SLOTS, C, cs);
+    conv_states(state, SLOTS, C, walk);
+    if (!both([&](int i) {
+          return larch_short_conv(sides[i].st, &xt.t[i], &wt.t[i], nullptr, &rt.t[i], &cs[i], 0, &sl.t[i], &ln.t[i],
+                                  &sn.t[i], &ot.t[i]);
+        }))
+      return;
+    near_ref("short_conv draft", ot, 2e-5);
+    const larch_buffer* const bufs[2] = {cs[0].conv, cs[1].conv};
+    same_bytes("short_conv draft state", bufs, state.size());
+    // GPU 0's walk, a row a call: each row's x, residual and out as a one-row view of the draft's tensors.
+    const pair wo = out(LARCH_F32, {DRAFT, C}), one = i32({1}, {1});
+    for (int64_t r = 0; r < DRAFT; ++r) {
+      larch_tensor x1 = xt.t[1], r1 = rt.t[1], o1 = wo.t[1], s1 = sn.t[1];
+      x1.shape[0] = r1.shape[0] = o1.shape[0] = s1.shape[0] = 1;
+      x1.offset += uint64_t(r * C * 2), r1.offset += uint64_t(r * C * 4), o1.offset += uint64_t(r * C * 4);
+      s1.offset += uint64_t(r * 4);
+      OK(larch_short_conv(sides[1].st, &x1, &wt.t[1], nullptr, &r1, &walk[1], 0, &sl.t[1], &one.t[1], &s1, &o1));
+    }
+    const bool eq = fetch(1, wo.t[1].buf, DRAFT * C * 4) == fetch(1, ot.t[1].buf, DRAFT * C * 4) &&
+                    fetch(1, walk[1].conv, state.size()) == fetch(1, cs[1].conv, state.size());
+    std::printf("%-28s %s\n", "short_conv draft = walk", eq ? "bit for bit" : "DIFFERS");
+    CHECK(eq);
+  }
+  constexpr int64_t ROWS = 512;
+  const pair xt = f16({ROWS, C}, halves(ROWS * C, g)), dt = f32({ROWS, 8, K}, uniform(ROWS * 8 * K, -1, 1)),
+             sl = i32({3}, {2, 7, 11}), ln = i32({3}, {1, 2, 509}), ot = out(LARCH_F16, {ROWS, C});
+  larch_conv_state cs[2];
+  conv_states(state, SLOTS, C, cs);
+  if (both([&](int i) {
+        return larch_short_conv(sides[i].st, &xt.t[i], &wt.t[i], &dt.t[i], nullptr, &cs[i], 0, &sl.t[i], &ln.t[i],
+                                nullptr, &ot.t[i]);
+      })) {
+    near_ref("short_conv 1, 2, 509 rows", ot, 2e-3);
+    const larch_buffer* const bufs[2] = {cs[0].conv, cs[1].conv};
+    same_bytes("short_conv 509 state", bufs, state.size());
+  }
+}
+
 // Q (24 heads, scaled, log-scaled positions to 40,000) and K (8 heads) clips, threshold 1.
 static void clip_norm() {
   constexpr int64_t ROWS = 9;
@@ -400,6 +463,7 @@ int main() {
   if (failures) return 1;
   for (bool dyn : {false, true})
     for (larch_dtype t : {LARCH_F16, LARCH_F32}) short_conv(dyn, t);
+  short_conv_rows();
   clip_norm();
   depth_mix();
   loop_gate(LARCH_F16);

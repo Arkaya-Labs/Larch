@@ -248,6 +248,70 @@ kernel void vv_short_conv(bytes_in x [[buffer(0)]], bytes_in w [[buffer(1)]], by
   for (uint i = 0; i < hist; ++i) live[i * a.channels + at_c] = half(h[i]);
 }
 
+// The input of sequence s's row t - lag (row r = r0 + t of x): x's row before the sequence's first row is the live
+// slot's input (its element hist + t - lag).
+static inline float conv_in(bytes_in x, device const half* live, constant short_conv_args& a, uint c, uint r, uint t,
+                            uint lag) {
+  return lag <= t ? float(((device const half*)(x + u64(r - lag) * a.x_rs))[c])
+                  : float(live[(a.taps - 1 + t - lag) * a.channels + a.offset + c]);
+}
+
+/// short_conv past SHORT_CONV_WALK_ROWS rows a sequence, 1 of 2: thread (channel c, row r). The convolution has no
+/// recurrence, so row t of a sequence needs only its inputs t - taps + 1 .. t, from x or the live slot, and each
+/// thread computes its row as vv_short_conv's walk does, in its order: the same bits. Snapshots as the walk's. The
+/// live slots are only read here; 2 of 2 writes them once every row has read them (the stream's barrier).
+kernel void vv_short_conv_rows(bytes_in x [[buffer(0)]], bytes_in w [[buffer(1)]], bytes_in dyn [[buffer(2)]],
+                               bytes_in res [[buffer(3)]], device uchar* st [[buffer(4)]], bytes_in slots [[buffer(5)]],
+                               bytes_in lens [[buffer(6)]], bytes_in snaps [[buffer(7)]], device uchar* out [[buffer(8)]],
+                               constant short_conv_args& a [[buffer(9)]], uint2 g [[thread_position_in_grid]]) {
+  const uint c = g.x, r = g.y, hist = a.taps - 1, head = c / (a.c / a.heads);
+  uint s = 0, r0 = 0, len = 0;
+  for (; s < a.seqs; ++s, r0 += len) {
+    len = uint(max(at<int>(lens, a.lens_rs, s), 0));
+    if (r < r0 + len) break;
+  }
+  if (s == a.seqs) return;  // past every sequence's rows
+  const uint t = r - r0;
+  device const half* live = (device const half*)(st + u64(uint(at<int>(slots, a.slots_rs, s))) * a.state_rs);
+  device const float* wc = (device const float*)(w + u64(c) * a.w_rs);
+  float h[GDN_MAX_TAPS - 1];
+  for (uint i = 0; i < hist; ++i) h[i] = conv_in(x, live, a, c, r, t, hist - i);
+  const float in = conv_in(x, live, a, c, r, t, 0);
+  float y = 0;
+  for (uint i = 0; i < hist; ++i) y += wc[i] * h[i];
+  y += wc[hist] * in;
+  if (a.has_dyn) {
+    bytes_in dr = dyn + u64(r) * a.dyn_rs;
+    for (uint lag = 0; lag < a.taps; ++lag) y += (lag == 0 ? in : h[hist - lag]) * load(dr, head * a.taps + lag, a.f32_dyn);
+  }
+  y = (in + y) * a.scale;
+  if (a.has_res) y = ((device const float*)(res + u64(r) * a.res_rs))[c] + y;
+  store(out + u64(r) * a.out_rs, c, a.f32_out, y);
+  if (a.has_snaps) {
+    const int snap = at<int>(snaps, a.snaps_rs, r);
+    if (snap >= 0) {
+      device half* d = (device half*)(st + u64(uint(snap)) * a.state_rs);
+      for (uint i = 0; i < hist; ++i) d[i * a.channels + a.offset + c] = half(i + 1 < hist ? h[i + 1] : in);
+    }
+  }
+}
+
+/// short_conv, 2 of 2: thread (channel c, sequence s) sets the live slot to the sequence's last taps - 1 inputs,
+/// from x or, for a sequence shorter than that, the slot's own later inputs (read before any is written).
+kernel void vv_short_conv_state(bytes_in x [[buffer(0)]], device uchar* st [[buffer(1)]], bytes_in slots [[buffer(2)]],
+                                bytes_in lens [[buffer(3)]], constant short_conv_args& a [[buffer(4)]],
+                                uint2 g [[thread_position_in_grid]]) {
+  const uint c = g.x, s = g.y, hist = a.taps - 1;
+  uint r0 = 0;
+  for (uint i = 0; i < s; ++i) r0 += uint(max(at<int>(lens, a.lens_rs, i), 0));
+  const uint len = uint(max(at<int>(lens, a.lens_rs, s), 0));
+  if (len == 0) return;  // the walk writes the slot back unchanged
+  device half* live = (device half*)(st + u64(uint(at<int>(slots, a.slots_rs, s))) * a.state_rs);
+  float h[GDN_MAX_TAPS - 1];
+  for (uint i = 0; i < hist; ++i) h[i] = conv_in(x, live, a, c, r0 + len - 1, len - 1, hist - 1 - i);
+  for (uint i = 0; i < hist; ++i) live[i * a.channels + a.offset + c] = half(h[i]);
+}
+
 /// attn_rel, 1 of 2: simdgroup (split, q head hh, row r) over its share of the positions row r attends to, 32 at a
 /// time, one a lane: logit = scale (q . k) + (b - sink), b = rel_q . rel_w[p - p'] within the extent; an online
 /// softmax as vv_attn_split's, into the share's max, sum and head_dim accumulators. The split bounds depend only on
