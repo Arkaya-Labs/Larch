@@ -48,10 +48,11 @@ a measurement; the installer and `larch-setup model list` check the real fit for
 | 8 GB | 7B and 8B models at Q4_K_M | Qwen3 30B-A3B with most experts on the CPU, slowly |
 | 12 GB | 7B and 8B models with long chats or many at once | |
 | 16 GB | Qwen3.5 35B-A3B with some experts in system RAM | |
-| 24 GB and up | 35B-class mixture-of-experts models fully on the GPU | |
+| 24 GB and up | 35B-class mixture-of-experts models fully on the GPU | Inkling 2 Mini (`m16`) on a Mac, about 8,000 tokens of context |
 
 When a model doesn't fit, Larch keeps some of a mixture-of-experts model's expert layers in system
-RAM and runs them on the CPU. It does this on its own. Dense models must fit on the GPU.
+RAM and runs them on the CPU. It does this on its own. Dense models must fit on the GPU, and so must
+Inkling 2 Mini, whose experts can't stay in system RAM yet.
 
 ## Laptops
 
