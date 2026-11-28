@@ -57,6 +57,7 @@ void usage() {
   std::puts("  metal_perf attn-decode --device ORDINAL --rows ROWS --seq-len TOKENS --heads HEADS --kv-heads HEADS "
             "--head-dim DIM --splits 0..16 --scale SCALE --iterations COUNT");
   std::puts("  metal_perf attn-rel-decode (attn-decode's options) --window 0|TOKENS");
+  std::puts("  metal_perf depth-mix --device ORDINAL --rows ROWS --states N --queries Q --d WIDTH --iterations COUNT");
   std::puts("  metal_perf attn-prefill --device ORDINAL --rows CHUNK --seq-len TOKENS --heads HEADS --kv-heads HEADS "
             "--head-dim DIM --scale SCALE --iterations COUNT");
   std::puts("  metal_perf sample --device ORDINAL --rows ROWS --vocab IDS --top-k 0..64 --iterations COUNT");
@@ -70,7 +71,8 @@ arguments parse_arguments(int argc, char** argv) {
   if (parsed.mode != "copy" && parsed.mode != "mmvq" && parsed.mode != "st" && parsed.mode != "mmvq-id" && parsed.mode != "add" && parsed.mode != "dequant" &&
       parsed.mode != "attn-decode" &&
       parsed.mode != "attn-prefill" && parsed.mode != "gemm" && parsed.mode != "linear" && parsed.mode != "sample" &&
-      parsed.mode != "gemm-f32" && parsed.mode != "attn-rel-decode")
+      parsed.mode != "gemm-f32" && parsed.mode != "attn-rel-decode" &&
+      parsed.mode != "depth-mix")
     fail("unknown measurement mode '" + parsed.mode + "'");
   for (int index = 2; index < argc; ++index) {
     const std::string flag = argv[index];
@@ -767,6 +769,39 @@ void run_add(const arguments& parsed) {
               double(elapsed_ns) / 1e3 / double(iterations));
 }
 
+// inkling2's depth mix: --states f32 [rows, d] states and --queries queries; reports the bytes it must move (each
+// state read once, the output written once) a second.
+void run_depth_mix(const arguments& parsed) {
+  require_only(parsed, {"--device", "--rows", "--states", "--queries", "--d", "--iterations"});
+  const uint64_t ordinal = bounded(parsed, "--device", 0, std::numeric_limits<int32_t>::max());
+  const uint64_t rows = bounded(parsed, "--rows", 1, 8192), n = bounded(parsed, "--states", 1, 16);
+  const uint64_t q = bounded(parsed, "--queries", 1, 4), d = bounded(parsed, "--d", 1, kMaxDimension);
+  const uint64_t iterations = bounded(parsed, "--iterations", 1, kMaxIterations);
+  const uint64_t state_bytes = n * rows * d * 4, query_bytes = q * d * 4, out_bytes = rows * q * d * 4;
+  session run(ordinal);
+  larch_buffer* s_buffer = run.allocate(state_bytes, "depth-mix states");
+  larch_buffer* q_buffer = run.allocate(query_bytes, "depth-mix queries");
+  larch_buffer* o_buffer = run.allocate(out_bytes, "depth-mix out");
+  run.zero(s_buffer, state_bytes, "depth-mix states upload");
+  run.zero(q_buffer, query_bytes, "depth-mix queries upload");
+  run.sync("depth-mix setup");
+  const int64_t N = int64_t(n), R = int64_t(rows), Q = int64_t(q), D = int64_t(d);
+  const larch_tensor st = tensor(s_buffer, LARCH_F32, 3, {N, R, D}, {R * D, D, 1});
+  const larch_tensor qt = tensor(q_buffer, LARCH_F32, 2, {Q, D}, {D, 1});
+  const larch_tensor ot = tensor(o_buffer, LARCH_F32, 3, {R, Q, D}, {Q * D, D, 1});
+  check(larch_depth_mix(run.stream, &st, &qt, &ot), run.device, "depth-mix warmup");
+  run.sync("depth-mix warmup");
+  const uint64_t elapsed_ns = gpu_elapsed(run, [&] {
+    for (uint64_t i = 0; i < iterations; ++i) check(larch_depth_mix(run.stream, &st, &qt, &ot), run.device, "depth_mix");
+  });
+  std::printf("mode=depth-mix device=%llu rows=%llu states=%llu queries=%llu d=%llu iterations=%llu gpu_ns=%llu "
+              "gbps=%.6f\n",
+              static_cast<unsigned long long>(ordinal), static_cast<unsigned long long>(rows),
+              static_cast<unsigned long long>(n), static_cast<unsigned long long>(q), static_cast<unsigned long long>(d),
+              static_cast<unsigned long long>(iterations), static_cast<unsigned long long>(elapsed_ns),
+              bytes_per_ns((state_bytes + out_bytes) * iterations, elapsed_ns));
+}
+
 // gemm: larch_gemm on f16; gemm-f32: larch_gemm_ex on f32 (Inkling's router and controllers), c = a b^T both.
 void run_gemm(const arguments& parsed, bool f32) {
   require_only(parsed, {"--device", "--m", "--n", "--k", "--iterations"});
@@ -1086,6 +1121,7 @@ int main(int argc, char** argv) {
       else if (parsed.mode == "gemm-f32") run_gemm(parsed, true);
       else if (parsed.mode == "linear") run_linear(parsed);
       else if (parsed.mode == "sample") run_sample(parsed);
+      else if (parsed.mode == "depth-mix") run_depth_mix(parsed);
       else run_attention(parsed, parsed.mode == "attn-rel-decode");
       return 0;
     } catch (const std::exception& error) {
