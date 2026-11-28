@@ -2074,7 +2074,10 @@ impl Engine {
         });
 
         let chunk = cfg.values[knob_id::PREFILL_CHUNK_TOKENS as usize] as usize;
-        let chunk_cap = match weights.as_ref().is_some_and(|w| w.moe.is_some()) {
+        // An MoE's and Inkling's scratch follow the chunk; a dense model's covers PREFILL_CHUNK_SCRATCH.
+        let sized =
+            |w: &Weights| w.moe.is_some() || w.arch == Some(larch_model::Arch::Inkling2Loop);
+        let chunk_cap = match weights.as_ref().is_some_and(sized) {
             true => chunk,
             false => chunk.max(PREFILL_CHUNK_SCRATCH),
         };
@@ -9462,6 +9465,44 @@ mod tests {
         }
         assert!(queued, "requests past the slots waited");
         assert!(out.iter().all(|o| o.len() == 4), "{out:?}");
+    }
+
+    /// Inkling 2 through the engine's own loader (its arch branch): greedy tokens of requests run
+    /// together match each one run alone, and every request gets a short-convolution state slot.
+    #[test]
+    fn inkling_serves_through_the_loader() {
+        let run = |prompts: &[Vec<u32>]| {
+            let path = std::env::temp_dir().join(format!(
+                "larch-inkling-{}-{:?}-{}.gguf",
+                prompts.len(),
+                std::thread::current().id(),
+                std::process::id()
+            ));
+            std::fs::write(&path, tiny::inkling_gguf(3)).unwrap();
+            let mut opts = EngineOptions::new(path.clone(), CPU);
+            opts.max_context = 256;
+            opts.knob_overrides = vec![(knob_id::MAX_BATCH_SEQS, 4.0)];
+            let (load, weights) = crate::model_loader(&opts).unwrap();
+            let (mut e, h) = Engine::init(opts, load, weights).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(e.loaded.as_ref().unwrap().model.state_slots(), 4);
+            let hs: Vec<_> = (prompts.iter())
+                .map(|p| h.submit(Request::new(p.clone(), 6)).unwrap())
+                .collect();
+            let mut out = vec![Vec::new(); hs.len()];
+            let mut open = hs.len();
+            while open > 0 {
+                assert!(e.turn().unwrap());
+                open -= drain(&hs, &mut out);
+            }
+            out
+        };
+        let prompts: Vec<Vec<u32>> = (0..3u32).map(|i| vec![i + 5; i as usize + 3]).collect();
+        let together = run(&prompts);
+        assert!(together.iter().all(|o| o.len() == 6), "{together:?}");
+        for (p, t) in prompts.iter().zip(&together) {
+            assert_eq!(&run(std::slice::from_ref(p))[0], t, "prompt {p:?}");
+        }
     }
 
     /// Greedy tokens of 6 hybrid requests on `slots` state slots at `max_batch_seqs` `seats`, and

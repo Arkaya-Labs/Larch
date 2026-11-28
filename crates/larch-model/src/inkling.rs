@@ -25,10 +25,11 @@ use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
-use larch_kernels::{Buffer, ConvState, DType, Device, KError, KvPool, Stream, Tensor, ops};
+use larch_kernels::{Buffer, ConvState, DType, Device, KError, KvPool, Mmap, Stream, Tensor, ops};
 use larch_records::LoadError;
 
 use crate::gguf::{self, Gguf, Value, code};
+use crate::transformer::{PAGE, wrap_halves};
 use crate::{Arch, Model, ModelConfig, RopeCfg, StateBatch, StepBatch, Taps};
 
 /// llama.cpp's limit on cache slots (`LLAMA_MAX_LAYERS`), which bounds the visits.
@@ -263,7 +264,7 @@ impl InklingCfg {
     }
 
     /// The config the engine and the [`Model`] trait read: every visit a layer of the KV pool.
-    fn model_config(&self) -> ModelConfig {
+    pub(crate) fn model_config(&self) -> ModelConfig {
         let visits = self.visits_count().expect("checked");
         ModelConfig {
             arch: Arch::Inkling2Loop,
@@ -301,12 +302,6 @@ struct W {
     dtype: DType,
     /// Row-major; stacked experts as one `[experts * n, k]` matrix.
     shape: Vec<i64>,
-}
-
-impl W {
-    fn t<'a>(&self, b: &'a Buffer) -> Result<Tensor<'a>, KError> {
-        Tensor::new(b, self.off, self.dtype, &self.shape)
-    }
 }
 
 /// One physical layer's weights.
@@ -424,6 +419,9 @@ pub struct Inkling {
     /// The weights from byte `.1` on, when one buffer of them passes the device's limit (Metal's
     /// maxBufferLength: 14.3 GB on a 24 GB M5 Pro, under m15's 17.6 GB); `w` then ends there.
     hi: Option<(Buffer, u64)>,
+    /// With the file wrapped (`w` and `hi` its pages, a tensor at its file offset): the floats kept in
+    /// another width, from offset `.1` on.
+    side: Option<(Buffer, u64)>,
     layers: Vec<Layer>,
     loops: Vec<LoopW>,
     visits: Vec<Visit>,
@@ -435,6 +433,8 @@ pub struct Inkling {
     sc: Scratch,
     /// f16 `[visits][slots][conv - 1][channels]` and its slots.
     state: Option<(Buffer, u32)>,
+    /// The file map the wraps read; last, so the wraps drop first.
+    _map: Option<Mmap>,
 }
 
 /// The f16 and the f32 tensor of `shape` at the start of `buf`.
@@ -449,6 +449,20 @@ fn t32<'a>(buf: &'a Buffer, shape: &[i64]) -> Result<Tensor<'a>, KError> {
 /// bytes, so both halves hold whole tensors; `None` when no tensor starts there.
 fn split(mut offs: impl Iterator<Item = u64>, total: u64) -> Option<u64> {
     offs.find(|&o| o >= total / 2 && o > 0)
+}
+
+/// The buffer and the offset in it of weights byte `off` (see [`Inkling`]'s `hi` and `side`).
+fn locate<'a>(
+    w: &'a Buffer,
+    hi: &'a Option<(Buffer, u64)>,
+    side: &'a Option<(Buffer, u64)>,
+    off: u64,
+) -> (&'a Buffer, u64) {
+    match (side, hi) {
+        (Some((b, base)), _) if off >= *base => (b, off - base),
+        (_, Some((b, cut))) if off >= *cut => (b, off - cut),
+        _ => (w, off),
+    }
 }
 
 /// A kernel error as a load error.
@@ -508,9 +522,38 @@ impl Inkling {
         );
         let (vp, rank) = (i64::from(ink.vocab_padded), i64::from(ink.gate_rank));
 
-        // Every tensor this port reads, in file order, with the shape and kind it must have; the
-        // weights buffer holds them packed (256-byte aligned) in that order.
-        let mut plan: Vec<(String, Vec<i64>, Kind, W)> = Vec::new();
+        // Metal wraps the file's pages as the weights, as the transformer does: clean pages the OS can
+        // drop and read again, and no copy at load. Past the buffer limit, two wraps meet at a tensor.
+        // Where there is no wrap (the CPU devices, or a map that fails) the upload below copies.
+        let spans: Vec<(u64, u64)> = (g.tensors.iter())
+            .map(|t| (g.data_offset + t.offset, g.data_offset + t.offset + t.bytes))
+            .collect();
+        let end =
+            (spans.iter().map(|t| t.1.div_ceil(PAGE) * PAGE).max()).map_or(len, |e| e.min(len));
+        let wrap = match Mmap::map(f.get_ref()) {
+            Ok(map) if map.bytes() == len && g.data_offset.is_multiple_of(32) => {
+                match Buffer::wrap_host(dev, &map, 0..end) {
+                    Ok(b) => Some((map, b, None)),
+                    Err(KError::Oom) => {
+                        let halves = wrap_halves(dev, &map, spans, end)?;
+                        halves.map(|(lo, hi, at)| (map, lo, Some((hi, at))))
+                    }
+                    Err(KError::Unsupported) => None,
+                    Err(e) => return Err(backend(e)),
+                }
+            }
+            _ => None,
+        };
+        // Copied tensors' offsets: packed from 0 in the upload, past the file in the side buffer.
+        let base = match wrap {
+            Some(_) => len.next_multiple_of(256),
+            None => 0,
+        };
+
+        // Every tensor this port reads, in file order, with the shape and kind it must have. A wrapped
+        // tensor sits at its file offset; the others are copied, packed (256-byte aligned) in that
+        // order, each `true` in the plan.
+        let mut plan: Vec<(String, Vec<i64>, Kind, W, bool)> = Vec::new();
         let mut at = 0u64;
         let mut add = |name: String, shape: Vec<i64>, kind: Kind| -> Result<W, LoadError> {
             let t = g
@@ -556,13 +599,28 @@ impl Inkling {
             let bytes = dtype
                 .checked_bytes(n as u64)
                 .ok_or(LoadError::BadGguf(code::TENSOR, g.data_offset + t.offset))?;
+            // A float read in another width, or a file offset the kernels cannot read (f32 loads
+            // need 4 bytes, the quant kernels 32), is copied.
+            let file = g.data_offset + t.offset;
+            let same = !float
+                || matches!(
+                    (t.ggml_type, dtype),
+                    (F32_TYPE, DType::F32) | (F16_TYPE, DType::F16)
+                );
+            let copy = wrap.is_none() || !same || !file.is_multiple_of(32);
+            let off = match copy {
+                true => base + at,
+                false => file,
+            };
             let w = W {
-                off: at,
+                off,
                 dtype,
                 shape: dshape,
             };
-            at = (at + bytes).next_multiple_of(256);
-            plan.push((name, shape, kind, w.clone()));
+            if copy {
+                at = (at + bytes).next_multiple_of(256);
+            }
+            plan.push((name, shape, kind, w.clone(), copy));
             Ok(w)
         };
         let tok_embd = add("token_embd.weight".into(), vec![vp, d], Kind::Embed)?;
@@ -687,23 +745,28 @@ impl Inkling {
             });
         }
 
-        // The upload: each tensor read from the file, widened or narrowed to its device float type, into one
-        // buffer or, past the device's limit, two that meet at a tensor (as the transformer's wraps).
+        // The upload: each copied tensor read from the file, widened or narrowed to its device float
+        // type, into the side buffer beside the wraps, or else into one buffer or, past the device's
+        // limit, two that meet at a tensor (as the transformer's wraps).
         let total = at.max(256);
-        let (w, hi) = match Buffer::alloc(dev, total) {
-            Ok(b) => (b, None),
-            Err(KError::Oom) => {
-                let cut = split(plan.iter().map(|p| p.3.off), total)
-                    .ok_or(LoadError::Backend(KError::Oom.code()))?;
-                let lo = Buffer::alloc(dev, cut).map_err(backend)?;
-                (
-                    lo,
-                    Some((Buffer::alloc(dev, total - cut).map_err(backend)?, cut)),
-                )
+        let (w, hi, side, map) = match wrap {
+            Some((map, lo, hi)) => {
+                let side = Buffer::alloc(dev, total).map_err(backend)?;
+                (lo, hi, Some((side, base)), Some(map))
             }
-            Err(e) => return Err(backend(e)),
+            None => match Buffer::alloc(dev, total) {
+                Ok(b) => (b, None, None, None),
+                Err(KError::Oom) => {
+                    let cut = split(plan.iter().map(|p| p.3.off), total)
+                        .ok_or(LoadError::Backend(KError::Oom.code()))?;
+                    let lo = Buffer::alloc(dev, cut).map_err(backend)?;
+                    let hi = Buffer::alloc(dev, total - cut).map_err(backend)?;
+                    (lo, Some((hi, cut)), None, None)
+                }
+                Err(e) => return Err(backend(e)),
+            },
         };
-        for (name, _, _, dst) in &plan {
+        for (name, _, _, dst, _) in plan.iter().filter(|p| p.4) {
             let t = g.tensor(name).expect("planned");
             let start = g
                 .data_offset
@@ -714,11 +777,8 @@ impl Inkling {
             f.seek(SeekFrom::Start(start)).map_err(|_| LoadError::Io)?;
             f.read_exact(&mut raw).map_err(|_| LoadError::Io)?;
             let bytes = convert(&raw, t.ggml_type, dst.dtype);
-            match &hi {
-                Some((b, cut)) if dst.off >= *cut => s.upload(b, dst.off - cut, &bytes),
-                _ => s.upload(&w, dst.off, &bytes),
-            }
-            .map_err(backend)?;
+            let (b, off) = locate(&w, &hi, &side, dst.off);
+            s.upload(b, off, &bytes).map_err(backend)?;
         }
         let rows = i64::from(max_rows);
         let sc = Scratch::alloc(dev, s, &ink, rows).map_err(backend)?;
@@ -730,6 +790,7 @@ impl Inkling {
             ink,
             w,
             hi,
+            side,
             layers,
             loops,
             tok_embd,
@@ -739,15 +800,14 @@ impl Inkling {
             output_query,
             sc,
             state: None,
+            _map: map,
         })
     }
 
     /// `w`'s tensor, in whichever weights buffer holds it.
     fn wt(&self, w: &W) -> Result<Tensor<'_>, KError> {
-        match &self.hi {
-            Some((b, cut)) if w.off >= *cut => Tensor::new(b, w.off - cut, w.dtype, &w.shape),
-            _ => w.t(&self.w),
-        }
+        let (b, off) = locate(&self.w, &self.hi, &self.side, w.off);
+        Tensor::new(b, off, w.dtype, &w.shape)
     }
 
     /// The hyperparameters.
