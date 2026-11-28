@@ -29,7 +29,7 @@ pub use experts::Histogram;
 pub use fake::FakeModel;
 pub use inkling::{Inkling, InklingCfg};
 pub use tokcheck::{TokcheckError, tokcheck};
-pub use tokenizer::{Detokenizer, Tokenizer};
+pub use tokenizer::{Detokenizer, INKLING_TAGS, Tokenizer};
 pub use transformer::{
     ExpertPlan, MMVQ_MAX_ROWS, MTP_GUESSES, MtpCache, MtpDrafter, PREFILL_STREAM_ROWS, Placement,
     RouteCase, Transformer,
