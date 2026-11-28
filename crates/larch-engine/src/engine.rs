@@ -10331,7 +10331,7 @@ mod tests {
         use crate::fit::Guessing;
         let (props, c, bytes, l, slot) = fake_cuda_terms();
         let need = |beside, seats| {
-            crate::fit::serving_need(&props, &c, tiny::CTX, 0.85, beside, false, seats)
+            crate::fit::serving_need(&props, &c, tiny::CTX, 0.85, beside, false, seats, DType::F16)
         };
         let short = bytes + need(reserve_at(&l, slot, 1), 1) + crate::FREE_SWING;
         let dflash = std::env::temp_dir().join(format!("larch-sweep-{}.gguf", std::process::id()));
