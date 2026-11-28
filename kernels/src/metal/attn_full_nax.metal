@@ -475,3 +475,151 @@ template [[host_name("vv_mmvq_nax_raw_q3_k")]] [[kernel]] mmvq_nax_q3_k_t mmvq_n
     }
   }
 }
+
+// mmvq at 2-16 rows on NAX fragments for Q8_0 and Q5_K, GGUF blocks read in place: vv_mmvq_nax_nq3's plan
+// (MLX's affine_qmv_nax: 32 columns a threadgroup in two 16-column B fragments, MMVQ_NAX_WK simdgroups over k's
+// 128-input units, lane (fm, fn) holding x rows fm and fm + 8, w columns fm and fm + 8, and inputs 16 f + fn .. + 3
+// of fragment f). Each weight is decoded once to f16 (as the mma kernels stage it) and meets every row in one
+// 16x32x16 matmul per 16 inputs, so 2 to 16 rows read w once at about the one-row kernel's cost (M5 sweep, 28 Nov:
+// the mma and shared-x kernels read Q8_0 512 x 2048 at 51 GB/s at 8 rows against 187 at one, Q5_K 8192 x 2048 at
+// 104 against 158).
+// Q8_0 (FMT 0): unit u is blocks 4 u .. + 3 (34 bytes, 2-byte aligned: 2-byte loads), fragment f in block 4 u + f / 2
+// at byte 2 + 16 (f % 2) + fn, value f16(q d). Q5_K (FMT 1; rows 4-byte aligned, 176-byte blocks): unit u is half
+// u % 2 of block u / 2, fragment f in sub-block c = 4 (u % 2) + f / 2 at l = 16 (f % 2) + fn: low nibble c % 2 of
+// qs[32 (c / 2) + l], bit c of qh[l], value f16(d sc q - dmin m) as deq_q5_k computes it. The host sends k a
+// multiple of 128 (Q5_K: 256) and x rows 16-byte aligned. Out and bias as vv_mmvq_nax_q3_k's.
+template <int FMT>
+[[kernel, max_total_threads_per_threadgroup(MMVQ_NAX_WK * 32)]] void mmvq_nax_dense(
+    const device uchar* w [[buffer(0)]], const device uchar* x [[buffer(1)]], const device uchar* bias [[buffer(2)]],
+    device uchar* out [[buffer(3)]], constant mm_args& a [[buffer(4)]], uint3 tid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  using Frag = BaseNAXFrag;
+  using afrag = typename Frag::template dtype_frag_t<half>;
+  using cfrag = typename Frag::template dtype_frag_t<float>;
+  constexpr short E = Frag::kElemsPerFrag;
+  const short2 coord = Frag::get_coord();
+  const uint fm = uint(coord.y), fn = uint(coord.x);
+  const uint m = a.m, n = a.n, units = a.k / 128, col0 = tid.x * 32;
+  const device uchar* rows[2][2];
+  STEEL_PRAGMA_UNROLL
+  for (short t = 0; t < 2; t++) {
+    STEEL_PRAGMA_UNROLL
+    for (short r = 0; r < 2; r++)  // a ragged last tile decodes column n - 1 for the columns past n, stored nowhere
+      rows[t][r] = w + ulong(min(col0 + 16 * t + 8 * r + fm, n - 1)) * a.b_rs;
+  }
+  const bool x_rows[2] = {fm < m, fm + 8 < m};
+  const device uchar* xr[2] = {x + ulong(fm) * a.a_rs, x + ulong(fm + 8) * a.a_rs};
+  cfrag D[2] = {cfrag(0), cfrag(0)};
+  for (uint u = sg; u < units; u += MMVQ_NAX_WK) {
+    vec<half, 4> xs[2][8];
+    STEEL_PRAGMA_UNROLL
+    for (short r = 0; r < 2; r++) {
+      STEEL_PRAGMA_UNROLL
+      for (short f = 0; f < 8; f++)
+        xs[r][f] = x_rows[r] ? *(const device vec<half, 4>*)(xr[r] + 2 * (u * 128 + 16 * f + fn)) : vec<half, 4>(0);
+    }
+    // Per (tile, column): Q8_0 the 4 blocks' d; Q5_K the 4 sub-blocks' d sc and dmin m, qh's word at l = fn and
+    // fn + 16, and qs's words for the unit's two qs groups at both.
+    float dl[2][2][4], ml[2][2][4];
+    uint qh[2][2][2], qs[2][2][2][2];
+    STEEL_PRAGMA_UNROLL
+    for (short t = 0; t < 2; t++) {
+      STEEL_PRAGMA_UNROLL
+      for (short r = 0; r < 2; r++) {
+        if (FMT == 0) {
+          STEEL_PRAGMA_UNROLL
+          for (short i = 0; i < 4; i++) dl[t][r][i] = float(*(const device half*)(rows[t][r] + (4 * u + i) * 34));
+        } else {
+          const device uchar* b = rows[t][r] + u / 2 * 176;
+          const uint h = u % 2;
+          const float d = float(*(const device half*)b), dmin = float(*(const device half*)(b + 2));
+          const device uchar* sc = b + 4;
+          STEEL_PRAGMA_UNROLL
+          for (short i = 0; i < 4; i++) {
+            const short c = 4 * h + i;
+            float s, mm;
+            if (c < 4) {
+              s = sc[c] & 63;
+              mm = sc[c + 4] & 63;
+            } else {
+              s = (sc[c + 4] & 0xF) | ((sc[c - 4] >> 6) << 4);
+              mm = (sc[c + 4] >> 4) | ((sc[c] >> 6) << 4);
+            }
+            dl[t][r][i] = d * s;
+            ml[t][r][i] = dmin * mm;
+          }
+          STEEL_PRAGMA_UNROLL
+          for (short p = 0; p < 2; p++) {
+            qh[t][r][p] = *(const device uint*)(b + 16 + 16 * p + fn);
+            STEEL_PRAGMA_UNROLL
+            for (short g = 0; g < 2; g++) qs[t][r][g][p] = *(const device uint*)(b + 48 + 32 * (2 * h + g) + 16 * p + fn);
+          }
+        }
+      }
+    }
+    STEEL_PRAGMA_UNROLL
+    for (short f = 0; f < 8; f++) {
+      const short i = f / 2, p = f % 2;
+      afrag af, bf[2];
+      STEEL_PRAGMA_UNROLL
+      for (short r = 0; r < 2; r++) {
+        STEEL_PRAGMA_UNROLL
+        for (short e = 0; e < 4; e++) af[4 * r + e] = xs[r][f][e];
+      }
+      STEEL_PRAGMA_UNROLL
+      for (short t = 0; t < 2; t++) {
+        STEEL_PRAGMA_UNROLL
+        for (short r = 0; r < 2; r++) {
+          half4 v;
+          if (FMT == 0) {
+            const char4 q = as_type<char4>(nax_u32_at(rows[t][r] + (4 * u + i) * 34 + 2 + 16 * p + fn));
+            v = half4(float4(q) * dl[t][r][i]);
+          } else {
+            const uint c = 4 * (u % 2) + i;
+            const uint q = (qs[t][r][i / 2][p] >> (4 * (i % 2)) & 0x0F0F0F0Fu) | (qh[t][r][p] >> c & 0x01010101u) << 4;
+            v = half4(fma(float4(as_type<uchar4>(q)), float4(dl[t][r][i]), float4(-ml[t][r][i])));
+          }
+          STEEL_PRAGMA_UNROLL
+          for (short e = 0; e < 4; e++) bf[t][4 * r + e] = v[e];
+        }
+      }
+      Frag::mma(D[0], D[1], af, metal::bool_constant<false>{}, bf[0], bf[1], metal::bool_constant<true>{});
+    }
+  }
+  threadgroup float part[(MMVQ_NAX_WK - 1) * 2 * E * 32];
+  if (sg > 0) {
+    STEEL_PRAGMA_UNROLL
+    for (short t = 0; t < 2; t++) {
+      STEEL_PRAGMA_UNROLL
+      for (short e = 0; e < E; e++) part[(((sg - 1) * 2 + t) * E + e) * 32 + lane] = D[t][e];
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg != 0) return;
+  for (uint s = 1; s < MMVQ_NAX_WK; s++) {
+    STEEL_PRAGMA_UNROLL
+    for (short t = 0; t < 2; t++) {
+      STEEL_PRAGMA_UNROLL
+      for (short e = 0; e < E; e++) D[t][e] += part[(((s - 1) * 2 + t) * E + e) * 32 + lane];
+    }
+  }
+  STEEL_PRAGMA_UNROLL
+  for (short t = 0; t < 2; t++) {
+    STEEL_PRAGMA_UNROLL
+    for (short e = 0; e < E; e++) {
+      const uint r = fm + 8 * (e / 4), c = col0 + 16 * t + fn + e % 4;
+      if (r >= m || c >= n) continue;
+      float v = D[t][e];
+      if (a.has_bias) v += *(const device float*)(bias + c * a.bias_rs);
+      device uchar* o = out + r * a.c_rs;
+      if (a.c_f32)
+        ((device float*)o)[c] = v;
+      else
+        ((device half*)o)[c] = half(v);
+    }
+  }
+}
+
+typedef decltype(mmvq_nax_dense<0>) mmvq_nax_dense_t;
+template [[host_name("vv_mmvq_nax_q8_0")]] [[kernel]] mmvq_nax_dense_t mmvq_nax_dense<0>;
+template [[host_name("vv_mmvq_nax_q5_k")]] [[kernel]] mmvq_nax_dense_t mmvq_nax_dense<1>;
