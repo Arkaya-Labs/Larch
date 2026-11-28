@@ -234,7 +234,23 @@ static void print_moe_hist() {
                  (unsigned long long)r.bins[2], (unsigned long long)r.bins[3], (unsigned long long)r.bins[4],
                  (unsigned long long)r.bins[5], r.tile_rows ? 100.0 * double(r.pairs) / double(r.tile_rows) : 0.0);
 }
-static void print_pair_hist();
+struct pair_hist_row {
+  uint64_t calls = 0, pairs = 0, distinct = 0;
+};
+static std::map<std::string, pair_hist_row>& pair_hist_rows() {
+  static auto* m = new std::map<std::string, pair_hist_row>;
+  return *m;
+}
+static void print_pair_hist() {
+  if (pair_hist_rows().empty()) return;
+  std::fprintf(stderr, "larch metal per-pair mmvq_id: distinct experts (summed over calls)\n%-34s %8s %10s %10s %7s\n",
+               "shape", "calls", "pairs", "distinct", "ratio");
+  for (const auto& [name, r] : pair_hist_rows())
+    std::fprintf(stderr, "%-34s %8llu %10llu %10llu %6.3f\n", name.c_str(), (unsigned long long)r.calls,
+                 (unsigned long long)r.pairs, (unsigned long long)r.distinct,
+                 r.pairs ? double(r.distinct) / double(r.pairs) : 0.0);
+}
+
 static void print_profile() {
   std::lock_guard<std::mutex> g(profile_lock);
   print_moe_hist();
@@ -1340,13 +1356,6 @@ static void moe_hist(mtl_stream* s, id<MTLBuffer> lists, uint32_t experts, std::
 // LARCH_METAL_PROFILE's per-pair calls at 2 rows or more (check steps and few-row decode): copies the ids to the
 // host and adds, per "dtype n x k, R rows" name, the calls, pairs and distinct experts when the copy completes, so
 // a kernel that reads each expert once for all its rows can be sized. Profiling runs only: it commits a buffer.
-struct pair_hist_row {
-  uint64_t calls = 0, pairs = 0, distinct = 0;
-};
-static std::map<std::string, pair_hist_row>& pair_hist_rows() {
-  static auto* m = new std::map<std::string, pair_hist_row>;
-  return *m;
-}
 static void pair_hist(mtl_stream* s, const view& ids, uint32_t rows, uint32_t slots, std::string name) {
   const uint64_t bytes = uint64_t(rows - 1) * ids.rs + uint64_t(slots) * 4;
   id<MTLBuffer> h = [s->dev->dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
@@ -1367,16 +1376,6 @@ static void pair_hist(mtl_stream* s, const view& ids, uint32_t rows, uint32_t sl
     row.calls += 1, row.pairs += pairs, row.distinct += distinct;
   }];
   commit(s);
-}
-
-static void print_pair_hist() {
-  if (pair_hist_rows().empty()) return;
-  std::fprintf(stderr, "larch metal per-pair mmvq_id: distinct experts (summed over calls)\n%-34s %8s %10s %10s %7s\n",
-               "shape", "calls", "pairs", "distinct", "ratio");
-  for (const auto& [name, r] : pair_hist_rows())
-    std::fprintf(stderr, "%-34s %8llu %10llu %10llu %6.3f\n", name.c_str(), (unsigned long long)r.calls,
-                 (unsigned long long)r.pairs, (unsigned long long)r.distinct,
-                 r.pairs ? double(r.distinct) / double(r.pairs) : 0.0);
 }
 
 // 4 simdgroups per threadgroup over w's columns, by (row, slot) pairs, or by rows when weighted.
