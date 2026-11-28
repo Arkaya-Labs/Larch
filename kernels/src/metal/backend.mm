@@ -234,9 +234,11 @@ static void print_moe_hist() {
                  (unsigned long long)r.bins[2], (unsigned long long)r.bins[3], (unsigned long long)r.bins[4],
                  (unsigned long long)r.bins[5], r.tile_rows ? 100.0 * double(r.pairs) / double(r.tile_rows) : 0.0);
 }
+static void print_pair_hist();
 static void print_profile() {
   std::lock_guard<std::mutex> g(profile_lock);
   print_moe_hist();
+  print_pair_hist();
   std::vector<std::pair<std::string, profile_row>> rows(profile_rows().begin(), profile_rows().end());
   std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.second.seconds > b.second.seconds; });
   double total = 0;
@@ -1335,6 +1337,48 @@ static void moe_hist(mtl_stream* s, id<MTLBuffer> lists, uint32_t experts, std::
   commit(s);
 }
 
+// LARCH_METAL_PROFILE's per-pair calls at 2 rows or more (check steps and few-row decode): copies the ids to the
+// host and adds, per "dtype n x k, R rows" name, the calls, pairs and distinct experts when the copy completes, so
+// a kernel that reads each expert once for all its rows can be sized. Profiling runs only: it commits a buffer.
+struct pair_hist_row {
+  uint64_t calls = 0, pairs = 0, distinct = 0;
+};
+static std::map<std::string, pair_hist_row>& pair_hist_rows() {
+  static auto* m = new std::map<std::string, pair_hist_row>;
+  return *m;
+}
+static void pair_hist(mtl_stream* s, const view& ids, uint32_t rows, uint32_t slots, std::string name) {
+  const uint64_t bytes = uint64_t(rows - 1) * ids.rs + uint64_t(slots) * 4;
+  id<MTLBuffer> h = [s->dev->dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+  if (!h) return;
+  blit(s, ids.b->buf, ids.off, h, 0, bytes);
+  const uint64_t rs = ids.rs;
+  [current(s) addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+    if (cb.status != MTLCommandBufferStatusCompleted) return;
+    const uint8_t* g = static_cast<const uint8_t*>(h.contents);
+    std::vector<int32_t> e;
+    for (uint32_t r = 0; r < rows; ++r)
+      for (uint32_t j = 0; j < slots; ++j) e.push_back(reinterpret_cast<const int32_t*>(g + r * rs)[j]);
+    const uint64_t pairs = e.size();
+    std::sort(e.begin(), e.end());
+    const uint64_t distinct = uint64_t(std::unique(e.begin(), e.end()) - e.begin());
+    std::lock_guard<std::mutex> l(profile_lock);
+    pair_hist_row& row = pair_hist_rows()[name];
+    row.calls += 1, row.pairs += pairs, row.distinct += distinct;
+  }];
+  commit(s);
+}
+
+static void print_pair_hist() {
+  if (pair_hist_rows().empty()) return;
+  std::fprintf(stderr, "larch metal per-pair mmvq_id: distinct experts (summed over calls)\n%-34s %8s %10s %10s %7s\n",
+               "shape", "calls", "pairs", "distinct", "ratio");
+  for (const auto& [name, r] : pair_hist_rows())
+    std::fprintf(stderr, "%-34s %8llu %10llu %10llu %6.3f\n", name.c_str(), (unsigned long long)r.calls,
+                 (unsigned long long)r.pairs, (unsigned long long)r.distinct,
+                 r.pairs ? double(r.distinct) / double(r.pairs) : 0.0);
+}
+
 // 4 simdgroups per threadgroup over w's columns, by (row, slot) pairs, or by rows when weighted.
 larch_status mmvq_id(larch_stream* vs, const larch_tensor* w_quant, const larch_tensor* x_f16,
                       const larch_tensor* ids_i32, const larch_tensor* bias_or_null,
@@ -1358,6 +1402,10 @@ larch_status mmvq_id(larch_stream* vs, const larch_tensor* w_quant, const larch_
     // Drafter mode runs per pair at any row count, 1-row decode included, so a row's bits never depend on the rows
     // beside it (the engine's check steps send up to 32 rows a call).
     if (s->check || pairs < MOE_GROUP_PAIRS * experts || experts > MOE_ROUTE_MAX || w.cols > 1024 * MOE_GROUP_T) {
+      if (s->dev->fed.profile && s->profiled && x.rows >= 2)
+        pair_hist(s, ids, u32(x.rows), u32(slots),
+                  std::string(s->check ? "check " : "") + dtype_name[w.dtype] + " " + std::to_string(n) + "x" +
+                      std::to_string(w.cols) + ", " + std::to_string(x.rows) + " rows");
       if (w.dtype == LARCH_NQ3) {  // 2 simdgroups of 4 columns; under 1024 wide, 4 lanes a unit's item instead of 8
         groups(s, ks(vs).mmvq_id_nq3[w.cols < 1024],
                {input(w), input(x), input(ids), input_or(b, at(w)), input_or(wt, at(w)), at(o)}, a, (n + 7) / 8, 64,
