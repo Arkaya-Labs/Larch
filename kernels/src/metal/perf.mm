@@ -241,7 +241,8 @@ quant_format format(const std::string& name) {
   if (name == "q8_0") return {LARCH_Q8_0, 32, 34};
   if (name == "q4_0") return {LARCH_Q4_0, 32, 18};
   if (name == "q5_0") return {LARCH_Q5_0, 32, 22};
-  fail("--format must be one of: q3_k q4_k q5_k q6_k q8_0 q4_0 q5_0");
+  if (name == "nvfp4") return {LARCH_NVFP4, 64, 36};
+  fail("--format must be one of: q3_k q4_k q5_k q6_k q8_0 q4_0 q5_0 nvfp4");
 }
 
 double bytes_per_ns(uint64_t bytes, uint64_t elapsed_ns) {

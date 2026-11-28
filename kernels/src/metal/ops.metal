@@ -70,6 +70,7 @@ float ue4m3(uchar x) {
 // NVFP4 (64 weights in 36 bytes): sub-block c is scale groups 2c and 2c + 1, 16 weights each, weight j < 8 of group s
 // the low nibble of byte 4 + 8 s + j and weight j + 8 its high nibble, kvalues_mxfp4[code] times the group's scale.
 constant char kvalues_mxfp4[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+constant float kvalues_mxfp4_f[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};  // mmvq1's: no int conversion
 void deq_nvfp4(bytes_in b, int c, thread float* y) {
   for (int h = 0; h < 2; ++h) {
     const int s = 2 * c + h;
@@ -726,7 +727,36 @@ kernel void mmvq_id(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], bytes_in
   }
 }
 
-// mmvq_id for Q3_K, Q4_K, Q5_K and Q6_K (BYTES 110, 144, 176 and 210) up to the grouped kernel's row counts: mmvq1's wide-load sums
+// This lane's part of x . w[n0 + r] for NR columns of NVFP4 w (rows rs bytes apart, n of them, k wide), in sum:
+// lane l takes 16-weight scale groups l, l + 32, ... (k = 2,304 has 144: 90 % of the lanes' steps busy, where whole
+// 32-weight sub-blocks leave 72 for 32 lanes), loads their 16 x values once for every column, and reads each
+// group's codes as two 32-bit words (a block is 36 bytes, so its codes are 4-byte aligned).
+template <short NR = MMVQ1_NR>
+static void mmvq1_nvfp4_sum(bytes_in w, u64 rs, uint n0, uint n, uint k, bytes_in x, ushort lane, thread float* sum) {
+  for (uint u = lane; u < k / 16; u += 32) {
+    float y[16];
+    device const packed_half4* xr = (device const packed_half4*)((device const half*)x + 16 * u);
+    for (short i = 0; i < 4; ++i) {
+      const float4 v = float4(half4(xr[i]));
+      y[4 * i] = v.x, y[4 * i + 1] = v.y, y[4 * i + 2] = v.z, y[4 * i + 3] = v.w;
+    }
+    for (short r = 0; r < NR; ++r) {
+      bytes_in b = w + min(n0 + r, n - 1) * rs + u / 4 * 36;  // a ragged tail recomputes column n - 1
+      device const uint* q = (device const uint*)(b + 4 + 8 * (u % 4));
+      float s = 0;
+      for (short h = 0; h < 2; ++h) {
+        const uint c = q[h];
+        for (short j = 0; j < 4; ++j) {
+          s += kvalues_mxfp4_f[c >> (8 * j) & 0xF] * y[4 * h + j];
+          s += kvalues_mxfp4_f[c >> (8 * j + 4) & 0xF] * y[4 * h + j + 8];
+        }
+      }
+      sum[r] += s * ue4m3(b[u % 4]);
+    }
+  }
+}
+
+// mmvq_id for Q3_K, Q4_K, Q5_K, Q6_K and NVFP4 (BYTES 110, 144, 176, 210 and 36) up to the grouped kernel's row counts: mmvq1's wide-load sums
 // over MMVQ1_NR columns of the chosen expert per simdgroup, for one (row, slot) pair or, weighted, one row over
 // its slots in ascending order. mmvq_id's one column per simdgroup decodes byte by byte, and at qwen3moe's
 // down projection (k = 768) leaves 8 of 32 lanes idle.
@@ -750,6 +780,8 @@ kernel void mmvq_id1(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], bytes_i
       mmvq1_q4_k_sum(we, a.w_rs, n0, a.n, a.k, xr, lane, sum);
     else if (BYTES == 176)
       mmvq1_q5_k_sum(we, a.w_rs, n0, a.n, a.k, xr, lane, sum);
+    else if (BYTES == 36)
+      mmvq1_nvfp4_sum(we, a.w_rs, n0, a.n, a.k, xr, lane, sum);
     else
       mmvq1_q6_k_sum(we, a.w_rs, n0, a.n, a.k, xr, lane, sum);
     for (short c = 0; c < MMVQ1_NR; ++c) {
@@ -1008,6 +1040,7 @@ template [[host_name("vv_mmvq_id1_q3_k")]] kernel decltype(mmvq_id1<110>) mmvq_i
 template [[host_name("vv_mmvq_id1_q4_k")]] kernel decltype(mmvq_id1<144>) mmvq_id1<144>;
 template [[host_name("vv_mmvq_id1_q6_k")]] kernel decltype(mmvq_id1<210>) mmvq_id1<210>;
 template [[host_name("vv_mmvq_id1_q5_k")]] kernel decltype(mmvq_id1<176>) mmvq_id1<176>;
+template [[host_name("vv_mmvq_id1_nvfp4")]] kernel decltype(mmvq_id1<36>) mmvq_id1<36>;
 template [[host_name("vv_mmvq_id1n_q3_k")]] kernel decltype(mmvq_id1n<110>) mmvq_id1n<110>;
 template [[host_name("vv_mmvq_id1n_q4_k")]] kernel decltype(mmvq_id1n<144>) mmvq_id1n<144>;
 template [[host_name("vv_mmvq_id1n_q5_k")]] kernel decltype(mmvq_id1n<176>) mmvq_id1n<176>;

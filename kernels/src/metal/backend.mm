@@ -45,7 +45,7 @@ struct kernels {
   id<MTLComputePipelineState> gemm_q[2][2][DTYPES];  // [rows > GEMM_Q_M_SMALL][k <= n]; nil: none
   id<MTLComputePipelineState> mmvq_id[DTYPES], mmvq_id_grouped[DTYPES];
   id<MTLComputePipelineState> mmvq_id_mm[2][DTYPES];  // the tensor path's grouped mmvq_id, [64 x 32 tile]
-  id<MTLComputePipelineState> mmvq_id1[DTYPES];  // Q3_K, Q4_K, Q5_K and Q6_K, nil for the others
+  id<MTLComputePipelineState> mmvq_id1[DTYPES];  // Q3_K, Q4_K, Q5_K, Q6_K and NVFP4, nil for the others
   id<MTLComputePipelineState> mmvq_id1n[DTYPES];  // the same formats, for experts under 1024 wide
   id<MTLComputePipelineState> attn_flash[3];                 // head_dim up to 64, 128 and 256
   // The simdgroup-matrix kernels for GPUs without the tensor API; nil when LARCH_METAL_SIMD_KERNELS=0.
@@ -411,6 +411,7 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
         k.mmvq_id1[t] = pipe(std::string("vv_mmvq_id1_") + dtype_name[t], 32 * MMVQ1_SG);
         if (fed.moe_narrow) k.mmvq_id1n[t] = opt(std::string("vv_mmvq_id1n_") + dtype_name[t], 32 * MMVQ1_SG);
       }
+      if (t == LARCH_NVFP4) k.mmvq_id1[t] = pipe("vv_mmvq_id1_nvfp4", 32 * MMVQ1_SG);
       // G1's best step (M5, 14 Nov): 32 inputs for the K-quants, 128 for Q8_0. All three row tiles or none, so a format
       // never changes kernel with the row count.
       if (tensor_capable && !tensor_off && t != LARCH_Q4_0 && t != LARCH_Q5_0 && t != LARCH_NVFP4) {
