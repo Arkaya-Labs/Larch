@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """API capability probe for agent clients: OpenAI chat/Responses and Anthropic Messages (stdlib only).
 
-python3 probe.py --url http://127.0.0.1:8080 --engine larch --out probe-larch.json
+python3 probe.py --url http://127.0.0.1:8080 --engine larch --out probe-larch.json [--key KEY]
 Every check records ok / fail / error with a short detail; nothing is skipped silently.
 """
 import argparse, base64, json, time, urllib.request, urllib.error
@@ -18,10 +18,13 @@ PNG = base64.b64encode(bytes.fromhex(
     "c0f01f0005000201e2b1a5f50000000049454e44ae426082")).decode()
 
 
+KEY = "x"  # --key: the server's API key, sent as both Bearer and x-api-key
+
+
 def call(url, path, body=None, method="POST", stream=False, timeout=600):
     data = None if body is None else json.dumps(body).encode()
     req = urllib.request.Request(url + path, data=data, method=method, headers={
-        "Content-Type": "application/json", "Authorization": "Bearer x", "x-api-key": "x",
+        "Content-Type": "application/json", "Authorization": f"Bearer {KEY}", "x-api-key": KEY,
         "anthropic-version": "2023-06-01"})
     t0 = time.perf_counter()
     try:
@@ -58,7 +61,10 @@ def main():
     p.add_argument("--model", default="local")
     p.add_argument("--max-tokens", type=int, default=2048, help="room for a thinking model to finish")
     p.add_argument("--out", required=True)
+    p.add_argument("--key", default="x", help="API key, for a server started with one")
     a = p.parse_args()
+    global KEY
+    KEY = a.key
     U, M, N = a.url, a.model, a.max_tokens
     res = []
 
@@ -166,15 +172,21 @@ def main():
         return c.get("finish_reason") == "length", f"finish={c.get('finish_reason')} usage={(d or {}).get('usage')}"
     check("openai.finish_length", length)
 
-    def think_off():
-        s, d, raw, dt = chat(U, M, [{"role": "user", "content": "What is 17*23? Answer only the number."}],
-                             max_tokens=N, chat_template_kwargs={"enable_thinking": False}, reasoning_effort="none")
-        s2, d2, raw2, dt2 = chat(U, M, [{"role": "user", "content": "What is 17*23? Answer only the number."}],
-                                 max_tokens=N)
-        u1, u2 = (d or {}).get("usage") or {}, (d2 or {}).get("usage") or {}
+    # One switch per check, as a client sends one: the table then says which switch an engine ignores.
+    Q = [{"role": "user", "content": "What is 17*23? Answer only the number."}]
+    default = {}
+
+    def think_off(**switch):
+        if not default:
+            s2, d2, raw2, dt2 = chat(U, M, Q, max_tokens=N)
+            default.update(tok=((d2 or {}).get("usage") or {}).get("completion_tokens"), dt=dt2)
+        s, d, raw, dt = chat(U, M, Q, max_tokens=N, **switch)
+        u1 = (d or {}).get("usage") or {}
         return s == 200 and u1.get("completion_tokens", 1e9) < 20, \
-            f"off: {u1.get('completion_tokens')} tok {dt:.1f}s / default: {u2.get('completion_tokens')} tok {dt2:.1f}s"
-    check("openai.thinking_off", think_off)
+            f"off: s={s} {u1.get('completion_tokens')} tok {dt:.1f}s / default: {default['tok']} tok {default['dt']:.1f}s"
+    check("openai.thinking_off.enable_thinking",
+          lambda: think_off(chat_template_kwargs={"enable_thinking": False}))
+    check("openai.thinking_off.reasoning_effort", lambda: think_off(reasoning_effort="none"))
 
     def image():
         s, d, raw, dt = chat(U, M, [{"role": "user", "content": [{"type": "text", "text": "What colour is it?"},
