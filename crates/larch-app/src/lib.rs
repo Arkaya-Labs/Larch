@@ -3726,16 +3726,24 @@ fn runnable(g: &Gguf) -> bool {
         && known_types(g.tensors.iter().filter(|t| trunk(t)))
 }
 
-/// Whether the main pass loads a tensor: not one of the MTP layers past the trunk
+/// Whether the main pass loads a tensor as stored: not one of the MTP layers past the trunk
 /// (`blk.{n_layers}` on, `nextn_predict_layers`), whose bf16 routers the MTP drafter converts
-/// itself (bartowski's Qwen3.5 GGUFs carry two).
+/// itself (bartowski's Qwen3.5 GGUFs carry two), nor an Inkling 2 bf16 float, which its loader
+/// widens (every one but the embedding, the head and the experts, which it reads as stored).
 fn trunk(g: &Gguf) -> impl Fn(&TensorInfo) -> bool + use<> {
-    let n = ModelConfig::from_gguf(g).map_or(u32::MAX, |c| c.n_layers);
+    let c = ModelConfig::from_gguf(g);
+    let n = c.as_ref().map_or(u32::MAX, |c| c.n_layers);
+    let inkling = c.is_ok_and(|c| c.arch == larch_model::Arch::Inkling2Loop);
     move |t| {
-        t.name
-            .strip_prefix("blk.")
-            .and_then(|r| r.split('.').next()?.parse::<u32>().ok())
-            .is_none_or(|i| i < n)
+        let widened = inkling
+            && t.ggml_type == gguf::BF16
+            && !matches!(t.name.as_str(), "token_embd.weight" | "output.weight")
+            && !t.name.ends_with("_exps.weight");
+        !widened
+            && t.name
+                .strip_prefix("blk.")
+                .and_then(|r| r.split('.').next()?.parse::<u32>().ok())
+                .is_none_or(|i| i < n)
     }
 }
 
@@ -3752,14 +3760,14 @@ fn loads(t: &TensorInfo) -> bool {
 
 /// Whether the engine built for `backend` loads tensor `t`'s type: Q2_K only as routed experts
 /// (`larch repack`'s) and only where CUDA or the CPU runs them; no GPU has a Q2_K kernel for the
-/// other matrices, and Metal and HIP refuse Q2_K at load (`no_weights`). NVFP4 only on the CPU,
-/// whose devices alone decode it so far.
+/// other matrices, and Metal and HIP refuse Q2_K at load (`no_weights`). NVFP4 on the CPU and Metal,
+/// which decode it (CUDA refuses it at load, `no_weights`).
 fn loads_on(t: &TensorInfo, backend: &str) -> bool {
     gguf::dtype(t.ggml_type).is_ok_and(|d| match d {
         larch_kernels::DType::Q2K => {
             t.name.ends_with("_exps.weight") && matches!(backend, "cuda" | "cpu")
         }
-        larch_kernels::DType::Nvfp4 => backend == "cpu",
+        larch_kernels::DType::Nvfp4 => matches!(backend, "cpu" | "metal"),
         _ => true,
     })
 }

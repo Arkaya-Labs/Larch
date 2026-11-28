@@ -784,6 +784,8 @@ impl App {
         let tensors = heads.iter().flat_map(|(g, _)| &g.tensors);
         let trunk = trunk(g);
         let loaded = tensors.clone().filter(|t| trunk(t));
+        let hosts = ModelConfig::from_gguf(g)
+            .is_ok_and(|c| matches!(larch_model::MoeCfg::from_gguf(g, c.arch), Ok(Some(_))));
         let m = RemoteModel {
             supported: runnable(g) && known_types(loaded.clone()),
             quant: quant_label(g, tensors.clone()),
@@ -805,9 +807,11 @@ impl App {
                 .fold(0, u64::saturating_add),
             kv_bytes_per_token,
             context_length: u("context_length"),
+            // Only a model the engine can split (an MoeCfg arch) keeps its experts in host memory;
+            // Inkling 2's must all fit on the device.
             expert_bytes: tensors
                 .clone()
-                .filter(|t| t.name.ends_with("_exps.weight"))
+                .filter(|t| t.name.ends_with("_exps.weight") && hosts)
                 .map(|t| t.bytes)
                 .sum(),
             unloadable: unloadable(loaded),
