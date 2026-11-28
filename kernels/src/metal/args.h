@@ -292,8 +292,10 @@ struct route_sigmoid_args {
 /// short_conv: thread (channel c, sequence s), gdn_conv's walk, kernels up to GDN_MAX_TAPS wide. The state's slot
 /// rows are state_rs bytes apart; a slot's tap i of channel c is element i * channels + offset + c.
 /// short_conv: up to SHORT_CONV_WALK_ROWS rows a sequence on average, vv_short_conv's one dispatch walks them;
-/// more, vv_short_conv_rows takes a thread a row and vv_short_conv_state the slots.
-#define SHORT_CONV_WALK_ROWS 4
+/// more, vv_short_conv_rows takes a thread a row and vv_short_conv_state the slots (the same bits). C 2,304, M5 Pro,
+/// 28 Nov, metal_perf short-conv, walk against rows: 1 row 3.8 / 5.2 us, 8 sequences of 1 6.5 / 8.9, of 8 11.5 /
+/// 18.7; one sequence of 4 rows 7.6 / 6.8, 8 6.7 / 6.0, 16 8.8 / 7.7, 512 293 / 88.
+#define SHORT_CONV_WALK_ROWS 8
 struct short_conv_args {
   u64 x_rs, w_rs, dyn_rs, res_rs, out_rs, slots_rs, lens_rs, snaps_rs, state_rs;
   u32 seqs, c, taps, channels, offset, heads, has_dyn, f32_dyn, has_res, f32_out, has_snaps;
