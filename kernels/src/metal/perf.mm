@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <iterator>
 #include <limits>
 #include <random>
@@ -59,6 +60,8 @@ void usage() {
   std::puts("  metal_perf attn-rel-decode (attn-decode's options) --window 0|TOKENS");
   std::puts("  metal_perf depth-mix --device ORDINAL --rows ROWS --states N --queries Q --d WIDTH --iterations COUNT");
   std::puts("  metal_perf short-conv --device ORDINAL --rows ROWS --seqs SEQUENCES --c CHANNELS --iterations COUNT");
+  std::puts("  metal_perf elementwise --device ORDINAL --op softcap|loop-gate|situ-mul|clip-norm --rows ROWS "
+            "--d WIDTH --iterations COUNT");
   std::puts("  metal_perf attn-prefill --device ORDINAL --rows CHUNK --seq-len TOKENS --heads HEADS --kv-heads HEADS "
             "--head-dim DIM --scale SCALE --iterations COUNT");
   std::puts("  metal_perf sample --device ORDINAL --rows ROWS --vocab IDS --top-k 0..64 --iterations COUNT");
@@ -73,7 +76,7 @@ arguments parse_arguments(int argc, char** argv) {
       parsed.mode != "attn-decode" &&
       parsed.mode != "attn-prefill" && parsed.mode != "gemm" && parsed.mode != "linear" && parsed.mode != "sample" &&
       parsed.mode != "gemm-f32" && parsed.mode != "attn-rel-decode" &&
-      parsed.mode != "depth-mix" && parsed.mode != "short-conv")
+      parsed.mode != "depth-mix" && parsed.mode != "short-conv" && parsed.mode != "elementwise")
     fail("unknown measurement mode '" + parsed.mode + "'");
   for (int index = 2; index < argc; ++index) {
     const std::string flag = argv[index];
@@ -847,6 +850,67 @@ void run_short_conv(const arguments& parsed) {
               bytes_per_ns((x_bytes + 2 * res_bytes) * iterations, elapsed_ns));
 }
 
+// inkling2's element-wise entries at the model's shapes (handoff C7): softcap on f32 [rows, d] in place; loop_gate
+// with f32 x, msg, gain and forget [rows, d]; situ_mul on f32 gate-up [rows, 8, 2 d] with expert scales into f16
+// [rows, 8, d]; clip_norm on f16 [rows, 24, d] in place with per-head scales and log positions (Q on a full
+// layer). Reports the bytes each call must read and write a second.
+void run_elementwise(const arguments& parsed) {
+  require_only(parsed, {"--device", "--op", "--rows", "--d", "--iterations"});
+  const uint64_t ordinal = bounded(parsed, "--device", 0, std::numeric_limits<int32_t>::max());
+  const std::string& op = required(parsed, "--op");
+  const uint64_t rows = bounded(parsed, "--rows", 1, 8192), d = bounded(parsed, "--d", 1, 1u << 20);
+  const uint64_t iterations = bounded(parsed, "--iterations", 1, kMaxIterations);
+  constexpr uint64_t slots = 8, experts = 128, heads = 24;
+  const int64_t R = int64_t(rows), D = int64_t(d), J = int64_t(slots), H = int64_t(heads);
+  session run(ordinal);
+  std::vector<larch_buffer*> owned;
+  const auto buffer = [&](uint64_t bytes) {
+    larch_buffer* b = run.allocate(bytes, "elementwise buffer");
+    run.zero(b, bytes, "elementwise upload");
+    owned.push_back(b);
+    return b;
+  };
+  std::function<larch_status()> call;
+  uint64_t moved = 0;
+  if (op == "softcap") {
+    const larch_tensor x = tensor(buffer(rows * d * 4), LARCH_F32, 2, {R, D}, {D, 1});
+    call = [&run, x] { return larch_softcap(run.stream, &x, 30.0f, &x); };
+    moved = 2 * rows * d * 4;
+  } else if (op == "loop-gate") {
+    std::vector<larch_tensor> t;
+    for (int i = 0; i < 4; ++i) t.push_back(tensor(buffer(rows * d * 4), LARCH_F32, 2, {R, D}, {D, 1}));
+    call = [&run, t] { return larch_loop_gate(run.stream, &t[0], &t[1], &t[2], &t[3], &t[0]); };
+    moved = 5 * rows * d * 4;
+  } else if (op == "situ-mul") {
+    const larch_tensor gu = tensor(buffer(rows * slots * 2 * d * 4), LARCH_F32, 3, {R, J, 2 * D}, {J * 2 * D, 2 * D, 1});
+    const larch_tensor ids = tensor(buffer(rows * slots * 4), LARCH_I32, 2, {R, J}, {J, 1});
+    const larch_tensor scale = tensor(buffer(experts * 4), LARCH_F32, 1, {int64_t(experts)}, {1});
+    const larch_tensor out = tensor(buffer(rows * slots * d * 2), LARCH_F16, 3, {R, J, D}, {J * D, D, 1});
+    call = [&run, gu, ids, scale, out] { return larch_situ_mul(run.stream, &gu, &ids, &scale, 1.0f, 1.0f, &out); };
+    moved = rows * slots * (2 * d * 4 + d * 2);
+  } else if (op == "clip-norm") {
+    const larch_tensor x = tensor(buffer(rows * heads * d * 2), LARCH_F16, 3, {R, H, D}, {H * D, D, 1});
+    const larch_tensor scale = tensor(buffer(heads * d * 4), LARCH_F32, 2, {H, D}, {D, 1});
+    const larch_tensor pos = tensor(buffer(rows * 4), LARCH_I32, 1, {R}, {1});
+    call = [&run, x, scale, pos] { return larch_clip_norm(run.stream, &x, &scale, 1.0f, &pos, 128, 0.1f, &x); };
+    moved = 2 * rows * heads * d * 2;
+  } else {
+    fail("--op must be softcap, loop-gate, situ-mul or clip-norm");
+  }
+  run.sync("elementwise setup");
+  check(call(), run.device, "elementwise warmup");
+  run.sync("elementwise warmup");
+  const uint64_t elapsed_ns = gpu_elapsed(run, [&] {
+    for (uint64_t i = 0; i < iterations; ++i) check(call(), run.device, "elementwise");
+  });
+  std::printf("mode=elementwise device=%llu op=%s rows=%llu d=%llu iterations=%llu gpu_ns=%llu us_per_call=%.3f "
+              "gbps=%.6f\n",
+              static_cast<unsigned long long>(ordinal), op.c_str(), static_cast<unsigned long long>(rows),
+              static_cast<unsigned long long>(d), static_cast<unsigned long long>(iterations),
+              static_cast<unsigned long long>(elapsed_ns), double(elapsed_ns) / 1000.0 / double(iterations),
+              bytes_per_ns(moved * iterations, elapsed_ns));
+}
+
 // gemm: larch_gemm on f16; gemm-f32: larch_gemm_ex on f32 (Inkling's router and controllers), c = a b^T both.
 void run_gemm(const arguments& parsed, bool f32) {
   require_only(parsed, {"--device", "--m", "--n", "--k", "--iterations"});
@@ -1168,6 +1232,7 @@ int main(int argc, char** argv) {
       else if (parsed.mode == "sample") run_sample(parsed);
       else if (parsed.mode == "depth-mix") run_depth_mix(parsed);
       else if (parsed.mode == "short-conv") run_short_conv(parsed);
+      else if (parsed.mode == "elementwise") run_elementwise(parsed);
       else run_attention(parsed, parsed.mode == "attn-rel-decode");
       return 0;
     } catch (const std::exception& error) {
