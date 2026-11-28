@@ -243,14 +243,16 @@ static void clip_norm() {
     near_ref("clip_norm k", ko, 2e-5);
 }
 
-// A full layer's depth mix: 7 states of d 2,304, 3 queries.
-static void depth_mix() {
-  constexpr int64_t N = 7, ROWS = 5, D = 2304, Q = 3;
+// Depth mixes of d 2,304: a full layer's 7 states and 3 queries, and the most states (16, a looped pass's bank)
+// with 4 queries (the messages') at a decode row and a prefill chunk.
+static void depth_mix(int64_t N, int64_t ROWS, int64_t Q) {
+  constexpr int64_t D = 2304;
   std::vector<float> s = uniform(N * ROWS * D, -1, 1);
   for (int64_t i = 0; i < ROWS * D; ++i) s[size_t(i)] *= 30;  // the embedding's state, far larger than the others
   const pair st = f32({N, ROWS, D}, s), qt = f32({Q, D}, uniform(Q * D, -0.1f, 0.1f)), ot = out(LARCH_F32, {ROWS, Q, D});
+  const std::string what = "depth_mix " + std::to_string(N) + "x" + std::to_string(Q) + " x" + std::to_string(ROWS);
   if (both([&](int i) { return larch_depth_mix(sides[i].st, &st.t[i], &qt.t[i], &ot.t[i]); }))
-    near_ref("depth_mix", ot, 1e-5);
+    near_ref(what.c_str(), ot, 1e-5);
 }
 
 // The gain and forget projections' outputs in f16 and in f32 (larch.h takes either).
@@ -465,7 +467,9 @@ int main() {
     for (larch_dtype t : {LARCH_F16, LARCH_F32}) short_conv(dyn, t);
   short_conv_rows();
   clip_norm();
-  depth_mix();
+  depth_mix(7, 5, 3);
+  depth_mix(16, 1, 4);
+  depth_mix(16, 512, 4);
   loop_gate(LARCH_F16);
   loop_gate(LARCH_F32);
   situ_mul();

@@ -156,6 +156,68 @@ kernel void vv_depth_mix(bytes_in states [[buffer(0)]], bytes_in query [[buffer(
   }
 }
 
+/// depth_mix for d a multiple of 4 up to 4 DEPTH_REG_THREADS: threadgroup r takes row r, thread t columns 4 t .. 4 t + 3
+/// of every state, held in registers, so each state is read once (vv_depth_mix reads them twice). Each thread's
+/// squares and query dots reduce over the threadgroup once (simd_sum, then the simdgroups' partials). Thread j < n
+/// then forms state j's norm and thread i < queries query i's softmax, once for the row (every thread doing it
+/// was 46,000 exps and roots a row on one GPU core), and every thread writes its 4 columns of each query's
+/// output from them, in vv_depth_mix's order. Loops over states and queries run to their compile-time bounds, so
+/// v and qk stay in registers.
+kernel void vv_depth_mix_reg(bytes_in states [[buffer(0)]], bytes_in query [[buffer(1)]], device uchar* out [[buffer(2)]],
+                             constant depth_args& a [[buffer(3)]], uint r [[threadgroup_position_in_grid]],
+                             uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                             uint nsg [[simdgroups_per_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  constexpr uint SUMS = DEPTH_MAX_STATES * (DEPTH_MAX_Q + 1);
+  threadgroup float part[DEPTH_REG_THREADS / 32][SUMS];
+  threadgroup float total[SUMS], inv[DEPTH_MAX_STATES], p[DEPTH_MAX_Q][DEPTH_MAX_STATES], z[DEPTH_MAX_Q];
+  const uint per = a.nq + 1, used = a.n * per, k = 4 * tid;  // sum j * per: state j's squares; + 1 + i: its dot with query i
+  const bool mine = k < a.d;
+  float4 v[DEPTH_MAX_STATES], qk[DEPTH_MAX_Q];
+  for (uint i = 0; i < DEPTH_MAX_Q; ++i)
+    qk[i] = mine && i < a.nq ? float4(*(device const packed_float4*)(query + u64(i) * a.q_rs + 4 * k)) : 0.0f;
+  for (uint j = 0; j < DEPTH_MAX_STATES; ++j)
+    v[j] = mine && j < a.n ? float4(*(device const packed_float4*)(states + u64(j) * a.st_rs + 4 * (u64(r) * a.d + k)))
+                           : 0.0f;
+  for (uint j = 0; j < DEPTH_MAX_STATES && j < a.n; ++j) {
+    const float ss = simd_sum(dot(v[j], v[j]));
+    if (lane == 0) part[sg][j * per] = ss;
+    for (uint i = 0; i < DEPTH_MAX_Q && i < a.nq; ++i) {
+      const float s = simd_sum(dot(v[j], qk[i]));
+      if (lane == 0) part[sg][j * per + 1 + i] = s;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid < used) {
+    float s = 0;
+    for (uint w = 0; w < nsg; ++w) s += part[w][tid];
+    total[tid] = s;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid < a.n) inv[tid] = 1.0f / precise::sqrt(total[tid * per] / float(a.d) + 1e-6f);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid < a.nq) {
+    const float root_d = precise::sqrt(float(a.d));
+    float mx = -INFINITY, zi = 0;
+    for (uint j = 0; j < a.n; ++j) {
+      p[tid][j] = total[j * per + 1 + tid] * inv[j] / root_d;
+      mx = max(mx, p[tid][j]);
+    }
+    for (uint j = 0; j < a.n; ++j) {
+      p[tid][j] = precise::exp(p[tid][j] - mx);
+      zi += p[tid][j];
+    }
+    z[tid] = zi;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (!mine) return;
+  device float* o = (device float*)(out + u64(r) * a.out_rs);
+  for (uint i = 0; i < DEPTH_MAX_Q && i < a.nq; ++i) {
+    float4 acc = 0;
+    for (uint j = 0; j < DEPTH_MAX_STATES && j < a.n; ++j) acc += p[i][j] * (v[j] * inv[j]);
+    *(device packed_float4*)(o + i * a.d + k) = packed_float4(acc / z[i]);
+  }
+}
+
 /// moe_route_sigmoid: one simdgroup per row, as vv_moe_route. Lane l holds experts l, l + 32, ...: p = sigmoid(logit)
 /// and the score p + bias; each of the k picks takes the largest score not yet taken, the lower id on a tie. The
 /// weights are the picks' p over (their sum + eps), times the scale and the expert's down scale.

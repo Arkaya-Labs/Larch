@@ -56,7 +56,7 @@ struct kernels {
       attn_split_reduce, sp_copy, sp_penalty, sp_part, sp_merge, moe_route, moe_group, moe_gather, moe_reduce,
       sigmoid_mul, gdn_conv, gdn, gdn1, layernorm, gelu, rope_multi, draft_conv;
   // Inkling 2's entries (inkling.metal)
-  id<MTLComputePipelineState> short_conv, short_conv_rows, short_conv_state, clip_norm, depth_mix, loop_gate, situ_mul, moe_route_sigmoid, attn_rel,
+  id<MTLComputePipelineState> short_conv, short_conv_rows, short_conv_state, clip_norm, depth_mix, depth_mix_reg, loop_gate, situ_mul, moe_route_sigmoid, attn_rel,
       attn_rel3, attn_rel_reduce, softcap;
   id<MTLComputePipelineState> attn_full_sg[2], attn_full_nax;  // head_dim 64 and 72; NAX 64, nil without the tensor API
   id<MTLComputePipelineState> gdn_chunk[2];  // head_dim 64 and 128; nil when LARCH_METAL_GDN_CHUNK=0
@@ -476,6 +476,7 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
     k.softcap = pipe("vv_softcap", 256);
     k.clip_norm = pipe("vv_clip_norm", 32);
     k.depth_mix = pipe("vv_depth_mix", DEPTH_THREADS);
+    k.depth_mix_reg = pipe("vv_depth_mix_reg", 32);  // its row width checked against the pipeline at each call
     k.moe_route_sigmoid = pipe("vv_moe_route_sigmoid", 32);
     k.attn_rel = pipe("vv_attn_rel", 32);
     k.attn_rel3 = pipe("vv_attn_rel3", 32);
@@ -1895,9 +1896,13 @@ larch_status depth_mix(larch_stream* vs, const larch_tensor* states, const larch
     if (sv.shape[0] > DEPTH_MAX_STATES || qv.rows > DEPTH_MAX_Q)
       throw unsupported("more than " + std::to_string(DEPTH_MAX_STATES) + " states or " +
                         std::to_string(DEPTH_MAX_Q) + " queries");
-    groups(static_cast<mtl_stream*>(vs), ks(vs).depth_mix, {input(sv), input(qv), at(o)},
-           depth_args{sv.rs, qv.rs, o.rs, u32(sv.shape[0]), u32(sv.shape[2]), u32(qv.rows)}, sv.shape[1],
-           DEPTH_THREADS);
+    const int64_t d = sv.shape[2];
+    // Every state in registers (inkling2's d 2,304: 576 threads) where a thread per 4 columns fits the pipeline.
+    const NSUInteger threads = NSUInteger((d / 4 + 31) / 32 * 32);
+    const bool reg = d % 4 == 0 && d / 4 <= DEPTH_REG_THREADS && threads <= ks(vs).depth_mix_reg.maxTotalThreadsPerThreadgroup;
+    groups(static_cast<mtl_stream*>(vs), reg ? ks(vs).depth_mix_reg : ks(vs).depth_mix, {input(sv), input(qv), at(o)},
+           depth_args{sv.rs, qv.rs, o.rs, u32(sv.shape[0]), u32(d), u32(qv.rows)}, sv.shape[1],
+           reg ? threads : DEPTH_THREADS);
   });
 }
 

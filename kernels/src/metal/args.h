@@ -277,6 +277,8 @@ struct clip_args {
 #define DEPTH_THREADS 256
 #define DEPTH_MAX_STATES 16
 #define DEPTH_MAX_Q 4
+/// depth_mix with every state in registers (vv_depth_mix_reg): a thread per 4 columns, d / 4 of them up to this.
+#define DEPTH_REG_THREADS 1024
 struct depth_args {
   u64 st_rs, q_rs, out_rs;
   u32 n, d, nq;
