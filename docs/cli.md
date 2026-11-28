@@ -94,13 +94,19 @@ larch launch claude -m qwen3.5:9b
 
 `larch launch` uses the `larch serve` already listening on the port. If none is running, it starts one with
 `-m` and stops it when the agent exits. It then runs the agent with the settings that point it at the
-server. It never edits the agent's own configuration files. Run it again in another terminal and the
-second agent shares the same server, which serves both agents together.
+server. It never edits the agent's own configuration files. Ctrl-C reaches the agent, which stops its
+turn, and leaves the server running. The server's log goes to `logs/serve-<port>.log` in Larch's data
+folder, so it does not draw over the agent's screen.
+
+Run it again in another terminal and the second agent uses the same server, which serves both agents
+together. A server that `larch launch` started still stops when the agent it started for exits. For a
+server that agents come and go on, run `larch serve -m <model>` in a terminal of its own and launch
+agents without `-m`.
 
 | Agent | What it gets |
 |---|---|
 | `claude` (Claude Code) | `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN` and the three `ANTHROPIC_DEFAULT_*_MODEL` variables, set to the served model |
-| `codex` (Codex CLI) | A `larch` model provider through `-c` options. Codex speaks only OpenAI's Responses API, which `larch serve` doesn't serve yet, so this waits for it |
+| `codex` (Codex CLI) | Refused for now. Codex speaks only OpenAI's Responses API, which `larch serve` doesn't serve yet |
 | `opencode` | A `larch` provider through `OPENCODE_CONFIG_CONTENT` |
 
 | Option | Effect |

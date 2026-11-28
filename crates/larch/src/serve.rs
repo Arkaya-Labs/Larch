@@ -188,13 +188,22 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
 }
 
 /// The name `/v1/models` lists for `-m model`, found at `path`: `name` (`--name`) when given, else
-/// the name the model was found by (an Ollama model's file name is a hash), else the file name
-/// without `.gguf`.
+/// the file name without `.gguf`, however `-m` named the file; but an Ollama model, whose file
+/// name is a hash, by the name it was found by.
 pub(crate) fn served_name(model: &Path, path: &Path, name: Option<&str>) -> String {
+    let text = |s: &std::ffi::OsStr| s.to_string_lossy().into_owned();
+    let stem = path.file_stem().map_or_else(|| "larch".into(), text);
+    let typed = model.to_string_lossy();
+    let file = path.file_name().map(text).unwrap_or_default();
     match name {
         Some(name) => name.to_owned(),
-        None if model != path => model.to_string_lossy().into_owned(),
-        None => (path.file_stem()).map_or("larch".into(), |s| s.to_string_lossy().into_owned()),
+        None if model != path
+            && !typed.eq_ignore_ascii_case(&stem)
+            && !typed.eq_ignore_ascii_case(&file) =>
+        {
+            typed.into_owned()
+        }
+        None => stem,
     }
 }
 
@@ -3181,6 +3190,25 @@ mod tests {
             // Cancelled at the first ping's turn, inside the prefill's pass.
             assert!(!body.contains(text), "{path}: {body}");
         }
+    }
+
+    /// One file is one name, whichever way `-m` named it; an Ollama model goes by its tag.
+    #[test]
+    fn a_model_is_listed_by_its_file_name() {
+        let file = Path::new("/models/Qwen3-8B-Q4_K_M.gguf");
+        for typed in [
+            file.to_str().unwrap(),
+            "qwen3-8b-q4_k_m",
+            "Qwen3-8B-Q4_K_M.gguf",
+        ] {
+            assert_eq!(served_name(Path::new(typed), file, None), "Qwen3-8B-Q4_K_M");
+        }
+        let blob = Path::new("/ollama/blobs/sha256-ab12");
+        assert_eq!(
+            served_name(Path::new("qwen3.5:9b"), blob, None),
+            "qwen3.5:9b"
+        );
+        assert_eq!(served_name(Path::new("x"), file, Some("agent")), "agent");
     }
 
     #[test]

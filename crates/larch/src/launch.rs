@@ -1,12 +1,14 @@
 //! `larch launch`: one command runs a coding agent on a local model. It uses the `larch serve`
 //! already listening on the port, or starts one that lives as long as the agent, then runs the
-//! agent with the settings that point it there. Several agents launched on one port share one
-//! server, which batches them in one engine. The user's own configuration files are never edited:
-//! each agent gets its settings through its environment or its command line.
+//! agent with the settings that point it there. Agents launched on one port share its server, which
+//! batches them in one engine, but a server launch started stops with that launch: a `larch serve`
+//! of its own outlives them all. The user's own configuration files are never edited: each agent
+//! gets its settings through its environment or its command line.
 
 use std::{
     env,
     ffi::OsString,
+    fs::{self, File},
     io::{self, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
@@ -24,11 +26,15 @@ use crate::supervise::{ADDR_VAR, Event, tee_stderr};
 
 /// A local server answers at once; a port with nothing on it refuses at once.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Windows' `CREATE_NEW_PROCESS_GROUP` process creation flag.
+#[cfg(windows)]
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
 /// `larch launch` options.
 #[derive(Args)]
 pub struct Options {
-    /// The agent: `claude` (Claude Code), `codex` (Codex CLI) or `opencode`.
+    /// The agent: `claude` (Claude Code), `codex` (Codex CLI, once serve has the Responses API)
+    /// or `opencode`.
     #[arg(value_parser = ["claude", "codex", "opencode"])]
     pub agent: String,
     /// The model to serve when no `larch serve` runs on the port, as `larch serve -m` takes it (a
@@ -47,6 +53,13 @@ pub struct Options {
 /// Runs the agent to its end and returns its exit code. A server this command started stops with
 /// it, however this process ends: the server is tied to it as `larch supervise` ties its child.
 pub fn run(opts: Options, err: &mut impl Write) -> Result<i32> {
+    // ponytail: refused until serve answers /v1/responses, the only API Codex speaks; drop with it.
+    if opts.agent == "codex" {
+        bail!(
+            "codex speaks only OpenAI's Responses API (/v1/responses), which larch serve does not \
+             serve yet: use claude or opencode"
+        );
+    }
     let key = env::var("LARCH_API_KEY").ok().filter(|k| !k.is_empty());
     let mut started = None;
     let name = match (served(opts.port, key.as_deref())?, &opts.model) {
@@ -54,7 +67,12 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<i32> {
         (Some(name), Some(model)) => {
             let path = crate::find_model(model)?;
             let wanted = crate::serve::served_name(model, &path, None);
-            if name != wanted {
+            // The same file by another name (a path here, an Ollama model there) is the same model.
+            let real = |p: &Path| fs::canonicalize(p).ok();
+            let theirs = crate::find_model(Path::new(&name))
+                .ok()
+                .and_then(|p| real(&p));
+            if name != wanted && (theirs.is_none() || theirs != real(&path)) {
                 bail!(
                     "larch serve on port {} serves {name}, not {wanted}: stop it, leave out -m, \
                      or pass another --port",
@@ -76,10 +94,18 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<i32> {
     };
     let base = format!("http://127.0.0.1:{}", opts.port);
     writeln!(err, "larch: {} on {name} at {base}", opts.agent)?;
+    if started.is_some() {
+        writeln!(
+            err,
+            "larch: this server stops when this {} exits; for one that agents share, run larch \
+             serve on its own",
+            opts.agent
+        )?;
+    }
     let mut agent = agent_command(&opts.agent, &base, &name, key.as_deref());
     agent.args(&opts.args);
-    let status = match agent.status() {
-        Ok(status) => status,
+    let mut agent = match agent.spawn() {
+        Ok(agent) => agent,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             bail!(
                 "{} is not on PATH; {}",
@@ -89,6 +115,17 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<i32> {
         }
         Err(e) => return Err(e).with_context(|| format!("running {}", opts.agent)),
     };
+    // The agent's Ctrl-C stops its turn, not this process: it reaches the whole foreground process
+    // group, and this process ending would stop the server under the agent. Set after the spawn,
+    // which the agent would inherit.
+    if let Err(e) = larch_sys::ignore_interrupts() {
+        writeln!(
+            err,
+            "larch: Ctrl-C in {} may stop launch too: {e}",
+            opts.agent
+        )?;
+    }
+    let status = agent.wait()?;
     if let Some((guard, mut server)) = started {
         // The server exits once its guard connection closes; reap it.
         drop(guard);
@@ -135,8 +172,9 @@ fn served(port: u16, key: Option<&str>) -> Result<Option<String>> {
     }
 }
 
-/// Starts `larch serve -m model` on `port` and waits until it is ready, with its stderr on ours.
-/// The returned listener is its guard: the server exits once the listener is gone.
+/// Starts `larch serve -m model` on `port` and waits until it is ready, with its stderr on ours
+/// until then and in a log file after, where it does not draw over the agent's screen. The
+/// returned listener is its guard: the server exits once the listener is gone.
 fn start(
     model: &Path,
     port: u16,
@@ -148,7 +186,14 @@ fn start(
         "larch: starting larch serve -m {} --port {port}",
         model.display()
     )?;
-    let mut server = Command::new(env::current_exe()?)
+    let logs = larch_fetch::data_dir()
+        .unwrap_or_else(|_| env::temp_dir())
+        .join("logs");
+    fs::create_dir_all(&logs)?;
+    let log_path = logs.join(format!("serve-{port}.log"));
+    let log = File::create(&log_path).with_context(|| log_path.display().to_string())?;
+    let mut serve = Command::new(env::current_exe()?);
+    serve
         .arg("serve")
         .arg("-m")
         .arg(model)
@@ -156,20 +201,26 @@ fn start(
         .env(ADDR_VAR, guard.local_addr()?.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("starting larch serve")?;
+        .stderr(Stdio::piped());
+    // A process group of its own, so the terminal's Ctrl-C for the agent does not reach it. It
+    // reads no terminal (stdin is null, stderr a pipe), so it is never stopped as a background job.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut serve, 0);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut serve, CREATE_NEW_PROCESS_GROUP);
+    let mut server = serve.spawn().context("starting larch serve")?;
     let stderr = server.stderr.take().context("larch serve's stderr")?;
     let (tx, ready) = mpsc::channel();
     let begun = Instant::now();
     thread::Builder::new()
         .name("larch-serve-stderr".into())
-        .spawn(move || tee_stderr(stderr, begun, &tx))?;
+        .spawn(move || tee_stderr(stderr, begun, &tx, Some(log)))?;
     // The sender goes with the thread, at the server's last stderr byte: it exited unready.
     if !matches!(ready.recv(), Ok(Event::Ready(_))) {
         let status = server.wait()?;
         bail!("larch serve exited before it was ready ({status})");
     }
+    writeln!(err, "larch: the server's log is {}", log_path.display())?;
     Ok((guard, server))
 }
 

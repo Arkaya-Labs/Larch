@@ -102,9 +102,13 @@ fn whole_split(p: &Path) -> bool {
     }
 }
 
-/// `name-00001-of-00003.gguf` → (`name`, 1, 3).
+/// `name-00001-of-00003.gguf` → (`name`, 1, 3); None for any other name.
 pub fn split_part(path: &str) -> Option<(&str, u32, u32)> {
-    let (rest, n) = path[..path.len() - ".gguf".len()].rsplit_once("-of-")?;
+    let cut = path.len().checked_sub(".gguf".len())?;
+    let rest = path
+        .get(..cut)
+        .filter(|_| path[cut..].eq_ignore_ascii_case(".gguf"))?;
+    let (rest, n) = rest.rsplit_once("-of-")?;
     let (stem, i) = rest.rsplit_once('-')?;
     let num = |s: &str| {
         Some(s)
@@ -203,11 +207,7 @@ pub fn find_model(name: &Path, models: Option<&Path>) -> Result<PathBuf> {
             // A name, not a file: found above by its tag.
             "Ollama" => continue,
             // The snapshot `refs/main` names, one file per repo.
-            "Hugging Face" => {
-                let file = format!("{text}.gguf");
-                files.extend(crate::hf_cache_files(&text));
-                files.extend(crate::hf_cache_files(&file));
-            }
+            "Hugging Face" => files.extend(crate::hf_cache_files(named)),
             _ => model_files(dir, *depth, &mut files),
         }
         for f in files.into_iter().filter(|f| named(f)) {
@@ -277,5 +277,13 @@ mod tests {
         assert_eq!(split_part("m-00001-of-00003.gguf"), Some(("m", 1, 3)));
         assert_eq!(split_part("m.gguf"), None);
         assert_eq!(split_part("m-1-of-3.gguf"), None);
+        assert_eq!(
+            split_part("M-00002-OF-00003.GGUF"),
+            None,
+            "-of- is lowercase"
+        );
+        assert_eq!(split_part("m-00002-of-00003.GGUF"), Some(("m", 2, 3)));
+        assert_eq!(split_part("gguf"), None);
+        assert_eq!(split_part("m-00001-of-00002.bin"), None);
     }
 }
