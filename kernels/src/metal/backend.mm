@@ -44,9 +44,9 @@ struct kernels {
   // nq3's own kernels: 1 row (ops.metal), 2-16 rows (attn_full_nax.metal; nil without macOS 26.2 and the tensor
   // API), and per-pair mmvq_id for k from 1024 and under it. Its other ops take the generic decoder's kernels.
   id<MTLComputePipelineState> mmvq1_nq3, mmvq_nax_nq3, mmvq_id_nq3[2];
-  // Q8_0 and Q5_K at 2-16 rows on NAX fragments (attn_full_nax.metal; nil without macOS 26.2, the tensor API or
-  // LARCH_METAL_NAX_DENSE).
-  id<MTLComputePipelineState> mmvq_nax_q8_0, mmvq_nax_q5_k;
+  // Q8_0, Q4_K, Q5_K and Q6_K at 2-16 rows on NAX fragments (attn_full_nax.metal; nil without macOS 26.2, the
+  // tensor API or LARCH_METAL_NAX_DENSE).
+  id<MTLComputePipelineState> mmvq_nax_q8_0, mmvq_nax_q4_k, mmvq_nax_q5_k, mmvq_nax_q6_k;
   // fused_moe_gate_up's per-pair kernels (mmvq_id1, mmvq_id1n and nq3's, both sums then silu_mul's expression):
   // the K-quants and nq3, nil for the others; _n is under 1024 wide, as mmvq_id picks it.
   id<MTLComputePipelineState> moe_gu[DTYPES], moe_gu_n[DTYPES];
@@ -96,7 +96,7 @@ struct kernels {
 // LARCH_METAL_MMVQ_NAX (default 0): Q3_K mmvq at 2-16 rows takes vv_mmvq_nax_q3_k (MLX's affine_qmv_nax on NAX
 //   fragments, macOS 26.2 and the tensor API) instead of the MMA tile; for A/B timing. With it,
 //   LARCH_METAL_MMVQ_NAX_RAW=1 skips the decode (wrong output, timing only).
-// LARCH_METAL_NAX_DENSE (default 1): Q8_0 and Q5_K mmvq at 2-16 rows take vv_mmvq_nax_q8_0 / vv_mmvq_nax_q5_k (the
+// LARCH_METAL_NAX_DENSE (default 1): Q8_0, Q4_K, Q5_K and Q6_K mmvq at 2-16 rows take vv_mmvq_nax_<format> (the
 //   nq3 NAX plan on GGUF blocks, macOS 26.2 and the tensor API); 0 keeps the mma, shared-x and tile kernels, for
 //   A/B timing.
 // LARCH_METAL_ATTN_NAX (default 1): flash prefill at head_dim 64, 128 or 256 takes vv_attn_paged_nax (MLX's NAX
@@ -522,7 +522,9 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
         k.mmvq_nax_nq3 = opt("vv_mmvq_nax_nq3", 256);
         if (fed.nax_dense) {
           k.mmvq_nax_q8_0 = opt("vv_mmvq_nax_q8_0", 256);
+          k.mmvq_nax_q4_k = opt("vv_mmvq_nax_q4_k", 256);
           k.mmvq_nax_q5_k = opt("vv_mmvq_nax_q5_k", 256);
+          k.mmvq_nax_q6_k = opt("vv_mmvq_nax_q6_k", 256);
         }
         from = lib;
       }
@@ -1184,12 +1186,16 @@ void mmvq_rows(larch_stream* vs, const view& w, const view& x, const view& b, co
     groups(stream, ks(vs).mmvq_nax_nq3, {input(w), input(x), input_or(b, at(w)), at(o)}, a, (w.rows + 31) / 32, 256);
     return;
   }
-  // Q8_0 (2-byte aligned w) and Q5_K (4-byte aligned w) at 2-16 rows: the same NAX plan on GGUF blocks.
-  if (x.rows >= 2 && x.rows <= 16 && !(w.cols % 128) && !(x.off % 16) && !(x.rs % 16)) {
-    const id<MTLComputePipelineState> nax =
-        w.dtype == LARCH_Q8_0 && !(w.off % 2) && !(w.rs % 2)                          ? ks(vs).mmvq_nax_q8_0
-        : w.dtype == LARCH_Q5_K && !(w.off % 4) && !(w.rs % 4) && !(w.cols % 256) ? ks(vs).mmvq_nax_q5_k
-                                                                                    : nil;
+  // Q8_0 and Q6_K (2-byte aligned w), Q4_K and Q5_K (4-byte aligned w) at 2-16 rows: the same NAX plan on GGUF
+  // blocks.
+  if (x.rows >= 2 && x.rows <= 16 && !(w.cols % 128) && !(x.off % 16) && !(x.rs % 16) && !(w.off % 2) &&
+      !(w.rs % 2)) {
+    const bool k_whole = !(w.cols % 256), w4 = !(w.off % 4) && !(w.rs % 4);
+    const id<MTLComputePipelineState> nax = w.dtype == LARCH_Q8_0               ? ks(vs).mmvq_nax_q8_0
+                                            : w.dtype == LARCH_Q6_K && k_whole    ? ks(vs).mmvq_nax_q6_k
+                                            : w.dtype == LARCH_Q5_K && k_whole && w4 ? ks(vs).mmvq_nax_q5_k
+                                            : w.dtype == LARCH_Q4_K && k_whole && w4 ? ks(vs).mmvq_nax_q4_k
+                                                                                     : nil;
     if (nax) {
       groups(stream, nax, {input(w), input(x), input_or(b, at(w)), at(o)}, a, (w.rows + 31) / 32, 256);
       return;

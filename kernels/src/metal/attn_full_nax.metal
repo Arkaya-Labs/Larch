@@ -488,6 +488,10 @@ template [[host_name("vv_mmvq_nax_raw_q3_k")]] [[kernel]] mmvq_nax_q3_k_t mmvq_n
 // u % 2 of block u / 2, fragment f in sub-block c = 4 (u % 2) + f / 2 at l = 16 (f % 2) + fn: low nibble c % 2 of
 // qs[32 (c / 2) + l], bit c of qh[l], value f16(d sc q - dmin m) as deq_q5_k computes it. The host sends k a
 // multiple of 128 (Q5_K: 256) and x rows 16-byte aligned. Out and bias as vv_mmvq_nax_q3_k's.
+// Q4_K (FMT 2, 144-byte blocks, rows 4-byte aligned): Q5_K's walk without qh, qs at byte 16. Q6_K (FMT 3, 210-byte
+// blocks, 2-byte loads): unit u is half h = u % 2, fragment f in quarter i = f / 2 at l = 16 (f % 2) + fn: nibble
+// i / 2 of ql[64 h + 32 (i % 2) + l], bits 2 i of qh[32 h + l], value f16(d sc (q - 32)) with sc the int8
+// scale 8 h + 2 i + f % 2, as deq_q6_k computes it.
 template <int FMT>
 [[kernel, max_total_threads_per_threadgroup(MMVQ_NAX_WK * 32)]] void mmvq_nax_dense(
     const device uchar* w [[buffer(0)]], const device uchar* x [[buffer(1)]], const device uchar* bias [[buffer(2)]],
@@ -520,7 +524,7 @@ template <int FMT>
     }
     // Per (tile, column): Q8_0 the 4 blocks' d; Q5_K the 4 sub-blocks' d sc and dmin m, qh's word at l = fn and
     // fn + 16, and qs's words for the unit's two qs groups at both.
-    float dl[2][2][4], ml[2][2][4];
+    float dl[2][2][8], ml[2][2][4];
     uint qh[2][2][2], qs[2][2][2][2];
     STEEL_PRAGMA_UNROLL
     for (short t = 0; t < 2; t++) {
@@ -529,8 +533,21 @@ template <int FMT>
         if (FMT == 0) {
           STEEL_PRAGMA_UNROLL
           for (short i = 0; i < 4; i++) dl[t][r][i] = float(*(const device half*)(rows[t][r] + (4 * u + i) * 34));
+        } else if (FMT == 3) {
+          const device uchar* b = rows[t][r] + u / 2 * 210;
+          const uint h = u % 2;
+          const float d = float(*(const device half*)(b + 208));
+          STEEL_PRAGMA_UNROLL
+          for (short i = 0; i < 8; i++) dl[t][r][i] = d * float(((const device char*)b)[192 + 8 * h + i]);
+          STEEL_PRAGMA_UNROLL
+          for (short p = 0; p < 2; p++) {
+            qh[t][r][p] = nax_u32_at(b + 128 + 32 * h + 16 * p + fn);
+            STEEL_PRAGMA_UNROLL
+            for (short g = 0; g < 2; g++) qs[t][r][g][p] = nax_u32_at(b + 64 * h + 32 * g + 16 * p + fn);
+          }
         } else {
-          const device uchar* b = rows[t][r] + u / 2 * 176;
+          constexpr uint BB = FMT == 1 ? 176 : 144, QS = FMT == 1 ? 48 : 16;
+          const device uchar* b = rows[t][r] + u / 2 * BB;
           const uint h = u % 2;
           const float d = float(*(const device half*)b), dmin = float(*(const device half*)(b + 2));
           const device uchar* sc = b + 4;
@@ -550,9 +567,9 @@ template <int FMT>
           }
           STEEL_PRAGMA_UNROLL
           for (short p = 0; p < 2; p++) {
-            qh[t][r][p] = *(const device uint*)(b + 16 + 16 * p + fn);
+            qh[t][r][p] = FMT == 1 ? *(const device uint*)(b + 16 + 16 * p + fn) : 0u;
             STEEL_PRAGMA_UNROLL
-            for (short g = 0; g < 2; g++) qs[t][r][g][p] = *(const device uint*)(b + 48 + 32 * (2 * h + g) + 16 * p + fn);
+            for (short g = 0; g < 2; g++) qs[t][r][g][p] = *(const device uint*)(b + QS + 32 * (2 * h + g) + 16 * p + fn);
           }
         }
       }
@@ -574,6 +591,9 @@ template <int FMT>
           if (FMT == 0) {
             const char4 q = as_type<char4>(nax_u32_at(rows[t][r] + (4 * u + i) * 34 + 2 + 16 * p + fn));
             v = half4(float4(q) * dl[t][r][i]);
+          } else if (FMT == 3) {  // quarter i of the half: ql nibble i / 2 of group i % 2, qh bits 2 i
+            const uint q = (qs[t][r][i % 2][p] >> (4 * (i / 2)) & 0x0F0F0F0Fu) | (qh[t][r][p] >> (2 * i) & 0x03030303u) << 4;
+            v = half4((float4(as_type<uchar4>(q)) - 32.0f) * dl[t][r][2 * i + p]);
           } else {
             const uint c = 4 * (u % 2) + i;
             const uint q = (qs[t][r][i / 2][p] >> (4 * (i % 2)) & 0x0F0F0F0Fu) | (qh[t][r][p] >> c & 0x01010101u) << 4;
@@ -623,3 +643,5 @@ template <int FMT>
 typedef decltype(mmvq_nax_dense<0>) mmvq_nax_dense_t;
 template [[host_name("vv_mmvq_nax_q8_0")]] [[kernel]] mmvq_nax_dense_t mmvq_nax_dense<0>;
 template [[host_name("vv_mmvq_nax_q5_k")]] [[kernel]] mmvq_nax_dense_t mmvq_nax_dense<1>;
+template [[host_name("vv_mmvq_nax_q4_k")]] [[kernel]] mmvq_nax_dense_t mmvq_nax_dense<2>;
+template [[host_name("vv_mmvq_nax_q6_k")]] [[kernel]] mmvq_nax_dense_t mmvq_nax_dense<3>;
