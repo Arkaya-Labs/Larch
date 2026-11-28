@@ -1003,12 +1003,12 @@ kernel void mmvq_id_nq3(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], byte
   }
 }
 typedef decltype(mmvq_id_nq3<8, 4>) mmvq_id_nq3_t;
-template [[host_name("vv_mmvq_id_nq3")]] kernel mmvq_id_nq3_t mmvq_id_nq3<8, 4>;
-template [[host_name("vv_mmvq_id_nq3n")]] kernel mmvq_id_nq3_t mmvq_id_nq3<4, 4>;
-template [[host_name("vv_mmvq_id_nq3_c2")]] kernel mmvq_id_nq3_t mmvq_id_nq3<8, 2>;
-template [[host_name("vv_mmvq_id_nq3n_c2")]] kernel mmvq_id_nq3_t mmvq_id_nq3<4, 2>;
-template [[host_name("vv_mmvq_id_nq3_c8")]] kernel mmvq_id_nq3_t mmvq_id_nq3<8, 8>;
-template [[host_name("vv_mmvq_id_nq3n_c8")]] kernel mmvq_id_nq3_t mmvq_id_nq3<4, 8>;
+template [[host_name("vv_mmvq_id1_nq3")]] kernel mmvq_id_nq3_t mmvq_id_nq3<8, 4>;
+template [[host_name("vv_mmvq_id1n_nq3")]] kernel mmvq_id_nq3_t mmvq_id_nq3<4, 4>;
+template [[host_name("vv_mmvq_id1_nq3_c2")]] kernel mmvq_id_nq3_t mmvq_id_nq3<8, 2>;
+template [[host_name("vv_mmvq_id1n_nq3_c2")]] kernel mmvq_id_nq3_t mmvq_id_nq3<4, 2>;
+template [[host_name("vv_mmvq_id1_nq3_c8")]] kernel mmvq_id_nq3_t mmvq_id_nq3<8, 8>;
+template [[host_name("vv_mmvq_id1n_nq3_c8")]] kernel mmvq_id_nq3_t mmvq_id_nq3<4, 8>;
 
 // Prototype for metal_perf affine-q3 only (no backend path): dense mmvq on Q3_K rewritten exactly into an MLX-style
 // affine 3-bit layout, on MLX's qmv_fast plan (quantized.h qmv_fast_impl and qdot<3>: 2 simdgroups of 4 columns, 16

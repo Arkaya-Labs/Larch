@@ -836,7 +836,7 @@ void run_repack_id(const arguments& parsed) {
   if (cols != 2 && cols != 4 && cols != 8) fail("--cols must be 2, 4 or 8");
   if (!nq3 && cols != 4) fail("--cols is for --layout nq3");
   const std::string name = !nq3 ? "vv_mmvq_id_rq3"
-                                : std::string(narrow ? "vv_mmvq_id_nq3n" : "vv_mmvq_id_nq3") +
+                                : std::string(narrow ? "vv_mmvq_id1n_nq3" : "vv_mmvq_id1_nq3") +
                                       (cols == 4 ? "" : "_c" + std::to_string(cols));
   id<MTLComputePipelineState> pipe = metal_pipeline(device, name);
   id<MTLCommandQueue> queue = [device newCommandQueue];

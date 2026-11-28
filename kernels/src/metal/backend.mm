@@ -450,8 +450,8 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
       }
     }
     k.mmvq1_nq3 = pipe("vv_mmvq1_nq3", 64);
-    k.mmvq_id_nq3[0] = pipe("vv_mmvq_id_nq3", 64);
-    k.mmvq_id_nq3[1] = pipe("vv_mmvq_id_nq3n", 64);
+    k.mmvq_id_nq3[0] = pipe("vv_mmvq_id1_nq3", 64);
+    k.mmvq_id_nq3[1] = pipe("vv_mmvq_id1n_nq3", 64);
     k.gemm = pipe("vv_gemm", 128);
     k.gemv = pipe("vv_gemv", 32 * GEMV_SG);
     if (tensor_forced || tensor_timed) {  // timed and nil: simdgroup GEMM without a race
