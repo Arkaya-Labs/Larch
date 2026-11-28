@@ -401,6 +401,145 @@ kernel void vv_attn_rel(bytes_in q [[buffer(0)]], device const half* kp [[buffer
     if (lane + 32 * i < a.hd) dst[2 + lane + 32 * i] = acc[i];
 }
 
+/// attn_rel, 1 of 2, for G q heads a kv head (inkling2's 3; other ratios keep vv_attn_rel): simdgroup (split, kv head
+/// kvh, row r) runs vv_attn_rel's share for heads G kvh .. G kvh + G - 1 at once, so each K and V row is read once for
+/// the group, not once a head. Lane j scores position c0 + j: its K row in packed_half4 loads (the pool is 2-byte
+/// aligned), its relative row in packed_float4s, each head's dot, bias and logit in vv_attn_rel's order. Each head's
+/// online softmax and V sums are vv_attn_rel's too, position by position, with lane l holding V dims 4 l .. 4 l + 3
+/// (and 128 on), one 4-wide load a position. Same split bounds, so decode = span still holds bit for bit. A step
+/// with no live position is skipped, as vv_attn_rel's is (or, past one, it changes nothing). Decode at 1,024
+/// positions, 24 q and 8 kv heads of 128 (M5 Pro, 28 Nov): 1 row 149 -> 63-79 us, 8 rows 485 -> 180 us.
+template <uint G>
+kernel void attn_rel_group(bytes_in q [[buffer(0)]], device const half* kp [[buffer(1)]],
+                           device const half* vp [[buffer(2)]], bytes_in bt [[buffer(3)]], bytes_in lens [[buffer(4)]],
+                           bytes_in start [[buffer(5)]], bytes_in mask [[buffer(6)]], bytes_in relq [[buffer(7)]],
+                           bytes_in relw [[buffer(8)]], bytes_in sink [[buffer(9)]], device float* partial [[buffer(10)]],
+                           constant attn_rel_args& ra [[buffer(11)]], uint2 tg [[threadgroup_position_in_grid]],
+                           uint lane [[thread_index_in_simdgroup]]) {
+  constant attn_args& a = ra.at;
+  const uint split = tg.x / a.kv_heads, kvh = tg.x % a.kv_heads, h0 = kvh * G, r = tg.y;
+  uint s = r, p0, p, hi;
+  if (ra.decode) {
+    hi = p0 = uint(max(at<int>(lens, a.lens_rs, r), 0));
+    p = hi - 1;
+  } else {
+    uint first = 0;
+    for (s = 0; s + 1 < a.seqs && r >= first + uint(at<int>(lens, a.lens_rs, s)); ++s)
+      first += uint(at<int>(lens, a.lens_rs, s));
+    p0 = uint(at<int>(start, a.start_rs, s));
+    p = p0 + r - first;
+    hi = ra.has_mask ? p0 + uint(at<int>(lens, a.lens_rs, s)) : p + 1;
+  }
+  const uint end = p + 1;
+  const uint lo = ra.window && end > ra.window ? end - ra.window : 0;
+  const uint bits = ra.has_mask ? uint(at<int>(mask, ra.mask_rs, r)) : 0;
+  const uint n = hi > lo ? hi - lo : 0, used = max(1u, min(a.splits, n / ATTN_SPLIT_POS));
+  const uint b0 = split < used ? lo + uint(u64(n) * split / used) : hi;
+  const uint b1 = split < used ? lo + uint(u64(n) * (split + 1) / used) : hi;
+  const auto dst = [&](uint g) { return partial + ((u64(r) * a.heads + h0 + g) * a.splits + split) * a.partial_stride; };
+  if (b0 >= b1) {
+    for (uint g = 0; g < G && lane == 0; ++g) dst(g)[1] = 0.0f;
+    return;
+  }
+  threadgroup half4 qs[G][ATTN_MAX_HEAD_DIM / 4];
+  threadgroup float rq[G][ATTN_REL_MAX_NREL];
+  device const half* qr = (device const half*)(q + u64(r) * a.q_rs) + h0 * a.hd;
+  bytes_in rq_row = relq + u64(r) * ra.relq_rs;
+  for (uint g = 0; g < G; ++g) {
+    for (uint d = lane; d < a.hd; d += 32) ((threadgroup half*)qs[g])[d] = qr[g * a.hd + d];
+    for (uint i = lane; i < ra.n_rel; i += 32) rq[g][i] = load(rq_row, (h0 + g) * ra.n_rel + i, ra.f32_relq);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float sk[G], mx[G], sum[G], acc[G][8];
+  for (uint g = 0; g < G; ++g) {
+    sk[g] = load(sink + u64(r) * ra.sink_rs, h0 + g, ra.f32_sink);
+    mx[g] = -INFINITY, sum[g] = 0;
+    for (uint i = 0; i < 8; ++i) acc[g][i] = 0;
+  }
+  device const int* table = (device const int*)(bt + u64(s) * a.bt_rs);
+  for (uint c0 = b0; c0 < b1; c0 += 32) {
+    const uint t = c0 + lane, steps = min(32u, b1 - c0);
+    bool live = t < b1;
+    if (live && t >= p0) live = ra.has_mask ? (bits >> (t - p0) & 1) != 0 : t <= p;
+    if (!simd_any(live)) continue;  // the whole simdgroup
+    float logit[G];
+    uint slot = 0;
+    for (uint g = 0; g < G; ++g) logit[g] = -INFINITY;
+    if (live) {
+      slot = uint(table[t / a.block_tokens]) * a.block_tokens + t % a.block_tokens;
+      device const half* kr = kp + (u64(slot) * a.kv_heads + kvh) * a.hd;
+      float dot[G] = {}, b[G] = {};
+      uint d = 0;
+      for (; d + 4 <= a.hd; d += 4) {
+        const float4 k = float4(half4(*(device const packed_half4*)(kr + d)));
+        for (uint g = 0; g < G; ++g) {
+          const float4 qv = float4(qs[g][d / 4]);
+          dot[g] += qv.x * k.x;
+          dot[g] += qv.y * k.y;
+          dot[g] += qv.z * k.z;
+          dot[g] += qv.w * k.w;
+        }
+      }
+      for (; d < a.hd; ++d)
+        for (uint g = 0; g < G; ++g) dot[g] += float(((threadgroup const half*)qs[g])[d]) * float(kr[d]);
+      if (t <= p && p - t < ra.extent) {
+        device const float* wr = (device const float*)(relw + u64(p - t) * ra.relw_rs);
+        uint i = 0;
+        for (; i + 4 <= ra.n_rel; i += 4) {
+          const float4 w = float4(*(device const packed_float4*)(wr + i));
+          for (uint g = 0; g < G; ++g) {
+            b[g] += rq[g][i] * w.x;
+            b[g] += rq[g][i + 1] * w.y;
+            b[g] += rq[g][i + 2] * w.z;
+            b[g] += rq[g][i + 3] * w.w;
+          }
+        }
+        for (; i < ra.n_rel; ++i)
+          for (uint g = 0; g < G; ++g) b[g] += rq[g][i] * wr[i];
+      }
+      for (uint g = 0; g < G; ++g) logit[g] = a.scale * dot[g] + (b[g] - sk[g]);
+    }
+    float e[G];
+    for (uint g = 0; g < G; ++g) {
+      const float nmx = max(mx[g], simd_max(logit[g])), corr = exp(mx[g] - nmx);
+      e[g] = live ? exp(logit[g] - nmx) : 0.0f;
+      sum[g] = sum[g] * corr + simd_sum(e[g]);
+      for (uint i = 0; i < 8; ++i) acc[g][i] *= corr;
+      mx[g] = nmx;
+    }
+    for (uint m = 0; m < steps; ++m) {
+      float em[G];
+      bool any = false;
+      for (uint g = 0; g < G; ++g) any |= (em[g] = simd_shuffle(e[g], ushort(m))) != 0.0f;
+      if (!any) continue;  // the same for the whole simdgroup
+      device const half* vr = vp + (u64(simd_shuffle(slot, ushort(m))) * a.kv_heads + kvh) * a.hd;
+      for (uint c = 0; c < 2; ++c) {
+        const uint d = 128 * c + 4 * lane;
+        if (d >= a.hd) break;
+        float4 v = 0;
+        if (d + 4 <= a.hd)
+          v = float4(half4(*(device const packed_half4*)(vr + d)));
+        else
+          for (uint i = 0; d + i < a.hd; ++i) v[i] = float(vr[d + i]);
+        for (uint g = 0; g < G; ++g)
+          if (em[g] != 0.0f)  // as vv_attn_rel: a zero weight adds nothing, not even a -0's sign
+            for (uint i = 0; i < 4; ++i) acc[g][4 * c + i] += em[g] * v[i];
+      }
+    }
+  }
+  for (uint g = 0; g < G; ++g) {
+    device float* o = dst(g);
+    if (lane == 0) {
+      o[0] = mx[g];
+      o[1] = sum[g];
+    }
+    for (uint c = 0; c < 2; ++c)
+      for (uint i = 0; i < 4; ++i)
+        if (const uint d = 128 * c + 4 * lane + i; d < a.hd) o[2 + d] = acc[g][4 * c + i];
+  }
+}
+template [[host_name("vv_attn_rel3")]] kernel decltype(attn_rel_group<3>) attn_rel_group<3>;
+
 /// attn_rel, 2 of 2: vv_attn_split_reduce's merge of a (q head, row)'s splits, plus the one more logit 0 with no
 /// value: it joins the max and adds exp(0 - max) to the sum. A row with no live position gives 0.
 kernel void vv_attn_rel_reduce(device const float* partial [[buffer(0)]], device uchar* out [[buffer(1)]],

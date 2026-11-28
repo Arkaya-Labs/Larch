@@ -57,7 +57,7 @@ struct kernels {
       sigmoid_mul, gdn_conv, gdn, gdn1, layernorm, gelu, rope_multi, draft_conv;
   // Inkling 2's entries (inkling.metal)
   id<MTLComputePipelineState> short_conv, short_conv_rows, short_conv_state, clip_norm, depth_mix, loop_gate, situ_mul, moe_route_sigmoid, attn_rel,
-      attn_rel_reduce, softcap;
+      attn_rel3, attn_rel_reduce, softcap;
   id<MTLComputePipelineState> attn_full_sg[2], attn_full_nax;  // head_dim 64 and 72; NAX 64, nil without the tensor API
   id<MTLComputePipelineState> gdn_chunk[2];  // head_dim 64 and 128; nil when LARCH_METAL_GDN_CHUNK=0
 };
@@ -478,6 +478,7 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
     k.depth_mix = pipe("vv_depth_mix", DEPTH_THREADS);
     k.moe_route_sigmoid = pipe("vv_moe_route_sigmoid", 32);
     k.attn_rel = pipe("vv_attn_rel", 32);
+    k.attn_rel3 = pipe("vv_attn_rel3", 32);
     k.attn_rel_reduce = pipe("vv_attn_rel_reduce", 32);
     // MLX attention's constants: no mask, causal, sinks, window or lse; unaligned, so the last query and key
     // blocks always take the bounds-checked loads (a uniform branch per block, nothing on whole blocks).
@@ -1981,10 +1982,12 @@ larch_status attn_rel(larch_stream* vs, const larch_tensor* q, const larch_kv_po
                              rq.dtype == LARCH_F32 ? 1u : 0u,
                              sk.dtype == LARCH_F32 ? 1u : 0u,
                              q_lens_i32 ? 0u : 1u};
-    groups(stream, ks(vs).attn_rel,
+    // Three q heads a kv head (inkling2's): vv_attn_rel3 reads each K and V row once for the three.
+    const bool three = a.q.shape[1] == 3 * int64_t(pool->n_kv_heads);
+    groups(stream, three ? ks(vs).attn_rel3 : ks(vs).attn_rel,
            {input(a.q), input(a.k), input(a.v), input(a.table), input(a.lens), input_or(a.start, at(a.lens)),
             input_or(mv, at(a.lens)), input(rq), input(rw), input(sk), {stream->attn_scratch, 0}},
-           args, cpu::mul(a.q.shape[1], int64_t(split_count)), 32, a.q.rows);
+           args, cpu::mul(three ? int64_t(pool->n_kv_heads) : a.q.shape[1], int64_t(split_count)), 32, a.q.rows);
     groups(stream, ks(vs).attn_rel_reduce, {input(arg{stream->attn_scratch, 0}), at(a.out)}, at_args, a.q.shape[1],
            32, a.q.rows);
   });
