@@ -16,8 +16,9 @@ Fixes for the Mac install.
 
 ### Server
 - `larch serve` starts with a 32,768-token context unless `--set max_context` chooses one, so
-  Claude Code's first request (about 12,000 tokens) fits. It halves the context down to 8,192 when
-  the model does not fit.
+  Claude Code's first request (about 12,000 tokens) fits. A MoE model short of memory moves expert
+  layers to host memory first (slower decode on a small GPU); otherwise the context halves down to
+  8,192 in one load. `--set max_context=8192` keeps the old plan.
 - Thinking can be turned off per request: OpenAI's `reasoning_effort: "none"`,
   `chat_template_kwargs.enable_thinking` or Ollama's `think`, and Anthropic's `thinking`. An
   Anthropic request without `thinking` no longer thinks, as in Anthropic's API. `--thinking on|off`

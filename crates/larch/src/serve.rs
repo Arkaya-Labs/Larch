@@ -69,7 +69,9 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 const PING: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 /// The context `larch serve` asks for when `--set max_context` does not choose one: room for an
 /// agent client's system prompt, tools and a working conversation. On the 35B MoE on a 24 GB Mac
-/// it fits with every expert layer on the GPU; 64k moves seven to host memory (27 Nov 2026).
+/// it fits with every expert layer on the GPU; 64k moves seven to host memory (27 Nov 2026). A
+/// MoE model short of memory moves expert layers to host memory before the context halves, so on
+/// a smaller GPU it can cost decode speed; `--set max_context=8192` keeps the old plan.
 const SERVE_CONTEXT: u32 = 32_768;
 /// `/v1/completions`' `max_tokens` when unset, as OpenAI and vLLM have it.
 const COMPLETION_TOKENS: u32 = 16;
@@ -165,31 +167,15 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
     }
     // Agent clients send 10-20k tokens before the conversation starts (Claude Code's first
     // request is ~12k), past the engine's 8,192. Without `--set max_context`, serve asks for
-    // SERVE_CONTEXT and halves down to the engine's default until the model fits.
-    let chosen = (load.knob_overrides.iter()).any(|(k, _)| *k == knob_id::MAX_CONTEXT);
-    let least = load.max_context;
-    if !chosen {
-        load.max_context = SERVE_CONTEXT.max(least);
+    // SERVE_CONTEXT as a ceiling the load halves down to the engine's default until it fits.
+    if !(load.knob_overrides.iter()).any(|(k, _)| *k == knob_id::MAX_CONTEXT) {
+        load.context_floor = Some(load.max_context);
+        load.max_context = SERVE_CONTEXT.max(load.max_context);
     }
     // Bound before the weights load, so a taken port fails at once: under the supervisor a bind
     // that failed after the load would reload the whole model on every restart.
     let listener = TcpListener::bind((opts.host.as_str(), opts.port))?;
-    let larch = loop {
-        match Larch::load(load.clone()) {
-            Err(crate::LoadError::DoesNotFit { need, have })
-                if !chosen && load.max_context > least =>
-            {
-                let next = (load.max_context / 2).max(least);
-                writeln!(
-                    err,
-                    "a {}-token context does not fit ({need} bytes needed, {have} free): trying {next}",
-                    load.max_context
-                )?;
-                load.max_context = next;
-            }
-            loaded => break loaded?,
-        }
-    };
+    let larch = Larch::load(load)?;
     let rejected: Vec<_> = larch
         .rejected_overrides()
         .iter()

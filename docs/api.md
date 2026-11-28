@@ -15,8 +15,10 @@ It listens on `127.0.0.1:8080`. `--host` and `--port` change that; see
 
 Agent clients such as Claude Code send 10,000 to 20,000 tokens of system prompt and tools before
 the conversation starts, so `larch serve` asks for a 32,768-token context unless you set one with
-`--set max_context=N`. If that does not fit in memory, it halves the context down to 8,192 and
-prints the context it got.
+`--set max_context=N`. A mixture-of-experts model short of memory first moves expert layers to
+host memory, which keeps the context but can slow decoding on a small GPU; other models, or a MoE
+model that still does not fit, halve the context down to 8,192. The ready line prints the context
+it got. `--set max_context=8192` keeps the old plan.
 
 ## Endpoints
 
