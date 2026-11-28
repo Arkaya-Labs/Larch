@@ -995,11 +995,11 @@ kernel void mmvq_id_nq3(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], byte
         sum[c] = fma(h16(wr[c] + nq3_d_at(u / 2)), unit, sum[c]);
       }
     }
-#pragma clang loop unroll(full)
     if (GU && !pass) {
       for (short c = 0; c < RS; ++c) gv[c] = simd_sum(sum[c]);
       continue;
     }
+#pragma clang loop unroll(full)
     for (short c = 0; c < RS; ++c) {
       const uint n = min(n0 + c, a.n - 1);
       float v = simd_sum(sum[c]);
