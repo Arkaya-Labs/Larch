@@ -51,6 +51,7 @@ void usage() {
   std::puts("  metal_perf mmvq-id --device ORDINAL --format FORMAT --experts COUNT --rows ROWS --slots USED --n COLS "
             "--k WIDTH --weighted 0|1 --iterations COUNT");
   std::puts("  metal_perf gemm --device ORDINAL --m ROWS --n COLS --k WIDTH --iterations COUNT");
+  std::puts("  metal_perf gemm-f32 --device ORDINAL --m ROWS --n COLS --k WIDTH --iterations COUNT");
   std::puts("  metal_perf add --device ORDINAL --d WIDTH --iterations COUNT");
   std::puts("  metal_perf linear --device ORDINAL --format FORMAT --m ROWS --n COLS --k WIDTH --iterations COUNT");
   std::puts("  metal_perf attn-decode --device ORDINAL --rows ROWS --seq-len TOKENS --heads HEADS --kv-heads HEADS "
@@ -67,7 +68,8 @@ arguments parse_arguments(int argc, char** argv) {
   arguments parsed{argv[1], {}};
   if (parsed.mode != "copy" && parsed.mode != "mmvq" && parsed.mode != "st" && parsed.mode != "mmvq-id" && parsed.mode != "add" && parsed.mode != "dequant" &&
       parsed.mode != "attn-decode" &&
-      parsed.mode != "attn-prefill" && parsed.mode != "gemm" && parsed.mode != "linear" && parsed.mode != "sample")
+      parsed.mode != "attn-prefill" && parsed.mode != "gemm" && parsed.mode != "linear" && parsed.mode != "sample" &&
+      parsed.mode != "gemm-f32")
     fail("unknown measurement mode '" + parsed.mode + "'");
   for (int index = 2; index < argc; ++index) {
     const std::string flag = argv[index];
@@ -763,16 +765,19 @@ void run_add(const arguments& parsed) {
               double(elapsed_ns) / 1e3 / double(iterations));
 }
 
-void run_gemm(const arguments& parsed) {
+// gemm: larch_gemm on f16; gemm-f32: larch_gemm_ex on f32 (Inkling's router and controllers), c = a b^T both.
+void run_gemm(const arguments& parsed, bool f32) {
   require_only(parsed, {"--device", "--m", "--n", "--k", "--iterations"});
   const uint64_t ordinal = bounded(parsed, "--device", 0, std::numeric_limits<int32_t>::max());
   const uint64_t m = bounded(parsed, "--m", 1, kMaxDimension);
   const uint64_t n = bounded(parsed, "--n", 1, kMaxDimension);
   const uint64_t k = bounded(parsed, "--k", 1, kMaxDimension);
   const uint64_t iterations = bounded(parsed, "--iterations", 1, kMaxIterations);
-  const uint64_t a_bytes = product(product(m, k, "gemm A elements"), 2, "gemm A bytes");
-  const uint64_t b_bytes = product(product(n, k, "gemm B elements"), 2, "gemm B bytes");
-  const uint64_t c_bytes = product(product(m, n, "gemm C elements"), 2, "gemm C bytes");
+  const uint64_t width = f32 ? 4 : 2;
+  const larch_dtype dtype = f32 ? LARCH_F32 : LARCH_F16;
+  const uint64_t a_bytes = product(product(m, k, "gemm A elements"), width, "gemm A bytes");
+  const uint64_t b_bytes = product(product(n, k, "gemm B elements"), width, "gemm B bytes");
+  const uint64_t c_bytes = product(product(m, n, "gemm C elements"), width, "gemm C bytes");
 
   session run(ordinal);
   larch_buffer* a_buffer = run.allocate(a_bytes, "gemm A");
@@ -783,17 +788,20 @@ void run_gemm(const arguments& parsed) {
   run.zero(c_buffer, c_bytes, "gemm C upload");
   run.sync("gemm setup");
 
-  const larch_tensor a = tensor(a_buffer, LARCH_F16, 2, {dimension(m, "--m"), dimension(k, "--k")},
+  const larch_tensor a = tensor(a_buffer, dtype, 2, {dimension(m, "--m"), dimension(k, "--k")},
                                  {dimension(k, "--k"), 1});
-  const larch_tensor b = tensor(b_buffer, LARCH_F16, 2, {dimension(n, "--n"), dimension(k, "--k")},
+  const larch_tensor b = tensor(b_buffer, dtype, 2, {dimension(n, "--n"), dimension(k, "--k")},
                                  {dimension(k, "--k"), 1});
-  const larch_tensor c = tensor(c_buffer, LARCH_F16, 2, {dimension(m, "--m"), dimension(n, "--n")},
+  const larch_tensor c = tensor(c_buffer, dtype, 2, {dimension(m, "--m"), dimension(n, "--n")},
                                  {dimension(n, "--n"), 1});
-  check(larch_gemm(run.stream, &a, &b, nullptr, &c, 1.0f, 0.0f), run.device, "gemm warmup");
+  const auto call = [&] {
+    return f32 ? larch_gemm_ex(run.stream, &a, &b, &c, 0, 1, 1.0f, 0.0f)
+               : larch_gemm(run.stream, &a, &b, nullptr, &c, 1.0f, 0.0f);
+  };
+  check(call(), run.device, "gemm warmup");
   run.sync("gemm warmup");
   const uint64_t elapsed_ns = gpu_elapsed(run, [&] {
-    for (uint64_t iteration = 0; iteration < iterations; ++iteration)
-      check(larch_gemm(run.stream, &a, &b, nullptr, &c, 1.0f, 0.0f), run.device, "larch_gemm");
+    for (uint64_t iteration = 0; iteration < iterations; ++iteration) check(call(), run.device, "gemm");
   });
   const uint64_t operations = product(product(product(product(m, n, "gemm operations"), k, "gemm operations"),
                                               2, "gemm operations"), iterations, "gemm operations");
@@ -801,9 +809,9 @@ void run_gemm(const arguments& parsed) {
       sum(sum(a_bytes, b_bytes, "gemm logical bytes"), c_bytes, "gemm logical bytes");
   const uint64_t logical_bytes = product(logical_bytes_per_iteration, iterations, "gemm logical bytes");
   const double logical_tflops = static_cast<double>(operations) / static_cast<double>(elapsed_ns) / 1000.0;
-  std::printf("mode=gemm device=%llu m=%llu n=%llu k=%llu iterations=%llu gpu_ns=%llu logical_tflops=%.6f "
+  std::printf("mode=%s device=%llu m=%llu n=%llu k=%llu iterations=%llu gpu_ns=%llu logical_tflops=%.6f "
               "logical_read_write_gbps=%.6f\n",
-              static_cast<unsigned long long>(ordinal), static_cast<unsigned long long>(m),
+              f32 ? "gemm-f32" : "gemm", static_cast<unsigned long long>(ordinal), static_cast<unsigned long long>(m),
               static_cast<unsigned long long>(n), static_cast<unsigned long long>(k),
               static_cast<unsigned long long>(iterations), static_cast<unsigned long long>(elapsed_ns), logical_tflops,
               bytes_per_ns(logical_bytes, elapsed_ns));
@@ -1051,7 +1059,8 @@ int main(int argc, char** argv) {
       else if (parsed.mode == "add") run_add(parsed);
       else if (parsed.mode == "dequant") run_dequant(parsed);
       else if (parsed.mode == "attn-prefill") run_attention_prefill(parsed);
-      else if (parsed.mode == "gemm") run_gemm(parsed);
+      else if (parsed.mode == "gemm") run_gemm(parsed, false);
+      else if (parsed.mode == "gemm-f32") run_gemm(parsed, true);
       else if (parsed.mode == "linear") run_linear(parsed);
       else if (parsed.mode == "sample") run_sample(parsed);
       else run_attention(parsed);

@@ -50,6 +50,7 @@ struct kernels {
   id<MTLComputePipelineState> gemm_qs[LARCH_Q3_K + 1], mmvq_id_mm_sg[LARCH_Q3_K + 1];
   id<MTLComputePipelineState> attn_flash_sg[3];  // head_dim up to 64, 128 and 256
   id<MTLComputePipelineState> gemm, gemv, gemm_tensor, gemm_tensor_deep, rmsnorm, qk_norm, rope, silu_mul, add, kv_write, attn, attn_split,
+      gemm_f32, gemv_f32, gemv_f32_narrow, rmsnorm_f32,  // gemm_ex and rmsnorm_f32 (f32 in and out)
       attn_split_reduce, sp_copy, sp_penalty, sp_part, sp_merge, moe_route, moe_group, moe_gather, moe_reduce,
       sigmoid_mul, gdn_conv, gdn, gdn1, layernorm, gelu, rope_multi, draft_conv;
   // Inkling 2's entries (inkling.metal)
@@ -431,6 +432,9 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
     }
     k.gemm = pipe("vv_gemm", 128);
     k.gemv = pipe("vv_gemv", 32 * GEMV_SG);
+    k.gemm_f32 = pipe("vv_gemm_f32", 128);
+    k.gemv_f32 = pipe("vv_gemv_f32", 32 * GEMV_SG);
+    k.gemv_f32_narrow = pipe("vv_gemv_f32_narrow", 32);
     if (tensor_forced || tensor_timed) {  // timed and nil: simdgroup GEMM without a race
       k.gemm_tensor = opt("vv_gemm_tensor", 32 * GEMM_TENSOR_SG);
       if (!st && !k.gemm_tensor && tensor_forced)
@@ -438,6 +442,7 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
                      "Metal tensor GEMM has no " + std::to_string(GEMM_TENSOR_SG) + "-simdgroup launch");
     }
     k.rmsnorm = pipe("vv_rmsnorm", 256);
+    k.rmsnorm_f32 = pipe("vv_rmsnorm_f32", 256);
     k.qk_norm = pipe("vv_qk_norm", 256);
     k.rope = pipe("vv_rope", 256);  // each, as are the five below
     k.silu_mul = pipe("vv_silu_mul", 256);
@@ -1017,15 +1022,27 @@ larch_status embed(larch_stream* vs, const larch_tensor* table, const larch_tens
   });
 }
 
-larch_status rmsnorm(larch_stream* vs, const larch_tensor* x, const larch_tensor* w, float eps,
-                      const larch_tensor* out) {
-  return run("rmsnorm", [&] {
-    const auto checked = cpu::check_rmsnorm(sizer(vs), x, w, out);
+// rmsnorm and rmsnorm_f32: vv_rmsnorm stores out_dtype.
+larch_status rmsnorm_as(const char* op, larch_dtype out_dtype, larch_stream* vs, const larch_tensor* x,
+                        const larch_tensor* w, float eps, const larch_tensor* out) {
+  return run(op, [&] {
+    const auto checked = cpu::check_rmsnorm(sizer(vs), x, w, out, out_dtype);
     const view xv = checked.x, wv = checked.w, o = checked.out;
     writable(o);
-    groups(static_cast<mtl_stream*>(vs), ks(vs).rmsnorm, {input(xv), input(wv), at(o)},
-           rms_args{xv.rs, wv.rs, o.rs, u32(xv.cols), 1, eps}, xv.rows, norm_threads(xv.cols));
+    groups(static_cast<mtl_stream*>(vs), out_dtype == LARCH_F32 ? ks(vs).rmsnorm_f32 : ks(vs).rmsnorm,
+           {input(xv), input(wv), at(o)}, rms_args{xv.rs, wv.rs, o.rs, u32(xv.cols), 1, eps}, xv.rows,
+           norm_threads(xv.cols));
   });
+}
+
+larch_status rmsnorm(larch_stream* vs, const larch_tensor* x, const larch_tensor* w, float eps,
+                      const larch_tensor* out) {
+  return rmsnorm_as("rmsnorm", LARCH_F16, vs, x, w, eps, out);
+}
+
+larch_status rmsnorm_f32(larch_stream* vs, const larch_tensor* x, const larch_tensor* w, float eps,
+                          const larch_tensor* out) {
+  return rmsnorm_as("rmsnorm_f32", LARCH_F32, vs, x, w, eps, out);
 }
 
 larch_status rope(larch_stream* vs, const larch_tensor* qk, const larch_tensor* pos_i32,
@@ -1452,6 +1469,32 @@ larch_status gemm(larch_stream* vs, const larch_tensor* a_f16, const larch_tenso
     groups(stream, pipeline, {aa, bb, bias, cc}, pt, pt.m_fast ? rows : cols,
            tensor ? pipeline.threadExecutionWidth * (deep ? GEMM_TENSOR_DEEP_SG : GEMM_TENSOR_SG) : 128,
            pt.m_fast ? cols : rows);
+  });
+}
+
+// c = alpha a b^T + beta c, all f32: vv_gemv_f32 to GEMV_F32_M rows (each weight read once for every row), else
+// vv_gemm_f32's tiles. shortcut: no transposed a or untransposed b (only Inkling's router and controllers call it),
+// UNSUPPORTED as the contract allows; add them when a Metal training path needs them.
+larch_status gemm_ex(larch_stream* vs, const larch_tensor* a, const larch_tensor* b, const larch_tensor* c,
+                     uint32_t trans_a, uint32_t trans_b, float alpha, float beta) {
+  return run("gemm_ex", [&] {
+    const auto checked = cpu::check_gemm_ex(sizer(vs), a, b, c, trans_a, trans_b);
+    if (trans_a || !trans_b) throw unsupported("Metal has c = alpha a b^T + beta c only");
+    const view av = checked.a, bv = checked.b, cv = checked.c;
+    writable(cv);
+    const uint32_t m_fast = av.cols <= bv.rows ? 1u : 0u;  // as gemm()
+    const mm_args p{av.rs, bv.rs, cv.rs, 0, u32(av.rows), u32(bv.rows), u32(av.cols), 0, 1, alpha, beta, m_fast};
+    auto* stream = static_cast<mtl_stream*>(vs);
+    const arg aa = input(av), bb = input(bv), cc = at(cv);
+    if (av.rows <= GEMV_F32_M) {
+      const bool narrow = av.cols <= GEMV_NARROW_K;
+      if (av.rows > 0)
+        groups(stream, narrow ? ks(vs).gemv_f32_narrow : ks(vs).gemv_f32, {aa, bb, aa, cc}, p, bv.rows,
+               narrow ? 32 : 32 * GEMV_SG);
+      return;
+    }
+    const int64_t rows = (av.rows + 31) / 32, cols = (bv.rows + 31) / 32;
+    groups(stream, ks(vs).gemm_f32, {aa, bb, aa, cc}, p, m_fast ? rows : cols, 128, m_fast ? cols : rows);
   });
 }
 
@@ -1991,6 +2034,8 @@ static const vv_ops table = {
     .moe_route = moe_route,
     .gdn_conv = gdn_conv,
     .gdn = gdn,
+    .gemm_ex = gemm_ex,
+    .rmsnorm_f32 = rmsnorm_f32,
     .layernorm = layernorm,
     .gelu = gelu,
     .attn_full = attn_full,

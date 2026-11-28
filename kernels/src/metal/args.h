@@ -162,6 +162,11 @@ static inline u32 st_splits(u32 n, u32 k, u32 cores) {
 /// narrow matrix (a gated-delta ssm_alpha or ssm_beta, 32 columns; a shared-expert gate, 1) still fills the GPU.
 #define GEMV_M 8
 #define GEMV_SG 4
+/// gemm_ex (f32) to GEMV_F32_M rows: vv_gemv_f32, one simdgroup a column (vv_gemv_f32_narrow) at k <= GEMV_NARROW_K,
+/// whose k / 4 lanes fill one simdgroup at most. The 32 x 32 tiles left Inkling's [16, 4,608] x [64, 4,608]^T on 2
+/// threadgroups: 298 us, against 4.7 us at 1 row (M5 Pro, 28 Nov).
+#define GEMV_F32_M 16
+#define GEMV_NARROW_K 128
 
 /// mmvq at 1 row (Q4_K, Q6_K): MMVQ1_SG simdgroups per threadgroup, MMVQ1_NR columns each, as llama.cpp's
 /// mul_mv for these formats.

@@ -318,6 +318,31 @@ static void attention(uint32_t window, uint32_t splits, bool tree) {
   CHECK(eq);
 }
 
+// The model's f32 entries (llama.cpp keeps the router and controllers in f32): the router [rows, 2,304] x
+// [128, 2,304]^T, a controller's down [rows, 4,608] x [64, 4,608]^T and up [rows, 64] x [2,304, 64]^T, at decode,
+// draft-check and prefill rows; and rmsnorm_f32 at the embedding's and a controller's widths. The tolerances are
+// ops.cpp's for the same entries: f32 sums in another order than the reference's double ones.
+static void f32_ops() {
+  struct mm {
+    int64_t k, n;
+    const char* what;
+  };
+  for (const mm& w : {mm{2304, 128, "router"}, mm{4608, 64, "ctrl down"}, mm{64, 2304, "ctrl up"}})
+    for (const int64_t rows : {1, 8, 16, 512}) {
+      const pair a = f32({rows, w.k}, uniform(size_t(rows * w.k), -2, 2)),
+                 b = f32({w.n, w.k}, uniform(size_t(w.n * w.k), -0.1f, 0.1f)), c = out(LARCH_F32, {rows, w.n});
+      if (both([&](int i) { return larch_gemm_ex(sides[i].st, &a.t[i], &b.t[i], &c.t[i], 0, 1, 1.0f, 0.0f); }))
+        near_ref((std::string("gemm_ex ") + w.what + " x" + std::to_string(rows)).c_str(), c, 1e-4);
+    }
+  for (const int64_t d : {2304, 4608})
+    for (const int64_t rows : {1, 512}) {
+      const pair x = f32({rows, d}, uniform(size_t(rows * d), -4, 4)), w = f32({d}, uniform(size_t(d), -2, 2)),
+                 o = out(LARCH_F32, {rows, d});
+      if (both([&](int i) { return larch_rmsnorm_f32(sides[i].st, &x.t[i], &w.t[i], 1e-6f, &o.t[i]); }))
+        near_ref(("rmsnorm_f32 " + std::to_string(d) + " x" + std::to_string(rows)).c_str(), o, 1e-5);
+    }
+}
+
 static void softcap() {
   constexpr int64_t ROWS = 3, V = 201024;
   const pair x = f32({ROWS, V}, uniform(ROWS * V, -200, 200)), o = out(LARCH_F32, {ROWS, V});
@@ -347,6 +372,7 @@ int main() {
     for (uint32_t splits : {0u, 64u}) attention(window, splits, false);
   attention(1024, 0, true);
   softcap();
+  f32_ops();
   for (side& s : sides) {
     for (larch_buffer* b : s.owned) larch_buffer_free(b);
     larch_stream_destroy(s.st);

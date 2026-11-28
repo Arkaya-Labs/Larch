@@ -997,13 +997,14 @@ template [[host_name("vv_embed_f32")]] kernel decltype(embed_plain<float>) embed
 template [[host_name("vv_embed_f16")]] kernel decltype(embed_plain<half>) embed_plain<half>;
 
 // gemm: a 32 x 32 tile of c per threadgroup of 4 simdgroups, each 16 x 16 as 2 x 2 8x8 f32 accumulators.
-// a and b_t tiles of k-width 32 are staged as f16 in threadgroup memory, zero past the edges.
-// simdgroup_matrix fallback for tensor-ineligible prefill shapes and force-simd.
-kernel void vv_gemm(bytes_in a [[buffer(0)]], bytes_in b [[buffer(1)]], bytes_in bias [[buffer(2)]],
-                    device uchar* c [[buffer(3)]], constant mm_args& p [[buffer(4)]],
-                    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                    uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup half as[32 * 32], bs[32 * 32];
+// a and b_t tiles of k-width 32 are staged as T in threadgroup memory, zero past the edges (T half: vv_gemm, the
+// simdgroup_matrix fallback for tensor-ineligible prefill shapes and force-simd; float: vv_gemm_f32, gemm_ex).
+template <typename T>
+kernel void gemm(bytes_in a [[buffer(0)]], bytes_in b [[buffer(1)]], bytes_in bias [[buffer(2)]],
+                 device uchar* c [[buffer(3)]], constant mm_args& p [[buffer(4)]],
+                 uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                 uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup T as[32 * 32], bs[32 * 32];
   threadgroup float cs[32 * 32];
   const uint m0 = (p.m_fast ? tg.x : tg.y) * 32, n0 = (p.m_fast ? tg.y : tg.x) * 32;  // backend.mm gemm()
   const uint sm = sg / 2 * 16, sn = sg % 2 * 16;
@@ -1013,12 +1014,12 @@ kernel void vv_gemm(bytes_in a [[buffer(0)]], bytes_in b [[buffer(1)]], bytes_in
   for (uint k0 = 0; k0 < p.k; k0 += 32) {
     for (uint i = tid; i < 32 * 32; i += 128) {
       const uint r = i / 32, k = k0 + i % 32;
-      as[i] = m0 + r < p.m && k < p.k ? ((device const half*)(a + (m0 + r) * p.a_rs))[k] : half(0);
-      bs[i] = n0 + r < p.n && k < p.k ? ((device const half*)(b + (n0 + r) * p.b_rs))[k] : half(0);
+      as[i] = m0 + r < p.m && k < p.k ? ((device const T*)(a + (m0 + r) * p.a_rs))[k] : T(0);
+      bs[i] = n0 + r < p.n && k < p.k ? ((device const T*)(b + (n0 + r) * p.b_rs))[k] : T(0);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint k = 0; k < 32; k += 8) {
-      simdgroup_half8x8 ma[2], mb[2];
+      simdgroup_matrix<T, 8, 8> ma[2], mb[2];
       for (uint i = 0; i < 2; ++i) {
         simdgroup_load(ma[i], as + (sm + 8 * i) * 32 + k, 32);
         simdgroup_load(mb[i], bs + (sn + 8 * i) * 32 + k, 32, ulong2(0, 0), true);  // b_t^T
@@ -1046,36 +1047,47 @@ kernel void vv_gemm(bytes_in a [[buffer(0)]], bytes_in b [[buffer(1)]], bytes_in
 /// One simdgroup a column left 32-column matrices on 8 threadgroups (vv_gemv was 13 % of a hybrid MoE's decode
 /// kernel time, M5, 1 Nov). The tiled kernels stage 32-row tiles of a, all but one row zero at
 /// a decode: qwen3moe's router [1, 2048] x [128, 2048]^T took 102 us there (M5), ~4 us of weight reads.
-kernel void vv_gemv(bytes_in a [[buffer(0)]], bytes_in b [[buffer(1)]], bytes_in bias [[buffer(2)]],
-                    device uchar* c [[buffer(3)]], constant mm_args& p [[buffer(4)]],
-                    uint n [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup float part[GEMV_M][GEMV_SG];
-  device const half* br = (device const half*)(b + n * p.b_rs);
-  float acc[GEMV_M] = {};
-  // 4 elements a step, packed: larch.h promises 2-byte alignment only. The tail past k / 4 * 4 one at a time.
-  for (uint i = tid; i < p.k / 4; i += 32 * GEMV_SG) {
-    const float4 w = float4(half4(((device const packed_half4*)br)[i]));
-    for (uint r = 0; r < p.m; ++r) acc[r] += dot(w, float4(half4(((device const packed_half4*)(a + r * p.a_rs))[i])));
+/// T is a and b's element type, M the most rows, SG the simdgroups a column: half, GEMV_M, GEMV_SG (vv_gemv); float,
+/// GEMV_F32_M and GEMV_SG, or 1 at k <= 128 (vv_gemv_f32, vv_gemv_f32_narrow: gemm_ex's router and controllers).
+template <typename T, uint M, uint SG>
+kernel void gemv(bytes_in a [[buffer(0)]], bytes_in b [[buffer(1)]], bytes_in bias [[buffer(2)]],
+                 device uchar* c [[buffer(3)]], constant mm_args& p [[buffer(4)]],
+                 uint n [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                 uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  typedef packed_vec<T, 4> P4;
+  threadgroup float part[M][SG];
+  device const T* br = (device const T*)(b + n * p.b_rs);
+  float acc[M] = {};
+  // 4 elements a step, packed: larch.h promises only element alignment. The tail past k / 4 * 4 one at a time.
+  for (uint i = tid; i < p.k / 4; i += 32 * SG) {
+    const float4 w = float4(vec<T, 4>(((device const P4*)br)[i]));
+    for (uint r = 0; r < M && r < p.m; ++r)  // bounded by M too: a compile-time bound keeps acc in registers
+      acc[r] += dot(w, float4(vec<T, 4>(((device const P4*)(a + r * p.a_rs))[i])));
   }
-  for (uint i = p.k / 4 * 4 + tid; i < p.k; i += 32 * GEMV_SG) {
+  for (uint i = p.k / 4 * 4 + tid; i < p.k; i += 32 * SG) {
     const float w = float(br[i]);
-    for (uint r = 0; r < p.m; ++r) acc[r] += w * float(((device const half*)(a + r * p.a_rs))[i]);
+    for (uint r = 0; r < M && r < p.m; ++r) acc[r] += w * float(((device const T*)(a + r * p.a_rs))[i]);
   }
-  for (uint r = 0; r < p.m; ++r) {
+  for (uint r = 0; r < M && r < p.m; ++r) {
     const float s = simd_sum(acc[r]);
     if (!lane) part[r][sg] = s;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint r = tid; r < p.m; r += 32 * GEMV_SG) {
+  for (uint r = tid; r < p.m; r += 32 * SG) {
     float s = 0;
-    for (uint g = 0; g < GEMV_SG; ++g) s += part[r][g];
+    for (uint g = 0; g < SG; ++g) s += part[r][g];
     device uchar* row = c + r * p.c_rs;
     float v = p.alpha * s;
     if (p.beta != 0.0f) v += p.beta * (p.c_f32 ? ((device float*)row)[n] : float(((device half*)row)[n]));
     store_c(c, p, bias, r, n, v);
   }
 }
+template [[host_name("vv_gemm")]] kernel decltype(gemm<half>) gemm<half>;
+template [[host_name("vv_gemm_f32")]] kernel decltype(gemm<float>) gemm<float>;
+typedef decltype(gemv<half, GEMV_M, GEMV_SG>) gemv_t;
+template [[host_name("vv_gemv")]] kernel gemv_t gemv<half, GEMV_M, GEMV_SG>;
+template [[host_name("vv_gemv_f32")]] kernel gemv_t gemv<float, GEMV_F32_M, GEMV_SG>;
+template [[host_name("vv_gemv_f32_narrow")]] kernel gemv_t gemv<float, GEMV_F32_M, 1>;
 
 /// gemm through the Metal 4 tensor API (MPP matmul2d): a TM x TN tile of c per SG simdgroups (args.h's
 /// GEMM_TENSOR_* sizes), f32 accumulate,
@@ -1551,15 +1563,16 @@ GEMM_QS(q8_0, 32, 34)
 GEMM_QS(q4_0, 32, 18)
 GEMM_QS(q5_0, 32, 22)
 
-// rmsnorm: threadgroup r normalises row r: out = x / sqrt(mean(x^2) + eps) * w. Each thread writes only elements
-// it read itself.
-kernel void vv_rmsnorm(bytes_in x [[buffer(0)]], bytes_in w [[buffer(1)]], device uchar* out [[buffer(2)]],
-                       constant rms_args& a [[buffer(3)]], uint r [[threadgroup_position_in_grid]],
-                       uint tid [[thread_index_in_threadgroup]], uint nt [[threads_per_threadgroup]],
-                       uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+// rmsnorm: threadgroup r normalises row r: out = x / sqrt(mean(x^2) + eps) * w, stored as T (half: vv_rmsnorm,
+// float: vv_rmsnorm_f32, the same sums). Each thread writes only elements it read itself.
+template <typename T>
+kernel void rmsnorm(bytes_in x [[buffer(0)]], bytes_in w [[buffer(1)]], device uchar* out [[buffer(2)]],
+                    constant rms_args& a [[buffer(3)]], uint r [[threadgroup_position_in_grid]],
+                    uint tid [[thread_index_in_threadgroup]], uint nt [[threads_per_threadgroup]],
+                    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
   threadgroup float part[32];
   device const float* xr = (device const float*)(x + r * a.x_rs);
-  device half* o = (device half*)(out + r * a.out_rs);
+  device T* o = (device T*)(out + r * a.out_rs);
   float ss = 0;
   for (uint i = tid; i < a.n; i += nt) ss += xr[i] * xr[i];
   ss = simd_sum(ss);
@@ -1568,8 +1581,10 @@ kernel void vv_rmsnorm(bytes_in x [[buffer(0)]], bytes_in w [[buffer(1)]], devic
   ss = 0;
   for (uint i = 0; i < nt / 32; ++i) ss += part[i];
   const float scale = 1.0f / precise::sqrt(ss / float(a.n) + a.eps);
-  for (uint i = tid; i < a.n; i += nt) o[i] = half(xr[i] * scale * at<float>(w, a.w_rs, i));
+  for (uint i = tid; i < a.n; i += nt) o[i] = T(xr[i] * scale * at<float>(w, a.w_rs, i));
 }
+template [[host_name("vv_rmsnorm")]] kernel decltype(rmsnorm<half>) rmsnorm<half>;
+template [[host_name("vv_rmsnorm_f32")]] kernel decltype(rmsnorm<float>) rmsnorm<float>;
 
 // qk_norm in place, as vv_rmsnorm a head: simdgroup s of threadgroup g takes head (g % per_row) * simdgroups + s of
 // row g / per_row. A simdgroup a head needs no barrier; a prefill threadgroup keeps up to 8 in flight (a threadgroup a
