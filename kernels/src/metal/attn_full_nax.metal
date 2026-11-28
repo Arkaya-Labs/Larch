@@ -334,7 +334,7 @@ static inline uint nax_u32_at(const device uchar* p) {  // 4 bytes at a 2-byte a
 // Grouped mmvq_id for a prefill on NAX fragments: MLX's affine_gather_qmm_rhs_nax (quantized_nax.h, transpose,
 // WM = WN = 2) with GGUF blocks. x is vv_moe_gather's xs, the pairs' rows in expert order (vv_moe_group's lists g:
 // expert e's pairs are g[e] .. g[e + 1], their pair ids after the experts + 1 offsets), so it is MLX's sorted x.
-// Threadgroup (tile x, row tile y) takes BN = 64 columns and BM rows of one expert, scheduled over the experts' row
+// Threadgroup (tile x, row tile y) takes BN = 64 columns and BM rows of one expert (BM 32 instantiated: backend.mm), scheduled over the experts' row
 // tiles in order as MLX's schedule_row_tile does; tiles past the last return at once. Per BK = 64 inputs the four
 // simdgroups stage the expert's w tile as f16 with the decode the tensor-path tiles stage (stage_expert_w, the
 // same rounding), and each simdgroup (SM = BM / 2 rows, SN = 32 columns) loads its x straight from xs and runs
@@ -402,8 +402,6 @@ template <int QK, int BYTES, lq::deq_fn F, int BM>
 }
 #define MMVQ_ID_NAX(name, qk, bytes)                                                                         \
   template [[host_name("vv_mmvq_id_nax32_" #name)]] kernel decltype(mmvq_id_nax<qk, bytes, lq::deq_##name, 32>) \
-      mmvq_id_nax<qk, bytes, lq::deq_##name, 32>;                                                            \
-  template [[host_name("vv_mmvq_id_nax64_" #name)]] kernel decltype(mmvq_id_nax<qk, bytes, lq::deq_##name, 64>) \
-      mmvq_id_nax<qk, bytes, lq::deq_##name, 64>;
+      mmvq_id_nax<qk, bytes, lq::deq_##name, 32>;
 MMVQ_ID_NAX(q3_k, 256, 110)
 MMVQ_ID_NAX(q4_k, 256, 144)
