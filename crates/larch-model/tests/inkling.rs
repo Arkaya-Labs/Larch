@@ -523,9 +523,9 @@ fn write_tiny_ggufs() {
     std::fs::write(dir.join("tiny-nvfp4.gguf"), tiny::inkling_gguf_nvfp4(SEED)).unwrap();
 }
 
-/// Step times of an `inkling2_loop` GGUF on a device: each of 1 and 8 sequences prefilled to
-/// LARCH_STEP_CONTEXT positions (default 1,024) in 64-row chunks, then LARCH_STEP_DECODES decode steps (default
-/// 32) of a row each; prints the median prefill chunk and decode step, logits download included (as the
+/// Step times of an `inkling2_loop` GGUF on a device: each of 1 and 8 sequences (LARCH_STEP_SEQS, a comma list)
+/// prefilled to LARCH_STEP_CONTEXT positions (default 1,024) in 64-row chunks, then LARCH_STEP_DECODES decode steps
+/// (default 32) of a row each; prints the median prefill chunk and decode step, logits download included (as the
 /// engine's sampler reads them). For the speed briefs' before and after, not a gate.
 ///   LARCH_ORACLE_GGUF=<gguf> LARCH_ORACLE_DEVICE=<ordinal>
 ///   cargo test --release -p larch-model --test inkling -- --ignored --nocapture gguf_step_times
@@ -543,7 +543,8 @@ fn gguf_step_times() {
         v.sort_by(f64::total_cmp);
         v[v.len() / 2]
     };
-    for seqs in [1usize, 8] {
+    let counts = std::env::var("LARCH_STEP_SEQS").unwrap_or_else(|_| "1,8".into());
+    for seqs in counts.split(',').map(|n| n.parse::<usize>().unwrap()) {
         let mut run = Run::on(&gguf, ordinal, (ctx + decodes) as i64, seqs as u32);
         let mut chunks = Vec::new();
         for s in 0..seqs {
