@@ -421,6 +421,9 @@ pub struct Inkling {
     cfg: ModelConfig,
     ink: InklingCfg,
     w: Buffer,
+    /// The weights from byte `.1` on, when one buffer of them passes the device's limit (Metal's
+    /// maxBufferLength: 14.3 GB on a 24 GB M5 Pro, under m15's 17.6 GB); `w` then ends there.
+    hi: Option<(Buffer, u64)>,
     layers: Vec<Layer>,
     loops: Vec<LoopW>,
     visits: Vec<Visit>,
@@ -440,6 +443,12 @@ fn t16<'a>(buf: &'a Buffer, shape: &[i64]) -> Result<Tensor<'a>, KError> {
 }
 fn t32<'a>(buf: &'a Buffer, shape: &[i64]) -> Result<Tensor<'a>, KError> {
     Tensor::new(buf, 0, DType::F32, shape)
+}
+
+/// Where two weights buffers meet: the first tensor start (`offs`, ascending) at or past half of `total`
+/// bytes, so both halves hold whole tensors; `None` when no tensor starts there.
+fn split(mut offs: impl Iterator<Item = u64>, total: u64) -> Option<u64> {
+    offs.find(|&o| o >= total / 2 && o > 0)
 }
 
 /// A kernel error as a load error.
@@ -678,8 +687,22 @@ impl Inkling {
             });
         }
 
-        // The upload: each tensor read from the file, widened or narrowed to its device float type.
-        let w = Buffer::alloc(dev, at.max(256)).map_err(backend)?;
+        // The upload: each tensor read from the file, widened or narrowed to its device float type, into one
+        // buffer or, past the device's limit, two that meet at a tensor (as the transformer's wraps).
+        let total = at.max(256);
+        let (w, hi) = match Buffer::alloc(dev, total) {
+            Ok(b) => (b, None),
+            Err(KError::Oom) => {
+                let cut = split(plan.iter().map(|p| p.3.off), total)
+                    .ok_or(LoadError::Backend(KError::Oom.code()))?;
+                let lo = Buffer::alloc(dev, cut).map_err(backend)?;
+                (
+                    lo,
+                    Some((Buffer::alloc(dev, total - cut).map_err(backend)?, cut)),
+                )
+            }
+            Err(e) => return Err(backend(e)),
+        };
         for (name, _, _, dst) in &plan {
             let t = g.tensor(name).expect("planned");
             let start = g
@@ -691,7 +714,11 @@ impl Inkling {
             f.seek(SeekFrom::Start(start)).map_err(|_| LoadError::Io)?;
             f.read_exact(&mut raw).map_err(|_| LoadError::Io)?;
             let bytes = convert(&raw, t.ggml_type, dst.dtype);
-            s.upload(&w, dst.off, &bytes).map_err(backend)?;
+            match &hi {
+                Some((b, cut)) if dst.off >= *cut => s.upload(b, dst.off - cut, &bytes),
+                _ => s.upload(&w, dst.off, &bytes),
+            }
+            .map_err(backend)?;
         }
         let rows = i64::from(max_rows);
         let sc = Scratch::alloc(dev, s, &ink, rows).map_err(backend)?;
@@ -702,6 +729,7 @@ impl Inkling {
             visits: visits(&ink),
             ink,
             w,
+            hi,
             layers,
             loops,
             tok_embd,
@@ -712,6 +740,14 @@ impl Inkling {
             sc,
             state: None,
         })
+    }
+
+    /// `w`'s tensor, in whichever weights buffer holds it.
+    fn wt(&self, w: &W) -> Result<Tensor<'_>, KError> {
+        match &self.hi {
+            Some((b, cut)) if w.off >= *cut => Tensor::new(b, w.off - cut, w.dtype, &w.shape),
+            _ => w.t(&self.w),
+        }
     }
 
     /// The hyperparameters.
@@ -766,7 +802,7 @@ impl Inkling {
 
     /// `out = x · wᵀ`: quant weights by mmvq in slices of [`MMVQ_ROWS`], f16 ones by gemm.
     fn linear(&self, s: &Stream, w: &W, x: &Tensor, out: &Tensor) -> Result<(), KError> {
-        let wt = w.t(&self.w)?;
+        let wt = self.wt(w)?;
         if w.dtype == DType::F16 {
             return ops::gemm(s, x, &wt, None, out, 1.0, 0.0);
         }
@@ -791,7 +827,7 @@ impl Inkling {
         weights: Option<&Tensor>,
         out: &Tensor,
     ) -> Result<(), KError> {
-        let wt = w.t(&self.w)?;
+        let wt = self.wt(w)?;
         let rows = x.shape()[0];
         for at in (0..rows).step_by(MMVQ_ROWS as usize) {
             let n = (rows - at).min(MMVQ_ROWS);
@@ -831,20 +867,11 @@ impl Inkling {
         let low = Tensor::new(&sc.low, 0, DType::F32, &[rows, rank])?;
         let gain = Tensor::new(&sc.gain, 0, DType::F32, &[rows, d])?;
         let forget = Tensor::new(&sc.forget, 0, DType::F32, &[rows, d])?;
-        ops::gemm_ex(
-            s,
-            &cat,
-            &lw.down[c].t(&self.w)?,
-            &low,
-            false,
-            true,
-            1.0,
-            0.0,
-        )?;
+        ops::gemm_ex(s, &cat, &self.wt(&lw.down[c])?, &low, false, true, 1.0, 0.0)?;
         ops::gemm_ex(
             s,
             &low,
-            &lw.gain[c].t(&self.w)?,
+            &self.wt(&lw.gain[c])?,
             &gain,
             false,
             true,
@@ -854,7 +881,7 @@ impl Inkling {
         ops::gemm_ex(
             s,
             &low,
-            &lw.forget[c].t(&self.w)?,
+            &self.wt(&lw.forget[c])?,
             &forget,
             false,
             true,
@@ -890,7 +917,7 @@ impl Inkling {
         let (qd, kvd, conv) = (h * hd, kvh * hd, i64::from(ink.conv));
         let ip = vis.layer;
         let slot = |i: usize| self.slot(i, rows);
-        let wt = |w: &W| w.t(&self.w);
+        let wt = |w: &W| self.wt(w);
         let state = self.conv_state()?;
         let looped = bank.map(|(first, n)| (first, n, &self.loops[(ip - ink.loop_start) as usize]));
 
@@ -1199,7 +1226,7 @@ impl Inkling {
         if !ok {
             return Err(KError::InvalidArg);
         }
-        let wt = |w: &W| w.t(&self.w);
+        let wt = |w: &W| self.wt(w);
         let per = ink.states() as usize;
         // Embedding and its norm into region 0's first slot.
         let emb = Tensor::new(&self.sc.emb, 0, DType::F32, &[rows, d])?;
@@ -1536,5 +1563,15 @@ mod tests {
         // The released model: 6 + 12 x 3 + 6 = 48 visits.
         (c.layers, c.loop_start, c.loop_end, c.passes) = (24, 6, 18, 3);
         assert_eq!(visits(&c).len(), 48);
+    }
+
+    #[test]
+    fn weights_split_at_a_tensor_past_the_middle() {
+        let offs = [0, 256, 4096, 9984, 10240];
+        assert_eq!(split(offs.into_iter(), 12288), Some(9984));
+        assert_eq!(split(offs.into_iter(), 8192), Some(4096));
+        // One tensor, or none starting past the middle: no split.
+        assert_eq!(split([0].into_iter(), 1 << 30), None);
+        assert_eq!(split(offs.into_iter(), 1 << 30), None);
     }
 }
