@@ -582,7 +582,8 @@ fn gguf_step_times() {
 /// `parallel`, [`PARALLEL`] prompts in flight in their own slots, a decode row each a step. Each step's rows
 /// shrink to their top 64 as they arrive, so a long prompt never holds its whole logits.
 /// LARCH_ORACLE_DEVICE (an ordinal) runs it on a GPU; the CPU reference takes hours on m15.
-/// LARCH_ORACLE_PROMPTS caps the prompts; LARCH_ORACLE_SAVE=<path> writes the run's top 64 rows there as the
+/// LARCH_ORACLE_PROMPTS caps the prompts, LARCH_ORACLE_MAX_TOKENS their length (each slot's KV holds the longest:
+/// m15 leaves ~1 GB of a 24 GB Mac's GPU budget, ~700 positions for each of 8 slots); LARCH_ORACLE_SAVE=<path> writes the run's top 64 rows there as the
 /// dump's prompt lines.
 ///   LARCH_ORACLE_GGUF=<gguf> LARCH_ORACLE_DUMP=<dump.jsonl> LARCH_ORACLE_BOUND=<bound>
 ///   LARCH_ORACLE_MARGIN=<nats> [LARCH_ORACLE_DEVICE=<ordinal>] [LARCH_ORACLE_MODE=<mode>]
@@ -596,6 +597,10 @@ fn gguf_matches_llama_cpp() {
     let mut d = Dump::read(BufReader::new(f), &oracle::sha256(&gguf).unwrap()).unwrap();
     if let Ok(n) = std::env::var("LARCH_ORACLE_PROMPTS") {
         d.prompts.truncate(n.parse().unwrap());
+    }
+    if let Ok(n) = std::env::var("LARCH_ORACLE_MAX_TOKENS") {
+        let n: usize = n.parse().unwrap();
+        d.prompts.retain(|p| p.tokens.len() <= n);
     }
     let file = File::open(&gguf).unwrap();
     let g = Gguf::read(BufReader::new(&file), file.metadata().unwrap().len()).unwrap();
