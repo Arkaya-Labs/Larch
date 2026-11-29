@@ -33,6 +33,7 @@ Fixes for the Mac install.
   makes that call instead of coming back empty, and EOS no longer shows in reasoning text.
 - `/v1/responses` sends `reasoning` input items back to a thinking model as its earlier turns'
   reasoning, as its chat template renders an agent's tool loop.
+- `larch launch codex` runs Codex CLI against `larch serve` through `/v1/responses`.
 - `ignore_eos` on every generating endpoint, as in llama-server, for load tests.
 - `/v1/models` lists `context_length`; `/api/status` counts reclaimed parked blocks, new
   conversations and prefix-cache hits.

@@ -140,11 +140,16 @@ fn launch_without_a_server_or_a_model_says_what_to_pass() {
         stderr.contains("pass -m with the model to serve"),
         "{stderr}"
     );
-    // Refused before any model loads, until serve has the only API Codex speaks.
-    let out = larch(&home, &["launch", "codex", "-m", "nothing:1b"], None);
+    // Codex runs as the others do: it starts a server for its model, which is not found here.
+    let port = port.to_string();
+    let out = larch(
+        &home,
+        &["launch", "codex", "-m", "nothing:1b", "--port", &port],
+        None,
+    );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success());
-    assert!(stderr.contains("Responses API"), "{stderr}");
+    assert!(stderr.contains("model not found"), "{stderr}");
     fs::remove_dir_all(&home).unwrap();
 }
 
