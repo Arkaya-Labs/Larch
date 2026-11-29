@@ -7,7 +7,6 @@
 #include <unistd.h>
 
 #include <algorithm>
-#include <numeric>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -1612,12 +1611,9 @@ void attend(larch_stream* vs, const attn_view& a, const larch_kv_pool* pool, uin
       (q8 || (!(a.k.off % 16) && !(a.v.off % 16)))) {
     // Each sequence's rows in tiles: at most one partial tile per sequence.
     const bool tensor_api = flash == k.attn_flash[wide] || flash == k.attn_flash_q8[wide];
-    const int64_t rows = wide == 2 && tensor_api ? ATTN_FLASH_ROWS256 : ATTN_FLASH_ROWS;
-    // attn_flash_q8 packs gqa of a kv head's q heads a tile (ops.metal flash_gqa), at rows / gqa positions.
-    const int64_t gqa = flash == k.attn_flash_q8[wide] ? std::gcd(a.q.shape[1] / int64_t(pool->n_kv_heads), rows) : 1;
-    const int64_t tile = rows / gqa;
+    const int64_t tile = wide == 2 && tensor_api ? ATTN_FLASH_ROWS256 : ATTN_FLASH_ROWS;
     groups(stream, flash, bufs, args, (a.q.rows + tile - 1) / tile + a.table.rows, ATTN_FLASH_SG * 32,
-           a.q.shape[1] / gqa);
+           a.q.shape[1]);
     return;
   }
   groups(stream, q8 ? ks(vs).attn_q8 : ks(vs).attn, bufs, args, head_groups(a, pool), 32, a.q.rows);
