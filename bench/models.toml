@@ -148,6 +148,8 @@ revision = "8078d149286eec7193795413b9e0643da6d11fa1"
 # m16: m15's model at UD-Q4_K_M (NVFP4 experts in layers 0-19, Q5_K gate-up in 20-23), 1 GB smaller: the
 # Inkling file a 24 GB Mac serves with a usable context (Metal's budget there is 19.07 GB; m15 leaves it
 # about 2,000 tokens). Its sha256 is Mainline_Support's file's too, checked against the bytes on 28 Nov 2026.
+# Its image projector is the repo root's mmproj-F16.gguf at the same revision (inkling2v, 639,348,160 bytes,
+# sha256 3bff75ff..., mmproj-m16 in crates/larch-model/tests/data/models.sha256), which the app pairs beside it.
 [m16]
 repo = "unsloth/Inkling-2-Mini-GGUF"
 file = "Inkling-2-Mini-UD-Q4_K_M.gguf"

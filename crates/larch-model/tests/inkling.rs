@@ -765,6 +765,8 @@ fn inkling_image_oracle() {
     let dm = i64::from(run.model.config().d_model);
     let vision = InklingVision::load(&mmproj, run.s.device(), &run.s, dm as u32).unwrap();
     let (mut worst_cos, mut worst_abs, mut encode_ms, mut encoded) = (1.0f64, 0.0f64, 0.0, 0usize);
+    // Each image file's lowest row cosine (and that row) and largest difference.
+    let mut per_file: std::collections::BTreeMap<String, (f64, usize, f64)> = Default::default();
     let mut rows: Vec<Vec<Top>> = Vec::new();
     for (pi, p) in d.prompts.iter().enumerate() {
         let mut held = Vec::new();
@@ -793,20 +795,26 @@ fn inkling_image_oracle() {
                 .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
                 .collect();
             assert_eq!(want.len(), got.len());
-            for (g, w) in got
+            let per = per_file.entry(im.file.clone()).or_insert((1.0, 0, 0.0));
+            let rows = got
                 .chunks_exact(dm as usize)
-                .zip(want.chunks_exact(dm as usize))
-            {
+                .zip(want.chunks_exact(dm as usize));
+            for (r, (g, w)) in rows.enumerate() {
                 let n = |x: &[f32]| x.iter().map(|a| f64::from(*a).powi(2)).sum::<f64>().sqrt();
                 let dot: f64 = g
                     .iter()
                     .zip(w)
                     .map(|(a, b)| f64::from(*a) * f64::from(*b))
                     .sum();
-                worst_cos = worst_cos.min(dot / (n(g) * n(w)));
+                let cos = dot / (n(g) * n(w));
+                if cos < per.0 {
+                    (per.0, per.1) = (cos, r);
+                }
                 let abs = g.iter().zip(w).map(|(a, b)| f64::from(a - b).abs());
-                worst_abs = abs.fold(worst_abs, f64::max);
+                per.2 = abs.fold(per.2, f64::max);
             }
+            worst_cos = worst_cos.min(per.0);
+            worst_abs = worst_abs.max(per.2);
             held.push((im, buf));
         }
         run.model.reset_state(&run.s, 0).unwrap();
@@ -877,6 +885,11 @@ fn inkling_image_oracle() {
         t.decisive_top1_rate(),
         t.decisive,
     );
+    let mut files: Vec<_> = per_file.iter().collect();
+    files.sort_by(|a, b| a.1.0.total_cmp(&b.1.0));
+    for (f, (cos, row, abs)) in &files {
+        eprintln!("  {f}: min cos {cos:.6} (row {row}), max abs {abs:.4}");
+    }
     let (embd_ok, all_ok, text_ok) = (
         worst_cos >= min_cos && worst_abs <= max_abs,
         r.passes(bound),

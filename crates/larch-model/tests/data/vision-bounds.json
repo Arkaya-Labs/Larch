@@ -396,5 +396,126 @@
       },
       "note": "llama.cpp's CUDA encoder is far from exact on large Qwen images (wide.png: cos 0.77 on its worst rows, with or without flash attention), so its pairs widen every bound; larch's encoder is the closest of all runs to the f64 values. Image rows' logits differ across llama.cpp's own runs (top-1 0.87-0.98) while text rows agree, as for InternVL."
     }
+  },
+  "m16": {
+    "what": "the image gate: llama-logits --mmproj on m16 (Inkling 2 Mini UD-Q4_K_M) with mmproj-m16 (inkling2v), --image-max-tokens 1600 (larch's cap), sequential positions, the 110 image conversations as chat messages rendered by the GGUF's template (tools/llama-logits/images/prompts-inkling.jsonl, prompts_sha256 0712df6b27138e4d3c7897d67c39b1795c8565ced3b8983ca26a9520b219fb3f); llama.cpp b12723 (abca69200)",
+    "reference": "llama.cpp Metal (Apple M5 Pro), --ngl 99 --batch 32 --ubatch 32: no CUDA machine here, as for m16's text gate (bench/oracle-bounds.json); recalibrate against a cuBLAS dump when one exists",
+    "logits": {
+      "positions": "every row, image rows included",
+      "reference_dump_sha256": "ec847a539ac1a568863313b6b01cf79e63dc1fd7cbef5aa2c809694ab401e3f1",
+      "pairs": [
+        {
+          "backend": "MTL",
+          "dump_sha256": "23e8cdd75a55cd5b7b03861d387d5e1e5c7bb40f19c35bcd381b7123ea7bf3f1",
+          "positions": 18487,
+          "top1": 0.837291069400119,
+          "flip_gap": 3.215685874223709,
+          "mean_kl": 0.14898075553347576,
+          "p99_kl": 2.6971869923252725,
+          "max_kl": 5.687053385502921,
+          "run": "Metal, --batch 512 --ubatch 512"
+        },
+        {
+          "backend": "CPU",
+          "dump_sha256": "4fb936f19bd733febb35d109da82122c774120ef034dc1a500b6df6b4e521088",
+          "positions": 18487,
+          "top1": 0.7643749661924596,
+          "flip_gap": 5.937019497156143,
+          "mean_kl": 0.2430129682486199,
+          "p99_kl": 2.6396846353290786,
+          "max_kl": 9.057562210307742,
+          "run": "CPU (--ngl 0), --batch 32 --ubatch 32"
+        }
+      ],
+      "bound_rule": "1.5 x max over pairs of the p99 (nearest rank) over those positions",
+      "bound": 4.0457804884879085,
+      "margin": 5.937019497156143,
+      "calibration_set": "all 110 prompts by oracle-calibrate's LARCH_ORACLE_ALL_ROWS mode (every row); llama.cpp decodes every image with stb_image in each run, so the JPEGs calibrate as the PNGs do"
+    },
+    "embd": {
+      "min_cos": 0.996709,
+      "max_abs": 0.038295,
+      "rule": "per image row against the reference's: min_cos = 1 - 1.5 x (1 - the worst pair's lowest row cosine); max_abs = 1.5 x the worst pair's largest absolute difference",
+      "images": 120,
+      "pairs": {
+        "metal512": {
+          "min_cos": 1.0,
+          "max_abs": 0.0,
+          "worst": null
+        },
+        "cpu": {
+          "min_cos": 0.997806,
+          "max_abs": 0.0255,
+          "worst": "photo.jpg"
+        }
+      }
+    },
+    "logits_text": {
+      "positions": "text rows and each image's last row (oracle::text_positions)",
+      "reference_dump_sha256": "ec847a539ac1a568863313b6b01cf79e63dc1fd7cbef5aa2c809694ab401e3f1",
+      "pairs": [
+        {
+          "backend": "MTL",
+          "dump_sha256": "23e8cdd75a55cd5b7b03861d387d5e1e5c7bb40f19c35bcd381b7123ea7bf3f1",
+          "positions": 4091,
+          "top1": 0.9892446834514789,
+          "flip_gap": 0.7728824615478516,
+          "mean_kl": 0.003817916994029822,
+          "p99_kl": 0.08974552840219802,
+          "max_kl": 0.5169001354144657,
+          "run": "Metal, --batch 512 --ubatch 512"
+        },
+        {
+          "backend": "CPU",
+          "dump_sha256": "4fb936f19bd733febb35d109da82122c774120ef034dc1a500b6df6b4e521088",
+          "positions": 4091,
+          "top1": 0.9413346370080665,
+          "flip_gap": 0.9790735244750977,
+          "mean_kl": 0.016356749369358332,
+          "p99_kl": 0.22584001179612348,
+          "max_kl": 1.9800546025902324,
+          "run": "CPU (--ngl 0), --batch 32 --ubatch 32"
+        }
+      ],
+      "bound_rule": "1.5 x max over pairs of the p99 (nearest rank) over those positions",
+      "bound": 0.33876001769418523,
+      "margin": 0.9790735244750977
+    },
+    "measured": {
+      "larch_metal_m5pro": {
+        "as_larch_decodes": {
+          "passes": false,
+          "emb_min_cos": 0.865476,
+          "emb_worst_image": "photo.jpg",
+          "emb_max_abs": 0.2428,
+          "kl_mean": 0.2679,
+          "kl_p99": 3.108,
+          "decisive_top1": 1.0,
+          "text_kl_mean": 0.00526,
+          "text_kl_p99": 0.05825,
+          "text_decisive_top1": 0.9993,
+          "encode_ms_per_row": 0.244
+        },
+        "jpegs_as_stb_decodes_them": {
+          "passes": true,
+          "emb_min_cos": 0.997914,
+          "emb_worst_image": "exif6.jpg.oracle.png",
+          "photo_jpg_min_cos": 0.999826,
+          "emb_max_abs": 0.0241,
+          "kl_mean": 0.2612,
+          "kl_p99": 3.108,
+          "decisive_top1": 1.0,
+          "text_kl_mean": 0.005382,
+          "text_kl_p99": 0.06896,
+          "text_decisive_top1": 0.9993,
+          "encode_ms_per_row": 0.243
+        },
+        "mutations": {
+          "normalization": "caught: embeddings min cos 0.351 (the logit checks alone pass it: text decisive top-1 0.9916, mean KL 0.073)",
+          "offset": "caught: text rows decisive top-1 0.9779 (embeddings pass, as they should)"
+        }
+      },
+      "note": "larch decodes photo.jpg (4:2:0, soft grain) with its own JPEG decoder where llama.cpp uses stb_image: on Inkling's encoder, whose llama.cpp runs agree closely (CPU vs Metal row cos 0.9978), that moves photo.jpg's rows past the per-row bound while every logit check passes. Given stb's own pixels (stb_image.h from b12723's vendor/, written as PNG), photo.jpg's rows are at cos 0.99983 and the gate passes. The same finding as m12 and m14, for the decoder's owner; not a bound change."
+    }
   }
 }
