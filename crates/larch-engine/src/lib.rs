@@ -770,15 +770,19 @@ pub struct EngineOptions {
     /// A DFlash drafter GGUF (`scripts/dflash_convert.py`) for this model: loading one turns
     /// guessing on, its block length bounding the guesses (15 for a block of 16), whatever
     /// `guesses` says; suffix drafts then serve only sequences the drafter has no context for.
-    /// The drafter's weights, its caches for four sequences at `max_context` and its
-    /// taps count in the fit. `mtp`, or the model's own path, picks the model's built-in
+    /// The drafter's weights, its caches for the load's guessing chats ([`Self::guess_chats`], at
+    /// most four) at `max_context` and its taps count in the fit. With the guessing chats left to
+    /// the load, it is planned as an automatic drafter (`drafter_auto`) is. `mtp`, or the model's own path, picks the model's built-in
     /// multi-token-prediction block instead (Qwen 3.5's nextn; a model without one refuses the
     /// load). LARCH_DRAFTER initializes it.
     pub drafter: Option<PathBuf>,
-    /// A drafter the engine picks up on its own, as `drafter` names one, kept only where it costs
-    /// no chat: the load plans with it and without it and keeps it at no more host expert layers
-    /// and no fewer state slots (`larch_drafter_auto`), else loads as without one. A `drafter`
-    /// naming another file wins. LARCH_DRAFTER_AUTO initializes it.
+    /// A drafter the engine picks up on its own, as `drafter` names one: the load plans with it
+    /// and without it ([`fit::plan_guessing`], `larch_drafter_auto`) and keeps it at the most
+    /// guessing chats, up to four, that cost no chat (no more host expert layers, no fewer state
+    /// slots, and the KV blocks without it up to every seat's full context); else at one guessing
+    /// chat where that fits at no more host layers; else loads as without one. A hand-set
+    /// [`Self::guess_chats`] plans that count only, and loads without the drafter where it costs a
+    /// chat. A `drafter` naming another file wins. LARCH_DRAFTER_AUTO initializes it.
     pub drafter_auto: Option<PathBuf>,
     /// With a drafter: the most guesses a check tries, 0 for the drafter's block length less one
     /// (a block of 16 guesses 15; a recurrent model's spare state bounds either to 7), or 3 for the
@@ -786,6 +790,16 @@ pub struct EngineOptions {
     /// LARCH_DRAFTER_GUESSES initializes it; default 4, the MTP block's too (0 asks for its 3):
     /// on the M5 a full block kept ~2.4 guesses a round and ran at 0.5x, a block of 4 ran at ~1.1-1.45x.
     pub drafter_guesses: u32,
+    /// The most sequences a step checks guesses for, however many decode: the rest decode one
+    /// row a step on the plain decode kernels, and the measured step cost picks each check's
+    /// guesses, none included. A guessing load holds one spare state and one drafter cache for
+    /// each (within [`larch_model::Transformer::CHECK_SLOTS`] and four). 0 leaves the count to the
+    /// load: with a drafter, the most up to four whose memory costs no chat
+    /// ([`Self::drafter_auto`]), else one. LARCH_GUESS_CHATS initializes it; default 0. On a 24 GB
+    /// M5 (28 Nov, 35B hybrid MoE with a DFlash drafter) the drafter ran 1.40x at one chat, and
+    /// 0.64x at 8 chats with four guessing chats, whose caches and spares left 164 of 1,762 KV
+    /// blocks, so chats waited.
+    pub guess_chats: u32,
     /// Tests only: the host memory a reload's carry may copy, in place of what the host has free.
     #[doc(hidden)]
     pub carry_bytes: Option<usize>,
@@ -847,6 +861,16 @@ impl EngineOptions {
     /// Whether a load with these options may check guesses.
     pub(crate) fn guessing(&self) -> bool {
         self.guesses > 0 || self.drafter.is_some()
+    }
+
+    /// [`Self::guess_chats`], 0 counting as 1: a load's guessing chats where no plan picked them.
+    pub(crate) fn guess_seqs(&self) -> u32 {
+        self.guess_chats.max(1)
+    }
+
+    /// Whether the load picks its guessing chats ([`Self::guess_chats`] 0).
+    pub(crate) fn guess_auto(&self) -> bool {
+        self.guess_chats == 0
     }
 
     /// Whether the drafter is the model's own MTP block (see `drafter`).
@@ -927,6 +951,10 @@ impl EngineOptions {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(4),
+            guess_chats: std::env::var("LARCH_GUESS_CHATS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
         }
     }
 }
@@ -1026,8 +1054,39 @@ pub(crate) struct Ledger {
     pub(crate) rows: u32,
     /// The draft caches the load planned for, which `Loaded::load` then allocates.
     pub(crate) draft_seats: u32,
-    /// An automatic drafter's chats with it and without it, and whether the load kept it.
-    pub(crate) auto: Option<(fit::Chats, fit::Chats, bool)>,
+    /// An automatic drafter's plan, and whether the load kept it.
+    pub(crate) auto: Option<AutoPlan>,
+}
+
+/// An automatic drafter's plan ([`fit::plan_guessing`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AutoPlan {
+    /// The chats of its plan with the drafter (None where none fit).
+    pub(crate) with: Option<fit::Chats>,
+    /// The chats of its plan without it.
+    pub(crate) without: fit::Chats,
+    /// The KV blocks every seat's full context takes ([`fit::costs_no_chat`]).
+    pub(crate) target: u32,
+    /// Whether the engine may turn the drafter off ([`fit::Guessing::Switchable`]).
+    pub(crate) switch: bool,
+    pub(crate) plan: fit::Guessing,
+    /// Whether the load kept the drafter.
+    pub(crate) kept: bool,
+}
+
+impl AutoPlan {
+    /// The plan again for `with`, the chats a load of it got: guessing chats that cost no chat
+    /// still keep it; where they cost chats it stays as [`fit::Guessing::Switchable`] where that
+    /// is allowed at no more host layers; else the load goes without it.
+    pub(crate) fn recheck(&self, with: Option<fit::Chats>) -> fit::Guessing {
+        use fit::Guessing::*;
+        match (self.plan, with) {
+            (Plain, _) | (_, None) => Plain,
+            (Keeps(k), Some(w)) if fit::costs_no_chat(w, self.without, self.target) => Keeps(k),
+            (_, Some(w)) if self.switch && w.host_layers <= self.without.host_layers => Switchable,
+            _ => Plain,
+        }
+    }
 }
 
 /// What a load of `rows` rows and `draft_seats` draft caches plans with: the weight bytes it
@@ -1137,6 +1196,7 @@ fn ggml_name(d: DType) -> &'static str {
         DType::Q5_0 => "Q5_0",
         DType::Q3K => "Q3_K",
         DType::Q2K => "Q2_K",
+        DType::Nq3 => "NQ3",
     }
 }
 
@@ -1308,8 +1368,9 @@ pub struct EngineHandle {
 /// Loads the GGUF at `opts.model` and starts the engine; returns once it is Ready or failed.
 pub fn start(mut opts: EngineOptions) -> Result<EngineHandle, LoadError> {
     // An explicit drafter wins, the same file too (`auto_drafter` reads that as a last choice).
+    // With the guessing chats left to the load, memory decides it as an automatic one's.
     if opts.drafter.is_some() {
-        opts.drafter_auto = None;
+        opts.drafter_auto = opts.drafter.clone().filter(|_| opts.guess_auto());
     }
     // A documents plan loads without a drafter, so the loader plans for none; the engine keeps the
     // person's drafter for the plan it goes back to.
@@ -1421,6 +1482,13 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
     );
     let asked = weights.asked.clone();
     let forced = opts.cpu_expert_layers;
+    // The most guessing chats the plan tries: with the count left to the load, as many as an
+    // automatic drafter has seats for ([`fit::plan_guessing`] picks), else the count.
+    let auto_seats = opts.guess_auto() && plain.is_some();
+    let guess_seqs = match auto_seats {
+        true => guess::DRAFT_SEATS as u32,
+        false => opts.guess_seqs(),
+    };
     // `start` reads the header before it sets an MoE's startup chunk, so only a chunk set by hand
     // is here; a reload's options carry the startup one, and its load keeps that.
     let chunk_set = (opts.knob_overrides.iter()).any(|&(k, _)| k == knob_id::PREFILL_CHUNK_TOKENS);
@@ -1435,14 +1503,18 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
     // What `Loaded::load` takes after this loader, which the plan must leave room for, and the
     // check-step graph slots beside the decode buckets.
     let checks = engine::check_spares(opts, drafter.as_ref().map(larch_model::DraftShape::block));
-    let spares_of = |n| match n {
+    let spares_of = |n, chats| match engine::state_spares(n, chats) {
         0 => Ok(0),
         n => Transformer::check_bytes(&header, &c, n),
     };
-    let spares = spares_of(checks)?;
+    // Their bytes at each count of draft seats a plan may take: a spare for each guessing chat
+    // where the load picks them, else for the hand-set count.
+    let spares = (0..=guess::DRAFT_SEATS as u32)
+        .map(|k| spares_of(checks, if auto_seats { k } else { opts.guess_seqs() }))
+        .collect::<Result<Vec<_>, _>>()?;
     // The plan without the automatic drafter: its check spares and their bytes.
     let plain_checks = match &plain {
-        Some((_, _, n)) => Some((*n, spares_of(*n)?)),
+        Some((_, _, n)) => Some((*n, spares_of(*n, opts.guess_seqs())?)),
         None => None,
     };
     // Bounded by the file: a crafted header's unused tensors may claim any size, and the plan's
@@ -1479,9 +1551,10 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
         // What a load of `rows` rows and `draft_seats` draft caches plans with; without
         // `drafting`, an automatic drafter's plan without it.
         let terms = |rows: u32, draft_seats: usize, drafting: bool| {
+            let seats = draft_seats.min(guess::DRAFT_SEATS);
             let (drafter, mtp_weights, (checks, spares)) = match plain_checks {
                 Some(plain) if !drafting => (None, None, plain),
-                _ => (drafter.as_ref(), mtp_weights, (checks, spares)),
+                _ => (drafter.as_ref(), mtp_weights, (checks, spares[seats])),
             };
             let guess = (drafter, mtp_weights, checks, spares);
             row_terms(
@@ -1498,7 +1571,7 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
         };
         // `cap` is the startup max_batch_seqs, capped at 8 (above DRAFT_SEATS): the engine's seats.
         // A cell, so a drafter's smaller attempts below re-plan through the same closures.
-        let t = std::cell::Cell::new(terms(rows, guess::draft_seats(cap), true)?);
+        let t = std::cell::Cell::new(terms(rows, guess::draft_seats(cap, guess_seqs), true)?);
         let graph_seats = graph_seats.load(Ordering::Relaxed);
         // The fewest state slots the plan keeps: more host layers before fewer of them. Only a
         // hybrid's seats cost state; another model's KV floor stays at one seat's.
@@ -1665,18 +1738,33 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
         let planned = forced.is_none()
             && !experts.is_empty()
             && before.backend != larch_kernels::Backend::Cpu;
-        // A drafter's smaller attempts at the startup terms (below).
-        let first = t.get();
         let drafting = drafter.is_some() || mtp;
         let small = (!chunk_set).then_some(seqs_cap + engine::PREFILL_CHUNK_SCRATCH as u32);
-        let tries =
-            || fit::draft_fits(drafting, first.rows, small, first.draft_seats).filter(|_| planned);
-        // An automatic drafter: the whole-layer plans with it (its first attempt at no host layer,
-        // as the load below takes it) and without it, before any load. One that would cost a chat
-        // refuses, and the plain loader loads (`model_loader`).
+        // A drafter's smaller attempts at `rows` and up to `seats` draft seats, in the order the
+        // loops below take them, each the first at no host layer: those that keep the most state
+        // slots there first ([`fit::most_slots_first`]).
+        let ranked = |swing: u64, seats: u32| {
+            let was = t.get();
+            let tries = fit::draft_fits(drafting, rows, small, seats).filter(|_| planned);
+            let ranked = fit::most_slots_first(tries, |rows, seats| {
+                t.set(terms(rows, seats as usize, true)?);
+                Ok(match (c.arch.hybrid(), layers_for(floor, swing)) {
+                    (true, 0) => slots_for(0, swing),
+                    _ => 0,
+                })
+            });
+            t.set(was);
+            ranked
+        };
+        // An automatic drafter: the whole-layer plans with it at each count of guessing chats
+        // (its first attempt at no host layer, as the load below takes it) and without it,
+        // before any load ([`fit::plan_guessing`]). One that loads without it refuses, and the
+        // plain loader loads (`model_loader`).
         if plain_checks.is_some() {
+            let top = t.get();
             let swing = load_check_need(before.backend, hybrid_moe, false, 0);
-            // What `x`'s plan leaves the chats; its KV blocks as the fit after the load counts.
+            // What `x`'s plan leaves the chats, None where it does not fit; its KV blocks as the
+            // fit after the load counts them, with what the load's stream takes besides the plan.
             let chats = |x: RowTerms| {
                 t.set(x);
                 let n = layers_for(floor, swing);
@@ -1686,7 +1774,8 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                     0
                 };
                 let on_device = x.bytes.saturating_sub(experts[..n as usize].iter().sum());
-                let free = before.vram_free.saturating_sub(on_device + reserve(slots));
+                let taken = on_device + reserve(slots) + load_growth(before.backend);
+                let free = before.vram_free.saturating_sub(taken);
                 let (ctx, mapped) = (max_context.min(c.ctx_train), n == 0);
                 let plan = fit::fit(
                     &before,
@@ -1703,28 +1792,69 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                     0,
                     kv,
                 );
-                fit::Chats {
+                plan.ok().map(|p| fit::Chats {
                     host_layers: n,
                     state_slots: slots,
-                    kv_blocks: plan.map_or(0, |p| p.kv_blocks),
-                }
+                    kv_blocks: p.kv_blocks,
+                })
             };
-            let mut with = first;
-            for (rows, draft_seats) in tries() {
-                t.set(terms(rows, draft_seats as usize, true)?);
-                if layers_for(floor, swing) == 0 {
-                    with = t.get();
-                    break;
+            // The plan at `k` draft seats: its first attempt at no host layer, else its own
+            // terms. A hand-set count's also takes fewer seats, as its load below does.
+            let at = |k: u32| {
+                let own = terms(rows, k as usize, true)?;
+                t.set(own);
+                for (rows, seats) in ranked(swing, k)? {
+                    if auto_seats && seats != k {
+                        continue;
+                    }
+                    t.set(terms(rows, seats as usize, true)?);
+                    if layers_for(floor, swing) == 0 {
+                        return Ok(t.get());
+                    }
                 }
-            }
-            let without = terms(first.rows, first.draft_seats as usize, false)?;
-            let (with, without) = (chats(with), chats(without));
-            t.set(first);
-            ledger.lock().expect("load ledger").auto = Some((with, without, false));
-            if !fit::drafter_keeps(with, without) {
-                return Err(LoadError::DoesNotFit { need: 0, have: 0 });
+                Ok(own)
+            };
+            let without = chats(terms(top.rows, top.draft_seats as usize, false)?);
+            let ctx = max_context.min(c.ctx_train);
+            let target = cap
+                .max(1)
+                .saturating_mul(ctx.div_ceil(sched::BLOCK_TOKENS as u32));
+            // One switch at a time: the seat switch already serves a CUDA hybrid with host
+            // experts, and a hand-set count never switches.
+            let cuda = before.backend == larch_kernels::Backend::Cuda;
+            let seat_switch = cuda && c.arch.hybrid() && without.is_some_and(|w| w.host_layers > 0);
+            let switch = auto_seats && !seat_switch;
+            let (plan, with) = match without {
+                Some(without) => {
+                    let counts: Vec<u32> = match auto_seats {
+                        true => (1..=top.draft_seats).rev().collect(),
+                        false => vec![top.draft_seats],
+                    };
+                    let plan = |k| Ok::<_, LoadError>(chats(at(k)?));
+                    fit::plan_guessing(counts, switch, without, target, plan)?
+                }
+                None => (fit::Guessing::Plain, None),
+            };
+            t.set(top);
+            ledger.lock().expect("load ledger").auto = Some(AutoPlan {
+                with,
+                without: without.unwrap_or_default(),
+                target,
+                switch,
+                plan,
+                kept: false,
+            });
+            let seats = match plan {
+                fit::Guessing::Keeps(k) => k,
+                fit::Guessing::Switchable => 1,
+                fit::Guessing::Plain => return Err(LoadError::DoesNotFit { need: 0, have: 0 }),
+            };
+            if seats != top.draft_seats {
+                t.set(terms(rows, seats as usize, true)?);
             }
         }
+        // The startup terms, at the draft seats the plan took.
+        let first = t.get();
         // A crafted expert_count has no histogram: the whole-layer load below refuses that file.
         let hist_path = Histogram::path(&path);
         // What the load records from, usable or not; only counts make it a per-expert plan.
@@ -1894,10 +2024,10 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
             Ok(m)
         };
         // A host layer costs a drafter its speed-up, so its smaller attempts come first, each at no
-        // host layer and through the check after its load. The startup terms' refusal stands for
-        // their first load in the fallback, which plans with them again.
+        // host layer and through the check after its load, the most state slots first. The startup
+        // terms' refusal stands for their first load in the fallback, which plans with them again.
         let mut refused = None;
-        for (rows, draft_seats) in tries() {
+        for (rows, draft_seats) in ranked(swing, first.draft_seats)? {
             t.set(terms(rows, draft_seats as usize, true)?);
             if layers_for(floor, swing) > 0 {
                 continue;
@@ -1929,33 +2059,43 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
     let auto: Loader = Box::new(move |dev: &Device, s: &Stream, rows| {
         let loaded = load(dev, s, rows);
         let mut l = ledger.lock().expect("load ledger");
-        let Some((mut with, without, _)) = l.auto else {
+        let Some(mut a) = l.auto else {
             return loaded;
         };
         // Past the plan, what the load got decides; one short of memory may fit without the
-        // drafter. The KV blocks stay the plan's: the fit after the load counts them.
+        // drafter. The KV blocks stay the plan's here: `Loaded::load` checks them again after
+        // its fit (`larch_guess_plan`).
         let oom = LoadError::Backend(larch_kernels::KError::Oom.code());
-        match &loaded {
-            Ok(m) => {
+        match (&loaded, &mut a.with) {
+            (Ok(m), Some(with)) => {
                 with.host_layers = host.load(Ordering::Relaxed);
                 with.state_slots = m.state_slots();
             }
-            Err(LoadError::DoesNotFit { .. }) => {}
-            Err(e) if *e == oom => {}
-            Err(_) => return loaded,
+            (Ok(_), None) => {}
+            (Err(LoadError::DoesNotFit { .. }), _) => {}
+            (Err(e), _) if *e == oom => {}
+            (Err(_), _) => return loaded,
         }
-        let kept = loaded.is_ok() && fit::drafter_keeps(with, without);
-        l.auto = Some((with, without, kept));
+        a.plan = match &loaded {
+            Ok(_) => a.recheck(a.with),
+            Err(_) => fit::Guessing::Plain,
+        };
+        a.kept = a.plan != fit::Guessing::Plain;
+        l.auto = Some(a);
+        let (kept, with, without) = (a.kept, a.with.unwrap_or_default(), a.without);
         drop(l);
         eprintln!(
-            "larch_drafter_auto,kept={},host_layers={}/{},state_slots={}/{},kv_blocks={}/{}",
+            "larch_drafter_auto,kept={},plan={:?},switch={},host_layers={}/{},state_slots={}/{},kv_blocks={}/{},target={}",
             u8::from(kept),
+            a.plan,
+            u8::from(a.switch),
             with.host_layers,
             without.host_layers,
             with.state_slots,
             without.state_slots,
             with.kv_blocks,
-            without.kv_blocks
+            without.kv_blocks,
+            a.target
         );
         match kept {
             true => loaded,
@@ -2121,6 +2261,20 @@ fn row_terms(
             max_context,
             draft_seats,
         );
+    // What guessing adds to the reserve, by part (the ledger shows only its sum).
+    if (spares > 0 || drafter.is_some() || mtp_weights.is_some())
+        && std::env::var("LARCH_FIT_DIAGNOSTICS").is_ok_and(|v| v == "1")
+    {
+        let ctx = max_context.min(c.ctx_train);
+        let (load, caches, positions) = drafter.map_or((0, 0, 0), |d| {
+            let caches = fit::drafter_bytes(d, c.d_model, rows as usize, ctx, draft_seats);
+            (d.load_bytes(), caches, d.cache_positions(ctx))
+        });
+        eprintln!(
+            "larch_guess_bytes,rows={rows},draft_seats={draft_seats},check_spares={checks},spare_bytes={spares},drafter_load={load},drafter_caches={caches},cache_positions={positions},mtp_weights={}",
+            mtp_weights.unwrap_or(0)
+        );
+    }
     // A hybrid's own scratch, and the recurrent state each slot adds to it.
     let hybrid_base = Transformer::hybrid_bytes(header, c, rows, 0)?;
     let slot_bytes = Transformer::hybrid_bytes(header, c, rows, 1)? - hybrid_base;
@@ -2190,7 +2344,7 @@ impl DocTerms {
             ..opts.clone()
         };
         let checks = engine::check_spares(&plain, None);
-        let spares = match checks {
+        let spares = match engine::state_spares(checks, plain.guess_seqs()) {
             0 => 0,
             n => Transformer::check_bytes(&header, &c, n)?,
         };
@@ -2233,7 +2387,8 @@ fn document_plan(
     let (moe, maps) = (*moe, *maps);
     let guess = (None, None, *checks, *spares);
     let terms = |ctx, slots| {
-        let draft_seats = guess::draft_seats(slots);
+        // No drafter: the seats price nothing.
+        let draft_seats = guess::draft_seats(slots, 1);
         row_terms(
             header,
             c,
@@ -2452,6 +2607,21 @@ fn replan_margin(backend: larch_kernels::Backend, largest: u64) -> u64 {
 // or find what moves the reading (in-flight load work or WDDM residency; try a stream sync before
 // it) and drop the allowance.
 const FREE_SWING: u64 = 68 << 20;
+
+/// What a first load's stream takes on `backend` beside the plan's terms, which the fit after the
+/// load finds gone from free memory: on Metal the stream's staging copy (64 MiB) and the rest it
+/// grows to while the weights go up. The 35B hybrid MoE target on the 24 GB M5 (29 Nov) lost
+/// 78,148,800 B at a 2,560-token context and 78,126,272 B at 512 with the drafter, 202 KV blocks
+/// at either, so a plan without it held every chat's context where the load did not.
+// ponytail: the measured figure rounded up to 75 MiB, an allowance and not a bound, on Metal only,
+// where it was measured. If `larch_guess_plan` shows `checked` other than `plan`, measure that
+// load's figure (free before less weights, ledger terms and free after) and raise or add it.
+fn load_growth(backend: larch_kernels::Backend) -> u64 {
+    match backend {
+        larch_kernels::Backend::Metal => 75 << 20,
+        _ => 0,
+    }
+}
 
 /// `load(first)`, and while it refuses with `DoesNotFit` and the count is `planned`, `load` with the
 /// fewest more host-expert layers whose experts (`experts[i]` bytes) cover the refusal's shortfall,

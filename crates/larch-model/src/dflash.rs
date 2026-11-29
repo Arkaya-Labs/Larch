@@ -76,6 +76,13 @@ pub struct DraftCache {
     ring: bool,
     /// The furthest [`DraftCache::truncate`] cuts back and keeps its window (a ring's).
     max_cut: u32,
+    /// A ring's f32 `[ctx_slots, d]` ring of each position's context row (fc's output), position p
+    /// in row p % ctx_slots: a cut back past `max_cut`, a chat's next turn past the last turn's
+    /// answer, rebuilds the window's K and V from them instead of forgetting every position.
+    ctx: Option<Buffer>,
+    ctx_slots: u32,
+    /// The positions whose K and V the next observe rebuilds from `ctx`.
+    rebuild: Option<Range<u32>>,
 }
 
 impl DraftCache {
@@ -92,12 +99,37 @@ impl DraftCache {
     /// Forgets every position from `len` on (rejected rows, or a sequence cut back); a ring cut
     /// back past what it still holds forgets every position.
     pub fn truncate(&mut self, len: u32) {
-        self.len = match self.len.saturating_sub(len) > self.max_cut {
-            true => 0,
-            false => self.len.min(len),
+        let cut = self.len.saturating_sub(len);
+        // The rows the window before `len` needs, still in the context ring.
+        let kept = self.max_cut + self.ctx_slots.saturating_sub(self.pages * PAGE);
+        self.len = match (cut > self.max_cut, cut > kept) {
+            (false, _) => self.len.min(len),
+            (true, false) => {
+                // The window before `len` needs its last `need` positions; of them, only those
+                // whose slots the cut positions took (before old len - slots) lost their K and V.
+                let slots = self.pages * PAGE;
+                let need = slots - self.max_cut;
+                let lost = len.saturating_sub(need)..self.len.saturating_sub(slots).min(len);
+                let lost = match self.rebuild.take() {
+                    Some(r) => r.start.min(lost.start)..r.end.max(lost.end).min(len),
+                    None => lost,
+                };
+                self.rebuild = (!lost.is_empty()).then_some(lost);
+                len
+            }
+            (true, true) => {
+                self.rebuild = None;
+                0
+            }
         };
     }
 }
+
+/// Positions a ring's context rows keep past its K and V ring: how far back a chat's next turn may
+/// cut it (the last turn's answer) and keep guessing with its context. 8 KiB a position at d 2048.
+// ponytail: a longer answer drops the context as before; raise it if long answers' next turns
+// show in a bench.
+const CTX_EXTRA: u32 = 1024;
 
 /// Activations for [`ROWS`] rows; `aux` holds a call's i32 inputs (gather ids or tokens, positions,
 /// each row's attended length in a full and in a sliding layer: [`DflashDrafter::aux`]).
@@ -129,6 +161,8 @@ struct Scratch {
     /// selector's projection.
     dynw: Buffer,
     sel: Buffer,
+    /// i32 `0..ROWS`: a chunk's rows into the context ring.
+    iota: Buffer,
 }
 
 /// A drafter GGUF's layout and weights' places, checked against its header: what a load's plan
@@ -201,6 +235,19 @@ impl DraftShape {
     /// [`DraftCache`] bytes per position: K and V of every layer, f16.
     pub fn cache_bytes_per_position(&self) -> u64 {
         4 * self.layers.len() as u64 * (self.kv_heads * self.head_dim) as u64
+    }
+
+    /// A ring [`DraftCache`]'s context rows beside its K and V ([`CTX_EXTRA`]): f32 rows of the
+    /// window, its blocks and the cut a next turn may make; 0 without a ring.
+    pub fn context_bytes(&self) -> u64 {
+        match self.ring() {
+            true => 4 * self.d as u64 * u64::from(self.ctx_slots()),
+            false => 0,
+        }
+    }
+
+    fn ctx_slots(&self) -> u32 {
+        window_pages(self.window) * PAGE + 2 * PAGE + CTX_EXTRA
     }
 
     /// Positions a [`DraftCache`] for `max_positions` holds: a ring of the window when every
@@ -464,7 +511,7 @@ fn window_pages(window: u32) -> u32 {
 
 impl Scratch {
     /// Each buffer's bytes, in field order.
-    fn sizes(sh: &DraftShape) -> [u64; 20] {
+    fn sizes(sh: &DraftShape) -> [u64; 21] {
         let (d, ffn, taps) = (sh.d, sh.ffn, sh.target_layers.len() as i64);
         let (qd, kvd) = (sh.heads * sh.head_dim, sh.kv_heads * sh.head_dim);
         let buf = |t: DType, cols: i64| t.bytes((ROWS * cols) as u64);
@@ -490,6 +537,7 @@ impl Scratch {
             buf(DType::I32, i64::from(window_pages(sh.window))),
             sh.v2.as_ref().map_or(0, |v| buf(f32, 4 * d / v.group)),
             sh.v2.as_ref().map_or(0, |v| buf(f32, v.rank)),
+            DType::I32.bytes(ROWS as u64),
         ]
     }
 }
@@ -543,6 +591,7 @@ impl DflashDrafter {
             window_table,
             dynw,
             sel,
+            iota,
         ] = Scratch::sizes(&sh).map(alloc);
         let sc = Scratch {
             x: x?,
@@ -565,9 +614,12 @@ impl DflashDrafter {
             window_table: window_table?,
             dynw: dynw?,
             sel: sel?,
+            iota: iota?,
         };
         let n = sh.target_layers.len() * sh.d as usize;
         s.upload(&sc.ones, 0, &vec![1f32; n]).map_err(backend)?;
+        let iota: Vec<i32> = (0..ROWS as i32).collect();
+        s.upload(&sc.iota, 0, &iota).map_err(backend)?;
         let v2 = match &sh.v2 {
             None => None,
             Some(v) => {
@@ -632,6 +684,11 @@ impl DflashDrafter {
             .ok_or(KError::InvalidArg)?;
         let (pages, ring) = (self.sh.cache_pages(max_positions), self.sh.ring());
         let bytes = self.sh.cache_bytes_per_position() / 2 * u64::from(pages * PAGE);
+        let ctx_slots = if ring { self.sh.ctx_slots() } else { 0 };
+        let ctx = match ring {
+            true => Some(Buffer::alloc(dev, self.sh.context_bytes())?),
+            false => None,
+        };
         let table = Buffer::alloc(dev, 4 * ROWS as u64 * u64::from(pages))?;
         let ids: Vec<i32> = (0..ROWS).flat_map(|_| 0..pages as i32).collect();
         s.upload(&table, 0, &ids)?;
@@ -647,6 +704,9 @@ impl DflashDrafter {
                 true => (pages * PAGE).saturating_sub(self.sh.window + 2 * self.sh.block + PAGE),
                 false => u32::MAX,
             },
+            ctx,
+            ctx_slots,
+            rebuild: None,
         })
     }
 
@@ -763,7 +823,7 @@ impl DflashDrafter {
         rows: Range<u32>,
     ) -> Result<(), KError> {
         let k = self.sh.target_layers.len() as i64;
-        let (d, hd, eps) = (self.sh.d, self.sh.head_dim, self.sh.eps);
+        let (d, eps) = (self.sh.d, self.sh.eps);
         let n = taps.shape()[0] / k;
         let (first, take) = (i64::from(rows.start), rows.len() as u32);
         let fits = taps.dtype() == DType::F32
@@ -774,6 +834,7 @@ impl DflashDrafter {
         if !fits {
             return Err(KError::InvalidArg);
         }
+        self.rebuild(s, c)?;
         let (sc, pool, rope) = (&self.sc, self.pool(c), self.rope());
         // ponytail: 16-row mmvq slices re-read fc, k and v (~130 MB on an 8B drafter) per slice of a
         // prefill chunk; dequant + gemm when a long prompt's prefill profile shows it.
@@ -794,26 +855,97 @@ impl DflashDrafter {
             ops::rmsnorm(s, &cat.reshape(&[m, k * d])?, &ones, eps, &cat16)?;
             let ctx = Tensor::new(&sc.ctx, 0, DType::F32, &[m, d])?;
             ops::mmvq(s, &self.t(self.sh.fc)?, &cat16, None, &ctx)?;
-            let hc = Tensor::new(&sc.h, 0, DType::F16, &[m, d])?;
-            ops::rmsnorm(s, &ctx, &self.t(self.sh.hidden_norm)?, eps, &hc)?;
-            let kk = Tensor::new(&sc.k, 0, DType::F16, &[m, self.sh.kv_heads, hd])?;
-            let vv = Tensor::new(&sc.v, 0, DType::F16, &[m, self.sh.kv_heads, hd])?;
-            for (i, l) in self.sh.layers.iter().enumerate() {
-                ops::mmvq(s, &self.t(l.wk)?, &hc, None, &flat(&kk)?)?;
-                ops::mmvq(s, &self.t(l.wv)?, &hc, None, &flat(&vv)?)?;
-                ops::qk_norm(s, &kk, &self.t(l.k_norm)?, eps)?;
-                ops::rope(s, &kk, &pos, &rope)?;
-                ops::kv_write(s, &kk, &vv, &slots, &pool, i as u32)?;
-            }
+            self.keep_ctx(s, c, c.len + a as u32, &ctx)?;
+            self.context_kv(s, &pool, &rope, &ctx, &pos, &slots)?;
         }
         c.len += take;
         Ok(())
     }
 
+    /// Every draft layer's K and V of the context rows `ctx` (f32 `[m, d]`, fc's output) at
+    /// positions `pos`, into the cache's `slots`.
+    fn context_kv(
+        &self,
+        s: &Stream,
+        pool: &KvPool,
+        rope: &ops::RopeParams,
+        ctx: &Tensor,
+        pos: &Tensor,
+        slots: &Tensor,
+    ) -> Result<(), KError> {
+        let (sc, d, hd, eps) = (&self.sc, self.sh.d, self.sh.head_dim, self.sh.eps);
+        let m = ctx.shape()[0];
+        let hc = Tensor::new(&sc.h, 0, DType::F16, &[m, d])?;
+        ops::rmsnorm(s, ctx, &self.t(self.sh.hidden_norm)?, eps, &hc)?;
+        let kk = Tensor::new(&sc.k, 0, DType::F16, &[m, self.sh.kv_heads, hd])?;
+        let vv = Tensor::new(&sc.v, 0, DType::F16, &[m, self.sh.kv_heads, hd])?;
+        for (i, l) in self.sh.layers.iter().enumerate() {
+            ops::mmvq(s, &self.t(l.wk)?, &hc, None, &flat(&kk)?)?;
+            ops::mmvq(s, &self.t(l.wv)?, &hc, None, &flat(&vv)?)?;
+            ops::qk_norm(s, &kk, &self.t(l.k_norm)?, eps)?;
+            ops::rope(s, &kk, pos, rope)?;
+            ops::kv_write(s, &kk, &vv, slots, pool, i as u32)?;
+        }
+        Ok(())
+    }
+
+    /// A ring cache's context rows `ctx` (f32 `[m, d]`) of positions from `at`, into its context
+    /// ring, in at most two runs where it wraps.
+    fn keep_ctx(&self, s: &Stream, c: &DraftCache, at: u32, ctx: &Tensor) -> Result<(), KError> {
+        let Some(ring) = &c.ctx else {
+            return Ok(());
+        };
+        let (d, m) = (self.sh.d, ctx.shape()[0] as u32);
+        let mut done = 0;
+        while done < m {
+            let slot = (at + done) % c.ctx_slots;
+            let run = (m - done).min(c.ctx_slots - slot);
+            let from = ctx.rows(i64::from(done), i64::from(run))?;
+            let ids = Tensor::new(&self.sc.iota, 0, DType::I32, &[i64::from(run)])?;
+            let out = Tensor::new(
+                ring,
+                4 * d as u64 * u64::from(slot),
+                DType::F32,
+                &[i64::from(run), d],
+            )?;
+            ops::embed(s, &from, &ids, &out)?;
+            done += run;
+        }
+        Ok(())
+    }
+
+    /// The K and V of the positions a cut back past the ring's own reach left to rebuild
+    /// ([`DraftCache::truncate`]), from its context rows.
+    fn rebuild(&self, s: &Stream, c: &mut DraftCache) -> Result<(), KError> {
+        let Some(lost) = c.rebuild.take() else {
+            return Ok(());
+        };
+        let Some(ring) = &c.ctx else {
+            return Ok(());
+        };
+        let d = self.sh.d;
+        let (pool, rope) = (self.pool(c), self.rope());
+        let table = Tensor::new(ring, 0, DType::F32, &[i64::from(c.ctx_slots), d])?;
+        for p in lost.clone().step_by(ROWS as usize) {
+            let m = i64::from((lost.end - p).min(ROWS as u32));
+            let ids: Vec<i32> = (0..m as u32)
+                .map(|r| ((p + r) % c.ctx_slots) as i32)
+                .collect();
+            let [pos, _, _, slots] = self.aux(s, c, &ids, p, m)?;
+            let gather = Tensor::new(&self.sc.aux, 0, DType::I32, &[m])?;
+            let ctx = Tensor::new(&self.sc.ctx, 0, DType::F32, &[m, d])?;
+            ops::embed(s, &table, &gather, &ctx)?;
+            self.context_kv(s, &pool, &rope, &ctx, &pos, &slots)?;
+        }
+        Ok(())
+    }
+
     /// Up to `n` greedy guesses for the tokens after `anchor`, the token at position `c.len()`, and
     /// the draft's softmax chance of each: one block of `n + 1` rows (`n < block`), embedded and
-    /// projected with the target's `embed` and `head` ([`crate::Model::embed_and_head`]). Leaves
-    /// `c`'s positions as they were.
+    /// projected with the target's `embed` and `head` ([`crate::Model::embed_and_head`]). `before`,
+    /// the sequence's tokens before `anchor` (only its last 63 are read), picks the head's rows
+    /// ([`draft_vocab`]). Leaves `c`'s positions as they were.
+    #[allow(clippy::too_many_arguments)]
     pub fn propose(
         &self,
         s: &Stream,
@@ -821,6 +953,7 @@ impl DflashDrafter {
         embed: &Tensor,
         head: &Tensor,
         anchor: u32,
+        before: &[u32],
         n: u32,
     ) -> Result<(Vec<u32>, Vec<f32>), KError> {
         let (d, hd, eps) = (self.sh.d, self.sh.head_dim, self.sh.eps);
@@ -936,13 +1069,18 @@ impl DflashDrafter {
                 }
             }
         }
-        // The mask rows only: the anchor's row predicts nothing new.
-        let n = i64::from(n);
+        // The mask rows only: the anchor's row predicts nothing new. Logging trees
+        // (LARCH_DRAFT_TREE_LOG) scores every position of the block, and returns the first `n`.
+        let want = n as usize;
+        let n = match tree_log() {
+            Some(_) if v2.is_some() => i64::from(self.sh.block) - 1,
+            _ => i64::from(n),
+        };
         let hn = h.rows(0, n)?;
         ops::rmsnorm(s, &x.rows(1, n)?, &w(self.sh.out_norm)?, eps, &hn)?;
         // The head's first `nv` rows only: BPE ids run roughly by merge order, so the low ids hold the common
         // tokens (FR-Spec's frequency-ranked draft vocabulary, as a prefix). A guess past it misses its check.
-        let nv = draft_vocab(self.sh.vocab);
+        let nv = draft_vocab(self.sh.vocab, anchor, before);
         let logits = Tensor::new(&sc.logits, 0, DType::F32, &[n, nv])?;
         mm(&head.rows(0, nv)?, &hn, &logits)?;
         let p = SampleParams {
@@ -975,18 +1113,29 @@ impl DflashDrafter {
             Some((v, host)) => {
                 let mut sel = vec![0f32; (n * v.rank) as usize];
                 s.download(&sc.sel, 0, &mut sel)?;
-                select(v, host, anchor, ids, &vals, &sel)
+                let chain = select((v.rank as usize, v.top_k), host, anchor, ids, &vals, &sel);
+                if let Some(log) = tree_log() {
+                    let shape = (v.rank as usize, v.top_k);
+                    let rows = tree(shape, host, anchor, ids, &vals, &sel, TREE_ROWS);
+                    log_tree(log, c.len, anchor, before, &chain, &rows);
+                }
+                chain
             }
         };
+        let (picked, lse) = (
+            &picked[..picked.len().min(want)],
+            &lse[..lse.len().min(want)],
+        );
         // The selector may take a candidate below the top one: its chance is its own logit's.
         Ok(picked
-            .into_iter()
+            .iter()
             .zip(lse)
-            .map(|((id, val), l)| (id, (val - l).exp()))
+            .map(|(&(id, val), l)| (id, (val - l).exp()))
             .unzip())
     }
 
-    /// The f32 logits of the last [`DflashDrafter::propose`]'s guesses, `[n, vocab]` (tests).
+    /// The f32 logits of the last [`DflashDrafter::propose`]'s guesses, `[n, vocab]`, where it ran
+    /// on the whole vocabulary (tests).
     pub fn last_logits(&self, s: &Stream, n: u32) -> Result<Vec<f32>, KError> {
         let mut v = vec![0f32; (i64::from(n) * self.sh.vocab) as usize];
         s.download(&self.sc.logits, 0, &mut v)?;
@@ -994,12 +1143,33 @@ impl DflashDrafter {
     }
 }
 
-/// LARCH_DRAFT_VOCAB=N: the draft head scores ids below N only (default: the whole vocabulary).
-// ponytail: an id prefix, not a corpus-ranked set; rank by counts if the prefix costs non-English text its guesses.
-fn draft_vocab(vocab: i64) -> i64 {
+/// Qwen 3.5 and 3.6's 248,320-token vocabulary, the ids below [`QWEN35_DRAFT_VOCAB`] a draft head
+/// scores while the text stays inside them, and the specials from [`QWEN35_SPECIALS`] on: Splash's
+/// measured subset for these targets (its `kQwenDraftVocabulary`), 40% fewer head rows a round.
+const QWEN35_VOCAB: i64 = 248_320;
+const QWEN35_DRAFT_VOCAB: i64 = 148_288;
+const QWEN35_SPECIALS: i64 = 248_000;
+
+/// How many of the head's first rows a round scores (the rest of the vocabulary is never guessed,
+/// and a guess its check would keep past them misses): LARCH_DRAFT_VOCAB=N gives the first N always.
+/// Otherwise, for a Qwen 3.5 or 3.6 vocabulary, the first [`QWEN35_DRAFT_VOCAB`] while `anchor` and
+/// the last 63 tokens `before` it each lie below it or among the specials, as Splash keeps its subset
+/// (Splash: French text, a tenth of whose tokens lie past it, kept 0.2% fewer tokens a round through
+/// this window than over the whole vocabulary), else the whole vocabulary.
+// ponytail: one prefix view, so unlike Splash's subset head the specials are not scored and a turn's
+// end or `</think>` is never guessed; score their 320 rows too if a bench shows it costs kept tokens.
+fn draft_vocab(vocab: i64, anchor: u32, before: &[u32]) -> i64 {
     static N: std::sync::OnceLock<Option<i64>> = std::sync::OnceLock::new();
     let n = N.get_or_init(|| std::env::var("LARCH_DRAFT_VOCAB").ok()?.parse().ok());
-    n.map_or(vocab, |n| n.clamp(64, vocab))
+    if let Some(n) = *n {
+        return n.clamp(64, vocab);
+    }
+    let inside = |&t: &u32| !(QWEN35_DRAFT_VOCAB..QWEN35_SPECIALS).contains(&i64::from(t));
+    let window = &before[before.len().saturating_sub(63)..];
+    match vocab == QWEN35_VOCAB && inside(&anchor) && window.iter().all(inside) {
+        true => QWEN35_DRAFT_VOCAB,
+        false => vocab,
+    }
 }
 
 fn draft_tile() -> bool {
@@ -1024,14 +1194,13 @@ fn q8_row(book: &[u8], rank: usize, id: usize) -> impl Iterator<Item = f32> + '_
 /// top-64 rows, of which the first `top_k` are the candidates; ties go to the better-ranked one.
 /// Each guess comes with its logit.
 fn select(
-    v: &V2Shape,
+    (rank, top_k): (usize, usize),
     host: &V2Host,
     anchor: u32,
     ids: &[i32],
     vals: &[f32],
     sel: &[f32],
 ) -> Vec<(u32, f32)> {
-    let rank = v.rank as usize;
     let mut prev = anchor as usize;
     let mut out = Vec::new();
     for (p, s) in sel.chunks(rank).enumerate() {
@@ -1040,7 +1209,7 @@ fn select(
             .map(|(a, b)| a * b)
             .collect();
         let mut best = (f32::NEG_INFINITY, None);
-        for (&id, &val) in ids[p * 64..][..v.top_k].iter().zip(&vals[p * 64..]) {
+        for (&id, &val) in ids[p * 64..][..top_k].iter().zip(&vals[p * 64..]) {
             if id < 0 {
                 break;
             }
@@ -1057,4 +1226,257 @@ fn select(
         prev = id;
     }
     out
+}
+
+/// A tree step: (score, parent row, position, candidate).
+type Entry = (f32, u16, usize, usize);
+
+/// The rows a verify block holds, a tree's most (Splash's SPLASH_TARGET_VERIFY_ROWS).
+const TREE_ROWS: usize = 16;
+/// The children a tree row draws at most (SPLASH_TREE_CHILDREN).
+const TREE_CHILDREN: usize = 4;
+/// Splash's prior acceptance model (VerifyBudget::kPrior): a guess of draft chance q at proposal
+/// position p is kept with chance sigmoid(slope logit(q) + intercept[p]).
+const TREE_SLOPE: f32 = 0.7;
+const TREE_INTERCEPTS: [f32; 7] = [0.0, -0.35, -0.8, -0.75, -0.75, -0.85, -0.45];
+
+/// LARCH_DRAFT_TREE_LOG=path: each DFlash2 proposal appends its chain and the tree [`tree`] grows
+/// beside it to `path`, for an offline count of the tokens a tree check would keep (the proposal
+/// itself, and so every check, stays the chain).
+fn tree_log() -> Option<&'static Path> {
+    static P: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    P.get_or_init(|| std::env::var_os("LARCH_DRAFT_TREE_LOG").map(Into::into))
+        .as_deref()
+}
+
+/// One line: `pos anchor|before|chain|token:parent ...`, the tokens comma separated and `before`
+/// its last 64. A failed write drops the line: the log is a diagnostic.
+fn log_tree(
+    path: &Path,
+    pos: u32,
+    anchor: u32,
+    before: &[u32],
+    chain: &[(u32, f32)],
+    rows: &[(u32, u16)],
+) {
+    use std::fmt::Write as _;
+    use std::io::Write as _;
+    let join = |t: &mut dyn Iterator<Item = String>| t.collect::<Vec<_>>().join(",");
+    let tail = &before[before.len().saturating_sub(64)..];
+    let mut line = format!("{pos} {anchor}|");
+    line += &join(&mut tail.iter().map(u32::to_string));
+    line += "|";
+    line += &join(&mut chain.iter().map(|c| c.0.to_string()));
+    line += "|";
+    for (i, (t, p)) in rows.iter().enumerate().skip(1) {
+        let _ = write!(line, "{}{t}:{p}", if i > 1 { "," } else { "" });
+    }
+    line.push('\n');
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+/// The best-first tree of up to `most` rows Splash's draft_select_tree grows from DFlash2's
+/// candidates at temperature 0 with no lookup chain, as (token, parent row): row 0 the anchor (its
+/// parent itself), each later row's parent before it. At proposal position p each candidate's
+/// chance after a predecessor candidate is the softmax over the position's `top_k` of its logit
+/// plus the selector's edge from that predecessor ([`select`]); a row draws its predecessor's
+/// [`TREE_CHILDREN`] likeliest, each estimated by the prior acceptance model, capped by what the
+/// children before it left of 1 and by the one before it, times its parent's estimate; the tree
+/// takes the open step of the largest estimate next, the earliest pushed among equal ones. Its
+/// likeliest path is [`select`]'s chain.
+// ponytail: no stop-token rule (a greedy Splash lane takes no stop-token row) and no chain rows;
+// add both with tree checks.
+fn tree(
+    (rank, c): (usize, usize),
+    host: &V2Host,
+    anchor: u32,
+    ids: &[i32],
+    vals: &[f32],
+    sel: &[f32],
+    most: usize,
+) -> Vec<(u32, u16)> {
+    let positions = sel.len() / rank;
+    let cand = |p: usize, i: usize| ids[p * 64 + i];
+    // prob[p][pred][i] and the pred's likeliest children, over the candidates that exist.
+    let mut prob = vec![vec![vec![0f32; c]; c]; positions];
+    let mut likeliest = vec![vec![[usize::MAX; TREE_CHILDREN]; c]; positions];
+    let succ: Vec<Vec<Vec<f32>>> = (0..positions)
+        .map(|p| {
+            (0..c)
+                .map(|i| match cand(p, i) {
+                    id if id >= 0 => q8_row(&host.succ, rank, id as usize).collect(),
+                    _ => Vec::new(),
+                })
+                .collect()
+        })
+        .collect();
+    for p in 0..positions {
+        let s = &sel[p * rank..][..rank];
+        for pred in 0..if p == 0 { 1 } else { c } {
+            let prev = match p {
+                0 => anchor as i32,
+                _ => cand(p - 1, pred),
+            };
+            if prev < 0 {
+                continue;
+            }
+            let ctx: Vec<f32> = q8_row(&host.pred, rank, prev as usize)
+                .zip(s)
+                .map(|(a, b)| a * b)
+                .collect();
+            let score: Vec<f32> = (0..c)
+                .map(|i| match succ[p][i].is_empty() {
+                    true => f32::NEG_INFINITY,
+                    false => {
+                        vals[p * 64 + i]
+                            + succ[p][i].iter().zip(&ctx).map(|(a, b)| a * b).sum::<f32>()
+                    }
+                })
+                .collect();
+            let best = score.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let w: Vec<f32> = score.iter().map(|&x| (x - best).exp()).collect();
+            let mass: f32 = w.iter().sum();
+            prob[p][pred] = w.iter().map(|x| x / mass).collect();
+            let mut taken = vec![false; c];
+            for slot in &mut likeliest[p][pred] {
+                let pick =
+                    (0..c)
+                        .filter(|&i| !taken[i])
+                        .fold(None, |b: Option<usize>, i| match b {
+                            Some(b) if score[b] >= score[i] => Some(b),
+                            _ => Some(i),
+                        });
+                if let Some(i) = pick {
+                    taken[i] = true;
+                    *slot = i;
+                }
+            }
+        }
+    }
+    let estimate = |q: f32, p: usize| {
+        let q = q.clamp(1.0e-6, 1.0 - 1.0e-6);
+        let z =
+            TREE_SLOPE * (q / (1.0 - q)).ln() + TREE_INTERCEPTS[p.min(TREE_INTERCEPTS.len() - 1)];
+        1.0 / (1.0 + (-z).exp())
+    };
+    // A taken entry's score is -inf.
+    let mut entries: Vec<Entry> = Vec::new();
+    let expand = |entries: &mut Vec<Entry>, row: u16, p: usize, pred: usize, score: f32| {
+        let (mut left, mut bound) = (1.0f32, score);
+        for &drawn in &likeliest[p][pred] {
+            if drawn == usize::MAX || prob[p][pred][drawn] <= 0.0 {
+                return;
+            }
+            let own = estimate(prob[p][pred][drawn], p).min(left);
+            left -= own;
+            bound = bound.min(score * own);
+            entries.push((bound, row, p, drawn));
+        }
+    };
+    let mut rows = vec![(anchor, 0u16)];
+    if positions > 0 {
+        expand(&mut entries, 0, 0, 0, 1.0);
+    }
+    while rows.len() < most {
+        let Some((at, &(score, parent, p, i))) = entries
+            .iter()
+            .enumerate()
+            .filter(|e| e.1.0 > f32::NEG_INFINITY)
+            .fold(None, |b: Option<(usize, &Entry)>, e| match b {
+                Some(b) if b.1.0 >= e.1.0 => Some(b),
+                _ => Some(e),
+            })
+        else {
+            break;
+        };
+        entries[at].0 = f32::NEG_INFINITY;
+        let row = rows.len() as u16;
+        rows.push((cand(p, i) as u32, parent));
+        if p + 1 < positions {
+            expand(&mut entries, row, p + 1, i, score);
+        }
+    }
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The subset holds while the anchor and the 63 tokens before it lie below it or among the
+    /// specials; one token between, in that window, gives the whole vocabulary back.
+    #[test]
+    fn the_draft_vocabulary_follows_the_window() {
+        if std::env::var_os("LARCH_DRAFT_VOCAB").is_some() {
+            return;
+        }
+        let (v, sub) = (QWEN35_VOCAB, QWEN35_DRAFT_VOCAB);
+        let (past, special) = (sub as u32, QWEN35_SPECIALS as u32 + 46);
+        let mut text = vec![past; 1];
+        text.extend([7u32; 63]);
+        assert_eq!(draft_vocab(v, 9, &text), sub, "past the window");
+        assert_eq!(draft_vocab(v, 9, &text[..0]), sub, "nothing before");
+        assert_eq!(draft_vocab(v, past, &text), v, "the anchor");
+        text[1] = past;
+        assert_eq!(draft_vocab(v, 9, &text), v, "the window's first");
+        text[1] = special;
+        assert_eq!(draft_vocab(v, special, &text), sub, "specials");
+        assert_eq!(draft_vocab(1000, 9, &text[1..]), 1000, "another vocabulary");
+    }
+
+    /// A Q8_0 `[vocab, rank]` codebook of scale 1 and `code(row, j)` codes.
+    fn book(vocab: usize, rank: usize, code: impl Fn(usize, usize) -> i8) -> Vec<u8> {
+        let mut b = Vec::new();
+        for r in 0..vocab {
+            for blk in 0..rank / 32 {
+                b.extend(0x3c00u16.to_le_bytes());
+                b.extend((0..32).map(|j| code(r, blk * 32 + j) as u8));
+            }
+        }
+        b
+    }
+
+    /// The tree holds the anchor first, each row after its parent, at most `most` rows, and with
+    /// room for every row, the chain [`select`] walks as the path of each row's likeliest child.
+    #[test]
+    fn the_tree_holds_the_selector_chain() {
+        let (vocab, rank, top_k, positions) = (40usize, 32usize, 4usize, 7usize);
+        let hash = |a: usize, b: usize| ((a * 2654435761 + b * 40503 + 17) % 255) as i32 - 127;
+        let host = V2Host {
+            pred: book(vocab, rank, |r, j| (hash(r, j) / 8) as i8),
+            succ: book(vocab, rank, |r, j| (hash(j, r + 3) / 8) as i8),
+        };
+        let mut ids = vec![-1i32; positions * 64];
+        let mut vals = vec![0f32; positions * 64];
+        for p in 0..positions {
+            for i in 0..top_k {
+                ids[p * 64 + i] = ((p * 7 + i * 5 + 1) % vocab) as i32;
+                vals[p * 64 + i] = 2.0 - i as f32 * 0.5;
+            }
+        }
+        let sel: Vec<f32> = (0..positions * rank)
+            .map(|i| (hash(i, 9) as f32) / 4000.0)
+            .collect();
+        let chain = select((rank, top_k), &host, 3, &ids, &vals, &sel);
+        assert_eq!(chain.len(), positions);
+        let small = tree((rank, top_k), &host, 3, &ids, &vals, &sel, TREE_ROWS);
+        assert!(small.len() <= TREE_ROWS && small.len() > positions);
+        assert_eq!(small[0], (3, 0));
+        for (i, &(_, parent)) in small.iter().enumerate().skip(1) {
+            assert!(usize::from(parent) < i, "row {i} after its parent");
+        }
+        let all = tree((rank, top_k), &host, 3, &ids, &vals, &sel, 10_000);
+        let (mut at, mut path) = (0u16, Vec::new());
+        while let Some(child) = (1..all.len()).find(|&r| all[r].1 == at) {
+            path.push(all[child].0);
+            at = child as u16;
+        }
+        assert_eq!(path, chain.iter().map(|c| c.0).collect::<Vec<_>>());
+    }
 }

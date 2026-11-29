@@ -661,7 +661,7 @@ impl Drop for TextStream {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{Larch, SessionOptions};
     use larch_engine::{EngineOptions, start_with};
@@ -719,6 +719,11 @@ mod tests {
 
     /// `thinker` on `template`.
     fn thinker_with(template: &str) -> Larch {
+        thinker_and_tokenizer(template).0
+    }
+
+    /// [`thinker_with`] and its tokenizer, for a test that serves it.
+    pub(crate) fn thinker_and_tokenizer(template: &str) -> (Larch, Tokenizer) {
         use larch_model::gguf::{Value, write};
         let tails = [("<think>", 4), ("<x>", 1), ("</think>", 4), ("\n\n", 4)];
         let tails = tails.into_iter().chain([("<a0>", 1), ("<a1>", 1)]);
@@ -753,7 +758,8 @@ mod tests {
             Box::new(move |_, _, _| Ok(Box::new(FakeModel::new(vocab)))),
         )
         .unwrap();
-        Larch::from_engine(engine, tokenizer, template)
+        let larch = Larch::from_engine(engine, tokenizer, template);
+        (larch, Tokenizer::from_gguf(&g).unwrap())
     }
 
     fn budget() -> GenParams {

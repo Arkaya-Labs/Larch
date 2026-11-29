@@ -14,3 +14,7 @@ crates/larch-model/tests/dflash/gen.py writes the same math out as its NumPy ref
 scripts/dflash_convert.py reads the checkpoint by those names. Changed: larch's ops and f16 activations instead of
 bf16 kernels, the selector on the host, Q8_0 weights instead of af4g64 planes, no verify budget or
 sampled proposals.
+crates/larch-model/src/dflash.rs `tree` ports the greedy best-first tree of runtime/metal/kernels/decode/sampling.metal
+(draft_select_tree, tree_expand: 4 likeliest children a row, caps, estimates bounded by the parent's) with the prior
+acceptance model of runtime/model/VerifyBudget.hpp (kPrior), as of 63603d4. Changed: on the host, no lookup chain,
+no stop-token rule and no sampled draws.

@@ -84,7 +84,7 @@ fn rounds(name: &str, positions: u32) -> (DflashDrafter, larch_model::DraftCache
             .unwrap();
         let n = key("guesses");
         let (ids, conf) = drafter
-            .propose(&s, &cache, &embed, &head, key("anchor"), n)
+            .propose(&s, &cache, &embed, &head, key("anchor"), &[], n)
             .unwrap();
         // A chance for each guess, of its own candidate's softmax.
         assert_eq!(conf.len(), ids.len(), "{name} round {i}");
@@ -127,6 +127,65 @@ fn rounds(name: &str, positions: u32) -> (DflashDrafter, larch_model::DraftCache
         println!("{name} round {i}: worst {worst:.4} of spread {spread:.2}, guesses {ids:?}");
     }
     (drafter, cache)
+}
+
+/// A ring cut back past its K and V ring's own reach (a chat's next turn past the last turn's
+/// answer) rebuilds the window from its context rows: the next proposal's logits are the ones it
+/// had at that length before the cut.
+#[test]
+fn a_ring_cut_past_its_reach_rebuilds_the_window() {
+    let dev = Device::open(CPU).unwrap();
+    let s = Stream::new(&dev).unwrap();
+    let drafter =
+        DflashDrafter::load(&Path::new(DATA).join("dflash2-tiny.gguf"), &dev, &s).unwrap();
+    let bytes = std::fs::read(Path::new(DATA).join("dflash2-case.gguf")).unwrap();
+    let g = Gguf::parse(&bytes).unwrap();
+    let load = |name: &str| {
+        let t = g.tensor(name).unwrap();
+        let at = (g.data_offset + t.offset) as usize;
+        let b = Buffer::alloc(&dev, t.bytes).unwrap();
+        s.upload(&b, 0, &bytes[at..at + t.bytes as usize]).unwrap();
+        (b, larch_model::gguf::dtype(t.ggml_type).unwrap(), t.shape())
+    };
+    let ((tb, tdt, ts), (eb, edt, es), (hb, hdt, hs)) = (
+        load("taps.0"),
+        load("token_embd.weight"),
+        load("output.weight"),
+    );
+    let taps = Tensor::new(&tb, 0, tdt, &ts).unwrap();
+    let (embed, head) = (
+        Tensor::new(&eb, 0, edt, &es).unwrap(),
+        Tensor::new(&hb, 0, hdt, &hs).unwrap(),
+    );
+    let n = (ts[0] / drafter.target_layers().len() as i64) as u32;
+    let feed = |c: &mut larch_model::DraftCache, times: u32| {
+        for _ in 0..times {
+            drafter.observe(&s, c, &taps, 0..n).unwrap();
+        }
+    };
+    let logits = |c: &larch_model::DraftCache| {
+        drafter.propose(&s, c, &embed, &head, 1, &[], 3).unwrap();
+        drafter.last_logits(&s, 3).unwrap()
+    };
+    // Past the window (20) and the ring's reach (44 positions of its 96).
+    let base = 64u32.div_ceil(n);
+    let mut a = drafter.cache(&dev, &s, 1024).unwrap();
+    feed(&mut a, base);
+    let want = logits(&a);
+    // A cut that took some of the window's slots, and one that took them all.
+    for cut in [50, 120] {
+        let mut b = drafter.cache(&dev, &s, 1024).unwrap();
+        feed(&mut b, base + u32::div_ceil(cut, n));
+        b.truncate(base * n);
+        assert_eq!(b.len(), base * n, "the cut of {cut} keeps its positions");
+        drafter.observe(&s, &mut b, &taps, 0..0).unwrap();
+        assert_eq!(logits(&b), want, "cut {cut}");
+    }
+    // Past the context rows too, it forgets every position, as before.
+    let mut c = drafter.cache(&dev, &s, 1024).unwrap();
+    feed(&mut c, base + 2000u32.div_ceil(n));
+    c.truncate(base * n);
+    assert_eq!(c.len(), 0);
 }
 
 /// A mask token past the vocabulary is refused at load, whatever its width: `propose` feeds it to
@@ -214,7 +273,9 @@ fn a_q4_k_drafter_proposes() {
 
     let mut cache = drafter.cache(&dev, &s, 64).unwrap();
     drafter.observe(&s, &mut cache, &taps, 0..4).unwrap();
-    let (ids, conf) = drafter.propose(&s, &cache, &embed, &embed, 5, 7).unwrap();
+    let (ids, conf) = drafter
+        .propose(&s, &cache, &embed, &embed, 5, &[], 7)
+        .unwrap();
     assert_eq!((ids.len(), conf.len()), (7, 7));
     assert!(conf.iter().all(|&p| p > 0.0 && p <= 1.0), "{conf:?}");
     assert!(ids.iter().all(|&t| t < vocab as u32));
