@@ -507,7 +507,13 @@ impl Convs {
             None if c.used == 0 => drop(self.list.swap_remove(at)),
             None => {}
         }
-        // Past the cap after a burst of parallel requests, the idle ones go, oldest first.
+        self.prune();
+    }
+
+    /// Past the cap after a burst of parallel requests, the idle ones go, oldest first. Run after
+    /// each submit, and every second ([`serve`]): a burst's turns may all still run at their last
+    /// submit, and no later request may come.
+    fn prune(&mut self) {
         while self.list.len() > CONVERSATIONS
             && let Some(old) = (0..self.list.len())
                 .filter(|&i| !self.list[i].reserved && !self.list[i].session.busy())
@@ -528,6 +534,7 @@ fn serve(server: &Server, listener: TcpListener) {
         s.spawn(|| {
             loop {
                 server.poll(&mut server.watch());
+                (server.convs.lock().unwrap_or_else(PoisonError::into_inner)).prune();
                 thread::sleep(Duration::from_secs(1));
             }
         });
@@ -3928,6 +3935,33 @@ mod tests {
             convs.list.iter().all(|c| c.history[0] >= 3),
             "the oldest went"
         );
+    }
+
+    /// A burst past the cap whose turns all still run at their last submit trims back once they
+    /// end, with no later request.
+    #[test]
+    fn a_finished_burst_trims_back_to_the_cap() {
+        let (larch, _) = tiny_model(larch_model::Arch::Llama);
+        let mut convs = Convs::default();
+        let burst: Vec<_> = (0..CONVERSATIONS as u32 + 3)
+            .map(|i| convs.pick(&larch, &[i + 1, i + 1]))
+            .collect();
+        let p = GenParams {
+            max_tokens: 64,
+            ..GenParams::default()
+        };
+        let streams: Vec<_> = (burst.iter())
+            .map(|s| s.generate_tokens(vec![1, 2], 0, p.clone()).unwrap())
+            .collect();
+        for (i, session) in burst.iter().enumerate() {
+            convs.done(session, Some((session.id(), vec![i as u32])));
+        }
+        assert_eq!(convs.list.len(), CONVERSATIONS + 3, "running turns stay");
+        for stream in streams {
+            stream.for_each(drop);
+        }
+        convs.prune();
+        assert_eq!(convs.list.len(), CONVERSATIONS);
     }
 
     #[test]
