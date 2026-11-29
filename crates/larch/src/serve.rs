@@ -2039,8 +2039,8 @@ struct ResponsesIn {
 }
 
 /// The Responses API's input items as chat messages, the `instructions` first; images go into
-/// `images`. A function call joins the assistant message before it, as chat templates take calls.
-/// With `thinks` (the template thinks), a reasoning item opens the next assistant message as a
+/// `images`, from user messages and function outputs. A function call joins the assistant message
+/// before it, as chat templates take calls. With `thinks` (the template thinks), a reasoning item opens the next assistant message as a
 /// think block, which thinking templates (Qwen3, Qwen 3.5) read back as its reasoning: they show it
 /// for the turns since the last user message, the turns of an agent's tool loop.
 fn responses_input(
@@ -2113,9 +2113,10 @@ fn responses_input(
                     }),
                 }
             }
+            // A function may return images (a screenshot), as `input_image` parts of its output.
             Some("function_call_output") => messages.push(ToolMessage {
                 tool_call_id: field(&item, "call_id")?,
-                ..message("tool", text_of(&item["output"])?)
+                ..message("tool", content_of(&item["output"], images)?)
             }),
             // Its `reasoning_text` content as larch sends it, else its summary; encrypted content
             // is another server's.
@@ -4583,6 +4584,25 @@ mod tests {
         let content = json!([{"type": "input_image", "image_url": PNG}]);
         let req = json!({"input": [{"role": "user", "content": content}]});
         let (status, body) = f.post("/v1/responses", &req);
+        assert_eq!(status, 400, "{body}");
+        assert!(body.contains("no vision projector"), "{body}");
+        // A function's image comes back in its output, as Responses allows.
+        let output = json!([{"type": "input_text", "text": "the page"},
+            {"type": "input_image", "image_url": PNG}]);
+        let input = json!([
+            {"role": "user", "content": "look"},
+            {"type": "function_call", "call_id": "c1", "name": "screenshot", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c1", "output": output},
+        ]);
+        let mut images = Vec::new();
+        let Ok(m) = responses_input(input.clone(), None, false, &mut images) else {
+            panic!("refused")
+        };
+        assert_eq!(
+            (m[2].content.as_str(), images.len()),
+            (&*format!("the page\n{IMAGE_MARK}"), 1)
+        );
+        let (status, body) = f.post("/v1/responses", &json!({"input": input}));
         assert_eq!(status, 400, "{body}");
         assert!(body.contains("no vision projector"), "{body}");
         // An image where only text goes is refused, not dropped.
