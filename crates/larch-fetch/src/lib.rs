@@ -19,6 +19,9 @@ use std::{
     time::Duration,
 };
 
+mod models;
+pub use models::{find_model, model_files, ollama_models, other_model_dirs, split_part};
+
 const CHUNK: u64 = 4 << 20;
 
 /// Whether a canonical executable belongs to an installation and must hold its lock.
@@ -176,17 +179,17 @@ fn hf_cache_in(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathB
         })
 }
 
-/// The files named `name` in snapshots of the Hugging Face cache (`models--*/snapshots/*/`, or a
-/// folder in one, where a split quant sits), one for each repo that has one: from the commit the
-/// repo's `refs/main` names when that has it. How a command line runs a model the app downloaded,
-/// by its file name. More than one is for the user to choose between (ggml-org and others name
-/// their files alike), by path.
-pub fn hf_cache_files(name: &str) -> Vec<PathBuf> {
-    hf_cache().map_or_else(Vec::new, |cache| cache_files(&cache, name))
+/// The model files ([`model_files`]: whole splits, no projectors) that `named` picks in snapshots
+/// of the Hugging Face cache (`models--*/snapshots/*/`, or a folder in one, where a split quant
+/// sits), one for each repo that has one: from the commit the repo's `refs/main` names when that
+/// has it. How a command line runs a model the app downloaded, by its file name. More than one is
+/// for the user to choose between (ggml-org and others name their files alike), by path.
+pub fn hf_cache_files(named: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
+    hf_cache().map_or_else(Vec::new, |cache| cache_files(&cache, named))
 }
 
 /// [`hf_cache_files`] in the cache `cache`.
-fn cache_files(cache: &Path, name: &str) -> Vec<PathBuf> {
+fn cache_files(cache: &Path, named: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
     let mut found = Vec::new();
     for repo in fs::read_dir(cache).into_iter().flatten().flatten() {
         let repo = repo.path();
@@ -208,10 +211,9 @@ fn cache_files(cache: &Path, name: &str) -> Vec<PathBuf> {
                 .map(|e| e.path())
                 .filter(|p| p.is_dir());
             for dir in std::iter::once(snapshot.clone()).chain(folders) {
-                let file = dir.join(name);
-                if file.is_file() {
-                    here.push((older, file));
-                }
+                let mut files = Vec::new();
+                model_files(&dir, 0, &mut files);
+                here.extend(files.into_iter().filter(|f| named(f)).map(|f| (older, f)));
             }
         }
         here.sort();
@@ -1088,18 +1090,22 @@ mod tests {
         for dir in [&old, &new, &repo.join("refs")] {
             fs::create_dir_all(dir).unwrap();
         }
+        let named = |name: &'static str| move |p: &Path| p.file_name() == Some(name.as_ref());
         fs::write(old.join("m.gguf"), b"old").unwrap();
         fs::write(new.join("m.gguf"), b"new").unwrap();
-        assert_eq!(cache_files(&cache, "m.gguf"), [old.join("m.gguf")]);
+        assert_eq!(cache_files(&cache, named("m.gguf")), [old.join("m.gguf")]);
         fs::write(repo.join("refs/main"), "bbbb").unwrap();
-        assert_eq!(cache_files(&cache, "m.gguf"), [new.join("m.gguf")]);
-        assert!(cache_files(&cache, "other.gguf").is_empty());
+        assert_eq!(cache_files(&cache, named("m.gguf")), [new.join("m.gguf")]);
+        assert!(cache_files(&cache, named("other.gguf")).is_empty());
+        // A split download that stopped before its last part is not a model.
+        fs::write(new.join("s-00001-of-00002.gguf"), b"part").unwrap();
+        assert!(cache_files(&cache, named("s-00001-of-00002.gguf")).is_empty());
         // Another repo's file of the same name: both, for the user to pick by path.
         let other = cache.join("models--p--q/snapshots/cccc");
         fs::create_dir_all(&other).unwrap();
         fs::write(other.join("m.gguf"), b"other").unwrap();
         assert_eq!(
-            cache_files(&cache, "m.gguf"),
+            cache_files(&cache, named("m.gguf")),
             [new.join("m.gguf"), other.join("m.gguf")]
         );
         fs::remove_dir_all(cache).unwrap();
