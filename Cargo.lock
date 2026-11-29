@@ -1215,6 +1215,7 @@ dependencies = [
  "larch-kernels",
  "larch-model",
  "larch-records",
+ "larch-sys",
  "serde",
  "serde_json",
  "sha2 0.10.9",

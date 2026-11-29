@@ -20,6 +20,8 @@ larch-engine = { path = "../larch-engine" }
 larch-kernels = { path = "../larch-kernels" }
 larch-model = { path = "../larch-model" }
 larch-records = { path = "../larch-records" }
+# `larch launch` ignores Ctrl-C while the agent runs (unsafe lives in larch-sys only).
+larch-sys = { path = "../larch-sys", default-features = false }
 
 [features]
 default = []
