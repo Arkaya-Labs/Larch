@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -845,6 +846,76 @@ static void gdn_chunks() {
   }
 }
 
+// larch.h ABI 7's promise on Metal itself, bit for bit: each row of gdn_conv_tree and gdn_tree is gdn_conv's and
+// gdn's last row over that row's branch alone, and the live state after the call is the last row's branch's, at the
+// 35B's layer shape (the tree drafter's checks). Chain parents are the plain ops'.
+static void gdn_tree_bits() {
+  constexpr uint32_t kh = 16, vh = 32, hd = 128, taps = 4, slots = 4;
+  constexpr int64_t ch = (2 * kh + vh) * hd;
+  for (const std::vector<int32_t>& parents : {std::vector<int32_t>{-1, 0, 1, 0, 3, 1}, std::vector<int32_t>{-1, 0, 1, 2}}) {
+    const int64_t rows = int64_t(parents.size());
+    const host x = make(LARCH_F16, {rows, ch}), al = make(LARCH_F32, {rows, vh}), be = make(LARCH_F32, {rows, vh});
+    host a = make(LARCH_F32, {vh});
+    for (uint32_t h = 0; h < vh; ++h) {
+      const float v = -uniform(0.05f, 1.0f);
+      std::memcpy(&a.data[size_t(h) * 4], &v, 4);
+    }
+    const host w = make(LARCH_F32, {ch, taps}), dt = make(LARCH_F32, {vh});
+    const host conv0 = make(LARCH_F16, {slots * (taps - 1), ch}), ssm0 = make(LARCH_F32, {slots * vh * hd, hd}, 0, 0.1f);
+    const both wt = up(w), dtt = up(dt), avt = up(a), live = up(ints({1}, {1}));
+    // The two ops over `rows` (a branch's rows of x, alpha and beta, in order) from the slot's first state; with
+    // parents, the tree ops. Returns (conv out, gdn out, conv state, ssm state) from Metal.
+    const auto ops = [&](const std::vector<int64_t>& pick, const std::vector<int32_t>* tree) {
+      const int64_t n = int64_t(pick.size());
+      host xb = make(LARCH_F16, {n, ch}), ab = make(LARCH_F32, {n, vh}), bb = make(LARCH_F32, {n, vh});
+      for (int64_t i = 0; i < n; ++i) {
+        std::memcpy(&xb.data[size_t(i * ch * 2)], &x.data[size_t(pick[size_t(i)] * ch * 2)], size_t(ch * 2));
+        std::memcpy(&ab.data[size_t(i * vh * 4)], &al.data[size_t(pick[size_t(i)] * vh * 4)], size_t(vh * 4));
+        std::memcpy(&bb.data[size_t(i * vh * 4)], &be.data[size_t(pick[size_t(i)] * vh * 4)], size_t(vh * 4));
+      }
+      const both xt = up(xb), alt = up(ab), bet = up(bb), lens = up(ints({1}, {int32_t(n)}));
+      const both conv = up(conv0, 0), ssm = up(ssm0, 0), cout = up(make(LARCH_F16, {n, ch})),
+                 gout = up(make(LARCH_F16, {n, vh * hd}));
+      const both par = up(ints({n}, tree ? *tree : std::vector<int32_t>(size_t(n), 0)));
+      run(tree ? "gdn tree ops" : "gdn ops on a branch", [&](int i) {
+        const larch_gdn_state st{conv.t[i].buf, ssm.t[i].buf, slots, 1, 0, taps, kh, vh, hd};
+        larch_status e = tree ? larch_gdn_conv_tree(sides[i].s, &xt.t[i], &wt.t[i], &st, &live.t[i], &lens.t[i],
+                                                     nullptr, &par.t[i], &cout.t[i])
+                              : larch_gdn_conv(sides[i].s, &xt.t[i], &wt.t[i], &st, &live.t[i], &lens.t[i], nullptr,
+                                               &cout.t[i]);
+        if (e) return e;
+        return tree ? larch_gdn_tree(sides[i].s, &cout.t[i], &alt.t[i], &bet.t[i], &dtt.t[i], &avt.t[i], 1e-6f, &st,
+                                     &live.t[i], &lens.t[i], nullptr, &par.t[i], &gout.t[i])
+                    : larch_gdn(sides[i].s, &cout.t[i], &alt.t[i], &bet.t[i], &dtt.t[i], &avt.t[i], 1e-6f, &st,
+                                &live.t[i], &lens.t[i], nullptr, &gout.t[i]);
+      });
+      return std::array<std::vector<uint8_t>, 4>{down(1, cout), down(1, gout), down(1, conv), down(1, ssm)};
+    };
+    std::vector<int64_t> all(static_cast<size_t>(rows));
+    std::iota(all.begin(), all.end(), 0);
+    const auto tree = ops(all, &parents);
+    bool ok = true;
+    for (int64_t t = 0; t < rows; ++t) {
+      std::vector<int64_t> branch;
+      for (int64_t at_row = t; at_row >= 0; at_row = parents[size_t(at_row)]) branch.insert(branch.begin(), at_row);
+      const auto alone = ops(branch, nullptr);
+      const size_t cb = size_t(ch * 2), gb = size_t(vh * hd * 2), last = branch.size() - 1;
+      const bool conv_same = !std::memcmp(&tree[0][size_t(t) * cb], &alone[0][last * cb], cb);
+      const bool gdn_same = !std::memcmp(&tree[1][size_t(t) * gb], &alone[1][last * gb], gb);
+      CHECK(conv_same, "gdn_conv_tree row %lld differs from gdn_conv on its branch (%zu rows)", (long long)t,
+            branch.size());
+      CHECK(gdn_same, "gdn_tree row %lld differs from gdn on its branch (%zu rows)", (long long)t, branch.size());
+      ok = ok && conv_same && gdn_same;
+      if (t == rows - 1) {
+        CHECK(tree[2] == alone[2], "gdn_conv_tree's conv state differs from the last row's branch");
+        CHECK(tree[3] == alone[3], "gdn_tree's state differs from the last row's branch");
+        ok = ok && tree[2] == alone[2] && tree[3] == alone[3];
+      }
+    }
+    if (ok) std::printf("ok   gdn trees of %lld rows are their branches, bit for bit on Metal\n", (long long)rows);
+  }
+}
+
 // The barrier tracker across ops (backend.mm encode), which every other case syncs between: a dropped read-after-
 // write barrier or an output marked input() fails here on every run. 256 adds in place, each read by an rmsnorm
 // into its own slice, then kv_write and attn_decode on layer 1 of a pool and then on layer 0, fed the last
@@ -1183,6 +1254,7 @@ static void run_compare() {
   attn_prefill_flash();
   wide_heads();
   gdn_chunks();
+  gdn_tree_bits();
   feed_chain();
   kv_copy_then_attn();
   sample_parts();
