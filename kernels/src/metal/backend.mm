@@ -56,6 +56,8 @@ struct kernels {
   id<MTLComputePipelineState> gemm_q[2][2][DTYPES];  // [rows > GEMM_Q_M_SMALL][k <= n]; nil: none
   id<MTLComputePipelineState> mmvq_id[DTYPES], mmvq_id_grouped[DTYPES];
   id<MTLComputePipelineState> mmvq_id_mm[2][DTYPES];  // the tensor path's grouped mmvq_id, [64 x 32 tile]
+  // The grouped mmvq_id on NAX fragments under LARCH_METAL_MOE_NAX: Q3_K and Q4_K, nil for the others
+  id<MTLComputePipelineState> mmvq_id_nax[DTYPES];
   id<MTLComputePipelineState> mmvq_id1[DTYPES];  // Q3_K, Q4_K, Q5_K and Q6_K, nil for the others
   id<MTLComputePipelineState> mmvq_id1n[DTYPES];  // the same formats, for experts under 1024 wide
   id<MTLComputePipelineState> attn_flash[3];                 // head_dim up to 64, 128 and 256
@@ -99,6 +101,9 @@ struct kernels {
 // LARCH_METAL_NAX_DENSE (default 1): Q8_0, Q4_K, Q5_K and Q6_K mmvq at 2-16 rows take vv_mmvq_nax_<format> (the
 //   nq3 NAX plan on GGUF blocks, macOS 26.2 and the tensor API); 0 keeps the mma, shared-x and tile kernels, for
 //   A/B timing.
+// LARCH_METAL_MOE_NAX (default 1): a prefill's grouped Q3_K and Q4_K mmvq_id under 32 pairs an expert takes
+//   vv_mmvq_id_nax (MLX's affine_gather_qmm_rhs_nax on NAX fragments, macOS 26.2 and the tensor API) instead of
+//   the MPP tiles; 0 keeps them, for A/B timing.
 // LARCH_METAL_ATTN_NAX (default 1): flash prefill at head_dim 64, 128 or 256 takes vv_attn_paged_nax (MLX's NAX
 //   attention over the paged pool, macOS 26.2 and the tensor API); 0 keeps vv_attn_flash, for A/B timing.
 // LARCH_METAL_ATTN_NAX_HM (default 0): 1 launches vv_attn_paged_nax with the q head as grid x (the _hm kernels),
@@ -106,7 +111,7 @@ struct kernels {
 struct feed {
   bool concurrent = true, commit = true, profile = false, simd_kernels = true, moe_prefetch = true, gdn_wide = true,
        moe_narrow = true, gdn_chunk = true, attn_nax = true, attn_nax_hm = false, mmvq_nax = false, mmvq_nax_raw = false,
-       nax_dense = true;
+       nax_dense = true, moe_nax = true;
 };
 static constexpr uint32_t first_commit = 32, commit_every = 128;
 struct mtl_device : larch_device {
@@ -191,7 +196,8 @@ static larch_status read_feed(feed* f) {
                                  std::pair{"LARCH_METAL_ATTN_NAX_HM", &f->attn_nax_hm},
                                  std::pair{"LARCH_METAL_MMVQ_NAX", &f->mmvq_nax},
                                  std::pair{"LARCH_METAL_MMVQ_NAX_RAW", &f->mmvq_nax_raw},
-                                 std::pair{"LARCH_METAL_NAX_DENSE", &f->nax_dense}}) {
+                                 std::pair{"LARCH_METAL_NAX_DENSE", &f->nax_dense},
+                                 std::pair{"LARCH_METAL_MOE_NAX", &f->moe_nax}}) {
     const char* c = std::getenv(name);
     if (c && std::strcmp(c, "0") && std::strcmp(c, "1"))
       return vv_fail(LARCH_ERR_INVALID_ARG, std::string(name) + " must be 0 or 1");
@@ -544,6 +550,8 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
           k.mmvq_nax_q5_k = opt("vv_mmvq_nax_q5_k", 256);
           k.mmvq_nax_q6_k = opt("vv_mmvq_nax_q6_k", 256);
         }
+        for (int t : {LARCH_Q3_K, LARCH_Q4_K})
+          if (fed.moe_nax) k.mmvq_id_nax[t] = opt(std::string("vv_mmvq_id_nax32_") + dtype_name[t], 128);
         from = lib;
       }
     }
@@ -1428,7 +1436,14 @@ larch_status mmvq_id(larch_stream* vs, const larch_tensor* w_quant, const larch_
     const int64_t kp = (w.cols + MOE_MM_K - 1) / MOE_MM_K * MOE_MM_K, pairs_max = std::min(x.rows, block) * slots;
     // ponytail: gate and up's gathered x is not blocked: 256 MiB at the 8,192-token chunk maximum for k 2048. Block
     // it under MOE_PARTIAL_BYTES too if a 16 GB Mac's fit shows it.
-    const bool gathered = ks(vs).mmvq_id_mm[0][w.dtype];  // only the 32 x 64 tile reads it
+    // The NAX tile (MLX's 32-row one) under 32 pairs an expert, where it won. FW5, M5, 256 experts of the hybrid
+    // MoE, 8 slots: 400 and 512 rows gate/up 0.84-0.92x the MPP tile's time, down 0.96-1.00x; prompt 512 and 2048
+    // tokens +8.9 and +10.6 %. At 32 and 64 pairs an expert (a 1024-row down block, a 2048-row gate/up on MLX's
+    // 64-row tile) Q3_K took 1.15 and 1.08x.
+    // ponytail: the 64-row NAX tile (MLX's past 64 pairs) lost on Q3_K against the prefetching 64 x 32 MPP tile and
+    // won on Q4_K gate/up (0.80x); instantiate it for Q4_K if a long-prompt profile shows Q4_K experts leading.
+    const id<MTLComputePipelineState> nax = pairs_max < 32 * experts ? ks(vs).mmvq_id_nax[w.dtype] : nil;
+    const bool gathered = ks(vs).mmvq_id_mm[0][w.dtype] || nax;  // the 32 x 64 tile and the NAX tile read it
     const uint64_t lists = (uint64_t(experts + 1 + pairs_max) * 4 + 15) / 16 * 16;
     const uint64_t parts = weighted ? (uint64_t(pairs_max * n) * 4 + 15) / 16 * 16 : 0;
     const uint64_t bytes = lists + parts + (gathered ? uint64_t(pairs_max * kp) * 2 : 0);
@@ -1453,7 +1468,12 @@ larch_status mmvq_id(larch_stream* vs, const larch_tensor* w_quant, const larch_
       // Q3_K 768 x 2048 17.18 -> 14.71 ms, Q6_K 2048 x 768 21.34 -> 17.48 ms; Q4_K and Q5_K stay 32 x 64 (8.34 vs
       // 9.31, 12.21 vs 14.03 ms), as does Q3_K at 512 rows (6.46 vs 9.10 ms).
       const bool tall = (w.dtype == LARCH_Q3_K || w.dtype == LARCH_Q6_K) && r * slots >= 64 * experts;
-      if (id<MTLComputePipelineState> mm = ks(vs).mmvq_id_mm[tall][w.dtype]) {
+      if (nax) {
+        const int64_t tiles = std::min<int64_t>(r * slots, (r * slots + 31) / 32 + experts - 1);
+        each(s, ks(vs).moe_gather, {xa, input(lst), xsort}, ab, kp / 4, r * slots);
+        groups(s, nax, {input(w), input(xsort), input(lst), input_or(b, at(w)), weighted ? part : oa}, ab, (n + 63) / 64,
+               128, tiles);
+      } else if (id<MTLComputePipelineState> mm = ks(vs).mmvq_id_mm[tall][w.dtype]) {
         if (!tall) each(s, ks(vs).moe_gather, {xa, input(lst), xsort}, ab, kp / 4, r * slots);  // tall stages x
         groups(s, mm, {input(w), tall ? xa : input(xsort), input(lst), input_or(b, at(w)), weighted ? part : oa}, ab,
                (n + (tall ? 31 : 63)) / (tall ? 32 : 64), MOE_MM_SG * 32, experts);
