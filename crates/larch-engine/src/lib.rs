@@ -1119,6 +1119,8 @@ enum Msg {
     /// A request refused at admission, for the ring (9.2).
     Rejected(RequestSpan),
     Release(u64),
+    /// The session's last turn ended in tool calls ([`EngineHandle::awaits_tools`]).
+    AwaitsTools(u64),
     /// Pins (pin id, cache namespace, prompt tokens) a chain in the prefix cache, until `Unpin`.
     Pin(u64, u64, Vec<u32>, SyncSender<Result<(), EngineError>>),
     Unpin(u64),
@@ -3112,6 +3114,12 @@ impl EngineHandle {
     /// Frees the session's parked sequence; later parks under the id free instead (D14, 10.1.1).
     pub fn release_session(&self, session: u64) {
         let _ = self.tx.send(Msg::Release(session));
+    }
+
+    /// The session's last turn ended in tool calls, so its next comes in seconds: its parked KV
+    /// and state go after every other parked conversation's, until it parks again.
+    pub fn awaits_tools(&self, session: u64) {
+        let _ = self.tx.send(Msg::AwaitsTools(session));
     }
 
     /// Speculative decoding's counters, as of the last step that checked guesses.

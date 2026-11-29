@@ -145,6 +145,11 @@ pub(crate) struct Seq {
     note: Note,
     /// A parked sequence's recurrent state slot, holding the state after `tokens[..n_kv]`.
     pub(crate) state: Option<u32>,
+    /// That state in host memory instead, once [`Scheduler::take_slot`] took its slot; empty
+    /// while the step that took it has yet to copy it ([`StepPlan::spills`]).
+    pub(crate) host: Option<Vec<u8>>,
+    /// Its last turn ended in tool calls ([`Scheduler::awaits_tools`]): it is back in seconds.
+    awaits_tools: bool,
 }
 
 impl Seq {
@@ -209,6 +214,11 @@ const NO_REUSE: Reuse = Reuse {
     miss: ReuseMiss::None,
     reclaim: 0,
 };
+
+/// Host memory the spilled states of parked sequences may hold ([`Scheduler::state_size`]).
+// ponytail: fixed 2 GiB, as the prefix checkpoints' budget (about 40 states of a 9B hybrid); size it
+// from free host memory if a bench shows conversations dropped whole under it.
+const SPILL_BYTES: usize = 2 << 30;
 
 /// Tokens between the state checkpoints a hybrid's pin read keeps (one at a time), which a partial
 /// export stops at: a quit at page 90 of 120 resumes from the last.
@@ -694,6 +704,9 @@ pub(crate) struct StepPlan {
     /// (slot, checkpoint) the engine loads before the step, before the copies: rows that start
     /// where a checkpoint holds their state.
     pub(crate) loads: Vec<(u32, Arc<Vec<u8>>)>,
+    /// (slot, session) whose state the engine copies to host memory before anything else in the
+    /// step ([`Scheduler::spilled`]): a parked sequence's slot a start or a snapshot took.
+    pub(crate) spills: Vec<(u32, u64)>,
     /// The most `guessed` may reach.
     pub(crate) guess_room: usize,
     /// While guesses may be checked: the sequences decoding, the expected tokens the guesses
@@ -805,6 +818,9 @@ pub(crate) struct Scheduler {
     background_rows: usize,
     /// The model's recurrent state slots ([`Self::set_state_slots`]); 0 without recurrent layers.
     state_slots: u32,
+    /// Bytes of one recurrent state ([`larch_model::Model::state_size`]): a parked sequence whose
+    /// slot is taken moves its state to host memory, within [`SPILL_BYTES`]. 0: it goes whole.
+    pub(crate) state_size: usize,
     /// The slots no running request holds.
     free_slots: Vec<u32>,
     /// Proposes each decoding sequence's guesses.
@@ -923,6 +939,7 @@ impl Scheduler {
             pin_share: 0.0,
             pin_piece: usize::MAX,
             state_slots: 0,
+            state_size: 0,
             free_slots: Vec::new(),
             drafter: Box::<SuffixDrafter>::default(),
             draft: Vec::new(),
@@ -1523,6 +1540,71 @@ impl Scheduler {
         }
     }
 
+    /// Marks `session`'s parked sequence as one whose last turn ended in tool calls: eviction takes
+    /// it after every other parked sequence. A later park clears it.
+    pub(crate) fn awaits_tools(&mut self, session: u64) {
+        if let Some(p) = self.parked.get_mut(&session) {
+            p.awaits_tools = true;
+        }
+    }
+
+    /// The engine copied (`Some`) or could not copy (`None`) the state of `session`'s parked
+    /// sequence that [`StepPlan::spills`] listed.
+    pub(crate) fn spilled(&mut self, session: u64, state: Option<Vec<u8>>) {
+        // Only the copy the step planned: a park since then holds its own state.
+        let Some(p) =
+            (self.parked.get_mut(&session)).filter(|p| p.host.as_ref().is_some_and(Vec::is_empty))
+        else {
+            return;
+        };
+        match state {
+            Some(state) => p.host = Some(state),
+            None => {
+                self.drop_parked(session, &mut 0);
+            }
+        }
+    }
+
+    /// The parked session eviction takes first of those `which` admits. One whose last turn ended
+    /// in tool calls is back in seconds (KVFlow, arXiv 2507.07400; Continuum, arXiv 2511.02230),
+    /// so the others go first, each set least recently parked first.
+    fn next_evicted(&self, which: impl Fn(&Seq) -> bool) -> Option<u64> {
+        (self.parked.iter())
+            .filter(|(_, p)| which(p))
+            .min_by_key(|&(&session, p)| (p.awaits_tools, p.last_used, session))
+            .map(|(&session, _)| session)
+    }
+
+    /// Drops `session`'s parked sequence whole, a Demand reclaim of its blocks (counted in
+    /// `reclaimed`), and returns its state slot.
+    fn drop_parked(&mut self, session: u64, reclaimed: &mut u32) -> Option<u32> {
+        let mut p = self.parked.remove(&session).expect("parked");
+        *reclaimed += p.blocks.len() as u32;
+        let id = self.reclaim_event(session, p.blocks.len(), p.n_kv, 0, ReclaimReason::Demand);
+        free(&mut self.blocks, &mut p);
+        p.tokens.append(&mut p.note.tail);
+        self.forget(session, p.note.turn, ReuseMiss::Reclaimed, id, p.tokens);
+        p.state
+    }
+
+    /// Whether one more spilled state fits [`SPILL_BYTES`], once the spilled sequences that leave
+    /// it no room went whole, in eviction order. A copy still pending counts at its full size.
+    fn spill_room(&mut self, reclaimed: &mut u32) -> bool {
+        let held = |s: &Self| -> usize {
+            let hosts = s.parked.values().filter_map(|p| p.host.as_ref());
+            hosts.map(|h| h.len().max(s.state_size)).sum()
+        };
+        while held(self) + self.state_size > SPILL_BYTES {
+            let Some(session) =
+                self.next_evicted(|p| p.host.as_ref().is_some_and(|h| !h.is_empty()))
+            else {
+                return false;
+            };
+            self.drop_parked(session, reclaimed);
+        }
+        true
+    }
+
     /// Blocks reclaimable without touching active readers or a proposed acquisition. Counting
     /// physical IDs (not references) makes feasibility checks transactional under sharing.
     fn reclaimable(&self, excluded: &HashSet<u32>) -> usize {
@@ -1572,18 +1654,14 @@ impl Scheduler {
             if self.prefix.evict(&mut self.blocks, &excluded) {
                 continue;
             }
-            let Some((&session, _)) = self
-                .parked
-                .iter()
-                .min_by_key(|&(&session, s)| (s.last_used, session))
-            else {
+            let Some(session) = self.next_evicted(|_| true) else {
                 return false;
             };
             let p = self.parked.get_mut(&session).expect("parked");
             // A recurrent state stands at the sequence's end: such a sequence goes whole.
-            let take = match p.state {
-                Some(_) => p.blocks.len(),
-                None => (need - self.blocks.free.len()).min(p.blocks.len()),
+            let take = match p.state.is_some() || p.host.is_some() {
+                true => p.blocks.len(),
+                false => (need - self.blocks.free.len()).min(p.blocks.len()),
             };
             let n_kv = p.n_kv;
             truncate(&mut self.blocks, p, (p.blocks.len() - take) * BLOCK_TOKENS);
@@ -1751,7 +1829,7 @@ impl Scheduler {
             .map(|(id, _)| id)
             .collect();
         for id in due {
-            let slot = self.take_slot(&mut plan.n_reclaimed);
+            let slot = self.take_slot(plan);
             let r = self.reqs.get_mut(&id).expect("request");
             match slot {
                 Some(slot) => {
@@ -1764,23 +1842,24 @@ impl Scheduler {
         }
     }
 
-    /// A free state slot, else the least recently parked sequence's, which goes whole (a Demand
-    /// reclaim, counted in `reclaimed`): its KV is no use without its state.
-    fn take_slot(&mut self, reclaimed: &mut u32) -> Option<u32> {
+    /// A free state slot, else a parked sequence's, in eviction order ([`Self::next_evicted`]).
+    /// With [`Self::state_size`] set and room under [`SPILL_BYTES`], its state moves to host memory
+    /// before the step ([`StepPlan::spills`]) and its KV stays, so its next turn loads the state
+    /// and goes on; else it goes whole (a Demand reclaim, counted in the plan): its KV is no use
+    /// without its state.
+    fn take_slot(&mut self, plan: &mut StepPlan) -> Option<u32> {
         if let Some(slot) = self.free_slots.pop() {
             return Some(slot);
         }
-        let (&session, _) = self
-            .parked
-            .iter()
-            .min_by_key(|&(&session, p)| (p.last_used, session))?;
-        let mut p = self.parked.remove(&session).expect("parked");
-        *reclaimed += p.blocks.len() as u32;
-        let id = self.reclaim_event(session, p.blocks.len(), p.n_kv, 0, ReclaimReason::Demand);
-        free(&mut self.blocks, &mut p);
-        p.tokens.append(&mut p.note.tail);
-        self.forget(session, p.note.turn, ReuseMiss::Reclaimed, id, p.tokens);
-        p.state
+        let session = self.next_evicted(|p| p.state.is_some())?;
+        if self.state_size > 0 && self.spill_room(&mut plan.n_reclaimed) {
+            let p = self.parked.get_mut(&session).expect("parked");
+            let slot = p.state.take().expect("a slot");
+            p.host = Some(Vec::new());
+            plan.spills.push((slot, session));
+            return Some(slot);
+        }
+        self.drop_parked(session, &mut plan.n_reclaimed)
     }
 
     /// The slot of the newest running snapshot, for a start that finds every other slot a running
@@ -2237,6 +2316,13 @@ impl Scheduler {
                 return true;
             };
             let id = self.waiting[at];
+            // A parked state this step copies to host memory loads on the next one.
+            let session = self.reqs[&id].session;
+            if (self.parked.get(&session))
+                .is_some_and(|p| p.host.as_ref().is_some_and(Vec::is_empty))
+            {
+                return false;
+            }
             // An activations request waits for a tap seat, and nothing behind it jumps the queue.
             if self.tapping > TAP_SEATS && !self.reqs[&id].activations.is_empty() {
                 let seated = self.running.iter();
@@ -2265,14 +2351,19 @@ impl Scheduler {
             self.waiting.remove(at);
             self.running.push(id);
             if self.state_slots > 0 {
-                // The parked state it took over, which a start at 0 resets.
-                let held = self.reqs.get_mut(&id).expect("request").seq.state.take();
-                let slot = (held.or_else(|| self.take_slot(&mut plan.n_reclaimed)))
+                // The parked state it took over, in its slot or in host memory; a start at 0
+                // resets it.
+                let seq = &mut self.reqs.get_mut(&id).expect("request").seq;
+                let held = seq.state.take();
+                let host = seq.host.take().filter(|_| start > 0);
+                let slot = (held.or_else(|| self.take_slot(plan)))
                     .unwrap_or_else(|| self.steal_snapshot());
                 let r = self.reqs.get_mut(&id).expect("request");
                 r.state_slot = Some(slot);
-                // A start past 0 with no parked state starts at a checkpoint.
-                if held.is_none() && start > 0 {
+                if let Some(state) = host {
+                    plan.loads.push((slot, Arc::new(state)));
+                } else if held.is_none() && start > 0 {
+                    // A start past 0 with no parked state starts at a checkpoint.
                     let block = r.seq.blocks[start / BLOCK_TOKENS - 1];
                     let state = self.prefix.checkpoint(block).expect("fit found it");
                     plan.loads.push((slot, state));
@@ -2426,7 +2517,7 @@ impl Scheduler {
         };
         // A recurrent state stands at the parked sequence's end: all of it or none.
         let session_reuse = match parked {
-            Some(p) if p.state.is_some() && session_reuse < p.n_kv => 0,
+            Some(p) if (p.state.is_some() || p.host.is_some()) && session_reuse < p.n_kv => 0,
             _ => session_reuse,
         };
         let mut chain = if self.eligible(r) {
@@ -2878,6 +2969,7 @@ impl Scheduler {
             }
             r.seq.tokens.truncate(r.seq.n_kv); // the last sampled token was never fed
             r.seq.last_used = now;
+            r.seq.awaits_tools = false;
             // A later turn of the session may have started (and parked) while this one ran.
             r.seq.note.turn = r.seq.note.turn.max(self.last_turn(r.session));
             if let Some(mut old) = self.parked.remove(&r.session) {
@@ -2890,12 +2982,8 @@ impl Scheduler {
                 // at most one pool's worth of references and therefore <= pool * 16 tokens.
                 let mut held: usize = self.parked.values().map(|p| p.blocks.len()).sum();
                 while held + r.seq.blocks.len() > self.blocks.total() {
-                    let session = *self
-                        .parked
-                        .iter()
-                        .min_by_key(|(session, p)| (p.last_used, **session))
-                        .expect("one sequence fits the pool")
-                        .0;
+                    let session =
+                        (self.next_evicted(|_| true)).expect("one sequence fits the pool");
                     let mut old = self.parked.remove(&session).expect("parked");
                     held -= old.blocks.len();
                     free(&mut self.blocks, &mut old);
@@ -3094,11 +3182,14 @@ mod tests {
                     "a snapshot off the running set"
                 );
                 assert!(r.seq.state.is_none(), "a request holds a parked state");
+                assert!(r.seq.host.is_none(), "a request holds a parked state");
                 slots.extend(r.state_slot);
                 slots.extend(r.snap);
             }
             for p in self.parked.values() {
-                assert_eq!(p.state.is_some(), self.state_slots > 0, "a parked state");
+                // In its slot or in host memory, never both.
+                let homes = usize::from(p.state.is_some()) + usize::from(p.host.is_some());
+                assert_eq!(homes, usize::from(self.state_slots > 0), "a parked state");
                 slots.extend(p.state);
             }
             slots.sort_unstable();
@@ -4192,8 +4283,13 @@ mod tests {
             );
         }
         // Each row's state slot holds exactly the tokens before its first position, after the
-        // loads and copies (which run before the step) and the resets at position 0. A
-        // checkpoint's bytes are the tokens its state was fed.
+        // spills, loads and copies (which run before the step, in that order) and the resets at
+        // position 0. A checkpoint's bytes are the tokens its state was fed.
+        for &(slot, session) in &plan.spills {
+            let fed = s.shadow.get(&slot).map_or(&[][..], Vec::as_slice);
+            let bytes = fed.iter().flat_map(|t| t.to_le_bytes()).collect();
+            s.spilled(session, Some(bytes));
+        }
         for (slot, state) in &plan.loads {
             let fed = state
                 .chunks_exact(4)
@@ -4270,6 +4366,13 @@ mod tests {
             if let Some(slot) = p.state {
                 let state = s.shadow.get(&slot).map_or(&[][..], Vec::as_slice);
                 assert_eq!(state, &p.tokens[..p.n_kv], "a parked state");
+            }
+            if let Some(host) = &p.host {
+                let fed = host.chunks_exact(4);
+                let fed: Vec<u32> = fed
+                    .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+                    .collect();
+                assert_eq!(fed, p.tokens[..p.n_kv], "a parked state in host memory");
             }
         }
         plan
@@ -6259,5 +6362,127 @@ mod tests {
         assert_eq!(plan.counts(), (0, 2, 6));
         s.complete(&plan, [token(1), token(2)], 1);
         assert_eq!(s.schedule(&limits, 2).counts(), (2, 0, 0));
+    }
+
+    /// The tokens of conversation `c`: `n` of them, apart from every other conversation's.
+    fn conversation(c: u32, n: usize) -> Vec<u32> {
+        (0..n as u32).map(|i| 100 + c * 100_000 + i).collect()
+    }
+
+    /// Admits a turn of session `c`: `history` (which its next turn repeats) then a generation
+    /// prompt; history ends where the generation prompt starts.
+    fn agent_turn(s: &mut Scheduler, id: u64, c: u32, history: &[u32]) -> Receiver<EngineEvent> {
+        let mut prompt = history.to_vec();
+        prompt.extend([3, 4]);
+        let (mut r, rx, _) = req(id, prompt, 1, u64::from(c));
+        r.history_end = history.len();
+        s.admit(r);
+        rx
+    }
+
+    /// Four agents' 20k-token conversations on a hybrid with two state slots and one seat: each
+    /// turn's snapshot needs a slot that only the least recently parked conversation holds. Its
+    /// state moves to host memory and its KV stays, so every second turn reuses its whole history.
+    #[test]
+    fn four_long_conversations_resume_their_history() {
+        let mut s = Scheduler::new(8192);
+        s.set_state_slots(2);
+        s.state_size = 1;
+        let limits = lim(Policy::DecodeFirst, 1, 2048, 0.99);
+        let mut t = 0;
+        let first: Vec<_> = (1..=4).map(|c| conversation(c, 20_000)).collect();
+        let rx: Vec<_> = (1..=4)
+            .map(|c| agent_turn(&mut s, c as u64, c, &first[c as usize - 1]))
+            .collect();
+        run_all(&mut s, &limits, &[90], &mut t);
+        assert!(rx.iter().all(|rx| cached(rx) == 0));
+        let rx: Vec<_> = (1..=4)
+            .map(|c| {
+                let mut next = first[c as usize - 1].clone();
+                next.extend(conversation(c + 10, 1500));
+                agent_turn(&mut s, 10 + c as u64, c, &next)
+            })
+            .collect();
+        run_all(&mut s, &limits, &[90], &mut t);
+        let reused: Vec<_> = rx.iter().map(cached).collect();
+        assert_eq!(reused, [20_000; 4]);
+        s.check();
+    }
+
+    /// A start that takes the slot of a parked conversation whose own next turn waits behind it:
+    /// that turn starts only once the state is in host memory, a step later, and reuses its whole
+    /// history.
+    #[test]
+    fn a_spilled_session_waits_for_its_copy() {
+        let mut s = Scheduler::new(256);
+        s.set_state_slots(2);
+        s.state_size = 1;
+        let limits = lim(Policy::DecodeFirst, 2, 512, 0.99);
+        let mut t = 0;
+        let a = conversation(1, 64);
+        // Each parks the state at its end in its slot: both slots hold parked states, the first
+        // conversation's the older.
+        for (id, prompt) in [(1, a.clone()), (3, conversation(3, 64))] {
+            let (r, rx, _) = req(id, prompt, 1, id);
+            s.admit(r);
+            run_all(&mut s, &limits, &[90], &mut t);
+            assert_eq!(cached(&rx), 0);
+        }
+        let (r, _b, _) = req(2, conversation(2, 40), 1, 2);
+        s.admit(r);
+        let mut next = a.clone();
+        next.extend(conversation(11, 20));
+        let rx = agent_turn(&mut s, 4, 1, &next);
+        let plan = step(&mut s, &limits, &[90], &mut t);
+        assert_eq!(plan.spills.iter().map(|s| s.1).collect::<Vec<_>>(), [1]);
+        assert!(
+            !plan.prefill.iter().any(|p| p.0 == 4),
+            "it waits for the copy"
+        );
+        run_all(&mut s, &limits, &[90], &mut t);
+        assert_eq!(cached(&rx), 64);
+        s.check();
+    }
+
+    /// Among parked conversations, those whose last turn ended in tool calls are taken last: a
+    /// hybrid's slot and a dense model's KV both come from the oldest of the others first.
+    #[test]
+    fn tool_call_turns_are_evicted_last() {
+        let limits = lim(Policy::DecodeFirst, 4, 512, 0.99);
+        // A hybrid: three parked states in three slots, the oldest awaiting its tool results.
+        let mut s = Scheduler::new(256);
+        s.set_state_slots(3);
+        let mut t = 0;
+        for session in 1..=3 {
+            let (r, _rx, _) = req(session, conversation(session as u32, 32), 1, session);
+            s.admit(r);
+            run_all(&mut s, &limits, &[90], &mut t);
+        }
+        s.awaits_tools(1);
+        let (r, _rx, _) = req(4, conversation(4, 32), 1, 4);
+        s.admit(r);
+        step(&mut s, &limits, &[90], &mut t);
+        assert_eq!(
+            (1..=3).map(|c| s.parked_tokens(c)).collect::<Vec<_>>(),
+            [32, 0, 32]
+        );
+        // A dense model: three parked sequences of two blocks in a pool of eight; a 48-token
+        // prompt needs three, so one block comes from the second, not the oldest.
+        let mut s = Scheduler::new(8);
+        let mut t = 0;
+        for session in 1..=3 {
+            let (r, _rx, _) = req(session, conversation(session as u32, 32), 1, session);
+            s.admit(r);
+            run_all(&mut s, &limits, &[90], &mut t);
+        }
+        s.awaits_tools(1);
+        let (r, _rx, _) = req(4, conversation(4, 48), 1, 4);
+        s.admit(r);
+        step(&mut s, &limits, &[90], &mut t);
+        assert_eq!(
+            (1..=3).map(|c| s.parked_tokens(c)).collect::<Vec<_>>(),
+            [32, 16, 32]
+        );
+        s.check();
     }
 }

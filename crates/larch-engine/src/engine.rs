@@ -2204,6 +2204,7 @@ impl Engine {
         };
         e.warm_up();
         e.sched.set_state_slots(state_slots);
+        e.sched.state_size = (e.loaded.as_ref()).map_or(0, |l| l.model.state_size());
         e.sched.pace_decode(backend == Backend::Metal);
         e.sched.pin_mark = e.opts.pin_mark.unwrap_or(crate::sched::PIN_MARK);
         e.sched.guess_max = guess_max(&e.opts, e.loaded.as_ref().expect("loaded engine"));
@@ -2847,6 +2848,7 @@ impl Engine {
                 self.push(Tier::T0, &span);
             }
             Msg::Release(session) => self.sched.release_session(session),
+            Msg::AwaitsTools(session) => self.sched.awaits_tools(session),
             Msg::Pin(id, namespace, tokens, reply) => {
                 let _ = reply.send(self.pin_chain_of(id, namespace, tokens));
             }
@@ -3060,7 +3062,7 @@ impl Engine {
                 Msg::Reload(_, _, reply) => {
                     let _ = reply.send(Err(EngineError::NotReady(to)));
                 }
-                Msg::Release(_) | Msg::Shutdown => {}
+                Msg::Release(_) | Msg::AwaitsTools(_) | Msg::Shutdown => {}
             }
         }
         if std::env::var("LARCH_PREFIX_DIAGNOSTICS").is_ok_and(|v| v == "1") {
@@ -3592,6 +3594,7 @@ impl Engine {
             loaded.info.caps.device_sample = old_caps.device_sample;
             self.sched.reset_pool(loaded.info.deployment.kv_pool_blocks);
             self.sched.set_state_slots(loaded.model.state_slots());
+            self.sched.state_size = loaded.model.state_size();
             self.sched.guess_max = guess_max(&opts, &loaded);
             self.sched.configure_prefix_cache(if cache_compatible {
                 opts.prefix_cache_blocks
@@ -4191,6 +4194,20 @@ impl Engine {
             plan.cap_blocked = self.sched.cap_blocked(&lim);
         }
         let loaded = self.loaded.as_mut().expect("loaded engine");
+        // Before anything in the step writes a slot: the parked states whose slots it took go to
+        // host memory. One the host has no room for, or the model cannot copy, goes whole.
+        for (slot, session) in std::mem::take(&mut plan.spills) {
+            let copy = host_bytes(loaded.model.state_size()).map(|mut state| {
+                (loaded.model.save_state(&self.s, slot, &mut state)).map(|()| state)
+            });
+            match copy {
+                Some(Ok(state)) => self.sched.spilled(session, Some(state)),
+                None | Some(Err(KError::Unsupported | KError::InvalidArg)) => {
+                    self.sched.spilled(session, None)
+                }
+                Some(Err(e)) => return Err(e),
+            }
+        }
         // A rewound slot that sits this step out (parked, freed or waiting) goes home, so only the
         // last checker can still hold a spare and guesses + 1 of them always suffice.
         if loaded.model.state_slots() > 0 && self.opts.guessing() {

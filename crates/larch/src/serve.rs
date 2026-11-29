@@ -147,8 +147,8 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
         .iter()
         .map(|s| crate::knob::assignment(s))
         .collect::<Result<_>>()?;
-    // Stateless requests reuse a conversation's KV only through the prefix cache, so serve turns it
-    // on at the engine's cap (a quarter of the pool); LARCH_PREFIX_CACHE_BLOCKS still sets it.
+    // Conversations share their system prompt and tools through the prefix cache, so serve turns
+    // it on at the engine's cap (half the pool); LARCH_PREFIX_CACHE_BLOCKS still sets it.
     if !env::var("LARCH_PREFIX_CACHE_BLOCKS").is_ok_and(|v| v.parse::<usize>().is_ok()) {
         load.prefix_cache_blocks = usize::MAX;
     }
@@ -322,10 +322,10 @@ impl Server {
         Ok((tools, family.filter(|_| schema.is_none()), grammar, auto))
     }
 
-    /// Starts `p` on `tokens`; on a model with recurrent state, in the session of the conversation
-    /// they continue, so the engine resumes its kept state (see [`Convs`]). `history` is the length
-    /// of the chat history the
-    /// conversation's next request repeats (`Request::history_end`), 0 when that is not known. An
+    /// Starts `p` on `tokens` in the session of the conversation they continue, so the engine
+    /// resumes its kept KV and a hybrid model's state (see [`Convs`]). `history` is the length of
+    /// the chat history the conversation's next request repeats (`Request::history_end`), 0 when
+    /// that is not known. An
     /// Auto grammar (`auto`) past the DFA limit drops, as a schema without a regex does, so a client
     /// with a long tool list still gets answers.
     fn generate(
@@ -352,15 +352,6 @@ impl Server {
                 (r, _) => r,
             }
         };
-        // A model without recurrent state shares KV across requests through the prefix cache,
-        // which stateless requests feed and a kept session's release would withdraw.
-        if !self.keeps() {
-            return retry(
-                &|tokens, p| self.larch.generate(Prompt::Tokens(tokens), p),
-                tokens,
-                p,
-            );
-        }
         // Reserved under the lock, submitted outside it: a grammar compile must not hold up
         // every other request's start.
         let session =
@@ -379,16 +370,13 @@ impl Server {
             .done(&session, r.is_ok().then_some(kept));
         r
     }
-
-    /// Whether the model has recurrent state, which only a kept conversation session resumes.
-    fn keeps(&self) -> bool {
-        self.larch.runtime.engine.state_slots() > 0
-    }
 }
 
 /// The conversations [`Convs`] keeps an engine session for, least recently used first out. Each
 /// keeps its host-side history; its KV and a hybrid model's state stay in the engine's pool and
-/// state slots, which the engine reclaims least recently parked first when it needs the room.
+/// state slots (a state whose slot another needs moves to host memory), which the engine reclaims
+/// least recently parked first, a conversation awaiting its tool results last, when it needs the
+/// room.
 const CONVERSATIONS: usize = 16;
 
 /// A conversation's engine session and the prompt history its kept KV holds.
@@ -405,11 +393,14 @@ struct Conv {
 }
 
 /// Agent clients are stateless: each request resends the whole conversation. The engine shares
-/// KV across requests through its prefix cache, but a hybrid model's recurrent state cannot be cut
-/// back to a shared prefix, so on such a model it resumes only from a kept session parked where
-/// the next prompt goes on (`Request::history_end`). Each request there runs in the session of
-/// the conversation whose history its prompt repeats, token for token, and a prompt that repeats
-/// none starts a new one. A busy conversation is never picked, so parallel agents keep their own.
+/// KV across requests through its prefix cache, but that keeps whole blocks in at most half the
+/// pool, and a hybrid model's recurrent state cannot be cut back to a shared prefix, so a
+/// conversation resumes from a kept session parked where the next prompt goes on
+/// (`Request::history_end`), which keeps its whole history until the pool needs the room. Each
+/// request runs in the session of the conversation whose history its prompt repeats, token for
+/// token, and a prompt that repeats none starts a new one. A busy conversation is never picked, so
+/// parallel agents keep their own. A conversation that goes past [`CONVERSATIONS`] releases its
+/// session, which withdraws the prefix entries it published; the others keep their parked KV.
 #[derive(Default)]
 struct Convs {
     list: Vec<Conv>,
@@ -1171,7 +1162,7 @@ fn chat(server: &Server, raw: &[u8], conn: &TcpStream, out: &mut &TcpStream) -> 
         .map(openai_message)
         .collect::<Result<Vec<_>, _>>()?;
     let thinking = (schema.is_some() && server.thinks).then_some(false);
-    let (tokens, history) = render(server, messages, &tools, thinking, server.keeps())?;
+    let (tokens, history) = render(server, messages, &tools, thinking, true)?;
     let p = GenParams {
         max_tokens: max_tokens(
             server,
@@ -1579,7 +1570,7 @@ fn messages(
         Some(f) => return Err(bad(format!("output format {f} is not supported"))),
     };
     let (tokens, history, (tools, family, grammar, auto)) =
-        anthropic_prompt(server, req.prompt, schema, server.keeps())?;
+        anthropic_prompt(server, req.prompt, schema, true)?;
     let prompt_tokens = tokens.len();
     // 0 here is a cap the context could not hold: max_tokens refuses a 0 from the client.
     let cap = max_tokens(server, Some(req.max_tokens), prompt_tokens)?;
@@ -1732,6 +1723,7 @@ fn drive(
     mut piece: impl FnMut(Option<&str>) -> io::Result<()>,
 ) -> Result<Answer, Cut> {
     let (cancel, request) = (stream.handle.canceller(), stream.request_id());
+    let tool_wait = stream.tool_wait();
     // The stream blocks until the engine's next token, so it is read on a thread of its own and
     // every write stays on this one. It is never joined, so a client that leaves frees its
     // connection at once while the reader waits out the engine's step.
@@ -1746,6 +1738,10 @@ fn drive(
         }
     });
     let answer = answer(&events, request, family, tools, &mut piece);
+    // The client runs the tools and is back with their results in seconds.
+    if answer.as_ref().is_ok_and(|a| !a.calls.is_empty()) {
+        tool_wait();
+    }
     // At once: the reader holds the stream, and would drop it only at the engine's next event,
     // after a whole prefill.
     if answer.is_err() {
@@ -3586,6 +3582,35 @@ mod tests {
     #[test]
     fn dense_conversations_reuse_their_own_prompts() {
         conversations_reuse_their_own_prompts(larch_model::Arch::Llama);
+    }
+
+    /// A dense model's conversation parks in its own session as a hybrid's does, so each step
+    /// resumes at least its whole last history, and runs on inside a block where the prefix
+    /// cache, which keeps whole blocks only, would stop at the block before.
+    #[test]
+    fn dense_conversations_resume_their_whole_history() {
+        let (larch, tokenizer) = tiny_model(larch_model::Arch::Llama);
+        let f = Fixture::serving(larch, tokenizer);
+        let steps = claude_code_steps();
+        let (mut last, mut inside) = (None, 0);
+        for (round, body) in steps.iter().enumerate() {
+            let (_, end) = rendered(f.server, body);
+            let (prompt, cached, _) = ask(&f, body);
+            // A new question re-renders past replies, as in the test above.
+            let question = round == 2 || round + 1 == steps.len();
+            if let Some(history) = last
+                && !question
+            {
+                assert!(
+                    cached as usize >= history && cached < prompt,
+                    "step {round}: {cached} cached of {prompt}, history {history}"
+                );
+                inside += usize::from(!cached.is_multiple_of(16));
+            }
+            last = Some(end);
+        }
+        // The prefix cache reuses whole blocks only; a kept session runs on inside one.
+        assert!(inside > 0, "every step reused whole blocks only");
     }
 
     #[test]
