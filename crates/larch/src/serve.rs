@@ -73,6 +73,10 @@ const PING: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 /// MoE model short of memory moves expert layers to host memory before the context halves, so on
 /// a smaller GPU it can cost decode speed; `--set max_context=8192` keeps the old plan.
 const SERVE_CONTEXT: u32 = 32_768;
+/// Agents at once whose whole contexts serve's KV pool should hold in f16 pages before it takes
+/// q8_0 pages ([`larch_engine::EngineOptions::kv_q8_below`]): the replay's and llama.cpp's
+/// `-np 4` comparison. A device with room for them (a 64 GB Mac on the 35B) stays f16.
+const AGENT_CHATS: u32 = 4;
 /// `/v1/completions`' `max_tokens` when unset, as OpenAI and vLLM have it.
 const COMPLETION_TOKENS: u32 = 16;
 /// How far back `/api/status`'s throughput reaches, in buckets of [`BUCKET_MS`].
@@ -178,6 +182,18 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
     if !(load.knob_overrides.iter()).any(|(k, _)| *k == knob_id::MAX_CONTEXT) {
         load.context_floor = Some(load.max_context);
         load.max_context = SERVE_CONTEXT.max(load.max_context);
+    }
+    // Agents resend their whole conversation every turn, so what serve keeps of them is its KV
+    // pool: it takes the documents plan's share of what the headroom leaves (`--set
+    // kv_pool_fraction` still sets it). At 0.85 the 35B MoE on a 24 GB Mac left 121 MB of the
+    // pool's room unused while four agents' turns lost their history (29 Nov 2026).
+    load.kv_pool_fraction = larch_engine::DOC_POOL_FRACTION;
+    // A pool short of AGENT_CHATS whole contexts in f16 takes q8_0 pages (unless LARCH_KV_DTYPE
+    // chooses): on a 24 GB Mac the 35B's f16 pool held 33.5k tokens against four agents' 80k.
+    if env::var_os("LARCH_KV_DTYPE").is_none() {
+        let set = (load.knob_overrides.iter()).find(|(k, _)| *k == knob_id::MAX_CONTEXT);
+        let context = set.map_or(load.max_context, |&(_, v)| v as u32);
+        load.kv_q8_below = Some(AGENT_CHATS.saturating_mul(context));
     }
     // Bound before the weights load, so a taken port fails at once: under the supervisor a bind
     // that failed after the load would reload the whole model on every restart.

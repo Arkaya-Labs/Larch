@@ -1690,7 +1690,7 @@ impl Loaded {
             .config()
             .clone();
         // The pages the loader's plan priced, from the same probe.
-        let kv = kv_dtype(s, opts.kv_dtype, &mc).map_err(backend_err)?;
+        let mut kv = kv_dtype(s, opts.kv_dtype, &mc).map_err(backend_err)?;
         // The drafter's weights count as the model's: in what the load took.
         let drafter = match &opts.drafter {
             Some(path) if !opts.mtp() => {
@@ -1752,7 +1752,7 @@ impl Loaded {
         .min(mc.ctx_train);
         // The largest context that fit only without decode graphs, kept while smaller ones are tried.
         let mut first_fit = None;
-        let (dims, [ib, lb, sb], scratch, plan, graphs) = loop {
+        let (dims, [ib, lb, sb], scratch, mut plan, graphs) = loop {
             let dims = Dims::of(&mc, rows, max_context);
             let bytes = dims.bytes(seqs_cap);
             // A check's rows are logits rows, within the `seqs_cap` rows the step buffers start with.
@@ -1849,6 +1849,49 @@ impl Loaded {
                 },
             }
         };
+        // Short of `kv_q8_below` tokens in f16 pages, the pool takes Q8_0 pages where the backend
+        // has them, at the context the f16 plan chose. Eager steps only: the decode graphs' quota
+        // was planned beside the f16 pool.
+        if let Some(want) = opts.kv_q8_below
+            && kv == DType::F16
+            && !graphs
+            && u64::from(plan.kv_blocks) * (BLOCK_TOKENS as u64) < u64::from(want)
+            && kv_dtype(s, DType::Q8_0, &mc).map_err(backend_err)? == DType::Q8_0
+        {
+            let stream = if plan.stream_pool_bytes > 0 {
+                stream_want
+            } else {
+                0
+            };
+            let held = s.capture_arena_held();
+            let (ctx, f) = (max_context, opts.kv_pool_fraction);
+            let q8 = crate::fit::fit_seats(
+                &props,
+                free,
+                &mc,
+                ctx,
+                f,
+                scratch,
+                seats,
+                seats,
+                false,
+                held,
+                mapped,
+                stream,
+                checks,
+                DType::Q8_0,
+            );
+            if let Ok(q8) = q8
+                && q8.kv_blocks > plan.kv_blocks
+            {
+                eprintln!(
+                    "larch: {} KV tokens in f16 pages, short of {want}: {} in q8_0 pages",
+                    u64::from(plan.kv_blocks) * BLOCK_TOKENS as u64,
+                    u64::from(q8.kv_blocks) * BLOCK_TOKENS as u64,
+                );
+                (kv, plan) = (DType::Q8_0, q8);
+            }
+        }
         if !graphs {
             cfg.values[knob_id::DECODE_GRAPHS as usize] = 0.0;
         }

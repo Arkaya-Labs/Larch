@@ -703,6 +703,12 @@ pub struct EngineOptions {
     /// not a multiple of 32, loads F16 (`engine::kv_dtype`). LARCH_KV_DTYPE (`f16` or `q8_0`)
     /// initializes it.
     pub kv_dtype: DType,
+    /// Where `kv_dtype` is `DType::F16`: a pool of f16 pages that would hold fewer tokens than this
+    /// takes `DType::Q8_0` pages instead, on a backend that has them, so the same memory holds
+    /// about 1.9x the tokens. None (the default) keeps `kv_dtype`. `larch serve` sets it unless
+    /// LARCH_KV_DTYPE chooses: agents resend whole conversations, so a pool short of several of
+    /// them recomputes their history every turn, while a device with room keeps f16's accuracy.
+    pub kv_q8_below: Option<u32>,
     /// A power of two.
     pub ring_capacity: usize,
     /// Startup knob values (`--set k=v`).
@@ -875,6 +881,7 @@ impl EngineOptions {
                 Ok("q8_0") => DType::Q8_0,
                 _ => DType::F16,
             },
+            kv_q8_below: None,
             ring_capacity: larch_records::DEFAULT_CAPACITY,
             knob_overrides: Vec::new(),
             telemetry: TelemetryTier::T1,
