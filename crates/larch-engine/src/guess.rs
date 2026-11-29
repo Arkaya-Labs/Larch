@@ -138,6 +138,10 @@ enum Kind {
 pub(crate) struct Draft {
     kind: Kind,
     seats: Vec<Seat>,
+    /// The tokens each seat's cache holds, one a position: a request with no seat whose prompt
+    /// starts with a free or parked seat's (a prefix-cache hit of a session-less chat's next
+    /// turn) takes that seat over ([`Draft::sync`]).
+    held: Vec<Vec<u32>>,
 }
 
 /// MTP guesses a check tries when no cap is asked: llama.cpp's `--draft-max` default.
@@ -180,6 +184,7 @@ impl Draft {
                 d_model: i64::from(d_model),
             },
             seats: vec![Seat::Free; seats],
+            held: vec![Vec::new(); seats],
         })
     }
 
@@ -196,6 +201,7 @@ impl Draft {
         Ok(Draft {
             kind: Kind::Mtp { d, caches },
             seats: vec![Seat::Free; seats],
+            held: vec![Vec::new(); seats],
         })
     }
 
@@ -249,8 +255,9 @@ impl Draft {
     }
 
     /// Request `id`'s seat, its cache cut back to `start`, the first position its step feeds; a
-    /// new seat at position 0, or its session's parked one, else none.
-    fn sync(&mut self, id: u64, session: u64, start: u32) -> Option<usize> {
+    /// new seat at position 0, its session's parked one, or a free or parked seat holding the
+    /// request's first `start` tokens (`seq`, its tokens), else none.
+    fn sync(&mut self, id: u64, session: u64, start: u32, seq: &[u32]) -> Option<usize> {
         let at = self.seat(id).or_else(|| {
             let parked = (session != 0)
                 .then(|| {
@@ -270,7 +277,22 @@ impl Draft {
             // A parked turn's positions are this session's prompt as far as the KV it reuses.
             // ponytail: not checked token by token; a session whose history was edited just
             // guesses worse (a guess never changes output).
-            let i = parked.or_else(|| (start == 0).then(free).flatten())?;
+            // A session-less chat's next turn reuses its prompt's KV from the prefix cache, so
+            // it starts past 0 with no session: the seat whose tokens it continues takes it.
+            let prefix = &seq[..(start as usize).min(seq.len())];
+            let same = || {
+                (start > 0)
+                    .then(|| {
+                        (0..self.seats.len()).find(|&i| {
+                            !matches!(self.seats[i], Seat::Live { .. })
+                                && self.held[i].starts_with(prefix)
+                        })
+                    })
+                    .flatten()
+            };
+            let i = parked
+                .or_else(same)
+                .or_else(|| (start == 0).then(free).flatten())?;
             self.seats[i] = Seat::Live { id, session };
             Some(i)
         })?;
@@ -279,7 +301,9 @@ impl Draft {
             Kind::Dflash { caches, .. } => caches[at].truncate(start),
             Kind::Mtp { caches, .. } => caches[at].truncate(start),
         }
-        if self.len(at) < start {
+        let len = self.len(at);
+        self.held[at].truncate(len as usize);
+        if len < start {
             self.seats[at] = Seat::Free;
             return None;
         }
@@ -287,7 +311,7 @@ impl Draft {
     }
 
     /// Feeds request `id`'s committed rows of the step whose taps [`Self::taps`] described for
-    /// `n` rows: batch rows `rows`, from position `start`, holding `tokens` (the MTP block reads
+    /// `n` rows: batch rows `rows`, from position `start`, of its tokens `seq` (the MTP block reads
     /// them). `untapped`: the step ran without the drafter's taps, so the request loses its seat.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn observe(
@@ -299,18 +323,21 @@ impl Draft {
         start: usize,
         n: usize,
         rows: std::ops::Range<u32>,
-        tokens: &[u32],
+        seq: &[u32],
         untapped: bool,
     ) -> Result<(), KError> {
         if untapped {
             if let Some(i) = self.seat(id) {
                 self.seats[i] = Seat::Free;
+                self.held[i].clear();
             }
             return Ok(());
         }
-        let Some(i) = self.sync(id, session, start as u32) else {
+        let Some(i) = self.sync(id, session, start as u32, seq) else {
             return Ok(());
         };
+        let tokens = &seq[start..start + rows.len()];
+        self.held[i].extend_from_slice(tokens);
         match &mut self.kind {
             Kind::Dflash {
                 d,

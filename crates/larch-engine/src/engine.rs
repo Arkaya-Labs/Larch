@@ -4727,7 +4727,6 @@ impl Engine {
                 _ => st.sampled.iter().filter(|s| s.0 == id).count(),
             } as u32;
             let (session, untapped) = (r.parks_as(), !st.drafted);
-            let tokens = &r.seq.tokens[start..start + kept as usize];
             draft.observe(
                 &self.s,
                 &*loaded.model,
@@ -4736,7 +4735,7 @@ impl Engine {
                 start,
                 n,
                 first..first + kept,
-                tokens,
+                &r.seq.tokens,
                 untapped,
             )?;
         }
@@ -12687,6 +12686,49 @@ mod tests {
                     let draft = e.loaded.as_ref().unwrap().draft.as_ref().unwrap();
                     let live = draft.live();
                     assert!(draft.parked().is_empty());
+                    assert!(
+                        live.len() == 1 && live[0].1 as usize > reqs[0].prompt.len(),
+                        "{live:?}"
+                    );
+                    no_drift(&e);
+                }
+                let b = drive(&mut e, &[hb]).remove(0);
+                (vec![a, b], h.guess_stats())
+            };
+            let ((plain, _), (guessed, stats)) = (outs(None), outs(Some(0)));
+            same(&guessed, &plain);
+            assert!(stats.rounds > 0, "{stats:?}");
+        }
+
+        /// A session-less chat's next turn, whose prompt reuses its KV from the prefix cache, takes
+        /// over the free seat holding its first tokens instead of guessing without its drafter,
+        /// and decodes the same tokens as without guesses.
+        #[test]
+        fn dflash_seats_a_prefix_hit_without_a_session() {
+            let reqs = prompts(5);
+            let outs = |dflash: Option<u32>| {
+                let (mut e, h) = engine_with(
+                    Arch::Llama,
+                    0,
+                    Box::new(PromptLookup),
+                    64,
+                    false,
+                    dflash.map(Drafted::Dflash),
+                );
+                let first = reqs[0].clone();
+                assert_eq!((first.session, first.keep_kv), (0, false));
+                let a = drive(&mut e, &[h.submit(first.clone()).unwrap()]).remove(0);
+                let mut next = first.clone();
+                next.prompt.extend(&a.ids);
+                next.prompt.extend([3, 4, 5]);
+                let hb = h.submit(next).unwrap();
+                if dflash.is_some() {
+                    let draft = e.loaded.as_ref().unwrap().draft.as_ref().unwrap();
+                    assert!(draft.parked().is_empty() && draft.live().is_empty());
+                    // The first step feeds the turn past its cached prefix, onto the free seat.
+                    assert!(e.turn().unwrap());
+                    let draft = e.loaded.as_ref().unwrap().draft.as_ref().unwrap();
+                    let live = draft.live();
                     assert!(
                         live.len() == 1 && live[0].1 as usize > reqs[0].prompt.len(),
                         "{live:?}"
