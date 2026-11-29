@@ -709,6 +709,12 @@ pub struct EngineOptions {
     /// LARCH_KV_DTYPE chooses: agents resend whole conversations, so a pool short of several of
     /// them recomputes their history every turn, while a device with room keeps f16's accuracy.
     pub kv_q8_below: Option<u32>,
+    /// The most bytes of parked conversations' KV that may move out of the pool to unnamed files
+    /// (the OS's page cache, then disk) instead of being dropped when the pool needs their blocks;
+    /// a conversation's next turn loads its KV back instead of computing its history again. 0 (the
+    /// default) drops them as before. `larch serve` sets it: agents take turns, so the pool is
+    /// short of the waiting ones while others run.
+    pub kv_spill_bytes: usize,
     /// A power of two.
     pub ring_capacity: usize,
     /// Startup knob values (`--set k=v`).
@@ -882,6 +888,7 @@ impl EngineOptions {
                 _ => DType::F16,
             },
             kv_q8_below: None,
+            kv_spill_bytes: 0,
             ring_capacity: larch_records::DEFAULT_CAPACITY,
             knob_overrides: Vec::new(),
             telemetry: TelemetryTier::T1,

@@ -150,6 +150,29 @@ pub(crate) struct Seq {
     pub(crate) host: Option<Vec<u8>>,
     /// Its last turn ended in tool calls ([`Scheduler::awaits_tools`]): it is back in seconds.
     awaits_tools: bool,
+    /// Its KV moved out of the pool instead of going ([`Scheduler::spill_kv`]): `blocks` is
+    /// empty meanwhile, and its next turn loads it back before it starts.
+    pub(crate) kv: Option<KvSpill>,
+}
+
+/// A parked sequence's KV out of the pool: its `blocks` blocks of every layer, as the engine's
+/// `layer_download` lays them out, in `file` once the step that freed them copied them there (None
+/// until then).
+#[derive(Debug)]
+pub(crate) struct KvSpill {
+    pub(crate) blocks: usize,
+    pub(crate) file: Option<std::fs::File>,
+}
+
+/// A spilled sequence's KV the engine loads back before the step ([`Scheduler::kv_in`]): `file`'s
+/// blocks from `skip` of `total` into `blocks`; the first `skip` came from the prefix cache.
+#[derive(Debug)]
+pub(crate) struct KvLoad {
+    pub(crate) session: u64,
+    pub(crate) blocks: Vec<u32>,
+    pub(crate) skip: usize,
+    pub(crate) total: usize,
+    pub(crate) file: std::fs::File,
 }
 
 impl Seq {
@@ -827,6 +850,17 @@ pub(crate) struct Scheduler {
     /// Host memory spilled states may hold, set at load from what is free ([`SPILL_BYTES`] at
     /// most).
     pub(crate) spill_bytes: usize,
+    /// Bytes of one KV block across every layer, K and V: a parked sequence that reclaim takes
+    /// moves its KV out of the pool instead ([`Self::spill_kv`]), within [`Self::kv_spill_bytes`].
+    /// 0: it goes as before.
+    pub(crate) kv_block_bytes: usize,
+    /// The most bytes of parked KV out of the pool at once ([`crate::EngineOptions::kv_spill_bytes`]).
+    pub(crate) kv_spill_bytes: usize,
+    /// (session, blocks) whose KV the engine copies out before anything else in the step, then
+    /// reports with [`Self::kv_spilled`]. The blocks are already free here.
+    pub(crate) kv_out: Vec<(u64, Vec<u32>)>,
+    /// Spilled KV the engine loads back after [`Self::kv_out`]'s copies, before the step.
+    pub(crate) kv_in: Vec<KvLoad>,
     /// The slots no running request holds.
     free_slots: Vec<u32>,
     /// Proposes each decoding sequence's guesses.
@@ -947,6 +981,10 @@ impl Scheduler {
             state_slots: 0,
             state_size: 0,
             spill_bytes: SPILL_BYTES,
+            kv_block_bytes: 0,
+            kv_spill_bytes: 0,
+            kv_out: Vec::new(),
+            kv_in: Vec::new(),
             free_slots: Vec::new(),
             drafter: Box::<SuffixDrafter>::default(),
             draft: Vec::new(),
@@ -994,6 +1032,8 @@ impl Scheduler {
     pub(crate) fn reset_pool(&mut self, n_blocks: u32) {
         assert!(self.is_idle(), "pool reset requires drained requests");
         self.invalidate_prefix_cache();
+        self.kv_out.clear();
+        self.kv_in.clear();
         let mut parked: Vec<_> = self.parked.drain().collect();
         parked.sort_unstable_by_key(|&(session, _)| session);
         for (session, mut p) in parked {
@@ -1016,6 +1056,8 @@ impl Scheduler {
         let sessions: Vec<u64> = (self.parked.iter())
             .filter(|(_, p)| p.namespace.1 == 0 && p.generation == self.generation)
             .filter(|(_, p)| !p.host.as_ref().is_some_and(Vec::is_empty))
+            // KV out of the pool stays for reset_pool to drop: the carry copies blocks.
+            .filter(|(_, p)| p.kv.is_none())
             .map(|(&session, _)| session)
             .collect();
         let mut out: Vec<_> = (sessions.into_iter())
@@ -1615,6 +1657,139 @@ impl Scheduler {
         true
     }
 
+    /// Parked KV out of the pool now, in blocks.
+    fn kv_spilled_blocks(&self) -> usize {
+        (self.parked.values())
+            .filter_map(|p| p.kv.as_ref())
+            .map(|k| k.blocks)
+            .sum()
+    }
+
+    /// Moves `session`'s parked KV out of the pool, whole, instead of dropping it: its blocks go
+    /// free now ([`Self::kv_out`] names them for the engine to copy before the step writes them)
+    /// and its tokens, state and turn record stay, so its next turn loads the KV back
+    /// ([`Self::unspill_kv`]) instead of computing its history again. Blocks it shares (a system
+    /// prompt) are copied too, as the sequence's own. False, changing nothing, where spilling is
+    /// off, the sequence holds no KV, or [`Self::kv_spill_bytes`] has no room left for it.
+    fn spill_kv(&mut self, session: u64) -> bool {
+        let p = &self.parked[&session];
+        let n = p.blocks.len();
+        let held = self.kv_spilled_blocks() + n;
+        if self.kv_block_bytes == 0
+            || n == 0
+            || p.n_kv == 0
+            || p.kv.is_some()
+            // Loaded back this step: its blocks hold their KV only once the step's loads ran.
+            || self.kv_in.iter().any(|l| l.session == session)
+            || held.saturating_mul(self.kv_block_bytes) > self.kv_spill_bytes
+        {
+            return false;
+        }
+        let p = self.parked.get_mut(&session).expect("parked");
+        let blocks = std::mem::take(&mut p.blocks);
+        p.kv = Some(KvSpill {
+            blocks: n,
+            file: None,
+        });
+        for &b in &blocks {
+            self.blocks.release(b);
+        }
+        self.kv_out.push((session, blocks));
+        true
+    }
+
+    /// The engine copied (`Some`) or could not copy (`None`) the KV of `session`'s parked
+    /// sequence that [`Self::kv_out`] listed; one it could not goes as a reclaim would take it.
+    pub(crate) fn kv_spilled(&mut self, session: u64, file: Option<std::fs::File>) {
+        let Some(p) = (self.parked.get_mut(&session))
+            .filter(|p| p.kv.as_ref().is_some_and(|k| k.file.is_none()))
+        else {
+            return;
+        };
+        match file {
+            Some(file) => p.kv.as_mut().expect("spilled").file = Some(file),
+            None => {
+                self.drop_parked(session, &mut 0);
+            }
+        }
+    }
+
+    /// Loads request `id`'s parked KV back into the pool before it starts, where it went out
+    /// ([`Self::spill_kv`]): the blocks the prefix cache still holds for its tokens are shared
+    /// again, fresh blocks take the rest and [`Self::kv_in`] names them for the engine to fill. One
+    /// its prompt no longer follows (a hybrid's state stands at its end, so all of it) goes as a
+    /// reclaim; so does one the pool cannot hold while nothing runs. False while it must wait: its
+    /// copy out runs this step, or the pool is short while other requests run.
+    fn unspill_kv(&mut self, id: u64, reclaimed: &mut u32) -> bool {
+        let r = &self.reqs[&id];
+        let (session, ns) = (r.session, self.ns(r));
+        let Some(p) = self.parked.get(&session) else {
+            return true;
+        };
+        let Some(spill) = &p.kv else {
+            return true;
+        };
+        if spill.file.is_none() {
+            return false;
+        }
+        let lcp = (p.tokens.iter().zip(&r.seq.tokens))
+            .take_while(|(a, b)| a == b)
+            .count();
+        let recurrent = p.state.is_some() || p.host.is_some();
+        let useful = p.generation == self.generation
+            && p.namespace == ns
+            && if recurrent {
+                lcp >= p.n_kv && p.n_kv < r.seq.tokens.len()
+            } else {
+                lcp >= BLOCK_TOKENS
+            };
+        if !useful {
+            self.drop_parked(session, reclaimed);
+            return true;
+        }
+        let total = spill.blocks;
+        let mut chain = if self.prefix.capacity() > 0 {
+            self.prefix.lookup(p.namespace, &p.tokens)
+        } else {
+            Vec::new()
+        };
+        chain.truncate(total);
+        // Held before reclaiming, so the cache's eviction cannot take them meanwhile.
+        for &b in &chain {
+            self.blocks.retain(b);
+        }
+        let need = total - chain.len();
+        if self.blocks.free.len() < need && !self.reclaim_with(need, 0, reclaimed, false, true) {
+            for &b in &chain {
+                self.blocks.release(b);
+            }
+            if !self.running.is_empty() {
+                return false;
+            }
+            self.drop_parked(session, reclaimed);
+            return true;
+        }
+        self.prefix.touch(&chain);
+        let fresh: Vec<u32> = (0..need)
+            .map(|_| self.blocks.alloc().expect("reclaimed"))
+            .collect();
+        let p = self.parked.get_mut(&session).expect("parked");
+        let file = p.kv.take().and_then(|k| k.file).expect("copied out");
+        p.blocks = chain;
+        let skip = p.blocks.len();
+        p.blocks.extend(&fresh);
+        let p = &self.parked[&session];
+        self.blocks.completed(p, skip * BLOCK_TOKENS, p.n_kv);
+        self.kv_in.push(KvLoad {
+            session,
+            blocks: fresh,
+            skip,
+            total,
+            file,
+        });
+        true
+    }
+
     /// Blocks reclaimable without touching active readers or a proposed acquisition. Counting
     /// physical IDs (not references) makes feasibility checks transactional under sharing.
     fn reclaimable(&self, excluded: &HashSet<u32>) -> usize {
@@ -1647,6 +1822,20 @@ impl Scheduler {
     /// parked tail taken is a Demand reclaim for `work` tokens; its lost tokens move to the
     /// sequence's note.
     fn reclaim(&mut self, need: usize, work: usize, reclaimed: &mut u32, pin_read: bool) -> bool {
+        self.reclaim_with(need, work, reclaimed, pin_read, false)
+    }
+
+    /// [`Self::reclaim`]; with `spill`, a parked sequence it takes moves its KV out of the pool
+    /// where [`Self::spill_kv`] can, instead of going. Only a step's own reclaims spill: the engine
+    /// copies the freed blocks before anything in that step writes them.
+    fn reclaim_with(
+        &mut self,
+        need: usize,
+        work: usize,
+        reclaimed: &mut u32,
+        pin_read: bool,
+        spill: bool,
+    ) -> bool {
         let excluded = HashSet::new();
         // A pin goes cold only when that makes the room: blocks live requests hold are waited
         // for (or preempted) as without pins.
@@ -1664,9 +1853,12 @@ impl Scheduler {
             if self.prefix.evict(&mut self.blocks, &excluded) {
                 continue;
             }
-            let Some(session) = self.next_evicted(|_| true) else {
+            let Some(session) = self.next_evicted(|p| !p.blocks.is_empty()) else {
                 return false;
             };
+            if spill && self.spill_kv(session) {
+                continue;
+            }
             let p = self.parked.get_mut(&session).expect("parked");
             // A recurrent state stands at the sequence's end: such a sequence goes whole.
             let take = match p.state.is_some() || p.host.is_some() {
@@ -1700,7 +1892,9 @@ impl Scheduler {
             tokens.saturating_sub(seq.n_kv),
         );
         let pin_read = self.reqs[&id].reads_pin;
-        if need > self.blocks.free.len() && !self.reclaim(need, work, reclaimed, pin_read) {
+        if need > self.blocks.free.len()
+            && !self.reclaim_with(need, work, reclaimed, pin_read, true)
+        {
             return false;
         }
         for _ in 0..need {
@@ -2333,6 +2527,10 @@ impl Scheduler {
             {
                 return false;
             }
+            // KV moved out of the pool comes back first, so the start below reuses it.
+            if !self.unspill_kv(id, &mut plan.n_reclaimed) {
+                return false;
+            }
             // An activations request waits for a tap seat, and nothing behind it jumps the queue.
             if self.tapping > TAP_SEATS && !self.reqs[&id].activations.is_empty() {
                 let seated = self.running.iter();
@@ -2507,7 +2705,8 @@ impl Scheduler {
         let prompt = &r.seq.tokens;
         let parked = self.parked.get(&r.session);
         let session_reuse = parked.map_or(0, |p| {
-            if p.generation != self.generation || p.namespace != self.ns(r) {
+            // KV out of the pool counts once it is back ([`Self::unspill_kv`]).
+            if p.generation != self.generation || p.namespace != self.ns(r) || p.kv.is_some() {
                 return 0;
             }
             let lcp = p
@@ -2995,8 +3194,14 @@ impl Scheduler {
                 // at most one pool's worth of references and therefore <= pool * 16 tokens.
                 let mut held: usize = self.parked.values().map(|p| p.blocks.len()).sum();
                 while held + r.seq.blocks.len() > self.blocks.total() {
-                    let session =
-                        (self.next_evicted(|_| true)).expect("one sequence fits the pool");
+                    let session = (self.next_evicted(|p| !p.blocks.is_empty()))
+                        .expect("one sequence fits the pool");
+                    // Its KV out of the pool holds no reference: kept, not dropped.
+                    let n = self.parked[&session].blocks.len();
+                    if self.spill_kv(session) {
+                        held -= n;
+                        continue;
+                    }
                     let mut old = self.parked.remove(&session).expect("parked");
                     held -= old.blocks.len();
                     free(&mut self.blocks, &mut old);
@@ -3103,9 +3308,9 @@ mod tests {
                 .chain(self.parked.values());
             let mut counts = vec![0u32; self.blocks.total()];
             for seq in owned {
-                assert!(
-                    seq.n_kv <= seq.tokens.len() && seq.n_kv <= seq.blocks.len() * BLOCK_TOKENS
-                );
+                // A spilled sequence's KV is out of the pool whole ([`Scheduler::spill_kv`]).
+                let resident = seq.kv.as_ref().map_or(seq.blocks.len(), |k| k.blocks);
+                assert!(seq.n_kv <= seq.tokens.len() && seq.n_kv <= resident * BLOCK_TOKENS);
                 let mut seen = HashSet::new();
                 for (i, &block) in seq.blocks.iter().enumerate() {
                     assert!(
@@ -3172,7 +3377,11 @@ mod tests {
                     s.n_kv,
                     "a parked sequence holds exactly its fed tokens"
                 );
-                assert!(blocks_for(s.n_kv) <= s.blocks.len());
+                assert!(s.kv.is_some() || blocks_for(s.n_kv) <= s.blocks.len());
+                assert!(
+                    s.kv.is_none() || s.blocks.is_empty(),
+                    "spilled KV is out whole"
+                );
             }
             assert!(
                 self.parked.keys().all(|s| !self.released.contains(s)),
@@ -4316,6 +4525,12 @@ mod tests {
                 "running sequence {id} starved"
             );
         }
+        // KV out of the pool before anything else; this model tracks no KV bytes.
+        for (session, blocks) in std::mem::take(&mut s.kv_out) {
+            assert!(!blocks.is_empty(), "an empty spill");
+            s.kv_spilled(session, Some(tempfile::tempfile().unwrap()));
+        }
+        s.kv_in.clear();
         // Each row's state slot holds exactly the tokens before its first position, after the
         // spills, loads and copies (which run before the step, in that order) and the resets at
         // position 0. A checkpoint's bytes are the tokens its state was fed.
@@ -6441,6 +6656,55 @@ mod tests {
         let reused: Vec<_> = rx.iter().map(cached).collect();
         assert_eq!(reused, [20_000; 4]);
         s.check();
+    }
+
+    /// Four agents taking turns on a dense model whose pool holds one and a half of their
+    /// conversations: without spilling, each turn's start drops the parked conversation it needs
+    /// next; with parked KV moving out of the pool, every later turn reuses its whole history.
+    #[test]
+    fn agents_past_the_pool_resume_from_spilled_kv() {
+        let limits = lim(Policy::DecodeFirst, 1, 2048, 0.99);
+        let system = conversation(0, 2048);
+        let history = |c: u32, turns: usize| {
+            let mut h = system.clone();
+            for t in 0..turns {
+                h.extend(conversation(c * 10 + t as u32, 1024));
+            }
+            h
+        };
+        let run = |spill: bool| {
+            // Up to 5120 tokens of conversation each; 384 blocks = 6144 tokens.
+            let mut s = Scheduler::new(384);
+            s.configure_prefix_cache(256);
+            if spill {
+                (s.kv_block_bytes, s.kv_spill_bytes) = (1, usize::MAX);
+            }
+            let mut t = 0;
+            let mut reused = Vec::new();
+            for turn in 1..=3 {
+                for c in 1..=4u32 {
+                    let id = u64::from(turn as u32 * 10 + c);
+                    let rx = agent_turn(&mut s, id, c, &history(c, turn));
+                    run_all(&mut s, &limits, &[90], &mut t);
+                    if turn > 1 {
+                        reused.push(cached(&rx));
+                    }
+                }
+            }
+            s.check();
+            reused
+        };
+        let kept = run(true);
+        // Each later turn reuses its previous turn's whole prompt (its history then its two tokens).
+        for (i, &r) in kept.iter().enumerate() {
+            let turn = 2 + i / 4;
+            assert!(r as usize >= system.len() + 1024 * (turn - 1), "{kept:?}");
+        }
+        let dropped = run(false);
+        assert!(
+            dropped.iter().sum::<u32>() < kept.iter().sum::<u32>(),
+            "{dropped:?} against {kept:?}"
+        );
     }
 
     /// A start that takes the slot of a parked conversation whose own next turn waits behind it:

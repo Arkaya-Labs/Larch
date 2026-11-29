@@ -77,6 +77,10 @@ const SERVE_CONTEXT: u32 = 32_768;
 /// q8_0 pages ([`larch_engine::EngineOptions::kv_q8_below`]): the replay's and llama.cpp's
 /// `-np 4` comparison. A device with room for them (a 64 GB Mac on the 35B) stays f16.
 const AGENT_CHATS: u32 = 4;
+/// The most parked KV serve keeps on disk ([`larch_engine::EngineOptions::kv_spill_bytes`]): its
+/// 16 conversations at the 35B's 32k context in f16 pages are 10.7 GB, so the oldest of a full
+/// house go whole. On a 24 GB Mac four agents' KV past the pool is about 1 GB.
+const KV_SPILL_BYTES: usize = 8 << 30;
 /// `/v1/completions`' `max_tokens` when unset, as OpenAI and vLLM have it.
 const COMPLETION_TOKENS: u32 = 16;
 /// How far back `/api/status`'s throughput reaches, in buckets of [`BUCKET_MS`].
@@ -195,6 +199,9 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
         let context = set.map_or(load.max_context, |&(_, v)| v as u32);
         load.kv_q8_below = Some(AGENT_CHATS.saturating_mul(context));
     }
+    // Agents take turns, so the pool is short of the waiting ones while others run: their KV moves
+    // to disk instead of going, and comes back for their next turn.
+    load.kv_spill_bytes = KV_SPILL_BYTES;
     // Bound before the weights load, so a taken port fails at once: under the supervisor a bind
     // that failed after the load would reload the whole model on every restart.
     let listener = TcpListener::bind((opts.host.as_str(), opts.port))?;

@@ -30,6 +30,13 @@ Fixes for the Mac install.
   the load, at most 2 GiB) when another conversation needs its slot, so its KV stays. A conversation whose last turn ended in tool calls
   is evicted last, and an answered turn's prompt stays in the prefix cache after its conversation
   ends.
+- A waiting agent's KV moves to disk (unnamed temporary files, at most 8 GiB) when the pool needs
+  its blocks, and comes back for its next turn instead of the whole history being computed again.
+- `larch serve` holds more conversation on a small Mac: where the KV pool in f16 would hold fewer
+  than four whole contexts, it uses 8-bit (q8_0) KV pages, about 1.9x the tokens in the same
+  memory (`LARCH_KV_DTYPE=f16` keeps f16). Its pool also takes 95 % of the room after the headroom,
+  and a MoE whose weights map the file on Metal keeps 4 % of the GPU memory as headroom, not 5 %.
+  The 35B MoE on a 24 GB Mac holds 75,920 tokens at its 32k context, not 33,520.
 
 ### Engine
 - Mixture-of-experts models that keep some expert layers in system RAM beside an NVIDIA GPU run
