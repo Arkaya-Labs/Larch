@@ -8942,10 +8942,10 @@ mod tests {
             tap_seats: 0,
             tap_floats: 0,
         };
-        // The new buffers total 296219136 bytes, while net growth is only 263065600.
+        // The new buffers total 296228352 bytes, while net growth is only 263065600.
         // A free-memory figure just below the new total funds net growth but not the swap peak.
-        assert!(!dims.growth_fits(296_219_135, 64, 576, 0));
-        assert!(dims.growth_fits(296_219_136, 64, 576, 0));
+        assert!(!dims.growth_fits(296_228_351, 64, 576, 0));
+        assert!(dims.growth_fits(296_228_352, 64, 576, 0));
     }
 
     /// #107's growth rules merged with this branch's: an observed prefill grows only to the rows
