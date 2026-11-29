@@ -15,7 +15,9 @@ use rand_chacha::ChaCha8Rng;
 use rand_chacha::rand_core::SeedableRng;
 
 use crate::grammar::Live;
-use crate::guess::{Costs, Drafter, EXPLORE, Hits, PROBE_TOP, chained, expected};
+use crate::guess::{
+    Costs, Drafter, EXPLORE, Hits, PROBE_TOP, chained, cut_tree, expected, tree_order,
+};
 use crate::lifecycle::Completion;
 use crate::prefix::PrefixCache;
 use crate::suffix::SuffixDrafter;
@@ -900,6 +902,8 @@ pub(crate) struct Scheduler {
     draft_conf: Vec<f32>,
     /// The tree drafted beside `draft`: each guess's parent row.
     draft_tree: Vec<i32>,
+    /// The drafter's chance the target keeps each of the tree's guesses; empty when it gives none.
+    draft_chances: Vec<f32>,
     /// Whether checks may be draft trees ([`tree_checks`]): false once the backend refused one.
     pub(crate) trees: bool,
     /// The fewest guesses a tree takes where its sequence may take them (tests: a tiny random
@@ -1035,6 +1039,7 @@ impl Scheduler {
             draft: Vec::new(),
             draft_conf: Vec::new(),
             draft_tree: Vec::new(),
+            draft_chances: Vec::new(),
             trees: tree_checks(),
             #[cfg(test)]
             tree_min: 0,
@@ -2244,6 +2249,8 @@ impl Scheduler {
             && plan.probe == Some(id)
             && (self.costs).pick(rows, plan.guessed, plan.gain, PROBE_TOP, max, false) > 0;
         let mut treed = false;
+        // A tree's tokens a check emits on average, where its drafter estimated them.
+        let mut tree_gain = None;
         if k > 0 || probe {
             let want = k.max(1);
             self.draft.clear();
@@ -2258,25 +2265,38 @@ impl Scheduler {
             let suffix_ok = !(replayable && self.drafter.uses_history());
             // A greedy sequence's tree of the rows its check takes, in place of the chain. Not
             // with a repeat penalty: a tree row's penalty window would hold its siblings' tokens.
+            // A drafter that estimates its rows' chances is asked for all `max`, which the check
+            // is then sized by; else for the chain's `want`.
             if self.trees
                 && !probe
                 && r.sampling.temperature <= 0.0
                 && r.sampling.repeat_penalty == 1.0
             {
-                #[cfg(test)]
-                let want = want.max(self.tree_min).min(max);
-                let (tree, draft) = (&mut self.draft_tree, &mut self.draft);
+                let (tree, draft, chances) = (
+                    &mut self.draft_tree,
+                    &mut self.draft,
+                    &mut self.draft_chances,
+                );
                 tree.clear();
+                chances.clear();
+                let tokens = &r.seq.tokens;
                 treed = match d.as_deref_mut() {
-                    Some(d) => d.propose_tree(id, ns, &r.seq.tokens, want, draft, tree),
+                    Some(d) => d.propose_tree(id, ns, tokens, max, draft, tree, chances),
                     None => {
                         suffix_ok
-                            && self
-                                .drafter
-                                .propose_tree(id, ns, &r.seq.tokens, want, draft, tree)
+                            && (self.drafter)
+                                .propose_tree(id, ns, tokens, max, draft, tree, chances)
                     }
                 };
                 treed &= !self.draft.is_empty();
+                if treed && self.draft_chances.len() != self.draft.len() {
+                    #[cfg(test)]
+                    let want = want.max(self.tree_min).min(max);
+                    // Each parent comes before its row, so a preorder prefix is a tree.
+                    self.draft.truncate(want);
+                    self.draft_tree.truncate(want);
+                    self.draft_chances.clear();
+                }
             }
             if treed {
             } else if let Some(d) = d {
@@ -2311,8 +2331,32 @@ impl Scheduler {
             let text = (self.draft.iter()).take_while(|&&t| t & IMAGE_TOKEN == 0);
             let got = text.count();
             k = match (probe, self.draft_conf.is_empty()) {
-                // The tree's rows before any image row: each parent comes before its row.
-                _ if treed => got,
+                // The tree's rows before any image row (each parent comes before its row), its
+                // likeliest by the most tokens a check emits per measured ns.
+                _ if treed && self.draft_chances.is_empty() => got,
+                _ if treed => {
+                    let order = tree_order(&self.draft_tree[..got], &self.draft_chances[..got]);
+                    let sums: Vec<f64> = std::iter::once(1.0)
+                        .chain(order.iter().scan(1.0, |e, &(_, c)| {
+                            *e += f64::from(c);
+                            Some(*e)
+                        }))
+                        .collect();
+                    let n = (self.costs).pick_by(
+                        plan.decoding,
+                        plan.guessed,
+                        plan.gain,
+                        |k| sums[k],
+                        got,
+                        plan.explore,
+                    );
+                    // Tests size a tiny random drafter's trees past what its acceptance pays for.
+                    #[cfg(test)]
+                    let n = n.max(self.tree_min.min(got));
+                    let n = cut_tree(&mut self.draft, &mut self.draft_tree, &order[..n]);
+                    tree_gain = Some(sums[n]);
+                    n
+                }
                 (true, _) => got.min(want),
                 (false, true) => pick(a, got.min(want), plan.explore),
                 (false, false) => {
@@ -2348,9 +2392,10 @@ impl Scheduler {
         }
         r.conf.clear();
         r.conf.extend(self.draft_conf.iter().take(k));
-        plan.gain += match r.conf.is_empty() {
-            true => expected(a, k),
-            false => chained(&r.conf, r.hits.calibration(), k),
+        plan.gain += match (tree_gain, r.conf.is_empty()) {
+            (Some(e), _) => e,
+            (None, true) => expected(a, k),
+            (None, false) => chained(&r.conf, r.hits.calibration(), k),
         } - 1.0;
         k
     }

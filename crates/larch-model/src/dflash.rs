@@ -1004,8 +1004,9 @@ impl DflashDrafter {
     /// A DFlash2 draft tree of up to `most` rows (the anchor's and `most - 1` guesses) after
     /// `anchor`, as [`DflashDrafter::propose`] runs the block: Splash's best-first tree ([`tree`]),
     /// numbered in preorder, likeliest child first, so its likeliest path is rows 0, 1, 2, .. as far
-    /// as it goes. Each guess (rows 1..) with its parent row (0 = the anchor's). `Unsupported` for a
-    /// drafter without DFlash2's selector.
+    /// as it goes. Each guess (rows 1..) with its parent row (0 = the anchor's) and the estimated
+    /// chance the target keeps it (never above its parent's). `Unsupported` for a drafter without
+    /// DFlash2's selector.
     #[allow(clippy::too_many_arguments)]
     pub fn propose_tree(
         &self,
@@ -1016,7 +1017,7 @@ impl DflashDrafter {
         anchor: u32,
         before: &[u32],
         most: usize,
-    ) -> Result<(Vec<u32>, Vec<i32>), KError> {
+    ) -> Result<DraftTree, KError> {
         let (Some(v), Some(host)) = (self.sh.v2.as_ref(), self.v2.as_ref()) else {
             return Err(KError::Unsupported);
         };
@@ -1311,23 +1312,28 @@ struct BlockScores {
     sel: Vec<f32>,
 }
 
+/// A draft tree's guesses in preorder: their tokens, parent rows (0 = the anchor's, guess i is
+/// row i + 1) and estimated chances of being kept.
+pub type DraftTree = (Vec<u32>, Vec<i32>, Vec<f32>);
+
 /// `rows` of [`tree`] (row 0 the anchor) renumbered in preorder, each row's children in the order
-/// the tree drew them: each guess (rows 1..) with its new parent row.
-fn preorder(rows: &[(u32, u16)]) -> (Vec<u32>, Vec<i32>) {
+/// the tree drew them: each guess (rows 1..) with its new parent row and its chance.
+fn preorder(rows: &[(u32, u16, f32)]) -> DraftTree {
     let mut kids = vec![Vec::new(); rows.len()];
-    for (r, &(_, p)) in rows.iter().enumerate().skip(1) {
+    for (r, &(_, p, _)) in rows.iter().enumerate().skip(1) {
         kids[p as usize].push(r);
     }
-    let (mut tokens, mut parents) = (Vec::new(), Vec::new());
+    let (mut tokens, mut parents, mut chances) = (Vec::new(), Vec::new(), Vec::new());
     // (old row, its new parent), last first.
     let mut stack: Vec<(usize, i32)> = kids[0].iter().rev().map(|&r| (r, 0)).collect();
     while let Some((r, parent)) = stack.pop() {
         tokens.push(rows[r].0);
         parents.push(parent);
+        chances.push(rows[r].2);
         let at = parents.len() as i32;
         stack.extend(kids[r].iter().rev().map(|&k| (k, at)));
     }
-    (tokens, parents)
+    (tokens, parents, chances)
 }
 
 /// A tree step: (score, parent row, position, candidate).
@@ -1359,7 +1365,7 @@ fn log_tree(
     anchor: u32,
     before: &[u32],
     chain: &[(u32, f32)],
-    rows: &[(u32, u16)],
+    rows: &[(u32, u16, f32)],
 ) {
     use std::fmt::Write as _;
     use std::io::Write as _;
@@ -1370,7 +1376,7 @@ fn log_tree(
     line += "|";
     line += &join(&mut chain.iter().map(|c| c.0.to_string()));
     line += "|";
-    for (i, (t, p)) in rows.iter().enumerate().skip(1) {
+    for (i, (t, p, _)) in rows.iter().enumerate().skip(1) {
         let _ = write!(line, "{}{t}:{p}", if i > 1 { "," } else { "" });
     }
     line.push('\n');
@@ -1384,8 +1390,9 @@ fn log_tree(
 }
 
 /// The best-first tree of up to `most` rows Splash's draft_select_tree grows from DFlash2's
-/// candidates at temperature 0 with no lookup chain, as (token, parent row): row 0 the anchor (its
-/// parent itself), each later row's parent before it. At proposal position p each candidate's
+/// candidates at temperature 0 with no lookup chain, as (token, parent row, estimated chance the
+/// target keeps it): row 0 the anchor (its parent itself, chance 1), each later row's parent
+/// before it, the chances in the order the rows grew never rising. At proposal position p each candidate's
 /// chance after a predecessor candidate is the softmax over the position's `top_k` of its logit
 /// plus the selector's edge from that predecessor ([`select`]); a row draws its predecessor's
 /// [`TREE_CHILDREN`] likeliest, each estimated by the prior acceptance model, capped by what the
@@ -1402,7 +1409,7 @@ fn tree(
     vals: &[f32],
     sel: &[f32],
     most: usize,
-) -> Vec<(u32, u16)> {
+) -> Vec<(u32, u16, f32)> {
     let positions = sel.len() / rank;
     let cand = |p: usize, i: usize| ids[p * 64 + i];
     // prob[p][pred][i] and the pred's likeliest children, over the candidates that exist.
@@ -1481,7 +1488,7 @@ fn tree(
             entries.push((bound, row, p, drawn));
         }
     };
-    let mut rows = vec![(anchor, 0u16)];
+    let mut rows = vec![(anchor, 0u16, 1.0f32)];
     if positions > 0 {
         expand(&mut entries, 0, 0, 0, 1.0);
     }
@@ -1499,7 +1506,7 @@ fn tree(
         };
         entries[at].0 = f32::NEG_INFINITY;
         let row = rows.len() as u16;
-        rows.push((cand(p, i) as u32, parent));
+        rows.push((cand(p, i) as u32, parent, score));
         if p + 1 < positions {
             expand(&mut entries, row, p + 1, i, score);
         }
@@ -1549,10 +1556,12 @@ mod tests {
     /// become 1 <- 0, 3 <- 1, 5 <- 1, then 2 <- 0, 4 <- 2.
     #[test]
     fn a_tree_in_preorder() {
-        let rows = [(9, 0), (11, 0), (12, 0), (13, 1), (14, 2), (15, 1)];
-        let (tokens, parents) = preorder(&rows);
+        let rows =
+            [(9, 0), (11, 0), (12, 0), (13, 1), (14, 2), (15, 1)].map(|(t, p)| (t, p, t as f32));
+        let (tokens, parents, chances) = preorder(&rows);
         assert_eq!(tokens, [11, 13, 15, 12, 14]);
         assert_eq!(parents, [0, 1, 1, 0, 4]);
+        assert_eq!(chances, [11.0, 13.0, 15.0, 12.0, 14.0]);
     }
 
     /// The tree holds the anchor first, each row after its parent, at most `most` rows, and with
@@ -1580,9 +1589,17 @@ mod tests {
         assert_eq!(chain.len(), positions);
         let small = tree((rank, top_k), &host, 3, &ids, &vals, &sel, TREE_ROWS);
         assert!(small.len() <= TREE_ROWS && small.len() > positions);
-        assert_eq!(small[0], (3, 0));
-        for (i, &(_, parent)) in small.iter().enumerate().skip(1) {
+        assert_eq!(small[0], (3, 0, 1.0));
+        for (i, &(_, parent, chance)) in small.iter().enumerate().skip(1) {
             assert!(usize::from(parent) < i, "row {i} after its parent");
+            assert!(
+                chance > 0.0 && chance <= small[parent as usize].2,
+                "row {i}'s chance"
+            );
+            assert!(
+                chance <= small[i - 1].2,
+                "row {i} grew after a likelier row"
+            );
         }
         let all = tree((rank, top_k), &host, 3, &ids, &vals, &sel, 10_000);
         let (mut at, mut path) = (0u16, Vec::new());

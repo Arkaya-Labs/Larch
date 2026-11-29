@@ -35,8 +35,11 @@ pub trait Drafter {
 
     /// For a drafter that grows draft trees: a tree of up to `guesses` guesses after `tokens`
     /// (rows 1.., the last token's row 0), each guess in `out` with its parent row in `parents`
-    /// (0 = the last token's row, guess i is row i + 1, each after its parent), and true. False,
+    /// (0 = the last token's row, guess i is row i + 1, each after its parent), and true. A drafter
+    /// that estimates them puts each guess's chance of being kept in `chances` (none above its
+    /// parent's), which the scheduler sizes the check by; else it leaves `chances` empty. False,
     /// proposing nothing, for any other drafter.
+    #[allow(clippy::too_many_arguments)]
     fn propose_tree(
         &mut self,
         _id: u64,
@@ -45,6 +48,7 @@ pub trait Drafter {
         _guesses: usize,
         _out: &mut Vec<u32>,
         _parents: &mut Vec<i32>,
+        _chances: &mut Vec<f32>,
     ) -> bool {
         false
     }
@@ -520,6 +524,7 @@ impl Drafter for DraftStep<'_> {
         guesses: usize,
         out: &mut Vec<u32>,
         parents: &mut Vec<i32>,
+        chances: &mut Vec<f32>,
     ) -> bool {
         let dr = self.draft;
         let seated = dr
@@ -544,9 +549,10 @@ impl Drafter for DraftStep<'_> {
             before,
             guesses + 1,
         ) {
-            Ok((g, p)) => {
+            Ok((g, p, c)) => {
                 out.extend(g);
                 parents.extend(p);
+                chances.extend(c);
                 true
             }
             Err(KError::Unsupported) => false,
@@ -736,6 +742,59 @@ fn bucket(n: usize) -> usize {
 /// first miss ending it: 1 + a + ... + a^k.
 pub(crate) fn expected(a: f64, k: usize) -> f64 {
     (0..=k as i32).map(|i| a.powi(i)).sum()
+}
+
+/// A draft tree's guesses (`parents` in preorder as [`Drafter::propose_tree`] gives them) in the
+/// order a smaller check keeps them, as (row, chance): likeliest first, each chance capped by its
+/// parent's, the earlier row first among equal ones, so each row comes after its parent. A check
+/// of the first k emits 1 + their chances' sum tokens on average (Splash's VerifyBudget).
+pub(crate) fn tree_order(parents: &[i32], chances: &[f32]) -> Vec<(usize, f32)> {
+    let mut capped: Vec<f32> = Vec::with_capacity(chances.len());
+    for (&p, &c) in parents.iter().zip(chances) {
+        let up = match usize::try_from(p) {
+            Ok(0) => 1.0,
+            Ok(p) => capped.get(p - 1).copied().unwrap_or(0.0),
+            Err(_) => 0.0,
+        };
+        // f32::max takes 0 over a NaN.
+        capped.push(c.max(0.0).min(up));
+    }
+    let mut order: Vec<(usize, f32)> = capped.into_iter().enumerate().collect();
+    order.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    order
+}
+
+/// Cuts a draft tree (`tokens`, `parents` in preorder) to the rows of `keep` ([`tree_order`]'s
+/// first k), still in preorder, each parent renumbered; a row whose parent is not kept goes too.
+/// Returns how many it kept.
+pub(crate) fn cut_tree(
+    tokens: &mut Vec<u32>,
+    parents: &mut Vec<i32>,
+    keep: &[(usize, f32)],
+) -> usize {
+    let mut kept = vec![false; tokens.len()];
+    for &(r, _) in keep {
+        kept[r] = true;
+    }
+    // Each old row's new row number, 0 while not kept.
+    let mut new = vec![0i32; tokens.len()];
+    let mut n = 0;
+    for i in 0..tokens.len() {
+        let parent = match usize::try_from(parents[i]) {
+            Ok(0) => 0,
+            Ok(p) if p <= i && new[p - 1] > 0 => new[p - 1],
+            _ => continue,
+        };
+        if !kept[i] {
+            continue;
+        }
+        (tokens[n], parents[n]) = (tokens[i], parent);
+        n += 1;
+        new[i] = n as i32;
+    }
+    tokens.truncate(n);
+    parents.truncate(n);
+    n
 }
 
 /// The tokens a check of the first `k` guesses emits on average when guess i is kept with chance
@@ -965,6 +1024,33 @@ mod tests {
         assert_eq!(b, [0, 1, 2, 3, 3, 4, 4, 5, 5, 6, 6]);
         assert!((expected(0.5, 2) - 1.75).abs() < 1e-12);
         assert_eq!(expected(0.0, 8), 1.0);
+    }
+
+    /// A tree's rows by chance capped by their parent's, the earlier first among equal ones; a
+    /// cut keeps them in preorder with their parents renumbered, and drops a row cut off its parent.
+    #[test]
+    fn a_tree_cut_to_its_likeliest_rows() {
+        // Rows 1..=5 in preorder: 1 <- 0, 2 <- 1, 3 <- 1, 4 <- 0, 5 <- 4. Row 3 claims more than
+        // its parent, row 5 a NaN.
+        let parents = [0, 1, 1, 0, 4];
+        let chances = [0.6, 0.5, 0.9, 0.3, f32::NAN];
+        let order = tree_order(&parents, &chances);
+        assert_eq!(order, [(0, 0.6), (2, 0.6), (1, 0.5), (3, 0.3), (4, 0.0)]);
+        let tokens = vec![11, 12, 13, 14, 15];
+        let cut = |k: usize| {
+            let (mut t, mut p) = (tokens.clone(), parents.to_vec());
+            let n = cut_tree(&mut t, &mut p, &order[..k]);
+            assert_eq!((n, t.len(), p.len()), (k, k, k));
+            (t, p)
+        };
+        assert_eq!(cut(0), (vec![], vec![]));
+        assert_eq!(cut(2), (vec![11, 13], vec![0, 1]));
+        assert_eq!(cut(4), (vec![11, 12, 13, 14], vec![0, 1, 1, 0]));
+        assert_eq!(cut(5), (tokens.clone(), parents.to_vec()));
+        // Row 5 kept without its parent goes.
+        let (mut t, mut p) = (tokens.clone(), parents.to_vec());
+        assert_eq!(cut_tree(&mut t, &mut p, &[(0, 1.0), (4, 1.0)]), 1);
+        assert_eq!((t, p), (vec![11], vec![0]));
     }
 
     /// k maximises the step's expected tokens per ns: none when a check costs more than its rows

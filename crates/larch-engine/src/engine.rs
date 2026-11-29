@@ -12681,6 +12681,7 @@ mod tests {
                 guesses: usize,
                 out: &mut Vec<u32>,
                 parents: &mut Vec<i32>,
+                _: &mut Vec<f32>,
             ) -> bool {
                 let Some(full) = self
                     .0
