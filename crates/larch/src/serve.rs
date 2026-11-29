@@ -73,10 +73,6 @@ const PING: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 /// MoE model short of memory moves expert layers to host memory before the context halves, so on
 /// a smaller GPU it can cost decode speed; `--set max_context=8192` keeps the old plan.
 const SERVE_CONTEXT: u32 = 32_768;
-/// Agents at once whose whole contexts serve's KV pool should hold in f16 pages before it takes
-/// q8_0 pages ([`larch_engine::EngineOptions::kv_q8_below`]): the replay's and llama.cpp's
-/// `-np 4` comparison. A device with room for them (a 64 GB Mac on the 35B) stays f16.
-const AGENT_CHATS: u32 = 4;
 /// The most parked KV serve keeps on disk ([`larch_engine::EngineOptions::kv_spill_bytes`]): its
 /// 16 conversations at the 35B's 32k context in f16 pages are 10.7 GB, so the oldest of a full
 /// house go whole. On a 24 GB Mac four agents' KV past the pool is about 1 GB.
@@ -192,13 +188,11 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
     // kv_pool_fraction` still sets it). At 0.85 the 35B MoE on a 24 GB Mac left 121 MB of the
     // pool's room unused while four agents' turns lost their history (29 Nov 2026).
     load.kv_pool_fraction = larch_engine::DOC_POOL_FRACTION;
-    // A pool short of AGENT_CHATS whole contexts in f16 takes q8_0 pages (unless LARCH_KV_DTYPE
-    // chooses): on a 24 GB Mac the 35B's f16 pool held 33.5k tokens against four agents' 80k.
-    if env::var_os("LARCH_KV_DTYPE").is_none() {
-        let set = (load.knob_overrides.iter()).find(|(k, _)| *k == knob_id::MAX_CONTEXT);
-        let context = set.map_or(load.max_context, |&(_, v)| v as u32);
-        load.kv_q8_below = Some(AGENT_CHATS.saturating_mul(context));
-    }
+    // KV stays in f16 pages even where the pool holds fewer agents' contexts than q8_0 pages
+    // would (LARCH_KV_DTYPE=q8_0 chooses those): Metal's NAX prompt attention reads f16 pages
+    // only, 69 ms a layer call against 290 ms on q8_0 pages at 1,600 rows over 20k positions
+    // (M5, the 35B MoE, 29 Nov 2026), and the agents past the pool wait on disk (below).
+    // Revisit when a NAX kernel reads q8_0 pages.
     // Agents take turns, so the pool is short of the waiting ones while others run: their KV moves
     // to disk instead of going, and comes back for their next turn.
     load.kv_spill_bytes = KV_SPILL_BYTES;
