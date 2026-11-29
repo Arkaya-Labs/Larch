@@ -39,7 +39,7 @@ use crate::guess::{Draft, DraftStep, drafted};
 use crate::sample::{CANDIDATES, Row, check, top};
 use crate::sched::{
     BLOCK_TOKENS, Denied, Limits, Logit, PinnedChain, Policy, Sampled, Scheduler, Seq, StepPlan,
-    TAP_SEATS,
+    Suspended, TAP_SEATS,
 };
 use crate::suffix::SuffixDrafter;
 use crate::{
@@ -579,6 +579,11 @@ pub(crate) struct Engine {
     drafter_switch: DrafterSwitch,
     /// A reload carries parked sessions ([`Engine::carry_out`]); off for the drafter's way back.
     carry_parked: bool,
+    /// The next same-model reload carries the started requests mid-answer, as the drafter
+    /// switch's way off asks ([`Engine::switch_drafter`]).
+    carry_started: bool,
+    /// The started requests that reload takes across, between its copy and its load.
+    started: Vec<Started>,
 }
 
 /// Steps in a row whose queue waited on memory ([`Engine::watch_pressure`]): from `since` (ns),
@@ -904,6 +909,16 @@ struct Carry {
     state: Vec<u8>,
     /// A pinned chain's, not a session's: `session` and `state` are then unused.
     pin: Option<CarriedPin>,
+}
+
+/// A started request a same-model reload carries mid-answer ([`Engine::carry_out`]): K then V of
+/// each of its blocks, layer by layer, its recurrent state and its snapshot's. Without a KV copy
+/// it recomputes its tokens on the new load.
+struct Started {
+    s: Suspended,
+    kv: Vec<u8>,
+    state: Vec<u8>,
+    snap: Vec<u8>,
 }
 
 /// What a carried pinned chain brings back besides its blocks ([`Scheduler::carry_pinned`]).
@@ -2303,6 +2318,8 @@ impl Engine {
             pressure: None,
             drafter_switch: DrafterSwitch::default(),
             carry_parked: true,
+            carry_started: false,
+            started: Vec::new(),
             opts,
         };
         e.warm_up();
@@ -3253,6 +3270,19 @@ impl Engine {
         &mut self,
         ram: Vec<PinnedChain>,
     ) -> Result<(Option<CarryKey>, Vec<Carry>), KError> {
+        // The drafter switch's started requests leave the plan, copied or not: the pool resets
+        // under them, and `carry_in` (or the reload's end) puts them back.
+        if std::mem::take(&mut self.carry_started) {
+            let started = self.sched.suspend().into_iter();
+            self.started = started
+                .map(|s| Started {
+                    s,
+                    kv: Vec::new(),
+                    state: Vec::new(),
+                    snap: Vec::new(),
+                })
+                .collect();
+        }
         // Not from a file (a custom loader's model): nothing tells its next load is the same.
         let Some(key) = carry_key(self.loaded.as_ref().expect("loaded engine")) else {
             return Ok((None, Vec::new()));
@@ -3266,6 +3296,40 @@ impl Engine {
             left = left.saturating_sub(2 * layers * pin.blocks.len() * block);
         }
         let l = self.loaded.as_ref().expect("loaded engine");
+        // Then the answers under way, before the parked sessions; one past the budget recomputes.
+        for st in &mut self.started {
+            let (blocks, slot, snap) = st.s.homes();
+            let kv_n = 2 * layers * blocks.len() * block;
+            let (state_n, snap_n) = (slot.map_or(0, |_| key.state), snap.map_or(0, |_| key.state));
+            if st.s.n_kv() == 0 || kv_n + state_n + snap_n > left {
+                continue;
+            }
+            let bufs = (|| Some((host_bytes(kv_n)?, host_bytes(state_n)?, host_bytes(snap_n)?)))();
+            let Some((mut kv, mut state, mut snapped)) = bufs else {
+                continue;
+            };
+            let copy = (|| {
+                for (slot, bytes) in [(slot, &mut state), (snap, &mut snapped)] {
+                    if let Some(slot) = slot {
+                        l.model.save_state(&self.s, slot, bytes)?;
+                    }
+                }
+                let per = 2 * blocks.len() * block;
+                for (layer, part) in kv.chunks_exact_mut(per.max(1)).enumerate() {
+                    layer_download(&self.s, (&l.k, &l.v), n_blocks, layer as u64, blocks, part)?;
+                }
+                Ok(())
+            })();
+            match copy {
+                Ok(()) => {
+                    left -= kv_n + state_n + snap_n;
+                    (st.kv, st.state, st.snap) = (kv, state, snapped);
+                }
+                Err(KError::Unsupported) => {}
+                // The parked sessions go with the pool, as below.
+                Err(e) => return Err(e),
+            }
+        }
         for pin in ram {
             let kv_n = 2 * layers * pin.blocks.len() * block;
             let Some(mut kv) = host_bytes(kv_n) else {
@@ -3478,6 +3542,45 @@ impl Engine {
         let l = self.loaded.as_mut().expect("rebuilt engine");
         let (layers, block) = kv_layout(l.model.config());
         let (n_blocks, state_n) = (self.sched.blocks.total() as u64, l.model.state_size());
+        // The answers under way first, running as they ran; one not copied, or that the new load
+        // has no room for, recomputes its tokens.
+        let mut started = std::mem::take(&mut self.started).into_iter();
+        while let Some(st) = started.next() {
+            let (blocks, slot, snap) = st.s.homes();
+            let sized = !st.kv.is_empty()
+                && st.kv.len() == 2 * layers * blocks.len() * block
+                && st.state.len() == slot.map_or(0, |_| state_n)
+                && st.snap.len() == snap.map_or(0, |_| state_n);
+            let lost = !same || !sized || st.s.n_kv() >= self.opts.max_context as usize;
+            let id = st.s.id();
+            let Some((blocks, slot, snap)) = self.sched.resume(st.s, lost) else {
+                continue;
+            };
+            let copy = (|| {
+                let per = 2 * blocks.len() * block;
+                for (layer, part) in st.kv.chunks_exact(per.max(1)).enumerate() {
+                    layer_upload(&self.s, (&l.k, &l.v), n_blocks, layer as u64, &blocks, part)?;
+                }
+                for (slot, bytes) in [(slot, &st.state), (snap, &st.snap)] {
+                    if let Some(slot) = slot {
+                        l.model.load_state(&self.s, slot, bytes)?;
+                    }
+                }
+                Ok(())
+            })();
+            match copy {
+                Ok(()) => {}
+                Err(KError::InvalidArg | KError::Unsupported) => self.sched.unresume(id),
+                Err(e) => {
+                    self.sched.unresume(id);
+                    started.for_each(|st| {
+                        self.sched.resume(st.s, true);
+                    });
+                    self.drop_carry(carried);
+                    return Err(e);
+                }
+            }
+        }
         let mut carried = carried.into_iter();
         while let Some(c) = carried.next() {
             if let Some(pin) = c.pin {
@@ -3803,6 +3906,12 @@ impl Engine {
             }
             Ok(true)
         }));
+        // The started requests a failed reload took out and did not put back: to the queue, to
+        // recompute on what loads next or hear the fault with the rest.
+        self.carry_started = false;
+        for st in std::mem::take(&mut self.started) {
+            self.sched.resume(st.s, true);
+        }
         let (resume, response) = match result {
             Ok(Ok(true)) => (true, Ok(())),
             Ok(Ok(false)) => (false, Err(EngineError::NotReady(HealthState::Draining))),
@@ -4218,8 +4327,9 @@ impl Engine {
     }
 
     /// Starts the drafter switch's hold at `now` (ns) once the memory pressure of a switchable
-    /// load with its drafter on has lasted [`DEMAND_UP_NS`]: new requests wait for the started
-    /// ones to end ([`Self::drafter_ready`]). With the drafter off, it times how long at most one
+    /// load with its drafter on has lasted [`DEMAND_UP_NS`]: new requests wait for the reload,
+    /// and the started ones for it to carry them or for their ends ([`Self::drafter_ready`]).
+    /// With the drafter off, it times how long at most one
     /// request runs or waits. A block ends a hold and restarts that clock.
     fn watch_drafter(&mut self, now: u64) {
         if self.drafter_blocked() {
@@ -4249,7 +4359,8 @@ impl Engine {
         }
     }
 
-    /// Whether the drafter switch runs now: off once its hold finds no started request; back on
+    /// Whether the drafter switch runs now: off once its hold finds no started request, or every
+    /// started one can go across the reload mid-answer ([`Scheduler::can_suspend`]); back on
     /// once [`Self::drafter_back_due`] and nothing runs. A hold past its deadline releases the
     /// queue, and the next waits [`DRAFTER_RETRY_NS`].
     fn drafter_ready(&mut self) -> bool {
@@ -4257,7 +4368,7 @@ impl Engine {
         let Some(by) = self.drafter_switch.hold_by else {
             return self.drafter_back_due() && self.sched.is_idle();
         };
-        if !self.sched.started() {
+        if !self.sched.started() || self.sched.can_suspend() {
             return true;
         }
         if now > by {
@@ -4278,8 +4389,9 @@ impl Engine {
     }
 
     /// Reloads for the drafter switch, as [`Self::switch_seats`] does: the queue and requests
-    /// submitted meanwhile wait out the load, then run on the new plan. Going off, parked sessions
-    /// keep their KV where the reload can carry them. Coming back, it loads the drafter it took
+    /// submitted meanwhile wait out the load, then run on the new plan. Going off, the started
+    /// requests go across mid-answer and parked sessions keep their KV, where the reload can carry
+    /// them (a started one it cannot recomputes its tokens). Coming back, it loads the drafter it took
     /// off and carries none: a carried session's next turn would start past its drafter cache and
     /// guess without it to the end, so it reads its history again instead and fills the cache.
     /// A load that fails before the teardown keeps the old plan and ends switching for the engine,
@@ -4299,16 +4411,22 @@ impl Engine {
                 self.drafter_switch.off.clone().expect("drafter off");
             self.carry_parked = false;
         }
+        // Going off, the answers under way go across with their KV: 8 chats mid-answer on the M5
+        // never all ended within a hold (29 Nov), and recomputing them would hold every chat for
+        // their whole contexts' prefill.
+        self.carry_started = off && self.sched.started() && self.sched.can_suspend();
+        let (running, preempted) = (self.sched.n_running(), self.sched.tot.preemptions);
         let queued = self.sched.take_unstarted();
         self.sh.switching.store(true, Ordering::Release);
         // Loading has the same unbounded host/device setup as startup, not a step deadline.
         self.sh.watch.idle();
-        let reply = match self.sched.is_idle() {
+        let reply = match self.sched.is_idle() || self.carry_started {
             true => self.queue_reload(change),
             false => None,
         };
         let resume = reply.is_none() || self.rebuild();
         (self.carry_parked, self.drafter_switch.quiet_since) = (true, None);
+        self.carry_started = false;
         self.pressure = None;
         self.sh.switching.store(false, Ordering::Release);
         queued.into_iter().for_each(|r| self.sched.admit(r));
@@ -4319,7 +4437,12 @@ impl Engine {
                 self.drafter_switch.off = off.then_some(before);
                 let ms = t.elapsed().as_millis();
                 let guess = self.loaded.as_ref().map_or(0, |l| l.guess_chats);
-                eprintln!("larch_drafter_switch,{way},{ms},guess_chats={guess}");
+                // The answers under way it carried with their KV, and those it sent to recompute.
+                let lost = (self.sched.tot.preemptions - preempted) as usize;
+                let carried = running.saturating_sub(lost);
+                eprintln!(
+                    "larch_drafter_switch,{way},{ms},guess_chats={guess},carried={carried},recomputed={lost}"
+                );
             }
             r => {
                 // The old plan stands: its drafter options too.
@@ -11930,11 +12053,13 @@ mod tests {
         }
 
         /// A switchable load's drafter: a second of memory pressure holds the queue (a block
-        /// cancels the hold), a hold that outlives its deadline lets the queue go and the next
-        /// waits [`DRAFTER_RETRY_NS`], and once no started request remains a reload turns the
-        /// drafter off, carrying the parked session. Two minutes of one chat at most bring it
-        /// back, carrying no parked session. A load that fails before the teardown keeps the
-        /// drafter and ends switching.
+        /// cancels the hold), a hold that a started request no reload can carry outlives lets
+        /// the queue go and the next waits [`DRAFTER_RETRY_NS`], and otherwise a reload turns the
+        /// drafter off at once, carrying the parked session and the answer under way, which ends
+        /// as it does without the switch, recomputing nothing. Two minutes of one chat at most
+        /// bring it back, carrying no parked session. Off again with no host memory to copy to, the
+        /// answer recomputes its tokens and still ends the same. A load that fails before the
+        /// teardown keeps the drafter and ends switching.
         #[test]
         fn a_drafter_switch_goes_off_under_pressure_and_comes_back() {
             use crate::engine::{DEMAND_DOWN_NS, DRAFTER_RETRY_NS, Pressure, SWITCH_HOLD_NS};
@@ -11985,10 +12110,12 @@ mod tests {
                 "blocked"
             );
             e.sched.version = 0;
-            // A started request outlives the hold: the queue goes on, and no hold for 10 s.
+            // A started request no reload can carry (a pin read's, by its marks) outlives the
+            // hold: the queue goes on, and no hold for 10 s.
             let long = h.submit(Request::new(vec![1, 2, 3], 40)).unwrap();
             assert!(e.turn().unwrap());
             assert!(e.sched.started());
+            e.sched.set_pin_mark(long.id, 1 << 20);
             at(2 * s);
             press(&mut e);
             e.watch_drafter(2 * s);
@@ -12005,20 +12132,32 @@ mod tests {
             press(&mut e);
             e.watch_drafter(out + DRAFTER_RETRY_NS - 1);
             assert!(e.drafter_switch.hold_by.is_none(), "not again before 10 s");
-            drive(&mut e, &[long, held]);
-            // Pressure with nothing started: off in one turn, the parked session carried.
+            e.sched.set_pin_mark(long.id, 0);
+            let plain = drive(&mut e, &[long, held]).swap_remove(0).ids;
+            assert_eq!(plain.len(), 40);
+            // Pressure with an answer under way: off in one turn, the parked session and the
+            // answer carried, which recomputes nothing and ends as it did without the switch.
             let mut parked = Request::new(vec![1, 2, 3], 2);
             (parked.session, parked.keep_kv) = (7, true);
             drive(&mut e, &[h.submit(parked).unwrap()]);
             assert_eq!(e.sched.n_parked(), 1);
             let t = out + DRAFTER_RETRY_NS;
             at(t);
+            let mid = h.submit(Request::new(vec![1, 2, 3], 40)).unwrap();
+            for _ in 0..3 {
+                assert!(e.turn().unwrap());
+            }
+            let (preempted, recomputed) = (e.sched.tot.preemptions, e.sched.tot.recomputed_tokens);
             press(&mut e);
             assert!(e.turn().unwrap());
             assert!(e.loaded.as_ref().unwrap().draft.is_none() && e.opts.drafter.is_none());
             assert_eq!(e.drafter_switch.off, Some((Some(dflash.clone()), None)));
             assert_eq!(e.sched.n_parked(), 1, "carried");
+            assert_eq!(e.sched.n_running(), 1, "carried running");
             assert!(!e.sched.hold && h.health().state == HealthState::Ready);
+            assert_eq!(drive(&mut e, &[mid])[0].ids, plain);
+            assert_eq!(e.sched.tot.preemptions, preempted);
+            assert_eq!(e.sched.tot.recomputed_tokens, recomputed);
             // At most one chat for two minutes brings it back, carrying no parked session.
             drive(&mut e, &[h.submit(Request::new(vec![4, 5], 2)).unwrap()]);
             assert_eq!(e.drafter_switch.quiet_since, Some(t));
@@ -12031,6 +12170,25 @@ mod tests {
             assert_eq!(e.opts.drafter.as_ref(), Some(&dflash));
             assert!(e.drafter_switch.off.is_none());
             assert_eq!(e.sched.n_parked(), 0, "none carried back");
+            // Off with no host memory to copy to: the answer under way recomputes.
+            e.opts.carry_bytes = Some(0);
+            e.loaded.as_mut().unwrap().switchable = true;
+            let mid = h.submit(Request::new(vec![1, 2, 3], 40)).unwrap();
+            for _ in 0..3 {
+                assert!(e.turn().unwrap());
+            }
+            let preempted = e.sched.tot.preemptions;
+            let t = t + DEMAND_DOWN_NS;
+            press(&mut e);
+            assert!(e.turn().unwrap());
+            assert!(e.loaded.as_ref().unwrap().draft.is_none(), "off again");
+            assert_eq!(e.sched.tot.preemptions, preempted + 1, "recomputes");
+            assert_eq!(drive(&mut e, &[mid])[0].ids, plain);
+            e.opts.carry_bytes = None;
+            drive(&mut e, &[h.submit(Request::new(vec![4, 5], 2)).unwrap()]);
+            at(t + DEMAND_DOWN_NS);
+            assert!(e.turn().unwrap());
+            assert!(e.loaded.as_ref().unwrap().draft.is_some(), "back again");
             // A load that fails before the teardown (no file) keeps the drafter and the queue.
             e.loaded.as_mut().unwrap().switchable = true;
             std::fs::remove_file(&e.opts.model).unwrap();
