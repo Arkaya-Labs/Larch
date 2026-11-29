@@ -896,3 +896,65 @@ fn inkling_image_oracle() {
     assert!(embd_ok, "embeddings past their bounds");
     assert!(all_ok, "logits past the oracle's bound");
 }
+
+/// Inkling 2's image chats rendered as larch renders them (the GGUF's template, then
+/// [`split_media`](larch_model::inkling_vision::split_media), then each piece tokenised with the
+/// projector's marker before an image, as the facade's `encode_images` does) are llama.cpp's: the same
+/// text and the same tokens as a `llama-logits --mmproj` dump of the same chats.
+/// LARCH_VISION_PROMPTS is the prompts file (`tools/llama-logits/images/prompts-inkling.jsonl`), and
+/// LARCH_VISION_ORACLE and LARCH_VISION_MODEL as [`inkling_image_oracle`]'s.
+#[test]
+#[ignore = "needs Inkling 2 Mini and a llama-logits dump: LARCH_VISION_*"]
+fn inkling_image_chat_is_llama_cpps() {
+    use larch_model::inkling_vision::{IMAGE_BEGIN, split_media};
+    use larch_model::oracle::IMAGE_ROW;
+    use larch_model::{ChatTemplate, ToolMessage};
+
+    let var =
+        |k: &str| PathBuf::from(std::env::var(k).unwrap_or_else(|_| panic!("{k} is not set")));
+    let (dir, model) = (var("LARCH_VISION_ORACLE"), var("LARCH_VISION_MODEL"));
+    let d = Dump::read(
+        BufReader::new(File::open(dir.join("reference.jsonl")).unwrap()),
+        &oracle::sha256(&model).unwrap(),
+    )
+    .unwrap();
+    let file = File::open(&model).unwrap();
+    let g = Gguf::read(BufReader::new(&file), file.metadata().unwrap().len()).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let template = ChatTemplate::from_gguf(&g, &tok).unwrap();
+    let lines = std::fs::read_to_string(var("LARCH_VISION_PROMPTS")).unwrap();
+    const MEDIA: &str = "<__media__>";
+    let mark = "\u{FFFC}";
+    for (i, (line, p)) in lines.lines().zip(&d.prompts).enumerate() {
+        let j: serde_json::Value = serde_json::from_str(line).unwrap();
+        let messages: Vec<ToolMessage> = (j["messages"].as_array().unwrap().iter())
+            .map(|m| ToolMessage {
+                role: m["role"].as_str().unwrap().into(),
+                content: m["content"].as_str().unwrap().replace(MEDIA, mark),
+                tool_calls: Vec::new(),
+                tool_call_id: String::new(),
+            })
+            .collect();
+        let rendered = template
+            .render_tools_thinking(&messages, &[], true, None)
+            .unwrap();
+        let laid = split_media(&rendered, mark);
+        assert_eq!(laid.replace(mark, MEDIA), p.text, "prompt {i}: the text");
+        let parts: Vec<&str> = laid.split(mark).collect();
+        assert_eq!(parts.len(), p.images.len() + 1, "prompt {i}: its images");
+        let mut tokens = Vec::new();
+        for (k, part) in parts.iter().enumerate() {
+            let after = if k < p.images.len() { IMAGE_BEGIN } else { "" };
+            tokens.extend(tok.encode(&format!("{part}{after}"), k == 0));
+            if let Some(im) = p.images.get(k) {
+                assert_eq!(tokens.len(), im.at, "prompt {i}: image {k}'s place");
+                tokens.extend(std::iter::repeat_n(IMAGE_ROW, im.n));
+            }
+        }
+        assert_eq!(tokens, p.tokens, "prompt {i}: the tokens");
+    }
+    eprintln!(
+        "{} image chats render and tokenise as llama.cpp's",
+        d.prompts.len()
+    );
+}
