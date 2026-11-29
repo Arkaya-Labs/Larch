@@ -1417,6 +1417,115 @@ MMVQ_IDX("q4_k", 144)
 MMVQ_IDX("q5_k", 176)
 MMVQ_IDX("q6_k", 210)
 
+// mmvq_idx with each lane's weights decoded once for up to IDR_P of the expert's pairs (check steps and few-row
+// decode, Q3_K and Q4_K): the per-pair kernels redo the decode for every pair, and at 5-8 rows that work, not the
+// bytes, sets their time (M5, q36 check shapes, 28 Nov: 8 rows of 8 slots on 30 distinct experts cost what 64
+// distinct do). A simdgroup owns C columns of expert tg.y; lane group lane / 8 takes the (column, block) units g,
+// g + 4, ... of its C x k / 256, so all 32 lanes work at k 512. In a unit, lane lane % 8 holds 32 weights at the
+// positions mmvq1_q3_k_sum / mmvq1_q4_k_sum give it, in f32, and dots them with each pair's x. Out as mmvq_idx's.
+#define IDR_P 4
+static inline void idr_decode(bytes_in b, ushort vl, thread float* wv, int bytes) {
+  if (bytes == 110) {
+    const short hn = vl / 4, j = vl % 4;
+    const float d = h16(b + 108);
+    bytes_in s = b + 96;
+    for (short u = 0; u < 4; ++u) {
+      const short i = 8 * hn + 2 * u + j / 2;
+      const int sc = int((s[i % 8] >> (4 * (i / 8)) & 0xF) | (s[8 + i % 4] >> (2 * (i / 4)) & 3) << 4) - 32;
+      const float dl = d * float(sc);
+      for (short l = 0; l < 8; ++l) {
+        const uint q = b[32 + 32 * hn + 8 * j + l] >> (2 * u) & 3, h = b[8 * j + l] >> (4 * hn + u) & 1;
+        wv[8 * u + l] = dl * float(int(q) - (h ? 0 : 4));
+      }
+    }
+  } else {
+    const short iq = vl / 4, ir = vl % 4;
+    const float d = h16(b), dmin = h16(b + 2);
+    const short cs[4] = {short(2 * iq), short(2 * iq + 1), short(2 * iq + 4), short(2 * iq + 5)};
+    for (short gi = 0; gi < 4; ++gi) {
+      float sc, m;
+      scale_min_k4(cs[gi], b + 4, sc, m);
+      const float dl = d * sc, ml = dmin * m;
+      bytes_in q = b + 16 + 32 * (cs[gi] / 2) + 8 * ir;
+      for (short l = 0; l < 8; ++l) wv[8 * gi + l] = dl * float(cs[gi] & 1 ? q[l] >> 4 : q[l] & 0xF) - ml;
+    }
+  }
+}
+// This lane's x at the positions idr_decode's weights sit, in a block's 256.
+static inline void idr_x(device const half* xb, ushort vl, thread float* xv, int bytes) {
+  if (bytes == 110) {
+    device const half* y = xb + 128 * (vl / 4) + 8 * (vl % 4);
+    for (short u = 0; u < 4; ++u)
+      for (short l = 0; l < 8; ++l) xv[8 * u + l] = y[32 * u + l];
+  } else {
+    device const half* y = xb + 64 * (vl / 4) + 8 * (vl % 4);
+    const short o[4] = {0, 32, 128, 160};
+    for (short gi = 0; gi < 4; ++gi)
+      for (short l = 0; l < 8; ++l) xv[8 * gi + l] = y[o[gi] + l];
+  }
+}
+template <int BYTES, short C>
+kernel void mmvq_idr(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], device const uint* g [[buffer(2)]],
+                     bytes_in bias [[buffer(3)]], device uchar* out [[buffer(4)]], constant id_args& a [[buffer(5)]],
+                     uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                     ushort lane [[thread_index_in_simdgroup]]) {
+  const short gl = lane / 8;
+  const ushort vl = lane % 8;
+  const uint n0 = (tg.x * MMVQ1_SG + sg) * C, e = tg.y;
+  if (n0 >= a.n) return;  // the whole simdgroup
+  const uint p0 = g[e], p1 = g[e + 1], nb = a.k / 256;
+  if (p0 == p1) return;
+  device const uint* order = g + a.experts + 1;
+  bytes_in we = w + u64(e) * a.n * a.w_rs;
+  for (uint c0 = p0; c0 < p1; c0 += IDR_P) {
+    const short np = short(min(uint(IDR_P), p1 - c0));
+    device const half* xr[IDR_P];
+    uint qs[IDR_P];
+    for (short p = 0; p < IDR_P; ++p) {
+      qs[p] = order[c0 + min(short(p), short(np - 1))];
+      xr[p] = (device const half*)(x + qs[p] / a.slots * a.x_rs + qs[p] % a.slots * a.x_slot_rs);
+    }
+    float sum[IDR_P][C] = {};
+    for (uint u = gl; u < C * nb; u += 4) {
+      const uint c = u / nb, ib = u % nb, col = min(n0 + c, a.n - 1);  // a ragged tail recomputes column n - 1
+      float wv[32];
+      idr_decode(we + u64(col) * a.w_rs + ib * BYTES, vl, wv, BYTES);
+      for (short p = 0; p < IDR_P; ++p) {
+        if (p >= np) break;
+        float xv[32];
+        idr_x(xr[p] + ib * 256, vl, xv, BYTES);
+        float t = 0;
+        for (short l = 0; l < 32; ++l) t = fma(wv[l], xv[l], t);
+#pragma clang loop unroll(full)
+        for (short cc = 0; cc < C; ++cc) sum[p][cc] += cc == short(c) ? t : 0.0f;
+      }
+    }
+    for (short p = 0; p < IDR_P; ++p) {
+      if (p >= np) break;
+      const uint q = qs[p], r = q / a.slots, j = q % a.slots;
+      for (short c = 0; c < C; ++c) {
+        const uint n = min(n0 + c, a.n - 1);
+        float v = simd_sum(sum[p][c]);
+        if (a.has_bias) v += at<float>(bias, a.bias_rs, e * a.n + n);
+        if (lane || n0 + c >= a.n) continue;
+        if (a.weighted) {
+          ((device float*)out)[u64(q) * a.n + n] = v;
+        } else {
+          device uchar* o = out + r * a.out_rs + j * a.out_slot_rs;
+          if (a.out_f32)
+            ((device float*)o)[n] = v;
+          else
+            ((device half*)o)[n] = half(v);
+        }
+      }
+    }
+  }
+}
+template [[host_name("vv_mmvq_idr_q3_k")]] kernel decltype(mmvq_idr<110, MMVQ1_NR>) mmvq_idr<110, MMVQ1_NR>;
+template [[host_name("vv_mmvq_idrn_q3_k")]] kernel decltype(mmvq_idr<110, MMVQ1N_C>) mmvq_idr<110, MMVQ1N_C>;
+template [[host_name("vv_mmvq_idr_q4_k")]] kernel decltype(mmvq_idr<144, MMVQ1_NR>) mmvq_idr<144, MMVQ1_NR>;
+template [[host_name("vv_mmvq_idrn_q4_k")]] kernel decltype(mmvq_idr<144, MMVQ1N_C>) mmvq_idr<144, MMVQ1N_C>;
+
 typedef decltype(mmvq_mma<144, deq16_q4_k, 1>) mmvq_mma_t;
 template [[host_name("vv_mmvq_id1_q3_k")]] kernel decltype(mmvq_id1<110>) mmvq_id1<110>;
 template [[host_name("vv_mmvq_id1_q4_k")]] kernel decltype(mmvq_id1<144>) mmvq_id1<144>;

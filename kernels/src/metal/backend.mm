@@ -59,7 +59,9 @@ struct kernels {
   id<MTLComputePipelineState> mmvq_id1[DTYPES];  // Q3_K, Q4_K, Q5_K and Q6_K, nil for the others
   id<MTLComputePipelineState> mmvq_id1n[DTYPES];
   // Expert-major mmvq_id1 / mmvq_id1n (k from 1024, and under it) at 2 rows or more, LARCH_METAL_MOE_XM.
-  id<MTLComputePipelineState> mmvq_idx[2][DTYPES];  // the same formats, for experts under 1024 wide
+  id<MTLComputePipelineState> mmvq_idx[2][DTYPES];
+  // The same with each lane's weights decoded once for 4 pairs (Q3_K, Q4_K), LARCH_METAL_MOE_XR.
+  id<MTLComputePipelineState> mmvq_idr[2][DTYPES];  // the same formats, for experts under 1024 wide
   id<MTLComputePipelineState> attn_flash[3];                 // head_dim up to 64, 128 and 256
   // The simdgroup-matrix kernels for GPUs without the tensor API; nil when LARCH_METAL_SIMD_KERNELS=0.
   id<MTLComputePipelineState> gemm_qs[DTYPES], mmvq_id_mm_sg[DTYPES];
@@ -101,9 +103,12 @@ struct kernels {
 // LARCH_METAL_NAX_DENSE (default 1): Q8_0, Q4_K, Q5_K and Q6_K mmvq at 2-16 rows take vv_mmvq_nax_<format> (the
 //   nq3 NAX plan on GGUF blocks, macOS 26.2 and the tensor API); 0 keeps the mma, shared-x and tile kernels, for
 //   A/B timing.
-// LARCH_METAL_MOE_XM (default 1): per-pair mmvq_id at 2 rows or more (decode at several chats, a drafter's check
-//   steps) on Q3_K to Q6_K walks the pairs by expert (vv_mmvq_idx), so the pairs that share an expert read it once
-//   (q36 check steps at 8 rows: 47 distinct experts per 100 pairs; 8 chats 61); 0 keeps the per-pair grid.
+// LARCH_METAL_MOE_XR (default 1): per-pair mmvq_id at 2 rows or more (decode at several chats, a drafter's check
+//   steps) on Q3_K and Q4_K walks the pairs by expert and decodes each lane's weights once for 4 of them
+//   (vv_mmvq_idr): q36 check steps at 8 rows pick 47 distinct experts per 100 pairs (8 chats 61), and the
+//   per-pair kernels' time follows their decode work, not the bytes. 0 keeps the per-pair grid.
+// LARCH_METAL_MOE_XM (default 0): the expert walk without the shared decode (vv_mmvq_idx, Q3_K to Q6_K), where
+//   LARCH_METAL_MOE_XR does not run; for A/B timing (M5, 28 Nov: gate/up +2-4 %, down -4-8 %).
 // LARCH_METAL_ATTN_NAX (default 1): flash prefill at head_dim 64, 128 or 256 takes vv_attn_paged_nax (MLX's NAX
 //   attention over the paged pool, macOS 26.2 and the tensor API); 0 keeps vv_attn_flash, for A/B timing.
 // LARCH_METAL_ATTN_NAX_HM (default 0): 1 launches vv_attn_paged_nax with the q head as grid x (the _hm kernels),
@@ -111,7 +116,7 @@ struct kernels {
 struct feed {
   bool concurrent = true, commit = true, profile = false, simd_kernels = true, moe_prefetch = true, gdn_wide = true,
        moe_narrow = true, gdn_chunk = true, attn_nax = true, attn_nax_hm = false, mmvq_nax = false, mmvq_nax_raw = false,
-       nax_dense = true, moe_xm = true;
+       nax_dense = true, moe_xm = false, moe_xr = true;
 };
 static constexpr uint32_t first_commit = 32, commit_every = 128;
 struct mtl_device : larch_device {
@@ -197,7 +202,8 @@ static larch_status read_feed(feed* f) {
                                  std::pair{"LARCH_METAL_MMVQ_NAX", &f->mmvq_nax},
                                  std::pair{"LARCH_METAL_MMVQ_NAX_RAW", &f->mmvq_nax_raw},
                                  std::pair{"LARCH_METAL_NAX_DENSE", &f->nax_dense},
-                                 std::pair{"LARCH_METAL_MOE_XM", &f->moe_xm}}) {
+                                 std::pair{"LARCH_METAL_MOE_XM", &f->moe_xm},
+                                 std::pair{"LARCH_METAL_MOE_XR", &f->moe_xr}}) {
     const char* c = std::getenv(name);
     if (c && std::strcmp(c, "0") && std::strcmp(c, "1"))
       return vv_fail(LARCH_ERR_INVALID_ARG, std::string(name) + " must be 0 or 1");
@@ -464,6 +470,9 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
         if (fed.moe_xm)
           for (int nw = 0; nw < 2; ++nw)
             k.mmvq_idx[nw][t] = opt(std::string(nw ? "vv_mmvq_idxn_" : "vv_mmvq_idx_") + dtype_name[t], 32 * MMVQ1_SG);
+        if (fed.moe_xr && (t == LARCH_Q3_K || t == LARCH_Q4_K))
+          for (int nw = 0; nw < 2; ++nw)
+            k.mmvq_idr[nw][t] = opt(std::string(nw ? "vv_mmvq_idrn_" : "vv_mmvq_idr_") + dtype_name[t], 32 * MMVQ1_SG);
         k.moe_gu[t] = pipe(std::string("vv_moe_gu_") + dtype_name[t], 32 * MMVQ1_SG);
         if (fed.moe_narrow) k.moe_gu_n[t] = opt(std::string("vv_moe_gu_n_") + dtype_name[t], 32 * MMVQ1_SG);
       }
@@ -1416,7 +1425,9 @@ larch_status mmvq_id(larch_stream* vs, const larch_tensor* w_quant, const larch_
                       std::to_string(w.cols) + ", " + std::to_string(x.rows) + " rows");
       // Expert-major from 2 rows: vv_moe_group's lists, the pairs by expert, then (weighted) vv_moe_reduce.
       const bool nw = w.cols < 1024;
-      if (x.rows >= 2 && experts <= MOE_ROUTE_MAX && ks(vs).mmvq_idx[nw][w.dtype] && (!nw || ks(vs).mmvq_id1n[w.dtype])) {
+      const id<MTLComputePipelineState> xm =
+          ks(vs).mmvq_idr[nw][w.dtype] ? ks(vs).mmvq_idr[nw][w.dtype] : ks(vs).mmvq_idx[nw][w.dtype];
+      if (x.rows >= 2 && experts <= MOE_ROUTE_MAX && xm && (!nw || ks(vs).mmvq_id1n[w.dtype])) {
         const uint64_t lists = (uint64_t(experts + 1 + pairs) * 4 + 15) / 16 * 16;
         const uint64_t parts = weighted ? uint64_t(pairs) * uint64_t(n) * 4 : 0;
         if (s->moe_scratch.length < lists + parts) {  // work queued with the old one keeps it alive
@@ -1427,7 +1438,7 @@ larch_status mmvq_id(larch_stream* vs, const larch_tensor* w_quant, const larch_
         const arg lst{s->moe_scratch, 0, lists}, part{s->moe_scratch, lists, parts};
         groups(s, ks(vs).moe_group, {input(ids), lst}, a, 1, 256);
         const int64_t cols = MMVQ1_SG * (nw ? MMVQ1N_C : MMVQ1_NR);
-        groups(s, ks(vs).mmvq_idx[nw][w.dtype], {input(w), input(x), input(lst), input_or(b, at(w)), weighted ? part : at(o)},
+        groups(s, xm, {input(w), input(x), input(lst), input_or(b, at(w)), weighted ? part : at(o)},
                a, (n + cols - 1) / cols, 32 * MMVQ1_SG, experts);
         if (weighted) each(s, ks(vs).moe_reduce, {input(part), input(wt), at(o)}, a, n, x.rows);
         return;
