@@ -1396,6 +1396,15 @@ static void pair_hist(mtl_stream* s, const view& ids, uint32_t rows, uint32_t sl
   commit(s);
 }
 
+// mmvq_id's expert-major kernel for a per-pair call (LARCH_METAL_MOE_XR / XM), nil where the per-pair grid runs.
+id<MTLComputePipelineState> expert_major(larch_stream* vs, const mtl_stream* s, const view& w, int64_t rows,
+                                         int64_t experts) {
+  const bool nw = w.cols < 1024;
+  const id<MTLComputePipelineState> xm =
+      ks(vs).mmvq_idr[nw][w.dtype] ? ks(vs).mmvq_idr[nw][w.dtype] : ks(vs).mmvq_idx[nw][w.dtype];
+  return !s->check && rows >= 2 && experts <= MOE_ROUTE_MAX && (!nw || ks(vs).mmvq_id1n[w.dtype]) ? xm : nil;
+}
+
 // 4 simdgroups per threadgroup over w's columns, by (row, slot) pairs, or by rows when weighted.
 larch_status mmvq_id(larch_stream* vs, const larch_tensor* w_quant, const larch_tensor* x_f16,
                       const larch_tensor* ids_i32, const larch_tensor* bias_or_null,
@@ -1423,11 +1432,12 @@ larch_status mmvq_id(larch_stream* vs, const larch_tensor* w_quant, const larch_
         pair_hist(s, ids, u32(x.rows), u32(slots),
                   std::string(s->check ? "check " : "") + dtype_name[w.dtype] + " " + std::to_string(n) + "x" +
                       std::to_string(w.cols) + ", " + std::to_string(x.rows) + " rows");
-      // Expert-major from 2 rows: vv_moe_group's lists, the pairs by expert, then (weighted) vv_moe_reduce.
+      // Expert-major from 2 rows: vv_moe_group's lists, the pairs by expert, then (weighted) vv_moe_reduce. Not in
+      // drafter mode (exact checks), where a row's bits must be the one-row call's: vv_mmvq_idr sums in another
+      // order. The engine's fast checks (plain mmvq) take it.
       const bool nw = w.cols < 1024;
-      const id<MTLComputePipelineState> xm =
-          ks(vs).mmvq_idr[nw][w.dtype] ? ks(vs).mmvq_idr[nw][w.dtype] : ks(vs).mmvq_idx[nw][w.dtype];
-      if (x.rows >= 2 && experts <= MOE_ROUTE_MAX && xm && (!nw || ks(vs).mmvq_id1n[w.dtype])) {
+      const id<MTLComputePipelineState> xm = expert_major(vs, s, w, x.rows, experts);
+      if (xm) {
         const uint64_t lists = (uint64_t(experts + 1 + pairs) * 4 + 15) / 16 * 16;
         const uint64_t parts = weighted ? uint64_t(pairs) * uint64_t(n) * 4 : 0;
         if (s->moe_scratch.length < lists + parts) {  // work queued with the old one keeps it alive
@@ -1758,6 +1768,7 @@ larch_status fused_moe_gate_up(larch_stream* vs, const larch_tensor* gate_w, con
     const bool per_pair = s->check || pairs < MOE_GROUP_PAIRS * experts || experts > MOE_ROUTE_MAX ||
                           g.cols > 1024 * MOE_GROUP_T;
     if (!per_pair || g.dtype != u.dtype || g.rs != u.rs) throw unsupported("fused_moe_gate_up: not one per-pair format");
+    if (expert_major(vs, s, g, x.rows, experts)) throw unsupported("fused_moe_gate_up: the sequence walks by expert");
     const bool nq3 = g.dtype == LARCH_NQ3;
     const id<MTLComputePipelineState> narrow = g.cols < 1024 ? ks(vs).moe_gu_n[g.dtype] : nil;
     const id<MTLComputePipelineState> pso = narrow ? narrow : ks(vs).moe_gu[g.dtype];
