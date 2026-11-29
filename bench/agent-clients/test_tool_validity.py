@@ -94,6 +94,8 @@ class ToolValidity(unittest.TestCase):
         self.assertIn("not integer", tv.check({"query": "q", "max_results": True}, search))
         self.assertIn("not integer", tv.check({"query": "q", "max_results": 2.5}, search))
         self.assertIsNone(tv.check({"query": "q", "max_results": 3.0}, search))
+        # A valid JSON integer too large for a float is still an integer, not a request error.
+        self.assertIsNone(tv.check({"query": "q", "max_results": 10**400}, search))
 
     def test_a_rename_says_one_name(self):
         import random

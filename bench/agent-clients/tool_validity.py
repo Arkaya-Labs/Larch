@@ -122,7 +122,8 @@ def check(value, schema, path="$"):
     ok = {"object": isinstance(value, dict), "array": isinstance(value, list),
           "string": isinstance(value, str), "boolean": isinstance(value, bool),
           # JSON Schema (draft 6 on) counts 3.0 as an integer.
-          "integer": number and float(value).is_integer(),
+          # A huge int would overflow float(); only a float needs the check.
+          "integer": number and (isinstance(value, int) or value.is_integer()),
           "number": number}
     if kind and not ok.get(kind, True):
         return f"{path}: not {kind}"
