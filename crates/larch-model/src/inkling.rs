@@ -911,7 +911,7 @@ impl Inkling {
                 k: zeroed(bytes)?,
                 v: zeroed(bytes)?,
                 blocks: self.ring_blocks(),
-                addr: Buffer::alloc(s.device(), addr).map_err(backend)?,
+                addr: zeroed(addr)?,
                 table,
                 width,
             });
@@ -1227,7 +1227,9 @@ impl Inkling {
                     Tensor::new(&r.addr, r.table, DType::I32, shape)?,
                 )
             }
-            _ => (*kv, b.slot_ids, b.block_table),
+            (false, _) => (*kv, b.slot_ids, b.block_table),
+            // A window visit's K and V live only in a ring: `at` is its window index, not a pool layer.
+            (true, None) => return Err(KError::InvalidArg),
         };
         let kv = &pool;
         ops::kv_write(s, &k3, &v3, &kv_slots, kv, at)?;
@@ -1664,16 +1666,32 @@ impl Model for Inkling {
         self.state.as_ref().map_or(0, |(_, n)| *n)
     }
 
+    /// Zeroes `slot`'s short-convolution history; its ring keeps the last sequence's K and V (zeroed
+    /// once, at allocation). No kernel reads a ring position the current sequence hasn't written:
+    /// `larch_attn_rel` reads a row's window up to its own position, or its span's under a mask,
+    /// which a fresh sequence wrote at or before this step. A backend's `attn_rel` must keep that
+    /// (load K only for live positions), or this must zero the ring again: 194 MB a chat on m15.
     fn reset_state(&mut self, s: &Stream, slot: u32) -> Result<(), KError> {
         let ranges = self.slot_ranges(slot)?;
-        let zero = vec![0u8; ranges.iter().map(|r| r.2).max().unwrap_or(0) as usize];
-        for (buf, off, bytes) in ranges {
+        // The convolution ranges come first, one a visit.
+        let conv = &ranges[..self.cfg.n_layers as usize];
+        let zero = vec![0u8; conv.iter().map(|r| r.2).max().unwrap_or(0) as usize];
+        for &(buf, off, bytes) in conv {
             s.upload(buf, off, &zero[..bytes as usize])?;
         }
         Ok(())
     }
 
+    // shortcut: a slot copy goes through host memory (the ABI has no device copy, as qwen35's
+    // copy_slot), the whole ring in ring order: 194 MB a session turn's snapshot on m15, and each
+    // prefix checkpoint the same (about 10 in the engine's 2 GiB, which a unified-memory fit doesn't
+    // count). Save only the window's live positions in position order, and copy on the device, once
+    // a `larch.h` copy op exists or a profile shows the copy beside the prefill it saves.
     fn copy_state(&mut self, s: &Stream, from: u32, to: u32) -> Result<(), KError> {
+        if from == to {
+            // The engine moves a guessing model's spare home this way; Inkling has no spares.
+            return Ok(());
+        }
         let mut bytes = vec![0u8; self.state_size()];
         self.save_state(s, from, &mut bytes)?;
         self.load_state(s, to, &bytes)
@@ -1723,7 +1741,14 @@ impl Model for Inkling {
         };
         let (_, n) = self.state.as_ref().ok_or(KError::InvalidArg)?;
         let rows = positions.len();
+        // Distinct slots, at most the ring's: the table holds `n` sequences, and two on one slot
+        // would share its ring.
+        let mut distinct = slots.to_vec();
+        distinct.sort_unstable();
+        distinct.dedup();
         let fits = slots.len() == lens.len()
+            && distinct.len() == slots.len()
+            && slots.len() <= *n as usize
             && kv_slots.len() == rows
             && rows as i64 <= self.sc.rows
             && width <= r.width as usize
