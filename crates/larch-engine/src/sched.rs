@@ -2249,8 +2249,13 @@ impl Scheduler {
             // lookups if seeded sampling with guesses shows up in a bench.
             let replayable = r.sampling.seed.is_some() && r.sampling.temperature > 0.0;
             let suffix_ok = !(replayable && self.drafter.uses_history());
-            // A greedy sequence's tree of the rows its check takes, in place of the chain.
-            if self.trees && !probe && r.sampling.temperature <= 0.0 {
+            // A greedy sequence's tree of the rows its check takes, in place of the chain. Not
+            // with a repeat penalty: a tree row's penalty window would hold its siblings' tokens.
+            if self.trees
+                && !probe
+                && r.sampling.temperature <= 0.0
+                && r.sampling.repeat_penalty == 1.0
+            {
                 #[cfg(test)]
                 let want = want.max(self.tree_min).min(max);
                 let (tree, draft) = (&mut self.draft_tree, &mut self.draft);

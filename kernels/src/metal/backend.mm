@@ -1763,8 +1763,12 @@ larch_status kv_copy(larch_stream* vs, const larch_tensor* from_i32, const larch
     need(!pk.b->readonly && !pv.b->readonly, "the pool is a read-only wrapped buffer");
     need(view(l1.pool_k).off - pk.off == view(l1.pool_v).off - pv.off, "K and V layers a different size apart");
     const kv_copy_args args{from.rs, to.rs, pk.rs, view(l1.pool_k).off - pk.off, u32(pk.rows)};
-    each(static_cast<mtl_stream*>(vs), ks(vs).kv_copy, {input(from), input(to), at(pk), at(pv)}, args, int64_t(pk.rs),
-         from.rows, int64_t(pool->n_layers) * 2);
+    // Every layer's bytes, so the barrier tracker orders this against the attention that reads any of them (at()
+    // spans one layer).
+    const uint64_t span = args.layer_bytes * (pool->n_layers - 1) + uint64_t(pk.rows) * pk.rs;
+    const arg k = at(pk), v = at(pv);
+    each(static_cast<mtl_stream*>(vs), ks(vs).kv_copy, {input(from), input(to), {k.buf, k.off, span}, {v.buf, v.off, span}},
+         args, int64_t(pk.rs), from.rows, int64_t(pool->n_layers) * 2);
   });
 }
 

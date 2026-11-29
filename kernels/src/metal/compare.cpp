@@ -894,6 +894,32 @@ static void feed_chain() {
   same("feed chain: attn_decode layer 0", outs[0], 2e-3, 5e-4);
 }
 
+// kv_copy, then attn_decode on layer 1 reading the moved slots, with no sync between: kv_copy writes every layer, so
+// a barrier tracker that saw only layer 0 lets the decode read layer 1 before the copy lands. Four rounds, each read
+// at once, as a tree step's moves are.
+static void kv_copy_then_attn() {
+  constexpr uint32_t blocks = 4, kv_heads = 2, hd = 128;
+  constexpr int64_t heads = 4;
+  const pool2 pool = make_pool(blocks, kv_heads, hd);
+  const both table = up(ints({1, 4}, {2, 0, 3, 1})), lens = up(ints({1}, {40}));
+  const both q = up(make(LARCH_F16, {1, heads, hd}));
+  const both outs[4] = {up(make(LARCH_F16, {1, heads, hd})), up(make(LARCH_F16, {1, heads, hd})),
+                        up(make(LARCH_F16, {1, heads, hd})), up(make(LARCH_F16, {1, heads, hd}))};
+  // Positions 0..39 are blocks 2, 0, 3: each round moves a later slot onto an earlier one the decode reads.
+  const int32_t moves[4][2] = {{3 * 16 + 5, 2 * 16 + 1}, {3 * 16 + 6, 2 * 16 + 2}, {2 * 16 + 1, 0 * 16 + 9},
+                               {3 * 16 + 7, 3 * 16 + 0}};
+  for (int m = 0; m < 4; ++m) {
+    const both from = up(ints({1}, {moves[m][0]})), to = up(ints({1}, {moves[m][1]}));
+    run("kv_copy round", [&](int i) { return larch_kv_copy(sides[i].s, &from.t[i], &to.t[i], &pool.p[i]); });
+    run("attn_decode after kv_copy", [&](int i) {
+      return larch_attn_decode(sides[i].s, &q.t[i], &pool.p[i], &table.t[i], &lens.t[i], 0, 0.088f, &outs[m].t[i]);
+    });
+  }
+  same("kv_copy: every layer of K", pool.k, 0, 0);
+  same("kv_copy: every layer of V", pool.v, 0, 0);
+  for (int m = 0; m < 4; ++m) same("attn_decode on layer 1 right after kv_copy round " + std::to_string(m), outs[m], 2e-3, 5e-4);
+}
+
 // sample_prep in parts of SP_CHUNK logits. Row 0, k 64: values that tie across parts, so ids decide between
 // parts. Row 1, k 7: a part of -inf only (its sum is 0, not NaN). Row 2, k 1: the top value in the last id.
 // Row 3, k 0 (64): the top value once in every part, a last part shorter than k.
@@ -1158,6 +1184,7 @@ static void run_compare() {
   wide_heads();
   gdn_chunks();
   feed_chain();
+  kv_copy_then_attn();
   sample_parts();
   sample_bad_data();
   misaligned();
