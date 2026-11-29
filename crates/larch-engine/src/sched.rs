@@ -295,6 +295,23 @@ fn by_confidence() -> bool {
     *ON.get_or_init(|| !std::env::var("LARCH_DRAFT_CONF").is_ok_and(|v| v == "0"))
 }
 
+/// LARCH_DRAFT_TREE=1: a greedy sequence the load's DFlash2 drafter serves checks a draft tree (Splash's
+/// verify tree) of the rows its chain would have taken, not the chain.
+// ponytail: opt-in until a Mac bench of tree against chain checks; then the default.
+fn tree_checks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARCH_DRAFT_TREE").is_ok_and(|v| v == "1"))
+}
+
+/// The most guesses a check's tree keeps: its deepest row's depth.
+fn tree_depth(parents: &[i32]) -> usize {
+    let mut depth = vec![0usize; parents.len() + 1];
+    for (i, &p) in parents.iter().enumerate() {
+        depth[i + 1] = depth[p as usize] + 1;
+    }
+    depth.into_iter().max().unwrap_or(0)
+}
+
 fn blocks_for(tokens: usize) -> usize {
     tokens.div_ceil(BLOCK_TOKENS)
 }
@@ -417,6 +434,11 @@ pub(crate) struct Req {
     pub(crate) guesses: usize,
     /// The draft's chance of each of its `guesses`; empty when its drafter gives none.
     conf: Vec<f32>,
+    /// A draft tree's check: each guess's parent row (0 = the last token's row, guess i is row
+    /// i + 1); empty for a chain.
+    pub(crate) tree: Vec<i32>,
+    /// The tree check's kept rows, row 0 first, as the step's sampling walked them.
+    pub(crate) path: Vec<u32>,
     hits: Hits,
     /// The A/B arm at its first token (9.9).
     arm: Option<u8>,
@@ -498,6 +520,7 @@ impl Req {
         let n = self.seq.tokens.len() - self.guesses;
         self.seq.tokens.truncate(n);
         self.guesses = 0;
+        self.tree.clear();
     }
 
     /// Tokens from position `from` through the end of the first image tile at or after it: while
@@ -619,6 +642,8 @@ impl Req {
             next_obs: 0,
             guesses: 0,
             conf: Vec::new(),
+            tree: Vec::new(),
+            path: Vec::new(),
             hits: Hits::default(),
             arm: None,
             preemptions: 0,
@@ -804,6 +829,9 @@ pub(crate) struct Totals {
     pub(crate) guess_rounds: u64,
     pub(crate) guesses_tried: u64,
     pub(crate) guesses_kept: u64,
+    /// Check rounds of a draft tree, and those whose kept rows left its likeliest path.
+    pub(crate) tree_rounds: u64,
+    pub(crate) off_path: u64,
     /// The guesses picked for each sequence that could check, by count (0: it decoded plainly).
     pub(crate) guess_k: [u64; MAX_GUESSES as usize + 1],
 }
@@ -863,6 +891,14 @@ pub(crate) struct Scheduler {
     draft: Vec<u32>,
     /// The draft's chance of each of `draft`; empty when its drafter gives none.
     draft_conf: Vec<f32>,
+    /// The tree drafted beside `draft`: each guess's parent row.
+    draft_tree: Vec<i32>,
+    /// Whether checks may be draft trees ([`tree_checks`]): false once the backend refused one.
+    pub(crate) trees: bool,
+    /// The fewest guesses a tree takes where its sequence may take them (tests: a tiny random
+    /// drafter's low acceptance keeps its checks to one guess, which branch nowhere).
+    #[cfg(test)]
+    pub(crate) tree_min: usize,
     /// The most guesses a sequence's check step tries; 0 turns guessing off.
     pub(crate) guess_max: usize,
     /// The most sequences a step checks (the load's guessing chats, [`crate::EngineOptions::guess_chats`]),
@@ -991,6 +1027,10 @@ impl Scheduler {
             drafter: Box::<SuffixDrafter>::default(),
             draft: Vec::new(),
             draft_conf: Vec::new(),
+            draft_tree: Vec::new(),
+            trees: tree_checks(),
+            #[cfg(test)]
+            tree_min: 0,
             guess_max: 0,
             guess_chats: CHECK_ROWS,
             accept: Hits::default(),
@@ -2171,7 +2211,7 @@ impl Scheduler {
         id: u64,
         room: usize,
         plan: &mut StepPlan,
-        d: Option<&mut (dyn Drafter + '_)>,
+        mut d: Option<&mut (dyn Drafter + '_)>,
     ) -> usize {
         let r = self.reqs.get_mut(&id).expect("request");
         let left = r.max_tokens.saturating_sub(r.generated + 1) as usize;
@@ -2196,6 +2236,7 @@ impl Scheduler {
         let probe = k == 0
             && plan.probe == Some(id)
             && (self.costs).pick(rows, plan.guessed, plan.gain, PROBE_TOP, max, false) > 0;
+        let mut treed = false;
         if k > 0 || probe {
             let want = k.max(1);
             self.draft.clear();
@@ -2208,7 +2249,25 @@ impl Scheduler {
             // lookups if seeded sampling with guesses shows up in a bench.
             let replayable = r.sampling.seed.is_some() && r.sampling.temperature > 0.0;
             let suffix_ok = !(replayable && self.drafter.uses_history());
-            if let Some(d) = d {
+            // A greedy sequence's tree of the rows its check takes, in place of the chain.
+            if self.trees && !probe && r.sampling.temperature <= 0.0 {
+                #[cfg(test)]
+                let want = want.max(self.tree_min).min(max);
+                let (tree, draft) = (&mut self.draft_tree, &mut self.draft);
+                tree.clear();
+                treed = match d.as_deref_mut() {
+                    Some(d) => d.propose_tree(id, ns, &r.seq.tokens, want, draft, tree),
+                    None => {
+                        suffix_ok
+                            && self
+                                .drafter
+                                .propose_tree(id, ns, &r.seq.tokens, want, draft, tree)
+                    }
+                };
+                treed &= !self.draft.is_empty();
+            }
+            if treed {
+            } else if let Some(d) = d {
                 let h = hybrid();
                 if h > 0 && suffix_ok {
                     (self.drafter).propose(id, ns, &r.seq.tokens, want, &mut self.draft);
@@ -2240,6 +2299,8 @@ impl Scheduler {
             let text = (self.draft.iter()).take_while(|&&t| t & IMAGE_TOKEN == 0);
             let got = text.count();
             k = match (probe, self.draft_conf.is_empty()) {
+                // The tree's rows before any image row: each parent comes before its row.
+                _ if treed => got,
                 (true, _) => got.min(want),
                 (false, true) => pick(a, got.min(want), plan.explore),
                 (false, false) => {
@@ -2266,6 +2327,10 @@ impl Scheduler {
         }
         r.seq.tokens.extend_from_slice(&self.draft[..k]);
         r.guesses = k;
+        r.tree.clear();
+        if treed {
+            r.tree.extend_from_slice(&self.draft_tree[..k]);
+        }
         r.conf.clear();
         r.conf.extend(self.draft_conf.iter().take(k));
         plan.gain += match r.conf.is_empty() {
@@ -2857,14 +2922,27 @@ impl Scheduler {
             checked.push(id);
             let emitted = sampled.iter().filter(|s| s.0 == id).map(|s| s.1.id);
             let fed = emitted.clone().count();
-            let kept = (emitted.zip(&r.seq.tokens[start + 1..]))
-                .take_while(|(t, g)| t == *g)
-                .count();
-            r.hits.round(r.guesses as u32, kept as u32);
+            // A tree keeps the rows its walk took; it could have kept as many as it is deep.
+            let (tried, kept) = match r.tree.is_empty() {
+                true => {
+                    let kept = (emitted.zip(&r.seq.tokens[start + 1..]))
+                        .take_while(|(t, g)| t == *g)
+                        .count();
+                    (r.guesses, kept)
+                }
+                false => {
+                    self.tot.tree_rounds += 1;
+                    let off = r.path.iter().enumerate().any(|(i, &t)| t as usize != i);
+                    self.tot.off_path += u64::from(off);
+                    (tree_depth(&r.tree), r.path.len().saturating_sub(1))
+                }
+            };
+            r.path.clear();
+            r.hits.round(tried as u32, kept as u32);
             r.hits.scored(&r.conf[..r.conf.len().min(kept + 1)]);
-            self.accept.round(r.guesses as u32, kept as u32);
+            self.accept.round(tried as u32, kept as u32);
             self.tot.guess_rounds += 1;
-            self.tot.guesses_tried += r.guesses as u64;
+            self.tot.guesses_tried += tried as u64;
             self.tot.guesses_kept += kept as u64;
             r.unguess();
             // Rows 0..fed hold the last token and the kept guesses (the last emitted token is

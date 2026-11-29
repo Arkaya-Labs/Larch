@@ -972,6 +972,83 @@ impl DflashDrafter {
         before: &[u32],
         n: u32,
     ) -> Result<(Vec<u32>, Vec<f32>), KError> {
+        let b = self.block_scores(s, c, embed, head, anchor, before, n, tree_log().is_some())?;
+        let g = b.lse.len();
+        let picked = match self.sh.v2.as_ref().zip(self.v2.as_ref()) {
+            None => (0..g)
+                .map(|r| (b.ids[r * 64] as u32, b.vals[r * 64]))
+                .collect(),
+            Some((v, host)) => {
+                let shape = (v.rank as usize, v.top_k);
+                let chain = select(shape, host, anchor, &b.ids, &b.vals, &b.sel);
+                if let Some(log) = tree_log() {
+                    let rows = tree(shape, host, anchor, &b.ids, &b.vals, &b.sel, TREE_ROWS);
+                    log_tree(log, c.len, anchor, before, &chain, &rows);
+                }
+                chain
+            }
+        };
+        let want = n as usize;
+        let (picked, lse) = (
+            &picked[..picked.len().min(want)],
+            &b.lse[..b.lse.len().min(want)],
+        );
+        // The selector may take a candidate below the top one: its chance is its own logit's.
+        Ok(picked
+            .iter()
+            .zip(lse)
+            .map(|(&(id, val), l)| (id, (val - l).exp()))
+            .unzip())
+    }
+
+    /// A DFlash2 draft tree of up to `most` rows (the anchor's and `most - 1` guesses) after
+    /// `anchor`, as [`DflashDrafter::propose`] runs the block: Splash's best-first tree ([`tree`]),
+    /// numbered in preorder, likeliest child first, so its likeliest path is rows 0, 1, 2, .. as far
+    /// as it goes. Each guess (rows 1..) with its parent row (0 = the anchor's). `Unsupported` for a
+    /// drafter without DFlash2's selector.
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose_tree(
+        &self,
+        s: &Stream,
+        c: &DraftCache,
+        embed: &Tensor,
+        head: &Tensor,
+        anchor: u32,
+        before: &[u32],
+        most: usize,
+    ) -> Result<(Vec<u32>, Vec<i32>), KError> {
+        let (Some(v), Some(host)) = (self.sh.v2.as_ref(), self.v2.as_ref()) else {
+            return Err(KError::Unsupported);
+        };
+        let all = self.sh.block - 1;
+        let b = self.block_scores(s, c, embed, head, anchor, before, all, true)?;
+        let shape = (v.rank as usize, v.top_k);
+        let rows = tree(
+            shape,
+            host,
+            anchor,
+            &b.ids,
+            &b.vals,
+            &b.sel,
+            most.min(TREE_ROWS),
+        );
+        Ok(preorder(&rows))
+    }
+
+    /// The block's top-64 values, ids and LSE per proposal position (the first `n`, or with `all` every one
+    /// of the block's), and DFlash2's selector rows.
+    #[allow(clippy::too_many_arguments)]
+    fn block_scores(
+        &self,
+        s: &Stream,
+        c: &DraftCache,
+        embed: &Tensor,
+        head: &Tensor,
+        anchor: u32,
+        before: &[u32],
+        n: u32,
+        all: bool,
+    ) -> Result<BlockScores, KError> {
         let (d, hd, eps) = (self.sh.d, self.sh.head_dim, self.sh.eps);
         let (nh, nkv) = (self.sh.heads, self.sh.kv_heads);
         let v2 = self.sh.v2.as_ref().zip(self.v2.as_ref());
@@ -1085,11 +1162,10 @@ impl DflashDrafter {
                 }
             }
         }
-        // The mask rows only: the anchor's row predicts nothing new. Logging trees
-        // (LARCH_DRAFT_TREE_LOG) scores every position of the block, and returns the first `n`.
-        let want = n as usize;
-        let n = match tree_log() {
-            Some(_) if v2.is_some() => i64::from(self.sh.block) - 1,
+        // The mask rows only: the anchor's row predicts nothing new; with `all` every position of
+        // a DFlash2 block (a tree, or LARCH_DRAFT_TREE_LOG).
+        let n = match all {
+            true if v2.is_some() => i64::from(self.sh.block) - 1,
             _ => i64::from(n),
         };
         let hn = h.rows(0, n)?;
@@ -1119,35 +1195,17 @@ impl DflashDrafter {
         s.download(&sc.top, 0, &mut raw)?;
         let f32s =
             |b: &[i32]| -> Vec<f32> { b.iter().map(|&b| f32::from_bits(b as u32)).collect() };
-        let (vals, ids, lse) = (
-            f32s(&raw[..64 * g]),
-            &raw[64 * g..128 * g],
-            f32s(&raw[128 * g..]),
-        );
-        let picked = match v2 {
-            None => (0..g).map(|r| (ids[r * 64] as u32, vals[r * 64])).collect(),
-            Some((v, host)) => {
-                let mut sel = vec![0f32; (n * v.rank) as usize];
-                s.download(&sc.sel, 0, &mut sel)?;
-                let chain = select((v.rank as usize, v.top_k), host, anchor, ids, &vals, &sel);
-                if let Some(log) = tree_log() {
-                    let shape = (v.rank as usize, v.top_k);
-                    let rows = tree(shape, host, anchor, ids, &vals, &sel, TREE_ROWS);
-                    log_tree(log, c.len, anchor, before, &chain, &rows);
-                }
-                chain
-            }
-        };
-        let (picked, lse) = (
-            &picked[..picked.len().min(want)],
-            &lse[..lse.len().min(want)],
-        );
-        // The selector may take a candidate below the top one: its chance is its own logit's.
-        Ok(picked
-            .iter()
-            .zip(lse)
-            .map(|(&(id, val), l)| (id, (val - l).exp()))
-            .unzip())
+        let mut sel = Vec::new();
+        if let Some((v, _)) = v2 {
+            sel = vec![0f32; (n * v.rank) as usize];
+            s.download(&sc.sel, 0, &mut sel)?;
+        }
+        Ok(BlockScores {
+            vals: f32s(&raw[..64 * g]),
+            ids: raw[64 * g..128 * g].to_vec(),
+            lse: f32s(&raw[128 * g..]),
+            sel,
+        })
     }
 
     /// The f32 logits of the last [`DflashDrafter::propose`]'s guesses, `[n, vocab]`, where it ran
@@ -1242,6 +1300,34 @@ fn select(
         prev = id;
     }
     out
+}
+
+/// A block's scores ([`DflashDrafter::block_scores`]): per proposal position, sample_prep's top-64
+/// values and ids and the LSE, and DFlash2's selector rows (`[positions, rank]`, empty without).
+struct BlockScores {
+    vals: Vec<f32>,
+    ids: Vec<i32>,
+    lse: Vec<f32>,
+    sel: Vec<f32>,
+}
+
+/// `rows` of [`tree`] (row 0 the anchor) renumbered in preorder, each row's children in the order
+/// the tree drew them: each guess (rows 1..) with its new parent row.
+fn preorder(rows: &[(u32, u16)]) -> (Vec<u32>, Vec<i32>) {
+    let mut kids = vec![Vec::new(); rows.len()];
+    for (r, &(_, p)) in rows.iter().enumerate().skip(1) {
+        kids[p as usize].push(r);
+    }
+    let (mut tokens, mut parents) = (Vec::new(), Vec::new());
+    // (old row, its new parent), last first.
+    let mut stack: Vec<(usize, i32)> = kids[0].iter().rev().map(|&r| (r, 0)).collect();
+    while let Some((r, parent)) = stack.pop() {
+        tokens.push(rows[r].0);
+        parents.push(parent);
+        let at = parents.len() as i32;
+        stack.extend(kids[r].iter().rev().map(|&k| (k, at)));
+    }
+    (tokens, parents)
 }
 
 /// A tree step: (score, parent row, position, candidate).
@@ -1456,6 +1542,17 @@ mod tests {
             }
         }
         b
+    }
+
+    /// Preorder keeps each row's parent and token, puts a row's subtree right after it and its
+    /// children in drawn order: best-first rows 0 (anchor), 1 <- 0, 2 <- 0, 3 <- 1, 4 <- 2, 5 <- 1
+    /// become 1 <- 0, 3 <- 1, 5 <- 1, then 2 <- 0, 4 <- 2.
+    #[test]
+    fn a_tree_in_preorder() {
+        let rows = [(9, 0), (11, 0), (12, 0), (13, 1), (14, 2), (15, 1)];
+        let (tokens, parents) = preorder(&rows);
+        assert_eq!(tokens, [11, 13, 15, 12, 14]);
+        assert_eq!(parents, [0, 1, 1, 0, 4]);
     }
 
     /// The tree holds the anchor first, each row after its parent, at most `most` rows, and with

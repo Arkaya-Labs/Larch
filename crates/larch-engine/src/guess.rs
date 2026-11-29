@@ -33,6 +33,22 @@ pub trait Drafter {
         false
     }
 
+    /// For a drafter that grows draft trees: a tree of up to `guesses` guesses after `tokens`
+    /// (rows 1.., the last token's row 0), each guess in `out` with its parent row in `parents`
+    /// (0 = the last token's row, guess i is row i + 1, each after its parent), and true. False,
+    /// proposing nothing, for any other drafter.
+    fn propose_tree(
+        &mut self,
+        _id: u64,
+        _ns: Namespace,
+        _tokens: &[u32],
+        _guesses: usize,
+        _out: &mut Vec<u32>,
+        _parents: &mut Vec<i32>,
+    ) -> bool {
+        false
+    }
+
     /// Whether its proposals depend on other requests' outputs, which a seeded sampled request
     /// must not take: its guesses decide how its RNG is drawn.
     fn uses_history(&self) -> bool {
@@ -322,7 +338,7 @@ impl Draft {
         session: u64,
         start: usize,
         n: usize,
-        rows: std::ops::Range<u32>,
+        rows: &[u32],
         seq: &[u32],
         untapped: bool,
     ) -> Result<(), KError> {
@@ -348,11 +364,17 @@ impl Draft {
             } => {
                 let k = d.target_layers().len() as i64;
                 let taps = Tensor::new(taps, 0, DType::F32, &[k * n as i64, *d_model])?;
-                d.observe(s, &mut caches[i], &taps, rows)
+                d.observe_rows(s, &mut caches[i], &taps, rows)
             }
             Kind::Mtp { d, caches } => {
                 let t = model.transformer().ok_or(KError::InvalidArg)?;
-                d.observe(t, s, &mut caches[i], n, rows, tokens)
+                // The MTP block checks chains: its rows are consecutive.
+                let first = rows.first().copied().unwrap_or(0);
+                let range = first..first + rows.len() as u32;
+                if !range.clone().eq(rows.iter().copied()) {
+                    return Err(KError::InvalidArg);
+                }
+                d.observe(t, s, &mut caches[i], n, range, tokens)
             }
         }
     }
@@ -490,6 +512,51 @@ impl DraftStep<'_> {
 }
 
 impl Drafter for DraftStep<'_> {
+    fn propose_tree(
+        &mut self,
+        id: u64,
+        _: Namespace,
+        tokens: &[u32],
+        guesses: usize,
+        out: &mut Vec<u32>,
+        parents: &mut Vec<i32>,
+    ) -> bool {
+        let dr = self.draft;
+        let seated = dr
+            .seat(id)
+            .filter(|&i| dr.len(i) as usize + 1 == tokens.len());
+        let (Some(i), None) = (seated, self.err) else {
+            return false;
+        };
+        let Kind::Dflash { d, caches, .. } = &dr.kind else {
+            return false;
+        };
+        let Some((embed, head)) = self.model.embed_and_head() else {
+            return false;
+        };
+        let (before, anchor) = tokens.split_at(tokens.len() - 1);
+        match d.propose_tree(
+            self.s,
+            &caches[i],
+            &embed,
+            &head,
+            anchor[0],
+            before,
+            guesses + 1,
+        ) {
+            Ok((g, p)) => {
+                out.extend(g);
+                parents.extend(p);
+                true
+            }
+            Err(KError::Unsupported) => false,
+            Err(e) => {
+                self.err = Some(e);
+                false
+            }
+        }
+    }
+
     fn propose(&mut self, id: u64, _: Namespace, tokens: &[u32], max: usize, out: &mut Vec<u32>) {
         self.guesses(id, tokens, max, out, &mut Vec::new());
     }
