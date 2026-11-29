@@ -615,6 +615,41 @@ larch_status larch_fused_attn_in(larch_stream* s, const larch_tensor* q_in_f16, 
              pool, q_f16, gate_or_null);
 }
 
+larch_status larch_gdn_conv_tree(larch_stream* s, const larch_tensor* x, const larch_tensor* w,
+                                   const larch_gdn_state* state, const larch_tensor* slots_i32,
+                                   const larch_tensor* q_lens_i32, const larch_tensor* snap_slots_or_null,
+                                   const larch_tensor* parents_i32, const larch_tensor* out) {
+  if (s && !s->ops->gdn_conv_tree)
+    return unsupported("gdn_conv_tree", s, NO_OP, [&](const cpu::sizer& b) {
+      cpu::check_gdn_parents(b, cpu::check_gdn_conv(b, x, w, state, slots_i32, q_lens_i32, snap_slots_or_null, out),
+                             parents_i32);
+    });
+  VV_FORWARD(s, gdn_conv_tree, s, x, w, state, slots_i32, q_lens_i32, snap_slots_or_null, parents_i32, out);
+}
+
+larch_status larch_gdn_tree(larch_stream* s, const larch_tensor* qkv, const larch_tensor* alpha,
+                              const larch_tensor* beta, const larch_tensor* dt_bias, const larch_tensor* a, float eps,
+                              const larch_gdn_state* state, const larch_tensor* slots_i32,
+                              const larch_tensor* q_lens_i32, const larch_tensor* snap_slots_or_null,
+                              const larch_tensor* parents_i32, const larch_tensor* out) {
+  if (s && !s->ops->gdn_tree)
+    return unsupported("gdn_tree", s, NO_OP, [&](const cpu::sizer& b) {
+      cpu::check_gdn_parents(
+          b, cpu::check_gdn(b, qkv, alpha, beta, dt_bias, a, eps, state, slots_i32, q_lens_i32, snap_slots_or_null, out),
+          parents_i32);
+    });
+  VV_FORWARD(s, gdn_tree, s, qkv, alpha, beta, dt_bias, a, eps, state, slots_i32, q_lens_i32, snap_slots_or_null,
+             parents_i32, out);
+}
+
+larch_status larch_kv_copy(larch_stream* s, const larch_tensor* from_i32, const larch_tensor* to_i32,
+                             const larch_kv_pool* pool) {
+  if (s && (!s->ops->kv_copy || no_pages(s, pool)))
+    return unsupported("kv_copy", s, s->ops->kv_copy ? NO_PAGES : NO_OP,
+                       [&](const cpu::sizer& b) { cpu::check_kv_copy(b, from_i32, to_i32, pool); });
+  VV_FORWARD(s, kv_copy, s, from_i32, to_i32, pool);
+}
+
 larch_status larch_draft_conv(larch_stream* s, const larch_tensor* x_f16, const larch_tensor* dyn_f32,
                                 const larch_tensor* base_f32, uint32_t stage, const larch_tensor* out) {
   if (s && !s->ops->draft_conv)

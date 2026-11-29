@@ -104,93 +104,163 @@ static std::vector<int64_t> sequences(const gdn_checked& c, int64_t n_slots) {
   return first;
 }
 
-// Step 1: per channel, the conv inputs are the slot's last kernel - 1 inputs then the sequence's rows.
+// The tree entries' parents (i32 [rows]), checked like the other tensors; their values at the op.
+meta check_gdn_parents(const sizer& bytes, const gdn_checked& c, const larch_tensor* parents) {
+  const meta m = check_tensor(bytes, parents, "parents");
+  need(is(m, LARCH_I32, 1) && m.rows == c.in.rows, "parents must be i32 [rows]");
+  return m;
+}
+
+// Row t's branch within its sequence from row r0, root first: its ancestors by parents (null: a chain), then t.
+static std::vector<int64_t> branch(const view& parents, int64_t r0, int64_t t) {
+  std::vector<int64_t> path;
+  for (int64_t at = t; at >= 0; at = parents.buf ? parents.i32(r0 + at) : at - 1) {
+    if (parents.buf) need(parents.i32(r0 + at) >= -1 && parents.i32(r0 + at) < at, "parent not before its row");
+    path.push_back(at);
+  }
+  std::reverse(path.begin(), path.end());
+  return path;
+}
+
+// Step 1: per channel, the conv inputs are the slot's last kernel - 1 inputs then the branch's rows.
+static void conv_rows(const gdn_checked& c, const view& parents) {
+  const view xv = c.in, wv = c.w, o = c.out, st = c.state, slots = c.slots, snaps = c.snaps;
+  const int64_t ch = xv.cols, kern = wv.cols, hist = kern - 1;
+  const std::vector<int64_t> first = sequences(c, st.rows);
+  std::vector<float> state, in;  // [hist + branch][ch], oldest first
+  for (int64_t s = 0; s < slots.rows; ++s) {
+    const int64_t r0 = first[size_t(s)], len = first[size_t(s) + 1] - r0;
+    state.resize(size_t(hist * ch));
+    st.row_f32(slots.i32(s), state.data());
+    const auto inputs = [&](int64_t t) {
+      const std::vector<int64_t> path = branch(parents, r0, t);
+      const int64_t n = int64_t(path.size());
+      in.assign(state.begin(), state.end());
+      in.resize(size_t((hist + n) * ch));
+      for (int64_t i = 0; i < n; ++i) xv.row_f32(r0 + path[size_t(i)], in.data() + (hist + i) * ch);
+      return n - 1;  // row t is input hist + that
+    };
+    // The state as of a row at input hist + t: inputs t + 1 .. t + hist.
+    const auto keep = [&](int64_t t, int32_t slot) {
+      kv_from_f32(LARCH_F16, in.data() + (t + 1) * ch, hist * ch, st.row(slot));
+    };
+    // A chain fills the inputs once; a tree per row, along its branch.
+    if (!parents.buf) inputs(len - 1);
+    for (int64_t r = 0; r < len; ++r) {
+      const int64_t t = parents.buf ? inputs(r) : r;
+      for (int64_t k = 0; k < ch; ++k) {
+        double sum = 0;
+        for (int64_t i = 0; i < kern; ++i) sum += double(wv.get(k, i)) * in[size_t((t + i) * ch + k)];
+        const float v = float(sum);
+        o.set(r0 + r, k, v / (1.0f + expf(-v)));
+      }
+      if (snaps.buf && snaps.i32(r0 + r) >= 0) keep(t, snaps.i32(r0 + r));
+      if (r == len - 1) keep(t, slots.i32(s));
+    }
+  }
+}
+
 larch_status gdn_conv(larch_stream*, const larch_tensor* x, const larch_tensor* w, const larch_gdn_state* state,
                        const larch_tensor* slots_i32, const larch_tensor* q_lens_i32,
                        const larch_tensor* snap_slots_or_null, const larch_tensor* out) {
   return run("gdn_conv", [&] {
-    const gdn_checked c = check_gdn_conv(buffer_bytes, x, w, state, slots_i32, q_lens_i32, snap_slots_or_null, out);
-    const view xv = c.in, wv = c.w, o = c.out, st = c.state, slots = c.slots, snaps = c.snaps;
-    const int64_t ch = xv.cols, kern = wv.cols, hist = kern - 1;
-    const std::vector<int64_t> first = sequences(c, st.rows);
-    std::vector<float> in;  // [hist + len][ch], oldest first
-    for (int64_t s = 0; s < slots.rows; ++s) {
-      const int64_t r0 = first[size_t(s)], len = first[size_t(s) + 1] - r0;
-      in.resize(size_t((hist + len) * ch));
-      st.row_f32(slots.i32(s), in.data());
-      for (int64_t t = 0; t < len; ++t) xv.row_f32(r0 + t, in.data() + (hist + t) * ch);
-      // The state as of row t: inputs t + 1 .. t + hist (the sequence's row t being input hist + t).
-      const auto keep = [&](int64_t t, int32_t slot) {
-        kv_from_f32(LARCH_F16, in.data() + (t + 1) * ch, hist * ch, st.row(slot));
-      };
-      for (int64_t t = 0; t < len; ++t) {
-        for (int64_t k = 0; k < ch; ++k) {
-          double sum = 0;
-          for (int64_t i = 0; i < kern; ++i) sum += double(wv.get(k, i)) * in[size_t((t + i) * ch + k)];
-          const float v = float(sum);
-          o.set(r0 + t, k, v / (1.0f + expf(-v)));
-        }
-        if (snaps.buf && snaps.i32(r0 + t) >= 0) keep(t, snaps.i32(r0 + t));
-      }
-      keep(len - 1, slots.i32(s));
-    }
+    conv_rows(check_gdn_conv(buffer_bytes, x, w, state, slots_i32, q_lens_i32, snap_slots_or_null, out), meta{});
   });
 }
 
-// Step 2: the delta rule per v head, over M as larch_gdn_state stores it (row j gives output j).
+larch_status gdn_conv_tree(larch_stream*, const larch_tensor* x, const larch_tensor* w,
+                            const larch_gdn_state* state, const larch_tensor* slots_i32,
+                            const larch_tensor* q_lens_i32, const larch_tensor* snap_slots_or_null,
+                            const larch_tensor* parents_i32, const larch_tensor* out) {
+  return run("gdn_conv_tree", [&] {
+    const gdn_checked c = check_gdn_conv(buffer_bytes, x, w, state, slots_i32, q_lens_i32, snap_slots_or_null, out);
+    conv_rows(c, check_gdn_parents(buffer_bytes, c, parents_i32));
+  });
+}
+
+// Step 2: the delta rule per v head, over M as larch_gdn_state stores it (row j gives output j), along
+// each row's branch.
+static void delta_rows(const gdn_checked& c, const larch_gdn_state* state, float eps, const view& parents) {
+  const view in = c.in, al = c.alpha, be = c.beta, dt = c.dt_bias, av = c.a, o = c.out, st = c.state,
+             slots = c.slots, snaps = c.snaps;
+  const int64_t kh = state->k_heads, vh = state->v_heads, hd = state->head_dim, mm = hd * hd;
+  const std::vector<int64_t> first = sequences(c, st.rows);
+  const float scale = 1.0f / sqrtf(float(hd));
+  std::vector<float> m0(static_cast<size_t>(vh * mm)), m(m0.size()), row(static_cast<size_t>(in.cols)),
+      q(static_cast<size_t>(hd)), k(static_cast<size_t>(hd));
+  std::vector<double> d(static_cast<size_t>(hd));
+  // q or k head h of row, times 1 / sqrt(its sum of squares + eps) (build_gdn_l2_norm).
+  const auto l2 = [&](int64_t at, std::vector<float>& dst) {
+    double ss = 0;
+    for (int64_t i = 0; i < hd; ++i) ss += double(row[size_t(at + i)]) * row[size_t(at + i)];
+    const float inv = float(1.0 / std::sqrt(ss + eps));
+    for (int64_t i = 0; i < hd; ++i) dst[size_t(i)] = row[size_t(at + i)] * inv;
+  };
+  // Row r onto m; its output written when `emit`.
+  const auto step = [&](int64_t r, bool emit) {
+    in.row_f32(r, row.data());
+    for (int64_t h = 0; h < vh; ++h) {
+      l2(h % kh * hd, q);
+      l2((kh + h % kh) * hd, k);
+      const float* v = row.data() + (2 * kh + h) * hd;
+      const float x = al.get(r, h) + dt.get(h, 0);
+      const float g = expf((x > 20.0f ? x : logf(1.0f + expf(x))) * av.get(h, 0));
+      const float b = 1.0f / (1.0f + expf(-be.get(r, h)));
+      float* mh = m.data() + h * mm;
+      for (int64_t i = 0; i < mm; ++i) mh[i] *= g;
+      for (int64_t j = 0; j < hd; ++j) {
+        double mk = 0;
+        for (int64_t i = 0; i < hd; ++i) mk += double(mh[j * hd + i]) * k[size_t(i)];
+        d[size_t(j)] = (v[j] - mk) * b;
+      }
+      for (int64_t j = 0; j < hd; ++j) {
+        double mq = 0;
+        for (int64_t i = 0; i < hd; ++i) {
+          mh[j * hd + i] = float(mh[j * hd + i] + d[size_t(j)] * k[size_t(i)]);
+          mq += double(mh[j * hd + i]) * q[size_t(i)];
+        }
+        if (emit) o.set(r, h * hd + j, float(mq) * scale);
+      }
+    }
+  };
+  for (int64_t s = 0; s < slots.rows; ++s) {
+    const int64_t r0 = first[size_t(s)], len = first[size_t(s) + 1] - r0;
+    std::memcpy(m0.data(), st.row(slots.i32(s)), m0.size() * 4);
+    m = m0;
+    for (int64_t t = 0; t < len; ++t) {
+      // A chain carries m on; a tree starts each row from the slot's state along its branch.
+      if (parents.buf) {
+        const std::vector<int64_t> path = branch(parents, r0, t);
+        m = m0;
+        for (size_t i = 0; i + 1 < path.size(); ++i) step(r0 + path[i], false);
+      }
+      step(r0 + t, true);
+      if (snaps.buf && snaps.i32(r0 + t) >= 0) std::memcpy(st.row(snaps.i32(r0 + t)), m.data(), m.size() * 4);
+    }
+    if (len) std::memcpy(st.row(slots.i32(s)), m.data(), m.size() * 4);
+  }
+}
+
 larch_status gdn(larch_stream*, const larch_tensor* qkv, const larch_tensor* alpha, const larch_tensor* beta,
                   const larch_tensor* dt_bias, const larch_tensor* a_log, float eps, const larch_gdn_state* state,
                   const larch_tensor* slots_i32, const larch_tensor* q_lens_i32,
                   const larch_tensor* snap_slots_or_null, const larch_tensor* out) {
   return run("gdn", [&] {
-    const gdn_checked c = check_gdn(buffer_bytes, qkv, alpha, beta, dt_bias, a_log, eps, state, slots_i32, q_lens_i32,
-                                    snap_slots_or_null, out);
-    const view in = c.in, al = c.alpha, be = c.beta, dt = c.dt_bias, av = c.a, o = c.out, st = c.state,
-               slots = c.slots, snaps = c.snaps;
-    const int64_t kh = state->k_heads, vh = state->v_heads, hd = state->head_dim, mm = hd * hd;
-    const std::vector<int64_t> first = sequences(c, st.rows);
-    const float scale = 1.0f / sqrtf(float(hd));
-    std::vector<float> m(static_cast<size_t>(vh * mm)), row(static_cast<size_t>(in.cols)), q(static_cast<size_t>(hd)),
-        k(static_cast<size_t>(hd));
-    std::vector<double> d(static_cast<size_t>(hd));
-    // q or k head h of row, times 1 / sqrt(its sum of squares + eps) (build_gdn_l2_norm).
-    const auto l2 = [&](int64_t at, std::vector<float>& dst) {
-      double ss = 0;
-      for (int64_t i = 0; i < hd; ++i) ss += double(row[size_t(at + i)]) * row[size_t(at + i)];
-      const float inv = float(1.0 / std::sqrt(ss + eps));
-      for (int64_t i = 0; i < hd; ++i) dst[size_t(i)] = row[size_t(at + i)] * inv;
-    };
-    for (int64_t s = 0; s < slots.rows; ++s) {
-      std::memcpy(m.data(), st.row(slots.i32(s)), m.size() * 4);
-      for (int64_t r = first[size_t(s)]; r < first[size_t(s) + 1]; ++r) {
-        in.row_f32(r, row.data());
-        for (int64_t h = 0; h < vh; ++h) {
-          l2(h % kh * hd, q);
-          l2((kh + h % kh) * hd, k);
-          const float* v = row.data() + (2 * kh + h) * hd;
-          const float x = al.get(r, h) + dt.get(h, 0);
-          const float g = expf((x > 20.0f ? x : logf(1.0f + expf(x))) * av.get(h, 0));
-          const float b = 1.0f / (1.0f + expf(-be.get(r, h)));
-          float* mh = m.data() + h * mm;
-          for (int64_t i = 0; i < mm; ++i) mh[i] *= g;
-          for (int64_t j = 0; j < hd; ++j) {
-            double mk = 0;
-            for (int64_t i = 0; i < hd; ++i) mk += double(mh[j * hd + i]) * k[size_t(i)];
-            d[size_t(j)] = (v[j] - mk) * b;
-          }
-          for (int64_t j = 0; j < hd; ++j) {
-            double mq = 0;
-            for (int64_t i = 0; i < hd; ++i) {
-              mh[j * hd + i] = float(mh[j * hd + i] + d[size_t(j)] * k[size_t(i)]);
-              mq += double(mh[j * hd + i]) * q[size_t(i)];
-            }
-            o.set(r, h * hd + j, float(mq) * scale);
-          }
-        }
-        if (snaps.buf && snaps.i32(r) >= 0) std::memcpy(st.row(snaps.i32(r)), m.data(), m.size() * 4);
-      }
-      std::memcpy(st.row(slots.i32(s)), m.data(), m.size() * 4);
-    }
+    delta_rows(check_gdn(buffer_bytes, qkv, alpha, beta, dt_bias, a_log, eps, state, slots_i32, q_lens_i32,
+                         snap_slots_or_null, out),
+               state, eps, meta{});
+  });
+}
+
+larch_status gdn_tree(larch_stream*, const larch_tensor* qkv, const larch_tensor* alpha, const larch_tensor* beta,
+                       const larch_tensor* dt_bias, const larch_tensor* a_log, float eps,
+                       const larch_gdn_state* state, const larch_tensor* slots_i32, const larch_tensor* q_lens_i32,
+                       const larch_tensor* snap_slots_or_null, const larch_tensor* parents_i32,
+                       const larch_tensor* out) {
+  return run("gdn_tree", [&] {
+    const gdn_checked c = check_gdn(buffer_bytes, qkv, alpha, beta, dt_bias, a_log, eps, state, slots_i32,
+                                    q_lens_i32, snap_slots_or_null, out);
+    delta_rows(c, state, eps, check_gdn_parents(buffer_bytes, c, parents_i32));
   });
 }
 

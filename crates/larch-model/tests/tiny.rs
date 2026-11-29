@@ -526,6 +526,7 @@ impl Rig {
             logits_rows: t(7),
             attn_splits: 0,
             check: false,
+            tree_mask: None,
         };
         let shape = [len(want), i64::from(tiny::VOCAB)];
         let logits = Tensor::new(&self.logits, 0, DType::F32, &shape).unwrap();
@@ -1279,6 +1280,7 @@ fn prefill_taps(
         logits_rows: t[6],
         attn_splits: 0,
         check: false,
+        tree_mask: None,
     };
     let vocab = i64::from(c.vocab);
     let lb = Buffer::alloc(dev, (n * vocab * 4) as u64).unwrap();

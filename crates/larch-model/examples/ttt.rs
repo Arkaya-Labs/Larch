@@ -83,6 +83,7 @@ fn residual(m: &mut Transformer, s: &Stream, tokens: &[u32], tap: u16) -> Vec<f3
         logits_rows: t[6],
         attn_splits: 0,
         check: false,
+        tree_mask: None,
     };
     let lb = Buffer::alloc(dev, u64::from(c.vocab) * 4).unwrap();
     let ob = Buffer::alloc(dev, (n * d * 4) as u64).unwrap();

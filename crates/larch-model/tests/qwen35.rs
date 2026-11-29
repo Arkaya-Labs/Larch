@@ -75,6 +75,9 @@ struct Run {
     planes: Option<fn(i32) -> [i32; 4]>,
     /// Added to every row's position, not to its KV index: rows apart from their index.
     shift: i32,
+    /// The parents of the step's last prefill part as a draft tree (row t at its start + depth);
+    /// every other part a chain.
+    tree: Option<Vec<i32>>,
 }
 
 impl Run {
@@ -116,7 +119,7 @@ impl Run {
             u64::from(c.n_layers * c.n_kv_heads * c.head_dim) * (u64::from(slots) * CTX as u64),
         );
         let blocks = (CTX / BLOCK) as usize * slots as usize;
-        let input = Buffer::alloc(dev, ((11 * ROWS as usize + blocks + 8) * 4) as u64).unwrap();
+        let input = Buffer::alloc(dev, ((13 * ROWS as usize + blocks + 8) * 4) as u64).unwrap();
         let out = Buffer::alloc(dev, u64::from(ROWS * c.vocab) * 4).unwrap();
         Run {
             k: Buffer::alloc(dev, kv).unwrap(),
@@ -130,6 +133,7 @@ impl Run {
             splits: 0,
             planes: None,
             shift: 0,
+            tree: None,
         }
     }
 
@@ -164,9 +168,24 @@ impl Run {
         assert!(dec.iter().all(|p| p.tokens.len() == 1));
         let seqs: Vec<&Part> = dec.iter().chain(&pre).copied().collect();
         let tokens: Vec<i32> = seqs.iter().flat_map(|p| p.tokens.clone()).collect();
-        let pos: Vec<i32> = seqs
-            .iter()
-            .flat_map(|p| (p.start..).take(p.tokens.len()))
+        // Each row's parent in its part: the tree's for the last prefill part, else the row before.
+        let last = seqs.len() - 1;
+        let parent: Vec<Vec<i32>> = (seqs.iter().enumerate())
+            .map(|(i, p)| match &self.tree {
+                Some(t) if i == last && !p.decode => t.clone(),
+                _ => (-1..p.tokens.len() as i32 - 1).collect(),
+            })
+            .collect();
+        let depth = |ps: &[i32], t: usize| {
+            let mut d = 0;
+            let mut at = ps[t];
+            while at >= 0 {
+                (d, at) = (d + 1, ps[at as usize]);
+            }
+            d
+        };
+        let pos: Vec<i32> = (seqs.iter().zip(&parent))
+            .flat_map(|(p, ps)| (0..p.tokens.len()).map(move |t| p.start + depth(ps, t)))
             .collect();
         let pos: Vec<i32> = pos.into_iter().map(|p| p + self.shift).collect();
         let (pos, pos_shape) = match self.planes {
@@ -199,7 +218,21 @@ impl Run {
         let slots: Vec<i32> = seqs.iter().map(|p| p.slot).collect();
         let state_lens: Vec<i32> = seqs.iter().map(|p| p.tokens.len() as i32).collect();
         let n = seqs.len() as i64;
-        let parts: [(&[i32], Vec<i64>); 11] = [
+        let parents: Vec<i32> = parent.concat();
+        // On a tree's step, each prefill row's mask over its part: its ancestors and itself.
+        let tree = self.tree.is_some();
+        let mask: Vec<i32> = (seqs.iter().zip(&parent).filter(|(p, _)| tree && !p.decode))
+            .flat_map(|(_, ps)| {
+                (0..ps.len()).map(|t| {
+                    let (mut bits, mut at) = (0u32, t as i32);
+                    while at >= 0 {
+                        (bits, at) = (bits | 1 << at, ps[at as usize]);
+                    }
+                    bits as i32
+                })
+            })
+            .collect();
+        let parts: [(&[i32], Vec<i64>); 13] = [
             (&tokens, vec![rows]),
             (&pos, pos_shape),
             (&slot_ids, vec![rows]),
@@ -210,6 +243,8 @@ impl Run {
             (&all, vec![rows]),
             (&slots, vec![n]),
             (&state_lens, vec![n]),
+            (&parents, vec![rows]),
+            (&mask, vec![mask.len() as i64]),
             (&[], vec![0]),
         ];
         let mut at = 0;
@@ -232,10 +267,12 @@ impl Run {
             logits_rows: t[7],
             attn_splits: self.splits,
             check: self.check,
+            tree_mask: self.tree.as_ref().map(|_| t[11]),
         };
         let batch_state = StateBatch {
             slots: t[8],
             q_lens: t[9],
+            parents: self.tree.as_ref().map(|_| t[10]),
         };
         let c = self.model.config().clone();
         let pool = KvPool {
@@ -263,6 +300,29 @@ impl Run {
         let mut l = vec![0f32; rows as usize * vocab];
         self.s.download(&self.out, 0, &mut l).unwrap();
         Ok(l.chunks(vocab).map(<[f32]>::to_vec).collect())
+    }
+
+    /// The K and V of slot `slot`'s positions `from` to positions `to`, one `ops::kv_copy` per move:
+    /// a move may read a position an earlier one wrote.
+    fn kv_move(&mut self, slot: i32, moves: &[(i32, i32)]) {
+        let c = self.model.config().clone();
+        let pool = KvPool {
+            k: &self.k,
+            v: &self.v,
+            n_blocks: ((CTX / BLOCK) * i64::from(self.slots)) as u32,
+            block_tokens: BLOCK as u32,
+            n_layers: c.n_layers,
+            n_kv_heads: c.n_kv_heads,
+            head_dim: c.head_dim,
+            dtype: DType::F16,
+        };
+        let at = |p: i32| slot * CTX as i32 + p;
+        for &(f, t) in moves {
+            self.s.upload(&self.input, 0, &[at(f), at(t)]).unwrap();
+            let from = Tensor::new(&self.input, 0, DType::I32, &[1]).unwrap();
+            let to = Tensor::new(&self.input, 4, DType::I32, &[1]).unwrap();
+            larch_kernels::ops::kv_copy(&self.s, &from, &to, &pool).unwrap();
+        }
     }
 
     /// [`Run::sequence`] in a reset `slot`, its rows' four positions from `planes`.
@@ -654,6 +714,75 @@ fn a_check_rewinds_to_its_kept_rows() {
                 got.extend(run.step(&[Part::decode(0, at + i as i32, t)]));
             }
             same(&want, &got, &what);
+        }
+    }
+}
+
+/// A draft tree of 6 rows (rows 1 and 3 children of row 0, 2 and 5 of row 1, 4 of row 3) checked in
+/// one step: each row's logits are its branch's alone, bit for bit, on the hybrid and on an attention
+/// model. Kept to any branch, with its KV moved to its positions (`ops::kv_copy`, as the engine
+/// moves it), the sequence then answers as a run that only saw that branch, through a prefill chunk
+/// and decode steps.
+#[test]
+fn a_tree_check_keeps_any_branch() {
+    const PARENTS: [i32; 6] = [-1, 0, 1, 0, 3, 1];
+    let branch = |t: usize| {
+        let mut path = vec![t as u32];
+        while PARENTS[path[0] as usize] >= 0 {
+            path.insert(0, PARENTS[path[0] as usize] as u32);
+        }
+        path
+    };
+    for (arch, name) in [(Arch::Qwen35Moe, "q35-tree"), (Arch::Qwen3, "q3-tree")] {
+        let path = model_file(arch, name);
+        let dev = Device::open(CPU).unwrap();
+        let mut run = Run::new(&path, &dev, 2);
+        std::fs::remove_file(&path).unwrap();
+        let hybrid = arch.hybrid();
+        let (p, g, next) = (tokens(10, 21), tokens(6, 22), tokens(5, 23));
+        for t in 0..PARENTS.len() {
+            let keep = branch(t);
+            let what = format!("{name}: row {t}'s branch {keep:?}");
+            let kept: Vec<i32> = keep.iter().map(|&r| g[r as usize]).collect();
+            let at = 10 + keep.len() as i32;
+            // Slot 1 runs only the branch, then the next tokens: 3 as a check that keeps 2, then decodes.
+            if hybrid {
+                run.model.reset_state(&run.s, 1).unwrap();
+            }
+            run.sequence(1, &p, 10);
+            let mut want = run.step(&[Part::prefill(1, 10, &kept)]);
+            want.extend(run.step(&[Part::prefill(1, at, &next[..2])]));
+            for (i, &n) in next.iter().enumerate().skip(2) {
+                want.extend(run.step(&[Part::decode(1, at + i as i32, n)]));
+            }
+            if hybrid {
+                run.model.reset_state(&run.s, 0).unwrap();
+            }
+            run.sequence(0, &p, 10);
+            if hybrid {
+                run.model.begin_tree_check(&run.s, 0, &PARENTS).unwrap();
+            }
+            (run.check, run.tree) = (true, Some(PARENTS.to_vec()));
+            let rows = run.step(&[Part::prefill(0, 10, &g)]);
+            (run.check, run.tree) = (false, None);
+            for (i, &r) in keep.iter().enumerate() {
+                same(&want[i..=i], &rows[r as usize..=r as usize], &what);
+            }
+            if hybrid {
+                run.model.end_tree_check(&run.s, 0, &keep).unwrap();
+            }
+            // The kept rows' K and V to positions 10.., where they are not already.
+            let moved: Vec<(i32, i32)> = (keep.iter().enumerate())
+                .map(|(i, &r)| (10 + r as i32, 10 + i as i32))
+                .filter(|(f, t)| f != t)
+                .collect();
+            run.kv_move(0, &moved);
+            let mut got = Vec::new();
+            got.extend(run.step(&[Part::prefill(0, at, &next[..2])]));
+            for (i, &n) in next.iter().enumerate().skip(2) {
+                got.extend(run.step(&[Part::decode(0, at + i as i32, n)]));
+            }
+            same(&want[keep.len()..], &got, &what);
         }
     }
 }

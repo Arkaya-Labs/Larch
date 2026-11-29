@@ -1060,6 +1060,8 @@ pub struct Transformer {
     id_rows: i64,
     /// A check step's own kernels ran once on this backend ([`Transformer::probe_check`]).
     checks_ran: bool,
+    /// [`Transformer::probe_check`] ran on a step of draft trees.
+    trees_ran: bool,
     /// `LARCH_FUSED` at load ([`larch_kernels::Routes::fused`]): which fused entries a step takes
     /// ([`Transformer::fusing`]).
     fused: Option<bool>,
@@ -2555,6 +2557,7 @@ impl Transformer {
                 _ => ID_ROWS,
             },
             checks_ran: false,
+            trees_ran: false,
             fused: larch_kernels::routes().fused,
             fused_on: fused_defaults(device_backend, props.arch_code),
             refuse_fused: false,
@@ -3844,6 +3847,14 @@ impl Model for Transformer {
         self.check_end(s, slot, kept)
     }
 
+    fn begin_tree_check(&mut self, _s: &Stream, slot: u32, parents: &[i32]) -> Result<(), KError> {
+        self.tree_check_begin(slot, parents.len() as u32, parents.to_vec())
+    }
+
+    fn end_tree_check(&mut self, s: &Stream, slot: u32, path: &[u32]) -> Result<(), KError> {
+        self.check_end_path(s, slot, path)
+    }
+
     fn route_table(&mut self, s: &Stream, slots: &[i32], lens: &[i32]) -> Result<(), KError> {
         self.route_rows(s, slots.to_vec(), lens, true)
     }
@@ -4281,6 +4292,7 @@ impl Transformer {
                 &table,
                 &b.prefill_q_start,
                 &b.prefill_q_len,
+                b.tree_mask.as_ref(),
                 b.attn_splits,
                 *scale,
                 &ar,
@@ -4341,10 +4353,15 @@ impl Transformer {
                 &table,
                 &b.prefill_q_start,
                 &b.prefill_q_len,
+                b.tree_mask.as_ref(),
                 b.attn_splits,
                 1.0,
                 &out.rows(nd, np)?,
             )?;
+        }
+        // A tree's recurrent ops, on no rows: they write nothing.
+        if b.tree_mask.is_some() {
+            self.probe_tree_state(s)?;
         }
         let h = Tensor::new(&self.sc.h, 0, DType::F16, &[1, c.d_model as i64])?;
         self.linear(s, self.output, None, &h, &logits.rows(0, 1)?)
@@ -4526,9 +4543,21 @@ impl Transformer {
         let taps = taps.map(|t| t.blocks(c).map(|out| (t, out))).transpose()?;
         self.check.set(b.check && self.exact_checks);
         // A capture would keep the probe's ops; second-hit admission runs it eagerly first.
-        if b.check && !self.checks_ran && !s.capturing() {
+        // A tree probes once more: its mask and recurrent ops are entries of their own (larch.h ABI 7).
+        let probed = if b.tree_mask.is_some() {
+            self.trees_ran
+        } else {
+            self.checks_ran
+        };
+        if b.check && !probed && !s.capturing() {
             self.probe_check(s, b, kv, logits)?;
             self.checks_ran = true;
+            self.trees_ran |= b.tree_mask.is_some();
+        }
+        if b.tree_mask.is_some() != state.and_then(|st| st.parents.as_ref()).is_some()
+            && self.states.is_some()
+        {
+            return Err(KError::InvalidArg);
         }
         self.stream_decode = i64::from(b.decode_rows);
         self.streaming = streams_step(
@@ -5834,6 +5863,7 @@ mod tests {
             logits_rows: t(6),
             attn_splits: 0,
             check: false,
+            tree_mask: None,
         };
         let kv_bytes = u64::from(tiny::LAYERS) * 4 * 16 * tiny::KV_HEADS * tiny::HEAD_DIM * 2;
         let (k, v) = (
@@ -5891,6 +5921,7 @@ mod tests {
             logits_rows: t(7),
             attn_splits: 0,
             check: false,
+            tree_mask: None,
         };
         let n = ints[7].0.len();
         let out = Buffer::alloc(dev, (n * tiny::VOCAB as usize * 4) as u64)?;

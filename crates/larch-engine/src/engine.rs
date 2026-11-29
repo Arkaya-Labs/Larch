@@ -5355,6 +5355,7 @@ impl Engine {
             Some(StateBatch {
                 slots: Tensor::new(&loaded.input, at(0), DType::I32, &n)?,
                 q_lens: Tensor::new(&loaded.input, at(1), DType::I32, &n)?,
+                parents: None,
             })
         } else {
             None
@@ -5372,6 +5373,7 @@ impl Engine {
             logits_rows: t(7)?,
             attn_splits: splits,
             check: as_check,
+            tree_mask: None,
         };
         let mc = loaded.model.config();
         let (vocab, d_model) = (mc.vocab, mc.d_model as usize);
@@ -10220,6 +10222,22 @@ mod tests {
 
             fn end_check(&mut self, s: &Stream, slot: u32, kept: u32) -> Result<(), KError> {
                 self.0.end_check(s, slot, kept)
+            }
+            fn begin_tree_check(
+                &mut self,
+                s: &Stream,
+                slot: u32,
+                parents: &[i32],
+            ) -> Result<(), KError> {
+                self.0.begin_tree_check(s, slot, parents)
+            }
+            fn end_tree_check(
+                &mut self,
+                s: &Stream,
+                slot: u32,
+                path: &[u32],
+            ) -> Result<(), KError> {
+                self.0.end_tree_check(s, slot, path)
             }
 
             fn reset_state(&mut self, s: &Stream, slot: u32) -> Result<(), KError> {

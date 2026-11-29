@@ -867,6 +867,7 @@ fn image_oracle() {
                 logits_rows: t(3 * m + blocks + 2, &[m]),
                 attn_splits: 0,
                 check: false,
+                tree_mask: None,
             };
             let runs: Vec<EmbedRun> = held
                 .iter()

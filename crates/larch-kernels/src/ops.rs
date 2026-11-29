@@ -621,7 +621,9 @@ pub fn gelu(s: &Stream, x: &Tensor, out: &Tensor) -> Result<(), KError> {
 
 /// Gated DeltaNet step 1, the causal conv and SiLU of `x` `[n, channels]` with `w` f32
 /// `[channels, kernel]` over `state`'s `layer`: `q_lens[s]` rows per sequence, sequence `s` in slot
-/// `slots[s]`; a row whose `snaps` entry is >= 0 also leaves its state in that slot.
+/// `slots[s]`; a row whose `snaps` entry is >= 0 also leaves its state in that slot. With `parents`
+/// (i32 `[n]`, a draft tree's), row t of a sequence follows its row `parents[t]` (-1: the slot's
+/// state) in place of row t - 1: every row as the op on its branch alone (`larch_gdn_conv_tree`).
 #[allow(clippy::too_many_arguments)]
 pub fn gdn_conv(
     s: &Stream,
@@ -632,6 +634,7 @@ pub fn gdn_conv(
     slots: &Tensor,
     q_lens: &Tensor,
     snaps: Option<&Tensor>,
+    parents: Option<&Tensor>,
     out: &Tensor,
 ) -> Result<(), KError> {
     let (x, w, st) = (on(s, x)?, on(s, w)?, state.raw(s, layer)?);
@@ -641,13 +644,17 @@ pub fn gdn_conv(
         on_opt(s, snaps)?,
         written(s, out)?,
     );
-    // SAFETY: see the module docs; the state buffers hold every layer (GdnState::raw).
-    check(unsafe { sys::larch_gdn_conv(s.raw, &x, &w, &st, &sl, &ql, ptr(&sn), &o) })
+    let Some(pa) = on_opt(s, parents)? else {
+        // SAFETY: see the module docs; the state buffers hold every layer (GdnState::raw).
+        return check(unsafe { sys::larch_gdn_conv(s.raw, &x, &w, &st, &sl, &ql, ptr(&sn), &o) });
+    };
+    // SAFETY: as above; parents is one more tensor the entry checks.
+    check(unsafe { sys::larch_gdn_conv_tree(s.raw, &x, &w, &st, &sl, &ql, ptr(&sn), &pa, &o) })
 }
 
 /// Gated DeltaNet step 2, the delta rule over `gdn_conv`'s `qkv`, with `alpha` and `beta` f32
 /// `[n, v_heads]` and the GGUF's `dt_bias` and `a` f32 `[v_heads]`; sequences and snapshots as
-/// [`gdn_conv`]. `out` is f16 `[n, v_heads * head_dim]`.
+/// [`gdn_conv`], and so are `parents`. `out` is f16 `[n, v_heads * head_dim]`.
 #[allow(clippy::too_many_arguments)]
 pub fn gdn(
     s: &Stream,
@@ -662,6 +669,7 @@ pub fn gdn(
     slots: &Tensor,
     q_lens: &Tensor,
     snaps: Option<&Tensor>,
+    parents: Option<&Tensor>,
     out: &Tensor,
 ) -> Result<(), KError> {
     let (q, al, be) = (on(s, qkv)?, on(s, alpha)?, on(s, beta)?);
@@ -672,9 +680,28 @@ pub fn gdn(
         on_opt(s, snaps)?,
         written(s, out)?,
     );
-    // SAFETY: see the module docs; the state buffers hold every layer (GdnState::raw).
+    let Some(pa) = on_opt(s, parents)? else {
+        // SAFETY: see the module docs; the state buffers hold every layer (GdnState::raw).
+        return check(unsafe {
+            sys::larch_gdn(
+                s.raw,
+                &q,
+                &al,
+                &be,
+                &dt,
+                &a,
+                eps,
+                &st,
+                &sl,
+                &ql,
+                ptr(&sn),
+                &o,
+            )
+        });
+    };
+    // SAFETY: as above; parents is one more tensor the entry checks.
     check(unsafe {
-        sys::larch_gdn(
+        sys::larch_gdn_tree(
             s.raw,
             &q,
             &al,
@@ -686,6 +713,7 @@ pub fn gdn(
             &sl,
             &ql,
             ptr(&sn),
+            &pa,
             &o,
         )
     })
@@ -832,6 +860,14 @@ pub fn kv_write(
     check(unsafe { sys::larch_kv_write(s.raw, &k, &v, &sl, &p) })
 }
 
+/// Copies the K and V of slot `from[i]` to slot `to[i]` at every layer of `pool`, byte for byte: i32
+/// `[n]` each, no slot written twice and none both read and written (`larch_kv_copy`).
+pub fn kv_copy(s: &Stream, from: &Tensor, to: &Tensor, pool: &KvPool) -> Result<(), KError> {
+    let (f, t, p) = (on(s, from)?, on(s, to)?, pool.raw(s, 0)?);
+    // SAFETY: see the module docs; the pool buffers hold every layer (KvPool::raw).
+    check(unsafe { sys::larch_kv_copy(s.raw, &f, &t, &p) })
+}
+
 /// One query row per sequence, attending to `seq_lens[r]` positions; 0 marks a padding row.
 #[allow(clippy::too_many_arguments)]
 pub fn attn_decode(
@@ -875,8 +911,10 @@ pub fn attn_prefill(
     check(unsafe { sys::larch_attn_prefill(s.raw, &q, &p, &bt, &st, &ql, scale, &o) })
 }
 
-/// The general attention entry, causal: prefill's spans at decode's `splits`, each row attending to
-/// every position before it.
+/// The general attention entry: prefill's spans at decode's `splits`, each row attending to every
+/// position before its span, then to its span's rows causally, or with `mask` (i32 `[rows]`, bit i =
+/// the span's row i; every span <= 32 rows) to those its entry names: a draft tree's ancestors and
+/// itself.
 #[allow(clippy::too_many_arguments)]
 pub fn attn(
     s: &Stream,
@@ -886,13 +924,15 @@ pub fn attn(
     block_table: &Tensor,
     q_start_pos: &Tensor,
     q_lens: &Tensor,
+    mask: Option<&Tensor>,
     splits: u32,
     scale: f32,
     out: &Tensor,
 ) -> Result<(), KError> {
     let (q, p, bt) = (on(s, q)?, pool.raw(s, layer)?, on(s, block_table)?);
     let (st, ql, o) = (on(s, q_start_pos)?, on(s, q_lens)?, written(s, out)?);
-    // SAFETY: see the module docs; null mask and sinks and window 0 are the causal entry.
+    let m = on_opt(s, mask)?;
+    // SAFETY: see the module docs; a null mask is the causal entry, null sinks and window 0 none.
     check(unsafe {
         sys::larch_attn(
             s.raw,
@@ -901,7 +941,7 @@ pub fn attn(
             &bt,
             &st,
             &ql,
-            std::ptr::null(),
+            ptr(&m),
             std::ptr::null(),
             0,
             splits,

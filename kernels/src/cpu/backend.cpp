@@ -294,6 +294,15 @@ larch_status gdn(larch_stream*, const larch_tensor*, const larch_tensor*, const 
                   const larch_tensor*, const larch_tensor*, float, const larch_gdn_state*, const larch_tensor*,
                   const larch_tensor*, const larch_tensor*, const larch_tensor*);
 
+larch_status gdn_conv_tree(larch_stream*, const larch_tensor*, const larch_tensor*, const larch_gdn_state*,
+                            const larch_tensor*, const larch_tensor*, const larch_tensor*, const larch_tensor*,
+                            const larch_tensor*);
+larch_status gdn_tree(larch_stream*, const larch_tensor*, const larch_tensor*, const larch_tensor*,
+                       const larch_tensor*, const larch_tensor*, float, const larch_gdn_state*, const larch_tensor*,
+                       const larch_tensor*, const larch_tensor*, const larch_tensor*, const larch_tensor*);
+// ops.cpp
+larch_status kv_copy(larch_stream*, const larch_tensor*, const larch_tensor*, const larch_kv_pool*);
+
 }  // namespace cpu
 
 static constexpr vv_ops table = {
@@ -367,6 +376,9 @@ static constexpr vv_ops table = {
     .fused_gdn = cpu::fused_gdn,
     .fused_attn_in = cpu::fused_attn_in,
     .draft_conv = cpu::draft_conv,
+    .gdn_conv_tree = cpu::gdn_conv_tree,
+    .gdn_tree = cpu::gdn_tree,
+    .kv_copy = cpu::kv_copy,
 };
 // A table of its own, so handles know their device and the fast CPU backend (lane c1) can replace these
 // slots without touching the reference's.

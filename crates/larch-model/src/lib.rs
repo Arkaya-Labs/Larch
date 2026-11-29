@@ -84,6 +84,12 @@ pub struct StepBatch<'a> {
     /// computes every row bit-identically to a one-row decode; elsewhere its projections take the
     /// decode kernels of the step's row count.
     pub check: bool,
+    /// The check chunks as draft trees, else None (each a chain): `[prefill_rows]` i32, each row's
+    /// attention mask over its chunk (bit i = the chunk's row i: its ancestors and itself,
+    /// `larch_attn`). A tree's row t sits at position `q_start + depth` (its `positions`) while its
+    /// K and V go to its chunk's slot `q_start + t` (its `slot_ids`); its recurrent layers follow
+    /// [`StateBatch::parents`].
+    pub tree_mask: Option<Tensor<'a>>,
 }
 
 /// The recurrent layers' view of one step (Qwen 3.5's Gated DeltaNet), whose state lives in slots
@@ -96,6 +102,10 @@ pub struct StateBatch<'a> {
     pub slots: Tensor<'a>,
     /// `[seqs]` i32, summing to the batch's rows.
     pub q_lens: Tensor<'a>,
+    /// A step of draft trees ([`StepBatch::tree_mask`]): `[rows]` i32, each row's parent among its
+    /// sequence's rows, -1 for its first, so row t follows that row's state, not row t - 1's
+    /// (`larch_gdn_tree`). None: every sequence a chain.
+    pub parents: Option<Tensor<'a>>,
 }
 
 /// Activations a forward pass copies out beside the logits. A graph capture freezes `rows` and
@@ -287,6 +297,25 @@ pub trait Model: Send {
     /// After that check step: keep the state as it stood after the first `kept` rows (1..=rows).
     fn end_check(&mut self, _s: &Stream, _slot: u32, _kept: u32) -> Result<(), KError> {
         Err(KError::Unsupported)
+    }
+
+    /// [`Model::begin_check`] of a draft tree's check: row t follows row `parents[t]` (-1 for row
+    /// 0, an earlier row for every other), the step's [`StateBatch::parents`]. A chain's parents
+    /// (t - 1) are `begin_check` itself, which every other model answers.
+    fn begin_tree_check(&mut self, s: &Stream, slot: u32, parents: &[i32]) -> Result<(), KError> {
+        match parents.iter().enumerate().all(|(t, &p)| p == t as i32 - 1) {
+            true => self.begin_check(s, slot, parents.len() as u32),
+            false => Err(KError::Unsupported),
+        }
+    }
+    /// [`Model::end_check`] of a tree's check: keep the state as it stood after the rows `path`,
+    /// row 0 first and each the next one's parent. Rows `0..kept` are `end_check(kept)`, which
+    /// every other model answers.
+    fn end_tree_check(&mut self, s: &Stream, slot: u32, path: &[u32]) -> Result<(), KError> {
+        match path.iter().enumerate().all(|(i, &t)| t == i as u32) {
+            true => self.end_check(s, slot, path.len() as u32),
+            false => Err(KError::Unsupported),
+        }
     }
 
     /// Before a graph replay of a guessing load, with the step's slots and rows per sequence: routes

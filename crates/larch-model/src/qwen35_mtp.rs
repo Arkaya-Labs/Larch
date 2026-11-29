@@ -322,6 +322,7 @@ impl MtpDrafter {
             logits_rows: tok,
             attn_splits: 0,
             check: false,
+            tree_mask: None,
         };
         let cat = Tensor::new(&self.cat, 0, DType::F16, &[k, 2 * d])?;
         let iota = Tensor::new(&self.iota, 0, DType::I32, &[r])?;
@@ -399,6 +400,7 @@ impl MtpDrafter {
                 logits_rows: tok,
                 attn_splits: 0,
                 check: false,
+                tree_mask: None,
             };
             t.nextn_block(s, &b, &pool, &cat, &iota)?;
             t.nextn_head(s, &logits)?;

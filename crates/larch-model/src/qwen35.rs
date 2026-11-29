@@ -290,6 +290,17 @@ struct Check {
     snap: Option<u32>,
     row0: u32,
     ran: bool,
+    /// A draft tree's parents, row t's at t (-1 for row 0); empty for a chain.
+    parents: Vec<i32>,
+}
+
+impl Check {
+    /// Row t's parent in the check: its tree's, else t - 1.
+    fn parent(&self, t: u32) -> i64 {
+        self.parents
+            .get(t as usize)
+            .map_or(i64::from(t) - 1, |&p| i64::from(p))
+    }
 }
 
 /// The most rows of a step [`Replay`] records: a check step's checks and one row for every other
@@ -344,6 +355,15 @@ impl Replay {
         Self::args_at(h) + DType::I32.bytes(i as u64)
     }
 }
+
+/// A Gated DeltaNet call's routing: each sequence's slot and rows, the snapshot slots and a tree's
+/// parents ([`StateBatch::parents`]).
+type Route<'a> = (
+    &'a Tensor<'a>,
+    &'a Tensor<'a>,
+    Option<&'a Tensor<'a>>,
+    Option<&'a Tensor<'a>>,
+);
 
 /// The state buffers of `st` as the Gated DeltaNet ops of `h` take them.
 fn gdn_state<'a>(h: &Hybrid, st: &'a States) -> GdnState<'a> {
@@ -683,6 +703,24 @@ impl Transformer {
     /// checks' and one for every other sequence slot); `InvalidArg` for a slot out of range, no
     /// rows or a check on the slot not ended.
     pub(super) fn check_begin(&mut self, slot: u32, rows: u32) -> Result<(), KError> {
+        self.tree_check_begin(slot, rows, Vec::new())
+    }
+
+    /// [`Model::begin_tree_check`]: [`Transformer::check_begin`] of a tree of `parents.len()` rows;
+    /// `InvalidArg` unless row 0's parent is -1 and every other row's is an earlier row.
+    pub(super) fn tree_check_begin(
+        &mut self,
+        slot: u32,
+        rows: u32,
+        parents: Vec<i32>,
+    ) -> Result<(), KError> {
+        let tree = parents.iter().enumerate().all(|(t, &p)| match t {
+            0 => p == -1,
+            t => (0..t as i32).contains(&p),
+        });
+        if !tree || !(parents.is_empty() || parents.len() == rows as usize) {
+            return Err(KError::InvalidArg);
+        }
         let Some(st) = &mut self.states else {
             return Err(KError::Unsupported);
         };
@@ -705,6 +743,7 @@ impl Transformer {
             snap,
             row0: 0,
             ran: false,
+            parents,
         });
         Ok(())
     }
@@ -717,21 +756,44 @@ impl Transformer {
     /// `InvalidArg` for `kept` out of range or no check on `slot`, and for a check whose step did
     /// not run, which it drops.
     pub(super) fn check_end(&mut self, s: &Stream, slot: u32, kept: u32) -> Result<(), KError> {
+        self.check_end_path(s, slot, &(0..kept).collect::<Vec<_>>())
+    }
+
+    /// [`Model::end_tree_check`]: [`Transformer::check_end`] keeping the check's rows `path`, row 0
+    /// first and each the next one's parent. The state after them is the slot's own when they are
+    /// the last row's branch (a chain's every row); else the kept rows past the first replay, a run
+    /// of consecutive rows at a time, onto the first row's snapshot. `InvalidArg` for a path that is
+    /// no branch of the check, beside check_end's.
+    pub(super) fn check_end_path(
+        &mut self,
+        s: &Stream,
+        slot: u32,
+        path: &[u32],
+    ) -> Result<(), KError> {
         let Some(st) = &mut self.states else {
             return Err(KError::Unsupported);
         };
-        let ends = |c: &Check| c.slot == slot && (1..=c.rows).contains(&kept);
-        let Some(i) = st.checks.iter().position(ends) else {
+        let Some(i) = st.checks.iter().position(|c| c.slot == slot) else {
             return Err(KError::InvalidArg);
         };
+        let c = &st.checks[i];
+        let branch = path.first() == Some(&0)
+            && path.iter().all(|&t| t < c.rows)
+            && path.windows(2).all(|w| c.parent(w[1]) == i64::from(w[0]));
+        if !branch {
+            return Err(KError::InvalidArg);
+        }
         let c = st.checks.swap_remove(i);
         if !c.ran {
             st.free.extend(c.snap);
             return Err(KError::InvalidArg);
         }
+        let kept = path.len() as u32;
+        // The last row's branch is the state the step left in the sequence's slot.
+        let whole = path.last() == Some(&(c.rows - 1));
         // Where the kept rows past the first replay, and the slot the last one snapshots into.
         let replay = match c.snap {
-            _ if kept == c.rows => {
+            _ if whole => {
                 st.free.extend(c.snap);
                 None
             }
@@ -751,10 +813,23 @@ impl Transformer {
                 (kept > 1).then_some((slot, None))
             }
         };
-        match replay {
-            Some((at, into)) => self.replay_rows(s, at, into, c.row0 + 1, kept - 1),
-            None => Ok(()),
+        let Some((at, into)) = replay else {
+            return Ok(());
+        };
+        // Runs of consecutive rows, in path order: a chain's one, a tree's one per turn off row t + 1.
+        let mut runs: Vec<(u32, u32)> = Vec::new();
+        for &t in &path[1..] {
+            match runs.last_mut() {
+                Some((from, n)) if *from + *n == t => *n += 1,
+                _ => runs.push((t, 1)),
+            }
         }
+        let last = runs.len() - 1;
+        for (k, &(from, n)) in runs.iter().enumerate() {
+            let into = if k == last { into } else { None };
+            self.replay_rows(s, at, into, c.row0 + from, n)?;
+        }
+        Ok(())
     }
 
     /// Runs the last step's recorded rows `from..from + n` through every Gated DeltaNet layer's
@@ -788,6 +863,7 @@ impl Transformer {
             &i32s(from, 1)?,
             &i32s(REPLAY_ROWS + from, 1)?,
             snaps.as_ref(),
+            None,
         );
         let (ch, vd, vh) = (hy.channels(), hy.v_dim(), i64::from(hy.v_heads));
         let conv = Tensor::new(&sc.conv, 0, DType::F16, &[n, ch])?;
@@ -803,6 +879,43 @@ impl Transformer {
             }
         }
         Ok(())
+    }
+
+    /// A tree step's recurrent ops on no rows, which write nothing ([`Transformer::probe_check`]): a
+    /// backend without `larch_gdn_conv_tree` or `larch_gdn_tree` refuses here, before the step's first
+    /// op. Nothing for a model without recurrent layers.
+    pub(super) fn probe_tree_state(&self, s: &Stream) -> Result<(), KError> {
+        let gdn = self.layers.iter().find_map(|l| match &l.mixer {
+            Mixer::Gdn(g) => Some(g),
+            Mixer::Attn(_) => None,
+        });
+        let (Some(st), Some(l)) = (&self.states, gdn) else {
+            return Ok(());
+        };
+        let (hy, sc) = self.hybrid()?;
+        let (ch, vh) = (hy.channels(), i64::from(hy.v_heads));
+        let none = Tensor::new(&st.route, 0, DType::I32, &[0])?;
+        let x = Tensor::new(&sc.qkv, 0, DType::F16, &[0, ch])?;
+        let conv = Tensor::new(&sc.conv, 0, DType::F16, &[0, ch])?;
+        let ab = Tensor::new(&sc.ab, 0, DType::F32, &[0, vh])?;
+        let o = Tensor::new(&sc.o, 0, DType::F16, &[0, hy.v_dim()])?;
+        let (gs, eps, t) = (gdn_state(hy, st), self.cfg.rms_eps, Some(&none));
+        let (dt, a) = (self.t(l.dt)?, self.t(l.a)?);
+        ops::gdn_conv(
+            s,
+            &x,
+            &self.t(l.conv)?,
+            &gs,
+            l.layer,
+            &none,
+            &none,
+            None,
+            t,
+            &conv,
+        )?;
+        ops::gdn(
+            s, &conv, &ab, &ab, &dt, &a, eps, &gs, l.layer, &none, &none, None, t, &o,
+        )
     }
 
     /// Routes a step's Gated DeltaNet layers while a check is begun or a slot lives in a spare:
@@ -982,7 +1095,8 @@ impl Transformer {
             None => (&b.slots, None),
         };
         let ins = [&qkv, &alpha, &beta];
-        if self.gdn_core(s, l, &gs, ins, &z, (slots, lens, snaps), &conv, &o, &gated)? {
+        let route = (slots, lens, snaps, b.parents.as_ref());
+        if self.gdn_core(s, l, &gs, ins, &z, route, &conv, &o, &gated)? {
             return self.gdn_out(s, l, &gated, out, resid);
         }
         // llama.cpp's build_norm_gated: RMS norm per v head, times silu(z).
@@ -1003,7 +1117,7 @@ impl Transformer {
         gs: &GdnState,
         [qkv, alpha, beta]: [&Tensor; 3],
         z: &Tensor,
-        (slots, lens, snaps): (&Tensor, &Tensor, Option<&Tensor>),
+        (slots, lens, snaps, parents): Route,
         conv: &Tensor,
         o: &Tensor,
         gated: &Tensor,
@@ -1011,7 +1125,8 @@ impl Transformer {
         let eps = self.cfg.rms_eps;
         let w = |w: W| self.t(w);
         let (dt, a, cw) = (w(l.dt)?, w(l.a)?, w(l.conv)?);
-        if self.fusing(self.fused_on.gdn) {
+        // fused_gdn has no tree form: a tree's step takes the two ops.
+        if parents.is_none() && self.fusing(self.fused_on.gdn) {
             let (state, nw) = ((gs, l.layer), w(l.norm)?);
             let r = self.fused_call(|| {
                 let ab = [alpha, beta, &dt, &a];
@@ -1035,10 +1150,10 @@ impl Transformer {
                 r => return r.map(|()| true),
             }
         }
-        ops::gdn_conv(s, qkv, &cw, gs, l.layer, slots, lens, snaps, conv)?;
+        ops::gdn_conv(s, qkv, &cw, gs, l.layer, slots, lens, snaps, parents, conv)?;
         let (layer, o) = (l.layer, &flat(o)?);
         ops::gdn(
-            s, conv, alpha, beta, &dt, &a, eps, gs, layer, slots, lens, snaps, o,
+            s, conv, alpha, beta, &dt, &a, eps, gs, layer, slots, lens, snaps, parents, o,
         )?;
         Ok(false)
     }

@@ -97,6 +97,17 @@ static larch_status gdn(larch_stream* s, const larch_tensor* const* t) {
   return lacking(larch_gdn(s, t[0], t[1], t[2], t[3], t[4], 1e-6f, &gdn_now, t[5], t[6], t[7], t[8]));
 }
 
+// ABI 7: a draft tree's ops, on the same state, and kv_copy on the pool.
+static larch_status gdn_conv_tree(larch_stream* s, const larch_tensor* const* t) {
+  return lacking(larch_gdn_conv_tree(s, t[0], t[1], &gdn_now, t[2], t[3], t[4], t[5], t[6]));
+}
+static larch_status gdn_tree(larch_stream* s, const larch_tensor* const* t) {
+  return lacking(larch_gdn_tree(s, t[0], t[1], t[2], t[3], t[4], 1e-6f, &gdn_now, t[5], t[6], t[7], t[8], t[9]));
+}
+static larch_status kv_copy(larch_stream* s, const larch_tensor* const* t) {
+  return lacking_on(t[2], larch_kv_copy(s, t[0], t[1], pool(t[2])));
+}
+
 static const larch_sample_params SAMPLE = {1.0f, 0, 1.0f, 1};
 static const larch_draw_params DRAW = {0.7f, 0.9f, 0, 0, 42};
 static const larch_rope_params ROPE = {8, 0, 4096, 10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f, nullptr};
@@ -135,6 +146,8 @@ static std::vector<op> with_bad_pools(std::vector<op> ops) {
     const bool pooled = std::any_of(ops[i].args.begin(), ops[i].args.end(), [](const arg& a) { return a.free == POOL; });
     if (ops[i].bad || !pooled) continue;
     for (const auto& [what, rule] : rules) {
+      // kv_copy ties no tensor to the pool's heads: 3 of 32 in blocks of 8 is a pool it takes.
+      if (ops[i].name == "kv_copy" && std::string(what) == "n_kv_heads 3") continue;
       op o = ops[i];
       o.name += std::string(", ") + what;
       o.bad = true;
@@ -406,6 +419,7 @@ static const std::vector<op> OPS = with_bad_pools({
     {"add, out == a", {{{1, 256}, F32}, {{1, 256}, F16}},
      [](larch_stream* s, const larch_tensor* const* t) { return larch_add(s, t[0], t[1], t[0]); }},
     {"kv_write", {{{1, 1, 32}, F16}, {{1, 1, 32}, F16}, {{1}, I32}, {{1}, KV, 0, POOL}}, kv_write},
+    {"kv_copy", {{{1}, I32}, {{1}, I32, 1}, {{1}, KV, 0, POOL}}, kv_copy},
     {"kv_write, q8_0 pool of head_dim 16", {{{1, 1, 16}, F16}, {{1, 1, 16}, F16}, {{1}, I32}},
      [](larch_stream* s, const larch_tensor* const* t) {
        larch_kv_pool p = pool_now;
@@ -513,6 +527,13 @@ static const std::vector<op> OPS = with_bad_pools({
 static const std::vector<op> GDN_OPS = with_bad_states({
     {"gdn_conv", {{{1, 32}, F16}, {{32, 4}, F32}, {{1}, I32}, {{1}, I32, 1}, {{1}, I32 | OPT, 1}, {{1, 32}, F16}},
      gdn_conv},
+    {"gdn_conv_tree",
+     {{{1, 32}, F16}, {{32, 4}, F32}, {{1}, I32}, {{1}, I32, 1}, {{1}, I32 | OPT, 1}, {{1}, I32, -1}, {{1, 32}, F16}},
+     gdn_conv_tree},
+    {"gdn_tree",
+     {{{1, 32}, F16}, {{1, 2}, F32}, {{1, 2}, F32}, {{2}, F32}, {{2}, F32}, {{1}, I32}, {{1}, I32, 1},
+      {{1}, I32 | OPT, 1}, {{1}, I32, -1}, {{1, 16}, F16}},
+     gdn_tree},
     {"gdn_conv, state NULL", CONV_ARGS,
      [](larch_stream* s, const larch_tensor* const* t) {
        return lacking(larch_gdn_conv(s, t[0], t[1], nullptr, t[2], t[3], t[4], t[5]));

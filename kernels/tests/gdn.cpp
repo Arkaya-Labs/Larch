@@ -354,6 +354,108 @@ static void minus_one_snaps_are_no_snaps() {
   CHECK(run(nullptr) == run(&none));
 }
 
+// The tree entries: a sequence A of 6 rows in slot 2 as a tree (rows 1 and 3 children of the root, 2 and 5 of
+// row 1, 4 of row 3), snapshotting rows 2 and 4 into slots 3 and 1, beside a chain B of 2 rows in slot 0. Every row's
+// outputs, each snapshot and each slot's state after the call equal both ops on that row's branch alone, from the
+// same state, bit for bit; parents of a chain give the ops themselves. Then the checks the tree entries add.
+static void tree_is_its_branches() {
+  constexpr int64_t R = 8;
+  const std::vector<int32_t> slot = {2, 0}, len = {6, 2}, snap = {-1, -1, 3, -1, 1, -1, -1, -1};
+  const std::vector<int32_t> parent = {-1, 0, 1, 0, 3, 1, -1, 0}, chain = {-1, 0, 1, 2, 3, 4, -1, 0};
+  const bytes c0 = halves(size_t(2 * SLOTS * CONV), g), x = halves(R * CH, g), qkv = halves(R * CH, g);
+  const std::vector<float> w = uniform(CH * KERN, -1, 1), m0 = uniform(2 * SLOTS * SSM, -0.5f, 0.5f);
+  const std::vector<float> alpha = uniform(R * VH, -3, 3), beta = uniform(R * VH, -2, 2), dt = uniform(VH, -1, 1);
+  std::vector<float> a = uniform(VH, -1, 1);
+  for (float& e : a) e = -std::exp(e);
+  const larch_tensor wt = f32({CH, KERN}, w), dtt = f32({VH}, dt), aa = f32({VH}, a);
+  struct result {
+    bytes conv_out, out, conv, ssm;
+  };
+  // Rows `rows` (indices into the inputs above) as sequences of `lens` in `slots`, through one call of each op:
+  // the tree entries with `parents`, else the ops themselves.
+  const auto run = [&](const std::vector<int64_t>& rows, const std::vector<int32_t>& slots,
+                       const std::vector<int32_t>& lens, const std::vector<int32_t>* snaps,
+                       const std::vector<int32_t>* parents) {
+    const int64_t n = int64_t(rows.size());
+    bytes xs, qs;
+    std::vector<float> as, bs;
+    for (const int64_t r : rows) {
+      xs.insert(xs.end(), &x[size_t(r * CH * 2)], &x[size_t((r + 1) * CH * 2)]);
+      qs.insert(qs.end(), &qkv[size_t(r * CH * 2)], &qkv[size_t((r + 1) * CH * 2)]);
+      as.insert(as.end(), &alpha[size_t(r * VH)], &alpha[size_t((r + 1) * VH)]);
+      bs.insert(bs.end(), &beta[size_t(r * VH)], &beta[size_t((r + 1) * VH)]);
+    }
+    larch_gdn_state s = state(c0, m0);
+    const larch_tensor xt = tensor(LARCH_F16, {n, CH}, xs.data(), xs.size()),
+                        qt = tensor(LARCH_F16, {n, CH}, qs.data(), qs.size()), at = f32({n, VH}, as),
+                        bt = f32({n, VH}, bs), sl = i32({int64_t(slots.size())}, slots),
+                        ln = i32({int64_t(lens.size())}, lens);
+    const larch_tensor co = tensor(LARCH_F16, {n, CH}, nullptr, size_t(n * CH * 2)),
+                        out = tensor(LARCH_F16, {n, VH * HD}, nullptr, size_t(n * VH * HD * 2));
+    larch_tensor sn{}, pa{};
+    if (snaps) sn = i32({n}, *snaps);
+    if (parents) {
+      pa = i32({n}, *parents);
+      OK(larch_gdn_conv_tree(st, &xt, &wt, &s, &sl, &ln, snaps ? &sn : nullptr, &pa, &co));
+      OK(larch_gdn_tree(st, &qt, &at, &bt, &dtt, &aa, 1e-6f, &s, &sl, &ln, snaps ? &sn : nullptr, &pa, &out));
+    } else {
+      OK(larch_gdn_conv(st, &xt, &wt, &s, &sl, &ln, snaps ? &sn : nullptr, &co));
+      OK(larch_gdn(st, &qt, &at, &bt, &dtt, &aa, 1e-6f, &s, &sl, &ln, snaps ? &sn : nullptr, &out));
+    }
+    return result{fetch(co.buf, size_t(n * CH * 2)), fetch(out.buf, size_t(n * VH * HD * 2)),
+                  fetch(s.conv, c0.size()), fetch(s.ssm, m0.size() * 4)};
+  };
+  // Slot `slot`'s layer-1 state of a result, as bytes: conv rows, then the matrices.
+  const auto of = [](const result& r, int32_t slot) {
+    bytes v(&r.conv[size_t((SLOTS + slot) * CONV * 2)], &r.conv[size_t((SLOTS + slot + 1) * CONV * 2)]);
+    v.insert(v.end(), &r.ssm[size_t((SLOTS + slot) * SSM * 4)], &r.ssm[size_t((SLOTS + slot + 1) * SSM * 4)]);
+    return v;
+  };
+  const auto row = [](const bytes& b, int64_t r, int64_t width) {
+    return bytes(&b[size_t(r * width * 2)], &b[size_t((r + 1) * width * 2)]);
+  };
+  const std::vector<int64_t> all = {0, 1, 2, 3, 4, 5, 6, 7};
+  const result tree = run(all, slot, len, &snap, &parent);
+  // Each row of A along its branch, alone: its last row's outputs; its state is a snapshot's or the live slot's.
+  const std::vector<std::vector<int64_t>> branches = {{0}, {0, 1}, {0, 1, 2}, {0, 3}, {0, 3, 4}, {0, 1, 5}};
+  for (size_t t = 0; t < branches.size(); ++t) {
+    const std::vector<int64_t>& b = branches[t];
+    const result alone = run(b, {2}, {int32_t(b.size())}, nullptr, nullptr);
+    const int64_t last = int64_t(b.size()) - 1;
+    CHECK(row(alone.conv_out, last, CH) == row(tree.conv_out, int64_t(t), CH));
+    CHECK(row(alone.out, last, VH * HD) == row(tree.out, int64_t(t), VH * HD));
+    if (snap[t] >= 0) CHECK(of(alone, 2) == of(tree, snap[t]));
+    if (t == 5) CHECK(of(alone, 2) == of(tree, 2));
+  }
+  // B, a chain beside it, as the ops alone; then parents of a chain give the ops' every byte.
+  const result b = run({6, 7}, {0}, {2}, nullptr, nullptr);
+  CHECK(row(b.conv_out, 1, CH) == row(tree.conv_out, 7, CH) && row(b.out, 1, VH * HD) == row(tree.out, 7, VH * HD));
+  CHECK(of(b, 0) == of(tree, 0));
+  CHECK(of(tree, 1) != of(b, 1));  // row 4's snapshot landed
+  const result line = run(all, slot, len, &snap, &chain), ops = run(all, slot, len, &snap, nullptr);
+  CHECK(line.conv_out == ops.conv_out && line.out == ops.out && line.conv == ops.conv && line.ssm == ops.ssm);
+
+  // Parents: of the wrong dtype, length or rank (every device), and in device values (the reference): a row's
+  // parent at or past itself, or below -1.
+  larch_gdn_state s = state(c0, m0);
+  const larch_tensor xt = tensor(LARCH_F16, {R, CH}, x.data(), x.size()), at = f32({R, VH}, alpha),
+                      bt = f32({R, VH}, beta), sl = i32({2}, slot), ln = i32({2}, len), sn = i32({R}, snap),
+                      co = tensor(LARCH_F16, {R, CH}, nullptr, R * CH * 2),
+                      out = tensor(LARCH_F16, {R, VH * HD}, nullptr, R * VH * HD * 2);
+  std::vector<larch_tensor> bad = {f32({R}, std::vector<float>(R, 0)), i32({R - 1}, {-1, 0, 1, 0, 3, 1, -1}),
+                                   i32({R, 1}, parent)};
+  if (reference)
+    for (const std::vector<int32_t>& p : {std::vector<int32_t>{-1, 1, 1, 0, 3, 1, -1, 0},
+                                          std::vector<int32_t>{-1, 0, 1, 0, 3, 1, -2, 0},
+                                          std::vector<int32_t>{-1, 0, 1, 0, 3, 6, -1, 0}})
+      bad.push_back(i32({R}, p));
+  for (const larch_tensor& p : bad) {
+    BAD(larch_gdn_conv_tree(st, &xt, &wt, &s, &sl, &ln, &sn, &p, &co));
+    BAD(larch_gdn_tree(st, &xt, &at, &bt, &dtt, &aa, 1e-6f, &s, &sl, &ln, &sn, &p, &out));
+  }
+  BAD(larch_gdn_tree(st, &xt, &at, &bt, &dtt, &aa, 1e-6f, &s, &sl, &ln, &sn, nullptr, &out));
+}
+
 // The reference, then with LARCH_TEST_GDN_GPU=1 (ctest's gdn_gpu) the same on GPU 0, which must be CUDA: else 77.
 int main() {
   OK(larch_device_open(-1, &dev));
@@ -361,6 +463,7 @@ int main() {
   conv();
   delta_rule();
   minus_one_snaps_are_no_snaps();
+  tree_is_its_branches();
   larch_device *ref = dev, *gpu = nullptr;
   larch_stream* ref_st = st;
   int rc = 0;

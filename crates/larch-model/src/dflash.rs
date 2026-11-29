@@ -822,14 +822,28 @@ impl DflashDrafter {
         taps: &Tensor,
         rows: Range<u32>,
     ) -> Result<(), KError> {
+        if rows.start > rows.end {
+            return Err(KError::InvalidArg);
+        }
+        self.observe_rows(s, c, taps, &rows.collect::<Vec<_>>())
+    }
+
+    /// [`DFlash::observe`] of the tap rows `rows`, in order: a draft tree's kept branch, whose rows
+    /// need not be consecutive.
+    pub fn observe_rows(
+        &self,
+        s: &Stream,
+        c: &mut DraftCache,
+        taps: &Tensor,
+        rows: &[u32],
+    ) -> Result<(), KError> {
         let k = self.sh.target_layers.len() as i64;
         let (d, eps) = (self.sh.d, self.sh.eps);
         let n = taps.shape()[0] / k;
-        let (first, take) = (i64::from(rows.start), rows.len() as u32);
+        let take = rows.len() as u32;
         let fits = taps.dtype() == DType::F32
             && taps.shape() == [n * k, d]
-            && rows.start <= rows.end
-            && i64::from(rows.end) <= n
+            && rows.iter().all(|&r| i64::from(r) < n)
             && (c.ring || c.len + take + self.sh.block <= c.pages * PAGE);
         if !fits {
             return Err(KError::InvalidArg);
@@ -840,9 +854,11 @@ impl DflashDrafter {
         // prefill chunk; dequant + gemm when a long prompt's prefill profile shows it.
         for a in (0..i64::from(take)).step_by(ROWS as usize) {
             let m = (i64::from(take) - a).min(ROWS);
-            // Row r, block j of the gather: tap j of row first + a + r, so `cat` is [m, taps * d].
+            // Row r, block j of the gather: tap j of row rows[a + r], so `cat` is [m, taps * d].
             let ids: Vec<i32> = (0..m)
-                .flat_map(|r| (0..k).map(move |j| (j * n + first + a + r) as i32))
+                .flat_map(|r| {
+                    (0..k).map(move |j| (j * n + i64::from(rows[(a + r) as usize])) as i32)
+                })
                 .collect();
             let [pos, _, _, slots] = self.aux(s, c, &ids, c.len + a as u32, m)?;
             let gather = Tensor::new(&sc.aux, 0, DType::I32, &[m * k])?;

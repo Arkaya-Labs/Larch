@@ -947,10 +947,12 @@ fn qwen_image_oracle() {
                 logits_rows: t(6 * m + blocks + 2, &[m]),
                 attn_splits: 0,
                 check: false,
+                tree_mask: None,
             };
             let state = larch_model::StateBatch {
                 slots: t(7 * m + blocks + 2, &[1]),
                 q_lens: t(7 * m + blocks + 3, &[1]),
+                parents: None,
             };
             let runs: Vec<EmbedRun> = held
                 .iter()
