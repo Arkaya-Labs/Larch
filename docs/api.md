@@ -24,9 +24,10 @@ it got. `--set max_context=8192` keeps the old plan.
 
 | Method | Path | API | Notes |
 |---|---|---|---|
-| `POST` | `/v1/chat/completions` | OpenAI | Streaming, tools, JSON output |
+| `POST` | `/v1/chat/completions` | OpenAI | Streaming, tools, JSON output, images |
+| `POST` | `/v1/responses` | OpenAI | The Responses API, for Codex CLI. Streaming, tools, JSON output, images |
 | `POST` | `/v1/completions` | OpenAI | Plain text completion |
-| `GET` | `/v1/models` | OpenAI | Lists the one loaded model |
+| `GET` | `/v1/models` | OpenAI | Lists the one loaded model, with its context as `context_length` (and `max_model_len`) |
 | `POST` | `/v1/messages` | Anthropic | Streaming, tools, JSON output |
 | `POST` | `/v1/messages/count_tokens` | Anthropic | Counts the prompt's tokens |
 | `GET` | `/health` | Larch | Always unauthenticated |
@@ -83,7 +84,7 @@ error that says why, so you never get an answer that silently ignored your setti
 
 | Field | Support |
 |---|---|
-| `messages` | Yes. Text content; image parts are refused |
+| `messages` | Yes. Text, and `image_url` parts in user messages when a projector is loaded (see [Images](#images)) |
 | `stream`, `stream_options.include_usage` | Yes |
 | `max_tokens`, `max_completion_tokens` | Yes. A value larger than the context allows is treated as no limit |
 | `temperature`, `top_p`, `seed`, `stop` | Yes |
@@ -93,20 +94,63 @@ error that says why, so you never get an answer that silently ignored your setti
 | `logprobs` | Refused: not supported yet |
 | `frequency_penalty`, `presence_penalty` | Refused unless `0`. Use the `repeat_penalty_default` knob instead |
 | `reasoning_effort`, `chat_template_kwargs.enable_thinking`, `think` | Turn thinking on or off for a model that thinks. `reasoning_effort: "none"` is off; any other effort is on. Unset, the model thinks as its chat template does by default |
+| `ignore_eos` | Yes, as in llama-server: the answer runs to `max_tokens`. For load tests. Refused with a forced tool call or a JSON answer; tool calls under `auto` then run without the call grammar |
 
 A thinking model's reasoning streams as `reasoning_content` deltas, and a non-streamed answer
 carries it in `message.reasoning_content`. It is never part of `content`.
 
+Tool calls are held to their tool's schema by a grammar, under `tool_choice` `auto` too, so every
+call parses. `larch serve --no-tool-grammar` leaves `auto` calls free, as before; a forced call and
+a JSON answer are always held. A tool list too large for the grammar runs without it.
+
+### `/v1/responses`
+
+The same model, tools and thinking as `/v1/chat/completions`, in the Responses API's shape.
+
+| Field | Support |
+|---|---|
+| `input` | A string, or a list of items: `message` (text, and `input_image` in user messages), `function_call`, `function_call_output`. `reasoning` items are accepted and left out of the prompt, as chat templates leave reasoning out of history |
+| `instructions` | Yes, as the system prompt |
+| `tools` | `function` tools (`name`, `description`, `parameters`). Other tool types are refused |
+| `tool_choice` | `auto`, `none`, `required` or `{"type": "function", "name": ...}` |
+| `max_output_tokens`, `temperature`, `top_p`, `stream` | Yes |
+| `reasoning.effort` | `"none"` turns thinking off; any other effort turns it on |
+| `text.format` | `text`, `json_object` and `json_schema` |
+| `ignore_eos` | As for chat |
+| `store` | Accepted, but nothing is stored: every response says `"store": false` |
+| `previous_response_id` | Refused: send the whole conversation as `input` |
+
+The output holds a `reasoning` item (its text in `content` as `reasoning_text`) when the model
+thought, a `message` with `output_text`, and a `function_call` item per call. A streamed response
+sends `response.created`, `response.in_progress`, then for each item `response.output_item.added`,
+its text as `response.output_text.delta` (or `response.reasoning_text.delta`) or a call's
+`response.function_call_arguments.delta` and `.done`, then `response.output_item.done`, and ends
+with `response.completed`, `response.incomplete` (the cap ended it) or `response.failed`.
+`usage.input_tokens_details.cached_tokens` counts the prompt tokens reused from the cache.
+
+Codex CLI reaches it through a provider in `~/.codex/config.toml`:
+
+```toml
+model = "local"
+model_provider = "larch"
+
+[model_providers.larch]
+name = "Larch"
+base_url = "http://127.0.0.1:8080/v1"
+wire_api = "responses"
+```
+
 ### `/v1/completions`
 
 `prompt` (a string, one string in an array, or token ids), `stream`, `max_tokens`, `temperature`,
-`top_p`, `seed` and `stop`. `logprobs`, `echo` and `suffix` are refused.
+`top_p`, `seed`, `stop` and `ignore_eos`. `logprobs`, `echo` and `suffix` are refused.
 
 ### `/v1/messages`
 
-`messages`, `system`, `max_tokens` (required), `stream`, `temperature`, `top_p`, `top_k`,
-`stop_sequences`, `tools`, `tool_choice`, and `output_config.format` (or the older `output_format`)
-for JSON output.
+`messages` (text, and `image` blocks with a `base64` source in user messages), `system`,
+`max_tokens` (required), `stream`, `temperature`, `top_p`, `top_k`, `stop_sequences`, `tools`,
+`tool_choice`, `output_config.format` (or the older `output_format`) for JSON output, and
+`ignore_eos`.
 
 `thinking` works as in Anthropic's API: with no `thinking` field the model does not think, and
 `{"type": "enabled"}` or `{"type": "adaptive"}` turns it on. The reasoning comes back as a
@@ -115,6 +159,27 @@ for JSON output.
 
 `larch serve --thinking on` or `--thinking off` sets the default for requests to either API that
 do not choose.
+
+## Images
+
+Start the server with the model's vision projector to send images:
+
+```sh
+larch serve -m model.gguf --mmproj mmproj.gguf
+```
+
+Images go in user messages, inline as base64: a `data:` URL in OpenAI's `image_url` part or the
+Responses API's `input_image`, or a `base64` source in an Anthropic `image` block. Larch fetches no
+URLs, so a link to an image is refused, and without a projector any image is refused with a `400`
+that says so. A request with images runs outside the conversations Larch keeps between requests,
+so on a hybrid model (one with recurrent state) it reads its whole prompt again.
+
+## Status
+
+`GET /api/status` reports the deployment, health, traffic and knobs. Its `load` object also counts
+the parked KV blocks the engine has taken back for other requests since start
+(`parked_reclaimed`), the requests that started a new conversation (`new_conversations`), and the
+prefix cache's `prefix_cache_lookups`, `prefix_cache_hits` and `prefix_cache_reused_tokens`.
 
 ## Authentication
 

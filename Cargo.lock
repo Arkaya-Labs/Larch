@@ -1207,6 +1207,7 @@ name = "larch"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "base64",
  "clap",
  "fs2",
  "larch-engine",
