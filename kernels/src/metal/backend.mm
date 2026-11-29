@@ -1650,6 +1650,13 @@ gdn_args gdn_arguments(const cpu::gdn_checked& c, const larch_gdn_state* state, 
           1.0f / sqrtf(float(state->head_dim)), 0};
 }
 
+// LARCH_METAL_TREE_DIAG holding `what` (attn, gdn): that tree op runs as its chain op (a diagnostic, for
+// LARCH_DRAFT_TREE=chain, whose trees are chains).
+bool tree_diag(const char* what) {
+  const char* e = std::getenv("LARCH_METAL_TREE_DIAG");
+  return e && std::strstr(e, what);
+}
+
 // gdn_conv, and with parents gdn_conv_tree (vv_gdn_conv_tree).
 // tree: parents_i32 is the tree entry's (checked, never NULL), else ignored.
 larch_status conv_rows(const char* what, larch_stream* vs, const larch_tensor* x, const larch_tensor* w,
@@ -1659,7 +1666,7 @@ larch_status conv_rows(const char* what, larch_stream* vs, const larch_tensor* x
   return run(what, [&] {
     const cpu::gdn_checked c =
         cpu::check_gdn_conv(sizer(vs), x, w, state, slots_i32, q_lens_i32, snap_slots_or_null, out);
-    const view par = tree ? view(cpu::check_gdn_parents(sizer(vs), c, parents_i32)) : view();
+    const view par = tree && !tree_diag("gdn") ? view(cpu::check_gdn_parents(sizer(vs), c, parents_i32)) : view();
     const view xv = c.in, wv = c.w, o = c.out, st = c.state, slots = c.slots, lens = c.lens, snaps = c.snaps;
     writable(o);
     writable(st);
@@ -1728,6 +1735,8 @@ larch_status gdn_tree(larch_stream* vs, const larch_tensor* qkv, const larch_ten
                        const larch_tensor* dt_bias, const larch_tensor* a_log, float eps, const larch_gdn_state* state,
                        const larch_tensor* slots_i32, const larch_tensor* q_lens_i32,
                        const larch_tensor* snap_slots_or_null, const larch_tensor* parents_i32, const larch_tensor* out) {
+  if (tree_diag("gdn"))
+    return gdn(vs, qkv, alpha, beta, dt_bias, a_log, eps, state, slots_i32, q_lens_i32, snap_slots_or_null, out);
   return run("gdn_tree", [&] {
     const cpu::gdn_checked c = cpu::check_gdn(sizer(vs), qkv, alpha, beta, dt_bias, a_log, eps, state, slots_i32,
                                               q_lens_i32, snap_slots_or_null, out);
@@ -2017,7 +2026,11 @@ larch_status attn(larch_stream* vs, const larch_tensor* q, const larch_kv_pool* 
     const attn_view a = cpu::check_attn(sizer(vs), q, pool, block_table_i32, q_start_pos_i32, q_lens_i32,
                                         mask_or_null, sinks_or_null, out);
     if (sinks_or_null || window) throw unsupported("attention sinks or a sliding window");
-    attend_split_k(vs, a, pool, std::min(splits, 16u), scale, 1);  // attn_decode's split count
+    attn_view spans = a;
+    // LARCH_METAL_TREE_DIAG=attn (a diagnostic): a mask is read as the causal chain, which LARCH_DRAFT_TREE=chain's
+    // masks are, so the tree's attention can be told apart from its other ops.
+    if (tree_diag("attn")) spans.mask = view();
+    attend_split_k(vs, spans, pool, std::min(splits, 16u), scale, 1);  // attn_decode's split count
   });
 }
 
