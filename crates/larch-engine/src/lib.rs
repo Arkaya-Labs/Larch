@@ -690,6 +690,12 @@ pub struct EngineOptions {
     /// [`larch_kernels::CPU`] or a GPU ordinal.
     pub device: i32,
     pub max_context: u32,
+    /// Makes `max_context` a ceiling: a context the device cannot hold is halved at load, down to
+    /// this floor, as a projector's is, instead of refused. None (the default) loads
+    /// `max_context` as asked or refuses it. `larch serve` sets it when `--set max_context` did
+    /// not choose the context. A model that can move expert layers to host memory does that
+    /// first, so the halving only comes when that is not enough.
+    pub context_floor: Option<u32>,
     pub kv_pool_fraction: f32,
     /// A power of two.
     pub ring_capacity: usize,
@@ -857,6 +863,7 @@ impl EngineOptions {
             mmproj: None,
             device,
             max_context: 8192,
+            context_floor: None,
             kv_pool_fraction: 0.85,
             ring_capacity: larch_records::DEFAULT_CAPACITY,
             knob_overrides: Vec::new(),

@@ -1761,13 +1761,16 @@ impl Loaded {
                 );
             }
             let projector = opts.mmproj.is_some();
+            // The context halves down to a floor with a projector, or when the caller set one.
+            let floor = match projector {
+                true => Some(crate::VISION_MIN_CONTEXT),
+                false => opts.context_floor,
+            };
             match planned {
                 Err(LoadError::DoesNotFit { .. })
-                    if first_fit.is_none()
-                        && projector
-                        && max_context > crate::VISION_MIN_CONTEXT =>
+                    if first_fit.is_none() && floor.is_some_and(|f| max_context > f) =>
                 {
-                    max_context = (max_context / 2).max(crate::VISION_MIN_CONTEXT);
+                    max_context = (max_context / 2).max(floor.unwrap_or(max_context));
                 }
                 Ok((p, kept))
                     if trade_context_for_graphs(
@@ -7748,6 +7751,47 @@ mod tests {
         assert_eq!(*loads.lock().unwrap(), 1, "the weights were read once");
         engine.shutdown();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A context with a floor (`larch serve`'s own default) halves at load to what fits, reading the
+    /// weights once; the same context without one, as a caller chose it, is refused.
+    #[test]
+    fn a_context_with_a_floor_halves_and_a_chosen_one_does_not() {
+        let start = |floor: Option<u32>| {
+            let loads = Arc::new(Mutex::new(0));
+            let counted = loads.clone();
+            let load = Box::new(move |_: &_, _: &_, _| {
+                *counted.lock().unwrap() += 1;
+                let f = FakeModel::new(64);
+                let mut c = f.config().clone();
+                (
+                    c.n_layers,
+                    c.kv_layers,
+                    c.n_kv_heads,
+                    c.head_dim,
+                    c.ctx_train,
+                ) = (32, 32, 8, 128, 131_072);
+                Ok(Box::new(Shaped(f, c)) as Box<dyn Model>)
+            });
+            let mut opts = EngineOptions::new(PathBuf::from("fake"), CPU);
+            opts.max_context = 131_072;
+            opts.context_floor = floor;
+            (start_with(opts, load), loads)
+        };
+        let (engine, loads) = start(Some(4096));
+        let engine = engine.expect("a smaller context fits");
+        let ctx = engine.deployment().ctx_max;
+        assert!(
+            (4096..131_072).contains(&ctx) && ctx.is_power_of_two(),
+            "{ctx}"
+        );
+        assert_eq!(*loads.lock().unwrap(), 1, "the weights were read once");
+        engine.shutdown();
+        let (refused, _) = start(None);
+        assert!(
+            matches!(refused, Err(LoadError::DoesNotFit { .. })),
+            "a chosen context never shrinks"
+        );
     }
 
     /// A context raised for a projector is halved rather than kept without decode graphs; the

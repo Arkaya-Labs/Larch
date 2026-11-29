@@ -13,9 +13,24 @@ Modes:
 Use --extra '{"chat_template_kwargs":{"enable_thinking":false}}' (llama-server, mlx) or
 --extra '{"reasoning_effort":"none"}' (Ollama) to ask a server to skip thinking.
 
-Writes one JSON line per request to --out and prints a summary.
+Requests stream by default, as every agent client does, so first_s is time to first token;
+--no-stream turns that off.
+
+Writes one JSON line per request to --out and prints a summary: prompt tokens per turn, cached share
+and first-token p50/p95 over turns 2 and later. `--summary FILE` prints it for an earlier run.
+
+Fair settings. An engine that cuts a long prompt without an error looks fast, so give every engine
+room for the whole conversation (agents x the longest prompt, ~25k tokens at 10 turns):
+  Ollama:       OLLAMA_CONTEXT_LENGTH=32768 (and OLLAMA_NUM_PARALLEL=agents) before `ollama serve`;
+                its OpenAI endpoint cannot raise the context per request.
+  llama-server: -c is split across -np slots, so -np AGENTS -c AGENTS*32768.
+  larch serve:  32,768 by default; --set max_context=N to change it.
+  mlx_lm.server, Splash: no prompt limit to set.
+Then pass `--reference` a run from an engine known to keep the whole prompt (Larch's own tokenizer
+count on the same GGUF is a good one): any request whose prompt_tokens falls short of the reference's
+on the same agent and turn is flagged TRUNCATED and the run exits 1.
 """
-import argparse, json, random, sys, threading, time, urllib.request
+import argparse, json, random, statistics, sys, threading, time, urllib.request
 
 WORDS = ("fn let mut self impl struct enum match Some None Ok Err return pub use mod crate where "
          "async await loop for while if else true false Vec String usize u32 Option Result Box Arc "
@@ -112,28 +127,84 @@ def agent(i, a, base, out, lock, start):
         msgs.append({"role": "tool", "tool_call_id": cid, "content": tool_result(i, t, a.result_words)})
 
 
+def summarize(path, engine=None, reference=None, slack=0.9, since=0.0):
+    """Prints the per-turn summary of the JSONL at `path`; returns the number of truncated requests.
+
+    A request is truncated when its prompt_tokens is below `slack` times the reference's for the same
+    agent and turn. The slack allows for tokenizers that differ a little across engines.
+    """
+    recs = [json.loads(l) for l in open(path) if l.strip()]
+    # --out appends, so a run summarizes only its own requests.
+    recs = [r for r in recs if (engine is None or r.get("engine") == engine) and r.get("t_start", 0) >= since]
+    ref = {}
+    if reference:
+        for l in open(reference):
+            if l.strip():
+                r = json.loads(l)
+                p = (r.get("usage") or {}).get("prompt_tokens")
+                if p:
+                    ref[(r["agent"], r["turn"])] = p
+    short, errors = [], 0
+    for r in recs:
+        errors += "error" in r
+        p = (r.get("usage") or {}).get("prompt_tokens")
+        want = ref.get((r["agent"], r["turn"]))
+        if want and (p is None or p < slack * want):
+            short.append(f"a{r['agent']} t{r['turn']} prompt={p} reference={want}")
+    later = [r for r in recs if r.get("turn", 0) >= 1 and "error" not in r]
+    firsts = sorted(r["first_s"] for r in later if r.get("first_s") is not None)
+    prompt = sum((r.get("usage") or {}).get("prompt_tokens") or 0 for r in later)
+    cached = sum(((r.get("usage") or {}).get("prompt_tokens_details") or {}).get("cached_tokens") or 0
+                 for r in later)
+
+    def pct(q):
+        return firsts[min(len(firsts) - 1, int(q * len(firsts)))] if firsts else None
+    turns = {}
+    for r in recs:
+        turns.setdefault(r["turn"], []).append((r.get("usage") or {}).get("prompt_tokens"))
+    print(f"{path}: {len(recs)} requests, {errors} errors")
+    for t in sorted(turns):
+        print(f"  turn {t}: prompt_tokens {turns[t]}")
+    p50, p95 = pct(0.5), pct(0.95)
+    print(f"  turns 2+: cached {cached}/{prompt} ({cached / prompt:.0%})" if prompt else "  turns 2+: no usage")
+    if p50 is not None:
+        print(f"  turns 2+: first token p50 {p50:.2f} s, p95 {p95:.2f} s")
+    for s in short:
+        print(f"  TRUNCATED {s}")
+    if not reference:
+        print("  prompt_tokens not checked: pass --reference to catch an engine that cuts the prompt")
+    return len(short)
+
+
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--url", required=True)
-    p.add_argument("--engine", required=True)
+    p.add_argument("--url")
+    p.add_argument("--engine")
     p.add_argument("--model", default="local")
     p.add_argument("--fixture", default="crates/larch/tests/serve-opencode.json")
     p.add_argument("--agents", type=int, default=1)
     p.add_argument("--turns", type=int, default=10)
     p.add_argument("--max-tokens", type=int, default=1)
     p.add_argument("--result-words", type=int, default=1100, help="~1.5k tokens per tool result")
-    p.add_argument("--stream", action="store_true")
+    p.add_argument("--stream", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--extra", default="{}")
     p.add_argument("--timeout", type=float, default=900)
-    p.add_argument("--out", required=True)
+    p.add_argument("--out")
+    p.add_argument("--reference", help="JSONL of a run that kept the whole prompt, to catch truncation")
+    p.add_argument("--summary", help="only summarize this earlier JSONL")
     a = p.parse_args()
+    if a.summary:
+        sys.exit(1 if summarize(a.summary, None, a.reference) else 0)
+    if not (a.url and a.engine and a.out):
+        p.error("--url, --engine and --out are required to run")
     base = json.load(open(a.fixture))
     lock, start = threading.Lock(), threading.Barrier(a.agents)
-    t0 = time.perf_counter()
+    t0, since = time.perf_counter(), time.time()
     with open(a.out, "a") as out:
         ts = [threading.Thread(target=agent, args=(i, a, base, out, lock, start)) for i in range(a.agents)]
         [t.start() for t in ts]; [t.join() for t in ts]
     print(f"{a.engine}: {a.agents} agents x {a.turns} turns wall {time.perf_counter() - t0:.1f} s", flush=True)
+    sys.exit(1 if summarize(a.out, a.engine, a.reference, since=since) else 0)
 
 
 if __name__ == "__main__":
