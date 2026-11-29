@@ -2438,11 +2438,12 @@ template [[host_name("vv_attn_flash128")]] kernel decltype(attn_flash<128>) attn
 template [[host_name("vv_attn_flash256")]] kernel decltype(attn_flash<256>) attn_flash<256>;
 
 // attn_flash over q8_0 pages (the tensor API, M5): the same tiles, grid and online softmax, with each pool block
-// staged in threadgroup memory, since a q8_0 page is no f16 tensor. K and V stage decoded as f16 (one rounding of
-// each value, like attn_flash's P, and as llama.cpp's Metal flash attention dequantizes q8_0 K and V to half), so S
-// is one matmul a block. Summing head_dim's 32-blocks one matmul each with f32 key scales kept K unrounded, but
-// first-token time at 7k-22k positions was then about 2x f16 pages' (M5, the 35B MoE); revisit if an attention
-// tolerance needs K unrounded. K and V take turns in one block's space.
+// staged in threadgroup memory, since a q8_0 page is no f16 tensor. A decoded key (an int8 times an f16 scale, exact
+// in f32) stages as two f16 parts, hi = half(k) and lo = half(k - hi), and S = Q hi^T + Q lo^T accumulates in f32,
+// so S meets the decoded keys as the reference does (to f16's subnormal step) in two matmuls a block. Summing
+// head_dim's 32-blocks one matmul each with f32 key scales took eight, and made first-token time at 7k-22k positions
+// about 2x f16 pages' (M5, the 35B MoE); one matmul of half(k) alone misses metal_compare's f16 tolerance. V stages
+// decoded as f16, one rounding of each value like attn_flash's P. V takes hi's place.
 template <int DK>
 kernel void attn_flash_q8(bytes_in q [[buffer(0)]], bytes_in kp [[buffer(1)]], bytes_in vp [[buffer(2)]],
                           bytes_in bt [[buffer(3)]], bytes_in lens [[buffer(4)]], bytes_in start [[buffer(5)]],
@@ -2464,8 +2465,10 @@ kernel void attn_flash_q8(bytes_in q [[buffer(0)]], bytes_in kp [[buffer(1)]], b
 
   threadgroup half4 qs4[BR * LQ / 4];
   threadgroup half* qs = (threadgroup half*)qs4;
-  threadgroup half4 cs4[BT * LQ / 4];  // a block's decoded K, then its decoded V
+  threadgroup half4 cs4[BT * LQ / 4];  // a block's decoded keys' hi parts, then its decoded V
   threadgroup half* cs = (threadgroup half*)cs4;
+  threadgroup half4 lo4[BT * LQ / 4];  // the keys' lo parts
+  threadgroup half* lo = (threadgroup half*)lo4;
   threadgroup float ss[BR * LS], rescale[BR];
   threadgroup half ps[BR * LP];
   threadgroup uint moved[2];
@@ -2501,8 +2504,11 @@ kernel void attn_flash_q8(bytes_in q [[buffer(0)]], bytes_in kp [[buffer(1)]], b
       const uint j = i / (DK / 8), d = i % (DK / 8) * 8;
       float4 k0 = float4(0), k1 = float4(0);
       if (j < n && d < a.hd) kv_pages<true>::load8(kp, slot0 + j, kvh, d, a, k0, k1);
-      cs4[(j * LQ + d) / 4] = half4(k0);
-      cs4[(j * LQ + d) / 4 + 1] = half4(k1);
+      const half4 h0 = half4(k0), h1 = half4(k1);
+      cs4[(j * LQ + d) / 4] = h0;
+      cs4[(j * LQ + d) / 4 + 1] = h1;
+      lo4[(j * LQ + d) / 4] = half4(k0 - float4(h0));
+      lo4[(j * LQ + d) / 4 + 1] = half4(k1 - float4(h1));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     auto sc = qk.template get_destination_cooperative_tensor<tg_t, tg_t, float>();
@@ -2510,7 +2516,9 @@ kernel void attn_flash_q8(bytes_in q [[buffer(0)]], bytes_in kp [[buffer(1)]], b
     for (uint16_t i = 0; i < sc.get_capacity(); ++i)
       if (sc.is_valid_element(i)) sc[i] = 0.0f;
     const tg_t kt(cs, dextents<int, 2>(int(a.hd), int(n)), array<int, 2>({1, int(LQ)}));
+    const tg_t klo(lo, dextents<int, 2>(int(a.hd), int(n)), array<int, 2>({1, int(LQ)}));
     qk.run(qt, kt, sc);
+    qk.run(qt, klo, sc);
 #pragma unroll
     for (uint16_t i = 0; i < sc.get_capacity(); ++i)
       if (sc.is_valid_element(i)) {
