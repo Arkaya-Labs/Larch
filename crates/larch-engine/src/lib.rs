@@ -1695,7 +1695,7 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
             let top = t.get();
             let swing = load_check_need(before.backend, hybrid_moe, false, 0);
             // What `x`'s plan leaves the chats, None where it does not fit; its KV blocks as the
-            // fit after the load counts them.
+            // fit after the load counts them, with what the load's stream takes besides the plan.
             let chats = |x: RowTerms| {
                 t.set(x);
                 let n = layers_for(floor, swing);
@@ -1705,7 +1705,8 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                     0
                 };
                 let on_device = x.bytes.saturating_sub(experts[..n as usize].iter().sum());
-                let free = before.vram_free.saturating_sub(on_device + reserve(slots));
+                let taken = on_device + reserve(slots) + load_growth(before.backend);
+                let free = before.vram_free.saturating_sub(taken);
                 let (ctx, mapped) = (max_context.min(c.ctx_train), n == 0);
                 let plan = fit::fit(
                     &before,
@@ -2421,6 +2422,21 @@ fn replan_margin(backend: larch_kernels::Backend, largest: u64) -> u64 {
 // or find what moves the reading (in-flight load work or WDDM residency; try a stream sync before
 // it) and drop the allowance.
 const FREE_SWING: u64 = 68 << 20;
+
+/// What a first load's stream takes on `backend` beside the plan's terms, which the fit after the
+/// load finds gone from free memory: on Metal the stream's staging copy (64 MiB) and the rest it
+/// grows to while the weights go up. The 35B hybrid MoE target on the 24 GB M5 (29 Nov) lost
+/// 78,148,800 B at a 2,560-token context and 78,126,272 B at 512 with the drafter, 202 KV blocks
+/// at either, so a plan without it held every chat's context where the load did not.
+// ponytail: the measured figure rounded up to 75 MiB, an allowance and not a bound, on Metal only,
+// where it was measured. If `larch_guess_plan` shows `checked` other than `plan`, measure that
+// load's figure (free before less weights, ledger terms and free after) and raise or add it.
+fn load_growth(backend: larch_kernels::Backend) -> u64 {
+    match backend {
+        larch_kernels::Backend::Metal => 75 << 20,
+        _ => 0,
+    }
+}
 
 /// `load(first)`, and while it refuses with `DoesNotFit` and the count is `planned`, `load` with the
 /// fewest more host-expert layers whose experts (`experts[i]` bytes) cover the refusal's shortfall,
