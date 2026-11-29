@@ -2155,6 +2155,19 @@ static uint gdn_first_row(bytes_in lens, constant gdn_args& a, uint s) {
   return r0;
 }
 
+// Row t's parent within its sequence (from r0), or t - 1 where parents does not name an earlier row (a bad parent
+// then reads only the sequence's own rows): what the tree kernels follow.
+static int gdn_parent(bytes_in parents, constant gdn_args& a, uint r0, uint t) {
+  const int p = at<int>(parents, a.parents_rs, r0 + t);
+  return p >= -1 && p < int(t) ? p : int(t) - 1;
+}
+
+// Whether row i is on row p's branch (p itself or an ancestor; -1 has none).
+static bool gdn_on_branch(bytes_in parents, constant gdn_args& a, uint r0, int p, uint i) {
+  while (p > int(i)) p = gdn_parent(parents, a, r0, uint(p));
+  return p == int(i);
+}
+
 /// gdn_conv, step 1 of Gated DeltaNet: thread (channel c, sequence s) walks the sequence's rows in order with
 /// the channel's last taps - 1 inputs in registers (the slot's conv state first): out = silu(w[c] . window).
 /// Snapshots and the live slot get the window as of their row, f16 as the state stores it (x is f16, so exact).
@@ -2189,6 +2202,119 @@ kernel void vv_gdn_conv(bytes_in x [[buffer(0)]], bytes_in w [[buffer(1)]], devi
   for (uint i = 0; i < hist; ++i) live[i * ch + c] = half(h[i]);
 }
 
+/// gdn_conv_tree (larch.h ABI 7): vv_gdn_conv over a tree of rows. h holds the window after row `held`; a row whose
+/// parent is not `held` first rebuilds its parent's window from the slot's (h0) along that branch, so each row's out
+/// and snapshot, and the live slot after the last row, are vv_gdn_conv's on its branch alone.
+kernel void vv_gdn_conv_tree(bytes_in x [[buffer(0)]], bytes_in w [[buffer(1)]], device uchar* st [[buffer(2)]],
+                             bytes_in slots [[buffer(3)]], bytes_in lens [[buffer(4)]], bytes_in snaps [[buffer(5)]],
+                             device uchar* out [[buffer(6)]], bytes_in parents [[buffer(7)]],
+                             constant gdn_args& a [[buffer(8)]], uint2 g [[thread_position_in_grid]]) {
+  const uint c = g.x, s = g.y, hist = a.taps - 1, ch = a.channels;
+  const uint r0 = gdn_first_row(lens, a, s), len = uint(max(at<int>(lens, a.lens_rs, s), 0));
+  device half* live = (device half*)(st + u64(uint(at<int>(slots, a.slots_rs, s))) * a.state_rs);
+  device const float* wc = (device const float*)(w + u64(c) * a.w_rs);
+  float h0[GDN_MAX_TAPS - 1], h[GDN_MAX_TAPS - 1], wk[GDN_MAX_TAPS];
+  for (uint i = 0; i < hist; ++i) h[i] = h0[i] = float(live[i * ch + c]);
+  for (uint i = 0; i < a.taps; ++i) wk[i] = wc[i];
+  int held = -1;
+  for (uint t = 0; t < len; ++t) {
+    const int p = gdn_parent(parents, a, r0, t);
+    if (p != held) {
+      for (uint i = 0; i < hist; ++i) h[i] = h0[i];
+      for (uint i = 0; int(i) <= p; ++i)
+        if (gdn_on_branch(parents, a, r0, p, i)) {
+          for (uint k = 0; k + 1 < hist; ++k) h[k] = h[k + 1];
+          h[hist - 1] = float(((device const half*)(x + u64(r0 + i) * a.in_rs))[c]);
+        }
+    }
+    const uint r = r0 + t;
+    const float in = float(((device const half*)(x + u64(r) * a.in_rs))[c]);
+    float sum = 0;
+    for (uint i = 0; i < hist; ++i) sum += wk[i] * h[i];
+    sum += wk[hist] * in;
+    ((device half*)(out + u64(r) * a.out_rs))[c] = half(sum / (1.0f + exp(-sum)));
+    for (uint i = 0; i + 1 < hist; ++i) h[i] = h[i + 1];
+    h[hist - 1] = in;
+    if (a.has_snaps) {
+      const int snap = at<int>(snaps, a.snaps_rs, r);
+      if (snap >= 0) {
+        device half* d = (device half*)(st + u64(uint(snap)) * a.state_rs);
+        for (uint i = 0; i < hist; ++i) d[i * ch + c] = half(h[i]);
+      }
+    }
+    held = int(t);
+  }
+  for (uint i = 0; i < hist; ++i) live[i * ch + c] = half(h[i]);
+}
+
+// vv_gdn's step for row r: M = e^g M, d = b (v - M k), M += d k^T, o = M q / sqrt(head_dim), on the R rows of v head h's
+// matrix from j0 that this simdgroup holds.
+template <uint R>
+inline void gdn_step(thread float (&m)[R][GDN_MAX_HD / 32], bytes_in qkv, bytes_in alpha, bytes_in beta,
+                     constant gdn_args& a, uint r, uint h, uint kq, uint j0, float dt, float av, uint lane,
+                     thread float (&o)[R]) {
+  constexpr uint E = GDN_MAX_HD / 32;
+  const uint hd = a.hd, ne = hd / 32;
+  device const half* row = (device const half*)(qkv + u64(r) * a.in_rs);
+  float q[E], k[E], qq = 0, kk = 0;
+#pragma unroll
+  for (uint e = 0; e < E; ++e) {
+    q[e] = e < ne ? float(row[kq * hd + 32 * e + lane]) : 0.0f;
+    k[e] = e < ne ? float(row[(a.k_heads + kq) * hd + 32 * e + lane]) : 0.0f;
+    qq += q[e] * q[e];
+    kk += k[e] * k[e];
+  }
+  const float qi = 1.0f / sqrt(simd_sum(qq) + a.eps), ki = 1.0f / sqrt(simd_sum(kk) + a.eps);
+#pragma unroll
+  for (uint e = 0; e < E; ++e) q[e] *= qi, k[e] *= ki;
+  const float x = at<float>(alpha + u64(r) * a.alpha_rs, 4, h) + dt;
+  const float gate = exp((x > 20.0f ? x : log(1.0f + exp(x))) * av);
+  const float b = 1.0f / (1.0f + exp(-at<float>(beta + u64(r) * a.beta_rs, 4, h)));
+#pragma unroll
+  for (uint j = 0; j < R; ++j) {
+    float mk = 0;
+#pragma unroll
+    for (uint e = 0; e < E; ++e) {
+      m[j][e] *= gate;
+      mk += m[j][e] * k[e];
+    }
+    const float d = (float(row[(2 * a.k_heads + h) * hd + j0 + j]) - simd_sum(mk)) * b;
+    float mq = 0;
+#pragma unroll
+    for (uint e = 0; e < E; ++e) {
+      m[j][e] += d * k[e];
+      mq += m[j][e] * q[e];
+    }
+    o[j] = simd_sum(mq) * a.scale;
+  }
+}
+
+// Row r's out (lanes below R) and snapshot (a negative snap: none) from gdn_step's o and m.
+template <uint R>
+inline void gdn_put(thread const float (&m)[R][GDN_MAX_HD / 32], thread const float (&o)[R], device uchar* st,
+                    bytes_in snaps, device uchar* out, constant gdn_args& a, uint r, uint h, uint j0, u64 head,
+                    uint lane) {
+  constexpr uint E = GDN_MAX_HD / 32;
+  const uint hd = a.hd, ne = hd / 32;
+  if (lane < R) {
+    float v = o[0];
+#pragma unroll
+    for (uint j = 1; j < R; ++j) v = lane == j ? o[j] : v;
+    ((device half*)(out + u64(r) * a.out_rs))[h * hd + j0 + lane] = half(v);
+  }
+  if (a.has_snaps) {
+    const int snap = at<int>(snaps, a.snaps_rs, r);
+    if (snap >= 0) {
+      device float* d = (device float*)(st + u64(uint(snap)) * a.state_rs) + head;
+#pragma unroll
+      for (uint j = 0; j < R; ++j)
+#pragma unroll
+        for (uint e = 0; e < E; ++e)
+          if (e < ne) d[j * hd + 32 * e + lane] = m[j][e];
+    }
+  }
+}
+
 /// gdn, step 2: the delta rule. Threadgroup (row group, v head h, sequence s) of GDN_SG simdgroups; each holds
 /// R rows of h's matrix M in registers for the whole sequence (lane: entries 32 e + lane of each row).
 /// Per row r of the sequence: q and k (head h % k_heads) l2-normalised, M = e^g M, d = b (v - M k),
@@ -2216,56 +2342,55 @@ kernel void vv_gdn(bytes_in qkv [[buffer(0)]], bytes_in alpha [[buffer(1)]], byt
   const float dt = at<float>(dt_bias, a.dt_rs, h), av = at<float>(a_log, a.a_rs, h);
   for (uint t = 0; t < len; ++t) {
     const uint r = r0 + t;
-    device const half* row = (device const half*)(qkv + u64(r) * a.in_rs);
-    float q[E], k[E], qq = 0, kk = 0;
-#pragma unroll
-    for (uint e = 0; e < E; ++e) {
-      q[e] = e < ne ? float(row[kq * hd + 32 * e + lane]) : 0.0f;
-      k[e] = e < ne ? float(row[(a.k_heads + kq) * hd + 32 * e + lane]) : 0.0f;
-      qq += q[e] * q[e];
-      kk += k[e] * k[e];
-    }
-    const float qi = 1.0f / sqrt(simd_sum(qq) + a.eps), ki = 1.0f / sqrt(simd_sum(kk) + a.eps);
-#pragma unroll
-    for (uint e = 0; e < E; ++e) q[e] *= qi, k[e] *= ki;
-    const float x = at<float>(alpha + u64(r) * a.alpha_rs, 4, h) + dt;
-    const float gate = exp((x > 20.0f ? x : log(1.0f + exp(x))) * av);
-    const float b = 1.0f / (1.0f + exp(-at<float>(beta + u64(r) * a.beta_rs, 4, h)));
     float o[R];
+    gdn_step<R>(m, qkv, alpha, beta, a, r, h, kq, j0, dt, av, lane, o);
+    gdn_put<R>(m, o, st, snaps, out, a, r, h, j0, head, lane);
+  }
 #pragma unroll
-    for (uint j = 0; j < R; ++j) {
-      float mk = 0;
+  for (uint j = 0; j < R; ++j)
 #pragma unroll
-      for (uint e = 0; e < E; ++e) {
-        m[j][e] *= gate;
-        mk += m[j][e] * k[e];
-      }
-      const float d = (float(row[(2 * a.k_heads + h) * hd + j0 + j]) - simd_sum(mk)) * b;
-      float mq = 0;
+    for (uint e = 0; e < E; ++e)
+      if (e < ne) live[j * hd + 32 * e + lane] = m[j][e];
+}
+
+/// gdn_tree (larch.h ABI 7): vv_gdn's simdgroups and step over a tree of rows. M holds the state after row `held`;
+/// a row whose parent is `held` (a chain, and each tree's likeliest path) takes one step, any other first redoes its
+/// parent's branch from the slot's state (kept in m0), so every row's out and snapshot, and the live slot after the
+/// last row, are vv_gdn's on its branch alone, bit for bit.
+template <uint R>
+kernel void vv_gdn_tree(bytes_in qkv [[buffer(0)]], bytes_in alpha [[buffer(1)]], bytes_in beta [[buffer(2)]],
+                        bytes_in dt_bias [[buffer(3)]], bytes_in a_log [[buffer(4)]], device uchar* st [[buffer(5)]],
+                        bytes_in slots [[buffer(6)]], bytes_in lens [[buffer(7)]], bytes_in snaps [[buffer(8)]],
+                        device uchar* out [[buffer(9)]], bytes_in parents [[buffer(10)]],
+                        constant gdn_args& a [[buffer(11)]], uint3 tg [[threadgroup_position_in_grid]],
+                        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  constexpr uint E = GDN_MAX_HD / 32;
+  const uint h = tg.y, s = tg.z, hd = a.hd, ne = hd / 32, kq = h % a.k_heads, j0 = (tg.x * GDN_SG + sg) * R;
+  if (j0 >= hd) return;
+  const uint r0 = gdn_first_row(lens, a, s), len = uint(max(at<int>(lens, a.lens_rs, s), 0));
+  const u64 head = (u64(h) * hd + j0) * hd;
+  device float* live = (device float*)(st + u64(uint(at<int>(slots, a.slots_rs, s))) * a.state_rs) + head;
+  float m0[R][E], m[R][E];
 #pragma unroll
-      for (uint e = 0; e < E; ++e) {
-        m[j][e] += d * k[e];
-        mq += m[j][e] * q[e];
-      }
-      o[j] = simd_sum(mq) * a.scale;
+  for (uint j = 0; j < R; ++j)
+#pragma unroll
+    for (uint e = 0; e < E; ++e) m[j][e] = m0[j][e] = e < ne ? live[j * hd + 32 * e + lane] : 0.0f;
+  const float dt = at<float>(dt_bias, a.dt_rs, h), av = at<float>(a_log, a.a_rs, h);
+  int held = -1;
+  for (uint t = 0; t < len; ++t) {
+    const int p = gdn_parent(parents, a, r0, t);
+    float o[R];
+    if (p != held) {
+#pragma unroll
+      for (uint j = 0; j < R; ++j)
+#pragma unroll
+        for (uint e = 0; e < E; ++e) m[j][e] = m0[j][e];
+      for (uint i = 0; int(i) <= p; ++i)
+        if (gdn_on_branch(parents, a, r0, p, i)) gdn_step<R>(m, qkv, alpha, beta, a, r0 + i, h, kq, j0, dt, av, lane, o);
     }
-    if (lane < R) {
-      float v = o[0];
-#pragma unroll
-      for (uint j = 1; j < R; ++j) v = lane == j ? o[j] : v;
-      ((device half*)(out + u64(r) * a.out_rs))[h * hd + j0 + lane] = half(v);
-    }
-    if (a.has_snaps) {
-      const int snap = at<int>(snaps, a.snaps_rs, r);
-      if (snap >= 0) {
-        device float* d = (device float*)(st + u64(uint(snap)) * a.state_rs) + head;
-#pragma unroll
-        for (uint j = 0; j < R; ++j)
-#pragma unroll
-          for (uint e = 0; e < E; ++e)
-            if (e < ne) d[j * hd + 32 * e + lane] = m[j][e];
-      }
-    }
+    gdn_step<R>(m, qkv, alpha, beta, a, r0 + t, h, kq, j0, dt, av, lane, o);
+    gdn_put<R>(m, o, st, snaps, out, a, r0 + t, h, j0, head, lane);
+    held = int(t);
   }
 #pragma unroll
   for (uint j = 0; j < R; ++j)
@@ -2479,6 +2604,7 @@ kernel void vv_gdn_chunk(bytes_in qkv [[buffer(0)]], bytes_in alpha [[buffer(1)]
 
 template [[host_name("vv_gdn")]] kernel decltype(vv_gdn<GDN_ROWS>) vv_gdn<GDN_ROWS>;
 template [[host_name("vv_gdn1")]] kernel decltype(vv_gdn<1>) vv_gdn<1>;
+template [[host_name("vv_gdn_tree")]] kernel decltype(vv_gdn_tree<1>) vv_gdn_tree<1>;
 template [[host_name("vv_gdn_chunk64")]] kernel decltype(vv_gdn_chunk<64>) vv_gdn_chunk<64>;
 template [[host_name("vv_gdn_chunk128")]] kernel decltype(vv_gdn_chunk<128>) vv_gdn_chunk<128>;
 
@@ -2519,6 +2645,28 @@ kernel void vv_kv_write(bytes_in k [[buffer(0)]], bytes_in v [[buffer(1)]], byte
   vp[i] = ((device const half*)(v + g.y * a.rs1))[g.x];
 }
 
+// The index of bits' k-th set bit (from 0), or 32 past its last.
+inline uint nth_bit(uint bits, uint k) {
+  for (uint i = 0; i < 32; ++i)
+    if (bits >> i & 1) {
+      if (k == 0) return i;
+      --k;
+    }
+  return 32;
+}
+
+// kv_copy (larch.h ABI 7): thread (byte j, pair i, z) copies byte j of slot from[i] to slot to[i] in layer z / 2 of
+// K (z even) or V. The host checks the geometry; the slots are device values, so one out of range copies nothing (the
+// CPU reference refuses it), and the copies never overlap (larch.h), so their order is free.
+kernel void vv_kv_copy(bytes_in from [[buffer(0)]], bytes_in to [[buffer(1)]], device uchar* kp [[buffer(2)]],
+                       device uchar* vp [[buffer(3)]], constant kv_copy_args& a [[buffer(4)]],
+                       uint3 g [[thread_position_in_grid]]) {
+  const uint f = uint(at<int>(from, a.from_rs, g.y)), t = uint(at<int>(to, a.to_rs, g.y));
+  if (f >= a.slots || t >= a.slots) return;
+  device uchar* p = (g.z % 2 ? vp : kp) + u64(g.z / 2) * a.layer_bytes;
+  p[u64(t) * a.row_bytes + g.x] = p[u64(f) * a.row_bytes + g.x];
+}
+
 // Lane l's accumulator slot i (0..7) holds dim acc_dim(i, l) of its head: 2 chunks of 128 dims, 4
 // contiguous dims per lane, so a position's v row is one 4-wide load per lane.
 inline uint acc_dim(uint i, uint lane) { return 128 * (i / 4) + 4 * lane + i % 4; }
@@ -2532,11 +2680,16 @@ inline uint acc_dim(uint i, uint lane) { return 128 * (i / 4) + 4 * lane + i % 4
 // ponytail: always ATTN_GROUP heads (unused ones have q = 0): multi-head attention scores 4x and 3 or 7 q
 // heads per kv head waste a quarter; give the group width a pipeline each when such a model's decode
 // profile shows attention.
+// TREE: positions are a draft tree row's (vv_attn_split_tree): index i < ts is position i, and index ts + k is
+// position ts + the k-th set bit of bits, so the row walks the positions it keeps in order, as decode would.
+template <bool TREE = false>
 void attend_range(device const half* kp, device const half* vp, device const int* table, constant attn_args& a,
                   uint kvh, uint lane, threadgroup const half* qs, uint first, uint last, thread float* mx,
-                  thread float* sum, thread float* acc) {
+                  thread float* sum, thread float* acc, uint ts = 0, uint bits = 0) {
   for (uint p0 = first; p0 < last; p0 += 32) {
-    const uint p = p0 + lane, n = min(32u, last - p0);
+    uint p = p0 + lane;
+    const uint n = min(32u, last - p0);
+    if (TREE && p >= ts) p = ts + nth_bit(bits, p - ts);
     int block = 0;
     float s[ATTN_GROUP];
 #pragma unroll
@@ -2582,7 +2735,8 @@ void attend_range(device const half* kp, device const half* vp, device const int
       float ej[ATTN_GROUP];
 #pragma unroll
       for (uint g = 0; g < ATTN_GROUP; ++g) ej[g] = simd_shuffle(e[g], ushort(j));
-      const u64 slot = u64(uint(simd_shuffle(block, ushort(j)))) * a.block_tokens + (p0 + j) % a.block_tokens;
+      const uint pj = TREE ? simd_shuffle(p, ushort(j)) : p0 + j;
+      const u64 slot = u64(uint(simd_shuffle(block, ushort(j)))) * a.block_tokens + pj % a.block_tokens;
       device const half* vr = vp + (slot * a.kv_heads + kvh) * a.hd;
 #pragma unroll
       for (uint c = 0; c < 2; ++c) {
@@ -2954,21 +3108,31 @@ template [[host_name("vv_attn_flash_sg256")]] kernel decltype(attn_flash_sg<256>
 // Split-K decode, 1 of 2: simdgroup (split, head group, row) writes each head's share. With a.prefill, a causal span of
 // larch_attn (a check step's rows): row r is row j of sequence s, attending to start[s] + j + 1 positions, as vv_attn's
 // prefill finds it, so it is decode's row with that seq_len, bit for bit (larch.h's verify contract).
-kernel void vv_attn_split(bytes_in q [[buffer(0)]], device const half* kp [[buffer(1)]], device const half* vp [[buffer(2)]],
-                          bytes_in bt [[buffer(3)]], bytes_in lens [[buffer(4)]], bytes_in start [[buffer(5)]],
-                          device float* partial [[buffer(6)]], constant attn_args& a [[buffer(7)]],
-                          uint2 tg [[threadgroup_position_in_grid]], uint2 tgs [[threadgroups_per_grid]],
-                          uint lane [[thread_index_in_simdgroup]]) {
+// TREE (vv_attn_split_tree): row r keeps the context before start[s] and the span rows its mask bits (i32 [rows]) name,
+// walked in order as decode's row over those positions; bits past the span are dropped, so a bad mask reads no slot
+// outside it. vv_attn_split binds any buffer at mask and reads none.
+template <bool TREE>
+kernel void attn_split(bytes_in q [[buffer(0)]], device const half* kp [[buffer(1)]], device const half* vp [[buffer(2)]],
+                       bytes_in bt [[buffer(3)]], bytes_in lens [[buffer(4)]], bytes_in start [[buffer(5)]],
+                       device float* partial [[buffer(6)]], bytes_in mask [[buffer(7)]],
+                       constant attn_args& a [[buffer(8)]], uint2 tg [[threadgroup_position_in_grid]],
+                       uint2 tgs [[threadgroups_per_grid]], uint lane [[thread_index_in_simdgroup]]) {
   // Split-major order: the live splits' threadgroups come first and contiguous, as at 16 splits. Head-group-major
   // put 48 empty ones between each head group's 16 live ones at 2k positions (+23 %, M5, 1 Nov), which this
   // order is meant to remove.
   const uint groups = tgs.x / a.splits, split = tg.x / groups, r = tg.y;
   const head_group h(a, tg.x % groups);
-  uint s = r, n = max(0, at<int>(lens, a.lens_rs, r));
+  uint s = r, n = max(0, at<int>(lens, a.lens_rs, r)), ts = 0, bits = 0;
   if (a.prefill) {
     uint first = 0;
     for (s = 0; s + 1 < a.seqs && r >= first + uint(at<int>(lens, a.lens_rs, s)); ++s) first += at<int>(lens, a.lens_rs, s);
     n = uint(at<int>(start, a.start_rs, s)) + r - first + 1;
+    if (TREE) {
+      const uint len = uint(max(0, at<int>(lens, a.lens_rs, s)));
+      ts = uint(at<int>(start, a.start_rs, s));
+      bits = uint(at<int>(mask, a.mask_rs, r)) & (len >= 32 ? ~0u : (1u << len) - 1);
+      n = ts + popcount(bits);
+    }
   }
   const uint used = min(a.splits, max(16u, n / ATTN_SPLIT_POS));  // the rest stay empty
   const uint first = split < used ? uint(u64(n) * split / used) : n;
@@ -2981,8 +3145,8 @@ kernel void vv_attn_split(bytes_in q [[buffer(0)]], device const half* kp [[buff
   float acc[8 * ATTN_GROUP] = {}, mx[ATTN_GROUP], sum[ATTN_GROUP] = {};
   for (uint g = 0; g < ATTN_GROUP; ++g) mx[g] = -INFINITY;
   load_q(q, a, r, h.h0, h.ng, lane, (threadgroup half*)qs);
-  attend_range(kp, vp, (device const int*)(bt + s * a.bt_rs), a, h.kvh, lane, (threadgroup const half*)qs, first,
-               last, mx, sum, acc);
+  attend_range<TREE>(kp, vp, (device const int*)(bt + s * a.bt_rs), a, h.kvh, lane, (threadgroup const half*)qs, first,
+                     last, mx, sum, acc, ts, bits);
 #pragma unroll
   for (uint g = 0; g < ATTN_GROUP; ++g) {
     if (g >= h.ng) break;
@@ -2996,6 +3160,9 @@ kernel void vv_attn_split(bytes_in q [[buffer(0)]], device const half* kp [[buff
       if (const uint d = acc_dim(i, lane); d < a.hd) dst[2 + d] = acc[8 * g + i];
   }
 }
+
+template [[host_name("vv_attn_split")]] kernel decltype(attn_split<false>) attn_split<false>;
+template [[host_name("vv_attn_split_tree")]] kernel decltype(attn_split<true>) attn_split<true>;
 
 // Split-K decode, 2 of 2: merges a (q head, row)'s splits, skipping empty ones (sum 0). Lane l weighs splits l and
 // l + 32 once (splits <= ATTN_MAX_SPLITS, which the host keeps); each output dim then sums the live splits'

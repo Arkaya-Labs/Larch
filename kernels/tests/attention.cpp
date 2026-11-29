@@ -105,6 +105,7 @@ struct shape {
   // replay_start and replay_lens. Mask, window and sinks are there for a GPU backend's refusal.
   bool span = false;
   bool mask = false;  // the causal chain as a mask: row j keeps bits 0..j
+  std::vector<int32_t> tree;  // else a draft tree's mask a row (its ancestors' bits and its own), when not empty
   uint32_t window = 0;
   bool sinks = false;
   std::vector<int32_t> replay_start;
@@ -132,7 +133,9 @@ static bytes run(side& x, const shape& c, const bytes& q, const bytes& k, const 
                             uint32_t(c.kv), uint32_t(c.hd), LARCH_F16, 1};
   const float scale = 1.0f / std::sqrt(float(c.hd));
   std::optional<tensor> mt, sk;
-  if (c.mask) {
+  if (!c.tree.empty()) {
+    mt.emplace(x, LARCH_I32, std::vector<int64_t>{rows}, raw(c.tree));
+  } else if (c.mask) {
     std::vector<int32_t> chain;
     for (const int32_t n : c.lens)
       for (int32_t j = 0; j < n; ++j) chain.push_back(int32_t((2u << j) - 1));
@@ -815,13 +818,60 @@ static int bench(side& x, int argc, char** argv) {
   return 0;
 }
 
+// The verify contract (larch.h) on a draft tree: c's spans with random parents in preorder (row 0 the root, row j's
+// parent before it) as masks. The tree is within the f16 tolerance of the CPU reference, and at nonzero splits each
+// row is byte for byte larch_attn_decode of that row alone over a sequence holding, in order, the K and V of the
+// context and of its branch's rows (gathered into a pool of their own).
+static void check_tree(side& cpu, side& dut, shape c, const bytes& q, const bytes& k, const bytes& v,
+                       const std::vector<int32_t>& table, int width, int rows, rng& g) {
+  std::vector<int32_t> masks;
+  for (const int32_t n : c.lens)
+    for (int32_t j = 0; j < n; ++j) {
+      const int32_t parent = j ? int32_t(g() % uint32_t(j)) : -1;
+      masks.push_back(int32_t((parent < 0 ? 0u : uint32_t(masks[masks.size() - size_t(j - parent)])) | 1u << j));
+    }
+  c.tree = masks;
+  shape reference = c;
+  reference.splits = 0;
+  const bytes got = run(dut, c, q, k, v, table, width, rows);
+  compare(run(cpu, reference, q, k, v, table, width, rows), got, c);
+  if (!c.splits) return;
+  const int heads = c.kv * c.group, row_width = heads * c.hd, slot = c.kv * c.hd, layer = int(k.size() / 2 / 2 / slot);
+  for (int s = 0, r = 0; s < int(c.lens.size()); ++s)
+    for (int j = 0; j < c.lens[size_t(s)]; ++j, ++r) {
+      // Layer 1 of a pool as large as the original, positions 0, 1, ... in blocks 0, 1, ...
+      std::vector<int> kept;
+      for (int p = 0; p < c.start[size_t(s)]; ++p) kept.push_back(p);
+      for (int i = 0; i < c.lens[size_t(s)]; ++i)
+        if (uint32_t(masks[size_t(r)]) >> i & 1) kept.push_back(c.start[size_t(s)] + i);
+      bytes kg(k.size(), 0), vg(v.size(), 0);
+      for (size_t i = 0; i < kept.size(); ++i) {
+        const int p = kept[i], from = (layer + table[size_t(s * (width + 1) + p / 16)] * 16 + p % 16) * slot * 2;
+        const int to = (layer + int(i)) * slot * 2;
+        std::copy_n(k.begin() + from, slot * 2, kg.begin() + to);
+        std::copy_n(v.begin() + from, slot * 2, vg.begin() + to);
+      }
+      std::vector<int32_t> identity(size_t(width + 1), -1);
+      std::iota(identity.begin(), identity.end() - 1, 0);
+      const bytes qr(q.begin() + r * row_width * 2, q.begin() + (r + 1) * row_width * 2);
+      const bytes want = run(dut, {c.hd, c.kv, c.group, {int32_t(kept.size())}, {}, c.splits}, qr, kg, vg, identity,
+                             width, 1);
+      if (std::memcmp(want.data(), got.data() + r * row_width * 2, want.size())) {
+        std::fprintf(stderr, "attention: tree attn hd%d gqa%d splits%u seq%d row%d (mask %#x) differs from attn_decode "
+                     "of its branch\n", c.hd, c.group, c.splits, s, j, unsigned(masks[size_t(r)]));
+        std::exit(1);
+      }
+    }
+}
+
 // The verify contract (larch.h) on causal spans: row j of each sequence is byte for byte larch_attn_decode of that
 // row alone at the same nonzero splits with seq_len start + j + 1, on whichever decode the shape and the
 // registration's LARCH_DECODE_TC take, and (auto splits too) within the f16 tolerance of the CPU reference. Spans of
 // 2 to 9 rows at page (15, 16) and split (511) boundaries and past 4k, head dims 8 (attn_k), 64, 128 and 256, one and
 // three sequences, the three-sequence ones also captured and replayed at moved boundaries. The CPU reference runs it
-// too, so the logic itself is checked without a GPU. A GPU backend answers a mask (even the causal chain's), a window
-// or sinks UNSUPPORTED and writes nothing, and so does CUDA's capture for partials past its arena.
+// too, so the logic itself is checked without a GPU. Each also runs as a draft tree (check_tree) except on CUDA, which
+// answers a mask (even the causal chain's) UNSUPPORTED; a GPU backend answers a window or sinks UNSUPPORTED and writes
+// nothing, and so does CUDA's capture for partials past its arena.
 static void check_spans(side& cpu, side& dut) {
   larch_device_props props{};
   require(larch_device_props_get(dut.d, &props), dut.d);
@@ -874,6 +924,8 @@ static void check_spans(side& cpu, side& dut) {
                 std::exit(1);
               }
             }
+          if (props.backend != LARCH_BACKEND_CUDA) check_tree(cpu, dut, causal(hd, group, start, lens, splits, false), q,
+                                                         k, v, table, width, rows, g);
           if (props.backend == LARCH_BACKEND_CPU || !graph) continue;
           // The capture replayed at other boundaries and positions (lens reversed, starts rotated, inside the table)
           // gives the eager call's bytes there.
@@ -893,6 +945,7 @@ static void check_spans(side& cpu, side& dut) {
           if (hd != 128 || group != 4 || splits != 4) continue;
           for (const auto& [mask, window, sinks] :
                {std::tuple{true, 0u, false}, std::tuple{false, 4u, false}, std::tuple{false, 0u, true}}) {
+            if (mask && props.backend != LARCH_BACKEND_CUDA) continue;  // check_tree: Metal checks trees
             larch_status st = LARCH_OK;
             shape refused = causal(hd, group, start, lens, splits, false);
             refused.mask = mask, refused.window = window, refused.sinks = sinks, refused.status = &st;
