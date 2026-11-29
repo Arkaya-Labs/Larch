@@ -175,6 +175,13 @@ pub(crate) struct KvLoad {
     pub(crate) file: std::fs::File,
 }
 
+/// `LARCH_PREFIX_DIAGNOSTICS=1`: log each parked sequence that goes whole and each state spill
+/// the host budget weighs.
+fn diagnostics() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARCH_PREFIX_DIAGNOSTICS").is_ok_and(|v| v == "1"))
+}
+
 impl Seq {
     /// A carried pin's history: `tokens` with KV, no blocks yet.
     pub(crate) fn of_pin(tokens: Vec<u32>) -> Self {
@@ -1835,6 +1842,11 @@ impl Scheduler {
     /// `reclaimed`), and returns its state slot, which the caller takes or frees.
     fn drop_parked(&mut self, session: u64, reclaimed: &mut u32) -> Option<u32> {
         let mut p = self.parked.remove(&session).expect("parked");
+        if diagnostics() {
+            let (kv, state, host) = (p.kv.is_some(), p.state.is_some(), p.host.is_some());
+            let (blocks, n_kv) = (p.blocks.len(), p.n_kv);
+            eprintln!("larch_kv_drop,{session},{blocks},{n_kv},{kv},{state},{host}");
+        }
         *reclaimed += p.blocks.len() as u32;
         let id = self.reclaim_event(session, p.blocks.len(), p.n_kv, 0, ReclaimReason::Demand);
         free(&mut self.blocks, &mut p);
@@ -1846,6 +1858,12 @@ impl Scheduler {
     /// Whether one more spilled state fits [`Self::spill_bytes`], once the spilled sequences that leave
     /// it no room went whole, in eviction order. A copy still pending counts at its full size.
     fn spill_room(&mut self, reclaimed: &mut u32) -> bool {
+        if diagnostics() {
+            let held: usize = (self.parked.values().filter_map(|p| p.host.as_ref()))
+                .map(|h| h.len().max(self.state_size))
+                .sum();
+            eprintln!("larch_state_spill,{held},{},{}", self.state_size, self.spill_bytes);
+        }
         let held = |s: &Self| -> usize {
             let hosts = s.parked.values().filter_map(|p| p.host.as_ref());
             hosts.map(|h| h.len().max(s.state_size)).sum()
