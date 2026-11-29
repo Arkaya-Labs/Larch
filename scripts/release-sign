@@ -24,6 +24,8 @@ CANDIDATE = "candidate"
 INSTALLERS = ("install.sh", "install.ps1")
 # The installer window's bundle, in setup's package and alone in the Mac disk image.
 MAC_SETUP = "Larch Setup.app"
+# Hidden volume metadata hdiutil may write beside it; anything else at the image's root is refused.
+VOLUME_METADATA = (".fseventsd",)
 GATES = {
     "cpu-m8":"one CPU chat on m8",
     "cuda-5070ti":"CUDA parity on the 5070 Ti",
@@ -33,7 +35,7 @@ GATES = {
     "hip-gfx1100-plus":"HIP parity on a gfx1100-or-newer card",
     "clean-windows":"clean-machine Windows install, update and uninstall",
     "clean-linux":"clean-machine Linux install, update and uninstall",
-    "clean-macos":"clean-machine macOS install, update and uninstall",
+    "clean-macos":"clean-machine macOS install, update and uninstall, including the candidate disk image opened from Finder",
     "gpu-update-open-app":"GPU acceptance with update while the app is open",
 }
 # The clean-machine gate each target needs; only the targets a release builds (its manifest's
@@ -202,32 +204,50 @@ def verified(args, temp, token):
 
 
 def disk_image(path):
-    """The Mac disk image's files as [name, sha256, size], named like setup's archive inventory.
-
-    It is mounted read-only, and anything visible beside the installer bundle is refused. Hidden entries
-    at the top (such as .fseventsd, which hdiutil may write) are skipped: Finder does not show them.
-    """
+    """The Mac disk image's files as [name, sha256, size]; it is mounted read-only to read them."""
     with tempfile.TemporaryDirectory() as mount:
         r.run("hdiutil", "attach", "-readonly", "-nobrowse", "-noautoopen", "-mountpoint", mount, path, stdout=subprocess.DEVNULL)
         try:
-            root = Path(mount)
-            if [p.name for p in root.iterdir() if not p.name.startswith(".")] != [MAC_SETUP]:
-                raise ValueError("Mac disk image must hold only " + MAC_SETUP)
-            files = []
-            for folder, dirs, names in os.walk(root / MAC_SETUP):
-                for name in names + [d for d in dirs if Path(folder, d).is_symlink()]:
-                    full = Path(folder, name)
-                    rel = full.relative_to(root).as_posix()
-                    if full.is_symlink():
-                        target = os.readlink(full).encode()
-                        files.append([rel, hashlib.sha256(b"symlink\0" + target).hexdigest(), len(target)])
-                    elif full.is_file():
-                        files.append([rel, r.sha(full), full.stat().st_size])
-                    else:
-                        raise ValueError("unsupported file in the Mac disk image")
-            return sorted(files)
+            return image_files(Path(mount))
         finally:
             r.run("hdiutil", "detach", mount, stdout=subprocess.DEVNULL)
+
+
+def image_files(root):
+    """The installer bundle at a disk image's root as [name, sha256, size], named like setup's archive
+    inventory, after refusing anything a user could open beside it or that would stop it launching.
+
+    The root may hold only the bundle, as a real folder, and the `.fseventsd` metadata folder that
+    hdiutil can write, holding plain non-executable files. Revisit `VOLUME_METADATA` if a clean build
+    on a new macOS writes another entry: the check refuses it until then.
+    """
+    for entry in root.iterdir():
+        if entry.name == MAC_SETUP and entry.is_dir() and not entry.is_symlink():
+            continue
+        if entry.name in VOLUME_METADATA and entry.is_dir() and not entry.is_symlink():
+            if all(f.is_file() and not f.is_symlink() and not f.stat().st_mode & 0o111 for f in entry.rglob("*")):
+                continue
+        raise ValueError("Mac disk image holds something other than " + MAC_SETUP + ": " + entry.name)
+    bundle = root / MAC_SETUP
+    if not bundle.is_dir() or bundle.is_symlink():
+        raise ValueError("Mac disk image has no " + MAC_SETUP + " folder")
+    # The archive inventory records no file modes, so the bit Finder needs to launch the bundle is checked here.
+    program = bundle / "Contents/MacOS/larch-installer"
+    if program.is_symlink() or not program.is_file() or program.stat().st_mode & 0o555 != 0o555:
+        raise ValueError("Mac disk image installer is not an executable file")
+    files = []
+    for folder, dirs, names in os.walk(bundle):
+        for name in names + [d for d in dirs if Path(folder, d).is_symlink()]:
+            full = Path(folder, name)
+            rel = full.relative_to(root).as_posix()
+            if full.is_symlink():
+                target = os.readlink(full).encode()
+                files.append([rel, hashlib.sha256(b"symlink\0" + target).hexdigest(), len(target)])
+            elif full.is_file():
+                files.append([rel, r.sha(full), full.stat().st_size])
+            else:
+                raise ValueError("unsupported file in the Mac disk image")
+    return sorted(files)
 
 
 def signed(args, temp, manifest, setup, name, comment, primary):

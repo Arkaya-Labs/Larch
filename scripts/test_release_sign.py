@@ -169,6 +169,51 @@ class MacOnly(unittest.TestCase):
             self.assertNotIn("candidate.json", gh.channels)
 
 
+def mac_image(root):
+    """A disk image root as a clean build mounts it: the bundle, an executable installer, volume metadata."""
+    program = root / rs.MAC_SETUP / "Contents/MacOS/larch-installer"
+    program.parent.mkdir(parents=True)
+    program.write_bytes(b"installer")
+    program.chmod(0o755)
+    (root / rs.MAC_SETUP / "Contents/Info.plist").write_bytes(b"plist")
+    (root / ".fseventsd").mkdir()
+    (root / ".fseventsd/fseventsd-uuid").write_bytes(b"id")
+    return program
+
+
+class MacDiskImage(unittest.TestCase):
+    def test_a_clean_image_lists_only_its_bundle_files(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            mac_image(root)
+            self.assertEqual([f[0] for f in rs.image_files(root)],
+                             [rs.MAC_SETUP + "/Contents/Info.plist", rs.MAC_SETUP + "/Contents/MacOS/larch-installer"])
+
+    def test_an_installer_without_its_execute_bit_is_refused(self):
+        with tempfile.TemporaryDirectory() as temp:
+            mac_image(pathlib.Path(temp)).chmod(0o644)
+            with self.assertRaisesRegex(ValueError, "not an executable"):
+                rs.image_files(pathlib.Path(temp))
+
+    def test_anything_else_at_the_root_is_refused_hidden_or_not(self):
+        for extra in (".hidden", "Read me", ".fseventsd/run.sh"):
+            with self.subTest(extra=extra), tempfile.TemporaryDirectory() as temp:
+                root = pathlib.Path(temp)
+                mac_image(root)
+                (root / extra).write_bytes(b"x")
+                if extra.endswith(".sh"):
+                    (root / extra).chmod(0o755)
+                with self.assertRaisesRegex(ValueError, "something other than"):
+                    rs.image_files(root)
+
+    def test_a_bundle_that_is_a_symlink_is_refused(self):
+        with tempfile.TemporaryDirectory() as temp, tempfile.TemporaryDirectory() as elsewhere:
+            mac_image(pathlib.Path(elsewhere))
+            (pathlib.Path(temp) / rs.MAC_SETUP).symlink_to(pathlib.Path(elsewhere) / rs.MAC_SETUP)
+            with self.assertRaisesRegex(ValueError, "something other than"):
+                rs.image_files(pathlib.Path(temp))
+
+
 class CandidateThenPublish(unittest.TestCase):
     def test_candidate_signs_every_built_flavour_then_publish_promotes_the_same_bytes_with_only_gated_ones(self):
         gh = FakeGitHub()
