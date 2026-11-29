@@ -109,9 +109,9 @@ The same model, tools and thinking as `/v1/chat/completions`, in the Responses A
 
 | Field | Support |
 |---|---|
-| `input` | A string, or a list of items: `message` (text, and `input_image` in user messages), `function_call`, `function_call_output`. `reasoning` items are accepted and left out of the prompt, as chat templates leave reasoning out of history |
+| `input` | A string, or a list of items: `message` (text, and `input_image` in user messages), `function_call` and `function_call_output` (each with its `call_id`). `reasoning` items are accepted and left out of the prompt, as chat templates leave reasoning out of history; so are `web_search_call` items, since the hosted search tool is dropped |
 | `instructions` | Yes, as the system prompt |
-| `tools` | `function` tools (`name`, `description`, `parameters`). Other tool types are refused |
+| `tools` | `function` tools (`name`, `description`, `parameters`). Other tool types, such as the hosted `web_search` and the `namespace` of sub-agent tools Codex CLI sends, are dropped, and the server's log says so once |
 | `tool_choice` | `auto`, `none`, `required` or `{"type": "function", "name": ...}` |
 | `max_output_tokens`, `temperature`, `top_p`, `stream` | Yes |
 | `reasoning.effort` | `"none"` turns thinking off; any other effort turns it on |
@@ -167,6 +167,9 @@ Start the server with the model's vision projector to send images:
 ```sh
 larch serve -m model.gguf --mmproj mmproj.gguf
 ```
+
+On a Mac, `--mmproj` needs `--cpu` for now: the vision path has not passed its parity check on
+Metal yet, and the desktop app leaves images off there for the same reason.
 
 Images go in user messages, inline as base64: a `data:` URL in OpenAI's `image_url` part or the
 Responses API's `input_image`, or a `base64` source in an Anthropic `image` block. Larch fetches no

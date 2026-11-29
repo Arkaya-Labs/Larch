@@ -119,7 +119,8 @@ pub struct Options {
     /// The old switch for what is now the default; accepted so older scripts still start.
     #[arg(long, hide = true, conflicts_with = "no_tool_grammar")]
     pub tool_grammar: bool,
-    /// Vision projector (mmproj GGUF) beside the model, so requests may carry images.
+    /// Vision projector (mmproj GGUF) beside the model, so requests may carry images. Not on a Mac's
+    /// GPU yet: there it needs `--cpu`.
     #[arg(long)]
     pub mmproj: Option<PathBuf>,
     /// Thinking for a request that does not choose: `on` or `off`. Unset, an OpenAI request thinks
@@ -155,6 +156,13 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
     } else {
         opts.device.unwrap_or(0)
     };
+    // ponytail: as the desktop app's projector lookup has it on macOS, until the Metal vision path
+    // passes parity against llama.cpp on the same projector; lift both together.
+    ensure!(
+        opts.mmproj.is_none() || device == larch_kernels::CPU || !cfg!(target_os = "macos"),
+        "--mmproj does not run on Metal yet (its vision path has no parity check there): add --cpu \
+         to read images on the CPU"
+    );
     // The facade keeps only the compiled template; the XML body is read off its source.
     let file = File::open(&opts.model).with_context(|| opts.model.display().to_string())?;
     let gguf = Gguf::read(BufReader::new(&file), file.metadata()?.len())?;
@@ -2047,9 +2055,9 @@ fn responses_input(
             }
             Some("function_call") => {
                 let call = HistoryCall {
-                    name: item["name"].as_str().unwrap_or_default().into(),
+                    name: required(&item, "name")?,
                     arguments: item["arguments"].clone(),
-                    id: item["call_id"].as_str().unwrap_or_default().into(),
+                    id: required(&item, "call_id")?,
                 };
                 match messages.last_mut() {
                     Some(m) if m.role == "assistant" => m.tool_calls.push(call),
@@ -2060,11 +2068,13 @@ fn responses_input(
                 }
             }
             Some("function_call_output") => messages.push(ToolMessage {
-                tool_call_id: item["call_id"].as_str().unwrap_or_default().into(),
+                tool_call_id: required(&item, "call_id")?,
                 ..message("tool", text_of(&item["output"])?)
             }),
-            // The model's own reasoning; templates drop it from history.
-            Some("reasoning") => {}
+            // The model's own reasoning; templates drop it from history. A hosted web search's
+            // call is OpenAI's to run, and its tool is dropped (see `responses`), so it has no
+            // turn of the model's to show.
+            Some("reasoning" | "web_search_call") => {}
             kind => {
                 return Err(bad(format!(
                     "{} input items are not supported",
@@ -2075,6 +2085,20 @@ fn responses_input(
     }
     Ok(messages)
 }
+
+/// An input item's string field, which a call cannot go without.
+fn required(item: &Value, field: &str) -> Result<String, Fail> {
+    match item[field].as_str() {
+        Some(value) if !value.is_empty() => Ok(value.into()),
+        _ => Err(bad(format!(
+            "a {} input item needs its {field}",
+            item["type"]
+        ))),
+    }
+}
+
+/// Whether serve has said which tools it drops, so the log says so once, not on every turn.
+static DROPPED_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Codex CLI's endpoint (OpenAI's Responses API), on the chat path: the same render, tools,
 /// thinking and answer as `/v1/chat/completions`, in the Responses API's items and events.
@@ -2109,18 +2133,27 @@ fn responses(
             _ => return Err(bad(format!("text.format {f} is not supported"))),
         },
     };
-    let tools = (req.tools.into_iter())
-        .map(|t| match t["type"].as_str() {
-            Some("function") => Ok(json!({"type": "function", "function": {
+    // Only function tools run here. Codex CLI also sends tools that OpenAI hosts (`web_search`)
+    // or that group functions under a name (`namespace`, its sub-agents), on every request; they
+    // drop, as they would on any server without them, so its turns still run (codex-cli 0.172.0,
+    // recorded 29 Nov 2026).
+    let (tools, dropped): (Vec<_>, Vec<_>) =
+        (req.tools.into_iter()).partition(|t| t["type"] == "function");
+    if !dropped.is_empty() && !DROPPED_SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        let kinds: Vec<_> = dropped.iter().map(|t| t["type"].to_string()).collect();
+        eprintln!(
+            "serve: /v1/responses runs function tools only; dropped {}",
+            kinds.join(", ")
+        );
+    }
+    let tools: Vec<_> = (tools.into_iter())
+        .map(|t| {
+            json!({"type": "function", "function": {
                 "name": t["name"], "description": t["description"].as_str().unwrap_or_default(),
                 "parameters": t["parameters"],
-            }})),
-            kind => Err(bad(format!(
-                "{} tools are not supported",
-                kind.unwrap_or("untyped")
-            ))),
+            }})
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect();
     let mode = match &req.tool_choice {
         None => Some(Mode::Auto),
         Some(c) => match (c.as_str(), c["name"].as_str()) {
@@ -2223,6 +2256,8 @@ fn responses(
     // The finished items, and the open one: whether it is reasoning, and its text so far.
     let mut output: Vec<Value> = Vec::new();
     let mut open: Option<(bool, String)> = None;
+    // Whitespace-only answer text not sent yet (see the stream below).
+    let mut blank = String::new();
     // Ends the open item: its text's done event, its part's and its own.
     let close = |out: &mut &TcpStream,
                  send: &mut dyn FnMut(&mut &TcpStream, Value) -> io::Result<()>,
@@ -2264,6 +2299,21 @@ fn responses(
             Piece::Think(_) if !shows => return alive(conn),
             Piece::Text(piece) => (piece, false),
             Piece::Think(piece) => (piece, true),
+        };
+        // Answer text that is only whitespace (what a model writes before a call) waits for real
+        // text, so it never opens a message item of its own: unstreamed, that answer has none.
+        let answering = open.as_ref().is_some_and(|(kind, _)| !*kind);
+        let joined;
+        let piece = match thinking || answering {
+            true => piece,
+            false if piece.trim().is_empty() => {
+                blank.push_str(piece);
+                return alive(conn);
+            }
+            false => {
+                joined = std::mem::take(&mut blank) + piece;
+                joined.as_str()
+            }
         };
         if open.as_ref().is_some_and(|(kind, _)| *kind != thinking) {
             close(out, &mut send, &mut output, &mut open)?;
@@ -4306,8 +4356,12 @@ mod tests {
             "previous_response_id",
         );
         refused(
-            json!({"input": "hi", "tools": [{"type": "web_search"}]}),
-            "web_search tools",
+            json!({"input": [{"type": "function_call", "name": "get_weather", "arguments": "{}"}]}),
+            "needs its call_id",
+        );
+        refused(
+            json!({"input": [{"type": "function_call_output", "output": "18 C"}]}),
+            "needs its call_id",
         );
         refused(
             json!({"input": [{"type": "computer_call"}]}),
@@ -4323,6 +4377,91 @@ mod tests {
             json!({"input": "hi", "text": format, "ignore_eos": true}),
             "ignore_eos",
         );
+    }
+
+    /// What codex-cli 0.172.0 sends on every turn (recorded 29 Nov 2026, trimmed): developer
+    /// messages, a hosted `web_search` tool and a `namespace` of sub-agent tools beside its
+    /// functions, and fields larch has no use for. The turn runs on the functions alone.
+    #[test]
+    fn responses_take_codex_requests_as_codex_sends_them() {
+        let f = Fixture::new(None, Duration::ZERO);
+        let namespace = json!({"type": "namespace", "name": "multi_agent_v1",
+            "description": "Tools for spawning and managing sub-agents.",
+            "tools": [{"type": "function", "name": "close_agent", "parameters": {"type": "object"}}]});
+        let req = |input: Value| {
+            json!({"model": "fake", "instructions": "You are a coding agent.", "input": input,
+                "tools": [flat_weather(), namespace, {"type": "web_search", "external_web_access": false}],
+                "tool_choice": "auto", "parallel_tool_calls": false, "reasoning": {"summary": "auto"},
+                "store": false, "stream": true, "include": ["reasoning.encrypted_content"],
+                "prompt_cache_key": "k", "client_metadata": {"x": "y"}})
+        };
+        let turn = json!([
+            {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "Sandbox: workspace-write."}]},
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "weather?"}]},
+        ]);
+        f.say(CALL);
+        let (status, body) = f.post("/v1/responses", &req(turn.clone()));
+        assert_eq!(status, 200, "{body}");
+        let events = response_events(&body);
+        let done = &events.last().unwrap()["response"];
+        assert_eq!(done["output"][0]["name"], "get_weather", "{body}");
+
+        // The next turn repeats the call with its output, and a hosted search's call, which no
+        // model turn of larch's made.
+        let mut input = turn.as_array().unwrap().clone();
+        input.push(json!({"type": "web_search_call", "id": "ws_1", "status": "completed"}));
+        input.push(
+            json!({"type": "function_call", "id": "fc_0", "status": "completed",
+            "call_id": done["output"][0]["call_id"], "name": "get_weather",
+            "arguments": done["output"][0]["arguments"]}),
+        );
+        input.push(json!({"type": "function_call_output", "id": "fco_0",
+            "call_id": done["output"][0]["call_id"], "output": "18 C"}));
+        f.say("It is 18 C.");
+        let (status, body) = f.post("/v1/responses", &req(Value::Array(input)));
+        assert_eq!(status, 200, "{body}");
+        let events = response_events(&body);
+        let done = &events.last().unwrap()["response"];
+        assert_eq!(
+            done["output"][0]["content"][0]["text"], "It is 18 C.",
+            "{body}"
+        );
+    }
+
+    /// The blank line a model writes before a call opens no message item, streamed or not.
+    #[test]
+    fn responses_send_no_blank_message_before_a_call() {
+        let f = Fixture::new(None, Duration::ZERO);
+        let tools = json!([flat_weather()]);
+        let said = format!("\n\n{CALL}");
+        f.say(&said);
+        let (_, body) = f.post(
+            "/v1/responses",
+            &json!({"input": "weather?", "tools": tools}),
+        );
+        let plain = json(&body)["output"].clone();
+        f.say(&said);
+        let req = json!({"input": "weather?", "tools": tools, "stream": true});
+        let (_, body) = f.post("/v1/responses", &req);
+        let events = response_events(&body);
+        let streamed = &events.last().unwrap()["response"]["output"];
+        let kinds = |o: &Value| -> Vec<Value> {
+            o.as_array()
+                .unwrap()
+                .iter()
+                .map(|i| i["type"].clone())
+                .collect()
+        };
+        assert_eq!(kinds(streamed), [json!("function_call")], "{body}");
+        assert_eq!(kinds(&plain), kinds(streamed));
+        // Text after a blank keeps the blank.
+        f.say("\n\nHello");
+        let (_, body) = f.post("/v1/responses", &json!({"input": "hi", "stream": true}));
+        let text: String = (response_events(&body).iter())
+            .filter(|e| e["type"] == "response.output_text.delta")
+            .map(|e| e["delta"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(text, "\n\nHello");
     }
 
     #[test]
