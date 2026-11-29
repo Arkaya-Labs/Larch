@@ -154,13 +154,15 @@ fn kv_block_bytes(c: &ModelConfig, kv: DType) -> u64 {
 /// runs all 48 layers on a 24 GB M5 with the KV pool it had with 3 on the CPU (measured 25 Oct 2026).
 /// `mapped`: the weights are Metal's wrap of the file (no expert layer in host memory). Those pages
 /// are clean file pages the OS can drop and read again, so they need no 15 % margin of their own:
-/// 5 %, about what llama.cpp leaves when it maps the hybrid MoE target (run 11's erratic 5 % margin had host
-/// layers, so copied, unpageable weights).
+/// 4 %. llama.cpp serving four agents on the hybrid MoE target maps it and leaves 791 MiB of the 24 GB
+/// M5's 18,185 MiB working set (4.3 %, 29 Nov 2026); at 5 % Larch's pool held 33.5k tokens to its
+/// 81.9k (run 11's erratic 5 % margin had host layers, so copied, unpageable weights). Raise it if a
+/// load at 4 % shows memory pressure level 2 where llama.cpp's same load does not.
 fn headroom(before: &DeviceProps, c: &ModelConfig, mapped: bool) -> u64 {
     let unified = before.backend == Backend::Cpu || before.flags & DeviceProps::CAP_UNIFIED != 0;
     let moe = matches!(c.arch, Arch::Qwen3Moe | Arch::Qwen35Moe);
     if unified && before.backend == Backend::Metal && moe && mapped {
-        before.vram_total / 20
+        before.vram_total / 25
     } else if unified && before.backend != Backend::Cpu && moe {
         before.vram_total / 20 * 3
     } else if unified {
@@ -1193,7 +1195,7 @@ mod tests {
         assert!(h.max_seqs_fit >= 4 * d.max_seqs_fit, "{h:?} against {d:?}");
     }
 
-    /// Any MoE on a unified GPU (Qwen 3 or Qwen 3.5) leaves 15 % to the OS, 5 % on Metal when its
+    /// Any MoE on a unified GPU (Qwen 3 or Qwen 3.5) leaves 15 % to the OS, 4 % on Metal when its
     /// weights are the mapped file; a dense model or the CPU reference a fifth.
     #[test]
     fn a_unified_moe_leaves_less_headroom() {
@@ -1202,7 +1204,7 @@ mod tests {
         let metal = card(Backend::Metal, 8 << 30, DeviceProps::CAP_UNIFIED);
         assert_eq!(super::headroom(&metal, &moe, false), (8 << 30) / 20 * 3);
         assert_eq!(super::headroom(&metal, &dense, false), (8 << 30) / 5);
-        assert_eq!(super::headroom(&metal, &moe, true), (8 << 30) / 20);
+        assert_eq!(super::headroom(&metal, &moe, true), (8 << 30) / 25);
         assert_eq!(super::headroom(&metal, &dense, true), (8 << 30) / 5);
         let mut hybrid = moe.clone();
         hybrid.arch = larch_model::Arch::Qwen35Moe;
@@ -1770,7 +1772,7 @@ mod tests {
         // Room for everything moves nothing; no room at all moves every layer.
         assert_eq!(plan(Backend::Cuda, 40_000_000_000), 0);
         assert_eq!(plan(Backend::Cuda, 1 << 30), 48);
-        // On Metal the whole model maps the file and needs only the 5 % headroom; a byte past
+        // On Metal the whole model maps the file and needs only the 4 % headroom; a byte past
         // that leaves the mapped plan, and its 15 % moves layers.
         let mut moe = c.clone();
         moe.arch = larch_model::Arch::Qwen35Moe;
@@ -1790,7 +1792,7 @@ mod tests {
             )
         };
         let fits = weights
-            + 1_000_000_000
+            + 800_000_000
             + super::pool_min(
                 &card(Backend::Metal, 0, DeviceProps::CAP_UNIFIED),
                 &moe,
