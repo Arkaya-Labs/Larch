@@ -514,8 +514,8 @@ fn sequences_in_one_step_are_independent() {
     same(&rows[4..], &alone[4], "the prefill beside them");
 }
 
-/// A copied state slot holds its source's bytes and a saved one reloads them; a reset slot is zeros; and the
-/// source runs on as an unbroken prefill.
+/// A copied state slot holds its source's bytes and a saved one reloads them; a reset slot's convolution
+/// history is zeros (its ring keeps what it held); and the source runs on as an unbroken prefill.
 #[test]
 fn state_slots_copy_save_and_reset() {
     let p = tiny_file("copy");
@@ -536,7 +536,15 @@ fn state_slots_copy_save_and_reset() {
     run.model.load_state(&run.s, 2, &saved).unwrap();
     assert!(save(&run, 1) == saved && save(&run, 2) == saved);
     run.model.reset_state(&run.s, 1).unwrap();
-    assert!(save(&run, 1).iter().all(|&b| b == 0));
+    let ink = InklingCfg::from_gguf(&Gguf::parse(&tiny::inkling_gguf(SEED)).unwrap())
+        .unwrap()
+        .unwrap();
+    let conv = (run.model.config().n_layers * (ink.conv - 1) * ink.channels() * 2) as usize;
+    let reset = save(&run, 1);
+    assert!(reset[..conv].iter().all(|&b| b == 0) && saved[..conv].iter().any(|&b| b != 0));
+    assert!(reset[conv..] == saved[conv..]);
+    run.model.copy_state(&run.s, 1, 1).unwrap();
+    assert!(save(&run, 1) == reset, "a copy onto itself");
     let mut short = vec![0u8; 3];
     assert!(run.model.save_state(&run.s, 0, &mut short).is_err());
     same(
@@ -544,6 +552,26 @@ fn state_slots_copy_save_and_reset() {
         &whole[20..],
         "the source",
     );
+}
+
+/// A slot that ran far past its ring and was reset answers as a fresh slot, prefill and decode: the
+/// reset keeps the old K and V in the ring, and no row reads a position its own sequence didn't write.
+#[test]
+fn a_reset_slot_answers_as_a_fresh_one() {
+    let p = tiny_file("reset");
+    let mut run = Run::new(&p);
+    std::fs::remove_file(&p).unwrap();
+    run.sequence(0, &tokens(300, 4), 50);
+    let toks = tokens(40, 6);
+    let mut answer = |slot: i32| {
+        let mut rows = run.sequence(slot, &toks[..25], ROWS as usize);
+        for (i, &t) in toks.iter().enumerate().skip(25) {
+            rows.extend(run.step(&[decode(slot, i as i32, t)]));
+        }
+        rows
+    };
+    let fresh = answer(1);
+    same(&answer(0), &fresh, "the reset slot");
 }
 
 /// Writes the generated models into LARCH_INKLING_TINY_OUT for llama.cpp's dumps (`tests/data/inkling`):

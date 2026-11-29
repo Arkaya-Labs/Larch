@@ -117,6 +117,8 @@ pub struct TextStream {
     closed: bool,
     /// The withheld blocks' text, for `Done::thinking`.
     hidden: Option<Vec<u8>>,
+    /// The model is Inkling 2, whose messages [`TextStream::framed`] reads.
+    inkling: bool,
     /// An Inkling 2 message's frame ([`TextStream::framed`]).
     frame: Frame,
     /// [`GenParams::stream_thinking`] with `hide_thinking`, and how many of `hidden`'s bytes went
@@ -233,6 +235,9 @@ impl TextStream {
         next: Option<Request>,
         opens: bool,
     ) -> Self {
+        let arch = runtime.engine.deployment().arch;
+        let inkling = crate::toolcall::family_for(arch.as_str(), None)
+            == Some(crate::toolcall::Family::Inkling);
         Self {
             handle,
             runtime,
@@ -249,6 +254,7 @@ impl TextStream {
             thinking: opens,
             closed: false,
             hidden: (opens && p.hide_thinking).then(Vec::new),
+            inkling,
             frame: Frame::None,
             stream_thinking: p.hide_thinking && p.stream_thinking,
             thought: 0,
@@ -365,8 +371,13 @@ impl TextStream {
     /// Inkling 2's frames: the ids `id` lets through to the decoder (none: withheld), or None for
     /// a token outside them, which [`TextStream::withheld`] then judges. A message's header waits
     /// for its content tag: a thinking message opens a think block, its tags withheld as
-    /// `<think>`'s are; a text message's tags go; a tool call's header and tags go out as text.
+    /// `<think>`'s are; a text message's tags go; a tool call's header and tags go out as text. A
+    /// reply that stops inside a header (`max_tokens`) drops its held ids: a header without its
+    /// content tag says nothing, and the tool-call parser has no call without one.
     fn framed(&mut self, id: u32) -> Option<Vec<u32>> {
+        if !self.inkling {
+            return None;
+        }
         let piece = self.runtime.tokenizer.decode_piece(id);
         let in_text = matches!(self.frame, Frame::Text);
         let header = match &mut self.frame {
@@ -752,7 +763,7 @@ mod tests {
     use crate::{Larch, SessionOptions};
     use larch_engine::{EngineOptions, start_with};
     use larch_kernels::CPU;
-    use larch_model::{ChatTemplate, FakeModel, Tokenizer, gguf::Gguf, tiny};
+    use larch_model::{Arch, ChatTemplate, FakeModel, Tokenizer, gguf::Gguf, tiny};
 
     #[test]
     fn externally_cancelled_pending_done_is_truncated_on_cancel_and_drop() {
@@ -935,7 +946,11 @@ mod tests {
             ChatTemplate::new("{{ messages[-1].content }}{{ bos_token }}", &tokenizer).unwrap();
         let engine = start_with(
             EngineOptions::new("fake".into(), CPU),
-            Box::new(move |_, _, _| Ok(Box::new(FakeModel::new(vocab)))),
+            Box::new(move |_, _, _| {
+                Ok(Box::new(
+                    FakeModel::new(vocab).with_arch(Arch::Inkling2Loop),
+                ))
+            }),
         )
         .unwrap();
         let v = Larch::from_engine(engine, tokenizer, template);

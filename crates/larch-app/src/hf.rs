@@ -775,6 +775,10 @@ impl App {
             let head_dim = u("attention.key_length")
                 .or_else(|| Some(u("embedding_length")? / n_heads.max(1)))?;
             // The layers holding KV: a hybrid's attention layers only, without its MTP block.
+            // shortcut: Inkling 2's are its 8 full visits; a chat's window ring and convolution
+            // state (194 MB a chat on m15) aren't counted, inside the 512 MiB
+            // headroom for one chat. Count a slot's state per chat once the engine exposes its
+            // size from a header, or if Discover says a model fits that then fails to load.
             let layers =
                 ModelConfig::from_gguf(g).map_or(u("block_count"), |c| Some(c.kv_layers.into()));
             [layers?, kv_heads, head_dim]
