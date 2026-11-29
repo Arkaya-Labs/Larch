@@ -5,7 +5,11 @@ before 1.0, a minor version can change interfaces and file formats.
 
 ## 0.1.1
 
-Fixes for the Mac install.
+Larch for Windows, and fixes for the Mac install.
+
+### Platforms
+- Windows 11 on 64-bit x86: CPU, and NVIDIA CUDA on RTX 30, 40 and 50 series cards when their
+  release gates pass. Install from PowerShell with `install.ps1`.
 
 ### Install
 - macOS: the install command no longer needs `python3`, so a Mac without Apple's command line

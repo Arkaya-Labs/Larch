@@ -84,9 +84,9 @@ Use `X.Y.Z` for the version. Run the local steps from a checkout of the tagged c
    `crates/larch-setup/release/rules.json` lists each target and its flavours. `release.yml` builds
    only those, the manifest declares only those, and `release-sign` requires only their clean-machine
    gates. A target left out has no setup in the channel pointer, so its install script says that
-   platform is coming soon. 0.1.0 lists only `aarch64-apple-darwin` (CPU and Metal): the Windows and
-   Linux builds need more work first. To ship them again, add their lines back:
-   `"x86_64-unknown-linux-gnu":["cpu","cuda","hip"]` and `"x86_64-pc-windows-msvc":["cpu","cuda"]`.
+   platform is coming soon. 0.1.1 lists `aarch64-apple-darwin` (CPU and Metal) and
+   `x86_64-pc-windows-msvc` (CPU and CUDA): the Linux build needs more work first. To ship it, add
+   its line back: `"x86_64-unknown-linux-gnu":["cpu","cuda","hip"]`.
 5. **Record the gates.**
 
    ```sh
