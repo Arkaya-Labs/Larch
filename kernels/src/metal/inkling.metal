@@ -399,6 +399,10 @@ kernel void vv_attn_rel(bytes_in q [[buffer(0)]], device const half* kp [[buffer
       first += uint(at<int>(lens, a.lens_rs, s));
     p0 = uint(at<int>(start, a.start_rs, s));
     p = p0 + r - first;
+    // shortcut: a masked row's split bounds run to its span's end, decode's to p + 1, so a draft check's chain row
+    // isn't its decode row bit for bit (C3's rule for spans of 16 rows or fewer). When the drafter lands, bound
+    // every row by p + 1 (a tree's ancestors precede the row, so larch.h's mask must then stop at p: NJ's OK) and
+    // add an inkling_shapes case, a masked chain against decode. attn_rel_group below the same.
     hi = ra.has_mask ? p0 + uint(at<int>(lens, a.lens_rs, s)) : p + 1;
   }
   const uint end = p + 1;  // the row's window ends at its own position (0 for a padding row: p wrapped)
