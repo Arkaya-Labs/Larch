@@ -9,6 +9,7 @@ pub mod chat;
 pub mod faster;
 pub mod info;
 pub mod knob;
+pub mod launch;
 pub mod parity;
 pub mod pin;
 pub mod repack;
@@ -24,3 +25,9 @@ pub use api::{DocFit, EngineError, GenParams, Larch, LoadError, LoadOptions, Pro
 pub use pin::{Pin, PinError};
 pub use session::{ChatMessage, Overflow, Role, Session, SessionOptions};
 pub use text::{Finish, TextEvent, TextStream, Timings, TokenLogprob, Usage};
+
+/// The GGUF `-m` names, looked up as [`larch_fetch::find_model`] does with Larch's own models folder.
+pub fn find_model(name: &std::path::Path) -> anyhow::Result<std::path::PathBuf> {
+    let models = larch_fetch::data_dir().ok().map(|d| d.join("models"));
+    larch_fetch::find_model(name, models.as_deref())
+}

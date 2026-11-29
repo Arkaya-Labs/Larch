@@ -642,7 +642,9 @@ enum SkillCmd {
 #[derive(Args)]
 struct Model {
     /// Model lookup order: an existing file path, a file name in `<data-dir>/models/`,
-    /// then an alias at `<data-dir>/models/<alias>.gguf`.
+    /// then an alias at `<data-dir>/models/<alias>.gguf`, then an Ollama model (`qwen3.5:9b`), then
+    /// a file name another app downloaded (LM Studio, the Hugging Face cache, llama.cpp, Jan,
+    /// GPT4All), read in place.
     #[arg(short = 'm', long)]
     model: String,
     /// The data folder: models, chats, memory and the audit log.
@@ -779,40 +781,7 @@ fn load_into(
     documents: Option<larch_engine::DocumentsPlan>,
 ) -> Result<(Larch, EngineHandle, String, PathBuf, bool)> {
     let data_dir = m.data_dir.clone().map_or_else(data_dir, Ok)?;
-    let candidates = [
-        PathBuf::from(&m.model),
-        data_dir.join("models").join(&m.model),
-        data_dir.join("models").join(format!("{}.gguf", m.model)),
-    ];
-    // Then the Hugging Face cache, where the app downloads: a name more than one repo there has is
-    // the user's to pick, by path, never one picked for them.
-    let cached = || {
-        let found = larch_fetch::hf_cache_files(&m.model);
-        if found.is_empty() {
-            larch_fetch::hf_cache_files(&format!("{}.gguf", m.model))
-        } else {
-            found
-        }
-    };
-    let path = match candidates.iter().find(|path| path.is_file()) {
-        Some(path) => path.clone(),
-        None => match cached().as_slice() {
-            [path] => path.clone(),
-            [] => anyhow::bail!(
-                "model not found; looked in: {}, {}, {} and the Hugging Face cache",
-                candidates[0].display(),
-                candidates[1].display(),
-                candidates[2].display()
-            ),
-            many => anyhow::bail!(
-                "{} is in more than one repo of the Hugging Face cache; pass the path of one:\n  {}",
-                m.model,
-                (many.iter().map(|p| p.display().to_string()))
-                    .collect::<Vec<_>>()
-                    .join("\n  ")
-            ),
-        },
-    };
+    let path = larch_fetch::find_model(Path::new(&m.model), Some(&data_dir.join("models")))?;
     // The header is dropped before the weights load.
     let (arch, xml, (tok, tmpl)) = {
         let file = fs::File::open(&path).with_context(|| format!("opening {}", path.display()))?;
