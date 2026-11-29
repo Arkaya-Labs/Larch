@@ -2437,13 +2437,26 @@ template [[host_name("vv_attn_flash64")]] kernel decltype(attn_flash<64>) attn_f
 template [[host_name("vv_attn_flash128")]] kernel decltype(attn_flash<128>) attn_flash<128>;
 template [[host_name("vv_attn_flash256")]] kernel decltype(attn_flash<256>) attn_flash<256>;
 
+// The q heads attn_flash_q8 packs a tile: the most of a kv head's group that divides the tile's rows (gcd), so a
+// staged q8_0 block serves them all (GQA packing, as FlashAttention 3 and FlashInfer pack a group). The host
+// sizes the grid by the same function (backend.mm).
+inline uint flash_gqa(uint group, uint rows) {
+  while (rows) {
+    const uint r = group % rows;
+    group = rows;
+    rows = r;
+  }
+  return group;
+}
+
 // attn_flash over q8_0 pages (the tensor API, M5): the same tiles, grid and online softmax, with each pool block
 // staged in threadgroup memory, since a q8_0 page is no f16 tensor. A decoded key (an int8 times an f16 scale, exact
 // in f32) stages as two f16 parts, hi = half(k) and lo = half(k - hi), and S = Q hi^T + Q lo^T accumulates in f32,
 // so S meets the decoded keys as the reference does (to f16's subnormal step) in two matmuls a block. Summing
 // head_dim's 32-blocks one matmul each with f32 key scales took eight, and made first-token time at 7k-22k positions
 // about 2x f16 pages' (M5, the 35B MoE); one matmul of half(k) alone misses metal_compare's f16 tolerance. V stages
-// decoded as f16, one rounding of each value like attn_flash's P. V takes hi's place.
+// decoded as f16, one rounding of each value like attn_flash's P. V takes hi's place. A tile's rows are G q heads of
+// one kv head at BR / G positions (flash_gqa), so staging a block costs 1 / G of what one head a tile did.
 template <int DK>
 kernel void attn_flash_q8(bytes_in q [[buffer(0)]], bytes_in kp [[buffer(1)]], bytes_in vp [[buffer(2)]],
                           bytes_in bt [[buffer(3)]], bytes_in lens [[buffer(4)]], bytes_in start [[buffer(5)]],
@@ -2452,14 +2465,17 @@ kernel void attn_flash_q8(bytes_in q [[buffer(0)]], bytes_in kp [[buffer(1)]], b
   constexpr uint BR = DK > 128 ? ATTN_FLASH_ROWS256 : ATTN_FLASH_ROWS, BT = ATTN_FLASH_BLOCK, LQ = DK + 8;
   constexpr uint LS = BT + 1, LP = BT + 8, NT = ATTN_FLASH_SG * 32, TPR = NT / BR, CPT = BT / TPR;
   static_assert(NT % BR == 0 && BT % TPR == 0 && TPR <= 32 && DK % 32 == 0, "attn_flash's tiles, whole blocks");
+  // A tile packs G of a kv head's q heads (flash_gqa) at BP = BR / G positions: row r is position r / G of the
+  // tile, head h0 + r % G, so each staged block serves G heads.
+  const uint G = flash_gqa(a.heads / a.kv_heads, BR), BP = BR / G;
   uint t = tg.x, s = 0, first = 0, len = 0;
-  for (; s < a.seqs; ++s, first += len, t -= (len + BR - 1) / BR) {
+  for (; s < a.seqs; ++s, first += len, t -= (len + BP - 1) / BP) {
     len = uint(max(at<int>(lens, a.lens_rs, s), 0));
-    if (t < (len + BR - 1) / BR) break;
+    if (t < (len + BP - 1) / BP) break;
   }
-  if (s == a.seqs || first + t * BR >= a.q_rows) return;  // the whole threadgroup
-  const uint j0 = t * BR, rows = min(min(BR, len - j0), a.q_rows - first - j0);
-  const uint h = tg.y, kvh = h / (a.heads / a.kv_heads);
+  if (s == a.seqs || first + t * BP >= a.q_rows) return;  // the whole threadgroup
+  const uint j0 = t * BP, rows = min(min(BP, len - j0), a.q_rows - first - j0);  // positions
+  const uint h0 = tg.y * G, kvh = h0 / (a.heads / a.kv_heads);
   const uint pos0 = uint(at<int>(start, a.start_rs, s)) + j0, end = pos0 + rows;  // the tile sees [0, end)
   device const int* table = (device const int*)(bt + s * a.bt_rs);
 
@@ -2475,8 +2491,9 @@ kernel void attn_flash_q8(bytes_in q [[buffer(0)]], bytes_in kp [[buffer(1)]], b
   if (tid == 0) moved[0] = moved[1] = 0;
   for (uint i = tid; i < BR * DK / 4; i += NT) {  // zero past the tile's rows and head_dim
     const uint r = i / (DK / 4), d = i % (DK / 4) * 4;
-    qs4[r * LQ / 4 + d / 4] = r < rows && d < a.hd
-        ? half4(*(device const packed_half4*)((device const half*)(q + u64(first + j0 + r) * a.q_rs) + h * a.hd + d))
+    qs4[r * LQ / 4 + d / 4] = r / G < rows && d < a.hd
+        ? half4(*(device const packed_half4*)((device const half*)(q + u64(first + j0 + r / G) * a.q_rs) +
+                                              (h0 + r % G) * a.hd + d))
         : half4(0);
   }
 
@@ -2492,8 +2509,8 @@ kernel void attn_flash_q8(bytes_in q [[buffer(0)]], bytes_in kp [[buffer(1)]], b
 #pragma unroll
   for (uint16_t i = 0; i < o.get_capacity(); ++i)
     if (o.is_valid_element(i)) o[i] = 0.0f;
-  const uint r = tid / TPR, part = tid % TPR, pos = pos0 + r;
-  const bool live = r < rows;
+  const uint r = tid / TPR, part = tid % TPR, pos = pos0 + r / G;
+  const bool live = r / G < rows;
   float m = -INFINITY, l = 0;
 
   for (uint p0 = 0, step = 0; p0 < end; p0 += BT, ++step) {
@@ -2573,8 +2590,9 @@ kernel void attn_flash_q8(bytes_in q [[buffer(0)]], bytes_in kp [[buffer(1)]], b
     if (!o.is_valid_element(i)) continue;
     const auto at_i = o.get_multidimensional_index(i);
     const uint row = uint(at_i[1]), d = uint(at_i[0]);
-    if (row < rows && d < a.hd)
-      ((device half*)(out + u64(first + j0 + row) * a.out_rs))[h * a.hd + d] = half(o[i] / rescale[row]);
+    if (row / G < rows && d < a.hd)
+      ((device half*)(out + u64(first + j0 + row / G) * a.out_rs))[(h0 + row % G) * a.hd + d] =
+          half(o[i] / rescale[row]);
   }
 }
 template [[host_name("vv_attn_flash64_q8")]] kernel decltype(attn_flash_q8<64>) attn_flash_q8<64>;

@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <numeric>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -1611,9 +1612,12 @@ void attend(larch_stream* vs, const attn_view& a, const larch_kv_pool* pool, uin
       (q8 || (!(a.k.off % 16) && !(a.v.off % 16)))) {
     // Each sequence's rows in tiles: at most one partial tile per sequence.
     const bool tensor_api = flash == k.attn_flash[wide] || flash == k.attn_flash_q8[wide];
-    const int64_t tile = wide == 2 && tensor_api ? ATTN_FLASH_ROWS256 : ATTN_FLASH_ROWS;
+    const int64_t rows = wide == 2 && tensor_api ? ATTN_FLASH_ROWS256 : ATTN_FLASH_ROWS;
+    // attn_flash_q8 packs gqa of a kv head's q heads a tile (ops.metal flash_gqa), at rows / gqa positions.
+    const int64_t gqa = flash == k.attn_flash_q8[wide] ? std::gcd(a.q.shape[1] / int64_t(pool->n_kv_heads), rows) : 1;
+    const int64_t tile = rows / gqa;
     groups(stream, flash, bufs, args, (a.q.rows + tile - 1) / tile + a.table.rows, ATTN_FLASH_SG * 32,
-           a.q.shape[1]);
+           a.q.shape[1] / gqa);
     return;
   }
   groups(stream, q8 ? ks(vs).attn_q8 : ks(vs).attn, bufs, args, head_groups(a, pool), 32, a.q.rows);
@@ -1681,6 +1685,13 @@ larch_status attn_prefill(larch_stream* vs, const larch_tensor* q, const larch_k
                            const larch_tensor* q_lens_i32, float scale, const larch_tensor* out) {
   return run("attn_prefill", [&] {
     const attn_view a = cpu::check_attn_prefill(sizer(vs), q, pool, block_table_i32, q_start_pos_i32, q_lens_i32, out);
+    // A few rows (a hybrid's chunk cut before its snapshot, a prompt's last tokens) take decode's split-K causal
+    // spans, as larch_attn does: flash gives one tile a q head, so 5 rows over 20k positions walked every block on
+    // 16 threadgroups, 0.15-0.25 s a step on the 35B MoE (M5, 29 Nov).
+    if (a.q.rows <= ATTN_FEW_ROWS) {
+      attend_split_k(vs, a, pool, 0, scale, 1);
+      return;
+    }
     attend(vs, a, pool, 1, scale);
   });
 }
