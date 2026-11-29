@@ -3588,8 +3588,14 @@ impl Engine {
         let loaded = self.loaded.as_ref().expect("loaded engine");
         let (layers, block) = kv_layout(loaded.model.config(), loaded.kv_dtype);
         let shape = (self.sched.blocks.total() as u64, layers, block);
+        let diag = std::env::var("LARCH_PREFIX_DIAGNOSTICS").is_ok_and(|v| v == "1");
         for (session, blocks) in std::mem::take(&mut self.sched.kv_out) {
+            let t0 = Instant::now();
             let file = kv_to_file(&self.s, (&loaded.k, &loaded.v), shape, &blocks)?;
+            if diag {
+                let ms = t0.elapsed().as_secs_f64() * 1e3;
+                eprintln!("larch_kv_spill,out,{session},{},{ms:.1}", blocks.len());
+            }
             if file.is_none() {
                 static SAID: AtomicBool = AtomicBool::new(false);
                 if !SAID.swap(true, Ordering::Relaxed) {
@@ -3601,7 +3607,13 @@ impl Engine {
             self.sched.kv_spilled(session, file);
         }
         for mut load in std::mem::take(&mut self.sched.kv_in) {
+            let t0 = Instant::now();
             kv_from_file(&self.s, (&loaded.k, &loaded.v), shape, &mut load)?;
+            if diag {
+                let ms = t0.elapsed().as_secs_f64() * 1e3;
+                let (session, blocks, skip) = (load.session, load.blocks.len(), load.skip);
+                eprintln!("larch_kv_spill,in,{session},{blocks},{ms:.1},{skip}");
+            }
         }
         Ok(())
     }
