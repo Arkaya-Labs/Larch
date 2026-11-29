@@ -588,7 +588,8 @@ pub(crate) struct Engine {
 
 /// Steps in a row whose queue waited on memory ([`Engine::watch_pressure`]): from `since` (ns),
 /// those whose first waiting request was refused KV blocks or every seat was taken where the
-/// drafter took state slots, and the running sequences preempted for blocks.
+/// drafter took state slots, those whose requests in flight needed more KV blocks than the pool
+/// the drafter left, and the running sequences preempted for blocks.
 // ponytail: the drafter switch's trigger from the profile's runs (24 GB M5, 28 Nov); retune it
 // if the LARCH_PRESSURE_LOG=1 lines of a Mac replay show it firing at 2 chats or on the plain
 // plan.
@@ -599,6 +600,7 @@ struct Pressure {
     kv: u32,
     seats: u32,
     preempted: u32,
+    demand: u32,
     most_waiting: usize,
 }
 
@@ -4266,27 +4268,36 @@ impl Engine {
         }
     }
 
-    /// Follows memory pressure from `plan`, made at `now` (ns): at least two requests that never
-    /// started wait, and the first waiting one was refused KV blocks or every seat was taken where
-    /// the drafter took state slots, or a running sequence was preempted for blocks. A stretch ends at the first step without it;
-    /// LARCH_PRESSURE_LOG=1 logs each one (`larch_pressure`).
+    /// Follows memory pressure from `plan`, made at `now` (ns): with the drafter on, the running
+    /// and waiting requests need more KV blocks than its pool holds
+    /// ([`Scheduler::demand_blocks`]); or at least two requests that never started wait, and the
+    /// first waiting one was refused KV blocks or every seat was taken where the drafter took
+    /// state slots, or a running sequence was preempted for blocks. A stretch ends at the first
+    /// step without it; LARCH_PRESSURE_LOG=1 logs each one (`larch_pressure`).
+    ///
+    /// The demand counts what the refusals miss: chats that each fit, admitted by evicting the
+    /// prefix cache that the others' next turns needed, so every turn reads its history again
+    /// (24 GB M5, 4 chats at 4096: the drafter on ran 0.69x of off and went off only after 86 s).
     fn watch_pressure(&mut self, plan: &StepPlan, now: u64) {
         let waiting = self.sched.unstarted();
         let l = self.loaded.as_ref().expect("loaded engine");
         let kv = plan.denied == Some(Denied::Kv);
         let seats = plan.denied == Some(Denied::Seats) && l.model.state_slots() < l.plain_slots;
         let preempted = plan.preempted_for_blocks;
-        if waiting < 2 || !(kv || seats || preempted > 0) {
+        let demand = l.draft.is_some()
+            && self.sched.demand_blocks() > l.info.deployment.kv_pool_blocks as usize;
+        if !demand && (waiting < 2 || !(kv || seats || preempted > 0)) {
             if let Some(p) = self.pressure.take()
                 && std::env::var("LARCH_PRESSURE_LOG").is_ok_and(|v| v == "1")
             {
                 eprintln!(
-                    "larch_pressure,ms={},steps={},kv={},seats={},preempted={},most_waiting={},guess_chats={},drafter={},state_slots={},kv_blocks={}",
+                    "larch_pressure,ms={},steps={},kv={},seats={},preempted={},demand={},most_waiting={},guess_chats={},drafter={},state_slots={},kv_blocks={}",
                     now.saturating_sub(p.since) / 1_000_000,
                     p.steps,
                     p.kv,
                     p.seats,
                     p.preempted,
+                    p.demand,
                     p.most_waiting,
                     l.guess_chats,
                     u8::from(l.draft.is_some()),
@@ -4302,12 +4313,14 @@ impl Engine {
             kv: 0,
             seats: 0,
             preempted: 0,
+            demand: 0,
             most_waiting: 0,
         });
         p.steps += 1;
         p.kv += u32::from(kv);
         p.seats += u32::from(seats);
         p.preempted += preempted;
+        p.demand += u32::from(demand);
         p.most_waiting = p.most_waiting.max(waiting);
     }
 
@@ -12060,6 +12073,40 @@ mod tests {
         /// answer recomputes its tokens and still ends the same. A load that fails before the
         /// teardown keeps the drafter and ends switching.
         #[test]
+        fn chats_needing_more_kv_than_the_drafters_pool_count_as_pressure() {
+            let draft = Some(Drafted::Dflash(0));
+            let made = engine_chats(
+                CPU,
+                0,
+                Arch::Qwen35,
+                0,
+                Box::new(PromptLookup),
+                0,
+                false,
+                draft,
+            );
+            let (mut e, h) = made.unwrap();
+            assert!(e.loaded.as_ref().unwrap().draft.is_some());
+            // Two chats of 40 prompt tokens, 3 blocks each, though none is refused or waits twice:
+            // a 5-block pool is short of them, a 6-block one is not.
+            let chats = [(1..=40).collect(), (2..=41).collect()];
+            let ids = chats.map(|p: Vec<u32>| h.submit(Request::new(p, 4)).unwrap());
+            let pool =
+                |e: &mut Engine, n| e.loaded.as_mut().unwrap().info.deployment.kv_pool_blocks = n;
+            pool(&mut e, 5);
+            assert!(e.turn().unwrap());
+            assert_eq!(e.sched.demand_blocks(), 6);
+            assert!(
+                e.pressure.is_some_and(|p| p.demand == 1 && p.kv == 0),
+                "short"
+            );
+            pool(&mut e, 6);
+            assert!(e.turn().unwrap());
+            assert!(e.pressure.is_none(), "fits");
+            drive(&mut e, &ids);
+        }
+
+        #[test]
         fn a_drafter_switch_goes_off_under_pressure_and_comes_back() {
             use crate::engine::{DEMAND_DOWN_NS, DRAFTER_RETRY_NS, Pressure, SWITCH_HOLD_NS};
             let clock = Arc::new(AtomicU64::new(1));
@@ -12093,6 +12140,7 @@ mod tests {
                     kv: 1,
                     seats: 0,
                     preempted: 0,
+                    demand: 0,
                     most_waiting: 2,
                 })
             };

@@ -1467,6 +1467,15 @@ impl Scheduler {
         self.parked.len()
     }
 
+    /// The KV blocks the running and waiting requests need for their tokens so far (prompt and
+    /// generated), each counted whole: what the chats in flight take of the pool, which falls
+    /// short of it where this passes the pool's blocks.
+    pub(crate) fn demand_blocks(&self) -> usize {
+        (self.running.iter().chain(&self.waiting))
+            .map(|id| blocks_for(self.reqs[id].prompt_len + self.reqs[id].generated as usize))
+            .sum()
+    }
+
     pub(crate) fn parked_blocks(&self) -> usize {
         if self.prefix.capacity() == 0 {
             self.parked.values().map(|s| s.blocks.len()).sum()
