@@ -748,7 +748,7 @@ impl App {
                 state: Mutex::default(),
                 hub: hf::Hub::new(),
                 building: Mutex::default(),
-                others: Mutex::new(other_model_dirs()),
+                others: Mutex::new(larch_fetch::other_model_dirs()),
                 gpu: OnceLock::new(),
                 libraries: Mutex::new(libraries),
                 web: Arc::new(AtomicBool::new(tasks_web(&file))),
@@ -821,7 +821,7 @@ impl App {
         let mut found = Vec::new();
         for dir in self.inner.libraries() {
             let mut paths = Vec::new();
-            model_files(&dir, 0, &mut paths);
+            larch_fetch::model_files(&dir, 0, &mut paths);
             found.extend(
                 paths
                     .into_iter()
@@ -837,9 +837,9 @@ impl App {
         {
             let mut paths = Vec::new();
             if app == "Ollama" {
-                ollama_models(dir, &mut paths);
+                larch_fetch::ollama_models(dir, &mut paths);
             } else {
-                model_files(dir, *depth, &mut paths);
+                larch_fetch::model_files(dir, *depth, &mut paths);
             }
             found.extend(paths.into_iter().map(|p| (app.clone(), dir.clone(), p)));
         }
@@ -939,7 +939,7 @@ impl App {
         // Its projector goes with it, unless another model of the folder pairs with it too: a stray
         // projector would pair with the next model that takes the folder alone.
         let projectors = projectors_named_for(&file);
-        let mut doomed: Vec<PathBuf> = match hf::split_part(&name) {
+        let mut doomed: Vec<PathBuf> = match larch_fetch::split_part(&name) {
             Some((stem, _, n)) => (1..=n)
                 .map(|i| dir.join(format!("{stem}-{i:05}-of-{n:05}.gguf")))
                 .collect(),
@@ -960,8 +960,8 @@ impl App {
         // snapshot that means the whole snapshot, whose root projector its folders' models share.
         let mut others = Vec::new();
         match snapshot_of(&file) {
-            Some(root) => model_files(root, 1, &mut others),
-            None => model_files(&dir, 0, &mut others),
+            Some(root) => larch_fetch::model_files(root, 1, &mut others),
+            None => larch_fetch::model_files(&dir, 0, &mut others),
         }
         for projector in projectors {
             if others
@@ -3601,7 +3601,7 @@ fn ggufs_beside(model: &Path) -> (Vec<PathBuf>, HashSet<String>) {
             }
             if lower.contains("mmproj") {
                 projectors.push(p);
-            } else if own && hf::split_part(&lower).is_none_or(|(_, part, _)| part == 1) {
+            } else if own && larch_fetch::split_part(&lower).is_none_or(|(_, part, _)| part == 1) {
                 models.insert(model_stem(name));
             }
         }
@@ -3658,7 +3658,7 @@ pub(crate) fn model_stem(name: &str) -> String {
     let Some(mut stem) = lower.strip_suffix(".gguf") else {
         return lower;
     };
-    if let Some((s, ..)) = hf::split_part(&lower) {
+    if let Some((s, ..)) = larch_fetch::split_part(&lower) {
         stem = s;
     }
     if let Some(rest) = stem.strip_prefix("mmproj") {
@@ -3949,103 +3949,6 @@ fn camel(v: impl Debug) -> String {
     s[..1].to_lowercase() + &s[1..]
 }
 
-/// Where other apps keep the GGUFs they download, from their documented defaults and overrides:
-/// (app, folder, how many folder levels below it the files sit).
-fn other_model_dirs() -> Vec<(String, PathBuf, usize)> {
-    let var = |k: &str| {
-        std::env::var_os(k)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    };
-    // A HOME set on Windows (MSYS2, Emacs) is not where these apps keep their models.
-    let home = home();
-    let at = |p: &str| home.as_ref().map(|h| h.join(p));
-    let cache = if cfg!(windows) {
-        var("LOCALAPPDATA")
-    } else if cfg!(target_os = "macos") {
-        at("Library/Caches")
-    } else {
-        var("XDG_CACHE_HOME").or_else(|| at(".cache"))
-    };
-    let app_data = if cfg!(windows) {
-        var("LOCALAPPDATA")
-    } else if cfg!(target_os = "macos") {
-        at("Library/Application Support")
-    } else {
-        var("XDG_DATA_HOME").or_else(|| at(".local/share"))
-    };
-    [
-        ("LM Studio", at(".lmstudio/models"), 2),
-        ("LM Studio", at(".cache/lm-studio/models"), 2),
-        (
-            "Ollama",
-            var("OLLAMA_MODELS").or_else(|| at(".ollama/models")),
-            0,
-        ),
-        // Where huggingface_hub keeps it, and Larch downloads to: `models--<owner>--<name>/
-        // snapshots/<commit>/`, and one folder more for a split model's parts.
-        ("Hugging Face", larch_fetch::hf_cache(), 4),
-        (
-            "llama.cpp",
-            var("LLAMA_CACHE").or_else(|| cache.map(|c| c.join("llama.cpp"))),
-            0,
-        ),
-        ("Jan", at("jan/models"), 2),
-        (
-            "Jan",
-            var("APPDATA")
-                .or_else(|| app_data.clone())
-                .map(|d| d.join("Jan/data/models")),
-            2,
-        ),
-        ("GPT4All", app_data.map(|d| d.join("nomic.ai/GPT4All")), 0),
-    ]
-    .into_iter()
-    .filter_map(|(app, dir, depth)| Some((app.to_owned(), dir?, depth)))
-    .collect()
-}
-
-/// The model GGUFs in `dir` and up to `depth` folder levels below it, sorted. Vision projectors
-/// and the second and later parts of a split model are not models on their own.
-fn model_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut paths: Vec<_> = entries.filter_map(|e| Some(e.ok()?.path())).collect();
-    paths.sort();
-    for p in paths {
-        let name = p
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_lowercase();
-        if p.is_dir() {
-            if depth > 0 {
-                model_files(&p, depth - 1, out);
-            }
-        } else if name.ends_with(".gguf") && !name.contains("mmproj") && whole_split(&p) {
-            out.push(p);
-        }
-    }
-}
-
-/// Whether `p` is a model on its own: not a split model's later part, and its first part only
-/// with every part beside it. A download that failed (or still runs) on part 2 listed part 1,
-/// which loaded only to fail, after unloading the model that was running.
-fn whole_split(p: &Path) -> bool {
-    let name = p.file_name().unwrap_or_default().to_string_lossy();
-    match hf::split_part(&name) {
-        None => true,
-        Some((stem, part, n)) => {
-            part == 1
-                && (2..=n).all(|i| {
-                    p.with_file_name(format!("{stem}-{i:05}-of-{n:05}.gguf"))
-                        .is_file()
-                })
-        }
-    }
-}
-
 /// Deletes a model file. A link in a Hugging Face cache snapshot (`<repo>/snapshots/<commit>/<path>`)
 /// takes the blob it links to (`<repo>/blobs/<hash>`) with it, and the links to that blob at the
 /// same path in the repo's other snapshots: left dangling, `hf cache scan` calls the repo corrupt.
@@ -4070,38 +3973,6 @@ fn remove_model_file(f: &Path) -> io::Result<()> {
         return fs::remove_file(&blob);
     }
     fs::remove_file(f)
-}
-
-/// Ollama's models: each manifest names its weights blob (a GGUF without the extension).
-fn ollama_models(dir: &Path, out: &mut Vec<PathBuf>) {
-    let mut manifests = Vec::new();
-    let mut stack = vec![(dir.join("manifests"), 0)];
-    while let Some((d, level)) = stack.pop() {
-        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
-            let p = e.path();
-            // host/namespace/model/tag
-            if p.is_dir() && level < 3 {
-                stack.push((p, level + 1));
-            } else if p.is_file() {
-                manifests.push(p);
-            }
-        }
-    }
-    manifests.sort();
-    for m in manifests {
-        let Some(json) = std::fs::read(&m)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        else {
-            continue;
-        };
-        let layers = json["layers"].as_array().into_iter().flatten();
-        for l in layers.filter(|l| l["mediaType"] == "application/vnd.ollama.image.model") {
-            if let Some(digest) = l["digest"].as_str() {
-                out.push(dir.join("blobs").join(digest.replace(':', "-")));
-            }
-        }
-    }
 }
 
 /// The sender a chat's agent hands its memory receipts to (its `remember`'s and its captures'):
@@ -4496,7 +4367,7 @@ mod tests {
         let part = |i: u32| dir.join(format!("Big-Q4_K_M-{i:05}-of-00003.gguf"));
         let listed = || {
             let mut out = Vec::new();
-            model_files(&dir, 0, &mut out);
+            larch_fetch::model_files(&dir, 0, &mut out);
             out
         };
         fs::write(part(1), b"").unwrap();

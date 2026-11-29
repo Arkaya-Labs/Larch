@@ -3339,6 +3339,7 @@ dependencies = [
  "larch-kernels",
  "larch-model",
  "larch-records",
+ "larch-sys",
  "serde",
  "serde_json",
  "win32job",

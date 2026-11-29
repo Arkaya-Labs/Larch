@@ -81,6 +81,45 @@ larch serve -m <dir>/m4.gguf
 
 Endpoints, request fields and authentication are in [HTTP API](api.md).
 
+`-m` takes a path or a name, such as an Ollama model like `qwen3.5:9b`: see
+[Models you already have](models.md#where-to-get-models).
+
+## Launch
+
+One command runs a coding agent on a local model:
+
+```sh
+larch launch claude -m qwen3.5:9b
+```
+
+`larch launch` uses the `larch serve` already listening on the port. If none is running, it starts one with
+`-m` and stops it when the agent exits. It then runs the agent with the settings that point it at the
+server. It never edits the agent's own configuration files. Ctrl-C reaches the agent, which stops its
+turn, and leaves the server running. The server's log goes to `logs/serve-<port>.log` in Larch's data
+folder, so it does not draw over the agent's screen.
+
+Run it again in another terminal and the second agent uses the same server, which serves both agents
+together. A server that `larch launch` started still stops when the agent it started for exits. For a
+server that agents come and go on, run `larch serve -m <model>` in a terminal of its own and launch
+agents without `-m`.
+
+| Agent | What it gets |
+|---|---|
+| `claude` (Claude Code) | `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN` and the three `ANTHROPIC_DEFAULT_*_MODEL` variables, set to the served model |
+| `codex` (Codex CLI) | Refused for now. Codex speaks only OpenAI's Responses API, which `larch serve` doesn't serve yet |
+| `opencode` | A `larch` provider through `OPENCODE_CONFIG_CONTENT` |
+
+| Option | Effect |
+|---|---|
+| `-m <model>` | The model to serve when no server is running, as `serve -m` takes it. With a server running, it must be the model that server serves |
+| `--port <n>` | The port of the server to use or start. The default is `8080` |
+| `-- <args>` | Passed to the agent |
+
+`LARCH_API_KEY`, when set, is sent to the server and handed to the agent. Anthropic doesn't endorse
+or support routing Claude Code to non-Claude models through a gateway
+([its words](https://code.claude.com/docs/en/llm-gateway)), and the agent's quality depends on the
+model you choose.
+
 ## Benchmark
 
 `larch bench` runs a fixed workload and prints one summary line. With `--json`, it also writes the full
