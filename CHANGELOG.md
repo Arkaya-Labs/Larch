@@ -37,6 +37,9 @@ Fixes for the Mac install.
   memory (`LARCH_KV_DTYPE=f16` keeps f16). Its pool also takes 95 % of the room after the headroom,
   and a MoE whose weights map the file on Metal keeps 4 % of the GPU memory as headroom, not 5 %.
   The 35B MoE on a 24 GB Mac holds 75,920 tokens at its 32k context, not 33,520.
+- `larch serve` runs a new prompt at once beside other conversations' replies on a Mac, rather than
+  in 512-token pieces paced around them: an agent's next turn waits on its first token
+  (`LARCH_DECODE_SHARE` still sets the pacing).
 
 ### Engine
 - Mixture-of-experts models that keep some expert layers in system RAM beside an NVIDIA GPU run

@@ -912,8 +912,10 @@ pub(crate) struct Scheduler {
 /// Decode-only time after each prompt chunk that ran beside decode rows, as a share of that
 /// chunk's step. An MoE on Metal reads a prompt in one 2048-token chunk (2.2 s on the 35B on an
 /// M5), during which the chats already replying got no token (1 Nov Mac run). ponytail: fixed
-/// share, Mac-measured; make it adaptive (the newest chat's wait against the decoders') if agent
-/// benches disagree.
+/// share, Mac-measured. Agent replays disagree (29 Nov, M5, the 35B MoE, 4 agents: share 0 cut
+/// first-token p50 from 9.3 s to 3.5 s and wall time from 270 s to 240 s, decode 83 to 87 ms a
+/// token), so `larch serve` runs at 0; make it adaptive (the newest chat's wait against the
+/// decoders') if the app's chats need the same.
 const DECODE_SHARE: f64 = 0.25;
 
 /// The largest prompt chunk beside decode rows while pacing is on: 512 tokens is 0.63 s on the
@@ -930,13 +932,17 @@ impl Scheduler {
     /// Paces prompt chunks beside decode rows by [`DECODE_SHARE`] on Metal, where it was measured
     /// (CUDA's lane decides its own), and a pin read's chunks beside a chat's decode rows on every
     /// backend (a pinned document's read: nobody waits on it, a chat does; no other background
-    /// request is paced); `LARCH_DECODE_SHARE` overrides both.
-    pub(crate) fn pace_decode(&mut self, metal: bool) {
+    /// request is paced); `chat`, where set, replaces the chats' share on every backend, and
+    /// `LARCH_DECODE_SHARE` overrides both.
+    pub(crate) fn pace_decode(&mut self, metal: bool, chat: Option<f64>) {
         let set = std::env::var("LARCH_DECODE_SHARE")
             .ok()
             .and_then(|v| v.parse().ok())
             .filter(|v: &f64| v.is_finite() && *v >= 0.0);
-        self.decode_share = set.unwrap_or(if metal { DECODE_SHARE } else { 0.0 });
+        let chat = chat.filter(|v| v.is_finite() && *v >= 0.0);
+        self.decode_share = set
+            .or(chat)
+            .unwrap_or(if metal { DECODE_SHARE } else { 0.0 });
         self.pin_share = set.unwrap_or(DECODE_SHARE);
     }
 

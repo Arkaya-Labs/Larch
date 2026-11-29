@@ -715,6 +715,12 @@ pub struct EngineOptions {
     /// default) drops them as before. `larch serve` sets it: agents take turns, so the pool is
     /// short of the waiting ones while others run.
     pub kv_spill_bytes: usize,
+    /// The share of a prompt chunk's time that the decode rows beside it then run alone before
+    /// the next chunk (Metal paces chats this way by default; see the scheduler's
+    /// `DECODE_SHARE`). `Some(0.0)` runs prompts at once; `None` keeps the backend's default.
+    /// `LARCH_DECODE_SHARE` overrides both. `larch serve` sets 0: an agent waits on its whole
+    /// next turn, so the newest prompt's first token matters more than the others' token pace.
+    pub decode_share: Option<f64>,
     /// A power of two.
     pub ring_capacity: usize,
     /// Startup knob values (`--set k=v`).
@@ -889,6 +895,7 @@ impl EngineOptions {
             },
             kv_q8_below: None,
             kv_spill_bytes: 0,
+            decode_share: None,
             ring_capacity: larch_records::DEFAULT_CAPACITY,
             knob_overrides: Vec::new(),
             telemetry: TelemetryTier::T1,

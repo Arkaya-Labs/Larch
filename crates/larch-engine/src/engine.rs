@@ -2356,7 +2356,8 @@ impl Engine {
         e.sched.kv_spill_bytes = e.opts.kv_spill_bytes;
         e.sched.spill_bytes =
             spill_budget(e.s.device().props().ok().and_then(|p| host_available(&p)));
-        e.sched.pace_decode(backend == Backend::Metal);
+        e.sched
+            .pace_decode(backend == Backend::Metal, e.opts.decode_share);
         e.sched.pin_mark = e.opts.pin_mark.unwrap_or(crate::sched::PIN_MARK);
         e.sched.guess_max = guess_max(&e.opts, e.loaded.as_ref().expect("loaded engine"));
         e.sched.configure_prefix_cache(if cache_compatible {

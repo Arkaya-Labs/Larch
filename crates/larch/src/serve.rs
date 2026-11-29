@@ -202,6 +202,11 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
     // Agents take turns, so the pool is short of the waiting ones while others run: their KV moves
     // to disk instead of going, and comes back for their next turn.
     load.kv_spill_bytes = KV_SPILL_BYTES;
+    // An agent waits on its whole next turn, so a new prompt runs at once beside the others'
+    // replies rather than in paced pieces: on a 24 GB Mac four agents' first-token p50 fell from
+    // 9.3 s to 3.5 s and the replay's wall time by 11 % (29 Nov 2026). LARCH_DECODE_SHARE still
+    // chooses.
+    load.decode_share = Some(0.0);
     // Bound before the weights load, so a taken port fails at once: under the supervisor a bind
     // that failed after the load would reload the whole model on every restart.
     let listener = TcpListener::bind((opts.host.as_str(), opts.port))?;
