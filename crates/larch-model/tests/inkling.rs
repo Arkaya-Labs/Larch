@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use larch_kernels::{Buffer, CPU, DType, Device, KvPool, Stream, Tensor};
 use larch_model::gguf::Gguf;
 use larch_model::oracle::{self, Dump, Top, compare};
-use larch_model::{Inkling, InklingCfg, Model, StateBatch, StepBatch, Tokenizer, tiny};
+use larch_model::{EmbedRun, Inkling, InklingCfg, Model, StateBatch, StepBatch, Tokenizer, tiny};
 use larch_records::LoadError;
 
 /// Rows a step may hold; positions a sequence may reach (blocks of [`BLOCK`]); sequences.
@@ -120,6 +120,11 @@ impl Run {
 
     /// One step over `parts` (decode parts first), the logits of every row.
     fn step(&mut self, parts: &[Part]) -> Vec<Vec<f32>> {
+        self.step_embeds(parts, &[])
+    }
+
+    /// [`Run::step`] with the rows `embeds` names fed an image's rows ([`Model::forward_embeds`]).
+    fn step_embeds(&mut self, parts: &[Part], embeds: &[EmbedRun]) -> Vec<Vec<f32>> {
         let per = self.ctx / BLOCK;
         let table = |slot: i32| (0..per as i32).map(move |b| slot * per as i32 + b);
         let slot_of = |slot: i32, p: i32| {
@@ -202,10 +207,21 @@ impl Run {
         let ring = (&state_slots, &state_lens, &pos, &kv_slots, per as usize);
         let (sl, ln, ps, ks, w) = ring;
         self.model.state_rows(&self.s, sl, ln, ps, ks, w).unwrap();
-        if let Err(e) = self
-            .model
-            .forward_state(&self.s, &batch, &state, &pool, &logits, None)
-        {
+        let r = match embeds {
+            [] => self
+                .model
+                .forward_state(&self.s, &batch, &state, &pool, &logits, None),
+            _ => (self.model).forward_embeds(
+                &self.s,
+                &batch,
+                Some(&state),
+                &pool,
+                &logits,
+                None,
+                embeds,
+            ),
+        };
+        if let Err(e) = r {
             panic!("forward: {e:?}: {}", larch_kernels::last_error());
         }
         let mut l = vec![0f32; (rows * vocab) as usize];
@@ -704,4 +720,179 @@ fn gguf_matches_llama_cpp() {
         a.max_kl
     );
     assert!(r.passes(bound), "misses llama.cpp's gate");
+}
+
+/// The image gate for Inkling 2 Mini against a `llama-logits --mmproj` dump (sequential positions, each
+/// image in a message block of its own): larch's projector rows against llama.cpp's, and every row's
+/// logits with the image rows fed in 64-row chunks. LARCH_VISION_ORACLE holds reference.jsonl (its
+/// embedding files beside it), the images it names and bounds.json; LARCH_VISION_MODEL and
+/// LARCH_VISION_MMPROJ the files, LARCH_VISION_DEVICE the device (0 by default; -1 the CPU
+/// reference). With LARCH_VISION_MUTATION one step breaks on purpose and the gate must fail:
+/// `normalization` (ImageNet's mean and std for 0.5), `offset` (the image one row late).
+#[test]
+#[ignore = "needs Inkling 2 Mini, its projector and a llama-logits dump: LARCH_VISION_*"]
+fn inkling_image_oracle() {
+    use larch_model::inkling_vision::{InklingPixels, InklingVision};
+    use larch_model::oracle::IMAGE_ROW;
+    use larch_model::vision::Image;
+
+    let var =
+        |k: &str| PathBuf::from(std::env::var(k).unwrap_or_else(|_| panic!("{k} is not set")));
+    let (dir, model, mmproj) = (
+        var("LARCH_VISION_ORACLE"),
+        var("LARCH_VISION_MODEL"),
+        var("LARCH_VISION_MMPROJ"),
+    );
+    let device: i32 = std::env::var("LARCH_VISION_DEVICE").map_or(0, |v| v.parse().unwrap());
+    let mutation = std::env::var("LARCH_VISION_MUTATION").ok();
+    let bounds: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("bounds.json")).unwrap()).unwrap();
+    let f = |a: &str, b: &str| {
+        bounds[a][b]
+            .as_f64()
+            .unwrap_or_else(|| panic!("bounds.json: {a}.{b}"))
+    };
+    let (min_cos, max_abs) = (f("embd", "min_cos"), f("embd", "max_abs"));
+    let (bound, margin) = (f("logits", "bound"), f("logits", "margin"));
+    let (text_bound, text_margin) = (f("logits_text", "bound"), f("logits_text", "margin"));
+    let d = Dump::read(
+        BufReader::new(File::open(dir.join("reference.jsonl")).unwrap()),
+        &oracle::sha256(&model).unwrap(),
+    )
+    .unwrap();
+    let longest = d.prompts.iter().map(|p| p.tokens.len()).max().unwrap() as i64;
+    let mut run = Run::on(&model, device, longest, 1);
+    let dm = i64::from(run.model.config().d_model);
+    let vision = InklingVision::load(&mmproj, run.s.device(), &run.s, dm as u32).unwrap();
+    let (mut worst_cos, mut worst_abs, mut encode_ms, mut encoded) = (1.0f64, 0.0f64, 0.0, 0usize);
+    let mut rows: Vec<Vec<Top>> = Vec::new();
+    for (pi, p) in d.prompts.iter().enumerate() {
+        let mut held = Vec::new();
+        for im in &p.images {
+            let file = im.file.strip_suffix(".oracle.png").unwrap_or(&im.file);
+            let bytes = std::fs::read(dir.join(file)).unwrap();
+            let rgb = Image::new(bytes.into()).unwrap().decode().unwrap();
+            let mut cfg = *vision.config();
+            if mutation.as_deref() == Some("normalization") {
+                (cfg.mean, cfg.std) = ([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]);
+            }
+            let px = InklingPixels::new(&rgb, &cfg);
+            assert_eq!(px.tokens(&cfg) as usize, im.n, "prompt {pi}: {}", im.file);
+            let buf = Buffer::alloc(run.s.device(), (im.n as i64 * dm * 4) as u64).unwrap();
+            let out = Tensor::new(&buf, 0, DType::F32, &[im.n as i64, dm]).unwrap();
+            let t0 = larch_kernels::Event::record(&run.s).unwrap();
+            vision.encode(&run.s, &px, &out).unwrap();
+            let t1 = larch_kernels::Event::record(&run.s).unwrap();
+            let mut got = vec![0f32; im.n * dm as usize];
+            run.s.download(&buf, 0, &mut got).unwrap();
+            encode_ms += t0.elapsed_ns(&t1).unwrap() as f64 / 1e6;
+            encoded += im.n;
+            let want: Vec<f32> = std::fs::read(dir.join(&im.embd))
+                .unwrap()
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect();
+            assert_eq!(want.len(), got.len());
+            for (g, w) in got
+                .chunks_exact(dm as usize)
+                .zip(want.chunks_exact(dm as usize))
+            {
+                let n = |x: &[f32]| x.iter().map(|a| f64::from(*a).powi(2)).sum::<f64>().sqrt();
+                let dot: f64 = g
+                    .iter()
+                    .zip(w)
+                    .map(|(a, b)| f64::from(*a) * f64::from(*b))
+                    .sum();
+                worst_cos = worst_cos.min(dot / (n(g) * n(w)));
+                let abs = g.iter().zip(w).map(|(a, b)| f64::from(a - b).abs());
+                worst_abs = abs.fold(worst_abs, f64::max);
+            }
+            held.push((im, buf));
+        }
+        run.model.reset_state(&run.s, 0).unwrap();
+        let toks: Vec<i32> = (p.tokens.iter())
+            .map(|&t| if t == IMAGE_ROW { 0 } else { t as i32 })
+            .collect();
+        let mut out_rows = Vec::new();
+        for start in (0..toks.len()).step_by(ROWS as usize) {
+            let end = (start + ROWS as usize).min(toks.len());
+            let runs: Vec<EmbedRun> = held
+                .iter()
+                .flat_map(|(im, buf)| {
+                    let (lo, hi) = (im.at.max(start), (im.at + im.n).min(end));
+                    let table = Tensor::new(buf, 0, DType::F32, &[im.n as i64, dm]).unwrap();
+                    let run = |at: usize, from: usize, n: usize| EmbedRun {
+                        row: (at - start) as u32,
+                        table: table.rows(from as i64, n as i64).unwrap(),
+                        ids: vision.ids(n as u32).unwrap(),
+                    };
+                    let first = lo.saturating_sub(im.at);
+                    match () {
+                        _ if lo >= hi => Vec::new(),
+                        // One row late: each row reads the one before it (the first its own).
+                        _ if mutation.as_deref() == Some("offset") && first == 0 => {
+                            let mut v = vec![run(lo, 0, 1)];
+                            if hi - lo > 1 {
+                                v.push(run(lo + 1, 0, hi - lo - 1));
+                            }
+                            v
+                        }
+                        _ if mutation.as_deref() == Some("offset") => {
+                            vec![run(lo, first - 1, hi - lo)]
+                        }
+                        _ => vec![run(lo, first, hi - lo)],
+                    }
+                })
+                .collect();
+            let part = prefill(0, start as i32, &toks[start..end]);
+            out_rows.extend(run.step_embeds(&[part], &runs).iter().map(|l| top64(l)));
+        }
+        rows.push(out_rows);
+    }
+    let r = compare(&d, &rows, margin).unwrap();
+    let td = oracle::text_only(&d);
+    let trows: Vec<Vec<Top>> = (d.prompts.iter().zip(&rows))
+        .map(|(p, r)| {
+            oracle::text_positions(p)
+                .into_iter()
+                .map(|i| r[i].clone())
+                .collect()
+        })
+        .collect();
+    let tr = compare(&td, &trows, text_margin).unwrap();
+    let (a, t) = (&r.all, &tr.all);
+    eprintln!(
+        "inkling image gate: {} prompts, {encoded} image rows (encode {:.3} ms/row); embeddings min cos \
+         {worst_cos:.6} (bound {min_cos}), max abs {worst_abs:.4} (bound {max_abs}); all rows: KL mean {:.3e} p99 \
+         {:.3e} (bound {bound:.3e}), decisive top-1 {:.4} of {}; text rows: KL mean {:.3e} p99 {:.3e} (bound \
+         {text_bound:.3e}), decisive top-1 {:.4} of {}",
+        d.prompts.len(),
+        encode_ms / encoded.max(1) as f64,
+        a.mean_kl,
+        a.p99_kl,
+        a.decisive_top1_rate(),
+        a.decisive,
+        t.mean_kl,
+        t.p99_kl,
+        t.decisive_top1_rate(),
+        t.decisive,
+    );
+    let (embd_ok, all_ok, text_ok) = (
+        worst_cos >= min_cos && worst_abs <= max_abs,
+        r.passes(bound),
+        tr.passes(text_bound),
+    );
+    if let Some(m) = mutation {
+        eprintln!(
+            "mutation {m}: embeddings pass {embd_ok}, all rows pass {all_ok}, text rows pass {text_ok}"
+        );
+        assert!(
+            !(embd_ok && all_ok && text_ok),
+            "the gate missed the mutation {m}"
+        );
+        return;
+    }
+    assert!(text_ok, "text logits past their bound");
+    assert!(embd_ok, "embeddings past their bounds");
+    assert!(all_ok, "logits past the oracle's bound");
 }

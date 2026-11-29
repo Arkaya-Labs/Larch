@@ -262,19 +262,32 @@ impl QwenPixels {
 /// y · gx + x: ggml_interpolate's bilinear with aligned corners in the same f32 expressions, and
 /// `src` itself at its own size (llama.cpp skips the resize there).
 pub fn position_grid(src: &[f32], side: usize, e: usize, gx: usize, gy: usize) -> Vec<f32> {
+    position_grid_with(src, side, e, gx, gy, true)
+}
+
+/// [`position_grid`] with aligned corners, or without: ggml's half-pixel centres (Inkling 2's).
+pub fn position_grid_with(
+    src: &[f32],
+    side: usize,
+    e: usize,
+    gx: usize,
+    gy: usize,
+    aligned: bool,
+) -> Vec<f32> {
     if (gx, gy) == (side, side) {
         return src.to_vec();
     }
-    let scale = |out: usize| match out > 1 && side > 1 {
+    let scale = |out: usize| match aligned && out > 1 && side > 1 {
         true => (out - 1) as f32 / (side - 1) as f32,
         false => out as f32 / side as f32,
     };
+    let offset = if aligned { 0.0 } else { 0.5 };
     // Per output index: the two source indices and the weight of the second.
     let taps = |out: usize| -> Vec<(usize, usize, f32)> {
         let sf = scale(out);
         (0..out)
             .map(|i| {
-                let v = i as f32 / sf;
+                let v = (i as f32 + offset) / sf - offset;
                 let f = v.floor() as i64;
                 let last = side as i64 - 1;
                 let (i0, i1) = (f.clamp(0, last), (f + 1).clamp(0, last));
@@ -629,9 +642,9 @@ impl QwenVision {
 /// activations are in the projector's scratch.
 #[derive(Debug)]
 pub struct EncodeJob {
-    gx: u32,
-    gy: u32,
-    layer: u32,
+    pub(crate) gx: u32,
+    pub(crate) gy: u32,
+    pub(crate) layer: u32,
 }
 
 impl EncodeJob {

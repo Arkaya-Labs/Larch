@@ -203,14 +203,15 @@ pub const VISION_MAX_CONTEXT: u32 = 16_384;
 
 /// The same with a Qwen3-VL projector (Qwen 3.5), whose model keeps 12 KiB of KV a token where
 /// InternVL3.5's keeps 112: about 40 screenshots of 1,280 x 720 (920 rows each) with their chat. The
-/// fit halves it down to [`VISION_MIN_CONTEXT`] where the KV pool cannot hold it.
+/// fit halves it down to [`VISION_MIN_CONTEXT`] where the KV pool cannot hold it. Inkling 2's
+/// projector asks the same: its model's sliding-window layers keep a window, not the context.
 pub const QWEN_VISION_MAX_CONTEXT: u32 = 65_536;
 
 /// The least context an engine with projector `v` asks for.
 pub(crate) fn vision_context(v: &ProjectorConfig) -> u32 {
     match v {
         ProjectorConfig::InternVl(_) => VISION_MAX_CONTEXT,
-        ProjectorConfig::Qwen(_) => QWEN_VISION_MAX_CONTEXT,
+        ProjectorConfig::Qwen(_) | ProjectorConfig::Inkling(_) => QWEN_VISION_MAX_CONTEXT,
     }
 }
 

@@ -1603,7 +1603,7 @@ impl Loaded {
                 let unit = u64::from(config.max_unit_rows()) * row;
                 let slots = match config {
                     ProjectorConfig::InternVl(_) => TILE_SLOTS,
-                    ProjectorConfig::Qwen(_) => IMAGE_SLOTS,
+                    ProjectorConfig::Qwen(_) | ProjectorConfig::Inkling(_) => IMAGE_SLOTS,
                 };
                 Some(VisionRt {
                     tiles: alloc(dev, slots as u64 * unit, partial.startup)?,

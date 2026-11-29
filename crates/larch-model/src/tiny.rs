@@ -743,6 +743,16 @@ pub const QWEN_VIT_FFN: u64 = 256;
 pub const QWEN_VIT_LAYERS: u32 = 2;
 pub const QWEN_HEADS: u32 = 2;
 pub const QWEN_POS_SIDE: u32 = 6;
+/// [`Projector::inkling`]'s widths and geometry.
+pub const INKLING_VIT: u64 = 128;
+pub const INKLING_VIT_FFN: u64 = 256;
+pub const INKLING_VIT_LAYERS: u32 = 2;
+pub const INKLING_HEADS: u32 = 2;
+pub const INKLING_POS_SIDE: u32 = 4;
+pub const INKLING_PATCH: u32 = 8;
+/// The merger's middle width ([`Projector::inkling`]'s mm.1 output), not 4 x the ViT's, so a test
+/// sees the two apart.
+pub const INKLING_MM_MID: u64 = 256;
 
 impl Projector {
     pub fn new(d_model: u32, seed: u64) -> Projector {
@@ -889,6 +899,91 @@ impl Projector {
                 "clip.vision.is_deepstack_layers".into(),
                 Value::Arr(vec![Value::Bool(false); QWEN_VIT_LAYERS as usize]),
             ),
+        ];
+        Projector { tensors, kv }
+    }
+
+    /// A generated Inkling 2 projector (`inkling2v`): 8-pixel patches, a 4 x 4 position grid (32-pixel
+    /// `image_size`), a CLS token, a 128-wide ViT of two layers with two heads of 64 and layer scales,
+    /// a merger without biases, and an output `d_model` wide; tensors as [`Projector::new`]'s, the type
+    /// under `clip.vision` and no `use_gelu`, as the real file has them.
+    pub fn inkling(d_model: u32, seed: u64) -> Projector {
+        let mut rng = Rng(seed);
+        let mut h = |scale: i64| {
+            let k = (rng.next() % (1024 * scale as u64 + 1)) as i64 - 512 * scale;
+            k as f32 / 1024.0
+        };
+        let side = u64::from(INKLING_POS_SIDE);
+        let (e, f, dm, p) = (
+            INKLING_VIT,
+            INKLING_VIT_FFN,
+            u64::from(d_model),
+            u64::from(INKLING_PATCH),
+        );
+        let mut tensors = Vec::new();
+        let mut put = |name: String, dims: Vec<u64>, scale: i64, f16: bool| {
+            let len = dims.iter().product::<u64>() as usize;
+            tensors.push((name, dims, (0..len).map(|_| h(scale)).collect(), f16));
+        };
+        put("v.patch_embd.weight".into(), vec![p, p, 3, e], 1, true);
+        put("v.class_embd".into(), vec![e], 1, false);
+        put("v.class_position_embd.weight".into(), vec![e], 1, false);
+        put(
+            "v.position_embd.weight".into(),
+            vec![e, side * side],
+            1,
+            false,
+        );
+        put("v.pre_ln.weight".into(), vec![e], 2, false);
+        put("v.pre_ln.bias".into(), vec![e], 1, false);
+        for l in 0..INKLING_VIT_LAYERS {
+            let b = |s: &str| format!("v.blk.{l}.{s}");
+            for (name, rows, cols) in [
+                ("attn_q", e, e),
+                ("attn_k", e, e),
+                ("attn_v", e, e),
+                ("attn_out", e, e),
+                ("ffn_up", f, e),
+                ("ffn_down", e, f),
+            ] {
+                put(b(&format!("{name}.weight")), vec![cols, rows], 1, true);
+                put(b(&format!("{name}.bias")), vec![rows], 1, false);
+            }
+            for name in ["ln1", "ln2"] {
+                put(b(&format!("{name}.weight")), vec![e], 2, false);
+                put(b(&format!("{name}.bias")), vec![e], 1, false);
+            }
+            put(b("ls1.weight"), vec![e], 2, false);
+            put(b("ls2.weight"), vec![e], 2, false);
+        }
+        put("mm.1.weight".into(), vec![4 * e, INKLING_MM_MID], 1, true);
+        put("mm.2.weight".into(), vec![INKLING_MM_MID, dm], 1, true);
+        let u = Value::U32;
+        let f3 = |a: [f32; 3]| Value::Arr(a.iter().map(|&v| Value::F32(v)).collect());
+        let kv = vec![
+            ("general.architecture".into(), Value::Str("clip".into())),
+            ("clip.has_vision_encoder".into(), Value::Bool(true)),
+            ("clip.vision.projection_dim".into(), u(d_model)),
+            (
+                "clip.vision.image_size".into(),
+                u(INKLING_POS_SIDE * INKLING_PATCH),
+            ),
+            ("clip.vision.patch_size".into(), u(INKLING_PATCH)),
+            ("clip.vision.embedding_length".into(), u(e as u32)),
+            ("clip.vision.feed_forward_length".into(), u(f as u32)),
+            ("clip.vision.block_count".into(), u(INKLING_VIT_LAYERS)),
+            ("clip.vision.attention.head_count".into(), u(INKLING_HEADS)),
+            ("clip.vision.image_mean".into(), f3([0.5; 3])),
+            ("clip.vision.image_std".into(), f3([0.5; 3])),
+            (
+                "clip.vision.projector_type".into(),
+                Value::Str("inkling2v".into()),
+            ),
+            (
+                "clip.vision.attention.layer_norm_epsilon".into(),
+                Value::F32(1e-5),
+            ),
+            ("clip.vision.spatial_merge_size".into(), u(2)),
         ];
         Projector { tensors, kv }
     }
