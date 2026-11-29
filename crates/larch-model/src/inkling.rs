@@ -988,8 +988,10 @@ impl Inkling {
 
     /// mmvq_id over every row at once, so a backend can group a prefill's pairs by expert and read each expert once
     /// (Metal's tensor tile from 4 pairs an expert: NVFP4 gate-up [2,304, 2,304] at 512 rows 46.6 -> 4.1 ms). A
-    /// grouped span rounds its rows otherwise than their decode. A draft check's 16 rows stay per pair on Metal
-    /// (under 4 pairs an expert on average) and CUDA (under 33 rows); the CPU reference runs per pair at any count.
+    /// grouped step rounds its rows otherwise than their decode, as the 35B's do: so does a decode row that shares a
+    /// step with another chat's prefill chunk. What keeps a draft check's rows per pair is the backend's check mode
+    /// (Metal's after mmvq_verify), not their count: Inkling's check steps must turn it on when it gains a drafter.
+    /// The CPU reference runs per pair at any count.
     fn experts(
         &self,
         s: &Stream,
