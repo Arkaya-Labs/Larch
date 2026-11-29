@@ -25,6 +25,8 @@ Fixes for the Mac install.
   sets the default.
 - A thinking model's reasoning streams as it is written: OpenAI `reasoning_content` deltas and
   Anthropic `thinking` blocks, so clients no longer wait in silence through a long think.
+- `/v1/completions` returns the think block its prompt opens as text, as llama-server and vLLM do,
+  so a thinking model's stream starts at its first token rather than after the whole block.
 
 ### Engine
 - Mixture-of-experts models that keep some expert layers in system RAM beside an NVIDIA GPU run
