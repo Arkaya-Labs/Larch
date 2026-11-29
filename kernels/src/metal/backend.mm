@@ -1651,13 +1651,15 @@ gdn_args gdn_arguments(const cpu::gdn_checked& c, const larch_gdn_state* state, 
 }
 
 // gdn_conv, and with parents gdn_conv_tree (vv_gdn_conv_tree).
+// tree: parents_i32 is the tree entry's (checked, never NULL), else ignored.
 larch_status conv_rows(const char* what, larch_stream* vs, const larch_tensor* x, const larch_tensor* w,
                        const larch_gdn_state* state, const larch_tensor* slots_i32, const larch_tensor* q_lens_i32,
-                       const larch_tensor* snap_slots_or_null, const larch_tensor* parents_i32, const larch_tensor* out) {
+                       const larch_tensor* snap_slots_or_null, bool tree, const larch_tensor* parents_i32,
+                       const larch_tensor* out) {
   return run(what, [&] {
     const cpu::gdn_checked c =
         cpu::check_gdn_conv(sizer(vs), x, w, state, slots_i32, q_lens_i32, snap_slots_or_null, out);
-    const view par = parents_i32 ? view(cpu::check_gdn_parents(sizer(vs), c, parents_i32)) : view();
+    const view par = tree ? view(cpu::check_gdn_parents(sizer(vs), c, parents_i32)) : view();
     const view xv = c.in, wv = c.w, o = c.out, st = c.state, slots = c.slots, lens = c.lens, snaps = c.snaps;
     writable(o);
     writable(st);
@@ -1680,14 +1682,15 @@ larch_status conv_rows(const char* what, larch_stream* vs, const larch_tensor* x
 larch_status gdn_conv(larch_stream* vs, const larch_tensor* x, const larch_tensor* w, const larch_gdn_state* state,
                        const larch_tensor* slots_i32, const larch_tensor* q_lens_i32,
                        const larch_tensor* snap_slots_or_null, const larch_tensor* out) {
-  return conv_rows("gdn_conv", vs, x, w, state, slots_i32, q_lens_i32, snap_slots_or_null, nullptr, out);
+  return conv_rows("gdn_conv", vs, x, w, state, slots_i32, q_lens_i32, snap_slots_or_null, false, nullptr, out);
 }
 
 larch_status gdn_conv_tree(larch_stream* vs, const larch_tensor* x, const larch_tensor* w, const larch_gdn_state* state,
                             const larch_tensor* slots_i32, const larch_tensor* q_lens_i32,
                             const larch_tensor* snap_slots_or_null, const larch_tensor* parents_i32,
                             const larch_tensor* out) {
-  return conv_rows("gdn_conv_tree", vs, x, w, state, slots_i32, q_lens_i32, snap_slots_or_null, parents_i32, out);
+  return conv_rows("gdn_conv_tree", vs, x, w, state, slots_i32, q_lens_i32, snap_slots_or_null, true, parents_i32,
+                   out);
 }
 
 larch_status gdn(larch_stream* vs, const larch_tensor* qkv, const larch_tensor* alpha, const larch_tensor* beta,
