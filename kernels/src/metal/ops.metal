@@ -2438,17 +2438,18 @@ template [[host_name("vv_attn_flash128")]] kernel decltype(attn_flash<128>) attn
 template [[host_name("vv_attn_flash256")]] kernel decltype(attn_flash<256>) attn_flash<256>;
 
 // attn_flash over q8_0 pages (the tensor API, M5): the same tiles, grid and online softmax, with each pool block
-// staged in threadgroup memory, since a q8_0 page is no f16 tensor. K stages as its int8 codes (exact in f16) and
-// S sums head_dim's 32-blocks one matmul each, scaled in f32 by that block's key scale, so S meets the decoded keys
-// unrounded, as the reference does. V stages decoded as f16, one rounding of each value like attn_flash's P. K and
-// V take turns in one block's space.
+// staged in threadgroup memory, since a q8_0 page is no f16 tensor. K and V stage decoded as f16 (one rounding of
+// each value, like attn_flash's P, and as llama.cpp's Metal flash attention dequantizes q8_0 K and V to half), so S
+// is one matmul a block. Summing head_dim's 32-blocks one matmul each with f32 key scales kept K unrounded, but
+// first-token time at 7k-22k positions was then about 2x f16 pages' (M5, the 35B MoE); revisit if an attention
+// tolerance needs K unrounded. K and V take turns in one block's space.
 template <int DK>
 kernel void attn_flash_q8(bytes_in q [[buffer(0)]], bytes_in kp [[buffer(1)]], bytes_in vp [[buffer(2)]],
                           bytes_in bt [[buffer(3)]], bytes_in lens [[buffer(4)]], bytes_in start [[buffer(5)]],
                           device uchar* out [[buffer(6)]], constant attn_args& a [[buffer(7)]],
                           uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
   constexpr uint BR = DK > 128 ? ATTN_FLASH_ROWS256 : ATTN_FLASH_ROWS, BT = ATTN_FLASH_BLOCK, LQ = DK + 8;
-  constexpr uint LS = BT + 1, LP = BT + 8, NT = ATTN_FLASH_SG * 32, TPR = NT / BR, CPT = BT / TPR, NB = DK / 32;
+  constexpr uint LS = BT + 1, LP = BT + 8, NT = ATTN_FLASH_SG * 32, TPR = NT / BR, CPT = BT / TPR;
   static_assert(NT % BR == 0 && BT % TPR == 0 && TPR <= 32 && DK % 32 == 0, "attn_flash's tiles, whole blocks");
   uint t = tg.x, s = 0, first = 0, len = 0;
   for (; s < a.seqs; ++s, first += len, t -= (len + BR - 1) / BR) {
@@ -2463,9 +2464,8 @@ kernel void attn_flash_q8(bytes_in q [[buffer(0)]], bytes_in kp [[buffer(1)]], b
 
   threadgroup half4 qs4[BR * LQ / 4];
   threadgroup half* qs = (threadgroup half*)qs4;
-  threadgroup half4 cs4[BT * LQ / 4];  // a block's K codes, then its decoded V
+  threadgroup half4 cs4[BT * LQ / 4];  // a block's decoded K, then its decoded V
   threadgroup half* cs = (threadgroup half*)cs4;
-  threadgroup float ks_[NB * BT];      // key j's scale of 32-block b at b * BT + j (0 past the block's slots)
   threadgroup float ss[BR * LS], rescale[BR];
   threadgroup half ps[BR * LP];
   threadgroup uint moved[2];
@@ -2484,6 +2484,7 @@ kernel void attn_flash_q8(bytes_in q [[buffer(0)]], bytes_in kp [[buffer(1)]], b
                                                matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<qk_desc, execution_simdgroups<ATTN_FLASH_SG>> qk;
   matmul2d<pv_desc, execution_simdgroups<ATTN_FLASH_SG>> pv;
+  const tg_t qt(qs, dextents<int, 2>(int(a.hd), int(BR)), array<int, 2>({1, int(LQ)}));
   auto o = pv.template get_destination_cooperative_tensor<tg_t, tg_t, float>();
 #pragma unroll
   for (uint16_t i = 0; i < o.get_capacity(); ++i)
@@ -2498,43 +2499,25 @@ kernel void attn_flash_q8(bytes_in q [[buffer(0)]], bytes_in kp [[buffer(1)]], b
     threadgroup_barrier(mem_flags::mem_threadgroup);  // Q staged, or every simdgroup done with the last block's V
     for (uint i = tid; i < BT * DK / 8; i += NT) {    // 8 dims an item, within one block
       const uint j = i / (DK / 8), d = i % (DK / 8) * 8;
-      half4 c0 = half4(0), c1 = half4(0);
-      float kscale = 0.0f;
-      if (j < n && d < a.hd) {
-        const bytes_in b = kv_pages<true>::block(kp, slot0 + j, kvh, d, a);
-        c0 = half4(char4(*(device const packed_char4*)(b + 2 + d % 32)));
-        c1 = half4(char4(*(device const packed_char4*)(b + 6 + d % 32)));
-        kscale = h16(b);
-      }
-      cs4[(j * LQ + d) / 4] = c0;
-      cs4[(j * LQ + d) / 4 + 1] = c1;
-      if (d % 32 == 0) ks_[d / 32 * BT + j] = kscale;
+      float4 k0 = float4(0), k1 = float4(0);
+      if (j < n && d < a.hd) kv_pages<true>::load8(kp, slot0 + j, kvh, d, a, k0, k1);
+      cs4[(j * LQ + d) / 4] = half4(k0);
+      cs4[(j * LQ + d) / 4 + 1] = half4(k1);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     auto sc = qk.template get_destination_cooperative_tensor<tg_t, tg_t, float>();
 #pragma unroll
     for (uint16_t i = 0; i < sc.get_capacity(); ++i)
       if (sc.is_valid_element(i)) sc[i] = 0.0f;
-#pragma unroll
-    for (uint b = 0; b < NB; ++b) {  // S += (Q_b C_b^T) diag(key scales of b)
-      auto sb = qk.template get_destination_cooperative_tensor<tg_t, tg_t, float>();
-#pragma unroll
-      for (uint16_t i = 0; i < sb.get_capacity(); ++i)
-        if (sb.is_valid_element(i)) sb[i] = 0.0f;
-      const tg_t qb(qs + 32 * b, dextents<int, 2>(32, int(BR)), array<int, 2>({1, int(LQ)}));
-      const tg_t kb(cs + 32 * b, dextents<int, 2>(32, int(n)), array<int, 2>({1, int(LQ)}));
-      qk.run(qb, kb, sb);
-#pragma unroll
-      for (uint16_t i = 0; i < sc.get_capacity(); ++i)
-        if (sc.is_valid_element(i)) sc[i] += sb[i] * ks_[b * BT + uint(sb.get_multidimensional_index(i)[0])];
-    }
+    const tg_t kt(cs, dextents<int, 2>(int(a.hd), int(n)), array<int, 2>({1, int(LQ)}));
+    qk.run(qt, kt, sc);
 #pragma unroll
     for (uint16_t i = 0; i < sc.get_capacity(); ++i)
       if (sc.is_valid_element(i)) {
         const auto at_i = sc.get_multidimensional_index(i);
         ss[at_i[1] * LS + at_i[0]] = sc[i];
       }
-    threadgroup_barrier(mem_flags::mem_threadgroup);  // S stored, and every simdgroup done with the K codes
+    threadgroup_barrier(mem_flags::mem_threadgroup);  // S stored, and every simdgroup done with K
     if (tid == 0) moved[(step + 1) % 2] = 0;
     for (uint i = tid; i < BT * DK / 8; i += NT) {  // V takes K's place, decoded
       const uint j = i / (DK / 8), d = i % (DK / 8) * 8;
