@@ -8,6 +8,7 @@ use larch_model::{
     DflashDrafter, DraftCache, MTP_GUESSES, Model, MtpCache, MtpDrafter, Taps, Transformer,
 };
 
+use crate::MAX_GUESSES;
 use crate::guard;
 use crate::sched::Namespace;
 
@@ -231,6 +232,18 @@ impl Draft {
     /// less the anchor, the MTP block's chain length.
     pub(crate) fn guesses(&self, asked: u32) -> u32 {
         drafted(asked, self.block())
+    }
+
+    /// [`Draft::guesses`] where checks may be draft trees: a tree is as deep as the block but may
+    /// be wider, so a tree drafter's cap is `asked` (0: [`MAX_GUESSES`]).
+    pub(crate) fn tree_guesses(&self, asked: u32) -> u32 {
+        match &self.kind {
+            Kind::Dflash { d, .. } if d.grows_trees() => match asked {
+                0 => MAX_GUESSES,
+                n => n.min(MAX_GUESSES),
+            },
+            _ => self.guesses(asked),
+        }
     }
 
     /// A DFlash drafter's block rows; None for the MTP block.

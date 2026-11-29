@@ -668,6 +668,12 @@ impl DflashDrafter {
         self.sh.block
     }
 
+    /// Whether it grows draft trees ([`DflashDrafter::propose_tree`]): a DFlash2 drafter, whose
+    /// tree may hold more rows than its block (its depth is the block's).
+    pub fn grows_trees(&self) -> bool {
+        self.sh.v2.is_some() && self.v2.is_some()
+    }
+
     /// What its header says.
     pub fn shape(&self) -> &DraftShape {
         &self.sh

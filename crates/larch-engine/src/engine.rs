@@ -87,12 +87,13 @@ pub(crate) fn state_spares(checks: u32, chats: u32) -> u32 {
     checks.min(chats)
 }
 
-/// [`guess_count`] for a loaded model.
-fn guess_max(opts: &EngineOptions, loaded: &Loaded) -> usize {
-    let drafted = loaded
-        .draft
-        .as_ref()
-        .map(|d| d.guesses(opts.drafter_guesses));
+/// [`guess_count`] for a loaded model whose checks may be draft trees where `trees`.
+fn guess_max(opts: &EngineOptions, loaded: &Loaded, trees: bool) -> usize {
+    let asked = opts.drafter_guesses;
+    let drafted = (loaded.draft.as_ref()).map(|d| match trees {
+        true => d.tree_guesses(asked),
+        false => d.guesses(asked),
+    });
     guess_count(opts, drafted, loaded.model.state_slots() > 0) as usize
 }
 
@@ -2331,7 +2332,8 @@ impl Engine {
         e.sched.set_state_slots(state_slots);
         e.sched.pace_decode(backend == Backend::Metal);
         e.sched.pin_mark = e.opts.pin_mark.unwrap_or(crate::sched::PIN_MARK);
-        e.sched.guess_max = guess_max(&e.opts, e.loaded.as_ref().expect("loaded engine"));
+        let trees = e.sched.trees;
+        e.sched.guess_max = guess_max(&e.opts, e.loaded.as_ref().expect("loaded engine"), trees);
         e.sched.guess_chats = e.loaded.as_ref().expect("loaded engine").guess_chats as usize;
         e.sched.configure_prefix_cache(if cache_compatible {
             e.opts.prefix_cache_blocks
@@ -3817,7 +3819,7 @@ impl Engine {
             loaded.info.caps.device_sample = old_caps.device_sample;
             self.sched.reset_pool(loaded.info.deployment.kv_pool_blocks);
             self.sched.set_state_slots(loaded.model.state_slots());
-            self.sched.guess_max = guess_max(&opts, &loaded);
+            self.sched.guess_max = guess_max(&opts, &loaded, self.sched.trees);
             self.sched.guess_chats = loaded.guess_chats as usize;
             self.sched.configure_prefix_cache(if cache_compatible {
                 opts.prefix_cache_blocks
@@ -12656,14 +12658,19 @@ mod tests {
                 let mut reqs = prompts(seed);
                 reqs.push(Request::new(prompts(seed + 7)[2].prompt.clone(), 200));
                 let (plain, _) = run(arch, false, 0, Box::new(PromptLookup), &reqs);
-                let draft = Some(Drafted::Dflash2(7));
+                let draft = Some(Drafted::Dflash2(15));
                 let (mut e, h) = engine_with(arch, 0, Box::new(PromptLookup), 0, false, draft);
                 (e.sched.trees, e.sched.tree_min) = (true, 7);
+                // A tree may be wider than the drafter's block: its checks take up to 15 guesses.
+                let loaded = e.loaded.as_ref().unwrap();
+                e.sched.guess_max = crate::engine::guess_max(&e.opts, loaded, true);
+                assert_eq!(e.sched.guess_max, crate::MAX_GUESSES as usize, "{arch:?}");
                 let hs: Vec<_> = reqs.iter().map(|r| h.submit(r.clone()).unwrap()).collect();
                 let out = drive(&mut e, &hs);
                 same(&out, &plain);
                 let t = &e.sched.tot;
                 assert!(t.tree_rounds > 0, "{arch:?}: {t:?}");
+                assert!(t.guess_k[8..].iter().any(|&n| n > 0), "{arch:?}: {t:?}");
             }
         }
 
