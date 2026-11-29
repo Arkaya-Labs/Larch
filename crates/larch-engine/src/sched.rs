@@ -1815,7 +1815,8 @@ impl Scheduler {
         match state {
             Some(state) => p.host = Some(state),
             None => {
-                self.drop_parked(session, &mut 0);
+                let slot = self.drop_parked(session, &mut 0);
+                self.free_slots.extend(slot);
             }
         }
     }
@@ -1831,7 +1832,7 @@ impl Scheduler {
     }
 
     /// Drops `session`'s parked sequence whole, a Demand reclaim of its blocks (counted in
-    /// `reclaimed`), and returns its state slot.
+    /// `reclaimed`), and returns its state slot, which the caller takes or frees.
     fn drop_parked(&mut self, session: u64, reclaimed: &mut u32) -> Option<u32> {
         let mut p = self.parked.remove(&session).expect("parked");
         *reclaimed += p.blocks.len() as u32;
@@ -1912,7 +1913,8 @@ impl Scheduler {
         match file {
             Some(file) => p.kv.as_mut().expect("spilled").file = Some(file),
             None => {
-                self.drop_parked(session, &mut 0);
+                let slot = self.drop_parked(session, &mut 0);
+                self.free_slots.extend(slot);
             }
         }
     }
@@ -1947,7 +1949,8 @@ impl Scheduler {
                 lcp >= BLOCK_TOKENS
             };
         if !useful {
-            self.drop_parked(session, reclaimed);
+            let slot = self.drop_parked(session, reclaimed);
+            self.free_slots.extend(slot);
             return true;
         }
         let total = spill.blocks;
@@ -1969,7 +1972,8 @@ impl Scheduler {
             if !self.running.is_empty() {
                 return false;
             }
-            self.drop_parked(session, reclaimed);
+            let slot = self.drop_parked(session, reclaimed);
+            self.free_slots.extend(slot);
             return true;
         }
         self.prefix.touch(&chain);
@@ -4594,12 +4598,15 @@ mod tests {
 
     proptest! {
         #[test]
-        fn automatic_random_lifetimes(blocks in 4u32..32, lim in limits(), budget in background_rows(), hybrid in any::<bool>(), states in 0usize..4096, ops in prop::collection::vec(op(), 1..100)) {
+        fn automatic_random_lifetimes(blocks in 4u32..32, lim in limits(), budget in background_rows(), hybrid in any::<bool>(), extra_slots in 0u32..3, spill in 0u8..4, states in 0usize..4096, ops in prop::collection::vec(op(), 1..100)) {
             let mut s = Scheduler::new(blocks); s.configure_prefix_cache(8); s.background_rows = budget;
             // Checkpoints of 4 bytes a token: none, a few or many.
             s.prefix.state_budget = states;
-            // A hybrid model: the engine caps max_batch_seqs at its state slots.
-            if hybrid { s.set_state_slots(lim.max_batch_seqs as u32); }
+            // A hybrid model: the engine caps max_batch_seqs at its state slots, and may have more.
+            if hybrid { s.set_state_slots(lim.max_batch_seqs as u32 + extra_slots); }
+            // Parked KV to disk (serve's), parked states to host memory (a hybrid's), both or neither.
+            if spill & 1 != 0 { s.kv_block_bytes = 64; s.kv_spill_bytes = 64 * 64; }
+            if spill & 2 != 0 && hybrid { s.state_size = 64; s.spill_bytes = 64 * 3; }
             let mut t = 0; let mut next = 1;
             let mut handles = Vec::new();
             for op in ops {
