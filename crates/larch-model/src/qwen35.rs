@@ -412,9 +412,10 @@ impl Transformer {
     // refused for want of a spare.
     pub const CHECK_SLOTS: u32 = 4;
 
-    /// The most rows a check may have (its last token and 7 guesses): a rewind replays its kept
-    /// rows past the first from the step's record.
-    pub const CHECK_ROWS: u32 = 8;
+    /// The most rows a check may have (its last token and 15 guesses, a DFlash block's and Splash's
+    /// verify rows): a rewind replays its kept rows past the first from the step's record, which
+    /// holds [`REPLAY_ROWS`], so a row more costs no memory.
+    pub const CHECK_ROWS: u32 = 16;
 
     /// The device bytes [`Model::alloc_checks`] adds to a load of `g` for `spares` spares (at most
     /// [`Transformer::CHECK_SLOTS`]) and its check steps' record; 0 for any other arch or no spare.

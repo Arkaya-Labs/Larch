@@ -12429,7 +12429,7 @@ mod tests {
         /// Draft length from the step cost, the output unchanged throughout. Where a check costs
         /// its rows (as on the CPU), every sequence decodes plainly: nothing tried. Where rows are nearly free, a drafter that is always right checks the most guesses
         /// allowed and one that misses checks few; a recurrent model's checks stay within its
-        /// spare state slots.
+        /// [`Transformer::CHECK_ROWS`].
         #[test]
         fn draft_length_follows_the_step_cost() {
             let reqs = prompts(0);
@@ -12449,7 +12449,10 @@ mod tests {
                 same(&out, &plain);
                 let (out, miss) = run_costs(arch, false, 8, Box::new(Random(1)), cheap(), &reqs);
                 same(&out, &plain);
-                let top = if arch.hybrid() { 7 } else { 8 };
+                let top = match arch.hybrid() {
+                    true => 8.min(Transformer::CHECK_ROWS as usize - 1),
+                    false => 8,
+                };
                 let most = (1..=top).max_by_key(|&k| (hit.k[k], k)).unwrap();
                 assert_eq!(most, top, "{arch:?} {hit:?}");
                 assert!(hit.k[top + 1..].iter().all(|&n| n == 0), "{arch:?} {hit:?}");
@@ -12605,7 +12608,7 @@ mod tests {
                 let mut reqs = prompts(seed);
                 reqs.push(Request::new(prompts(seed + 7)[2].prompt.clone(), 200));
                 let (plain, _) = run(arch, false, 0, Box::new(PromptLookup), &reqs);
-                // The hybrid model's 8 spare state slots bound its checks to 7 guesses.
+                // A hybrid check holds at most 16 rows (Transformer::CHECK_ROWS).
                 for cap in if arch.hybrid() { [4, 8] } else { [0, 4] } {
                     let (out, stats) = run_dflash(arch, cap, &reqs);
                     same(&out, &plain);
