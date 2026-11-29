@@ -575,13 +575,18 @@ pub(crate) struct Engine {
     switch: Option<Switch>,
     /// The stretch of steps under memory pressure, if one is on ([`Engine::watch_pressure`]).
     pressure: Option<Pressure>,
+    /// Turns a switchable load's drafter off and back ([`Engine::watch_drafter`]).
+    drafter_switch: DrafterSwitch,
+    /// A reload carries parked sessions ([`Engine::carry_out`]); off for the drafter's way back.
+    carry_parked: bool,
 }
 
 /// Steps in a row whose queue waited on memory ([`Engine::watch_pressure`]): from `since` (ns),
-/// those whose first waiting request was refused KV blocks or every seat was taken, and the
-/// running sequences preempted for blocks.
-// ponytail: logged only (LARCH_PRESSURE_LOG=1), the drafter switch's trigger once a Mac replay
-// shows it holds past a second in the drafter's slow multi-chat runs and not in the others.
+/// those whose first waiting request was refused KV blocks or every seat was taken where the
+/// drafter took state slots, and the running sequences preempted for blocks.
+// ponytail: the drafter switch's trigger from the profile's runs (24 GB M5, 28 Nov); retune it
+// if the LARCH_PRESSURE_LOG=1 lines of a Mac replay show it firing at 2 chats or on the plain
+// plan.
 #[derive(Clone, Copy, Debug)]
 struct Pressure {
     since: u64,
@@ -669,6 +674,11 @@ struct Loaded {
     draft: Option<Draft>,
     /// The most sequences a step checks ([`crate::sched::Scheduler::guess_chats`]).
     guess_chats: u32,
+    /// Its drafter costs chats, so the engine may turn it off ([`crate::fit::Guessing::Switchable`],
+    /// [`Engine::watch_drafter`]).
+    switchable: bool,
+    /// The state slots the plan without the drafter keeps: below them, full seats are its cost.
+    plain_slots: u32,
     /// The state slots a planned load paid host layers for (`Weights::asked`); None when the
     /// loader did not plan (a custom loader, forced host layers).
     seats_planned: Option<u32>,
@@ -1337,6 +1347,29 @@ const DEMAND_DOWN_NS: u64 = 120_000_000_000;
 /// The longest a switch holds the queue for started requests to end; past it the switch is off.
 const SWITCH_HOLD_NS: u64 = 5_000_000_000;
 
+/// After a drafter switch's hold ran out, the next one waits this long while the pressure lasts:
+/// a long answer delays the switch without keeping a burst of chats on the drafter's pool.
+const DRAFTER_RETRY_NS: u64 = 10_000_000_000;
+
+/// The drafter switch ([`Engine::watch_drafter`]): a switchable load's drafter goes off by a
+/// reload once chats wait on its memory for [`DEMAND_UP_NS`], and comes back once at most one
+/// chat ran or waited for [`DEMAND_DOWN_NS`].
+// ponytail: the demand switch's thresholds and hold; time them from the switch's own cost
+// (reload ms, history re-read) if a Mac run shows switches that do not pay.
+#[derive(Default)]
+struct DrafterSwitch {
+    /// The drafter options the switch took off (`drafter`, `drafter_auto`): the way back loads
+    /// them.
+    off: Option<(Option<std::path::PathBuf>, Option<std::path::PathBuf>)>,
+    /// The queue waits for the started requests to end, at most until this (ns), then the drafter
+    /// goes off.
+    hold_by: Option<u64>,
+    /// No hold before this (ns).
+    retry_at: u64,
+    /// Since when at most one request ran or waited with the drafter off (ns).
+    quiet_since: Option<u64>,
+}
+
 /// A demand switch waiting for the started requests: the seats it replaced, and its deadline.
 #[derive(Clone, Copy, Debug)]
 struct Switch {
@@ -1869,6 +1902,7 @@ impl Loaded {
         // An automatic drafter's plan again at the KV blocks this fit gave (the plan's own fit
         // reserves no scratch or graphs): against every seat's full context as they are, against
         // the plain plan's blocks moved by as many.
+        let mut switchable = (false, 0);
         if let Some(a) = planned.and_then(|l| l.auto).filter(|a| a.kept) {
             let kv = |w: crate::fit::Chats| w.kv_blocks;
             let shift = a.with.map_or(0, kv).saturating_sub(plan.kv_blocks);
@@ -1884,6 +1918,10 @@ impl Loaded {
             eprintln!(
                 "larch_guess_plan,plan={:?},checked={checked:?},guess_chats={guess_chats},kv_blocks={}/{},target={}",
                 a.plan, plan.kv_blocks, without.kv_blocks, a.target
+            );
+            switchable = (
+                checked == crate::fit::Guessing::Switchable,
+                without.state_slots,
             );
         }
         cfg.values[knob_id::MAX_CONTEXT as usize] = f64::from(max_context);
@@ -2031,6 +2069,8 @@ impl Loaded {
         Ok(Self {
             seats_planned,
             guess_chats,
+            switchable: switchable.0,
+            plain_slots: switchable.1,
             file,
             free_before,
             host_layers: (weights.as_ref()).map_or(0, |w| w.host_layers.load(Ordering::Relaxed)),
@@ -2261,6 +2301,8 @@ impl Engine {
             demand: Demand::default(),
             switch: None,
             pressure: None,
+            drafter_switch: DrafterSwitch::default(),
+            carry_parked: true,
             opts,
         };
         e.warm_up();
@@ -2410,12 +2452,14 @@ impl Engine {
             self.replan_seats();
         }
         self.watch_demand(self.sh.now());
+        self.watch_drafter(self.sh.now());
         if self.sched.is_idle()
             && self.reload.is_none()
             && self.swap.is_none()
             && self.job.is_none()
             && self.prepare.is_empty()
             && self.switch.is_none()
+            && self.drafter_switch.hold_by.is_none()
         {
             self.sh.watch.idle();
             let message = self
@@ -2434,8 +2478,13 @@ impl Engine {
                         return Ok(false);
                     }
                 }
-                // A restore that is due runs below, after any pin that arrived has been seen.
-                Err(RecvTimeoutError::Timeout) if !self.restore_ready() => return Ok(true),
+                // A restore or the drafter's way back that is due runs below, after any pin that
+                // arrived has been seen.
+                Err(RecvTimeoutError::Timeout)
+                    if !self.restore_ready() && !self.drafter_back_due() =>
+                {
+                    return Ok(true);
+                }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return Ok(false),
             }
@@ -2467,6 +2516,8 @@ impl Engine {
         self.watch_restore();
         let resume = if self.switch_ready() {
             self.switch_seats()
+        } else if self.drafter_ready() {
+            self.switch_drafter()
         } else if self.restore_ready() {
             self.restore_now()
         } else if self.reload.is_some() && self.sched.is_idle() {
@@ -3246,7 +3297,11 @@ impl Engine {
                 pin: Some(carried),
             });
         }
-        let mut parked = self.sched.carry_out().into_iter();
+        let parked = match self.carry_parked {
+            true => self.sched.carry_out(),
+            false => Vec::new(),
+        };
+        let mut parked = parked.into_iter();
         while let Some((session, seq)) = parked.next() {
             let kv_n = 2 * layers * seq.blocks.len() * block;
             let state_n = seq.state.map_or(0, |_| key.state);
@@ -3662,6 +3717,10 @@ impl Engine {
                 0
             });
             self.opts = opts;
+            // A drafter the switch took off belongs to the model it came with.
+            if !same_model {
+                self.drafter_switch = DrafterSwitch::default();
+            }
             self.sched.pin_mark = self.opts.pin_mark.unwrap_or(crate::sched::PIN_MARK);
             if documents {
                 // One line to set beside the fit's: a plan that keeps more host layers than the
@@ -4099,19 +4158,19 @@ impl Engine {
     }
 
     /// Follows memory pressure from `plan`, made at `now` (ns): at least two requests that never
-    /// started wait, and the first waiting one was refused KV blocks or every seat was taken, or a
-    /// running sequence was preempted for blocks. A stretch ends at the first step without it;
+    /// started wait, and the first waiting one was refused KV blocks or every seat was taken where
+    /// the drafter took state slots, or a running sequence was preempted for blocks. A stretch ends at the first step without it;
     /// LARCH_PRESSURE_LOG=1 logs each one (`larch_pressure`).
     fn watch_pressure(&mut self, plan: &StepPlan, now: u64) {
         let waiting = self.sched.unstarted();
+        let l = self.loaded.as_ref().expect("loaded engine");
         let kv = plan.denied == Some(Denied::Kv);
-        let seats = plan.denied == Some(Denied::Seats);
+        let seats = plan.denied == Some(Denied::Seats) && l.model.state_slots() < l.plain_slots;
         let preempted = plan.preempted_for_blocks;
         if waiting < 2 || !(kv || seats || preempted > 0) {
             if let Some(p) = self.pressure.take()
                 && std::env::var("LARCH_PRESSURE_LOG").is_ok_and(|v| v == "1")
             {
-                let l = self.loaded.as_ref().expect("loaded engine");
                 eprintln!(
                     "larch_pressure,ms={},steps={},kv={},seats={},preempted={},most_waiting={},guess_chats={},drafter={},state_slots={},kv_blocks={}",
                     now.saturating_sub(p.since) / 1_000_000,
@@ -4143,11 +4202,145 @@ impl Engine {
         p.most_waiting = p.most_waiting.max(waiting);
     }
 
+    /// What a drafter switch's reload would undo or stop, as for the demand switch
+    /// ([`Self::demand_blocked`]): a person's seats or reload, router deltas, an A/B or its watch,
+    /// a documents plan or its restore, or a demand switch.
+    fn drafter_blocked(&self) -> bool {
+        !self.auto
+            || self.switch.is_some()
+            || self.reload.is_some()
+            || self.docs_before.is_some()
+            || self.restoring
+            || self.sched.version != 0
+            || self.swap.is_some()
+            || self.ab.is_some()
+            || self.guard.watching()
+    }
+
+    /// Starts the drafter switch's hold at `now` (ns) once the memory pressure of a switchable
+    /// load with its drafter on has lasted [`DEMAND_UP_NS`]: new requests wait for the started
+    /// ones to end ([`Self::drafter_ready`]). With the drafter off, it times how long at most one
+    /// request runs or waits. A block ends a hold and restarts that clock.
+    fn watch_drafter(&mut self, now: u64) {
+        if self.drafter_blocked() {
+            if self.drafter_switch.hold_by.take().is_some() {
+                self.sched.hold = self.swap.is_some() || self.job.is_some();
+                eprintln!("larch_drafter_switch,off,cancelled");
+            }
+            self.drafter_switch.quiet_since = None;
+            return;
+        }
+        let l = self.loaded.as_ref().expect("loaded engine");
+        let quiet = self.sched.n_running() + self.sched.n_waiting() <= 1;
+        let pressed = (self.pressure).is_some_and(|p| now.saturating_sub(p.since) >= DEMAND_UP_NS);
+        let d = &mut self.drafter_switch;
+        match d.off {
+            None if l.switchable && l.draft.is_some() && d.hold_by.is_none() => {
+                if pressed && now >= d.retry_at {
+                    d.hold_by = Some(now.saturating_add(SWITCH_HOLD_NS));
+                    self.sched.hold = true;
+                }
+            }
+            None => {}
+            Some(_) if quiet => {
+                d.quiet_since.get_or_insert(now);
+            }
+            Some(_) => d.quiet_since = None,
+        }
+    }
+
+    /// Whether the drafter switch runs now: off once its hold finds no started request; back on
+    /// once [`Self::drafter_back_due`] and nothing runs. A hold past its deadline releases the
+    /// queue, and the next waits [`DRAFTER_RETRY_NS`].
+    fn drafter_ready(&mut self) -> bool {
+        let now = self.sh.now();
+        let Some(by) = self.drafter_switch.hold_by else {
+            return self.drafter_back_due() && self.sched.is_idle();
+        };
+        if !self.sched.started() {
+            return true;
+        }
+        if now > by {
+            self.drafter_switch.hold_by = None;
+            self.drafter_switch.retry_at = now.saturating_add(DRAFTER_RETRY_NS);
+            self.sched.hold = self.swap.is_some() || self.job.is_some();
+            eprintln!("larch_drafter_switch,off,held_out");
+        }
+        false
+    }
+
+    /// The drafter is off and at most one request ran or waited for [`DEMAND_DOWN_NS`].
+    fn drafter_back_due(&self) -> bool {
+        let d = &self.drafter_switch;
+        d.off.is_some()
+            && d.hold_by.is_none()
+            && (d.quiet_since).is_some_and(|t| self.sh.now().saturating_sub(t) >= DEMAND_DOWN_NS)
+    }
+
+    /// Reloads for the drafter switch, as [`Self::switch_seats`] does: the queue and requests
+    /// submitted meanwhile wait out the load, then run on the new plan. Going off, parked sessions
+    /// keep their KV where the reload can carry them. Coming back, it loads the drafter it took
+    /// off and carries none: a carried session's next turn would start past its drafter cache and
+    /// guess without it to the end, so it reads its history again instead and fills the cache.
+    /// A load that fails before the teardown keeps the old plan and ends switching for the engine,
+    /// as a failed demand switch does; one that fails after it faults the engine as a person's
+    /// reload does. (Coming back, the loader itself falls back to the plan without the drafter
+    /// where the drafter's load is refused or runs out of memory, the plan it replaced.)
+    fn switch_drafter(&mut self) -> bool {
+        let off = self.drafter_switch.hold_by.take().is_some();
+        let t = Instant::now();
+        let before = (self.opts.drafter.clone(), self.opts.drafter_auto.clone());
+        let change = ReloadChange {
+            drafter_off: off,
+            ..ReloadChange::default()
+        };
+        if !off {
+            (self.opts.drafter, self.opts.drafter_auto) =
+                self.drafter_switch.off.clone().expect("drafter off");
+            self.carry_parked = false;
+        }
+        let queued = self.sched.take_unstarted();
+        self.sh.switching.store(true, Ordering::Release);
+        // Loading has the same unbounded host/device setup as startup, not a step deadline.
+        self.sh.watch.idle();
+        let reply = match self.sched.is_idle() {
+            true => self.queue_reload(change),
+            false => None,
+        };
+        let resume = reply.is_none() || self.rebuild();
+        (self.carry_parked, self.drafter_switch.quiet_since) = (true, None);
+        self.pressure = None;
+        self.sh.switching.store(false, Ordering::Release);
+        queued.into_iter().for_each(|r| self.sched.admit(r));
+        self.sched.hold = self.swap.is_some() || self.job.is_some();
+        let way = if off { "off" } else { "on" };
+        match reply.map(|rx| rx.try_recv()) {
+            Some(Ok(Ok(()))) => {
+                self.drafter_switch.off = off.then_some(before);
+                let ms = t.elapsed().as_millis();
+                let guess = self.loaded.as_ref().map_or(0, |l| l.guess_chats);
+                eprintln!("larch_drafter_switch,{way},{ms},guess_chats={guess}");
+            }
+            r => {
+                // The old plan stands: its drafter options too.
+                if !off {
+                    (self.opts.drafter, self.opts.drafter_auto) = before;
+                }
+                if let Some(Ok(Err(e))) = r {
+                    eprintln!("larch_drafter_switch_failed,{way},{e:?}");
+                    self.auto = false;
+                }
+            }
+        }
+        resume
+    }
+
     /// What a switch's reload would undo or stop: router deltas (applied or waiting), an open
     /// A/B or a guardrail watch, `max_batch_seqs` held under many chats (by gait or an arm), a
     /// person's reload or seats.
     fn demand_blocked(&self) -> bool {
         !self.auto
+            || self.drafter_switch.hold_by.is_some()
             || self.reload.is_some()
             || self.sched.version != 0
             || self.swap.is_some()
@@ -10003,6 +10196,12 @@ mod tests {
             )
         }
 
+        thread_local! {
+            /// The clock [`engine_chats`] gives its engine, where a test sets one.
+            static CLOCK: std::cell::RefCell<Option<Arc<AtomicU64>>> =
+                const { std::cell::RefCell::new(None) };
+        }
+
         /// [`engine_on`] with `chats` [`EngineOptions::guess_chats`].
         #[allow(clippy::too_many_arguments)]
         fn engine_chats(
@@ -10043,6 +10242,7 @@ mod tests {
             opts.knob_overrides = vec![(knob_id::MAX_BATCH_SEQS, 8.0)];
             opts.guesses = guesses;
             opts.guess_chats = chats;
+            opts.clock = CLOCK.with_borrow(Clone::clone);
             opts.prefix_cache_blocks = prefix_blocks;
             opts.prefix_cache_custom_compatible = true;
             let dflash =
@@ -11727,6 +11927,124 @@ mod tests {
             .unwrap();
             let draft = e.loaded.as_ref().unwrap().draft.as_ref().unwrap();
             assert_eq!(draft.seats(), 1);
+        }
+
+        /// A switchable load's drafter: a second of memory pressure holds the queue (a block
+        /// cancels the hold), a hold that outlives its deadline lets the queue go and the next
+        /// waits [`DRAFTER_RETRY_NS`], and once no started request remains a reload turns the
+        /// drafter off, carrying the parked session. Two minutes of one chat at most bring it
+        /// back, carrying no parked session. A load that fails before the teardown keeps the
+        /// drafter and ends switching.
+        #[test]
+        fn a_drafter_switch_goes_off_under_pressure_and_comes_back() {
+            use crate::engine::{DEMAND_DOWN_NS, DRAFTER_RETRY_NS, Pressure, SWITCH_HOLD_NS};
+            let clock = Arc::new(AtomicU64::new(1));
+            CLOCK.set(Some(clock.clone()));
+            let draft = Some(Drafted::Dflash(0));
+            let made = engine_chats(
+                CPU,
+                0,
+                Arch::Qwen35,
+                0,
+                Box::new(PromptLookup),
+                0,
+                false,
+                draft,
+            );
+            CLOCK.set(None);
+            let (mut e, h) = made.unwrap();
+            let (s, at) = (1_000_000_000, |t: u64| clock.store(t, Ordering::Release));
+            // The reloads read the files again (the custom load's went after it), and a parked
+            // session ties to a load from the file.
+            std::fs::write(&e.opts.model, tiny::gguf(Arch::Qwen35, 3)).unwrap();
+            let dflash = e.opts.drafter.clone().expect("a drafter");
+            std::fs::write(&dflash, tiny::dflash_gguf(7)).unwrap();
+            plain_reload(&mut e);
+            e.auto = true;
+            e.loaded.as_mut().unwrap().switchable = true;
+            let press = |e: &mut Engine| {
+                e.pressure = Some(Pressure {
+                    since: 0,
+                    steps: 1,
+                    kv: 1,
+                    seats: 0,
+                    preempted: 0,
+                    most_waiting: 2,
+                })
+            };
+            // A second of pressure holds the queue, a moment less does not; a block cancels it.
+            press(&mut e);
+            e.watch_drafter(s - 1);
+            assert!(e.drafter_switch.hold_by.is_none());
+            e.watch_drafter(s);
+            assert!(e.drafter_switch.hold_by.is_some() && e.sched.hold);
+            e.sched.version = 1;
+            e.watch_drafter(s);
+            assert!(
+                e.drafter_switch.hold_by.is_none() && !e.sched.hold,
+                "blocked"
+            );
+            e.sched.version = 0;
+            // A started request outlives the hold: the queue goes on, and no hold for 10 s.
+            let long = h.submit(Request::new(vec![1, 2, 3], 40)).unwrap();
+            assert!(e.turn().unwrap());
+            assert!(e.sched.started());
+            at(2 * s);
+            press(&mut e);
+            e.watch_drafter(2 * s);
+            let held = h.submit(Request::new(vec![4, 5], 2)).unwrap();
+            assert!(e.turn().unwrap());
+            assert!(e.sched.hold, "held while one runs");
+            let out = 2 * s + SWITCH_HOLD_NS + 1;
+            at(out);
+            assert!(e.turn().unwrap());
+            assert!(
+                e.drafter_switch.hold_by.is_none() && !e.sched.hold,
+                "held out"
+            );
+            press(&mut e);
+            e.watch_drafter(out + DRAFTER_RETRY_NS - 1);
+            assert!(e.drafter_switch.hold_by.is_none(), "not again before 10 s");
+            drive(&mut e, &[long, held]);
+            // Pressure with nothing started: off in one turn, the parked session carried.
+            let mut parked = Request::new(vec![1, 2, 3], 2);
+            (parked.session, parked.keep_kv) = (7, true);
+            drive(&mut e, &[h.submit(parked).unwrap()]);
+            assert_eq!(e.sched.n_parked(), 1);
+            let t = out + DRAFTER_RETRY_NS;
+            at(t);
+            press(&mut e);
+            assert!(e.turn().unwrap());
+            assert!(e.loaded.as_ref().unwrap().draft.is_none() && e.opts.drafter.is_none());
+            assert_eq!(e.drafter_switch.off, Some((Some(dflash.clone()), None)));
+            assert_eq!(e.sched.n_parked(), 1, "carried");
+            assert!(!e.sched.hold && h.health().state == HealthState::Ready);
+            // At most one chat for two minutes brings it back, carrying no parked session.
+            drive(&mut e, &[h.submit(Request::new(vec![4, 5], 2)).unwrap()]);
+            assert_eq!(e.drafter_switch.quiet_since, Some(t));
+            at(t + DEMAND_DOWN_NS - 1);
+            assert!(e.turn().unwrap());
+            assert!(e.loaded.as_ref().unwrap().draft.is_none(), "not yet");
+            at(t + DEMAND_DOWN_NS);
+            assert!(e.turn().unwrap());
+            assert!(e.loaded.as_ref().unwrap().draft.is_some(), "back");
+            assert_eq!(e.opts.drafter.as_ref(), Some(&dflash));
+            assert!(e.drafter_switch.off.is_none());
+            assert_eq!(e.sched.n_parked(), 0, "none carried back");
+            // A load that fails before the teardown (no file) keeps the drafter and the queue.
+            e.loaded.as_mut().unwrap().switchable = true;
+            std::fs::remove_file(&e.opts.model).unwrap();
+            press(&mut e);
+            let queued = h.submit(Request::new(vec![4, 5], 2)).unwrap();
+            assert!(e.turn().unwrap());
+            assert_eq!(h.health().state, HealthState::Ready);
+            assert!(
+                e.loaded.as_ref().unwrap().draft.is_some() && !e.auto,
+                "switching ends"
+            );
+            assert!(e.drafter_switch.off.is_none() && e.opts.drafter.is_some());
+            assert_eq!(drive(&mut e, &[queued])[0].ids.len(), 2);
+            std::fs::remove_file(&dflash).unwrap();
         }
 
         /// A slow drafter: `Right`'s guess of token 7, after a device forward's wait.
