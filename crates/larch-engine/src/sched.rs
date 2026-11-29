@@ -158,6 +158,29 @@ impl Seq {
     }
 }
 
+/// A started request a same-model reload carries mid-answer ([`Scheduler::suspend`]).
+pub(crate) struct Suspended {
+    req: Req,
+    /// It ran in the last step's plan, not waiting preempted.
+    running: bool,
+}
+
+impl Suspended {
+    /// Its homes in the old pool: its KV's blocks, its state's slot and its snapshot's.
+    pub(crate) fn homes(&self) -> (&[u32], Option<u32>, Option<u32>) {
+        (&self.req.seq.blocks, self.req.state_slot, self.req.snap)
+    }
+
+    /// The positions with KV.
+    pub(crate) fn n_kv(&self) -> usize {
+        self.req.seq.n_kv
+    }
+
+    pub(crate) fn id(&self) -> u64 {
+        self.req.id
+    }
+}
+
 /// Who may share KV: the cache namespace and the adaptation version the KV was computed under.
 /// Router deltas change every later layer's K/V, so KV of one version never serves another.
 pub(crate) type Namespace = (u64, u64);
@@ -446,6 +469,17 @@ impl Req {
     /// The session its sequence parks under at its end, 0 if none.
     pub(crate) fn parks_as(&self) -> u64 {
         if self.keep_kv { self.session } else { 0 }
+    }
+
+    /// Whether a reload can carry it mid-answer with copies of its KV and states: it observes no
+    /// positions, taps no rows, reads no pin and waits on no image row past its KV (the reload
+    /// drops the prepared images).
+    fn suspendable(&self) -> bool {
+        !self.observe
+            && self.activations.is_empty()
+            && !self.reads_pin
+            && self.pin_mark == 0
+            && (self.images.iter()).all(|i| (i.at + i.rows) as usize <= self.seq.n_kv)
     }
 
     /// Whether it may guess: it samples its own tokens (no grammar, scores, teacher forcing or
@@ -1474,12 +1508,15 @@ impl Scheduler {
         (r.namespace, r.version.unwrap_or(self.version))
     }
 
-    /// Takes the queue, oldest first, once no request has started (a demand switch resets the
-    /// pool under it); [`Self::admit`] queues each again.
+    /// Takes the queued requests that have not started, oldest first, for a switch that resets
+    /// the pool under them; [`Self::admit`] queues each again. The started stay: the demand
+    /// switch waits for them, the drafter switch carries them ([`Self::suspend`]).
     pub(crate) fn take_unstarted(&mut self) -> Vec<Req> {
-        assert!(!self.started(), "a switch waits for the started requests");
         let mut out = Vec::with_capacity(self.waiting.len());
-        for id in std::mem::take(&mut self.waiting) {
+        let (waiting, reqs) = (std::mem::take(&mut self.waiting), &self.reqs);
+        let (started, unstarted) = (waiting.into_iter()).partition(|id| reqs[id].version.is_some());
+        self.waiting = started;
+        for id in unstarted {
             let Some(mut r) = self.reqs.remove(&id) else {
                 continue;
             };
@@ -1489,6 +1526,92 @@ impl Scheduler {
             out.push(r);
         }
         out
+    }
+
+    /// Gives request `id` a pin read's marks, which keep it from going across a reload (tests).
+    #[cfg(test)]
+    pub(crate) fn set_pin_mark(&mut self, id: u64, mark: usize) {
+        self.reqs.get_mut(&id).expect("request").pin_mark = mark;
+    }
+
+    /// Whether a same-model reload can carry every started request mid-answer
+    /// ([`Self::suspend`]).
+    pub(crate) fn can_suspend(&self) -> bool {
+        self.reqs
+            .values()
+            .all(|r| r.version.is_none() || r.suspendable())
+    }
+
+    /// Takes every started request out of the plan for a same-model reload to carry with copies
+    /// of its KV and states: the running in their order, then the preempted in theirs, each without
+    /// this step's guesses. Each still names its homes in the old pool, which the copies read
+    /// before the teardown; [`Self::resume`] puts it back. The unstarted stay queued.
+    pub(crate) fn suspend(&mut self) -> Vec<Suspended> {
+        let reqs = &self.reqs;
+        let preempted = (self.waiting.iter()).filter(|id| reqs[id].version.is_some());
+        let ids: Vec<_> = (self.running.iter().map(|&id| (id, true)))
+            .chain(preempted.map(|&id| (id, false)))
+            .collect();
+        self.running.clear();
+        self.waiting.retain(|id| reqs[id].version.is_none());
+        let mut out = Vec::with_capacity(ids.len());
+        for (id, running) in ids {
+            let mut req = self.reqs.remove(&id).expect("request");
+            req.unguess();
+            self.background -= usize::from(req.class == Class::Background);
+            out.push(Suspended { req, running });
+        }
+        out
+    }
+
+    /// Puts a suspended request back on the new pool and returns its new homes, its KV's blocks
+    /// and its state's and snapshot's slots, which the engine fills from its copies: running as it
+    /// ran. One `lost` (not copied), with nothing computed, or short of room goes to the queue to
+    /// recompute its tokens instead, as a preemption does (None).
+    pub(crate) fn resume(
+        &mut self,
+        s: Suspended,
+        lost: bool,
+    ) -> Option<(Vec<u32>, Option<u32>, Option<u32>)> {
+        let Suspended { mut req, running } = s;
+        let id = req.id;
+        let (state, snap) = (req.state_slot.take().is_some(), req.snap.take().is_some());
+        let slots = usize::from(state) + usize::from(snap);
+        let room = self.blocks.free.len() >= req.seq.blocks.len() && self.free_slots.len() >= slots;
+        req.seq.generation = self.generation;
+        self.background += usize::from(req.class == Class::Background);
+        if lost || req.seq.n_kv == 0 || !room {
+            // The old pool's homes went with it: none to free.
+            req.redo = req.redo.max(req.seq.n_kv);
+            (req.seq.blocks, req.seq.n_kv) = (Vec::new(), 0);
+            if running {
+                req.preemptions += 1;
+                req.snapshot(self.arm, false);
+                self.tot.preemptions += 1;
+            }
+            self.waiting.push_back(id);
+            self.reqs.insert(id, req);
+            return None;
+        }
+        for b in &mut req.seq.blocks {
+            *b = self.blocks.alloc().expect("counted free");
+        }
+        self.blocks.completed(&req.seq, 0, req.seq.n_kv);
+        req.state_slot = state.then(|| self.free_slots.pop().expect("counted free"));
+        req.snap = snap.then(|| self.free_slots.pop().expect("counted free"));
+        let homes = (req.seq.blocks.clone(), req.state_slot, req.snap);
+        match running {
+            true => self.running.push(id),
+            false => self.waiting.push_back(id),
+        }
+        self.reqs.insert(id, req);
+        Some(homes)
+    }
+
+    /// A resumed request whose copy would not load: back to the queue to recompute, its new homes
+    /// freed.
+    pub(crate) fn unresume(&mut self, id: u64) {
+        self.preempt(id, &mut StepPlan::default());
     }
 
     /// Queues a request. It holds no KV until it first runs (see [`Self::start`]).
