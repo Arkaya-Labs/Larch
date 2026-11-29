@@ -205,6 +205,8 @@ fn parse_inkling(text: &str) -> Parsed {
                 parsed.error = Some(ParseError::UnclosedThinking);
             }
         } else if let Some((_name, json)) = body.split_once(Family::Inkling.marker()) {
+            // The call's name is the JSON's: llama.cpp b12723's parser (common/parsers/inkling.cpp)
+            // matches the header's NAME but keeps the JSON's, and the model may write no header name.
             calls.push(first_json(json).and_then(|(v, _)| to_call(v)));
         } else {
             let t = [
@@ -803,7 +805,7 @@ fn json_type(v: &Value) -> &'static str {
 /// unless config.toml names one. Qwen 3.5 (`qwen35`, `qwen35moe`) writes the Qwen format with the
 /// XML body (`xml_body`). Mistral GGUFs say `llama`, so Mistral needs the override. `None`
 /// for an architecture with no row and no override, or an override that names no family: that
-/// model's chats run without tools.
+/// model's chats run without tools. A deployment names Inkling 2 `inkling2loop` (its `Arch`).
 pub fn family_for(arch: &str, config_override: Option<&str>) -> Option<Family> {
     match config_override
         .unwrap_or(arch)
@@ -813,7 +815,7 @@ pub fn family_for(arch: &str, config_override: Option<&str>) -> Option<Family> {
         "qwen2" | "qwen3" | "qwen3moe" | "qwen35" | "qwen35moe" => Some(Family::Qwen3),
         "llama" | "llama3" => Some(Family::Llama3),
         "mistral" => Some(Family::Mistral),
-        "inkling2" | "inkling2_loop" => Some(Family::Inkling),
+        "inkling2" | "inkling2_loop" | "inkling2loop" => Some(Family::Inkling),
         _ => None,
     }
 }
@@ -1342,8 +1344,10 @@ mod tests {
             "{p:?}"
         );
         assert_eq!(ink("plain answer").text_before, "plain answer");
-        for arch in ["inkling2", "inkling2_loop"] {
-            assert_eq!(family_for(arch, None), Some(Family::Inkling));
+        // The GGUF's names and the deployment's (`DeploymentSnapshot::arch`).
+        let deployed = format!("{:?}", larch_model::Arch::Inkling2Loop).to_lowercase();
+        for arch in ["inkling2", "inkling2_loop", &deployed] {
+            assert_eq!(family_for(arch, None), Some(Family::Inkling), "{arch}");
         }
     }
 }
