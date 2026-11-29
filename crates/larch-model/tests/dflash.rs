@@ -129,6 +129,63 @@ fn rounds(name: &str, positions: u32) -> (DflashDrafter, larch_model::DraftCache
     (drafter, cache)
 }
 
+/// A ring cut back past its K and V ring's own reach (a chat's next turn past the last turn's
+/// answer) rebuilds the window from its context rows: the next proposal's logits are the ones it
+/// had at that length before the cut.
+#[test]
+fn a_ring_cut_past_its_reach_rebuilds_the_window() {
+    let dev = Device::open(CPU).unwrap();
+    let s = Stream::new(&dev).unwrap();
+    let drafter =
+        DflashDrafter::load(&Path::new(DATA).join("dflash2-tiny.gguf"), &dev, &s).unwrap();
+    let bytes = std::fs::read(Path::new(DATA).join("dflash2-case.gguf")).unwrap();
+    let g = Gguf::parse(&bytes).unwrap();
+    let load = |name: &str| {
+        let t = g.tensor(name).unwrap();
+        let at = (g.data_offset + t.offset) as usize;
+        let b = Buffer::alloc(&dev, t.bytes).unwrap();
+        s.upload(&b, 0, &bytes[at..at + t.bytes as usize]).unwrap();
+        (b, larch_model::gguf::dtype(t.ggml_type).unwrap(), t.shape())
+    };
+    let ((tb, tdt, ts), (eb, edt, es), (hb, hdt, hs)) = (
+        load("taps.0"),
+        load("token_embd.weight"),
+        load("output.weight"),
+    );
+    let taps = Tensor::new(&tb, 0, tdt, &ts).unwrap();
+    let (embed, head) = (
+        Tensor::new(&eb, 0, edt, &es).unwrap(),
+        Tensor::new(&hb, 0, hdt, &hs).unwrap(),
+    );
+    let n = (ts[0] / drafter.target_layers().len() as i64) as u32;
+    let feed = |c: &mut larch_model::DraftCache, times: u32| {
+        for _ in 0..times {
+            drafter.observe(&s, c, &taps, 0..n).unwrap();
+        }
+    };
+    let logits = |c: &larch_model::DraftCache| {
+        drafter.propose(&s, c, &embed, &head, 1, &[], 3).unwrap();
+        drafter.last_logits(&s, 3).unwrap()
+    };
+    // Past the window (20), and a cut past the whole K and V ring (96 positions).
+    let base = 64u32.div_ceil(n);
+    let extra = 120u32.div_ceil(n);
+    let mut a = drafter.cache(&dev, &s, 1024).unwrap();
+    feed(&mut a, base);
+    let want = logits(&a);
+    let mut b = drafter.cache(&dev, &s, 1024).unwrap();
+    feed(&mut b, base + extra);
+    b.truncate(base * n);
+    assert_eq!(b.len(), base * n, "the cut keeps its positions");
+    drafter.observe(&s, &mut b, &taps, 0..0).unwrap();
+    assert_eq!(logits(&b), want);
+    // Past the context rows too, it forgets every position, as before.
+    let mut c = drafter.cache(&dev, &s, 1024).unwrap();
+    feed(&mut c, base + 2000u32.div_ceil(n));
+    c.truncate(base * n);
+    assert_eq!(c.len(), 0);
+}
+
 /// A mask token past the vocabulary is refused at load, whatever its width: `propose` feeds it to
 /// `embed`, which does not check ids on the device.
 #[test]

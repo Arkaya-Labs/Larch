@@ -76,6 +76,13 @@ pub struct DraftCache {
     ring: bool,
     /// The furthest [`DraftCache::truncate`] cuts back and keeps its window (a ring's).
     max_cut: u32,
+    /// A ring's f32 `[ctx_slots, d]` ring of each position's context row (fc's output), position p
+    /// in row p % ctx_slots: a cut back past `max_cut`, a chat's next turn past the last turn's
+    /// answer, rebuilds the window's K and V from them instead of forgetting every position.
+    ctx: Option<Buffer>,
+    ctx_slots: u32,
+    /// The first position whose K and V the next observe or propose rebuilds from `ctx`.
+    rebuild: Option<u32>,
 }
 
 impl DraftCache {
@@ -92,12 +99,30 @@ impl DraftCache {
     /// Forgets every position from `len` on (rejected rows, or a sequence cut back); a ring cut
     /// back past what it still holds forgets every position.
     pub fn truncate(&mut self, len: u32) {
-        self.len = match self.len.saturating_sub(len) > self.max_cut {
-            true => 0,
-            false => self.len.min(len),
+        let cut = self.len.saturating_sub(len);
+        // The rows the window before `len` needs, still in the context ring.
+        let kept = self.max_cut + self.ctx_slots.saturating_sub(self.pages * PAGE);
+        self.len = match (cut > self.max_cut, cut > kept) {
+            (false, _) => self.len.min(len),
+            (true, false) => {
+                let need = self.pages * PAGE - self.max_cut;
+                let from = len.saturating_sub(need);
+                self.rebuild = Some(self.rebuild.map_or(from, |r| r.min(from)));
+                len
+            }
+            (true, true) => {
+                self.rebuild = None;
+                0
+            }
         };
     }
 }
+
+/// Positions a ring's context rows keep past its K and V ring: how far back a chat's next turn may
+/// cut it (the last turn's answer) and keep guessing with its context. 8 KiB a position at d 2048.
+// ponytail: a longer answer drops the context as before; raise it if long answers' next turns
+// show in a bench.
+const CTX_EXTRA: u32 = 1024;
 
 /// Activations for [`ROWS`] rows; `aux` holds a call's i32 inputs (gather ids or tokens, positions,
 /// each row's attended length in a full and in a sliding layer: [`DflashDrafter::aux`]).
@@ -129,6 +154,8 @@ struct Scratch {
     /// selector's projection.
     dynw: Buffer,
     sel: Buffer,
+    /// i32 `0..ROWS`: a chunk's rows into the context ring.
+    iota: Buffer,
 }
 
 /// A drafter GGUF's layout and weights' places, checked against its header: what a load's plan
@@ -201,6 +228,19 @@ impl DraftShape {
     /// [`DraftCache`] bytes per position: K and V of every layer, f16.
     pub fn cache_bytes_per_position(&self) -> u64 {
         4 * self.layers.len() as u64 * (self.kv_heads * self.head_dim) as u64
+    }
+
+    /// A ring [`DraftCache`]'s context rows beside its K and V ([`CTX_EXTRA`]): f32 rows of the
+    /// window, its blocks and the cut a next turn may make; 0 without a ring.
+    pub fn context_bytes(&self) -> u64 {
+        match self.ring() {
+            true => 4 * self.d as u64 * u64::from(self.ctx_slots()),
+            false => 0,
+        }
+    }
+
+    fn ctx_slots(&self) -> u32 {
+        window_pages(self.window) * PAGE + 2 * PAGE + CTX_EXTRA
     }
 
     /// Positions a [`DraftCache`] for `max_positions` holds: a ring of the window when every
@@ -464,7 +504,7 @@ fn window_pages(window: u32) -> u32 {
 
 impl Scratch {
     /// Each buffer's bytes, in field order.
-    fn sizes(sh: &DraftShape) -> [u64; 20] {
+    fn sizes(sh: &DraftShape) -> [u64; 21] {
         let (d, ffn, taps) = (sh.d, sh.ffn, sh.target_layers.len() as i64);
         let (qd, kvd) = (sh.heads * sh.head_dim, sh.kv_heads * sh.head_dim);
         let buf = |t: DType, cols: i64| t.bytes((ROWS * cols) as u64);
@@ -490,6 +530,7 @@ impl Scratch {
             buf(DType::I32, i64::from(window_pages(sh.window))),
             sh.v2.as_ref().map_or(0, |v| buf(f32, 4 * d / v.group)),
             sh.v2.as_ref().map_or(0, |v| buf(f32, v.rank)),
+            DType::I32.bytes(ROWS as u64),
         ]
     }
 }
@@ -543,6 +584,7 @@ impl DflashDrafter {
             window_table,
             dynw,
             sel,
+            iota,
         ] = Scratch::sizes(&sh).map(alloc);
         let sc = Scratch {
             x: x?,
@@ -565,9 +607,12 @@ impl DflashDrafter {
             window_table: window_table?,
             dynw: dynw?,
             sel: sel?,
+            iota: iota?,
         };
         let n = sh.target_layers.len() * sh.d as usize;
         s.upload(&sc.ones, 0, &vec![1f32; n]).map_err(backend)?;
+        let iota: Vec<i32> = (0..ROWS as i32).collect();
+        s.upload(&sc.iota, 0, &iota).map_err(backend)?;
         let v2 = match &sh.v2 {
             None => None,
             Some(v) => {
@@ -632,6 +677,11 @@ impl DflashDrafter {
             .ok_or(KError::InvalidArg)?;
         let (pages, ring) = (self.sh.cache_pages(max_positions), self.sh.ring());
         let bytes = self.sh.cache_bytes_per_position() / 2 * u64::from(pages * PAGE);
+        let ctx_slots = if ring { self.sh.ctx_slots() } else { 0 };
+        let ctx = match ring {
+            true => Some(Buffer::alloc(dev, self.sh.context_bytes())?),
+            false => None,
+        };
         let table = Buffer::alloc(dev, 4 * ROWS as u64 * u64::from(pages))?;
         let ids: Vec<i32> = (0..ROWS).flat_map(|_| 0..pages as i32).collect();
         s.upload(&table, 0, &ids)?;
@@ -647,6 +697,9 @@ impl DflashDrafter {
                 true => (pages * PAGE).saturating_sub(self.sh.window + 2 * self.sh.block + PAGE),
                 false => u32::MAX,
             },
+            ctx,
+            ctx_slots,
+            rebuild: None,
         })
     }
 
@@ -763,7 +816,7 @@ impl DflashDrafter {
         rows: Range<u32>,
     ) -> Result<(), KError> {
         let k = self.sh.target_layers.len() as i64;
-        let (d, hd, eps) = (self.sh.d, self.sh.head_dim, self.sh.eps);
+        let (d, eps) = (self.sh.d, self.sh.eps);
         let n = taps.shape()[0] / k;
         let (first, take) = (i64::from(rows.start), rows.len() as u32);
         let fits = taps.dtype() == DType::F32
@@ -774,6 +827,7 @@ impl DflashDrafter {
         if !fits {
             return Err(KError::InvalidArg);
         }
+        self.rebuild(s, c)?;
         let (sc, pool, rope) = (&self.sc, self.pool(c), self.rope());
         // ponytail: 16-row mmvq slices re-read fc, k and v (~130 MB on an 8B drafter) per slice of a
         // prefill chunk; dequant + gemm when a long prompt's prefill profile shows it.
@@ -794,19 +848,88 @@ impl DflashDrafter {
             ops::rmsnorm(s, &cat.reshape(&[m, k * d])?, &ones, eps, &cat16)?;
             let ctx = Tensor::new(&sc.ctx, 0, DType::F32, &[m, d])?;
             ops::mmvq(s, &self.t(self.sh.fc)?, &cat16, None, &ctx)?;
-            let hc = Tensor::new(&sc.h, 0, DType::F16, &[m, d])?;
-            ops::rmsnorm(s, &ctx, &self.t(self.sh.hidden_norm)?, eps, &hc)?;
-            let kk = Tensor::new(&sc.k, 0, DType::F16, &[m, self.sh.kv_heads, hd])?;
-            let vv = Tensor::new(&sc.v, 0, DType::F16, &[m, self.sh.kv_heads, hd])?;
-            for (i, l) in self.sh.layers.iter().enumerate() {
-                ops::mmvq(s, &self.t(l.wk)?, &hc, None, &flat(&kk)?)?;
-                ops::mmvq(s, &self.t(l.wv)?, &hc, None, &flat(&vv)?)?;
-                ops::qk_norm(s, &kk, &self.t(l.k_norm)?, eps)?;
-                ops::rope(s, &kk, &pos, &rope)?;
-                ops::kv_write(s, &kk, &vv, &slots, &pool, i as u32)?;
-            }
+            self.keep_ctx(s, c, c.len + a as u32, &ctx)?;
+            self.context_kv(s, &pool, &rope, &ctx, &pos, &slots)?;
         }
         c.len += take;
+        Ok(())
+    }
+
+    /// Every draft layer's K and V of the context rows `ctx` (f32 `[m, d]`, fc's output) at
+    /// positions `pos`, into the cache's `slots`.
+    fn context_kv(
+        &self,
+        s: &Stream,
+        pool: &KvPool,
+        rope: &ops::RopeParams,
+        ctx: &Tensor,
+        pos: &Tensor,
+        slots: &Tensor,
+    ) -> Result<(), KError> {
+        let (sc, d, hd, eps) = (&self.sc, self.sh.d, self.sh.head_dim, self.sh.eps);
+        let m = ctx.shape()[0];
+        let hc = Tensor::new(&sc.h, 0, DType::F16, &[m, d])?;
+        ops::rmsnorm(s, ctx, &self.t(self.sh.hidden_norm)?, eps, &hc)?;
+        let kk = Tensor::new(&sc.k, 0, DType::F16, &[m, self.sh.kv_heads, hd])?;
+        let vv = Tensor::new(&sc.v, 0, DType::F16, &[m, self.sh.kv_heads, hd])?;
+        for (i, l) in self.sh.layers.iter().enumerate() {
+            ops::mmvq(s, &self.t(l.wk)?, &hc, None, &flat(&kk)?)?;
+            ops::mmvq(s, &self.t(l.wv)?, &hc, None, &flat(&vv)?)?;
+            ops::qk_norm(s, &kk, &self.t(l.k_norm)?, eps)?;
+            ops::rope(s, &kk, pos, rope)?;
+            ops::kv_write(s, &kk, &vv, slots, pool, i as u32)?;
+        }
+        Ok(())
+    }
+
+    /// A ring cache's context rows `ctx` (f32 `[m, d]`) of positions from `at`, into its context
+    /// ring, in at most two runs where it wraps.
+    fn keep_ctx(&self, s: &Stream, c: &DraftCache, at: u32, ctx: &Tensor) -> Result<(), KError> {
+        let Some(ring) = &c.ctx else {
+            return Ok(());
+        };
+        let (d, m) = (self.sh.d, ctx.shape()[0] as u32);
+        let mut done = 0;
+        while done < m {
+            let slot = (at + done) % c.ctx_slots;
+            let run = (m - done).min(c.ctx_slots - slot);
+            let from = ctx.rows(i64::from(done), i64::from(run))?;
+            let ids = Tensor::new(&self.sc.iota, 0, DType::I32, &[i64::from(run)])?;
+            let out = Tensor::new(
+                ring,
+                4 * d as u64 * u64::from(slot),
+                DType::F32,
+                &[i64::from(run), d],
+            )?;
+            ops::embed(s, &from, &ids, &out)?;
+            done += run;
+        }
+        Ok(())
+    }
+
+    /// The K and V of the positions a cut back past the ring's own reach left to rebuild
+    /// ([`DraftCache::truncate`]), from its context rows.
+    fn rebuild(&self, s: &Stream, c: &mut DraftCache) -> Result<(), KError> {
+        let Some(from) = c.rebuild.take() else {
+            return Ok(());
+        };
+        let Some(ring) = &c.ctx else {
+            return Ok(());
+        };
+        let d = self.sh.d;
+        let (pool, rope) = (self.pool(c), self.rope());
+        let table = Tensor::new(ring, 0, DType::F32, &[i64::from(c.ctx_slots), d])?;
+        for p in (from..c.len).step_by(ROWS as usize) {
+            let m = i64::from((c.len - p).min(ROWS as u32));
+            let ids: Vec<i32> = (0..m as u32)
+                .map(|r| ((p + r) % c.ctx_slots) as i32)
+                .collect();
+            let [pos, _, _, slots] = self.aux(s, c, &ids, p, m)?;
+            let gather = Tensor::new(&self.sc.aux, 0, DType::I32, &[m])?;
+            let ctx = Tensor::new(&self.sc.ctx, 0, DType::F32, &[m, d])?;
+            ops::embed(s, &table, &gather, &ctx)?;
+            self.context_kv(s, &pool, &rope, &ctx, &pos, &slots)?;
+        }
         Ok(())
     }
 

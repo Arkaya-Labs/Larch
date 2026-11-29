@@ -313,8 +313,10 @@ pub(crate) fn drafter_bytes(
 ) -> u64 {
     let positions = u64::from(d.cache_positions(max_context));
     let taps = d.target_layers().len() as u64 * rows as u64 * u64::from(d_model);
-    // Each seat's cache also holds its [16, pages] i32 table: 4 bytes a position.
-    seats as u64 * (d.cache_bytes_per_position() + 4) * positions + 4 * taps + 4 * rows as u64
+    // Each seat's cache also holds its [16, pages] i32 table, 4 bytes a position, and a ring's
+    // context rows.
+    let seat = (d.cache_bytes_per_position() + 4) * positions + d.context_bytes();
+    seats as u64 * seat + 4 * taps + 4 * rows as u64
 }
 
 /// The target's MTP drafter's device bytes past the block's weights: `seats` caches of
@@ -1104,7 +1106,8 @@ mod tests {
         let shape = DraftShape::read(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
         let (d_model, rows, ctx) = (m8b().d_model, 64, 8192);
-        let cache = (shape.cache_bytes_per_position() + 4) * u64::from(shape.cache_positions(ctx));
+        let cache = (shape.cache_bytes_per_position() + 4) * u64::from(shape.cache_positions(ctx))
+            + shape.context_bytes();
         let bytes = |n| super::drafter_bytes(&shape, d_model, rows, ctx, draft_seats(n, 8));
         assert!(cache > 0);
         assert_eq!(bytes(4) - bytes(1), 3 * cache);
