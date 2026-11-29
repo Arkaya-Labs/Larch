@@ -486,6 +486,7 @@ impl Runtime {
             session: 0,
             keep_kv: false,
             prefix_cache: p.prefix_cache,
+            shares_prefix: false,
             cache_namespace: p.cache_namespace,
             history_end: 0,
             score_ids: p.score_ids.clone(),

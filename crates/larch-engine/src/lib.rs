@@ -309,6 +309,11 @@ pub struct Request {
     /// Eligible for automatic prefix reuse/retention when the engine explicitly enables it.
     /// Session keep_kv=false still forbids global retention. False opts this request out.
     pub prefix_cache: bool,
+    /// In a session: a successful turn's prompt chain becomes shared as a stateless request's
+    /// does, so the session's release withdraws only what its failed or cancelled turns
+    /// published. For a client that resends the whole conversation each turn (larch serve), whose
+    /// KV is no more one session's than a stateless request's is.
+    pub shares_prefix: bool,
     /// Trust boundary for automatic sharing. Distinct values never share KV.
     pub cache_namespace: u64,
     /// With `keep_kv` on a model with recurrent layers (Qwen 3.5): the prompt's chat history, which
@@ -356,6 +361,7 @@ impl Request {
             session: 0,
             keep_kv: false,
             prefix_cache: true,
+            shares_prefix: false,
             cache_namespace: 0,
             history_end: 0,
             score_ids: Vec::new(),

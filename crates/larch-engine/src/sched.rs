@@ -334,6 +334,8 @@ pub(crate) struct Req {
     session: u64,
     keep_kv: bool,
     prefix_cache: bool,
+    /// [`crate::Request::shares_prefix`].
+    shares_prefix: bool,
     namespace: u64,
     /// The adaptation version it first started under, which it keeps to its end (preemptions
     /// included); None until then.
@@ -555,6 +557,7 @@ impl Req {
             session: r.session,
             keep_kv: r.keep_kv,
             prefix_cache: r.prefix_cache,
+            shares_prefix: r.shares_prefix,
             namespace: r.cache_namespace,
             version: None,
             prompt_len: r.prompt.len(),
@@ -2949,7 +2952,10 @@ impl Scheduler {
         self.waiting.retain(|&x| x != id);
         if end.is_err() || cancelled {
             self.prefix.cancel(id, &mut self.blocks);
-        } else if r.session == 0 && self.eligible(&r) && r.seq.generation == self.generation {
+        } else if (r.session == 0 || r.shares_prefix)
+            && self.eligible(&r)
+            && r.seq.generation == self.generation
+        {
             // Only the blocks this request holds, so it adopts no chain it did not read.
             let prompt = &r.seq.tokens[..r.prompt_len.min(r.seq.tokens.len())];
             self.prefix.adopt(r.seq.namespace, prompt, &r.seq.blocks);
@@ -3638,6 +3644,27 @@ mod tests {
         s.check();
         assert_eq!(s.prefix.len(), 0);
         assert_eq!(s.blocks.used(), 0);
+    }
+
+    /// A session whose turns share their chains as stateless requests do (larch serve's
+    /// conversations) leaves them in the cache past its release; a private session's go with it.
+    #[test]
+    fn a_sharing_sessions_chain_stays_past_its_release() {
+        for (shares, kept) in [(true, 4), (false, 0)] {
+            let mut s = Scheduler::new(128);
+            s.configure_prefix_cache(24);
+            let limits = lim(Policy::DecodeFirst, 4, 512, 0.95);
+            let mut t = 0;
+            let (mut r, rx, _) = req(1, (0..65).collect(), 1, 9);
+            r.shares_prefix = shares;
+            s.admit(r);
+            run_all(&mut s, &limits, &[90], &mut t);
+            assert_eq!(cached(&rx), 0);
+            s.release_session(9);
+            let chain = s.prefix.lookup((0, 0), &(0..65).collect::<Vec<_>>());
+            assert_eq!(chain.len(), kept, "shares {shares}");
+            s.check();
+        }
     }
 
     #[test]

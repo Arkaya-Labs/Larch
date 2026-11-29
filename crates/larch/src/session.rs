@@ -513,6 +513,11 @@ pub struct Session {
     pub(crate) inner: Arc<Mutex<SessionInner>>,
     pub(crate) runtime: Arc<Runtime>,
     pub(crate) opts: SessionOptions,
+    /// Each successful turn's prompt chain is shared as a stateless request's is
+    /// (`Request::shares_prefix`): reset/drop then withdraws only what failed or cancelled turns
+    /// contributed. Set by larch serve, whose clients resend the whole conversation every turn;
+    /// not part of the options a transcript keeps.
+    pub(crate) shares_prefix: bool,
 }
 
 impl Session {
@@ -536,6 +541,7 @@ impl Session {
             })),
             runtime,
             opts,
+            shares_prefix: false,
         }
     }
 
@@ -573,6 +579,7 @@ impl Session {
         let mut request = self.runtime.request(prompt, &p);
         request.session = inner.id;
         request.keep_kv = self.opts.keep_kv;
+        request.shares_prefix = self.shares_prefix;
         request.history_end = history_end;
         let opens = self.runtime.opens_thinking(&request.prompt);
         let (handle, next) = self.runtime.submit(request, &p)?;
@@ -1177,6 +1184,7 @@ impl Session {
         request.images = spans;
         request.session = inner.id;
         request.keep_kv = self.opts.keep_kv;
+        request.shares_prefix = self.shares_prefix;
         request.history_end = history_end;
         let opens = self.runtime.opens_thinking(&request.prompt);
         let (handle, next) = self.runtime.submit(request, &p)?;

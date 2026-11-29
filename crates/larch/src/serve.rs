@@ -442,8 +442,12 @@ impl Convs {
                  {shared} of its {of} tokens",
                 prompt.len()
             );
+            // Its client resends the whole conversation: a cancelled or past-the-cap
+            // conversation's release leaves the chains its answered turns share.
+            let mut session = larch.session(SessionOptions::default());
+            session.shares_prefix = true;
             self.list.push(Conv {
-                session: Arc::new(larch.session(SessionOptions::default())),
+                session: Arc::new(session),
                 id: 0,
                 history: Vec::new(),
                 used: 0,
