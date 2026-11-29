@@ -1476,6 +1476,14 @@ impl Scheduler {
             .sum()
     }
 
+    /// The foreground requests running or waiting: the chats a person waits on now, without
+    /// background work (a title, a document's read).
+    pub(crate) fn chats_in_flight(&self) -> usize {
+        (self.running.iter().chain(&self.waiting))
+            .filter(|id| self.reqs[id].class == Class::Foreground)
+            .count()
+    }
+
     pub(crate) fn parked_blocks(&self) -> usize {
         if self.prefix.capacity() == 0 {
             self.parked.values().map(|s| s.blocks.len()).sum()

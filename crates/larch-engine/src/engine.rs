@@ -4339,11 +4339,14 @@ impl Engine {
             || self.guard.watching()
     }
 
-    /// Starts the drafter switch's hold at `now` (ns) once the memory pressure of a switchable
-    /// load with its drafter on has lasted [`DEMAND_UP_NS`]: new requests wait for the reload,
-    /// and the started ones for it to carry them or for their ends ([`Self::drafter_ready`]).
-    /// With the drafter off, it times how long at most one
-    /// request runs or waits. A block ends a hold and restarts that clock.
+    /// Starts the drafter switch's hold at `now` (ns) on a switchable load with its drafter on,
+    /// once a second chat is in flight ([`Scheduler::chats_in_flight`]) or memory pressure has
+    /// lasted [`DEMAND_UP_NS`]: new requests wait for the reload, and the started ones for it to
+    /// carry them or for their ends ([`Self::drafter_ready`]). With the drafter off, it times how
+    /// long at most one request runs or waits. A block ends a hold and restarts that clock.
+    ///
+    /// A second chat switches it off at once: on a 24 GB M5 at 4 and 8 chats the drafter's pool
+    /// held until the chats outgrew it, 22-34 s in, and cost 9 % and 5 % against no drafter.
     fn watch_drafter(&mut self, now: u64) {
         if self.drafter_blocked() {
             if self.drafter_switch.hold_by.take().is_some() {
@@ -4356,10 +4359,11 @@ impl Engine {
         let l = self.loaded.as_ref().expect("loaded engine");
         let quiet = self.sched.n_running() + self.sched.n_waiting() <= 1;
         let pressed = (self.pressure).is_some_and(|p| now.saturating_sub(p.since) >= DEMAND_UP_NS);
+        let crowded = self.sched.chats_in_flight() > 1;
         let d = &mut self.drafter_switch;
         match d.off {
             None if l.switchable && l.draft.is_some() && d.hold_by.is_none() => {
-                if pressed && now >= d.retry_at {
+                if (pressed || crowded) && now >= d.retry_at {
                     d.hold_by = Some(now.saturating_add(SWITCH_HOLD_NS));
                     self.sched.hold = true;
                 }
@@ -12104,6 +12108,51 @@ mod tests {
             assert!(e.turn().unwrap());
             assert!(e.pressure.is_none(), "fits");
             drive(&mut e, &ids);
+        }
+
+        #[test]
+        fn a_second_chat_switches_the_drafter_off_at_once() {
+            let draft = Some(Drafted::Dflash(0));
+            let made = engine_chats(
+                CPU,
+                0,
+                Arch::Qwen35,
+                0,
+                Box::new(PromptLookup),
+                0,
+                false,
+                draft,
+            );
+            let (mut e, h) = made.unwrap();
+            // The reload reads the files again (the custom load's went after it).
+            std::fs::write(&e.opts.model, tiny::gguf(Arch::Qwen35, 3)).unwrap();
+            let dflash = e.opts.drafter.clone().expect("a drafter");
+            std::fs::write(&dflash, tiny::dflash_gguf(7)).unwrap();
+            plain_reload(&mut e);
+            e.auto = true;
+            e.loaded.as_mut().unwrap().switchable = true;
+            let plain = drive(
+                &mut e,
+                &[h.submit(Request::new(vec![1, 2, 3], 40)).unwrap()],
+            );
+            let on = |e: &Engine| e.loaded.as_ref().unwrap().draft.is_some();
+            // One chat, and one beside background work, keep it.
+            let chat = h.submit(Request::new(vec![1, 2, 3], 40)).unwrap();
+            let mut note = Request::new(vec![4, 5], 30);
+            note.class = crate::Class::Background;
+            let note = h.submit(note).unwrap();
+            for _ in 0..3 {
+                assert!(e.turn().unwrap());
+            }
+            assert!(on(&e) && e.drafter_switch.hold_by.is_none(), "one chat");
+            // A second chat: off by the next turn, with no pressure and the answers carried.
+            let second = h.submit(Request::new(vec![6, 7], 2)).unwrap();
+            assert!(e.turn().unwrap());
+            assert!(e.pressure.is_none());
+            assert!(e.turn().unwrap());
+            assert!(!on(&e), "a second chat");
+            assert_eq!(e.drafter_switch.off, Some((Some(dflash), None)));
+            assert_eq!(drive(&mut e, &[chat, note, second])[0].ids, plain[0].ids);
         }
 
         #[test]
