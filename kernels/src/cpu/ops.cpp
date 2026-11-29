@@ -675,6 +675,36 @@ larch_status gelu(larch_stream*, const larch_tensor* x, const larch_tensor* out)
   });
 }
 
+elementwise_checked check_to_f16(const sizer& bytes, const larch_tensor* x, const larch_tensor* out) {
+  const elementwise_checked a{check_tensor(bytes, x, "x"), {}, check_tensor(bytes, out, "out")};
+  need(is(a.a, LARCH_F32, 2) && is(a.out, LARCH_F16, 2) && same_shape(a.a, a.out),
+       "x must be f32 and out f16 [rows, d]");
+  return a;
+}
+
+// out = x rounded to f16.
+larch_status to_f16(larch_stream*, const larch_tensor* x, const larch_tensor* out) {
+  return run("to_f16", [&] {
+    const elementwise_checked a = check_to_f16(buffer_bytes, x, out);
+    const view xv = a.a, o = a.out;
+    for (int64_t r = 0; r < xv.rows; ++r)
+      for (int64_t c = 0; c < xv.cols; ++c) o.set(r, c, xv.get(r, c));
+  });
+}
+
+// ggml_gelu_erf in f32, as ggml's CPU backend computes it; out may be x.
+larch_status gelu_erf(larch_stream*, const larch_tensor* x, const larch_tensor* out) {
+  return run("gelu_erf", [&] {
+    const elementwise_checked a = check_gelu(buffer_bytes, x, out);
+    const view xv = a.a, o = a.out;
+    for (int64_t r = 0; r < xv.rows; ++r)
+      for (int64_t c = 0; c < xv.cols; ++c) {
+        const float v = xv.get(r, c);
+        o.set(r, c, 0.5f * v * (1.0f + erff(v * 0.70710678118654752440f)));
+      }
+  });
+}
+
 attn_full_checked check_attn_full(const sizer& bytes, const larch_tensor* q, const larch_tensor* k,
                                   const larch_tensor* v, uint32_t seg_len, const larch_tensor* out) {
   const attn_full_checked a{check_tensor(bytes, q, "q"), check_tensor(bytes, k, "k"), check_tensor(bytes, v, "v"),

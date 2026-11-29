@@ -193,6 +193,8 @@ attn_full_checked check_attn_full(const sizer&, const larch_tensor* q, const lar
                                   uint32_t seg_len, const larch_tensor* out);
 // gelu (a = x, no b).
 elementwise_checked check_gelu(const sizer&, const larch_tensor* x, const larch_tensor* out);
+// to_f16 (a = x f32, no b).
+elementwise_checked check_to_f16(const sizer&, const larch_tensor* x, const larch_tensor* out);
 // draft_conv; stage is 0 or 1.
 struct draft_conv_checked {
   meta x, dyn, base, out;

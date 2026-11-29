@@ -54,7 +54,7 @@ struct kernels {
   id<MTLComputePipelineState> gemm, gemv, gemm_tensor, gemm_tensor_deep, rmsnorm, qk_norm, rope, silu_mul, add, kv_write, attn, attn_split,
       gemm_f32, gemv_f32, gemv_f32_narrow, rmsnorm_f32,  // gemm_ex and rmsnorm_f32 (f32 in and out)
       attn_split_reduce, sp_copy, sp_penalty, sp_part, sp_merge, moe_route, moe_group, moe_gather, moe_reduce,
-      sigmoid_mul, gdn_conv, gdn, gdn1, layernorm, gelu, rope_multi, draft_conv;
+      sigmoid_mul, gdn_conv, gdn, gdn1, layernorm, gelu, gelu_erf, to_f16, rope_multi, draft_conv;
   // Inkling 2's entries (inkling.metal)
   id<MTLComputePipelineState> short_conv, short_conv_rows, short_conv_state, clip_norm, depth_mix, depth_mix_reg, loop_gate, situ_mul, moe_route_sigmoid, attn_rel,
       attn_rel3, attn_rel_reduce, softcap;
@@ -466,6 +466,8 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
     k.sigmoid_mul = pipe("vv_sigmoid_mul", 256);
     k.layernorm = pipe("vv_layernorm", 256);
     k.gelu = pipe("vv_gelu", 256);  // each
+    k.gelu_erf = pipe("vv_gelu_erf", 256);  // each
+    k.to_f16 = pipe("vv_to_f16", 256);  // each
     k.rope_multi = pipe("vv_rope_multi", 256);  // each
     k.draft_conv = pipe("vv_draft_conv", 256);  // each
     k.short_conv = pipe("vv_short_conv", 256);  // each, as are loop_gate, situ_mul and softcap
@@ -1116,6 +1118,25 @@ larch_status gelu(larch_stream* vs, const larch_tensor* x, const larch_tensor* o
     const view xv = checked.a, o = checked.out;
     writable(o);
     each(static_cast<mtl_stream*>(vs), ks(vs).gelu, {input(xv), at(o)}, ew_args{xv.rs, 0, o.rs, 0}, xv.cols, xv.rows);
+  });
+}
+
+larch_status gelu_erf(larch_stream* vs, const larch_tensor* x, const larch_tensor* out) {
+  return run("gelu_erf", [&] {
+    const auto checked = cpu::check_gelu(sizer(vs), x, out);
+    const view xv = checked.a, o = checked.out;
+    writable(o);
+    each(static_cast<mtl_stream*>(vs), ks(vs).gelu_erf, {input(xv), at(o)}, ew_args{xv.rs, 0, o.rs, 0}, xv.cols,
+         xv.rows);
+  });
+}
+
+larch_status to_f16(larch_stream* vs, const larch_tensor* x, const larch_tensor* out) {
+  return run("to_f16", [&] {
+    const auto checked = cpu::check_to_f16(sizer(vs), x, out);
+    const view xv = checked.a, o = checked.out;
+    writable(o);
+    each(static_cast<mtl_stream*>(vs), ks(vs).to_f16, {input(xv), at(o)}, ew_args{xv.rs, 0, o.rs, 0}, xv.cols, xv.rows);
   });
 }
 
@@ -2057,6 +2078,8 @@ static const vv_ops table = {
     .rmsnorm_f32 = rmsnorm_f32,
     .layernorm = layernorm,
     .gelu = gelu,
+    .gelu_erf = gelu_erf,
+    .to_f16 = to_f16,
     .attn_full = attn_full,
     .rope_multi = rope_multi,
     .draft_conv = draft_conv,

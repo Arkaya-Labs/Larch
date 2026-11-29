@@ -71,6 +71,8 @@ static const struct {
     {"sigmoid_mul", LARCH_F16, {2e-3, 1e-5, 0}},      // one f32 sigmoid, then f16
     {"layernorm", LARCH_F16, {2e-3, 1e-5, 0}},        // f32 statistics in any order, then f16 (as rmsnorm)
     {"gelu", LARCH_F16, {2e-3, 1e-5, 0}},             // one f32 tanh, then f16
+    {"gelu_erf", LARCH_F16, {2e-3, 1e-5, 0}},         // one f32 erf (Metal's within 1.5e-7), then f16
+    {"to_f16", LARCH_F16, {0, 0, 0}},                 // one rounding to nearest even
     {"attn_full", LARCH_F16, {2e-3, 5e-4, 0}},        // f32 softmax and sums, as attn_decode
     {"gdn_conv", LARCH_F16, {2e-3, 1e-4, 0}},         // an f32 sum where the reference sums in double, silu, f16
     {"gdn_conv state", LARCH_F16, {0, 0, 0}},         // the last inputs, copied
@@ -1578,6 +1580,41 @@ static void gelu() {
   invalid("gelu, out [rows, d + 1]", {in(LARCH_F16, {2, 8}, halves(16, g)), poison(LARCH_F16, {2, 9})}, run);
 }
 
+// gelu_erf: gelu's cases, at Inkling 2's ViT widths (4,096 its MLP and projector, 1,024 a row).
+static void gelu_erf() {
+  const auto run = [](larch_stream* s, const larch_tensor* t) { return larch_gelu_erf(s, &t[0], &t[1]); };
+  for (const auto& [rows, d] : {std::pair<int64_t, int64_t>{1, 4096}, {1025, 4096}, {257, 1024}, {33, 7}, {0, 8}}) {
+    const std::string name = "gelu_erf [" + std::to_string(rows) + ", " + std::to_string(d) + "]";
+    rng g = seeded(name);
+    add_test({name, {in(LARCH_F16, {rows, d}, halves(size_t(rows * d), g, 3)), out("gelu_erf", LARCH_F16, {rows, d})},
+              run});
+  }
+  rng g = seeded("gelu_erf in place");
+  add_test({"gelu_erf [5, 64], out == x", {out("gelu_erf", LARCH_F16, {5, 64}, halves(320, g, 3))},
+            [](larch_stream* s, const larch_tensor* t) { return larch_gelu_erf(s, &t[0], &t[0]); }});
+  std::vector<arg> args = {in(LARCH_F16, {7, 64}, halves(448, g, 3)), out("gelu_erf", LARCH_F16, {7, 64})};
+  for (arg& a : args) pad_rows(a, a.out ? 3 : 1);
+  add_test({"gelu_erf [7, 64], padded rows", args, run});
+  invalid("gelu_erf, out [rows, d + 1]", {in(LARCH_F16, {2, 8}, halves(16, g)), poison(LARCH_F16, {2, 9})}, run);
+}
+
+// to_f16 at Inkling 2's ViT shapes (6,401 rows: a 1,600-row image's patches and its CLS row; 1,024 wide).
+static void to_f16() {
+  const auto run = [](larch_stream* s, const larch_tensor* t) { return larch_to_f16(s, &t[0], &t[1]); };
+  for (const auto& [rows, d] : {std::pair<int64_t, int64_t>{1, 1024}, {6401, 1024}, {33, 7}, {0, 8}}) {
+    const std::string name = "to_f16 [" + std::to_string(rows) + ", " + std::to_string(d) + "]";
+    rng g = seeded(name);
+    add_test({name, {in(LARCH_F32, {rows, d}, floats(size_t(rows * d), g, -3, 3)), out("to_f16", LARCH_F16, {rows, d})},
+              run});
+  }
+  rng g = seeded("to_f16 padded");
+  std::vector<arg> args = {in(LARCH_F32, {7, 64}, floats(448, g, -3, 3)), out("to_f16", LARCH_F16, {7, 64})};
+  for (arg& a : args) pad_rows(a, a.out ? 3 : 1);
+  add_test({"to_f16 [7, 64], padded rows", args, run});
+  invalid("to_f16, out [rows, d + 1]", {in(LARCH_F32, {2, 8}, floats(16, g, -1, 1)), poison(LARCH_F16, {2, 9})}, run);
+  invalid("to_f16, x f16", {in(LARCH_F16, {2, 8}, halves(16, g)), poison(LARCH_F16, {2, 8})}, run);
+}
+
 // A Gated DeltaNet layer group: n_slots slots in layer 1 of 2, sequences of q_lens rows in slots `live`, and
 // snaps[r] >= 0 leaving the state of row r in that slot. pad: elements after each row of every tensor (3 x pad for
 // the output).
@@ -2184,6 +2221,12 @@ int main() {
   moe_route();
   layernorm();
   gelu();
+  if (props.backend == LARCH_BACKEND_METAL || props.backend == LARCH_BACKEND_CPU) {  // CUDA and HIP have no entry yet
+    gelu_erf();
+    to_f16();
+  } else {
+    std::printf("ops: gelu_erf and to_f16 not on this backend (%s): NOT RUN\n", props.name);
+  }
   attn_full(props);
   sigmoid_mul();
   draft_conv();
