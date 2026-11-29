@@ -300,7 +300,14 @@ fn by_confidence() -> bool {
 // ponytail: opt-in until a Mac bench of tree against chain checks; then the default.
 fn tree_checks() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARCH_DRAFT_TREE").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var("LARCH_DRAFT_TREE").is_ok_and(|v| v == "1" || v == "chain"))
+}
+
+/// LARCH_DRAFT_TREE=chain (a diagnostic): the tree's rows are checked through the tree ops as one
+/// chain (each row's parent the row before), so tree checks can be told apart from branching.
+fn tree_as_chain() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARCH_DRAFT_TREE").is_ok_and(|v| v == "chain"))
 }
 
 /// The most guesses a check's tree keeps: its deepest row's depth.
@@ -2335,6 +2342,9 @@ impl Scheduler {
         r.tree.clear();
         if treed {
             r.tree.extend_from_slice(&self.draft_tree[..k]);
+            if tree_as_chain() {
+                (r.tree.iter_mut().zip(0..)).for_each(|(p, i)| *p = i);
+            }
         }
         r.conf.clear();
         r.conf.extend(self.draft_conf.iter().take(k));
