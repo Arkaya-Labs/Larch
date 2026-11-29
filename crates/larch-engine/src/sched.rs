@@ -1004,8 +1004,11 @@ impl Scheduler {
     /// [`Self::reset_pool`] to drop.
     pub(crate) fn carry_out(&mut self) -> Vec<(u64, Seq)> {
         assert!(self.is_idle(), "a carry requires drained requests");
+        // A state whose copy to host memory never ran (a step that failed after planning it) has
+        // nothing to carry.
         let sessions: Vec<u64> = (self.parked.iter())
             .filter(|(_, p)| p.namespace.1 == 0 && p.generation == self.generation)
+            .filter(|(_, p)| !p.host.as_ref().is_some_and(Vec::is_empty))
             .map(|(&session, _)| session)
             .collect();
         let mut out: Vec<_> = (sessions.into_iter())
