@@ -25,6 +25,11 @@ Fixes for the Mac install.
   sets the default.
 - A thinking model's reasoning streams as it is written: OpenAI `reasoning_content` deltas and
   Anthropic `thinking` blocks, so clients no longer wait in silence through a long think.
+- Agents keep their history between turns. Every conversation parks in its own session, a dense
+  model's too, and a hybrid model's state moves to host memory (up to 2 GiB) when another
+  conversation needs its slot, so its KV stays. A conversation whose last turn ended in tool calls
+  is evicted last, and an answered turn's prompt stays in the prefix cache after its conversation
+  ends.
 
 ### Engine
 - Mixture-of-experts models that keep some expert layers in system RAM beside an NVIDIA GPU run

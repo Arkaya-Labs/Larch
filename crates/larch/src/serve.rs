@@ -351,9 +351,8 @@ impl Server {
     /// Starts `p` on `tokens` in the session of the conversation they continue, so the engine
     /// resumes its kept KV and a hybrid model's state (see [`Convs`]). `history` is the length of
     /// the chat history the conversation's next request repeats (`Request::history_end`), 0 when
-    /// that is not known. An
-    /// Auto grammar (`auto`) past the DFA limit drops, as a schema without a regex does, so a client
-    /// with a long tool list still gets answers.
+    /// that is not known. An Auto grammar (`auto`) past the DFA limit drops, as a schema without a
+    /// regex does, so a client with a long tool list still gets answers.
     fn generate(
         &self,
         tokens: Vec<u32>,
@@ -361,23 +360,6 @@ impl Server {
         p: GenParams,
         auto: bool,
     ) -> Result<TextStream, EngineError> {
-        // ponytail: a pattern past the limit compiles up to it again on every request; remember
-        // refused patterns when a long tool list shows in request times.
-        let retry = |submit: &dyn Fn(Vec<u32>, GenParams) -> Result<TextStream, EngineError>,
-                     tokens: Vec<u32>,
-                     p: GenParams| {
-            let again = auto.then(|| (tokens.clone(), p.clone()));
-            match (submit(tokens, p), again) {
-                (Err(EngineError::InvalidRequest(invalid::GRAMMAR_SIZE)), Some((tokens, p))) => {
-                    eprintln!(
-                        "serve: tool calls run without the grammar: {}",
-                        GrammarError::TooLarge
-                    );
-                    submit(tokens, GenParams { grammar: None, ..p })
-                }
-                (r, _) => r,
-            }
-        };
         // Reserved under the lock, submitted outside it: a grammar compile must not hold up
         // every other request's start.
         let session =
@@ -387,11 +369,19 @@ impl Server {
             n => n.min(tokens.len()),
         };
         let kept = (session.id(), tokens[..end].to_vec());
-        let r = retry(
-            &|tokens, p| session.generate_tokens(tokens, history, p),
-            tokens,
-            p,
-        );
+        // ponytail: a pattern past the limit compiles up to it again on every request; remember
+        // refused patterns when a long tool list shows in request times.
+        let again = auto.then(|| (tokens.clone(), p.clone()));
+        let r = match (session.generate_tokens(tokens, history, p), again) {
+            (Err(EngineError::InvalidRequest(invalid::GRAMMAR_SIZE)), Some((tokens, p))) => {
+                eprintln!(
+                    "serve: tool calls run without the grammar: {}",
+                    GrammarError::TooLarge
+                );
+                session.generate_tokens(tokens, history, GenParams { grammar: None, ..p })
+            }
+            (r, _) => r,
+        };
         (self.convs.lock().unwrap_or_else(PoisonError::into_inner))
             .done(&session, r.is_ok().then_some(kept));
         r
