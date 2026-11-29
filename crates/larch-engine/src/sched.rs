@@ -215,10 +215,9 @@ const NO_REUSE: Reuse = Reuse {
     reclaim: 0,
 };
 
-/// Host memory the spilled states of parked sequences may hold ([`Scheduler::state_size`]).
-// ponytail: fixed 2 GiB, as the prefix checkpoints' budget (about 40 states of a 9B hybrid); size it
-// from free host memory if a bench shows conversations dropped whole under it.
-const SPILL_BYTES: usize = 2 << 30;
+/// The most host memory the spilled states of parked sequences hold ([`Scheduler::spill_bytes`]),
+/// as the prefix checkpoints' budget: about 40 states of a 9B hybrid.
+pub(crate) const SPILL_BYTES: usize = 2 << 30;
 
 /// Tokens between the state checkpoints a hybrid's pin read keeps (one at a time), which a partial
 /// export stops at: a quit at page 90 of 120 resumes from the last.
@@ -822,8 +821,12 @@ pub(crate) struct Scheduler {
     /// The model's recurrent state slots ([`Self::set_state_slots`]); 0 without recurrent layers.
     state_slots: u32,
     /// Bytes of one recurrent state ([`larch_model::Model::state_size`]): a parked sequence whose
-    /// slot is taken moves its state to host memory, within [`SPILL_BYTES`]. 0: it goes whole.
+    /// slot is taken moves its state to host memory, within [`Self::spill_bytes`]. 0: it goes
+    /// whole.
     pub(crate) state_size: usize,
+    /// Host memory spilled states may hold, set at load from what is free ([`SPILL_BYTES`] at
+    /// most).
+    pub(crate) spill_bytes: usize,
     /// The slots no running request holds.
     free_slots: Vec<u32>,
     /// Proposes each decoding sequence's guesses.
@@ -943,6 +946,7 @@ impl Scheduler {
             pin_piece: usize::MAX,
             state_slots: 0,
             state_size: 0,
+            spill_bytes: SPILL_BYTES,
             free_slots: Vec::new(),
             drafter: Box::<SuffixDrafter>::default(),
             draft: Vec::new(),
@@ -1593,14 +1597,14 @@ impl Scheduler {
         p.state
     }
 
-    /// Whether one more spilled state fits [`SPILL_BYTES`], once the spilled sequences that leave
+    /// Whether one more spilled state fits [`Self::spill_bytes`], once the spilled sequences that leave
     /// it no room went whole, in eviction order. A copy still pending counts at its full size.
     fn spill_room(&mut self, reclaimed: &mut u32) -> bool {
         let held = |s: &Self| -> usize {
             let hosts = s.parked.values().filter_map(|p| p.host.as_ref());
             hosts.map(|h| h.len().max(s.state_size)).sum()
         };
-        while held(self) + self.state_size > SPILL_BYTES {
+        while held(self) + self.state_size > self.spill_bytes {
             let Some(session) =
                 self.next_evicted(|p| p.host.as_ref().is_some_and(|h| !h.is_empty()))
             else {
@@ -1849,7 +1853,7 @@ impl Scheduler {
     }
 
     /// A free state slot, else a parked sequence's, in eviction order ([`Self::next_evicted`]).
-    /// With [`Self::state_size`] set and room under [`SPILL_BYTES`], its state moves to host memory
+    /// With [`Self::state_size`] set and room under [`Self::spill_bytes`], its state moves to host memory
     /// before the step ([`StepPlan::spills`]) and its KV stays, so its next turn loads the state
     /// and goes on; else it goes whole (a Demand reclaim, counted in the plan): its KV is no use
     /// without its state.

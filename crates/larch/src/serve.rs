@@ -1859,7 +1859,8 @@ fn drive(
         }
     });
     let answer = answer(&events, request, family, tools, &mut piece);
-    // The client runs the tools and is back with their results in seconds.
+    // The client runs the tools and is back with their results in seconds. The engine parks the
+    // turn before it sends Done, so this mark, sent after, lands on the parked sequence.
     if answer.as_ref().is_ok_and(|a| !a.calls.is_empty()) {
         tool_wait();
     }
