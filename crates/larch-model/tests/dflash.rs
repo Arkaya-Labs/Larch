@@ -167,18 +167,20 @@ fn a_ring_cut_past_its_reach_rebuilds_the_window() {
         drafter.propose(&s, c, &embed, &head, 1, &[], 3).unwrap();
         drafter.last_logits(&s, 3).unwrap()
     };
-    // Past the window (20), and a cut past the whole K and V ring (96 positions).
+    // Past the window (20) and the ring's reach (44 positions of its 96).
     let base = 64u32.div_ceil(n);
-    let extra = 120u32.div_ceil(n);
     let mut a = drafter.cache(&dev, &s, 1024).unwrap();
     feed(&mut a, base);
     let want = logits(&a);
-    let mut b = drafter.cache(&dev, &s, 1024).unwrap();
-    feed(&mut b, base + extra);
-    b.truncate(base * n);
-    assert_eq!(b.len(), base * n, "the cut keeps its positions");
-    drafter.observe(&s, &mut b, &taps, 0..0).unwrap();
-    assert_eq!(logits(&b), want);
+    // A cut that took some of the window's slots, and one that took them all.
+    for cut in [50, 120] {
+        let mut b = drafter.cache(&dev, &s, 1024).unwrap();
+        feed(&mut b, base + u32::div_ceil(cut, n));
+        b.truncate(base * n);
+        assert_eq!(b.len(), base * n, "the cut of {cut} keeps its positions");
+        drafter.observe(&s, &mut b, &taps, 0..0).unwrap();
+        assert_eq!(logits(&b), want, "cut {cut}");
+    }
     // Past the context rows too, it forgets every position, as before.
     let mut c = drafter.cache(&dev, &s, 1024).unwrap();
     feed(&mut c, base + 2000u32.div_ceil(n));

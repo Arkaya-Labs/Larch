@@ -81,8 +81,8 @@ pub struct DraftCache {
     /// answer, rebuilds the window's K and V from them instead of forgetting every position.
     ctx: Option<Buffer>,
     ctx_slots: u32,
-    /// The first position whose K and V the next observe or propose rebuilds from `ctx`.
-    rebuild: Option<u32>,
+    /// The positions whose K and V the next observe rebuilds from `ctx`.
+    rebuild: Option<Range<u32>>,
 }
 
 impl DraftCache {
@@ -105,9 +105,16 @@ impl DraftCache {
         self.len = match (cut > self.max_cut, cut > kept) {
             (false, _) => self.len.min(len),
             (true, false) => {
-                let need = self.pages * PAGE - self.max_cut;
-                let from = len.saturating_sub(need);
-                self.rebuild = Some(self.rebuild.map_or(from, |r| r.min(from)));
+                // The window before `len` needs its last `need` positions; of them, only those
+                // whose slots the cut positions took (before old len - slots) lost their K and V.
+                let slots = self.pages * PAGE;
+                let need = slots - self.max_cut;
+                let lost = len.saturating_sub(need)..self.len.saturating_sub(slots).min(len);
+                let lost = match self.rebuild.take() {
+                    Some(r) => r.start.min(lost.start)..r.end.max(lost.end).min(len),
+                    None => lost,
+                };
+                self.rebuild = (!lost.is_empty()).then_some(lost);
                 len
             }
             (true, true) => {
@@ -910,7 +917,7 @@ impl DflashDrafter {
     /// The K and V of the positions a cut back past the ring's own reach left to rebuild
     /// ([`DraftCache::truncate`]), from its context rows.
     fn rebuild(&self, s: &Stream, c: &mut DraftCache) -> Result<(), KError> {
-        let Some(from) = c.rebuild.take() else {
+        let Some(lost) = c.rebuild.take() else {
             return Ok(());
         };
         let Some(ring) = &c.ctx else {
@@ -919,8 +926,8 @@ impl DflashDrafter {
         let d = self.sh.d;
         let (pool, rope) = (self.pool(c), self.rope());
         let table = Tensor::new(ring, 0, DType::F32, &[i64::from(c.ctx_slots), d])?;
-        for p in (from..c.len).step_by(ROWS as usize) {
-            let m = i64::from((c.len - p).min(ROWS as u32));
+        for p in lost.clone().step_by(ROWS as usize) {
+            let m = i64::from((lost.end - p).min(ROWS as u32));
             let ids: Vec<i32> = (0..m as u32)
                 .map(|r| ((p + r) % c.ctx_slots) as i32)
                 .collect();
