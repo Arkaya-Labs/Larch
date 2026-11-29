@@ -29,6 +29,10 @@ Fixes for the Mac install.
 - Images: with `--mmproj` (not on Mac yet), user messages may carry base64 images (OpenAI
   `image_url`, Responses `input_image`, Anthropic `image`); without a projector they are refused
   with a `400`.
+- An answer that ends inside its think block with a tool call there (Qwen 3.5 after a tool result)
+  makes that call instead of coming back empty, and EOS no longer shows in reasoning text.
+- `/v1/responses` sends `reasoning` input items back to a thinking model as its earlier turns'
+  reasoning, as its chat template renders an agent's tool loop.
 - `ignore_eos` on every generating endpoint, as in llama-server, for load tests.
 - `/v1/models` lists `context_length`; `/api/status` counts reclaimed parked blocks, new
   conversations and prefix-cache hits.

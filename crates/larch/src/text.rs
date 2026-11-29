@@ -322,7 +322,9 @@ impl TextStream {
             _ if self.closed && piece.iter().all(|&b| b == b'\n') => true,
             _ => {
                 self.closed = false;
+                // EOS and the other control tokens are no text, here as in the answer.
                 if self.thinking
+                    && !self.runtime.tokenizer.hidden(id)
                     && let Some(hidden) = &mut self.hidden
                 {
                     hidden.extend_from_slice(piece);
@@ -708,9 +710,17 @@ mod tests {
 
     /// `thinker` on `template`.
     fn thinker_with(template: &str) -> Larch {
-        use larch_model::gguf::{Value, write};
         let tails = [("<think>", 4), ("<x>", 1), ("</think>", 4), ("\n\n", 4)];
-        let tails = tails.into_iter().chain([("<a0>", 1), ("<a1>", 1)]);
+        answering(
+            template,
+            &[&tails[..], &[("<a0>", 1), ("<a1>", 1)]].concat(),
+        )
+    }
+
+    /// A FakeModel that answers BOS on `template` with `tails` (text and token type), then EOS.
+    fn answering(template: &str, tails: &[(&str, i32)]) -> Larch {
+        use larch_model::gguf::{Value, write};
+        let tails = tails.iter().copied();
         let mut tokens: Vec<_> = (0..256)
             .map(|b| Value::Str(format!("<0x{b:02X}>")))
             .collect();
@@ -751,6 +761,29 @@ mod tests {
             thinking_budget: Some(2),
             ..GenParams::default()
         }
+    }
+
+    /// A reply that ends inside its think block (m12 under Codex) put EOS's text in the reasoning.
+    #[test]
+    fn eos_never_joins_the_reasoning() {
+        let v = answering(
+            "{{ messages[-1].content }}{{ bos_token }}",
+            &[("<think>", 4), ("<x>", 1)],
+        );
+        let mut session = v.session(SessionOptions::default());
+        let p = GenParams {
+            temperature: Some(0.0),
+            ..GenParams::default()
+        };
+        let (mut text, mut thinking) = (String::new(), None);
+        for event in session.send("q", p).unwrap() {
+            match event {
+                TextEvent::Text { delta, .. } => text.push_str(&delta),
+                TextEvent::Done { thinking: t, .. } => thinking = t,
+                e => panic!("{e:?}"),
+            }
+        }
+        assert_eq!((text.as_str(), thinking.as_deref()), ("", Some("<x>")));
     }
 
     #[test]

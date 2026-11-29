@@ -105,7 +105,7 @@ The same model, tools and thinking as `/v1/chat/completions`, in the Responses A
 
 | Field | Support |
 |---|---|
-| `input` | A string, or a list of items: `message` (text, and `input_image` in user messages), `function_call`, `function_call_output`. `reasoning` items are accepted and left out of the prompt, as chat templates leave reasoning out of history |
+| `input` | A string, or a list of items: `message` (text, and `input_image` in user messages), `function_call`, `function_call_output`. On a model that thinks, a `reasoning` item's text (its `reasoning_text` content, else its summary) goes back as the next assistant message's reasoning, which the chat template shows for the turns since the last user message; elsewhere it is left out |
 | `instructions` | Yes, as the system prompt |
 | `tools` | `function` tools (`name`, `description`, `parameters`). Other tool types (`web_search`, `local_shell`, `custom`) are left out, with a line in serve's log, so the model never sees them |
 | `tool_choice` | `auto`, `none`, `required` or `{"type": "function", "name": ...}` |

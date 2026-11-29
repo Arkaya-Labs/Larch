@@ -2013,9 +2013,13 @@ struct ResponsesIn {
 
 /// The Responses API's input items as chat messages, the `instructions` first; images go into
 /// `images`. A function call joins the assistant message before it, as chat templates take calls.
+/// With `thinks` (the template thinks), a reasoning item opens the next assistant message as a
+/// think block, which thinking templates (Qwen3, Qwen 3.5) read back as its reasoning: they show it
+/// for the turns since the last user message, the turns of an agent's tool loop.
 fn responses_input(
     input: Value,
     instructions: Option<String>,
+    thinks: bool,
     images: &mut Vec<Arc<Image>>,
 ) -> Result<Vec<ToolMessage>, Fail> {
     let message = |role: &str, content: String| ToolMessage {
@@ -2034,6 +2038,12 @@ fn responses_input(
         .map(|i| message("system", i))
         .into_iter()
         .collect();
+    // The reasoning the next assistant message opens with.
+    let mut thought: Option<String> = None;
+    let assistant = |thought: &mut Option<String>, content: String| match thought.take() {
+        Some(t) => message("assistant", format!("<think>\n{t}\n</think>\n\n{content}")),
+        None => message("assistant", content),
+    };
     let items = match input {
         Value::String(text) => vec![json!({"role": "user", "content": text})],
         Value::Array(items) => items,
@@ -2054,7 +2064,13 @@ fn responses_input(
                     "user" => content_of(&item["content"], images)?,
                     _ => text_of(&item["content"])?,
                 };
-                messages.push(message(role, content));
+                messages.push(match role {
+                    "assistant" => assistant(&mut thought, content),
+                    _ => {
+                        thought = None;
+                        message(role, content)
+                    }
+                });
             }
             Some("function_call") => {
                 let call = HistoryCall {
@@ -2066,7 +2082,7 @@ fn responses_input(
                     Some(m) if m.role == "assistant" => m.tool_calls.push(call),
                     _ => messages.push(ToolMessage {
                         tool_calls: vec![call],
-                        ..message("assistant", String::new())
+                        ..assistant(&mut thought, String::new())
                     }),
                 }
             }
@@ -2074,7 +2090,22 @@ fn responses_input(
                 tool_call_id: field(&item, "call_id")?,
                 ..message("tool", text_of(&item["output"])?)
             }),
-            // The model's own reasoning; templates drop it from history.
+            // Its `reasoning_text` content as larch sends it, else its summary; encrypted content
+            // is another server's.
+            Some("reasoning") if thinks => {
+                let texts = |key: &str| -> Vec<&str> {
+                    (item[key].as_array().into_iter().flatten())
+                        .filter_map(|part| part["text"].as_str())
+                        .collect()
+                };
+                let text = match texts("content") {
+                    t if t.is_empty() => texts("summary"),
+                    t => t,
+                };
+                if !text.is_empty() {
+                    thought = Some(text.concat());
+                }
+            }
             Some("reasoning") => {}
             kind => {
                 return Err(bad(format!(
@@ -2156,7 +2187,7 @@ fn responses(
     let (tools, family, grammar, auto) = server.tools(tools, mode, schema.as_ref(), thinking)?;
     let (grammar, auto) = eos_grammar(req.ignore_eos, grammar, auto)?;
     let mut images = Vec::new();
-    let messages = responses_input(req.input, req.instructions, &mut images)?;
+    let messages = responses_input(req.input, req.instructions, server.thinks, &mut images)?;
     let prompt = render(server, messages, &tools, thinking, server.keeps(), &images)?;
     let p = GenParams {
         max_tokens: max_tokens(server, req.max_output_tokens, prompt.tokens.len())?,
@@ -2513,6 +2544,21 @@ fn answer(
                     );
                 }
                 let (end, mut calls) = family.map_or((text.len(), Vec::new()), |f| split(f, &text));
+                // m12 under Codex, after a tool result: it wrote its call inside the think block
+                // and ended there, so the turn went out empty. An answer with neither text nor a
+                // call makes the calls its reasoning ends with; a block that a call sits in and an
+                // answer follows stays as it was written.
+                let mut thinking = thinking;
+                if calls.is_empty()
+                    && text.trim().is_empty()
+                    && let (Some(f), Some(thought)) = (family, &mut thinking)
+                {
+                    let (at, found) = split(f, thought);
+                    if !found.is_empty() {
+                        thought.truncate(at);
+                        calls = found;
+                    }
+                }
                 for c in &mut calls {
                     toolcall::coerce(c, tools);
                 }
@@ -4254,6 +4300,77 @@ mod tests {
             "{v}"
         );
         f.said.lock().unwrap().clear();
+    }
+
+    /// Codex sends each turn's reasoning back before its call. A thinking template shows the
+    /// reasoning of the turns since the last user message, so dropping it rendered those turns
+    /// with an empty think block the model never wrote (m12 then stopped closing its own).
+    #[test]
+    fn responses_keep_the_reasoning_of_the_tool_loop() {
+        let input = |reasoning: Value| {
+            json!([
+                {"role": "user", "content": "fix it"},
+                reasoning,
+                {"type": "function_call", "call_id": "c1", "name": "exec", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "c1", "output": "ok"},
+                {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "stale"}]},
+                {"role": "user", "content": "thanks"},
+            ])
+        };
+        let plan = json!({"type": "reasoning", "summary": [],
+            "content": [{"type": "reasoning_text", "text": "read main.py"}]});
+        let contents = |thinks, reasoning| {
+            let Ok(m) = responses_input(input(reasoning), None, thinks, &mut Vec::new()) else {
+                panic!("refused")
+            };
+            m.into_iter().map(|m| m.content).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            contents(true, plan.clone()),
+            [
+                "fix it",
+                "<think>\nread main.py\n</think>\n\n",
+                "ok",
+                "thanks"
+            ]
+        );
+        // From its summary when it has no content; never on a template that does not think.
+        let summary =
+            json!({"type": "reasoning", "summary": [{"type": "summary_text", "text": "s"}]});
+        assert_eq!(contents(true, summary)[1], "<think>\ns\n</think>\n\n");
+        assert_eq!(contents(false, plan)[1], "");
+    }
+
+    /// m12 under Codex wrote its call inside the think block and ended there; the turn went out
+    /// as reasoning alone and Codex stopped.
+    #[test]
+    fn a_call_the_reasoning_ends_with_is_made() {
+        let f = Fixture::with_tokens(None, Duration::ZERO, &["<think>", "</think>"], |s| {
+            s.thinks = true;
+        });
+        let g = Gguf::parse(&std::fs::read(tiny::TOKENIZER_GGUF).unwrap()).unwrap();
+        let think = g
+            .get("tokenizer.ggml.tokens")
+            .unwrap()
+            .as_arr()
+            .unwrap()
+            .len() as u32;
+        let tools = json!([flat_weather()]);
+        f.said.lock().unwrap().push_back(think);
+        f.say(&format!("I'll look it up.\n{CALL}"));
+        let (status, body) = f.post(
+            "/v1/responses",
+            &json!({"input": "weather?", "tools": tools}),
+        );
+        assert_eq!(status, 200, "{body}");
+        let v = json(&body);
+        let kinds: Vec<_> = (v["output"].as_array().unwrap().iter())
+            .map(|o| o["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(kinds, ["reasoning", "function_call"], "{v}");
+        assert_eq!(v["output"][1]["name"], "get_weather");
+        let thought = v["output"][0]["content"][0]["text"].as_str().unwrap();
+        assert!(!thought.contains("tool_call"), "{thought}");
     }
 
     #[test]
