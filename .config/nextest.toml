@@ -1,0 +1,19 @@
+# cargo-nextest, as ci.yml runs it (`cargo nextest run --profile ci`). Each test runs in its own
+# process, and the test binaries run side by side.
+
+[profile.ci]
+# Every test runs, so one failure does not hide the rest (cargo test --no-fail-fast before).
+fail-fast = false
+# No retries: a test that passes only on a second try is a bug to fix, not a pass.
+retries = 0
+# Name the tests still running every minute, so a hung test shows up in the log. The job's
+# timeout-minutes stops a hung run.
+slow-timeout = { period = "60s" }
+failure-output = "immediate-final"
+
+# These assert the fault path's 20 ms flush budget and 100 ms exit (architecture 9.11). Beside the
+# other test processes on a 4-core windows-2025 runner the flush thread started past the budget
+# (#23's run; the chat CLI's fault-line test in #24's run), so they run with the machine to themselves.
+[[profile.ci.overrides]]
+filter = "(package(larch-engine) & (binary(fault_inject) | binary(recovery))) | (package(larch) & binary(facade) & test(=chat_cli_fault_reports_fault_line_and_caller_error_before_exit))"
+threads-required = "num-test-threads"
