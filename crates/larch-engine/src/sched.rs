@@ -1862,7 +1862,10 @@ impl Scheduler {
             let held: usize = (self.parked.values().filter_map(|p| p.host.as_ref()))
                 .map(|h| h.len().max(self.state_size))
                 .sum();
-            eprintln!("larch_state_spill,{held},{},{}", self.state_size, self.spill_bytes);
+            eprintln!(
+                "larch_state_spill,{held},{},{}",
+                self.state_size, self.spill_bytes
+            );
         }
         let held = |s: &Self| -> usize {
             let hosts = s.parked.values().filter_map(|p| p.host.as_ref());
@@ -1967,6 +1970,13 @@ impl Scheduler {
                 lcp >= BLOCK_TOKENS
             };
         if !useful {
+            if diagnostics() {
+                let (same_gen, same_ns) = (p.generation == self.generation, p.namespace == ns);
+                let (n_kv, prompt) = (p.n_kv, r.seq.tokens.len());
+                eprintln!(
+                    "larch_kv_unspill_useless,{session},{lcp},{n_kv},{prompt},{same_gen},{same_ns}"
+                );
+            }
             let slot = self.drop_parked(session, reclaimed);
             self.free_slots.extend(slot);
             return true;
@@ -1989,6 +1999,12 @@ impl Scheduler {
             }
             if !self.running.is_empty() {
                 return false;
+            }
+            if diagnostics() {
+                eprintln!(
+                    "larch_kv_unspill_short,{session},{need},{}",
+                    self.blocks.free.len()
+                );
             }
             let slot = self.drop_parked(session, reclaimed);
             self.free_slots.extend(slot);
@@ -7124,12 +7140,17 @@ mod tests {
             }
             h
         };
-        let run = |spill: bool| {
+        let run = |spill: bool, hybrid: bool| {
             // Up to 5120 tokens of conversation each; 384 blocks = 6144 tokens.
             let mut s = Scheduler::new(384);
             s.configure_prefix_cache(256);
             if spill {
                 (s.kv_block_bytes, s.kv_spill_bytes) = (1, usize::MAX);
+            }
+            if hybrid {
+                // A slot each, a running turn's snapshot's and one spare: no state moves to host.
+                s.set_state_slots(6);
+                (s.state_size, s.spill_bytes) = (1, usize::MAX);
             }
             let mut t = 0;
             let mut reused = Vec::new();
@@ -7146,17 +7167,65 @@ mod tests {
             s.check();
             reused
         };
-        let kept = run(true);
-        // Each later turn reuses its previous turn's whole prompt (its history then its two tokens).
-        for (i, &r) in kept.iter().enumerate() {
-            let turn = 2 + i / 4;
-            assert!(r as usize >= system.len() + 1024 * (turn - 1), "{kept:?}");
+        for hybrid in [false, true] {
+            let kept = run(true, hybrid);
+            // Each later turn reuses its previous turn's history (a dense model's whole prompt).
+            for (i, &r) in kept.iter().enumerate() {
+                let turn = 2 + i / 4;
+                assert!(
+                    r as usize >= system.len() + 1024 * (turn - 1),
+                    "{hybrid} {kept:?}"
+                );
+            }
+            let dropped = run(false, hybrid);
+            assert!(
+                dropped.iter().sum::<u32>() < kept.iter().sum::<u32>(),
+                "{hybrid} {dropped:?} against {kept:?}"
+            );
         }
-        let dropped = run(false);
-        assert!(
-            dropped.iter().sum::<u32>() < kept.iter().sum::<u32>(),
-            "{dropped:?} against {kept:?}"
-        );
+    }
+
+    /// Eight agents at once on a hybrid whose pool holds about two of their histories, as `larch
+    /// serve` runs them: every waiting one's KV moves to disk and each next turn loads it back.
+    #[test]
+    fn concurrent_agents_on_a_hybrid_resume_from_spilled_kv() {
+        let limits = lim(Policy::DecodeFirst, 8, 2048, 0.99);
+        let system = conversation(0, 2048);
+        let history = |c: u32, turns: usize| {
+            let mut h = system.clone();
+            for t in 0..turns {
+                h.extend(conversation(c * 10 + t as u32, 1024));
+            }
+            h
+        };
+        let mut s = Scheduler::new(640);
+        s.configure_prefix_cache(256);
+        (s.kv_block_bytes, s.kv_spill_bytes) = (1, usize::MAX);
+        s.set_state_slots(16);
+        (s.state_size, s.spill_bytes) = (1, usize::MAX);
+        let mut t = 0;
+        let mut reused = Vec::new();
+        for turn in 1..=3 {
+            let rx: Vec<_> = (1..=8u32)
+                .map(|c| {
+                    agent_turn(
+                        &mut s,
+                        u64::from(turn as u32 * 10 + c),
+                        c,
+                        &history(c, turn),
+                    )
+                })
+                .collect();
+            run_all(&mut s, &limits, &[90], &mut t);
+            if turn > 1 {
+                reused.extend(rx.iter().map(cached));
+            }
+        }
+        s.check();
+        for (i, &r) in reused.iter().enumerate() {
+            let turn = 2 + i / 8;
+            assert!(r as usize >= system.len() + 1024 * (turn - 1), "{reused:?}");
+        }
     }
 
     /// A start that takes the slot of a parked conversation whose own next turn waits behind it:
