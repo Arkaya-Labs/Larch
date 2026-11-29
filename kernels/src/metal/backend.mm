@@ -57,11 +57,7 @@ struct kernels {
   id<MTLComputePipelineState> mmvq_id[DTYPES], mmvq_id_grouped[DTYPES];
   id<MTLComputePipelineState> mmvq_id_mm[2][DTYPES];  // the tensor path's grouped mmvq_id, [64 x 32 tile]
   id<MTLComputePipelineState> mmvq_id1[DTYPES];  // Q3_K, Q4_K, Q5_K and Q6_K, nil for the others
-  id<MTLComputePipelineState> mmvq_id1n[DTYPES];
-  // Expert-major mmvq_id1 / mmvq_id1n (k from 1024, and under it) at 2 rows or more, LARCH_METAL_MOE_XM.
-  id<MTLComputePipelineState> mmvq_idx[2][DTYPES];
-  // The same with each lane's weights decoded once for 4 pairs (Q3_K, Q4_K), LARCH_METAL_MOE_XR.
-  id<MTLComputePipelineState> mmvq_idr[2][DTYPES];  // the same formats, for experts under 1024 wide
+  id<MTLComputePipelineState> mmvq_id1n[DTYPES];  // the same formats, for experts under 1024 wide
   id<MTLComputePipelineState> attn_flash[3];                 // head_dim up to 64, 128 and 256
   // The simdgroup-matrix kernels for GPUs without the tensor API; nil when LARCH_METAL_SIMD_KERNELS=0.
   id<MTLComputePipelineState> gemm_qs[DTYPES], mmvq_id_mm_sg[DTYPES];
@@ -103,12 +99,6 @@ struct kernels {
 // LARCH_METAL_NAX_DENSE (default 1): Q8_0, Q4_K, Q5_K and Q6_K mmvq at 2-16 rows take vv_mmvq_nax_<format> (the
 //   nq3 NAX plan on GGUF blocks, macOS 26.2 and the tensor API); 0 keeps the mma, shared-x and tile kernels, for
 //   A/B timing.
-// LARCH_METAL_MOE_XR (default 1): per-pair mmvq_id at 2 rows or more (decode at several chats, a drafter's check
-//   steps) on Q3_K and Q4_K walks the pairs by expert and decodes each lane's weights once for 4 of them
-//   (vv_mmvq_idr): q36 check steps at 8 rows pick 47 distinct experts per 100 pairs (8 chats 61), and the
-//   per-pair kernels' time follows their decode work, not the bytes. 0 keeps the per-pair grid.
-// LARCH_METAL_MOE_XM (default 0): the expert walk without the shared decode (vv_mmvq_idx, Q3_K to Q6_K), where
-//   LARCH_METAL_MOE_XR does not run; for A/B timing (M5, 28 Nov: gate/up +2-4 %, down -4-8 %).
 // LARCH_METAL_ATTN_NAX (default 1): flash prefill at head_dim 64, 128 or 256 takes vv_attn_paged_nax (MLX's NAX
 //   attention over the paged pool, macOS 26.2 and the tensor API); 0 keeps vv_attn_flash, for A/B timing.
 // LARCH_METAL_ATTN_NAX_HM (default 0): 1 launches vv_attn_paged_nax with the q head as grid x (the _hm kernels),
@@ -116,7 +106,7 @@ struct kernels {
 struct feed {
   bool concurrent = true, commit = true, profile = false, simd_kernels = true, moe_prefetch = true, gdn_wide = true,
        moe_narrow = true, gdn_chunk = true, attn_nax = true, attn_nax_hm = false, mmvq_nax = false, mmvq_nax_raw = false,
-       nax_dense = true, moe_xm = false, moe_xr = true;
+       nax_dense = true;
 };
 static constexpr uint32_t first_commit = 32, commit_every = 128;
 struct mtl_device : larch_device {
@@ -201,9 +191,7 @@ static larch_status read_feed(feed* f) {
                                  std::pair{"LARCH_METAL_ATTN_NAX_HM", &f->attn_nax_hm},
                                  std::pair{"LARCH_METAL_MMVQ_NAX", &f->mmvq_nax},
                                  std::pair{"LARCH_METAL_MMVQ_NAX_RAW", &f->mmvq_nax_raw},
-                                 std::pair{"LARCH_METAL_NAX_DENSE", &f->nax_dense},
-                                 std::pair{"LARCH_METAL_MOE_XM", &f->moe_xm},
-                                 std::pair{"LARCH_METAL_MOE_XR", &f->moe_xr}}) {
+                                 std::pair{"LARCH_METAL_NAX_DENSE", &f->nax_dense}}) {
     const char* c = std::getenv(name);
     if (c && std::strcmp(c, "0") && std::strcmp(c, "1"))
       return vv_fail(LARCH_ERR_INVALID_ARG, std::string(name) + " must be 0 or 1");
@@ -467,12 +455,6 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
         k.mmvq1[t] = pipe(std::string("vv_mmvq1_") + dtype_name[t], 32 * MMVQ1_SG);
         k.mmvq_id1[t] = pipe(std::string("vv_mmvq_id1_") + dtype_name[t], 32 * MMVQ1_SG);
         if (fed.moe_narrow) k.mmvq_id1n[t] = opt(std::string("vv_mmvq_id1n_") + dtype_name[t], 32 * MMVQ1_SG);
-        if (fed.moe_xm)
-          for (int nw = 0; nw < 2; ++nw)
-            k.mmvq_idx[nw][t] = opt(std::string(nw ? "vv_mmvq_idxn_" : "vv_mmvq_idx_") + dtype_name[t], 32 * MMVQ1_SG);
-        if (fed.moe_xr && (t == LARCH_Q3_K || t == LARCH_Q4_K))
-          for (int nw = 0; nw < 2; ++nw)
-            k.mmvq_idr[nw][t] = opt(std::string(nw ? "vv_mmvq_idrn_" : "vv_mmvq_idr_") + dtype_name[t], 32 * MMVQ1_SG);
         k.moe_gu[t] = pipe(std::string("vv_moe_gu_") + dtype_name[t], 32 * MMVQ1_SG);
         if (fed.moe_narrow) k.moe_gu_n[t] = opt(std::string("vv_moe_gu_n_") + dtype_name[t], 32 * MMVQ1_SG);
       }
@@ -1396,15 +1378,6 @@ static void pair_hist(mtl_stream* s, const view& ids, uint32_t rows, uint32_t sl
   commit(s);
 }
 
-// mmvq_id's expert-major kernel for a per-pair call (LARCH_METAL_MOE_XR / XM), nil where the per-pair grid runs.
-id<MTLComputePipelineState> expert_major(larch_stream* vs, const mtl_stream* s, const view& w, int64_t rows,
-                                         int64_t experts) {
-  const bool nw = w.cols < 1024;
-  const id<MTLComputePipelineState> xm =
-      ks(vs).mmvq_idr[nw][w.dtype] ? ks(vs).mmvq_idr[nw][w.dtype] : ks(vs).mmvq_idx[nw][w.dtype];
-  return !s->check && rows >= 2 && experts <= MOE_ROUTE_MAX && (!nw || ks(vs).mmvq_id1n[w.dtype]) ? xm : nil;
-}
-
 // 4 simdgroups per threadgroup over w's columns, by (row, slot) pairs, or by rows when weighted.
 larch_status mmvq_id(larch_stream* vs, const larch_tensor* w_quant, const larch_tensor* x_f16,
                       const larch_tensor* ids_i32, const larch_tensor* bias_or_null,
@@ -1432,27 +1405,6 @@ larch_status mmvq_id(larch_stream* vs, const larch_tensor* w_quant, const larch_
         pair_hist(s, ids, u32(x.rows), u32(slots),
                   std::string(s->check ? "check " : "") + dtype_name[w.dtype] + " " + std::to_string(n) + "x" +
                       std::to_string(w.cols) + ", " + std::to_string(x.rows) + " rows");
-      // Expert-major from 2 rows: vv_moe_group's lists, the pairs by expert, then (weighted) vv_moe_reduce. Not in
-      // drafter mode (exact checks), where a row's bits must be the one-row call's: vv_mmvq_idr sums in another
-      // order. The engine's fast checks (plain mmvq) take it.
-      const bool nw = w.cols < 1024;
-      const id<MTLComputePipelineState> xm = expert_major(vs, s, w, x.rows, experts);
-      if (xm) {
-        const uint64_t lists = (uint64_t(experts + 1 + pairs) * 4 + 15) / 16 * 16;
-        const uint64_t parts = weighted ? uint64_t(pairs) * uint64_t(n) * 4 : 0;
-        if (s->moe_scratch.length < lists + parts) {  // work queued with the old one keeps it alive
-          if (lists + parts > s->dev->dev.maxBufferLength) throw std::bad_alloc();
-          s->moe_scratch = [s->dev->dev newBufferWithLength:lists + parts options:MTLResourceStorageModePrivate];
-          if (!s->moe_scratch) throw std::bad_alloc();
-        }
-        const arg lst{s->moe_scratch, 0, lists}, part{s->moe_scratch, lists, parts};
-        groups(s, ks(vs).moe_group, {input(ids), lst}, a, 1, 256);
-        const int64_t cols = MMVQ1_SG * (nw ? MMVQ1N_C : MMVQ1_NR);
-        groups(s, xm, {input(w), input(x), input(lst), input_or(b, at(w)), weighted ? part : at(o)},
-               a, (n + cols - 1) / cols, 32 * MMVQ1_SG, experts);
-        if (weighted) each(s, ks(vs).moe_reduce, {input(part), input(wt), at(o)}, a, n, x.rows);
-        return;
-      }
       if (w.dtype == LARCH_NQ3) {  // 2 simdgroups of 4 columns; under 1024 wide, 4 lanes a unit's item instead of 8
         groups(s, ks(vs).mmvq_id_nq3[w.cols < 1024],
                {input(w), input(x), input(ids), input_or(b, at(w)), input_or(wt, at(w)), at(o)}, a, (n + 7) / 8, 64,
@@ -1768,7 +1720,6 @@ larch_status fused_moe_gate_up(larch_stream* vs, const larch_tensor* gate_w, con
     const bool per_pair = s->check || pairs < MOE_GROUP_PAIRS * experts || experts > MOE_ROUTE_MAX ||
                           g.cols > 1024 * MOE_GROUP_T;
     if (!per_pair || g.dtype != u.dtype || g.rs != u.rs) throw unsupported("fused_moe_gate_up: not one per-pair format");
-    if (expert_major(vs, s, g, x.rows, experts)) throw unsupported("fused_moe_gate_up: the sequence walks by expert");
     const bool nq3 = g.dtype == LARCH_NQ3;
     const id<MTLComputePipelineState> narrow = g.cols < 1024 ? ks(vs).moe_gu_n[g.dtype] : nil;
     const id<MTLComputePipelineState> pso = narrow ? narrow : ks(vs).moe_gu[g.dtype];
