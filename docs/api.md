@@ -94,14 +94,10 @@ error that says why, so you never get an answer that silently ignored your setti
 | `logprobs` | Refused: not supported yet |
 | `frequency_penalty`, `presence_penalty` | Refused unless `0`. Use the `repeat_penalty_default` knob instead |
 | `reasoning_effort`, `chat_template_kwargs.enable_thinking`, `think` | Turn thinking on or off for a model that thinks. `reasoning_effort: "none"` is off; any other effort is on. Unset, the model thinks as its chat template does by default |
-| `ignore_eos` | Yes, as in llama-server: the answer runs to `max_tokens`. For load tests. Refused with a forced tool call or a JSON answer; tool calls under `auto` then run without the call grammar |
+| `ignore_eos` | Yes, as in llama-server: the answer runs to `max_tokens`. For load tests. Refused with a forced tool call or a JSON answer; under `--tool-grammar`, tool calls under `auto` then run without the call grammar |
 
 A thinking model's reasoning streams as `reasoning_content` deltas, and a non-streamed answer
 carries it in `message.reasoning_content`. It is never part of `content`.
-
-Tool calls are held to their tool's schema by a grammar, under `tool_choice` `auto` too, so every
-call parses. `larch serve --no-tool-grammar` leaves `auto` calls free, as before; a forced call and
-a JSON answer are always held. A tool list too large for the grammar runs without it.
 
 ### `/v1/responses`
 
@@ -111,7 +107,7 @@ The same model, tools and thinking as `/v1/chat/completions`, in the Responses A
 |---|---|
 | `input` | A string, or a list of items: `message` (text, and `input_image` in user messages), `function_call`, `function_call_output`. `reasoning` items are accepted and left out of the prompt, as chat templates leave reasoning out of history |
 | `instructions` | Yes, as the system prompt |
-| `tools` | `function` tools (`name`, `description`, `parameters`). Other tool types are refused |
+| `tools` | `function` tools (`name`, `description`, `parameters`). Other tool types (`web_search`, `local_shell`, `custom`) are left out, with a line in serve's log, so the model never sees them |
 | `tool_choice` | `auto`, `none`, `required` or `{"type": "function", "name": ...}` |
 | `max_output_tokens`, `temperature`, `top_p`, `stream` | Yes |
 | `reasoning.effort` | `"none"` turns thinking off; any other effort turns it on |
@@ -171,14 +167,15 @@ larch serve -m model.gguf --mmproj mmproj.gguf
 Images go in user messages, inline as base64: a `data:` URL in OpenAI's `image_url` part or the
 Responses API's `input_image`, or a `base64` source in an Anthropic `image` block. Larch fetches no
 URLs, so a link to an image is refused, and without a projector any image is refused with a `400`
-that says so. A request with images runs outside the conversations Larch keeps between requests,
+that says so. On a Mac, `--mmproj` is refused for now, as the app keeps vision off there until it
+is checked against llama.cpp. A request with images runs outside the conversations Larch keeps between requests,
 so on a hybrid model (one with recurrent state) it reads its whole prompt again.
 
 ## Status
 
 `GET /api/status` reports the deployment, health, traffic and knobs. Its `load` object also counts
 the parked KV blocks the engine has taken back for other requests since start
-(`parked_reclaimed`), the requests that started a new conversation (`new_conversations`), and the
+(`parked_reclaimed`, a lower bound: it sums the samples the status reader saw), the requests that started a new conversation (`new_conversations`), and the
 prefix cache's `prefix_cache_lookups`, `prefix_cache_hits` and `prefix_cache_reused_tokens`.
 
 ## Authentication

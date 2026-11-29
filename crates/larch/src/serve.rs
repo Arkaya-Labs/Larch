@@ -1,7 +1,7 @@
 //! `larch serve`: the OpenAI endpoints (`/v1/chat/completions`, `/v1/responses`,
 //! `/v1/completions`, `/v1/models`) and Anthropic's (`/v1/messages`) over the facade, `/health`
-//! for probes (plan v20-16), and `/api/status` for monitors. One request per connection, one thread per connection, std
-//! only: no HTTP or TLS dependency.
+//! for probes (plan v20-16), and `/api/status` for monitors. One request per connection, one
+//! thread per connection, std only: no HTTP or TLS dependency.
 //!
 //! Agent clients run against it as they would against a gateway or an OpenAI-compatible server
 //! (tests/serve-*.json are real requests from Qwen Code and OpenCode, and Claude Code's shape: its
@@ -109,15 +109,12 @@ pub struct Options {
     /// GGUFs say `llama`).
     #[arg(long, value_parser = ["qwen3", "llama3", "mistral"])]
     pub tool_format: Option<String>,
-    /// Leave tool calls under `tool_choice` auto free of the call grammar, which otherwise holds
-    /// each to its tool's schema, as larch's agent does; a forced call and an XML-body call stay
-    /// held. Qwen3's JSON calls are held from `<tool_call>` on, wherever it shows (a `<think>`
-    /// block too); Llama 3 and Mistral calls only after `<|python_tag|>` or `[TOOL_CALLS]`, so a
-    /// bare one stays free. A tool list too large for the grammar runs without it.
+    /// Hold tool calls under `tool_choice` auto to their tool's schema with the call grammar, as
+    /// larch's agent does; without it only a forced call and an XML-body call are held. Qwen3's
+    /// JSON calls are held from `<tool_call>` on, wherever it shows (a `<think>` block too); Llama 3
+    /// and Mistral calls only after `<|python_tag|>` or `[TOOL_CALLS]`, so a bare one stays free. A
+    /// tool list too large for the grammar runs without it.
     #[arg(long)]
-    pub no_tool_grammar: bool,
-    /// The old switch for what is now the default; accepted so older scripts still start.
-    #[arg(long, hide = true, conflicts_with = "no_tool_grammar")]
     pub tool_grammar: bool,
     /// Vision projector (mmproj GGUF) beside the model, so requests may carry images.
     #[arg(long)]
@@ -135,6 +132,12 @@ pub struct Options {
 
 /// Loads the model, then serves until the process is stopped.
 pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
+    // As the app does (mmproj_beside): the vision ops are not checked on Metal yet.
+    // ponytail: lift once Metal vision parity against llama.cpp passes.
+    ensure!(
+        !(cfg!(target_os = "macos") && opts.mmproj.is_some()),
+        "--mmproj: images are not supported on Mac yet"
+    );
     let key = env::var("LARCH_API_KEY").ok().filter(|k| !k.is_empty());
     // Checked before the weights load, so a bad --host fails fast under the supervisor.
     let reachable = (opts.host.as_str(), opts.port)
@@ -203,7 +206,7 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
     )?;
     let server = Server {
         xml,
-        tool_grammar: !opts.no_tool_grammar,
+        tool_grammar: opts.tool_grammar,
         thinking: opts.thinking.as_deref().map(|t| t == "on"),
         ..Server::new(larch, name, key, opts.tool_format.as_deref())
     };
@@ -225,7 +228,7 @@ struct Server {
     family: Option<Family>,
     /// The chat template writes calls in the XML body ([`toolcall::xml_body`]).
     xml: bool,
-    /// An Auto call is held to its schema in the JSON body too; `--no-tool-grammar` clears it.
+    /// `--tool-grammar`: an Auto call is held to its schema in the JSON body too.
     tool_grammar: bool,
     /// The template thinks by default: it renders differently with thinking off. A forced call
     /// then arms after `</think>`, and a JSON answer renders with thinking off.
@@ -265,7 +268,7 @@ impl Server {
             key,
             family,
             xml: false,
-            tool_grammar: true,
+            tool_grammar: false,
             thinks,
             thinking: None,
             started,
@@ -871,7 +874,8 @@ struct Watch {
     spans: VecDeque<(f64, RequestSpan)>,
     engine: Option<EngineSample>,
     device: Option<DeviceSample>,
-    /// Parked blocks the engine has taken back for other requests since serve started.
+    /// Parked blocks the engine has taken back for other requests since serve started, as the
+    /// samples this reader saw count them: a ring that laps the reader drops some, so at least.
     reclaimed: u64,
 }
 
@@ -2019,6 +2023,13 @@ fn responses_input(
         content,
         ..ToolMessage::default()
     };
+    let field = |item: &Value, key: &str| match item[key].as_str() {
+        Some(v) if !v.is_empty() => Ok(v.to_owned()),
+        _ => Err(bad(format!(
+            "{} input items need {key}",
+            item["type"].as_str().unwrap_or_default()
+        ))),
+    };
     let mut messages: Vec<_> = instructions
         .map(|i| message("system", i))
         .into_iter()
@@ -2047,9 +2058,9 @@ fn responses_input(
             }
             Some("function_call") => {
                 let call = HistoryCall {
-                    name: item["name"].as_str().unwrap_or_default().into(),
+                    name: field(&item, "name")?,
                     arguments: item["arguments"].clone(),
-                    id: item["call_id"].as_str().unwrap_or_default().into(),
+                    id: field(&item, "call_id")?,
                 };
                 match messages.last_mut() {
                     Some(m) if m.role == "assistant" => m.tool_calls.push(call),
@@ -2060,7 +2071,7 @@ fn responses_input(
                 }
             }
             Some("function_call_output") => messages.push(ToolMessage {
-                tool_call_id: item["call_id"].as_str().unwrap_or_default().into(),
+                tool_call_id: field(&item, "call_id")?,
                 ..message("tool", text_of(&item["output"])?)
             }),
             // The model's own reasoning; templates drop it from history.
@@ -2109,18 +2120,25 @@ fn responses(
             _ => return Err(bad(format!("text.format {f} is not supported"))),
         },
     };
+    // Codex may list built-in tools (`web_search`, `local_shell`, a freeform `custom` one) beside
+    // its functions; refusing the request would fail every turn, so they drop, and the model
+    // never sees them.
+    // ponytail: map `custom` to a one-string-argument function when a Codex config relies on it.
     let tools = (req.tools.into_iter())
-        .map(|t| match t["type"].as_str() {
-            Some("function") => Ok(json!({"type": "function", "function": {
+        .filter_map(|t| match t["type"].as_str() {
+            Some("function") => Some(json!({"type": "function", "function": {
                 "name": t["name"], "description": t["description"].as_str().unwrap_or_default(),
                 "parameters": t["parameters"],
             }})),
-            kind => Err(bad(format!(
-                "{} tools are not supported",
-                kind.unwrap_or("untyped")
-            ))),
+            kind => {
+                eprintln!(
+                    "serve: /v1/responses leaves out a {} tool, which larch does not run",
+                    kind.unwrap_or("untyped")
+                );
+                None
+            }
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Vec<_>>();
     let mode = match &req.tool_choice {
         None => Some(Mode::Auto),
         Some(c) => match (c.as_str(), c["name"].as_str()) {
@@ -2223,6 +2241,9 @@ fn responses(
     // The finished items, and the open one: whether it is reasoning, and its text so far.
     let mut output: Vec<Value> = Vec::new();
     let mut open: Option<(bool, String)> = None;
+    // Answer text that is only whitespace so far, held until text with more shows: before a call
+    // (Qwen writes blank lines ahead of `<tool_call>`) it opens no message, as unstreamed.
+    let mut blank = String::new();
     // Ends the open item: its text's done event, its part's and its own.
     let close = |out: &mut &TcpStream,
                  send: &mut dyn FnMut(&mut &TcpStream, Value) -> io::Result<()>,
@@ -2265,6 +2286,19 @@ fn responses(
             Piece::Text(piece) => (piece, false),
             Piece::Think(piece) => (piece, true),
         };
+        let held;
+        let piece = match open.as_ref() {
+            Some((false, _)) => piece,
+            _ if thinking => piece,
+            _ => {
+                blank.push_str(piece);
+                if blank.trim().is_empty() {
+                    return alive(conn);
+                }
+                held = std::mem::take(&mut blank);
+                held.as_str()
+            }
+        };
         if open.as_ref().is_some_and(|(kind, _)| *kind != thinking) {
             close(out, &mut send, &mut output, &mut open)?;
         }
@@ -2302,7 +2336,7 @@ fn responses(
             if a.calls.is_empty() && !output.iter().any(|o| o["type"] == "message") {
                 // An answer with no text and no call still ends in a message, as unstreamed.
                 let i = output.len();
-                let item = message(i, "", "completed");
+                let item = message(i, &blank, "completed");
                 send(
                     out,
                     json!({"type": "response.output_item.added", "output_index": i,
@@ -4293,6 +4327,33 @@ mod tests {
     }
 
     #[test]
+    fn responses_leave_out_built_in_tools_and_blank_lines_before_a_call() {
+        let f = Fixture::with(None, Duration::ZERO, |s| s.family = Some(Family::Qwen3));
+        // Codex lists built-in tools beside its functions; the turn still runs on the functions.
+        let tools = json!([{"type": "web_search"}, {"type": "local_shell"}, flat_weather()]);
+        let qwen = "\n\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>";
+        for stream in [false, true] {
+            f.say(qwen);
+            let req = json!({"input": "weather?", "tools": tools, "stream": stream});
+            let (status, body) = f.post("/v1/responses", &req);
+            assert_eq!(status, 200, "{body}");
+            let output = match stream {
+                false => json(&body)["output"].clone(),
+                true => response_events(&body).last().unwrap()["response"]["output"].clone(),
+            };
+            // The blank lines ahead of the call are no answer, streamed or not.
+            let kinds: Vec<_> = output
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|o| o["type"].clone())
+                .collect();
+            assert_eq!(kinds, [json!("function_call")], "stream={stream}: {body}");
+            assert_eq!(output[0]["name"], "get_weather");
+        }
+    }
+
+    #[test]
     fn responses_refuse_what_larch_cannot_honour() {
         let f = Fixture::new(None, Duration::ZERO);
         let refused = |req: Value, says: &str| {
@@ -4305,9 +4366,10 @@ mod tests {
             json!({"input": "hi", "previous_response_id": "resp_1"}),
             "previous_response_id",
         );
+        let missing = json!([{"type": "function_call", "name": "get_weather", "arguments": "{}"}]);
         refused(
-            json!({"input": "hi", "tools": [{"type": "web_search"}]}),
-            "web_search tools",
+            json!({"input": missing}),
+            "function_call input items need call_id",
         );
         refused(
             json!({"input": [{"type": "computer_call"}]}),
@@ -4411,20 +4473,6 @@ mod tests {
     }
 
     #[test]
-    fn the_call_grammar_is_on_unless_turned_off() {
-        let parse = |args: &[&str]| {
-            let all = ["serve", "-m", "x"].iter().chain(args).copied();
-            Cli::try_parse_from(all).map(|c| c.serve.no_tool_grammar)
-        };
-        assert!(!parse(&[]).unwrap());
-        assert!(parse(&["--no-tool-grammar"]).unwrap());
-        // The old switch still parses, for scripts written before the default.
-        assert!(!parse(&["--tool-grammar"]).unwrap());
-        assert!(parse(&["--tool-grammar", "--no-tool-grammar"]).is_err());
-        assert!(Fixture::new(None, Duration::ZERO).server.tool_grammar);
-    }
-
-    #[test]
     fn models_and_status_report_context_and_reuse() {
         let f = Fixture::new(None, Duration::ZERO);
         let (_, body) = f.call("GET", "/v1/models", "", "");
@@ -4471,6 +4519,17 @@ mod tests {
         assert!(!start("localhost").contains("LARCH_API_KEY"));
         let format = |name: &str| Cli::try_parse_from(["serve", "-m", "x", "--tool-format", name]);
         assert!(format("mistral").is_ok() && format("gpt").is_err());
+    }
+
+    #[test]
+    fn a_mac_refuses_a_projector_for_now() {
+        let cli = Cli::parse_from(["serve", "-m", "missing.gguf", "--mmproj", "p.gguf", "--cpu"]);
+        let e = format!("{:#}", run(cli.serve, &mut Vec::new()).unwrap_err());
+        assert_eq!(
+            e.contains("not supported on Mac"),
+            cfg!(target_os = "macos"),
+            "{e}"
+        );
     }
 
     #[test]

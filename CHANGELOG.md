@@ -26,10 +26,9 @@ Fixes for the Mac install.
 - `POST /v1/responses`: OpenAI's Responses API, so Codex CLI runs against `larch serve`
   (`wire_api = "responses"`). Text, function calls, JSON output, reasoning and streaming;
   `previous_response_id` is refused, since nothing is stored.
-- Tool calls under `tool_choice` `auto` are held to their schemas by default, so every call parses;
-  `--no-tool-grammar` turns that off. `--tool-grammar` is still accepted.
-- Images: with `--mmproj`, user messages may carry base64 images (OpenAI `image_url`, Responses
-  `input_image`, Anthropic `image`); without a projector they are refused with a `400`.
+- Images: with `--mmproj` (not on Mac yet), user messages may carry base64 images (OpenAI
+  `image_url`, Responses `input_image`, Anthropic `image`); without a projector they are refused
+  with a `400`.
 - `ignore_eos` on every generating endpoint, as in llama-server, for load tests.
 - `/v1/models` lists `context_length`; `/api/status` counts reclaimed parked blocks, new
   conversations and prefix-cache hits.
