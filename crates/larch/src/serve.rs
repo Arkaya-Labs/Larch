@@ -1539,6 +1539,9 @@ fn completions(
         .runtime
         .encode_prompt(prompt_of(req.prompt)?, &[], None)?;
     let n = Some(req.max_tokens.unwrap_or(COMPLETION_TOKENS));
+    // A raw completion is the model's text as it comes, a think block its prompt opens included,
+    // as llama-server and vLLM give it: withheld, a thinking model's stream would send nothing
+    // until the block closed, and its first event would come after the whole block.
     let p = GenParams {
         max_tokens: max_tokens(server, n, tokens.len())?,
         temperature: req.temperature,
@@ -1546,6 +1549,7 @@ fn completions(
         seed: req.seed,
         stop: Stop::strings(req.stop),
         ignore_eos: req.ignore_eos,
+        hide_thinking: false,
         ..GenParams::default()
     };
     let stream = server.larch.generate(Prompt::Tokens(tokens), p)?;
@@ -3213,6 +3217,23 @@ mod tests {
             assert_eq!(prompt(off_.clone()), off, "{off_}");
         }
         assert_eq!(prompt(json!({"reasoning_effort": "high"})), on);
+    }
+
+    #[test]
+    fn a_completion_streams_the_think_block_its_prompt_opens() {
+        let (larch, tokenizer) =
+            crate::text::tests::thinker_and_tokenizer("{{ messages[-1].content }}<think>");
+        let f = Fixture::serving(larch, tokenizer);
+        // The model writes `<x></think>\n\n<a0><a1>` after `<think>`: the block is text too.
+        let req = json!({"prompt": "q<think>", "stream": true, "max_tokens": 8, "temperature": 0});
+        let (status, body) = f.post("/v1/completions", &req);
+        assert_eq!(status, 200, "{body}");
+        let text: Vec<_> = (events(&body).iter())
+            .filter_map(|c| c["choices"][0]["text"].as_str().map(String::from))
+            .filter(|t| !t.is_empty())
+            .collect();
+        assert_eq!(text.concat(), "<x></think>\n\n<a0><a1>", "{body}");
+        assert_eq!(text[0], "<x>", "the block's first token comes first");
     }
 
     #[test]

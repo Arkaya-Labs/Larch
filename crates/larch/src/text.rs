@@ -652,7 +652,7 @@ impl Drop for TextStream {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{Larch, SessionOptions};
     use larch_engine::{EngineOptions, start_with};
@@ -710,6 +710,11 @@ mod tests {
 
     /// `thinker` on `template`.
     fn thinker_with(template: &str) -> Larch {
+        thinker_and_tokenizer(template).0
+    }
+
+    /// [`thinker_with`] and its tokenizer, for a test that serves it.
+    pub(crate) fn thinker_and_tokenizer(template: &str) -> (Larch, Tokenizer) {
         let tails = [("<think>", 4), ("<x>", 1), ("</think>", 4), ("\n\n", 4)];
         answering(
             template,
@@ -717,8 +722,9 @@ mod tests {
         )
     }
 
-    /// A FakeModel that answers BOS on `template` with `tails` (text and token type), then EOS.
-    fn answering(template: &str, tails: &[(&str, i32)]) -> Larch {
+    /// A FakeModel that answers BOS on `template` with `tails` (text and token type), then EOS,
+    /// and its tokenizer.
+    fn answering(template: &str, tails: &[(&str, i32)]) -> (Larch, Tokenizer) {
         use larch_model::gguf::{Value, write};
         let tails = tails.iter().copied();
         let mut tokens: Vec<_> = (0..256)
@@ -752,7 +758,8 @@ mod tests {
             Box::new(move |_, _, _| Ok(Box::new(FakeModel::new(vocab)))),
         )
         .unwrap();
-        Larch::from_engine(engine, tokenizer, template)
+        let larch = Larch::from_engine(engine, tokenizer, template);
+        (larch, Tokenizer::from_gguf(&g).unwrap())
     }
 
     fn budget() -> GenParams {
@@ -769,7 +776,8 @@ mod tests {
         let v = answering(
             "{{ messages[-1].content }}{{ bos_token }}",
             &[("<think>", 4), ("<x>", 1)],
-        );
+        )
+        .0;
         let mut session = v.session(SessionOptions::default());
         let p = GenParams {
             temperature: Some(0.0),
