@@ -3,6 +3,7 @@
 //! from the measured step time and the sequence's acceptance ([`Hits`]).
 
 use larch_kernels::{Buffer, DType, Device, KError, Stream, Tensor};
+use larch_model::odds::{Acceptance, Label, POSITIONS, RowOdds};
 use larch_model::{
     DflashDrafter, DraftCache, MTP_GUESSES, Model, MtpCache, MtpDrafter, Taps, Transformer,
 };
@@ -36,9 +37,9 @@ pub trait Drafter {
     /// For a drafter that grows draft trees: a tree of up to `guesses` guesses after `tokens`
     /// (rows 1.., the last token's row 0), each guess in `out` with its parent row in `parents`
     /// (0 = the last token's row, guess i is row i + 1, each after its parent), and true. A drafter
-    /// that estimates them puts each guess's chance of being kept in `chances` (none above its
-    /// parent's), which the scheduler sizes the check by; else it leaves `chances` empty. False,
-    /// proposing nothing, for any other drafter.
+    /// that estimates them by the acceptance `model` puts each guess's odds in `odds` (its chance
+    /// never above its parent's), which the scheduler sizes the check by and labels its rows
+    /// with; else it leaves `odds` empty. False, proposing nothing, for any other drafter.
     #[allow(clippy::too_many_arguments)]
     fn propose_tree(
         &mut self,
@@ -48,7 +49,8 @@ pub trait Drafter {
         _guesses: usize,
         _out: &mut Vec<u32>,
         _parents: &mut Vec<i32>,
-        _chances: &mut Vec<f32>,
+        _model: &Acceptance,
+        _odds: &mut Vec<RowOdds>,
     ) -> bool {
         false
     }
@@ -524,7 +526,8 @@ impl Drafter for DraftStep<'_> {
         guesses: usize,
         out: &mut Vec<u32>,
         parents: &mut Vec<i32>,
-        chances: &mut Vec<f32>,
+        model: &Acceptance,
+        odds: &mut Vec<RowOdds>,
     ) -> bool {
         let dr = self.draft;
         let seated = dr
@@ -548,11 +551,12 @@ impl Drafter for DraftStep<'_> {
             anchor[0],
             before,
             guesses + 1,
+            model,
         ) {
             Ok((g, p, c)) => {
                 out.extend(g);
                 parents.extend(p);
-                chances.extend(c);
+                odds.extend(c);
                 true
             }
             Err(KError::Unsupported) => false,
@@ -748,9 +752,9 @@ pub(crate) fn expected(a: f64, k: usize) -> f64 {
 /// order a smaller check keeps them, as (row, chance): likeliest first, each chance capped by its
 /// parent's, the earlier row first among equal ones, so each row comes after its parent. A check
 /// of the first k emits 1 + their chances' sum tokens on average (Splash's VerifyBudget).
-pub(crate) fn tree_order(parents: &[i32], chances: &[f32]) -> Vec<(usize, f32)> {
-    let mut capped: Vec<f32> = Vec::with_capacity(chances.len());
-    for (&p, &c) in parents.iter().zip(chances) {
+pub(crate) fn tree_order(parents: &[i32], odds: &[RowOdds]) -> Vec<(usize, f32)> {
+    let mut capped: Vec<f32> = Vec::with_capacity(odds.len());
+    for (&p, c) in parents.iter().zip(odds.iter().map(|o| o.chance)) {
         let up = match usize::try_from(p) {
             Ok(0) => 1.0,
             Ok(p) => capped.get(p - 1).copied().unwrap_or(0.0),
@@ -764,12 +768,13 @@ pub(crate) fn tree_order(parents: &[i32], chances: &[f32]) -> Vec<(usize, f32)> 
     order
 }
 
-/// Cuts a draft tree (`tokens`, `parents` in preorder) to the rows of `keep` ([`tree_order`]'s
-/// first k), still in preorder, each parent renumbered; a row whose parent is not kept goes too.
-/// Returns how many it kept.
+/// Cuts a draft tree (`tokens`, `parents` and `odds` in preorder) to the rows of `keep`
+/// ([`tree_order`]'s first k), still in preorder, each parent renumbered; a row whose parent is not
+/// kept goes too. Returns how many it kept.
 pub(crate) fn cut_tree(
     tokens: &mut Vec<u32>,
     parents: &mut Vec<i32>,
+    odds: &mut Vec<RowOdds>,
     keep: &[(usize, f32)],
 ) -> usize {
     let mut kept = vec![false; tokens.len()];
@@ -788,13 +793,38 @@ pub(crate) fn cut_tree(
         if !kept[i] {
             continue;
         }
-        (tokens[n], parents[n]) = (tokens[i], parent);
+        (tokens[n], parents[n], odds[n]) = (tokens[i], parent, odds[i]);
         n += 1;
         new[i] = n as i32;
     }
     tokens.truncate(n);
     parents.truncate(n);
+    odds.truncate(n);
     n
+}
+
+/// The labels of a checked tree ([`Drafter::propose_tree`]'s `guesses`, `parents` and `odds`)
+/// whose walk kept `path` (row 0 first) and selected `picked` at its rows: each guess whose parent
+/// is on the path, kept where the parent's selection is its token (Splash's treeLabels).
+pub(crate) fn tree_labels(
+    guesses: &[u32],
+    parents: &[i32],
+    odds: &[RowOdds],
+    path: &[u32],
+    picked: &[u32],
+) -> Vec<Label> {
+    let place = |row: i32| path.iter().position(|&r| i64::from(r) == i64::from(row));
+    (guesses.iter().zip(parents).zip(odds))
+        .filter_map(|((&t, &p), o)| {
+            let at = place(p)?;
+            Some(Label {
+                position: at.min(POSITIONS - 1),
+                feature: o.feature,
+                accepted: picked.get(at)? == &t,
+                cap: o.cap,
+            })
+        })
+        .collect()
 }
 
 /// The tokens a check of the first `k` guesses emits on average when guess i is kept with chance
@@ -1033,24 +1063,65 @@ mod tests {
         // Rows 1..=5 in preorder: 1 <- 0, 2 <- 1, 3 <- 1, 4 <- 0, 5 <- 4. Row 3 claims more than
         // its parent, row 5 a NaN.
         let parents = [0, 1, 1, 0, 4];
-        let chances = [0.6, 0.5, 0.9, 0.3, f32::NAN];
-        let order = tree_order(&parents, &chances);
+        let odds = [0.6, 0.5, 0.9, 0.3, f32::NAN].map(|chance| RowOdds {
+            chance,
+            feature: chance,
+            cap: 1.0,
+        });
+        let order = tree_order(&parents, &odds);
         assert_eq!(order, [(0, 0.6), (2, 0.6), (1, 0.5), (3, 0.3), (4, 0.0)]);
         let tokens = vec![11, 12, 13, 14, 15];
         let cut = |k: usize| {
-            let (mut t, mut p) = (tokens.clone(), parents.to_vec());
-            let n = cut_tree(&mut t, &mut p, &order[..k]);
-            assert_eq!((n, t.len(), p.len()), (k, k, k));
+            let (mut t, mut p, mut o) = (tokens.clone(), parents.to_vec(), odds.to_vec());
+            let n = cut_tree(&mut t, &mut p, &mut o, &order[..k]);
+            assert_eq!((n, t.len(), p.len(), o.len()), (k, k, k, k));
+            (t, p, o)
+        };
+        let rows = |k| {
+            let (t, p, _) = cut(k);
             (t, p)
         };
-        assert_eq!(cut(0), (vec![], vec![]));
-        assert_eq!(cut(2), (vec![11, 13], vec![0, 1]));
-        assert_eq!(cut(4), (vec![11, 12, 13, 14], vec![0, 1, 1, 0]));
-        assert_eq!(cut(5), (tokens.clone(), parents.to_vec()));
+        assert_eq!(rows(0), (vec![], vec![]));
+        assert_eq!(rows(2), (vec![11, 13], vec![0, 1]));
+        assert_eq!(cut(2).2, [odds[0], odds[2]]);
+        assert_eq!(rows(4), (vec![11, 12, 13, 14], vec![0, 1, 1, 0]));
+        assert_eq!(rows(5), (tokens.clone(), parents.to_vec()));
         // Row 5 kept without its parent goes.
-        let (mut t, mut p) = (tokens.clone(), parents.to_vec());
-        assert_eq!(cut_tree(&mut t, &mut p, &[(0, 1.0), (4, 1.0)]), 1);
-        assert_eq!((t, p), (vec![11], vec![0]));
+        let (mut t, mut p, mut o) = (tokens.clone(), parents.to_vec(), odds.to_vec());
+        assert_eq!(cut_tree(&mut t, &mut p, &mut o, &[(0, 1.0), (4, 1.0)]), 1);
+        assert_eq!((t, p, o.len()), (vec![11], vec![0], 1));
+    }
+
+    /// A walk that kept rows 0, 1, 3 of the tree 1 <- 0, 2 <- 0, 3 <- 1, 4 <- 1, 5 <- 3, 6 <- 2,
+    /// selecting tokens 11, 13, 99 there: rows under the path are labeled (row 6, under row 2 off
+    /// it, is not), each kept where its parent's selection is its token, at its parent's place.
+    #[test]
+    fn a_walk_labels_the_rows_under_its_path() {
+        let guesses = [11, 12, 13, 14, 15, 16];
+        let parents = [0, 0, 1, 1, 3, 2];
+        let odds: Vec<RowOdds> = (0..6)
+            .map(|i| RowOdds {
+                chance: 0.5,
+                feature: i as f32,
+                cap: 1.0 - i as f32 / 10.0,
+            })
+            .collect();
+        let labels = tree_labels(&guesses, &parents, &odds, &[0, 1, 3], &[11, 13, 99]);
+        let got: Vec<_> = labels
+            .iter()
+            .map(|l| (l.feature, l.position, l.accepted))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (0.0, 0, true),
+                (1.0, 0, false),
+                (2.0, 1, true),
+                (3.0, 1, false),
+                (4.0, 2, false)
+            ]
+        );
+        assert_eq!(labels[2].cap, 0.8);
     }
 
     /// k maximises the step's expected tokens per ns: none when a check costs more than its rows

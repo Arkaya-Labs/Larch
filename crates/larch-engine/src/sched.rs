@@ -16,12 +16,13 @@ use rand_chacha::rand_core::SeedableRng;
 
 use crate::grammar::Live;
 use crate::guess::{
-    Costs, Drafter, EXPLORE, Hits, PROBE_TOP, chained, cut_tree, expected, tree_order,
+    Costs, Drafter, EXPLORE, Hits, PROBE_TOP, chained, cut_tree, expected, tree_labels, tree_order,
 };
 use crate::lifecycle::Completion;
 use crate::prefix::PrefixCache;
 use crate::suffix::SuffixDrafter;
 use crate::{Class, EngineEvent, MAX_GUESSES, Request, SampledToken, SamplingParams};
+use larch_model::odds::{Odds, RowOdds};
 
 pub const BLOCK_TOKENS: usize = 16;
 
@@ -446,6 +447,8 @@ pub(crate) struct Req {
     /// A draft tree's check: each guess's parent row (0 = the last token's row, guess i is row
     /// i + 1); empty for a chain.
     pub(crate) tree: Vec<i32>,
+    /// The odds of each of a tree's guesses its drafter estimated; else empty.
+    tree_odds: Vec<RowOdds>,
     /// The tree check's kept rows, row 0 first, as the step's sampling walked them.
     pub(crate) path: Vec<u32>,
     hits: Hits,
@@ -530,6 +533,7 @@ impl Req {
         self.seq.tokens.truncate(n);
         self.guesses = 0;
         self.tree.clear();
+        self.tree_odds.clear();
     }
 
     /// Tokens from position `from` through the end of the first image tile at or after it: while
@@ -652,6 +656,7 @@ impl Req {
             guesses: 0,
             conf: Vec::new(),
             tree: Vec::new(),
+            tree_odds: Vec::new(),
             path: Vec::new(),
             hits: Hits::default(),
             arm: None,
@@ -902,8 +907,11 @@ pub(crate) struct Scheduler {
     draft_conf: Vec<f32>,
     /// The tree drafted beside `draft`: each guess's parent row.
     draft_tree: Vec<i32>,
-    /// The drafter's chance the target keeps each of the tree's guesses; empty when it gives none.
-    draft_chances: Vec<f32>,
+    /// The drafter's odds the target keeps each of the tree's guesses; empty when it gives none.
+    draft_odds: Vec<RowOdds>,
+    /// The acceptance model the tree drafter estimates its rows' odds by, refit from the labels of
+    /// the trees checked.
+    pub(crate) odds: Odds,
     /// Whether checks may be draft trees ([`tree_checks`]): false once the backend refused one.
     pub(crate) trees: bool,
     /// The fewest guesses a tree takes where its sequence may take them (tests: a tiny random
@@ -1039,7 +1047,8 @@ impl Scheduler {
             draft: Vec::new(),
             draft_conf: Vec::new(),
             draft_tree: Vec::new(),
-            draft_chances: Vec::new(),
+            draft_odds: Vec::new(),
+            odds: Odds::default(),
             trees: tree_checks(),
             #[cfg(test)]
             tree_min: 0,
@@ -2272,30 +2281,27 @@ impl Scheduler {
                 && r.sampling.temperature <= 0.0
                 && r.sampling.repeat_penalty == 1.0
             {
-                let (tree, draft, chances) = (
-                    &mut self.draft_tree,
-                    &mut self.draft,
-                    &mut self.draft_chances,
-                );
+                let (tree, draft, odds) =
+                    (&mut self.draft_tree, &mut self.draft, &mut self.draft_odds);
                 tree.clear();
-                chances.clear();
-                let tokens = &r.seq.tokens;
+                odds.clear();
+                let (tokens, model) = (&r.seq.tokens, &self.odds.model);
                 treed = match d.as_deref_mut() {
-                    Some(d) => d.propose_tree(id, ns, tokens, max, draft, tree, chances),
+                    Some(d) => d.propose_tree(id, ns, tokens, max, draft, tree, model, odds),
                     None => {
                         suffix_ok
                             && (self.drafter)
-                                .propose_tree(id, ns, tokens, max, draft, tree, chances)
+                                .propose_tree(id, ns, tokens, max, draft, tree, model, odds)
                     }
                 };
                 treed &= !self.draft.is_empty();
-                if treed && self.draft_chances.len() != self.draft.len() {
+                if treed && self.draft_odds.len() != self.draft.len() {
                     #[cfg(test)]
                     let want = want.max(self.tree_min).min(max);
                     // Each parent comes before its row, so a preorder prefix is a tree.
                     self.draft.truncate(want);
                     self.draft_tree.truncate(want);
-                    self.draft_chances.clear();
+                    self.draft_odds.clear();
                 }
             }
             if treed {
@@ -2333,9 +2339,9 @@ impl Scheduler {
             k = match (probe, self.draft_conf.is_empty()) {
                 // The tree's rows before any image row (each parent comes before its row), its
                 // likeliest by the most tokens a check emits per measured ns.
-                _ if treed && self.draft_chances.is_empty() => got,
+                _ if treed && self.draft_odds.is_empty() => got,
                 _ if treed => {
-                    let order = tree_order(&self.draft_tree[..got], &self.draft_chances[..got]);
+                    let order = tree_order(&self.draft_tree[..got], &self.draft_odds[..got]);
                     let sums: Vec<f64> = std::iter::once(1.0)
                         .chain(order.iter().scan(1.0, |e, &(_, c)| {
                             *e += f64::from(c);
@@ -2353,7 +2359,8 @@ impl Scheduler {
                     // Tests size a tiny random drafter's trees past what its acceptance pays for.
                     #[cfg(test)]
                     let n = n.max(self.tree_min.min(got));
-                    let n = cut_tree(&mut self.draft, &mut self.draft_tree, &order[..n]);
+                    let (draft, tree) = (&mut self.draft, &mut self.draft_tree);
+                    let n = cut_tree(draft, tree, &mut self.draft_odds, &order[..n]);
                     tree_gain = Some(sums[n]);
                     n
                 }
@@ -2386,6 +2393,8 @@ impl Scheduler {
         r.tree.clear();
         if treed {
             r.tree.extend_from_slice(&self.draft_tree[..k]);
+            let odds = &self.draft_odds;
+            r.tree_odds.extend_from_slice(&odds[..k.min(odds.len())]);
             if tree_as_chain() {
                 (r.tree.iter_mut().zip(0..)).for_each(|(p, i)| *p = i);
             }
@@ -2991,6 +3000,13 @@ impl Scheduler {
                     (r.guesses, kept)
                 }
                 false => {
+                    if r.tree_odds.len() == r.guesses {
+                        let guesses = &r.seq.tokens[start + 1..][..r.guesses];
+                        let picked: Vec<u32> = emitted.collect();
+                        let odds = &r.tree_odds;
+                        let labels = tree_labels(guesses, &r.tree, odds, &r.path, &picked);
+                        self.odds.observe(labels);
+                    }
                     self.tot.tree_rounds += 1;
                     let off = r.path.iter().enumerate().any(|(i, &t)| t as usize != i);
                     self.tot.off_path += u64::from(off);

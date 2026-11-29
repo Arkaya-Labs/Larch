@@ -12667,6 +12667,8 @@ mod tests {
             }
         }
 
+        use larch_model::odds::{Acceptance, RowOdds};
+
         /// Guesses trees from the plain run's outputs: row 1 a wrong token beside the right one
         /// (row 2), whose child (row 3) has a wrong child (row 4) beside the right one (row 5), and
         /// on (row 6): every kept branch leaves the likeliest path, so its KV moves (rows 2 and 3
@@ -12684,7 +12686,8 @@ mod tests {
                 guesses: usize,
                 out: &mut Vec<u32>,
                 parents: &mut Vec<i32>,
-                _: &mut Vec<f32>,
+                _: &Acceptance,
+                _: &mut Vec<RowOdds>,
             ) -> bool {
                 let Some(full) = self
                     .0
