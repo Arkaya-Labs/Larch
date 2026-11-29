@@ -25,6 +25,7 @@ use larch_records::LoadError;
 use crate::card::{self, Route};
 use crate::experts::Histogram;
 use crate::gguf::{self, Gguf, code};
+use crate::nq3;
 use crate::{
     Arch, EmbedRun, Model, ModelConfig, MoeCfg, RouterDeltas, StateBatch, StepBatch, Taps,
 };
@@ -69,7 +70,8 @@ const FUSED_ID_ROWS: i64 = 33;
 // 11.1/5.3 (2.08x); off at 1.0x or less: gdn_in 35.0/43.8, gdn 8.4/9.9, proj_add 7.6/10.7 (Q3_K) and 7.2/24.5 gated.
 // The off ones repeat work in every block (gdn_in's norm, the gated proj_add's sigmoid) and decode a column a warp
 // (mmvq_col) where mmvq_k shares x over several; re-measure when either changes, on another arch, or another backend
-// (the defaults apply on CUDA only).
+// (these defaults apply on CUDA only; Metal's are [`METAL_FUSED`]).
+#[derive(Clone, Copy)]
 struct Fused {
     /// `fused_moe_gate_up` and `fused_moe_down`.
     moe: bool,
@@ -90,6 +92,21 @@ const FUSED: Fused = Fused {
     gdn_in: false,
     proj_add: false,
     attn_in: true,
+    gdn: false,
+};
+/// Metal's fused entries on by default: attn_in alone. It gives the sequence's bytes (kernels/tests/fused.cpp) and
+/// drops the gated split's two selector gemms. Metal also runs moe (opt-in, [`fused_defaults`]); the others answer
+/// UNSUPPORTED.
+const METAL_FUSED: Fused = Fused {
+    attn_in: true,
+    ..NO_FUSED
+};
+const NO_FUSED: Fused = Fused {
+    moe: false,
+    moe_in: false,
+    gdn_in: false,
+    proj_add: false,
+    attn_in: false,
     gdn: false,
 };
 
@@ -117,12 +134,21 @@ fn quant_gemm_device(backend: Backend, arch_code: u32, profiled: bool) -> bool {
     backend == Backend::Cuda && (arch_code == 120 || profiled)
 }
 
-/// Where the fused entries' defaults ([`FUSED`]) apply with `LARCH_FUSED` unset: where they were measured.
+/// The fused entries on by default with `LARCH_FUSED` unset: [`FUSED`] where they were measured, Metal's [`METAL_FUSED`].
 // ponytail: sm_120 only, like quant_gemm_device: on sm_86/89 the H2 decoder refuses fused_moe_in and the shared
 // fused_moe_down, so those MoE steps would run fallback placements no GPU run has covered. Add 86 and 89 when the
 // 3050 and 4060 pass the fused ctest, `larch parity --mode all` and a fused-on vs off bench there.
-fn fused_defaults(backend: Backend, arch_code: u32) -> bool {
-    backend == Backend::Cuda && arch_code == 120
+fn fused_defaults(backend: Backend, arch_code: u32) -> Fused {
+    match backend {
+        Backend::Cuda if arch_code == 120 => FUSED,
+        // LARCH_METAL_FUSED_MOE=1: Metal's fused_moe_gate_up and fused_moe_down (the sequence's bytes, fewer
+        // dispatches), opt-in until a bench on the Mac shows the gain.
+        Backend::Metal => Fused {
+            moe: std::env::var("LARCH_METAL_FUSED_MOE").is_ok_and(|v| v == "1"),
+            ..METAL_FUSED
+        },
+        _ => NO_FUSED,
+    }
 }
 
 /// The CUDA archs where activation INT8 defaults on: its parity passed and serving gained there.
@@ -1037,6 +1063,8 @@ pub struct Transformer {
     /// `LARCH_FUSED` at load ([`larch_kernels::Routes::fused`]): which fused entries a step takes
     /// ([`Transformer::fusing`]).
     fused: Option<bool>,
+    /// The fused entries on by default on this device ([`fused_defaults`]), where `fused` is `None`.
+    fused_on: Fused,
     /// [`Transformer::refuse_fused`]: every fused entry answers UNSUPPORTED without running.
     refuse_fused: bool,
 }
@@ -1743,9 +1771,28 @@ impl Transformer {
             .map(|t| t.1.div_ceil(PAGE) * PAGE)
             .max()
             .map_or(len, |e| e.min(len));
+        // Q3_K matrices the upload rewrites as nq3 for Metal's kernels (opt-in while the kernels
+        // land): a whole-resident load only, so each converted tensor is one span of `gpu`.
+        // The embedding stays Q3_K (embed and dequant read it). Converting needs the upload, which
+        // holds the same bytes as the map plus one staging chunk.
+        let nq3_spans: Vec<(u64, u64)> = match device_backend == Backend::Metal
+            && std::env::var("LARCH_METAL_NQ3").is_ok_and(|v| v == "1")
+            && host.is_empty()
+            && tables.is_empty()
+            && !host_embed
+        {
+            false => Vec::new(),
+            true => g
+                .tensors
+                .iter()
+                .filter(|t| t.name != "token_embd.weight" && nq3::converts(t.ggml_type, &t.dims))
+                .map(|t| (t.offset, t.bytes))
+                .collect(),
+        };
         let mapped = match Mmap::map(f.get_ref()) {
             Ok(map)
                 if map.bytes() == len
+                    && nq3_spans.is_empty()
                     && g.data_offset % 32 == 0
                     && host.is_empty()
                     && !host_embed =>
@@ -1812,7 +1859,10 @@ impl Transformer {
             }
             // 6.1: vectors (norms, biases, rope_freqs) are f32; matrices go through mmvq or dequant,
             // which take quants only, except the embedding table when it is not also the lm_head.
-            let dtype = gguf::dtype(t.ggml_type)?;
+            let dtype = match nq3_spans.contains(&(t.offset, t.bytes)) {
+                true => DType::Nq3,
+                false => gguf::dtype(t.ggml_type)?,
+            };
             let ok = match shape.len() {
                 1 => dtype == DType::F32,
                 _ => dtype.block() > 1 || (name == "token_embd.weight" && !cfg.tie_embeddings),
@@ -2118,14 +2168,50 @@ impl Transformer {
                     .collect();
                 let mut staging = vec![0u8; chunk.min(data_len) as usize];
                 // File bytes `from..from + n` to `to..` of the layout `dst` holds: each buffer
-                // from its start, the bytes where two overlap into both.
+                // from its start, the bytes where two overlap into both. An nq3 span goes in whole
+                // pairs of blocks, rewritten on the way.
                 let mut copy = |from: u64, n: u64, s: &Stream, dst: &[(&Buffer, u64)], to: u64| {
                     f.seek(SeekFrom::Start(g.data_offset + from))
                         .map_err(|_| LoadError::Io)?;
-                    for off in (0..n).step_by(chunk as usize) {
-                        let c = &mut staging[..chunk.min(n - off) as usize];
+                    let mut off = 0;
+                    while off < n {
+                        let span = nq3_spans
+                            .iter()
+                            .find(|t| t.0 <= from + off && from + off < t.0 + t.1);
+                        let step = match span {
+                            // `converts` makes each row, so each span, whole pairs.
+                            Some(t) => {
+                                let step = (chunk / 220 * 220).min(t.0 + t.1 - (from + off));
+                                if t.0 < from || step > n - off || !step.is_multiple_of(220) {
+                                    return Err(LoadError::BadGguf(
+                                        code::TENSOR,
+                                        g.data_offset + t.0,
+                                    ));
+                                }
+                                step
+                            }
+                            None => {
+                                let next = nq3_spans
+                                    .iter()
+                                    .map(|t| t.0)
+                                    .filter(|&o| o > from + off)
+                                    .min()
+                                    .unwrap_or(u64::MAX);
+                                chunk.min(n - off).min(next - (from + off))
+                            }
+                        };
+                        let c = &mut staging[..step as usize];
                         f.read_exact(c).map_err(|_| LoadError::Io)?;
+                        let converted;
+                        let c = match span {
+                            Some(_) => {
+                                converted = nq3::from_q3_k(c);
+                                &converted[..]
+                            }
+                            None => &c[..],
+                        };
                         let at = to + off;
+                        off += step;
                         for &(b, start) in dst {
                             let lo = at.max(start);
                             let hi = (at + c.len() as u64).min(start + b.bytes());
@@ -2469,11 +2555,8 @@ impl Transformer {
                 _ => ID_ROWS,
             },
             checks_ran: false,
-            fused: (larch_kernels::routes().fused).or((!fused_defaults(
-                device_backend,
-                props.arch_code,
-            ))
-            .then_some(false)),
+            fused: larch_kernels::routes().fused,
+            fused_on: fused_defaults(device_backend, props.arch_code),
             refuse_fused: false,
         };
         t.refuse_unsupported(dev, s)?;
@@ -2829,7 +2912,7 @@ impl Transformer {
         gate: Option<&Tensor>,
         x: &Tensor,
     ) -> Result<bool, KError> {
-        if !self.fusing(FUSED.proj_add) || !self.takes_mmvq(w, input.shape()[0]) {
+        if !self.fusing(self.fused_on.proj_add) || !self.takes_mmvq(w, input.shape()[0]) {
             return Ok(false);
         }
         let w = self.t(w)?;
@@ -3030,7 +3113,7 @@ impl Transformer {
     /// without router deltas, with the shared expert's gate and up on mmvq and its activation fitting t (and its down
     /// projection's output gate, where `fused_moe_down` does not run).
     fn moe_in_fusable(&self, layer: usize, shared: Option<&qwen35::Shared>, rows: i64) -> bool {
-        self.fusing(FUSED.moe_in)
+        self.fusing(self.fused_on.moe_in)
             && !self.check.get()
             && self.router_deltas.get(layer).is_none_or(Option::is_none)
             && shared.is_none_or(|sh| self.shared_fits(sh, rows))
@@ -3056,7 +3139,7 @@ impl Transformer {
     }
 
     /// Whether a fused entry runs: never under `LARCH_FUSED=0`, always under `1`, else `default`
-    /// (each entry's measured default, see [`FUSED`]).
+    /// (each entry's default on this device, see [`fused_defaults`]).
     fn fusing(&self, default: bool) -> bool {
         self.fused.unwrap_or(default)
     }
@@ -3161,7 +3244,7 @@ impl Transformer {
     ) -> bool {
         let shared_ok =
             shared.is_none_or(|sh| self.shared_fits(sh, rows) && self.takes_mmvq(sh.down, rows));
-        self.fusing(FUSED.moe)
+        self.fusing(self.fused_on.moe)
             && !host
             && !self.check.get()
             && rows < FUSED_ID_ROWS
@@ -4123,7 +4206,7 @@ impl Transformer {
             .sections
             .filter(|_| b.positions.shape().len() == 2);
         // fused_attn_in takes the split, the norms, rope and the KV write in one call where it runs.
-        let fused = multi.is_none() && self.fusing(FUSED.attn_in) && {
+        let fused = multi.is_none() && self.fusing(self.fused_on.attn_in) && {
             let gate = pairs
                 .as_ref()
                 .map(|_| self.attn_gate_of(attn))
