@@ -1343,6 +1343,80 @@ QUANT(q6_k, 256, 210)
 QUANT(q8_0, 32, 34)
 QUANT(q4_0, 32, 18)
 QUANT(q5_0, 32, 22)
+// mmvq_id1 and mmvq_id1n expert-major (check steps, LARCH_METAL_MOE_XM): threadgroup row tg.y is expert e and
+// walks the (row, slot) pairs vv_moe_group listed for it, each pair's sum as mmvq_id1 / mmvq_id1n compute it, so
+// the pairs that share an expert read its columns back to back and the device reads them once (the per-pair grid
+// reads them once a pair: a check step's guesses, consecutive tokens of one chat, often pick the same experts).
+// Weighted, out is f32 [pairs, n] scratch that vv_moe_reduce sums in slot order.
+template <int BYTES, bool NARROW>
+kernel void mmvq_idx(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], device const uint* g [[buffer(2)]],
+                     bytes_in bias [[buffer(3)]], device uchar* out [[buffer(4)]], constant id_args& a [[buffer(5)]],
+                     uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                     ushort lane [[thread_index_in_simdgroup]]) {
+  constexpr short C = NARROW ? MMVQ1N_C : MMVQ1_NR;
+  constexpr short G = BYTES == 210 ? 2 : 4;
+  const short gl = BYTES == 110 || BYTES == 144 ? lane / 8 : lane % G;
+  const ushort vl = BYTES == 110 || BYTES == 144 ? lane % 8 : lane & ~ushort(G - 1);
+  const uint n0 = (tg.x * MMVQ1_SG + sg) * C, e = tg.y;
+  if (n0 >= a.n) return;  // the whole simdgroup
+  const uint p0 = g[e], p1 = g[e + 1], nb = a.k / 256;
+  if (p0 == p1) return;
+  device const uint* order = g + a.experts + 1;
+  bytes_in we = w + u64(e) * a.n * a.w_rs;
+  for (uint i = p0; i < p1; ++i) {
+    const uint q = order[i], r = q / a.slots, j = q % a.slots;
+    bytes_in xr = x + r * a.x_rs + j * a.x_slot_rs;
+    float sum[C] = {};
+    if (NARROW) {
+      for (uint u = gl; u < C * nb; u += G) {
+        const uint c = u / nb, ib = u % nb, col = min(n0 + c, a.n - 1);  // a ragged tail recomputes column n - 1
+        bytes_in wb = we + ib * BYTES, xb = xr + ib * 512;
+        float s1[1] = {};
+        if (BYTES == 110)
+          mmvq1_q3_k_sum<1>(wb, a.w_rs, col, a.n, 256, xb, vl, s1);
+        else if (BYTES == 144)
+          mmvq1_q4_k_sum<1>(wb, a.w_rs, col, a.n, 256, xb, vl, s1);
+        else if (BYTES == 176)
+          mmvq1_q5_k_sum<1>(wb, a.w_rs, col, a.n, 256, xb, vl, s1);
+        else
+          mmvq1_q6_k_sum<1>(wb, a.w_rs, col, a.n, 256, xb, vl, s1);
+#pragma clang loop unroll(full)
+        for (short cc = 0; cc < C; ++cc) sum[cc] += cc == short(c) ? s1[0] : 0.0f;
+      }
+    } else if (BYTES == 110) {
+      mmvq1_q3_k_sum<C>(we, a.w_rs, n0, a.n, a.k, xr, lane, sum);
+    } else if (BYTES == 144) {
+      mmvq1_q4_k_sum<C>(we, a.w_rs, n0, a.n, a.k, xr, lane, sum);
+    } else if (BYTES == 176) {
+      mmvq1_q5_k_sum<C>(we, a.w_rs, n0, a.n, a.k, xr, lane, sum);
+    } else {
+      mmvq1_q6_k_sum<C>(we, a.w_rs, n0, a.n, a.k, xr, lane, sum);
+    }
+    for (short c = 0; c < C; ++c) {
+      const uint n = min(n0 + c, a.n - 1);
+      float v = simd_sum(sum[c]);
+      if (a.has_bias) v += at<float>(bias, a.bias_rs, e * a.n + n);
+      if (lane || n0 + c >= a.n) continue;
+      if (a.weighted) {
+        ((device float*)out)[u64(q) * a.n + n] = v;
+      } else {
+        device uchar* o = out + r * a.out_rs + j * a.out_slot_rs;
+        if (a.out_f32)
+          ((device float*)o)[n] = v;
+        else
+          ((device half*)o)[n] = half(v);
+      }
+    }
+  }
+}
+#define MMVQ_IDX(name, bytes)                                                                                 \
+  template [[host_name("vv_mmvq_idx_" name)]] kernel decltype(mmvq_idx<bytes, false>) mmvq_idx<bytes, false>; \
+  template [[host_name("vv_mmvq_idxn_" name)]] kernel decltype(mmvq_idx<bytes, true>) mmvq_idx<bytes, true>;
+MMVQ_IDX("q3_k", 110)
+MMVQ_IDX("q4_k", 144)
+MMVQ_IDX("q5_k", 176)
+MMVQ_IDX("q6_k", 210)
+
 typedef decltype(mmvq_mma<144, deq16_q4_k, 1>) mmvq_mma_t;
 template [[host_name("vv_mmvq_id1_q3_k")]] kernel decltype(mmvq_id1<110>) mmvq_id1<110>;
 template [[host_name("vv_mmvq_id1_q4_k")]] kernel decltype(mmvq_id1<144>) mmvq_id1<144>;
