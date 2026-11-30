@@ -2161,8 +2161,20 @@ impl Scheduler {
         let Some(spill) = &p.kv else {
             return true;
         };
-        if spill.file.is_none() {
+        let Some(file) = &spill.file else {
             return false;
+        };
+        // A file short of its blocks (truncated, unreadable) is not loaded back: the conversation
+        // goes whole and its turn reads its history again, as a reclaim would leave it. The read
+        // before the step then never meets a short file, which would fail every chat's step.
+        let bytes = spill.blocks.saturating_mul(self.kv_block_bytes) as u64;
+        if file.metadata().map(|m| m.len()).ok() != Some(bytes) {
+            eprintln!(
+                "larch: a parked conversation's KV file is short or unreadable; its history is read again"
+            );
+            let slot = self.drop_parked(session, reclaimed);
+            self.free_slots.extend(slot);
+            return true;
         }
         let lcp = (p.tokens.iter().zip(&r.seq.tokens))
             .take_while(|(a, b)| a == b)
@@ -5115,7 +5127,10 @@ mod tests {
         // KV out of the pool before anything else; this model tracks no KV bytes.
         for (session, blocks) in std::mem::take(&mut s.kv_out) {
             assert!(!blocks.is_empty(), "an empty spill");
-            s.kv_spilled(session, Some(tempfile::tempfile().unwrap()));
+            let file = tempfile::tempfile().unwrap();
+            file.set_len((blocks.len() * s.kv_block_bytes) as u64)
+                .unwrap();
+            s.kv_spilled(session, Some(file));
         }
         s.kv_in.clear();
         // Each row's state slot holds exactly the tokens before its first position, after the
@@ -7444,6 +7459,44 @@ mod tests {
                 "{hybrid} {dropped:?} against {kept:?}"
             );
         }
+    }
+
+    /// A conversation whose KV file came up short reads its history again; the others resume as
+    /// before, and nothing fails.
+    #[test]
+    fn a_short_kv_file_reads_its_history_again() {
+        let limits = lim(Policy::DecodeFirst, 1, 2048, 0.99);
+        let system = conversation(0, 2048);
+        let history = |c: u32, turns: usize| {
+            let mut h = system.clone();
+            for t in 0..turns {
+                h.extend(conversation(c * 10 + t as u32, 1024));
+            }
+            h
+        };
+        let mut s = Scheduler::new(384);
+        s.configure_prefix_cache(256);
+        (s.kv_block_bytes, s.kv_spill_bytes) = (1, usize::MAX);
+        let mut t = 0;
+        for c in 1..=4u32 {
+            agent_turn(&mut s, u64::from(10 + c), c, &history(c, 1));
+            run_all(&mut s, &limits, &[90], &mut t);
+        }
+        // Agents 1 and 2 are on disk by now; cut agent 1's file short.
+        let short = (s.parked.get(&1).and_then(|p| p.kv.as_ref()))
+            .and_then(|k| k.file.as_ref())
+            .expect("agent 1's KV on disk");
+        short.set_len(1).unwrap();
+        assert!(s.parked.get(&2).is_some_and(|p| p.kv.is_some()));
+        let mut reused = Vec::new();
+        for c in 1..=2u32 {
+            let rx = agent_turn(&mut s, u64::from(20 + c), c, &history(c, 2));
+            run_all(&mut s, &limits, &[90], &mut t);
+            reused.push(cached(&rx) as usize);
+        }
+        s.check();
+        assert!(reused[0] < system.len() + 1024, "{reused:?}");
+        assert!(reused[1] >= system.len() + 1024, "{reused:?}");
     }
 
     /// Eight agents at once on a hybrid whose pool holds about two of their histories, as `larch
