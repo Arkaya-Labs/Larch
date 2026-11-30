@@ -1848,11 +1848,7 @@ impl Transformer {
         let mapped = match Mmap::map(f.get_ref()) {
             // Where the wraps fail, or there is none, the upload loads or, past the limit, reports
             // DoesNotFit after the tensors are validated.
-            Ok(map)
-                if map.bytes() == len
-                    && g.data_offset % 32 == 0
-                    && host.is_empty() =>
-            {
+            Ok(map) if map.bytes() == len && g.data_offset % 32 == 0 && host.is_empty() => {
                 let wraps = wrap_map(dev, &map, &spans, end, gap)?;
                 if wraps.is_some() && gap.is_some() {
                     embd_map = Some(map);
