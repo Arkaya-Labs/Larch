@@ -1936,7 +1936,11 @@ impl Scheduler {
             .filter(|c| matches!(c, Some((_, Held::Disk(_)))))
             .count();
         let states = self.parked.values().filter(|p| p.disk.is_some()).count() + cuts;
-        (self.kv_spilled_blocks().saturating_mul(self.kv_block_bytes))
+        // A queued restore's file stays open (on disk) until the engine reads it back, after this
+        // turn's spills are written.
+        let loading: usize = self.kv_in.iter().map(|l| l.total).sum();
+        (self.kv_spilled_blocks().saturating_add(loading))
+            .saturating_mul(self.kv_block_bytes)
             .saturating_add(states.saturating_mul(self.state_size))
     }
 
@@ -7469,6 +7473,23 @@ mod tests {
                 "{hybrid} {dropped:?} against {kept:?}"
             );
         }
+    }
+
+    /// A restore queued for the engine still holds its file on disk, so it counts against the
+    /// disk budget until the engine reads it back.
+    #[test]
+    fn a_queued_restore_counts_against_the_disk_budget() {
+        let mut s = Scheduler::new(64);
+        s.kv_block_bytes = 10;
+        assert_eq!(s.disk_held(), 0);
+        s.kv_in.push(KvLoad {
+            session: 1,
+            blocks: vec![3, 4],
+            skip: 1,
+            total: 3,
+            file: tempfile::tempfile().unwrap(),
+        });
+        assert_eq!(s.disk_held(), 30);
     }
 
     /// A conversation whose KV file came up short reads its history again; the others resume as
