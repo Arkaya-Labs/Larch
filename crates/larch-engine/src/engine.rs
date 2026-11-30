@@ -987,6 +987,18 @@ pub(crate) fn kv_dtype(s: &Stream, want: DType, c: &ModelConfig) -> Result<DType
     }
 }
 
+/// The plan's `mapped` (`fit::headroom`): no expert layer in host memory (`host_layers`, None for
+/// a load without that ledger), and on Metal the weights the file's wrap (`file_mapped`). A Metal
+/// load whose wraps failed, or whose host embedding's table had no tensor on one side, uploaded a
+/// copy, which the OS cannot drop as it can a file's pages: it takes the copied weights' headroom.
+fn weights_mapped(
+    backend: larch_kernels::Backend,
+    host_layers: Option<u32>,
+    file_mapped: bool,
+) -> bool {
+    host_layers == Some(0) && (backend != larch_kernels::Backend::Metal || file_mapped)
+}
+
 /// `blocks` split into runs of consecutive ids, each with the index of its first block: a run's
 /// K (and its V) is one range of a layer, so it takes one copy, not one a block.
 fn block_runs(blocks: &[u32]) -> impl Iterator<Item = (usize, &[u32])> {
@@ -1864,10 +1876,13 @@ impl Loaded {
             startup_seqs,
         );
         let moe = weights.as_ref().and_then(|w| w.moe);
-        // The load maps the file when no expert layer went to host memory.
-        let mapped = weights
-            .as_ref()
-            .is_some_and(|w| w.host_layers.load(Ordering::Relaxed) == 0);
+        let mapped = weights_mapped(
+            props.backend,
+            weights
+                .as_ref()
+                .map(|w| w.host_layers.load(Ordering::Relaxed)),
+            partial.model.as_ref().is_some_and(|m| m.file_mapped()),
+        );
         let (stream_want, stream_rows) = partial
             .model
             .as_ref()
@@ -6693,6 +6708,7 @@ mod tests {
         Refusal, block_runs, budget_layers, capture_charge, eager_line, gated_plan,
         graph_decode_bucket, graph_reserve, graphs_fit, graphs_fit_gated, layer_download,
         layer_upload, mixed_key, remeasured_charge, says_eager, startup_config, step_floor,
+        weights_mapped,
     };
     use crate::{
         EngineEvent, EngineOptions, Finish, Forced, ModelClass, ReloadChange, Request, start_with,
@@ -6741,6 +6757,20 @@ mod tests {
         let refused = layer_upload(&s, (&k, &v), n_blocks, 1, &blocks, &[]);
         assert!(matches!(refused, Err(KError::InvalidArg)));
         assert!(layer_upload(&s, (&k, &v), n_blocks, 1, &[], &[]).is_ok());
+    }
+
+    /// A Metal load plans with the file-map headroom only where its weights are the file's wrap:
+    /// a host embedding at the file's edge leaves the wrap no tensor on that side, and the upload
+    /// copies them. Elsewhere it is whether any expert layer went to host memory.
+    #[test]
+    fn only_a_metal_wrap_of_the_file_plans_as_mapped() {
+        use larch_kernels::Backend::{Cuda, Metal};
+        assert!(weights_mapped(Metal, Some(0), true));
+        assert!(!weights_mapped(Metal, Some(0), false));
+        assert!(!weights_mapped(Metal, Some(2), true));
+        assert!(!weights_mapped(Metal, None, true));
+        assert!(weights_mapped(Cuda, Some(0), false));
+        assert!(!weights_mapped(Cuda, Some(1), false));
     }
 
     /// A pin's or carry's blocks copy a run of consecutive ids at a time, each run with the index

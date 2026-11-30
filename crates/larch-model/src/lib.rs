@@ -247,6 +247,12 @@ pub trait Model: Send {
         Err(KError::Unsupported)
     }
 
+    /// Whether its weights are the device's wrap of the model file, clean pages the OS can drop
+    /// and read again, rather than a copy (an upload); false for a model that copied them.
+    fn file_mapped(&self) -> bool {
+        false
+    }
+
     /// The device bytes the host-expert streaming pool wants and the prefill rows it starts at
     /// ([`Placement::stream_rows`]); (0, 0) for a model with none to allocate.
     fn stream_pool_want(&self) -> (u64, u32) {

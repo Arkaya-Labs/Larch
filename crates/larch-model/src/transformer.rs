@@ -1018,6 +1018,8 @@ pub struct Transformer {
     /// The file from byte `.1` on, in order, where `weights` does not hold all of it: one wrap past
     /// maxBufferLength ([`halves`]), or a mapped load's around its host embedding ([`around`]).
     hi: Vec<(Buffer, u64)>,
+    /// `weights` (and `hi`) wrap the file map ([`Model::file_mapped`]); false for an upload.
+    file_mapped: bool,
     /// Float matrices as f16, which gemm takes (GGUFs keep them f32): the MoE routers, the shared
     /// experts' gates and Gated DeltaNet's alpha and beta where they are not quantized.
     // ponytail: routers rounded to f16 (gemm's weight dtype); add an f32 router GEMV if qwen3moe
@@ -1880,7 +1882,8 @@ impl Transformer {
             // The map is only Metal's shortcut; the upload reads the same file and reports a real fault.
             _ => None,
         };
-        let base = if mapped.is_some() { g.data_offset } else { 0 };
+        let file_mapped = mapped.is_some();
+        let base = if file_mapped { g.data_offset } else { 0 };
         // What the weights buffer leaves out, by data-section offset: the host experts and, on an
         // upload, the side-only floats (the side buffer reads them from the file) and a host
         // embedding's table.
@@ -2662,6 +2665,7 @@ impl Transformer {
             cfg,
             weights,
             hi,
+            file_mapped,
             cold_tables,
             stream_tables,
             side,
@@ -4131,6 +4135,10 @@ impl Model for Transformer {
         embeds: &[EmbedRun],
     ) -> Result<(), KError> {
         self.pass(s, b, state, kv, logits, taps, embeds)
+    }
+
+    fn file_mapped(&self) -> bool {
+        self.file_mapped
     }
 
     fn stream_pool_want(&self) -> (u64, u32) {
@@ -5624,6 +5632,7 @@ mod tests {
             let g = Gguf::parse(&bytes).unwrap();
             let mapped = m.weights.bytes() == bytes.len() as u64;
             assert_eq!(mapped, metal, "{arch:?}: mapped exactly on Metal");
+            assert_eq!(m.file_mapped(), metal, "{arch:?}: reports its map");
 
             let mut ws = vec![
                 ("token_embd.weight".to_string(), m.tok_embd),
