@@ -1,7 +1,7 @@
-//! `larch serve`: the OpenAI endpoints (`/v1/chat/completions`, `/v1/completions`, `/v1/models`)
-//! and Anthropic's (`/v1/messages`) over the facade, `/health` for probes (plan v20-16), and
-//! `/api/status` for monitors. One request per connection, one thread per connection, std
-//! only: no HTTP or TLS dependency.
+//! `larch serve`: the OpenAI endpoints (`/v1/chat/completions`, `/v1/responses`,
+//! `/v1/completions`, `/v1/models`) and Anthropic's (`/v1/messages`) over the facade, `/health`
+//! for probes (plan v20-16), and `/api/status` for monitors. One request per connection, one
+//! thread per connection, std only: no HTTP or TLS dependency.
 //!
 //! Agent clients run against it as they would against a gateway or an OpenAI-compatible server
 //! (tests/serve-*.json are real requests from Qwen Code and OpenCode, and Claude Code's shape: its
@@ -40,8 +40,10 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use clap::Args;
-use larch_model::{ToolCall as HistoryCall, ToolMessage, gguf::Gguf};
+use larch_engine::ImageSpan;
+use larch_model::{ToolCall as HistoryCall, ToolMessage, gguf::Gguf, vision::Image};
 use larch_records::{
     DeviceSample, EngineSample, HealthState, Outcome, ReadFrom, Record, RequestSpan, RingReader,
     knob_id,
@@ -52,7 +54,7 @@ use serde_json::{Value, json};
 use crate::{
     EngineError, Finish, GenParams, Larch, LoadOptions, Prompt, Session, SessionOptions, TextEvent,
     TextStream, Usage,
-    api::{Grammar, GrammarError, invalid, json_schema_regex},
+    api::{Grammar, GrammarError, IMAGE_MARK, invalid, json_schema_regex},
     bench,
     toolcall::{self, Family, Mode},
 };
@@ -115,6 +117,9 @@ pub struct Options {
     /// tool list too large for the grammar runs without it.
     #[arg(long)]
     pub tool_grammar: bool,
+    /// Vision projector (mmproj GGUF) beside the model, so requests may carry images.
+    #[arg(long)]
+    pub mmproj: Option<PathBuf>,
     /// Thinking for a request that does not choose: `on` or `off`. Unset, an OpenAI request thinks
     /// as the chat template does by default and an Anthropic one does not think, as Anthropic's
     /// API has it. A request chooses with OpenAI's `reasoning_effort` (`none` is off),
@@ -128,6 +133,12 @@ pub struct Options {
 
 /// Loads the model, then serves until the process is stopped.
 pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
+    // As the app does (mmproj_beside): the vision ops are not checked on Metal yet.
+    // ponytail: lift once Metal vision parity against llama.cpp passes.
+    ensure!(
+        !(cfg!(target_os = "macos") && opts.mmproj.is_some()),
+        "--mmproj: images are not supported on Mac yet"
+    );
     let key = env::var("LARCH_API_KEY").ok().filter(|k| !k.is_empty());
     // Checked before the weights load, so a bad --host fails fast under the supervisor.
     let reachable = (opts.host.as_str(), opts.port)
@@ -161,6 +172,7 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
     let xml = template.is_some_and(toolcall::xml_body);
     drop(gguf);
     let mut load = LoadOptions::new(model, device);
+    load.mmproj = opts.mmproj;
     load.on_fault = larch_engine::OnFault::Exit;
     load.knob_overrides = opts
         .set
@@ -275,6 +287,7 @@ impl Server {
             spans: VecDeque::new(),
             engine: None,
             device: None,
+            reclaimed: 0,
         });
         Self {
             larch,
@@ -378,39 +391,53 @@ impl Server {
     /// Starts `p` on `tokens` in the session of the conversation they continue, so the engine
     /// resumes its kept KV and a hybrid model's state (see [`Convs`]). `history` is the length of
     /// the chat history the conversation's next request repeats (`Request::history_end`), 0 when
-    /// that is not known. An Auto grammar (`auto`) past the DFA limit drops, as a schema without a
-    /// regex does, so a client with a long tool list still gets answers.
+    /// that is not known. A prompt with images runs statelessly. An Auto grammar (`auto`) past the
+    /// DFA limit drops, as a schema without a regex does, so a client with a long tool list still
+    /// gets answers.
     fn generate(
         &self,
-        tokens: Vec<u32>,
-        history: u32,
+        prompt: Rendered,
         p: GenParams,
         auto: bool,
     ) -> Result<TextStream, EngineError> {
+        let Rendered {
+            tokens,
+            history,
+            images,
+        } = prompt;
+        // ponytail: a prompt with images runs outside any kept conversation, so on a hybrid model
+        // each such turn prefills whole; give it a session when image-heavy agents show that.
         // Reserved under the lock, submitted outside it: a grammar compile must not hold up
         // every other request's start.
-        let session =
-            (self.convs.lock().unwrap_or_else(PoisonError::into_inner)).pick(&self.larch, &tokens);
+        let session = images.is_empty().then(|| {
+            (self.convs.lock().unwrap_or_else(PoisonError::into_inner)).pick(&self.larch, &tokens)
+        });
         let end = match history as usize {
             0 => tokens.len(),
             n => n.min(tokens.len()),
         };
-        let kept = (session.id(), tokens[..end].to_vec());
+        let kept = (session.as_ref()).map(|s| (s.id(), tokens[..end].to_vec()));
+        let submit = |tokens, p| match &session {
+            Some(s) => s.generate_tokens(tokens, history, p),
+            None => self.larch.generate_images(tokens, images.clone(), p),
+        };
         // ponytail: a pattern past the limit compiles up to it again on every request; remember
         // refused patterns when a long tool list shows in request times.
         let again = auto.then(|| (tokens.clone(), p.clone()));
-        let r = match (session.generate_tokens(tokens, history, p), again) {
+        let r = match (submit(tokens, p), again) {
             (Err(EngineError::InvalidRequest(invalid::GRAMMAR_SIZE)), Some((tokens, p))) => {
                 eprintln!(
                     "serve: tool calls run without the grammar: {}",
                     GrammarError::TooLarge
                 );
-                session.generate_tokens(tokens, history, GenParams { grammar: None, ..p })
+                submit(tokens, GenParams { grammar: None, ..p })
             }
             (r, _) => r,
         };
-        (self.convs.lock().unwrap_or_else(PoisonError::into_inner))
-            .done(&session, r.is_ok().then_some(kept));
+        if let Some(session) = &session {
+            (self.convs.lock().unwrap_or_else(PoisonError::into_inner))
+                .done(session, kept.filter(|_| r.is_ok()));
+        }
         r
     }
 
@@ -464,6 +491,8 @@ struct Conv {
 struct Convs {
     list: Vec<Conv>,
     clock: u64,
+    /// Requests whose prompt repeated no kept conversation, so started one.
+    started: u64,
 }
 
 impl Convs {
@@ -501,6 +530,7 @@ impl Convs {
                  {shared} of its {of} tokens",
                 prompt.len()
             );
+            self.started += 1;
             // Its client resends the whole conversation: a cancelled or past-the-cap
             // conversation's release leaves the chains its answered turns share.
             let mut session = larch.session(SessionOptions::default());
@@ -837,6 +867,7 @@ fn handle(server: &Server, conn: TcpStream) -> io::Result<()> {
         ("POST", "/v1/completions") => completions(server, &body, &conn, &mut out),
         ("POST", "/v1/messages") => messages(server, &body, &conn, &mut out),
         ("POST", "/v1/messages/count_tokens") => count_tokens(server, &body, &mut out),
+        ("POST", "/v1/responses") => responses(server, &body, &conn, &mut out),
         (method, path) => Err(Fail::Status(404, format!("no route for {method} {path}"))),
     };
     match result {
@@ -856,7 +887,9 @@ fn health(server: &Server, out: &mut impl Write) -> io::Result<()> {
 fn models(server: &Server) -> Value {
     json!({"object": "list", "data": [{
         "id": server.name, "object": "model", "created": server.started, "owned_by": "larch",
+        // Clients read one name or the other: vLLM's, or the one most others use.
         "max_model_len": server.larch.deployment().ctx_max,
+        "context_length": server.larch.deployment().ctx_max,
     }]})
 }
 
@@ -868,6 +901,9 @@ struct Watch {
     spans: VecDeque<(f64, RequestSpan)>,
     engine: Option<EngineSample>,
     device: Option<DeviceSample>,
+    /// Parked blocks the engine has taken back for other requests since serve started, as the
+    /// samples this reader saw count them: a ring that laps the reader drops some, so at least.
+    reclaimed: u64,
 }
 
 impl Watch {
@@ -878,7 +914,10 @@ impl Watch {
         for r in records {
             match r {
                 Record::RequestSpan(h, s) => self.spans.push_back((h.t_wall_ns as f64 / 1e6, s)),
-                Record::EngineSample(_, e) => self.engine = Some(e),
+                Record::EngineSample(_, e) => {
+                    self.reclaimed += u64::from(e.parked_reclaimed);
+                    self.engine = Some(e);
+                }
                 Record::DeviceSample(_, d) => self.device = Some(d),
                 _ => {}
             }
@@ -915,6 +954,12 @@ impl Server {
         let health = self.larch.health();
         let knobs = self.larch.knobs();
         let config = knobs.effective();
+        let started = self
+            .convs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .started;
+        let cache = self.larch.prefix_cache_stats();
         json!({
             "edition": "open source",
             "version": crate::VERSION,
@@ -935,6 +980,10 @@ impl Server {
             "load": watch.engine.map(|e| json!({
                 "running": e.n_running, "waiting": e.n_waiting, "parked": e.n_parked,
                 "kv_util": e.kv_util.get(), "preemptions": e.tot_preemptions,
+                "parked_reclaimed": watch.reclaimed, "new_conversations": started,
+                "prefix_cache_hits": cache.map(|c| c.hits),
+                "prefix_cache_lookups": cache.map(|c| c.lookups),
+                "prefix_cache_reused_tokens": cache.map(|c| c.reused_prompt_tokens),
             })),
             "gpu": watch.device.map(|g| json!({
                 "util": g.gpu_util.get(), "temp_c": g.temp_c.get(), "power_w": g.power_w.get(),
@@ -1066,6 +1115,9 @@ struct ChatIn {
     chat_template_kwargs: Option<Value>,
     /// Ollama's: `false` turns thinking off; `true` or an effort turns it on.
     think: Option<Value>,
+    /// llama-server's: run to the cap, past the model's end of turn ([`GenParams::ignore_eos`]).
+    #[serde(default)]
+    ignore_eos: bool,
 }
 
 impl ChatIn {
@@ -1106,18 +1158,23 @@ struct FunctionIn {
     arguments: Value,
 }
 
-/// A string, or text parts joined by newlines; null is empty. Any other part is refused rather
-/// than dropped, so a request never silently loses an image.
-fn text_of(content: &Value) -> Result<String, Fail> {
+/// A string, or text parts joined by newlines; null is empty. An image part (OpenAI's `image_url`,
+/// the Responses API's `input_image`, Anthropic's `image`) goes into `images` and leaves
+/// [`IMAGE_MARK`] where it was. Any other part is refused rather than dropped.
+fn content_of(content: &Value, images: &mut Vec<Arc<Image>>) -> Result<String, Fail> {
     match content {
         Value::Null => Ok(String::new()),
         Value::String(s) => Ok(s.clone()),
         Value::Array(parts) => parts
             .iter()
             .map(|p| match (p["type"].as_str(), p["text"].as_str()) {
-                (Some("text"), Some(text)) => Ok(text),
+                (Some("text" | "input_text" | "output_text"), Some(text)) => Ok(text.into()),
+                (Some("image_url" | "input_image" | "image"), _) => {
+                    images.push(inline_image(p)?);
+                    Ok(IMAGE_MARK.to_string())
+                }
                 _ => Err(bad(format!(
-                    "only text content is supported, not {}",
+                    "only text and image content is supported, not {}",
                     p["type"]
                 ))),
             })
@@ -1127,15 +1184,49 @@ fn text_of(content: &Value) -> Result<String, Fail> {
     }
 }
 
-fn openai_message(m: MessageIn) -> Result<ToolMessage, Fail> {
+/// [`content_of`] where no image may go: a system prompt, a tool result.
+fn text_of(content: &Value) -> Result<String, Fail> {
+    let mut images = Vec::new();
+    let text = content_of(content, &mut images)?;
+    match images.is_empty() {
+        true => Ok(text),
+        false => Err(bad("images go in user messages only")),
+    }
+}
+
+/// An image sent inline: a `data:` URL's base64 body, or Anthropic's base64 source. A URL to
+/// fetch is refused, since serve opens no connection of its own.
+fn inline_image(part: &Value) -> Result<Arc<Image>, Fail> {
+    let url = (part["image_url"]["url"].as_str()).or(part["image_url"].as_str());
+    let data = match (url, &part["source"]) {
+        (Some(url), _) => (url.strip_prefix("data:"))
+            .and_then(|u| u.split_once(";base64,"))
+            .map(|(_, data)| data),
+        (None, source) if source["type"] == "base64" => source["data"].as_str(),
+        _ => None,
+    };
+    let data = data.ok_or_else(|| {
+        bad("an image must come inline, as base64 (a data: URL): larch serve fetches no URLs")
+    })?;
+    let bytes = (BASE64.decode(data.trim())).map_err(|e| bad(format!("image: {e}")))?;
+    let image = Image::new(bytes.into()).map_err(|e| bad(format!("image: {e}")))?;
+    Ok(Arc::new(image))
+}
+
+/// One chat message; a user message's images go into `images`, in order.
+fn openai_message(m: MessageIn, images: &mut Vec<Arc<Image>>) -> Result<ToolMessage, Fail> {
     let role = match m.role.as_str() {
         "developer" => "system",
         role @ ("system" | "user" | "assistant" | "tool") => role,
         role => return Err(bad(format!("unknown role {role}"))),
     };
+    let content = match role {
+        "user" => content_of(&m.content, images)?,
+        _ => text_of(&m.content)?,
+    };
     Ok(ToolMessage {
         role: role.into(),
-        content: text_of(&m.content)?,
+        content,
         tool_calls: m
             .tool_calls
             .into_iter()
@@ -1171,24 +1262,57 @@ fn fold_system(messages: Vec<ToolMessage>) -> Vec<ToolMessage> {
     system.into_iter().chain(rest).collect()
 }
 
-/// A chat prompt's tokens, its system entries folded ([`fold_system`]), and, when `history`, the
-/// length of its chat history, which the conversation's next request repeats
-/// ([`Server::generate`]); 0 otherwise, sparing the two renders that length takes.
+/// A prompt as [`render`] leaves it for [`Server::generate`].
+struct Rendered {
+    tokens: Vec<u32>,
+    /// The length of its chat history, which the conversation's next request repeats; 0 when
+    /// not asked for or not known.
+    history: u32,
+    /// Where its images go.
+    images: Vec<ImageSpan>,
+}
+
+/// A chat prompt's tokens, its system entries folded ([`fold_system`]), the `images` its
+/// [`IMAGE_MARK`]s stand for, and, when `history`, the length of its chat history, which the
+/// conversation's next request repeats ([`Server::generate`]); 0 otherwise, sparing the two
+/// renders that length takes, and for a prompt with images.
 fn render(
     server: &Server,
     messages: Vec<ToolMessage>,
     tools: &[Value],
     thinking: Option<bool>,
     history: bool,
-) -> Result<(Vec<u32>, u32), Fail> {
+    images: &[Arc<Image>],
+) -> Result<Rendered, Fail> {
     let messages = fold_system(messages);
     let runtime = &server.larch.runtime;
+    if !images.is_empty() {
+        let Some(v) = runtime.engine.vision() else {
+            return Err(bad(
+                "this model has no vision projector: start larch serve with --mmproj",
+            ));
+        };
+        // Cut here, on the connection's thread, never on the engine's.
+        let cut = (images.iter())
+            .map(|i| Ok((i.clone(), Some(runtime.cut(i, &v)?))))
+            .collect::<Result<Vec<_>, EngineError>>()?;
+        let (tokens, images) = runtime.encode_images(&messages, tools, thinking, &cut)?;
+        return Ok(Rendered {
+            tokens,
+            history: 0,
+            images,
+        });
+    }
     let tokens = runtime.encode_messages(&messages, tools, thinking)?;
     let history = match history {
         true => runtime.history_len(&messages, tools, thinking, &tokens),
         false => 0,
     };
-    Ok((tokens, history))
+    Ok(Rendered {
+        tokens,
+        history,
+        images: Vec::new(),
+    })
 }
 
 /// `max_tokens` as GenParams takes it: 0, unset or past what the context holds after the
@@ -1214,6 +1338,23 @@ fn openai_refusals(n: Option<u32>, penalties: [Option<f32>; 2]) -> Result<(), Fa
         ));
     }
     Ok(())
+}
+
+/// The grammar a request runs under, and whether it is still Auto's, with `ignore_eos`: the engine
+/// refuses a grammar beside it, so an Auto call grammar drops, while a forced call or a JSON
+/// answer, which must parse, is refused.
+fn eos_grammar(
+    ignore_eos: bool,
+    grammar: Option<Grammar>,
+    auto: bool,
+) -> Result<(Option<Grammar>, bool), Fail> {
+    match grammar {
+        Some(_) if ignore_eos && auto => Ok((None, false)),
+        Some(_) if ignore_eos => Err(bad(
+            "ignore_eos cannot run with a forced tool call or a JSON answer, which must end",
+        )),
+        grammar => Ok((grammar, auto)),
+    }
 }
 
 fn chat(server: &Server, raw: &[u8], conn: &TcpStream, out: &mut &TcpStream) -> Result<(), Fail> {
@@ -1247,17 +1388,17 @@ fn chat(server: &Server, raw: &[u8], conn: &TcpStream, out: &mut &TcpStream) -> 
     let shows = server.shows(thinking);
     let (tools, family, grammar, auto) =
         server.tools(req.tools, mode, schema.as_ref(), thinking)?;
-    let messages = req
-        .messages
-        .into_iter()
-        .map(openai_message)
+    let (grammar, auto) = eos_grammar(req.ignore_eos, grammar, auto)?;
+    let mut images = Vec::new();
+    let messages = (req.messages.into_iter())
+        .map(|m| openai_message(m, &mut images))
         .collect::<Result<Vec<_>, _>>()?;
-    let (tokens, history) = render(server, messages, &tools, thinking, true)?;
+    let prompt = render(server, messages, &tools, thinking, true, &images)?;
     let p = GenParams {
         max_tokens: max_tokens(
             server,
             req.max_completion_tokens.or(req.max_tokens),
-            tokens.len(),
+            prompt.tokens.len(),
         )?,
         temperature: req.temperature,
         top_p: req.top_p,
@@ -1265,9 +1406,10 @@ fn chat(server: &Server, raw: &[u8], conn: &TcpStream, out: &mut &TcpStream) -> 
         stop: Stop::strings(req.stop),
         grammar,
         stream_thinking: shows,
+        ignore_eos: req.ignore_eos,
         ..GenParams::default()
     };
-    let stream = server.generate(tokens, history, p, auto)?;
+    let stream = server.generate(prompt, p, auto)?;
     let request = stream.request_id();
     let id = server.id("chatcmpl-", request);
     let (model, created) = (&server.name, server.started);
@@ -1352,6 +1494,9 @@ struct CompletionIn {
     suffix: Option<Value>,
     frequency_penalty: Option<f32>,
     presence_penalty: Option<f32>,
+    /// As [`ChatIn::ignore_eos`].
+    #[serde(default)]
+    ignore_eos: bool,
 }
 
 /// A string, one string in an array, or token ids.
@@ -1403,6 +1548,7 @@ fn completions(
         top_p: req.top_p,
         seed: req.seed,
         stop: Stop::strings(req.stop),
+        ignore_eos: req.ignore_eos,
         hide_thinking: false,
         ..GenParams::default()
     };
@@ -1495,6 +1641,9 @@ struct MessagesIn {
     temperature: Option<f32>,
     top_p: Option<f32>,
     top_k: Option<u32>,
+    /// As [`ChatIn::ignore_eos`].
+    #[serde(default)]
+    ignore_eos: bool,
 }
 
 /// What a Messages request renders into its prompt, which is all `count_tokens` takes.
@@ -1544,8 +1693,12 @@ struct ToolIn {
 }
 
 /// Appends one Anthropic message: a user message's tool results become tool messages ahead of its
-/// text, since they answer the assistant message before it.
-fn anthropic_message(m: AnthropicIn, into: &mut Vec<ToolMessage>) -> Result<(), Fail> {
+/// text, since they answer the assistant message before it. Its images go into `images`.
+fn anthropic_message(
+    m: AnthropicIn,
+    into: &mut Vec<ToolMessage>,
+    images: &mut Vec<Arc<Image>>,
+) -> Result<(), Fail> {
     // Claude Code's mid-conversation reminders, which `fold_system` moves into the system text.
     if m.role == "system" {
         into.push(ToolMessage {
@@ -1565,6 +1718,10 @@ fn anthropic_message(m: AnthropicIn, into: &mut Vec<ToolMessage>) -> Result<(), 
     for b in &blocks {
         match (m.role.as_str(), b["type"].as_str()) {
             (_, Some("text")) => text.push(field(b, "text")),
+            ("user", Some("image")) => {
+                images.push(inline_image(b)?);
+                text.push(IMAGE_MARK.to_string());
+            }
             ("assistant", Some("tool_use")) => calls.push(HistoryCall {
                 name: field(b, "name"),
                 arguments: b["input"].clone(),
@@ -1600,15 +1757,15 @@ fn anthropic_message(m: AnthropicIn, into: &mut Vec<ToolMessage>) -> Result<(), 
     Ok(())
 }
 
-/// The prompt's tokens through the model's chat template, the length of its chat history
-/// ([`Server::generate`], 0 unless `keep`) and its [`Tools`], held to a JSON `schema` when there
+/// The prompt through the model's chat template, with the length of its chat history
+/// ([`Server::generate`], 0 unless `keep`), and its [`Tools`], held to a JSON `schema` when there
 /// is one.
 fn anthropic_prompt(
     server: &Server,
     req: PromptIn,
     schema: Option<&Value>,
     keep: bool,
-) -> Result<(Vec<u32>, u32, Tools, Thinking), Fail> {
+) -> Result<(Rendered, Tools, Thinking), Fail> {
     let (asked, display) = req.thinking()?;
     let thinking = server.thinking_for(asked.or(server.thinking).or(Some(false)), schema.is_some());
     let shows = display && server.shows(thinking);
@@ -1660,11 +1817,12 @@ fn anthropic_prompt(
             ..ToolMessage::default()
         });
     }
+    let mut images = Vec::new();
     for m in req.messages {
-        anthropic_message(m, &mut history)?;
+        anthropic_message(m, &mut history, &mut images)?;
     }
-    let (tokens, end) = render(server, history, &tools, thinking, keep)?;
-    Ok((tokens, end, (tools, family, grammar, auto), shows))
+    let prompt = render(server, history, &tools, thinking, keep, &images)?;
+    Ok((prompt, (tools, family, grammar, auto), shows))
 }
 
 /// Whether an Anthropic answer streams its thinking back, as a `thinking` block.
@@ -1672,8 +1830,12 @@ type Thinking = bool;
 
 /// `POST /v1/messages/count_tokens`: the loaded tokenizer's count, as `/v1/messages` prefills it.
 fn count_tokens(server: &Server, raw: &[u8], out: &mut impl Write) -> Result<(), Fail> {
-    let (tokens, ..) = anthropic_prompt(server, body(raw)?, None, false)?;
-    Ok(respond(out, 200, &json!({"input_tokens": tokens.len()}))?)
+    let (prompt, ..) = anthropic_prompt(server, body(raw)?, None, false)?;
+    Ok(respond(
+        out,
+        200,
+        &json!({"input_tokens": prompt.tokens.len()}),
+    )?)
 }
 
 fn messages(
@@ -1691,9 +1853,10 @@ fn messages(
         Some(f) if f["type"] == "json_schema" => Some(&f["schema"]),
         Some(f) => return Err(bad(format!("output format {f} is not supported"))),
     };
-    let (tokens, history, (tools, family, grammar, auto), shows) =
+    let (prompt, (tools, family, grammar, auto), shows) =
         anthropic_prompt(server, req.prompt, schema, true)?;
-    let prompt_tokens = tokens.len();
+    let (grammar, auto) = eos_grammar(req.ignore_eos, grammar, auto)?;
+    let prompt_tokens = prompt.tokens.len();
     // 0 here is a cap the context could not hold: max_tokens refuses a 0 from the client.
     let cap = max_tokens(server, Some(req.max_tokens), prompt_tokens)?;
     // ponytail: `budget_tokens` is ignored; map it to GenParams::thinking_budget when a client's
@@ -1708,9 +1871,10 @@ fn messages(
         top_k: req.top_k.map(|k| k.min(64)),
         stop: req.stop_sequences.clone(),
         grammar,
+        ignore_eos: req.ignore_eos,
         ..GenParams::default()
     };
-    let stream = server.generate(tokens, history, p, auto)?;
+    let stream = server.generate(prompt, p, auto)?;
     let request = stream.request_id();
     let id = server.id("msg_", request);
     let stop_reason = |a: &Answer| stop_reason(a, cap == 0);
@@ -1848,6 +2012,460 @@ fn anthropic_usage(u: Usage) -> Value {
     })
 }
 
+/// OpenAI's Responses request, as Codex CLI sends it. Field and item names follow OpenAI's own
+/// types (github.com/openai/openai-python, src/openai/types/responses/, read 29 Nov 2026:
+/// response_create_params.py, easy_input_message_param.py, response_function_tool_call.py,
+/// function_tool_param.py, response_reasoning_item.py, response_usage.py and the stream events).
+/// Unknown fields are ignored. Nothing is stored, whatever `store` says (each response reports
+/// `"store": false`), so a request that names a stored response is refused.
+#[derive(Deserialize)]
+struct ResponsesIn {
+    /// A string, or a list of items: messages, function calls and their outputs, reasoning.
+    input: Value,
+    instructions: Option<String>,
+    /// The flat function shape: `{"type": "function", "name", "description", "parameters"}`.
+    #[serde(default)]
+    tools: Vec<Value>,
+    tool_choice: Option<Value>,
+    max_output_tokens: Option<u32>,
+    temperature: Option<f32>,
+    top_p: Option<f32>,
+    #[serde(default)]
+    stream: bool,
+    /// Its `effort` `none` turns thinking off; any other effort turns it on.
+    reasoning: Option<Value>,
+    /// Its `format`: `text`, `json_object` or `json_schema` (with `schema`).
+    text: Option<Value>,
+    previous_response_id: Option<Value>,
+    /// As [`ChatIn::ignore_eos`].
+    #[serde(default)]
+    ignore_eos: bool,
+}
+
+/// The Responses API's input items as chat messages, the `instructions` first; images go into
+/// `images`, from user messages and function outputs. A function call joins the assistant message
+/// before it, as chat templates take calls. With `thinks` (the template thinks), a reasoning item opens the next assistant message as a
+/// think block, which thinking templates (Qwen3, Qwen 3.5) read back as its reasoning: they show it
+/// for the turns since the last user message, the turns of an agent's tool loop.
+fn responses_input(
+    input: Value,
+    instructions: Option<String>,
+    thinks: bool,
+    images: &mut Vec<Arc<Image>>,
+) -> Result<Vec<ToolMessage>, Fail> {
+    let message = |role: &str, content: String| ToolMessage {
+        role: role.into(),
+        content,
+        ..ToolMessage::default()
+    };
+    let field = |item: &Value, key: &str| match item[key].as_str() {
+        Some(v) if !v.is_empty() => Ok(v.to_owned()),
+        _ => Err(bad(format!(
+            "{} input items need {key}",
+            item["type"].as_str().unwrap_or_default()
+        ))),
+    };
+    let mut messages: Vec<_> = instructions
+        .map(|i| message("system", i))
+        .into_iter()
+        .collect();
+    // The reasoning the next assistant message opens with.
+    let mut thought: Option<String> = None;
+    let assistant = |thought: &mut Option<String>, content: String| match thought.take() {
+        Some(t) => message("assistant", format!("<think>\n{t}\n</think>\n\n{content}")),
+        None => message("assistant", content),
+    };
+    let items = match input {
+        Value::String(text) => vec![json!({"role": "user", "content": text})],
+        Value::Array(items) => items,
+        _ => return Err(bad("input must be a string or an array of items")),
+    };
+    for item in items {
+        let kind = item["type"]
+            .as_str()
+            .or(item["role"].is_string().then_some("message"));
+        match kind {
+            Some("message") => {
+                let role = match item["role"].as_str() {
+                    Some("developer") => "system",
+                    Some(role @ ("system" | "user" | "assistant")) => role,
+                    role => return Err(bad(format!("unknown role {}", role.unwrap_or("none")))),
+                };
+                let content = match role {
+                    "user" => content_of(&item["content"], images)?,
+                    _ => text_of(&item["content"])?,
+                };
+                messages.push(match role {
+                    "assistant" => assistant(&mut thought, content),
+                    _ => {
+                        thought = None;
+                        message(role, content)
+                    }
+                });
+            }
+            Some("function_call") => {
+                let call = HistoryCall {
+                    name: field(&item, "name")?,
+                    arguments: item["arguments"].clone(),
+                    id: field(&item, "call_id")?,
+                };
+                match messages.last_mut() {
+                    Some(m) if m.role == "assistant" => m.tool_calls.push(call),
+                    _ => messages.push(ToolMessage {
+                        tool_calls: vec![call],
+                        ..assistant(&mut thought, String::new())
+                    }),
+                }
+            }
+            // A function may return images (a screenshot), as `input_image` parts of its output.
+            Some("function_call_output") => messages.push(ToolMessage {
+                tool_call_id: field(&item, "call_id")?,
+                ..message("tool", content_of(&item["output"], images)?)
+            }),
+            // Its `reasoning_text` content as larch sends it, else its summary; encrypted content
+            // is another server's.
+            Some("reasoning") if thinks => {
+                let texts = |key: &str| -> Vec<&str> {
+                    (item[key].as_array().into_iter().flatten())
+                        .filter_map(|part| part["text"].as_str())
+                        .collect()
+                };
+                let text = match texts("content") {
+                    t if t.is_empty() => texts("summary"),
+                    t => t,
+                };
+                if !text.is_empty() {
+                    thought = Some(text.concat());
+                }
+            }
+            Some("reasoning") => {}
+            kind => {
+                return Err(bad(format!(
+                    "{} input items are not supported",
+                    kind.unwrap_or("untyped")
+                )));
+            }
+        }
+    }
+    Ok(messages)
+}
+
+/// Codex CLI's endpoint (OpenAI's Responses API), on the chat path: the same render, tools,
+/// thinking and answer as `/v1/chat/completions`, in the Responses API's items and events.
+fn responses(
+    server: &Server,
+    raw: &[u8],
+    conn: &TcpStream,
+    out: &mut &TcpStream,
+) -> Result<(), Fail> {
+    let req: ResponsesIn = body(raw)?;
+    if req
+        .previous_response_id
+        .as_ref()
+        .is_some_and(|v| !v.is_null())
+    {
+        return Err(bad(
+            "previous_response_id is not supported: larch keeps no responses, so send the whole \
+             input",
+        ));
+    }
+    let format = req
+        .text
+        .as_ref()
+        .map(|t| &t["format"])
+        .filter(|f| !f.is_null());
+    let schema = match format {
+        None => None,
+        Some(f) => match f["type"].as_str() {
+            Some("text") => None,
+            Some("json_object") => Some(json!({"type": "object"})),
+            Some("json_schema") => Some(f["schema"].clone()),
+            _ => return Err(bad(format!("text.format {f} is not supported"))),
+        },
+    };
+    // Codex may list built-in tools (`web_search`, `local_shell`, a freeform `custom` one) beside
+    // its functions; refusing the request would fail every turn, so they drop, and the model
+    // never sees them.
+    // ponytail: map `custom` to a one-string-argument function when a Codex config relies on it.
+    let tools = (req.tools.into_iter())
+        .filter_map(|t| match t["type"].as_str() {
+            Some("function") => Some(json!({"type": "function", "function": {
+                "name": t["name"], "description": t["description"].as_str().unwrap_or_default(),
+                "parameters": t["parameters"],
+            }})),
+            kind => {
+                eprintln!(
+                    "serve: /v1/responses leaves out a {} tool, which larch does not run",
+                    kind.unwrap_or("untyped")
+                );
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    let mode = match &req.tool_choice {
+        None => Some(Mode::Auto),
+        Some(c) => match (c.as_str(), c["name"].as_str()) {
+            (Some("auto"), _) => Some(Mode::Auto),
+            (Some("none"), _) => None,
+            (Some("required"), _) => Some(Mode::Required),
+            (None, Some(name)) if c["type"] == "function" => Some(Mode::Named(name.into())),
+            _ => return Err(bad(format!("tool_choice {c} is not supported"))),
+        },
+    };
+    let effort = req.reasoning.as_ref().and_then(|r| r["effort"].as_str());
+    let asked = effort.map(|e| e != "none").or(server.thinking);
+    let thinking = server.thinking_for(asked, schema.is_some());
+    let shows = server.shows(thinking);
+    let (tools, family, grammar, auto) = server.tools(tools, mode, schema.as_ref(), thinking)?;
+    let (grammar, auto) = eos_grammar(req.ignore_eos, grammar, auto)?;
+    let mut images = Vec::new();
+    let messages = responses_input(req.input, req.instructions, server.thinks, &mut images)?;
+    let prompt = render(server, messages, &tools, thinking, true, &images)?;
+    let p = GenParams {
+        max_tokens: max_tokens(server, req.max_output_tokens, prompt.tokens.len())?,
+        temperature: req.temperature,
+        top_p: req.top_p,
+        grammar,
+        stream_thinking: shows,
+        ignore_eos: req.ignore_eos,
+        ..GenParams::default()
+    };
+    let stream = server.generate(prompt, p, auto)?;
+    let request = stream.request_id();
+    let id = server.id("resp_", request);
+    let created = now_ms() as u64 / 1000;
+    // Every item's id is the response's, by kind and place, so a client can match its events.
+    let item_id = |kind: &str, i: usize| format!("{}_{i}", server.id(&format!("{kind}_"), request));
+    let reasoning = |i: usize, text: &str, status: &str| {
+        json!({"type": "reasoning", "id": item_id("rs", i), "summary": [], "status": status,
+            "content": [{"type": "reasoning_text", "text": text}]})
+    };
+    let message = |i: usize, text: &str, status: &str| {
+        json!({"type": "message", "id": item_id("msg", i), "role": "assistant", "status": status,
+            "content": [{"type": "output_text", "text": text, "annotations": []}]})
+    };
+    let call = |i: usize, n: usize, c: &toolcall::ToolCall, arguments: &str, status: &str| {
+        json!({"type": "function_call", "id": item_id("fc", i), "call_id": server.call_id(request, n),
+            "name": c.name, "arguments": arguments, "status": status})
+    };
+    let response = |status: &str, output: &[Value], a: Option<&Answer>| {
+        let length = a.is_some_and(|a| a.finish == Finish::Length && a.calls.is_empty());
+        let status = if length { "incomplete" } else { status };
+        json!({
+            "id": id, "object": "response", "created_at": created, "status": status,
+            "model": server.name, "output": output, "error": null,
+            "incomplete_details": length.then(|| json!({"reason": "max_output_tokens"})),
+            "usage": a.map(|a| responses_usage(a.usage)), "store": false,
+        })
+    };
+    if !req.stream {
+        let a = drive(stream, family, &tools, |_| alive(conn))?;
+        let mut output = Vec::new();
+        if let Some(thought) = a.thinking.as_ref().filter(|t| shows && !t.is_empty()) {
+            output.push(reasoning(output.len(), thought, "completed"));
+        }
+        if a.calls.is_empty() || !a.text.trim().is_empty() {
+            output.push(message(output.len(), &a.text, "completed"));
+        }
+        for (n, c) in a.calls.iter().enumerate() {
+            output.push(call(output.len(), n, c, &c.args.to_string(), "completed"));
+        }
+        return Ok(respond(
+            out,
+            200,
+            &response("completed", &output, Some(&a)),
+        )?);
+    }
+    start_events(out)?;
+    let mut seq = 0u64;
+    // Each event as the Responses API sends it: named by its type, numbered in order.
+    let mut send = |out: &mut &TcpStream, mut v: Value| {
+        v["sequence_number"] = seq.into();
+        seq += 1;
+        event(out, &v)
+    };
+    let created_event = response("in_progress", &[], None);
+    for kind in ["response.created", "response.in_progress"] {
+        send(out, json!({"type": kind, "response": created_event}))?;
+    }
+    // A text item's id, its event names and its part, for reasoning or for the answer.
+    let text_item = |thinking: bool, i: usize| match thinking {
+        true => (
+            item_id("rs", i),
+            "response.reasoning_text",
+            json!({"type": "reasoning_text"}),
+        ),
+        false => (
+            item_id("msg", i),
+            "response.output_text",
+            json!({"type": "output_text", "annotations": []}),
+        ),
+    };
+    // The finished items, and the open one: whether it is reasoning, and its text so far.
+    let mut output: Vec<Value> = Vec::new();
+    let mut open: Option<(bool, String)> = None;
+    // Answer text that is only whitespace so far, held until text with more shows: before a call
+    // (Qwen writes blank lines ahead of `<tool_call>`) it opens no message, as unstreamed.
+    let mut blank = String::new();
+    // Ends the open item: its text's done event, its part's and its own.
+    let close = |out: &mut &TcpStream,
+                 send: &mut dyn FnMut(&mut &TcpStream, Value) -> io::Result<()>,
+                 output: &mut Vec<Value>,
+                 open: &mut Option<(bool, String)>|
+     -> io::Result<()> {
+        let Some((thinking, text)) = open.take() else {
+            return Ok(());
+        };
+        let i = output.len();
+        let (item_id, events, mut part) = text_item(thinking, i);
+        part["text"] = text.as_str().into();
+        let at = json!({"item_id": item_id, "output_index": i, "content_index": 0});
+        let mut done = json!({"type": format!("{events}.done"), "text": text});
+        if !thinking {
+            done["logprobs"] = json!([]);
+        }
+        let part_done = json!({"type": "response.content_part.done", "part": part});
+        for mut v in [done, part_done] {
+            v.as_object_mut()
+                .unwrap()
+                .extend(at.as_object().unwrap().clone());
+            send(out, v)?;
+        }
+        let item = match thinking {
+            true => reasoning(i, &text, "completed"),
+            false => message(i, &text, "completed"),
+        };
+        let done = json!({"type": "response.output_item.done", "output_index": i, "item": item});
+        send(out, done)?;
+        output.push(item);
+        Ok(())
+    };
+    let result = drive(stream, family, &tools, |piece| {
+        let (piece, thinking) = match piece {
+            Piece::Ping => return alive(conn).and_then(|()| ping(out)),
+            // Text held back as a possible call sends nothing, so the client is asked directly.
+            Piece::Text("") | Piece::Think("") => return alive(conn),
+            Piece::Think(_) if !shows => return alive(conn),
+            Piece::Text(piece) => (piece, false),
+            Piece::Think(piece) => (piece, true),
+        };
+        let held;
+        let piece = match open.as_ref() {
+            Some((false, _)) => piece,
+            _ if thinking => piece,
+            _ => {
+                blank.push_str(piece);
+                if blank.trim().is_empty() {
+                    return alive(conn);
+                }
+                held = std::mem::take(&mut blank);
+                held.as_str()
+            }
+        };
+        if open.as_ref().is_some_and(|(kind, _)| *kind != thinking) {
+            close(out, &mut send, &mut output, &mut open)?;
+        }
+        let i = output.len();
+        let (item_id, events, mut part) = text_item(thinking, i);
+        if open.is_none() {
+            let item = match thinking {
+                true => reasoning(i, "", "in_progress"),
+                false => message(i, "", "in_progress"),
+            };
+            let added =
+                json!({"type": "response.output_item.added", "output_index": i, "item": item});
+            send(out, added)?;
+            part["text"] = "".into();
+            send(
+                out,
+                json!({"type": "response.content_part.added", "item_id": item_id,
+                "output_index": i, "content_index": 0, "part": part}),
+            )?;
+            open = Some((thinking, String::new()));
+        }
+        if let Some((_, text)) = open.as_mut() {
+            text.push_str(piece);
+        }
+        let mut delta = json!({"type": format!("{events}.delta"), "item_id": item_id,
+            "output_index": i, "content_index": 0, "delta": piece});
+        if !thinking {
+            delta["logprobs"] = json!([]);
+        }
+        send(out, delta)
+    });
+    match result {
+        Ok(a) => {
+            close(out, &mut send, &mut output, &mut open)?;
+            if a.calls.is_empty() && !output.iter().any(|o| o["type"] == "message") {
+                // An answer with no text and no call still ends in a message, as unstreamed.
+                let i = output.len();
+                let item = message(i, &blank, "completed");
+                send(
+                    out,
+                    json!({"type": "response.output_item.added", "output_index": i,
+                    "item": message(i, "", "in_progress")}),
+                )?;
+                send(
+                    out,
+                    json!({"type": "response.output_item.done", "output_index": i, "item": item}),
+                )?;
+                output.push(item);
+            }
+            for (n, c) in a.calls.iter().enumerate() {
+                let (i, args) = (output.len(), c.args.to_string());
+                let at = |mut v: Value| {
+                    v["item_id"] = item_id("fc", i).into();
+                    v["output_index"] = i.into();
+                    v
+                };
+                send(
+                    out,
+                    json!({"type": "response.output_item.added", "output_index": i,
+                    "item": call(i, n, c, "", "in_progress")}),
+                )?;
+                send(
+                    out,
+                    at(json!({"type": "response.function_call_arguments.delta", "delta": args})),
+                )?;
+                send(
+                    out,
+                    at(json!({"type": "response.function_call_arguments.done", "arguments": args})),
+                )?;
+                let item = call(i, n, c, &args, "completed");
+                send(
+                    out,
+                    json!({"type": "response.output_item.done", "output_index": i, "item": item}),
+                )?;
+                output.push(item);
+            }
+            let done = response("completed", &output, Some(&a));
+            let kind = match done["status"] == "incomplete" {
+                true => "response.incomplete",
+                false => "response.completed",
+            };
+            send(out, json!({"type": kind, "response": done}))?;
+        }
+        Err(Cut::Engine(e)) => {
+            let (_, message) = engine_status(e);
+            let mut failed = response("failed", &output, None);
+            failed["error"] = json!({"code": "server_error", "message": message});
+            send(out, json!({"type": "response.failed", "response": failed}))?;
+        }
+        Err(Cut::Client(e)) => return Err(e.into()),
+    }
+    Ok(())
+}
+
+/// The Responses API's usage: cached tokens are part of `input_tokens`, as in chat's usage.
+fn responses_usage(u: Usage) -> Value {
+    json!({
+        "input_tokens": u.prompt_tokens,
+        "input_tokens_details": {"cached_tokens": u.cached_tokens},
+        "output_tokens": u.completion_tokens,
+        "total_tokens": u.prompt_tokens + u.completion_tokens,
+    })
+}
+
 /// A finished answer: its text up to its calls, the calls the parser read, and the engine's finish
 /// and counts.
 struct Answer {
@@ -1964,6 +2582,21 @@ fn answer(
                     );
                 }
                 let (end, mut calls) = family.map_or((text.len(), Vec::new()), |f| split(f, &text));
+                // m12 under Codex, after a tool result: it wrote its call inside the think block
+                // and ended there, so the turn went out empty. An answer with neither text nor a
+                // call makes the calls its reasoning ends with; a block that a call sits in and an
+                // answer follows stays as it was written.
+                let mut thinking = thinking;
+                if calls.is_empty()
+                    && text.trim().is_empty()
+                    && let (Some(f), Some(thought)) = (family, &mut thinking)
+                {
+                    let (at, found) = split(f, thought);
+                    if !found.is_empty() {
+                        thought.truncate(at);
+                        calls = found;
+                    }
+                }
                 for c in &mut calls {
                     toolcall::coerce(c, tools);
                 }
@@ -3572,6 +4205,510 @@ mod tests {
         assert_eq!(hold(Family::Llama3, "Let me check.\n\n{", 14), 14);
     }
 
+    /// A 1x1 PNG, as a data URL.
+    const PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+
+    /// The Responses API's function tool: flat, not chat's `{"function": {...}}`.
+    fn flat_weather() -> Value {
+        let w = weather();
+        json!({"type": "function", "name": w["function"]["name"],
+            "description": w["function"]["description"], "parameters": w["function"]["parameters"]})
+    }
+
+    /// Every event's type, in order, after checking each is named on its `event:` line and
+    /// numbered one past the last.
+    fn response_events(body: &str) -> Vec<Value> {
+        let names: Vec<_> = body
+            .lines()
+            .filter_map(|l| l.strip_prefix("event: "))
+            .collect();
+        let events = events(body);
+        assert_eq!(names.len(), events.len(), "{body}");
+        for (i, (name, e)) in names.iter().zip(&events).enumerate() {
+            assert_eq!(e["type"], *name, "{body}");
+            assert_eq!(e["sequence_number"], i, "{body}");
+        }
+        events
+    }
+
+    #[test]
+    fn responses_answer_plain_and_streamed_alike() {
+        let f = Fixture::new(None, Duration::ZERO);
+        f.say("Hello there");
+        let req =
+            json!({"model": "fake", "input": "hi", "instructions": "Be brief.", "store": true});
+        let (status, body) = f.post("/v1/responses", &req);
+        assert_eq!(status, 200, "{body}");
+        let v = json(&body);
+        assert_eq!(
+            (&v["object"], &v["status"]),
+            (&json!("response"), &json!("completed"))
+        );
+        assert_eq!(v["output"][0]["type"], "message");
+        assert_eq!(v["output"][0]["content"][0]["text"], "Hello there");
+        // Nothing is kept, whatever the request asked; the response says so.
+        assert_eq!(v["store"], false);
+        let usage = &v["usage"];
+        assert!(usage["input_tokens"].as_u64() > Some(0), "{v}");
+        assert_eq!(
+            usage["total_tokens"].as_u64(),
+            Some(
+                usage["input_tokens"].as_u64().unwrap() + usage["output_tokens"].as_u64().unwrap()
+            )
+        );
+        assert!(
+            usage["input_tokens_details"]["cached_tokens"].is_u64(),
+            "{v}"
+        );
+
+        f.say("Hello there");
+        let (status, body) = f.post("/v1/responses", &json!({"input": "hi", "stream": true}));
+        assert_eq!(status, 200, "{body}");
+        let events = response_events(&body);
+        let kinds: Vec<_> = events.iter().map(|e| e["type"].as_str().unwrap()).collect();
+        let mut order = kinds.clone();
+        order.dedup();
+        assert_eq!(
+            order,
+            [
+                "response.created",
+                "response.in_progress",
+                "response.output_item.added",
+                "response.content_part.added",
+                "response.output_text.delta",
+                "response.output_text.done",
+                "response.content_part.done",
+                "response.output_item.done",
+                "response.completed",
+            ],
+            "{body}"
+        );
+        let text: String = (events.iter())
+            .filter(|e| e["type"] == "response.output_text.delta")
+            .map(|e| e["delta"].as_str().unwrap())
+            .collect();
+        assert_eq!(text, "Hello there");
+        let done = &events.last().unwrap()["response"];
+        assert_eq!(done["output"][0]["content"][0]["text"], "Hello there");
+        assert_eq!(done["output"][0]["id"], events[2]["item"]["id"]);
+
+        // A cap that ends the answer leaves it incomplete, and says why.
+        f.say("one two three four five six");
+        let (_, body) = f.post(
+            "/v1/responses",
+            &json!({"input": "hi", "max_output_tokens": 2}),
+        );
+        let v = json(&body);
+        assert_eq!(v["status"], "incomplete", "{v}");
+        assert_eq!(v["incomplete_details"]["reason"], "max_output_tokens");
+        f.said.lock().unwrap().clear();
+    }
+
+    #[test]
+    fn responses_carry_reasoning_as_its_own_item() {
+        let f = Fixture::with_tokens(None, Duration::ZERO, &["<think>", "</think>"], |s| {
+            s.thinks = true;
+        });
+        let g = Gguf::parse(&std::fs::read(tiny::TOKENIZER_GGUF).unwrap()).unwrap();
+        let base = g
+            .get("tokenizer.ggml.tokens")
+            .unwrap()
+            .as_arr()
+            .unwrap()
+            .len() as u32;
+        let say = || {
+            f.said.lock().unwrap().push_back(base);
+            f.say("pondering");
+            f.said.lock().unwrap().push_back(base + 1);
+            f.say("Hello");
+        };
+        say();
+        let (_, body) = f.post("/v1/responses", &json!({"input": "hi"}));
+        let v = json(&body);
+        assert_eq!(v["output"][0]["type"], "reasoning", "{v}");
+        let thought = v["output"][0]["content"][0]["text"].as_str().unwrap();
+        assert!(thought.contains("pondering"), "{v}");
+        assert_eq!(v["output"][1]["content"][0]["text"], "Hello", "{v}");
+
+        say();
+        let (_, body) = f.post("/v1/responses", &json!({"input": "hi", "stream": true}));
+        let events = response_events(&body);
+        let text = |kind: &str| -> String {
+            (events.iter())
+                .filter(|e| e["type"] == kind)
+                .map(|e| e["delta"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        assert!(
+            text("response.reasoning_text.delta").contains("pondering"),
+            "{body}"
+        );
+        assert_eq!(text("response.output_text.delta"), "Hello", "{body}");
+        let output = &events.last().unwrap()["response"]["output"];
+        assert_eq!(
+            (&output[0]["type"], &output[1]["type"]),
+            (&json!("reasoning"), &json!("message"))
+        );
+        // Each item's events name it, and reasoning ends before the answer starts.
+        let at = |kind: &str| events.iter().position(|e| e["type"] == kind).unwrap();
+        assert!(
+            at("response.reasoning_text.done") < at("response.output_text.delta"),
+            "{body}"
+        );
+        assert_eq!(
+            events[at("response.output_text.delta")]["item_id"],
+            output[1]["id"]
+        );
+
+        // Effort none turns thinking off, as reasoning_effort does for chat.
+        say();
+        let off = json!({"input": "hi", "reasoning": {"effort": "none"}});
+        let (_, body) = f.post("/v1/responses", &off);
+        let v = json(&body);
+        assert!(
+            v["output"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|o| o["type"] != "reasoning"),
+            "{v}"
+        );
+        f.said.lock().unwrap().clear();
+    }
+
+    /// Codex sends each turn's reasoning back before its call. A thinking template shows the
+    /// reasoning of the turns since the last user message, so dropping it rendered those turns
+    /// with an empty think block the model never wrote (m12 then stopped closing its own).
+    #[test]
+    fn responses_keep_the_reasoning_of_the_tool_loop() {
+        let input = |reasoning: Value| {
+            json!([
+                {"role": "user", "content": "fix it"},
+                reasoning,
+                {"type": "function_call", "call_id": "c1", "name": "exec", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "c1", "output": "ok"},
+                {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "stale"}]},
+                {"role": "user", "content": "thanks"},
+            ])
+        };
+        let plan = json!({"type": "reasoning", "summary": [],
+            "content": [{"type": "reasoning_text", "text": "read main.py"}]});
+        let contents = |thinks, reasoning| {
+            let Ok(m) = responses_input(input(reasoning), None, thinks, &mut Vec::new()) else {
+                panic!("refused")
+            };
+            m.into_iter().map(|m| m.content).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            contents(true, plan.clone()),
+            [
+                "fix it",
+                "<think>\nread main.py\n</think>\n\n",
+                "ok",
+                "thanks"
+            ]
+        );
+        // From its summary when it has no content; never on a template that does not think.
+        let summary =
+            json!({"type": "reasoning", "summary": [{"type": "summary_text", "text": "s"}]});
+        assert_eq!(contents(true, summary)[1], "<think>\ns\n</think>\n\n");
+        assert_eq!(contents(false, plan)[1], "");
+    }
+
+    /// m12 under Codex wrote its call inside the think block and ended there; the turn went out
+    /// as reasoning alone and Codex stopped.
+    #[test]
+    fn a_call_the_reasoning_ends_with_is_made() {
+        let f = Fixture::with_tokens(None, Duration::ZERO, &["<think>", "</think>"], |s| {
+            s.thinks = true;
+        });
+        let g = Gguf::parse(&std::fs::read(tiny::TOKENIZER_GGUF).unwrap()).unwrap();
+        let think = g
+            .get("tokenizer.ggml.tokens")
+            .unwrap()
+            .as_arr()
+            .unwrap()
+            .len() as u32;
+        let tools = json!([flat_weather()]);
+        f.said.lock().unwrap().push_back(think);
+        f.say(&format!("I'll look it up.\n{CALL}"));
+        let (status, body) = f.post(
+            "/v1/responses",
+            &json!({"input": "weather?", "tools": tools}),
+        );
+        assert_eq!(status, 200, "{body}");
+        let v = json(&body);
+        let kinds: Vec<_> = (v["output"].as_array().unwrap().iter())
+            .map(|o| o["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(kinds, ["reasoning", "function_call"], "{v}");
+        assert_eq!(v["output"][1]["name"], "get_weather");
+        let thought = v["output"][0]["content"][0]["text"].as_str().unwrap();
+        assert!(!thought.contains("tool_call"), "{thought}");
+    }
+
+    #[test]
+    fn responses_call_functions_and_take_their_output_back() {
+        let f = Fixture::new(None, Duration::ZERO);
+        let tools = json!([flat_weather()]);
+        f.say(CALL);
+        let (status, body) = f.post(
+            "/v1/responses",
+            &json!({"input": "weather?", "tools": tools}),
+        );
+        assert_eq!(status, 200, "{body}");
+        let v = json(&body);
+        let calls: Vec<_> = (v["output"].as_array().unwrap().iter())
+            .filter(|o| o["type"] == "function_call")
+            .collect();
+        assert_eq!(calls.len(), 1, "{v}");
+        assert!(
+            v["output"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|o| o["type"] != "message"),
+            "{v}"
+        );
+        let call = calls[0].clone();
+        assert_eq!(call["name"], "get_weather");
+        let args: Value = serde_json::from_str(call["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(args, json!({"city": "Paris"}));
+        assert_eq!(v["status"], "completed");
+
+        // The call and its output go back as input items; the answer after them streams.
+        let input = json!([
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "weather?"}]},
+            {"type": "reasoning", "id": "rs_1", "summary": []},
+            {"type": "function_call", "call_id": call["call_id"], "name": "get_weather",
+                "arguments": call["arguments"]},
+            {"type": "function_call_output", "call_id": call["call_id"], "output": "18 C"},
+        ]);
+        f.say("It is 18 C.");
+        let req = json!({"input": input, "tools": tools, "stream": true, "store": false});
+        let (status, body) = f.post("/v1/responses", &req);
+        assert_eq!(status, 200, "{body}");
+        let text: String = (response_events(&body).iter())
+            .filter(|e| e["type"] == "response.output_text.delta")
+            .map(|e| e["delta"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(text, "It is 18 C.");
+
+        // A streamed call comes as its item, its arguments' events, and the item done.
+        f.say(CALL);
+        let req = json!({"input": "weather?", "tools": tools, "stream": true});
+        let (_, body) = f.post("/v1/responses", &req);
+        let events = response_events(&body);
+        let kinds: Vec<_> = events.iter().map(|e| e["type"].as_str().unwrap()).collect();
+        assert_eq!(
+            kinds[2..],
+            [
+                "response.output_item.added",
+                "response.function_call_arguments.delta",
+                "response.function_call_arguments.done",
+                "response.output_item.done",
+                "response.completed",
+            ],
+            "{body}"
+        );
+        let done = &events[5];
+        assert_eq!(done["item"]["name"], "get_weather");
+        assert_eq!(done["item"]["arguments"], events[4]["arguments"]);
+        assert_eq!(events[6]["response"]["output"][0], done["item"]);
+    }
+
+    #[test]
+    fn responses_leave_out_built_in_tools_and_blank_lines_before_a_call() {
+        let f = Fixture::with(None, Duration::ZERO, |s| s.family = Some(Family::Qwen3));
+        // Codex lists built-in tools beside its functions; the turn still runs on the functions.
+        let tools = json!([{"type": "web_search"}, {"type": "local_shell"}, flat_weather()]);
+        let qwen = "\n\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>";
+        for stream in [false, true] {
+            f.say(qwen);
+            let req = json!({"input": "weather?", "tools": tools, "stream": stream});
+            let (status, body) = f.post("/v1/responses", &req);
+            assert_eq!(status, 200, "{body}");
+            let output = match stream {
+                false => json(&body)["output"].clone(),
+                true => response_events(&body).last().unwrap()["response"]["output"].clone(),
+            };
+            // The blank lines ahead of the call are no answer, streamed or not.
+            let kinds: Vec<_> = output
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|o| o["type"].clone())
+                .collect();
+            assert_eq!(kinds, [json!("function_call")], "stream={stream}: {body}");
+            assert_eq!(output[0]["name"], "get_weather");
+        }
+    }
+
+    #[test]
+    fn responses_refuse_what_larch_cannot_honour() {
+        let f = Fixture::new(None, Duration::ZERO);
+        let refused = |req: Value, says: &str| {
+            let (status, body) = f.post("/v1/responses", &req);
+            assert_eq!(status, 400, "{req}: {body}");
+            let message = json(&body)["error"]["message"].as_str().unwrap().to_owned();
+            assert!(message.contains(says), "{req}: {message}");
+        };
+        refused(
+            json!({"input": "hi", "previous_response_id": "resp_1"}),
+            "previous_response_id",
+        );
+        let missing = json!([{"type": "function_call", "name": "get_weather", "arguments": "{}"}]);
+        refused(
+            json!({"input": missing}),
+            "function_call input items need call_id",
+        );
+        refused(
+            json!({"input": [{"type": "computer_call"}]}),
+            "computer_call input items",
+        );
+        refused(json!({"input": 3}), "input must be");
+        let forced = json!({"type": "function", "name": "get_weather"});
+        let req = json!({"input": "hi", "tools": [flat_weather()], "tool_choice": forced,
+            "ignore_eos": true});
+        refused(req, "ignore_eos");
+        let format = json!({"format": {"type": "json_schema", "name": "x", "schema": {}}});
+        refused(
+            json!({"input": "hi", "text": format, "ignore_eos": true}),
+            "ignore_eos",
+        );
+    }
+
+    #[test]
+    fn images_need_a_projector_and_come_inline() {
+        let f = Fixture::new(None, Duration::ZERO);
+        let chat = |part: Value| {
+            let content = json!([{"type": "text", "text": "What colour?"}, part]);
+            f.post(
+                "/v1/chat/completions",
+                &json!({"messages": [{"role": "user", "content": content}]}),
+            )
+        };
+        let (status, body) = chat(json!({"type": "image_url", "image_url": {"url": PNG}}));
+        assert_eq!(status, 400, "{body}");
+        assert!(body.contains("no vision projector"), "{body}");
+        let remote =
+            json!({"type": "image_url", "image_url": {"url": "https://example.com/a.png"}});
+        let (status, body) = chat(remote);
+        assert_eq!(status, 400, "{body}");
+        assert!(body.contains("fetches no URLs"), "{body}");
+        let (status, body) =
+            chat(json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}));
+        assert_eq!(status, 400, "{body}");
+        assert!(body.contains("image:"), "{body}");
+        // Anthropic's base64 source, and the Responses API's input_image, read the same way.
+        let data = PNG.split_once(',').unwrap().1;
+        let source = json!({"type": "base64", "media_type": "image/png", "data": data});
+        let content = json!([{"type": "image", "source": source}]);
+        let req = json!({"max_tokens": 4, "messages": [{"role": "user", "content": content}]});
+        let (status, body) = f.post("/v1/messages", &req);
+        assert_eq!(status, 400, "{body}");
+        assert!(body.contains("no vision projector"), "{body}");
+        let content = json!([{"type": "input_image", "image_url": PNG}]);
+        let req = json!({"input": [{"role": "user", "content": content}]});
+        let (status, body) = f.post("/v1/responses", &req);
+        assert_eq!(status, 400, "{body}");
+        assert!(body.contains("no vision projector"), "{body}");
+        // A function's image comes back in its output, as Responses allows.
+        let output = json!([{"type": "input_text", "text": "the page"},
+            {"type": "input_image", "image_url": PNG}]);
+        let input = json!([
+            {"role": "user", "content": "look"},
+            {"type": "function_call", "call_id": "c1", "name": "screenshot", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c1", "output": output},
+        ]);
+        let mut images = Vec::new();
+        let Ok(m) = responses_input(input.clone(), None, false, &mut images) else {
+            panic!("refused")
+        };
+        assert_eq!(
+            (m[2].content.as_str(), images.len()),
+            (&*format!("the page\n{IMAGE_MARK}"), 1)
+        );
+        let (status, body) = f.post("/v1/responses", &json!({"input": input}));
+        assert_eq!(status, 400, "{body}");
+        assert!(body.contains("no vision projector"), "{body}");
+        // An image where only text goes is refused, not dropped.
+        let content = json!([{"type": "image_url", "image_url": {"url": PNG}}]);
+        let req = json!({"messages": [{"role": "system", "content": content}]});
+        let (status, body) = f.post("/v1/chat/completions", &req);
+        assert_eq!(status, 400, "{body}");
+        assert!(body.contains("user messages only"), "{body}");
+    }
+
+    #[test]
+    fn ignore_eos_runs_to_the_cap() {
+        let f = Fixture::new(None, Duration::ZERO);
+        let usage = |path: &str, mut req: Value, ignore: bool| {
+            req["ignore_eos"] = ignore.into();
+            f.say("Hi");
+            let (status, body) = f.post(path, &req);
+            assert_eq!(status, 200, "{path} {body}");
+            f.said.lock().unwrap().clear();
+            json(&body)
+        };
+        let user = json!([{"role": "user", "content": "hi"}]);
+        let chat = json!({"messages": user, "max_tokens": 6});
+        let v = usage("/v1/chat/completions", chat.clone(), true);
+        assert_eq!(v["usage"]["completion_tokens"], 6, "{v}");
+        assert_eq!(v["choices"][0]["finish_reason"], "length");
+        let v = usage("/v1/chat/completions", chat, false);
+        assert!(v["usage"]["completion_tokens"].as_u64() < Some(6), "{v}");
+        let v = usage(
+            "/v1/completions",
+            json!({"prompt": "x", "max_tokens": 6}),
+            true,
+        );
+        assert_eq!(v["usage"]["completion_tokens"], 6, "{v}");
+        let v = usage(
+            "/v1/messages",
+            json!({"messages": user, "max_tokens": 6}),
+            true,
+        );
+        assert_eq!(v["usage"]["output_tokens"], 6, "{v}");
+        let v = usage(
+            "/v1/responses",
+            json!({"input": "hi", "max_output_tokens": 6}),
+            true,
+        );
+        assert_eq!(v["usage"]["output_tokens"], 6, "{v}");
+        // Tool calls under auto run free of the grammar the engine would refuse beside it.
+        let auto = json!({"messages": user, "max_tokens": 6, "tools": [weather()]});
+        let v = usage("/v1/chat/completions", auto, true);
+        assert_eq!(v["usage"]["completion_tokens"], 6, "{v}");
+    }
+
+    #[test]
+    fn models_and_status_report_context_and_reuse() {
+        let f = Fixture::new(None, Duration::ZERO);
+        let (_, body) = f.call("GET", "/v1/models", "", "");
+        let model = &json(&body)["data"][0];
+        assert_eq!(model["context_length"], f.server.larch.deployment().ctx_max);
+        assert_eq!(model["context_length"], model["max_model_len"]);
+        f.say("Hello");
+        let req = json!({"messages": [{"role": "user", "content": "hi"}]});
+        f.post("/v1/chat/completions", &req);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let load = loop {
+            let (_, body) = f.call("GET", "/api/status", "", "");
+            let load = json(&body)["load"].clone();
+            if !load.is_null() || Instant::now() > deadline {
+                break load;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert!(load["parked_reclaimed"].is_u64(), "{load}");
+        assert!(load["new_conversations"].is_u64(), "{load}");
+        assert!(
+            load["prefix_cache_hits"].is_u64() || load["prefix_cache_hits"].is_null(),
+            "{load}"
+        );
+    }
+
     #[derive(Parser)]
     struct Cli {
         #[command(flatten)]
@@ -3592,6 +4729,17 @@ mod tests {
         assert!(!start("localhost").contains("LARCH_API_KEY"));
         let format = |name: &str| Cli::try_parse_from(["serve", "-m", "x", "--tool-format", name]);
         assert!(format("mistral").is_ok() && format("gpt").is_err());
+    }
+
+    #[test]
+    fn a_mac_refuses_a_projector_for_now() {
+        let cli = Cli::parse_from(["serve", "-m", "missing.gguf", "--mmproj", "p.gguf", "--cpu"]);
+        let e = format!("{:#}", run(cli.serve, &mut Vec::new()).unwrap_err());
+        assert_eq!(
+            e.contains("not supported on Mac"),
+            cfg!(target_os = "macos"),
+            "{e}"
+        );
     }
 
     #[test]
@@ -3754,20 +4902,24 @@ mod tests {
     fn rendered(server: &Server, body: &Value) -> (Vec<u32>, usize) {
         if body.get("system").is_some() {
             let req: PromptIn = serde_json::from_value(body.clone()).unwrap();
-            let Ok((tokens, end, ..)) = anthropic_prompt(server, req, None, true) else {
+            let Ok((prompt, ..)) = anthropic_prompt(server, req, None, true) else {
                 panic!("{body} renders")
             };
-            return (tokens, end as usize);
+            return (prompt.tokens, prompt.history as usize);
         }
         let messages: Vec<MessageIn> = serde_json::from_value(body["messages"].clone()).unwrap();
-        let Ok(messages) = messages.into_iter().map(openai_message).collect() else {
+        let mut images = Vec::new();
+        let Ok(messages) = (messages.into_iter())
+            .map(|m| openai_message(m, &mut images))
+            .collect()
+        else {
             panic!("{body} reads")
         };
         let tools = body["tools"].as_array().cloned().unwrap_or_default();
-        let Ok((tokens, end)) = render(server, messages, &tools, None, true) else {
+        let Ok(prompt) = render(server, messages, &tools, None, true, &images) else {
             panic!("{body} renders")
         };
-        (tokens, end as usize)
+        (prompt.tokens, prompt.history as usize)
     }
 
     /// Each step of an agent's conversation prefills the last step's history again, token for
