@@ -345,6 +345,11 @@ impl PrefixCache {
     /// Keeps `state` as `block`'s checkpoint if the block is still an entry without one and the
     /// budget still has room; else drops it.
     pub(crate) fn keep(&mut self, block: u32, state: Vec<u8>) {
+        self.keep_shared(block, Arc::new(state));
+    }
+
+    /// [`Self::keep`] of a state another holder shares (a parked sequence's own checkpoint).
+    pub(crate) fn keep_shared(&mut self, block: u32, state: Arc<Vec<u8>>) {
         self.clock += 1;
         let room = self.state_bytes.saturating_add(state.len()) <= self.state_budget;
         if let Some(e) = self.entries.get_mut(&block)
@@ -352,7 +357,7 @@ impl PrefixCache {
             && room
         {
             self.state_bytes += state.len();
-            e.state = Some((Arc::new(state), self.clock));
+            e.state = Some((state, self.clock));
         }
     }
 

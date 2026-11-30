@@ -33,8 +33,7 @@ const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 /// `larch launch` options.
 #[derive(Args)]
 pub struct Options {
-    /// The agent: `claude` (Claude Code), `codex` (Codex CLI, once serve has the Responses API)
-    /// or `opencode`.
+    /// The agent: `claude` (Claude Code), `codex` (Codex CLI) or `opencode`.
     #[arg(value_parser = ["claude", "codex", "opencode"])]
     pub agent: String,
     /// The model to serve when no `larch serve` runs on the port, as `larch serve -m` takes it (a
@@ -53,13 +52,6 @@ pub struct Options {
 /// Runs the agent to its end and returns its exit code. A server this command started stops with
 /// it, however this process ends: the server is tied to it as `larch supervise` ties its child.
 pub fn run(opts: Options, err: &mut impl Write) -> Result<i32> {
-    // ponytail: refused until serve answers /v1/responses, the only API Codex speaks; drop with it.
-    if opts.agent == "codex" {
-        bail!(
-            "codex speaks only OpenAI's Responses API (/v1/responses), which larch serve does not \
-             serve yet: use claude or opencode"
-        );
-    }
     let key = env::var("LARCH_API_KEY").ok().filter(|k| !k.is_empty());
     let mut started = None;
     let name = match (served(opts.port, key.as_deref())?, &opts.model) {
@@ -246,6 +238,7 @@ fn agent_command(agent: &str, base: &str, name: &str, key: Option<&str>) -> Comm
             cmd.args(set("model_provider", "larch"))
                 .args(set("model_providers.larch.name", "Larch"))
                 .args(set("model_providers.larch.base_url", &format!("{base}/v1")))
+                .args(set("model_providers.larch.wire_api", "responses"))
                 .args(set("model", name));
             if key.is_some() {
                 cmd.args(set("model_providers.larch.env_key", "LARCH_API_KEY"));
@@ -325,6 +318,8 @@ mod tests {
                 r#"model_providers.larch.name="Larch""#,
                 "-c",
                 r#"model_providers.larch.base_url="http://127.0.0.1:9/v1""#,
+                "-c",
+                r#"model_providers.larch.wire_api="responses""#,
                 "-c",
                 r#"model="m""#,
             ]

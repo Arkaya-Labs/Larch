@@ -112,6 +112,9 @@ pub struct GenParams {
     /// `score_ids`; a bad or empty pattern is `InvalidRequest(GRAMMAR_PATTERN)`, one past the
     /// DFA size limit `InvalidRequest(GRAMMAR_SIZE)`.
     pub grammar: Option<Grammar>,
+    /// Never stop at the model's end of turn, so the answer runs to `max_tokens` (llama-server's
+    /// `ignore_eos`, for load tests). The engine refuses it with a `grammar` or `score_ids`.
+    pub ignore_eos: bool,
 }
 
 impl Default for GenParams {
@@ -136,6 +139,7 @@ impl Default for GenParams {
             score_ids: Vec::new(),
             class: Class::Foreground,
             grammar: None,
+            ignore_eos: false,
         }
     }
 }
@@ -482,7 +486,7 @@ impl Runtime {
             max_tokens,
             stop_tokens: self.tokenizer.eog().to_vec(),
             logprobs: p.logprobs,
-            ignore_eos: false,
+            ignore_eos: p.ignore_eos,
             session: 0,
             keep_kv: false,
             prefix_cache: p.prefix_cache,
@@ -592,7 +596,19 @@ impl Larch {
     /// Generates without a session; the engine never parks this request's KV.
     pub fn generate(&self, prompt: Prompt, p: GenParams) -> Result<TextStream, EngineError> {
         let tokens = self.runtime.encode_prompt(prompt, &p.tools, p.thinking)?;
-        let request = self.runtime.request(tokens, &p);
+        self.generate_images(tokens, Vec::new(), p)
+    }
+
+    /// [`Larch::generate`] on tokens the caller rendered, with the `images` their prompt places
+    /// ([`Runtime::encode_images`]); none is a plain token prompt.
+    pub(crate) fn generate_images(
+        &self,
+        tokens: Vec<u32>,
+        images: Vec<ImageSpan>,
+        p: GenParams,
+    ) -> Result<TextStream, EngineError> {
+        let mut request = self.runtime.request(tokens, &p);
+        request.images = images;
         let opens = self.runtime.opens_thinking(&request.prompt);
         let (handle, next) = self.runtime.submit(request, &p)?;
         Ok(TextStream::new(

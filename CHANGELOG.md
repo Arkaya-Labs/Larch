@@ -23,6 +23,20 @@ Fixes for the Mac install.
   `chat_template_kwargs.enable_thinking` or Ollama's `think`, and Anthropic's `thinking`. An
   Anthropic request without `thinking` no longer thinks, as in Anthropic's API. `--thinking on|off`
   sets the default.
+- `POST /v1/responses`: OpenAI's Responses API, so Codex CLI runs against `larch serve`
+  (`wire_api = "responses"`). Text, function calls, JSON output, reasoning and streaming;
+  `previous_response_id` is refused, since nothing is stored.
+- Images: with `--mmproj` (not on Mac yet), user messages may carry base64 images (OpenAI
+  `image_url`, Responses `input_image`, Anthropic `image`); without a projector they are refused
+  with a `400`.
+- An answer that ends inside its think block with a tool call there (Qwen 3.5 after a tool result)
+  makes that call instead of coming back empty, and EOS no longer shows in reasoning text.
+- `/v1/responses` sends `reasoning` input items back to a thinking model as its earlier turns'
+  reasoning, as its chat template renders an agent's tool loop.
+- `larch launch codex` runs Codex CLI against `larch serve` through `/v1/responses`.
+- `ignore_eos` on every generating endpoint, as in llama-server, for load tests.
+- `/v1/models` lists `context_length`; `/api/status` counts reclaimed parked blocks, new
+  conversations and prefix-cache hits.
 - A thinking model's reasoning streams as it is written: OpenAI `reasoning_content` deltas and
   Anthropic `thinking` blocks, so clients no longer wait in silence through a long think.
 - Agents keep their history between turns. Every conversation parks in its own session, a dense
@@ -32,14 +46,14 @@ Fixes for the Mac install.
   ends.
 - A waiting agent's KV moves to disk (unnamed temporary files, at most 8 GiB) when the pool needs
   its blocks, and comes back for its next turn instead of the whole history being computed again.
-- `larch serve` holds more conversation on a small Mac: where the KV pool in f16 would hold fewer
-  than four whole contexts, it uses 8-bit (q8_0) KV pages, about 1.9x the tokens in the same
-  memory (`LARCH_KV_DTYPE=f16` keeps f16). Its pool also takes 95 % of the room after the headroom,
-  and a MoE whose weights map the file on Metal keeps 4 % of the GPU memory as headroom, not 5 %.
-  The 35B MoE on a 24 GB Mac holds 75,920 tokens at its 32k context, not 33,520.
+- `larch serve`'s KV pool takes 95 % of the room after the headroom, and a MoE whose weights map the
+  file on Metal keeps 4 % of the GPU memory as headroom, not 5 %. `LARCH_KV_DTYPE=q8_0` stores KV in
+  8-bit pages, about 1.9x the tokens in the same memory, but reads prompts more slowly on a Mac.
 - `larch serve` runs a new prompt at once beside other conversations' replies on a Mac, rather than
   in 512-token pieces paced around them: an agent's next turn waits on its first token
   (`LARCH_DECODE_SHARE` still sets the pacing).
+- `/v1/completions` returns the think block its prompt opens as text, as llama-server and vLLM do,
+  so a thinking model's stream starts at its first token rather than after the whole block.
 
 ### Engine
 - Mixture-of-experts models that keep some expert layers in system RAM beside an NVIDIA GPU run

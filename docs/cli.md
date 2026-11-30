@@ -38,7 +38,7 @@ again. The conversation kept their attention state (the KV cache) from the previ
 | `--device <n>` | GPU ordinal. The default is 0 |
 | `--no-keep-kv` | Don't keep the conversation's state between turns. Each turn computes the whole prompt again |
 | `--mmproj <file>` | Vision projector GGUF for the model, so images in a resumed chat are seen again |
-| `--drafter <file>` | Draft model GGUF for speculative decoding, or `mtp` to use the model's own MTP block |
+| `--drafter <file>` | Draft model GGUF for speculative decoding, or `mtp` to use the model's own MTP block. The load keeps it at the most guessing chats (up to four) whose memory costs no chat, else at one, and loads without it where one would not fit on the GPU; `LARCH_GUESS_CHATS` sets the count by hand |
 | `--cpu` | Run on the CPU reference |
 | `--resume <id>` | Continue the transcript with this ID |
 | `--data-dir <dir>` | Base directory for transcripts |
@@ -106,7 +106,7 @@ agents without `-m`.
 | Agent | What it gets |
 |---|---|
 | `claude` (Claude Code) | `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN` and the three `ANTHROPIC_DEFAULT_*_MODEL` variables, set to the served model |
-| `codex` (Codex CLI) | Refused for now. Codex speaks only OpenAI's Responses API, which `larch serve` doesn't serve yet |
+| `codex` (Codex CLI) | A `larch` model provider through `-c` overrides, on `/v1/responses` (`wire_api = "responses"`) |
 | `opencode` | A `larch` provider through `OPENCODE_CONFIG_CONTENT` |
 
 | Option | Effect |
