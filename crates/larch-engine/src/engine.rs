@@ -1022,6 +1022,14 @@ fn carry_budget(available: Option<u64>) -> usize {
     half.max(CARRY_BYTES)
 }
 
+/// Host memory parked hybrid states may spill to: a quarter of what is free once the model and its
+/// KV pool are loaded, at most [`crate::sched::SPILL_BYTES`]. On a unified device (Apple) that is
+/// the memory the pool came from, so spills cannot push it into swap.
+fn spill_budget(available: Option<u64>) -> usize {
+    let quarter = available.map_or(usize::MAX, |a| usize::try_from(a / 4).unwrap_or(usize::MAX));
+    quarter.min(crate::sched::SPILL_BYTES)
+}
+
 /// Whether host memory is the device's own (the CPU reference, Apple): a carry copy in RAM would
 /// stack on the pool it copies from.
 fn host_available_is_device(p: &larch_kernels::DeviceProps) -> bool {
@@ -2207,6 +2215,9 @@ impl Engine {
         };
         e.warm_up();
         e.sched.set_state_slots(state_slots);
+        e.sched.state_size = (e.loaded.as_ref()).map_or(0, |l| l.model.state_size());
+        e.sched.spill_bytes =
+            spill_budget(e.s.device().props().ok().and_then(|p| host_available(&p)));
         e.sched.pace_decode(backend == Backend::Metal);
         e.sched.pin_mark = e.opts.pin_mark.unwrap_or(crate::sched::PIN_MARK);
         e.sched.guess_max = guess_max(&e.opts, e.loaded.as_ref().expect("loaded engine"));
@@ -2850,6 +2861,7 @@ impl Engine {
                 self.push(Tier::T0, &span);
             }
             Msg::Release(session) => self.sched.release_session(session),
+            Msg::AwaitsTools(session) => self.sched.awaits_tools(session),
             Msg::Pin(id, namespace, tokens, reply) => {
                 let _ = reply.send(self.pin_chain_of(id, namespace, tokens));
             }
@@ -3063,7 +3075,7 @@ impl Engine {
                 Msg::Reload(_, _, reply) => {
                     let _ = reply.send(Err(EngineError::NotReady(to)));
                 }
-                Msg::Release(_) | Msg::Shutdown => {}
+                Msg::Release(_) | Msg::AwaitsTools(_) | Msg::Shutdown => {}
             }
         }
         if std::env::var("LARCH_PREFIX_DIAGNOSTICS").is_ok_and(|v| v == "1") {
@@ -3595,6 +3607,14 @@ impl Engine {
             loaded.info.caps.device_sample = old_caps.device_sample;
             self.sched.reset_pool(loaded.info.deployment.kv_pool_blocks);
             self.sched.set_state_slots(loaded.model.state_slots());
+            self.sched.state_size = loaded.model.state_size();
+            self.sched.spill_bytes = spill_budget(
+                self.s
+                    .device()
+                    .props()
+                    .ok()
+                    .and_then(|p| host_available(&p)),
+            );
             self.sched.guess_max = guess_max(&opts, &loaded);
             self.sched.configure_prefix_cache(if cache_compatible {
                 opts.prefix_cache_blocks
@@ -4194,6 +4214,28 @@ impl Engine {
             plan.cap_blocked = self.sched.cap_blocked(&lim);
         }
         let loaded = self.loaded.as_mut().expect("loaded engine");
+        // Before anything in the step writes a slot: the parked states whose slots it took go to
+        // host memory. One the host has no room for, or the model cannot copy, goes whole.
+        for (slot, session) in std::mem::take(&mut plan.spills) {
+            let copy = host_bytes(loaded.model.state_size()).map(|mut state| {
+                (loaded.model.save_state(&self.s, slot, &mut state)).map(|()| state)
+            });
+            match copy {
+                Some(Ok(state)) => self.sched.spilled(session, Some(state)),
+                None => self.sched.spilled(session, None),
+                Some(Err(e @ (KError::Unsupported | KError::InvalidArg))) => {
+                    // Every model with state slots should save them: a missing save is a gap.
+                    static SAID: AtomicBool = AtomicBool::new(false);
+                    if !SAID.swap(true, Ordering::Relaxed) {
+                        eprintln!(
+                            "larch: a parked state could not move to host memory ({e:?}); its conversation goes whole"
+                        );
+                    }
+                    self.sched.spilled(session, None)
+                }
+                Some(Err(e)) => return Err(e),
+            }
+        }
         // A rewound slot that sits this step out (parked, freed or waiting) goes home, so only the
         // last checker can still hold a spare and guesses + 1 of them always suffice.
         if loaded.model.state_slots() > 0 && self.opts.guessing() {
@@ -5976,6 +6018,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
 
+    use super::spill_budget;
     use crate::fit::fit;
     use larch_kernels::{CPU, KError, KvPool, Stream, Tensor};
     use larch_model::{Arch, FakeModel, Model, ModelConfig, StepBatch, Transformer, tiny};
@@ -5994,6 +6037,15 @@ mod tests {
     /// A layer's bytes (each block's K then V) land at each named block's place in the K and V
     /// pools, over runs and lone blocks alike, and come back in the same order; real blocks with no
     /// bytes are refused, nothing with nothing is a no-op.
+    /// A spill takes a quarter of the free memory, never past the 2 GiB ceiling, which also holds
+    /// where free memory is not read: a 24 GB Mac with 4 GB left spills 1 GB, not 2.
+    #[test]
+    fn spills_fit_the_free_memory() {
+        assert_eq!(spill_budget(Some(4 << 30)), 1 << 30);
+        assert_eq!(spill_budget(Some(64 << 30)), crate::sched::SPILL_BYTES);
+        assert_eq!(spill_budget(None), crate::sched::SPILL_BYTES);
+    }
+
     #[test]
     fn a_layer_copies_through_runs_to_the_blocks_it_names() {
         let dev = larch_kernels::Device::open(CPU).unwrap();

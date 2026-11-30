@@ -508,7 +508,7 @@ pub(crate) fn fault(sh: &Shared, (code, error): (FaultCode, EngineError), on_fau
                 Msg::Prepare(..) => {}
                 Msg::Rejected(span) => host.write(header, &span),
                 Msg::FinishStop(_, reply) => acknowledgements.push(reply),
-                Msg::Submit(_) | Msg::Release(_) | Msg::Shutdown => {}
+                Msg::Submit(_) | Msg::Release(_) | Msg::AwaitsTools(_) | Msg::Shutdown => {}
             }
         }
         sh.pending_knobs.store(0, Ordering::Release);

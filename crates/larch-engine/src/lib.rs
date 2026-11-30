@@ -309,6 +309,11 @@ pub struct Request {
     /// Eligible for automatic prefix reuse/retention when the engine explicitly enables it.
     /// Session keep_kv=false still forbids global retention. False opts this request out.
     pub prefix_cache: bool,
+    /// In a session: a successful turn's prompt chain becomes shared as a stateless request's
+    /// does, so the session's release withdraws only what its failed or cancelled turns
+    /// published. For a client that resends the whole conversation each turn (larch serve), whose
+    /// KV is no more one session's than a stateless request's is.
+    pub shares_prefix: bool,
     /// Trust boundary for automatic sharing. Distinct values never share KV.
     pub cache_namespace: u64,
     /// With `keep_kv` on a model with recurrent layers (Qwen 3.5): the prompt's chat history, which
@@ -356,6 +361,7 @@ impl Request {
             session: 0,
             keep_kv: false,
             prefix_cache: true,
+            shares_prefix: false,
             cache_namespace: 0,
             history_end: 0,
             score_ids: Vec::new(),
@@ -1126,6 +1132,8 @@ enum Msg {
     /// A request refused at admission, for the ring (9.2).
     Rejected(RequestSpan),
     Release(u64),
+    /// The session's last turn ended in tool calls ([`EngineHandle::awaits_tools`]).
+    AwaitsTools(u64),
     /// Pins (pin id, cache namespace, prompt tokens) a chain in the prefix cache, until `Unpin`.
     Pin(u64, u64, Vec<u32>, SyncSender<Result<(), EngineError>>),
     Unpin(u64),
@@ -3119,6 +3127,12 @@ impl EngineHandle {
     /// Frees the session's parked sequence; later parks under the id free instead (D14, 10.1.1).
     pub fn release_session(&self, session: u64) {
         let _ = self.tx.send(Msg::Release(session));
+    }
+
+    /// The session's last turn ended in tool calls, so its next comes in seconds: its parked KV
+    /// and state go after every other parked conversation's, until it parks again.
+    pub fn awaits_tools(&self, session: u64) {
+        let _ = self.tx.send(Msg::AwaitsTools(session));
     }
 
     /// Speculative decoding's counters, as of the last step that checked guesses.

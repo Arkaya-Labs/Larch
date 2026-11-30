@@ -179,8 +179,8 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
         .iter()
         .map(|s| crate::knob::assignment(s))
         .collect::<Result<_>>()?;
-    // Stateless requests reuse a conversation's KV only through the prefix cache, so serve turns it
-    // on at the engine's cap (a quarter of the pool); LARCH_PREFIX_CACHE_BLOCKS still sets it.
+    // Conversations share their system prompt and tools through the prefix cache, so serve turns
+    // it on at the engine's cap (half the pool); LARCH_PREFIX_CACHE_BLOCKS still sets it.
     if !env::var("LARCH_PREFIX_CACHE_BLOCKS").is_ok_and(|v| v.parse::<usize>().is_ok()) {
         load.prefix_cache_blocks = usize::MAX;
     }
@@ -388,12 +388,12 @@ impl Server {
         Ok((tools, family.filter(|_| schema.is_none()), grammar, auto))
     }
 
-    /// Starts `p` on the prompt; on a model with recurrent state, in the session of the
-    /// conversation it continues, so the engine resumes its kept state (see [`Convs`]). Its
-    /// `history` is the length of the chat history the conversation's next request repeats
-    /// (`Request::history_end`), 0 when that is not known. An Auto grammar (`auto`) past the DFA
-    /// limit drops, as a schema without a regex does, so a client with a long tool list still gets
-    /// answers.
+    /// Starts `p` on `tokens` in the session of the conversation they continue, so the engine
+    /// resumes its kept KV and a hybrid model's state (see [`Convs`]). `history` is the length of
+    /// the chat history the conversation's next request repeats (`Request::history_end`), 0 when
+    /// that is not known. A prompt with images runs statelessly. An Auto grammar (`auto`) past the
+    /// DFA limit drops, as a schema without a regex does, so a client with a long tool list still
+    /// gets answers.
     fn generate(
         &self,
         prompt: Rendered,
@@ -405,50 +405,39 @@ impl Server {
             history,
             images,
         } = prompt;
-        // ponytail: a pattern past the limit compiles up to it again on every request; remember
-        // refused patterns when a long tool list shows in request times.
-        let retry = |submit: &dyn Fn(Vec<u32>, GenParams) -> Result<TextStream, EngineError>,
-                     tokens: Vec<u32>,
-                     p: GenParams| {
-            let again = auto.then(|| (tokens.clone(), p.clone()));
-            match (submit(tokens, p), again) {
-                (Err(EngineError::InvalidRequest(invalid::GRAMMAR_SIZE)), Some((tokens, p))) => {
-                    eprintln!(
-                        "serve: tool calls run without the grammar: {}",
-                        GrammarError::TooLarge
-                    );
-                    submit(tokens, GenParams { grammar: None, ..p })
-                }
-                (r, _) => r,
-            }
-        };
-        // A model without recurrent state shares KV across requests through the prefix cache,
-        // which stateless requests feed and a kept session's release would withdraw.
         // ponytail: a prompt with images runs outside any kept conversation, so on a hybrid model
         // each such turn prefills whole; give it a session when image-heavy agents show that.
-        if !self.keeps() || !images.is_empty() {
-            return retry(
-                &|tokens, p| self.larch.generate_images(tokens, images.clone(), p),
-                tokens,
-                p,
-            );
-        }
         // Reserved under the lock, submitted outside it: a grammar compile must not hold up
         // every other request's start.
-        let session =
-            (self.convs.lock().unwrap_or_else(PoisonError::into_inner)).pick(&self.larch, &tokens);
+        let session = images.is_empty().then(|| {
+            (self.convs.lock().unwrap_or_else(PoisonError::into_inner)).pick(&self.larch, &tokens)
+        });
         let end = match history as usize {
             0 => tokens.len(),
             n => n.min(tokens.len()),
         };
-        let kept = (session.id(), tokens[..end].to_vec());
-        let r = retry(
-            &|tokens, p| session.generate_tokens(tokens, history, p),
-            tokens,
-            p,
-        );
-        (self.convs.lock().unwrap_or_else(PoisonError::into_inner))
-            .done(&session, r.is_ok().then_some(kept));
+        let kept = (session.as_ref()).map(|s| (s.id(), tokens[..end].to_vec()));
+        let submit = |tokens, p| match &session {
+            Some(s) => s.generate_tokens(tokens, history, p),
+            None => self.larch.generate_images(tokens, images.clone(), p),
+        };
+        // ponytail: a pattern past the limit compiles up to it again on every request; remember
+        // refused patterns when a long tool list shows in request times.
+        let again = auto.then(|| (tokens.clone(), p.clone()));
+        let r = match (submit(tokens, p), again) {
+            (Err(EngineError::InvalidRequest(invalid::GRAMMAR_SIZE)), Some((tokens, p))) => {
+                eprintln!(
+                    "serve: tool calls run without the grammar: {}",
+                    GrammarError::TooLarge
+                );
+                submit(tokens, GenParams { grammar: None, ..p })
+            }
+            (r, _) => r,
+        };
+        if let Some(session) = &session {
+            (self.convs.lock().unwrap_or_else(PoisonError::into_inner))
+                .done(session, kept.filter(|_| r.is_ok()));
+        }
         r
     }
 
@@ -467,16 +456,13 @@ impl Server {
     fn shows(&self, thinking: Option<bool>) -> bool {
         self.thinks && thinking != Some(false)
     }
-
-    /// Whether the model has recurrent state, which only a kept conversation session resumes.
-    fn keeps(&self) -> bool {
-        self.larch.runtime.engine.state_slots() > 0
-    }
 }
 
 /// The conversations [`Convs`] keeps an engine session for, least recently used first out. Each
 /// keeps its host-side history; its KV and a hybrid model's state stay in the engine's pool and
-/// state slots, which the engine reclaims least recently parked first when it needs the room.
+/// state slots (a state whose slot another needs moves to host memory), which the engine reclaims
+/// least recently parked first, a conversation awaiting its tool results last, when it needs the
+/// room.
 const CONVERSATIONS: usize = 16;
 
 /// A conversation's engine session and the prompt history its kept KV holds.
@@ -493,11 +479,14 @@ struct Conv {
 }
 
 /// Agent clients are stateless: each request resends the whole conversation. The engine shares
-/// KV across requests through its prefix cache, but a hybrid model's recurrent state cannot be cut
-/// back to a shared prefix, so on such a model it resumes only from a kept session parked where
-/// the next prompt goes on (`Request::history_end`). Each request there runs in the session of
-/// the conversation whose history its prompt repeats, token for token, and a prompt that repeats
-/// none starts a new one. A busy conversation is never picked, so parallel agents keep their own.
+/// KV across requests through its prefix cache, but that keeps whole blocks in at most half the
+/// pool, and a hybrid model's recurrent state cannot be cut back to a shared prefix, so a
+/// conversation resumes from a kept session parked where the next prompt goes on
+/// (`Request::history_end`), which keeps its whole history until the pool needs the room. Each
+/// request runs in the session of the conversation whose history its prompt repeats, token for
+/// token, and a prompt that repeats none starts a new one. A busy conversation is never picked, so
+/// parallel agents keep their own. A conversation that goes past [`CONVERSATIONS`] releases its
+/// session, which withdraws the prefix entries it published; the others keep their parked KV.
 #[derive(Default)]
 struct Convs {
     list: Vec<Conv>,
@@ -542,8 +531,12 @@ impl Convs {
                 prompt.len()
             );
             self.started += 1;
+            // Its client resends the whole conversation: a cancelled or past-the-cap
+            // conversation's release leaves the chains its answered turns share.
+            let mut session = larch.session(SessionOptions::default());
+            session.shares_prefix = true;
             self.list.push(Conv {
-                session: Arc::new(larch.session(SessionOptions::default())),
+                session: Arc::new(session),
                 id: 0,
                 history: Vec::new(),
                 used: 0,
@@ -571,7 +564,13 @@ impl Convs {
             None if c.used == 0 => drop(self.list.swap_remove(at)),
             None => {}
         }
-        // Past the cap after a burst of parallel requests, the idle ones go, oldest first.
+        self.prune();
+    }
+
+    /// Past the cap after a burst of parallel requests, the idle ones go, oldest first. Run after
+    /// each submit, and every second ([`serve`]): a burst's turns may all still run at their last
+    /// submit, and no later request may come.
+    fn prune(&mut self) {
         while self.list.len() > CONVERSATIONS
             && let Some(old) = (0..self.list.len())
                 .filter(|&i| !self.list[i].reserved && !self.list[i].session.busy())
@@ -592,6 +591,7 @@ fn serve(server: &Server, listener: TcpListener) {
         s.spawn(|| {
             loop {
                 server.poll(&mut server.watch());
+                (server.convs.lock().unwrap_or_else(PoisonError::into_inner)).prune();
                 thread::sleep(Duration::from_secs(1));
             }
         });
@@ -1393,7 +1393,7 @@ fn chat(server: &Server, raw: &[u8], conn: &TcpStream, out: &mut &TcpStream) -> 
     let messages = (req.messages.into_iter())
         .map(|m| openai_message(m, &mut images))
         .collect::<Result<Vec<_>, _>>()?;
-    let prompt = render(server, messages, &tools, thinking, server.keeps(), &images)?;
+    let prompt = render(server, messages, &tools, thinking, true, &images)?;
     let p = GenParams {
         max_tokens: max_tokens(
             server,
@@ -1854,7 +1854,7 @@ fn messages(
         Some(f) => return Err(bad(format!("output format {f} is not supported"))),
     };
     let (prompt, (tools, family, grammar, auto), shows) =
-        anthropic_prompt(server, req.prompt, schema, server.keeps())?;
+        anthropic_prompt(server, req.prompt, schema, true)?;
     let (grammar, auto) = eos_grammar(req.ignore_eos, grammar, auto)?;
     let prompt_tokens = prompt.tokens.len();
     // 0 here is a cap the context could not hold: max_tokens refuses a 0 from the client.
@@ -2220,7 +2220,7 @@ fn responses(
     let (grammar, auto) = eos_grammar(req.ignore_eos, grammar, auto)?;
     let mut images = Vec::new();
     let messages = responses_input(req.input, req.instructions, server.thinks, &mut images)?;
-    let prompt = render(server, messages, &tools, thinking, server.keeps(), &images)?;
+    let prompt = render(server, messages, &tools, thinking, true, &images)?;
     let p = GenParams {
         max_tokens: max_tokens(server, req.max_output_tokens, prompt.tokens.len())?,
         temperature: req.temperature,
@@ -2500,6 +2500,7 @@ fn drive(
     mut piece: impl FnMut(Piece) -> io::Result<()>,
 ) -> Result<Answer, Cut> {
     let (cancel, request) = (stream.handle.canceller(), stream.request_id());
+    let tool_wait = stream.tool_wait();
     // The stream blocks until the engine's next token, so it is read on a thread of its own and
     // every write stays on this one. It is never joined, so a client that leaves frees its
     // connection at once while the reader waits out the engine's step.
@@ -2514,6 +2515,11 @@ fn drive(
         }
     });
     let answer = answer(&events, request, family, tools, &mut piece);
+    // The client runs the tools and is back with their results in seconds. The engine parks the
+    // turn before it sends Done, so this mark, sent after, lands on the parked sequence.
+    if answer.as_ref().is_ok_and(|a| !a.calls.is_empty()) {
+        tool_wait();
+    }
     // At once: the reader holds the stream, and would drop it only at the engine's next event,
     // after a whole prefill.
     if answer.is_err() {
@@ -5096,6 +5102,35 @@ mod tests {
         conversations_reuse_their_own_prompts(larch_model::Arch::Llama);
     }
 
+    /// A dense model's conversation parks in its own session as a hybrid's does, so each step
+    /// resumes at least its whole last history, and runs on inside a block where the prefix
+    /// cache, which keeps whole blocks only, would stop at the block before.
+    #[test]
+    fn dense_conversations_resume_their_whole_history() {
+        let (larch, tokenizer) = tiny_model(larch_model::Arch::Llama);
+        let f = Fixture::serving(larch, tokenizer);
+        let steps = claude_code_steps();
+        let (mut last, mut inside) = (None, 0);
+        for (round, body) in steps.iter().enumerate() {
+            let (_, end) = rendered(f.server, body);
+            let (prompt, cached, _) = ask(&f, body);
+            // A new question re-renders past replies, as in the test above.
+            let question = round == 2 || round + 1 == steps.len();
+            if let Some(history) = last
+                && !question
+            {
+                assert!(
+                    cached as usize >= history && cached < prompt,
+                    "step {round}: {cached} cached of {prompt}, history {history}"
+                );
+                inside += usize::from(!cached.is_multiple_of(16));
+            }
+            last = Some(end);
+        }
+        // The prefix cache reuses whole blocks only; a kept session runs on inside one.
+        assert!(inside > 0, "every step reused whole blocks only");
+    }
+
     #[test]
     fn hybrid_conversations_reuse_their_own_prompts() {
         conversations_reuse_their_own_prompts(larch_model::Arch::Qwen35);
@@ -5119,6 +5154,33 @@ mod tests {
             convs.list.iter().all(|c| c.history[0] >= 3),
             "the oldest went"
         );
+    }
+
+    /// A burst past the cap whose turns all still run at their last submit trims back once they
+    /// end, with no later request.
+    #[test]
+    fn a_finished_burst_trims_back_to_the_cap() {
+        let (larch, _) = tiny_model(larch_model::Arch::Llama);
+        let mut convs = Convs::default();
+        let burst: Vec<_> = (0..CONVERSATIONS as u32 + 3)
+            .map(|i| convs.pick(&larch, &[i + 1, i + 1]))
+            .collect();
+        let p = GenParams {
+            max_tokens: 64,
+            ..GenParams::default()
+        };
+        let streams: Vec<_> = (burst.iter())
+            .map(|s| s.generate_tokens(vec![1, 2], 0, p.clone()).unwrap())
+            .collect();
+        for (i, session) in burst.iter().enumerate() {
+            convs.done(session, Some((session.id(), vec![i as u32])));
+        }
+        assert_eq!(convs.list.len(), CONVERSATIONS + 3, "running turns stay");
+        for stream in streams {
+            stream.for_each(drop);
+        }
+        convs.prune();
+        assert_eq!(convs.list.len(), CONVERSATIONS);
     }
 
     #[test]
