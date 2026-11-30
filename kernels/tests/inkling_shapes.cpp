@@ -133,6 +133,24 @@ static void near_ref(const char* what, const pair& o, double tol) {
   std::printf("%-28s worst %.3g at %zu (tolerance %.3g)\n", what, worst, at, tol);
   CHECK(worst <= tol);
 }
+// ops.cpp's rule: |GPU - reference| <= rtol |reference| + atol max|reference| per element; prints the worst share
+// of that bound. For the tiles that round weights to f16 (larch.h), whose error scales with the output's size.
+static void near_max(const char* what, const pair& o, double rtol, double atol) {
+  const std::vector<float> want = values(0, o.t[0]), got = values(1, o.t[1]);
+  double top = 0, worst = 0;
+  size_t at = 0;
+  for (const float w : want) top = std::max(top, std::fabs(double(w)));
+  for (size_t i = 0; i < want.size(); ++i) {
+    const double share = std::fabs(double(got[i]) - want[i]) / (rtol * std::fabs(double(want[i])) + atol * top);
+    if (!(share <= worst)) {  // NaN counts as the worst
+      worst = share;
+      at = i;
+    }
+  }
+  std::printf("%-28s worst %.3g of the bound at %zu (rtol %.3g, atol %.3g x max %.3g)\n", what, worst, at, rtol, atol,
+              top);
+  CHECK(std::isfinite(top) && worst <= 1);
+}
 static void same_bytes(const char* what, const larch_buffer* const b[2], size_t n) {
   const bool eq = fetch(0, b[0], n) == fetch(1, b[1], n);
   std::printf("%-28s %s\n", what, eq ? "bit for bit" : "DIFFERS");
@@ -412,15 +430,15 @@ static void f32_ops() {
 // slot; down 128 x [2,304, 1,152] from x per slot, the weighted sum in f16; at a decode row, a draft check and (down)
 // a 64-row slice whose 512 pairs Metal groups by expert. Then mmvq at its row tiles and dequant. The tolerances are
 // ops.cpp's for the same entries and outputs.
-static pair nvfp4_matrix(int64_t rows, int64_t k) {  // random blocks; a quant row's stride counts blocks (larch.h)
-  const bytes b = quant(LARCH_NVFP4, rows, k, g);
-  pair p = tensor(LARCH_NVFP4, {rows, k}, b.data(), b.size());
-  for (larch_tensor& t : p.t) t.stride[0] = k / block_of(LARCH_NVFP4);
+static pair quant_matrix(larch_dtype dt, int64_t rows, int64_t k) {  // random blocks; a quant row's stride counts
+  const bytes b = quant(dt, rows, k, g);                                // blocks (larch.h)
+  pair p = tensor(dt, {rows, k}, b.data(), b.size());
+  for (larch_tensor& t : p.t) t.stride[0] = k / block_of(dt);
   return p;
 }
 static void nvfp4() {
   constexpr int64_t E = 128, K = 8, D = 2304, F = 1152;
-  const pair gw = nvfp4_matrix(E * 2 * F, D), dw = nvfp4_matrix(E * D, F);
+  const pair gw = quant_matrix(LARCH_NVFP4, E * 2 * F, D), dw = quant_matrix(LARCH_NVFP4, E * D, F);
   std::uniform_int_distribution<int32_t> pick(0, int32_t(E - 1));
   for (const int64_t rows : {1, 16, 64}) {
     std::vector<int32_t> ids(size_t(rows * K));
@@ -437,13 +455,42 @@ static void nvfp4() {
       near_ref(("mmvq_id nvfp4 down" + n).c_str(), dout, 2e-3);
   }
   constexpr int64_t N = 67;
-  const pair w = nvfp4_matrix(N, D), dq = out(LARCH_F16, {N, D});
+  const pair w = quant_matrix(LARCH_NVFP4, N, D), dq = out(LARCH_F16, {N, D});
   for (const int64_t rows : {1, 3, 8, 16}) {
     const pair x = f16({rows, D}, halves(size_t(rows * D), g)), o = out(LARCH_F32, {rows, N});
     if (both([&](int i) { return larch_mmvq(sides[i].st, &w.t[i], &x.t[i], nullptr, &o.t[i]); }))
       near_ref(("mmvq nvfp4 x" + std::to_string(rows)).c_str(), o, 1e-3);
   }
   if (both([&](int i) { return larch_dequant(sides[i].st, &w.t[i], &dq.t[i]); })) near_ref("dequant nvfp4", dq, 1e-3);
+}
+
+// The grouped prefill route at the gate-up width (k 2,304, past mmvq_id_grouped's 2,048): 128 experts x [2,304,
+// 2,304], 512 rows of 8 slots, so Metal groups them by expert (the tensor or simdgroup tile, which walk k in steps;
+// per pair without either), in the formats Inkling files carry, unweighted and weighted, out f32.
+// The tolerances and their rule are ops.cpp's for mmvq_id: the tiles round weights to f16, which random Q8_0 and
+// K-quant blocks (weights up to thousands) turn into errors that scale with the output, not with 1 + |reference|.
+static void grouped_prefill() {
+  constexpr int64_t E = 128, K = 8, D = 2304, ROWS = 512;
+  std::uniform_int_distribution<int32_t> pick(0, int32_t(E - 1));
+  std::vector<int32_t> ids(size_t(ROWS * K));
+  for (int32_t& e : ids) e = pick(g);
+  const pair it = i32({ROWS, K}, ids), x = f16({ROWS, D}, halves(size_t(ROWS * D), g)),
+             wt = f32({ROWS, K}, uniform(size_t(ROWS * K), 0, 1)), go = out(LARCH_F32, {ROWS, K, D}),
+             so = out(LARCH_F32, {ROWS, D});  // f16 sums of these random K-quant weights overflow
+  for (const larch_dtype t : {LARCH_NVFP4, LARCH_Q8_0, LARCH_Q5_K, LARCH_Q6_K}) {
+    const pair w = quant_matrix(t, E * D, D);
+    const std::string n = std::string(" ") + DTYPE[t] + " x512";
+    if (both([&](int i) { return larch_mmvq_id(sides[i].st, &w.t[i], &x.t[i], &it.t[i], nullptr, nullptr, &go.t[i]); }))
+      near_max(("mmvq_id gate-up" + n).c_str(), go, 1e-3, 1e-3);
+    if (both([&](int i) { return larch_mmvq_id(sides[i].st, &w.t[i], &x.t[i], &it.t[i], nullptr, &wt.t[i], &so.t[i]); }))
+      near_max(("mmvq_id weighted" + n).c_str(), so, 1e-3, 1e-3);
+    for (int i = 0; i < 2; ++i) {  // about 700 MB a side each: free before the next format
+      OK(larch_stream_sync(sides[i].st));
+      auto& owned = sides[i].owned;
+      owned.erase(std::find(owned.begin(), owned.end(), w.t[i].buf));
+      larch_buffer_free(w.t[i].buf);
+    }
+  }
 }
 
 static void softcap() {
@@ -480,6 +527,7 @@ int main() {
   softcap();
   f32_ops();
   nvfp4();
+  grouped_prefill();
   for (side& s : sides) {
     for (larch_buffer* b : s.owned) larch_buffer_free(b);
     larch_stream_destroy(s.st);

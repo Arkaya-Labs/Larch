@@ -986,7 +986,12 @@ impl Inkling {
         Ok(())
     }
 
-    /// mmvq_id in slices of [`MMVQ_ROWS`] rows.
+    /// mmvq_id over every row at once, so a backend can group a prefill's pairs by expert and read each expert once
+    /// (Metal's tensor tile from 4 pairs an expert: NVFP4 gate-up [2,304, 2,304] at 512 rows 46.6 -> 4.1 ms). A
+    /// grouped step rounds its rows otherwise than their decode, as the 35B's do: so does a decode row that shares a
+    /// step with another chat's prefill chunk. What keeps a draft check's rows per pair is the backend's check mode
+    /// (Metal's after mmvq_verify), not their count: Inkling's check steps must turn it on when it gains a drafter.
+    /// The CPU reference runs per pair at any count.
     fn experts(
         &self,
         s: &Stream,
@@ -996,22 +1001,7 @@ impl Inkling {
         weights: Option<&Tensor>,
         out: &Tensor,
     ) -> Result<(), KError> {
-        let wt = self.wt(w)?;
-        let rows = x.shape()[0];
-        for at in (0..rows).step_by(MMVQ_ROWS as usize) {
-            let n = (rows - at).min(MMVQ_ROWS);
-            let wr = weights.map(|w| w.rows(at, n)).transpose()?;
-            ops::mmvq_id(
-                s,
-                &wt,
-                &x.rows(at, n)?,
-                &ids.rows(at, n)?,
-                None,
-                wr.as_ref(),
-                &out.rows(at, n)?,
-            )?;
-        }
-        Ok(())
+        ops::mmvq_id(s, &self.wt(w)?, x, ids, None, weights, out)
     }
 
     /// The controller of one input: `x` and its message through the layer's rank projections, into
