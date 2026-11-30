@@ -63,6 +63,10 @@ const WORDS: [&str; 30] = [
 /// and a mark, which split apart under `qwen2`.
 const MARK_WORDS: [&str; 4] = ["e\u{301}", "u\u{308}", "हि", ">\u{301}"];
 
+/// `inkling2`'s extra words (GPT-4o's pre-tokeniser): a capital run, a word with its contraction, a
+/// punctuation run with its trailing slashes and line break, and a mark inside a word.
+const GPT4O_WORDS: [&str; 5] = [" HELLO", "World's", "World", ";//\n", "ae\u{301}"];
+
 /// (text, GGUF token type): control 3, user-defined 4, unknown 2, unused 5; `<|endoftext|>` is
 /// normal in the file and made control by its text.
 const SPECIAL: [(&str, i32); 13] = [
@@ -115,7 +119,11 @@ const NO_TENSORS: &[(&str, Vec<u64>, u32, Vec<u8>)] = &[];
 fn bpe_kv(pre: &str) -> Vec<(String, Value)> {
     let mut tokens: Vec<String> = byte_chars().map(String::from).to_vec();
     let mut merges = Vec::new();
-    let marks: &[&str] = if pre == "qwen35" { &MARK_WORDS } else { &[] };
+    let marks: &[&str] = match pre {
+        "qwen35" => &MARK_WORDS,
+        "inkling2" => &GPT4O_WORDS,
+        _ => &[],
+    };
     for w in WORDS.iter().chain(marks) {
         let cs: Vec<char> = byte_level(w).chars().collect();
         for j in 1..cs.len() {
@@ -160,6 +168,11 @@ fn bpe_kv(pre: &str) -> Vec<(String, Value)> {
 /// An SPM vocabulary in Mistral's shape: `<unk> <s> </s>`, 256 byte tokens, scored pieces; it also
 /// asks for EOS.
 fn spm_vocab() -> Vec<u8> {
+    write(&spm_kv(), NO_TENSORS)
+}
+
+/// [`spm_vocab`]'s metadata.
+fn spm_kv() -> Vec<(String, Value)> {
     let mut tokens: Vec<(String, f32, i32)> = vec![
         ("<unk>".into(), 0.0, 2),
         ("<s>".into(), 0.0, 3),
@@ -196,14 +209,15 @@ fn spm_vocab() -> Vec<u8> {
         ),
         ("tokenizer.ggml.add_eos_token".into(), Value::Bool(true)),
     ]);
-    write(&kv, NO_TENSORS)
+    kv
 }
 
-fn vocabs() -> [(&'static str, Vec<u8>); 4] {
+fn vocabs() -> [(&'static str, Vec<u8>); 5] {
     [
         ("synth-llama3", bpe_vocab("llama-bpe")),
         ("synth-qwen2", bpe_vocab("qwen2")),
         ("synth-qwen35", bpe_vocab("qwen35")),
+        ("synth-inkling2", bpe_vocab("inkling2")),
         ("synth-spm", spm_vocab()),
     ]
 }
@@ -909,8 +923,7 @@ fn tojson_writes_like_llama() {
 
 /// `tojson` of what the tool data does not hold: an integer above 2^53, a float, none, empty
 /// containers with `indent`, an iterable, keys out of order, and floats in C++'s 6 significant
-/// digits, infinities and NaN. The expected text is tokdump's render at b11458, where
-/// `sort_keys=true` fails too. `separators` is not taken here, so it fails instead of being ignored.
+/// digits, infinities and NaN. The expected text is tokdump's render at b11458.
 #[test]
 fn tojson_writes_values_like_llama() {
     let (_, tok) = tokenizer(&bpe_vocab("qwen2"));
@@ -940,8 +953,6 @@ fn tojson_writes_values_like_llama() {
         .unwrap(),
         "inf|-inf|nan"
     );
-    assert!(render("{{ [] | tojson(sort_keys=true) }}").is_err());
-    assert!(render("{{ [] | tojson(separators=[',', ':']) }}").is_err());
 }
 
 /// `tojson`'s arguments as llama.cpp's Jinja takes them: `ensure_ascii` then `indent` by position
@@ -1046,6 +1057,18 @@ fn gguf_templates_render_tools() {
     check_tools_refused(&ChatTemplate::from_gguf(&g, &tok).unwrap());
 }
 
+/// Inkling 2 Mini's vocabulary (m15, GPT-4o's pre-tokeniser over 200,058 tokens) against tokdump at
+/// b12723 (`m15.tokens.jsonl`). The header of m15's GGUF is enough: `<LARCH_MODELS>/m15.gguf` may be
+/// the file or a vocabulary-only copy of its `tokenizer.*` keys. Its chat format is not checked here.
+#[test]
+#[ignore = "needs m15's GGUF or its vocabulary: LARCH_MODELS=<dir>"]
+fn inkling_vocab() {
+    let dir = std::env::var("LARCH_MODELS").expect("LARCH_MODELS=<dir of the GGUFs>");
+    let (_, tok) = tokenizer_file(&format!("{dir}/m15.gguf"));
+    check_tokens(&tok, "m15");
+    check_lossless(&tok, false, &data("prompts.jsonl"));
+}
+
 /// m2's own template with `enable_thinking` true and false against tokdump's renders, which
 /// `tools/llama-logits/model-dumps.sh` writes next to the GGUF, outside git, before it runs this
 /// (`<c>` is `chat` for tests/data/chat.json and `tools` for tests/data/chat-tools.json):
@@ -1063,4 +1086,124 @@ fn gguf_template_reads_thinking() {
         std::fs::read_to_string(&dump).expect(&dump)
     };
     check_thinking(&t, &read("chat"), &read("tools"));
+}
+
+/// Inkling 2's template (`data/inkling2.jinja`, the release's, which Unsloth's Mainline_Support GGUFs
+/// hold byte for byte) renders: transformers' `{% generation %}` tags, which llama.cpp ignores,
+/// `tojson(sort_keys=true, separators=(",", ":"))` for the tool declaration and `dictsort` for the
+/// call's arguments. The expected text is Python Jinja2's render with the tags dropped and
+/// `tojson` as `json.dumps`.
+#[test]
+fn inkling2_template_renders_tools_and_calls() {
+    let (_, tok) = tokenizer(&bpe_vocab("qwen2"));
+    let t = ChatTemplate::new(&data("inkling2.jinja"), &tok).unwrap();
+    let call = ToolCall {
+        name: "get_weather".into(),
+        arguments: serde_json::json!({"unit": "c", "city": "Paris"}),
+        id: "call_1".into(),
+    };
+    let msgs = [
+        ("system", "Be brief.", vec![], ""),
+        ("user", "Weather in Paris?", vec![], ""),
+        ("assistant", "", vec![call], ""),
+        ("tool", "{\"temp\": 21}", vec![], "call_1"),
+    ]
+    .map(|(role, content, tool_calls, id)| ToolMessage {
+        role: role.into(),
+        content: content.into(),
+        tool_calls,
+        tool_call_id: id.into(),
+    });
+    let tools = [
+        serde_json::json!({"type": "function", "function": {"name": "get_weather",
+        "description": "Weather now", "parameters": {"type": "object", "properties":
+        {"city": {"type": "string"}, "unit": {"type": "string"}}, "required": ["city"]}}}),
+    ];
+    assert_eq!(
+        t.render_tools(&msgs, &tools, true).unwrap(),
+        "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Weather now\",\"name\":\"get_weather\",\
+         \"parameters\":{\"properties\":{\"city\":{\"type\":\"string\"},\"unit\":{\"type\":\"string\"}},\
+         \"required\":[\"city\"],\"type\":\"object\"},\"type\":\"function\"}]<|end_message|>\
+         <|message_system|><|content_text|>Be brief.<|end_message|>\
+         <|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>\
+         <|message_user|><|content_text|>Weather in Paris?<|end_message|>\
+         <|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":\
+         {\"city\":\"Paris\",\"unit\":\"c\"}}<|end_message|><|content_model_end_sampling|>\
+         <|message_tool|>get_weather<|content_text|>{\"temp\": 21}<|end_message|>"
+    );
+}
+
+/// `tojson`'s `separators` and `sort_keys`, by keyword and by position (after `ensure_ascii` and
+/// `indent`), as llama.cpp's Jinja takes them: keys in byte order, nested objects too.
+#[test]
+fn tojson_sorts_keys_and_takes_separators() {
+    let (_, tok) = tokenizer(&bpe_vocab("qwen2"));
+    let render = |src: &str| {
+        ChatTemplate::new(src, &tok)
+            .unwrap()
+            .render(&[], false)
+            .unwrap()
+    };
+    let v = "{\"b\": [1, {\"z\": 1, \"a\": 2}], \"a\": 0, \"B\": 3}";
+    assert_eq!(
+        render(&format!(
+            "{{{{ {v} | tojson(sort_keys=true, separators=(\",\", \":\")) }}}}"
+        )),
+        "{\"B\":3,\"a\":0,\"b\":[1,{\"a\":2,\"z\":1}]}"
+    );
+    assert_eq!(
+        render(&format!(
+            "{{{{ {v} | tojson(false, none, [\";\", \"=\"], true) }}}}"
+        )),
+        "{\"B\"=3;\"a\"=0;\"b\"=[1;{\"a\"=2;\"z\"=1}]}"
+    );
+    assert_eq!(
+        render(&format!("{{{{ {v} | tojson(sort_keys=false) }}}}")),
+        "{\"b\": [1, {\"z\": 1, \"a\": 2}], \"a\": 0, \"B\": 3}"
+    );
+    assert_eq!(
+        render("{%- generation -%} x {%- endgeneration %}|{% generation %}y{% endgeneration -%} z"),
+        "x|yz"
+    );
+}
+
+/// Inkling 2's message tags are control tokens its tokenizer shows as text, as llama-server does
+/// for preserved tokens, so its tool calls reach the parser; its EOS and the same tag in another
+/// architecture's vocabulary stay hidden.
+#[test]
+fn inkling_tags_show_as_text() {
+    for (arch, shown) in [
+        ("inkling2_loop", true),
+        ("inkling2", true),
+        ("llama", false),
+    ] {
+        let mut kv = spm_kv();
+        let tokens = kv
+            .iter_mut()
+            .find(|(k, _)| k == "tokenizer.ggml.tokens")
+            .unwrap();
+        let Value::Arr(tokens) = &mut tokens.1 else {
+            unreachable!()
+        };
+        let tag = tokens.len() as u32;
+        tokens.extend(
+            ["<|message_model|>", "<|content_model_end_sampling|>"].map(|t| Value::Str(t.into())),
+        );
+        for (k, v) in &mut kv {
+            match (k.as_str(), v) {
+                ("tokenizer.ggml.token_type", Value::Arr(t)) => {
+                    t.extend([Value::I32(3), Value::I32(3)])
+                }
+                ("tokenizer.ggml.scores", Value::Arr(s)) => {
+                    s.extend([Value::F32(0.0), Value::F32(0.0)])
+                }
+                ("general.architecture", v) => *v = Value::Str(arch.into()),
+                _ => {}
+            }
+        }
+        let (_, tok) = tokenizer(&write(&kv, NO_TENSORS));
+        let mut d = Detokenizer::new(Vec::new());
+        let text = d.push(&tok, tag).0 + &d.push(&tok, tag + 1).0 + &d.finish();
+        assert_eq!(text, if shown { "<|message_model|>" } else { "" }, "{arch}");
+    }
 }

@@ -160,7 +160,11 @@ fn kv_block_bytes(c: &ModelConfig) -> u64 {
 /// layers, so copied, unpageable weights).
 fn headroom(before: &DeviceProps, c: &ModelConfig, mapped: bool) -> u64 {
     let unified = before.backend == Backend::Cpu || before.flags & DeviceProps::CAP_UNIFIED != 0;
-    let moe = matches!(c.arch, Arch::Qwen3Moe | Arch::Qwen35Moe);
+    // Inkling 2 is an MoE too, and Metal wraps its file as the transformer's.
+    let moe = matches!(
+        c.arch,
+        Arch::Qwen3Moe | Arch::Qwen35Moe | Arch::Inkling2Loop
+    );
     if unified && before.backend == Backend::Metal && moe && mapped {
         before.vram_total / 20
     } else if unified && before.backend != Backend::Cpu && moe {

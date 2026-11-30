@@ -162,6 +162,11 @@ static inline u32 st_splits(u32 n, u32 k, u32 cores) {
 /// narrow matrix (a gated-delta ssm_alpha or ssm_beta, 32 columns; a shared-expert gate, 1) still fills the GPU.
 #define GEMV_M 8
 #define GEMV_SG 4
+/// gemm_ex (f32) to GEMV_F32_M rows: vv_gemv_f32, one simdgroup a column (vv_gemv_f32_narrow) at k <= GEMV_NARROW_K,
+/// whose k / 4 lanes fill one simdgroup at most. The 32 x 32 tiles left Inkling's [16, 4,608] x [64, 4,608]^T on 2
+/// threadgroups: 298 us, against 4.7 us at 1 row (M5 Pro, 28 Nov).
+#define GEMV_F32_M 16
+#define GEMV_NARROW_K 128
 
 /// mmvq at 1 row (Q4_K, Q6_K): MMVQ1_SG simdgroups per threadgroup, MMVQ1_NR columns each, as llama.cpp's
 /// mul_mv for these formats.
@@ -242,4 +247,70 @@ struct sample_row {
   u32 top_k;
   float repeat_penalty;
   u32 penalty_window;
+};
+
+/// Inkling 2's entries (larch.h ABI 6, inkling.metal). f32_* flags pick a tensor's f32 form over f16.
+/// softcap and loop_gate: thread (column, row); rs as each tensor's row stride.
+struct softcap_args {
+  u64 x_rs, out_rs;
+  float cap;
+};
+struct loop_gate_args {
+  u64 x_rs, msg_rs, gain_rs, forget_rs, out_rs;
+  u32 f32_gain, f32_forget;
+};
+/// situ_mul: thread (k, slot, row) of gu [rows, slots, 2 ff].
+struct situ_args {
+  u64 gu_rs, ids_rs, scale_rs, out_rs;
+  u32 ff, f32_in, has_scale, experts;
+  float beta, lin_beta;
+};
+/// clip_norm: one simdgroup per (head, row), up to CLIP_MAX_DIM elements a head.
+#define CLIP_MAX_DIM 256
+struct clip_args {
+  u64 x_rs, scale_rs, pos_rs, out_rs;
+  u32 heads, dim, f32_in, f32_out, has_scale, has_pos, floor;
+  float t, alpha;
+};
+/// depth_mix: one threadgroup of DEPTH_THREADS per row, up to DEPTH_MAX_STATES states and DEPTH_MAX_Q queries, so
+/// each thread holds a partial sum of squares per state and a partial dot per (state, query) in registers.
+#define DEPTH_THREADS 256
+#define DEPTH_MAX_STATES 16
+#define DEPTH_MAX_Q 4
+/// depth_mix with every state in registers (vv_depth_mix_reg): a thread per 4 columns, d / 4 of them up to this.
+#define DEPTH_REG_THREADS 1024
+struct depth_args {
+  u64 st_rs, q_rs, out_rs;
+  u32 n, d, nq;
+};
+/// moe_route_sigmoid: route_args' one simdgroup a row, with the bias and the down projections' scales.
+struct route_sigmoid_args {
+  u64 lg_rs, ids_rs, w_rs, bias_rs, down_rs;
+  u32 experts, k, has_bias, has_down;
+  float eps, scale;
+};
+/// short_conv: thread (channel c, sequence s), gdn_conv's walk, kernels up to GDN_MAX_TAPS wide. The state's slot
+/// rows are state_rs bytes apart; a slot's tap i of channel c is element i * channels + offset + c.
+/// short_conv: up to SHORT_CONV_WALK_ROWS rows a sequence on average, vv_short_conv's one dispatch walks them;
+/// more, vv_short_conv_rows takes a thread a row and vv_short_conv_state the slots (the same bits). C 2,304, M5 Pro,
+/// 28 Nov, metal_perf short-conv, walk against rows: 1 row 3.8 / 5.2 us, 8 sequences of 1 6.5 / 8.9, of 8 11.5 /
+/// 18.7; one sequence of 4 rows 7.6 / 6.8, 8 6.7 / 6.0, 16 8.8 / 7.7, 512 293 / 88.
+#define SHORT_CONV_WALK_ROWS 8
+struct short_conv_args {
+  u64 x_rs, w_rs, dyn_rs, res_rs, out_rs, slots_rs, lens_rs, snaps_rs, state_rs;
+  u32 seqs, c, taps, channels, offset, heads, has_dyn, f32_dyn, has_res, f32_out, has_snaps;
+  float scale;
+};
+/// attn_rel: simdgroup (split, q head, row), up to ATTN_REL_MAX_NREL relative dims; attn_args' strides and geometry,
+/// with mask, rel_q, rel_w and sink. decode: larch.h's decode form, row r its own sequence at lens[r] - 1. Each row uses at most min(splits, its positions / ATTN_REL_SPLIT_POS) splits, and
+/// never fewer than 1, so a row's bits depend only on its own positions and the call's splits.
+#define ATTN_REL_MAX_NREL 128
+/// attn_rel's positions a split (vv_attn_split's ATTN_SPLIT_POS is 128): 64 gives a 1,024-position decode row its
+/// 16 splits, 128 simdgroups (M5 Pro, 28 Nov, 24 q and 8 kv heads of 128: 1 row 63 -> 43 us, 8 rows 180 -> 179;
+/// 32 a split with up to 32 or 64 splits: 41-45 us and 190-213).
+#define ATTN_REL_SPLIT_POS 64
+struct attn_rel_args {
+  attn_args at;
+  u64 mask_rs, relq_rs, relw_rs, sink_rs;
+  u32 n_rel, extent, window, has_mask, f32_relq, f32_sink, decode;
 };

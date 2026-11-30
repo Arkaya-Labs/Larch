@@ -1045,7 +1045,7 @@ pub struct Transformer {
 }
 
 /// Apple silicon's 16 KiB pages; a multiple of every smaller page, which wrap_host checks.
-const PAGE: u64 = 1 << 14;
+pub(crate) const PAGE: u64 = 1 << 14;
 
 /// Where `len` bytes holding the tensors `spans` (start, end) split into two buffers where one
 /// passes the device's buffer limit: the lower ends at the page after the last tensor that starts
@@ -1067,7 +1067,7 @@ fn halves(mut spans: Vec<(u64, u64)>, len: u64) -> Option<(u64, u64)> {
 /// The file map's first `len` bytes, holding the tensors `spans`, as two wraps split at [`halves`]:
 /// a tensor at file offset `o` past the upper's start `u` sits at `o - u` in it. `None` when either wrap still fails with Oom, or the file has
 /// no such tensor: the upload decides.
-fn wrap_halves(
+pub(crate) fn wrap_halves(
     dev: &Device,
     map: &Mmap,
     spans: Vec<(u64, u64)>,
@@ -1586,6 +1586,10 @@ impl Transformer {
         let mut f = BufReader::new(file);
         let g = Gguf::read(&mut f, len)?;
         let cfg = ModelConfig::from_gguf(&g)?;
+        // Inkling 2 has its own model (crate::Inkling).
+        if cfg.arch == Arch::Inkling2Loop {
+            return Err(LoadError::UnsupportedArch);
+        }
         let mmvq_max_rows = mmvq_crossover(device_backend, cfg.d_model);
         let (d, hd, ffn, vocab) = (
             cfg.d_model as i64,

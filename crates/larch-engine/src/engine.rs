@@ -2078,7 +2078,10 @@ impl Engine {
         });
 
         let chunk = cfg.values[knob_id::PREFILL_CHUNK_TOKENS as usize] as usize;
-        let chunk_cap = match weights.as_ref().is_some_and(|w| w.moe.is_some()) {
+        // An MoE's and Inkling's scratch follow the chunk; a dense model's covers PREFILL_CHUNK_SCRATCH.
+        let sized =
+            |w: &Weights| w.moe.is_some() || w.arch == Some(larch_model::Arch::Inkling2Loop);
+        let chunk_cap = match weights.as_ref().is_some_and(sized) {
             true => chunk,
             false => chunk.max(PREFILL_CHUNK_SCRATCH),
         };
@@ -5080,6 +5083,12 @@ impl Engine {
         // rows, gathered here so neither a replay nor an eager pass reads them back from the device.
         let ids = &packed[at[0]..at[0] + token_rows];
         loaded.model.embed_tokens(&self.s, ids)?;
+        if hybrid && !multi {
+            let (slots, lens) = (&packed[..seq_rows], &packed[seq_rows..2 * seq_rows]);
+            let positions = &packed[at[1]..at[1] + token_rows];
+            let kv_slots = &packed[at[2]..at[2] + token_rows];
+            (loaded.model).state_rows(&self.s, slots, lens, positions, kv_slots, width)?;
+        }
         let replayed = if !runs.is_empty() {
             let v = loaded
                 .vision
@@ -9770,6 +9779,44 @@ mod tests {
         assert!(out.iter().all(|o| o.len() == 4), "{out:?}");
     }
 
+    /// Inkling 2 through the engine's own loader (its arch branch): greedy tokens of requests run
+    /// together match each one run alone, and every request gets a short-convolution state slot.
+    #[test]
+    fn inkling_serves_through_the_loader() {
+        let run = |prompts: &[Vec<u32>]| {
+            let path = std::env::temp_dir().join(format!(
+                "larch-inkling-{}-{:?}-{}.gguf",
+                prompts.len(),
+                std::thread::current().id(),
+                std::process::id()
+            ));
+            std::fs::write(&path, tiny::inkling_gguf(3)).unwrap();
+            let mut opts = EngineOptions::new(path.clone(), CPU);
+            opts.max_context = 256;
+            opts.knob_overrides = vec![(knob_id::MAX_BATCH_SEQS, 4.0)];
+            let (load, weights) = crate::model_loader(&opts).unwrap();
+            let (mut e, h) = Engine::init(opts, load, weights).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(e.loaded.as_ref().unwrap().model.state_slots(), 4);
+            let hs: Vec<_> = (prompts.iter())
+                .map(|p| h.submit(Request::new(p.clone(), 6)).unwrap())
+                .collect();
+            let mut out = vec![Vec::new(); hs.len()];
+            let mut open = hs.len();
+            while open > 0 {
+                assert!(e.turn().unwrap());
+                open -= drain(&hs, &mut out);
+            }
+            out
+        };
+        let prompts: Vec<Vec<u32>> = (0..3u32).map(|i| vec![i + 5; i as usize + 3]).collect();
+        let together = run(&prompts);
+        assert!(together.iter().all(|o| o.len() == 6), "{together:?}");
+        for (p, t) in prompts.iter().zip(&together) {
+            assert_eq!(&run(std::slice::from_ref(p))[0], t, "prompt {p:?}");
+        }
+    }
+
     /// Greedy tokens of 6 hybrid requests on `slots` state slots at `max_batch_seqs` `seats`, and
     /// the slots the model holds once they finished.
     fn hybrid_on_slots(slots: u32, seats: u32) -> (Vec<Vec<u32>>, u32) {
@@ -11396,6 +11443,131 @@ mod tests {
                 }
             }
             std::fs::remove_file(&e.opts.model).unwrap();
+        }
+
+        /// Tiny Inkling 2 through the engine's own loader on 4 seats, in prefill chunks of 32 rows:
+        /// its window ring is then 8 blocks, 128 positions ((16 + 64 + 32) / 16 + 1), which
+        /// [`ring_doc`] wraps twice. With `prefix_blocks`, a prefix cache.
+        fn inkling(prefix_blocks: usize) -> (Engine, EngineHandle) {
+            let n = FILE.fetch_add(1, Ordering::Relaxed);
+            let name = format!("larch-inkling-ring-{}-{n}.gguf", std::process::id());
+            let path = std::env::temp_dir().join(name);
+            std::fs::write(&path, tiny::inkling_gguf(3)).unwrap();
+            let mut opts = EngineOptions::new(path.clone(), CPU);
+            opts.max_context = 512;
+            opts.prefix_cache_blocks = prefix_blocks;
+            opts.knob_overrides = vec![
+                (knob_id::MAX_BATCH_SEQS, 4.0),
+                (knob_id::PREFILL_CHUNK_TOKENS, 32.0),
+            ];
+            let (load, weights) = crate::model_loader(&opts).unwrap();
+            let init = Engine::init(opts, load, weights);
+            std::fs::remove_file(&path).unwrap();
+            init.unwrap()
+        }
+
+        /// 300 tokens: past the tiny Inkling's ring ([`inkling`]) twice over.
+        fn ring_doc(seed: u32) -> Vec<u32> {
+            (0..300).map(|i| (i * 37 + seed * 11) % 250 + 1).collect()
+        }
+
+        /// [`ring_doc`] then five `tail`s, a stateless request for 5 tokens.
+        fn ring_ask(seed: u32, tail: u32) -> Request {
+            Request::new([ring_doc(seed), vec![tail; 5]].concat(), 5)
+        }
+
+        /// `r` alone on a fresh Inkling engine with no prefix cache.
+        fn inkling_cold(r: Request) -> Out {
+            let (mut e, h) = inkling(0);
+            drive(&mut e, &[h.submit(r).unwrap()]).remove(0)
+        }
+
+        /// A prompt past the ring prefilled in chunks beside two short requests decoding answers
+        /// as it does alone (the ring rows `state_rows` packs), and so do they.
+        #[test]
+        fn inkling_past_the_ring_answers_alike_beside_others() {
+            let rs = || {
+                [
+                    ring_ask(1, 7),
+                    Request::new(vec![9; 4], 12),
+                    Request::new(vec![11; 6], 12),
+                ]
+            };
+            let (mut e, h) = inkling(0);
+            let hs: Vec<_> = rs().into_iter().map(|r| h.submit(r).unwrap()).collect();
+            let together = drive(&mut e, &hs);
+            for (r, t) in rs().into_iter().zip(&together) {
+                let alone = inkling_cold(r);
+                assert_eq!((&alone.ids, &alone.logprobs), (&t.ids, &t.logprobs));
+            }
+        }
+
+        /// Prefix-cache hits past the ring (checkpoints saved and loaded) answer as the same prompts
+        /// run cold, logprobs too (both cut a prompt at the same chunk ends): a prompt sent again
+        /// (its first send's prompt end), and one reading where the one before diverged. Another
+        /// document runs between, so a slot's ring holds other positions when a checkpoint loads.
+        #[test]
+        fn inkling_checkpoints_past_the_ring_answer_as_cold() {
+            let (mut e, h) = inkling(64);
+            let asks = [(1, 7), (2, 7), (1, 7), (1, 8), (2, 8), (1, 9)];
+            let mut cached = Vec::new();
+            for (seed, tail) in asks {
+                let got = drive(&mut e, &[h.submit(ring_ask(seed, tail)).unwrap()]).remove(0);
+                let cold = inkling_cold(ring_ask(seed, tail));
+                assert_eq!((&got.ids, &got.logprobs), (&cold.ids, &cold.logprobs));
+                cached.push(got.usage.cached_tokens);
+            }
+            assert_eq!(cached, [0, 0, 304, 0, 0, 288]);
+        }
+
+        /// A session's turns past the ring answer as the same conversations sent cold, each from
+        /// the snapshot the turn before parked with (its state at `history_end`, copied into a slot
+        /// of its own: the prompt without its 3-token generation prompt), another document running
+        /// between them.
+        #[test]
+        fn inkling_session_turns_past_the_ring_answer_as_cold() {
+            let turn = |prompt: Vec<u32>| Request {
+                session: 7,
+                keep_kv: true,
+                history_end: prompt.len() as u32 - 3,
+                ..Request::new(prompt, 5)
+            };
+            let (mut e, h) = inkling(64);
+            let mut prompt = ring_ask(1, 7).prompt;
+            let mut cached = Vec::new();
+            for new in [[5, 6, 5, 6, 5], [8, 9, 8, 9, 8], [4, 3, 4, 3, 4]] {
+                let got = drive(&mut e, &[h.submit(turn(prompt.clone())).unwrap()]).remove(0);
+                assert_eq!(got.ids, inkling_cold(Request::new(prompt.clone(), 5)).ids);
+                cached.push(got.usage.cached_tokens);
+                drive(&mut e, &[h.submit(ring_ask(2, 7)).unwrap()]);
+                prompt = [&prompt[..prompt.len() - 3], &new[..]].concat();
+            }
+            assert_eq!(cached, [0, 302, 304]);
+        }
+
+        /// A pinned document past the ring answers as cold while pinned, and after its release
+        /// and another document through the freed blocks and slots.
+        #[test]
+        fn inkling_pin_past_the_ring_released_answers_as_cold() {
+            let (mut e, h) = inkling(64);
+            e.sched.prefix.turn_blocks = e.sched.blocks.total() / 6;
+            e.sched.prefix.pin(1, 0, ring_doc(1));
+            drive(&mut e, &[h.submit(Request::new(ring_doc(1), 1)).unwrap()]);
+            assert!(e.sched.prefix.pinned() > 0, "read");
+            let cold = inkling_cold(ring_ask(1, 7));
+            let asked = drive(&mut e, &[h.submit(ring_ask(1, 7)).unwrap()]).remove(0);
+            assert!(
+                asked.usage.cached_tokens >= 288,
+                "{}",
+                asked.usage.cached_tokens
+            );
+            assert_eq!(asked.ids, cold.ids);
+            e.sched.prefix.unpin(1);
+            assert_eq!(e.sched.prefix.pinned(), 0);
+            let other = drive(&mut e, &[h.submit(ring_ask(2, 7)).unwrap()]).remove(0);
+            assert_eq!(other.ids, inkling_cold(ring_ask(2, 7)).ids);
+            let again = drive(&mut e, &[h.submit(ring_ask(1, 7)).unwrap()]).remove(0);
+            assert_eq!(again.ids, cold.ids);
         }
 
         /// Router deltas refuse a hybrid's checkpoints as they refuse its KV, and a version number

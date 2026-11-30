@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <iterator>
 #include <limits>
 #include <random>
@@ -51,10 +52,16 @@ void usage() {
   std::puts("  metal_perf mmvq-id --device ORDINAL --format FORMAT --experts COUNT --rows ROWS --slots USED --n COLS "
             "--k WIDTH --weighted 0|1 --iterations COUNT");
   std::puts("  metal_perf gemm --device ORDINAL --m ROWS --n COLS --k WIDTH --iterations COUNT");
+  std::puts("  metal_perf gemm-f32 --device ORDINAL --m ROWS --n COLS --k WIDTH --iterations COUNT");
   std::puts("  metal_perf add --device ORDINAL --d WIDTH --iterations COUNT");
   std::puts("  metal_perf linear --device ORDINAL --format FORMAT --m ROWS --n COLS --k WIDTH --iterations COUNT");
   std::puts("  metal_perf attn-decode --device ORDINAL --rows ROWS --seq-len TOKENS --heads HEADS --kv-heads HEADS "
             "--head-dim DIM --splits 0..16 --scale SCALE --iterations COUNT");
+  std::puts("  metal_perf attn-rel-decode (attn-decode's options) --window 0|TOKENS");
+  std::puts("  metal_perf depth-mix --device ORDINAL --rows ROWS --states N --queries Q --d WIDTH --iterations COUNT");
+  std::puts("  metal_perf short-conv --device ORDINAL --rows ROWS --seqs SEQUENCES --c CHANNELS --iterations COUNT");
+  std::puts("  metal_perf elementwise --device ORDINAL --op softcap|loop-gate|situ-mul|clip-norm --rows ROWS "
+            "--d WIDTH --iterations COUNT");
   std::puts("  metal_perf attn-prefill --device ORDINAL --rows CHUNK --seq-len TOKENS --heads HEADS --kv-heads HEADS "
             "--head-dim DIM --scale SCALE --iterations COUNT");
   std::puts("  metal_perf sample --device ORDINAL --rows ROWS --vocab IDS --top-k 0..64 --iterations COUNT");
@@ -67,7 +74,9 @@ arguments parse_arguments(int argc, char** argv) {
   arguments parsed{argv[1], {}};
   if (parsed.mode != "copy" && parsed.mode != "mmvq" && parsed.mode != "st" && parsed.mode != "mmvq-id" && parsed.mode != "add" && parsed.mode != "dequant" &&
       parsed.mode != "attn-decode" &&
-      parsed.mode != "attn-prefill" && parsed.mode != "gemm" && parsed.mode != "linear" && parsed.mode != "sample")
+      parsed.mode != "attn-prefill" && parsed.mode != "gemm" && parsed.mode != "linear" && parsed.mode != "sample" &&
+      parsed.mode != "gemm-f32" && parsed.mode != "attn-rel-decode" &&
+      parsed.mode != "depth-mix" && parsed.mode != "short-conv" && parsed.mode != "elementwise")
     fail("unknown measurement mode '" + parsed.mode + "'");
   for (int index = 2; index < argc; ++index) {
     const std::string flag = argv[index];
@@ -239,7 +248,8 @@ quant_format format(const std::string& name) {
   if (name == "q8_0") return {LARCH_Q8_0, 32, 34};
   if (name == "q4_0") return {LARCH_Q4_0, 32, 18};
   if (name == "q5_0") return {LARCH_Q5_0, 32, 22};
-  fail("--format must be one of: q3_k q4_k q5_k q6_k q8_0 q4_0 q5_0");
+  if (name == "nvfp4") return {LARCH_NVFP4, 64, 36};
+  fail("--format must be one of: q3_k q4_k q5_k q6_k q8_0 q4_0 q5_0 nvfp4");
 }
 
 double bytes_per_ns(uint64_t bytes, uint64_t elapsed_ns) {
@@ -763,16 +773,157 @@ void run_add(const arguments& parsed) {
               double(elapsed_ns) / 1e3 / double(iterations));
 }
 
-void run_gemm(const arguments& parsed) {
+// inkling2's depth mix: --states f32 [rows, d] states and --queries queries; reports the bytes it must move (each
+// state read once, the output written once) a second.
+void run_depth_mix(const arguments& parsed) {
+  require_only(parsed, {"--device", "--rows", "--states", "--queries", "--d", "--iterations"});
+  const uint64_t ordinal = bounded(parsed, "--device", 0, std::numeric_limits<int32_t>::max());
+  const uint64_t rows = bounded(parsed, "--rows", 1, 8192), n = bounded(parsed, "--states", 1, 16);
+  const uint64_t q = bounded(parsed, "--queries", 1, 4), d = bounded(parsed, "--d", 1, kMaxDimension);
+  const uint64_t iterations = bounded(parsed, "--iterations", 1, kMaxIterations);
+  const uint64_t state_bytes = n * rows * d * 4, query_bytes = q * d * 4, out_bytes = rows * q * d * 4;
+  session run(ordinal);
+  larch_buffer* s_buffer = run.allocate(state_bytes, "depth-mix states");
+  larch_buffer* q_buffer = run.allocate(query_bytes, "depth-mix queries");
+  larch_buffer* o_buffer = run.allocate(out_bytes, "depth-mix out");
+  run.zero(s_buffer, state_bytes, "depth-mix states upload");
+  run.zero(q_buffer, query_bytes, "depth-mix queries upload");
+  run.sync("depth-mix setup");
+  const int64_t N = int64_t(n), R = int64_t(rows), Q = int64_t(q), D = int64_t(d);
+  const larch_tensor st = tensor(s_buffer, LARCH_F32, 3, {N, R, D}, {R * D, D, 1});
+  const larch_tensor qt = tensor(q_buffer, LARCH_F32, 2, {Q, D}, {D, 1});
+  const larch_tensor ot = tensor(o_buffer, LARCH_F32, 3, {R, Q, D}, {Q * D, D, 1});
+  check(larch_depth_mix(run.stream, &st, &qt, &ot), run.device, "depth-mix warmup");
+  run.sync("depth-mix warmup");
+  const uint64_t elapsed_ns = gpu_elapsed(run, [&] {
+    for (uint64_t i = 0; i < iterations; ++i) check(larch_depth_mix(run.stream, &st, &qt, &ot), run.device, "depth_mix");
+  });
+  std::printf("mode=depth-mix device=%llu rows=%llu states=%llu queries=%llu d=%llu iterations=%llu gpu_ns=%llu "
+              "gbps=%.6f\n",
+              static_cast<unsigned long long>(ordinal), static_cast<unsigned long long>(rows),
+              static_cast<unsigned long long>(n), static_cast<unsigned long long>(q), static_cast<unsigned long long>(d),
+              static_cast<unsigned long long>(iterations), static_cast<unsigned long long>(elapsed_ns),
+              bytes_per_ns((state_bytes + out_bytes) * iterations, elapsed_ns));
+}
+
+// inkling2's short convolution after attention: --rows rows split evenly over --seqs sequences (each its own
+// slot), 4 taps over --c channels, f16 x, the f32 residual added, f32 out; reports the bytes of x, the residual
+// and out a second.
+void run_short_conv(const arguments& parsed) {
+  require_only(parsed, {"--device", "--rows", "--seqs", "--c", "--iterations"});
+  const uint64_t ordinal = bounded(parsed, "--device", 0, std::numeric_limits<int32_t>::max());
+  const uint64_t rows = bounded(parsed, "--rows", 1, 8192), seqs = bounded(parsed, "--seqs", 1, rows);
+  const uint64_t c = bounded(parsed, "--c", 1, 65536), iterations = bounded(parsed, "--iterations", 1, kMaxIterations);
+  if (rows % seqs) fail("--rows must be a multiple of --seqs");
+  constexpr int64_t taps = 4;
+  const uint64_t x_bytes = rows * c * 2, w_bytes = c * taps * 4, res_bytes = rows * c * 4, state_bytes = seqs * (taps - 1) * c * 2;
+  session run(ordinal);
+  larch_buffer* x_buffer = run.allocate(x_bytes, "short-conv x");
+  larch_buffer* w_buffer = run.allocate(w_bytes, "short-conv w");
+  larch_buffer* r_buffer = run.allocate(res_bytes, "short-conv residual");
+  larch_buffer* o_buffer = run.allocate(res_bytes, "short-conv out");
+  larch_buffer* s_buffer = run.allocate(state_bytes, "short-conv state");
+  larch_buffer* i_buffer = run.allocate(seqs * 8, "short-conv slots and lens");
+  for (auto [b, n] : {std::pair{x_buffer, x_bytes}, {w_buffer, w_bytes}, {r_buffer, res_bytes}, {s_buffer, state_bytes}})
+    run.zero(b, n, "short-conv upload");
+  std::vector<int32_t> ints(seqs * 2);
+  for (uint64_t s = 0; s < seqs; ++s) ints[s] = int32_t(s), ints[seqs + s] = int32_t(rows / seqs);
+  run.upload(i_buffer, ints.data(), seqs * 8, "short-conv slots and lens upload");
+  run.sync("short-conv setup");
+  const int64_t R = int64_t(rows), C = int64_t(c), S = int64_t(seqs);
+  const larch_tensor x = tensor(x_buffer, LARCH_F16, 2, {R, C}, {C, 1}), w = tensor(w_buffer, LARCH_F32, 2, {C, taps}, {taps, 1});
+  const larch_tensor res = tensor(r_buffer, LARCH_F32, 2, {R, C}, {C, 1}), out = tensor(o_buffer, LARCH_F32, 2, {R, C}, {C, 1});
+  const larch_tensor slots = tensor(i_buffer, LARCH_I32, 1, {S}, {1});
+  larch_tensor lens = tensor(i_buffer, LARCH_I32, 1, {S}, {1});
+  lens.offset = seqs * 4;
+  const larch_conv_state state = {s_buffer, uint32_t(seqs), 1, 0, uint32_t(taps), uint32_t(c)};
+  const auto call = [&] { return larch_short_conv(run.stream, &x, &w, nullptr, &res, &state, 0, &slots, &lens, nullptr, &out); };
+  check(call(), run.device, "short-conv warmup");
+  run.sync("short-conv warmup");
+  const uint64_t elapsed_ns = gpu_elapsed(run, [&] {
+    for (uint64_t i = 0; i < iterations; ++i) check(call(), run.device, "short_conv");
+  });
+  std::printf("mode=short-conv device=%llu rows=%llu seqs=%llu c=%llu iterations=%llu gpu_ns=%llu gbps=%.6f\n",
+              static_cast<unsigned long long>(ordinal), static_cast<unsigned long long>(rows),
+              static_cast<unsigned long long>(seqs), static_cast<unsigned long long>(c),
+              static_cast<unsigned long long>(iterations), static_cast<unsigned long long>(elapsed_ns),
+              bytes_per_ns((x_bytes + 2 * res_bytes) * iterations, elapsed_ns));
+}
+
+// inkling2's element-wise entries at the model's shapes (handoff C7): softcap on f32 [rows, d] in place; loop_gate
+// with f32 x, msg, gain and forget [rows, d]; situ_mul on f32 gate-up [rows, 8, 2 d] with expert scales into f16
+// [rows, 8, d]; clip_norm on f16 [rows, 24, d] in place with per-head scales and log positions (Q on a full
+// layer). Reports the bytes each call must read and write a second.
+void run_elementwise(const arguments& parsed) {
+  require_only(parsed, {"--device", "--op", "--rows", "--d", "--iterations"});
+  const uint64_t ordinal = bounded(parsed, "--device", 0, std::numeric_limits<int32_t>::max());
+  const std::string& op = required(parsed, "--op");
+  const uint64_t rows = bounded(parsed, "--rows", 1, 8192), d = bounded(parsed, "--d", 1, 1u << 20);
+  const uint64_t iterations = bounded(parsed, "--iterations", 1, kMaxIterations);
+  constexpr uint64_t slots = 8, experts = 128, heads = 24;
+  const int64_t R = int64_t(rows), D = int64_t(d), J = int64_t(slots), H = int64_t(heads);
+  session run(ordinal);
+  std::vector<larch_buffer*> owned;
+  const auto buffer = [&](uint64_t bytes) {
+    larch_buffer* b = run.allocate(bytes, "elementwise buffer");
+    run.zero(b, bytes, "elementwise upload");
+    owned.push_back(b);
+    return b;
+  };
+  std::function<larch_status()> call;
+  uint64_t moved = 0;
+  if (op == "softcap") {
+    const larch_tensor x = tensor(buffer(rows * d * 4), LARCH_F32, 2, {R, D}, {D, 1});
+    call = [&run, x] { return larch_softcap(run.stream, &x, 30.0f, &x); };
+    moved = 2 * rows * d * 4;
+  } else if (op == "loop-gate") {
+    std::vector<larch_tensor> t;
+    for (int i = 0; i < 4; ++i) t.push_back(tensor(buffer(rows * d * 4), LARCH_F32, 2, {R, D}, {D, 1}));
+    call = [&run, t] { return larch_loop_gate(run.stream, &t[0], &t[1], &t[2], &t[3], &t[0]); };
+    moved = 5 * rows * d * 4;
+  } else if (op == "situ-mul") {
+    const larch_tensor gu = tensor(buffer(rows * slots * 2 * d * 4), LARCH_F32, 3, {R, J, 2 * D}, {J * 2 * D, 2 * D, 1});
+    const larch_tensor ids = tensor(buffer(rows * slots * 4), LARCH_I32, 2, {R, J}, {J, 1});
+    const larch_tensor scale = tensor(buffer(experts * 4), LARCH_F32, 1, {int64_t(experts)}, {1});
+    const larch_tensor out = tensor(buffer(rows * slots * d * 2), LARCH_F16, 3, {R, J, D}, {J * D, D, 1});
+    call = [&run, gu, ids, scale, out] { return larch_situ_mul(run.stream, &gu, &ids, &scale, 1.0f, 1.0f, &out); };
+    moved = rows * slots * (2 * d * 4 + d * 2);
+  } else if (op == "clip-norm") {
+    const larch_tensor x = tensor(buffer(rows * heads * d * 2), LARCH_F16, 3, {R, H, D}, {H * D, D, 1});
+    const larch_tensor scale = tensor(buffer(heads * d * 4), LARCH_F32, 2, {H, D}, {D, 1});
+    const larch_tensor pos = tensor(buffer(rows * 4), LARCH_I32, 1, {R}, {1});
+    call = [&run, x, scale, pos] { return larch_clip_norm(run.stream, &x, &scale, 1.0f, &pos, 128, 0.1f, &x); };
+    moved = 2 * rows * heads * d * 2;
+  } else {
+    fail("--op must be softcap, loop-gate, situ-mul or clip-norm");
+  }
+  run.sync("elementwise setup");
+  check(call(), run.device, "elementwise warmup");
+  run.sync("elementwise warmup");
+  const uint64_t elapsed_ns = gpu_elapsed(run, [&] {
+    for (uint64_t i = 0; i < iterations; ++i) check(call(), run.device, "elementwise");
+  });
+  std::printf("mode=elementwise device=%llu op=%s rows=%llu d=%llu iterations=%llu gpu_ns=%llu us_per_call=%.3f "
+              "gbps=%.6f\n",
+              static_cast<unsigned long long>(ordinal), op.c_str(), static_cast<unsigned long long>(rows),
+              static_cast<unsigned long long>(d), static_cast<unsigned long long>(iterations),
+              static_cast<unsigned long long>(elapsed_ns), double(elapsed_ns) / 1000.0 / double(iterations),
+              bytes_per_ns(moved * iterations, elapsed_ns));
+}
+
+// gemm: larch_gemm on f16; gemm-f32: larch_gemm_ex on f32 (Inkling's router and controllers), c = a b^T both.
+void run_gemm(const arguments& parsed, bool f32) {
   require_only(parsed, {"--device", "--m", "--n", "--k", "--iterations"});
   const uint64_t ordinal = bounded(parsed, "--device", 0, std::numeric_limits<int32_t>::max());
   const uint64_t m = bounded(parsed, "--m", 1, kMaxDimension);
   const uint64_t n = bounded(parsed, "--n", 1, kMaxDimension);
   const uint64_t k = bounded(parsed, "--k", 1, kMaxDimension);
   const uint64_t iterations = bounded(parsed, "--iterations", 1, kMaxIterations);
-  const uint64_t a_bytes = product(product(m, k, "gemm A elements"), 2, "gemm A bytes");
-  const uint64_t b_bytes = product(product(n, k, "gemm B elements"), 2, "gemm B bytes");
-  const uint64_t c_bytes = product(product(m, n, "gemm C elements"), 2, "gemm C bytes");
+  const uint64_t width = f32 ? 4 : 2;
+  const larch_dtype dtype = f32 ? LARCH_F32 : LARCH_F16;
+  const uint64_t a_bytes = product(product(m, k, "gemm A elements"), width, "gemm A bytes");
+  const uint64_t b_bytes = product(product(n, k, "gemm B elements"), width, "gemm B bytes");
+  const uint64_t c_bytes = product(product(m, n, "gemm C elements"), width, "gemm C bytes");
 
   session run(ordinal);
   larch_buffer* a_buffer = run.allocate(a_bytes, "gemm A");
@@ -783,17 +934,20 @@ void run_gemm(const arguments& parsed) {
   run.zero(c_buffer, c_bytes, "gemm C upload");
   run.sync("gemm setup");
 
-  const larch_tensor a = tensor(a_buffer, LARCH_F16, 2, {dimension(m, "--m"), dimension(k, "--k")},
+  const larch_tensor a = tensor(a_buffer, dtype, 2, {dimension(m, "--m"), dimension(k, "--k")},
                                  {dimension(k, "--k"), 1});
-  const larch_tensor b = tensor(b_buffer, LARCH_F16, 2, {dimension(n, "--n"), dimension(k, "--k")},
+  const larch_tensor b = tensor(b_buffer, dtype, 2, {dimension(n, "--n"), dimension(k, "--k")},
                                  {dimension(k, "--k"), 1});
-  const larch_tensor c = tensor(c_buffer, LARCH_F16, 2, {dimension(m, "--m"), dimension(n, "--n")},
+  const larch_tensor c = tensor(c_buffer, dtype, 2, {dimension(m, "--m"), dimension(n, "--n")},
                                  {dimension(n, "--n"), 1});
-  check(larch_gemm(run.stream, &a, &b, nullptr, &c, 1.0f, 0.0f), run.device, "gemm warmup");
+  const auto call = [&] {
+    return f32 ? larch_gemm_ex(run.stream, &a, &b, &c, 0, 1, 1.0f, 0.0f)
+               : larch_gemm(run.stream, &a, &b, nullptr, &c, 1.0f, 0.0f);
+  };
+  check(call(), run.device, "gemm warmup");
   run.sync("gemm warmup");
   const uint64_t elapsed_ns = gpu_elapsed(run, [&] {
-    for (uint64_t iteration = 0; iteration < iterations; ++iteration)
-      check(larch_gemm(run.stream, &a, &b, nullptr, &c, 1.0f, 0.0f), run.device, "larch_gemm");
+    for (uint64_t iteration = 0; iteration < iterations; ++iteration) check(call(), run.device, "gemm");
   });
   const uint64_t operations = product(product(product(product(m, n, "gemm operations"), k, "gemm operations"),
                                               2, "gemm operations"), iterations, "gemm operations");
@@ -801,9 +955,9 @@ void run_gemm(const arguments& parsed) {
       sum(sum(a_bytes, b_bytes, "gemm logical bytes"), c_bytes, "gemm logical bytes");
   const uint64_t logical_bytes = product(logical_bytes_per_iteration, iterations, "gemm logical bytes");
   const double logical_tflops = static_cast<double>(operations) / static_cast<double>(elapsed_ns) / 1000.0;
-  std::printf("mode=gemm device=%llu m=%llu n=%llu k=%llu iterations=%llu gpu_ns=%llu logical_tflops=%.6f "
+  std::printf("mode=%s device=%llu m=%llu n=%llu k=%llu iterations=%llu gpu_ns=%llu logical_tflops=%.6f "
               "logical_read_write_gbps=%.6f\n",
-              static_cast<unsigned long long>(ordinal), static_cast<unsigned long long>(m),
+              f32 ? "gemm-f32" : "gemm", static_cast<unsigned long long>(ordinal), static_cast<unsigned long long>(m),
               static_cast<unsigned long long>(n), static_cast<unsigned long long>(k),
               static_cast<unsigned long long>(iterations), static_cast<unsigned long long>(elapsed_ns), logical_tflops,
               bytes_per_ns(logical_bytes, elapsed_ns));
@@ -855,9 +1009,16 @@ void run_linear(const arguments& parsed) {
               flops / double(elapsed_ns) / 1000.0);
 }
 
-void run_attention(const arguments& parsed) {
-  require_only(parsed, {"--device", "--rows", "--seq-len", "--heads", "--kv-heads", "--head-dim", "--splits",
-                        "--scale", "--iterations"});
+// attn-decode: larch_attn_decode; attn-rel-decode: larch_attn_rel's decode form at the same shape, with inkling2's
+// relative bias (n_rel 32, extent 1,024), sinks and --window.
+void run_attention(const arguments& parsed, bool rel) {
+  if (rel)
+    require_only(parsed, {"--device", "--rows", "--seq-len", "--heads", "--kv-heads", "--head-dim", "--splits",
+                          "--scale", "--iterations", "--window"});
+  else
+    require_only(parsed, {"--device", "--rows", "--seq-len", "--heads", "--kv-heads", "--head-dim", "--splits",
+                          "--scale", "--iterations"});
+  const uint64_t window = rel ? bounded(parsed, "--window", 0, 8192) : 0;
   const uint64_t ordinal = bounded(parsed, "--device", 0, std::numeric_limits<int32_t>::max());
   const uint64_t rows = bounded(parsed, "--rows", 1, 16);
   const uint64_t sequence_length = bounded(parsed, "--seq-len", 1, 8192);
@@ -912,13 +1073,26 @@ void run_attention(const arguments& parsed) {
   const larch_tensor seq_lens = tensor(lens_buffer, LARCH_I32, 1, {dimension(rows, "--rows")}, {1});
   const larch_kv_pool pool = {key_buffer, value_buffer, static_cast<uint32_t>(rows * blocks), static_cast<uint32_t>(block_tokens),
                                1, static_cast<uint32_t>(kv_heads), static_cast<uint32_t>(head_dim), LARCH_F16, 0};
-  check(larch_attn_decode(run.stream, &q, &pool, &block_table, &seq_lens, static_cast<uint32_t>(splits), scale, &out),
-        run.device, "attn-decode warmup");
-  run.sync("attn-decode warmup");
+  constexpr int64_t n_rel = 32, extent = 1024;
+  const int64_t r = dimension(rows, "--rows"), h = dimension(heads, "--heads");
+  const uint64_t rel_bytes = uint64_t(r * h * n_rel * 2 + extent * n_rel * 4 + r * h * 4);
+  larch_buffer* rel_buffer = run.allocate(rel_bytes, "attn_rel extras");
+  run.zero(rel_buffer, rel_bytes, "attn_rel extras upload");
+  const larch_tensor rel_q = tensor(rel_buffer, LARCH_F16, 3, {r, h, n_rel}, {h * n_rel, n_rel, 1});
+  larch_tensor rel_w = tensor(rel_buffer, LARCH_F32, 2, {extent, n_rel}, {n_rel, 1}),
+               sink = tensor(rel_buffer, LARCH_F32, 2, {r, h}, {h, 1});
+  rel_w.offset = uint64_t(r * h * n_rel * 2);
+  sink.offset = rel_w.offset + uint64_t(extent * n_rel * 4);
+  const auto call = [&] {
+    return rel ? larch_attn_rel(run.stream, &q, &pool, &block_table, &seq_lens, nullptr, nullptr, &rel_q, &rel_w, &sink,
+                                static_cast<uint32_t>(window), static_cast<uint32_t>(splits), scale, &out)
+               : larch_attn_decode(run.stream, &q, &pool, &block_table, &seq_lens, static_cast<uint32_t>(splits), scale,
+                                   &out);
+  };
+  check(call(), run.device, "attention warmup");
+  run.sync("attention warmup");
   const uint64_t elapsed_ns = gpu_elapsed(run, [&] {
-    for (uint64_t iteration = 0; iteration < iterations; ++iteration)
-      check(larch_attn_decode(run.stream, &q, &pool, &block_table, &seq_lens, static_cast<uint32_t>(splits), scale, &out),
-            run.device, "larch_attn_decode");
+    for (uint64_t iteration = 0; iteration < iterations; ++iteration) check(call(), run.device, "attention");
   });
   const uint64_t kv_bytes_per_iteration =
       product(product(product(product(rows, heads, "attention rows and heads"), sequence_length, "attention positions"), head_dim,
@@ -927,9 +1101,10 @@ void run_attention(const arguments& parsed) {
   const uint64_t logical_kv_bytes = product(kv_bytes_per_iteration, iterations, "attention logical key/value bytes");
   const uint64_t decoded_rows = product(rows, iterations, "attention decoded rows");
   const double rows_per_second = static_cast<double>(decoded_rows) * 1e9 / static_cast<double>(elapsed_ns);
-  std::printf("mode=attn-decode device=%llu rows=%llu seq_len=%llu heads=%llu kv_heads=%llu head_dim=%llu splits=%llu "
+  std::printf("mode=%s device=%llu rows=%llu seq_len=%llu heads=%llu kv_heads=%llu head_dim=%llu splits=%llu "
               "iterations=%llu gpu_ns=%llu logical_kv_gbps=%.6f decoded_rows_per_s=%.6f\n",
-              static_cast<unsigned long long>(ordinal), static_cast<unsigned long long>(rows),
+              rel ? "attn-rel-decode" : "attn-decode", static_cast<unsigned long long>(ordinal),
+              static_cast<unsigned long long>(rows),
               static_cast<unsigned long long>(sequence_length), static_cast<unsigned long long>(heads),
               static_cast<unsigned long long>(kv_heads), static_cast<unsigned long long>(head_dim),
               static_cast<unsigned long long>(splits), static_cast<unsigned long long>(iterations),
@@ -1051,10 +1226,14 @@ int main(int argc, char** argv) {
       else if (parsed.mode == "add") run_add(parsed);
       else if (parsed.mode == "dequant") run_dequant(parsed);
       else if (parsed.mode == "attn-prefill") run_attention_prefill(parsed);
-      else if (parsed.mode == "gemm") run_gemm(parsed);
+      else if (parsed.mode == "gemm") run_gemm(parsed, false);
+      else if (parsed.mode == "gemm-f32") run_gemm(parsed, true);
       else if (parsed.mode == "linear") run_linear(parsed);
       else if (parsed.mode == "sample") run_sample(parsed);
-      else run_attention(parsed);
+      else if (parsed.mode == "depth-mix") run_depth_mix(parsed);
+      else if (parsed.mode == "short-conv") run_short_conv(parsed);
+      else if (parsed.mode == "elementwise") run_elementwise(parsed);
+      else run_attention(parsed, parsed.mode == "attn-rel-decode");
       return 0;
     } catch (const std::exception& error) {
       std::fprintf(stderr, "metal_perf: %s\n", error.what());

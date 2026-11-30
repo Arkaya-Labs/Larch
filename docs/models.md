@@ -13,6 +13,7 @@ covers which ones load, where to get them and their licences.
 | `qwen3moe` | Qwen 3 mixture-of-experts, for example Qwen3 30B-A3B |
 | `qwen35` | Qwen 3.5 |
 | `qwen35moe` | Qwen 3.5 mixture-of-experts, for example Qwen3.5 35B-A3B |
+| `inkling2_loop` | Inkling 2 Mini, on a Mac (Metal) or the CPU; not on NVIDIA or AMD GPUs yet |
 
 Any other architecture is refused when the file loads, with a message naming it. Gemma, Phi,
 DeepSeek and gpt-oss are not supported yet. If you'd like one added,
@@ -23,8 +24,11 @@ DeepSeek and gpt-oss are not supported yet. If you'd like one added,
 Larch loads tensors in F32, F16, Q8_0, Q6_K, Q5_K, Q5_0, Q4_K, Q4_0, Q3_K and Q2_K, so files sold as
 Q4_K_M, Q5_K_M, Q6_K, Q8_0, Q3_K_M and similar load. Q4_K_M is the format most testing happens on.
 
-BF16, Q4_1, Q5_1, the IQ formats and MXFP4 are not supported. A file that uses one of them is refused
-when it loads, with a message naming the type.
+NVFP4 loads on a Mac and the CPU, which is how Inkling 2 Mini's files store their experts. Inkling's
+files also hold a few small BF16 tensors, which load.
+
+Otherwise BF16, Q4_1, Q5_1, the IQ formats and MXFP4 are not supported. A file that uses one of them
+is refused when it loads, with a message naming the type.
 
 ## Where to get models
 
@@ -74,6 +78,8 @@ benchmarks and the codebase use.
 | `m3` | Llama 3.2 1B Instruct, Q4_K_M | 0.8 GB | CPU tests, catalog |
 | `m6` | Llama 3.2 3B Instruct, Q4_K_M | 2.0 GB | Small-GPU benchmarks |
 | `m4`, `m8` | Qwen 2.5 0.5B Instruct, Q4_K_M and Q8_0 | 0.4 to 0.5 GB | Quick tests, parity |
+| `m15` | Inkling 2 Mini, Unsloth's UD-Q4_K_XL | 17.6 GB | Parity on a Mac |
+| `m16` | Inkling 2 Mini, Unsloth's UD-Q4_K_M | 16.6 GB | Parity and speed on a 24 GB Mac |
 
 "Parity" means the model's output was compared token by token with llama.cpp on the same file.
 
