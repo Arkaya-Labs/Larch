@@ -148,6 +148,9 @@ pub(crate) struct Seq {
     /// That state in host memory instead, once [`Scheduler::take_slot`] took its slot; empty
     /// while the step that took it has yet to copy it ([`StepPlan::spills`]).
     pub(crate) host: Option<Vec<u8>>,
+    /// That state on disk instead, once host memory had no room for it ([`Scheduler::spill_room`]);
+    /// its next turn reads it back ([`Scheduler::unspill_state`]).
+    pub(crate) disk: Option<std::fs::File>,
     /// Its last turn ended in tool calls ([`Scheduler::awaits_tools`]): it is back in seconds.
     awaits_tools: bool,
     /// Its KV moved out of the pool instead of going ([`Scheduler::spill_kv`]): `blocks` is
@@ -158,7 +161,31 @@ pub(crate) struct Seq {
     /// turn's end, past the reply the next prompt carries re-rendered; that turn resumes here
     /// ([`Scheduler::resume_at_cut`]) instead of reading its history again. The prefix cache keeps
     /// the same checkpoint only on a block it indexes, which it cannot for every agent's history.
-    pub(crate) cut: Option<(usize, Arc<Vec<u8>>)>,
+    pub(crate) cut: Option<(usize, Held)>,
+}
+
+/// A host-side recurrent state: in host memory, or in a file once host memory had no room.
+#[derive(Debug)]
+pub(crate) enum Held {
+    Ram(Arc<Vec<u8>>),
+    Disk(std::fs::File),
+}
+
+/// `bytes` in a new unnamed file; None where it cannot be written.
+fn to_file(bytes: &[u8]) -> Option<std::fs::File> {
+    use std::io::Write;
+    let mut file = tempfile::tempfile().ok()?;
+    file.write_all(bytes).ok()?;
+    Some(file)
+}
+
+/// What [`to_file`] wrote.
+fn from_file(file: &mut std::fs::File) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, Seek};
+    let mut bytes = Vec::new();
+    file.rewind()?;
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 /// A parked sequence's KV out of the pool: its `blocks` blocks of every layer, as the engine's
@@ -189,6 +216,11 @@ fn diagnostics() -> bool {
 }
 
 impl Seq {
+    /// Whether it holds a recurrent state: in its slot, in host memory or on disk.
+    fn stateful(&self) -> bool {
+        self.state.is_some() || self.host.is_some() || self.disk.is_some()
+    }
+
     /// A carried pin's history: `tokens` with KV, no blocks yet.
     pub(crate) fn of_pin(tokens: Vec<u32>) -> Self {
         Self {
@@ -1890,9 +1922,67 @@ impl Scheduler {
             else {
                 return false;
             };
-            self.drop_parked(session, reclaimed);
+            if !self.state_to_disk(session) {
+                self.drop_parked(session, reclaimed);
+            }
         }
         true
+    }
+
+    /// Parked KV and states on disk now, in bytes, against [`Self::kv_spill_bytes`].
+    fn disk_held(&self) -> usize {
+        let cuts = (self.parked.values().map(|p| &p.cut))
+            .chain(self.reqs.values().map(|r| &r.seq.cut))
+            .filter(|c| matches!(c, Some((_, Held::Disk(_)))))
+            .count();
+        let states = self.parked.values().filter(|p| p.disk.is_some()).count() + cuts;
+        (self.kv_spilled_blocks().saturating_mul(self.kv_block_bytes))
+            .saturating_add(states.saturating_mul(self.state_size))
+    }
+
+    /// Moves `session`'s parked state from host memory to a file, so host memory makes room
+    /// without its history going: 64 MB at SSD speed against reading 20k tokens again. False,
+    /// changing nothing, where [`Self::kv_spill_bytes`] has no room or the file cannot be written.
+    fn state_to_disk(&mut self, session: u64) -> bool {
+        if self.disk_held().saturating_add(self.state_size) > self.kv_spill_bytes {
+            return false;
+        }
+        let p = self.parked.get_mut(&session).expect("parked");
+        let Some(file) = to_file(p.host.as_ref().expect("a state in host memory")) else {
+            return false;
+        };
+        p.host = None;
+        p.disk = Some(file);
+        if diagnostics() {
+            eprintln!("larch_state_disk,out,{session}");
+        }
+        true
+    }
+
+    /// Reads the parked state of request `id`'s session back from disk into host memory, before
+    /// its start counts on it. A file that cannot be read drops the parked sequence whole, so the
+    /// turn reads its history again rather than resume from a state it does not have.
+    fn unspill_state(&mut self, id: u64, reclaimed: &mut u32) {
+        let session = self.reqs[&id].session;
+        let Some(p) = self.parked.get_mut(&session) else {
+            return;
+        };
+        let Some(mut file) = p.disk.take() else {
+            return;
+        };
+        match from_file(&mut file) {
+            Ok(state) => p.host = Some(state),
+            Err(_) => {
+                eprintln!(
+                    "larch: a parked state could not be read back from disk; its history is read again"
+                );
+                let slot = self.drop_parked(session, reclaimed);
+                self.free_slots.extend(slot);
+            }
+        }
+        if diagnostics() {
+            eprintln!("larch_state_disk,in,{session}");
+        }
     }
 
     /// Parked KV out of the pool now, in blocks.
@@ -1912,14 +2002,14 @@ impl Scheduler {
     fn spill_kv(&mut self, session: u64) -> bool {
         let p = &self.parked[&session];
         let n = p.blocks.len();
-        let held = self.kv_spilled_blocks() + n;
         if self.kv_block_bytes == 0
             || n == 0
             || p.n_kv == 0
             || p.kv.is_some()
             // Loaded back this step: its blocks hold their KV only once the step's loads ran.
             || self.kv_in.iter().any(|l| l.session == session)
-            || held.saturating_mul(self.kv_block_bytes) > self.kv_spill_bytes
+            || self.disk_held().saturating_add(n.saturating_mul(self.kv_block_bytes))
+                > self.kv_spill_bytes
         {
             return false;
         }
@@ -1968,7 +2058,9 @@ impl Scheduler {
             .take_while(|(a, b)| a == b)
             .count();
         let Some(at) = (p.cut.as_ref()).map(|c| c.0).filter(|&at| {
-            (p.state.is_some() || p.host.as_ref().is_some_and(|h| !h.is_empty()))
+            (p.state.is_some()
+                || p.host.as_ref().is_some_and(|h| !h.is_empty())
+                || p.disk.is_some())
                 && p.generation == self.generation
                 && p.namespace == ns
                 && lcp < p.n_kv
@@ -1981,25 +2073,35 @@ impl Scheduler {
             eprintln!("larch_resume_at_cut,{session},{lcp},{},{at}", p.n_kv);
         }
         let p = self.parked.get_mut(&session).expect("parked");
-        let (_, state) = p.cut.take().expect("cut");
+        let state = match p.cut.take().expect("cut").1 {
+            Held::Ram(state) => Arc::unwrap_or_clone(state),
+            Held::Disk(mut file) => match from_file(&mut file) {
+                Ok(state) => state,
+                // Its parked state at the end still stands; only this way back is lost.
+                Err(_) => {
+                    eprintln!("larch: a checkpoint could not be read back from disk");
+                    return;
+                }
+            },
+        };
         if p.kv.is_some() {
             p.n_kv = at;
         } else {
             truncate(&mut self.blocks, p, at);
         }
         p.tokens.truncate(at);
-        p.host = Some(Arc::unwrap_or_clone(state));
+        p.host = Some(state);
+        p.disk = None;
         self.free_slots.extend(p.state.take());
     }
 
     /// Request `id`'s own checkpoint at `n` tokens ([`Self::cut_saves`]), copied from its state
     /// slot: kept on its sequence, one per state slot whatever [`Self::spill_bytes`] says (as much
     /// host memory as the slots' own states: 0.585 GB on the M5's q36 load), more while it has
-    /// room beside the parked states in host memory; and offered to the prefix cache where `n`
-    /// ends a block it indexes. At 8 agents there, the spill budget alone (a quarter of the
-    /// memory free at load) kept 63 of 82, and 15 of the 19 left out read their history again.
-    // ponytail: in host memory while its sequence's KV is on disk; write it to the KV's file if a
-    // bench shows swap growing with the agents.
+    /// room beside the parked states in host memory, the rest on disk within
+    /// [`Self::kv_spill_bytes`]; and offered to the prefix cache where `n` ends a block it indexes.
+    /// At 8 agents there, the spill budget alone (a quarter of the memory free at load) kept 63 of
+    /// 82, and 15 of the 19 left out read their history again.
     pub(crate) fn keep_cut(&mut self, id: u64, n: usize, state: Vec<u8>) {
         let Some(r) = self.reqs.get(&id) else {
             return;
@@ -2016,7 +2118,10 @@ impl Scheduler {
                     .filter(|o| o.id != id)
                     .map(|o| &o.seq.cut),
             )
-            .filter_map(|c| c.as_ref().map(|(_, c)| c.len()));
+            .filter_map(|c| match c {
+                Some((_, Held::Ram(c))) => Some(c.len()),
+                _ => None,
+            });
         let (cuts, bytes) = others.fold((0, 0), |(n, b), len| (n + 1, b + len));
         let room =
             cuts < self.state_slots as usize || hosts + bytes + state.len() <= self.spill_bytes;
@@ -2027,8 +2132,17 @@ impl Scheduler {
         if diagnostics() {
             eprintln!("larch_cut_kept,{},{n},{room}", r.session);
         }
-        if room {
-            self.reqs.get_mut(&id).expect("request").seq.cut = Some((n, state));
+        // Past host memory's room it goes to disk, within the KV's disk budget, rather than leave
+        // the agent to read its history again.
+        let held = match room {
+            true => Some(Held::Ram(state)),
+            false if self.disk_held().saturating_add(state.len()) <= self.kv_spill_bytes => {
+                to_file(&state).map(Held::Disk)
+            }
+            false => None,
+        };
+        if let Some(held) = held {
+            self.reqs.get_mut(&id).expect("request").seq.cut = Some((n, held));
         }
     }
 
@@ -2053,7 +2167,7 @@ impl Scheduler {
         let lcp = (p.tokens.iter().zip(&r.seq.tokens))
             .take_while(|(a, b)| a == b)
             .count();
-        let recurrent = p.state.is_some() || p.host.is_some();
+        let recurrent = p.stateful();
         let useful = p.generation == self.generation
             && p.namespace == ns
             && if recurrent {
@@ -2197,7 +2311,7 @@ impl Scheduler {
             }
             let p = self.parked.get_mut(&session).expect("parked");
             // A recurrent state stands at the sequence's end: such a sequence goes whole.
-            let take = match p.state.is_some() || p.host.is_some() {
+            let take = match p.stateful() {
                 true => p.blocks.len(),
                 false => (need - self.blocks.free.len()).min(p.blocks.len()),
             };
@@ -2893,7 +3007,8 @@ impl Scheduler {
             {
                 return false;
             }
-            // KV moved out of the pool comes back first, so the start below reuses it.
+            // KV and a state moved out of the pool come back first, so the start below reuses them.
+            self.unspill_state(id, &mut plan.n_reclaimed);
             self.resume_at_cut(id);
             if !self.unspill_kv(id, &mut plan.n_reclaimed) {
                 return false;
@@ -3106,7 +3221,7 @@ impl Scheduler {
         };
         // A recurrent state stands at the parked sequence's end: all of it or none.
         let session_reuse = match parked {
-            Some(p) if (p.state.is_some() || p.host.is_some()) && session_reuse < p.n_kv => 0,
+            Some(p) if p.stateful() && session_reuse < p.n_kv => 0,
             _ => session_reuse,
         };
         let mut chain = if self.eligible(r) {
@@ -3832,12 +3947,15 @@ mod tests {
                 );
                 assert!(r.seq.state.is_none(), "a request holds a parked state");
                 assert!(r.seq.host.is_none(), "a request holds a parked state");
+                assert!(r.seq.disk.is_none(), "a request holds a parked state");
                 slots.extend(r.state_slot);
                 slots.extend(r.snap);
             }
             for p in self.parked.values() {
                 // In its slot or in host memory, never both.
-                let homes = usize::from(p.state.is_some()) + usize::from(p.host.is_some());
+                let homes = usize::from(p.state.is_some())
+                    + usize::from(p.host.is_some())
+                    + usize::from(p.disk.is_some());
                 assert_eq!(homes, usize::from(self.state_slots > 0), "a parked state");
                 slots.extend(p.state);
             }
@@ -7341,8 +7459,16 @@ mod tests {
         }
     }
 
+    /// Eight agents on four state slots: the parked states past the slots outgrow host memory's
+    /// budget (one history's state here) and go to disk instead of taking their histories along.
+    #[test]
+    fn agents_past_the_slots_park_their_states_on_disk() {
+        concurrent_agents_on_a_hybrid(4);
+    }
+
     fn concurrent_agents_on_a_hybrid(slots: u32) {
-        let limits = lim(Policy::DecodeFirst, 8, 2048, 0.99);
+        // The engine serves at most as many sequences at once as it has state slots.
+        let limits = lim(Policy::DecodeFirst, slots.min(8) as _, 2048, 0.99);
         let system = conversation(0, 2048);
         let history = |c: u32, turns: usize| {
             let mut h = system.clone();
