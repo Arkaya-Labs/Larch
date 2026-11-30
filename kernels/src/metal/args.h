@@ -206,7 +206,6 @@ static inline u32 st_splits(u32 n, u32 k, u32 cores) {
 #define ATTN_FLASH_ROWS256 16
 #define ATTN_FLASH_SG 4
 #define ATTN_FLASH_BLOCK 16
-#define ATTN_FEW_ROWS 16  // attn_prefill calls of at most this many rows take split-K (backend.mm)
 
 /// Attention's tensor strides and geometry; split-K decode also uses splits and partial_stride, and flash
 /// prefill bounds its rows by q_rows.

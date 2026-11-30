@@ -200,11 +200,6 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
     // kv_pool_fraction` still sets it). At 0.85 the 35B MoE on a 24 GB Mac left 121 MB of the
     // pool's room unused while four agents' turns lost their history (29 Nov 2026).
     load.kv_pool_fraction = larch_engine::DOC_POOL_FRACTION;
-    // KV stays in f16 pages even where the pool holds fewer agents' contexts than q8_0 pages
-    // would (LARCH_KV_DTYPE=q8_0 chooses those): Metal's NAX prompt attention reads f16 pages
-    // only, 69 ms a layer call against 290 ms on q8_0 pages at 1,600 rows over 20k positions
-    // (M5, the 35B MoE, 29 Nov 2026), and the agents past the pool wait on disk (below).
-    // Revisit when a NAX kernel reads q8_0 pages.
     // Agents take turns, so the pool is short of the waiting ones while others run: their KV moves
     // to disk instead of going, and comes back for their next turn.
     load.kv_spill_bytes = KV_SPILL_BYTES;

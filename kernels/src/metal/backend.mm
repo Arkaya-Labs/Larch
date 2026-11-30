@@ -64,12 +64,9 @@ struct kernels {
   // The simdgroup-matrix kernels for GPUs without the tensor API; nil when LARCH_METAL_SIMD_KERNELS=0.
   id<MTLComputePipelineState> gemm_qs[DTYPES], mmvq_id_mm_sg[DTYPES];
   id<MTLComputePipelineState> attn_flash_sg[3];  // head_dim up to 64, 128 and 256
-  // The q8_0 pages' kernels (larch.h larch_kv_pool): kv_write and the attention readers, which take them in place.
-  // Flash prefill takes attn_flash_q8 where attn_flash runs (the tensor API), else attn_flash_sg_q8; nil as they are.
-  id<MTLComputePipelineState> kv_write_q8, attn_q8, attn_split_q8, attn_flash_q8[3], attn_flash_sg_q8[3];
   id<MTLComputePipelineState> gemm, gemv, gemm_tensor, gemm_tensor_deep, rmsnorm, qk_norm, rope, silu_mul, add, kv_write, attn, attn_split,
       attn_split_reduce, sp_copy, sp_penalty, sp_part, sp_merge, moe_route, moe_group, moe_gather, moe_reduce,
-      sigmoid_mul, gdn_conv, gdn, gdn1, layernorm, gelu, rope_multi, draft_conv, attn_in, moe_down_tail, attn_in_q8;
+      sigmoid_mul, gdn_conv, gdn, gdn1, layernorm, gelu, rope_multi, draft_conv, attn_in, moe_down_tail;
   id<MTLComputePipelineState> attn_full_sg[2], attn_full_nax;  // head_dim 64 and 72; NAX 64, nil without the tensor API
   // Paged prefill attention on NAX fragments, head_dim exactly 64, 128 and 256 (attn_full_nax.metal); nil without
   // macOS 26.2 and the tensor API, or with LARCH_METAL_ATTN_NAX=0
@@ -511,13 +508,10 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
     k.silu_mul = pipe("vv_silu_mul", 256);
     k.add = pipe("vv_add", 256);
     k.kv_write = pipe("vv_kv_write", 256);
-    k.kv_write_q8 = pipe("vv_kv_write_q8", 256);
     k.sp_copy = pipe("vv_sp_copy", 256);
     k.sp_penalty = pipe("vv_sp_penalty", 256);
     k.attn = pipe("vv_attn", 32);
     k.attn_split = pipe("vv_attn_split", 32);
-    k.attn_q8 = pipe("vv_attn_q8", 32);
-    k.attn_split_q8 = pipe("vv_attn_split_q8", 32);
     k.attn_split_reduce = pipe("vv_attn_split_reduce", 32);
     k.sp_part = pipe("vv_sp_part", SP_THREADS);
     k.sp_merge = pipe("vv_sp_merge", 32);  // sized from its pipeline, in whole simdgroups
@@ -532,7 +526,6 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
     k.draft_conv = pipe("vv_draft_conv", 256);  // each
     k.attn_in = pipe("vv_attn_in", 256);
     k.moe_down_tail = pipe("vv_moe_down_tail", 256);  // each
-    k.attn_in_q8 = pipe("vv_attn_in_q8", 256);
     // MLX attention's constants: no mask, causal, sinks, window or lse; unaligned, so the last query and key
     // blocks always take the bounds-checked loads (a uniform branch per block, nothing on whole blocks).
     MTLFunctionConstantValues* dense = [MTLFunctionConstantValues new];
@@ -569,17 +562,12 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
     k.gdn1 = pipe("vv_gdn1", 32 * GDN_SG);
     for (int wide = 0; wide < 2 && fed.gdn_chunk; ++wide)
       k.gdn_chunk[wide] = opt("vv_gdn_chunk" + std::to_string(64 << wide), 32 * GDN_SG);
-    for (int wide = 0; wide < 3 && tensor_capable && !tensor_off; ++wide) {  // nil keeps vv_attn
+    for (int wide = 0; wide < 3 && tensor_capable && !tensor_off; ++wide)  // nil keeps vv_attn
       k.attn_flash[wide] = opt("vv_attn_flash" + std::to_string(64 << wide), ATTN_FLASH_SG * 32);
-      k.attn_flash_q8[wide] = opt("vv_attn_flash" + std::to_string(64 << wide) + "_q8", ATTN_FLASH_SG * 32);
-    }
-    for (int wide = 0; wide < 3 && fed.simd_kernels; ++wide) {  // nil keeps vv_attn
+    for (int wide = 0; wide < 3 && fed.simd_kernels; ++wide)  // nil keeps vv_attn
       k.attn_flash_sg[wide] = opt("vv_attn_flash_sg" + std::to_string(64 << wide), ATTN_FLASH_SG * 32);
-      k.attn_flash_sg_q8[wide] = opt("vv_attn_flash_sg" + std::to_string(64 << wide) + "_q8", ATTN_FLASH_SG * 32);
-    }
     if (st) return st;
     if (k.attn.threadExecutionWidth != 32 || k.attn_split.threadExecutionWidth != 32 ||
-        k.attn_q8.threadExecutionWidth != 32 || k.attn_split_q8.threadExecutionWidth != 32 ||
         k.attn_split_reduce.threadExecutionWidth != 32)
       return vv_fail(LARCH_ERR_UNSUPPORTED, "Metal: attention SIMD width is not 32");
 
@@ -1747,10 +1735,9 @@ larch_status kv_write(larch_stream* vs, const larch_tensor* k, const larch_tenso
     const auto checked = cpu::check_kv_write(sizer(vs), k, v, slots_i32, pool);
     const view kv = checked.k, vv = checked.v, slots = checked.slots, pk = checked.pool_k, pv = checked.pool_v;
     need(!pk.b->readonly && !pv.b->readonly, "the pool is a read-only wrapped buffer");
-    const bool q8 = pool->dtype == LARCH_Q8_0;  // the dispatch's kv_dtypes admit f16 and q8_0 only
-    each(static_cast<mtl_stream*>(vs), q8 ? ks(vs).kv_write_q8 : ks(vs).kv_write,
+    each(static_cast<mtl_stream*>(vs), ks(vs).kv_write,
          {input(kv), input(vv), input(slots), at(pk), at(pv)}, ew_args{kv.rs, vv.rs, slots.rs, u32(kv.cols)},
-         q8 ? kv.cols / 32 : kv.cols, kv.rows);
+         kv.cols, kv.rows);
   });
 }
 
@@ -1834,13 +1821,11 @@ larch_status fused_attn_in(larch_stream* vs, const larch_tensor* q_in, const lar
     need(!pk.b->readonly && !pv.b->readonly, "the pool is a read-only wrapped buffer");
     const int64_t heads = qo.shape[1], kv_heads = kv.shape[1], hd = qo.shape[2];
     if (hd > ATTN_IN_HD) throw unsupported("head_dim past " + std::to_string(ATTN_IN_HD));
-    // vv_attn_in writes f16 pages, vv_attn_in_q8 q8_0 ones (the dispatch's kv_dtypes admit only these two).
-    const bool q8 = pool->dtype == LARCH_Q8_0;
     const attn_in_args a{qi.rs, qo.rs, g.rs, kv.rs, vv.rs, sl.rs, qn.rs, kn.rs, u32(heads), u32(kv_heads), u32(hd),
                          gate ? 1u : 0u, q_norm ? 1u : 0u, eps, rope_arguments(c.q_rope, p)};
     // As qk_norm: a simdgroup a head, one a threadgroup under 16 rows, up to 8 from 16.
     const int64_t total = heads + kv_heads, per = qo.rows < 16 ? 1 : std::min<int64_t>(total, 8);
-    groups(static_cast<mtl_stream*>(vs), q8 ? ks(vs).attn_in_q8 : ks(vs).attn_in,
+    groups(static_cast<mtl_stream*>(vs), ks(vs).attn_in,
            {input(qi), at(qo), at_or(g, at(qo)), input(kv), input(vv), input(sl), input(ps), input_or(ff, at(ps)),
             input_or(qn, at(ps)), input_or(kn, at(ps)), at(pk), at(pv)},
            a, qo.rows * ((total + per - 1) / per), NSUInteger(per * 32));
@@ -1879,35 +1864,29 @@ void attend(larch_stream* vs, const attn_view& a, const larch_kv_pool* pool, uin
   // ponytail: a batch of many 1-row sequences leaves 31 of 32 tile rows idle; send it to vv_attn if mixed
   // prefill batches show attention in the profile.
   // Without the tensor API, the simdgroup-matrix flash kernel takes the same calls.
-  // q8_0 pages take attn_flash_q8 or the simdgroup kernel, which stage each block and so need no alignment past the
-  // pages' 2 bytes.
   const int wide = pool->head_dim <= 64 ? 0 : pool->head_dim <= 128 ? 1 : 2;
-  const bool q8 = pool->dtype == LARCH_Q8_0;
-  const auto& k = ks(vs);
-  const id<MTLComputePipelineState> flash = q8 ? (k.attn_flash_q8[wide] ? k.attn_flash_q8[wide] : k.attn_flash_sg_q8[wide])
-                                            : k.attn_flash[wide] ? k.attn_flash[wide]
-                                                                 : k.attn_flash_sg[wide];
-  if (prefill && flash_ok && flash && pool->block_tokens == ATTN_FLASH_BLOCK && pool->head_dim % 8 == 0 &&
-      (q8 || (!(a.k.off % 16) && !(a.v.off % 16)))) {
+  const id<MTLComputePipelineState> flash =
+      ks(vs).attn_flash[wide] ? ks(vs).attn_flash[wide] : ks(vs).attn_flash_sg[wide];
+  if (prefill && flash_ok && flash && pool->block_tokens == ATTN_FLASH_BLOCK && pool->head_dim % 8 == 0 && !(a.k.off % 16) &&
+      !(a.v.off % 16)) {
     // Each sequence's rows in tiles: at most one partial tile per sequence.
     // head_dim exactly 64, 128 or 256 on NAX: 64 q rows a tile (32 at 256), K and V read in place, no staging.
     // At 512 rows and 8,192 positions vv_attn_flash took 3.2x MLX's time (21.1 vs 6.5 ms at 16 q / 2 kv heads,
     // d256, M5, 27 Nov).
     if (const id<MTLComputePipelineState> nax = ks(vs).attn_paged_nax[wide];
-        nax && !q8 && pool->head_dim == (64u << wide) && !(a.q.rs % 2) && !(a.out.rs % 2)) {
+        nax && pool->head_dim == (64u << wide) && !(a.q.rs % 2) && !(a.out.rs % 2)) {
       const int64_t tile = wide == 2 ? 32 : 64;
       const int64_t tiles = (a.q.rows + tile - 1) / tile + a.table.rows;
       const bool hm = stream->dev->fed.attn_nax_hm;
       groups(stream, nax, bufs, args, hm ? a.q.shape[1] : tiles, wide == 2 ? 256 : 128, hm ? tiles : a.q.shape[1]);
       return;
     }
-    const bool tensor_api = flash == k.attn_flash[wide] || flash == k.attn_flash_q8[wide];
-    const int64_t tile = wide == 2 && tensor_api ? ATTN_FLASH_ROWS256 : ATTN_FLASH_ROWS;
+    const int64_t tile = wide == 2 && flash == ks(vs).attn_flash[wide] ? ATTN_FLASH_ROWS256 : ATTN_FLASH_ROWS;
     groups(stream, flash, bufs, args, (a.q.rows + tile - 1) / tile + a.table.rows, ATTN_FLASH_SG * 32,
            a.q.shape[1]);
     return;
   }
-  groups(stream, q8 ? ks(vs).attn_q8 : ks(vs).attn, bufs, args, head_groups(a, pool), 32, a.q.rows);
+  groups(stream, ks(vs).attn, bufs, args, head_groups(a, pool), 32, a.q.rows);
 }
 
 uint32_t automatic_attn_splits(const mtl_stream* stream, const attn_view& a, const larch_kv_pool* pool) {
@@ -1950,7 +1929,7 @@ void attend_split_k(larch_stream* vs, const attn_view& a, const larch_kv_pool* p
   const attn_args args{a.q.rs, a.out.rs, a.table.rs, a.lens.rs, a.start.rs, u32(a.q.shape[1]), pool->n_kv_heads,
                        pool->head_dim, pool->block_tokens, u32(a.table.rows), span, split_count, partial_stride, scale,
                        u32(a.q.rows)};
-  groups(mutable_stream, pool->dtype == LARCH_Q8_0 ? ks(vs).attn_split_q8 : ks(vs).attn_split,
+  groups(mutable_stream, ks(vs).attn_split,
          {query, key, value, table, lengths, starts, {mutable_stream->attn_scratch, 0}}, args,
          cpu::mul(head_groups(a, pool), int64_t(split_count)), 32, a.q.rows);
   groups(mutable_stream, ks(vs).attn_split_reduce, {input(arg{mutable_stream->attn_scratch, 0}), output}, args, a.q.shape[1], 32,
@@ -1972,13 +1951,6 @@ larch_status attn_prefill(larch_stream* vs, const larch_tensor* q, const larch_k
                            const larch_tensor* q_lens_i32, float scale, const larch_tensor* out) {
   return run("attn_prefill", [&] {
     const attn_view a = cpu::check_attn_prefill(sizer(vs), q, pool, block_table_i32, q_start_pos_i32, q_lens_i32, out);
-    // A few rows (a hybrid's chunk cut before its snapshot, a prompt's last tokens) take decode's split-K causal
-    // spans, as larch_attn does: flash gives one tile a q head, so 5 rows over 20k positions walked every block on
-    // 16 threadgroups, 0.15-0.25 s a step on the 35B MoE (M5, 29 Nov).
-    if (a.q.rows <= ATTN_FEW_ROWS) {
-      attend_split_k(vs, a, pool, 0, scale, 1);
-      return;
-    }
     attend(vs, a, pool, 1, scale);
   });
 }
@@ -2114,9 +2086,6 @@ static const vv_ops table = {
     .attn_prefill = attn_prefill,
     .qk_norm = qk_norm,
     .sample_prep = sample_prep,
-    // ponytail: no fp8_e4m3 pages. q8_0 is 6 % larger, with an f16 scale per 32 values where fp8 keeps 3 mantissa
-    // bits; add fp8's kv_pages if a workload wants its byte.
-    .kv_dtypes = 1u << LARCH_F16 | 1u << LARCH_Q8_0,
     // ponytail: no Q2_K kernels; add them to the per-dtype kernels when a mixed-expert file must run on Metal.
     .no_weights = 1u << LARCH_Q2_K,
     .mmvq_verify = mmvq_verify,

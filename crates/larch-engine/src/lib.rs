@@ -698,17 +698,10 @@ pub struct EngineOptions {
     pub context_floor: Option<u32>,
     pub kv_pool_fraction: f32,
     /// The KV pool's pages: `DType::F16` (the default), or `DType::Q8_0`, 8 bits a value and an f16
-    /// scale a 32 (larch.h `larch_kv_pool`), 17 / 32 of the bytes, so the same pool holds about 1.9x
-    /// the tokens. A backend without Q8_0 pages (CUDA and HIP today), or a model whose head_dim is
-    /// not a multiple of 32, loads F16 (`engine::kv_dtype`). LARCH_KV_DTYPE (`f16` or `q8_0`)
-    /// initializes it.
+    /// scale a 32 (larch.h `larch_kv_pool`), 17 / 32 of the bytes. Only the CPU device has Q8_0
+    /// pages; a backend without them (Metal, CUDA and HIP), or a model whose head_dim is not a
+    /// multiple of 32, loads F16 (`engine::kv_dtype`).
     pub kv_dtype: DType,
-    /// Where `kv_dtype` is `DType::F16`: a pool of f16 pages that would hold fewer tokens than this
-    /// takes `DType::Q8_0` pages instead, on a backend that has them, so the same memory holds
-    /// about 1.9x the tokens. None (the default) keeps `kv_dtype`. `larch serve` sets it unless
-    /// LARCH_KV_DTYPE chooses: agents resend whole conversations, so a pool short of several of
-    /// them recomputes their history every turn, while a device with room keeps f16's accuracy.
-    pub kv_q8_below: Option<u32>,
     /// The most bytes of parked conversations' KV that may move out of the pool to unnamed files
     /// (the OS's page cache, then disk) instead of being dropped when the pool needs their blocks;
     /// a conversation's next turn loads its KV back instead of computing its history again. 0 (the
@@ -913,11 +906,7 @@ impl EngineOptions {
             max_context: 8192,
             context_floor: None,
             kv_pool_fraction: 0.85,
-            kv_dtype: match std::env::var("LARCH_KV_DTYPE").as_deref() {
-                Ok("q8_0") => DType::Q8_0,
-                _ => DType::F16,
-            },
-            kv_q8_below: None,
+            kv_dtype: DType::F16,
             kv_spill_bytes: 0,
             decode_share: None,
             ring_capacity: larch_records::DEFAULT_CAPACITY,
