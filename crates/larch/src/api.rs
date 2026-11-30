@@ -112,6 +112,9 @@ pub struct GenParams {
     /// `score_ids`; a bad or empty pattern is `InvalidRequest(GRAMMAR_PATTERN)`, one past the
     /// DFA size limit `InvalidRequest(GRAMMAR_SIZE)`.
     pub grammar: Option<Grammar>,
+    /// llama-server's `ignore_eos`: the model's end tokens are never drawn, so the answer runs to
+    /// `max_tokens` (which must then be set), as a like-for-like benchmark against it needs.
+    pub ignore_eos: bool,
 }
 
 impl Default for GenParams {
@@ -136,6 +139,7 @@ impl Default for GenParams {
             score_ids: Vec::new(),
             class: Class::Foreground,
             grammar: None,
+            ignore_eos: false,
         }
     }
 }
@@ -482,7 +486,7 @@ impl Runtime {
             max_tokens,
             stop_tokens: self.tokenizer.eog().to_vec(),
             logprobs: p.logprobs,
-            ignore_eos: false,
+            ignore_eos: p.ignore_eos,
             session: 0,
             keep_kv: false,
             prefix_cache: p.prefix_cache,

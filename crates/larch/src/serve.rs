@@ -1081,6 +1081,9 @@ struct ChatIn {
     chat_template_kwargs: Option<Value>,
     /// Ollama's: `false` turns thinking off; `true` or an effort turns it on.
     think: Option<Value>,
+    /// llama-server's: the answer runs to `max_tokens`, past the model's end token.
+    #[serde(default)]
+    ignore_eos: bool,
 }
 
 impl ChatIn {
@@ -1280,6 +1283,7 @@ fn chat(server: &Server, raw: &[u8], conn: &TcpStream, out: &mut &TcpStream) -> 
         stop: Stop::strings(req.stop),
         grammar,
         stream_thinking: shows,
+        ignore_eos: req.ignore_eos,
         ..GenParams::default()
     };
     let stream = server.generate(tokens, history, p, auto)?;
@@ -1367,6 +1371,9 @@ struct CompletionIn {
     suffix: Option<Value>,
     frequency_penalty: Option<f32>,
     presence_penalty: Option<f32>,
+    /// llama-server's: the answer runs to `max_tokens`, past the model's end token.
+    #[serde(default)]
+    ignore_eos: bool,
 }
 
 /// A string, one string in an array, or token ids.
@@ -1419,6 +1426,7 @@ fn completions(
         seed: req.seed,
         stop: Stop::strings(req.stop),
         hide_thinking: false,
+        ignore_eos: req.ignore_eos,
         ..GenParams::default()
     };
     let stream = server.larch.generate(Prompt::Tokens(tokens), p)?;

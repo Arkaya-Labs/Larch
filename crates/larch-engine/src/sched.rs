@@ -181,8 +181,8 @@ pub(crate) struct KvLoad {
     pub(crate) file: std::fs::File,
 }
 
-/// `LARCH_PREFIX_DIAGNOSTICS=1`: log each parked sequence that goes whole and each state spill
-/// the host budget weighs.
+/// `LARCH_PREFIX_DIAGNOSTICS=1`: log each parked sequence that goes whole, each state spill the
+/// host budget weighs, and each request's span (`larch_request_span`).
 fn diagnostics() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARCH_PREFIX_DIAGNOSTICS").is_ok_and(|v| v == "1"))
@@ -3642,6 +3642,22 @@ impl Scheduler {
     /// touches no KV.
     fn end(&mut self, mut r: Req, end: Result<Finish, EngineError>, now: u64) {
         let span = r.span(end, now);
+        if diagnostics() {
+            // Queue wait is admit - submit, prefill first - admit, decode done - first.
+            eprintln!(
+                "larch_request_span,{},{},{},{},{},{},{},{},{},{}",
+                span.session_id,
+                span.turn_id,
+                span.t_submit_ns,
+                span.t_admit_ns,
+                span.t_first_ns,
+                span.t_done_ns,
+                span.prompt_tokens,
+                span.cached_tokens,
+                span.gen_tokens,
+                span.preemptions
+            );
+        }
         self.tot.finished += u64::from(end.is_ok());
         self.background -= usize::from(r.class == Class::Background);
         let mut completion = r.completion.lock().unwrap_or_else(|e| e.into_inner());
