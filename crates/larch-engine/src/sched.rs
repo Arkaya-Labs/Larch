@@ -1882,7 +1882,7 @@ impl Scheduler {
         }
         let held = |s: &Self| -> usize {
             let hosts = s.parked.values().filter_map(|p| p.host.as_ref());
-            hosts.map(|h| h.len().max(s.state_size)).sum::<usize>() + s.cut_bytes()
+            hosts.map(|h| h.len().max(s.state_size)).sum::<usize>()
         };
         while held(self) + self.state_size > self.spill_bytes {
             let Some(session) =
@@ -1953,13 +1953,6 @@ impl Scheduler {
         }
     }
 
-    /// Host memory the parked sequences' own checkpoints ([`Seq::cut`]) hold.
-    fn cut_bytes(&self) -> usize {
-        (self.parked.values().filter_map(|p| p.cut.as_ref()))
-            .map(|(_, c)| c.len())
-            .sum()
-    }
-
     /// Moves request `id`'s parked hybrid sequence back to its own checkpoint ([`Seq::cut`]) where
     /// its prompt leaves it before its end but past that checkpoint: the KV past it goes (or, out
     /// of the pool, is not loaded back) and the checkpoint becomes its state in host memory, which
@@ -2000,8 +1993,13 @@ impl Scheduler {
     }
 
     /// Request `id`'s own checkpoint at `n` tokens ([`Self::cut_saves`]), copied from its state
-    /// slot: kept on its sequence while [`Self::spill_bytes`] has room beside the parked states in
-    /// host memory, and offered to the prefix cache where `n` ends a block it indexes.
+    /// slot: kept on its sequence, one per state slot whatever [`Self::spill_bytes`] says (as much
+    /// host memory as the slots' own states: 0.585 GB on the M5's q36 load), more while it has
+    /// room beside the parked states in host memory; and offered to the prefix cache where `n`
+    /// ends a block it indexes. At 8 agents there, the spill budget alone (a quarter of the
+    /// memory free at load) kept 63 of 82, and 15 of the 19 left out read their history again.
+    // ponytail: in host memory while its sequence's KV is on disk; write it to the KV's file if a
+    // bench shows swap growing with the agents.
     pub(crate) fn keep_cut(&mut self, id: u64, n: usize, state: Vec<u8>) {
         let Some(r) = self.reqs.get(&id) else {
             return;
@@ -2010,7 +2008,18 @@ impl Scheduler {
         let hosts: usize = (self.parked.values().filter_map(|p| p.host.as_ref()))
             .map(|h| h.len().max(self.state_size))
             .sum();
-        let room = hosts + self.cut_bytes() + state.len() <= self.spill_bytes;
+        // Every other cut held, parked or running; its own earlier one goes for this.
+        let others = (self.parked.values().map(|p| &p.cut))
+            .chain(
+                self.reqs
+                    .values()
+                    .filter(|o| o.id != id)
+                    .map(|o| &o.seq.cut),
+            )
+            .filter_map(|c| c.as_ref().map(|(_, c)| c.len()));
+        let (cuts, bytes) = others.fold((0, 0), |(n, b), len| (n + 1, b + len));
+        let room =
+            cuts < self.state_slots as usize || hosts + bytes + state.len() <= self.spill_bytes;
         let state = Arc::new(state);
         if self.prefix.wants_checkpoint(block) {
             self.prefix.keep_shared(block, state.clone());
@@ -7346,7 +7355,9 @@ mod tests {
         s.configure_prefix_cache(256);
         (s.kv_block_bytes, s.kv_spill_bytes) = (1, usize::MAX);
         s.set_state_slots(slots);
-        (s.state_size, s.spill_bytes) = (1, usize::MAX);
+        // The state spill budget holds a few parked states (1 byte each here), and no checkpoint of
+        // a 10k-token history (4 bytes a token): each agent still keeps its own, one per slot.
+        (s.state_size, s.spill_bytes) = (1, 64);
         let mut t = 0;
         let mut reused = Vec::new();
         for turn in 1..=7 {
