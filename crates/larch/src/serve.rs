@@ -75,6 +75,10 @@ const PING: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 /// MoE model short of memory moves expert layers to host memory before the context halves, so on
 /// a smaller GPU it can cost decode speed; `--set max_context=8192` keeps the old plan.
 const SERVE_CONTEXT: u32 = 32_768;
+/// The most parked KV serve keeps on disk ([`larch_engine::EngineOptions::kv_spill_bytes`]): its
+/// 16 conversations at the 35B's 32k context in f16 pages are 10.7 GB, so the oldest of a full
+/// house go whole. On a 24 GB Mac four agents' KV past the pool is about 1 GB.
+const KV_SPILL_BYTES: usize = 8 << 30;
 /// `/v1/completions`' `max_tokens` when unset, as OpenAI and vLLM have it.
 const COMPLETION_TOKENS: u32 = 16;
 /// How far back `/api/status`'s throughput reaches, in buckets of [`BUCKET_MS`].
@@ -179,8 +183,8 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
         .iter()
         .map(|s| crate::knob::assignment(s))
         .collect::<Result<_>>()?;
-    // Stateless requests reuse a conversation's KV only through the prefix cache, so serve turns it
-    // on at the engine's cap (a quarter of the pool); LARCH_PREFIX_CACHE_BLOCKS still sets it.
+    // Conversations share their system prompt and tools through the prefix cache, so serve turns
+    // it on at the engine's cap (half the pool); LARCH_PREFIX_CACHE_BLOCKS still sets it.
     if !env::var("LARCH_PREFIX_CACHE_BLOCKS").is_ok_and(|v| v.parse::<usize>().is_ok()) {
         load.prefix_cache_blocks = usize::MAX;
     }
@@ -191,6 +195,19 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
         load.context_floor = Some(load.max_context);
         load.max_context = SERVE_CONTEXT.max(load.max_context);
     }
+    // Agents resend their whole conversation every turn, so what serve keeps of them is its KV
+    // pool: it takes the documents plan's share of what the headroom leaves (`--set
+    // kv_pool_fraction` still sets it). At 0.85 the 35B MoE on a 24 GB Mac left 121 MB of the
+    // pool's room unused while four agents' turns lost their history (29 Nov 2026).
+    load.kv_pool_fraction = larch_engine::DOC_POOL_FRACTION;
+    // Agents take turns, so the pool is short of the waiting ones while others run: their KV moves
+    // to disk instead of going, and comes back for their next turn.
+    load.kv_spill_bytes = KV_SPILL_BYTES;
+    // An agent waits on its whole next turn, so a new prompt runs at once beside the others'
+    // replies rather than in paced pieces: on a 24 GB Mac four agents' first-token p50 fell from
+    // 9.3 s to 3.5 s and the replay's wall time by 11 % (29 Nov 2026). LARCH_DECODE_SHARE still
+    // chooses.
+    load.decode_share = Some(0.0);
     // Bound before the weights load, so a taken port fails at once: under the supervisor a bind
     // that failed after the load would reload the whole model on every restart.
     let listener = TcpListener::bind((opts.host.as_str(), opts.port))?;
@@ -388,12 +405,11 @@ impl Server {
         Ok((tools, family.filter(|_| schema.is_none()), grammar, auto))
     }
 
-    /// Starts `p` on the prompt; on a model with recurrent state, in the session of the
-    /// conversation it continues, so the engine resumes its kept state (see [`Convs`]). Its
-    /// `history` is the length of the chat history the conversation's next request repeats
-    /// (`Request::history_end`), 0 when that is not known. An Auto grammar (`auto`) past the DFA
-    /// limit drops, as a schema without a regex does, so a client with a long tool list still gets
-    /// answers.
+    /// Starts `p` on the prompt in the session of the conversation it continues, so the engine
+    /// resumes its kept KV and a hybrid model's state (see [`Convs`]). Its `history` is the length
+    /// of the chat history the conversation's next request repeats (`Request::history_end`), 0
+    /// when that is not known. An Auto grammar (`auto`) past the DFA limit drops, as a schema
+    /// without a regex does, so a client with a long tool list still gets answers.
     fn generate(
         &self,
         prompt: Rendered,
@@ -422,11 +438,9 @@ impl Server {
                 (r, _) => r,
             }
         };
-        // A model without recurrent state shares KV across requests through the prefix cache,
-        // which stateless requests feed and a kept session's release would withdraw.
         // ponytail: a prompt with images runs outside any kept conversation, so on a hybrid model
         // each such turn prefills whole; give it a session when image-heavy agents show that.
-        if !self.keeps() || !images.is_empty() {
+        if !images.is_empty() {
             return retry(
                 &|tokens, p| self.larch.generate_images(tokens, images.clone(), p),
                 tokens,
@@ -467,16 +481,13 @@ impl Server {
     fn shows(&self, thinking: Option<bool>) -> bool {
         self.thinks && thinking != Some(false)
     }
-
-    /// Whether the model has recurrent state, which only a kept conversation session resumes.
-    fn keeps(&self) -> bool {
-        self.larch.runtime.engine.state_slots() > 0
-    }
 }
 
 /// The conversations [`Convs`] keeps an engine session for, least recently used first out. Each
 /// keeps its host-side history; its KV and a hybrid model's state stay in the engine's pool and
-/// state slots, which the engine reclaims least recently parked first when it needs the room.
+/// state slots (a state whose slot another needs moves to host memory), which the engine reclaims
+/// least recently parked first, a conversation awaiting its tool results last, when it needs the
+/// room.
 const CONVERSATIONS: usize = 16;
 
 /// A conversation's engine session and the prompt history its kept KV holds.
@@ -493,11 +504,14 @@ struct Conv {
 }
 
 /// Agent clients are stateless: each request resends the whole conversation. The engine shares
-/// KV across requests through its prefix cache, but a hybrid model's recurrent state cannot be cut
-/// back to a shared prefix, so on such a model it resumes only from a kept session parked where
-/// the next prompt goes on (`Request::history_end`). Each request there runs in the session of
-/// the conversation whose history its prompt repeats, token for token, and a prompt that repeats
-/// none starts a new one. A busy conversation is never picked, so parallel agents keep their own.
+/// KV across requests through its prefix cache, but that keeps whole blocks in at most half the
+/// pool, and a hybrid model's recurrent state cannot be cut back to a shared prefix, so a
+/// conversation resumes from a kept session parked where the next prompt goes on
+/// (`Request::history_end`), which keeps its whole history until the pool needs the room. Each
+/// request runs in the session of the conversation whose history its prompt repeats, token for
+/// token, and a prompt that repeats none starts a new one. A busy conversation is never picked, so
+/// parallel agents keep their own. A conversation that goes past [`CONVERSATIONS`] releases its
+/// session, which withdraws the prefix entries it published; the others keep their parked KV.
 #[derive(Default)]
 struct Convs {
     list: Vec<Conv>,
@@ -541,9 +555,13 @@ impl Convs {
                  {shared} of its {of} tokens",
                 prompt.len()
             );
+            // Its client resends the whole conversation: a cancelled or past-the-cap
+            // conversation's release leaves the chains its answered turns share.
+            let mut session = larch.session(SessionOptions::default());
+            session.shares_prefix = true;
             self.started += 1;
             self.list.push(Conv {
-                session: Arc::new(larch.session(SessionOptions::default())),
+                session: Arc::new(session),
                 id: 0,
                 history: Vec::new(),
                 used: 0,
@@ -1393,7 +1411,7 @@ fn chat(server: &Server, raw: &[u8], conn: &TcpStream, out: &mut &TcpStream) -> 
     let messages = (req.messages.into_iter())
         .map(|m| openai_message(m, &mut images))
         .collect::<Result<Vec<_>, _>>()?;
-    let prompt = render(server, messages, &tools, thinking, server.keeps(), &images)?;
+    let prompt = render(server, messages, &tools, thinking, true, &images)?;
     let p = GenParams {
         max_tokens: max_tokens(
             server,
@@ -1854,7 +1872,7 @@ fn messages(
         Some(f) => return Err(bad(format!("output format {f} is not supported"))),
     };
     let (prompt, (tools, family, grammar, auto), shows) =
-        anthropic_prompt(server, req.prompt, schema, server.keeps())?;
+        anthropic_prompt(server, req.prompt, schema, true)?;
     let (grammar, auto) = eos_grammar(req.ignore_eos, grammar, auto)?;
     let prompt_tokens = prompt.tokens.len();
     // 0 here is a cap the context could not hold: max_tokens refuses a 0 from the client.
@@ -2220,7 +2238,7 @@ fn responses(
     let (grammar, auto) = eos_grammar(req.ignore_eos, grammar, auto)?;
     let mut images = Vec::new();
     let messages = responses_input(req.input, req.instructions, server.thinks, &mut images)?;
-    let prompt = render(server, messages, &tools, thinking, server.keeps(), &images)?;
+    let prompt = render(server, messages, &tools, thinking, true, &images)?;
     let p = GenParams {
         max_tokens: max_tokens(server, req.max_output_tokens, prompt.tokens.len())?,
         temperature: req.temperature,
@@ -2500,6 +2518,7 @@ fn drive(
     mut piece: impl FnMut(Piece) -> io::Result<()>,
 ) -> Result<Answer, Cut> {
     let (cancel, request) = (stream.handle.canceller(), stream.request_id());
+    let tool_wait = stream.tool_wait();
     // The stream blocks until the engine's next token, so it is read on a thread of its own and
     // every write stays on this one. It is never joined, so a client that leaves frees its
     // connection at once while the reader waits out the engine's step.
@@ -2514,6 +2533,11 @@ fn drive(
         }
     });
     let answer = answer(&events, request, family, tools, &mut piece);
+    // The client runs the tools and is back with their results in seconds. The engine parks the
+    // turn before it sends Done, so this mark, sent after, lands on the parked sequence.
+    if answer.as_ref().is_ok_and(|a| !a.calls.is_empty()) {
+        tool_wait();
+    }
     // At once: the reader holds the stream, and would drop it only at the engine's next event,
     // after a whole prefill.
     if answer.is_err() {
@@ -5094,6 +5118,35 @@ mod tests {
     #[test]
     fn dense_conversations_reuse_their_own_prompts() {
         conversations_reuse_their_own_prompts(larch_model::Arch::Llama);
+    }
+
+    /// A dense model's conversation parks in its own session as a hybrid's does, so each step
+    /// resumes at least its whole last history, and runs on inside a block where the prefix
+    /// cache, which keeps whole blocks only, would stop at the block before.
+    #[test]
+    fn dense_conversations_resume_their_whole_history() {
+        let (larch, tokenizer) = tiny_model(larch_model::Arch::Llama);
+        let f = Fixture::serving(larch, tokenizer);
+        let steps = claude_code_steps();
+        let (mut last, mut inside) = (None, 0);
+        for (round, body) in steps.iter().enumerate() {
+            let (_, end) = rendered(f.server, body);
+            let (prompt, cached, _) = ask(&f, body);
+            // A new question re-renders past replies, as in the test above.
+            let question = round == 2 || round + 1 == steps.len();
+            if let Some(history) = last
+                && !question
+            {
+                assert!(
+                    cached as usize >= history && cached < prompt,
+                    "step {round}: {cached} cached of {prompt}, history {history}"
+                );
+                inside += usize::from(!cached.is_multiple_of(16));
+            }
+            last = Some(end);
+        }
+        // The prefix cache reuses whole blocks only; a kept session runs on inside one.
+        assert!(inside > 0, "every step reused whole blocks only");
     }
 
     #[test]

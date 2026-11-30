@@ -45,6 +45,18 @@ Larch for Windows, and fixes for the Mac install.
   conversations and prefix-cache hits.
 - A thinking model's reasoning streams as it is written: OpenAI `reasoning_content` deltas and
   Anthropic `thinking` blocks, so clients no longer wait in silence through a long think.
+- Agents keep their history between turns. Every conversation parks in its own session, a dense
+  model's too, and a hybrid model's state moves to host memory (a quarter of what is free after
+  the load, at most 2 GiB) when another conversation needs its slot, so its KV stays. A conversation whose last turn ended in tool calls
+  is evicted last, and an answered turn's prompt stays in the prefix cache after its conversation
+  ends.
+- A waiting agent's KV moves to disk (unnamed temporary files, at most 8 GiB) when the pool needs
+  its blocks, and comes back for its next turn instead of the whole history being computed again.
+- `larch serve`'s KV pool takes 95 % of the room after the headroom, and a MoE whose weights map the
+  file on Metal keeps 4 % of the GPU memory as headroom, not 5 %.
+- `larch serve` runs a new prompt at once beside other conversations' replies on a Mac, rather than
+  in 512-token pieces paced around them: an agent's next turn waits on its first token
+  (`LARCH_DECODE_SHARE` still sets the pacing).
 - `/v1/completions` returns the think block its prompt opens as text, as llama-server and vLLM do,
   so a thinking model's stream starts at its first token rather than after the whole block.
 

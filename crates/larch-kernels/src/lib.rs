@@ -32,6 +32,10 @@ pub struct Routes {
     /// on by default (larch-model's `FUSED`, on CUDA sm_120 only), where a gemm-replacing entry is on only once it
     /// gives the unfused path's bytes or passes parity against it.
     pub fused: Option<bool>,
+    /// `LARCH_EXACT_CHECKS`: check steps on the row-independent kernels, so guessed output is unguessed
+    /// output bit for bit (larch-model's `exact_checks`). `1` forces them on, `0` off; `None` keeps them
+    /// everywhere but Metal.
+    pub exact_checks: Option<bool>,
 }
 
 /// A tri-state switch: `1` forces the route on, `0` off, anything else leaves the measured-arch default.
@@ -57,6 +61,7 @@ pub fn routes() -> Routes {
                 .ok()
                 .and_then(|v| v.parse().ok()),
             fused: env("LARCH_FUSED"),
+            exact_checks: env("LARCH_EXACT_CHECKS"),
         }
     })
 }
@@ -1381,7 +1386,9 @@ impl<'a> Tensor<'a> {
 }
 
 /// The paged KV pool (architecture 9.4): `k` and `v` are two buffers, each holding
-/// `[n_layers][n_blocks * block_tokens][n_kv_heads][head_dim]` of f16 (`dtype` must be F16).
+/// `[n_layers][n_blocks * block_tokens][n_kv_heads][head_dim]` of `dtype`: F16, or Q8_0 pages (each
+/// slot's row whole 32-value blocks, so `head_dim` a multiple of 32), which only some backends have
+/// (larch.h `larch_kv_pool`; one without them answers `Unsupported`).
 #[derive(Clone, Copy)]
 pub struct KvPool<'a> {
     pub k: &'a Buffer,
@@ -1414,7 +1421,7 @@ impl KvPool<'_> {
     fn raw(&self, s: &Stream, layer: u32) -> Result<sys::larch_kv_pool, KError> {
         let need = self.bytes().ok_or(KError::InvalidArg)?;
         let ok = layer < self.n_layers
-            && self.dtype == DType::F16
+            && matches!(self.dtype, DType::F16 | DType::Q8_0)
             && !ptr::eq(self.k, self.v)
             && [self.k, self.v]
                 .iter()

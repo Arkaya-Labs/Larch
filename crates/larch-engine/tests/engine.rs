@@ -1075,6 +1075,113 @@ fn hybrid_turns_run_on_from_the_parked_state() {
     }
 }
 
+/// More hybrid conversations than state slots: each turn's snapshot takes the slot of the
+/// conversation parked longest, whose state moves to host memory while its KV stays, so every
+/// conversation's next turn still runs on from its whole history and gives the tokens (with their
+/// top logprobs) a fresh run of its prompt gives.
+#[test]
+fn hybrid_conversations_past_the_slots_run_on_from_host_memory() {
+    for arch in [Arch::Qwen35, Arch::Qwen35Moe] {
+        let name = format!("larch-engine-spill-{arch:?}-{}.gguf", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, tiny::gguf(arch, 3)).unwrap();
+        let mut opts = EngineOptions::new(path.clone(), CPU);
+        opts.knob_overrides = vec![(knob_id::MAX_BATCH_SEQS, 2.0)];
+        let e = start(opts).unwrap();
+        assert!(e.state_slots() <= 2, "{arch:?}: {} slots", e.state_slots());
+        let generate = |prompt: &[u32], session, snapshot: usize| {
+            let r = Request {
+                logprobs: 5,
+                session,
+                keep_kv: session != 0,
+                history_end: snapshot as u32,
+                ..Request::new(prompt.to_vec(), 4)
+            };
+            run(e.submit(r).unwrap())
+        };
+        let g = [7, 8]; // the generation prompt, which no later prompt repeats
+        let first = |c: u32| vec![3 + c, 1, 4, 1 + c, 5];
+        for c in 0..3 {
+            let (_, end) = generate(&[&first(c)[..], &g].concat(), 10 + u64::from(c), 5);
+            assert_eq!(done(&end).2, 0, "{arch:?}: conversation {c}'s first turn");
+        }
+        for c in 0..3 {
+            let next = [&first(c)[..], &[9, 2 + c, 6], &g].concat();
+            let (tokens, end) = generate(&next, 10 + u64::from(c), 8);
+            assert_eq!(done(&end).2, 5, "{arch:?}: conversation {c} reused");
+            assert_eq!(
+                tokens,
+                generate(&next, 0, 0).0,
+                "{arch:?}: conversation {c}"
+            );
+        }
+        e.shutdown();
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+/// Four conversations on a pool that holds two of them, dense and hybrid: with parked KV allowed
+/// out of the pool (`kv_spill_bytes`), each one's next turn loads its KV back from disk and reuses
+/// its whole history, and gives the tokens and top logprobs a fresh run of its prompt gives;
+/// without it, the history is computed again.
+#[test]
+fn conversations_past_the_pool_run_on_from_spilled_kv() {
+    for arch in [Arch::Llama, Arch::Qwen35, Arch::Qwen35Moe] {
+        let name = format!("larch-engine-kv-spill-{arch:?}-{}.gguf", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, tiny::gguf(arch, 3)).unwrap();
+        let reused = |spill: usize| {
+            let mut opts = EngineOptions::new(path.clone(), CPU);
+            // The CPU pool holds max_context a seat: 96 tokens, two conversations of 41. Two
+            // seats give a hybrid a slot for each turn's snapshot.
+            opts.max_context = 48;
+            opts.kv_spill_bytes = spill;
+            opts.knob_overrides = vec![(knob_id::MAX_BATCH_SEQS, 2.0)];
+            let e = start(opts).unwrap();
+            let generate = |prompt: &[u32], session, snapshot: usize| {
+                let r = Request {
+                    logprobs: 5,
+                    session,
+                    keep_kv: session != 0,
+                    history_end: snapshot as u32,
+                    ..Request::new(prompt.to_vec(), 4)
+                };
+                run(e.submit(r).unwrap())
+            };
+            let g = [7, 8];
+            let first = |c: u32| {
+                (0..32)
+                    .map(|i| 3 + (i * 7 + c * 11) % 200)
+                    .collect::<Vec<u32>>()
+            };
+            for c in 0..4 {
+                let (_, end) = generate(&[&first(c)[..], &g].concat(), 10 + u64::from(c), 32);
+                assert_eq!(done(&end).2, 0, "{arch:?}: conversation {c}'s first turn");
+            }
+            let mut cached = Vec::new();
+            for c in 0..4 {
+                let next = [&first(c)[..], &[9, 2 + c, 6], &g].concat();
+                let (tokens, end) = generate(&next, 10 + u64::from(c), 35);
+                cached.push(done(&end).2);
+                let (fresh, _) = generate(&next, 0, 0);
+                assert_eq!(
+                    tokens.iter().map(|t| t.0).collect::<Vec<_>>(),
+                    fresh.iter().map(|t| t.0).collect::<Vec<_>>(),
+                    "{arch:?}: conversation {c}"
+                );
+                for (a, b) in tokens.iter().zip(&fresh) {
+                    same_distribution(&a.1, &b.1);
+                }
+            }
+            e.shutdown();
+            cached
+        };
+        assert_eq!(reused(64 << 20), [32; 4], "{arch:?}");
+        assert!(reused(0).iter().sum::<u32>() < 128, "{arch:?}");
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
 /// The first generated token's top logprobs agree between two runs (ids present in both).
 fn same_distribution(a: &[(u32, f32)], b: &[(u32, f32)]) {
     let common: Vec<(f32, f32)> = a

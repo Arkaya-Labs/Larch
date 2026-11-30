@@ -198,6 +198,17 @@ fn echoing(text: &str, fenced: bool) -> bool {
 }
 
 impl TextStream {
+    /// What marks this turn's session as awaiting its tool results once the answer ended in
+    /// calls ([`larch_engine::EngineHandle::awaits_tools`]); nothing outside a session.
+    pub(crate) fn tool_wait(&self) -> impl FnOnce() + Send + 'static {
+        let (runtime, session) = (self.runtime.clone(), self.turn.as_ref().map(|t| t.session));
+        move || {
+            if let Some(session) = session {
+                runtime.engine.awaits_tools(session);
+            }
+        }
+    }
+
     /// Ends the answer at a loop ([`looping`]) as a stop sequence would (`Finish::StopSeq`), with
     /// the text up to there kept; [`TextStream::looped`] then says so. Off by default.
     pub fn stop_loops(&mut self, on: bool) {
