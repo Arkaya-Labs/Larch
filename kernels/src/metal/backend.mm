@@ -123,12 +123,14 @@ struct mtl_device : larch_device {
   kernels k;
   bool tensor_gemm;  // gemm uses vv_gemm_tensor (forced, or faster when timed at open)
   feed fed;          // read at open
+  // Every buffer's allocation, on every stream's queue (see resident()); nil when it cannot be made.
+  id<MTLResidencySet> resident = nil;
 };
 struct mtl_buffer : larch_buffer {
   id<MTLBuffer> buf;
   uint64_t bytes;         // what the caller asked for; buf.length may be rounded up to whole pages
   bool readonly = false;  // wrap_host's: the GGUF mapping is read-only, and a GPU write to it is lost
-  id<MTLResidencySet> resident = nil;  // keeps buf resident from allocation on (see resident())
+  id<MTLResidencySet> resident = nil;  // the device's set holding buf (see resident()); nil when none
 };
 struct mtl_stream : larch_stream {
   id<MTLCommandQueue> queue;
@@ -597,6 +599,7 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
     p.runtime_version = p.driver_version = os_version();
     p.flags = LARCH_CAP_UNIFIED | LARCH_CAP_BF16;
     auto* d = new mtl_device{{vv_metal_ops()}, dev, p, k, tensor_forced, fed};
+    d->resident = [dev newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:nil];
     // A lost device takes the fault path (D2, 6.4); any other failed timing keeps the simdgroup GEMM.
     const larch_status timed = tensor_timed && k.gemm_tensor ? pick_gemm(d) : LARCH_OK;
     if (timed == LARCH_ERR_DEVICE_LOST) {
@@ -644,14 +647,19 @@ static void device_close(larch_device* d) { delete static_cast<mtl_device*>(d); 
 
 // Metal maps an allocation's pages when a command buffer first uses it: for m1's 2 x 4.3 GB KV pool and
 // its 4.9 GB mapping, 220 to 270 ms inside the first step (TTFT 545 to 320 ms on 52 tokens, M5, 10 Oct).
-// Requesting residency here moves that to load, as cudaMalloc commits memory up front. nil when the set
-// cannot be made: the buffer works as before and pays on first use.
-static id<MTLResidencySet> resident(id<MTLDevice> dev, id<MTLBuffer> b) {
-  id<MTLResidencySet> rs = [dev newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:nil];
-  [rs addAllocation:b];
-  [rs commit];
-  [rs requestResidency];
-  return rs;
+// Requesting residency here moves that to load, as cudaMalloc commits memory up front. The set must also be on
+// the queues (stream_create): requested alone, it let the driver unwire a 7.25 GiB file-map wrap that a long
+// prefill's command buffers did not bind, and the next decode waited 88 to 440 ms while it was wired again
+// (q36 after 2k-8k token prompts, Metal System Trace, M5, 30 Nov). Returns the set holding b, nil when the
+// device has none: the buffer works as before and pays on first use.
+static std::mutex residency_mu;  // a residency set is not documented as safe to change from two threads
+static id<MTLResidencySet> resident(const mtl_device* d, id<MTLBuffer> b) {
+  if (!d->resident) return nil;
+  std::lock_guard<std::mutex> g(residency_mu);
+  [d->resident addAllocation:b];
+  [d->resident commit];
+  [d->resident requestResidency];
+  return d->resident;
 }
 
 static larch_status buffer_alloc(larch_device* vd, uint64_t bytes, larch_buffer** out) {
@@ -663,7 +671,7 @@ static larch_status buffer_alloc(larch_device* vd, uint64_t bytes, larch_buffer*
                                        std::to_string(d->dev.maxBufferLength));
   id<MTLBuffer> b = [d->dev newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
   if (!b) return vv_fail(LARCH_ERR_OOM, "buffer_alloc: " + std::to_string(bytes) + " bytes");
-  *out = new mtl_buffer{{vv_metal_ops()}, b, bytes, false, resident(d->dev, b)};
+  *out = new mtl_buffer{{vv_metal_ops()}, b, bytes, false, resident(d, b)};
   return LARCH_OK;
 }
 
@@ -684,11 +692,19 @@ static larch_status buffer_wrap_host(larch_device* vd, void* host, uint64_t byte
                                              options:MTLResourceStorageModeShared
                                          deallocator:nil];
   if (!b) return vv_fail(LARCH_ERR_OOM, what);
-  *out = new mtl_buffer{{vv_metal_ops()}, b, bytes, true, resident(d->dev, b)};
+  *out = new mtl_buffer{{vv_metal_ops()}, b, bytes, true, resident(d, b)};
   return LARCH_OK;
 }
 
-static void buffer_free(larch_buffer* b) { delete static_cast<mtl_buffer*>(b); }
+static void buffer_free(larch_buffer* vb) {
+  auto* b = static_cast<mtl_buffer*>(vb);
+  if (b && b->resident) {
+    std::lock_guard<std::mutex> g(residency_mu);
+    [b->resident removeAllocation:b->buf];
+    [b->resident commit];
+  }
+  delete b;
+}
 
 // b is ours, host is set when bytes are moved, and [off, off + bytes) lies inside what was allocated.
 static bool in_range(const mtl_buffer* b, uint64_t off, const void* host, uint64_t bytes) {
@@ -750,6 +766,7 @@ static larch_status stream_create(larch_device* vd, larch_stream** out) {
   auto* d = static_cast<mtl_device*>(vd);
   id<MTLCommandQueue> q = [d->dev newCommandQueue];
   if (!q) return vv_fail(LARCH_ERR_DRIVER, "newCommandQueue failed");
+  if (d->resident) [q addResidencySet:d->resident];
   *out = new mtl_stream{{vv_metal_ops()}, q, nil, nil, [NSMutableArray new], nil, 0, d, nil, nil, nil, nil, {}, nil,
                         nil, nil, {}, {}, 0, false};
   return LARCH_OK;
