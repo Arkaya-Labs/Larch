@@ -12,6 +12,8 @@ Larch for Windows, and fixes for the Mac install.
   release gates pass. Install from PowerShell with `install.ps1`.
 
 ### Install
+- macOS: a disk image, `larch-installer-aarch64-apple-darwin.dmg`, holds Larch Setup, so a Mac
+  installs without the terminal. It replaces the zip of Larch Setup and is listed in `SHA256SUMS`.
 - macOS: the install command no longer needs `python3`, so a Mac without Apple's command line
   developer tools installs without first downloading them.
 - The installer window wraps a long install path inside its box.
@@ -27,8 +29,24 @@ Larch for Windows, and fixes for the Mac install.
   `chat_template_kwargs.enable_thinking` or Ollama's `think`, and Anthropic's `thinking`. An
   Anthropic request without `thinking` no longer thinks, as in Anthropic's API. `--thinking on|off`
   sets the default.
+- `POST /v1/responses`: OpenAI's Responses API, so Codex CLI runs against `larch serve`
+  (`wire_api = "responses"`). Text, function calls, JSON output, reasoning and streaming;
+  `previous_response_id` is refused, since nothing is stored.
+- Images: with `--mmproj` (not on Mac yet), user messages may carry base64 images (OpenAI
+  `image_url`, Responses `input_image`, Anthropic `image`); without a projector they are refused
+  with a `400`.
+- An answer that ends inside its think block with a tool call there (Qwen 3.5 after a tool result)
+  makes that call instead of coming back empty, and EOS no longer shows in reasoning text.
+- `/v1/responses` sends `reasoning` input items back to a thinking model as its earlier turns'
+  reasoning, as its chat template renders an agent's tool loop.
+- `larch launch codex` runs Codex CLI against `larch serve` through `/v1/responses`.
+- `ignore_eos` on every generating endpoint, as in llama-server, for load tests.
+- `/v1/models` lists `context_length`; `/api/status` counts reclaimed parked blocks, new
+  conversations and prefix-cache hits.
 - A thinking model's reasoning streams as it is written: OpenAI `reasoning_content` deltas and
   Anthropic `thinking` blocks, so clients no longer wait in silence through a long think.
+- `/v1/completions` returns the think block its prompt opens as text, as llama-server and vLLM do,
+  so a thinking model's stream starts at its first token rather than after the whole block.
 
 ### Engine
 - Mixture-of-experts models that keep some expert layers in system RAM beside an NVIDIA GPU run
