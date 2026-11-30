@@ -937,12 +937,16 @@ fn beside_gpu_threads(logical: usize) -> u32 {
 /// (`[vocab, d]` as the GGUF stores it) on the CPU device, which gathers a step's rows into `out`
 /// (f32 `[rows, d]`) by `ids` (i32 `[rows]`), staged in `x` for one upload into the scratch x.
 /// `primed`: the rows [`Model::embed_tokens`] put in x for the next pass, which it then keeps.
-// ponytail: the table is copied into host memory (218 MB on the hybrid MoE target); gather from the file map
-// when host RAM is what runs short.
+// ponytail: an upload copies the table into host memory (218 MB on the hybrid MoE target); a mapped
+// load gathers each step's rows from the file map instead (`rows`).
 struct HostEmbed {
     s: Stream,
     w: W,
+    /// The whole table, or with `rows` only the step's rows, in id order.
     table: Buffer,
+    /// A mapped load's table in the file map: the map, the table's file offset and one row's bytes.
+    /// Each step copies its ids' rows from it into `table` and looks them up there.
+    rows: Option<(Mmap, u64, u64)>,
     ids: Buffer,
     out: Buffer,
     x: RefCell<Vec<f32>>,
@@ -998,9 +1002,9 @@ fn q8_0(x: &[f32], out: &mut [u8]) {
 pub struct Transformer {
     cfg: ModelConfig,
     weights: Buffer,
-    /// The file from byte `.1` on, when one wrap of it passes maxBufferLength; `weights` then ends
-    /// where this starts (see [`wrap_halves`]).
-    hi: Option<(Buffer, u64)>,
+    /// The file from byte `.1` on, in order, where `weights` does not hold all of it: one wrap past
+    /// maxBufferLength ([`halves`]), or a mapped load's around its host embedding ([`around`]).
+    hi: Vec<(Buffer, u64)>,
     /// Float matrices as f16, which gemm takes (GGUFs keep them f32): the MoE routers, the shared
     /// experts' gates and Gated DeltaNet's alpha and beta where they are not quantized.
     // ponytail: routers rounded to f16 (gemm's weight dtype); add an f32 router GEMV if qwen3moe
@@ -1094,27 +1098,72 @@ fn halves(mut spans: Vec<(u64, u64)>, len: u64) -> Option<(u64, u64)> {
     Some((lower, upper))
 }
 
-/// The file map's first `len` bytes, holding the tensors `spans`, as two wraps split at [`halves`]:
-/// a tensor at file offset `o` past the upper's start `u` sits at `o - u` in it. `None` when either wrap still fails with Oom, or the file has
-/// no such tensor: the upload decides.
-fn wrap_halves(
+/// Where a map of `len` bytes holding the tensors `spans` (file start, end) leaves out the tensor
+/// `gap`: the page after the last tensor before it, and the page of the first after it. `None` when
+/// no tensor lies on one side of it, one overlaps it, or the two pages meet.
+fn around(spans: &[(u64, u64)], len: u64, gap: (u64, u64)) -> Option<[std::ops::Range<u64>; 2]> {
+    let others = || spans.iter().filter(|&&t| t != gap);
+    if others().any(|t| t.0 < gap.1 && gap.0 < t.1) {
+        return None;
+    }
+    let lower = others().filter(|t| t.1 <= gap.0).map(|t| t.1).max()?;
+    let upper = others().filter(|t| t.0 >= gap.1).map(|t| t.0).min()?;
+    let (lower, upper) = ((lower.div_ceil(PAGE) * PAGE).min(len), upper / PAGE * PAGE);
+    (lower < upper).then_some([0..lower, upper..len])
+}
+
+/// A mapped load's buffers: the first wrap, then each later one with its file start.
+type Wraps = (Buffer, Vec<(Buffer, u64)>);
+
+/// The file map's first `len` bytes, holding the tensors `spans`, as wraps: one, or with `gap` (a
+/// host embedding's table) two around it ([`around`]); one past maxBufferLength splits at
+/// [`halves`]. A tensor at file offset `o` sits at `o - u` in the wrap that starts at `u`, the last
+/// that starts at or before it. `None` when a wrap still fails with Oom, the backend wraps nothing,
+/// or `gap` has no tensor on both sides: the upload decides.
+fn wrap_map(
     dev: &Device,
     map: &Mmap,
-    spans: Vec<(u64, u64)>,
+    spans: &[(u64, u64)],
     len: u64,
-) -> Result<Option<(Buffer, Buffer, u64)>, LoadError> {
-    let Some((lower, upper)) = halves(spans, len) else {
-        return Ok(None);
+    gap: Option<(u64, u64)>,
+) -> Result<Option<Wraps>, LoadError> {
+    let ranges = match gap {
+        None => std::iter::once(0..len).collect(),
+        Some(gap) => match around(spans, len, gap) {
+            Some(r) => r.to_vec(),
+            None => return Ok(None),
+        },
     };
     let wrap = |r: std::ops::Range<u64>| match Buffer::wrap_host(dev, map, r) {
         Ok(b) => Ok(Some(b)),
         Err(KError::Oom | KError::Unsupported) => Ok(None),
         Err(e) => Err(backend(e)),
     };
-    Ok(match (wrap(0..lower)?, wrap(upper..len)?) {
-        (Some(lo), Some(hi)) => Some((lo, hi, upper)),
-        _ => None,
-    })
+    let mut wraps = Vec::new();
+    for r in ranges {
+        match Buffer::wrap_host(dev, map, r.clone()) {
+            Ok(b) => wraps.push((b, r.start)),
+            // Past maxBufferLength (14.3 GB on a 24 GB M5): two wraps that meet at a tensor.
+            Err(KError::Oom) => {
+                let inside = (spans.iter())
+                    .filter(|t| r.start <= t.0 && t.1 <= r.end)
+                    .map(|t| (t.0 - r.start, t.1 - r.start))
+                    .collect();
+                let Some((lower, upper)) = halves(inside, r.end - r.start) else {
+                    return Ok(None);
+                };
+                let (lo, hi) = (r.start..r.start + lower, r.start + upper..r.end);
+                let (Some(a), Some(b)) = (wrap(lo.clone())?, wrap(hi.clone())?) else {
+                    return Ok(None);
+                };
+                wraps.extend([(a, lo.start), (b, hi.start)]);
+            }
+            Err(KError::Unsupported) => return Ok(None),
+            Err(e) => return Err(backend(e)),
+        }
+    }
+    let (first, _) = wraps.remove(0);
+    Ok(Some((first, wraps)))
 }
 
 /// The file (start, end) of every tensor in `g` but those of layers past the first `layers`.
@@ -1490,11 +1539,12 @@ impl Transformer {
 
     /// Whether the engine's load keeps the token embedding in host memory and gathers each step's
     /// rows there, as llama.cpp does: an MoE model on a discrete CUDA device, whose memory is worth
-    /// more as experts than as a table a step reads a few rows of, unless the head reuses the table.
+    /// more as experts than as a table a step reads a few rows of, or on Metal, whose map then
+    /// leaves the table out of the GPU's working set for the KV pool (218 MB, about 10.7k tokens of
+    /// f16 KV, on the hybrid MoE target on a 24 GB M5); unless the head reuses the table.
     pub fn embeds_on_host(props: &DeviceProps, c: &ModelConfig, moe: bool) -> bool {
-        moe && !c.tie_embeddings
-            && props.backend == Backend::Cuda
-            && props.flags & DeviceProps::CAP_UNIFIED == 0
+        let cuda = props.backend == Backend::Cuda && props.flags & DeviceProps::CAP_UNIFIED == 0;
+        moe && !c.tie_embeddings && (cuda || props.backend == Backend::Metal)
     }
 
     /// What the streaming pool asks of a load of `g` with host layers ([`Model::stream_pool_want`]):
@@ -1794,25 +1844,25 @@ impl Transformer {
                 .map(|t| (t.offset, t.bytes))
                 .collect(),
         };
+        // A host embedding's table, by file offset: a mapped load wraps around it and gathers each
+        // step's rows from the map, so the GPU's working set leaves it out as llama.cpp's does.
+        let gap = (g.tensor("token_embd.weight").filter(|_| host_embed))
+            .map(|t| (g.data_offset + t.offset, g.data_offset + t.offset + t.bytes));
+        let mut embd_map = None;
         let mapped = match Mmap::map(f.get_ref()) {
+            // Where the wraps fail, or there is none, the upload loads or, past the limit, reports
+            // DoesNotFit after the tensors are validated.
             Ok(map)
                 if map.bytes() == len
                     && nq3_spans.is_empty()
                     && g.data_offset % 32 == 0
-                    && host.is_empty()
-                    && !host_embed =>
+                    && host.is_empty() =>
             {
-                match Buffer::wrap_host(dev, &map, 0..end) {
-                    Ok(b) => Some((b, None)),
-                    // Past maxBufferLength (14.3 GB on a 24 GB M5): two wraps that meet at a tensor.
-                    // Where those fail too, or there is no wrap, the upload loads or, past the limit,
-                    // reports DoesNotFit after the tensors are validated.
-                    Err(KError::Oom) => {
-                        wrap_halves(dev, &map, spans, end)?.map(|(lo, hi, at)| (lo, Some((hi, at))))
-                    }
-                    Err(KError::Unsupported) => None,
-                    Err(e) => return Err(backend(e)),
+                let wraps = wrap_map(dev, &map, &spans, end, gap)?;
+                if wraps.is_some() && gap.is_some() {
+                    embd_map = Some(map);
                 }
+                wraps
             }
             // The map is only Metal's shortcut; the upload reads the same file and reports a real fault.
             _ => None,
@@ -1883,6 +1933,11 @@ impl Transformer {
                     s[..shape.len()].copy_from_slice(shape);
                     (s, shape.len())
                 }
+            };
+            // A host embedding's offset is in its own table, never the map's.
+            let base = match name == "token_embd.weight" && embd.is_some() {
+                true => 0,
+                false => base,
             };
             Ok(Some(W {
                 off: base + place_of(t)?,
@@ -2133,7 +2188,34 @@ impl Transformer {
         let mut host_at: Vec<(u64, u64, u64)> = Vec::new();
         let mut cache_dev = None;
         let (weights, hi) = match mapped {
-            Some(b) => b,
+            Some(b) => {
+                // A mapped table: each step copies its rows from the map into a table of
+                // `max_rows` rows, on the CPU device as an upload's whole table.
+                if let (Some(map), Some((off, _))) = (embd_map.take(), embd) {
+                    let cpu = Device::open(CPU_COMPUTE).map_err(backend)?;
+                    let logical = std::thread::available_parallelism().map_or(1, |n| n.get());
+                    cpu.set_threads(beside_gpu_threads(logical))
+                        .map_err(backend)?;
+                    let calloc = |bytes: u64| {
+                        Buffer::alloc(&cpu, bytes.max(1)).map_err(|e| fit_err(&cpu, bytes, e))
+                    };
+                    let row = tok_embd.dtype.bytes(d as u64);
+                    host_embd = Some(HostEmbed {
+                        s: Stream::new(&cpu).map_err(backend)?,
+                        w: W {
+                            shape: [r, d],
+                            ..tok_embd
+                        },
+                        table: calloc(row * r as u64)?,
+                        rows: Some((map, g.data_offset + off, row)),
+                        ids: calloc(DType::I32.bytes(r as u64))?,
+                        out: calloc(DType::F32.bytes((r * d) as u64))?,
+                        x: RefCell::new(vec![0f32; (r * d) as usize]),
+                        primed: Cell::new(None),
+                    });
+                }
+                b
+            }
             None => {
                 // As the map: a built-in drafter's layers at the file's end are not uploaded.
                 let data_len = end.saturating_sub(g.data_offset);
@@ -2152,7 +2234,7 @@ impl Transformer {
                     }),
                 };
                 let (weights, hi) = match whole {
-                    Ok(w) => (w, None),
+                    Ok(w) => (w, Vec::new()),
                     Err(e @ LoadError::DoesNotFit { .. }) => {
                         let spans = g
                             .tensors
@@ -2163,13 +2245,13 @@ impl Transformer {
                         let Some((lower, upper)) = halves(spans, dev_len) else {
                             return Err(e);
                         };
-                        (alloc(lower)?, Some((alloc(dev_len - upper)?, upper)))
+                        (alloc(lower)?, vec![(alloc(dev_len - upper)?, upper)])
                     }
                     Err(e) => return Err(e),
                 };
                 let gpu: Vec<(&Buffer, u64)> = [(&weights, 0)]
                     .into_iter()
-                    .chain(hi.as_ref().map(|(b, at)| (b, *at)))
+                    .chain(hi.iter().map(|(b, at)| (b, *at)))
                     .collect();
                 let mut staging = vec![0u8; chunk.min(data_len) as usize];
                 // File bytes `from..from + n` to `to..` of the layout `dst` holds: each buffer
@@ -2298,6 +2380,7 @@ impl Transformer {
                             s: cstream()?,
                             w: tok_embd,
                             table: calloc(bytes)?,
+                            rows: None,
                             ids: calloc(DType::I32.bytes(r as u64))?,
                             out: calloc(DType::F32.bytes((r * d) as u64))?,
                             x: RefCell::new(vec![0f32; (r * d) as usize]),
@@ -3685,7 +3768,23 @@ impl Transformer {
         if n > self.max_rows {
             return Err(KError::InvalidArg);
         }
-        e.s.upload(&e.ids, 0, ids)?;
+        match &e.rows {
+            // Each id's row from the map, in row order; the lookup then reads rows 0..n.
+            Some((map, at, row)) => {
+                let vocab = u64::from(self.cfg.vocab);
+                let mut local = Vec::with_capacity(ids.len());
+                for (i, &id) in ids.iter().enumerate() {
+                    let id = (u64::try_from(id).ok())
+                        .filter(|&id| id < vocab)
+                        .ok_or(KError::InvalidArg)?;
+                    let from = at + id * row;
+                    e.s.upload_map(&e.table, i as u64 * row, map, from..from + row)?;
+                    local.push(i as i32);
+                }
+                e.s.upload(&e.ids, 0, &local)?;
+            }
+            None => e.s.upload(&e.ids, 0, ids)?,
+        }
         let it = Tensor::new(&e.ids, 0, DType::I32, &[n])?;
         let out = Tensor::new(&e.out, 0, DType::F32, &[n, d])?;
         ops::embed(&e.s, &e.w.t(&e.table)?, &it, &out)?;
@@ -3705,13 +3804,13 @@ impl Transformer {
         if w.side {
             return w.t(self.side.as_ref().ok_or(KError::InvalidArg)?);
         }
-        match &self.hi {
-            Some((b, at)) if w.off >= *at => W {
+        match self.hi.iter().rev().find(|(_, at)| w.off >= *at) {
+            Some((b, at)) => W {
                 off: w.off - at,
                 ..w
             }
             .t(b),
-            _ => w.t(&self.weights),
+            None => w.t(&self.weights),
         }
     }
 
@@ -4751,6 +4850,30 @@ impl Transformer {
 mod tests {
     use super::*;
 
+    /// A map around a host embedding's table ends at the page after the tensor before it and starts
+    /// at the page of the tensor after it, as the q36 file lays them out (the head, its norm, then
+    /// the table); none where the table is first or last, a tensor overlaps it or the pages meet.
+    #[test]
+    fn a_map_wraps_around_the_host_table() {
+        let (head, norm, table, blk) =
+            ((100, 9000), (9000, 9100), (9216, 60_000), (60_000, 90_000));
+        let spans = [head, norm, table, blk];
+        let [lo, hi] = around(&spans, 98_304, table).unwrap();
+        assert_eq!((lo.clone(), hi.clone()), (0..PAGE, 49_152..98_304));
+        assert!(lo.end >= norm.1 && hi.start <= blk.0 && hi.start % PAGE == 0);
+        assert!(around(&[table, blk], 98_304, table).is_none(), "first");
+        assert!(around(&[head, table], 98_304, table).is_none(), "last");
+        assert!(
+            around(&[head, (9000, 9300), table, blk], 98_304, table).is_none(),
+            "overlap"
+        );
+        let small = (9216, 20_000);
+        assert!(
+            around(&[head, small, (20_000, 30_000)], 32_768, small).is_none(),
+            "pages meet"
+        );
+    }
+
     impl Layer {
         fn attn(&self) -> &Attn {
             match &self.mixer {
@@ -5763,8 +5886,8 @@ mod tests {
                 Transformer::load_chunked(&path, &dev, &s, 1, 4096, place, None, cap, false, false)
             };
             let (one, two) = (load(u64::MAX).unwrap(), load(1).unwrap());
-            assert!(one.hi.is_none());
-            let at = two.hi.as_ref().unwrap().1;
+            assert!(one.hi.is_empty());
+            let at = two.hi[0].1;
             assert!(
                 at > 0 && at < one.weights.bytes(),
                 "{layers}: split at {at}"
