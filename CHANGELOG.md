@@ -47,8 +47,7 @@ Fixes for the Mac install.
 - A waiting agent's KV moves to disk (unnamed temporary files, at most 8 GiB) when the pool needs
   its blocks, and comes back for its next turn instead of the whole history being computed again.
 - `larch serve`'s KV pool takes 95 % of the room after the headroom, and a MoE whose weights map the
-  file on Metal keeps 4 % of the GPU memory as headroom, not 5 %. `LARCH_KV_DTYPE=q8_0` stores KV in
-  8-bit pages, about 1.9x the tokens in the same memory, but reads prompts more slowly on a Mac.
+  file on Metal keeps 4 % of the GPU memory as headroom, not 5 %.
 - `larch serve` runs a new prompt at once beside other conversations' replies on a Mac, rather than
   in 512-token pieces paced around them: an agent's next turn waits on its first token
   (`LARCH_DECODE_SHARE` still sets the pacing).
