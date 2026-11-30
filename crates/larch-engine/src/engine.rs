@@ -4613,6 +4613,11 @@ impl Engine {
     /// once [`Self::drafter_back_due`] and nothing runs. A hold past its deadline releases the
     /// queue, and the next waits [`DRAFTER_RETRY_NS`].
     fn drafter_ready(&mut self) -> bool {
+        // Checked after the turn's messages: router deltas acknowledged this turn would go with a
+        // reload's model (it resets the version), so a switch waits for the block to end.
+        if self.drafter_blocked() {
+            return false;
+        }
         let now = self.sh.now();
         let Some(by) = self.drafter_switch.hold_by else {
             return self.drafter_back_due() && self.sched.is_idle();
@@ -13003,6 +13008,61 @@ mod tests {
             assert!(e.drafter_switch.off.is_none() && e.opts.drafter.is_some());
             assert_eq!(drive(&mut e, &[queued])[0].ids.len(), 2);
             std::fs::remove_file(&dflash).unwrap();
+        }
+
+        /// Router deltas applied on the turn the drafter would come back keep it off: the reload
+        /// would drop them with the model and reset their version.
+        #[test]
+        fn router_deltas_on_the_switch_boundary_keep_their_version() {
+            use crate::engine::DEMAND_DOWN_NS;
+            let clock = Arc::new(AtomicU64::new(1));
+            CLOCK.set(Some(clock.clone()));
+            let draft = Some(Drafted::Dflash(0));
+            let made = engine_chats(
+                CPU,
+                0,
+                Arch::Qwen35Moe,
+                0,
+                Box::new(PromptLookup),
+                0,
+                false,
+                draft,
+            );
+            CLOCK.set(None);
+            let (mut e, h) = made.unwrap();
+            let at = |t: u64| clock.store(t, Ordering::Release);
+            std::fs::write(&e.opts.model, tiny::gguf(Arch::Qwen35Moe, 3)).unwrap();
+            let dflash = e.opts.drafter.clone().expect("a drafter");
+            std::fs::write(&dflash, tiny::dflash_gguf(7)).unwrap();
+            plain_reload(&mut e);
+            e.auto = true;
+            // Off, and quiet since 1 s: due back at 1 s + DEMAND_DOWN_NS.
+            e.drafter_switch.off = e.opts.drafter.take().map(|d| (Some(d), None));
+            e.opts.drafter_auto = None;
+            e.loaded.as_mut().unwrap().draft = None;
+            let t = 1_000_000_000;
+            at(t);
+            assert!(e.turn().unwrap());
+            assert_eq!(e.drafter_switch.quiet_since, Some(t));
+            // The deltas arrive on the boundary's turn, which applies and acknowledges them.
+            let d = crate::RouterDeltas {
+                layers: vec![0, 1],
+                experts: tiny::EXPERTS,
+                deltas: vec![vec![4.0, -4.0, 4.0, -4.0]; 2],
+                ..Default::default()
+            };
+            at(t + DEMAND_DOWN_NS);
+            let h2 = h.clone();
+            let sent = std::thread::spawn(move || h2.set_router_deltas(Some(d), 3));
+            while !sent.is_finished() {
+                assert!(e.turn().unwrap());
+            }
+            sent.join().unwrap().unwrap();
+            assert!(e.loaded.as_ref().unwrap().draft.is_none(), "kept off");
+            assert_eq!(e.sched.version, 3);
+            assert_eq!(e.sh.adapter_version.load(Ordering::Acquire), 3);
+            std::fs::remove_file(&dflash).unwrap();
+            std::fs::remove_file(&e.opts.model).unwrap();
         }
 
         /// A slow drafter: `Right`'s guess of token 7, after a device forward's wait.
