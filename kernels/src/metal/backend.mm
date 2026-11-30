@@ -40,10 +40,6 @@ struct kernels {
   id<MTLComputePipelineState> mmvq_ext[2][DTYPES];  // up to 4 and up to 8 rows
   id<MTLComputePipelineState> mmvq1[DTYPES];        // 1 row: Q3_K, Q4_K, Q5_K and Q6_K, nil for the others
   id<MTLComputePipelineState> mmvq_mma[2][DTYPES];  // up to 8 and up to 16 rows: the K-quants
-  id<MTLComputePipelineState> mmvq_nax_q3_k;  // Q3_K at 2-16 rows under LARCH_METAL_MMVQ_NAX (attn_full_nax.metal)
-  // Q8_0, Q4_K, Q5_K and Q6_K at 2-16 rows on NAX fragments (attn_full_nax.metal; nil without macOS 26.2, the
-  // tensor API or LARCH_METAL_NAX_DENSE).
-  id<MTLComputePipelineState> mmvq_nax_q8_0, mmvq_nax_q4_k, mmvq_nax_q5_k, mmvq_nax_q6_k;
   // fused_moe_gate_up's per-pair kernels (mmvq_id1 and mmvq_id1n's, both sums then silu_mul's expression):
   // the K-quants, nil for the others; _n is under 1024 wide, as mmvq_id picks it.
   id<MTLComputePipelineState> moe_gu[DTYPES], moe_gu_n[DTYPES];
@@ -92,12 +88,6 @@ struct kernels {
 //   at a time on simdgroup matrices (MLX's chunked delta rule); 0 keeps vv_gdn's row-by-row walk, for A/B timing.
 // LARCH_METAL_MOE_NARROW (default 1): mmvq_id at decode and check row counts on experts under 1024 wide takes
 //   vv_mmvq_id1n, which keeps all 32 lanes busy; 0 keeps vv_mmvq_id1, for A/B timing.
-// LARCH_METAL_MMVQ_NAX (default 0): Q3_K mmvq at 2-16 rows takes vv_mmvq_nax_q3_k (MLX's affine_qmv_nax on NAX
-//   fragments, macOS 26.2 and the tensor API) instead of the MMA tile; for A/B timing. With it,
-//   LARCH_METAL_MMVQ_NAX_RAW=1 skips the decode (wrong output, timing only).
-// LARCH_METAL_NAX_DENSE (default 1): Q8_0, Q4_K, Q5_K and Q6_K mmvq at 2-16 rows take vv_mmvq_nax_<format> (the
-//   nq3 NAX plan on GGUF blocks, macOS 26.2 and the tensor API); 0 keeps the mma, shared-x and tile kernels, for
-//   A/B timing.
 // LARCH_METAL_MOE_NAX (default 1): a prefill's grouped Q3_K and Q4_K mmvq_id under 32 pairs an expert takes
 //   vv_mmvq_id_nax (MLX's affine_gather_qmm_rhs_nax on NAX fragments, macOS 26.2 and the tensor API) instead of
 //   the MPP tiles; 0 keeps them, for A/B timing.
@@ -107,8 +97,7 @@ struct kernels {
 //   for A/B timing at long contexts.
 struct feed {
   bool concurrent = true, commit = true, profile = false, simd_kernels = true, moe_prefetch = true, gdn_wide = true,
-       moe_narrow = true, gdn_chunk = true, attn_nax = true, attn_nax_hm = false, mmvq_nax = false, mmvq_nax_raw = false,
-       nax_dense = true, moe_nax = true;
+       moe_narrow = true, gdn_chunk = true, attn_nax = true, attn_nax_hm = false, moe_nax = true;
 };
 static constexpr uint32_t first_commit = 32, commit_every = 128;
 struct mtl_device : larch_device {
@@ -193,9 +182,6 @@ static larch_status read_feed(feed* f) {
                                  std::pair{"LARCH_METAL_GDN_CHUNK", &f->gdn_chunk},
                                  std::pair{"LARCH_METAL_ATTN_NAX", &f->attn_nax},
                                  std::pair{"LARCH_METAL_ATTN_NAX_HM", &f->attn_nax_hm},
-                                 std::pair{"LARCH_METAL_MMVQ_NAX", &f->mmvq_nax},
-                                 std::pair{"LARCH_METAL_MMVQ_NAX_RAW", &f->mmvq_nax_raw},
-                                 std::pair{"LARCH_METAL_NAX_DENSE", &f->nax_dense},
                                  std::pair{"LARCH_METAL_MOE_NAX", &f->moe_nax}}) {
     const char* c = std::getenv(name);
     if (c && std::strcmp(c, "0") && std::strcmp(c, "1"))
@@ -535,13 +521,6 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
         for (int wide = 0; wide < 3 && fed.attn_nax; ++wide)  // 4, 4 and 2 x 4 simdgroups (attn_full_nax.metal)
           k.attn_paged_nax[wide] = opt("vv_attn_paged_nax" + std::to_string(64 << wide) + (fed.attn_nax_hm ? "_hm" : ""),
                                        wide == 2 ? 256 : 128);
-        if (fed.mmvq_nax) k.mmvq_nax_q3_k = opt(fed.mmvq_nax_raw ? "vv_mmvq_nax_raw_q3_k" : "vv_mmvq_nax_q3_k", 256);
-        if (fed.nax_dense) {
-          k.mmvq_nax_q8_0 = opt("vv_mmvq_nax_q8_0", 256);
-          k.mmvq_nax_q4_k = opt("vv_mmvq_nax_q4_k", 256);
-          k.mmvq_nax_q5_k = opt("vv_mmvq_nax_q5_k", 256);
-          k.mmvq_nax_q6_k = opt("vv_mmvq_nax_q6_k", 256);
-        }
         for (int t : {LARCH_Q3_K, LARCH_Q4_K})
           if (fed.moe_nax) k.mmvq_id_nax[t] = opt(std::string("vv_mmvq_id_nax32_") + dtype_name[t], 128);
         from = lib;
@@ -1209,25 +1188,6 @@ void mmvq_rows(larch_stream* vs, const view& w, const view& x, const view& b, co
   const mm_args a{x.rs, w.rs, o.rs, b.rs, u32(x.rows), u32(w.rows), u32(w.cols), b.b ? 1u : 0u,
                   o.dtype == LARCH_F32 ? 1u : 0u, 1.0f, 0.0f, 0};
   auto* stream = static_cast<mtl_stream*>(vs);
-  // Q8_0 and Q6_K (2-byte aligned w), Q4_K and Q5_K (4-byte aligned w): the same NAX plan on GGUF blocks, where
-  // it beat the other kernels with weights read from memory (M5, metal_perf mmvq --copies, 28 Nov): Q8_0 and Q6_K
-  // from 4 rows (Q8_0 512 x 2048 at 8 rows 23.4 -> 12.5 us, lm_head 3352 -> 3179), Q5_K from 4 rows at n >= 4096
-  // (8192 x 2048 116 -> 104 us; at n 512 and 2048 it lost 7-27 %), Q4_K only at 16 rows (2048 x 4096 82 -> 58 us,
-  // 2-8 rows lost 16-30 %). At 2 rows every format lost.
-  const bool nax_rows = x.rows == 16 || (x.rows >= 4 && x.rows <= 16 && w.dtype != LARCH_Q4_K &&
-                                          (w.dtype != LARCH_Q5_K || w.rows >= 4096));
-  if (nax_rows && !(w.cols % 128) && !(x.off % 16) && !(x.rs % 16) && !(w.off % 2) && !(w.rs % 2)) {
-    const bool k_whole = !(w.cols % 256), w4 = !(w.off % 4) && !(w.rs % 4);
-    const id<MTLComputePipelineState> nax = w.dtype == LARCH_Q8_0               ? ks(vs).mmvq_nax_q8_0
-                                            : w.dtype == LARCH_Q6_K && k_whole    ? ks(vs).mmvq_nax_q6_k
-                                            : w.dtype == LARCH_Q5_K && k_whole && w4 ? ks(vs).mmvq_nax_q5_k
-                                            : w.dtype == LARCH_Q4_K && k_whole && w4 ? ks(vs).mmvq_nax_q4_k
-                                                                                     : nil;
-    if (nax) {
-      groups(stream, nax, {input(w), input(x), input_or(b, at(w)), at(o)}, a, (w.rows + 31) / 32, 256);
-      return;
-    }
-  }
   if (x.rows == 1 && ks(vs).mmvq1[w.dtype]) {  // m1 decode 24.6 to 26.0 tok/s (M5, 10 Oct)
     const int64_t cols = MMVQ1_SG * MMVQ1_NR;
     groups(stream, ks(vs).mmvq1[w.dtype], {input(w), input(x), input_or(b, at(w)), at(o)}, a, (w.rows + cols - 1) / cols,
@@ -1238,11 +1198,6 @@ void mmvq_rows(larch_stream* vs, const view& w, const view& x, const view& b, co
   // (M5, 10 Oct: 8 rows of 14336 x 4096 Q4_K 473 to 318 us, llama.cpp 319). At 2 rows the shared-x kernel won
   // for Q4_K, Q5_K and Q6_K (Q5_K 12288 x 2048: 140 vs 168 us), but on Q3_K it took 361 us to the MMA kernel's 138
   // (M5, 27 Nov; 8 rows 467 to 139).
-  if (w.dtype == LARCH_Q3_K && x.rows >= 2 && x.rows <= 16 && ks(vs).mmvq_nax_q3_k && !(w.cols % 256) &&
-      !(x.off % 16) && !(x.rs % 16)) {
-    groups(stream, ks(vs).mmvq_nax_q3_k, {input(w), input(x), input_or(b, at(w)), at(o)}, a, (w.rows + 31) / 32, 256);
-    return;
-  }
   if (x.rows >= (w.dtype == LARCH_Q3_K ? 2 : 3) && ks(vs).mmvq_mma[x.rows > 8][w.dtype]) {
     const int64_t cols = 8 * MMVQ_MMA_NT;
     groups(stream, ks(vs).mmvq_mma[x.rows > 8][w.dtype], {input(w), input(x), input_or(b, at(w)), at(o)}, a,
