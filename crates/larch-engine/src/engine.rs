@@ -3588,7 +3588,7 @@ impl Engine {
             if !kv_from_file(&self.s, (&loaded.k, &loaded.v), shape, &mut load)? {
                 // Loads come only from a plan's starts, so a step's own call holds them.
                 let plan = plan.as_deref_mut().ok_or(KError::DeviceLost)?;
-                self.sched.kv_load_failed(load.session, plan);
+                self.sched.kv_load_failed(&load, plan);
                 continue;
             }
             if diag {

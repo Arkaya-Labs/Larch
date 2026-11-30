@@ -496,8 +496,11 @@ pub(crate) struct Req {
     pub(crate) grammar: Option<Live>,
     cancel: Arc<AtomicBool>,
     pub(crate) completion: Arc<Mutex<Completion>>,
-    /// Prompt tokens reused from the parked sequence, set when it first runs.
+    /// Prompt tokens reused from the parked sequence, set when it first runs, and again on the
+    /// start after a restore that could not be read ([`Scheduler::kv_load_failed`]).
     cached: usize,
+    /// Its next start credits its reuse again: its first start's restore could not be read.
+    recredit: bool,
     /// Teacher forcing: fed in place of the sampled tokens, in order.
     pub(crate) forced: Vec<u32>,
     /// Teacher forcing: every computed position's top-64 goes here.
@@ -719,6 +722,7 @@ impl Req {
             arm: None,
             preemptions: 0,
             redo: 0,
+            recredit: false,
             reuse: NO_REUSE,
             t_submit,
             t_admit: 0,
@@ -2373,18 +2377,25 @@ impl Scheduler {
         true
     }
 
-    /// The engine could not read back `session`'s KV ([`Self::unspill_kv`]), its blocks partly
-    /// loaded: a turn that started on it this step leaves `plan` and waits to read its history
-    /// again; one whose start then waited finds its parked sequence gone whole. The step runs
-    /// every other row.
-    pub(crate) fn kv_load_failed(&mut self, session: u64, plan: &mut StepPlan) {
-        let id = (self.running.iter())
-            .copied()
-            .find(|id| self.reqs[id].session == session && plan.prefill.iter().any(|p| p.0 == *id));
-        if let Some(id) = id {
+    /// The engine could not read back `load` ([`Self::unspill_kv`]), its blocks partly loaded: the
+    /// turn running on them, as a prefill chunk or a one-token decode row, leaves `plan` and waits
+    /// to read its history again; a parked sequence still holding them (the start waited) goes
+    /// whole. The step runs every other row.
+    pub(crate) fn kv_load_failed(&mut self, load: &KvLoad, plan: &mut StepPlan) {
+        // Whichever sequence holds the loaded blocks: the turn that queued the load or, where that
+        // start waited, another turn of the session that took the parked sequence in its place.
+        let session = load.session;
+        let holds = |seq: &Seq| load.blocks.first().is_some_and(|b| seq.blocks.contains(b));
+        let holder = (self.running.iter().copied()).find(|id| holds(&self.reqs[id].seq));
+        if let Some(id) = holder {
+            // A prefill chunk or a one-token remainder in the decode rows: either leaves the plan.
             plan.unplan(id);
             self.preempt(id, plan);
-        } else if self.parked.contains_key(&session) {
+            // Its usage credits what its next start reuses, not the restore it never had.
+            let r = self.reqs.get_mut(&id).expect("request");
+            self.reused_prompt_tokens -= r.cached as u64;
+            (r.cached, r.recredit) = (0, true);
+        } else if self.parked.get(&session).is_some_and(holds) {
             let slot = self.drop_parked(session, &mut plan.n_reclaimed);
             self.free_slots.extend(slot);
         }
@@ -3194,9 +3205,11 @@ impl Scheduler {
             turn: r.reuse.turn,
             ..Note::default()
         };
-        if r.t_admit == 0 {
+        if r.t_admit == 0 || std::mem::take(&mut r.recredit) {
             r.cached = reuse;
             self.reused_prompt_tokens += reuse as u64;
+        }
+        if r.t_admit == 0 {
             if self.prefix.capacity() > 0
                 && r.prefix_cache
                 && !r.observe
@@ -5139,8 +5152,8 @@ mod tests {
         let failing = FAILED_LOADS.with_borrow(|f| f.clone());
         for session in failing {
             if let Some(at) = s.kv_in.iter().position(|l| l.session == session) {
-                s.kv_in.remove(at);
-                s.kv_load_failed(session, &mut plan);
+                let load = s.kv_in.remove(at);
+                s.kv_load_failed(&load, &mut plan);
                 FAILED_LOADS.with_borrow_mut(|f| f.retain(|&x| x != session));
             }
         }
@@ -7553,9 +7566,10 @@ mod tests {
             }
             h
         };
-        // With room, agent 1's turn starts on the load and goes back to the queue; short of
-        // blocks beside agent 4, its start waits and its parked sequence goes whole.
-        for (pool, started) in [(512, true), (384, false)] {
+        // With room, agent 1's turn starts on the load (a prefill chunk, or a decode row where
+        // one token follows its history) and goes back to the queue; short of blocks beside
+        // agent 4, its start waits and its parked sequence goes whole.
+        for (pool, started, one) in [(512, true, false), (512, true, true), (384, false, false)] {
             let mut s = Scheduler::new(pool);
             s.configure_prefix_cache(256);
             (s.kv_block_bytes, s.kv_spill_bytes) = (1, usize::MAX);
@@ -7587,19 +7601,33 @@ mod tests {
             s.admit(Req::new(40, r, tx, Arc::new(AtomicBool::new(false)), 1));
             step(&mut s, &limits, &[90], &mut t);
             FAILED_LOADS.with_borrow_mut(|f| f.push(1));
-            let preempted = s.tot.preemptions;
-            let rx = agent_turn(&mut s, 21, 1, &history(1, 2));
+            let (preempted, credited) = (s.tot.preemptions, s.reused_prompt_tokens);
+            let rx = if one {
+                let mut prompt = s.parked[&1].tokens.clone();
+                prompt.push(7);
+                let (r, rx, _) = req(21, prompt, 1, 1);
+                s.admit(r);
+                rx
+            } else {
+                agent_turn(&mut s, 21, 1, &history(1, 2))
+            };
             run_all(&mut s, &limits, &[90], &mut t);
             assert!(FAILED_LOADS.with_borrow(Vec::is_empty), "the load ran");
             s.check();
-            let reused = cached(&rx) as usize;
             if started {
                 // It went back to the queue once and computes the history it had loaded again.
-                assert_eq!(s.tot.preemptions, preempted + 1, "pool {pool}");
-                assert!(s.tot.recomputed_tokens > 0, "pool {pool}");
-            } else {
-                assert_eq!(reused, system.len(), "pool {pool}");
+                assert_eq!(s.tot.preemptions, preempted + 1, "pool {pool} one {one}");
+                assert!(s.tot.recomputed_tokens > 0, "pool {pool} one {one}");
             }
+            // Its usage, and the scheduler's count, credit only what it reused in the end: the
+            // shared system prompt from the prefix cache.
+            let reused = cached(&rx) as usize;
+            assert_eq!(reused, system.len(), "pool {pool} one {one}");
+            assert_eq!(
+                s.reused_prompt_tokens - credited,
+                reused as u64,
+                "pool {pool} one {one}"
+            );
             assert!(
                 other
                     .try_iter()
