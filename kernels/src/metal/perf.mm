@@ -56,7 +56,7 @@ void usage() {
   std::puts("  metal_perf repack-id --device ORDINAL --experts COUNT --rows ROWS --slots USED --n COLS --k WIDTH "
             "--weighted 0|1 --iterations COUNT   (Q3_K, k a multiple of 512: the repacked-expert prototype)");
   std::puts("  metal_perf affine-q3 --device ORDINAL --rows ROWS --n COLS --k WIDTH --iterations COUNT   (Q3_K, k a "
-            "multiple of 512: the exact MLX-style affine prototype) [--layout affine|nax|nax1]");
+            "multiple of 512: the exact MLX-style affine prototype)");
   std::puts("  metal_perf gemm --device ORDINAL --m ROWS --n COLS --k WIDTH --iterations COUNT");
   std::puts("  metal_perf add --device ORDINAL --d WIDTH --iterations COUNT");
   std::puts("  metal_perf linear --device ORDINAL --format FORMAT --m ROWS --n COLS --k WIDTH --iterations COUNT");
@@ -771,17 +771,11 @@ bytes repack_q3_k(const bytes& w, uint64_t rows, uint64_t nb, uint64_t rs) {
   return out;
 }
 
-bytes repack_nq3(const bytes& w, uint64_t rows, uint64_t nb, uint64_t rs);  // below, with the affine prototype
-
 // metal_perf repack-id: run_mmvq_id's shapes and expert choice on Q3_K, larch_mmvq_id on the GGUF blocks against
 // vv_mmvq_id_rq3 on the same blocks repacked, f32 out. Prints both times and the largest difference relative to
 // the output's peak; exits 1 past 1e-3.
 void run_repack_id(const arguments& parsed) {
-  require_only(parsed, {"--device", "--experts", "--rows", "--slots", "--n", "--k", "--weighted", "--iterations",
-                        "--layout", "--lanes", "--cols"});
-  const auto layout_arg = parsed.values.find("--layout");
-  const bool nq3 = layout_arg != parsed.values.end() && layout_arg->second == "nq3";
-  if (layout_arg != parsed.values.end() && !nq3 && layout_arg->second != "rq3") fail("--layout must be rq3 or nq3");
+  require_only(parsed, {"--device", "--experts", "--rows", "--slots", "--n", "--k", "--weighted", "--iterations"});
   const uint64_t ordinal = bounded(parsed, "--device", 0, std::numeric_limits<int32_t>::max());
   const uint64_t experts = bounded(parsed, "--experts", 1, 512);
   const uint64_t rows = bounded(parsed, "--rows", 1, 64);
@@ -791,11 +785,10 @@ void run_repack_id(const arguments& parsed) {
   const bool weighted = bounded(parsed, "--weighted", 0, 1) == 1;
   const uint64_t iterations = bounded(parsed, "--iterations", 1, kMaxIterations);
   if (k % 512) fail("--k must be a multiple of 512");
-  const uint64_t nb = k / 256, pairs = rows * slots;
-  const uint64_t rs = (nb * 110 + 15) / 16 * 16;  // nq3 rows are Q3_K's size
+  const uint64_t nb = k / 256, rs = (nb * 110 + 15) / 16 * 16, pairs = rows * slots;
   rng g(41);
   const bytes w = quant(LARCH_Q3_K, int64_t(experts * n), int64_t(k), g);
-  const bytes wr = nq3 ? repack_nq3(w, experts * n, nb, rs) : repack_q3_k(w, experts * n, nb, rs);
+  const bytes wr = repack_q3_k(w, experts * n, nb, rs);
   const bytes x = halves(size_t((weighted ? pairs : rows) * k), g);
   std::vector<int32_t> ids(static_cast<size_t>(pairs));
   for (uint64_t p = 0; p < pairs; ++p) ids[size_t(p)] = int32_t(p % experts);
@@ -835,16 +828,7 @@ void run_repack_id(const arguments& parsed) {
   run.sync("repack-id reference timing");
 
   id<MTLDevice> device = direct_device(ordinal);
-  // nq3 only: --lanes full|narrow (default narrow at k % 1024, which full cannot take) and --cols 2|4|8 a simdgroup
-  const auto lanes_arg = parsed.values.find("--lanes"), cols_arg = parsed.values.find("--cols");
-  const bool narrow = k % 1024 || (lanes_arg != parsed.values.end() && lanes_arg->second == "narrow");
-  const uint64_t cols = cols_arg == parsed.values.end() ? 4 : bounded(parsed, "--cols", 2, 8);
-  if (cols != 2 && cols != 4 && cols != 8) fail("--cols must be 2, 4 or 8");
-  if (!nq3 && cols != 4) fail("--cols is for --layout nq3");
-  const std::string name = !nq3 ? "vv_mmvq_id_rq3"
-                                : std::string(narrow ? "vv_mmvq_id1n_nq3" : "vv_mmvq_id1_nq3") +
-                                      (cols == 4 ? "" : "_c" + std::to_string(cols));
-  id<MTLComputePipelineState> pipe = metal_pipeline(device, name);
+  id<MTLComputePipelineState> pipe = metal_pipeline(device, "vv_mmvq_id_rq3");
   id<MTLCommandQueue> queue = [device newCommandQueue];
   id<MTLBuffer> w_buf = [device newBufferWithBytes:wr.data() length:wr.size() options:MTLResourceStorageModeShared];
   id<MTLBuffer> x_buf = [device newBufferWithBytes:x.data() length:x.size() options:MTLResourceStorageModeShared];
@@ -876,7 +860,7 @@ void run_repack_id(const arguments& parsed) {
     [e setBuffer:wt_buf offset:0 atIndex:4];
     [e setBuffer:out_buf offset:0 atIndex:5];
     [e setBytes:&a length:sizeof a atIndex:6];
-    [e dispatchThreadgroups:MTLSizeMake(NSUInteger((n + 2 * cols - 1) / (2 * cols)), NSUInteger(weighted ? rows : pairs), 1)
+    [e dispatchThreadgroups:MTLSizeMake(NSUInteger((n + 7) / 8), NSUInteger(weighted ? rows : pairs), 1)
         threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
   };
   {
@@ -902,9 +886,9 @@ void run_repack_id(const arguments& parsed) {
   wait_for(cb, "repack-id timing");
   const double rq_ns = (cb.GPUEndTime - cb.GPUStartTime) * 1e9;
   const uint64_t read = std::min(pairs, experts) * n * nb * 110;
-  std::printf("mode=repack-id layout=%s kernel=%s experts=%llu rows=%llu slots=%llu n=%llu k=%llu weighted=%d iterations=%llu "
+  std::printf("mode=repack-id experts=%llu rows=%llu slots=%llu n=%llu k=%llu weighted=%d iterations=%llu "
               "ref_us=%.3f repacked_us=%.3f ref_gbps=%.3f repacked_gbps=%.3f max_rel=%.3g %s\n",
-              nq3 ? "nq3" : "rq3", name.c_str(), static_cast<unsigned long long>(experts), static_cast<unsigned long long>(rows),
+              static_cast<unsigned long long>(experts), static_cast<unsigned long long>(rows),
               static_cast<unsigned long long>(slots), static_cast<unsigned long long>(n),
               static_cast<unsigned long long>(k), int(weighted), static_cast<unsigned long long>(iterations),
               double(ref_ns) / 1e3 / double(iterations), rq_ns / 1e3 / double(iterations),
@@ -983,75 +967,23 @@ bytes repack_aq3(const bytes& w, uint64_t rows, uint64_t nb, uint64_t rs) {
   return out;
 }
 
-// Q3_K rows of nb blocks (nb even) in args.h's nq3 layout: codes q + 4 in per-lane words, each block's 12 scale bytes
-// and fp16 d, in pairs of blocks; as many bytes as the Q3_K blocks. Input 128 u + 16 f + 4 j + e of a row is code 4 f + e of item j of
-// unit u, pair P = 2 f + e / 2.
-bytes repack_nq3(const bytes& w, uint64_t rows, uint64_t nb, uint64_t rs) {
-  bytes out(size_t(rows * rs), 0);
-  for (uint64_t r = 0; r < rows; ++r) {
-    uint8_t* o = out.data() + r * rs;
-    for (uint64_t b = 0; b < nb; ++b) {
-      const uint8_t* q = w.data() + (r * nb + b) * 110;
-      std::memcpy(o + nq3_scales_at(uint32_t(2 * b)), q + 96, 12);  // nq3.h: Q3_K's scale bytes as they are
-      std::memcpy(o + nq3_d_at(uint32_t(b)), q + 108, 2);
-      for (int i = 0; i < 256; ++i) {
-        const int c = i / 32, n = c / 4, u = c % 4, l = i % 32;
-        const uint32_t code = uint32_t(((q[32 + 32 * n + l] >> (2 * u)) & 3) | ((q[l] >> (4 * n + u)) & 1) << 2);
-        const uint64_t unit = b * 2 + i / 128;
-        const int f = (i % 128) / 16, j = (i % 16) / 4, e = i % 4, pair = 2 * f + e / 2;
-        uint32_t words[3];
-        uint8_t* at = o + nq3_codes_at(uint32_t(unit), uint32_t(j));
-        std::memcpy(words, at, 12);
-        if (pair < 15) {
-          words[pair / 5] |= code << (3 * (pair % 5) + 16 * (e % 2));
-        } else {
-          for (int bit = 0; bit < 3; ++bit) words[bit] |= ((code >> bit) & 1) << (15 + 16 * (e % 2));
-        }
-        std::memcpy(at, words, 12);
-      }
-    }
-  }
-  return out;
-}
-
-// Code of input i of a row in repack_nq3's layout, read as vv_mmvq_nax_nq3 reads it.
-int nq3_code(const uint8_t* row, uint64_t i) {
-  const uint64_t unit = i / 128;
-  const int f = int(i % 128) / 16, j = int(i % 16) / 4, e = int(i % 4), pair = 2 * f + e / 2;
-  uint32_t words[3];
-  std::memcpy(words, row + nq3_codes_at(uint32_t(unit), uint32_t(j)), 12);
-  uint32_t v;
-  if (pair < 15)
-    v = words[pair / 5] >> (3 * (pair % 5)) & 0x00070007u;
-  else
-    v = (words[0] >> 15 & 0x00010001u) | (words[1] >> 14 & 0x00020002u) | (words[2] >> 13 & 0x00040004u);
-  return int((e % 2 ? v >> 16 : v) & 7);
-}
-
 // metal_perf affine-q3: larch_mmvq on Q3_K blocks (today's kernels) against vv_mmvq_aq3 on the same weights in the
 // exact affine layout, f32 out. First checks every repacked weight equals ggml's Q3_K value bit for bit, then prints
 // both times, the bytes per weight and the largest output difference relative to the output's peak; exits 1 on a
 // weight mismatch or past 1e-3.
 void run_affine_q3(const arguments& parsed) {
-  require_only(parsed, {"--device", "--rows", "--n", "--k", "--iterations", "--layout"});
-  const auto layout_arg = parsed.values.find("--layout");
-  const bool nax1 = layout_arg != parsed.values.end() && layout_arg->second == "nax1";
-  const bool nax = nax1 || (layout_arg != parsed.values.end() && layout_arg->second == "nax");
-  if (layout_arg != parsed.values.end() && !nax && layout_arg->second != "affine")
-    fail("--layout must be affine, nax or nax1");
+  require_only(parsed, {"--device", "--rows", "--n", "--k", "--iterations"});
   const uint64_t ordinal = bounded(parsed, "--device", 0, std::numeric_limits<int32_t>::max());
   const uint64_t rows = bounded(parsed, "--rows", 1, 64);
   const uint64_t n = bounded(parsed, "--n", 1, kMaxDimension);
   const uint64_t k = bounded(parsed, "--k", 512, kMaxDimension);
   const uint64_t iterations = bounded(parsed, "--iterations", 1, kMaxIterations);
   if (k % 512) fail("--k must be a multiple of 512");
-  if (nax && !nax1 && rows > 16) fail("--layout nax takes at most 16 rows");
   const uint64_t nb = k / 256, code_bytes = k * 3 / 8, groups = k / 16;
-  const uint64_t row_bytes = nax ? nb * 110 : code_bytes + groups + nb * 2;
-  const uint64_t rs = (row_bytes + 15) / 16 * 16;
+  const uint64_t rs = (code_bytes + groups + nb * 2 + 15) / 16 * 16;
   rng g(43);
   const bytes w = quant(LARCH_Q3_K, int64_t(n), int64_t(k), g);
-  const bytes wr = nax ? repack_nq3(w, n, nb, rs) : repack_aq3(w, n, nb, rs);
+  const bytes wr = repack_aq3(w, n, nb, rs);
   uint64_t mismatched = 0;
   for (uint64_t r = 0; r < n; ++r) {
     const uint8_t* o = wr.data() + r * rs;
@@ -1059,20 +991,12 @@ void run_affine_q3(const arguments& parsed) {
       float ref[256];
       q3_k_block_ref(w.data() + (r * nb + b) * 110, ref);
       uint16_t dh;
-      std::memcpy(&dh, o + (nax ? nq3_d_at(uint32_t(b)) : code_bytes + groups + b * 2), 2);
+      std::memcpy(&dh, o + code_bytes + groups + b * 2, 2);
       for (int i = 0; i < 256; ++i) {
         const uint64_t e = b * 256 + i, bit = 3 * e;
         const uint32_t word = uint32_t(o[bit / 8]) | (bit / 8 + 1 < code_bytes ? uint32_t(o[bit / 8 + 1]) << 8 : 0);
-        const int code = nax ? nq3_code(o, e) : int(word >> (bit % 8) & 7);
-        int sc;
-        if (nax) {  // nq3.h's read of block b's scale bytes
-          const uint8_t* sb = o + nq3_scales_at(uint32_t(2 * b));
-          const int si = i / 16;
-          sc = ((si < 8 ? sb[si] & 0xF : sb[si - 8] >> 4) | ((sb[8 + si % 4] >> (2 * (si / 4))) & 3) << 4) - 32;
-        } else {
-          sc = int8_t(o[code_bytes + e / 16]);
-        }
-        const float s = half_to_float(dh) * float(sc);
+        const int code = int(word >> (bit % 8) & 7);
+        const float s = half_to_float(dh) * float(int8_t(o[code_bytes + e / 16]));
         const float mine = s * float(code - 4);
         if (std::memcmp(&mine, &ref[i], 4)) ++mismatched;
       }
@@ -1101,9 +1025,7 @@ void run_affine_q3(const arguments& parsed) {
   run.sync("affine-q3 reference timing");
 
   id<MTLDevice> device = direct_device(ordinal);
-  id<MTLComputePipelineState> pipe = nax1 ? metal_pipeline(device, "vv_mmvq1_nq3")
-                                     : nax  ? metal_pipeline(device, "vv_mmvq_nax_nq3", true)
-                                            : metal_pipeline(device, "vv_mmvq_aq3");
+  id<MTLComputePipelineState> pipe = metal_pipeline(device, "vv_mmvq_aq3");
   id<MTLCommandQueue> queue = [device newCommandQueue];
   id<MTLBuffer> w_buf = [device newBufferWithBytes:wr.data() length:wr.size() options:MTLResourceStorageModeShared];
   id<MTLBuffer> x_buf = [device newBufferWithBytes:x.data() length:x.size() options:MTLResourceStorageModeShared];
@@ -1121,19 +1043,10 @@ void run_affine_q3(const arguments& parsed) {
     [e setComputePipelineState:pipe];
     [e setBuffer:w_buf offset:0 atIndex:0];
     [e setBuffer:x_buf offset:0 atIndex:1];
-    // The nq3 kernels take mmvq's bindings (w, x, bias, out, args; no bias here), vv_mmvq_aq3 (w, x, out, args).
-    const NSUInteger o = nax ? 3 : 2;
-    if (nax) [e setBuffer:w_buf offset:0 atIndex:2];
-    [e setBuffer:out_buf offset:0 atIndex:o];
-    [e setBytes:&a length:sizeof a atIndex:o + 1];
-    if (nax && !nax1)
-      [e dispatchThreadgroups:MTLSizeMake(NSUInteger((n + 31) / 32), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    else if (nax1)
-      [e dispatchThreadgroups:MTLSizeMake(NSUInteger((n + 7) / 8), NSUInteger(rows), 1)
-          threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-    else
-      [e dispatchThreadgroups:MTLSizeMake(NSUInteger(rows), NSUInteger((n + 7) / 8), 1)
-          threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    [e setBuffer:out_buf offset:0 atIndex:2];
+    [e setBytes:&a length:sizeof a atIndex:3];
+    [e dispatchThreadgroups:MTLSizeMake(NSUInteger(rows), NSUInteger((n + 7) / 8), 1)
+        threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
   };
   {
     id<MTLCommandBuffer> cb = [queue commandBuffer];
@@ -1157,12 +1070,12 @@ void run_affine_q3(const arguments& parsed) {
   [cb commit];
   wait_for(cb, "affine-q3 timing");
   const double aq_ns = (cb.GPUEndTime - cb.GPUStartTime) * 1e9;
-  std::printf("mode=affine-q3 layout=%s rows=%llu n=%llu k=%llu iterations=%llu ref_us=%.3f affine_us=%.3f "
+  std::printf("mode=affine-q3 rows=%llu n=%llu k=%llu iterations=%llu ref_us=%.3f affine_us=%.3f "
               "q3k_bits_per_weight=%.4f affine_bits_per_weight=%.4f weight_mismatches=%llu max_rel=%.3g %s\n",
-              nax1 ? "nax1" : nax ? "nax" : "affine", static_cast<unsigned long long>(rows), static_cast<unsigned long long>(n),
+              static_cast<unsigned long long>(rows), static_cast<unsigned long long>(n),
               static_cast<unsigned long long>(k), static_cast<unsigned long long>(iterations),
               double(ref_ns) / 1e3 / double(iterations), aq_ns / 1e3 / double(iterations), 110.0 * 8 / 256,
-              double(row_bytes) * 8 / double(k), static_cast<unsigned long long>(mismatched), rel,
+              double(code_bytes + groups + nb * 2) * 8 / double(k), static_cast<unsigned long long>(mismatched), rel,
               !mismatched && rel <= 1e-3 ? "pass" : "FAIL");
   if (mismatched) fail("affine-q3 weights differ from ggml's Q3_K values");
   if (rel > 1e-3) fail("vv_mmvq_aq3 differs from larch_mmvq by more than 1e-3 of the output's peak");

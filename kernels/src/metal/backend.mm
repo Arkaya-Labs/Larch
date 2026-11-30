@@ -31,8 +31,8 @@ extern "C" const std::size_t larch_nax_metallib_len;
 
 /// Every kernel of ops.metal as a pipeline, built at open. A per-dtype slot is nil where the op has no
 /// kernel for that dtype; the op's host checks rule those dtypes out first.
-// Per-dtype tables run to LARCH_NQ3; Q2_K's slots stay nil (no_weights refuses it first).
-constexpr int DTYPES = LARCH_NQ3 + 1;
+// Per-dtype tables run to LARCH_Q3_K; Q2_K has no slot (no_weights refuses it first).
+constexpr int DTYPES = LARCH_Q3_K + 1;
 
 struct kernels {
   id<MTLComputePipelineState> embed[DTYPES], dequant[DTYPES], mmvq[DTYPES];
@@ -41,14 +41,11 @@ struct kernels {
   id<MTLComputePipelineState> mmvq1[DTYPES];        // 1 row: Q3_K, Q4_K, Q5_K and Q6_K, nil for the others
   id<MTLComputePipelineState> mmvq_mma[2][DTYPES];  // up to 8 and up to 16 rows: the K-quants
   id<MTLComputePipelineState> mmvq_nax_q3_k;  // Q3_K at 2-16 rows under LARCH_METAL_MMVQ_NAX (attn_full_nax.metal)
-  // nq3's own kernels: 1 row (ops.metal), 2-16 rows (attn_full_nax.metal; nil without macOS 26.2 and the tensor
-  // API), and per-pair mmvq_id for k from 1024 and under it. Its other ops take the generic decoder's kernels.
-  id<MTLComputePipelineState> mmvq1_nq3, mmvq_nax_nq3, mmvq_id_nq3[2];
   // Q8_0, Q4_K, Q5_K and Q6_K at 2-16 rows on NAX fragments (attn_full_nax.metal; nil without macOS 26.2, the
   // tensor API or LARCH_METAL_NAX_DENSE).
   id<MTLComputePipelineState> mmvq_nax_q8_0, mmvq_nax_q4_k, mmvq_nax_q5_k, mmvq_nax_q6_k;
-  // fused_moe_gate_up's per-pair kernels (mmvq_id1, mmvq_id1n and nq3's, both sums then silu_mul's expression):
-  // the K-quants and nq3, nil for the others; _n is under 1024 wide, as mmvq_id picks it.
+  // fused_moe_gate_up's per-pair kernels (mmvq_id1 and mmvq_id1n's, both sums then silu_mul's expression):
+  // the K-quants, nil for the others; _n is under 1024 wide, as mmvq_id picks it.
   id<MTLComputePipelineState> moe_gu[DTYPES], moe_gu_n[DTYPES];
   // mmvq_verify's staged tile at 8, 16 and 32 rows (vv_mmvq_st, staged.metal): Q3_K to Q8_0 on Apple GPU family 10,
   // nil elsewhere
@@ -314,8 +311,8 @@ static uint32_t gpu_cores(id<MTLDevice> dev) {
 }
 
 // The suffix of a per-dtype kernel's name in ops.metal.
-static const char* const dtype_name[] = {"f32",  "f16",  "bf16", "i32",      "q4_k", "q5_k", "q6_k",
-                                         "q8_0", "q4_0", "q5_0", "fp8_e4m3", "q3_k", "q2_k", "nq3"};
+static const char* const dtype_name[] = {"f32",  "f16",  "bf16", "i32",      "q4_k", "q5_k",
+                                         "q6_k", "q8_0", "q4_0", "q5_0", "fp8_e4m3", "q3_k"};
 static_assert(std::size(dtype_name) == DTYPES, "one name per larch_dtype");
 
 // Apple's figures (6.4); the Rust side reports them as Estimated. Unknown chips get 0 (Missing).
@@ -451,8 +448,7 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
     };
     kernels k{};
     for (const larch_dtype t :
-         {LARCH_F32, LARCH_F16, LARCH_Q3_K, LARCH_Q4_K, LARCH_Q5_K, LARCH_Q6_K, LARCH_Q8_0, LARCH_Q4_0, LARCH_Q5_0,
-          LARCH_NQ3}) {
+         {LARCH_F32, LARCH_F16, LARCH_Q3_K, LARCH_Q4_K, LARCH_Q5_K, LARCH_Q6_K, LARCH_Q8_0, LARCH_Q4_0, LARCH_Q5_0}) {
       k.embed[t] = pipe(std::string("vv_embed_") + dtype_name[t], 256);  // each
       if (!cpu::is_quant(t)) continue;
       k.dequant[t] = pipe(std::string("vv_dequant_") + dtype_name[t], 256);  // each
@@ -468,7 +464,7 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
       }
       // G1's best step (M5, 14 Nov): 32 inputs for the K-quants, 128 for Q8_0. All three row tiles or none, so a format
       // never changes kernel with the row count.
-      if (tensor_capable && !tensor_off && t != LARCH_Q4_0 && t != LARCH_Q5_0 && t != LARCH_NQ3) {
+      if (tensor_capable && !tensor_off && t != LARCH_Q4_0 && t != LARCH_Q5_0) {
         auto& st_tiles = k.mmvq_st;
         for (int m = 0; m < 3; ++m)
           st_tiles[m][t] = opt(std::string("vv_mmvq_st") + (t == LARCH_Q8_0 ? "128" : "32") + "_m" +
@@ -489,11 +485,6 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
         k.mmvq_id_mm_sg[t] = opt(std::string("vv_mmvq_id_mm_sg_") + dtype_name[t], GEMM_QS_SG * 32);
       }
     }
-    k.mmvq1_nq3 = pipe("vv_mmvq1_nq3", 64);
-    k.mmvq_id_nq3[0] = pipe("vv_mmvq_id1_nq3", 64);
-    k.mmvq_id_nq3[1] = pipe("vv_mmvq_id1n_nq3", 64);
-    k.moe_gu[LARCH_NQ3] = pipe("vv_moe_gu_nq3", 64);
-    k.moe_gu_n[LARCH_NQ3] = pipe("vv_moe_gu_n_nq3", 64);
     k.gemm = pipe("vv_gemm", 128);
     k.gemv = pipe("vv_gemv", 32 * GEMV_SG);
     if (tensor_forced || tensor_timed) {  // timed and nil: simdgroup GEMM without a race
@@ -545,7 +536,6 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
           k.attn_paged_nax[wide] = opt("vv_attn_paged_nax" + std::to_string(64 << wide) + (fed.attn_nax_hm ? "_hm" : ""),
                                        wide == 2 ? 256 : 128);
         if (fed.mmvq_nax) k.mmvq_nax_q3_k = opt(fed.mmvq_nax_raw ? "vv_mmvq_nax_raw_q3_k" : "vv_mmvq_nax_q3_k", 256);
-        k.mmvq_nax_nq3 = opt("vv_mmvq_nax_nq3", 256);
         if (fed.nax_dense) {
           k.mmvq_nax_q8_0 = opt("vv_mmvq_nax_q8_0", 256);
           k.mmvq_nax_q4_k = opt("vv_mmvq_nax_q4_k", 256);
@@ -598,7 +588,7 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
     if (d->tensor_gemm) {  // only for the tensor path: nil keeps the shallow tile, and the deferred dequant
       d->k.gemm_tensor_deep = opt("vv_gemm_tensor_deep", 32 * GEMM_TENSOR_DEEP_SG);
       for (const larch_dtype t :
-           {LARCH_Q3_K, LARCH_Q4_K, LARCH_Q5_K, LARCH_Q6_K, LARCH_Q8_0, LARCH_Q4_0, LARCH_Q5_0, LARCH_NQ3})
+           {LARCH_Q3_K, LARCH_Q4_K, LARCH_Q5_K, LARCH_Q6_K, LARCH_Q8_0, LARCH_Q4_0, LARCH_Q5_0})
         for (int v = 0; v < 4; ++v) {
           const int big = v / 2, narrow = v % 2;
           d->k.gemm_q[big][narrow][t] = opt(
@@ -606,7 +596,7 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
               GEMM_Q_SG * 32);
         }
       for (const larch_dtype t :
-           {LARCH_Q3_K, LARCH_Q4_K, LARCH_Q5_K, LARCH_Q6_K, LARCH_Q8_0, LARCH_Q4_0, LARCH_Q5_0, LARCH_NQ3})
+           {LARCH_Q3_K, LARCH_Q4_K, LARCH_Q5_K, LARCH_Q6_K, LARCH_Q8_0, LARCH_Q4_0, LARCH_Q5_0})
         for (int tall = 0; tall < 2; ++tall)
           d->k.mmvq_id_mm[tall][t] =
               opt(std::string(tall ? "vv_mmvq_id_mm64x32_" : "vv_mmvq_id_mm_") + dtype_name[t], MOE_MM_SG * 32);
@@ -1219,16 +1209,6 @@ void mmvq_rows(larch_stream* vs, const view& w, const view& x, const view& b, co
   const mm_args a{x.rs, w.rs, o.rs, b.rs, u32(x.rows), u32(w.rows), u32(w.cols), b.b ? 1u : 0u,
                   o.dtype == LARCH_F32 ? 1u : 0u, 1.0f, 0.0f, 0};
   auto* stream = static_cast<mtl_stream*>(vs);
-  // nq3 (k a multiple of 512, rows 4-aligned, larch.h): its own kernels where x's rows are 8- and 16-byte aligned,
-  // else the generic decoder's below.
-  if (w.dtype == LARCH_NQ3 && x.rows == 1 && !(x.off % 8)) {
-    groups(stream, ks(vs).mmvq1_nq3, {input(w), input(x), input_or(b, at(w)), at(o)}, a, (w.rows + 7) / 8, 64, 1);
-    return;
-  }
-  if (w.dtype == LARCH_NQ3 && x.rows >= 2 && x.rows <= 16 && ks(vs).mmvq_nax_nq3 && !(x.off % 16) && !(x.rs % 16)) {
-    groups(stream, ks(vs).mmvq_nax_nq3, {input(w), input(x), input_or(b, at(w)), at(o)}, a, (w.rows + 31) / 32, 256);
-    return;
-  }
   // Q8_0 and Q6_K (2-byte aligned w), Q4_K and Q5_K (4-byte aligned w): the same NAX plan on GGUF blocks, where
   // it beat the other kernels with weights read from memory (M5, metal_perf mmvq --copies, 28 Nov): Q8_0 and Q6_K
   // from 4 rows (Q8_0 512 x 2048 at 8 rows 23.4 -> 12.5 us, lm_head 3352 -> 3179), Q5_K from 4 rows at n >= 4096
@@ -1430,12 +1410,6 @@ larch_status mmvq_id(larch_stream* vs, const larch_tensor* w_quant, const larch_
         pair_hist(s, ids, u32(x.rows), u32(slots),
                   std::string(s->check ? "check " : "") + dtype_name[w.dtype] + " " + std::to_string(n) + "x" +
                       std::to_string(w.cols) + ", " + std::to_string(x.rows) + " rows");
-      if (w.dtype == LARCH_NQ3) {  // 2 simdgroups of 4 columns; under 1024 wide, 4 lanes a unit's item instead of 8
-        groups(s, ks(vs).mmvq_id_nq3[w.cols < 1024],
-               {input(w), input(x), input(ids), input_or(b, at(w)), input_or(wt, at(w)), at(o)}, a, (n + 7) / 8, 64,
-               weighted ? x.rows : pairs);
-        return;
-      }
       id<MTLComputePipelineState> narrow = w.cols < 1024 ? ks(vs).mmvq_id1n[w.dtype] : nil;
       const int64_t cols = MMVQ1_SG * (narrow ? MMVQ1N_C : MMVQ1_NR);
       if (id<MTLComputePipelineState> one = narrow ? narrow : ks(vs).mmvq_id1[w.dtype])
@@ -1757,16 +1731,15 @@ larch_status fused_moe_gate_up(larch_stream* vs, const larch_tensor* gate_w, con
     const bool per_pair = s->check || pairs < MOE_GROUP_PAIRS * experts || experts > MOE_ROUTE_MAX ||
                           g.cols > 1024 * MOE_GROUP_T;
     if (!per_pair || g.dtype != u.dtype || g.rs != u.rs) throw unsupported("fused_moe_gate_up: not one per-pair format");
-    const bool nq3 = g.dtype == LARCH_NQ3;
     const id<MTLComputePipelineState> narrow = g.cols < 1024 ? ks(vs).moe_gu_n[g.dtype] : nil;
     const id<MTLComputePipelineState> pso = narrow ? narrow : ks(vs).moe_gu[g.dtype];
     if (!pso) throw unsupported("fused_moe_gate_up: no fused kernel for this format");
     writable(o);
     const id_args a{x.rs, x.ndim == 3 ? uint64_t(g.cols) * 2 : 0, g.rs, ids.rs, 0, o.rs, uint64_t(n) * 2, 0, u32(n),
                     u32(g.cols), u32(slots), 0, 0, 0, u32(experts), u32(x.rows)};
-    const int64_t cols = nq3 ? 8 : MMVQ1_SG * (narrow ? MMVQ1N_C : MMVQ1_NR);
+    const int64_t cols = MMVQ1_SG * (narrow ? MMVQ1N_C : MMVQ1_NR);
     groups(s, pso, {input(g), input(x), input(ids), input(g), input(u), at(o)}, a, (n + cols - 1) / cols,
-           nq3 ? 64 : 32 * MMVQ1_SG, pairs);
+           32 * MMVQ1_SG, pairs);
   });
 }
 

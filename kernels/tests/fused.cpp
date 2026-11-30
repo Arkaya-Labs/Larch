@@ -462,9 +462,6 @@ int main() {
   }
   for (const larch_dtype t : QUANTS)
     for (const int64_t r : ROWS) moe_gate_up(t, t, r);
-  // nq3 (Metal's Q3_K rewrite; k = D = 512 is one pair) where the device takes it.
-  if (!lacks_kernels(dev, st, LARCH_NQ3))
-    for (const int64_t r : ROWS) moe_gate_up(LARCH_NQ3, LARCH_NQ3, r);
   for (const int64_t r : {int64_t(1), int64_t(3)}) moe_gate_up(LARCH_Q3_K, LARCH_Q4_K, r);
   for (const int64_t r : {int64_t(1), int64_t(3)}) moe_gate_up_padded(r);
   for (const larch_dtype t : QUANTS)

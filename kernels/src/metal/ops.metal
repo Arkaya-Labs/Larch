@@ -6,7 +6,6 @@
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 
 #include "args.h"
-#include "nq3.h"
 
 using namespace metal;
 using namespace mpp::tensor_ops;
@@ -25,30 +24,6 @@ kernel void vv_perf_copy(device const uchar* source [[buffer(0)]], device uchar*
   }
   const uint tail = uint(bytes - offset);
   for (uint byte = 0; byte < tail; ++byte) destination[offset + byte] = source[offset + byte];
-}
-
-// Sub-block c (0..15) of an nq3 pair of Q3_K blocks (args.h, nq3.h): inputs 32 c .. + 31 are unit u = c / 4's
-// f = 2 (c % 4) and f + 1, every item j and e; Q3_K's value bit for bit, deq_q3_k's f32 expression (d times the
-// scale, times code - 4). The fast kernels read it in place; this serves the others (embed, dequant, prefill).
-void deq_nq3(bytes_in b, int c, thread float* y) {
-  const uint u = uint(c) / 4, m = uint(c) % 4;
-  const uint2 sc = nq3_scales(b + nq3_scales_at(u), u % 2);
-  const float d = h16(b + nq3_d_at(u / 2));
-  // Groups f = 2 m and 2 m + 1 (inputs 16 f .. + 15 of the unit) take one scale each.
-  const float dl[2] = {d * float(int(as_type<uchar4>(m < 2 ? sc.x : sc.y)[2 * m % 4]) - 32),
-                       d * float(int(as_type<uchar4>(m < 2 ? sc.x : sc.y)[2 * m % 4 + 1]) - 32)};
-  for (uint j = 0; j < 4; ++j) {  // item j: elements 16 ff + 4 j + e of the sub-block, its three words once
-    device const uint* cw = (device const uint*)(b + nq3_codes_at(u, j));
-    const uint w0 = cw[0], w1 = cw[1], w2 = cw[2];
-    for (uint ff = 0; ff < 2; ++ff)
-      for (uint e = 0; e < 4; ++e) {
-        const uint P = 4 * m + 2 * ff + e / 2, hi = 16 * (e % 2);
-        const uint w = P < 5 ? w0 : P < 10 ? w1 : w2;
-        const uint code = P < 15 ? w >> (3 * (P % 5) + hi) & 7
-                                 : (w0 >> (15 + hi) & 1) | (w1 >> (15 + hi) & 1) << 1 | (w2 >> (15 + hi) & 1) << 2;
-        y[16 * ff + 4 * j + e] = dl[ff] * float(int(code) - 4);
-      }
-  }
 }
 
 // Element (r, n) of a matmul's c: bias[n] added when there is one, then stored as c's f32 or f16.
@@ -733,162 +708,6 @@ kernel void vv_mmvq_id_rq3(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], b
   }
 }
 
-// mmvq at 1 row on nq3 (larch.h LARCH_NQ3; metal_perf affine-q3 --layout nax1 times it): one row of x on
-// attn_full_nax.metal's vv_mmvq_nax_nq3 layout, on MLX's qmv_fast plan (2 simdgroups of 4 columns, x loaded once for the 4). A step is
-// 1024 inputs: lane l takes item j = l % 4 of unit u = l / 4, its three code words, the unit's 8 scales (nq3.h) and its
-// block's d; its inputs are 16 f + 4 j + e of the unit. A pair of weights is one shift, one mask and one or into
-// half2 1024 + code, minus 1028: code - 4, exact. Each group's f32 dot takes its scale, each unit's sum its d.
-// Grid (ceil(n / 8), rows); the host sends k a multiple of 512 and x rows 8-byte aligned.
-kernel void vv_mmvq1_nq3(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], bytes_in bias [[buffer(2)]],
-                         device uchar* out [[buffer(3)]], constant mm_args& a [[buffer(4)]],
-                         uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
-                         ushort lane [[thread_index_in_simdgroup]]) {
-  constexpr short RS = 4;
-  const uint n0 = (tg.x * 2 + sg) * RS;
-  if (n0 >= a.n) return;  // the whole simdgroup
-  const uint units = a.k / 128, j = lane % 4;
-  bytes_in wr[RS];
-  for (short i = 0; i < RS; ++i) wr[i] = w + u64(min(n0 + i, a.n - 1)) * a.b_rs;
-  float res[RS] = {};
-  for (uint u = lane / 4; u < units; u += 8) {
-    device const half* xu = (device const half*)(x + tg.y * a.a_rs) + u * 128 + 4 * j;
-    float4 xs[8];
-#pragma unroll
-    for (short f = 0; f < 8; ++f) xs[f] = float4(*(device const half4*)(xu + 16 * f));
-#pragma unroll
-    for (short r = 0; r < RS; ++r) {
-      device const uint* c = (device const uint*)(wr[r] + nq3_codes_at(u, j));
-      const uint cw[3] = {c[0], c[1], c[2]};
-      const uint2 sc = nq3_scales(wr[r] + nq3_scales_at(u), u % 2);
-      float unit = 0.0f;
-#pragma unroll
-      for (short f = 0; f < 8; ++f) {
-        float g = 0.0f;
-#pragma unroll
-        for (short p = 0; p < 2; ++p) {
-          const short P = 2 * f + p;
-          const uint v = P < 15 ? cw[P / 5] >> (3 * (P % 5)) & 0x00070007u
-                                : (cw[0] >> 15 & 0x00010001u) | (cw[1] >> 14 & 0x00020002u) | (cw[2] >> 13 & 0x00040004u);
-          const float2 q = float2(as_type<half2>(v | 0x64006400u) - half2(1028.0h));
-          g = fma(q.x, xs[f][2 * p], g);
-          g = fma(q.y, xs[f][2 * p + 1], g);
-        }
-        unit = fma(float(as_type<uchar4>(f < 4 ? sc.x : sc.y)[f % 4]) - 32.0f, g, unit);
-      }
-      res[r] = fma(float(*(device const half*)(wr[r] + nq3_d_at(u / 2))), unit, res[r]);
-    }
-  }
-  for (short r = 0; r < RS; ++r) {
-    float v = simd_sum(res[r]);
-    if (lane || n0 + r >= a.n) continue;
-    if (a.has_bias) v += at<float>(bias, a.bias_rs, n0 + r);
-    device uchar* o = out + tg.y * a.c_rs;
-    if (a.c_f32)
-      ((device float*)o)[n0 + r] = v;
-    else
-      ((device half*)o)[n0 + r] = half(v);
-  }
-}
-
-// mmvq_id on nq3 experts (larch.h LARCH_NQ3; metal_perf repack-id --layout nq3 times it): vv_mmvq_id_rq3's grid
-// and expert walk on Q3_K experts in vv_mmvq_nax_nq3's layout, each lane decoding as vv_mmvq1_nq3 does. FH fragments a lane: 8 (a
-// step of 1024 inputs, lane l item l % 4 of unit l / 4) or 4 (512 inputs, lane l fragments 4 (l % 2) .. + 3 of item
-// l / 2 % 4 of unit l / 8, all 32 lanes busy at k 512). x is read with packed loads (larch.h promises 2-byte
-// alignment only).
-template <short FH, short RS, bool GU = false>
-kernel void mmvq_id_nq3(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], bytes_in ids [[buffer(2)]],
-                        bytes_in bias [[buffer(3)]], bytes_in wt [[buffer(4)]], device uchar* out [[buffer(5)]],
-                        constant id_args& a [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
-                        ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
-  constexpr short LPU = 4 * (8 / FH), UPS = 32 / LPU;  // lanes a unit, units a step; RS columns a simdgroup
-  const uint n0 = (tg.x * 2 + sg) * RS;
-  if (n0 >= a.n) return;  // the whole simdgroup
-  const uint r = a.weighted ? tg.y : tg.y / a.slots, first = a.weighted ? 0 : tg.y % a.slots;
-  const uint last = a.weighted ? a.slots : first + 1;
-  const uint units = a.k / 128;
-  const uint j = (lane % LPU) / (8 / FH), f0 = FH == 8 ? 0 : 4 * (lane % 2);
-  float acc[RS] = {};
-  for (uint s = first; s < last; ++s) {
-    const uint e = uint(at<int>(ids + r * a.ids_rs, 4, s));
-    float gv[RS] = {};  // GU: the gate's sums, before pass 1's up
-    for (short pass = 0; pass < (GU ? 2 : 1); ++pass) {
-    bytes_in we = (GU && pass ? wt : w) + u64(e) * a.n * a.w_rs;
-    device const half* xr = (device const half*)(x + r * a.x_rs + s * a.x_slot_rs);
-    bytes_in wr[RS];
-#pragma clang loop unroll(full)
-    for (short c = 0; c < RS; ++c) wr[c] = we + u64(min(n0 + c, a.n - 1)) * a.w_rs;  // a ragged tail recomputes n - 1
-    float sum[RS] = {};
-    for (uint u = lane / LPU; u < units; u += UPS) {
-      float4 xs[FH];
-#pragma clang loop unroll(full)
-      for (short f = 0; f < FH; ++f)
-        xs[f] = float4(half4(*(device const packed_half4*)(xr + u * 128 + 16 * (f0 + f) + 4 * j)));
-#pragma clang loop unroll(full)
-      for (short c = 0; c < RS; ++c) {
-        device const uint* cp = (device const uint*)(wr[c] + nq3_codes_at(u, j));
-        const uint cw[3] = {cp[0], cp[1], cp[2]};
-        const uint2 ss = nq3_scales(wr[c] + nq3_scales_at(u), u % 2);
-        const uint sc = f0 ? ss.y : ss.x, sc1 = ss.y;
-        float unit = 0.0f;
-#pragma clang loop unroll(full)
-        for (short f = 0; f < FH; ++f) {
-          float g = 0.0f;
-#pragma clang loop unroll(full)
-          for (short p = 0; p < 2; ++p) {
-            const uint P = 2 * (f0 + f) + p;
-            const uint v = P < 15 ? cw[P / 5] >> (3 * (P % 5)) & 0x00070007u
-                                  : (cw[0] >> 15 & 0x00010001u) | (cw[1] >> 14 & 0x00020002u) |
-                                        (cw[2] >> 13 & 0x00040004u);
-            const float2 q = float2(as_type<half2>(v | 0x64006400u) - half2(1028.0h));
-            g = fma(q.x, xs[f][2 * p], g);
-            g = fma(q.y, xs[f][2 * p + 1], g);
-          }
-          unit = fma(float(as_type<uchar4>(f < 4 ? sc : sc1)[f % 4]) - 32.0f, g, unit);
-        }
-        sum[c] = fma(h16(wr[c] + nq3_d_at(u / 2)), unit, sum[c]);
-      }
-    }
-    if (GU && !pass) {
-      for (short c = 0; c < RS; ++c) gv[c] = simd_sum(sum[c]);
-      continue;
-    }
-#pragma clang loop unroll(full)
-    for (short c = 0; c < RS; ++c) {
-      const uint n = min(n0 + c, a.n - 1);
-      float v = simd_sum(sum[c]);
-      if (GU) v = silu_gu(gv[c], v);
-      if (a.has_bias) v += at<float>(bias, a.bias_rs, e * a.n + n);
-      if (a.weighted) {
-        acc[c] += at<float>(wt + r * a.wt_rs, 4, s) * v;
-      } else if (!lane && n0 + c < a.n) {
-        device uchar* o = out + r * a.out_rs + s * a.out_slot_rs;
-        if (a.out_f32)
-          ((device float*)o)[n] = v;
-        else
-          ((device half*)o)[n] = half(v);
-      }
-    }
-    }
-  }
-  for (short c = 0; a.weighted && !lane && c < RS && n0 + c < a.n; ++c) {
-    device uchar* o = out + r * a.out_rs;
-    if (a.out_f32)
-      ((device float*)o)[n0 + c] = acc[c];
-    else
-      ((device half*)o)[n0 + c] = half(acc[c]);
-  }
-}
-typedef decltype(mmvq_id_nq3<8, 4>) mmvq_id_nq3_t;
-template [[host_name("vv_mmvq_id1_nq3")]] kernel mmvq_id_nq3_t mmvq_id_nq3<8, 4>;
-template [[host_name("vv_mmvq_id1n_nq3")]] kernel mmvq_id_nq3_t mmvq_id_nq3<4, 4>;
-template [[host_name("vv_mmvq_id1_nq3_c2")]] kernel mmvq_id_nq3_t mmvq_id_nq3<8, 2>;
-template [[host_name("vv_mmvq_id1n_nq3_c2")]] kernel mmvq_id_nq3_t mmvq_id_nq3<4, 2>;
-template [[host_name("vv_mmvq_id1_nq3_c8")]] kernel mmvq_id_nq3_t mmvq_id_nq3<8, 8>;
-template [[host_name("vv_mmvq_id1n_nq3_c8")]] kernel mmvq_id_nq3_t mmvq_id_nq3<4, 8>;
-// fused_moe_gate_up: gate in w, up in wt (unused there), the activation out.
-template [[host_name("vv_moe_gu_nq3")]] kernel mmvq_id_nq3_t mmvq_id_nq3<8, 4, true>;
-template [[host_name("vv_moe_gu_n_nq3")]] kernel mmvq_id_nq3_t mmvq_id_nq3<4, 4, true>;
-
 // Prototype for metal_perf affine-q3 only (no backend path): dense mmvq on Q3_K rewritten exactly into an MLX-style
 // affine 3-bit layout, on MLX's qmv_fast plan (quantized.h qmv_fast_impl and qdot<3>: 2 simdgroups of 4 columns, 16
 // weights a lane, 512 of k a step, x pre-divided by powers of 2 so each code is masked, never shifted). A row
@@ -1182,7 +1001,6 @@ typedef decltype(mmvq_id_grouped<32, 34, deq_q8_0>) mmvq_id_grouped_t;
   template [[host_name("vv_mmvq_id_" #name)]] kernel mmvq_id_t mmvq_id<qk, bytes, deq_##name>;          \
   template [[host_name("vv_mmvq_id_grouped_" #name)]] kernel mmvq_id_grouped_t mmvq_id_grouped<qk, bytes, deq_##name>;
 QUANT(q3_k, 256, 110)
-QUANT(nq3, 512, 220)
 QUANT(q4_k, 256, 144)
 QUANT(q5_k, 256, 176)
 QUANT(q6_k, 256, 210)
@@ -1563,7 +1381,6 @@ typedef decltype(gemm_q<32, 34, deq_q8_0, GEMM_Q_M_SMALL, GEMM_Q_N>) gemm_q_t;
   GEMM_Q1("vv_gemm_q_small_narrow_", name, qk, bytes, GEMM_Q_M_SMALL, GEMM_Q_N / 2) \
   GEMM_Q1("vv_gemm_q_narrow_", name, qk, bytes, GEMM_Q_M, GEMM_Q_N / 2)
 GEMM_Q(q3_k, 256, 110)
-GEMM_Q(nq3, 512, 220)
 GEMM_Q(q4_k, 256, 144)
 GEMM_Q(q5_k, 256, 176)
 GEMM_Q(q6_k, 256, 210)
@@ -1707,7 +1524,6 @@ typedef decltype(mmvq_id_mm_sg<32, 34, deq_q8_0>) mmvq_id_mm_sg_t;
   template [[host_name("vv_gemm_qs_" #name)]] kernel gemm_qs_t gemm_qs<qk, bytes, deq_##name>;      \
   template [[host_name("vv_mmvq_id_mm_sg_" #name)]] kernel mmvq_id_mm_sg_t mmvq_id_mm_sg<qk, bytes, deq_##name>;
 GEMM_QS(q3_k, 256, 110)
-GEMM_QS(nq3, 512, 220)
 GEMM_QS(q4_k, 256, 144)
 GEMM_QS(q5_k, 256, 176)
 GEMM_QS(q6_k, 256, 210)
