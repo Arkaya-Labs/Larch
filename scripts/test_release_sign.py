@@ -157,6 +157,16 @@ class MacOnly(unittest.TestCase):
             self.assertIn(url(dmg), body)
             self.assertIn("Open Anyway", body)
 
+    def test_cuda_ships_on_the_5070_ti_gate_alone(self):
+        targets = ["x86_64-pc-windows-msvc"]
+        base = {"cpu-m8", "clean-windows", "gpu-update-open-app"}
+        with tempfile.TemporaryDirectory() as temp:
+            temp = pathlib.Path(temp)
+            args = argparse.Namespace(version=V, channel="stable", gate_record=gate_record(temp / "a.md", base | {"cuda-5070ti"}))
+            self.assertEqual(rs.gates(args, targets)[1], ["cpu", "cuda"])
+            args.gate_record = gate_record(temp / "b.md", base | {"cuda-4060", "cuda-3050"})
+            self.assertEqual(rs.gates(args, targets)[1], ["cpu"])
+
     def test_a_disk_image_that_differs_from_the_setup_package_is_refused_before_signing(self):
         gh = FakeGitHub({"aarch64-apple-darwin": ["cpu", "metal"]})
         gh.image = gh.image[:1] + [[rs.MAC_SETUP + "/Contents/MacOS/larch-installer", "3" * 64, 3]]

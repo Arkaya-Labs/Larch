@@ -8,8 +8,8 @@ before 1.0, a minor version can change interfaces and file formats.
 Larch for Windows, and fixes for the Mac install.
 
 ### Platforms
-- Windows 11 on 64-bit x86: CPU, and NVIDIA CUDA on RTX 30, 40 and 50 series cards when their
-  release gates pass. Install from PowerShell with `install.ps1`.
+- Windows 11 on 64-bit x86: CPU, and NVIDIA CUDA on RTX 30, 40 and 50 series cards. Install from
+  PowerShell with `install.ps1`.
 
 ### Install
 - macOS: a disk image, `larch-installer-aarch64-apple-darwin.dmg`, holds Larch Setup, so a Mac

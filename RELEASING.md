@@ -99,6 +99,8 @@ Use `X.Y.Z` for the version. Run the local steps from a checkout of the tagged c
    `larch info` to name the Metal device. The CPU chat and the clean-machine install, update and
    uninstall gate of every target the release builds are required. A GPU flavour ships only if its
    parity gates and the update-with-the-app-open gate pass; otherwise it is left out of this release.
+   CUDA needs only `cuda-5070ti`: the 4060 and 3050 gates are recorded when those cards are at hand,
+   but RTX 30 and 40 cards get CUDA without them.
    Answer no to the gates of targets and flavours the release does not build.
 
    **Which platforms a release builds.** The `flavours` table in
