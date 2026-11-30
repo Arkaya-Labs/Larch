@@ -161,6 +161,8 @@ struct vv_ops {
   larch_status (*layernorm)(larch_stream*, const larch_tensor* x, const larch_tensor* w,
                              const larch_tensor* b_or_null, float eps, const larch_tensor* out) = nullptr;
   larch_status (*gelu)(larch_stream*, const larch_tensor* x, const larch_tensor* out) = nullptr;
+  larch_status (*gelu_erf)(larch_stream*, const larch_tensor* x, const larch_tensor* out) = nullptr;
+  larch_status (*to_f16)(larch_stream*, const larch_tensor* x_f32, const larch_tensor* out) = nullptr;
   larch_status (*attn_full)(larch_stream*, const larch_tensor* q, const larch_tensor* k, const larch_tensor* v,
                              uint32_t seg_len, float scale, const larch_tensor* out) = nullptr;
   larch_status (*rope_multi)(larch_stream*, const larch_tensor* qk, const larch_tensor* pos_i32,

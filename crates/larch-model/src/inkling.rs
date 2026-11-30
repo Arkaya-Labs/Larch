@@ -30,7 +30,7 @@ use larch_records::LoadError;
 
 use crate::gguf::{self, Gguf, Value, code};
 use crate::transformer::{PAGE, wrap_halves};
-use crate::{Arch, Model, ModelConfig, RopeCfg, StateBatch, StepBatch, Taps};
+use crate::{Arch, EmbedRun, Model, ModelConfig, RopeCfg, StateBatch, StepBatch, Taps};
 
 /// llama.cpp's limit on cache slots (`LLAMA_MAX_LAYERS`), which bounds the visits.
 const MAX_VISITS: u32 = 512;
@@ -1391,7 +1391,8 @@ impl Inkling {
         Ok(region * per + n)
     }
 
-    /// The forward pass (llama.cpp's `inkling2_loop` graph), logits for `b.logits_rows`.
+    /// The forward pass (llama.cpp's `inkling2_loop` graph), logits for `b.logits_rows`; the rows
+    /// `embeds` names take an image's rows in place of their tokens'.
     fn pass(
         &self,
         s: &Stream,
@@ -1399,6 +1400,7 @@ impl Inkling {
         st: &StateBatch,
         kv: &KvPool,
         logits: &Tensor,
+        embeds: &[EmbedRun],
     ) -> Result<(), KError> {
         let ink = &self.ink;
         let rows = i64::from(b.decode_rows + b.prefill_rows);
@@ -1424,6 +1426,17 @@ impl Inkling {
             ink.rms_eps,
             &self.slot(cur, rows)?,
         )?;
+        // Image rows replace their rows after the norm: llama.cpp skips it for embedding input
+        // (inkling2.cpp's build_inp: "do not normalize raw embeddings").
+        for e in embeds {
+            let n = e.table.shape()[0];
+            ops::embed(
+                s,
+                &e.table,
+                &e.ids,
+                &self.slot(cur, rows)?.rows(i64::from(e.row), n)?,
+            )?;
+        }
         let (start, end) = (ink.loop_start, ink.loop_end);
         let (mut v, mut region) = (0u32, 0usize);
         let mut visit = |layer, pass, blocks: &mut Vec<usize>, cur: &mut usize, bank, region| {
@@ -1659,7 +1672,25 @@ impl Model for Inkling {
         if taps.is_some() {
             return Err(KError::Unsupported);
         }
-        self.pass(s, b, st, kv, logits)
+        self.pass(s, b, st, kv, logits, &[])
+    }
+
+    /// [`Model::forward_state`] with image rows: the state is required, as there.
+    fn forward_embeds(
+        &mut self,
+        s: &Stream,
+        b: &StepBatch,
+        state: Option<&StateBatch>,
+        kv: &KvPool,
+        logits: &Tensor,
+        taps: Option<&Taps>,
+        embeds: &[EmbedRun],
+    ) -> Result<(), KError> {
+        if taps.is_some() {
+            return Err(KError::Unsupported);
+        }
+        let st = state.ok_or(KError::InvalidArg)?;
+        self.pass(s, b, st, kv, logits, embeds)
     }
 
     fn state_slots(&self) -> u32 {

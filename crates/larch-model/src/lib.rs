@@ -11,6 +11,7 @@ mod experts;
 mod fake;
 pub mod gguf;
 mod inkling;
+pub mod inkling_vision;
 pub mod learn;
 pub mod oracle;
 pub mod projector;

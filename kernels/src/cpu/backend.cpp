@@ -257,6 +257,8 @@ larch_status sigmoid_mul(larch_stream*, const larch_tensor*, const larch_tensor*
 larch_status layernorm(larch_stream*, const larch_tensor*, const larch_tensor*, const larch_tensor*, float,
                         const larch_tensor*);
 larch_status gelu(larch_stream*, const larch_tensor*, const larch_tensor*);
+larch_status gelu_erf(larch_stream*, const larch_tensor*, const larch_tensor*);
+larch_status to_f16(larch_stream*, const larch_tensor*, const larch_tensor*);
 larch_status rope_multi(larch_stream*, const larch_tensor*, const larch_tensor*, const larch_rope_multi_params*);
 larch_status attn_full(larch_stream*, const larch_tensor*, const larch_tensor*, const larch_tensor*, uint32_t, float,
                         const larch_tensor*);
@@ -374,6 +376,8 @@ static constexpr vv_ops table = {
     .softmax_backward = cpu::softmax_backward,
     .layernorm = cpu::layernorm,
     .gelu = cpu::gelu,
+    .gelu_erf = cpu::gelu_erf,
+    .to_f16 = cpu::to_f16,
     .attn_full = cpu::attn_full,
     .rope_multi = cpu::rope_multi,
     .fused_moe_gate_up = cpu::fused_moe_gate_up,
