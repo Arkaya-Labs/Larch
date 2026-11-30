@@ -942,15 +942,28 @@ fn beside_gpu_threads(logical: usize) -> u32 {
 struct HostEmbed {
     s: Stream,
     w: W,
-    /// The whole table, or with `rows` only the step's rows, in id order.
+    /// The whole table, or with `rows` only the step's rows, in row order.
     table: Buffer,
-    /// A mapped load's table in the file map: the map, the table's file offset and one row's bytes.
-    /// Each step copies its ids' rows from it into `table` and looks them up there.
-    rows: Option<(Mmap, u64, u64)>,
+    /// A mapped load's table, left in the file map ([`MapRows`]).
+    rows: Option<MapRows>,
     ids: Buffer,
     out: Buffer,
     x: RefCell<Vec<f32>>,
     primed: Cell<Option<i64>>,
+}
+
+/// A mapped load's host embedding: the table stays in the file `map` from byte `at`, `row` bytes a
+/// token. Each step copies its ids' rows from the map into the CPU device's `HostEmbed::table` (the
+/// backend's memcpy reads the map, never Rust), then through `bytes` into `table` on the GPU, which
+/// looks them up there with the ids `iota` (0, 1, ...): a step moves a few KiB of quantized rows,
+/// not its f32 rows, and the GPU embeds as it did from the whole table.
+struct MapRows {
+    map: Mmap,
+    at: u64,
+    row: u64,
+    bytes: RefCell<Vec<u8>>,
+    table: Buffer,
+    iota: Buffer,
 }
 
 /// The float matrices of `g`'s layers a load reads only as f16 side copies, which the weights
@@ -2189,17 +2202,17 @@ impl Transformer {
         let mut cache_dev = None;
         let (weights, hi) = match mapped {
             Some(b) => {
-                // A mapped table: each step copies its rows from the map into a table of
-                // `max_rows` rows, on the CPU device as an upload's whole table.
+                // A mapped table ([`MapRows`]): `max_rows` rows on the CPU device and on the GPU
+                // (1.9 MB at the hybrid MoE target's 2,112 rows), not the 218 MB table.
                 if let (Some(map), Some((off, _))) = (embd_map.take(), embd) {
                     let cpu = Device::open(CPU_COMPUTE).map_err(backend)?;
-                    let logical = std::thread::available_parallelism().map_or(1, |n| n.get());
-                    cpu.set_threads(beside_gpu_threads(logical))
-                        .map_err(backend)?;
                     let calloc = |bytes: u64| {
                         Buffer::alloc(&cpu, bytes.max(1)).map_err(|e| fit_err(&cpu, bytes, e))
                     };
                     let row = tok_embd.dtype.bytes(d as u64);
+                    let iota = alloc(DType::I32.bytes(r as u64))?;
+                    s.upload(&iota, 0, &(0..r as i32).collect::<Vec<_>>())
+                        .map_err(backend)?;
                     host_embd = Some(HostEmbed {
                         s: Stream::new(&cpu).map_err(backend)?,
                         w: W {
@@ -2207,10 +2220,17 @@ impl Transformer {
                             ..tok_embd
                         },
                         table: calloc(row * r as u64)?,
-                        rows: Some((map, g.data_offset + off, row)),
-                        ids: calloc(DType::I32.bytes(r as u64))?,
-                        out: calloc(DType::F32.bytes((r * d) as u64))?,
-                        x: RefCell::new(vec![0f32; (r * d) as usize]),
+                        rows: Some(MapRows {
+                            map,
+                            at: g.data_offset + off,
+                            row,
+                            bytes: RefCell::new(vec![0; (row * r as u64) as usize]),
+                            table: alloc(row * r as u64)?,
+                            iota,
+                        }),
+                        ids: calloc(1)?,
+                        out: calloc(1)?,
+                        x: RefCell::new(Vec::new()),
                         primed: Cell::new(None),
                     });
                 }
@@ -3758,8 +3778,9 @@ impl Transformer {
     }
 
     /// The host embedding's rows of `ids` (a step's token ids, in row order) into the scratch x,
-    /// gathered on the CPU device and uploaded at once; nothing for a device embedding. An id past
-    /// the table is `InvalidArg` (the CPU device checks it).
+    /// gathered on the CPU device and uploaded at once, or for a mapped table ([`MapRows`]) looked
+    /// up on `s`'s GPU from the rows copied there; nothing for a device embedding. An id past the
+    /// table is `InvalidArg` (the CPU device, or the copy from the map, checks it).
     fn host_embed(&self, s: &Stream, ids: &[i32]) -> Result<(), KError> {
         let Some(e) = &self.embd else {
             return Ok(());
@@ -3768,23 +3789,29 @@ impl Transformer {
         if n > self.max_rows {
             return Err(KError::InvalidArg);
         }
-        match &e.rows {
-            // Each id's row from the map, in row order; the lookup then reads rows 0..n.
-            Some((map, at, row)) => {
-                let vocab = u64::from(self.cfg.vocab);
-                let mut local = Vec::with_capacity(ids.len());
-                for (i, &id) in ids.iter().enumerate() {
-                    let id = (u64::try_from(id).ok())
-                        .filter(|&id| id < vocab)
-                        .ok_or(KError::InvalidArg)?;
-                    let from = at + id * row;
-                    e.s.upload_map(&e.table, i as u64 * row, map, from..from + row)?;
-                    local.push(i as i32);
-                }
-                e.s.upload(&e.ids, 0, &local)?;
+        // Each id's row from the map, in row order, then looked up on the GPU as rows 0..n.
+        if let Some(m) = &e.rows {
+            let vocab = u64::from(self.cfg.vocab);
+            for (i, &id) in ids.iter().enumerate() {
+                let id = (u64::try_from(id).ok())
+                    .filter(|&id| id < vocab)
+                    .ok_or(KError::InvalidArg)?;
+                let from = m.at + id * m.row;
+                e.s.upload_map(&e.table, i as u64 * m.row, &m.map, from..from + m.row)?;
             }
-            None => e.s.upload(&e.ids, 0, ids)?,
+            let mut bytes = m.bytes.borrow_mut();
+            let bytes = &mut bytes[..(n as u64 * m.row) as usize];
+            e.s.download(&e.table, 0, bytes)?;
+            s.upload(&m.table, 0, bytes)?;
+            let w = W {
+                shape: [n, d],
+                ..e.w
+            };
+            let it = Tensor::new(&m.iota, 0, DType::I32, &[n])?;
+            let x = Tensor::new(&self.sc.x, 0, DType::F32, &[n, d])?;
+            return ops::embed(s, &w.t(&m.table)?, &it, &x);
         }
+        e.s.upload(&e.ids, 0, ids)?;
         let it = Tensor::new(&e.ids, 0, DType::I32, &[n])?;
         let out = Tensor::new(&e.out, 0, DType::F32, &[n, d])?;
         ops::embed(&e.s, &e.w.t(&e.table)?, &it, &out)?;
