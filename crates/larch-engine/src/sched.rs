@@ -3313,10 +3313,14 @@ impl Scheduler {
             .filter(|&&o| o != id && self.reqs[&o].history_end > 0 && self.reqs[&o].snap.is_none())
             .count()
             + self.waiting.len().saturating_sub(1);
+        // Its own checkpoint stands by its history end, not past it: past it lies the reply the next
+        // prompt carries re-rendered, where the next turn's history may differ and miss it.
+        let by_end = save_by.min(r.history_end / BLOCK_TOKENS * BLOCK_TOKENS);
         let cut_save = r.parks_as() != 0
             && r.history_end > 0
-            && save_by > 0
+            && by_end > reuse
             && self.free_slots.len() < 2 + pending;
+        let save_by = if cut_save { by_end } else { save_by };
         let cut_by = if r.parks_as() == 0 || cut_save {
             save_by
         } else {
@@ -4234,6 +4238,36 @@ mod tests {
             );
             s.check();
         }
+    }
+
+    /// A history ending on a block boundary with a block or more of reply after it: the
+    /// checkpoint stands at the history end, which the next turn shares, not on the reply's last
+    /// whole block, which it re-renders.
+    #[test]
+    fn a_cut_checkpoint_stays_by_the_history_end() {
+        let limits = lim(Policy::DecodeFirst, 1, 512, 0.95);
+        let mut s = Scheduler::new(128);
+        s.set_state_slots(1);
+        s.configure_prefix_cache(24);
+        let mut t = 0;
+        let history: Vec<u32> = (0..32).collect();
+        let turn = |s: &mut Scheduler, t: &mut u64, id, tail: &[u32]| {
+            let (tx, rx) = channel();
+            let r = Request {
+                stop_tokens: vec![STOP],
+                session: 7,
+                keep_kv: true,
+                history_end: history.len() as u32,
+                ..Request::new([&history[..], tail].concat(), 4)
+            };
+            s.admit(Req::new(id, r, tx, Arc::new(AtomicBool::new(false)), 1));
+            run_all(s, &limits, &[90], t);
+            cached(&rx)
+        };
+        assert_eq!(turn(&mut s, &mut t, 1, &[60; 17]), 0);
+        // The reply comes back re-rendered: only the history is shared.
+        assert_eq!(turn(&mut s, &mut t, 2, &[70; 17]), 32);
+        s.check();
     }
 
     /// Identical prompts prefilled in one step publish onto one block and save it once: the
