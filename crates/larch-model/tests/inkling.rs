@@ -757,6 +757,12 @@ fn gguf_matches_llama_cpp() {
 /// LARCH_VISION_MMPROJ the files, LARCH_VISION_DEVICE the device (0 by default; -1 the CPU
 /// reference). With LARCH_VISION_MUTATION one step breaks on purpose and the gate must fail:
 /// `normalization` (ImageNet's mean and std for 0.5), `offset` (the image one row late).
+///
+/// llama.cpp decodes JPEGs with stb_image, larch with its own decoder, and their pixels differ. The
+/// gate proper gives larch stb's pixels (each JPEG name a link to stb's decode written as PNG). With
+/// LARCH_VISION_OWN_JPEG=1 the JPEGs are the originals, which larch decodes: their rows are reported
+/// but not held to the embedding bound, which compares encoders on the same pixels; every other
+/// image's rows and both logit gates are. So a decoder change that moves answers fails here.
 #[test]
 #[ignore = "needs Inkling 2 Mini, its projector and a llama-logits dump: LARCH_VISION_*"]
 fn inkling_image_oracle() {
@@ -773,6 +779,8 @@ fn inkling_image_oracle() {
     );
     let device: i32 = std::env::var("LARCH_VISION_DEVICE").map_or(0, |v| v.parse().unwrap());
     let mutation = std::env::var("LARCH_VISION_MUTATION").ok();
+    let own_jpeg = std::env::var("LARCH_VISION_OWN_JPEG").is_ok_and(|v| v == "1");
+    let mut own_decoded = std::collections::BTreeSet::new();
     let bounds: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(dir.join("bounds.json")).unwrap()).unwrap();
     let f = |a: &str, b: &str| {
@@ -801,6 +809,12 @@ fn inkling_image_oracle() {
         for im in &p.images {
             let file = im.file.strip_suffix(".oracle.png").unwrap_or(&im.file);
             let bytes = std::fs::read(dir.join(file)).unwrap();
+            // A `.oracle.png` stands in for its source in both modes (exif6.jpg turned upright),
+            // so the source's rows are gated as always.
+            let own = own_jpeg && file == im.file && bytes.starts_with(&[0xFF, 0xD8, 0xFF]);
+            if own {
+                own_decoded.insert(im.file.clone());
+            }
             let rgb = Image::new(bytes.into()).unwrap().decode().unwrap();
             let mut cfg = *vision.config();
             if mutation.as_deref() == Some("normalization") {
@@ -841,8 +855,10 @@ fn inkling_image_oracle() {
                 let abs = g.iter().zip(w).map(|(a, b)| f64::from(a - b).abs());
                 per.2 = abs.fold(per.2, f64::max);
             }
-            worst_cos = worst_cos.min(per.0);
-            worst_abs = worst_abs.max(per.2);
+            if !own {
+                worst_cos = worst_cos.min(per.0);
+                worst_abs = worst_abs.max(per.2);
+            }
             held.push((im, buf));
         }
         run.model.reset_state(&run.s, 0).unwrap();
@@ -916,7 +932,11 @@ fn inkling_image_oracle() {
     let mut files: Vec<_> = per_file.iter().collect();
     files.sort_by(|a, b| a.1.0.total_cmp(&b.1.0));
     for (f, (cos, row, abs)) in &files {
-        eprintln!("  {f}: min cos {cos:.6} (row {row}), max abs {abs:.4}");
+        let own = match own_decoded.contains(*f) {
+            true => " (larch's JPEG decode: not gated)",
+            false => "",
+        };
+        eprintln!("  {f}: min cos {cos:.6} (row {row}), max abs {abs:.4}{own}");
     }
     let (embd_ok, all_ok, text_ok) = (
         worst_cos >= min_cos && worst_abs <= max_abs,

@@ -204,7 +204,8 @@ pub const VISION_MAX_CONTEXT: u32 = 16_384;
 /// The same with a Qwen3-VL projector (Qwen 3.5), whose model keeps 12 KiB of KV a token where
 /// InternVL3.5's keeps 112: about 40 screenshots of 1,280 x 720 (920 rows each) with their chat. The
 /// fit halves it down to [`VISION_MIN_CONTEXT`] where the KV pool cannot hold it. Inkling 2's
-/// projector asks the same: its model's sliding-window layers keep a window, not the context.
+/// projector asks the same: only its 8 full-attention visits keep KV a token in the pool, 32 KiB
+/// (its window visits keep a fixed ring a chat), and the fit halves it where that does not fit.
 pub const QWEN_VISION_MAX_CONTEXT: u32 = 65_536;
 
 /// The least context an engine with projector `v` asks for.

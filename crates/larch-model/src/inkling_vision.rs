@@ -538,6 +538,10 @@ impl InklingVision {
         let pxt = Tensor::new(&sc.work, 0, DType::F16, &[n, pl])?;
         ops::gemm(s, &pxt, &w(self.patch)?, None, &t.x.rows(1, n)?, 1.0, 1.0)?;
         // The pre LayerNorm is the residual from here: its f16 rows widened back (exactly) to f32.
+        // shortcut: llama.cpp keeps this residual f32, so every row starts one f16 rounding (about
+        // 2^-11 relative) from it; the gate passes with it (worst row cos 0.997914, bound 0.996709).
+        // Revisit with an f32-out layernorm, an ABI entry, if a larger image or another inkling2v
+        // file moves the encoder's cosine toward the bound.
         let (lw, lb) = self.pre_ln;
         ops::layernorm(s, &t.x, &w(lw)?, Some(&w(lb)?), c.eps, &t.h)?;
         let ids = Tensor::new(&sc.ids, 0, DType::I32, &[n + 1])?;

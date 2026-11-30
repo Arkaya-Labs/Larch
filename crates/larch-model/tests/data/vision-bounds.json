@@ -494,7 +494,8 @@
           "text_kl_mean": 0.00526,
           "text_kl_p99": 0.05825,
           "text_decisive_top1": 0.9993,
-          "encode_ms_per_row": 0.244
+          "encode_ms_per_row": 0.244,
+          "own_jpeg_mode": "LARCH_VISION_OWN_JPEG=1 (the inkling_image_oracle mode for these pixels): passes. photo.jpg and progressive.jpg are reported, not held to the embedding bound; every other image min cos 0.997914; text and all rows as above. With the offset mutation the text rows fail (decisive top-1 0.9775), so the mode still catches it"
         },
         "jpegs_as_stb_decodes_them": {
           "passes": true,
