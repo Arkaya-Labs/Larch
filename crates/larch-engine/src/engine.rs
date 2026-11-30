@@ -1232,8 +1232,8 @@ fn kv_to_file(
     Ok(w.into_inner().ok())
 }
 
-/// [`kv_to_file`]'s inverse for `load`: its file's blocks from `skip` on, every layer, into its
-/// blocks. A file that cannot be read back fails the step as a device error would: the plan already
+/// [`kv_to_file`]'s inverse for `load`: its file's blocks from `skip` on, as many as its blocks
+/// (fewer than the file's where the sequence resumes at a cut), every layer, into those blocks. A file that cannot be read back fails the step as a device error would: the plan already
 /// counts those blocks as the sequence's KV.
 fn kv_from_file(
     s: &larch_kernels::Stream,
@@ -1242,7 +1242,7 @@ fn kv_from_file(
     load: &mut crate::sched::KvLoad,
 ) -> Result<(), KError> {
     let (per, from) = (2 * load.total * block, 2 * load.skip * block);
-    let mut buf = host_bytes(per - from).ok_or(KError::Oom)?;
+    let mut buf = host_bytes(2 * load.blocks.len() * block).ok_or(KError::Oom)?;
     for layer in 0..layers {
         let at = (layer * per + from) as u64;
         let read = (load.file.seek(std::io::SeekFrom::Start(at)))
@@ -3618,11 +3618,22 @@ impl Engine {
         Ok(())
     }
 
-    /// Saves the states the step ended on at a checkpoint ([`Scheduler::saves`]) to host memory,
+    /// Saves the states the step ended on at a checkpoint ([`Scheduler::saves`], and the turns' own
+    /// [`Scheduler::cut_saves`]) to host memory,
     /// before the next step moves them. One the budget or the host has no room for, or the model
     /// cannot copy, is not saved; only a device error fails the step.
     fn save_checkpoints(&mut self) -> Result<(), KError> {
         let model = &self.loaded.as_ref().expect("loaded engine").model;
+        for (slot, id, n) in std::mem::take(&mut self.sched.cut_saves) {
+            let Some(mut state) = host_bytes(model.state_size()) else {
+                continue;
+            };
+            match model.save_state(&self.s, slot, &mut state) {
+                Ok(()) => self.sched.keep_cut(id, n, state),
+                Err(KError::Unsupported | KError::InvalidArg) => {}
+                Err(e) => return Err(e),
+            }
+        }
         for (slot, block) in std::mem::take(&mut self.sched.saves) {
             let Some(mut state) = self.sched.prefix.reserve(model.state_size()) else {
                 continue;

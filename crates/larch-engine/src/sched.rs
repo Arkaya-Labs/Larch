@@ -153,6 +153,12 @@ pub(crate) struct Seq {
     /// Its KV moved out of the pool instead of going ([`Scheduler::spill_kv`]): `blocks` is
     /// empty meanwhile, and its next turn loads it back before it starts.
     pub(crate) kv: Option<KvSpill>,
+    /// A hybrid's own checkpoint ([`Req::cut_save`]): the recurrent state after its first this
+    /// many tokens, a block boundary by its history end, in host memory. Its state parks at its
+    /// turn's end, past the reply the next prompt carries re-rendered; that turn resumes here
+    /// ([`Scheduler::resume_at_cut`]) instead of reading its history again. The prefix cache keeps
+    /// the same checkpoint only on a block it indexes, which it cannot for every agent's history.
+    pub(crate) cut: Option<(usize, Arc<Vec<u8>>)>,
 }
 
 /// A parked sequence's KV out of the pool: its `blocks` blocks of every layer, as the engine's
@@ -347,6 +353,9 @@ fn truncate(blocks: &mut Blocks, s: &mut Seq, n: usize) {
         blocks.release(b);
     }
     s.n_kv = s.n_kv.min(n);
+    if s.cut.as_ref().is_some_and(|c| c.0 > s.n_kv) {
+        s.cut = None;
+    }
     if !s.n_kv.is_multiple_of(BLOCK_TOKENS) {
         let block = s.blocks[s.n_kv / BLOCK_TOKENS];
         assert_eq!(
@@ -872,6 +881,9 @@ pub(crate) struct Scheduler {
     /// (slot, block): states the last step ended on at a checkpoint of a block that holds none,
     /// for the engine to save ([`PrefixCache::reserve`], [`PrefixCache::keep`]) before the next.
     pub(crate) saves: Vec<(u32, u32)>,
+    /// (slot, request, tokens): states a [`Req::cut_save`] turn's step ended on at its own
+    /// checkpoint, for the engine to copy to host memory ([`Self::keep_cut`]) before the next.
+    pub(crate) cut_saves: Vec<(u32, u64, usize)>,
     /// (new mark block, the mark block before it): the old checkpoint goes once the new one is
     /// saved, so a partial export never finds neither.
     pub(crate) retire: Vec<(u32, u32)>,
@@ -1038,6 +1050,7 @@ impl Scheduler {
             blocks: Blocks::new(n_blocks),
             prefix: PrefixCache::default(),
             saves: Vec::new(),
+            cut_saves: Vec::new(),
             retire: Vec::new(),
             pin_mark: PIN_MARK,
             gave_way: Vec::new(),
@@ -1869,7 +1882,7 @@ impl Scheduler {
         }
         let held = |s: &Self| -> usize {
             let hosts = s.parked.values().filter_map(|p| p.host.as_ref());
-            hosts.map(|h| h.len().max(s.state_size)).sum()
+            hosts.map(|h| h.len().max(s.state_size)).sum::<usize>() + s.cut_bytes()
         };
         while held(self) + self.state_size > self.spill_bytes {
             let Some(session) =
@@ -1940,12 +1953,79 @@ impl Scheduler {
         }
     }
 
+    /// Host memory the parked sequences' own checkpoints ([`Seq::cut`]) hold.
+    fn cut_bytes(&self) -> usize {
+        (self.parked.values().filter_map(|p| p.cut.as_ref()))
+            .map(|(_, c)| c.len())
+            .sum()
+    }
+
+    /// Moves request `id`'s parked hybrid sequence back to its own checkpoint ([`Seq::cut`]) where
+    /// its prompt leaves it before its end but past that checkpoint: the KV past it goes (or, out
+    /// of the pool, is not loaded back) and the checkpoint becomes its state in host memory, which
+    /// the start loads, as a state [`Self::take_slot`] moved there. Its turn then reuses its
+    /// history to the checkpoint, at most a block short of its history end.
+    fn resume_at_cut(&mut self, id: u64) {
+        let r = &self.reqs[&id];
+        let (session, ns, prompt) = (r.session, self.ns(r), &r.seq.tokens);
+        let Some(p) = self.parked.get(&session) else {
+            return;
+        };
+        let lcp = (p.tokens.iter().zip(prompt))
+            .take_while(|(a, b)| a == b)
+            .count();
+        let Some(at) = (p.cut.as_ref()).map(|c| c.0).filter(|&at| {
+            (p.state.is_some() || p.host.as_ref().is_some_and(|h| !h.is_empty()))
+                && p.generation == self.generation
+                && p.namespace == ns
+                && lcp < p.n_kv
+                && at <= lcp
+                && at < prompt.len()
+        }) else {
+            return;
+        };
+        if diagnostics() {
+            eprintln!("larch_resume_at_cut,{session},{lcp},{},{at}", p.n_kv);
+        }
+        let p = self.parked.get_mut(&session).expect("parked");
+        let (_, state) = p.cut.take().expect("cut");
+        if p.kv.is_some() {
+            p.n_kv = at;
+        } else {
+            truncate(&mut self.blocks, p, at);
+        }
+        p.tokens.truncate(at);
+        p.host = Some(Arc::unwrap_or_clone(state));
+        self.free_slots.extend(p.state.take());
+    }
+
+    /// Request `id`'s own checkpoint at `n` tokens ([`Self::cut_saves`]), copied from its state
+    /// slot: kept on its sequence while [`Self::spill_bytes`] has room beside the parked states in
+    /// host memory, and offered to the prefix cache where `n` ends a block it indexes.
+    pub(crate) fn keep_cut(&mut self, id: u64, n: usize, state: Vec<u8>) {
+        let Some(r) = self.reqs.get(&id) else {
+            return;
+        };
+        let block = r.seq.blocks[n / BLOCK_TOKENS - 1];
+        let hosts: usize = (self.parked.values().filter_map(|p| p.host.as_ref()))
+            .map(|h| h.len().max(self.state_size))
+            .sum();
+        let room = hosts + self.cut_bytes() + state.len() <= self.spill_bytes;
+        let state = Arc::new(state);
+        if self.prefix.wants_checkpoint(block) {
+            self.prefix.keep_shared(block, state.clone());
+        }
+        if room {
+            self.reqs.get_mut(&id).expect("request").seq.cut = Some((n, state));
+        }
+    }
+
     /// Loads request `id`'s parked KV back into the pool before it starts, where it went out
     /// ([`Self::spill_kv`]): the blocks the prefix cache still holds for its tokens are shared
-    /// again, fresh blocks take the rest and [`Self::kv_in`] names them for the engine to fill. One
-    /// its prompt no longer follows (a hybrid's state stands at its end, so all of it) goes as a
-    /// reclaim; so does one the pool cannot hold while nothing runs. False while it must wait: its
-    /// copy out runs this step, or the pool is short while other requests run.
+    /// again, fresh blocks take the rest and [`Self::kv_in`] names them for the engine to fill;
+    /// one [`Self::resume_at_cut`] cut comes back only that far. One its prompt no longer follows
+    /// (a hybrid's state stands at its end, so all of it) goes as a reclaim; so does one the pool
+    /// cannot hold while nothing runs. False while it must wait: its copy out runs this step, or the pool is short while other requests run.
     fn unspill_kv(&mut self, id: u64, reclaimed: &mut u32) -> bool {
         let r = &self.reqs[&id];
         let (session, ns) = (r.session, self.ns(r));
@@ -1982,17 +2062,19 @@ impl Scheduler {
             return true;
         }
         let total = spill.blocks;
+        // A cut at its checkpoint loads only that far.
+        let keep = blocks_for(p.n_kv).min(total);
         let mut chain = if self.prefix.capacity() > 0 {
             self.prefix.lookup(p.namespace, &p.tokens)
         } else {
             Vec::new()
         };
-        chain.truncate(total);
+        chain.truncate(keep);
         // Held before reclaiming, so the cache's eviction cannot take them meanwhile.
         for &b in &chain {
             self.blocks.retain(b);
         }
-        let need = total - chain.len();
+        let need = keep - chain.len();
         if self.blocks.free.len() < need && !self.reclaim_with(need, 0, reclaimed, false, true) {
             for &b in &chain {
                 self.blocks.release(b);
@@ -2792,6 +2874,7 @@ impl Scheduler {
                 return false;
             }
             // KV moved out of the pool comes back first, so the start below reuses it.
+            self.resume_at_cut(id);
             if !self.unspill_kv(id, &mut plan.n_reclaimed) {
                 return false;
             }
@@ -3327,6 +3410,13 @@ impl Scheduler {
                 let len = (plan.prefill.iter().find(|p| p.0 == id)).map_or(1, |p| p.2);
                 let by = n.is_multiple_of(BLOCK_TOKENS) && n <= r.save_by && r.save_by - n < len;
                 if let Some(slot) = r.state_slot
+                    && n > 0
+                    && by
+                    && r.cut_save
+                {
+                    // Its own, whether or not the cache indexes the block.
+                    self.cut_saves.push((slot, id, n));
+                } else if let Some(slot) = r.state_slot
                     && n > 0
                     && (n == r.save_at || by)
                 {
@@ -4931,6 +5021,13 @@ mod tests {
             .collect();
         s.complete(&plan, sampled, *t);
         s.check();
+        for (slot, id, n) in std::mem::take(&mut s.cut_saves) {
+            let fed: Vec<u8> = s.shadow[&slot]
+                .iter()
+                .flat_map(|t| t.to_le_bytes())
+                .collect();
+            s.keep_cut(id, n, fed);
+        }
         for (slot, block) in std::mem::take(&mut s.saves) {
             let fed: Vec<u8> = s.shadow[&slot]
                 .iter()
@@ -7187,8 +7284,18 @@ mod tests {
 
     /// Eight agents at once on a hybrid whose pool holds about two of their histories, as `larch
     /// serve` runs them: every waiting one's KV moves to disk and each next turn loads it back.
+    /// With a slot each and no spare (the M5's q36 load), a turn takes no snapshot at its history
+    /// end: its state parks at its reply's end, which the next prompt does not repeat, and the
+    /// turn resumes at the checkpoint by its history end that went out with its KV, reading at
+    /// most a block of its history again.
     #[test]
     fn concurrent_agents_on_a_hybrid_resume_from_spilled_kv() {
+        for slots in [16, 8] {
+            concurrent_agents_on_a_hybrid(slots);
+        }
+    }
+
+    fn concurrent_agents_on_a_hybrid(slots: u32) {
         let limits = lim(Policy::DecodeFirst, 8, 2048, 0.99);
         let system = conversation(0, 2048);
         let history = |c: u32, turns: usize| {
@@ -7201,7 +7308,7 @@ mod tests {
         let mut s = Scheduler::new(640);
         s.configure_prefix_cache(256);
         (s.kv_block_bytes, s.kv_spill_bytes) = (1, usize::MAX);
-        s.set_state_slots(16);
+        s.set_state_slots(slots);
         (s.state_size, s.spill_bytes) = (1, usize::MAX);
         let mut t = 0;
         let mut reused = Vec::new();
@@ -7224,7 +7331,8 @@ mod tests {
         s.check();
         for (i, &r) in reused.iter().enumerate() {
             let turn = 2 + i / 8;
-            assert!(r as usize >= system.len() + 1024 * (turn - 1), "{reused:?}");
+            let history = system.len() + 1024 * (turn - 1);
+            assert!(r as usize + BLOCK_TOKENS >= history, "{slots} {reused:?}");
         }
     }
 
