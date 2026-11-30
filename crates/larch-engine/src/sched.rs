@@ -2015,6 +2015,9 @@ impl Scheduler {
         if self.prefix.wants_checkpoint(block) {
             self.prefix.keep_shared(block, state.clone());
         }
+        if diagnostics() {
+            eprintln!("larch_cut_kept,{},{n},{room}", r.session);
+        }
         if room {
             self.reqs.get_mut(&id).expect("request").seq.cut = Some((n, state));
         }
@@ -2053,8 +2056,9 @@ impl Scheduler {
             if diagnostics() {
                 let (same_gen, same_ns) = (p.generation == self.generation, p.namespace == ns);
                 let (n_kv, prompt) = (p.n_kv, r.seq.tokens.len());
+                let cut = p.cut.as_ref().map_or(0, |c| c.0);
                 eprintln!(
-                    "larch_kv_unspill_useless,{session},{lcp},{n_kv},{prompt},{same_gen},{same_ns}"
+                    "larch_kv_unspill_useless,{session},{lcp},{n_kv},{prompt},{same_gen},{same_ns},{cut}"
                 );
             }
             let slot = self.drop_parked(session, reclaimed);
@@ -2409,6 +2413,13 @@ impl Scheduler {
             .find(|id| self.reqs[id].snap.is_some())
             .expect("max_batch_seqs is at most the state slots");
         let r = self.reqs.get_mut(&id).expect("request");
+        if diagnostics() {
+            eprintln!(
+                "larch_snapshot_stolen,{},{}",
+                r.session,
+                r.seq.cut.is_some()
+            );
+        }
         r.history_end = 0;
         r.snap.take().expect("a snapshot")
     }
@@ -3151,9 +3162,18 @@ impl Scheduler {
             false => [0; 2],
         };
         // A kept turn whose snapshot may find no free slot, once its own start has taken one, saves
-        // a checkpoint by its history end.
-        let cut_save =
-            r.parks_as() != 0 && r.history_end > 0 && save_by > 0 && self.free_slots.len() < 2;
+        // a checkpoint by its history end. The other running turns' snapshots still to come and
+        // the starts queued behind it take free slots first, or a start takes a snapshot's
+        // (`steal_snapshot`): at 8 agents on the M5's q36 load, one slot each, a turn that started
+        // with two free found none by its history end, or lost its snapshot, 23 of 53 times.
+        let pending = (self.running.iter())
+            .filter(|&&o| o != id && self.reqs[&o].history_end > 0 && self.reqs[&o].snap.is_none())
+            .count()
+            + self.waiting.len().saturating_sub(1);
+        let cut_save = r.parks_as() != 0
+            && r.history_end > 0
+            && save_by > 0
+            && self.free_slots.len() < 2 + pending;
         let cut_by = if r.parks_as() == 0 || cut_save {
             save_by
         } else {
@@ -4915,8 +4935,9 @@ mod tests {
             plan.prefill.iter().map(|p| p.2).sum::<usize>() <= budget,
             "over the token budget"
         );
+        // A step that only moves parked KV out of the pool plans no rows; the next starts on it.
         assert!(
-            !plan.is_empty() || s.is_idle(),
+            !plan.is_empty() || s.is_idle() || !s.kv_out.is_empty(),
             "work left but nothing planned"
         );
         if idle {
@@ -7305,14 +7326,14 @@ mod tests {
             }
             h
         };
-        let mut s = Scheduler::new(640);
+        let mut s = Scheduler::new(1280);
         s.configure_prefix_cache(256);
         (s.kv_block_bytes, s.kv_spill_bytes) = (1, usize::MAX);
         s.set_state_slots(slots);
         (s.state_size, s.spill_bytes) = (1, usize::MAX);
         let mut t = 0;
         let mut reused = Vec::new();
-        for turn in 1..=3 {
+        for turn in 1..=7 {
             let rx: Vec<_> = (1..=8u32)
                 .map(|c| {
                     agent_turn(
