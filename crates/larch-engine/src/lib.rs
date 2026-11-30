@@ -1648,19 +1648,24 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
         // room, a count that no number of layers fits counts as more than every layer, so the
         // slots never take it (with no pool the check after the load gives slots up instead).
         let slots_for = |n: u32, swing: u64| {
-            let (ctx, f, bytes) = (max_context, fraction, t.get().bytes);
+            let (f, bytes) = (fraction, t.get().bytes);
             let covers = covers(n, swing);
-            fit::most_state_slots(cap, n, |s| match covers {
-                true => {
-                    let reserve = reserve(s) + swing + pool.get();
-                    fit::host_expert_layers_that_fit(
-                        &before, bytes, &host_plan, &c, ctx, f, reserve, s, kv,
-                    )
-                    .unwrap_or(u32::MAX)
-                }
-                false => {
-                    let reserve = reserve(s) + swing;
-                    fit::host_expert_layers(&before, bytes, &host_plan, &c, ctx, f, reserve, s, kv)
+            fit::most_state_slots(cap, n, |s| {
+                let ctx = fit::seat_context(&before, c.arch.hybrid(), max_context, s, floor);
+                match covers {
+                    true => {
+                        let reserve = reserve(s) + swing + pool.get();
+                        fit::host_expert_layers_that_fit(
+                            &before, bytes, &host_plan, &c, ctx, f, reserve, s, kv,
+                        )
+                        .unwrap_or(u32::MAX)
+                    }
+                    false => {
+                        let reserve = reserve(s) + swing;
+                        fit::host_expert_layers(
+                            &before, bytes, &host_plan, &c, ctx, f, reserve, s, kv,
+                        )
+                    }
                 }
             })
         };

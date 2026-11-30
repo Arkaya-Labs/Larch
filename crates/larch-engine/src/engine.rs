@@ -4293,6 +4293,16 @@ impl Engine {
         {
             return Ok(());
         }
+        // Past the slots its pool feeds, a grown slot only queues the chats on KV instead.
+        let backend = self.s.device().props()?.backend;
+        let want = want.min(crate::fit::fed_slots(
+            backend,
+            self.sched.blocks.total() as u64,
+        ));
+        if slots >= want {
+            self.grow_at = self.step + GROW_RETRY_STEPS;
+            return Ok(());
+        }
         let used: u64 = (loaded.graphs.values())
             .map(|c| match c {
                 Capture::Graph(.., bytes) => *bytes,

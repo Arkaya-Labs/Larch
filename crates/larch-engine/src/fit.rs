@@ -182,6 +182,42 @@ fn headroom(before: &DeviceProps, c: &ModelConfig, mapped: bool) -> u64 {
 // or when a workload with longer chats fills the pool.
 const SEAT_PEAK_BLOCKS: u64 = 75;
 
+/// KV tokens a hybrid on Metal keeps for each state slot past the plan's floor: a slot runs a chat
+/// only with room for that chat's history beside it. Unified memory pays a slot's state from the
+/// same bytes as the pool, so slots the pool cannot feed only queue agents on the pool instead.
+// ponytail: about an agent's history at turn 9 of the replay (20-21.6k tokens, 7.4k of them the
+// shared system prompt, counted once). On the M5 24 GB, q36 at 8 slots left 3,149 blocks (394 a
+// slot) and 4 agents queued 58 s; this gives 4 slots there and 8 on 32 GB and up. Re-derive when
+// an agent workload with longer histories fills the pool at 4 slots.
+pub(crate) const METAL_SEAT_TOKENS: u32 = 16_384;
+
+/// The context the KV floor prices for `slots` state slots of a model planned down to `floor`:
+/// `max_context`, or on Metal for a hybrid's slots past the floor, [`METAL_SEAT_TOKENS`] each.
+pub(crate) fn seat_context(
+    before: &DeviceProps,
+    hybrid: bool,
+    max_context: u32,
+    slots: u32,
+    floor: u32,
+) -> u32 {
+    match before.backend == Backend::Metal && hybrid && slots > floor {
+        true => max_context.max(slots.saturating_mul(METAL_SEAT_TOKENS)),
+        false => max_context,
+    }
+}
+
+/// The most state slots a Metal hybrid's `pool_blocks` feed ([`METAL_SEAT_TOKENS`] each), at
+/// least one; `u32::MAX` elsewhere.
+pub(crate) fn fed_slots(backend: Backend, pool_blocks: u64) -> u32 {
+    match backend {
+        Backend::Metal => {
+            let each = u64::from(METAL_SEAT_TOKENS) / BLOCK_TOKENS as u64;
+            u32::try_from(pool_blocks / each).unwrap_or(u32::MAX).max(1)
+        }
+        _ => u32::MAX,
+    }
+}
+
 /// The smallest pool of which `kv_pool_fraction` holds one full `max_context` (a discrete CUDA
 /// hybrid: at least [`SEAT_PEAK_BLOCKS`] for each of `seats`). The division can round down onto a
 /// byte that the pool's own rounding still rejects, so that byte is credited.
@@ -1453,6 +1489,50 @@ mod tests {
         assert_eq!(super::most_state_slots(8, 5, layers), 7);
         assert_eq!(super::most_state_slots(8, 6, layers), 8);
         assert_eq!(super::most_state_slots(1, 4, layers), 1);
+    }
+
+    /// On Metal a hybrid keeps a slot past its floor only with an agent's history of KV beside it:
+    /// the M5 24 GB's 19.06 GB free (q36, 15,458 MiB mapped, 85 MiB a slot, 370 MiB scratch) feeds
+    /// 4 slots at max_context 32768, where the old floor of one context gave 8; 32 GB keeps 8.
+    #[test]
+    fn a_metal_hybrid_keeps_the_slots_its_pool_feeds() {
+        let c = m35b();
+        let (weights, slot, scratch) = (15_458u64 << 20, 85u64 << 20, 370u64 << 20);
+        let experts = vec![381_681_664; 40];
+        let slots = |free: u64, agents: bool| {
+            let before = card(Backend::Metal, free, DeviceProps::CAP_UNIFIED);
+            super::most_state_slots(8, 0, |s| {
+                let ctx = match agents {
+                    true => super::seat_context(&before, true, 32_768, s, 1),
+                    false => 32_768,
+                };
+                let reserve = scratch + u64::from(s) * slot;
+                host_expert_layers(
+                    &before,
+                    weights,
+                    &experts,
+                    &c,
+                    ctx,
+                    0.95,
+                    reserve,
+                    s,
+                    DType::F16,
+                )
+            })
+        };
+        assert_eq!(slots(19_060_000_000, false), 8);
+        assert_eq!(slots(19_060_000_000, true), 4);
+        assert_eq!(slots(25_000_000_000, true), 8);
+        // The floor's slots are never priced past max_context, and CUDA keeps its own floor.
+        let metal = card(Backend::Metal, 1 << 30, DeviceProps::CAP_UNIFIED);
+        assert_eq!(super::seat_context(&metal, true, 32_768, 4, 4), 32_768);
+        assert_eq!(super::seat_context(&metal, false, 32_768, 8, 1), 32_768);
+        let cuda = card(Backend::Cuda, 1 << 30, 0);
+        assert_eq!(super::seat_context(&cuda, true, 2304, 8, 1), 2304);
+        // A live grow stops at the slots the pool feeds.
+        assert_eq!(super::fed_slots(Backend::Metal, 3_149), 3);
+        assert_eq!(super::fed_slots(Backend::Metal, 100), 1);
+        assert_eq!(super::fed_slots(Backend::Cuda, 100), u32::MAX);
     }
 
     /// The hybrid MoE target's KV floor at 2304 on the 5070 Ti: the measured per-chat peak for
