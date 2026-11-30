@@ -1233,8 +1233,10 @@ fn kv_to_file(
 }
 
 /// [`kv_to_file`]'s inverse for `load`: its file's blocks from `skip` on, as many as its blocks
-/// (fewer than the file's where the sequence resumes at a cut), every layer, into those blocks. A file that cannot be read back fails the step as a device error would: the plan already
-/// counts those blocks as the sequence's KV.
+/// (fewer than the file's where the sequence resumes at a cut), every layer, into those blocks.
+/// The scheduler only queues a file of the full length, so its history is read again when one is
+/// short; a read that still fails here fails the step as a device error would, since the plan
+/// already counts those blocks as the sequence's KV.
 fn kv_from_file(
     s: &larch_kernels::Stream,
     pools: (&Buffer, &Buffer),

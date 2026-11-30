@@ -2232,9 +2232,12 @@ impl Scheduler {
             return true;
         }
         self.prefix.touch(&chain);
-        let fresh: Vec<u32> = (0..need)
+        let mut fresh: Vec<u32> = (0..need)
             .map(|_| self.blocks.alloc().expect("reclaimed"))
             .collect();
+        // The free list hands blocks back last freed first, so in falling order; rising, they
+        // form runs the load copies whole instead of one copy a block a layer.
+        fresh.sort_unstable();
         let p = self.parked.get_mut(&session).expect("parked");
         let file = p.kv.take().and_then(|k| k.file).expect("copied out");
         p.blocks = chain;
@@ -5131,6 +5134,13 @@ mod tests {
             file.set_len((blocks.len() * s.kv_block_bytes) as u64)
                 .unwrap();
             s.kv_spilled(session, Some(file));
+        }
+        for load in &s.kv_in {
+            assert!(
+                load.blocks.is_sorted(),
+                "a restore's blocks rise: {:?}",
+                load.blocks
+            );
         }
         s.kv_in.clear();
         // Each row's state slot holds exactly the tokens before its first position, after the
