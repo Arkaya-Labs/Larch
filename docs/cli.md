@@ -106,7 +106,7 @@ agents without `-m`.
 | Agent | What it gets |
 |---|---|
 | `claude` (Claude Code) | `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN` and the three `ANTHROPIC_DEFAULT_*_MODEL` variables, set to the served model |
-| `codex` (Codex CLI) | Refused for now. Codex speaks only OpenAI's Responses API, which `larch serve` doesn't serve yet |
+| `codex` (Codex CLI) | A `larch` model provider through `-c` overrides, on `/v1/responses` (`wire_api = "responses"`) |
 | `opencode` | A `larch` provider through `OPENCODE_CONFIG_CONTENT` |
 
 | Option | Effect |

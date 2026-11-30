@@ -367,7 +367,7 @@ impl Tokenizer {
     }
 
     /// Control and unknown tokens show no text in generated output (llama.cpp's `special = false`).
-    fn hidden(&self, id: u32) -> bool {
+    pub fn hidden(&self, id: u32) -> bool {
         matches!(
             self.kind.get(id as usize),
             Some(Kind::Control | Kind::Unknown)
