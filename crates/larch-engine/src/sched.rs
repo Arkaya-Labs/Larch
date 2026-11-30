@@ -5106,12 +5106,12 @@ mod tests {
         )
     }
 
-    /// One step, with `tokens` as what the model samples; checks every per-step invariant.
     thread_local! {
         /// Sessions whose next KV load fails partway, as [`step`] replays the engine.
         static FAILED_LOADS: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
+    /// One step, with `tokens` as what the model samples; checks every per-step invariant.
     fn step(s: &mut Scheduler, lim: &Limits, tokens: &[u32], t: &mut u64) -> StepPlan {
         *t += 1;
         let idle = s.is_idle();
