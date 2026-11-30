@@ -2373,6 +2373,23 @@ impl Scheduler {
         true
     }
 
+    /// The engine could not read back `session`'s KV ([`Self::unspill_kv`]), its blocks partly
+    /// loaded: a turn that started on it this step leaves `plan` and waits to read its history
+    /// again; one whose start then waited finds its parked sequence gone whole. The step runs
+    /// every other row.
+    pub(crate) fn kv_load_failed(&mut self, session: u64, plan: &mut StepPlan) {
+        let id = (self.running.iter())
+            .copied()
+            .find(|id| self.reqs[id].session == session && plan.prefill.iter().any(|p| p.0 == *id));
+        if let Some(id) = id {
+            plan.unplan(id);
+            self.preempt(id, plan);
+        } else if self.parked.contains_key(&session) {
+            let slot = self.drop_parked(session, &mut plan.n_reclaimed);
+            self.free_slots.extend(slot);
+        }
+    }
+
     /// Back to the front of the waiting queue, to recompute its prompt and generated tokens.
     fn preempt(&mut self, id: u64, plan: &mut StepPlan) {
         let r = self.reqs.get_mut(&id).expect("request");
@@ -5090,6 +5107,11 @@ mod tests {
     }
 
     /// One step, with `tokens` as what the model samples; checks every per-step invariant.
+    thread_local! {
+        /// Sessions whose next KV load fails partway, as [`step`] replays the engine.
+        static FAILED_LOADS: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
     fn step(s: &mut Scheduler, lim: &Limits, tokens: &[u32], t: &mut u64) -> StepPlan {
         *t += 1;
         let idle = s.is_idle();
@@ -5106,12 +5128,21 @@ mod tests {
             .iter()
             .map(|id| (*id, s.reqs[id].preemptions))
             .collect();
-        let plan = s.schedule(lim, *t);
+        let mut plan = s.schedule(lim, *t);
         for (id, preemptions) in queued {
             assert!(
                 s.reqs.get(&id).is_none_or(|r| r.preemptions == preemptions),
                 "request {id} started and was taken back in one step"
             );
+        }
+        // The engine's read of a KV file failing partway (`kv_from_file`) for these sessions.
+        let failing = FAILED_LOADS.with_borrow(|f| f.clone());
+        for session in failing {
+            if let Some(at) = s.kv_in.iter().position(|l| l.session == session) {
+                s.kv_in.remove(at);
+                s.kv_load_failed(session, &mut plan);
+                FAILED_LOADS.with_borrow_mut(|f| f.retain(|&x| x != session));
+            }
         }
         s.check();
         assert!(
@@ -7505,6 +7536,75 @@ mod tests {
             assert!(
                 dropped.iter().sum::<u32>() < kept.iter().sum::<u32>(),
                 "{hybrid} {dropped:?} against {kept:?}"
+            );
+        }
+    }
+
+    /// A KV file that fails partway through its read, after the scheduler checked its length:
+    /// that turn reads its history again while another chat keeps decoding, and nothing fails.
+    #[test]
+    fn a_kv_read_failing_partway_reads_its_history_again() {
+        let limits = lim(Policy::DecodeFirst, 2, 2048, 0.99);
+        let system = conversation(0, 2048);
+        let history = |c: u32, turns: usize| {
+            let mut h = system.clone();
+            for t in 0..turns {
+                h.extend(conversation(c * 10 + t as u32, 1024));
+            }
+            h
+        };
+        // With room, agent 1's turn starts on the load and goes back to the queue; short of
+        // blocks beside agent 4, its start waits and its parked sequence goes whole.
+        for (pool, started) in [(512, true), (384, false)] {
+            let mut s = Scheduler::new(pool);
+            s.configure_prefix_cache(256);
+            (s.kv_block_bytes, s.kv_spill_bytes) = (1, usize::MAX);
+            let mut t = 0;
+            for c in 1..=4u32 {
+                agent_turn(&mut s, u64::from(10 + c), c, &history(c, 1));
+                run_all(&mut s, &limits, &[90], &mut t);
+            }
+            for c in 1..=4u64 {
+                if s.parked.get(&c).is_some_and(|p| p.kv.is_none()) {
+                    assert!(s.spill_kv(c));
+                    s.kv_spilled(c, Some(tempfile::tempfile().unwrap()));
+                    let file = s.parked[&c].kv.as_ref().unwrap().file.as_ref().unwrap();
+                    file.set_len(
+                        (s.parked[&c].kv.as_ref().unwrap().blocks * s.kv_block_bytes) as u64,
+                    )
+                    .unwrap();
+                }
+            }
+            s.kv_out.clear();
+            // Agent 4 decodes a long answer while agent 1's load fails.
+            let (tx, other) = channel();
+            let r = Request {
+                stop_tokens: vec![STOP],
+                session: 4,
+                keep_kv: true,
+                ..Request::new(history(4, 2), 64)
+            };
+            s.admit(Req::new(40, r, tx, Arc::new(AtomicBool::new(false)), 1));
+            step(&mut s, &limits, &[90], &mut t);
+            FAILED_LOADS.with_borrow_mut(|f| f.push(1));
+            let preempted = s.tot.preemptions;
+            let rx = agent_turn(&mut s, 21, 1, &history(1, 2));
+            run_all(&mut s, &limits, &[90], &mut t);
+            assert!(FAILED_LOADS.with_borrow(Vec::is_empty), "the load ran");
+            s.check();
+            let reused = cached(&rx) as usize;
+            if started {
+                // It went back to the queue once and computes the history it had loaded again.
+                assert_eq!(s.tot.preemptions, preempted + 1, "pool {pool}");
+                assert!(s.tot.recomputed_tokens > 0, "pool {pool}");
+            } else {
+                assert_eq!(reused, system.len(), "pool {pool}");
+            }
+            assert!(
+                other
+                    .try_iter()
+                    .any(|e| matches!(e, EngineEvent::Done { .. })),
+                "pool {pool}"
             );
         }
     }

@@ -1246,15 +1246,16 @@ fn kv_to_file(
 
 /// [`kv_to_file`]'s inverse for `load`: its file's blocks from `skip` on, as many as its blocks
 /// (fewer than the file's where the sequence resumes at a cut), every layer, into those blocks.
-/// The scheduler only queues a file of the full length, so its history is read again when one is
-/// short; a read that still fails here fails the step as a device error would, since the plan
-/// already counts those blocks as the sequence's KV.
+/// `Ok(false)` where the file cannot be read back (an I/O error, or short even after the
+/// scheduler checked its length), with any layers before it already in the blocks: the caller
+/// sends that sequence back to read its history again ([`crate::sched::Scheduler::kv_load_failed`]).
+/// Only a device error fails.
 fn kv_from_file(
     s: &larch_kernels::Stream,
     pools: (&Buffer, &Buffer),
     (n_blocks, layers, block): (u64, usize, usize),
     load: &mut crate::sched::KvLoad,
-) -> Result<(), KError> {
+) -> Result<bool, KError> {
     let (per, from) = (2 * load.total * block, 2 * load.skip * block);
     let mut buf = host_bytes(2 * load.blocks.len() * block).ok_or(KError::Oom)?;
     for layer in 0..layers {
@@ -1262,12 +1263,14 @@ fn kv_from_file(
         let read = (load.file.seek(std::io::SeekFrom::Start(at)))
             .and_then(|_| load.file.read_exact(&mut buf));
         if let Err(e) = read {
-            eprintln!("larch: parked KV could not be read back from its file: {e}");
-            return Err(KError::DeviceLost);
+            eprintln!(
+                "larch: parked KV could not be read back from its file ({e}); its history is read again"
+            );
+            return Ok(false);
         }
         layer_upload(s, pools, n_blocks, layer as u64, &load.blocks, &buf)?;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// What `l`'s parked bytes are tied to ([`CarryKey`]); None for a model not loaded from a file.
@@ -2981,7 +2984,7 @@ impl Engine {
                 }
                 let id = id.unwrap_or_else(|| self.sh.next_id.fetch_add(1, Ordering::Relaxed));
                 // Blocks freed by a spill still waiting for its copy must not take a pin's upload.
-                self.move_kv()
+                self.move_kv(None)
                     .map_err(|e| EngineError::Internal(e.code()))?;
                 let blocks = (self.sched.alloc_pin(tokens.len() / BLOCK_TOKENS))
                     .ok_or(EngineError::InvalidRequest(invalid::DOC_TOO_LONG))?;
@@ -3598,7 +3601,7 @@ impl Engine {
     /// files, then loads back the KV of sequences starting again ([`Scheduler::kv_in`]), into
     /// blocks that may be ones just freed; before anything else writes a block. Only a device error
     /// (or a file that cannot be read back) fails.
-    fn move_kv(&mut self) -> Result<(), KError> {
+    fn move_kv(&mut self, mut plan: Option<&mut crate::sched::StepPlan>) -> Result<(), KError> {
         if self.sched.kv_out.is_empty() && self.sched.kv_in.is_empty() {
             return Ok(());
         }
@@ -3625,7 +3628,12 @@ impl Engine {
         }
         for mut load in std::mem::take(&mut self.sched.kv_in) {
             let t0 = Instant::now();
-            kv_from_file(&self.s, (&loaded.k, &loaded.v), shape, &mut load)?;
+            if !kv_from_file(&self.s, (&loaded.k, &loaded.v), shape, &mut load)? {
+                // Loads come only from a plan's starts, so a step's own call holds them.
+                let plan = plan.as_deref_mut().ok_or(KError::DeviceLost)?;
+                self.sched.kv_load_failed(load.session, plan);
+                continue;
+            }
             if diag {
                 let ms = t0.elapsed().as_secs_f64() * 1e3;
                 let (session, blocks, skip) = (load.session, load.blocks.len(), load.skip);
@@ -4888,7 +4896,7 @@ impl Engine {
             plan.cap_blocked = self.sched.cap_blocked(&lim);
         }
         // Before anything in the step writes a block.
-        self.move_kv()?;
+        self.move_kv(Some(&mut plan))?;
         let loaded = self.loaded.as_mut().expect("loaded engine");
         // Before anything in the step writes a slot: the parked states whose slots it took go to
         // host memory. One the host has no room for, or the model cannot copy, goes whole.
@@ -5039,7 +5047,7 @@ impl Engine {
         self.save_checkpoints()?;
         // Turns that parked here may have moved older KV out (finish's bound on parked blocks):
         // copied now, before anything between steps (a pin's upload) takes the freed blocks.
-        self.move_kv()?;
+        self.move_kv(None)?;
         let now = self.sh.now();
         if let Some(d) = &mut self.loaded.as_mut().expect("loaded engine").draft {
             d.finished(|id| self.sched.req(id).is_none(), now);
