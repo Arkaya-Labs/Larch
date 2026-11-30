@@ -20,7 +20,9 @@ On Windows, in PowerShell:
 irm https://github.com/Arkaya-Labs/Larch/releases/latest/download/install.ps1 | iex
 ```
 
-On macOS (Apple silicon) or Linux (x86-64):
+On macOS (Apple silicon), download [Larch for Mac](https://github.com/Arkaya-Labs/Larch/releases/latest/download/larch-installer-aarch64-apple-darwin.dmg), open it and double-click Larch Setup
+(the first time, macOS asks you to allow it under System Settings > Privacy & Security). Or, on
+macOS or Linux (x86-64), in a terminal:
 
 ```sh
 curl -fsSL https://github.com/Arkaya-Labs/Larch/releases/latest/download/install.sh | bash

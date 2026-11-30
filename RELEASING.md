@@ -73,6 +73,27 @@ Use `X.Y.Z` for the version. Run the local steps from a checkout of the tagged c
    ```
 
    On Windows: `& ([scriptblock]::Create((irm https://github.com/Arkaya-Labs/Larch/releases/download/vX.Y.Z/install.ps1))) --channel candidate`.
+
+   The `clean-macos` gate also installs from the disk image, the way most Mac users will, in a
+   separate fresh macOS user account. Larch Setup opened from Finder installs the `stable` channel
+   unless `LARCH_SETUP_CHANNEL` says otherwise. Without that variable it can install the previous
+   release and the check passes on the wrong bytes. So:
+
+   ```sh
+   launchctl setenv LARCH_SETUP_CHANNEL candidate   # apps opened from Finder from now on see it
+   ```
+
+   Then download `larch-installer-aarch64-apple-darwin.dmg` from the vX.Y.Z release page in Safari,
+   open it, double-click Larch Setup, allow it under System Settings > Privacy & Security > Open
+   Anyway, and install. Check what was installed, then clear the variable:
+
+   ```sh
+   larch-setup status        # in a new terminal: channel: candidate; every component at X.Y.Z
+   xattr -p com.apple.quarantine ~/Applications/Larch.app   # must say "No such xattr"
+   launchctl unsetenv LARCH_SETUP_CHANNEL
+   ```
+
+   Open Larch from Applications: it must start with no Gatekeeper prompt.
    The gates are listed in `GATES` in `scripts/release-sign`. CI has no GPU, so these are the only
    GPU checks: each GPU parity gate runs the model on the GPU, and the Metal gate also needs
    `larch info` to name the Metal device. The CPU chat and the clean-machine install, update and
