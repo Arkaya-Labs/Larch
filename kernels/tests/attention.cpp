@@ -109,6 +109,7 @@ struct shape {
   bool sinks = false;
   std::vector<int32_t> replay_start;
   larch_status* status = nullptr;  // takes a refusal instead of failing, and then no byte may have changed
+  larch_dtype pool = LARCH_F16;    // the pages' dtype: q8_0 rows are hd / 32 blocks of 34 bytes
 };
 
 static void compare(const bytes& ref, const bytes& got, const shape& c);
@@ -128,8 +129,9 @@ static bytes run(side& x, const shape& c, const bytes& q, const bytes& k, const 
   tensor lt(x, LARCH_I32, {int64_t(c.lens.size())}, raw(c.lens));
   tensor st(x, LARCH_I32, {int64_t(c.start.size())}, raw(c.start));
   tensor ot(x, LARCH_F16, {rows, heads, c.hd}, bytes(size_t(rows * (row_width + 3) * 2), 0xff), 3);
-  const larch_kv_pool pool{kt.t.buf, vt.t.buf, uint32_t(k.size() / 2 / (32 * c.kv * c.hd)), 16, 2,
-                            uint32_t(c.kv), uint32_t(c.hd), LARCH_F16, 1};
+  const size_t slot_bytes = c.pool == LARCH_Q8_0 ? size_t(c.kv * c.hd / 32 * 34) : size_t(c.kv * c.hd * 2);
+  const larch_kv_pool pool{kt.t.buf, vt.t.buf, uint32_t(k.size() / (32 * slot_bytes)), 16, 2,
+                            uint32_t(c.kv), uint32_t(c.hd), c.pool, 1};
   const float scale = 1.0f / std::sqrt(float(c.hd));
   std::optional<tensor> mt, sk;
   if (c.mask) {
@@ -533,6 +535,41 @@ static void check_high_finite(side& cpu,side& dut,int rows=17,int hd=128){
   std::puts("high finite QK dot and output PASS");
 }
 
+
+// A q8_0 key of 516 x 127 = 65,532, past half's 65,504 (where a 65,504 key's block scale rounds), scores as
+// the CPU reference's finite float: a half staging of it made the prefill's row infinite, then NaN.
+static void check_q8_high_key(side& cpu, side& dut, int rows) {
+  constexpr int hd = 128, kv = 2, group = 4, heads = kv * group, per = hd / 32 * 34;
+  const shape c{hd, kv, group, {rows}, {31}, 0, false, false, {}, 1, false, 3, false, false, false, 0, false, {},
+                nullptr, LARCH_Q8_0};
+  const int width = (rows + 31 + 15) / 16, blocks = width + 3, slots = blocks * 16 * 2;  // two layers
+  bytes q(size_t(rows * (heads * hd + 3) * 2), 0), k(size_t(slots * kv * per), 0), v(k.size(), 0);
+  for (int r = 0; r < rows; ++r)
+    for (int h = 0; h < heads; ++h) {  // 2^-10 on dims 0 and 1: the score is the keys' sum / 2^10 / sqrt(hd)
+      const size_t at = size_t((r * (heads * hd + 3) + h * hd) * 2);
+      q[at + 1] = q[at + 3] = 0x14;
+    }
+  for (int slot = 0; slot < slots; ++slot)
+    for (int h = 0; h < kv; ++h)
+      for (int b = 0; b < hd / 32; ++b) {
+        const size_t at = size_t(((slot * kv + h) * hd / 32 + b) * 34);
+        k[at] = 0x08, k[at + 1] = 0x60;  // d = 516
+        v[at] = 0x00, v[at + 1] = 0x2c;  // d = 1/16
+        for (int j = 0; j < 32; ++j) v[at + 2 + size_t(j)] = uint8_t(int8_t((slot * 3 + j) % 11 - 5));
+        // One position of each block (slot % 7 == 1) peaks at 65,532 on dim 0; the rest score 516 x 3.
+        if (b == 0) k[at + 2] = uint8_t(slot % 7 == 1 ? 127 : 3), k[at + 3] = 0;
+      }
+  std::vector<int32_t> table(size_t(width + 1), -1);
+  for (int b = 0; b < width; ++b) table[size_t(b)] = b;
+  const bytes ref = run(cpu, c, q, k, v, table, width, rows);
+  for (size_t i = 0; i < ref.size(); i += 2)
+    if (!std::isfinite(from_half(&ref[i]))) {
+      std::fprintf(stderr, "q8_0 high key: the CPU reference is not finite at %zu\n", i / 2);
+      std::exit(1);
+    }
+  compare(ref, run(dut, c, q, k, v, table, width, rows), c);
+  std::printf("q8_0 key past half's range, %d rows PASS\n", rows);
+}
 
 // Finite cancellation: half probability equality must not erase a small FP32 difference.
 static void check_probability_cancellation(side& cpu, side& dut) {
@@ -1114,6 +1151,7 @@ int main(int argc, char** argv) {
   check_high_finite(cpu, dut);
   check_high_finite(cpu, dut, 65);  // 65 rows: two tensor-core tiles under ctest attention_prefill_tc.
   check_high_finite(cpu, dut, 65, 256);
+  for (int rows : {17, 65}) check_q8_high_key(cpu, dut, rows);
   // ponytail: Metal's attn_flash rounds P to f16 and multiplies masked columns through the matmul, so f32-only
   // probabilities and future nonfinite V are its ceiling; run these on Metal when f1 stages P in f32 and masks V
   // per row (issue #157). Leading -Inf scores are unchecked on attn_flash too, f1's: an issue for them; run

@@ -2366,6 +2366,12 @@ kernel void vv_kv_write_q8(bytes_in k [[buffer(0)]], bytes_in v [[buffer(1)]], b
 // reference decodes them. Every reader takes the pages in place: nothing unpacks the history.
 template <bool Q8>
 struct kv_pages;
+
+// A q8_0 key decodes past half's range by its scale's rounding (65,504 stores as 516 x 127 = 65,532),
+// which a half staging makes infinite and every score of the row NaN; the CPU reference keeps it finite.
+// Clamped, the half part stays finite and the flash prefill's lo part carries the rest.
+static inline float4 half_range(float4 x) { return clamp(x, -65504.0f, 65504.0f); }
+
 template <>
 struct kv_pages<false> {
   static float4 load4(bytes_in p, u64 slot, uint kvh, uint d, constant attn_args& a) {
@@ -2775,7 +2781,7 @@ kernel void attn_flash_q8(bytes_in q [[buffer(0)]], bytes_in kp [[buffer(1)]], b
       const uint j = i / (DK / 8), d = i % (DK / 8) * 8;
       float4 k0 = float4(0), k1 = float4(0);
       if (j < n && d < a.hd) kv_pages<true>::load8(kp, slot0 + j, kvh, d, a, k0, k1);
-      const half4 h0 = half4(k0), h1 = half4(k1);
+      const half4 h0 = half4(half_range(k0)), h1 = half4(half_range(k1));
       cs4[(j * LQ + d) / 4] = h0;
       cs4[(j * LQ + d) / 4 + 1] = h1;
       lo4[(j * LQ + d) / 4] = half4(k0 - float4(h0));
@@ -2931,8 +2937,8 @@ kernel void attn_flash_sg(bytes_in q [[buffer(0)]], bytes_in kp [[buffer(1)]], b
           kv_pages<true>::load8(kp, slot0 + j, kvh, d, a, k0, k1);
           if (!SPLIT) kv_pages<true>::load8(vp, slot0 + j, kvh, d, a, v0, v1);
         }
-        kv4[(j * L + d) / 4] = T4(k0);
-        kv4[(j * L + d) / 4 + 1] = T4(k1);
+        kv4[(j * L + d) / 4] = T4(half_range(k0));
+        kv4[(j * L + d) / 4 + 1] = T4(half_range(k1));
         if (!SPLIT) {
           kv4[((BT + j) * L + d) / 4] = T4(v0);
           kv4[((BT + j) * L + d) / 4 + 1] = T4(v1);
