@@ -118,27 +118,16 @@ fn named(path: &std::path::Path, prefix: &str) -> bool {
         .is_some_and(|n| n.to_string_lossy().starts_with(prefix))
 }
 
-/// A running program's files cannot be removed on Windows, so a detached shell removes them after
+/// A running program's files cannot be removed on Windows, so a hidden shell removes them after
 /// this process has gone, as larch-setup does with its own run copy.
 #[cfg(windows)]
 fn remove_after_exit(path: &std::path::Path) -> std::io::Result<()> {
-    use std::os::windows::process::CommandExt;
-    use std::process::{Command, Stdio};
     let script = if path.is_dir() {
-        "ping -n 3 127.0.0.1 >nul & rmdir /s /q \"%LARCH_RUN_FILE%\""
+        "rmdir /s /q \"%LARCH_RUN_FILE%\""
     } else {
-        "ping -n 3 127.0.0.1 >nul & del /q \"%LARCH_RUN_FILE%\""
+        "del /q \"%LARCH_RUN_FILE%\""
     };
-    Command::new("cmd.exe")
-        .args(["/d", "/v:off", "/c", script])
-        .env("LARCH_RUN_FILE", path)
-        // DETACHED_PROCESS | CREATE_NO_WINDOW
-        .creation_flags(0x0000_0008 | 0x0800_0000)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    Ok(())
+    larch_setup::command::after_exit(script, &[("LARCH_RUN_FILE", path.as_os_str())])
 }
 
 /// Elsewhere a running program's files can be removed while it runs.
