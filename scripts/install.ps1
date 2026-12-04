@@ -2,10 +2,21 @@
 $ErrorActionPreference = 'Stop'
 $VerbosePreference = 'SilentlyContinue'
 $DebugPreference = 'SilentlyContinue'
+# Run as a file, `exit` sets the process exit code. Run through `& ([scriptblock]::Create(irm ...))`
+# or `irm | iex`, `exit` would close the user's PowerShell window and the error with it, so the
+# script returns and leaves the code in $LASTEXITCODE instead.
+$asFile = [bool]$MyInvocation.MyCommand.Path
+# Windows PowerShell 5.1 runs on .NET Framework, which has no RuntimeInformation.OSArchitecture. The
+# machine-wide PROCESSOR_ARCHITECTURE names the OS CPU even inside WOW64 or x64 emulation on Arm64.
 if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT -or
     -not [Environment]::Is64BitProcess -or
-    [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -ne 'X64') {
-    [Console]::Error.WriteLine('larch setup: unsupported OS or CPU; 64-bit x86 Windows is required'); exit 1
+    [Environment]::GetEnvironmentVariable('PROCESSOR_ARCHITECTURE', 'Machine') -ne 'AMD64') {
+    [Console]::Error.WriteLine('larch setup: unsupported OS or CPU; 64-bit x86 Windows is required')
+    $global:LASTEXITCODE = 1; if ($asFile) { exit 1 }; return
+}
+# .NET Framework can default to TLS 1.0, which GitHub refuses; SystemDefault (0) already allows 1.2.
+if ($PSVersionTable.PSEdition -ne 'Core' -and [int][Net.ServicePointManager]::SecurityProtocol -ne 0) {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 }
 # The one place the release repository is named here.
 $repo = 'Arkaya-Labs/Larch'
@@ -28,20 +39,32 @@ $token = $env:LARCH_RELEASES_TOKEN
 if ($token -and $token -match '\s') { throw 'invalid release token' }
 $temp = Join-Path ([IO.Path]::GetTempPath()) ('larch-setup-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $temp | Out-Null
+# Redirects are followed by hand so the token never leaves the first request, every hop must be HTTPS,
+# and PowerShell 5.1 and 7 behave alike (their Invoke-WebRequest differ on a stopped redirect).
 function Get-ReleaseFile([string]$Url, [string]$File, [string]$Accept) {
-    $headers = @{ Accept = $Accept; 'User-Agent' = 'larch-setup-bootstrap' }
-    if ($token) { $headers.Authorization = 'Bearer ' + $token }
-    try {
-        Invoke-WebRequest -UseBasicParsing -Uri $Url -Headers $headers -MaximumRedirection 0 -OutFile $File | Out-Null
-    } catch {
-        $response = $_.Exception.Response
-        if ($null -eq $response -or [int]$response.StatusCode -lt 300 -or [int]$response.StatusCode -ge 400) { throw 'release download failed; check the connection and retry' }
-        $location = [Uri]::new([Uri]$Url, [string]$response.Headers['Location'])
-        if ($location.Scheme -ne 'https') { throw 'release redirect must use HTTPS' }
-        # An authenticated request never forwards its credential, including same-host redirects.
-        $headers.Remove('Authorization')
-        Invoke-WebRequest -UseBasicParsing -Uri $location -Headers $headers -MaximumRedirection 5 -OutFile $File | Out-Null
+    $uri = [Uri]$Url
+    $auth = $token
+    for ($hop = 0; $hop -le 6; $hop++) {
+        $request = [Net.HttpWebRequest]::Create($uri)
+        $request.AllowAutoRedirect = $false
+        $request.Accept = $Accept
+        $request.UserAgent = 'larch-setup-bootstrap'
+        if ($auth) { $request.Headers['Authorization'] = 'Bearer ' + $auth }
+        # Without auto-redirect both runtimes return 2xx and 3xx and throw on any other status.
+        $response = $request.GetResponse()
+        try {
+            if ([int]$response.StatusCode -ge 300) {
+                $uri = [Uri]::new($uri, [string]$response.Headers['Location'])
+                if ($uri.Scheme -ne 'https') { throw 'release redirect must use HTTPS' }
+                $auth = $null
+                continue
+            }
+            $out = [IO.File]::Create($File)
+            try { $response.GetResponseStream().CopyTo($out) } finally { $out.Close() }
+            return
+        } finally { $response.Close() }
     }
+    throw 'too many release redirects'
 }
 try {
     $api = "https://api.github.com/repos/$repo"
@@ -81,4 +104,5 @@ try {
 } finally {
     Remove-Item -LiteralPath $temp -Recurse -Force
 }
-exit $result
+$global:LASTEXITCODE = $result
+if ($asFile) { exit $result }
