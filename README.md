@@ -14,10 +14,11 @@ licence. It is early: expect rough edges, and read [what isn't supported yet](#w
 
 ## Install
 
-On Windows, in PowerShell:
+On Windows, in PowerShell (Larch for Windows is in the 0.1.1 pre-release, so this command installs
+from the candidate channel):
 
 ```powershell
-irm https://github.com/Arkaya-Labs/Larch/releases/latest/download/install.ps1 | iex
+& ([scriptblock]::Create((irm https://github.com/Arkaya-Labs/Larch/releases/latest/download/install.ps1))) --channel candidate
 ```
 
 On macOS (Apple silicon), download [Larch for Mac](https://github.com/Arkaya-Labs/Larch/releases/latest/download/larch-installer-aarch64-apple-darwin.dmg), open it and double-click Larch Setup
