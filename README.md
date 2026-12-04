@@ -21,15 +21,21 @@ from the candidate channel):
 & ([scriptblock]::Create((irm https://github.com/Arkaya-Labs/Larch/releases/latest/download/install.ps1))) --channel candidate
 ```
 
-On macOS (Apple silicon), download [Larch for Mac](https://github.com/Arkaya-Labs/Larch/releases/download/v0.1.1/larch-installer-aarch64-apple-darwin.dmg), open it and double-click Larch Setup
-(the first time, macOS asks you to allow it under System Settings > Privacy & Security). Or, on
-macOS or Linux (x86-64), in a terminal:
+On macOS (Apple silicon), you have two options.
+
+**Option 1: the terminal (no settings changes).** Open Terminal and run:
 
 ```sh
 curl -fsSL https://github.com/Arkaya-Labs/Larch/releases/latest/download/install.sh | bash
 ```
 
-The command opens the Larch Setup window, which asks whether you want the app, the command line
+**Option 2: the .dmg.** Before you download it: Larch is not yet signed by Apple, so the first time
+you open Larch Setup, macOS blocks it. Click Done, go to System Settings > Privacy & Security and
+click Open Anyway. Then open Larch Setup again. Download [Larch for Mac](https://github.com/Arkaya-Labs/Larch/releases/download/v0.1.1/larch-installer-aarch64-apple-darwin.dmg), open it and double-click Larch Setup.
+
+On Linux (x86-64), use the same terminal command as Option 1.
+
+Each of these opens the Larch Setup window, which asks whether you want the app, the command line
 tools or both, picks the build for your GPU, and offers a model that fits your memory. Every file it
 downloads is checked against a signed list before anything is installed. [More about installing](docs/install.md).
 
