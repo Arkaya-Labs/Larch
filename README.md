@@ -21,7 +21,7 @@ from the candidate channel):
 & ([scriptblock]::Create((irm https://github.com/Arkaya-Labs/Larch/releases/latest/download/install.ps1))) --channel candidate
 ```
 
-On macOS (Apple silicon), download [Larch for Mac](https://github.com/Arkaya-Labs/Larch/releases/latest/download/larch-installer-aarch64-apple-darwin.dmg), open it and double-click Larch Setup
+On macOS (Apple silicon), download [Larch for Mac](https://github.com/Arkaya-Labs/Larch/releases/download/v0.1.1/larch-installer-aarch64-apple-darwin.dmg), open it and double-click Larch Setup
 (the first time, macOS asks you to allow it under System Settings > Privacy & Security). Or, on
 macOS or Linux (x86-64), in a terminal:
 
