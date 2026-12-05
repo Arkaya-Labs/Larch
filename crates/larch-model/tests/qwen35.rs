@@ -729,6 +729,28 @@ fn a_grown_state_runs_on_as_before() {
     }
 }
 
+/// Qwen 4's sparse attention refuses a budget that is not whole blocks, as llama.cpp does, rather
+/// than round it down.
+#[test]
+fn qwen4_refuses_a_budget_of_part_blocks() {
+    let dev = Device::open(CPU).unwrap();
+    let s = Stream::new(&dev).unwrap();
+    for top_k in [2, 6, 8] {
+        let path =
+            std::env::temp_dir().join(format!("larch-q4-top-{top_k}-{}.gguf", std::process::id()));
+        std::fs::write(&path, tiny::qwen4(7, top_k)).unwrap();
+        let m = Transformer::load(&path, &dev, &s, ROWS);
+        std::fs::remove_file(&path).unwrap();
+        let whole = top_k % tiny::IDX_BLOCK == 0;
+        assert_eq!(
+            matches!(m, Err(LoadError::UnsupportedArch)),
+            !whole,
+            "top_k {top_k}"
+        );
+        assert_eq!(m.is_ok(), whole, "top_k {top_k}");
+    }
+}
+
 /// A hybrid model refuses a step without its state that it runs with it, and a slot out of range to
 /// reset; an attention model has no state slots.
 #[test]
