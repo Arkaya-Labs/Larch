@@ -70,7 +70,8 @@ __device__ __forceinline__ void gdn_rows(const gdn_args& a, int s, int64_t& r0, 
   len = min(int64_t(max(a.lens[s * a.lens_ld], 0)), a.rows - r0);
 }
 
-constexpr int CONV_CH = 32, CONV_ROWS = 8, CONV_MAX_TAPS = 8;
+// 10 taps: Qwen 4's n-gram conv, 4 taps dilated by 3, runs as gdn_conv with the gaps zero.
+constexpr int CONV_CH = 32, CONV_ROWS = 8, CONV_MAX_TAPS = 10;
 
 // gdn_conv: block (channel chunk, sequence s) of CONV_CH x blockDim.y threads (CONV_ROWS, or 1 at decode). The conv
 // has no recurrence, so its rows go in parallel: input t of a channel is the slot's conv row t (t < taps - 1), else
@@ -114,7 +115,7 @@ larch_status gdn_conv(larch_stream* vs, const larch_tensor* x, const larch_tenso
     const cpu::gdn_checked c =
         cpu::check_gdn_conv(sizer(s), x, w, state, slots_i32, q_lens_i32, snap_slots_or_null, out);
     const gdn_args a = gdn_arguments(c, state, 0.0f);
-    if (state->kernel > CONV_MAX_TAPS) throw failure{LARCH_ERR_UNSUPPORTED, "a conv kernel wider than 8 taps"};
+    if (state->kernel > CONV_MAX_TAPS) throw failure{LARCH_ERR_UNSUPPORTED, "a conv kernel wider than 10 taps"};
     if (c.slots.rows > 65535) throw failure{LARCH_ERR_UNSUPPORTED, "more than 65535 sequences"};
     if (!c.in.rows) return;
     launch(gdn_conv_k, dim3(unsigned((a.channels + CONV_CH - 1) / CONV_CH), unsigned(c.slots.rows)),
@@ -349,7 +350,7 @@ larch_status fused_gdn(larch_stream* vs, const larch_tensor* qkv, const larch_te
     const gdn_args ca = gdn_arguments(c.conv, state, 0.0f), ga = gdn_arguments(c.gdn, state, eps);
     const view nw = c.norm_w, zv = c.z.a;
     aligned({nw, zv});
-    if (state->kernel > CONV_MAX_TAPS) throw failure{LARCH_ERR_UNSUPPORTED, "a conv kernel wider than 8 taps"};
+    if (state->kernel > CONV_MAX_TAPS) throw failure{LARCH_ERR_UNSUPPORTED, "a conv kernel wider than 10 taps"};
     if (ga.hd > 4 * GDN_LANES) throw failure{LARCH_ERR_UNSUPPORTED, "fused_gdn: head_dim over 128"};
     if (c.conv.slots.rows > 65535 || state->v_heads > 65535)
       throw failure{LARCH_ERR_UNSUPPORTED, "more than 65535 sequences or v heads"};
