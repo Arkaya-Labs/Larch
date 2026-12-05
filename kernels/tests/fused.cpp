@@ -209,6 +209,25 @@ static void moe_down(larch_dtype dt, int shared, int64_t rows) {
   release();
 }
 
+// Entry 2's written form (ABI 6): into an f16 x, without the shared expert, the routed down alone as mmvq_id stores
+// it (x starts as other bytes, so an add would show); with the shared expert an f16 x is refused.
+static void moe_down_written(larch_dtype dt, int64_t rows) {
+  const std::string name = std::string("moe_down written ") + DTYPE[dt] + " rows " + std::to_string(rows);
+  const larch_tensor dw = random(dt, {EXPERTS * D, EF}), act = random(LARCH_F16, {rows, SLOTS, EF});
+  const larch_tensor id = ids(rows, SLOTS, EXPERTS), wt = weights(rows, SLOTS);
+  const larch_tensor want = random(LARCH_F16, {rows, D}), got = copy(want);
+  const larch_status u = larch_mmvq_id(st, &dw, &act, &id, nullptr, &wt, &want);
+  const larch_status f = larch_fused_moe_down(st, &dw, &act, &id, &wt, nullptr, nullptr, nullptr, &got);
+  judge(name, f, u, fetch(want), fetch(got));
+  if (rows <= 16) {
+    const larch_tensor sw = random(dt, {D, SF}), sa = random(LARCH_F16, {rows, SF});
+    const larch_tensor sg = random(LARCH_F16, {rows, 1});
+    CHECK(larch_fused_moe_down(st, &dw, &act, &id, &wt, &sw, &sa, &sg, &got) == LARCH_ERR_INVALID_ARG,
+          "%s: an f16 x with the shared expert must be INVALID_ARG", name.c_str());
+  }
+  release();
+}
+
 // The bytes of several outputs, one after the other.
 static bytes concat(std::initializer_list<const larch_tensor*> ts) {
   bytes all;
@@ -262,6 +281,56 @@ static void moe_in(int shared, int64_t rows) {
     return sh ? concat({&t[0], &t[1], &t[2], &t[3], &t[4], &t[5]}) : concat({&t[0], &t[1], &t[2], &t[3]});
   };
   judge(name, f, us, all(want), all(got), rows > 8);  // the router's gemm
+  release();
+}
+
+// Entry 3 without its norm (ABI 6: x and norm_w NULL): h is the input, read and not written, then the router's gemm,
+// moe_route and (shared: a dtype) the shared expert's inputs, as the normed form runs them.
+static void moe_in_unnormed(int shared, int64_t rows) {
+  const bool sh = shared >= 0;
+  const std::string name =
+      std::string("moe_in unnormed shared ") + (sh ? DTYPE[shared] : "none") + " rows " + std::to_string(rows);
+  const larch_tensor h = random(LARCH_F16, {rows, D}), router = random(LARCH_F16, {EXPERTS, D});
+  const auto outs = [&] {
+    return std::vector<larch_tensor>{tensor(LARCH_F32, {rows, EXPERTS}), tensor(LARCH_I32, {rows, SLOTS}),
+                                      tensor(LARCH_F32, {rows, SLOTS}), tensor(LARCH_F16, {rows, SF}),
+                                      tensor(LARCH_F16, {rows, 1})};
+  };
+  const std::vector<larch_tensor> want = outs(), got = outs();
+  const larch_tensor nw = random(LARCH_F32, {D});
+  CHECK(larch_fused_moe_in(st, nullptr, &nw, 1e-6f, &h, &router, &got[0], &got[1], &got[2], nullptr, nullptr,
+                            nullptr, nullptr, nullptr) == LARCH_ERR_INVALID_ARG,
+        "%s: norm_w without x must be INVALID_ARG", name.c_str());
+  larch_tensor sg{}, su{}, gi{};
+  if (sh) {
+    sg = random(larch_dtype(shared), {SF, D});
+    su = random(larch_dtype(shared), {SF, D});
+    gi = random(LARCH_F16, {1, D});
+  }
+  if (rows > 16 && sh) {  // the normed form's case covers the refusal
+    release();
+    return;
+  }
+  const bytes input = fetch(h);
+  const larch_tensor g = tensor(LARCH_F16, {rows, SF}), u = tensor(LARCH_F16, {rows, SF});
+  larch_status us = larch_gemm(st, &h, &router, nullptr, &want[0], 1, 0);
+  if (us == LARCH_OK) us = larch_moe_route(st, &want[0], 0, &want[1], &want[2]);
+  if (sh && us == LARCH_OK) us = larch_mmvq(st, &sg, &h, nullptr, &g);
+  if (sh && us == LARCH_OK) us = larch_mmvq(st, &su, &h, nullptr, &u);
+  if (sh && us == LARCH_OK) us = larch_silu_mul(st, &g, &u, &want[3]);
+  if (sh && us == LARCH_OK) us = larch_gemm(st, &h, &gi, nullptr, &want[4], 1, 0);
+  const larch_status f = sh ? larch_fused_moe_in(st, nullptr, nullptr, 1e-6f, &h, &router, &got[0], &got[1], &got[2],
+                                                   &sg, &su, &got[3], &gi, &got[4])
+                             : larch_fused_moe_in(st, nullptr, nullptr, 1e-6f, &h, &router, &got[0], &got[1], &got[2],
+                                                   nullptr, nullptr, nullptr, nullptr, nullptr);
+  const auto all = [&](const std::vector<larch_tensor>& t) {
+    return sh ? concat({&t[0], &t[1], &t[2], &t[3], &t[4]}) : concat({&t[0], &t[1], &t[2]});
+  };
+  bytes w = all(want), o = all(got);
+  w.insert(w.end(), input.begin(), input.end());  // h stays as it was
+  const bytes after = fetch(h);
+  o.insert(o.end(), after.begin(), after.end());
+  judge(name, f, us, w, o, rows > 8);  // the router's gemm
   release();
 }
 
@@ -468,6 +537,7 @@ int main() {
     for (const int64_t r : ROWS) {
       moe_down(t, -1, r);
       for (const larch_dtype s : QUANTS) moe_down(t, s, r);
+      moe_down_written(t, r);
     }
   for (const larch_dtype t : QUANTS)
     for (const int64_t r : ROWS) {
@@ -493,7 +563,11 @@ int main() {
     }
   for (const int64_t r : ROWS) {
     moe_in(-1, r);
-    for (const larch_dtype s : QUANTS) moe_in(s, r);
+    moe_in_unnormed(-1, r);
+    for (const larch_dtype s : QUANTS) {
+      moe_in(s, r);
+      moe_in_unnormed(s, r);
+    }
   }
   // Edge shapes: k = 288 (a whole number of 32-weight blocks, not of 256) with 64 experts and top-8 routing ...
   D = 288, EF = 96, SF = 96, EXPERTS = 64, SLOTS = 8;
@@ -502,7 +576,9 @@ int main() {
       moe_gate_up(t, t, r);
       moe_down(t, -1, r);
       moe_down(t, t, r);
+      moe_down_written(t, r);
       moe_in(t, r);
+      moe_in_unnormed(t, r);
       for (const int gate : {0, 2}) proj_add(t, gate, r);
     }
   // ... an odd N: 255 expert columns for gate and up, 255 output rows for proj_add ...

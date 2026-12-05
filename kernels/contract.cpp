@@ -287,7 +287,8 @@ static const std::vector<op> OPS = with_bad_pools({
      [](larch_stream* s, const larch_tensor* const* t) {
        return lacking(larch_fused_moe_gate_up(s, t[0], t[1], t[2], t[3], t[4]));
      }},
-    {"fused_moe_down", {{{4, 256}, QUANT}, {{1, 2, 256}, F16}, {{1, 2}, I32, 1}, {{1, 2}, F32}, {{1, 2}, F32}},
+    // Without the shared expert, x may be f16 (ABI 6): written, not added.
+    {"fused_moe_down", {{{4, 256}, QUANT}, {{1, 2, 256}, F16}, {{1, 2}, I32, 1}, {{1, 2}, F32}, {{1, 2}, F32 | F16}},
      [](larch_stream* s, const larch_tensor* const* t) {
        return lacking(larch_fused_moe_down(s, t[0], t[1], t[2], t[3], nullptr, nullptr, nullptr, t[4]));
      }},
@@ -309,6 +310,13 @@ static const std::vector<op> OPS = with_bad_pools({
      {{{1, 256}, F32}, {{256}, F32}, {{1, 256}, F16}, {{2, 256}, F16}, {{1, 2}, F32}, {{1, 1}, I32}, {{1, 1}, F32}},
      [](larch_stream* s, const larch_tensor* const* t) {
        return lacking(larch_fused_moe_in(s, t[0], t[1], 1e-6f, t[2], t[3], t[4], t[5], t[6], nullptr, nullptr,
+                                          nullptr, nullptr, nullptr));
+     }},
+    // ABI 6: without x and norm_w, h is the input.
+    {"fused_moe_in, unnormed",
+     {{{1, 256}, F16}, {{2, 256}, F16}, {{1, 2}, F32}, {{1, 1}, I32}, {{1, 1}, F32}},
+     [](larch_stream* s, const larch_tensor* const* t) {
+       return lacking(larch_fused_moe_in(s, nullptr, nullptr, 1e-6f, t[0], t[1], t[2], t[3], t[4], nullptr, nullptr,
                                           nullptr, nullptr, nullptr));
      }},
     {"fused_moe_in, shared",

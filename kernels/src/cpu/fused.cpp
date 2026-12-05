@@ -26,7 +26,8 @@ fused_down_checked check_fused_moe_down(const sizer& bytes, const larch_tensor* 
                                         const larch_tensor* shared_gate, const larch_tensor* x) {
   fused_down_checked c;
   c.x = check_tensor(bytes, x, "x");
-  need(is(c.x, LARCH_F32, 2), "x must be f32 [rows, d]");
+  need(is(c.x, LARCH_F32, 2) || (is(c.x, LARCH_F16, 2) && !shared_w),
+       "x must be f32 [rows, d], or f16 [rows, d] without the shared expert");
   need(!shared_w == !shared_act && !shared_w == !shared_gate, "shared_w, shared_act and shared_gate go together");
   if (shared_w) {
     c.shared = check_mmvq(bytes, shared_w, shared_act, nullptr, x);
@@ -46,7 +47,13 @@ fused_moe_in_checked check_fused_moe_in(const sizer& bytes, const larch_tensor* 
                                         const larch_tensor* shared_up_w, const larch_tensor* shared_act,
                                         const larch_tensor* gate_inp, const larch_tensor* shared_gate) {
   fused_moe_in_checked c;
-  c.norm = check_rmsnorm(bytes, x, norm_w, h);
+  need(!x == !norm_w, "x and norm_w go together");
+  if (x) {
+    c.norm = check_rmsnorm(bytes, x, norm_w, h);
+  } else {  // h is the input: the norm's out, which then stands for its x too
+    c.norm.out = c.norm.x = check_tensor(bytes, h, "h");
+    need(is(c.norm.out, LARCH_F16, 2), "h must be f16 [rows, d]");
+  }
   c.router = check_gemm(bytes, h, router, nullptr, logits);
   need(c.router.c.dtype == LARCH_F32, "logits must be f32 [rows, experts]");
   c.route = check_moe_route(bytes, logits, 0.0f, ids, weights);
@@ -176,7 +183,7 @@ larch_status fused_moe_in(larch_stream* s, const larch_tensor* x, const larch_te
     c = check_fused_moe_in(buffer_bytes, x, norm_w, h, router, logits, ids, weights, shared_gate_w, shared_up_w,
                            shared_act, gate_inp, shared_gate);
   }));
-  VV_STEP(s->ops->rmsnorm(s, x, norm_w, eps, h));
+  if (x) VV_STEP(s->ops->rmsnorm(s, x, norm_w, eps, h));
   VV_STEP(s->ops->gemm(s, h, router, nullptr, logits, 1.0f, 0.0f));
   VV_STEP(s->ops->moe_route(s, logits, 0.0f, ids, weights));
   if (!shared_gate_w) return LARCH_OK;
@@ -304,6 +311,7 @@ larch_status fused_moe_down(larch_stream* s, const larch_tensor* down_w, const l
   VV_STEP(run("fused_moe_down", [&] {
     c = check_fused_moe_down(buffer_bytes, down_w, act, ids, weights, shared_w, shared_act, shared_gate, x);
   }));
+  if (c.x.dtype == LARCH_F16) return s->ops->mmvq_id(s, down_w, act, ids, nullptr, weights, x);
   temp t(s, uint64_t(c.x.rows * c.x.cols) * 2);
   const larch_tensor tt = t.at(LARCH_F16, {c.x.rows, c.x.cols});
   if (shared_w) {
