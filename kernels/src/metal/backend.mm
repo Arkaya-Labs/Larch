@@ -1708,6 +1708,7 @@ larch_status fused_moe_down(larch_stream* vs, const larch_tensor* down_w, const 
   int64_t rows = 0, d = 0;
   larch_status st = run("fused_moe_down", [&] {
     c = cpu::check_fused_moe_down(sizer(vs), down_w, act, ids, weights, shared_w, shared_act, shared_gate, x);
+    if (c.x.dtype == LARCH_F16) throw unsupported("an f16 x (ABI 6's written form)");
     writable(view(c.x));
     rows = c.x.rows, d = c.x.cols;
     const uint64_t bytes = uint64_t(rows * d) * 4;  // two f16 [rows, d]

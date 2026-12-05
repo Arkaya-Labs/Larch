@@ -548,7 +548,9 @@ larch_status larch_fused_moe_gate_up(larch_stream*, const larch_tensor* gate_w, 
 /* The down projections into the f32 residual x_f32 [rows, d], in place. With shared_w (all three shared
  * arguments or none): larch_mmvq(shared_w, shared_act_f16, NULL, t), larch_sigmoid_mul(t, shared_gate_f16,
  * t) (shared_gate_f16: f16 [rows, 1]) and larch_add(x, t, x); then larch_mmvq_id(down_w, act_f16, ids_i32,
- * NULL, weights_f32, t) and larch_add(x, t, x), t f16 [rows, d]. */
+ * NULL, weights_f32, t) and larch_add(x, t, x), t f16 [rows, d]. ABI 6: without the shared arguments, x_f32 may
+ * be f16 [rows, d]; it is then written, not added: larch_mmvq_id(down_w, act_f16, ids_i32, NULL, weights_f32, x),
+ * the routed output a hyper-connected model posts to its streams (larch_hc_post). */
 larch_status larch_fused_moe_down(larch_stream*, const larch_tensor* down_w, const larch_tensor* act_f16,
                                     const larch_tensor* ids_i32, const larch_tensor* weights_f32,
                                     const larch_tensor* shared_w_or_null, const larch_tensor* shared_act_or_null,
@@ -557,7 +559,9 @@ larch_status larch_fused_moe_down(larch_stream*, const larch_tensor* down_w, con
  * NULL, logits_f32, 1, 0) and larch_moe_route(logits_f32, 0, ids_i32, weights_f32); with shared_gate_w (the five
  * shared arguments, or none): larch_mmvq(shared_gate_w, h, NULL, g), larch_mmvq(shared_up_w, h, NULL, u),
  * larch_silu_mul(g, u, shared_act_f16) and the shared expert's gate input larch_gemm(h, gate_inp_f16, NULL,
- * shared_gate_f16, 1, 0) (gate_inp_f16: f16 [1, d]; shared_gate_f16: f16 [rows, 1]). Both gemms are replaced. */
+ * shared_gate_f16, 1, 0) (gate_inp_f16: f16 [1, d]; shared_gate_f16: f16 [rows, 1]). Both gemms are replaced.
+ * ABI 6: x_f32 and norm_w may both be NULL: h_f16 is then the block's input, read and not written, and no norm
+ * runs (a hyper-connected model's larch_hc_mix makes the input). */
 larch_status larch_fused_moe_in(larch_stream*, const larch_tensor* x_f32, const larch_tensor* norm_w, float eps,
                                   const larch_tensor* h_f16, const larch_tensor* router_f16,
                                   const larch_tensor* logits_f32, const larch_tensor* ids_i32,
