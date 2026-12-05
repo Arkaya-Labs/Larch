@@ -1128,38 +1128,47 @@ fn halves(mut spans: Vec<(u64, u64)>, len: u64) -> Option<(u64, u64)> {
 }
 
 /// Where a map of `len` bytes holding the tensors `spans` (file start, end) leaves out the tensors
-/// `gaps`: each ends a range at the page after the last other tensor before it, and starts the next
-/// at the page of the first other tensor after it, or ends the map where none follows. `None` when
-/// no other tensor lies before a gap (the first range starts the file), one overlaps it, or the two
-/// pages meet.
+/// `gaps`: each cuts from the page after the last other tensor before it (or, with none, from its
+/// own first page: the header's) to the page of the first other tensor after it, or to the map's
+/// end where none follows. Cuts that meet or overlap (two tables side by side) merge; a gap whose
+/// pages meet stays in the map. `None` when another tensor overlaps a gap, or a cut takes the
+/// file's first page: the first range is the weights buffer, where a tensor sits at its file offset.
 fn around(
     spans: &[(u64, u64)],
     len: u64,
     gaps: &[(u64, u64)],
 ) -> Option<Vec<std::ops::Range<u64>>> {
     let others = || spans.iter().filter(|t| !gaps.contains(t));
-    let mut ranges: Vec<_> = std::iter::once(0..len).collect();
+    let mut cuts = Vec::new();
     for &gap in gaps {
         if others().any(|t| t.0 < gap.1 && gap.0 < t.1) {
             return None;
         }
-        let lower = others().filter(|t| t.1 <= gap.0).map(|t| t.1).max()?;
-        let upper = others().filter(|t| t.0 >= gap.1).map(|t| t.0).min();
-        let lower = (lower.div_ceil(PAGE) * PAGE).min(len);
-        let upper = upper.map_or(len, |u| u / PAGE * PAGE);
-        if lower >= upper {
-            return None;
-        }
-        let i = ranges
-            .iter()
-            .position(|r| r.start <= lower && upper <= r.end)?;
-        let r = ranges.remove(i);
-        ranges.insert(i, r.start..lower);
-        if upper < r.end {
-            ranges.insert(i + 1, upper..r.end);
+        let lower = (others().filter(|t| t.1 <= gap.0).map(|t| t.1).max())
+            .map_or(gap.0 / PAGE * PAGE, |e| e.div_ceil(PAGE) * PAGE)
+            .min(len);
+        let upper =
+            (others().filter(|t| t.0 >= gap.1).map(|t| t.0).min()).map_or(len, |u| u / PAGE * PAGE);
+        if lower < upper {
+            cuts.push(lower..upper);
         }
     }
-    Some(ranges)
+    cuts.sort_unstable_by_key(|c| c.start);
+    let mut ranges = Vec::new();
+    let mut at = 0;
+    for c in cuts {
+        if c.start > at {
+            ranges.push(at..c.start);
+        }
+        at = at.max(c.end);
+    }
+    if at < len {
+        ranges.push(at..len);
+    }
+    ranges
+        .first()
+        .is_some_and(|r| r.start == 0)
+        .then_some(ranges)
 }
 
 /// A mapped load's buffers: the first wrap, then each later one with its file start.
@@ -1169,7 +1178,7 @@ type Wraps = (Buffer, Vec<(Buffer, u64)>);
 /// (a host embedding's table, Qwen 4's n-gram table) one per range between them ([`around`]); one
 /// past maxBufferLength splits at [`halves`]. A tensor at file offset `o` sits at `o - u` in the
 /// wrap that starts at `u`, the last that starts at or before it. `None` when a wrap still fails
-/// with Oom, the backend wraps nothing, or a gap has no tensor before it: the upload decides.
+/// with Oom, the backend wraps nothing, or [`around`] finds no ranges: the upload decides.
 fn wrap_map(
     dev: &Device,
     map: &Mmap,
@@ -5023,7 +5032,7 @@ mod tests {
 
     /// A map around a host embedding's table ends at the page after the tensor before it and starts
     /// at the page of the tensor after it, as the q36 file lays them out (the head, its norm, then
-    /// the table); none where the table is first or last, a tensor overlaps it or the pages meet.
+    /// the table); none where the table takes the file's first page or a tensor overlaps it.
     #[test]
     fn a_map_wraps_around_the_host_table() {
         let (head, norm, table, blk) =
@@ -5044,9 +5053,18 @@ mod tests {
             around(&[head, (9000, 9300), table, blk], 98_304, &[table]).is_none(),
             "overlap"
         );
+        // First after a header past a page: the first range holds the header alone.
+        let first = (40_000, 100_000);
+        assert_eq!(
+            around(&[first, (100_000, 130_000)], 131_072, &[first]),
+            Some(vec![0..32_768, 98_304..131_072]),
+            "first after the header"
+        );
+        // The pages meet: no cut, the map keeps the table.
         let small = (9216, 20_000);
-        assert!(
-            around(&[head, small, (20_000, 30_000)], 32_768, &[small]).is_none(),
+        assert_eq!(
+            around(&[head, small, (20_000, 30_000)], 32_768, &[small]),
+            Some(std::iter::once(0..32_768).collect()),
             "pages meet"
         );
         assert_eq!(
@@ -5085,6 +5103,21 @@ mod tests {
         // The n-gram table last: the map ends before it.
         let r = around(&[head, embd, mid, ngram], 200_000, &[embd, ngram]).unwrap();
         assert_eq!(r, vec![0..PAGE, 49_152..81_920]);
+        // Side by side, in either order: one cut.
+        let (embd, ngram) = ((9216, 60_000), (60_000, 200_000));
+        for (a, b) in [(embd, ngram), ((9216, 150_000), (150_000, 200_000))] {
+            let spans = [head, a, b, blk];
+            for gaps in [[a, b], [b, a]] {
+                let r = around(&spans, 245_760, &gaps);
+                assert_eq!(r, Some(vec![0..PAGE, 196_608..245_760]), "{gaps:?}");
+            }
+        }
+        // Side by side and first after the header.
+        let (a, b, blk) = ((40_000, 100_000), (100_000, 200_000), (200_000, 230_000));
+        assert_eq!(
+            around(&[a, b, blk], 245_760, &[a, b]),
+            Some(vec![0..32_768, 196_608..245_760])
+        );
     }
 
     impl Layer {
