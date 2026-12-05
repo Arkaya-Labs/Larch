@@ -169,46 +169,97 @@ larch_status ple_gate(larch_stream*, const larch_tensor* x, const larch_tensor* 
   });
 }
 
-qsa_pool_checked check_qsa_pool(const sizer& bytes, const larch_kv_pool* index, const larch_tensor* members,
-                                const larch_tensor* w, const larch_tensor* out) {
+// Head `head` of the index pool's layer in buffer b: f16 [slots, head_dim], each row a slot's.
+static meta index_head(const sizer& bytes, const larch_kv_pool* index, const larch_buffer* b, uint32_t head,
+                       const char* what) {
+  meta m = pool_layer(bytes, index, b, what);
+  need(index->dtype == LARCH_F16, "the index pool must be f16");
+  need(head < index->n_kv_heads, "head must be < the index pool's n_kv_heads");
+  m.offset += uint64_t(head) * index->head_dim * 2;
+  m.cols = m.shape[1] = index->head_dim;
+  return m;
+}
+
+// The checks qsa_write and qsa_pool share: the head's k and v, the block and the slots.
+static qsa_checked check_qsa(const sizer& bytes, const larch_kv_pool* index, uint32_t head, uint32_t block,
+                             const larch_tensor* slots) {
   need(index != nullptr, "index pool is null");
-  qsa_pool_checked a;
-  a.k = pool_layer(bytes, index, index->k, "index k");
-  pool_layer(bytes, index, index->v, "index v");  // never an absent pool buffer, as every op's pool
-  a.members = check_tensor(bytes, members, "members");
-  a.w = check_tensor(bytes, w, "w");
-  a.out = check_tensor(bytes, out, "out");
-  need(index->n_kv_heads == 1, "the index pool has one kv head");
-  need(is(a.members, LARCH_I32, 2) && a.members.cols > 0, "members must be i32 [n, block]");
-  need(is(a.w, LARCH_F32, 1) && a.w.rows == index->head_dim, "w must be f32 [head_dim]");
-  need(is(a.out, LARCH_F16, 3) && a.out.rows == a.members.rows && a.out.shape[1] == 1 &&
-           a.out.shape[2] == index->head_dim,
-       "out must be f16 [n, 1, head_dim]");
+  qsa_checked a;
+  a.k = index_head(bytes, index, index->k, head, "index k");
+  a.v = index_head(bytes, index, index->v, head, "index v");
+  need(block > 0 && index->block_tokens % block == 0, "block must be > 0 and divide the pool's block_tokens");
+  a.slots = check_tensor(bytes, slots, "slots");
+  need(is(a.slots, LARCH_I32, 1), "slots must be i32 [rows]");
   return a;
 }
 
-larch_status qsa_pool(larch_stream*, const larch_kv_pool* index, const larch_tensor* members, const larch_tensor* w,
-                       float eps, const larch_tensor* out) {
+// An f16 [rows, 1, head_dim] tensor, or a null buf when t is.
+static meta index_rows(const sizer& bytes, const larch_tensor* t, const meta& slots, int64_t hd, const char* what) {
+  if (!t) return meta{};
+  const meta m = check_tensor(bytes, t, what);
+  need(is(m, LARCH_F16, 3) && m.rows == slots.rows && m.shape[1] == 1 && m.shape[2] == hd,
+       "raw, pooled and out must be f16 [rows, 1, head_dim]");
+  return m;
+}
+
+qsa_checked check_qsa_write(const sizer& bytes, const larch_kv_pool* index, uint32_t head, uint32_t block,
+                            const larch_tensor* raw, const larch_tensor* pooled, const larch_tensor* slots) {
+  qsa_checked a = check_qsa(bytes, index, head, block, slots);
+  a.raw = index_rows(bytes, raw, a.slots, index->head_dim, "raw");
+  a.pooled = index_rows(bytes, pooled, a.slots, index->head_dim, "pooled");
+  return a;
+}
+
+qsa_checked check_qsa_pool(const sizer& bytes, const larch_kv_pool* index, uint32_t head, uint32_t block,
+                           const larch_tensor* slots, const larch_tensor* w, const larch_tensor* out) {
+  qsa_checked a = check_qsa(bytes, index, head, block, slots);
+  a.w = check_tensor(bytes, w, "w");
+  need(is(a.w, LARCH_F32, 1) && a.w.rows == index->head_dim, "w must be f32 [head_dim]");
+  need(out != nullptr, "out is null");
+  a.out = index_rows(bytes, out, a.slots, index->head_dim, "out");
+  return a;
+}
+
+larch_status qsa_write(larch_stream*, const larch_kv_pool* index, uint32_t head, uint32_t block,
+                        const larch_tensor* raw, const larch_tensor* pooled, const larch_tensor* slots) {
+  return run("qsa_write", [&] {
+    const qsa_checked a = check_qsa_write(buffer_bytes, index, head, block, raw, pooled, slots);
+    const view k = a.k, v = a.v, sl = a.slots, rv = a.raw, pv = a.pooled;
+    std::vector<float> row(static_cast<size_t>(k.cols));
+    for (int64_t r = 0; r < sl.rows; ++r) {
+      const int32_t slot = sl.i32(r);
+      if (slot < 0) continue;
+      need(slot < k.rows, "slot out of range");
+      const auto put = [&](const view& from, const view& to) {
+        from.row_f32(r, row.data());
+        for (int64_t c = 0; c < k.cols; ++c) to.set(slot, c, row[size_t(c)]);
+      };
+      if (rv.buf) put(rv, k);
+      if (pv.buf && slot % int64_t(block) == int64_t(block) - 1) put(pv, v);
+    }
+  });
+}
+
+larch_status qsa_pool(larch_stream*, const larch_kv_pool* index, uint32_t head, uint32_t block,
+                       const larch_tensor* slots, const larch_tensor* w, float eps, const larch_tensor* out) {
   return run("qsa_pool", [&] {
-    const qsa_pool_checked a = check_qsa_pool(buffer_bytes, index, members, w, out);
-    const view k = a.k, m = a.members, wv = a.w, o = a.out;
-    const int64_t hd = k.cols, block = m.cols;
+    const qsa_checked a = check_qsa_pool(buffer_bytes, index, head, block, slots, w, out);
+    const view k = a.k, sl = a.slots, wv = a.w, o = a.out;
+    const int64_t hd = k.cols, n = int64_t(block);
     std::vector<float> sum(static_cast<size_t>(hd)), row(static_cast<size_t>(hd));
-    for (int64_t i = 0; i < m.rows; ++i) {
-      bool pad = true;
-      for (int64_t j = 0; j < block; ++j) pad = pad && m.i32(i, j) < 0;
-      if (pad) {
+    for (int64_t i = 0; i < sl.rows; ++i) {
+      const int32_t last = sl.i32(i);
+      if (last < 0 || last % n != n - 1) {
         for (int64_t c = 0; c < hd; ++c) o.set(i, c, 0.0f);
         continue;
       }
+      need(last < k.rows, "slot out of range");
       std::fill(sum.begin(), sum.end(), 0.0f);
-      for (int64_t j = 0; j < block; ++j) {
-        const int32_t slot = m.i32(i, j);
-        need(slot >= 0 && slot < k.rows, "member slot out of range");
-        k.row_f32(slot, row.data());
+      for (int64_t j = 0; j < n; ++j) {
+        k.row_f32(last - n + 1 + j, row.data());
         for (int64_t c = 0; c < hd; ++c) sum[size_t(c)] += row[size_t(c)];
       }
-      for (float& v : sum) v *= 1.0f / float(block);
+      for (float& x : sum) x *= 1.0f / float(n);
       const float scale = rms_scale(sum.data(), hd, eps);
       for (int64_t c = 0; c < hd; ++c) o.set(i, c, sum[size_t(c)] * scale * wv.get(c, 0));
     }
@@ -216,16 +267,15 @@ larch_status qsa_pool(larch_stream*, const larch_kv_pool* index, const larch_ten
 }
 
 qsa_attn_checked check_qsa_attn(const sizer& bytes, const larch_tensor* q, const larch_tensor* iq,
-                                const larch_kv_pool* pool, const larch_kv_pool* index,
+                                const larch_kv_pool* pool, const larch_kv_pool* index, uint32_t head,
                                 const larch_tensor* block_table, const larch_tensor* q_start_pos,
                                 const larch_tensor* lens, uint32_t block, uint32_t top_blocks,
                                 const larch_tensor* out) {
   qsa_attn_checked a;
   a.attn = check_attn_layer(bytes, q, pool, block_table, out);
   need(index != nullptr, "index pool is null");
-  pool_layer(bytes, index, index->k, "index k");  // never an absent pool buffer, as every op's pool
-  a.pooled = pool_layer(bytes, index, index->v, "index v");
-  need(index->n_kv_heads == 1, "the index pool has one kv head");
+  index_head(bytes, index, index->k, head, "index k");  // never an absent pool buffer, as every op's pool
+  a.pooled = index_head(bytes, index, index->v, head, "index v");
   need(index->n_blocks == pool->n_blocks && index->block_tokens == pool->block_tokens,
        "the index pool must share the pool's blocks");
   a.iq = check_tensor(bytes, iq, "iq");
@@ -248,12 +298,12 @@ qsa_attn_checked check_qsa_attn(const sizer& bytes, const larch_tensor* q, const
 }
 
 larch_status qsa_attn(larch_stream*, const larch_tensor* q, const larch_tensor* iq, const larch_kv_pool* pool,
-                       const larch_kv_pool* index, const larch_tensor* block_table, const larch_tensor* q_start_pos,
-                       const larch_tensor* lens, uint32_t block, uint32_t top_blocks, float scale,
-                       const larch_tensor* out) {
+                       const larch_kv_pool* index, uint32_t head, const larch_tensor* block_table,
+                       const larch_tensor* q_start_pos, const larch_tensor* lens, uint32_t block, uint32_t top_blocks,
+                       float scale, const larch_tensor* out) {
   return run("qsa_attn", [&] {
-    const qsa_attn_checked c =
-        check_qsa_attn(buffer_bytes, q, iq, pool, index, block_table, q_start_pos, lens, block, top_blocks, out);
+    const qsa_attn_checked c = check_qsa_attn(buffer_bytes, q, iq, pool, index, head, block_table, q_start_pos,
+                                              lens, block, top_blocks, out);
     const view iqv = c.iq, pooled = c.pooled, start = c.attn.start, ln = c.attn.lens;
     const int64_t ih = iqv.shape[1], hd = iqv.shape[2], bt = pool->block_tokens, nbk = pool->n_blocks;
     std::vector<float> qrow(static_cast<size_t>(iqv.cols)), krow(static_cast<size_t>(hd));

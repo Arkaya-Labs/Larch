@@ -153,22 +153,21 @@ larch_status ple_gate(larch_stream* vs, const larch_tensor* x, const larch_tenso
 
 constexpr int QSA_MAX_HD = 1024;
 
-// One block a pooled row: the f32 mean of its members' keys in member order, rmsnorm, times w; padding gives zeros.
-__global__ void qsa_pool_k(const __half* k, int64_t k_ld, const int32_t* m, int64_t m_ld, int block, const float* w,
-                           int64_t w_ld, __half* out, int64_t o_ld, int64_t hd, float eps) {
+// One block a row: at a row whose slot ends a block (of n_slots), the f32 mean of that block's keys in slot order,
+// rmsnorm, times w; zeros at every other row.
+__global__ void qsa_pool_k(const __half* k, int64_t k_ld, int64_t n_slots, const int32_t* slots, int64_t s_ld,
+                           int block, const float* w, int64_t w_ld, __half* out, int64_t o_ld, int64_t hd, float eps) {
   __shared__ float part[32];
   __shared__ float sum[QSA_MAX_HD];
-  const int64_t i = blockIdx.x;
-  bool pad = true;
-  for (int j = 0; j < block; ++j) pad = pad && m[i * m_ld + j] < 0;
-  if (pad) {
+  const int64_t i = blockIdx.x, last = slots[i * s_ld];
+  if (last < 0 || last >= n_slots || last % block != block - 1) {
     for (int64_t c = threadIdx.x; c < hd; c += blockDim.x) out[i * o_ld + c] = __float2half_rn(0.0f);
     return;
   }
   float ss = 0;
   for (int64_t c = threadIdx.x; c < hd; c += blockDim.x) {
     float acc = 0;
-    for (int j = 0; j < block; ++j) acc += __half2float(k[int64_t(m[i * m_ld + j]) * k_ld + c]);
+    for (int j = 0; j < block; ++j) acc += __half2float(k[(last - block + 1 + j) * k_ld + c]);
     acc *= 1.0f / float(block);
     sum[c] = acc;
     ss += acc * acc;
@@ -177,17 +176,44 @@ __global__ void qsa_pool_k(const __half* k, int64_t k_ld, const int32_t* m, int6
   for (int64_t c = threadIdx.x; c < hd; c += blockDim.x) out[i * o_ld + c] = __float2half_rn(sum[c] * scale * w[c * w_ld]);
 }
 
-larch_status qsa_pool(larch_stream* vs, const larch_kv_pool* index, const larch_tensor* members, const larch_tensor* w,
-                       float eps, const larch_tensor* out) {
+larch_status qsa_pool(larch_stream* vs, const larch_kv_pool* index, uint32_t head, uint32_t block,
+                       const larch_tensor* slots, const larch_tensor* w, float eps, const larch_tensor* out) {
   return run("qsa_pool", vs, [&](const stream& s) {
-    const cpu::qsa_pool_checked c = cpu::check_qsa_pool(sizer(s), index, members, w, out);
-    const view k = c.k, m = c.members, wv = c.w, o = c.out;
-    aligned({k, m, wv, o});
-    if (index->dtype != LARCH_F16) throw failure{LARCH_ERR_UNSUPPORTED, "an index pool other than f16"};
+    const cpu::qsa_checked c = cpu::check_qsa_pool(sizer(s), index, head, block, slots, w, out);
+    const view k = c.k, sl = c.slots, wv = c.w, o = c.out;
+    aligned({k, sl, wv, o});
     if (k.cols > QSA_MAX_HD) throw failure{LARCH_ERR_UNSUPPORTED, "an index head_dim over 1024"};
-    if (!m.rows) return;
-    launch(qsa_pool_k, unsigned(std::min<int64_t>(m.rows, 0x7fffffff)), Q4_THREADS, s.s, k.as<__half>(), k.ld,
-           m.as<int32_t>(), m.ld, int(m.cols), wv.as<float>(), wv.ld, o.as<__half>(), o.ld, k.cols, eps);
+    if (block > (1u << 20)) throw failure{LARCH_ERR_UNSUPPORTED, "QSA blocks too large"};
+    if (!sl.rows) return;
+    launch(qsa_pool_k, unsigned(std::min<int64_t>(sl.rows, 0x7fffffff)), Q4_THREADS, s.s, k.as<__half>(), k.ld,
+           k.rows, sl.as<int32_t>(), sl.ld, int(block), wv.as<float>(), wv.ld, o.as<__half>(), o.ld, k.cols, eps);
+  });
+}
+
+// One block a row: the raw key into k at the row's slot (of n_slots), and with pooled, the pooled key into v where the
+// slot ends a block.
+__global__ void qsa_write_k(const __half* raw, int64_t r_ld, const __half* pooled, int64_t p_ld, const int32_t* slots,
+                            int64_t s_ld, int64_t n_slots, int block, __half* k, __half* v, int64_t ld, int64_t hd) {
+  const int64_t i = blockIdx.x, slot = slots[i * s_ld];
+  if (slot < 0 || slot >= n_slots) return;
+  const bool ends = pooled && slot % block == block - 1;
+  for (int64_t c = threadIdx.x; c < hd; c += blockDim.x) {
+    if (raw) k[slot * ld + c] = raw[i * r_ld + c];
+    if (ends) v[slot * ld + c] = pooled[i * p_ld + c];
+  }
+}
+
+larch_status qsa_write(larch_stream* vs, const larch_kv_pool* index, uint32_t head, uint32_t block,
+                        const larch_tensor* raw, const larch_tensor* pooled, const larch_tensor* slots) {
+  return run("qsa_write", vs, [&](const stream& s) {
+    const cpu::qsa_checked c = cpu::check_qsa_write(sizer(s), index, head, block, raw, pooled, slots);
+    const view k = c.k, v = c.v, sl = c.slots, rv = c.raw, pv = c.pooled;
+    aligned({k, v, sl, rv, pv});  // an absent raw or pooled is aligned, its pointer null
+    if (block > (1u << 20)) throw failure{LARCH_ERR_UNSUPPORTED, "QSA blocks too large"};
+    if (!sl.rows || (!rv.buf && !pv.buf)) return;
+    launch(qsa_write_k, unsigned(std::min<int64_t>(sl.rows, 0x7fffffff)), 128, s.s, rv.as<__half>(), rv.ld,
+           pv.as<__half>(), pv.ld, sl.as<int32_t>(), sl.ld, k.rows, int(block), k.as<__half>(), v.as<__half>(), k.ld,
+           k.cols);
   });
 }
 
@@ -410,12 +436,12 @@ __global__ void qsa_combine_k(qsa_args a, int64_t row0, int splits, const float*
 }
 
 larch_status qsa_attn(larch_stream* vs, const larch_tensor* q, const larch_tensor* iq, const larch_kv_pool* pool,
-                       const larch_kv_pool* index, const larch_tensor* block_table, const larch_tensor* q_start_pos,
-                       const larch_tensor* lens, uint32_t block, uint32_t top_blocks, float scale,
-                       const larch_tensor* out) {
+                       const larch_kv_pool* index, uint32_t head, const larch_tensor* block_table,
+                       const larch_tensor* q_start_pos, const larch_tensor* lens, uint32_t block, uint32_t top_blocks,
+                       float scale, const larch_tensor* out) {
   return run("qsa_attn", vs, [&](const stream& s) {
-    const cpu::qsa_attn_checked c = cpu::check_qsa_attn(sizer(s), q, iq, pool, index, block_table, q_start_pos,
-                                                         lens, block, top_blocks, out);
+    const cpu::qsa_attn_checked c = cpu::check_qsa_attn(sizer(s), q, iq, pool, index, head, block_table,
+                                                         q_start_pos, lens, block, top_blocks, out);
     const view qv = c.attn.q, ov = c.attn.out, kv = c.attn.k, vv = c.attn.v, tv = c.attn.table, sv = c.attn.start,
                lv = c.attn.lens, iqv = c.iq, pv = c.pooled;
     aligned({qv, ov, kv, vv, tv, sv, lv, iqv, pv});

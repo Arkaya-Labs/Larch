@@ -707,6 +707,7 @@ static const vv_ops table = {
     .hc_mix = cuda::hc_mix,
     .hc_post = cuda::hc_post,
     .ple_gate = cuda::ple_gate,
+    .qsa_write = cuda::qsa_write,
     .qsa_pool = cuda::qsa_pool,
     .qsa_attn = cuda::qsa_attn,
 };

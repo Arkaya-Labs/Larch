@@ -212,8 +212,10 @@ static void ngram_gate() {
 }
 
 // Sparse attention over one sequence of LEN positions in blocks of 4 (8 slots a page, pages in reverse order), 2 kv
-// heads of 32 for 4 q heads, an index of 2 heads of 16; top 3 blocks, so positions up to 15 are dense.
+// heads of 32 for 4 q heads, an index of 2 heads of 16 whose row holds 2 layers' (this one's in head 1); top 3
+// blocks, so positions up to 15 are dense.
 constexpr int64_t LEN = 41, PAGE = 8, PAGES = 6, KVH = 2, HD = 32, QH = 4, IH = 2, IHD = 16, BLOCK = 4, TOP = 3;
+constexpr uint32_t HEAD = 1;
 
 static void sparse_attention() {
   rng g(13);
@@ -223,40 +225,42 @@ static void sparse_attention() {
   const auto slot = [&](int64_t p) { return table[size_t(p / PAGE)] * PAGE + p % PAGE; };
   larch_kv_pool pool = {buffer(nullptr, size_t(slots_n * KVH * HD * 2)), buffer(nullptr, size_t(slots_n * KVH * HD * 2)),
                         uint32_t(PAGES), uint32_t(PAGE), 1, uint32_t(KVH), uint32_t(HD), LARCH_F16, 0};
-  larch_kv_pool index = {buffer(nullptr, size_t(slots_n * IHD * 2)), buffer(nullptr, size_t(slots_n * IHD * 2)),
-                         uint32_t(PAGES), uint32_t(PAGE), 1, 1, uint32_t(IHD), LARCH_F16, 0};
+  larch_kv_pool index = {buffer(nullptr, size_t(slots_n * 2 * IHD * 2)), buffer(nullptr, size_t(slots_n * 2 * IHD * 2)),
+                         uint32_t(PAGES), uint32_t(PAGE), 1, 2, uint32_t(IHD), LARCH_F16, 0};
   std::vector<int32_t> slots(static_cast<size_t>(LEN));
   for (int64_t p = 0; p < LEN; ++p) slots[size_t(p)] = int32_t(slot(p));
   const larch_tensor slot_t = i32({LEN}, slots);
-  hvals k = f16({LEN, KVH, HD}, g, -1, 1), v = f16({LEN, KVH, HD}, g, -1, 1), raw = f16({LEN, 1, IHD}, g, -1, 1);
+  hvals k = f16({LEN, KVH, HD}, g, -1, 1), v = f16({LEN, KVH, HD}, g, -1, 1), raw = f16({LEN, 1, IHD}, g, -1, 1),
+        other = f16({LEN, 1, IHD}, g, 3, 5);
   OK(larch_kv_write(st, &k.t, &v.t, &slot_t, &pool));
-  OK(larch_kv_write(st, &raw.t, &raw.t, &slot_t, &index));
+  // The other layer's head first, raw and pooled at every block end: this layer must read past it.
+  OK(larch_qsa_write(st, &index, 1 - HEAD, BLOCK, &other.t, &other.t, &slot_t));
+  OK(larch_qsa_write(st, &index, HEAD, BLOCK, &raw.t, nullptr, &slot_t));
 
-  // Pool every complete block, then store it at the block's last slot.
-  const int64_t nb = LEN / BLOCK;
-  std::vector<int32_t> members, last;
-  for (int64_t b = 0; b < nb; ++b) {
-    for (int64_t j = 0; j < BLOCK; ++j) members.push_back(int32_t(slot(b * BLOCK + j)));
-    last.push_back(int32_t(slot(b * BLOCK + BLOCK - 1)));
-  }
-  for (int64_t j = 0; j < BLOCK; ++j) members.push_back(-1);  // a padding row
-  last.push_back(-1);
+  // Each row ending a block (position 4b + 3, as its slot is) pools block b; every other row gives zeros.
   const std::vector<float> kn = floats(size_t(IHD), g, 0.5f, 1.5f);
-  const larch_tensor mem_t = i32({nb + 1, BLOCK}, members), last_t = i32({nb + 1}, last), kn_t = f32({IHD}, kn);
-  const larch_tensor pooled = tensor(LARCH_F16, {nb + 1, 1, IHD}, nullptr, size_t((nb + 1) * IHD * 2));
-  OK(larch_qsa_pool(st, &index, &mem_t, &kn_t, EPS, &pooled));
-  std::vector<double> want(size_t((nb + 1) * IHD), 0.0);
-  for (int64_t b = 0; b < nb; ++b) {
+  const larch_tensor kn_t = f32({IHD}, kn);
+  const larch_tensor pooled = tensor(LARCH_F16, {LEN, 1, IHD}, nullptr, size_t(LEN * IHD * 2));
+  OK(larch_qsa_pool(st, &index, HEAD, BLOCK, &slot_t, &kn_t, EPS, &pooled));
+  std::vector<double> want(size_t(LEN * IHD), 0.0);
+  for (int64_t b = 0; b < LEN / BLOCK; ++b) {
     std::vector<double> m(size_t(IHD), 0.0);
     for (int64_t j = 0; j < BLOCK; ++j)
       for (int64_t c = 0; c < IHD; ++c) m[size_t(c)] += raw.v[size_t((b * BLOCK + j) * IHD + c)] / BLOCK;
     const double sc = rms_scale(m.data(), IHD, EPS);
-    for (int64_t c = 0; c < IHD; ++c) want[size_t(b * IHD + c)] = m[size_t(c)] * sc * kn[size_t(c)];
+    for (int64_t c = 0; c < IHD; ++c) want[size_t((b * BLOCK + BLOCK - 1) * IHD + c)] = m[size_t(c)] * sc * kn[size_t(c)];
   }
   const std::vector<float> pooled_v = get(pooled, want.size());
   outputs.push_back(pooled_v);
   CHECK(count_off(pooled_v, want, 3e-3) == 0);
-  OK(larch_kv_write(st, &pooled, &pooled, &last_t, &index));
+  OK(larch_qsa_write(st, &index, HEAD, BLOCK, nullptr, &pooled, &slot_t));
+  // A padding row (slot -1) and a write of nothing are no-ops.
+  const std::vector<int32_t> none = {-1};
+  const larch_tensor none_t = i32({1}, none);
+  const larch_tensor one = tensor(LARCH_F16, {1, 1, IHD}, nullptr, size_t(IHD * 2));
+  OK(larch_qsa_pool(st, &index, HEAD, BLOCK, &none_t, &kn_t, EPS, &one));
+  CHECK(get(one, size_t(IHD)) == std::vector<float>(size_t(IHD), 0.0f));
+  OK(larch_qsa_write(st, &index, HEAD, BLOCK, nullptr, nullptr, &slot_t));
 
   // Every position as one span from 0, then each of the last 5 as a decode row.
   hvals q = f16({LEN, QH, HD}, g, -1, 1), iq = f16({LEN, IH, IHD}, g, -1, 1);
@@ -265,7 +269,7 @@ static void sparse_attention() {
   const larch_tensor out = tensor(LARCH_F16, {LEN, QH, HD}, nullptr, size_t(LEN * QH * HD * 2));
   const larch_tensor dense = tensor(LARCH_F16, {LEN, QH, HD}, nullptr, size_t(LEN * QH * HD * 2));
   const float scale = 1.0f / std::sqrt(float(HD));
-  OK(larch_qsa_attn(st, &q.t, &iq.t, &pool, &index, &bt, &start, &lens, BLOCK, TOP, scale, &out));
+  OK(larch_qsa_attn(st, &q.t, &iq.t, &pool, &index, HEAD, &bt, &start, &lens, BLOCK, TOP, scale, &out));
   OK(larch_attn(st, &q.t, &pool, &bt, &start, &lens, nullptr, nullptr, 0, 0, scale, &dense));
   const std::vector<float> got = get(out, size_t(LEN * QH * HD)), dense_v = get(dense, got.size());
   outputs.push_back(got);
@@ -280,7 +284,8 @@ static void sparse_attention() {
     for (int64_t b = 0; b < nbp; ++b)
       for (int64_t h = 0; h < IH; ++h) {
         double dot = 0;
-        for (int64_t c = 0; c < IHD; ++c) dot += double(iq.v[size_t((p * IH + h) * IHD + c)]) * pooled_v[size_t(b * IHD + c)];
+        for (int64_t c = 0; c < IHD; ++c)
+          dot += double(iq.v[size_t((p * IH + h) * IHD + c)]) * pooled_v[size_t((b * BLOCK + BLOCK - 1) * IHD + c)];
         score[size_t(b)] += std::max(0.0, dot);
       }
     std::vector<int64_t> order(static_cast<size_t>(nbp));
@@ -329,7 +334,7 @@ static void sparse_attention() {
   const larch_tensor qdt = tensor(LARCH_F16, {n, QH, HD}, qd.data(), qd.size() * 2),
                      iqdt = tensor(LARCH_F16, {n, IH, IHD}, iqd.data(), iqd.size() * 2), btd = i32({n, PAGES}, bts),
                      sld = i32({n}, sl), od = tensor(LARCH_F16, {n, QH, HD}, nullptr, size_t(n * row * 2));
-  OK(larch_qsa_attn(st, &qdt, &iqdt, &pool, &index, &btd, nullptr, &sld, BLOCK, TOP, scale, &od));
+  OK(larch_qsa_attn(st, &qdt, &iqdt, &pool, &index, HEAD, &btd, nullptr, &sld, BLOCK, TOP, scale, &od));
   const std::vector<float> dv = get(od, size_t(n * row));
   for (int64_t i = 0; i + 1 < n; ++i) {
     const int64_t p = LEN - (n - 1) + i;

@@ -636,27 +636,35 @@ larch_status larch_ple_gate(larch_stream*, const larch_tensor* x, const larch_te
                               const larch_tensor* wk, const larch_tensor* wq, const larch_tensor* wc, float eps,
                               const larch_tensor* conv_in);
 
-/* Qwen 4's sparse attention (QSA). Its index cache is a larch_kv_pool of its own on the attention pool's slots and
- * block table, n_kv_heads 1 and head_dim the indexer's: k holds each position's raw indexer key (larch_kv_write's,
- * which leaves a copy in v too) and v, at the last position of each block of `block` positions (block b: positions
- * b block .. b block + block - 1), that block's pooled key, which larch_qsa_pool computes and larch_kv_write stores
- * once the block is complete.
+/* Qwen 4's sparse attention (QSA). Its index cache is a larch_kv_pool on the attention pool's blocks (the same
+ * n_blocks, block_tokens and block table), f16, whose rows hold n_kv_heads heads of the indexer's head_dim: a layer
+ * keeps its keys in head `head`, so the index of several layers shares a row (an engine keeps it in extra layers of
+ * the attention pool itself, which then moves, saves and shares it with the attention's). In that head, k holds each
+ * position's raw indexer key and v, at the last slot of each block of `block` positions, that block's pooled key.
+ * block_tokens must be a multiple of block, so a block's slots are consecutive and slot s ends one exactly when
+ * s % block == block - 1.
  *
- * out[i] = rmsnorm(mean over j ascending of index k[members[i, j]]) * w, in f32, rounded once; a row whose slots are
- * all negative is padding and gives zeros. members_i32: i32 [n, block], slots of the index pool's layer. w: f32
- * [head_dim]. out: f16 [n, 1, head_dim], which the caller then ropes to the block's first position. */
-larch_status larch_qsa_pool(larch_stream*, const larch_kv_pool* index, const larch_tensor* members_i32,
-                              const larch_tensor* w, float eps, const larch_tensor* out);
+ * larch_qsa_write: per row r whose slots_i32[r] (i32 [rows]) is >= 0, k of the head at that slot = raw[r]; with
+ * pooled, at the rows whose slot ends a block, v of the head = pooled[r]. raw, pooled: f16 [rows, 1, head_dim], either
+ * NULL.
+ * larch_qsa_pool: out[r] = rmsnorm(mean over j ascending of k of the head at slot s - block + 1 + j) * w, in f32,
+ * rounded once, at a row whose slot s ends a block; zeros at every other row. w: f32 [head_dim]. out: f16 [rows, 1,
+ * head_dim], which the caller ropes to the block's first position and stores with larch_qsa_write. */
+larch_status larch_qsa_write(larch_stream*, const larch_kv_pool* index, uint32_t head, uint32_t block,
+                               const larch_tensor* raw_or_null, const larch_tensor* pooled_or_null,
+                               const larch_tensor* slots_i32);
+larch_status larch_qsa_pool(larch_stream*, const larch_kv_pool* index, uint32_t head, uint32_t block,
+                              const larch_tensor* slots_i32, const larch_tensor* w, float eps, const larch_tensor* out);
 /* Attention over the pool (larch_attn's q, pool, scale and out, without mask, sinks or window), each row keeping only
  * some positions. Row r sits at position p: with q_start_pos_or_null, rows as larch_attn's spans (p = q_start_pos[s] +
  * j, lens = q_lens, i32 [seqs], block table row s); without it, one row a sequence as larch_attn_decode's (lens =
  * seq_lens, i32 [rows], p = seq_lens[r] - 1, 0 = padding, whose output is zero). With nb = (p + 1) / block complete
  * blocks, the row attends to every position <= p when nb <= top_blocks; else to the top_blocks blocks b < nb of
  * highest score, ties to the lower b, then to positions nb block .. p, all in ascending order. score(b) = sum over the
- * indexer heads h of max(0, iq[r, h] . v of b's last position in the index pool), f32. iq: f16 [rows, index heads,
- * index head_dim], normed and roped; every complete block's pooled key must already be in the index pool. */
+ * indexer heads h of max(0, iq[r, h] . v of the index's head `head` at b's last position), f32. iq: f16 [rows, index
+ * heads, index head_dim], normed and roped; every complete block's pooled key must already be in the index pool. */
 larch_status larch_qsa_attn(larch_stream*, const larch_tensor* q, const larch_tensor* iq, const larch_kv_pool* pool,
-                              const larch_kv_pool* index, const larch_tensor* block_table_i32,
+                              const larch_kv_pool* index, uint32_t head, const larch_tensor* block_table_i32,
                               const larch_tensor* q_start_pos_or_null, const larch_tensor* lens_i32, uint32_t block,
                               uint32_t top_blocks, float scale, const larch_tensor* out);
 
