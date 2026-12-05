@@ -665,8 +665,10 @@ larch_status larch_qsa_pool(larch_stream*, const larch_kv_pool* index, uint32_t 
  * seq_lens, i32 [rows], p = seq_lens[r] - 1, 0 = padding, whose output is zero). With nb = (p + 1) / block complete
  * blocks, the row attends to every position <= p when nb <= top_blocks; else to the top_blocks blocks b < nb of
  * highest score, ties to the lower b, then to positions nb block .. p, all in ascending order. score(b) = sum over the
- * indexer heads h of max(0, iq[r, h] . v of the index's head `head` at b's last position), f32. iq: f16 [rows, index
- * heads, index head_dim], normed and roped; every complete block's pooled key must already be in the index pool. */
+ * indexer heads h, in order, of max(0, iq[r, h] . v of the index's head `head` at b's last position) / sqrt(index
+ * head_dim), f32, each term weighted before it is added (llama.cpp's lightning indexer with every head weight that
+ * scale). iq: f16 [rows, index heads, index head_dim], normed and roped; every complete block's pooled key must
+ * already be in the index pool. */
 larch_status larch_qsa_attn(larch_stream*, const larch_tensor* q, const larch_tensor* iq, const larch_kv_pool* pool,
                               const larch_kv_pool* index, uint32_t head, const larch_tensor* block_table_i32,
                               const larch_tensor* q_start_pos_or_null, const larch_tensor* lens_i32, uint32_t block,

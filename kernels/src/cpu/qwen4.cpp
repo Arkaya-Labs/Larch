@@ -309,6 +309,9 @@ larch_status qsa_attn(larch_stream*, const larch_tensor* q, const larch_tensor* 
     std::vector<float> qrow(static_cast<size_t>(iqv.cols)), krow(static_cast<size_t>(hd));
     std::vector<double> score;
     std::vector<int64_t> order, slots;
+    // llama.cpp's lightning indexer with every head weight 1/sqrt(head_dim): each head's term is weighted before it
+    // is added, so near ties round as there.
+    const float w = 1.0f / std::sqrt(float(hd));
     // Row `row` of sequence `seq` at position p.
     const auto one = [&](int64_t row, int64_t seq, int64_t p) {
       slots.clear();
@@ -324,7 +327,7 @@ larch_status qsa_attn(larch_stream*, const larch_tensor* q, const larch_tensor* 
           for (int64_t h = 0; h < ih; ++h) {
             double dot = 0;
             for (int64_t i = 0; i < hd; ++i) dot += double(qrow[size_t(h * hd + i)]) * krow[size_t(i)];
-            s += std::max(0.0f, float(dot));
+            s += std::max(0.0f, float(dot)) * w;
           }
           score[size_t(b)] = s;
         }
