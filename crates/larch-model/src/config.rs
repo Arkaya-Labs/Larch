@@ -79,6 +79,9 @@ pub struct ModelConfig {
     pub qkv_bias: bool,
     pub qk_norm: bool,
     pub tie_embeddings: bool,
+    /// The residual's streams: Qwen 4's hyper-connections, 1 on every other arch. A drafter's
+    /// hidden state is `hc * d_model` wide.
+    pub hc: u32,
 }
 
 impl ModelConfig {
@@ -186,6 +189,14 @@ impl ModelConfig {
             ),
             tie_embeddings: g.tensor("output.weight").is_none(),
             rope,
+            // transformers, vLLM and SGLang refuse a count of 1: there is nothing to mix.
+            hc: match arch {
+                Arch::Qwen4 => need("hyper_connection.count")
+                    .ok()
+                    .filter(|h| (2..=64).contains(h))
+                    .ok_or(bad)?,
+                _ => 1,
+            },
         };
         let r = &cfg.rope;
         // The product bounds every width the loader and the engine derive (n_kv_heads <= n_heads).

@@ -147,7 +147,10 @@ pub fn split(file: &[u8], parts: usize) -> Vec<Vec<u8>> {
             };
             kv.push(("split.no".into(), Value::U16(i as u16)));
             kv.push(("split.count".into(), Value::U16(parts as u16)));
-            kv.push(("split.tensors.count".into(), Value::I32(g.tensors.len() as i32)));
+            kv.push((
+                "split.tensors.count".into(),
+                Value::I32(g.tensors.len() as i32),
+            ));
             let tensors: Vec<_> = (g.tensors.iter().skip(i * per).take(per))
                 .map(|t| {
                     let at = (g.data_offset + t.offset) as usize;
@@ -166,6 +169,14 @@ pub fn split(file: &[u8], parts: usize) -> Vec<Vec<u8>> {
 /// alpha, bf16 indexer and head mix, no layer or output norm); `top_k` the attention's budget in
 /// positions, a multiple of [`IDX_BLOCK`].
 pub fn qwen4(seed: u64, top_k: u32) -> Vec<u8> {
+    qwen4_with(seed, top_k, false)
+}
+
+/// [`qwen4`], with its MTP block after the trunk where `mtp` (`blk.{LAYERS}`,
+/// `nextn_predict_layers` 1): a gated attention layer with its indexer and qwen35moe's FFN (bf16
+/// routers) between its mixes, `nextn.eh_proj`, `enorm`, `hnorm` (`[hc, d]`) and its head mix
+/// (`hc_head_*`), after the n-gram table. The trunk's tensors are [`qwen4`]'s, byte for byte.
+pub fn qwen4_with(seed: u64, top_k: u32, mtp: bool) -> Vec<u8> {
     let name = "qwen4exp";
     let k = |key: &str| format!("{name}.{key}");
     let u = |v: u64| Value::U32(v as u32);
@@ -183,9 +194,18 @@ pub fn qwen4(seed: u64, top_k: u32) -> Vec<u8> {
         })
         .collect();
     let u64s = |v: &[u64]| Value::Arr(v.iter().map(|&x| Value::U64(x)).collect());
-    let kv = vec![
+    let ratios = (0..LAYERS + u32::from(mtp))
+        .map(|i| {
+            Value::U32(if i % 2 == 1 || i == LAYERS {
+                IDX_BLOCK
+            } else {
+                0
+            })
+        })
+        .collect();
+    let mut kv = vec![
         ("general.architecture".to_string(), Value::Str(name.into())),
-        (k("block_count"), Value::U32(LAYERS)),
+        (k("block_count"), Value::U32(LAYERS + u32::from(mtp))),
         (k("context_length"), Value::U32(CTX)),
         (k("embedding_length"), u(D)),
         (k("attention.head_count"), u(HEADS)),
@@ -214,10 +234,7 @@ pub fn qwen4(seed: u64, top_k: u32) -> Vec<u8> {
         (k("attention.indexer.head_count"), u(IDX_HEADS)),
         (k("attention.indexer.key_length"), u(IDX_DIM)),
         (k("attention.indexer.top_k"), Value::U32(top_k)),
-        (
-            k("attention.compress_ratios"),
-            Value::Arr(vec![Value::U32(0), Value::U32(IDX_BLOCK)]),
-        ),
+        (k("attention.compress_ratios"), Value::Arr(ratios)),
         (k("ple.layers"), Value::Arr(vec![Value::U32(0)])),
         (k("ple.ngram_size"), u(PLE_NGRAM)),
         (k("ple.heads_per_ngram"), u(PLE_PER_GRAM)),
@@ -233,6 +250,9 @@ pub fn qwen4(seed: u64, top_k: u32) -> Vec<u8> {
         (k("ple.head_vocab_sizes"), u64s(&PLE_ROWS)),
     ];
     assert_eq!(heads as usize, PLE_ROWS.len());
+    if mtp {
+        kv.push((k("nextn_predict_layers"), Value::U32(1)));
+    }
     let mut b = Builder {
         rng: Rng(seed),
         ty: 0,
@@ -293,6 +313,37 @@ pub fn qwen4(seed: u64, top_k: u32) -> Vec<u8> {
         ty,
         data,
     ));
+    if mtp {
+        let n = |s: &str| format!("blk.{LAYERS}.{s}");
+        for m in ["attn", "ffn"] {
+            b.vector(n(&format!("hc_{m}_norm.weight")), wide, 1.0);
+            b.matrix(n(&format!("hc_{m}_down_inject.weight")), HC_RANK + HC, wide);
+            b.matrix(n(&format!("hc_{m}_up.weight")), wide, HC_RANK);
+        }
+        b.matrix(n("attn_q.weight"), 2 * qd, D);
+        b.matrix(n("attn_k.weight"), kvd, D);
+        b.matrix(n("attn_v.weight"), kvd, D);
+        b.vector(n("attn_q_norm.weight"), HEAD_DIM, 1.0);
+        b.vector(n("attn_k_norm.weight"), HEAD_DIM, 1.0);
+        b.matrix(n("attn_output.weight"), D, qd);
+        b.f32_matrix(n("indexer.q_proj.weight"), IDX_HEADS * IDX_DIM, D);
+        b.bf16(&n("indexer.q_proj.weight"));
+        b.f32_matrix(n("indexer.k_proj.weight"), IDX_DIM, D);
+        b.bf16(&n("indexer.k_proj.weight"));
+        b.vector(n("indexer.q_norm.weight"), IDX_DIM, 1.0);
+        b.vector(n("indexer.k_norm.weight"), IDX_DIM, 1.0);
+        b.ffn(Arch::Qwen35Moe, LAYERS);
+        b.bf16(&n("ffn_gate_inp.weight"));
+        b.bf16(&n("ffn_gate_inp_shexp.weight"));
+        b.matrix(n("nextn.eh_proj.weight"), D, 2 * D);
+        b.vector(n("nextn.enorm.weight"), D, 1.0);
+        b.vector(n("nextn.hnorm.weight"), wide, 1.0);
+        b.vector(n("nextn.hc_head_norm.weight"), wide, 1.0);
+        b.f32_matrix(n("nextn.hc_head_down.weight"), HC_RANK, wide);
+        b.bf16(&n("nextn.hc_head_down.weight"));
+        b.f32_matrix(n("nextn.hc_head_up.weight"), wide, HC_RANK);
+        b.bf16(&n("nextn.hc_head_up.weight"));
+    }
     write(&kv, &b.tensors)
 }
 
@@ -301,8 +352,13 @@ pub fn qwen4(seed: u64, top_k: u32) -> Vec<u8> {
 /// arch's FFN (qwen35moe's router and shared-expert gate in bf16, as the hybrid MoE target's), `nextn.eh_proj`,
 /// `enorm`, `hnorm` and `shared_head_norm`. The trunk is [`gguf`]'s, byte for byte.
 pub fn gguf_mtp(arch: Arch, seed: u64) -> Vec<u8> {
-    assert!(arch.hybrid(), "only Qwen 3.5 has an MTP block");
-    build(arch, seed, true)
+    match arch {
+        Arch::Qwen4 => qwen4_with(seed, 1024, true),
+        _ => {
+            assert!(arch.hybrid(), "only Qwen 3.5 and Qwen 4 have an MTP block");
+            build(arch, seed, true)
+        }
+    }
 }
 
 fn build(arch: Arch, seed: u64, mtp: bool) -> Vec<u8> {

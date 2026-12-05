@@ -13844,12 +13844,13 @@ mod tests {
             assert!(stats.rounds > 0, "{stats:?}");
         }
 
-        /// The model's own MTP block as the drafter, on the dense and the MoE Qwen 3.5, at its
-        /// default chain and capped at 4 and 7 guesses, five chats at once, then with stop tokens:
-        /// the same output as the model without the block decodes without guesses.
+        /// The model's own MTP block as the drafter, on the dense and the MoE Qwen 3.5 and on
+        /// Qwen 4, at its default chain and capped at 4 and 7 guesses, five chats at once, then
+        /// with stop tokens: the same output as the model without the block decodes without
+        /// guesses.
         #[test]
         fn mtp_greedy_output_is_unchanged() {
-            for (arch, seed) in [(Arch::Qwen35, 0), (Arch::Qwen35Moe, 1)] {
+            for (arch, seed) in [(Arch::Qwen35, 0), (Arch::Qwen35Moe, 1), (Arch::Qwen4, 2)] {
                 let mut reqs = prompts(seed);
                 reqs.push(Request::new(prompts(seed + 7)[2].prompt.clone(), 200));
                 let (plain, _) = run(arch, false, 0, Box::new(PromptLookup), &reqs);

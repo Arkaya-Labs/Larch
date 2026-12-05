@@ -104,12 +104,12 @@ pub struct Taps<'a> {
     /// Layers (0-based) whose output residual stream is copied, in `out`'s block order.
     pub layers: &'a [u16],
     /// Also copy the final hidden state: the output norm's f16 result widened to f32 (f16-rounded,
-    /// as the head reads it).
+    /// as the head reads it); Qwen 4's streams before its head mix, `hc * d_model` wide.
     pub final_state: bool,
     /// `[n]` i32 batch rows to copy, such as each tapped sequence's last row. Each must be below the
     /// batch's rows: device values, which no GPU op checks (as `StepBatch::logits_rows`).
     pub rows: Tensor<'a>,
-    /// f32 `[blocks * n, d_model]`, blocks = `layers.len()` (+ 1 for the final state): block `k`
+    /// f32 `[blocks * n, hc * d_model]`, blocks = `layers.len()` (+ 1 for the final state): block `k`
     /// (rows `k * n .. (k + 1) * n`) holds `layers[k]` at `rows`, the final state the last block.
     pub out: Tensor<'a>,
 }
@@ -127,7 +127,7 @@ impl<'a> Taps<'a> {
         let fits = self.layers.iter().all(|&l| u32::from(l) < c.n_layers)
             && blocks > 0
             && self.out.dtype() == DType::F32
-            && shape.is_some_and(|r| self.out.shape() == [r, i64::from(c.d_model)]);
+            && shape.is_some_and(|r| self.out.shape() == [r, i64::from(c.hc * c.d_model)]);
         if !fits {
             return Err(KError::InvalidArg);
         }

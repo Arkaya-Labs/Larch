@@ -15,8 +15,8 @@ use larch_kernels::{
 };
 use larch_model::gguf::{Gguf, Value, write};
 use larch_model::{
-    Arch, ExpertPlan, Model, ModelConfig, MoeCfg, Placement, StateBatch, StepBatch, Taps,
-    Transformer, context_rows, tiny,
+    Arch, ExpertPlan, Model, ModelConfig, MoeCfg, MtpDrafter, Placement, StateBatch, StepBatch,
+    Taps, Transformer, context_rows, tiny,
 };
 use larch_records::LoadError;
 
@@ -438,7 +438,10 @@ fn a_split_model_runs_as_the_whole_one() {
         let whole = model_file(arch, &format!("whole-{layers}"));
         let dir = std::env::temp_dir().join(format!("larch-parts-{layers}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        for (i, b) in tiny::split(&std::fs::read(&whole).unwrap(), 3).iter().enumerate() {
+        for (i, b) in tiny::split(&std::fs::read(&whole).unwrap(), 3)
+            .iter()
+            .enumerate()
+        {
             std::fs::write(dir.join(format!("m-{:05}-of-00003.gguf", i + 1)), b).unwrap();
         }
         let place = Placement {
@@ -452,9 +455,93 @@ fn a_split_model_runs_as_the_whole_one() {
             got
         };
         let what = format!("{arch:?} {layers} host layers");
-        same(&run(&dir.join("m-00001-of-00003.gguf")), &run(&whole), &what);
+        same(
+            &run(&dir.join("m-00001-of-00003.gguf")),
+            &run(&whole),
+            &what,
+        );
         std::fs::remove_dir_all(&dir).unwrap();
         std::fs::remove_file(&whole).unwrap();
+    }
+}
+
+/// Qwen 4's MTP drafter against llama.cpp's on the same file: a prompt observed (position 0 with a
+/// zero hidden state, each next one with the trunk's streams before it), then the anchor's guess and
+/// one chained guess, whose logits match llama.cpp's within the f16 activations' rounding; dense,
+/// and sparse (a budget of 2 blocks, so the block's own index picks). The references are the
+/// generated MTP models ([`write_tiny_ggufs`]' `tiny-qwen4exp-mtp.gguf` and
+/// `tiny-qwen4exp-mtp-sparse.gguf`) run through llama.cpp b13004's MTP context
+/// (`LLAMA_CONTEXT_TYPE_MTP`, the same pairs, one batch) by `tools/llama-logits`' `llama-mtp`, as
+/// JSON in `qwen4exp-mtp.json` and `qwen4exp-mtp-sparse.json`: `anchor`, `guess`, `tokens` and both
+/// steps' logits (`step1`, `step2`). Tokens `(37 i + 16) % 256` for i < 24, anchor 23:
+///   llama-mtp tiny-qwen4exp-mtp.gguf 23 16 53 90 ... > <dir>/qwen4exp-mtp.json
+///   LARCH_QWEN4_MTP_REF=<dir> cargo test -p larch-model --test qwen35 -- --ignored qwen4_mtp
+#[test]
+#[ignore = "needs llama.cpp's MTP logits of the generated models: LARCH_QWEN4_MTP_REF"]
+fn qwen4_mtp_matches_llama_cpp() {
+    let dir = PathBuf::from(std::env::var("LARCH_QWEN4_MTP_REF").unwrap());
+    for (top_k, name) in [(1024, "qwen4exp-mtp"), (8, "qwen4exp-mtp-sparse")] {
+        mtp_matches(&dir.join(format!("{name}.json")), top_k);
+    }
+}
+
+fn mtp_matches(reference: &Path, top_k: u32) {
+    let text = std::fs::read_to_string(reference).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let ints = |k: &str| -> Vec<u32> {
+        (json[k].as_array().unwrap().iter())
+            .map(|v| v.as_u64().unwrap() as u32)
+            .collect()
+    };
+    let floats = |k: &str| -> Vec<f32> {
+        (json[k].as_array().unwrap().iter())
+            .map(|v| v.as_f64().unwrap() as f32)
+            .collect()
+    };
+    let (toks, anchor) = (ints("tokens"), json["anchor"].as_u64().unwrap() as u32);
+    let path =
+        std::env::temp_dir().join(format!("larch-q4-mtp-{top_k}-{}.gguf", std::process::id()));
+    std::fs::write(&path, tiny::qwen4_with(7, top_k, true)).unwrap();
+    let dev = Device::open(CPU).unwrap();
+    let s = Stream::new(&dev).unwrap();
+    let model = Transformer::load_mtp(&path, &dev, &s, ROWS, Placement::default()).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let mut run = Run::on(s, model, &dev, 1);
+    let dr = MtpDrafter::new(&run.model, &run.s, ROWS as usize, CTX as u32)
+        .unwrap()
+        .unwrap();
+    let n = toks.len();
+    let ids: Vec<i32> = toks.iter().map(|&t| t as i32).collect();
+    let taps = dr.taps(n).unwrap();
+    run.step_by(&[Part::prefill(0, 0, &ids)], |m, s, b, st, kv, l| {
+        m.forward_state(s, b, st, kv, l, Some(&taps))
+    })
+    .unwrap();
+    let mut c = dr.cache(&run.model, &run.s).unwrap();
+    dr.observe(&run.model, &run.s, &mut c, n, 0..n as u32, &toks)
+        .unwrap();
+    let one = dr.propose(&run.model, &run.s, &c, anchor, 1).unwrap();
+    let step1 = dr.last_logits(&run.s).unwrap();
+    let two = dr.propose(&run.model, &run.s, &c, anchor, 2).unwrap();
+    let step2 = dr.last_logits(&run.s).unwrap();
+    assert_eq!(
+        one[0],
+        json["guess"].as_u64().unwrap() as u32,
+        "the first guess"
+    );
+    assert_eq!(two[0], one[0]);
+    for (name, got) in [("step1", step1), ("step2", step2)] {
+        let want = floats(name);
+        let scale = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let err = (got.iter().zip(&want)).fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+        let what = format!("{}: {name}", reference.display());
+        println!("{what}: max error {err} against logits up to {scale}");
+        assert!(
+            err <= 0.02 * scale,
+            "{what}: max error {err} against {scale}"
+        );
+        let argmax = |v: &[f32]| (0..v.len()).max_by(|&i, &j| v[i].total_cmp(&v[j]));
+        assert_eq!(argmax(&got), argmax(&want), "{what}");
     }
 }
 
@@ -1180,8 +1267,11 @@ fn a_tapped_step_replays_as_eager() {
     let layers: Vec<u16> = (0..c.n_layers as u16)
         .step_by(c.n_layers.div_ceil(3) as usize)
         .collect();
-    for (layers, final_state) in [(layers, false), (Vec::new(), true)] {
-        let tap = Tap::new(&dev, &run.s, layers, final_state, c.d_model);
+    // Qwen 4 taps only its final streams.
+    let layers = (c.hc == 1).then_some(layers);
+    let shapes = (layers.map(|l| (l, false)).into_iter()).chain([(Vec::new(), true)]);
+    for (layers, final_state) in shapes {
+        let tap = Tap::new(&dev, &run.s, layers, final_state, c.hc * c.d_model);
         for (live, pad) in [(2, false), (3, true)] {
             let (eager, bytes) = replay_phase(&mut run, None, live, pad, Some(&tap), &[]);
             let (replayed, replayed_bytes) =
@@ -1870,7 +1960,11 @@ fn write_tiny_ggufs() {
     let files = (archs
         .iter()
         .map(|&(arch, name)| (tiny::gguf(arch, 7), name)))
-    .chain([(tiny::qwen4(7, 8), "qwen4exp-sparse")]);
+    .chain([
+        (tiny::qwen4(7, 8), "qwen4exp-sparse"),
+        (tiny::gguf_mtp(Arch::Qwen4, 7), "qwen4exp-mtp"),
+        (tiny::qwen4_with(7, 8, true), "qwen4exp-mtp-sparse"),
+    ]);
     for (bytes, name) in files {
         let g = Gguf::parse(&bytes).unwrap();
         let mut kv: Vec<(String, Value)> = g.kv.clone().into_iter().collect();

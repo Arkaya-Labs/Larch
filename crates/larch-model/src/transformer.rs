@@ -1704,11 +1704,9 @@ impl Transformer {
         let (qd, kvd) = (cfg.n_heads as i64 * hd, cfg.n_kv_heads as i64 * hd);
         let moe = MoeCfg::from_gguf(&g, cfg.arch)?;
         let n = cfg.n_layers;
-        // ponytail: Qwen 4's MTP block mixes hyper-connection streams; it loads with its drafter lane.
         let q4 = cfg.arch == Arch::Qwen4;
         let nextn = mtp
             && cfg.arch.hybrid()
-            && !q4
             && g.tensor(&format!("blk.{n}.nextn.eh_proj.weight")).is_some();
         // Whole host layers or split ones, never both: they share the host experts' buffer.
         let host_layers = match plan {
@@ -2211,14 +2209,16 @@ impl Transformer {
                 Some(qwen35_mtp::Nextn {
                     eh_proj: need(&t("eh_proj"), &[d, 2 * d])?,
                     enorm: need(&t("enorm"), &[d])?,
-                    hnorm: need(&t("hnorm"), &[d])?,
+                    // Qwen 4's: one norm a stream, `[hc, d]`.
+                    hnorm: need(&t("hnorm"), &[i64::from(cfg.hc) * d])?,
                     // ponytail: llama.cpp also prefers nextn.embed_tokens and nextn.shared_head_head
                     // when present; absent from the hybrid MoE target's header, so refuse or load them when a
                     // GGUF carries either.
-                    // llama.cpp: without its own head norm, the block takes the trunk's.
+                    // llama.cpp: without its own head norm, the block takes the trunk's; Qwen 4's
+                    // block ends in its own head mix ([`qwen4::Qwen4::mtp_head`]).
                     head_norm: match find(&t("shared_head_norm"), &[d])? {
                         Some(w) => w,
-                        None => need("output_norm.weight", &[d])?,
+                        None => norm_of("output_norm.weight")?,
                     },
                     layer: l,
                 })
@@ -2251,6 +2251,7 @@ impl Transformer {
                 &g,
                 &cfg,
                 f.get_ref(),
+                nextn,
                 h,
                 qwen4::Finds {
                     need: &need,
@@ -4853,8 +4854,9 @@ impl Transformer {
             return Err(KError::InvalidArg);
         }
         // The taps' layers, dtypes and shapes are checked before the first op; row values are not.
-        // ponytail: Qwen 4's residual is several streams, which no drafter reads yet.
-        if taps.is_some() && self.q4.is_some() {
+        // ponytail: Qwen 4 taps only its final streams, the MTP block's input; tap its layers' streams
+        // when a drafter reads them.
+        if taps.is_some_and(|t| !t.layers.is_empty()) && self.q4.is_some() {
             return Err(KError::Unsupported);
         }
         let taps = taps.map(|t| t.blocks(c).map(|out| (t, out))).transpose()?;
@@ -4929,11 +4931,20 @@ impl Transformer {
             }
         }
         if let Some((tp, out)) = taps.as_ref().filter(|t| t.0.final_state) {
-            // Every row's norm, then the tapped rows: per row the same norm the logits rows get.
-            // ponytail: norms all rows to need no identity-ids buffer; gather first when a prefill
-            // profile shows this norm.
-            ops::rmsnorm(s, &x, &w(self.out_norm)?, eps, &h)?;
-            ops::embed(s, &h, &tp.rows, &out[tp.layers.len()])?;
+            match &self.q4 {
+                // Qwen 4's streams before the head mix, as its MTP block reads them.
+                Some(q) => {
+                    let xw = Tensor::new(&q.xw, 0, DType::F32, &[rows, q.hc * d])?;
+                    ops::embed(s, &xw, &tp.rows, &out[0])?;
+                }
+                // Every row's norm, then the tapped rows: per row the same norm the logits rows get.
+                // ponytail: norms all rows to need no identity-ids buffer; gather first when a
+                // prefill profile shows this norm.
+                None => {
+                    ops::rmsnorm(s, &x, &w(self.out_norm)?, eps, &h)?;
+                    ops::embed(s, &h, &tp.rows, &out[tp.layers.len()])?;
+                }
+            }
         }
 
         // Gather the logits rows (embed is a row gather), norm them, project.

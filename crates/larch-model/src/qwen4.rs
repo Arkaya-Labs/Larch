@@ -90,6 +90,12 @@ pub(super) struct Qsa {
 /// The sparse attention's settings and scratch: per attention layer (by its KV layer) its indexer.
 pub(super) struct Sparse {
     pub layers: Vec<Option<Qsa>>,
+    /// The MTP block's indexer: head 0 of layer 1 of its pool ([`crate::MtpCache`]), whose layer 0
+    /// holds its K and V.
+    pub mtp: Option<Qsa>,
+    /// While the MTP block runs: [`Sparse::mtp`] attends, its rows' pooled positions from this byte
+    /// of `pos`.
+    pub draft: Cell<Option<u64>>,
     /// Positions a pooled block; the blocks a row keeps once it has more.
     pub block: u32,
     pub top: u32,
@@ -101,17 +107,20 @@ pub(super) struct Sparse {
     iq: Buffer,
     /// f16 `[rows, idim]`: the raw key, then the pooled one.
     key: Buffer,
-    /// i32 `[rows, 4]`: each row's pooled key's rope positions ([`crate::HostRows::pooled`]).
-    pos: Buffer,
+    /// i32 `[rows, 4]`: each row's pooled key's rope positions ([`crate::HostRows::pooled`]); with
+    /// the MTP block, [`crate::MTP_GUESSES`] rows at least.
+    pub(super) pos: Buffer,
 }
 
 /// Qwen 4's weights beyond Qwen 3.5's, and their scratch.
 pub(super) struct Qwen4 {
     pub hc: i64,
     pub rank: i64,
-    /// Per trunk layer, the mixer's and the feed-forward block's mix.
+    /// Per trunk layer, then the MTP block where it loaded, the mixer's and the feed-forward block's mix.
     pub mixes: Vec<[Mix; 2]>,
     pub head: Mix,
+    /// The MTP block's own head mix, where it loaded.
+    pub mtp_head: Option<Mix>,
     pub ple: Option<Ple>,
     pub qsa: Option<Sparse>,
     /// The rows [`Model::host_rows`] staged for the next pass.
@@ -119,7 +128,7 @@ pub(super) struct Qwen4 {
     /// The f32 norms and conv kernel.
     pub(super) buf: Buffer,
     /// f32 `[rows, hc d]`: the streams.
-    xw: Buffer,
+    pub(super) xw: Buffer,
     /// f16 `[rows, hc d]` (sized f32: the head's gathered rows pass through it): the normed streams.
     pub(super) xn: Buffer,
     /// f16 `[rows, hc d]`: the gates.
@@ -182,6 +191,7 @@ impl Qwen4 {
         g: &Gguf,
         c: &ModelConfig,
         file: &gguf::ModelFile,
+        nextn: bool,
         h: &qwen35::Hybrid,
         f: Finds,
         rows: i64,
@@ -191,15 +201,10 @@ impl Qwen4 {
         if c.arch != Arch::Qwen4 {
             return Ok(None);
         }
-        let bad = LoadError::BadGguf(code::KEY, 0);
         let (hc, rank) = (
-            i64::from(need_u32(g, "hyper_connection.count")?),
+            i64::from(c.hc),
             i64::from(need_u32(g, "hyper_connection.low_rank")?),
         );
-        // transformers, vLLM and SGLang refuse a count of 1: there is nothing to mix.
-        if !(2..=64).contains(&hc) {
-            return Err(bad);
-        }
         let d = i64::from(c.d_model);
         let wide = hc * d;
         let alloc =
@@ -216,8 +221,9 @@ impl Qwen4 {
             );
             Ok(at)
         };
-        let mut mixes = Vec::with_capacity(c.n_layers as usize);
-        for i in 0..c.n_layers {
+        let n = c.n_layers;
+        let mut mixes = Vec::with_capacity(n as usize + 1);
+        for i in 0..n + u32::from(nextn) {
             let n = |s: &str| format!("blk.{i}.hc_{s}");
             let mut mix = |m: &str| -> Result<Mix, LoadError> {
                 Ok(Mix {
@@ -237,8 +243,18 @@ impl Qwen4 {
             up: side_or_need(&f, "output_hc_up.weight", &[wide, rank])?,
             inject: false,
         };
+        let t = |s: &str| format!("blk.{n}.nextn.hc_head_{s}.weight");
+        let mtp_head = match nextn {
+            true => Some(Mix {
+                norm: norm(&t("norm"))?,
+                down: side_or_need(&f, &t("down"), &[rank, wide])?,
+                up: side_or_need(&f, &t("up"), &[wide, rank])?,
+                inject: false,
+            }),
+            false => None,
+        };
         let ple = Ple::load(g, c, file, h, &f, &mut host, rows, dev)?;
-        let qsa = Sparse::load(g, c, h, &f, rows, dev)?;
+        let qsa = Sparse::load(g, c, h, &f, rows, nextn, dev)?;
         let buf = alloc(DType::F32.bytes(host.len() as u64))?;
         s.upload(&buf, 0, &host).map_err(backend)?;
         let f16 = |cols: i64| alloc(DType::F16.bytes((rows * cols) as u64));
@@ -250,6 +266,7 @@ impl Qwen4 {
             rank,
             mixes,
             head,
+            mtp_head,
             ple,
             qsa,
             primed: Cell::new(None),
@@ -270,7 +287,9 @@ impl Qwen4 {
 
     /// The quantized matrices `linear` runs beside the layers' ([`Layer::linears`]).
     pub fn linears(&self) -> Vec<W> {
-        let mixes = self.mixes.iter().flatten().chain([&self.head]);
+        let mixes = (self.mixes.iter().flatten())
+            .chain([&self.head])
+            .chain(&self.mtp_head);
         let mut w: Vec<W> = mixes.flat_map(|m| [m.down, m.up]).collect();
         w.extend(self.ple.iter().flat_map(|p| [p.key, p.value]));
         w
@@ -421,6 +440,7 @@ impl Sparse {
         h: &qwen35::Hybrid,
         f: &Finds,
         rows: i64,
+        nextn: bool,
         dev: &Device,
     ) -> Result<Option<Sparse>, LoadError> {
         let Some(Shape {
@@ -444,6 +464,17 @@ impl Sparse {
                 .and_then(Value::as_u64)
                 .unwrap_or(0)
         };
+        let qsa = |i: usize, layer: u32, head: u32| -> Result<Qsa, LoadError> {
+            let t = |s: &str| format!("blk.{i}.indexer.{s}.weight");
+            Ok(Qsa {
+                wq: side_or_need(f, &t("q_proj"), &[heads * idim, d])?,
+                wk: side_or_need(f, &t("k_proj"), &[idim, d])?,
+                q_norm: (f.need)(&t("q_norm"), &[idim])?,
+                k_norm: (f.need)(&t("k_norm"), &[idim])?,
+                layer,
+                head,
+            })
+        };
         let mut layers = Vec::new();
         let mut rank = 0u32;
         for i in attn {
@@ -451,21 +482,24 @@ impl Sparse {
                 layers.push(None);
                 continue;
             }
-            let t = |s: &str| format!("blk.{i}.indexer.{s}.weight");
-            layers.push(Some(Qsa {
-                wq: side_or_need(f, &t("q_proj"), &[heads * idim, d])?,
-                wk: side_or_need(f, &t("k_proj"), &[idim, d])?,
-                q_norm: (f.need)(&t("q_norm"), &[idim])?,
-                k_norm: (f.need)(&t("k_norm"), &[idim])?,
-                layer: attn_layers + rank / per_row,
-                head: rank % per_row,
-            }));
+            layers.push(Some(qsa(i, attn_layers + rank / per_row, rank % per_row)?));
             rank += 1;
         }
         debug_assert_eq!(rank, n);
+        // llama.cpp's MTP block is sparse where its ratio is, with its own index cache.
+        let mtp_layer = c.n_layers as usize;
+        let mtp = (nextn && ratio(mtp_layer) > 0)
+            .then(|| qsa(mtp_layer, 1, 0))
+            .transpose()?;
+        let pos_rows = match nextn {
+            true => rows.max(i64::from(crate::MTP_GUESSES)),
+            false => rows,
+        };
         let alloc = |b: u64| Buffer::alloc(dev, b.max(1)).map_err(|e| fit_err(dev, b, e));
         Ok(Some(Sparse {
             layers,
+            mtp,
+            draft: Cell::new(None),
             block,
             top,
             heads,
@@ -473,7 +507,7 @@ impl Sparse {
             per_row,
             iq: alloc(DType::F16.bytes((rows * heads * idim) as u64))?,
             key: alloc(DType::F16.bytes((rows * idim) as u64))?,
-            pos: alloc(DType::I32.bytes(4 * rows as u64))?,
+            pos: alloc(DType::I32.bytes(4 * pos_rows as u64))?,
         }))
     }
 }
@@ -751,7 +785,11 @@ impl Transformer {
         let Some(sp) = self.q4.as_ref().and_then(|q| q.qsa.as_ref()) else {
             return Ok(false);
         };
-        let Some(Some(qa)) = sp.layers.get(layer as usize) else {
+        let qa = match sp.draft.get() {
+            Some(_) => sp.mtp.as_ref(),
+            None => sp.layers.get(layer as usize).and_then(Option::as_ref),
+        };
+        let Some(qa) = qa else {
             return Ok(false);
         };
         let (rows, eps) = (q.shape()[0], self.cfg.rms_eps);
@@ -775,7 +813,7 @@ impl Transformer {
             eps,
             &key,
         )?;
-        let pos = Tensor::new(&sp.pos, 0, DType::I32, &[rows, 4])?;
+        let pos = Tensor::new(&sp.pos, sp.draft.get().unwrap_or(0), DType::I32, &[rows, 4])?;
         let sections = self.cfg.rope.sections.ok_or(KError::InvalidArg)?;
         ops::rope_multi(s, &key, &pos, rope, sections, ops::RopeMode::Imrope)?;
         ops::qsa_write(s, &index, il, head, block, None, Some(&key), &b.slot_ids)?;
@@ -947,6 +985,18 @@ impl Transformer {
         ids: &Tensor,
         out: &Tensor,
     ) -> Result<(), KError> {
+        self.hc_head_by(s, &self.q4()?.head, rows, ids, out)
+    }
+
+    /// [`Transformer::hc_head`] through the head mix `head` (the trunk's or the MTP block's).
+    pub(super) fn hc_head_by(
+        &self,
+        s: &Stream,
+        head: &Mix,
+        rows: i64,
+        ids: &Tensor,
+        out: &Tensor,
+    ) -> Result<(), KError> {
         let q = self.q4()?;
         let n = ids.shape()[0];
         let wide = q.hc * i64::from(self.cfg.d_model);
@@ -955,7 +1005,7 @@ impl Transformer {
         ops::embed(s, &xw, ids, &xs)?;
         let xn = Tensor::new(&q.gate, 0, DType::F16, &[n, wide])?;
         let gate = Tensor::new(&q.xn, 0, DType::F16, &[n, wide])?;
-        self.hc_mix(s, &q.head, &xs, &xn, &gate, out)?;
+        self.hc_mix(s, head, &xs, &xn, &gate, out)?;
         Ok(())
     }
 

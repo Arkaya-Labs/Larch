@@ -105,7 +105,10 @@ fn a_split_file_reads_as_the_whole() {
         assert_eq!(f.file().is_some(), n == 1, "{n} parts");
         assert_eq!(g.tensors.len(), w.tensors.len());
         for (a, b) in g.tensors.iter().zip(&w.tensors) {
-            assert_eq!((&a.name, &a.dims, a.ggml_type), (&b.name, &b.dims, b.ggml_type));
+            assert_eq!(
+                (&a.name, &a.dims, a.ggml_type),
+                (&b.name, &b.dims, b.ggml_type)
+            );
             let want = &whole[(w.data_offset + b.offset) as usize..][..b.bytes as usize];
             let at = g.data_offset + a.offset;
             let mut got = vec![0u8; a.bytes as usize];
@@ -134,7 +137,10 @@ fn a_split_file_reads_as_the_whole() {
             std::fs::write(&second, wrong).unwrap();
             assert_eq!(gguf::ModelFile::open(&first).map(|_| ()), bad);
             std::fs::remove_file(&second).unwrap();
-            assert_eq!(gguf::ModelFile::open(&first).map(|_| ()), Err(LoadError::Io));
+            assert_eq!(
+                gguf::ModelFile::open(&first).map(|_| ()),
+                Err(LoadError::Io)
+            );
         }
         std::fs::remove_dir_all(first.parent().unwrap()).unwrap();
     }
