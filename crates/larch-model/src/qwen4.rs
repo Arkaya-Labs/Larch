@@ -18,7 +18,9 @@
 //!   position) in one head of an extra layer of the KV pool ([`Qsa`]), so the engine's moves, saves
 //!   and shares of KV carry it; `larch_qsa_attn` attends to the top blocks by indexer score and the
 //!   tail, every position while there are no more blocks than the top.
-//! - The fused entries are off: each adds into a residual of one stream.
+//! - Of the fused entries, the MoE block's run, in their hyper-connected forms (`fused_moe_in`
+//!   without its norm, `fused_moe_down` written for the post); the others add into a residual of
+//!   one stream or norm it, so they are off.
 
 use super::*;
 use crate::gguf::Value;
@@ -919,7 +921,7 @@ impl Transformer {
         let (sc, rows) = (&self.sc, io.q.shape()[0]);
         let d = i64::from(self.cfg.d_model);
         // The one-stream residual the blocks' fused adds and adapters would take: never written here
-        // (`fusing` is off and adapters are refused), but the host-expert path checks it.
+        // (no fused entry adds to it and adapters are refused), but the host-expert path checks it.
         let x = Tensor::new(&sc.x, 0, DType::F32, &[rows, d])?;
         let h = Tensor::new(&sc.h, 0, DType::F16, &[rows, d])?;
         let t = Tensor::new(&sc.t, 0, DType::F16, &[rows, d])?;
@@ -953,26 +955,82 @@ impl Transformer {
             Ffn::Dense { gate, up, down } => {
                 self.dense_ffn(s, gate, up, down, h, &t, None)?;
             }
-            Ffn::Moe {
-                router,
-                gate,
-                up,
-                down,
-                host,
-                shared,
-                cold,
-                ..
-            } => {
-                // llama.cpp adds the shared and routed outputs before the post; the post is linear in
-                // them, so each takes its own.
-                if let Some(sh) = shared {
-                    self.shared_ffn(s, &sh, h, &t)?;
-                    ops::hc_post(s, &xw, &t, &inject)?;
-                }
-                self.moe_ffn(s, i, router, [gate, up, down], cold, host, h, &t, &x, None)?;
-            }
+            Ffn::Moe { .. } => self.hc_moe(s, i, l.ffn, h, &t, &x, [&xw, &inject])?,
         }
         ops::hc_post(s, &xw, &t, &inject)
+    }
+
+    /// Layer `i`'s MoE block `ffn` of `h`: the shared expert's output posted to the streams by `post`
+    /// = (streams, inject) on its own, then the routed experts' output left in `t` for the caller's
+    /// post. llama.cpp adds the two before the post; the post is linear in them, so each takes its
+    /// own. Where they run, the fused entries: `fused_moe_in` without its norm (the mix made `h`),
+    /// then `fused_moe_gate_up` and `fused_moe_down` written into `t`. Each gives its ops' bytes, so
+    /// a check, which runs the ops, still matches decode.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_moe(
+        &self,
+        s: &Stream,
+        i: usize,
+        ffn: Ffn,
+        h: &Tensor,
+        t: &Tensor,
+        x: &Tensor,
+        [xw, inject]: [&Tensor; 2],
+    ) -> Result<(), KError> {
+        let Ffn::Moe {
+            router,
+            gate,
+            up,
+            down,
+            host,
+            shared,
+            cold,
+            ..
+        } = ffn
+        else {
+            return Err(KError::InvalidArg);
+        };
+        let rows = h.shape()[0];
+        let made = match self.moe_in_fusable(i, shared.as_ref(), rows) {
+            true => Some(self.fused_moe_in(s, i, None, h, router, host, shared)?),
+            false => None,
+        };
+        let route = match made {
+            Some((ids, weights, sh)) => {
+                // The shared expert's down, as `shared_ffn` ends: through the scratch gate, since its
+                // activation waits in t.
+                if let Some((w, act, sg)) = &sh {
+                    let y = Tensor::new(&self.sc.gate, 0, DType::F16, &[rows, h.shape()[1]])?;
+                    self.linear(s, *w, None, act, &y)?;
+                    ops::sigmoid_mul(s, &y, sg, &y)?;
+                    ops::hc_post(s, xw, &y, inject)?;
+                }
+                Some((ids, weights))
+            }
+            None => {
+                if let Some(sh) = shared {
+                    self.shared_ffn(s, &sh, h, t)?;
+                    ops::hc_post(s, xw, t, inject)?;
+                }
+                None
+            }
+        };
+        if cold.is_some() || !self.moe_fusable(i, host, shared.as_ref(), rows) {
+            let experts = [gate, up, down];
+            return self.moe_ffn(s, i, router, experts, cold, host, h, t, x, route);
+        }
+        let (ids, weights) = match route {
+            Some(r) => r,
+            None => self.route(s, i, router, false, h)?,
+        };
+        let act = self.fused_act(s, [gate, up], h, &ids)?;
+        let down = self.t(down)?;
+        match self.fused_call(|| ops::fused_moe_down(s, &down, &act, &ids, &weights, None, t)) {
+            Err(KError::Unsupported) => {
+                mmvq_id(s, 0, &Experts::One(down), &act, &ids, Some(&weights), t)
+            }
+            r => r,
+        }
     }
 
     /// The head's mix of the logits rows `ids` (i32 `[n]`) of the step's `rows` streams into `out` (f16

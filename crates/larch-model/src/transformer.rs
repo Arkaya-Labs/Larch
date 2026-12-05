@@ -3323,16 +3323,15 @@ impl Transformer {
         Ok([logits, ids, weights])
     }
 
-    /// The MoE block's inputs through `fused_moe_in`: the norm of the residual `x` into `h`, the route, and the
-    /// shared expert's activation (in t) and gate ([`Transformer::shared_in`]) with its down weight; refused, the
-    /// same through their ops.
+    /// The MoE block's inputs through `fused_moe_in`: the norm of the residual `x` into `h` where `norm` = (x, its
+    /// weight), else `h` as it is (Qwen 4's mix made it), the route, and the shared expert's activation (in t) and
+    /// gate ([`Transformer::shared_in`]) with its down weight; refused, the same through their ops.
     #[allow(clippy::too_many_arguments)]
     fn fused_moe_in(
         &self,
         s: &Stream,
         layer: usize,
-        x: &Tensor,
-        norm: W,
+        norm: Option<(&Tensor, W)>,
         h: &Tensor,
         router: W,
         host: bool,
@@ -3340,7 +3339,11 @@ impl Transformer {
     ) -> Result<MoeIn<'_>, KError> {
         let rows = h.shape()[0];
         let [logits, ids, weights] = self.route_tensors(s, layer, host, rows)?;
-        let (norm, router_t) = (self.t(norm)?, self.t(router)?);
+        let norm = match norm {
+            Some((x, w)) => Some((x, self.t(w)?)),
+            None => None,
+        };
+        let router_t = self.t(router)?;
         let sh = shared
             .map(|sh| {
                 let (act, sg) = self.shared_outs(&sh, rows)?;
@@ -3353,9 +3356,12 @@ impl Transformer {
             .map(|(_, act, sg, [g, u, i])| [g, u, act, i, sg]);
         let out = [&logits, &ids, &weights];
         let eps = self.cfg.rms_eps;
-        match self.fused_call(|| ops::fused_moe_in(s, x, &norm, eps, h, &router_t, out, five)) {
+        let xn = norm.as_ref().map(|(x, w)| (*x, w));
+        match self.fused_call(|| ops::fused_moe_in(s, xn, eps, h, &router_t, out, five)) {
             Err(KError::Unsupported) => {
-                ops::rmsnorm(s, x, &norm, self.cfg.rms_eps, h)?;
+                if let Some((x, w)) = &norm {
+                    ops::rmsnorm(s, x, w, eps, h)?;
+                }
                 self.route(s, layer, router, host, h)?;
                 if let Some((sh, ..)) = &sh {
                     self.shared_in(s, sh, h)?;
@@ -3371,7 +3377,7 @@ impl Transformer {
     /// without router deltas, with the shared expert's gate and up on mmvq and its activation fitting t (and its down
     /// projection's output gate, where `fused_moe_down` does not run).
     fn moe_in_fusable(&self, layer: usize, shared: Option<&qwen35::Shared>, rows: i64) -> bool {
-        self.fusing(self.fused_on.moe_in)
+        self.fusing_moe(self.fused_on.moe_in)
             && !self.check.get()
             && self.router_deltas.get(layer).is_none_or(Option::is_none)
             && shared.is_none_or(|sh| self.shared_fits(sh, rows))
@@ -3399,9 +3405,15 @@ impl Transformer {
     /// Whether a fused entry runs: never under `LARCH_FUSED=0`, always under `1`, else `default`
     /// (each entry's default on this device, see [`fused_defaults`]).
     fn fusing(&self, default: bool) -> bool {
-        // ponytail: every fused entry adds onto a one-stream residual or norms it; Qwen 4 runs the ops
-        // until a profile picks the entries worth a hyper-connection form.
+        // ponytail: these entries add onto a one-stream residual or norm it; Qwen 4 runs their ops until a
+        // profile shows one worth a hyper-connected form, as the MoE block's got (`fusing_moe`).
         self.q4.is_none() && self.fused.unwrap_or(default)
+    }
+
+    /// [`Transformer::fusing`] for the MoE block's entries, which Qwen 4 also takes, in their hyper-connected
+    /// forms: `fused_moe_in` without its norm, `fused_moe_down` written instead of added.
+    fn fusing_moe(&self, default: bool) -> bool {
+        self.fused.unwrap_or(default)
     }
 
     /// `linear` of `w` at `rows` rows takes `ops::mmvq` without trying a direct route (`linear` asks this first), so
@@ -3430,9 +3442,7 @@ impl Transformer {
         x: &Tensor,
         made: Option<MoeIn>,
     ) -> Result<(), KError> {
-        let m = self.moe.ok_or(KError::InvalidArg)?;
         let (rows, d) = (h.shape()[0], h.shape()[1]);
-        let (k, ef) = (i64::from(m.used), i64::from(m.ffn));
         let (ids, weights, sh) = match made {
             Some(made) => made,
             None => {
@@ -3441,24 +3451,8 @@ impl Transformer {
                 (ids, weights, sh)
             }
         };
-        let [gate, up, down] = experts.map(|w| self.t(w));
-        let (gate, up, down) = (gate?, up?, down?);
-        let act = Tensor::new(&self.sc.act, 0, DType::F16, &[rows, k, ef])?;
-        match self.fused_call(|| ops::fused_moe_gate_up(s, &gate, &up, h, &ids, &act)) {
-            Err(KError::Unsupported) => {
-                let sc = [&self.sc.gate, &self.sc.up, &self.sc.act];
-                routed_act(
-                    s,
-                    0,
-                    [&Experts::One(gate), &Experts::One(up)],
-                    sc,
-                    m,
-                    h,
-                    &ids,
-                )?;
-            }
-            r => r?,
-        }
+        let act = self.fused_act(s, [experts[0], experts[1]], h, &ids)?;
+        let down = self.t(experts[2])?;
         let sd = sh.as_ref().map(|(w, a, g)| (self.t(*w), a, g));
         let sd = match sd {
             Some((w, a, g)) => Some((w?, a, g)),
@@ -3476,6 +3470,30 @@ impl Transformer {
             }
             r => r,
         }
+    }
+
+    /// The routed experts' activation of `h` (`[rows, used, expert ffn]`, in the scratch act) through
+    /// `fused_moe_gate_up`, or refused, through [`routed_act`].
+    fn fused_act(
+        &self,
+        s: &Stream,
+        [gate, up]: [W; 2],
+        h: &Tensor,
+        ids: &Tensor,
+    ) -> Result<Tensor<'_>, KError> {
+        let m = self.moe.ok_or(KError::InvalidArg)?;
+        let (rows, k, ef) = (h.shape()[0], i64::from(m.used), i64::from(m.ffn));
+        let (gate, up) = (self.t(gate)?, self.t(up)?);
+        let act = Tensor::new(&self.sc.act, 0, DType::F16, &[rows, k, ef])?;
+        match self.fused_call(|| ops::fused_moe_gate_up(s, &gate, &up, h, ids, &act)) {
+            Err(KError::Unsupported) => {
+                let sc = [&self.sc.gate, &self.sc.up, &self.sc.act];
+                let experts = [&Experts::One(gate), &Experts::One(up)];
+                routed_act(s, 0, experts, sc, m, h, ids)?;
+            }
+            r => r?,
+        }
+        Ok(act)
     }
 
     /// The shared expert's down projection of its activation (in t) through the scratch gate, times its gate, added
@@ -3504,7 +3522,7 @@ impl Transformer {
     ) -> bool {
         let shared_ok =
             shared.is_none_or(|sh| self.shared_fits(sh, rows) && self.takes_mmvq(sh.down, rows));
-        self.fusing(self.fused_on.moe)
+        self.fusing_moe(self.fused_on.moe)
             && !host
             && !self.check.get()
             && rows < FUSED_ID_ROWS
@@ -4426,7 +4444,7 @@ impl Transformer {
                 shared,
                 ..
             } if self.moe_in_fusable(i, shared.as_ref(), rows) => {
-                Some(self.fused_moe_in(s, i, &x, l.ffn_norm, h, router, host, shared)?)
+                Some(self.fused_moe_in(s, i, Some((&x, l.ffn_norm)), h, router, host, shared)?)
             }
             _ => {
                 ops::rmsnorm(s, &x, &w(l.ffn_norm)?, eps, h)?;

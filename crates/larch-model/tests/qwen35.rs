@@ -354,11 +354,13 @@ fn same(a: &[Vec<f32>], b: &[Vec<f32>], what: &str) {
 
 /// The fused layer entries (larch.h ABI 4) give the unfused ops' logits bit for bit on both CPU devices: every
 /// arch's generated model over a prefill, decode steps and a step of two decode rows, all fused against none, and
-/// the MoE models again with their first layer's experts in host memory. Every entry refused
+/// the MoE models again with their first layer's experts in host memory. Qwen 4 takes the MoE block's entries in
+/// their hyper-connected forms (ABI 6). Every entry refused
 /// ([`Transformer::refuse_fused`]) gives them too: the fallbacks a refusing backend (the CUDA H2 route) takes.
 #[test]
 fn fused_entries_give_the_unfused_logits() {
     let archs = [
+        Arch::Qwen4,
         Arch::Qwen35Moe,
         Arch::Qwen35,
         Arch::Qwen3Moe,
@@ -368,7 +370,7 @@ fn fused_entries_give_the_unfused_logits() {
     ];
     for arch in archs {
         let path = model_file(arch, &format!("fused-{arch:?}"));
-        let moe = matches!(arch, Arch::Qwen35Moe | Arch::Qwen3Moe);
+        let moe = matches!(arch, Arch::Qwen4 | Arch::Qwen35Moe | Arch::Qwen3Moe);
         let hosts: &[u32] = if moe { &[0, 1] } else { &[0] };
         let runs = [CPU, CPU_COMPUTE].map(|o| hosts.iter().map(move |&h| (o, h)));
         for (ordinal, host) in runs.into_iter().flatten() {
