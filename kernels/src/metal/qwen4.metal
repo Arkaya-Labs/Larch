@@ -27,10 +27,10 @@ static float tg_sum(float v, threadgroup float* part, uint tid, uint nt, uint sg
 /// hc_norm: threadgroup (row r, stream s): out = x / sqrt(mean(x^2) + eps) * w[s].
 kernel void vv_hc_norm(bytes_in x [[buffer(0)]], bytes_in w [[buffer(1)]], device uchar* out [[buffer(2)]],
                        constant hc_args& a [[buffer(3)]], uint2 g [[threadgroup_position_in_grid]],
-                       uint tid [[thread_index_in_threadgroup]], uint nt [[threads_per_threadgroup]],
+                       uint tid [[thread_index_in_threadgroup]], uint2 ntg [[threads_per_threadgroup]],
                        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
   threadgroup float part[32];
-  const uint r = g.x, s = g.y;
+  const uint r = g.x, s = g.y, nt = ntg.x;
   device const float* xs = (device const float*)(x + u64(r) * a.x_rs) + u64(s) * a.d;
   device const float* ws = (device const float*)(w + u64(s) * a.y_rs);
   device half* o = (device half*)(out + u64(r) * a.out_rs) + u64(s) * a.d;
@@ -73,10 +73,10 @@ kernel void vv_ple_gate(device uchar* x [[buffer(0)]], bytes_in key [[buffer(1)]
                         bytes_in wk [[buffer(3)]], bytes_in wq [[buffer(4)]], bytes_in wc [[buffer(5)]],
                         device uchar* out [[buffer(6)]], constant ple_args& a [[buffer(7)]],
                         uint2 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                        uint nt [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                        uint2 ntg [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
                         uint lane [[thread_index_in_simdgroup]]) {
   threadgroup float part[32];
-  const uint r = g.x, s = g.y, d = a.d;
+  const uint r = g.x, s = g.y, d = a.d, nt = ntg.x;
   device float* xs = (device float*)(x + u64(r) * a.x_rs) + u64(s) * d;
   device const half* ks = (device const half*)(key + u64(r) * a.key_rs) + u64(s) * d;
   device const half* val = (device const half*)(value + u64(r) * a.value_rs);
@@ -323,8 +323,8 @@ kernel void vv_qsa_attend(bytes_in q [[buffer(0)]], bytes_in kp [[buffer(1)]], b
 /// qsa_combine: threadgroup (row, head): the splits' partial softmaxes in split order.
 kernel void vv_qsa_combine(device const float* partial [[buffer(0)]], device uchar* out [[buffer(1)]],
                            constant qsa_args& a [[buffer(2)]], uint2 tg [[threadgroup_position_in_grid]],
-                           uint tid [[thread_index_in_threadgroup]], uint nt [[threads_per_threadgroup]]) {
-  const uint r = a.row0 + tg.x, h = tg.y;
+                           uint tid [[thread_index_in_threadgroup]], uint2 ntg [[threads_per_threadgroup]]) {
+  const uint r = a.row0 + tg.x, h = tg.y, nt = ntg.x;
   device const float* part = partial + (u64(tg.x) * a.heads + h) * a.splits * (a.hd + 2);
   float m = -INFINITY;
   for (uint s = 0; s < a.splits; ++s) m = max(m, part[s * (a.hd + 2)]);
