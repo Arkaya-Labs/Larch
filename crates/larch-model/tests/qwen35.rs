@@ -428,6 +428,36 @@ fn a_host_embedding_runs_the_hybrid_as_the_device_one() {
     std::fs::remove_file(&path).unwrap();
 }
 
+/// A split model (llama.cpp's gguf-split parts) runs as its whole file, bit for bit: the hybrid
+/// MoE with its first layer's experts on the host too, and Qwen 4, whose n-gram table is read from
+/// its own part's map.
+#[test]
+fn a_split_model_runs_as_the_whole_one() {
+    let dev = Device::open(CPU).unwrap();
+    for (arch, layers) in [(Arch::Qwen35Moe, 0), (Arch::Qwen35Moe, 1), (Arch::Qwen4, 0)] {
+        let whole = model_file(arch, &format!("whole-{layers}"));
+        let dir = std::env::temp_dir().join(format!("larch-parts-{layers}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (i, b) in tiny::split(&std::fs::read(&whole).unwrap(), 3).iter().enumerate() {
+            std::fs::write(dir.join(format!("m-{:05}-of-00003.gguf", i + 1)), b).unwrap();
+        }
+        let place = Placement {
+            cpu_expert_layers: layers,
+            ..Default::default()
+        };
+        let run = |path: &Path| {
+            let mut r = Run::placed(path, &dev, 2, place);
+            let mut got = r.sequence(0, &tokens(20, 1), 7);
+            got.extend(r.sequence(1, &tokens(4, 2), 0));
+            got
+        };
+        let what = format!("{arch:?} {layers} host layers");
+        same(&run(&dir.join("m-00001-of-00003.gguf")), &run(&whole), &what);
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_file(&whole).unwrap();
+    }
+}
+
 /// Every split of a sequence into steps gives the same logits, bit for bit: one prefill, chunks,
 /// decode steps, and prefill then decode, in either arch. A step over 16 rows multiplies by f16
 /// weights (dequant + gemm) and one of up to 16 rows by the quantized weights (mmvq), which round

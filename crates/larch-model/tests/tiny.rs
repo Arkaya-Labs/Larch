@@ -81,6 +81,65 @@ fn gguf_reader() {
     }
 }
 
+/// `parts` written as a split model's files into a new folder: the first part's path.
+fn write_split(parts: &[Vec<u8>], name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("larch-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let n = parts.len();
+    for (i, b) in parts.iter().enumerate() {
+        std::fs::write(dir.join(format!("m-{:05}-of-{n:05}.gguf", i + 1)), b).unwrap();
+    }
+    dir.join(format!("m-00001-of-{n:05}.gguf"))
+}
+
+/// A split model reads as the whole file: the same keys and tensors, each tensor's bytes where
+/// its offset says, by position and through `Read` and `Seek`, and in its own part's file. A
+/// later part, a missing one, or parts that disagree are refused.
+#[test]
+fn a_split_file_reads_as_the_whole() {
+    let whole = tiny::gguf(Arch::Qwen35Moe, 1);
+    let w = Gguf::parse(&whole).unwrap();
+    for n in [1, 2, 3] {
+        let first = write_split(&tiny::split(&whole, n), &format!("split{n}"));
+        let (mut f, g) = gguf::ModelFile::open(&first).unwrap();
+        assert_eq!(f.file().is_some(), n == 1, "{n} parts");
+        assert_eq!(g.tensors.len(), w.tensors.len());
+        for (a, b) in g.tensors.iter().zip(&w.tensors) {
+            assert_eq!((&a.name, &a.dims, a.ggml_type), (&b.name, &b.dims, b.ggml_type));
+            let want = &whole[(w.data_offset + b.offset) as usize..][..b.bytes as usize];
+            let at = g.data_offset + a.offset;
+            let mut got = vec![0u8; a.bytes as usize];
+            f.read_exact_at(at, &mut got).unwrap();
+            assert_eq!(got, want, "{} of {n} parts", a.name);
+            f.seek(SeekFrom::Start(at)).unwrap();
+            f.read_exact(&mut got).unwrap();
+            assert_eq!(got, want, "{} read of {n} parts", a.name);
+            let (mut part, off) = f.part(at).unwrap();
+            part.seek(SeekFrom::Start(off)).unwrap();
+            part.read_exact(&mut got).unwrap();
+            assert_eq!(got, want, "{} in its part of {n} parts", a.name);
+        }
+        assert_eq!(f.seek(SeekFrom::End(0)).unwrap(), f.len());
+        assert_eq!(f.read(&mut [0u8; 8]).unwrap(), 0);
+        if n == 3 {
+            let bad = Err(LoadError::BadGguf(code::SPLIT, 0));
+            let second = first.with_file_name("m-00002-of-00003.gguf");
+            assert_eq!(gguf::ModelFile::open(&second).map(|_| ()), bad);
+            let renamed = first.with_file_name("m.gguf");
+            std::fs::copy(&first, &renamed).unwrap();
+            assert_eq!(gguf::ModelFile::open(&renamed).map(|_| ()), bad);
+            // A part that names itself another, then a missing part.
+            let part = std::fs::read(&second).unwrap();
+            let wrong = edit_bytes(&part, |kv, _| set(kv, "split.no", Value::U16(2)));
+            std::fs::write(&second, wrong).unwrap();
+            assert_eq!(gguf::ModelFile::open(&first).map(|_| ()), bad);
+            std::fs::remove_file(&second).unwrap();
+            assert_eq!(gguf::ModelFile::open(&first).map(|_| ()), Err(LoadError::Io));
+        }
+        std::fs::remove_dir_all(first.parent().unwrap()).unwrap();
+    }
+}
+
 /// Loads `bytes` onto the CPU reference, with room beyond the largest mmvq crossover.
 fn load(bytes: &[u8], name: &str) -> Result<(Stream, Transformer), LoadError> {
     load_placed(bytes, name, Placement::default())

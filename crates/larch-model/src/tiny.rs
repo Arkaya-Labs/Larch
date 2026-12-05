@@ -133,6 +133,33 @@ pub fn gguf(arch: Arch, seed: u64) -> Vec<u8> {
     }
 }
 
+/// `file` as llama.cpp's gguf-split writes it in `parts` parts (`<stem>-0000i-of-0000n.gguf`), its
+/// tensors in order, as evenly as they divide: the first part with every key, each with the
+/// `split.*` keys.
+pub fn split(file: &[u8], parts: usize) -> Vec<Vec<u8>> {
+    let g = crate::gguf::Gguf::parse(file).expect("a GGUF");
+    let per = g.tensors.len().div_ceil(parts);
+    (0..parts)
+        .map(|i| {
+            let mut kv: Vec<(String, Value)> = match i {
+                0 => g.kv.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                _ => Vec::new(),
+            };
+            kv.push(("split.no".into(), Value::U16(i as u16)));
+            kv.push(("split.count".into(), Value::U16(parts as u16)));
+            kv.push(("split.tensors.count".into(), Value::I32(g.tensors.len() as i32)));
+            let tensors: Vec<_> = (g.tensors.iter().skip(i * per).take(per))
+                .map(|t| {
+                    let at = (g.data_offset + t.offset) as usize;
+                    let data = file[at..at + t.bytes as usize].to_vec();
+                    (t.name.clone(), t.dims.clone(), t.ggml_type, data)
+                })
+                .collect();
+            write(&kv, &tensors)
+        })
+        .collect()
+}
+
 /// The generated Qwen 4 (qwen4exp): [`gguf`]'s qwen35moe layers (a Gated DeltaNet layer with the
 /// n-gram table, then a gated attention layer with the sparse-attention indexer) between
 /// hyper-connection mixes of [`HC`] streams, in the converter's layout (merged qkv + z and beta +

@@ -181,7 +181,7 @@ impl Qwen4 {
     pub fn load(
         g: &Gguf,
         c: &ModelConfig,
-        path: &Path,
+        file: &gguf::ModelFile,
         h: &qwen35::Hybrid,
         f: Finds,
         rows: i64,
@@ -237,7 +237,7 @@ impl Qwen4 {
             up: side_or_need(&f, "output_hc_up.weight", &[wide, rank])?,
             inject: false,
         };
-        let ple = Ple::load(g, c, path, h, &f, &mut host, rows, dev)?;
+        let ple = Ple::load(g, c, file, h, &f, &mut host, rows, dev)?;
         let qsa = Sparse::load(g, c, h, &f, rows, dev)?;
         let buf = alloc(DType::F32.bytes(host.len() as u64))?;
         s.upload(&buf, 0, &host).map_err(backend)?;
@@ -483,7 +483,7 @@ impl Ple {
     fn load(
         g: &Gguf,
         c: &ModelConfig,
-        path: &Path,
+        file: &gguf::ModelFile,
         h: &qwen35::Hybrid,
         f: &Finds,
         host: &mut Vec<f32>,
@@ -588,8 +588,9 @@ impl Ple {
                 ..w
             })
         };
-        let file = File::open(path).map_err(|_| LoadError::Io)?;
-        let map = Mmap::map(&file).map_err(|_| LoadError::Io)?;
+        // The table's own part of a split model: a tensor lies in one part.
+        let (part, at) = (file.part(g.data_offset + t.offset)).ok_or(LoadError::Io)?;
+        let map = Mmap::map(part).map_err(|_| LoadError::Io)?;
         let cpu = Device::open(CPU_COMPUTE).map_err(backend)?;
         let staged = row * (rows as u64) * n_heads as u64;
         let calloc = |b: u64| Buffer::alloc(&cpu, b.max(1)).map_err(|e| fit_err(&cpu, b, e));
@@ -611,7 +612,7 @@ impl Ple {
             dim,
             table: PleTable {
                 map,
-                at: g.data_offset + t.offset,
+                at,
                 row,
                 dtype,
                 n: dims[0] as u64,

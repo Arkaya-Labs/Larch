@@ -34,7 +34,7 @@ use larch::{
 };
 use larch_model::{
     ModelConfig,
-    gguf::{self, Gguf, TensorInfo, Value},
+    gguf::{self, Gguf, ModelFile, TensorInfo, Value},
 };
 use larch_records::{
     Authority, HealthState, KnobReply, KnobRequest, REGISTRY, Read, ReadFrom, Record, RevertTarget,
@@ -1044,9 +1044,8 @@ impl App {
     }
 
     fn model_entry(&self, path: PathBuf) -> Option<ModelEntry> {
-        let file = File::open(&path).ok()?;
-        let size_bytes = file.metadata().ok()?.len();
-        let g = Gguf::read(BufReader::new(file), size_bytes).ok()?;
+        let (file, g) = ModelFile::open(&path).ok()?;
+        let size_bytes = file.len();
         let text = |key: &str| g.get(key).and_then(Value::as_str).map(str::to_owned);
         let supported = runnable(&g);
         let fit = match supported

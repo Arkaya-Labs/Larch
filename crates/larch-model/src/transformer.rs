@@ -8,7 +8,6 @@
 //! rows already use.
 
 use std::cell::{Cell, RefCell};
-use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -694,7 +693,9 @@ struct StreamPlan {
     layers: Vec<StreamLayer>,
     slot_bytes: u64,
     slots: usize,
-    map: Mmap,
+    /// The file's map, where the copy reads a piece the host copy does not hold; a split model's
+    /// pool has none, and the host copy holds every piece.
+    map: Option<Mmap>,
     src: Option<(HostCopy, Vec<[Option<u64>; 3]>)>,
 }
 
@@ -755,7 +756,10 @@ impl StreamPool {
                     // ponytail: a GGUF truncated or rewritten while serving raises SIGBUS here.
                     let copied = match (&src, j.held) {
                         (Some(src), Some(at)) => copy.upload_from(&j.slot, 0, src, at..at + bytes),
-                        _ => copy.upload_map(&j.slot, 0, &map, file..file + bytes),
+                        _ => match &map {
+                            Some(map) => copy.upload_map(&j.slot, 0, map, file..file + bytes),
+                            None => Err(KError::Unsupported),
+                        },
                     }
                     .and_then(|()| copy.sync());
                     let ns = t.map_or(0, |t| t.elapsed().as_nanos() as u64);
@@ -1686,10 +1690,9 @@ impl Transformer {
             props.arch_code,
             larch_kernels::routes().quant_i8,
         );
-        let file = File::open(path).map_err(|_| LoadError::Io)?;
-        let len = file.metadata().map_err(|_| LoadError::Io)?.len();
+        let (file, g) = gguf::ModelFile::open(path)?;
+        let len = file.len();
         let mut f = BufReader::new(file);
-        let g = Gguf::read(&mut f, len)?;
         let cfg = ModelConfig::from_gguf(&g)?;
         let mmvq_max_rows = mmvq_crossover(device_backend, cfg.d_model);
         let (d, hd, ffn, vocab) = (
@@ -1859,11 +1862,14 @@ impl Transformer {
         let gap = (g.tensor("token_embd.weight").filter(|_| host_embed))
             .map(|t| (g.data_offset + t.offset, g.data_offset + t.offset + t.bytes));
         let mut embd_map = None;
-        let mapped = match Mmap::map(f.get_ref()) {
+        // A split model's parts are not one map: its load uploads.
+        let mapped = match f.get_ref().file().map(Mmap::map) {
             // Where the wraps fail, or there is none, the upload loads or, past the limit, reports
             // DoesNotFit after the tensors are validated.
             // Qwen 4's n-gram table stays in the map, outside any wrap.
-            Ok(map) if map.bytes() == len && g.data_offset % 32 == 0 && host.is_empty() && !q4 => {
+            Some(Ok(map))
+                if map.bytes() == len && g.data_offset % 32 == 0 && host.is_empty() && !q4 =>
+            {
                 let wraps = wrap_map(dev, &map, &spans, end, gap)?;
                 if wraps.is_some() && gap.is_some() {
                     embd_map = Some(map);
@@ -2235,18 +2241,16 @@ impl Transformer {
             if t.shape() != shape {
                 return Err(LoadError::BadGguf(code::TENSOR, g.data_offset + t.offset));
             }
-            let mut file = File::open(path).map_err(|_| LoadError::Io)?;
-            file.seek(SeekFrom::Start(g.data_offset + t.offset))
-                .map_err(|_| LoadError::Io)?;
             let mut b = vec![0u8; t.bytes as usize];
-            file.read_exact(&mut b).map_err(|_| LoadError::Io)?;
+            f.get_ref()
+                .read_exact_at(g.data_offset + t.offset, &mut b)?;
             Ok(b)
         };
         let q4 = match &hybrid {
             Some(h) if q4 => qwen4::Qwen4::load(
                 &g,
                 &cfg,
-                path,
+                f.get_ref(),
                 h,
                 qwen4::Finds {
                     need: &need,
@@ -2487,13 +2491,8 @@ impl Transformer {
         // ponytail: a split layer stays on the CPU path: the pool would come out of the resident set the
         // plan just filled, and one mmvq_id reads one buffer, so a row's experts would need two passes
         // and the split path's f32 sum. Stream its host experts if the expert cache becomes the default.
-        let stream_map = (place.stream_rows > 0 && plan.is_none() && host_experts.is_some())
-            // Every error counts as no pool: mmap can only refuse this file here (ENOMEM, map count,
-            // a filesystem without mapping, Unsupported off unix), the upload read the same file.
-            .then(|| Mmap::map(f.get_ref()).ok().filter(|m| m.bytes() == len))
-            .flatten();
-        let stream_plan = match stream_map {
-            Some(map) => {
+        let stream_plan = match place.stream_rows > 0 && plan.is_none() && host_experts.is_some() {
+            true => {
                 let (mut layers, mut slot_bytes) = (Vec::new(), 0);
                 for i in 0..host_layers {
                     let mut pieces = [(0, 0, 0, None); 3];
@@ -2505,12 +2504,21 @@ impl Transformer {
                     }
                     layers.push(pieces);
                 }
-                // From here the weights are read-only: the pool's copy thread reads them too.
-                let src = host_experts.as_mut().and_then(|h| h.weights.share_host());
-                let at = (layers.iter())
+                // Every error counts as no map: mmap can only refuse this file here (ENOMEM, map
+                // count, a filesystem without mapping, Unsupported off unix), the upload read it.
+                let map = (f.get_ref().file())
+                    .and_then(|f| Mmap::map(f).ok())
+                    .filter(|m| m.bytes() == len);
+                let at: Vec<[Option<u64>; 3]> = (layers.iter())
                     .map(|l| l.map(|p| held_at(&host_at, p.0 - g.data_offset, p.1)))
                     .collect();
-                Some(StreamPlan {
+                // Without a map, only a host copy that holds every piece streams them.
+                let held = at.iter().flatten().all(Option::is_some);
+                // From here the weights are read-only: the pool's copy thread reads them too.
+                let src = (map.is_some() || held)
+                    .then(|| host_experts.as_mut().and_then(|h| h.weights.share_host()))
+                    .flatten();
+                (map.is_some() || src.is_some()).then(|| StreamPlan {
                     layers,
                     slot_bytes,
                     slots: stream_slots(),
@@ -2518,7 +2526,7 @@ impl Transformer {
                     src: src.map(|src| (src, at)),
                 })
             }
-            None => None,
+            false => None,
         };
         let sides = sides.into_inner();
         let side = match sides.iter().map(|s| s.2).max() {
@@ -6087,7 +6095,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("larch-pool-{}.gguf", std::process::id()));
         let bytes: Vec<u8> = (0..2048u32).map(|i| (i * 31 % 251) as u8).collect();
         std::fs::write(&path, &bytes).unwrap();
-        let map = Mmap::map(&File::open(&path).unwrap()).unwrap();
+        let map = Mmap::map(&std::fs::File::open(&path).unwrap()).unwrap();
         std::fs::remove_file(&path).unwrap();
         let dev = Device::open(CPU).unwrap();
         let s = Stream::new(&dev).unwrap();
@@ -6130,7 +6138,7 @@ mod tests {
                 layers: layers.clone(),
                 slot_bytes: 72,
                 slots,
-                map: map.clone(),
+                map: Some(map.clone()),
                 src,
             };
             let mut pool = StreamPool::spawn(&s, plan, idle, false).unwrap();
