@@ -1,7 +1,8 @@
 // Qwen 4's ops (ABI 6) on the CPU reference against larch.h's definitions in double, then on GPU 0 (where it has
 // them) against the reference: the hyper-connection norm, mix and update, silu, the n-gram gate, and sparse
-// attention, whose dense rows must be larch_attn's bit for bit on the same device and whose sparse rows must attend
-// to exactly the blocks the scores pick.
+// attention, whose dense rows must be larch_attn's on the same device (bit for bit on the reference; on a GPU within the
+// GPU pass's tolerance, since its larch_attn takes kernels of its own) and whose sparse rows must attend to exactly the
+// blocks the scores pick.
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -22,6 +23,9 @@ static int failures = 0;
 #define OK(call) CHECK((call) == LARCH_OK)
 
 static larch_device* dev;
+// The GPU pass: dense rows are compared with larch_attn within GPU_TOL there, not bit for bit.
+static bool gpu_pass = false;
+constexpr double GPU_TOL = 4e-3;
 static larch_stream* st;
 static std::vector<larch_buffer*> owned;
 
@@ -276,8 +280,15 @@ static void sparse_attention() {
   const int64_t row = QH * HD;
   for (int64_t p = 0; p < LEN; ++p) {
     const bool is_dense = (p + 1) / BLOCK <= TOP;
-    // Dense rows are larch_attn's, bit for bit; the sparse rows below.
-    if (is_dense) CHECK(std::equal(got.begin() + p * row, got.begin() + (p + 1) * row, dense_v.begin() + p * row));
+    // Dense rows are larch_attn's: bit for bit on the reference, whose larch_attn runs the same attention; on a GPU
+    // within GPU_TOL, as its larch_attn takes its own kernels (tensor cores, decode splits by occupancy) while
+    // qsa_attn sums a row by its own positions alone. The sparse rows below.
+    if (is_dense && !gpu_pass)
+      CHECK(std::equal(got.begin() + p * row, got.begin() + (p + 1) * row, dense_v.begin() + p * row));
+    if (is_dense && gpu_pass) {
+      const std::vector<float> mine(got.begin() + p * row, got.begin() + (p + 1) * row);
+      CHECK(count_off(mine, std::vector<double>(dense_v.begin() + p * row, dense_v.begin() + (p + 1) * row), GPU_TOL) == 0);
+    }
     if (is_dense) continue;
     const int64_t nbp = (p + 1) / BLOCK;
     std::vector<double> score(static_cast<size_t>(nbp), 0.0);
@@ -370,11 +381,13 @@ int main() {
     if (larch_silu(st, &x, &x) == LARCH_ERR_UNSUPPORTED) {
       std::printf("qwen4: GPU 0 (%s) lacks the Qwen 4 ops: NOT RUN there\n", props.name);
     } else {
+      gpu_pass = true;
       run_all();
+      gpu_pass = false;
       CHECK(outputs.size() == ref.size());
       for (size_t i = 0; i < outputs.size() && i < ref.size(); ++i) {
         std::vector<double> want(ref[i].begin(), ref[i].end());
-        const int bad = count_off(outputs[i], want, 4e-3);
+        const int bad = count_off(outputs[i], want, GPU_TOL);
         if (bad) std::fprintf(stderr, "qwen4: GPU output %zu: %d values off the reference\n", i, bad);
         CHECK(bad == 0);
       }
