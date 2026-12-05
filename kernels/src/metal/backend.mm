@@ -60,6 +60,9 @@ struct kernels {
   id<MTLComputePipelineState> gemm, gemv, gemm_tensor, gemm_tensor_deep, rmsnorm, qk_norm, rope, silu_mul, add, kv_write, attn, attn_split,
       attn_split_reduce, sp_copy, sp_penalty, sp_part, sp_merge, moe_route, moe_group, moe_gather, moe_reduce,
       sigmoid_mul, gdn_conv, gdn, gdn1, layernorm, gelu, rope_multi, draft_conv, attn_in, moe_down_tail;
+  // Qwen 4 (qwen4.metal)
+  id<MTLComputePipelineState> hc_norm, silu, hc_mix, hc_post, ple_gate, qsa_write, qsa_pool, qsa_select, qsa_attend,
+      qsa_combine;
   id<MTLComputePipelineState> attn_full_sg[2], attn_full_nax;  // head_dim 64 and 72; NAX 64, nil without the tensor API
   // Paged prefill attention on NAX fragments, head_dim exactly 64, 128 and 256 (attn_full_nax.metal); nil without
   // macOS 26.2 and the tensor API, or with LARCH_METAL_ATTN_NAX=0
@@ -127,6 +130,7 @@ struct mtl_stream : larch_stream {
   id<MTLBuffer> attn_scratch;  // split-K attention's f32 partials, grown on demand; nil before
   id<MTLBuffer> sp_parts;      // sample_prep's partials (vv_sp_part), grown on demand; nil before
   id<MTLBuffer> moe_scratch;   // grouped mmvq_id's pair lists and weighted partials, grown on demand; nil before
+  id<MTLBuffer> qsa_scratch;   // qsa_attn's scores, picked blocks and split partials, grown on demand; nil before
   mtl_buffer fuse{};  // fused_moe_down's two f16 [rows, d] outputs, grown on demand; buf nil before
   id<MTLBuffer> st_parts, st_counters;  // mmvq_verify's K-split parts and per-tile counters (zero between calls); nil before
   id<MTLComputeCommandEncoder> enc;  // open on cb for every dispatch until a blit or commit; nil when none
@@ -503,6 +507,16 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
     k.draft_conv = pipe("vv_draft_conv", 256);  // each
     k.attn_in = pipe("vv_attn_in", 256);
     k.moe_down_tail = pipe("vv_moe_down_tail", 256);  // each
+    k.hc_norm = pipe("vv_hc_norm", 256);
+    k.silu = pipe("vv_silu", 256);  // each, as are hc_mix, hc_post and qsa_write
+    k.hc_mix = pipe("vv_hc_mix", 256);
+    k.hc_post = pipe("vv_hc_post", 256);
+    k.ple_gate = pipe("vv_ple_gate", 256);
+    k.qsa_write = pipe("vv_qsa_write", 256);
+    k.qsa_pool = pipe("vv_qsa_pool", 256);
+    k.qsa_select = pipe("vv_qsa_select", QSA_THREADS);
+    k.qsa_attend = pipe("vv_qsa_attend", 1024);  // 32 lanes a q head of a kv head's group
+    k.qsa_combine = pipe("vv_qsa_combine", 128);
     // MLX attention's constants: no mask, causal, sinks, window or lse; unaligned, so the last query and key
     // blocks always take the bounds-checked loads (a uniform branch per block, nothing on whole blocks).
     MTLFunctionConstantValues* dense = [MTLFunctionConstantValues new];
@@ -1706,10 +1720,11 @@ larch_status fused_moe_down(larch_stream* vs, const larch_tensor* down_w, const 
   auto* s = static_cast<mtl_stream*>(vs);
   cpu::fused_down_checked c;
   int64_t rows = 0, d = 0;
+  bool written = false;  // ABI 6: an f16 x (no shared expert) is written with the routed down alone
   larch_status st = run("fused_moe_down", [&] {
     c = cpu::check_fused_moe_down(sizer(vs), down_w, act, ids, weights, shared_w, shared_act, shared_gate, x);
-    if (c.x.dtype == LARCH_F16) throw unsupported("an f16 x (ABI 6's written form)");
     writable(view(c.x));
+    if ((written = c.x.dtype == LARCH_F16)) return;
     rows = c.x.rows, d = c.x.cols;
     const uint64_t bytes = uint64_t(rows * d) * 4;  // two f16 [rows, d]
     if (rows && (!s->fuse.buf || s->fuse.bytes < bytes)) {  // work queued with the old buffer keeps it alive
@@ -1720,7 +1735,9 @@ larch_status fused_moe_down(larch_stream* vs, const larch_tensor* down_w, const 
       s->fuse.bytes = static_cast<larch_buffer&>(s->fuse).bytes = bytes;
     }
   });
-  if (st || !rows) return st;
+  if (st) return st;
+  if (written) return mmvq_id(vs, down_w, act, ids, nullptr, weights, x);  // the written form is mmvq_id's bytes
+  if (!rows) return st;
   const uint64_t one = uint64_t(rows * d) * 2;
   const larch_tensor sh{&s->fuse, 0, LARCH_F16, 2, {rows, d}, {d, 1}}, t{&s->fuse, one, LARCH_F16, 2, {rows, d}, {d, 1}};
   if (shared_w && (st = mmvq(vs, shared_w, shared_act, nullptr, &sh))) return st;
@@ -1902,6 +1919,154 @@ larch_status attn(larch_stream* vs, const larch_tensor* q, const larch_kv_pool* 
   });
 }
 
+// Qwen 4 (ABI 6), qwen4.metal's kernels: each a port of cuda/qwen4.cu's, after the shared checks.
+
+larch_status hc_norm(larch_stream* vs, const larch_tensor* x, const larch_tensor* w, float eps, const larch_tensor* out) {
+  return run("hc_norm", [&] {
+    const cpu::norm_checked c = cpu::check_hc_norm(sizer(vs), x, w, out);
+    const view xv = c.x, wv = c.w, o = c.out;
+    writable(o);
+    // hc_args' y_rs is w's row stride here
+    groups(static_cast<mtl_stream*>(vs), ks(vs).hc_norm, {input(xv), input(wv), at(o)},
+           hc_args{xv.rs, wv.rs, 0, o.rs, u32(wv.cols), u32(wv.rows), 0, eps}, xv.rows, norm_threads(wv.cols),
+           wv.rows);
+  });
+}
+
+larch_status silu(larch_stream* vs, const larch_tensor* x, const larch_tensor* out) {
+  return run("silu", [&] {
+    const cpu::elementwise_checked c = cpu::check_silu(sizer(vs), x, out);
+    const view xv = c.a, o = c.out;
+    writable(o);
+    // out may be x: one arg then, so the hazard scan sees a write, never a read beside it
+    const bool same = xv.b == o.b && xv.off == o.off;
+    each(static_cast<mtl_stream*>(vs), ks(vs).silu, {same ? at(o) : input(xv), at(o)}, ew_args{xv.rs, 0, o.rs, 0},
+         xv.cols, xv.rows);
+  });
+}
+
+larch_status hc_mix(larch_stream* vs, const larch_tensor* xn, const larch_tensor* gate, const larch_tensor* out) {
+  return run("hc_mix", [&] {
+    const cpu::elementwise_checked c = cpu::check_hc_mix(sizer(vs), xn, gate, out);
+    const view xv = c.a, g = c.b, o = c.out;
+    writable(o);
+    each(static_cast<mtl_stream*>(vs), ks(vs).hc_mix, {input(xv), input(g), at(o)},
+         hc_args{xv.rs, g.rs, 0, o.rs, u32(o.cols), u32(xv.cols / o.cols), 0, 0}, o.cols, xv.rows);
+  });
+}
+
+larch_status hc_post(larch_stream* vs, const larch_tensor* x, const larch_tensor* y, const larch_tensor* inject) {
+  return run("hc_post", [&] {
+    const cpu::elementwise_checked c = cpu::check_hc_post(sizer(vs), x, y, inject);
+    const view xv = c.a, yv = c.b, inj = c.out;
+    writable(xv);
+    each(static_cast<mtl_stream*>(vs), ks(vs).hc_post, {at(xv), input(yv), input(inj)},
+         hc_args{xv.rs, yv.rs, inj.rs, 0, u32(yv.cols), u32(inj.cols), inj.dtype == LARCH_F32 ? 1u : 0u, 0}, xv.cols,
+         xv.rows);
+  });
+}
+
+larch_status ple_gate(larch_stream* vs, const larch_tensor* x, const larch_tensor* key, const larch_tensor* value,
+                       const larch_tensor* wk, const larch_tensor* wq, const larch_tensor* wc, float eps,
+                       const larch_tensor* conv_in) {
+  return run("ple_gate", [&] {
+    const cpu::ple_gate_checked c = cpu::check_ple_gate(sizer(vs), x, key, value, wk, wq, wc, conv_in);
+    const view xv = c.x, kv = c.key, vv = c.value, wkv = c.wk, wqv = c.wq, wcv = c.wc, o = c.out;
+    writable(xv);
+    writable(o);
+    groups(static_cast<mtl_stream*>(vs), ks(vs).ple_gate,
+           {at(xv), input(kv), input(vv), input(wkv), input(wqv), input(wcv), at(o)},
+           ple_args{xv.rs, kv.rs, vv.rs, wkv.rs, wqv.rs, wcv.rs, o.rs, u32(wkv.cols), eps}, xv.rows,
+           norm_threads(wkv.cols), wkv.rows);
+  });
+}
+
+larch_status qsa_write(larch_stream* vs, const larch_kv_pool* index, uint32_t head, uint32_t block,
+                        const larch_tensor* raw, const larch_tensor* pooled, const larch_tensor* slots) {
+  return run("qsa_write", [&] {
+    const cpu::qsa_checked c = cpu::check_qsa_write(sizer(vs), index, head, block, raw, pooled, slots);
+    const view k = c.k, v = c.v, sl = c.slots, rv = c.raw, pv = c.pooled;
+    need(!k.b->readonly && !v.b->readonly, "the index pool is a read-only wrapped buffer");
+    if (!sl.rows || (!rv.b && !pv.b)) return;
+    const arg slots_arg = input(sl);
+    each(static_cast<mtl_stream*>(vs), ks(vs).qsa_write,
+         {input_or(rv, slots_arg), input_or(pv, slots_arg), slots_arg, at(k), at(v)},
+         qsa_kv_args{k.rs, rv.rs, pv.rs, sl.rs, 0, 0, u32(k.cols), block, u32(k.rows), rv.b ? 1u : 0u,
+                     pv.b ? 1u : 0u, 0},
+         k.cols, sl.rows);
+  });
+}
+
+larch_status qsa_pool(larch_stream* vs, const larch_kv_pool* index, uint32_t head, uint32_t block,
+                       const larch_tensor* slots, const larch_tensor* w, float eps, const larch_tensor* out) {
+  return run("qsa_pool", [&] {
+    const cpu::qsa_checked c = cpu::check_qsa_pool(sizer(vs), index, head, block, slots, w, out);
+    const view k = c.k, sl = c.slots, wv = c.w, o = c.out;
+    writable(o);
+    if (k.cols > QSA_MAX_HD) throw unsupported("an index head_dim over " + std::to_string(QSA_MAX_HD));
+    groups(static_cast<mtl_stream*>(vs), ks(vs).qsa_pool, {input(k), input(sl), input(wv), at(o)},
+           qsa_kv_args{k.rs, 0, 0, sl.rs, wv.rs, o.rs, u32(k.cols), block, u32(k.rows), 0, 0, eps}, sl.rows,
+           norm_threads(k.cols));
+  });
+}
+
+// Scores and picks blocks (vv_qsa_select, a threadgroup a sparse row), then attends (vv_qsa_attend) and, with splits,
+// combines (vv_qsa_combine), in passes of rows whose scores fit 32 MiB of scratch.
+larch_status qsa_attn(larch_stream* vs, const larch_tensor* q, const larch_tensor* iq, const larch_kv_pool* pool,
+                       const larch_kv_pool* index, uint32_t head, const larch_tensor* block_table,
+                       const larch_tensor* q_start_pos, const larch_tensor* lens, uint32_t block, uint32_t top_blocks,
+                       float scale, const larch_tensor* out) {
+  return run("qsa_attn", [&] {
+    const cpu::qsa_attn_checked c = cpu::check_qsa_attn(sizer(vs), q, iq, pool, index, head, block_table, q_start_pos,
+                                                         lens, block, top_blocks, out);
+    const view qv = c.attn.q, ov = c.attn.out, kv = c.attn.k, vv = c.attn.v, tv = c.attn.table, sv = c.attn.start,
+               lv = c.attn.lens, iqv = c.iq, pv = c.pooled;
+    writable(ov);
+    if (pool->dtype != LARCH_F16 || index->dtype != LARCH_F16) throw unsupported("QSA on pages other than f16");
+    if (pool->head_dim > 32 * 8) throw unsupported("a head_dim over 256");
+    const int64_t group = qv.shape[1] / pool->n_kv_heads;
+    if (group > 32) throw unsupported("more than 32 q heads a kv head");
+    if (iqv.shape[1] * iqv.shape[2] > QSA_MAX_IQ) throw unsupported("an index query over " + std::to_string(QSA_MAX_IQ));
+    if (top_blocks > (1u << 20) || block > (1u << 20)) throw unsupported("QSA blocks too large");
+    if (!qv.rows) return;
+    auto* s = static_cast<mtl_stream*>(vs);
+    // Blocks a row may score: every block its block table can hold.
+    const int64_t max_nb = std::max<int64_t>(1, cpu::mul(tv.cols, int64_t(pool->block_tokens)) / block);
+    const int64_t max_pos = int64_t(top_blocks + 1) * block;
+    // Splits by the positions a row attends alone, so a check's rows (up to 64 a step) sum as decode rows do, bit for
+    // bit; a larger prefill has rows enough to fill the GPU without them (cuda/qwen4.cu's rule).
+    const uint32_t splits =
+        qv.rows > 64 ? 1 : u32(std::clamp<int64_t>((max_pos + QSA_SPLIT - 1) / QSA_SPLIT, 1, QSA_MAX_SPLITS));
+    const int64_t chunk = std::clamp<int64_t>((int64_t(32) << 20) / (max_nb * 4), 1, qv.rows);
+    const uint64_t score_bytes = uint64_t(chunk * max_nb) * 4, pick_bytes = uint64_t(chunk) * top_blocks * 4,
+                   part_bytes = splits > 1 ? uint64_t(cpu::mul(cpu::mul(chunk, qv.shape[1]), int64_t(splits))) *
+                                                 (pool->head_dim + 2) * 4
+                                           : 4;
+    const uint64_t bytes = score_bytes + pick_bytes + part_bytes;
+    if (bytes > s->dev->dev.maxBufferLength) throw std::bad_alloc();
+    if (s->qsa_scratch.length < bytes) {  // work queued with the old one keeps it alive
+      s->qsa_scratch = [s->dev->dev newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+      if (!s->qsa_scratch) throw std::bad_alloc();
+    }
+    const arg scores{s->qsa_scratch, 0, score_bytes}, picked{s->qsa_scratch, score_bytes, pick_bytes},
+        partial{s->qsa_scratch, score_bytes + pick_bytes, part_bytes};
+    const arg lens_arg = input(lv), start_arg = input_or(sv, lens_arg);
+    for (int64_t r0 = 0; r0 < qv.rows; r0 += chunk) {
+      const int64_t n = std::min(chunk, qv.rows - r0);
+      const qsa_args args{qv.rs, iqv.rs, kv.rs, vv.rs, pv.rs, ov.rs, tv.rs, sv.rs, lv.rs, u32(tv.rows),
+                          u32(qv.shape[1]), pool->n_kv_heads, pool->head_dim, u32(iqv.shape[1]), u32(iqv.shape[2]),
+                          block, top_blocks, pool->block_tokens, splits, u32(max_nb), u32(r0), sv.b ? 1u : 0u, scale};
+      groups(s, ks(vs).qsa_select, {input(iqv), input(pv), input(tv), start_arg, lens_arg, scores, picked}, args, n,
+             QSA_THREADS);
+      encode(s, ks(vs).qsa_attend,
+             {input(qv), input(kv), input(vv), input(tv), start_arg, lens_arg, input(picked), partial, at(ov)}, args,
+             MTLSizeMake(NSUInteger(n), pool->n_kv_heads, splits), MTLSizeMake(NSUInteger(32 * group), 1, 1), false);
+      if (splits > 1)
+        groups(s, ks(vs).qsa_combine, {input(partial), at(ov)}, args, n, 128, qv.shape[1]);
+    }
+  });
+}
+
 larch_status qk_norm(larch_stream* vs, const larch_tensor* qk, const larch_tensor* w, float eps) {
   return run("qk_norm", [&] {
     const auto checked = cpu::check_qk_norm(sizer(vs), qk, w);
@@ -2032,6 +2197,14 @@ static const vv_ops table = {
     .fused_moe_down = fused_moe_down,
     .fused_attn_in = fused_attn_in,
     .draft_conv = draft_conv,
+    .hc_norm = hc_norm,
+    .silu = silu,
+    .hc_mix = hc_mix,
+    .hc_post = hc_post,
+    .ple_gate = ple_gate,
+    .qsa_write = qsa_write,
+    .qsa_pool = qsa_pool,
+    .qsa_attn = qsa_attn,
 };
 
 const vv_ops* vv_metal_ops() { return &table; }

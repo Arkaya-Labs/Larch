@@ -224,7 +224,7 @@ struct attn_args {
 #define GDN_SG 4          // simdgroups per gdn threadgroup
 #define GDN_WIDE_ROWS 32  // gdn rows a sequence, on average, up to which each simdgroup takes one state row
 #define GDN_MAX_HD 256
-#define GDN_MAX_TAPS 8
+#define GDN_MAX_TAPS 10  // Qwen 4's n-gram conv: 4 taps at dilation 3, the gaps zero
 struct gdn_args {
   u64 in_rs, out_rs, w_rs, alpha_rs, beta_rs, dt_rs, a_rs, slots_rs, lens_rs, snaps_rs, state_rs;
   u32 seqs, channels, taps, k_heads, v_heads, hd, has_snaps;
@@ -259,4 +259,40 @@ struct sample_row {
   u32 top_k;
   float repeat_penalty;
   u32 penalty_window;
+};
+
+/// Qwen 4 (qwen4.metal). hc_norm and ple_gate: a threadgroup a (row, stream) of d elements; hc_mix: thread (i, row)
+/// sums the hc streams; hc_post: thread (column of hc d, row), inject f32 (inj_f32) or f16.
+struct hc_args {
+  u64 x_rs, y_rs, z_rs, out_rs;
+  u32 d, hc, inj_f32;
+  float eps;
+};
+struct ple_args {
+  u64 x_rs, key_rs, value_rs, wk_rs, wq_rs, wc_rs, out_rs;
+  u32 d;
+  float eps;
+};
+
+/// qsa_write and qsa_pool: an index pool head of hd f16 (k and v rows idx_rs bytes apart, n_slots of them), blocks of
+/// `block` slots, the raw, pooled and out rows and the slots' strides; qsa_pool's w (f32 [hd], w_rs apart) and eps.
+#define QSA_MAX_HD 1024
+struct qsa_kv_args {
+  u64 idx_rs, raw_rs, pooled_rs, slots_rs, w_rs, out_rs;
+  u32 hd, block, n_slots, has_raw, has_pooled;
+  float eps;
+};
+
+/// qsa_attn: q and out [rows, heads, hd]; the pool's k and v layers [slots, kv_heads hd]; the index query
+/// [rows, ih, ihd] and pooled keys (pooled_rs apart); the block table and either spans (has_start) or decode lengths.
+/// Rows [row0, row0 + the grid's) of a pass; scores max_nb a row and top picked blocks a row in scratch; splits
+/// partials of hd + 2 floats per (row, head).
+#define QSA_THREADS 256
+#define QSA_MAX_IQ 2048  // index heads x index head_dim
+#define QSA_SPLIT 128    // positions a split of one row attends to, at most
+#define QSA_MAX_SPLITS 16
+struct qsa_args {
+  u64 q_rs, iq_rs, k_rs, v_rs, pooled_rs, out_rs, table_rs, start_rs, lens_rs;
+  u32 seqs, heads, kv_heads, hd, ih, ihd, block, top, block_tokens, splits, max_nb, row0, has_start;
+  float scale;
 };
