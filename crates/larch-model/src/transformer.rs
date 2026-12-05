@@ -1127,41 +1127,58 @@ fn halves(mut spans: Vec<(u64, u64)>, len: u64) -> Option<(u64, u64)> {
     Some((lower, upper))
 }
 
-/// Where a map of `len` bytes holding the tensors `spans` (file start, end) leaves out the tensor
-/// `gap`: the page after the last tensor before it, and the page of the first after it. `None` when
-/// no tensor lies on one side of it, one overlaps it, or the two pages meet.
-fn around(spans: &[(u64, u64)], len: u64, gap: (u64, u64)) -> Option<[std::ops::Range<u64>; 2]> {
-    let others = || spans.iter().filter(|&&t| t != gap);
-    if others().any(|t| t.0 < gap.1 && gap.0 < t.1) {
-        return None;
+/// Where a map of `len` bytes holding the tensors `spans` (file start, end) leaves out the tensors
+/// `gaps`: each ends a range at the page after the last other tensor before it, and starts the next
+/// at the page of the first other tensor after it, or ends the map where none follows. `None` when
+/// no other tensor lies before a gap (the first range starts the file), one overlaps it, or the two
+/// pages meet.
+fn around(
+    spans: &[(u64, u64)],
+    len: u64,
+    gaps: &[(u64, u64)],
+) -> Option<Vec<std::ops::Range<u64>>> {
+    let others = || spans.iter().filter(|t| !gaps.contains(t));
+    let mut ranges: Vec<_> = std::iter::once(0..len).collect();
+    for &gap in gaps {
+        if others().any(|t| t.0 < gap.1 && gap.0 < t.1) {
+            return None;
+        }
+        let lower = others().filter(|t| t.1 <= gap.0).map(|t| t.1).max()?;
+        let upper = others().filter(|t| t.0 >= gap.1).map(|t| t.0).min();
+        let lower = (lower.div_ceil(PAGE) * PAGE).min(len);
+        let upper = upper.map_or(len, |u| u / PAGE * PAGE);
+        if lower >= upper {
+            return None;
+        }
+        let i = ranges
+            .iter()
+            .position(|r| r.start <= lower && upper <= r.end)?;
+        let r = ranges.remove(i);
+        ranges.insert(i, r.start..lower);
+        if upper < r.end {
+            ranges.insert(i + 1, upper..r.end);
+        }
     }
-    let lower = others().filter(|t| t.1 <= gap.0).map(|t| t.1).max()?;
-    let upper = others().filter(|t| t.0 >= gap.1).map(|t| t.0).min()?;
-    let (lower, upper) = ((lower.div_ceil(PAGE) * PAGE).min(len), upper / PAGE * PAGE);
-    (lower < upper).then_some([0..lower, upper..len])
+    Some(ranges)
 }
 
 /// A mapped load's buffers: the first wrap, then each later one with its file start.
 type Wraps = (Buffer, Vec<(Buffer, u64)>);
 
-/// The file map's first `len` bytes, holding the tensors `spans`, as wraps: one, or with `gap` (a
-/// host embedding's table) two around it ([`around`]); one past maxBufferLength splits at
-/// [`halves`]. A tensor at file offset `o` sits at `o - u` in the wrap that starts at `u`, the last
-/// that starts at or before it. `None` when a wrap still fails with Oom, the backend wraps nothing,
-/// or `gap` has no tensor on both sides: the upload decides.
+/// The file map's first `len` bytes, holding the tensors `spans`, as wraps: one, or around `gaps`
+/// (a host embedding's table, Qwen 4's n-gram table) one per range between them ([`around`]); one
+/// past maxBufferLength splits at [`halves`]. A tensor at file offset `o` sits at `o - u` in the
+/// wrap that starts at `u`, the last that starts at or before it. `None` when a wrap still fails
+/// with Oom, the backend wraps nothing, or a gap has no tensor before it: the upload decides.
 fn wrap_map(
     dev: &Device,
     map: &Mmap,
     spans: &[(u64, u64)],
     len: u64,
-    gap: Option<(u64, u64)>,
+    gaps: &[(u64, u64)],
 ) -> Result<Option<Wraps>, LoadError> {
-    let ranges = match gap {
-        None => std::iter::once(0..len).collect(),
-        Some(gap) => match around(spans, len, gap) {
-            Some(r) => r.to_vec(),
-            None => return Ok(None),
-        },
+    let Some(ranges) = around(spans, len, gaps) else {
+        return Ok(None);
     };
     let wrap = |r: std::ops::Range<u64>| match Buffer::wrap_host(dev, map, r) {
         Ok(b) => Ok(Some(b)),
@@ -1591,8 +1608,9 @@ impl Transformer {
     }
 
     /// The weight bytes of `g` a load on a device of `props` keeps out of device memory besides
-    /// host experts: the side-only floats ([`side_only`]), and with `host_embed` the token
-    /// embedding. Metal maps the file whole when it can, side-only floats included, so there none.
+    /// host experts: the side-only floats ([`side_only`]), with `host_embed` the token embedding,
+    /// and Qwen 4's n-gram table, which every load reads from the map. Metal maps the file whole
+    /// when it can, side-only floats included, so there none.
     pub fn off_device_bytes(
         g: &Gguf,
         c: &ModelConfig,
@@ -1606,7 +1624,10 @@ impl Transformer {
         let embed = g
             .tensor("token_embd.weight")
             .filter(|_| host_embed && !c.tie_embeddings);
-        side + embed.map_or(0, |t| t.bytes)
+        let table = g
+            .tensor("per_layer_token_embd.weight")
+            .filter(|_| c.arch == Arch::Qwen4);
+        side + embed.map_or(0, |t| t.bytes) + table.map_or(0, |t| t.bytes)
     }
 
     /// [`Transformer::load`] with each layer's routed experts where `plan` puts them. A split
@@ -1859,16 +1880,18 @@ impl Transformer {
         // step's rows from the map, so the GPU's working set leaves it out as llama.cpp's does.
         let gap = (g.tensor("token_embd.weight").filter(|_| host_embed))
             .map(|t| (g.data_offset + t.offset, g.data_offset + t.offset + t.bytes));
+        // Qwen 4's n-gram table stays in the map, outside every wrap: its own map reads a few rows a
+        // step, so the GPU's working set leaves it out as llama.cpp's does.
+        let table = (g.tensor("per_layer_token_embd.weight").filter(|_| q4))
+            .map(|t| (g.data_offset + t.offset, g.data_offset + t.offset + t.bytes));
+        let gaps: Vec<(u64, u64)> = gap.into_iter().chain(table).collect();
         let mut embd_map = None;
         // A split model's parts are not one map: its load uploads.
         let mapped = match f.get_ref().file().map(Mmap::map) {
             // Where the wraps fail, or there is none, the upload loads or, past the limit, reports
             // DoesNotFit after the tensors are validated.
-            // Qwen 4's n-gram table stays in the map, outside any wrap.
-            Some(Ok(map))
-                if map.bytes() == len && g.data_offset % 32 == 0 && host.is_empty() && !q4 =>
-            {
-                let wraps = wrap_map(dev, &map, &spans, end, gap)?;
+            Some(Ok(map)) if map.bytes() == len && g.data_offset % 32 == 0 && host.is_empty() => {
+                let wraps = wrap_map(dev, &map, &spans, end, &gaps)?;
                 if wraps.is_some() && gap.is_some() {
                     embd_map = Some(map);
                 }
@@ -1880,8 +1903,10 @@ impl Transformer {
         let file_mapped = mapped.is_some();
         let base = if file_mapped { g.data_offset } else { 0 };
         // What the weights buffer leaves out, by data-section offset: the host experts and, on an
-        // upload, the side-only floats (the side buffer reads them from the file) and a host
-        // embedding's table.
+        // upload, the side-only floats (the side buffer reads them from the file), a host
+        // embedding's table and Qwen 4's n-gram table (10.7 GiB on the 35B), which its own map
+        // reads a few rows a step. A mapped load keeps every tensor at its file offset, the
+        // tables in the gaps between its wraps.
         let embd = g
             .tensor("token_embd.weight")
             .filter(|_| host_embed)
@@ -1890,11 +1915,11 @@ impl Transformer {
         if mapped.is_none() {
             gone.extend(side_only(&g, &cfg).map(|t| (t.offset, t.bytes)));
             gone.extend(embd);
+            gone.extend(
+                (g.tensor("per_layer_token_embd.weight").filter(|_| q4))
+                    .map(|t| (t.offset, t.bytes)),
+            );
         }
-        // Qwen 4's n-gram table (10.7 GiB on the 35B) is read a few rows a step from the map.
-        gone.extend(
-            (g.tensor("per_layer_token_embd.weight").filter(|_| q4)).map(|t| (t.offset, t.bytes)),
-        );
         gone.sort_unstable();
         if let Some(w) = gone.windows(2).find(|w| w[0].0 + w[0].1 > w[1].0) {
             return Err(LoadError::BadGguf(code::TENSOR, g.data_offset + w[1].0));
@@ -5004,20 +5029,62 @@ mod tests {
         let (head, norm, table, blk) =
             ((100, 9000), (9000, 9100), (9216, 60_000), (60_000, 90_000));
         let spans = [head, norm, table, blk];
-        let [lo, hi] = around(&spans, 98_304, table).unwrap();
+        let r = around(&spans, 98_304, &[table]).unwrap();
+        let [lo, hi] = [r[0].clone(), r[1].clone()];
         assert_eq!((lo.clone(), hi.clone()), (0..PAGE, 49_152..98_304));
         assert!(lo.end >= norm.1 && hi.start <= blk.0 && hi.start % PAGE == 0);
-        assert!(around(&[table, blk], 98_304, table).is_none(), "first");
-        assert!(around(&[head, table], 98_304, table).is_none(), "last");
+        assert!(around(&[table, blk], 98_304, &[table]).is_none(), "first");
+        // Last: the map ends before it.
+        assert_eq!(
+            around(&[head, table], 98_304, &[table]),
+            Some(std::iter::once(0..PAGE).collect()),
+            "last"
+        );
         assert!(
-            around(&[head, (9000, 9300), table, blk], 98_304, table).is_none(),
+            around(&[head, (9000, 9300), table, blk], 98_304, &[table]).is_none(),
             "overlap"
         );
         let small = (9216, 20_000);
         assert!(
-            around(&[head, small, (20_000, 30_000)], 32_768, small).is_none(),
+            around(&[head, small, (20_000, 30_000)], 32_768, &[small]).is_none(),
             "pages meet"
         );
+        assert_eq!(
+            around(&spans, 98_304, &[]),
+            Some(std::iter::once(0..98_304).collect()),
+            "no gap"
+        );
+    }
+
+    /// Qwen 4 on a Mac: the map leaves out both the host embedding's table and the n-gram table,
+    /// in either order in the file, and every other tensor lies whole in one range.
+    #[test]
+    fn a_map_wraps_around_two_tables() {
+        let (head, embd, mid, ngram, blk) = (
+            (100, 9000),
+            (9216, 60_000),
+            (60_000, 70_000),
+            (81_920, 200_000),
+            (200_000, 230_000),
+        );
+        let spans = [head, embd, mid, ngram, blk];
+        for gaps in [[embd, ngram], [ngram, embd]] {
+            let r = around(&spans, 245_760, &gaps).unwrap();
+            assert_eq!(
+                r,
+                vec![0..PAGE, 49_152..81_920, 196_608..245_760],
+                "{gaps:?}"
+            );
+            for t in [head, mid, blk] {
+                assert!(
+                    r.iter().any(|r| r.start <= t.0 && t.1 <= r.end),
+                    "{t:?} in {r:?}"
+                );
+            }
+        }
+        // The n-gram table last: the map ends before it.
+        let r = around(&[head, embd, mid, ngram], 200_000, &[embd, ngram]).unwrap();
+        assert_eq!(r, vec![0..PAGE, 49_152..81_920]);
     }
 
     impl Layer {
@@ -5871,6 +5938,37 @@ mod tests {
     #[ignore = "needs a GPU"]
     fn a_host_embedding_is_the_device_gather_on_a_gpu() {
         host_embedding_is_the_device_gather(0);
+    }
+
+    /// Qwen 4's n-gram table never reaches the device: the bytes the fit plans off the device are
+    /// exactly what the load leaves out of its weights buffer.
+    #[test]
+    fn the_ngram_table_is_planned_off_the_device() {
+        let dev = Device::open(CPU).unwrap();
+        let s = Stream::new(&dev).unwrap();
+        let bytes = tiny::gguf(Arch::Qwen4, 3);
+        let path = std::env::temp_dir().join(format!("larch-ngram-{}.gguf", std::process::id()));
+        std::fs::write(&path, &bytes).unwrap();
+        let m = Transformer::load_chunked(
+            &path,
+            &dev,
+            &s,
+            8,
+            CHUNK,
+            Placement::default(),
+            None,
+            u64::MAX,
+            false,
+            false,
+        );
+        std::fs::remove_file(&path).unwrap();
+        let m = m.unwrap();
+        let g = Gguf::parse(&bytes).unwrap();
+        let c = ModelConfig::from_gguf(&g).unwrap();
+        let table = g.tensor("per_layer_token_embd.weight").unwrap().bytes;
+        let off = Transformer::off_device_bytes(&g, &c, &dev.props().unwrap(), false);
+        assert!(off >= table);
+        assert_eq!(m.weights.bytes(), bytes.len() as u64 - g.data_offset - off);
     }
 
     /// The float matrices the model reads only as f16 side copies (qwen35moe's routers, the shared
