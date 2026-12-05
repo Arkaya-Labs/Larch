@@ -1585,7 +1585,7 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
         // layers' (`stream_pool_want`), so the plan never reserves less than the model asks.
         // A per-expert attempt plans without it (the split layers stream nothing); the whole
         // layers after one that does not load have it back where the cache was not asked for.
-        let hybrid_moe = c.arch == larch_model::Arch::Qwen35Moe;
+        let hybrid_moe = c.arch.hybrid_moe();
         let cache = expert_cache(
             env.as_deref(),
             hybrid_moe && before.backend == larch_kernels::Backend::Cuda,
@@ -2396,12 +2396,7 @@ fn document_plan(
     };
     terms(0, fit::DOC_SLOTS)?;
     let routers = routers_bytes(c, moe);
-    let swing = load_check_need(
-        before.backend,
-        c.arch == larch_model::Arch::Qwen35Moe,
-        false,
-        0,
-    );
+    let swing = load_check_need(before.backend, c.arch.hybrid_moe(), false, 0);
     // The terms only fail on the header, which the call above read; a failure there is no fit.
     // A hybrid's graph seats stop at its state slots, as the loader's `seats_of` has it.
     let reserve = |ctx, slots| {

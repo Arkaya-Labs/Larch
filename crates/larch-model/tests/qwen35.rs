@@ -1867,12 +1867,7 @@ fn write_tiny_ggufs() {
             .iter()
             .map(|t| {
                 let at = (g.data_offset + t.offset) as usize;
-                // bf16 (GGML type 30) is no larch dtype, so the table sizes it 0.
-                let len = match t.ggml_type {
-                    30 => 2 * t.dims.iter().product::<u64>(),
-                    _ => t.bytes,
-                };
-                let data = bytes[at..at + len as usize].to_vec();
+                let data = bytes[at..at + t.bytes as usize].to_vec();
                 (t.name.clone(), t.dims.clone(), t.ggml_type, data)
             })
             .collect();

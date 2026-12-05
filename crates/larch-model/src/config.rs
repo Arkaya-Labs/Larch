@@ -25,6 +25,11 @@ impl Arch {
     pub fn hybrid(self) -> bool {
         matches!(self, Arch::Qwen35 | Arch::Qwen35Moe | Arch::Qwen4)
     }
+
+    /// Those hybrids with routed experts: qwen35moe and Qwen 4.
+    pub fn hybrid_moe(self) -> bool {
+        matches!(self, Arch::Qwen35Moe | Arch::Qwen4)
+    }
 }
 
 /// The routed experts of an MoE model, the same in every layer.

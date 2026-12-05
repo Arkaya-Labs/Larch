@@ -659,17 +659,19 @@ fn json_type(v: &Value) -> &'static str {
 }
 
 /// The format family for a model architecture (`ModelConfig.arch` or GGUF `general.architecture`),
-/// unless config.toml names one. Qwen 3.5 (`qwen35`, `qwen35moe`) writes the Qwen format with the
-/// XML body (`xml_body`). Mistral GGUFs say `llama`, so Mistral needs the override. `None`
-/// for an architecture with no row and no override, or an override that names no family: that
-/// model's chats run without tools.
+/// unless config.toml names one. Qwen 3.5 (`qwen35`, `qwen35moe`) and Qwen 4 (`qwen4`, GGUF
+/// `qwen4exp`) write the Qwen format with the XML body (`xml_body`). Mistral GGUFs say `llama`, so
+/// Mistral needs the override. `None` for an architecture with no row and no override, or an
+/// override that names no family: that model's chats run without tools.
 pub fn family_for(arch: &str, config_override: Option<&str>) -> Option<Family> {
     match config_override
         .unwrap_or(arch)
         .to_ascii_lowercase()
         .as_str()
     {
-        "qwen2" | "qwen3" | "qwen3moe" | "qwen35" | "qwen35moe" => Some(Family::Qwen3),
+        "qwen2" | "qwen3" | "qwen3moe" | "qwen35" | "qwen35moe" | "qwen4" | "qwen4exp" => {
+            Some(Family::Qwen3)
+        }
         "llama" | "llama3" => Some(Family::Llama3),
         "mistral" => Some(Family::Mistral),
         _ => None,
@@ -693,7 +695,7 @@ mod tests {
     #[test]
     fn qwen_35_ggufs_take_the_qwen_format() {
         // #369: a Qwen 3.5 chat ran with no tools.
-        for arch in ["qwen35", "qwen35moe"] {
+        for arch in ["qwen35", "qwen35moe", "qwen4", "qwen4exp"] {
             assert_eq!(family_for(arch, None), Some(Family::Qwen3), "{arch}");
         }
     }

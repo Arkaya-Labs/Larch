@@ -3752,9 +3752,11 @@ fn loads(t: &TensorInfo) -> bool {
 
 /// Whether the engine built for `backend` loads tensor `t`'s type: Q2_K only as routed experts
 /// (`larch repack`'s) and only where CUDA or the CPU runs them; no GPU has a Q2_K kernel for the
-/// other matrices, and Metal and HIP refuse Q2_K at load (`no_weights`).
+/// other matrices, and Metal and HIP refuse Q2_K at load (`no_weights`). bf16 only where the
+/// loader copies it ([`gguf::loads_bf16`]).
 fn loads_on(t: &TensorInfo, backend: &str) -> bool {
-    gguf::dtype(t.ggml_type).is_ok_and(|d| {
+    let bf16 = t.ggml_type == gguf::BF16 && gguf::loads_bf16(&t.name);
+    bf16 || gguf::dtype(t.ggml_type).is_ok_and(|d| {
         d != larch_kernels::DType::Q2K
             || (t.name.ends_with("_exps.weight") && matches!(backend, "cuda" | "cpu"))
     })
@@ -4493,21 +4495,26 @@ mod tests {
         }
     }
 
-    /// The MTP layer's bf16 routers (bartowski's Qwen3.5 35B) do not make the model unrunnable;
-    /// a bf16 tensor in the trunk does.
+    /// The MTP layer's bf16 routers (bartowski's Qwen3.5 35B) and Qwen 4's bf16 indexer and head
+    /// mix do not make the model unrunnable; a bf16 tensor elsewhere in the trunk does.
     #[test]
     fn bf16_in_the_mtp_layer_still_runs() {
-        let arch = larch_model::Arch::Qwen35Moe;
-        let mut g = Gguf::parse(&larch_model::tiny::gguf_mtp(arch, 3)).unwrap();
-        assert!(g.tensors.iter().any(|t| t.ggml_type == 30));
-        assert!(runnable(&g));
-        let i = g
-            .tensors
-            .iter()
-            .position(|t| t.name.starts_with("blk.0."))
-            .unwrap();
-        g.tensors[i].ggml_type = 30;
-        assert!(!runnable(&g));
+        use larch_model::{Arch, tiny};
+        for file in [
+            tiny::gguf_mtp(Arch::Qwen35Moe, 3),
+            tiny::gguf(Arch::Qwen4, 3),
+        ] {
+            let mut g = Gguf::parse(&file).unwrap();
+            assert!(g.tensors.iter().any(|t| t.ggml_type == 30));
+            assert!(runnable(&g));
+            let i = g
+                .tensors
+                .iter()
+                .position(|t| t.name.starts_with("blk.0."))
+                .unwrap();
+            g.tensors[i].ggml_type = 30;
+            assert!(!runnable(&g));
+        }
     }
 
     /// A receipt an agent sends reaches the UI as the chat's `memorySaved` event, with the

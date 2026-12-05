@@ -92,13 +92,7 @@ impl Transformer {
             .fold(0, |a, t| {
                 let side = t.name.contains("ffn_gate_inp");
                 let n = t.dims.iter().fold(1u64, |a, &d| a.saturating_mul(d));
-                // bf16 (GGML type 30) has no DType, so the header leaves it at 0 bytes.
-                let raw = if t.ggml_type == 30 {
-                    n.saturating_mul(2)
-                } else {
-                    t.bytes
-                };
-                a.saturating_add(raw)
+                a.saturating_add(t.bytes)
                     .saturating_add(if side { n.saturating_mul(2) } else { 0 })
             })
     }
@@ -638,8 +632,8 @@ mod tests {
         let (mut want, mut bf16) = (0, 0);
         for t in g.tensors.iter().filter(|t| t.name.starts_with(&at)) {
             let n: u64 = t.dims.iter().product();
-            bf16 += u32::from(t.ggml_type == 30);
-            want += if t.ggml_type == 30 { 2 * n } else { t.bytes };
+            bf16 += u32::from(t.ggml_type == gguf::BF16);
+            want += t.bytes;
             want += if t.name.contains("ffn_gate_inp") {
                 2 * n
             } else {

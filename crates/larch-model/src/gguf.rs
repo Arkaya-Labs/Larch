@@ -129,6 +129,15 @@ const GGML_TYPES: [(u32, DType); 10] = [
     (14, DType::Q6K),
 ];
 
+/// GGML's bf16 type id: no op takes it, but a loader converts the tensors [`loads_bf16`] names.
+pub const BF16: u32 = 30;
+
+/// Whether a loader reads tensor `name` in bf16: Qwen 4's indexer projections and head mix, as
+/// side copies (an MTP block's bf16 routers are its drafter's, outside the trunk).
+pub fn loads_bf16(name: &str) -> bool {
+    name.contains(".indexer.") || name.starts_with("output_hc_")
+}
+
 /// The larch dtype of a GGML type id, or `UnsupportedQuant`.
 pub fn dtype(ggml_type: u32) -> Result<DType, LoadError> {
     GGML_TYPES
@@ -278,6 +287,8 @@ impl Gguf {
                     .checked_mul(t.block_bytes())
                     .ok_or(bad)?,
                 Ok(_) => return Err(bad),
+                // bf16, which only a loader's float side copies read (`loads_bf16`).
+                Err(_) if ggml_type == BF16 => elems.checked_mul(2).ok_or(bad)?,
                 Err(_) => 0, // unknown types are rejected when the model asks for the tensor
             };
             tensors.push(TensorInfo {

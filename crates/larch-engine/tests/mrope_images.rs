@@ -2,7 +2,8 @@
 //! Qwen3-VL projector. The engine lays out M-RoPE positions from each row's KV index and the image's
 //! grid; a forward pass written out here with llama.cpp's layout (mtmd's helpers: the image's rows at
 //! (p0, p0 + y, p0 + x), the text after it from p0 + max(nx, ny)) gives the engine's logprobs, and
-//! the image's rows one position each (InternVL's layout) does not.
+//! the image's rows one position each (InternVL's layout) does not. Qwen 4 the same, its image rows
+//! read by its n-gram table as images and its sparse attention's pooled keys roped as the rows are.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,10 +13,17 @@ use larch_kernels::{Buffer, CPU, DType, Device, KvPool, Stream, Tensor};
 use larch_model::projector::{ImagePixels, ProjectorConfig};
 use larch_model::qwen_vision::{QwenPixels, QwenVision};
 use larch_model::vision::{IMAGE_TOKEN, Image, image_tokens};
-use larch_model::{Arch, EmbedRun, Model, StateBatch, StepBatch, Transformer, tiny};
+use larch_model::{
+    Arch, EmbedRun, HostRows, IMAGE_CONTEXT, Model, StateBatch, StepBatch, Transformer,
+    context_rows, tiny,
+};
 use larch_records::knob_id;
 
 fn files() -> (PathBuf, PathBuf) {
+    files_of(Arch::Qwen35)
+}
+
+fn files_of(arch: Arch) -> (PathBuf, PathBuf) {
     let dir = std::env::temp_dir();
     // One pair per test: tests run in parallel and would rewrite each other's files.
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -26,7 +34,7 @@ fn files() -> (PathBuf, PathBuf) {
     );
     let model = dir.join(format!("larch-mrope-tiny-{id}.gguf"));
     let mmproj = dir.join(format!("larch-mrope-mmproj-{id}.gguf"));
-    std::fs::write(&model, tiny::gguf(Arch::Qwen35, 5)).unwrap();
+    std::fs::write(&model, tiny::gguf(arch, 5)).unwrap();
     std::fs::write(&mmproj, tiny::Projector::qwen(tiny::D as u32, 5).gguf()).unwrap();
     (model, mmproj)
 }
@@ -185,6 +193,24 @@ fn reference(
         table: Tensor::new(&embd, 0, DType::F32, &[n, d]).unwrap(),
         ids,
     };
+    // Qwen 4's host rows: its n-gram context (an image row as an image) and the planes of each
+    // row's block start, as the engine stages them.
+    let all: Vec<i32> = (tokens.iter())
+        .map(|&t| match t {
+            t if t & IMAGE_TOKEN != 0 => IMAGE_CONTEXT,
+            t => t as i32,
+        })
+        .collect();
+    let block = m.pool_block().max(1);
+    let pooled: Vec<[i32; 4]> = (0..r as usize)
+        .map(|p| (p + 1).checked_sub(block).map_or([0; 4], &positions))
+        .collect();
+    let context = context_rows(&all, 0..r as usize, m.context_tokens());
+    let host = HostRows {
+        context: &context,
+        pooled: &pooled,
+    };
+    m.host_rows(&s, &host).unwrap();
     m.forward_embeds(&s, &batch, Some(&state), &pool, &out, None, &[run])
         .unwrap();
     let mut host = vec![0f32; (r * vocab) as usize];
@@ -207,6 +233,11 @@ fn image_rows_take_their_grid_positions() {
     grid_positions(10, 6, None, None);
 }
 
+#[test]
+fn qwen4_image_rows_take_their_grid_positions() {
+    grid_positions_of(Arch::Qwen4, 10, 6, None, None);
+}
+
 /// An image-only prompt one row past a 64-row prefill chunk: a 13 x 5 grid of rows, 65. Its last
 /// image row runs as a decode row, and keeps its grid position as the rows prefilled before it do.
 #[test]
@@ -219,7 +250,17 @@ fn a_last_image_row_decoded_keeps_its_grid_position() {
 /// sequential positions. The image is the palette's 8 rows on a 4 x 2 grid, or a PNG of a `grid`
 /// of rows.
 fn grid_positions(before: usize, after: usize, chunk: Option<u32>, grid: Option<(u32, u32)>) {
-    let (model, mmproj) = files();
+    grid_positions_of(Arch::Qwen35, before, after, chunk, grid);
+}
+
+fn grid_positions_of(
+    arch: Arch,
+    before: usize,
+    after: usize,
+    chunk: Option<u32>,
+    grid: Option<(u32, u32)>,
+) {
+    let (model, mmproj) = files_of(arch);
     let mut o = EngineOptions::new(model.clone(), CPU);
     o.mmproj = Some(mmproj.clone());
     o.max_context = 512;

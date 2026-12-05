@@ -975,7 +975,7 @@ fn side_only<'a>(g: &'a Gguf, c: &ModelConfig) -> impl Iterator<Item = &'a gguf:
     g.tensors.iter().filter(move |t| {
         let float = matches!(gguf::dtype(t.ggml_type), Ok(DType::F32 | DType::F16));
         // Qwen 4's bf16 matrices, which `side` takes there.
-        let wide = float || t.ggml_type == 30;
+        let wide = float || t.ggml_type == gguf::BF16;
         let Some((i, rest)) = t.name.strip_prefix("blk.").and_then(|r| r.split_once('.')) else {
             let head = matches!(
                 t.name.as_str(),
@@ -1995,10 +1995,9 @@ impl Transformer {
         // trunk's trainer reads no bf16, so only that block may.
         let mtp_blk = format!("blk.{n}.");
         // Qwen 4 keeps its indexer projections and head mix in bf16.
-        let q4_bf16 =
-            |name: &str| q4 && (name.contains(".indexer.") || name.starts_with("output_hc_"));
         let bf16 = |name: &str, ty: u32| {
-            ty == 30 && ((nextn && name.starts_with(&mtp_blk)) || q4_bf16(name))
+            ty == gguf::BF16
+                && ((nextn && name.starts_with(&mtp_blk)) || (q4 && gguf::loads_bf16(name)))
         };
         // Rows `r0..r0 + rows` of the float matrix `name`, as an f16 side copy.
         let side_rows = |name: &str, shape: &[i64], r0: i64, rows: i64| -> Result<W, LoadError> {

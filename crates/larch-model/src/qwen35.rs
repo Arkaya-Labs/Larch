@@ -468,7 +468,7 @@ impl Transformer {
         // As the loader's `proj` and `side` take them.
         // Float (and Qwen 4's bf16) matrices, which the loader copies to f16.
         let float = |t: &&gguf::TensorInfo| {
-            t.ggml_type == 30
+            t.ggml_type == gguf::BF16
                 || gguf::dtype(t.ggml_type).is_ok_and(|t| matches!(t, DType::F32 | DType::F16))
         };
         let q4 = c.arch == Arch::Qwen4;
