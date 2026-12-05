@@ -994,29 +994,56 @@ pub fn ple_gate(
     check(unsafe { sys::larch_ple_gate(s.raw, &x, &k, &v, &wk, &wq, &wc, eps, &o) })
 }
 
-/// QSA's pooled keys: `out[i]` (f16 `[n, 1, head_dim]`) = rmsnorm(mean of the index pool's keys at
-/// `members[i]` (i32 `[n, block]`)) * `w`; an all-negative row gives zeros.
+/// QSA's index writes (larch.h `larch_qsa_write`): `raw` (f16 `[rows, 1, head_dim]`) into k of the
+/// index's head `head` at each row's slot, and `pooled` into v where the slot ends a block of `block`.
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_write(
+    s: &Stream,
+    index: &KvPool,
+    layer: u32,
+    head: u32,
+    block: u32,
+    raw: Option<&Tensor>,
+    pooled: Option<&Tensor>,
+    slots: &Tensor,
+) -> Result<(), KError> {
+    let (p, r, o, sl) = (
+        index.raw(s, layer)?,
+        on_opt(s, raw)?,
+        on_opt(s, pooled)?,
+        on(s, slots)?,
+    );
+    // SAFETY: see the module docs; the pool buffers hold every layer (KvPool::raw).
+    check(unsafe { sys::larch_qsa_write(s.raw, &p, head, block, ptr(&r), ptr(&o), &sl) })
+}
+
+/// QSA's pooled keys (larch.h `larch_qsa_pool`): at each row whose slot ends a block of `block`,
+/// rmsnorm(mean of the block's keys in the index's head `head`) * `w`; zeros at every other row.
+#[allow(clippy::too_many_arguments)]
 pub fn qsa_pool(
     s: &Stream,
     index: &KvPool,
     layer: u32,
-    members: &Tensor,
+    head: u32,
+    block: u32,
+    slots: &Tensor,
     w: &Tensor,
     eps: f32,
     out: &Tensor,
 ) -> Result<(), KError> {
-    let (p, m, w, o) = (
+    let (p, sl, w, o) = (
         index.raw(s, layer)?,
-        on(s, members)?,
+        on(s, slots)?,
         on(s, w)?,
         written(s, out)?,
     );
     // SAFETY: see the module docs; the pool buffers hold every layer (KvPool::raw).
-    check(unsafe { sys::larch_qsa_pool(s.raw, &p, &m, &w, eps, &o) })
+    check(unsafe { sys::larch_qsa_pool(s.raw, &p, head, block, &sl, &w, eps, &o) })
 }
 
-/// QSA's attention (larch.h `larch_qsa_attn`): spans from `q_start_pos` with `lens` = q_lens, or
-/// one decode row per sequence with `lens` = seq_lens when `q_start_pos` is `None`.
+/// QSA's attention (larch.h `larch_qsa_attn`) over the index's head `head`: spans from `q_start_pos`
+/// with `lens` = q_lens, or one decode row per sequence with `lens` = seq_lens when `q_start_pos` is
+/// `None`.
 #[allow(clippy::too_many_arguments)]
 pub fn qsa_attn(
     s: &Stream,
@@ -1026,6 +1053,7 @@ pub fn qsa_attn(
     index: &KvPool,
     layer: u32,
     index_layer: u32,
+    head: u32,
     block_table: &Tensor,
     q_start_pos: Option<&Tensor>,
     lens: &Tensor,
@@ -1054,6 +1082,7 @@ pub fn qsa_attn(
             &iq,
             &p,
             &ip,
+            head,
             &bt,
             ptr(&st),
             &l,

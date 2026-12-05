@@ -380,19 +380,22 @@ struct ple_gate_checked {
 ple_gate_checked check_ple_gate(const sizer&, const larch_tensor* x, const larch_tensor* key,
                                 const larch_tensor* value, const larch_tensor* wk, const larch_tensor* wq,
                                 const larch_tensor* wc, const larch_tensor* out);
-// qsa_pool: k is the index pool's layer of keys.
-struct qsa_pool_checked {
-  meta k, members, w, out;
+// qsa_write and qsa_pool: k and v are the index pool layer's head `head`, [slots, head_dim]; the raw and pooled
+// rows (null buf when absent) and the slots.
+struct qsa_checked {
+  meta k, v, raw, pooled, slots, w, out;
 };
-qsa_pool_checked check_qsa_pool(const sizer&, const larch_kv_pool* index, const larch_tensor* members,
-                                const larch_tensor* w, const larch_tensor* out);
-// qsa_attn: attn_checked's (start null in the decode form) plus the index query and the index pool's pooled keys.
+qsa_checked check_qsa_write(const sizer&, const larch_kv_pool* index, uint32_t head, uint32_t block,
+                            const larch_tensor* raw, const larch_tensor* pooled, const larch_tensor* slots);
+qsa_checked check_qsa_pool(const sizer&, const larch_kv_pool* index, uint32_t head, uint32_t block,
+                           const larch_tensor* slots, const larch_tensor* w, const larch_tensor* out);
+// qsa_attn: attn_checked's (start null in the decode form) plus the index query and the head's pooled keys.
 struct qsa_attn_checked {
   attn_checked attn;
   meta iq, pooled;
 };
 qsa_attn_checked check_qsa_attn(const sizer&, const larch_tensor* q, const larch_tensor* iq,
-                                const larch_kv_pool* pool, const larch_kv_pool* index,
+                                const larch_kv_pool* pool, const larch_kv_pool* index, uint32_t head,
                                 const larch_tensor* block_table, const larch_tensor* q_start_pos,
                                 const larch_tensor* lens, uint32_t block, uint32_t top_blocks,
                                 const larch_tensor* out);

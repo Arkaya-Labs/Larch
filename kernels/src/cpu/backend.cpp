@@ -287,11 +287,13 @@ larch_status hc_mix(larch_stream*, const larch_tensor*, const larch_tensor*, con
 larch_status hc_post(larch_stream*, const larch_tensor*, const larch_tensor*, const larch_tensor*);
 larch_status ple_gate(larch_stream*, const larch_tensor*, const larch_tensor*, const larch_tensor*, const larch_tensor*,
                        const larch_tensor*, const larch_tensor*, float, const larch_tensor*);
-larch_status qsa_pool(larch_stream*, const larch_kv_pool*, const larch_tensor*, const larch_tensor*, float,
-                       const larch_tensor*);
+larch_status qsa_write(larch_stream*, const larch_kv_pool*, uint32_t, uint32_t, const larch_tensor*,
+                        const larch_tensor*, const larch_tensor*);
+larch_status qsa_pool(larch_stream*, const larch_kv_pool*, uint32_t, uint32_t, const larch_tensor*,
+                       const larch_tensor*, float, const larch_tensor*);
 larch_status qsa_attn(larch_stream*, const larch_tensor*, const larch_tensor*, const larch_kv_pool*,
-                       const larch_kv_pool*, const larch_tensor*, const larch_tensor*, const larch_tensor*, uint32_t,
-                       uint32_t, float, const larch_tensor*);
+                       const larch_kv_pool*, uint32_t, const larch_tensor*, const larch_tensor*, const larch_tensor*,
+                       uint32_t, uint32_t, float, const larch_tensor*);
 // fast_cpu.cpp (lane c1)
 larch_status fast_mmvq_id(larch_stream*, const larch_tensor*, const larch_tensor*, const larch_tensor*,
                            const larch_tensor*, const larch_tensor*, const larch_tensor*);
@@ -384,6 +386,7 @@ static constexpr vv_ops table = {
     .hc_mix = cpu::hc_mix,
     .hc_post = cpu::hc_post,
     .ple_gate = cpu::ple_gate,
+    .qsa_write = cpu::qsa_write,
     .qsa_pool = cpu::qsa_pool,
     .qsa_attn = cpu::qsa_attn,
 };

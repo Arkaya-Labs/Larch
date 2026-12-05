@@ -134,7 +134,10 @@ static std::vector<op> with_bad_pools(std::vector<op> ops) {
   for (size_t i = 0, n = ops.size(); i < n; ++i) {
     const bool pooled = std::any_of(ops[i].args.begin(), ops[i].args.end(), [](const arg& a) { return a.free == POOL; });
     if (ops[i].bad || !pooled) continue;
+    // The index ops read one head of the pool's rows, of any count: three heads are no fault there.
+    const bool one_head = ops[i].name.rfind("qsa_write", 0) == 0 || ops[i].name.rfind("qsa_pool", 0) == 0;
     for (const auto& [what, rule] : rules) {
+      if (one_head && std::string(what) == "n_kv_heads 3") continue;
       op o = ops[i];
       o.name += std::string(", ") + what;
       o.bad = true;
@@ -165,7 +168,10 @@ static std::vector<op> with_bad_states(std::vector<op> ops) {
   };
   for (size_t i = 0, n = ops.size(); i < n; ++i) {
     if (ops[i].bad) continue;
+    // The index ops read one head of the pool's rows, of any count: three heads are no fault there.
+    const bool one_head = ops[i].name.rfind("qsa_write", 0) == 0 || ops[i].name.rfind("qsa_pool", 0) == 0;
     for (const auto& [what, rule] : rules) {
+      if (one_head && std::string(what) == "n_kv_heads 3") continue;
       op o = ops[i];
       o.name += std::string(", ") + what;
       o.bad = true;
@@ -417,28 +423,41 @@ static const std::vector<op> OPS = with_bad_pools({
      [](larch_stream* s, const larch_tensor* const* t) {
        return lacking(larch_ple_gate(s, t[0], t[1], t[2], t[3], t[4], t[5], 1e-6f, t[6]));
      }},
-    {"qsa_pool", {{{1, 4}, I32, 0, DIM1}, {{32}, F32}, {{1, 1, 32}, F16}, {{1}, KV, 0, POOL}},
+    // QSA's index is f16 only: its pool argument allows F16 alone. Slot 3 ends a block of 4.
+    {"qsa_write", {{{1, 1, 32}, F16 | OPT}, {{1, 1, 32}, F16 | OPT}, {{1}, I32, 3}, {{1}, F16, 0, POOL}},
      [](larch_stream* s, const larch_tensor* const* t) {
-       return lacking_on(t[3], larch_qsa_pool(s, pool(t[3]), t[0], t[1], 1e-6f, t[2]));
+       return lacking(larch_qsa_write(s, pool(t[3]), 0, 4, t[0], t[1], t[2]));
      }},
+    {"qsa_pool", {{{1}, I32, 3}, {{32}, F32}, {{1, 1, 32}, F16}, {{1}, F16, 0, POOL}},
+     [](larch_stream* s, const larch_tensor* const* t) {
+       return lacking(larch_qsa_pool(s, pool(t[3]), 0, 4, t[0], t[1], 1e-6f, t[2]));
+     }},
+    {"qsa_pool, head past the pool's", {{{1}, I32, 3}, {{32}, F32}, {{1, 1, 32}, F16}, {{1}, F16, 0, POOL}},
+     [](larch_stream* s, const larch_tensor* const* t) {
+       return larch_qsa_pool(s, pool(t[3]), 1, 4, t[0], t[1], 1e-6f, t[2]);
+     },
+     true},
+    {"qsa_pool, block not dividing block_tokens", {{{1}, I32, 3}, {{32}, F32}, {{1, 1, 32}, F16}, {{1}, F16, 0, POOL}},
+     [](larch_stream* s, const larch_tensor* const* t) {
+       return larch_qsa_pool(s, pool(t[3]), 0, 3, t[0], t[1], 1e-6f, t[2]);
+     },
+     true},
     {"qsa_attn",
-     {{{1, 2, 32}, F16}, {{1, 1, 32}, F16, 0, DIM1}, {{1}, KV, 0, POOL}, {{1, 1}, I32, 0, DIM1}, {{1}, I32, 1},
+     {{{1, 2, 32}, F16}, {{1, 1, 32}, F16, 0, DIM1}, {{1}, F16, 0, POOL}, {{1, 1}, I32, 0, DIM1}, {{1}, I32, 1},
       {{1, 2, 32}, F16}},
      [](larch_stream* s, const larch_tensor* const* t) {
-       return lacking_on(t[2], larch_qsa_attn(s, t[0], t[1], pool(t[2]), pool(t[2]), t[3], nullptr, t[4], 4, 2, 0.35f,
-                                              t[5]));
+       return lacking(larch_qsa_attn(s, t[0], t[1], pool(t[2]), pool(t[2]), 0, t[3], nullptr, t[4], 4, 2, 0.35f, t[5]));
      }},
     {"qsa_attn, spans",
-     {{{2, 2, 32}, F16}, {{2, 1, 32}, F16, 0, DIM1}, {{1}, KV, 0, POOL}, {{1, 1}, I32, 0, DIM1}, {{1}, I32},
+     {{{2, 2, 32}, F16}, {{2, 1, 32}, F16, 0, DIM1}, {{1}, F16, 0, POOL}, {{1, 1}, I32, 0, DIM1}, {{1}, I32},
       {{1}, I32, 2}, {{2, 2, 32}, F16}},
      [](larch_stream* s, const larch_tensor* const* t) {
-       return lacking_on(t[2], larch_qsa_attn(s, t[0], t[1], pool(t[2]), pool(t[2]), t[3], t[4], t[5], 4, 2, 0.35f,
-                                              t[6]));
+       return lacking(larch_qsa_attn(s, t[0], t[1], pool(t[2]), pool(t[2]), 0, t[3], t[4], t[5], 4, 2, 0.35f, t[6]));
      }},
     {"qsa_attn, block 0",
-     {{{1, 2, 32}, F16}, {{1, 1, 32}, F16}, {{1}, KV, 0, POOL}, {{1, 1}, I32}, {{1}, I32, 1}, {{1, 2, 32}, F16}},
+     {{{1, 2, 32}, F16}, {{1, 1, 32}, F16}, {{1}, F16, 0, POOL}, {{1, 1}, I32}, {{1}, I32, 1}, {{1, 2, 32}, F16}},
      [](larch_stream* s, const larch_tensor* const* t) {
-       return larch_qsa_attn(s, t[0], t[1], pool(t[2]), pool(t[2]), t[3], nullptr, t[4], 0, 2, 0.35f, t[5]);
+       return larch_qsa_attn(s, t[0], t[1], pool(t[2]), pool(t[2]), 0, t[3], nullptr, t[4], 0, 2, 0.35f, t[5]);
      },
      true},
     {"add", {{{1, 256}, F32}, {{1, 256}, F16}, {{1, 256}, F32}},
