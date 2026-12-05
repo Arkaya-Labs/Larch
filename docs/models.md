@@ -23,8 +23,11 @@ DeepSeek and gpt-oss are not supported yet. If you'd like one added,
 Larch loads tensors in F32, F16, Q8_0, Q6_K, Q5_K, Q5_0, Q4_K, Q4_0, Q3_K and Q2_K, so files sold as
 Q4_K_M, Q5_K_M, Q6_K, Q8_0, Q3_K_M and similar load. Q4_K_M is the format most testing happens on.
 
-BF16, Q4_1, Q5_1, the IQ formats and MXFP4 are not supported. A file that uses one of them is refused
-when it loads, with a message naming the type.
+IQ4_NL, IQ4_XS and IQ3_S load on NVIDIA GPUs and the CPU backend, so files such as Unsloth's UD-IQ4_XS
+and UD-IQ4_NL run there. Apple and AMD GPUs refuse them for now.
+
+BF16, Q4_1, Q5_1, the other IQ formats (IQ3_XXS, IQ2 and IQ1) and MXFP4 are not supported. A file that
+uses one of them is refused when it loads, with a message naming the type.
 
 ## Where to get models
 

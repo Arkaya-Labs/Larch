@@ -6,6 +6,7 @@
 # small = CPU checks of the driver; tokenizer = the tokenizer merge gate; r4 = requirement-R4 coverage;
 # parity = the small-model parity gate (m8 is m4's model at another quantization, with its tokenizer);
 # decider = the separate small model the agent's score router asks for a tool choice.
+# iquant = a real file for the i-quant kernels: m13's model with IQ3_S expert gate/up and IQ4_XS expert down.
 # catalog = the models the installer offers to download (scripts/release-manifest.py signs them into the
 # release manifest): each needs a pinned revision, the machine memory it is offered at (min_mem_gb) and
 # its upstream license. min_mem_gb sits 1 GiB under the memory size it is meant for (7 for an 8 GB
@@ -132,3 +133,11 @@ min_mem_gb = 23
 license_url = "https://huggingface.co/Qwen/Qwen3.5-35B-A3B/blob/2508b2437e382c605eb0fc52b83f5545960f6b4a/LICENSE"
 display = "Qwen3.5 35B A3B"
 note = "Needs about 18 GB of GPU memory (a 24 GB Mac has 19): the model the agent is tuned on, at 3-bit."
+
+[m17]
+repo = "unsloth/Qwen3.5-35B-A3B-GGUF"
+file = "Qwen3.5-35B-A3B-UD-IQ4_XS.gguf"
+sha256 = "745def087c9ec34d12a94eb9b31eb52dba958b36def510b7e8f6f2e6bf1be123"
+size = 17486174848
+use = ["iquant"]
+revision = "bc014a17be43adabd7066b7a86075ff935c6a4e2"

@@ -3,7 +3,8 @@
 // dtype the sequence's ops take. LARCH_TEST_DEVICE picks the device as in ops.cpp: unset, GPU 0 when there is one,
 // else the CPU reference; -2 is the CPU device. A GPU may answer a fused call UNSUPPORTED (larch.h) only where it
 // cannot reproduce the sequence's bytes, so a refusal is counted and printed for a case the caller marks `may_refuse`
-// (CUDA's by-design refusals: gate and up of different dtypes or strides, more than 8 rows where a gemm is replaced)
+// (CUDA's by-design refusals: gate and up of different dtypes or strides, more than 8 rows where a gemm is replaced,
+// an IQ quant as a dense projection: shared expert, gdn_in, proj_add)
 // and on a GPU whose backend refuses fused calls wholesale (HIP and Metal have none; CUDA's H2 decoder on sm_86/89
 // refuses the mmvq-based ones), and fails anywhere else. No bias: no fused entry takes one.
 #define _CRT_SECURE_NO_WARNINGS  // std::getenv on MSVC
@@ -131,7 +132,10 @@ static const int64_t ROWS[] = {1, 2, 3, 4, 8, 16, 32};
 // The model dims the entries run at: the defaults, then main's edge passes (k = 288 on the 32-weight-block quants,
 // 64 experts top-8, an odd N).
 static int64_t D = 512, EF = 256, SF = 256, EXPERTS = 8, SLOTS = 4;
-static const larch_dtype QUANTS32[] = {LARCH_Q8_0, LARCH_Q4_0, LARCH_Q5_0};  // 32-weight blocks: k = 288 fits
+// 32-weight blocks: k = 288 fits
+static const larch_dtype QUANTS32[] = {LARCH_Q8_0, LARCH_Q4_0, LARCH_Q5_0, LARCH_IQ4_NL};
+// The IQ quants, which CUDA decodes as routed experts only: a dense projection of them may be refused.
+static bool iq(int t) { return t >= LARCH_IQ4_NL; }
 
 // Entry 1: gate and up of the chosen experts, then silu_mul.
 static void moe_gate_up(larch_dtype gt, larch_dtype ut, int64_t rows) {
@@ -205,7 +209,7 @@ static void moe_down(larch_dtype dt, int shared, int64_t rows) {
   if (u == LARCH_OK) u = larch_add(st, &want, &t, &want);
   const larch_status f =
       larch_fused_moe_down(st, &dw, &act, &id, &wt, sh ? &sw : nullptr, sh ? &sa : nullptr, sh ? &sg : nullptr, &x);
-  judge(name, f, u, fetch(want), fetch(x));
+  judge(name, f, u, fetch(want), fetch(x), sh && iq(shared));
   release();
 }
 
@@ -261,7 +265,7 @@ static void moe_in(int shared, int64_t rows) {
   const auto all = [&](const std::vector<larch_tensor>& t) {
     return sh ? concat({&t[0], &t[1], &t[2], &t[3], &t[4], &t[5]}) : concat({&t[0], &t[1], &t[2], &t[3]});
   };
-  judge(name, f, us, all(want), all(got), rows > 8);  // the router's gemm
+  judge(name, f, us, all(want), all(got), rows > 8 || (sh && iq(shared)));  // the router's gemm
   release();
 }
 
@@ -295,7 +299,8 @@ static void gdn_in(larch_dtype wq, larch_dtype wa, int64_t rows) {
                                     : larch_mmvq(st, ws[i], &want[0], nullptr, &want[1 + i]);
   const larch_status f = fused();
   judge(name, f, us, concat({&want[0], &want[1], &want[2], &want[3], &want[4]}),
-        concat({&got[0], &got[1], &got[2], &got[3], &got[4]}), wa == LARCH_F16 && rows > 8);  // alpha's gemm
+        concat({&got[0], &got[1], &got[2], &got[3], &got[4]}),
+        (wa == LARCH_F16 && rows > 8) || iq(wq) || iq(wa));  // alpha's gemm
   release();
 }
 
@@ -317,7 +322,7 @@ static void proj_add(larch_dtype t, int gate, int64_t rows) {
   if (us == LARCH_OK) us = larch_mmvq(st, &w, gate ? &g : &in, nullptr, &tt);
   if (us == LARCH_OK) us = larch_add(st, &want, &tt, &want);
   const larch_status f = larch_fused_proj_add(st, &w, &in, gp, &x);
-  judge(name, f, us, fetch(want), fetch(x));
+  judge(name, f, us, fetch(want), fetch(x), iq(t));
   release();
 }
 

@@ -314,6 +314,44 @@ fn q2_k_tensors_load_and_run() {
     assert!(Gguf::parse(&file[..at + 83]).is_err());
 }
 
+/// GGML types 20, 23 and 21 are IQ4_NL, IQ4_XS and IQ3_S (Unsloth's UD files): 18 bytes per 32
+/// weights, 136 and 110 per 256, each with its f16 d first; loaded and used on the CPU reference.
+#[test]
+fn iq_tensors_load_and_run() {
+    for (ty, dt, block, bytes_per) in [
+        (20u32, DType::IQ4NL, 32usize, 18usize),
+        (23, DType::IQ4XS, 256, 136),
+        (21, DType::IQ3S, 256, 110),
+    ] {
+        assert_eq!(gguf::dtype(ty), Ok(dt));
+        assert_eq!(gguf::ggml_type(dt), Some(ty));
+        // output.weight in dt: bytes from an LCG, d 2^-7 in every block.
+        let mut seed = u64::from(ty);
+        let mut w = vec![0u8; 256 * 256 / block * bytes_per];
+        for b in w.iter_mut() {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *b = (seed >> 33) as u8;
+        }
+        w.chunks_mut(bytes_per)
+            .for_each(|b| b[..2].copy_from_slice(&0x2000u16.to_le_bytes()));
+        let bytes = edit(Arch::Llama, |_, t| {
+            let out = t.iter_mut().find(|e| e.0 == "output.weight").unwrap();
+            (out.2, out.3) = (ty, w.clone());
+        });
+        let g = Gguf::parse(&bytes).unwrap();
+        assert_eq!(g.tensor("output.weight").unwrap().bytes, w.len() as u64);
+        let name = format!("iq{ty}");
+        let logits = prefill7(&bytes, &name);
+        assert!(logits.iter().all(|x| x.is_finite()), "{dt:?}");
+        assert_ne!(
+            logits,
+            prefill7(&tiny::gguf(Arch::Llama, 1), &format!("{name}-base"))
+        );
+    }
+}
+
 /// `bytes` with tensor `name`'s data offset (relative to the data section) set to `to`.
 fn set_offset(bytes: &mut [u8], name: &str, to: u64) {
     let at = bytes

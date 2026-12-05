@@ -5,6 +5,7 @@
 #include <cstring>
 #include <limits>
 
+#include "common/iq_tables.h"
 #include "cpu/cpu.h"
 
 namespace cpu {
@@ -24,6 +25,9 @@ type_info info(larch_dtype t) {
     case LARCH_FP8_E4M3: return {1, 1};
     case LARCH_Q3_K: return {256, 110};
     case LARCH_Q2_K: return {256, 84};
+    case LARCH_IQ4_NL: return {32, 18};
+    case LARCH_IQ4_XS: return {256, 136};
+    case LARCH_IQ3_S: return {256, 110};
   }
   throw bad_arg("unknown dtype " + std::to_string(int(t)));
 }
@@ -188,6 +192,49 @@ static void q3_k(const uint8_t* b, float* y) {
     }
 }
 
+static constexpr int8_t KVALUES_IQ4NL[16] = {LARCH_KVALUES_IQ4NL};
+static constexpr uint32_t IQ3S_GRID[512] = {LARCH_IQ3S_GRID};
+
+// d, then 16 bytes: low nibbles index elements 0-15, high ones 16-31.
+static void iq4_nl(const uint8_t* b, float* y) {
+  const float d = half(b);
+  for (int j = 0; j < 16; ++j) {
+    y[j] = d * float(KVALUES_IQ4NL[b[2 + j] & 0xF]);
+    y[j + 16] = d * float(KVALUES_IQ4NL[b[2 + j] >> 4]);
+  }
+}
+
+// d, scales_h, scales_l[4], then 8 runs of IQ4_NL's 16 bytes, run i scaled by d (6-bit scale i - 32): its low 4 bits
+// from scales_l[i / 2] (high nibble for odd i), its top 2 from bits 2 i of scales_h.
+static void iq4_xs(const uint8_t* b, float* y) {
+  const float d = half(b);
+  const int sh = u16(b + 2);
+  for (int i = 0; i < 8; ++i, y += 32) {
+    const float dl = d * float(((b[4 + i / 2] >> 4 * (i % 2) & 0xF) | (sh >> 2 * i & 3) << 4) - 32);
+    const uint8_t* q = b + 8 + 16 * i;
+    for (int j = 0; j < 16; ++j) {
+      y[j] = dl * float(KVALUES_IQ4NL[q[j] & 0xF]);
+      y[j + 16] = dl * float(KVALUES_IQ4NL[q[j] >> 4]);
+    }
+  }
+}
+
+// d, qs[64], qh[8], signs[32], scales[4]. Sub-block i (32 weights) is d (1 + 2 sc), sc nibble i % 2 of scales[i / 2];
+// its weight 8 l + 4 h + j is byte j of the grid point qs[8 i + 2 l + h] | bit 2 l + h of qh[i] << 8, negative where
+// bit 4 h + j of signs[4 i + l] is set: (db g) (+-1), as ggml rounds it.
+static void iq3_s(const uint8_t* b, float* y) {
+  const float d = half(b);
+  for (int i = 0; i < 8; ++i) {
+    const float db = d * float(1 + 2 * (b[106 + i / 2] >> 4 * (i % 2) & 0xF));
+    const uint8_t *qs = b + 2 + 8 * i, qh = b[66 + i], *signs = b + 74 + 4 * i;
+    for (int l = 0; l < 4; ++l)
+      for (int h = 0; h < 2; ++h, y += 4) {
+        const uint32_t g = IQ3S_GRID[qs[2 * l + h] | (qh >> (2 * l + h) & 1) << 8];
+        for (int j = 0; j < 4; ++j) y[j] = db * float(g >> 8 * j & 0xFF) * (signs[l] >> (4 * h + j) & 1 ? -1.0f : 1.0f);
+      }
+  }
+}
+
 static void q6_k(const uint8_t* b, float* y) {
   const uint8_t* ql = b;
   const uint8_t* qh = b + 128;
@@ -230,6 +277,9 @@ void to_f32(larch_dtype t, const uint8_t* src, int64_t n, float* dst) {
     case LARCH_Q6_K: block = q6_k; break;
     case LARCH_Q3_K: block = q3_k; break;
     case LARCH_Q2_K: block = q2_k; break;
+    case LARCH_IQ4_NL: block = iq4_nl; break;
+    case LARCH_IQ4_XS: block = iq4_xs; break;
+    case LARCH_IQ3_S: block = iq3_s; break;
   }
   const type_info ti = info(t);
   for (int64_t i = 0; i < n / ti.block; ++i) block(src + i * ti.bytes, dst + i * ti.block);
