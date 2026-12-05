@@ -566,8 +566,6 @@ fn a_copied_slot_runs_on_as_its_source() {
 #[test]
 fn a_grown_state_runs_on_as_before() {
     for (arch, name) in [(Arch::Qwen35Moe, "q35-grow"), (Arch::Qwen4, "q4-grow")] {
-        // Qwen 4 has no spares, so no checks: its n-gram conv state has no replay yet.
-        let checks = arch != Arch::Qwen4;
         let path = model_file(arch, name);
         let dev = Device::open(CPU).unwrap();
         let (mut a, mut b) = (Run::new(&path, &dev, 2), Run::new(&path, &dev, 2));
@@ -577,14 +575,12 @@ fn a_grown_state_runs_on_as_before() {
             run.sequence(0, &p, 10);
             run.sequence(1, &q[..4], 0);
             // Slot 0 keeps 1 of 4 rows: it lives in a spare until a step moves it home.
-            if checks {
-                check(run, 10, &g, 1, &[]);
-            }
+            check(run, 10, &g, 1, &[]);
         }
         let state = |run: &Run, slot| run.model.state_bytes(&run.s, slot).unwrap();
         let before = [state(&a, 0), state(&a, 1)];
         let slot = before[0].len() as u64;
-        let spares = u64::from(if checks { Transformer::CHECK_SLOTS } else { 0 });
+        let spares = u64::from(Transformer::CHECK_SLOTS);
         // The new buffers hold the spares too: a byte short of a third slot grows nothing, room for
         // it grows 3 of the 6 asked.
         let grow = |run: &mut Run, want, room| run.model.grow_state(&run.s, want, room);
@@ -594,12 +590,10 @@ fn a_grown_state_runs_on_as_before() {
         assert_eq!(a.model.state_slots(), 3);
         assert_eq!([state(&a, 0), state(&a, 1)], before);
         assert!(state(&a, 2).iter().all(|&x| x == 0));
-        if checks {
-            a.model.begin_check(&a.s, 1, 2).unwrap();
-            assert_eq!(grow(&mut a, 4, u64::MAX), Err(KError::InvalidArg));
-            a.model.end_check(&a.s, 1, 1).unwrap_err();
-        }
-        let at = 10 + i32::from(checks);
+        a.model.begin_check(&a.s, 1, 2).unwrap();
+        assert_eq!(grow(&mut a, 4, u64::MAX), Err(KError::InvalidArg));
+        a.model.end_check(&a.s, 1, 1).unwrap_err();
+        let at = 11;
         for i in 0..2 {
             let parts = [
                 Part::decode(0, at + i, q[4 + i as usize]),
@@ -608,13 +602,11 @@ fn a_grown_state_runs_on_as_before() {
             same(&b.step(&parts), &a.step(&parts), "after the grow");
         }
         // A check after the grow still finds its spares.
-        if checks {
-            same(
-                &check(&mut b, 13, &g[..3], 1, &[]),
-                &check(&mut a, 13, &g[..3], 1, &[]),
-                "a check after the grow",
-            );
-        }
+        same(
+            &check(&mut b, 13, &g[..3], 1, &[]),
+            &check(&mut a, 13, &g[..3], 1, &[]),
+            "a check after the grow",
+        );
     }
 }
 
@@ -673,14 +665,21 @@ fn check(run: &mut Run, at: i32, guess: &[i32], kept: usize, beside: &[Part]) ->
 /// that move it home.
 #[test]
 fn a_check_rewinds_to_its_kept_rows() {
-    let path = model_file(Arch::Qwen35Moe, "q35-check");
+    // Qwen 4: its n-gram conv rewinds too.
+    for (arch, name) in [(Arch::Qwen35Moe, "q35-check"), (Arch::Qwen4, "q4-check")] {
+        check_rewinds(arch, name);
+    }
+}
+
+fn check_rewinds(arch: Arch, name: &str) {
+    let path = model_file(arch, name);
     let dev = Device::open(CPU).unwrap();
     let mut run = Run::new(&path, &dev, 2);
     std::fs::remove_file(&path).unwrap();
     let (p, g, next) = (tokens(10, 5), tokens(8, 6), tokens(5, 7));
     for rows in 1..=8 {
         for kept in 1..=rows {
-            let what = format!("{rows} rows, {kept} kept");
+            let what = format!("{arch:?}: {rows} rows, {kept} kept");
             // Slot 1 runs only what slot 0 keeps: the prompt, the kept guesses, then the next
             // tokens, 3 of them as one chunk (the second check keeps 2), then decode rows.
             let at = p.len() as i32 + kept as i32;
@@ -919,7 +918,7 @@ fn rewinds_match_decode(run: &mut Run, what: &str) {
 
 #[test]
 fn a_rewound_check_is_decode_bit_for_bit() {
-    for arch in [Arch::Qwen35, Arch::Qwen35Moe] {
+    for arch in [Arch::Qwen35, Arch::Qwen35Moe, Arch::Qwen4] {
         let what = format!("{arch:?}");
         let path = model_file(arch, &format!("q35-rewind-{what}"));
         let dev = Device::open(CPU).unwrap();
@@ -985,6 +984,7 @@ fn a_check_chunk_is_decode_bit_for_bit() {
         Arch::Qwen3Moe,
         Arch::Qwen35,
         Arch::Qwen35Moe,
+        Arch::Qwen4,
     ] {
         let what = format!("{arch:?}");
         let path = model_file(arch, &format!("check-{what}"));
@@ -1000,7 +1000,7 @@ fn a_check_chunk_is_decode_bit_for_bit() {
 /// over 4 experts reaches and a one-row decode never does.
 #[test]
 fn a_moe_check_chunk_is_decode_bit_for_bit_on_cpu_compute() {
-    for arch in [Arch::Qwen3Moe, Arch::Qwen35Moe] {
+    for arch in [Arch::Qwen3Moe, Arch::Qwen35Moe, Arch::Qwen4] {
         let what = format!("{arch:?} on CPU_COMPUTE");
         let path = model_file(arch, &format!("check-fast-{arch:?}"));
         let dev = Device::open(CPU_COMPUTE).unwrap();
@@ -1676,7 +1676,10 @@ fn hybrid_bytes_counts_what_the_load_takes() {
     std::fs::remove_file(&path).unwrap();
     let slot = bytes(Arch::Qwen4, &[], 1).unwrap() - bytes(Arch::Qwen4, &[], 0).unwrap();
     assert_eq!(slot, run.model.state_size() as u64);
-    assert_eq!(spares(Arch::Qwen4, 4), 0);
+    // Its spares hold whole slots, and its record a step's conv inputs past the layers'.
+    assert_eq!(spares(Arch::Qwen4, 4) - spares(Arch::Qwen4, 3), slot);
+    let conv_inputs = 2 * 64 * tiny::HC * D;
+    assert!(spares(Arch::Qwen4, 1) - slot >= conv_inputs + 3 * 4 * 64);
 }
 
 /// Some row of `a` and `b` differs.

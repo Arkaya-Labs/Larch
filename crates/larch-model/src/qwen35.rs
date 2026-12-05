@@ -19,6 +19,9 @@ type Find<'a> = &'a dyn Fn(&str, &[i64]) -> Result<W, LoadError>;
 /// Rows `[r0, r0 + n)` of a matrix by name and shape: a quant row view or a float side copy.
 type Split<'a> = &'a dyn Fn(&str, &[i64], i64, i64) -> Result<W, LoadError>;
 
+/// The Gated DeltaNet ops' slots, row counts and snapshot table, as a step or a replay routes them.
+type Route<'a> = (&'a Tensor<'a>, &'a Tensor<'a>, Option<&'a Tensor<'a>>);
+
 /// Where the recurrent layers are, their geometry and the shared expert's width.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Hybrid {
@@ -354,6 +357,11 @@ impl Replay {
         Self::args_at(h) + DType::I32.bytes(3 * REPLAY_ROWS as u64)
     }
 
+    /// Where Qwen 4's n-gram conv inputs (`[REPLAY_ROWS, hc d]` f16) start, past the tables.
+    fn ple_at(h: &Hybrid) -> u64 {
+        Self::bytes(h).next_multiple_of(256)
+    }
+
     /// Layer `layer`'s conv input, alpha and beta at rows `from..from + n` of the record.
     fn rows(&self, h: &Hybrid, layer: u32, from: i64, n: i64) -> Result<[Tensor<'_>; 3], KError> {
         let (ch, vh) = (h.channels(), i64::from(h.v_heads));
@@ -433,15 +441,21 @@ impl Transformer {
             return Ok(0);
         };
         let spares = spares.min(Transformer::CHECK_SLOTS);
-        // As alloc_check_slots: no spare beside an n-gram conv.
-        if spares == 0 || c.arch == Arch::Qwen4 {
+        if spares == 0 {
             return Ok(0);
         }
         let (conv, ssm) = h.slot_bytes();
+        // Qwen 4's n-gram conv: its spares' history, and its inputs in the record past the layers'.
+        let ple = qwen4::Qwen4::check_bytes(g, c, spares, REPLAY_ROWS as u64)?;
+        let record = match ple {
+            0 => Replay::bytes(&h),
+            _ => Replay::ple_at(&h),
+        };
         Ok((conv + ssm)
             .saturating_mul(u64::from(h.gdn_layers()))
             .saturating_mul(u64::from(spares))
-            .saturating_add(Replay::bytes(&h)))
+            .saturating_add(record)
+            .saturating_add(ple))
     }
 
     /// The device bytes a load of `g` for `rows` rows takes for its hybrid layers, beyond the
@@ -523,12 +537,7 @@ impl Transformer {
     /// [`Model::alloc_checks`]: the state again, zeroed, with `spares` spares, at most
     /// [`Transformer::CHECK_SLOTS`].
     pub(super) fn alloc_check_slots(&mut self, s: &Stream, spares: u32) -> Result<(), LoadError> {
-        // ponytail: a check's rewind replays the Gated DeltaNet layers' recorded inputs, not the n-gram
-        // conv's; a Qwen 4 load keeps no spare (one-row checks only) until the MTP drafter records it.
-        let spares = match self.ple_slot_bytes() {
-            0 => spares.min(Transformer::CHECK_SLOTS),
-            _ => 0,
-        };
+        let spares = spares.min(Transformer::CHECK_SLOTS);
         match self.states.as_ref().map(States::slots) {
             Some(slots) => self.alloc_slots(s, slots, spares),
             None => Ok(()),
@@ -545,10 +554,15 @@ impl Transformer {
         let n = u64::from(h.gdn_layers()) * u64::from(phys);
         let dev = s.device();
         let alloc = |b: u64| Buffer::alloc(dev, b.max(1)).map_err(|e| fit_err(dev, b, e));
+        // Qwen 4's record holds its n-gram conv inputs past the layers'.
+        let record = match self.ple_wide() {
+            Some(wide) => Replay::ple_at(h) + DType::F16.bytes((REPLAY_ROWS * wide) as u64),
+            None => Replay::bytes(h),
+        };
         let replay = match spares {
             0 => None,
             _ => Some(Replay {
-                buf: alloc(Replay::bytes(h))?,
+                buf: alloc(record)?,
             }),
         };
         let ple = match self.ple_slot_bytes() {
@@ -893,7 +907,7 @@ impl Transformer {
                 self.gdn_core(s, l, &gs, ins, &z, route, &conv, &o, &gated)?;
             }
         }
-        Ok(())
+        self.ple_replay(s, from, n, route)
     }
 
     /// Routes a step's Gated DeltaNet layers while a check is begun or a slot lives in a spare:
@@ -1099,13 +1113,35 @@ impl Transformer {
 
     /// Qwen 4's n-gram conv state a slot in bytes, f16 `[kernel - 1, hc d]`; 0 for any other model.
     pub(super) fn ple_slot_bytes(&self) -> u64 {
-        let (Some(q), Some(p)) = (
-            self.q4.as_ref(),
+        let (Some(wide), Some(p)) = (
+            self.ple_wide(),
             self.q4.as_ref().and_then(|q| q.ple.as_ref()),
         ) else {
             return 0;
         };
-        DType::F16.bytes(u64::from(p.kernel - 1) * q.hc as u64 * u64::from(self.cfg.d_model))
+        DType::F16.bytes(u64::from(p.kernel - 1) * wide as u64)
+    }
+
+    /// The channels of Qwen 4's n-gram conv (hc d); None without one.
+    fn ple_wide(&self) -> Option<i64> {
+        let q = self.q4.as_ref().filter(|q| q.ple.is_some())?;
+        Some(q.hc * i64::from(self.cfg.d_model))
+    }
+
+    /// Rows `from..from + n` of a guessing load's record of the n-gram conv's inputs, which a step of
+    /// up to `REPLAY_ROWS` rows writes in place of the scratch; None without a record.
+    pub(super) fn ple_record(&self, from: i64, n: i64) -> Result<Option<Tensor<'_>>, KError> {
+        let (Some(wide), Some(st)) = (self.ple_wide(), self.states.as_ref()) else {
+            return Ok(None);
+        };
+        let (Some(rec), Some(hy)) = (&st.replay, &self.hybrid) else {
+            return Ok(None);
+        };
+        if from + n > REPLAY_ROWS {
+            return Ok(None);
+        }
+        let at = Replay::ple_at(hy) + DType::F16.bytes((from * wide) as u64);
+        Tensor::new(&rec.buf, at, DType::F16, &[n, wide]).map(Some)
     }
 
     /// Qwen 4's n-gram conv of `x` (f16 `[rows, hc d]`) by `w` (f32 `[hc d, kernel]`) into `out`, with
@@ -1143,6 +1179,33 @@ impl Transformer {
             None => (&b.slots, None),
         };
         ops::gdn_conv(s, x, w, &gs, 0, slots, &b.q_lens, snaps, out)
+    }
+
+    /// [`Transformer::ple_conv`] of a check's kept rows `from..from + n` from the record, routed as
+    /// [`Transformer::replay_rows`] routes the layers; the output is dropped.
+    fn ple_replay(&self, s: &Stream, from: i64, n: i64, route: Route) -> Result<(), KError> {
+        let (Some(q), Some(st)) = (self.q4.as_ref(), self.states.as_ref()) else {
+            return Ok(());
+        };
+        let (Some(p), Some(conv)) = (&q.ple, &st.ple) else {
+            return Ok(());
+        };
+        let x = self.ple_record(from, n)?.ok_or(KError::InvalidArg)?;
+        let wide = x.shape()[1];
+        let out = Tensor::new(&q.xn, 0, DType::F16, &[n, wide])?;
+        let w = Tensor::new(&q.buf, p.conv, DType::F32, &[wide, i64::from(p.kernel)])?;
+        let w32 = u32::try_from(wide).map_err(|_| KError::InvalidArg)?;
+        let gs = GdnState {
+            conv,
+            ssm: &st.ssm,
+            n_slots: st.phys,
+            n_layers: 1,
+            kernel: p.kernel,
+            k_heads: w32 / 4,
+            v_heads: w32 / 2,
+            head_dim: 1,
+        };
+        ops::gdn_conv(s, &x, &w, &gs, 0, route.0, route.1, route.2, &out)
     }
 
     /// Layer `l`'s conv and delta rule over `[qkv, alpha, beta]`, its state as `gs` holds it and

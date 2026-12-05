@@ -12739,11 +12739,12 @@ mod tests {
         /// rewound to its own kept rows: the output is unchanged.
         #[test]
         fn recurrent_checks_share_a_step() {
-            for seed in 0..2 {
+            // Qwen 4: its n-gram conv and sparse attention index rewind with the layers.
+            for (arch, seed) in [(Arch::Qwen35, 0), (Arch::Qwen35, 1), (Arch::Qwen4, 0)] {
                 let reqs = prompts(seed);
-                let (plain, _) = run(Arch::Qwen35, false, 0, Box::new(PromptLookup), &reqs);
+                let (plain, _) = run(arch, false, 0, Box::new(PromptLookup), &reqs);
                 let refs = refs(&reqs, &plain);
-                let (mut e, h) = engine(Arch::Qwen35, 8, Box::new(Oracle(refs, seed)), 0, false);
+                let (mut e, h) = engine(arch, 8, Box::new(Oracle(refs, seed)), 0, false);
                 let hs: Vec<_> = reqs.iter().map(|r| h.submit(r.clone()).unwrap()).collect();
                 let outs = drive(&mut e, &hs);
                 same(&outs, &plain);
