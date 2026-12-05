@@ -31,7 +31,7 @@ extern "C" const std::size_t larch_nax_metallib_len;
 
 /// Every kernel of ops.metal as a pipeline, built at open. A per-dtype slot is nil where the op has no
 /// kernel for that dtype; the op's host checks rule those dtypes out first.
-// Per-dtype tables run to LARCH_Q3_K; Q2_K has no slot (no_weights refuses it first).
+// Per-dtype tables run to LARCH_Q3_K; Q2_K and the IQ quants have no slot (no_weights refuses them first).
 constexpr int DTYPES = LARCH_Q3_K + 1;
 
 struct kernels {
@@ -2014,8 +2014,9 @@ static const vv_ops table = {
     .attn_prefill = attn_prefill,
     .qk_norm = qk_norm,
     .sample_prep = sample_prep,
-    // ponytail: no Q2_K kernels; add them to the per-dtype kernels when a mixed-expert file must run on Metal.
-    .no_weights = 1u << LARCH_Q2_K,
+    // ponytail: no Q2_K or IQ kernels; add them to the per-dtype kernels when a mixed-expert or Unsloth UD file must
+    // run on Metal.
+    .no_weights = 1u << LARCH_Q2_K | 1u << LARCH_IQ4_NL | 1u << LARCH_IQ4_XS | 1u << LARCH_IQ3_S,
     .mmvq_verify = mmvq_verify,
     .mmvq_id = mmvq_id,
     .sigmoid_mul = sigmoid_mul,

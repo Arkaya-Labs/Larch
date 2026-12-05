@@ -148,6 +148,9 @@ static void quant_known_answers() {
       {LARCH_Q8_0, 34, {0}, 0x018f1636440f15edu, 0x1b27dd5ef720afadu, -3.36914062f, -0.310546875f},
       {LARCH_Q4_0, 18, {0}, 0x248f8e34b93ae30au, 0x572d3032e27fcabdu, -0.0142478943f, 0.000392198563f},
       {LARCH_Q5_0, 22, {0}, 0x8d6c2dec59caa3d5u, 0xe719fcba43eb9a39u, -0.000108003616f, -0.00174188614f},
+      {LARCH_IQ4_NL, 18, {0}, 0x8f1f95dbdb6eaf59u, 0x07692b152e3f0aeeu, -0.00844478607f, -4.49890137f},
+      {LARCH_IQ4_XS, 136, {0}, 0x1a44561e53cf2e4du, 0xe45a6ff68df93702u, 84.734375f, -0.291606903f},
+      {LARCH_IQ3_S, 110, {0}, 0x8cbec7e0ef811fbfu, 0x2d4cc2be33bb8577u, -0.888999939f, -4.87683105f},
   };
   for (const answer& a : answers) {
     std::vector<uint8_t> raw(size_t(2 * 512 / block_of(a.t) * a.bytes));

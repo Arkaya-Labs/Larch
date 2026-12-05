@@ -13,11 +13,13 @@
 using bytes = std::vector<uint8_t>;
 using rng = std::mt19937;
 
-// Elements per block of dtype t: 256 for the K quants, 32 for the other quants, 1 for plain dtypes.
+// Elements per block of dtype t: 256 for the K quants, IQ4_XS and IQ3_S, 32 for the other quants, 1 for plain dtypes.
 static inline int64_t block_of(int t) {
-  return t == LARCH_Q2_K || t == LARCH_Q3_K || t == LARCH_Q4_K || t == LARCH_Q5_K || t == LARCH_Q6_K ? 256
-         : t == LARCH_Q8_0 || t == LARCH_Q4_0 || t == LARCH_Q5_0 ? 32
-                                                                    : 1;
+  return t == LARCH_Q2_K || t == LARCH_Q3_K || t == LARCH_Q4_K || t == LARCH_Q5_K || t == LARCH_Q6_K ||
+                 t == LARCH_IQ4_XS || t == LARCH_IQ3_S
+             ? 256
+         : t == LARCH_Q8_0 || t == LARCH_Q4_0 || t == LARCH_Q5_0 || t == LARCH_IQ4_NL ? 32
+                                                                                       : 1;
 }
 // Bytes per block of dtype t (per element for plain dtypes).
 static inline int64_t block_bytes(int t) {
@@ -28,6 +30,7 @@ static inline int64_t block_bytes(int t) {
     case LARCH_Q2_K:
       return 84;
     case LARCH_Q3_K:
+    case LARCH_IQ3_S:
       return 110;
     case LARCH_Q4_K:
       return 144;
@@ -38,7 +41,10 @@ static inline int64_t block_bytes(int t) {
     case LARCH_Q8_0:
       return 34;
     case LARCH_Q4_0:
+    case LARCH_IQ4_NL:
       return 18;
+    case LARCH_IQ4_XS:
+      return 136;
     case LARCH_Q5_0:
       return 22;
     default:
@@ -53,7 +59,8 @@ static inline uint64_t nbytes(int t, const std::vector<int64_t>& shape) {
 }
 
 // The quant formats larch.h takes.
-static const larch_dtype QUANTS[] = {LARCH_Q3_K, LARCH_Q4_K, LARCH_Q5_K, LARCH_Q6_K, LARCH_Q8_0, LARCH_Q4_0, LARCH_Q5_0};
+static const larch_dtype QUANTS[] = {LARCH_Q3_K, LARCH_Q4_K,   LARCH_Q5_K,   LARCH_Q6_K, LARCH_Q8_0,
+                                     LARCH_Q4_0, LARCH_Q5_0,   LARCH_IQ4_NL, LARCH_IQ4_XS, LARCH_IQ3_S};
 // True when a valid one-row mmvq of q (one block, zero-filled inputs) on this device answers UNSUPPORTED, i.e. the
 // backend has no kernels for q (vv_ops::no_weights; malformed calls answer INVALID_ARG instead). mmvq, not dequant:
 // both are refused for the same dtypes, and mmvq is the call verify.cpp gates. Any other status (an alloc or upload
@@ -82,8 +89,9 @@ static inline bool lacks_kernels(larch_device* dev, larch_stream* s, larch_dtype
   return r == LARCH_ERR_UNSUPPORTED;
 }
 // Each dtype's name, indexed by larch_dtype.
-static const char* const DTYPE[] = {"f32",  "f16",  "bf16", "i32",  "q4_k",     "q5_k",
-                                    "q6_k", "q8_0", "q4_0", "q5_0", "fp8_e4m3", "q3_k", "q2_k"};
+// 13 is no dtype yet (larch.h leaves it to NVFP4).
+static const char* const DTYPE[] = {"f32",  "f16",  "bf16", "i32",  "q4_k",     "q5_k", "q6_k",   "q8_0",   "q4_0",
+                                    "q5_0", "fp8_e4m3", "q3_k", "q2_k", "13", "iq4_nl", "iq4_xs", "iq3_s"};
 
 // n halves with magnitude in [2^-6, 2^hi), either sign.
 static inline bytes halves(size_t n, rng& g, int hi = 1) {
@@ -103,6 +111,7 @@ static inline bytes quant(larch_dtype t, int64_t rows, int64_t k, rng& g) {
   const std::vector<int> scales = t == LARCH_Q6_K     ? std::vector<int>{208}
                                   : t == LARCH_Q3_K   ? std::vector<int>{108}
                                   : t == LARCH_Q2_K   ? std::vector<int>{80, 82}
+                                  : t == LARCH_IQ4_XS || t == LARCH_IQ3_S ? std::vector<int>{0}
                                   : block_of(t) == 256 ? std::vector<int>{0, 2}
                                                        : std::vector<int>{0};
   uint8_t* blk = b.data();

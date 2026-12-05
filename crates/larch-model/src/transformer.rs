@@ -2650,19 +2650,18 @@ impl Transformer {
         Ok(t)
     }
 
-    /// A load whose device lacks a call its Q2_K weights need is refused here with UnsupportedQuant
-    /// (Q2_K's GGML type), not at its first step: mmvq for a Q2_K matrix that `linear` runs,
-    /// mmvq_id for Q2_K experts (a host layer's may stream to the device) and the mixed call for a
-    /// mixed layer, each a one-row call on zeros in a buffer of its own (a zero-row call may return
-    /// before a backend looks at the dtype).
+    /// A load whose device lacks a call its Q2_K or IQ weights need is refused here with UnsupportedQuant
+    /// (the dtype's GGML type), not at its first step: mmvq for such a matrix that `linear` runs (or, for an IQ
+    /// quant, the device's embedding table, which a backend without IQ mmvq has no embed for either), mmvq_id for
+    /// such experts (a host layer's may stream to the device) and the mixed call for a mixed layer (Q2_K: any,
+    /// as a repacked layer's cold experts are Q2_K; an IQ quant: one whose experts are of it), each a one-row
+    /// call on zeros in a buffer of its own (a zero-row call may return before a backend looks at the dtype).
     fn refuse_unsupported(&self, dev: &Device, s: &Stream) -> Result<(), LoadError> {
         let layers: Vec<&Layer> = self
             .layers
             .iter()
             .chain(self.mtp.as_ref().map(|m| &m.layer))
             .collect();
-        let q2 = |w: &W| w.dtype == DType::Q2K && !w.side;
-        let dense = q2(&self.output) || layers.iter().any(|l| l.linears().iter().any(q2));
         let moe = |f: &dyn Fn(&[W; 3], Option<Cold>) -> bool| {
             layers.iter().any(|l| match l.ffn {
                 Ffn::Moe {
@@ -2675,44 +2674,53 @@ impl Transformer {
                 Ffn::Dense { .. } => false,
             })
         };
-        let routed = moe(&|w, _| w.iter().any(q2));
-        let mixed = moe(&|_, c| c.is_some());
-        if !(dense || routed || mixed) {
-            return Ok(());
+        for dt in [DType::Q2K, DType::IQ4NL, DType::IQ4XS, DType::IQ3S] {
+            let of = |w: &W| w.dtype == dt && !w.side;
+            let dense = of(&self.output)
+                || (dt != DType::Q2K && self.tok_embd.as_ref().is_some_and(of))
+                || layers.iter().any(|l| l.linears().iter().any(of));
+            let routed = moe(&|w, _| w.iter().any(of));
+            let mixed = moe(&|w, c| c.is_some() && (dt == DType::Q2K || w.iter().any(of)));
+            if !(dense || routed || mixed) {
+                continue;
+            }
+            // Zeros: one row of 256 weights (at most 144 bytes) at 0, the table (expert 0 at hot slot 0) at 256, one
+            // f16 row of x at 512, its id (expert 0) at 1024, the output at 1280.
+            let ran = (|| {
+                let b = Buffer::alloc(dev, 2048)?;
+                s.upload(&b, 0, &[0u8; 2048])?;
+                let w = Tensor::new(&b, 0, dt, &[1, 256])?;
+                let table = Tensor::new(&b, 256, DType::I32, &[1])?;
+                let x = Tensor::new(&b, 512, DType::F16, &[1, 256])?;
+                let ids = Tensor::new(&b, 1024, DType::I32, &[1, 1])?;
+                let out = Tensor::new(&b, 1280, DType::F16, &[1, 1, 1])?;
+                if dense {
+                    ops::mmvq(
+                        s,
+                        &w,
+                        &x,
+                        None,
+                        &Tensor::new(&b, 1280, DType::F16, &[1, 1])?,
+                    )?;
+                }
+                if routed {
+                    ops::mmvq_id(s, &w, &x, &ids, None, None, &out)?;
+                }
+                if mixed {
+                    ops::mmvq_id_mixed(s, &w, &w, &table, &x, &ids, None, &out)?;
+                }
+                s.sync()
+            })();
+            match ran {
+                Err(KError::Unsupported) => {
+                    return Err(LoadError::UnsupportedQuant(
+                        gguf::ggml_type(dt).unwrap_or(0),
+                    ));
+                }
+                r => r.map_err(backend)?,
+            }
         }
-        // Zeros: one Q2_K block at 0, the table (expert 0 at hot slot 0) at 128, one f16 row of x at
-        // 256, its id (expert 0) at 768, the output at 1024.
-        let ran = (|| {
-            let b = Buffer::alloc(dev, 2048)?;
-            s.upload(&b, 0, &[0u8; 2048])?;
-            let w = Tensor::new(&b, 0, DType::Q2K, &[1, 256])?;
-            let table = Tensor::new(&b, 128, DType::I32, &[1])?;
-            let x = Tensor::new(&b, 256, DType::F16, &[1, 256])?;
-            let ids = Tensor::new(&b, 768, DType::I32, &[1, 1])?;
-            let out = Tensor::new(&b, 1024, DType::F16, &[1, 1, 1])?;
-            if dense {
-                ops::mmvq(
-                    s,
-                    &w,
-                    &x,
-                    None,
-                    &Tensor::new(&b, 1024, DType::F16, &[1, 1])?,
-                )?;
-            }
-            if routed {
-                ops::mmvq_id(s, &w, &x, &ids, None, None, &out)?;
-            }
-            if mixed {
-                ops::mmvq_id_mixed(s, &w, &w, &table, &x, &ids, None, &out)?;
-            }
-            s.sync()
-        })();
-        match ran {
-            Err(KError::Unsupported) => Err(LoadError::UnsupportedQuant(
-                gguf::ggml_type(DType::Q2K).unwrap_or(0),
-            )),
-            r => r.map_err(backend),
-        }
+        Ok(())
     }
 
     /// Sets this model's choice of fused entries in place of `LARCH_FUSED`'s ([`larch_kernels::Routes::fused`]):

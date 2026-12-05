@@ -1185,6 +1185,9 @@ fn ggml_name(d: DType) -> &'static str {
         DType::Q5_0 => "Q5_0",
         DType::Q3K => "Q3_K",
         DType::Q2K => "Q2_K",
+        DType::IQ4NL => "IQ4_NL",
+        DType::IQ4XS => "IQ4_XS",
+        DType::IQ3S => "IQ3_S",
     }
 }
 
