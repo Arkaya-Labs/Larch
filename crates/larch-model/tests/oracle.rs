@@ -13,7 +13,8 @@ use larch_model::oracle::{
     self, Dump, Header, OracleError, Prompt, Report, Stats, Top, calibrate, compare,
 };
 use larch_model::{
-    Model, StateBatch, StepBatch, TokcheckError, Tokenizer, Transformer, context_rows, tiny,
+    HostRows, Model, StateBatch, StepBatch, TokcheckError, Tokenizer, Transformer, context_rows,
+    tiny,
 };
 use serde_json::{Value, json};
 
@@ -986,8 +987,15 @@ fn model_prefill_matches_llama_cpp() {
                 q_lens: t[8],
             };
             let all: Vec<i32> = p.tokens.iter().map(|&t| t as i32).collect();
-            let ctx = context_rows(&all, start..end, model.context_tokens());
-            model.embed_context(&s, &ctx).unwrap();
+            let block = model.pool_block().max(1);
+            let pooled: Vec<[i32; 4]> = (start..end)
+                .map(|q| [(q + 1).saturating_sub(block) as i32; 4])
+                .collect();
+            let host = HostRows {
+                context: &context_rows(&all, start..end, model.context_tokens()),
+                pooled: &pooled,
+            };
+            model.host_rows(&s, &host).unwrap();
             model
                 .forward_state(&s, &batch, &state, &pool, &logits, None)
                 .unwrap();

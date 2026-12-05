@@ -1435,7 +1435,7 @@ pub(crate) fn backend(e: KError) -> LoadError {
 /// the loader numbers them.
 pub(crate) fn kv_layers(g: &Gguf, c: &ModelConfig) -> Result<u32, LoadError> {
     let recurrent = qwen35::Hybrid::from_gguf(g, c)?.map_or(0, |h| h.gdn_layers());
-    Ok(c.n_layers - recurrent)
+    Ok(c.n_layers - recurrent + qwen4::index_layers(g, c)?)
 }
 
 pub(crate) fn fit_err(dev: &Device, need: u64, e: KError) -> LoadError {
@@ -4315,8 +4315,16 @@ impl Model for Transformer {
         self.q4.as_ref().map_or(0, qwen4::Qwen4::context_tokens)
     }
 
-    fn embed_context(&self, s: &Stream, ctx: &[i32]) -> Result<(), KError> {
-        self.ple_gather(s, ctx)
+    fn pool_block(&self) -> usize {
+        let qsa = self.q4.as_ref().and_then(|q| q.qsa.as_ref());
+        qsa.map_or(0, |sp| sp.block as usize)
+    }
+
+    fn host_rows(&self, s: &Stream, rows: &crate::HostRows) -> Result<(), KError> {
+        match &self.q4 {
+            Some(_) => self.host_rows_q4(s, rows),
+            None => Ok(()),
+        }
     }
 }
 
@@ -4565,51 +4573,54 @@ impl Transformer {
             }
             ops::kv_write(s, k, v, &b.slot_ids, kv, layer)?;
         }
-        if nd > 0 {
-            let table = b.block_table.rows(0, nd)?;
-            let (qr, ar) = (q.rows(0, nd)?, attn.rows(0, nd)?);
-            ops::attn_decode(
-                s,
-                &qr,
-                kv,
-                layer,
-                &table,
-                &b.seq_lens,
-                b.attn_splits,
-                *scale,
-                &ar,
-            )?;
-        }
-        if np > 0 && b.check {
-            // Causal spans at decode's splits: each row as attn_decode of that row alone.
-            let table = b.block_table.rows(nd, b.prefill_q_len.shape()[0])?;
-            let (qr, ar) = (q.rows(nd, np)?, attn.rows(nd, np)?);
-            ops::attn(
-                s,
-                &qr,
-                kv,
-                layer,
-                &table,
-                &b.prefill_q_start,
-                &b.prefill_q_len,
-                b.attn_splits,
-                *scale,
-                &ar,
-            )?;
-        } else if np > 0 {
-            let table = b.block_table.rows(nd, b.prefill_q_len.shape()[0])?;
-            let (qr, ar) = (q.rows(nd, np)?, attn.rows(nd, np)?);
-            ops::attn_prefill(
-                s,
-                &qr,
-                kv,
-                layer,
-                &table,
-                &b.prefill_q_start,
-                &b.prefill_q_len,
-                *scale,
-                &ar,
-            )?;
+        // Qwen 4's sparse layers attend through their index.
+        if !self.sparse_attn(s, b, kv, layer, h, q, rope, multi, attn, *scale)? {
+            if nd > 0 {
+                let table = b.block_table.rows(0, nd)?;
+                let (qr, ar) = (q.rows(0, nd)?, attn.rows(0, nd)?);
+                ops::attn_decode(
+                    s,
+                    &qr,
+                    kv,
+                    layer,
+                    &table,
+                    &b.seq_lens,
+                    b.attn_splits,
+                    *scale,
+                    &ar,
+                )?;
+            }
+            if np > 0 && b.check {
+                // Causal spans at decode's splits: each row as attn_decode of that row alone.
+                let table = b.block_table.rows(nd, b.prefill_q_len.shape()[0])?;
+                let (qr, ar) = (q.rows(nd, np)?, attn.rows(nd, np)?);
+                ops::attn(
+                    s,
+                    &qr,
+                    kv,
+                    layer,
+                    &table,
+                    &b.prefill_q_start,
+                    &b.prefill_q_len,
+                    b.attn_splits,
+                    *scale,
+                    &ar,
+                )?;
+            } else if np > 0 {
+                let table = b.block_table.rows(nd, b.prefill_q_len.shape()[0])?;
+                let (qr, ar) = (q.rows(nd, np)?, attn.rows(nd, np)?);
+                ops::attn_prefill(
+                    s,
+                    &qr,
+                    kv,
+                    layer,
+                    &table,
+                    &b.prefill_q_start,
+                    &b.prefill_q_len,
+                    *scale,
+                    &ar,
+                )?;
+            }
         }
         // fused_proj_add takes the gate and o onto x; else they run as ops into out.
         let gate = a.gated.then(|| self.attn_gate_of(attn)).transpose()?;
@@ -4891,10 +4902,9 @@ impl Transformer {
             ops::embed(s, &e.table, &e.ids, &x.rows(i64::from(e.row), n)?)?;
         }
         if let Some(q) = &self.q4 {
-            // A pass reads the n-gram rows its host step gathered: a capture leaves them to the step
-            // before each replay, and an eager pass refuses rows gathered for another.
-            let primed = q.ple.as_ref().map(|p| p.primed.take());
-            if primed.is_some_and(|p| p != Some(rows)) && !s.capturing() {
+            // A pass reads the rows its host step staged: a capture leaves them to the step before
+            // each replay, and an eager pass refuses rows staged for another.
+            if q.primed.take() != Some(rows) && !s.capturing() {
                 return Err(KError::InvalidArg);
             }
             self.hc_widen(s, &x)?;

@@ -165,10 +165,21 @@ pub struct EmbedRun<'a> {
     pub ids: Tensor<'a>,
 }
 
-/// [`Model::embed_context`]'s value for an image's row.
+/// [`HostRows::context`]'s value for an image's row.
 pub const IMAGE_CONTEXT: i32 = -2;
 
-/// [`Model::embed_context`]'s rows for positions `rows` of the sequence `seq` (images already
+/// What a step's rows need from the host beyond the batch's tensors ([`Model::host_rows`]), in row
+/// order, padding rows included.
+pub struct HostRows<'a> {
+    /// Per row, its own token then the [`Model::context_tokens`] before it in its sequence, nearest
+    /// first: -1 where the sequence has none, [`IMAGE_CONTEXT`] for an image's row ([`context_rows`]).
+    pub context: &'a [i32],
+    /// Per row at KV index p, the four M-RoPE positions of KV index p + 1 - [`Model::pool_block`]
+    /// (zeros where that is negative): the first position of the block the row ends, where it ends one.
+    pub pooled: &'a [[i32; 4]],
+}
+
+/// [`HostRows::context`] for positions `rows` of the sequence `seq` (images already
 /// [`IMAGE_CONTEXT`]): each position's token, then the `n` before it nearest first, -1 before the start.
 pub fn context_rows(seq: &[i32], rows: std::ops::Range<usize>, n: usize) -> Vec<i32> {
     rows.flat_map(|p| (0..=n).map(move |j| p.checked_sub(j).map_or(-1, |q| seq[q])))
@@ -344,17 +355,21 @@ pub trait Model: Send {
         Ok(())
     }
 
-    /// Tokens before a row that its input reads ([`Model::embed_context`]): Qwen 4's n-gram table's
+    /// Tokens before a row that its input reads ([`HostRows::context`]): Qwen 4's n-gram table's
     /// n - 1; 0 for a model that reads none.
     fn context_tokens(&self) -> usize {
         0
     }
 
-    /// The host step before each forward pass of a model with [`Model::context_tokens`] `n` > 0, beside
-    /// [`Model::embed_tokens`]: per row, in row order, its own token then the `n` before it in its
-    /// sequence, nearest first, `n + 1` values a row; -1 where the sequence has none, [`IMAGE_CONTEXT`]
-    /// for an image's row. Such a model refuses an eager pass not primed so (`InvalidArg`).
-    fn embed_context(&self, _s: &Stream, _ctx: &[i32]) -> Result<(), KError> {
+    /// Positions a block of the model's sparse attention pools ([`HostRows::pooled`]); 0 without one.
+    fn pool_block(&self) -> usize {
+        0
+    }
+
+    /// The host step before each forward pass (eager or replayed) of a model with
+    /// [`Model::context_tokens`] or [`Model::pool_block`] > 0, beside [`Model::embed_tokens`]: such a
+    /// model refuses an eager pass not primed so (`InvalidArg`).
+    fn host_rows(&self, _s: &Stream, _rows: &HostRows) -> Result<(), KError> {
         Ok(())
     }
 

@@ -256,20 +256,32 @@ impl Run {
         // The engine's host steps before each pass, eager or replayed: a host embedding's rows and
         // each row's n-gram context, a padding row's its own token alone.
         self.model.embed_tokens(&self.s, &tokens)?;
-        let n = self.model.context_tokens();
-        let mut ctx = Vec::new();
+        let (n, block) = (self.model.context_tokens(), self.model.pool_block());
+        let (mut context, mut pooled) = (Vec::new(), Vec::new());
         for p in &seqs {
             let at = p.start as usize..p.start as usize + p.tokens.len();
+            // A pooled key ropes to its block's first position, as the row's own planes say there.
+            let first = |q: usize| {
+                let q = (q + 1)
+                    .checked_sub(block.max(1))
+                    .map_or(0, |q| q as i32 + self.shift);
+                self.planes.map_or([q; 4], |f| f(q))
+            };
+            pooled.extend(at.clone().map(first));
             if p.pad {
-                ctx.extend(context_rows(&p.tokens, 0..1, n));
+                context.extend(context_rows(&p.tokens, 0..1, n));
                 continue;
             }
             let seq = self.seqs.entry(p.slot).or_default();
             seq.resize(at.start, -1);
             seq.extend(&p.tokens);
-            ctx.extend(context_rows(seq, at, n));
+            context.extend(context_rows(seq, at, n));
         }
-        self.model.embed_context(&self.s, &ctx)?;
+        let host = larch_model::HostRows {
+            context: &context,
+            pooled: &pooled,
+        };
+        self.model.host_rows(&self.s, &host)?;
         run(
             &mut self.model,
             &self.s,
@@ -1821,8 +1833,12 @@ fn write_tiny_ggufs() {
         (Arch::Qwen3Moe, "qwen3moe"),
         (Arch::Qwen4, "qwen4exp"),
     ];
-    for (arch, name) in archs {
-        let bytes = tiny::gguf(arch, 7);
+    // Qwen 4 again with a top_k of 2 blocks: its sparse attention picks blocks past 11 positions.
+    let files = (archs
+        .iter()
+        .map(|&(arch, name)| (tiny::gguf(arch, 7), name)))
+    .chain([(tiny::qwen4(7, 8), "qwen4exp-sparse")]);
+    for (bytes, name) in files {
         let g = Gguf::parse(&bytes).unwrap();
         let mut kv: Vec<(String, Value)> = g.kv.clone().into_iter().collect();
         let tokens = (0..=255u8).map(|b| Value::Str(byte_token(b))).collect();

@@ -59,7 +59,8 @@ pub struct RopeCfg {
 pub struct ModelConfig {
     pub arch: Arch,
     pub n_layers: u32,
-    /// Layers that keep attention K and V in the KV pool: all but a hybrid's recurrent ones.
+    /// Layers of the KV pool: every attention layer's K and V (all but a hybrid's recurrent layers),
+    /// then Qwen 4's sparse-attention index layers.
     pub kv_layers: u32,
     pub d_model: u32,
     pub n_heads: u32,

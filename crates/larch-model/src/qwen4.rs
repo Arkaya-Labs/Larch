@@ -13,6 +13,11 @@
 //!   dilated by 3, run as `larch_gdn_conv` with 10 taps and the gaps zero on a state of its own
 //!   ([`qwen35::States`]), adds its silu.
 //! - Gated DeltaNet's output gate is sigmoid(z), not silu(z).
+//! - Sparse attention (QSA): each attention layer's indexer keeps a raw key a position and, at the
+//!   last position of each block of `block`, the block's pooled key (mean, norm, rope to its first
+//!   position) in one head of an extra layer of the KV pool ([`Qsa`]), so the engine's moves, saves
+//!   and shares of KV carry it; `larch_qsa_attn` attends to the top blocks by indexer score and the
+//!   tail, every position while there are no more blocks than the top.
 //! - The fused entries are off: each adds into a residual of one stream.
 
 use super::*;
@@ -68,8 +73,36 @@ pub(super) struct Ple {
     table: PleTable,
     /// f16 `[max_rows, heads * dim]`: the step's gathered rows, dequantized.
     emb: Buffer,
-    /// The rows [`Model::embed_context`] gathered for the next pass.
-    pub primed: Cell<Option<i64>>,
+}
+
+/// An attention layer's indexer: q `[heads idim, d]` and k `[idim, d]` projections, their f32 norms
+/// `[idim]`, and where its index lives: head `head` of KV pool layer `layer`.
+#[derive(Clone, Copy)]
+pub(super) struct Qsa {
+    wq: W,
+    wk: W,
+    q_norm: W,
+    k_norm: W,
+    layer: u32,
+    head: u32,
+}
+
+/// The sparse attention's settings and scratch: per attention layer (by its KV layer) its indexer.
+pub(super) struct Sparse {
+    pub layers: Vec<Option<Qsa>>,
+    /// Positions a pooled block; the blocks a row keeps once it has more.
+    pub block: u32,
+    pub top: u32,
+    heads: i64,
+    idim: i64,
+    /// Index heads a KV pool row holds: n_kv_heads head_dim / idim.
+    per_row: u32,
+    /// f16 `[rows, heads idim]`: the index query.
+    iq: Buffer,
+    /// f16 `[rows, idim]`: the raw key, then the pooled one.
+    key: Buffer,
+    /// i32 `[rows, 4]`: each row's pooled key's rope positions ([`crate::HostRows::pooled`]).
+    pos: Buffer,
 }
 
 /// Qwen 4's weights beyond Qwen 3.5's, and their scratch.
@@ -80,6 +113,9 @@ pub(super) struct Qwen4 {
     pub mixes: Vec<[Mix; 2]>,
     pub head: Mix,
     pub ple: Option<Ple>,
+    pub qsa: Option<Sparse>,
+    /// The rows [`Model::host_rows`] staged for the next pass.
+    pub primed: Cell<Option<i64>>,
     /// The f32 norms and conv kernel.
     buf: Buffer,
     /// f32 `[rows, hc d]`: the streams.
@@ -202,6 +238,7 @@ impl Qwen4 {
             inject: false,
         };
         let ple = Ple::load(g, c, path, h, &f, &mut host, rows, dev)?;
+        let qsa = Sparse::load(g, c, h, &f, rows, dev)?;
         let buf = alloc(DType::F32.bytes(host.len() as u64))?;
         s.upload(&buf, 0, &host).map_err(backend)?;
         let f16 = |cols: i64| alloc(DType::F16.bytes((rows * cols) as u64));
@@ -214,6 +251,8 @@ impl Qwen4 {
             mixes,
             head,
             ple,
+            qsa,
+            primed: Cell::new(None),
             buf,
             xw: alloc(DType::F32.bytes((rows * wide) as u64))?,
             xn: alloc(DType::F32.bytes((rows * wide) as u64))?,
@@ -294,6 +333,131 @@ fn side_or_need(f: &Finds, name: &str, shape: &[i64]) -> Result<W, LoadError> {
     match (f.side)(name, shape) {
         Err(LoadError::UnsupportedQuant(_)) => (f.need)(name, shape),
         r => r,
+    }
+}
+
+/// The extra KV pool layers a `qwen4exp` GGUF's sparse attention keeps its index in: one a
+/// [`Sparse::per_row`] sparse layers; 0 for any other arch or a file without the indexer.
+pub(super) fn index_layers(g: &Gguf, c: &ModelConfig) -> Result<u32, LoadError> {
+    Ok(sparse_shape(g, c)?.map_or(0, |sh| sh.layers.div_ceil(sh.per_row)))
+}
+
+/// A `qwen4exp` GGUF's sparse attention, as [`Sparse`] holds it, and its count of sparse layers.
+struct Shape {
+    layers: u32,
+    per_row: u32,
+    block: u32,
+    top: u32,
+    heads: i64,
+    idim: i64,
+}
+
+/// A `qwen4exp` GGUF's sparse attention; None without the indexer. A block that differs between
+/// layers, an index head that does not tile a KV row, or a top_k under one block is refused.
+fn sparse_shape(g: &Gguf, c: &ModelConfig) -> Result<Option<Shape>, LoadError> {
+    if c.arch != Arch::Qwen4 {
+        return Ok(None);
+    }
+    let Some(ratios) = g.get("qwen4exp.attention.compress_ratios") else {
+        return Ok(None);
+    };
+    let bad = LoadError::BadGguf(code::KEY, 0);
+    let ratios: Vec<u64> = (ratios.as_arr().ok_or(bad)?.iter())
+        .take(c.n_layers as usize)
+        .map(|v| v.as_u64().ok_or(bad))
+        .collect::<Result<_, _>>()?;
+    let mut blocks = ratios.iter().copied().filter(|&r| r > 0);
+    let Some(block) = blocks.next() else {
+        return Ok(None);
+    };
+    let (heads, idim, top_k) = (
+        need_u32(g, "attention.indexer.head_count")?,
+        need_u32(g, "attention.indexer.key_length")?,
+        need_u32(g, "attention.indexer.top_k")?,
+    );
+    let row = c.n_kv_heads * c.head_dim;
+    let top = top_k / block.max(1) as u32;
+    if blocks.any(|b| b != block)
+        || block > 64
+        || 16 % block != 0
+        || idim == 0
+        || !row.is_multiple_of(idim)
+        || heads == 0
+        || top == 0
+    {
+        return Err(LoadError::UnsupportedArch);
+    }
+    Ok(Some(Shape {
+        layers: ratios.iter().filter(|&&r| r > 0).count() as u32,
+        per_row: row / idim,
+        block: block as u32,
+        top,
+        heads: i64::from(heads),
+        idim: i64::from(idim),
+    }))
+}
+
+impl Sparse {
+    fn load(
+        g: &Gguf,
+        c: &ModelConfig,
+        h: &qwen35::Hybrid,
+        f: &Finds,
+        rows: i64,
+        dev: &Device,
+    ) -> Result<Option<Sparse>, LoadError> {
+        let Some(Shape {
+            layers: n,
+            per_row,
+            block,
+            top,
+            heads,
+            idim,
+        }) = sparse_shape(g, c)?
+        else {
+            return Ok(None);
+        };
+        let d = i64::from(c.d_model);
+        let attn = (0..c.n_layers as usize).filter(|&i| !h.recurrent[i]);
+        let attn_layers = attn.clone().count() as u32;
+        let ratio = |i: usize| {
+            (g.get("qwen4exp.attention.compress_ratios"))
+                .and_then(Value::as_arr)
+                .and_then(|a| a.get(i))
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+        };
+        let mut layers = Vec::new();
+        let mut rank = 0u32;
+        for i in attn {
+            if ratio(i) == 0 {
+                layers.push(None);
+                continue;
+            }
+            let t = |s: &str| format!("blk.{i}.indexer.{s}.weight");
+            layers.push(Some(Qsa {
+                wq: side_or_need(f, &t("q_proj"), &[heads * idim, d])?,
+                wk: side_or_need(f, &t("k_proj"), &[idim, d])?,
+                q_norm: (f.need)(&t("q_norm"), &[idim])?,
+                k_norm: (f.need)(&t("k_norm"), &[idim])?,
+                layer: attn_layers + rank / per_row,
+                head: rank % per_row,
+            }));
+            rank += 1;
+        }
+        debug_assert_eq!(rank, n);
+        let alloc = |b: u64| Buffer::alloc(dev, b.max(1)).map_err(|e| fit_err(dev, b, e));
+        Ok(Some(Sparse {
+            layers,
+            block,
+            top,
+            heads,
+            idim,
+            per_row,
+            iq: alloc(DType::F16.bytes((rows * heads * idim) as u64))?,
+            key: alloc(DType::F16.bytes((rows * idim) as u64))?,
+            pos: alloc(DType::I32.bytes(4 * rows as u64))?,
+        }))
     }
 }
 
@@ -440,7 +604,6 @@ impl Ple {
                 rows: dalloc(staged)?,
             },
             emb: dalloc(DType::F16.bytes((rows * width) as u64))?,
-            primed: Cell::new(None),
         }))
     }
 
@@ -514,35 +677,125 @@ impl Transformer {
         self.q4.as_ref().ok_or(KError::InvalidArg)
     }
 
-    /// The host step of a pass of a model with an n-gram table ([`Model::embed_context`]): each row's
-    /// table rows, gathered from the map and staged on the device for the pass's dequant.
-    pub(super) fn ple_gather(&self, s: &Stream, ctx: &[i32]) -> Result<(), KError> {
-        let Some(p) = self.q4.as_ref().and_then(|q| q.ple.as_ref()) else {
-            return Ok(());
-        };
-        let n = p.mult.len();
-        let rows = (ctx.len() / n) as i64;
-        if !ctx.len().is_multiple_of(n) || rows > self.max_rows {
+    /// [`Model::host_rows`]: each row's n-gram table rows, gathered from the map and staged on the
+    /// device for the pass's dequant, and its pooled key's rope positions.
+    pub(super) fn host_rows_q4(&self, s: &Stream, h: &crate::HostRows) -> Result<(), KError> {
+        let q = self.q4()?;
+        let rows = h.pooled.len() as i64;
+        if rows > self.max_rows {
             return Err(KError::InvalidArg);
         }
-        let t = &p.table;
-        let ids = p.rows(ctx);
-        for (i, &id) in ids.iter().enumerate() {
-            if id >= t.n {
+        if let Some(p) = &q.ple {
+            if h.context.len() != rows as usize * p.mult.len() {
                 return Err(KError::InvalidArg);
             }
-            let from = t.at + id * t.row;
-            t.cpu
-                .upload_map(&t.stage, i as u64 * t.row, &t.map, from..from + t.row)?;
+            let t = &p.table;
+            let ids = p.rows(h.context);
+            for (i, &id) in ids.iter().enumerate() {
+                if id >= t.n {
+                    return Err(KError::InvalidArg);
+                }
+                let from = t.at + id * t.row;
+                t.cpu
+                    .upload_map(&t.stage, i as u64 * t.row, &t.map, from..from + t.row)?;
+            }
+            let mut bytes = t.bytes.borrow_mut();
+            let bytes = &mut bytes[..ids.len() * t.row as usize];
+            if !bytes.is_empty() {
+                t.cpu.download(&t.stage, 0, bytes)?;
+                s.upload(&t.rows, 0, bytes)?;
+            }
         }
-        let mut bytes = t.bytes.borrow_mut();
-        let bytes = &mut bytes[..ids.len() * t.row as usize];
-        if !bytes.is_empty() {
-            t.cpu.download(&t.stage, 0, bytes)?;
-            s.upload(&t.rows, 0, bytes)?;
+        if let Some(sp) = &q.qsa {
+            s.upload(&sp.pos, 0, h.pooled.as_flattened())?;
         }
-        p.primed.set(Some(rows));
+        q.primed.set(Some(rows));
         Ok(())
+    }
+
+    /// Layer `layer`'s attention where it is sparse ([`Qsa`]): its indexer's raw key from `h` into
+    /// the index, each block it ends pooled, roped and stored, then `larch_qsa_attn` of every row of
+    /// `q` (normed and roped as `multi` says) into `attn`; false, with nothing run, on any other layer.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn sparse_attn(
+        &self,
+        s: &Stream,
+        b: &StepBatch,
+        kv: &KvPool,
+        layer: u32,
+        h: &Tensor,
+        q: &Tensor,
+        rope: &ops::RopeParams,
+        multi: Option<[u32; 4]>,
+        attn: &Tensor,
+        scale: f32,
+    ) -> Result<bool, KError> {
+        let Some(sp) = self.q4.as_ref().and_then(|q| q.qsa.as_ref()) else {
+            return Ok(false);
+        };
+        let Some(Some(qa)) = sp.layers.get(layer as usize) else {
+            return Ok(false);
+        };
+        let (rows, eps) = (q.shape()[0], self.cfg.rms_eps);
+        let index = KvPool {
+            n_kv_heads: sp.per_row,
+            head_dim: sp.idim as u32,
+            ..*kv
+        };
+        let key = Tensor::new(&sp.key, 0, DType::F16, &[rows, 1, sp.idim])?;
+        self.linear(s, qa.wk, None, h, &flat(&key)?)?;
+        let (il, head, block) = (qa.layer, qa.head, sp.block);
+        ops::qsa_write(s, &index, il, head, block, Some(&key), None, &b.slot_ids)?;
+        ops::qsa_pool(
+            s,
+            &index,
+            il,
+            head,
+            block,
+            &b.slot_ids,
+            &self.t(qa.k_norm)?,
+            eps,
+            &key,
+        )?;
+        let pos = Tensor::new(&sp.pos, 0, DType::I32, &[rows, 4])?;
+        let sections = self.cfg.rope.sections.ok_or(KError::InvalidArg)?;
+        ops::rope_multi(s, &key, &pos, rope, sections, ops::RopeMode::Imrope)?;
+        ops::qsa_write(s, &index, il, head, block, None, Some(&key), &b.slot_ids)?;
+        let iq = Tensor::new(&sp.iq, 0, DType::F16, &[rows, sp.heads, sp.idim])?;
+        self.linear(s, qa.wq, None, h, &flat(&iq)?)?;
+        ops::qk_norm(s, &iq, &self.t(qa.q_norm)?, eps)?;
+        match multi {
+            Some(sec) => ops::rope_multi(s, &iq, &b.positions, rope, sec, ops::RopeMode::Imrope)?,
+            None => ops::rope(s, &iq, &b.positions, rope)?,
+        }
+        let (nd, np) = (i64::from(b.decode_rows), i64::from(b.prefill_rows));
+        let run = |r0: i64, n: i64, table: &Tensor, start: Option<&Tensor>, lens: &Tensor| {
+            ops::qsa_attn(
+                s,
+                &q.rows(r0, n)?,
+                &iq.rows(r0, n)?,
+                kv,
+                &index,
+                layer,
+                il,
+                head,
+                table,
+                start,
+                lens,
+                block,
+                sp.top,
+                scale,
+                &attn.rows(r0, n)?,
+            )
+        };
+        if nd > 0 {
+            run(0, nd, &b.block_table.rows(0, nd)?, None, &b.seq_lens)?;
+        }
+        if np > 0 {
+            let table = b.block_table.rows(nd, b.prefill_q_len.shape()[0])?;
+            run(nd, np, &table, Some(&b.prefill_q_start), &b.prefill_q_len)?;
+        }
+        Ok(true)
     }
 
     /// Mix `m` of the streams `x` (f32 `[n, hc d]`) into `out` (f16 `[n, d]`), through the scratch at
