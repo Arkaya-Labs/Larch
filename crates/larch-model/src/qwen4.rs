@@ -188,8 +188,32 @@ pub(super) type By<'a, T> = &'a dyn Fn(&str, &[i64]) -> Result<T, LoadError>;
 impl Qwen4 {
     /// A load on a device that lacks Qwen 4's own calls (a GPU backend may answer them UNSUPPORTED)
     /// is refused here with UnsupportedArch, not at its first step: `larch_hc_norm`, and with sparse
-    /// attention `larch_qsa_attn`, each a one-row call on zeros in buffers of their own.
+    /// attention `larch_qsa_attn`, each a one-row call on zeros in buffers of their own. A device
+    /// that cannot dequantize the n-gram table's type (an IQ4_NL table on a backend without i-quants)
+    /// is refused with UnsupportedQuant.
     pub(super) fn refuse_unsupported(&self, dev: &Device, s: &Stream) -> Result<(), LoadError> {
+        if let Some(t) = self.ple.as_ref().map(|p| (&p.table, p.dim)) {
+            let ((table, dim), bad) = (t, LoadError::BadGguf(code::TENSOR, 0));
+            let row = table
+                .dtype
+                .checked_bytes(dim as u64)
+                .ok_or(bad)?
+                .next_multiple_of(16);
+            let ran = (|| {
+                let b = Buffer::alloc(dev, row + 2 * dim as u64)?;
+                s.upload(&b, 0, &vec![0u8; (row + 2 * dim as u64) as usize])?;
+                let out = Tensor::new(&b, row, DType::F16, &[1, dim])?;
+                ops::dequant(s, &Tensor::new(&b, 0, table.dtype, &[1, dim])?, &out)?;
+                s.sync()
+            })();
+            match ran {
+                Err(KError::Unsupported) => {
+                    let ty = gguf::ggml_type(table.dtype).unwrap_or(0);
+                    return Err(LoadError::UnsupportedQuant(ty));
+                }
+                r => r.map_err(backend)?,
+            }
+        }
         let ran = (|| {
             // x f32 [1, 32] at 0, w f32 [1, 32] at 128, out f16 [1, 32] at 256; q, iq and out f16
             // [1, 1, 32] at 512, 576 and 640; the block table i32 [1, 1] at 768, lens i32 [1] at 832.
