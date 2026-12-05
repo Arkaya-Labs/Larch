@@ -460,7 +460,9 @@ larch_status qsa_attn(larch_stream* vs, const larch_tensor* q, const larch_tenso
     // Blocks a row may score: every block its block table can hold.
     const int64_t max_nb = std::max<int64_t>(1, tv.cols * pool->block_tokens / block);
     const int64_t max_pos = int64_t(top_blocks + 1) * block;
-    const int splits = qv.rows >= 32 ? 1 : int(std::clamp<int64_t>((max_pos + QSA_SPLIT - 1) / QSA_SPLIT, 1, 16));
+    // Splits by the positions a row attends alone, so a check's rows (up to 64 a step) sum as decode
+    // rows do, bit for bit; a larger prefill has rows enough to fill the device without them.
+    const int splits = qv.rows > 64 ? 1 : int(std::clamp<int64_t>((max_pos + QSA_SPLIT - 1) / QSA_SPLIT, 1, 16));
     // Rows a pass takes, so the scores of one pass stay within 32 MiB.
     const int64_t chunk = std::clamp<int64_t>((int64_t(32) << 20) / (max_nb * 4), 1, std::min<int64_t>(qv.rows, 65535));
     const int64_t part_floats = splits > 1 ? chunk * qv.shape[1] * splits * (pool->head_dim + 2) : 0;
