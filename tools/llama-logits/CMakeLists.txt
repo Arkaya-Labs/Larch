@@ -6,7 +6,7 @@
 cmake_minimum_required(VERSION 3.21)
 project(larch_llama_tools CXX)
 
-set(LLAMA_TAG b11458)
+set(LLAMA_TAG b13004)
 include(FetchContent)
 FetchContent_Declare(llama GIT_REPOSITORY https://github.com/ggml-org/llama.cpp GIT_TAG ${LLAMA_TAG} GIT_SHALLOW TRUE)
 set(LLAMA_BUILD_COMMON ON CACHE BOOL "" FORCE)

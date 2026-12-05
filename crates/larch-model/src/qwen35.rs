@@ -16,6 +16,8 @@ use larch_kernels::GdnState;
 
 /// A loader lookup: a tensor by name and shape.
 type Find<'a> = &'a dyn Fn(&str, &[i64]) -> Result<W, LoadError>;
+/// Rows `[r0, r0 + n)` of a matrix by name and shape: a quant row view or a float side copy.
+type Split<'a> = &'a dyn Fn(&str, &[i64], i64, i64) -> Result<W, LoadError>;
 
 /// Where the recurrent layers are, their geometry and the shared expert's width.
 #[derive(Clone, Debug, PartialEq)]
@@ -38,6 +40,7 @@ impl Hybrid {
         let name = match c.arch {
             Arch::Qwen35 => "qwen35",
             Arch::Qwen35Moe => "qwen35moe",
+            Arch::Qwen4 => "qwen4exp",
             _ => return Ok(None),
         };
         let bad = LoadError::BadGguf(code::KEY, 0);
@@ -87,7 +90,7 @@ impl Hybrid {
             }
         };
         let shared_ffn = match c.arch {
-            Arch::Qwen35Moe => u("expert_shared_feed_forward_length")?
+            Arch::Qwen35Moe | Arch::Qwen4 => u("expert_shared_feed_forward_length")?
                 .filter(|&v| v > 0)
                 .unwrap_or(c.ffn),
             _ => 0,
@@ -156,8 +159,11 @@ pub(super) struct Shared {
 
 impl Gdn {
     /// The weights of layer `i`, the `layer`-th recurrent one. `need` takes quant matrices and f32
-    /// vectors, `f32` an f32 matrix, `proj` a matrix in either form (see [`Gdn`]).
+    /// vectors, `f32` an f32 matrix, `proj` a matrix in either form (see [`Gdn`]), `split` rows of
+    /// one: Qwen 4's converter merges qkv with z and beta with alpha, as llama.cpp loads either.
+    #[allow(clippy::too_many_arguments)]
     pub fn load(
+        g: &Gguf,
         h: &Hybrid,
         d: i64,
         i: u32,
@@ -165,14 +171,36 @@ impl Gdn {
         need: Find,
         f32: Find,
         proj: Find,
+        split: Split,
     ) -> Result<Gdn, LoadError> {
         let n = |s: &str| format!("blk.{i}.{s}");
         let (ch, vd, vh) = (h.channels(), h.v_dim(), i64::from(h.v_heads));
+        let (qkvz, ba) = (n("attn_qkv_gate.weight"), n("ssm_beta_alpha.weight"));
+        let (qkv, z) = match g.tensor(&qkvz) {
+            Some(_) => (
+                split(&qkvz, &[ch + vd, d], 0, ch)?,
+                split(&qkvz, &[ch + vd, d], ch, vd)?,
+            ),
+            None => (
+                need(&n("attn_qkv.weight"), &[ch, d])?,
+                need(&n("attn_gate.weight"), &[vd, d])?,
+            ),
+        };
+        let (beta, alpha) = match g.tensor(&ba) {
+            Some(_) => (
+                split(&ba, &[2 * vh, d], 0, vh)?,
+                split(&ba, &[2 * vh, d], vh, vh)?,
+            ),
+            None => (
+                proj(&n("ssm_beta.weight"), &[vh, d])?,
+                proj(&n("ssm_alpha.weight"), &[vh, d])?,
+            ),
+        };
         Ok(Gdn {
-            qkv: need(&n("attn_qkv.weight"), &[ch, d])?,
-            z: need(&n("attn_gate.weight"), &[vd, d])?,
-            alpha: proj(&n("ssm_alpha.weight"), &[vh, d])?,
-            beta: proj(&n("ssm_beta.weight"), &[vh, d])?,
+            qkv,
+            z,
+            alpha,
+            beta,
             conv: f32(&n("ssm_conv1d.weight"), &[ch, i64::from(h.kernel)])?,
             dt: need(&n("ssm_dt.bias"), &[vh])?,
             a: need(&n("ssm_a"), &[vh])?,
@@ -263,6 +291,8 @@ impl Scratch {
 pub(super) struct States {
     conv: Buffer,
     ssm: Buffer,
+    /// Qwen 4's n-gram conv state, [`Transformer::ple_slot_bytes`] a slot.
+    ple: Option<Buffer>,
     slots: u32,
     phys: u32,
     map: Vec<u32>,
@@ -403,7 +433,8 @@ impl Transformer {
             return Ok(0);
         };
         let spares = spares.min(Transformer::CHECK_SLOTS);
-        if spares == 0 {
+        // As alloc_check_slots: no spare beside an n-gram conv.
+        if spares == 0 || c.arch == Arch::Qwen4 {
             return Ok(0);
         }
         let (conv, ssm) = h.slot_bytes();
@@ -435,17 +466,31 @@ impl Transformer {
         let route = DType::I32.bytes(2 * u64::from(rows));
         let scratch: u64 = Scratch::sizes(&h, c, i64::from(rows)).iter().sum();
         // As the loader's `proj` and `side` take them.
+        // Float (and Qwen 4's bf16) matrices, which the loader copies to f16.
         let float = |t: &&gguf::TensorInfo| {
-            gguf::dtype(t.ggml_type).is_ok_and(|t| matches!(t, DType::F32 | DType::F16))
+            t.ggml_type == 30
+                || gguf::dtype(t.ggml_type).is_ok_and(|t| matches!(t, DType::F32 | DType::F16))
         };
+        let q4 = c.arch == Arch::Qwen4;
+        let globals = ["output_hc_down.weight", "output_hc_up.weight"].map(|n| g.tensor(n));
         let mut side = 0u64;
+        for t in globals.into_iter().flatten().filter(|_| q4).filter(float) {
+            side = side.saturating_add(2 * t.dims.iter().product::<u64>());
+        }
         for i in 0..c.n_layers {
             let t = |s: &str| g.tensor(&format!("blk.{i}.{s}"));
-            let gdn =
-                h.recurrent[i as usize].then(|| [t("ssm_alpha.weight"), t("ssm_beta.weight")]);
-            let gdn = gdn.into_iter().flatten().flatten().filter(float);
+            let gdn = h.recurrent[i as usize].then(|| {
+                [
+                    t("ssm_alpha.weight"),
+                    t("ssm_beta.weight"),
+                    t("ssm_beta_alpha.weight"),
+                ]
+            });
+            let idx = (q4 && !h.recurrent[i as usize])
+                .then(|| [t("indexer.q_proj.weight"), t("indexer.k_proj.weight")]);
+            let gdn = gdn.into_iter().flatten().chain(idx.into_iter().flatten());
             let shared = t("ffn_gate_inp_shexp.weight").filter(|_| h.shared_ffn > 0);
-            for t in gdn.chain(shared) {
+            for t in gdn.flatten().chain(shared).filter(float) {
                 let n = t.dims.iter().fold(1u64, |a, &d| a.saturating_mul(d));
                 side = side.saturating_add(n.saturating_mul(2));
             }
@@ -454,9 +499,12 @@ impl Transformer {
             u64::from(c.d_model),
             u64::from(c.n_heads) * u64::from(c.head_dim),
         );
-        let widest = (2 * qd).max(h.channels() as u64);
+        let widest = (2 * qd)
+            .max(h.channels() as u64)
+            .max(qwen4::Qwen4::widest(g, c)?);
         let dq = 2 * d * widest.saturating_sub(qd.max(d));
-        Ok(state.saturating_add(scratch + side + dq + route))
+        let q4 = qwen4::Qwen4::bytes(g, c, rows, slots)?;
+        Ok(state.saturating_add(scratch + side + dq + route + q4))
     }
 
     fn hybrid(&self) -> Result<(&Hybrid, &Scratch), KError> {
@@ -475,7 +523,12 @@ impl Transformer {
     /// [`Model::alloc_checks`]: the state again, zeroed, with `spares` spares, at most
     /// [`Transformer::CHECK_SLOTS`].
     pub(super) fn alloc_check_slots(&mut self, s: &Stream, spares: u32) -> Result<(), LoadError> {
-        let spares = spares.min(Transformer::CHECK_SLOTS);
+        // ponytail: a check's rewind replays the Gated DeltaNet layers' recorded inputs, not the n-gram
+        // conv's; a Qwen 4 load keeps no spare (one-row checks only) until the MTP drafter records it.
+        let spares = match self.ple_slot_bytes() {
+            0 => spares.min(Transformer::CHECK_SLOTS),
+            _ => 0,
+        };
         match self.states.as_ref().map(States::slots) {
             Some(slots) => self.alloc_slots(s, slots, spares),
             None => Ok(()),
@@ -498,9 +551,14 @@ impl Transformer {
                 buf: alloc(Replay::bytes(h))?,
             }),
         };
+        let ple = match self.ple_slot_bytes() {
+            0 => None,
+            c => Some(alloc(c * u64::from(phys))?),
+        };
         let st = States {
             conv: alloc(conv * n)?,
             ssm: alloc(ssm * n)?,
+            ple,
             slots,
             phys,
             map: (0..slots).collect(),
@@ -523,6 +581,7 @@ impl Transformer {
     // ponytail: old and new buffers coexist (no data lost on an OOM), so a grow needs room for the
     // whole new state; download, free and upload when a 5th chat waits beside room for one slot.
     pub(super) fn grow_slots(&mut self, s: &Stream, want: u32, room: u64) -> Result<u32, KError> {
+        let pc = self.ple_slot_bytes();
         let (Some(h), Some(st)) = (&self.hybrid, &mut self.states) else {
             return Err(KError::InvalidArg);
         };
@@ -532,7 +591,7 @@ impl Transformer {
         let (conv, ssm) = h.slot_bytes();
         let layers = u64::from(h.gdn_layers());
         let spares = st.phys - st.slots;
-        let fit = room / ((conv + ssm) * layers).max(1);
+        let fit = room / ((conv + ssm) * layers + pc).max(1);
         let slots = u64::from(want).min(fit.saturating_sub(u64::from(spares))) as u32;
         if slots <= st.slots {
             return Ok(st.slots);
@@ -544,10 +603,21 @@ impl Transformer {
             Buffer::alloc(dev, (conv * layers * u64::from(phys)).max(1))?,
             Buffer::alloc(dev, (ssm * layers * u64::from(phys)).max(1))?,
         ];
+        let new_ple = match &st.ple {
+            Some(_) => Some(Buffer::alloc(dev, (pc * u64::from(phys)).max(1))?),
+            None => None,
+        };
         // Spares move up past the new slots; the sequences' own stay where they are.
-        let mut host = vec![0u8; (conv.max(ssm) * u64::from(st.phys)) as usize];
-        for layer in 0..layers {
-            for (from, to, n) in [(&st.conv, &new[0], conv), (&st.ssm, &new[1], ssm)] {
+        let mut host = vec![0u8; (conv.max(ssm).max(pc) * u64::from(st.phys)) as usize];
+        let mut parts = vec![
+            (&st.conv, &new[0], conv, layers),
+            (&st.ssm, &new[1], ssm, layers),
+        ];
+        if let (Some(c), Some(nc)) = (&st.ple, &new_ple) {
+            parts.push((c, nc, pc, 1));
+        }
+        for (from, to, n, layers) in parts {
+            for layer in 0..layers {
                 let host = &mut host[..(n * u64::from(st.phys)) as usize];
                 s.download(from, layer * u64::from(st.phys) * n, host)?;
                 let (own, spare) = host.split_at((n * u64::from(old)) as usize);
@@ -559,6 +629,7 @@ impl Transformer {
             }
         }
         let [conv_buf, ssm_buf] = new;
+        st.ple = new_ple;
         let moved = |p: u32| if p < old { p } else { p + grow };
         (st.conv, st.ssm, st.slots, st.phys) = (conv_buf, ssm_buf, slots, phys);
         st.map = (st.map.iter().map(|&p| moved(p)))
@@ -573,6 +644,7 @@ impl Transformer {
 
     /// Zeroes `slot` in every layer: the state before position 0.
     pub(super) fn zero_slot(&mut self, s: &Stream, slot: u32) -> Result<(), KError> {
+        let pc = self.ple_slot_bytes();
         let (Some(h), Some(st)) = (&self.hybrid, &mut self.states) else {
             return Err(KError::InvalidArg);
         };
@@ -581,11 +653,14 @@ impl Transformer {
         }
         st.release(slot);
         let (conv, ssm) = h.slot_bytes();
-        let zeros = vec![0u8; conv.max(ssm) as usize];
+        let zeros = vec![0u8; conv.max(ssm).max(pc) as usize];
         for layer in 0..u64::from(h.gdn_layers()) {
             let at = layer * u64::from(st.phys) + u64::from(slot);
             s.upload(&st.conv, at * conv, &zeros[..conv as usize])?;
             s.upload(&st.ssm, at * ssm, &zeros[..ssm as usize])?;
+        }
+        if let Some(c) = &st.ple {
+            s.upload(c, u64::from(slot) * pc, &zeros[..pc as usize])?;
         }
         Ok(())
     }
@@ -596,6 +671,7 @@ impl Transformer {
     // ponytail: through the host (the ABI has no device copy); 64 MB a slot on the 35B. Add a copy
     // op when a profile shows it beside the prefill it saves.
     pub fn copy_slot(&mut self, s: &Stream, from: u32, to: u32) -> Result<(), KError> {
+        let pc = self.ple_slot_bytes();
         let (Some(h), Some(st)) = (&self.hybrid, &mut self.states) else {
             return Err(KError::InvalidArg);
         };
@@ -608,7 +684,7 @@ impl Transformer {
         }
         st.release(to);
         let (conv, ssm) = h.slot_bytes();
-        let mut host = vec![0u8; conv.max(ssm) as usize];
+        let mut host = vec![0u8; conv.max(ssm).max(pc) as usize];
         for layer in 0..u64::from(h.gdn_layers()) {
             let at = |slot: u32| layer * u64::from(st.phys) + u64::from(slot);
             for (buf, n) in [(&st.conv, conv), (&st.ssm, ssm)] {
@@ -616,6 +692,11 @@ impl Transformer {
                 s.download(buf, at(src) * n, host)?;
                 s.upload(buf, at(to) * n, host)?;
             }
+        }
+        if let Some(c) = &st.ple {
+            let host = &mut host[..pc as usize];
+            s.download(c, u64::from(src) * pc, host)?;
+            s.upload(c, u64::from(to) * pc, host)?;
         }
         Ok(())
     }
@@ -632,7 +713,7 @@ impl Transformer {
     pub fn state_size(&self) -> usize {
         self.hybrid.as_ref().map_or(0, |h| {
             let (conv, ssm) = h.slot_bytes();
-            ((conv + ssm) * u64::from(h.gdn_layers())) as usize
+            ((conv + ssm) * u64::from(h.gdn_layers()) + self.ple_slot_bytes()) as usize
         })
     }
 
@@ -646,6 +727,11 @@ impl Transformer {
         if out.len() != self.state_size() {
             return Err(KError::InvalidArg);
         }
+        let pc = self.ple_slot_bytes() as usize;
+        let (out, tail) = out.split_at_mut(out.len() - pc);
+        if let Some(c) = &st.ple {
+            s.download(c, p * pc as u64, tail)?;
+        }
         for (layer, o) in out.chunks_exact_mut((conv + ssm) as usize).enumerate() {
             let at = layer as u64 * u64::from(st.phys) + p;
             let (c, r) = o.split_at_mut(conv as usize);
@@ -658,15 +744,20 @@ impl Transformer {
     /// Writes [`Self::state_bytes`]' bytes into `slot`, after the queued work: a reload carries a
     /// parked sequence's state across. `InvalidArg` for a slot out of range or bytes of another size.
     pub fn set_state_bytes(&mut self, s: &Stream, slot: u32, bytes: &[u8]) -> Result<(), KError> {
+        let pc = self.ple_slot_bytes();
         let (Some(h), Some(st)) = (&self.hybrid, &mut self.states) else {
             return Err(KError::InvalidArg);
         };
         let (conv, ssm) = h.slot_bytes();
         let layer_bytes = (conv + ssm) as usize;
-        if slot >= st.slots || bytes.len() != layer_bytes * h.gdn_layers() as usize {
+        if slot >= st.slots || bytes.len() != layer_bytes * h.gdn_layers() as usize + pc as usize {
             return Err(KError::InvalidArg);
         }
         st.release(slot);
+        let (bytes, tail) = bytes.split_at(bytes.len() - pc as usize);
+        if let Some(c) = &st.ple {
+            s.upload(c, u64::from(slot) * pc, tail)?;
+        }
         for (layer, b) in bytes.chunks_exact(layer_bytes).enumerate() {
             let at = layer as u64 * u64::from(st.phys) + u64::from(slot);
             let (c, r) = b.split_at(conv as usize);
@@ -968,15 +1059,7 @@ impl Transformer {
         }
         let gs = gdn_state(hy, st);
         let lens = &b.q_lens;
-        let i32s = |at: u64, n: i64| Tensor::new(&st.route, at, DType::I32, &[n]);
-        let routed = match st.step {
-            Some(snapped) => Some((
-                i32s(0, lens.shape()[0])?,
-                (snapped.then(|| i32s(DType::I32.bytes(self.max_rows as u64), rows)))
-                    .transpose()?,
-            )),
-            None => None,
-        };
+        let routed = self.state_route(st, b, rows)?;
         let (slots, snaps) = match &routed {
             Some((sl, sn)) => (sl, sn.as_ref()),
             None => (&b.slots, None),
@@ -985,10 +1068,81 @@ impl Transformer {
         if self.gdn_core(s, l, &gs, ins, &z, (slots, lens, snaps), &conv, &o, &gated)? {
             return self.gdn_out(s, l, &gated, out, resid);
         }
-        // llama.cpp's build_norm_gated: RMS norm per v head, times silu(z).
+        // llama.cpp's build_norm_gated: RMS norm per v head, times silu(z); Qwen 4's sigmoid(z).
         ops::qk_norm(s, &o, &self.t(l.norm)?, eps)?;
-        ops::silu_mul(s, &z, &flat(&o)?, &gated)?;
+        match self.cfg.arch {
+            Arch::Qwen4 => ops::sigmoid_mul(s, &flat(&o)?, &z, &gated)?,
+            _ => ops::silu_mul(s, &z, &flat(&o)?, &gated)?,
+        }
         self.gdn_out(s, l, &gated, out, resid)
+    }
+
+    /// The step's routed physical slots and snapshot table ([`Transformer::route_state`]), which the
+    /// recurrent layers read in place of the batch's slots; None for a step that is not routed.
+    fn state_route<'a>(
+        &self,
+        st: &'a States,
+        b: &StateBatch,
+        rows: i64,
+    ) -> Result<Option<(Tensor<'a>, Option<Tensor<'a>>)>, KError> {
+        let i32s = |at: u64, n: i64| Tensor::new(&st.route, at, DType::I32, &[n]);
+        st.step
+            .map(|snapped| {
+                Ok((
+                    i32s(0, b.q_lens.shape()[0])?,
+                    (snapped.then(|| i32s(DType::I32.bytes(self.max_rows as u64), rows)))
+                        .transpose()?,
+                ))
+            })
+            .transpose()
+    }
+
+    /// Qwen 4's n-gram conv state a slot in bytes, f16 `[kernel - 1, hc d]`; 0 for any other model.
+    pub(super) fn ple_slot_bytes(&self) -> u64 {
+        let (Some(q), Some(p)) = (
+            self.q4.as_ref(),
+            self.q4.as_ref().and_then(|q| q.ple.as_ref()),
+        ) else {
+            return 0;
+        };
+        DType::F16.bytes(u64::from(p.kernel - 1) * q.hc as u64 * u64::from(self.cfg.d_model))
+    }
+
+    /// Qwen 4's n-gram conv of `x` (f16 `[rows, hc d]`) by `w` (f32 `[hc d, kernel]`) into `out`, with
+    /// its silu, every row as `state` maps it: `larch_gdn_conv` on a state of one layer whose channels
+    /// are 2 (hc d / 4) + hc d / 2 heads of width 1. The step never touches the delta-rule state, so the
+    /// layers' own stands in for it (hc d / 2 f32 a slot, far below one layer's heads x head_dim^2).
+    pub(super) fn ple_conv(
+        &self,
+        s: &Stream,
+        p: &qwen4::Ple,
+        w: &Tensor,
+        x: &Tensor,
+        out: &Tensor,
+        state: Option<&StateBatch>,
+    ) -> Result<(), KError> {
+        let (st, b) = match (&self.states, state) {
+            (Some(st), Some(b)) => (st, b),
+            _ => return Err(KError::InvalidArg),
+        };
+        let conv = st.ple.as_ref().ok_or(KError::InvalidArg)?;
+        let wide = u32::try_from(x.shape()[1]).map_err(|_| KError::InvalidArg)?;
+        let gs = GdnState {
+            conv,
+            ssm: &st.ssm,
+            n_slots: st.phys,
+            n_layers: 1,
+            kernel: p.kernel,
+            k_heads: wide / 4,
+            v_heads: wide / 2,
+            head_dim: 1,
+        };
+        let routed = self.state_route(st, b, x.shape()[0])?;
+        let (slots, snaps) = match &routed {
+            Some((sl, sn)) => (sl, sn.as_ref()),
+            None => (&b.slots, None),
+        };
+        ops::gdn_conv(s, x, w, &gs, 0, slots, &b.q_lens, snaps, out)
     }
 
     /// Layer `l`'s conv and delta rule over `[qkv, alpha, beta]`, its state as `gs` holds it and

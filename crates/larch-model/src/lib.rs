@@ -165,6 +165,16 @@ pub struct EmbedRun<'a> {
     pub ids: Tensor<'a>,
 }
 
+/// [`Model::embed_context`]'s value for an image's row.
+pub const IMAGE_CONTEXT: i32 = -2;
+
+/// [`Model::embed_context`]'s rows for positions `rows` of the sequence `seq` (images already
+/// [`IMAGE_CONTEXT`]): each position's token, then the `n` before it nearest first, -1 before the start.
+pub fn context_rows(seq: &[i32], rows: std::ops::Range<usize>, n: usize) -> Vec<i32> {
+    rows.flat_map(|p| (0..=n).map(move |j| p.checked_sub(j).map_or(-1, |q| seq[q])))
+        .collect()
+}
+
 /// What the engine drives: a config and one forward pass per step.
 pub trait Model: Send {
     fn config(&self) -> &ModelConfig;
@@ -331,6 +341,20 @@ pub trait Model: Send {
     /// device, so a caller that calls it once calls it before every pass. Nothing for any other
     /// model.
     fn embed_tokens(&self, _s: &Stream, _ids: &[i32]) -> Result<(), KError> {
+        Ok(())
+    }
+
+    /// Tokens before a row that its input reads ([`Model::embed_context`]): Qwen 4's n-gram table's
+    /// n - 1; 0 for a model that reads none.
+    fn context_tokens(&self) -> usize {
+        0
+    }
+
+    /// The host step before each forward pass of a model with [`Model::context_tokens`] `n` > 0, beside
+    /// [`Model::embed_tokens`]: per row, in row order, its own token then the `n` before it in its
+    /// sequence, nearest first, `n + 1` values a row; -1 where the sequence has none, [`IMAGE_CONTEXT`]
+    /// for an image's row. Such a model refuses an eager pass not primed so (`InvalidArg`).
+    fn embed_context(&self, _s: &Stream, _ctx: &[i32]) -> Result<(), KError> {
         Ok(())
     }
 
