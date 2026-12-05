@@ -1,0 +1,388 @@
+// Qwen 4's ops (ABI 6) on the CPU reference against larch.h's definitions in double, then on GPU 0 (where it has
+// them) against the reference: the hyper-connection norm, mix and update, silu, the n-gram gate, and sparse
+// attention, whose dense rows must be larch_attn's bit for bit on the same device and whose sparse rows must attend
+// to exactly the blocks the scores pick.
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <numeric>
+#include <vector>
+
+#include "testdata.h"
+
+static int failures = 0;
+#define CHECK(cond)                                                          \
+  do {                                                                       \
+    if (!(cond)) {                                                           \
+      std::fprintf(stderr, "%s:%d: CHECK(%s)\n", __FILE__, __LINE__, #cond); \
+      ++failures;                                                            \
+    }                                                                        \
+  } while (0)
+#define OK(call) CHECK((call) == LARCH_OK)
+
+static larch_device* dev;
+static larch_stream* st;
+static std::vector<larch_buffer*> owned;
+
+static larch_buffer* buffer(const void* src, size_t n) {
+  larch_buffer* b = nullptr;
+  OK(larch_buffer_alloc(dev, n, &b));
+  if (src) OK(larch_upload(st, b, 0, src, n));
+  owned.push_back(b);
+  return b;
+}
+static larch_tensor tensor(larch_dtype t, std::vector<int64_t> shape, const void* src, size_t n) {
+  larch_tensor x = {buffer(src, n), 0, t, uint32_t(shape.size()), {}, {}};
+  for (int64_t i = int64_t(shape.size()) - 1, stride = 1; i >= 0; stride *= shape[size_t(i)], --i) {
+    x.shape[i] = shape[size_t(i)];
+    x.stride[i] = stride;
+  }
+  return x;
+}
+static uint16_t to_half(float f) {  // round to nearest even, finite inputs in range
+  uint32_t x;
+  std::memcpy(&x, &f, 4);
+  const uint32_t ax = x & 0x7fffffff, sign = (x >> 16) & 0x8000;
+  if (ax < 0x38800000) {
+    float a;
+    std::memcpy(&a, &ax, 4);
+    return uint16_t(sign | uint32_t(std::nearbyint(a * 0x1p24f)));
+  }
+  return uint16_t(sign | ((ax + 0xfff + ((ax >> 13) & 1) - 0x38000000) >> 13));
+}
+static float from_half(uint16_t h) {
+  const int e = h >> 10 & 31, m = h & 1023;
+  const float v = e ? std::ldexp(float(m + 1024), e - 25) : std::ldexp(float(m), -24);
+  return h & 0x8000 ? -v : v;
+}
+// Values rounded to f16 (so the expectation reads what the op reads) and their tensor.
+struct hvals {
+  std::vector<float> v;
+  larch_tensor t;
+};
+static hvals f16(std::vector<int64_t> shape, rng& g, float lo, float hi) {
+  int64_t n = 1;
+  for (int64_t d : shape) n *= d;
+  std::uniform_real_distribution<float> u(lo, hi);
+  std::vector<uint16_t> h(static_cast<size_t>(n));
+  hvals out;
+  for (auto& x : h) {
+    x = to_half(u(g));
+    out.v.push_back(from_half(x));
+  }
+  out.t = tensor(LARCH_F16, shape, h.data(), h.size() * 2);
+  return out;
+}
+static std::vector<float> floats(size_t n, rng& g, float lo, float hi) {
+  std::uniform_real_distribution<float> u(lo, hi);
+  std::vector<float> v(n);
+  for (float& x : v) x = u(g);
+  return v;
+}
+static larch_tensor f32(std::vector<int64_t> shape, const std::vector<float>& v) {
+  return tensor(LARCH_F32, shape, v.data(), v.size() * 4);
+}
+static larch_tensor i32(std::vector<int64_t> shape, const std::vector<int32_t>& v) {
+  return tensor(LARCH_I32, shape, v.data(), v.size() * 4);
+}
+static std::vector<float> get(const larch_tensor& t, size_t n) {
+  std::vector<float> v(n);
+  if (t.dtype == LARCH_F32) {
+    OK(larch_download(st, t.buf, t.offset, v.data(), n * 4));
+    OK(larch_stream_sync(st));
+  } else {
+    std::vector<uint16_t> h(n);
+    OK(larch_download(st, t.buf, t.offset, h.data(), n * 2));
+    OK(larch_stream_sync(st));
+    for (size_t i = 0; i < n; ++i) v[i] = from_half(h[i]);
+  }
+  return v;
+}
+static double sig(double x) { return 1 / (1 + std::exp(-x)); }
+static bool near(double a, double b, double tol) { return std::fabs(a - b) <= tol * (1 + std::fabs(b)); }
+static int count_off(const std::vector<float>& got, const std::vector<double>& want, double tol) {
+  int bad = 0;
+  for (size_t i = 0; i < got.size(); ++i) bad += !near(got[i], want[i], tol);
+  return bad;
+}
+static double rms_scale(const double* v, int64_t n, double eps) {
+  double ss = 0;
+  for (int64_t i = 0; i < n; ++i) ss += v[i] * v[i];
+  return 1 / std::sqrt(ss / double(n) + eps);
+}
+
+constexpr int64_t ROWS = 3, HC = 4, D = 64, W = HC * D;
+constexpr float EPS = 1e-6f;
+
+// Every output of one run on dev, in a fixed order, for the GPU pass to compare with the reference's.
+static std::vector<std::vector<float>> outputs;
+
+static void hyper_connections() {
+  rng g(5);
+  const std::vector<float> x = floats(size_t(ROWS * W), g, -2, 2), w = floats(size_t(W), g, 0.5f, 1.5f);
+  const larch_tensor xt = f32({ROWS, W}, x), wt = f32({HC, D}, w);
+  const larch_tensor norm = tensor(LARCH_F16, {ROWS, W}, nullptr, size_t(ROWS * W * 2));
+  OK(larch_hc_norm(st, &xt, &wt, EPS, &norm));
+  std::vector<double> want(size_t(ROWS * W));
+  for (int64_t r = 0; r < ROWS; ++r)
+    for (int64_t s = 0; s < HC; ++s) {
+      std::vector<double> v(x.begin() + r * W + s * D, x.begin() + r * W + s * D + D);
+      const double sc = rms_scale(v.data(), D, EPS);
+      for (int64_t i = 0; i < D; ++i) want[size_t(r * W + s * D + i)] = v[size_t(i)] * sc * w[size_t(s * D + i)];
+    }
+  outputs.push_back(get(norm, want.size()));
+  CHECK(count_off(outputs.back(), want, 2e-3) == 0);
+
+  hvals y = f16({ROWS, W}, g, -6, 6);
+  const larch_tensor yo = tensor(LARCH_F16, {ROWS, W}, nullptr, size_t(ROWS * W * 2));
+  OK(larch_silu(st, &y.t, &yo));
+  for (size_t i = 0; i < want.size(); ++i) want[i] = y.v[i] * sig(y.v[i]);
+  outputs.push_back(get(yo, want.size()));
+  CHECK(count_off(outputs.back(), want, 2e-3) == 0);
+  OK(larch_silu(st, &y.t, &y.t));  // in place
+  CHECK(get(y.t, want.size()) == outputs.back());
+
+  hvals xn = f16({ROWS, W}, g, -2, 2), gate = f16({ROWS, W}, g, -4, 4);
+  const larch_tensor mixed = tensor(LARCH_F16, {ROWS, D}, nullptr, size_t(ROWS * D * 2));
+  OK(larch_hc_mix(st, &xn.t, &gate.t, &mixed));
+  std::vector<double> mw(size_t(ROWS * D), 0.0);
+  for (int64_t r = 0; r < ROWS; ++r)
+    for (int64_t s = 0; s < HC; ++s)
+      for (int64_t i = 0; i < D; ++i) {
+        const size_t k = size_t(r * W + s * D + i);
+        mw[size_t(r * D + i)] += xn.v[k] * sig(gate.v[k]);
+      }
+  outputs.push_back(get(mixed, mw.size()));
+  CHECK(count_off(outputs.back(), mw, 2e-3) == 0);
+
+  // inject as a column view of a wider f16 product (the down projection's last hc columns), then f32.
+  hvals out = f16({ROWS, D}, g, -1, 1), wide = f16({ROWS, 8 + HC}, g, -3, 3);
+  larch_tensor inj = wide.t;
+  inj.offset = 8 * 2;
+  inj.shape[1] = HC;
+  for (int pass = 0; pass < 2; ++pass) {
+    const larch_tensor res = f32({ROWS, W}, x);
+    std::vector<float> inj32;
+    for (int64_t r = 0; r < ROWS; ++r)
+      for (int64_t s = 0; s < HC; ++s) inj32.push_back(wide.v[size_t(r * (8 + HC) + 8 + s)]);
+    const larch_tensor inj_f32 = f32({ROWS, HC}, inj32);
+    OK(larch_hc_post(st, &res, &out.t, pass ? &inj_f32 : &inj));
+    for (int64_t r = 0; r < ROWS; ++r)
+      for (int64_t s = 0; s < HC; ++s)
+        for (int64_t i = 0; i < D; ++i)
+          want[size_t(r * W + s * D + i)] =
+              x[size_t(r * W + s * D + i)] + 2 * sig(inj32[size_t(r * HC + s)]) * out.v[size_t(r * D + i)];
+    outputs.push_back(get(res, want.size()));
+    CHECK(count_off(outputs.back(), want, 1e-5) == 0);
+  }
+}
+
+static void ngram_gate() {
+  rng g(9);
+  const std::vector<float> x = floats(size_t(ROWS * W), g, -2, 2);
+  hvals key = f16({ROWS, W}, g, -1, 1), value = f16({ROWS, D}, g, -1, 1);
+  const std::vector<float> wk = floats(size_t(W), g, 0.5f, 1.5f), wq = floats(size_t(W), g, 0.5f, 1.5f),
+                           wc = floats(size_t(W), g, 0.5f, 1.5f);
+  const larch_tensor xt = f32({ROWS, W}, x), wkt = f32({HC, D}, wk), wqt = f32({HC, D}, wq), wct = f32({HC, D}, wc);
+  const larch_tensor conv = tensor(LARCH_F16, {ROWS, W}, nullptr, size_t(ROWS * W * 2));
+  OK(larch_ple_gate(st, &xt, &key.t, &value.t, &wkt, &wqt, &wct, EPS, &conv));
+  std::vector<double> want_x(size_t(ROWS * W)), want_c(size_t(ROWS * W));
+  for (int64_t r = 0; r < ROWS; ++r)
+    for (int64_t s = 0; s < HC; ++s) {
+      const size_t o = size_t(r * W + s * D);
+      std::vector<double> k(key.v.begin() + int64_t(o), key.v.begin() + int64_t(o) + D),
+          q(x.begin() + int64_t(o), x.begin() + int64_t(o) + D), v(static_cast<size_t>(D));
+      const double ks = rms_scale(k.data(), D, EPS), qs = rms_scale(q.data(), D, EPS);
+      double t = 0;
+      for (int64_t i = 0; i < D; ++i) t += k[size_t(i)] * ks * wk[o % W + size_t(i)] * q[size_t(i)] * qs * wq[o % W + size_t(i)];
+      t /= std::sqrt(double(D));
+      const double gate = sig((t > 0 ? 1 : t < 0 ? -1 : 0) * std::sqrt(std::max(std::fabs(t), 1e-6)));
+      for (int64_t i = 0; i < D; ++i) v[size_t(i)] = value.v[size_t(r * D + i)] * gate;
+      const double vs = rms_scale(v.data(), D, EPS);
+      for (int64_t i = 0; i < D; ++i) {
+        want_c[o + size_t(i)] = v[size_t(i)] * vs * wc[o % W + size_t(i)];
+        want_x[o + size_t(i)] = q[size_t(i)] + v[size_t(i)];
+      }
+    }
+  outputs.push_back(get(conv, want_c.size()));
+  CHECK(count_off(outputs.back(), want_c, 3e-3) == 0);
+  outputs.push_back(get(xt, want_x.size()));
+  CHECK(count_off(outputs.back(), want_x, 1e-5) == 0);
+}
+
+// Sparse attention over one sequence of LEN positions in blocks of 4 (8 slots a page, pages in reverse order), 2 kv
+// heads of 32 for 4 q heads, an index of 2 heads of 16; top 3 blocks, so positions up to 15 are dense.
+constexpr int64_t LEN = 41, PAGE = 8, PAGES = 6, KVH = 2, HD = 32, QH = 4, IH = 2, IHD = 16, BLOCK = 4, TOP = 3;
+
+static void sparse_attention() {
+  rng g(13);
+  const int64_t slots_n = PAGE * PAGES;
+  std::vector<int32_t> table(static_cast<size_t>(PAGES));
+  for (int64_t i = 0; i < PAGES; ++i) table[size_t(i)] = int32_t(PAGES - 1 - i);
+  const auto slot = [&](int64_t p) { return table[size_t(p / PAGE)] * PAGE + p % PAGE; };
+  larch_kv_pool pool = {buffer(nullptr, size_t(slots_n * KVH * HD * 2)), buffer(nullptr, size_t(slots_n * KVH * HD * 2)),
+                        uint32_t(PAGES), uint32_t(PAGE), 1, uint32_t(KVH), uint32_t(HD), LARCH_F16, 0};
+  larch_kv_pool index = {buffer(nullptr, size_t(slots_n * IHD * 2)), buffer(nullptr, size_t(slots_n * IHD * 2)),
+                         uint32_t(PAGES), uint32_t(PAGE), 1, 1, uint32_t(IHD), LARCH_F16, 0};
+  std::vector<int32_t> slots(static_cast<size_t>(LEN));
+  for (int64_t p = 0; p < LEN; ++p) slots[size_t(p)] = int32_t(slot(p));
+  const larch_tensor slot_t = i32({LEN}, slots);
+  hvals k = f16({LEN, KVH, HD}, g, -1, 1), v = f16({LEN, KVH, HD}, g, -1, 1), raw = f16({LEN, 1, IHD}, g, -1, 1);
+  OK(larch_kv_write(st, &k.t, &v.t, &slot_t, &pool));
+  OK(larch_kv_write(st, &raw.t, &raw.t, &slot_t, &index));
+
+  // Pool every complete block, then store it at the block's last slot.
+  const int64_t nb = LEN / BLOCK;
+  std::vector<int32_t> members, last;
+  for (int64_t b = 0; b < nb; ++b) {
+    for (int64_t j = 0; j < BLOCK; ++j) members.push_back(int32_t(slot(b * BLOCK + j)));
+    last.push_back(int32_t(slot(b * BLOCK + BLOCK - 1)));
+  }
+  for (int64_t j = 0; j < BLOCK; ++j) members.push_back(-1);  // a padding row
+  last.push_back(-1);
+  const std::vector<float> kn = floats(size_t(IHD), g, 0.5f, 1.5f);
+  const larch_tensor mem_t = i32({nb + 1, BLOCK}, members), last_t = i32({nb + 1}, last), kn_t = f32({IHD}, kn);
+  const larch_tensor pooled = tensor(LARCH_F16, {nb + 1, 1, IHD}, nullptr, size_t((nb + 1) * IHD * 2));
+  OK(larch_qsa_pool(st, &index, &mem_t, &kn_t, EPS, &pooled));
+  std::vector<double> want(size_t((nb + 1) * IHD), 0.0);
+  for (int64_t b = 0; b < nb; ++b) {
+    std::vector<double> m(size_t(IHD), 0.0);
+    for (int64_t j = 0; j < BLOCK; ++j)
+      for (int64_t c = 0; c < IHD; ++c) m[size_t(c)] += raw.v[size_t((b * BLOCK + j) * IHD + c)] / BLOCK;
+    const double sc = rms_scale(m.data(), IHD, EPS);
+    for (int64_t c = 0; c < IHD; ++c) want[size_t(b * IHD + c)] = m[size_t(c)] * sc * kn[size_t(c)];
+  }
+  const std::vector<float> pooled_v = get(pooled, want.size());
+  outputs.push_back(pooled_v);
+  CHECK(count_off(pooled_v, want, 3e-3) == 0);
+  OK(larch_kv_write(st, &pooled, &pooled, &last_t, &index));
+
+  // Every position as one span from 0, then each of the last 5 as a decode row.
+  hvals q = f16({LEN, QH, HD}, g, -1, 1), iq = f16({LEN, IH, IHD}, g, -1, 1);
+  const std::vector<int32_t> zero = {0}, len = {int32_t(LEN)};
+  const larch_tensor bt = i32({1, PAGES}, table), start = i32({1}, zero), lens = i32({1}, len);
+  const larch_tensor out = tensor(LARCH_F16, {LEN, QH, HD}, nullptr, size_t(LEN * QH * HD * 2));
+  const larch_tensor dense = tensor(LARCH_F16, {LEN, QH, HD}, nullptr, size_t(LEN * QH * HD * 2));
+  const float scale = 1.0f / std::sqrt(float(HD));
+  OK(larch_qsa_attn(st, &q.t, &iq.t, &pool, &index, &bt, &start, &lens, BLOCK, TOP, scale, &out));
+  OK(larch_attn(st, &q.t, &pool, &bt, &start, &lens, nullptr, nullptr, 0, 0, scale, &dense));
+  const std::vector<float> got = get(out, size_t(LEN * QH * HD)), dense_v = get(dense, got.size());
+  outputs.push_back(got);
+  const int64_t row = QH * HD;
+  for (int64_t p = 0; p < LEN; ++p) {
+    const bool is_dense = (p + 1) / BLOCK <= TOP;
+    // Dense rows are larch_attn's, bit for bit; the sparse rows below.
+    if (is_dense) CHECK(std::equal(got.begin() + p * row, got.begin() + (p + 1) * row, dense_v.begin() + p * row));
+    if (is_dense) continue;
+    const int64_t nbp = (p + 1) / BLOCK;
+    std::vector<double> score(static_cast<size_t>(nbp), 0.0);
+    for (int64_t b = 0; b < nbp; ++b)
+      for (int64_t h = 0; h < IH; ++h) {
+        double dot = 0;
+        for (int64_t c = 0; c < IHD; ++c) dot += double(iq.v[size_t((p * IH + h) * IHD + c)]) * pooled_v[size_t(b * IHD + c)];
+        score[size_t(b)] += std::max(0.0, dot);
+      }
+    std::vector<int64_t> order(static_cast<size_t>(nbp));
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [&](int64_t a, int64_t b) { return score[size_t(a)] > score[size_t(b)]; });
+    std::vector<int64_t> keep;
+    for (int64_t i = 0; i < TOP; ++i)
+      for (int64_t j = 0; j < BLOCK; ++j) keep.push_back(order[size_t(i)] * BLOCK + j);
+    for (int64_t t = nbp * BLOCK; t <= p; ++t) keep.push_back(t);
+    
+    for (int64_t h = 0; h < QH; ++h) {
+      const int64_t kh = h / (QH / KVH);
+      double mx = -1e300, sum = 0;
+      std::vector<double> s;
+      for (int64_t t : keep) {
+        double dot = 0;
+        for (int64_t c = 0; c < HD; ++c) dot += double(q.v[size_t((p * QH + h) * HD + c)]) * k.v[size_t((t * KVH + kh) * HD + c)];
+        s.push_back(dot * scale);
+        mx = std::max(mx, s.back());
+      }
+      std::vector<double> acc(size_t(HD), 0.0);
+      for (size_t i = 0; i < keep.size(); ++i) {
+        const double e = std::exp(s[i] - mx);
+        sum += e;
+        for (int64_t c = 0; c < HD; ++c) acc[size_t(c)] += e * v.v[size_t((keep[i] * KVH + kh) * HD + c)];
+      }
+      for (int64_t c = 0; c < HD; ++c) CHECK(near(got[size_t(p * row + h * HD + c)], acc[size_t(c)] / sum, 2e-3));
+    }
+    // A sparse row differs from the dense one somewhere (the test would prove nothing otherwise).
+    if (p == LEN - 1) CHECK(!std::equal(got.begin() + p * row, got.begin() + (p + 1) * row, dense_v.begin() + p * row));
+  }
+
+  // The decode form: rows for the last 5 positions (and a padding row) are the span's rows.
+  const int64_t n = 6;
+  std::vector<int32_t> bts, sl;
+  for (int64_t i = 0; i < n; ++i) {
+    bts.insert(bts.end(), table.begin(), table.end());
+    sl.push_back(i == n - 1 ? 0 : int32_t(LEN - (n - 1) + i + 1));
+  }
+  std::vector<uint16_t> qd, iqd;
+  for (int64_t i = 0; i < n; ++i) {
+    const int64_t p = i == n - 1 ? 0 : LEN - (n - 1) + i;
+    for (int64_t c = 0; c < row; ++c) qd.push_back(to_half(q.v[size_t(p * row + c)]));
+    for (int64_t c = 0; c < IH * IHD; ++c) iqd.push_back(to_half(iq.v[size_t(p * IH * IHD + c)]));
+  }
+  const larch_tensor qdt = tensor(LARCH_F16, {n, QH, HD}, qd.data(), qd.size() * 2),
+                     iqdt = tensor(LARCH_F16, {n, IH, IHD}, iqd.data(), iqd.size() * 2), btd = i32({n, PAGES}, bts),
+                     sld = i32({n}, sl), od = tensor(LARCH_F16, {n, QH, HD}, nullptr, size_t(n * row * 2));
+  OK(larch_qsa_attn(st, &qdt, &iqdt, &pool, &index, &btd, nullptr, &sld, BLOCK, TOP, scale, &od));
+  const std::vector<float> dv = get(od, size_t(n * row));
+  for (int64_t i = 0; i + 1 < n; ++i) {
+    const int64_t p = LEN - (n - 1) + i;
+    for (int64_t c = 0; c < row; ++c) CHECK(near(dv[size_t(i * row + c)], got[size_t(p * row + c)], 2e-3));
+  }
+  for (int64_t c = 0; c < row; ++c) CHECK(dv[size_t((n - 1) * row + c)] == 0.0f);
+  outputs.push_back(dv);
+}
+
+static void run_all() {
+  outputs.clear();
+  hyper_connections();
+  ngram_gate();
+  sparse_attention();
+}
+
+int main() {
+  OK(larch_device_open(-1, &dev));
+  OK(larch_stream_create(dev, &st));
+  run_all();
+  const std::vector<std::vector<float>> ref = outputs;
+  int32_t gpus = 0;
+  larch_device* gpu = nullptr;
+  if (larch_device_count(&gpus) == LARCH_OK && gpus > 0 && larch_device_open(0, &gpu) == LARCH_OK) {
+    larch_device_props props{};
+    OK(larch_device_props_get(gpu, &props));
+    larch_device* ref_dev = dev;
+    larch_stream* ref_st = st;
+    dev = gpu;
+    OK(larch_stream_create(dev, &st));
+    // A backend without the ops answers UNSUPPORTED: probe with silu.
+    const larch_tensor x = tensor(LARCH_F16, {1, 8}, nullptr, 16);
+    if (larch_silu(st, &x, &x) == LARCH_ERR_UNSUPPORTED) {
+      std::printf("qwen4: GPU 0 (%s) lacks the Qwen 4 ops: NOT RUN there\n", props.name);
+    } else {
+      run_all();
+      CHECK(outputs.size() == ref.size());
+      for (size_t i = 0; i < outputs.size() && i < ref.size(); ++i) {
+        std::vector<double> want(ref[i].begin(), ref[i].end());
+        const int bad = count_off(outputs[i], want, 4e-3);
+        if (bad) std::fprintf(stderr, "qwen4: GPU output %zu: %d values off the reference\n", i, bad);
+        CHECK(bad == 0);
+      }
+      std::printf("qwen4: GPU 0 (%s)\n", props.name);
+    }
+    larch_stream_destroy(st);
+    st = ref_st;
+    dev = ref_dev;
+  }
+  for (larch_buffer* b : owned) larch_buffer_free(b);
+  larch_stream_destroy(st);
+  if (gpu) larch_device_close(gpu);
+  larch_device_close(dev);
+  std::printf("qwen4: %d failures\n", failures);
+  return failures ? 1 : 0;
+}

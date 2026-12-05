@@ -277,6 +277,18 @@ larch_status sample_prep(larch_stream*, const larch_tensor*, const larch_sample_
                           const larch_tensor*, const larch_tensor*, const larch_tensor*);
 // gdn.cu
 larch_status sigmoid_mul(larch_stream*, const larch_tensor*, const larch_tensor*, const larch_tensor*);
+// qwen4.cu
+larch_status hc_norm(larch_stream*, const larch_tensor*, const larch_tensor*, float, const larch_tensor*);
+larch_status silu(larch_stream*, const larch_tensor*, const larch_tensor*);
+larch_status hc_mix(larch_stream*, const larch_tensor*, const larch_tensor*, const larch_tensor*);
+larch_status hc_post(larch_stream*, const larch_tensor*, const larch_tensor*, const larch_tensor*);
+larch_status ple_gate(larch_stream*, const larch_tensor*, const larch_tensor*, const larch_tensor*, const larch_tensor*,
+                       const larch_tensor*, const larch_tensor*, float, const larch_tensor*);
+larch_status qsa_pool(larch_stream*, const larch_kv_pool*, const larch_tensor*, const larch_tensor*, float,
+                       const larch_tensor*);
+larch_status qsa_attn(larch_stream*, const larch_tensor*, const larch_tensor*, const larch_kv_pool*,
+                       const larch_kv_pool*, const larch_tensor*, const larch_tensor*, const larch_tensor*, uint32_t,
+                       uint32_t, float, const larch_tensor*);
 larch_status gdn_conv(larch_stream*, const larch_tensor*, const larch_tensor*, const larch_gdn_state*,
                        const larch_tensor*, const larch_tensor*, const larch_tensor*, const larch_tensor*);
 larch_status fused_gdn(larch_stream*, const larch_tensor*, const larch_tensor*, const larch_tensor*,

@@ -401,6 +401,46 @@ static const std::vector<op> OPS = with_bad_pools({
     {"draft_conv, stage 2", {{{2, 256}, F16}, {{2, 4, 8}, F32}, {{4, 256}, F32}, {{2, 256}, F16}},
      [](larch_stream* s, const larch_tensor* const* t) { return larch_draft_conv(s, t[0], t[1], t[2], 2, t[3]); },
      true},
+    // Qwen 4 (ABI 6, a GPU backend may lack them): 2 streams of 128, the index pool on the attention pool's slots
+    // (pool_now's 1 kv head of 32 stands for both), blocks of 4.
+    {"hc_norm", {{{1, 256}, F32}, {{2, 128}, F32}, {{1, 256}, F16}},
+     [](larch_stream* s, const larch_tensor* const* t) { return lacking(larch_hc_norm(s, t[0], t[1], 1e-6f, t[2])); }},
+    {"silu", {{{1, 256}, F16}, {{1, 256}, F16}},
+     [](larch_stream* s, const larch_tensor* const* t) { return lacking(larch_silu(s, t[0], t[1])); }},
+    {"hc_mix", {{{1, 256}, F16}, {{1, 256}, F16}, {{1, 128}, F16}},
+     [](larch_stream* s, const larch_tensor* const* t) { return lacking(larch_hc_mix(s, t[0], t[1], t[2])); }},
+    {"hc_post", {{{1, 256}, F32}, {{1, 128}, F16}, {{1, 2}, F16 | F32}},
+     [](larch_stream* s, const larch_tensor* const* t) { return lacking(larch_hc_post(s, t[0], t[1], t[2])); }},
+    {"ple_gate",
+     {{{1, 256}, F32}, {{1, 256}, F16}, {{1, 128}, F16}, {{2, 128}, F32}, {{2, 128}, F32}, {{2, 128}, F32},
+      {{1, 256}, F16}},
+     [](larch_stream* s, const larch_tensor* const* t) {
+       return lacking(larch_ple_gate(s, t[0], t[1], t[2], t[3], t[4], t[5], 1e-6f, t[6]));
+     }},
+    {"qsa_pool", {{{1, 4}, I32, 0, DIM1}, {{32}, F32}, {{1, 1, 32}, F16}, {{1}, KV, 0, POOL}},
+     [](larch_stream* s, const larch_tensor* const* t) {
+       return lacking_on(t[3], larch_qsa_pool(s, pool(t[3]), t[0], t[1], 1e-6f, t[2]));
+     }},
+    {"qsa_attn",
+     {{{1, 2, 32}, F16}, {{1, 1, 32}, F16, 0, DIM1}, {{1}, KV, 0, POOL}, {{1, 1}, I32, 0, DIM1}, {{1}, I32, 1},
+      {{1, 2, 32}, F16}},
+     [](larch_stream* s, const larch_tensor* const* t) {
+       return lacking_on(t[2], larch_qsa_attn(s, t[0], t[1], pool(t[2]), pool(t[2]), t[3], nullptr, t[4], 4, 2, 0.35f,
+                                              t[5]));
+     }},
+    {"qsa_attn, spans",
+     {{{2, 2, 32}, F16}, {{2, 1, 32}, F16, 0, DIM1}, {{1}, KV, 0, POOL}, {{1, 1}, I32, 0, DIM1}, {{1}, I32},
+      {{1}, I32, 2}, {{2, 2, 32}, F16}},
+     [](larch_stream* s, const larch_tensor* const* t) {
+       return lacking_on(t[2], larch_qsa_attn(s, t[0], t[1], pool(t[2]), pool(t[2]), t[3], t[4], t[5], 4, 2, 0.35f,
+                                              t[6]));
+     }},
+    {"qsa_attn, block 0",
+     {{{1, 2, 32}, F16}, {{1, 1, 32}, F16}, {{1}, KV, 0, POOL}, {{1, 1}, I32}, {{1}, I32, 1}, {{1, 2, 32}, F16}},
+     [](larch_stream* s, const larch_tensor* const* t) {
+       return larch_qsa_attn(s, t[0], t[1], pool(t[2]), pool(t[2]), t[3], nullptr, t[4], 0, 2, 0.35f, t[5]);
+     },
+     true},
     {"add", {{{1, 256}, F32}, {{1, 256}, F16}, {{1, 256}, F32}},
      [](larch_stream* s, const larch_tensor* const* t) { return larch_add(s, t[0], t[1], t[2]); }},
     {"add, out == a", {{{1, 256}, F32}, {{1, 256}, F16}},
