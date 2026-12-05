@@ -381,8 +381,9 @@ pub fn fused_moe_gate_up(
 
 /// The shared expert's down projection of `shared` = (weight, activation, f16 `[rows, 1]` gate), when given, gated
 /// and added to the f32 residual `x`, then the routed experts' weighted down projection of `act` added to it, in
-/// one call (`larch_fused_moe_down`): [`mmvq`], [`sigmoid_mul`] and [`add`], then [`mmvq_id`] and [`add`].
-/// `Unsupported` where the backend lacks it.
+/// one call (`larch_fused_moe_down`): [`mmvq`], [`sigmoid_mul`] and [`add`], then [`mmvq_id`] and [`add`]. Without
+/// `shared`, an f16 `x` is written with the routed down alone ([`mmvq_id`]'s bytes). `Unsupported` where the
+/// backend lacks it.
 pub fn fused_moe_down(
     s: &Stream,
     down: &Tensor,
@@ -402,24 +403,29 @@ pub fn fused_moe_down(
     check(unsafe { sys::larch_fused_moe_down(s.raw, &d, &a, &i, &w, p(0), p(1), p(2), &x) })
 }
 
-/// The MoE block's inputs in one call (`larch_fused_moe_in`): [`rmsnorm`] of `x` into `h`, the router's logits of
-/// `h` ([`gemm`]) and [`moe_route`] into `ids` and `weights`; with `shared` = (gate, up, activation, gate input,
-/// gate), the shared expert's [`mmvq`] gate and up, their [`silu_mul`] and its gate input's [`gemm`].
-/// `Unsupported` where the backend lacks it.
+/// The MoE block's inputs in one call (`larch_fused_moe_in`): [`rmsnorm`] of `x` into `h` where `norm` = (x, its
+/// norm weight), else `h` as it is; the router's logits of `h` ([`gemm`]) and [`moe_route`] into `ids` and
+/// `weights`; with `shared` = (gate, up, activation, gate input, gate), the shared expert's [`mmvq`] gate and up,
+/// their [`silu_mul`] and its gate input's [`gemm`]. `Unsupported` where the backend lacks it.
 #[allow(clippy::too_many_arguments)]
 pub fn fused_moe_in(
     s: &Stream,
-    x: &Tensor,
-    norm: &Tensor,
+    norm: Option<(&Tensor, &Tensor)>,
     eps: f32,
     h: &Tensor,
     router: &Tensor,
     [logits, ids, weights]: [&Tensor; 3],
     shared: Option<[&Tensor; 5]>,
 ) -> Result<(), KError> {
-    let (x, n, r) = (on(s, x)?, on(s, norm)?, on(s, router)?);
+    let xn = norm
+        .map(|(x, n)| Ok::<_, KError>([on(s, x)?, on(s, n)?]))
+        .transpose()?;
+    let r = on(s, router)?;
     let (h, l, i, w) = (
-        written(s, h)?,
+        match norm {
+            Some(_) => written(s, h)?,
+            None => on(s, h)?,
+        },
         written(s, logits)?,
         written(s, ids)?,
         written(s, weights)?,
@@ -436,12 +442,13 @@ pub fn fused_moe_in(
         })
         .transpose()?;
     let p = |k: usize| sh.as_ref().map_or(std::ptr::null(), |t| &t[k] as *const _);
+    let q = |k: usize| xn.as_ref().map_or(std::ptr::null(), |t| &t[k] as *const _);
     // SAFETY: see the module docs.
     check(unsafe {
         sys::larch_fused_moe_in(
             s.raw,
-            &x,
-            &n,
+            q(0),
+            q(1),
             eps,
             &h,
             &r,

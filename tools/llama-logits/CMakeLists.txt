@@ -6,7 +6,7 @@
 cmake_minimum_required(VERSION 3.21)
 project(larch_llama_tools CXX)
 
-set(LLAMA_TAG b11458)
+set(LLAMA_TAG b13004)
 include(FetchContent)
 FetchContent_Declare(llama GIT_REPOSITORY https://github.com/ggml-org/llama.cpp GIT_TAG ${LLAMA_TAG} GIT_SHALLOW TRUE)
 set(LLAMA_BUILD_COMMON ON CACHE BOOL "" FORCE)
@@ -24,3 +24,6 @@ target_link_libraries(tokdump PRIVATE llama llama-common)
 add_executable(llama-logits logits.cpp)
 target_link_libraries(llama-logits PRIVATE llama llama-common mtmd vendor::hash)
 target_compile_definitions(llama-logits PRIVATE LLAMA_TAG="${LLAMA_TAG}")
+
+add_executable(llama-mtp mtp.cpp)
+target_link_libraries(llama-mtp PRIVATE llama llama-common)
