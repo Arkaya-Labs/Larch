@@ -72,11 +72,12 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 const PING: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 /// The context `larch serve` places the weights for when `--set max_context` does not choose one:
 /// room for an agent client's system prompt, tools and a working conversation. It is not a cap:
-/// the load grows the context to the model's own where the memory left holds more
-/// ([`larch_engine::EngineOptions::context_floor`]). A MoE model short of memory moves expert
-/// layers to host memory for this much, so on a smaller GPU it can cost decode speed (the 35B MoE
-/// on a 24 GB Mac fits it with every expert layer on the GPU; 64k would move seven, 27 Nov 2026);
-/// past it the context only takes memory no layer needs. `--set max_context=8192` keeps the old plan.
+/// the load grows the context to the model's own where the memory left holds more, 32,768 at most
+/// on CUDA and HIP ([`larch_engine::EngineOptions::context_floor`]). A MoE model short of memory
+/// moves expert layers to host memory for this much, so on a smaller GPU it can cost decode speed
+/// (the 35B MoE on a 24 GB Mac fits it with every expert layer on the GPU; 64k would move seven,
+/// 27 Nov 2026); past it the context only takes memory no layer needs. `--set max_context=8192`
+/// keeps the old plan.
 const SERVE_CONTEXT: u32 = 32_768;
 /// `/v1/completions`' `max_tokens` when unset, as OpenAI and vLLM have it.
 const COMPLETION_TOKENS: u32 = 16;

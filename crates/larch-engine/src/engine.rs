@@ -1996,7 +1996,7 @@ impl Loaded {
         // the model's own context as fits, halved from there, never at decode speed's cost.
         let raised = opts.mmproj.is_some() || opts.context_floor.is_some();
         if opts.context_floor.is_some() {
-            max_context = max_context.max(crate::fit::context_cap(&mc));
+            max_context = max_context.max(crate::fit::grown_context(&mc, props.backend));
         }
         let asked = opts.max_context;
         // The largest context that fit only without decode graphs, kept while smaller ones are tried.

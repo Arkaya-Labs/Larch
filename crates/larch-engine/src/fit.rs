@@ -819,6 +819,25 @@ pub(crate) fn context_cap(c: &ModelConfig) -> u32 {
     most.min(c.ctx_train)
 }
 
+/// The most context a load grows to when the caller leaves it to the load
+/// ([`crate::EngineOptions::context_floor`]): [`context_cap`], and at most
+/// [`DISCRETE_GROWN_CONTEXT`] on CUDA and HIP.
+pub(crate) fn grown_context(c: &ModelConfig, backend: Backend) -> u32 {
+    match backend {
+        Backend::Cuda | Backend::Hip => context_cap(c).min(DISCRETE_GROWN_CONTEXT),
+        _ => context_cap(c),
+    }
+}
+
+/// The most context a CUDA or HIP load grows to by itself. Their decode attention (`attend` in
+/// kernels/src/cuda/ops.cu) sizes its splits from the block table's width: past 64 splits of 512
+/// tokens, each split takes more of a row, so a long row runs on fewer CTAs than at this window
+/// (at 61,440, a 12k-token row on the HD256 tensor-core decode gets 16 instead of 24). A context
+/// the caller sets still goes past it.
+// ponytail: lift once `attend` keeps 512-token splits past 64 of them and a 5070 Ti A/B at the
+// wider window shows no decode loss against this one.
+pub(crate) const DISCRETE_GROWN_CONTEXT: u32 = 32_768;
+
 /// The documents plan's `max_context` for a document of `tokens`: with a turn's room rounded up
 /// to a context step, at most [`context_cap`].
 pub(crate) fn document_context(tokens: u32, c: &ModelConfig) -> u32 {
@@ -1881,6 +1900,24 @@ mod tests {
         assert_eq!(document_context(u32::MAX - 16_384, &c), 131_072);
         c.ctx_train = 40_960;
         assert_eq!(document_context(126_976, &c), 40_960);
+    }
+
+    /// A context left to the load grows to the model's own, but on CUDA and HIP to 32,768 at most.
+    #[test]
+    fn a_grown_context_stops_at_32k_on_cuda_and_hip() {
+        use super::grown_context;
+        let mut c = m8b();
+        c.ctx_train = 262_144;
+        for (backend, want) in [
+            (Backend::Cuda, 32_768),
+            (Backend::Hip, 32_768),
+            (Backend::Metal, 262_144),
+            (Backend::Cpu, 262_144),
+        ] {
+            assert_eq!(grown_context(&c, backend), want, "{backend:?}");
+        }
+        c.ctx_train = 16_384;
+        assert_eq!(grown_context(&c, Backend::Cuda), 16_384);
     }
 
     /// Where host experts prefill on the CPU, a document the plan could only hold with more host
