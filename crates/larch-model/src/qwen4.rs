@@ -717,6 +717,8 @@ impl Ple {
         // The table's own part of a split model: a tensor lies in one part.
         let (part, at) = (file.part(g.data_offset + t.offset)).ok_or(LoadError::Io)?;
         let map = Mmap::map(part).map_err(|_| LoadError::Io)?;
+        // Each step reads scattered rows of a table larger than many hosts' page cache: no readahead.
+        map.random(at..at + row * dims[0] as u64);
         let cpu = Device::open(CPU_COMPUTE).map_err(backend)?;
         let staged = row * (rows as u64) * n_heads as u64;
         let calloc = |b: u64| Buffer::alloc(&cpu, b.max(1)).map_err(|e| fit_err(&cpu, b, e));
@@ -835,10 +837,16 @@ impl Transformer {
             }
             let t = &p.table;
             let ids = p.rows(h.context);
+            if ids.iter().any(|&id| id >= t.n) {
+                return Err(KError::InvalidArg);
+            }
+            // Every row's pages asked for at once, before the copies fault on them one by one: on
+            // m18 (10.7 GiB table, 5070 Ti, WSL) a 512-row chunk that took ~3,800 major faults spent
+            // 735-950 ms in the forward, one with under 100 about 230 ms.
+            let span = |id: u64| t.at + id * t.row..t.at + (id + 1) * t.row;
+            t.map
+                .prefetch(&ids.iter().map(|&id| span(id)).collect::<Vec<_>>());
             for (i, &id) in ids.iter().enumerate() {
-                if id >= t.n {
-                    return Err(KError::InvalidArg);
-                }
                 let from = t.at + id * t.row;
                 t.cpu
                     .upload_map(&t.stage, i as u64 * t.row, &t.map, from..from + t.row)?;
