@@ -3717,7 +3717,7 @@ impl Engine {
         if !same {
             return pin_cold(c.session, "another model");
         }
-        if c.seq.n_kv >= self.opts.max_context as usize {
+        if c.seq.n_kv >= self.window() {
             return pin_cold(c.session, "past max_context");
         }
         let (mut pin, mut state) = (std::io::BufReader::new(pin), std::io::BufReader::new(state));
@@ -3739,6 +3739,13 @@ impl Engine {
     /// reclaims unless the new load matches `key` (the same file, KV layout and state size); one
     /// past the new `max_context`, or that the new pool, state slots or model have no room for,
     /// goes alone. Only a device error fails the reload.
+    /// The loaded context: what a carried sequence must stay under. It is not `opts.max_context`,
+    /// which a load raises (a projector's) or grows (a floor's) past what the caller asked.
+    fn window(&self) -> usize {
+        let l = self.loaded.as_ref().expect("loaded engine");
+        l.info.deployment.ctx_max as usize
+    }
+
     fn carry_in(&mut self, key: Option<CarryKey>, carried: Vec<Carry>) -> Result<(), KError> {
         let same = key.is_some() && key == carry_key(self.loaded.as_ref().expect("rebuilt engine"));
         let (disk, carried): (Vec<_>, Vec<_>) =
@@ -3746,6 +3753,7 @@ impl Engine {
         for c in disk {
             self.unspill_pin(c, same);
         }
+        let window = self.window();
         let l = self.loaded.as_mut().expect("rebuilt engine");
         let (layers, block) = kv_layout(l.model.config(), l.kv_dtype);
         let (n_blocks, state_n) = (self.sched.blocks.total() as u64, l.model.state_size());
@@ -3758,7 +3766,7 @@ impl Engine {
                 && st.kv.len() == 2 * layers * blocks.len() * block
                 && st.state.len() == slot.map_or(0, |_| state_n)
                 && st.snap.len() == snap.map_or(0, |_| state_n);
-            let lost = !same || !sized || st.s.n_kv() >= self.opts.max_context as usize;
+            let lost = !same || !sized || st.s.n_kv() >= window;
             let id = st.s.id();
             let Some((blocks, slot, snap)) = self.sched.resume(st.s, lost) else {
                 continue;
@@ -3792,10 +3800,7 @@ impl Engine {
         while let Some(c) = carried.next() {
             if let Some(pin) = c.pin {
                 let n = c.seq.tokens.len() / BLOCK_TOKENS;
-                if !same
-                    || c.kv.len() != 2 * layers * n * block
-                    || c.seq.n_kv >= self.opts.max_context as usize
-                {
+                if !same || c.kv.len() != 2 * layers * n * block || c.seq.n_kv >= window {
                     pin_cold(c.session, "another model, layout or past max_context");
                     continue;
                 }
@@ -3832,7 +3837,7 @@ impl Engine {
             }
             let sized = c.kv.len() == 2 * layers * c.seq.blocks.len() * block
                 && c.state.len() == c.seq.state.map_or(0, |_| state_n);
-            if !same || !sized || c.seq.n_kv >= self.opts.max_context as usize {
+            if !same || !sized || c.seq.n_kv >= window {
                 self.sched.drop_carried(c.session, c.seq);
                 continue;
             }
@@ -11487,6 +11492,28 @@ mod tests {
                 );
                 assert_eq!(carried.usage.cached_tokens, 8, "{arch:?}");
                 assert_eq!(carried.ids, kept.ids, "{arch:?}");
+            }
+        }
+
+        /// A context left to the load (a floor, as `larch serve` sets) grows past the one asked:
+        /// a reload carries a parked session longer than the asked context that the new load's
+        /// context holds, on a hybrid and a dense model, and its next turn reuses its history.
+        #[test]
+        fn a_reload_carries_a_session_past_the_asked_context() {
+            for arch in [Arch::Qwen35, Arch::Llama] {
+                let (mut e, h) = engine(arch, 0, Box::<SuffixDrafter>::default(), 0, false);
+                std::fs::write(&e.opts.model, tiny::gguf(arch, 3)).unwrap();
+                // The session's 8 tokens of history fill the 8 asked; the load grows past them.
+                (e.opts.max_context, e.opts.context_floor) = (8, Some(8));
+                plain_reload(&mut e);
+                let window = e.loaded.as_ref().unwrap().info.deployment.ctx_max;
+                assert_eq!(window, tiny::CTX, "{arch:?}: grown to the model's own");
+                let a = drive(&mut e, &[h.submit(session7(vec![1, 2, 3, 4])).unwrap()]);
+                plain_reload(&mut e);
+                assert_eq!(e.sched.n_parked(), 1, "{arch:?}: carried");
+                let b = drive(&mut e, &[h.submit(session7(next_turn(&a[0]))).unwrap()]);
+                assert_eq!(b[0].usage.cached_tokens, 8, "{arch:?}");
+                std::fs::remove_file(&e.opts.model).unwrap();
             }
         }
 
