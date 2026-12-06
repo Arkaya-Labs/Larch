@@ -498,8 +498,8 @@ impl Server {
     }
 }
 
-/// The conversations [`Convs`] keeps an engine session for, least recently used first out. Each
-/// keeps its host-side history; its KV and a hybrid model's state stay in the engine's pool and
+/// The conversations [`Convs`] keeps an engine session for: past it, one-shot requests go first,
+/// then the least recently used. Each keeps its host-side history; its KV and a hybrid model's state stay in the engine's pool and
 /// state slots (a state whose slot another needs moves to host memory), which the engine reclaims
 /// least recently parked first, a conversation awaiting its tool results last, when it needs the
 /// room.
@@ -514,6 +514,9 @@ struct Conv {
     /// Its last prompt up to the history end: what this conversation's next request starts with.
     history: Vec<u32>,
     used: u64,
+    /// The turns submitted on it: one is a one-shot request so far (an agent's side request, such
+    /// as a command check or a title), which goes before a conversation that went on.
+    turns: u32,
     /// Picked by a request that has not submitted yet.
     reserved: bool,
 }
@@ -580,6 +583,7 @@ impl Convs {
                 id: 0,
                 history: Vec::new(),
                 used: 0,
+                turns: 0,
                 reserved: false,
             });
             self.list.len() - 1
@@ -598,17 +602,24 @@ impl Convs {
         let c = &mut self.list[at];
         c.reserved = false;
         match kept {
-            Some((id, history)) => (c.id, c.history, c.used) = (id, history, self.clock),
+            Some((id, history)) => {
+                (c.id, c.history, c.used) = (id, history, self.clock);
+                c.turns += 1;
+            }
             // A failed submit leaves the KV as it was; a conversation it opened goes again, so a
             // rejected request never retires a kept one.
             None if c.used == 0 => drop(self.list.swap_remove(at)),
             None => {}
         }
-        // Past the cap after a burst of parallel requests, the idle ones go, oldest first.
+        // Past the cap after a burst of parallel requests, the idle ones go: one-shots first, so
+        // a main agent waiting out its sub-agents' side requests keeps its history, then the
+        // oldest. A one-shot that goes on past its turn then stays as a conversation would.
+        // ponytail: a conversation awaiting its tool results is not told apart here; the engine
+        // reclaims its parked KV last. Track it here if a measured agent loses one to the cap.
         while self.list.len() > CONVERSATIONS
             && let Some(old) = (0..self.list.len())
                 .filter(|&i| !self.list[i].reserved && !self.list[i].session.busy())
-                .min_by_key(|&i| self.list[i].used)
+                .min_by_key(|&i| (self.list[i].turns > 1, self.list[i].used))
         {
             self.list.swap_remove(old);
         }
@@ -5246,6 +5257,33 @@ mod tests {
         assert!(
             convs.list.iter().all(|c| c.history[0] >= 3),
             "the oldest went"
+        );
+    }
+
+    /// A main agent's conversation waits out its sub-agents' turns and their one-shot side
+    /// requests (a command check, a title): past the cap, the one-shots go first, oldest first,
+    /// and the conversations that went on past a turn stay, however long they waited.
+    #[test]
+    fn one_shot_requests_give_way_before_a_conversation_that_goes_on() {
+        let (larch, _) = tiny_model(larch_model::Arch::Qwen35);
+        let mut convs = Convs::default();
+        let main = convs.pick(&larch, &[1, 2]);
+        convs.done(&main, Some((main.id(), vec![1])));
+        let again = convs.pick(&larch, &[1, 2, 3]);
+        assert!(Arc::ptr_eq(&again, &main), "the main agent's second turn");
+        convs.done(&main, Some((main.id(), vec![1, 2, 3])));
+        for i in 0..CONVERSATIONS as u32 + 3 {
+            let side = convs.pick(&larch, &[100 + i, 100 + i]);
+            convs.done(&side, Some((side.id(), vec![100 + i])));
+        }
+        assert_eq!(convs.list.len(), CONVERSATIONS);
+        assert!(
+            (convs.list.iter()).any(|c| Arc::ptr_eq(&c.session, &main)),
+            "the main agent's conversation went for a one-shot"
+        );
+        assert!(
+            (convs.list.iter()).all(|c| c.history[0] == 1 || c.history[0] >= 104),
+            "the oldest one-shots went"
         );
     }
 
