@@ -171,10 +171,18 @@ pub(crate) enum Held {
     Disk(std::fs::File),
 }
 
-/// `bytes` in a new unnamed file; None where it cannot be written.
-fn to_file(bytes: &[u8]) -> Option<std::fs::File> {
+/// A new unnamed file in `dir`, or in the temp folder when None ([`crate::EngineOptions::kv_spill_dir`]).
+pub(crate) fn unnamed_file(dir: Option<&std::path::Path>) -> std::io::Result<std::fs::File> {
+    match dir {
+        Some(dir) => tempfile::tempfile_in(dir),
+        None => tempfile::tempfile(),
+    }
+}
+
+/// `bytes` in a new unnamed file in `dir` ([`unnamed_file`]); None where it cannot be written.
+fn to_file(dir: Option<&std::path::Path>, bytes: &[u8]) -> Option<std::fs::File> {
     use std::io::Write;
-    let mut file = tempfile::tempfile().ok()?;
+    let mut file = unnamed_file(dir).ok()?;
     file.write_all(bytes).ok()?;
     Some(file)
 }
@@ -975,6 +983,8 @@ pub(crate) struct Scheduler {
     pub(crate) kv_block_bytes: usize,
     /// The most bytes of parked KV out of the pool at once ([`crate::EngineOptions::kv_spill_bytes`]).
     pub(crate) kv_spill_bytes: usize,
+    /// Where they go ([`crate::EngineOptions::kv_spill_dir`]).
+    pub(crate) kv_spill_dir: Option<std::path::PathBuf>,
     /// (session, blocks) whose KV the engine copies out before anything else in the step, then
     /// reports with [`Self::kv_spilled`]. The blocks are already free here.
     pub(crate) kv_out: Vec<(u64, Vec<u32>)>,
@@ -1122,6 +1132,7 @@ impl Scheduler {
             spill_bytes: SPILL_BYTES,
             kv_block_bytes: 0,
             kv_spill_bytes: 0,
+            kv_spill_dir: None,
             kv_out: Vec::new(),
             kv_in: Vec::new(),
             free_slots: Vec::new(),
@@ -1956,7 +1967,8 @@ impl Scheduler {
             return false;
         }
         let p = self.parked.get_mut(&session).expect("parked");
-        let Some(file) = to_file(p.host.as_ref().expect("a state in host memory")) else {
+        let host = p.host.as_ref().expect("a state in host memory");
+        let Some(file) = to_file(self.kv_spill_dir.as_deref(), host) else {
             return false;
         };
         p.host = None;
@@ -2145,7 +2157,7 @@ impl Scheduler {
         let held = match room {
             true => Some(Held::Ram(state)),
             false if self.disk_held().saturating_add(state.len()) <= self.kv_spill_bytes => {
-                to_file(&state).map(Held::Disk)
+                to_file(self.kv_spill_dir.as_deref(), &state).map(Held::Disk)
             }
             false => None,
         };

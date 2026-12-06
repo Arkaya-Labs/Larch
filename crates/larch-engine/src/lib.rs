@@ -713,6 +713,10 @@ pub struct EngineOptions {
     /// default) drops them as before. `larch serve` and the app set it from the free disk space:
     /// agents take turns, so the pool is short of the waiting ones while others run.
     pub kv_spill_bytes: usize,
+    /// The folder those unnamed files (and hybrid states past host memory) go in; None: the temp
+    /// folder, which is memory on Linux distributions that mount it as tmpfs. `larch serve` and
+    /// the app put them under the data folder.
+    pub kv_spill_dir: Option<PathBuf>,
     /// The share of a prompt chunk's time that the decode rows beside it then run alone before
     /// the next chunk (Metal paces chats this way by default; see the scheduler's
     /// `DECODE_SHARE`). `Some(0.0)` runs prompts at once; `None` keeps the backend's default.
@@ -913,6 +917,7 @@ impl EngineOptions {
             kv_pool_fraction: 0.85,
             kv_dtype: DType::F16,
             kv_spill_bytes: 0,
+            kv_spill_dir: None,
             decode_share: None,
             ring_capacity: larch_records::DEFAULT_CAPACITY,
             knob_overrides: Vec::new(),

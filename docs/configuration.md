@@ -78,6 +78,7 @@ benchmarks. Leave them at their defaults.
 | `LARCH_SETUP_CHANNEL` | `larch-setup` | Release channel: `stable` (default) or `candidate` |
 | `LARCH_PREFIX_CACHE_BLOCKS` | `larch-agent` | Blocks of 16 tokens kept for the prefix cache. `0` turns it off |
 | `LARCH_FIT_DIAGNOSTICS` | Engine | Set to `1` to print how the model was fitted into GPU memory |
+| `LARCH_KV_SPILL_BYTES` | App, `larch serve` | Most bytes of chats' KV cache moved to disk (the data folder's `spill` folder) when GPU memory is short. Default: a quarter of that disk's free space past 10 GiB, at most 32 GiB. `0` turns it off |
 | `XDG_DATA_HOME` | Linux | Moves the data directory |
 
 Build-time variables (`LARCH_BACKEND`, `LARCH_CUDA_ARCH` and others) are in

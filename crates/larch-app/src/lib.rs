@@ -1131,7 +1131,7 @@ impl App {
         let prefix_cache = opts.prefix_cache_blocks > 0;
         // A chat the pool is short of (an idle one, or a helper that gives way) moves its KV to
         // disk instead of losing it, and its next turn goes on from there.
-        opts.kv_spill_bytes = larch::kv_spill_budget();
+        larch::set_kv_spill(&mut opts, Some(self.inner.data.as_path()));
         // A vision projector beside the model loads with it (the engine makes room for a few
         // images); one that will not (a backend without the vision ops, a device without the room)
         // leaves the model to load alone, as it did before projectors were looked for, and the app

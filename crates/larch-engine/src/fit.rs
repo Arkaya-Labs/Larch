@@ -2606,7 +2606,7 @@ mod tests {
             before in 0u64..(64 << 30),
             took in 0u64..(32 << 30),
             scratch in 0u64..(1 << 30),
-            ctx in 1u32..=131_072,
+            ctx in 1u32..=1_048_576,
             fraction in 0.30f32..=0.95,
             flags in 0u32..16,
             cpu in any::<bool>(),

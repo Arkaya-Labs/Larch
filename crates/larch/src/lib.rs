@@ -32,16 +32,26 @@ pub fn find_model(name: &std::path::Path) -> anyhow::Result<std::path::PathBuf> 
     larch_fetch::find_model(name, models.as_deref())
 }
 
-/// The most bytes of parked conversations' KV that may move to disk
-/// ([`LoadOptions::kv_spill_bytes`]), from the free space of the disk its unnamed files go on (the
-/// temp folder's): a quarter of what is free past 10 GiB, at most 32 GiB. A full disk keeps room
-/// for the user's own files; 32 GiB holds about 1.6M tokens of a 35B MoE's f16 KV. 0 (nothing moves
-/// to disk) where the free space cannot be read.
-pub fn kv_spill_budget() -> usize {
-    spill_budget(fs2::available_space(std::env::temp_dir()).unwrap_or(0))
+/// Lets conversations' KV move to disk when the pool is short of it: its unnamed files go in
+/// `data`'s `spill` folder ([`LoadOptions::kv_spill_dir`]; the temp folder where `data` is None or
+/// the folder cannot be made), and at most a quarter of that disk's free space past 10 GiB, up to
+/// 32 GiB ([`LoadOptions::kv_spill_bytes`]). A full disk keeps room for the user's own files; 32 GiB
+/// holds about 1.6M tokens of a 35B MoE's f16 KV. `LARCH_KV_SPILL_BYTES` sets the bytes instead (0
+/// turns it off). The free space is read here, at each load: a write that later finds the disk full
+/// drops that conversation's KV, as with no budget.
+pub fn set_kv_spill(opts: &mut LoadOptions, data: Option<&std::path::Path>) {
+    let dir = data
+        .map(|d| d.join("spill"))
+        .filter(|d| std::fs::create_dir_all(d).is_ok());
+    let free = || fs2::available_space(dir.clone().unwrap_or_else(std::env::temp_dir));
+    opts.kv_spill_bytes = match std::env::var("LARCH_KV_SPILL_BYTES").map(|v| v.parse()) {
+        Ok(Ok(bytes)) => bytes,
+        _ => spill_budget(free().unwrap_or(0)),
+    };
+    opts.kv_spill_dir = dir;
 }
 
-/// [`kv_spill_budget`] for `free` bytes free.
+/// The budget [`set_kv_spill`] gives for `free` bytes free.
 fn spill_budget(free: u64) -> usize {
     let budget = (free.saturating_sub(10 << 30) / 4).min(32 << 30);
     usize::try_from(budget).unwrap_or(usize::MAX)
