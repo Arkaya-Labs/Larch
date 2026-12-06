@@ -78,10 +78,6 @@ const PING: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 /// on a 24 GB Mac fits it with every expert layer on the GPU; 64k would move seven, 27 Nov 2026);
 /// past it the context only takes memory no layer needs. `--set max_context=8192` keeps the old plan.
 const SERVE_CONTEXT: u32 = 32_768;
-/// The most parked KV serve keeps on disk ([`larch_engine::EngineOptions::kv_spill_bytes`]): its
-/// 16 conversations at the 35B's 32k context in f16 pages are 10.7 GB, so the oldest of a full
-/// house go whole. On a 24 GB Mac four agents' KV past the pool is about 1 GB.
-const KV_SPILL_BYTES: usize = 8 << 30;
 /// `/v1/completions`' `max_tokens` when unset, as OpenAI and vLLM have it.
 const COMPLETION_TOKENS: u32 = 16;
 /// How far back `/api/status`'s throughput reaches, in buckets of [`BUCKET_MS`].
@@ -206,8 +202,10 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
     // pool's room unused while four agents' turns lost their history (29 Nov 2026).
     load.kv_pool_fraction = larch_engine::DOC_POOL_FRACTION;
     // Agents take turns, so the pool is short of the waiting ones while others run: their KV moves
-    // to disk instead of going, and comes back for their next turn.
-    load.kv_spill_bytes = KV_SPILL_BYTES;
+    // to disk instead of going, and comes back for their next turn. A running one that has to give
+    // way moves there too, and goes on where it stopped. On a 24 GB Mac four agents' KV past the
+    // pool is about 1 GB; one 1M-token chat on the 35B is about 20 GB.
+    load.kv_spill_bytes = crate::kv_spill_budget();
     // An agent waits on its whole next turn, so a new prompt runs at once beside the others'
     // replies rather than in paced pieces: on a 24 GB Mac four agents' first-token p50 fell from
     // 9.3 s to 3.5 s and the replay's wall time by 11 % (29 Nov 2026). LARCH_DECODE_SHARE still

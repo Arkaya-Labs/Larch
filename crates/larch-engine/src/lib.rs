@@ -708,9 +708,10 @@ pub struct EngineOptions {
     pub kv_dtype: DType,
     /// The most bytes of parked conversations' KV that may move out of the pool to unnamed files
     /// (the OS's page cache, then disk) instead of being dropped when the pool needs their blocks;
-    /// a conversation's next turn loads its KV back instead of computing its history again. 0 (the
-    /// default) drops them as before. `larch serve` sets it: agents take turns, so the pool is
-    /// short of the waiting ones while others run.
+    /// a conversation's next turn loads its KV back instead of computing its history again. A
+    /// running one that has to give way moves there too, and goes on where it stopped. 0 (the
+    /// default) drops them as before. `larch serve` and the app set it from the free disk space:
+    /// agents take turns, so the pool is short of the waiting ones while others run.
     pub kv_spill_bytes: usize,
     /// The share of a prompt chunk's time that the decode rows beside it then run alone before
     /// the next chunk (Metal paces chats this way by default; see the scheduler's

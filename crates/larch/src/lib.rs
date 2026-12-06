@@ -31,3 +31,31 @@ pub fn find_model(name: &std::path::Path) -> anyhow::Result<std::path::PathBuf> 
     let models = larch_fetch::data_dir().ok().map(|d| d.join("models"));
     larch_fetch::find_model(name, models.as_deref())
 }
+
+/// The most bytes of parked conversations' KV that may move to disk
+/// ([`LoadOptions::kv_spill_bytes`]), from the free space of the disk its unnamed files go on (the
+/// temp folder's): a quarter of what is free past 10 GiB, at most 32 GiB. A full disk keeps room
+/// for the user's own files; 32 GiB holds about 1.6M tokens of a 35B MoE's f16 KV. 0 (nothing moves
+/// to disk) where the free space cannot be read.
+pub fn kv_spill_budget() -> usize {
+    spill_budget(fs2::available_space(std::env::temp_dir()).unwrap_or(0))
+}
+
+/// [`kv_spill_budget`] for `free` bytes free.
+fn spill_budget(free: u64) -> usize {
+    let budget = (free.saturating_sub(10 << 30) / 4).min(32 << 30);
+    usize::try_from(budget).unwrap_or(usize::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::spill_budget;
+
+    #[test]
+    fn the_spill_budget_follows_free_disk_space() {
+        assert_eq!(spill_budget(0), 0);
+        assert_eq!(spill_budget(10 << 30), 0);
+        assert_eq!(spill_budget(42 << 30), 8 << 30);
+        assert_eq!(spill_budget(500 << 30), 32 << 30);
+    }
+}
