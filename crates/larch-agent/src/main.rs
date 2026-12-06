@@ -657,8 +657,9 @@ struct Model {
     /// pool; 0 turns it off. Without it, LARCH_PREFIX_CACHE_BLOCKS, else `PREFIX_CACHE_BLOCKS`.
     #[arg(long)]
     prefix_cache_blocks: Option<usize>,
-    /// Tokens of context each chat gets. Without it, a chat takes the largest window the memory
-    /// holds, up to the model's own, as the app does; a bench keeps the engine's default.
+    /// Tokens of context each chat gets. Without it, `chat`, `mcp` and `run` ask-docs,
+    /// web-answer, research and read-papers take the largest window the memory holds, up to the
+    /// model's own, as the app does; `code`, `service` and the benches keep the engine's default.
     #[arg(long)]
     max_context: Option<u32>,
 }
@@ -771,15 +772,28 @@ fn choose(
 /// data folder, and whether its chat template asks for the XML tool-call body. The bench and
 /// probe train (`bench`) render with the date given, bench/README.md's fixed one as `larch bench`
 /// does or a replay's day, so a run does not depend on its day, and never fall back to the CPU.
+/// The context is the engine's default unless `--max-context` sets one ([`load_grown`] grows it).
 fn load(m: &Model, bench: Option<&str>) -> Result<(Larch, EngineHandle, String, PathBuf, bool)> {
-    load_into(m, bench, None)
+    load_into(m, bench, None, false)
 }
 
-/// [`load`], straight into `documents` when given (a restart reopening a pinned chat).
+/// [`load`] for a chat and its helpers: without `--max-context`, the largest window the memory
+/// holds, up to the model's own, as the app's; a chat or helper the pool is short of moves its KV
+/// to disk ([`larch::set_kv_spill`]) instead of computing it again.
+// ponytail: `code` stays at the default: its reviewer and experts count a whole window each
+// (code/review.rs, code/experts.rs), which a grown window turns off. Grow it once they count
+// their own size, as `SeatAdmission::of` does.
+fn load_grown(m: &Model) -> Result<(Larch, EngineHandle, String, PathBuf, bool)> {
+    load_into(m, None, None, true)
+}
+
+/// [`load`], straight into `documents` when given (a restart reopening a pinned chat), and with
+/// [`load_grown`]'s window and disk spill where `grown`.
 fn load_into(
     m: &Model,
     bench: Option<&str>,
     documents: Option<larch_engine::DocumentsPlan>,
+    grown: bool,
 ) -> Result<(Larch, EngineHandle, String, PathBuf, bool)> {
     let data_dir = m.data_dir.clone().map_or_else(data_dir, Ok)?;
     let path = larch_fetch::find_model(Path::new(&m.model), Some(&data_dir.join("models")))?;
@@ -818,11 +832,14 @@ fn load_into(
         opts.prefix_cache_blocks = PREFIX_CACHE_BLOCKS;
     }
     // `--max-context` loads that context; without it a chat takes the largest window the memory
-    // holds, as the app does, and a bench keeps the default so its runs compare.
+    // holds, as the app does, and the rest keep the default (a bench's runs then compare).
     match m.max_context {
         Some(tokens) => opts.max_context = tokens,
-        None if bench.is_none() => opts.context_floor = Some(opts.max_context),
+        None if grown => opts.context_floor = Some(opts.max_context),
         None => {}
+    }
+    if grown {
+        larch::set_kv_spill(&mut opts, Some(&data_dir));
     }
     opts.documents = documents;
     let full = opts.max_context;
@@ -1685,7 +1702,7 @@ fn run() -> Result<ExitCode> {
             let data_dir = model.data_dir.clone().map_or_else(data_dir, Ok)?;
             let config = config::load(&data_dir)?;
             config.router.check().map_err(anyhow::Error::msg)?;
-            let (larch, engine, arch, data_dir, xml_body) = load(&model, None)?;
+            let (larch, engine, arch, data_dir, xml_body) = load_grown(&model)?;
             let opts = AgentOptions {
                 data_dir,
                 allowed: allow,
@@ -2221,12 +2238,13 @@ fn run() -> Result<ExitCode> {
             let reload = |chat: Option<&str>| {
                 let plan = chat.and_then(|c| folio_cache::plan(&folio_cache::dir(&dir), c));
                 let plan = plan.map(|(p, _)| p);
-                load_into(&model, None, plan).map(|(v, e, ..)| (v, e))
+                load_into(&model, None, plan, false).map(|(v, e, ..)| (v, e))
             };
             if let Some(chat) = reopen {
                 let began = std::time::Instant::now();
                 let plan = folio_cache::plan(&folio_cache::dir(&dir), &chat).map(|(p, _)| p);
-                let (larch, engine, arch, data_dir, xml_body) = load_into(&model, None, plan)?;
+                let (larch, engine, arch, data_dir, xml_body) =
+                    load_into(&model, None, plan, false)?;
                 let load_ms = began.elapsed().as_secs_f64() * 1e3;
                 let planned =
                     plan.is_some_and(|p| larch_agent::max_context(&larch) == p.max_context);
@@ -2469,7 +2487,7 @@ fn run() -> Result<ExitCode> {
             };
             // The run checks the folder again before it reads.
             ctx.resolve(&input.folder, false)?;
-            let (larch, engine, arch, _, _) = load(&model, None)?;
+            let (larch, engine, arch, _, _) = load_grown(&model)?;
             workers.prefix_cache = cache_on(&engine);
             let family = parse::family_for(&arch, config.tool_format.as_deref());
             // A failed run's steps are only in the audit log, so the error says where it is.
@@ -2626,7 +2644,7 @@ fn run() -> Result<ExitCode> {
             let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
             // The papers are checked before the load, so a typo fails at once.
             read_papers::gather(&ctx, &paths)?;
-            let (larch, engine, arch, _, _) = load(&model, None)?;
+            let (larch, engine, arch, _, _) = load_grown(&model)?;
             workers.prefix_cache = cache_on(&engine);
             let skill = read_papers::Papers {
                 family: parse::family_for(&arch, config.tool_format.as_deref()),
@@ -2720,7 +2738,7 @@ fn run() -> Result<ExitCode> {
                 }
                 None => None,
             };
-            let (larch, engine, arch, data_dir, _) = load(&model, None)?;
+            let (larch, engine, arch, data_dir, _) = load_grown(&model)?;
             let workers = Workers {
                 max_workers: config.max_workers,
                 prefix_cache: cache_on(&engine),
@@ -2789,7 +2807,7 @@ fn web_answer(
     let data_dir = model.data_dir.clone().map_or_else(data_dir, Ok)?;
     let config = config::load(&data_dir)?;
     let started = Instant::now();
-    let (larch, engine, arch, _, _) = load(model, None)?;
+    let (larch, engine, arch, _, _) = load_grown(model)?;
     // The model's load as a step line of its own, so a caller timing the run can leave it out.
     if steps {
         let load_ms = started.elapsed().as_secs_f64() * 1e3;

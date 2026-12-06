@@ -78,7 +78,7 @@ benchmarks. Leave them at their defaults.
 | `LARCH_SETUP_CHANNEL` | `larch-setup` | Release channel: `stable` (default) or `candidate` |
 | `LARCH_PREFIX_CACHE_BLOCKS` | `larch-agent` | Blocks of 16 tokens kept for the prefix cache. `0` turns it off |
 | `LARCH_FIT_DIAGNOSTICS` | Engine | Set to `1` to print how the model was fitted into GPU memory |
-| `LARCH_KV_SPILL_BYTES` | App, `larch serve` | Most bytes of chats' KV cache moved to disk (the data folder's `spill` folder) when GPU memory is short. Default: a quarter of that disk's free space past 10 GiB, at most 32 GiB. `0`, or a value that is not a number, turns it off |
+| `LARCH_KV_SPILL_BYTES` | App, `larch serve`, larch-agent's chat commands | Most bytes of chats' KV cache moved to disk (the data folder's `spill` folder) when GPU memory is short. Default: a quarter of that disk's free space past 10 GiB, at most 32 GiB. `0`, or a value that is not a number, turns it off |
 | `XDG_DATA_HOME` | Linux | Moves the data directory |
 
 Build-time variables (`LARCH_BACKEND`, `LARCH_CUDA_ARCH` and others) are in
@@ -99,7 +99,7 @@ interrupting a chat. `larch knob list` prints all of them. These are the ones wo
 | `top_p_default` | `0.95` | 0 to 1 | Next request | |
 | `top_k_default` | `40` | 0 to 64 | Next request | |
 | `repeat_penalty_default` | `1` | 1 to 2 | Next request | `1` is off |
-| `max_context` | `8192` | 512 to 1048576 | Model reload | Tokens of context per chat |
+| `max_context` | `8192` | 512 to 1048576 | Model reload | Tokens of context per chat. The app, `larch serve` and larch-agent's chat commands grow it to what the memory holds when it is not set |
 | `kv_pool_fraction` | `0.85` | 0.3 to 0.95 | Model reload | Share of free GPU memory used for chats' state |
 | `device` | `0` | 0 to 63 | Restart | Which GPU to use |
 

@@ -1135,8 +1135,12 @@ impl App {
         // The window is the largest the memory holds, up to the model's own (as `larch serve`'s):
         // the weights are placed for the default context, and the load grows it with what is
         // left. Helpers still run several at once, seated by their own size
-        // (`SeatAdmission::of`), and a long chat compacts later.
-        opts.context_floor = Some(opts.max_context);
+        // (`SeatAdmission::of`), and a long chat compacts later. With code mode on it keeps the
+        // default: code mode's reviewer and experts count a whole window each, which a grown
+        // window turns off (`load_grown` in larch-agent says when that changes).
+        if !self.inner.coding_on() {
+            opts.context_floor = Some(opts.max_context);
+        }
         // A vision projector beside the model loads with it (the engine makes room for a few
         // images); one that will not (a backend without the vision ops, a device without the room)
         // leaves the model to load alone, as it did before projectors were looked for, and the app

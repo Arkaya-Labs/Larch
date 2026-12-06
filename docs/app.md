@@ -55,9 +55,11 @@ itself.
 Switching models unloads the current one first. Chats keep their history but start a fresh context.
 
 A chat's context is as long as the GPU memory holds beside the model, up to the model's own length
-(on a 24 GB Mac with the 35B, about 61,000 tokens). Helpers that read pages or document sections
-still run several at once: when they need more memory than is free, a waiting chat's memory moves to
-disk and comes back for its next turn.
+(on a 24 GB Mac with the 35B, about 61,000 tokens; on NVIDIA and AMD cards, 32,768 at most for now).
+Helpers that read pages or document sections still run several at once: when they need more memory
+than is free, a waiting chat's memory moves to disk and comes back for its next turn. With code mode
+on, the context stays at 8,192 tokens, since code mode sizes its reviewer and experts by the whole
+context. There is no setting yet to keep the old 8,192 window otherwise.
 
 ### Faster on this computer
 

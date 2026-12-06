@@ -338,15 +338,19 @@ impl Admission for SeatAdmission {
 }
 
 /// The tokens a helper's request is sized for (a page's card, a document's chunk and its answer):
-/// the context the app and `larch chat` loaded before their window grew to what the memory holds.
+/// the context the app and larch-agent's chat commands loaded before their window grew to what the
+/// memory holds.
 pub const HELPER_TOKENS: u64 = 8_192;
 
 /// How many helpers' requests may run at once on `larch`'s engine: as many as its KV pool holds
 /// at [`HELPER_TOKENS`] each, and never fewer than it holds whole windows (`fit_max_seqs`, more
 /// on a window below that). Counted by the window alone, a window grown to the pool's size left one
-/// seat. A helper that runs past its share takes another's room only for a while: the engine
-/// moves a waiting chat's KV to disk, and a running one that must give way is copied there and
-/// goes on where it stopped (6 Dec 2026, m13 on a 24 GB M5: 0 preemptions, 0 tokens recomputed).
+/// seat. A helper that runs past its share takes another's room only for a while: where the load
+/// turned disk spill on (`larch::set_kv_spill`: the app, `larch serve`, larch-agent's chat
+/// commands), the engine moves a waiting chat's KV to disk, and a running one that must give way
+/// is copied there and goes on where it stopped. Without it, they are dropped and computed again.
+// ponytail: the 6 Dec 2026 m13 run on a 24 GB M5 (larch-agent, before it spilled) gave way 0
+// times, so no run has shown helpers past their share yet; run one with a long chat parked.
 pub fn helper_seats(larch: &Larch) -> usize {
     let d = larch.deployment();
     seats_for(d.fit_max_seqs, d.kv_pool_blocks)
