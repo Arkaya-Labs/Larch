@@ -428,8 +428,8 @@ fn named(queries: Vec<String>, subjects: &[Subject]) -> Vec<String> {
 }
 
 /// The pages (each its title, a line, then its text) the subject lock keeps: a page is kept when
-/// it names a subject and its title names no subject's brand word without the page naming that
-/// subject (the IS 500 page says "Lexus" but not "IS F"). A brand capitalised in the subject
+/// it names a subject and its title and first line name no subject's brand word without the page
+/// naming that subject (the IS 500 page says "Lexus" but not "IS F"). A brand capitalised in the subject
 /// counts only capitalised on the page ("red" on a Monster page is not "Red Bull"'s brand). A
 /// brand in the text alone is a rival named in passing: an LC 500 review that compares it with an
 /// Aston Martin is still on the LC 500 (a user's DB9 against LC 500 run, 6 Dec, dropped 9 pages).
@@ -445,10 +445,18 @@ fn lock(subjects: &[Subject], texts: &[String]) -> Vec<bool> {
     (texts.iter())
         .map(|text| {
             let said = words(text);
-            let title = text.lines().next().unwrap_or_default();
-            let titled = words(title);
+            // The title and the text's first line, which is often its heading; a page with no
+            // title is held to its whole text.
+            let mut lines = text.lines();
+            let title = lines.next().unwrap_or_default();
+            let head = lines.find(|l| !l.trim().is_empty()).unwrap_or_default();
+            let title = match title.trim().is_empty() {
+                true => text.clone(),
+                false => format!("{title}\n{head}"),
+            };
+            let titled = words(&title);
             (subjects.iter()).any(|s| s.written(&said))
-                && !(subjects.iter()).any(|s| brand(s, title, &titled) && !s.written(&said))
+                && !(subjects.iter()).any(|s| brand(s, &title, &titled) && !s.written(&said))
         })
         .collect()
 }
@@ -521,6 +529,8 @@ fn off_period(assumptions: &[String], subjects: &[Subject], title: &str) -> bool
     };
     let said = words(title);
     let named: Vec<&Subject> = subjects.iter().filter(|s| s.written(&said)).collect();
+    // A title that names no subject is held to every assumed year, one subject's too: "2021
+    // review: Lexus's grand tourer" is off-period under "the 2014 Aston Martin DB9", as before.
     match named.is_empty() {
         true => off(None),
         false => named.into_iter().all(|s| off(Some(s))),
@@ -1133,9 +1143,11 @@ impl Research {
                                 "Round {} found no fact; searching again",
                                 state.observations.len()
                             )),
-                            // The round stopped at the wall time before it read a page.
-                            _ if start.elapsed() >= wall => {
-                                break self.spent(&state, start).expect("the wall time is spent");
+                            // The round stopped at the wall time before it read a page, or a run
+                            // with no fact spent its retries: the budget says more than the round.
+                            _ if start.elapsed() >= wall || state.ledger.is_empty() => {
+                                break (self.spent(&state, start))
+                                    .unwrap_or_else(|| "a round found no new fact".into());
                             }
                             _ => break "a round found no new fact".into(),
                         }
@@ -1375,18 +1387,19 @@ impl Research {
             .filter(|p| !p.queries.is_empty()))
     }
 
-    /// The rounds, pages and wall time `state` may use: the skill's, and as much again for each
-    /// of the first rounds that found no fact, up to `EMPTY_RETRIES`.
+    /// The rounds, pages and wall time `state` may use: the skill's, and one standard round's
+    /// more for each of the first rounds that found no fact, up to `EMPTY_RETRIES`, so a deep run
+    /// that finds nothing reads no longer than its own budget and two standard rounds.
     fn budget(&self, state: &State) -> (usize, usize, Duration) {
         let empty = (state.observations.iter())
             .take_while(|o| o.first > o.last)
             .count()
             .min(EMPTY_RETRIES);
-        let times = empty as u32 + 1;
+        let (_, pages, wall) = Effort::Standard.budget();
         (
             self.rounds + empty,
-            self.pages * times as usize,
-            self.wall * times,
+            self.pages + pages * empty,
+            self.wall + wall * empty as u32,
         )
     }
 
@@ -3562,11 +3575,15 @@ mod tests {
             },
         ];
         let reviews = [
-            "2021 Lexus LC500 review\nIt rivals the Aston Martin Vantage.",
+            "2021 Lexus LC500 review\n# The LC 500\n\nIt rivals the Aston Martin Vantage.",
             "Aston Martin DB11 vs Lexus LC 500\nA comparison.",
+            "\nThe Aston Martin DB11 against the Lexus LC 500.",
         ]
         .map(String::from);
-        assert_eq!(lock(&gts, &reviews), [true, false]);
+        assert_eq!(lock(&gts, &reviews), [true, false, false]);
+        // A generic title is read with the page's first line: the IS 500 page still goes.
+        let sedans = ["Best sports sedans of 2026\nThe Lexus IS 500 against the BMW M3.".into()];
+        assert_eq!(lock(&subjects, &sedans), [false]);
     }
 
     #[test]
