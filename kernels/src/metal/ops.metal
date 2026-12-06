@@ -2672,8 +2672,9 @@ struct qsa_positions {
 // QSA's decode and check rows (and, without NAX, its prefill) on attention's walk: simdgroup (split, head group, row)
 // over its share of the row's positions (qsa_positions), each share for vv_attn_split_reduce as vv_attn_split
 // writes it, or with one split the output as vv_attn does. A share's bounds depend on the split count and the row's
-// own position count alone, so a check's rows sum as decode's do, bit for bit. One simdgroup a q head walking one
-// position at a time took 118 us a layer at 640 positions and 397 at 2,052 (m18 1-chat decode, M5, 6 Dec).
+// own position count alone, so a check's rows sum as decode's do at the same table width, and a dense row as
+// vv_attn_split's at the same split count up to 16, bit for bit. One simdgroup a q head walking one position at a
+// time took 118 us a layer at 640 positions and 397 at 2,052 (m18 1-chat decode, M5, 6 Dec).
 kernel void vv_qsa_split(bytes_in q [[buffer(0)]], device const half* kp [[buffer(1)]],
                          device const half* vp [[buffer(2)]], bytes_in bt [[buffer(3)]], bytes_in lens [[buffer(4)]],
                          bytes_in start [[buffer(5)]], device const int* picked [[buffer(6)]],

@@ -2038,9 +2038,15 @@ larch_status qsa_attn(larch_stream* vs, const larch_tensor* q, const larch_tenso
     auto* s = static_cast<mtl_stream*>(vs);
     // Blocks a row may score: every block its block table can hold.
     const int64_t max_nb = std::max<int64_t>(1, cpu::mul(tv.cols, int64_t(pool->block_tokens)) / block);
-    // A check's rows (up to 64 a step) and decode's in QSA_SPLITS at any row count, so a check's rows sum as decode's
-    // do, bit for bit; a larger prefill has rows enough to fill the GPU in one split each (cuda/qwen4.cu's rule).
-    const uint32_t splits = qv.rows > 64 ? 1 : QSA_SPLITS;
+    // A check's rows (up to 64 a step) and decode's split alike at any row count: the shares vv_qsa_split keeps for
+    // a row's most positions (max_pos - 1), at most a split a table block as automatic_attn_splits caps its count, so
+    // the qwen4 test's dense rows (6 blocks) are larch_attn's at its 6 splits, bit for bit. Below 32 blocks the
+    // count follows the step's table width, which only exact checks would need fixed (Metal's aren't, exact_checks).
+    // A larger prefill has rows enough to fill the GPU in one split each (cuda/qwen4.cu's rule).
+    const int64_t max_pos = int64_t(top_blocks + 1) * block;
+    const int64_t most = std::max<int64_t>(16, (max_pos - 1) / QSA_SPLIT_POS);
+    const uint32_t splits =
+        qv.rows > 64 ? 1 : u32(std::max<int64_t>(1, std::min({most, int64_t(ATTN_MAX_SPLITS), tv.cols})));
     // A prefill past a check's rows, where attend's flash prefill would take it (head_dim 256 on NAX, 16-slot blocks,
     // aligned K, V, q and out): every row on vv_qsa_paged_nax256, MLX's flash tiles masked to the blocks
     // vv_qsa_select picks, as llama.cpp masks its flash attention (qwen4exp.cpp build_qsa_sel). A walk of one row's

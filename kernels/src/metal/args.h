@@ -296,8 +296,8 @@ struct qsa_args {
 };
 /// vv_qsa_split (ops.metal): attention's split-K args (prefill: spans), then the picks: positions a block, top picked
 /// blocks a row from row row0 of the pass. A row of n positions takes min(a.splits, max(16, n / QSA_SPLIT_POS))
-/// shares; a.splits is QSA_SPLITS for a check's rows and decode's at any row count, so they sum alike, 1 past 64 rows.
-#define QSA_SPLITS 32
+/// shares: vv_attn_split's at 16 splits or fewer, and past 16 a share of half its positions (32 shares took m18's
+/// 2,051 positions in 74 us a layer, M5, 6 Dec).
 #define QSA_SPLIT_POS 64
 struct qsa_split_args {
   attn_args a;
