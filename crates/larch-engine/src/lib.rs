@@ -1734,7 +1734,7 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
             && before.backend != larch_kernels::Backend::Cpu;
         let drafting = drafter.is_some() || mtp;
         let small = (!chunk_set).then_some(seqs_cap + engine::PREFILL_CHUNK_SCRATCH as u32);
-        // A drafter's smaller attempts at `rows` and up to `seats` draft seats, in the order the
+        // The smaller attempts at `rows` (a drafter's also at fewer draft seats), in the order the
         // loops below take them, each the first at no host layer: those that keep the most state
         // slots there first ([`fit::most_slots_first`]).
         let ranked = |swing: u64, seats: u32| {
@@ -2017,9 +2017,10 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
             }
             Ok(m)
         };
-        // A host layer costs a drafter its speed-up, so its smaller attempts come first, each at no
-        // host layer and through the check after its load, the most state slots first. The startup
-        // terms' refusal stands for their first load in the fallback, which plans with them again.
+        // A host layer costs a drafter its speed-up and any load a fifth of decode, so the smaller
+        // attempts come first, each at no host layer and through the check after its load, the
+        // most state slots first. The startup terms' refusal stands for their first load in the
+        // fallback, which plans with them again.
         let mut refused = None;
         for (rows, draft_seats) in ranked(swing, first.draft_seats)? {
             t.set(terms(rows, draft_seats as usize, true)?);
@@ -2031,9 +2032,12 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                 Err((LoadError::DoesNotFit { .. }, _)) => {}
                 Ok(m) if t.get() != first => {
                     let chunk = rows.saturating_sub(seqs_cap);
-                    eprintln!(
-                        "larch_drafter_fit,chunk={chunk},draft_seats={draft_seats},host_layers=0"
-                    );
+                    let tag = if drafting {
+                        "larch_drafter_fit"
+                    } else {
+                        "larch_chunk_fit"
+                    };
+                    eprintln!("{tag},chunk={chunk},draft_seats={draft_seats},host_layers=0");
                     return Ok(Box::new(m));
                 }
                 r => return r.map(|m| Box::new(m) as Box<dyn Model>).map_err(|r| r.0),

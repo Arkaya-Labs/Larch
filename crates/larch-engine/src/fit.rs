@@ -396,9 +396,13 @@ pub(crate) fn guess_bytes(
 }
 
 /// The (rows, draft seats) a load plans in turn before it moves expert layers: its own `rows` and
-/// `seats`, then for a drafter (`drafting`) `small` rows (the 1024-token chunk's, when given and
-/// fewer), then fewer draft seats down to one. A host layer turns off the file's map and its 15 %
-/// headroom moves 5 to 7 layers: about 5 ms a step, the drafter's speed-up (24 GB M5, 15 Nov).
+/// `seats`, then `small` rows (the 1024-token chunk's, when given and fewer), for a drafter
+/// (`drafting`) at fewer draft seats down to one. A host layer turns off the file's map and its 15 %
+/// headroom moves 5 to 7 layers: about 5 ms a step, the drafter's speed-up (24 GB M5, 15 Nov), and
+/// with no drafter a fifth of decode: Qwen 4 (m18) at 8,192 positions ran 6 host layers at 25.9
+/// tok/s after an 8k prompt against llama.cpp's 32.9 on the GPU, where the 2,048-row chunk's
+/// buffers (about 190 MB more than 1,024's) were what it lacked (6 Dec). The smaller chunk costs a
+/// prefill about a tenth (a 30B MoE's 1,955 tokens: 5.3 s at 2,048, 6.8 s at 512, 25 Oct).
 pub(crate) fn draft_fits(
     drafting: bool,
     rows: u32,
@@ -406,9 +410,10 @@ pub(crate) fn draft_fits(
     seats: u32,
 ) -> impl Iterator<Item = (u32, u32)> {
     let chunk = small.filter(|&r| r < rows).unwrap_or(rows);
-    let fewer = (1..=seats).rev().map(move |k| (chunk, k));
-    let fewer = fewer.filter(move |&t| drafting && t != (rows, seats));
-    std::iter::once((rows, seats)).chain(fewer)
+    // Without a drafter, its own seats (none) at the smaller chunk only.
+    let least = if drafting { 1 } else { seats };
+    let fewer = (least..=seats).rev().map(move |k| (chunk, k));
+    std::iter::once((rows, seats)).chain(fewer.filter(move |&t| t != (rows, seats)))
 }
 
 /// The (rows, draft seats) attempts of [`draft_fits`], those whose plan keeps the most state slots
@@ -1142,11 +1147,11 @@ mod tests {
         assert!(layers(super::guess_bytes(0, None, Some(1), &c, 64, ctx, n)) > 0);
     }
 
-    /// A drafter's load a little short at its startup chunk takes the 1024-token chunk at its four
-    /// draft seats and no host layer; fewer seats come after, and a load without a drafter plans
-    /// its own rows and seats alone.
+    /// A load a little short at its startup chunk takes the 1024-token chunk and no host layer: a
+    /// drafter's at its four draft seats, fewer seats after; one without a drafter at its own seats
+    /// alone.
     #[test]
-    fn a_drafter_takes_the_smaller_chunk_before_host_layers() {
+    fn a_load_takes_the_smaller_chunk_before_host_layers() {
         let path = std::env::temp_dir().join(format!("larch-chunk-{}.gguf", std::process::id()));
         std::fs::write(&path, larch_model::tiny::dflash_gguf(7)).unwrap();
         let shape = DraftShape::read(&path).unwrap();
@@ -1182,9 +1187,18 @@ mod tests {
         let pick = |drafting| draft_fits(drafting, big, Some(small), 4).find(|&t| layers(t) == 0);
         assert!(layers((big, 4)) > 0);
         assert_eq!(pick(true), Some((small, 4)));
-        assert_eq!(pick(false), None);
+        // A plain load takes the smaller chunk too, at its own seats, before a host layer.
+        assert_eq!(pick(false), Some((small, 4)));
         let tries = |drafting, rows, seats| draft_fits(drafting, rows, Some(small), seats);
-        assert_eq!(tries(false, big, 4).collect::<Vec<_>>(), [(big, 4)]);
+        assert_eq!(
+            tries(false, big, 4).collect::<Vec<_>>(),
+            [(big, 4), (small, 4)]
+        );
+        assert_eq!(
+            tries(false, big, 0).collect::<Vec<_>>(),
+            [(big, 0), (small, 0)]
+        );
+        assert_eq!(tries(false, small, 0).collect::<Vec<_>>(), [(small, 0)]);
         assert_eq!(
             tries(true, big, 3).collect::<Vec<_>>(),
             [(big, 3), (small, 3), (small, 2), (small, 1)]
