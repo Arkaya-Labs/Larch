@@ -8,7 +8,6 @@
 //! rows already use.
 
 use std::cell::{Cell, RefCell};
-use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -33,6 +32,8 @@ use crate::{
 mod qwen35;
 #[path = "qwen35_mtp.rs"]
 mod qwen35_mtp;
+#[path = "qwen4.rs"]
+mod qwen4;
 pub use qwen35_mtp::{MTP_GUESSES, MtpCache, MtpDrafter};
 
 /// CUDA step-row ceiling for Q4_K/Q6_K in models at least 3584 wide; otherwise 16.
@@ -692,7 +693,9 @@ struct StreamPlan {
     layers: Vec<StreamLayer>,
     slot_bytes: u64,
     slots: usize,
-    map: Mmap,
+    /// The file's map, where the copy reads a piece the host copy does not hold; a split model's
+    /// pool has none, and the host copy holds every piece.
+    map: Option<Mmap>,
     src: Option<(HostCopy, Vec<[Option<u64>; 3]>)>,
 }
 
@@ -753,7 +756,10 @@ impl StreamPool {
                     // ponytail: a GGUF truncated or rewritten while serving raises SIGBUS here.
                     let copied = match (&src, j.held) {
                         (Some(src), Some(at)) => copy.upload_from(&j.slot, 0, src, at..at + bytes),
-                        _ => copy.upload_map(&j.slot, 0, &map, file..file + bytes),
+                        _ => match &map {
+                            Some(map) => copy.upload_map(&j.slot, 0, map, file..file + bytes),
+                            None => Err(KError::Unsupported),
+                        },
                     }
                     .and_then(|()| copy.sync());
                     let ns = t.map_or(0, |t| t.elapsed().as_nanos() as u64);
@@ -969,17 +975,24 @@ struct MapRows {
 /// buffer leaves out: the MoE routers but qwen3moe's (its trainer reads them, `Ffn::Moe::raw`),
 /// the shared experts' gates, and Gated DeltaNet's alpha and beta where they are float.
 fn side_only<'a>(g: &'a Gguf, c: &ModelConfig) -> impl Iterator<Item = &'a gguf::TensorInfo> {
-    let (trainer, layers) = (c.arch == Arch::Qwen3Moe, c.n_layers);
+    let (trainer, layers, q4) = (c.arch == Arch::Qwen3Moe, c.n_layers, c.arch == Arch::Qwen4);
     g.tensors.iter().filter(move |t| {
-        let Some((i, rest)) = t.name.strip_prefix("blk.").and_then(|r| r.split_once('.')) else {
-            return false;
-        };
         let float = matches!(gguf::dtype(t.ggml_type), Ok(DType::F32 | DType::F16));
+        // Qwen 4's bf16 matrices, which `side` takes there.
+        let wide = float || t.ggml_type == gguf::BF16;
+        let Some((i, rest)) = t.name.strip_prefix("blk.").and_then(|r| r.split_once('.')) else {
+            let head = matches!(
+                t.name.as_str(),
+                "output_hc_down.weight" | "output_hc_up.weight"
+            );
+            return q4 && wide && head;
+        };
         i.parse::<u32>().is_ok_and(|i| i < layers)
             && match rest {
                 "ffn_gate_inp.weight" => !trainer,
                 "ffn_gate_inp_shexp.weight" => true,
-                "ssm_alpha.weight" | "ssm_beta.weight" => float,
+                "ssm_alpha.weight" | "ssm_beta.weight" | "ssm_beta_alpha.weight" => float,
+                "indexer.q_proj.weight" | "indexer.k_proj.weight" => q4 && wide,
                 _ => false,
             }
     })
@@ -1030,6 +1043,8 @@ pub struct Transformer {
     hybrid: Option<qwen35::Hybrid>,
     hy: Option<qwen35::Scratch>,
     states: Option<qwen35::States>,
+    /// Qwen 4's hyper-connections and n-gram table.
+    q4: Option<qwen4::Qwen4>,
     /// Per layer, the router-logit deltas (f32 `[experts]`) the router gemm adds as its bias; empty
     /// for the base model.
     router_deltas: Vec<Option<Buffer>>,
@@ -1424,7 +1439,7 @@ pub(crate) fn backend(e: KError) -> LoadError {
 /// the loader numbers them.
 pub(crate) fn kv_layers(g: &Gguf, c: &ModelConfig) -> Result<u32, LoadError> {
     let recurrent = qwen35::Hybrid::from_gguf(g, c)?.map_or(0, |h| h.gdn_layers());
-    Ok(c.n_layers - recurrent)
+    Ok(c.n_layers - recurrent + qwen4::index_layers(g, c)?)
 }
 
 pub(crate) fn fit_err(dev: &Device, need: u64, e: KError) -> LoadError {
@@ -1576,8 +1591,9 @@ impl Transformer {
     }
 
     /// The weight bytes of `g` a load on a device of `props` keeps out of device memory besides
-    /// host experts: the side-only floats ([`side_only`]), and with `host_embed` the token
-    /// embedding. Metal maps the file whole when it can, side-only floats included, so there none.
+    /// host experts: the side-only floats ([`side_only`]), with `host_embed` the token
+    /// embedding, and Qwen 4's n-gram table, which the load reads a few rows a step from the
+    /// file. Metal maps the file whole when it can, side-only floats included, so there none.
     pub fn off_device_bytes(
         g: &Gguf,
         c: &ModelConfig,
@@ -1591,7 +1607,10 @@ impl Transformer {
         let embed = g
             .tensor("token_embd.weight")
             .filter(|_| host_embed && !c.tie_embeddings);
-        side + embed.map_or(0, |t| t.bytes)
+        let table = g
+            .tensor("per_layer_token_embd.weight")
+            .filter(|_| c.arch == Arch::Qwen4);
+        side + embed.map_or(0, |t| t.bytes) + table.map_or(0, |t| t.bytes)
     }
 
     /// [`Transformer::load`] with each layer's routed experts where `plan` puts them. A split
@@ -1675,10 +1694,9 @@ impl Transformer {
             props.arch_code,
             larch_kernels::routes().quant_i8,
         );
-        let file = File::open(path).map_err(|_| LoadError::Io)?;
-        let len = file.metadata().map_err(|_| LoadError::Io)?.len();
+        let (file, g) = gguf::ModelFile::open(path)?;
+        let len = file.len();
         let mut f = BufReader::new(file);
-        let g = Gguf::read(&mut f, len)?;
         let cfg = ModelConfig::from_gguf(&g)?;
         let mmvq_max_rows = mmvq_crossover(device_backend, cfg.d_model);
         let (d, hd, ffn, vocab) = (
@@ -1690,6 +1708,7 @@ impl Transformer {
         let (qd, kvd) = (cfg.n_heads as i64 * hd, cfg.n_kv_heads as i64 * hd);
         let moe = MoeCfg::from_gguf(&g, cfg.arch)?;
         let n = cfg.n_layers;
+        let q4 = cfg.arch == Arch::Qwen4;
         let nextn = mtp
             && cfg.arch.hybrid()
             && g.tensor(&format!("blk.{n}.nextn.eh_proj.weight")).is_some();
@@ -1845,10 +1864,14 @@ impl Transformer {
         let gap = (g.tensor("token_embd.weight").filter(|_| host_embed))
             .map(|t| (g.data_offset + t.offset, g.data_offset + t.offset + t.bytes));
         let mut embd_map = None;
-        let mapped = match Mmap::map(f.get_ref()) {
+        // A split model's parts are not one map: its load uploads.
+        let mapped = match f.get_ref().file().map(Mmap::map) {
             // Where the wraps fail, or there is none, the upload loads or, past the limit, reports
             // DoesNotFit after the tensors are validated.
-            Ok(map) if map.bytes() == len && g.data_offset % 32 == 0 && host.is_empty() => {
+            // Qwen 4's n-gram table stays in the map, outside any wrap.
+            Some(Ok(map))
+                if map.bytes() == len && g.data_offset % 32 == 0 && host.is_empty() && !q4 =>
+            {
                 let wraps = wrap_map(dev, &map, &spans, end, gap)?;
                 if wraps.is_some() && gap.is_some() {
                     embd_map = Some(map);
@@ -1872,6 +1895,10 @@ impl Transformer {
             gone.extend(side_only(&g, &cfg).map(|t| (t.offset, t.bytes)));
             gone.extend(embd);
         }
+        // Qwen 4's n-gram table (10.7 GiB on the 35B) is read a few rows a step from the map.
+        gone.extend(
+            (g.tensor("per_layer_token_embd.weight").filter(|_| q4)).map(|t| (t.offset, t.bytes)),
+        );
         gone.sort_unstable();
         if let Some(w) = gone.windows(2).find(|w| w[0].0 + w[0].1 > w[1].0) {
             return Err(LoadError::BadGguf(code::TENSOR, g.data_offset + w[1].0));
@@ -1975,8 +2002,13 @@ impl Transformer {
         // The hybrid MoE target's MTP block keeps its router and shared-expert gate in bf16 (GGML type 30); the
         // trunk's trainer reads no bf16, so only that block may.
         let mtp_blk = format!("blk.{n}.");
-        let bf16 = |name: &str, ty: u32| ty == 30 && nextn && name.starts_with(&mtp_blk);
-        let side = |name: &str, shape: &[i64]| -> Result<W, LoadError> {
+        // Qwen 4 keeps its indexer projections and head mix in bf16.
+        let bf16 = |name: &str, ty: u32| {
+            ty == gguf::BF16
+                && ((nextn && name.starts_with(&mtp_blk)) || (q4 && gguf::loads_bf16(name)))
+        };
+        // Rows `r0..r0 + rows` of the float matrix `name`, as an f16 side copy.
+        let side_rows = |name: &str, shape: &[i64], r0: i64, rows: i64| -> Result<W, LoadError> {
             let t = g
                 .tensor(name)
                 .ok_or(LoadError::BadGguf(code::MISSING_TENSOR, 0))?;
@@ -1990,17 +2022,37 @@ impl Transformer {
                     _ => return Err(LoadError::UnsupportedQuant(ty)),
                 },
             };
+            let cols = shape[shape.len() - 1];
             let n: i64 = shape.iter().product();
+            if r0 < 0 || rows < 1 || (r0 + rows) * cols > n {
+                return Err(LoadError::BadGguf(code::TENSOR, g.data_offset + t.offset));
+            }
             let mut sides = sides.borrow_mut();
             let off = sides.iter().map(|s| DType::F16.bytes(s.2)).sum();
-            sides.push((g.data_offset + t.offset, ty, n as u64));
+            let at = g.data_offset + t.offset + ty.bytes((r0 * cols) as u64);
+            sides.push((at, ty, (rows * cols) as u64));
             Ok(W {
                 off,
                 dtype: DType::F16,
-                shape: [n / shape[shape.len() - 1], shape[shape.len() - 1]],
+                shape: [rows, cols],
                 ndim: 2,
                 side: true,
             })
+        };
+        let side = |name: &str, shape: &[i64]| -> Result<W, LoadError> {
+            let n: i64 = shape.iter().product();
+            side_rows(name, shape, 0, n / shape[shape.len() - 1])
+        };
+        // Rows of a matrix: a view of a quantized one, a side copy of a float one.
+        let split = |name: &str, shape: &[i64], r0: i64, rows: i64| -> Result<W, LoadError> {
+            let float = g
+                .tensor(name)
+                .and_then(|t| gguf::dtype(t.ggml_type).ok())
+                .is_some_and(|t| matches!(t, DType::F32 | DType::F16));
+            match float {
+                true => side_rows(name, shape, r0, rows),
+                false => Ok(qwen4::rows_of(need(name, shape)?, r0, rows)),
+            }
         };
         // A float matrix `side` has checked, where the GGUF stores it: the trainer reads the router so.
         let raw = |name: &str, shape: &[i64]| -> Result<W, LoadError> {
@@ -2034,6 +2086,20 @@ impl Transformer {
 
         let hybrid = qwen35::Hybrid::from_gguf(&g, &cfg)?;
         let tok_embd = need("token_embd.weight", &[vocab, d])?;
+        // Qwen 4 has no norm of its own a layer or at the head (its mixes norm the streams): a stand-in
+        // the step never reads.
+        let norm_of = |name: &str| -> Result<W, LoadError> {
+            match q4 {
+                true => Ok(W {
+                    off: 0,
+                    dtype: DType::F32,
+                    shape: [d, 0],
+                    ndim: 1,
+                    side: false,
+                }),
+                false => need(name, &[d]),
+            }
+        };
         let (mut kv_layer, mut gdn_layer) = (0, 0);
         // Layer `i`: the trunk's, or past it the MTP block's, a full attention layer.
         let mut layer = |i: u32| {
@@ -2044,6 +2110,7 @@ impl Transformer {
                 Some(h) if recurrent => {
                     gdn_layer += 1;
                     Mixer::Gdn(qwen35::Gdn::load(
+                        &g,
                         h,
                         d,
                         i,
@@ -2051,6 +2118,7 @@ impl Transformer {
                         &need,
                         &need_f32,
                         &proj,
+                        &split,
                     )?)
                 }
                 _ => {
@@ -2079,9 +2147,9 @@ impl Transformer {
                 None => "ffn_norm.weight",
             };
             Ok(Layer {
-                attn_norm: need(&n("attn_norm.weight"), &[d])?,
+                attn_norm: norm_of(&n("attn_norm.weight"))?,
                 mixer,
-                ffn_norm: need(&n(ffn_norm), &[d])?,
+                ffn_norm: norm_of(&n(ffn_norm))?,
                 ffn: match moe {
                     None => Ffn::Dense {
                         gate: need(&n("ffn_gate.weight"), &[ffn, d])?,
@@ -2145,14 +2213,16 @@ impl Transformer {
                 Some(qwen35_mtp::Nextn {
                     eh_proj: need(&t("eh_proj"), &[d, 2 * d])?,
                     enorm: need(&t("enorm"), &[d])?,
-                    hnorm: need(&t("hnorm"), &[d])?,
+                    // Qwen 4's: one norm a stream, `[hc, d]`.
+                    hnorm: need(&t("hnorm"), &[i64::from(cfg.hc) * d])?,
                     // ponytail: llama.cpp also prefers nextn.embed_tokens and nextn.shared_head_head
                     // when present; absent from the hybrid MoE target's header, so refuse or load them when a
                     // GGUF carries either.
-                    // llama.cpp: without its own head norm, the block takes the trunk's.
+                    // llama.cpp: without its own head norm, the block takes the trunk's; Qwen 4's
+                    // block ends in its own head mix ([`qwen4::Qwen4::mtp_head`]).
                     head_norm: match find(&t("shared_head_norm"), &[d])? {
                         Some(w) => w,
-                        None => need("output_norm.weight", &[d])?,
+                        None => norm_of("output_norm.weight")?,
                     },
                     layer: l,
                 })
@@ -2165,8 +2235,39 @@ impl Transformer {
             "output.weight"
         };
         let output = need(output, &[vocab, d])?;
-        let out_norm = need("output_norm.weight", &[d])?;
+        let out_norm = norm_of("output_norm.weight")?;
         let rope_freqs = find("rope_freqs.weight", &[cfg.rope.n_dims as i64 / 2])?;
+        // A tensor's bytes, read from the file: Qwen 4's f32 weights the load rescales or rebuilds.
+        let read = |name: &str, shape: &[i64]| -> Result<Vec<u8>, LoadError> {
+            let t = g
+                .tensor(name)
+                .ok_or(LoadError::BadGguf(code::MISSING_TENSOR, 0))?;
+            if t.shape() != shape {
+                return Err(LoadError::BadGguf(code::TENSOR, g.data_offset + t.offset));
+            }
+            let mut b = vec![0u8; t.bytes as usize];
+            f.get_ref()
+                .read_exact_at(g.data_offset + t.offset, &mut b)?;
+            Ok(b)
+        };
+        let q4 = match &hybrid {
+            Some(h) if q4 => qwen4::Qwen4::load(
+                &g,
+                &cfg,
+                f.get_ref(),
+                nextn,
+                h,
+                qwen4::Finds {
+                    need: &need,
+                    side: &side,
+                    read: &read,
+                },
+                max_rows as i64,
+                dev,
+                s,
+            )?,
+            _ => None,
+        };
 
         let alloc =
             |bytes: u64| Buffer::alloc(dev, bytes.max(1)).map_err(|e| fit_err(dev, bytes, e));
@@ -2395,13 +2496,8 @@ impl Transformer {
         // ponytail: a split layer stays on the CPU path: the pool would come out of the resident set the
         // plan just filled, and one mmvq_id reads one buffer, so a row's experts would need two passes
         // and the split path's f32 sum. Stream its host experts if the expert cache becomes the default.
-        let stream_map = (place.stream_rows > 0 && plan.is_none() && host_experts.is_some())
-            // Every error counts as no pool: mmap can only refuse this file here (ENOMEM, map count,
-            // a filesystem without mapping, Unsupported off unix), the upload read the same file.
-            .then(|| Mmap::map(f.get_ref()).ok().filter(|m| m.bytes() == len))
-            .flatten();
-        let stream_plan = match stream_map {
-            Some(map) => {
+        let stream_plan = match place.stream_rows > 0 && plan.is_none() && host_experts.is_some() {
+            true => {
                 let (mut layers, mut slot_bytes) = (Vec::new(), 0);
                 for i in 0..host_layers {
                     let mut pieces = [(0, 0, 0, None); 3];
@@ -2413,12 +2509,21 @@ impl Transformer {
                     }
                     layers.push(pieces);
                 }
-                // From here the weights are read-only: the pool's copy thread reads them too.
-                let src = host_experts.as_mut().and_then(|h| h.weights.share_host());
-                let at = (layers.iter())
+                // Every error counts as no map: mmap can only refuse this file here (ENOMEM, map
+                // count, a filesystem without mapping, Unsupported off unix), the upload read it.
+                let map = (f.get_ref().file())
+                    .and_then(|f| Mmap::map(f).ok())
+                    .filter(|m| m.bytes() == len);
+                let at: Vec<[Option<u64>; 3]> = (layers.iter())
                     .map(|l| l.map(|p| held_at(&host_at, p.0 - g.data_offset, p.1)))
                     .collect();
-                Some(StreamPlan {
+                // Without a map, only a host copy that holds every piece streams them.
+                let held = at.iter().flatten().all(Option::is_some);
+                // From here the weights are read-only: the pool's copy thread reads them too.
+                let src = (map.is_some() || held)
+                    .then(|| host_experts.as_mut().and_then(|h| h.weights.share_host()))
+                    .flatten();
+                (map.is_some() || src.is_some()).then(|| StreamPlan {
                     layers,
                     slot_bytes,
                     slots: stream_slots(),
@@ -2426,7 +2531,7 @@ impl Transformer {
                     src: src.map(|src| (src, at)),
                 })
             }
-            None => None,
+            false => None,
         };
         let sides = sides.into_inner();
         let side = match sides.iter().map(|s| s.2).max() {
@@ -2562,6 +2667,7 @@ impl Transformer {
         let largest = (layers.iter().chain(mtp.as_ref().map(|m| &m.layer)))
             .flat_map(Layer::linears)
             .chain(mtp.as_ref().map(|m| m.eh_proj))
+            .chain(q4.iter().flat_map(qwen4::Qwen4::linears))
             .filter(|w| !w.side && !use_mmvq(mmvq_max_rows, *w, r))
             .map(|w| w.shape[0] * w.shape[1])
             .max()
@@ -2610,6 +2716,7 @@ impl Transformer {
             hybrid,
             hy,
             states: None,
+            q4,
             router_deltas: Vec::new(),
             adapters: Vec::new(),
             host: host_experts,
@@ -2654,8 +2761,11 @@ impl Transformer {
     /// (Q2_K's GGML type), not at its first step: mmvq for a Q2_K matrix that `linear` runs,
     /// mmvq_id for Q2_K experts (a host layer's may stream to the device) and the mixed call for a
     /// mixed layer, each a one-row call on zeros in a buffer of its own (a zero-row call may return
-    /// before a backend looks at the dtype).
+    /// before a backend looks at the dtype). Qwen 4's own calls first, refused with UnsupportedArch.
     fn refuse_unsupported(&self, dev: &Device, s: &Stream) -> Result<(), LoadError> {
+        if let Some(q4) = &self.q4 {
+            q4.refuse_unsupported(dev, s)?;
+        }
         let layers: Vec<&Layer> = self
             .layers
             .iter()
@@ -3220,16 +3330,15 @@ impl Transformer {
         Ok([logits, ids, weights])
     }
 
-    /// The MoE block's inputs through `fused_moe_in`: the norm of the residual `x` into `h`, the route, and the
-    /// shared expert's activation (in t) and gate ([`Transformer::shared_in`]) with its down weight; refused, the
-    /// same through their ops.
+    /// The MoE block's inputs through `fused_moe_in`: the norm of the residual `x` into `h` where `norm` = (x, its
+    /// weight), else `h` as it is (Qwen 4's mix made it), the route, and the shared expert's activation (in t) and
+    /// gate ([`Transformer::shared_in`]) with its down weight; refused, the same through their ops.
     #[allow(clippy::too_many_arguments)]
     fn fused_moe_in(
         &self,
         s: &Stream,
         layer: usize,
-        x: &Tensor,
-        norm: W,
+        norm: Option<(&Tensor, W)>,
         h: &Tensor,
         router: W,
         host: bool,
@@ -3237,7 +3346,11 @@ impl Transformer {
     ) -> Result<MoeIn<'_>, KError> {
         let rows = h.shape()[0];
         let [logits, ids, weights] = self.route_tensors(s, layer, host, rows)?;
-        let (norm, router_t) = (self.t(norm)?, self.t(router)?);
+        let norm = match norm {
+            Some((x, w)) => Some((x, self.t(w)?)),
+            None => None,
+        };
+        let router_t = self.t(router)?;
         let sh = shared
             .map(|sh| {
                 let (act, sg) = self.shared_outs(&sh, rows)?;
@@ -3250,9 +3363,12 @@ impl Transformer {
             .map(|(_, act, sg, [g, u, i])| [g, u, act, i, sg]);
         let out = [&logits, &ids, &weights];
         let eps = self.cfg.rms_eps;
-        match self.fused_call(|| ops::fused_moe_in(s, x, &norm, eps, h, &router_t, out, five)) {
+        let xn = norm.as_ref().map(|(x, w)| (*x, w));
+        match self.fused_call(|| ops::fused_moe_in(s, xn, eps, h, &router_t, out, five)) {
             Err(KError::Unsupported) => {
-                ops::rmsnorm(s, x, &norm, self.cfg.rms_eps, h)?;
+                if let Some((x, w)) = &norm {
+                    ops::rmsnorm(s, x, w, eps, h)?;
+                }
                 self.route(s, layer, router, host, h)?;
                 if let Some((sh, ..)) = &sh {
                     self.shared_in(s, sh, h)?;
@@ -3268,7 +3384,7 @@ impl Transformer {
     /// without router deltas, with the shared expert's gate and up on mmvq and its activation fitting t (and its down
     /// projection's output gate, where `fused_moe_down` does not run).
     fn moe_in_fusable(&self, layer: usize, shared: Option<&qwen35::Shared>, rows: i64) -> bool {
-        self.fusing(self.fused_on.moe_in)
+        self.fusing_moe(self.fused_on.moe_in)
             && !self.check.get()
             && self.router_deltas.get(layer).is_none_or(Option::is_none)
             && shared.is_none_or(|sh| self.shared_fits(sh, rows))
@@ -3296,6 +3412,14 @@ impl Transformer {
     /// Whether a fused entry runs: never under `LARCH_FUSED=0`, always under `1`, else `default`
     /// (each entry's default on this device, see [`fused_defaults`]).
     fn fusing(&self, default: bool) -> bool {
+        // ponytail: these entries add onto a one-stream residual or norm it; Qwen 4 runs their ops until a
+        // profile shows one worth a hyper-connected form, as the MoE block's got (`fusing_moe`).
+        self.q4.is_none() && self.fused.unwrap_or(default)
+    }
+
+    /// [`Transformer::fusing`] for the MoE block's entries, which Qwen 4 also takes, in their hyper-connected
+    /// forms: `fused_moe_in` without its norm, `fused_moe_down` written instead of added.
+    fn fusing_moe(&self, default: bool) -> bool {
         self.fused.unwrap_or(default)
     }
 
@@ -3325,9 +3449,7 @@ impl Transformer {
         x: &Tensor,
         made: Option<MoeIn>,
     ) -> Result<(), KError> {
-        let m = self.moe.ok_or(KError::InvalidArg)?;
         let (rows, d) = (h.shape()[0], h.shape()[1]);
-        let (k, ef) = (i64::from(m.used), i64::from(m.ffn));
         let (ids, weights, sh) = match made {
             Some(made) => made,
             None => {
@@ -3336,24 +3458,8 @@ impl Transformer {
                 (ids, weights, sh)
             }
         };
-        let [gate, up, down] = experts.map(|w| self.t(w));
-        let (gate, up, down) = (gate?, up?, down?);
-        let act = Tensor::new(&self.sc.act, 0, DType::F16, &[rows, k, ef])?;
-        match self.fused_call(|| ops::fused_moe_gate_up(s, &gate, &up, h, &ids, &act)) {
-            Err(KError::Unsupported) => {
-                let sc = [&self.sc.gate, &self.sc.up, &self.sc.act];
-                routed_act(
-                    s,
-                    0,
-                    [&Experts::One(gate), &Experts::One(up)],
-                    sc,
-                    m,
-                    h,
-                    &ids,
-                )?;
-            }
-            r => r?,
-        }
+        let act = self.fused_act(s, [experts[0], experts[1]], h, &ids)?;
+        let down = self.t(experts[2])?;
         let sd = sh.as_ref().map(|(w, a, g)| (self.t(*w), a, g));
         let sd = match sd {
             Some((w, a, g)) => Some((w?, a, g)),
@@ -3371,6 +3477,30 @@ impl Transformer {
             }
             r => r,
         }
+    }
+
+    /// The routed experts' activation of `h` (`[rows, used, expert ffn]`, in the scratch act) through
+    /// `fused_moe_gate_up`, or refused, through [`routed_act`].
+    fn fused_act(
+        &self,
+        s: &Stream,
+        [gate, up]: [W; 2],
+        h: &Tensor,
+        ids: &Tensor,
+    ) -> Result<Tensor<'_>, KError> {
+        let m = self.moe.ok_or(KError::InvalidArg)?;
+        let (rows, k, ef) = (h.shape()[0], i64::from(m.used), i64::from(m.ffn));
+        let (gate, up) = (self.t(gate)?, self.t(up)?);
+        let act = Tensor::new(&self.sc.act, 0, DType::F16, &[rows, k, ef])?;
+        match self.fused_call(|| ops::fused_moe_gate_up(s, &gate, &up, h, ids, &act)) {
+            Err(KError::Unsupported) => {
+                let sc = [&self.sc.gate, &self.sc.up, &self.sc.act];
+                let experts = [&Experts::One(gate), &Experts::One(up)];
+                routed_act(s, 0, experts, sc, m, h, ids)?;
+            }
+            r => r?,
+        }
+        Ok(act)
     }
 
     /// The shared expert's down projection of its activation (in t) through the scratch gate, times its gate, added
@@ -3399,7 +3529,7 @@ impl Transformer {
     ) -> bool {
         let shared_ok =
             shared.is_none_or(|sh| self.shared_fits(sh, rows) && self.takes_mmvq(sh.down, rows));
-        self.fusing(self.fused_on.moe)
+        self.fusing_moe(self.fused_on.moe)
             && !host
             && !self.check.get()
             && rows < FUSED_ID_ROWS
@@ -4107,7 +4237,8 @@ impl Model for Transformer {
     }
 
     fn set_router_deltas(&mut self, s: &Stream, d: Option<&RouterDeltas>) -> Result<(), KError> {
-        let (Some(m), false) = (self.moe, s.capturing()) else {
+        // Adapters add onto a one-stream residual; Qwen 4 has several.
+        let (Some(m), false, None) = (self.moe, s.capturing(), &self.q4) else {
             return Err(KError::Unsupported);
         };
         let Some(d) = d else {
@@ -4212,6 +4343,22 @@ impl Model for Transformer {
         }
         Ok(())
     }
+
+    fn context_tokens(&self) -> usize {
+        self.q4.as_ref().map_or(0, qwen4::Qwen4::context_tokens)
+    }
+
+    fn pool_block(&self) -> usize {
+        let qsa = self.q4.as_ref().and_then(|q| q.qsa.as_ref());
+        qsa.map_or(0, |sp| sp.block as usize)
+    }
+
+    fn host_rows(&self, s: &Stream, rows: &crate::HostRows) -> Result<(), KError> {
+        match &self.q4 {
+            Some(_) => self.host_rows_q4(s, rows),
+            None => Ok(()),
+        }
+    }
 }
 
 impl Drop for Transformer {
@@ -4304,7 +4451,7 @@ impl Transformer {
                 shared,
                 ..
             } if self.moe_in_fusable(i, shared.as_ref(), rows) => {
-                Some(self.fused_moe_in(s, i, &x, l.ffn_norm, h, router, host, shared)?)
+                Some(self.fused_moe_in(s, i, Some((&x, l.ffn_norm)), h, router, host, shared)?)
             }
             _ => {
                 ops::rmsnorm(s, &x, &w(l.ffn_norm)?, eps, h)?;
@@ -4459,51 +4606,54 @@ impl Transformer {
             }
             ops::kv_write(s, k, v, &b.slot_ids, kv, layer)?;
         }
-        if nd > 0 {
-            let table = b.block_table.rows(0, nd)?;
-            let (qr, ar) = (q.rows(0, nd)?, attn.rows(0, nd)?);
-            ops::attn_decode(
-                s,
-                &qr,
-                kv,
-                layer,
-                &table,
-                &b.seq_lens,
-                b.attn_splits,
-                *scale,
-                &ar,
-            )?;
-        }
-        if np > 0 && b.check {
-            // Causal spans at decode's splits: each row as attn_decode of that row alone.
-            let table = b.block_table.rows(nd, b.prefill_q_len.shape()[0])?;
-            let (qr, ar) = (q.rows(nd, np)?, attn.rows(nd, np)?);
-            ops::attn(
-                s,
-                &qr,
-                kv,
-                layer,
-                &table,
-                &b.prefill_q_start,
-                &b.prefill_q_len,
-                b.attn_splits,
-                *scale,
-                &ar,
-            )?;
-        } else if np > 0 {
-            let table = b.block_table.rows(nd, b.prefill_q_len.shape()[0])?;
-            let (qr, ar) = (q.rows(nd, np)?, attn.rows(nd, np)?);
-            ops::attn_prefill(
-                s,
-                &qr,
-                kv,
-                layer,
-                &table,
-                &b.prefill_q_start,
-                &b.prefill_q_len,
-                *scale,
-                &ar,
-            )?;
+        // Qwen 4's sparse layers attend through their index.
+        if !self.sparse_attn(s, b, kv, layer, h, q, rope, multi, attn, *scale)? {
+            if nd > 0 {
+                let table = b.block_table.rows(0, nd)?;
+                let (qr, ar) = (q.rows(0, nd)?, attn.rows(0, nd)?);
+                ops::attn_decode(
+                    s,
+                    &qr,
+                    kv,
+                    layer,
+                    &table,
+                    &b.seq_lens,
+                    b.attn_splits,
+                    *scale,
+                    &ar,
+                )?;
+            }
+            if np > 0 && b.check {
+                // Causal spans at decode's splits: each row as attn_decode of that row alone.
+                let table = b.block_table.rows(nd, b.prefill_q_len.shape()[0])?;
+                let (qr, ar) = (q.rows(nd, np)?, attn.rows(nd, np)?);
+                ops::attn(
+                    s,
+                    &qr,
+                    kv,
+                    layer,
+                    &table,
+                    &b.prefill_q_start,
+                    &b.prefill_q_len,
+                    b.attn_splits,
+                    *scale,
+                    &ar,
+                )?;
+            } else if np > 0 {
+                let table = b.block_table.rows(nd, b.prefill_q_len.shape()[0])?;
+                let (qr, ar) = (q.rows(nd, np)?, attn.rows(nd, np)?);
+                ops::attn_prefill(
+                    s,
+                    &qr,
+                    kv,
+                    layer,
+                    &table,
+                    &b.prefill_q_start,
+                    &b.prefill_q_len,
+                    *scale,
+                    &ar,
+                )?;
+            }
         }
         // fused_proj_add takes the gate and o onto x; else they run as ops into out.
         let gate = a.gated.then(|| self.attn_gate_of(attn)).transpose()?;
@@ -4729,6 +4879,11 @@ impl Transformer {
             return Err(KError::InvalidArg);
         }
         // The taps' layers, dtypes and shapes are checked before the first op; row values are not.
+        // ponytail: Qwen 4 taps only its final streams, the MTP block's input; tap its layers' streams
+        // when a drafter reads them.
+        if taps.is_some_and(|t| !t.layers.is_empty()) && self.q4.is_some() {
+            return Err(KError::Unsupported);
+        }
         let taps = taps.map(|t| t.blocks(c).map(|out| (t, out))).transpose()?;
         self.check.set(b.check && self.exact_checks);
         // A capture would keep the probe's ops; second-hit admission runs it eagerly first.
@@ -4780,7 +4935,19 @@ impl Transformer {
             let n = e.table.shape()[0];
             ops::embed(s, &e.table, &e.ids, &x.rows(i64::from(e.row), n)?)?;
         }
+        if let Some(q) = &self.q4 {
+            // A pass reads the rows its host step staged: a capture leaves them to the step before
+            // each replay, and an eager pass refuses rows staged for another.
+            if q.primed.take() != Some(rows) && !s.capturing() {
+                return Err(KError::InvalidArg);
+            }
+            self.hc_widen(s, &x)?;
+        }
         for (i, l) in self.layers.iter().enumerate() {
+            if self.q4.is_some() {
+                self.hc_layer(s, i, l, b, state, kv, &io)?;
+                continue;
+            }
             self.layer(s, i, l, b, state, kv, &io)?;
             if let Some((tp, out)) = &taps {
                 for (_, o) in tp.layers.iter().zip(out).filter(|e| usize::from(*e.0) == i) {
@@ -4789,19 +4956,33 @@ impl Transformer {
             }
         }
         if let Some((tp, out)) = taps.as_ref().filter(|t| t.0.final_state) {
-            // Every row's norm, then the tapped rows: per row the same norm the logits rows get.
-            // ponytail: norms all rows to need no identity-ids buffer; gather first when a prefill
-            // profile shows this norm.
-            ops::rmsnorm(s, &x, &w(self.out_norm)?, eps, &h)?;
-            ops::embed(s, &h, &tp.rows, &out[tp.layers.len()])?;
+            match &self.q4 {
+                // Qwen 4's streams before the head mix, as its MTP block reads them.
+                Some(q) => {
+                    let xw = Tensor::new(&q.xw, 0, DType::F32, &[rows, q.hc * d])?;
+                    ops::embed(s, &xw, &tp.rows, &out[0])?;
+                }
+                // Every row's norm, then the tapped rows: per row the same norm the logits rows get.
+                // ponytail: norms all rows to need no identity-ids buffer; gather first when a
+                // prefill profile shows this norm.
+                None => {
+                    ops::rmsnorm(s, &x, &w(self.out_norm)?, eps, &h)?;
+                    ops::embed(s, &h, &tp.rows, &out[tp.layers.len()])?;
+                }
+            }
         }
 
         // Gather the logits rows (embed is a row gather), norm them, project.
         let n = b.logits_rows.shape()[0];
         let xs = Tensor::new(&sc.t, 0, DType::F32, &[n, d])?;
         let hs = h.rows(0, n)?;
-        ops::embed(s, &x, &b.logits_rows, &xs)?;
-        ops::rmsnorm(s, &xs, &w(self.out_norm)?, eps, &hs)?;
+        match &self.q4 {
+            Some(_) => self.hc_head(s, rows, &b.logits_rows, &hs)?,
+            None => {
+                ops::embed(s, &x, &b.logits_rows, &xs)?;
+                ops::rmsnorm(s, &xs, &w(self.out_norm)?, eps, &hs)?;
+            }
+        }
         // Direct tiles avoid a whole FP16 vocabulary matrix. Unmeasured shapes retain chunked mmvq.
         let output = w(self.output)?;
         if self.check.get() {
@@ -5699,6 +5880,37 @@ mod tests {
         host_embedding_is_the_device_gather(0);
     }
 
+    /// Qwen 4's n-gram table stays out of the weights buffer, and the fit plan prices it so.
+    #[test]
+    fn qwen4s_ngram_table_stays_off_the_device() {
+        let dev = Device::open(CPU).unwrap();
+        let s = Stream::new(&dev).unwrap();
+        let bytes = tiny::gguf(Arch::Qwen4, 2);
+        let path = std::env::temp_dir().join(format!("larch-table-{}.gguf", std::process::id()));
+        std::fs::write(&path, &bytes).unwrap();
+        let place = Placement::default();
+        let m = Transformer::load_chunked(
+            &path,
+            &dev,
+            &s,
+            8,
+            CHUNK,
+            place,
+            None,
+            u64::MAX,
+            false,
+            false,
+        );
+        std::fs::remove_file(&path).unwrap();
+        let (m, g) = (m.unwrap(), Gguf::parse(&bytes).unwrap());
+        let c = ModelConfig::from_gguf(&g).unwrap();
+        let table = g.tensor("per_layer_token_embd.weight").unwrap().bytes;
+        let off = Transformer::off_device_bytes(&g, &c, &dev.props().unwrap(), false);
+        let side: u64 = side_only(&g, &c).map(|t| t.bytes).sum();
+        assert_eq!(off, side + table);
+        assert_eq!(m.weights.bytes(), bytes.len() as u64 - g.data_offset - off);
+    }
+
     /// The float matrices the model reads only as f16 side copies (qwen35moe's routers, the shared
     /// experts' gates, float alpha and beta) stay out of the weights buffer, and nothing reads them
     /// there: every other weight holds its file bytes at its moved offset. qwen3moe's routers stay,
@@ -5950,7 +6162,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("larch-pool-{}.gguf", std::process::id()));
         let bytes: Vec<u8> = (0..2048u32).map(|i| (i * 31 % 251) as u8).collect();
         std::fs::write(&path, &bytes).unwrap();
-        let map = Mmap::map(&File::open(&path).unwrap()).unwrap();
+        let map = Mmap::map(&std::fs::File::open(&path).unwrap()).unwrap();
         std::fs::remove_file(&path).unwrap();
         let dev = Device::open(CPU).unwrap();
         let s = Stream::new(&dev).unwrap();
@@ -5993,7 +6205,7 @@ mod tests {
                 layers: layers.clone(),
                 slot_bytes: 72,
                 slots,
-                map: map.clone(),
+                map: Some(map.clone()),
                 src,
             };
             let mut pool = StreamPool::spawn(&s, plan, idle, false).unwrap();

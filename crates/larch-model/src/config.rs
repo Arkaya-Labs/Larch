@@ -1,7 +1,8 @@
 //! `ModelConfig` from GGUF metadata (architecture 8): Llama 3.x and Mistral (arch `llama`), Qwen 2.5
 //! (`qwen2`, qkv bias), Qwen 3 dense (`qwen3`, qk-norm), Qwen 3 MoE (`qwen3moe`, qk-norm and
 //! routed experts in every layer) and Qwen 3.5 dense and MoE (`qwen35`, `qwen35moe`: Gated DeltaNet
-//! layers between gated full-attention layers, and in the MoE a shared expert beside the routed ones).
+//! layers between gated full-attention layers, and in the MoE a shared expert beside the routed ones),
+//! and Qwen 4 (`qwen4exp`: Qwen 3.5 MoE with hyper-connections, an n-gram table and sparse attention).
 
 use larch_records::LoadError;
 
@@ -16,12 +17,18 @@ pub enum Arch {
     Qwen3Moe,
     Qwen35,
     Qwen35Moe,
+    Qwen4,
 }
 
 impl Arch {
-    /// Qwen 3.5's hybrid layers: Gated DeltaNet and gated full attention.
+    /// Qwen 3.5's hybrid layers: Gated DeltaNet and gated full attention (Qwen 4's too).
     pub fn hybrid(self) -> bool {
-        matches!(self, Arch::Qwen35 | Arch::Qwen35Moe)
+        matches!(self, Arch::Qwen35 | Arch::Qwen35Moe | Arch::Qwen4)
+    }
+
+    /// Those hybrids with routed experts: qwen35moe and Qwen 4.
+    pub fn hybrid_moe(self) -> bool {
+        matches!(self, Arch::Qwen35Moe | Arch::Qwen4)
     }
 }
 
@@ -57,7 +64,8 @@ pub struct RopeCfg {
 pub struct ModelConfig {
     pub arch: Arch,
     pub n_layers: u32,
-    /// Layers that keep attention K and V in the KV pool: all but a hybrid's recurrent ones.
+    /// Layers of the KV pool: every attention layer's K and V (all but a hybrid's recurrent layers),
+    /// then Qwen 4's sparse-attention index layers.
     pub kv_layers: u32,
     pub d_model: u32,
     pub n_heads: u32,
@@ -71,6 +79,9 @@ pub struct ModelConfig {
     pub qkv_bias: bool,
     pub qk_norm: bool,
     pub tie_embeddings: bool,
+    /// The residual's streams: Qwen 4's hyper-connections, 1 on every other arch. A drafter's
+    /// hidden state is `hc * d_model` wide.
+    pub hc: u32,
 }
 
 impl ModelConfig {
@@ -88,6 +99,7 @@ impl ModelConfig {
             "qwen3moe" => Arch::Qwen3Moe,
             "qwen35" => Arch::Qwen35,
             "qwen35moe" => Arch::Qwen35Moe,
+            "qwen4exp" => Arch::Qwen4,
             _ => return Err(LoadError::UnsupportedArch),
         };
         let bad = LoadError::BadGguf(code::KEY, 0);
@@ -141,7 +153,7 @@ impl ModelConfig {
             yarn: scaling == "yarn",
             n_ctx_orig: u("rope.scaling.original_context_length")?.unwrap_or(ctx_train),
             sections: match arch {
-                Arch::Qwen35 | Arch::Qwen35Moe => get("rope.dimension_sections")
+                Arch::Qwen35 | Arch::Qwen35Moe | Arch::Qwen4 => get("rope.dimension_sections")
                     .map(|v| sections(v).ok_or(bad))
                     .transpose()?,
                 _ => None,
@@ -158,7 +170,7 @@ impl ModelConfig {
             // qwen35moe GGUFs may leave out the dense width, which only the shared expert's falls
             // back to: the shared width stands in.
             ffn: match arch {
-                Arch::Qwen35Moe => u("feed_forward_length")?
+                Arch::Qwen35Moe | Arch::Qwen4 => u("feed_forward_length")?
                     .filter(|&v| v > 0)
                     .or(u("expert_shared_feed_forward_length")?)
                     .unwrap_or(0),
@@ -173,10 +185,18 @@ impl ModelConfig {
             qkv_bias: arch == Arch::Qwen2,
             qk_norm: matches!(
                 arch,
-                Arch::Qwen3 | Arch::Qwen3Moe | Arch::Qwen35 | Arch::Qwen35Moe
+                Arch::Qwen3 | Arch::Qwen3Moe | Arch::Qwen35 | Arch::Qwen35Moe | Arch::Qwen4
             ),
             tie_embeddings: g.tensor("output.weight").is_none(),
             rope,
+            // transformers, vLLM and SGLang refuse a count of 1: there is nothing to mix.
+            hc: match arch {
+                Arch::Qwen4 => need("hyper_connection.count")
+                    .ok()
+                    .filter(|h| (2..=64).contains(h))
+                    .ok_or(bad)?,
+                _ => 1,
+            },
         };
         let r = &cfg.rope;
         // The product bounds every width the loader and the engine derive (n_kv_heads <= n_heads).
@@ -214,13 +234,14 @@ fn sections(v: &Value) -> Option<[u32; 4]> {
 }
 
 impl MoeCfg {
-    /// The experts of a `qwen3moe` or `qwen35moe` GGUF, None for a dense arch; `BadGguf(KEY, 0)` for
-    /// a missing key, or more experts used than exist. Every layer of these is an MoE layer with top-k
-    /// renormalised (llama.cpp's build for the arch); qwen35moe adds a shared expert.
+    /// The experts of a `qwen3moe`, `qwen35moe` or `qwen4exp` GGUF, None for a dense arch; `BadGguf(KEY,
+    /// 0)` for a missing key, or more experts used than exist. Every layer of these is an MoE layer with
+    /// top-k renormalised (llama.cpp's build for the arch); qwen35moe and qwen4exp add a shared expert.
     pub fn from_gguf(g: &Gguf, arch: Arch) -> Result<Option<MoeCfg>, LoadError> {
         let name = match arch {
             Arch::Qwen3Moe => "qwen3moe",
             Arch::Qwen35Moe => "qwen35moe",
+            Arch::Qwen4 => "qwen4exp",
             _ => return Ok(None),
         };
         let bad = LoadError::BadGguf(code::KEY, 0);
