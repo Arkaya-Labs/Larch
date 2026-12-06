@@ -1604,6 +1604,17 @@ fn halve(context: u32, asked: u32, floor: u32) -> u32 {
     }
 }
 
+/// The step a context left to the load climbs in, between the half that fit and the context that
+/// did not: a 62k-token pool then holds a 61k context, where halving alone stops at 32k.
+const CONTEXT_STEP: u32 = 1024;
+
+/// The next context a load climbing from `fits` (it fit whole) toward `short` (it did not, or only
+/// at a speed cost) tries: their midpoint in [`CONTEXT_STEP`]s, None once they are a step apart.
+fn climb(fits: u32, short: u32) -> Option<u32> {
+    let mid = (fits / 2 + short / 2) / CONTEXT_STEP * CONTEXT_STEP;
+    (short.saturating_sub(fits) > CONTEXT_STEP).then(|| mid.max(fits + CONTEXT_STEP))
+}
+
 /// Whether graphs keep `GRAPH_FIT_MIN_KV` of the pool's blocks without them; [`gated_plan`] holds
 /// both every seat's graphs and their floor (one seat's) to it.
 /// `set_aside`: device bytes the load gave something beside the text model (a vision projector). They
@@ -1920,8 +1931,14 @@ impl Loaded {
         if opts.context_floor.is_some() {
             max_context = max_context.max(crate::fit::context_cap(&mc));
         }
+        let asked = opts.max_context;
         // The largest context that fit only without decode graphs, kept while smaller ones are tried.
         let mut first_fit = None;
+        // The last context that did not fit, or fit only at a speed cost, above the one tried: a
+        // context left to the load climbs back toward it from the half that fit.
+        let mut short_of: Option<u32> = None;
+        // Climbing: the largest context that fit whole so far, and its plan.
+        let mut climbed = None;
         let (dims, [ib, lb, sb], scratch, plan, graphs) = loop {
             let dims = Dims::of(&mc, rows, max_context);
             let bytes = dims.bytes(seqs_cap);
@@ -1984,28 +2001,58 @@ impl Loaded {
                 true => Some(crate::VISION_MIN_CONTEXT),
                 false => opts.context_floor,
             };
+            // A plan that fits only at a speed cost: decode graphs on and none kept whole, or the
+            // host experts' streaming pool refused.
+            let lost = |p: &FitPlan, kept: bool| {
+                (graphs_on && !(kept && p.graph_bytes > 0 && !p.graph_floor))
+                    || (stream_want > 0 && p.stream_pool_bytes == 0)
+            };
+            // Climbing toward `short_of` in CONTEXT_STEP steps: a context that fits whole is the
+            // best so far, any other is the new top; the best is taken once the two meet.
+            if let Some((best, chosen)) = climbed.take() {
+                let top = short_of.unwrap_or(max_context);
+                let (best, chosen, top) = match planned {
+                    Ok((p, kept)) if !lost(&p, kept) => {
+                        (max_context, (dims, bytes, scratch, p, kept), top)
+                    }
+                    _ => (best, chosen, max_context),
+                };
+                short_of = Some(top);
+                match climb(best, top) {
+                    Some(next) => (max_context, climbed) = (next, Some((best, chosen))),
+                    None => {
+                        max_context = best;
+                        break chosen;
+                    }
+                }
+                continue;
+            }
             match planned {
                 Err(LoadError::DoesNotFit { .. })
                     if first_fit.is_none() && floor.is_some_and(|f| max_context > f) =>
                 {
                     let floor = floor.unwrap_or(max_context);
-                    max_context = halve(max_context, opts.max_context, floor);
+                    short_of = Some(max_context);
+                    max_context = halve(max_context, asked, floor);
                 }
-                Ok((p, kept))
-                    if trade_context(
-                        (graphs_on && !(kept && p.graph_bytes > 0 && !p.graph_floor))
-                            || (stream_want > 0 && p.stream_pool_bytes == 0),
-                        raised,
-                        max_context,
-                        opts.max_context,
-                    ) =>
-                {
+                Ok((p, kept)) if trade_context(lost(&p, kept), raised, max_context, asked) => {
+                    short_of = Some(max_context);
                     first_fit.get_or_insert((max_context, (dims, bytes, scratch, p, kept)));
-                    max_context = halve(max_context, opts.max_context, crate::VISION_MIN_CONTEXT);
+                    max_context = halve(max_context, asked, crate::VISION_MIN_CONTEXT);
                 }
                 // A floor is not the graphs a smaller context may still get whole.
                 Ok((p, kept)) if !graphs_on || (kept && p.graph_bytes > 0 && !p.graph_floor) => {
-                    break (dims, bytes, scratch, p, kept);
+                    // A context left to the load and halved past what it holds climbs back up.
+                    let next = short_of
+                        .filter(|_| opts.context_floor.is_some() && !lost(&p, kept))
+                        .and_then(|top| climb(max_context, top));
+                    match next {
+                        Some(next) => {
+                            climbed = Some((max_context, (dims, bytes, scratch, p, kept)));
+                            max_context = next;
+                        }
+                        None => break (dims, bytes, scratch, p, kept),
+                    }
                 }
                 // No smaller context got the graphs: the largest that fit, as before.
                 planned => match first_fit.take() {
@@ -3894,6 +3941,15 @@ impl Engine {
             };
             let documents = change.documents;
             let same_model = change.model.is_none();
+            // The context clients were told (`/v1/models`, `larch launch`), which a seat or drafter
+            // switch's reload of a context left to the load should not take from them.
+            let told = (same_model
+                && change.max_context.is_none()
+                && change.kv_pool_fraction.is_none()
+                && !documents
+                && opts.context_floor.is_some()
+                && self.loaded.is_some())
+            .then(|| self.window());
             if let Some(path) = change.model {
                 opts = opts.onto(path);
             }
@@ -4077,6 +4133,18 @@ impl Engine {
                 self.cfg.values[knob_id::MAX_BATCH_SEQS as usize] = f64::from(seats);
             }
             self.loaded = Some(loaded);
+            // The load takes the largest context its plan holds, so the same memory gives the same
+            // context; a plan with more seats or the drafter may hold less.
+            // ponytail: told, not prevented. Revisit if the 5070 Ti's seat switch shrinks it: plan
+            // the first load's context for the many-seats plan too.
+            if let Some(was) = told
+                && self.window() < was
+            {
+                eprintln!(
+                    "larch: the reload's plan holds a {}-token context, under the {was} clients were told; their longer prompts are refused as too long",
+                    self.window()
+                );
+            }
             self.doc_terms = None;
             self.carry_in(key, carried)
                 .map_err(|e| LoadError::Backend(e.code()))?;
@@ -8502,8 +8570,9 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// A context with a floor (`larch serve`'s own default) halves at load to what fits, reading the
-    /// weights once; the same context without one, as a caller chose it, is refused.
+    /// A context with a floor (`larch serve`'s own default) halves at load to what fits, then climbs
+    /// back in 1,024-token steps toward the one that did not, reading the weights once; the same
+    /// context without one, as a caller chose it, is refused.
     #[test]
     fn a_context_with_a_floor_halves_and_a_chosen_one_does_not() {
         let start = |floor: Option<u32>| {
@@ -8529,10 +8598,14 @@ mod tests {
         };
         let (engine, loads) = start(Some(4096));
         let engine = engine.expect("a smaller context fits");
-        let ctx = engine.deployment().ctx_max;
+        let (ctx, blocks) = (
+            engine.deployment().ctx_max,
+            engine.deployment().kv_pool_blocks,
+        );
+        let pool = blocks * crate::sched::BLOCK_TOKENS as u32;
         assert!(
-            (4096..131_072).contains(&ctx) && ctx.is_power_of_two(),
-            "{ctx}"
+            (4096..131_072).contains(&ctx) && ctx % 1024 == 0 && ctx <= pool,
+            "{ctx} of {pool}"
         );
         assert_eq!(*loads.lock().unwrap(), 1, "the weights were read once");
         engine.shutdown();
@@ -8544,7 +8617,9 @@ mod tests {
     }
 
     /// A context left to the load grows past the one asked to what the memory holds, up to the
-    /// model's own (the CPU device's 2 GiB budget holds 64k of 16 KiB a token); a chosen one stays.
+    /// model's own: the CPU device's 2 GiB budget holds 89,040 tokens of 16 KiB beside the scratch,
+    /// so 131,072 does not fit, 65,536 does, and the load climbs from there to 88,064, the largest
+    /// 1,024-token step whose plan fits. A chosen context stays.
     #[test]
     fn a_context_left_to_the_load_grows_to_what_fits() {
         let start = |floor: Option<u32>| {
@@ -8563,12 +8638,30 @@ mod tests {
             let mut opts = EngineOptions::new(PathBuf::from("fake"), CPU);
             opts.context_floor = floor;
             let engine = start_with(opts, load).expect("loads");
-            let ctx = engine.deployment().ctx_max;
+            let d = engine.deployment();
             engine.shutdown();
-            ctx
+            (
+                d.ctx_max,
+                d.kv_pool_blocks * crate::sched::BLOCK_TOKENS as u32,
+            )
         };
-        assert_eq!(start(Some(4096)), 65_536);
-        assert_eq!(start(None), 8192, "a chosen context is the one loaded");
+        let (grown, pool) = start(Some(4096));
+        assert_eq!(grown, 88_064);
+        assert!(grown <= pool && pool < grown + 1024, "{grown} of {pool}");
+        assert_eq!(start(None).0, 8192, "a chosen context is the one loaded");
+    }
+
+    /// Climbing from a context that fit toward one that did not halves the gap in 1,024-token
+    /// steps and stops a step under the one that did not.
+    #[test]
+    fn a_context_climbs_in_steps_to_what_fits() {
+        use crate::engine::climb;
+        assert_eq!(climb(65_536, 131_072), Some(98_304));
+        assert_eq!(climb(32_768, 65_536), Some(49_152));
+        assert_eq!(climb(60_416, 62_464), Some(61_440));
+        assert_eq!(climb(61_440, 62_464), None, "a step apart");
+        assert_eq!(climb(61_440, 62_000), None, "under a step apart");
+        assert_eq!(climb(8_192, 9_300), Some(9_216));
     }
 
     /// A raised context (a projector's, or one left to the load) is halved rather than kept at a
