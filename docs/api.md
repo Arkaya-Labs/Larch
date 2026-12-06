@@ -21,8 +21,10 @@ it, and otherwise the largest context, in 1,024-token steps, that fits without s
 Agent clients such as Claude Code send 10,000 to 20,000 tokens of system prompt and tools before the
 conversation starts, so it keeps at least 32,768 where it can: a mixture-of-experts model short of
 memory moves expert layers to host memory for that much, which can slow decoding on a small GPU, and
-a model that still does not fit halves down to 8,192. The ready line prints the context it got.
-`--set max_context=8192` keeps the old plan.
+a model that still does not fit halves down to 8,192. On NVIDIA and AMD cards it grows to 32,768 at
+most for now, since their decode attention is not yet tuned for wider windows; `--set max_context=N`
+still goes past it. The ready line prints the context it got. `--set max_context=8192` keeps the old
+plan.
 
 ## Endpoints
 

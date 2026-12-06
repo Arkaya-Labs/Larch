@@ -1207,10 +1207,16 @@ fn a_chat_that_gives_way_goes_on_from_its_copied_kv() {
             ignore_eos: true,
             ..Request::new((0..4).map(|i| 3 + (i * 7 + c * 11) % 200).collect(), 56)
         };
-        let handles: Vec<_> = (0..2)
-            .map(|c| e.submit(ask(c, 10 + u64::from(c))).unwrap())
-            .collect();
+        // One group, so both start in the same step: submitted one by one, the tiny model's first
+        // answer can end before the second arrives, and nothing gives way.
+        let group = (0..2).map(|c| ask(c, 10 + u64::from(c))).collect();
+        let handles = e.submit_group(group).unwrap();
         let together: Vec<_> = handles.into_iter().map(|h| ids(&run(h).0)).collect();
+        let alone: Vec<_> = (0..2)
+            .map(|c| ids(&run(e.submit(ask(c, 0)).unwrap()).0))
+            .collect();
+        // Read after the runs alone: the engine writes a span after its request hears of the end,
+        // and the chat that gave way ends last.
         let recs = records(&e);
         let preempted: u16 = (recs.iter())
             .filter_map(|r| match r {
@@ -1224,9 +1230,6 @@ fn a_chat_that_gives_way_goes_on_from_its_copied_kv() {
                 _ => None,
             })
             .max();
-        let alone: Vec<_> = (0..2)
-            .map(|c| ids(&run(e.submit(ask(c, 0)).unwrap()).0))
-            .collect();
         assert_eq!(together, alone, "{arch:?}");
         assert!(preempted > 0, "{arch:?}: nothing gave way");
         assert_eq!(recomputed, Some(0), "{arch:?}: computed again");

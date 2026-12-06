@@ -240,8 +240,19 @@ fn agent_command(agent: &str, base: &str, name: &str, context: u32, key: Option<
             if context > 0 {
                 cmd.env("CLAUDE_CODE_MAX_CONTEXT_TOKENS", context.to_string());
                 // The user's own cap wins.
-                if env::var_os(CLAUDE_OUTPUT).is_none() {
-                    cmd.env(CLAUDE_OUTPUT, claude_output_cap(context).to_string());
+                let cap = match env::var(CLAUDE_OUTPUT).map(|v| v.parse()) {
+                    Ok(Ok(cap)) => cap,
+                    Ok(_) => 32_000,
+                    Err(_) => {
+                        cmd.env(CLAUDE_OUTPUT, claude_output_cap(context).to_string());
+                        claude_output_cap(context)
+                    }
+                };
+                let at = claude_compacts_at(context, cap);
+                if at < CLAUDE_PROMPT {
+                    eprintln!(
+                        "larch: Claude Code compacts at {at} tokens of this {context}-token context, under the up to {CLAUDE_PROMPT} its own prompt and tools take, so it may compact every turn; a larger context (a smaller model, or more free memory) avoids that"
+                    );
                 }
             }
         }
@@ -300,13 +311,25 @@ fn agent_command(agent: &str, base: &str, name: &str, context: u32, key: Option<
 /// Claude Code's cap on one answer (code.claude.com/docs/en/env-vars).
 const CLAUDE_OUTPUT: &str = "CLAUDE_CODE_MAX_OUTPUT_TOKENS";
 
-/// Claude Code's answer cap for a `context`-token window. It compacts at the window less
-/// min(cap, 20,000) less 13,000, and its cap for a model it does not know is 32,000, so a window
-/// under 80,000 compacts before its conversation has room. A quarter of the window gives the rest
-/// back, as OpenCode's `output` does, and 8,192 still leaves a reasoning turn its room.
+/// Claude Code's answer cap for a `context`-token window. It compacts at
+/// [`claude_compacts_at`], and its cap for a model it does not know is 32,000, so a window under
+/// 80,000 compacts before its conversation has room. A quarter of the window gives the rest back,
+/// as OpenCode's `output` does, and 8,192 still leaves a reasoning turn its room.
 fn claude_output_cap(context: u32) -> u32 {
     (context / 4).clamp(8_192, 32_000)
 }
+
+/// The tokens at which Claude Code compacts a `context`-token window with answer cap `cap`: the
+/// window less min(cap, 20,000) less 13,000. Read from Claude Code 2.1.337's own code on 6 Dec
+/// 2026 (its auto-compact threshold); its docs do not give the formula.
+fn claude_compacts_at(context: u32, cap: u32) -> u32 {
+    context
+        .saturating_sub(cap.min(20_000))
+        .saturating_sub(13_000)
+}
+
+/// The most tokens Claude Code's system prompt and tools take before a conversation starts.
+const CLAUDE_PROMPT: u32 = 20_000;
 
 /// How to install `agent`, from its own install instructions.
 fn install_hint(agent: &str) -> &'static str {
@@ -354,6 +377,15 @@ mod tests {
         // 61,440 on the 24 GB M5: it compacts at 33,080 tokens, not 28,440; past 128k, its own.
         assert_eq!(claude_output_cap(61_440), 15_360);
         assert_eq!(claude_output_cap(1_048_576), 32_000);
+        // 32,768 (a 16 GB card's serve window) compacts under Claude Code's own prompt: warned.
+        assert_eq!(
+            claude_compacts_at(32_768, claude_output_cap(32_768)),
+            11_576
+        );
+        assert_eq!(
+            claude_compacts_at(61_440, claude_output_cap(61_440)),
+            33_080
+        );
     }
 
     #[test]

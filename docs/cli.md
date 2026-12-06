@@ -112,7 +112,9 @@ agents without `-m`.
 Each agent is told the server's context so that it compacts its conversation before the server
 refuses it; on its own, Claude Code assumes 1M tokens for a model name it does not know and
 OpenCode 200,000. Claude Code compacts at its window less its answer cap (at most 20,000) less
-13,000, so the smaller cap leaves the conversation more of a small window. A prompt past the
+13,000 (read from Claude Code 2.1.337's own code), so the smaller cap leaves the conversation more
+of a small window. Below about 44,000 tokens of context it still compacts before its own prompt and
+tools fit, and `larch launch claude` says so. A prompt past the
 context gets Anthropic's `prompt is too long` message on every API, and the code
 `context_length_exceeded` on the OpenAI APIs, which Codex compacts on.
 

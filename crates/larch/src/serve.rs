@@ -72,11 +72,12 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 const PING: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 /// The context `larch serve` places the weights for when `--set max_context` does not choose one:
 /// room for an agent client's system prompt, tools and a working conversation. It is not a cap:
-/// the load grows the context to the model's own where the memory left holds more
-/// ([`larch_engine::EngineOptions::context_floor`]). A MoE model short of memory moves expert
-/// layers to host memory for this much, so on a smaller GPU it can cost decode speed (the 35B MoE
-/// on a 24 GB Mac fits it with every expert layer on the GPU; 64k would move seven, 27 Nov 2026);
-/// past it the context only takes memory no layer needs. `--set max_context=8192` keeps the old plan.
+/// the load grows the context to the model's own where the memory left holds more, 32,768 at most
+/// on CUDA and HIP ([`larch_engine::EngineOptions::context_floor`]). A MoE model short of memory
+/// moves expert layers to host memory for this much, so on a smaller GPU it can cost decode speed
+/// (the 35B MoE on a 24 GB Mac fits it with every expert layer on the GPU; 64k would move seven,
+/// 27 Nov 2026); past it the context only takes memory no layer needs. `--set max_context=8192`
+/// keeps the old plan.
 const SERVE_CONTEXT: u32 = 32_768;
 /// `/v1/completions`' `max_tokens` when unset, as OpenAI and vLLM have it.
 const COMPLETION_TOKENS: u32 = 16;
@@ -205,7 +206,7 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
     // to disk instead of going, and comes back for their next turn. A running one that has to give
     // way moves there too, and goes on where it stopped. On a 24 GB Mac four agents' KV past the
     // pool is about 1 GB; one 1M-token chat on the 35B is about 20 GB.
-    load.kv_spill_bytes = crate::kv_spill_budget();
+    crate::set_kv_spill(&mut load, larch_fetch::data_dir().ok().as_deref());
     // An agent waits on its whole next turn, so a new prompt runs at once beside the others'
     // replies rather than in paced pieces: on a 24 GB Mac four agents' first-token p50 fell from
     // 9.3 s to 3.5 s and the replay's wall time by 11 % (29 Nov 2026). LARCH_DECODE_SHARE still
@@ -501,12 +502,16 @@ impl Server {
 /// used. Each keeps its host-side history; its KV and a hybrid model's state stay in the engine's pool and
 /// state slots (a state whose slot another needs moves to host memory), which the engine reclaims
 /// least recently parked first, a conversation awaiting its tool results last, when it needs the
-/// room.
+/// room. States moved to host memory stay within the engine's `SPILL_BYTES` (2 GiB) whatever the
+/// count: about 32 of m13's (roughly 64 MB each, an estimate from its shapes), so 32 conversations
+/// may fill it where 16 held half; past it a state goes to the disk budget, or goes.
 const CONVERSATIONS: usize = 32;
-/// A conversation this short costs about two seconds of prefill to read again on a 35B MoE, so it
-/// goes before a longer one, which is a main agent or a sub-agent under way: in a replay of two
-/// main agents with three sub-agents each, dropping by turn count instead dropped the second
-/// wave's sub-agents after their first answer, and they read 54,906 tokens again (6 Dec 2026).
+/// A conversation this short costs about two seconds of prefill to read again on a 35B MoE on the
+/// 24 GB M5 (less on a faster GPU), so it goes before a longer one, which is a main agent or a
+/// sub-agent under way: in a replay of two main agents with three sub-agents each, dropping by turn
+/// count instead dropped the second wave's sub-agents after their first answer, and they read
+/// 54,906 tokens again (6 Dec 2026). This favors agents: a person's short chat through an OpenAI
+/// client goes before a stale long agent conversation, however recent the chat.
 const SHORT_CONVERSATION: usize = 2_048;
 
 /// A conversation's engine session and the prompt history its kept KV holds.

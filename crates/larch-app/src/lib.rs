@@ -1131,7 +1131,7 @@ impl App {
         let prefix_cache = opts.prefix_cache_blocks > 0;
         // A chat the pool is short of (an idle one, or a helper that gives way) moves its KV to
         // disk instead of losing it, and its next turn goes on from there.
-        opts.kv_spill_bytes = larch::kv_spill_budget();
+        larch::set_kv_spill(&mut opts, Some(self.inner.data.as_path()));
         // The window is the largest the memory holds, up to the model's own (as `larch serve`'s):
         // the weights are placed for the default context, and the load grows it with what is
         // left. Helpers still run several at once, seated by their own size
