@@ -1271,9 +1271,9 @@ pub(crate) fn host_bytes(n: usize) -> Option<Vec<u8>> {
 }
 
 /// Copies `blocks` of every one of the pool's `layers` (`block` bytes a layer's K or V block) into
-/// an unnamed file, layer by layer as [`layer_download`] lays them out; None where the host or the
-/// disk cannot take them. Only a device error fails. `took` adds the time spent copying off the
-/// device and writing.
+/// an unnamed file, layer by layer as [`layer_download`] lays them out; the error where the host or
+/// the disk cannot take them. Only a device error fails. `took` adds the time spent copying off
+/// the device and writing.
 fn kv_to_file(
     s: &larch_kernels::Stream,
     pools: (&Buffer, &Buffer),
@@ -1281,12 +1281,13 @@ fn kv_to_file(
     blocks: &[u32],
     dir: Option<&std::path::Path>,
     took: &mut [Duration; 2],
-) -> Result<Option<std::fs::File>, KError> {
+) -> Result<std::io::Result<std::fs::File>, KError> {
     let Some(mut buf) = host_bytes(2 * blocks.len() * block) else {
-        return Ok(None);
+        return Ok(Err(std::io::ErrorKind::OutOfMemory.into()));
     };
-    let Ok(file) = unnamed_file(dir) else {
-        return Ok(None);
+    let file = match unnamed_file(dir) {
+        Ok(file) => file,
+        Err(e) => return Ok(Err(e)),
     };
     let mut w = std::io::BufWriter::new(file);
     for layer in 0..layers {
@@ -1296,22 +1297,26 @@ fn kv_to_file(
         let t = Instant::now();
         let wrote = w.write_all(&buf);
         took[1] += t.elapsed();
-        if wrote.is_err() {
-            return Ok(None);
+        if let Err(e) = wrote {
+            return Ok(Err(e));
         }
     }
     let t = Instant::now();
-    let file = w.into_inner().ok();
+    let file = w.into_inner().map_err(|e| e.into_error());
     took[1] += t.elapsed();
     Ok(file)
 }
 
 /// [`kv_to_file`]'s inverse for `load`: its file's blocks from `skip` on, as many as its blocks
 /// (fewer than the file's where the sequence resumes at a cut), every layer, into those blocks.
-/// `Ok(false)` where the file cannot be read back (an I/O error, or short even after the
-/// scheduler checked its length), with any layers before it already in the blocks: the caller
-/// sends that sequence back to read its history again ([`crate::sched::Scheduler::kv_load_failed`]).
-/// Only a device error fails. `took` adds the time spent reading and copying onto the device.
+/// `Ok(false)` where the file cannot be read back (no host memory to stage a layer, an I/O error,
+/// or short even after the scheduler checked its length), with any layers before it already in
+/// the blocks: the caller sends that sequence back to read its history again
+/// ([`crate::sched::Scheduler::kv_load_failed`]). Only a device error fails. `took` adds the time
+/// spent reading and copying onto the device.
+// ponytail: stages a whole layer of the sequence's blocks (2 x blocks x block bytes, about 120 MB
+// for m13 at 61,440 tokens), as kv_to_file does; stage per SPAN_BYTES on both sides if a host
+// allocation failure shows up, timing the Mac's spill out and in against this first.
 fn kv_from_file(
     s: &larch_kernels::Stream,
     pools: (&Buffer, &Buffer),
@@ -1320,7 +1325,10 @@ fn kv_from_file(
     took: &mut [Duration; 2],
 ) -> Result<bool, KError> {
     let (per, from) = (2 * load.total * block, 2 * load.skip * block);
-    let mut buf = host_bytes(2 * load.blocks.len() * block).ok_or(KError::Oom)?;
+    let Some(mut buf) = host_bytes(2 * load.blocks.len() * block) else {
+        eprintln!("larch: no host memory to read parked KV back; its history is read again");
+        return Ok(false);
+    };
     for layer in 0..layers {
         let at = (layer * per + from) as u64;
         let t = Instant::now();
@@ -3686,7 +3694,7 @@ impl Engine {
     /// Copies the parked KV the scheduler moved out of the pool ([`Scheduler::kv_out`]) to its
     /// files, then loads back the KV of sequences starting again ([`Scheduler::kv_in`]), into
     /// blocks that may be ones just freed; before anything else writes a block. Only a device error
-    /// (or a file that cannot be read back) fails.
+    /// fails: a file that cannot be read back sends its sequence to read its history again.
     fn move_kv(&mut self, mut plan: Option<&mut crate::sched::StepPlan>) -> Result<(), KError> {
         if self.sched.kv_out.is_empty() && self.sched.kv_in.is_empty() {
             return Ok(());
@@ -3713,15 +3721,15 @@ impl Engine {
                 let n = blocks.len();
                 eprintln!("larch_kv_spill,out,{session},{n},{all:.1},{down:.1},{write:.1}");
             }
-            if file.is_none() {
+            let file = file.inspect_err(|e| {
                 static SAID: AtomicBool = AtomicBool::new(false);
                 if !SAID.swap(true, Ordering::Relaxed) {
                     eprintln!(
-                        "larch: a parked conversation's KV could not move to disk; it goes whole"
+                        "larch: a parked conversation's KV could not move to disk ({e}); it goes whole"
                     );
                 }
-            }
-            self.sched.kv_spilled(session, file);
+            });
+            self.sched.kv_spilled(session, file.ok());
         }
         for mut load in std::mem::take(&mut self.sched.kv_in) {
             let (t0, mut took) = (Instant::now(), [Duration::ZERO; 2]);

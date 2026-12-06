@@ -838,12 +838,24 @@ pub(crate) fn grown_context(c: &ModelConfig, backend: Backend) -> u32 {
 // wider window shows no decode loss against this one.
 pub(crate) const DISCRETE_GROWN_CONTEXT: u32 = 32_768;
 
+/// The most context the documents plan takes: [`context_cap`], at most [`DOC_CONTEXT_MAX`].
+fn document_cap(c: &ModelConfig) -> u32 {
+    context_cap(c).min(DOC_CONTEXT_MAX)
+}
+
+/// The most context the documents plan takes on any model: the knob's maximum before it rose to
+/// 1,048,576, and the longest document run checked (Folio at 128k).
+// ponytail: lift once a documents run past 131,072 passes on a large-memory device.
+const DOC_CONTEXT_MAX: u32 = 131_072;
+
 /// The documents plan's `max_context` for a document of `tokens`: with a turn's room rounded up
-/// to a context step, at most [`context_cap`].
+/// to a context step, at most [`document_cap`].
 pub(crate) fn document_context(tokens: u32, c: &ModelConfig) -> u32 {
     let wanted = u64::from(tokens) + u64::from(crate::TURN_ROOM);
     let step = u64::from(crate::DOC_CONTEXT_STEP);
-    wanted.next_multiple_of(step).min(u64::from(context_cap(c))) as u32
+    wanted
+        .next_multiple_of(step)
+        .min(u64::from(document_cap(c))) as u32
 }
 
 /// What the documents plan holds on `before`: the same host-expert plan a load makes
@@ -873,8 +885,8 @@ pub(crate) fn document_fit(
         host_expert_layers_that_fit(before, weights, experts, c, ctx, f, reserve(ctx, s), s, kv)
             .is_some_and(|n| most_host_layers.is_none_or(|most| n <= most))
     };
-    // The steps up to the largest context a load could take, which the last of them is.
-    let top = context_cap(c);
+    // The steps up to the largest context the plan takes, which the last of them is.
+    let top = document_cap(c);
     let steps =
         (1..=top.div_ceil(crate::DOC_CONTEXT_STEP)).map(|k| (k * crate::DOC_CONTEXT_STEP).min(top));
     let max_tokens = (steps.rev().find(|&ctx| fits(ctx, DOC_SLOTS)))
@@ -1900,6 +1912,9 @@ mod tests {
         assert_eq!(document_context(u32::MAX - 16_384, &c), 131_072);
         c.ctx_train = 40_960;
         assert_eq!(document_context(126_976, &c), 40_960);
+        // A model trained past 131,072 still stops there: no documents run has gone further.
+        c.ctx_train = 262_144;
+        assert_eq!(document_context(u32::MAX - 16_384, &c), 131_072);
     }
 
     /// A context left to the load grows to the model's own, but on CUDA and HIP to 32,768 at most.

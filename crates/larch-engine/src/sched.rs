@@ -2442,10 +2442,12 @@ impl Scheduler {
     /// and moves the KV out of the pool ([`Self::spill_kv`]), so the blocks go free now and its
     /// restart loads them back ([`Self::unspill_kv`]) and goes on from where it stopped, where a
     /// preemption would compute every token again. The copy goes after every other parked one, as
-    /// a conversation awaiting its tools does: its request is queued. Only where its session keeps
-    /// KV and parks nothing else, it holds no history-end snapshot (a hybrid's state for its next
-    /// turn, which parking would lose), a reload could carry it, and the disk budget holds it;
-    /// false, changing nothing, otherwise.
+    /// a conversation awaiting its tools does: its request is queued. A hybrid holding its
+    /// history-end snapshot (its state for the next turn, which its state now cannot give) parks
+    /// the snapshot instead, its KV cut back to the history end as its turn's end would, and its
+    /// restart computes the tokens past it again and takes the snapshot anew. Only where its
+    /// session keeps KV and parks nothing else, a reload could carry it, and the disk budget holds
+    /// it; false, changing nothing, otherwise.
     fn copy_out(&mut self, id: u64) -> bool {
         let r = &self.reqs[&id];
         let session = r.session;
@@ -2453,7 +2455,8 @@ impl Scheduler {
         if session == 0
             || !r.keep_kv
             || r.seq.n_kv == 0
-            || r.snap.is_some()
+            || (r.snap.is_some()
+                && private_reuse(&self.blocks, &r.seq, r.history_end) != r.history_end)
             || !r.suspendable()
             || r.seq.generation != self.generation
             || self.parked.contains_key(&session)
@@ -2467,11 +2470,17 @@ impl Scheduler {
         let mut seq = std::mem::take(&mut r.seq);
         r.seq.tokens = seq.tokens.clone();
         // Blocks grown for a step it will not run hold nothing: they go free, not to disk.
-        let n_kv = seq.n_kv;
-        truncate(&mut self.blocks, &mut seq, n_kv);
+        let (keep, state) = match r.snap.take() {
+            Some(snap) => {
+                self.free_slots.extend(r.state_slot.take());
+                (r.history_end, Some(snap))
+            }
+            None => (seq.n_kv, r.state_slot.take()),
+        };
+        truncate(&mut self.blocks, &mut seq, keep);
         // The last sampled token was never fed: its restart computes it.
         seq.tokens.truncate(seq.n_kv);
-        seq.state = r.state_slot.take();
+        seq.state = state;
         seq.awaits_tools = true;
         let n_kv = seq.n_kv;
         self.parked.insert(session, seq);
@@ -7691,6 +7700,57 @@ mod tests {
                 "{hybrid}: {copied:?}"
             );
         }
+    }
+
+    /// A hybrid chat holding its history-end snapshot when it gives way parks the snapshot, its
+    /// KV cut back to the history end: its restart computes only the tokens past it again, and
+    /// its turn's end parks the history for the next turn as it does without giving way.
+    #[test]
+    fn a_hybrid_chat_that_gives_way_keeps_its_history_end_snapshot() {
+        let limits = lim(Policy::DecodeFirst, 2, 2048, 1.0);
+        let run = |spill: bool| {
+            let mut s = Scheduler::new(12);
+            if spill {
+                (s.kv_block_bytes, s.kv_spill_bytes) = (1, usize::MAX);
+            }
+            // Spare slots: neither turn starts short of one for its snapshot.
+            s.set_state_slots(6);
+            (s.state_size, s.spill_bytes) = (1, usize::MAX);
+            let mut t = 0;
+            let rx: Vec<_> = (1..=2u32)
+                .map(|c| {
+                    let (mut r, rx, _) = req(u64::from(c), conversation(c, 40), 100, u64::from(c));
+                    r.history_end = 32;
+                    s.admit(r);
+                    rx
+                })
+                .collect();
+            run_all(&mut s, &limits, &[90], &mut t);
+            s.check();
+            let answers: Vec<Vec<u32>> = (rx.iter())
+                .map(|rx| {
+                    (rx.try_iter())
+                        .filter_map(|e| match e {
+                            EngineEvent::Token { id, .. } => Some(id),
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .collect();
+            let parked: Vec<usize> = (1..=2).map(|c| s.parked[&c].n_kv).collect();
+            (s.tot.preemptions, s.tot.recomputed_tokens, answers, parked)
+        };
+        let (preempted, copied, answers, parked) = run(true);
+        let (_, recomputed, again, parked_again) = run(false);
+        assert!(preempted > 0, "nothing gave way");
+        // Only the tokens past the history end, where a recompute takes them all.
+        assert!(
+            copied > 0 && copied < recomputed,
+            "{copied} of {recomputed}"
+        );
+        assert_eq!(answers, again);
+        assert!(answers.iter().all(|a| a.len() == 100), "{answers:?}");
+        assert_eq!((parked, parked_again), (vec![32, 32], vec![32, 32]));
     }
 
     /// A chat cancelled while its KV is out of the pool, after it gave way, ends as any cancel
