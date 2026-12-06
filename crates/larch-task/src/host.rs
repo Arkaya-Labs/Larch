@@ -879,7 +879,15 @@ pub fn runtime_dir(data_dir: &std::path::Path) -> Result<std::path::PathBuf, Str
 /// Advisory ownership of one data folder by the one model-hosting service: a lock file per
 /// folder, not per device. Every engine-starting entrypoint must take it on the same folder.
 pub struct DeviceLease {
-    _file: std::fs::File,
+    file: std::fs::File,
+}
+impl Drop for DeviceLease {
+    fn drop(&mut self) {
+        // Close alone leaves the lock on a description a concurrent fork/exec briefly inherited
+        // (as `larch::chat::Transcript` notes), so a new lease right after a drop could fail: 6 of
+        // 20 runs of runtime_service_host on an M5, whose other tests start child processes.
+        let _ = self.file.unlock();
+    }
 }
 impl DeviceLease {
     /// Take the folder's lease; fails while another process holds it.
@@ -894,6 +902,6 @@ impl DeviceLease {
             .map_err(|e| e.to_string())?;
         file.try_lock()
             .map_err(|e| format!("device is already owned by another process: {e}"))?;
-        Ok(Self { _file: file })
+        Ok(Self { file })
     }
 }
