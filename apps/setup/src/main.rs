@@ -12,6 +12,10 @@ mod kit;
 #[allow(dead_code)]
 #[path = "../../desktop/src/theme.rs"]
 mod theme;
+// The app's sidebar logo, so the installer shows the same tree.
+#[allow(dead_code)]
+#[path = "../../desktop/src/tree.rs"]
+mod tree;
 
 use std::borrow::Cow;
 
