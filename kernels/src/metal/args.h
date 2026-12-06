@@ -283,20 +283,25 @@ struct qsa_kv_args {
   float eps;
 };
 
-/// qsa_attn: q and out [rows, heads, hd]; the pool's k and v layers [slots, kv_heads hd]; the index query
-/// [rows, ih, ihd] and pooled keys (pooled_rs apart); the block table and either spans (has_start) or decode lengths.
-/// Rows [row0, row0 + the grid's) of a pass; scores max_nb a row and top picked blocks a row in scratch; splits
-/// partials of hd + 2 floats per (row, head).
+/// qsa_attn's block picks (vv_qsa_score, vv_qsa_select): the index query [rows, ih, ihd] and pooled keys (pooled_rs
+/// apart); the block table and either spans (has_start) or decode lengths. Rows [row0, row0 + the grid's) of a pass;
+/// scores max_nb a row and top picked blocks a row in scratch.
 #define QSA_THREADS 256
 #define QSA_MAX_IQ 2048  // index heads x index head_dim
-#define QSA_SPLIT 128    // positions a split of one row attends to, at most
-#define QSA_MAX_SPLITS 16
 struct qsa_args {
-  u64 q_rs, iq_rs, k_rs, v_rs, pooled_rs, out_rs, table_rs, start_rs, lens_rs;
-  u32 seqs, heads, kv_heads, hd, ih, ihd, block, top, block_tokens, splits, max_nb, row0, has_start;
+  u64 iq_rs, pooled_rs, table_rs, start_rs, lens_rs;
+  u32 seqs, ih, ihd, block, top, block_tokens, max_nb, row0, has_start;
   u32 sel_words;  // with has_sel, vv_qsa_select also sets a sparse row's picked blocks as bits, sel_words words a row
   u32 has_sel;
-  float scale;
+};
+/// vv_qsa_split (ops.metal): attention's split-K args (prefill: spans), then the picks: positions a block, top picked
+/// blocks a row from row row0 of the pass. A row of n positions takes min(a.splits, max(16, n / QSA_SPLIT_POS))
+/// shares; a.splits is QSA_SPLITS for a check's rows and decode's at any row count, so they sum alike, 1 past 64 rows.
+#define QSA_SPLITS 32
+#define QSA_SPLIT_POS 64
+struct qsa_split_args {
+  attn_args a;
+  u32 block, top, row0;
 };
 /// vv_qsa_paged_nax256 (attn_full_nax.metal): attn_paged_nax's args, then its mask's: each q row's picked blocks in
 /// sel_rs bytes of bits (vv_qsa_select's), the pooled block and the top blocks a sparse row keeps.

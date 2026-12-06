@@ -61,8 +61,8 @@ struct kernels {
       attn_split_reduce, sp_copy, sp_penalty, sp_part, sp_merge, moe_route, moe_group, moe_gather, moe_reduce,
       sigmoid_mul, gdn_conv, gdn, gdn1, layernorm, gelu, rope_multi, draft_conv, attn_in, moe_down_tail;
   // Qwen 4 (qwen4.metal)
-  id<MTLComputePipelineState> hc_norm, silu, hc_mix, hc_post, ple_gate, qsa_write, qsa_pool, qsa_select, qsa_attend,
-      qsa_combine;
+  id<MTLComputePipelineState> hc_norm, silu, hc_mix, hc_post, ple_gate, qsa_write, qsa_pool, qsa_score, qsa_select,
+      qsa_split;
   id<MTLComputePipelineState> attn_full_sg[2], attn_full_nax;  // head_dim 64 and 72; NAX 64, nil without the tensor API
   // Paged prefill attention on NAX fragments, head_dim exactly 64, 128 and 256 (attn_full_nax.metal); nil without
   // macOS 26.2 and the tensor API, or with LARCH_METAL_ATTN_NAX=0
@@ -516,9 +516,9 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
     k.ple_gate = pipe("vv_ple_gate", 256);
     k.qsa_write = pipe("vv_qsa_write", 256);
     k.qsa_pool = pipe("vv_qsa_pool", 256);
+    k.qsa_score = pipe("vv_qsa_score", QSA_THREADS);
     k.qsa_select = pipe("vv_qsa_select", QSA_THREADS);
-    k.qsa_attend = pipe("vv_qsa_attend", 1024);  // 32 lanes a q head of a kv head's group
-    k.qsa_combine = pipe("vv_qsa_combine", 128);
+    k.qsa_split = pipe("vv_qsa_split", 32);  // attention's walk, as vv_attn_split
     // MLX attention's constants: no mask, causal, sinks, window or lse; unaligned, so the last query and key
     // blocks always take the bounds-checked loads (a uniform branch per block, nothing on whole blocks).
     MTLFunctionConstantValues* dense = [MTLFunctionConstantValues new];
@@ -554,7 +554,7 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
       k.attn_flash_sg[wide] = opt("vv_attn_flash_sg" + std::to_string(64 << wide), ATTN_FLASH_SG * 32);
     if (st) return st;
     if (k.attn.threadExecutionWidth != 32 || k.attn_split.threadExecutionWidth != 32 ||
-        k.attn_split_reduce.threadExecutionWidth != 32)
+        k.attn_split_reduce.threadExecutionWidth != 32 || k.qsa_split.threadExecutionWidth != 32)
       return vv_fail(LARCH_ERR_UNSUPPORTED, "Metal: attention SIMD width is not 32");
 
     larch_device_props p = {};
@@ -2017,8 +2017,9 @@ larch_status qsa_pool(larch_stream* vs, const larch_kv_pool* index, uint32_t hea
   });
 }
 
-// Scores and picks blocks (vv_qsa_select, a threadgroup a sparse row), then attends (vv_qsa_attend) and, with splits,
-// combines (vv_qsa_combine), in passes of rows whose scores fit 32 MiB of scratch.
+// Scores blocks (vv_qsa_score) and picks a sparse row's top ones (vv_qsa_select, a threadgroup a row) in passes of rows
+// whose scores fit 32 MiB of scratch, then attends: a prefill past a check's rows on NAX's masked flash tiles, other
+// rows on attention's split-K walk over the picks (vv_qsa_split, then with splits vv_attn_split_reduce).
 larch_status qsa_attn(larch_stream* vs, const larch_tensor* q, const larch_tensor* iq, const larch_kv_pool* pool,
                        const larch_kv_pool* index, uint32_t head, const larch_tensor* block_table,
                        const larch_tensor* q_start_pos, const larch_tensor* lens, uint32_t block, uint32_t top_blocks,
@@ -2030,34 +2031,30 @@ larch_status qsa_attn(larch_stream* vs, const larch_tensor* q, const larch_tenso
                lv = c.attn.lens, iqv = c.iq, pv = c.pooled;
     writable(ov);
     if (pool->dtype != LARCH_F16 || index->dtype != LARCH_F16) throw unsupported("QSA on pages other than f16");
-    if (pool->head_dim > 32 * 8) throw unsupported("a head_dim over 256");
-    const int64_t group = qv.shape[1] / pool->n_kv_heads;
-    if (group > 32) throw unsupported("more than 32 q heads a kv head");
+    if (pool->head_dim > ATTN_MAX_HEAD_DIM) throw unsupported("a head_dim over 256");
     if (iqv.shape[1] * iqv.shape[2] > QSA_MAX_IQ) throw unsupported("an index query over " + std::to_string(QSA_MAX_IQ));
     if (top_blocks > (1u << 20) || block > (1u << 20)) throw unsupported("QSA blocks too large");
     if (!qv.rows) return;
     auto* s = static_cast<mtl_stream*>(vs);
     // Blocks a row may score: every block its block table can hold.
     const int64_t max_nb = std::max<int64_t>(1, cpu::mul(tv.cols, int64_t(pool->block_tokens)) / block);
-    const int64_t max_pos = int64_t(top_blocks + 1) * block;
-    // Splits by the positions a row attends alone, so a check's rows (up to 64 a step) sum as decode rows do, bit for
-    // bit; a larger prefill has rows enough to fill the GPU without them (cuda/qwen4.cu's rule).
-    const uint32_t splits =
-        qv.rows > 64 ? 1 : u32(std::clamp<int64_t>((max_pos + QSA_SPLIT - 1) / QSA_SPLIT, 1, QSA_MAX_SPLITS));
+    // A check's rows (up to 64 a step) and decode's in QSA_SPLITS at any row count, so a check's rows sum as decode's
+    // do, bit for bit; a larger prefill has rows enough to fill the GPU in one split each (cuda/qwen4.cu's rule).
+    const uint32_t splits = qv.rows > 64 ? 1 : QSA_SPLITS;
     // A prefill past a check's rows, where attend's flash prefill would take it (head_dim 256 on NAX, 16-slot blocks,
     // aligned K, V, q and out): every row on vv_qsa_paged_nax256, MLX's flash tiles masked to the blocks
-    // vv_qsa_select picks, as llama.cpp masks its flash attention (qwen4exp.cpp build_qsa_sel). vv_qsa_attend's
-    // walk of one row's positions a simdgroup took 43 % of a 3,500-token prefill's kernel time on m18 (M5, 6 Dec).
+    // vv_qsa_select picks, as llama.cpp masks its flash attention (qwen4exp.cpp build_qsa_sel). A walk of one row's
+    // positions a simdgroup took 43 % of a 3,500-token prefill's kernel time on m18 (M5, 6 Dec).
     const id<MTLComputePipelineState> nax = ks(vs).qsa_paged_nax;
     const bool flash = nax && sv.b && qv.rows > 64 && pool->head_dim == 256 &&
                        pool->block_tokens == ATTN_FLASH_BLOCK && !(kv.off % 16) && !(vv.off % 16) && !(qv.rs % 2) &&
                        !(ov.rs % 2);
     const uint32_t sel_words = flash ? u32((max_nb + 31) / 32) : 0;
     const int64_t chunk = std::clamp<int64_t>((int64_t(32) << 20) / (max_nb * 4), 1, qv.rows);
+    const uint32_t partial_stride = pool->head_dim + 2;  // every row's shares: the reduce runs once, after the passes
     const uint64_t score_bytes = uint64_t(chunk * max_nb) * 4, pick_bytes = uint64_t(chunk) * top_blocks * 4,
-                   part_bytes = splits > 1 ? uint64_t(cpu::mul(cpu::mul(chunk, qv.shape[1]), int64_t(splits))) *
-                                                 (pool->head_dim + 2) * 4
-                                           : 4,
+                   shares = !flash && splits > 1 ? uint64_t(cpu::mul(qv.rows * qv.shape[1], int64_t(splits))) : 1,
+                   part_bytes = shares * partial_stride * 4,
                    sel_bytes = flash ? uint64_t(qv.rows) * sel_words * 4 : 4;
     const uint64_t bytes = score_bytes + pick_bytes + part_bytes + sel_bytes;
     if (bytes > s->dev->dev.maxBufferLength) throw std::bad_alloc();
@@ -2069,22 +2066,24 @@ larch_status qsa_attn(larch_stream* vs, const larch_tensor* q, const larch_tenso
         partial{s->qsa_scratch, score_bytes + pick_bytes, part_bytes},
         sel{s->qsa_scratch, score_bytes + pick_bytes + part_bytes, sel_bytes};
     const arg lens_arg = input(lv), start_arg = input_or(sv, lens_arg);
+    const attn_args walk{qv.rs, ov.rs, tv.rs, lv.rs, sv.rs, u32(qv.shape[1]), pool->n_kv_heads, pool->head_dim,
+                         pool->block_tokens, u32(tv.rows), sv.b ? 1u : 0u, splits, partial_stride, scale, u32(qv.rows)};
     for (int64_t r0 = 0; r0 < qv.rows; r0 += chunk) {
       const int64_t n = std::min(chunk, qv.rows - r0);
-      const qsa_args args{qv.rs,           iqv.rs,           kv.rs,         vv.rs,          pv.rs,
-                          ov.rs,           tv.rs,            sv.rs,         lv.rs,          u32(tv.rows),
-                          u32(qv.shape[1]), pool->n_kv_heads, pool->head_dim, u32(iqv.shape[1]), u32(iqv.shape[2]),
-                          block,           top_blocks,       pool->block_tokens, splits,     u32(max_nb),
-                          u32(r0),         sv.b ? 1u : 0u,   sel_words,     flash ? 1u : 0u, scale};
-      groups(s, ks(vs).qsa_select, {input(iqv), input(pv), input(tv), start_arg, lens_arg, scores, picked, sel}, args,
-             n, QSA_THREADS);
+      const qsa_args args{iqv.rs, pv.rs, tv.rs, sv.rs, lv.rs, u32(tv.rows), u32(iqv.shape[1]), u32(iqv.shape[2]),
+                          block, top_blocks, pool->block_tokens, u32(max_nb), u32(r0), sv.b ? 1u : 0u, sel_words,
+                          flash ? 1u : 0u};
+      groups(s, ks(vs).qsa_score, {input(iqv), input(pv), input(tv), start_arg, lens_arg, scores}, args, n, QSA_THREADS,
+             (max_nb + QSA_THREADS - 1) / QSA_THREADS);
+      groups(s, ks(vs).qsa_select, {start_arg, lens_arg, input(scores), picked, sel}, args, n, QSA_THREADS);
       if (flash) continue;
-      encode(s, ks(vs).qsa_attend,
-             {input(qv), input(kv), input(vv), input(tv), start_arg, lens_arg, input(picked), partial, at(ov)}, args,
-             MTLSizeMake(NSUInteger(n), pool->n_kv_heads, splits), MTLSizeMake(NSUInteger(32 * group), 1, 1), false);
-      if (splits > 1)
-        groups(s, ks(vs).qsa_combine, {input(partial), at(ov)}, args, n, 128, qv.shape[1]);
+      groups(s, ks(vs).qsa_split,
+             {input(qv), input(kv), input(vv), input(tv), lens_arg, start_arg, input(picked), partial, at(ov)},
+             qsa_split_args{walk, block, top_blocks, u32(r0)}, cpu::mul(head_groups(c.attn, pool), int64_t(splits)), 32,
+             n);
     }
+    if (!flash && splits > 1)
+      groups(s, ks(vs).attn_split_reduce, {input(partial), at(ov)}, walk, qv.shape[1], 32, qv.rows);
     if (flash) {  // as attend's NAX prefill at head_dim 256: 32-row tiles, a q head a threadgroup row
       const attn_args a{qv.rs, ov.rs, tv.rs, lv.rs, sv.rs, u32(qv.shape[1]), pool->n_kv_heads, pool->head_dim,
                         pool->block_tokens, u32(tv.rows), 1, 1, 0, scale, u32(qv.rows)};

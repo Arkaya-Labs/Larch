@@ -2139,25 +2139,35 @@ kernel void vv_kv_write(bytes_in k [[buffer(0)]], bytes_in v [[buffer(1)]], byte
 // contiguous dims per lane, so a position's v row is one 4-wide load per lane.
 inline uint acc_dim(uint i, uint lane) { return 128 * (i / 4) + 4 * lane + i % 4; }
 
+// Plain attention's walk: index i is position i.
+struct same_positions {
+  uint operator()(uint i) const { return i; }
+  uint of(uint, uint p0, ushort j) const { return p0 + j; }
+};
+
 // The online softmax of up to ATTN_GROUP q heads that share kv head kvh (GQA) over positions [first, last)
 // of one row's block table, 32 positions per step. Lane j scores position j for every head on its own (q
 // from threadgroup memory, k summed in d order like the CPU reference), so each k and v row is read once
 // for the group, and a step needs one simd_max and one simd_sum per head, not one per position. Head g's
 // accumulator is acc[8 g .. 8 g + 7]. Loops over heads and slots have constant bounds, so every acc index
-// is a constant and acc stays in registers.
+// is a constant and acc stays in registers. The walk's indexes are positions through `pos`: pos(i) is the i-th,
+// pos.of(p, p0, j) the j-th of the step from index p0 where lane l holds position p (same_positions: the row's own).
 // ponytail: always ATTN_GROUP heads (unused ones have q = 0): multi-head attention scores 4x and 3 or 7 q
 // heads per kv head waste a quarter; give the group width a pipeline each when such a model's decode
 // profile shows attention.
+template <typename Positions = same_positions>
 void attend_range(device const half* kp, device const half* vp, device const int* table, constant attn_args& a,
                   uint kvh, uint lane, threadgroup const half* qs, uint first, uint last, thread float* mx,
-                  thread float* sum, thread float* acc) {
+                  thread float* sum, thread float* acc, Positions pos = Positions()) {
   for (uint p0 = first; p0 < last; p0 += 32) {
-    const uint p = p0 + lane, n = min(32u, last - p0);
+    const uint n = min(32u, last - p0);
+    uint p = 0;
     int block = 0;
     float s[ATTN_GROUP];
 #pragma unroll
     for (uint g = 0; g < ATTN_GROUP; ++g) s[g] = -INFINITY;
     if (lane < n) {
+      p = pos(p0 + lane);
       block = table[p / a.block_tokens];
       device const half* kr =
           kp + ((u64(uint(block)) * a.block_tokens + p % a.block_tokens) * a.kv_heads + kvh) * a.hd;
@@ -2198,7 +2208,8 @@ void attend_range(device const half* kp, device const half* vp, device const int
       float ej[ATTN_GROUP];
 #pragma unroll
       for (uint g = 0; g < ATTN_GROUP; ++g) ej[g] = simd_shuffle(e[g], ushort(j));
-      const u64 slot = u64(uint(simd_shuffle(block, ushort(j)))) * a.block_tokens + (p0 + j) % a.block_tokens;
+      const u64 slot =
+          u64(uint(simd_shuffle(block, ushort(j)))) * a.block_tokens + pos.of(p, p0, ushort(j)) % a.block_tokens;
       device const half* vr = vp + (slot * a.kv_heads + kvh) * a.hd;
 #pragma unroll
       for (uint c = 0; c < 2; ++c) {
@@ -2642,6 +2653,88 @@ kernel void vv_attn_split_reduce(device const float* partial [[buffer(0)]], devi
 #pragma unroll
   for (uint i = 0; i < ATTN_MAX_HEAD_DIM / 32; ++i)
     if (lane + 32 * i < a.hd) output[lane + 32 * i] = half(total != 0.0f ? accum[i] / total : 0.0f);
+}
+
+// The positions a Qwen 4 sparse attention (QSA) row attends to, in order: a dense row's own, else its top picked blocks
+// (vv_qsa_select's, ascending, `block` positions each) and the tail past its last whole block (nb of them).
+struct qsa_positions {
+  device const int* picked;
+  uint block, top, nb;
+  bool dense;
+  uint operator()(uint i) const {
+    if (dense) return i;
+    const uint sel = top * block;
+    return i < sel ? uint(picked[i / block]) * block + i % block : nb * block + (i - sel);
+  }
+  uint of(uint p, uint, ushort j) const { return simd_shuffle(p, j); }
+};
+
+// QSA's decode and check rows (and, without NAX, its prefill) on attention's walk: simdgroup (split, head group, row)
+// over its share of the row's positions (qsa_positions), each share for vv_attn_split_reduce as vv_attn_split
+// writes it, or with one split the output as vv_attn does. A share's bounds depend on the split count and the row's
+// own position count alone, so a check's rows sum as decode's do, bit for bit. One simdgroup a q head walking one
+// position at a time took 118 us a layer at 640 positions and 397 at 2,052 (m18 1-chat decode, M5, 6 Dec).
+kernel void vv_qsa_split(bytes_in q [[buffer(0)]], device const half* kp [[buffer(1)]],
+                         device const half* vp [[buffer(2)]], bytes_in bt [[buffer(3)]], bytes_in lens [[buffer(4)]],
+                         bytes_in start [[buffer(5)]], device const int* picked [[buffer(6)]],
+                         device float* partial [[buffer(7)]], device uchar* out [[buffer(8)]],
+                         constant qsa_split_args& qa [[buffer(9)]],
+                         uint2 tg [[threadgroup_position_in_grid]], uint2 tgs [[threadgroups_per_grid]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+  constant attn_args& a = qa.a;
+  const uint groups = tgs.x / a.splits, split = tg.x / groups, r = qa.row0 + tg.y;
+  const head_group h(a, tg.x % groups);
+  uint s = r;
+  int last = -1;  // the row's position; -1 for padding
+  if (!a.prefill) {
+    last = at<int>(lens, a.lens_rs, r) - 1;
+  } else {  // row r is row r - begin of sequence s's span, at position start[s] + r - begin
+    for (uint t = 0, begin = 0; t < a.seqs; ++t) {
+      const uint len = uint(max(at<int>(lens, a.lens_rs, t), 0));
+      if (r < begin + len) {
+        s = t;
+        last = at<int>(start, a.start_rs, t) + int(r - begin);
+        break;
+      }
+      begin += len;
+    }
+  }
+  const uint nb = last >= 0 ? uint(last + 1) / qa.block : 0;
+  const bool dense = nb <= qa.top;
+  const uint n = last < 0 ? 0 : dense ? uint(last + 1) : qa.top * qa.block + (uint(last + 1) - nb * qa.block);
+  const uint used = min(a.splits, max(16u, n / QSA_SPLIT_POS));  // the rest stay empty
+  const uint first = split < used ? uint(u64(n) * split / used) : n;
+  const uint end = split < used ? uint(u64(n) * (split + 1) / used) : n;
+  if (a.splits > 1 && first == end) {  // the same for the whole threadgroup: the reduce skips a share of sum 0
+    for (uint g = 0; g < h.ng && lane == 0; ++g) share(partial, a, r, h.h0 + g, split)[1] = 0.0f;
+    return;
+  }
+  threadgroup half4 qs[ATTN_GROUP * ATTN_MAX_HEAD_DIM / 4];
+  float acc[8 * ATTN_GROUP] = {}, mx[ATTN_GROUP], sum[ATTN_GROUP] = {};
+  for (uint g = 0; g < ATTN_GROUP; ++g) mx[g] = -INFINITY;
+  load_q(q, a, r, h.h0, h.ng, lane, (threadgroup half*)qs);
+  const qsa_positions pos{picked + u64(tg.y) * qa.top, qa.block, qa.top, nb, dense};
+  attend_range(kp, vp, (device const int*)(bt + s * a.bt_rs), a, h.kvh, lane, (threadgroup const half*)qs, first, end,
+               mx, sum, acc, pos);
+#pragma unroll
+  for (uint g = 0; g < ATTN_GROUP; ++g) {
+    if (g >= h.ng) break;
+    if (a.splits == 1) {
+      device half* o = (device half*)(out + r * a.out_rs) + (h.h0 + g) * a.hd;
+#pragma unroll
+      for (uint i = 0; i < 8; ++i)
+        if (const uint d = acc_dim(i, lane); d < a.hd) o[d] = half(n > 0 ? acc[8 * g + i] / sum[g] : 0.0f);
+      continue;
+    }
+    device float* dst = share(partial, a, r, h.h0 + g, split);
+    if (lane == 0) {
+      dst[0] = mx[g];
+      dst[1] = sum[g];
+    }
+#pragma unroll
+    for (uint i = 0; i < 8; ++i)
+      if (const uint d = acc_dim(i, lane); d < a.hd) dst[2 + d] = acc[8 * g + i];
+  }
 }
 
 // sample_prep with a penalty, 1 of 3: scratch row r = logits row r, which the penalty then edits.

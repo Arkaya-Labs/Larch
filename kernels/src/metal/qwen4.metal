@@ -1,7 +1,8 @@
 // Metal Qwen 4 (ABI 6): the hyper-connection norm, mix and update, silu, the n-gram gate and sparse attention (QSA),
 // ported from cuda/qwen4.cu kernel for kernel. backend.mm runs the shared checks; f32 math as the CPU reference has
-// it, sums in a different order (the tests compare within tolerance). QSA scores and picks blocks in one threadgroup
-// a row (a radix select over the scores' bits) and attends in a split-position online softmax, one simdgroup a q head.
+// it, sums in a different order (the tests compare within tolerance). QSA scores blocks QSA_THREADS a threadgroup,
+// picks them in one threadgroup a row (a radix select over the scores' bits), and attends on attention's split-K walk
+// (ops.metal's vv_qsa_split).
 #include <metal_stdlib>
 
 #include "args.h"
@@ -189,18 +190,45 @@ static uint tg_scan(uint v, threadgroup uint* part, uint sg, uint lane, uint nsg
   return x + before;
 }
 
-/// qsa_select: threadgroup a sparse row (row0 + the threadgroup's): every complete block's score into scores (f32,
-/// >= 0, so its bits order as the floats do), the top-th largest by a radix select over those bits, 8 bits a pass,
-/// then the picked blocks in ascending order, ties to the lower block, and with has_sel the same picks as bits of
-/// the row's sel words (bit b % 32 of word b / 32, every word to the one holding block nb - 1). Dense rows and padding
-/// pick nothing.
-kernel void vv_qsa_select(bytes_in iq [[buffer(0)]], bytes_in pooled [[buffer(1)]], bytes_in table [[buffer(2)]],
-                          bytes_in start [[buffer(3)]], bytes_in lens [[buffer(4)]], device float* scores [[buffer(5)]],
-                          device int* picked [[buffer(6)]], device uint* sel [[buffer(7)]],
-                          constant qsa_args& a [[buffer(8)]],
+/// qsa_score: threadgroup (sparse row of the pass, QSA_THREADS of its blocks): each complete block's score into
+/// scores (f32, >= 0, so its bits order as the floats do), the sum over index heads of the head's query dot the block's
+/// pooled key, each dot floored at 0. Dense rows and padding score nothing. Scored in vv_qsa_select's one threadgroup
+/// a row, the select took 216 us a layer at 8k positions, 5 % of m18's 1-chat decode (M5, 6 Dec).
+kernel void vv_qsa_score(bytes_in iq [[buffer(0)]], bytes_in pooled [[buffer(1)]], bytes_in table [[buffer(2)]],
+                         bytes_in start [[buffer(3)]], bytes_in lens [[buffer(4)]], device float* scores [[buffer(5)]],
+                         constant qsa_args& a [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
+                         uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup float qs[QSA_MAX_IQ];
+  const uint r = a.row0 + tg.x, nt = QSA_THREADS;
+  uint seq;
+  int p;
+  if (!qsa_row(start, lens, a, r, seq, p)) return;
+  const uint nb = uint(p + 1) / a.block, b = tg.y * nt + tid;
+  if (nb <= a.top || tg.y * nt >= nb) return;  // the whole threadgroup
+  device const half* qrow = (device const half*)(iq + u64(r) * a.iq_rs);
+  for (uint i = tid; i < a.ih * a.ihd; i += nt) qs[i] = qrow[i];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (b >= nb) return;
+  const u64 slot = qsa_slot(table, a, seq, b * a.block + a.block - 1);
+  device const half* key = (device const half*)(pooled + slot * a.pooled_rs);
+  float s = 0;
+  for (uint h = 0; h < a.ih; ++h) {
+    float dot = 0;
+    for (uint c = 0; c < a.ihd; ++c) dot += qs[h * a.ihd + c] * float(key[c]);
+    s += max(0.0f, dot);
+  }
+  scores[u64(tg.x) * a.max_nb + b] = s;
+}
+
+/// qsa_select: threadgroup a sparse row (row0 + the threadgroup's): of vv_qsa_score's scores, the top-th largest by a
+/// radix select over their bits, 8 bits a pass, then the picked blocks in ascending order, ties to the lower block, and
+/// with has_sel the same picks as bits of the row's sel words (bit b % 32 of word b / 32, every word to the one holding
+/// block nb - 1). Dense rows and padding pick nothing.
+kernel void vv_qsa_select(bytes_in start [[buffer(0)]], bytes_in lens [[buffer(1)]], device float* scores [[buffer(2)]],
+                          device int* picked [[buffer(3)]], device uint* sel [[buffer(4)]],
+                          constant qsa_args& a [[buffer(5)]],
                           uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                           uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup float qs[QSA_MAX_IQ];
   threadgroup atomic_uint hist[256];
   threadgroup uint part[QSA_THREADS / 32];
   threadgroup uint s_prefix, s_left;
@@ -211,19 +239,6 @@ kernel void vv_qsa_select(bytes_in iq [[buffer(0)]], bytes_in pooled [[buffer(1)
   const uint nb = uint(p + 1) / a.block;
   if (nb <= a.top) return;
   device float* sc = scores + u64(tg) * a.max_nb;
-  device const half* qrow = (device const half*)(iq + u64(r) * a.iq_rs);
-  for (uint i = tid; i < a.ih * a.ihd; i += nt) qs[i] = qrow[i];
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint b = tid; b < nb; b += nt) {
-    device const half* key = (device const half*)(pooled + qsa_slot(table, a, seq, b * a.block + a.block - 1) * a.pooled_rs);
-    float s = 0;
-    for (uint h = 0; h < a.ih; ++h) {
-      float dot = 0;
-      for (uint c = 0; c < a.ihd; ++c) dot += qs[h * a.ihd + c] * float(key[c]);
-      s += max(0.0f, dot);
-    }
-    sc[b] = s;
-  }
   if (tid == 0) s_prefix = 0, s_left = a.top;
   uint mask = 0;
   for (int shift = 24; shift >= 0; shift -= 8) {
@@ -263,97 +278,5 @@ kernel void vv_qsa_select(bytes_in iq [[buffer(0)]], bytes_in pooled [[buffer(1)
     }
     ties_before += n_ties;
     out_before += n_take;
-  }
-}
-
-// The positions a row attends to, i < its count: all of [0, p] for a dense row, else the picked blocks (ascending)
-// and the tail.
-static inline uint qsa_position(constant qsa_args& a, device const int* picked, bool dense, uint nb, uint i) {
-  if (dense) return i;
-  const uint sel = a.top * a.block;
-  return i < sel ? uint(picked[i / a.block]) * a.block + i % a.block : nb * a.block + (i - sel);
-}
-
-#define QSA_MAX_E 8  // head_dim up to 256 over 32 lanes
-
-/// qsa_attend: threadgroup (row, kv head, split) of one simdgroup a q head of the kv head's group; each keeps its online
-/// softmax over the split's share of the row's positions. With one split it writes the output, else (m, l, acc) for
-/// vv_qsa_combine.
-kernel void vv_qsa_attend(bytes_in q [[buffer(0)]], bytes_in kp [[buffer(1)]], bytes_in vp [[buffer(2)]],
-                          bytes_in table [[buffer(3)]], bytes_in start [[buffer(4)]], bytes_in lens [[buffer(5)]],
-                          device const int* picked [[buffer(6)]], device float* partial [[buffer(7)]],
-                          device uchar* out [[buffer(8)]], constant qsa_args& a [[buffer(9)]],
-                          uint3 tg [[threadgroup_position_in_grid]], uint w [[simdgroup_index_in_threadgroup]],
-                          uint lane [[thread_index_in_simdgroup]]) {
-  const uint group = a.heads / a.kv_heads, kvh = tg.y, split = tg.z, h = kvh * group + w, r = a.row0 + tg.x;
-  uint seq = 0;
-  int p = -1;
-  const bool live = qsa_row(start, lens, a, r, seq, p);
-  const uint nb = live ? uint(p + 1) / a.block : 0;
-  const bool dense = nb <= a.top;
-  const uint n = !live ? 0 : dense ? uint(p + 1) : a.top * a.block + (uint(p + 1) - nb * a.block);
-  const uint per = (n + a.splits - 1) / a.splits, i0 = min(n, per * split), i1 = min(n, i0 + per);
-  device const int* row_picked = picked + u64(tg.x) * a.top;
-  device const half* qr = (device const half*)(q + u64(r) * a.q_rs) + u64(h) * a.hd;
-  float qv[QSA_MAX_E], acc[QSA_MAX_E];
-  for (uint e = 0; e < QSA_MAX_E; ++e) {
-    const uint c = lane + 32 * e;
-    qv[e] = c < a.hd ? float(qr[c]) : 0.0f;
-    acc[e] = 0;
-  }
-  float m = -INFINITY, l = 0;
-  // Lane j looks up the slot of position i + j of the next 32 (the pick, then the block table), so the walk below
-  // loads each position's K and V without waiting on those two reads first, several positions at a time; the sums
-  // run in the same order as one position at a time. Looked up in the walk, a position's pick, block and K reads
-  // waited on each other: 118 us a layer for 640 positions in 16 splits of 40 (m18 1-chat decode, M5, 6 Dec).
-  for (uint i = i0; i < i1; i += 32) {
-    const uint cnt = min(32u, i1 - i);
-    const uint mine = lane < cnt ? uint(qsa_slot(table, a, seq, qsa_position(a, row_picked, dense, nb, i + lane))) : 0;
-#pragma unroll 4
-    for (uint j = 0; j < cnt; ++j) {
-      const u64 slot = simd_shuffle(mine, ushort(j));
-      device const half* kr = (device const half*)(kp + slot * a.k_rs) + u64(kvh) * a.hd;
-      float dot = 0;
-      for (uint e = 0; e < QSA_MAX_E; ++e)
-        if (lane + 32 * e < a.hd) dot += qv[e] * float(kr[lane + 32 * e]);
-      const float s = simd_sum(dot) * a.scale, mn = max(m, s), corr = exp(m - mn), pe = exp(s - mn);
-      device const half* vr = (device const half*)(vp + slot * a.v_rs) + u64(kvh) * a.hd;
-      l = l * corr + pe;
-      for (uint e = 0; e < QSA_MAX_E; ++e)
-        if (lane + 32 * e < a.hd) acc[e] = acc[e] * corr + pe * float(vr[lane + 32 * e]);
-      m = mn;
-    }
-  }
-  if (a.splits == 1) {
-    device half* o = (device half*)(out + u64(r) * a.out_rs) + u64(h) * a.hd;
-    for (uint e = 0; e < QSA_MAX_E; ++e)
-      if (lane + 32 * e < a.hd) o[lane + 32 * e] = half(l > 0 ? acc[e] / l : 0.0f);
-    return;
-  }
-  device float* part = partial + ((u64(tg.x) * a.heads + h) * a.splits + split) * (a.hd + 2);
-  if (lane == 0) part[0] = m, part[1] = l;
-  for (uint e = 0; e < QSA_MAX_E; ++e)
-    if (lane + 32 * e < a.hd) part[2 + lane + 32 * e] = acc[e];
-}
-
-/// qsa_combine: threadgroup (row, head): the splits' partial softmaxes in split order.
-kernel void vv_qsa_combine(device const float* partial [[buffer(0)]], device uchar* out [[buffer(1)]],
-                           constant qsa_args& a [[buffer(2)]], uint2 tg [[threadgroup_position_in_grid]],
-                           uint tid [[thread_index_in_threadgroup]], uint2 ntg [[threads_per_threadgroup]]) {
-  const uint r = a.row0 + tg.x, h = tg.y, nt = ntg.x;
-  device const float* part = partial + (u64(tg.x) * a.heads + h) * a.splits * (a.hd + 2);
-  float m = -INFINITY;
-  for (uint s = 0; s < a.splits; ++s) m = max(m, part[s * (a.hd + 2)]);
-  device half* o = (device half*)(out + u64(r) * a.out_rs) + u64(h) * a.hd;
-  for (uint c = tid; c < a.hd; c += nt) {
-    float l = 0, acc = 0;
-    for (uint s = 0; s < a.splits; ++s) {
-      device const float* ps = part + s * (a.hd + 2);
-      if (ps[1] == 0) continue;
-      const float f = exp(ps[0] - m);
-      l += ps[1] * f;
-      acc += ps[2 + c] * f;
-    }
-    o[c] = half(l > 0 ? acc / l : 0.0f);
   }
 }
