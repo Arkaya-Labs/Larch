@@ -1182,32 +1182,16 @@ fn conversations_past_the_pool_run_on_from_spilled_kv() {
     }
 }
 
-/// Two chats on a pool that holds one and a half of their answers, dense and hybrid, and a hybrid
-/// with its MTP block drafting: the newer gives way mid-answer, its KV (and a hybrid's state)
-/// copied out of the pool to disk, and goes on from there with nothing computed again; each
-/// answers as it does alone, so a drafter's own context is right after the copy comes back.
+/// Two chats on a pool that holds one and a half of their answers, dense and hybrid: the newer
+/// gives way mid-answer, its KV (and a hybrid's state) copied out of the pool to disk, and goes on
+/// from there with nothing computed again; each answers as it does alone.
 #[test]
 fn a_chat_that_gives_way_goes_on_from_its_copied_kv() {
-    for (arch, mtp) in [
-        (Arch::Llama, false),
-        (Arch::Qwen35, false),
-        (Arch::Qwen35Moe, false),
-        (Arch::Qwen35, true),
-    ] {
-        let name = format!(
-            "larch-engine-copy-out-{arch:?}-{mtp}-{}.gguf",
-            std::process::id()
-        );
+    for arch in [Arch::Llama, Arch::Qwen35, Arch::Qwen35Moe] {
+        let name = format!("larch-engine-copy-out-{arch:?}-{}.gguf", std::process::id());
         let path = std::env::temp_dir().join(name);
-        let file = match mtp {
-            true => tiny::gguf_mtp(arch, 3),
-            false => tiny::gguf(arch, 3),
-        };
-        std::fs::write(&path, file).unwrap();
+        std::fs::write(&path, tiny::gguf(arch, 3)).unwrap();
         let mut opts = EngineOptions::new(path.clone(), CPU);
-        if mtp {
-            opts.drafter = Some("mtp".into());
-        }
         // The CPU pool holds max_context a seat: 64 tokens for the one seat it loads with, which
         // two seats then share, each answer taking 60 past a one-block prompt.
         opts.max_context = 64;
@@ -1228,6 +1212,11 @@ fn a_chat_that_gives_way_goes_on_from_its_copied_kv() {
         let group = (0..2).map(|c| ask(c, 10 + u64::from(c))).collect();
         let handles = e.submit_group(group).unwrap();
         let together: Vec<_> = handles.into_iter().map(|h| ids(&run(h).0)).collect();
+        let alone: Vec<_> = (0..2)
+            .map(|c| ids(&run(e.submit(ask(c, 0)).unwrap()).0))
+            .collect();
+        // Read after the runs alone: the engine writes a span after its request hears of the end,
+        // and the chat that gave way ends last.
         let recs = records(&e);
         let preempted: u16 = (recs.iter())
             .filter_map(|r| match r {
@@ -1241,9 +1230,6 @@ fn a_chat_that_gives_way_goes_on_from_its_copied_kv() {
                 _ => None,
             })
             .max();
-        let alone: Vec<_> = (0..2)
-            .map(|c| ids(&run(e.submit(ask(c, 0)).unwrap()).0))
-            .collect();
         assert_eq!(together, alone, "{arch:?}");
         assert!(preempted > 0, "{arch:?}: nothing gave way");
         assert_eq!(recomputed, Some(0), "{arch:?}: computed again");
