@@ -344,8 +344,10 @@ pub const HELPER_TOKENS: u64 = 8_192;
 
 /// How many helpers' requests may run at once on `larch`'s engine: as many as its KV pool holds
 /// at [`HELPER_TOKENS`] each, and never fewer than it holds whole windows (`fit_max_seqs`, more
-/// on a window below that). Counted by the window alone, a window grown to the pool's size left one
-/// seat. A helper that runs past its share takes another's room only for a while: where the load
+/// on a window below that), but no more than the engine decodes at once (`max_batch_seqs`): past
+/// it, a helper would queue in the engine, not here. Counted by the window alone, a window grown to
+/// the pool's size left one seat. The whole pool counts: a pin goes cold and a parked chat's KV
+/// goes (to disk, where spill is on) before the engine preempts a running request. A helper that runs past its share takes another's room only for a while: where the load
 /// turned disk spill on (`larch::set_kv_spill`: the app, `larch serve`, larch-agent's chat
 /// commands), the engine moves a waiting chat's KV to disk, and a running one that must give way
 /// is copied there and goes on where it stopped. Without it, they are dropped and computed again.
@@ -353,13 +355,21 @@ pub const HELPER_TOKENS: u64 = 8_192;
 // times, so no run has shown helpers past their share yet; run one with a long chat parked.
 pub fn helper_seats(larch: &Larch) -> usize {
     let d = larch.deployment();
-    seats_for(d.fit_max_seqs, d.kv_pool_blocks)
+    let decode = larch::knob::spec("max_batch_seqs").map_or(0, |k| {
+        larch.knobs().effective().values[k.id as usize] as u32
+    });
+    seats_for(d.fit_max_seqs, d.kv_pool_blocks, decode)
 }
 
-/// [`helper_seats`] of a deployment that fits `fit_max_seqs` whole windows in `kv_pool_blocks`.
-fn seats_for(fit_max_seqs: u32, kv_pool_blocks: u32) -> usize {
+/// [`helper_seats`] of a deployment that fits `fit_max_seqs` whole windows in `kv_pool_blocks`
+/// and decodes `decode` sequences at once (0: not known, and caps nothing).
+fn seats_for(fit_max_seqs: u32, kv_pool_blocks: u32, decode: u32) -> usize {
     let blocks = HELPER_TOKENS.div_ceil(KV_BLOCK_TOKENS);
     let fit = u64::from(fit_max_seqs).max(u64::from(kv_pool_blocks) / blocks);
+    let fit = match decode {
+        0 => fit,
+        decode => fit.min(u64::from(decode)),
+    };
     usize::try_from(fit).unwrap_or(usize::MAX).max(1)
 }
 
@@ -579,14 +589,18 @@ mod tests {
 
     /// Helpers count by their own size: a window grown to the pool's size (m13 on the 24 GB M5:
     /// 3,894 blocks, a 61,440-token window, one whole window) still seats seven helpers, a window
-    /// below a helper's size keeps its whole-window count, and an unknown pool seats one.
+    /// below a helper's size keeps its whole-window count, and an unknown pool seats one. None
+    /// seats more than the engine decodes at once (the 16 GB hybrid plan's 4).
     #[test]
     fn helpers_are_seated_by_their_own_size_not_the_window() {
-        assert_eq!(seats_for(1, 3_894), 7);
-        assert_eq!(seats_for(7, 3_894), 7);
-        assert_eq!(seats_for(15, 3_894), 15);
-        assert_eq!(seats_for(0, 0), 1);
-        assert_eq!(seats_for(1, 511), 1);
+        assert_eq!(seats_for(1, 3_894, 16), 7);
+        assert_eq!(seats_for(7, 3_894, 16), 7);
+        assert_eq!(seats_for(15, 3_894, 16), 15);
+        assert_eq!(seats_for(0, 0, 16), 1);
+        assert_eq!(seats_for(1, 511, 16), 1);
+        assert_eq!(seats_for(1, 3_894, 4), 4);
+        assert_eq!(seats_for(15, 3_894, 4), 4);
+        assert_eq!(seats_for(1, 3_894, 0), 7);
     }
 
     #[test]

@@ -21,6 +21,7 @@ use crate::prefix::PrefixCache;
 use crate::suffix::SuffixDrafter;
 use crate::{Class, EngineEvent, MAX_GUESSES, Request, SampledToken, SamplingParams};
 
+/// Tokens a KV pool block holds: the engine gives each sequence whole blocks.
 pub const BLOCK_TOKENS: usize = 16;
 
 /// The most rows a step of decoding sequences reaches with their checks (each sequence's last

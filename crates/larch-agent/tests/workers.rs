@@ -21,7 +21,7 @@ use larch_kernels::{CPU, KError, KvPool, Stream, Tensor};
 use larch_model::{
     ChatTemplate, FakeModel, Model, ModelConfig, StepBatch, Tokenizer, gguf::Gguf, tiny,
 };
-use larch_records::{Read, ReadFrom, Record};
+use larch_records::{Read, ReadFrom, Record, knob_id};
 
 /// The fake model at 2 ms a step, recording the most sequences one step carried.
 struct Counting {
@@ -218,6 +218,41 @@ fn workers_leave_one_batch_slot_free() {
             "max_workers {max_workers}"
         );
     }
+}
+
+/// A group counts its own requests: where the KV pool holds one prompt's first turn at a time, one
+/// session runs at a time, though the engine decodes two and the workers would send seven, and
+/// every answer still comes. A window grown to the pool's size bounds no helper as 8,192 did.
+#[test]
+fn a_group_runs_no_more_sessions_than_the_pool_holds_at_its_longest_prompt() {
+    let mut opts = EngineOptions::new("fake".into(), CPU);
+    opts.max_context = 256;
+    opts.knob_overrides = vec![(knob_id::MAX_BATCH_SEQS, 2.0)];
+    let (larch, _, most) = engine_opts(
+        "{{ messages[-1].content }}{% if messages[0].role == 'system' %}{{ messages[0].content }}{% endif %}",
+        opts,
+    );
+    // Prompts past half the pool, with their answers and the template's estimate.
+    let pool = u64::from(larch.deployment().kv_pool_blocks) * 16;
+    let words = |from: usize| -> String {
+        let mut prompt = String::new();
+        let mut i = from;
+        while larch.token_ids(&prompt).len() < 180 {
+            prompt.push_str(&format!("w{} ", i % 50));
+            i += 1;
+        }
+        prompt
+    };
+    let longest = larch.token_ids(&words(0)).len() as u64;
+    assert!(
+        2 * (longest + 8 + 96) > pool,
+        "pool {pool}, prompt {longest}"
+    );
+    let prompts: Vec<String> = (0..4).map(|i| words(i * 7)).collect();
+    let got = Workers::default().run(&larch, "", &prompts, &params(), |_| None);
+    assert!(got.iter().all(|(_, error)| error.is_none()), "{got:?}");
+    assert_eq!(got.len(), 4);
+    assert_eq!(most.load(Ordering::Relaxed), 1);
 }
 
 #[test]

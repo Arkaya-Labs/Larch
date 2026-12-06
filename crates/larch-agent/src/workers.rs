@@ -15,6 +15,7 @@ use std::{
 use larch::{EngineError, Finish, GenParams, Larch, SessionOptions, TextEvent, Timings, Usage};
 
 use crate::runtime::inference::{SeatAdmission, Seated};
+use crate::skills::read_papers::{self, TEMPLATE_TOKENS};
 
 /// One helper of a chat turn: a worker's share of a skill's work (a section, a paper), for the
 /// chat to show beside its progress line (`Agent::helpers`).
@@ -137,6 +138,28 @@ pub struct Answer {
     pub thinking: Option<String>,
 }
 
+/// Sessions of one group the KV pool holds at once, each at the group's longest first turn: the
+/// system prompt, the longest prompt and `max_tokens` (the whole window where it sets none). The
+/// window, grown to what the memory holds, no longer bounds a helper, so its group counts its own
+/// requests, as `read_papers::at_once` counts readers, and the engine preempts none for another.
+// ponytail: a retry's feedback and answer are not counted; count them if a run shows a retry giving
+// way
+fn pool_holds(larch: &Larch, system: &str, prompts: &[String], p: &GenParams) -> usize {
+    let tokens = |s: &str| larch.token_ids(s).len() as u64;
+    let d = larch.deployment();
+    let answer = match p.max_tokens {
+        0 => u64::from(d.ctx_max),
+        n => u64::from(n),
+    };
+    let longest = prompts.iter().map(|s| tokens(s)).max().unwrap_or(0);
+    let each = tokens(system) + longest + answer + TEMPLATE_TOKENS;
+    let all = Workers {
+        max_workers: usize::MAX,
+        prefix_cache: false,
+    };
+    read_papers::at_once(usize::MAX, all, u64::from(d.kv_pool_blocks), each)
+}
+
 impl Workers {
     /// The sessions `run` sends at once: one less than `max_workers`, so the user's chat always
     /// has a batch slot; with `max_workers` 1 there is none to spare, and one worker still runs.
@@ -148,7 +171,8 @@ impl Workers {
     /// for it, the answer to that feedback sent as the next user message of the same session.
     /// A retry is never checked again. With the answers comes the engine error that stopped the
     /// session, if any; a failed retry keeps the first answer. Up to `max_workers - 1` sessions
-    /// run at once, so the user's chat always has a batch slot. With `prefix_cache`, the system
+    /// run at once, so the user's chat always has a batch slot, and no more than the KV pool holds
+    /// at the longest prompt's first turn. With `prefix_cache`, the system
     /// prompt goes to the cache first and each session keeps its KV, which the cache needs, until
     /// its group is done and the session is dropped; when that first request fails, the sessions
     /// prefill it.
@@ -205,7 +229,7 @@ impl Workers {
     ) -> Vec<(Vec<Answer>, Option<EngineError>)> {
         tell(tasks, 0..prompts.len(), |_| HelperState::Queued);
         let seats = SeatAdmission::of(larch);
-        let n = seats.group(p.class, self.at_once());
+        let n = (seats.group(p.class, self.at_once())).min(pool_holds(larch, system, prompts, p));
         if self.prefix_cache && !system.is_empty() && !prompts.is_empty() {
             // An engine that fails it fails the sessions too, and they say so. `stop` cancels it
             // as it does the sessions, and a stop already set sends it not at all: a run stopped
