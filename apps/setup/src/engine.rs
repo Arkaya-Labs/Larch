@@ -74,8 +74,8 @@ fn run_inner(args: Vec<String>, send: &impl Fn(Msg) -> bool) -> Result<Value, Fa
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        // CREATE_NO_WINDOW: the engine is a console program inside a windowed one.
-        command.creation_flags(0x0800_0000);
+        // The engine is a console program inside a windowed one.
+        command.creation_flags(larch_setup::command::NO_WINDOW);
     }
     let mut child = command.spawn().map_err(Failure::new)?;
     let stdout = child.stdout.take().expect("piped stdout");

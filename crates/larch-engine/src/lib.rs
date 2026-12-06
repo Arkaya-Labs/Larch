@@ -19,7 +19,6 @@ mod sched;
 mod suffix;
 
 use std::fs::File;
-use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, sync_channel};
@@ -29,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use larch_kernels::{DType, Device, DeviceProps, Stream};
 pub use larch_model::RouterDeltas;
-use larch_model::gguf::{self, Gguf};
+use larch_model::gguf::{self, Gguf, ModelFile};
 use larch_model::projector::{ImagePixels, ProjectorConfig};
 use larch_model::vision::{IMAGE_TOKEN, Image, image_tokens};
 use larch_model::{ExpertPlan, Histogram, Model, ModelConfig, MoeCfg, Placement, Transformer};
@@ -690,11 +689,15 @@ pub struct EngineOptions {
     /// [`larch_kernels::CPU`] or a GPU ordinal.
     pub device: i32,
     pub max_context: u32,
-    /// Makes `max_context` a ceiling: a context the device cannot hold is halved at load, down to
-    /// this floor, as a projector's is, instead of refused. None (the default) loads
-    /// `max_context` as asked or refuses it. `larch serve` sets it when `--set max_context` did
-    /// not choose the context. A model that can move expert layers to host memory does that
-    /// first, so the halving only comes when that is not enough.
+    /// Leaves the context to the load, as a projector's is: the weights are placed for
+    /// `max_context`, then the load takes the largest context up to the model's own (at most the
+    /// knob's maximum) that the memory left holds, halving from there, past `max_context` only
+    /// where that keeps the decode graphs and the host experts' streaming pool; a device that
+    /// cannot hold `max_context` halves it down to this floor instead of refusing. None (the
+    /// default) loads `max_context` as asked or refuses it. `larch serve` sets it when `--set
+    /// max_context` did not choose the context. A model that can move expert layers to host
+    /// memory does that for `max_context` first, so the halving below it only comes when that is
+    /// not enough.
     pub context_floor: Option<u32>,
     pub kv_pool_fraction: f32,
     /// The KV pool's pages: `DType::F16` (the default), or `DType::Q8_0`, 8 bits a value and an f16
@@ -1447,12 +1450,9 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
     // ponytail: a second header parse (the loader parses it too); take the bytes from the model
     // once larch-model exposes them, or sooner if the parse shows in the start-to-Ready time.
     let path = opts.model.clone();
-    let file = File::open(&path).map_err(|_| LoadError::Io)?;
-    let len = file.metadata().map_err(|_| LoadError::Io)?.len();
-    // The streaming pool reads host experts through a map of this file: where the platform or the
-    // filesystem cannot map it, the model builds no pool, so the plan pays nothing for one.
-    let maps = larch_kernels::Mmap::map(&file).is_ok();
-    let header = Gguf::read(BufReader::new(file), len)?;
+    let (file, header) = ModelFile::open(&path)?;
+    let len = file.len();
+    let maps = streams(&file);
     let c = ModelConfig::from_gguf(&header)?;
     let weights = match &plain {
         Some((_, w, _)) => w.clone(),
@@ -1585,7 +1585,7 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
         // layers' (`stream_pool_want`), so the plan never reserves less than the model asks.
         // A per-expert attempt plans without it (the split layers stream nothing); the whole
         // layers after one that does not load have it back where the cache was not asked for.
-        let hybrid_moe = c.arch == larch_model::Arch::Qwen35Moe;
+        let hybrid_moe = c.arch.hybrid_moe();
         let cache = expert_cache(
             env.as_deref(),
             hybrid_moe && before.backend == larch_kernels::Backend::Cuda,
@@ -2165,6 +2165,14 @@ const PROFILES: &[(u64, u64, &[u8])] = &[(
     include_bytes!("../../../bench/routes/m13.experts"),
 )];
 
+/// Whether the streaming pool can read `file`'s host experts: through a map of the file, which a
+/// platform or filesystem may refuse (the model then builds no pool, so the plan pays nothing for
+/// one); a split model's pool reads its pinned host copy alone.
+fn streams(file: &ModelFile) -> bool {
+    file.file()
+        .is_none_or(|f| larch_kernels::Mmap::map(f).is_ok())
+}
+
 /// FNV-1a of a GGUF's header, its first `header_len` bytes (to the data section): with the file's
 /// length, what tells a shipped profile's model file from another without reading the weights.
 fn header_id(path: &Path, header_len: u64) -> Option<u64> {
@@ -2328,10 +2336,8 @@ pub(crate) struct DocTerms {
 impl DocTerms {
     /// Reads `opts.model`'s header, once per load ([`document_plan`] runs from the result).
     pub(crate) fn read(opts: &EngineOptions) -> Result<Self, LoadError> {
-        let file = File::open(&opts.model).map_err(|_| LoadError::Io)?;
-        let len = file.metadata().map_err(|_| LoadError::Io)?.len();
-        let maps = larch_kernels::Mmap::map(&file).is_ok();
-        let header = Gguf::read(BufReader::new(file), len)?;
+        let (file, header) = ModelFile::open(&opts.model)?;
+        let maps = streams(&file);
         let c = ModelConfig::from_gguf(&header)?;
         let moe = MoeCfg::from_gguf(&header, c.arch)?;
         let weights = Weights::of(&header);
@@ -2400,12 +2406,7 @@ fn document_plan(
     };
     terms(0, fit::DOC_SLOTS)?;
     let routers = routers_bytes(c, moe);
-    let swing = load_check_need(
-        before.backend,
-        c.arch == larch_model::Arch::Qwen35Moe,
-        false,
-        0,
-    );
+    let swing = load_check_need(before.backend, c.arch.hybrid_moe(), false, 0);
     // The terms only fail on the header, which the call above read; a failure there is no fit.
     // A hybrid's graph seats stop at its state slots, as the loader's `seats_of` has it.
     let reserve = |ctx, slots| {

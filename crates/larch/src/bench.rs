@@ -5,7 +5,7 @@
 
 use std::{
     collections::BTreeMap,
-    fs::{self, File},
+    fs,
     io::{self, BufRead, BufReader, Read, Write},
     net::TcpStream,
     path::{Path, PathBuf},
@@ -21,7 +21,10 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, ValueEnum};
 use larch_engine::{EngineEvent, EngineHandle, EngineOptions, OnFault, Request, TelemetryTier};
-use larch_model::{ChatTemplate, Message, Tokenizer, gguf::Gguf};
+use larch_model::{
+    ChatTemplate, Message, Tokenizer,
+    gguf::{Gguf, ModelFile},
+};
 use larch_records::{
     Authority, Cause, EngineSample, KnobReply, KnobRequest, Phase, ReadFrom, Record, knob_id,
     knob_spec,
@@ -811,9 +814,7 @@ fn check(opts: &Options) -> Result<(Workload, Option<WorkloadFile>)> {
 /// `larch bench`: loads the model (larch) or only its vocabulary (an HTTP engine), then runs `opts`.
 pub fn run(opts: Options, out: &mut impl Write) -> Result<()> {
     check(&opts)?;
-    let file = File::open(&opts.model).with_context(|| opts.model.display().to_string())?;
-    let len = file.metadata()?.len();
-    let g = Gguf::read(BufReader::new(file), len)?;
+    let (_, g) = ModelFile::open(&opts.model).with_context(|| opts.model.display().to_string())?;
     let engine = match opts.engine {
         EngineKind::Larch => {
             let mut e = engine_options(&opts)?;

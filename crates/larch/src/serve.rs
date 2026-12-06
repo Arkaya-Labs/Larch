@@ -16,6 +16,7 @@
 //! export ANTHROPIC_DEFAULT_OPUS_MODEL=larch ANTHROPIC_DEFAULT_SONNET_MODEL=larch \
 //!        ANTHROPIC_DEFAULT_HAIKU_MODEL=larch   # any name: the server runs the model it loaded
 //! export CLAUDE_CODE_ATTRIBUTION_HEADER=0   # keeps the attribution block out of the prompt
+//! export CLAUDE_CODE_MAX_CONTEXT_TOKENS=32768   # /v1/models' context_length: compacts in time
 //! claude
 //! ```
 //!
@@ -39,7 +40,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use clap::Args;
 use larch_engine::ImageSpan;
@@ -69,11 +70,13 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 /// The longest a stream stays silent while its request waits, prefills or holds back a call: agent
 /// clients abort a stream idle for long (Claude Code's watchdog), and a ping is bytes on the wire.
 const PING: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
-/// The context `larch serve` asks for when `--set max_context` does not choose one: room for an
-/// agent client's system prompt, tools and a working conversation. On the 35B MoE on a 24 GB Mac
-/// it fits with every expert layer on the GPU; 64k moves seven to host memory (27 Nov 2026). A
-/// MoE model short of memory moves expert layers to host memory before the context halves, so on
-/// a smaller GPU it can cost decode speed; `--set max_context=8192` keeps the old plan.
+/// The context `larch serve` places the weights for when `--set max_context` does not choose one:
+/// room for an agent client's system prompt, tools and a working conversation. It is not a cap:
+/// the load grows the context to the model's own where the memory left holds more
+/// ([`larch_engine::EngineOptions::context_floor`]). A MoE model short of memory moves expert
+/// layers to host memory for this much, so on a smaller GPU it can cost decode speed (the 35B MoE
+/// on a 24 GB Mac fits it with every expert layer on the GPU; 64k would move seven, 27 Nov 2026);
+/// past it the context only takes memory no layer needs. `--set max_context=8192` keeps the old plan.
 const SERVE_CONTEXT: u32 = 32_768;
 /// The most parked KV serve keeps on disk ([`larch_engine::EngineOptions::kv_spill_bytes`]): its
 /// 16 conversations at the 35B's 32k context in f16 pages are 10.7 GB, so the oldest of a full
@@ -189,8 +192,10 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
         load.prefix_cache_blocks = usize::MAX;
     }
     // Agent clients send 10-20k tokens before the conversation starts (Claude Code's first
-    // request is ~12k), past the engine's 8,192. Without `--set max_context`, serve asks for
-    // SERVE_CONTEXT as a ceiling the load halves down to the engine's default until it fits.
+    // request is ~12k), past the engine's 8,192. Without `--set max_context`, serve leaves the
+    // context to the load: it places the weights for SERVE_CONTEXT, grows the context to the
+    // model's own with the memory left, and halves down to the engine's default where even
+    // SERVE_CONTEXT does not fit.
     if !(load.knob_overrides.iter()).any(|(k, _)| *k == knob_id::MAX_CONTEXT) {
         load.context_floor = Some(load.max_context);
         load.max_context = SERVE_CONTEXT.max(load.max_context);
@@ -210,7 +215,17 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
     load.decode_share = Some(0.0);
     // Bound before the weights load, so a taken port fails at once: under the supervisor a bind
     // that failed after the load would reload the whole model on every restart.
-    let listener = TcpListener::bind((opts.host.as_str(), opts.port))?;
+    let listener = TcpListener::bind((opts.host.as_str(), opts.port)).map_err(|e| {
+        let addr = format!("{}:{}", opts.host, opts.port);
+        match e.kind() {
+            io::ErrorKind::AddrInUse => anyhow!(
+                "{addr} is in use (another larch serve, or another server): stop it or pass --port"
+            ),
+            _ => anyhow::Error::new(e).context(format!("listening on {addr}")),
+        }
+    })?;
+    // The weights can take a minute to read; say what is happening until the ready line.
+    writeln!(err, "larch: loading {}", load.model.display())?;
     let larch = Larch::load(load)?;
     let rejected: Vec<_> = larch
         .rejected_overrides()
@@ -834,7 +849,11 @@ fn handle(server: &Server, conn: TcpStream) -> io::Result<()> {
             "request head too large or incomplete",
         );
     };
-    let api = if head.path.starts_with("/v1/messages") {
+    // Clients differ on whether their base URL ends in /v1 (llama-server and vLLM answer both) and
+    // some add a trailing slash: the routes are matched without either.
+    let path = head.path.trim_end_matches('/');
+    let path = path.strip_prefix("/v1").unwrap_or(path);
+    let api = if path.starts_with("/messages") {
         Api::Anthropic
     } else {
         Api::OpenAi
@@ -845,7 +864,7 @@ fn handle(server: &Server, conn: TcpStream) -> io::Result<()> {
     if head.length > MAX_BODY {
         return error(&mut out, api, 413, "request body too large");
     }
-    let route = (head.method.as_str(), head.path.as_str());
+    let route = (head.method.as_str(), path);
     // Probes hold no data and need no key. The key is checked before the body is read, so a
     // client without it never makes the server hold a body.
     let open = route == ("GET", "/health");
@@ -878,15 +897,32 @@ fn handle(server: &Server, conn: TcpStream) -> io::Result<()> {
     let mut body = vec![0; head.length];
     reader.read_exact(&mut body)?;
     let result = match route {
+        // A browser pointed at the server, or a client's probe of its base URL.
+        ("GET", "") => {
+            let base = format!("http://{}", head.host.as_deref().unwrap_or("127.0.0.1"));
+            let text = format!(
+                "larch serve is running {}.\nOpenAI clients: base URL {base}/v1\nAnthropic \
+                 clients: base URL {base}\n",
+                server.name
+            );
+            send(&mut out, 200, "text/plain; charset=utf-8", text.as_bytes()).map_err(Fail::Io)
+        }
         ("GET", "/health") => health(server, &mut out).map_err(Fail::Io),
-        ("GET", "/v1/models") => respond(&mut out, 200, &models(server)).map_err(Fail::Io),
+        ("GET", "/models") => respond(&mut out, 200, &models(server)).map_err(Fail::Io),
+        // OpenAI's retrieve: whatever the name, the one model this server runs.
+        ("GET", p) if p.starts_with("/models/") => {
+            respond(&mut out, 200, &models(server)["data"][0]).map_err(Fail::Io)
+        }
         ("GET", "/api/status") => respond(&mut out, 200, &server.status()).map_err(Fail::Io),
-        ("POST", "/v1/chat/completions") => chat(server, &body, &conn, &mut out),
-        ("POST", "/v1/completions") => completions(server, &body, &conn, &mut out),
-        ("POST", "/v1/messages") => messages(server, &body, &conn, &mut out),
-        ("POST", "/v1/messages/count_tokens") => count_tokens(server, &body, &mut out),
-        ("POST", "/v1/responses") => responses(server, &body, &conn, &mut out),
-        (method, path) => Err(Fail::Status(404, format!("no route for {method} {path}"))),
+        ("POST", "/chat/completions") => chat(server, &body, &conn, &mut out),
+        ("POST", "/completions") => completions(server, &body, &conn, &mut out),
+        ("POST", "/messages") => messages(server, &body, &conn, &mut out),
+        ("POST", "/messages/count_tokens") => count_tokens(server, &body, &mut out),
+        ("POST", "/responses") => responses(server, &body, &conn, &mut out),
+        (method, _) => Err(Fail::Status(
+            404,
+            format!("no route for {method} {}", head.path),
+        )),
     };
     match result {
         Ok(()) => Ok(()),
@@ -1082,6 +1118,14 @@ fn body<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Result<T, Fail> {
     serde_json::from_slice(body).map_err(|e| bad(format!("invalid request: {e}")))
 }
 
+/// A field's default when it is null as when it is absent: clients and SDKs send `"tools": null`,
+/// `"stream": null` or an assistant message's `"tool_calls": null` for "not given".
+fn or_default<'de, D: serde::Deserializer<'de>, T: Default + Deserialize<'de>>(
+    d: D,
+) -> Result<T, D::Error> {
+    Ok(Option::deserialize(d)?.unwrap_or_default())
+}
+
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Stop {
@@ -1101,7 +1145,7 @@ impl Stop {
 
 #[derive(Deserialize)]
 struct StreamOptions {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     include_usage: bool,
 }
 
@@ -1109,7 +1153,7 @@ struct StreamOptions {
 #[derive(Deserialize)]
 struct ChatIn {
     messages: Vec<MessageIn>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     stream: bool,
     stream_options: Option<StreamOptions>,
     max_tokens: Option<u32>,
@@ -1118,11 +1162,11 @@ struct ChatIn {
     top_p: Option<f32>,
     seed: Option<u64>,
     stop: Option<Stop>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     tools: Vec<Value>,
     tool_choice: Option<Value>,
     n: Option<u32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     logprobs: bool,
     frequency_penalty: Option<f32>,
     presence_penalty: Option<f32>,
@@ -1134,7 +1178,7 @@ struct ChatIn {
     /// Ollama's: `false` turns thinking off; `true` or an effort turns it on.
     think: Option<Value>,
     /// llama-server's: run to the cap, past the model's end of turn ([`GenParams::ignore_eos`]).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     ignore_eos: bool,
 }
 
@@ -1155,15 +1199,15 @@ struct MessageIn {
     role: String,
     #[serde(default)]
     content: Value,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     tool_calls: Vec<CallIn>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     tool_call_id: String,
 }
 
 #[derive(Deserialize)]
 struct CallIn {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     id: String,
     function: FunctionIn,
 }
@@ -1497,7 +1541,7 @@ fn chat(server: &Server, raw: &[u8], conn: &TcpStream, out: &mut &TcpStream) -> 
 #[derive(Deserialize)]
 struct CompletionIn {
     prompt: Value,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     stream: bool,
     stream_options: Option<StreamOptions>,
     max_tokens: Option<u32>,
@@ -1507,13 +1551,13 @@ struct CompletionIn {
     stop: Option<Stop>,
     n: Option<u32>,
     logprobs: Option<Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     echo: bool,
     suffix: Option<Value>,
     frequency_penalty: Option<f32>,
     presence_penalty: Option<f32>,
     /// As [`ChatIn::ignore_eos`].
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     ignore_eos: bool,
 }
 
@@ -1652,15 +1696,15 @@ struct MessagesIn {
     /// `{"type": "json_schema", "schema": ...}`.
     output_config: Option<Value>,
     output_format: Option<Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     stop_sequences: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     stream: bool,
     temperature: Option<f32>,
     top_p: Option<f32>,
     top_k: Option<u32>,
     /// As [`ChatIn::ignore_eos`].
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     ignore_eos: bool,
 }
 
@@ -1669,7 +1713,7 @@ struct MessagesIn {
 struct PromptIn {
     messages: Vec<AnthropicIn>,
     system: Option<Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     tools: Vec<ToolIn>,
     tool_choice: Option<Value>,
     /// `{"type": "enabled" | "adaptive" | "disabled"}`; unset is no thinking, as in Anthropic's API.
@@ -1701,7 +1745,7 @@ struct AnthropicIn {
 #[derive(Deserialize)]
 struct ToolIn {
     name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     description: String,
     #[serde(default)]
     input_schema: Value,
@@ -2042,13 +2086,13 @@ struct ResponsesIn {
     input: Value,
     instructions: Option<String>,
     /// The flat function shape: `{"type": "function", "name", "description", "parameters"}`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     tools: Vec<Value>,
     tool_choice: Option<Value>,
     max_output_tokens: Option<u32>,
     temperature: Option<f32>,
     top_p: Option<f32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     stream: bool,
     /// Its `effort` `none` turns thinking off; any other effort turns it on.
     reasoning: Option<Value>,
@@ -2056,7 +2100,7 @@ struct ResponsesIn {
     text: Option<Value>,
     previous_response_id: Option<Value>,
     /// As [`ChatIn::ignore_eos`].
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     ignore_eos: bool,
 }
 
@@ -3026,6 +3070,37 @@ mod tests {
             chunks.last().unwrap()["usage"]["completion_tokens"],
             completion
         );
+    }
+
+    /// A base URL without /v1 or with a trailing slash reaches the same routes, the root says what
+    /// runs there, a model is retrieved by any name, and a null field is an absent one.
+    #[test]
+    fn clients_reach_the_routes_however_they_spell_them() {
+        let f = Fixture::new(None, Duration::ZERO);
+        let (status, body) = f.call("GET", "/", "", "");
+        assert_eq!(status, 200);
+        assert!(body.contains("/v1"), "{body}");
+        assert_eq!(f.call("GET", "/models", "", "").0, 200);
+        let (status, body) = f.call("GET", "/v1/models/anything", "", "");
+        assert_eq!((status, json(&body)["id"].clone()), (200, json!("fake")));
+        let req = json!({
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "hello", "tool_calls": null},
+                {"role": "user", "content": "again"},
+            ],
+            "tools": null, "stream": null, "stop": null, "logprobs": null,
+        });
+        for path in ["/chat/completions", "/v1/chat/completions/"] {
+            f.say("Hello there");
+            let (status, body) = f.post(path, &req);
+            assert_eq!(status, 200, "{path}: {body}");
+            assert_eq!(
+                json(&body)["choices"][0]["message"]["content"],
+                "Hello there"
+            );
+        }
+        assert_eq!(f.call("GET", "/v1/nothing", "", "").0, 404);
     }
 
     #[test]
@@ -5023,7 +5098,7 @@ mod tests {
     /// (all of it on a hybrid model, which resumes from the recurrent state parked there), and
     /// answers at temperature 0 as a server that never saw the conversation does.
     fn conversations_reuse_their_own_prompts(arch: larch_model::Arch) {
-        let hybrid = arch == larch_model::Arch::Qwen35;
+        let hybrid = arch.hybrid();
         let (larch, tokenizer) = tiny_model(arch);
         let f = Fixture::serving(larch, tokenizer);
         let all = [claude_code_steps(), mini_swe_steps(), openai_tool_steps()];
@@ -5152,6 +5227,8 @@ mod tests {
     #[test]
     fn hybrid_conversations_reuse_their_own_prompts() {
         conversations_reuse_their_own_prompts(larch_model::Arch::Qwen35);
+        // Qwen 4: its n-gram context and its sparse attention's index (in the KV pool) resume too.
+        conversations_reuse_their_own_prompts(larch_model::Arch::Qwen4);
     }
 
     /// After a burst of parallel conversations past the cap, the next request trims the idle

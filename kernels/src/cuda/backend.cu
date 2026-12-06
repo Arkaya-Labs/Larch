@@ -702,6 +702,14 @@ static const vv_ops table = {
     .fused_attn_in = cuda::fused_attn_in,
 #endif
     .draft_conv = cuda::draft_conv,
+    .hc_norm = cuda::hc_norm,
+    .silu = cuda::silu,
+    .hc_mix = cuda::hc_mix,
+    .hc_post = cuda::hc_post,
+    .ple_gate = cuda::ple_gate,
+    .qsa_write = cuda::qsa_write,
+    .qsa_pool = cuda::qsa_pool,
+    .qsa_attn = cuda::qsa_attn,
 };
 
 const vv_ops* vv_cuda_ops() { return &table; }
