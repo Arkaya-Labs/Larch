@@ -1789,14 +1789,6 @@ impl Loaded {
                 let width = Projector::width(path)?;
                 let model = Projector::load(path, dev, s, width)?;
                 let config = model.config();
-                // CUDA's attn_full is 64 wide only: refused here, so the app loads the model alone,
-                // not at the warm-up's encode, which would fault the engine.
-                if let ProjectorConfig::Qwen(c) = config
-                    && props.backend == KBackend::Cuda
-                    && c.n_embd / c.n_head != 64
-                {
-                    return Err(LoadError::Backend(KError::Unsupported.code()));
-                }
                 let row = u64::from(width) * 4;
                 let unit = u64::from(config.max_unit_rows()) * row;
                 let slots = match config {
