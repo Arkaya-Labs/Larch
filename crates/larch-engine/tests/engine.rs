@@ -1182,16 +1182,32 @@ fn conversations_past_the_pool_run_on_from_spilled_kv() {
     }
 }
 
-/// Two chats on a pool that holds one and a half of their answers, dense and hybrid: the newer
-/// gives way mid-answer, its KV (and a hybrid's state) copied out of the pool to disk, and goes on
-/// from there with nothing computed again; each answers as it does alone.
+/// Two chats on a pool that holds one and a half of their answers, dense and hybrid, and a hybrid
+/// with its MTP block drafting: the newer gives way mid-answer, its KV (and a hybrid's state)
+/// copied out of the pool to disk, and goes on from there with nothing computed again; each
+/// answers as it does alone, so a drafter's own context is right after the copy comes back.
 #[test]
 fn a_chat_that_gives_way_goes_on_from_its_copied_kv() {
-    for arch in [Arch::Llama, Arch::Qwen35, Arch::Qwen35Moe] {
-        let name = format!("larch-engine-copy-out-{arch:?}-{}.gguf", std::process::id());
+    for (arch, mtp) in [
+        (Arch::Llama, false),
+        (Arch::Qwen35, false),
+        (Arch::Qwen35Moe, false),
+        (Arch::Qwen35, true),
+    ] {
+        let name = format!(
+            "larch-engine-copy-out-{arch:?}-{mtp}-{}.gguf",
+            std::process::id()
+        );
         let path = std::env::temp_dir().join(name);
-        std::fs::write(&path, tiny::gguf(arch, 3)).unwrap();
+        let file = match mtp {
+            true => tiny::gguf_mtp(arch, 3),
+            false => tiny::gguf(arch, 3),
+        };
+        std::fs::write(&path, file).unwrap();
         let mut opts = EngineOptions::new(path.clone(), CPU);
+        if mtp {
+            opts.drafter = Some("mtp".into());
+        }
         // The CPU pool holds max_context a seat: 64 tokens for the one seat it loads with, which
         // two seats then share, each answer taking 60 past a one-block prompt.
         opts.max_context = 64;
