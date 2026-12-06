@@ -496,12 +496,18 @@ impl Server {
     }
 }
 
-/// The conversations [`Convs`] keeps an engine session for: past it, one-shot requests go first,
-/// then the least recently used. Each keeps its host-side history; its KV and a hybrid model's state stay in the engine's pool and
+/// The conversations [`Convs`] keeps an engine session for: past it, short ones go first (an
+/// agent's one-shot side requests, such as a command check or a title), then the least recently
+/// used. Each keeps its host-side history; its KV and a hybrid model's state stay in the engine's pool and
 /// state slots (a state whose slot another needs moves to host memory), which the engine reclaims
 /// least recently parked first, a conversation awaiting its tool results last, when it needs the
 /// room.
-const CONVERSATIONS: usize = 16;
+const CONVERSATIONS: usize = 32;
+/// A conversation this short costs about two seconds of prefill to read again on a 35B MoE, so it
+/// goes before a longer one, which is a main agent or a sub-agent under way: in a replay of two
+/// main agents with three sub-agents each, dropping by turn count instead dropped the second
+/// wave's sub-agents after their first answer, and they read 54,906 tokens again (6 Dec 2026).
+const SHORT_CONVERSATION: usize = 2_048;
 
 /// A conversation's engine session and the prompt history its kept KV holds.
 struct Conv {
@@ -512,9 +518,6 @@ struct Conv {
     /// Its last prompt up to the history end: what this conversation's next request starts with.
     history: Vec<u32>,
     used: u64,
-    /// The turns submitted on it: one is a one-shot request so far (an agent's side request, such
-    /// as a command check or a title), which goes before a conversation that went on.
-    turns: u32,
     /// Picked by a request that has not submitted yet.
     reserved: bool,
 }
@@ -581,7 +584,6 @@ impl Convs {
                 id: 0,
                 history: Vec::new(),
                 used: 0,
-                turns: 0,
                 reserved: false,
             });
             self.list.len() - 1
@@ -602,22 +604,24 @@ impl Convs {
         match kept {
             Some((id, history)) => {
                 (c.id, c.history, c.used) = (id, history, self.clock);
-                c.turns += 1;
             }
             // A failed submit leaves the KV as it was; a conversation it opened goes again, so a
             // rejected request never retires a kept one.
             None if c.used == 0 => drop(self.list.swap_remove(at)),
             None => {}
         }
-        // Past the cap after a burst of parallel requests, the idle ones go: one-shots first, so
+        // Past the cap after a burst of parallel requests, the idle ones go: short ones first, so
         // a main agent waiting out its sub-agents' side requests keeps its history, then the
-        // oldest. A one-shot that goes on past its turn then stays as a conversation would.
+        // oldest.
         // ponytail: a conversation awaiting its tool results is not told apart here; the engine
         // reclaims its parked KV last. Track it here if a measured agent loses one to the cap.
         while self.list.len() > CONVERSATIONS
             && let Some(old) = (0..self.list.len())
                 .filter(|&i| !self.list[i].reserved && !self.list[i].session.busy())
-                .min_by_key(|&i| (self.list[i].turns > 1, self.list[i].used))
+                .min_by_key(|&i| {
+                    let c = &self.list[i];
+                    (c.history.len() > SHORT_CONVERSATION, c.used)
+                })
         {
             self.list.swap_remove(old);
         }
@@ -5282,28 +5286,40 @@ mod tests {
     }
 
     /// A main agent's conversation waits out its sub-agents' turns and their one-shot side
-    /// requests (a command check, a title): past the cap, the one-shots go first, oldest first,
-    /// and the conversations that went on past a turn stay, however long they waited.
+    /// requests (a command check, a title), and a sub-agent waits for its first tool result:
+    /// past the cap, the short one-shots go first, oldest first, and the long conversations stay,
+    /// however long they waited and however few turns they ran.
     #[test]
     fn one_shot_requests_give_way_before_a_conversation_that_goes_on() {
         let (larch, _) = tiny_model(larch_model::Arch::Qwen35);
         let mut convs = Convs::default();
-        let main = convs.pick(&larch, &[1, 2]);
-        convs.done(&main, Some((main.id(), vec![1])));
-        let again = convs.pick(&larch, &[1, 2, 3]);
+        let long = |first: u32| -> Vec<u32> {
+            let mut h = vec![first];
+            h.resize(SHORT_CONVERSATION + 1, 7);
+            h
+        };
+        let main = convs.pick(&larch, &long(1));
+        convs.done(&main, Some((main.id(), long(1))));
+        let mut next = long(1);
+        next.push(8);
+        let again = convs.pick(&larch, &next);
         assert!(Arc::ptr_eq(&again, &main), "the main agent's second turn");
-        convs.done(&main, Some((main.id(), vec![1, 2, 3])));
+        convs.done(&main, Some((main.id(), next)));
+        let sub = convs.pick(&larch, &long(2));
+        convs.done(&sub, Some((sub.id(), long(2))));
         for i in 0..CONVERSATIONS as u32 + 3 {
             let side = convs.pick(&larch, &[100 + i, 100 + i]);
             convs.done(&side, Some((side.id(), vec![100 + i])));
         }
         assert_eq!(convs.list.len(), CONVERSATIONS);
+        for (agent, what) in [(&main, "main agent"), (&sub, "sub-agent")] {
+            assert!(
+                (convs.list.iter()).any(|c| Arc::ptr_eq(&c.session, agent)),
+                "the {what}'s conversation went for a one-shot"
+            );
+        }
         assert!(
-            (convs.list.iter()).any(|c| Arc::ptr_eq(&c.session, &main)),
-            "the main agent's conversation went for a one-shot"
-        );
-        assert!(
-            (convs.list.iter()).all(|c| c.history[0] == 1 || c.history[0] >= 104),
+            (convs.list.iter()).all(|c| c.history[0] <= 2 || c.history[0] >= 105),
             "the oldest one-shots went"
         );
     }
