@@ -134,8 +134,9 @@ static std::vector<op> with_bad_pools(std::vector<op> ops) {
   for (size_t i = 0, n = ops.size(); i < n; ++i) {
     const bool pooled = std::any_of(ops[i].args.begin(), ops[i].args.end(), [](const arg& a) { return a.free == POOL; });
     if (ops[i].bad || !pooled) continue;
-    // The index ops read one head of the pool's rows, of any count: three heads are no fault there.
-    const bool one_head = ops[i].name.rfind("qsa_write", 0) == 0 || ops[i].name.rfind("qsa_pool", 0) == 0;
+    // The index ops and qsa_select read one head of the pool's rows, of any count: three heads are no fault there.
+    const bool one_head = ops[i].name.rfind("qsa_write", 0) == 0 || ops[i].name.rfind("qsa_pool", 0) == 0 ||
+                          ops[i].name.rfind("qsa_select", 0) == 0;
     for (const auto& [what, rule] : rules) {
       if (one_head && std::string(what) == "n_kv_heads 3") continue;
       op o = ops[i];
@@ -466,6 +467,54 @@ static const std::vector<op> OPS = with_bad_pools({
      {{{1, 2, 32}, F16}, {{1, 1, 32}, F16}, {{1}, F16, 0, POOL}, {{1, 1}, I32}, {{1}, I32, 1}, {{1, 2, 32}, F16}},
      [](larch_stream* s, const larch_tensor* const* t) {
        return larch_qsa_attn(s, t[0], t[1], pool(t[2]), pool(t[2]), 0, t[3], nullptr, t[4], 0, 2, 0.35f, t[5]);
+     },
+     true},
+    // QSA in two steps: the plane on pool_now's slots (its 1 kv head of 32 holds the pooled keys), top 2 blocks of 4;
+    // located rows at position 0 have no complete block, so every entry is -1.
+    {"qsa_select",
+     {{{1, 1, 32}, F16, 0, DIM1}, {{1}, F16, 0, POOL}, {{1, 1}, I32, 0, DIM1}, {{1}, I32, 1}, {{1, 2}, I32}},
+     [](larch_stream* s, const larch_tensor* const* t) {
+       return lacking(larch_qsa_select(s, t[0], pool(t[1]), 0, t[2], nullptr, t[3], 4, 2, t[4]));
+     }},
+    {"qsa_select, spans",
+     {{{2, 1, 32}, F16, 0, DIM1}, {{1}, F16, 0, POOL}, {{1, 1}, I32, 0, DIM1}, {{1}, I32}, {{1}, I32, 2},
+      {{2, 2}, I32}},
+     [](larch_stream* s, const larch_tensor* const* t) {
+       return lacking(larch_qsa_select(s, t[0], pool(t[1]), 0, t[2], t[3], t[4], 4, 2, t[5]));
+     }},
+    {"qsa_select, head past the plane's",
+     {{{1, 1, 32}, F16}, {{1}, F16, 0, POOL}, {{1, 1}, I32}, {{1}, I32, 1}, {{1, 2}, I32}},
+     [](larch_stream* s, const larch_tensor* const* t) {
+       return larch_qsa_select(s, t[0], pool(t[1]), 1, t[2], nullptr, t[3], 4, 2, t[4]);
+     },
+     true},
+    {"qsa_select, block 0", {{{1, 1, 32}, F16}, {{1}, F16, 0, POOL}, {{1, 1}, I32}, {{1}, I32, 1}, {{1, 2}, I32}},
+     [](larch_stream* s, const larch_tensor* const* t) {
+       return larch_qsa_select(s, t[0], pool(t[1]), 0, t[2], nullptr, t[3], 0, 2, t[4]);
+     },
+     true},
+    {"qsa_attn_located",
+     {{{1, 2, 32}, F16}, {{1}, F16, 0, POOL}, {{1, 2}, I32, -1}, {{1, 1}, I32, 0, DIM1}, {{1}, I32, 1},
+      {{1, 2, 32}, F16}},
+     [](larch_stream* s, const larch_tensor* const* t) {
+       return lacking(larch_qsa_attn_located(s, t[0], pool(t[1]), t[2], t[3], nullptr, t[4], 4, 2, 0.35f, t[5]));
+     }},
+    {"qsa_attn_located, spans",
+     {{{2, 2, 32}, F16}, {{1}, F16, 0, POOL}, {{2, 2}, I32, -1}, {{1, 1}, I32, 0, DIM1}, {{1}, I32}, {{1}, I32, 2},
+      {{2, 2, 32}, F16}},
+     [](larch_stream* s, const larch_tensor* const* t) {
+       return lacking(larch_qsa_attn_located(s, t[0], pool(t[1]), t[2], t[3], t[4], t[5], 4, 2, 0.35f, t[6]));
+     }},
+    {"qsa_attn_located, block not dividing block_tokens",
+     {{{1, 2, 32}, F16}, {{1}, F16, 0, POOL}, {{1, 2}, I32, -1}, {{1, 1}, I32}, {{1}, I32, 1}, {{1, 2, 32}, F16}},
+     [](larch_stream* s, const larch_tensor* const* t) {
+       return larch_qsa_attn_located(s, t[0], pool(t[1]), t[2], t[3], nullptr, t[4], 3, 2, 0.35f, t[5]);
+     },
+     true},
+    {"qsa_attn_located, an entry where the row has no block",
+     {{{1, 2, 32}, F16}, {{1}, F16, 0, POOL}, {{1, 2}, I32, 0}, {{1, 1}, I32}, {{1}, I32, 1}, {{1, 2, 32}, F16}},
+     [](larch_stream* s, const larch_tensor* const* t) {
+       return larch_qsa_attn_located(s, t[0], pool(t[1]), t[2], t[3], nullptr, t[4], 4, 2, 0.35f, t[5]);
      },
      true},
     {"add", {{{1, 256}, F32}, {{1, 256}, F16}, {{1, 256}, F32}},

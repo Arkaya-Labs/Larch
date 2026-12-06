@@ -485,12 +485,176 @@ static void sparse_attention_prefill() {
   }
 }
 
+// larch_qsa_attn in two steps (select, then attention over located blocks), on sparse_attention's shapes: the picks
+// from an index plane of the pooled keys alone (pages of 4 blocks in reverse order, this layer's head beside another
+// layer's) located at their table slots give larch_qsa_attn's rows bit for bit, every row of the span; and decode rows
+// whose blocks sit only in other slots (their table slots hold other values) give larch_qsa_attn's decode rows bit for
+// bit. A device without the two entries skips this (they may be lacking on a GPU).
+static void sparse_attention_located() {
+  rng g(29);
+  const int64_t slots_n = PAGE * PAGES, NB = LEN / BLOCK;
+  std::vector<int32_t> table(static_cast<size_t>(PAGES));
+  for (int64_t i = 0; i < PAGES; ++i) table[size_t(i)] = int32_t(PAGES - 1 - i);
+  const auto slot = [&](int64_t p) { return table[size_t(p / PAGE)] * PAGE + p % PAGE; };
+  const size_t kv_bytes = size_t(slots_n * KVH * HD * 2);
+  larch_kv_pool pool = {buffer(nullptr, kv_bytes), buffer(nullptr, kv_bytes), uint32_t(PAGES), uint32_t(PAGE), 1,
+                        uint32_t(KVH), uint32_t(HD), LARCH_F16, 0};
+  larch_kv_pool index = {buffer(nullptr, size_t(slots_n * 2 * IHD * 2)), buffer(nullptr, size_t(slots_n * 2 * IHD * 2)),
+                         uint32_t(PAGES), uint32_t(PAGE), 1, 2, uint32_t(IHD), LARCH_F16, 0};
+  std::vector<int32_t> slots(static_cast<size_t>(LEN));
+  for (int64_t p = 0; p < LEN; ++p) slots[size_t(p)] = int32_t(slot(p));
+  const larch_tensor slot_t = i32({LEN}, slots);
+  hvals k = f16({LEN, KVH, HD}, g, -1, 1), v = f16({LEN, KVH, HD}, g, -1, 1), raw = f16({LEN, 1, IHD}, g, -1, 1),
+        other = f16({LEN, 1, IHD}, g, 3, 5);
+  OK(larch_kv_write(st, &k.t, &v.t, &slot_t, &pool));
+  OK(larch_qsa_write(st, &index, HEAD, BLOCK, &raw.t, nullptr, &slot_t));
+  const std::vector<float> kn = floats(size_t(IHD), g, 0.5f, 1.5f);
+  const larch_tensor kn_t = f32({IHD}, kn);
+  const larch_tensor pooled = tensor(LARCH_F16, {LEN, 1, IHD}, nullptr, size_t(LEN * IHD * 2));
+  OK(larch_qsa_pool(st, &index, HEAD, BLOCK, &slot_t, &kn_t, EPS, &pooled));
+  OK(larch_qsa_write(st, &index, HEAD, BLOCK, nullptr, &pooled, &slot_t));
+
+  // The plane: block b at plane position b, pages of 4 in reverse order; the other head holds another layer's keys.
+  constexpr int64_t PP = 4, PPAGES = (LEN / BLOCK + PP - 1) / PP;
+  std::vector<int32_t> ptable(static_cast<size_t>(PPAGES));
+  for (int64_t i = 0; i < PPAGES; ++i) ptable[size_t(i)] = int32_t(PPAGES - 1 - i);
+  const larch_kv_pool plane = {buffer(nullptr, size_t(PP * PPAGES * 2 * IHD * 2)),
+                               buffer(nullptr, size_t(PP * PPAGES * 2 * IHD * 2)),
+                               uint32_t(PPAGES), uint32_t(PP), 1, 2, uint32_t(IHD), LARCH_F16, 0};
+  std::vector<int32_t> pslots(static_cast<size_t>(LEN), -1);
+  for (int64_t p = BLOCK - 1; p < LEN; p += BLOCK) {
+    const int64_t b = p / BLOCK;
+    pslots[size_t(p)] = ptable[size_t(b / PP)] * int32_t(PP) + int32_t(b % PP);
+  }
+  const larch_tensor pslot_t = i32({LEN}, pslots), ptable_t = i32({1, PPAGES}, ptable);
+  OK(larch_qsa_write(st, &plane, 1 - HEAD, 1, &other.t, nullptr, &pslot_t));
+  OK(larch_qsa_write(st, &plane, HEAD, 1, &pooled, nullptr, &pslot_t));
+
+  // The span: select, located at the table slots, against larch_qsa_attn.
+  hvals q = f16({LEN, QH, HD}, g, -1, 1), iq = f16({LEN, IH, IHD}, g, -1, 1);
+  const std::vector<int32_t> zero = {0}, len = {int32_t(LEN)};
+  const larch_tensor bt = i32({1, PAGES}, table), start = i32({1}, zero), lens = i32({1}, len);
+  const larch_tensor picks = tensor(LARCH_I32, {LEN, TOP}, nullptr, size_t(LEN * TOP * 4));
+  const larch_status sel = larch_qsa_select(st, &iq.t, &plane, HEAD, &ptable_t, &start, &lens, BLOCK, TOP, &picks);
+  if (gpu_pass && sel == LARCH_ERR_UNSUPPORTED) {
+    std::printf("qwen4: GPU 0 lacks qsa_select: located attention NOT RUN there\n");
+    return;
+  }
+  OK(sel);
+  std::vector<int32_t> pk(static_cast<size_t>(LEN * TOP));
+  OK(larch_download(st, picks.buf, picks.offset, pk.data(), pk.size() * 4));
+  OK(larch_stream_sync(st));
+  std::vector<int32_t> located(pk.size());
+  for (int64_t p = 0; p < LEN; ++p) {
+    const int64_t nb = (p + 1) / BLOCK, want = std::min<int64_t>(nb, TOP);
+    for (int64_t i = 0; i < TOP; ++i) {
+      const int32_t b = pk[size_t(p * TOP + i)];
+      if (i >= want) {
+        CHECK(b == -1);
+        located[size_t(p * TOP + i)] = -1;
+        continue;
+      }
+      // Dense rows pick every block; sparse rows top_blocks distinct blocks, ascending.
+      CHECK(b >= 0 && b < nb && (i == 0 || b > pk[size_t(p * TOP + i - 1)]));
+      if (nb <= TOP) CHECK(b == i);
+      located[size_t(p * TOP + i)] = int32_t(slot(int64_t(b) * BLOCK));
+    }
+  }
+  const larch_tensor located_t = i32({LEN, TOP}, located);
+  const larch_tensor out = tensor(LARCH_F16, {LEN, QH, HD}, nullptr, size_t(LEN * QH * HD * 2));
+  const larch_tensor want = tensor(LARCH_F16, {LEN, QH, HD}, nullptr, size_t(LEN * QH * HD * 2));
+  const float scale = 1.0f / std::sqrt(float(HD));
+  const larch_status at =
+      larch_qsa_attn_located(st, &q.t, &pool, &located_t, &bt, &start, &lens, BLOCK, TOP, scale, &out);
+  if (gpu_pass && at == LARCH_ERR_UNSUPPORTED) {
+    std::printf("qwen4: GPU 0 lacks qsa_attn_located: NOT RUN there\n");
+    return;
+  }
+  OK(at);
+  OK(larch_qsa_attn(st, &q.t, &iq.t, &pool, &index, HEAD, &bt, &start, &lens, BLOCK, TOP, scale, &want));
+  CHECK(get(out, size_t(LEN * QH * HD)) == get(want, size_t(LEN * QH * HD)));
+
+  // Decode rows for the last 5 positions and a padding row, from a pool whose table slots hold other values except
+  // those rows' own tails (positions 36 to 40), with each block's real positions moved to a slot of its own.
+  const int64_t n = 6, row = QH * HD, moved0 = slots_n;  // the moved blocks: pages PAGES .. 2 PAGES - 1, in reverse
+  larch_kv_pool far = {buffer(nullptr, 2 * kv_bytes), buffer(nullptr, 2 * kv_bytes), uint32_t(2 * PAGES),
+                       uint32_t(PAGE), 1, uint32_t(KVH), uint32_t(HD), LARCH_F16, 0};
+  const auto moved = [&](int64_t b) { return moved0 + (NB - 1 - b) * BLOCK; };
+  hvals junk_k = f16({LEN, KVH, HD}, g, -1, 1), junk_v = f16({LEN, KVH, HD}, g, -1, 1);
+  OK(larch_kv_write(st, &junk_k.t, &junk_v.t, &slot_t, &far));
+  std::vector<int32_t> tail_slots(static_cast<size_t>(LEN), -1), move_slots(static_cast<size_t>(LEN), -1);
+  for (int64_t p = 0; p < LEN; ++p) {
+    if (p >= LEN - (n - 1)) tail_slots[size_t(p)] = int32_t(slot(p));
+    if (p < NB * BLOCK) move_slots[size_t(p)] = int32_t(moved(p / BLOCK) + p % BLOCK);
+  }
+  const larch_tensor tail_t = i32({LEN}, tail_slots), move_t = i32({LEN}, move_slots);
+  OK(larch_kv_write(st, &k.t, &v.t, &tail_t, &far));
+  OK(larch_kv_write(st, &k.t, &v.t, &move_t, &far));
+  std::vector<int32_t> bts, sl, dloc;
+  std::vector<uint16_t> qd, iqd;
+  for (int64_t i = 0; i < n; ++i) {
+    const bool pad = i == n - 1;
+    const int64_t p = pad ? 0 : LEN - (n - 1) + i;
+    bts.insert(bts.end(), table.begin(), table.end());
+    sl.push_back(pad ? 0 : int32_t(p + 1));
+    for (int64_t c = 0; c < row; ++c) qd.push_back(to_half(q.v[size_t(p * row + c)]));
+    for (int64_t c = 0; c < IH * IHD; ++c) iqd.push_back(to_half(iq.v[size_t(p * IH * IHD + c)]));
+  }
+  const larch_tensor qdt = tensor(LARCH_F16, {n, QH, HD}, qd.data(), qd.size() * 2),
+                     iqdt = tensor(LARCH_F16, {n, IH, IHD}, iqd.data(), iqd.size() * 2), btd = i32({n, PAGES}, bts),
+                     sld = i32({n}, sl);
+  std::vector<int32_t> ptables;
+  for (int64_t i = 0; i < n; ++i) ptables.insert(ptables.end(), ptable.begin(), ptable.end());
+  const larch_tensor ptables_t = i32({n, PPAGES}, ptables);
+  const larch_tensor dpicks = tensor(LARCH_I32, {n, TOP}, nullptr, size_t(n * TOP * 4));
+  OK(larch_qsa_select(st, &iqdt, &plane, HEAD, &ptables_t, nullptr, &sld, BLOCK, TOP, &dpicks));
+  std::vector<int32_t> dpk(static_cast<size_t>(n * TOP));
+  OK(larch_download(st, dpicks.buf, dpicks.offset, dpk.data(), dpk.size() * 4));
+  OK(larch_stream_sync(st));
+  for (int64_t i = 0; i < n; ++i)
+    for (int64_t j = 0; j < TOP; ++j) {
+      const int32_t b = dpk[size_t(i * TOP + j)];
+      // The decode rows pick what the span's rows at their positions picked; the padding row picks nothing.
+      CHECK(i == n - 1 ? b == -1 : b == pk[size_t((LEN - (n - 1) + i) * TOP + j)]);
+      dloc.push_back(b < 0 ? -1 : int32_t(moved(b)));
+    }
+  const larch_tensor dloc_t = i32({n, TOP}, dloc);
+  const larch_tensor od = tensor(LARCH_F16, {n, QH, HD}, nullptr, size_t(n * row * 2)),
+                     wd = tensor(LARCH_F16, {n, QH, HD}, nullptr, size_t(n * row * 2));
+  OK(larch_qsa_attn_located(st, &qdt, &far, &dloc_t, &btd, nullptr, &sld, BLOCK, TOP, scale, &od));
+  OK(larch_qsa_attn(st, &qdt, &iqdt, &pool, &index, HEAD, &btd, nullptr, &sld, BLOCK, TOP, scale, &wd));
+  const std::vector<float> got_d = get(od, size_t(n * row)), want_d = get(wd, size_t(n * row));
+  CHECK(got_d == want_d);
+  // The far pool's table slots hold other values: the same rows located there instead differ.
+  std::vector<int32_t> wrong = dloc;
+  for (int64_t j = 0; j < TOP; ++j) wrong[size_t(j)] = int32_t(slot(int64_t(dpk[size_t(j)]) * BLOCK));
+  const larch_tensor wrong_t = i32({n, TOP}, wrong);
+  OK(larch_qsa_attn_located(st, &qdt, &far, &wrong_t, &btd, nullptr, &sld, BLOCK, TOP, scale, &od));
+  const std::vector<float> off = get(od, size_t(n * row));
+  CHECK(!std::equal(off.begin(), off.begin() + row, want_d.begin()));
+
+  // Malformed located rows are refused: a slot not at a block's start, one past the pool, a row with one entry too
+  // few, and an entry where the padding row has none.
+  const auto refused = [&](size_t at, int32_t value) {
+    std::vector<int32_t> bad = dloc;
+    bad[at] = value;
+    const larch_tensor bad_t = i32({n, TOP}, bad);
+    CHECK(larch_qsa_attn_located(st, &qdt, &far, &bad_t, &btd, nullptr, &sld, BLOCK, TOP, scale, &od) ==
+          LARCH_ERR_INVALID_ARG);
+  };
+  refused(0, dloc[0] + 1);
+  refused(0, int32_t(2 * slots_n));
+  refused(TOP - 1, -1);
+  refused(size_t((n - 1) * TOP), 0);
+}
+
 static void run_all() {
   outputs.clear();
   hyper_connections();
   ngram_gate();
   sparse_attention();
   sparse_attention_prefill();
+  sparse_attention_located();
 }
 
 int main() {

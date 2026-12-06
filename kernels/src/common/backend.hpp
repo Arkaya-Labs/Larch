@@ -219,6 +219,14 @@ struct vv_ops {
                             const larch_kv_pool* index, uint32_t head, const larch_tensor* block_table,
                             const larch_tensor* q_start_pos, const larch_tensor* lens, uint32_t block,
                             uint32_t top_blocks, float scale, const larch_tensor* out) = nullptr;
+  larch_status (*qsa_select)(larch_stream*, const larch_tensor* iq, const larch_kv_pool* plane, uint32_t head,
+                              const larch_tensor* plane_table, const larch_tensor* q_start_pos,
+                              const larch_tensor* lens, uint32_t block, uint32_t top_blocks,
+                              const larch_tensor* picks) = nullptr;
+  larch_status (*qsa_attn_located)(larch_stream*, const larch_tensor* q, const larch_kv_pool* pool,
+                                    const larch_tensor* located, const larch_tensor* block_table,
+                                    const larch_tensor* q_start_pos, const larch_tensor* lens, uint32_t block,
+                                    uint32_t top_blocks, float scale, const larch_tensor* out) = nullptr;
 };
 
 // The debug op's entry (dispatch.cpp): INVALID_ARG for a null handle or while the stream captures,

@@ -399,6 +399,24 @@ qsa_attn_checked check_qsa_attn(const sizer&, const larch_tensor* q, const larch
                                 const larch_tensor* block_table, const larch_tensor* q_start_pos,
                                 const larch_tensor* lens, uint32_t block, uint32_t top_blocks,
                                 const larch_tensor* out);
+// qsa_select: the index query, the plane head's pooled keys (its k), the plane's block table, start (null in the
+// decode form), lens and the picks.
+struct qsa_select_checked {
+  meta iq, keys, table, start, lens, picks;
+};
+qsa_select_checked check_qsa_select(const sizer&, const larch_tensor* iq, const larch_kv_pool* plane, uint32_t head,
+                                    const larch_tensor* plane_table, const larch_tensor* q_start_pos,
+                                    const larch_tensor* lens, uint32_t block, uint32_t top_blocks,
+                                    const larch_tensor* picks);
+// qsa_attn_located: attn_checked's (start null in the decode form) plus the located slots.
+struct qsa_located_checked {
+  attn_checked attn;
+  meta located;
+};
+qsa_located_checked check_qsa_attn_located(const sizer&, const larch_tensor* q, const larch_kv_pool* pool,
+                                           const larch_tensor* located, const larch_tensor* block_table,
+                                           const larch_tensor* q_start_pos, const larch_tensor* lens, uint32_t block,
+                                           uint32_t top_blocks, const larch_tensor* out);
 // One layer of pool buffer b as [slots, n_kv_heads * head_dim] of the pool's dtype (ops.cpp).
 meta pool_layer(const sizer& bytes, const larch_kv_pool* p, const larch_buffer* b, const char* what);
 // The checks all three attention ops share (ops.cpp).
