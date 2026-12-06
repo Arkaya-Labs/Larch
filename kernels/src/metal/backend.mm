@@ -67,6 +67,8 @@ struct kernels {
   // Paged prefill attention on NAX fragments, head_dim exactly 64, 128 and 256 (attn_full_nax.metal); nil without
   // macOS 26.2 and the tensor API, or with LARCH_METAL_ATTN_NAX=0
   id<MTLComputePipelineState> attn_paged_nax[3];
+  // Its QSA form for Qwen 4's prefill rows at head_dim 256 (vv_qsa_paged_nax256); nil as attn_paged_nax[2]
+  id<MTLComputePipelineState> qsa_paged_nax;
   id<MTLComputePipelineState> gdn_chunk[2];  // head_dim 64 and 128; nil when LARCH_METAL_GDN_CHUNK=0
 };
 // How a device's streams feed the GPU, read from the environment at device_open, which rejects a value other
@@ -535,6 +537,7 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
         for (int wide = 0; wide < 3 && fed.attn_nax; ++wide)  // 4, 4 and 2 x 4 simdgroups (attn_full_nax.metal)
           k.attn_paged_nax[wide] = opt("vv_attn_paged_nax" + std::to_string(64 << wide) + (fed.attn_nax_hm ? "_hm" : ""),
                                        wide == 2 ? 256 : 128);
+        if (fed.attn_nax) k.qsa_paged_nax = opt("vv_qsa_paged_nax256", 256);
         for (int t : {LARCH_Q3_K, LARCH_Q4_K})
           if (fed.moe_nax) k.mmvq_id_nax[t] = opt(std::string("vv_mmvq_id_nax32_") + dtype_name[t], 128);
         from = lib;
@@ -2037,32 +2040,53 @@ larch_status qsa_attn(larch_stream* vs, const larch_tensor* q, const larch_tenso
     // bit; a larger prefill has rows enough to fill the GPU without them (cuda/qwen4.cu's rule).
     const uint32_t splits =
         qv.rows > 64 ? 1 : u32(std::clamp<int64_t>((max_pos + QSA_SPLIT - 1) / QSA_SPLIT, 1, QSA_MAX_SPLITS));
+    // A prefill past a check's rows, where attend's flash prefill would take it (head_dim 256 on NAX, 16-slot blocks,
+    // aligned K, V, q and out): every row on vv_qsa_paged_nax256, MLX's flash tiles masked to the blocks
+    // vv_qsa_select picks, as llama.cpp masks its flash attention (qwen4exp.cpp build_qsa_sel). vv_qsa_attend's
+    // walk of one row's positions a simdgroup took 43 % of a 3,500-token prefill's kernel time on m18 (M5, 6 Dec).
+    const id<MTLComputePipelineState> nax = ks(vs).qsa_paged_nax;
+    const bool flash = nax && sv.b && qv.rows > 64 && pool->head_dim == 256 &&
+                       pool->block_tokens == ATTN_FLASH_BLOCK && !(kv.off % 16) && !(vv.off % 16) && !(qv.rs % 2) &&
+                       !(ov.rs % 2);
+    const uint32_t sel_words = flash ? u32((max_nb + 31) / 32) : 0;
     const int64_t chunk = std::clamp<int64_t>((int64_t(32) << 20) / (max_nb * 4), 1, qv.rows);
     const uint64_t score_bytes = uint64_t(chunk * max_nb) * 4, pick_bytes = uint64_t(chunk) * top_blocks * 4,
                    part_bytes = splits > 1 ? uint64_t(cpu::mul(cpu::mul(chunk, qv.shape[1]), int64_t(splits))) *
                                                  (pool->head_dim + 2) * 4
-                                           : 4;
-    const uint64_t bytes = score_bytes + pick_bytes + part_bytes;
+                                           : 4,
+                   sel_bytes = flash ? uint64_t(qv.rows) * sel_words * 4 : 4;
+    const uint64_t bytes = score_bytes + pick_bytes + part_bytes + sel_bytes;
     if (bytes > s->dev->dev.maxBufferLength) throw std::bad_alloc();
     if (s->qsa_scratch.length < bytes) {  // work queued with the old one keeps it alive
       s->qsa_scratch = [s->dev->dev newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
       if (!s->qsa_scratch) throw std::bad_alloc();
     }
     const arg scores{s->qsa_scratch, 0, score_bytes}, picked{s->qsa_scratch, score_bytes, pick_bytes},
-        partial{s->qsa_scratch, score_bytes + pick_bytes, part_bytes};
+        partial{s->qsa_scratch, score_bytes + pick_bytes, part_bytes},
+        sel{s->qsa_scratch, score_bytes + pick_bytes + part_bytes, sel_bytes};
     const arg lens_arg = input(lv), start_arg = input_or(sv, lens_arg);
     for (int64_t r0 = 0; r0 < qv.rows; r0 += chunk) {
       const int64_t n = std::min(chunk, qv.rows - r0);
-      const qsa_args args{qv.rs, iqv.rs, kv.rs, vv.rs, pv.rs, ov.rs, tv.rs, sv.rs, lv.rs, u32(tv.rows),
+      const qsa_args args{qv.rs,           iqv.rs,           kv.rs,         vv.rs,          pv.rs,
+                          ov.rs,           tv.rs,            sv.rs,         lv.rs,          u32(tv.rows),
                           u32(qv.shape[1]), pool->n_kv_heads, pool->head_dim, u32(iqv.shape[1]), u32(iqv.shape[2]),
-                          block, top_blocks, pool->block_tokens, splits, u32(max_nb), u32(r0), sv.b ? 1u : 0u, scale};
-      groups(s, ks(vs).qsa_select, {input(iqv), input(pv), input(tv), start_arg, lens_arg, scores, picked}, args, n,
-             QSA_THREADS);
+                          block,           top_blocks,       pool->block_tokens, splits,     u32(max_nb),
+                          u32(r0),         sv.b ? 1u : 0u,   sel_words,     flash ? 1u : 0u, scale};
+      groups(s, ks(vs).qsa_select, {input(iqv), input(pv), input(tv), start_arg, lens_arg, scores, picked, sel}, args,
+             n, QSA_THREADS);
+      if (flash) continue;
       encode(s, ks(vs).qsa_attend,
              {input(qv), input(kv), input(vv), input(tv), start_arg, lens_arg, input(picked), partial, at(ov)}, args,
              MTLSizeMake(NSUInteger(n), pool->n_kv_heads, splits), MTLSizeMake(NSUInteger(32 * group), 1, 1), false);
       if (splits > 1)
         groups(s, ks(vs).qsa_combine, {input(partial), at(ov)}, args, n, 128, qv.shape[1]);
+    }
+    if (flash) {  // as attend's NAX prefill at head_dim 256: 32-row tiles, a q head a threadgroup row
+      const attn_args a{qv.rs, ov.rs, tv.rs, lv.rs, sv.rs, u32(qv.shape[1]), pool->n_kv_heads, pool->head_dim,
+                        pool->block_tokens, u32(tv.rows), 1, 1, 0, scale, u32(qv.rows)};
+      const int64_t tiles = (qv.rows + 31) / 32 + tv.rows;
+      groups(s, nax, {input(qv), input(kv), input(vv), input(tv), lens_arg, start_arg, at(ov), input(sel)},
+             qsa_nax_args{a, uint64_t(sel_words) * 4, block, top_blocks}, tiles, 256, qv.shape[1]);
     }
   });
 }

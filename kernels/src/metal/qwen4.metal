@@ -191,10 +191,13 @@ static uint tg_scan(uint v, threadgroup uint* part, uint sg, uint lane, uint nsg
 
 /// qsa_select: threadgroup a sparse row (row0 + the threadgroup's): every complete block's score into scores (f32,
 /// >= 0, so its bits order as the floats do), the top-th largest by a radix select over those bits, 8 bits a pass,
-/// then the picked blocks in ascending order, ties to the lower block. Dense rows and padding pick nothing.
+/// then the picked blocks in ascending order, ties to the lower block, and with has_sel the same picks as bits of
+/// the row's sel words (bit b % 32 of word b / 32, every word to the one holding block nb - 1). Dense rows and padding
+/// pick nothing.
 kernel void vv_qsa_select(bytes_in iq [[buffer(0)]], bytes_in pooled [[buffer(1)]], bytes_in table [[buffer(2)]],
                           bytes_in start [[buffer(3)]], bytes_in lens [[buffer(4)]], device float* scores [[buffer(5)]],
-                          device int* picked [[buffer(6)]], constant qsa_args& a [[buffer(7)]],
+                          device int* picked [[buffer(6)]], device uint* sel [[buffer(7)]],
+                          constant qsa_args& a [[buffer(8)]],
                           uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                           uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
   threadgroup float qs[QSA_MAX_IQ];
@@ -254,6 +257,10 @@ kernel void vv_qsa_select(bytes_in iq [[buffer(0)]], bytes_in pooled [[buffer(1)
     const uint take = b < nb && (key > t || (tie && tie_rank < ties));
     const uint at = out_before + tg_scan(take, part, sg, lane, nsg, n_take);
     if (take) row_picked[at] = int(b);
+    if (a.has_sel) {  // the simdgroup's 32 blocks b0 + 32 sg .. as one word of bits (nt is a multiple of 32)
+      const uint bits = simd_or(take ? 1u << lane : 0u);  // lane l holds block b0 + 32 sg + l
+      if (lane == 0 && b0 + 32 * sg < nb) sel[u64(a.row0 + tg) * a.sel_words + b0 / 32 + sg] = bits;
+    }
     ties_before += n_ties;
     out_before += n_take;
   }

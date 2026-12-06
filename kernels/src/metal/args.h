@@ -294,5 +294,14 @@ struct qsa_kv_args {
 struct qsa_args {
   u64 q_rs, iq_rs, k_rs, v_rs, pooled_rs, out_rs, table_rs, start_rs, lens_rs;
   u32 seqs, heads, kv_heads, hd, ih, ihd, block, top, block_tokens, splits, max_nb, row0, has_start;
+  u32 sel_words;  // with has_sel, vv_qsa_select also sets a sparse row's picked blocks as bits, sel_words words a row
+  u32 has_sel;
   float scale;
+};
+/// vv_qsa_paged_nax256 (attn_full_nax.metal): attn_paged_nax's args, then its mask's: each q row's picked blocks in
+/// sel_rs bytes of bits (vv_qsa_select's), the pooled block and the top blocks a sparse row keeps.
+struct qsa_nax_args {
+  attn_args a;
+  u64 sel_rs;
+  u32 block, top;
 };
