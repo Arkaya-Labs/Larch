@@ -465,7 +465,7 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
         if (!st_tiles[0][t] || !st_tiles[1][t] || !st_tiles[2][t]) st_tiles[0][t] = st_tiles[1][t] = st_tiles[2][t] = nil;
       }
       const bool k_quant = t == LARCH_Q3_K || t == LARCH_Q4_K || t == LARCH_Q5_K || t == LARCH_Q6_K;
-      for (int wide = 0; wide < 2 && k_quant; ++wide)  // nil keeps the others
+      for (int wide = 0; wide < 2 && (k_quant || t == LARCH_Q8_0); ++wide)  // nil keeps the others
         k.mmvq_mma[wide][t] =
             opt(std::string(wide ? "vv_mmvq_mma16_" : "vv_mmvq_mma8_") + dtype_name[t], 32 * MMVQ_MMA_SG);
       for (int wide = 0; wide < 2; ++wide)
@@ -1214,8 +1214,12 @@ void mmvq_rows(larch_stream* vs, const view& w, const view& x, const view& b, co
   // The K-quants from 3 rows (Q3_K from 2): the few-row MMA kernel beat the others at every m1 shape and row count
   // (M5, 10 Oct: 8 rows of 14336 x 4096 Q4_K 473 to 318 us, llama.cpp 319). At 2 rows the shared-x kernel won
   // for Q4_K, Q5_K and Q6_K (Q5_K 12288 x 2048: 140 vs 168 us), but on Q3_K it took 361 us to the MMA kernel's 138
-  // (M5, 27 Nov; 8 rows 467 to 139).
-  if (x.rows >= (w.dtype == LARCH_Q3_K ? 2 : 3) && ks(vs).mmvq_mma[x.rows > 8][w.dtype]) {
+  // (M5, 27 Nov; 8 rows 467 to 139). Q8_0 from 3 rows as the others, where k is whole 64-wide steps (the kernel's);
+  // Qwen 4's dense Q8_0 layers took the shared-x and tile kernels 77 and 93 us a call at 4 and 8 rows against the
+  // one-row kernel's 45 (M5, 5 Dec).
+  // ponytail: Q8_0's threshold copied from the K-quants; measure 2 rows and the big shapes if a model shows them.
+  const bool steps = w.dtype != LARCH_Q8_0 || w.cols % 64 == 0;
+  if (x.rows >= (w.dtype == LARCH_Q3_K ? 2 : 3) && steps && ks(vs).mmvq_mma[x.rows > 8][w.dtype]) {
     const int64_t cols = 8 * MMVQ_MMA_NT;
     groups(stream, ks(vs).mmvq_mma[x.rows > 8][w.dtype], {input(w), input(x), input_or(b, at(w)), at(o)}, a,
            (w.rows + cols - 1) / cols, 32 * MMVQ_MMA_SG);

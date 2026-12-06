@@ -519,18 +519,19 @@ static void deferred_dequant() {
   }
 }
 
-// k 256 leaves 4 of mmvq_mma's 8 simdgroups without a k step.
+// k 256 leaves 4 of mmvq_mma's 8 simdgroups without a k step; Q8_0's k 256 and 768 are whole 64-wide steps, so it
+// takes mmvq_mma from 3 rows too (mmvq_tiles' k 96 keeps its other kernels).
 static void mmvq_rows() {
   constexpr int64_t n = 67;
   for (const int64_t k : {256, 768}) {
-    for (const larch_dtype q : {LARCH_Q3_K, LARCH_Q4_K, LARCH_Q5_K, LARCH_Q6_K}) {
+    for (const larch_dtype q : {LARCH_Q3_K, LARCH_Q4_K, LARCH_Q5_K, LARCH_Q6_K, LARCH_Q8_0}) {
       const both w = up(make(q, {n, k}, 2)), bias = up(make(LARCH_F32, {n}, 3));
       for (int64_t rows = 1; rows <= 16; ++rows) {
         const both x = up(make(LARCH_F16, {rows, k}, 5));
         for (const larch_dtype out_type : {LARCH_F16, LARCH_F32}) {
           for (const bool with_bias : {false, true}) {
             const both out = up(make(out_type, {rows, n}, 7));
-            const std::string name = "mmvq " + std::string(q == LARCH_Q3_K ? "q3_k" : q == LARCH_Q4_K ? "q4_k" : q == LARCH_Q5_K ? "q5_k" : "q6_k") + " k " +
+            const std::string name = "mmvq " + std::string(q == LARCH_Q3_K ? "q3_k" : q == LARCH_Q4_K ? "q4_k" : q == LARCH_Q5_K ? "q5_k" : q == LARCH_Q6_K ? "q6_k" : "q8_0") + " k " +
                                      std::to_string(k) + ", " + std::to_string(rows) + " rows " +
                                      (out_type == LARCH_F16 ? "f16" : "f32") +
                                      (with_bias ? " bias" : " no bias");

@@ -68,9 +68,9 @@ kernel void dequant(bytes_in w [[buffer(0)]], device uchar* out [[buffer(1)]], c
 // and multiplies each into every x row (rows <= 16). a = x, b = w, c = out.
 // Each column reads all of x again, so backend.mm sends 1 row to vv_mmvq1_*, 2-16 rows of the K-quants to
 // mmvq_mma (Q4_K, Q5_K and Q6_K from 3), and the other rows and formats to mmvq_ext and mmvq_mm below.
-// ponytail: mmvq_mma decodes the K-quants only. Q8_0, Q4_0 and Q5_0 keep mmvq_ext and mmvq_mm (Q8_0
-// 14336 x 4096 at 8 rows: 548 us, llama.cpp 541, M5, 10 Oct). Give mmvq_mma a 16-weight decoder for a format
-// when a model with it shows mmvq in W2 (Q3_K and Q5_K: the 35B's 8-chat decode, 27 Nov).
+// ponytail: mmvq_mma decodes the K-quants and Q8_0 (k a multiple of 64). Q4_0 and Q5_0 keep mmvq_ext and
+// mmvq_mm. Give mmvq_mma a 16-weight decoder for a format when a model with it shows mmvq in W2 (Q3_K and Q5_K:
+// the 35B's 8-chat decode, 27 Nov; Q8_0: Qwen 4's dense layers, 25 % of 4-chat decode on mmvq_ext4, 5 Dec).
 template <int QK, int BYTES, deq_fn F>
 kernel void mmvq(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], bytes_in bias [[buffer(2)]],
                  device uchar* out [[buffer(3)]], constant mm_args& a [[buffer(4)]],
@@ -434,7 +434,18 @@ void deq16_q6_k(bytes_in b, int p, thread float* y) {
   }
 }
 
-// mmvq for 2-16 rows of the K-quants on simdgroup matrices, after llama.cpp's few-row MMA kernel (mul_mv_mma):
+// Q8_0 as 256-weight pieces of 8 blocks (34 bytes each, 272 a piece of 256): piece p is half p % 2 of block p / 2.
+// A row of k weights, k a multiple of 64, is k / 256 such pieces and a part of one, which mmvq_mma reads only
+// up to k.
+void deq16_q8_0(bytes_in b, int p, thread float* y) {
+  bytes_in blk = b + 34 * (p / 2);
+  const float d = h16(blk);
+  device const char* q = (device const char*)(blk + 2 + 16 * (p % 2));
+#pragma clang loop unroll(full)
+  for (int l = 0; l < 16; ++l) y[l] = d * float(q[l]);
+}
+
+// mmvq for 2-16 rows of the K-quants (and Q8_0) on simdgroup matrices, after llama.cpp's few-row MMA kernel (mul_mv_mma):
 // a threadgroup owns 8 NT columns of w and all 8 RT rows of x, and its MMVQ_MMA_SG simdgroups split k in 64-wide
 // steps. A lane decodes the 16 weights its A fragments hold straight into registers and loads the x values of
 // its B fragments, so threadgroup memory only sums the simdgroups' partial tiles at the end. The loops must be
@@ -1032,6 +1043,8 @@ template [[host_name("vv_mmvq_mma8_q4_k")]] kernel mmvq_mma_t mmvq_mma<144, deq1
 template [[host_name("vv_mmvq_mma16_q4_k")]] kernel mmvq_mma_t mmvq_mma<144, deq16_q4_k, 2>;
 template [[host_name("vv_mmvq_mma8_q6_k")]] kernel mmvq_mma_t mmvq_mma<210, deq16_q6_k, 1>;
 template [[host_name("vv_mmvq_mma16_q6_k")]] kernel mmvq_mma_t mmvq_mma<210, deq16_q6_k, 2>;
+template [[host_name("vv_mmvq_mma8_q8_0")]] kernel mmvq_mma_t mmvq_mma<272, deq16_q8_0, 1>;
+template [[host_name("vv_mmvq_mma16_q8_0")]] kernel mmvq_mma_t mmvq_mma<272, deq16_q8_0, 2>;
 template [[host_name("vv_embed_f32")]] kernel decltype(embed_plain<float>) embed_plain<float>;
 template [[host_name("vv_embed_f16")]] kernel decltype(embed_plain<half>) embed_plain<half>;
 
