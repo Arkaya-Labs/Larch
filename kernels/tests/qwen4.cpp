@@ -394,6 +394,7 @@ static void sparse_attention_prefill() {
   const std::vector<float> got = get(out, size_t(rows * row));
   outputs.push_back(got);
   int sparse_rows = 0;
+  std::vector<double> want(size_t(rows * row));
   for (int64_t r = 0; r < rows; ++r) {
     const int64_t p = at[size_t(r)], nbp = (p + 1) / B;
     std::vector<int64_t> keep;
@@ -435,6 +436,7 @@ static void sparse_attention_prefill() {
         for (int64_t c = 0; c < D; ++c) acc[size_t(c)] += e * v.v[size_t((keep[i] * KV + kh) * D + c)];
       }
       int bad = 0;
+      for (int64_t c = 0; c < D; ++c) want[size_t(r * row + h * D + c)] = acc[size_t(c)] / sum;
       for (int64_t c = 0; c < D; ++c) bad += !near(got[size_t(r * row + h * D + c)], acc[size_t(c)] / sum, 2e-3);
       if (bad) std::fprintf(stderr, "qsa prefill: row %lld (position %lld) head %lld: %d off\n", (long long)r,
                             (long long)p, (long long)h, bad);
@@ -442,6 +444,34 @@ static void sparse_attention_prefill() {
     }
   }
   CHECK(sparse_rows > 64);  // the masked rows, not only dense ones
+
+  // The decode form at head_dim 256: a row for each of these positions (dense, sparse past 32 positions, and a
+  // padding row), each attending up to its own position, is the span's row for it.
+  const std::vector<int64_t> dec = {30, 38, 99, 149, -1};
+  const int64_t n = int64_t(dec.size());
+  std::vector<int32_t> dbt, dl;
+  std::vector<uint16_t> dq, diq;
+  for (int64_t p : dec) {
+    dbt.insert(dbt.end(), table.begin(), table.end());
+    dl.push_back(int32_t(p + 1));
+    const int64_t src = std::max<int64_t>(p, 0);
+    for (int64_t c = 0; c < row; ++c) dq.push_back(to_half(qp.v[size_t(src * row + c)]));
+    for (int64_t c = 0; c < I * ID; ++c) diq.push_back(to_half(iqp.v[size_t(src * I * ID + c)]));
+  }
+  const larch_tensor dqt = tensor(LARCH_F16, {n, Q, D}, dq.data(), dq.size() * 2),
+                     diqt = tensor(LARCH_F16, {n, I, ID}, diq.data(), diq.size() * 2), dbtt = i32({n, PGS}, dbt),
+                     dlt = i32({n}, dl), dout = tensor(LARCH_F16, {n, Q, D}, nullptr, size_t(n * row * 2));
+  OK(larch_qsa_attn(st, &dqt, &diqt, &pool, &index, 0, &dbtt, nullptr, &dlt, B, T, scale, &dout));
+  const std::vector<float> dv = get(dout, size_t(n * row));
+  outputs.push_back(dv);
+  for (int64_t i = 0; i < n; ++i) {
+    const int64_t p = dec[size_t(i)], r = p < 100 ? p : 100 + p - 60;
+    int bad = 0;
+    for (int64_t c = 0; c < row; ++c)
+      bad += p < 0 ? dv[size_t(i * row + c)] != 0.0f : !near(dv[size_t(i * row + c)], want[size_t(r * row + c)], 2e-3);
+    if (bad) std::fprintf(stderr, "qsa decode: position %lld: %d off\n", (long long)p, bad);
+    CHECK(bad == 0);
+  }
 }
 
 static void run_all() {

@@ -302,18 +302,27 @@ kernel void vv_qsa_attend(bytes_in q [[buffer(0)]], bytes_in kp [[buffer(1)]], b
     acc[e] = 0;
   }
   float m = -INFINITY, l = 0;
-  for (uint i = i0; i < i1; ++i) {
-    const u64 slot = qsa_slot(table, a, seq, qsa_position(a, row_picked, dense, nb, i));
-    device const half* kr = (device const half*)(kp + slot * a.k_rs) + u64(kvh) * a.hd;
-    float dot = 0;
-    for (uint e = 0; e < QSA_MAX_E; ++e)
-      if (lane + 32 * e < a.hd) dot += qv[e] * float(kr[lane + 32 * e]);
-    const float s = simd_sum(dot) * a.scale, mn = max(m, s), corr = exp(m - mn), pe = exp(s - mn);
-    device const half* vr = (device const half*)(vp + slot * a.v_rs) + u64(kvh) * a.hd;
-    l = l * corr + pe;
-    for (uint e = 0; e < QSA_MAX_E; ++e)
-      if (lane + 32 * e < a.hd) acc[e] = acc[e] * corr + pe * float(vr[lane + 32 * e]);
-    m = mn;
+  // Lane j looks up the slot of position i + j of the next 32 (the pick, then the block table), so the walk below
+  // loads each position's K and V without waiting on those two reads first, several positions at a time; the sums
+  // run in the same order as one position at a time. Looked up in the walk, a position's pick, block and K reads
+  // waited on each other: 118 us a layer for 640 positions in 16 splits of 40 (m18 1-chat decode, M5, 6 Dec).
+  for (uint i = i0; i < i1; i += 32) {
+    const uint cnt = min(32u, i1 - i);
+    const uint mine = lane < cnt ? uint(qsa_slot(table, a, seq, qsa_position(a, row_picked, dense, nb, i + lane))) : 0;
+#pragma unroll 4
+    for (uint j = 0; j < cnt; ++j) {
+      const u64 slot = simd_shuffle(mine, ushort(j));
+      device const half* kr = (device const half*)(kp + slot * a.k_rs) + u64(kvh) * a.hd;
+      float dot = 0;
+      for (uint e = 0; e < QSA_MAX_E; ++e)
+        if (lane + 32 * e < a.hd) dot += qv[e] * float(kr[lane + 32 * e]);
+      const float s = simd_sum(dot) * a.scale, mn = max(m, s), corr = exp(m - mn), pe = exp(s - mn);
+      device const half* vr = (device const half*)(vp + slot * a.v_rs) + u64(kvh) * a.hd;
+      l = l * corr + pe;
+      for (uint e = 0; e < QSA_MAX_E; ++e)
+        if (lane + 32 * e < a.hd) acc[e] = acc[e] * corr + pe * float(vr[lane + 32 * e]);
+      m = mn;
+    }
   }
   if (a.splits == 1) {
     device half* o = (device half*)(out + u64(r) * a.out_rs) + u64(h) * a.hd;
