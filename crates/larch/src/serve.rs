@@ -1058,6 +1058,7 @@ impl Server {
             "load": watch.engine.map(|e| json!({
                 "running": e.n_running, "waiting": e.n_waiting, "parked": e.n_parked,
                 "kv_util": e.kv_util.get(), "preemptions": e.tot_preemptions,
+                "recomputed_tokens": e.tot_recomputed_tokens,
                 "parked_reclaimed": watch.reclaimed, "new_conversations": started,
                 "prefix_cache_hits": cache.map(|c| c.hits),
                 "prefix_cache_lookups": cache.map(|c| c.lookups),

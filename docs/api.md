@@ -180,8 +180,10 @@ so on a hybrid model (one with recurrent state) it reads its whole prompt again.
 
 `GET /api/status` reports the deployment, health, traffic and knobs. Its `load` object also counts
 the parked KV blocks the engine has taken back for other requests since start
-(`parked_reclaimed`, a lower bound: it sums the samples the status reader saw), the requests that started a new conversation (`new_conversations`), and the
-prefix cache's `prefix_cache_lookups`, `prefix_cache_hits` and `prefix_cache_reused_tokens`.
+(`parked_reclaimed`, a lower bound: it sums the samples the status reader saw), the requests that started a new conversation (`new_conversations`), the
+running requests that gave way to others (`preemptions`) and the tokens computed again because of
+them (`recomputed_tokens`), and the prefix cache's `prefix_cache_lookups`, `prefix_cache_hits` and
+`prefix_cache_reused_tokens`.
 
 ## Authentication
 
