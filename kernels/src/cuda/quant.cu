@@ -2530,13 +2530,14 @@ struct shared_down {
 
 // larch_fused_moe_down: block (row r, warps of columns). A group's column: the shared down by mmvq_col (TS, unless it
 // is F32: none; a warp's sum, so once for each of the warp's columns), rounded to f16, times sigmoid_mul_k's sigmoid,
-// rounded, onto x as add_k adds; then mmvq_id_k's weighted sum by id_pair, rounded, onto x, or (x16_out, no shared
-// down) into the f16 x as mmvq_id_k stores it.
-template <int T, int TS, int G>
+// rounded, onto x as add_k adds; then mmvq_id_k's weighted sum by id_pair, rounded, onto x, or (X16, ABI 6, never
+// beside a shared down) into the f16 x as mmvq_id_k stores it. X16 is a template argument so the f32 instances compile
+// as they did before it.
+template <int T, int TS, int G, bool X16 = false>
 __global__ void moe_down_k(const uint8_t* w, bool w_al, int64_t w_rb, const __half* act, int64_t act_ld,
                            int64_t act_slot, bool x16, const int32_t* ids, int64_t ids_ld, const float* wt,
-                           int64_t wt_ld, shared_down sh, void* xp, bool x16_out, int64_t x_ld, int n, int64_t k,
-                           int slots) {
+                           int64_t wt_ld, shared_down sh, void* xp, int64_t x_ld, int n, int64_t k, int slots) {
+  static_assert(!X16 || TS == LARCH_F32, "the f16 x is written without a shared down");
   const int lane = int(threadIdx.x) % warpSize, per = id_cols<T, G>();
   const int first_col = (int(blockIdx.y) * (int(blockDim.x) / warpSize) + int(threadIdx.x) / warpSize) * per;
   if (first_col >= n) return;
@@ -2544,7 +2545,7 @@ __global__ void moe_down_k(const uint8_t* w, bool w_al, int64_t w_rb, const __ha
   const int col = c < n ? c : n - 1;
   const int64_t r = blockIdx.x;
   float* x = static_cast<float*>(xp);
-  float v = x16_out ? 0.0f : x[r * x_ld + col];
+  float v = X16 ? 0.0f : x[r * x_ld + col];
   if constexpr (TS != LARCH_F32) {
     float t = 0;
     for (int i = 0; i < per; ++i) {
@@ -2564,7 +2565,7 @@ __global__ void moe_down_k(const uint8_t* w, bool w_al, int64_t w_rb, const __ha
     sum += wt[r * wt_ld + j] * y;
   }
   if (c >= n || lane % (warpSize / per)) return;
-  if (x16_out)
+  if constexpr (X16)
     static_cast<__half*>(xp)[r * x_ld + col] = __float2half(sum);
   else
     x[r * x_ld + col] = v + __half2float(__float2half(sum));
@@ -2597,10 +2598,12 @@ larch_status fused_moe_down(larch_stream* vs, const larch_tensor* down_w, const 
         const dim3 grid(unsigned(x.rows), unsigned((n + cols - 1) / cols));
         const auto go = [&](auto kernel) {
           launch(kernel, grid, ID_THREADS, s.s, w.p, id_aligned<T>(w.p, w.row_bytes), w.row_bytes, act.as<__half>(),
-                 act.ld, act_slot, x16, ids.as<int32_t>(), ids.ld, wt.as<float>(), wt.ld, sh, x.p,
-                 x.dtype == LARCH_F16, x.ld, int(n), k, int(slots));
+                 act.ld, act_slot, x16, ids.as<int32_t>(), ids.ld, wt.as<float>(), wt.ld, sh, x.p, x.ld, int(n),
+                 k, int(slots));
         };
         const auto go_g = [&](auto k16, auto k32) { G == 16 ? go(k16) : go(k32); };
+        if (!sw.p && x.dtype == LARCH_F16)
+          return go_g(moe_down_k<T, LARCH_F32, 16, true>, moe_down_k<T, LARCH_F32, 32, true>);
         if (!sw.p) return go_g(moe_down_k<T, LARCH_F32, 16>, moe_down_k<T, LARCH_F32, 32>);
         with_dtype(sw.dtype, [&](auto ts) {
           constexpr int TS = decltype(ts)::value;

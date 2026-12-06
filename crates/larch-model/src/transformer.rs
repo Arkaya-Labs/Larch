@@ -1617,9 +1617,9 @@ impl Transformer {
     }
 
     /// The weight bytes of `g` a load on a device of `props` keeps out of device memory besides
-    /// host experts: the side-only floats ([`side_only`]), with `host_embed` the token embedding,
-    /// and Qwen 4's n-gram table, which every load reads from the map. Metal maps the file whole
-    /// when it can, side-only floats included, so there none.
+    /// host experts: the side-only floats ([`side_only`]), with `host_embed` the token
+    /// embedding, and Qwen 4's n-gram table, which the load reads a few rows a step from the
+    /// file. Metal maps the file whole when it can, side-only floats included, so there none.
     pub fn off_device_bytes(
         g: &Gguf,
         c: &ModelConfig,
@@ -2816,8 +2816,11 @@ impl Transformer {
     /// (Q2_K's GGML type), not at its first step: mmvq for a Q2_K matrix that `linear` runs,
     /// mmvq_id for Q2_K experts (a host layer's may stream to the device) and the mixed call for a
     /// mixed layer, each a one-row call on zeros in a buffer of its own (a zero-row call may return
-    /// before a backend looks at the dtype).
+    /// before a backend looks at the dtype). Qwen 4's own calls first, refused with UnsupportedArch.
     fn refuse_unsupported(&self, dev: &Device, s: &Stream) -> Result<(), LoadError> {
+        if let Some(q4) = &self.q4 {
+            q4.refuse_unsupported(dev, s)?;
+        }
         let layers: Vec<&Layer> = self
             .layers
             .iter()
@@ -5998,34 +6001,34 @@ mod tests {
         host_embedding_is_the_device_gather(0);
     }
 
-    /// Qwen 4's n-gram table never reaches the device: the bytes the fit plans off the device are
-    /// exactly what the load leaves out of its weights buffer.
+    /// Qwen 4's n-gram table stays out of the weights buffer, and the fit plan prices it so.
     #[test]
-    fn the_ngram_table_is_planned_off_the_device() {
+    fn qwen4s_ngram_table_stays_off_the_device() {
         let dev = Device::open(CPU).unwrap();
         let s = Stream::new(&dev).unwrap();
-        let bytes = tiny::gguf(Arch::Qwen4, 3);
-        let path = std::env::temp_dir().join(format!("larch-ngram-{}.gguf", std::process::id()));
+        let bytes = tiny::gguf(Arch::Qwen4, 2);
+        let path = std::env::temp_dir().join(format!("larch-table-{}.gguf", std::process::id()));
         std::fs::write(&path, &bytes).unwrap();
+        let place = Placement::default();
         let m = Transformer::load_chunked(
             &path,
             &dev,
             &s,
             8,
             CHUNK,
-            Placement::default(),
+            place,
             None,
             u64::MAX,
             false,
             false,
         );
         std::fs::remove_file(&path).unwrap();
-        let m = m.unwrap();
-        let g = Gguf::parse(&bytes).unwrap();
+        let (m, g) = (m.unwrap(), Gguf::parse(&bytes).unwrap());
         let c = ModelConfig::from_gguf(&g).unwrap();
         let table = g.tensor("per_layer_token_embd.weight").unwrap().bytes;
         let off = Transformer::off_device_bytes(&g, &c, &dev.props().unwrap(), false);
-        assert!(off >= table);
+        let side: u64 = side_only(&g, &c).map(|t| t.bytes).sum();
+        assert_eq!(off, side + table);
         assert_eq!(m.weights.bytes(), bytes.len() as u64 - g.data_offset - off);
     }
 

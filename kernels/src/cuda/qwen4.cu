@@ -2,6 +2,7 @@
 // checked by the shared checks, f32 math as the CPU reference has it (sums in a different order: the tests compare
 // within tolerance). QSA scores and picks blocks in one kernel per row and attends in a split-position flash pass.
 #include <algorithm>
+#include <cmath>
 
 #include "common/warp.cuh"
 #include "cuda/cuda.cuh"
@@ -227,6 +228,7 @@ struct qsa_args {
   int64_t table_ld, start_ld, lens_ld, seqs, rows;
   int heads, kv_heads, hd, ih, ihd, block, top, block_tokens;
   float scale;
+  float iscale;  // each index head's score weight, 1/sqrt(ihd)
 };
 
 // Row r's sequence and position; false for a padding row (decode length 0, or a row past every span).
@@ -312,7 +314,7 @@ __global__ void __launch_bounds__(Q4_THREADS) qsa_select_k(qsa_args a, int64_t r
     for (int h = 0; h < a.ih; ++h) {
       float dot = 0;
       for (int c = 0; c < a.ihd; ++c) dot += qs[h * a.ihd + c] * __half2float(key[c]);
-      s += fmaxf(0.0f, dot);
+      s += fmaxf(0.0f, dot) * a.iscale;
     }
     sc[b] = s;
   }
@@ -456,7 +458,8 @@ larch_status qsa_attn(larch_stream* vs, const larch_tensor* q, const larch_tenso
     qsa_args a{qv.as<__half>(), iqv.as<__half>(), kv.as<__half>(), vv.as<__half>(), pv.as<__half>(), ov.as<__half>(),
                qv.ld, iqv.ld, kv.ld, vv.ld, pv.ld, ov.ld, tv.as<int32_t>(), sv.as<int32_t>(), lv.as<int32_t>(),
                tv.ld, sv.ld, lv.ld, tv.rows, qv.rows, int(qv.shape[1]), int(pool->n_kv_heads), int(pool->head_dim),
-               int(iqv.shape[1]), int(iqv.shape[2]), int(block), int(top_blocks), int(pool->block_tokens), scale};
+               int(iqv.shape[1]), int(iqv.shape[2]), int(block), int(top_blocks), int(pool->block_tokens), scale,
+               1.0f / std::sqrt(float(iqv.shape[2]))};
     // Blocks a row may score: every block its block table can hold.
     const int64_t max_nb = std::max<int64_t>(1, tv.cols * pool->block_tokens / block);
     const int64_t max_pos = int64_t(top_blocks + 1) * block;

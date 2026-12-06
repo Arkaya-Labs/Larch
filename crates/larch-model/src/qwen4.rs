@@ -185,6 +185,93 @@ pub(super) struct Finds<'a> {
 pub(super) type By<'a, T> = &'a dyn Fn(&str, &[i64]) -> Result<T, LoadError>;
 
 impl Qwen4 {
+    /// A load on a device that lacks Qwen 4's own calls (a GPU backend may answer them UNSUPPORTED)
+    /// is refused here with UnsupportedArch, not at its first step: `larch_hc_norm`, and with sparse
+    /// attention `larch_qsa_attn`, each a one-row call on zeros in buffers of their own. A device
+    /// that cannot dequantize the n-gram table's type (an IQ4_NL table on a backend without i-quants)
+    /// is refused with UnsupportedQuant.
+    pub(super) fn refuse_unsupported(&self, dev: &Device, s: &Stream) -> Result<(), LoadError> {
+        if let Some(t) = self.ple.as_ref().map(|p| (&p.table, p.dim)) {
+            let ((table, dim), bad) = (t, LoadError::BadGguf(code::TENSOR, 0));
+            let row = table
+                .dtype
+                .checked_bytes(dim as u64)
+                .ok_or(bad)?
+                .next_multiple_of(16);
+            let ran = (|| {
+                let b = Buffer::alloc(dev, row + 2 * dim as u64)?;
+                s.upload(&b, 0, &vec![0u8; (row + 2 * dim as u64) as usize])?;
+                let out = Tensor::new(&b, row, DType::F16, &[1, dim])?;
+                ops::dequant(s, &Tensor::new(&b, 0, table.dtype, &[1, dim])?, &out)?;
+                s.sync()
+            })();
+            match ran {
+                Err(KError::Unsupported) => {
+                    let ty = gguf::ggml_type(table.dtype).unwrap_or(0);
+                    return Err(LoadError::UnsupportedQuant(ty));
+                }
+                r => r.map_err(backend)?,
+            }
+        }
+        let ran = (|| {
+            // x f32 [1, 32] at 0, w f32 [1, 32] at 128, out f16 [1, 32] at 256; q, iq and out f16
+            // [1, 1, 32] at 512, 576 and 640; the block table i32 [1, 1] at 768, lens i32 [1] at 832.
+            let b = Buffer::alloc(dev, 1024)?;
+            s.upload(&b, 0, &[0u8; 1024])?;
+            let f32_row = |at| Tensor::new(&b, at, DType::F32, &[1, 32]);
+            ops::hc_norm(
+                s,
+                &f32_row(0)?,
+                &f32_row(128)?,
+                1e-6,
+                &Tensor::new(&b, 256, DType::F16, &[1, 32])?,
+            )?;
+            if self.qsa.is_some() {
+                // One block of 16 positions, one head of 32; a zero length is a padding row.
+                let (k, v) = (Buffer::alloc(dev, 1024)?, Buffer::alloc(dev, 1024)?);
+                s.upload(&k, 0, &[0u8; 1024])?;
+                s.upload(&v, 0, &[0u8; 1024])?;
+                let pool = KvPool {
+                    k: &k,
+                    v: &v,
+                    n_blocks: 1,
+                    block_tokens: 16,
+                    n_layers: 1,
+                    n_kv_heads: 1,
+                    head_dim: 32,
+                    dtype: DType::F16,
+                };
+                let head = |at| Tensor::new(&b, at, DType::F16, &[1, 1, 32]);
+                let (table, lens) = (
+                    Tensor::new(&b, 768, DType::I32, &[1, 1])?,
+                    Tensor::new(&b, 832, DType::I32, &[1])?,
+                );
+                ops::qsa_attn(
+                    s,
+                    &head(512)?,
+                    &head(576)?,
+                    &pool,
+                    &pool,
+                    0,
+                    0,
+                    0,
+                    &table,
+                    None,
+                    &lens,
+                    4,
+                    1,
+                    1.0,
+                    &head(640)?,
+                )?;
+            }
+            s.sync()
+        })();
+        match ran {
+            Err(KError::Unsupported) => Err(LoadError::UnsupportedArch),
+            r => r.map_err(backend),
+        }
+    }
+
     /// A `qwen4exp` GGUF's hyper-connections and n-gram table for `layers` trunk layers, `rows` rows a
     /// step; None for any other arch. `BadGguf` for a missing key or tensor, as llama.cpp refuses them.
     #[allow(clippy::too_many_arguments)]
@@ -390,7 +477,8 @@ struct Shape {
 }
 
 /// A `qwen4exp` GGUF's sparse attention; None without the indexer. A block that differs between
-/// layers, an index head that does not tile a KV row, or a top_k under one block is refused.
+/// layers, a block of one token or one that does not divide top_k (llama.cpp refuses both), or an
+/// index head that does not tile a KV row is refused.
 fn sparse_shape(g: &Gguf, c: &ModelConfig) -> Result<Option<Shape>, LoadError> {
     if c.arch != Arch::Qwen4 {
         return Ok(None);
@@ -415,6 +503,8 @@ fn sparse_shape(g: &Gguf, c: &ModelConfig) -> Result<Option<Shape>, LoadError> {
     let row = c.n_kv_heads * c.head_dim;
     let top = top_k / block.max(1) as u32;
     if blocks.any(|b| b != block)
+        || block == 1
+        || !u64::from(top_k).is_multiple_of(block)
         || block > 64
         || 16 % block != 0
         || idim == 0
