@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Seek, Write};
+use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, SyncSender, TryRecvError, channel, sync_channel};
@@ -999,16 +1000,36 @@ fn weights_mapped(
     host_layers == Some(0) && (backend != larch_kernels::Backend::Metal || file_mapped)
 }
 
-/// `blocks` split into runs of consecutive ids, each with the index of its first block: a run's
-/// K (and its V) is one range of a layer, so it takes one copy, not one a block.
-fn block_runs(blocks: &[u32]) -> impl Iterator<Item = (usize, &[u32])> {
-    let mut at = 0;
-    blocks
-        .chunk_by(|&a, &b| a.checked_add(1) == Some(b))
-        .map(move |run| {
-            at += run.len();
-            (at - run.len(), run)
-        })
+/// A layer copy's spans over `blocks`: `order` holds the blocks' indices sorted by id (a tie in
+/// list order), and each span is a range of `order` whose ids lie in one range of the pool, from
+/// the span's first id to its last, so it takes one copy of K and one of V. A span ends where the
+/// next id is more than `reach` past the last one, or would make the span longer than `cap` ids.
+/// Sorted, not in list order: a chat frees its blocks first to last and the free list hands them
+/// out last first, so the next chat's blocks run down, and copying in list order took a copy (on a
+/// read, a stream sync) a block.
+fn block_spans(blocks: &[u32], reach: u32, cap: u32) -> (Vec<usize>, Vec<Range<usize>>) {
+    let mut order: Vec<usize> = (0..blocks.len()).collect();
+    order.sort_by_key(|&i| blocks[i]);
+    let mut spans = Vec::new();
+    let mut start = 0;
+    for j in 1..=order.len() {
+        let ends = j == order.len() || {
+            let (first, last, next) =
+                (blocks[order[start]], blocks[order[j - 1]], blocks[order[j]]);
+            next - last > reach || next - first >= cap
+        };
+        if ends {
+            spans.push(start..j);
+            start = j;
+        }
+    }
+    (order, spans)
+}
+
+/// A span's first id and its length in ids (see [`block_spans`]).
+fn span_ids(blocks: &[u32], span: &[usize]) -> (u32, usize) {
+    let (first, last) = (blocks[span[0]], blocks[span[span.len() - 1]]);
+    (first, (last - first) as usize + 1)
 }
 
 /// One block's K (or V) bytes in a layer copy of `len` bytes over `blocks`: 0 when both are empty
@@ -1022,18 +1043,34 @@ fn block_bytes(blocks: &[u32], len: usize) -> Result<usize, KError> {
     }
 }
 
-/// A host buffer of `len` zero bytes for a layer copy's staging, or `Oom`.
-fn staging(buf: &mut Vec<u8>, len: usize) -> Result<(), KError> {
-    buf.clear();
-    buf.try_reserve_exact(len).map_err(|_| KError::Oom)?;
-    buf.resize(len, 0);
-    Ok(())
+/// A span's K (or V) bytes at most: staging a copy holds on the host, and a quarter of Metal's.
+const SPAN_BYTES: usize = 16 << 20;
+
+/// The other blocks' bytes a read's span may take in to join two of the blocks it reads: each
+/// download waits for the stream (on Metal a command buffer's round trip), and copying this many
+/// more bytes takes less time than that.
+// ponytail: fixed; an estimate from the 6 Dec 2026 copy-out stress run on the 24 GB M5 (a parked
+// chat's copy took about 20 us a sync with every block its own download). Revisit with the
+// split spill times (`larch_kv_spill`) if a read of scattered blocks still spends most of its
+// time on the device copy.
+const SPAN_GAP_BYTES: usize = 256 << 10;
+
+/// A host buffer of at least `len` bytes for a layer copy's staging, kept between spans (zeroed
+/// only as it grows), or `Oom`.
+fn staging(buf: &mut Vec<u8>, len: usize) -> Result<&mut [u8], KError> {
+    if buf.len() < len {
+        buf.try_reserve_exact(len - buf.len())
+            .map_err(|_| KError::Oom)?;
+        buf.resize(len, 0);
+    }
+    Ok(&mut buf[..len])
 }
 
 /// One layer of `blocks`' KV (pool buffers `k` and `v`) in a carry's order, each block's K then
-/// its V, into `out`: one download of K and one of V a run of consecutive blocks (each download
-/// syncs the stream), then interleaved on the host. On the 128k Folio run, a block at a time took
-/// about 85 ms a layer of an 8,192-token segment. Staging: a run's K and V, at most `out`'s size.
+/// its V, into `out`: one download of K and one of V a span of nearby ids ([`block_spans`], each
+/// download syncs the stream), the gaps between the blocks included, then picked out on the host.
+/// On the 128k Folio run, a block at a time took about 85 ms a layer of an 8,192-token segment.
+/// Staging: a span's K and V, at most [`SPAN_BYTES`] each.
 fn layer_download(
     s: &larch_kernels::Stream,
     (k_pool, v_pool): (&Buffer, &Buffer),
@@ -1043,27 +1080,30 @@ fn layer_download(
     out: &mut [u8],
 ) -> Result<(), KError> {
     let block = block_bytes(blocks, out.len())?;
+    let reach = 1 + SPAN_GAP_BYTES / block.max(1);
+    let cap = (SPAN_BYTES / block.max(1)).max(1);
+    let (order, spans) = block_spans(blocks, to_u32(reach), to_u32(cap));
     let (mut k, mut v) = (Vec::<u8>::new(), Vec::<u8>::new());
-    for (i, run) in block_runs(blocks) {
-        let at = (layer * n_blocks + u64::from(run[0])) * block as u64;
-        staging(&mut k, run.len() * block)?;
-        staging(&mut v, run.len() * block)?;
-        s.download(k_pool, at, &mut k)?;
-        s.download(v_pool, at, &mut v)?;
-        let dst = &mut out[2 * i * block..2 * (i + run.len()) * block];
-        for ((pair, k), v) in (dst.chunks_exact_mut(2 * block))
-            .zip(k.chunks_exact(block))
-            .zip(v.chunks_exact(block))
-        {
-            pair[..block].copy_from_slice(k);
-            pair[block..].copy_from_slice(v);
+    for span in spans {
+        let span = &order[span];
+        let (first, ids) = span_ids(blocks, span);
+        let at = (layer * n_blocks + u64::from(first)) * block as u64;
+        let (k, v) = (staging(&mut k, ids * block)?, staging(&mut v, ids * block)?);
+        s.download(k_pool, at, k)?;
+        s.download(v_pool, at, v)?;
+        for &i in span {
+            let from = (blocks[i] - first) as usize * block;
+            let pair = &mut out[2 * i * block..2 * (i + 1) * block];
+            pair[..block].copy_from_slice(&k[from..from + block]);
+            pair[block..].copy_from_slice(&v[from..from + block]);
         }
     }
     Ok(())
 }
 
 /// [`layer_download`]'s inverse: `bytes` into `blocks` of one layer, one upload of K and one of V
-/// a run of consecutive blocks. Staging: a run's K (then its V), at most half of `bytes`.
+/// a span of consecutive ids, never a gap (another chat's KV). A block named twice takes its last
+/// bytes. Staging: a span's K (then its V), at most [`SPAN_BYTES`].
 fn layer_upload(
     s: &larch_kernels::Stream,
     (k_pool, v_pool): (&Buffer, &Buffer),
@@ -1073,19 +1113,28 @@ fn layer_upload(
     bytes: &[u8],
 ) -> Result<(), KError> {
     let block = block_bytes(blocks, bytes.len())?;
+    let cap = (SPAN_BYTES / block.max(1)).max(1);
+    let (order, spans) = block_spans(blocks, 1, to_u32(cap));
     let mut half = Vec::<u8>::new();
-    for (i, run) in block_runs(blocks) {
-        let at = (layer * n_blocks + u64::from(run[0])) * block as u64;
-        let src = &bytes[2 * i * block..2 * (i + run.len()) * block];
-        for (skip, pool) in [(0, k_pool), (1, v_pool)] {
-            half.clear();
-            half.try_reserve_exact(run.len() * block)
-                .map_err(|_| KError::Oom)?;
-            half.extend(src.chunks_exact(block).skip(skip).step_by(2).flatten());
-            s.upload(pool, at, &half)?;
+    for span in spans {
+        let span = &order[span];
+        let (first, ids) = span_ids(blocks, span);
+        let at = (layer * n_blocks + u64::from(first)) * block as u64;
+        for (skip, pool) in [(0, k_pool), (block, v_pool)] {
+            let half = staging(&mut half, ids * block)?;
+            for &i in span {
+                let (to, from) = ((blocks[i] - first) as usize * block, 2 * i * block + skip);
+                half[to..to + block].copy_from_slice(&bytes[from..from + block]);
+            }
+            s.upload(pool, at, half)?;
         }
     }
     Ok(())
+}
+
+/// `n` as a u32, saturating: a span's reach and cap in ids.
+fn to_u32(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
 }
 
 /// How long the engine must sit with no request running or queued, no pin held and no import
@@ -6775,7 +6824,7 @@ mod tests {
 
     use super::{
         Capture, Dims, EffectiveConfig, Engine, FitPlan, GRAPH_BYTES, GraphKey, Loaded, Partial,
-        Refusal, block_runs, budget_layers, capture_charge, eager_line, gated_plan,
+        Refusal, block_spans, budget_layers, capture_charge, eager_line, gated_plan,
         graph_decode_bucket, graph_reserve, graphs_fit, graphs_fit_gated, layer_download,
         layer_upload, mixed_key, remeasured_charge, says_eager, startup_config, step_floor,
         weights_mapped,
@@ -6843,22 +6892,72 @@ mod tests {
         assert!(!weights_mapped(Cuda, Some(1), false));
     }
 
-    /// A pin's or carry's blocks copy a run of consecutive ids at a time, each run with the index
-    /// of its first block in the list; anything else, a wrap at `u32::MAX` included, starts a run.
+    /// A layer copy goes span by span over the blocks sorted by id: consecutive ids join whatever
+    /// the list's order (a chat's blocks run down, last block first), a read also joins over
+    /// short gaps, and a span ends at its cap. A wrap at `u32::MAX` is a gap like any other.
     #[test]
-    fn blocks_copy_in_runs_of_consecutive_ids() {
-        let runs = |b: &[u32]| {
-            block_runs(b)
-                .map(|(i, r)| (i, r.to_vec()))
+    fn blocks_copy_in_spans_of_nearby_ids() {
+        let spans = |b: &[u32], reach, cap| {
+            let (order, spans) = block_spans(b, reach, cap);
+            (spans.into_iter())
+                .map(|r| order[r].to_vec())
                 .collect::<Vec<_>>()
         };
+        let runs = [4, 5, 6, 9, 10, 2];
+        assert_eq!(spans(&runs, 1, 64), [vec![5], vec![0, 1, 2], vec![3, 4]]);
+        assert_eq!(spans(&runs, 3, 64), [vec![5, 0, 1, 2, 3, 4]]);
+        assert_eq!(spans(&runs, 3, 4), [vec![5, 0, 1], vec![2, 3], vec![4]]);
+        assert_eq!(spans(&[9, 8, 7, 3], 1, 64), [vec![3], vec![2, 1, 0]]);
+        assert_eq!(spans(&[7, 7, 8], 1, 64), [vec![0, 1, 2]]);
+        assert_eq!(spans(&[7], 1, 1), [vec![0]]);
+        assert_eq!(spans(&[u32::MAX, 0], 1, 64), [vec![1], vec![0]]);
+        assert!(spans(&[], 1, 64).is_empty());
+    }
+
+    /// Blocks in any order, a chat's falling ids and two chats' interleaved ones included, read
+    /// and write back the same bytes, and a read over a gap leaves the gap's blocks as they were.
+    #[test]
+    fn a_layer_copies_blocks_in_any_order() {
+        let dev = larch_kernels::Device::open(CPU).unwrap();
+        let s = Stream::new(&dev).unwrap();
+        let (block, n_blocks, layers) = (8usize, 40u64, 2u64);
+        let size = layers * n_blocks * block as u64;
+        let pool = || larch_kernels::Buffer::alloc(&dev, size).unwrap();
+        let (k, v) = (pool(), pool());
+        let fill: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+        s.upload(&k, 0, &fill).unwrap();
+        s.upload(&v, 0, &fill).unwrap();
+        let blocks = [30u32, 29, 28, 20, 18, 16, 3, 39, 0];
+        let bytes: Vec<u8> = (0..2 * blocks.len() * block)
+            .map(|i| (i * 7 + 3) as u8)
+            .collect();
+        layer_upload(&s, (&k, &v), n_blocks, 1, &blocks, &bytes).unwrap();
+        let (mut ks, mut vs) = (vec![0u8; size as usize], vec![0u8; size as usize]);
+        s.download(&k, 0, &mut ks).unwrap();
+        s.download(&v, 0, &mut vs).unwrap();
+        let mut want = (fill.clone(), fill.clone());
+        for (j, &b) in blocks.iter().enumerate() {
+            let at = (n_blocks as usize + b as usize) * block;
+            want.0[at..at + block].copy_from_slice(&bytes[2 * j * block..(2 * j + 1) * block]);
+            want.1[at..at + block]
+                .copy_from_slice(&bytes[(2 * j + 1) * block..(2 * j + 2) * block]);
+        }
+        assert!(ks == want.0 && vs == want.1, "only the named blocks change");
+        let mut back = vec![0u8; bytes.len()];
+        layer_download(&s, (&k, &v), n_blocks, 1, &blocks, &mut back).unwrap();
+        assert_eq!(back, bytes);
+        let twice = [5u32, 5];
+        let last: Vec<u8> = (0..4 * block).map(|i| (i / block) as u8).collect();
+        layer_upload(&s, (&k, &v), n_blocks, 0, &twice, &last).unwrap();
+        let mut one = vec![0u8; 2 * block];
+        layer_download(&s, (&k, &v), n_blocks, 0, &[5], &mut one).unwrap();
         assert_eq!(
-            runs(&[4, 5, 6, 9, 10, 2]),
-            [(0, vec![4, 5, 6]), (3, vec![9, 10]), (5, vec![2])]
+            one,
+            last[2 * block..],
+            "a block named twice keeps its last bytes"
         );
-        assert_eq!(runs(&[7]), [(0, vec![7])]);
-        assert_eq!(runs(&[u32::MAX, 0]), [(0, vec![u32::MAX]), (1, vec![0])]);
-        assert!(runs(&[]).is_empty());
+        let past = layer_download(&s, (&k, &v), n_blocks, 1, &[39, 40], &mut back[..4 * block]);
+        assert!(matches!(past, Err(KError::InvalidArg)));
     }
 
     /// An encode slice is as many layers as the measured time fits in the step budget, at least one.
