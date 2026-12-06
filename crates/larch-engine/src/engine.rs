@@ -1585,19 +1585,23 @@ fn graph_diagnostics() -> bool {
     std::env::var("LARCH_GRAPH_DIAGNOSTICS").is_ok_and(|v| v == "1")
 }
 
-/// Whether a context the engine raised for a projector (above the caller's `asked`) should be
-/// halved because it fits only without decode graphs (`decode_graphs` on, and the plan kept none:
-/// `with_graphs` false when the gate turned them off, kept only their floor, or none were reserved). One full context comes
-/// before the graphs in the fit, so a raised context can take their room: Qwen3.5-2B on a 4 GB card
-/// fit 32k without graphs and decoded at 38 tok/s, where 16k with them gave 68.
-fn trade_context_for_graphs(
-    graphs_on: bool,
-    with_graphs: bool,
-    projector: bool,
-    context: u32,
-    asked: u32,
-) -> bool {
-    graphs_on && !with_graphs && projector && context > asked.max(crate::VISION_MIN_CONTEXT)
+/// Whether a context the engine raised (for a projector, or one the caller left to the load: above
+/// the caller's `asked`) should be halved because it fits only at a speed cost (`lost`: decode
+/// graphs on and the plan kept none, as the gate turned them off, kept only their floor or reserved
+/// none; or the host experts' streaming pool refused). One full context comes before both in the
+/// fit, so a raised context can take their room: Qwen3.5-2B on a 4 GB card fit 32k without graphs
+/// and decoded at 38 tok/s, where 16k with them gave 68.
+fn trade_context(lost: bool, raised: bool, context: u32, asked: u32) -> bool {
+    lost && raised && context > asked.max(crate::VISION_MIN_CONTEXT)
+}
+
+/// The next context a load tries below `context`: half, but not below `floor`, and the caller's
+/// `asked` before anything under it (a model trained for 40,960 tries 32,768 before 20,480).
+fn halve(context: u32, asked: u32, floor: u32) -> u32 {
+    match context / 2 {
+        half if context > asked && half < asked => asked.max(floor),
+        half => half.max(floor),
+    }
 }
 
 /// Whether graphs keep `GRAPH_FIT_MIN_KV` of the pool's blocks without them; [`gated_plan`] holds
@@ -1909,6 +1913,13 @@ impl Loaded {
             (None, _) => opts.max_context,
         }
         .min(mc.ctx_train);
+        // A context the caller left to the load (a floor) grows as a projector's does: the weights
+        // were placed for `opts.max_context`, and the memory that placement left holds as much of
+        // the model's own context as fits, halved from there, never at decode speed's cost.
+        let raised = opts.mmproj.is_some() || opts.context_floor.is_some();
+        if opts.context_floor.is_some() {
+            max_context = max_context.max(crate::fit::context_cap(&mc));
+        }
         // The largest context that fit only without decode graphs, kept while smaller ones are tried.
         let mut first_fit = None;
         let (dims, [ib, lb, sb], scratch, plan, graphs) = loop {
@@ -1977,19 +1988,20 @@ impl Loaded {
                 Err(LoadError::DoesNotFit { .. })
                     if first_fit.is_none() && floor.is_some_and(|f| max_context > f) =>
                 {
-                    max_context = (max_context / 2).max(floor.unwrap_or(max_context));
+                    let floor = floor.unwrap_or(max_context);
+                    max_context = halve(max_context, opts.max_context, floor);
                 }
                 Ok((p, kept))
-                    if trade_context_for_graphs(
-                        graphs_on,
-                        kept && p.graph_bytes > 0 && !p.graph_floor,
-                        projector,
+                    if trade_context(
+                        (graphs_on && !(kept && p.graph_bytes > 0 && !p.graph_floor))
+                            || (stream_want > 0 && p.stream_pool_bytes == 0),
+                        raised,
                         max_context,
                         opts.max_context,
                     ) =>
                 {
                     first_fit.get_or_insert((max_context, (dims, bytes, scratch, p, kept)));
-                    max_context = (max_context / 2).max(crate::VISION_MIN_CONTEXT);
+                    max_context = halve(max_context, opts.max_context, crate::VISION_MIN_CONTEXT);
                 }
                 // A floor is not the graphs a smaller context may still get whole.
                 Ok((p, kept)) if !graphs_on || (kept && p.graph_bytes > 0 && !p.graph_floor) => {
@@ -8526,33 +8538,64 @@ mod tests {
         );
     }
 
-    /// A context raised for a projector is halved rather than kept without decode graphs; the
-    /// caller's own context, a load without a projector, a plan with graphs, and graphs off are not.
+    /// A context left to the load grows past the one asked to what the memory holds, up to the
+    /// model's own (the CPU device's 2 GiB budget holds 64k of 16 KiB a token); a chosen one stays.
     #[test]
-    fn a_raised_vision_context_gives_way_to_the_decode_graphs() {
-        let (none, some) = (false, true);
-        use crate::engine::trade_context_for_graphs;
-        assert!(trade_context_for_graphs(true, none, true, 32_768, 8_192));
+    fn a_context_left_to_the_load_grows_to_what_fits() {
+        let start = |floor: Option<u32>| {
+            let load = Box::new(move |_: &_, _: &_, _| {
+                let f = FakeModel::new(64);
+                let mut c = f.config().clone();
+                (
+                    c.n_layers,
+                    c.kv_layers,
+                    c.n_kv_heads,
+                    c.head_dim,
+                    c.ctx_train,
+                ) = (4, 4, 8, 128, 131_072);
+                Ok(Box::new(Shaped(f, c)) as Box<dyn Model>)
+            });
+            let mut opts = EngineOptions::new(PathBuf::from("fake"), CPU);
+            opts.context_floor = floor;
+            let engine = start_with(opts, load).expect("loads");
+            let ctx = engine.deployment().ctx_max;
+            engine.shutdown();
+            ctx
+        };
+        assert_eq!(start(Some(4096)), 65_536);
+        assert_eq!(start(None), 8192, "a chosen context is the one loaded");
+    }
+
+    /// A raised context (a projector's, or one left to the load) is halved rather than kept at a
+    /// speed cost; the caller's own context, a context not raised, and a plan that lost nothing
+    /// are not.
+    #[test]
+    fn a_raised_context_gives_way_to_the_decode_graphs() {
+        use crate::engine::trade_context;
+        assert!(trade_context(true, true, 32_768, 8_192));
+        assert!(!trade_context(false, true, 32_768, 8_192), "lost nothing");
+        assert!(!trade_context(true, false, 32_768, 8_192), "not raised");
         assert!(
-            !trade_context_for_graphs(true, some, true, 32_768, 8_192),
-            "graphs reserved"
-        );
-        assert!(
-            !trade_context_for_graphs(false, none, true, 32_768, 8_192),
-            "graphs off"
-        );
-        assert!(
-            !trade_context_for_graphs(true, none, false, 32_768, 8_192),
-            "no projector"
-        );
-        assert!(
-            !trade_context_for_graphs(true, none, true, 32_768, 32_768),
+            !trade_context(true, true, 32_768, 32_768),
             "the caller's own"
         );
         assert!(
-            !trade_context_for_graphs(true, none, true, crate::VISION_MIN_CONTEXT, 0),
+            !trade_context(true, true, crate::VISION_MIN_CONTEXT, 0),
             "the floor"
         );
+    }
+
+    /// Halving stops at the floor and tries the caller's own context before going under it.
+    #[test]
+    fn a_grown_context_halves_back_to_the_callers() {
+        use crate::engine::halve;
+        assert_eq!(halve(131_072, 32_768, 8_192), 65_536);
+        assert_eq!(halve(40_960, 32_768, 8_192), 32_768);
+        assert_eq!(halve(32_768, 32_768, 8_192), 16_384);
+        assert_eq!(halve(16_384, 32_768, 8_192), 8_192);
+        assert_eq!(halve(65_536, 1_024, 2_048), 32_768);
+        assert_eq!(halve(3_000, 2_500, 2_048), 2_500);
+        assert_eq!(halve(3_000, 1_000, 2_048), 2_048);
     }
 
     /// A projector raises the context to `VISION_MAX_CONTEXT`; a reload to another model drops the
