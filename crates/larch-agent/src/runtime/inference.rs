@@ -1,4 +1,5 @@
 //! A fresh session for each executor; restore only committed delivered messages.
+use crate::skills::read_papers::KV_BLOCK_TOKENS;
 use crate::workers::{self, Answer};
 use larch::{
     ChatMessage, EngineError, GenParams, Larch, Session, SessionOptions, TextEvent, TextStream,
@@ -336,6 +337,28 @@ impl Admission for SeatAdmission {
     }
 }
 
+/// The tokens a helper's request is sized for (a page's card, a document's chunk and its answer):
+/// the context the app and `larch chat` loaded before their window grew to what the memory holds.
+pub const HELPER_TOKENS: u64 = 8_192;
+
+/// How many helpers' requests may run at once on `larch`'s engine: as many as its KV pool holds
+/// at [`HELPER_TOKENS`] each, and never fewer than it holds whole windows (`fit_max_seqs`, more
+/// on a window below that). Counted by the window alone, a window grown to the pool's size left one
+/// seat. A helper that runs past its share takes another's room only for a while: the engine
+/// moves a waiting chat's KV to disk, and a running one that must give way is copied there and
+/// goes on where it stopped (6 Dec 2026, m13 on a 24 GB M5: 0 preemptions, 0 tokens recomputed).
+pub fn helper_seats(larch: &Larch) -> usize {
+    let d = larch.deployment();
+    seats_for(d.fit_max_seqs, d.kv_pool_blocks)
+}
+
+/// [`helper_seats`] of a deployment that fits `fit_max_seqs` whole windows in `kv_pool_blocks`.
+fn seats_for(fit_max_seqs: u32, kv_pool_blocks: u32) -> usize {
+    let blocks = HELPER_TOKENS.div_ceil(KV_BLOCK_TOKENS);
+    let fit = u64::from(fit_max_seqs).max(u64::from(kv_pool_blocks) / blocks);
+    usize::try_from(fit).unwrap_or(usize::MAX).max(1)
+}
+
 /// The engines' seats by `Larch::engine_id`, so every caller of one engine in the process finds
 /// the same handle (`SeatAdmission::of`) without each signature on the way carrying it. Tests
 /// that each load their own engine never share seats.
@@ -345,15 +368,14 @@ static SEATS: Mutex<Vec<(u64, SeatAdmission)>> = Mutex::new(Vec::new());
 
 impl SeatAdmission {
     /// The seats of `larch`'s engine, shared by every model caller in the process: as many as
-    /// its KV pool fits sequences, unless its loader set them (`install`).
+    /// its KV pool fits helpers ([`helper_seats`]), unless its loader set them (`install`).
     pub fn of(larch: &Larch) -> SeatAdmission {
         let engine = larch.engine_id();
         let mut all = SEATS.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((_, seats)) = all.iter().find(|(e, _)| *e == engine) {
             return seats.clone();
         }
-        let fit = usize::try_from(larch.deployment().fit_max_seqs).unwrap_or(usize::MAX);
-        let seats = SeatAdmission::new(fit.max(1)).expect("a positive capacity");
+        let seats = SeatAdmission::new(helper_seats(larch)).expect("a positive capacity");
         all.push((engine, seats.clone()));
         seats
     }
@@ -549,6 +571,18 @@ mod tests {
         while seats.pool().waiting.len() != n {
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    /// Helpers count by their own size: a window grown to the pool's size (m13 on the 24 GB M5:
+    /// 3,894 blocks, a 61,440-token window, one whole window) still seats seven helpers, a window
+    /// below a helper's size keeps its whole-window count, and an unknown pool seats one.
+    #[test]
+    fn helpers_are_seated_by_their_own_size_not_the_window() {
+        assert_eq!(seats_for(1, 3_894), 7);
+        assert_eq!(seats_for(7, 3_894), 7);
+        assert_eq!(seats_for(15, 3_894), 15);
+        assert_eq!(seats_for(0, 0), 1);
+        assert_eq!(seats_for(1, 511), 1);
     }
 
     #[test]

@@ -1132,6 +1132,11 @@ impl App {
         // A chat the pool is short of (an idle one, or a helper that gives way) moves its KV to
         // disk instead of losing it, and its next turn goes on from there.
         opts.kv_spill_bytes = larch::kv_spill_budget();
+        // The window is the largest the memory holds, up to the model's own (as `larch serve`'s):
+        // the weights are placed for the default context, and the load grows it with what is
+        // left. Helpers still run several at once, seated by their own size
+        // (`SeatAdmission::of`), and a long chat compacts later.
+        opts.context_floor = Some(opts.max_context);
         // A vision projector beside the model loads with it (the engine makes room for a few
         // images); one that will not (a backend without the vision ops, a device without the room)
         // leaves the model to load alone, as it did before projectors were looked for, and the app

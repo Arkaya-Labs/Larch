@@ -2129,11 +2129,12 @@ fn fetch_round(ctx: &ToolCtx, urls: &[&str], seen: &mut Seen) -> Vec<Result<Page
     out
 }
 
-/// Readers that run at once on `pages` cards: all of them, as far as the engine's fit (or
-/// config.toml's `max_workers`, when higher) and its KV pool hold them, so none preempts another.
+/// Readers that run at once on `pages` cards: all of them, as far as the engine's helper seats
+/// (or config.toml's `max_workers`, when higher) and its KV pool hold them, so none preempts
+/// another.
 fn readers(larch: &Larch, workers: Workers, pages: usize) -> usize {
     let d = larch.deployment();
-    let fit = usize::try_from(d.fit_max_seqs).unwrap_or(usize::MAX);
+    let fit = crate::runtime::inference::helper_seats(larch);
     let room = Workers {
         max_workers: fit.max(workers.max_workers),
         ..workers

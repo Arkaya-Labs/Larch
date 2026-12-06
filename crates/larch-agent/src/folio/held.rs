@@ -14,7 +14,7 @@ use std::{
 use larch::{EngineError, Larch, Pin, PinError, TextEvent, api::invalid};
 use larch_model::chat::ToolMessage;
 
-use super::{Doc, Documents, Route, cache, in_time, pages, route, system};
+use super::{Doc, Documents, PLAIN_CONTEXT, Route, cache, in_time, pages, route, system};
 use crate::{run::AgentEvent, skill::SkillError};
 
 /// What a call needs of its chat and the engine.
@@ -125,7 +125,7 @@ impl Held {
         };
         let rate = cache::read_rate(&cache::dir(env.data), env.larch.model_path());
         let fit = |n: u32| in_time(env.larch.document_fit(n), n, rate);
-        let plan = route(docs, env.context, count, fit);
+        let plan = route(docs, env.context.min(PLAIN_CONTEXT), count, fit);
         let (docs, kind) = match plan {
             Route::Small(docs) => (docs, Kind::Small),
             Route::Pinned(docs, _) => (docs, Kind::Pinned),

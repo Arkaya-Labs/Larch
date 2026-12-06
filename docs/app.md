@@ -49,6 +49,11 @@ itself.
 
 Switching models unloads the current one first. Chats keep their history but start a fresh context.
 
+A chat's context is as long as the GPU memory holds beside the model, up to the model's own length
+(on a 24 GB Mac with the 35B, about 61,000 tokens). Helpers that read pages or document sections
+still run several at once: when they need more memory than is free, a waiting chat's memory moves to
+disk and comes back for its next turn.
+
 ### Faster on this computer
 
 Some models are larger than the GPU. For those Larch knows how to speed up, the model's card offers

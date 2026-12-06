@@ -611,11 +611,17 @@ fn a_set_is_routed_again_when_the_context_changes_and_a_large_one_is_kept() {
         data: dir.path(),
         stop: AtomicBool::new(false),
     };
-    let docs = document(900);
+    // Plain text up to the default context's room (`folio::PLAIN_CONTEXT`), however large the
+    // context loaded: the rules and this set are under 2,048 tokens.
+    let docs = document(300);
     let small = Held::open(&run.env(32_768), docs.clone(), &mut |_| {}, &mut || {}).unwrap();
     assert_eq!(small.kind, folio::held::Kind::Small);
     assert!(small.same(&docs, &run.env(32_768)));
     assert!(!small.same(&docs, &run.env(8_192)));
+    // Past that room it is pinned (its file keeps it over a restart), though the context loaded
+    // would hold it as text.
+    let medium = Held::open(&run.env(32_768), document(900), &mut |_| {}, &mut || {}).unwrap();
+    assert_eq!(medium.kind, folio::held::Kind::Pinned);
     let long = document(200_000);
     let large = Held::open(&run.env(512), long.clone(), &mut |_| {}, &mut || {}).unwrap();
     assert_eq!(large.kind, folio::held::Kind::Large);

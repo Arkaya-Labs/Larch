@@ -657,7 +657,8 @@ struct Model {
     /// pool; 0 turns it off. Without it, LARCH_PREFIX_CACHE_BLOCKS, else `PREFIX_CACHE_BLOCKS`.
     #[arg(long)]
     prefix_cache_blocks: Option<usize>,
-    /// Tokens of context each chat gets; without it the engine's default, as the app has.
+    /// Tokens of context each chat gets. Without it, a chat takes the largest window the memory
+    /// holds, up to the model's own, as the app does; a bench keeps the engine's default.
     #[arg(long)]
     max_context: Option<u32>,
 }
@@ -816,8 +817,12 @@ fn load_into(
     } else if !set {
         opts.prefix_cache_blocks = PREFIX_CACHE_BLOCKS;
     }
-    if let Some(tokens) = m.max_context {
-        opts.max_context = tokens;
+    // `--max-context` loads that context; without it a chat takes the largest window the memory
+    // holds, as the app does, and a bench keeps the default so its runs compare.
+    match m.max_context {
+        Some(tokens) => opts.max_context = tokens,
+        None if bench.is_none() => opts.context_floor = Some(opts.max_context),
+        None => {}
     }
     opts.documents = documents;
     let full = opts.max_context;
