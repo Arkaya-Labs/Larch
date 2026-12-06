@@ -185,6 +185,9 @@ static inline u32 st_splits(u32 n, u32 k, u32 cores) {
 #define MMVQ1_SG 2
 #define MMVQ1_NR 2
 #define MMVQ1N_C 4  // columns per simdgroup of mmvq_id1n (experts under 4 blocks wide)
+/// mmvq at 1 row for Q8_0 (ops.metal mmvq1_q8_0): 4 simdgroups a threadgroup, 2 columns each below k
+/// MMVQ1_Q8_SPLIT_K; from there 1 column a threadgroup, its 4 simdgroups splitting k.
+#define MMVQ1_Q8_SPLIT_K 1024
 
 /// Attention's shape limits, shared so host dispatch and kernel layout agree: one simdgroup serves up to
 /// ATTN_GROUP q heads of a kv head, each lane holds 2 chunks of 4 dims per head, and the split-K reduce

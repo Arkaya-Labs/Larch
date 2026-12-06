@@ -544,6 +544,22 @@ static void mmvq_rows() {
       }
     }
   }
+  // Q8_0 at 1 row from k 1024 splits k 4 ways: a partial 32-block step (k 1056) and Qwen 4's narrow 8192 x 260.
+  for (const auto& [n_q8, k] : {std::pair<int64_t, int64_t>{67, 1056}, {260, 8192}}) {
+    const both w = up(make(LARCH_Q8_0, {n_q8, k}, 2)), bias = up(make(LARCH_F32, {n_q8}, 3));
+    const both x = up(make(LARCH_F16, {1, k}, 5));
+    for (const larch_dtype out_type : {LARCH_F16, LARCH_F32}) {
+      for (const bool with_bias : {false, true}) {
+        const both out = up(make(out_type, {1, n_q8}, 7));
+        const std::string name = "mmvq q8_0 k " + std::to_string(k) + " n " + std::to_string(n_q8) + ", 1 row " +
+                                 (out_type == LARCH_F16 ? "f16" : "f32") + (with_bias ? " bias" : " no bias");
+        run(name, [&](int i) {
+          return larch_mmvq(sides[i].s, &w.t[i], &x.t[i], with_bias ? &bias.t[i] : nullptr, &out.t[i]);
+        });
+        same(name, out, out_type == LARCH_F16 ? 2e-3 : 1e-3, 1e-3);
+      }
+    }
+  }
 }
 
 // mmvq's tile kernel: every format, a ragged last threadgroup, and k = 96 for the 32-element formats (a
