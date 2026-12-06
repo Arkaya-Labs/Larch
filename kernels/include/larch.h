@@ -17,7 +17,7 @@
  * stream returns, or larch_event_sync on an event recorded on it after the download, and holds the
  * data once that returns LARCH_OK (a backend may finish earlier, never later).
  *
- * ABI 3 to 6 add entries a backend may lack: it then answers a call LARCH_ERR_UNSUPPORTED, after the
+ * ABI 3 to 7 add entries a backend may lack: it then answers a call LARCH_ERR_UNSUPPORTED, after the
  * same argument checks as every backend (so a malformed call is still INVALID_ARG). The CPU devices
  * have them all. */
 #ifndef LARCH_H
@@ -29,7 +29,7 @@
 extern "C" {
 #endif
 
-#define LARCH_ABI_VERSION 6
+#define LARCH_ABI_VERSION 7
 
 typedef enum {
   LARCH_OK = 0,
@@ -60,7 +60,7 @@ typedef enum {
   LARCH_Q3_K,     /* weights only: a GPU backend without its kernels answers UNSUPPORTED */
   LARCH_Q2_K,     /* ABI 5, weights only: a GPU backend answers UNSUPPORTED where it has no kernel for it (CUDA has
                       embed, dequant and the mmvq_id calls) */
-  /* ABI 6, weights only, GGML's i-quants: a GPU backend without their kernels answers UNSUPPORTED. CUDA has every call
+  /* ABI 7, weights only, GGML's i-quants: a GPU backend without their kernels answers UNSUPPORTED. CUDA has every call
    * but quant_gemm's direct path and the fused entries' dense projections (a shared expert, fused_moe_in, fused_gdn_in,
    * fused_proj_add), which refuse them. 13 is left to the Inkling 2 port's NVFP4, so neither renumbers the other. */
   LARCH_IQ4_NL = 14, /* 32 weights in 18 bytes: f16 d, 16 bytes of 4-bit indices into GGML's kvalues_iq4nl */

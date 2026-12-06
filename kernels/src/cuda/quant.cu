@@ -329,8 +329,8 @@ __device__ __forceinline__ uint4 ld16_win(const uint8_t* p) {
 }
 
 // 8 bytes at a 2-byte aligned p from the aligned 8-byte words around it (one where p is aligned): two requests in place
-// of four 2-byte loads, on the device or over the bus. Reads up to 6 bytes past p + 8, which the caller keeps inside
-// its block.
+// of four 2-byte loads, on the device or over the bus. Reads up to 6 bytes before p and up to 6 past p + 8: the caller
+// keeps the tail inside its block, and the head stays in the buffer, whose start is 8-byte aligned.
 __device__ __forceinline__ uint2 ld8_win(const uint8_t* p) {
   const unsigned a = unsigned(uintptr_t(p)) & 7;
   const uint2* q = reinterpret_cast<const uint2*>(p - a);
@@ -742,7 +742,8 @@ __device__ __forceinline__ void iq3_quad(uint32_t grid, uint32_t t, float a, flo
 
 // Lane u: sub-block i = u % 8 of block u / 8 (decode8's layout): its 8 qs bytes, qh byte, 32 sign bits and the scale
 // byte holding its nibble; the grid entries are gathered at decode. 110-byte blocks are only ever 2-byte aligned: qs by
-// ld8_win (whose reads end by byte 71, inside the block), the signs by two 2-byte loads.
+// ld8_win (whose reads end by byte 71, inside the block, and start at most 6 bytes before qs), the signs by two 2-byte
+// loads.
 template <>
 struct unit<LARCH_IQ3_S> {
   static constexpr int HI = 16, P = 4;

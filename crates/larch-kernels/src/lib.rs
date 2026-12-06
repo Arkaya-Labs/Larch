@@ -220,7 +220,7 @@ pub enum DType {
     Q5_0,
     Q3K,
     Q2K,
-    /// GGML's i-quants (ABI 6): a GPU backend without their kernels answers `Unsupported`.
+    /// GGML's i-quants (ABI 7): a GPU backend without their kernels answers `Unsupported`.
     IQ4NL,
     IQ4XS,
     IQ3S,
