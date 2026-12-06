@@ -5182,6 +5182,8 @@ mod tests {
     thread_local! {
         /// Sessions whose next KV load fails partway, as [`step`] replays the engine.
         static FAILED_LOADS: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// Sessions whose next KV write to disk fails, as [`step`] replays the engine.
+        static FAILED_WRITES: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
     /// One step, with `tokens` as what the model samples; checks every per-step invariant.
@@ -5272,6 +5274,11 @@ mod tests {
         // KV out of the pool before anything else; this model tracks no KV bytes.
         for (session, blocks) in std::mem::take(&mut s.kv_out) {
             assert!(!blocks.is_empty(), "an empty spill");
+            if FAILED_WRITES.with_borrow(|f| f.contains(&session)) {
+                FAILED_WRITES.with_borrow_mut(|f| f.retain(|&x| x != session));
+                s.kv_spilled(session, None);
+                continue;
+            }
             let file = tempfile::tempfile().unwrap();
             file.set_len((blocks.len() * s.kv_block_bytes) as u64)
                 .unwrap();
@@ -7615,12 +7622,16 @@ mod tests {
 
     /// Two chats decoding long answers in a pool that holds one and a half of them: the newer
     /// gives way. With KV moving out of the pool, it parks its KV and state mid-answer, its KV goes
-    /// to disk, and it goes on from where it stopped with nothing computed again; without, it
-    /// computes its tokens again. Both answer the same, on a dense model and a hybrid.
+    /// to disk, and it goes on from where it stopped with nothing computed again; without, or where
+    /// the write to disk fails, it computes its tokens again. All answer the same, on a dense
+    /// model and a hybrid.
     #[test]
     fn a_chat_that_gives_way_copies_its_kv_out() {
         let limits = lim(Policy::DecodeFirst, 2, 2048, 1.0);
-        let run = |spill: bool, hybrid: bool| {
+        let run = |spill: bool, fail: bool, hybrid: bool| {
+            if fail {
+                FAILED_WRITES.with_borrow_mut(|f| f.push(2));
+            }
             // 140 tokens of KV each at the end; 12 blocks hold 192.
             let mut s = Scheduler::new(12);
             if spill {
@@ -7640,6 +7651,7 @@ mod tests {
                 .collect();
             run_all(&mut s, &limits, &[90], &mut t);
             s.check();
+            assert!(FAILED_WRITES.with_borrow(Vec::is_empty), "the write ran");
             let answers: Vec<Vec<u32>> = (rx.iter())
                 .map(|rx| {
                     (rx.try_iter())
@@ -7653,17 +7665,52 @@ mod tests {
             (s.tot.preemptions, s.tot.recomputed_tokens, answers)
         };
         for hybrid in [false, true] {
-            let (preempted, recomputed, copied) = run(true, hybrid);
+            let (preempted, recomputed, copied) = run(true, false, hybrid);
             assert!(preempted > 0, "{hybrid}: nothing gave way");
             assert_eq!(recomputed, 0, "{hybrid}: computed again");
-            let (preempted, recomputed, again) = run(false, hybrid);
+            let (preempted, recomputed, again) = run(false, false, hybrid);
             assert!(preempted > 0 && recomputed > 0, "{hybrid}");
             assert_eq!(copied, again, "{hybrid}: the answers");
+            let (preempted, recomputed, failed) = run(true, true, hybrid);
+            assert!(preempted > 0 && recomputed > 0, "{hybrid}: a failed write");
+            assert_eq!(copied, failed, "{hybrid}: the answers after a failed write");
             assert!(
                 copied.iter().all(|a| a.len() == 100),
                 "{hybrid}: {copied:?}"
             );
         }
+    }
+
+    /// A chat cancelled while its KV is out of the pool, after it gave way, ends as any cancel
+    /// does: its copy stays as its conversation's history, which the conversation's next turn
+    /// loads back and reuses.
+    #[test]
+    fn a_chat_cancelled_while_copied_out_leaves_its_history() {
+        let limits = lim(Policy::DecodeFirst, 2, 2048, 1.0);
+        let mut s = Scheduler::new(12);
+        (s.kv_block_bytes, s.kv_spill_bytes) = (1, usize::MAX);
+        let mut t = 0;
+        let (first, _one, _) = req(1, conversation(1, 40), 100, 1);
+        let (second, _two, cancel) = req(2, conversation(2, 40), 100, 2);
+        s.admit(first);
+        s.admit(second);
+        while s.tot.preemptions == 0 {
+            step(&mut s, &limits, &[90], &mut t);
+        }
+        let copied = s.parked[&2].n_kv;
+        assert!(copied > 40 && s.parked[&2].kv.is_some(), "{copied}");
+        cancel.store(true, Ordering::Relaxed);
+        run_all(&mut s, &limits, &[90], &mut t);
+        s.check();
+        assert!(!s.reqs.contains_key(&2));
+        assert_eq!(s.parked[&2].n_kv, copied);
+        let mut prompt = conversation(2, 40);
+        prompt.extend(conversation(3, 8));
+        let (next, rx, _) = req(3, prompt, 4, 2);
+        s.admit(next);
+        run_all(&mut s, &limits, &[90], &mut t);
+        s.check();
+        assert_eq!(cached(&rx), 40);
     }
 
     /// A KV file that fails partway through its read, after the scheduler checked its length:
