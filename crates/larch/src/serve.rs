@@ -683,6 +683,18 @@ impl From<EngineError> for Fail {
     }
 }
 
+/// Anthropic's words for a prompt past the window, which Claude Code and Hermes compact their
+/// conversation on.
+const TOO_LONG: &str = "prompt is too long: ";
+
+/// OpenAI's code for a prompt past the window where `message` is one: Codex compacts on the code
+/// alone and never reads the message.
+fn overflow_code(message: &str) -> Option<&'static str> {
+    message
+        .starts_with(TOO_LONG)
+        .then_some("context_length_exceeded")
+}
+
 /// The HTTP status and the client's message for an engine error.
 fn engine_status(e: EngineError) -> (u16, String) {
     let status = match e {
@@ -692,9 +704,8 @@ fn engine_status(e: EngineError) -> (u16, String) {
         _ => 500,
     };
     let message = match e {
-        // Anthropic's words, which Claude Code compacts its conversation on.
         EngineError::PromptTooLong { tokens, limit } => {
-            format!("prompt is too long: {tokens} tokens > {limit} maximum")
+            format!("{TOO_LONG}{tokens} tokens > {limit} maximum")
         }
         EngineError::InvalidRequest(invalid::CHAT_TEMPLATE) => {
             "the model's chat template refused these messages".into()
@@ -2521,7 +2532,8 @@ fn responses(
         Err(Cut::Engine(e)) => {
             let (_, message) = engine_status(e);
             let mut failed = response("failed", &output, None);
-            failed["error"] = json!({"code": "server_error", "message": message});
+            let code = overflow_code(&message).unwrap_or("server_error");
+            failed["error"] = json!({"code": code, "message": message});
             send(out, json!({"type": "response.failed", "response": failed}))?;
         }
         Err(Cut::Client(e)) => return Err(e.into()),
@@ -2751,7 +2763,8 @@ fn error_body(api: Api, status: u16, message: &str) -> Value {
             } else {
                 "server_error"
             };
-            json!({"error": {"message": message, "type": kind, "param": null, "code": null}})
+            let code = overflow_code(message);
+            json!({"error": {"message": message, "type": kind, "param": null, "code": code}})
         }
         Api::Anthropic => {
             let kind = match status {
@@ -3452,17 +3465,27 @@ mod tests {
         ] {
             let (status, body) = f.call("POST", "/v1/chat/completions", key, &refused.to_string());
             assert_eq!(status, 400, "{refused}: {body}");
-            if refused["max_tokens"] == 32000 {
-                // Anthropic's words, which Claude Code compacts its conversation on.
-                let message = json(&body)["error"]["message"].clone();
-                assert!(
-                    message
-                        .as_str()
-                        .unwrap()
-                        .starts_with("prompt is too long: ")
-                );
-            }
+            // Anthropic's words, which Claude Code compacts its conversation on, and OpenAI's code,
+            // which Codex does; no code for any other refusal.
+            let error = &json(&body)["error"];
+            let message = error["message"].as_str().unwrap();
+            let overflow = refused["max_tokens"] == 32000;
+            assert_eq!(
+                message.starts_with("prompt is too long: "),
+                overflow,
+                "{body}"
+            );
+            let code = overflow.then_some("context_length_exceeded");
+            assert_eq!(error["code"], json!(code), "{body}");
         }
+        let long = json!({"input": "a ".repeat(1 << 16)}).to_string();
+        let (status, body) = f.call("POST", "/v1/responses", key, &long);
+        assert_eq!(status, 400, "{body}");
+        assert_eq!(
+            json(&body)["error"]["code"],
+            "context_length_exceeded",
+            "{body}"
+        );
         let (status, _) = f.call("POST", "/v1/chat/completions", key, "{");
         assert_eq!(status, 400);
         let image = json!({"max_tokens": 5, "messages": [{"role": "user", "content": [{"type": "image"}]}]});

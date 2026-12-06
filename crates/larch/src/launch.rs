@@ -239,6 +239,10 @@ fn agent_command(agent: &str, base: &str, name: &str, context: u32, key: Option<
             // code.claude.com/docs/en/model-config: the window for a model ID it does not know.
             if context > 0 {
                 cmd.env("CLAUDE_CODE_MAX_CONTEXT_TOKENS", context.to_string());
+                // The user's own cap wins.
+                if env::var_os(CLAUDE_OUTPUT).is_none() {
+                    cmd.env(CLAUDE_OUTPUT, claude_output_cap(context).to_string());
+                }
             }
         }
         // A model provider through Codex's `-c` overrides (codex-rs/utils/cli/src/config_override.rs:
@@ -293,6 +297,17 @@ fn agent_command(agent: &str, base: &str, name: &str, context: u32, key: Option<
     cmd
 }
 
+/// Claude Code's cap on one answer (code.claude.com/docs/en/env-vars).
+const CLAUDE_OUTPUT: &str = "CLAUDE_CODE_MAX_OUTPUT_TOKENS";
+
+/// Claude Code's answer cap for a `context`-token window. It compacts at the window less
+/// min(cap, 20,000) less 13,000, and its cap for a model it does not know is 32,000, so a window
+/// under 80,000 compacts before its conversation has room. A quarter of the window gives the rest
+/// back, as OpenCode's `output` does, and 8,192 still leaves a reasoning turn its room.
+fn claude_output_cap(context: u32) -> u32 {
+    (context / 4).clamp(8_192, 32_000)
+}
+
 /// How to install `agent`, from its own install instructions.
 fn install_hint(agent: &str) -> &'static str {
     match agent {
@@ -331,6 +346,14 @@ mod tests {
         assert_eq!(env_of(&keyed, "ANTHROPIC_AUTH_TOKEN").unwrap(), "k");
         let window = env_of(&keyed, "CLAUDE_CODE_MAX_CONTEXT_TOKENS");
         assert_eq!(window.as_deref(), Some("32768"));
+        assert_eq!(env_of(&cmd, CLAUDE_OUTPUT), None);
+        let cap = env::var_os(CLAUDE_OUTPUT)
+            .is_none()
+            .then(|| "8192".to_owned());
+        assert_eq!(env_of(&keyed, CLAUDE_OUTPUT), cap);
+        // 61,440 on the 24 GB M5: it compacts at 33,080 tokens, not 28,440; past 128k, its own.
+        assert_eq!(claude_output_cap(61_440), 15_360);
+        assert_eq!(claude_output_cap(1_048_576), 32_000);
     }
 
     #[test]
