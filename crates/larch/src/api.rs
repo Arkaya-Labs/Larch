@@ -656,7 +656,7 @@ impl Larch {
     /// stream (with [`GenParams::progress`], so it reports [`TextEvent::Prefilled`]) ends when the document is cached, and a
     /// stream dropped before then withdraws the part read. A document the plan cannot hold is
     /// `InvalidRequest(DOC_TOO_LONG)`, whose `document_fit(..).max_tokens` says how long one may
-    /// be (the longest pin is that, not the context's 131,072: a turn's room is kept out);
+    /// be (the longest pin is that, not the context's most: a turn's room is kept out);
     /// an engine without a prefix cache is `InvalidRequest(NO_PREFIX_CACHE)`. The pins held with
     /// [`TURN_ROOM`] must fit the KV pool: one that would pass that is
     /// `InvalidRequest(PINS_FULL)`; drop (after exporting) the pins the active chat no longer

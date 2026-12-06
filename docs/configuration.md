@@ -98,7 +98,7 @@ interrupting a chat. `larch knob list` prints all of them. These are the ones wo
 | `top_p_default` | `0.95` | 0 to 1 | Next request | |
 | `top_k_default` | `40` | 0 to 64 | Next request | |
 | `repeat_penalty_default` | `1` | 1 to 2 | Next request | `1` is off |
-| `max_context` | `8192` | 512 to 131072 | Model reload | Tokens of context per chat |
+| `max_context` | `8192` | 512 to 1048576 | Model reload | Tokens of context per chat |
 | `kv_pool_fraction` | `0.85` | 0.3 to 0.95 | Model reload | Share of free GPU memory used for chats' state |
 | `device` | `0` | 0 to 63 | Restart | Which GPU to use |
 
