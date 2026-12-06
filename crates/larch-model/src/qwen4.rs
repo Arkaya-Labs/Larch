@@ -24,6 +24,7 @@
 
 use super::*;
 use crate::gguf::Value;
+use std::fs::File;
 
 /// A hyper-connection mix's weights: its norm, f32 `[hc, d]` with 1 / hc folded in, at byte `norm` of
 /// [`Qwen4::buf`]; `down` `[rank (+ hc), hc d]`, whose last `hc` rows are the inject where `inject`;
@@ -36,17 +37,15 @@ pub(super) struct Mix {
     pub inject: bool,
 }
 
-/// The n-gram table's host side: the table in the file map from byte `at`, `row` bytes a row of
-/// `dtype`; each step's rows go through the CPU device's `stage` (the backend's memcpy reads the map,
-/// never Rust) and `bytes` into `rows` on the device, `heads` rows a batch row.
+/// The n-gram table's host side: the table in its part `file` from byte `at`, `row` bytes a row of
+/// `dtype`, never on the device; each step's rows read into `bytes` ([`gguf::read_rows`]) and go to
+/// `rows` on the device, `heads` rows a batch row.
 struct PleTable {
-    map: Mmap,
+    file: File,
     at: u64,
     row: u64,
     dtype: DType,
     n: u64,
-    cpu: Stream,
-    stage: Buffer,
     bytes: RefCell<Vec<u8>>,
     rows: Buffer,
 }
@@ -626,10 +625,8 @@ impl Ple {
         };
         // The table's own part of a split model: a tensor lies in one part.
         let (part, at) = (file.part(g.data_offset + t.offset)).ok_or(LoadError::Io)?;
-        let map = Mmap::map(part).map_err(|_| LoadError::Io)?;
-        let cpu = Device::open(CPU_COMPUTE).map_err(backend)?;
+        let part = part.try_clone().map_err(|_| LoadError::Io)?;
         let staged = row * (rows as u64) * n_heads as u64;
-        let calloc = |b: u64| Buffer::alloc(&cpu, b.max(1)).map_err(|e| fit_err(&cpu, b, e));
         let dalloc = |b: u64| Buffer::alloc(dev, b.max(1)).map_err(|e| fit_err(dev, b, e));
         Ok(Some(Ple {
             layer,
@@ -647,13 +644,11 @@ impl Ple {
             image,
             dim,
             table: PleTable {
-                map,
+                file: part,
                 at,
                 row,
                 dtype,
                 n: dims[0] as u64,
-                cpu: Stream::new(&cpu).map_err(backend)?,
-                stage: calloc(staged)?,
                 bytes: RefCell::new(vec![0; staged as usize]),
                 rows: dalloc(staged)?,
             },
@@ -745,18 +740,16 @@ impl Transformer {
             }
             let t = &p.table;
             let ids = p.rows(h.context);
-            for (i, &id) in ids.iter().enumerate() {
-                if id >= t.n {
-                    return Err(KError::InvalidArg);
-                }
-                let from = t.at + id * t.row;
-                t.cpu
-                    .upload_map(&t.stage, i as u64 * t.row, &t.map, from..from + t.row)?;
+            if ids.iter().any(|&id| id >= t.n) {
+                return Err(KError::InvalidArg);
             }
             let mut bytes = t.bytes.borrow_mut();
             let bytes = &mut bytes[..ids.len() * t.row as usize];
             if !bytes.is_empty() {
-                t.cpu.download(&t.stage, 0, bytes)?;
+                // A file read that fails (a drive gone, a file cut short) fails the step, as a map's
+                // fault would have failed the process.
+                gguf::read_rows(&t.file, t.at, t.row, &ids, bytes)
+                    .map_err(|_| KError::InvalidArg)?;
                 s.upload(&t.rows, 0, bytes)?;
             }
         }
