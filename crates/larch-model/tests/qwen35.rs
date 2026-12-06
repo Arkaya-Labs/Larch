@@ -406,6 +406,49 @@ fn fused_entries_give_the_unfused_logits() {
     }
 }
 
+/// On Metal a load with host-expert layers still wraps the file: the host experts sit in the gaps
+/// between the wraps, copied from the map to the CPU device. It computes the logits of the same
+/// layers uploaded, bit for bit (a stream pool from a row count no step reaches makes the load
+/// upload, and changes no step). Skips without a Metal GPU.
+#[test]
+fn host_layers_keep_the_metal_map() {
+    let dev = match Device::open(0) {
+        Ok(d) if d.props().unwrap().backend == larch_kernels::Backend::Metal => d,
+        _ => return,
+    };
+    for arch in [Arch::Qwen4, Arch::Qwen35Moe, Arch::Qwen3Moe] {
+        let path = model_file(arch, &format!("metal-host-{arch:?}"));
+        for host in [1, 99] {
+            let logits = |stream_rows| {
+                let place = Placement {
+                    cpu_expert_layers: host,
+                    stream_rows,
+                };
+                let s = Stream::new(&dev).unwrap();
+                let model = Transformer::load_placed(&path, &dev, &s, ROWS, place).unwrap();
+                let mapped = model.file_mapped();
+                let mut run = Run::on(s, model, &dev, 2);
+                let toks = tokens(6, 3);
+                let mut out = run.sequence(0, &toks[..3], 3);
+                for (i, &t) in toks[3..5].iter().enumerate() {
+                    out.extend(run.step(&[Part::decode(0, 3 + i as i32, t)]));
+                }
+                out.extend(run.step(&[Part::decode(0, 5, toks[5]), Part::decode(1, 0, toks[0])]));
+                (mapped, out)
+            };
+            let what = format!("{arch:?}, {host} host layers");
+            let (mapped, got) = logits(0);
+            let (uploaded, want) = logits(u32::MAX);
+            assert!(
+                mapped && !uploaded,
+                "{what}: mapped {mapped}, uploaded {uploaded}"
+            );
+            same(&got, &want, &what);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
 /// The hybrid MoE with its token embedding in host memory computes what the device's does, bit
 /// for bit: a prefill, chunks and decode steps of two sequences, beside a host-expert layer.
 #[test]

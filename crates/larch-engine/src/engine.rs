@@ -990,16 +990,20 @@ pub(crate) fn kv_dtype(s: &Stream, want: DType, c: &ModelConfig) -> Result<DType
     }
 }
 
-/// The plan's `mapped` (`fit::headroom`): no expert layer in host memory (`host_layers`, None for
-/// a load without that ledger), and on Metal the weights the file's wrap (`file_mapped`). A Metal
-/// load whose wraps failed, or whose host embedding's table had no tensor on one side, uploaded a
-/// copy, which the OS cannot drop as it can a file's pages: it takes the copied weights' headroom.
+/// The plan's `mapped` (`fit::headroom`): on Metal the weights the file's wrap (`file_mapped`),
+/// with or without expert layers in host memory (`fit::host_layers_mapped`); elsewhere no expert
+/// layer in host memory (`host_layers`, None for a load without that ledger). A Metal load whose
+/// wraps failed, or whose host embedding's table had no tensor on one side, uploaded a copy, which
+/// the OS cannot drop as it can a file's pages: it takes the copied weights' headroom.
 fn weights_mapped(
     backend: larch_kernels::Backend,
     host_layers: Option<u32>,
     file_mapped: bool,
 ) -> bool {
-    host_layers == Some(0) && (backend != larch_kernels::Backend::Metal || file_mapped)
+    match backend {
+        larch_kernels::Backend::Metal => file_mapped,
+        _ => host_layers == Some(0),
+    }
 }
 
 /// `blocks` split into runs of consecutive ids, each with the index of its first block: a run's
@@ -6761,8 +6765,10 @@ mod tests {
         use larch_kernels::Backend::{Cuda, Metal};
         assert!(weights_mapped(Metal, Some(0), true));
         assert!(!weights_mapped(Metal, Some(0), false));
-        assert!(!weights_mapped(Metal, Some(2), true));
-        assert!(!weights_mapped(Metal, None, true));
+        // Host layers' experts sit in the gaps between the wraps, copied to the CPU.
+        assert!(weights_mapped(Metal, Some(2), true));
+        assert!(!weights_mapped(Metal, Some(2), false));
+        assert!(weights_mapped(Metal, None, true));
         assert!(weights_mapped(Cuda, Some(0), false));
         assert!(!weights_mapped(Cuda, Some(1), false));
     }

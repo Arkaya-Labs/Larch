@@ -1770,7 +1770,8 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                 let on_device = x.bytes.saturating_sub(experts[..n as usize].iter().sum());
                 let taken = on_device + reserve(slots) + load_growth(before.backend);
                 let free = before.vram_free.saturating_sub(taken);
-                let (ctx, mapped) = (max_context.min(c.ctx_train), n == 0);
+                let mapped = n == 0 || fit::host_layers_mapped(&before);
+                let ctx = max_context.min(c.ctx_train);
                 let plan = fit::fit(
                     &before,
                     free,
@@ -1998,11 +1999,12 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                 false => Transformer::load_planned(&path, dev, s, rows, place, None, host_embed),
             }
             .map_err(unknown)?;
+            let mapped = layers == 0 || fit::host_layers_mapped(&before);
             let mut m = settle(
                 m,
                 "larch_host_experts_load",
                 layers,
-                layers == 0,
+                mapped,
                 planned,
                 tried,
                 slots,

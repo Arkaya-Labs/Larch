@@ -1893,16 +1893,25 @@ impl Transformer {
         // step, so the GPU's working set leaves it out as llama.cpp's does.
         let table = (g.tensor("per_layer_token_embd.weight").filter(|_| q4))
             .map(|t| (g.data_offset + t.offset, g.data_offset + t.offset + t.bytes));
-        let gaps: Vec<(u64, u64)> = gap.into_iter().chain(table).collect();
-        let mut embd_map = None;
+        // Whole host layers' routed experts, by file offset: a mapped load wraps around them as
+        // well and copies them from the map to the CPU device, so moving a layer to the host
+        // leaves the rest of the weights the file's clean pages (and the mapped headroom). A split
+        // layer's slot tables and the prefill stream pool place them by the upload's layout, so
+        // those load as uploads.
+        let wraps_host = host.is_empty() || (plan.is_none() && place.stream_rows == 0);
+        let host_gaps = host
+            .iter()
+            .map(|&(o, b)| (g.data_offset + o, g.data_offset + o + b));
+        let gaps: Vec<(u64, u64)> = gap.into_iter().chain(table).chain(host_gaps).collect();
+        let mut file_map = None;
         // A split model's parts are not one map: its load uploads.
         let mapped = match f.get_ref().file().map(Mmap::map) {
             // Where the wraps fail, or there is none, the upload loads or, past the limit, reports
             // DoesNotFit after the tensors are validated.
-            Some(Ok(map)) if map.bytes() == len && g.data_offset % 32 == 0 && host.is_empty() => {
+            Some(Ok(map)) if map.bytes() == len && g.data_offset % 32 == 0 && wraps_host => {
                 let wraps = wrap_map(dev, &map, &spans, end, &gaps)?;
-                if wraps.is_some() && gap.is_some() {
-                    embd_map = Some(map);
+                if wraps.is_some() {
+                    file_map = Some(map);
                 }
                 wraps
             }
@@ -1915,7 +1924,7 @@ impl Transformer {
         // upload, the side-only floats (the side buffer reads them from the file), a host
         // embedding's table and Qwen 4's n-gram table (10.7 GiB on the 35B), which its own map
         // reads a few rows a step. A mapped load keeps every tensor at its file offset, the
-        // tables in the gaps between its wraps.
+        // tables and the host experts in the gaps between its wraps.
         let embd = g
             .tensor("token_embd.weight")
             .filter(|_| host_embed)
@@ -1951,7 +1960,11 @@ impl Transformer {
             if gone.iter().any(|&(o, b)| t.offset < o + b && o < end) {
                 return Err(LoadError::BadGguf(code::TENSOR, g.data_offset + t.offset));
             }
-            Ok(t.offset - sum_before(&gone, t.offset))
+            // A mapped load's gone bytes are only host experts, in the gaps between its wraps.
+            match file_mapped {
+                true => Ok(t.offset),
+                false => Ok(t.offset - sum_before(&gone, t.offset)),
+            }
         };
 
         let find = |name: &str, shape: &[i64]| -> Result<Option<W>, LoadError> {
@@ -1980,8 +1993,10 @@ impl Transformer {
                     (s, shape.len())
                 }
             };
-            // A host embedding's offset is in its own table, never the map's.
-            let base = match name == "token_embd.weight" && embd.is_some() {
+            // A host embedding's offset is in its own table, a host expert's among the host
+            // experts, never the map's.
+            let own = name == "token_embd.weight" && embd.is_some();
+            let base = match own || host_names.iter().any(|h| h == name) {
                 true => 0,
                 false => base,
             };
@@ -2302,16 +2317,80 @@ impl Transformer {
         let alloc =
             |bytes: u64| Buffer::alloc(dev, bytes.max(1)).map_err(|e| fit_err(dev, bytes, e));
         let r = max_rows as i64;
-        let mut host_experts = None;
         let mut host_embd = None;
         // Each host tensor's (file start, bytes, offset in the host experts' weights).
         let mut host_at: Vec<(u64, u64, u64)> = Vec::new();
         let mut cache_dev = None;
+        let host_bytes: u64 = host.iter().map(|r| r.1).sum();
+        // The CPU device of the host experts and of an uploaded host embedding (a mapped one
+        // gathers its rows from the map on its own).
+        let cpu = match host.is_empty() && (embd.is_none() || file_mapped) {
+            true => None,
+            false => {
+                let cpu = Device::open(CPU_COMPUTE).map_err(backend)?;
+                // Beside a GPU only: a CPU backend's host layers have no driver to spare.
+                if s.device().props().map_err(backend)?.backend != Backend::Cpu {
+                    let logical = std::thread::available_parallelism().map_or(1, |n| n.get());
+                    cpu.set_threads(beside_gpu_threads(logical))
+                        .map_err(backend)?;
+                }
+                Some(cpu)
+            }
+        };
+        let on_cpu = || cpu.as_ref().ok_or(backend(KError::InvalidArg));
+        let calloc = |bytes: u64| {
+            let cpu = on_cpu()?;
+            Buffer::alloc(cpu, bytes.max(1)).map_err(|e| fit_err(cpu, bytes, e))
+        };
+        let cstream = || Stream::new(on_cpu()?).map_err(backend);
+        let he = match moe.filter(|_| !host.is_empty()) {
+            None => None,
+            Some(m) => {
+                let (k, cols) = (i64::from(m.used), i64::from(m.used) * i64::from(m.ffn));
+                let cbuf = |t: DType, cols: i64| calloc(t.bytes((r * cols) as u64));
+                // A split layer's host experts take each (row, slot) they get as a row,
+                // and return its weighted f32 output for the host to sum.
+                let split = !tables.is_empty();
+                let (held, out) = match split {
+                    true => (held_len, cbuf(DType::F32, k * d)?),
+                    false => (host_bytes, cbuf(DType::F16, d)?),
+                };
+                // Where the pool may stream them, in host memory the GPU copies from at
+                // full speed (page-locked: 57 against 22 GB/s through the file map and
+                // the staging on a 5070 Ti); plain memory where the device has none.
+                // As the pool below asks (no expert-cache plan, no split layer), and for
+                // a static split, whose decode rows read the cold experts in place.
+                let pool = place.stream_rows > 0 && plan.is_none() && !split;
+                let pinned = match pool || (split && !dynamic) {
+                    false => None,
+                    true => match Buffer::alloc_host(s.device(), held) {
+                        Ok(b) => Some(b),
+                        Err(KError::Unsupported | KError::Oom) => None,
+                        Err(e) => return Err(backend(e)),
+                    },
+                };
+                Some(HostExperts {
+                    weights: pinned.map_or_else(|| calloc(held), Ok)?,
+                    h: cbuf(DType::F16, if split { k * d } else { d })?,
+                    route: cbuf(DType::F32, 2 * k)?,
+                    gate: cbuf(DType::F16, cols)?,
+                    up: cbuf(DType::F16, cols)?,
+                    act: cbuf(DType::F16, cols)?,
+                    out,
+                    staging: Mutex::new(vec![
+                        0;
+                        (DType::F32.bytes((2 * r * k) as u64) + DType::F16.bytes((r * d) as u64))
+                            as usize
+                    ]),
+                    s: cstream()?,
+                })
+            }
+        };
         let (weights, hi) = match mapped {
             Some(b) => {
                 // A mapped table ([`MapRows`]): `max_rows` rows on the CPU device and on the GPU
                 // (1.9 MB at the hybrid MoE target's 2,112 rows), not the 218 MB table.
-                if let (Some(map), Some((off, _))) = (embd_map.take(), embd) {
+                if let (Some(map), Some((off, _))) = (file_map.clone(), embd) {
                     let cpu = Device::open(CPU_COMPUTE).map_err(backend)?;
                     let calloc = |bytes: u64| {
                         Buffer::alloc(&cpu, bytes.max(1)).map_err(|e| fit_err(&cpu, bytes, e))
@@ -2341,12 +2420,22 @@ impl Transformer {
                         primed: Cell::new(None),
                     });
                 }
+                // The host experts in file order, where `place_of` puts them, read through the map.
+                if let (Some(he), Some(map)) = (&he, &file_map) {
+                    let mut cpu_at = 0;
+                    for &(start, bytes) in &host {
+                        let at = g.data_offset + start;
+                        (he.s.upload_map(&he.weights, cpu_at, map, at..at + bytes))
+                            .map_err(backend)?;
+                        host_at.push((start, bytes, cpu_at));
+                        cpu_at += bytes;
+                    }
+                }
                 b
             }
             None => {
                 // As the map: a built-in drafter's layers at the file's end are not uploaded.
                 let data_len = end.saturating_sub(g.data_offset);
-                let host_bytes: u64 = host.iter().map(|r| r.1).sum();
                 if gone.last().is_some_and(|l| l.0 + l.1 > data_len) {
                     return Err(LoadError::BadGguf(code::TENSOR, len));
                 }
@@ -2401,70 +2490,6 @@ impl Transformer {
                     }
                     Ok::<(), LoadError>(())
                 };
-                let cpu = match host.is_empty() && embd.is_none() {
-                    true => None,
-                    false => {
-                        let cpu = Device::open(CPU_COMPUTE).map_err(backend)?;
-                        // Beside a GPU only: a CPU backend's host layers have no driver to spare.
-                        if s.device().props().map_err(backend)?.backend != Backend::Cpu {
-                            let logical =
-                                std::thread::available_parallelism().map_or(1, |n| n.get());
-                            cpu.set_threads(beside_gpu_threads(logical))
-                                .map_err(backend)?;
-                        }
-                        Some(cpu)
-                    }
-                };
-                let on_cpu = || cpu.as_ref().ok_or(backend(KError::InvalidArg));
-                let calloc = |bytes: u64| {
-                    let cpu = on_cpu()?;
-                    Buffer::alloc(cpu, bytes.max(1)).map_err(|e| fit_err(cpu, bytes, e))
-                };
-                let cstream = || Stream::new(on_cpu()?).map_err(backend);
-                let he = match moe.filter(|_| !host.is_empty()) {
-                    None => None,
-                    Some(m) => {
-                        let (k, cols) = (i64::from(m.used), i64::from(m.used) * i64::from(m.ffn));
-                        let cbuf = |t: DType, cols: i64| calloc(t.bytes((r * cols) as u64));
-                        // A split layer's host experts take each (row, slot) they get as a row,
-                        // and return its weighted f32 output for the host to sum.
-                        let split = !tables.is_empty();
-                        let (held, out) = match split {
-                            true => (held_len, cbuf(DType::F32, k * d)?),
-                            false => (host_bytes, cbuf(DType::F16, d)?),
-                        };
-                        // Where the pool may stream them, in host memory the GPU copies from at
-                        // full speed (page-locked: 57 against 22 GB/s through the file map and
-                        // the staging on a 5070 Ti); plain memory where the device has none.
-                        // As the pool below asks (no expert-cache plan, no split layer), and for
-                        // a static split, whose decode rows read the cold experts in place.
-                        let pool = place.stream_rows > 0 && plan.is_none() && !split;
-                        let pinned = match pool || (split && !dynamic) {
-                            false => None,
-                            true => match Buffer::alloc_host(s.device(), held) {
-                                Ok(b) => Some(b),
-                                Err(KError::Unsupported | KError::Oom) => None,
-                                Err(e) => return Err(backend(e)),
-                            },
-                        };
-                        Some(HostExperts {
-                            weights: pinned.map_or_else(|| calloc(held), Ok)?,
-                            h: cbuf(DType::F16, if split { k * d } else { d })?,
-                            route: cbuf(DType::F32, 2 * k)?,
-                            gate: cbuf(DType::F16, cols)?,
-                            up: cbuf(DType::F16, cols)?,
-                            act: cbuf(DType::F16, cols)?,
-                            out,
-                            staging: Mutex::new(vec![
-                                0;
-                                (DType::F32.bytes((2 * r * k) as u64)
-                                    + DType::F16.bytes((r * d) as u64))
-                                    as usize
-                            ]),
-                            s: cstream()?,
-                        })
-                    }
-                };
                 let he_embd = embd
                     .map(|(_, bytes)| {
                         Ok::<_, LoadError>(HostEmbed {
@@ -2518,11 +2543,11 @@ impl Transformer {
                 }
                 copy(at, data_len - at, s, &gpu, gpu_at)?;
                 cache_dev = slots;
-                host_experts = he;
                 host_embd = he_embd;
                 (weights, hi)
             }
         };
+        let mut host_experts = he;
         // ponytail: a split layer stays on the CPU path: the pool would come out of the resident set the
         // plan just filled, and one mmvq_id reads one buffer, so a row's experts would need two passes
         // and the split path's f32 sum. Stream its host experts if the expert cache becomes the default.
