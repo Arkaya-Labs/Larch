@@ -689,11 +689,15 @@ pub struct EngineOptions {
     /// [`larch_kernels::CPU`] or a GPU ordinal.
     pub device: i32,
     pub max_context: u32,
-    /// Makes `max_context` a ceiling: a context the device cannot hold is halved at load, down to
-    /// this floor, as a projector's is, instead of refused. None (the default) loads
-    /// `max_context` as asked or refuses it. `larch serve` sets it when `--set max_context` did
-    /// not choose the context. A model that can move expert layers to host memory does that
-    /// first, so the halving only comes when that is not enough.
+    /// Leaves the context to the load, as a projector's is: the weights are placed for
+    /// `max_context`, then the load takes the largest context up to the model's own (at most the
+    /// knob's maximum) that the memory left holds, halving from there, past `max_context` only
+    /// where that keeps the decode graphs and the host experts' streaming pool; a device that
+    /// cannot hold `max_context` halves it down to this floor instead of refusing. None (the
+    /// default) loads `max_context` as asked or refuses it. `larch serve` sets it when `--set
+    /// max_context` did not choose the context. A model that can move expert layers to host
+    /// memory does that for `max_context` first, so the halving below it only comes when that is
+    /// not enough.
     pub context_floor: Option<u32>,
     pub kv_pool_fraction: f32,
     /// The KV pool's pages: `DType::F16` (the default), or `DType::Q8_0`, 8 bits a value and an f16

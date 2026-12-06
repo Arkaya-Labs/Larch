@@ -812,7 +812,7 @@ pub(crate) const DOC_SLOTS: u32 = 2;
 pub const DOC_POOL_FRACTION: f32 = 0.95;
 
 /// The largest `max_context` a load takes: the knob's maximum, or the model's trained context.
-fn context_cap(c: &ModelConfig) -> u32 {
+pub(crate) fn context_cap(c: &ModelConfig) -> u32 {
     let most = larch_records::knob_spec(larch_records::knob_id::MAX_CONTEXT)
         .expect("registered")
         .max as u32;
