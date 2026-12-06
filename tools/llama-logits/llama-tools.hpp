@@ -58,5 +58,5 @@ inline std::string render(const common_chat_templates * tmpls, const nlohmann::o
     in.add_generation_prompt                = add_generation_prompt;
     in.enable_thinking                      = enable_thinking;
     in.chat_template_kwargs["date_string"] = nlohmann::ordered_json(date).dump();
-    return common_chat_templates_apply(tmpls, in).prompt;
+    return common_chat_templates_apply(tmpls, in).prompt.str();
 }

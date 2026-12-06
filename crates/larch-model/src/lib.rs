@@ -104,12 +104,12 @@ pub struct Taps<'a> {
     /// Layers (0-based) whose output residual stream is copied, in `out`'s block order.
     pub layers: &'a [u16],
     /// Also copy the final hidden state: the output norm's f16 result widened to f32 (f16-rounded,
-    /// as the head reads it).
+    /// as the head reads it); Qwen 4's streams before its head mix, `hc * d_model` wide.
     pub final_state: bool,
     /// `[n]` i32 batch rows to copy, such as each tapped sequence's last row. Each must be below the
     /// batch's rows: device values, which no GPU op checks (as `StepBatch::logits_rows`).
     pub rows: Tensor<'a>,
-    /// f32 `[blocks * n, d_model]`, blocks = `layers.len()` (+ 1 for the final state): block `k`
+    /// f32 `[blocks * n, hc * d_model]`, blocks = `layers.len()` (+ 1 for the final state): block `k`
     /// (rows `k * n .. (k + 1) * n`) holds `layers[k]` at `rows`, the final state the last block.
     pub out: Tensor<'a>,
 }
@@ -127,7 +127,7 @@ impl<'a> Taps<'a> {
         let fits = self.layers.iter().all(|&l| u32::from(l) < c.n_layers)
             && blocks > 0
             && self.out.dtype() == DType::F32
-            && shape.is_some_and(|r| self.out.shape() == [r, i64::from(c.d_model)]);
+            && shape.is_some_and(|r| self.out.shape() == [r, i64::from(c.hc * c.d_model)]);
         if !fits {
             return Err(KError::InvalidArg);
         }
@@ -163,6 +163,27 @@ pub struct EmbedRun<'a> {
     pub row: u32,
     pub table: Tensor<'a>,
     pub ids: Tensor<'a>,
+}
+
+/// [`HostRows::context`]'s value for an image's row.
+pub const IMAGE_CONTEXT: i32 = -2;
+
+/// What a step's rows need from the host beyond the batch's tensors ([`Model::host_rows`]), in row
+/// order, padding rows included.
+pub struct HostRows<'a> {
+    /// Per row, its own token then the [`Model::context_tokens`] before it in its sequence, nearest
+    /// first: -1 where the sequence has none, [`IMAGE_CONTEXT`] for an image's row ([`context_rows`]).
+    pub context: &'a [i32],
+    /// Per row at KV index p, the four M-RoPE positions of KV index p + 1 - [`Model::pool_block`]
+    /// (zeros where that is negative): the first position of the block the row ends, where it ends one.
+    pub pooled: &'a [[i32; 4]],
+}
+
+/// [`HostRows::context`] for positions `rows` of the sequence `seq` (images already
+/// [`IMAGE_CONTEXT`]): each position's token, then the `n` before it nearest first, -1 before the start.
+pub fn context_rows(seq: &[i32], rows: std::ops::Range<usize>, n: usize) -> Vec<i32> {
+    rows.flat_map(|p| (0..=n).map(move |j| p.checked_sub(j).map_or(-1, |q| seq[q])))
+        .collect()
 }
 
 /// What the engine drives: a config and one forward pass per step.
@@ -331,6 +352,24 @@ pub trait Model: Send {
     /// device, so a caller that calls it once calls it before every pass. Nothing for any other
     /// model.
     fn embed_tokens(&self, _s: &Stream, _ids: &[i32]) -> Result<(), KError> {
+        Ok(())
+    }
+
+    /// Tokens before a row that its input reads ([`HostRows::context`]): Qwen 4's n-gram table's
+    /// n - 1; 0 for a model that reads none.
+    fn context_tokens(&self) -> usize {
+        0
+    }
+
+    /// Positions a block of the model's sparse attention pools ([`HostRows::pooled`]); 0 without one.
+    fn pool_block(&self) -> usize {
+        0
+    }
+
+    /// The host step before each forward pass (eager or replayed) of a model with
+    /// [`Model::context_tokens`] or [`Model::pool_block`] > 0, beside [`Model::embed_tokens`]: such a
+    /// model refuses an eager pass not primed so (`InvalidArg`).
+    fn host_rows(&self, _s: &Stream, _rows: &HostRows) -> Result<(), KError> {
         Ok(())
     }
 

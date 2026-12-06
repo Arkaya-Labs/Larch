@@ -160,14 +160,14 @@ fn kv_block_bytes(c: &ModelConfig, kv: DType) -> u64 {
 /// load at 4 % shows memory pressure level 2 where llama.cpp's same load does not.
 fn headroom(before: &DeviceProps, c: &ModelConfig, mapped: bool) -> u64 {
     let unified = before.backend == Backend::Cpu || before.flags & DeviceProps::CAP_UNIFIED != 0;
-    let moe = matches!(c.arch, Arch::Qwen3Moe | Arch::Qwen35Moe);
+    let moe = c.arch == Arch::Qwen3Moe || c.arch.hybrid_moe();
     if unified && before.backend == Backend::Metal && moe && mapped {
         before.vram_total / 25
     } else if unified && before.backend != Backend::Cpu && moe {
         before.vram_total / 20 * 3
     } else if unified {
         before.vram_total / 5
-    } else if before.backend == Backend::Cuda && matches!(c.arch, Arch::Qwen35Moe) {
+    } else if before.backend == Backend::Cuda && c.arch.hybrid_moe() {
         HOST_PLAN_HEADROOM
     } else {
         DISCRETE_HEADROOM
@@ -230,7 +230,7 @@ fn pool_min(
     kv: DType,
 ) -> u64 {
     let blocks = u64::from(max_context).div_ceil(BLOCK_TOKENS as u64);
-    let floor = if before.backend == Backend::Cuda && matches!(c.arch, Arch::Qwen35Moe) {
+    let floor = if before.backend == Backend::Cuda && c.arch.hybrid_moe() {
         SEAT_PEAK_BLOCKS * u64::from(seats)
     } else {
         0
@@ -961,7 +961,7 @@ pub(crate) fn fit_seats(
         .saturating_sub(headroom)
         .saturating_sub(scratch_bytes)
         .saturating_sub(pool_min);
-    let whole = mapped && matches!(c.arch, Arch::Qwen3Moe | Arch::Qwen35Moe);
+    let whole = mapped && (c.arch == Arch::Qwen3Moe || c.arch.hybrid_moe());
     // The floor's one seat is charged at least the measured one-row capture, host layers or not.
     let floor = graphs && graph_seats < max_seqs;
     let graph_bytes = graph_quota(

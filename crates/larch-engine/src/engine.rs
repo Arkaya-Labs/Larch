@@ -18,8 +18,8 @@ use larch_model::projector::{ImagePixels, Projector, ProjectorConfig};
 use larch_model::qwen_vision::EncodeJob;
 use larch_model::vision::IMAGE_TOKEN;
 use larch_model::{
-    DflashDrafter, EmbedRun, Model, ModelConfig, MtpDrafter, StateBatch, StepBatch, Taps,
-    Transformer,
+    DflashDrafter, EmbedRun, HostRows, IMAGE_CONTEXT, Model, ModelConfig, MtpDrafter, StateBatch,
+    StepBatch, Taps, Transformer,
 };
 use larch_records::{
     AbArm, AbCommand, AbEnd, AbReply, ActivationClass, ActivationEvent, ActivationResult,
@@ -954,7 +954,10 @@ struct CarryKey {
 /// backend answers a probe, a kv_write of one skipped row into a one-slot pool, which one without the
 /// pages refuses with `Unsupported` before it runs (larch.h).
 pub(crate) fn kv_dtype(s: &Stream, want: DType, c: &ModelConfig) -> Result<DType, KError> {
-    if want == DType::F16 || !c.head_dim.is_multiple_of(32) {
+    // Qwen 4's sparse attention keeps its index in the pool's pages, which its ops read as F16.
+    // ponytail: Q8_0 pages for the attention layers only once a run shows Qwen 4's KV the limit.
+    let f16_only = c.arch == larch_model::Arch::Qwen4;
+    if want == DType::F16 || f16_only || !c.head_dim.is_multiple_of(32) {
         return Ok(DType::F16);
     }
     let dev = s.device();
@@ -1790,14 +1793,6 @@ impl Loaded {
                 let width = Projector::width(path)?;
                 let model = Projector::load(path, dev, s, width)?;
                 let config = model.config();
-                // CUDA's attn_full is 64 wide only: refused here, so the app loads the model alone,
-                // not at the warm-up's encode, which would fault the engine.
-                if let ProjectorConfig::Qwen(c) = config
-                    && props.backend == KBackend::Cuda
-                    && c.n_embd / c.n_head != 64
-                {
-                    return Err(LoadError::Backend(KError::Unsupported.code()));
-                }
                 let row = u64::from(width) * 4;
                 let unit = u64::from(config.max_unit_rows()) * row;
                 let slots = match config {
@@ -1898,7 +1893,7 @@ impl Loaded {
         let paid = weights
             .as_ref()
             .is_some_and(|w| w.ledger.lock().expect("load ledger").graphs_paid);
-        let waive_floor = matches!(mc.arch, larch_model::Arch::Qwen35Moe)
+        let waive_floor = mc.arch.hybrid_moe()
             || larch_kernels::routes()
                 .prefill_stream_rows
                 .is_some_and(|rows| rows != 0);
@@ -5470,6 +5465,11 @@ impl Engine {
         let mut row = 0;
         // (batch row, request, position) of each image row; its token is the image's, not the vocabulary's.
         let mut image_rows: Vec<(usize, u64, usize)> = Vec::new();
+        // What the model reads from the host per row ([`HostRows`]): Qwen 4's n-gram context and
+        // the positions its sparse attention ropes a block's pooled key at; none for other models.
+        let (context_n, block) = (loaded.model.context_tokens(), loaded.model.pool_block());
+        let host_on = context_n > 0 || block > 0;
+        let (mut context, mut pooled) = (Vec::new(), Vec::new());
         let mut feed = |id: u64, p: usize| {
             let s = &req(id).seq;
             let t = s.tokens[p];
@@ -5479,20 +5479,29 @@ impl Engine {
             } else {
                 t as i32
             };
-            match grids {
-                None => packed[at[1] + row] = p as i32,
+            // A text row's planes without a projector, as mrope_at has them.
+            let four = |p: usize| match grids {
+                None => [p as i32, p as i32, p as i32, 0],
                 Some(c) => {
                     let grid =
                         |sp: &crate::ImageSpan| c.grid_for(sp.image.width(), sp.image.height());
-                    let four = mrope_at(&req(id).images, grid, p);
-                    if multi {
-                        packed[at[1] + 4 * row..][..4].copy_from_slice(&four);
-                    } else {
-                        packed[at[1] + row] = four[0];
-                    }
+                    mrope_at(&req(id).images, grid, p)
                 }
+            };
+            match grids {
+                None => packed[at[1] + row] = p as i32,
+                Some(_) if multi => packed[at[1] + 4 * row..][..4].copy_from_slice(&four(p)),
+                Some(_) => packed[at[1] + row] = four(p)[0],
             }
             packed[at[2] + row] = s.slot(p);
+            if host_on {
+                let token = |q: usize| match s.tokens[q] {
+                    t if t & IMAGE_TOKEN != 0 => IMAGE_CONTEXT,
+                    t => t as i32,
+                };
+                context.extend((0..=context_n).map(|j| p.checked_sub(j).map_or(-1, token)));
+                pooled.push((p + 1).checked_sub(block.max(1)).map_or([0; 4], four));
+            }
             row += 1;
         };
         for &id in &plan.decode {
@@ -5502,6 +5511,13 @@ impl Engine {
             for p in start..start + len {
                 feed(id, p);
             }
+        }
+        // Padding rows (token 0, writing nothing) follow the decode rows.
+        if host_on {
+            let pad_context =
+                (0..pad * (context_n + 1)).map(|j| [-1, 0][usize::from(j % (context_n + 1) == 0)]);
+            context.splice(nd * (context_n + 1)..nd * (context_n + 1), pad_context);
+            pooled.splice(nd..nd, std::iter::repeat_n([0; 4], pad));
         }
         // ponytail: the whole block table is re-sent each step (at most 64 rows × max_blocks on a
         // graph-capable backend); upload deltas to a resident table (9.4) if the upload shows in a
@@ -5778,6 +5794,11 @@ impl Engine {
         // rows, gathered here so neither a replay nor an eager pass reads them back from the device.
         let ids = &packed[at[0]..at[0] + token_rows];
         loaded.model.embed_tokens(&self.s, ids)?;
+        let host = HostRows {
+            context: &context,
+            pooled: &pooled,
+        };
+        loaded.model.host_rows(&self.s, &host)?;
         let replayed = if !runs.is_empty() {
             let v = loaded
                 .vision
@@ -12753,11 +12774,12 @@ mod tests {
         /// rewound to its own kept rows: the output is unchanged.
         #[test]
         fn recurrent_checks_share_a_step() {
-            for seed in 0..2 {
+            // Qwen 4: its n-gram conv and sparse attention index rewind with the layers.
+            for (arch, seed) in [(Arch::Qwen35, 0), (Arch::Qwen35, 1), (Arch::Qwen4, 0)] {
                 let reqs = prompts(seed);
-                let (plain, _) = run(Arch::Qwen35, false, 0, Box::new(PromptLookup), &reqs);
+                let (plain, _) = run(arch, false, 0, Box::new(PromptLookup), &reqs);
                 let refs = refs(&reqs, &plain);
-                let (mut e, h) = engine(Arch::Qwen35, 8, Box::new(Oracle(refs, seed)), 0, false);
+                let (mut e, h) = engine(arch, 8, Box::new(Oracle(refs, seed)), 0, false);
                 let hs: Vec<_> = reqs.iter().map(|r| h.submit(r.clone()).unwrap()).collect();
                 let outs = drive(&mut e, &hs);
                 same(&outs, &plain);
@@ -13857,12 +13879,13 @@ mod tests {
             assert!(stats.rounds > 0, "{stats:?}");
         }
 
-        /// The model's own MTP block as the drafter, on the dense and the MoE Qwen 3.5, at its
-        /// default chain and capped at 4 and 7 guesses, five chats at once, then with stop tokens:
-        /// the same output as the model without the block decodes without guesses.
+        /// The model's own MTP block as the drafter, on the dense and the MoE Qwen 3.5 and on
+        /// Qwen 4, at its default chain and capped at 4 and 7 guesses, five chats at once, then
+        /// with stop tokens: the same output as the model without the block decodes without
+        /// guesses.
         #[test]
         fn mtp_greedy_output_is_unchanged() {
-            for (arch, seed) in [(Arch::Qwen35, 0), (Arch::Qwen35Moe, 1)] {
+            for (arch, seed) in [(Arch::Qwen35, 0), (Arch::Qwen35Moe, 1), (Arch::Qwen4, 2)] {
                 let mut reqs = prompts(seed);
                 reqs.push(Request::new(prompts(seed + 7)[2].prompt.clone(), 200));
                 let (plain, _) = run(arch, false, 0, Box::new(PromptLookup), &reqs);

@@ -46,6 +46,7 @@ impl FakeModel {
                 qkv_bias: false,
                 qk_norm: false,
                 tie_embeddings: true,
+                hc: 1,
             },
         }
     }
