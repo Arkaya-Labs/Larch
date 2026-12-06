@@ -2779,18 +2779,22 @@ struct shared_down {
 
 // larch_fused_moe_down: block (row r, warps of columns). A group's column: the shared down by mmvq_col (TS, unless it
 // is F32: none; a warp's sum, so once for each of the warp's columns), rounded to f16, times sigmoid_mul_k's sigmoid,
-// rounded, onto x as add_k adds; then mmvq_id_k's weighted sum by id_pair, rounded, onto x.
-template <int T, int TS, int G>
+// rounded, onto x as add_k adds; then mmvq_id_k's weighted sum by id_pair, rounded, onto x, or (X16, ABI 6, never
+// beside a shared down) into the f16 x as mmvq_id_k stores it. X16 is a template argument so the f32 instances compile
+// as they did before it.
+template <int T, int TS, int G, bool X16 = false>
 __global__ void moe_down_k(const uint8_t* w, bool w_al, int64_t w_rb, const __half* act, int64_t act_ld,
                            int64_t act_slot, bool x16, const int32_t* ids, int64_t ids_ld, const float* wt,
-                           int64_t wt_ld, shared_down sh, float* x, int64_t x_ld, int n, int64_t k, int slots) {
+                           int64_t wt_ld, shared_down sh, void* xp, int64_t x_ld, int n, int64_t k, int slots) {
+  static_assert(!X16 || TS == LARCH_F32, "the f16 x is written without a shared down");
   const int lane = int(threadIdx.x) % warpSize, per = id_cols<T, G>();
   const int first_col = (int(blockIdx.y) * (int(blockDim.x) / warpSize) + int(threadIdx.x) / warpSize) * per;
   if (first_col >= n) return;
   const int c = first_col + lane / (warpSize / per);
   const int col = c < n ? c : n - 1;
   const int64_t r = blockIdx.x;
-  float v = x[r * x_ld + col];
+  float* x = static_cast<float*>(xp);
+  float v = X16 ? 0.0f : x[r * x_ld + col];
   if constexpr (TS != LARCH_F32) {
     float t = 0;
     for (int i = 0; i < per; ++i) {
@@ -2809,7 +2813,11 @@ __global__ void moe_down_k(const uint8_t* w, bool w_al, int64_t w_rb, const __ha
     const float y = id_pair<T, G>(w + row * w_rb, w_al, act + r * act_ld + j * act_slot, x16, k, lane);
     sum += wt[r * wt_ld + j] * y;
   }
-  if (c < n && lane % (warpSize / per) == 0) x[r * x_ld + col] = v + __half2float(__float2half(sum));
+  if (c >= n || lane % (warpSize / per)) return;
+  if constexpr (X16)
+    static_cast<__half*>(xp)[r * x_ld + col] = __float2half(sum);
+  else
+    x[r * x_ld + col] = v + __half2float(__float2half(sum));
 }
 
 larch_status fused_moe_down(larch_stream* vs, const larch_tensor* down_w, const larch_tensor* act_f16,
@@ -2839,10 +2847,12 @@ larch_status fused_moe_down(larch_stream* vs, const larch_tensor* down_w, const 
         const dim3 grid(unsigned(x.rows), unsigned((n + cols - 1) / cols));
         const auto go = [&](auto kernel) {
           launch(kernel, grid, ID_THREADS, s.s, w.p, id_aligned<T>(w.p, w.row_bytes), w.row_bytes, act.as<__half>(),
-                 act.ld, act_slot, x16, ids.as<int32_t>(), ids.ld, wt.as<float>(), wt.ld, sh, x.as<float>(), x.ld,
-                 int(n), k, int(slots));
+                 act.ld, act_slot, x16, ids.as<int32_t>(), ids.ld, wt.as<float>(), wt.ld, sh, x.p, x.ld, int(n),
+                 k, int(slots));
         };
         const auto go_g = [&](auto k16, auto k32) { G == 16 ? go(k16) : go(k32); };
+        if (!sw.p && x.dtype == LARCH_F16)
+          return go_g(moe_down_k<T, LARCH_F32, 16, true>, moe_down_k<T, LARCH_F32, 32, true>);
         if (!sw.p) return go_g(moe_down_k<T, LARCH_F32, 16>, moe_down_k<T, LARCH_F32, 32>);
         with_dtype(sw.dtype, [&](auto ts) {
           constexpr int TS = decltype(ts)::value;
@@ -2932,15 +2942,20 @@ __device__ void rms_row(const float* x, const float* w, int64_t w_ld, float eps,
   __syncthreads();
 }
 
-// rmsnorm of x's rows (rms_k's launch shape V, threads) into shared memory, block 0 also into h (when given), then
-// each warp one column of the projections, every row (fused_moe_in, fused_gdn_in).
+// rmsnorm of x's rows (rms_k's launch shape V, threads) into shared memory, block 0 also into h (when given), or
+// without x h's rows as they are; then each warp one column of the projections, every row (fused_moe_in,
+// fused_gdn_in).
 __global__ void __launch_bounds__(ID_THREADS) norm_proj_k(const float* x, int64_t x_ld, const float* nw, int64_t nw_ld,
                                                          float eps, int64_t k, int V, int threads, int rows, __half* h,
                                                          int64_t h_ld, projs ps) {
   extern __shared__ __half hs[];
   __shared__ float part[32];
-  for (int r = 0; r < rows; ++r) rms_row(x + r * x_ld, nw, nw_ld, eps, k, V, threads, hs + r * k, part);
-  if (h && !blockIdx.x)
+  if (!x) {
+    for (int64_t i = threadIdx.x; i < rows * k; i += blockDim.x) hs[i] = h[i / k * h_ld + i % k];
+    __syncthreads();
+  }
+  for (int r = 0; x && r < rows; ++r) rms_row(x + r * x_ld, nw, nw_ld, eps, k, V, threads, hs + r * k, part);
+  if (x && h && !blockIdx.x)
     for (int64_t i = threadIdx.x; i < rows * k; i += blockDim.x) h[i / k * h_ld + i % k] = hs[i];
   const int lane = int(threadIdx.x) % 32;
   int64_t col = int64_t(blockIdx.x) * (blockDim.x / 32) + threadIdx.x / 32;
@@ -2992,7 +3007,8 @@ static proj make_proj(const stream& s, const view& w, int rows, const view& o, b
   return p;
 }
 
-// norm_proj_k over ps, x's rows normalised by nw into h (or nowhere), where gemm_rows_k (and so gemm) and mmvq take
+// norm_proj_k over ps, x's rows normalised by nw into h (or nowhere; without nw, h's rows as they are, and x is h's
+// view), where gemm_rows_k (and so gemm) and mmvq take
 // every projection: a warp of 32, up to GEMM_ROWS rows where an f16 projection stands in for gemm, else mmvq's
 // MMVQ_ROWS, whose h fits in a block's shared memory.
 static void norm_proj(const stream& s, const view& x, const view& nw, float eps, const view& h, const projs& ps) {
@@ -3007,9 +3023,10 @@ static void norm_proj(const stream& s, const view& x, const view& nw, float eps,
   int64_t cols = 0;
   for (int p = 0; p < ps.count; p += ps.p[p].pair ? 2 : 1) cols += ps.p[p].n;
   if ((cols + warps - 1) / warps > INT_MAX) throw failure{LARCH_ERR_UNSUPPORTED, "too many columns"};
-  const rms_shape rs = rms_shape_of<float, __half>(s, x, h, k);
+  const rms_shape rs = nw.p ? rms_shape_of<float, __half>(s, x, h, k) : rms_shape{1, 0};
   norm_proj_k<<<unsigned((cols + warps - 1) / warps), ID_THREADS, smem, s.s>>>(
-      x.as<float>(), x.ld, nw.as<float>(), nw.ld, eps, k, rs.vec, rs.threads, int(rows), h.as<__half>(), h.ld, ps);
+      nw.p ? x.as<float>() : nullptr, x.ld, nw.as<float>(), nw.ld, eps, k, rs.vec, rs.threads, int(rows),
+      h.as<__half>(), h.ld, ps);
   ck(cudaGetLastError(), "kernel launch");
 }
 
