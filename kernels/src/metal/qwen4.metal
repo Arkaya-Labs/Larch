@@ -192,8 +192,9 @@ static uint tg_scan(uint v, threadgroup uint* part, uint sg, uint lane, uint nsg
 
 /// qsa_score: threadgroup (sparse row of the pass, QSA_THREADS of its blocks): each complete block's score into
 /// scores (f32, >= 0, so its bits order as the floats do), the sum over index heads of the head's query dot the block's
-/// pooled key, each dot floored at 0. Dense rows and padding score nothing. Scored in vv_qsa_select's one threadgroup
-/// a row, the select took 216 us a layer at 8k positions, 5 % of m18's 1-chat decode (M5, 6 Dec).
+/// pooled key, each dot floored at 0 and weighted by iscale before it is added. Dense rows and padding score nothing.
+/// Scored in vv_qsa_select's one threadgroup a row, the select took 216 us a layer at 8k positions, 5 % of m18's
+/// 1-chat decode (M5, 6 Dec).
 kernel void vv_qsa_score(bytes_in iq [[buffer(0)]], bytes_in pooled [[buffer(1)]], bytes_in table [[buffer(2)]],
                          bytes_in start [[buffer(3)]], bytes_in lens [[buffer(4)]], device float* scores [[buffer(5)]],
                          constant qsa_args& a [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
@@ -215,7 +216,7 @@ kernel void vv_qsa_score(bytes_in iq [[buffer(0)]], bytes_in pooled [[buffer(1)]
   for (uint h = 0; h < a.ih; ++h) {
     float dot = 0;
     for (uint c = 0; c < a.ihd; ++c) dot += qs[h * a.ihd + c] * float(key[c]);
-    s += max(0.0f, dot);
+    s += max(0.0f, dot) * a.iscale;  // each term weighted before it is added, as larch.h says
   }
   scores[u64(tg.x) * a.max_nb + b] = s;
 }

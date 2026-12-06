@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -2078,7 +2079,7 @@ larch_status qsa_attn(larch_stream* vs, const larch_tensor* q, const larch_tenso
       const int64_t n = std::min(chunk, qv.rows - r0);
       const qsa_args args{iqv.rs, pv.rs, tv.rs, sv.rs, lv.rs, u32(tv.rows), u32(iqv.shape[1]), u32(iqv.shape[2]),
                           block, top_blocks, pool->block_tokens, u32(max_nb), u32(r0), sv.b ? 1u : 0u, sel_words,
-                          flash ? 1u : 0u};
+                          flash ? 1u : 0u, 1.0f / std::sqrt(float(iqv.shape[2]))};
       groups(s, ks(vs).qsa_score, {input(iqv), input(pv), input(tv), start_arg, lens_arg, scores}, args, n, QSA_THREADS,
              (max_nb + QSA_THREADS - 1) / QSA_THREADS);
       groups(s, ks(vs).qsa_select, {start_arg, lens_arg, input(scores), picked, sel}, args, n, QSA_THREADS);

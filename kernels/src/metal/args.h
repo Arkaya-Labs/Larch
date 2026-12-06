@@ -293,6 +293,7 @@ struct qsa_args {
   u32 seqs, ih, ihd, block, top, block_tokens, max_nb, row0, has_start;
   u32 sel_words;  // with has_sel, vv_qsa_select also sets a sparse row's picked blocks as bits, sel_words words a row
   u32 has_sel;
+  float iscale;  // each index head's score weight, 1/sqrt(ihd) (llama.cpp's lightning indexer head weights)
 };
 /// vv_qsa_split (ops.metal): attention's split-K args (prefill: spans), then the picks: positions a block, top picked
 /// blocks a row from row row0 of the pass. A row of n positions takes min(a.splits, max(16, n / QSA_SPLIT_POS))
