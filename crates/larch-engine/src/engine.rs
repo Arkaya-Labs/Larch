@@ -1221,12 +1221,14 @@ pub(crate) fn host_bytes(n: usize) -> Option<Vec<u8>> {
 
 /// Copies `blocks` of every one of the pool's `layers` (`block` bytes a layer's K or V block) into
 /// an unnamed file, layer by layer as [`layer_download`] lays them out; None where the host or the
-/// disk cannot take them. Only a device error fails.
+/// disk cannot take them. Only a device error fails. `took` adds the time spent copying off the
+/// device and writing.
 fn kv_to_file(
     s: &larch_kernels::Stream,
     pools: (&Buffer, &Buffer),
     (n_blocks, layers, block): (u64, usize, usize),
     blocks: &[u32],
+    took: &mut [Duration; 2],
 ) -> Result<Option<std::fs::File>, KError> {
     let Some(mut buf) = host_bytes(2 * blocks.len() * block) else {
         return Ok(None);
@@ -1236,12 +1238,20 @@ fn kv_to_file(
     };
     let mut w = std::io::BufWriter::new(file);
     for layer in 0..layers {
+        let t = Instant::now();
         layer_download(s, pools, n_blocks, layer as u64, blocks, &mut buf)?;
-        if w.write_all(&buf).is_err() {
+        took[0] += t.elapsed();
+        let t = Instant::now();
+        let wrote = w.write_all(&buf);
+        took[1] += t.elapsed();
+        if wrote.is_err() {
             return Ok(None);
         }
     }
-    Ok(w.into_inner().ok())
+    let t = Instant::now();
+    let file = w.into_inner().ok();
+    took[1] += t.elapsed();
+    Ok(file)
 }
 
 /// [`kv_to_file`]'s inverse for `load`: its file's blocks from `skip` on, as many as its blocks
@@ -1249,26 +1259,31 @@ fn kv_to_file(
 /// `Ok(false)` where the file cannot be read back (an I/O error, or short even after the
 /// scheduler checked its length), with any layers before it already in the blocks: the caller
 /// sends that sequence back to read its history again ([`crate::sched::Scheduler::kv_load_failed`]).
-/// Only a device error fails.
+/// Only a device error fails. `took` adds the time spent reading and copying onto the device.
 fn kv_from_file(
     s: &larch_kernels::Stream,
     pools: (&Buffer, &Buffer),
     (n_blocks, layers, block): (u64, usize, usize),
     load: &mut crate::sched::KvLoad,
+    took: &mut [Duration; 2],
 ) -> Result<bool, KError> {
     let (per, from) = (2 * load.total * block, 2 * load.skip * block);
     let mut buf = host_bytes(2 * load.blocks.len() * block).ok_or(KError::Oom)?;
     for layer in 0..layers {
         let at = (layer * per + from) as u64;
+        let t = Instant::now();
         let read = (load.file.seek(std::io::SeekFrom::Start(at)))
             .and_then(|_| load.file.read_exact(&mut buf));
+        took[0] += t.elapsed();
         if let Err(e) = read {
             eprintln!(
                 "larch: parked KV could not be read back from its file ({e}); its history is read again"
             );
             return Ok(false);
         }
+        let t = Instant::now();
         layer_upload(s, pools, n_blocks, layer as u64, &load.blocks, &buf)?;
+        took[1] += t.elapsed();
     }
     Ok(true)
 }
@@ -3626,11 +3641,14 @@ impl Engine {
         let shape = (self.sched.blocks.total() as u64, layers, block);
         let diag = std::env::var("LARCH_PREFIX_DIAGNOSTICS").is_ok_and(|v| v == "1");
         for (session, blocks) in std::mem::take(&mut self.sched.kv_out) {
-            let t0 = Instant::now();
-            let file = kv_to_file(&self.s, (&loaded.k, &loaded.v), shape, &blocks)?;
+            let (t0, mut took) = (Instant::now(), [Duration::ZERO; 2]);
+            let file = kv_to_file(&self.s, (&loaded.k, &loaded.v), shape, &blocks, &mut took)?;
             if diag {
-                let ms = t0.elapsed().as_secs_f64() * 1e3;
-                eprintln!("larch_kv_spill,out,{session},{},{ms:.1}", blocks.len());
+                let ms = |d: Duration| d.as_secs_f64() * 1e3;
+                let (all, [down, write]) = (ms(t0.elapsed()), took.map(ms));
+                // The time off the device, then writing.
+                let n = blocks.len();
+                eprintln!("larch_kv_spill,out,{session},{n},{all:.1},{down:.1},{write:.1}");
             }
             if file.is_none() {
                 static SAID: AtomicBool = AtomicBool::new(false);
@@ -3643,17 +3661,19 @@ impl Engine {
             self.sched.kv_spilled(session, file);
         }
         for mut load in std::mem::take(&mut self.sched.kv_in) {
-            let t0 = Instant::now();
-            if !kv_from_file(&self.s, (&loaded.k, &loaded.v), shape, &mut load)? {
+            let (t0, mut took) = (Instant::now(), [Duration::ZERO; 2]);
+            if !kv_from_file(&self.s, (&loaded.k, &loaded.v), shape, &mut load, &mut took)? {
                 // Loads come only from a plan's starts, so a step's own call holds them.
                 let plan = plan.as_deref_mut().ok_or(KError::DeviceLost)?;
                 self.sched.kv_load_failed(&load, plan);
                 continue;
             }
             if diag {
-                let ms = t0.elapsed().as_secs_f64() * 1e3;
+                let ms = |d: Duration| d.as_secs_f64() * 1e3;
+                let (all, [read, up]) = (ms(t0.elapsed()), took.map(ms));
                 let (session, blocks, skip) = (load.session, load.blocks.len(), load.skip);
-                eprintln!("larch_kv_spill,in,{session},{blocks},{ms:.1},{skip}");
+                // The time reading, then onto the device.
+                eprintln!("larch_kv_spill,in,{session},{blocks},{all:.1},{skip},{read:.1},{up:.1}");
             }
         }
         Ok(())
