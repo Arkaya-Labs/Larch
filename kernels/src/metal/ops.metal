@@ -140,17 +140,21 @@ static void mmvq1_q4_k_sum(bytes_in w, u64 rs, uint n0, uint n, uint k, bytes_in
   }
 }
 
+// The vv_mmvq1_* kernels at a.m rows: threadgroup tg takes row tg % a.m of column group tg / a.m, so the rows of
+// one column group run side by side and share w's reads through the cache, never a sum. Each row runs this
+// one-row code on its own x, so its bits are a one-row call's whatever rows run beside it (mmvq_verify's
+// one-row route, LARCH_METAL_VERIFY_ONE_ROW).
 kernel void vv_mmvq1_q4_k(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], bytes_in bias [[buffer(2)]],
                           device uchar* out [[buffer(3)]], constant mm_args& a [[buffer(4)]],
                           uint tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
                           ushort lane [[thread_index_in_simdgroup]]) {
-  const uint n0 = (tg * MMVQ1_SG + sg) * MMVQ1_NR;
+  const uint row = tg % a.m, n0 = (tg / a.m * MMVQ1_SG + sg) * MMVQ1_NR;
   if (n0 >= a.n) return;  // the whole simdgroup
   float sum[MMVQ1_NR] = {};
-  mmvq1_q4_k_sum(w, a.b_rs, n0, a.n, a.k, x, lane, sum);
+  mmvq1_q4_k_sum(w, a.b_rs, n0, a.n, a.k, x + row * a.a_rs, lane, sum);
   for (short r = 0; r < MMVQ1_NR; ++r) {
     const float v = simd_sum(sum[r]);
-    if (!lane && n0 + r < a.n) store_c(out, a, bias, 0, n0 + r, v);
+    if (!lane && n0 + r < a.n) store_c(out, a, bias, row, n0 + r, v);
   }
 }
 
@@ -188,13 +192,13 @@ kernel void vv_mmvq1_q6_k(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], by
                           device uchar* out [[buffer(3)]], constant mm_args& a [[buffer(4)]],
                           uint tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
                           ushort lane [[thread_index_in_simdgroup]]) {
-  const uint n0 = (tg * MMVQ1_SG + sg) * MMVQ1_NR;
+  const uint row = tg % a.m, n0 = (tg / a.m * MMVQ1_SG + sg) * MMVQ1_NR;
   if (n0 >= a.n) return;  // the whole simdgroup
   float sum[MMVQ1_NR] = {};
-  mmvq1_q6_k_sum(w, a.b_rs, n0, a.n, a.k, x, lane, sum);
+  mmvq1_q6_k_sum(w, a.b_rs, n0, a.n, a.k, x + row * a.a_rs, lane, sum);
   for (short r = 0; r < MMVQ1_NR; ++r) {
     const float v = simd_sum(sum[r]);
-    if (!lane && n0 + r < a.n) store_c(out, a, bias, 0, n0 + r, v);
+    if (!lane && n0 + r < a.n) store_c(out, a, bias, row, n0 + r, v);
   }
 }
 
@@ -243,13 +247,13 @@ kernel void vv_mmvq1_q5_k(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], by
                           device uchar* out [[buffer(3)]], constant mm_args& a [[buffer(4)]],
                           uint tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
                           ushort lane [[thread_index_in_simdgroup]]) {
-  const uint n0 = (tg * MMVQ1_SG + sg) * MMVQ1_NR;
+  const uint row = tg % a.m, n0 = (tg / a.m * MMVQ1_SG + sg) * MMVQ1_NR;
   if (n0 >= a.n) return;  // the whole simdgroup
   float sum[MMVQ1_NR] = {};
-  mmvq1_q5_k_sum(w, a.b_rs, n0, a.n, a.k, x, lane, sum);
+  mmvq1_q5_k_sum(w, a.b_rs, n0, a.n, a.k, x + row * a.a_rs, lane, sum);
   for (short r = 0; r < MMVQ1_NR; ++r) {
     const float v = simd_sum(sum[r]);
-    if (!lane && n0 + r < a.n) store_c(out, a, bias, 0, n0 + r, v);
+    if (!lane && n0 + r < a.n) store_c(out, a, bias, row, n0 + r, v);
   }
 }
 
@@ -294,13 +298,13 @@ kernel void vv_mmvq1_q3_k(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], by
                           device uchar* out [[buffer(3)]], constant mm_args& a [[buffer(4)]],
                           uint tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
                           ushort lane [[thread_index_in_simdgroup]]) {
-  const uint n0 = (tg * MMVQ1_SG + sg) * MMVQ1_NR;
+  const uint row = tg % a.m, n0 = (tg / a.m * MMVQ1_SG + sg) * MMVQ1_NR;
   if (n0 >= a.n) return;  // the whole simdgroup
   float sum[MMVQ1_NR] = {};
-  mmvq1_q3_k_sum(w, a.b_rs, n0, a.n, a.k, x, lane, sum);
+  mmvq1_q3_k_sum(w, a.b_rs, n0, a.n, a.k, x + row * a.a_rs, lane, sum);
   for (short r = 0; r < MMVQ1_NR; ++r) {
     const float v = simd_sum(sum[r]);
-    if (!lane && n0 + r < a.n) store_c(out, a, bias, 0, n0 + r, v);
+    if (!lane && n0 + r < a.n) store_c(out, a, bias, row, n0 + r, v);
   }
 }
 

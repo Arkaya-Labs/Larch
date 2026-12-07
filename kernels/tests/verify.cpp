@@ -6,7 +6,9 @@
 // 10, the staged tile) the rows are byte-equal to larch_mmvq_verify of each row alone instead (larch.h), and Metal
 // captures no graphs. GPU 0 absent, neither CUDA nor Metal, or a Metal GPU without the tile: NOT RUN, 77. A format
 // it has no kernels for (UNSUPPORTED): NOT RUN. First, one-row larch_mmvq's bytes are pinned per format on sm_89; on
-// Metal, last, mmvq_id's rows in drafter mode (drafter_experts).
+// Metal, last, mmvq_id's rows in drafter mode (drafter_experts). With LARCH_METAL_VERIFY_ONE_ROW=1 (ctest
+// verify_one_row), Metal's mmvq_verify runs the one-row kernels, and its rows must be byte-equal to larch_mmvq of each
+// row alone, as on CUDA: a checked row gets a drafter-off decode's bytes. That run skips on a GPU 0 that is not Metal.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -459,8 +461,16 @@ int main() {
     std::printf("verify: GPU 0 (%s) is neither CUDA nor Metal: NOT RUN\n", props.name);
     return 77;
   }
+  const char* one_row_env = std::getenv("LARCH_METAL_VERIFY_ONE_ROW");
+  const bool metal_one_row = one_row_env && !std::strcmp(one_row_env, "1");
+  if (metal_one_row && props.backend != LARCH_BACKEND_METAL) {
+    std::printf("verify: LARCH_METAL_VERIFY_ONE_ROW=1 and GPU 0 (%s) is not Metal: NOT RUN\n", props.name);
+    return 77;
+  }
   need(larch_stream_create(dev, &stream), "stream_create");
-  if (props.backend == LARCH_BACKEND_METAL) {
+  if (metal_one_row) {
+    std::puts("verify: Metal mmvq_verify on the one-row kernels: rows against larch_mmvq of the row alone");
+  } else if (props.backend == LARCH_BACKEND_METAL) {
     one_row = larch_mmvq_verify;
     const bytes w = quant(LARCH_Q4_K, 1, 256, g), x = halves(256, g);
     const dbuf wb(w.size(), w.data()), xb(x.size(), x.data()), ob(4);

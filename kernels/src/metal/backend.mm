@@ -96,9 +96,15 @@ struct kernels {
 //   attention over the paged pool, macOS 26.2 and the tensor API); 0 keeps vv_attn_flash, for A/B timing.
 // LARCH_METAL_ATTN_NAX_HM (default 0): 1 launches vv_attn_paged_nax with the q head as grid x (the _hm kernels),
 //   for A/B timing at long contexts.
+// LARCH_METAL_VERIFY_ONE_ROW (default 0): 1 runs mmvq_verify (the exact check steps' projections) on the kernels a
+//   one-row decode takes, every row on its own (vv_mmvq1_* at all its rows in one call, the other formats one row a
+//   call), so a checked row gets a drafter-off decode's bits and a one-row step pays no staged-tile cost; 0 keeps
+//   the staged tile, which was 1.2-2.3x one-row mmvq at one row (M5, 27 Nov). Default 1 once a Mac A/B times
+//   check rows at 1, 4 and 8 checking rows no slower than the tile.
 struct feed {
   bool concurrent = true, commit = true, profile = false, simd_kernels = true, moe_prefetch = true, gdn_wide = true,
-       moe_narrow = true, gdn_chunk = true, attn_nax = true, attn_nax_hm = false, moe_nax = true;
+       moe_narrow = true, gdn_chunk = true, attn_nax = true, attn_nax_hm = false, moe_nax = true,
+       verify_one_row = false;
 };
 static constexpr uint32_t first_commit = 32, commit_every = 128;
 struct mtl_device : larch_device {
@@ -183,7 +189,8 @@ static larch_status read_feed(feed* f) {
                                  std::pair{"LARCH_METAL_GDN_CHUNK", &f->gdn_chunk},
                                  std::pair{"LARCH_METAL_ATTN_NAX", &f->attn_nax},
                                  std::pair{"LARCH_METAL_ATTN_NAX_HM", &f->attn_nax_hm},
-                                 std::pair{"LARCH_METAL_MOE_NAX", &f->moe_nax}}) {
+                                 std::pair{"LARCH_METAL_MOE_NAX", &f->moe_nax},
+                                 std::pair{"LARCH_METAL_VERIFY_ONE_ROW", &f->verify_one_row}}) {
     const char* c = std::getenv(name);
     if (c && std::strcmp(c, "0") && std::strcmp(c, "1"))
       return vv_fail(LARCH_ERR_INVALID_ARG, std::string(name) + " must be 0 or 1");
@@ -1188,15 +1195,22 @@ larch_status attn_full(larch_stream* vs, const larch_tensor* q, const larch_tens
   });
 }
 
+// vv_mmvq1_* at x's rows (w's format has one), each row on its own: a threadgroup a row of each column group.
+static void mmvq1_each_row(mtl_stream* s, const view& w, const view& x, const view& b, const view& o) {
+  const mm_args a{x.rs, w.rs, o.rs, b.rs, u32(x.rows), u32(w.rows), u32(w.cols), b.b ? 1u : 0u,
+                  o.dtype == LARCH_F32 ? 1u : 0u, 1.0f, 0.0f, 0};
+  const int64_t cols = MMVQ1_SG * MMVQ1_NR;
+  groups(s, s->dev->k.mmvq1[w.dtype], {input(w), input(x), input_or(b, at(w)), at(o)}, a,
+         (w.rows + cols - 1) / cols * x.rows, 32 * MMVQ1_SG);
+}
+
 // mmvq's dispatch on checked views.
 void mmvq_rows(larch_stream* vs, const view& w, const view& x, const view& b, const view& o) {
   const mm_args a{x.rs, w.rs, o.rs, b.rs, u32(x.rows), u32(w.rows), u32(w.cols), b.b ? 1u : 0u,
                   o.dtype == LARCH_F32 ? 1u : 0u, 1.0f, 0.0f, 0};
   auto* stream = static_cast<mtl_stream*>(vs);
   if (x.rows == 1 && ks(vs).mmvq1[w.dtype]) {  // m1 decode 24.6 to 26.0 tok/s (M5, 10 Oct)
-    const int64_t cols = MMVQ1_SG * MMVQ1_NR;
-    groups(stream, ks(vs).mmvq1[w.dtype], {input(w), input(x), input_or(b, at(w)), at(o)}, a, (w.rows + cols - 1) / cols,
-           32 * MMVQ1_SG);
+    mmvq1_each_row(stream, w, x, b, o);
     return;
   }
   // The K-quants from 3 rows (Q3_K from 2): the few-row MMA kernel beat the others at every m1 shape and row count
@@ -1240,20 +1254,28 @@ larch_status mmvq(larch_stream* vs, const larch_tensor* w_quant, const larch_ten
 // check steps), which keeps guessed output exact within that mode. A format or shape the tile does not take (Q4_0,
 // Q5_0, k not a multiple of ST_UNIT, a Q4_K or Q5_K w or any x off 16-byte alignment) runs one-row mmvq row by row,
 // which is row-independent too. UNSUPPORTED without the tile (no Apple GPU family 10), so the engine drops drafters.
+// With LARCH_METAL_VERIFY_ONE_ROW=1 every row takes one-row mmvq, the kernel a drafter-off decode's row takes: the
+// formats with vv_mmvq1_* all rows in one call, the others a call a row. Then no tile is needed.
 larch_status mmvq_verify(larch_stream* vs, const larch_tensor* w_quant, const larch_tensor* x_f16,
                           const larch_tensor* bias_or_null, const larch_tensor* out) {
   return run("mmvq_verify", [&] {
     const auto checked = cpu::check_mmvq_verify(sizer(vs), w_quant, x_f16, bias_or_null, out);
     const view w = checked.b_t, x = checked.a, o = checked.c, b = checked.bias;
     writable(o);
-    // Every family-10 device builds every format's tile; Q4_K stands for them.
-    if (!ks(vs).mmvq_st[0][LARCH_Q4_K]) throw unsupported("no staged tile (Apple GPU family 10 and the tensor API)");
     auto* s = static_cast<mtl_stream*>(vs);
+    const bool one_row = s->dev->fed.verify_one_row;
+    // Every family-10 device builds every format's tile; Q4_K stands for them.
+    if (!one_row && !ks(vs).mmvq_st[0][LARCH_Q4_K])
+      throw unsupported("no staged tile (Apple GPU family 10 and the tensor API)");
     s->check = true;
     if (!x.rows) return;
+    if (one_row && ks(vs).mmvq1[w.dtype]) {
+      mmvq1_each_row(s, w, x, b, o);
+      return;
+    }
     const id<MTLComputePipelineState> tile = ks(vs).mmvq_st[x.rows > 16 ? 2 : x.rows > 8][w.dtype];
     const bool wide_loads = w.dtype == LARCH_Q4_K || w.dtype == LARCH_Q5_K;  // uint4 loads of each block
-    if (!tile || w.cols % ST_UNIT || (wide_loads && w.off % 16) || x.off % 16) {
+    if (one_row || !tile || w.cols % ST_UNIT || (wide_loads && w.off % 16) || x.off % 16) {
       for (int64_t r = 0; r < x.rows; ++r) {
         view xr = x, orow = o;
         xr.rows = orow.rows = 1;
