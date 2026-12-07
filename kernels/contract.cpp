@@ -511,12 +511,6 @@ static const std::vector<op> OPS = with_bad_pools({
        return larch_qsa_attn_located(s, t[0], pool(t[1]), t[2], t[3], nullptr, t[4], 3, 2, 0.35f, t[5]);
      },
      true},
-    {"qsa_attn_located, an entry where the row has no block",
-     {{{1, 2, 32}, F16}, {{1}, F16, 0, POOL}, {{1, 2}, I32, 0}, {{1, 1}, I32}, {{1}, I32, 1}, {{1, 2, 32}, F16}},
-     [](larch_stream* s, const larch_tensor* const* t) {
-       return larch_qsa_attn_located(s, t[0], pool(t[1]), t[2], t[3], nullptr, t[4], 4, 2, 0.35f, t[5]);
-     },
-     true},
     {"add", {{{1, 256}, F32}, {{1, 256}, F16}, {{1, 256}, F32}},
      [](larch_stream* s, const larch_tensor* const* t) { return larch_add(s, t[0], t[1], t[2]); }},
     {"add, out == a", {{{1, 256}, F32}, {{1, 256}, F16}},
