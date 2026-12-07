@@ -1248,6 +1248,7 @@ impl<'a> Turn<'a> {
         self.audit_step(None, None, Some(hit.why().into()), None, None);
         let correction = match hit {
             Hit::DeniedFiles => "Correction: I can read your files. Reading now.",
+            Hit::Figure => "Checking the web before I answer.",
             _ => "Correction: I can search the web. Searching now.",
         };
         self.events.push_back(AgentEvent::Notice(correction.into()));
@@ -1269,7 +1270,7 @@ impl<'a> Turn<'a> {
             return Ok(());
         };
         let reply = &step.text[..shown(&step.text, true)];
-        let hit = signals::check_reply(reply, a.cutoff_year(), &[web_answer::TOOL]);
+        let hit = signals::check_reply(reply, &a.run.task, a.cutoff_year(), &[web_answer::TOOL]);
         let answer = |text: &str| match hit {
             Some(Hit::UnsearchedNo | Hit::AfterCutoff) => fixed.clone(),
             _ => format!("{first}\n\n{text}"),
@@ -3139,7 +3140,7 @@ impl Agent {
         }
         let allow = self.allow();
         let reply = &text[..shown(text, !allow.is_empty())];
-        let mut hit = signals::check_reply(reply, self.cutoff_year(), &allow)?;
+        let mut hit = signals::check_reply(reply, &self.run.task, self.cutoff_year(), &allow)?;
         if hit != Hit::DeniedFiles {
             // A sentence this chat's search already said needs no new search (a user, 31 Oct): the M5
             // took back "The Brewers won the 2026 World Series" from the repeat of that question.
@@ -3160,7 +3161,7 @@ impl Agent {
             let unsaid: String = (reply.split_inclusive(['.', '!', '?', '\n']))
                 .filter(|s| !said(s))
                 .collect();
-            hit = signals::check_reply(&unsaid, self.cutoff_year(), &allow)?;
+            hit = signals::check_reply(&unsaid, &self.run.task, self.cutoff_year(), &allow)?;
         }
         let force = match hit {
             Hit::DeniedFiles => Force::Any,
@@ -4126,9 +4127,17 @@ pub(crate) fn system_prompt(
 // ponytail: by architecture, so Qwen3's 2507 update (Jun 2025) reads as the first release's
 // Mar 2025, and a Mistral GGUF (architecture llama) as Llama 3.1's; read general.name when a
 // later cutoff shows up as needless searches
+//
+// Qwen 3.5 and 3.6 (`qwen35`, `qwen35moe`) and Qwen 4 (`qwen4exp` in the GGUF, `qwen4` in the
+// engine) publish no cutoff (their model cards and Model Studio pages, read 7 Dec 2026). Qwen
+// 3.5 came out on 16 Feb 2026, so its knowledge ends in 2025 at the latest: 2025, which also
+// covers Qwen 3.6 (2 Apr 2026). Qwen 4 came out on 3 Dec 2026: 2026. An early year costs a
+// search on a result the model may know; a late one lets a result it cannot know through.
 pub fn knows_until(arch: &str) -> Option<&'static str> {
     match arch {
         "qwen3" | "qwen3moe" => Some("Mar 2025"),
+        "qwen35" | "qwen35moe" => Some("2025"),
+        "qwen4" | "qwen4exp" => Some("2026"),
         "llama" => Some("Dec 2023"),
         _ => None,
     }
