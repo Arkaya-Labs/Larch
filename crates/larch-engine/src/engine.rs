@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Seek, Write};
+use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, SyncSender, TryRecvError, channel, sync_channel};
@@ -39,7 +40,7 @@ use crate::guess::{Draft, DraftStep, drafted};
 use crate::sample::{CANDIDATES, Row, check, top};
 use crate::sched::{
     BLOCK_TOKENS, Denied, Limits, Logit, PinnedChain, Policy, Sampled, Scheduler, Seq, StepPlan,
-    Suspended, TAP_SEATS,
+    Suspended, TAP_SEATS, unnamed_file,
 };
 use crate::suffix::SuffixDrafter;
 use crate::{
@@ -1002,16 +1003,36 @@ fn weights_mapped(
     host_layers == Some(0) && (backend != larch_kernels::Backend::Metal || file_mapped)
 }
 
-/// `blocks` split into runs of consecutive ids, each with the index of its first block: a run's
-/// K (and its V) is one range of a layer, so it takes one copy, not one a block.
-fn block_runs(blocks: &[u32]) -> impl Iterator<Item = (usize, &[u32])> {
-    let mut at = 0;
-    blocks
-        .chunk_by(|&a, &b| a.checked_add(1) == Some(b))
-        .map(move |run| {
-            at += run.len();
-            (at - run.len(), run)
-        })
+/// A layer copy's spans over `blocks`: `order` holds the blocks' indices sorted by id (a tie in
+/// list order), and each span is a range of `order` whose ids lie in one range of the pool, from
+/// the span's first id to its last, so it takes one copy of K and one of V. A span ends where the
+/// next id is more than `reach` past the last one, or would make the span longer than `cap` ids.
+/// Sorted, not in list order: a chat frees its blocks first to last and the free list hands them
+/// out last first, so the next chat's blocks run down, and copying in list order took a copy (on a
+/// read, a stream sync) a block.
+fn block_spans(blocks: &[u32], reach: u32, cap: u32) -> (Vec<usize>, Vec<Range<usize>>) {
+    let mut order: Vec<usize> = (0..blocks.len()).collect();
+    order.sort_by_key(|&i| blocks[i]);
+    let mut spans = Vec::new();
+    let mut start = 0;
+    for j in 1..=order.len() {
+        let ends = j == order.len() || {
+            let (first, last, next) =
+                (blocks[order[start]], blocks[order[j - 1]], blocks[order[j]]);
+            next - last > reach || next - first >= cap
+        };
+        if ends {
+            spans.push(start..j);
+            start = j;
+        }
+    }
+    (order, spans)
+}
+
+/// A span's first id and its length in ids (see [`block_spans`]).
+fn span_ids(blocks: &[u32], span: &[usize]) -> (u32, usize) {
+    let (first, last) = (blocks[span[0]], blocks[span[span.len() - 1]]);
+    (first, (last - first) as usize + 1)
 }
 
 /// One block's K (or V) bytes in a layer copy of `len` bytes over `blocks`: 0 when both are empty
@@ -1025,18 +1046,36 @@ fn block_bytes(blocks: &[u32], len: usize) -> Result<usize, KError> {
     }
 }
 
-/// A host buffer of `len` zero bytes for a layer copy's staging, or `Oom`.
-fn staging(buf: &mut Vec<u8>, len: usize) -> Result<(), KError> {
-    buf.clear();
-    buf.try_reserve_exact(len).map_err(|_| KError::Oom)?;
-    buf.resize(len, 0);
-    Ok(())
+/// A span's K (or V) bytes at most: staging a copy holds on the host, and a quarter of Metal's
+/// 64 MiB staging buffer (a larger download syncs the stream partway through).
+const SPAN_BYTES: usize = 16 << 20;
+
+/// The other blocks' bytes a read's span may take in to join two of the blocks it reads: each
+/// download waits for the stream (on Metal a command buffer's round trip), and copying this many
+/// more bytes takes less time than that.
+// ponytail: fixed; an estimate from the 6 Dec 2026 copy-out stress run on the 24 GB M5 (a parked
+// chat's copy took about 20 us a sync with every block its own download). Revisit with the
+// split spill times (`larch_kv_spill`) if a read of scattered blocks still spends most of its
+// time on the device copy, or on a discrete card (CUDA, HIP), where 256 KiB more into pageable
+// host memory costs about as much as the sync it saves.
+const SPAN_GAP_BYTES: usize = 256 << 10;
+
+/// A host buffer of at least `len` bytes for a layer copy's staging, kept between spans (zeroed
+/// only as it grows), or `Oom`.
+fn staging(buf: &mut Vec<u8>, len: usize) -> Result<&mut [u8], KError> {
+    if buf.len() < len {
+        buf.try_reserve_exact(len - buf.len())
+            .map_err(|_| KError::Oom)?;
+        buf.resize(len, 0);
+    }
+    Ok(&mut buf[..len])
 }
 
 /// One layer of `blocks`' KV (pool buffers `k` and `v`) in a carry's order, each block's K then
-/// its V, into `out`: one download of K and one of V a run of consecutive blocks (each download
-/// syncs the stream), then interleaved on the host. On the 128k Folio run, a block at a time took
-/// about 85 ms a layer of an 8,192-token segment. Staging: a run's K and V, at most `out`'s size.
+/// its V, into `out`: one download of K and one of V a span of nearby ids ([`block_spans`], each
+/// download syncs the stream), the gaps between the blocks included, then picked out on the host.
+/// On the 128k Folio run, a block at a time took about 85 ms a layer of an 8,192-token segment.
+/// Staging: a span's K and V, at most [`SPAN_BYTES`] each.
 fn layer_download(
     s: &larch_kernels::Stream,
     (k_pool, v_pool): (&Buffer, &Buffer),
@@ -1046,27 +1085,30 @@ fn layer_download(
     out: &mut [u8],
 ) -> Result<(), KError> {
     let block = block_bytes(blocks, out.len())?;
+    let reach = 1 + SPAN_GAP_BYTES / block.max(1);
+    let cap = (SPAN_BYTES / block.max(1)).max(1);
+    let (order, spans) = block_spans(blocks, to_u32(reach), to_u32(cap));
     let (mut k, mut v) = (Vec::<u8>::new(), Vec::<u8>::new());
-    for (i, run) in block_runs(blocks) {
-        let at = (layer * n_blocks + u64::from(run[0])) * block as u64;
-        staging(&mut k, run.len() * block)?;
-        staging(&mut v, run.len() * block)?;
-        s.download(k_pool, at, &mut k)?;
-        s.download(v_pool, at, &mut v)?;
-        let dst = &mut out[2 * i * block..2 * (i + run.len()) * block];
-        for ((pair, k), v) in (dst.chunks_exact_mut(2 * block))
-            .zip(k.chunks_exact(block))
-            .zip(v.chunks_exact(block))
-        {
-            pair[..block].copy_from_slice(k);
-            pair[block..].copy_from_slice(v);
+    for span in spans {
+        let span = &order[span];
+        let (first, ids) = span_ids(blocks, span);
+        let at = (layer * n_blocks + u64::from(first)) * block as u64;
+        let (k, v) = (staging(&mut k, ids * block)?, staging(&mut v, ids * block)?);
+        s.download(k_pool, at, k)?;
+        s.download(v_pool, at, v)?;
+        for &i in span {
+            let from = (blocks[i] - first) as usize * block;
+            let pair = &mut out[2 * i * block..2 * (i + 1) * block];
+            pair[..block].copy_from_slice(&k[from..from + block]);
+            pair[block..].copy_from_slice(&v[from..from + block]);
         }
     }
     Ok(())
 }
 
 /// [`layer_download`]'s inverse: `bytes` into `blocks` of one layer, one upload of K and one of V
-/// a run of consecutive blocks. Staging: a run's K (then its V), at most half of `bytes`.
+/// a span of consecutive ids, never a gap (another chat's KV). A block named twice takes its last
+/// bytes. Staging: a span's K (then its V), at most [`SPAN_BYTES`].
 fn layer_upload(
     s: &larch_kernels::Stream,
     (k_pool, v_pool): (&Buffer, &Buffer),
@@ -1076,19 +1118,28 @@ fn layer_upload(
     bytes: &[u8],
 ) -> Result<(), KError> {
     let block = block_bytes(blocks, bytes.len())?;
+    let cap = (SPAN_BYTES / block.max(1)).max(1);
+    let (order, spans) = block_spans(blocks, 1, to_u32(cap));
     let mut half = Vec::<u8>::new();
-    for (i, run) in block_runs(blocks) {
-        let at = (layer * n_blocks + u64::from(run[0])) * block as u64;
-        let src = &bytes[2 * i * block..2 * (i + run.len()) * block];
-        for (skip, pool) in [(0, k_pool), (1, v_pool)] {
-            half.clear();
-            half.try_reserve_exact(run.len() * block)
-                .map_err(|_| KError::Oom)?;
-            half.extend(src.chunks_exact(block).skip(skip).step_by(2).flatten());
-            s.upload(pool, at, &half)?;
+    for span in spans {
+        let span = &order[span];
+        let (first, ids) = span_ids(blocks, span);
+        let at = (layer * n_blocks + u64::from(first)) * block as u64;
+        for (skip, pool) in [(0, k_pool), (block, v_pool)] {
+            let half = staging(&mut half, ids * block)?;
+            for &i in span {
+                let (to, from) = ((blocks[i] - first) as usize * block, 2 * i * block + skip);
+                half[to..to + block].copy_from_slice(&bytes[from..from + block]);
+            }
+            s.upload(pool, at, half)?;
         }
     }
     Ok(())
+}
+
+/// `n` as a u32, saturating: a span's reach and cap in ids.
+fn to_u32(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
 }
 
 /// How long the engine must sit with no request running or queued, no pin held and no import
@@ -1223,55 +1274,79 @@ pub(crate) fn host_bytes(n: usize) -> Option<Vec<u8>> {
 }
 
 /// Copies `blocks` of every one of the pool's `layers` (`block` bytes a layer's K or V block) into
-/// an unnamed file, layer by layer as [`layer_download`] lays them out; None where the host or the
-/// disk cannot take them. Only a device error fails.
+/// an unnamed file, layer by layer as [`layer_download`] lays them out; the error where the host or
+/// the disk cannot take them. Only a device error fails. `took` adds the time spent copying off
+/// the device and writing.
 fn kv_to_file(
     s: &larch_kernels::Stream,
     pools: (&Buffer, &Buffer),
     (n_blocks, layers, block): (u64, usize, usize),
     blocks: &[u32],
-) -> Result<Option<std::fs::File>, KError> {
+    dir: Option<&std::path::Path>,
+    took: &mut [Duration; 2],
+) -> Result<std::io::Result<std::fs::File>, KError> {
     let Some(mut buf) = host_bytes(2 * blocks.len() * block) else {
-        return Ok(None);
+        return Ok(Err(std::io::ErrorKind::OutOfMemory.into()));
     };
-    let Ok(file) = tempfile::tempfile() else {
-        return Ok(None);
+    let file = match unnamed_file(dir) {
+        Ok(file) => file,
+        Err(e) => return Ok(Err(e)),
     };
     let mut w = std::io::BufWriter::new(file);
     for layer in 0..layers {
+        let t = Instant::now();
         layer_download(s, pools, n_blocks, layer as u64, blocks, &mut buf)?;
-        if w.write_all(&buf).is_err() {
-            return Ok(None);
+        took[0] += t.elapsed();
+        let t = Instant::now();
+        let wrote = w.write_all(&buf);
+        took[1] += t.elapsed();
+        if let Err(e) = wrote {
+            return Ok(Err(e));
         }
     }
-    Ok(w.into_inner().ok())
+    let t = Instant::now();
+    let file = w.into_inner().map_err(|e| e.into_error());
+    took[1] += t.elapsed();
+    Ok(file)
 }
 
 /// [`kv_to_file`]'s inverse for `load`: its file's blocks from `skip` on, as many as its blocks
 /// (fewer than the file's where the sequence resumes at a cut), every layer, into those blocks.
-/// `Ok(false)` where the file cannot be read back (an I/O error, or short even after the
-/// scheduler checked its length), with any layers before it already in the blocks: the caller
-/// sends that sequence back to read its history again ([`crate::sched::Scheduler::kv_load_failed`]).
-/// Only a device error fails.
+/// `Ok(false)` where the file cannot be read back (no host memory to stage a layer, an I/O error,
+/// or short even after the scheduler checked its length), with any layers before it already in
+/// the blocks: the caller sends that sequence back to read its history again
+/// ([`crate::sched::Scheduler::kv_load_failed`]). Only a device error fails. `took` adds the time
+/// spent reading and copying onto the device.
+// ponytail: stages a whole layer of the sequence's blocks (2 x blocks x block bytes, about 120 MB
+// for m13 at 61,440 tokens), as kv_to_file does; stage per SPAN_BYTES on both sides if a host
+// allocation failure shows up, timing the Mac's spill out and in against this first.
 fn kv_from_file(
     s: &larch_kernels::Stream,
     pools: (&Buffer, &Buffer),
     (n_blocks, layers, block): (u64, usize, usize),
     load: &mut crate::sched::KvLoad,
+    took: &mut [Duration; 2],
 ) -> Result<bool, KError> {
     let (per, from) = (2 * load.total * block, 2 * load.skip * block);
-    let mut buf = host_bytes(2 * load.blocks.len() * block).ok_or(KError::Oom)?;
+    let Some(mut buf) = host_bytes(2 * load.blocks.len() * block) else {
+        eprintln!("larch: no host memory to read parked KV back; its history is read again");
+        return Ok(false);
+    };
     for layer in 0..layers {
         let at = (layer * per + from) as u64;
+        let t = Instant::now();
         let read = (load.file.seek(std::io::SeekFrom::Start(at)))
             .and_then(|_| load.file.read_exact(&mut buf));
+        took[0] += t.elapsed();
         if let Err(e) = read {
             eprintln!(
                 "larch: parked KV could not be read back from its file ({e}); its history is read again"
             );
             return Ok(false);
         }
+        let t = Instant::now();
         layer_upload(s, pools, n_blocks, layer as u64, &load.blocks, &buf)?;
+        took[1] += t.elapsed();
     }
     Ok(true)
 }
@@ -1607,6 +1682,17 @@ fn halve(context: u32, asked: u32, floor: u32) -> u32 {
     }
 }
 
+/// The step a context left to the load climbs in, between the half that fit and the context that
+/// did not: a 62k-token pool then holds a 61k context, where halving alone stops at 32k.
+const CONTEXT_STEP: u32 = 1024;
+
+/// The next context a load climbing from `fits` (it fit whole) toward `short` (it did not, or only
+/// at a speed cost) tries: their midpoint in [`CONTEXT_STEP`]s, None once they are a step apart.
+fn climb(fits: u32, short: u32) -> Option<u32> {
+    let mid = (fits / 2 + short / 2) / CONTEXT_STEP * CONTEXT_STEP;
+    (short.saturating_sub(fits) > CONTEXT_STEP).then(|| mid.max(fits + CONTEXT_STEP))
+}
+
 /// Whether graphs keep `GRAPH_FIT_MIN_KV` of the pool's blocks without them; [`gated_plan`] holds
 /// both every seat's graphs and their floor (one seat's) to it.
 /// `set_aside`: device bytes the load gave something beside the text model (a vision projector). They
@@ -1913,10 +1999,16 @@ impl Loaded {
         // the model's own context as fits, halved from there, never at decode speed's cost.
         let raised = opts.mmproj.is_some() || opts.context_floor.is_some();
         if opts.context_floor.is_some() {
-            max_context = max_context.max(crate::fit::context_cap(&mc));
+            max_context = max_context.max(crate::fit::grown_context(&mc, props.backend));
         }
+        let asked = opts.max_context;
         // The largest context that fit only without decode graphs, kept while smaller ones are tried.
         let mut first_fit = None;
+        // The last context that did not fit, or fit only at a speed cost, above the one tried: a
+        // context left to the load climbs back toward it from the half that fit.
+        let mut short_of: Option<u32> = None;
+        // Climbing: the largest context that fit whole so far, and its plan.
+        let mut climbed = None;
         let (dims, [ib, lb, sb], scratch, plan, graphs) = loop {
             let dims = Dims::of(&mc, rows, max_context);
             let bytes = dims.bytes(seqs_cap);
@@ -1979,28 +2071,60 @@ impl Loaded {
                 true => Some(crate::VISION_MIN_CONTEXT),
                 false => opts.context_floor,
             };
+            // A plan that fits only at a speed cost: decode graphs on and none kept whole, or the
+            // host experts' streaming pool refused.
+            let lost = |p: &FitPlan, kept: bool| {
+                (graphs_on && !(kept && p.graph_bytes > 0 && !p.graph_floor))
+                    || (stream_want > 0 && p.stream_pool_bytes == 0)
+            };
+            // Climbing toward `short_of` in CONTEXT_STEP steps: a context that fits whole is the
+            // best so far, one that does not fit or fits only at a speed cost is the new top, and
+            // any other error is the load's; the best is taken once the two meet.
+            if let Some((best, chosen)) = climbed.take() {
+                let top = short_of.unwrap_or(max_context);
+                let (best, chosen, top) = match planned {
+                    Ok((p, kept)) if !lost(&p, kept) => {
+                        (max_context, (dims, bytes, scratch, p, kept), top)
+                    }
+                    Ok(_) | Err(LoadError::DoesNotFit { .. }) => (best, chosen, max_context),
+                    Err(e) => return Err(e),
+                };
+                short_of = Some(top);
+                match climb(best, top) {
+                    Some(next) => (max_context, climbed) = (next, Some((best, chosen))),
+                    None => {
+                        max_context = best;
+                        break chosen;
+                    }
+                }
+                continue;
+            }
             match planned {
                 Err(LoadError::DoesNotFit { .. })
                     if first_fit.is_none() && floor.is_some_and(|f| max_context > f) =>
                 {
                     let floor = floor.unwrap_or(max_context);
-                    max_context = halve(max_context, opts.max_context, floor);
+                    short_of = Some(max_context);
+                    max_context = halve(max_context, asked, floor);
                 }
-                Ok((p, kept))
-                    if trade_context(
-                        (graphs_on && !(kept && p.graph_bytes > 0 && !p.graph_floor))
-                            || (stream_want > 0 && p.stream_pool_bytes == 0),
-                        raised,
-                        max_context,
-                        opts.max_context,
-                    ) =>
-                {
+                Ok((p, kept)) if trade_context(lost(&p, kept), raised, max_context, asked) => {
+                    short_of = Some(max_context);
                     first_fit.get_or_insert((max_context, (dims, bytes, scratch, p, kept)));
-                    max_context = halve(max_context, opts.max_context, crate::VISION_MIN_CONTEXT);
+                    max_context = halve(max_context, asked, crate::VISION_MIN_CONTEXT);
                 }
                 // A floor is not the graphs a smaller context may still get whole.
                 Ok((p, kept)) if !graphs_on || (kept && p.graph_bytes > 0 && !p.graph_floor) => {
-                    break (dims, bytes, scratch, p, kept);
+                    // A context left to the load and halved past what it holds climbs back up.
+                    let next = short_of
+                        .filter(|_| opts.context_floor.is_some() && !lost(&p, kept))
+                        .and_then(|top| climb(max_context, top));
+                    match next {
+                        Some(next) => {
+                            climbed = Some((max_context, (dims, bytes, scratch, p, kept)));
+                            max_context = next;
+                        }
+                        None => break (dims, bytes, scratch, p, kept),
+                    }
                 }
                 // No smaller context got the graphs: the largest that fit, as before.
                 planned => match first_fit.take() {
@@ -2461,6 +2585,7 @@ impl Engine {
             e.sched.kv_block_bytes = 2 * layers * block;
         }
         e.sched.kv_spill_bytes = e.opts.kv_spill_bytes;
+        e.sched.kv_spill_dir = e.opts.kv_spill_dir.clone();
         e.sched.spill_bytes =
             spill_budget(e.s.device().props().ok().and_then(|p| host_available(&p)));
         e.sched
@@ -3564,7 +3689,7 @@ impl Engine {
     /// Copies the parked KV the scheduler moved out of the pool ([`Scheduler::kv_out`]) to its
     /// files, then loads back the KV of sequences starting again ([`Scheduler::kv_in`]), into
     /// blocks that may be ones just freed; before anything else writes a block. Only a device error
-    /// (or a file that cannot be read back) fails.
+    /// fails: a file that cannot be read back sends its sequence to read its history again.
     fn move_kv(&mut self, mut plan: Option<&mut crate::sched::StepPlan>) -> Result<(), KError> {
         if self.sched.kv_out.is_empty() && self.sched.kv_in.is_empty() {
             return Ok(());
@@ -3574,34 +3699,47 @@ impl Engine {
         let shape = (self.sched.blocks.total() as u64, layers, block);
         let diag = std::env::var("LARCH_PREFIX_DIAGNOSTICS").is_ok_and(|v| v == "1");
         for (session, blocks) in std::mem::take(&mut self.sched.kv_out) {
-            let t0 = Instant::now();
-            let file = kv_to_file(&self.s, (&loaded.k, &loaded.v), shape, &blocks)?;
+            let (t0, mut took) = (Instant::now(), [Duration::ZERO; 2]);
+            let dir = self.opts.kv_spill_dir.as_deref();
+            let file = kv_to_file(
+                &self.s,
+                (&loaded.k, &loaded.v),
+                shape,
+                &blocks,
+                dir,
+                &mut took,
+            )?;
             if diag {
-                let ms = t0.elapsed().as_secs_f64() * 1e3;
-                eprintln!("larch_kv_spill,out,{session},{},{ms:.1}", blocks.len());
+                let ms = |d: Duration| d.as_secs_f64() * 1e3;
+                let (all, [down, write]) = (ms(t0.elapsed()), took.map(ms));
+                // The time off the device, then writing.
+                let n = blocks.len();
+                eprintln!("larch_kv_spill,out,{session},{n},{all:.1},{down:.1},{write:.1}");
             }
-            if file.is_none() {
+            let file = file.inspect_err(|e| {
                 static SAID: AtomicBool = AtomicBool::new(false);
                 if !SAID.swap(true, Ordering::Relaxed) {
                     eprintln!(
-                        "larch: a parked conversation's KV could not move to disk; it goes whole"
+                        "larch: a parked conversation's KV could not move to disk ({e}); it goes whole"
                     );
                 }
-            }
-            self.sched.kv_spilled(session, file);
+            });
+            self.sched.kv_spilled(session, file.ok());
         }
         for mut load in std::mem::take(&mut self.sched.kv_in) {
-            let t0 = Instant::now();
-            if !kv_from_file(&self.s, (&loaded.k, &loaded.v), shape, &mut load)? {
+            let (t0, mut took) = (Instant::now(), [Duration::ZERO; 2]);
+            if !kv_from_file(&self.s, (&loaded.k, &loaded.v), shape, &mut load, &mut took)? {
                 // Loads come only from a plan's starts, so a step's own call holds them.
                 let plan = plan.as_deref_mut().ok_or(KError::DeviceLost)?;
                 self.sched.kv_load_failed(&load, plan);
                 continue;
             }
             if diag {
-                let ms = t0.elapsed().as_secs_f64() * 1e3;
+                let ms = |d: Duration| d.as_secs_f64() * 1e3;
+                let (all, [read, up]) = (ms(t0.elapsed()), took.map(ms));
                 let (session, blocks, skip) = (load.session, load.blocks.len(), load.skip);
-                eprintln!("larch_kv_spill,in,{session},{blocks},{ms:.1},{skip}");
+                // The time reading, then onto the device.
+                eprintln!("larch_kv_spill,in,{session},{blocks},{all:.1},{skip},{read:.1},{up:.1}");
             }
         }
         Ok(())
@@ -3678,7 +3816,8 @@ impl Engine {
     /// Writes pin `id` to two unnamed files for a reload to carry, as an export: the pin file
     /// and its sidecar, rewound for reading. They live only as long as the handles.
     fn spill_pin(&mut self, id: u64) -> Result<(std::fs::File, std::fs::File), crate::PinError> {
-        let (mut pin, mut state) = (tempfile::tempfile()?, tempfile::tempfile()?);
+        let dir = self.opts.kv_spill_dir.as_deref();
+        let (mut pin, mut state) = (unnamed_file(dir)?, unnamed_file(dir)?);
         let mut w = std::io::BufWriter::new(&mut pin);
         let end = crate::pinfile::export(&mut |op| self.pin_op(op), id, 0, &mut w)?;
         w.flush()?;
@@ -3712,7 +3851,7 @@ impl Engine {
         if !same {
             return pin_cold(c.session, "another model");
         }
-        if c.seq.n_kv >= self.opts.max_context as usize {
+        if c.seq.n_kv >= self.window() {
             return pin_cold(c.session, "past max_context");
         }
         let (mut pin, mut state) = (std::io::BufReader::new(pin), std::io::BufReader::new(state));
@@ -3734,6 +3873,13 @@ impl Engine {
     /// reclaims unless the new load matches `key` (the same file, KV layout and state size); one
     /// past the new `max_context`, or that the new pool, state slots or model have no room for,
     /// goes alone. Only a device error fails the reload.
+    /// The loaded context: what a carried sequence must stay under. It is not `opts.max_context`,
+    /// which a load raises (a projector's) or grows (a floor's) past what the caller asked.
+    fn window(&self) -> usize {
+        let l = self.loaded.as_ref().expect("loaded engine");
+        l.info.deployment.ctx_max as usize
+    }
+
     fn carry_in(&mut self, key: Option<CarryKey>, carried: Vec<Carry>) -> Result<(), KError> {
         let same = key.is_some() && key == carry_key(self.loaded.as_ref().expect("rebuilt engine"));
         let (disk, carried): (Vec<_>, Vec<_>) =
@@ -3741,6 +3887,7 @@ impl Engine {
         for c in disk {
             self.unspill_pin(c, same);
         }
+        let window = self.window();
         let l = self.loaded.as_mut().expect("rebuilt engine");
         let (layers, block) = kv_layout(l.model.config(), l.kv_dtype);
         let (n_blocks, state_n) = (self.sched.blocks.total() as u64, l.model.state_size());
@@ -3753,7 +3900,7 @@ impl Engine {
                 && st.kv.len() == 2 * layers * blocks.len() * block
                 && st.state.len() == slot.map_or(0, |_| state_n)
                 && st.snap.len() == snap.map_or(0, |_| state_n);
-            let lost = !same || !sized || st.s.n_kv() >= self.opts.max_context as usize;
+            let lost = !same || !sized || st.s.n_kv() >= window;
             let id = st.s.id();
             let Some((blocks, slot, snap)) = self.sched.resume(st.s, lost) else {
                 continue;
@@ -3787,10 +3934,7 @@ impl Engine {
         while let Some(c) = carried.next() {
             if let Some(pin) = c.pin {
                 let n = c.seq.tokens.len() / BLOCK_TOKENS;
-                if !same
-                    || c.kv.len() != 2 * layers * n * block
-                    || c.seq.n_kv >= self.opts.max_context as usize
-                {
+                if !same || c.kv.len() != 2 * layers * n * block || c.seq.n_kv >= window {
                     pin_cold(c.session, "another model, layout or past max_context");
                     continue;
                 }
@@ -3827,7 +3971,7 @@ impl Engine {
             }
             let sized = c.kv.len() == 2 * layers * c.seq.blocks.len() * block
                 && c.state.len() == c.seq.state.map_or(0, |_| state_n);
-            if !same || !sized || c.seq.n_kv >= self.opts.max_context as usize {
+            if !same || !sized || c.seq.n_kv >= window {
                 self.sched.drop_carried(c.session, c.seq);
                 continue;
             }
@@ -3884,6 +4028,15 @@ impl Engine {
             };
             let documents = change.documents;
             let same_model = change.model.is_none();
+            // The context clients were told (`/v1/models`, `larch launch`), which a seat or drafter
+            // switch's reload of a context left to the load should not take from them.
+            let told = (same_model
+                && change.max_context.is_none()
+                && change.kv_pool_fraction.is_none()
+                && !documents
+                && opts.context_floor.is_some()
+                && self.loaded.is_some())
+            .then(|| self.window());
             if let Some(path) = change.model {
                 opts = opts.onto(path);
             }
@@ -4018,6 +4171,7 @@ impl Engine {
             let (layers, block) = kv_layout(loaded.model.config(), loaded.kv_dtype);
             self.sched.kv_block_bytes = 2 * layers * block;
             self.sched.kv_spill_bytes = self.opts.kv_spill_bytes;
+            self.sched.kv_spill_dir = self.opts.kv_spill_dir.clone();
             self.sched.spill_bytes = spill_budget(
                 self.s
                     .device()
@@ -4067,6 +4221,20 @@ impl Engine {
                 self.cfg.values[knob_id::MAX_BATCH_SEQS as usize] = f64::from(seats);
             }
             self.loaded = Some(loaded);
+            // The load takes the largest context its plan holds, so the same memory gives the same
+            // context: a reload keeps the window unless its plan holds less, as one with more seats
+            // or the drafter may. Then carry_in drops each carried sequence at or past the new
+            // window, and clients that were told the old one get their longer prompts refused.
+            // ponytail: told, not prevented. Revisit if the 5070 Ti's seat switch shrinks it: plan
+            // the first load's context for the many-seats plan too.
+            if let Some(was) = told
+                && self.window() < was
+            {
+                eprintln!(
+                    "larch: the reload's plan holds a {}-token context, under the {was} clients were told; their longer prompts are refused as too long",
+                    self.window()
+                );
+            }
             self.doc_terms = None;
             self.carry_in(key, carried)
                 .map_err(|e| LoadError::Backend(e.code()))?;
@@ -6703,7 +6871,7 @@ mod tests {
 
     use super::{
         Capture, Dims, EffectiveConfig, Engine, FitPlan, GRAPH_BYTES, GraphKey, Loaded, Partial,
-        Refusal, block_runs, budget_layers, capture_charge, eager_line, gated_plan,
+        Refusal, block_spans, budget_layers, capture_charge, eager_line, gated_plan,
         graph_decode_bucket, graph_reserve, graphs_fit, graphs_fit_gated, layer_download,
         layer_upload, mixed_key, remeasured_charge, says_eager, startup_config, step_floor,
         weights_mapped,
@@ -6771,22 +6939,72 @@ mod tests {
         assert!(!weights_mapped(Cuda, Some(1), false));
     }
 
-    /// A pin's or carry's blocks copy a run of consecutive ids at a time, each run with the index
-    /// of its first block in the list; anything else, a wrap at `u32::MAX` included, starts a run.
+    /// A layer copy goes span by span over the blocks sorted by id: consecutive ids join whatever
+    /// the list's order (a chat's blocks run down, last block first), a read also joins over
+    /// short gaps, and a span ends at its cap. A wrap at `u32::MAX` is a gap like any other.
     #[test]
-    fn blocks_copy_in_runs_of_consecutive_ids() {
-        let runs = |b: &[u32]| {
-            block_runs(b)
-                .map(|(i, r)| (i, r.to_vec()))
+    fn blocks_copy_in_spans_of_nearby_ids() {
+        let spans = |b: &[u32], reach, cap| {
+            let (order, spans) = block_spans(b, reach, cap);
+            (spans.into_iter())
+                .map(|r| order[r].to_vec())
                 .collect::<Vec<_>>()
         };
+        let runs = [4, 5, 6, 9, 10, 2];
+        assert_eq!(spans(&runs, 1, 64), [vec![5], vec![0, 1, 2], vec![3, 4]]);
+        assert_eq!(spans(&runs, 3, 64), [vec![5, 0, 1, 2, 3, 4]]);
+        assert_eq!(spans(&runs, 3, 4), [vec![5, 0, 1], vec![2, 3], vec![4]]);
+        assert_eq!(spans(&[9, 8, 7, 3], 1, 64), [vec![3], vec![2, 1, 0]]);
+        assert_eq!(spans(&[7, 7, 8], 1, 64), [vec![0, 1, 2]]);
+        assert_eq!(spans(&[7], 1, 1), [vec![0]]);
+        assert_eq!(spans(&[u32::MAX, 0], 1, 64), [vec![1], vec![0]]);
+        assert!(spans(&[], 1, 64).is_empty());
+    }
+
+    /// Blocks in any order, a chat's falling ids and two chats' interleaved ones included, read
+    /// and write back the same bytes, and a read over a gap leaves the gap's blocks as they were.
+    #[test]
+    fn a_layer_copies_blocks_in_any_order() {
+        let dev = larch_kernels::Device::open(CPU).unwrap();
+        let s = Stream::new(&dev).unwrap();
+        let (block, n_blocks, layers) = (8usize, 40u64, 2u64);
+        let size = layers * n_blocks * block as u64;
+        let pool = || larch_kernels::Buffer::alloc(&dev, size).unwrap();
+        let (k, v) = (pool(), pool());
+        let fill: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+        s.upload(&k, 0, &fill).unwrap();
+        s.upload(&v, 0, &fill).unwrap();
+        let blocks = [30u32, 29, 28, 20, 18, 16, 3, 39, 0];
+        let bytes: Vec<u8> = (0..2 * blocks.len() * block)
+            .map(|i| (i * 7 + 3) as u8)
+            .collect();
+        layer_upload(&s, (&k, &v), n_blocks, 1, &blocks, &bytes).unwrap();
+        let (mut ks, mut vs) = (vec![0u8; size as usize], vec![0u8; size as usize]);
+        s.download(&k, 0, &mut ks).unwrap();
+        s.download(&v, 0, &mut vs).unwrap();
+        let mut want = (fill.clone(), fill.clone());
+        for (j, &b) in blocks.iter().enumerate() {
+            let at = (n_blocks as usize + b as usize) * block;
+            want.0[at..at + block].copy_from_slice(&bytes[2 * j * block..(2 * j + 1) * block]);
+            want.1[at..at + block]
+                .copy_from_slice(&bytes[(2 * j + 1) * block..(2 * j + 2) * block]);
+        }
+        assert!(ks == want.0 && vs == want.1, "only the named blocks change");
+        let mut back = vec![0u8; bytes.len()];
+        layer_download(&s, (&k, &v), n_blocks, 1, &blocks, &mut back).unwrap();
+        assert_eq!(back, bytes);
+        let twice = [5u32, 5];
+        let last: Vec<u8> = (0..4 * block).map(|i| (i / block) as u8).collect();
+        layer_upload(&s, (&k, &v), n_blocks, 0, &twice, &last).unwrap();
+        let mut one = vec![0u8; 2 * block];
+        layer_download(&s, (&k, &v), n_blocks, 0, &[5], &mut one).unwrap();
         assert_eq!(
-            runs(&[4, 5, 6, 9, 10, 2]),
-            [(0, vec![4, 5, 6]), (3, vec![9, 10]), (5, vec![2])]
+            one,
+            last[2 * block..],
+            "a block named twice keeps its last bytes"
         );
-        assert_eq!(runs(&[7]), [(0, vec![7])]);
-        assert_eq!(runs(&[u32::MAX, 0]), [(0, vec![u32::MAX]), (1, vec![0])]);
-        assert!(runs(&[]).is_empty());
+        let past = layer_download(&s, (&k, &v), n_blocks, 1, &[39, 40], &mut back[..4 * block]);
+        assert!(matches!(past, Err(KError::InvalidArg)));
     }
 
     /// An encode slice is as many layers as the measured time fits in the step budget, at least one.
@@ -8518,8 +8736,9 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// A context with a floor (`larch serve`'s own default) halves at load to what fits, reading the
-    /// weights once; the same context without one, as a caller chose it, is refused.
+    /// A context with a floor (`larch serve`'s own default) halves at load to what fits, then climbs
+    /// back in 1,024-token steps toward the one that did not, reading the weights once; the same
+    /// context without one, as a caller chose it, is refused.
     #[test]
     fn a_context_with_a_floor_halves_and_a_chosen_one_does_not() {
         let start = |floor: Option<u32>| {
@@ -8545,10 +8764,14 @@ mod tests {
         };
         let (engine, loads) = start(Some(4096));
         let engine = engine.expect("a smaller context fits");
-        let ctx = engine.deployment().ctx_max;
+        let (ctx, blocks) = (
+            engine.deployment().ctx_max,
+            engine.deployment().kv_pool_blocks,
+        );
+        let pool = blocks * crate::sched::BLOCK_TOKENS as u32;
         assert!(
-            (4096..131_072).contains(&ctx) && ctx.is_power_of_two(),
-            "{ctx}"
+            (4096..131_072).contains(&ctx) && ctx % 1024 == 0 && ctx <= pool,
+            "{ctx} of {pool}"
         );
         assert_eq!(*loads.lock().unwrap(), 1, "the weights were read once");
         engine.shutdown();
@@ -8560,7 +8783,9 @@ mod tests {
     }
 
     /// A context left to the load grows past the one asked to what the memory holds, up to the
-    /// model's own (the CPU device's 2 GiB budget holds 64k of 16 KiB a token); a chosen one stays.
+    /// model's own: the CPU device's 2 GiB budget holds 89,040 tokens of 16 KiB beside the scratch,
+    /// so 131,072 does not fit, 65,536 does, and the load climbs from there to 88,064, the largest
+    /// 1,024-token step whose plan fits. A chosen context stays.
     #[test]
     fn a_context_left_to_the_load_grows_to_what_fits() {
         let start = |floor: Option<u32>| {
@@ -8579,12 +8804,30 @@ mod tests {
             let mut opts = EngineOptions::new(PathBuf::from("fake"), CPU);
             opts.context_floor = floor;
             let engine = start_with(opts, load).expect("loads");
-            let ctx = engine.deployment().ctx_max;
+            let d = engine.deployment();
             engine.shutdown();
-            ctx
+            (
+                d.ctx_max,
+                d.kv_pool_blocks * crate::sched::BLOCK_TOKENS as u32,
+            )
         };
-        assert_eq!(start(Some(4096)), 65_536);
-        assert_eq!(start(None), 8192, "a chosen context is the one loaded");
+        let (grown, pool) = start(Some(4096));
+        assert_eq!(grown, 88_064);
+        assert!(grown <= pool && pool < grown + 1024, "{grown} of {pool}");
+        assert_eq!(start(None).0, 8192, "a chosen context is the one loaded");
+    }
+
+    /// Climbing from a context that fit toward one that did not halves the gap in 1,024-token
+    /// steps and stops a step under the one that did not.
+    #[test]
+    fn a_context_climbs_in_steps_to_what_fits() {
+        use crate::engine::climb;
+        assert_eq!(climb(65_536, 131_072), Some(98_304));
+        assert_eq!(climb(32_768, 65_536), Some(49_152));
+        assert_eq!(climb(60_416, 62_464), Some(61_440));
+        assert_eq!(climb(61_440, 62_464), None, "a step apart");
+        assert_eq!(climb(61_440, 62_000), None, "under a step apart");
+        assert_eq!(climb(8_192, 9_300), Some(9_216));
     }
 
     /// A raised context (a projector's, or one left to the load) is halved rather than kept at a
@@ -11511,6 +11754,56 @@ mod tests {
             }
         }
 
+        /// A context left to the load (a floor, as `larch serve` sets) grows past the one asked:
+        /// a reload carries a parked session longer than the asked context that the new load's
+        /// context holds, on a hybrid and a dense model, and its next turn reuses its history.
+        #[test]
+        fn a_reload_carries_a_session_past_the_asked_context() {
+            for arch in [Arch::Qwen35, Arch::Llama] {
+                let (mut e, h) = engine(arch, 0, Box::<SuffixDrafter>::default(), 0, false);
+                std::fs::write(&e.opts.model, tiny::gguf(arch, 3)).unwrap();
+                // The session's 8 tokens of history fill the 8 asked; the load grows past them.
+                (e.opts.max_context, e.opts.context_floor) = (8, Some(8));
+                plain_reload(&mut e);
+                let window = e.loaded.as_ref().unwrap().info.deployment.ctx_max;
+                assert_eq!(window, tiny::CTX, "{arch:?}: grown to the model's own");
+                let a = drive(&mut e, &[h.submit(session7(vec![1, 2, 3, 4])).unwrap()]);
+                plain_reload(&mut e);
+                assert_eq!(e.sched.n_parked(), 1, "{arch:?}: carried");
+                let b = drive(&mut e, &[h.submit(session7(next_turn(&a[0]))).unwrap()]);
+                assert_eq!(b[0].usage.cached_tokens, 8, "{arch:?}");
+                std::fs::remove_file(&e.opts.model).unwrap();
+            }
+        }
+
+        /// A reload whose plan holds less than a parked session's history drops the session as a
+        /// Reload reclaim, and its next turn reuses nothing. A smaller asked context stands in for
+        /// a seat or drafter switch on a full card: the CPU pool holds max_context a seat, so no
+        /// switch shrinks it here.
+        #[test]
+        fn a_reload_that_holds_less_drops_what_is_past_it() {
+            for arch in [Arch::Qwen35, Arch::Llama] {
+                let (mut e, h) = engine(arch, 0, Box::<SuffixDrafter>::default(), 0, false);
+                std::fs::write(&e.opts.model, tiny::gguf(arch, 3)).unwrap();
+                plain_reload(&mut e);
+                let a = drive(&mut e, &[h.submit(session7(vec![1, 2, 3, 4])).unwrap()]);
+                let reclaims = ring_reclaims(&h).len();
+                let to = |max_context| crate::ReloadChange {
+                    max_context: Some(max_context),
+                    ..Default::default()
+                };
+                // The parked history is 8 tokens: a window of 8 cannot hold it and the next token.
+                reload_with(&mut e, to(8));
+                assert_eq!(e.window(), 8, "{arch:?}");
+                assert_eq!(e.sched.n_parked(), 0, "{arch:?}: past the new window");
+                assert_eq!(reload_reclaims(&h, reclaims), [7], "{arch:?}");
+                reload_with(&mut e, to(tiny::CTX));
+                let b = drive(&mut e, &[h.submit(session7(next_turn(&a[0]))).unwrap()]);
+                assert_eq!(b[0].usage.cached_tokens, 0, "{arch:?}");
+                std::fs::remove_file(&e.opts.model).unwrap();
+            }
+        }
+
         /// A file rewritten at the same path (new weights, the same length and write time), a
         /// reload that fails after the carry is taken, or a new pool with no room: each parked
         /// session goes as a Reload reclaim, published, and a changed file's next turn reuses
@@ -12455,9 +12748,14 @@ mod tests {
 
         /// Runs a reload of the same options from the engine's file.
         fn plain_reload(e: &mut Engine) {
+            reload_with(e, crate::ReloadChange::default());
+        }
+
+        /// Runs a reload from the engine's file with `change`.
+        fn reload_with(e: &mut Engine, change: crate::ReloadChange) {
             let (reply, _) = std::sync::mpsc::sync_channel(1);
             e.reload = Some(crate::engine::PendingReload {
-                change: crate::ReloadChange::default(),
+                change,
                 load: None,
                 reply,
             });

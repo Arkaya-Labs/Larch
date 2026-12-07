@@ -72,16 +72,13 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 const PING: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 /// The context `larch serve` places the weights for when `--set max_context` does not choose one:
 /// room for an agent client's system prompt, tools and a working conversation. It is not a cap:
-/// the load grows the context to the model's own where the memory left holds more
-/// ([`larch_engine::EngineOptions::context_floor`]). A MoE model short of memory moves expert
-/// layers to host memory for this much, so on a smaller GPU it can cost decode speed (the 35B MoE
-/// on a 24 GB Mac fits it with every expert layer on the GPU; 64k would move seven, 27 Nov 2026);
-/// past it the context only takes memory no layer needs. `--set max_context=8192` keeps the old plan.
+/// the load grows the context to the model's own where the memory left holds more, 32,768 at most
+/// on CUDA and HIP ([`larch_engine::EngineOptions::context_floor`]). A MoE model short of memory
+/// moves expert layers to host memory for this much, so on a smaller GPU it can cost decode speed
+/// (the 35B MoE on a 24 GB Mac fits it with every expert layer on the GPU; 64k would move seven,
+/// 27 Nov 2026); past it the context only takes memory no layer needs. `--set max_context=8192`
+/// keeps the old plan.
 const SERVE_CONTEXT: u32 = 32_768;
-/// The most parked KV serve keeps on disk ([`larch_engine::EngineOptions::kv_spill_bytes`]): its
-/// 16 conversations at the 35B's 32k context in f16 pages are 10.7 GB, so the oldest of a full
-/// house go whole. On a 24 GB Mac four agents' KV past the pool is about 1 GB.
-const KV_SPILL_BYTES: usize = 8 << 30;
 /// `/v1/completions`' `max_tokens` when unset, as OpenAI and vLLM have it.
 const COMPLETION_TOKENS: u32 = 16;
 /// How far back `/api/status`'s throughput reaches, in buckets of [`BUCKET_MS`].
@@ -187,7 +184,7 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
         .map(|s| crate::knob::assignment(s))
         .collect::<Result<_>>()?;
     // Conversations share their system prompt and tools through the prefix cache, so serve turns
-    // it on at the engine's cap (half the pool); LARCH_PREFIX_CACHE_BLOCKS still sets it.
+    // it on at the engine's cap (the whole pool); LARCH_PREFIX_CACHE_BLOCKS still sets it.
     if !env::var("LARCH_PREFIX_CACHE_BLOCKS").is_ok_and(|v| v.parse::<usize>().is_ok()) {
         load.prefix_cache_blocks = usize::MAX;
     }
@@ -206,8 +203,10 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
     // pool's room unused while four agents' turns lost their history (29 Nov 2026).
     load.kv_pool_fraction = larch_engine::DOC_POOL_FRACTION;
     // Agents take turns, so the pool is short of the waiting ones while others run: their KV moves
-    // to disk instead of going, and comes back for their next turn.
-    load.kv_spill_bytes = KV_SPILL_BYTES;
+    // to disk instead of going, and comes back for their next turn. A running one that has to give
+    // way moves there too, and goes on where it stopped. On a 24 GB Mac four agents' KV past the
+    // pool is about 1 GB; one 1M-token chat on the 35B is about 20 GB.
+    crate::set_kv_spill(&mut load, larch_fetch::data_dir().ok().as_deref());
     // An agent waits on its whole next turn, so a new prompt runs at once beside the others'
     // replies rather than in paced pieces: on a 24 GB Mac four agents' first-token p50 fell from
     // 9.3 s to 3.5 s and the replay's wall time by 11 % (29 Nov 2026). LARCH_DECODE_SHARE still
@@ -498,12 +497,22 @@ impl Server {
     }
 }
 
-/// The conversations [`Convs`] keeps an engine session for, least recently used first out. Each
-/// keeps its host-side history; its KV and a hybrid model's state stay in the engine's pool and
+/// The conversations [`Convs`] keeps an engine session for: past it, short ones go first (an
+/// agent's one-shot side requests, such as a command check or a title), then the least recently
+/// used. Each keeps its host-side history; its KV and a hybrid model's state stay in the engine's pool and
 /// state slots (a state whose slot another needs moves to host memory), which the engine reclaims
 /// least recently parked first, a conversation awaiting its tool results last, when it needs the
-/// room.
-const CONVERSATIONS: usize = 16;
+/// room. States moved to host memory stay within the engine's `SPILL_BYTES` (2 GiB) whatever the
+/// count: about 32 of m13's (roughly 64 MB each, an estimate from its shapes), so 32 conversations
+/// may fill it where 16 held half; past it a state goes to the disk budget, or goes.
+const CONVERSATIONS: usize = 32;
+/// A conversation this short costs about two seconds of prefill to read again on a 35B MoE on the
+/// 24 GB M5 (less on a faster GPU), so it goes before a longer one, which is a main agent or a
+/// sub-agent under way: in a replay of two main agents with three sub-agents each, dropping by turn
+/// count instead dropped the second wave's sub-agents after their first answer, and they read
+/// 54,906 tokens again (6 Dec 2026). This favors agents: a person's short chat through an OpenAI
+/// client goes before a stale long agent conversation, however recent the chat.
+const SHORT_CONVERSATION: usize = 2_048;
 
 /// A conversation's engine session and the prompt history its kept KV holds.
 struct Conv {
@@ -598,17 +607,26 @@ impl Convs {
         let c = &mut self.list[at];
         c.reserved = false;
         match kept {
-            Some((id, history)) => (c.id, c.history, c.used) = (id, history, self.clock),
+            Some((id, history)) => {
+                (c.id, c.history, c.used) = (id, history, self.clock);
+            }
             // A failed submit leaves the KV as it was; a conversation it opened goes again, so a
             // rejected request never retires a kept one.
             None if c.used == 0 => drop(self.list.swap_remove(at)),
             None => {}
         }
-        // Past the cap after a burst of parallel requests, the idle ones go, oldest first.
+        // Past the cap after a burst of parallel requests, the idle ones go: short ones first, so
+        // a main agent waiting out its sub-agents' side requests keeps its history, then the
+        // oldest.
+        // ponytail: a conversation awaiting its tool results is not told apart here; the engine
+        // reclaims its parked KV last. Track it here if a measured agent loses one to the cap.
         while self.list.len() > CONVERSATIONS
             && let Some(old) = (0..self.list.len())
                 .filter(|&i| !self.list[i].reserved && !self.list[i].session.busy())
-                .min_by_key(|&i| self.list[i].used)
+                .min_by_key(|&i| {
+                    let c = &self.list[i];
+                    (c.history.len() > SHORT_CONVERSATION, c.used)
+                })
         {
             self.list.swap_remove(old);
         }
@@ -672,6 +690,18 @@ impl From<EngineError> for Fail {
     }
 }
 
+/// Anthropic's words for a prompt past the window, which Claude Code and Hermes compact their
+/// conversation on.
+const TOO_LONG: &str = "prompt is too long: ";
+
+/// OpenAI's code for a prompt past the window where `message` is one: Codex compacts on the code
+/// alone and never reads the message.
+fn overflow_code(message: &str) -> Option<&'static str> {
+    message
+        .starts_with(TOO_LONG)
+        .then_some("context_length_exceeded")
+}
+
 /// The HTTP status and the client's message for an engine error.
 fn engine_status(e: EngineError) -> (u16, String) {
     let status = match e {
@@ -681,9 +711,8 @@ fn engine_status(e: EngineError) -> (u16, String) {
         _ => 500,
     };
     let message = match e {
-        // Anthropic's words, which Claude Code compacts its conversation on.
         EngineError::PromptTooLong { tokens, limit } => {
-            format!("prompt is too long: {tokens} tokens > {limit} maximum")
+            format!("{TOO_LONG}{tokens} tokens > {limit} maximum")
         }
         EngineError::InvalidRequest(invalid::CHAT_TEMPLATE) => {
             "the model's chat template refused these messages".into()
@@ -1034,6 +1063,7 @@ impl Server {
             "load": watch.engine.map(|e| json!({
                 "running": e.n_running, "waiting": e.n_waiting, "parked": e.n_parked,
                 "kv_util": e.kv_util.get(), "preemptions": e.tot_preemptions,
+                "recomputed_tokens": e.tot_recomputed_tokens,
                 "parked_reclaimed": watch.reclaimed, "new_conversations": started,
                 "prefix_cache_hits": cache.map(|c| c.hits),
                 "prefix_cache_lookups": cache.map(|c| c.lookups),
@@ -2510,7 +2540,8 @@ fn responses(
         Err(Cut::Engine(e)) => {
             let (_, message) = engine_status(e);
             let mut failed = response("failed", &output, None);
-            failed["error"] = json!({"code": "server_error", "message": message});
+            let code = overflow_code(&message).unwrap_or("server_error");
+            failed["error"] = json!({"code": code, "message": message});
             send(out, json!({"type": "response.failed", "response": failed}))?;
         }
         Err(Cut::Client(e)) => return Err(e.into()),
@@ -2740,7 +2771,8 @@ fn error_body(api: Api, status: u16, message: &str) -> Value {
             } else {
                 "server_error"
             };
-            json!({"error": {"message": message, "type": kind, "param": null, "code": null}})
+            let code = overflow_code(message);
+            json!({"error": {"message": message, "type": kind, "param": null, "code": code}})
         }
         Api::Anthropic => {
             let kind = match status {
@@ -3441,17 +3473,27 @@ mod tests {
         ] {
             let (status, body) = f.call("POST", "/v1/chat/completions", key, &refused.to_string());
             assert_eq!(status, 400, "{refused}: {body}");
-            if refused["max_tokens"] == 32000 {
-                // Anthropic's words, which Claude Code compacts its conversation on.
-                let message = json(&body)["error"]["message"].clone();
-                assert!(
-                    message
-                        .as_str()
-                        .unwrap()
-                        .starts_with("prompt is too long: ")
-                );
-            }
+            // Anthropic's words, which Claude Code compacts its conversation on, and OpenAI's code,
+            // which Codex does; no code for any other refusal.
+            let error = &json(&body)["error"];
+            let message = error["message"].as_str().unwrap();
+            let overflow = refused["max_tokens"] == 32000;
+            assert_eq!(
+                message.starts_with("prompt is too long: "),
+                overflow,
+                "{body}"
+            );
+            let code = overflow.then_some("context_length_exceeded");
+            assert_eq!(error["code"], json!(code), "{body}");
         }
+        let long = json!({"input": "a ".repeat(1 << 16)}).to_string();
+        let (status, body) = f.call("POST", "/v1/responses", key, &long);
+        assert_eq!(status, 400, "{body}");
+        assert_eq!(
+            json(&body)["error"]["code"],
+            "context_length_exceeded",
+            "{body}"
+        );
         let (status, _) = f.call("POST", "/v1/chat/completions", key, "{");
         assert_eq!(status, 400);
         let image = json!({"max_tokens": 5, "messages": [{"role": "user", "content": [{"type": "image"}]}]});
@@ -5248,6 +5290,45 @@ mod tests {
         assert!(
             convs.list.iter().all(|c| c.history[0] >= 3),
             "the oldest went"
+        );
+    }
+
+    /// A main agent's conversation waits out its sub-agents' turns and their one-shot side
+    /// requests (a command check, a title), and a sub-agent waits for its first tool result:
+    /// past the cap, the short one-shots go first, oldest first, and the long conversations stay,
+    /// however long they waited and however few turns they ran.
+    #[test]
+    fn one_shot_requests_give_way_before_a_conversation_that_goes_on() {
+        let (larch, _) = tiny_model(larch_model::Arch::Qwen35);
+        let mut convs = Convs::default();
+        let long = |first: u32| -> Vec<u32> {
+            let mut h = vec![first];
+            h.resize(SHORT_CONVERSATION + 1, 7);
+            h
+        };
+        let main = convs.pick(&larch, &long(1));
+        convs.done(&main, Some((main.id(), long(1))));
+        let mut next = long(1);
+        next.push(8);
+        let again = convs.pick(&larch, &next);
+        assert!(Arc::ptr_eq(&again, &main), "the main agent's second turn");
+        convs.done(&main, Some((main.id(), next)));
+        let sub = convs.pick(&larch, &long(2));
+        convs.done(&sub, Some((sub.id(), long(2))));
+        for i in 0..CONVERSATIONS as u32 + 3 {
+            let side = convs.pick(&larch, &[100 + i, 100 + i]);
+            convs.done(&side, Some((side.id(), vec![100 + i])));
+        }
+        assert_eq!(convs.list.len(), CONVERSATIONS);
+        for (agent, what) in [(&main, "main agent"), (&sub, "sub-agent")] {
+            assert!(
+                (convs.list.iter()).any(|c| Arc::ptr_eq(&c.session, agent)),
+                "the {what}'s conversation went for a one-shot"
+            );
+        }
+        assert!(
+            (convs.list.iter()).all(|c| c.history[0] <= 2 || c.history[0] >= 105),
+            "the oldest one-shots went"
         );
     }
 

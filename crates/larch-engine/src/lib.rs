@@ -707,10 +707,15 @@ pub struct EngineOptions {
     pub kv_dtype: DType,
     /// The most bytes of parked conversations' KV that may move out of the pool to unnamed files
     /// (the OS's page cache, then disk) instead of being dropped when the pool needs their blocks;
-    /// a conversation's next turn loads its KV back instead of computing its history again. 0 (the
-    /// default) drops them as before. `larch serve` sets it: agents take turns, so the pool is
-    /// short of the waiting ones while others run.
+    /// a conversation's next turn loads its KV back instead of computing its history again. A
+    /// running one that has to give way moves there too, and goes on where it stopped. 0 (the
+    /// default) drops them as before. `larch serve` and the app set it from the free disk space:
+    /// agents take turns, so the pool is short of the waiting ones while others run.
     pub kv_spill_bytes: usize,
+    /// The folder those unnamed files (and hybrid states past host memory) go in; None: the temp
+    /// folder, which is memory on Linux distributions that mount it as tmpfs. `larch serve` and
+    /// the app put them under the data folder.
+    pub kv_spill_dir: Option<PathBuf>,
     /// The share of a prompt chunk's time that the decode rows beside it then run alone before
     /// the next chunk (Metal paces chats this way by default; see the scheduler's
     /// `DECODE_SHARE`). `Some(0.0)` runs prompts at once; `None` keeps the backend's default.
@@ -911,6 +916,7 @@ impl EngineOptions {
             kv_pool_fraction: 0.85,
             kv_dtype: DType::F16,
             kv_spill_bytes: 0,
+            kv_spill_dir: None,
             decode_share: None,
             ring_capacity: larch_records::DEFAULT_CAPACITY,
             knob_overrides: Vec::new(),

@@ -171,10 +171,18 @@ pub(crate) enum Held {
     Disk(std::fs::File),
 }
 
-/// `bytes` in a new unnamed file; None where it cannot be written.
-fn to_file(bytes: &[u8]) -> Option<std::fs::File> {
+/// A new unnamed file in `dir`, or in the temp folder when None ([`crate::EngineOptions::kv_spill_dir`]).
+pub(crate) fn unnamed_file(dir: Option<&std::path::Path>) -> std::io::Result<std::fs::File> {
+    match dir {
+        Some(dir) => tempfile::tempfile_in(dir),
+        None => tempfile::tempfile(),
+    }
+}
+
+/// `bytes` in a new unnamed file in `dir` ([`unnamed_file`]); None where it cannot be written.
+fn to_file(dir: Option<&std::path::Path>, bytes: &[u8]) -> Option<std::fs::File> {
     use std::io::Write;
-    let mut file = tempfile::tempfile().ok()?;
+    let mut file = unnamed_file(dir).ok()?;
     file.write_all(bytes).ok()?;
     Some(file)
 }
@@ -975,6 +983,8 @@ pub(crate) struct Scheduler {
     pub(crate) kv_block_bytes: usize,
     /// The most bytes of parked KV out of the pool at once ([`crate::EngineOptions::kv_spill_bytes`]).
     pub(crate) kv_spill_bytes: usize,
+    /// Where they go ([`crate::EngineOptions::kv_spill_dir`]).
+    pub(crate) kv_spill_dir: Option<std::path::PathBuf>,
     /// (session, blocks) whose KV the engine copies out before anything else in the step, then
     /// reports with [`Self::kv_spilled`]. The blocks are already free here.
     pub(crate) kv_out: Vec<(u64, Vec<u32>)>,
@@ -1122,6 +1132,7 @@ impl Scheduler {
             spill_bytes: SPILL_BYTES,
             kv_block_bytes: 0,
             kv_spill_bytes: 0,
+            kv_spill_dir: None,
             kv_out: Vec::new(),
             kv_in: Vec::new(),
             free_slots: Vec::new(),
@@ -1772,7 +1783,7 @@ impl Scheduler {
     /// A resumed request whose copy would not load: back to the queue to recompute, its new homes
     /// freed.
     pub(crate) fn unresume(&mut self, id: u64) {
-        self.preempt(id, &mut StepPlan::default());
+        self.preempt(id, &mut StepPlan::default(), false);
     }
 
     /// Queues a request. It holds no KV until it first runs (see [`Self::start`]).
@@ -1956,7 +1967,8 @@ impl Scheduler {
             return false;
         }
         let p = self.parked.get_mut(&session).expect("parked");
-        let Some(file) = to_file(p.host.as_ref().expect("a state in host memory")) else {
+        let host = p.host.as_ref().expect("a state in host memory");
+        let Some(file) = to_file(self.kv_spill_dir.as_deref(), host) else {
             return false;
         };
         p.host = None;
@@ -2145,7 +2157,7 @@ impl Scheduler {
         let held = match room {
             true => Some(Held::Ram(state)),
             false if self.disk_held().saturating_add(state.len()) <= self.kv_spill_bytes => {
-                to_file(&state).map(Held::Disk)
+                to_file(self.kv_spill_dir.as_deref(), &state).map(Held::Disk)
             }
             false => None,
         };
@@ -2390,7 +2402,7 @@ impl Scheduler {
         if let Some(id) = holder {
             // A prefill chunk or a one-token remainder in the decode rows: either leaves the plan.
             plan.unplan(id);
-            self.preempt(id, plan);
+            self.preempt(id, plan, false);
             // Its usage credits what its next start reuses, not the restore it never had.
             let r = self.reqs.get_mut(&id).expect("request");
             self.reused_prompt_tokens -= r.cached as u64;
@@ -2401,13 +2413,22 @@ impl Scheduler {
         }
     }
 
-    /// Back to the front of the waiting queue, to recompute its prompt and generated tokens.
-    fn preempt(&mut self, id: u64, plan: &mut StepPlan) {
+    /// Back to the front of the waiting queue: where `copy` and it can be, with its KV copied out
+    /// of the pool ([`Self::copy_out`]), to go on from where it stopped; else to recompute its
+    /// prompt and generated tokens. `copy` is false where its blocks do not hold its KV (a read
+    /// that failed or never ran).
+    fn preempt(&mut self, id: u64, plan: &mut StepPlan, copy: bool) {
         let r = self.reqs.get_mut(&id).expect("request");
         r.unguess();
+        // Its count of tokens to recompute stands either way: a copy that does not come back
+        // (reclaimed, or a failed read) leaves it to recompute them.
         r.redo = r.redo.max(r.seq.n_kv);
-        free(&mut self.blocks, &mut r.seq);
-        self.free_slots.extend(r.state_slot.take());
+        if !(copy && self.copy_out(id)) {
+            let r = self.reqs.get_mut(&id).expect("request");
+            free(&mut self.blocks, &mut r.seq);
+            self.free_slots.extend(r.state_slot.take());
+        }
+        let r = self.reqs.get_mut(&id).expect("request");
         self.free_slots.extend(r.snap.take());
         r.preemptions += 1;
         r.snapshot(self.arm, false);
@@ -2415,6 +2436,66 @@ impl Scheduler {
         self.waiting.push_front(id);
         self.tot.preemptions += 1;
         plan.n_preempted += 1;
+    }
+
+    /// Parks request `id`'s sequence mid-answer under its session, its recurrent state with it,
+    /// and moves the KV out of the pool ([`Self::spill_kv`]), so the blocks go free now and its
+    /// restart loads them back ([`Self::unspill_kv`]) and goes on from where it stopped, where a
+    /// preemption would compute every token again. The copy goes after every other parked one, as
+    /// a conversation awaiting its tools does: its request is queued. A hybrid holding its
+    /// history-end snapshot (its state for the next turn, which its state now cannot give) parks
+    /// the snapshot instead, its KV cut back to the history end as its turn's end would, and its
+    /// restart computes the tokens past it again and takes the snapshot anew. Only where its
+    /// session keeps KV and parks nothing else, a reload could carry it, and the disk budget holds
+    /// it; false, changing nothing, otherwise.
+    fn copy_out(&mut self, id: u64) -> bool {
+        let r = &self.reqs[&id];
+        let session = r.session;
+        let bytes = r.seq.blocks.len().saturating_mul(self.kv_block_bytes);
+        if session == 0
+            || !r.keep_kv
+            || r.seq.n_kv == 0
+            || (r.snap.is_some()
+                && private_reuse(&self.blocks, &r.seq, r.history_end) != r.history_end)
+            || !r.suspendable()
+            || r.seq.generation != self.generation
+            || self.parked.contains_key(&session)
+            || self.released.contains(&session)
+            || self.kv_block_bytes == 0
+            || self.disk_held().saturating_add(bytes) > self.kv_spill_bytes
+        {
+            return false;
+        }
+        let r = self.reqs.get_mut(&id).expect("request");
+        let mut seq = std::mem::take(&mut r.seq);
+        r.seq.tokens = seq.tokens.clone();
+        // Blocks grown for a step it will not run hold nothing: they go free, not to disk.
+        let (keep, state) = match r.snap.take() {
+            Some(snap) => {
+                self.free_slots.extend(r.state_slot.take());
+                (r.history_end, Some(snap))
+            }
+            None => (seq.n_kv, r.state_slot.take()),
+        };
+        truncate(&mut self.blocks, &mut seq, keep);
+        // The last sampled token was never fed: its restart computes it.
+        seq.tokens.truncate(seq.n_kv);
+        seq.state = state;
+        seq.awaits_tools = true;
+        let n_kv = seq.n_kv;
+        self.parked.insert(session, seq);
+        if self.spill_kv(session) {
+            if diagnostics() {
+                eprintln!("larch_preempt_copy,{session},{n_kv}");
+            }
+            return true;
+        }
+        let mut seq = self.parked.remove(&session).expect("parked");
+        let r = self.reqs.get_mut(&id).expect("request");
+        r.state_slot = seq.state.take();
+        seq.tokens = std::mem::take(&mut r.seq.tokens);
+        r.seq = seq;
+        false
     }
 
     /// Plans one step (9.3). Every policy plans every running foreground decode row, and every
@@ -2454,7 +2535,7 @@ impl Scheduler {
                 .then(|| seated.find(|&v| self.reqs[&v].class == Class::Background))
                 .flatten();
             let newest = background.unwrap_or(*self.running.last().expect("running"));
-            self.preempt(newest, &mut plan);
+            self.preempt(newest, &mut plan, true);
         }
         self.pin_piece = usize::MAX;
         if lim.policy == Policy::PrefillFirst {
@@ -2718,7 +2799,7 @@ impl Scheduler {
                 // have left the block free; reserve for chunks as `start` does if a bench shows
                 // preemption churn under prefill_first.
                 plan.unplan(victim);
-                self.preempt(victim, plan);
+                self.preempt(victim, plan, true);
                 plan.preempted_for_blocks += 1;
                 if victim == id {
                     break;
@@ -3009,7 +3090,7 @@ impl Scheduler {
                 };
                 // An older victim moves this row, and the ones after it, one seat down.
                 i -= usize::from(self.running[..at].contains(&victim));
-                self.preempt(victim, plan);
+                self.preempt(victim, plan, true);
                 plan.preempted_for_blocks += 1;
                 fits = self.grow(id, n_kv + len, &mut plan.n_reclaimed);
             }
@@ -4195,6 +4276,39 @@ mod tests {
         assert_eq!(ask(&mut s, &mut t, 6, &[50; 25]), (0, 0));
     }
 
+    /// A hybrid's document longer than half the pool keeps its whole chain and its checkpoint in
+    /// the prefix cache, as serve leaves the cache's size to the engine: a second question about
+    /// it reads only its own words. Capped at half the pool, the chain stopped short of the
+    /// checkpoint, and a second question on a 59k-token document read all of it again (m13 on the
+    /// 24 GB M5, 102 s against 2.7 s at 24k, 6 Dec).
+    #[test]
+    fn a_second_question_reuses_a_document_longer_than_half_the_pool() {
+        // Chunks of 64: a kept turn saves only where a chunk ends within its last one.
+        let limits = lim(Policy::DecodeFirst, 4, 64, 0.95);
+        let doc: Vec<u32> = (0..256).collect(); // 16 of the pool's 24 blocks
+        for session in [0, 7] {
+            let mut s = Scheduler::new(24);
+            s.set_state_slots(4);
+            s.configure_prefix_cache(usize::MAX);
+            let mut t = 0;
+            let mut ask = |s: &mut Scheduler, id: u64, q: u32| {
+                // A kept conversation per question, as serve gives a sibling request its own.
+                let session = if session == 0 { 0 } else { session + id };
+                let (r, rx, _) = req(id, [&doc[..], &[q; 5]].concat(), 1, session);
+                s.admit(r);
+                run_all(s, &limits, &[90], &mut t);
+                cached(&rx)
+            };
+            assert_eq!(ask(&mut s, 1, 50), 0, "session {session}");
+            assert_eq!(
+                ask(&mut s, 2, 60),
+                256,
+                "session {session}: the second question"
+            );
+            s.check();
+        }
+    }
+
     /// A prompt's prompt-end checkpoint stands where its own repeat can look up to: a 64-token
     /// prompt's repeat loads the state at 48. A request that parks nothing cuts its chunk there;
     /// a kept session's prompt runs in the chunks it runs without checkpoints.
@@ -4686,15 +4800,15 @@ mod tests {
     fn automatic_reclaims_before_preemption_and_bounds_metadata() {
         let mut s = Scheduler::new(16);
         s.configure_prefix_cache(usize::MAX);
-        // Half the pool (toolcall-opt item 4).
-        assert_eq!(s.prefix.capacity(), 8);
+        // The whole pool, evicted on demand: a full cache still leaves a pool-sized prompt room.
+        assert_eq!(s.prefix.capacity(), 16);
         let limits = lim(Policy::DecodeFirst, 4, 128, 0.99);
         let mut t = 0;
         for id in 1..=8 {
             let (r, _, _) = req(id, vec![id as u32; 65], 1, 0);
             s.admit(r);
             run_all(&mut s, &limits, &[90], &mut t);
-            assert!(s.prefix.len() <= 8);
+            assert!(s.prefix.len() <= 16);
         }
         assert!(s.prefix.evictions > 0);
         let (r, _, _) = req(9, vec![99; 239], 1, 0);
@@ -5122,6 +5236,8 @@ mod tests {
     thread_local! {
         /// Sessions whose next KV load fails partway, as [`step`] replays the engine.
         static FAILED_LOADS: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// Sessions whose next KV write to disk fails, as [`step`] replays the engine.
+        static FAILED_WRITES: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
     /// One step, with `tokens` as what the model samples; checks every per-step invariant.
@@ -5212,6 +5328,11 @@ mod tests {
         // KV out of the pool before anything else; this model tracks no KV bytes.
         for (session, blocks) in std::mem::take(&mut s.kv_out) {
             assert!(!blocks.is_empty(), "an empty spill");
+            if FAILED_WRITES.with_borrow(|f| f.contains(&session)) {
+                FAILED_WRITES.with_borrow_mut(|f| f.retain(|&x| x != session));
+                s.kv_spilled(session, None);
+                continue;
+            }
             let file = tempfile::tempfile().unwrap();
             file.set_len((blocks.len() * s.kv_block_bytes) as u64)
                 .unwrap();
@@ -7551,6 +7672,150 @@ mod tests {
                 "{hybrid} {dropped:?} against {kept:?}"
             );
         }
+    }
+
+    /// Two chats decoding long answers in a pool that holds one and a half of them: the newer
+    /// gives way. With KV moving out of the pool, it parks its KV and state mid-answer, its KV goes
+    /// to disk, and it goes on from where it stopped with nothing computed again; without, or where
+    /// the write to disk fails, it computes its tokens again. All answer the same, on a dense
+    /// model and a hybrid.
+    #[test]
+    fn a_chat_that_gives_way_copies_its_kv_out() {
+        let limits = lim(Policy::DecodeFirst, 2, 2048, 1.0);
+        let run = |spill: bool, fail: bool, hybrid: bool| {
+            if fail {
+                FAILED_WRITES.with_borrow_mut(|f| f.push(2));
+            }
+            // 140 tokens of KV each at the end; 12 blocks hold 192.
+            let mut s = Scheduler::new(12);
+            if spill {
+                (s.kv_block_bytes, s.kv_spill_bytes) = (1, usize::MAX);
+            }
+            if hybrid {
+                s.set_state_slots(4);
+                (s.state_size, s.spill_bytes) = (1, usize::MAX);
+            }
+            let mut t = 0;
+            let rx: Vec<_> = (1..=2u32)
+                .map(|c| {
+                    let (r, rx, _) = req(u64::from(c), conversation(c, 40), 100, u64::from(c));
+                    s.admit(r);
+                    rx
+                })
+                .collect();
+            run_all(&mut s, &limits, &[90], &mut t);
+            s.check();
+            assert!(FAILED_WRITES.with_borrow(Vec::is_empty), "the write ran");
+            let answers: Vec<Vec<u32>> = (rx.iter())
+                .map(|rx| {
+                    (rx.try_iter())
+                        .filter_map(|e| match e {
+                            EngineEvent::Token { id, .. } => Some(id),
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .collect();
+            (s.tot.preemptions, s.tot.recomputed_tokens, answers)
+        };
+        for hybrid in [false, true] {
+            let (preempted, recomputed, copied) = run(true, false, hybrid);
+            assert!(preempted > 0, "{hybrid}: nothing gave way");
+            assert_eq!(recomputed, 0, "{hybrid}: computed again");
+            let (preempted, recomputed, again) = run(false, false, hybrid);
+            assert!(preempted > 0 && recomputed > 0, "{hybrid}");
+            assert_eq!(copied, again, "{hybrid}: the answers");
+            let (preempted, recomputed, failed) = run(true, true, hybrid);
+            assert!(preempted > 0 && recomputed > 0, "{hybrid}: a failed write");
+            assert_eq!(copied, failed, "{hybrid}: the answers after a failed write");
+            assert!(
+                copied.iter().all(|a| a.len() == 100),
+                "{hybrid}: {copied:?}"
+            );
+        }
+    }
+
+    /// A hybrid chat holding its history-end snapshot when it gives way parks the snapshot, its
+    /// KV cut back to the history end: its restart computes only the tokens past it again, and
+    /// its turn's end parks the history for the next turn as it does without giving way.
+    #[test]
+    fn a_hybrid_chat_that_gives_way_keeps_its_history_end_snapshot() {
+        let limits = lim(Policy::DecodeFirst, 2, 2048, 1.0);
+        let run = |spill: bool| {
+            let mut s = Scheduler::new(12);
+            if spill {
+                (s.kv_block_bytes, s.kv_spill_bytes) = (1, usize::MAX);
+            }
+            // Spare slots: neither turn starts short of one for its snapshot.
+            s.set_state_slots(6);
+            (s.state_size, s.spill_bytes) = (1, usize::MAX);
+            let mut t = 0;
+            let rx: Vec<_> = (1..=2u32)
+                .map(|c| {
+                    let (mut r, rx, _) = req(u64::from(c), conversation(c, 40), 100, u64::from(c));
+                    r.history_end = 32;
+                    s.admit(r);
+                    rx
+                })
+                .collect();
+            run_all(&mut s, &limits, &[90], &mut t);
+            s.check();
+            let answers: Vec<Vec<u32>> = (rx.iter())
+                .map(|rx| {
+                    (rx.try_iter())
+                        .filter_map(|e| match e {
+                            EngineEvent::Token { id, .. } => Some(id),
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .collect();
+            let parked: Vec<usize> = (1..=2).map(|c| s.parked[&c].n_kv).collect();
+            (s.tot.preemptions, s.tot.recomputed_tokens, answers, parked)
+        };
+        let (preempted, copied, answers, parked) = run(true);
+        let (_, recomputed, again, parked_again) = run(false);
+        assert!(preempted > 0, "nothing gave way");
+        // Only the tokens past the history end, where a recompute takes them all.
+        assert!(
+            copied > 0 && copied < recomputed,
+            "{copied} of {recomputed}"
+        );
+        assert_eq!(answers, again);
+        assert!(answers.iter().all(|a| a.len() == 100), "{answers:?}");
+        assert_eq!((parked, parked_again), (vec![32, 32], vec![32, 32]));
+    }
+
+    /// A chat cancelled while its KV is out of the pool, after it gave way, ends as any cancel
+    /// does: its copy stays as its conversation's history, which the conversation's next turn
+    /// loads back and reuses.
+    #[test]
+    fn a_chat_cancelled_while_copied_out_leaves_its_history() {
+        let limits = lim(Policy::DecodeFirst, 2, 2048, 1.0);
+        let mut s = Scheduler::new(12);
+        (s.kv_block_bytes, s.kv_spill_bytes) = (1, usize::MAX);
+        let mut t = 0;
+        let (first, _one, _) = req(1, conversation(1, 40), 100, 1);
+        let (second, _two, cancel) = req(2, conversation(2, 40), 100, 2);
+        s.admit(first);
+        s.admit(second);
+        while s.tot.preemptions == 0 {
+            step(&mut s, &limits, &[90], &mut t);
+        }
+        let copied = s.parked[&2].n_kv;
+        assert!(copied > 40 && s.parked[&2].kv.is_some(), "{copied}");
+        cancel.store(true, Ordering::Relaxed);
+        run_all(&mut s, &limits, &[90], &mut t);
+        s.check();
+        assert!(!s.reqs.contains_key(&2));
+        assert_eq!(s.parked[&2].n_kv, copied);
+        let mut prompt = conversation(2, 40);
+        prompt.extend(conversation(3, 8));
+        let (next, rx, _) = req(3, prompt, 4, 2);
+        s.admit(next);
+        run_all(&mut s, &limits, &[90], &mut t);
+        s.check();
+        assert_eq!(cached(&rx), 40);
     }
 
     /// A KV file that fails partway through its read, after the scheduler checked its length:
