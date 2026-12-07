@@ -2718,7 +2718,7 @@ struct located_rows {
 template <typename Rows>
 void qsa_walk(bytes_in q, device const half* kp, device const half* vp, bytes_in bt, bytes_in lens, bytes_in start,
               Rows rows, device float* partial, device uchar* out, constant qsa_split_args& qa, uint2 tg, uint2 tgs,
-              uint lane) {
+              uint lane, threadgroup half4* qs) {
   constant attn_args& a = qa.a;
   const uint groups = tgs.x / a.splits, split = tg.x / groups, r = qa.row0 + tg.y;
   const head_group h(a, tg.x % groups);
@@ -2747,7 +2747,6 @@ void qsa_walk(bytes_in q, device const half* kp, device const half* vp, bytes_in
     for (uint g = 0; g < h.ng && lane == 0; ++g) share(partial, a, r, h.h0 + g, split)[1] = 0.0f;
     return;
   }
-  threadgroup half4 qs[ATTN_GROUP * ATTN_MAX_HEAD_DIM / 4];
   float acc[8 * ATTN_GROUP] = {}, mx[ATTN_GROUP], sum[ATTN_GROUP] = {};
   for (uint g = 0; g < ATTN_GROUP; ++g) mx[g] = -INFINITY;
   load_q(q, a, r, h.h0, h.ng, lane, (threadgroup half*)qs);
@@ -2782,7 +2781,8 @@ kernel void vv_qsa_split(bytes_in q [[buffer(0)]], device const half* kp [[buffe
                          constant qsa_split_args& qa [[buffer(9)]],
                          uint2 tg [[threadgroup_position_in_grid]], uint2 tgs [[threadgroups_per_grid]],
                          uint lane [[thread_index_in_simdgroup]]) {
-  qsa_walk(q, kp, vp, bt, lens, start, qsa_pick_rows{picked}, partial, out, qa, tg, tgs, lane);
+  threadgroup half4 qs[ATTN_GROUP * ATTN_MAX_HEAD_DIM / 4];  // only a kernel may declare threadgroup memory
+  qsa_walk(q, kp, vp, bt, lens, start, qsa_pick_rows{picked}, partial, out, qa, tg, tgs, lane, qs);
 }
 
 // larch_qsa_attn_located: the same walk over located_positions, row r's located slots la.loc_stride ints apart. A row's
@@ -2796,7 +2796,9 @@ kernel void vv_qsa_located(bytes_in q [[buffer(0)]], device const half* kp [[buf
                            constant qsa_located_args& la [[buffer(9)]],
                            uint2 tg [[threadgroup_position_in_grid]], uint2 tgs [[threadgroups_per_grid]],
                            uint lane [[thread_index_in_simdgroup]]) {
-  qsa_walk(q, kp, vp, bt, lens, start, located_rows{located, la.loc_stride}, partial, out, la.split, tg, tgs, lane);
+  threadgroup half4 qs[ATTN_GROUP * ATTN_MAX_HEAD_DIM / 4];
+  qsa_walk(q, kp, vp, bt, lens, start, located_rows{located, la.loc_stride}, partial, out, la.split, tg, tgs, lane,
+           qs);
 }
 
 // sample_prep with a penalty, 1 of 3: scratch row r = logits row r, which the penalty then edits.
