@@ -16,11 +16,11 @@ use larch_agent::{
     parse::Family,
     skill::{Skill, SkillError, SkillInput, SkillRun},
     skills::ask_docs::{
-        AnswerRequest, AskDocs, CHUNK_BYTES, Chunk, Cited, DOCS_WORKERS, Excerpt, Fact, Facts,
-        FactsError, Gathered, HEADER_BYTES, HEADING_BYTES, MAX_FILE_BYTES, MAX_PDFS, NOT_FOUND,
-        WORKER_SYSTEM, answer_request, cite, conflicts, cover_names, disagreeing, excerpt,
-        facts_grammar, file_words, gather, gather_in, head, missing_names, page_lines, parse_facts,
-        pointers, question_names, rank, rank_pages, with_pages, without_conflict_talk,
+        AnswerRequest, AskDocs, CHUNK_BYTES, Chunk, Cited, DOCS_WORKERS, Excerpt, FIXED, Fact,
+        Facts, FactsError, Gathered, HEADER_BYTES, HEADING_BYTES, MAX_FILE_BYTES, MAX_PDFS,
+        NOT_FOUND, WORKER_SYSTEM, answer_request, cite, conflicts, cover_names, disagreeing,
+        excerpt, facts_grammar, file_words, gather, gather_in, head, missing_names, page_lines,
+        parse_facts, pointers, question_names, rank, rank_pages, with_pages, without_conflict_talk,
     },
     tool::{ToolCtx, ToolError},
     workers::Workers,
@@ -1982,6 +1982,74 @@ fn shape(events: &[AuditEvent]) -> Vec<(EventKind, Option<String>, u64, Option<S
         .iter()
         .map(|e| (e.kind, e.step.clone(), e.session, e.error.clone()))
         .collect()
+}
+
+/// On a chat's documents read by parts, an answer whose number no page has is written once more,
+/// told the sentence and the number, before it shows (C2); the same answer again keeps its note.
+#[test]
+fn an_answer_on_a_chats_documents_that_fails_their_check_is_written_once_more() {
+    use larch_agent::folio::{Rep, source};
+    let tmp = tempfile::tempdir().unwrap();
+    // Pages, as a PDF's extracted text has them: a form feed after each.
+    let paged = format!("{LEASE}\u{c}Page two.\n");
+    let folder = folder(tmp.path(), &[("lease.md", &paged)]);
+    // The chat's copy of the lease gives another rent, so the answer's $1,450 is on no page.
+    let docs = [source::doc(
+        0,
+        "lease.md",
+        "sha",
+        Rep::Text,
+        paged.replace("1,450", "1,540"),
+    )];
+    let input = SkillInput {
+        folder: folder.to_str().unwrap().into(),
+        question: "How much is the rent?".into(),
+        search: String::new(),
+    };
+    let workers = Workers {
+        max_workers: 3,
+        prefix_cache: false,
+    };
+    let run = unheld(AskDocs::default())
+        .run_on(
+            &scripted(),
+            &ctx(tmp.path(), &folder),
+            workers,
+            &input,
+            &docs,
+        )
+        .unwrap();
+    let events = logged(tmp.path());
+    let answers: Vec<&AuditEvent> = (events.iter())
+        .filter(|e| e.step.as_deref() == Some("answer"))
+        .collect();
+    assert_eq!(answers.len(), 2, "{events:?}");
+    assert_eq!(answers[0].error.as_deref(), Some(FIXED));
+    let told = answers[0].detail.as_ref().unwrap()["problems"].to_string();
+    assert!(
+        told.contains("gives 1450, which is in none of the documents"),
+        "{told}"
+    );
+    assert!(
+        run.markdown
+            .starts_with("The rent is $1,450 a month [p. 1]."),
+        "{}",
+        run.markdown
+    );
+    assert!(
+        run.markdown
+            .contains("_Number not found anywhere in the text: 1450._"),
+        "{}",
+        run.markdown
+    );
+    // On the files alone, nothing is checked against pages, and the writer answers once.
+    let tmp = tempfile::tempdir().unwrap();
+    let files = self::folder(tmp.path(), &[("lease.md", LEASE)]);
+    ask_rent(tmp.path(), &files);
+    let answers = (logged(tmp.path()).iter())
+        .filter(|e| e.step.as_deref() == Some("answer"))
+        .count();
+    assert_eq!(answers, 1);
 }
 
 #[test]

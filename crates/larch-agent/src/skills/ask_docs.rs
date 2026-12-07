@@ -16,9 +16,10 @@ use std::{
 };
 
 use larch::{
-    EngineError, Finish, GenParams, Larch, SessionOptions,
+    EngineError, Finish, GenParams, Larch, Prompt, SessionOptions,
     api::{Grammar, json_schema_regex},
 };
+use larch_model::Message;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -229,6 +230,10 @@ enum Verdict {
 
 /// The error of a writer's turn whose thinking was cut and which then said "not found".
 pub(crate) const RETRIED: &str = "thinking cut, then no answer: answered again without thinking";
+
+/// The audit log's error on an answer that failed the check against its sources, which the
+/// model then wrote once more (C2): a documents writer's or a web reader's.
+pub const FIXED: &str = "failed the check against its sources: written again";
 
 /// The start of the note when some excerpts' workers gave no list of facts.
 pub const NO_LIST: &str = "No list of facts came back";
@@ -2169,6 +2174,21 @@ impl Skill for AskDocs {
 }
 
 impl AskDocs {
+    /// `run` on `docs`, a chat's documents read by parts (`folio::Route::Large`): the answer
+    /// cites their pages as the chat's own answers do, is written once more when it fails their
+    /// checks (C2), and has their notes.
+    pub fn run_on(
+        &self,
+        larch: &Larch,
+        ctx: &ToolCtx,
+        workers: Workers,
+        input: &SkillInput,
+        docs: &[folio::Doc],
+    ) -> Result<SkillRun, SkillError> {
+        let never = AtomicBool::default();
+        self.run_until(larch, ctx, workers, input, false, docs, &never)
+    }
+
     /// `run`, which `stop` ends with `EngineError::Cancelled`: no worker group starts once it is
     /// set, and every stream of the workers and of the answer is dropped before its next token.
     /// `docs`, the chat's documents when it reads them by parts, give the answer the chat's page
@@ -2194,6 +2214,12 @@ impl AskDocs {
             },
         )?;
         let request = |f: &Facts| answer_request(self.family, &input.question, f, &gathered.texts);
+        // On a chat's documents, the checks of the notes below, run before the answer shows (C2).
+        let sections = folio::map::labels(docs);
+        let check = |text: &str, facts: &Facts| {
+            let shown = cite::lettered(&with_pages(text, facts, &gathered), docs);
+            cite::to_fix(&shown, docs, &input.question, &sections)
+        };
         let source = Source {
             gathered: &gathered,
             question: &input.question,
@@ -2202,6 +2228,7 @@ impl AskDocs {
             request: &request,
             not_found: NOT_FOUND,
             documents: true,
+            check: (!docs.is_empty()).then_some(&check as &Check),
         };
         let Answered {
             answer: answered,
@@ -2358,7 +2385,8 @@ impl AskDocs {
             // ponytail: every fact that passed goes to the orchestrator; cap the list by tokens
             // when a run fails with the prompt too long for the context
             let request = (source.request)(&facts);
-            let write = |thinking: Thinking, log: &mut Log| {
+            // `again`: the answer before and what it must fix, as the turns after the prompt.
+            let write = |thinking: Thinking, again: Option<(&str, &str)>, log: &mut Log| {
                 let mut session = larch.session(SessionOptions {
                     system: Some(request.system.clone()),
                     // One turn, then dropped, which frees any park: nothing could reuse its KV.
@@ -2367,15 +2395,29 @@ impl AskDocs {
                 });
                 let id = session.id();
                 let p = answer_params(self.family, thinking, namespace);
-                let reply = SeatAdmission::of(larch)
-                    .seat(p.class, stop, || session.send(&request.prompt, p));
+                let reply = SeatAdmission::of(larch).seat(p.class, stop, || match again {
+                    None => session.send(&request.prompt, p),
+                    Some((before, fix)) => {
+                        let message = |role: &str, content: &str| Message {
+                            role: role.into(),
+                            content: content.into(),
+                        };
+                        let messages = vec![
+                            message("system", &request.system),
+                            message("user", &request.prompt),
+                            message("assistant", before),
+                            message("user", fix),
+                        ];
+                        session.generate(Prompt::Messages(messages), p)
+                    }
+                });
                 reply.and_then(|s| answer(id, s, stop)).or_else(|e| {
                     log.write(failed("answer", id, start, &e))?;
                     Err(SkillError::Engine(e))
                 })
             };
             let mut thinking = self.thinking;
-            let mut a = write(thinking, log)?;
+            let mut a = write(thinking, None, log)?;
             // A think block cut at its budget, then "not found" with no citation, though facts
             // passed: the thinking stopped before it weighed them, so the writer answers again
             // without it.
@@ -2390,7 +2432,37 @@ impl AskDocs {
                     ..turn("answer", &a, Some(RETRIED.into()))
                 })?;
                 thinking.budget = 0;
-                a = write(thinking, log)?;
+                a = write(thinking, None, log)?;
+            }
+            // A quote or number of the answer that its cited page does not back (C2): the writer,
+            // told each, writes it once more, thinking off, before it shows. What it still gets
+            // wrong is noted under it.
+            let problems = match source.check {
+                Some(check) if a.finish != Finish::Length => {
+                    check(&cite(a.text.trim(), &request.facts).0, &facts)
+                }
+                _ => Vec::new(),
+            };
+            if !problems.is_empty() {
+                log.write(AuditEvent {
+                    wall_ms: Some(ms(start)),
+                    detail: Some(
+                        json!({"problems": problems, "thinking_tokens": thought(larch, &a)}),
+                    ),
+                    ..turn("answer", &a, Some(FIXED.into()))
+                })?;
+                thinking.budget = 0;
+                let fix = format!(
+                    "A check of your answer against the documents found: {}. Write your whole \
+                     answer again: take each quote and number exactly from the fact you cite, and \
+                     cite that fact, or say that the documents do not show it.",
+                    problems.join("; ")
+                );
+                let again = write(thinking, Some((a.text.trim(), &fix)), log)?;
+                // An empty retry leaves the answer as it was, with its notes.
+                if !again.text.trim().is_empty() {
+                    a = again;
+                }
             }
             let max_tokens = answer_params(self.family, thinking, namespace).max_tokens;
             let limit = format!("the limit of {max_tokens} tokens");
@@ -2836,7 +2908,13 @@ pub(crate) struct Source<'a> {
     /// says facts disagree goes when Rust found none. Web pages' URLs name more than their pages
     /// do, and a news answer says "conflict" of a war.
     pub documents: bool,
+    /// What the writer's answer, its citations as sources (`cite`), must fix to pass the checks
+    /// shown under it (C2): with any, it is written once more, told them, before it shows.
+    pub check: Option<&'a Check<'a>>,
 }
+
+/// What an answer, its citations as sources, must fix (`Source::check`).
+pub(crate) type Check<'a> = dyn Fn(&str, &Facts) -> Vec<String> + 'a;
 
 /// What `AskDocs::extract` gives back.
 pub(crate) struct Extracted {

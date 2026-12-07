@@ -18,6 +18,7 @@ use std::{
 };
 
 use larch::{EngineError, Finish, GenParams, Larch, Prompt, Session, SessionOptions};
+use larch_model::Message;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -816,6 +817,7 @@ impl WebAnswer {
             request: &request,
             not_found: NOT_FOUND,
             documents: false,
+            check: None,
         };
         let a = self.docs.answer(larch, ctx, workers, &source, log, stop)?;
         // The sources the answer cites, once each.
@@ -934,14 +936,25 @@ impl WebAnswer {
             return Ok(None);
         }
         let prompt = prompt(&cards);
-        let send = |thinking: Thinking, log: &mut Log| -> Result<Option<Answer>, SkillError> {
+        // `again`: the answer before and what it must fix (C2), as the turns after the prompt.
+        let send = |thinking: Thinking,
+                    again: Option<(&str, &str)>,
+                    log: &mut Log|
+         -> Result<Option<Answer>, SkillError> {
             let p = ask_docs::answer_params(self.docs.family, thinking, namespace);
+            let mut messages = run::messages(&system, &prompt, false);
+            if let Some((before, fix)) = again {
+                let message = |role: &str, content: &str| Message {
+                    role: role.into(),
+                    content: content.into(),
+                };
+                messages.extend([message("assistant", before), message("user", fix)]);
+            }
             // A session of its own lives until its answer is read: a drop releases it.
             let (id, sent, _own) = match parked {
                 // The prompt as the prefills sent it: no history, only these two messages.
                 Some(parked) => {
                     let mut session = parked.lock().expect("the parked session");
-                    let messages = run::messages(&system, &prompt, false);
                     let sent = SeatAdmission::of(larch).seat(p.class, stop, || {
                         session.generate(Prompt::Messages(messages), p)
                     });
@@ -956,8 +969,10 @@ impl WebAnswer {
                         keep_kv: workers.prefix_cache && holds(larch, room),
                         ..SessionOptions::default()
                     });
-                    let sent =
-                        SeatAdmission::of(larch).seat(p.class, stop, || session.send(&prompt, p));
+                    let sent = SeatAdmission::of(larch).seat(p.class, stop, || match again {
+                        None => session.send(&prompt, p),
+                        Some(_) => session.generate(Prompt::Messages(messages), p),
+                    });
                     (session.id(), sent, Some(session))
                 }
             };
@@ -976,7 +991,7 @@ impl WebAnswer {
                 false => Err(SkillError::Engine(e)),
             }
         };
-        let Some(mut a) = send(thinking, log)? else {
+        let Some(mut a) = send(thinking, None, log)? else {
             return Ok(None);
         };
         // A think block cut at its budget, then "not found": the thinking stopped before it
@@ -989,87 +1004,78 @@ impl WebAnswer {
                 ..ask_docs::turn("read", &a, Some(ask_docs::RETRIED.into()))
             })?;
             thinking.budget = 0;
-            let Some(again) = send(thinking, log)? else {
+            let Some(again) = send(thinking, None, log)? else {
                 return Ok(None);
             };
             a = again;
         }
-        let max_tokens = ask_docs::answer_params(self.docs.family, thinking, namespace).max_tokens;
-        let limit = format!("the limit of {max_tokens} tokens");
-        // The cards the answer cites, numbered in the order it first cites them.
         let cards = [noted(&cards), snippet_cards].concat();
-        let mut sources: Vec<(&Card, &(PathBuf, Page))> = Vec::new();
-        let said = match self.short {
-            true => ranges_out(a.text.trim()),
-            false => a.text.trim().to_string(),
-        };
-        let (text, unknown) = citations(&said, |n| {
-            let card = cards.get(n.checked_sub(1)?)?;
-            let page = match card.n.checked_sub(read.len() + 1) {
-                Some(i) => snippets.get(i)?,
-                None => *read.iter().find(|(_, p)| p.final_url == card.url)?,
+        // A quote not on the page it cites, or a number on no page, is the reader's to fix once,
+        // thinking off and told each, before the answer shows (C2); what it still gets wrong is
+        // noted under it.
+        let mut fixed = false;
+        let (sources, text, mut notes, quoted, error) = loop {
+            let max_tokens =
+                ask_docs::answer_params(self.docs.family, thinking, namespace).max_tokens;
+            let limit = format!("the limit of {max_tokens} tokens");
+            // The cards the answer cites, numbered in the order it first cites them.
+            let mut sources: Vec<(&Card, &(PathBuf, Page))> = Vec::new();
+            let mut problems: Vec<String> = Vec::new();
+            let said = match self.short {
+                true => ranges_out(a.text.trim()),
+                false => a.text.trim().to_string(),
             };
-            let at = sources.iter().position(|(c, _)| c.n == card.n);
-            let at = at.unwrap_or_else(|| {
-                sources.push((card, page));
-                sources.len() - 1
+            let (text, unknown) = citations(&said, |n| {
+                let card = cards.get(n.checked_sub(1)?)?;
+                let page = match card.n.checked_sub(read.len() + 1) {
+                    Some(i) => snippets.get(i)?,
+                    None => *read.iter().find(|(_, p)| p.final_url == card.url)?,
+                };
+                let at = sources.iter().position(|(c, _)| c.n == card.n);
+                let at = at.unwrap_or_else(|| {
+                    sources.push((card, page));
+                    sources.len() - 1
+                });
+                Some((at + 1).to_string())
             });
-            Some((at + 1).to_string())
-        });
-        // In other words it is still the refusal, which the chat's refusal path reads.
-        let text = match refuses(&a.text) {
-            true => NOT_FOUND.to_string(),
-            false => text,
-        };
-        let mut notes = Vec::new();
-        if unknown > 0 {
-            let (s, were) = ask_docs::plural(unknown, "was", "were");
-            notes.push(format!(
-                "_{unknown} citation{s} named no page and {were} dropped._"
-            ));
-        }
-        // The model quotes what a reader of the Markdown sees, as the re-check reads it.
-        // A snippet under a page's card is what the reader saw of it too.
-        let as_seen: Vec<String> = (sources.iter())
-            .map(|(_, (_, p))| {
-                let at = read.iter().position(|(_, r)| r.final_url == p.final_url);
-                match at.and_then(|i| under[i]) {
-                    Some(s) => format!("{}\n{s}", visible(&p.text)),
-                    None => visible(&p.text),
-                }
-            })
-            .collect();
-        // A short answer cut at its limit may end in half a citation ("... 34-27 [").
-        let text = match self.short && a.finish == Finish::Length {
-            true => HALF_CITATION.replace(&text, "").into_owned(),
-            false => text,
-        };
-        let quoted = if self.short {
-            let cards: Vec<(&Card, &Page)> = sources.iter().map(|(c, (_, p))| (*c, p)).collect();
-            let (quoted, short_notes) = backed(&text, &cards, hits, question, today);
-            notes.extend(short_notes);
-            // A model that quotes anyway has its quotes checked, as the long answer's are.
-            for (quote, cited) in quotes(&text, QUOTE_CHARS) {
-                let on = |n: &usize| on_page(as_seen.get(n.checked_sub(1)?)?, quote);
-                if !cited.iter().any(|n| on(n).is_some()) {
-                    let cited: Vec<String> = cited.iter().map(usize::to_string).collect();
-                    notes.push(format!(
-                        "_A quote could not be found on page [{}]._",
-                        cited.join(", ")
-                    ));
-                }
+            // In other words it is still the refusal, which the chat's refusal path reads.
+            let text = match refuses(&a.text) {
+                true => NOT_FOUND.to_string(),
+                false => text,
+            };
+            let mut notes = Vec::new();
+            if unknown > 0 {
+                let (s, were) = ask_docs::plural(unknown, "was", "were");
+                notes.push(format!(
+                    "_{unknown} citation{s} named no page and {were} dropped._"
+                ));
             }
-            quoted
-        } else {
-            let mut quoted: Vec<Option<String>> = vec![None; sources.len()];
-            for (quote, cited) in quotes(&text, QUOTE_CHARS) {
-                let found = (cited.iter())
-                    .find_map(|&n| Some((n, on_page(as_seen.get(n.checked_sub(1)?)?, quote)?)));
-                match found {
-                    Some((n, words)) => {
-                        quoted[n - 1].get_or_insert(words);
+            // The model quotes what a reader of the Markdown sees, as the re-check reads it.
+            // A snippet under a page's card is what the reader saw of it too.
+            let as_seen: Vec<String> = (sources.iter())
+                .map(|(_, (_, p))| {
+                    let at = read.iter().position(|(_, r)| r.final_url == p.final_url);
+                    match at.and_then(|i| under[i]) {
+                        Some(s) => format!("{}\n{s}", visible(&p.text)),
+                        None => visible(&p.text),
                     }
-                    None => {
+                })
+                .collect();
+            // A short answer cut at its limit may end in half a citation ("... 34-27 [").
+            let text = match self.short && a.finish == Finish::Length {
+                true => HALF_CITATION.replace(&text, "").into_owned(),
+                false => text,
+            };
+            let quoted = if self.short {
+                let cards: Vec<(&Card, &Page)> =
+                    sources.iter().map(|(c, (_, p))| (*c, p)).collect();
+                let (quoted, short_notes) = backed(&text, &cards, hits, question, today);
+                notes.extend(short_notes);
+                // A model that quotes anyway has its quotes checked, as the long answer's are.
+                for (quote, cited) in quotes(&text, QUOTE_CHARS) {
+                    let on = |n: &usize| on_page(as_seen.get(n.checked_sub(1)?)?, quote);
+                    if !cited.iter().any(|n| on(n).is_some()) {
+                        problems.push(format!("the quote \"{quote}\" is not on the page it cites"));
                         let cited: Vec<String> = cited.iter().map(usize::to_string).collect();
                         notes.push(format!(
                             "_A quote could not be found on page [{}]._",
@@ -1077,44 +1083,89 @@ impl WebAnswer {
                         ));
                     }
                 }
-            }
-            // What the reader saw of what the answer cites: the question and today's date (its
-            // month's number too), every hit, and each card it cites; a passage card's whole page, as
-            // the quotes are checked, so a page's number the passage left out is no note.
-            let passages = self::per_page() < PER_PAGE;
-            let (_, month) = dates::year_month(today);
-            let seen: String = [format!("{question} {} {month}\n", dates::written(today))]
-                .into_iter()
-                .chain(
-                    hits.iter()
-                        .map(|h| format!("{} {} {}\n", h.title, h.url, h.snippet)),
-                )
-                .chain(sources.iter().map(|(c, (_, p))| {
-                    let day = c.published.as_deref().unwrap_or_default();
-                    let text = if passages { &p.text } else { &c.text };
-                    format!("{} {} {day} {text}\n", c.title, c.url)
-                }))
-                .collect();
-            let held = [numbers(&seen), numbers(&other_forms(&seen))].concat();
-            // The numbers of the citations, ranges too, are not the answer's. A lone digit is a
-            // list's marker, as read_papers reads it.
-            // ponytail: "5%" and "3x" are skipped too, as `numbers` drops the mark; keep it when the
-            // audit log shows an invented one-digit result
-            for n in numbers(&CITATION.replace_all(&text, "")) {
-                if checkable(&n, false) && !held.contains(&n) {
-                    notes.push(format!("_{n} is not in the pages it cites._"));
+                quoted
+            } else {
+                let mut quoted: Vec<Option<String>> = vec![None; sources.len()];
+                for (quote, cited) in quotes(&text, QUOTE_CHARS) {
+                    let found = (cited.iter())
+                        .find_map(|&n| Some((n, on_page(as_seen.get(n.checked_sub(1)?)?, quote)?)));
+                    match found {
+                        Some((n, words)) => {
+                            quoted[n - 1].get_or_insert(words);
+                        }
+                        None => {
+                            problems
+                                .push(format!("the quote \"{quote}\" is not on the page it cites"));
+                            let cited: Vec<String> = cited.iter().map(usize::to_string).collect();
+                            notes.push(format!(
+                                "_A quote could not be found on page [{}]._",
+                                cited.join(", ")
+                            ));
+                        }
+                    }
                 }
+                // What the reader saw of what the answer cites: the question and today's date (its
+                // month's number too), every hit, and each card it cites; a passage card's whole page, as
+                // the quotes are checked, so a page's number the passage left out is no note.
+                let passages = self::per_page() < PER_PAGE;
+                let (_, month) = dates::year_month(today);
+                let seen: String = [format!("{question} {} {month}\n", dates::written(today))]
+                    .into_iter()
+                    .chain(
+                        hits.iter()
+                            .map(|h| format!("{} {} {}\n", h.title, h.url, h.snippet)),
+                    )
+                    .chain(sources.iter().map(|(c, (_, p))| {
+                        let day = c.published.as_deref().unwrap_or_default();
+                        let text = if passages { &p.text } else { &c.text };
+                        format!("{} {} {day} {text}\n", c.title, c.url)
+                    }))
+                    .collect();
+                let held = [numbers(&seen), numbers(&other_forms(&seen))].concat();
+                // The numbers of the citations, ranges too, are not the answer's. A lone digit is a
+                // list's marker, as read_papers reads it.
+                // ponytail: "5%" and "3x" are skipped too, as `numbers` drops the mark; keep it when the
+                // audit log shows an invented one-digit result
+                for n in numbers(&CITATION.replace_all(&text, "")) {
+                    if checkable(&n, false) && !held.contains(&n) {
+                        problems.push(format!("{n} is on none of the pages or search results"));
+                        notes.push(format!("_{n} is not in the pages it cites._"));
+                    }
+                }
+                quoted
+            };
+            let error = if a.finish == Finish::Length {
+                notes.push(format!("_The answer stops at {limit}._"));
+                Some(format!("cut at {limit}"))
+            } else if text.is_empty() {
+                notes.push("_The model gave an empty answer._".into());
+                Some("empty answer".into())
+            } else {
+                None
+            };
+            if fixed || problems.is_empty() || a.finish == Finish::Length {
+                break (sources, text, notes, quoted, error);
             }
-            quoted
-        };
-        let error = if a.finish == Finish::Length {
-            notes.push(format!("_The answer stops at {limit}._"));
-            Some(format!("cut at {limit}"))
-        } else if text.is_empty() {
-            notes.push("_The model gave an empty answer._".into());
-            Some("empty answer".into())
-        } else {
-            None
+            fixed = true;
+            log.write(AuditEvent {
+                wall_ms: Some(ms(start)),
+                detail: Some(
+                    json!({"problems": problems, "thinking_tokens": ask_docs::thought(larch, &a)}),
+                ),
+                ..ask_docs::turn("read", &a, Some(ask_docs::FIXED.into()))
+            })?;
+            thinking.budget = 0;
+            let fix = format!(
+                "A check of your answer against the pages found: {}. Write your whole answer again: \
+             take each quote and number exactly from the page you cite, and cite that page, or \
+             say that the pages do not show it.",
+                problems.join("; ")
+            );
+            match send(thinking, Some((a.text.trim(), &fix)), log)? {
+                Some(again) if !again.text.trim().is_empty() => a = again,
+                // A retry too long for the room, or empty: the answer stands, with its notes.
+                _ => break (sources, text, notes, quoted, error),
+            }
         };
         let thinking_tokens = ask_docs::thought(larch, &a);
         // The prompt's cards: a page's, with or without a snippet under it, or a snippet's own.

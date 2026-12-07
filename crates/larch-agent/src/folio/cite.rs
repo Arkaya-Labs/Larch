@@ -236,21 +236,67 @@ pub fn cited(text: &str, docs: &[Doc], sections: &[(String, Range)]) -> Vec<Rang
         .collect()
 }
 
+/// A number of an answer that its documents do not back (`misses`).
+struct Miss {
+    number: String,
+    /// Where it is, "on p. 2", when its sentence cites another place; `None` when no document
+    /// has it.
+    at: Option<String>,
+    /// Its sentence cites a place.
+    cited: bool,
+    /// Its sentence's words, without citations, as a retry is told where it is (`to_fix`).
+    said: String,
+}
+
+/// The most characters of a sentence a retry is shown (`to_fix`).
+const SAID_CHARS: usize = 100;
+
 /// The notes on the numbers of `answer` that its documents do not back: one on the numbers no
 /// document's text has, and one on the numbers that are not on the place their sentence cites
-/// (a page, or a part of `sections`), saying where they are. A number found is not proven to
-/// be the right one: it is the one the page it cites gives. A sentence with no citation that
-/// names a place is checked against every document, as before; a number the user gave in
-/// `asked` (the turn's question) is theirs to repeat; and one the answer worked out from two
-/// numbers it gives that are on their places (`worked_out`) is checked by that sum. A wrong
-/// number from another page passed while any page had it (the mutation check, 7 Dec: 142 of
-/// 152).
+/// (a page, or a part of `sections`), saying where they are (`misses`).
 pub fn numbers(
     answer: &str,
     docs: &[Doc],
     asked: &str,
     sections: &[(String, Range)],
 ) -> Vec<String> {
+    let (mut nowhere, mut elsewhere): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    for m in misses(answer, docs, asked, sections) {
+        let (list, item) = match m.at {
+            Some(at) => (&mut elsewhere, format!("{} ({at})", m.number)),
+            None => (&mut nowhere, m.number),
+        };
+        if !list.contains(&item) {
+            list.push(item);
+        }
+    }
+    let mut notes = Vec::new();
+    if !nowhere.is_empty() {
+        let (s, _) = ask_docs::plural(nowhere.len(), "", "");
+        notes.push(format!(
+            "_Number{s} not found anywhere in the text: {}._",
+            nowhere.join(", ")
+        ));
+    }
+    if !elsewhere.is_empty() {
+        let (s, _) = ask_docs::plural(elsewhere.len(), "", "");
+        notes.push(format!(
+            "_Number{s} not on the page its sentence cites: {}._",
+            elsewhere.join(", ")
+        ));
+    }
+    notes
+}
+
+/// The numbers of `answer` its documents do not back, sentence by sentence: a number a sentence
+/// gives must be on the place its citation names (a page, or a part of `sections`). A number
+/// found is not proven to be the right one: it is the one the page it cites gives. A sentence
+/// with no citation that names a place is checked against every document; a number the user
+/// gave in `asked` (the turn's question) is theirs to repeat; and one the answer worked out from
+/// two numbers it gives that are on their places (`worked_out`) is checked by that sum. A wrong
+/// number from another page passed while any page had it (the mutation check, 7 Dec: 142 of
+/// 152).
+fn misses(answer: &str, docs: &[Doc], asked: &str, sections: &[(String, Range)]) -> Vec<Miss> {
     let all = format!(
         "{}\n{asked}",
         (docs.iter())
@@ -262,13 +308,18 @@ pub fn numbers(
     // Each sentence: its text without citations, and the text its numbers must be in.
     let checked: Vec<(String, Option<String>, Vec<String>)> = (0..pieces.len())
         .map(|k| {
-            // A citation right after the sentence's stop is the sentence's.
+            // A citation right after the sentence's stop is the sentence's, and not the next's.
             let next = pieces.get(k + 1).map_or("", |p| leading_cites(p));
-            let cites: Vec<_> = (CITE
-                .captures_iter(pieces[k])
-                .chain(CITE.captures_iter(next)))
-            .filter_map(|c| spans(&c, docs, sections).ok())
-            .collect();
+            let own = match k {
+                0 => pieces[k],
+                _ => pieces[k]
+                    .trim_start()
+                    .strip_prefix(leading_cites(pieces[k]))
+                    .unwrap_or(""),
+            };
+            let cites: Vec<_> = (CITE.captures_iter(own).chain(CITE.captures_iter(next)))
+                .filter_map(|c| spans(&c, docs, sections).ok())
+                .collect();
             let bare = CITE.replace_all(pieces[k], " ").into_owned();
             let place = (!cites.is_empty()).then(|| {
                 let mut text = String::from(asked);
@@ -296,37 +347,95 @@ pub fn numbers(
             }
         }
     }
-    let (mut nowhere, mut elsewhere): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
-    for (_, place, missing) in &checked {
+    let mut out = Vec::new();
+    for (bare, place, missing) in &checked {
+        let words = bare.split_whitespace().collect::<Vec<_>>().join(" ");
+        let words = words.trim_matches(['"', '\u{201c}', '\u{201d}', '.', '!', '?', ' ']);
+        let mut said: String = words.chars().take(SAID_CHARS).collect();
+        if said.len() < words.len() {
+            said.push_str("...");
+        }
         for n in missing.iter().filter(|n| !worked_out(n, &found)) {
-            match place.is_some() && read_papers::unchecked(n, &all).is_empty() {
-                true => {
-                    let note = format!("{n} ({})", found_at(n, docs));
-                    if !elsewhere.contains(&note) {
-                        elsewhere.push(note);
-                    }
-                }
-                false if !nowhere.contains(n) => nowhere.push(n.clone()),
-                false => {}
-            }
+            let elsewhere = place.is_some() && read_papers::unchecked(n, &all).is_empty();
+            out.push(Miss {
+                number: n.clone(),
+                at: elsewhere.then(|| found_at(n, docs)),
+                cited: place.is_some(),
+                said: said.clone(),
+            });
         }
     }
-    let mut notes = Vec::new();
-    if !nowhere.is_empty() {
-        let (s, _) = ask_docs::plural(nowhere.len(), "", "");
-        notes.push(format!(
-            "_Number{s} not found anywhere in the text: {}._",
-            nowhere.join(", ")
-        ));
+    out
+}
+
+/// What a retry of `answer` must fix (C2), said plainly for the model: each quote that is not on
+/// the place it cites (`check`), and each number of a sentence that cites a place the number is
+/// not on (`misses`). A number of a sentence that cites nothing gets the note alone (`numbers`):
+/// it may be the model's own knowledge, which a chat on documents may still give.
+pub fn to_fix(
+    answer: &str,
+    docs: &[Doc],
+    asked: &str,
+    sections: &[(String, Range)],
+) -> Vec<String> {
+    let checked = check(answer, docs, sections);
+    let quotes = (checked.results.iter())
+        .filter(|v| {
+            matches!(
+                v.result,
+                Ok(CiteResult::NotFound | CiteResult::FoundElsewhere(_))
+            )
+        })
+        .filter_map(|v| note(v, docs))
+        .map(|n| n.trim_matches('_').trim_end_matches('.').to_owned());
+    let numbers = (misses(answer, docs, asked, sections).into_iter())
+        .filter(|m| m.cited)
+        .map(|m| match m.at {
+            Some(at) => format!(
+                "\"{}\" gives {}, which is not on the page it cites; it is {at}",
+                m.said, m.number
+            ),
+            None => format!(
+                "\"{}\" gives {}, which is in none of the documents",
+                m.said, m.number
+            ),
+        });
+    let mut out: Vec<String> = Vec::new();
+    for problem in quotes.chain(numbers) {
+        if !out.contains(&problem) {
+            out.push(problem);
+        }
     }
-    if !elsewhere.is_empty() {
-        let (s, _) = ask_docs::plural(elsewhere.len(), "", "");
-        notes.push(format!(
-            "_Number{s} not on the page its sentence cites: {}._",
-            elsewhere.join(", ")
-        ));
+    out
+}
+
+/// The end of the part of `text`, an answer as it streams, whose sentences are whole: each
+/// sentence's stop, the citations after it and the space after those, once the next sentence
+/// has begun. Its sentences can be checked (`to_fix`): a citation after a stop may still come.
+pub fn settled(text: &str) -> usize {
+    // A citation still being written is no citation yet: its "p." is not a stop.
+    let text = match text.rfind('[') {
+        Some(i) if !text[i..].contains(']') => &text[..i],
+        _ => text,
+    };
+    let pieces = sentences(text);
+    let mut end = 0;
+    let mut at = 0;
+    for (k, piece) in pieces.iter().enumerate() {
+        at += piece.len();
+        let Some(next) = pieces.get(k + 1) else {
+            break;
+        };
+        // The next sentence's own words have begun after its leading citations and spaces.
+        let cites = leading_cites(next);
+        let lead = next.len() - next.trim_start().len() + cites.len();
+        let rest = &next[lead..];
+        let begun = rest.trim_start();
+        if !begun.is_empty() && !begun.starts_with('[') {
+            end = at + lead + (rest.len() - begun.len());
+        }
     }
-    notes
+    end
 }
 
 /// `answer`, ask_docs's on `docs` read by parts (`[a.pdf, p. 3]`, `[a.pdf, p. 3; b.pdf, p. 9]`
@@ -379,9 +488,17 @@ fn sentences(text: &str) -> Vec<&str> {
     let cites: Vec<(usize, usize)> = CITE.find_iter(text).map(|m| (m.start(), m.end())).collect();
     let (mut out, mut start) = (Vec::new(), 0);
     for (i, c) in text.char_indices() {
+        let then_space = || {
+            text[i + c.len_utf8()..]
+                .chars()
+                .next()
+                .is_none_or(char::is_whitespace)
+        };
         let ends = match c {
             '\n' => true,
-            '.' | '!' | '?' => text[i + 1..].chars().next().is_none_or(char::is_whitespace),
+            '.' | '!' | '?' => then_space(),
+            // A quote that is the whole sentence ends after its closing mark: `"... a month." [p. 1]`.
+            '"' | '\u{201d}' => text[..i].ends_with(['.', '!', '?']) && then_space(),
             _ => false,
         };
         if ends && !cites.iter().any(|&(a, z)| a <= i && i < z) {
@@ -1224,6 +1341,56 @@ mod tests {
         assert_eq!(
             crate::folio::notes(&shown, &one, "", false),
             ["_Number not on the page its sentence cites: 150000 (on p. 2)._"]
+        );
+    }
+
+    /// A streaming answer's sentences are whole once the next one has begun past the citations
+    /// after their stop; a citation still coming holds its sentence back.
+    #[test]
+    fn a_sentence_is_whole_once_the_next_has_begun() {
+        let at = |t: &str, word: &str| t.find(word).unwrap();
+        let t = "Rent is 1,200 [p. 1]. The lease";
+        assert_eq!(settled(t), at(t, "The"));
+        let t = "Rent is 1,200. [p. 1] The";
+        assert_eq!(settled(t), at(t, "The"));
+        assert_eq!(settled("Rent is 1,200. [p"), 0);
+        assert_eq!(settled("Rent is 1,200."), 0);
+        let t = "One [p. 3].\n- Two";
+        assert_eq!(settled(t), at(t, "- Two"));
+        // A citation still being written: its "p." ends nothing yet.
+        let t = "Ends 3 March [p. 1]. Rent is 1,500 [p. 1";
+        assert_eq!(settled(t), at(t, "Rent"));
+        // A quote that is its sentence ends after the closing mark; the citation after it is its.
+        let t = "\"Rent is 1,200 a month.\" [p. 1] \"The lease";
+        assert_eq!(settled(t), at(t, "\"The"));
+    }
+
+    /// The retry is told a cited sentence's wrong number and a quote not on its page, and not a
+    /// number of a sentence that cites nothing, which may be the model's own knowledge.
+    #[test]
+    fn a_retry_fixes_what_a_citation_claims_and_not_an_uncited_number() {
+        let a = [doc(
+            0,
+            &["Revenue was 4,210 in 2023.", "Costs were 3,100 in 2023."],
+        )];
+        let fix = |answer: &str| to_fix(answer, &a, "", &[]);
+        assert!(fix("Revenue was 4,210 [p. 1]. Light travels 299,792 km a second.").is_empty());
+        // A citation after the stop is its sentence's, not the next one's.
+        assert!(fix("Revenue was 4,210. [p. 1] Light travels 299,792 km a second.").is_empty());
+        assert!(fix("\"Revenue was 4,210 in 2023.\" [p. 1] Light travels 299,792 km.").is_empty());
+        assert_eq!(
+            fix("Revenue was 3,100 [p. 1]. Staff were 88 [p. 2]."),
+            [
+                "\"Revenue was 3,100\" gives 3100, which is not on the page it cites; it is on p. 2",
+                "\"Staff were 88\" gives 88, which is in none of the documents"
+            ]
+        );
+        assert_eq!(
+            fix(r#""Revenue was 5,000 in 2023" [p. 1]"#),
+            [
+                "Quote \"Revenue was 5,000 in 2023\": not found",
+                "\"Revenue was 5,000 in 2023\" gives 5000, which is in none of the documents"
+            ]
         );
     }
 }

@@ -6867,19 +6867,23 @@ fn a_chat_on_documents_is_an_ordinary_turn_after_the_folio_block_with_notes_unde
     assert!(agent.system_prompt().starts_with(&block(&docs)));
     assert!(agent.system_prompt().contains(&dated()));
     // The answer is shown as the model wrote it, and a note follows it for the quote that is not
-    // on its page and the number the documents lack: nothing is rewritten.
-    let said = "\"Rent is $1,500 a month.\" [p. 1] \"The lease ends 3 March 2027.\" [p. 1] The deposit is 9,999.";
-    fake.say(said);
+    // on its page and the number the documents lack: nothing is rewritten. The quote failed its
+    // check, so the model wrote it once more from there (C2), and the same again keeps the notes.
+    let start = "\"The lease ends 3 March 2027.\" [p. 1] The deposit is 9,999. ";
+    let failed = "\"Rent is $1,500 a month.\" [p. 1]";
+    let said = format!("{start}{failed}");
+    fake.say(&said);
+    fake.say(failed);
     let got = events(agent.turn("When does the lease end?").unwrap());
     assert_eq!(names(&got).last(), Some(&"done"), "{got:?}");
     let shown = text(&got);
-    assert!(shown.starts_with(said), "{shown}");
+    assert!(shown.starts_with(&said), "{shown}");
     assert!(
         shown.contains("_Quote \"Rent is $1,500 a month.\": not found._"),
         "{shown}"
     );
     assert!(
-        shown.contains("Numbers not found anywhere in the text: 1500, 9999."),
+        shown.contains("Numbers not found anywhere in the text: 9999, 1500."),
         "{shown}"
     );
     assert!(
@@ -6904,6 +6908,55 @@ fn a_chat_on_documents_is_an_ordinary_turn_after_the_folio_block_with_notes_unde
     // Unpinned, the chat's own prompt is back.
     agent.pin_documents(None).unwrap();
     assert_eq!(agent.system_prompt(), plain);
+}
+
+/// A documents answer shows a sentence once it passes its check (C2). A cited number that is in
+/// no document stops the answer there, as the next sentence begins: the model, told the
+/// problem, writes it again from that sentence, the checked start stays, and the history keeps
+/// the answer as it showed.
+#[test]
+fn a_documents_answer_whose_sentence_fails_its_check_is_written_again_from_there() {
+    let fake = Fake::new(32768);
+    let mut agent = fake.agent();
+    agent.pin_documents(Some(pinned_docs())).unwrap();
+    let start = "The lease ends 3 March 2027 [p. 1]. ";
+    // The check runs as the next sentence's first letter comes, one token, and stops the try
+    // there. A paced engine runs at most one pass after the cancel; it takes the newline, or the
+    // retry does, whose leading space is no part of the answer.
+    fake.pace(Duration::from_millis(20));
+    let tried = format!("{start}Rent is $1,500 a month [p. 1]. ");
+    fake.say_tokens(&fake.tokenizer.encode(&tried, false));
+    fake.say_tokens(&[fake.byte(b'T')]);
+    fake.say_tokens(&fake.tokenizer.encode("\n", false));
+    fake.say("Rent is $1,200 a month [p. 1].");
+    let got = events(
+        agent
+            .turn("When does the lease end, and what is the rent?")
+            .unwrap(),
+    );
+    fake.pace(Duration::ZERO);
+    let answer = format!("{start}Rent is $1,200 a month [p. 1].");
+    assert_eq!(text(&got), answer, "{got:?}");
+    assert!(
+        got.contains(&AgentEvent::Notice(larch_agent::FIXING.into())),
+        "{got:?}"
+    );
+    assert!(
+        fake.fed()
+            .contains("\"Rent is $1,500 a month\" gives 1500, which is in none of the documents")
+    );
+    assert_eq!(roles(&agent), ["system", "user", "assistant"]);
+    assert_eq!(agent.history()[2].content, answer);
+    assert_eq!(fake.unsaid(), 0);
+    // One retry a turn: a second miss shows, with its note.
+    fake.say("Rent is $1,500 a month [p. 1].");
+    fake.say("Rent is $1,500 a month [p. 1].");
+    let got = events(agent.turn("And the rent again?").unwrap());
+    assert_eq!(
+        text(&got),
+        "Rent is $1,500 a month [p. 1].\n\n_Number not found anywhere in the text: 1500._"
+    );
+    assert_eq!(fake.unsaid(), 0);
 }
 
 #[test]

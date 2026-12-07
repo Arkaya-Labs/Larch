@@ -64,7 +64,7 @@ use larch::{
 use tempfile::NamedTempFile;
 
 pub use context::{is_turn, turns};
-pub use run::{AgentEvent, AnswerSource, LOOPED, NO_VISION, Turn, knows_until, user_text};
+pub use run::{AgentEvent, AnswerSource, FIXING, LOOPED, NO_VISION, Turn, knows_until, user_text};
 pub use signals::NO_FOLDER;
 
 use crate::runtime::inference::SeatAdmission;
