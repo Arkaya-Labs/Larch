@@ -982,16 +982,19 @@ pub(crate) fn fit_seats(
     let headroom = headroom(before, c, mapped);
     let block = kv_block_bytes(c, kv);
     let per_ctx = u64::from(max_context).div_ceil(BLOCK_TOKENS as u64);
-    // Preserve one full context and headroom before admitting optional graphs.
+    // Preserve one full context and headroom before admitting optional graphs. A discrete hybrid's
+    // peaks for its other seats come after the graphs, before the streaming pool: on the 5070 Ti,
+    // eager decode ran Qwen 4's 4-chat step in 29.1 ms against 16.1 (W4@8 122 against 203 tok/s,
+    // free memory 150 MB lower at this fit than after the weights), while a pool short of the
+    // peaks lost W4@4 11.6 % ([`SEAT_PEAK_BLOCKS`]).
+    let one_seat = pool_min(before, c, max_context, kv_pool_fraction, 1, kv);
     let pool_min = pool_min(before, c, max_context, kv_pool_fraction, max_seqs, kv);
     // When decode_graphs is on at load; switching it on live reserves them from what is then free.
     // Buckets past the startup seats run eager if max_batch_seqs rises live.
     // ponytail: graph slots sized at load; graph_bucket_max knob if users raise max_batch_seqs live
     let (desired_graph_bytes, arena) = graph_need(before, graph_seats, graphs, arena_held, checks);
-    let graph_room = free
-        .saturating_sub(headroom)
-        .saturating_sub(scratch_bytes)
-        .saturating_sub(pool_min);
+    let room = free.saturating_sub(headroom).saturating_sub(scratch_bytes);
+    let graph_room = room.saturating_sub(one_seat);
     let whole = mapped && (c.arch == Arch::Qwen3Moe || c.arch.hybrid_moe());
     // The floor's one seat is charged at least the measured one-row capture, host layers or not.
     let floor = graphs && graph_seats < max_seqs;
@@ -1004,7 +1007,8 @@ pub(crate) fn fit_seats(
     let graph_arena_bytes = if graph_bytes != 0 { arena } else { 0 };
     // The streaming pool is optional as the graphs are, after them: refused, those steps stay on
     // the CPU path, where a hard reserve would move about two more layers' experts to the host.
-    let stream_room = graph_room
+    let stream_room = room
+        .saturating_sub(pool_min)
         .saturating_sub(graph_arena_bytes)
         .saturating_sub(graph_bytes);
     let stream_pool_bytes = if stream_want <= stream_room {
@@ -1586,6 +1590,41 @@ mod tests {
         let metal = card(Backend::Metal, 8 << 30, DeviceProps::CAP_UNIFIED);
         assert_eq!(blocks(&metal, &c, 2304, 8), 144);
         assert_eq!(blocks(&before, &c, 16_384, 8), 1024);
+    }
+
+    /// The 5070 Ti W4@8 load whose free memory fell 150 MB after its weights: a hybrid's graphs
+    /// come out of its other seats' peak blocks, never out of one full context, and the streaming
+    /// pool still waits for every seat's peak.
+    #[test]
+    fn a_hybrids_graphs_come_before_its_other_seats_peaks() {
+        let c = m35b();
+        let before = card(Backend::Cuda, 15_631_122_432, DeviceProps::CAP_GRAPHS);
+        let (ctx, scratch, seats, f16) = (2560, 69 << 20, 4, DType::F16);
+        let (want, arena) = super::graph_need(&before, seats, true, false, 0);
+        let head = super::headroom(&before, &c, false);
+        let one = super::pool_min(&before, &c, ctx, 0.85, 1, f16);
+        let all = super::pool_min(&before, &c, ctx, 0.85, seats, f16);
+        assert!(want > 0 && one < all);
+        let plan = |free, stream| {
+            let (g, held, mapped) = (true, false, false);
+            fit(
+                &before, free, &c, ctx, 0.85, scratch, seats, g, held, mapped, stream, 0, f16,
+            )
+            .unwrap()
+        };
+        let free = head + scratch + one + arena + want;
+        let p = plan(free, 0);
+        assert_eq!((p.graph_bytes, p.graph_arena_bytes), (want, arena));
+        assert!(
+            u64::from(p.kv_blocks) >= u64::from(ctx).div_ceil(16),
+            "{p:?}"
+        );
+        // A byte less and the graphs give way to the one full context.
+        assert!(plan(free - 1, 0).graph_bytes < want);
+        let pool = 32 << 20;
+        assert_eq!(plan(free + pool, pool).stream_pool_bytes, 0);
+        let peaks = head + scratch + all + arena + want;
+        assert_eq!(plan(peaks + pool, pool).stream_pool_bytes, pool);
     }
 
     #[test]
