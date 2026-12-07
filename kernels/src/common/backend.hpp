@@ -219,6 +219,18 @@ struct vv_ops {
                             const larch_kv_pool* index, uint32_t head, const larch_tensor* block_table,
                             const larch_tensor* q_start_pos, const larch_tensor* lens, uint32_t block,
                             uint32_t top_blocks, float scale, const larch_tensor* out) = nullptr;
+  // ABI 7: a draft tree's check (larch.h).
+  larch_status (*gdn_conv_tree)(larch_stream*, const larch_tensor* x, const larch_tensor* w,
+                                 const larch_gdn_state* state, const larch_tensor* slots_i32,
+                                 const larch_tensor* q_lens_i32, const larch_tensor* parents_i32,
+                                 const larch_tensor* keeps_i32_or_null, const larch_tensor* out) = nullptr;
+  larch_status (*gdn_tree)(larch_stream*, const larch_tensor* qkv, const larch_tensor* alpha,
+                            const larch_tensor* beta, const larch_tensor* dt_bias, const larch_tensor* a, float eps,
+                            const larch_gdn_state* state, const larch_tensor* slots_i32,
+                            const larch_tensor* q_lens_i32, const larch_tensor* parents_i32,
+                            const larch_tensor* keeps_i32_or_null, const larch_tensor* out) = nullptr;
+  larch_status (*kv_copy)(larch_stream*, const larch_tensor* from_i32, const larch_tensor* to_i32,
+                           const larch_kv_pool* pool) = nullptr;
 };
 
 // The debug op's entry (dispatch.cpp): INVALID_ARG for a null handle or while the stream captures,

@@ -175,6 +175,7 @@ mod tests {
             logits_rows: t(12, 1),
             attn_splits: 0,
             check: false,
+            tree_mask: None,
         };
         let (k, v) = (
             Buffer::alloc(&dev, 4).unwrap(),

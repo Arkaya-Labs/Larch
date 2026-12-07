@@ -179,6 +179,7 @@ fn reference(
         logits_rows: t(6 * r + blocks + 2, &[r]),
         attn_splits: 0,
         check: false,
+        tree_mask: None,
     };
     let state = StateBatch {
         slots: t(7 * r + blocks + 2, &[1]),

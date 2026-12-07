@@ -77,6 +77,9 @@ struct Run {
     shift: i32,
     /// Each slot's tokens by position, for a model's n-gram context ([`Model::embed_context`]).
     seqs: HashMap<i32, Vec<i32>>,
+    /// The parents of the step's last prefill part as a draft tree (row t at its start + depth),
+    /// every other part a chain; the step then passes [`StepBatch::tree_mask`].
+    tree: Option<Vec<i32>>,
 }
 
 impl Run {
@@ -118,7 +121,7 @@ impl Run {
             u64::from(c.n_layers * c.n_kv_heads * c.head_dim) * (u64::from(slots) * CTX as u64),
         );
         let blocks = (CTX / BLOCK) as usize * slots as usize;
-        let input = Buffer::alloc(dev, ((11 * ROWS as usize + blocks + 8) * 4) as u64).unwrap();
+        let input = Buffer::alloc(dev, ((12 * ROWS as usize + blocks + 8) * 4) as u64).unwrap();
         let out = Buffer::alloc(dev, u64::from(ROWS * c.vocab) * 4).unwrap();
         Run {
             k: Buffer::alloc(dev, kv).unwrap(),
@@ -133,6 +136,43 @@ impl Run {
             planes: None,
             shift: 0,
             seqs: HashMap::new(),
+            tree: None,
+        }
+    }
+
+    /// This run with its hybrid's checks snapshotting into spares, as on a backend without the
+    /// tree ops, its state zeroed.
+    fn unfolded(mut self) -> Run {
+        self.model.set_check_fold(false);
+        if self.model.config().arch.hybrid() {
+            self.model
+                .alloc_checks(&self.s, Transformer::CHECK_SLOTS)
+                .unwrap();
+            assert!(!self.model.tree_checks());
+        }
+        self
+    }
+
+    /// The K and V of slot `slot`'s positions `from` to positions `to`, one `ops::kv_copy` per
+    /// move, as the engine moves a kept branch's.
+    fn kv_move(&mut self, slot: i32, moves: &[(i32, i32)]) {
+        let c = self.model.config().clone();
+        let pool = KvPool {
+            k: &self.k,
+            v: &self.v,
+            n_blocks: ((CTX / BLOCK) * i64::from(self.slots)) as u32,
+            block_tokens: BLOCK as u32,
+            n_layers: c.n_layers,
+            n_kv_heads: c.n_kv_heads,
+            head_dim: c.head_dim,
+            dtype: DType::F16,
+        };
+        let at = |p: i32| slot * CTX as i32 + p;
+        for &(f, t) in moves {
+            self.s.upload(&self.input, 0, &[at(f), at(t)]).unwrap();
+            let from = Tensor::new(&self.input, 0, DType::I32, &[1]).unwrap();
+            let to = Tensor::new(&self.input, 4, DType::I32, &[1]).unwrap();
+            larch_kernels::ops::kv_copy(&self.s, &from, &to, &pool).unwrap();
         }
     }
 
@@ -167,9 +207,36 @@ impl Run {
         assert!(dec.iter().all(|p| p.tokens.len() == 1));
         let seqs: Vec<&Part> = dec.iter().chain(&pre).copied().collect();
         let tokens: Vec<i32> = seqs.iter().flat_map(|p| p.tokens.clone()).collect();
-        let pos: Vec<i32> = seqs
-            .iter()
-            .flat_map(|p| (p.start..).take(p.tokens.len()))
+        // Each row's parent in its part: the tree's for the last prefill part, else the row before.
+        let last = seqs.len() - 1;
+        let parent: Vec<Vec<i32>> = (seqs.iter().enumerate())
+            .map(|(i, p)| match &self.tree {
+                Some(t) if i == last && !p.decode => t.clone(),
+                _ => (-1..p.tokens.len() as i32 - 1).collect(),
+            })
+            .collect();
+        let depth = |ps: &[i32], t: usize| {
+            let (mut d, mut at) = (0, ps[t]);
+            while at >= 0 {
+                (d, at) = (d + 1, ps[at as usize]);
+            }
+            d
+        };
+        let pos: Vec<i32> = (seqs.iter().zip(&parent))
+            .flat_map(|(p, ps)| (0..p.tokens.len()).map(move |t| p.start + depth(ps, t)))
+            .collect();
+        // On a tree's step, each prefill row's mask over its part: its ancestors and itself.
+        let mask: Vec<i32> = (seqs.iter().zip(&parent))
+            .filter(|(p, _)| self.tree.is_some() && !p.decode)
+            .flat_map(|(_, ps)| {
+                (0..ps.len()).map(|t| {
+                    let (mut bits, mut at) = (0u32, t as i32);
+                    while at >= 0 {
+                        (bits, at) = (bits | 1 << at, ps[at as usize]);
+                    }
+                    bits as i32
+                })
+            })
             .collect();
         let pos: Vec<i32> = pos.into_iter().map(|p| p + self.shift).collect();
         let (pos, pos_shape) = match self.planes {
@@ -202,7 +269,7 @@ impl Run {
         let slots: Vec<i32> = seqs.iter().map(|p| p.slot).collect();
         let state_lens: Vec<i32> = seqs.iter().map(|p| p.tokens.len() as i32).collect();
         let n = seqs.len() as i64;
-        let parts: [(&[i32], Vec<i64>); 11] = [
+        let parts: [(&[i32], Vec<i64>); 12] = [
             (&tokens, vec![rows]),
             (&pos, pos_shape),
             (&slot_ids, vec![rows]),
@@ -213,6 +280,7 @@ impl Run {
             (&all, vec![rows]),
             (&slots, vec![n]),
             (&state_lens, vec![n]),
+            (&mask, vec![mask.len() as i64]),
             (&[], vec![0]),
         ];
         let mut at = 0;
@@ -235,6 +303,7 @@ impl Run {
             logits_rows: t[7],
             attn_splits: self.splits,
             check: self.check,
+            tree_mask: self.tree.as_ref().map(|_| t[10]),
         };
         let batch_state = StateBatch {
             slots: t[8],
@@ -684,11 +753,18 @@ fn a_copied_slot_runs_on_as_its_source() {
 /// grow stops at the room and is refused while a check is begun.
 #[test]
 fn a_grown_state_runs_on_as_before() {
-    for (arch, name) in [(Arch::Qwen35Moe, "q35-grow"), (Arch::Qwen4, "q4-grow")] {
+    for (arch, name, fold) in [
+        (Arch::Qwen35Moe, "q35-grow", true),
+        (Arch::Qwen35Moe, "q35-grow-spares", false),
+        (Arch::Qwen4, "q4-grow", false),
+    ] {
         let path = model_file(arch, name);
         let dev = Device::open(CPU).unwrap();
         let (mut a, mut b) = (Run::new(&path, &dev, 2), Run::new(&path, &dev, 2));
         std::fs::remove_file(&path).unwrap();
+        if !fold {
+            (a, b) = (a.unfolded(), b.unfolded());
+        }
         let (p, g, q) = (tokens(10, 11), tokens(4, 12), tokens(6, 13));
         for run in [&mut a, &mut b] {
             run.sequence(0, &p, 10);
@@ -699,7 +775,8 @@ fn a_grown_state_runs_on_as_before() {
         let state = |run: &Run, slot| run.model.state_bytes(&run.s, slot).unwrap();
         let before = [state(&a, 0), state(&a, 1)];
         let slot = before[0].len() as u64;
-        let spares = u64::from(Transformer::CHECK_SLOTS);
+        // A folding load holds no spares.
+        let spares = u64::from(if fold { 0 } else { Transformer::CHECK_SLOTS });
         // The new buffers hold the spares too: a byte short of a third slot grows nothing, room for
         // it grows 3 of the 6 asked.
         let grow = |run: &mut Run, want, room| run.model.grow_state(&run.s, want, room);
@@ -803,20 +880,28 @@ fn check(run: &mut Run, at: i32, guess: &[i32], kept: usize, beside: &[Part]) ->
 /// A check step rewound to its first `kept` rows (every `kept` of every length up to 8) leaves the
 /// state, recurrent and conv, as those rows alone would: the logits after it match a run that never
 /// saw the other rows, bit for bit, through a second check on the rewound slot and decode steps
-/// that move it home.
+/// that move it home. Checks that fold and checks that snapshot into spares alike.
 #[test]
 fn a_check_rewinds_to_its_kept_rows() {
-    // Qwen 4: its n-gram conv rewinds too.
-    for (arch, name) in [(Arch::Qwen35Moe, "q35-check"), (Arch::Qwen4, "q4-check")] {
-        check_rewinds(arch, name);
+    // Qwen 4: its n-gram conv rewinds too (it never folds).
+    for (arch, name, fold) in [
+        (Arch::Qwen35Moe, "q35-check", true),
+        (Arch::Qwen35Moe, "q35-check-spares", false),
+        (Arch::Qwen4, "q4-check", false),
+    ] {
+        check_rewinds(arch, name, fold);
     }
 }
 
-fn check_rewinds(arch: Arch, name: &str) {
+fn check_rewinds(arch: Arch, name: &str, fold: bool) {
     let path = model_file(arch, name);
     let dev = Device::open(CPU).unwrap();
     let mut run = Run::new(&path, &dev, 2);
     std::fs::remove_file(&path).unwrap();
+    if !fold {
+        run = run.unfolded();
+    }
+    assert_eq!(run.model.tree_checks(), fold, "{name}");
     let (p, g, next) = (tokens(10, 5), tokens(8, 6), tokens(5, 7));
     for rows in 1..=8 {
         for kept in 1..=rows {
@@ -840,6 +925,88 @@ fn check_rewinds(arch: Arch, name: &str) {
                 got.extend(run.step(&[Part::decode(0, at + i as i32, t)]));
             }
             same(&want, &got, &what);
+        }
+    }
+}
+
+/// A draft tree of 6 rows (rows 1 and 3 children of row 0, 2 and 5 of row 1, 4 of row 3) checked in
+/// one step: each row's logits are its branch's alone, bit for bit, on the hybrid (whose checks
+/// fold) and on an attention model. Kept to any branch, with its KV moved to its positions
+/// (`ops::kv_copy`, as the engine moves it), the sequence then answers as a run that only saw that
+/// branch, through a prefill chunk (on the hybrid a check of 3 rows that keeps 2) and decode steps.
+/// A hybrid whose checks do not fold refuses the tree.
+#[test]
+fn a_tree_check_keeps_any_branch() {
+    const PARENTS: [i32; 6] = [-1, 0, 1, 0, 3, 1];
+    let branch = |t: usize| {
+        let mut path = vec![t as u32];
+        while PARENTS[path[0] as usize] >= 0 {
+            path.insert(0, PARENTS[path[0] as usize] as u32);
+        }
+        path
+    };
+    for (arch, name) in [(Arch::Qwen35Moe, "q35-tree"), (Arch::Qwen3, "q3-tree")] {
+        let path = model_file(arch, name);
+        let dev = Device::open(CPU).unwrap();
+        let mut run = Run::new(&path, &dev, 2);
+        let hybrid = arch.hybrid();
+        if hybrid {
+            let mut chains = Run::new(&path, &dev, 2).unfolded();
+            let m = &mut chains.model;
+            assert_eq!(
+                m.begin_tree_check(&chains.s, 0, &PARENTS),
+                Err(KError::Unsupported)
+            );
+        }
+        std::fs::remove_file(&path).unwrap();
+        let (p, g, next) = (tokens(10, 21), tokens(6, 22), tokens(5, 23));
+        for t in 0..PARENTS.len() {
+            let keep = branch(t);
+            let what = format!("{name}: row {t}'s branch {keep:?}");
+            let kept: Vec<i32> = keep.iter().map(|&r| g[r as usize]).collect();
+            let at = 10 + keep.len() as i32;
+            // Slot 1 runs only the branch, then the next tokens: 3 as a check that keeps 2, then
+            // decode steps.
+            if hybrid {
+                run.model.reset_state(&run.s, 1).unwrap();
+            }
+            run.sequence(1, &p, 10);
+            let mut want = run.step(&[Part::prefill(1, 10, &kept)]);
+            want.extend(run.step(&[Part::prefill(1, at, &next[..2])]));
+            for (i, &n) in next.iter().enumerate().skip(2) {
+                want.extend(run.step(&[Part::decode(1, at + i as i32, n)]));
+            }
+            if hybrid {
+                run.model.reset_state(&run.s, 0).unwrap();
+            }
+            run.sequence(0, &p, 10);
+            if hybrid {
+                run.model.begin_tree_check(&run.s, 0, &PARENTS).unwrap();
+            }
+            (run.check, run.tree) = (true, Some(PARENTS.to_vec()));
+            let rows = run.step(&[Part::prefill(0, 10, &g)]);
+            (run.check, run.tree) = (false, None);
+            for (i, &r) in keep.iter().enumerate() {
+                same(&want[i..=i], &rows[r as usize..=r as usize], &what);
+            }
+            if hybrid {
+                run.model.end_tree_check(&run.s, 0, &keep).unwrap();
+            }
+            // The kept rows' K and V to positions 10.., where they are not already.
+            let moved: Vec<(i32, i32)> = (keep.iter().enumerate())
+                .map(|(i, &r)| (10 + r as i32, 10 + i as i32))
+                .filter(|(f, t)| f != t)
+                .collect();
+            run.kv_move(0, &moved);
+            // The hybrid checks again (a chain); the attention model only prefills.
+            let mut got = match hybrid {
+                true => check(&mut run, at, &next[..3], 2, &[])[..2].to_vec(),
+                false => run.step(&[Part::prefill(0, at, &next[..2])]),
+            };
+            for (i, &n) in next.iter().enumerate().skip(2) {
+                got.extend(run.step(&[Part::decode(0, at + i as i32, n)]));
+            }
+            same(&want[keep.len()..], &got, &what);
         }
     }
 }
@@ -876,19 +1043,28 @@ fn a_check_beside_another_sequence() {
 
 /// Two sequences check in one step and rewind apart: each to its own kept rows, every pair of kept
 /// counts. Each then answers as a run that only saw its kept rows, through decode steps of both
-/// that move them home, bit for bit; the spares all come back.
+/// that move them home, bit for bit; the spares all come back. Folding and not.
 #[test]
 fn two_checks_in_one_step_rewind_apart() {
-    let path = model_file(Arch::Qwen35Moe, "q35-two-checks");
+    for fold in [true, false] {
+        two_checks_rewind_apart(fold);
+    }
+}
+
+fn two_checks_rewind_apart(fold: bool) {
+    let path = model_file(Arch::Qwen35Moe, &format!("q35-two-checks-{fold}"));
     let dev = Device::open(CPU).unwrap();
     let mut run = Run::new(&path, &dev, 4);
     std::fs::remove_file(&path).unwrap();
+    if !fold {
+        run = run.unfolded();
+    }
     let (pa, pb) = (tokens(10, 13), tokens(7, 14));
     let (ga, gb, next) = (tokens(4, 15), tokens(5, 16), tokens(3, 17));
     let free = run.model.check_spares_free();
     for ka in 1..=ga.len() {
         for kb in 1..=gb.len() {
-            let what = format!("{ka} and {kb} kept");
+            let what = format!("folding {fold}: {ka} and {kb} kept");
             // Slots 2 and 3 run only what slots 0 and 1 keep, as prefill chunks.
             let (aa, ab) = (10 + ka as i32, 7 + kb as i32);
             for slot in 0..4 {
@@ -986,12 +1162,19 @@ fn two_checks_match_alone(run: &mut Run, what: &str) {
 
 #[test]
 fn two_checks_in_one_step_match_alone() {
-    for arch in [Arch::Qwen35, Arch::Qwen35Moe] {
-        let what = format!("{arch:?}");
-        let path = model_file(arch, &format!("q35-two-alone-{what}"));
+    for (arch, fold) in [
+        (Arch::Qwen35, true),
+        (Arch::Qwen35, false),
+        (Arch::Qwen35Moe, true),
+    ] {
+        let what = format!("{arch:?} folding {fold}");
+        let path = model_file(arch, &format!("q35-two-alone-{arch:?}-{fold}"));
         let dev = Device::open(CPU).unwrap();
         let mut run = Run::new(&path, &dev, 4);
         std::fs::remove_file(&path).unwrap();
+        if !fold {
+            run = run.unfolded();
+        }
         two_checks_match_alone(&mut run, &what);
     }
 }
@@ -1007,14 +1190,21 @@ fn two_checks_on_a_device() {
 }
 
 /// Checks share the spares, one a check whatever its rows: once they are all taken another check
-/// is refused and takes nothing, and a check of one row, which never rewinds, needs none.
+/// is refused and takes nothing, and a check of one row, which never rewinds, needs none. Folding
+/// checks take none: every slot checks at once.
 #[test]
 fn checks_share_the_spares() {
     let path = model_file(Arch::Qwen35, "q35-spares");
     let dev = Device::open(CPU).unwrap();
     let spares = Transformer::CHECK_SLOTS;
-    let mut run = Run::new(&path, &dev, spares + 1);
+    let mut folding = Run::new(&path, &dev, spares + 1);
+    let mut run = Run::new(&path, &dev, spares + 1).unfolded();
     std::fs::remove_file(&path).unwrap();
+    let (m, s) = (&mut folding.model, &folding.s);
+    assert_eq!(m.check_spares_free(), None);
+    for slot in 0..=spares {
+        m.begin_check(s, slot, Transformer::CHECK_ROWS).unwrap();
+    }
     let (m, s) = (&mut run.model, &run.s);
     assert_eq!(m.check_spares_free(), Some(spares));
     m.begin_check(s, 0, Transformer::CHECK_ROWS).unwrap();
@@ -1059,12 +1249,20 @@ fn rewinds_match_decode(run: &mut Run, what: &str) {
 
 #[test]
 fn a_rewound_check_is_decode_bit_for_bit() {
-    for arch in [Arch::Qwen35, Arch::Qwen35Moe, Arch::Qwen4] {
-        let what = format!("{arch:?}");
-        let path = model_file(arch, &format!("q35-rewind-{what}"));
+    for (arch, fold) in [
+        (Arch::Qwen35, true),
+        (Arch::Qwen35, false),
+        (Arch::Qwen35Moe, true),
+        (Arch::Qwen4, false),
+    ] {
+        let what = format!("{arch:?} folding {fold}");
+        let path = model_file(arch, &format!("q35-rewind-{arch:?}-{fold}"));
         let dev = Device::open(CPU).unwrap();
         let mut run = Run::new(&path, &dev, 2);
         std::fs::remove_file(&path).unwrap();
+        if !fold {
+            run = run.unfolded();
+        }
         rewinds_match_decode(&mut run, &what);
     }
 }
@@ -1783,9 +1981,9 @@ fn hybrid_bytes_counts_what_the_load_takes() {
     // Layer 0's f32 alpha (its beta is quantized) and both layers' shared-expert gates.
     let side = 2 * GDN_V_HEADS * D + 2 * 2 * D;
     let dq = 2 * D * ((2 * qd).max(ch) - qd.max(D));
-    // The 3 slots; the route of a step's slots and snapshots.
+    // The 3 slots; the route of a step's slots, snapshots, parents and kept rows.
     let slots = 3;
-    let route = 4 * 2 * rows;
+    let route = 4 * 4 * rows;
     let one = bytes(Arch::Qwen35Moe, &[], 3).unwrap();
     assert_eq!(one, scratch + slots * slot + side + dq + route);
     let two = bytes(Arch::Qwen35Moe, &[("full_attention_interval", 3)], 3).unwrap();
@@ -1797,8 +1995,8 @@ fn hybrid_bytes_counts_what_the_load_takes() {
     };
     // The spares, at most CHECK_SLOTS, and the record of a step's layer inputs: 64 rows of the
     // one recurrent layer's f16 conv input and f32 alpha and beta (to 256 bytes), then the
-    // replay's three i32 tables of 64.
-    let record = (2 * 64 * ch + 2 * 4 * 64 * GDN_V_HEADS).next_multiple_of(256) + 3 * 4 * 64;
+    // replay's four i32 tables of 64.
+    let record = (2 * 64 * ch + 2 * 4 * 64 * GDN_V_HEADS).next_multiple_of(256) + 4 * 4 * 64;
     assert_eq!(spares(Arch::Qwen35Moe, 4), 4 * slot + record);
     let most = u64::from(Transformer::CHECK_SLOTS);
     assert_eq!(spares(Arch::Qwen35Moe, 9), most * slot + record);
@@ -1823,7 +2021,7 @@ fn hybrid_bytes_counts_what_the_load_takes() {
     // Its spares hold whole slots, and its record a step's conv inputs past the layers'.
     assert_eq!(spares(Arch::Qwen4, 4) - spares(Arch::Qwen4, 3), slot);
     let conv_inputs = 2 * 64 * tiny::HC * D;
-    assert!(spares(Arch::Qwen4, 1) - slot >= conv_inputs + 3 * 4 * 64);
+    assert!(spares(Arch::Qwen4, 1) - slot >= conv_inputs + 4 * 4 * 64);
 }
 
 /// Some row of `a` and `b` differs.

@@ -947,6 +947,7 @@ fn qwen_image_oracle() {
                 logits_rows: t(6 * m + blocks + 2, &[m]),
                 attn_splits: 0,
                 check: false,
+                tree_mask: None,
             };
             let state = larch_model::StateBatch {
                 slots: t(7 * m + blocks + 2, &[1]),

@@ -5853,6 +5853,7 @@ impl Engine {
             logits_rows: t(7)?,
             attn_splits: splits,
             check: as_check,
+            tree_mask: None,
         };
         let mc = loaded.model.config();
         let (vocab, d_model) = (mc.vocab, mc.d_model as usize);
@@ -11374,6 +11375,18 @@ mod tests {
             /// The clock [`engine_chats`] gives its engine, where a test sets one.
             static CLOCK: std::cell::RefCell<Option<Arc<AtomicU64>>> =
                 const { std::cell::RefCell::new(None) };
+            /// [`engine_chats`]' hybrids snapshot their checks into spares, as on a backend without
+            /// the tree ops ([`Transformer::set_check_fold`]), where a test sets it
+            /// ([`unfolded_if`]).
+            static UNFOLDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+
+        /// `f` with [`engine_chats`]' hybrids checking into spares where `on`.
+        fn unfolded_if<T>(on: bool, f: impl FnOnce() -> T) -> T {
+            UNFOLDED.set(on);
+            let out = f();
+            UNFOLDED.set(false);
+            out
         }
 
         /// [`engine_on`] with `chats` [`EngineOptions::guess_chats`].
@@ -11397,7 +11410,7 @@ mod tests {
                 false => tiny::gguf(arch, 3),
             };
             std::fs::write(&path, file).unwrap();
-            let p = path.clone();
+            let (p, fold) = (path.clone(), !UNFOLDED.get());
             let load = Box::new(move |dev: &_, s: &_, rows| {
                 let mut m = match mtp {
                     true => Transformer::load_mtp(&p, dev, s, rows, Default::default())?,
@@ -11405,6 +11418,7 @@ mod tests {
                 };
                 if arch.hybrid() {
                     m.alloc_state(s, 8)?;
+                    m.set_check_fold(fold);
                 }
                 Ok(match refuse {
                     true => Box::new(Refuses(m)) as Box<dyn Model>,
@@ -13123,19 +13137,24 @@ mod tests {
                 let reqs = prompts(seed);
                 let (plain, _) = run(Arch::Qwen35, false, 0, Box::new(PromptLookup), &reqs);
                 let refs = refs(&reqs, &plain);
-                let (mut e, h) = engine_chats(
-                    CPU,
-                    0,
-                    Arch::Qwen35,
-                    8,
-                    Box::new(Oracle(refs, seed)),
-                    0,
-                    false,
-                    None,
-                )
+                // Checks that fold take no spare: the guessing chats alone hold them to one.
+                let fold = seed == 0;
+                let (mut e, h) = unfolded_if(!fold, || {
+                    engine_chats(
+                        CPU,
+                        0,
+                        Arch::Qwen35,
+                        8,
+                        Box::new(Oracle(refs, seed)),
+                        0,
+                        false,
+                        None,
+                    )
+                })
                 .unwrap();
                 let model = &e.loaded.as_ref().unwrap().model;
-                assert_eq!(model.check_spares_free(), Some(1));
+                let spares = (!fold).then_some(1);
+                assert_eq!(model.check_spares_free(), spares, "{seed}");
                 let hs: Vec<_> = reqs.iter().map(|r| h.submit(r.clone()).unwrap()).collect();
                 let outs = drive(&mut e, &hs);
                 same(&outs, &plain);
@@ -14186,11 +14205,14 @@ mod tests {
         /// A guessing hybrid where every chat checks holds a spare state slot for each row its
         /// checks try past the first, never more than [`Transformer::CHECK_SLOTS`] (one a guessing
         /// chat, see [`state_spares`]), and a check takes one whatever its rows,
-        /// up to [`Transformer::CHECK_ROWS`]: 3 guesses hold 4 spares, 8 hold the most.
+        /// up to [`Transformer::CHECK_ROWS`]: 3 guesses hold 4 spares, 8 hold the most. (Where
+        /// checks fold, on a backend with the tree ops, it holds none.)
         #[test]
         fn a_guessing_hybrid_check_takes_one_spare() {
             for (guesses, spares) in [(3, 4), (8, Transformer::CHECK_SLOTS)] {
-                let (mut e, _h) = engine(Arch::Qwen35, guesses, Box::new(PromptLookup), 0, false);
+                let (mut e, _h) = unfolded_if(true, || {
+                    engine(Arch::Qwen35, guesses, Box::new(PromptLookup), 0, false)
+                });
                 let model = &mut e.loaded.as_mut().unwrap().model;
                 assert_eq!(model.check_spares_free(), Some(spares), "{guesses}");
                 let rows = Transformer::CHECK_ROWS;

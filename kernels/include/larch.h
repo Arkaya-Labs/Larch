@@ -17,7 +17,7 @@
  * stream returns, or larch_event_sync on an event recorded on it after the download, and holds the
  * data once that returns LARCH_OK (a backend may finish earlier, never later).
  *
- * ABI 3 to 6 add entries a backend may lack: it then answers a call LARCH_ERR_UNSUPPORTED, after the
+ * ABI 3 to 7 add entries a backend may lack: it then answers a call LARCH_ERR_UNSUPPORTED, after the
  * same argument checks as every backend (so a malformed call is still INVALID_ARG). The CPU devices
  * have them all. */
 #ifndef LARCH_H
@@ -29,7 +29,7 @@
 extern "C" {
 #endif
 
-#define LARCH_ABI_VERSION 6
+#define LARCH_ABI_VERSION 7
 
 typedef enum {
   LARCH_OK = 0,
@@ -379,6 +379,12 @@ larch_status larch_add(larch_stream*, const larch_tensor* a_f32, const larch_ten
  * n_kv_heads, head_dim]. slots_i32: i32 [rows]. */
 larch_status larch_kv_write(larch_stream*, const larch_tensor* k, const larch_tensor* v,
                               const larch_tensor* slots_i32, const larch_kv_pool* pool);
+/* ABI 7: copies the K and V of slot from_i32[i] to slot to_i32[i] at every one of the pool's n_layers
+ * layers (its layer is checked as by every op, and names none), byte for byte, for each i: a draft tree's
+ * kept branch moved to its positions. from_i32, to_i32: i32 [n]; every slot in range, no slot named twice
+ * in to_i32 and none named in both (a slot copied onto itself is the caller's to skip). */
+larch_status larch_kv_copy(larch_stream*, const larch_tensor* from_i32, const larch_tensor* to_i32,
+                             const larch_kv_pool* pool);
 /* Attention, all three ops: per head, softmax(scale * q k^T) v over the pool's layer. q: f16 [rows,
  * n_heads, head_dim], head_dim the pool's, n_heads a multiple of n_kv_heads; q head h reads kv head
  * h / (n_heads / n_kv_heads) (GQA). out: f16, q's shape. Positions are read from the pool, so
@@ -530,6 +536,24 @@ larch_status larch_gdn(larch_stream*, const larch_tensor* qkv, const larch_tenso
                          const larch_gdn_state* state, const larch_tensor* slots_i32,
                          const larch_tensor* q_lens_i32, const larch_tensor* snap_slots_or_null,
                          const larch_tensor* out);
+/* ABI 7, the two ops over a tree of rows per sequence (a draft tree's check), which write a slot only where
+ * asked: each takes the arguments of its op above but snap_slots, under its checks, then parents_i32 (i32
+ * [rows]): row t of a sequence follows that sequence's row parents_i32[r] (with -1 <= it < t), or the
+ * slot's state for -1, in place of row t - 1. Every row's output is then the op's on the rows of its
+ * branch alone (its ancestors from the root in order, then itself), bit for bit on the same device;
+ * parents t - 1 (a chain) give the op's outputs. keeps_i32_or_null (i32 [seqs], NULL for all -1): with
+ * -1 <= keeps_i32[s] < q_lens_i32[s], sequence s's slot then holds the op's state after the rows of its row
+ * keeps_i32[s]'s branch, else (-1) it keeps the state it had. So a check runs its rows writing nothing,
+ * and keeps a branch by running its recorded rows again with that branch's last row kept. */
+larch_status larch_gdn_conv_tree(larch_stream*, const larch_tensor* x, const larch_tensor* w,
+                                   const larch_gdn_state* state, const larch_tensor* slots_i32,
+                                   const larch_tensor* q_lens_i32, const larch_tensor* parents_i32,
+                                   const larch_tensor* keeps_i32_or_null, const larch_tensor* out);
+larch_status larch_gdn_tree(larch_stream*, const larch_tensor* qkv, const larch_tensor* alpha,
+                              const larch_tensor* beta, const larch_tensor* dt_bias, const larch_tensor* a, float eps,
+                              const larch_gdn_state* state, const larch_tensor* slots_i32,
+                              const larch_tensor* q_lens_i32, const larch_tensor* parents_i32,
+                              const larch_tensor* keeps_i32_or_null, const larch_tensor* out);
 
 /* Fused layer entries (ABI 4): each is a sequence of the ops above in one call, for one- and few-row decode.
  * Each takes exactly the arguments of its sequence's ops, under their checks, and gives the bytes of that

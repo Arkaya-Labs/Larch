@@ -1094,6 +1094,9 @@ pub struct Transformer {
     check: std::cell::Cell<bool>,
     /// [`crate::exact_checks`] for this device at load: a check step takes the exact kernels.
     exact_checks: bool,
+    /// A hybrid's checks fold where the backend can (`LARCH_CHECK_FOLD`, on unless `0`;
+    /// [`Transformer::set_check_fold`]).
+    fold_checks: bool,
     /// Rows a check step's mmvq_id takes at a time on this device ([`ID_ROWS`], [`METAL_ID_ROWS`]).
     id_rows: i64,
     /// A check step's own kernels ran once on this backend ([`Transformer::probe_check`]).
@@ -2744,6 +2747,7 @@ impl Transformer {
             arch_code: props.arch_code,
             check: std::cell::Cell::new(false),
             exact_checks: crate::exact_checks(props.backend),
+            fold_checks: std::env::var("LARCH_CHECK_FOLD").map_or(true, |v| v != "0"),
             id_rows: match props.backend {
                 Backend::Metal => METAL_ID_ROWS,
                 _ => ID_ROWS,
@@ -4164,7 +4168,9 @@ impl Model for Transformer {
     }
 
     fn check_spares_free(&self) -> Option<u32> {
-        self.states.as_ref().map(qwen35::States::spares_free)
+        // A folding load's checks take no spare: no count.
+        let st = self.states.as_ref().filter(|st| !st.folds());
+        st.map(qwen35::States::spares_free)
     }
 
     fn begin_check(&mut self, _s: &Stream, slot: u32, rows: u32) -> Result<(), KError> {
@@ -4173,6 +4179,19 @@ impl Model for Transformer {
 
     fn end_check(&mut self, s: &Stream, slot: u32, kept: u32) -> Result<(), KError> {
         self.check_end(s, slot, kept)
+    }
+
+    fn tree_checks(&self) -> bool {
+        self.states.as_ref().is_some_and(qwen35::States::folds)
+    }
+
+    fn begin_tree_check(&mut self, _s: &Stream, slot: u32, parents: &[i32]) -> Result<(), KError> {
+        let rows = u32::try_from(parents.len()).map_err(|_| KError::InvalidArg)?;
+        self.tree_check_begin(slot, rows, parents.to_vec())
+    }
+
+    fn end_tree_check(&mut self, s: &Stream, slot: u32, path: &[u32]) -> Result<(), KError> {
+        self.check_end_path(s, slot, path)
     }
 
     fn route_table(&mut self, s: &Stream, slots: &[i32], lens: &[i32]) -> Result<(), KError> {
@@ -4623,8 +4642,9 @@ impl Transformer {
                     &ar,
                 )?;
             }
-            if np > 0 && b.check {
-                // Causal spans at decode's splits: each row as attn_decode of that row alone.
+            if np > 0 && (b.check || b.tree_mask.is_some()) {
+                // Causal or tree spans at decode's splits: each row as attn_decode of that row
+                // alone over its branch.
                 let table = b.block_table.rows(nd, b.prefill_q_len.shape()[0])?;
                 let (qr, ar) = (q.rows(nd, np)?, attn.rows(nd, np)?);
                 ops::attn(
@@ -4635,6 +4655,7 @@ impl Transformer {
                     &table,
                     &b.prefill_q_start,
                     &b.prefill_q_len,
+                    b.tree_mask.as_ref(),
                     b.attn_splits,
                     *scale,
                     &ar,
@@ -4696,6 +4717,7 @@ impl Transformer {
                 &table,
                 &b.prefill_q_start,
                 &b.prefill_q_len,
+                b.tree_mask.as_ref(),
                 b.attn_splits,
                 1.0,
                 &out.rows(nd, np)?,
@@ -4877,6 +4899,15 @@ impl Transformer {
         let four = matches!(b.positions.shape(), &[r, 4] if r == rows) && c.rope.sections.is_some();
         if rows != nd + np || rows > self.max_rows || b.positions.shape().len() > 1 && !four {
             return Err(KError::InvalidArg);
+        }
+        // A tree's mask covers the prefill rows; Qwen 4's sparse layers take no mask.
+        if let Some(m) = &b.tree_mask {
+            if m.shape() != [np] {
+                return Err(KError::InvalidArg);
+            }
+            if self.q4.is_some() {
+                return Err(KError::Unsupported);
+            }
         }
         // The taps' layers, dtypes and shapes are checked before the first op; row values are not.
         // ponytail: Qwen 4 taps only its final streams, the MTP block's input; tap its layers' streams
@@ -6277,6 +6308,7 @@ mod tests {
             logits_rows: t(6),
             attn_splits: 0,
             check: false,
+            tree_mask: None,
         };
         let kv_bytes = u64::from(tiny::LAYERS) * 4 * 16 * tiny::KV_HEADS * tiny::HEAD_DIM * 2;
         let (k, v) = (
@@ -6334,6 +6366,7 @@ mod tests {
             logits_rows: t(7),
             attn_splits: 0,
             check: false,
+            tree_mask: None,
         };
         let n = ints[7].0.len();
         let out = Buffer::alloc(dev, (n * tiny::VOCAB as usize * 4) as u64)?;

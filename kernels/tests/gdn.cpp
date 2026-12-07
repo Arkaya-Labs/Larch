@@ -354,6 +354,131 @@ static void minus_one_snaps_are_no_snaps() {
   CHECK(run(nullptr) == run(&none));
 }
 
+// The tree entries: a sequence A of 6 rows in slot 2 as a tree (rows 1 and 3 children of the root, 2 and 5 of
+// row 1, 4 of row 3) beside a chain B of 2 rows in slot 0. Every row's outputs equal both ops on that row's branch
+// alone, from the same state, bit for bit. Without keeps every slot keeps its state; a kept row leaves its slot the
+// state its branch alone leaves. Parents of a chain give the ops' outputs, and with each last row kept their state.
+// Then the checks the tree entries add.
+static void tree_is_its_branches() {
+  constexpr int64_t R = 8;
+  const std::vector<int32_t> slot = {2, 0}, len = {6, 2};
+  const std::vector<int32_t> parent = {-1, 0, 1, 0, 3, 1, -1, 0}, chain = {-1, 0, 1, 2, 3, 4, -1, 0};
+  const bytes c0 = halves(size_t(2 * SLOTS * CONV), g), x = halves(R * CH, g), qkv = halves(R * CH, g);
+  const std::vector<float> w = uniform(CH * KERN, -1, 1), m0 = uniform(2 * SLOTS * SSM, -0.5f, 0.5f);
+  const std::vector<float> alpha = uniform(R * VH, -3, 3), beta = uniform(R * VH, -2, 2), dt = uniform(VH, -1, 1);
+  std::vector<float> a = uniform(VH, -1, 1);
+  for (float& e : a) e = -std::exp(e);
+  const larch_tensor wt = f32({CH, KERN}, w), dtt = f32({VH}, dt), aa = f32({VH}, a);
+  struct result {
+    bytes conv_out, out, conv, ssm;
+  };
+  // Rows `rows` (indices into the inputs above) as sequences of `lens` in `slots`, through one call of each op:
+  // the tree entries with `parents`, else the ops themselves.
+  const auto run = [&](const std::vector<int64_t>& rows, const std::vector<int32_t>& slots,
+                       const std::vector<int32_t>& lens, const std::vector<int32_t>* parents,
+                       const std::vector<int32_t>* keeps = nullptr) {
+    const int64_t n = int64_t(rows.size());
+    bytes xs, qs;
+    std::vector<float> as, bs;
+    for (const int64_t r : rows) {
+      xs.insert(xs.end(), &x[size_t(r * CH * 2)], &x[size_t((r + 1) * CH * 2)]);
+      qs.insert(qs.end(), &qkv[size_t(r * CH * 2)], &qkv[size_t((r + 1) * CH * 2)]);
+      as.insert(as.end(), &alpha[size_t(r * VH)], &alpha[size_t((r + 1) * VH)]);
+      bs.insert(bs.end(), &beta[size_t(r * VH)], &beta[size_t((r + 1) * VH)]);
+    }
+    larch_gdn_state s = state(c0, m0);
+    const larch_tensor xt = tensor(LARCH_F16, {n, CH}, xs.data(), xs.size()),
+                       qt = tensor(LARCH_F16, {n, CH}, qs.data(), qs.size()), at = f32({n, VH}, as),
+                       bt = f32({n, VH}, bs), sl = i32({int64_t(slots.size())}, slots),
+                       ln = i32({int64_t(lens.size())}, lens);
+    const larch_tensor co = tensor(LARCH_F16, {n, CH}, nullptr, size_t(n * CH * 2)),
+                       out = tensor(LARCH_F16, {n, VH * HD}, nullptr, size_t(n * VH * HD * 2));
+    if (parents) {
+      const larch_tensor pa = i32({n}, *parents);
+      larch_tensor kp{};
+      if (keeps) kp = i32({int64_t(keeps->size())}, *keeps);
+      OK(larch_gdn_conv_tree(st, &xt, &wt, &s, &sl, &ln, &pa, keeps ? &kp : nullptr, &co));
+      OK(larch_gdn_tree(st, &qt, &at, &bt, &dtt, &aa, 1e-6f, &s, &sl, &ln, &pa, keeps ? &kp : nullptr, &out));
+    } else {
+      OK(larch_gdn_conv(st, &xt, &wt, &s, &sl, &ln, nullptr, &co));
+      OK(larch_gdn(st, &qt, &at, &bt, &dtt, &aa, 1e-6f, &s, &sl, &ln, nullptr, &out));
+    }
+    return result{fetch(co.buf, size_t(n * CH * 2)), fetch(out.buf, size_t(n * VH * HD * 2)),
+                  fetch(s.conv, c0.size()), fetch(s.ssm, m0.size() * 4)};
+  };
+  const auto row = [](const bytes& b, int64_t r, int64_t width) {
+    return bytes(&b[size_t(r * width * 2)], &b[size_t((r + 1) * width * 2)]);
+  };
+  // Slot `slot`'s layer-1 state of a result, as bytes: conv rows, then the matrices.
+  const auto of = [](const result& r, int32_t slot) {
+    bytes v(&r.conv[size_t((SLOTS + slot) * CONV * 2)], &r.conv[size_t((SLOTS + slot + 1) * CONV * 2)]);
+    v.insert(v.end(), &r.ssm[size_t((SLOTS + slot) * SSM * 4)], &r.ssm[size_t((SLOTS + slot + 1) * SSM * 4)]);
+    return v;
+  };
+  const std::vector<int64_t> all = {0, 1, 2, 3, 4, 5, 6, 7};
+  const result tree = run(all, slot, len, &parent);
+  const bytes m0b(reinterpret_cast<const uint8_t*>(m0.data()), reinterpret_cast<const uint8_t*>(m0.data() + m0.size()));
+  CHECK(tree.conv == c0 && tree.ssm == m0b);
+  // B, a chain beside A, as the ops alone.
+  const result b = run({6, 7}, {0}, {2}, nullptr);
+  CHECK(row(b.conv_out, 1, CH) == row(tree.conv_out, 7, CH) && row(b.out, 1, VH * HD) == row(tree.out, 7, VH * HD));
+  // Each row of A along its branch, alone: its last row's outputs, and its state where that row is kept (beside B's
+  // last row kept, and B's first).
+  const std::vector<std::vector<int64_t>> branches = {{0}, {0, 1}, {0, 1, 2}, {0, 3}, {0, 3, 4}, {0, 1, 5}};
+  const result b1 = run({6}, {0}, {1}, nullptr);
+  for (size_t t = 0; t < branches.size(); ++t) {
+    const std::vector<int64_t>& br = branches[t];
+    const result alone = run(br, {2}, {int32_t(br.size())}, nullptr);
+    const int64_t last = int64_t(br.size()) - 1;
+    CHECK(row(alone.conv_out, last, CH) == row(tree.conv_out, int64_t(t), CH));
+    CHECK(row(alone.out, last, VH * HD) == row(tree.out, int64_t(t), VH * HD));
+    const std::vector<int32_t> keeps = {int32_t(t), int32_t(t % 2)};
+    const result kept = run(all, slot, len, &parent, &keeps);
+    CHECK(kept.conv_out == tree.conv_out && kept.out == tree.out);
+    CHECK(of(kept, 2) == of(alone, 2) && of(kept, 0) == of(t % 2 ? b : b1, 0));
+  }
+  // Keeps of -1 leave the state; a chain's parents with its last rows kept are the ops, every byte.
+  const std::vector<int32_t> none = {-1, -1}, lasts = {5, 1};
+  const result unkept = run(all, slot, len, &parent, &none);
+  CHECK(unkept.out == tree.out && unkept.conv == c0 && unkept.ssm == m0b);
+  const result line = run(all, slot, len, &chain), ops = run(all, slot, len, nullptr);
+  CHECK(line.conv_out == ops.conv_out && line.out == ops.out && line.conv == c0 && line.ssm == m0b);
+  const result whole = run(all, slot, len, &chain, &lasts);
+  CHECK(whole.conv_out == ops.conv_out && whole.out == ops.out && whole.conv == ops.conv && whole.ssm == ops.ssm);
+
+  // Parents: of the wrong dtype, length or rank, or null (every device), and in device values (the reference): a
+  // row's parent at or past itself, or below -1.
+  larch_gdn_state s = state(c0, m0);
+  const larch_tensor xt = tensor(LARCH_F16, {R, CH}, x.data(), x.size()), at = f32({R, VH}, alpha),
+                     bt = f32({R, VH}, beta), sl = i32({2}, slot), ln = i32({2}, len),
+                     co = tensor(LARCH_F16, {R, CH}, nullptr, R * CH * 2),
+                     out = tensor(LARCH_F16, {R, VH * HD}, nullptr, R * VH * HD * 2);
+  std::vector<larch_tensor> bad = {f32({R}, std::vector<float>(R, 0)), i32({R - 1}, {-1, 0, 1, 0, 3, 1, -1}),
+                                   i32({R, 1}, parent)};
+  if (reference)
+    for (const std::vector<int32_t>& p : {std::vector<int32_t>{-1, 1, 1, 0, 3, 1, -1, 0},
+                                          std::vector<int32_t>{-1, 0, 1, 0, 3, 1, -2, 0},
+                                          std::vector<int32_t>{-1, 0, 1, 0, 3, 6, -1, 0}})
+      bad.push_back(i32({R}, p));
+  const larch_tensor pa = i32({R}, parent);
+  for (const larch_tensor& p : bad) {
+    BAD(larch_gdn_conv_tree(st, &xt, &wt, &s, &sl, &ln, &p, nullptr, &co));
+    BAD(larch_gdn_tree(st, &xt, &at, &bt, &dtt, &aa, 1e-6f, &s, &sl, &ln, &p, nullptr, &out));
+  }
+  BAD(larch_gdn_conv_tree(st, &xt, &wt, &s, &sl, &ln, nullptr, nullptr, &co));
+  BAD(larch_gdn_tree(st, &xt, &at, &bt, &dtt, &aa, 1e-6f, &s, &sl, &ln, nullptr, nullptr, &out));
+  // Keeps: of the wrong dtype or length (every device), and past or below its sequence's rows (the reference).
+  std::vector<larch_tensor> bad_keeps = {f32({2}, {0, 0}), i32({3}, {0, 0, 0})};
+  if (reference)
+    for (const std::vector<int32_t>& k : {std::vector<int32_t>{6, 0}, std::vector<int32_t>{0, 2},
+                                          std::vector<int32_t>{-2, 0}})
+      bad_keeps.push_back(i32({2}, k));
+  for (const larch_tensor& k : bad_keeps) {
+    BAD(larch_gdn_conv_tree(st, &xt, &wt, &s, &sl, &ln, &pa, &k, &co));
+    BAD(larch_gdn_tree(st, &xt, &at, &bt, &dtt, &aa, 1e-6f, &s, &sl, &ln, &pa, &k, &out));
+  }
+}
+
 // The reference, then with LARCH_TEST_GDN_GPU=1 (ctest's gdn_gpu) the same on GPU 0, which must be CUDA: else 77.
 int main() {
   OK(larch_device_open(-1, &dev));
@@ -361,6 +486,7 @@ int main() {
   conv();
   delta_rule();
   minus_one_snaps_are_no_snaps();
+  tree_is_its_branches();
   larch_device *ref = dev, *gpu = nullptr;
   larch_stream* ref_st = st;
   int rc = 0;
