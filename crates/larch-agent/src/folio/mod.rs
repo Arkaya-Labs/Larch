@@ -627,21 +627,22 @@ pub fn messages(
 
 /// The notes under an answer to a question on `docs`: that it stopped at the token limit when
 /// `cut`, one for each quote not on the page it cites (`cite::check`), and one for the numbers no
-/// document has (`cite::numbers`). The answer is never rewritten.
-pub fn notes(answer: &str, docs: &[Doc], cut: bool) -> Vec<String> {
+/// document has (`cite::numbers`), `asked` being the question the answer is to. The answer is
+/// never rewritten.
+pub fn notes(answer: &str, docs: &[Doc], asked: &str, cut: bool) -> Vec<String> {
     let mut notes = Vec::new();
     if cut {
         notes.push("_The answer stops at the token limit._".into());
     }
     notes.extend(cite::check(answer, docs, &map::labels(docs)).notes);
-    notes.extend(cite::numbers(answer, docs));
+    notes.extend(cite::numbers(answer, docs, asked));
     notes
 }
 
 /// `answer` as the chat shows and keeps it: its own text, then its notes (`notes`).
-pub fn checked(answer: &str, docs: &[Doc], cut: bool) -> String {
+pub fn checked(answer: &str, docs: &[Doc], asked: &str, cut: bool) -> String {
     std::iter::once(answer.trim().to_owned())
-        .chain(notes(answer, docs, cut))
+        .chain(notes(answer, docs, asked, cut))
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join("\n\n")
@@ -744,22 +745,42 @@ pub fn run(
     })?;
     log.write(ask_docs::turn("answer", &a, None))?;
     Ok(Pinned {
-        markdown: checked(&a.text, docs, a.finish == Finish::Length),
+        markdown: checked(&a.text, docs, question, a.finish == Finish::Length),
         results: cite::check(&a.text, docs, &map::labels(docs)).results,
         timings: a.timings,
     })
 }
+
+/// The most bytes of headings `large_note` lists, over all its documents: about 500 tokens of a
+/// context that may be 8,192. A model that knows only the documents' names searches them in the
+/// user's words, and a question worded unlike the text found nothing, while the same question
+/// after a summary, which gave the model the documents' own words, was answered.
+// ponytail: headings only, which `map::outline` finds with no model; a document with none (a
+// scan's text, a letter) still lists nothing. Give those their most telling words when a run
+// shows them searched badly.
+const OUTLINE_BYTES: usize = 2_000;
 
 /// The system prompt's line for `docs` too long to hold whole (`Route::Large`): their text is not
 /// in the prompt, so it names them and sends a question about them to the tool that can read
 /// them. ask_docs reads only attached files, so a set from links goes to read_papers with the
 /// links (#590 F5), which a chat with nothing attached still has.
 pub fn large_note(docs: &[Doc]) -> String {
+    // Each document's share of `OUTLINE_BYTES`, cut at a heading's end.
+    let share = OUTLINE_BYTES / docs.len().max(1);
     let listed: Vec<String> = (docs.iter())
         .map(|d| {
             let n = d.pages.len();
             let pages = if n == 1 { "page" } else { "pages" };
-            format!("{}. {}, {n} {pages}", d.letter(), d.name)
+            let outline = map::outline(d);
+            let outline = outline.trim_end().trim_end_matches('.');
+            let cut = match outline.len() > share {
+                true => (outline[..outline.floor_char_boundary(share)].rfind("; ")).unwrap_or(0),
+                false => outline.len(),
+            };
+            match &outline[..cut] {
+                "" => format!("{}. {}, {n} {pages}", d.letter(), d.name),
+                heads => format!("{}. {}, {n} {pages} ({heads})", d.letter(), d.name),
+            }
         })
         .collect();
     let is_link = |d: &&Doc| d.name.starts_with("http://") || d.name.starts_with("https://");
@@ -797,7 +818,8 @@ pub fn large_note(docs: &[Doc]) -> String {
         // PDF attached "I don't see any file attached" (Mac, 24 Nov).
         "These documents are attached to this chat: {}. They are too long for this computer to \
          hold whole, so their text is not in this prompt. To answer a question about them, \
-         {how}.{whole} An earlier summary may say where to look, but quote a figure as the \
+         {how}.{whole} The headings listed say what each document covers and in what words: \
+         take search terms from them. An earlier summary may say where to look, but quote a figure as the \
          documents' only from what those tools read this turn, never from memory, and say when \
          an answer comes from only the parts the tools read, not all of the documents.",
         listed.join("; ")
@@ -975,6 +997,40 @@ mod tests {
         assert!(!links.contains("ask_docs"));
         let both = large_note(&[file, link]);
         assert!(both.contains("ask_docs") && both.contains("read_papers"));
+    }
+
+    /// A large set's note lists each document's headings, so a first question can be searched in
+    /// the documents' own words, and the lists together stay within `OUTLINE_BYTES`.
+    #[test]
+    fn a_large_sets_note_lists_its_headings_within_the_budget() {
+        let text = "# Roth IRAs\n\nWho can open one.\n\n# Phase-out limits\n\nModified AGI.\n";
+        let note = large_note(&[doc_at(0, "guide.md", text)]);
+        assert!(
+            note.contains("A. guide.md, 1 page (Headings: Roth IRAs")
+                && note.contains("Phase-out limits"),
+            "{note}"
+        );
+        assert!(note.contains("take search terms from them"), "{note}");
+        // A document with no heading lists none.
+        let bare = large_note(&[doc_at(0, "letter.md", "Dear Sam.\n")]);
+        assert!(
+            bare.contains("A. letter.md, 1 page;") || bare.contains("1 page."),
+            "{bare}"
+        );
+        assert!(!bare.contains("Headings"), "{bare}");
+        let long: String = (0..200)
+            .map(|i| format!("# Heading number {i} of the long manual\n\nText.\n\n"))
+            .collect();
+        let docs: Vec<Doc> = (0..4).map(|i| doc_at(i, "manual.md", &long)).collect();
+        let listed = large_note(&docs);
+        // Against the same set with no headings: each list adds its brackets too.
+        let bare: Vec<Doc> = (0..4).map(|i| doc_at(i, "manual.md", "Text.\n")).collect();
+        let most = large_note(&bare).len() + OUTLINE_BYTES + 4 * " ()".len();
+        assert!(listed.len() <= most, "{}", listed.len());
+        assert!(
+            listed.contains("D. manual.md, 1 page (Headings: Heading number 0"),
+            "{listed}"
+        );
     }
 
     fn say(role: Role, content: &str) -> ChatMessage {

@@ -1497,7 +1497,7 @@ impl<'a> Turn<'a> {
             // itself is never rewritten.
             Checked::Answer if a.pinned.is_some() && a.run.phase == Phase::Chat => {
                 let docs = &a.pinned.as_ref().expect("pinned").0;
-                let notes = folio::notes(&step.text, docs, cut);
+                let notes = folio::notes(&step.text, docs, &a.run.task, cut);
                 self.record(terminal, metrics.clone(), dropped)?;
                 self.show(&step.text[step.shown..]);
                 let notes = (!notes.is_empty()).then(|| format!("\n\n{}", notes.join("\n\n")));
@@ -1583,7 +1583,7 @@ impl<'a> Turn<'a> {
                     name: call.name.clone(),
                     args: call.args.clone(),
                 });
-                if let Some(content) = self.repeated(&call) {
+                if let Some(content) = self.repeated(&call).or_else(|| self.in_prompt(&call)) {
                     return Ok(self.send(Next::Tools(vec![(id, content)])));
                 }
                 let unseen = self.agent.unseen(&call);
@@ -2523,6 +2523,46 @@ impl<'a> Turn<'a> {
             summary: summary.into(),
         });
         Some(content.into())
+    }
+
+    /// What the model gets, with its result event, for a `read_file` or `search_files` call on a
+    /// document whose whole text the prompt already holds (`Agent::pin_documents`); `None` when
+    /// the call may run. The rule in the prompt alone did not hold a small model to it: on a
+    /// pinned datasheet every run opened the file again, three or four times, and answered from
+    /// the tool's cut lines instead of the pages (Mac, 24 Nov). The tool list stays as it is, as
+    /// the pin's tokens start with it. A file that is not a pinned document, and a search of a
+    /// folder that holds other files, still run.
+    fn in_prompt(&mut self, call: &ToolCall) -> Option<String> {
+        let (docs, _) = self.agent.pinned.as_ref()?;
+        if !["read_file", "search_files"].contains(&call.name.as_str()) {
+            return None;
+        }
+        let name = |p: &Path| Some(p.file_name()?.to_str()?.to_lowercase());
+        let doc = |p: &Path| {
+            let asked = name(p)?;
+            (docs.iter()).find(|d| name(Path::new(&d.name)).as_ref() == Some(&asked))
+        };
+        let doc = match call.args["path"].as_str().filter(|p| *p != ".") {
+            Some(path) => doc(Path::new(path))?,
+            // A search of everything attached, when that is only the documents here.
+            None => {
+                let allowed = &self.agent.ctx.allowed;
+                let all = (allowed.iter()).all(|p| p.is_file() && doc(p).is_some());
+                docs.first().filter(|_| all && !allowed.is_empty())?
+            }
+        };
+        let content = format!(
+            "{NOT_RUN} The whole text of {} is in this prompt already, as document {}, with a \
+             mark such as [p. 3] where each page starts. Answer from that text and quote it with \
+             its page; no tool shows more of it.",
+            doc.name,
+            doc.letter()
+        );
+        self.events.push_back(AgentEvent::ToolResult {
+            name: call.name.clone(),
+            summary: "skipped: the document is already in the prompt".into(),
+        });
+        Some(content)
     }
 
     fn show(&mut self, text: &str) {

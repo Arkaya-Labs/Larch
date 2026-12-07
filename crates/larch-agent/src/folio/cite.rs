@@ -212,17 +212,65 @@ pub fn cited(text: &str, docs: &[Doc], sections: &[(String, Range)]) -> Vec<Rang
 }
 
 /// The note on the numbers `answer` gives that no document's text has, worded as only that: a
-/// number found is not proven to be the right one. `None` when each is found.
-pub fn numbers(answer: &str, docs: &[Doc]) -> Option<String> {
+/// number found is not proven to be the right one. `None` when each is found. A number the user
+/// gave in `asked` (the turn's question) is theirs to repeat, and one the answer worked out from
+/// two numbers the text does have (`worked_out`) is checked by that sum: neither is a number
+/// made up, and a note on them taught the reader to skip the note.
+pub fn numbers(answer: &str, docs: &[Doc], asked: &str) -> Option<String> {
     let texts: Vec<&str> = docs.iter().map(|d| d.text.as_str()).collect();
     // A citation's numbers are places, not numbers the answer gives.
-    let missing = read_papers::unchecked(&CITE.replace_all(answer, ""), &texts.join("\n"));
+    let answer = CITE.replace_all(answer, "");
+    let text = format!("{}\n{asked}", texts.join("\n"));
+    let mut missing = read_papers::unchecked(&answer, &text);
+    if !missing.is_empty() {
+        // Every number of the answer, less the missing: the ones the text has.
+        let found: Vec<f64> = (read_papers::unchecked(&answer, "").iter())
+            .filter(|n| !missing.contains(n))
+            .filter_map(|n| n.parse().ok())
+            .collect();
+        missing.retain(|m| !worked_out(m, &found));
+    }
     let (s, _) = ask_docs::plural(missing.len(), "", "");
     (!missing.is_empty()).then(|| {
         format!(
             "_Number{s} not found anywhere in the text: {}._",
             missing.join(", ")
         )
+    })
+}
+
+/// The most numbers of an answer `worked_out` pairs up: past them, some pair gives any number.
+const WORKED_FROM: usize = 12;
+
+/// Whether `number`, as the answer writes it, is what two of `found` give by one step of
+/// arithmetic, to the digits it is written with: their sum, difference, product, ratio, or the
+/// ratio or change as a percentage ("rose 18%" from 4.2 and 4.956). A wrong sum is still missing.
+// ponytail: one step from two numbers; a total of three or a figure in "millions" of one written
+// in full is still noted. Chain steps or read units when the note is seen on a right answer.
+fn worked_out(number: &str, found: &[f64]) -> bool {
+    let Ok(n) = number.parse::<f64>() else {
+        return false;
+    };
+    if found.len() > WORKED_FROM {
+        return false;
+    }
+    let decimals = number.split_once('.').map_or(0, |(_, d)| d.len());
+    let close = |x: f64| x.is_finite() && (x.abs() - n).abs() <= 0.5 * 0.1f64.powi(decimals as i32);
+    (found.iter().enumerate()).any(|(i, &a)| {
+        (found[i + 1..].iter()).any(|&b| {
+            let steps = [
+                a + b,
+                a - b,
+                a * b,
+                a / b,
+                b / a,
+                a / b * 100.0,
+                b / a * 100.0,
+                (a - b) / b * 100.0,
+                (b - a) / a * 100.0,
+            ];
+            steps.into_iter().any(close)
+        })
     })
 }
 
@@ -737,7 +785,7 @@ mod tests {
             }
         );
         // The section's numbers are places, not numbers the answer gives.
-        assert_eq!(numbers("It is 4% [p. 2, Section 3.4].", &one), None);
+        assert_eq!(numbers("It is 4% [p. 2, Section 3.4].", &one, ""), None);
         let two = [one[0].clone(), doc(1, &["Other.", "x", "The rate is 3%."])];
         assert_eq!(
             notes(r#""The rate is 3%" [B, p. 2, Table 2]"#, &two),
@@ -758,9 +806,42 @@ mod tests {
     fn a_number_not_in_the_text_is_named_and_a_found_one_is_not_vouched_for() {
         let a = [doc(0, &["It scored 93.4 on the test."])];
         assert_eq!(
-            numbers("It scored 93.4 and 85.2 [p. 12].", &a).as_deref(),
+            numbers("It scored 93.4 and 85.2 [p. 12].", &a, "").as_deref(),
             Some("_Number not found anywhere in the text: 85.2._")
         );
-        assert_eq!(numbers("It scored 93.4 [p. 12].", &a), None);
+        assert_eq!(numbers("It scored 93.4 [p. 12].", &a, ""), None);
+    }
+
+    /// A number the user's question gave, and one the answer worked out from two the text has,
+    /// get no note; a wrong sum and a made-up number still do.
+    #[test]
+    fn a_number_from_the_question_or_worked_out_from_the_text_is_not_noted() {
+        let a = [doc(
+            0,
+            &["Rent is $1,200 a month and parking is $150. Revenue was 4.2 then 4.956."],
+        )];
+        let on = |answer: &str, asked: &str| numbers(answer, &a, asked);
+        let missing = |n: &str| Some(format!("_Number not found anywhere in the text: {n}._"));
+        // The user's own number, repeated.
+        assert_eq!(
+            on("Over 24 months, rent is $1,200 a month.", ""),
+            missing("24")
+        );
+        assert_eq!(
+            on("Over 24 months, rent is $1,200 a month.", "For 24 months?"),
+            None
+        );
+        // A sum, a product with the question's number and a change in percent.
+        assert_eq!(on("Rent $1,200 plus parking $150 is $1,350.", ""), None);
+        assert_eq!(on("Revenue rose 18% from 4.2 to 4.956.", ""), None);
+        // A wrong sum is still a number the text lacks, and so is one from nowhere.
+        assert_eq!(
+            on("Rent $1,200 plus parking $150 is $1,450.", ""),
+            missing("1450")
+        );
+        assert_eq!(
+            on("Rent is $1,200 and the deposit is $2,500.", ""),
+            missing("2500")
+        );
     }
 }

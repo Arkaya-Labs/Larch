@@ -416,7 +416,7 @@ impl Reader {
         let start = Instant::now();
         let checked = cite::check(&r.text, docs, &map::labels(docs));
         let mut notes = checked.notes;
-        notes.extend(cite::numbers(&r.text, docs));
+        notes.extend(cite::numbers(&r.text, docs, ask.question));
         if r.text.is_empty() {
             notes.push("The model gave an empty answer.".into());
         } else if r.finish == Finish::Length {

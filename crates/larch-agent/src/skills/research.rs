@@ -1611,7 +1611,18 @@ impl Research {
                 // its section writers are later (a user's demo, 16 Nov: 8 readers ran unseen).
                 let found = until(stop, deadline + READ_GRACE, |cut| {
                     docs.extract_until(
-                        larch, ctx, pool, &gathered, request, &by, &today, log, stop, cut, true,
+                        larch,
+                        ctx,
+                        pool,
+                        &gathered,
+                        request,
+                        &by,
+                        &today,
+                        log,
+                        stop,
+                        cut,
+                        true,
+                        &[],
                     )
                 })?;
                 cited.extend(found.facts.cited);

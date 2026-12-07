@@ -6809,6 +6809,44 @@ fn a_text_only_model_answers_an_image_with_the_fixed_text_and_stores_nothing() {
     assert!(!saved.contains("\"images\":[\""), "{saved}");
 }
 
+/// A small model opened a pinned document again with the file tools and answered from their cut
+/// lines (Mac, 24 Nov): the call does not run, and its result sends the model back to the text in
+/// its prompt. Another file is still read.
+#[test]
+fn a_file_tool_on_a_pinned_document_does_not_run_and_another_file_is_read() {
+    let fake = Fake::new(32768);
+    fs::write(fake.files().join("lease.md"), "Rent is $1,200 a month.\n").unwrap();
+    fs::write(fake.files().join("a.txt"), "alpha\n").unwrap();
+    let mut agent = fake.agent();
+    agent.pin_documents(Some(pinned_docs())).unwrap();
+    fake.say(&call("read_file", json!({"path": "lease.md"})));
+    fake.say(&call(
+        "search_files",
+        json!({"query": "rent", "path": "Lease.md"}),
+    ));
+    fake.say(&call("read_file", json!({"path": "a.txt"})));
+    fake.say("\"Rent is $1,200 a month.\" [p. 1]");
+    let got = events(agent.turn("What is the rent?").unwrap());
+    let skipped = "skipped: the document is already in the prompt";
+    let results: Vec<&str> = (got.iter())
+        .filter_map(|e| match e {
+            AgentEvent::ToolResult { summary, .. } => Some(summary.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results, [skipped, skipped, "alpha\n"], "{got:?}");
+    let history = agent.history();
+    let told = &history[3].content;
+    assert!(
+        told.starts_with("[agent] Not run:")
+            && told.contains("lease.md")
+            && told.contains("document A"),
+        "{told}"
+    );
+    assert_eq!(history[7].content, "alpha\n");
+    assert_eq!(fake.unsaid(), 0);
+}
+
 /// Documents as a chat on them takes them.
 fn pinned_docs() -> Vec<larch_agent::folio::Doc> {
     use larch_agent::folio::{Rep, source};
@@ -6935,6 +6973,10 @@ fn a_pinned_chat_drops_its_oldest_exchanges_for_room_and_keeps_the_documents() {
 /// wording.
 const NOT_IN_PARTS: &str = "[agent] ask_docs read only the parts of the documents";
 
+/// The parts of the guide below that share a word with its question: ask_docs reads its best 7,
+/// and when they give no fact, the 5 left.
+const RULES: usize = 12;
+
 /// After a refusal from only some parts, the retry may be ask_docs and no other skill: a web
 /// search's figures shown beside the documents' are what that refusal guards against.
 #[test]
@@ -6953,8 +6995,10 @@ fn after_a_refusal_from_some_parts_only_ask_docs_may_run() {
         .collect();
     fs::write(fake.files().join("guide.md"), guide).unwrap();
     let question = "what is the limit for this year?";
+    // No part read gives a fact, so each call reads the next best parts once more: the 12
+    // rules, in two rounds.
     fake.say(&call("ask_docs", json!({ "question": question })));
-    for _ in 0..larch_agent::skills::ask_docs::DOCS_WORKERS {
+    for _ in 0..RULES {
         fake.say("[]");
     }
     // A web search is no skill this step may call; ask_docs, with other words, is.
@@ -6963,7 +7007,7 @@ fn after_a_refusal_from_some_parts_only_ask_docs_may_run() {
         "ask_docs",
         json!({ "question": question, "search": "annual limit" }),
     ));
-    for _ in 0..larch_agent::skills::ask_docs::DOCS_WORKERS {
+    for _ in 0..RULES {
         fake.say("[]");
     }
     let got = events(agent.turn(question).unwrap());
@@ -6997,12 +7041,12 @@ fn an_ask_docs_refusal_from_some_parts_lets_the_model_ask_again() {
     let question = "what is the limit for this year?";
     let search = json!({ "question": question, "search": "annual limit" });
     fake.say(&call("ask_docs", json!({ "question": question })));
-    for _ in 0..larch_agent::skills::ask_docs::DOCS_WORKERS {
+    for _ in 0..RULES {
         fake.say("[]");
     }
     // Asked again, with other words: skills stay open after this refusal.
     fake.say(&call("ask_docs", search));
-    for _ in 0..larch_agent::skills::ask_docs::DOCS_WORKERS {
+    for _ in 0..RULES {
         fake.say("[]");
     }
     let got = events(agent.turn(question).unwrap());
@@ -7015,7 +7059,7 @@ fn an_ask_docs_refusal_from_some_parts_lets_the_model_ask_again() {
     assert!(first.contains(&format!("\n{NOT_IN_PARTS}")), "{first}");
     assert!(
         got.iter()
-            .any(|e| matches!(e, AgentEvent::Notice(n) if n.starts_with("_Read 7 of 24 parts"))),
+            .any(|e| matches!(e, AgentEvent::Notice(n) if n.starts_with("_Read 12 of 24 parts"))),
         "{got:?}"
     );
     // The second refusal is the answer, word for word: no model step after it.

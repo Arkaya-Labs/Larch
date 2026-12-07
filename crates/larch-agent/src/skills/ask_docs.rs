@@ -611,7 +611,8 @@ pub struct Chunk {
     /// The line of the file the chunk starts on, counted from 1.
     pub line: u32,
     /// The titles of the `#` headings the chunk's first line is under, outermost first; a
-    /// heading the chunk starts with is one of them. Each is at most `HEADING_BYTES`, and the
+    /// heading the chunk starts with is one of them. A PDF's chunk has the one section heading
+    /// it is under (`under_headings`). Each is at most `HEADING_BYTES`, and the
     /// chunks under the same headings share one list.
     pub heading: Arc<[String]>,
     /// The byte of the file the chunk starts at.
@@ -844,7 +845,11 @@ fn gather_until(
             }
             false => text,
         };
-        gathered.chunks.extend(split(&rel, &text));
+        let mut chunks = split(&rel, &text);
+        if gathered.pages.contains_key(&rel) {
+            under_headings(&mut chunks, &text);
+        }
+        gathered.chunks.extend(chunks);
         // ponytail: a second copy of each file beside its chunks, up to MAX_FILES MB, which the
         // windows read; hold ranges into it instead when a folder that size runs short of memory
         gathered.texts.insert(rel, text);
@@ -1209,6 +1214,43 @@ pub(crate) fn split_at(file: &Path, text: &str, cap: usize) -> Vec<Chunk> {
             }
         })
         .collect()
+}
+
+/// Gives each of a PDF's `chunks` (`split` of `text`) the section heading it is under, as a
+/// Markdown file's chunks have theirs from `#` lines: the last line before the chunk's end of
+/// its first line that heads a section (`read_papers::heading`: "3.2 Results", "Abstract") and
+/// stands alone between blank lines. The
+/// ranking and the worker then read "# guide.pdf > 3.2 Results", so a question in the heading's
+/// words finds the section's parts and a fact names its section. A PDF has no `#` lines, and its
+/// chunks carried the file name alone.
+// ponytail: the nearest heading only, not its parents, and read_papers' rule for one (a short
+// numbered line, or a known section name); take `folio::map`'s sections when a contract's
+// "ARTICLE 12" or a filing's "Item 1A" is seen to rank badly
+fn under_headings(chunks: &mut [Chunk], text: &str) {
+    let (mut at, mut heads) = (0, Vec::new());
+    let mut lines = text.split_inclusive('\n').peekable();
+    let mut alone = true;
+    while let Some(line) = lines.next() {
+        // A heading stands alone between blank lines: a wrapped line of a paragraph that starts
+        // "A Roth IRA" reads as a lettered heading too.
+        let ends = lines.peek().is_none_or(|next| next.trim().is_empty());
+        let heads_one = alone && ends && read_papers::heading(line).is_some();
+        alone = line.trim().is_empty();
+        if heads_one {
+            let title = line.trim();
+            let title = title[..title.floor_char_boundary(HEADING_BYTES)].trim_end();
+            heads.push((at, Arc::<[String]>::from([title.to_owned()])));
+        }
+        at += line.len();
+    }
+    for chunk in chunks.iter_mut().filter(|c| c.heading.is_empty()) {
+        // A chunk that starts with a heading is under it.
+        let first = chunk.text.find('\n').map_or(chunk.text.len(), |i| i + 1);
+        let before = heads.partition_point(|&(at, _)| at < chunk.start + first);
+        if let Some((_, title)) = before.checked_sub(1).map(|i| &heads[i]) {
+            chunk.heading = Arc::clone(title);
+        }
+    }
 }
 
 /// The level and title of a Markdown heading line ("## Rent" is 2 and "Rent"), the title cut to
@@ -2193,13 +2235,7 @@ impl AskDocs {
         stop: &AtomicBool,
     ) -> Result<Answered, SkillError> {
         let gathered = source.gathered;
-        let Extracted {
-            facts,
-            copy,
-            excerpts,
-            origin,
-            chosen,
-        } = self.extract(
+        let mut first = self.extract(
             larch,
             ctx,
             workers,
@@ -2210,6 +2246,35 @@ impl AskDocs {
             log,
             stop,
         )?;
+        // The best parts gave no fact: the next best are read once before Rust abstains. A long
+        // file's answer often ranks just past the parts read (a tax guide's, 21st of 319, 24 Nov),
+        // and a model told "not found" does not always ask again with better words.
+        let more = first.chosen.len() < gathered.chunks.len();
+        if source.documents && more && first.facts.cited.is_empty() && !first.chosen.is_empty() {
+            let read: Vec<usize> = first.chosen.iter().map(|c| c.0).collect();
+            let next = self.extract_until(
+                larch,
+                ctx,
+                workers,
+                gathered,
+                source.extract,
+                ranked_by,
+                source.today,
+                log,
+                stop,
+                stop,
+                true,
+                &read,
+            )?;
+            first = first.then(next)?;
+        }
+        let Extracted {
+            facts,
+            copy,
+            excerpts,
+            origin,
+            chosen,
+        } = first;
         let namespace = crate::namespace(&ctx.data_dir);
 
         // Said under the answer, so a cut reply or a failed worker does not pass for an answer.
@@ -2471,13 +2536,26 @@ impl AskDocs {
         stop: &AtomicBool,
     ) -> Result<Extracted, SkillError> {
         self.extract_until(
-            larch, ctx, workers, gathered, question, ranked_by, today, log, stop, stop, true,
+            larch,
+            ctx,
+            workers,
+            gathered,
+            question,
+            ranked_by,
+            today,
+            log,
+            stop,
+            stop,
+            true,
+            &[],
         )
     }
 
     /// `extract`, whose workers `cut` ends too: a cut that is not `stop` (research's wall time)
     /// keeps the facts of the workers done by then. With `helpers`, each worker is a helper the
-    /// chat shows (`Workers::run_helpers`), named by what it reads (`reading`).
+    /// chat shows (`Workers::run_helpers`), named by what it reads (`reading`). The chunks in
+    /// `read` (indices into `gathered.chunks`) were read before and are left out: the next best
+    /// are ranked in their place, and none when `read` holds every match.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn extract_until(
         &self,
@@ -2492,15 +2570,23 @@ impl AskDocs {
         stop: &AtomicBool,
         cut: &AtomicBool,
         helpers: bool,
+        read: &[usize],
     ) -> Result<Extracted, SkillError> {
         // The chunks the workers read, so a run that found nothing shows what it looked at.
         let place = |c: &Chunk| json!({"file": slashed(&c.file), "line": c.line});
+        let top = self.docs_workers;
         let chosen = log.step(
             "rank",
-            || match gathered.folder {
-                true => rank(&gathered.chunks, ranked_by, self.docs_workers)
-                    .map(|c| cover_names(&gathered.chunks, c, ranked_by, self.docs_workers)),
-                false => rank_pages(&gathered.chunks, ranked_by, self.docs_workers),
+            || match (gathered.folder, read.is_empty()) {
+                (true, true) => rank(&gathered.chunks, ranked_by, top)
+                    .map(|c| cover_names(&gathered.chunks, c, ranked_by, top)),
+                (false, true) => rank_pages(&gathered.chunks, ranked_by, top),
+                // The best past those read: `rank` over both, less the ones read.
+                (_, false) => rank(&gathered.chunks, ranked_by, top + read.len()).map(|c| {
+                    (c.into_iter().filter(|(i, _)| !read.contains(i)))
+                        .take(top)
+                        .collect()
+                }),
             },
             |chosen| {
                 let chosen: Vec<_> = chosen
@@ -2514,6 +2600,18 @@ impl AskDocs {
                 json!({ "chosen": chosen, "ranked_by": ranked_by })
             },
         )?;
+        // Nothing past the chunks read matches: no worker runs, and no prompt is anchored for none.
+        if !read.is_empty() && chosen.is_empty() {
+            let facts = Facts::default();
+            let copy = serde_json::to_value(&facts).map_err(|e| SkillError::Log(e.into()))?;
+            return Ok(Extracted {
+                facts,
+                copy,
+                excerpts: Vec::new(),
+                origin: Vec::new(),
+                chosen,
+            });
+        }
         let chunks: Vec<_> = chosen.iter().map(|&(i, _)| &gathered.chunks[i]).collect();
         let excerpts: Vec<_> = (chunks.iter())
             .map(|c| excerpt(gathered, c, self.docs_window))
@@ -2677,6 +2775,25 @@ pub(crate) struct Extracted {
     pub origin: Vec<usize>,
     /// The chunks the workers read, best first.
     pub chosen: Vec<(usize, Option<f64>)>,
+}
+
+impl Extracted {
+    /// This round and `next`, a later one over other chunks, as one: the chunks and excerpts of
+    /// both in the order read, each fact still by its excerpt, and the counts summed, so a worker
+    /// of either round that gave no list is still said.
+    fn then(mut self, next: Extracted) -> Result<Extracted, SkillError> {
+        let before = self.excerpts.len();
+        self.origin.extend(next.origin.iter().map(|k| k + before));
+        self.excerpts.extend(next.excerpts);
+        self.chosen.extend(next.chosen);
+        self.facts.cited.extend(next.facts.cited);
+        self.facts.dropped += next.facts.dropped;
+        self.facts.moved += next.facts.moved;
+        self.facts.unparsed += next.facts.unparsed;
+        self.facts.conflicts = conflicts(&self.facts.cited);
+        self.copy = serde_json::to_value(&self.facts).map_err(|e| SkillError::Log(e.into()))?;
+        Ok(self)
+    }
 }
 
 /// What `AskDocs::answer` gives back.
@@ -3074,5 +3191,37 @@ impl crate::tool::Tool for DocsTool {
             Err(SkillError::Tool(e)) => Err(e),
             Err(e) => Err(ToolError::Skill(e.to_string())),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A PDF's chunk is under the last section heading before it, as a Markdown file's is under
+    /// its `#` lines; text before the first heading has none.
+    #[test]
+    fn a_pdfs_chunks_are_under_their_section_headings() {
+        let body = |word: &str| format!("{}\n\n", format!("{word} ").repeat(150).trim_end());
+        let text = format!(
+            "{}1 Who Can Open One\n\n{}{}2.1 Limits\n\n{}A Roth IRA Conversion\nis taxed. {}",
+            body("front"),
+            body("open"),
+            body("more"),
+            body("limit"),
+            body("wrapped")
+        );
+        let mut chunks = split(Path::new("guide.pdf"), &text);
+        under_headings(&mut chunks, &text);
+        let under = |word: &str| {
+            let c = (chunks.iter().find(|c| c.text.contains(word))).unwrap();
+            c.header()
+        };
+        assert_eq!(under("front front"), "# guide.pdf");
+        assert_eq!(under("open open"), "# guide.pdf > 1 Who Can Open One");
+        assert_eq!(under("more more"), "# guide.pdf > 1 Who Can Open One");
+        assert_eq!(under("limit limit"), "# guide.pdf > 2.1 Limits");
+        // A paragraph's first line is no heading, however it reads.
+        assert_eq!(under("wrapped wrapped"), "# guide.pdf > 2.1 Limits");
     }
 }
