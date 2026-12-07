@@ -5887,7 +5887,7 @@ impl Ecl {
                         .when(!cited.is_empty(), |d| {
                             d.child(div().flex().flex_wrap().gap(u(8.)).children(
                                 cited.into_iter().enumerate().map(|(n, c)| {
-                                    let (th2, missing) = (*th, c.missing);
+                                    let (th2, missing, checked) = (*th, c.missing, c.checked);
                                     pill(
                                         th,
                                         format!("cite-{i}-{n}"),
@@ -5905,6 +5905,7 @@ impl Ecl {
                                     .when(missing, |d| {
                                         d.text_color(th2.lose).border_color(th2.lose)
                                     })
+                                    .when(checked, |d| d.border_color(th2.keep))
                                 }),
                             ))
                         })

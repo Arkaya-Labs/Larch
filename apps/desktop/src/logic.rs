@@ -662,8 +662,12 @@ pub fn attach_waits(live: bool, refused: Option<&str>) -> bool {
 /// A cite of a pinned-document answer, ready for the page view.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CiteLink {
-    /// What its button says: "p. 3", "B, p. 12", and ": quote not found" after it when it is not.
+    /// What its button says: "p. 3", "B, p. 12", then what the check of its quote came to (C8):
+    /// ": quote checked" on the page it cites, ": quote on p. 5" on another, ": quote not found"
+    /// in no document. A cite without a quote has no mark: nothing was checked.
     pub label: String,
+    /// The quote is on the page the cite names.
+    pub checked: bool,
     /// The quote is in none of the documents; the view shows the page the cite names, unmarked.
     pub missing: bool,
     /// The page view's title: "report.pdf, p. 3", the page the quote is on.
@@ -695,11 +699,15 @@ pub fn cite_links(answer: &str, docs: &[Doc]) -> Vec<CiteLink> {
                 v.doc.map_or(doc.letter(), |d| docs[d].letter())
             ),
         };
-        if missing {
-            label.push_str(": quote not found");
-        }
+        let checked = *result == CiteResult::Matched;
+        label.push_str(&match result {
+            CiteResult::Matched => ": quote checked".to_owned(),
+            CiteResult::NotFound => ": quote not found".to_owned(),
+            CiteResult::FoundElsewhere(_) => format!(": quote on p. {}", n + 1),
+        });
         let link = CiteLink {
             label,
+            checked,
             missing,
             title: format!("{}, p. {}", base_name(&doc.name), n + 1),
             page: doc
@@ -733,6 +741,7 @@ pub fn cite_links(answer: &str, docs: &[Doc]) -> Vec<CiteLink> {
         if !out.iter().any(named) {
             out.push(CiteLink {
                 label,
+                checked: false,
                 missing: false,
                 title,
                 page: (doc.text.get(page.start..page.end))
@@ -2133,8 +2142,8 @@ mod tests {
         assert_eq!(got.len(), 1, "each cite once");
         let c = &got[0];
         assert_eq!(
-            (c.label.as_str(), c.title.as_str(), c.missing),
-            ("p. 3", "0.pdf, p. 3", false)
+            (c.label.as_str(), c.title.as_str(), c.missing, c.checked),
+            ("p. 3: quote checked", "0.pdf, p. 3", false, true)
         );
         assert_eq!(
             &c.page[c.hit.clone().unwrap()],
@@ -2146,7 +2155,7 @@ mod tests {
         let c = &got[0];
         assert_eq!(
             (c.label.as_str(), c.title.as_str()),
-            ("B, p. 2", "1.pdf, p. 2")
+            ("B, p. 2: quote checked", "1.pdf, p. 2")
         );
         assert_eq!(&c.page[c.hit.clone().unwrap()], "the longer rate text");
     }
@@ -2180,7 +2189,10 @@ mod tests {
     fn a_cite_that_misses_is_marked_or_opens_where_the_quote_is() {
         let d = docs(&[&["First page.", "Second page has words in it."]]);
         let c = &cite_links(r#""page has words in it" [p. 1]"#, &d)[0];
-        assert_eq!((c.title.as_str(), c.missing), ("0.pdf, p. 2", false));
+        assert_eq!(
+            (c.label.as_str(), c.title.as_str(), c.missing, c.checked),
+            ("p. 1: quote on p. 2", "0.pdf, p. 2", false, false)
+        );
         assert_eq!(&c.page[c.hit.clone().unwrap()], "page has words in it");
         let c = &cite_links(r#""no such thing" [p. 1]"#, &d)[0];
         assert_eq!(
@@ -2192,6 +2204,7 @@ mod tests {
             ),
             ("p. 1: quote not found", "0.pdf, p. 1", true, true)
         );
+        assert!(!c.checked);
     }
 
     #[test]
