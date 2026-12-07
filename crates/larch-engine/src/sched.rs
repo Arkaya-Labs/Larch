@@ -362,6 +362,20 @@ fn guess_off() -> bool {
     *OFF.get_or_init(|| std::env::var("LARCH_GUESS_OFF").is_ok_and(|v| v == "1"))
 }
 
+/// LARCH_GUESS_FORCE=k: a measuring run, in which each decode row that may guess checks k guesses
+/// (at most its room and tokens left, and what the drafters propose) whatever its hit rate and the
+/// measured costs, so a run at fixed chats fills one column of the step-cost table
+/// (`larch_verify_time` lines). Unset or 0: the costs pick.
+fn forced_guesses() -> usize {
+    static K: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *K.get_or_init(|| {
+        std::env::var("LARCH_GUESS_FORCE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    })
+}
+
 /// LARCH_DRAFT_HYBRID=n: a sequence the load's drafter serves takes the suffix drafts first when
 /// they guess at least n tokens (or all a check wants), a long confident match such as copied text
 /// or JSON, and skips the draft model's forward; unset or 0, the load's drafter goes first.
@@ -858,6 +872,8 @@ pub(crate) struct StepPlan {
     pub(crate) spills: Vec<(u32, u64)>,
     /// The most `guessed` may reach.
     pub(crate) guess_room: usize,
+    /// Why [`Self::guess_room`] is 0, when it is.
+    unroomed: Unguessed,
     /// While guesses may be checked: the sequences decoding, the expected tokens the guesses
     /// planned so far emit beyond one a sequence, and whether the step explores ([`Costs::pick`]).
     decoding: usize,
@@ -917,6 +933,66 @@ pub(crate) struct Totals {
     pub(crate) guesses_kept: u64,
     /// The guesses picked for each sequence that could check, by count (0: it decoded plainly).
     pub(crate) guess_k: [u64; MAX_GUESSES as usize + 1],
+    /// Decode rows that checked no guess, by why ([`Unguessed`] as the index).
+    pub(crate) unguessed: [u64; Unguessed::ALL.len()],
+}
+
+/// Why a decode row checked no guess, the first reason that held ([`Scheduler::guess`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Unguessed {
+    /// The step reads a prompt, or one waits to start or has rows left ([`Scheduler::guess_room`]).
+    Prompt,
+    /// The load checks no guesses: no guesses set, LARCH_GUESS_OFF=1, a refused check, or a
+    /// teacher-forced run observing.
+    #[default]
+    Off,
+    /// The step's guessed rows, checking sequences or check spares are used up.
+    Room,
+    /// One token left to make, or the row is a prompt's last token or a recomputed one.
+    Edge,
+    /// A grammar picks its tokens.
+    Grammar,
+    /// Scores, teacher forcing, taps or one token asked: its rows are its own.
+    Own,
+    /// Its hit rate keeps it off for now.
+    Backoff,
+    /// The measured step costs bought no guess.
+    Price,
+    /// The drafters proposed none (no draft seat, no match).
+    Drafted,
+    /// The guesses' blocks would leave too few free.
+    Blocks,
+}
+
+impl Unguessed {
+    pub(crate) const ALL: [Unguessed; 10] = [
+        Unguessed::Prompt,
+        Unguessed::Off,
+        Unguessed::Room,
+        Unguessed::Edge,
+        Unguessed::Grammar,
+        Unguessed::Own,
+        Unguessed::Backoff,
+        Unguessed::Price,
+        Unguessed::Drafted,
+        Unguessed::Blocks,
+    ];
+
+    /// Its name in the `larch_guesses` line.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Unguessed::Prompt => "prompt",
+            Unguessed::Off => "off",
+            Unguessed::Room => "room",
+            Unguessed::Edge => "edge",
+            Unguessed::Grammar => "grammar",
+            Unguessed::Own => "own",
+            Unguessed::Backoff => "backoff",
+            Unguessed::Price => "price",
+            Unguessed::Drafted => "drafted",
+            Unguessed::Blocks => "blocks",
+        }
+    }
 }
 
 pub(crate) struct Scheduler {
@@ -2819,13 +2895,7 @@ impl Scheduler {
     /// [`CHECK_ROWS`] beside one row a decoding sequence, within the logits rows past one a seat;
     /// [`Self::decode_rows`] checks at most [`Self::guess_chats`] sequences in it.
     fn guess_room(&self, lim: &Limits, used: usize, decoding: usize) -> usize {
-        let prompts = used > 0
-            || (!self.waiting.is_empty() && self.running.len() < lim.max_batch_seqs)
-            || self.running.iter().any(|id| {
-                let r = &self.reqs[id];
-                r.seq.pending() > 1 || (r.seq.pending() == 1 && !r.activations.is_empty())
-            });
-        if prompts
+        if self.prompts(lim, used)
             || self.guess_max == 0
             || self.checkable == Some(false)
             || self.reqs.values().any(|r| r.observe)
@@ -2839,12 +2909,27 @@ impl Scheduler {
             .min(lim.prefill_chunk_tokens.saturating_sub(used))
     }
 
+    /// A prompt keeps the step from checking: `used` prompt tokens planned, a request that could
+    /// start, or a chunk to continue.
+    fn prompts(&self, lim: &Limits, used: usize) -> bool {
+        used > 0
+            || (!self.waiting.is_empty() && self.running.len() < lim.max_batch_seqs)
+            || self.running.iter().any(|id| {
+                let r = &self.reqs[id];
+                r.seq.pending() > 1 || (r.seq.pending() == 1 && !r.activations.is_empty())
+            })
+    }
+
     /// Sets the plan's [`Self::guess_room`] beside `used` prompt tokens, and what sizes its checks.
     fn room(&mut self, plan: &mut StepPlan, lim: &Limits, used: usize) {
         let decoding = |id: &&u64| self.reqs[*id].seq.pending() == 1;
         plan.decoding = self.running.iter().filter(decoding).count();
         plan.guess_room = self.guess_room(lim, used, plan.decoding);
         if plan.guess_room == 0 {
+            plan.unroomed = match self.prompts(lim, used) {
+                true => Unguessed::Prompt,
+                false => Unguessed::Off,
+            };
             return;
         }
         plan.explore = self.may_check.is_multiple_of(EXPLORE);
@@ -2877,18 +2962,37 @@ impl Scheduler {
         let r = self.reqs.get_mut(&id).expect("request");
         let left = r.max_tokens.saturating_sub(r.generated + 1) as usize;
         let max = self.guess_max.min(room).min(left);
-        if max == 0
-            || r.seq.n_kv < r.prompt_len.max(r.redo)
-            || !r.may_draft()
-            || !r.hits.may_guess()
-        {
+        let barred = if room == 0 {
+            Some(match plan.guess_room {
+                0 => plan.unroomed,
+                _ => Unguessed::Room,
+            })
+        } else if max == 0 || r.seq.n_kv < r.prompt_len.max(r.redo) {
+            Some(Unguessed::Edge)
+        } else if !r.may_draft() {
+            Some(match r.grammar.is_some() {
+                true => Unguessed::Grammar,
+                false => Unguessed::Own,
+            })
+        } else if !r.hits.may_guess() && forced_guesses() == 0 {
+            Some(Unguessed::Backoff)
+        } else {
+            None
+        };
+        if let Some(why) = barred {
+            self.tot.unguessed[why as usize] += 1;
             return 0;
         }
+        let mut why = Unguessed::Price;
         let a = r.hits.acceptance();
         let pick = |a, max, explore| {
             (self.costs).pick(plan.decoding, plan.guessed, plan.gain, a, max, explore)
         };
-        let mut k = pick(a, max, plan.explore);
+        let forced = forced_guesses().min(max);
+        let mut k = match forced {
+            0 => pick(a, max, plan.explore),
+            f => f,
+        };
         // Acceptance only moves by checking, so a sequence left plain could never show it guesses
         // well. One guess, by turns, on an exploring step, only where what it can show would flip
         // the pick; the rows round up to their bucket's, so a check is not credited with rows the
@@ -2940,7 +3044,10 @@ impl Scheduler {
             // and the check step would read an image row past every span.
             let text = (self.draft.iter()).take_while(|&&t| t & IMAGE_TOKEN == 0);
             let got = text.count();
-            k = match (probe, self.draft_conf.is_empty()) {
+            if got == 0 {
+                why = Unguessed::Drafted;
+            }
+            k = match (probe || forced > 0, self.draft_conf.is_empty()) {
                 (true, _) => got.min(want),
                 (false, true) => pick(a, got.min(want), plan.explore),
                 (false, false) => {
@@ -2959,10 +3066,11 @@ impl Scheduler {
         }
         let need = blocks_for(r.seq.n_kv + 1 + k).saturating_sub(r.seq.blocks.len());
         if k > 0 && need + self.running.len() > self.blocks.free.len() {
-            k = 0;
+            (k, why) = (0, Unguessed::Blocks);
         }
         self.tot.guess_k[k] += 1;
         if k == 0 {
+            self.tot.unguessed[why as usize] += 1;
             return 0;
         }
         r.seq.tokens.extend_from_slice(&self.draft[..k]);
@@ -7378,6 +7486,42 @@ mod tests {
         s.complete(&plan, [token(1)], 2);
         assert_eq!(s.computed_prompt_tokens, 5);
         assert!(s.schedule(&limits, 3).guessed > 0);
+    }
+
+    /// Decode rows that check no guess count by the first reason that held: a prompt's last token,
+    /// a decode row beside a prompt chunk, and a sequence whose rows are its own.
+    #[test]
+    fn rows_without_guesses_count_why() {
+        let why = |s: &Scheduler, w: Unguessed| s.tot.unguessed[w as usize];
+        let (mut s, limits, _rx) = guessing(4, &[(1, 5)]);
+        let plan = s.schedule(&limits, 1);
+        s.complete(&plan, [], 1);
+        let plan = s.schedule(&limits, 2);
+        assert_eq!((plan.decode.as_slice(), plan.guessed), (&[1][..], 0));
+        s.complete(&plan, [token(1)], 2);
+        assert_eq!(why(&s, Unguessed::Edge), 1, "{:?}", s.tot.unguessed);
+        let plan = s.schedule(&limits, 3);
+        assert!(plan.guessed > 0);
+        s.complete(&plan, [token(1)], 3);
+        // A long prompt arrives: the decode row rides beside its chunk.
+        let (r, _rx2, _) = req(2, vec![5; 12], 1000, 0);
+        s.admit(r);
+        let plan = s.schedule(&limits, 4);
+        assert_eq!((plan.decode.as_slice(), plan.guessed), (&[1][..], 0));
+        assert_eq!(why(&s, Unguessed::Prompt), 1, "{:?}", s.tot.unguessed);
+        // Its rows are its own (it scores tokens): no guess, whatever the room.
+        s.reqs.get_mut(&1).unwrap().score_ids.push(5);
+        let mut plan = StepPlan {
+            decoding: 1,
+            guess_room: 4,
+            ..StepPlan::default()
+        };
+        assert_eq!(s.guess(1, 4, &mut plan, None), 0);
+        let total: u64 = s.tot.unguessed.iter().sum();
+        assert_eq!(
+            (why(&s, Unguessed::Own) + why(&s, Unguessed::Edge), total),
+            (2, 3)
+        );
     }
 
     /// A check beside a decode row is no prompt chunk, so it arms no pacing wait.

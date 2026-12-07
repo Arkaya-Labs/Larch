@@ -40,7 +40,7 @@ use crate::guess::{Draft, DraftStep, drafted};
 use crate::sample::{CANDIDATES, Row, check, top};
 use crate::sched::{
     BLOCK_TOKENS, Denied, Limits, Logit, PinnedChain, Policy, Sampled, Scheduler, Seq, StepPlan,
-    Suspended, TAP_SEATS, unnamed_file,
+    Suspended, TAP_SEATS, Unguessed, unnamed_file,
 };
 use crate::suffix::SuffixDrafter;
 use crate::{
@@ -126,16 +126,17 @@ fn decodes_as_check(
 }
 
 /// LARCH_VERIFY_TIME=1: each pure decode or check step prints its rows, chats, checking chats,
-/// guessed rows, whether it ran the check kernels, its wall and GPU time and the last one-row
-/// plain step's wall time (`larch_verify_time,...` on stderr), so a run reads a check step's cost
-/// in plain steps; and each step that may guess, the guess counters so far and its draft forward's
-/// time (`larch_guesses,...`).
+/// guessed rows, whether it ran the check kernels, its wall and GPU time, the last one-row plain
+/// step's wall time and the KV positions its rows read (`larch_verify_time,...` on stderr), so a
+/// run reads a check step's cost in plain steps and by context length; and each step with decode
+/// rows, the guess counters so far, its draft forward's time and, by why, the decode rows so far
+/// that checked no guess (`larch_guesses,...`, `unguessed=prompt:N;off:N;...`).
 fn verify_time_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARCH_VERIFY_TIME").is_ok_and(|v| v == "1"))
 }
 
-fn verify_time(plan: &StepPlan, check: bool, wall_ns: u64, gpu_ns: Option<u64>) {
+fn verify_time(plan: &StepPlan, check: bool, wall_ns: u64, gpu_ns: Option<u64>, kv: u64) {
     static PLAIN1: AtomicU64 = AtomicU64::new(0);
     if !verify_time_on() || !(plan.prefill.is_empty() || plan.guessed > 0) {
         return;
@@ -145,7 +146,7 @@ fn verify_time(plan: &StepPlan, check: bool, wall_ns: u64, gpu_ns: Option<u64>) 
         PLAIN1.store(wall_ns, Ordering::Relaxed);
     }
     eprintln!(
-        "larch_verify_time,rows={rows},chats={},checks={},guessed={},check={},wall_us={},gpu_us={},plain1_us={}",
+        "larch_verify_time,rows={rows},chats={},checks={},guessed={},check={},wall_us={},gpu_us={},plain1_us={},kv={kv}",
         plan.decode.len() + plan.prefill.len(),
         // A step that checks feeds no prompt: its prefill rows are its checks.
         if plan.guessed > 0 {
@@ -5145,7 +5146,13 @@ impl Engine {
             return Ok(());
         }
         let check = plan.guessed > 0 || self.decodes_as_check(&plan);
-        verify_time(&plan, check, wall.elapsed().as_nanos() as u64, gpu_ns);
+        verify_time(
+            &plan,
+            check,
+            wall.elapsed().as_nanos() as u64,
+            gpu_ns,
+            kv_tokens,
+        );
         // A plain decode step or a check step (which feeds no prompt) prices the next checks; a
         // backend without GPU timing gives the step's own time.
         if let Some(before) = before
@@ -5184,23 +5191,27 @@ impl Engine {
         if let Some(d) = &mut self.loaded.as_mut().expect("loaded engine").draft {
             d.finished(|id| self.sched.req(id).is_none(), now);
         }
+        let t = &self.sched.tot;
         if plan.guess_room > 0 {
-            let t = &self.sched.tot;
             *self.sh.guesses.lock().unwrap_or_else(|e| e.into_inner()) = GuessStats {
                 rounds: t.guess_rounds,
                 tried: t.guesses_tried,
                 kept: t.guesses_kept,
                 k: t.guess_k,
             };
-            if verify_time_on() {
-                eprintln!(
-                    "larch_guesses,rounds={},tried={},kept={},draft_us={}",
-                    t.guess_rounds,
-                    t.guesses_tried,
-                    t.guesses_kept,
-                    plan.draft_ns / 1000
-                );
-            }
+        }
+        if verify_time_on() && (plan.guess_room > 0 || !plan.decode.is_empty()) {
+            let unguessed = (Unguessed::ALL.iter().zip(&t.unguessed))
+                .map(|(w, n)| format!("{}:{n}", w.name()))
+                .collect::<Vec<_>>()
+                .join(";");
+            eprintln!(
+                "larch_guesses,rounds={},tried={},kept={},draft_us={},unguessed={unguessed}",
+                t.guess_rounds,
+                t.guesses_tried,
+                t.guesses_kept,
+                plan.draft_ns / 1000
+            );
         }
         self.flush_spans();
         let dur = self.sh.now().saturating_sub(start);
