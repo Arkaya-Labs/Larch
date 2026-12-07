@@ -23,10 +23,20 @@ pub struct Formula {
 /// gpui rasterizes an SVG image at its own size.
 const SHARP: f64 = 2.;
 
-/// Formulas drawn so far, by source, color and size: a reply renders every frame while it
-/// streams, and a formula is laid out once. A failed layout (a formula still streaming) is kept
-/// too, as None.
-type Cache = HashMap<(String, u32, u32), Option<Formula>>;
+/// Formulas drawn so far, by source, color and size: the chat renders every item each frame, and
+/// a formula is laid out once. Only formulas that drew are kept: one that fails is cheap to fail
+/// again (RaTeX stops early), and keeping failures would fill the cache.
+type Cache = HashMap<(String, u32, u32), Formula>;
+
+/// The largest formula drawn, in design pixels; past it the reply shows the source. gpui keeps
+/// every image's raster for the life of the app and its GPU atlas holds at most 16384 px a side,
+/// so `\rule{600em}{600em}` (3 GB) or a 400-term sum (29,000 px wide) would cost memory or show
+/// an empty box.
+const MAX_W: f64 = 4000.;
+const MAX_H: f64 = 2000.;
+
+/// The longest formula source laid out; a 200 x 30 matrix took 640 ms.
+const MAX_SOURCE: usize = 4000;
 
 thread_local! {
     static DRAWN: RefCell<Cache> = RefCell::new(HashMap::new());
@@ -38,18 +48,18 @@ pub fn display(tex: &str, color: Hsla, size: f32) -> Option<Formula> {
     let rgba = Rgba::from(color);
     let key = (tex.to_owned(), rgba_u32(rgba), size.to_bits());
     if let Some(f) = DRAWN.with(|d| d.borrow().get(&key).cloned()) {
-        return f;
+        return Some(f);
     }
-    let f = draw(tex, rgba, size);
+    let f = draw(tex, rgba, size)?;
     DRAWN.with(|d| {
         let mut d = d.borrow_mut();
-        // A streamed formula leaves one failed entry per token; start over rather than grow.
+        // Hundreds of distinct formulas: start over rather than grow.
         if d.len() >= 512 {
             d.clear();
         }
         d.insert(key, f.clone());
     });
-    f
+    Some(f)
 }
 
 fn rgba_u32(c: Rgba) -> u32 {
@@ -62,6 +72,9 @@ fn draw(tex: &str, c: Rgba, size: f32) -> Option<Formula> {
     use ratex_svg::{SvgOptions, render_to_svg};
     use ratex_types::{color::Color, math_style::MathStyle};
 
+    if tex.len() > MAX_SOURCE {
+        return None;
+    }
     let ast = ratex_parser::parser::parse(tex).ok()?;
     let opts = LayoutOptions::default()
         .with_style(MathStyle::Display)
@@ -70,19 +83,25 @@ fn draw(tex: &str, c: Rgba, size: f32) -> Option<Formula> {
     validate_layout(&lbox).ok()?;
     let list = to_display_list(&lbox);
     let em = f64::from(size) * SHARP;
+    let w = (list.width * em + 4. * SHARP) / SHARP;
+    let h = ((list.height + list.depth) * em + 4. * SHARP) / SHARP;
+    if !(w > 0. && h > 0. && w <= MAX_W && h <= MAX_H) {
+        return None;
+    }
+    // ratex-svg writes its size in pt, which usvg reads as 96/72 px: draw at 3/4 to rasterize at
+    // `SHARP` times the design size.
+    let pt = 0.75;
     let svg = render_to_svg(
         &list,
         &SvgOptions {
-            font_size: em,
-            padding: 2. * SHARP,
-            stroke_width: 1.2 * SHARP,
+            font_size: em * pt,
+            padding: 2. * SHARP * pt,
+            stroke_width: 1.2 * SHARP * pt,
             embed_glyphs: true,
             font_dir: String::new(),
         },
     );
-    let w = (list.width * em + 4. * SHARP) / SHARP;
-    let h = ((list.height + list.depth) * em + 4. * SHARP) / SHARP;
-    (w > 0. && h > 0.).then(|| Formula {
+    Some(Formula {
         image: Arc::new(Image::from_bytes(ImageFormat::Svg, svg.into_bytes())),
         width: w as f32,
         height: h as f32,
@@ -96,6 +115,7 @@ pub fn unicode(tex: &str) -> String {
     let mut p = Reader {
         s: tex.chars().collect(),
         at: 0,
+        depth: 0,
     };
     let out = p.until(None);
     // Spaces in the source are not spaces in math (`atom`); the ones relations and named
@@ -127,7 +147,14 @@ pub fn unicode(tex: &str) -> String {
 struct Reader {
     s: Vec<char>,
     at: usize,
+    /// How deep `atom` is nested: past `MAX_DEPTH` the rest reads as written, so a formula
+    /// nested thousands deep (a model in a loop, a page that asks for it) cannot overflow the
+    /// stack.
+    depth: usize,
 }
+
+/// The nesting `unicode` converts; deeper groups and scripts keep their source.
+const MAX_DEPTH: usize = 32;
 
 impl Reader {
     fn peek(&self) -> Option<char> {
@@ -184,6 +211,18 @@ impl Reader {
     }
 
     fn atom(&mut self) -> String {
+        if self.depth >= MAX_DEPTH {
+            let rest: String = self.s[self.at..].iter().collect();
+            self.at = self.s.len();
+            return rest;
+        }
+        self.depth += 1;
+        let out = self.atom_in();
+        self.depth -= 1;
+        out
+    }
+
+    fn atom_in(&mut self) -> String {
         let Some(c) = self.peek() else {
             return String::new();
         };
@@ -667,5 +706,41 @@ mod tests {
             "glyphs as outlines"
         );
         assert!(display(r"\frac{a", ink, 18.).is_none());
+        // Rasterized at twice the design size: the SVG's pt size is 3/4 of that in px.
+        let pt: f32 = svg
+            .split(r#"width=""#)
+            .nth(1)
+            .and_then(|w| w.split('p').next())
+            .and_then(|w| w.parse().ok())
+            .expect("a width in pt");
+        assert!(
+            (pt * 4. / 3. - 2. * f.width).abs() < 2.,
+            "{pt} pt for {} px",
+            f.width
+        );
+        // Too big to draw: the reply shows the source.
+        assert!(display(r"\rule{600em}{600em}", ink, 18.).is_none());
+        assert!(display(r"\hspace{2000em}x", ink, 18.).is_none());
+    }
+
+    /// Nesting thousands deep would overflow the stack (Windows' main thread has 1 MB); past
+    /// `MAX_DEPTH` the source stays as written.
+    #[test]
+    fn deep_inline_math_stops_converting() {
+        let deep =
+            |open: &str, close: &str| format!("{}x{}", open.repeat(5000), close.repeat(5000));
+        let run = |tex: String| {
+            std::thread::Builder::new()
+                .stack_size(256 << 10)
+                .spawn(move || unicode(&tex))
+                .expect("a thread")
+                .join()
+                .expect("no overflow")
+        };
+        // No overflow, and the innermost source is still there.
+        assert!(run(deep("{", "}")).contains('x'));
+        assert!(run("^".repeat(5000) + "x").contains('x'));
+        assert!(run(r"\frac1".repeat(5000) + "x").contains('x'));
+        assert!(run(r"\sqrt{".repeat(5000) + "x").contains('x'));
     }
 }

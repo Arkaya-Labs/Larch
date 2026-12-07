@@ -1200,6 +1200,33 @@ fn math_open(t: &str) -> Option<(String, bool)> {
     }
 }
 
+/// The display formula opening at `lines[i]`: its source, the text after its close on the
+/// closing line, and the line after it. None when it never closes: while a reply streams the
+/// formula shows as its source until the close arrives (drawing each partial formula would keep
+/// an image per token), and in a finished reply a stray `$$` stays text rather than turning the
+/// rest of the reply into one formula.
+fn math_block(lines: &[&str], i: usize) -> Option<(String, String, usize)> {
+    let (first, closed) = math_open(lines[i])?;
+    if closed {
+        return Some((first.trim().to_owned(), String::new(), i + 1));
+    }
+    let close = if lines[i].trim().starts_with("$$") {
+        "$$"
+    } else {
+        r"\]"
+    };
+    let mut body = vec![first];
+    for (j, l) in lines.iter().enumerate().skip(i + 1) {
+        if let Some(k) = l.find(close) {
+            body.push(l[..k].to_owned());
+            let after = l[k + close.len()..].trim().to_owned();
+            return Some((body.join("\n").trim().to_owned(), after, j + 1));
+        }
+        body.push((*l).to_owned());
+    }
+    None
+}
+
 fn block_start(t: &str) -> bool {
     MD_FENCE.is_match(t)
         || HEADING.is_match(t) && t.chars().take_while(|c| *c == '#').count() <= 4
@@ -1263,7 +1290,8 @@ pub fn md_blocks(text: &str) -> Vec<Block> {
                 j += 1;
             }
             let body = body.join("\n");
-            out.push(if &f[2] == "math" {
+            // A ```math fence still open shows as code until it closes (`math_block`).
+            out.push(if &f[2] == "math" && j < lines.len() {
                 Block::Math(body)
             } else {
                 Block::Code {
@@ -1274,26 +1302,12 @@ pub fn md_blocks(text: &str) -> Vec<Block> {
             i = j + 1;
             continue;
         }
-        if let Some((first, closed)) = math_open(t) {
-            let close = if t.trim().starts_with("$$") {
-                "$$"
-            } else {
-                r"\]"
-            };
-            let mut body = vec![first];
-            let mut j = i + 1;
-            if !closed {
-                while j < lines.len() {
-                    if let Some(k) = lines[j].find(close) {
-                        body.push(lines[j][..k].to_owned());
-                        break;
-                    }
-                    body.push(lines[j].to_owned());
-                    j += 1;
-                }
+        if let Some((tex, after, next)) = math_block(&lines, i) {
+            out.push(Block::Math(tex));
+            if !after.is_empty() {
+                out.push(Block::Para(vec![after]));
             }
-            out.push(Block::Math(body.join("\n").trim().to_owned()));
-            i = if closed { i + 1 } else { j + 1 };
+            i = next;
             continue;
         }
         if let Some(h) = HEADING.captures(t) {
@@ -1346,6 +1360,9 @@ pub fn md_blocks(text: &str) -> Vec<Block> {
             let mut items: Vec<Li> = Vec::new();
             // The indents of the lists open around this line, outermost first.
             let mut indents: Vec<usize> = Vec::new();
+            // The last number at each depth: a list counts up from the number it starts at, as
+            // CommonMark does, so `1. 1. 1.` reads 1, 2, 3 and a list split by code goes on at 3.
+            let mut numbers: Vec<Option<u64>> = Vec::new();
             let mut k = i;
             while k < lines.len() {
                 let ln = lines[k];
@@ -1368,12 +1385,13 @@ pub fn md_blocks(text: &str) -> Vec<Block> {
                     if indents.last().is_none_or(|&top| indent > top) {
                         indents.push(indent);
                     }
-                    let mark = &m[2];
+                    let depth = indents.len() - 1;
+                    numbers.resize(depth + 1, None);
+                    let written = m[2].trim_end_matches(['.', ')']).parse::<u64>().ok();
+                    numbers[depth] = written.map(|w| numbers[depth].map_or(w, |n| n + 1));
                     items.push(Li {
-                        depth: indents.len() - 1,
-                        mark: mark
-                            .starts_with(|c: char| c.is_ascii_digit())
-                            .then(|| mark.replace(')', ".")),
+                        depth,
+                        mark: numbers[depth].map(|n| format!("{n}.")),
                         text: ln[m.get(0).expect("whole").end()..].to_owned(),
                     });
                 } else if ln.starts_with([' ', '\t']) && !items.is_empty() {
@@ -1429,7 +1447,7 @@ pub enum Span {
 
 re!(
     INLINE,
-    r"`([^`\n]+)`|\*\*([^*\n]+)\*\*|(^|[\s(])[*_]([^*_\n]+)[*_]([\s).,;:!?]|$)|\[([^\]\n]+)\]\(([^)\s]+)\)|~~([^~\n]+)~~|\$\$([^$\n]+)\$\$|\\\((.+?)\\\)|\\\$|\$([^\s$](?:[^$\n]*[^\s$\\])?)\$([^0-9]|$)"
+    r"`([^`\n]+)`|\*\*([^*\n]+)\*\*|(^|[\s(])[*_]([^*_\n]+)[*_]([\s).,;:!?]|$)|\[([^\]\n]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)|~~([^~\n]+)~~|\$\$([^$\n]+)\$\$|\\\((.+?)\\\)|\\\$|\$([^\s$](?:[^$\n]*[^\s$\\])?)\$"
 );
 
 /// A line split into spans: inline code, bold, italics, struck text, links and inline math.
@@ -1458,12 +1476,24 @@ pub fn spans(s: &str) -> Vec<(String, Span)> {
             push(g(4), Span::Italic);
             push(g(5), Span::Plain);
         } else if m.get(6).is_some() {
-            push(g(6), Span::Link(g(7).to_owned()));
+            // Only a web page opens on a click: a model (or a page it read) can write any address,
+            // and `file:`, `ms-settings:` or a program's path would open or run it.
+            match web_url(g(7)) {
+                Some(url) => push(g(6), Span::Link(url)),
+                None => push(g(6), Span::Plain),
+            }
         } else if m.get(8).is_some() {
             push(g(8), Span::Strike);
         } else if let Some(tex) = m.get(9).or(m.get(10)).or(m.get(11)) {
-            push(&crate::math::unicode(tex.as_str()), Span::Math);
-            push(g(12), Span::Plain);
+            // `$20/$30` is two prices: a `$…$` right before a digit is not math. Long math stays
+            // as written.
+            let price =
+                m.get(11).is_some() && s[whole.end()..].starts_with(|c: char| c.is_ascii_digit());
+            if price || tex.len() > 300 {
+                push(whole.as_str(), Span::Plain);
+            } else {
+                push(&crate::math::unicode(tex.as_str()), Span::Math);
+            }
         } else {
             // `\$`: a dollar sign.
             push("$", Span::Plain);
@@ -2178,6 +2208,11 @@ mod tests {
             }
         );
         assert_eq!(b[4], Block::List(vec![li(0, Some("1."), "first")]));
+        let split = md_blocks("3. three\n4. four");
+        assert_eq!(
+            split[0],
+            Block::List(vec![li(0, Some("3."), "three"), li(0, Some("4."), "four")])
+        );
         assert_eq!(
             spans("a **b** `c` _d_ [e](http://x) ~~f~~"),
             vec![
@@ -2188,18 +2223,18 @@ mod tests {
                 (" ".into(), Span::Plain),
                 ("d".into(), Span::Italic),
                 (" ".into(), Span::Plain),
-                ("e".into(), Span::Link("http://x".into())),
+                ("e".into(), Span::Link("http://x/".into())),
                 (" ".into(), Span::Plain),
                 ("f".into(), Span::Strike),
             ]
         );
     }
 
-    /// Lists nest by indent and keep the numbers written: a list split by a code block goes on
-    /// at 3, not 1 again.
+    /// Lists nest by indent and count up from the number they start at, as CommonMark does:
+    /// `1. 1. 1.` reads 1, 2, 3, and a list split by a code block goes on at 3, not 1 again.
     #[test]
-    fn lists_nest_and_keep_their_numbers() {
-        let b = md_blocks("1. one\n   - sub\n     - subsub\n   - sub2\n2. two\n\n3. three");
+    fn lists_nest_and_count_from_their_start() {
+        let b = md_blocks("1. one\n   - sub\n     - subsub\n   - sub2\n1. two\n\n1. three");
         let shape: Vec<(usize, Option<String>, String)> = match &b[..] {
             [Block::List(items)] => (items.iter())
                 .map(|l| (l.depth, l.mark.clone(), l.text.clone()))
@@ -2242,12 +2277,63 @@ mod tests {
         assert_eq!(b[5], Block::Math("x^2".into()));
         assert_eq!(b[6], Block::Math("y".into()));
         assert_eq!(b[7], Block::Para(vec!["After".into()]));
-        // Still streaming: the formula so far, with no end yet.
+        // Still streaming, or a stray `$$`: the source as text, not the rest of the reply as a
+        // formula.
         assert_eq!(
             md_blocks("Then\n$$\n\\sum_{i=1}"),
             [
                 Block::Para(vec!["Then".into()]),
-                Block::Math("\\sum_{i=1}".into())
+                Block::Para(vec!["$$".into(), "\\sum_{i=1}".into()])
+            ]
+        );
+        let stray = md_blocks("Before\n$$ is the shell PID.\n\n## Heading\n- item");
+        assert_eq!(stray[2], Block::Heading(2, "Heading".into()));
+        assert!(matches!(stray[3], Block::List(_)));
+        assert!(matches!(&md_blocks("```math\nx^2")[0], Block::Code { .. }));
+        // Text after the close on the same line is kept.
+        assert_eq!(
+            md_blocks("$$\nx^2\n$$ where x is real\nNext"),
+            [
+                Block::Math("x^2".into()),
+                Block::Para(vec!["where x is real".into()]),
+                Block::Para(vec!["Next".into()])
+            ]
+        );
+    }
+
+    /// Only web addresses open on a click; brackets in an address stay in it.
+    #[test]
+    fn only_web_links_are_links() {
+        let link = |s: &str| -> Vec<Span> {
+            (spans(s).into_iter())
+                .map(|(_, k)| k)
+                .filter(|k| matches!(k, Span::Link(_)))
+                .collect()
+        };
+        for bad in [
+            "file:///C:/Windows/System32/calc.exe",
+            "ms-settings:privacy",
+            "smb://host/share",
+            r"C:\Windows\System32\calc.exe",
+            "https://user:pw@example.com/",
+        ] {
+            assert!(
+                link(&format!("[Read the source]({bad})")).is_empty(),
+                "{bad}"
+            );
+            assert_eq!(
+                spans(&format!("[Read]({bad})")),
+                [("Read".into(), Span::Plain)]
+            );
+        }
+        assert_eq!(
+            spans("[Rust](https://en.wikipedia.org/wiki/Rust_(programming_language)) is"),
+            [
+                (
+                    "Rust".into(),
+                    Span::Link("https://en.wikipedia.org/wiki/Rust_(programming_language)".into())
+                ),
+                (" is".into(), Span::Plain)
             ]
         );
     }
@@ -2268,6 +2354,14 @@ mod tests {
         assert!(math("pay \\$5 and \\$6").is_empty());
         assert_eq!(spans("pay \\$5 now"), [("pay $5 now".into(), Span::Plain)]);
         assert_eq!(math("`$x$` in code"), Vec::<String>::new());
+        // The character after a closing `$` is not used up.
+        assert_eq!(
+            spans("$x$**b**"),
+            [("x".into(), Span::Math), ("b".into(), Span::Bold)]
+        );
+        // Long inline math stays as written.
+        let long = format!("${}$", "x+".repeat(200) + "x");
+        assert_eq!(spans(&long), [(long.clone(), Span::Plain)]);
     }
 
     #[test]
