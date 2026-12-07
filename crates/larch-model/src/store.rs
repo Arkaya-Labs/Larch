@@ -60,11 +60,11 @@ const READERS: usize = 8;
 /// Polls of its answer a device-checked route makes per ask before it gives up
 /// ([`store_link::TIMEOUT`]).
 // ponytail: picked, not measured (about 0.4 s at 0.1 us a poll); size it from the Mac's spin probe.
-const SPIN: u32 = 1 << 22;
+pub(super) const SPIN: u32 = 1 << 22;
 
 /// How long the answering thread spins on calls in flight that make no progress before it polls
 /// once a millisecond, so a call the device never runs (a lost device) does not hold a core.
-const SPIN_FOR: Duration = Duration::from_secs(1);
+pub(super) const SPIN_FOR: Duration = Duration::from_secs(1);
 
 /// One projection (gate, up or down) of a store layer: where its slots start in the store buffer,
 /// one expert's bytes and their dtype and matrix shape (`[N, k]`), and expert 0's offset in the
@@ -382,7 +382,9 @@ impl Store {
         if let Err(e) = file.skip_page_cache() {
             eprintln!("larch: the expert store's reads go through the page cache ({e})");
         }
-        let mut reader = Reader::new(file).map_err(|_| LoadError::Io)?;
+        let read = move |at, buf: &mut [u8]| file.read_exact_at_shared(at, buf);
+        let mut reader =
+            Reader::new(READERS, "larch-store", Arc::new(read)).map_err(|_| LoadError::Io)?;
         let layers: Vec<Option<StoreLayer>> = (layout.layers.into_iter())
             .map(|l| l.map(|(rs, r)| StoreLayer::new(rs, &r, m.experts as usize)))
             .collect();
@@ -473,28 +475,28 @@ struct Check {
     answerer: Option<JoinHandle<()>>,
 }
 
-/// What the route's caller and the answering thread share.
-struct Shared {
+/// What the route's caller and the answering thread share (also Qwen 4's history pages, one per route).
+pub(super) struct Shared {
     /// The host's side of [`Check::link`].
-    link: Link,
+    pub(super) link: Link,
     /// Per layer, the value of its last call (0 before the first): the call is in flight until the
     /// layer's `routed` word reads it. And the last call the answering thread counted.
-    last: Vec<AtomicU32>,
-    counted: Vec<AtomicU32>,
+    pub(super) last: Vec<AtomicU32>,
+    pub(super) counted: Vec<AtomicU32>,
     /// Set at each call, so a parked answering thread wakes.
-    wake: (Mutex<bool>, Condvar),
-    stop: AtomicBool,
+    pub(super) wake: (Mutex<bool>, Condvar),
+    pub(super) stop: AtomicBool,
 }
 
 impl Shared {
     /// Wakes the answering thread, if parked.
-    fn wake(&self) {
+    pub(super) fn wake(&self) {
         *self.wake.0.lock().unwrap_or_else(PoisonError::into_inner) = true;
         self.wake.1.notify_one();
     }
 
     /// Parks until a call or the stop.
-    fn park(&self) {
+    pub(super) fn park(&self) {
         let (lock, woken) = &self.wake;
         let mut w = lock.lock().unwrap_or_else(PoisonError::into_inner);
         while !*w && !self.stop.load(Ordering::Acquire) {
@@ -561,7 +563,7 @@ impl Check {
 
 /// The value of the call after one of value `last` (0 for none): the next multiple of 256, never 0,
 /// so never the last one's.
-fn next_value(last: u32) -> u32 {
+pub(super) fn next_value(last: u32) -> u32 {
     match last.wrapping_add(256) {
         0 => 256,
         v => v,
@@ -1338,9 +1340,9 @@ struct Batch {
     pieces: usize,
 }
 
-/// Reads of the model file on [`READERS`] threads, each into a buffer that comes back to be reused:
-/// a step's needed reads first, read-ahead after them.
-struct Reader {
+/// Reads of a file on its threads ([`READERS`] for the model file), each into a buffer that comes back
+/// to be reused: a step's needed reads first, read-ahead after them.
+pub(super) struct Reader {
     queue: Arc<(Mutex<Queue>, Condvar)>,
     done: Receiver<Done>,
     /// Pieces of other batches that came in while one was finishing.
@@ -1386,19 +1388,22 @@ fn next_job(queue: &(Mutex<Queue>, Condvar)) -> Option<Job> {
     }
 }
 
+/// A positional read of a [`Reader`]'s file: fills the buffer from the byte offset.
+pub(super) type ReadAt = dyn Fn(u64, &mut [u8]) -> std::io::Result<()> + Send + Sync;
+
 impl Reader {
-    fn new(file: ModelFile) -> std::io::Result<Reader> {
-        let file = Arc::new(file);
+    /// `threads` reader threads, named `name`-n, each filling its jobs through `read`.
+    pub(super) fn new(threads: usize, name: &str, read: Arc<ReadAt>) -> std::io::Result<Reader> {
         let queue = Arc::new((Mutex::new(Queue::default()), Condvar::new()));
         let (tx, done) = channel();
-        let workers = (0..READERS)
+        let workers = (0..threads)
             .map(|n| {
-                let (file, queue, tx) = (Arc::clone(&file), Arc::clone(&queue), tx.clone());
+                let (read, queue, tx) = (Arc::clone(&read), Arc::clone(&queue), tx.clone());
                 std::thread::Builder::new()
-                    .name(format!("larch-store-{n}"))
+                    .name(format!("{name}-{n}"))
                     .spawn(move || {
                         while let Some(mut j) = next_job(&queue) {
-                            let ok = file.read_exact_at_shared(j.at, &mut j.buf).is_ok();
+                            let ok = read(j.at, &mut j.buf).is_ok();
                             let (batch, i, buf) = (j.batch, j.i, j.buf);
                             if tx.send(Done { batch, i, buf, ok }).is_err() {
                                 return;
@@ -1491,7 +1496,7 @@ impl Reader {
     }
 
     /// [`Reader::start`] then [`Reader::finish`]: `pieces` read now.
-    fn read(
+    pub(super) fn read(
         &mut self,
         pieces: &[(u64, u64)],
         land: impl FnMut(usize, &[u8]) -> Result<(), KError>,
@@ -1662,7 +1667,8 @@ mod tests {
         std::fs::write(&path, &bytes).unwrap();
         let (file, _) = ModelFile::open(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
-        let mut r = Reader::new(file).unwrap();
+        let read = move |at, buf: &mut [u8]| file.read_exact_at_shared(at, buf);
+        let mut r = Reader::new(READERS, "larch-store", Arc::new(read)).unwrap();
         let pieces =
             |from: u64| -> Vec<(u64, u64)> { (0..40).map(|i| (from + i * 97, 64)).collect() };
         let (a, b) = (pieces(0), pieces(5000));

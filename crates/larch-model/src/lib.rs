@@ -29,8 +29,8 @@ pub use fake::FakeModel;
 pub use tokcheck::{TokcheckError, tokcheck};
 pub use tokenizer::{Detokenizer, Tokenizer};
 pub use transformer::{
-    ExpertPlan, MMVQ_MAX_ROWS, MTP_GUESSES, MtpCache, MtpDrafter, PREFILL_STREAM_ROWS, Placement,
-    RouteCase, StoreStats, Transformer,
+    ExpertPlan, MMVQ_MAX_ROWS, MTP_GUESSES, MtpCache, MtpDrafter, PREFILL_STREAM_ROWS, PageStats,
+    Placement, QsaPages, RouteCase, StoreStats, Transformer,
 };
 
 use larch_kernels::{Backend, DType, KError, KvPool, Stream, Tensor};
@@ -177,6 +177,14 @@ pub struct HostRows<'a> {
     /// Per row at KV index p, the four M-RoPE positions of KV index p + 1 - [`Model::pool_block`]
     /// (zeros where that is negative): the first position of the block the row ends, where it ends one.
     pub pooled: &'a [[i32; 4]],
+    /// The step's block table as uploaded ([`StepBatch::block_table`], `[seqs, table_width]` in row
+    /// order) and its decode rows' lengths ([`StepBatch::seq_lens`]), with the pool the step writes:
+    /// for a model that keeps pages of its own ([`Model::page_cache_blocks`]). Empty and `None` where
+    /// a caller has none, and such a model then keeps every page in the pool.
+    pub block_table: &'a [i32],
+    pub table_width: usize,
+    pub decode_lens: &'a [i32],
+    pub pool: Option<&'a KvPool<'a>>,
 }
 
 /// [`HostRows::context`] for positions `rows` of the sequence `seq` (images already
@@ -377,6 +385,24 @@ pub trait Model: Send {
     /// [`Model::context_tokens`] or [`Model::pool_block`] > 0, beside [`Model::embed_tokens`]: such a
     /// model refuses an eager pass not primed so (`InvalidArg`).
     fn host_rows(&self, _s: &Stream, _rows: &HostRows) -> Result<(), KError> {
+        Ok(())
+    }
+
+    /// Pool blocks the model keeps for pages of its own (Qwen 4's history pages on the SSD,
+    /// `LARCH_QSA_PAGES`), which the engine carves off the top of the pool at load and never hands to
+    /// a sequence; 0 for none.
+    fn page_cache_blocks(&self) -> u32 {
+        0
+    }
+
+    /// Blocks `blocks` of a pool of `blocks.end` blocks of `block_tokens` positions are the model's
+    /// ([`Model::page_cache_blocks`]) from now on, until the next call.
+    fn set_page_cache(
+        &mut self,
+        _s: &Stream,
+        _blocks: std::ops::Range<u32>,
+        _block_tokens: u32,
+    ) -> Result<(), KError> {
         Ok(())
     }
 

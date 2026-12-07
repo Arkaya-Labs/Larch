@@ -1170,6 +1170,28 @@ fn host_available(p: &larch_kernels::DeviceProps) -> Option<u64> {
 
 /// The KV pool's layers and one block's bytes in one layer of K (or V) of `kv` pages, as [`KvPool`]
 /// lays it out: `[layer][block][token][head][dim]`.
+/// Resets the scheduler's pool to a load's blocks, less the page cache its model keeps
+/// ([`Model::page_cache_blocks`], at most half the pool) off the top, which the model then owns. A
+/// model that cannot start its cache keeps every block for the scheduler.
+fn carve_page_cache(sched: &mut Scheduler, loaded: &mut Loaded, s: &Stream) {
+    let total = loaded.info.deployment.kv_pool_blocks;
+    let cache = loaded.model.page_cache_blocks().min(total / 2);
+    sched.reset_pool(total - cache);
+    if cache == 0 {
+        return;
+    }
+    let blocks = total - cache..total;
+    match loaded.model.set_page_cache(s, blocks, BLOCK_TOKENS as u32) {
+        Ok(()) => sched.page_cache = cache,
+        Err(e) => {
+            eprintln!(
+                "larch: the model's page cache did not start ({e}); every block stays a sequence's"
+            );
+            sched.reset_pool(total);
+        }
+    }
+}
+
 fn kv_layout(mc: &ModelConfig, kv: DType) -> (usize, usize) {
     let per_block = BLOCK_TOKENS as u64 * u64::from(mc.n_kv_heads) * u64::from(mc.head_dim);
     (mc.kv_layers as usize, kv.bytes(per_block) as usize)
@@ -2455,6 +2477,9 @@ impl Engine {
             opts,
         };
         e.warm_up();
+        if let Some(l) = e.loaded.as_mut() {
+            carve_page_cache(&mut e.sched, l, &e.s);
+        }
         e.sched.set_state_slots(state_slots);
         e.sched.state_size = (e.loaded.as_ref()).map_or(0, |l| l.model.state_size());
         if let Some(l) = e.loaded.as_ref() {
@@ -4013,7 +4038,7 @@ impl Engine {
                 }
             };
             loaded.info.caps.device_sample = old_caps.device_sample;
-            self.sched.reset_pool(loaded.info.deployment.kv_pool_blocks);
+            carve_page_cache(&mut self.sched, &mut loaded, &self.s);
             self.sched.set_state_slots(loaded.model.state_slots());
             self.sched.state_size = loaded.model.state_size();
             let (layers, block) = kv_layout(loaded.model.config(), loaded.kv_dtype);
@@ -5675,7 +5700,8 @@ impl Engine {
         let pool = KvPool {
             k: &loaded.k,
             v: &loaded.v,
-            n_blocks: self.sched.blocks.total() as u32,
+            // The whole pool, with any page cache the model keeps above the scheduler's blocks.
+            n_blocks: self.sched.blocks.total() as u32 + self.sched.page_cache,
             block_tokens: BLOCK_TOKENS as u32,
             n_layers: mc.kv_layers,
             n_kv_heads: mc.n_kv_heads,
@@ -5803,6 +5829,10 @@ impl Engine {
         let host = HostRows {
             context: &context,
             pooled: &pooled,
+            block_table: &packed[at[3]..at[3] + seq_rows * width],
+            table_width: width,
+            decode_lens: &packed[at[4]..at[4] + nd + pad],
+            pool: Some(&pool),
         };
         loaded.model.host_rows(&self.s, &host)?;
         let replayed = if !runs.is_empty() {

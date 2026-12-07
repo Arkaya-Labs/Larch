@@ -913,6 +913,9 @@ pub(crate) struct Totals {
 
 pub(crate) struct Scheduler {
     pub(crate) blocks: Blocks,
+    /// Pool blocks past [`Scheduler::blocks`] that the model keeps as its page cache
+    /// ([`larch_model::Model::page_cache_blocks`]); 0 again at each pool reset.
+    pub(crate) page_cache: u32,
     pub(crate) prefix: PrefixCache,
     /// (slot, block): states the last step ended on at a checkpoint of a block that holds none,
     /// for the engine to save ([`PrefixCache::reserve`], [`PrefixCache::keep`]) before the next.
@@ -1084,6 +1087,7 @@ impl Scheduler {
             slice_images: false,
             units_ready: HashSet::new(),
             blocks: Blocks::new(n_blocks),
+            page_cache: 0,
             prefix: PrefixCache::default(),
             saves: Vec::new(),
             cut_saves: Vec::new(),
@@ -1188,6 +1192,7 @@ impl Scheduler {
             self.forget(session, p.note.turn, ReuseMiss::Reloaded, id, p.tokens);
         }
         self.blocks = Blocks::new(n_blocks);
+        self.page_cache = 0;
     }
 
     /// Takes the parked sequences a same-model reload may carry across ([`Self::carry_in`]), most

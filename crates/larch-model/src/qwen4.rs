@@ -111,6 +111,8 @@ pub(super) struct Sparse {
     /// i32 `[rows, 4]`: each row's pooled key's rope positions ([`crate::HostRows::pooled`]); with
     /// the MTP block, [`crate::MTP_GUESSES`] rows at least.
     pub(super) pos: Buffer,
+    /// The history pages on the SSD, under `LARCH_QSA_PAGES`.
+    pub(super) pages: Option<super::qsa_pages::Pages>,
 }
 
 /// Qwen 4's weights beyond Qwen 3.5's, and their scratch.
@@ -587,7 +589,11 @@ impl Sparse {
             false => rows,
         };
         let alloc = |b: u64| Buffer::alloc(dev, b.max(1)).map_err(|e| fit_err(dev, b, e));
+        let env = super::qsa_pages::QsaPages::read(|k| std::env::var(k).ok());
+        let sparse: Vec<bool> = layers.iter().map(Option::is_some).collect();
+        let pages = super::qsa_pages::Pages::new(env, &sparse, block, top);
         Ok(Some(Sparse {
+            pages,
             layers,
             mtp,
             draft: Cell::new(None),
@@ -845,6 +851,9 @@ impl Transformer {
         }
         if let Some(sp) = &q.qsa {
             s.upload(&sp.pos, 0, h.pooled.as_flattened())?;
+            if let Some(p) = &sp.pages {
+                p.prepare(s, h)?;
+            }
         }
         q.primed.set(Some(rows));
         Ok(())
@@ -929,7 +938,14 @@ impl Transformer {
                 &attn.rows(r0, n)?,
             )
         };
-        if nd > 0 {
+        // The decode row through the history pages, where they route this step; else fused.
+        let paged = match (&sp.pages, sp.draft.get()) {
+            (Some(p), None) if nd > 0 => {
+                p.attend(s, b, kv, &index, layer, il, head, q, &iq, scale, attn)?
+            }
+            _ => false,
+        };
+        if nd > 0 && !paged {
             run(0, nd, &b.block_table.rows(0, nd)?, None, &b.seq_lens)?;
         }
         if np > 0 {

@@ -15,8 +15,8 @@ use larch_kernels::{
 };
 use larch_model::gguf::{Gguf, Value, write};
 use larch_model::{
-    Arch, ExpertPlan, Histogram, Model, ModelConfig, MoeCfg, MtpDrafter, Placement, StateBatch,
-    StepBatch, Taps, Transformer, context_rows, tiny,
+    Arch, ExpertPlan, Histogram, Model, ModelConfig, MoeCfg, MtpDrafter, Placement, QsaPages,
+    StateBatch, StepBatch, Taps, Transformer, context_rows, tiny,
 };
 use larch_records::LoadError;
 
@@ -280,6 +280,10 @@ impl Run {
         let host = larch_model::HostRows {
             context: &context,
             pooled: &pooled,
+            block_table: &table,
+            table_width: per as usize,
+            decode_lens: &lens,
+            pool: Some(&pool),
         };
         self.model.host_rows(&self.s, &host)?;
         run(
@@ -956,6 +960,58 @@ fn qwen4_refuses_a_budget_of_part_blocks() {
         );
         assert_eq!(m.is_ok(), whole, "top_k {top_k}");
     }
+}
+
+/// Qwen 4's history pages give the in-memory logits bit for bit: a decode row's sparse attention through
+/// select, the store routes and located attention, with every page kept (no read) and with all but the
+/// first and the newest two forced off the GPU into a page file, read back on each miss into a hot cache
+/// of 3 pool blocks (slot 1's last), so most steps evict.
+#[test]
+fn qwen4_history_pages_give_the_in_memory_logits() {
+    let dev = Device::open(CPU).unwrap();
+    let path = std::env::temp_dir().join(format!("larch-q4-pages-{}.gguf", std::process::id()));
+    std::fs::write(&path, tiny::qwen4(7, 2 * tiny::IDX_BLOCK)).unwrap();
+    let prompt = tokens(200, 3);
+    let steps = tokens(60, 5);
+    let run = |pages: Option<QsaPages>| {
+        let mut r = Run::new(&path, &dev, 2);
+        let on = pages.is_some();
+        r.model.set_qsa_pages(pages);
+        if on {
+            let per = (CTX / BLOCK) as u32;
+            r.model
+                .set_page_cache(&r.s, 2 * per - 3..2 * per, BLOCK as u32)
+                .unwrap();
+        }
+        let mut out = r.sequence(0, &prompt, 64);
+        for (i, &t) in steps.iter().enumerate() {
+            out.extend(r.step(&[Part::decode(0, prompt.len() as i32 + i as i32, t)]));
+        }
+        (out, r.model.qsa_page_stats())
+    };
+    let (want, none) = run(None);
+    assert_eq!(none, None);
+    let pages = |keep| QsaPages {
+        cache: 3,
+        keep,
+        first_tokens: 16,
+        dir: std::env::temp_dir(),
+    };
+    let (kept, st) = run(Some(pages(None)));
+    same(&want, &kept, "every page kept");
+    let st = st.unwrap();
+    assert_eq!((st.steps, st.asks, st.pages_written), (60, 0, 0), "{st:?}");
+    let (forced, st) = run(Some(pages(Some(2))));
+    std::fs::remove_file(&path).unwrap();
+    same(&want, &forced, "pages off the GPU");
+    let st = st.unwrap();
+    assert_eq!(st.steps, 60, "{st:?}");
+    // More pages read than the cache's 3 slots: the misses evicted.
+    assert!(
+        st.asks > 0 && st.pages_read > 3 && st.pages_written > 10,
+        "{st:?}"
+    );
+    assert_eq!(st.pages_read, st.misses, "{st:?}");
 }
 
 /// A hybrid model refuses a step without its state that it runs with it, and a slot out of range to

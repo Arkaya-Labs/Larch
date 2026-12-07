@@ -28,6 +28,8 @@ use crate::{
     Arch, EmbedRun, Model, ModelConfig, MoeCfg, RouterDeltas, StateBatch, StepBatch, Taps,
 };
 
+#[path = "qsa_pages.rs"]
+mod qsa_pages;
 #[path = "qwen35.rs"]
 mod qwen35;
 #[path = "qwen35_mtp.rs"]
@@ -37,6 +39,7 @@ mod qwen4;
 #[path = "store.rs"]
 mod store;
 
+pub use qsa_pages::{PageStats, QsaPages};
 pub use qwen35_mtp::{MTP_GUESSES, MtpCache, MtpDrafter};
 pub use store::StoreStats;
 
@@ -4510,6 +4513,52 @@ impl Model for Transformer {
             Some(_) => self.host_rows_q4(s, rows),
             None => Ok(()),
         }
+    }
+
+    fn page_cache_blocks(&self) -> u32 {
+        let pages = self
+            .q4
+            .as_ref()
+            .and_then(|q| q.qsa.as_ref()?.pages.as_ref());
+        pages.map_or(0, qsa_pages::Pages::cache_blocks)
+    }
+
+    fn set_page_cache(
+        &mut self,
+        s: &Stream,
+        blocks: std::ops::Range<u32>,
+        block_tokens: u32,
+    ) -> Result<(), KError> {
+        let row = DType::F16.bytes(u64::from(self.cfg.n_kv_heads) * u64::from(self.cfg.head_dim));
+        let pages = self
+            .q4
+            .as_mut()
+            .and_then(|q| q.qsa.as_mut()?.pages.as_mut());
+        match pages {
+            Some(p) => p.start(s, blocks, block_tokens, row),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Transformer {
+    /// Qwen 4's history pages on the SSD from now on, in place of what `LARCH_QSA_PAGES` set at load
+    /// (`None` turns them off); they start at the next [`Model::set_page_cache`]. Any other model
+    /// ignores it.
+    pub fn set_qsa_pages(&mut self, pages: Option<QsaPages>) {
+        if let Some(sp) = self.q4.as_mut().and_then(|q| q.qsa.as_mut()) {
+            let sparse: Vec<bool> = sp.layers.iter().map(Option::is_some).collect();
+            sp.pages = qsa_pages::Pages::new(pages, &sparse, sp.block, sp.top);
+        }
+    }
+
+    /// The history pages' fetch-step counts since they started; `None` while they are off.
+    pub fn qsa_page_stats(&self) -> Option<PageStats> {
+        let pages = self
+            .q4
+            .as_ref()
+            .and_then(|q| q.qsa.as_ref()?.pages.as_ref());
+        pages.and_then(qsa_pages::Pages::stats)
     }
 }
 
