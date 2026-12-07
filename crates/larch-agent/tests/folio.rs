@@ -139,6 +139,7 @@ impl Run<'_> {
             namespace: NAMESPACE,
             context,
             keep: true,
+            large: false,
             budget: None,
             stop: &self.stop,
             tools: Vec::new(),

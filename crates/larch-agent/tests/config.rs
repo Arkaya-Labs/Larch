@@ -34,6 +34,7 @@ fn a_missing_file_is_the_defaults() {
         max_workers: 8,
         docs_workers: 7,
         docs_window: 0,
+        docs_large: false,
         docs_keep_ready: true,
         docs_cache_bytes: None,
         web_pages: 5,
@@ -89,6 +90,7 @@ fn every_key_reads_with_comments_crlf_a_bom_and_a_home_folder() {
          max_workers = 3\r\n\
          docs_workers = 14\r\n\
          docs_window = 128\r\n\
+         docs_route = \"large\"\r\n\
          docs_keep_ready = false\r\n\
          docs_cache_bytes = 1073741824\r\n\
          web_pages = 3\r\n\
@@ -118,6 +120,7 @@ fn every_key_reads_with_comments_crlf_a_bom_and_a_home_folder() {
         max_workers: 3,
         docs_workers: 14,
         docs_window: 128,
+        docs_large: true,
         docs_keep_ready: false,
         docs_cache_bytes: Some(1 << 30),
         web_pages: 3,
@@ -451,6 +454,19 @@ fn doc_followups_takes_on_or_off_and_followup_tokens_500_and_up() {
     );
     let config = load(dir.path()).unwrap();
     assert_eq!((config.doc_followups, config.followup_tokens), (false, 500));
+}
+
+#[test]
+fn docs_route_takes_auto_or_large() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "docs_route = \"small\"\n");
+    let err = load(dir.path()).unwrap_err().to_string();
+    assert!(
+        err.contains("docs_route takes \"auto\" or \"large\""),
+        "{err}"
+    );
+    write(dir.path(), "docs_route = \"auto\"\n");
+    assert!(!load(dir.path()).unwrap().docs_large);
 }
 
 #[test]
