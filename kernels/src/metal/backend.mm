@@ -115,9 +115,9 @@ struct mtl_device : larch_device {
   // Every buffer's allocation, on every stream's queue (see resident()); nil when it cannot be made.
   id<MTLResidencySet> resident = nil;
   // moe_store_route's pipeline, compiled at its first call (store_route_pipeline); nil with the reason when refused.
-  mutable std::once_flag store_route_once;
+  mutable std::once_flag store_route_once{};
   mutable id<MTLComputePipelineState> store_route = nil;
-  mutable std::string store_route_why;
+  mutable std::string store_route_why{};
 };
 struct mtl_buffer : larch_buffer {
   id<MTLBuffer> buf;
