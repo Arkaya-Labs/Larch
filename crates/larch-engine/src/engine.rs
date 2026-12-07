@@ -37,7 +37,7 @@ use crate::fit::{
 };
 use crate::guard::{Guard, Target};
 use crate::guess::{Draft, DraftStep, draft_blocks, drafted};
-use crate::sample::{CANDIDATES, Row, check, top};
+use crate::sample::{CANDIDATES, Row, check, keyed, top};
 use crate::sched::{
     BLOCK_TOKENS, Denied, Limits, Logit, PinnedChain, Policy, Sampled, Scheduler, Seq, StepPlan,
     Suspended, TAP_SEATS, Unguessed, unnamed_file,
@@ -6323,6 +6323,8 @@ impl Engine {
         let mut scores = scores.iter();
         sampled.clear();
         let mut stopped = None;
+        // Where checks may be trees, a sampled request draws every token by keyed noise.
+        let keyed_noise = self.sched.trees;
         for (i, l) in rows.iter().enumerate() {
             let row = Row {
                 vals: &vals[i * c..][..c],
@@ -6385,7 +6387,15 @@ impl Engine {
                     }
                     None => {
                         let ban: &[u32] = if r.ignore_eos { &r.stop_tokens } else { &[] };
-                        let mut t = check(&row, &r.sampling, top_n, ban, guess, &mut r.rng);
+                        // The noise of the position the row holds: a tree row's is its depth's.
+                        let at = match tree_row {
+                            Some(_) => r.seq.n_kv + r.path.len() - 1,
+                            None => l.pos,
+                        };
+                        let mut t = match keyed_noise && r.sampling.temperature > 0.0 {
+                            true => keyed(&row, &r.sampling, top_n, ban, r.noise_key, at as u64),
+                            false => check(&row, &r.sampling, top_n, ban, guess, &mut r.rng),
+                        };
                         if !r.score_ids.is_empty() {
                             t.top = (r.score_ids.iter())
                                 .zip(scores.by_ref())
@@ -14000,6 +14010,45 @@ mod tests {
                 // A round that kept no guess (its next token not the drafted one) stays on the path.
                 assert!(t.off_path * 2 > t.tree_rounds, "{arch:?}: {t:?}");
                 assert!(t.guesses_kept > t.tree_rounds, "{arch:?}: {t:?}");
+            }
+        }
+
+        /// Sampled requests (serve's defaults: temperature 0.7, top-p 0.95, top-k 40), seeded and
+        /// not, where checks may be trees: each token is drawn by keyed noise, so trees kept off
+        /// their path ([`TreeOracle`]) and DFlash2's trees give the very output of no guesses, on
+        /// the dense, hybrid and MoE hybrid targets, with tree rounds kept.
+        #[test]
+        fn sampled_trees_keep_the_keyed_output() {
+            for (arch, seed) in [(Arch::Llama, 0), (Arch::Qwen35, 2), (Arch::Qwen35Moe, 3)] {
+                let reqs: Vec<Request> = (prompts(seed).into_iter().enumerate())
+                    .map(|(i, mut r)| {
+                        r.sampling = SamplingParams {
+                            temperature: 0.7,
+                            top_p: 0.95,
+                            top_k: 40,
+                            repeat_penalty: 1.0,
+                            seed: (i % 2 == 0).then_some(i as u64),
+                        };
+                        r
+                    })
+                    .collect();
+                let go = |(mut e, h): (Engine, EngineHandle)| {
+                    (e.sched.trees, e.sched.tree_min) = (true, 7);
+                    let hs: Vec<_> = reqs.iter().map(|r| h.submit(r.clone()).unwrap()).collect();
+                    let out = drive(&mut e, &hs);
+                    (out, e.sched.tot)
+                };
+                let (plain, _) = go(engine(arch, 0, Box::new(PromptLookup), 0, false));
+                let oracle = Box::new(TreeOracle(refs(&reqs, &plain)));
+                let (out, t) = go(engine(arch, 7, oracle, 0, false));
+                same(&out, &plain);
+                assert!(t.off_path * 2 > t.tree_rounds, "{arch:?}: {t:?}");
+                assert!(t.guesses_kept > t.tree_rounds, "{arch:?}: {t:?}");
+                let draft = Some(Drafted::Dflash2(15));
+                let dflash2 = engine_with(arch, 0, Box::new(PromptLookup), 0, false, draft);
+                let (out, t) = go(dflash2);
+                same(&out, &plain);
+                assert!(t.tree_rounds > 0, "{arch:?}: {t:?}");
             }
         }
 

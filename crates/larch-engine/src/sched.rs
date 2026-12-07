@@ -12,7 +12,7 @@ use larch_records::{
     EngineError, Finish, Outcome, ReclaimEvent, ReclaimReason, RequestClass, RequestSpan, ReuseMiss,
 };
 use rand_chacha::ChaCha8Rng;
-use rand_chacha::rand_core::SeedableRng;
+use rand_chacha::rand_core::{RngCore, SeedableRng};
 
 use crate::grammar::Live;
 use crate::guess::{
@@ -436,10 +436,11 @@ fn by_confidence() -> bool {
     *ON.get_or_init(|| !std::env::var("LARCH_DRAFT_CONF").is_ok_and(|v| v == "0"))
 }
 
-/// LARCH_DRAFT_TREE=1: a greedy sequence whose drafter grows draft trees (the load's DFlash2
-/// drafter) checks a tree of guesses (Splash's verify tree), not a chain: the check keeps the
-/// longest branch the target agrees with. Not with the guess pool (LARCH_GUESS_POOL=1), whose
-/// drafts are chains.
+/// LARCH_DRAFT_TREE=1: a sequence whose drafter grows draft trees (the load's DFlash2 drafter)
+/// checks a tree of guesses (Splash's verify tree), not a chain: the check keeps the branch the
+/// target's picks follow. A sampled sequence then draws every token by keyed noise
+/// ([`crate::sample::keyed`]), so its picks are the same whatever was guessed. Not with the guess
+/// pool (LARCH_GUESS_POOL=1), whose drafts are chains.
 // ponytail: opt-in until a Mac bench of tree against chain checks; then the default.
 fn tree_checks() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -581,6 +582,10 @@ pub(crate) struct Req {
     pub(crate) sampling: SamplingParams,
     class: Class,
     pub(crate) rng: ChaCha8Rng,
+    /// The key of its keyed sampling noise ([`crate::sample::keyed`]), which a sampled request
+    /// draws by where checks may be trees: its seed's (else its id's), on a stream apart from
+    /// `rng`'s draws.
+    pub(crate) noise_key: u64,
     pub(crate) grammar: Option<Live>,
     cancel: Arc<AtomicBool>,
     pub(crate) completion: Arc<Mutex<Completion>>,
@@ -805,6 +810,11 @@ impl Req {
             sampling: r.sampling,
             class: r.class,
             rng: ChaCha8Rng::seed_from_u64(r.sampling.seed.unwrap_or(id)),
+            noise_key: {
+                let mut k = ChaCha8Rng::seed_from_u64(r.sampling.seed.unwrap_or(id));
+                k.set_stream(1);
+                k.next_u64()
+            },
             grammar,
             cancel,
             completion: Arc::new(Mutex::new(Completion::new(events, span))),
@@ -1160,9 +1170,9 @@ pub(crate) struct Scheduler {
     draft_tree: Vec<i32>,
     /// The drafter's odds the target keeps each of the tree's guesses; empty when it gives none.
     draft_odds: Vec<RowOdds>,
-    /// The acceptance model the tree drafter estimates its rows' odds by, refit from the labels of
-    /// the trees checked.
-    pub(crate) odds: Odds,
+    /// The acceptance models the tree drafter estimates its rows' odds by, refit from the labels of
+    /// the trees checked: greedy requests', then sampled ones' (a sampled row is kept less often).
+    pub(crate) odds: [Odds; 2],
     /// Whether checks may be draft trees ([`tree_checks`]): false once the backend refused one.
     pub(crate) trees: bool,
     /// The fewest guesses a tree takes where its sequence may take them (tests: a tiny random
@@ -1317,7 +1327,7 @@ impl Scheduler {
             draft_conf: Vec::new(),
             draft_tree: Vec::new(),
             draft_odds: Vec::new(),
-            odds: Odds::default(),
+            odds: Default::default(),
             trees: tree_checks() && !guess_pool(),
             #[cfg(test)]
             tree_min: 0,
@@ -3156,9 +3166,10 @@ impl Scheduler {
     /// guess's parent row in [`Self::draft_tree`] and its odds in [`Self::draft_odds`] where the
     /// drafter estimates them, and returns how many lead it as text (each parent comes before its
     /// row, so they are a tree). None, drafting nothing, where checks are chains: trees are off,
-    /// the request samples or has a repeat penalty (a tree row's penalty window would hold its
-    /// siblings' tokens), or no drafter grows a tree for it. The plan counts the time, and a pass
-    /// of `d`.
+    /// the request has a repeat penalty (a tree row's penalty window would hold its siblings'
+    /// tokens), or no drafter grows a tree for it. A sampled request draws by keyed noise there
+    /// ([`crate::sample::keyed`]), so its check walks the tree as a greedy one's. The plan counts
+    /// the time, and a pass of `d`.
     fn propose_tree(
         &mut self,
         id: u64,
@@ -3167,8 +3178,10 @@ impl Scheduler {
         d: Option<&mut (dyn Drafter + '_)>,
     ) -> Option<usize> {
         let r = &self.reqs[&id];
-        let greedy = r.sampling.temperature <= 0.0 && r.sampling.repeat_penalty == 1.0;
-        if !self.trees || !greedy {
+        // As `propose`: a seeded sampled request takes no guesses from other requests' outputs.
+        let replayable = r.sampling.seed.is_some() && r.sampling.temperature > 0.0;
+        let history = d.is_none() && replayable && self.drafter.uses_history();
+        if !self.trees || r.sampling.repeat_penalty != 1.0 || history {
             return None;
         }
         let (draft, tree, odds) = (&mut self.draft, &mut self.draft_tree, &mut self.draft_odds);
@@ -3176,7 +3189,9 @@ impl Scheduler {
         tree.clear();
         odds.clear();
         self.draft_conf.clear();
-        let (ns, tokens, model) = (r.seq.namespace, &r.seq.tokens, &self.odds.model);
+        let sampled = usize::from(r.sampling.temperature > 0.0);
+        let (ns, tokens) = (r.seq.namespace, &r.seq.tokens);
+        let model = &self.odds[sampled].model;
         let started = std::time::Instant::now();
         plan.drafts += usize::from(d.is_some());
         let treed = match d {
@@ -3580,7 +3595,7 @@ impl Scheduler {
     }
 
     /// Lets checks be draft trees where LARCH_DRAFT_TREE asks for them, the guess pool is off and
-    /// the loaded model `takes` them.
+    /// the loaded model `takes` them. Sampled requests then draw by keyed noise.
     pub(crate) fn allow_trees(&mut self, takes: bool) {
         self.trees = tree_checks() && !guess_pool() && takes;
     }
@@ -4235,7 +4250,8 @@ impl Scheduler {
                         let picked: Vec<u32> = emitted.collect();
                         let odds = &r.tree_odds;
                         let labels = tree_labels(guesses, &r.tree, odds, &r.path, &picked);
-                        self.odds.observe(labels);
+                        let sampled = usize::from(r.sampling.temperature > 0.0);
+                        self.odds[sampled].observe(labels);
                     }
                     self.tot.tree_rounds += 1;
                     let off = r.path.iter().enumerate().any(|(i, &t)| t as usize != i);
