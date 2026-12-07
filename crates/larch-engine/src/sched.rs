@@ -15,7 +15,7 @@ use rand_chacha::ChaCha8Rng;
 use rand_chacha::rand_core::SeedableRng;
 
 use crate::grammar::Live;
-use crate::guess::{Costs, Drafter, EXPLORE, Hits, PROBE_TOP, chained, expected};
+use crate::guess::{Budget, Costs, Drafter, EXPLORE, Hits, PROBE_TOP, Row, chained, expected};
 use crate::lifecycle::Completion;
 use crate::prefix::PrefixCache;
 use crate::suffix::SuffixDrafter;
@@ -374,6 +374,42 @@ fn forced_guesses() -> usize {
             .and_then(|v| v.parse().ok())
             .unwrap_or(0)
     })
+}
+
+/// LARCH_GUESS_POOL=1: a step plans every decode row's guesses as one pool ([`Scheduler::pool`]):
+/// which sequences draft at all, a draft model's passes priced with the rows they make possible,
+/// then the drafted guesses best chance first across sequences. Unset: each row's check is sized
+/// in seat order ([`Scheduler::guess`]), the draft's time inside the check steps' measured cost.
+fn guess_pool() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARCH_GUESS_POOL").is_ok_and(|v| v == "1"))
+}
+
+/// A decode row's check as [`Scheduler::pool`] planned it.
+#[derive(Debug)]
+struct Pooled {
+    /// Its guesses, or none for `why`.
+    k: usize,
+    why: Unguessed,
+    /// None may be checked: counted as `why`, no guess tried.
+    barred: bool,
+    /// Its sequence's acceptance, its draft and the draft's confidences.
+    a: f64,
+    draft: Vec<u32>,
+    conf: Vec<f32>,
+}
+
+impl Pooled {
+    fn barred(why: Unguessed) -> Pooled {
+        Pooled {
+            k: 0,
+            why,
+            barred: true,
+            a: 0.0,
+            draft: Vec::new(),
+            conf: Vec::new(),
+        }
+    }
 }
 
 /// LARCH_DRAFT_HYBRID=n: a sequence the load's drafter serves takes the suffix drafts first when
@@ -883,6 +919,8 @@ pub(crate) struct StepPlan {
     probe: Option<u64>,
     /// Time the drafter took, which runs before the step and outside its GPU time.
     pub(crate) draft_ns: u64,
+    /// Sequences the load's draft model drafted for ([`Scheduler::propose`]).
+    pub(crate) drafts: usize,
 }
 
 impl StepPlan {
@@ -1091,6 +1129,10 @@ pub(crate) struct Scheduler {
     pub(crate) check_spares: Option<usize>,
     /// Step time by decode and guessed rows, which sizes each check.
     pub(crate) costs: Costs,
+    /// LARCH_GUESS_POOL=1 ([`guess_pool`]): each step's checks are planned as one pool.
+    pub(crate) pool_guesses: bool,
+    /// The checks [`Self::pool`] planned for this step's decode rows.
+    pooled: HashMap<u64, Pooled>,
     /// Steps planned that could check, which set the exploring ones.
     may_check: u64,
     /// Each state slot's fed tokens, as the engine's copies and resets leave them (tests' `step`).
@@ -1221,6 +1263,8 @@ impl Scheduler {
             checkable: None,
             check_spares: None,
             costs: Costs::default(),
+            pool_guesses: guess_pool(),
+            pooled: HashMap::new(),
             may_check: 0,
             #[cfg(test)]
             shadow: HashMap::new(),
@@ -2825,6 +2869,9 @@ impl Scheduler {
         mut room: usize,
         mut d: Option<&mut (dyn Drafter + '_)>,
     ) {
+        if self.pool_guesses && plan.guess_room > 0 {
+            self.pool(plan, class, room, d.as_deref_mut());
+        }
         let mut i = 0;
         while let Some(&id) = self.running.get(i) {
             let r = &self.reqs[&id];
@@ -2850,7 +2897,10 @@ impl Scheduler {
             {
                 left = 0;
             }
-            let k = self.guess(id, left, plan, d.as_deref_mut());
+            let k = match self.pool_guesses {
+                true => self.pooled_guess(id, left, plan),
+                false => self.guess(id, left, plan, d.as_deref_mut()),
+            };
             loop {
                 if self.grow(id, n_kv + 1 + k, &mut plan.n_reclaimed) {
                     if k > 0 {
@@ -2942,16 +2992,12 @@ impl Scheduler {
     }
 
     /// Appends the drafter's guesses for decoding request `id` to its tokens, at most `room` and
-    /// `guess_max`, and returns how many. None past `max_tokens` (a round emits one token more
-    /// than it guesses), on a prompt's or a recomputed token (the counters and the prefix publish
-    /// read a decode row), for a request whose rows are its own (grammar, scores, teacher forcing),
-    /// while its hit rate keeps it off, or when the guesses' blocks would leave fewer free blocks
-    /// than the running sequences may need: guessing never reclaims or preempts. Within those, the
+    /// `guess_max`, and returns how many. None where [`Self::barred`] says so. Within those, the
     /// measured step cost and its acceptance size the check ([`Costs::pick`]), none when nothing
     /// beats a plain decode row, but for one guess now and then where good guesses would pay. `d`
-    /// proposes first, [`Self::drafter`] if it proposes none (DFlash proposes for every seated
-    /// sequence, or fails the step). A draft that scores its guesses then trims them by its
-    /// calibrated confidence in each ([`chained`]) where acceptance alone would size the check.
+    /// proposes first, [`Self::drafter`] if it proposes none ([`Self::propose`]). A draft that
+    /// scores its guesses then trims them by its calibrated confidence in each ([`chained`]) where
+    /// acceptance alone would size the check.
     fn guess(
         &mut self,
         id: u64,
@@ -2959,38 +3005,20 @@ impl Scheduler {
         plan: &mut StepPlan,
         d: Option<&mut (dyn Drafter + '_)>,
     ) -> usize {
-        let r = self.reqs.get_mut(&id).expect("request");
-        let left = r.max_tokens.saturating_sub(r.generated + 1) as usize;
-        let max = self.guess_max.min(room).min(left);
-        let barred = if room == 0 {
-            Some(match plan.guess_room {
-                0 => plan.unroomed,
-                _ => Unguessed::Room,
-            })
-        } else if max == 0 || r.seq.n_kv < r.prompt_len.max(r.redo) {
-            Some(Unguessed::Edge)
-        } else if !r.may_draft() {
-            Some(match r.grammar.is_some() {
-                true => Unguessed::Grammar,
-                false => Unguessed::Own,
-            })
-        } else if !r.hits.may_guess() && forced_guesses() == 0 {
-            Some(Unguessed::Backoff)
-        } else {
-            None
+        let max = match self.barred(id, room, plan) {
+            Ok(max) => max,
+            Err(why) => {
+                self.tot.unguessed[why as usize] += 1;
+                return 0;
+            }
         };
-        if let Some(why) = barred {
-            self.tot.unguessed[why as usize] += 1;
-            return 0;
-        }
         let mut why = Unguessed::Price;
-        let a = r.hits.acceptance();
-        let pick = |a, max, explore| {
-            (self.costs).pick(plan.decoding, plan.guessed, plan.gain, a, max, explore)
-        };
+        let a = self.reqs[&id].hits.acceptance();
+        let (n, g, gain) = (plan.decoding, plan.guessed, plan.gain);
+        let pick = |costs: &Costs, a, max, explore| costs.pick(n, g, gain, a, max, explore);
         let forced = forced_guesses().min(max);
         let mut k = match forced {
-            0 => pick(a, max, plan.explore),
+            0 => pick(&self.costs, a, max, plan.explore),
             f => f,
         };
         // Acceptance only moves by checking, so a sequence left plain could never show it guesses
@@ -3003,55 +3031,15 @@ impl Scheduler {
             && (self.costs).pick(rows, plan.guessed, plan.gain, PROBE_TOP, max, false) > 0;
         if k > 0 || probe {
             let want = k.max(1);
-            self.draft.clear();
-            self.draft_conf.clear();
-            let ns = r.seq.namespace;
-            let started = std::time::Instant::now();
-            // A seeded sampled request replays by seed: guesses decide how the RNG is drawn, so
-            // they must not come from other requests' outputs.
-            // ponytail: it loses its own-text drafts too; split the drafter's own and global
-            // lookups if seeded sampling with guesses shows up in a bench.
-            let replayable = r.sampling.seed.is_some() && r.sampling.temperature > 0.0;
-            let suffix_ok = !(replayable && self.drafter.uses_history());
-            if let Some(d) = d {
-                let h = hybrid();
-                if h > 0 && suffix_ok {
-                    (self.drafter).propose(id, ns, &r.seq.tokens, want, &mut self.draft);
-                    if self.draft.len() < h.min(want) {
-                        self.draft.clear();
-                    }
-                }
-                // A scoring drafter is asked for all `max`: its confidences trim them after.
-                let scored = self.draft.is_empty()
-                    && by_confidence()
-                    && d.propose_scored(
-                        id,
-                        ns,
-                        &r.seq.tokens,
-                        max,
-                        &mut self.draft,
-                        &mut self.draft_conf,
-                    );
-                if self.draft.is_empty() && !scored {
-                    d.propose(id, ns, &r.seq.tokens, want, &mut self.draft);
-                }
-            }
-            if self.draft.is_empty() && suffix_ok {
-                (self.drafter).propose(id, ns, &r.seq.tokens, want, &mut self.draft);
-            }
-            plan.draft_ns += started.elapsed().as_nanos() as u64;
-            // A drafter copies what followed a match, an image's rows included; a guess is text,
-            // and the check step would read an image row past every span.
-            let text = (self.draft.iter()).take_while(|&&t| t & IMAGE_TOKEN == 0);
-            let got = text.count();
+            let got = self.propose(id, want, max, plan, d);
             if got == 0 {
                 why = Unguessed::Drafted;
             }
             k = match (probe || forced > 0, self.draft_conf.is_empty()) {
                 (true, _) => got.min(want),
-                (false, true) => pick(a, got.min(want), plan.explore),
+                (false, true) => pick(&self.costs, a, got.min(want), plan.explore),
                 (false, false) => {
-                    let (f, c) = (r.hits.calibration(), &self.draft_conf);
+                    let (f, c) = (self.reqs[&id].hits.calibration(), &self.draft_conf);
                     let e = |k| chained(c, f, k);
                     (self.costs).pick_by(
                         plan.decoding,
@@ -3064,6 +3052,100 @@ impl Scheduler {
                 }
             };
         }
+        self.take(id, k, why, a, plan)
+    }
+
+    /// The most guesses decoding request `id` may check within `room`, or why it checks none:
+    /// past `max_tokens` (a round emits one token more than it guesses), on a prompt's or a
+    /// recomputed token (the counters and the prefix publish read a decode row), for a request
+    /// whose rows are its own (grammar, scores, teacher forcing), or while its hit rate keeps it
+    /// off (a step it sits out counts toward its backoff).
+    fn barred(&mut self, id: u64, room: usize, plan: &StepPlan) -> Result<usize, Unguessed> {
+        let r = self.reqs.get_mut(&id).expect("request");
+        let left = r.max_tokens.saturating_sub(r.generated + 1) as usize;
+        let max = self.guess_max.min(room).min(left);
+        if room == 0 {
+            Err(match plan.guess_room {
+                0 => plan.unroomed,
+                _ => Unguessed::Room,
+            })
+        } else if max == 0 || r.seq.n_kv < r.prompt_len.max(r.redo) {
+            Err(Unguessed::Edge)
+        } else if !r.may_draft() {
+            Err(match r.grammar.is_some() {
+                true => Unguessed::Grammar,
+                false => Unguessed::Own,
+            })
+        } else if !r.hits.may_guess() && forced_guesses() == 0 {
+            Err(Unguessed::Backoff)
+        } else {
+            Ok(max)
+        }
+    }
+
+    /// Drafts up to `want` guesses for decoding request `id` into [`Self::draft`] (a scoring
+    /// drafter `max`, with its confidences in [`Self::draft_conf`]) and returns how many lead it
+    /// as text. `d` proposes first, [`Self::drafter`] if it proposes none (DFlash proposes for
+    /// every seated sequence, or fails the step). The plan counts the time, and a pass of `d`.
+    fn propose(
+        &mut self,
+        id: u64,
+        want: usize,
+        max: usize,
+        plan: &mut StepPlan,
+        d: Option<&mut (dyn Drafter + '_)>,
+    ) -> usize {
+        self.draft.clear();
+        self.draft_conf.clear();
+        let r = &self.reqs[&id];
+        let ns = r.seq.namespace;
+        let started = std::time::Instant::now();
+        // A seeded sampled request replays by seed: guesses decide how the RNG is drawn, so
+        // they must not come from other requests' outputs.
+        // ponytail: it loses its own-text drafts too; split the drafter's own and global
+        // lookups if seeded sampling with guesses shows up in a bench.
+        let replayable = r.sampling.seed.is_some() && r.sampling.temperature > 0.0;
+        let suffix_ok = !(replayable && self.drafter.uses_history());
+        if let Some(d) = d {
+            let h = hybrid();
+            if h > 0 && suffix_ok {
+                (self.drafter).propose(id, ns, &r.seq.tokens, want, &mut self.draft);
+                if self.draft.len() < h.min(want) {
+                    self.draft.clear();
+                }
+            }
+            plan.drafts += usize::from(self.draft.is_empty());
+            // A scoring drafter is asked for all `max`: its confidences trim them after.
+            let scored = self.draft.is_empty()
+                && by_confidence()
+                && d.propose_scored(
+                    id,
+                    ns,
+                    &r.seq.tokens,
+                    max,
+                    &mut self.draft,
+                    &mut self.draft_conf,
+                );
+            if self.draft.is_empty() && !scored {
+                d.propose(id, ns, &r.seq.tokens, want, &mut self.draft);
+            }
+        }
+        if self.draft.is_empty() && suffix_ok {
+            (self.drafter).propose(id, ns, &r.seq.tokens, want, &mut self.draft);
+        }
+        plan.draft_ns += started.elapsed().as_nanos() as u64;
+        // A drafter copies what followed a match, an image's rows included; a guess is text,
+        // and the check step would read an image row past every span.
+        let text = (self.draft.iter()).take_while(|&&t| t & IMAGE_TOKEN == 0);
+        text.count()
+    }
+
+    /// Appends the first `k` of [`Self::draft`] to decoding request `id`'s tokens as its check
+    /// (none, for `why`, at 0), and returns k: 0 when the guesses' blocks would leave fewer free
+    /// blocks than the running sequences may need, as guessing never reclaims or preempts.
+    fn take(&mut self, id: u64, k: usize, why: Unguessed, a: f64, plan: &mut StepPlan) -> usize {
+        let r = self.reqs.get_mut(&id).expect("request");
+        let (mut k, mut why) = (k, why);
         let need = blocks_for(r.seq.n_kv + 1 + k).saturating_sub(r.seq.blocks.len());
         if k > 0 && need + self.running.len() > self.blocks.free.len() {
             (k, why) = (0, Unguessed::Blocks);
@@ -3082,6 +3164,230 @@ impl Scheduler {
             false => chained(&r.conf, r.hits.calibration(), k),
         } - 1.0;
         k
+    }
+
+    /// Plans the guesses of every decode row [`Self::decode_rows`] plans next, of `class` (None:
+    /// any) and at most `room`, as one pool ([`Costs::buy`]), for [`Self::pooled_guess`] to take
+    /// (LARCH_GUESS_POOL=1). First, from each sequence's acceptance, which sequences draft at all:
+    /// a draft model's pass is priced with the rows it makes possible, so none drafts where its
+    /// rows would not pay for it. Then one pool of the drafted guesses, at their calibrated
+    /// confidences where the draft scores them, the drafts' time spent. A forced run
+    /// (LARCH_GUESS_FORCE) and the exploring step's probe take their guesses as [`Self::guess`]
+    /// does.
+    fn pool(
+        &mut self,
+        plan: &mut StepPlan,
+        class: Option<Class>,
+        room: usize,
+        mut d: Option<&mut (dyn Drafter + '_)>,
+    ) {
+        self.pooled.clear();
+        let ids: Vec<u64> = (self.running.iter().copied())
+            .filter(|id| {
+                let r = &self.reqs[id];
+                !plan.has(*id)
+                    && r.seq.pending() == 1
+                    && r.activations.is_empty()
+                    && class.is_none_or(|c| c == r.class)
+            })
+            .take(room)
+            .collect();
+        // As `decode_rows` limits each row: the rows and checking sequences left, a recurrent
+        // model's checks within its free spares.
+        let rows = plan.guess_room - plan.guessed;
+        let mut seqs = self.guess_chats.saturating_sub(plan.prefill.len());
+        if self.state_slots > 0
+            && let Some(free) = self.check_spares
+        {
+            seqs = seqs.min(free.saturating_sub(plan.prefill.len()));
+        }
+        let mut cands = Vec::new();
+        for id in ids {
+            match self.barred(id, if seqs == 0 { 0 } else { rows }, plan) {
+                Ok(max) => cands.push((id, max, self.reqs[&id].hits.acceptance())),
+                Err(why) => {
+                    self.pooled.insert(id, Pooled::barred(why));
+                }
+            }
+        }
+        if cands.is_empty() {
+            return;
+        }
+        // Before the drafts: the guesses each sequence asks for, none where it should not draft.
+        let forced = forced_guesses();
+        let want = if forced > 0 {
+            let (mut rows, mut seqs) = (rows, seqs);
+            (cands.iter())
+                .map(|&(_, max, _)| {
+                    let k = forced.min(max).min(rows) * usize::from(seqs > 0);
+                    rows -= k;
+                    seqs -= usize::from(k > 0);
+                    k
+                })
+                .collect()
+        } else {
+            let mut guesses = Vec::new();
+            for (seq, &(_, max, a)) in cands.iter().enumerate() {
+                let path = (1..=max).scan(1.0, |p, depth| {
+                    *p *= a;
+                    Some(Row { seq, depth, p: *p })
+                });
+                guesses.extend(path);
+            }
+            let budget = Budget {
+                rows,
+                seqs,
+                drafts: d.is_some(),
+            };
+            let (n, g) = (plan.decoding, plan.guessed);
+            (self.costs).buy(
+                n,
+                g,
+                plan.gain,
+                &mut guesses,
+                cands.len(),
+                budget,
+                plan.explore,
+            )
+        };
+        // The probe, as in `guess`, where the pool left its sequence plain and room for it, and
+        // a sure guesser's rows would pay, its draft included.
+        let top = plan.decoding.next_power_of_two();
+        let probe = (cands.iter())
+            .position(|c| plan.probe == Some(c.0))
+            .filter(|&i| forced == 0 && want[i] == 0)
+            .filter(|_| {
+                let (planned, checking) =
+                    (want.iter().sum::<usize>(), want.iter().filter(|&&k| k > 0));
+                planned < rows && checking.count() < seqs
+            })
+            .filter(|&i| {
+                let sure = (1..=cands[i].1).map(|depth| Row {
+                    seq: 0,
+                    depth,
+                    p: PROBE_TOP.powi(depth as i32),
+                });
+                let budget = Budget {
+                    rows,
+                    seqs: 1,
+                    drafts: d.is_some(),
+                };
+                let (g, gain) = (plan.guessed, plan.gain);
+                let k = (self.costs).buy(
+                    top,
+                    g,
+                    gain,
+                    &mut sure.collect::<Vec<_>>(),
+                    1,
+                    budget,
+                    false,
+                );
+                k[0] > 0
+            });
+        let mut drafts = Vec::with_capacity(cands.len());
+        for (i, &(id, max, _)) in cands.iter().enumerate() {
+            if want[i] == 0 && probe != Some(i) {
+                drafts.push(None);
+                continue;
+            }
+            let got = self.propose(id, want[i].max(1), max, plan, d.as_deref_mut());
+            let conf = &self.draft_conf[..got.min(self.draft_conf.len())];
+            drafts.push(Some((self.draft[..got].to_vec(), conf.to_vec())));
+        }
+        // After them: the forced counts and the probe's one guess stand, and one pool of the
+        // rest buys rows on the step's cost alone.
+        let mut k: Vec<usize> = (drafts.iter().zip(&want))
+            .map(|(dr, &w)| dr.as_ref().map_or(0, |(g, _)| g.len().min(w)))
+            .collect();
+        if forced == 0 {
+            let (mut guessed, mut gain, mut seqs) = (plan.guessed, plan.gain, seqs);
+            if let Some(i) = probe {
+                k[i] = drafts[i].as_ref().map_or(0, |(g, _)| g.len().min(1));
+                guessed += k[i];
+                gain += expected(cands[i].2, k[i]) - 1.0;
+                seqs -= usize::from(k[i] > 0);
+            }
+            let mut guesses = Vec::new();
+            for (seq, dr) in drafts.iter().enumerate() {
+                let Some((g, conf)) = dr.as_ref().filter(|_| probe != Some(seq)) else {
+                    continue;
+                };
+                let (a, f) = (cands[seq].2, self.reqs[&cands[seq].0].hits.calibration());
+                // A scored draft's every guess; an unscored one's up to what it asked for.
+                let n = match conf.is_empty() {
+                    true => g.len().min(want[seq]),
+                    false => g.len(),
+                };
+                let path = (0..n).scan(1.0, |p, i| {
+                    *p *= match conf.get(i) {
+                        Some(&c) => (f64::from(c).clamp(0.0, 1.0) * f).min(1.0),
+                        None => a,
+                    };
+                    Some(Row {
+                        seq,
+                        depth: i + 1,
+                        p: *p,
+                    })
+                });
+                guesses.extend(path);
+            }
+            let budget = Budget {
+                rows: rows - (guessed - plan.guessed),
+                seqs,
+                drafts: false,
+            };
+            let n = plan.decoding;
+            let bought = (self.costs).buy(
+                n,
+                guessed,
+                gain,
+                &mut guesses,
+                k.len(),
+                budget,
+                plan.explore,
+            );
+            for (i, b) in bought.into_iter().enumerate() {
+                if probe != Some(i) {
+                    k[i] = b;
+                }
+            }
+        }
+        for (i, dr) in drafts.into_iter().enumerate() {
+            let (id, _, a) = cands[i];
+            let (draft, conf) = dr.unwrap_or_default();
+            let why = match draft.is_empty() && (want[i] > 0 || probe == Some(i)) {
+                true => Unguessed::Drafted,
+                false => Unguessed::Price,
+            };
+            let p = Pooled {
+                k: k[i],
+                why,
+                a,
+                draft,
+                conf,
+                barred: false,
+            };
+            self.pooled.insert(id, p);
+        }
+    }
+
+    /// [`Self::guess`] for a pooled step: the check [`Self::pool`] planned for decoding request
+    /// `id`, within `room`.
+    fn pooled_guess(&mut self, id: u64, room: usize, plan: &mut StepPlan) -> usize {
+        let Some(p) = self.pooled.remove(&id) else {
+            let why = match plan.guess_room {
+                0 => plan.unroomed,
+                _ => Unguessed::Room,
+            };
+            self.tot.unguessed[why as usize] += 1;
+            return 0;
+        };
+        if p.barred {
+            self.tot.unguessed[p.why as usize] += 1;
+            return 0;
+        }
+        (self.draft, self.draft_conf) = (p.draft, p.conf);
+        self.take(id, p.k.min(room), p.why, p.a, plan)
     }
 
     /// A model refused request `id`'s check: it runs as the decode row it would have been, and the
@@ -7702,6 +8008,114 @@ mod tests {
         let plan = s.schedule(&limits, t);
         assert!(!plan.explore);
         assert_eq!(plan.guessed, 4);
+    }
+
+    /// Proposes `max` guesses for every request, alternating the token [`token`] samples and
+    /// another: a check keeps its first guess and misses its second.
+    struct GuessHalf;
+
+    impl Drafter for GuessHalf {
+        fn propose(&mut self, _: u64, _: Namespace, _: &[u32], max: usize, out: &mut Vec<u32>) {
+            out.extend((0..max).map(|i| if i % 2 == 0 { 1 } else { 9 }));
+        }
+    }
+
+    /// One chat's pooled checks are its own pick's, step for step, with no draft model to price:
+    /// on the fast Metal checks' one-chat costs, a request that checks some steps and not others.
+    #[test]
+    fn one_chats_pool_plans_its_own_checks() {
+        let ns = |_, g| match g {
+            0 => 18.5,
+            1 => 29.9,
+            2 => 34.2,
+            4 => 42.3,
+            _ => 58.3,
+        };
+        let run = |pool| {
+            let mut s = Scheduler::new(256);
+            (s.guess_max, s.drafter, s.pool_guesses) = (4, Box::new(GuessHalf), pool);
+            s.costs = Costs::fixed(ns);
+            let limits = lim(Policy::DecodeFirst, 8, 64, 0.95);
+            let (r, _rx, _) = req(1, vec![5; 3], 80, 0);
+            s.admit(r);
+            let mut steps = Vec::new();
+            for t in 1.. {
+                if !s.reqs.contains_key(&1) {
+                    break;
+                }
+                let plan = s.schedule(&limits, t);
+                steps.push((plan.guessed, plan.decode.len(), plan.prefill.len()));
+                complete_right(&mut s, &plan, t);
+            }
+            (steps, s.tot.guess_k, s.tot.unguessed)
+        };
+        let (old, pooled) = (run(false), run(true));
+        assert_eq!(old, pooled);
+        let checks = old.0.iter().filter(|s| s.0 > 0).count();
+        assert!(checks > 0 && checks < old.0.len() - 1, "{:?}", old.1);
+    }
+
+    /// Where one sequence may check, the pool gives the check to the likelier one, whatever the
+    /// seat order; in seat order the first that would check takes it.
+    #[test]
+    fn the_pool_checks_the_likeliest_sequence() {
+        for pool in [false, true] {
+            let mut s = Scheduler::new(256);
+            (s.guess_max, s.drafter, s.guess_chats) = (4, Box::new(GuessRight), 1);
+            s.pool_guesses = pool;
+            s.costs = Costs::fixed(|d, g| 1.0 + 0.25 * d as f64 + 0.05 * g as f64);
+            let limits = lim(Policy::DecodeFirst, 8, 64, 0.95);
+            let _rx: Vec<_> = (1..=2)
+                .map(|id| {
+                    let (r, rx, _) = req(id, vec![5; 3], 100, 0);
+                    s.admit(r);
+                    rx
+                })
+                .collect();
+            let plan = s.schedule(&limits, 1);
+            complete_right(&mut s, &plan, 1);
+            s.reqs.get_mut(&1).unwrap().hits = Hits::from_prior(0.3);
+            s.reqs.get_mut(&2).unwrap().hits = Hits::from_prior(0.95);
+            let plan = s.schedule(&limits, 2);
+            let checked: Vec<u64> = plan.prefill.iter().map(|p| p.0).collect();
+            assert_eq!(checked, [if pool { 2 } else { 1 }], "{pool}");
+        }
+    }
+
+    /// Counts its proposals, each `max` guesses of the token [`token`] samples.
+    struct Counted(usize);
+
+    impl Drafter for Counted {
+        fn propose(&mut self, _: u64, _: Namespace, _: &[u32], max: usize, out: &mut Vec<u32>) {
+            self.0 += 1;
+            out.extend(std::iter::repeat_n(1, max));
+        }
+    }
+
+    /// A pooled step prices a draft model's pass with the rows it makes possible: where it costs
+    /// more than the rows gain, nothing drafts (the exploring step's probe neither), and where
+    /// it costs little, the sequence drafts and checks.
+    #[test]
+    fn a_draft_that_cannot_pay_does_not_run() {
+        let cuda = Costs::fixed(|d, g| 1.0 + 0.25 * (d + g) as f64);
+        for (pass, drafts) in [(100.0, 0), (0.01, 1)] {
+            let mut s = Scheduler::new(256);
+            (s.guess_max, s.drafter, s.pool_guesses) = (4, Box::new(GuessRight), true);
+            s.costs = cuda.clone().with_drafts(|n| pass * n as f64);
+            let limits = lim(Policy::DecodeFirst, 8, 64, 0.95);
+            let (r, _rx, _) = req(1, vec![5; 3], 100, 0);
+            s.admit(r);
+            let plan = s.schedule(&limits, 1);
+            complete_right(&mut s, &plan, 1);
+            s.reqs.get_mut(&1).unwrap().hits = Hits::from_prior(0.95);
+            let mut d = Counted(0);
+            let plan = s.schedule_with(&limits, 2, Some(&mut d));
+            assert!(plan.explore);
+            let got = (d.0, plan.drafts, plan.guessed);
+            assert_eq!(got, (drafts, drafts, 4 * drafts), "{pass}");
+            let price = s.tot.unguessed[Unguessed::Price as usize];
+            assert_eq!(price, 1 - drafts as u64, "{pass}");
+        }
     }
 
     /// Samples count a check's sequence as decoding and its rows as no prompt tokens.

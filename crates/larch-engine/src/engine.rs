@@ -127,8 +127,9 @@ fn decodes_as_check(
 
 /// LARCH_VERIFY_TIME=1: each pure decode or check step prints its rows, chats, checking chats,
 /// guessed rows, whether it ran the check kernels, its wall and GPU time, the last one-row plain
-/// step's wall time and the KV positions its rows read (`larch_verify_time,...` on stderr), so a
-/// run reads a check step's cost in plain steps and by context length; and each step with decode
+/// step's wall time, the KV positions its rows read, and the draft model's passes before it and
+/// the drafts' time, outside the wall time (`larch_verify_time,...` on stderr), so a run reads a
+/// check step's cost in plain steps and by context length; and each step with decode
 /// rows, the guess counters so far, its draft forward's time and, by why, the decode rows so far
 /// that checked no guess (`larch_guesses,...`, `unguessed=prompt:N;off:N;...`).
 fn verify_time_on() -> bool {
@@ -146,7 +147,7 @@ fn verify_time(plan: &StepPlan, check: bool, wall_ns: u64, gpu_ns: Option<u64>, 
         PLAIN1.store(wall_ns, Ordering::Relaxed);
     }
     eprintln!(
-        "larch_verify_time,rows={rows},chats={},checks={},guessed={},check={},wall_us={},gpu_us={},plain1_us={},kv={kv}",
+        "larch_verify_time,rows={rows},chats={},checks={},guessed={},check={},wall_us={},gpu_us={},plain1_us={},kv={kv},drafts={},draft_us={}",
         plan.decode.len() + plan.prefill.len(),
         // A step that checks feeds no prompt: its prefill rows are its checks.
         if plan.guessed > 0 {
@@ -158,7 +159,9 @@ fn verify_time(plan: &StepPlan, check: bool, wall_ns: u64, gpu_ns: Option<u64>, 
         u8::from(check),
         wall_ns / 1000,
         gpu_ns.map_or(-1, |n| (n / 1000) as i64),
-        PLAIN1.load(Ordering::Relaxed) / 1000
+        PLAIN1.load(Ordering::Relaxed) / 1000,
+        plan.drafts,
+        plan.draft_ns / 1000
     );
 }
 
@@ -5159,10 +5162,17 @@ impl Engine {
             && prices_checks(&plan, captured)
         {
             let ns = gpu_ns.unwrap_or_else(|| self.sh.now().saturating_sub(before));
-            // A check's draft forward ran during scheduling, outside `before` and `gpu_ns`.
-            let draft = if plan.guessed > 0 { plan.draft_ns } else { 0 };
+            // A check's draft forward ran during scheduling, outside `before` and `gpu_ns`: the
+            // check steps' cost holds it, or a pooled load prices it on its own.
+            let draft = match plan.guessed > 0 && !self.sched.pool_guesses {
+                true => plan.draft_ns,
+                false => 0,
+            };
             let rows = plan.decode.len() + plan.prefill.len();
             self.sched.costs.record(rows, plan.guessed, ns + draft);
+        }
+        if self.sched.pool_guesses {
+            (self.sched.costs).record_draft(plan.drafts, plan.draft_ns);
         }
         if self.sched.tapping() {
             self.publish_taps();
@@ -13663,6 +13673,32 @@ mod tests {
                 let (plain, _) = run(arch, false, 0, Box::new(PromptLookup), &stopped);
                 let (out, _) = run_dflash(arch, 4, &stopped);
                 same(&out, &plain);
+            }
+        }
+
+        /// One pool of guesses a step (LARCH_GUESS_POOL=1), with host drafters and with a DFlash
+        /// draft model whose passes it prices, on the dense and the MoE hybrid targets: the same
+        /// output as without guesses, with rounds checked.
+        #[test]
+        fn pooled_greedy_output_is_unchanged() {
+            for (arch, seed) in [(Arch::Llama, 0), (Arch::Qwen35Moe, 3)] {
+                let reqs = prompts(seed);
+                let (plain, _) = run(arch, false, 0, Box::new(PromptLookup), &reqs);
+                let refs = refs(&reqs, &plain);
+                let drafts: [(u32, Box<dyn Drafter + Send>, Option<Drafted>); 3] = [
+                    (8, Box::new(PromptLookup), None),
+                    (8, Box::new(Oracle(refs, seed)), None),
+                    (0, Box::new(PromptLookup), Some(Drafted::Dflash(4))),
+                ];
+                for (guesses, drafter, draft) in drafts {
+                    let (mut e, h) = engine_with(arch, guesses, drafter, 0, false, draft);
+                    e.sched.pool_guesses = true;
+                    let hs: Vec<_> = reqs.iter().map(|r| h.submit(r.clone()).unwrap()).collect();
+                    let out = drive(&mut e, &hs);
+                    same(&out, &plain);
+                    let stats = h.guess_stats();
+                    assert!(stats.rounds > 0, "{arch:?} {guesses} {stats:?}");
+                }
             }
         }
 

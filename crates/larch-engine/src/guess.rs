@@ -657,6 +657,33 @@ const MIN_SAMPLES: u32 = 4;
 const COST_WEIGHT: f64 = 0.125;
 /// Every this many steps that may check explores ([`Costs::pick`]).
 pub(crate) const EXPLORE: u64 = 16;
+/// Beside another decoding sequence, the most a step's checks may stretch it, in plain steps of
+/// the same sequences ([`Costs::buy`]): every row waits for the step.
+// ponytail: a fixed 2x (the council's cap, 7 Dec); fit it if a bench shows the token gaps of
+// chats that check nothing beside ones that check much.
+const STEP_CAP: f64 = 2.0;
+
+/// A guessed row [`Costs::buy`] may take: guess `depth` (from 1) of sequence `seq`, kept with
+/// chance `p` given every guess before it was, times theirs (its path chance), so `p` never
+/// grows with depth.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Row {
+    pub(crate) seq: usize,
+    pub(crate) depth: usize,
+    pub(crate) p: f64,
+}
+
+/// What a step's guessed rows may take ([`Costs::buy`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Budget {
+    /// Guessed rows.
+    pub(crate) rows: usize,
+    /// Sequences that check.
+    pub(crate) seqs: usize,
+    /// Whether each sequence that checks pays a pass of the draft model: before the drafts, with
+    /// one loaded; after them their time is spent.
+    pub(crate) drafts: bool,
+}
 
 fn bucket(n: usize) -> usize {
     match n {
@@ -698,6 +725,9 @@ pub(crate) fn chained(conf: &[f32], scale: f64, k: usize) -> f64 {
 pub(crate) struct Costs {
     /// (mean ns, samples).
     t: [[(f64, u32); BUCKETS]; BUCKETS],
+    /// The draft model's passes before a step, by the sequences it drafted for: (mean ns,
+    /// samples). Only [`Costs::buy`] prices them; [`Costs::pick`]'s check buckets hold them.
+    d: [(f64, u32); BUCKETS],
     /// Tests' fixed tables ignore the CPU's real step times.
     #[cfg(test)]
     frozen: bool,
@@ -718,6 +748,126 @@ impl Costs {
         *n = n.saturating_add(1);
         // The first samples average evenly, so the first one does not linger.
         *mean += (ns as f64 - *mean) * (1.0 / f64::from(*n)).max(COST_WEIGHT);
+    }
+
+    /// Records the draft model's passes for `seqs` sequences before a step, which took `ns`; 0
+    /// sequences or ns is no measurement.
+    pub(crate) fn record_draft(&mut self, seqs: usize, ns: u64) {
+        #[cfg(test)]
+        if self.frozen {
+            return;
+        }
+        if seqs == 0 || ns == 0 {
+            return;
+        }
+        let (mean, n) = &mut self.d[bucket(seqs)];
+        *n = n.saturating_add(1);
+        *mean += (ns as f64 - *mean) * (1.0 / f64::from(*n)).max(COST_WEIGHT);
+    }
+
+    /// The draft model's passes for `seqs` sequences: their bucket's measured ns, else the
+    /// largest measured smaller bucket's scaled to `seqs` (a pass a sequence, as without a
+    /// batched draft), else 0: unmeasured, so the drafts run and measure it.
+    pub(crate) fn draft_ns(&self, seqs: usize) -> f64 {
+        if seqs == 0 {
+            return 0.0;
+        }
+        let b = bucket(seqs);
+        if self.d[b].1 >= MIN_SAMPLES {
+            return self.d[b].0;
+        }
+        let top = |b: usize| f64::from(1u32 << (b - 1));
+        (1..b)
+            .rev()
+            .find(|&x| self.d[x].1 >= MIN_SAMPLES)
+            .map_or(0.0, |x| self.d[x].0 * seqs as f64 / top(x))
+    }
+
+    /// The guessed rows each of `seqs` sequences checks in a step of `decode` decoding sequences
+    /// beside `guessed` rows already planned, whose guesses emit `gain` tokens beyond one a
+    /// sequence: one pool for every sequence's `rows`, taken best path chance first (a sequence's
+    /// guesses in order, the shallower on a tie), the prefix whose step emits the most expected
+    /// tokens per measured ns, the shorter on a tie. Each sequence that checks pays the draft
+    /// model's pass where `budget.drafts` says so ([`Costs::draft_ns`]), so no check is planned
+    /// whose rows are worth less than its drafts. Within `budget`, and beside another decoding
+    /// sequence within [`STEP_CAP`] times a plain step's time: a check slows every row of its
+    /// step. None when the step without them is unmeasured. Exploring, the longest prefix whose
+    /// bucket is unmeasured, if any, so every bucket gets measured.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn buy(
+        &self,
+        decode: usize,
+        guessed: usize,
+        gain: f64,
+        rows: &mut [Row],
+        seqs: usize,
+        budget: Budget,
+        explore: bool,
+    ) -> Vec<usize> {
+        rows.sort_by(|a, b| {
+            (b.p.total_cmp(&a.p))
+                .then(a.depth.cmp(&b.depth))
+                .then(a.seq.cmp(&b.seq))
+        });
+        // The rows the pool may take, in order: a sequence's guesses one after another (a guess
+        // whose parent the budget left out goes too), within the budget.
+        let (mut took, mut barred) = (vec![0; seqs], vec![false; seqs]);
+        let (mut order, mut checking) = (Vec::new(), 0);
+        for r in rows.iter() {
+            if order.len() == budget.rows {
+                break;
+            }
+            if barred[r.seq] || took[r.seq] + 1 != r.depth {
+                barred[r.seq] = true;
+                continue;
+            }
+            if took[r.seq] == 0 {
+                if checking == budget.seqs {
+                    barred[r.seq] = true;
+                    continue;
+                }
+                checking += 1;
+            }
+            took[r.seq] += 1;
+            order.push(*r);
+        }
+        let n = if explore
+            && let Some(n) = (1..=order.len())
+                .rev()
+                .find(|&n| self.get(decode, guessed + n).is_none())
+        {
+            n
+        } else if let Some(ns) = self.get(decode, guessed) {
+            let plain = self.get(decode, 0);
+            let mut tokens = decode as f64 + gain;
+            let (mut best, mut checking) = ((0, tokens / ns), 0);
+            for (i, r) in order.iter().enumerate() {
+                tokens += r.p;
+                checking += usize::from(r.depth == 1);
+                let Some(ns) = self.estimate(decode, guessed + i + 1) else {
+                    continue;
+                };
+                if decode > 1 && plain.is_some_and(|p| ns > STEP_CAP * p) {
+                    break;
+                }
+                let drafts = match budget.drafts {
+                    true => self.draft_ns(checking),
+                    false => 0.0,
+                };
+                let per_ns = tokens / (ns + drafts);
+                if per_ns > best.1 {
+                    best = (i + 1, per_ns);
+                }
+            }
+            best.0
+        } else {
+            0
+        };
+        let mut k = vec![0; seqs];
+        for r in &order[..n] {
+            k[r.seq] += 1;
+        }
+        k
     }
 
     fn get(&self, decode: usize, guessed: usize) -> Option<f64> {
@@ -792,6 +942,16 @@ impl Costs {
             }
         }
         best.0
+    }
+
+    /// This table with the draft model's passes for n sequences at `ns(n)`, at each bucket's
+    /// largest count (tests).
+    #[cfg(test)]
+    pub(crate) fn with_drafts(mut self, ns: impl Fn(usize) -> f64) -> Costs {
+        for (b, cell) in self.d.iter_mut().enumerate().skip(1) {
+            *cell = (ns(1 << (b - 1)), MIN_SAMPLES);
+        }
+        self
     }
 
     /// The (mean ns, samples) of a bucket (tests).
@@ -953,6 +1113,103 @@ mod tests {
             h.scored(&[0.75, 0.75]);
         }
         assert!((h.calibration() - 0.5 / 0.75).abs() < 1e-12);
+    }
+
+    /// Each of `accept`'s sequences' first `max` guesses, kept at its acceptance.
+    fn chains(accept: &[f64], max: usize) -> Vec<Row> {
+        let mut rows = Vec::new();
+        for (seq, &a) in accept.iter().enumerate() {
+            rows.extend((1..=max).map(|depth| Row {
+                seq,
+                depth,
+                p: a.powi(depth as i32),
+            }));
+        }
+        rows
+    }
+
+    const ALL: Budget = Budget {
+        rows: 16,
+        seqs: 16,
+        drafts: false,
+    };
+
+    /// One sequence's pool, no draft to price, is [`Costs::pick`]'s check, exploring or not.
+    #[test]
+    fn one_sequences_pool_is_its_pick() {
+        let tables = [
+            Costs::fixed(|d, g| (d + g) as f64),
+            Costs::fixed(|d, g| 100.0 + (d + g) as f64),
+            Costs::fixed(|d, g| 1.0 + 0.25 * (d + g) as f64),
+            Costs::default(),
+        ];
+        for (t, c) in tables.iter().enumerate() {
+            for decode in [1, 4] {
+                for a in [0.0, 0.1, 0.5, 0.6, 0.9, 0.95, 1.0] {
+                    for explore in [false, true] {
+                        let pick = c.pick(decode, 0, 0.0, a, 8, explore);
+                        let k = c.buy(decode, 0, 0.0, &mut chains(&[a], 8), 1, ALL, explore);
+                        assert_eq!(k, [pick], "table {t} decode {decode} a {a} {explore}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The pool takes the likeliest rows first across sequences, whatever their order: two
+    /// confident sequences check four guesses each where a guessed row costs 0.4 of a decode row,
+    /// and one at 0.1 none; four rows go to the surest sequence, one checking sequence is it.
+    #[test]
+    fn the_pool_takes_the_likeliest_rows_across_sequences() {
+        let c = Costs::fixed(|d, g| 1.0 + 0.25 * d as f64 + 0.1 * g as f64);
+        let accept = [0.8, 0.95, 0.1];
+        let buy = |budget| c.buy(4, 0, 0.0, &mut chains(&accept, 4), 3, budget, false);
+        assert_eq!(buy(ALL), [4, 4, 0]);
+        assert_eq!(buy(Budget { rows: 4, ..ALL }), [0, 4, 0]);
+        assert_eq!(buy(Budget { seqs: 1, ..ALL }), [0, 4, 0]);
+    }
+
+    /// A sequence drafts only where its rows also pay for the draft model's pass: rows that pay
+    /// on the step's time alone buy nothing once a pass costs more than they gain. A spent pass,
+    /// or an unmeasured one, costs nothing, so the drafts run and measure it.
+    #[test]
+    fn a_draft_pays_for_itself() {
+        let cuda = Costs::fixed(|d, g| 1.0 + 0.25 * (d + g) as f64);
+        let drafts = Budget {
+            drafts: true,
+            ..ALL
+        };
+        let buy = |c: &Costs, budget| c.buy(1, 0, 0.0, &mut chains(&[0.95], 8), 1, budget, false);
+        assert_eq!(buy(&cuda, drafts), [8]);
+        let dear = cuda.clone().with_drafts(|n| 10.0 * n as f64);
+        assert_eq!(buy(&dear, drafts), [0]);
+        assert_eq!(buy(&dear, ALL), [8]);
+        assert_eq!(buy(&cuda.clone().with_drafts(|n| n as f64), drafts), [8]);
+        // A bucket unmeasured: the largest smaller measured one's, a pass a sequence.
+        let mut c = Costs::default();
+        assert_eq!(c.draft_ns(3), 0.0);
+        for _ in 0..MIN_SAMPLES {
+            c.record_draft(1, 2);
+            c.record_draft(0, 50);
+        }
+        assert_eq!(
+            (c.draft_ns(0), c.draft_ns(1), c.draft_ns(3)),
+            (0.0, 2.0, 6.0)
+        );
+        for _ in 0..MIN_SAMPLES {
+            c.record_draft(4, 5);
+        }
+        assert_eq!((c.draft_ns(4), c.draft_ns(8)), (5.0, 10.0));
+    }
+
+    /// Beside another decoding sequence, checks stretch a step at most [`STEP_CAP`] times a plain
+    /// one; alone, the sequence's own pick stands.
+    #[test]
+    fn checks_stretch_a_shared_step_at_most_twice() {
+        let c = Costs::fixed(|d, g| (10 * d + 3 * g) as f64);
+        assert_eq!(c.buy(1, 0, 0.0, &mut chains(&[1.0], 8), 1, ALL, false), [8]);
+        assert_eq!(c.buy(2, 0, 0.0, &mut chains(&[1.0], 8), 1, ALL, false), [4]);
+        assert_eq!(c.pick(2, 0, 0.0, 1.0, 8, false), 8);
     }
 
     /// With only plain steps and full checks measured, a short check is priced between them, so
