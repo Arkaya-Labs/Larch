@@ -1920,7 +1920,11 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                     (e / u64::from(m.experts)) * (u64::from(m.experts) - r.len() as u64)
                 });
                 placed(on_host.sum(), split as u32, true, slots);
-                let plan = ExpertPlan { resident, dynamic };
+                let plan = ExpertPlan {
+                    resident,
+                    dynamic,
+                    store: false,
+                };
                 let place = Placement::default();
                 match mtp {
                     true => Transformer::load_cached_mtp(&path, dev, s, rows, &plan),

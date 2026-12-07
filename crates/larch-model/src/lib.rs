@@ -30,7 +30,7 @@ pub use tokcheck::{TokcheckError, tokcheck};
 pub use tokenizer::{Detokenizer, Tokenizer};
 pub use transformer::{
     ExpertPlan, MMVQ_MAX_ROWS, MTP_GUESSES, MtpCache, MtpDrafter, PREFILL_STREAM_ROWS, Placement,
-    RouteCase, Transformer,
+    RouteCase, StoreStats, Transformer,
 };
 
 use larch_kernels::{Backend, DType, KError, KvPool, Stream, Tensor};

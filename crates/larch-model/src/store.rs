@@ -1,0 +1,807 @@
+//! The SSD expert store ([`crate::ExpertPlan::store`]): an MoE layer keeps some of its routed
+//! experts in memory, in slots of one store buffer, and reads the others from the model file when
+//! a step picks them.
+//!
+//! A step whose picks fit the layer's slots stops after its router: a graph cut, as a host layer's
+//! does, or eagerly in place. That host step reads the picks, reads each missing expert from the
+//! file into the slot of the expert with the fewest recent picks that the step does not use
+//! (fading LFU), and writes each pick's slot into the store's own ids, which the experts read in
+//! place of the route's. The experts run on the usual kernels over a view that starts at the
+//! layer's slots and has the whole layer's shape (`experts * N` rows), so a kernel takes the path
+//! it takes on the whole tensor and each pick reads the same bytes: the output is the
+//! all-in-memory load's, bit for bit, as far as the kernel's output for a pick depends only on that
+//! pick's expert and not on which other experts the step picked. A step whose picks may outnumber
+//! the slots (a prompt) runs eagerly: the experts in memory stay in their slots, the missing ones
+//! go to a temporary area at the end of the store buffer, and the experts run through
+//! `mmvq_id_mixed`, which gives `mmvq_id`'s bytes where the device has it. A prompt never takes
+//! decode's experts out of their slots.
+
+use std::cell::RefCell;
+use std::path::Path;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Instant;
+
+use larch_kernels::{Buffer, DType, KError, Stream, Tensor};
+use larch_records::LoadError;
+
+use super::{Experts, Transformer, W, backend, host_tag, route_of, routed};
+use crate::MoeCfg;
+use crate::gguf::{self, Gguf, ModelFile, code};
+
+/// Where the store's expert views start ([`W::off`]): past any file offset, so
+/// [`Transformer::t`] finds the store buffer by the offset alone.
+pub(super) const STORE_BASE: u64 = 1 << 60;
+
+/// Picks of one layer between two halvings of its experts' counts (fading LFU).
+// ponytail: picked, not tuned (128 one-chat steps at top 8); tune it on the 29 Nov trace's simulator.
+const FADE_PICKS: u32 = 1024;
+
+/// Reader threads.
+// ponytail: the 29 Nov SSD probe peaked at 4+ reads in flight; 8 covers two experts' gate, up and down
+// at once. Size it from the Mac's per-layer wait.
+const READERS: usize = 8;
+
+/// One projection (gate, up or down) of a store layer: where its slots start in the store buffer,
+/// one expert's bytes and their dtype and matrix shape (`[N, k]`), and expert 0's offset in the
+/// file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Region {
+    at: u64,
+    slice: u64,
+    dtype: DType,
+    nk: [i64; 2],
+    file: u64,
+}
+
+impl Region {
+    /// The `[slots * N, k]` matrix of `slots` slices from byte `at` of the store buffer.
+    fn w(&self, at: u64, slots: u64) -> W {
+        W {
+            off: STORE_BASE + at,
+            dtype: self.dtype,
+            shape: [slots as i64 * self.nk[0], self.nk[1]],
+            ndim: 2,
+            side: false,
+        }
+    }
+}
+
+/// Where the store puts each store layer's slots and the temporary area, from the tensor table
+/// alone: the load names its layers' expert matrices before the store buffer exists.
+pub(super) struct Layout {
+    /// Per layer, its gate, up and down, and the experts it keeps in memory, in slot order.
+    layers: Vec<Option<([Region; 3], Vec<u32>)>>,
+    /// Each projection's temporary area, and its slots: the most experts any layer leaves in the
+    /// file.
+    temp: [u64; 3],
+    temp_slots: u64,
+    /// The store buffer's bytes: every layer's slots, the temporary area, and room for the last
+    /// layer's whole-layer view.
+    bytes: u64,
+}
+
+impl Layout {
+    /// The layout of `resident` (per layer, the experts kept in memory, each once and in range; a
+    /// store layer lists fewer than all) over `g`'s expert tensors, checked as the load checks
+    /// them: gate and up `[experts, ffn, d]`, down `[experts, d, ffn]`, quantized. A store layer
+    /// keeps at least `used` experts, so a one-row step fits its slots.
+    pub(super) fn plan(
+        g: &Gguf,
+        resident: &[Option<Vec<u32>>],
+        m: MoeCfg,
+        d: i64,
+    ) -> Result<Layout, LoadError> {
+        let (e, ef) = (i64::from(m.experts), i64::from(m.ffn));
+        let mut at = 0u64;
+        let mut layers = Vec::with_capacity(resident.len());
+        let (mut temp_slots, mut biggest) = (0u64, [0u64; 3]);
+        for (i, r) in resident.iter().enumerate() {
+            let Some(r) = r else {
+                layers.push(None);
+                continue;
+            };
+            if r.len() < m.used as usize {
+                return Err(backend(KError::InvalidArg));
+            }
+            let mut regions = [None; 3];
+            let shapes = [[e, ef, d], [e, ef, d], [e, d, ef]];
+            for (p, name) in ["gate", "up", "down"].into_iter().enumerate() {
+                let t = g
+                    .tensor(&format!("blk.{i}.ffn_{name}_exps.weight"))
+                    .ok_or(LoadError::BadGguf(code::MISSING_TENSOR, 0))?;
+                let file = g.data_offset + t.offset;
+                if t.shape() != shapes[p] || t.bytes % e as u64 != 0 {
+                    return Err(LoadError::BadGguf(code::TENSOR, file));
+                }
+                let dtype = gguf::dtype(t.ggml_type)?;
+                if dtype.block() == 1 {
+                    return Err(LoadError::UnsupportedQuant(t.ggml_type));
+                }
+                let slice = t.bytes / e as u64;
+                biggest[p] = biggest[p].max(slice);
+                regions[p] = Some(Region {
+                    at,
+                    slice,
+                    dtype,
+                    nk: [shapes[p][1], shapes[p][2]],
+                    file,
+                });
+                at += (slice * r.len() as u64).next_multiple_of(256);
+            }
+            temp_slots = temp_slots.max(e as u64 - r.len() as u64);
+            layers.push(Some((
+                regions.map(|r| r.expect("gate, up and down")),
+                r.clone(),
+            )));
+        }
+        let mut temp = [0u64; 3];
+        for (p, t) in temp.iter_mut().enumerate() {
+            *t = at;
+            at += (biggest[p] * temp_slots).next_multiple_of(256);
+        }
+        // A layer's view runs `experts` slices from its first slot.
+        let views = (layers.iter().flatten())
+            .flat_map(|(rs, _)| rs.iter().map(|r| r.at + e as u64 * r.slice))
+            .max()
+            .unwrap_or(0);
+        Ok(Layout {
+            layers,
+            temp,
+            temp_slots,
+            bytes: at.max(views),
+        })
+    }
+
+    /// Layer `i`'s gate, up and down as the experts read them: each the whole layer's shape from
+    /// its first slot. `None` outside the store.
+    pub(super) fn views(&self, i: usize, experts: u32) -> Option<[W; 3]> {
+        let (rs, _) = self.layers.get(i)?.as_ref()?;
+        Some(rs.map(|r| r.w(r.at, u64::from(experts))))
+    }
+
+    /// The file bytes (start, end) of every store layer's expert tensors.
+    pub(super) fn spans(&self, experts: u32) -> Vec<(u64, u64)> {
+        let e = u64::from(experts);
+        (self.layers.iter().flatten())
+            .flat_map(|(rs, _)| rs.map(|r| (r.file, r.file + e * r.slice)))
+            .collect()
+    }
+}
+
+/// A store layer: which expert each slot holds, and the fading pick counts.
+struct StoreLayer {
+    regions: [Region; 3],
+    /// Expert to slot, -1 for one in the file.
+    slot_of: Vec<i32>,
+    /// Slot to expert.
+    held: Vec<u32>,
+    /// Fading picks, per expert.
+    score: Vec<u32>,
+    picks: u32,
+}
+
+impl StoreLayer {
+    fn new(regions: [Region; 3], resident: &[u32], experts: usize) -> StoreLayer {
+        let mut slot_of = vec![-1; experts];
+        for (j, &x) in resident.iter().enumerate() {
+            slot_of[x as usize] = j as i32;
+        }
+        StoreLayer {
+            regions,
+            slot_of,
+            held: resident.to_vec(),
+            score: vec![0; experts],
+            picks: 0,
+        }
+    }
+
+    fn slots(&self) -> usize {
+        self.held.len()
+    }
+
+    /// Makes room in the slots for every expert `picks` (each in range) names: one in memory keeps
+    /// its slot, and each missing one, in ascending order, takes the slot of the expert with the
+    /// fewest fading picks (then the lowest slot) among those the picks leave out. The (expert,
+    /// slot) pairs to read; `None`, with nothing changed, when the picks' experts outnumber the slots.
+    fn place(&mut self, picks: &[i32]) -> Option<Vec<(u32, u32)>> {
+        let want = self.wanted(picks);
+        if want.iter().filter(|&&w| w).count() > self.slots() {
+            return None;
+        }
+        let mut free: Vec<u32> = (0..self.slots() as u32)
+            .filter(|&j| !want[self.held[j as usize] as usize])
+            .collect();
+        free.sort_by_key(|&j| (self.score[self.held[j as usize] as usize], j));
+        let mut free = free.into_iter();
+        let mut reads = Vec::new();
+        let missing: Vec<usize> = (0..want.len())
+            .filter(|&x| want[x] && self.slot_of[x] < 0)
+            .collect();
+        for x in missing {
+            let j = free.next().expect("the picks fit the slots");
+            let old = std::mem::replace(&mut self.held[j as usize], x as u32);
+            self.slot_of[old as usize] = -1;
+            self.slot_of[x] = j as i32;
+            reads.push((x as u32, j));
+        }
+        Some(reads)
+    }
+
+    /// Counts `picks` (each in range), halving every count each [`FADE_PICKS`] picks.
+    fn count(&mut self, picks: &[i32]) {
+        for &p in picks {
+            self.score[p as usize] = self.score[p as usize].saturating_add(1);
+        }
+        self.picks = self.picks.saturating_add(picks.len() as u32);
+        if self.picks >= FADE_PICKS {
+            self.score.iter_mut().for_each(|s| *s /= 2);
+            self.picks = 0;
+        }
+    }
+
+    /// A step through the temporary area: each expert's `mmvq_id_mixed` table entry (its slot, else
+    /// -1 - its place in the temporary area; -1 for one the picks leave out), and the (expert,
+    /// place) pairs to read there, in ascending order. The slots stay as they are.
+    fn table(&self, picks: &[i32]) -> (Vec<i32>, Vec<(u32, u32)>) {
+        let want = self.wanted(picks);
+        let mut reads = Vec::new();
+        let table = (0..want.len())
+            .map(|x| match (self.slot_of[x], want[x]) {
+                (j, _) if j >= 0 => j,
+                (_, false) => -1,
+                (_, true) => {
+                    reads.push((x as u32, reads.len() as u32));
+                    -(reads.len() as i32)
+                }
+            })
+            .collect();
+        (table, reads)
+    }
+
+    /// Per expert, whether `picks` (each in range) names it.
+    fn wanted(&self, picks: &[i32]) -> Vec<bool> {
+        let mut want = vec![false; self.slot_of.len()];
+        for &p in picks {
+            want[p as usize] = true;
+        }
+        want
+    }
+}
+
+/// What the expert store did so far ([`Transformer::store_stats`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StoreStats {
+    /// Store layers' steps on their slots.
+    pub steps: u64,
+    /// Store layers' steps through the temporary area.
+    pub temp_steps: u64,
+    /// Picks on the slots whose expert was in memory.
+    pub hits: u64,
+    /// Picks on the slots whose expert the step read first.
+    pub misses: u64,
+    /// Experts read into a slot.
+    pub reads: u64,
+    /// Experts read into the temporary area.
+    pub temp_reads: u64,
+    /// Bytes read from the file.
+    pub bytes: u64,
+    /// The wall time of the reads and their uploads, in nanoseconds.
+    pub read_ns: u64,
+}
+
+/// The store: its buffer, the ids its slot steps run on, the table of a step through the temporary
+/// area, and its layers' state.
+pub(super) struct Store {
+    /// Every store layer's slots, then the temporary area.
+    buf: Buffer,
+    /// A slot step's picks as slots (i32 `[rows, used]`, up to the load's most rows).
+    ids: Buffer,
+    /// A temporary-area step's expert table (i32 `[experts]`).
+    table: Buffer,
+    state: RefCell<State>,
+}
+
+struct State {
+    layers: Vec<Option<StoreLayer>>,
+    temp: [u64; 3],
+    temp_slots: u64,
+    reader: Reader,
+    stats: StoreStats,
+}
+
+impl Store {
+    /// The store of `layout` for steps of up to `rows` rows of `m`'s routes, its buffers from `alloc`
+    /// on `s`'s device, each layer's kept experts read from the model at `path`, which the store
+    /// keeps open for reads of its own.
+    pub(super) fn fill(
+        layout: Layout,
+        path: &Path,
+        m: MoeCfg,
+        rows: u64,
+        s: &Stream,
+        alloc: impl Fn(u64) -> Result<Buffer, LoadError>,
+    ) -> Result<Store, LoadError> {
+        // Its own open file, so the uncached reads leave the load's reads (and its map) as they are.
+        let (file, _) = ModelFile::open(path)?;
+        if let Err(e) = file.skip_page_cache() {
+            eprintln!("larch: the expert store's reads go through the page cache ({e})");
+        }
+        let mut reader = Reader::new(file).map_err(|_| LoadError::Io)?;
+        let layers: Vec<Option<StoreLayer>> = (layout.layers.into_iter())
+            .map(|l| l.map(|(rs, r)| StoreLayer::new(rs, &r, m.experts as usize)))
+            .collect();
+        let buf = alloc(layout.bytes)?;
+        let ids = alloc(DType::I32.bytes(rows * u64::from(m.used)))?;
+        let table = alloc(DType::I32.bytes(u64::from(m.experts)))?;
+        for l in layers.iter().flatten() {
+            let kept: Vec<(u32, u32)> = (l.held.iter().enumerate())
+                .map(|(j, &x)| (x, j as u32))
+                .collect();
+            let (pieces, to) = pieces(&l.regions, &kept, |_, r, j| r.at + j * r.slice);
+            reader
+                .read(&pieces, |i, b| s.upload(&buf, to[i], b))
+                .map_err(|e| match e {
+                    KError::InvalidArg => LoadError::Io,
+                    e => backend(e),
+                })?;
+        }
+        Ok(Store {
+            buf,
+            ids,
+            table,
+            state: RefCell::new(State {
+                layers,
+                temp: layout.temp,
+                temp_slots: layout.temp_slots,
+                reader,
+                stats: StoreStats::default(),
+            }),
+        })
+    }
+
+    /// The store buffer, which [`STORE_BASE`] offsets index.
+    pub(super) fn buf(&self) -> &Buffer {
+        &self.buf
+    }
+
+    /// Its experts' dtypes, each once.
+    pub(super) fn dtypes(&self) -> Vec<DType> {
+        let mut t: Vec<DType> = Vec::new();
+        let st = self.state.borrow();
+        for r in st.layers.iter().flatten().flat_map(|l| &l.regions) {
+            if !t.contains(&r.dtype) {
+                t.push(r.dtype);
+            }
+        }
+        t
+    }
+
+    /// Layer `i`'s slots; `None` outside the store.
+    fn slots(&self, i: usize) -> Option<usize> {
+        let st = self.state.borrow();
+        st.layers.get(i)?.as_ref().map(StoreLayer::slots)
+    }
+}
+
+/// The file pieces (offset, bytes) of the (expert, place) pairs `experts`, each one's gate, up and
+/// down, and where `to` (projection, region, place) puts each in the store buffer.
+fn pieces(
+    regions: &[Region; 3],
+    experts: &[(u32, u32)],
+    to: impl Fn(usize, &Region, u64) -> u64,
+) -> (Vec<(u64, u64)>, Vec<u64>) {
+    let mut pieces = Vec::with_capacity(experts.len() * 3);
+    let mut at = Vec::with_capacity(experts.len() * 3);
+    for &(x, j) in experts {
+        for (p, r) in regions.iter().enumerate() {
+            pieces.push((r.file + u64::from(x) * r.slice, r.slice));
+            at.push(to(p, r, u64::from(j)));
+        }
+    }
+    (pieces, at)
+}
+
+/// `ids` as picks, each checked in `0..experts`: the store indexes its tables by them.
+fn picks(ids: &[i32], experts: u32) -> Result<&[i32], KError> {
+    match ids.iter().all(|&x| (0..experts as i32).contains(&x)) {
+        true => Ok(ids),
+        false => Err(KError::InvalidArg),
+    }
+}
+
+impl Transformer {
+    /// Whether a step of `rows` rows at layer `layer` runs on the layer's slots: its picks never
+    /// outnumber them, so it may run fused and inside a graph. True outside the store.
+    pub(super) fn store_fits(&self, layer: usize, rows: i64) -> bool {
+        let k = self.moe.map_or(0, |m| i64::from(m.used));
+        let slots = self.store.as_ref().and_then(|st| st.slots(layer));
+        slots.is_none_or(|slots| rows * k <= slots as i64)
+    }
+
+    /// The ids layer `layer`'s experts run on, for a step on its slots ([`Transformer::store_fits`]):
+    /// the route's `ids` outside the store, else the store's, which the host step
+    /// ([`Transformer::store_step`]) fills from them: eagerly now, or in a capture, after the cut
+    /// whose tag names it.
+    pub(super) fn store_ids<'a>(
+        &'a self,
+        s: &Stream,
+        layer: usize,
+        ids: &Tensor<'a>,
+    ) -> Result<Tensor<'a>, KError> {
+        let Some(st) = self.store.as_ref().filter(|st| st.slots(layer).is_some()) else {
+            return Ok(*ids);
+        };
+        let rows = ids.shape()[0];
+        let slots = Tensor::new(&st.ids, 0, DType::I32, ids.shape())?;
+        match s.capturing() {
+            true => s.cut(host_tag(layer, rows, self.check.get()))?,
+            false => self.store_step(s, layer, ids, rows)?,
+        }
+        Ok(slots)
+    }
+
+    /// A store layer's host step in a replay ([`crate::Model::run_host`]): [`Transformer::store_step`]
+    /// on the route the graph left in the route scratch. `Ok(false)` for any other layer.
+    pub(super) fn store_replay(
+        &self,
+        s: &Stream,
+        layer: usize,
+        rows: i64,
+        live: i64,
+    ) -> Result<bool, KError> {
+        let in_store = (self.store.as_ref()).is_some_and(|st| st.slots(layer).is_some());
+        let (Some(m), Some(route), true) = (self.moe, &self.sc.route, in_store) else {
+            return Ok(false);
+        };
+        let (e, k) = (i64::from(m.experts), i64::from(m.used));
+        let (ids, _) = route_of(route, DType::F32.bytes((rows * e) as u64), rows, k)?;
+        self.store_step(s, layer, &ids, live)?;
+        Ok(true)
+    }
+
+    /// A store layer's host step on `ids` (i32 `[rows, used]`, the route): reads the picks of its
+    /// first `live` rows, makes room for them in the slots, reads the missing experts from the
+    /// file, and writes each pick's slot into the store's ids (a later row's: slot 0, whose output
+    /// nothing reads).
+    fn store_step(&self, s: &Stream, layer: usize, ids: &Tensor, live: i64) -> Result<(), KError> {
+        let (Some(st), Some(m)) = (&self.store, self.moe) else {
+            return Err(KError::InvalidArg);
+        };
+        let (rows, k) = (ids.shape()[0], ids.shape()[1]);
+        if !(1..=rows).contains(&live) || k != i64::from(m.used) || ids.dtype() != DType::I32 {
+            return Err(KError::InvalidArg);
+        }
+        let mut v = vec![0i32; (rows * k) as usize];
+        s.download(ids.buffer(), ids.offset(), &mut v)?;
+        let n = (live * k) as usize;
+        let mut state = st.state.borrow_mut();
+        let State {
+            layers,
+            reader,
+            stats,
+            ..
+        } = &mut *state;
+        let l = (layers.get_mut(layer))
+            .and_then(Option::as_mut)
+            .ok_or(KError::InvalidArg)?;
+        let p = picks(&v[..n], m.experts)?;
+        let missed = p.iter().filter(|&&x| l.slot_of[x as usize] < 0).count();
+        let reads = l.place(p).ok_or(KError::InvalidArg)?;
+        l.count(p);
+        let (pieces, to) = pieces(&l.regions, &reads, |_, r, j| r.at + j * r.slice);
+        let t = Instant::now();
+        reader.read(&pieces, |i, b| s.upload(&st.buf, to[i], b))?;
+        stats.read_ns += t.elapsed().as_nanos() as u64;
+        stats.bytes += pieces.iter().map(|p| p.1).sum::<u64>();
+        stats.steps += 1;
+        stats.hits += (n - missed) as u64;
+        stats.misses += missed as u64;
+        stats.reads += reads.len() as u64;
+        for (i, x) in v.iter_mut().enumerate() {
+            *x = match i < n {
+                true => l.slot_of[*x as usize],
+                false => 0,
+            };
+        }
+        s.upload(&st.ids, 0, &v)
+    }
+
+    /// A store layer's experts on `h` by the route `ids` and `weights` into `out`, for a step whose
+    /// picks may outnumber the slots ([`Transformer::store_fits`]), eagerly: the experts in memory
+    /// from their slots, the missing ones read into the temporary area, through `mmvq_id_mixed`. The
+    /// slots and their counts stay as they were. `Unsupported` inside a capture, which reads no file.
+    #[allow(clippy::too_many_arguments)] // routed's
+    pub(super) fn store_mixed(
+        &self,
+        s: &Stream,
+        layer: usize,
+        m: MoeCfg,
+        h: &Tensor,
+        ids: &Tensor,
+        weights: &Tensor,
+        out: &Tensor,
+    ) -> Result<(), KError> {
+        let st = self.store.as_ref().ok_or(KError::InvalidArg)?;
+        if s.capturing() {
+            return Err(KError::Unsupported);
+        }
+        let (rows, k) = (ids.shape()[0], ids.shape()[1]);
+        if k != i64::from(m.used) || ids.dtype() != DType::I32 {
+            return Err(KError::InvalidArg);
+        }
+        let mut v = vec![0i32; (rows * k) as usize];
+        s.download(ids.buffer(), ids.offset(), &mut v)?;
+        let mut state = st.state.borrow_mut();
+        let State {
+            layers,
+            temp,
+            temp_slots,
+            reader,
+            stats,
+        } = &mut *state;
+        let l = (layers.get(layer))
+            .and_then(Option::as_ref)
+            .ok_or(KError::InvalidArg)?;
+        let (table, reads) = l.table(picks(&v, m.experts)?);
+        if reads.len() as u64 > *temp_slots {
+            return Err(KError::InvalidArg);
+        }
+        let (pieces, to) = pieces(&l.regions, &reads, |p, r, j| temp[p] + j * r.slice);
+        let t = Instant::now();
+        reader.read(&pieces, |i, b| s.upload(&st.buf, to[i], b))?;
+        stats.read_ns += t.elapsed().as_nanos() as u64;
+        stats.bytes += pieces.iter().map(|p| p.1).sum::<u64>();
+        stats.temp_steps += 1;
+        stats.temp_reads += reads.len() as u64;
+        s.upload(&st.table, 0, &table)?;
+        let table = Tensor::new(&st.table, 0, DType::I32, &[i64::from(m.experts)])?;
+        let (slots, cold) = (l.slots() as u64, (reads.len() as u64).max(1));
+        let mixed = |p: usize| -> Result<Experts, KError> {
+            let r = &l.regions[p];
+            Ok(Experts::Mixed {
+                hot: self.t(r.w(r.at, slots))?,
+                cold: self.t(r.w(temp[p], cold))?,
+                table,
+            })
+        };
+        let experts = [mixed(0)?, mixed(1)?, mixed(2)?];
+        let sc = [&self.sc.gate, &self.sc.up, &self.sc.act];
+        routed(s, self.check_rows(), experts, sc, m, h, ids, weights, out)
+    }
+
+    /// What the SSD expert store did so far; `None` without one.
+    pub fn store_stats(&self) -> Option<StoreStats> {
+        Some(self.store.as_ref()?.state.borrow().stats)
+    }
+
+    /// The store buffer's bytes; 0 without one.
+    pub fn store_bytes(&self) -> u64 {
+        self.store.as_ref().map_or(0, |st| st.buf.bytes())
+    }
+}
+
+/// Reads of the model file on [`READERS`] threads, each into a buffer that comes back to be reused.
+struct Reader {
+    jobs: Option<Sender<Job>>,
+    done: Receiver<Done>,
+    spare: Vec<Vec<u8>>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+struct Job {
+    i: usize,
+    at: u64,
+    buf: Vec<u8>,
+}
+
+struct Done {
+    i: usize,
+    buf: Vec<u8>,
+    ok: bool,
+}
+
+impl Reader {
+    fn new(file: ModelFile) -> std::io::Result<Reader> {
+        let file = Arc::new(file);
+        let (jobs, rx) = channel::<Job>();
+        let rx = Arc::new(Mutex::new(rx));
+        let (tx, done) = channel();
+        let workers = (0..READERS)
+            .map(|n| {
+                let (file, rx, tx) = (Arc::clone(&file), Arc::clone(&rx), tx.clone());
+                std::thread::Builder::new()
+                    .name(format!("larch-store-{n}"))
+                    .spawn(move || {
+                        // The jobs end when the reader drops its sender; a poisoned lock ends them too.
+                        while let Some(mut j) = rx.lock().ok().and_then(|r| r.recv().ok()) {
+                            let ok = file.read_exact_at_shared(j.at, &mut j.buf).is_ok();
+                            let (i, buf) = (j.i, j.buf);
+                            if tx.send(Done { i, buf, ok }).is_err() {
+                                return;
+                            }
+                        }
+                    })
+            })
+            .collect::<std::io::Result<Vec<_>>>()?;
+        Ok(Reader {
+            jobs: Some(jobs),
+            done,
+            spare: Vec::new(),
+            workers,
+        })
+    }
+
+    /// Reads every (file offset, bytes) piece of `pieces` at once, handing each to `land` with its
+    /// index as it arrives. Every read is done before this returns: a failed one is `InvalidArg`
+    /// (the file truncated or rewritten under the load), and the first error, a read's or
+    /// `land`'s, ends the landing but not the reads.
+    fn read(
+        &mut self,
+        pieces: &[(u64, u64)],
+        mut land: impl FnMut(usize, &[u8]) -> Result<(), KError>,
+    ) -> Result<(), KError> {
+        let jobs = self.jobs.as_ref().ok_or(KError::InvalidArg)?;
+        let mut sent = 0;
+        let mut first = Ok(());
+        for (i, &(at, bytes)) in pieces.iter().enumerate() {
+            let mut buf = self.spare.pop().unwrap_or_default();
+            buf.resize(bytes as usize, 0);
+            if jobs.send(Job { i, at, buf }).is_err() {
+                first = Err(KError::InvalidArg);
+                break;
+            }
+            sent += 1;
+        }
+        for _ in 0..sent {
+            let d = self.done.recv().map_err(|_| KError::InvalidArg)?;
+            if first.is_ok() {
+                first = match d.ok {
+                    true => land(d.i, &d.buf),
+                    false => Err(KError::InvalidArg),
+                };
+            }
+            self.spare.push(d.buf);
+        }
+        first
+    }
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        drop(self.jobs.take());
+        for w in self.workers.drain(..) {
+            // A reader thread that panicked has nothing left to hand back.
+            let _ = w.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transformer::ExpertPlan;
+    use crate::{Arch, Model, tiny};
+    use larch_kernels::{CPU, Device};
+
+    fn layer(resident: &[u32], experts: usize) -> StoreLayer {
+        let r = Region {
+            at: 0,
+            slice: 34,
+            dtype: DType::Q8_0,
+            nk: [1, 32],
+            file: 0,
+        };
+        StoreLayer::new([r; 3], resident, experts)
+    }
+
+    /// A pick in memory keeps its slot, a missing one takes the coldest slot the step leaves, and
+    /// picks past the slots change nothing.
+    #[test]
+    fn a_miss_takes_the_coldest_slot_the_step_leaves() {
+        let mut l = layer(&[0, 1, 2], 6);
+        l.count(&[0, 0, 0, 1, 2, 2]);
+        // 1 is the coldest, but this step picks it: 2 goes.
+        assert_eq!(l.place(&[1, 4, 1]), Some(vec![(4, 2)]));
+        assert_eq!(l.slot_of, vec![0, 1, -1, -1, 2, -1]);
+        assert_eq!(l.held, vec![0, 1, 4]);
+        assert_eq!(l.place(&[3, 5, 0, 1]), None, "4 experts, 3 slots");
+        assert_eq!(l.held, vec![0, 1, 4]);
+        // 1 has 1 pick and 4 none: 4 goes.
+        assert_eq!(l.place(&[5]), Some(vec![(5, 2)]));
+        // Ties go to the lowest slot: 0 (3 picks) stays; 1 and 5 have 1 and 1.
+        l.count(&[5]);
+        assert_eq!(l.place(&[2, 3]), Some(vec![(2, 1), (3, 2)]));
+        assert_eq!(l.held, vec![0, 2, 3]);
+    }
+
+    /// Counts halve each FADE_PICKS picks, so an old favourite cools.
+    #[test]
+    fn counts_fade() {
+        let mut l = layer(&[0, 1], 4);
+        l.count(&vec![0; FADE_PICKS as usize - 1]);
+        assert_eq!(l.score[0], FADE_PICKS - 1);
+        l.count(&[1]);
+        assert_eq!(
+            (l.score[0], l.score[1], l.picks),
+            ((FADE_PICKS - 1) / 2, 0, 0)
+        );
+    }
+
+    /// A step through the temporary area reads only the picked experts left in the file, in
+    /// ascending order, and leaves the slots as they were.
+    #[test]
+    fn the_table_sends_missing_picks_to_the_temporary_area() {
+        let l = layer(&[3, 0], 5);
+        let (table, reads) = l.table(&[4, 0, 2, 4]);
+        assert_eq!(table, vec![1, -1, -1, 0, -2]);
+        assert_eq!(reads, vec![(2, 0), (4, 1)]);
+        assert_eq!(l.held, vec![3, 0]);
+    }
+
+    /// Picks out of range are refused before any table reads them.
+    #[test]
+    fn picks_stay_in_range() {
+        assert!(picks(&[0, 3], 4).is_ok());
+        assert_eq!(picks(&[0, 4], 4), Err(KError::InvalidArg));
+        assert_eq!(picks(&[-1], 4), Err(KError::InvalidArg));
+    }
+
+    /// A replay's host step, run by its cut's tag: it reads the picks of the live rows the graph left
+    /// in the route scratch, reads the missing expert from the file into the coldest slot the step
+    /// leaves, and writes each live pick's slot into the store's ids, a padding row's slot 0.
+    #[test]
+    fn a_replayed_host_step_reads_a_missing_expert_into_a_slot() {
+        let path = std::env::temp_dir().join(format!("larch-store-{}.gguf", std::process::id()));
+        std::fs::write(&path, tiny::gguf(Arch::Qwen3Moe, 3)).unwrap();
+        let dev = Device::open(CPU).unwrap();
+        let s = Stream::new(&dev).unwrap();
+        let plan = ExpertPlan {
+            resident: vec![vec![0, 1, 2], vec![3, 2, 1]],
+            dynamic: false,
+            store: true,
+        };
+        let m = Transformer::load_cached(&path, &dev, &s, 8, &plan).unwrap();
+        let file = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let st = m.store.as_ref().unwrap();
+        // Layer 0's slots hold 0, 1 and 2, as read at the load.
+        let slot_bytes = |p: usize, j: u64| {
+            let state = st.state.borrow();
+            let r = state.layers[0].as_ref().unwrap().regions[p];
+            let mut got = vec![0u8; r.slice as usize];
+            s.download(&st.buf, r.at + j * r.slice, &mut got).unwrap();
+            let x = state.layers[0].as_ref().unwrap().held[j as usize];
+            let at = (r.file + u64::from(x) * r.slice) as usize;
+            (got, file[at..at + r.slice as usize].to_vec())
+        };
+        for (p, j) in (0..3).flat_map(|p| (0..3).map(move |j| (p, j))) {
+            let (got, want) = slot_bytes(p, j);
+            assert!(got == want, "projection {p}, slot {j} at the load");
+        }
+        // Two rows, one live: row 0 picks 3 (missing) and 1; the padding row 0 and 2.
+        let (rows, e) = (2i64, i64::from(tiny::EXPERTS));
+        let at = DType::F32.bytes((rows * e) as u64);
+        s.upload(m.sc.route.as_ref().unwrap(), at, &[3i32, 1, 0, 2])
+            .unwrap();
+        Model::run_host(&m, &s, host_tag(0, rows, false), 1).unwrap();
+        let mut ids = [9i32; 4];
+        s.download(&st.ids, 0, &mut ids).unwrap();
+        // 0 and 2 have no picks: 3 takes slot 0, the lower.
+        assert_eq!(ids, [0, 1, 0, 0]);
+        assert_eq!(
+            st.state.borrow().layers[0].as_ref().unwrap().held,
+            [3, 1, 2]
+        );
+        for p in 0..3 {
+            let (got, want) = slot_bytes(p, 0);
+            assert!(got == want, "projection {p}: expert 3's bytes in slot 0");
+        }
+        let stats = m.store_stats().unwrap();
+        assert_eq!(
+            (stats.steps, stats.hits, stats.misses, stats.reads),
+            (1, 1, 1, 1)
+        );
+    }
+}
