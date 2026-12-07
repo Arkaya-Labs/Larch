@@ -239,6 +239,10 @@ if(LARCH_BUILD_TESTS)
   # of that row alone, a drafter-off decode's row. Skips (77) on a GPU 0 that is not Metal.
   add_test(NAME verify_one_row COMMAND verify)
   set_tests_properties(verify_one_row PROPERTIES ENVIRONMENT LARCH_METAL_VERIFY_ONE_ROW=1 SKIP_RETURN_CODE 77)
+  # and with rows sharing weight reads (LARCH_METAL_ROW_SHARE): the same rows, and drafter mmvq_id's, byte for byte.
+  add_test(NAME verify_row_share COMMAND verify)
+  set_tests_properties(verify_row_share PROPERTIES
+                       ENVIRONMENT "LARCH_METAL_VERIFY_ONE_ROW=1;LARCH_METAL_ROW_SHARE=1" SKIP_RETURN_CODE 77)
   # ops again on the CPU device the engine computes on (-2), whose fast slots replace the reference's.
   add_test(NAME ops_cpu_device COMMAND ops)
   set_tests_properties(ops_cpu_device PROPERTIES ENVIRONMENT LARCH_TEST_DEVICE=-2)

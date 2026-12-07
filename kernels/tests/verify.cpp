@@ -9,6 +9,8 @@
 // Metal, last, mmvq_id's rows in drafter mode (drafter_experts). With LARCH_METAL_VERIFY_ONE_ROW=1 (ctest
 // verify_one_row), Metal's mmvq_verify runs the one-row kernels, and its rows must be byte-equal to larch_mmvq of each
 // row alone, as on CUDA: a checked row gets a drafter-off decode's bytes. That run skips on a GPU 0 that is not Metal.
+// With LARCH_METAL_ROW_SHARE=1 too (ctest verify_row_share), the one-row kernels run all rows in each simdgroup and
+// mmvq_id's pairs that pick one expert run together; every row must still be byte-equal to the row alone.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -469,7 +471,9 @@ int main() {
   }
   need(larch_stream_create(dev, &stream), "stream_create");
   if (metal_one_row) {
-    std::puts("verify: Metal mmvq_verify on the one-row kernels: rows against larch_mmvq of the row alone");
+    const char* share = std::getenv("LARCH_METAL_ROW_SHARE");
+    std::printf("verify: Metal mmvq_verify on the one-row kernels%s: rows against larch_mmvq of the row alone\n",
+                share && !std::strcmp(share, "1") ? ", rows sharing weight reads" : "");
   } else if (props.backend == LARCH_BACKEND_METAL) {
     one_row = larch_mmvq_verify;
     const bytes w = quant(LARCH_Q4_K, 1, 256, g), x = halves(256, g);

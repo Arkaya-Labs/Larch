@@ -53,6 +53,9 @@ struct kernels {
   id<MTLComputePipelineState> mmvq_id_nax[DTYPES];
   id<MTLComputePipelineState> mmvq_id1[DTYPES];  // Q3_K, Q4_K, Q5_K and Q6_K, nil for the others
   id<MTLComputePipelineState> mmvq_id1n[DTYPES];  // the same formats, for experts under 1024 wide
+  // Under LARCH_METAL_ROW_SHARE (nil otherwise): mmvq_id1 and mmvq_id1n with pairs that pick one expert run together
+  // (SHARE), and vv_mmvq1_* with its rows in one simdgroup
+  id<MTLComputePipelineState> mmvq_id1s[DTYPES], mmvq_id1ns[DTYPES], mmvq1r[DTYPES];
   id<MTLComputePipelineState> attn_flash[3];                 // head_dim up to 64, 128 and 256
   // The simdgroup-matrix kernels for GPUs without the tensor API; nil when LARCH_METAL_SIMD_KERNELS=0.
   id<MTLComputePipelineState> gemm_qs[DTYPES], mmvq_id_mm_sg[DTYPES];
@@ -101,10 +104,17 @@ struct kernels {
 //   call), so a checked row gets a drafter-off decode's bits and a one-row step pays no staged-tile cost; 0 keeps
 //   the staged tile, which was 1.2-2.3x one-row mmvq at one row (M5, 27 Nov). Default 1 once a Mac A/B times
 //   check rows at 1, 4 and 8 checking rows no slower than the tile.
+// LARCH_METAL_ROW_SHARE (default 0): 1 lets rows share weight reads where each row keeps its one-row bits. mmvq_id's
+//   per-pair route (decode and check steps) at 2 rows or more runs every (row, slot) pair that picked an expert in
+//   one threadgroup after another (vv_mmvq_id1s_*, vv_mmvq_id1ns_*; a weighted call writes each pair's f32 sums and
+//   adds them by weight in ascending slot order, as the weighted kernel does, with vv_moe_reduce), and the one-row
+//   kernels at 2 rows or more (mmvq_verify's one-row route) run all rows in each simdgroup (vv_mmvq1r_*), so an
+//   expert's or w's columns come from memory once and then from cache. Every row's bits stay the per-pair and
+//   one-row kernels' (ctest verify_row_share). Default 1 once a Mac A/B times decode and check steps no slower.
 struct feed {
   bool concurrent = true, commit = true, profile = false, simd_kernels = true, moe_prefetch = true, gdn_wide = true,
        moe_narrow = true, gdn_chunk = true, attn_nax = true, attn_nax_hm = false, moe_nax = true,
-       verify_one_row = false;
+       verify_one_row = false, row_share = false;
 };
 static constexpr uint32_t first_commit = 32, commit_every = 128;
 struct mtl_device : larch_device {
@@ -190,7 +200,8 @@ static larch_status read_feed(feed* f) {
                                  std::pair{"LARCH_METAL_ATTN_NAX", &f->attn_nax},
                                  std::pair{"LARCH_METAL_ATTN_NAX_HM", &f->attn_nax_hm},
                                  std::pair{"LARCH_METAL_MOE_NAX", &f->moe_nax},
-                                 std::pair{"LARCH_METAL_VERIFY_ONE_ROW", &f->verify_one_row}}) {
+                                 std::pair{"LARCH_METAL_VERIFY_ONE_ROW", &f->verify_one_row},
+                                 std::pair{"LARCH_METAL_ROW_SHARE", &f->row_share}}) {
     const char* c = std::getenv(name);
     if (c && std::strcmp(c, "0") && std::strcmp(c, "1"))
       return vv_fail(LARCH_ERR_INVALID_ARG, std::string(name) + " must be 0 or 1");
@@ -455,6 +466,11 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
         if (fed.moe_narrow) k.mmvq_id1n[t] = opt(std::string("vv_mmvq_id1n_") + dtype_name[t], 32 * MMVQ1_SG);
         k.moe_gu[t] = pipe(std::string("vv_moe_gu_") + dtype_name[t], 32 * MMVQ1_SG);
         if (fed.moe_narrow) k.moe_gu_n[t] = opt(std::string("vv_moe_gu_n_") + dtype_name[t], 32 * MMVQ1_SG);
+        if (fed.row_share) {
+          k.mmvq_id1s[t] = pipe(std::string("vv_mmvq_id1s_") + dtype_name[t], 32 * MMVQ1_SG);
+          if (fed.moe_narrow) k.mmvq_id1ns[t] = opt(std::string("vv_mmvq_id1ns_") + dtype_name[t], 32 * MMVQ1_SG);
+          k.mmvq1r[t] = pipe(std::string("vv_mmvq1r_") + dtype_name[t], 32 * MMVQ1_SG);
+        }
       }
       // G1's best step (M5, 14 Nov): 32 inputs for the K-quants, 128 for Q8_0. All three row tiles or none, so a format
       // never changes kernel with the row count.
@@ -1195,13 +1211,15 @@ larch_status attn_full(larch_stream* vs, const larch_tensor* q, const larch_tens
   });
 }
 
-// vv_mmvq1_* at x's rows (w's format has one), each row on its own: a threadgroup a row of each column group.
+// vv_mmvq1_* at x's rows (w's format has one), each row on its own: a threadgroup a row of each column group, or
+// under LARCH_METAL_ROW_SHARE from 2 rows, vv_mmvq1r_*'s simdgroups each run their columns for every row.
 static void mmvq1_each_row(mtl_stream* s, const view& w, const view& x, const view& b, const view& o) {
   const mm_args a{x.rs, w.rs, o.rs, b.rs, u32(x.rows), u32(w.rows), u32(w.cols), b.b ? 1u : 0u,
                   o.dtype == LARCH_F32 ? 1u : 0u, 1.0f, 0.0f, 0};
-  const int64_t cols = MMVQ1_SG * MMVQ1_NR;
-  groups(s, s->dev->k.mmvq1[w.dtype], {input(w), input(x), input_or(b, at(w)), at(o)}, a,
-         (w.rows + cols - 1) / cols * x.rows, 32 * MMVQ1_SG);
+  const int64_t cols = MMVQ1_SG * MMVQ1_NR, col_groups = (w.rows + cols - 1) / cols;
+  const id<MTLComputePipelineState> rows = x.rows >= 2 ? s->dev->k.mmvq1r[w.dtype] : nil;
+  groups(s, rows ? rows : s->dev->k.mmvq1[w.dtype], {input(w), input(x), input_or(b, at(w)), at(o)}, a,
+         rows ? col_groups : col_groups * x.rows, 32 * MMVQ1_SG);
 }
 
 // mmvq's dispatch on checked views.
@@ -1394,6 +1412,33 @@ larch_status mmvq_id(larch_stream* vs, const larch_tensor* w_quant, const larch_
                       std::to_string(w.cols) + ", " + std::to_string(x.rows) + " rows");
       id<MTLComputePipelineState> narrow = w.cols < 1024 ? ks(vs).mmvq_id1n[w.dtype] : nil;
       const int64_t cols = MMVQ1_SG * (narrow ? MMVQ1N_C : MMVQ1_NR);
+      // LARCH_METAL_ROW_SHARE: the kernel just below with the pairs of an expert in one threadgroup, grid row = pair.
+      // Weighted, each pair's f32 sums (with the bias, as the weighted kernel's v) go to scratch [pairs, n], and
+      // vv_moe_reduce adds them by weight in ascending slot order from 0, the weighted kernel's sum.
+      if (id<MTLComputePipelineState> share =
+              x.rows < 2 ? nil : narrow ? ks(vs).mmvq_id1ns[w.dtype] : ks(vs).mmvq_id1s[w.dtype]) {
+        if (!weighted) {
+          groups(s, share, {input(w), input(x), input(ids), input_or(b, at(w)), input_or(wt, at(w)), at(o)}, a,
+                 (n + cols - 1) / cols, 32 * MMVQ1_SG, pairs);
+          return;
+        }
+        const uint64_t bytes = (uint64_t(pairs * n) * 4 + 15) / 16 * 16;
+        if (s->moe_scratch.length < bytes) {  // work queued with the old one keeps it alive
+          if (bytes > s->dev->dev.maxBufferLength) throw std::bad_alloc();
+          s->moe_scratch = [s->dev->dev newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+          if (!s->moe_scratch) throw std::bad_alloc();
+        }
+        const arg part{s->moe_scratch, 0, bytes};
+        id_args ap = a;
+        ap.out_rs = uint64_t(slots * n) * 4;
+        ap.out_slot_rs = uint64_t(n) * 4;
+        ap.out_f32 = 1;
+        ap.weighted = 0;
+        groups(s, share, {input(w), input(x), input(ids), input_or(b, at(w)), input(wt), part}, ap,
+               (n + cols - 1) / cols, 32 * MMVQ1_SG, pairs);
+        each(s, ks(vs).moe_reduce, {input(part), input(wt), at(o)}, a, n, x.rows);
+        return;
+      }
       if (id<MTLComputePipelineState> one = narrow ? narrow : ks(vs).mmvq_id1[w.dtype])
         groups(s, one, {input(w), input(x), input(ids), input_or(b, at(w)), input_or(wt, at(w)), at(o)}, a, (n + cols - 1) / cols,
                32 * MMVQ1_SG, weighted ? x.rows : pairs);

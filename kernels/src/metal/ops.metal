@@ -308,6 +308,33 @@ kernel void vv_mmvq1_q3_k(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], by
   }
 }
 
+// The vv_mmvq1_* kernels' rows in one simdgroup (mmvq_verify's one-row route under LARCH_METAL_ROW_SHARE): the
+// simdgroup runs its columns for row 0, then row 1, ..., so w's columns are read from memory once and then from
+// cache. Each row is the vv_mmvq1_* code on its own x, so its bits are a one-row call's.
+template <int BYTES>
+kernel void mmvq1_rows(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], bytes_in bias [[buffer(2)]],
+                       device uchar* out [[buffer(3)]], constant mm_args& a [[buffer(4)]],
+                       uint tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                       ushort lane [[thread_index_in_simdgroup]]) {
+  const uint n0 = (tg * MMVQ1_SG + sg) * MMVQ1_NR;
+  if (n0 >= a.n) return;  // the whole simdgroup
+  for (uint row = 0; row < a.m; ++row) {
+    float sum[MMVQ1_NR] = {};
+    if (BYTES == 110)
+      mmvq1_q3_k_sum(w, a.b_rs, n0, a.n, a.k, x + row * a.a_rs, lane, sum);
+    else if (BYTES == 144)
+      mmvq1_q4_k_sum(w, a.b_rs, n0, a.n, a.k, x + row * a.a_rs, lane, sum);
+    else if (BYTES == 176)
+      mmvq1_q5_k_sum(w, a.b_rs, n0, a.n, a.k, x + row * a.a_rs, lane, sum);
+    else
+      mmvq1_q6_k_sum(w, a.b_rs, n0, a.n, a.k, x + row * a.a_rs, lane, sum);
+    for (short r = 0; r < MMVQ1_NR; ++r) {
+      const float v = simd_sum(sum[r]);
+      if (!lane && n0 + r < a.n) store_c(out, a, bias, row, n0 + r, v);
+    }
+  }
+}
+
 // mmvq for 5-16 rows, the way llama.cpp's mul_mm does it: a threadgroup of 4 simdgroups owns 32 columns of
 // w. Per 128-deep step, each thread decodes one 32-element sub-block of one column into threadgroup memory
 // (as f16: ops.cpp's mmvq tolerance allows rounding w to f16) and x's rows are staged beside it, zero past
@@ -586,16 +613,11 @@ static inline float silu_gu(float g, float u) {
 // mmvq_id for Q3_K, Q4_K, Q5_K and Q6_K (BYTES 110, 144, 176 and 210) up to the grouped kernel's row counts: mmvq1's wide-load sums
 // over MMVQ1_NR columns of the chosen expert per simdgroup, for one (row, slot) pair or, weighted, one row over
 // its slots in ascending order. mmvq_id's one column per simdgroup decodes byte by byte, and at qwen3moe's
-// down projection (k = 768) leaves 8 of 32 lanes idle.
-template <int BYTES, bool GU = false>
-kernel void mmvq_id1(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], bytes_in ids [[buffer(2)]],
-                     bytes_in bias [[buffer(3)]], bytes_in wt [[buffer(4)]], device uchar* out [[buffer(5)]],
-                     constant id_args& a [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
-                     ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
-  const uint n0 = (tg.x * MMVQ1_SG + sg) * MMVQ1_NR;
-  if (n0 >= a.n) return;  // the whole simdgroup
-  const uint r = a.weighted ? tg.y : tg.y / a.slots, first = a.weighted ? 0 : tg.y % a.slots;
-  const uint last = a.weighted ? a.slots : first + 1;
+// down projection (k = 768) leaves 8 of 32 lanes idle. mmvq_id1_pairs is the work of one grid row: row r's slots
+// first .. last - 1, the simdgroup's columns from n0.
+template <int BYTES, bool GU>
+static void mmvq_id1_pairs(bytes_in w, bytes_in x, bytes_in ids, bytes_in bias, bytes_in wt, device uchar* out,
+                           constant id_args& a, uint n0, uint r, uint first, uint last, ushort lane) {
   float acc[MMVQ1_NR] = {};
   for (uint j = first; j < last; ++j) {
     const uint e = uint(at<int>(ids + r * a.ids_rs, 4, j));
@@ -639,6 +661,48 @@ kernel void mmvq_id1(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], bytes_i
     else
       ((device half*)o)[n0 + c] = half(acc[c]);
   }
+}
+
+// The expert (row, slot) pair p of mmvq_id picked: pair p is row p / slots, slot p % slots.
+static inline uint pair_expert(bytes_in ids, constant id_args& a, uint p) {
+  return uint(at<int>(ids + p / a.slots * a.ids_rs, 4, p % a.slots));
+}
+
+// SHARE's walk for grid row p0: nothing where an earlier pair picked pair p0's expert, else run(p) for every pair
+// p >= p0 that picked it, in order. The lanes test 32 pairs at a time and the outcome is the simdgroup's, so run's
+// simd_sums see every lane.
+template <class F>
+static void shared_pairs(bytes_in ids, constant id_args& a, uint p0, ushort lane, F run) {
+  const uint e = pair_expert(ids, a, p0), pairs = a.rows * a.slots;
+  uint earlier = 0;
+  for (uint q = lane; q < p0; q += 32) earlier |= pair_expert(ids, a, q) == e;
+  if (simd_max(earlier)) return;  // that pair's grid row runs this one
+  for (uint base = p0; base < pairs; base += 32) {
+    const uint q = base + lane, hit = q < pairs && pair_expert(ids, a, q) == e;
+    for (ushort i = 0; i < 32; ++i)
+      if (simd_shuffle(hit, i)) run(base + i);
+  }
+}
+
+// SHARE (LARCH_METAL_ROW_SHARE, unweighted calls only): grid row p is pair p. The first pair to pick an expert runs
+// every pair that picked it, one after another (shared_pairs), so the expert's columns are read from memory once and
+// then from cache; the later pairs' grid rows do nothing. Each pair runs mmvq_id1_pairs as it does alone, so its bits
+// are the per-pair kernel's whatever pairs share its expert.
+template <int BYTES, bool GU = false, bool SHARE = false>
+kernel void mmvq_id1(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], bytes_in ids [[buffer(2)]],
+                     bytes_in bias [[buffer(3)]], bytes_in wt [[buffer(4)]], device uchar* out [[buffer(5)]],
+                     constant id_args& a [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
+                     ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+  const uint n0 = (tg.x * MMVQ1_SG + sg) * MMVQ1_NR;
+  if (n0 >= a.n) return;  // the whole simdgroup
+  if (!SHARE) {
+    const uint r = a.weighted ? tg.y : tg.y / a.slots, first = a.weighted ? 0 : tg.y % a.slots;
+    mmvq_id1_pairs<BYTES, GU>(w, x, ids, bias, wt, out, a, n0, r, first, a.weighted ? a.slots : first + 1, lane);
+    return;
+  }
+  shared_pairs(ids, a, tg.y, lane, [&](uint p) {
+    mmvq_id1_pairs<BYTES, GU>(w, x, ids, bias, wt, out, a, n0, p / a.slots, p % a.slots, p % a.slots + 1, lane);
+  });
 }
 
 // Prototype for metal_perf repack-id only (no backend path yet): mmvq_id per (row, slot) pair on Q3_K experts that
@@ -782,22 +846,18 @@ kernel void vv_mmvq_aq3(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], devi
 // them at k = 512). Here a simdgroup owns MMVQ1N_C columns and lane group g takes the (column, block) units
 // g, g + groups, ... of its columns' MMVQ1N_C x k / 256, so every group gets k / 256 units at any k. A unit runs
 // mmvq1's sum on one block of one column, with the lane's place in its group as mmvq1 gives it. As in MLX's
-// gather_qmv, all 32 lanes work at any expert width.
-template <int BYTES, bool GU = false>
-kernel void mmvq_id1n(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], bytes_in ids [[buffer(2)]],
-                      bytes_in bias [[buffer(3)]], bytes_in wt [[buffer(4)]], device uchar* out [[buffer(5)]],
-                      constant id_args& a [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
-                      ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+// gather_qmv, all 32 lanes work at any expert width. mmvq_id1n_pairs is the work of one grid row, as
+// mmvq_id1_pairs.
+template <int BYTES, bool GU>
+static void mmvq_id1n_pairs(bytes_in w, bytes_in x, bytes_in ids, bytes_in bias, bytes_in wt, device uchar* out,
+                            constant id_args& a, uint n0, uint r, uint first, uint last, ushort lane) {
   constexpr short C = MMVQ1N_C;
   // Lane groups and a lane's place in its group, as each format's sum reads them (its block stride, then the
   // lane with that stride's bits cleared, so the sum starts at block 0).
   constexpr short G = BYTES == 210 ? 2 : 4;
   const short g = BYTES == 110 || BYTES == 144 ? lane / 8 : lane % G;
   const ushort vl = BYTES == 110 || BYTES == 144 ? lane % 8 : lane & ~ushort(G - 1);
-  const uint n0 = (tg.x * MMVQ1_SG + sg) * C;
-  if (n0 >= a.n) return;  // the whole simdgroup
-  const uint r = a.weighted ? tg.y : tg.y / a.slots, first = a.weighted ? 0 : tg.y % a.slots;
-  const uint last = a.weighted ? a.slots : first + 1, nb = a.k / 256;
+  const uint nb = a.k / 256;
   float acc[C] = {};
   for (uint j = first; j < last; ++j) {
     const uint e = uint(at<int>(ids + r * a.ids_rs, 4, j));
@@ -848,6 +908,24 @@ kernel void mmvq_id1n(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], bytes_
     else
       ((device half*)o)[n0 + c] = half(acc[c]);
   }
+}
+
+// mmvq_id1's SHARE on mmvq_id1n's columns.
+template <int BYTES, bool GU = false, bool SHARE = false>
+kernel void mmvq_id1n(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], bytes_in ids [[buffer(2)]],
+                      bytes_in bias [[buffer(3)]], bytes_in wt [[buffer(4)]], device uchar* out [[buffer(5)]],
+                      constant id_args& a [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
+                      ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+  const uint n0 = (tg.x * MMVQ1_SG + sg) * MMVQ1N_C;
+  if (n0 >= a.n) return;  // the whole simdgroup
+  if (!SHARE) {
+    const uint r = a.weighted ? tg.y : tg.y / a.slots, first = a.weighted ? 0 : tg.y % a.slots;
+    mmvq_id1n_pairs<BYTES, GU>(w, x, ids, bias, wt, out, a, n0, r, first, a.weighted ? a.slots : first + 1, lane);
+    return;
+  }
+  shared_pairs(ids, a, tg.y, lane, [&](uint p) {
+    mmvq_id1n_pairs<BYTES, GU>(w, x, ids, bias, wt, out, a, n0, p / a.slots, p % a.slots, p % a.slots + 1, lane);
+  });
 }
 
 // The (row, slot) pairs of mmvq_id by expert, for the grouped kernel: g[e] is expert e's first entry in order
@@ -1020,6 +1098,18 @@ template [[host_name("vv_mmvq_id1n_q3_k")]] kernel decltype(mmvq_id1n<110>) mmvq
 template [[host_name("vv_mmvq_id1n_q4_k")]] kernel decltype(mmvq_id1n<144>) mmvq_id1n<144>;
 template [[host_name("vv_mmvq_id1n_q5_k")]] kernel decltype(mmvq_id1n<176>) mmvq_id1n<176>;
 template [[host_name("vv_mmvq_id1n_q6_k")]] kernel decltype(mmvq_id1n<210>) mmvq_id1n<210>;
+template [[host_name("vv_mmvq_id1s_q3_k")]] kernel decltype(mmvq_id1<110>) mmvq_id1<110, false, true>;
+template [[host_name("vv_mmvq_id1s_q4_k")]] kernel decltype(mmvq_id1<144>) mmvq_id1<144, false, true>;
+template [[host_name("vv_mmvq_id1s_q5_k")]] kernel decltype(mmvq_id1<176>) mmvq_id1<176, false, true>;
+template [[host_name("vv_mmvq_id1s_q6_k")]] kernel decltype(mmvq_id1<210>) mmvq_id1<210, false, true>;
+template [[host_name("vv_mmvq_id1ns_q3_k")]] kernel decltype(mmvq_id1n<110>) mmvq_id1n<110, false, true>;
+template [[host_name("vv_mmvq_id1ns_q4_k")]] kernel decltype(mmvq_id1n<144>) mmvq_id1n<144, false, true>;
+template [[host_name("vv_mmvq_id1ns_q5_k")]] kernel decltype(mmvq_id1n<176>) mmvq_id1n<176, false, true>;
+template [[host_name("vv_mmvq_id1ns_q6_k")]] kernel decltype(mmvq_id1n<210>) mmvq_id1n<210, false, true>;
+template [[host_name("vv_mmvq1r_q3_k")]] kernel decltype(mmvq1_rows<110>) mmvq1_rows<110>;
+template [[host_name("vv_mmvq1r_q4_k")]] kernel decltype(mmvq1_rows<144>) mmvq1_rows<144>;
+template [[host_name("vv_mmvq1r_q5_k")]] kernel decltype(mmvq1_rows<176>) mmvq1_rows<176>;
+template [[host_name("vv_mmvq1r_q6_k")]] kernel decltype(mmvq1_rows<210>) mmvq1_rows<210>;
 template [[host_name("vv_moe_gu_q3_k")]] kernel decltype(mmvq_id1<110>) mmvq_id1<110, true>;
 template [[host_name("vv_moe_gu_n_q3_k")]] kernel decltype(mmvq_id1n<110>) mmvq_id1n<110, true>;
 template [[host_name("vv_moe_gu_q4_k")]] kernel decltype(mmvq_id1<144>) mmvq_id1<144, true>;
