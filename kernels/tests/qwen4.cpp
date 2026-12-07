@@ -633,8 +633,10 @@ static void sparse_attention_located() {
   const std::vector<float> off = get(od, size_t(n * row));
   CHECK(!std::equal(off.begin(), off.begin() + row, want_d.begin()));
 
-  // Malformed located rows are refused: a slot not at a block's start, one past the pool, a row with one entry too
-  // few, and an entry where the padding row has none.
+  // Malformed located rows are refused on the reference: a slot not at a block's start, one past the pool, a row with
+  // one entry too few, and an entry where the padding row has none. Located slots are values in device memory, so on
+  // a GPU they are undefined behaviour (larch.h), which no backend checks.
+  if (gpu_pass) return;
   const auto refused = [&](size_t at, int32_t value) {
     std::vector<int32_t> bad = dloc;
     bad[at] = value;
