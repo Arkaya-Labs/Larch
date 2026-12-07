@@ -380,7 +380,7 @@ fn forced_guesses() -> usize {
 /// which sequences draft at all, a draft model's passes priced with the rows they make possible,
 /// then the drafted guesses best chance first across sequences. Unset: each row's check is sized
 /// in seat order ([`Scheduler::guess`]), the draft's time inside the check steps' measured cost.
-fn guess_pool() -> bool {
+pub(crate) fn guess_pool() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARCH_GUESS_POOL").is_ok_and(|v| v == "1"))
 }
@@ -3284,9 +3284,27 @@ impl Scheduler {
                 );
                 k[0] > 0
             });
+        // The draft model's asks in one pass ([`Drafter::draft_ahead`]), each as `propose` asks it
+        // below: a scoring drafter for all `max`. A hybrid's lookups go first one by one.
+        let drafting = |i: &usize| want[*i] > 0 || probe == Some(*i);
+        if let Some(d) = d.as_deref_mut()
+            && hybrid() == 0
+        {
+            let started = std::time::Instant::now();
+            let asks: Vec<_> = (0..cands.len())
+                .filter(drafting)
+                .map(|i| {
+                    let (id, max, _) = cands[i];
+                    let n = if by_confidence() { max } else { want[i].max(1) };
+                    (id, &self.reqs[&id].seq.tokens[..], n)
+                })
+                .collect();
+            d.draft_ahead(&asks);
+            plan.draft_ns += started.elapsed().as_nanos() as u64;
+        }
         let mut drafts = Vec::with_capacity(cands.len());
         for (i, &(id, max, _)) in cands.iter().enumerate() {
-            if want[i] == 0 && probe != Some(i) {
+            if !drafting(&i) {
                 drafts.push(None);
                 continue;
             }
@@ -8115,6 +8133,83 @@ mod tests {
             assert_eq!(got, (drafts, drafts, 4 * drafts), "{pass}");
             let price = s.tot.unguessed[Unguessed::Price as usize];
             assert_eq!(price, 1 - drafts as u64, "{pass}");
+        }
+    }
+
+    /// Drafts ahead: records each pass's asks (id, tokens, max) and answers a scored proposal
+    /// asked as its pass asked it, every guess the token [`token`] samples, else proposes none.
+    #[derive(Default)]
+    struct Ahead {
+        passes: Vec<Vec<(u64, usize, usize)>>,
+        ready: HashMap<u64, usize>,
+        served: usize,
+    }
+
+    impl Drafter for Ahead {
+        fn propose(&mut self, _: u64, _: Namespace, _: &[u32], _: usize, _: &mut Vec<u32>) {}
+
+        fn propose_scored(
+            &mut self,
+            id: u64,
+            _: Namespace,
+            _: &[u32],
+            max: usize,
+            out: &mut Vec<u32>,
+            conf: &mut Vec<f32>,
+        ) -> bool {
+            if self.ready.remove(&id) == Some(max) {
+                out.extend(std::iter::repeat_n(1, max));
+                conf.extend(std::iter::repeat_n(0.95, max));
+                self.served += 1;
+            }
+            true
+        }
+
+        fn draft_ahead(&mut self, asks: &[(u64, &[u32], usize)]) {
+            let pass = asks.iter().map(|&(id, t, max)| (id, t.len(), max));
+            self.passes.push(pass.collect());
+            self.ready = asks.iter().map(|&(id, _, max)| (id, max)).collect();
+        }
+    }
+
+    /// A pooled step asks its draft model for every sequence it drafts in one pass, each ask as
+    /// the sequence's own proposal asks it; a step planned one sequence at a time asks none.
+    #[test]
+    fn the_pool_drafts_its_chats_in_one_pass() {
+        for pool in [false, true] {
+            let mut s = Scheduler::new(256);
+            (s.guess_max, s.drafter, s.guess_chats) = (4, Box::new(GuessRight), 3);
+            s.pool_guesses = pool;
+            s.costs =
+                Costs::fixed(|d, g| 1.0 + 0.25 * (d + g) as f64).with_drafts(|n| 0.01 * n as f64);
+            let limits = lim(Policy::DecodeFirst, 8, 64, 0.95);
+            let _rx: Vec<_> = (1..=3)
+                .map(|id| {
+                    let (r, rx, _) = req(id, vec![5; 3], 100, 0);
+                    s.admit(r);
+                    rx
+                })
+                .collect();
+            let plan = s.schedule(&limits, 1);
+            complete_right(&mut s, &plan, 1);
+            for id in 1..=3 {
+                s.reqs.get_mut(&id).unwrap().hits = Hits::from_prior(0.95);
+            }
+            let mut d = Ahead::default();
+            let plan = s.schedule_with(&limits, 2, Some(&mut d));
+            if !pool {
+                assert!(d.passes.is_empty());
+                continue;
+            }
+            assert_eq!(d.passes.len(), 1);
+            let pass = &d.passes[0];
+            assert!(!pass.is_empty());
+            assert!(
+                pass.iter()
+                    .all(|&(id, len, max)| (1..=3).contains(&id) && len == 4 && max == 4)
+            );
+            assert_eq!((d.served, plan.drafts), (pass.len(), pass.len()));
+            assert!(plan.guessed > 0, "{:?}", s.tot.unguessed);
         }
     }
 

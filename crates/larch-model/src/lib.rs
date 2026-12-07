@@ -23,7 +23,7 @@ pub mod vision;
 
 pub use chat::{ChatTemplate, Message, ToolCall, ToolMessage};
 pub use config::{Arch, ModelConfig, MoeCfg, RopeCfg};
-pub use dflash::{DflashDrafter, DraftCache, DraftShape};
+pub use dflash::{Ask, DflashDrafter, DraftCache, DraftShape, Proposal};
 pub use experts::Histogram;
 pub use fake::FakeModel;
 pub use tokcheck::{TokcheckError, tokcheck};

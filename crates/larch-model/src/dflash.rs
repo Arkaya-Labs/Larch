@@ -273,7 +273,13 @@ impl DraftShape {
 
     /// Device bytes of [`DflashDrafter::load`]: the weights and one set of activations.
     pub fn load_bytes(&self) -> u64 {
-        self.data + Scratch::sizes(self).iter().sum::<u64>()
+        self.load_bytes_for(1)
+    }
+
+    /// Device bytes of [`DflashDrafter::load_for`] `blocks`: the weights and activations for
+    /// that many blocks' rows.
+    pub fn load_bytes_for(&self, blocks: u32) -> u64 {
+        self.data + Scratch::sizes(self, rows_for(blocks)).iter().sum::<u64>()
     }
 }
 
@@ -511,10 +517,10 @@ fn window_pages(window: u32) -> u32 {
 
 impl Scratch {
     /// Each buffer's bytes, in field order.
-    fn sizes(sh: &DraftShape) -> [u64; 21] {
+    fn sizes(sh: &DraftShape, rows: i64) -> [u64; 21] {
         let (d, ffn, taps) = (sh.d, sh.ffn, sh.target_layers.len() as i64);
         let (qd, kvd) = (sh.heads * sh.head_dim, sh.kv_heads * sh.head_dim);
-        let buf = |t: DType, cols: i64| t.bytes((ROWS * cols) as u64);
+        let buf = |t: DType, cols: i64| t.bytes((rows * cols) as u64);
         let (f16, f32) = (DType::F16, DType::F32);
         [
             buf(f32, d),
@@ -537,7 +543,7 @@ impl Scratch {
             buf(DType::I32, i64::from(window_pages(sh.window))),
             sh.v2.as_ref().map_or(0, |v| buf(f32, 4 * d / v.group)),
             sh.v2.as_ref().map_or(0, |v| buf(f32, v.rank)),
-            DType::I32.bytes(ROWS as u64),
+            DType::I32.bytes(rows as u64),
         ]
     }
 }
@@ -549,12 +555,45 @@ pub struct DflashDrafter {
     sh: DraftShape,
     sc: Scratch,
     v2: Option<V2Host>,
+    /// Rows its activations hold: [`ROWS`] a block it was loaded for.
+    cap: i64,
+}
+
+/// Rows of `blocks` blocks' activations, one block at least.
+fn rows_for(blocks: u32) -> i64 {
+    ROWS * i64::from(blocks.max(1))
+}
+
+/// A proposal's guesses and the drafter's chance of each.
+pub type Proposal = (Vec<u32>, Vec<f32>);
+
+/// One sequence's part of a [`DflashDrafter::propose_many`]: its cache, its anchor (the token at
+/// position `cache.len()`) and the tokens before it, and the guesses it wants.
+#[derive(Clone, Copy)]
+pub struct Ask<'a> {
+    pub cache: &'a DraftCache,
+    pub anchor: u32,
+    pub before: &'a [u32],
+    pub n: u32,
 }
 
 impl DflashDrafter {
-    /// Loads a drafter GGUF onto `dev`.
+    /// Loads a drafter GGUF onto `dev`, with activations for one block.
     pub fn load(path: &Path, dev: &Device, s: &Stream) -> Result<DflashDrafter, LoadError> {
+        Self::load_for(path, dev, s, 1)
+    }
+
+    /// [`DflashDrafter::load`] with activations for `blocks` blocks of [`ROWS`] rows, so one
+    /// [`DflashDrafter::propose_many`] drafts for at least that many sequences (more when the
+    /// drafter's block is shorter than [`ROWS`]).
+    pub fn load_for(
+        path: &Path,
+        dev: &Device,
+        s: &Stream,
+        blocks: u32,
+    ) -> Result<DflashDrafter, LoadError> {
         let (mut f, sh) = open(path)?;
+        let cap = rows_for(blocks);
         let data = sh.data;
 
         // ponytail: uploaded, not wrapped as the target is on Metal; wrap it if the drafter's
@@ -592,7 +631,7 @@ impl DflashDrafter {
             dynw,
             sel,
             iota,
-        ] = Scratch::sizes(&sh).map(alloc);
+        ] = Scratch::sizes(&sh, cap).map(alloc);
         let sc = Scratch {
             x: x?,
             h: h?,
@@ -618,7 +657,7 @@ impl DflashDrafter {
         };
         let n = sh.target_layers.len() * sh.d as usize;
         s.upload(&sc.ones, 0, &vec![1f32; n]).map_err(backend)?;
-        let iota: Vec<i32> = (0..ROWS as i32).collect();
+        let iota: Vec<i32> = (0..cap as i32).collect();
         s.upload(&sc.iota, 0, &iota).map_err(backend)?;
         let v2 = match &sh.v2 {
             None => None,
@@ -641,6 +680,7 @@ impl DflashDrafter {
             sh,
             sc,
             v2,
+            cap,
         })
     }
 
@@ -754,33 +794,42 @@ impl DflashDrafter {
         }
     }
 
-    /// Uploads a call's i32 inputs into `c`'s positions: `ids` at 0, then `rows` positions from
-    /// `at`, then each row's attended length (the context and the whole block), then a sliding
-    /// layer's (its own position's window from [`Self::window_page`] and the block rows up to
-    /// itself, or DFlash2's whole block), then each row's cache slot; returns (positions, lengths,
-    /// sliding lengths, slots).
+    /// Uploads a call's i32 inputs: `ids` at 0, then for each part (a cache, its first position
+    /// `at` and its rows), part after part, its rows' positions from `at`; then each row's attended
+    /// length (the context and the whole block); then a sliding layer's (its own position's window
+    /// from [`Self::window_page`] and the block rows up to itself, or DFlash2's whole block); then
+    /// each row's slot in its cache. Returns (positions, lengths, sliding lengths, slots), each of
+    /// every part's rows.
     fn aux(
         &self,
         s: &Stream,
-        c: &DraftCache,
         ids: &[i32],
-        at: u32,
-        rows: i64,
+        parts: &[(&DraftCache, u32, i64)],
     ) -> Result<[Tensor<'_>; 4], KError> {
         let taps = self.sh.target_layers.len() as i64;
         let mut v = ids.to_vec();
-        v.resize((ROWS * taps) as usize, 0);
-        v.extend((0..rows as i32).map(|r| at as i32 + r));
-        let end = at + rows as u32;
-        v.extend(std::iter::repeat_n(end as i32, rows as usize));
-        let seen = (1..=rows as u32).map(|r| at + r);
+        v.resize((self.cap * taps) as usize, 0);
+        let ends = || parts.iter().map(|&(_, at, rows)| (at, at + rows as u32));
+        for (at, end) in ends() {
+            v.extend((at..end).map(|p| p as i32));
+        }
+        for (at, end) in ends() {
+            v.extend(std::iter::repeat_n(end as i32, (end - at) as usize));
+        }
         let bidir = self.sh.v2.is_some();
-        v.extend(seen.map(|n| (if bidir { end } else { n } - self.window_page(n) * PAGE) as i32));
-        let slots = c.pages * PAGE;
-        v.extend((at..end).map(|p| if c.ring { p % slots } else { p } as i32));
+        for (at, end) in ends() {
+            let seen = (at + 1..=end).map(|n| (if bidir { end } else { n }, n));
+            v.extend(seen.map(|(len, n)| (len - self.window_page(n) * PAGE) as i32));
+        }
+        for &(c, at, rows) in parts {
+            let slots = c.pages * PAGE;
+            let p = at..at + rows as u32;
+            v.extend(p.map(|p| if c.ring { p % slots } else { p } as i32));
+        }
         s.upload(&self.sc.aux, 0, &v)?;
+        let rows: i64 = parts.iter().map(|p| p.2).sum();
         let i32 = |off: i64, n: i64| Tensor::new(&self.sc.aux, 4 * off as u64, DType::I32, &[n]);
-        let p = ROWS * taps;
+        let p = self.cap * taps;
         Ok([
             i32(p, rows)?,
             i32(p + rows, rows)?,
@@ -790,8 +839,14 @@ impl DflashDrafter {
     }
 
     /// A sliding layer's block table for a block of `rows` rows from `c.len()`: row r from its
-    /// [`Self::window_page`], as wide as the window or the cache.
-    fn window_table(&self, s: &Stream, c: &DraftCache, rows: i64) -> Result<Tensor<'_>, KError> {
+    /// [`Self::window_page`], as wide as the window or the cache; in the scratch from row `at`.
+    fn window_table(
+        &self,
+        s: &Stream,
+        c: &DraftCache,
+        rows: i64,
+        at: i64,
+    ) -> Result<Tensor<'_>, KError> {
         let cols = window_pages(self.sh.window).min(c.pages);
         let table: Vec<i32> = (1..=rows as u32)
             .flat_map(|r| {
@@ -802,10 +857,11 @@ impl DflashDrafter {
                 })
             })
             .collect();
-        s.upload(&self.sc.window_table, 0, &table)?;
+        let off = 4 * (at * i64::from(window_pages(self.sh.window))) as u64;
+        s.upload(&self.sc.window_table, off, &table)?;
         Tensor::new(
             &self.sc.window_table,
-            0,
+            off,
             DType::I32,
             &[rows, i64::from(cols)],
         )
@@ -844,7 +900,7 @@ impl DflashDrafter {
             let ids: Vec<i32> = (0..m)
                 .flat_map(|r| (0..k).map(move |j| (j * n + first + a + r) as i32))
                 .collect();
-            let [pos, _, _, slots] = self.aux(s, c, &ids, c.len + a as u32, m)?;
+            let [pos, _, _, slots] = self.aux(s, &ids, &[(c, c.len + a as u32, m)])?;
             let gather = Tensor::new(&sc.aux, 0, DType::I32, &[m * k])?;
             let cat = Tensor::new(&sc.cat, 0, DType::F32, &[m * k, d])?;
             ops::embed(s, taps, &gather, &cat)?;
@@ -931,7 +987,7 @@ impl DflashDrafter {
             let ids: Vec<i32> = (0..m as u32)
                 .map(|r| ((p + r) % c.ctx_slots) as i32)
                 .collect();
-            let [pos, _, _, slots] = self.aux(s, c, &ids, p, m)?;
+            let [pos, _, _, slots] = self.aux(s, &ids, &[(c, p, m)])?;
             let gather = Tensor::new(&self.sc.aux, 0, DType::I32, &[m])?;
             let ctx = Tensor::new(&self.sc.ctx, 0, DType::F32, &[m, d])?;
             ops::embed(s, &table, &gather, &ctx)?;
@@ -955,36 +1011,137 @@ impl DflashDrafter {
         anchor: u32,
         before: &[u32],
         n: u32,
-    ) -> Result<(Vec<u32>, Vec<f32>), KError> {
+    ) -> Result<Proposal, KError> {
+        let ask = Ask {
+            cache: c,
+            anchor,
+            before,
+            n,
+        };
+        let mut out = self.pass(s, embed, head, &[ask])?;
+        Ok(out.pop().expect("one ask, one answer"))
+    }
+
+    /// [`DflashDrafter::propose`] for several sequences, in as few passes as the rows
+    /// [`DflashDrafter::load_for`] made room for allow (one, for as many blocks as it was loaded
+    /// for): each ask's block after the one before, every layer's weights and the head read once
+    /// a pass for all of them. Each block attends to its own cache and its convs see its own rows
+    /// only, so an ask's guesses are the ones it gets alone wherever the kernels compute each row
+    /// on its own (the CPU's). Refused as `propose` refuses an ask.
+    pub fn propose_many(
+        &self,
+        s: &Stream,
+        embed: &Tensor,
+        head: &Tensor,
+        asks: &[Ask],
+    ) -> Result<Vec<Proposal>, KError> {
+        let mut out = Vec::with_capacity(asks.len());
+        let mut rest = asks;
+        while !rest.is_empty() {
+            // The asks whose rows fit, one at least: a block is at most ROWS rows.
+            let mut rows = 0;
+            let fit = (rest.iter())
+                .take_while(|a| {
+                    rows += self.rows_of(a);
+                    rows <= self.cap
+                })
+                .count();
+            let (now, later) = rest.split_at(fit.max(1));
+            out.extend(self.pass(s, embed, head, now)?);
+            rest = later;
+        }
+        Ok(out)
+    }
+
+    /// An ask's rows in a pass: DFlash2 runs its whole block (its rows see each other and its
+    /// convs the row before), DFlash the anchor and the guesses asked.
+    fn rows_of(&self, a: &Ask) -> i64 {
+        match self.sh.v2 {
+            Some(_) => i64::from(self.sh.block),
+            None => i64::from(a.n) + 1,
+        }
+    }
+
+    /// One pass of [`DflashDrafter::propose_many`]: refused past the rows it has room for.
+    fn pass(
+        &self,
+        s: &Stream,
+        embed: &Tensor,
+        head: &Tensor,
+        asks: &[Ask],
+    ) -> Result<Vec<Proposal>, KError> {
         let (d, hd, eps) = (self.sh.d, self.sh.head_dim, self.sh.eps);
         let (nh, nkv) = (self.sh.heads, self.sh.kv_heads);
         let v2 = self.sh.v2.as_ref().zip(self.v2.as_ref());
-        // DFlash2 runs its whole block: its rows see each other and its convs the row before.
-        let rows = match v2 {
-            Some(_) => i64::from(self.sh.block),
-            None => i64::from(n) + 1,
-        };
+        let rows_of = |a: &Ask| self.rows_of(a);
         let vd = [self.sh.vocab, d];
-        let fits = (1..self.sh.block).contains(&n)
+        let rows: i64 = asks.iter().map(rows_of).sum();
+        let fits = !asks.is_empty()
+            && rows <= self.cap
             && embed.shape() == vd
             && head.shape() == vd
-            && i64::from(anchor) < self.sh.vocab
-            && (c.ring || i64::from(c.len) + rows <= i64::from(c.pages * PAGE));
+            && asks.iter().all(|a| {
+                let c = a.cache;
+                (1..self.sh.block).contains(&a.n)
+                    && i64::from(a.anchor) < self.sh.vocab
+                    && (c.ring || i64::from(c.len) + rows_of(a) <= i64::from(c.pages * PAGE))
+            });
         if !fits {
             return Err(KError::InvalidArg);
         }
-        let (sc, pool, rope) = (&self.sc, self.pool(c), self.rope());
+        // Each ask's first row in the block of all of them.
+        let starts: Vec<i64> = (asks.iter())
+            .scan(0, |at, a| {
+                let start = *at;
+                *at += rows_of(a);
+                Some(start)
+            })
+            .collect();
+        let (sc, rope) = (&self.sc, self.rope());
         // A trained mask row is row 0 of its own table.
         let mask = v2.and_then(|(v, _)| v.mask);
-        let mut ids = vec![anchor as i32];
-        ids.resize(rows as usize, mask.map_or(self.sh.mask_token, |_| 0));
-        let [pos, lens, window_lens, slots] = self.aux(s, c, &ids, c.len, rows)?;
+        let mut ids = Vec::new();
+        for a in asks {
+            ids.push(a.anchor as i32);
+            ids.resize(
+                ids.len() + rows_of(a) as usize - 1,
+                mask.map_or(self.sh.mask_token, |_| 0),
+            );
+        }
+        let parts: Vec<_> = asks
+            .iter()
+            .map(|a| (a.cache, a.cache.len, rows_of(a)))
+            .collect();
+        let [pos, lens, window_lens, slots] = self.aux(s, &ids, &parts)?;
         let tokens = Tensor::new(&sc.aux, 0, DType::I32, &[rows])?;
-        let table = Tensor::new(&c.table, 0, DType::I32, &[rows, i64::from(c.pages)])?;
-        let window_table = match self.sh.window {
-            0 => None,
-            _ => Some(self.window_table(s, c, rows)?),
-        };
+        // Each ask's cache, its block's tables and its rows of the per-row inputs.
+        struct Part<'p> {
+            pool: KvPool<'p>,
+            table: Tensor<'p>,
+            window_table: Option<Tensor<'p>>,
+            lens: Tensor<'p>,
+            window_lens: Tensor<'p>,
+            slots: Tensor<'p>,
+            start: i64,
+            rows: i64,
+        }
+        let mut each = Vec::with_capacity(asks.len());
+        for (a, &start) in asks.iter().zip(&starts) {
+            let (c, n) = (a.cache, rows_of(a));
+            each.push(Part {
+                pool: self.pool(c),
+                table: Tensor::new(&c.table, 0, DType::I32, &[n, i64::from(c.pages)])?,
+                window_table: match self.sh.window {
+                    0 => None,
+                    _ => Some(self.window_table(s, c, n, start)?),
+                },
+                lens: lens.rows(start, n)?,
+                window_lens: window_lens.rows(start, n)?,
+                slots: slots.rows(start, n)?,
+                start,
+                rows: n,
+            });
+        }
         let x = Tensor::new(&sc.x, 0, DType::F32, &[rows, d])?;
         let h = Tensor::new(&sc.h, 0, DType::F16, &[rows, d])?;
         let t = Tensor::new(&sc.t, 0, DType::F16, &[rows, d])?;
@@ -999,10 +1156,21 @@ impl DflashDrafter {
         let scale = 1.0 / (hd as f32).sqrt();
         let w = |w: W| self.t(w);
         // LARCH_DRAFT_TILE=1: the block's projections on the check's GEMV (Metal's staged tile reads
-        // each weight once for all rows), not decode's.
-        let mm = |w: &Tensor, x: &Tensor, out: &Tensor| match draft_tile() {
-            true => ops::mmvq_verify(s, w, x, None, out),
-            false => ops::mmvq(s, w, x, None, out),
+        // each weight once for all rows), not decode's. Each reads its weights once for the rows it
+        // takes (16, the check's 32), so more asks' rows run in runs of that many.
+        let mm = |w: &Tensor, x: &Tensor, out: &Tensor| -> Result<(), KError> {
+            let (n, most) = (x.shape()[0], if draft_tile() { 2 * ROWS } else { ROWS });
+            for at in (0..n).step_by(most as usize) {
+                let (x, out) = (
+                    x.rows(at, most.min(n - at))?,
+                    out.rows(at, most.min(n - at))?,
+                );
+                match draft_tile() {
+                    true => ops::mmvq_verify(s, w, &x, None, &out)?,
+                    false => ops::mmvq(s, w, &x, None, &out)?,
+                }
+            }
+            Ok(())
         };
         // Layer i's attention and FFN of `h` into `t`.
         let attend = |i: usize, l: &Layer| -> Result<(), KError> {
@@ -1013,15 +1181,20 @@ impl DflashDrafter {
             ops::qk_norm(s, &k, &w(l.k_norm)?, eps)?;
             ops::rope(s, &q, &pos, &rope)?;
             ops::rope(s, &k, &pos, &rope)?;
-            // The block's K and V sit past the context, where the next observe overwrites them.
-            ops::kv_write(s, &k, &v, &slots, &pool, i as u32)?;
-            let (rows_table, rows_lens) = match (&window_table, l.sliding) {
-                (Some(wt), true) => (wt, &window_lens),
-                _ => (&table, &lens),
-            };
-            ops::attn_decode(
-                s, &q, &pool, i as u32, rows_table, rows_lens, 0, scale, &attn,
-            )?;
+            for p in &each {
+                let (at, n) = (p.start, p.rows);
+                // The block's K and V sit past the context, where the next observe overwrites them.
+                let (k, v) = (k.rows(at, n)?, v.rows(at, n)?);
+                ops::kv_write(s, &k, &v, &p.slots, &p.pool, i as u32)?;
+                let (rows_table, rows_lens) = match (&p.window_table, l.sliding) {
+                    (Some(wt), true) => (wt, &p.window_lens),
+                    _ => (&p.table, &p.lens),
+                };
+                let (q, out) = (q.rows(at, n)?, attn.rows(at, n)?);
+                ops::attn_decode(
+                    s, &q, &p.pool, i as u32, rows_table, rows_lens, 0, scale, &out,
+                )?;
+            }
             mm(&w(l.wo)?, &flat(&attn)?, &t)
         };
         let feed = |l: &Layer| -> Result<(), KError> {
@@ -1034,9 +1207,12 @@ impl DflashDrafter {
         match mask {
             None => ops::embed(s, embed, &tokens, &x)?,
             Some(m) => {
-                ops::embed(s, embed, &tokens.rows(0, 1)?, &x.rows(0, 1)?)?;
                 let m = w(m)?.reshape(&[1, d])?;
-                ops::embed(s, &m, &tokens.rows(1, rows - 1)?, &x.rows(1, rows - 1)?)?;
+                for p in &each {
+                    let (at, n) = (p.start, p.rows);
+                    ops::embed(s, embed, &tokens.rows(at, 1)?, &x.rows(at, 1)?)?;
+                    ops::embed(s, &m, &tokens.rows(at + 1, n - 1)?, &x.rows(at + 1, n - 1)?)?;
+                }
             }
         }
         match v2 {
@@ -1052,15 +1228,24 @@ impl DflashDrafter {
             }
             Some((v, _)) => {
                 let dynw = Tensor::new(&sc.dynw, 0, DType::F32, &[rows, 4, d / v.group])?;
+                // A conv stage over each ask's block on its own: its first row sees no row before.
+                let conv = |base: &Tensor, stage, out: &Tensor| -> Result<(), KError> {
+                    for p in &each {
+                        let (at, n) = (p.start, p.rows);
+                        let (x, dynw, out) = (t.rows(at, n)?, dynw.rows(at, n)?, out.rows(at, n)?);
+                        ops::draft_conv(s, &x, &dynw, base, stage, &out)?;
+                    }
+                    Ok(())
+                };
                 // One half of a layer: its norm (into `t`) and dynamic weights, the conv's first stage
                 // into `h`, `mid` into `t`, and the second stage of `t` added into the residual.
                 let half = |norm: W, (base, proj): (W, W), mid: &dyn Fn() -> Result<(), KError>| {
                     let base = w(base)?.reshape(&[4, d])?;
                     ops::rmsnorm(s, &x, &w(norm)?, eps, &t)?;
                     mm(&w(proj)?, &t, &flat(&dynw)?)?;
-                    ops::draft_conv(s, &t, &dynw, &base, 0, &h)?;
+                    conv(&base, 0, &h)?;
                     mid()?;
-                    ops::draft_conv(s, &t, &dynw, &base, 1, &x)
+                    conv(&base, 1, &x)
                 };
                 for (i, l) in self.sh.layers.iter().enumerate() {
                     let [a, f] = v.convs[i];
@@ -1069,15 +1254,21 @@ impl DflashDrafter {
                 }
             }
         }
-        // The mask rows only: the anchor's row predicts nothing new.
-        let n = i64::from(n);
-        let hn = h.rows(0, n)?;
-        ops::rmsnorm(s, &x.rows(1, n)?, &w(self.sh.out_norm)?, eps, &hn)?;
-        // The head's first `nv` rows only: BPE ids run roughly by merge order, so the low ids hold the common
-        // tokens (FR-Spec's frequency-ranked draft vocabulary, as a prefix). A guess past it misses its check.
-        let nv = draft_vocab(self.sh.vocab, anchor, before);
-        let logits = Tensor::new(&sc.logits, 0, DType::F32, &[n, nv])?;
-        mm(&head.rows(0, nv)?, &hn, &logits)?;
+        // The mask rows only, ask after ask: the anchor's row predicts nothing new. The head's
+        // first `nv` rows only ([`draft_vocab`]), one run of asks of the same `nv` at a time.
+        let ns: Vec<i64> = asks.iter().map(|a| i64::from(a.n)).collect();
+        let n: i64 = ns.iter().sum();
+        let mut at = 0;
+        let mut guess_at = Vec::with_capacity(asks.len());
+        for (p, &m) in each.iter().zip(&ns) {
+            let hn = h.rows(at, m)?;
+            ops::rmsnorm(s, &x.rows(p.start + 1, m)?, &w(self.sh.out_norm)?, eps, &hn)?;
+            guess_at.push(at);
+            at += m;
+        }
+        let nvs: Vec<i64> = (asks.iter())
+            .map(|a| draft_vocab(self.sh.vocab, a.anchor, a.before))
+            .collect();
         let p = SampleParams {
             temperature: 0.0,
             top_k: v2.map_or(1, |(v, _)| v.top_k as u32),
@@ -1087,10 +1278,20 @@ impl DflashDrafter {
         let vals = Tensor::new(&sc.top, 0, DType::F32, &[n, 64])?;
         let top = Tensor::new(&sc.top, 4 * 64 * n as u64, DType::I32, &[n, 64])?;
         let lse = Tensor::new(&sc.top, 8 * 64 * n as u64, DType::F32, &[n])?;
-        ops::sample_prep(s, &logits, &vec![p; n as usize], None, &vals, &top, &lse)?;
+        let mut i = 0;
+        while i < asks.len() {
+            let nv = nvs[i];
+            let j = i + nvs[i..].iter().take_while(|&&x| x == nv).count();
+            let (from, m) = (guess_at[i], ns[i..j].iter().sum::<i64>());
+            let logits = Tensor::new(&sc.logits, 0, DType::F32, &[m, nv])?;
+            mm(&head.rows(0, nv)?, &h.rows(from, m)?, &logits)?;
+            let (vals, top, lse) = (vals.rows(from, m)?, top.rows(from, m)?, lse.rows(from, m)?);
+            ops::sample_prep(s, &logits, &vec![p; m as usize], None, &vals, &top, &lse)?;
+            i = j;
+        }
         if let Some((v, _)) = v2 {
             let sel = Tensor::new(&sc.sel, 0, DType::F32, &[n, v.rank])?;
-            mm(&w(v.selector)?, &hn, &sel)?;
+            mm(&w(v.selector)?, &h.rows(0, n)?, &sel)?;
         }
         // sample_prep's values, ids and LSE lie back to back: one download, one sync.
         let g = n as usize;
@@ -1103,20 +1304,34 @@ impl DflashDrafter {
             &raw[64 * g..128 * g],
             f32s(&raw[128 * g..]),
         );
-        let picked = match v2 {
-            None => (0..g).map(|r| (ids[r * 64] as u32, vals[r * 64])).collect(),
-            Some((v, host)) => {
+        let sel = match v2 {
+            Some((v, _)) => {
                 let mut sel = vec![0f32; (n * v.rank) as usize];
                 s.download(&sc.sel, 0, &mut sel)?;
-                select(v, host, anchor, ids, &vals, &sel)
+                sel
             }
+            None => Vec::new(),
         };
-        // The selector may take a candidate below the top one: its chance is its own logit's.
-        Ok(picked
-            .into_iter()
-            .zip(lse)
-            .map(|((id, val), l)| (id, (val - l).exp()))
-            .unzip())
+        let mut out = Vec::with_capacity(asks.len());
+        for ((a, &from), &m) in asks.iter().zip(&guess_at).zip(&ns) {
+            let (from, m) = (from as usize, m as usize);
+            let (ids, vals) = (&ids[64 * from..][..64 * m], &vals[64 * from..][..64 * m]);
+            let picked: Vec<(u32, f32)> = match v2 {
+                None => (0..m).map(|r| (ids[r * 64] as u32, vals[r * 64])).collect(),
+                Some((v, host)) => {
+                    let sel = &sel[from * v.rank as usize..][..m * v.rank as usize];
+                    select(v, host, a.anchor, ids, vals, sel)
+                }
+            };
+            // The selector may take a candidate below the top one: its chance is its own logit's.
+            out.push(
+                (picked.into_iter())
+                    .zip(&lse[from..from + m])
+                    .map(|((id, val), l)| (id, (val - l).exp()))
+                    .unzip(),
+            );
+        }
+        Ok(out)
     }
 
     /// The f32 logits of the last [`DflashDrafter::propose`]'s guesses, `[n, vocab]`, where it ran

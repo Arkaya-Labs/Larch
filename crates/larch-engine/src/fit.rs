@@ -390,7 +390,8 @@ pub(crate) fn guess_bytes(
     let ctx = max_context.min(c.ctx_train);
     spares
         + drafter.map_or(0, |d| {
-            d.load_bytes() + drafter_bytes(d, c.d_model, rows as usize, ctx, seats)
+            let blocks = crate::guess::draft_blocks(seats);
+            d.load_bytes_for(blocks) + drafter_bytes(d, c.d_model, rows as usize, ctx, seats)
         })
         + mtp.map_or(0, |w| w + mtp_bytes(c, rows as usize, ctx, seats))
 }

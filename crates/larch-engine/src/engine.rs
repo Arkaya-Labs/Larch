@@ -36,7 +36,7 @@ use crate::fit::{
     mixed_reserve, mtp_bytes, serving_scratch,
 };
 use crate::guard::{Guard, Target};
-use crate::guess::{Draft, DraftStep, drafted};
+use crate::guess::{Draft, DraftStep, draft_blocks, drafted};
 use crate::sample::{CANDIDATES, Row, check, top};
 use crate::sched::{
     BLOCK_TOKENS, Denied, Limits, Logit, PinnedChain, Policy, Sampled, Scheduler, Seq, StepPlan,
@@ -1939,7 +1939,7 @@ impl Loaded {
         // The drafter's weights count as the model's: in what the load took.
         let drafter = match &opts.drafter {
             Some(path) if !opts.mtp() => {
-                let d = DflashDrafter::load(path, dev, s)?;
+                let d = DflashDrafter::load_for(path, dev, s, draft_blocks(draft_seats))?;
                 let lends = partial
                     .model
                     .as_ref()
@@ -5009,6 +5009,7 @@ impl Engine {
                     s: &self.s,
                     model: &*loaded.model,
                     err: None,
+                    ahead: Default::default(),
                 };
                 let plan = self.sched.schedule_with(&lim, start, Some(&mut d));
                 if let Some(e) = d.err {
@@ -13676,19 +13677,21 @@ mod tests {
             }
         }
 
-        /// One pool of guesses a step (LARCH_GUESS_POOL=1), with host drafters and with a DFlash
-        /// draft model whose passes it prices, on the dense and the MoE hybrid targets: the same
-        /// output as without guesses, with rounds checked.
+        /// One pool of guesses a step (LARCH_GUESS_POOL=1), with host drafters and with DFlash and
+        /// DFlash2 draft models whose passes it prices and runs for all its chats at once (in
+        /// passes of the one block's rows these loads hold), on the dense and the MoE hybrid
+        /// targets: the same output as without guesses, with rounds checked.
         #[test]
         fn pooled_greedy_output_is_unchanged() {
             for (arch, seed) in [(Arch::Llama, 0), (Arch::Qwen35Moe, 3)] {
                 let reqs = prompts(seed);
                 let (plain, _) = run(arch, false, 0, Box::new(PromptLookup), &reqs);
                 let refs = refs(&reqs, &plain);
-                let drafts: [(u32, Box<dyn Drafter + Send>, Option<Drafted>); 3] = [
+                let drafts: [(u32, Box<dyn Drafter + Send>, Option<Drafted>); 4] = [
                     (8, Box::new(PromptLookup), None),
                     (8, Box::new(Oracle(refs, seed)), None),
                     (0, Box::new(PromptLookup), Some(Drafted::Dflash(4))),
+                    (0, Box::new(PromptLookup), Some(Drafted::Dflash2(7))),
                 ];
                 for (guesses, drafter, draft) in drafts {
                     let (mut e, h) = engine_with(arch, guesses, drafter, 0, false, draft);

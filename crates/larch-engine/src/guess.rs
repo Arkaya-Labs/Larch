@@ -2,9 +2,11 @@
 //! engine checks them in one multi-row step (sched.rs, engine.rs), and [`Costs`] sizes each check
 //! from the measured step time and the sequence's acceptance ([`Hits`]).
 
+use std::collections::HashMap;
+
 use larch_kernels::{Buffer, DType, Device, KError, Stream, Tensor};
 use larch_model::{
-    DflashDrafter, DraftCache, MTP_GUESSES, Model, MtpCache, MtpDrafter, Taps, Transformer,
+    Ask, DflashDrafter, DraftCache, MTP_GUESSES, Model, MtpCache, MtpDrafter, Taps, Transformer,
 };
 
 use crate::guard;
@@ -32,6 +34,12 @@ pub trait Drafter {
     ) -> bool {
         false
     }
+
+    /// Drafts ahead for decoding requests `asks` (each id, its tokens and the `max` its
+    /// [`Drafter::propose_scored`] will ask), in one pass where the drafter can, so each request's
+    /// next `propose_scored` with that `max` takes its draft from it. Nothing for a drafter that
+    /// drafts one sequence at a time.
+    fn draft_ahead(&mut self, _asks: &[(u64, &[u32], usize)]) {}
 
     /// Whether its proposals depend on other requests' outputs, which a seeded sampled request
     /// must not take: its guesses decide how its RNG is drawn.
@@ -155,6 +163,15 @@ pub(crate) fn drafted(asked: u32, block: Option<u32>) -> u32 {
         None => (MTP_GUESSES, MTP_DEFAULT_GUESSES),
     };
     if asked > 0 { asked.min(cap) } else { default }
+}
+
+/// The blocks of rows a DFlash drafter's activations hold beside `seats` draft seats: one a seat
+/// when the guess pool (LARCH_GUESS_POOL=1) drafts every checking seat in one pass, else one.
+pub(crate) fn draft_blocks(seats: usize) -> u32 {
+    match crate::sched::guess_pool() {
+        true => seats.max(1) as u32,
+        false => 1,
+    }
 }
 
 impl Draft {
@@ -441,9 +458,22 @@ pub(crate) struct DraftStep<'a> {
     pub(crate) model: &'a dyn Model,
     /// The first device error, which fails the step after scheduling.
     pub(crate) err: Option<KError>,
+    /// [`Drafter::draft_ahead`]'s drafts: each request's guesses asked, its guesses and their
+    /// chances.
+    pub(crate) ahead: HashMap<u64, (u32, Vec<u32>, Vec<f32>)>,
 }
 
 impl DraftStep<'_> {
+    /// Request `id`'s seat when its cache holds every one of `tokens` but the last, which it
+    /// drafts from.
+    fn drafting(&self, id: u64, tokens: &[u32]) -> Option<usize> {
+        let dr = self.draft;
+        let seated = dr
+            .seat(id)
+            .filter(|&i| dr.len(i) as usize + 1 == tokens.len());
+        seated.filter(|_| self.err.is_none())
+    }
+
     /// [`Drafter::propose`], with a DFlash drafter's chance of each guess in `conf`.
     fn guesses(
         &mut self,
@@ -454,19 +484,23 @@ impl DraftStep<'_> {
         conf: &mut Vec<f32>,
     ) {
         let dr = self.draft;
-        let seated = dr
-            .seat(id)
-            .filter(|&i| dr.len(i) as usize + 1 == tokens.len());
-        let Some(i) = seated.filter(|_| self.err.is_none()) else {
+        let ahead = self.ahead.remove(&id);
+        let Some(i) = self.drafting(id, tokens) else {
             return;
         };
         let anchor = *tokens.last().expect("a decoding sequence has tokens");
         let got = match &dr.kind {
             Kind::Dflash { d, caches, .. } => {
+                let n = max.min(d.block() as usize - 1) as u32;
+                // Drafted ahead with the same count: a DFlash block's guesses depend on its rows.
+                if let Some((_, g, p)) = ahead.filter(|a| a.0 == n) {
+                    out.extend(g);
+                    conf.extend(p);
+                    return;
+                }
                 let Some((embed, head)) = self.model.embed_and_head() else {
                     return;
                 };
-                let n = max.min(d.block() as usize - 1) as u32;
                 let before = &tokens[..tokens.len() - 1];
                 d.propose(self.s, &caches[i], &embed, &head, anchor, before, n)
             }
@@ -509,6 +543,46 @@ impl Drafter for DraftStep<'_> {
             self.guesses(id, tokens, max, out, conf);
         }
         dflash
+    }
+
+    /// A DFlash drafter's asks of seated requests in one [`DflashDrafter::propose_many`] (as few
+    /// passes as its load's rows allow): each block reads the layers' weights and the head once.
+    fn draft_ahead(&mut self, asks: &[(u64, &[u32], usize)]) {
+        let Kind::Dflash { d, caches, .. } = &self.draft.kind else {
+            return;
+        };
+        let Some((embed, head)) = self.model.embed_and_head() else {
+            return;
+        };
+        let mut ids = Vec::with_capacity(asks.len());
+        let mut many = Vec::with_capacity(asks.len());
+        for &(id, tokens, max) in asks {
+            let Some(i) = self.drafting(id, tokens) else {
+                continue;
+            };
+            let (before, anchor) = (&tokens[..tokens.len() - 1], tokens[tokens.len() - 1]);
+            let n = max.min(d.block() as usize - 1) as u32;
+            if n == 0 {
+                continue;
+            }
+            ids.push((id, n));
+            many.push(Ask {
+                cache: &caches[i],
+                anchor,
+                before,
+                n,
+            });
+        }
+        if many.is_empty() {
+            return;
+        }
+        match d.propose_many(self.s, &embed, &head, &many) {
+            Ok(got) => {
+                let each = ids.into_iter().zip(got);
+                self.ahead = each.map(|((id, n), (g, p))| (id, (n, g, p))).collect();
+            }
+            Err(e) => self.err = Some(e),
+        }
     }
 }
 

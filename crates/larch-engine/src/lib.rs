@@ -2275,7 +2275,8 @@ fn row_terms(
         let ctx = max_context.min(c.ctx_train);
         let (load, caches, positions) = drafter.map_or((0, 0, 0), |d| {
             let caches = fit::drafter_bytes(d, c.d_model, rows as usize, ctx, draft_seats);
-            (d.load_bytes(), caches, d.cache_positions(ctx))
+            let load = d.load_bytes_for(crate::guess::draft_blocks(draft_seats));
+            (load, caches, d.cache_positions(ctx))
         });
         eprintln!(
             "larch_guess_bytes,rows={rows},draft_seats={draft_seats},check_spares={checks},spare_bytes={spares},drafter_load={load},drafter_caches={caches},cache_positions={positions},mtp_weights={}",

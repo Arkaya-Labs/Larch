@@ -282,3 +282,89 @@ fn a_q4_k_drafter_proposes() {
     let logits = drafter.last_logits(&s, 7).unwrap();
     assert!(logits.iter().all(|v| v.is_finite()) && logits.iter().any(|&v| v != 0.0));
 }
+
+/// One pass for several sequences gives each the guesses and chances it gets alone, bit for bit on
+/// the CPU, which computes each row on its own: DFlash and DFlash2 (its window's ring, its convs
+/// and selector), caches of different lengths, anchors and guess counts. Past the rows its load
+/// made room for, a pass is refused.
+#[test]
+fn a_batched_proposal_is_each_ones_own() {
+    let dev = Device::open(CPU).unwrap();
+    let s = Stream::new(&dev).unwrap();
+    for name in ["dflash", "dflash2"] {
+        let path = Path::new(DATA).join(format!("{name}-tiny.gguf"));
+        let one = DflashDrafter::load(&path, &dev, &s).unwrap();
+        let many = DflashDrafter::load_for(&path, &dev, &s, 3).unwrap();
+        let bytes = std::fs::read(Path::new(DATA).join(format!("{name}-case.gguf"))).unwrap();
+        let g = Gguf::parse(&bytes).unwrap();
+        let load = |name: &str| {
+            let t = g.tensor(name).unwrap();
+            let at = (g.data_offset + t.offset) as usize;
+            let b = Buffer::alloc(&dev, t.bytes).unwrap();
+            s.upload(&b, 0, &bytes[at..at + t.bytes as usize]).unwrap();
+            (b, larch_model::gguf::dtype(t.ggml_type).unwrap(), t.shape())
+        };
+        let ((tb, tdt, ts), (eb, edt, es), (hb, hdt, hs)) = (
+            load("taps.0"),
+            load("token_embd.weight"),
+            load("output.weight"),
+        );
+        let taps = Tensor::new(&tb, 0, tdt, &ts).unwrap();
+        let embed = Tensor::new(&eb, 0, edt, &es).unwrap();
+        let head = Tensor::new(&hb, 0, hdt, &hs).unwrap();
+        let rows = (ts[0] / one.target_layers().len() as i64) as u32;
+        // Three sequences fed the taps 1, 2 and 5 times, on each drafter.
+        let caches = |d: &DflashDrafter| -> Vec<larch_model::DraftCache> {
+            [1, 2, 5]
+                .map(|times| {
+                    let mut c = d.cache(&dev, &s, 256).unwrap();
+                    for _ in 0..times {
+                        d.observe(&s, &mut c, &taps, 0..rows).unwrap();
+                    }
+                    c
+                })
+                .into()
+        };
+        let (alone, together) = (caches(&one), caches(&many));
+        let block = one.block();
+        let wants = [(1, block - 1), (5, 3), (9, 2)];
+        let ask = |c, (anchor, n): (u32, u32)| larch_model::Ask {
+            cache: c,
+            anchor,
+            before: &[],
+            n,
+        };
+        let want: Vec<_> = (alone.iter().zip(wants))
+            .map(|(c, w)| {
+                let a = ask(c, w);
+                one.propose(&s, a.cache, &embed, &head, a.anchor, a.before, a.n)
+                    .unwrap()
+            })
+            .collect();
+        let asks: Vec<_> = (together.iter().zip(wants))
+            .map(|(c, w)| ask(c, w))
+            .collect();
+        let got = many.propose_many(&s, &embed, &head, &asks).unwrap();
+        assert_eq!(got, want, "{name}");
+        // One at a time on the larger load too, and past its rows in more passes: on the load
+        // for one block, and one full block more than three blocks of 16 rows hold.
+        let first = many.propose_many(&s, &embed, &head, &asks[..1]).unwrap();
+        assert_eq!(first[..], want[..1], "{name}");
+        let asks_alone: Vec<_> = (alone.iter().zip(wants)).map(|(c, w)| ask(c, w)).collect();
+        let passes = one.propose_many(&s, &embed, &head, &asks_alone).unwrap();
+        assert_eq!(passes, want, "{name}");
+        let (full, own) = (
+            ask(&together[2], (1, block - 1)),
+            ask(&alone[2], (1, block - 1)),
+        );
+        let its = one.propose_many(&s, &embed, &head, &[own]).unwrap();
+        let most = (3 * 16 / block) as usize;
+        let got = many.propose_many(&s, &embed, &head, &vec![full; most + 1]);
+        assert_eq!(got.unwrap(), vec![its[0].clone(); most + 1], "{name}");
+        assert!(
+            many.propose_many(&s, &embed, &head, &[])
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
