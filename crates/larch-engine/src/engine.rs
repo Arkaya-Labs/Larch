@@ -147,7 +147,10 @@ fn decodes_as_check(
 /// the drafts' time, outside the wall time (`larch_verify_time,...` on stderr), so a run reads a
 /// check step's cost in plain steps and by context length; and each step with decode
 /// rows, the guess counters so far, its draft forward's time and, by why, the decode rows so far
-/// that checked no guess (`larch_guesses,...`, `unguessed=prompt:N;off:N;...`).
+/// that checked no guess (`larch_guesses,...`, `unguessed=prompt:N;off:N;...`), and with the
+/// proposal board on, its host drafts' check rounds and its tables' calibration
+/// (`larch_board,host_rounds=N,greedy=own:labels:mean estimate:kept rate:worst tenth's
+/// gap;history:...,sampled=...`).
 fn verify_time_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARCH_VERIFY_TIME").is_ok_and(|v| v == "1"))
@@ -5276,6 +5279,12 @@ impl Engine {
                 t.tree_rounds,
                 t.off_path
             );
+            // Each table's labels, mean estimate, kept rate and worst tenth's gap, by source.
+            if self.sched.board {
+                let [greedy, sampled] = self.sched.boards.each_ref().map(|b| b.line());
+                let host = t.host_rounds;
+                eprintln!("larch_board,host_rounds={host},greedy={greedy},sampled={sampled}");
+            }
         }
         self.flush_spans();
         let dur = self.sh.now().saturating_sub(start);
@@ -14062,6 +14071,65 @@ mod tests {
                 let (out, t) = go(dflash2);
                 same(&out, &plain);
                 assert!(t.tree_rounds > 0, "{arch:?}: {t:?}");
+            }
+        }
+
+        /// The proposal board ([`crate::board`]) with the suffix drafter beside DFlash2, on the
+        /// dense, hybrid and MoE hybrid targets: greedy chains, then trees with greedy and keyed
+        /// sampled requests, among them a prompt that repeats itself, give the output of no
+        /// guesses; greedy host drafts are checked alone, and every step's host draft is labelled,
+        /// the unchecked ones too.
+        #[test]
+        fn the_board_keeps_output() {
+            for (arch, seed) in [(Arch::Llama, 0), (Arch::Qwen35, 2), (Arch::Qwen35Moe, 3)] {
+                let mut greedy = prompts(seed);
+                let copy: Vec<u32> = (0..48).map(|i| 3 + (i % 16) * 5).collect();
+                greedy.push(Request::new(copy, 96));
+                let n = greedy.len();
+                let sampled: Vec<Request> = (greedy.iter().cloned().enumerate())
+                    .map(|(i, mut r)| {
+                        // The repeating prompt, last, unseeded (a seeded sampled request takes
+                        // no suffix drafts, which read other requests' outputs) and at top-k 1,
+                        // so its text repeats as greedy text does and its host drafts are kept.
+                        let last = i + 1 == n;
+                        r.sampling = SamplingParams {
+                            temperature: 0.7,
+                            top_p: 0.95,
+                            top_k: if last { 1 } else { 40 },
+                            repeat_penalty: 1.0,
+                            seed: (i % 2 == 0 && !last).then_some(i as u64),
+                        };
+                        r
+                    })
+                    .collect();
+                for (trees, reqs) in [(false, &greedy), (true, &greedy), (true, &sampled)] {
+                    let go = |(mut e, h): (Engine, EngineHandle), board: bool| {
+                        e.sched.trees = trees;
+                        e.sched.board = board;
+                        let hs: Vec<_> =
+                            reqs.iter().map(|r| h.submit(r.clone()).unwrap()).collect();
+                        let out = drive(&mut e, &hs);
+                        (out, e.sched.tot, e.sched.boards.clone())
+                    };
+                    let what = format!("{arch:?} trees {trees}");
+                    let (plain, _, _) =
+                        go(engine(arch, 0, Box::new(PromptLookup), 0, false), false);
+                    let draft = Some(Drafted::Dflash2(15));
+                    let suffix = Box::<SuffixDrafter>::default();
+                    let (out, t, boards) = go(engine_with(arch, 0, suffix, 0, false, draft), true);
+                    same(&out, &plain);
+                    let labels: u64 = (boards.iter())
+                        .flat_map(|b| b.calib.iter().flatten())
+                        .map(|t| t.n)
+                        .sum();
+                    assert!(
+                        t.host_rounds > 0 && labels > t.host_rounds,
+                        "{what}: {labels} {t:?}"
+                    );
+                    let sampled: u64 = boards[1].calib.iter().flatten().map(|t| t.n).sum();
+                    let greedy = reqs[0].sampling.temperature == 0.0;
+                    assert_eq!(sampled == 0, greedy, "{what}: {labels} {sampled}");
+                }
             }
         }
 

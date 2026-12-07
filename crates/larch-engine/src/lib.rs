@@ -2,6 +2,7 @@
 //! scheduler. Callers read per-request event channels. The engine and host-only watchdog serialize
 //! ring publication and terminal notifications without holding those locks across device work.
 
+mod board;
 mod engine;
 #[cfg(any(test, debug_assertions, feature = "fault-inject"))]
 mod fault;

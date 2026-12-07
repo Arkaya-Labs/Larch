@@ -58,6 +58,20 @@ pub trait Drafter {
         false
     }
 
+    /// For a host drafter the proposal board prices ([`crate::board`]): proposes as
+    /// [`Drafter::propose`] does into `p.tokens`, each token's share of its context's continuations
+    /// in `p.shares`, and the source and match length it drafted from. Any other drafter leaves `p`
+    /// as it is (no source: no proposal).
+    fn propose_host(
+        &mut self,
+        _id: u64,
+        _ns: Namespace,
+        _tokens: &[u32],
+        _max: usize,
+        _p: &mut crate::board::Proposal,
+    ) {
+    }
+
     /// Drafts ahead for decoding requests `asks` (each id, its tokens and the `max` its
     /// [`Drafter::propose_scored`] will ask), in one pass where the drafter can, so each request's
     /// next `propose_scored` with that `max` takes its draft from it. Nothing for a drafter that
