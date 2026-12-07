@@ -143,6 +143,13 @@ struct StepTools {
 }
 /// The calls one model step may make before it answers from what it has, as a chat turn's.
 const STEP_CALLS: usize = 8;
+/// Heads the list of links a step with the web wrote that no web result, page, input or the goal
+/// gave (`answer_with_tools`).
+const STEP_UNCHECKED_LINKS: &str =
+    "[Note: no search result or page this task read gave these links, so they are unchecked:]";
+/// The calls a step may still make after its tools were taken away, each answered `STEP_NO_MORE`,
+/// before it fails.
+const STEP_LATE_CALLS: usize = 2;
 /// The result in place of a call past `STEP_CALLS`, or one whose result would crowd out the answer.
 const STEP_NO_MORE: &str = "[step] No more tool calls for this step. Answer from what you have.";
 /// A model step's first turn when its packet does not fit with the offered tools' schemas: the
@@ -1136,13 +1143,21 @@ fn answer_with_tools(
     // The addresses this step's web results gave; the only ones a call may open.
     let mut seen = crate::web::fetch::Seen::default();
     seen.untrusted = true;
+    // Calls made after the tools were taken away (`STEP_LATE_CALLS`).
+    let mut late = 0;
     loop {
         let parsed = crate::parse::parse(family, &answer.text, false);
         let Some(first) = parsed.call else { break };
+        // A call after the tools were taken away is answered "no more" again, up to
+        // `STEP_LATE_CALLS` times: a 35B kept calling once after its eighth call (7 Dec), and
+        // the whole 21-step car task failed with it.
         if p.tools.is_empty() {
-            return Err(format!(
-                "the step kept calling tools after its last call ({STEP_CALLS} at most)"
-            ));
+            late += 1;
+            if late > STEP_LATE_CALLS {
+                return Err(format!(
+                    "the step kept calling tools after its last call ({STEP_CALLS} at most)"
+                ));
+            }
         }
         // A Qwen model writes several calls a turn and reads their results together; another
         // runs the first and hears of the rest.
@@ -1171,7 +1186,7 @@ fn answer_with_tools(
             crate::parse::coerce(call, &p.tools);
             let same = |t: &&StepTool| t.tool.spec().name == call.name;
             plans.push(match (offered.iter().find(same), now.iter().find(same)) {
-                _ if n >= STEP_CALLS => {
+                _ if n >= STEP_CALLS || p.tools.is_empty() => {
                     p.tools.clear();
                     Ok(STEP_NO_MORE.into())
                 }
@@ -1288,6 +1303,25 @@ fn answer_with_tools(
         ));
     }
     answer.usage = usage;
+    // A step that had the web says which of its links no search result, page or input gave: a
+    // 35B's step (7 Dec) searched nothing, said its prices were "observed in search snippets" and
+    // gave CarGurus and BaT links of its own.
+    if offered
+        .iter()
+        .any(|t| STEP_URL_SOURCES.contains(&t.tool.spec().name.as_str()))
+    {
+        let mut known = seen;
+        known.read(&goal);
+        request.inputs.values().for_each(|input| known.read(input));
+        let unchecked = known.unseen(&answer.text);
+        if !unchecked.is_empty() {
+            answer.text = format!(
+                "{}\n\n{STEP_UNCHECKED_LINKS} {}",
+                answer.text.trim_end(),
+                unchecked.join(", ")
+            );
+        }
+    }
     Ok(answer)
 }
 impl larch_task::execution::Driver for ActivityRegistry {
@@ -1692,8 +1726,18 @@ mod tests {
         assert_eq!((calls, effects), (STEP_CALLS, STEP_CALLS));
         let last = turns.last().unwrap();
         assert_eq!(last, &(vec![], Some(STEP_NO_MORE.to_owned())));
-        // A call after that fails the step rather than run past the cap.
-        let (output, ..) = step(vec![CALL; STEP_CALLS + 2]);
+        // A call after that is told "no more" again, `STEP_LATE_CALLS` times, and runs nothing.
+        let mut script = vec![CALL; STEP_CALLS + 1 + STEP_LATE_CALLS];
+        script.push("done");
+        let (output, turns, calls, effects) = step(script);
+        assert!(output.unwrap().contains("done"));
+        assert_eq!((calls, effects), (STEP_CALLS, STEP_CALLS));
+        assert_eq!(
+            turns.last().unwrap(),
+            &(vec![], Some(STEP_NO_MORE.to_owned()))
+        );
+        // One more fails the step rather than run past the cap.
+        let (output, ..) = step(vec![CALL; STEP_CALLS + 2 + STEP_LATE_CALLS]);
         assert!(output.unwrap_err().contains("kept calling tools"));
     }
 
@@ -1787,7 +1831,7 @@ mod tests {
         assert_eq!(turns.len(), STEP_CALLS + 2);
         let last = turns.last().unwrap();
         assert_eq!(last, &(vec![], Some(STEP_NO_MORE.to_owned())));
-        let (output, ..) = step(vec![EDIT; STEP_CALLS + 2]);
+        let (output, ..) = step(vec![EDIT; STEP_CALLS + 2 + STEP_LATE_CALLS]);
         assert!(output.unwrap_err().contains("kept calling tools"));
     }
 
@@ -1851,6 +1895,25 @@ mod tests {
         assert_eq!(said[3], "wiki__ask says hi");
         assert_eq!(said[4], STEP_NO_URL);
         assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn a_step_with_the_web_lists_the_links_no_result_gave() {
+        let search = r#"<tool_call>
+{"name": "web_search", "arguments": {"say": "1. https://example.com/a"}}
+</tool_call>"#;
+        let answer = "Found https://example.com/a and https://cars.example/made-up.";
+        let (out, ..) = step(vec![search, answer]);
+        let out = out.unwrap();
+        assert!(
+            out.ends_with(&format!(
+                "{STEP_UNCHECKED_LINKS} https://cars.example/made-up"
+            )),
+            "{out}"
+        );
+        // Every link a result gave: the answer stands as written.
+        let (out, ..) = step(vec![search, "Found https://example.com/a."]);
+        assert_eq!(out.unwrap(), "Found https://example.com/a.");
     }
 
     #[test]

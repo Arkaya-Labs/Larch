@@ -558,6 +558,18 @@ impl Seen {
         self.urls.extend(urls_in(text).filter_map(|u| normal(&u)));
     }
 
+    /// The URLs written in `text` that are not seen, each once, in the order written.
+    pub fn unseen(&self, text: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for url in urls_in(text) {
+            let known = normal(&url).is_some_and(|u| self.urls.contains(&u));
+            if !known && !out.contains(&url) {
+                out.push(url);
+            }
+        }
+        out
+    }
+
     /// Whether no URL is seen yet.
     pub fn is_empty(&self) -> bool {
         self.urls.is_empty()
