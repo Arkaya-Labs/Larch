@@ -1377,6 +1377,16 @@ fn stems(question: &str) -> String {
     words.join(" OR ")
 }
 
+/// Every chunk that shares a word with `question` (`rank_query`), best first by BM25: the order
+/// `rank` cuts at its `top`, which the piece check reads the gold part's place in.
+pub(crate) fn rank_all(chunks: &[Chunk], question: &str) -> rusqlite::Result<Vec<usize>> {
+    Ok(
+        (scored(chunks, &rank_query(question), usize::MAX)?.into_iter())
+            .map(|(i, _)| i)
+            .collect(),
+    )
+}
+
 /// Chunks of one page `rank_pages` keeps among the chosen.
 const PER_PAGE: usize = 2;
 

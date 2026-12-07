@@ -387,7 +387,7 @@ fn hits<'a>(
 /// (U+FB00 to U+FB06) their letters, so a quote that starts its sentence anew or a page whose
 /// "ffi" is one character still matches (#590 F9). For each byte of the result, the offset in
 /// `text` it came from.
-fn compared(text: &str, drop: bool) -> (String, Vec<usize>) {
+pub(crate) fn compared(text: &str, drop: bool) -> (String, Vec<usize>) {
     let (mut out, mut from) = (String::new(), Vec::new());
     let (mut gap, mut glued, mut at) = (false, false, 0);
     // A page break ends a line too.

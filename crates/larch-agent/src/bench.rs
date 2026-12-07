@@ -46,6 +46,7 @@ use crate::{
     workers::Workers,
 };
 
+pub mod doc_checks;
 pub mod folio;
 mod memory_chats;
 pub mod workflows;
