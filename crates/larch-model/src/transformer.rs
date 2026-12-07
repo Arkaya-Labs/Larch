@@ -4208,6 +4208,13 @@ impl Model for Transformer {
         self.file_mapped
     }
 
+    fn records_routes(&self) -> bool {
+        // A route log that failed to allocate drops the path: that load saves nothing.
+        self.cache
+            .as_ref()
+            .is_some_and(|c| c.borrow().path.is_some())
+    }
+
     fn stream_pool_want(&self) -> (u64, u32) {
         self.stream_plan.as_ref().map_or((0, 0), |p| {
             (
@@ -5084,7 +5091,9 @@ mod tests {
             };
             let mut m = Transformer::load_cached(&path, &dev, &s, 3, &plan).unwrap();
             let h = Histogram::uniform(0, tiny::LAYERS, tiny::EXPERTS);
+            assert!(!m.records_routes());
             m.record_routes(&s, hist.clone(), h).unwrap();
+            assert!(m.records_routes(), "so the engine runs its steps eagerly");
             let want = Transformer::route_log_bytes(&m.cfg, m.moe.unwrap(), 3);
             assert_eq!(m.route_log.as_ref().map(Buffer::bytes), log.then_some(want));
         }
