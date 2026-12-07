@@ -2160,12 +2160,22 @@ fn cache_env() -> Option<String> {
 }
 
 /// Routing profiles that ship with larch, each for the one model file it was recorded on: that
-/// file's length, [`header_id`] of its GGUF header, and the histogram (bench/routes).
-const PROFILES: &[(u64, u64, &[u8])] = &[(
-    17_117_951_808,
-    0x6a18_da79_eac0_85e8,
-    include_bytes!("../../../bench/routes/m13.experts"),
-)];
+/// file's length, [`header_id`] of its GGUF header, and the histogram (bench/routes). A profile
+/// counts prompt and generated tokens alike: a decode step replayed from a graph records nothing,
+/// so a profile is recorded with `decode_graphs` off.
+const PROFILES: &[(u64, u64, &[u8])] = &[
+    (
+        17_117_951_808,
+        0x6a18_da79_eac0_85e8,
+        include_bytes!("../../../bench/routes/m13.experts"),
+    ),
+    // m18, recorded on W1, W2, W3 and W5 (never W4, which measures it).
+    (
+        29_715_747_104,
+        0x4552_47c3_6e31_9509,
+        include_bytes!("../../../bench/routes/m18.experts"),
+    ),
+];
 
 /// Whether the streaming pool can read `file`'s host experts: through a map of the file, which a
 /// platform or filesystem may refuse (the model then builds no pool, so the plan pays nothing for
