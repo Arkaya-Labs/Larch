@@ -2407,6 +2407,9 @@ impl<'a> Turn<'a> {
                     exchange[0].images = kept;
                     exchange[1]
                         .content
+                        .push_str(&context::web_facts(&a.session.history()));
+                    exchange[1]
+                        .content
                         .push_str(&context::earlier_images(&notes));
                     let mut history = vec![ChatMessage {
                         role: Role::System,
