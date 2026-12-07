@@ -62,6 +62,29 @@ impl ContextPacket {
         context_tokens: usize,
         params: &larch::GenParams,
     ) -> Result<Self, String> {
+        Self::fit_measured(
+            larch,
+            definition,
+            system,
+            artifacts,
+            history,
+            context_tokens,
+            params,
+        )
+        .map(|(packet, _)| packet)
+    }
+
+    /// `fit_for_session`, with the fitted prompt's size in tokens: a caller that reserved less
+    /// than its answer may take learns from it the room the answer has.
+    pub fn fit_measured(
+        larch: &larch::Larch,
+        definition: &WorkflowDefinition,
+        system: &str,
+        artifacts: &[String],
+        history: &[String],
+        context_tokens: usize,
+        params: &larch::GenParams,
+    ) -> Result<(Self, usize), String> {
         if params.max_tokens == 0 {
             return Err("a finite response budget is required".into());
         }
@@ -81,7 +104,7 @@ impl ContextPacket {
                 .prompt_len(prompt, &params.tools, params.thinking)
                 .map_err(|e| e.to_string())?;
             if size <= available {
-                return Ok(packet);
+                return Ok((packet, size));
             }
             if !packet.history.is_empty() {
                 packet.history.remove(0);
