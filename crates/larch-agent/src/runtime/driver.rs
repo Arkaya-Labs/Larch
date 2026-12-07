@@ -143,10 +143,13 @@ struct StepTools {
 }
 /// The calls one model step may make before it answers from what it has, as a chat turn's.
 const STEP_CALLS: usize = 8;
-/// Heads the list of links a step with the web wrote that no web result, page, input or the goal
-/// gave (`answer_with_tools`).
+/// Heads the list of links a step with the web wrote that no tool result of its task, its goal or
+/// its instruction gave (`flag_unchecked`).
 const STEP_UNCHECKED_LINKS: &str =
     "[Note: no search result or page this task read gave these links, so they are unchecked:]";
+/// Heads the list of figures such a step wrote that none of them holds (C4): a price, spec or
+/// score the model gave from memory, or one it worked out.
+const STEP_UNCHECKED_FIGURES: &str = "[Note: no search result, page or tool result this task read holds these figures, so they are unchecked or worked out:]";
 /// A step's failure when its answer is a tool call it could not make (`looks_like_call`).
 const STEP_CALL_AS_RESULT: &str =
     "the step answered with a tool call it could not make instead of a result";
@@ -194,25 +197,93 @@ struct StepLog {
     gathered: Vec<String>,
     web: bool,
 }
-/// `text`, ending with `STEP_UNCHECKED_LINKS` and each link in it that `known` (with the goal
-/// and `inputs` read into it) has not seen, when there is one.
-fn flag_unchecked(
-    text: String,
-    mut known: crate::web::fetch::Seen,
-    goal: &str,
-    inputs: &std::collections::BTreeMap<String, String>,
-) -> String {
-    known.read(goal);
-    inputs.values().for_each(|input| known.read(input));
-    let unchecked = known.unseen(&text);
-    match unchecked.is_empty() {
-        true => text,
-        false => format!(
-            "{}\n\n{STEP_UNCHECKED_LINKS} {}",
-            text.trim_end(),
-            unchecked.join(", ")
-        ),
+/// A figure as a step writes it: "76,000", "3.5", "2024".
+static FIGURE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"[0-9][0-9,]*(?:\.[0-9]+)?").expect("a valid pattern")
+});
+
+/// `text`, a step's answer, ending with `STEP_UNCHECKED_LINKS` and each link in it that `read`
+/// (`task_read`) never writes, and `STEP_UNCHECKED_FIGURES` and each figure of two digits or more
+/// outside those links that it never holds (`web_answer::numbers`, in its other forms too), as
+/// written, when there are any. Earlier steps' words are not `read`: a later step that copied a
+/// made-up link or price (7 Dec, "Verified Live Link") is flagged again.
+fn flag_unchecked(text: String, read: &str) -> String {
+    use crate::skills::{read_papers::checkable, web_answer};
+    let mut known = crate::web::fetch::Seen::default();
+    known.read(read);
+    let links = known.unseen(&text);
+    let plain = crate::web::fetch::urls_in(&text).fold(text.clone(), |t, url| t.replace(&url, " "));
+    let held = [
+        web_answer::numbers(read),
+        web_answer::numbers(&web_answer::other_forms(read)),
+    ]
+    .concat();
+    let mut figures: Vec<String> = Vec::new();
+    for m in FIGURE.find_iter(&plain) {
+        let written = m.as_str().trim_end_matches(',');
+        let unheld =
+            (web_answer::numbers(written).iter()).any(|n| checkable(n, false) && !held.contains(n));
+        if unheld && !figures.iter().any(|f| f == written) {
+            figures.push(written.to_owned());
+        }
     }
+    let mut out = text.trim_end().to_owned();
+    for (note, items) in [
+        (STEP_UNCHECKED_LINKS, links),
+        (STEP_UNCHECKED_FIGURES, figures),
+    ] {
+        if !items.is_empty() {
+            out = format!("{out}\n\n{note} {}", items.join(", "));
+        }
+    }
+    match out.trim_end() == text.trim_end() {
+        true => text,
+        false => out,
+    }
+}
+
+/// What a step's links and figures may come from (C4): the goal and acceptance of its run, its
+/// root and the helpers its inputs name, its instruction, today's date, and every tool result
+/// those runs journaled with a receipt (`Receipt`), this step's own calls included. Never an
+/// earlier step's own words, which a model wrote.
+fn task_read(
+    actor: &larch_task::runtime::ActorHandle,
+    request: &larch_task::execution::ActivityRequest,
+) -> Result<String, String> {
+    use crate::memory::dates;
+    use larch_task::types::EffectStatus;
+    let mut runs = vec![request.run_id.clone(), request.root_id.clone()];
+    runs.extend((request.inputs.values()).filter_map(|input| {
+        serde_json::from_str::<super::children::ChildResult>(input)
+            .ok()
+            .map(|c| c.child_id)
+    }));
+    runs.dedup();
+    let today = crate::run::today();
+    let day = dates::iso(&today).map(dates::written).unwrap_or_default();
+    let mut read = format!("{today} {day}\n{}\n", request.descriptor.payload);
+    for id in runs {
+        let Some(state) = actor.get(id)? else {
+            continue;
+        };
+        read.push_str(&state.definition.goal);
+        read.push('\n');
+        state.definition.acceptance.iter().for_each(|a| {
+            read.push_str(a);
+            read.push('\n');
+        });
+        for effect in state.effects.values() {
+            if let EffectStatus::Completed { receipt } = &effect.status
+                && let Ok(super::effects::Receipt {
+                    result: Ok(text), ..
+                }) = serde_json::from_str(receipt)
+            {
+                read.push_str(&text);
+                read.push('\n');
+            }
+        }
+    }
+    Ok(read)
 }
 /// The calls a step may still make after its tools were taken away, each answered `STEP_NO_MORE`,
 /// before it fails.
@@ -953,9 +1024,7 @@ impl ActivityRegistry {
                 let mut answer = fresh.send_admitted(&admission, &request.root_id, &fit.render(), sized(&params, size), window, local_stop)
                     .map_err(|e| e.to_string())?;
                 if log.web {
-                    let mut known = crate::web::fetch::Seen::default();
-                    log.gathered.iter().for_each(|g| known.read(g));
-                    answer.text = flag_unchecked(answer.text, known, &authoritative.goal, &request.inputs);
+                    answer.text = flag_unchecked(answer.text, &task_read(&actor, &request)?);
                 }
                 Ok(answer)
             })?;
@@ -1455,11 +1524,11 @@ fn answer_with_tools(
         ));
     }
     answer.usage = usage;
-    // A step that had the web says which of its links no search result, page or input gave: a
-    // 35B's step (7 Dec) searched nothing, said its prices were "observed in search snippets" and
-    // gave CarGurus and BaT links of its own.
+    // A step that had the web says which of its links and figures no tool result of its task
+    // gave: a 35B's step (7 Dec) searched nothing, said its prices were "observed in search
+    // snippets" and gave CarGurus and BaT links of its own.
     if log.web {
-        answer.text = flag_unchecked(answer.text, seen, &goal, &request.inputs);
+        answer.text = flag_unchecked(answer.text, &task_read(actor, request)?);
     }
     Ok(answer)
 }
@@ -1684,21 +1753,44 @@ mod tests {
         usize,
         usize,
     ) {
+        steps_in(script, on_turn, prompt, max_tokens, false)
+    }
+
+    /// `step_in`, after a step `find` whose result is the step's input when `earlier`: the script
+    /// answers `find`'s turns first.
+    #[allow(clippy::type_complexity)]
+    fn steps_in(
+        script: Vec<&'static str>,
+        on_turn: fn(usize, &ActorHandle, &AtomicBool),
+        prompt: u32,
+        max_tokens: u32,
+        earlier: bool,
+    ) -> (
+        Result<String, String>,
+        Vec<(Vec<String>, Option<String>)>,
+        usize,
+        usize,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let actor = ActorHandle::start(dir.path().join("step.sqlite"), 8).unwrap();
-        let work = graph::Node {
-            id: "work".into(),
-            depends_on: vec![],
+        let node = |id: &str, depends_on: Vec<String>| graph::Node {
+            id: id.into(),
+            depends_on,
             kind: graph::NodeKind::Activity,
             inputs: Default::default(),
             outputs: Default::default(),
             when: None,
             optional: vec![],
         };
+        let nodes = match earlier {
+            true => vec![node("find", vec![]), node("work", vec!["find".into()])],
+            false => vec![node("work", vec![])],
+        };
+        let ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
         let definition = types::WorkflowDefinition {
             version: types::SCHEMA_VERSION,
             goal: "ask the wiki".into(),
-            initial_graph: Some(graph::Graph { nodes: vec![work] }),
+            initial_graph: Some(graph::Graph { nodes }),
             planning_policy: types::PlanningPolicy::Disabled,
             grants: vec!["mcp.wiki".into()],
             budgets: Default::default(),
@@ -1815,17 +1907,21 @@ mod tests {
         let executor = execution::Executor::new(actor.clone(), Arc::new(registry));
         let plan = execution::ExecutionPlan {
             graph_revision: 0,
-            activities: [(
-                "work".into(),
-                execution::ActivityDescriptor {
-                    kind: "model".into(),
-                    payload: serde_json::json!({"instruction": "ask"}),
-                },
-            )]
-            .into(),
+            activities: (ids.into_iter())
+                .map(|id| {
+                    let descriptor = execution::ActivityDescriptor {
+                        kind: "model".into(),
+                        payload: serde_json::json!({"instruction": "ask"}),
+                    };
+                    (id, descriptor)
+                })
+                .collect(),
         };
         executor.install_plan("run", plan).unwrap();
-        executor.tick("run").unwrap();
+        // One tick runs one step: `find`'s, then this one's.
+        for _ in 0..=usize::from(earlier) {
+            executor.tick("run").unwrap();
+        }
         let state = actor.get("run".into()).unwrap().unwrap();
         let output = match state.completed_nodes.contains("work") {
             true => Ok(state.node_results["work"].clone()),
@@ -2105,6 +2201,44 @@ mod tests {
         assert_eq!(out.as_deref(), Ok("done"));
         assert_eq!((calls, effects), (4, 4));
         assert!(!turns[1].1.as_deref().unwrap().contains(STEP_NO_MORE));
+    }
+
+    /// C4: a figure or link that no tool result of the task, its goal or its instruction holds is
+    /// listed as written; one a page writes in another form ("3,75 %") is held; a link's own
+    /// digits are no figure.
+    #[test]
+    fn a_figure_or_link_no_result_gave_is_listed_as_written() {
+        let read = "BMW M3 (2024) review: 473 hp, a 3,75 % rate. https://cars.example/m3\n";
+        let text = "The 2024 M3 makes 473 hp at 3.75%, costs $76,000 (https://cars.example/m3 and \
+                    https://dealer.example/m3-99) and is 1 of 2.";
+        assert_eq!(
+            flag_unchecked(text.into(), read),
+            format!(
+                "{text}\n\n{STEP_UNCHECKED_LINKS} https://dealer.example/m3-99\n\n\
+                 {STEP_UNCHECKED_FIGURES} 76,000"
+            )
+        );
+        let held = "The 2024 M3 makes 473 hp: https://cars.example/m3.";
+        assert_eq!(flag_unchecked(held.into(), read), held);
+    }
+
+    /// C4: a figure a step's search gave is held, and one it made up is listed; a later step that
+    /// copies the made-up link and figure from its input is flagged again, as earlier steps' words
+    /// are no source (7 Dec: a copied link lost its note and became a "Verified Live Link").
+    #[test]
+    fn a_later_step_that_copies_a_made_up_link_or_figure_is_flagged_again() {
+        let search = r#"<tool_call>
+{"name": "web_search", "arguments": {"say": "1. https://example.com/a The car makes 473 hp."}}
+</tool_call>"#;
+        let found = "It makes 473 hp and costs 76,000: https://example.com/a and https://cars.example/made-up";
+        let (out, ..) = steps_in(vec![search, found, found], |_, _, _| (), 10, 100, true);
+        let out = out.unwrap();
+        assert!(
+            out.ends_with(&format!(
+                "{STEP_UNCHECKED_LINKS} https://cars.example/made-up\n\n{STEP_UNCHECKED_FIGURES} 76,000"
+            )),
+            "{out}"
+        );
     }
 
     #[test]

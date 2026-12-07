@@ -603,7 +603,7 @@ fn normal(url: &str) -> Option<String> {
 /// The longest URL taken from page text, as browsers and servers commonly cap them.
 const MAX_URL: usize = 2048;
 
-fn urls_in(text: &str) -> impl Iterator<Item = String> {
+pub(crate) fn urls_in(text: &str) -> impl Iterator<Item = String> {
     let starts = text.match_indices("http").chain(text.match_indices("www."));
     starts.filter_map(|(at, _)| {
         // Read to `MAX_URL` at most: a page of `http://http://…` read each one to its end, a

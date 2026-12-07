@@ -2896,7 +2896,7 @@ static FORMS: LazyLock<[Regex; 3]> = LazyLock::new(|| {
 
 /// `text` with the numbers of `FORMS` as `numbers` reads them: "3.75", "1099", "3". Only the
 /// pages' side reads them, as a page outside English writes "3,75 %" and an answer "3.75%".
-fn other_forms(text: &str) -> String {
+pub(crate) fn other_forms(text: &str) -> String {
     let [decimal, grouped, ordinal] = &*FORMS;
     let text = decimal.replace_all(text, "$1.$2");
     let text = grouped.replace_all(&text, |c: &regex::Captures| {
@@ -2972,7 +2972,7 @@ fn refuses(answer: &str) -> bool {
 /// The numbers in `text`, each once, as its digits: "$1,850.00" is "1850", "12.50%" "12.5", "07"
 /// "7", and "34-27" and "34 to 27" are both "34" and "27". A comma before three digits groups
 /// thousands and a full stop before a digit is a decimal point; any other mark ends the number.
-fn numbers(text: &str) -> Vec<String> {
+pub(crate) fn numbers(text: &str) -> Vec<String> {
     let (mut out, mut rest) = (Vec::new(), text);
     while let Some(start) = rest.find(|c: char| c.is_ascii_digit()) {
         let b = &rest.as_bytes()[start..];
