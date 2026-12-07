@@ -17,16 +17,17 @@
 //! decode's experts out of their slots.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-use larch_kernels::{Buffer, DType, KError, Stream, Tensor};
+use larch_kernels::{Buffer, DType, KError, Stream, Tensor, ops};
 use larch_records::LoadError;
 
-use super::{Experts, Transformer, W, backend, host_tag, route_of, routed};
+use super::{Experts, Ffn, Transformer, W, backend, host_tag, route_of, routed};
 use crate::MoeCfg;
 use crate::gguf::{self, Gguf, ModelFile, code};
 
@@ -180,6 +181,8 @@ struct StoreLayer {
     /// Fading picks, per expert.
     score: Vec<u32>,
     picks: u32,
+    /// Per expert, read ahead and not picked since.
+    fresh: Vec<bool>,
 }
 
 impl StoreLayer {
@@ -194,6 +197,7 @@ impl StoreLayer {
             held: resident.to_vec(),
             score: vec![0; experts],
             picks: 0,
+            fresh: vec![false; experts],
         }
     }
 
@@ -285,9 +289,12 @@ pub struct StoreStats {
     pub reads: u64,
     /// Experts read into the temporary area.
     pub temp_reads: u64,
+    /// Experts read ahead into a slot, and those of them the layer's next step picked.
+    pub ahead_reads: u64,
+    pub ahead_used: u64,
     /// Bytes read from the file.
     pub bytes: u64,
-    /// The wall time of the reads and their uploads, in nanoseconds.
+    /// The wall time of the steps' waits on reads and of their uploads, in nanoseconds.
     pub read_ns: u64,
 }
 
@@ -300,6 +307,8 @@ pub(super) struct Store {
     ids: Buffer,
     /// A temporary-area step's expert table (i32 `[experts]`).
     table: Buffer,
+    /// Read-ahead ([`Transformer::set_store_ahead`]).
+    ahead: bool,
     state: RefCell<State>,
 }
 
@@ -308,6 +317,8 @@ struct State {
     temp: [u64; 3],
     temp_slots: u64,
     reader: Reader,
+    /// Per layer, its read-ahead in flight and where each piece lands.
+    pending: Vec<Option<(Batch, Vec<u64>)>>,
     stats: StoreStats,
 }
 
@@ -339,7 +350,7 @@ impl Store {
             let kept: Vec<(u32, u32)> = (l.held.iter().enumerate())
                 .map(|(j, &x)| (x, j as u32))
                 .collect();
-            let (pieces, to) = pieces(&l.regions, &kept, |_, r, j| r.at + j * r.slice);
+            let (pieces, to) = file_pieces(&l.regions, &kept, |_, r, j| r.at + j * r.slice);
             reader
                 .read(&pieces, |i, b| s.upload(&buf, to[i], b))
                 .map_err(|e| match e {
@@ -351,7 +362,9 @@ impl Store {
             buf,
             ids,
             table,
+            ahead: false,
             state: RefCell::new(State {
+                pending: (0..layers.len()).map(|_| None).collect(),
                 layers,
                 temp: layout.temp,
                 temp_slots: layout.temp_slots,
@@ -387,7 +400,7 @@ impl Store {
 
 /// The file pieces (offset, bytes) of the (expert, place) pairs `experts`, each one's gate, up and
 /// down, and where `to` (projection, region, place) puts each in the store buffer.
-fn pieces(
+fn file_pieces(
     regions: &[Region; 3],
     experts: &[(u32, u32)],
     to: impl Fn(usize, &Region, u64) -> u64,
@@ -420,20 +433,70 @@ impl Transformer {
         slots.is_none_or(|slots| rows * k <= slots as i64)
     }
 
-    /// The ids layer `layer`'s experts run on, for a step on its slots ([`Transformer::store_fits`]):
-    /// the route's `ids` outside the store, else the store's, which the host step
-    /// ([`Transformer::store_step`]) fills from them: eagerly now, or in a capture, after the cut
-    /// whose tag names it.
+    /// Turns the store's read-ahead on or off ([`Transformer::store_ahead`]); no-op without a store.
+    /// A graph captured before keeps the choice it was captured with: set it before any capture.
+    pub fn set_store_ahead(&mut self, on: bool) {
+        if let Some(st) = &mut self.store {
+            st.ahead = on;
+        }
+    }
+
+    /// The store layer whose experts a step of `rows` rows on store layer `layer`'s slots reads
+    /// ahead: the next store layer, where read-ahead is on and the step fits its slots too.
+    ///
+    /// Read-ahead runs that layer's router on this layer's MoE input, before the cut, into the
+    /// route scratch; this layer's host step reads the guessed picks with its own, and starts
+    /// reading the guessed experts the next layer is missing into its slots (over its coldest
+    /// ones), behind every read a step needs now. The next layer's host step lands them before its
+    /// own picks. A wrong guess costs a read and a slot, never a bit of output.
+    fn store_ahead(&self, layer: usize, rows: i64) -> Option<usize> {
+        let st = self.store.as_ref().filter(|st| st.ahead)?;
+        let n = st.state.borrow().layers.len();
+        let next = (layer + 1..n).find(|&i| st.slots(i).is_some())?;
+        self.store_fits(next, rows).then_some(next)
+    }
+
+    /// Where read-ahead's guess of a `rows`-row step goes in the route scratch: the logits over the
+    /// route's (which the route has read by then), then the guessed ids and their weights past the
+    /// route's weights, where only a host layer puts its `h`.
+    fn guess_tensors(&self, rows: i64) -> Result<[Tensor<'_>; 3], KError> {
+        let (Some(m), Some(route)) = (self.moe, &self.sc.route) else {
+            return Err(KError::InvalidArg);
+        };
+        let (e, k) = (i64::from(m.experts), i64::from(m.used));
+        let logits = Tensor::new(route, 0, DType::F32, &[rows, e])?;
+        let (ids, weights) = route_of(
+            route,
+            DType::F32.bytes((rows * (e + 2 * k)) as u64),
+            rows,
+            k,
+        )?;
+        Ok([logits, ids, weights])
+    }
+
+    /// The ids layer `layer`'s experts run on, for a step on its slots ([`Transformer::store_fits`])
+    /// of the MoE input `h`: the route's `ids` outside the store, else the store's, which the host
+    /// step ([`Transformer::store_step`]) fills from them: eagerly now, or in a capture, after the
+    /// cut whose tag names it. With read-ahead, the next store layer's router runs on `h` first.
     pub(super) fn store_ids<'a>(
         &'a self,
         s: &Stream,
         layer: usize,
+        h: &Tensor,
         ids: &Tensor<'a>,
     ) -> Result<Tensor<'a>, KError> {
         let Some(st) = self.store.as_ref().filter(|st| st.slots(layer).is_some()) else {
             return Ok(*ids);
         };
         let rows = ids.shape()[0];
+        if let Some(next) = self.store_ahead(layer, rows) {
+            let Ffn::Moe { router, .. } = self.layers[next].ffn else {
+                return Err(KError::InvalidArg);
+            };
+            let [logits, guess, weights] = self.guess_tensors(rows)?;
+            self.gemm(s, h, &self.t(router)?, None, &logits)?;
+            ops::moe_route(s, &logits, 0.0, &guess, &weights)?;
+        }
         let slots = Tensor::new(&st.ids, 0, DType::I32, ids.shape())?;
         match s.capturing() {
             true => s.cut(host_tag(layer, rows, self.check.get()))?,
@@ -461,10 +524,39 @@ impl Transformer {
         Ok(true)
     }
 
+    /// The picks of `ids` (i32 `[rows, used]`) and, where `guess`, read-ahead's guessed ones: one
+    /// download (one device round trip) where `ids` is the route scratch's, whose weights lie
+    /// between the two.
+    fn store_picks(&self, s: &Stream, ids: &Tensor, guess: bool) -> Result<[Vec<i32>; 2], KError> {
+        let (rows, k) = (ids.shape()[0], ids.shape()[1]);
+        let rk = (rows * k) as usize;
+        if !guess {
+            let mut v = vec![0i32; rk];
+            s.download(ids.buffer(), ids.offset(), &mut v)?;
+            return Ok([v, Vec::new()]);
+        }
+        let [_, g, _] = self.guess_tensors(rows)?;
+        let joined = std::ptr::eq(ids.buffer(), g.buffer())
+            && ids.offset() + DType::I32.bytes(2 * rk as u64) == g.offset();
+        if joined {
+            let mut v = vec![0i32; 3 * rk];
+            s.download(ids.buffer(), ids.offset(), &mut v)?;
+            let g = v[2 * rk..].to_vec();
+            v.truncate(rk);
+            return Ok([v, g]);
+        }
+        // A recording's ids, in the route log.
+        let (mut v, mut gv) = (vec![0i32; rk], vec![0i32; rk]);
+        s.download(ids.buffer(), ids.offset(), &mut v)?;
+        s.download(g.buffer(), g.offset(), &mut gv)?;
+        Ok([v, gv])
+    }
+
     /// A store layer's host step on `ids` (i32 `[rows, used]`, the route): reads the picks of its
-    /// first `live` rows, makes room for them in the slots, reads the missing experts from the
-    /// file, and writes each pick's slot into the store's ids (a later row's: slot 0, whose output
-    /// nothing reads).
+    /// first `live` rows, lands the layer's read-ahead, makes room for the picks in the slots,
+    /// reads the missing experts from the file, starts the next store layer's read-ahead, and
+    /// writes each pick's slot into the store's ids (a later row's: slot 0, whose output nothing
+    /// reads).
     fn store_step(&self, s: &Stream, layer: usize, ids: &Tensor, live: i64) -> Result<(), KError> {
         let (Some(st), Some(m)) = (&self.store, self.moe) else {
             return Err(KError::InvalidArg);
@@ -473,14 +565,17 @@ impl Transformer {
         if !(1..=rows).contains(&live) || k != i64::from(m.used) || ids.dtype() != DType::I32 {
             return Err(KError::InvalidArg);
         }
-        let mut v = vec![0i32; (rows * k) as usize];
-        s.download(ids.buffer(), ids.offset(), &mut v)?;
+        let next = self.store_ahead(layer, rows);
+        let [mut v, g] = self.store_picks(s, ids, next.is_some())?;
         let n = (live * k) as usize;
         let mut state = st.state.borrow_mut();
+        let t = Instant::now();
+        state.land(s, &st.buf, layer)?;
         let State {
             layers,
             reader,
             stats,
+            pending,
             ..
         } = &mut *state;
         let l = (layers.get_mut(layer))
@@ -488,30 +583,55 @@ impl Transformer {
             .ok_or(KError::InvalidArg)?;
         let p = picks(&v[..n], m.experts)?;
         let missed = p.iter().filter(|&&x| l.slot_of[x as usize] < 0).count();
+        let used = l.wanted(p);
+        stats.ahead_used += (l.fresh.iter().zip(&used))
+            .filter(|(f, u)| **f && **u)
+            .count() as u64;
+        l.fresh.fill(false);
         let reads = l.place(p).ok_or(KError::InvalidArg)?;
         l.count(p);
-        let (pieces, to) = pieces(&l.regions, &reads, |_, r, j| r.at + j * r.slice);
-        let t = Instant::now();
-        reader.read(&pieces, |i, b| s.upload(&st.buf, to[i], b))?;
-        stats.read_ns += t.elapsed().as_nanos() as u64;
-        stats.bytes += pieces.iter().map(|p| p.1).sum::<u64>();
+        let (pieces, to) = file_pieces(&l.regions, &reads, |_, r, j| r.at + j * r.slice);
+        let needed = reader.start(&pieces, false);
         stats.steps += 1;
         stats.hits += (n - missed) as u64;
         stats.misses += missed as u64;
         stats.reads += reads.len() as u64;
+        stats.bytes += pieces.iter().map(|p| p.1).sum::<u64>();
         for (i, x) in v.iter_mut().enumerate() {
             *x = match i < n {
                 true => l.slot_of[*x as usize],
                 false => 0,
             };
         }
+        // The next layer's guess, behind this layer's reads. A read-ahead still in flight there
+        // (from a step that stopped before it) lands first, so no slot takes two experts' reads.
+        if let Some(next) = next {
+            let gp = picks(&g[..n], m.experts)?;
+            if let Some((b, to)) = pending[next].take() {
+                reader.finish(b, |i, b| s.upload(&st.buf, to[i], b))?;
+            }
+            let l = (layers.get_mut(next))
+                .and_then(Option::as_mut)
+                .ok_or(KError::InvalidArg)?;
+            let reads = l.place(gp).ok_or(KError::InvalidArg)?;
+            for &(x, _) in &reads {
+                l.fresh[x as usize] = true;
+            }
+            let (pieces, to) = file_pieces(&l.regions, &reads, |_, r, j| r.at + j * r.slice);
+            stats.ahead_reads += reads.len() as u64;
+            stats.bytes += pieces.iter().map(|p| p.1).sum::<u64>();
+            pending[next] = Some((reader.start(&pieces, true), to));
+        }
+        reader.finish(needed, |i, b| s.upload(&st.buf, to[i], b))?;
+        stats.read_ns += t.elapsed().as_nanos() as u64;
         s.upload(&st.ids, 0, &v)
     }
 
     /// A store layer's experts on `h` by the route `ids` and `weights` into `out`, for a step whose
     /// picks may outnumber the slots ([`Transformer::store_fits`]), eagerly: the experts in memory
-    /// from their slots, the missing ones read into the temporary area, through `mmvq_id_mixed`. The
-    /// slots and their counts stay as they were. `Unsupported` inside a capture, which reads no file.
+    /// from their slots (the layer's read-ahead landed first), the missing ones read into the
+    /// temporary area, through `mmvq_id_mixed`. The slots and their counts stay as they were.
+    /// `Unsupported` inside a capture, which reads no file.
     #[allow(clippy::too_many_arguments)] // routed's
     pub(super) fn store_mixed(
         &self,
@@ -527,19 +647,20 @@ impl Transformer {
         if s.capturing() {
             return Err(KError::Unsupported);
         }
-        let (rows, k) = (ids.shape()[0], ids.shape()[1]);
-        if k != i64::from(m.used) || ids.dtype() != DType::I32 {
+        if ids.shape()[1] != i64::from(m.used) || ids.dtype() != DType::I32 {
             return Err(KError::InvalidArg);
         }
-        let mut v = vec![0i32; (rows * k) as usize];
-        s.download(ids.buffer(), ids.offset(), &mut v)?;
+        let [v, _] = self.store_picks(s, ids, false)?;
         let mut state = st.state.borrow_mut();
+        let t = Instant::now();
+        state.land(s, &st.buf, layer)?;
         let State {
             layers,
             temp,
             temp_slots,
             reader,
             stats,
+            ..
         } = &mut *state;
         let l = (layers.get(layer))
             .and_then(Option::as_ref)
@@ -548,8 +669,7 @@ impl Transformer {
         if reads.len() as u64 > *temp_slots {
             return Err(KError::InvalidArg);
         }
-        let (pieces, to) = pieces(&l.regions, &reads, |p, r, j| temp[p] + j * r.slice);
-        let t = Instant::now();
+        let (pieces, to) = file_pieces(&l.regions, &reads, |p, r, j| temp[p] + j * r.slice);
         reader.read(&pieces, |i, b| s.upload(&st.buf, to[i], b))?;
         stats.read_ns += t.elapsed().as_nanos() as u64;
         stats.bytes += pieces.iter().map(|p| p.1).sum::<u64>();
@@ -582,43 +702,87 @@ impl Transformer {
     }
 }
 
-/// Reads of the model file on [`READERS`] threads, each into a buffer that comes back to be reused.
+impl State {
+    /// Lands layer `layer`'s read-ahead in flight, if any, into its slots of `buf`: the reads it
+    /// started now needed, ahead of any other read-ahead.
+    fn land(&mut self, s: &Stream, buf: &Buffer, layer: usize) -> Result<(), KError> {
+        match self.pending.get_mut(layer).and_then(Option::take) {
+            Some((b, to)) => self.reader.finish(b, |i, b| s.upload(buf, to[i], b)),
+            None => Ok(()),
+        }
+    }
+}
+
+/// A batch of reads the reader started: its id and pieces.
+#[derive(Clone, Copy, Debug)]
+struct Batch {
+    id: u64,
+    pieces: usize,
+}
+
+/// Reads of the model file on [`READERS`] threads, each into a buffer that comes back to be reused:
+/// a step's needed reads first, read-ahead after them.
 struct Reader {
-    jobs: Option<Sender<Job>>,
+    queue: Arc<(Mutex<Queue>, Condvar)>,
     done: Receiver<Done>,
+    /// Pieces of other batches that came in while one was finishing.
+    early: Vec<Done>,
     spare: Vec<Vec<u8>>,
+    batches: u64,
     workers: Vec<JoinHandle<()>>,
 }
 
+#[derive(Default)]
+struct Queue {
+    needed: VecDeque<Job>,
+    ahead: VecDeque<Job>,
+    closed: bool,
+}
+
 struct Job {
+    batch: u64,
     i: usize,
     at: u64,
     buf: Vec<u8>,
 }
 
 struct Done {
+    batch: u64,
     i: usize,
     buf: Vec<u8>,
     ok: bool,
 }
 
+/// A reader thread's next job: a needed one first; `None` once the reader closes the queue.
+fn next_job(queue: &(Mutex<Queue>, Condvar)) -> Option<Job> {
+    let (lock, ready) = queue;
+    let mut q = lock.lock().ok()?;
+    loop {
+        if let Some(j) = q.needed.pop_front().or_else(|| q.ahead.pop_front()) {
+            return Some(j);
+        }
+        if q.closed {
+            return None;
+        }
+        q = ready.wait(q).ok()?;
+    }
+}
+
 impl Reader {
     fn new(file: ModelFile) -> std::io::Result<Reader> {
         let file = Arc::new(file);
-        let (jobs, rx) = channel::<Job>();
-        let rx = Arc::new(Mutex::new(rx));
+        let queue = Arc::new((Mutex::new(Queue::default()), Condvar::new()));
         let (tx, done) = channel();
         let workers = (0..READERS)
             .map(|n| {
-                let (file, rx, tx) = (Arc::clone(&file), Arc::clone(&rx), tx.clone());
+                let (file, queue, tx) = (Arc::clone(&file), Arc::clone(&queue), tx.clone());
                 std::thread::Builder::new()
                     .name(format!("larch-store-{n}"))
                     .spawn(move || {
-                        // The jobs end when the reader drops its sender; a poisoned lock ends them too.
-                        while let Some(mut j) = rx.lock().ok().and_then(|r| r.recv().ok()) {
+                        while let Some(mut j) = next_job(&queue) {
                             let ok = file.read_exact_at_shared(j.at, &mut j.buf).is_ok();
-                            let (i, buf) = (j.i, j.buf);
-                            if tx.send(Done { i, buf, ok }).is_err() {
+                            let (batch, i, buf) = (j.batch, j.i, j.buf);
+                            if tx.send(Done { batch, i, buf, ok }).is_err() {
                                 return;
                             }
                         }
@@ -626,51 +790,104 @@ impl Reader {
             })
             .collect::<std::io::Result<Vec<_>>>()?;
         Ok(Reader {
-            jobs: Some(jobs),
+            queue,
             done,
+            early: Vec::new(),
             spare: Vec::new(),
+            batches: 0,
             workers,
         })
     }
 
-    /// Reads every (file offset, bytes) piece of `pieces` at once, handing each to `land` with its
-    /// index as it arrives. Every read is done before this returns: a failed one is `InvalidArg`
-    /// (the file truncated or rewritten under the load), and the first error, a read's or
-    /// `land`'s, ends the landing but not the reads.
-    fn read(
-        &mut self,
-        pieces: &[(u64, u64)],
-        mut land: impl FnMut(usize, &[u8]) -> Result<(), KError>,
-    ) -> Result<(), KError> {
-        let jobs = self.jobs.as_ref().ok_or(KError::InvalidArg)?;
-        let mut sent = 0;
-        let mut first = Ok(());
+    /// Starts reading every (file offset, bytes) piece of `pieces`, as a step's needed reads, or
+    /// with `ahead` behind every needed read.
+    fn start(&mut self, pieces: &[(u64, u64)], ahead: bool) -> Batch {
+        self.batches += 1;
+        let id = self.batches;
+        let (lock, ready) = &*self.queue;
+        let mut q = lock.lock().unwrap_or_else(PoisonError::into_inner);
         for (i, &(at, bytes)) in pieces.iter().enumerate() {
             let mut buf = self.spare.pop().unwrap_or_default();
             buf.resize(bytes as usize, 0);
-            if jobs.send(Job { i, at, buf }).is_err() {
-                first = Err(KError::InvalidArg);
-                break;
+            let job = Job {
+                batch: id,
+                i,
+                at,
+                buf,
+            };
+            match ahead {
+                true => q.ahead.push_back(job),
+                false => q.needed.push_back(job),
             }
-            sent += 1;
         }
-        for _ in 0..sent {
-            let d = self.done.recv().map_err(|_| KError::InvalidArg)?;
+        ready.notify_all();
+        Batch {
+            id,
+            pieces: pieces.len(),
+        }
+    }
+
+    /// Waits for every read of `b`, now needed (its queued ones go first), handing each piece to
+    /// `land` with its index as it arrives. Every read of `b` is done before this returns: a
+    /// failed one is `InvalidArg` (the file truncated or rewritten under the load), and the first
+    /// error, a read's or `land`'s, ends the landing but not the reads.
+    fn finish(
+        &mut self,
+        b: Batch,
+        mut land: impl FnMut(usize, &[u8]) -> Result<(), KError>,
+    ) -> Result<(), KError> {
+        {
+            let mut q = (self.queue.0.lock()).unwrap_or_else(PoisonError::into_inner);
+            let (mine, rest): (VecDeque<Job>, VecDeque<Job>) =
+                q.ahead.drain(..).partition(|j| j.batch == b.id);
+            q.ahead = rest;
+            for j in mine.into_iter().rev() {
+                q.needed.push_front(j);
+            }
+        }
+        let (mut got, mut first) = (0, Ok(()));
+        let mut take = |d: Done, spare: &mut Vec<Vec<u8>>| {
             if first.is_ok() {
                 first = match d.ok {
                     true => land(d.i, &d.buf),
                     false => Err(KError::InvalidArg),
                 };
             }
-            self.spare.push(d.buf);
+            spare.push(d.buf);
+        };
+        let early = std::mem::take(&mut self.early);
+        for d in early {
+            match d.batch == b.id {
+                true => (got, ()) = (got + 1, take(d, &mut self.spare)),
+                false => self.early.push(d),
+            }
+        }
+        while got < b.pieces {
+            let d = self.done.recv().map_err(|_| KError::InvalidArg)?;
+            match d.batch == b.id {
+                true => (got, ()) = (got + 1, take(d, &mut self.spare)),
+                false => self.early.push(d),
+            }
         }
         first
+    }
+
+    /// [`Reader::start`] then [`Reader::finish`]: `pieces` read now.
+    fn read(
+        &mut self,
+        pieces: &[(u64, u64)],
+        land: impl FnMut(usize, &[u8]) -> Result<(), KError>,
+    ) -> Result<(), KError> {
+        let b = self.start(pieces, false);
+        self.finish(b, land)
     }
 }
 
 impl Drop for Reader {
     fn drop(&mut self) {
-        drop(self.jobs.take());
+        let (lock, ready) = &*self.queue;
+        lock.lock().unwrap_or_else(PoisonError::into_inner).closed = true;
+        ready.notify_all();
         for w in self.workers.drain(..) {
             // A reader thread that panicked has nothing left to hand back.
             let _ = w.join();
@@ -803,5 +1020,94 @@ mod tests {
             (stats.steps, stats.hits, stats.misses, stats.reads),
             (1, 1, 1, 1)
         );
+    }
+
+    /// Read-ahead waits behind needed reads, and a batch finished out of order still lands every
+    /// piece: a batch finished first keeps the other's pieces that come in meanwhile.
+    #[test]
+    fn batches_land_whole_in_any_order() {
+        let path = std::env::temp_dir().join(format!("larch-reader-{}.gguf", std::process::id()));
+        let bytes = tiny::gguf(Arch::Qwen3Moe, 5);
+        std::fs::write(&path, &bytes).unwrap();
+        let (file, _) = ModelFile::open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let mut r = Reader::new(file).unwrap();
+        let pieces =
+            |from: u64| -> Vec<(u64, u64)> { (0..40).map(|i| (from + i * 97, 64)).collect() };
+        let (a, b) = (pieces(0), pieces(5000));
+        let ahead = r.start(&a, true);
+        let needed = r.start(&b, false);
+        for (batch, want) in [(needed, &b), (ahead, &a)] {
+            let mut got = vec![None; want.len()];
+            r.finish(batch, |i, d| {
+                got[i] = Some(d.to_vec());
+                Ok(())
+            })
+            .unwrap();
+            for (i, &(at, n)) in want.iter().enumerate() {
+                let at = at as usize;
+                assert_eq!(
+                    got[i].as_deref(),
+                    Some(&bytes[at..at + n as usize]),
+                    "piece {i}"
+                );
+            }
+        }
+        assert!(r.early.is_empty());
+        // Past the file's end: InvalidArg, after every read is back.
+        let past = [(bytes.len() as u64 - 8, 64), (0, 8)];
+        assert_eq!(r.read(&past, |_, _| Ok(())), Err(KError::InvalidArg));
+        assert!(r.early.is_empty());
+    }
+
+    /// With read-ahead, a replayed host step reads the next store layer's guessed picks with its
+    /// own (one download), starts reading the guessed expert that layer is missing into its coldest
+    /// slot, and that layer's host step lands it before its picks, which then hit.
+    #[test]
+    fn a_replayed_step_reads_the_next_layer_ahead() {
+        let path = std::env::temp_dir().join(format!("larch-ahead-{}.gguf", std::process::id()));
+        std::fs::write(&path, tiny::gguf(Arch::Qwen3Moe, 3)).unwrap();
+        let dev = Device::open(CPU).unwrap();
+        let s = Stream::new(&dev).unwrap();
+        let plan = ExpertPlan {
+            resident: vec![vec![0, 1, 2], vec![3, 2, 1]],
+            dynamic: false,
+            store: true,
+        };
+        let mut m = Transformer::load_cached(&path, &dev, &s, 8, &plan).unwrap();
+        m.set_store_ahead(true);
+        let file = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let (e, k) = (u64::from(tiny::EXPERTS), u64::from(tiny::EXPERTS_USED));
+        let route = m.sc.route.as_ref().unwrap();
+        // One row: layer 0 picks 0 and 1 (both in memory); the guess for layer 1, 0 and 2.
+        s.upload(route, DType::F32.bytes(e), &[0i32, 1]).unwrap();
+        s.upload(route, DType::F32.bytes(e + 2 * k), &[0i32, 2])
+            .unwrap();
+        Model::run_host(&m, &s, host_tag(0, 1, false), 1).unwrap();
+        let st = m.store.as_ref().unwrap();
+        let stats = m.store_stats().unwrap();
+        assert_eq!((stats.misses, stats.ahead_reads), (0, 1));
+        assert_eq!(
+            st.state.borrow().layers[1].as_ref().unwrap().held,
+            [0, 2, 1]
+        );
+        assert!(st.state.borrow().pending[1].is_some());
+        // Layer 1 picks the guess: its read-ahead lands, and both hit.
+        s.upload(route, DType::F32.bytes(e), &[2i32, 0]).unwrap();
+        Model::run_host(&m, &s, host_tag(1, 1, false), 1).unwrap();
+        let stats = m.store_stats().unwrap();
+        assert_eq!((stats.hits, stats.misses, stats.ahead_used), (4, 0, 1));
+        let mut ids = [9i32; 2];
+        s.download(&st.ids, 0, &mut ids).unwrap();
+        assert_eq!(ids, [1, 0]);
+        let state = st.state.borrow();
+        assert!(state.pending[1].is_none());
+        for r in state.layers[1].as_ref().unwrap().regions {
+            let mut got = vec![0u8; r.slice as usize];
+            s.download(&st.buf, r.at, &mut got).unwrap();
+            let at = r.file as usize;
+            assert!(got == file[at..at + r.slice as usize], "expert 0 in slot 0");
+        }
     }
 }

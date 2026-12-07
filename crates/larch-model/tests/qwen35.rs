@@ -418,7 +418,8 @@ fn store_plan(resident: &[&[u32]]) -> ExpertPlan {
 /// The SSD expert store runs every MoE arch as its whole load, bit for bit, on the CPU reference,
 /// fused and not: a prompt in chunks (whose picks outnumber the slots: the temporary area), decode
 /// steps (on the slots, a missing expert read from the file over the coldest one), two decode rows
-/// and a decode row beside a chunk. Each layer keeps 2 or 3 of its 4 experts. On the optimized CPU
+/// and a decode row beside a chunk, without read-ahead and with it (layer 1's guessed experts read
+/// during layer 0). Each layer keeps 2 or 3 of its 4 experts. On the optimized CPU
 /// device the decode steps are bit for bit too; its prompts are not, since its `mmvq_id_mixed` sums
 /// cold pairs in double (larch.h promises `mmvq_id`'s bytes on the reference and CUDA only).
 #[test]
@@ -431,7 +432,7 @@ fn the_expert_store_runs_as_the_whole_load() {
         {
             let dev = Device::open(ordinal).unwrap();
             let reference = ordinal == CPU;
-            let run = |plan: Option<&ExpertPlan>| {
+            let run = |plan: Option<&ExpertPlan>, ahead: bool| {
                 let s = Stream::new(&dev).unwrap();
                 let mut model = match plan {
                     Some(p) => Transformer::load_cached(&path, &dev, &s, ROWS, p),
@@ -439,6 +440,7 @@ fn the_expert_store_runs_as_the_whole_load() {
                 }
                 .unwrap();
                 model.set_fused(Some(fused));
+                model.set_store_ahead(ahead);
                 let mut r = Run::on(s, model, &dev, 2);
                 let mut got = r.sequence(1, &tokens(8, 2), 0);
                 if reference {
@@ -449,16 +451,19 @@ fn the_expert_store_runs_as_the_whole_load() {
                 }
                 (got, r.model.store_stats())
             };
-            let (want, none) = run(None);
+            let (want, none) = run(None, false);
             assert_eq!(none, None);
             let kept: [&[&[u32]]; 2] = [&[&[0, 1], &[3, 2]], &[&[2, 0, 1], &[1, 3, 0]]];
-            for resident in kept {
-                let (got, stats) = run(Some(&store_plan(resident)));
-                let what = format!("{arch:?} on {ordinal}, fused {fused}, {resident:?} kept");
+            for (resident, ahead) in kept.into_iter().flat_map(|r| [(r, false), (r, true)]) {
+                let (got, stats) = run(Some(&store_plan(resident)), ahead);
+                let what = format!(
+                    "{arch:?} on {ordinal}, fused {fused}, {resident:?} kept, read-ahead {ahead}"
+                );
                 same(&got, &want, &what);
                 let st = stats.expect("a store");
                 let all = st.misses > 0 && st.hits > 0 && (st.temp_reads > 0 || !reference);
                 assert!(all, "{what}: the steps miss nothing ({st:?})");
+                assert_eq!(st.ahead_reads > 0, ahead, "{what}: {st:?}");
             }
         }
         std::fs::remove_file(&path).unwrap();

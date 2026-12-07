@@ -3293,7 +3293,7 @@ impl Transformer {
             match self.store_fits(layer, rows) {
                 true => {
                     let ex = Experts::of(experts, cold, table, |w| self.t(w))?;
-                    let on = self.store_ids(s, layer, &ids)?;
+                    let on = self.store_ids(s, layer, h, &ids)?;
                     routed(s, self.check_rows(), ex, sc, m, h, &on, &weights, out)?;
                 }
                 false => self.store_mixed(s, layer, m, h, &ids, &weights, out)?,
@@ -3597,7 +3597,7 @@ impl Transformer {
                 (ids, weights, sh)
             }
         };
-        let ids = self.store_ids(s, layer, &ids)?;
+        let ids = self.store_ids(s, layer, h, &ids)?;
         let act = self.fused_act(s, [experts[0], experts[1]], h, &ids)?;
         let down = self.t(experts[2])?;
         let sd = sh.as_ref().map(|(w, a, g)| (self.t(*w), a, g));
