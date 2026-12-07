@@ -15,8 +15,8 @@ use larch_kernels::{
 };
 use larch_model::gguf::{Gguf, Value, write};
 use larch_model::{
-    Arch, ExpertPlan, Model, ModelConfig, MoeCfg, MtpDrafter, Placement, StateBatch, StepBatch,
-    Taps, Transformer, context_rows, tiny,
+    Arch, ExpertPlan, Histogram, Model, ModelConfig, MoeCfg, MtpDrafter, Placement, StateBatch,
+    StepBatch, Taps, Transformer, context_rows, tiny,
 };
 use larch_records::LoadError;
 
@@ -483,6 +483,55 @@ fn a_stored_check_chunk_is_decode_bit_for_bit() {
         check_chunks_match_decode(&mut run, &what);
         let st = run.model.store_stats().unwrap();
         assert!(st.misses > 0 && st.temp_steps > 0, "{what}: {st:?}");
+    }
+}
+
+/// The store keeps its routing profile beside the model: a load that never steps writes none, and
+/// one that steps writes, when it drops, the counts it started from plus each routed row's picks,
+/// in every layer (a prompt in chunks, through the temporary area, and decode steps on the slots).
+#[test]
+fn the_expert_store_records_its_routing_profile() {
+    for arch in [Arch::Qwen3Moe, Arch::Qwen35Moe, Arch::Qwen4] {
+        let path = model_file(arch, &format!("store-profile-{arch:?}"));
+        let hist = Histogram::path(&path);
+        let len = std::fs::metadata(&path).unwrap().len();
+        let (layers, experts) = (tiny::LAYERS, tiny::EXPERTS);
+        let mut base = Histogram::uniform(len, layers, experts);
+        base.counts.fill(3);
+        let dev = Device::open(CPU).unwrap();
+        let load = || {
+            let mut run = Run::cached(&path, &dev, 2, &store_plan(&[&[0, 1], &[3, 2]]));
+            run.model
+                .record_store_routes(hist.clone(), base.clone())
+                .unwrap();
+            run
+        };
+        drop(load());
+        assert!(
+            !hist.exists(),
+            "{arch:?}: a load that never stepped wrote a profile"
+        );
+        let mut run = load();
+        run.sequence(0, &tokens(6, 1), 3);
+        run.sequence(1, &tokens(4, 2), 0);
+        drop(run);
+        let got = Histogram::read(&hist, len, layers, experts).expect("a whole profile");
+        let picks = 10 * u64::from(tiny::EXPERTS_USED);
+        for (l, (c, b)) in got
+            .counts
+            .chunks(experts as usize)
+            .zip(base.counts.chunks(experts as usize))
+            .enumerate()
+        {
+            assert!(
+                c.iter().zip(b).all(|(c, b)| c >= b),
+                "{arch:?} layer {l}: {c:?}"
+            );
+            let added = c.iter().sum::<u64>() - b.iter().sum::<u64>();
+            assert_eq!(added, picks, "{arch:?} layer {l}: {c:?}");
+        }
+        std::fs::remove_file(&hist).unwrap();
+        std::fs::remove_file(&path).unwrap();
     }
 }
 

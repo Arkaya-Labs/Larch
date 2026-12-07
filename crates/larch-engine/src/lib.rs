@@ -1869,15 +1869,15 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
         // frees memory for the pool and the drafter only after it; price the store's bytes there
         // when the store becomes a default.
         if let (Some(m), Some(share), None) = (moe, store, forced) {
-            let counts = Histogram::for_load(&header, &c, m, &hist_path, len)
-                .map(|h| profile(h, &path, header.data_offset))
-                .filter(|h| plan_from(Some(h)).is_some());
+            // The profile beside the model (or a shipped one), which the store also records into.
+            let base = Histogram::for_load(&header, &c, m, &hist_path, len)
+                .map(|h| profile(h, &path, header.data_offset));
+            let counts = base.as_ref().filter(|h| plan_from(Some(h)).is_some());
+            let profiled = counts.is_some();
             let routed: Vec<bool> = (0..c.n_layers)
                 .map(|i| (header.tensor(&format!("blk.{i}.ffn_gate_exps.weight"))).is_some())
                 .collect();
-            let resident =
-                store_resident(&routed, m, share, counts.as_ref().map(|h| &h.counts[..]));
-            // What the store leaves in the file: the experts its split layers do not keep.
+            let resident = store_resident(&routed, m, share, counts.map(|h| &h.counts[..]));
             // The split layers' experts: those the store leaves in the file, and all of them.
             let e = u64::from(m.experts);
             let (mut left, mut split) = (0u64, 0u64);
@@ -1911,6 +1911,12 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                 }
             }?;
             loaded.set_store_ahead(store_ahead);
+            // The store counts its own picks into the profile beside the model, so the next load
+            // keeps the experts this one picked most (the expert cache records only host layers).
+            let base = base.unwrap_or_else(|| Histogram::uniform(len, c.n_layers, m.experts));
+            if let Err(e) = loaded.record_store_routes(hist_path.clone(), base) {
+                eprintln!("larch_expert_store_profile,{e:?}");
+            }
             // On the device: the weights less the split layers' experts, and the store buffer.
             placed(
                 split.saturating_sub(loaded.store_bytes()),
@@ -1922,7 +1928,7 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                 eprintln!(
                     "larch_expert_store_plan,{share},{left},{},{},{}",
                     loaded.store_bytes(),
-                    u8::from(counts.is_some()),
+                    u8::from(profiled),
                     u8::from(store_ahead)
                 );
             }

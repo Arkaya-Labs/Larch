@@ -18,7 +18,7 @@
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -28,12 +28,17 @@ use larch_kernels::{Buffer, DType, KError, Stream, Tensor, ops};
 use larch_records::LoadError;
 
 use super::{Experts, Ffn, Transformer, W, backend, host_tag, route_of, routed};
-use crate::MoeCfg;
 use crate::gguf::{self, Gguf, ModelFile, code};
+use crate::{Histogram, MoeCfg};
 
 /// Where the store's expert views start ([`W::off`]): past any file offset, so
 /// [`Transformer::t`] finds the store buffer by the offset alone.
 pub(super) const STORE_BASE: u64 = 1 << 60;
+
+/// Store steps between two writes of the routing profile ([`Transformer::record_store_routes`])
+/// and, under LARCH_FIT_DIAGNOSTICS=1, two stats lines: about 400 tokens of a 40-layer model.
+/// `larch serve` stops without dropping the model, so the drop alone would never write them.
+const PROFILE_STEPS: u64 = 16_384;
 
 /// Picks of one layer between two halvings of its experts' counts (fading LFU).
 // ponytail: picked, not tuned (128 one-chat steps at top 8); tune it on the 29 Nov trace's simulator.
@@ -323,6 +328,13 @@ struct State {
     /// Per layer, its read-ahead in flight and where each piece lands.
     pending: Vec<Option<(Batch, Vec<u64>)>>,
     stats: StoreStats,
+    /// The routing profile it keeps beside the model, if any: the counts the load started from
+    /// plus every pick since, and whether picks came since the last write.
+    profile: Option<(PathBuf, Histogram)>,
+    dirty: bool,
+    /// Steps since the last write, and whether LARCH_FIT_DIAGNOSTICS=1 prints the stats then.
+    since: u64,
+    diag: bool,
 }
 
 impl Store {
@@ -373,6 +385,10 @@ impl Store {
                 temp_slots: layout.temp_slots,
                 reader,
                 stats: StoreStats::default(),
+                profile: None,
+                dirty: false,
+                since: 0,
+                diag: std::env::var("LARCH_FIT_DIAGNOSTICS").is_ok_and(|v| v == "1"),
             }),
         })
     }
@@ -575,6 +591,7 @@ impl Transformer {
         let mut state = st.state.borrow_mut();
         let t = Instant::now();
         state.land(s, &st.buf, layer)?;
+        state.note(layer, m.experts, &v[..n]);
         let State {
             layers,
             reader,
@@ -660,6 +677,7 @@ impl Transformer {
         let mut state = st.state.borrow_mut();
         let t = Instant::now();
         state.land(s, &st.buf, layer)?;
+        state.note(layer, m.experts, &v);
         let State {
             layers,
             temp,
@@ -707,15 +725,69 @@ impl Transformer {
     pub fn store_bytes(&self) -> u64 {
         self.store.as_ref().map_or(0, |st| st.buf.bytes())
     }
+
+    /// Keeps the store's routing profile at `path` (the model's [`Histogram::path`]): `h`, the
+    /// counts the load started from, plus every pick of the store's steps, written every
+    /// [`PROFILE_STEPS`] steps and when the store drops, so the next load keeps the experts this
+    /// one picked most. A load that never steps writes nothing. No-op without a store;
+    /// `InvalidArg` for a histogram of another shape.
+    pub fn record_store_routes(&mut self, path: PathBuf, h: Histogram) -> Result<(), KError> {
+        let (Some(st), Some(m)) = (&mut self.store, self.moe) else {
+            return Ok(());
+        };
+        let n = self.cfg.n_layers as usize * m.experts as usize;
+        if (h.layers, h.experts, h.counts.len()) != (self.cfg.n_layers, m.experts, n) {
+            return Err(KError::InvalidArg);
+        }
+        st.state.get_mut().profile = Some((path, h));
+        Ok(())
+    }
 }
 
 impl Drop for Store {
-    /// Under LARCH_FIT_DIAGNOSTICS=1, what the store did over the load's life, one line.
+    /// Writes the routing profile and, under LARCH_FIT_DIAGNOSTICS=1, the stats a last time.
     fn drop(&mut self) {
-        if !std::env::var("LARCH_FIT_DIAGNOSTICS").is_ok_and(|v| v == "1") {
+        self.state.get_mut().flush();
+    }
+}
+
+impl State {
+    /// A step of layer `layer` on route `picks`: counts them into the profile, and every
+    /// [`PROFILE_STEPS`] steps writes it and the stats ([`State::flush`]).
+    fn note(&mut self, layer: usize, experts: u32, picks: &[i32]) {
+        if let Some((_, h)) = &mut self.profile {
+            let at = layer * experts as usize;
+            for &x in picks {
+                if let Some(c) = usize::try_from(x)
+                    .ok()
+                    .and_then(|x| h.counts.get_mut(at + x))
+                {
+                    *c = c.saturating_add(1);
+                }
+            }
+            self.dirty = true;
+        }
+        self.since += 1;
+        if self.since >= PROFILE_STEPS {
+            self.flush();
+        }
+    }
+
+    /// Writes the profile, if picks came since the last write, and under LARCH_FIT_DIAGNOSTICS=1
+    /// prints what the store did so far, one line. A failed write warns and the store goes on: the
+    /// profile only places the next load's experts.
+    fn flush(&mut self) {
+        self.since = 0;
+        if let (Some((path, h)), true) = (&self.profile, self.dirty) {
+            match h.write(path) {
+                Ok(()) => self.dirty = false,
+                Err(e) => eprintln!("larch_expert_store_profile,{e}"),
+            }
+        }
+        if !self.diag {
             return;
         }
-        let s = self.state.get_mut().stats;
+        let s = self.stats;
         eprintln!(
             "larch_expert_store_stats,steps={},temp_steps={},hits={},misses={},reads={},temp_reads={},\
              ahead_reads={},ahead_used={},bytes={},read_ms={},step_ms={}",
