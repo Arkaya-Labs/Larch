@@ -147,6 +147,38 @@ const STEP_CALLS: usize = 8;
 /// gave (`answer_with_tools`).
 const STEP_UNCHECKED_LINKS: &str =
     "[Note: no search result or page this task read gave these links, so they are unchecked:]";
+/// A step's failure when its answer is a tool call it could not make (`looks_like_call`).
+const STEP_CALL_AS_RESULT: &str =
+    "the step answered with a tool call it could not make instead of a result";
+/// Whether `text` is a tool call rather than a result: one the family's parser reads, or text that
+/// ends as a Qwen call does (`</tool_call>`), its opening lost.
+fn looks_like_call(family: Option<crate::parse::Family>, text: &str) -> bool {
+    text.trim_end().ends_with("</tool_call>")
+        || family.is_some_and(|f| crate::parse::parse(f, text, false).call.is_some())
+}
+/// Appends `line`, with `attempt`, to the file `LARCH_STEP_TRACE` names, when it names one: each
+/// model step's turns, the calls they wrote and what each was answered, for a bench run to show
+/// why a step stopped calling or answered without tools. Best effort: a write that fails is lost.
+fn trace(attempt: &str, mut line: serde_json::Value) {
+    use std::io::Write;
+    let Some(path) = std::env::var_os("LARCH_STEP_TRACE") else {
+        return;
+    };
+    line["attempt"] = attempt.into();
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "{line}");
+    }
+}
+/// Whether a step that ran `ran` calls of `n` it wrote may make no more: `STEP_CALLS` that ran,
+/// or twice that written, as calls refused (an address no result gave, a name never offered)
+/// cost a turn each too.
+fn capped(ran: usize, n: usize) -> bool {
+    ran >= STEP_CALLS || n >= 2 * STEP_CALLS
+}
 /// The calls a step may still make after its tools were taken away, each answered `STEP_NO_MORE`,
 /// before it fails.
 const STEP_LATE_CALLS: usize = 2;
@@ -871,6 +903,11 @@ impl ActivityRegistry {
             if matches!(answer.finish, larch::Finish::Length) {
                 return Err(format!("the answer reached its {}-token limit before it finished", params.max_tokens));
             }
+            // A tool call as the whole result is no result: five 35B steps (7 Dec) "finished" with a
+            // call written as text, and the next step wrote its summary from memory.
+            if looks_like_call(family, &answer.text) {
+                return Err(STEP_CALL_AS_RESULT.into());
+            }
             // A cut input is said where the user and later steps read the result, not only to the model.
             let text = match cut {
                 Some(note) => format!("{}\n\n{note}", answer.text.trim_end()),
@@ -1127,6 +1164,10 @@ fn answer_with_tools(
     };
     let offered = retrieved(offer((host.tools)()), &format!("{instruction} {goal}"));
     if offered.is_empty() {
+        trace(
+            &request.attempt_id,
+            serde_json::json!({"turn": 0, "why": "no tools offered"}),
+        );
         return turn(None, params);
     }
     let mut p = params.clone();
@@ -1134,12 +1175,19 @@ fn answer_with_tools(
     // The schemas are optional: a step that fits only without them answers without tools rather
     // than fail, as it did before the web was on by default.
     let mut answer = match turn(None, &p) {
-        Err(e) if e == STEP_TOOLS_DO_NOT_FIT => return turn(None, params),
+        Err(e) if e == STEP_TOOLS_DO_NOT_FIT => {
+            trace(
+                &request.attempt_id,
+                serde_json::json!({"turn": 0, "why": e}),
+            );
+            return turn(None, params);
+        }
         answer => answer?,
     };
+    let mut turns = 0;
     let mut usage = answer.usage;
-    // Calls made so far, each its own effect.
-    let mut n = 0;
+    // Calls written so far, each its own effect id, and those that ran (`capped`).
+    let (mut n, mut ran) = (0, 0);
     // The addresses this step's web results gave; the only ones a call may open.
     let mut seen = crate::web::fetch::Seen::default();
     seen.untrusted = true;
@@ -1147,7 +1195,16 @@ fn answer_with_tools(
     let mut late = 0;
     loop {
         let parsed = crate::parse::parse(family, &answer.text, false);
-        let Some(first) = parsed.call else { break };
+        turns += 1;
+        let head: String = answer.text.chars().take(400).collect();
+        let Some(first) = parsed.call else {
+            trace(
+                &request.attempt_id,
+                serde_json::json!({"turn": turns, "text": head,
+                "usage": [answer.usage.prompt_tokens, answer.usage.completion_tokens]}),
+            );
+            break;
+        };
         // A call after the tools were taken away is answered "no more" again, up to
         // `STEP_LATE_CALLS` times: a 35B kept calling once after its eighth call (7 Dec), and
         // the whole 21-step car task failed with it.
@@ -1167,12 +1224,12 @@ fn answer_with_tools(
         calls.extend(parsed.later.into_iter().filter(|_| several));
         let held =
             u64::from(answer.usage.prompt_tokens) + u64::from(answer.usage.completion_tokens);
-        // The room each result to come takes from the answer's: the part kept for it and a frame.
+        // The room the results so far take, with the part kept for the answer.
         let mut taken = held + u64::from(answer_reserve(params.max_tokens, context_tokens));
         // What the host offers now, not at the step's start: a server turned off or untrusted
         // mid-step is gone for the rest of it. The run's grants are checked again, durably, as
         // each call is journaled (`ActorJournal::reserve`).
-        let now = if n < STEP_CALLS {
+        let now = if !capped(ran, n) {
             offer((host.tools)())
         } else {
             vec![]
@@ -1180,38 +1237,21 @@ fn answer_with_tools(
         let live = super::permissions::LiveGrants::new(Scope(
             now.iter().map(|t| t.capability.clone()).collect(),
         ));
-        // Each call's answer, or the read to run for it.
-        let mut plans: Vec<Result<String, (StepTool, usize, u32)>> = Vec::new();
+        // Each call's answer, or the read to run for it: its room is settled as it runs.
+        let mut plans: Vec<Result<String, (StepTool, usize)>> = Vec::new();
         for call in &mut calls {
             crate::parse::coerce(call, &p.tools);
             let same = |t: &&StepTool| t.tool.spec().name == call.name;
             plans.push(match (offered.iter().find(same), now.iter().find(same)) {
-                _ if n >= STEP_CALLS || p.tools.is_empty() => {
+                _ if capped(ran, n) || p.tools.is_empty() => {
                     p.tools.clear();
                     Ok(STEP_NO_MORE.into())
                 }
                 (Some(was), Some(t)) if was.capability == t.capability => {
-                    // A tool's own budget must fit; one past `STEP_RESULT_TOKENS` gets what is left.
-                    let want = u64::from(t.tool.spec().max_result_tokens);
-                    let room = (context_tokens as u64).saturating_sub(taken + RESULT_FRAME);
-                    let (max, fits) = match want > u64::from(STEP_RESULT_TOKENS) {
-                        true => {
-                            let share = (context_tokens / STEP_RESULT_SHARE) as u64;
-                            let max = room
-                                .min(STEP_RESULT_TOKENS.into())
-                                .min(share.max(STEP_MIN_RESULT));
-                            (max, max >= STEP_MIN_RESULT)
-                        }
-                        false => (want, want <= room),
-                    };
                     if (t.tool.opens(&call.args)).is_some_and(|url| seen.refuses(url).is_some()) {
                         Ok(STEP_NO_URL.into())
-                    } else if !fits {
-                        p.tools.clear();
-                        Ok(STEP_NO_MORE.into())
                     } else {
-                        taken += max + RESULT_FRAME;
-                        Err((t.clone(), n, max as u32))
+                        Err((t.clone(), n))
                     }
                 }
                 (Some(_), _) => Ok(format!("error: {} is no longer available", call.name)),
@@ -1259,12 +1299,45 @@ fn answer_with_tools(
         };
         // ponytail: one after another, as each journal write is fenced on the run's revision and
         // two at once conflict; overlap them when the journal batches a turn's intents
-        let results: Vec<Result<(String, bool), String>> = (plans.iter().zip(&calls))
-            .map(|(plan, call)| match plan {
+        // Each read takes the room its result does, not its tool's whole budget: a 35B's turn of
+        // four web_search calls (1,500 tokens each, ~600 used) ran two before the room "ran out"
+        // and the step's tools were taken away (7 Dec).
+        let mut results: Vec<Result<(String, bool), String>> = Vec::new();
+        for (plan, call) in plans.iter().zip(&calls) {
+            results.push(match plan {
                 Ok(said) => Ok((said.clone(), false)),
-                Err((t, k, max)) => read(t, call, *k, *max),
-            })
-            .collect();
+                Err(_) if p.tools.is_empty() => Ok((STEP_NO_MORE.into(), false)),
+                Err((t, k)) => {
+                    // A tool's own budget must fit; one past `STEP_RESULT_TOKENS` gets what is left.
+                    let want = u64::from(t.tool.spec().max_result_tokens);
+                    let room = (context_tokens as u64).saturating_sub(taken + RESULT_FRAME);
+                    let (max, fits) = match want > u64::from(STEP_RESULT_TOKENS) {
+                        true => {
+                            let share = (context_tokens / STEP_RESULT_SHARE) as u64;
+                            let max = room
+                                .min(STEP_RESULT_TOKENS.into())
+                                .min(share.max(STEP_MIN_RESULT));
+                            (max, max >= STEP_MIN_RESULT)
+                        }
+                        false => (want, want <= room),
+                    };
+                    match fits {
+                        false => {
+                            p.tools.clear();
+                            Ok((STEP_NO_MORE.into(), false))
+                        }
+                        true => {
+                            let read = read(t, call, *k, max as u32);
+                            if let Ok((text, _)) = &read {
+                                taken += tokens(text)? as u64 + RESULT_FRAME;
+                            }
+                            ran += 1;
+                            read
+                        }
+                    }
+                }
+            });
+        }
         let first_id = n - calls.len();
         let mut answered = Vec::new();
         for (k, (call, result)) in calls.iter().zip(results).enumerate() {
@@ -1278,6 +1351,14 @@ fn answer_with_tools(
             let call = crate::run::model_call(call, &(first_id + k).to_string());
             answered.push((call, result));
         }
+        trace(
+            &request.attempt_id,
+            serde_json::json!({"turn": turns, "text": head,
+            "usage": [answer.usage.prompt_tokens, answer.usage.completion_tokens],
+            "taken": taken, "tools_left": p.tools.len(),
+            "calls": answered.iter().map(|(c, r)| (c.name.clone(), r.chars().take(120).collect::<String>()))
+                .collect::<Vec<_>>()}),
+        );
         // The calls' turn took room the answer had, and the step's one exchange has nothing to
         // drop: the next turn writes in what is left beside the results.
         let mut used = held;
@@ -1746,6 +1827,22 @@ mod tests {
 </tool_call>"#;
 
     #[test]
+    fn a_call_written_as_the_result_is_no_result() {
+        let qwen = Some(crate::parse::Family::Qwen3);
+        assert!(looks_like_call(qwen, CALL));
+        // Its opening tag lost, as a 35B wrote five (7 Dec).
+        assert!(looks_like_call(
+            qwen,
+            "{\"name\": \"web_search\", \"arguments\": {}}\n</tool_call>\n"
+        ));
+        assert!(looks_like_call(None, "{\"name\": \"x\"}</tool_call>"));
+        assert!(!looks_like_call(
+            qwen,
+            "Prices run $45-55k; see https://example.com/a."
+        ));
+    }
+
+    #[test]
     fn a_step_keeps_a_quarter_free_and_answers_in_what_its_prompt_leaves() {
         // The app's 8k step: half the context is the answer's most, a quarter is kept for it.
         assert_eq!(answer_reserve(4096, 8192), 2048);
@@ -1823,15 +1920,16 @@ mod tests {
     }
 
     #[test]
-    fn the_cap_counts_calls_to_names_never_offered() {
-        let mut script = vec![EDIT; STEP_CALLS + 1];
+    fn the_cap_counts_refused_calls_half() {
+        // A refused call runs nothing, so it counts half: twice the cap of them ends the calls.
+        let mut script = vec![EDIT; 2 * STEP_CALLS + 1];
         script.push("done");
         let (output, turns, ..) = step(script);
         assert!(output.unwrap().contains("done"));
-        assert_eq!(turns.len(), STEP_CALLS + 2);
+        assert_eq!(turns.len(), 2 * STEP_CALLS + 2);
         let last = turns.last().unwrap();
         assert_eq!(last, &(vec![], Some(STEP_NO_MORE.to_owned())));
-        let (output, ..) = step(vec![EDIT; STEP_CALLS + 2 + STEP_LATE_CALLS]);
+        let (output, ..) = step(vec![EDIT; 2 * STEP_CALLS + 2 + STEP_LATE_CALLS]);
         assert!(output.unwrap_err().contains("kept calling tools"));
     }
 
@@ -1895,6 +1993,20 @@ mod tests {
         assert_eq!(said[3], "wiki__ask says hi");
         assert_eq!(said[4], STEP_NO_URL);
         assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn a_turns_calls_take_the_room_their_results_do_not_their_budgets() {
+        // Four searches in one turn, each up to a quarter of the 4096 window (1024 tokens), but
+        // each answering a few: all four run, where reserving each one's budget ran three.
+        let search = r#"<tool_call>
+{"name": "web_search", "arguments": {}}
+</tool_call>"#;
+        let turn: &'static str = Box::leak(search.repeat(4).into_boxed_str());
+        let (out, turns, calls, effects) = step(vec![turn, "done"]);
+        assert_eq!(out.as_deref(), Ok("done"));
+        assert_eq!((calls, effects), (4, 4));
+        assert!(!turns[1].1.as_deref().unwrap().contains(STEP_NO_MORE));
     }
 
     #[test]
