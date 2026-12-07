@@ -198,6 +198,55 @@ pub(crate) const SEARCHED: &str = "\n\n_Searched the files in ";
 /// question._"): `run` finds the partial read by it, so it is the note's whole fixed wording.
 pub const PARTS_READ: &str = " parts, those that best match the question._";
 
+/// The note under an answer from a chat's documents read by parts (E8): the pages its pieces came
+/// from, "_Read pp. 3, 12 and 40-41 of 120._", each document's letter first when there are several
+/// ("_Read A pp. 3-4 of 12; B p. 40 of 98._"), so the person knows the rest was not read. `None`
+/// when no piece read has pages: a Markdown or Word file has none.
+fn pages_read(
+    chosen: &[(usize, Option<f64>)],
+    g: &Gathered,
+    docs: &[folio::Doc],
+) -> Option<String> {
+    let mut read: BTreeMap<&Path, BTreeSet<usize>> = BTreeMap::new();
+    for c in chosen.iter().filter_map(|&(i, _)| g.chunks.get(i)) {
+        let last = c.line + u32::try_from(c.text.lines().count().max(1) - 1).unwrap_or(0);
+        if let (Some(a), Some(b)) = (g.page(&c.file, c.line), g.page(&c.file, last)) {
+            read.entry(c.file.as_path()).or_default().extend(a..=b);
+        }
+    }
+    let mut parts: Vec<(String, String)> = Vec::new();
+    for (file, pages) in read {
+        let name = slashed(file);
+        let letter = (docs.len() > 1)
+            .then(|| docs.iter().find(|d| d.name == name).map(folio::Doc::letter))
+            .flatten();
+        let mut runs: Vec<String> = Vec::new();
+        let mut pages = pages.into_iter().peekable();
+        while let Some(start) = pages.next() {
+            let mut end = start;
+            while pages.next_if_eq(&(end + 1)).is_some() {
+                end += 1;
+            }
+            runs.push(match end > start {
+                true => format!("{start}-{end}"),
+                false => start.to_string(),
+            });
+        }
+        let several = runs.len() > 1 || runs[0].contains('-');
+        let listed = match runs.split_last() {
+            Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+            _ => runs.join(""),
+        };
+        let total = g.pages.get(file).map_or(0, Vec::len);
+        let p = if several { "pp." } else { "p." };
+        let at = letter.map(|l| format!("{l} ")).unwrap_or_default();
+        parts.push((at.clone(), format!("{at}{p} {listed} of {total}")));
+    }
+    parts.sort();
+    let parts: Vec<String> = parts.into_iter().map(|(_, p)| p).collect();
+    (!parts.is_empty()).then(|| format!("_Read {}._", parts.join("; ")))
+}
+
 /// The start of the note under `NOT_FOUND` when the answer was withheld for a name it lacks.
 pub const WITHHELD: &str = "An answer was withheld";
 
@@ -2296,6 +2345,8 @@ impl AskDocs {
                 chosen.len(),
                 gathered.chunks.len()
             ));
+        } else if !docs.is_empty() && chosen.len() < gathered.chunks.len() {
+            notes.extend(pages_read(&chosen, &gathered, docs));
         }
         notes.extend(unread(&gathered));
         // On a chat's documents read by parts (`docs`), the answer cites pages as the chat's own
@@ -3382,6 +3433,43 @@ impl crate::tool::Tool for DocsTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// E8: a found answer on documents read by parts names the pages read, in runs, each
+    /// document's letter first when there are several; a file without pages adds none.
+    #[test]
+    fn a_partial_read_names_its_pages() {
+        let chunk = |file: &str, line: u32, text: &str| Chunk {
+            file: file.into(),
+            line,
+            heading: Arc::from([]),
+            start: 0,
+            text: text.into(),
+        };
+        // Page starts: lines 1, 11, 21, 31 and 41 (five pages) and 1, 6 (two).
+        let mut g = Gathered::default();
+        g.pages.insert("a.pdf".into(), vec![1, 11, 21, 31, 41]);
+        g.pages.insert("b.pdf".into(), vec![1, 6]);
+        g.chunks = vec![
+            chunk("a.pdf", 2, "one\n"),
+            chunk("a.pdf", 19, "two\nthree\nfour\nfive\n"),
+            chunk("a.pdf", 41, "six\n"),
+            chunk("b.pdf", 7, "seven\n"),
+            chunk("notes.md", 1, "eight\n"),
+            chunk("a.pdf", 33, "unread\n"),
+        ];
+        let doc = |i, name: &str| folio::source::doc(i, name, "sha", folio::Rep::Pdf, "x".into());
+        let docs = [doc(0, "a.pdf"), doc(1, "b.pdf")];
+        let chosen = |at: &[usize]| at.iter().map(|&i| (i, None)).collect::<Vec<_>>();
+        assert_eq!(
+            pages_read(&chosen(&[3, 1, 0, 2, 4]), &g, &docs).as_deref(),
+            Some("_Read A pp. 1-3 and 5 of 5; B p. 2 of 2._")
+        );
+        assert_eq!(
+            pages_read(&chosen(&[0, 2]), &g, &docs[..1]).as_deref(),
+            Some("_Read pp. 1 and 5 of 5._")
+        );
+        assert_eq!(pages_read(&chosen(&[4]), &g, &docs), None);
+    }
 
     /// P9: a piece cut inside a table names the table's header row after its headings, so its
     /// rows keep their columns; the piece that holds the header row, and text after the table,
