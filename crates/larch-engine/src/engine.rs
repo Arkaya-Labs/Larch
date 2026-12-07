@@ -1975,7 +1975,12 @@ impl Loaded {
             .model
             .as_ref()
             .map_or((0, 0), |m| m.stream_pool_want());
-        let graphs_on = cfg.values[knob_id::DECODE_GRAPHS as usize] != 0.0;
+        // A load that records its routes runs eagerly: a replayed decode step records nothing, and
+        // a histogram of prompts alone cost m18 W4@8 18.6 % on the 5070 Ti (generated tokens route
+        // to other experts).
+        // ponytail: write the routes into the route log inside the graphs if a recording's speed matters.
+        let recording = partial.model.as_ref().is_some_and(|m| m.records_routes());
+        let graphs_on = cfg.values[knob_id::DECODE_GRAPHS as usize] != 0.0 && !recording;
         let paid = weights
             .as_ref()
             .is_some_and(|w| w.ledger.lock().expect("load ledger").graphs_paid);
