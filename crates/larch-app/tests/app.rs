@@ -2276,7 +2276,7 @@ fn a_chat_starts_with_nothing_attached_and_keeps_what_is_attached_to_it() {
     assert!(app.attachments(&id).unwrap().is_empty());
     let papers = dir.0.join("papers-ml");
     fs::create_dir(&papers).unwrap();
-    for name in ["a.md", "b.txt", "c.docx"] {
+    for name in ["a.md", "b.txt", "c.pages"] {
         fs::write(papers.join(name), "text").unwrap();
     }
     let real = fs::canonicalize(&papers).unwrap().display().to_string();
@@ -2326,6 +2326,41 @@ fn a_chat_starts_with_nothing_attached_and_keeps_what_is_attached_to_it() {
     assert!(app.attachments(&id).unwrap().is_empty());
 }
 
+/// E1: an attached document is read at once, on a thread of its own, before any question: its
+/// chip says so and the chat's record already gives it its letter.
+#[test]
+fn an_attached_document_is_read_before_any_question() {
+    use larch_app::contract::DocState;
+    let dir = Temp::new();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let app = App::new(dir.0.clone(), CPU, move |e| {
+        let _ = tx.send(e);
+    })
+    .unwrap();
+    let id = app.new_chat(None).unwrap();
+    let lease = dir.0.join("lease.md");
+    fs::write(&lease, "Rent is $1,200 a month.\n").unwrap();
+    app.attach(&id, lease.to_str().unwrap()).unwrap();
+    let end = Instant::now() + DEADLINE;
+    let said = loop {
+        let left = end.saturating_duration_since(Instant::now());
+        if let Event::Chat {
+            id: chat,
+            event: ChatEvent::Documents { state, text },
+        } = rx.recv_timeout(left).unwrap()
+        {
+            break (chat, state, text);
+        }
+    };
+    assert_eq!(
+        said,
+        (id.clone(), DocState::Prepared, "Ready to ask".into())
+    );
+    let record = larch_agent::folio::source::load(&dir.0, &id).unwrap();
+    assert_eq!(record.len(), 1);
+    assert_eq!(record[0].letter, "A");
+}
+
 #[test]
 fn detaching_a_file_forgets_what_the_chat_read_of_it_and_deleting_the_chat_its_record() {
     use larch_agent::folio::{source, store};
@@ -2338,7 +2373,7 @@ fn detaching_a_file_forgets_what_the_chat_read_of_it_and_deleting_the_chat_its_r
     app.attach(&id, file.to_str().unwrap()).unwrap();
     // What a turn on the file leaves: its text in the extract cache and the chat's record.
     let stop = std::sync::atomic::AtomicBool::new(false);
-    let doc = store(&dir.0, &id, "lease.md", &real, &stop)
+    let doc = store(&dir.0, &id, "lease.md", &real, &stop, None)
         .unwrap()
         .unwrap();
     let stamp = source::Stamp::of(&fs::metadata(&real).unwrap()).unwrap();

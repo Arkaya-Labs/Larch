@@ -5543,22 +5543,22 @@ fn a_folder_attached_mid_chat_is_read_by_the_next_question_about_the_files() {
 fn a_folder_without_readable_files_is_the_answer_with_what_to_do() {
     let fake = Fake::new(32768);
     let mut agent = fake.agent();
-    fs::write(fake.files().join("lease.docx"), "PK").unwrap();
+    fs::write(fake.files().join("lease.pages"), "PK").unwrap();
     fake.say(&call("ask_docs", json!({"question": "what is the rent?"})));
     fake.say("A model step would say this.");
     let got = events(agent.turn("what is the rent?").unwrap());
     assert_eq!(names(&got), ["call", "result", "text", "done"], "{got:?}");
     let folder = shown(fake.files().parent().unwrap(), "files");
     let answer = format!(
-        "I can read .pdf, .md and .txt files. Attach a folder or files of those types, then ask \
-         again.{}",
+        "I can read .pdf, .docx, .md and .txt files. Attach a folder or files of those types, \
+         then ask again.{}",
         folder_line(&fake)
     );
     assert_eq!(text(&got), answer);
     // The first line is the model's, in the tool message; the user neither sees nor hears it.
     let history = agent.history();
     let [result, reply] = history.last_chunk::<2>().unwrap();
-    let head = format!("No readable files in {folder} (saw: .docx)\n\n[agent] ");
+    let head = format!("No readable files in {folder} (saw: .pages)\n\n[agent] ");
     assert!(result.content.starts_with(&head), "{}", result.content);
     assert_eq!(reply.content, answer);
     // No free step: the files were not read, so the model has nothing to answer from.

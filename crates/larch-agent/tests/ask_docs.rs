@@ -156,11 +156,15 @@ fn a_changed_pdf_misses_the_cache() {
 #[test]
 fn the_first_line_says_why_nothing_was_read() {
     let tmp = tempfile::tempdir().unwrap();
-    let docx = concat!(env!("CARGO_MANIFEST_DIR"), "/../../bench/agent/docs-docx");
-    let g = gather(&ctx(tmp.path(), Path::new(docx)), docx).unwrap();
+    let others = folder(
+        tmp.path(),
+        &[("lease.pages", "x"), ("questions.json", "[]")],
+    );
+    let others = others.to_str().unwrap();
+    let g = gather(&ctx(tmp.path(), Path::new(others)), others).unwrap();
     assert_eq!(
-        head(&g, docx),
-        format!("No readable files in {docx} (saw: .docx, .json)")
+        head(&g, others),
+        format!("No readable files in {others} (saw: .json, .pages)")
     );
     let empty = tmp.path().join("empty");
     fs::create_dir(&empty).unwrap();
@@ -171,6 +175,21 @@ fn the_first_line_says_why_nothing_was_read() {
     let scan = scan.to_str().unwrap();
     let g = gather(&ctx(tmp.path(), Path::new(scan)), scan).unwrap();
     assert_eq!(head(&g, scan), "No text in scan-passport.pdf");
+}
+
+/// A Word document is read as its paragraphs, so a lease saved from Word answers as its PDF does
+/// (bench/agent/docs-docx, whose one question said "no files" before).
+#[test]
+fn a_word_document_is_read_as_its_paragraphs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let docx = concat!(env!("CARGO_MANIFEST_DIR"), "/../../bench/agent/docs-docx");
+    let g = gather(&ctx(tmp.path(), Path::new(docx)), docx).unwrap();
+    assert_eq!(head(&g, docx), "Read 1 file (0 pdf, 0 md, 0 txt, 1 docx)");
+    let text = &g.texts[Path::new("lease-alder-street.docx")];
+    assert_eq!(
+        text.lines().next(),
+        Some("Monthly rent: $1,850, due on the first day of each month.")
+    );
 }
 
 #[test]
@@ -2499,7 +2518,7 @@ fn a_folder_without_documents_says_so() {
     let folder = folder(tmp.path(), &[("scan.pdf", "%PDF-1.4\n")]);
     let run = ask_rent(tmp.path(), &folder);
     let note = format!(
-        "_No .pdf, .md or .txt file was read from {}._",
+        "_No .pdf, .docx, .md or .txt file was read from {}._",
         folder.display()
     );
     assert_eq!(run.markdown, format!("{NOT_FOUND}\n\n{note}"));

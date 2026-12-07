@@ -178,8 +178,8 @@ pub const MAX_FILE_BYTES: u64 = 64 << 20;
 /// The character between a PDF's pages in `text_of`'s text: pdftotext's, which every reader here gives.
 pub const PAGE_BREAK: char = '\u{c}';
 
-/// Files a folder gives: papers and plain text.
-const EXTENSIONS: [&str; 5] = ["pdf", "txt", "md", "tex", "text"];
+/// Files a folder gives: papers, Word documents and plain text.
+const EXTENSIONS: [&str; 6] = ["pdf", "docx", "txt", "md", "tex", "text"];
 
 /// Every reader's system prompt; the user's focus, when given, follows it.
 pub const READER_SYSTEM: &str = "You read one research paper, essay, article or other long \
@@ -339,7 +339,8 @@ const PDFTOTEXT_LIMIT: Duration = Duration::from_secs(60);
 
 /// The text of `file`: a PDF through poppler's `pdftotext` when it is installed, else the
 /// built-in reader, then macOS's PDFKit, each page followed by a form feed as pdftotext gives
-/// it; any other file as UTF-8 (lossy). `stop` ends `pdftotext` and PDFKit.
+/// it; a Word document (`.docx`) as `docx_text` reads it; any other file as UTF-8 (lossy).
+/// `stop` ends `pdftotext`, PDFKit and the Word readers.
 pub fn text_of(file: &Path, stop: &AtomicBool) -> Result<String, String> {
     text_in(file, &bytes_of(file)?, stop)
 }
@@ -367,10 +368,140 @@ pub(crate) fn is_pdf(file: &Path, bytes: &[u8]) -> bool {
             .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
 }
 
+/// Whether `file` is a Word document, by its extension: one without it is read as text.
+pub(crate) fn is_docx(file: &Path) -> bool {
+    (file.extension().and_then(|e| e.to_str())).is_some_and(|e| e.eq_ignore_ascii_case("docx"))
+}
+
+/// The text of the Word document `file`: macOS's `textutil` reads it on a Mac; elsewhere, or
+/// when it fails, the body's XML from the archive, through `unzip` or (Windows 10 and later, and
+/// macOS) `tar`, which Rust turns into lines (`docx_lines`). No page breaks: Word sets its pages
+/// when it lays a document out, and the file does not keep them.
+// ponytail: the body alone, no headers, footers, footnotes or comments; read those parts too
+// when a question about one misses
+fn docx_text(file: &Path, stop: &AtomicBool) -> Result<String, String> {
+    if cfg!(target_os = "macos") {
+        let mut cmd = Command::new("textutil");
+        cmd.args(["-convert", "txt", "-stdout"]).arg(file);
+        if let Ok(out) = output_until(cmd, PDFTOTEXT_LIMIT, stop) {
+            return Ok(String::from_utf8_lossy(&out).into_owned());
+        }
+    }
+    let mut unzip = Command::new("unzip");
+    crate::tool::no_window(&mut unzip)
+        .arg("-p")
+        .arg(file)
+        .arg("word/document.xml");
+    let mut tar = Command::new("tar");
+    crate::tool::no_window(&mut tar)
+        .arg("-xOf")
+        .arg(file)
+        .arg("word/document.xml");
+    let mut last = String::new();
+    for cmd in [unzip, tar] {
+        match output_until(cmd, PDFTOTEXT_LIMIT, stop) {
+            Ok(xml) if !xml.is_empty() => return Ok(docx_lines(&String::from_utf8_lossy(&xml))),
+            Ok(_) => last = "the file holds no Word document body".into(),
+            Err(e) => last = e,
+        }
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+    }
+    Err(format!("cannot read this Word document: {last}"))
+}
+
+/// The text of a Word document's body XML (`word/document.xml`): each paragraph on a line of
+/// its own, a table's row on one line with a tab between its cells, as `textutil` gives them.
+/// Only text runs count, so field codes and deleted text are left out.
+fn docx_lines(xml: &str) -> String {
+    let (mut out, mut rest, mut in_text, mut cells) = (String::new(), xml, false, 0usize);
+    while let Some(open) = rest.find('<') {
+        if in_text {
+            out.push_str(&unescape(&rest[..open]));
+        }
+        let Some(close) = rest[open..].find('>') else {
+            break;
+        };
+        let tag = &rest[open + 1..open + close];
+        rest = &rest[open + close + 1..];
+        let name = tag
+            .split(|c: char| c.is_whitespace() || c == '/')
+            .find(|n| !n.is_empty());
+        match (tag.starts_with('/'), name.unwrap_or("")) {
+            (false, "w:t") => in_text = !tag.ends_with('/'),
+            (true, "w:t") => in_text = false,
+            (false, "w:tab") => out.push('\t'),
+            (false, "w:br" | "w:cr") => out.push('\n'),
+            (false, "w:tc") => cells += 1,
+            (true, "w:tc") => {
+                cells = cells.saturating_sub(1);
+                // The space after the cell's last paragraph.
+                if out.ends_with(' ') {
+                    out.pop();
+                }
+                out.push('\t');
+            }
+            (true, "w:tr") => {
+                // The tab after the row's last cell.
+                out.pop();
+                out.push('\n');
+            }
+            (true, "w:p") => out.push(if cells > 0 { ' ' } else { '\n' }),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// `text` with XML's five named entities and its character references replaced.
+fn unescape(text: &str) -> String {
+    if !text.contains('&') {
+        return text.to_owned();
+    }
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let Some(end) = rest.find(';') else {
+            break;
+        };
+        let entity = &rest[1..end];
+        let c = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            _ => (entity.strip_prefix("#x").or(entity.strip_prefix("#X")))
+                .map(|h| u32::from_str_radix(h, 16))
+                .or_else(|| entity.strip_prefix('#').map(str::parse))
+                .and_then(Result::ok)
+                .and_then(char::from_u32),
+        };
+        match c {
+            Some(c) => {
+                out.push(c);
+                rest = &rest[end + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// `text_of` for `file`, whose bytes `bytes_of` read.
 // ponytail: the built-in reader runs in this thread and does not see `stop`; its input is at
 // most MAX_FILE_BYTES. Move it to a child process if a stop ever waits on it.
 pub(crate) fn text_in(file: &Path, bytes: &[u8], stop: &AtomicBool) -> Result<String, String> {
+    if is_docx(file) {
+        return docx_text(file, stop);
+    }
     if !is_pdf(file, bytes) {
         return Ok(String::from_utf8_lossy(bytes).into_owned());
     }
@@ -1875,6 +2006,27 @@ fn add(data: &Path, chat: &str, read: &Added, stop: &AtomicBool) -> Result<Doc, 
 
 #[cfg(test)]
 mod tests {
+
+    /// Paragraphs are lines, a table's row is one line with its cells apart, entities read as
+    /// their characters, and a field's code and deleted words are left out.
+    #[test]
+    fn a_word_documents_body_reads_as_lines() {
+        let xml = concat!(
+            r#"<?xml version="1.0"?><w:document><w:body>"#,
+            r#"<w:p><w:pPr><w:tabs/></w:pPr><w:r><w:t>Rent</w:t></w:r><w:r><w:tab/>"#,
+            r#"<w:t xml:space="preserve"> $1,850 &amp; "fees" &#x2014; due</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:instrText> PAGE </w:instrText><w:delText>old</w:delText>"#,
+            r#"<w:t>Kept</w:t><w:br/><w:t>after a break</w:t></w:r></w:p>"#,
+            r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Fee</w:t></w:r></w:p></w:tc>"#,
+            r#"<w:tc><w:p><w:r><w:t>$75</w:t></w:r></w:p><w:p><w:r><w:t>late</w:t></w:r></w:p>"#,
+            r#"</w:tc></w:tr></w:tbl><w:p><w:r><w:t>Last &lt;line&gt;</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        assert_eq!(
+            super::docx_lines(xml),
+            "Rent\t $1,850 & \"fees\" \u{2014} due\nKept\nafter a break\nFee\t$75 late\nLast <line>\n"
+        );
+    }
 
     /// An AES-256 (R6) file with an empty user password, as manuals ship: the load decrypts it,
     /// and its text reads once, not decrypted twice into an error.

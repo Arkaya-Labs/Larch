@@ -120,16 +120,18 @@ pub const NO_READABLE: &str = "No readable files in ";
 pub const NO_MATCH: &str = "No files match ";
 
 /// What follows `NO_READABLE` or `NO_MATCH`: what the user can do.
-const ATTACH_DOCS: &str = "I can read .pdf, .md and .txt files. Attach a folder or files of \
-those types, then ask again.";
+const ATTACH_DOCS: &str = "I can read .pdf, .docx, .md and .txt files. Attach a folder or files \
+of those types, then ask again.";
 
-/// What follows `NO_TEXT`: what the user can do.
-const ATTACH_TEXT: &str = "I found no text in these PDFs: they look like scans, or locked or \
+/// What follows `NO_TEXT`: what the user can do. A Word document gives no text only when it is
+/// empty or damaged, or when this machine has none of `read_papers::docx_text`'s readers.
+const ATTACH_TEXT: &str = "I found no text in these files: they look like scans, or locked or \
 damaged files, which I can't read yet. Attach a copy with text (a searchable PDF, .md or .txt), \
 then ask again.";
 
 /// The first line of ask_docs's result for `g`, gathered from `folder`: `Read N files (k pdf, m
-/// md, j txt)`, with `; no text in a.pdf` after it when a PDF gave none; else `No text in a.pdf`,
+/// md, j txt)`, with `, d docx` in the brackets when it read Word documents and `; no text in
+/// a.pdf` after it when a PDF gave none; else `No text in a.pdf`,
 /// `No readable files in <folder> (saw: .docx)`, `No readable files in <folder> (3 skipped)` when
 /// documents were there but not read, or `No files match <folder>`.
 pub fn head(g: &Gathered, folder: &str) -> String {
@@ -163,6 +165,10 @@ pub fn head(g: &Gathered, folder: &str) -> String {
         n(".md"),
         n(".txt")
     );
+    // After the three counts the bench and older chats read, and only when there are any.
+    if n(".docx") > 0 {
+        line.insert_str(line.len() - 1, &format!(", {} docx", n(".docx")));
+    }
     if !blank.is_empty() {
         line.push_str(&format!("; no text in {blank}"));
     }
@@ -617,8 +623,9 @@ pub struct Chunk {
     pub line: u32,
     /// The titles of the `#` headings the chunk's first line is under, outermost first; a
     /// heading the chunk starts with is one of them. A PDF's chunk has the one section heading
-    /// it is under (`under_headings`). Each is at most `HEADING_BYTES`, and the
-    /// chunks under the same headings share one list.
+    /// it is under (`under_headings`). A chunk that starts inside a Markdown table ends the list
+    /// with the table's header row (`table_head`, P9), so its rows keep their column names. Each
+    /// is at most `HEADING_BYTES`, and the chunks under the same headings share one list.
     pub heading: Arc<[String]>,
     /// The byte of the file the chunk starts at.
     pub start: usize,
@@ -665,9 +672,9 @@ pub struct Gathered {
     /// notes under `rank_pages` would give most of 7 slots to files that only share a word with
     /// the question. Fetched pages, each found for the question, go through `rank_pages`.
     pub folder: bool,
-    /// The extensions of the files `gather` saw and does not read, such as `.docx`.
+    /// The extensions of the files `gather` saw and does not read, such as `.pages`.
     pub others: BTreeSet<String>,
-    /// PDFs that gave no text: a scan, or a file the reader could not open.
+    /// PDFs and Word documents that gave no text: a scan, or a file the reader could not open.
     pub blank: Vec<PathBuf>,
     /// `.md` and `.txt` files over `MAX_FILE_BYTES`, which are not read (counted in `skipped`
     /// too): the notes name them.
@@ -742,8 +749,8 @@ pub fn with_pages(markdown: &str, facts: &Facts, g: &Gathered) -> String {
     .0
 }
 
-/// Every `.pdf`, `.md` and `.txt` file under `folder` (or `folder` itself when it is one such
-/// file), hidden ones skipped, cut into chunks of at most `CHUNK_BYTES`. The folder must resolve inside an allowed folder, which is checked before
+/// Every `.pdf`, `.docx`, `.md` and `.txt` file under `folder` (or `folder` itself when it is one
+/// such file), hidden ones skipped, cut into chunks of at most `CHUNK_BYTES`. The folder must resolve inside an allowed folder, which is checked before
 /// anything is read, and so must each file: a link can lead out. The agent's own folder in the
 /// data folder is left out wherever it is. A file or subfolder that cannot be read is counted, not
 /// an error. The walk stops after `MAX_ENTRIES` entries, and `stopped` says so.
@@ -833,7 +840,7 @@ fn gather_until(
             None => {
                 gathered.skipped += 1;
                 let path = root.join(&rel);
-                if extension(&path).is_some_and(|e| e != ".pdf")
+                if extension(&path).is_some_and(|e| e != ".pdf" && e != ".docx")
                     && fs::metadata(&path).is_ok_and(|m| m.len() > MAX_FILE_BYTES)
                 {
                     gathered.oversized.push(rel);
@@ -948,8 +955,9 @@ pub(crate) fn scope(ctx: &ToolCtx, root: &Path) -> (Vec<PathBuf>, Option<PathBuf
 }
 
 /// The text of the file at `path`, if it is `visible`, a document (`is_doc`), and a plain file
-/// of at most `MAX_FILE_BYTES` (a PDF: read_papers' cap) that reads; `Some(None)` for a PDF that
-/// gives no text. A PDF past the `pdfs` left, or stopped, is not read.
+/// of at most `MAX_FILE_BYTES` (a PDF or Word document: read_papers' cap) that reads;
+/// `Some(None)` for one of those that gives no text. One past the `pdfs` left, or stopped, is not
+/// read: a Word document is extracted and cached as a PDF is (`pdf_text`), and counts as one.
 fn read(
     ctx: &ToolCtx,
     bases: &[PathBuf],
@@ -959,7 +967,7 @@ fn read(
     pdfs: &mut usize,
 ) -> Option<Option<String>> {
     let (real, meta) = visible(ctx, bases, path, data)?;
-    let pdf = extension(&real).is_some_and(|e| e == ".pdf");
+    let pdf = extension(&real).is_some_and(|e| e == ".pdf" || e == ".docx");
     let cap = if pdf {
         read_papers::MAX_FILE_BYTES
     } else {
@@ -1075,8 +1083,8 @@ fn walk(
     Ok(())
 }
 
-/// Whether `folder` is a folder of papers: everything in it that is not hidden is a `.pdf`, `.md`
-/// or `.txt` file, no subfolder. A repo or a folder of notes and code is not one, whatever
+/// Whether `folder` is a folder of papers: everything in it that is not hidden is a `.pdf`,
+/// `.docx`, `.md` or `.txt` file, no subfolder. A repo or a folder of notes and code is not one, whatever
 /// README it holds.
 pub(crate) fn papers_folder(folder: &Path) -> bool {
     let Ok(entries) = fs::read_dir(folder) else {
@@ -1096,13 +1104,13 @@ pub(crate) fn papers_folder(folder: &Path) -> bool {
     any
 }
 
-/// Whether the path names a `.pdf`, `.md` or `.txt` file.
+/// Whether the path names a `.pdf`, `.docx`, `.md` or `.txt` file.
 fn is_doc(path: &Path) -> bool {
     extension(path).is_some_and(|e| DOCS.contains(&e.as_str()))
 }
 
 /// The documents ask_docs reads, as the first line of its result counts them.
-const DOCS: [&str; 3] = [".pdf", ".md", ".txt"];
+const DOCS: [&str; 4] = [".pdf", ".docx", ".md", ".txt"];
 
 /// Whether the file is hidden: its name starts with `.`, or macOS or Windows marks it hidden in
 /// `meta`, as they mark ~/Library and AppData, where the agent's own data lives.
@@ -1210,15 +1218,36 @@ pub(crate) fn split_at(file: &Path, text: &str, cap: usize) -> Vec<Chunk> {
                 }
             }
             read = read.max(first);
+            let heading = match table_head(text, start) {
+                Some(head) => titles.iter().cloned().chain([head]).collect(),
+                None => Arc::clone(&titles),
+            };
             Chunk {
                 file: file.into(),
                 line,
-                heading: Arc::clone(&titles),
+                heading,
                 start,
                 text: text[start..end].into(),
             }
         })
         .collect()
+}
+
+/// The header row of the Markdown table whose rows run up to `start` and on from it: a piece cut
+/// inside a table (P9). Its rows alone were numbers without their columns' names, which a worker
+/// and the ranking read as the header (cut-chunk tables lost table questions in arXiv 2604.12047).
+/// The first row of the run, at most `HEADING_BYTES`; `None` when `start` begins no row of a
+/// table that began before it.
+fn table_head(text: &str, start: usize) -> Option<String> {
+    let row = |l: &str| l.trim_start().starts_with('|');
+    if !text[start..].lines().next().is_some_and(row) {
+        return None;
+    }
+    let head = (text[..start].lines().rev())
+        .take_while(|l| row(l))
+        .last()?
+        .trim();
+    Some(head[..head.floor_char_boundary(HEADING_BYTES)].to_owned())
 }
 
 /// Gives each of a PDF's `chunks` (`split` of `text`) the section heading it is under, as a
@@ -2147,7 +2176,7 @@ impl Skill for AskDocs {
         SkillSpec {
             name: NAME.into(),
             description:
-                "Answers a question from the .pdf, .md and .txt files in a folder, citing \
+                "Answers a question from the .pdf, .docx, .md and .txt files in a folder, citing \
                           file:line for each fact."
                     .into(),
             tools: Vec::new(),
@@ -2245,7 +2274,7 @@ impl AskDocs {
         };
         if gathered.files == 0 {
             notes.push(format!(
-                "_No .pdf, .md or .txt file was read from {}._",
+                "_No .pdf, .docx, .md or .txt file was read from {}._",
                 input.folder
             ));
         } else if gathered.chunks.is_empty() {
@@ -3245,7 +3274,7 @@ pub const TOOL: &str = "ask_docs";
 /// The tool's description: a question about what the documents say goes here, a file the user
 /// names to read_file.
 const TOOL_DESCRIPTION: &str = "Answers a question about what the user's documents say, from the \
-.pdf, .md and .txt files in a folder, citing file:line for each fact. Use it for a question about the \
+.pdf, .docx, .md and .txt files in a folder, citing file:line for each fact. Use it for a question about the \
 content of the user's files; to open a file the user names, use read_file.";
 
 /// The `question` argument's description. The user's words, as they gave them: a model told
@@ -3353,6 +3382,38 @@ impl crate::tool::Tool for DocsTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// P9: a piece cut inside a table names the table's header row after its headings, so its
+    /// rows keep their columns; the piece that holds the header row, and text after the table,
+    /// do not; the text stays the file's, line for line.
+    #[test]
+    fn a_piece_cut_inside_a_table_keeps_its_header_row() {
+        let rows: String = (1..=40)
+            .map(|n| format!("| Trim {n} | {} hp | {} lb-ft |\n", 200 + n, 180 + n))
+            .collect();
+        let text = format!(
+            "# Specs\n\n| Model | Power | Torque |\n|---|---|---|\n{rows}\nAll trims are AWD.\n"
+        );
+        let chunks = split_at(Path::new("car.md"), &text, 256);
+        assert!(chunks.len() > 3, "{chunks:?}");
+        let head = "# car.md > Specs > | Model | Power | Torque |";
+        let cut: Vec<&Chunk> = (chunks.iter())
+            .filter(|c| c.text.starts_with("| Trim"))
+            .collect();
+        assert!(
+            !cut.is_empty() && cut.iter().all(|c| c.header() == head),
+            "{cut:?}"
+        );
+        assert_eq!(chunks[0].header(), "# car.md > Specs");
+        let last = chunks.last().unwrap();
+        assert!(last.text.contains("All trims are AWD."));
+        assert!(
+            !last.text.starts_with('|') || last.header() == head,
+            "{last:?}"
+        );
+        let joined: String = chunks.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(joined.replace("\n\n", "\n"), text.replace("\n\n", "\n"));
+    }
 
     /// A PDF's chunk is under the last section heading before it, as a Markdown file's is under
     /// its `#` lines; text before the first heading has none.
