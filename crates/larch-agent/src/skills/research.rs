@@ -324,7 +324,7 @@ impl Subject {
 
 /// `text`'s runs of letters and digits, in lower case, accents folded ("Citroën" is
 /// "citroen"), a possessive's "'s" dropped ("BMW's" is "bmw").
-fn words(text: &str) -> Vec<String> {
+pub(crate) fn words(text: &str) -> Vec<String> {
     let text = folded(text);
     let apostrophe = |c: char| c == '\'' || c == '\u{2019}';
     (text.split(|c: char| !(c.is_alphanumeric() || apostrophe(c))))
