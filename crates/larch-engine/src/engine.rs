@@ -55,29 +55,36 @@ use sha2::{Digest, Sha256};
 const GUESS_SPLITS: u32 = 16;
 
 /// The most guesses a check of a load with `opts` tries: `drafted` (the drafter's, see
-/// [`crate::guess::drafted`]), else `guesses`; a `recurrent` model's check holds at most
-/// [`Transformer::CHECK_ROWS`] rows.
-pub(crate) fn guess_count(opts: &EngineOptions, drafted: Option<u32>, recurrent: bool) -> u32 {
+/// [`crate::guess::drafted`]), else `guesses`, at most `most` ([`check_most`]).
+pub(crate) fn guess_count(opts: &EngineOptions, drafted: Option<u32>, most: u32) -> u32 {
     let n = match drafted {
         Some(d) => d,
         None => opts.guesses,
     };
-    let spares = match recurrent {
-        false => MAX_GUESSES,
-        true => Transformer::CHECK_ROWS - 1,
-    };
-    n.min(MAX_GUESSES).min(spares)
+    n.min(MAX_GUESSES).min(most)
+}
+
+/// The most guesses a check of `model` holds: a recurrent model's check holds at most
+/// [`Transformer::CHECK_ROWS`] rows, or [`Transformer::FOLD_ROWS`] where its checks fold.
+fn check_most(model: &dyn Model) -> u32 {
+    match (model.state_slots() > 0, model.tree_checks()) {
+        (false, _) => MAX_GUESSES,
+        (true, true) => Transformer::FOLD_ROWS - 1,
+        (true, false) => Transformer::CHECK_ROWS - 1,
+    }
 }
 
 /// The check-step graph slots a load with `opts` reserves ([`guess_count`] and one), its drafter
 /// DFlash with `block` rows or else the MTP block or plain guesses; 0 when it does not guess.
-/// [`state_spares`] of it are the spare states a recurrent model asks for.
+/// [`state_spares`] of it are the spare states a recurrent model asks for. Sized before the load
+/// knows whether its checks fold, as an unfolded recurrent model's: a folding check takes no spare,
+/// and no backend that folds captures check graphs (CPU, and Metal, which runs checks eager).
 pub(crate) fn check_spares(opts: &EngineOptions, block: Option<u32>) -> u32 {
     if !opts.guessing() {
         return 0;
     }
     let drafted = (block.is_some() || opts.mtp()).then(|| drafted(opts.drafter_guesses, block));
-    (guess_count(opts, drafted, true) + 1).min(Transformer::CHECK_ROWS)
+    (guess_count(opts, drafted, Transformer::CHECK_ROWS - 1) + 1).min(Transformer::CHECK_ROWS)
 }
 
 /// The spare states a recurrent load with `checks` [`check_spares`] asks for: one for each of its
@@ -95,7 +102,7 @@ fn guess_max(opts: &EngineOptions, loaded: &Loaded, trees: bool) -> usize {
         true => d.tree_guesses(asked),
         false => d.guesses(asked),
     });
-    guess_count(opts, drafted, loaded.model.state_slots() > 0) as usize
+    guess_count(opts, drafted, check_most(loaded.model.as_ref())) as usize
 }
 
 /// Whether a loaded model takes draft trees ([`StepBatch::tree_mask`]): a recurrent one only
@@ -13671,32 +13678,41 @@ mod tests {
         }
 
         /// Draft length from the step cost, the output unchanged throughout. Where a check costs
-        /// its rows (as on the CPU), every sequence decodes plainly: nothing tried. Where rows are nearly free, a drafter that is always right checks the most guesses
-        /// allowed and one that misses checks few; a recurrent model's checks stay within its
-        /// spare state slots.
+        /// its rows (as on the CPU), every sequence decodes plainly: nothing tried. Where rows are
+        /// nearly free, a drafter that is always right checks the most guesses allowed and one
+        /// that misses checks few; a recurrent model's checks stay within its spare state slots
+        /// where they do not fold, and hold a dense model's where they do.
         #[test]
         fn draft_length_follows_the_step_cost() {
             let reqs = prompts(0);
-            for arch in [Arch::Llama, Arch::Qwen35] {
+            for (arch, unfolded) in [
+                (Arch::Llama, false),
+                (Arch::Qwen35, false),
+                (Arch::Qwen35, true),
+            ] {
                 let (plain, _) = run(arch, false, 0, Box::new(PromptLookup), &reqs);
                 let refs = refs(&reqs, &plain);
                 let rows = Some(Costs::fixed(|d, g| (d + g) as f64));
                 let right = || Box::new(Right(refs.clone()));
-                let (out, s) = run_costs(arch, false, 8, right(), rows, &reqs);
+                let costs = |d: Box<dyn Drafter + Send>, c| {
+                    unfolded_if(unfolded, || run_costs(arch, false, 8, d, c, &reqs))
+                };
+                let (out, s) = costs(right(), rows);
                 same(&out, &plain);
                 assert!(
                     unchecked(s) && s.k[0] > 0 && s.k[0] == s.k.iter().sum::<u64>(),
                     "{s:?}"
                 );
                 let cheap = || Some(Costs::fixed(|d, g| 100.0 + (d + g) as f64));
-                let (out, hit) = run_costs(arch, false, 8, right(), cheap(), &reqs);
+                let (out, hit) = costs(right(), cheap());
                 same(&out, &plain);
-                let (out, miss) = run_costs(arch, false, 8, Box::new(Random(1)), cheap(), &reqs);
+                let (out, miss) = costs(Box::new(Random(1)), cheap());
                 same(&out, &plain);
-                let top = if arch.hybrid() { 7 } else { 8 };
+                let top = if unfolded { 7 } else { 8 };
                 let most = (1..=top).max_by_key(|&k| (hit.k[k], k)).unwrap();
-                assert_eq!(most, top, "{arch:?} {hit:?}");
-                assert!(hit.k[top + 1..].iter().all(|&n| n == 0), "{arch:?} {hit:?}");
+                assert_eq!(most, top, "{arch:?} {unfolded} {hit:?}");
+                let past = hit.k[top + 1..].iter().all(|&n| n == 0);
+                assert!(past, "{arch:?} {unfolded} {hit:?}");
                 let mean = |s: GuessStats| {
                     let n: u64 = s.k.iter().sum();
                     (s.k.iter().enumerate())
@@ -13849,8 +13865,8 @@ mod tests {
                 let mut reqs = prompts(seed);
                 reqs.push(Request::new(prompts(seed + 7)[2].prompt.clone(), 200));
                 let (plain, _) = run(arch, false, 0, Box::new(PromptLookup), &reqs);
-                // The hybrid model's 8 spare state slots bound its checks to 7 guesses.
-                for cap in if arch.hybrid() { [4, 8] } else { [0, 4] } {
+                // The hybrid's checks fold here, so they hold the full block as a dense model's.
+                for cap in [0, 4] {
                     let (out, stats) = run_dflash(arch, cap, &reqs);
                     same(&out, &plain);
                     assert!(
@@ -13930,11 +13946,8 @@ mod tests {
                 (e.sched.trees, e.sched.tree_min) = (true, 7);
                 let loaded = e.loaded.as_ref().unwrap();
                 e.sched.guess_max = guess_max(&e.opts, loaded, true);
-                let most = match arch.hybrid() {
-                    true => Transformer::CHECK_ROWS - 1,
-                    false => crate::MAX_GUESSES,
-                };
-                assert_eq!(e.sched.guess_max, most as usize, "{arch:?}");
+                // A hybrid's trees fold, so its checks hold as many rows as a dense model's.
+                assert_eq!(e.sched.guess_max, crate::MAX_GUESSES as usize, "{arch:?}");
                 let hs: Vec<_> = reqs.iter().map(|r| h.submit(r.clone()).unwrap()).collect();
                 let out = drive(&mut e, &hs);
                 same(&out, &plain);

@@ -478,6 +478,11 @@ impl Transformer {
     /// rows past the first from the step's record.
     pub const CHECK_ROWS: u32 = 8;
 
+    /// The most rows a folding check may have ([`Model::tree_checks`]): the engine's most (its last
+    /// token and 15 guesses). Its rows write no state and take no spare; its end reruns the kept
+    /// branch from the step's record, which holds every check's rows of a step.
+    pub const FOLD_ROWS: u32 = 16;
+
     /// The device bytes [`Model::alloc_checks`] adds to a load of `g` for `spares` spares (at most
     /// [`Transformer::CHECK_SLOTS`]) and its check steps' record; 0 for any other arch or no spare.
     pub fn check_bytes(g: &Gguf, c: &ModelConfig, spares: u32) -> Result<u64, LoadError> {
@@ -877,7 +882,8 @@ impl Transformer {
 
     /// [`Model::begin_check`]: a check of more than one row snapshots its first row, into a spare it
     /// takes while its sequence lives in its own slot, else into that slot, beside the other
-    /// sequences' checks of the step. `Unsupported` past [`Transformer::CHECK_ROWS`] rows, without
+    /// sequences' checks of the step. `Unsupported` past [`Transformer::CHECK_ROWS`] rows
+    /// ([`Transformer::FOLD_ROWS`] on a folding load), without
     /// a free spare or a record ([`Model::alloc_checks`]), or past the rows a step records (the
     /// checks' and one for every other sequence slot); `InvalidArg` for a slot out of range, no
     /// rows or a check on the slot not ended.
@@ -915,7 +921,11 @@ impl Transformer {
         let checked: u32 = rows + st.checks.iter().map(|c| c.rows).sum::<u32>();
         let beside = st.slots - 1 - st.checks.len() as u32;
         let recorded = st.replay.is_some() && i64::from(checked + beside) <= REPLAY_ROWS;
-        if rows > Transformer::CHECK_ROWS || (rows > 1 && !recorded) {
+        let most = match st.fold {
+            true => Transformer::FOLD_ROWS,
+            false => Transformer::CHECK_ROWS,
+        };
+        if rows > most || (rows > 1 && !recorded) {
             return Err(KError::Unsupported);
         }
         let snap = match rows > 1 && !st.fold && st.map[slot as usize] == slot {

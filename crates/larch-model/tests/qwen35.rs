@@ -877,7 +877,8 @@ fn check(run: &mut Run, at: i32, guess: &[i32], kept: usize, beside: &[Part]) ->
     out
 }
 
-/// A check step rewound to its first `kept` rows (every `kept` of every length up to 8) leaves the
+/// A check step rewound to its first `kept` rows (every `kept` of every length up to the most a
+/// check holds: [`Transformer::FOLD_ROWS`] folding, else [`Transformer::CHECK_ROWS`]) leaves the
 /// state, recurrent and conv, as those rows alone would: the logits after it match a run that never
 /// saw the other rows, bit for bit, through a second check on the rewound slot and decode steps
 /// that move it home. Checks that fold and checks that snapshot into spares alike.
@@ -902,8 +903,12 @@ fn check_rewinds(arch: Arch, name: &str, fold: bool) {
         run = run.unfolded();
     }
     assert_eq!(run.model.tree_checks(), fold, "{name}");
-    let (p, g, next) = (tokens(10, 5), tokens(8, 6), tokens(5, 7));
-    for rows in 1..=8 {
+    let most = match fold {
+        true => Transformer::FOLD_ROWS,
+        false => Transformer::CHECK_ROWS,
+    } as usize;
+    let (p, g, next) = (tokens(10, 5), tokens(most, 6), tokens(5, 7));
+    for rows in 1..=most {
         for kept in 1..=rows {
             let what = format!("{arch:?}: {rows} rows, {kept} kept");
             // Slot 1 runs only what slot 0 keeps: the prompt, the kept guesses, then the next
@@ -1911,17 +1916,26 @@ impl Tap {
     }
 }
 
-/// What a check refuses: more than [`Transformer::CHECK_ROWS`] rows, a second begin, an end without
-/// its step or with `kept` out of range; a model without recurrent state has no checks.
+/// What a check refuses: more than [`Transformer::FOLD_ROWS`] rows where checks fold, else more
+/// than [`Transformer::CHECK_ROWS`], a second begin, an end without its step or with `kept` out of
+/// range; a model without recurrent state has no checks.
 #[test]
 fn a_check_refuses_what_it_cannot_rewind() {
     let path = model_file(Arch::Qwen35, "q35-check3");
     let dev = Device::open(CPU).unwrap();
+    let mut unfolded = Run::new(&path, &dev, 1).unfolded();
     let mut run = Run::new(&path, &dev, 1);
     std::fs::remove_file(&path).unwrap();
-    let (m, s) = (&mut run.model, &run.s);
+    let (m, s) = (&mut unfolded.model, &unfolded.s);
     let most = Transformer::CHECK_ROWS;
     assert_eq!(m.begin_check(s, 0, most + 1), Err(KError::Unsupported));
+    m.begin_check(s, 0, most).unwrap();
+    let (m, s) = (&mut run.model, &run.s);
+    assert!(m.tree_checks());
+    let most = Transformer::FOLD_ROWS;
+    assert_eq!(m.begin_check(s, 0, most + 1), Err(KError::Unsupported));
+    m.begin_check(s, 0, most).unwrap();
+    m.end_check(s, 0, 1).unwrap_err();
     assert_eq!(m.begin_check(s, 1, 2), Err(KError::InvalidArg));
     assert_eq!(m.begin_check(s, 0, 0), Err(KError::InvalidArg));
     assert_eq!(m.end_check(s, 0, 1), Err(KError::InvalidArg));
