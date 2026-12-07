@@ -64,6 +64,19 @@ pub use larch_agent::code::allow::{Allowed, Decision};
 /// A save the user can undo: `{"slug","text","old","was":{"kind","source"},"created"}`.
 pub use larch_agent::memory::{Gone, Receipt};
 
+/// The money page (larch-agent's `ledger`): a month's `LedgerSummary`, each figure with the
+/// `LedgerEntryId`s of the entries behind it, each `LedgerEntry` with the `LedgerSource` line it
+/// stands on, and sums as `LedgerMoney`. Every name is the ledger's own with `Ledger` in front,
+/// as `Entry`, `Source` or `Subscription` alone would say nothing beside the window's other types.
+pub use larch_agent::ledger::{
+    Bill as LedgerBill, Cadence as LedgerCadence, Category as LedgerCategory,
+    Coverage as LedgerCoverage, Currency as LedgerCurrency, Dropped as LedgerDropped,
+    Entry as LedgerEntry, EntryId as LedgerEntryId, Kind as LedgerKind, Money as LedgerMoney,
+    Origin as LedgerOrigin, PriceChange as LedgerPriceChange, Renewal as LedgerRenewal,
+    Source as LedgerSource, Subscription as LedgerSubscription, Summary as LedgerSummary,
+    Total as LedgerTotal, Unread as LedgerUnread,
+};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Health {
