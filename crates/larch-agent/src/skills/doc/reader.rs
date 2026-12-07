@@ -414,9 +414,10 @@ impl Reader {
     ) -> Result<Answered, SkillError> {
         let r = self.reply(larch, ctx, s, docs, ask, stop, live, progress)?;
         let start = Instant::now();
-        let checked = cite::check(&r.text, docs, &map::labels(docs));
+        let sections = map::labels(docs);
+        let checked = cite::check(&r.text, docs, &sections);
         let mut notes = checked.notes;
-        notes.extend(cite::numbers(&r.text, docs, ask.question));
+        notes.extend(cite::numbers(&r.text, docs, ask.question, &sections));
         if r.text.is_empty() {
             notes.push("The model gave an empty answer.".into());
         } else if r.finish == Finish::Length {

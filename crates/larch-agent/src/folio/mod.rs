@@ -626,16 +626,17 @@ pub fn messages(
 }
 
 /// The notes under an answer to a question on `docs`: that it stopped at the token limit when
-/// `cut`, one for each quote not on the page it cites (`cite::check`), and one for the numbers no
-/// document has (`cite::numbers`), `asked` being the question the answer is to. The answer is
-/// never rewritten.
+/// `cut`, one for each quote not on the page it cites (`cite::check`), and the ones on numbers no
+/// document has or that are not on the page their sentence cites (`cite::numbers`), `asked`
+/// being the question the answer is to. The answer is never rewritten.
 pub fn notes(answer: &str, docs: &[Doc], asked: &str, cut: bool) -> Vec<String> {
     let mut notes = Vec::new();
     if cut {
         notes.push("_The answer stops at the token limit._".into());
     }
-    notes.extend(cite::check(answer, docs, &map::labels(docs)).notes);
-    notes.extend(cite::numbers(answer, docs, asked));
+    let sections = map::labels(docs);
+    notes.extend(cite::check(answer, docs, &sections).notes);
+    notes.extend(cite::numbers(answer, docs, asked, &sections));
     notes
 }
 

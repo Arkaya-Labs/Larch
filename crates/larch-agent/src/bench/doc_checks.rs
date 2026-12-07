@@ -508,7 +508,7 @@ pub fn mutations(row: &Row, docs: &BTreeMap<String, Doc>) -> Vec<Mutation> {
                 let answer = answer(form, &changed, pages);
                 let docs = std::slice::from_ref(doc);
                 let mut notes = cite::check(&answer, docs, &[]).notes;
-                notes.extend(cite::numbers(&answer, docs, &row.question));
+                notes.extend(cite::numbers(&answer, docs, &row.question, &[]));
                 out.push(Mutation {
                     id: row.id.clone(),
                     kind,
@@ -795,11 +795,11 @@ mod tests {
         );
     }
 
-    /// Today's checks, as the plan found them: an exact quote passes and a changed quote is
-    /// flagged, but in an unquoted sentence a number from another page passes, as the number check
-    /// only asks if a number is anywhere in the documents.
+    /// The checks on the mutations: an exact quote passes and a changed quote is flagged, and in
+    /// an unquoted sentence a number from another page is flagged, as the number check reads the
+    /// page the sentence cites (it passed while any page had the number: 142 of 152, 7 Dec).
     #[test]
-    fn checks_today_pass_a_number_from_another_page() {
+    fn checks_flag_a_number_from_another_page() {
         let d = doc();
         let docs = BTreeMap::from([("d".to_string(), d)]);
         let all = mutations(
@@ -814,7 +814,8 @@ mod tests {
         assert!(!flagged(Kind::Same, Form::Plain));
         assert!(flagged(Kind::Year, Form::Quoted));
         assert!(flagged(Kind::Digits, Form::Plain));
-        assert!(!flagged(Kind::OtherPageNumber, Form::Plain));
+        assert!(flagged(Kind::OtherPageNumber, Form::Plain));
+        assert!(!flagged(Kind::Cosmetic, Form::Quoted));
     }
 
     #[test]
