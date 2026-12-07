@@ -738,12 +738,12 @@ impl Mmap {
     /// there reads its own page, not a readahead window that evicts others for pages never read. A
     /// hint, ignored past the file and off unix (Windows sets it per file handle, at open).
     pub fn random(&self, range: Range<u64>) {
-        let m = &self.0;
-        if range.start >= range.end || range.end > m.len {
-            return;
-        }
         #[cfg(unix)]
         {
+            let m = &self.0;
+            if range.start >= range.end || range.end > m.len {
+                return;
+            }
             let (a, b) = (range.start / m.page, range.end.div_ceil(m.page));
             // SAFETY: whole pages inside the live read-only mapping; RANDOM only changes readahead.
             unsafe {
@@ -754,6 +754,8 @@ impl Mmap {
                 );
             }
         }
+        #[cfg(not(unix))]
+        let _ = range;
     }
 }
 
