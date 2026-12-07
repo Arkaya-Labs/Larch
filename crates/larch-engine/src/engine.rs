@@ -10127,6 +10127,30 @@ mod tests {
         );
     }
 
+    /// LARCH_EXPERT_STORE loads the SSD expert store in place of host layers: on the fake card a
+    /// layer short of the tiny hybrid MoE's weights, which takes a host layer without it, the store
+    /// at half the experts loads with none, fewer weight bytes on the device than a roomy load's,
+    /// and writes no histogram beside the model.
+    #[test]
+    fn the_expert_store_loads_in_place_of_host_layers() {
+        let (_, _, roomy, _, _) = fake_cuda_terms();
+        let short = short_card(0);
+        let hist = larch_model::Histogram::path(&fake_cuda_path(short, None));
+        let (_, _, whole, _) = fake_cuda_seats(short, |_, _| 1 << 30, None, Some(4), None);
+        crate::FAKE_STORE.set(Some(Some("0.5")));
+        let (loaded, _, n, l) = fake_cuda_seats(short, |_, _| 1 << 30, None, Some(4), None);
+        crate::FAKE_STORE.set(None);
+        drop(loaded);
+        assert!(whole > 0, "host layers without the store");
+        assert_eq!(n, 0, "a host layer beside the store");
+        assert!(
+            l.weights_on_device < roomy,
+            "{} on the device, {roomy} in a roomy load",
+            l.weights_on_device
+        );
+        assert!(!hist.exists(), "the store's load wrote a histogram");
+    }
+
     /// A plain load that keeps whole layers (no profile; or a split that does not fit, from a
     /// profile beside the model) records nothing either: no file appears or changes beside the
     /// model, so the next load plans as this one did. Only `=1` and `=2` record whole layers.

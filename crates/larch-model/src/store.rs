@@ -296,6 +296,9 @@ pub struct StoreStats {
     pub bytes: u64,
     /// The wall time of the steps' waits on reads and of their uploads, in nanoseconds.
     pub read_ns: u64,
+    /// The wall time of the whole host steps, in nanoseconds: the route's download (which waits
+    /// for the device to reach the router), the placement and [`read_ns`](Self::read_ns).
+    pub step_ns: u64,
 }
 
 /// The store: its buffer, the ids its slot steps run on, the table of a step through the temporary
@@ -566,6 +569,7 @@ impl Transformer {
             return Err(KError::InvalidArg);
         }
         let next = self.store_ahead(layer, rows);
+        let begun = Instant::now();
         let [mut v, g] = self.store_picks(s, ids, next.is_some())?;
         let n = (live * k) as usize;
         let mut state = st.state.borrow_mut();
@@ -624,6 +628,7 @@ impl Transformer {
         }
         reader.finish(needed, |i, b| s.upload(&st.buf, to[i], b))?;
         stats.read_ns += t.elapsed().as_nanos() as u64;
+        stats.step_ns += begun.elapsed().as_nanos() as u64;
         s.upload(&st.ids, 0, &v)
     }
 
@@ -650,6 +655,7 @@ impl Transformer {
         if ids.shape()[1] != i64::from(m.used) || ids.dtype() != DType::I32 {
             return Err(KError::InvalidArg);
         }
+        let begun = Instant::now();
         let [v, _] = self.store_picks(s, ids, false)?;
         let mut state = st.state.borrow_mut();
         let t = Instant::now();
@@ -672,6 +678,7 @@ impl Transformer {
         let (pieces, to) = file_pieces(&l.regions, &reads, |p, r, j| temp[p] + j * r.slice);
         reader.read(&pieces, |i, b| s.upload(&st.buf, to[i], b))?;
         stats.read_ns += t.elapsed().as_nanos() as u64;
+        stats.step_ns += begun.elapsed().as_nanos() as u64;
         stats.bytes += pieces.iter().map(|p| p.1).sum::<u64>();
         stats.temp_steps += 1;
         stats.temp_reads += reads.len() as u64;
@@ -699,6 +706,31 @@ impl Transformer {
     /// The store buffer's bytes; 0 without one.
     pub fn store_bytes(&self) -> u64 {
         self.store.as_ref().map_or(0, |st| st.buf.bytes())
+    }
+}
+
+impl Drop for Store {
+    /// Under LARCH_FIT_DIAGNOSTICS=1, what the store did over the load's life, one line.
+    fn drop(&mut self) {
+        if !std::env::var("LARCH_FIT_DIAGNOSTICS").is_ok_and(|v| v == "1") {
+            return;
+        }
+        let s = self.state.get_mut().stats;
+        eprintln!(
+            "larch_expert_store_stats,steps={},temp_steps={},hits={},misses={},reads={},temp_reads={},\
+             ahead_reads={},ahead_used={},bytes={},read_ms={},step_ms={}",
+            s.steps,
+            s.temp_steps,
+            s.hits,
+            s.misses,
+            s.reads,
+            s.temp_reads,
+            s.ahead_reads,
+            s.ahead_used,
+            s.bytes,
+            s.read_ns / 1_000_000,
+            s.step_ns / 1_000_000
+        );
     }
 }
 
