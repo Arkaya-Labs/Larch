@@ -5140,7 +5140,7 @@ mod tests {
     /// (all of it on a hybrid model, which resumes from the recurrent state parked there), and
     /// answers at temperature 0 as a server that never saw the conversation does.
     fn conversations_reuse_their_own_prompts(arch: larch_model::Arch) {
-        let hybrid = arch == larch_model::Arch::Qwen35;
+        let hybrid = arch.hybrid();
         let (larch, tokenizer) = tiny_model(arch);
         let f = Fixture::serving(larch, tokenizer);
         let all = [claude_code_steps(), mini_swe_steps(), openai_tool_steps()];
@@ -5269,6 +5269,8 @@ mod tests {
     #[test]
     fn hybrid_conversations_reuse_their_own_prompts() {
         conversations_reuse_their_own_prompts(larch_model::Arch::Qwen35);
+        // Qwen 4: its n-gram context and its sparse attention's index (in the KV pool) resume too.
+        conversations_reuse_their_own_prompts(larch_model::Arch::Qwen4);
     }
 
     /// After a burst of parallel conversations past the cap, the next request trims the idle

@@ -47,6 +47,19 @@ pub const GDN_HEAD_DIM: u64 = 32;
 pub const GDN_KERNEL: u64 = 4;
 /// Rotated dimensions per head in qwen35 and qwen35moe (partial rope).
 pub const HYBRID_ROPE_DIMS: u32 = 32;
+/// Qwen 4 (qwen4exp): hyper-connection streams and their low rank.
+pub const HC: u64 = 4;
+pub const HC_RANK: u64 = 256;
+/// Qwen 4's n-gram table: n-gram size, heads per n-gram, a head's row width (heads x width = d_model)
+/// and each head's rows.
+pub const PLE_NGRAM: u64 = 3;
+pub const PLE_PER_GRAM: u64 = 2;
+pub const PLE_DIM: u64 = 64;
+pub const PLE_ROWS: [u64; 4] = [97, 101, 103, 107];
+/// Qwen 4's sparse-attention indexer: heads, key width and block (compress ratio).
+pub const IDX_HEADS: u64 = 2;
+pub const IDX_DIM: u64 = 32;
+pub const IDX_BLOCK: u32 = 4;
 
 const TYPES: [DType; 6] = [
     DType::Q4K,
@@ -113,7 +126,225 @@ fn weights(rng: &mut Rng, t: DType, rows: u64, cols: u64, a: f32) -> Vec<u8> {
 /// DeltaNet layer, then a gated attention layer; qwen35moe's FFN is qwen3moe's plus a shared
 /// expert); `seed` the weights.
 pub fn gguf(arch: Arch, seed: u64) -> Vec<u8> {
-    build(arch, seed, false)
+    match arch {
+        // A budget of 256 blocks: dense up to 1,027 positions.
+        Arch::Qwen4 => qwen4(seed, 1024),
+        _ => build(arch, seed, false),
+    }
+}
+
+/// `file` as llama.cpp's gguf-split writes it in `parts` parts (`<stem>-0000i-of-0000n.gguf`), its
+/// tensors in order, as evenly as they divide: the first part with every key, each with the
+/// `split.*` keys.
+pub fn split(file: &[u8], parts: usize) -> Vec<Vec<u8>> {
+    let g = crate::gguf::Gguf::parse(file).expect("a GGUF");
+    let per = g.tensors.len().div_ceil(parts);
+    (0..parts)
+        .map(|i| {
+            let mut kv: Vec<(String, Value)> = match i {
+                0 => g.kv.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                _ => Vec::new(),
+            };
+            kv.push(("split.no".into(), Value::U16(i as u16)));
+            kv.push(("split.count".into(), Value::U16(parts as u16)));
+            kv.push((
+                "split.tensors.count".into(),
+                Value::I32(g.tensors.len() as i32),
+            ));
+            let tensors: Vec<_> = (g.tensors.iter().skip(i * per).take(per))
+                .map(|t| {
+                    let at = (g.data_offset + t.offset) as usize;
+                    let data = file[at..at + t.bytes as usize].to_vec();
+                    (t.name.clone(), t.dims.clone(), t.ggml_type, data)
+                })
+                .collect();
+            write(&kv, &tensors)
+        })
+        .collect()
+}
+
+/// The generated Qwen 4 (qwen4exp): [`gguf`]'s qwen35moe layers (a Gated DeltaNet layer with the
+/// n-gram table, then a gated attention layer with the sparse-attention indexer) between
+/// hyper-connection mixes of [`HC`] streams, in the converter's layout (merged qkv + z and beta +
+/// alpha, bf16 indexer and head mix, no layer or output norm); `top_k` the attention's budget in
+/// positions, a multiple of [`IDX_BLOCK`].
+pub fn qwen4(seed: u64, top_k: u32) -> Vec<u8> {
+    qwen4_with(seed, top_k, false)
+}
+
+/// [`qwen4`], with its MTP block after the trunk where `mtp` (`blk.{LAYERS}`,
+/// `nextn_predict_layers` 1): a gated attention layer with its indexer and qwen35moe's FFN (bf16
+/// routers) between its mixes, `nextn.eh_proj`, `enorm`, `hnorm` (`[hc, d]`) and its head mix
+/// (`hc_head_*`), after the n-gram table. The trunk's tensors are [`qwen4`]'s, byte for byte.
+pub fn qwen4_with(seed: u64, top_k: u32, mtp: bool) -> Vec<u8> {
+    let name = "qwen4exp";
+    let k = |key: &str| format!("{name}.{key}");
+    let u = |v: u64| Value::U32(v as u32);
+    let (ch, vd, vh) = (
+        (2 * GDN_K_HEADS + GDN_V_HEADS) * GDN_HEAD_DIM,
+        GDN_V_HEADS * GDN_HEAD_DIM,
+        GDN_V_HEADS,
+    );
+    let heads = (PLE_NGRAM - 1) * PLE_PER_GRAM;
+    let offsets: Vec<u64> = PLE_ROWS
+        .iter()
+        .scan(0, |at, &n| {
+            *at += n;
+            Some(*at - n)
+        })
+        .collect();
+    let u64s = |v: &[u64]| Value::Arr(v.iter().map(|&x| Value::U64(x)).collect());
+    let ratios = (0..LAYERS + u32::from(mtp))
+        .map(|i| {
+            Value::U32(if i % 2 == 1 || i == LAYERS {
+                IDX_BLOCK
+            } else {
+                0
+            })
+        })
+        .collect();
+    let mut kv = vec![
+        ("general.architecture".to_string(), Value::Str(name.into())),
+        (k("block_count"), Value::U32(LAYERS + u32::from(mtp))),
+        (k("context_length"), Value::U32(CTX)),
+        (k("embedding_length"), u(D)),
+        (k("attention.head_count"), u(HEADS)),
+        (k("attention.head_count_kv"), u(KV_HEADS)),
+        (k("attention.layer_norm_rms_epsilon"), Value::F32(1e-6)),
+        (k("rope.freq_base"), Value::F32(10000.0)),
+        (k("attention.key_length"), u(HEAD_DIM)),
+        (k("attention.value_length"), u(HEAD_DIM)),
+        (k("rope.dimension_count"), Value::U32(HYBRID_ROPE_DIMS)),
+        (
+            k("rope.dimension_sections"),
+            Value::Arr([6, 5, 5, 0].map(Value::I32).to_vec()),
+        ),
+        (k("full_attention_interval"), u(2)),
+        (k("ssm.conv_kernel"), u(GDN_KERNEL)),
+        (k("ssm.state_size"), u(GDN_HEAD_DIM)),
+        (k("ssm.group_count"), u(GDN_K_HEADS)),
+        (k("ssm.time_step_rank"), u(GDN_V_HEADS)),
+        (k("ssm.inner_size"), u(vd)),
+        (k("expert_count"), Value::U32(EXPERTS)),
+        (k("expert_used_count"), Value::U32(EXPERTS_USED)),
+        (k("expert_feed_forward_length"), u(EXPERT_FFN)),
+        (k("expert_shared_feed_forward_length"), u(SHARED_FFN)),
+        (k("hyper_connection.count"), u(HC)),
+        (k("hyper_connection.low_rank"), u(HC_RANK)),
+        (k("attention.indexer.head_count"), u(IDX_HEADS)),
+        (k("attention.indexer.key_length"), u(IDX_DIM)),
+        (k("attention.indexer.top_k"), Value::U32(top_k)),
+        (k("attention.compress_ratios"), Value::Arr(ratios)),
+        (k("ple.layers"), Value::Arr(vec![Value::U32(0)])),
+        (k("ple.ngram_size"), u(PLE_NGRAM)),
+        (k("ple.heads_per_ngram"), u(PLE_PER_GRAM)),
+        (k("ple.conv_kernel"), u(4)),
+        (k("ple.eos_token_id"), Value::U32(10)),
+        (k("ple.image_token_id"), Value::U32(11)),
+        (k("embedding_length_per_layer_input"), u(PLE_DIM)),
+        (
+            k("ple.layer_multipliers"),
+            u64s(&[23703573157769, 20109073645365, 8052911324071]),
+        ),
+        (k("ple.head_offsets"), u64s(&offsets)),
+        (k("ple.head_vocab_sizes"), u64s(&PLE_ROWS)),
+    ];
+    assert_eq!(heads as usize, PLE_ROWS.len());
+    if mtp {
+        kv.push((k("nextn_predict_layers"), Value::U32(1)));
+    }
+    let mut b = Builder {
+        rng: Rng(seed),
+        ty: 0,
+        tensors: Vec::new(),
+    };
+    let (qd, kvd, wide) = (HEADS * HEAD_DIM, KV_HEADS * HEAD_DIM, HC * D);
+    b.matrix("token_embd.weight".into(), u64::from(VOCAB), D);
+    for i in 0..LAYERS {
+        let n = |s: &str| format!("blk.{i}.{s}");
+        for m in ["attn", "ffn"] {
+            b.vector(n(&format!("hc_{m}_norm.weight")), wide, 1.0);
+            b.matrix(n(&format!("hc_{m}_down_inject.weight")), HC_RANK + HC, wide);
+            b.matrix(n(&format!("hc_{m}_up.weight")), wide, HC_RANK);
+        }
+        if i == 0 {
+            b.matrix(n("attn_qkv_gate.weight"), ch + vd, D);
+            b.conv(n("ssm_conv1d.weight"), ch, GDN_KERNEL);
+            b.vector(n("ssm_dt.bias"), vh, 0.5);
+            b.vector(n("ssm_a"), vh, -0.5);
+            b.f32_matrix(n("ssm_beta_alpha.weight"), 2 * vh, D);
+            b.vector(n("ssm_norm.weight"), GDN_HEAD_DIM, 1.0);
+            b.matrix(n("ssm_out.weight"), D, vd);
+            b.matrix(n("ple_key.weight"), wide, heads * PLE_DIM);
+            b.matrix(n("ple_value.weight"), D, heads * PLE_DIM);
+            for p in ["key", "query", "conv"] {
+                b.vector(n(&format!("ple_norm_{p}.weight")), wide, 1.0);
+            }
+            b.conv(n("ple_conv1d.weight"), wide, 4);
+            b.f16(&n("ple_conv1d.weight"));
+        } else {
+            b.matrix(n("attn_q.weight"), 2 * qd, D);
+            b.matrix(n("attn_k.weight"), kvd, D);
+            b.matrix(n("attn_v.weight"), kvd, D);
+            b.vector(n("attn_q_norm.weight"), HEAD_DIM, 1.0);
+            b.vector(n("attn_k_norm.weight"), HEAD_DIM, 1.0);
+            b.matrix(n("attn_output.weight"), D, qd);
+            b.f32_matrix(n("indexer.q_proj.weight"), IDX_HEADS * IDX_DIM, D);
+            b.bf16(&n("indexer.q_proj.weight"));
+            b.f32_matrix(n("indexer.k_proj.weight"), IDX_DIM, D);
+            b.bf16(&n("indexer.k_proj.weight"));
+            b.vector(n("indexer.q_norm.weight"), IDX_DIM, 1.0);
+            b.vector(n("indexer.k_norm.weight"), IDX_DIM, 1.0);
+        }
+        b.ffn(Arch::Qwen35Moe, i);
+    }
+    b.vector("output_hc_norm.weight".into(), wide, 1.0);
+    b.f32_matrix("output_hc_down.weight".into(), HC_RANK, wide);
+    b.bf16("output_hc_down.weight");
+    b.f32_matrix("output_hc_up.weight".into(), wide, HC_RANK);
+    b.bf16("output_hc_up.weight");
+    b.matrix("output.weight".into(), u64::from(VOCAB), D);
+    let rows: u64 = PLE_ROWS.iter().sum();
+    let data = weights(&mut b.rng, DType::Q8_0, rows, PLE_DIM, 1.0);
+    let ty = ggml_type(DType::Q8_0).expect("a GGML type");
+    b.tensors.push((
+        "per_layer_token_embd.weight".into(),
+        vec![PLE_DIM, rows],
+        ty,
+        data,
+    ));
+    if mtp {
+        let n = |s: &str| format!("blk.{LAYERS}.{s}");
+        for m in ["attn", "ffn"] {
+            b.vector(n(&format!("hc_{m}_norm.weight")), wide, 1.0);
+            b.matrix(n(&format!("hc_{m}_down_inject.weight")), HC_RANK + HC, wide);
+            b.matrix(n(&format!("hc_{m}_up.weight")), wide, HC_RANK);
+        }
+        b.matrix(n("attn_q.weight"), 2 * qd, D);
+        b.matrix(n("attn_k.weight"), kvd, D);
+        b.matrix(n("attn_v.weight"), kvd, D);
+        b.vector(n("attn_q_norm.weight"), HEAD_DIM, 1.0);
+        b.vector(n("attn_k_norm.weight"), HEAD_DIM, 1.0);
+        b.matrix(n("attn_output.weight"), D, qd);
+        b.f32_matrix(n("indexer.q_proj.weight"), IDX_HEADS * IDX_DIM, D);
+        b.bf16(&n("indexer.q_proj.weight"));
+        b.f32_matrix(n("indexer.k_proj.weight"), IDX_DIM, D);
+        b.bf16(&n("indexer.k_proj.weight"));
+        b.vector(n("indexer.q_norm.weight"), IDX_DIM, 1.0);
+        b.vector(n("indexer.k_norm.weight"), IDX_DIM, 1.0);
+        b.ffn(Arch::Qwen35Moe, LAYERS);
+        b.bf16(&n("ffn_gate_inp.weight"));
+        b.bf16(&n("ffn_gate_inp_shexp.weight"));
+        b.matrix(n("nextn.eh_proj.weight"), D, 2 * D);
+        b.vector(n("nextn.enorm.weight"), D, 1.0);
+        b.vector(n("nextn.hnorm.weight"), wide, 1.0);
+        b.vector(n("nextn.hc_head_norm.weight"), wide, 1.0);
+        b.f32_matrix(n("nextn.hc_head_down.weight"), HC_RANK, wide);
+        b.bf16(&n("nextn.hc_head_down.weight"));
+        b.f32_matrix(n("nextn.hc_head_up.weight"), wide, HC_RANK);
+        b.bf16(&n("nextn.hc_head_up.weight"));
+    }
+    write(&kv, &b.tensors)
 }
 
 /// [`gguf`] of a Qwen 3.5 arch with its multi-token-prediction block after the trunk, as the hybrid MoE target's
@@ -121,8 +352,13 @@ pub fn gguf(arch: Arch, seed: u64) -> Vec<u8> {
 /// arch's FFN (qwen35moe's router and shared-expert gate in bf16, as the hybrid MoE target's), `nextn.eh_proj`,
 /// `enorm`, `hnorm` and `shared_head_norm`. The trunk is [`gguf`]'s, byte for byte.
 pub fn gguf_mtp(arch: Arch, seed: u64) -> Vec<u8> {
-    assert!(arch.hybrid(), "only Qwen 3.5 has an MTP block");
-    build(arch, seed, true)
+    match arch {
+        Arch::Qwen4 => qwen4_with(seed, 1024, true),
+        _ => {
+            assert!(arch.hybrid(), "only Qwen 3.5 and Qwen 4 have an MTP block");
+            build(arch, seed, true)
+        }
+    }
 }
 
 fn build(arch: Arch, seed: u64, mtp: bool) -> Vec<u8> {
@@ -134,6 +370,7 @@ fn build(arch: Arch, seed: u64, mtp: bool) -> Vec<u8> {
         Arch::Qwen3Moe => "qwen3moe",
         Arch::Qwen35 => "qwen35",
         Arch::Qwen35Moe => "qwen35moe",
+        Arch::Qwen4 => unreachable!("qwen4 builds its own"),
     };
     let k = |key: &str| format!("{name}.{key}");
     let mut kv = vec![
@@ -402,10 +639,20 @@ impl Builder {
         self.tensors.push((name, vec![kernel, channels], 0, data)); // GGML F32
     }
 
-    /// The next weight type in turn, so the model covers all of them.
+    /// The next weight type in turn whose block divides `cols`, so the model covers all of them.
+    fn next_type(&mut self, cols: u64) -> DType {
+        loop {
+            let t = TYPES[self.ty % TYPES.len()];
+            self.ty += 1;
+            if cols.is_multiple_of(t.block()) {
+                return t;
+            }
+        }
+    }
+
+    /// A `rows x cols` matrix of the next weight type in turn.
     fn matrix(&mut self, name: String, rows: u64, cols: u64) {
-        let t = TYPES[self.ty % TYPES.len()];
-        self.ty += 1;
+        let t = self.next_type(cols);
         let data = weights(&mut self.rng, t, rows, cols, 0.1);
         self.tensors.push((
             name,
@@ -417,8 +664,7 @@ impl Builder {
 
     /// `experts` stacked `rows x cols` matrices of the next weight type, as GGUF stores MoE experts.
     fn experts(&mut self, name: String, experts: u64, rows: u64, cols: u64) {
-        let t = TYPES[self.ty % TYPES.len()];
-        self.ty += 1;
+        let t = self.next_type(cols);
         let data = weights(&mut self.rng, t, experts * rows, cols, 0.1);
         let dims = vec![cols, rows, experts];
         self.tensors
@@ -432,6 +678,20 @@ impl Builder {
             .flat_map(|_| self.rng.uniform(0.1).to_le_bytes())
             .collect();
         self.tensors.push((name, vec![cols, rows], 0, data)); // GGML F32
+    }
+
+    /// Tensor `name`, built f32, rewritten as f16 (GGML type 1).
+    fn f16(&mut self, name: &str) {
+        let t = self
+            .tensors
+            .iter_mut()
+            .find(|t| t.0 == name)
+            .expect("built");
+        t.3 =
+            t.3.chunks_exact(4)
+                .flat_map(|b| f16(f32::from_le_bytes([b[0], b[1], b[2], b[3]])))
+                .collect();
+        t.2 = 1;
     }
 
     /// Tensor `name`, built f32, rewritten as bf16 (GGML type 30, truncated).

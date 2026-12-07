@@ -5,7 +5,9 @@
 // `Value` API the tokenizer reads.
 
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::fs::File;
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::path::Path;
 
 use larch_kernels::DType;
 use larch_records::LoadError;
@@ -25,6 +27,8 @@ pub mod code {
     pub const MISSING_TENSOR: u16 = 9;
     /// A file that does not fit the model it is loaded with: a projector of another width (offset 0).
     pub const MISMATCH: u16 = 10;
+    /// A split model's part that is not its first, or parts that disagree (offset 0).
+    pub const SPLIT: u16 = 11;
 }
 
 /// A metadata value, one variant per GGUF value type.
@@ -128,6 +132,15 @@ const GGML_TYPES: [(u32, DType); 10] = [
     (13, DType::Q5K),
     (14, DType::Q6K),
 ];
+
+/// GGML's bf16 type id: no op takes it, but a loader converts the tensors [`loads_bf16`] names.
+pub const BF16: u32 = 30;
+
+/// Whether a loader reads tensor `name` in bf16: Qwen 4's indexer projections and head mix, as
+/// side copies (an MTP block's bf16 routers are its drafter's, outside the trunk).
+pub fn loads_bf16(name: &str) -> bool {
+    name.contains(".indexer.") || name.starts_with("output_hc_")
+}
 
 /// The larch dtype of a GGML type id, or `UnsupportedQuant`.
 pub fn dtype(ggml_type: u32) -> Result<DType, LoadError> {
@@ -278,6 +291,8 @@ impl Gguf {
                     .checked_mul(t.block_bytes())
                     .ok_or(bad)?,
                 Ok(_) => return Err(bad),
+                // bf16, which only a loader's float side copies read (`loads_bf16`).
+                Err(_) if ggml_type == BF16 => elems.checked_mul(2).ok_or(bad)?,
                 Err(_) => 0, // unknown types are rejected when the model asks for the tensor
             };
             tensors.push(TensorInfo {
@@ -321,6 +336,168 @@ impl Gguf {
     /// The tensor named `name`.
     pub fn tensor(&self, name: &str) -> Option<&TensorInfo> {
         self.tensors.iter().find(|t| t.name == name)
+    }
+}
+
+/// A model's GGUF: one file, or the parts of a split one (`<stem>-00001-of-0000n.gguf` on, as
+/// llama.cpp's gguf-split writes them) read as one file: the first part whole, then each later
+/// part's data section at the next 4096-byte boundary of the data section, zeros between. Its
+/// [`Gguf`] lists every part's tensors at those offsets, so a loader reads a split model as a
+/// whole one; only a map needs the part itself ([`ModelFile::file`], [`ModelFile::part`]).
+#[derive(Debug)]
+pub struct ModelFile {
+    parts: Vec<Part>,
+    at: u64,
+}
+
+/// A part's file and where its bytes `data..len` sit in the joined file: from `start` on.
+#[derive(Debug)]
+struct Part {
+    file: File,
+    start: u64,
+    data: u64,
+    len: u64,
+}
+
+impl Part {
+    fn end(&self) -> u64 {
+        self.start + self.len.saturating_sub(self.data)
+    }
+}
+
+impl ModelFile {
+    /// Opens the model at `path` and reads its header: a split model's from every part, which must
+    /// be its first part's path. Each part's header is checked as [`Gguf::read`] checks a file's.
+    pub fn open(path: &Path) -> Result<(ModelFile, Gguf), LoadError> {
+        let open = |p: &Path| -> Result<(File, u64), LoadError> {
+            let file = File::open(p).map_err(|_| LoadError::Io)?;
+            let len = file.metadata().map_err(|_| LoadError::Io)?.len();
+            Ok((file, len))
+        };
+        let (file, len) = open(path)?;
+        let mut g = Gguf::read(BufReader::new(&file), len)?;
+        let mut parts = vec![Part {
+            file,
+            start: 0,
+            data: 0,
+            len,
+        }];
+        let bad = LoadError::BadGguf(code::SPLIT, 0);
+        let key = |g: &Gguf, k: &str| g.get(k).map(|v| v.as_u64().ok_or(bad));
+        let n = key(&g, "split.count").transpose()?.unwrap_or(1);
+        if n > 1 {
+            let suffix = format!("-{:05}-of-{n:05}.gguf", 1);
+            let name = path.file_name().and_then(|n| n.to_str());
+            let stem = name.and_then(|n| n.strip_suffix(&suffix)).ok_or(bad)?;
+            if key(&g, "split.no").transpose()? != Some(0) {
+                return Err(bad);
+            }
+            for i in 1..n {
+                let (file, len) =
+                    open(&path.with_file_name(format!("{stem}-{:05}-of-{n:05}.gguf", i + 1)))?;
+                let h = Gguf::read(BufReader::new(&file), len)?;
+                let agree = key(&h, "split.no").transpose()? == Some(i)
+                    && key(&h, "split.count").transpose()? == Some(n);
+                if !agree {
+                    return Err(bad);
+                }
+                // The data section's offset of this part's data: page-aligned, so every tensor stays
+                // as aligned as in its part. Sums of the parts' lengths, which cannot overflow.
+                let end = parts.last().map_or(0, Part::end);
+                let off = end.saturating_sub(g.data_offset).next_multiple_of(4096);
+                let start = g.data_offset + off;
+                g.tensors.extend(h.tensors.into_iter().map(|t| TensorInfo {
+                    offset: off + t.offset,
+                    ..t
+                }));
+                parts.push(Part {
+                    file,
+                    start,
+                    data: h.data_offset,
+                    len,
+                });
+            }
+            if key(&g, "split.tensors.count").transpose()? != Some(g.tensors.len() as u64) {
+                return Err(bad);
+            }
+        }
+        Ok((ModelFile { parts, at: 0 }, g))
+    }
+
+    /// The joined file's length.
+    pub fn len(&self) -> u64 {
+        self.parts.last().map_or(0, Part::end)
+    }
+
+    /// Whether the joined file is empty (never, once opened).
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The file itself, when the model is one file: what a map of the whole model needs.
+    pub fn file(&self) -> Option<&File> {
+        match &self.parts[..] {
+            [p] => Some(&p.file),
+            _ => None,
+        }
+    }
+
+    /// The part file holding the joined file's byte `at` and that byte's offset in it.
+    pub fn part(&self, at: u64) -> Option<(&File, u64)> {
+        let p = self
+            .parts
+            .iter()
+            .find(|p| (p.start..p.end()).contains(&at))?;
+        Some((&p.file, p.data + (at - p.start)))
+    }
+
+    /// Fills `buf` from byte `at` of the joined file.
+    pub fn read_exact_at(&self, mut at: u64, mut buf: &mut [u8]) -> Result<(), LoadError> {
+        while !buf.is_empty() {
+            match self.read_at(at, buf) {
+                Ok(0) | Err(_) => return Err(LoadError::Io),
+                Ok(n) => (at, buf) = (at + n as u64, &mut buf[n..]),
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads into `buf` from byte `at` of the joined file, up to the end of the part (or the zeros
+    /// before the next) that holds it; 0 at the end.
+    fn read_at(&self, at: u64, buf: &mut [u8]) -> io::Result<usize> {
+        let Some(i) = self.parts.iter().position(|p| at < p.end()) else {
+            return Ok(0);
+        };
+        let p = &self.parts[i];
+        if at < p.start {
+            let n = buf.len().min((p.start - at) as usize);
+            buf[..n].fill(0);
+            return Ok(n);
+        }
+        let n = buf.len().min((p.end() - at) as usize);
+        let mut f = &p.file;
+        f.seek(SeekFrom::Start(p.data + (at - p.start)))?;
+        f.read(&mut buf[..n])
+    }
+}
+
+impl Read for ModelFile {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.read_at(self.at, buf)?;
+        self.at += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for ModelFile {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        let at = match to {
+            SeekFrom::Start(n) => Some(n),
+            SeekFrom::End(d) => self.len().checked_add_signed(d),
+            SeekFrom::Current(d) => self.at.checked_add_signed(d),
+        };
+        self.at = at.ok_or(io::ErrorKind::InvalidInput)?;
+        Ok(self.at)
     }
 }
 

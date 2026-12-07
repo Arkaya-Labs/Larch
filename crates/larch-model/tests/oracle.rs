@@ -12,7 +12,10 @@ use larch_model::gguf::Gguf;
 use larch_model::oracle::{
     self, Dump, Header, OracleError, Prompt, Report, Stats, Top, calibrate, compare,
 };
-use larch_model::{Model, StateBatch, StepBatch, TokcheckError, Tokenizer, Transformer, tiny};
+use larch_model::{
+    HostRows, Model, StateBatch, StepBatch, TokcheckError, Tokenizer, Transformer, context_rows,
+    tiny,
+};
 use serde_json::{Value, json};
 
 const SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -983,6 +986,16 @@ fn model_prefill_matches_llama_cpp() {
                 slots: t[7],
                 q_lens: t[8],
             };
+            let all: Vec<i32> = p.tokens.iter().map(|&t| t as i32).collect();
+            let block = model.pool_block().max(1);
+            let pooled: Vec<[i32; 4]> = (start..end)
+                .map(|q| [(q + 1).saturating_sub(block) as i32; 4])
+                .collect();
+            let host = HostRows {
+                context: &context_rows(&all, start..end, model.context_tokens()),
+                pooled: &pooled,
+            };
+            model.host_rows(&s, &host).unwrap();
             model
                 .forward_state(&s, &batch, &state, &pool, &logits, None)
                 .unwrap();

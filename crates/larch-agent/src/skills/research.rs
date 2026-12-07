@@ -108,8 +108,19 @@ const WRITER_THINKING: u32 = 256;
 // ponytail: 1 to start; the live research bench's facts kept against pages read picks N
 const PAGE_MIN_FACTS: usize = 1;
 /// What a reader takes of a page when the plan assumes a period, place, version or group.
+// An assumption about one subject does not rule out another's facts: a 2014 DB9 against the LC
+// 500, sold from 2017, read none of the LC's pages as of another period (a user's run, 6 Dec).
 const SKIP_OTHERS: &str = "Skip facts about a different time period, place, version or group \
-                           than these assumptions name.";
+                           than these assumptions name for the same subject; an assumption about \
+                           one subject never rules out facts about another.";
+/// Rounds a run that has found no fact yet may add, each with its budget's pages and time again:
+/// a run never ends empty without searching again in other words (a user's standard run, 6 Dec,
+/// read 8 pages, kept none, and stopped at its one round).
+// ponytail: 2 from that run; the research bench's empty runs tune it
+const EMPTY_RETRIES: usize = 2;
+/// The reflect turn's push on a run that has found no fact yet.
+const NO_FACT_YET: &str = "\nNo round has found a fact yet: give new queries in other words, \
+                           shorter ones and one subject a query, for pages that state facts.\n";
 /// How long readers already reading at the wall time may still take.
 const READ_GRACE: Duration = Duration::from_secs(15);
 /// The bytes of a page's card, about 800 tokens, below web_answer's `cards::PER_PAGE`: reading is prefill-bound, and the Mac read only
@@ -416,10 +427,12 @@ fn named(queries: Vec<String>, subjects: &[Subject]) -> Vec<String> {
         .collect()
 }
 
-/// The pages (each its title and text) the subject lock keeps: a page is kept when it names a
-/// subject and names no subject's brand word without naming that subject (the IS 500 page says
-/// "Lexus" but not "IS F"). A brand capitalised in the subject counts only capitalised on the page
-/// ("red" on a Monster page is not "Red Bull"'s brand).
+/// The pages (each its title, a line, then its text) the subject lock keeps: a page is kept when
+/// it names a subject and its title and first line name no subject's brand word without the page
+/// naming that subject (the IS 500 page says "Lexus" but not "IS F"). A brand capitalised in the subject
+/// counts only capitalised on the page ("red" on a Monster page is not "Red Bull"'s brand). A
+/// brand in the text alone is a rival named in passing: an LC 500 review that compares it with an
+/// Aston Martin is still on the LC 500 (a user's DB9 against LC 500 run, 6 Dec, dropped 9 pages).
 fn lock(subjects: &[Subject], texts: &[String]) -> Vec<bool> {
     let brand = |s: &Subject, text: &str, said: &[String]| {
         s.family()
@@ -432,8 +445,18 @@ fn lock(subjects: &[Subject], texts: &[String]) -> Vec<bool> {
     (texts.iter())
         .map(|text| {
             let said = words(text);
+            // The title and the text's first line, which is often its heading; a page with no
+            // title is held to its whole text.
+            let mut lines = text.lines();
+            let title = lines.next().unwrap_or_default();
+            let head = lines.find(|l| !l.trim().is_empty()).unwrap_or_default();
+            let title = match title.trim().is_empty() {
+                true => text.clone(),
+                false => format!("{title}\n{head}"),
+            };
+            let titled = words(&title);
             (subjects.iter()).any(|s| s.written(&said))
-                && !(subjects.iter()).any(|s| brand(s, text, &said) && !s.written(&said))
+                && !(subjects.iter()).any(|s| brand(s, &title, &titled) && !s.written(&said))
         })
         .collect()
 }
@@ -470,26 +493,48 @@ fn years(text: &str) -> Vec<u32> {
 }
 
 /// Whether a page's `title` names only years outside the span the `assumptions` name, a year's
-/// slack each side ("2026 BMW M3 CS review" under "the 2008-2014 IS F against the E92 M3"). A title
-/// with no year, or assumptions with none, is never off-period.
-fn off_period(assumptions: &[String], title: &str) -> bool {
-    // Only the years assumed, not those ruled out ("...; not the 2026 M3").
-    let assumed: Vec<u32> = (assumptions.iter())
-        .flat_map(|a| {
+/// slack each side ("2026 BMW M3 CS review" under "the 2008-2014 IS F against the E92 M3"). An
+/// assumption that names some of the `subjects` dates only those, so a title that names a subject
+/// no assumption dates is never off-period: "2021 Lexus LC 500 review" under "the 2014 Aston
+/// Martin DB9" is in period (a user's run, 6 Dec). A title with no year, or assumptions with none,
+/// is never off-period.
+fn off_period(assumptions: &[String], subjects: &[Subject], title: &str) -> bool {
+    // Only the years assumed, not those ruled out ("...; not the 2026 M3"), and the subjects
+    // they are of.
+    let assumed: Vec<(Vec<u32>, Vec<&Subject>)> = (assumptions.iter())
+        .map(|a| {
             let a = a.to_lowercase();
             let cut = [" not ", "rather than", "instead of", "excluding"]
                 .iter()
                 .filter_map(|w| a.find(w))
                 .min()
                 .unwrap_or(a.len());
-            years(&a[..cut])
+            let said = words(&a[..cut]);
+            let of = subjects.iter().filter(|s| s.written(&said)).collect();
+            (years(&a[..cut]), of)
         })
         .collect();
-    let (Some(lo), Some(hi)) = (assumed.iter().min(), assumed.iter().max()) else {
-        return false;
-    };
     let dated = years(title);
-    !dated.is_empty() && dated.iter().all(|y| *y + 1 < *lo || *y > hi + 1)
+    // Off-period for `of` (`None`: for any subject) when every year the title names lies outside
+    // the years assumed of it.
+    let off = |of: Option<&Subject>| {
+        let span: Vec<u32> = (assumed.iter())
+            .filter(|(_, about)| of.is_none_or(|s| about.is_empty() || about.contains(&s)))
+            .flat_map(|(y, _)| y.iter().copied())
+            .collect();
+        let (Some(lo), Some(hi)) = (span.iter().min(), span.iter().max()) else {
+            return false;
+        };
+        !dated.is_empty() && dated.iter().all(|y| *y + 1 < *lo || *y > hi + 1)
+    };
+    let said = words(title);
+    let named: Vec<&Subject> = subjects.iter().filter(|s| s.written(&said)).collect();
+    // A title that names no subject is held to every assumed year, one subject's too: "2021
+    // review: Lexus's grand tourer" is off-period under "the 2014 Aston Martin DB9", as before.
+    match named.is_empty() {
+        true => off(None),
+        false => named.into_iter().all(|s| off(Some(s))),
+    }
 }
 
 /// The hits' URLs a round fetches, best first, at most `n`: a page found by more queries (it
@@ -716,7 +761,7 @@ fn outline_schema() -> Value {
 }
 
 /// The planner's reply after a round (R5); one without queries is no reply.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct Reflection {
     #[serde(default)]
     report: String,
@@ -1085,21 +1130,30 @@ impl Research {
                         start, &mut log, stop, progress,
                     )?;
                     round(&state);
+                    // A run with no fact yet searches again while its retries last.
+                    let retry = state.ledger.is_empty() && self.spent(&state, start).is_none();
                     if added == 0 {
                         let o = state.observations.last().expect("the round just observed");
-                        break match o.failed_searches.first() {
+                        let (_, _, wall) = self.budget(&state);
+                        match o.failed_searches.first() {
                             Some(why) if o.failed_searches.len() == o.queries.len() => {
-                                format!("every search failed ({why})")
+                                break format!("every search failed ({why})");
                             }
-                            // The round stopped at the wall time before it read a page.
-                            _ if start.elapsed() >= self.wall => {
-                                self.spent(&state, start).expect("the wall time is spent")
+                            _ if retry => progress(&format!(
+                                "Round {} found no fact; searching again",
+                                state.observations.len()
+                            )),
+                            // The round stopped at the wall time before it read a page, or a run
+                            // with no fact spent its retries: the budget says more than the round.
+                            _ if start.elapsed() >= wall || state.ledger.is_empty() => {
+                                break (self.spent(&state, start))
+                                    .unwrap_or_else(|| "a round found no new fact".into());
                             }
-                            _ => "a round found no new fact".into(),
-                        };
+                            _ => break "a round found no new fact".into(),
+                        }
                     }
                     // A standard run has no reflect turn: the outline step files its facts.
-                    if self.rounds <= 1 {
+                    if self.rounds <= 1 && !retry {
                         break self.spent(&state, start).unwrap_or_default();
                     }
                     // A spent budget searches no more, but the planner still files this round's
@@ -1131,10 +1185,11 @@ impl Research {
                     );
                     let next = match asked {
                         Ok(Some(next)) => next,
-                        Ok(None) => {
+                        Ok(None) if !retry => {
                             break spent
                                 .unwrap_or("the planner's reflection was not a plan".into());
                         }
+                        Ok(None) => Reflection::default(),
                         // A planner prompt past the context keeps the facts found (a user's deep run
                         // lost every fact to one); the user's stop stays a stop.
                         Err(SkillError::Engine(e)) if e != EngineError::Cancelled => {
@@ -1150,7 +1205,16 @@ impl Research {
                         state.outline = outline;
                     }
                     let earlier = state.observations.iter().flat_map(|o| &o.queries);
-                    queries = clean(next.queries, earlier);
+                    let mut next_queries = next.queries;
+                    // A run with no fact yet that the planner gives up on searches each subject
+                    // and sub-question as written, before it ends empty.
+                    if retry {
+                        let plan = &state.plan;
+                        let fallback = (plan.subjects.iter().map(|s| s.name.clone()))
+                            .chain(plan.sub_questions.iter().cloned());
+                        next_queries.extend(fallback);
+                    }
+                    queries = clean(next_queries, earlier);
                     // The planner's own stop says more than a budget it reached in the same round.
                     if queries.is_empty() {
                         break match next.stop.trim() {
@@ -1323,21 +1387,35 @@ impl Research {
             .filter(|p| !p.queries.is_empty()))
     }
 
+    /// The rounds, pages and wall time `state` may use: the skill's, and one standard round's
+    /// more for each of the first rounds that found no fact, up to `EMPTY_RETRIES`, so a deep run
+    /// that finds nothing reads no longer than its own budget and two standard rounds.
+    fn budget(&self, state: &State) -> (usize, usize, Duration) {
+        let empty = (state.observations.iter())
+            .take_while(|o| o.first > o.last)
+            .count()
+            .min(EMPTY_RETRIES);
+        let (_, pages, wall) = Effort::Standard.budget();
+        (
+            self.rounds + empty,
+            self.pages + pages * empty,
+            self.wall + wall * empty as u32,
+        )
+    }
+
     /// The budget spent, named, or `None` while all hold.
     fn spent(&self, state: &State, start: Instant) -> Option<String> {
-        if state.observations.len() >= self.rounds {
+        let (rounds, pages, wall) = self.budget(state);
+        if state.observations.len() >= rounds {
             Some(format!(
                 "the round budget ({}) was spent",
-                count(self.rounds, "round")
+                count(rounds, "round")
             ))
-        } else if state.read >= self.pages {
-            let pages = count(self.pages, "page");
+        } else if state.read >= pages {
+            let pages = count(pages, "page");
             Some(format!("the page budget ({pages}) was spent"))
-        } else if start.elapsed() >= self.wall {
-            Some(format!(
-                "the time budget ({} s) was spent",
-                self.wall.as_secs()
-            ))
+        } else if start.elapsed() >= wall {
+            Some(format!("the time budget ({} s) was spent", wall.as_secs()))
         } else {
             None
         }
@@ -1346,6 +1424,9 @@ impl Research {
     /// The planner's push on a deep run: it gives new queries until half its rounds have run, as
     /// a deep run the planner stopped after one round was no deeper than standard (a user, 27 Oct).
     fn push(&self, state: &State) -> String {
+        if state.ledger.is_empty() {
+            return NO_FACT_YET.into();
+        }
         let (done, least) = (state.observations.len(), self.rounds.div_ceil(2));
         match done < least && self.rounds > Effort::Standard.budget().0 {
             true => format!(
@@ -1398,7 +1479,8 @@ impl Research {
         progress(&format!("Round {n}: {searches}"));
         // The wall time ends a round between its steps too, so a slow search or fetch does not
         // start the readers past it.
-        let late = || start.elapsed() >= self.wall;
+        let (rounds, pages_budget, wall) = self.budget(state);
+        let late = || start.elapsed() >= wall;
         let searched = log.step(
             "search",
             || Ok::<_, SkillError>(search(tools, ctx, &queries)),
@@ -1417,14 +1499,15 @@ impl Research {
             .collect();
         // Each round has its share of the pages left, so a deep run gets its later rounds; a
         // deep run's first round reads as many as standard's, so it is never the thinner.
-        let left = self.pages.saturating_sub(state.read);
-        let rounds_left = self.rounds.saturating_sub(state.observations.len()).max(1);
+        let left = pages_budget.saturating_sub(state.read);
+        let rounds_left = rounds.saturating_sub(state.observations.len()).max(1);
         let standard = Effort::Standard.budget().1;
-        let room = match state.observations.is_empty() && self.pages >= 2 * standard {
+        let room = match state.observations.is_empty() && pages_budget >= 2 * standard {
             true => standard,
             false => left.div_ceil(rounds_left),
         };
-        let room = room.min(left);
+        // A retry round reads as many as a standard round, not every page it got back.
+        let room = room.min(left).min(standard);
         // Half as many again are fetched, as the lock, the period check and slow hosts drop some.
         let urls = match late() {
             true => Vec::new(),
@@ -1481,7 +1564,11 @@ impl Research {
         let before = new.len();
         new.retain(|(_, p)| {
             let head = p.text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-            !off_period(&state.plan.assumptions, &format!("{} {head}", p.title))
+            !off_period(
+                &state.plan.assumptions,
+                &subjects,
+                &format!("{} {head}", p.title),
+            )
         });
         state.off_subject += before - new.len();
         new.truncate(room);
@@ -1505,7 +1592,7 @@ impl Research {
                 max_workers: n + 1,
                 ..workers
             };
-            let deadline = start + self.wall;
+            let deadline = start + wall;
             let (mut read, mut cited) = (0, Vec::new());
             // Best-ranked first (`new` keeps the fetch's rank order, and the workers start in
             // it): the pages read before the wall time are the best ones.
@@ -3477,19 +3564,62 @@ mod tests {
         ]
         .map(String::from);
         assert_eq!(lock(&bull, &cans), [true, false]);
+        // A rival's brand in the text alone keeps the page; in its title it drops it.
+        let gts = [
+            Subject {
+                name: "Aston Martin DB9".into(),
+                spellings: Vec::new(),
+            },
+            Subject {
+                name: "Lexus LC 500".into(),
+                spellings: vec!["LC500".into()],
+            },
+        ];
+        let reviews = [
+            "2021 Lexus LC500 review\n# The LC 500\n\nIt rivals the Aston Martin Vantage.",
+            "Aston Martin DB11 vs Lexus LC 500\nA comparison.",
+            "\nThe Aston Martin DB11 against the Lexus LC 500.",
+        ]
+        .map(String::from);
+        assert_eq!(lock(&gts, &reviews), [true, false, false]);
+        // A generic title is read with the page's first line: the IS 500 page still goes.
+        let sedans = ["Best sports sedans of 2026\nThe Lexus IS 500 against the BMW M3.".into()];
+        assert_eq!(lock(&subjects, &sedans), [false]);
     }
 
     #[test]
     fn a_title_dated_outside_the_assumed_years_is_off_period() {
         let assumed = ["the 2008-2014 IS F against the E92 M3".to_string()];
-        assert!(off_period(&assumed, "2026 BMW M3 CS review"));
-        assert!(!off_period(&assumed, "2012 Lexus IS F vs 2012 BMW M3"));
-        assert!(!off_period(&assumed, "2015 Lexus RC F first drive"));
-        assert!(!off_period(&assumed, "Lexus ISF vs BMW E92 M3 on track"));
-        assert!(!off_period(&[], "2026 BMW M3 CS review"));
-        assert!(!off_period(&["US rules".to_string()], "2026 drone rules"));
+        assert!(off_period(&assumed, &[], "2026 BMW M3 CS review"));
+        assert!(!off_period(&assumed, &[], "2012 Lexus IS F vs 2012 BMW M3"));
+        assert!(!off_period(&assumed, &[], "2015 Lexus RC F first drive"));
+        assert!(!off_period(
+            &assumed,
+            &[],
+            "Lexus ISF vs BMW E92 M3 on track"
+        ));
+        assert!(!off_period(&[], &[], "2026 BMW M3 CS review"));
+        assert!(!off_period(
+            &["US rules".to_string()],
+            &[],
+            "2026 drone rules"
+        ));
         let ruled_out = ["the 2008-2014 IS F; not the IS 500 or the 2026 M3".to_string()];
-        assert!(off_period(&ruled_out, "2026 BMW M3 CS review"));
+        assert!(off_period(&ruled_out, &[], "2026 BMW M3 CS review"));
+        // A year assumed of one subject dates only its pages.
+        let gts = ["Aston Martin DB9", "Lexus LC 500"].map(|name| Subject {
+            name: name.into(),
+            spellings: Vec::new(),
+        });
+        let db9 = ["the 2014 Aston Martin DB9".to_string()];
+        assert!(!off_period(&db9, &gts, "2021 Lexus LC 500 review"));
+        assert!(off_period(&db9, &gts, "2016 Aston Martin DB9 GT review"));
+        assert!(!off_period(
+            &db9,
+            &gts,
+            "2014 Aston Martin DB9 vs 2021 Lexus LC 500"
+        ));
+        assert!(off_period(&db9, &gts, "The 2022 GT cars to buy"));
     }
 
     /// Only a subject written as a name locks: a planner's topic in lower case never drops a
@@ -3514,7 +3644,11 @@ mod tests {
         let names: Vec<String> = plan.names().into_iter().map(|s| s.name).collect();
         assert_eq!(names, ["AWS"]);
         let assumed = ["a small business moving its servers to the cloud".to_string()];
-        assert!(!off_period(&assumed, "The 2019 guide to cloud migration"));
+        assert!(!off_period(
+            &assumed,
+            &[],
+            "The 2019 guide to cloud migration"
+        ));
     }
 
     /// The writing time's fallback lists each claim once: a repeat in other order, or one inside
