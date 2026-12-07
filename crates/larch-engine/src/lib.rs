@@ -1523,6 +1523,11 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
     // ponytail: one shipped profile, the hybrid MoE target's; record one on first use for other
     // models once a static split counts its in-place rows.
     let env = cache_env();
+    // The SSD expert store, opt-in: its share (LARCH_EXPERT_STORE), read-ahead (LARCH_STORE_AHEAD=1)
+    // and the device check (LARCH_STORE_CHECK=1, which turns read-ahead off).
+    let store = store_share(store_env().as_deref());
+    let store_ahead = std::env::var("LARCH_STORE_AHEAD").is_ok_and(|v| v == "1");
+    let store_check = std::env::var("LARCH_STORE_CHECK").is_ok_and(|v| v == "1");
     let kv_want = opts.kv_dtype;
     let load = Box::new(move |dev: &Device, s: &Stream, rows| {
         let before = device_props(dev).map_err(|e| LoadError::Backend(e.code()))?;
@@ -1859,6 +1864,92 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
             .map(|h| profile(h, &path, header.data_offset));
         // A per-expert attempt moved memory, so a fallback's check allows CUDA's free swing too.
         let mut tried = false;
+        // The SSD expert store in place of host layers and the expert cache: one load at no host
+        // layer, the kept experts the profile's most picked where it has counts, and the check after
+        // the load as a whole-layer load's at no host layer. A hand-set host layer count wins.
+        // ponytail: the plan before the load still prices every expert on the device, so the store
+        // frees memory for the pool and the drafter only after it; price the store's bytes there
+        // when the store becomes a default.
+        if let (Some(m), Some(share), None) = (moe, store, forced) {
+            // The profile beside the model (or a shipped one), which the store also records into.
+            let base = Histogram::for_load(&header, &c, m, &hist_path, len)
+                .map(|h| profile(h, &path, header.data_offset));
+            let counts = base.as_ref().filter(|h| plan_from(Some(h)).is_some());
+            let profiled = counts.is_some();
+            let routed: Vec<bool> = (0..c.n_layers)
+                .map(|i| (header.tensor(&format!("blk.{i}.ffn_gate_exps.weight"))).is_some())
+                .collect();
+            let resident = store_resident(&routed, m, share, counts.map(|h| &h.counts[..]));
+            // The split layers' experts: those the store leaves in the file, and all of them.
+            let e = u64::from(m.experts);
+            let (mut left, mut split) = (0u64, 0u64);
+            for (i, r) in resident
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.len() < e as usize)
+            {
+                for p in ["gate", "up", "down"] {
+                    if let Some(t) = header.tensor(&format!("blk.{i}.ffn_{p}_exps.weight")) {
+                        left += t.bytes / e * (e - r.len() as u64);
+                        split += t.bytes;
+                    }
+                }
+            }
+            let plan = ExpertPlan {
+                resident,
+                dynamic: false,
+                store: true,
+            };
+            let swing = load_check_need(before.backend, hybrid_moe, false, 0);
+            let slots = slots_for(0, swing);
+            host.store(0, Ordering::Relaxed);
+            placed(left, 0, planned, slots);
+            let (rows, host_embed) = (t.get().rows, t.get().host_embed);
+            let mut loaded = match mtp {
+                true => Transformer::load_cached_mtp(&path, dev, s, rows, &plan),
+                false => {
+                    let place = Placement::default();
+                    Transformer::load_planned(&path, dev, s, rows, place, Some(&plan), host_embed)
+                }
+            }?;
+            loaded.set_store_ahead(store_ahead);
+            // Without the check the store steps on the host, as before.
+            let checked = store_check && {
+                let on = loaded.set_store_check(dev, true);
+                if let Err(e) = on {
+                    eprintln!(
+                        "larch: LARCH_STORE_CHECK=1 refused ({e}): the store steps on the host"
+                    );
+                }
+                on.is_ok()
+            };
+            // The store counts its own picks into the profile beside the model, so the next load
+            // keeps the experts this one picked most (the expert cache records only host layers).
+            let base = base.unwrap_or_else(|| Histogram::uniform(len, c.n_layers, m.experts));
+            if let Err(e) = loaded.record_store_routes(hist_path.clone(), base) {
+                eprintln!("larch_expert_store_profile,{e:?}");
+            }
+            // On the device: the weights less the split layers' experts, and the store buffer.
+            placed(
+                split.saturating_sub(loaded.store_bytes()),
+                0,
+                planned,
+                slots,
+            );
+            if diagnostics {
+                eprintln!(
+                    "larch_expert_store_plan,{share},{left},{},{},{},{}",
+                    loaded.store_bytes(),
+                    u8::from(profiled),
+                    u8::from(store_ahead),
+                    u8::from(checked)
+                );
+            }
+            let tag = "larch_expert_store_load";
+            return settle(loaded, tag, 0, true, planned, false, slots)
+                .map(|m| Box::new(m) as Box<dyn Model>)
+                .map_err(|r| r.0);
+        }
         if let (Some(m), Some(hist)) = (moe, plan_from(start.as_ref())) {
             let dynamic = cache == Some(true);
             // Only dynamic residency records (see `cache`), so only it has a route log.
@@ -1920,7 +2011,11 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                     (e / u64::from(m.experts)) * (u64::from(m.experts) - r.len() as u64)
                 });
                 placed(on_host.sum(), split as u32, true, slots);
-                let plan = ExpertPlan { resident, dynamic };
+                let plan = ExpertPlan {
+                    resident,
+                    dynamic,
+                    store: false,
+                };
                 let place = Placement::default();
                 match mtp {
                     true => Transformer::load_cached_mtp(&path, dev, s, rows, &plan),
@@ -2135,11 +2230,51 @@ fn expert_cache(v: Option<&str>, default: bool) -> Option<bool> {
     }
 }
 
+/// LARCH_EXPERT_STORE (`v`): the share of each MoE layer's routed experts that the SSD expert
+/// store keeps in memory ([`ExpertPlan::store`]), in (0, 1]; 1 keeps them all (no store layer).
+/// `None` (unset, or any other value, with a warning) loads without the store.
+fn store_share(v: Option<&str>) -> Option<f64> {
+    let v = v?;
+    match v.trim().parse::<f64>() {
+        Ok(f) if f > 0.0 && f <= 1.0 => Some(f),
+        _ => {
+            eprintln!("larch: LARCH_EXPERT_STORE={v} is not a share in (0, 1]: no expert store");
+            None
+        }
+    }
+}
+
+/// The store's kept experts per layer: every one of a layer without routed experts (`routed[i]`
+/// false), else `share` of them, at least the routed count, the most picked by `counts` (a
+/// profile's, layer-major) first, ties and a layer without counts by number; each list ascending.
+fn store_resident(routed: &[bool], m: MoeCfg, share: f64, counts: Option<&[u64]>) -> Vec<Vec<u32>> {
+    let e = m.experts;
+    let keep = ((share * f64::from(e)).ceil() as u32).clamp(m.used.min(e), e) as usize;
+    (routed.iter().enumerate())
+        .map(|(i, &r)| {
+            let mut order: Vec<u32> = (0..e).collect();
+            if !r {
+                return order;
+            }
+            let at = i * e as usize;
+            if let Some(c) = counts.and_then(|c| c.get(at..at + e as usize)) {
+                order.sort_by_key(|&x| std::cmp::Reverse(c[x as usize])); // stable: ties by number
+            }
+            order.truncate(keep);
+            order.sort_unstable();
+            order
+        })
+        .collect()
+}
+
 #[cfg(test)]
 thread_local! {
     /// Stands a value in for LARCH_EXPERT_CACHE (`Some(None)`: unset), and a profile in for the
     /// shipped ones (its file's length, header id and histogram bytes).
     static FAKE_CACHE: std::cell::Cell<Option<Option<&'static str>>> =
+        const { std::cell::Cell::new(None) };
+    /// Stands a value in for LARCH_EXPERT_STORE (`Some(None)`: unset).
+    static FAKE_STORE: std::cell::Cell<Option<Option<&'static str>>> =
         const { std::cell::Cell::new(None) };
     static FAKE_PROFILE: std::cell::RefCell<Option<(u64, u64, Vec<u8>)>> =
         const { std::cell::RefCell::new(None) };
@@ -2158,6 +2293,15 @@ fn cache_env() -> Option<String> {
         return v.map(str::to_owned);
     }
     std::env::var("LARCH_EXPERT_CACHE").ok()
+}
+
+/// LARCH_EXPERT_STORE, as the loader reads it.
+fn store_env() -> Option<String> {
+    #[cfg(test)]
+    if let Some(v) = FAKE_STORE.get() {
+        return v.map(str::to_owned);
+    }
+    std::env::var("LARCH_EXPERT_STORE").ok()
 }
 
 /// Routing profiles that ship with larch, each for the one model file it was recorded on: that
@@ -3593,6 +3737,42 @@ mod tests {
         }
         assert_eq!(expert_cache(None, true), Some(false), "unset, on CUDA");
         assert_eq!(expert_cache(None, false), None, "unset, elsewhere");
+    }
+
+    /// LARCH_EXPERT_STORE takes a share in (0, 1] and nothing else.
+    #[test]
+    fn the_expert_store_takes_a_share() {
+        use super::store_share;
+        assert_eq!(store_share(None), None);
+        assert_eq!(store_share(Some("0.8")), Some(0.8));
+        assert_eq!(store_share(Some(" 1 ")), Some(1.0));
+        for bad in ["", "0", "-0.5", "1.5", "NaN", "all"] {
+            assert_eq!(store_share(Some(bad)), None, "{bad:?}");
+        }
+    }
+
+    /// The store keeps a layer's most picked experts, at least the routed count, ascending; a
+    /// layer without counts keeps the lowest-numbered, and one without routed experts all of them.
+    #[test]
+    fn the_expert_store_keeps_the_most_picked_experts() {
+        use super::store_resident;
+        let m = larch_model::MoeCfg {
+            experts: 8,
+            used: 2,
+            ffn: 4,
+        };
+        // Layer 0 counted (expert 5 most, then 1 and 6 tied, then 2), layer 1 all zero.
+        let mut counts = vec![0u64; 3 * 8];
+        counts[..8].copy_from_slice(&[0, 7, 3, 0, 0, 9, 7, 1]);
+        let routed = [true, true, false];
+        let kept = store_resident(&routed, m, 0.5, Some(&counts));
+        assert_eq!(kept[0], [1, 2, 5, 6]);
+        assert_eq!(kept[1], [0, 1, 2, 3]);
+        assert_eq!(kept[2], (0..8).collect::<Vec<u32>>());
+        // At least the routed count, at most every expert; no profile keeps by number.
+        assert_eq!(store_resident(&routed, m, 0.01, None)[0], [0, 1]);
+        assert_eq!(store_resident(&routed, m, 1.0, Some(&counts))[0].len(), 8);
+        assert_eq!(store_resident(&routed, m, 0.3, Some(&counts))[0], [1, 5, 6]);
     }
 
     /// The shipped profiles parse as their model's histograms (the hybrid MoE target: 40 layers of

@@ -5973,6 +5973,7 @@ impl Engine {
         let after = Event::record(&self.s)?;
         out.resize(candidates + scored + tap_len, 0);
         download(&self.s, &loaded.samp, out)?;
+        loaded.model.step_status()?;
         let gpu_ns = gpu_time(before.elapsed_ns(&after))?;
         mark(&mut profile_marks, 4);
 
@@ -10125,6 +10126,30 @@ mod tests {
             after == (bytes_before, ino),
             "the file beside the model was rewritten"
         );
+    }
+
+    /// LARCH_EXPERT_STORE loads the SSD expert store in place of host layers: on the fake card a
+    /// layer short of the tiny hybrid MoE's weights, which takes a host layer without it, the store
+    /// at half the experts loads with none, fewer weight bytes on the device than a roomy load's,
+    /// and writes no histogram beside the model.
+    #[test]
+    fn the_expert_store_loads_in_place_of_host_layers() {
+        let (_, _, roomy, _, _) = fake_cuda_terms();
+        let short = short_card(0);
+        let hist = larch_model::Histogram::path(&fake_cuda_path(short, None));
+        let (_, _, whole, _) = fake_cuda_seats(short, |_, _| 1 << 30, None, Some(4), None);
+        crate::FAKE_STORE.set(Some(Some("0.5")));
+        let (loaded, _, n, l) = fake_cuda_seats(short, |_, _| 1 << 30, None, Some(4), None);
+        crate::FAKE_STORE.set(None);
+        drop(loaded);
+        assert!(whole > 0, "host layers without the store");
+        assert_eq!(n, 0, "a host layer beside the store");
+        assert!(
+            l.weights_on_device < roomy,
+            "{} on the device, {roomy} in a roomy load",
+            l.weights_on_device
+        );
+        assert!(!hist.exists(), "the store's load wrote a histogram");
     }
 
     /// A plain load that keeps whole layers (no profile; or a split that does not fit, from a
