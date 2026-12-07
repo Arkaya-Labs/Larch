@@ -315,10 +315,11 @@ larch_status larch_mmvq_id(larch_stream*, const larch_tensor* w_quant, const lar
  * experts' w_hot ([hot * N, k]) and the cold ones' w_cold ([cold * N, k]), each in mmvq's dtypes. table_i32: i32
  * [experts]; expert e is slot s = table[e] of w_hot (rows s N to s N + N - 1) when s >= 0, else slot -1 - s of w_cold.
  * x_f16, ids_i32 (each in [0, experts)), weights_or_null and out as larch_mmvq_id's, without a bias. Table values,
- * as ids, are not checked. A (row, slot) pair reads only its expert's rows. On CUDA and the CPU reference its result
- * is larch_mmvq_id's on one tensor holding every expert's rows at its dtype, bit for bit, so a layer's hot experts
- * give the bytes they gave in the whole tensor. A GPU backend may lack it and answer a valid call UNSUPPORTED; CUDA
- * takes cold experts at w_hot's dtype or Q2_K. */
+ * as ids, are not checked. A (row, slot) pair reads only its expert's rows. On CUDA, Metal and the CPU reference its
+ * result is larch_mmvq_id's on one tensor holding every expert's rows (table's experts) at its dtype, bit for bit, so
+ * a layer's hot experts give the bytes they gave in the whole tensor. A GPU backend may lack it and answer a valid
+ * call UNSUPPORTED; CUDA takes cold experts at w_hot's dtype or Q2_K, Metal only a w_cold in w_hot's buffer, at its
+ * dtype and row stride, no earlier than w_hot (an expert store's slots and its temporary area). */
 larch_status larch_mmvq_id_mixed(larch_stream*, const larch_tensor* w_hot, const larch_tensor* w_cold,
                                    const larch_tensor* table_i32, const larch_tensor* x_f16,
                                    const larch_tensor* ids_i32, const larch_tensor* weights_or_null,

@@ -60,7 +60,7 @@ struct kernels {
   id<MTLComputePipelineState> attn_flash_sg[3];  // head_dim up to 64, 128 and 256
   id<MTLComputePipelineState> gemm, gemv, gemm_tensor, gemm_tensor_deep, rmsnorm, qk_norm, rope, silu_mul, add, kv_write, attn, attn_split,
       attn_split_reduce, sp_copy, sp_penalty, sp_part, sp_merge, moe_route, moe_group, moe_gather, moe_reduce,
-      sigmoid_mul, gdn_conv, gdn, gdn1, layernorm, gelu, rope_multi, draft_conv, attn_in, moe_down_tail;
+      moe_remap, sigmoid_mul, gdn_conv, gdn, gdn1, layernorm, gelu, rope_multi, draft_conv, attn_in, moe_down_tail;
   // Qwen 4 (qwen4.metal)
   id<MTLComputePipelineState> hc_norm, silu, hc_mix, hc_post, ple_gate, qsa_write, qsa_pool, qsa_score, qsa_select,
       qsa_split;
@@ -133,6 +133,7 @@ struct mtl_stream : larch_stream {
   id<MTLBuffer> attn_scratch;  // split-K attention's f32 partials, grown on demand; nil before
   id<MTLBuffer> sp_parts;      // sample_prep's partials (vv_sp_part), grown on demand; nil before
   id<MTLBuffer> moe_scratch;   // grouped mmvq_id's pair lists and weighted partials, grown on demand; nil before
+  id<MTLBuffer> moe_ids;       // mmvq_id_mixed's remapped ids (vv_moe_remap), grown on demand; nil before
   id<MTLBuffer> qsa_scratch;   // qsa_attn's scores, picked blocks and split partials, grown on demand; nil before
   mtl_buffer fuse{};  // fused_moe_down's two f16 [rows, d] outputs, grown on demand; buf nil before
   id<MTLBuffer> st_parts, st_counters;  // mmvq_verify's K-split parts and per-tile counters (zero between calls); nil before
@@ -503,6 +504,7 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
     k.moe_group = pipe("vv_moe_group", 256);
     k.moe_gather = pipe("vv_moe_gather", 256);  // each
     k.moe_reduce = pipe("vv_moe_reduce", 256);
+    k.moe_remap = pipe("vv_moe_remap", 256);  // each
     k.sigmoid_mul = pipe("vv_sigmoid_mul", 256);
     k.layernorm = pipe("vv_layernorm", 256);
     k.gelu = pipe("vv_gelu", 256);  // each
@@ -1338,12 +1340,11 @@ static void moe_hist(mtl_stream* s, id<MTLBuffer> lists, uint32_t experts, std::
 // LARCH_METAL_PROFILE's per-pair calls at 2 rows or more (check steps and few-row decode): copies the ids to the
 // host and adds, per "dtype n x k, R rows" name, the calls, pairs and distinct experts when the copy completes, so
 // a kernel that reads each expert once for all its rows can be sized. Profiling runs only: it commits a buffer.
-static void pair_hist(mtl_stream* s, const view& ids, uint32_t rows, uint32_t slots, std::string name) {
-  const uint64_t bytes = uint64_t(rows - 1) * ids.rs + uint64_t(slots) * 4;
+static void pair_hist(mtl_stream* s, const arg& ids, uint64_t rs, uint32_t rows, uint32_t slots, std::string name) {
+  const uint64_t bytes = uint64_t(rows - 1) * rs + uint64_t(slots) * 4;
   id<MTLBuffer> h = [s->dev->dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
   if (!h) return;
-  blit(s, ids.b->buf, ids.off, h, 0, bytes);
-  const uint64_t rs = ids.rs;
+  blit(s, ids.buf, ids.off, h, 0, bytes);
   [current(s) addCompletedHandler:^(id<MTLCommandBuffer> cb) {
     if (cb.status != MTLCommandBufferStatusCompleted) return;
     const uint8_t* g = static_cast<const uint8_t*>(h.contents);
@@ -1360,99 +1361,153 @@ static void pair_hist(mtl_stream* s, const view& ids, uint32_t rows, uint32_t sl
   commit(s);
 }
 
-// 4 simdgroups per threadgroup over w's columns, by (row, slot) pairs, or by rows when weighted.
+// mmvq_id_mixed's places for mmvq_id's kernels (id_run): w spans w_hot's rows through w_cold's, ids are
+// vv_moe_remap's (ids_rs apart), split and cold are id_args'. experts (the table's) picks the kernels as mmvq_id
+// picks them on one tensor of that many experts; places (hot slots plus cold ones) sizes the grouped kernels' lists.
+struct id_mixed {
+  arg w, ids;
+  uint64_t ids_rs, cold;
+  int64_t experts, places;
+  uint32_t split;
+};
+
+// 4 simdgroups per threadgroup over w's columns, by (row, slot) pairs, or by rows when weighted. m: mmvq_id_mixed's
+// places, null for mmvq_id.
+static void id_run(larch_stream* vs, const cpu::mmvq_id_checked& c, const id_mixed* m) {
+  const view w = c.w, x = c.x, ids = c.ids, b = c.bias, wt = c.weights, o = c.out;
+  writable(o);
+  const int64_t slots = ids.cols, n = o.shape[o.ndim - 1];
+  // The shader indexes rows (expert * n + column), k, slots and (row, slot) pairs in 32 bits.
+  if (w.rows > UINT32_MAX || w.cols > UINT32_MAX || slots > UINT32_MAX || x.rows * slots > int64_t(UINT32_MAX))
+    throw unsupported("mmvq_id: a dimension or rows x slots of 2^32 or more");
+  const bool weighted = wt.b != nullptr;
+  const uint64_t elem = o.dtype == LARCH_F32 ? 4 : 2;
+  const int64_t experts = m ? m->experts : w.rows / n, places = m ? m->places : experts, pairs = x.rows * slots;
+  const arg wa = m ? m->w : input(w), ida = m ? m->ids : input(ids);
+  const uint64_t ids_rs = m ? m->ids_rs : ids.rs;
+  const id_args a{x.rs, x.ndim == 3 ? uint64_t(w.cols) * 2 : 0, w.rs, ids_rs, weighted ? wt.rs : 0, o.rs,
+                  weighted ? 0 : uint64_t(n) * elem, b.rs, u32(n), u32(w.cols), u32(slots), b.b ? 1u : 0u,
+                  o.dtype == LARCH_F32 ? 1u : 0u, weighted ? 1u : 0u, u32(places), u32(x.rows),
+                  m ? m->cold : 0, m ? m->split : 0u, 0u};
+  mtl_stream* s = static_cast<mtl_stream*>(vs);
+  // ponytail: grouped only up to k = 1024 MOE_GROUP_T (qwen3moe's 2048); raise MOE_GROUP_T when a model's k does.
+  // Drafter mode runs per pair at any row count, 1-row decode included, so a row's bits never depend on the rows
+  // beside it (the engine's check steps send up to 32 rows a call).
+  if (s->check || pairs < MOE_GROUP_PAIRS * experts || experts > MOE_ROUTE_MAX || w.cols > 1024 * MOE_GROUP_T) {
+    if (s->dev->fed.profile && s->profiled && x.rows >= 2)
+      pair_hist(s, ida, ids_rs, u32(x.rows), u32(slots),
+                std::string(s->check ? "check " : "") + dtype_name[w.dtype] + " " + std::to_string(n) + "x" +
+                    std::to_string(w.cols) + ", " + std::to_string(x.rows) + " rows");
+    id<MTLComputePipelineState> narrow = w.cols < 1024 ? ks(vs).mmvq_id1n[w.dtype] : nil;
+    const int64_t cols = MMVQ1_SG * (narrow ? MMVQ1N_C : MMVQ1_NR);
+    if (id<MTLComputePipelineState> one = narrow ? narrow : ks(vs).mmvq_id1[w.dtype])
+      groups(s, one, {wa, input(x), ida, input_or(b, at(w)), input_or(wt, at(w)), at(o)}, a, (n + cols - 1) / cols,
+             32 * MMVQ1_SG, weighted ? x.rows : pairs);
+    else
+      groups(s, ks(vs).mmvq_id[w.dtype], {wa, input(x), ida, input_or(b, at(w)), input_or(wt, at(w)), at(o)}, a,
+             (n + 3) / 4, 128, weighted ? x.rows : pairs);
+    return;
+  }
+  // Only mixed lists can pass vv_moe_group's MOE_ROUTE_MAX counters here: mmvq_id's experts took the branch above.
+  if (places > MOE_ROUTE_MAX) throw unsupported("mmvq_id_mixed: grouped over more than 512 hot and cold slots");
+  // Weighted, the f32 partials of up to MOE_PARTIAL_BYTES at a time: blocks of rows, each grouped on its own,
+  // so the scratch the engine's fit charges (larch-engine fit.rs) bounds every shape. The tensor path adds
+  // the block's x rows in expert order, which its 32 x 64 tile reads.
+  const int64_t block = weighted ? std::max<int64_t>(1, MOE_PARTIAL_BYTES / (slots * n * 4)) : x.rows;
+  const int64_t kp = (w.cols + MOE_MM_K - 1) / MOE_MM_K * MOE_MM_K, pairs_max = std::min(x.rows, block) * slots;
+  // ponytail: gate and up's gathered x is not blocked: 256 MiB at the 8,192-token chunk maximum for k 2048. Block
+  // it under MOE_PARTIAL_BYTES too if a 16 GB Mac's fit shows it.
+  // The NAX tile (MLX's 32-row one) under 32 pairs an expert, where it won. FW5, M5, 256 experts of the hybrid
+  // MoE, 8 slots: 400 and 512 rows gate/up 0.84-0.92x the MPP tile's time, down 0.96-1.00x; prompt 512 and 2048
+  // tokens +8.9 and +10.6 %. At 32 and 64 pairs an expert (a 1024-row down block, a 2048-row gate/up on MLX's
+  // 64-row tile) Q3_K took 1.15 and 1.08x.
+  // ponytail: the 64-row NAX tile (MLX's past 64 pairs) lost on Q3_K against the prefetching 64 x 32 MPP tile and
+  // won on Q4_K gate/up (0.80x); instantiate it for Q4_K if a long-prompt profile shows Q4_K experts leading.
+  const id<MTLComputePipelineState> nax = pairs_max < 32 * experts ? ks(vs).mmvq_id_nax[w.dtype] : nil;
+  const bool gathered = ks(vs).mmvq_id_mm[0][w.dtype] || nax;  // the 32 x 64 tile and the NAX tile read it
+  const uint64_t lists = (uint64_t(places + 1 + pairs_max) * 4 + 15) / 16 * 16;
+  const uint64_t parts = weighted ? (uint64_t(pairs_max * n) * 4 + 15) / 16 * 16 : 0;
+  const uint64_t bytes = lists + parts + (gathered ? uint64_t(pairs_max * kp) * 2 : 0);
+  if (s->moe_scratch.length < bytes) {  // work queued with the old one keeps it alive
+    if (bytes > s->dev->dev.maxBufferLength) throw std::bad_alloc();  // the validation layer aborts past it
+    s->moe_scratch = [s->dev->dev newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+    if (!s->moe_scratch) throw std::bad_alloc();
+  }
+  const arg lst{s->moe_scratch, 0, lists}, part{s->moe_scratch, lists, parts}, xsort{s->moe_scratch, lists + parts};
+  for (int64_t r0 = 0; r0 < x.rows; r0 += block) {
+    const int64_t r = std::min(block, x.rows - r0);
+    id_args ab = a;
+    ab.rows = u32(r);
+    const auto from = [&](const view& v, uint64_t rs) { return arg{at(v).buf, at(v).off + uint64_t(r0) * rs}; };
+    const arg xa = input(from(x, x.rs)), ia = input(arg{ida.buf, ida.off + uint64_t(r0) * ids_rs}), oa = from(o, o.rs);
+    groups(s, ks(vs).moe_group, {ia, lst}, ab, 1, 256);
+    if (s->dev->fed.profile && s->profiled)
+      moe_hist(s, s->moe_scratch, ab.experts,
+               std::string(dtype_name[w.dtype]) + " " + std::to_string(n) + "x" + std::to_string(w.cols) + ", " +
+                   std::to_string(r) + " rows");
+    // 64 pairs x 32 columns where the decode outweighs the half-empty tiles. M5, 128 experts, 8 slots, 2048 rows:
+    // Q3_K 768 x 2048 17.18 -> 14.71 ms, Q6_K 2048 x 768 21.34 -> 17.48 ms; Q4_K and Q5_K stay 32 x 64 (8.34 vs
+    // 9.31, 12.21 vs 14.03 ms), as does Q3_K at 512 rows (6.46 vs 9.10 ms).
+    const bool tall = (w.dtype == LARCH_Q3_K || w.dtype == LARCH_Q6_K) && r * slots >= 64 * experts;
+    if (nax) {
+      const int64_t tiles = std::min<int64_t>(r * slots, (r * slots + 31) / 32 + places - 1);
+      each(s, ks(vs).moe_gather, {xa, input(lst), xsort}, ab, kp / 4, r * slots);
+      groups(s, nax, {wa, input(xsort), input(lst), input_or(b, at(w)), weighted ? part : oa}, ab, (n + 63) / 64,
+             128, tiles);
+    } else if (id<MTLComputePipelineState> mm = ks(vs).mmvq_id_mm[tall][w.dtype]) {
+      if (!tall) each(s, ks(vs).moe_gather, {xa, input(lst), xsort}, ab, kp / 4, r * slots);  // tall stages x
+      groups(s, mm, {wa, tall ? xa : input(xsort), input(lst), input_or(b, at(w)), weighted ? part : oa}, ab,
+             (n + (tall ? 31 : 63)) / (tall ? 32 : 64), MOE_MM_SG * 32, places);
+    } else if (id<MTLComputePipelineState> sg = ks(vs).mmvq_id_mm_sg[w.dtype])  // no tensor API
+      groups(s, sg, {wa, xa, lst, input_or(b, at(w)), weighted ? part : oa}, ab,
+             (n + GEMM_QS_N - 1) / GEMM_QS_N, GEMM_QS_SG * 32, places);
+    else
+      groups(s, ks(vs).mmvq_id_grouped[w.dtype], {wa, xa, lst, input_or(b, at(w)), weighted ? part : oa}, ab,
+             (n + 3) / 4, 128, places);
+    if (weighted) each(s, ks(vs).moe_reduce, {part, input(from(wt, wt.rs)), oa}, ab, n, r);
+  }
+}
+
 larch_status mmvq_id(larch_stream* vs, const larch_tensor* w_quant, const larch_tensor* x_f16,
                       const larch_tensor* ids_i32, const larch_tensor* bias_or_null,
                       const larch_tensor* weights_or_null, const larch_tensor* out) {
   return run("mmvq_id", [&] {
-    const auto c = cpu::check_mmvq_id(sizer(vs), w_quant, x_f16, ids_i32, bias_or_null, weights_or_null, out);
-    const view w = c.w, x = c.x, ids = c.ids, b = c.bias, wt = c.weights, o = c.out;
-    writable(o);
-    const int64_t slots = ids.cols, n = o.shape[o.ndim - 1];
-    // The shader indexes rows (expert * n + column), k, slots and (row, slot) pairs in 32 bits.
-    if (w.rows > UINT32_MAX || w.cols > UINT32_MAX || slots > UINT32_MAX || x.rows * slots > int64_t(UINT32_MAX))
-      throw unsupported("mmvq_id: a dimension or rows x slots of 2^32 or more");
-    const bool weighted = wt.b != nullptr;
-    const uint64_t elem = o.dtype == LARCH_F32 ? 4 : 2;
-    const int64_t experts = w.rows / n, pairs = x.rows * slots;
-    const id_args a{x.rs, x.ndim == 3 ? uint64_t(w.cols) * 2 : 0, w.rs, ids.rs, weighted ? wt.rs : 0, o.rs,
-                    weighted ? 0 : uint64_t(n) * elem, b.rs, u32(n), u32(w.cols), u32(slots), b.b ? 1u : 0u,
-                    o.dtype == LARCH_F32 ? 1u : 0u, weighted ? 1u : 0u, u32(experts), u32(x.rows)};
+    id_run(vs, cpu::check_mmvq_id(sizer(vs), w_quant, x_f16, ids_i32, bias_or_null, weights_or_null, out), nullptr);
+  });
+}
+
+// mmvq_id over w_hot's slots and w_cold's, which lie in one buffer at one dtype and row stride, w_cold no earlier
+// than w_hot (the expert store's slots and its temporary area): vv_moe_remap gives each pair its expert's place (hot
+// slot s at id s, cold slot c at id hot + c), and mmvq_id's kernels, picked by the table's experts as mmvq_id picks
+// them on one tensor of that many, read its rows there (expert_at). So each pair gives that mmvq_id's bytes.
+// ponytail: w_cold in another buffer (a host view) or at another dtype is UNSUPPORTED; bind it as a second w when
+// a mixed layer of that kind must run on Metal.
+larch_status mmvq_id_mixed(larch_stream* vs, const larch_tensor* w_hot, const larch_tensor* w_cold,
+                            const larch_tensor* table_i32, const larch_tensor* x_f16, const larch_tensor* ids_i32,
+                            const larch_tensor* weights_or_null, const larch_tensor* out) {
+  return run("mmvq_id_mixed", [&] {
+    const auto c = cpu::check_mmvq_id_mixed(sizer(vs), w_hot, w_cold, table_i32, x_f16, ids_i32, weights_or_null,
+                                            out);
+    const view w = c.id.w, cold = c.cold, table = c.table, ids = c.id.ids;
+    const int64_t n = c.id.out.shape[c.id.out.ndim - 1], hot = w.rows / n, slots = ids.cols;
+    if (cold.b != w.b || cold.dtype != w.dtype || cold.rs != w.rs || cold.off < w.off)
+      throw unsupported("mmvq_id_mixed: w_cold not after w_hot in its buffer at its dtype and row stride");
+    if (table.rows > UINT32_MAX || hot + cold.rows / n > int64_t(UINT32_MAX))
+      throw unsupported("mmvq_id_mixed: 2^32 experts or slots or more");
+    const arg ca = at(cold);  // throws on a misaligned w_cold, as at(w_hot) does in id_run
     mtl_stream* s = static_cast<mtl_stream*>(vs);
-    // ponytail: grouped only up to k = 1024 MOE_GROUP_T (qwen3moe's 2048); raise MOE_GROUP_T when a model's k does.
-    // Drafter mode runs per pair at any row count, 1-row decode included, so a row's bits never depend on the rows
-    // beside it (the engine's check steps send up to 32 rows a call).
-    if (s->check || pairs < MOE_GROUP_PAIRS * experts || experts > MOE_ROUTE_MAX || w.cols > 1024 * MOE_GROUP_T) {
-      if (s->dev->fed.profile && s->profiled && x.rows >= 2)
-        pair_hist(s, ids, u32(x.rows), u32(slots),
-                  std::string(s->check ? "check " : "") + dtype_name[w.dtype] + " " + std::to_string(n) + "x" +
-                      std::to_string(w.cols) + ", " + std::to_string(x.rows) + " rows");
-      id<MTLComputePipelineState> narrow = w.cols < 1024 ? ks(vs).mmvq_id1n[w.dtype] : nil;
-      const int64_t cols = MMVQ1_SG * (narrow ? MMVQ1N_C : MMVQ1_NR);
-      if (id<MTLComputePipelineState> one = narrow ? narrow : ks(vs).mmvq_id1[w.dtype])
-        groups(s, one, {input(w), input(x), input(ids), input_or(b, at(w)), input_or(wt, at(w)), at(o)}, a, (n + cols - 1) / cols,
-               32 * MMVQ1_SG, weighted ? x.rows : pairs);
-      else
-        groups(s, ks(vs).mmvq_id[w.dtype], {input(w), input(x), input(ids), input_or(b, at(w)), input_or(wt, at(w)), at(o)}, a,
-               (n + 3) / 4, 128, weighted ? x.rows : pairs);
-      return;
-    }
-    // Weighted, the f32 partials of up to MOE_PARTIAL_BYTES at a time: blocks of rows, each grouped on its own,
-    // so the scratch the engine's fit charges (larch-engine fit.rs) bounds every shape. The tensor path adds
-    // the block's x rows in expert order, which its 32 x 64 tile reads.
-    const int64_t block = weighted ? std::max<int64_t>(1, MOE_PARTIAL_BYTES / (slots * n * 4)) : x.rows;
-    const int64_t kp = (w.cols + MOE_MM_K - 1) / MOE_MM_K * MOE_MM_K, pairs_max = std::min(x.rows, block) * slots;
-    // ponytail: gate and up's gathered x is not blocked: 256 MiB at the 8,192-token chunk maximum for k 2048. Block
-    // it under MOE_PARTIAL_BYTES too if a 16 GB Mac's fit shows it.
-    // The NAX tile (MLX's 32-row one) under 32 pairs an expert, where it won. FW5, M5, 256 experts of the hybrid
-    // MoE, 8 slots: 400 and 512 rows gate/up 0.84-0.92x the MPP tile's time, down 0.96-1.00x; prompt 512 and 2048
-    // tokens +8.9 and +10.6 %. At 32 and 64 pairs an expert (a 1024-row down block, a 2048-row gate/up on MLX's
-    // 64-row tile) Q3_K took 1.15 and 1.08x.
-    // ponytail: the 64-row NAX tile (MLX's past 64 pairs) lost on Q3_K against the prefetching 64 x 32 MPP tile and
-    // won on Q4_K gate/up (0.80x); instantiate it for Q4_K if a long-prompt profile shows Q4_K experts leading.
-    const id<MTLComputePipelineState> nax = pairs_max < 32 * experts ? ks(vs).mmvq_id_nax[w.dtype] : nil;
-    const bool gathered = ks(vs).mmvq_id_mm[0][w.dtype] || nax;  // the 32 x 64 tile and the NAX tile read it
-    const uint64_t lists = (uint64_t(experts + 1 + pairs_max) * 4 + 15) / 16 * 16;
-    const uint64_t parts = weighted ? (uint64_t(pairs_max * n) * 4 + 15) / 16 * 16 : 0;
-    const uint64_t bytes = lists + parts + (gathered ? uint64_t(pairs_max * kp) * 2 : 0);
-    if (s->moe_scratch.length < bytes) {  // work queued with the old one keeps it alive
+    const uint64_t bytes = std::max<uint64_t>(4, uint64_t(c.id.x.rows * slots) * 4);
+    if (!s->moe_ids || s->moe_ids.length < bytes) {  // work queued with the old one keeps it alive
       if (bytes > s->dev->dev.maxBufferLength) throw std::bad_alloc();  // the validation layer aborts past it
-      s->moe_scratch = [s->dev->dev newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
-      if (!s->moe_scratch) throw std::bad_alloc();
+      s->moe_ids = [s->dev->dev newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+      if (!s->moe_ids) throw std::bad_alloc();
     }
-    const arg lst{s->moe_scratch, 0, lists}, part{s->moe_scratch, lists, parts}, xsort{s->moe_scratch, lists + parts};
-    for (int64_t r0 = 0; r0 < x.rows; r0 += block) {
-      const int64_t r = std::min(block, x.rows - r0);
-      id_args ab = a;
-      ab.rows = u32(r);
-      const auto from = [&](const view& v, uint64_t rs) { return arg{at(v).buf, at(v).off + uint64_t(r0) * rs}; };
-      const arg xa = input(from(x, x.rs)), ia = input(from(ids, ids.rs)), oa = from(o, o.rs);
-      groups(s, ks(vs).moe_group, {ia, lst}, ab, 1, 256);
-      if (s->dev->fed.profile && s->profiled)
-        moe_hist(s, s->moe_scratch, ab.experts,
-                 std::string(dtype_name[w.dtype]) + " " + std::to_string(n) + "x" + std::to_string(w.cols) + ", " +
-                     std::to_string(r) + " rows");
-      // 64 pairs x 32 columns where the decode outweighs the half-empty tiles. M5, 128 experts, 8 slots, 2048 rows:
-      // Q3_K 768 x 2048 17.18 -> 14.71 ms, Q6_K 2048 x 768 21.34 -> 17.48 ms; Q4_K and Q5_K stay 32 x 64 (8.34 vs
-      // 9.31, 12.21 vs 14.03 ms), as does Q3_K at 512 rows (6.46 vs 9.10 ms).
-      const bool tall = (w.dtype == LARCH_Q3_K || w.dtype == LARCH_Q6_K) && r * slots >= 64 * experts;
-      if (nax) {
-        const int64_t tiles = std::min<int64_t>(r * slots, (r * slots + 31) / 32 + experts - 1);
-        each(s, ks(vs).moe_gather, {xa, input(lst), xsort}, ab, kp / 4, r * slots);
-        groups(s, nax, {input(w), input(xsort), input(lst), input_or(b, at(w)), weighted ? part : oa}, ab, (n + 63) / 64,
-               128, tiles);
-      } else if (id<MTLComputePipelineState> mm = ks(vs).mmvq_id_mm[tall][w.dtype]) {
-        if (!tall) each(s, ks(vs).moe_gather, {xa, input(lst), xsort}, ab, kp / 4, r * slots);  // tall stages x
-        groups(s, mm, {input(w), tall ? xa : input(xsort), input(lst), input_or(b, at(w)), weighted ? part : oa}, ab,
-               (n + (tall ? 31 : 63)) / (tall ? 32 : 64), MOE_MM_SG * 32, experts);
-      } else if (id<MTLComputePipelineState> sg = ks(vs).mmvq_id_mm_sg[w.dtype])  // no tensor API
-        groups(s, sg, {input(w), xa, lst, input_or(b, at(w)), weighted ? part : oa}, ab,
-               (n + GEMM_QS_N - 1) / GEMM_QS_N, GEMM_QS_SG * 32, experts);
-      else
-        groups(s, ks(vs).mmvq_id_grouped[w.dtype], {input(w), xa, lst, input_or(b, at(w)), weighted ? part : oa}, ab,
-               (n + 3) / 4, 128, experts);
-      if (weighted) each(s, ks(vs).moe_reduce, {part, input(from(wt, wt.rs)), oa}, ab, n, r);
-    }
+    const arg idx{s->moe_ids, 0, bytes};
+    each(s, ks(vs).moe_remap, {input(ids), input(table), idx}, remap_args{ids.rs, table.rs, u32(slots), u32(hot)},
+         slots, c.id.x.rows);
+    const id_mixed m{input(arg{w.b->buf, w.off, ca.off + ca.len - w.off}), input(idx), uint64_t(slots) * 4,
+                     cold.off - w.off, table.rows, hot + cold.rows / n, u32(hot)};
+    id_run(vs, c.id, &m);
   });
 }
 
@@ -1713,7 +1768,7 @@ larch_status fused_moe_gate_up(larch_stream* vs, const larch_tensor* gate_w, con
     if (!pso) throw unsupported("fused_moe_gate_up: no fused kernel for this format");
     writable(o);
     const id_args a{x.rs, x.ndim == 3 ? uint64_t(g.cols) * 2 : 0, g.rs, ids.rs, 0, o.rs, uint64_t(n) * 2, 0, u32(n),
-                    u32(g.cols), u32(slots), 0, 0, 0, u32(experts), u32(x.rows)};
+                    u32(g.cols), u32(slots), 0, 0, 0, u32(experts), u32(x.rows), 0, 0, 0};
     const int64_t cols = MMVQ1_SG * (narrow ? MMVQ1N_C : MMVQ1_NR);
     groups(s, pso, {input(g), input(x), input(ids), input(g), input(u), at(o)}, a, (n + cols - 1) / cols,
            32 * MMVQ1_SG, pairs);
@@ -2218,6 +2273,7 @@ static const vv_ops table = {
     .no_weights = 1u << LARCH_Q2_K,
     .mmvq_verify = mmvq_verify,
     .mmvq_id = mmvq_id,
+    .mmvq_id_mixed = mmvq_id_mixed,
     .sigmoid_mul = sigmoid_mul,
     .attn = attn,
     .moe_route = moe_route,

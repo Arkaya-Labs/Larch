@@ -456,7 +456,7 @@ pub struct ExpertPlan {
     /// slots of the device's store buffer, and a step reads each expert it picks that is not there
     /// from the model file into the slot of a cold one (`store.rs`). Its output is the whole
     /// layer's, bit for bit, where the device's `mmvq_id_mixed` gives `mmvq_id`'s bytes (larch.h:
-    /// the CPU reference and CUDA); a device without the call refuses the load. A store layer keeps
+    /// the CPU reference, CUDA and Metal); a device without the call refuses the load. A store layer keeps
     /// at least the routed count of experts. Leaves `dynamic` unused, and refuses a mixed-layer file
     /// as the expert cache does.
     pub store: bool,
