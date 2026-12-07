@@ -544,6 +544,7 @@ impl Registry {
         tools.push(Box::new(crate::skills::ask_docs::DocsTool {
             engine: None,
             stop: Default::default(),
+            docs: Vec::new(),
         }));
         tools.push(Box::new(crate::skills::web_answer::WebTool {
             engine: None,

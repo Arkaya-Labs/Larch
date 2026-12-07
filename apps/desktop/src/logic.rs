@@ -675,7 +675,7 @@ pub struct CiteLink {
 }
 
 /// The cites of `answer` to `docs`, as folio checks them (the answer is not changed), each once:
-/// a cite whose quote is elsewhere opens the page where it is.
+/// a cite whose quote is elsewhere opens the page where it is, and one with no quote its page.
 pub fn cite_links(answer: &str, docs: &[Doc]) -> Vec<CiteLink> {
     let mut out: Vec<CiteLink> = Vec::new();
     for v in cite::check(answer, docs, &map::labels(docs)).results {
@@ -714,6 +714,32 @@ pub fn cite_links(answer: &str, docs: &[Doc]) -> Vec<CiteLink> {
         };
         if !out.contains(&link) {
             out.push(link);
+        }
+    }
+    // A cite with no quote ("Revenue fell 8% [p. 3]", as every cite of an answer read by parts)
+    // opens its page, unmarked; a page a quote's button already names gets no second one.
+    for r in cite::cited(answer, docs, &map::labels(docs)) {
+        let Some(doc) = docs.iter().find(|d| d.index == r.doc) else {
+            continue;
+        };
+        let n = doc.page_of(r.start);
+        let page = &doc.pages[n];
+        let label = match docs.len() {
+            1 => format!("p. {}", n + 1),
+            _ => format!("{}, p. {}", doc.letter(), n + 1),
+        };
+        let title = format!("{}, p. {}", base_name(&doc.name), n + 1);
+        let named = |l: &CiteLink| l.title == title || l.label.split(':').next() == Some(&label);
+        if !out.iter().any(named) {
+            out.push(CiteLink {
+                label,
+                missing: false,
+                title,
+                page: (doc.text.get(page.start..page.end))
+                    .unwrap_or_default()
+                    .to_owned(),
+                hit: None,
+            });
         }
     }
     out
@@ -2123,6 +2149,30 @@ mod tests {
             ("B, p. 2", "1.pdf, p. 2")
         );
         assert_eq!(&c.page[c.hit.clone().unwrap()], "the longer rate text");
+    }
+
+    /// A cite with no quote opens its page with nothing marked, once; the page a quote's cite
+    /// names gets no second button.
+    #[test]
+    fn a_cite_without_a_quote_opens_its_page() {
+        let two = docs(&[&["A one."], &["B one.", "B two has the rate."]]);
+        let got = cite_links(
+            "The rate is up [B, p. 2]. It is [B, p. 2] and [A, p. 1].",
+            &two,
+        );
+        let shown: Vec<_> = (got.iter())
+            .map(|c| (c.label.as_str(), c.title.as_str(), c.hit.is_none()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("B, p. 2", "1.pdf, p. 2", true),
+                ("A, p. 1", "0.pdf, p. 1", true)
+            ]
+        );
+        assert_eq!(got[0].page.trim(), "B two has the rate.");
+        let d = docs(&[&["First page.", "Second page has words in it."]]);
+        assert_eq!(cite_links(r#""page has words in it" [p. 1]"#, &d).len(), 1);
     }
 
     /// A quote that is not on its page opens where it is, or is marked when it is nowhere.

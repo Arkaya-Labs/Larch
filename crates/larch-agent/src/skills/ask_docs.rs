@@ -27,7 +27,7 @@ use crate::runtime::inference::SeatAdmission;
 use crate::{
     audit::{Audit, AuditEvent, EventKind},
     config::Thinking,
-    folio::source,
+    folio::{self, cite, source},
     memory::{
         self,
         dates::{day_of_month, month_of, year_of},
@@ -2118,13 +2118,24 @@ impl Skill for AskDocs {
         workers: Workers,
         input: &SkillInput,
     ) -> Result<SkillRun, SkillError> {
-        self.run_until(larch, ctx, workers, input, false, &AtomicBool::default())
+        self.run_until(
+            larch,
+            ctx,
+            workers,
+            input,
+            false,
+            &[],
+            &AtomicBool::default(),
+        )
     }
 }
 
 impl AskDocs {
     /// `run`, which `stop` ends with `EngineError::Cancelled`: no worker group starts once it is
     /// set, and every stream of the workers and of the answer is dropped before its next token.
+    /// `docs`, the chat's documents when it reads them by parts, give the answer the chat's page
+    /// citations and their checks (`cite::lettered`, `folio::notes`); none, the files' own.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_until(
         &self,
         larch: &Larch,
@@ -2132,6 +2143,7 @@ impl AskDocs {
         workers: Workers,
         input: &SkillInput,
         all: bool,
+        docs: &[folio::Doc],
         stop: &AtomicBool,
     ) -> Result<SkillRun, SkillError> {
         let mut log = Log::new(ctx, NAME);
@@ -2192,13 +2204,24 @@ impl AskDocs {
             ));
         }
         notes.extend(unread(&gathered));
-        let markdown = [answered.clone()]
-            .into_iter()
+        // On a chat's documents read by parts (`docs`), the answer cites pages as the chat's own
+        // answers do, and gets their checks: a quote or number not on the page it cites.
+        let shown = with_pages(&answered, &facts, &gathered);
+        let (shown, checked) = match docs.is_empty() || answered == NOT_FOUND {
+            true => (shown, Vec::new()),
+            false => {
+                let shown = cite::lettered(&shown, docs);
+                let checked = folio::notes(&shown, docs, &input.question, false);
+                (shown, checked)
+            }
+        };
+        let notes = (notes.iter()).map(|n| with_pages(n, &facts, &gathered));
+        let markdown = std::iter::once(shown)
+            .chain(checked)
             .chain(notes)
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
             .join("\n\n");
-        let markdown = with_pages(&markdown, &facts, &gathered);
         let line = format!(
             "{NAME} on {}: \"{}\": {} facts cited, {} dropped, {} workers without a list",
             input.folder,
@@ -3121,6 +3144,9 @@ pub(crate) struct DocsTool {
     pub(crate) engine: Option<(Larch, AskDocs, Workers)>,
     /// Ends the run when set (`AskDocs::run_until`): a chat sets it when its turn is dropped.
     pub(crate) stop: Arc<AtomicBool>,
+    /// The chat's documents when they are read by parts (`folio::Route::Large`), whose page
+    /// citations and checks the answer gets; empty otherwise.
+    pub(crate) docs: Vec<folio::Doc>,
 }
 
 impl crate::tool::Tool for DocsTool {
@@ -3177,7 +3203,7 @@ impl crate::tool::Tool for DocsTool {
             question: question.into(),
             search: search.into(),
         };
-        match skill.run_until(larch, ctx, *workers, &input, all, &self.stop) {
+        match skill.run_until(larch, ctx, *workers, &input, all, &self.docs, &self.stop) {
             // The folder too, so "which folder did you read?" has an answer (a user's chat named
             // another one).
             Ok(run) => {

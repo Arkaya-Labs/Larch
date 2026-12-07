@@ -2055,6 +2055,10 @@ impl<'a> Turn<'a> {
             _ => Box::new(ask_docs::DocsTool {
                 engine: Some((a.larch.clone(), skill, workers)),
                 stop: Arc::clone(&stop),
+                docs: match (&a.large, &a.held) {
+                    (Some(_), Some(held)) => held.docs.clone(),
+                    _ => Vec::new(),
+                },
             }),
         };
         let (ctx, audit, event) = (a.ctx.clone(), a.audit.clone(), a.audit_event());

@@ -329,6 +329,36 @@ pub fn numbers(
     notes
 }
 
+/// `answer`, ask_docs's on `docs` read by parts (`[a.pdf, p. 3]`, `[a.pdf, p. 3; b.pdf, p. 9]`
+/// as `ask_docs::with_pages` writes them), with each citation of a page of one of `docs` as the
+/// chat writes its own: `[p. 3]`, or `[B, p. 9]` when there are several. Those are the
+/// citations the app shows as pills and `check` and `numbers` read: a long document's answer
+/// had neither (the ease and speed report, 7 Dec). A citation of a line (`notes.md:7`), or of
+/// a file not in `docs`, stays as it is. Both count pages from 1 by the text's page breaks.
+pub fn lettered(answer: &str, docs: &[Doc]) -> String {
+    let several = docs.len() > 1;
+    let page = |part: &str| {
+        let (file, page) = part.rsplit_once(", p. ")?;
+        let n = page.parse::<usize>().ok()?;
+        let doc = docs.iter().find(|d| d.name == file)?;
+        Some(match several {
+            true => format!("{}, p. {n}", doc.letter()),
+            false => format!("p. {n}"),
+        })
+    };
+    ask_docs::bracketed(answer, |inner| {
+        let parts: Vec<&str> = inner.split("; ").collect();
+        parts.iter().any(|p| page(p).is_some()).then(|| {
+            let shown: Vec<String> = (parts.iter())
+                .map(|p| page(p).unwrap_or_else(|| (*p).to_owned()))
+                .collect();
+            // One citation a bracket, as the chat cites.
+            (shown.join("] ["), 0)
+        })
+    })
+    .0
+}
+
 /// Where the first document page that has `number` is: "on p. 5", "in B on p. 5".
 fn found_at(number: &str, docs: &[Doc]) -> String {
     let several = docs.len() > 1;
@@ -1161,5 +1191,39 @@ mod tests {
             b
         }];
         assert!(notes(r#""The fee is $***** per month" [p. 1]"#, &b).is_empty());
+    }
+
+    /// ask_docs's page citations on the chat's documents are written as the chat's own, one a
+    /// bracket, and the checks read them; a line's citation and another file's stay.
+    #[test]
+    fn a_long_documents_answer_cites_pages_as_the_chat_does() {
+        let mut guide = doc(
+            0,
+            &["The limit is $7,000.", "It is phased out above $150,000."],
+        );
+        guide.name = "guide.pdf".into();
+        let mut notes = doc(1, &["Notes."]);
+        notes.name = "notes.md".into();
+        let one = [guide.clone()];
+        assert_eq!(
+            lettered(
+                "It is $7,000 [guide.pdf, p. 1]. Out [guide.pdf, p. 2; guide.pdf, p. 1].",
+                &one
+            ),
+            "It is $7,000 [p. 1]. Out [p. 2] [p. 1]."
+        );
+        let two = [guide, notes];
+        assert_eq!(
+            lettered(
+                "Out [guide.pdf, p. 2; notes.md:7]. See [1] and [other.pdf, p. 3].",
+                &two
+            ),
+            "Out [A, p. 2] [notes.md:7]. See [1] and [other.pdf, p. 3]."
+        );
+        let shown = lettered("The limit is $150,000 [guide.pdf, p. 1].", &one);
+        assert_eq!(
+            crate::folio::notes(&shown, &one, "", false),
+            ["_Number not on the page its sentence cites: 150000 (on p. 2)._"]
+        );
     }
 }
