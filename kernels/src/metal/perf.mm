@@ -48,7 +48,7 @@ void usage() {
   std::puts("usage:");
   std::puts("  metal_perf copy --device ORDINAL --bytes BYTES --iterations COUNT");
   std::puts("  metal_perf mmvq --device ORDINAL --format FORMAT --rows ROWS --n COLS --k WIDTH --iterations COUNT "
-            "[--copies C]");
+            "[--copies C] [--verify 0|1]");
   std::puts("  metal_perf st --device ORDINAL --format FORMAT|all --n COLS --k WIDTH --iterations COUNT");
   std::puts("  metal_perf dequant --device ORDINAL --format FORMAT --n ROWS --k WIDTH --iterations COUNT");
   std::puts("  metal_perf mmvq-id --device ORDINAL --format FORMAT --experts COUNT --rows ROWS --slots USED --n COLS "
@@ -432,10 +432,14 @@ void run_dequant(const arguments& parsed) {
 }
 
 void run_mmvq(const arguments& parsed) {
-  require_only(parsed, {"--device", "--format", "--rows", "--n", "--k", "--iterations", "--copies"});
+  require_only(parsed, {"--device", "--format", "--rows", "--n", "--k", "--iterations", "--copies", "--verify"});
   const uint64_t ordinal = bounded(parsed, "--device", 0, std::numeric_limits<int32_t>::max());
   const quant_format quant = format(required(parsed, "--format"));
-  const uint64_t rows = bounded(parsed, "--rows", 1, 16);
+  // --verify 1 times larch_mmvq_verify (an exact check step's GEMV; its route follows LARCH_METAL_VERIFY_ONE_ROW)
+  // in place of larch_mmvq, up to its 32 rows.
+  const bool verify = parsed.values.count("--verify") && bounded(parsed, "--verify", 0, 1);
+  const auto op = verify ? larch_mmvq_verify : larch_mmvq;
+  const uint64_t rows = bounded(parsed, "--rows", 1, verify ? 32 : 16);
   // --copies C (default 1): C weight copies, iteration i reading copy i % C, so with C x the weight past the
   // system cache each call reads from memory, as a model step's once-per-step weights do.
   const uint64_t copies = parsed.values.count("--copies") ? bounded(parsed, "--copies", 1, 4096) : 1;
@@ -462,18 +466,19 @@ void run_mmvq(const arguments& parsed) {
                                           {dimension(k, "--k"), 1});
   const larch_tensor output = tensor(out, LARCH_F16, 2, {dimension(rows, "--rows"), dimension(n, "--n")},
                                       {dimension(n, "--n"), 1});
-  check(larch_mmvq(run.stream, &weight, &activation, nullptr, &output), run.device, "mmvq warmup");
+  check(op(run.stream, &weight, &activation, nullptr, &output), run.device, "mmvq warmup");
   run.sync("mmvq warmup");
   const uint64_t elapsed_ns = gpu_elapsed(run, [&] {
     for (uint64_t iteration = 0; iteration < iterations; ++iteration) {
       weight.offset = (iteration % copies) * weight_bytes;
-      check(larch_mmvq(run.stream, &weight, &activation, nullptr, &output), run.device, "larch_mmvq");
+      check(op(run.stream, &weight, &activation, nullptr, &output), run.device, verify ? "larch_mmvq_verify" : "larch_mmvq");
     }
   });
   const uint64_t logical_weight_bytes = product(weight_bytes, iterations, "mmvq logical weight bytes");
-  std::printf("mode=mmvq device=%llu format=%s rows=%llu n=%llu k=%llu iterations=%llu gpu_ns=%llu "
+  std::printf("mode=%s device=%llu format=%s rows=%llu n=%llu k=%llu iterations=%llu gpu_ns=%llu "
               "weight_bytes=%llu logical_weight_gbps=%.6f\n",
-              static_cast<unsigned long long>(ordinal), required(parsed, "--format").c_str(),
+              verify ? "mmvq_verify" : "mmvq", static_cast<unsigned long long>(ordinal),
+              required(parsed, "--format").c_str(),
               static_cast<unsigned long long>(rows), static_cast<unsigned long long>(n), static_cast<unsigned long long>(k),
               static_cast<unsigned long long>(iterations), static_cast<unsigned long long>(elapsed_ns),
               static_cast<unsigned long long>(weight_bytes), bytes_per_ns(logical_weight_bytes, elapsed_ns));
