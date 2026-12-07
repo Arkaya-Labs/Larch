@@ -11,6 +11,7 @@ mod experts;
 mod fake;
 pub mod gguf;
 pub mod learn;
+pub mod odds;
 pub mod oracle;
 pub mod projector;
 pub mod q2k;
@@ -23,7 +24,7 @@ pub mod vision;
 
 pub use chat::{ChatTemplate, Message, ToolCall, ToolMessage};
 pub use config::{Arch, ModelConfig, MoeCfg, RopeCfg};
-pub use dflash::{Ask, DflashDrafter, DraftCache, DraftShape, Proposal};
+pub use dflash::{Ask, DflashDrafter, DraftCache, DraftShape, DraftTree, Proposal};
 pub use experts::Histogram;
 pub use fake::FakeModel;
 pub use tokcheck::{TokcheckError, tokcheck};

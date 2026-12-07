@@ -88,13 +88,22 @@ pub(crate) fn state_spares(checks: u32, chats: u32) -> u32 {
     checks.min(chats)
 }
 
-/// [`guess_count`] for a loaded model.
-fn guess_max(opts: &EngineOptions, loaded: &Loaded) -> usize {
-    let drafted = loaded
-        .draft
-        .as_ref()
-        .map(|d| d.guesses(opts.drafter_guesses));
+/// [`guess_count`] for a loaded model whose checks may be draft trees where `trees`.
+fn guess_max(opts: &EngineOptions, loaded: &Loaded, trees: bool) -> usize {
+    let asked = opts.drafter_guesses;
+    let drafted = (loaded.draft.as_ref()).map(|d| match trees {
+        true => d.tree_guesses(asked),
+        false => d.guesses(asked),
+    });
     guess_count(opts, drafted, loaded.model.state_slots() > 0) as usize
+}
+
+/// Whether a loaded model takes draft trees ([`StepBatch::tree_mask`]): a recurrent one only
+/// where its checks fold ([`Model::tree_checks`]), and none that reads host rows a token's
+/// ancestors would change (Qwen 4's n-gram context and pooled positions).
+fn takes_trees(model: &dyn Model) -> bool {
+    let host_rows = model.context_tokens() > 0 || model.pool_block() > 0;
+    (model.state_slots() == 0 || model.tree_checks()) && !host_rows
 }
 
 /// Recent tokens the repetition penalty looks at (llama.cpp's `penalty_last_n`).
@@ -492,7 +501,8 @@ impl Dims {
             + self.seqs * (self.max_blocks + 5)
             + logit_rows * (1 + PENALTY_WINDOW)
             + scores
-            + self.tap_seats;
+            + self.tap_seats
+            + TREE_INTS * self.rows;
         [
             ints,
             logit_rows * self.vocab,
@@ -501,6 +511,11 @@ impl Dims {
         .map(|n| (n * 4).max(4) as u64)
     }
 }
+
+/// The ints a step's input takes per row for its draft trees: a check row's
+/// [`StepBatch::tree_mask`] entry, then two a moved row for the kept branches' KV moves after the
+/// step ([`Engine::move_tree_kv`]).
+const TREE_INTS: usize = 3;
 
 /// Router deltas, their version and the caller waiting for them.
 type Swap = (
@@ -2595,7 +2610,9 @@ impl Engine {
         e.sched
             .pace_decode(backend == Backend::Metal, e.opts.decode_share);
         e.sched.pin_mark = e.opts.pin_mark.unwrap_or(crate::sched::PIN_MARK);
-        e.sched.guess_max = guess_max(&e.opts, e.loaded.as_ref().expect("loaded engine"));
+        let loaded = e.loaded.as_ref().expect("loaded engine");
+        e.sched.allow_trees(takes_trees(&*loaded.model));
+        e.sched.guess_max = guess_max(&e.opts, loaded, e.sched.trees);
         e.sched.guess_chats = e.loaded.as_ref().expect("loaded engine").guess_chats as usize;
         e.sched.configure_prefix_cache(if cache_compatible {
             e.opts.prefix_cache_blocks
@@ -4183,7 +4200,8 @@ impl Engine {
                     .ok()
                     .and_then(|p| host_available(&p)),
             );
-            self.sched.guess_max = guess_max(&opts, &loaded);
+            self.sched.allow_trees(takes_trees(&*loaded.model));
+            self.sched.guess_max = guess_max(&opts, &loaded, self.sched.trees);
             self.sched.guess_chats = loaded.guess_chats as usize;
             self.sched.configure_prefix_cache(if cache_compatible {
                 opts.prefix_cache_blocks
@@ -5077,12 +5095,26 @@ impl Engine {
                     continue;
                 }
                 let slot = r.state_slot.expect("a running sequence");
-                match loaded.model.begin_check(&self.s, slot, len as u32) {
+                let treed = !r.tree.is_empty();
+                let begun = match treed {
+                    false => loaded.model.begin_check(&self.s, slot, len as u32),
+                    true => {
+                        let parents: Vec<i32> = std::iter::once(-1).chain(r.tree.clone()).collect();
+                        loaded.model.begin_tree_check(&self.s, slot, &parents)
+                    }
+                };
+                match begun {
                     Ok(()) => {
                         self.sched.checkable = Some(true);
                         checks.push((id, slot));
                     }
-                    Err(KError::Unsupported) => self.sched.uncheck(&mut plan, id),
+                    Err(KError::Unsupported) => {
+                        // A model that refuses a tree checks chains from now on.
+                        if treed {
+                            self.sched.trees = false;
+                        }
+                        self.sched.uncheck(&mut plan, id)
+                    }
                     Err(e) => return Err(e),
                 }
             }
@@ -5119,6 +5151,8 @@ impl Engine {
         }
         let before = (self.sched.guess_max > 0).then(|| self.sh.now());
         let as_check = self.decodes_as_check(&plan);
+        let treed =
+            (plan.prefill.iter()).any(|p| self.sched.req(p.0).is_some_and(|r| !r.tree.is_empty()));
         let wall = Instant::now();
         let ran = match self.execute(&plan) {
             // A backend without the check kernels: the model refused the step before any op, so
@@ -5139,7 +5173,12 @@ impl Engine {
                 for id in ids {
                     self.sched.uncheck(&mut plan, id);
                 }
-                self.sched.checkable = Some(false);
+                // A backend without the tree entries checks chains from now on; one without
+                // checks at all never guesses again.
+                match treed {
+                    true => self.sched.trees = false,
+                    false => self.sched.checkable = Some(false),
+                }
                 self.sched.logits(&plan, &mut loaded.staging.rows);
                 self.execute(&plan)
             }
@@ -5179,10 +5218,15 @@ impl Engine {
             self.publish_taps();
         }
         self.observe_drafts(&plan)?;
+        self.move_tree_kv(&plan)?;
         let loaded = self.loaded.as_mut().expect("loaded engine");
         for (id, slot) in checks {
             let fed = loaded.staging.sampled.iter().filter(|s| s.0 == id).count();
-            loaded.model.end_check(&self.s, slot, fed as u32)?;
+            let r = self.sched.req(id).expect("planned request");
+            match r.tree.is_empty() {
+                true => loaded.model.end_check(&self.s, slot, fed as u32)?,
+                false => loaded.model.end_tree_check(&self.s, slot, &r.path[..fed])?,
+            }
         }
         self.sched.complete(
             &plan,
@@ -5217,11 +5261,13 @@ impl Engine {
                 .collect::<Vec<_>>()
                 .join(";");
             eprintln!(
-                "larch_guesses,rounds={},tried={},kept={},draft_us={},unguessed={unguessed}",
+                "larch_guesses,rounds={},tried={},kept={},draft_us={},unguessed={unguessed},tree_rounds={},off_path={}",
                 t.guess_rounds,
                 t.guesses_tried,
                 t.guesses_kept,
-                plan.draft_ns / 1000
+                plan.draft_ns / 1000,
+                t.tree_rounds,
+                t.off_path
             );
         }
         self.flush_spans();
@@ -5280,6 +5326,58 @@ impl Engine {
         }
     }
 
+    /// After a step of draft trees: each check's kept rows past the first to the positions after
+    /// its first, where its sequence reads them (`ops::kv_copy`, every layer). A call never reads a
+    /// slot it writes: a move that would, waits for the next call.
+    fn move_tree_kv(&mut self, plan: &StepPlan) -> Result<(), KError> {
+        let loaded = self.loaded.as_mut().expect("loaded engine");
+        let mut moves: Vec<(i32, i32)> = Vec::new();
+        for &(id, start, _) in &plan.prefill {
+            let r = self.sched.req(id).expect("planned request");
+            if r.tree.is_empty() {
+                continue;
+            }
+            let fed = loaded.staging.sampled.iter().filter(|s| s.0 == id).count();
+            let path = r.path[..fed].iter().enumerate();
+            for (i, &t) in path.filter(|&(i, &t)| t as usize != i) {
+                moves.push((r.seq.slot(start + t as usize), r.seq.slot(start + i)));
+            }
+        }
+        if moves.is_empty() {
+            return Ok(());
+        }
+        let mc = loaded.model.config();
+        let pool = KvPool {
+            k: &loaded.k,
+            v: &loaded.v,
+            n_blocks: self.sched.blocks.total() as u32,
+            block_tokens: BLOCK_TOKENS as u32,
+            n_layers: mc.kv_layers,
+            n_kv_heads: mc.n_kv_heads,
+            head_dim: mc.head_dim,
+            dtype: loaded.kv_dtype,
+        };
+        // Past every region a step uploads: the input's last two ints a row ([`TREE_INTS`]).
+        let room = 2 * loaded.dims.rows;
+        let base = loaded.input.bytes() / 4 - room as u64;
+        let mut round: Vec<(i32, i32)> = Vec::new();
+        let flush = |round: &mut Vec<(i32, i32)>| -> Result<(), KError> {
+            let n = round.len();
+            let (from, to): (Vec<i32>, Vec<i32>) = round.drain(..).unzip();
+            self.s
+                .upload(&loaded.input, base * 4, &[from, to].concat())?;
+            let t = |i: u64| Tensor::new(&loaded.input, (base + i) * 4, DType::I32, &[n as i64]);
+            ops::kv_copy(&self.s, &t(0)?, &t(n as u64)?, &pool)
+        };
+        for (f, t) in moves {
+            if round.iter().any(|&(rf, rt)| rf == t || rt == f) || round.len() == room / 2 {
+                flush(&mut round)?;
+            }
+            round.push((f, t));
+        }
+        flush(&mut round)
+    }
+
     /// Feeds the drafter every position the step committed: each sequence's decode row, prompt
     /// chunk, or a check's rows up to the last token it kept (the step's sampled tokens, before
     /// [`Scheduler::complete`] drops the rest), from the step's taps of every row.
@@ -5309,6 +5407,11 @@ impl Engine {
                 0 => len,
                 _ => st.sampled.iter().filter(|s| s.0 == id).count(),
             } as u32;
+            // A tree's kept rows are its walk's, in order; a chain's its first `kept`.
+            let rows: Vec<u32> = match r.tree.is_empty() {
+                true => (first..first + kept).collect(),
+                false => r.path[..kept as usize].iter().map(|&t| first + t).collect(),
+            };
             let (session, untapped) = (r.parks_as(), !st.drafted);
             draft.observe(
                 &self.s,
@@ -5317,7 +5420,7 @@ impl Engine {
                 session,
                 start,
                 n,
-                first..first + kept,
+                &rows,
                 &r.seq.tokens,
                 untapped,
             )?;
@@ -5480,7 +5583,11 @@ impl Engine {
                         .iter()
                         .any(|&t| t & IMAGE_TOKEN != 0)
             });
+        // A tree's check reads a mask no capture holds: eager.
+        let treed = (plan.prefill.iter())
+            .any(|p| !(self.sched.req(p.0).expect("planned request").tree).is_empty());
         let key = if !replay
+            || treed
             || n_taps > 0
             || (hybrid && self.opts.guessing() && backend != Backend::Cuda)
             || self.sched.version != 0
@@ -5648,7 +5755,9 @@ impl Engine {
             at[i] = at[i - 1] + lengths[i - 1];
         }
         let tap_rows = at[9] + lengths[9];
-        packed.resize(tap_rows + n_taps, 0);
+        // A tree step's masks (its check rows') follow the taps.
+        let (tree_at, np_rows) = (tap_rows + n_taps, token_rows - nd - pad);
+        packed.resize(tree_at + if treed { np_rows } else { 0 }, 0);
         packed.fill(0);
         packed[at[2]..at[2] + lengths[2]].fill(-1);
         packed[at[8]..at[9]].fill(-1);
@@ -5660,9 +5769,23 @@ impl Engine {
         let (context_n, block) = (loaded.model.context_tokens(), loaded.model.pool_block());
         let host_on = context_n > 0 || block > 0;
         let (mut context, mut pooled) = (Vec::new(), Vec::new());
+        // A tree's check row t sits at its check's start plus its depth (its rope position), its
+        // K and V at start + t.
+        let at_depth = |id: u64, p: usize| {
+            let r = req(id);
+            if r.tree.is_empty() {
+                return p;
+            }
+            let (mut d, mut row) = (0, p - r.seq.n_kv);
+            while row > 0 {
+                (d, row) = (d + 1, r.tree[row - 1] as usize);
+            }
+            r.seq.n_kv + d
+        };
         let mut feed = |id: u64, p: usize| {
             let s = &req(id).seq;
             let t = s.tokens[p];
+            let (kv, p) = (p, at_depth(id, p));
             packed[at[0] + row] = if t & IMAGE_TOKEN != 0 {
                 image_rows.push((row, id, p));
                 0
@@ -5683,7 +5806,7 @@ impl Engine {
                 Some(_) if multi => packed[at[1] + 4 * row..][..4].copy_from_slice(&four(p)),
                 Some(_) => packed[at[1] + row] = four(p)[0],
             }
-            packed[at[2] + row] = s.slot(p);
+            packed[at[2] + row] = s.slot(kv);
             if host_on {
                 let token = |q: usize| match s.tokens[q] {
                     t if t & IMAGE_TOKEN != 0 => IMAGE_CONTEXT,
@@ -5779,6 +5902,23 @@ impl Engine {
         for (slot, t) in packed[tap_rows..].iter_mut().zip(&taps[..n_taps]) {
             *slot = t.1;
         }
+        if treed {
+            // Each check row's mask: its parent's and its own bit (a chain's parent the row before).
+            let masks = &mut packed[tree_at..];
+            let mut m = 0;
+            for &(id, _, len) in &plan.prefill {
+                let tree = &req(id).tree;
+                for t in 0..len {
+                    let parent = match t {
+                        0 => None,
+                        t if tree.is_empty() => Some(t - 1),
+                        t => Some(tree[t - 1] as usize),
+                    };
+                    masks[m] = parent.map_or(0, |p| masks[m - t + p]) | 1 << t;
+                    m += 1;
+                }
+            }
+        }
         if hybrid {
             let lens = plan
                 .decode
@@ -5853,7 +5993,15 @@ impl Engine {
             logits_rows: t(7)?,
             attn_splits: splits,
             check: as_check,
-            tree_mask: None,
+            tree_mask: match treed {
+                true => Some(Tensor::new(
+                    &loaded.input,
+                    (tree_at * 4) as u64,
+                    DType::I32,
+                    &[np_rows as i64],
+                )?),
+                false => None,
+            },
         };
         let mc = loaded.model.config();
         let (vocab, d_model) = (mc.vocab, mc.d_model as usize);
@@ -6203,10 +6351,21 @@ impl Engine {
             // A check's rows are its sequence's, in order: row j checks guess j, and the first row
             // that does not keep its guess (or keeps a stop token) emits the sequence's last token
             // this step. Grammar sequences never guess.
-            if l.sample && stopped != Some(l.id) {
-                let guess = (r.guesses > 0)
-                    .then(|| r.seq.tokens.get(l.pos + 1).copied())
-                    .flatten();
+            // A tree's check samples the rows its walk reaches: row 0, then the child of each
+            // sampled row whose guess it keeps.
+            let tree_row = (!r.tree.is_empty()).then(|| l.pos - r.seq.n_kv);
+            if tree_row == Some(0) {
+                r.path.clear();
+                r.path.push(0);
+            }
+            let walked = tree_row.is_none_or(|t| r.path.last() == Some(&(t as u32)));
+            if l.sample && stopped != Some(l.id) && walked {
+                let guess = match tree_row {
+                    Some(_) => None,
+                    None => (r.guesses > 0)
+                        .then(|| r.seq.tokens.get(l.pos + 1).copied())
+                        .flatten(),
+                };
                 let top_n = r.top_n();
                 let t = match r.grammar.as_mut().filter(|g| g.constrained()) {
                     Some(g) => {
@@ -6240,7 +6399,15 @@ impl Engine {
                     g.advance(t.id, &r.stop_tokens);
                 }
                 let stops = !r.ignore_eos && r.stop_tokens.contains(&t.id);
-                if r.guesses > 0 && (guess != Some(t.id) || stops) {
+                if let Some(row) = tree_row {
+                    let n_kv = r.seq.n_kv;
+                    let child = (row + 1..=r.guesses)
+                        .find(|&c| r.tree[c - 1] as usize == row && r.seq.tokens[n_kv + c] == t.id);
+                    r.path.extend(child.map(|c| c as u32));
+                    if child.is_none() || stops {
+                        stopped = Some(l.id);
+                    }
+                } else if r.guesses > 0 && (guess != Some(t.id) || stops) {
                     stopped = Some(l.id);
                 }
                 sampled.push((l.id, t));
@@ -9464,10 +9631,10 @@ mod tests {
             tap_seats: 0,
             tap_floats: 0,
         };
-        // The new buffers total 296219136 bytes, while net growth is only 263065600.
+        // The new buffers total 296226048 bytes, while net growth is only 263065600.
         // A free-memory figure just below the new total funds net growth but not the swap peak.
-        assert!(!dims.growth_fits(296_219_135, 64, 576, 0));
-        assert!(dims.growth_fits(296_219_136, 64, 576, 0));
+        assert!(!dims.growth_fits(296_226_047, 64, 576, 0));
+        assert!(dims.growth_fits(296_226_048, 64, 576, 0));
     }
 
     /// #107's growth rules merged with this branch's: an observed prefill grows only to the rows
@@ -11139,7 +11306,7 @@ mod tests {
         use std::sync::atomic::{AtomicU64, Ordering};
 
         use super::*;
-        use crate::engine::{MANY_SEATS, check_key, evict_lru};
+        use crate::engine::{MANY_SEATS, check_key, evict_lru, guess_max};
         use crate::guess::{Costs, Drafter, PromptLookup};
         use crate::sched::Namespace;
         use crate::suffix::SuffixDrafter;
@@ -13736,6 +13903,103 @@ mod tests {
                 let (out, stats) = run_draft(arch, Drafted::Dflash2(7), &reqs);
                 same(&out, &plain);
                 assert!(stats.rounds > 0, "{arch:?} {stats:?}");
+            }
+        }
+
+        /// DFlash2 draft trees (LARCH_DRAFT_TREE) checked in place of chains, on the dense, hybrid
+        /// and MoE hybrid targets (the hybrids folding their checks): the same output as without
+        /// guesses, with tree rounds. A dense target's trees may be wider than the drafter's block.
+        #[test]
+        fn dflash2_tree_greedy_output_is_unchanged() {
+            for (arch, seed) in [(Arch::Llama, 0), (Arch::Qwen35, 2), (Arch::Qwen35Moe, 3)] {
+                let mut reqs = prompts(seed);
+                reqs.push(Request::new(prompts(seed + 7)[2].prompt.clone(), 200));
+                let (plain, _) = run(arch, false, 0, Box::new(PromptLookup), &reqs);
+                let draft = Some(Drafted::Dflash2(15));
+                let (mut e, h) = engine_with(arch, 0, Box::new(PromptLookup), 0, false, draft);
+                (e.sched.trees, e.sched.tree_min) = (true, 7);
+                let loaded = e.loaded.as_ref().unwrap();
+                e.sched.guess_max = guess_max(&e.opts, loaded, true);
+                let most = match arch.hybrid() {
+                    true => Transformer::CHECK_ROWS - 1,
+                    false => crate::MAX_GUESSES,
+                };
+                assert_eq!(e.sched.guess_max, most as usize, "{arch:?}");
+                let hs: Vec<_> = reqs.iter().map(|r| h.submit(r.clone()).unwrap()).collect();
+                let out = drive(&mut e, &hs);
+                same(&out, &plain);
+                let t = &e.sched.tot;
+                assert!(t.tree_rounds > 0, "{arch:?}: {t:?}");
+                assert!(t.guess_k[7..].iter().any(|&n| n > 0), "{arch:?}: {t:?}");
+                if !arch.hybrid() {
+                    assert!(t.guess_k[8..].iter().any(|&n| n > 0), "{arch:?}: {t:?}");
+                }
+            }
+        }
+
+        use larch_model::odds::{Acceptance, RowOdds};
+
+        /// Guesses trees from the plain run's outputs: row 1 a wrong token beside the right one
+        /// (row 2), whose child (row 3) has a wrong child (row 4) beside the right one (row 5), and
+        /// on (row 6): every kept branch leaves the likeliest path, so its KV moves (rows 2 and 3
+        /// onto 1 and 2 cannot share a copy) and a hybrid reruns its kept branch.
+        struct TreeOracle(Vec<Vec<u32>>);
+
+        impl Drafter for TreeOracle {
+            fn propose(&mut self, _: u64, _: Namespace, _: &[u32], _: usize, _: &mut Vec<u32>) {}
+
+            fn propose_tree(
+                &mut self,
+                _: u64,
+                _: Namespace,
+                tokens: &[u32],
+                guesses: usize,
+                out: &mut Vec<u32>,
+                parents: &mut Vec<i32>,
+                _: &Acceptance,
+                _: &mut Vec<RowOdds>,
+            ) -> bool {
+                let Some(full) =
+                    (self.0.iter()).find(|f| f.len() > tokens.len() && f.starts_with(tokens))
+                else {
+                    return false;
+                };
+                let next = &full[tokens.len()..];
+                let wrong = |t: u32| (t + 1) % tiny::VOCAB;
+                let rows = [(wrong(next[0]), 0), (next[0], 0)]
+                    .into_iter()
+                    .chain(next.get(1).map(|&t| (t, 2)))
+                    .chain(next.get(2).map(|&t| (wrong(t), 3)))
+                    .chain(next.get(2).map(|&t| (t, 3)))
+                    .chain(next.get(3).map(|&t| (t, 5)));
+                for (t, p) in rows.take(guesses) {
+                    out.push(t);
+                    parents.push(p);
+                }
+                true
+            }
+        }
+
+        /// Trees of guesses the target keeps off their likeliest path ([`TreeOracle`]), on the
+        /// dense, hybrid and MoE hybrid targets, five chats at once: the same output as without
+        /// guesses, most rounds kept off their path, more than a guess a round kept.
+        #[test]
+        fn trees_kept_off_their_path_leave_output_unchanged() {
+            for (arch, seed) in [(Arch::Llama, 0), (Arch::Qwen35, 2), (Arch::Qwen35Moe, 3)] {
+                let reqs = prompts(seed);
+                let (plain, _) = run(arch, false, 0, Box::new(PromptLookup), &reqs);
+                let full = (reqs.iter().zip(&plain))
+                    .map(|(r, o)| [&r.prompt[..], &o.ids[..]].concat())
+                    .collect();
+                let (mut e, h) = engine(arch, 7, Box::new(TreeOracle(full)), 0, false);
+                (e.sched.trees, e.sched.tree_min) = (true, 7);
+                let hs: Vec<_> = reqs.iter().map(|r| h.submit(r.clone()).unwrap()).collect();
+                let out = drive(&mut e, &hs);
+                same(&out, &plain);
+                let t = &e.sched.tot;
+                // A round that kept no guess (its next token not the drafted one) stays on the path.
+                assert!(t.off_path * 2 > t.tree_rounds, "{arch:?}: {t:?}");
+                assert!(t.guesses_kept > t.tree_rounds, "{arch:?}: {t:?}");
             }
         }
 

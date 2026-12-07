@@ -5,10 +5,12 @@
 use std::collections::HashMap;
 
 use larch_kernels::{Buffer, DType, Device, KError, Stream, Tensor};
+use larch_model::odds::{Acceptance, Label, POSITIONS, RowOdds};
 use larch_model::{
     Ask, DflashDrafter, DraftCache, MTP_GUESSES, Model, MtpCache, MtpDrafter, Taps, Transformer,
 };
 
+use crate::MAX_GUESSES;
 use crate::guard;
 use crate::sched::Namespace;
 
@@ -31,6 +33,27 @@ pub trait Drafter {
         _max: usize,
         _out: &mut Vec<u32>,
         _conf: &mut Vec<f32>,
+    ) -> bool {
+        false
+    }
+
+    /// For a drafter that grows draft trees: a tree of up to `guesses` guesses after `tokens`
+    /// (rows 1.., the last token's row 0), each guess in `out` with its parent row in `parents`
+    /// (0 = the last token's row, guess i is row i + 1, each after its parent), and true. A drafter
+    /// that estimates them by the acceptance `model` puts each guess's odds in `odds` (its chance
+    /// never above its parent's), which the scheduler sizes the check by and labels its rows
+    /// with; else it leaves `odds` empty. False, proposing nothing, for any other drafter.
+    #[allow(clippy::too_many_arguments)]
+    fn propose_tree(
+        &mut self,
+        _id: u64,
+        _ns: Namespace,
+        _tokens: &[u32],
+        _guesses: usize,
+        _out: &mut Vec<u32>,
+        _parents: &mut Vec<i32>,
+        _model: &Acceptance,
+        _odds: &mut Vec<RowOdds>,
     ) -> bool {
         false
     }
@@ -228,6 +251,18 @@ impl Draft {
         drafted(asked, self.block())
     }
 
+    /// [`Draft::guesses`] where checks may be draft trees: a tree is as deep as the block but may
+    /// be wider, so a tree drafter's cap is `asked` (0: [`MAX_GUESSES`]).
+    pub(crate) fn tree_guesses(&self, asked: u32) -> u32 {
+        match &self.kind {
+            Kind::Dflash { d, .. } if d.grows_trees() => match asked {
+                0 => MAX_GUESSES,
+                n => n.min(MAX_GUESSES),
+            },
+            _ => self.guesses(asked),
+        }
+    }
+
     /// A DFlash drafter's block rows; None for the MTP block.
     pub(crate) fn block(&self) -> Option<u32> {
         match &self.kind {
@@ -329,7 +364,9 @@ impl Draft {
 
     /// Feeds request `id`'s committed rows of the step whose taps [`Self::taps`] described for
     /// `n` rows: batch rows `rows`, from position `start`, of its tokens `seq` (the MTP block reads
-    /// them). `untapped`: the step ran without the drafter's taps, so the request loses its seat.
+    /// them). A draft tree's kept branch skips rows: row `rows[0] + t` holds the token at
+    /// `start + t`, and the branch's rows go to the positions from `start` on. `untapped`: the
+    /// step ran without the drafter's taps, so the request loses its seat.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn observe(
         &mut self,
@@ -339,7 +376,7 @@ impl Draft {
         session: u64,
         start: usize,
         n: usize,
-        rows: std::ops::Range<u32>,
+        rows: &[u32],
         seq: &[u32],
         untapped: bool,
     ) -> Result<(), KError> {
@@ -353,8 +390,11 @@ impl Draft {
         let Some(i) = self.sync(id, session, start as u32, seq) else {
             return Ok(());
         };
-        let tokens = &seq[start..start + rows.len()];
-        self.held[i].extend_from_slice(tokens);
+        let first = rows.first().copied().unwrap_or(0);
+        let tokens: Vec<u32> = (rows.iter())
+            .map(|&r| seq[start + (r - first) as usize])
+            .collect();
+        self.held[i].extend_from_slice(&tokens);
         match &mut self.kind {
             Kind::Dflash {
                 d,
@@ -365,11 +405,17 @@ impl Draft {
             } => {
                 let k = d.target_layers().len() as i64;
                 let taps = Tensor::new(taps, 0, DType::F32, &[k * n as i64, *d_model])?;
-                d.observe(s, &mut caches[i], &taps, rows)
+                d.observe_rows(s, &mut caches[i], &taps, rows)
             }
             Kind::Mtp { d, caches } => {
                 let t = model.transformer().ok_or(KError::InvalidArg)?;
-                d.observe(t, s, &mut caches[i], n, rows, tokens)
+                // The MTP block checks chains: its rows are consecutive.
+                let first = rows.first().copied().unwrap_or(0);
+                let range = first..first + rows.len() as u32;
+                if !range.clone().eq(rows.iter().copied()) {
+                    return Err(KError::InvalidArg);
+                }
+                d.observe(t, s, &mut caches[i], n, range, &tokens)
             }
         }
     }
@@ -524,6 +570,51 @@ impl DraftStep<'_> {
 }
 
 impl Drafter for DraftStep<'_> {
+    fn propose_tree(
+        &mut self,
+        id: u64,
+        _: Namespace,
+        tokens: &[u32],
+        guesses: usize,
+        out: &mut Vec<u32>,
+        parents: &mut Vec<i32>,
+        model: &Acceptance,
+        odds: &mut Vec<RowOdds>,
+    ) -> bool {
+        let Some(i) = self.drafting(id, tokens) else {
+            return false;
+        };
+        let Kind::Dflash { d, caches, .. } = &self.draft.kind else {
+            return false;
+        };
+        let Some((embed, head)) = self.model.embed_and_head() else {
+            return false;
+        };
+        let (before, anchor) = tokens.split_at(tokens.len() - 1);
+        match d.propose_tree(
+            self.s,
+            &caches[i],
+            &embed,
+            &head,
+            anchor[0],
+            before,
+            guesses + 1,
+            model,
+        ) {
+            Ok((g, p, c)) => {
+                out.extend(g);
+                parents.extend(p);
+                odds.extend(c);
+                true
+            }
+            Err(KError::Unsupported) => false,
+            Err(e) => {
+                self.err = Some(e);
+                false
+            }
+        }
+    }
+
     fn propose(&mut self, id: u64, _: Namespace, tokens: &[u32], max: usize, out: &mut Vec<u32>) {
         self.guesses(id, tokens, max, out, &mut Vec::new());
     }
@@ -770,6 +861,85 @@ fn bucket(n: usize) -> usize {
 /// first miss ending it: 1 + a + ... + a^k.
 pub(crate) fn expected(a: f64, k: usize) -> f64 {
     (0..=k as i32).map(|i| a.powi(i)).sum()
+}
+
+/// A draft tree's guesses (`parents` in preorder as [`Drafter::propose_tree`] gives them) in the
+/// order a smaller check keeps them, as (row, chance): likeliest first, each chance capped by its
+/// parent's, the earlier row first among equal ones, so each row comes after its parent. A check
+/// of the first k emits 1 + their chances' sum tokens on average (Splash's VerifyBudget).
+pub(crate) fn tree_order(parents: &[i32], odds: &[RowOdds]) -> Vec<(usize, f32)> {
+    let mut capped: Vec<f32> = Vec::with_capacity(odds.len());
+    for (&p, c) in parents.iter().zip(odds.iter().map(|o| o.chance)) {
+        let up = match usize::try_from(p) {
+            Ok(0) => 1.0,
+            Ok(p) => capped.get(p - 1).copied().unwrap_or(0.0),
+            Err(_) => 0.0,
+        };
+        // f32::max takes 0 over a NaN.
+        capped.push(c.max(0.0).min(up));
+    }
+    let mut order: Vec<(usize, f32)> = capped.into_iter().enumerate().collect();
+    order.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    order
+}
+
+/// Cuts a draft tree (`tokens`, `parents` and `odds` in preorder) to the rows of `keep`
+/// ([`tree_order`]'s first k), still in preorder, each parent renumbered; a row whose parent is not
+/// kept goes too. Returns how many it kept.
+pub(crate) fn cut_tree(
+    tokens: &mut Vec<u32>,
+    parents: &mut Vec<i32>,
+    odds: &mut Vec<RowOdds>,
+    keep: &[(usize, f32)],
+) -> usize {
+    let mut kept = vec![false; tokens.len()];
+    for &(r, _) in keep {
+        kept[r] = true;
+    }
+    // Each old row's new row number, 0 while not kept.
+    let mut new = vec![0i32; tokens.len()];
+    let mut n = 0;
+    for i in 0..tokens.len() {
+        let parent = match usize::try_from(parents[i]) {
+            Ok(0) => 0,
+            Ok(p) if p <= i && new[p - 1] > 0 => new[p - 1],
+            _ => continue,
+        };
+        if !kept[i] {
+            continue;
+        }
+        (tokens[n], parents[n], odds[n]) = (tokens[i], parent, odds[i]);
+        n += 1;
+        new[i] = n as i32;
+    }
+    tokens.truncate(n);
+    parents.truncate(n);
+    odds.truncate(n);
+    n
+}
+
+/// The labels of a checked tree ([`Drafter::propose_tree`]'s `guesses`, `parents` and `odds`)
+/// whose walk kept `path` (row 0 first) and selected `picked` at its rows: each guess whose parent
+/// is on the path, kept where the parent's selection is its token (Splash's treeLabels).
+pub(crate) fn tree_labels(
+    guesses: &[u32],
+    parents: &[i32],
+    odds: &[RowOdds],
+    path: &[u32],
+    picked: &[u32],
+) -> Vec<Label> {
+    let place = |row: i32| path.iter().position(|&r| i64::from(r) == i64::from(row));
+    (guesses.iter().zip(parents).zip(odds))
+        .filter_map(|((&t, &p), o)| {
+            let at = place(p)?;
+            Some(Label {
+                position: at.min(POSITIONS - 1),
+                feature: o.feature,
+                accepted: picked.get(at)? == &t,
+                cap: o.cap,
+            })
+        })
+        .collect()
 }
 
 /// The tokens a check of the first `k` guesses emits on average when guess i is kept with chance
@@ -1132,6 +1302,73 @@ mod tests {
         assert_eq!(b, [0, 1, 2, 3, 3, 4, 4, 5, 5, 6, 6]);
         assert!((expected(0.5, 2) - 1.75).abs() < 1e-12);
         assert_eq!(expected(0.0, 8), 1.0);
+    }
+    /// A tree's rows by chance capped by their parent's, the earlier first among equal ones; a
+    /// cut keeps them in preorder with their parents renumbered, and drops a row cut off its parent.
+    #[test]
+    fn a_tree_cut_to_its_likeliest_rows() {
+        // Rows 1..=5 in preorder: 1 <- 0, 2 <- 1, 3 <- 1, 4 <- 0, 5 <- 4. Row 3 claims more than
+        // its parent, row 5 a NaN.
+        let parents = [0, 1, 1, 0, 4];
+        let odds = [0.6, 0.5, 0.9, 0.3, f32::NAN].map(|chance| RowOdds {
+            chance,
+            feature: chance,
+            cap: 1.0,
+        });
+        let order = tree_order(&parents, &odds);
+        assert_eq!(order, [(0, 0.6), (2, 0.6), (1, 0.5), (3, 0.3), (4, 0.0)]);
+        let tokens = vec![11, 12, 13, 14, 15];
+        let cut = |k: usize| {
+            let (mut t, mut p, mut o) = (tokens.clone(), parents.to_vec(), odds.to_vec());
+            let n = cut_tree(&mut t, &mut p, &mut o, &order[..k]);
+            assert_eq!((n, t.len(), p.len(), o.len()), (k, k, k, k));
+            (t, p, o)
+        };
+        let rows = |k| {
+            let (t, p, _) = cut(k);
+            (t, p)
+        };
+        assert_eq!(rows(0), (vec![], vec![]));
+        assert_eq!(rows(2), (vec![11, 13], vec![0, 1]));
+        assert_eq!(cut(2).2, [odds[0], odds[2]]);
+        assert_eq!(rows(4), (vec![11, 12, 13, 14], vec![0, 1, 1, 0]));
+        assert_eq!(rows(5), (tokens.clone(), parents.to_vec()));
+        // Row 5 kept without its parent goes.
+        let (mut t, mut p, mut o) = (tokens.clone(), parents.to_vec(), odds.to_vec());
+        assert_eq!(cut_tree(&mut t, &mut p, &mut o, &[(0, 1.0), (4, 1.0)]), 1);
+        assert_eq!((t, p, o.len()), (vec![11], vec![0], 1));
+    }
+
+    /// A walk that kept rows 0, 1, 3 of the tree 1 <- 0, 2 <- 0, 3 <- 1, 4 <- 1, 5 <- 3, 6 <- 2,
+    /// selecting tokens 11, 13, 99 there: rows under the path are labeled (row 6, under row 2 off
+    /// it, is not), each kept where its parent's selection is its token, at its parent's place.
+    #[test]
+    fn a_walk_labels_the_rows_under_its_path() {
+        let guesses = [11, 12, 13, 14, 15, 16];
+        let parents = [0, 0, 1, 1, 3, 2];
+        let odds: Vec<RowOdds> = (0..6)
+            .map(|i| RowOdds {
+                chance: 0.5,
+                feature: i as f32,
+                cap: 1.0 - i as f32 / 10.0,
+            })
+            .collect();
+        let labels = tree_labels(&guesses, &parents, &odds, &[0, 1, 3], &[11, 13, 99]);
+        let got: Vec<_> = labels
+            .iter()
+            .map(|l| (l.feature, l.position, l.accepted))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (0.0, 0, true),
+                (1.0, 0, false),
+                (2.0, 1, true),
+                (3.0, 1, false),
+                (4.0, 2, false)
+            ]
+        );
+        assert_eq!(labels[2].cap, 0.8);
     }
 
     /// k maximises the step's expected tokens per ns: none when a check costs more than its rows

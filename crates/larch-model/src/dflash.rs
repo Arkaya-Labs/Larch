@@ -29,6 +29,7 @@ use larch_kernels::{Buffer, DType, Device, KError, KvPool, SampleParams, Stream,
 use larch_records::LoadError;
 
 use crate::gguf::{self, Gguf, Value, code};
+use crate::odds::{Acceptance, RowOdds, logit};
 use crate::transformer::{backend, fit_err, flat};
 use crate::vision::f16_value;
 
@@ -707,6 +708,12 @@ impl DflashDrafter {
         self.sh.block
     }
 
+    /// Whether it grows draft trees ([`DflashDrafter::propose_tree`]): a DFlash2 drafter, whose
+    /// tree may hold more rows than its block (its depth is the block's).
+    pub fn grows_trees(&self) -> bool {
+        self.sh.v2.is_some() && self.v2.is_some()
+    }
+
     /// What its header says.
     pub fn shape(&self) -> &DraftShape {
         &self.sh
@@ -878,14 +885,28 @@ impl DflashDrafter {
         taps: &Tensor,
         rows: Range<u32>,
     ) -> Result<(), KError> {
+        if rows.start > rows.end {
+            return Err(KError::InvalidArg);
+        }
+        self.observe_rows(s, c, taps, &rows.collect::<Vec<_>>())
+    }
+
+    /// [`DflashDrafter::observe`] of the tap rows `rows`, in order: a draft tree's kept branch,
+    /// whose rows need not be consecutive.
+    pub fn observe_rows(
+        &self,
+        s: &Stream,
+        c: &mut DraftCache,
+        taps: &Tensor,
+        rows: &[u32],
+    ) -> Result<(), KError> {
         let k = self.sh.target_layers.len() as i64;
         let (d, eps) = (self.sh.d, self.sh.eps);
         let n = taps.shape()[0] / k;
-        let (first, take) = (i64::from(rows.start), rows.len() as u32);
+        let take = rows.len() as u32;
         let fits = taps.dtype() == DType::F32
             && taps.shape() == [n * k, d]
-            && rows.start <= rows.end
-            && i64::from(rows.end) <= n
+            && rows.iter().all(|&r| i64::from(r) < n)
             && (c.ring || c.len + take + self.sh.block <= c.pages * PAGE);
         if !fits {
             return Err(KError::InvalidArg);
@@ -896,9 +917,11 @@ impl DflashDrafter {
         // prefill chunk; dequant + gemm when a long prompt's prefill profile shows it.
         for a in (0..i64::from(take)).step_by(ROWS as usize) {
             let m = (i64::from(take) - a).min(ROWS);
-            // Row r, block j of the gather: tap j of row first + a + r, so `cat` is [m, taps * d].
+            // Row r, block j of the gather: tap j of row rows[a + r], so `cat` is [m, taps * d].
             let ids: Vec<i32> = (0..m)
-                .flat_map(|r| (0..k).map(move |j| (j * n + first + a + r) as i32))
+                .flat_map(|r| {
+                    (0..k).map(move |j| (j * n + i64::from(rows[(a + r) as usize])) as i32)
+                })
                 .collect();
             let [pos, _, _, slots] = self.aux(s, &ids, &[(c, c.len + a as u32, m)])?;
             let gather = Tensor::new(&sc.aux, 0, DType::I32, &[m * k])?;
@@ -1018,7 +1041,7 @@ impl DflashDrafter {
             before,
             n,
         };
-        let mut out = self.pass(s, embed, head, &[ask])?;
+        let mut out = self.propose_many(s, embed, head, &[ask])?;
         Ok(out.pop().expect("one ask, one answer"))
     }
 
@@ -1035,6 +1058,74 @@ impl DflashDrafter {
         head: &Tensor,
         asks: &[Ask],
     ) -> Result<Vec<Proposal>, KError> {
+        let scores = self.scores(s, embed, head, asks)?;
+        Ok((asks.iter().zip(&scores))
+            .map(|(a, b)| self.pick(a.anchor, b))
+            .collect())
+    }
+
+    /// A DFlash2 draft tree of up to `most` rows (the anchor's and `most - 1` guesses) after
+    /// `anchor`, from the block [`DflashDrafter::propose`] runs, scored at every position:
+    /// Splash's best-first tree ([`tree`]), numbered in preorder with each row's likeliest child
+    /// first, so its likeliest path is rows 0, 1, 2, .. as far as it goes. Each guess (rows 1..)
+    /// comes with its parent row (0 = the anchor's) and its odds by `model` (its chance never above
+    /// its parent's). `Unsupported` for a drafter without DFlash2's selector.
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose_tree(
+        &self,
+        s: &Stream,
+        c: &DraftCache,
+        embed: &Tensor,
+        head: &Tensor,
+        anchor: u32,
+        before: &[u32],
+        most: usize,
+        model: &Acceptance,
+    ) -> Result<DraftTree, KError> {
+        let (Some(v), Some(host)) = (self.sh.v2.as_ref(), self.v2.as_ref()) else {
+            return Err(KError::Unsupported);
+        };
+        let ask = Ask {
+            cache: c,
+            anchor,
+            before,
+            n: self.sh.block - 1,
+        };
+        let b = self.scores(s, embed, head, &[ask])?;
+        let b = &b[0];
+        let shape = (v.rank as usize, v.top_k);
+        let most = most.min(TREE_ROWS);
+        let rows = tree(shape, host, anchor, &b.ids, &b.vals, &b.sel, most, model);
+        Ok(preorder(&rows))
+    }
+
+    /// Each ask's guess, from its scores: DFlash's top candidate a position, DFlash2's
+    /// selector chain ([`select`]), with the draft's softmax chance of each.
+    fn pick(&self, anchor: u32, b: &BlockScores) -> Proposal {
+        let picked: Vec<(u32, f32)> = match self.sh.v2.as_ref().zip(self.v2.as_ref()) {
+            None => (0..b.lse.len())
+                .map(|r| (b.ids[r * 64] as u32, b.vals[r * 64]))
+                .collect(),
+            Some((v, host)) => {
+                let shape = (v.rank as usize, v.top_k);
+                select(shape, host, anchor, &b.ids, &b.vals, &b.sel)
+            }
+        };
+        // The selector may take a candidate below the top one: its chance is its own logit's.
+        (picked.into_iter())
+            .zip(&b.lse)
+            .map(|((id, val), l)| (id, (val - l).exp()))
+            .unzip()
+    }
+
+    /// Each ask's [`BlockScores`], in as few passes as the load's rows allow.
+    fn scores(
+        &self,
+        s: &Stream,
+        embed: &Tensor,
+        head: &Tensor,
+        asks: &[Ask],
+    ) -> Result<Vec<BlockScores>, KError> {
         let mut out = Vec::with_capacity(asks.len());
         let mut rest = asks;
         while !rest.is_empty() {
@@ -1062,14 +1153,14 @@ impl DflashDrafter {
         }
     }
 
-    /// One pass of [`DflashDrafter::propose_many`]: refused past the rows it has room for.
+    /// One pass of [`DflashDrafter::scores`]: refused past the rows it has room for.
     fn pass(
         &self,
         s: &Stream,
         embed: &Tensor,
         head: &Tensor,
         asks: &[Ask],
-    ) -> Result<Vec<Proposal>, KError> {
+    ) -> Result<Vec<BlockScores>, KError> {
         let (d, hd, eps) = (self.sh.d, self.sh.head_dim, self.sh.eps);
         let (nh, nkv) = (self.sh.heads, self.sh.kv_heads);
         let v2 = self.sh.v2.as_ref().zip(self.v2.as_ref());
@@ -1312,25 +1403,18 @@ impl DflashDrafter {
             }
             None => Vec::new(),
         };
-        let mut out = Vec::with_capacity(asks.len());
-        for ((a, &from), &m) in asks.iter().zip(&guess_at).zip(&ns) {
-            let (from, m) = (from as usize, m as usize);
-            let (ids, vals) = (&ids[64 * from..][..64 * m], &vals[64 * from..][..64 * m]);
-            let picked: Vec<(u32, f32)> = match v2 {
-                None => (0..m).map(|r| (ids[r * 64] as u32, vals[r * 64])).collect(),
-                Some((v, host)) => {
-                    let sel = &sel[from * v.rank as usize..][..m * v.rank as usize];
-                    select(v, host, a.anchor, ids, vals, sel)
+        let rank = v2.map_or(0, |(v, _)| v.rank as usize);
+        let out = (guess_at.iter().zip(&ns))
+            .map(|(&from, &m)| {
+                let (from, m) = (from as usize, m as usize);
+                BlockScores {
+                    vals: vals[64 * from..][..64 * m].to_vec(),
+                    ids: ids[64 * from..][..64 * m].to_vec(),
+                    lse: lse[from..from + m].to_vec(),
+                    sel: sel[from * rank..][..m * rank].to_vec(),
                 }
-            };
-            // The selector may take a candidate below the top one: its chance is its own logit's.
-            out.push(
-                (picked.into_iter())
-                    .zip(&lse[from..from + m])
-                    .map(|((id, val), l)| (id, (val - l).exp()))
-                    .unzip(),
-            );
-        }
+            })
+            .collect();
         Ok(out)
     }
 
@@ -1394,14 +1478,13 @@ fn q8_row(book: &[u8], rank: usize, id: usize) -> impl Iterator<Item = f32> + '_
 /// top-64 rows, of which the first `top_k` are the candidates; ties go to the better-ranked one.
 /// Each guess comes with its logit.
 fn select(
-    v: &V2Shape,
+    (rank, top_k): (usize, usize),
     host: &V2Host,
     anchor: u32,
     ids: &[i32],
     vals: &[f32],
     sel: &[f32],
 ) -> Vec<(u32, f32)> {
-    let rank = v.rank as usize;
     let mut prev = anchor as usize;
     let mut out = Vec::new();
     for (p, s) in sel.chunks(rank).enumerate() {
@@ -1410,7 +1493,7 @@ fn select(
             .map(|(a, b)| a * b)
             .collect();
         let mut best = (f32::NEG_INFINITY, None);
-        for (&id, &val) in ids[p * 64..][..v.top_k].iter().zip(&vals[p * 64..]) {
+        for (&id, &val) in ids[p * 64..][..top_k].iter().zip(&vals[p * 64..]) {
             if id < 0 {
                 break;
             }
@@ -1427,6 +1510,179 @@ fn select(
         prev = id;
     }
     out
+}
+
+/// An ask's scores ([`DflashDrafter::scores`]): per proposal position, sample_prep's top-64
+/// values and ids and the LSE, and DFlash2's selector rows (`[positions, rank]`, empty without).
+struct BlockScores {
+    vals: Vec<f32>,
+    ids: Vec<i32>,
+    lse: Vec<f32>,
+    sel: Vec<f32>,
+}
+
+/// A draft tree's guesses in preorder: their tokens, parent rows (0 = the anchor's, guess i is
+/// row i + 1) and odds of being kept.
+pub type DraftTree = (Vec<u32>, Vec<i32>, Vec<RowOdds>);
+
+/// `rows` of [`tree`] (row 0 the anchor) renumbered in preorder, each row's children in the order
+/// the tree drew them: each guess (rows 1..) with its new parent row and its chance.
+fn preorder(rows: &[(u32, u16, RowOdds)]) -> DraftTree {
+    let mut kids = vec![Vec::new(); rows.len()];
+    for (r, &(_, p, _)) in rows.iter().enumerate().skip(1) {
+        kids[p as usize].push(r);
+    }
+    let (mut tokens, mut parents, mut chances) = (Vec::new(), Vec::new(), Vec::new());
+    // (old row, its new parent), last first.
+    let mut stack: Vec<(usize, i32)> = kids[0].iter().rev().map(|&r| (r, 0)).collect();
+    while let Some((r, parent)) = stack.pop() {
+        tokens.push(rows[r].0);
+        parents.push(parent);
+        chances.push(rows[r].2);
+        let at = parents.len() as i32;
+        stack.extend(kids[r].iter().rev().map(|&k| (k, at)));
+    }
+    (tokens, parents, chances)
+}
+
+/// A tree step: (score, parent row, position, candidate, its odds).
+type Entry = (f32, u16, usize, usize, RowOdds);
+
+/// The rows a verify block holds, a tree's most (Splash's SPLASH_TARGET_VERIFY_ROWS).
+const TREE_ROWS: usize = 16;
+/// The children a tree row draws at most (SPLASH_TREE_CHILDREN).
+const TREE_CHILDREN: usize = 4;
+
+/// The best-first tree of up to `most` rows Splash's draft_select_tree grows from DFlash2's
+/// candidates at temperature 0 with no lookup chain, as (token, parent row, odds the target keeps
+/// it): row 0 the anchor (its parent itself, chance 1), each later row's parent before it, the
+/// chances in the order the rows grew never rising. At proposal position p each candidate's
+/// chance after a predecessor candidate is the softmax over the position's `top_k` of its logit
+/// plus the selector's edge from that predecessor ([`select`]); a row draws its predecessor's
+/// [`TREE_CHILDREN`] likeliest, each estimated by the acceptance `model`, capped by what the
+/// children before it left of 1 and by the one before it, times its parent's estimate; the tree
+/// takes the open step of the largest estimate next, the earliest pushed among equal ones. Its
+/// likeliest path is [`select`]'s chain.
+// ponytail: no stop-token rule (a greedy Splash lane takes no stop-token row) and no lookup
+// chain rows; add them where a bench shows trees lose rows to either.
+#[allow(clippy::too_many_arguments)]
+fn tree(
+    (rank, c): (usize, usize),
+    host: &V2Host,
+    anchor: u32,
+    ids: &[i32],
+    vals: &[f32],
+    sel: &[f32],
+    most: usize,
+    model: &Acceptance,
+) -> Vec<(u32, u16, RowOdds)> {
+    let positions = sel.len() / rank;
+    let cand = |p: usize, i: usize| ids[p * 64 + i];
+    // prob[p][pred][i] and the pred's likeliest children, over the candidates that exist.
+    let mut prob = vec![vec![vec![0f32; c]; c]; positions];
+    let mut likeliest = vec![vec![[usize::MAX; TREE_CHILDREN]; c]; positions];
+    let succ: Vec<Vec<Vec<f32>>> = (0..positions)
+        .map(|p| {
+            (0..c)
+                .map(|i| match cand(p, i) {
+                    id if id >= 0 => q8_row(&host.succ, rank, id as usize).collect(),
+                    _ => Vec::new(),
+                })
+                .collect()
+        })
+        .collect();
+    for p in 0..positions {
+        let s = &sel[p * rank..][..rank];
+        for pred in 0..if p == 0 { 1 } else { c } {
+            let prev = match p {
+                0 => anchor as i32,
+                _ => cand(p - 1, pred),
+            };
+            if prev < 0 {
+                continue;
+            }
+            let ctx: Vec<f32> = q8_row(&host.pred, rank, prev as usize)
+                .zip(s)
+                .map(|(a, b)| a * b)
+                .collect();
+            let score: Vec<f32> = (0..c)
+                .map(|i| match succ[p][i].is_empty() {
+                    true => f32::NEG_INFINITY,
+                    false => {
+                        vals[p * 64 + i]
+                            + succ[p][i].iter().zip(&ctx).map(|(a, b)| a * b).sum::<f32>()
+                    }
+                })
+                .collect();
+            let best = score.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let w: Vec<f32> = score.iter().map(|&x| (x - best).exp()).collect();
+            let mass: f32 = w.iter().sum();
+            prob[p][pred] = w.iter().map(|x| x / mass).collect();
+            let mut taken = vec![false; c];
+            for slot in &mut likeliest[p][pred] {
+                let pick =
+                    (0..c)
+                        .filter(|&i| !taken[i])
+                        .fold(None, |b: Option<usize>, i| match b {
+                            Some(b) if score[b] >= score[i] => Some(b),
+                            _ => Some(i),
+                        });
+                if let Some(i) = pick {
+                    taken[i] = true;
+                    *slot = i;
+                }
+            }
+        }
+    }
+    // A taken entry's score is -inf.
+    let mut entries: Vec<Entry> = Vec::new();
+    let expand = |entries: &mut Vec<Entry>, row: u16, p: usize, pred: usize, score: f32| {
+        let (mut left, mut bound) = (1.0f32, score);
+        for &drawn in &likeliest[p][pred] {
+            if drawn == usize::MAX || prob[p][pred][drawn] <= 0.0 {
+                return;
+            }
+            let q = prob[p][pred][drawn];
+            let (own, cap) = (model.own(q, p).min(left), left);
+            left -= own;
+            bound = bound.min(score * own);
+            let odds = RowOdds {
+                chance: bound,
+                feature: logit(q),
+                cap,
+            };
+            entries.push((bound, row, p, drawn, odds));
+        }
+    };
+    let anchor_odds = RowOdds {
+        chance: 1.0,
+        feature: f32::INFINITY,
+        cap: 1.0,
+    };
+    let mut rows = vec![(anchor, 0u16, anchor_odds)];
+    if positions > 0 {
+        expand(&mut entries, 0, 0, 0, 1.0);
+    }
+    while rows.len() < most {
+        let Some((at, &(score, parent, p, i, odds))) = entries
+            .iter()
+            .enumerate()
+            .filter(|e| e.1.0 > f32::NEG_INFINITY)
+            .fold(None, |b: Option<(usize, &Entry)>, e| match b {
+                Some(b) if b.1.0 >= e.1.0 => Some(b),
+                _ => Some(e),
+            })
+        else {
+            break;
+        };
+        entries[at].0 = f32::NEG_INFINITY;
+        let row = rows.len() as u16;
+        rows.push((cand(p, i) as u32, parent, odds));
+        if p + 1 < positions {
+            expand(&mut entries, row, p + 1, i, score);
+        }
+    }
+    rows
 }
 
 #[cfg(test)]
@@ -1452,5 +1708,88 @@ mod tests {
         text[1] = special;
         assert_eq!(draft_vocab(v, special, &text), sub, "specials");
         assert_eq!(draft_vocab(1000, 9, &text[1..]), 1000, "another vocabulary");
+    }
+
+    /// A Q8_0 `[vocab, rank]` codebook of scale 1 and `code(row, j)` codes.
+    fn book(vocab: usize, rank: usize, code: impl Fn(usize, usize) -> i8) -> Vec<u8> {
+        let mut b = Vec::new();
+        for r in 0..vocab {
+            for blk in 0..rank / 32 {
+                b.extend(0x3c00u16.to_le_bytes());
+                b.extend((0..32).map(|j| code(r, blk * 32 + j) as u8));
+            }
+        }
+        b
+    }
+
+    /// Preorder keeps each row's parent and token, puts a row's subtree right after it and its
+    /// children in drawn order: best-first rows 0 (anchor), 1 <- 0, 2 <- 0, 3 <- 1, 4 <- 2, 5 <- 1
+    /// become 1 <- 0, 3 <- 1, 5 <- 1, then 2 <- 0, 4 <- 2.
+    #[test]
+    fn a_tree_in_preorder() {
+        let rows = [(9, 0), (11, 0), (12, 0), (13, 1), (14, 2), (15, 1)].map(|(t, p)| {
+            let odds = RowOdds {
+                chance: t as f32,
+                ..RowOdds::default()
+            };
+            (t, p, odds)
+        });
+        let (tokens, parents, chances) = preorder(&rows);
+        assert_eq!(tokens, [11, 13, 15, 12, 14]);
+        assert_eq!(parents, [0, 1, 1, 0, 4]);
+        let chances: Vec<f32> = chances.iter().map(|o| o.chance).collect();
+        assert_eq!(chances, [11.0, 13.0, 15.0, 12.0, 14.0]);
+    }
+
+    /// The tree holds the anchor first, each row after its parent, at most `most` rows, and with
+    /// room for every row, the chain [`select`] walks as the path of each row's likeliest child.
+    #[test]
+    fn the_tree_holds_the_selector_chain() {
+        let (vocab, rank, top_k, positions) = (40usize, 32usize, 4usize, 7usize);
+        let hash = |a: usize, b: usize| ((a * 2654435761 + b * 40503 + 17) % 255) as i32 - 127;
+        let host = V2Host {
+            pred: book(vocab, rank, |r, j| (hash(r, j) / 8) as i8),
+            succ: book(vocab, rank, |r, j| (hash(j, r + 3) / 8) as i8),
+        };
+        let mut ids = vec![-1i32; positions * 64];
+        let mut vals = vec![0f32; positions * 64];
+        for p in 0..positions {
+            for i in 0..top_k {
+                ids[p * 64 + i] = ((p * 7 + i * 5 + 1) % vocab) as i32;
+                vals[p * 64 + i] = 2.0 - i as f32 * 0.5;
+            }
+        }
+        let sel: Vec<f32> = (0..positions * rank)
+            .map(|i| (hash(i, 9) as f32) / 4000.0)
+            .collect();
+        let chain = select((rank, top_k), &host, 3, &ids, &vals, &sel);
+        assert_eq!(chain.len(), positions);
+        let prior = &Acceptance::PRIOR;
+        let small = tree((rank, top_k), &host, 3, &ids, &vals, &sel, TREE_ROWS, prior);
+        assert!(small.len() <= TREE_ROWS && small.len() > positions);
+        assert_eq!((small[0].0, small[0].1, small[0].2.chance), (3, 0, 1.0));
+        for (i, &(_, parent, odds)) in small.iter().enumerate().skip(1) {
+            let chance = odds.chance;
+            assert!(usize::from(parent) < i, "row {i} after its parent");
+            assert!(
+                chance > 0.0 && chance <= small[parent as usize].2.chance,
+                "row {i}'s chance"
+            );
+            assert!(
+                chance <= small[i - 1].2.chance,
+                "row {i} grew after a likelier row"
+            );
+            assert!(
+                odds.feature.is_finite() && odds.cap > 0.0 && odds.cap <= 1.0,
+                "row {i}"
+            );
+        }
+        let all = tree((rank, top_k), &host, 3, &ids, &vals, &sel, 10_000, prior);
+        let (mut at, mut path) = (0u16, Vec::new());
+        while let Some(child) = (1..all.len()).find(|&r| all[r].1 == at) {
+            path.push(all[child].0);
+            at = child as u16;
+        }
+        assert_eq!(path, chain.iter().map(|c| c.0).collect::<Vec<_>>());
     }
 }
