@@ -4277,6 +4277,39 @@ mod tests {
         assert_eq!(ask(&mut s, &mut t, 6, &[50; 25]), (0, 0));
     }
 
+    /// A hybrid's document longer than half the pool keeps its whole chain and its checkpoint in
+    /// the prefix cache, as serve leaves the cache's size to the engine: a second question about
+    /// it reads only its own words. Capped at half the pool, the chain stopped short of the
+    /// checkpoint, and a second question on a 59k-token document read all of it again (m13 on the
+    /// 24 GB M5, 102 s against 2.7 s at 24k, 6 Dec).
+    #[test]
+    fn a_second_question_reuses_a_document_longer_than_half_the_pool() {
+        // Chunks of 64: a kept turn saves only where a chunk ends within its last one.
+        let limits = lim(Policy::DecodeFirst, 4, 64, 0.95);
+        let doc: Vec<u32> = (0..256).collect(); // 16 of the pool's 24 blocks
+        for session in [0, 7] {
+            let mut s = Scheduler::new(24);
+            s.set_state_slots(4);
+            s.configure_prefix_cache(usize::MAX);
+            let mut t = 0;
+            let mut ask = |s: &mut Scheduler, id: u64, q: u32| {
+                // A kept conversation per question, as serve gives a sibling request its own.
+                let session = if session == 0 { 0 } else { session + id };
+                let (r, rx, _) = req(id, [&doc[..], &[q; 5]].concat(), 1, session);
+                s.admit(r);
+                run_all(s, &limits, &[90], &mut t);
+                cached(&rx)
+            };
+            assert_eq!(ask(&mut s, 1, 50), 0, "session {session}");
+            assert_eq!(
+                ask(&mut s, 2, 60),
+                256,
+                "session {session}: the second question"
+            );
+            s.check();
+        }
+    }
+
     /// A prompt's prompt-end checkpoint stands where its own repeat can look up to: a 64-token
     /// prompt's repeat loads the state at 48. A request that parks nothing cuts its chunk there;
     /// a kept session's prompt runs in the chunks it runs without checkpoints.
@@ -4768,15 +4801,15 @@ mod tests {
     fn automatic_reclaims_before_preemption_and_bounds_metadata() {
         let mut s = Scheduler::new(16);
         s.configure_prefix_cache(usize::MAX);
-        // Half the pool (toolcall-opt item 4).
-        assert_eq!(s.prefix.capacity(), 8);
+        // The whole pool, evicted on demand: a full cache still leaves a pool-sized prompt room.
+        assert_eq!(s.prefix.capacity(), 16);
         let limits = lim(Policy::DecodeFirst, 4, 128, 0.99);
         let mut t = 0;
         for id in 1..=8 {
             let (r, _, _) = req(id, vec![id as u32; 65], 1, 0);
             s.admit(r);
             run_all(&mut s, &limits, &[90], &mut t);
-            assert!(s.prefix.len() <= 8);
+            assert!(s.prefix.len() <= 16);
         }
         assert!(s.prefix.evictions > 0);
         let (r, _, _) = req(9, vec![99; 239], 1, 0);

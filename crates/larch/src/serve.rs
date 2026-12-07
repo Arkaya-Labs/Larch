@@ -184,7 +184,7 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
         .map(|s| crate::knob::assignment(s))
         .collect::<Result<_>>()?;
     // Conversations share their system prompt and tools through the prefix cache, so serve turns
-    // it on at the engine's cap (half the pool); LARCH_PREFIX_CACHE_BLOCKS still sets it.
+    // it on at the engine's cap (the whole pool); LARCH_PREFIX_CACHE_BLOCKS still sets it.
     if !env::var("LARCH_PREFIX_CACHE_BLOCKS").is_ok_and(|v| v.parse::<usize>().is_ok()) {
         load.prefix_cache_blocks = usize::MAX;
     }
