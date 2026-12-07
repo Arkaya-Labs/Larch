@@ -1655,6 +1655,75 @@ static void gdn() {
   }
 }
 
+// ABI 7's draft-tree entries (the reference's and Metal's; other backends have none): gdn_conv_tree and gdn_tree over
+// a tree a sequence (parents before their rows, not all in preorder) beside a chain, keeping a row of each or none,
+// and kv_copy moving slots at every layer of a pool.
+static void trees() {
+  struct tree_case {
+    gdn_case c;
+    std::vector<int32_t> parents, keeps;
+  };
+  const tree_case cases[] = {
+      {{2, 4, 32, 4, 8, {6, 3}, {3, 1}, {}}, {-1, 0, 1, 0, 3, 1, -1, 0, 1}, {4, 2}},
+      {{2, 4, 32, 4, 8, {6, 3}, {3, 1}, {}}, {-1, 0, 1, 0, 3, 1, -1, 0, 1}, {}},  // keeping nothing
+      {{16, 32, 128, 4, 4, {9}, {1}, {}}, {-1, 0, 1, 2, 1, 4, 0, 6, 2}, {5}},     // the 35B's layer
+  };
+  for (const auto& [c, parents, keeps] : cases) {
+    const int64_t rows = c.rows(), ch = c.channels(), vh = c.v_heads, hd = c.hd, seqs = int64_t(c.q_lens.size());
+    const size_t conv = size_t(2) * c.n_slots * (c.kernel - 1) * size_t(ch), ssm = size_t(2) * c.n_slots * vh * hd * hd;
+    const std::string kept = keeps.empty() ? ", no row kept" : "";
+    {
+      const std::string name = "gdn_conv_tree " + c.name() + kept;
+      rng g = seeded(name);
+      std::vector<arg> args = {in(LARCH_F16, {rows, ch}, halves(size_t(rows * ch), g)),
+                               in(LARCH_F32, {ch, int64_t(c.kernel)}, floats(size_t(ch) * c.kernel, g, -1, 1)),
+                               in(LARCH_I32, {seqs}, raw(c.live)), in(LARCH_I32, {seqs}, raw(c.q_lens)),
+                               out("gdn_conv", LARCH_F16, {rows, ch}),
+                               pool(halves(conv, g), true, LARCH_F16, "gdn_conv state"),
+                               pool(floats(ssm, g, -1, 1), false, LARCH_F32, "gdn state")};
+      if (!keeps.empty()) args.push_back(in(LARCH_I32, {seqs}, raw(keeps)));
+      args.push_back(in(LARCH_I32, {rows}, raw(parents)));
+      add_test({name, args, [c, k = !keeps.empty(), at = args.size() - 1](larch_stream* s, const larch_tensor* t) {
+                  const larch_gdn_state st = c.state(t, 5);
+                  return larch_gdn_conv_tree(s, &t[0], &t[1], &st, &t[2], &t[3], &t[at], k ? &t[7] : nullptr, &t[4]);
+                }});
+    }
+    {
+      const std::string name = "gdn_tree " + c.name() + kept;
+      rng g = seeded(name);
+      std::vector<arg> args = {in(LARCH_F16, {rows, ch}, halves(size_t(rows * ch), g)),
+                               in(LARCH_F32, {rows, vh}, floats(size_t(rows * vh), g, -3, 3)),
+                               in(LARCH_F32, {rows, vh}, floats(size_t(rows * vh), g, -3, 3)),
+                               in(LARCH_F32, {vh}, floats(size_t(vh), g, -1, 1)),
+                               in(LARCH_F32, {vh}, floats(size_t(vh), g, -2, -0.05f)),
+                               in(LARCH_I32, {seqs}, raw(c.live)), in(LARCH_I32, {seqs}, raw(c.q_lens)),
+                               out("gdn", LARCH_F16, {rows, vh * hd}),
+                               pool(halves(conv, g), false, LARCH_F16, "gdn_conv state"),
+                               pool(floats(ssm, g, -0.5f, 0.5f), true, LARCH_F32, "gdn state")};
+      if (!keeps.empty()) args.push_back(in(LARCH_I32, {seqs}, raw(keeps)));
+      args.push_back(in(LARCH_I32, {rows}, raw(parents)));
+      add_test({name, args, [c, k = !keeps.empty(), at = args.size() - 1](larch_stream* s, const larch_tensor* t) {
+                  const larch_gdn_state st = c.state(t, 8);
+                  return larch_gdn_tree(s, &t[0], &t[1], &t[2], &t[3], &t[4], 1e-6f, &st, &t[5], &t[6], &t[at],
+                                        k ? &t[10] : nullptr, &t[7]);
+                }});
+    }
+  }
+  for (const geometry& p : {geometry{12, 16, 3, 2, 64, 1}, geometry{4, 16, 1, 1, 8, 0}}) {
+    const std::string name = "kv_copy, " + std::to_string(p.n_layers) + " layers of " + std::to_string(p.kv_heads) +
+                             " x " + std::to_string(p.hd);
+    rng g = seeded(name);
+    const std::vector<int32_t> from = {5, 17, 40, 63}, to = {60, 3, 41, 0};
+    add_test({name,
+              {in(LARCH_I32, {4}, raw(from)), in(LARCH_I32, {4}, raw(to)), pool(halves(p.elems(), g), true),
+               pool(halves(p.elems(), g), true)},
+              [p](larch_stream* s, const larch_tensor* t) {
+                const larch_kv_pool kv = p.at(t, 2);
+                return larch_kv_copy(s, &t[0], &t[1], &kv);
+              }});
+  }
+}
+
 static void moe_route() {
   moe_route_case(1, 4, 2, 0);
   moe_route_case(3, 128, 8, 0);  // qwen3moe
@@ -2187,6 +2256,10 @@ int main() {
     gdn();
   else
     std::printf("ops: gdn not on this backend (%s): NOT RUN\n", props.name);
+  if (props.backend == LARCH_BACKEND_METAL || props.backend == LARCH_BACKEND_CPU)  // CUDA and HIP have no entries
+    trees();
+  else
+    std::printf("ops: draft-tree entries not on this backend (%s): NOT RUN\n", props.name);
   if (props.backend == LARCH_BACKEND_CUDA || props.backend == LARCH_BACKEND_CPU)  // HIP and Metal have no entry
     train();
   else

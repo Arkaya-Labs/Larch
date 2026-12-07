@@ -57,9 +57,10 @@ struct kernels {
   // The simdgroup-matrix kernels for GPUs without the tensor API; nil when LARCH_METAL_SIMD_KERNELS=0.
   id<MTLComputePipelineState> gemm_qs[DTYPES], mmvq_id_mm_sg[DTYPES];
   id<MTLComputePipelineState> attn_flash_sg[3];  // head_dim up to 64, 128 and 256
-  id<MTLComputePipelineState> gemm, gemv, gemm_tensor, gemm_tensor_deep, rmsnorm, qk_norm, rope, silu_mul, add, kv_write, attn, attn_split,
-      attn_split_reduce, sp_copy, sp_penalty, sp_part, sp_merge, moe_route, moe_group, moe_gather, moe_reduce,
-      sigmoid_mul, gdn_conv, gdn, gdn1, layernorm, gelu, rope_multi, draft_conv, attn_in, moe_down_tail;
+  id<MTLComputePipelineState> gemm, gemv, gemm_tensor, gemm_tensor_deep, rmsnorm, qk_norm, rope, silu_mul, add,
+      kv_write, kv_copy, attn, attn_split, attn_split_tree, attn_split_reduce, sp_copy, sp_penalty, sp_part, sp_merge,
+      moe_route, moe_group, moe_gather, moe_reduce, sigmoid_mul, gdn_conv, gdn, gdn1, gdn_conv_tree, gdn_tree,
+      layernorm, gelu, rope_multi, draft_conv, attn_in, moe_down_tail;
   id<MTLComputePipelineState> attn_full_sg[2], attn_full_nax;  // head_dim 64 and 72; NAX 64, nil without the tensor API
   // Paged prefill attention on NAX fragments, head_dim exactly 64, 128 and 256 (attn_full_nax.metal); nil without
   // macOS 26.2 and the tensor API, or with LARCH_METAL_ATTN_NAX=0
@@ -485,10 +486,12 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
     k.silu_mul = pipe("vv_silu_mul", 256);
     k.add = pipe("vv_add", 256);
     k.kv_write = pipe("vv_kv_write", 256);
+    k.kv_copy = pipe("vv_kv_copy", 256);
     k.sp_copy = pipe("vv_sp_copy", 256);
     k.sp_penalty = pipe("vv_sp_penalty", 256);
     k.attn = pipe("vv_attn", 32);
     k.attn_split = pipe("vv_attn_split", 32);
+    k.attn_split_tree = pipe("vv_attn_split_tree", 32);
     k.attn_split_reduce = pipe("vv_attn_split_reduce", 32);
     k.sp_part = pipe("vv_sp_part", SP_THREADS);
     k.sp_merge = pipe("vv_sp_merge", 32);  // sized from its pipeline, in whole simdgroups
@@ -529,6 +532,8 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
     k.gdn_conv = pipe("vv_gdn_conv", 256);
     k.gdn = pipe("vv_gdn", 32 * GDN_SG);
     k.gdn1 = pipe("vv_gdn1", 32 * GDN_SG);
+    k.gdn_conv_tree = pipe("vv_gdn_conv_tree", 256);
+    k.gdn_tree = pipe("vv_gdn_tree", 32 * GDN_SG);
     for (int wide = 0; wide < 2 && fed.gdn_chunk; ++wide)
       k.gdn_chunk[wide] = opt("vv_gdn_chunk" + std::to_string(64 << wide), 32 * GDN_SG);
     for (int wide = 0; wide < 3 && tensor_capable && !tensor_off; ++wide)  // nil keeps vv_attn
@@ -537,7 +542,7 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
       k.attn_flash_sg[wide] = opt("vv_attn_flash_sg" + std::to_string(64 << wide), ATTN_FLASH_SG * 32);
     if (st) return st;
     if (k.attn.threadExecutionWidth != 32 || k.attn_split.threadExecutionWidth != 32 ||
-        k.attn_split_reduce.threadExecutionWidth != 32)
+        k.attn_split_tree.threadExecutionWidth != 32 || k.attn_split_reduce.threadExecutionWidth != 32)
       return vv_fail(LARCH_ERR_UNSUPPORTED, "Metal: attention SIMD width is not 32");
 
     larch_device_props p = {};
@@ -1609,7 +1614,7 @@ gdn_args gdn_arguments(const cpu::gdn_checked& c, const larch_gdn_state* state, 
              slots = c.slots, lens = c.lens, snaps = c.snaps;
   return {in.rs, out.rs, w.rs, al.rs, be.rs, dt.rs, av.rs, slots.rs, lens.rs, snaps.rs, st.rs, u32(slots.rows),
           u32(in.cols), state->kernel, state->k_heads, state->v_heads, state->head_dim, snaps.b ? 1u : 0u, eps,
-          1.0f / sqrtf(float(state->head_dim))};
+          1.0f / sqrtf(float(state->head_dim)), 0, 0, 0};
 }
 
 larch_status gdn_conv(larch_stream* vs, const larch_tensor* x, const larch_tensor* w, const larch_gdn_state* state,
@@ -1655,6 +1660,87 @@ larch_status gdn(larch_stream* vs, const larch_tensor* qkv, const larch_tensor* 
            gdn_arguments(c, state, eps),
            MTLSizeMake((state->head_dim + rows_per_group - 1) / rows_per_group, state->v_heads, NSUInteger(slots.rows)),
            MTLSizeMake(32, GDN_SG, 1), false);
+  });
+}
+
+// The tree entries' parents and keeps in their kernels' arguments (keeps optional: none keeps no row).
+gdn_args tree_arguments(gdn_args args, const cpu::gdn_tree_checked& t) {
+  const view par = t.parents, keeps = t.keeps;
+  args.parents_rs = par.rs;
+  args.keeps_rs = keeps.rs;
+  args.has_keeps = keeps.b ? 1u : 0u;
+  return args;
+}
+
+// vv_gdn_conv_tree: gdn_conv's threads, each walking its sequence's tree.
+larch_status gdn_conv_tree(larch_stream* vs, const larch_tensor* x, const larch_tensor* w, const larch_gdn_state* state,
+                            const larch_tensor* slots_i32, const larch_tensor* q_lens_i32,
+                            const larch_tensor* parents_i32, const larch_tensor* keeps_i32_or_null,
+                            const larch_tensor* out) {
+  return run("gdn_conv_tree", [&] {
+    const cpu::gdn_checked c = cpu::check_gdn_conv(sizer(vs), x, w, state, slots_i32, q_lens_i32, nullptr, out);
+    const cpu::gdn_tree_checked t = cpu::check_gdn_tree(sizer(vs), c, parents_i32, keeps_i32_or_null);
+    const view xv = c.in, wv = c.w, o = c.out, st = c.state, slots = c.slots, lens = c.lens, par = t.parents,
+               keeps = t.keeps;
+    writable(o);
+    writable(st);
+    if (state->kernel > GDN_MAX_TAPS)
+      throw unsupported("gdn_conv_tree: a conv kernel wider than " + std::to_string(GDN_MAX_TAPS));
+    each(static_cast<mtl_stream*>(vs), ks(vs).gdn_conv_tree,
+         {input(xv), input(wv), at(st), input(slots), input(lens), input_or(keeps, at(lens)), at(o), input(par)},
+         tree_arguments(gdn_arguments(c, state, 0.0f), t), xv.cols, slots.rows);
+  });
+}
+
+// One simdgroup a state row (vv_gdn1's layout, R = 1), whatever the rows: a branch's rows alone (at most 32 a sequence,
+// larch.h's tree mask) run on vv_gdn1, and a row's math is vv_gdn's at every R; the slot's state kept beside the live
+// one (m0) fits at one row.
+larch_status gdn_tree(larch_stream* vs, const larch_tensor* qkv, const larch_tensor* alpha, const larch_tensor* beta,
+                       const larch_tensor* dt_bias, const larch_tensor* a_log, float eps, const larch_gdn_state* state,
+                       const larch_tensor* slots_i32, const larch_tensor* q_lens_i32, const larch_tensor* parents_i32,
+                       const larch_tensor* keeps_i32_or_null, const larch_tensor* out) {
+  return run("gdn_tree", [&] {
+    const cpu::gdn_checked c = cpu::check_gdn(sizer(vs), qkv, alpha, beta, dt_bias, a_log, eps, state, slots_i32,
+                                              q_lens_i32, nullptr, out);
+    const cpu::gdn_tree_checked t = cpu::check_gdn_tree(sizer(vs), c, parents_i32, keeps_i32_or_null);
+    const view in = c.in, al = c.alpha, be = c.beta, dt = c.dt_bias, av = c.a, o = c.out, st = c.state,
+               slots = c.slots, lens = c.lens, par = t.parents, keeps = t.keeps;
+    writable(o);
+    writable(st);
+    if (state->head_dim % 32 || state->head_dim > GDN_MAX_HD)
+      throw unsupported("gdn_tree: head_dim not a multiple of 32 up to 256");
+    encode(static_cast<mtl_stream*>(vs), ks(vs).gdn_tree,
+           {input(in), input(al), input(be), input(dt), input(av), at(st), input(slots), input(lens),
+            input_or(keeps, at(lens)), at(o), input(par)},
+           tree_arguments(gdn_arguments(c, state, eps), t),
+           MTLSizeMake((state->head_dim + GDN_SG - 1) / GDN_SG, state->v_heads, NSUInteger(slots.rows)),
+           MTLSizeMake(32, GDN_SG, 1), false);
+  });
+}
+
+// Every layer's K and V of each slot pair in one dispatch: z is the layer and K or V.
+larch_status kv_copy(larch_stream* vs, const larch_tensor* from_i32, const larch_tensor* to_i32,
+                      const larch_kv_pool* pool) {
+  return run("kv_copy", [&] {
+    const cpu::kv_copy_checked checked = cpu::check_kv_copy(sizer(vs), from_i32, to_i32, pool);
+    const view from = checked.from, to = checked.to;
+    // Layers 0 and 1 (or 0 twice) give the layer stride; the checks above already took the pool's geometry.
+    larch_kv_pool first = *pool, second = *pool;
+    first.layer = 0;
+    second.layer = pool->n_layers > 1 ? 1 : 0;
+    const cpu::kv_copy_checked l0 = cpu::check_kv_copy(sizer(vs), from_i32, to_i32, &first),
+                               l1 = cpu::check_kv_copy(sizer(vs), from_i32, to_i32, &second);
+    const view pk = l0.pool_k, pv = l0.pool_v, pk1 = l1.pool_k, pv1 = l1.pool_v;
+    need(!pk.b->readonly && !pv.b->readonly, "the pool is a read-only wrapped buffer");
+    need(pk1.off - pk.off == pv1.off - pv.off, "K and V layers a different size apart");
+    const kv_copy_args args{from.rs, to.rs, pk.rs, pk1.off - pk.off, u32(pk.rows)};
+    // Every layer's bytes, so the barrier tracker orders this against the attention that reads any of them (at()
+    // spans one layer).
+    const uint64_t span = args.layer_bytes * (pool->n_layers - 1) + uint64_t(pk.rows) * pk.rs;
+    const arg k = at(pk), v = at(pv);
+    each(static_cast<mtl_stream*>(vs), ks(vs).kv_copy,
+         {input(from), input(to), {k.buf, k.off, span}, {v.buf, v.off, span}}, args, int64_t(pk.rs), from.rows,
+         int64_t(pool->n_layers) * 2);
   });
 }
 
@@ -1763,10 +1849,10 @@ larch_status fused_attn_in(larch_stream* vs, const larch_tensor* q_in, const lar
 
 // Both attention ops use the same Metal views of the shared checker's result.
 struct attn_view {
-  view q, out, table, k, v, start, lens;
+  view q, out, table, k, v, start, lens, mask;
 
   attn_view(const cpu::attn_checked& a)
-      : q(a.q), out(a.out), table(a.table), k(a.k), v(a.v), start(a.start), lens(a.lens) {}
+      : q(a.q), out(a.out), table(a.table), k(a.k), v(a.v), start(a.start), lens(a.lens), mask(a.mask) {}
 };
 
 // The attention kernels' simdgroups per row: each kv head's q heads in groups of ATTN_GROUP (ops.metal head_group).
@@ -1782,7 +1868,7 @@ void attend(larch_stream* vs, const attn_view& a, const larch_kv_pool* pool, uin
   // ponytail: each lane holds 2 chunks of 4 dims per head; add chunks if a model with head_dim > 256 lands.
   if (pool->head_dim > ATTN_MAX_HEAD_DIM) throw unsupported("head_dim > 256");
   const attn_args args{a.q.rs, a.out.rs, a.table.rs, a.lens.rs, a.start.rs, u32(a.q.shape[1]), pool->n_kv_heads,
-                       pool->head_dim, pool->block_tokens, u32(a.table.rows), prefill, 1, 0, scale, u32(a.q.rows)};
+                       pool->head_dim, pool->block_tokens, u32(a.table.rows), prefill, 1, 0, scale, u32(a.q.rows), 0};
   const std::initializer_list<arg> bufs = {input(a.q),     input(a.k),    input(a.v),
                                            input(a.table), input(a.lens), input_or(a.start, at(a.lens)),
                                            at(a.out)};
@@ -1832,12 +1918,16 @@ uint32_t automatic_attn_splits(const mtl_stream* stream, const attn_view& a, con
   return u32(std::clamp(desired, int64_t(1), std::min<int64_t>(ATTN_MAX_SPLITS, a.table.cols)));
 }
 
-// Split-K decode, or with span 1 larch_attn's causal spans on decode's kernels (vv_attn_split's prefill rows).
+// Split-K decode, or with span 1 larch_attn's causal spans on decode's kernels (vv_attn_split's prefill rows). With a
+// mask (span 1), vv_attn_split_tree at every split count: at one split its share and the reduce's weight of exactly 1
+// give vv_attn's bytes, so a tree row is still decode's.
 void attend_split_k(larch_stream* vs, const attn_view& a, const larch_kv_pool* pool, uint32_t splits, float scale,
                     uint32_t span = 0) {
   const auto* stream = static_cast<const mtl_stream*>(vs);
+  const bool tree = a.mask.b != nullptr;
+  if (tree && !a.q.rows) return;
   const uint32_t split_count = !a.q.rows ? 1 : splits ? splits : automatic_attn_splits(stream, a, pool);
-  if (split_count == 1) {
+  if (split_count == 1 && !tree) {
     attend(vs, a, pool, span, scale, false);
     return;
   }
@@ -1857,10 +1947,10 @@ void attend_split_k(larch_stream* vs, const attn_view& a, const larch_kv_pool* p
   }
   const attn_args args{a.q.rs, a.out.rs, a.table.rs, a.lens.rs, a.start.rs, u32(a.q.shape[1]), pool->n_kv_heads,
                        pool->head_dim, pool->block_tokens, u32(a.table.rows), span, split_count, partial_stride, scale,
-                       u32(a.q.rows)};
-  groups(mutable_stream, ks(vs).attn_split,
-         {query, key, value, table, lengths, starts, {mutable_stream->attn_scratch, 0}}, args,
-         cpu::mul(head_groups(a, pool), int64_t(split_count)), 32, a.q.rows);
+                       u32(a.q.rows), tree ? a.mask.rs : 0};
+  groups(mutable_stream, tree ? ks(vs).attn_split_tree : ks(vs).attn_split,
+         {query, key, value, table, lengths, starts, {mutable_stream->attn_scratch, 0}, tree ? input(a.mask) : lengths},
+         args, cpu::mul(head_groups(a, pool), int64_t(split_count)), 32, a.q.rows);
   groups(mutable_stream, ks(vs).attn_split_reduce, {input(arg{mutable_stream->attn_scratch, 0}), output}, args, a.q.shape[1], 32,
          a.q.rows);
 }
@@ -1884,11 +1974,11 @@ larch_status attn_prefill(larch_stream* vs, const larch_tensor* q, const larch_k
   });
 }
 
-// larch.h's general entry, causal spans only (a check step's): each row runs as attn_decode's row of seq_len start + j
-// + 1 at the same split count, kernels and split bounds, so it is bit-identical to attn_decode at the same nonzero
-// splits (the verify contract). A mask, sinks or a window answer UNSUPPORTED, after every check.
-// ponytail: no draft-tree mask, attention sinks or sliding window (the engine checks chains, no Metal model has
-// either); add 50e0010's position map if a tree drafter lands.
+// larch.h's general entry for a check step's spans: each row runs as attn_decode's row over the positions it keeps
+// (start + j + 1 of them for a chain, the context and its mask bits for a tree) at the same split count, kernels and
+// split bounds, so it is bit-identical to attn_decode at the same nonzero splits (the verify contract). Sinks or a
+// window answer UNSUPPORTED, after every check.
+// ponytail: no attention sinks or sliding window (no Metal model has either).
 larch_status attn(larch_stream* vs, const larch_tensor* q, const larch_kv_pool* pool,
                    const larch_tensor* block_table_i32, const larch_tensor* q_start_pos_i32,
                    const larch_tensor* q_lens_i32, const larch_tensor* mask_or_null,
@@ -1897,7 +1987,7 @@ larch_status attn(larch_stream* vs, const larch_tensor* q, const larch_kv_pool* 
   return run("attn", [&] {
     const attn_view a = cpu::check_attn(sizer(vs), q, pool, block_table_i32, q_start_pos_i32, q_lens_i32,
                                         mask_or_null, sinks_or_null, out);
-    if (mask_or_null || sinks_or_null || window) throw unsupported("a mask, attention sinks or a sliding window");
+    if (sinks_or_null || window) throw unsupported("attention sinks or a sliding window");
     attend_split_k(vs, a, pool, std::min(splits, 16u), scale, 1);  // attn_decode's split count
   });
 }
@@ -2032,6 +2122,9 @@ static const vv_ops table = {
     .fused_moe_down = fused_moe_down,
     .fused_attn_in = fused_attn_in,
     .draft_conv = draft_conv,
+    .gdn_conv_tree = gdn_conv_tree,
+    .gdn_tree = gdn_tree,
+    .kv_copy = kv_copy,
 };
 
 const vv_ops* vv_metal_ops() { return &table; }

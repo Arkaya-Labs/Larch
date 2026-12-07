@@ -2,7 +2,7 @@
 // definitions in double, then what draft rollback and chunked prefill rely on, bit for bit: a sequence split over
 // calls gives the outputs and state of one call, and a snapshot is the live state after its row. Then the checks the
 // ops add (the ones on device values on the reference only: a GPU never reads them). On CUDA, the same rules at the
-// 35B's layer shape.
+// 35B's layer shape. On Metal, the tree entries alone (each tree row is its branch run alone, bit for bit).
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -358,15 +358,22 @@ static void minus_one_snaps_are_no_snaps() {
 // row 1, 4 of row 3) beside a chain B of 2 rows in slot 0. Every row's outputs equal both ops on that row's branch
 // alone, from the same state, bit for bit. Without keeps every slot keeps its state; a kept row leaves its slot the
 // state its branch alone leaves. Parents of a chain give the ops' outputs, and with each last row kept their state.
-// Then the checks the tree entries add.
-static void tree_is_its_branches() {
+// Then the checks the tree entries add. On a GPU (Metal), at the given layer shape.
+static void tree_is_its_branches(int64_t KH, int64_t VH, int64_t HD) {
   constexpr int64_t R = 8;
+  const int64_t CH = (2 * KH + VH) * HD, CONV = (KERN - 1) * CH, SSM = VH * HD * HD;
+  // A state over new buffers holding conv and ssm, both layers, of this shape.
+  const auto state = [&](const bytes& conv, const std::vector<float>& ssm) {
+    return larch_gdn_state{buffer(conv.data(), conv.size()), buffer(ssm.data(), ssm.size() * 4), SLOTS, 2, 1, KERN,
+                           uint32_t(KH), uint32_t(VH), uint32_t(HD)};
+  };
   const std::vector<int32_t> slot = {2, 0}, len = {6, 2};
   const std::vector<int32_t> parent = {-1, 0, 1, 0, 3, 1, -1, 0}, chain = {-1, 0, 1, 2, 3, 4, -1, 0};
-  const bytes c0 = halves(size_t(2 * SLOTS * CONV), g), x = halves(R * CH, g), qkv = halves(R * CH, g);
-  const std::vector<float> w = uniform(CH * KERN, -1, 1), m0 = uniform(2 * SLOTS * SSM, -0.5f, 0.5f);
-  const std::vector<float> alpha = uniform(R * VH, -3, 3), beta = uniform(R * VH, -2, 2), dt = uniform(VH, -1, 1);
-  std::vector<float> a = uniform(VH, -1, 1);
+  const bytes c0 = halves(size_t(2 * SLOTS * CONV), g), x = halves(size_t(R * CH), g), qkv = halves(size_t(R * CH), g);
+  const std::vector<float> w = uniform(size_t(CH * KERN), -1, 1), m0 = uniform(size_t(2 * SLOTS * SSM), -0.5f, 0.5f);
+  const std::vector<float> alpha = uniform(size_t(R * VH), -3, 3), beta = uniform(size_t(R * VH), -2, 2),
+                           dt = uniform(size_t(VH), -1, 1);
+  std::vector<float> a = uniform(size_t(VH), -1, 1);
   for (float& e : a) e = -std::exp(e);
   const larch_tensor wt = f32({CH, KERN}, w), dtt = f32({VH}, dt), aa = f32({VH}, a);
   struct result {
@@ -410,7 +417,7 @@ static void tree_is_its_branches() {
     return bytes(&b[size_t(r * width * 2)], &b[size_t((r + 1) * width * 2)]);
   };
   // Slot `slot`'s layer-1 state of a result, as bytes: conv rows, then the matrices.
-  const auto of = [](const result& r, int32_t slot) {
+  const auto of = [&](const result& r, int32_t slot) {
     bytes v(&r.conv[size_t((SLOTS + slot) * CONV * 2)], &r.conv[size_t((SLOTS + slot + 1) * CONV * 2)]);
     v.insert(v.end(), &r.ssm[size_t((SLOTS + slot) * SSM * 4)], &r.ssm[size_t((SLOTS + slot + 1) * SSM * 4)]);
     return v;
@@ -451,8 +458,8 @@ static void tree_is_its_branches() {
   larch_gdn_state s = state(c0, m0);
   const larch_tensor xt = tensor(LARCH_F16, {R, CH}, x.data(), x.size()), at = f32({R, VH}, alpha),
                      bt = f32({R, VH}, beta), sl = i32({2}, slot), ln = i32({2}, len),
-                     co = tensor(LARCH_F16, {R, CH}, nullptr, R * CH * 2),
-                     out = tensor(LARCH_F16, {R, VH * HD}, nullptr, R * VH * HD * 2);
+                     co = tensor(LARCH_F16, {R, CH}, nullptr, size_t(R * CH * 2)),
+                     out = tensor(LARCH_F16, {R, VH * HD}, nullptr, size_t(R * VH * HD * 2));
   std::vector<larch_tensor> bad = {f32({R}, std::vector<float>(R, 0)), i32({R - 1}, {-1, 0, 1, 0, 3, 1, -1}),
                                    i32({R, 1}, parent)};
   if (reference)
@@ -479,14 +486,16 @@ static void tree_is_its_branches() {
   }
 }
 
-// The reference, then with LARCH_TEST_GDN_GPU=1 (ctest's gdn_gpu) the same on GPU 0, which must be CUDA: else 77.
+// The reference, then with LARCH_TEST_GDN_GPU=1 (ctest's gdn_gpu) the same on GPU 0 where it is CUDA, or the tree
+// entries where it is Metal (whose gdn takes head_dim from 32 only); any other GPU 0, or none: 77.
 int main() {
   OK(larch_device_open(-1, &dev));
   OK(larch_stream_create(dev, &st));
   conv();
   delta_rule();
   minus_one_snaps_are_no_snaps();
-  tree_is_its_branches();
+  tree_is_its_branches(KH, VH, HD);
+  tree_is_its_branches(16, 32, 128);  // the 35B's layer
   larch_device *ref = dev, *gpu = nullptr;
   larch_stream* ref_st = st;
   int rc = 0;
@@ -497,7 +506,16 @@ int main() {
     larch_status err = larch_device_count(&gpus);
     if (!err && gpus > 0) err = larch_device_open(0, &gpu);
     if (!err && gpu) err = larch_device_props_get(gpu, &props);
-    if (!err && gpu && props.backend == LARCH_BACKEND_CUDA) {
+    if (!err && gpu && props.backend == LARCH_BACKEND_METAL) {
+      dev = gpu;
+      err = larch_stream_create(dev, &st);  // st stays the CPU stream if this fails, so nothing below may run
+      if (!err) {
+        reference = false;
+        tree_is_its_branches(16, 32, 128);
+        tree_is_its_branches(2, 4, 64);
+        std::printf("gdn: GPU 0 (%s), tree entries\n", props.name);
+      }
+    } else if (!err && gpu && props.backend == LARCH_BACKEND_CUDA) {
       dev = gpu;
       err = larch_stream_create(dev, &st);  // st stays the CPU stream if this fails, so nothing below may run
       if (!err) {
@@ -511,7 +529,7 @@ int main() {
         std::printf("gdn: GPU 0 (%s)\n", props.name);
       }
     } else if (!err) {
-      std::printf("gdn: GPU 0 absent or not CUDA: NOT RUN\n");
+      std::printf("gdn: GPU 0 absent or neither CUDA nor Metal: NOT RUN\n");
       rc = 77;
     }
     if (err) {

@@ -214,6 +214,7 @@ struct attn_args {
   u32 heads, kv_heads, hd, block_tokens, seqs, prefill, splits, partial_stride;
   float scale;
   u32 q_rows;
+  u64 mask_rs;  // vv_attn_split_tree's mask (i32 [rows]) row stride
 };
 
 /// gdn_conv and gdn (Gated DeltaNet): the strides, the layer's state slots (state_rs bytes apart) and geometry.
@@ -229,6 +230,14 @@ struct gdn_args {
   u64 in_rs, out_rs, w_rs, alpha_rs, beta_rs, dt_rs, a_rs, slots_rs, lens_rs, snaps_rs, state_rs;
   u32 seqs, channels, taps, k_heads, v_heads, hd, has_snaps;
   float eps, scale;
+  u64 parents_rs, keeps_rs;  // the tree kernels' parents (i32 [rows]) and keeps (i32 [seqs]) strides
+  u32 has_keeps;
+};
+
+/// kv_copy: byte j of slot from[i] to slot to[i] at layer z / 2 of K (z even) or V; slots past `slots` copy nothing.
+struct kv_copy_args {
+  u64 from_rs, to_rs, row_bytes, layer_bytes;
+  u32 slots;
 };
 
 /// draft_conv: the row strides, d, its channels per group and the groups, the stage's first tap row and an f32 out.

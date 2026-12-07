@@ -61,6 +61,14 @@ const CHUNK: u64 = 64 << 20;
 /// Rows from which CUDA's mmvq_id may group its pairs by expert, which the fused MoE entries do not reproduce.
 const FUSED_ID_ROWS: i64 = 33;
 
+/// Whether a hybrid's checks fold on `backend` where it has the tree ops (`LARCH_CHECK_FOLD`: `1` on, `0` off).
+/// Unset: on, but off on Metal, where folding reruns each check's kept rows through the GDN layers at check end and
+/// that pass is untimed; Metal's draft trees need it on.
+// ponytail: on everywhere once a Mac A/B of fold against spares at 1/4/8 guessing chats shows no loss.
+fn check_fold(backend: Backend) -> bool {
+    std::env::var("LARCH_CHECK_FOLD").map_or(backend != Backend::Metal, |v| v != "0")
+}
+
 /// The fused entries on by default (`LARCH_FUSED` unset): each at least 1.3x its op sequence at one row in
 /// kernels/tests/fused_bench.cu (CUDA graph replays, the hybrid MoE target's shapes), and those replacing a gemm only
 /// once all-mode 30-prompt parity shows no drift from the unfused path (mean KL against it under 0.002). moe_in gives
@@ -1094,7 +1102,7 @@ pub struct Transformer {
     check: std::cell::Cell<bool>,
     /// [`crate::exact_checks`] for this device at load: a check step takes the exact kernels.
     exact_checks: bool,
-    /// A hybrid's checks fold where the backend can (`LARCH_CHECK_FOLD`, on unless `0`;
+    /// A hybrid's checks fold where the backend can ([`check_fold`];
     /// [`Transformer::set_check_fold`]).
     fold_checks: bool,
     /// Rows a check step's mmvq_id takes at a time on this device ([`ID_ROWS`], [`METAL_ID_ROWS`]).
@@ -2747,7 +2755,7 @@ impl Transformer {
             arch_code: props.arch_code,
             check: std::cell::Cell::new(false),
             exact_checks: crate::exact_checks(props.backend),
-            fold_checks: std::env::var("LARCH_CHECK_FOLD").map_or(true, |v| v != "0"),
+            fold_checks: check_fold(props.backend),
             id_rows: match props.backend {
                 Backend::Metal => METAL_ID_ROWS,
                 _ => ID_ROWS,

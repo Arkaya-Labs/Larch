@@ -14052,6 +14052,57 @@ mod tests {
             }
         }
 
+        /// On a Metal device with exact checks, the dense and MoE hybrid targets: greedy and keyed
+        /// sampled requests whose checks are draft trees ([`TreeOracle`], kept off their path, and
+        /// DFlash2's) give the output of the same load with no guess, so Metal's tree attention,
+        /// GDN tree steps and KV moves keep each row its branch's.
+        /// LARCH_EXACT_CHECKS=1 LARCH_TEST_DEVICE=0 cargo test --release -p larch-engine --lib --
+        /// --ignored metal_tree_checks
+        #[test]
+        #[ignore = "needs a Metal device: LARCH_TEST_DEVICE, and LARCH_EXACT_CHECKS=1"]
+        fn metal_tree_checks_keep_output() {
+            let device = std::env::var("LARCH_TEST_DEVICE").unwrap().parse().unwrap();
+            let exact = larch_model::exact_checks(larch_kernels::Backend::Metal);
+            assert!(
+                exact,
+                "Metal checks are exact only with LARCH_EXACT_CHECKS=1"
+            );
+            for (arch, seed) in [(Arch::Llama, 0), (Arch::Qwen35Moe, 3)] {
+                let reqs: Vec<Request> = (prompts(seed).into_iter().enumerate())
+                    .map(|(i, mut r)| {
+                        if i % 2 == 1 {
+                            r.sampling = SamplingParams {
+                                temperature: 0.7,
+                                top_p: 0.95,
+                                top_k: 40,
+                                repeat_penalty: 1.0,
+                                seed: Some(i as u64),
+                            };
+                        }
+                        r
+                    })
+                    .collect();
+                let go = |guesses: u32, d: Box<dyn Drafter + Send>, draft: Option<Drafted>| {
+                    let (mut e, h) = engine_on(device, arch, guesses, d, 0, false, draft).unwrap();
+                    (e.sched.trees, e.sched.tree_min) = (true, 7);
+                    let hs: Vec<_> = reqs.iter().map(|r| h.submit(r.clone()).unwrap()).collect();
+                    let out = drive(&mut e, &hs);
+                    (out, e.sched.tot)
+                };
+                let (plain, _) = go(0, Box::new(PromptLookup), None);
+                let (out, t) = go(7, Box::new(TreeOracle(refs(&reqs, &plain))), None);
+                same(&out, &plain);
+                assert!(
+                    t.off_path > 0 && t.guesses_kept > t.tree_rounds,
+                    "{arch:?}: {t:?}"
+                );
+                let draft = Some(Drafted::Dflash2(15));
+                let (out, t) = go(0, Box::new(PromptLookup), draft);
+                same(&out, &plain);
+                assert!(t.tree_rounds > 0, "{arch:?}: {t:?}");
+            }
+        }
+
         /// [`engine_with`]'s tiny Llama on a faked graph-capable `backend` that never guesses, so
         /// every decode step is a plain one; the CPU stream refuses each capture and runs it eager.
         fn graph_engine(backend: Backend, dflash: Option<u32>, on: bool) -> (Engine, EngineHandle) {

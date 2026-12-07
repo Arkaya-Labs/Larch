@@ -241,7 +241,8 @@ if(LARCH_BUILD_TESTS)
   # fused on the CPU device too, whose fast mmvq_id the fused sequence must run as well.
   add_test(NAME fused_cpu_device COMMAND fused)
   set_tests_properties(fused_cpu_device PROPERTIES ENVIRONMENT LARCH_TEST_DEVICE=-2)
-  # gdn again with its half on GPU 0 (77 where that is not CUDA, so Metal's entries go untested here).
+  # gdn again with its half on GPU 0: every rule on CUDA, the tree entries on Metal (whose gdn needs head_dim 32 up),
+  # 77 elsewhere.
   add_test(NAME gdn_gpu COMMAND gdn)
   set_tests_properties(gdn_gpu PROPERTIES ENVIRONMENT LARCH_TEST_GDN_GPU=1 SKIP_RETURN_CODE 77)
   if(BACKEND STREQUAL "CUDA")
