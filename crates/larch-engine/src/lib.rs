@@ -2169,7 +2169,8 @@ const PROFILES: &[(u64, u64, &[u8])] = &[
         0x6a18_da79_eac0_85e8,
         include_bytes!("../../../bench/routes/m13.experts"),
     ),
-    // m18, recorded on W1, W2, W3 and W5 (never W4, which measures it).
+    // m18, recorded on W4 at 4 chats with decode graphs off, so it holds W4's generated tokens as well
+    // as its prompts. W4's numbers on it are in-sample.
     (
         29_715_747_104,
         0x4552_47c3_6e31_9509,
