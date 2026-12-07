@@ -1925,7 +1925,11 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                 });
                 placed(on_host.sum(), split as u32, true, slots);
                 let plan = ExpertPlan { resident, dynamic };
-                let place = Placement::default();
+                // Its prompt chunks read the cold experts in place from the pool's crossover.
+                let place = Placement {
+                    stream_rows: stream_rows_for(&before),
+                    ..Placement::default()
+                };
                 match mtp {
                     true => Transformer::load_cached_mtp(&path, dev, s, rows, &plan),
                     false => Transformer::load_planned(

@@ -428,7 +428,9 @@ pub struct Placement {
     /// is every layer; dense models have no routed experts and ignore it.
     pub cpu_expert_layers: u32,
     /// Prefill rows from which a prefill-only step runs the host layers' experts on the device, from
-    /// the file through the pool [`Model::alloc_stream_pool`] allocates; 0 never.
+    /// the file through the pool [`Model::alloc_stream_pool`] allocates, and an eager step runs a
+    /// split layer's prompt rows there, its cold experts read in place
+    /// ([`Transformer::load_planned`] with a static [`ExpertPlan`]); 0 never.
     pub stream_rows: u32,
 }
 
@@ -1059,6 +1061,9 @@ pub struct Transformer {
     streaming: bool,
     /// The last pass's decode rows, which lead its rows: a streamed pass keeps them on the CPU path.
     stream_decode: i64,
+    /// The running step's prompt rows read a split layer's cold experts in place too
+    /// ([`Transformer::mixed_rows`]): [`streams_step`]'s rule, with no pool to ask for.
+    mixed_prompt: bool,
     /// Per trunk layer, a mixed layer's expert table (i32 `[experts]`, [`ops::mmvq_id_mixed`]'s) on
     /// the device that runs its experts; `None` for any other layer.
     cold_tables: Vec<Option<Buffer>>,
@@ -2725,6 +2730,7 @@ impl Transformer {
             stream_rows: place.stream_rows,
             streaming: false,
             stream_decode: 0,
+            mixed_prompt: false,
             tok_embd: host_embd.is_none().then_some(tok_embd),
             embd: host_embd,
             cache,
@@ -3168,8 +3174,9 @@ impl Transformer {
         }
         // A split layer's decode and check rows (a check step's every row, else the decode rows
         // leading the step) run on the device, the cold experts read in place: a resident layer's
-        // bits, inside the step's graph. Prompt rows keep split_ffn after them, eagerly: their host
-        // section has no tag for rows that start past 0. Adapters and router deltas keep split_ffn.
+        // bits, inside the step's graph. Prompt rows keep split_ffn after them, eagerly (their host
+        // section has no tag for rows that start past 0), unless an eager step has enough of them
+        // to read the cold experts in place too. Adapters and router deltas keep split_ffn.
         let from = match ad.is_none() && delta.is_none() {
             true => self.mixed_rows(s, layer, m, h, &ids, &weights, out)?,
             false => 0,
@@ -3227,8 +3234,12 @@ impl Transformer {
 
     /// [`moe_ffn`](Self::moe_ffn)'s rows of a split layer that run through [`Experts::Mixed`] (hot
     /// experts in the device slots, cold ones read in place from host memory), into `out`: every row
-    /// of a check step, else the decode rows that lead the step. 0 (none run) for a layer that is not
-    /// split, keeps no expert on the device, or has no in-place view.
+    /// of a check step, else the decode rows that lead the step, and the prompt rows of an eager
+    /// step with at least [`Placement::stream_rows`] of them, in a call of their own so the decode
+    /// rows keep a decode step's bits. The rows run, from the first; 0 (none run) for a layer that
+    /// is not split, keeps no expert on the device, or has no in-place view.
+    // ponytail: the prompt rows' crossover is the stream pool's (64 rows), unmeasured for in-place
+    // reads; re-derive from a prefill sweep with LARCH_PREFILL_STREAM_ROWS (0 keeps them on the CPU).
     // ponytail: the rows run unfused (gate, up, silu_mul, down), 11 to 23 µs a layer over the fused
     // entries on the 5070 Ti (fused_bench, 27 Nov); give fused_moe_gate_up and fused_moe_down a
     // mixed layer if a profile shows the split layers.
@@ -3253,12 +3264,14 @@ impl Transformer {
             return Ok(0);
         };
         let rows = h.shape()[0];
-        let n = if self.check.get() {
+        let check = self.check.get();
+        let n = if check {
             rows
         } else {
             self.stream_decode.min(rows)
         };
-        if n == 0 || sp.slot.iter().all(|&d| d < 0) {
+        let prompt = !check && self.mixed_prompt && rows > n;
+        if (n == 0 && !prompt) || sp.slot.iter().all(|&d| d < 0) {
             return Ok(0);
         }
         let e = i64::from(m.experts);
@@ -3271,12 +3284,21 @@ impl Transformer {
                 table,
             })
         };
-        let experts = [mixed(0)?, mixed(1)?, mixed(2)?];
         let sc = [&self.sc.gate, &self.sc.up, &self.sc.act];
-        let (hn, i) = (h.rows(0, n)?, ids.rows(0, n)?);
-        let (w, o) = (weights.rows(0, n)?, out.rows(0, n)?);
-        routed(s, self.check_rows(), experts, sc, m, &hn, &i, &w, &o)?;
-        Ok(n)
+        let run = |at: i64, n: i64| -> Result<(), KError> {
+            let experts = [mixed(0)?, mixed(1)?, mixed(2)?];
+            let (hn, i) = (h.rows(at, n)?, ids.rows(at, n)?);
+            let (w, o) = (weights.rows(at, n)?, out.rows(at, n)?);
+            routed(s, self.check_rows(), experts, sc, m, &hn, &i, &w, &o)
+        };
+        if n > 0 {
+            run(0, n)?;
+        }
+        if !prompt {
+            return Ok(n);
+        }
+        run(n, rows - n)?;
+        Ok(rows)
     }
 
     /// The router's logits of `h` (plus the layer's deltas) and their top k into the route scratch: the chosen ids
@@ -4892,14 +4914,18 @@ impl Transformer {
             self.checks_ran = true;
         }
         self.stream_decode = i64::from(b.decode_rows);
+        let adapters = self.adapters.iter().any(Option::is_some);
         self.streaming = streams_step(
             self.stream_rows,
             self.stream.as_ref().is_some_and(|p| !p.borrow().disabled),
             b.prefill_rows,
             b.check,
             s.capturing(),
-            self.adapters.iter().any(Option::is_some),
+            adapters,
         );
+        let from = self.stream_rows;
+        self.mixed_prompt =
+            streams_step(from, true, b.prefill_rows, b.check, s.capturing(), adapters);
         if self.streaming
             && let Some(p) = &self.stream
         {
