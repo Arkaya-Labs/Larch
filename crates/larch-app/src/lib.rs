@@ -638,9 +638,12 @@ impl App {
     }
 
     /// Task steps' tools as each step starts: trusted MCP servers', then the web's while the
-    /// switch is on, so turning it off takes them from every later step.
-    fn step_tools(&self) -> larch_agent::runtime::driver::StepToolSource {
+    /// switch is on, so turning it off takes them from every later step. On a loaded engine,
+    /// `larch`, the web's include web_answer (W2), which searches and opens its search's pages:
+    /// the switch grants both, and it is offered under the fetch grant.
+    fn step_tools(&self, larch: Option<Larch>) -> larch_agent::runtime::driver::StepToolSource {
         let (mcp, web) = (self.inner.mcp.step_tools(), self.inner.web.clone());
+        let data = self.inner.data.clone();
         Arc::new(move || {
             let mut tools = mcp();
             if web.load(Ordering::Relaxed) {
@@ -652,8 +655,14 @@ impl App {
                 });
                 tools.push(StepTool {
                     tool: effects::fetch_page_tool(),
-                    capability: fetch,
+                    capability: fetch.clone(),
                 });
+                if let Some(larch) = &larch {
+                    tools.push(StepTool {
+                        tool: effects::web_answer_tool(larch, &data),
+                        capability: fetch,
+                    });
+                }
             }
             tools
         })
@@ -690,8 +699,8 @@ impl App {
         tasks
             .insert(task::Hosted::start(
                 &self.inner.data,
-                larch,
-                self.step_tools(),
+                larch.clone(),
+                self.step_tools(larch),
             )?)
             .ready()
     }
@@ -4140,7 +4149,7 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         let app = App::new(dir.clone(), larch_kernels::CPU, |_| {}).unwrap();
-        let tools = app.step_tools();
+        let tools = app.step_tools(None);
         // On in a new data folder: a task saved with it off made up the listings it was asked
         // to find (23 Nov).
         assert!(app.app_state().tasks_web);
@@ -4151,7 +4160,7 @@ mod tests {
         drop(app);
         let app = App::new(dir.clone(), larch_kernels::CPU, |_| {}).unwrap();
         assert!(!app.app_state().tasks_web, "off is kept across a restart");
-        let tools = app.step_tools();
+        let tools = app.step_tools(None);
         assert!(tools().is_empty());
         app.set_tasks_web(true).unwrap();
         assert_eq!(tools().len(), 2);
@@ -4194,7 +4203,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join(super::SETTINGS), r#"{"tasks_web": false"#).unwrap();
         let app = App::new(dir.clone(), larch_kernels::CPU, |_| {}).unwrap();
-        assert!(!app.app_state().tasks_web && app.step_tools()().is_empty());
+        assert!(!app.app_state().tasks_web && app.step_tools(None)().is_empty());
         drop(app);
         fs::remove_dir_all(dir).unwrap();
     }

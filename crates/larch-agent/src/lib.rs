@@ -690,7 +690,7 @@ impl Agent {
         });
         let mut allowed = opts.allowed;
         if configured {
-            allowed.extend(config.allowed);
+            allowed.extend(config.allowed.iter().cloned());
         }
         let mut tools = CHAT_TOOLS.to_vec();
         if config.git_tools {
@@ -781,13 +781,7 @@ impl Agent {
         // open with it.
         // ask_docs runs the skill on this engine, with the settings `larch-agent run ask-docs`
         // takes from config.toml.
-        let skill = skills::ask_docs::AskDocs {
-            family,
-            thinking: config.thinking,
-            docs_workers: config.docs_workers,
-            docs_window: config.docs_window,
-            facts_grammar: config.tool_grammar,
-        };
+        let skill = skills::ask_docs::AskDocs::configured(family, &config);
         let workers = workers::Workers {
             max_workers: config.max_workers,
             prefix_cache: opts.prefix_cache,
@@ -964,18 +958,11 @@ impl Agent {
             larch: larch.clone(),
             docs: (skill, workers),
             helpers: Default::default(),
-            web: skills::web_answer::WebAnswer {
-                docs: skill,
-                pages: config.web_pages,
-                reader: config.web_reader,
-                snippets: skills::web_answer::snippet_tier(),
-                one_page: skills::web_answer::one_page_tier(),
-                park: skills::web_answer::park(),
-                race: skills::web_answer::race(),
-                short: skills::web_answer::short_answer(),
-                read_thinking: skills::web_answer::read_thinking(larch.deployment().params_b),
-                dates: skills::web_answer::page_dates(larch.deployment().params_b),
-            },
+            web: skills::web_answer::WebAnswer::configured(
+                skill,
+                &config,
+                larch.deployment().params_b,
+            ),
             papers: skills::read_papers::Papers {
                 family,
                 paper_tokens: config.paper_tokens,

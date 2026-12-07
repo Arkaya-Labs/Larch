@@ -9,7 +9,7 @@ use anyhow::Context;
 use larch_task::types::{PlanningPolicy, RunState, RunStatus, SCHEMA_VERSION, WorkflowDefinition};
 use serde::{Deserialize, Serialize};
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -145,7 +145,12 @@ fn once(
     dir: &Path,
 ) -> anyhow::Result<WorkflowRun> {
     let called = Arc::new(Mutex::new(Vec::new()));
-    let tools = step_tools(fixture, &row.servers, called.clone());
+    let tools = step_tools(
+        fixture,
+        &row.servers,
+        called.clone(),
+        Some((larch.clone(), dir.to_owned())),
+    );
     // The app's step parameters (`larch_app::task::step_params`), sampled so k runs differ.
     let params = larch::GenParams {
         max_tokens: report.context_tokens as u32 / 2,
@@ -318,11 +323,13 @@ fn verdict(row: &Workflow, state: &RunState, calls: &[String]) -> Option<String>
 }
 
 /// The fixture's tools of `servers` as step tools under `mcp.<server>`, each answered call
-/// noted in `called`.
+/// noted in `called`, and the live web's for a row with the `web` server: web_answer too with
+/// `model`, the engine and the run's data folder, as the app's.
 fn step_tools(
     fixture: &McpFixture,
     servers: &[String],
     called: Arc<Mutex<Vec<String>>>,
+    model: Option<(larch::Larch, PathBuf)>,
 ) -> StepToolSource {
     let tools: Vec<StepTool> = (servers.iter())
         .flat_map(|s| (fixture.servers.get(s).into_iter().flatten()).map(move |spec| (s, spec)))
@@ -349,8 +356,14 @@ fn step_tools(
             });
             tools.push(StepTool {
                 tool: effects::fetch_page_tool(),
-                capability: fetch,
+                capability: fetch.clone(),
             });
+            if let Some((larch, dir)) = &model {
+                tools.push(StepTool {
+                    tool: effects::web_answer_tool(larch, dir),
+                    capability: fetch,
+                });
+            }
         }
         tools
     })
@@ -464,7 +477,7 @@ mod tests {
             grants(&loaded[0].servers),
             ["network.web_search", "network.fetch_page", "mcp.notes"]
         );
-        let tools = step_tools(&fixture, &loaded[0].servers, Default::default())();
+        let tools = step_tools(&fixture, &loaded[0].servers, Default::default(), None)();
         let names: Vec<String> = tools.iter().map(|t| t.tool.spec().name).collect();
         assert!(names.ends_with(&["web_search".into(), "fetch_page".into()]));
         // A server that is neither the fixture's nor the web is still refused.
@@ -494,7 +507,7 @@ mod tests {
         };
         let mut writes = 0;
         for r in &rows {
-            let tools = step_tools(&fixture, &r.servers, Default::default())();
+            let tools = step_tools(&fixture, &r.servers, Default::default(), None)();
             let last = r.calls.last().unwrap();
             let tool = &tools
                 .iter()

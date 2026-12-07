@@ -452,6 +452,24 @@ impl Skill for WebAnswer {
 }
 
 impl WebAnswer {
+    /// The skill with config.toml's settings and the switches' (`snippet_tier`, `park`, ...) on a
+    /// model of `params_b` billion parameters, over `docs`: what a chat runs (`Agent`), and a task
+    /// step's web_answer (`runtime::effects::web_answer_tool`).
+    pub fn configured(docs: AskDocs, config: &crate::config::Config, params_b: f32) -> WebAnswer {
+        WebAnswer {
+            docs,
+            pages: config.web_pages,
+            reader: config.web_reader,
+            snippets: snippet_tier(),
+            one_page: one_page_tier(),
+            park: park(),
+            race: race(),
+            short: short_answer(),
+            read_thinking: read_thinking(params_b),
+            dates: page_dates(params_b),
+        }
+    }
+
     /// Whether the snippet tier runs on `question`: a short one.
     pub(crate) fn tiered(&self, question: &str) -> bool {
         self.snippets && signals::short(question)
