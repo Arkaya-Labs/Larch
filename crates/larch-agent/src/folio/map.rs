@@ -444,6 +444,93 @@ pub fn outline(doc: &Doc) -> String {
     format!("{what}: {}{more}.\n", list.join("; "))
 }
 
+/// Terms `terms` lists at most for a document.
+const TERMS: usize = 20;
+
+/// Times a name or an acronym is in a document at least for `terms` to list it.
+const TERM_COUNT: usize = 3;
+
+/// A term a document defines: `"Licensed Products" means`, `(the "Territory")`, `(“MAGI”)`.
+static DEFINED: LazyLock<Regex> = LazyLock::new(|| {
+    let term = r#"["\u{201c}]([A-Z][^"\u{201c}\u{201d}\n]{1,40})["\u{201d}]"#;
+    let before = r"\((?:the |each |an? |collectively,? |hereinafter )?";
+    let after = r",? (?:means|shall mean|refers to|has the meaning)";
+    Regex::new(&format!(r"{before}{term}\)|{term}{after}")).expect("a valid pattern")
+});
+
+/// A name of two to four capitalized words ("Roth IRA", "Modified AGI", "Effective Date"), or
+/// an acronym ("MAGI", "IRAs").
+static NAME: LazyLock<Regex> = LazyLock::new(|| {
+    let word = r"(?:[A-Z][a-z]+|[A-Z]{2,6}s?)";
+    Regex::new(&format!(
+        r"\b{word}(?:[ \-]{word}){{1,3}}\b|\b[A-Z]{{2,6}}s?\b"
+    ))
+    .expect("a valid pattern")
+});
+
+/// The terms `doc` uses in its own words, which a question in the user's words may not: the
+/// terms it defines, then the names and acronyms it uses at least `TERM_COUNT` times, each the
+/// most used first; `TERMS` at most. A contract's "Licensed Products" and a tax
+/// guide's "Modified AGI" are the words its parts match, and its headings (`outline`) have few
+/// of them, a document with no headings none.
+// ponytail: English capitals and quote marks only; a lower-case term ("affiliate") or a document
+// in another script gets none. Count words against a common-word list if runs show the model
+// searching a headingless document badly.
+pub fn terms(doc: &Doc) -> Vec<String> {
+    let text = doc.text.as_str();
+    let mut out: Vec<String> = Vec::new();
+    let mut add = |t: &str| {
+        let t = t.trim().trim_end_matches([',', '.']);
+        if !t.is_empty() && !out.iter().any(|o| o.eq_ignore_ascii_case(t)) {
+            out.push(t.to_owned());
+        }
+    };
+    // The defined terms the document uses most first: a contract defines dozens, in A to Z.
+    let mut defined: Vec<&str> = (DEFINED.captures_iter(text))
+        .filter_map(|c| c.get(1).or_else(|| c.get(2)).map(|t| t.as_str()))
+        .collect();
+    defined.sort_by_cached_key(|t| std::cmp::Reverse(text.matches(t).count()));
+    for t in defined {
+        add(t);
+    }
+    let caps = |w: &str| w.len() >= 2 && w.bytes().all(|b| b.is_ascii_uppercase());
+    let mut counts: Vec<(&str, usize)> = Vec::new();
+    for m in NAME.find_iter(text) {
+        let name = m.as_str();
+        let before = text[..m.start()].trim_end_matches(' ');
+        // A capital that starts a sentence or a line may be no name's; the name comes again.
+        let starts = before.is_empty() || before.ends_with(['.', '\n', ':', '!', '?', '\x0c']);
+        // A name has a word in lower case after its capital: "IN NO EVENT" shouts, and an
+        // acronym beside a word in capitals is part of a shout.
+        let titled = name
+            .split([' ', '-'])
+            .any(|w| w.chars().nth(1).is_some_and(char::is_lowercase));
+        let shout = match name.contains([' ', '-']) {
+            true => !titled,
+            false => {
+                let after = text[m.end()..].trim_start_matches(' ');
+                caps(before.rsplit(' ').next().unwrap_or_default())
+                    || caps(after.split([' ', '\n']).next().unwrap_or_default())
+            }
+        };
+        if starts || shout {
+            continue;
+        }
+        match counts.iter_mut().find(|(t, _)| *t == name) {
+            Some((_, n)) => *n += 1,
+            None => counts.push((name, 1)),
+        }
+    }
+    counts.retain(|&(_, n)| n >= TERM_COUNT);
+    // The most used first; ties in the order the document has them.
+    counts.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+    for (t, _) in counts {
+        add(t);
+    }
+    out.truncate(TERMS);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use std::{slice::from_ref, sync::LazyLock};

@@ -761,13 +761,21 @@ pub fn run(
 // shows them searched badly.
 const OUTLINE_BYTES: usize = 2_000;
 
+/// Bytes of the documents' own terms (`map::terms`) the note lists, shared among them as the
+/// headings are: about 20 terms of one document, some 150 tokens (est. at 4 bytes a token). A
+/// contract's headings ("Definitions", "Term") miss the words its clauses use, and a document
+/// with no headings listed nothing to search by.
+const TERMS_BYTES: usize = 600;
+
 /// The system prompt's line for `docs` too long to hold whole (`Route::Large`): their text is not
 /// in the prompt, so it names them and sends a question about them to the tool that can read
 /// them. ask_docs reads only attached files, so a set from links goes to read_papers with the
 /// links (#590 F5), which a chat with nothing attached still has.
 pub fn large_note(docs: &[Doc]) -> String {
-    // Each document's share of `OUTLINE_BYTES`, cut at a heading's end.
+    // Each document's share of `OUTLINE_BYTES` and `TERMS_BYTES`, cut at a heading's or a
+    // term's end.
     let share = OUTLINE_BYTES / docs.len().max(1);
+    let terms_share = TERMS_BYTES / docs.len().max(1);
     let listed: Vec<String> = (docs.iter())
         .map(|d| {
             let n = d.pages.len();
@@ -778,10 +786,24 @@ pub fn large_note(docs: &[Doc]) -> String {
                 true => (outline[..outline.floor_char_boundary(share)].rfind("; ")).unwrap_or(0),
                 false => outline.len(),
             };
-            match &outline[..cut] {
+            let mut line = match &outline[..cut] {
                 "" => format!("{}. {}, {n} {pages}", d.letter(), d.name),
                 heads => format!("{}. {}, {n} {pages} ({heads})", d.letter(), d.name),
+            };
+            let mut terms = String::new();
+            for t in map::terms(d) {
+                if terms.len() + t.len() + ", ".len() > terms_share {
+                    break;
+                }
+                if !terms.is_empty() {
+                    terms.push_str(", ");
+                }
+                terms.push_str(&t);
             }
+            if !terms.is_empty() {
+                line.push_str(&format!(" (Terms: {terms})"));
+            }
+            line
         })
         .collect();
     let is_link = |d: &&Doc| d.name.starts_with("http://") || d.name.starts_with("https://");
@@ -819,8 +841,8 @@ pub fn large_note(docs: &[Doc]) -> String {
         // PDF attached "I don't see any file attached" (Mac, 24 Nov).
         "These documents are attached to this chat: {}. They are too long for this computer to \
          hold whole, so their text is not in this prompt. To answer a question about them, \
-         {how}.{whole} The headings listed say what each document covers and in what words: \
-         take search terms from them. An earlier summary may say where to look, but quote a figure as the \
+         {how}.{whole} The headings and terms listed say what each document covers and in \
+         what words: take search terms from them. An earlier summary may say where to look, but quote a figure as the \
          documents' only from what those tools read this turn, never from memory, and say when \
          an answer comes from only the parts the tools read, not all of the documents.",
         listed.join("; ")
@@ -1027,11 +1049,38 @@ mod tests {
         // Against the same set with no headings: each list adds its brackets too.
         let bare: Vec<Doc> = (0..4).map(|i| doc_at(i, "manual.md", "Text.\n")).collect();
         let most = large_note(&bare).len() + OUTLINE_BYTES + 4 * " ()".len();
+        // No terms: "Heading" starts each line, which no name of a sentence's middle is.
         assert!(listed.len() <= most, "{}", listed.len());
         assert!(
             listed.contains("D. manual.md, 1 page (Headings: Heading number 0"),
             "{listed}"
         );
+    }
+
+    /// The note lists the terms a document defines and the names it uses again and again, in
+    /// its share of `TERMS_BYTES`: a contract's headings miss the words its clauses use.
+    #[test]
+    fn a_large_sets_note_lists_its_own_terms_within_the_budget() {
+        let text = "This Agreement (the \"Agreement\") covers the Licensed Products (the \
+                    \"Products\"). The Products ship to the Licensee. Under the Roth IRA rules, \
+                    a Roth IRA owner keeps the Roth IRA, and so the MAGI limit of the MAGI \
+                    test matters to the MAGI rule. IN NO EVENT SHALL ANY PARTY BE LIABLE. \
+                    IN NO EVENT SHALL IT. IN NO EVENT SHALL IT.\n";
+        let note = large_note(&[doc_at(0, "deal.md", text)]);
+        assert!(
+            note.contains("(Terms: Products, Agreement, Roth IRA, MAGI)"),
+            "{note}"
+        );
+        assert!(note.contains("headings and terms listed"), "{note}");
+        let many: String = (0..100)
+            .map(|i| format!("Item {i} (the \"Defined Term Number {i}\") is here.\n"))
+            .collect();
+        let docs: Vec<Doc> = (0..2).map(|i| doc_at(i, "deal.md", &many)).collect();
+        let listed = large_note(&docs);
+        let bare: Vec<Doc> = (0..2).map(|i| doc_at(i, "deal.md", "Text.\n")).collect();
+        let most = large_note(&bare).len() + TERMS_BYTES + 2 * " (Terms: )".len();
+        assert!(listed.len() <= most, "{}", listed.len());
+        assert!(listed.contains("(Terms: Defined Term Number "), "{listed}");
     }
 
     fn say(role: Role, content: &str) -> ChatMessage {
