@@ -148,12 +148,12 @@ pub fn pieces(
         search => format!("{}\n{search}", row.question),
     };
     let top = reading.parts;
-    let first: Vec<usize> = ask_docs::rank(&g.chunks, &ranked_by, top)
+    let first: Vec<usize> = ask_docs::rank_docs(&g.chunks, &ranked_by, top)
         .map(|c| ask_docs::cover_names(&g.chunks, c, &ranked_by, top))?
         .into_iter()
         .map(|(i, _)| i)
         .collect();
-    let second: Vec<usize> = (ask_docs::rank(&g.chunks, &ranked_by, top + first.len())?)
+    let second: Vec<usize> = (ask_docs::rank_docs(&g.chunks, &ranked_by, top + first.len())?)
         .into_iter()
         .map(|(i, _)| i)
         .filter(|i| !first.contains(i))
@@ -843,7 +843,12 @@ mod tests {
         let p = pieces(&r, &files, dir.path(), reading).expect("checked");
         assert!(p.first && p.second);
         assert_eq!(p.rank, Some(1));
+        // "last" finds "lasts" by its stem (`ask_docs::rank_docs`).
         r.question = "How long does it last?".into();
+        let p = pieces(&r, &files, dir.path(), reading).expect("checked");
+        assert_eq!((p.first, p.rank), (true, Some(1)));
+        // No word in common: not read, no rank.
+        r.question = "What is the guarantee period?".into();
         let p = pieces(&r, &files, dir.path(), reading).expect("checked");
         assert!(!p.first);
         assert_eq!(p.rank, None);

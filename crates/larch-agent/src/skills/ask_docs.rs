@@ -1279,7 +1279,7 @@ pub fn rank(
     if chunks.len() <= top {
         return Ok((0..chunks.len()).map(|i| (i, None)).collect());
     }
-    scored(chunks, &rank_query(question), top)
+    scored(chunks, &rank_query(question), top, false)
 }
 
 /// `chosen` (best first) with each name the question gives (`question_names`) that a chunk holds
@@ -1354,7 +1354,7 @@ pub(crate) fn rank_stems(
     if chunks.len() <= top {
         return Ok((0..chunks.len()).map(|i| (i, None)).collect());
     }
-    scored(chunks, &stems(question), top)
+    scored(chunks, &stems(question), top, false)
 }
 
 /// The FTS5 query of the question's `rank_words`, each exact and as a prefix, so the exact form
@@ -1377,11 +1377,29 @@ fn stems(question: &str) -> String {
     words.join(" OR ")
 }
 
-/// Every chunk that shares a word with `question` (`rank_query`), best first by BM25: the order
-/// `rank` cuts at its `top`, which the piece check reads the gold part's place in.
+/// `rank` for the chunks of a folder's documents: each word matched by its stem and a chunk's
+/// header weighing more (`scored` with `docs`). In the piece check (7 Dec, no model) the part
+/// that holds the answer was in the first read for 47 of 54 docfollow rows (41 with `rank`, none
+/// lost) and 38 of 70 contract and tax-guide rows (36; 8 gained, 3 lost, those by a rank or two).
+// ponytail: porter is English only, and a stem can match an unrelated word; keep an exact column
+// beside the stemmed one if a run shows a stem's match outranking the exact word.
+pub fn rank_docs(
+    chunks: &[Chunk],
+    question: &str,
+    top: usize,
+) -> rusqlite::Result<Vec<(usize, Option<f64>)>> {
+    if chunks.len() <= top {
+        return Ok((0..chunks.len()).map(|i| (i, None)).collect());
+    }
+    scored(chunks, &rank_query(question), top, true)
+}
+
+/// Every chunk that shares a word with `question` (`rank_query`), best first as `rank_docs`
+/// orders them: the order it cuts at its `top`, which the piece check reads the gold part's
+/// place in.
 pub(crate) fn rank_all(chunks: &[Chunk], question: &str) -> rusqlite::Result<Vec<usize>> {
     Ok(
-        (scored(chunks, &rank_query(question), usize::MAX)?.into_iter())
+        (scored(chunks, &rank_query(question), usize::MAX, true)?.into_iter())
             .map(|(i, _)| i)
             .collect(),
     )
@@ -1403,7 +1421,7 @@ pub fn rank_pages(
         return rank(chunks, question, top);
     }
     let mut seen: BTreeMap<&Path, usize> = BTreeMap::new();
-    let mut all = scored(chunks, &rank_query(question), usize::MAX)?;
+    let mut all = scored(chunks, &rank_query(question), usize::MAX, false)?;
     // A page whose every line scores about 0 (a word on all its lines, as "cookies" on a cookie
     // page or "Texas" on a Texas recap) has scores that say nothing, so its chunks keep the page's
     // order, a recap's lead first, after its longest list or table: the ranker sent intros and
@@ -1473,30 +1491,50 @@ pub(crate) fn longest_list(chunks: &[Chunk], page: &Path) -> Option<usize> {
         .map(|(_, i)| i)
 }
 
-/// The best `top` of `chunks` that match the FTS5 `query`, by BM25, best first.
+/// How much more a document chunk's header (its file and section names) weighs than its text in
+/// `rank_docs`: a section named for the question's words is where its answer most often is.
+/// 3 against 1 read one more gold part in the piece check than 1 against 1 (7 Dec: 2, 3 and 5
+/// gave the same).
+const HEAD_WEIGHT: f64 = 3.0;
+
+/// The best `top` of `chunks` that match the FTS5 `query`, by BM25, best first: with `docs`,
+/// each word by its stem (FTS5's porter tokenizer: "contributions" finds "contribution") and the
+/// header weighing `HEAD_WEIGHT` times the text; else exact words, the header as the text's
+/// first line.
 fn scored(
     chunks: &[Chunk],
     query: &str,
     top: usize,
+    docs: bool,
 ) -> rusqlite::Result<Vec<(usize, Option<f64>)>> {
     if query.is_empty() {
         return Ok(Vec::new());
     }
     let conn = Connection::open_in_memory()?;
-    conn.execute_batch("CREATE VIRTUAL TABLE chunks USING fts5(text, pointers UNINDEXED)")?;
+    let (table, order) = match docs {
+        true => (
+            "head, text, pointers UNINDEXED, tokenize = 'porter unicode61'",
+            format!("bm25(chunks, {HEAD_WEIGHT}, 1.0)"),
+        ),
+        false => ("head UNINDEXED, text, pointers UNINDEXED", "rank".into()),
+    };
+    conn.execute_batch(&format!("CREATE VIRTUAL TABLE chunks USING fts5({table})"))?;
     let mut insert =
-        conn.prepare("INSERT INTO chunks (rowid, text, pointers) VALUES (?1, ?2, ?3)")?;
+        conn.prepare("INSERT INTO chunks (rowid, head, text, pointers) VALUES (?1, ?2, ?3, ?4)")?;
     for (i, chunk) in chunks.iter().enumerate() {
-        let text = format!("{}\n{}", chunk.header(), chunk.text);
-        insert.execute(params![i as i64, text, pointers(chunk)])?;
+        let (head, text) = match docs {
+            true => (chunk.header(), chunk.text.clone()),
+            false => (String::new(), format!("{}\n{}", chunk.header(), chunk.text)),
+        };
+        insert.execute(params![i as i64, head, text, pointers(chunk)])?;
     }
     // Contents and index chunks rank after every other match, not out: one `pointers` takes for
     // them by mistake still ranks when nothing else matches. Ties go by position, so a folder
-    // ranks the same way every time. FTS5's rank is BM25 negated.
-    let mut best = conn.prepare(
-        "SELECT rowid, rank FROM chunks WHERE chunks MATCH ?1 \
-         ORDER BY pointers, rank, rowid LIMIT ?2",
-    )?;
+    // ranks the same way every time. FTS5's rank and bm25() are BM25 negated.
+    let mut best = conn.prepare(&format!(
+        "SELECT rowid, {order} AS score FROM chunks WHERE chunks MATCH ?1 \
+         ORDER BY pointers, score, rowid LIMIT ?2"
+    ))?;
     let top = i64::try_from(top).unwrap_or(i64::MAX);
     best.query_map(params![query, top], |r| {
         Ok((r.get::<_, i64>(0)? as usize, Some(-r.get::<_, f64>(1)?)))
@@ -2611,11 +2649,15 @@ impl AskDocs {
         let chosen = log.step(
             "rank",
             || match (gathered.folder, read.is_empty()) {
-                (true, true) => rank(&gathered.chunks, ranked_by, top)
+                (true, true) => rank_docs(&gathered.chunks, ranked_by, top)
                     .map(|c| cover_names(&gathered.chunks, c, ranked_by, top)),
                 (false, true) => rank_pages(&gathered.chunks, ranked_by, top),
-                // The best past those read: `rank` over both, less the ones read.
-                (_, false) => rank(&gathered.chunks, ranked_by, top + read.len()).map(|c| {
+                // The best past those read: the same ranking over both, less the ones read.
+                (folder, false) => match folder {
+                    true => rank_docs(&gathered.chunks, ranked_by, top + read.len()),
+                    false => rank(&gathered.chunks, ranked_by, top + read.len()),
+                }
+                .map(|c| {
                     (c.into_iter().filter(|(i, _)| !read.contains(i)))
                         .take(top)
                         .collect()
