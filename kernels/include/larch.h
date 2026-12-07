@@ -204,6 +204,11 @@ larch_status larch_buffer_wrap_host(larch_device*, void* host, uint64_t bytes, l
  * it as a tensor buffer, as they take their own; a GPU's ops refuse it, and its copies run through
  * larch_upload and larch_download from *host. */
 larch_status larch_buffer_alloc_host(larch_device*, uint64_t bytes, larch_buffer** out, void** host);
+/* ABI 6: link memory, `bytes` that the device's ops and the host's threads both read and write while ops run, at
+ * *host until larch_buffer_free (larch_moe_store_route's link, table and staging). Metal: shared storage, which its
+ * ops reach under the system scope where an op's contract says so; CPU devices: their own memory, as
+ * larch_buffer_alloc_host's. Others: UNSUPPORTED. */
+larch_status larch_buffer_alloc_link(larch_device*, uint64_t bytes, larch_buffer** out, void** host);
 void larch_buffer_free(larch_buffer*);
 larch_status larch_upload(larch_stream*, larch_buffer*, uint64_t off, const void* src, uint64_t bytes);
 larch_status larch_download(larch_stream*, const larch_buffer*, uint64_t off, void* dst, uint64_t bytes);
@@ -324,6 +329,52 @@ larch_status larch_mmvq_id_mixed(larch_stream*, const larch_tensor* w_hot, const
                                    const larch_tensor* table_i32, const larch_tensor* x_f16,
                                    const larch_tensor* ids_i32, const larch_tensor* weights_or_null,
                                    const larch_tensor* out);
+/* ABI 6: a store layer's link (larch_moe_store_route), in link memory at larch_store_route.off: this header, then
+ * the picks (i32 [max_picks]), then the copies (larch_store_copy [max_copies]) from LARCH_STORE_COPIES_AT(max_picks)
+ * bytes on. Both sides read and write the header's words as atomics: the device's writes of a call reach the host
+ * no later than its ask or routed, and the host's writes reach the device no later than its answer. */
+typedef struct {
+  uint32_t ask;     /* the device: value + round, when it asks */
+  uint32_t answer;  /* the host: the ask it answered */
+  uint32_t status;  /* the device: 0, or its first failure (LARCH_STORE_*); the host may set HOST_FAILED */
+  uint32_t copies;  /* the host, with an answer: the copies to run */
+  uint32_t routed;  /* the device: value, as the call ends (every call): no ask, copy or failure of it follows */
+  uint32_t picks;   /* the device, before its first ask: live x used */
+  uint32_t pad[2];
+} larch_store_link;
+/* Staging bytes [src, src + bytes) to slot bytes [dst, dst + bytes); each a multiple of 16. */
+typedef struct {
+  uint64_t src, dst, bytes;
+} larch_store_copy;
+#define LARCH_STORE_COPIES_AT(max_picks) (((32u + 4u * (uint64_t)(max_picks)) + 7u) / 8u * 8u)
+#define LARCH_STORE_TIMEOUT 1u     /* no answer within the call's spin */
+#define LARCH_STORE_UNANSWERED 2u  /* round 255 answered, and a pick still has no slot */
+#define LARCH_STORE_BAD_COPY 3u    /* a copy outside staging or slots, not whole 16-byte units, or past max_copies */
+#define LARCH_STORE_HOST_FAILED 4u /* set by the host with an answer: it could not stage the experts */
+typedef struct {
+  larch_buffer* link;    /* link memory: the layer's header, picks and copies from off */
+  larch_buffer* staging; /* link memory the host stages expert bytes in */
+  larch_buffer* slots;   /* the store buffer, which the copies write */
+  uint64_t off;          /* a multiple of 8 */
+  uint32_t max_picks, max_copies;
+  uint32_t value;        /* this call's: its low 8 bits 0, and not the layer's last call's */
+  uint32_t spin;         /* > 0: polls of answer per ask before LARCH_STORE_TIMEOUT */
+} larch_store_route;
+/* ABI 6: the expert store's route of one store layer through its slot table, which asks the host only when the
+ * table lacks a picked expert. ids_i32: i32 [rows, used]; table_i32: i32 [experts] in link memory, expert e's slot
+ * (>= 0) or < 0 for one not in memory; out_i32: i32 [rows, used]; live in [1, rows], live x used <= max_picks. The
+ * device writes the live rows' picks and live x used to the link, then maps each live pick e through the table into
+ * out; rows from live on get 0. While a live pick's entry is < 0, it asks: ask = value
+ * + round (round 0, 1, ...), waits until answer equals ask (at most `spin` polls, else status TIMEOUT), runs the
+ * answer's copies in order (none, and status BAD_COPY, if any is out of bounds) and maps again. A pick with no slot
+ * once round 255 is answered (status UNANSWERED), after a failure, or out of [0, experts), gets slot 0, so out stays
+ * in range while the step's output is wrong; status keeps the first failure until the host clears it. Last, it writes
+ * value to routed: a host that reads it there knows the call is over. The device
+ * reads the table, the copies and the staged bytes as the host last wrote them before its answer: the host changes
+ * a layer's table and stages bytes only between that layer's ask and answer. A backend may lack it and answer a
+ * valid call UNSUPPORTED (CUDA; Metal where its compiler refuses the kernel). */
+larch_status larch_moe_store_route(larch_stream*, const larch_store_route* r, const larch_tensor* ids_i32,
+                                     uint32_t live, const larch_tensor* table_i32, const larch_tensor* out_i32);
 /* Tiled quantized matrix multiply: out = x_f16 * w_quant^T + bias, for any positive row count.
  * Shapes and output dtypes match mmvq. Weights are rounded to f16 within tiles, matching dequant
  * followed by gemm, with f32 accumulation. Returns UNSUPPORTED when the backend or shape has no

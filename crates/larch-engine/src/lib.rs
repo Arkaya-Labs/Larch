@@ -1523,9 +1523,11 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
     // ponytail: one shipped profile, the hybrid MoE target's; record one on first use for other
     // models once a static split counts its in-place rows.
     let env = cache_env();
-    // The SSD expert store, opt-in: its share (LARCH_EXPERT_STORE) and read-ahead (LARCH_STORE_AHEAD=1).
+    // The SSD expert store, opt-in: its share (LARCH_EXPERT_STORE), read-ahead (LARCH_STORE_AHEAD=1)
+    // and the device check (LARCH_STORE_CHECK=1, which turns read-ahead off).
     let store = store_share(store_env().as_deref());
     let store_ahead = std::env::var("LARCH_STORE_AHEAD").is_ok_and(|v| v == "1");
+    let store_check = std::env::var("LARCH_STORE_CHECK").is_ok_and(|v| v == "1");
     let kv_want = opts.kv_dtype;
     let load = Box::new(move |dev: &Device, s: &Stream, rows| {
         let before = device_props(dev).map_err(|e| LoadError::Backend(e.code()))?;
@@ -1911,6 +1913,16 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                 }
             }?;
             loaded.set_store_ahead(store_ahead);
+            // Without the check the store steps on the host, as before.
+            let checked = store_check && {
+                let on = loaded.set_store_check(dev, true);
+                if let Err(e) = on {
+                    eprintln!(
+                        "larch: LARCH_STORE_CHECK=1 refused ({e}): the store steps on the host"
+                    );
+                }
+                on.is_ok()
+            };
             // The store counts its own picks into the profile beside the model, so the next load
             // keeps the experts this one picked most (the expert cache records only host layers).
             let base = base.unwrap_or_else(|| Histogram::uniform(len, c.n_layers, m.experts));
@@ -1926,10 +1938,11 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
             );
             if diagnostics {
                 eprintln!(
-                    "larch_expert_store_plan,{share},{left},{},{},{}",
+                    "larch_expert_store_plan,{share},{left},{},{},{},{}",
                     loaded.store_bytes(),
                     u8::from(profiled),
-                    u8::from(store_ahead)
+                    u8::from(store_ahead),
+                    u8::from(checked)
                 );
             }
             let tag = "larch_expert_store_load";

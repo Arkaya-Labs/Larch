@@ -114,6 +114,10 @@ struct mtl_device : larch_device {
   feed fed;          // read at open
   // Every buffer's allocation, on every stream's queue (see resident()); nil when it cannot be made.
   id<MTLResidencySet> resident = nil;
+  // moe_store_route's pipeline, compiled at its first call (store_route_pipeline); nil with the reason when refused.
+  mutable std::once_flag store_route_once;
+  mutable id<MTLComputePipelineState> store_route = nil;
+  mutable std::string store_route_why;
 };
 struct mtl_buffer : larch_buffer {
   id<MTLBuffer> buf;
@@ -649,6 +653,20 @@ static larch_status buffer_alloc(larch_device* vd, uint64_t bytes, larch_buffer*
   id<MTLBuffer> b = [d->dev newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
   if (!b) return vv_fail(LARCH_ERR_OOM, "buffer_alloc: " + std::to_string(bytes) + " bytes");
   *out = new mtl_buffer{{vv_metal_ops()}, b, bytes, false, resident(d, b)};
+  return LARCH_OK;
+}
+
+// Link memory (larch_buffer_alloc_link): shared storage, at *host for the caller's threads.
+static larch_status buffer_alloc_link(larch_device* vd, uint64_t bytes, larch_buffer** out, void** host) {
+  auto* d = static_cast<mtl_device*>(vd);
+  if (!bytes) return vv_fail(LARCH_ERR_INVALID_ARG, "buffer_alloc_link: 0 bytes");
+  if (bytes > d->dev.maxBufferLength)
+    return vv_fail(LARCH_ERR_OOM, "buffer_alloc_link: " + std::to_string(bytes) + " bytes > maxBufferLength " +
+                                       std::to_string(d->dev.maxBufferLength));
+  id<MTLBuffer> b = [d->dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+  if (!b) return vv_fail(LARCH_ERR_OOM, "buffer_alloc_link: " + std::to_string(bytes) + " bytes");
+  *out = new mtl_buffer{{vv_metal_ops()}, b, bytes, false, resident(d, b)};
+  *host = b.contents;
   return LARCH_OK;
 }
 
@@ -1511,6 +1529,166 @@ larch_status mmvq_id_mixed(larch_stream* vs, const larch_tensor* w_hot, const la
   });
 }
 
+// moe_store_route's kernel, compiled from this source at the first call: the system scope needs Metal's internals
+// pragma (as Splash's runtime/metal/kernels/host_step.metal), under which a running kernel sees the host's stores
+// and the host sees its stores. One threadgroup: it writes the picks and routed, maps the picks through the table,
+// and on a miss thread 0 asks and spins on the answer; then every thread runs its share of the copies, from staging
+// read under the system scope (the host wrote it after the kernel started) into the slots, which later dispatches
+// read as any device write.
+static const char* const store_route_src = R"(
+#pragma METAL internals : enable
+#include <metal_stdlib>
+using namespace metal;
+constexpr constant thread_scope kSys = static_cast<thread_scope>(3);
+struct store_route_args {
+  ulong staging_bytes, slots_bytes, copies_at;
+  uint rows_used, live_used, experts, max_copies, value, spin;
+};
+static inline void sys_fence() { atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, kSys); }
+static inline ulong u64_at(volatile coherent(system) device uint* w, uint i) {
+  return ulong(w[i]) | ulong(w[i + 1]) << 32;
+}
+kernel void vv_store_route(device const int* ids [[buffer(0)]],
+                           volatile coherent(system) device const int* table [[buffer(1)]],
+                           device int* out [[buffer(2)]],
+                           volatile coherent(system) device uint* link [[buffer(3)]],
+                           coherent(system) device const uint4* staging [[buffer(4)]],
+                           device uint4* slots [[buffer(5)]],
+                           constant store_route_args& a [[buffer(6)]],
+                           uint t [[thread_index_in_threadgroup]], uint nt [[threads_per_threadgroup]]) {
+  threadgroup atomic_uint missing;
+  threadgroup uint state;
+  for (uint i = t; i < a.live_used; i += nt) link[8 + i] = uint(ids[i]);
+  sys_fence();
+  threadgroup_barrier(mem_flags::mem_device);
+  if (t == 0) {
+    link[5] = a.live_used;
+    sys_fence();
+  }
+  for (uint round = 0;; ++round) {
+    if (t == 0) atomic_store_explicit(&missing, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = t; i < a.rows_used; i += nt) {
+      const int e = ids[i];
+      int slot = 0;
+      if (i < a.live_used && e >= 0 && uint(e) < a.experts) {
+        slot = table[e];
+        if (slot < 0) {
+          atomic_store_explicit(&missing, 1u, memory_order_relaxed);
+          slot = 0;
+        }
+      }
+      out[i] = slot;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!atomic_load_explicit(&missing, memory_order_relaxed)) break;
+    if (t == 0) {
+      uint st = 0u;
+      if (round > 255u) {
+        st = 2u;
+      } else if (link[2] != 0u) {
+        st = 4u;
+      } else {
+        const uint ask = a.value + round;
+        link[0] = ask;
+        sys_fence();
+        st = 1u;
+        for (uint n = 0; n < a.spin; ++n) {
+          sys_fence();
+          if (link[1] == ask) {
+            st = 0u;
+            break;
+          }
+        }
+        sys_fence();
+        if (st == 0u && link[2] != 0u) st = 4u;
+      }
+      if (st == 0u) {
+        const uint nc = link[3];
+        if (nc > a.max_copies) st = 3u;
+        for (uint c = 0; c < nc && st == 0u; ++c) {
+          const uint w = uint(a.copies_at / 4) + 6u * c;
+          const ulong src = u64_at(link, w), dst = u64_at(link, w + 2), bytes = u64_at(link, w + 4);
+          if ((src | dst | bytes) % 16 != 0 || src > a.staging_bytes || bytes > a.staging_bytes - src ||
+              dst > a.slots_bytes || bytes > a.slots_bytes - dst)
+            st = 3u;
+        }
+      }
+      if (st != 0u && st != 4u && link[2] == 0u) link[2] = st;
+      sys_fence();
+      state = st;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (state != 0u) break;
+    sys_fence();
+    const uint nc = link[3];
+    for (uint c = 0; c < nc; ++c) {
+      const uint w = uint(a.copies_at / 4) + 6u * c;
+      const ulong src = u64_at(link, w) / 16, dst = u64_at(link, w + 2) / 16, n16 = u64_at(link, w + 4) / 16;
+      for (ulong k = t; k < n16; k += nt) slots[dst + k] = staging[src + k];
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+  }
+  // routed, last: the call is over.
+  threadgroup_barrier(mem_flags::mem_device);
+  if (t == 0) {
+    sys_fence();
+    link[4] = a.value;
+    sys_fence();
+  }
+}
+)";
+struct store_route_args {
+  uint64_t staging_bytes, slots_bytes, copies_at;
+  uint32_t rows_used, live_used, experts, max_copies, value, spin;
+};
+
+// The device's store route pipeline, compiled once; nil, with the compiler's reason in *why, when refused.
+id<MTLComputePipelineState> store_route_pipeline(const mtl_device* d, std::string* why) {
+  std::call_once(d->store_route_once, [d] {
+    NSError* err = nil;
+    id<MTLLibrary> lib = [d->dev newLibraryWithSource:@(store_route_src) options:nil error:&err];
+    id<MTLFunction> f = lib ? [lib newFunctionWithName:@"vv_store_route"] : nil;
+    d->store_route = f ? [d->dev newComputePipelineStateWithFunction:f error:&err] : nil;
+    if (!d->store_route)
+      d->store_route_why = std::string("the store route kernel does not build: ") +
+                           (err ? err.localizedDescription.UTF8String : "no function vv_store_route");
+  });
+  *why = d->store_route_why;
+  return d->store_route;
+}
+
+larch_status moe_store_route(larch_stream* vs, const larch_store_route* r, const larch_tensor* ids_i32, uint32_t live,
+                              const larch_tensor* table_i32, const larch_tensor* out_i32) {
+  return run("moe_store_route", [&] {
+    const auto c = cpu::check_moe_store_route(sizer(vs), r, ids_i32, live, table_i32, out_i32);
+    const view ids = c.ids, table = c.table, out = c.out;
+    writable(out);
+    const auto* link = static_cast<const mtl_buffer*>(r->link);
+    const auto* staging = static_cast<const mtl_buffer*>(r->staging);
+    const auto* slots = static_cast<const mtl_buffer*>(r->slots);
+    need(!slots->readonly, "slots is a read-only wrapped buffer");
+    const auto shared = [](const mtl_buffer* b) { return b->buf.storageMode == MTLStorageModeShared && !b->readonly; };
+    if (!shared(link) || !shared(staging) || !shared(table.b))
+      throw unsupported("link, staging and the table must be link memory (larch_buffer_alloc_link)");
+    if (ids.rows * ids.cols > int64_t(UINT32_MAX) || table.rows > int64_t(UINT32_MAX))
+      throw unsupported("2^32 picks or experts or more");
+    mtl_stream* s = static_cast<mtl_stream*>(vs);
+    std::string why;
+    id<MTLComputePipelineState> pso = store_route_pipeline(s->dev, &why);
+    if (!pso) throw unsupported(why);
+    const uint64_t copies_at = LARCH_STORE_COPIES_AT(r->max_picks);
+    const store_route_args a{c.staging_bytes, c.slots_bytes, copies_at, u32(ids.rows * ids.cols),
+                             live * u32(ids.cols), u32(table.rows), r->max_copies, r->value, r->spin};
+    const NSUInteger threads = std::min<NSUInteger>(pso.maxTotalThreadsPerThreadgroup, 1024);
+    const arg link_arg{link->buf, r->off, copies_at + uint64_t(r->max_copies) * sizeof(larch_store_copy)};
+    encode(s, pso,
+           {input(ids), input(table), at(out), link_arg, input(arg{staging->buf, 0, c.staging_bytes}),
+            arg{slots->buf, 0, c.slots_bytes}},
+           a, MTLSizeMake(1, 1, 1), MTLSizeMake(threads, 1, 1), false);
+  });
+}
+
 larch_status moe_route(larch_stream* vs, const larch_tensor* logits_f32, float scale,
                         const larch_tensor* out_ids_i32, const larch_tensor* out_weights_f32) {
   return run("moe_route", [&] {
@@ -2271,9 +2449,11 @@ static const vv_ops table = {
     .sample_prep = sample_prep,
     // ponytail: no Q2_K kernels; add them to the per-dtype kernels when a mixed-expert file must run on Metal.
     .no_weights = 1u << LARCH_Q2_K,
+    .buffer_alloc_link = buffer_alloc_link,
     .mmvq_verify = mmvq_verify,
     .mmvq_id = mmvq_id,
     .mmvq_id_mixed = mmvq_id_mixed,
+    .moe_store_route = moe_store_route,
     .sigmoid_mul = sigmoid_mul,
     .attn = attn,
     .moe_route = moe_route,

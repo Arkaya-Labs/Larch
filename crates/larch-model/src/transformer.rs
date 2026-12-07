@@ -4374,6 +4374,10 @@ impl Model for Transformer {
         Ok(true)
     }
 
+    fn step_status(&self) -> Result<(), KError> {
+        self.store_status()
+    }
+
     fn run_host(&self, s: &Stream, tag: u64, live: u32) -> Result<(), KError> {
         let (layer, rows, check) = untag(tag);
         if self.store_replay(s, layer, rows, i64::from(live))? {

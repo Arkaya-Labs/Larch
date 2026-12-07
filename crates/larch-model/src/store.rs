@@ -15,16 +15,24 @@
 //! go to a temporary area at the end of the store buffer, and the experts run through
 //! `mmvq_id_mixed`, which gives `mmvq_id`'s bytes where the device has it. A prompt never takes
 //! decode's experts out of their slots.
+//!
+//! With the device check on ([`Transformer::set_store_check`]), a step on the slots does not stop:
+//! the device maps its picks through the layer's slot table itself (`ops::moe_store_route`) and
+//! asks a host thread only when an expert is missing. That thread places and reads the missing
+//! experts as the host step does, into staging memory the device copies into the slots, and counts
+//! each call's picks once the device ends it.
 
-use std::cell::RefCell;
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, channel};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use larch_kernels::{Buffer, DType, KError, Stream, Tensor, ops};
+use larch_kernels::ops::store_link;
+use larch_kernels::{Buffer, DType, Device, KError, Link, Stream, Tensor, ops};
 use larch_records::LoadError;
 
 use super::{Experts, Ffn, Transformer, W, backend, host_tag, route_of, routed};
@@ -48,6 +56,15 @@ const FADE_PICKS: u32 = 1024;
 // ponytail: the 29 Nov SSD probe peaked at 4+ reads in flight; 8 covers two experts' gate, up and down
 // at once. Size it from the Mac's per-layer wait.
 const READERS: usize = 8;
+
+/// Polls of its answer a device-checked route makes per ask before it gives up
+/// ([`store_link::TIMEOUT`]).
+// ponytail: picked, not measured (about 0.4 s at 0.1 us a poll); size it from the Mac's spin probe.
+const SPIN: u32 = 1 << 22;
+
+/// How long the answering thread spins on calls in flight that make no progress before it polls
+/// once a millisecond, so a call the device never runs (a lost device) does not hold a core.
+const SPIN_FOR: Duration = Duration::from_secs(1);
 
 /// One projection (gate, up or down) of a store layer: where its slots start in the store buffer,
 /// one expert's bytes and their dtype and matrix shape (`[N, k]`), and expert 0's offset in the
@@ -210,11 +227,12 @@ impl StoreLayer {
         self.held.len()
     }
 
-    /// Makes room in the slots for every expert `picks` (each in range) names: one in memory keeps
-    /// its slot, and each missing one, in ascending order, takes the slot of the expert with the
-    /// fewest fading picks (then the lowest slot) among those the picks leave out. The (expert,
-    /// slot) pairs to read; `None`, with nothing changed, when the picks' experts outnumber the slots.
-    fn place(&mut self, picks: &[i32]) -> Option<Vec<(u32, u32)>> {
+    /// Makes room in the slots for the experts `picks` (each in range) names: one in memory keeps
+    /// its slot, and each missing one, in ascending order and the first `most` of them, takes the
+    /// slot of the expert with the fewest fading picks (then the lowest slot) among those the picks
+    /// leave out. The (expert, slot) pairs to read; `None`, with nothing changed, when the picks'
+    /// experts outnumber the slots.
+    fn place(&mut self, picks: &[i32], most: usize) -> Option<Vec<(u32, u32)>> {
         let want = self.wanted(picks);
         if want.iter().filter(|&&w| w).count() > self.slots() {
             return None;
@@ -228,7 +246,7 @@ impl StoreLayer {
         let missing: Vec<usize> = (0..want.len())
             .filter(|&x| want[x] && self.slot_of[x] < 0)
             .collect();
-        for x in missing {
+        for x in missing.into_iter().take(most) {
             let j = free.next().expect("the picks fit the slots");
             let old = std::mem::replace(&mut self.held[j as usize], x as u32);
             self.slot_of[old as usize] = -1;
@@ -304,6 +322,10 @@ pub struct StoreStats {
     /// The wall time of the whole host steps, in nanoseconds: the route's download (which waits
     /// for the device to reach the router), the placement and [`read_ns`](Self::read_ns).
     pub step_ns: u64,
+    /// Under the device check: the device's asks for missing experts, and the wall time of their
+    /// answers (placement and [`read_ns`](Self::read_ns)), in nanoseconds.
+    pub asks: u64,
+    pub ask_ns: u64,
 }
 
 /// The store: its buffer, the ids its slot steps run on, the table of a step through the temporary
@@ -317,7 +339,13 @@ pub(super) struct Store {
     table: Buffer,
     /// Read-ahead ([`Transformer::set_store_ahead`]).
     ahead: bool,
-    state: RefCell<State>,
+    /// The device check ([`Transformer::set_store_check`]), whose answering thread shares the state.
+    check: Option<Check>,
+    experts: u32,
+    /// Per layer, its slots; `None` outside the store. Here too, so a step need not wait for the
+    /// state while the answering thread reads.
+    slots: Vec<Option<usize>>,
+    state: Arc<Mutex<State>>,
 }
 
 struct State {
@@ -378,7 +406,13 @@ impl Store {
             ids,
             table,
             ahead: false,
-            state: RefCell::new(State {
+            check: None,
+            experts: m.experts,
+            slots: layers
+                .iter()
+                .map(|l| l.as_ref().map(StoreLayer::slots))
+                .collect(),
+            state: Arc::new(Mutex::new(State {
                 pending: (0..layers.len()).map(|_| None).collect(),
                 layers,
                 temp: layout.temp,
@@ -389,8 +423,13 @@ impl Store {
                 dirty: false,
                 since: 0,
                 diag: std::env::var("LARCH_FIT_DIAGNOSTICS").is_ok_and(|v| v == "1"),
-            }),
+            })),
         })
+    }
+
+    /// The state, which the answering thread shares (a panic there leaves it as it was).
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The store buffer, which [`STORE_BASE`] offsets index.
@@ -401,7 +440,7 @@ impl Store {
     /// Its experts' dtypes, each once.
     pub(super) fn dtypes(&self) -> Vec<DType> {
         let mut t: Vec<DType> = Vec::new();
-        let st = self.state.borrow();
+        let st = self.state();
         for r in st.layers.iter().flatten().flat_map(|l| &l.regions) {
             if !t.contains(&r.dtype) {
                 t.push(r.dtype);
@@ -412,8 +451,442 @@ impl Store {
 
     /// Layer `i`'s slots; `None` outside the store.
     fn slots(&self, i: usize) -> Option<usize> {
-        let st = self.state.borrow();
-        st.layers.get(i)?.as_ref().map(StoreLayer::slots)
+        self.slots.get(i).copied().flatten()
+    }
+}
+
+/// The device check ([`Transformer::set_store_check`]): each store layer's link in link memory, the
+/// staging the answering thread reads experts into, and the thread.
+struct Check {
+    /// Each store layer's link (header, picks and copies), then each one's slot table.
+    link: Buffer,
+    staging: Buffer,
+    shared: Arc<Shared>,
+    /// Per layer, its link's and its table's byte offsets in `link`; `None` outside the store.
+    at: Vec<Option<(u64, u64)>>,
+    max_picks: u32,
+    max_copies: u32,
+    /// Off once the device refused the route: the host steps run from then on.
+    on: Cell<bool>,
+    /// A failure printed already.
+    told: Cell<bool>,
+    answerer: Option<JoinHandle<()>>,
+}
+
+/// What the route's caller and the answering thread share.
+struct Shared {
+    /// The host's side of [`Check::link`].
+    link: Link,
+    /// Per layer, the value of its last call (0 before the first): the call is in flight until the
+    /// layer's `routed` word reads it. And the last call the answering thread counted.
+    last: Vec<AtomicU32>,
+    counted: Vec<AtomicU32>,
+    /// Set at each call, so a parked answering thread wakes.
+    wake: (Mutex<bool>, Condvar),
+    stop: AtomicBool,
+}
+
+impl Shared {
+    /// Wakes the answering thread, if parked.
+    fn wake(&self) {
+        *self.wake.0.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        self.wake.1.notify_one();
+    }
+
+    /// Parks until a call or the stop.
+    fn park(&self) {
+        let (lock, woken) = &self.wake;
+        let mut w = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        while !*w && !self.stop.load(Ordering::Acquire) {
+            w = woken.wait(w).unwrap_or_else(PoisonError::into_inner);
+        }
+        *w = false;
+    }
+}
+
+impl Drop for Check {
+    /// Stops the answering thread. A call still in flight then gets no answer, and its step fails.
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Release);
+        self.shared.wake();
+        if let Some(t) = self.answerer.take() {
+            // A thread that panicked has nothing left to answer.
+            let _ = t.join();
+        }
+    }
+}
+
+impl Check {
+    /// The first failure any store layer's link holds, printed once. A failure stays (the host
+    /// never clears it), so every step after one fails: a slot whose copy the device never ran
+    /// may hold another expert's bytes than its table says.
+    // ponytail: reload to recover; restage the failed answer's slots if failures show in use.
+    fn status(&self) -> Result<(), KError> {
+        for (i, at) in self.at.iter().enumerate() {
+            let Some((off, _)) = at else {
+                continue;
+            };
+            let st = (self.shared.link).load(off / 4 + store_link::STATUS, Ordering::Acquire);
+            if st == 0 {
+                continue;
+            }
+            if !self.told.replace(true) {
+                eprintln!("larch_expert_store_failed,{i},{st}");
+            }
+            return Err(match st {
+                store_link::TIMEOUT => KError::Timeout,
+                store_link::HOST_FAILED => KError::InvalidArg,
+                _ => KError::Launch,
+            });
+        }
+        Ok(())
+    }
+
+    /// Waits (a second at most) until the answering thread has counted every call the device
+    /// ended, so the stats and the profile hold them.
+    fn settle(&self) {
+        let sh = &self.shared;
+        let done = |i: usize, w: u64| {
+            let last = sh.last[i].load(Ordering::Acquire);
+            let routed = sh.link.load(w / 4 + store_link::ROUTED, Ordering::Acquire);
+            sh.counted[i].load(Ordering::Acquire) == last || routed != last
+        };
+        let begun = Instant::now();
+        let all = || (self.at.iter().enumerate()).all(|(i, a)| a.is_none_or(|(w, _)| done(i, w)));
+        while !all() && begun.elapsed() < SPIN_FOR {
+            std::thread::yield_now();
+        }
+    }
+}
+
+/// The value of the call after one of value `last` (0 for none): the next multiple of 256, never 0,
+/// so never the last one's.
+fn next_value(last: u32) -> u32 {
+    match last.wrapping_add(256) {
+        0 => 256,
+        v => v,
+    }
+}
+
+/// The answering thread: answers each store layer's asks while it has a call in flight, and counts
+/// each call's picks once the device ends it.
+struct Answerer {
+    state: Arc<Mutex<State>>,
+    shared: Arc<Shared>,
+    staging: Link,
+    /// Per layer, its link's and its table's first words; `None` outside the store.
+    at: Vec<Option<(u64, u64)>>,
+    /// The copies' first word, from a link's first.
+    copies_at: u64,
+    max_picks: u32,
+    experts: u32,
+    /// Experts one answer stages at most.
+    most: usize,
+    /// Per layer, the picks of its call in flight that missed.
+    missed: Vec<u64>,
+}
+
+impl Answerer {
+    fn run(mut self) {
+        let mut moved = Instant::now();
+        while !self.shared.stop.load(Ordering::Acquire) {
+            let (mut busy, mut progress) = (false, false);
+            for i in 0..self.at.len() {
+                let Some((w, _)) = self.at[i] else {
+                    continue;
+                };
+                let last = self.shared.last[i].load(Ordering::Acquire);
+                if last == self.shared.counted[i].load(Ordering::Relaxed) {
+                    continue;
+                }
+                busy = true;
+                let link = &self.shared.link;
+                let ask = link.load(w + store_link::ASK, Ordering::Acquire);
+                if ask != link.load(w + store_link::ANSWER, Ordering::Relaxed) {
+                    self.answer(i, ask, last);
+                    progress = true;
+                }
+                if self
+                    .shared
+                    .link
+                    .load(w + store_link::ROUTED, Ordering::Acquire)
+                    == last
+                {
+                    self.count(i, last);
+                    progress = true;
+                }
+            }
+            match (busy, progress) {
+                (false, _) => {
+                    self.shared.park();
+                    moved = Instant::now();
+                }
+                (true, true) => moved = Instant::now(),
+                (true, false) if moved.elapsed() < SPIN_FOR => std::thread::yield_now(),
+                (true, false) => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+    }
+
+    /// Layer `i`'s picks of the call in flight, as the device wrote them.
+    fn picks(&self, w: u64) -> Result<Vec<i32>, KError> {
+        let link = &self.shared.link;
+        let n = link.load(w + store_link::PICKS, Ordering::Relaxed);
+        if n > self.max_picks {
+            return Err(KError::InvalidArg);
+        }
+        Ok((0..u64::from(n))
+            .map(|j| link.load(w + store_link::PICK0 + j, Ordering::Relaxed) as i32)
+            .collect())
+    }
+
+    /// Answers layer `i`'s ask `ask` (its call `last` in flight): stages the experts its picks miss
+    /// and hands over their copies, or on a failure sets `HOST_FAILED`. An ask of an older call, or
+    /// one after a failure, gets an answer with no copies.
+    fn answer(&mut self, i: usize, ask: u32, last: u32) {
+        let Some((w, _)) = self.at[i] else {
+            return;
+        };
+        let failed = self
+            .shared
+            .link
+            .load(w + store_link::STATUS, Ordering::Acquire)
+            != 0;
+        let copies = match (ask & !0xff) != last || failed {
+            true => Ok(0),
+            false => self.stage(i),
+        };
+        let link = &self.shared.link;
+        let n = copies.unwrap_or_else(|e| {
+            eprintln!("larch_expert_store_answer,{i},{e}");
+            if link.load(w + store_link::STATUS, Ordering::Relaxed) == 0 {
+                link.store(
+                    w + store_link::STATUS,
+                    store_link::HOST_FAILED,
+                    Ordering::Relaxed,
+                );
+            }
+            0
+        });
+        link.store(w + store_link::COPIES, n, Ordering::Relaxed);
+        link.store(w + store_link::ANSWER, ask, Ordering::Release);
+    }
+
+    /// Places up to [`Answerer::most`] of the experts layer `i`'s call misses, reads them into the
+    /// staging, and writes their copies and the layer's new table entries: the copies to run.
+    fn stage(&mut self, i: usize) -> Result<u32, KError> {
+        let begun = Instant::now();
+        let (w, table) = self.at[i].ok_or(KError::InvalidArg)?;
+        let v = self.picks(w)?;
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let State {
+            layers,
+            reader,
+            stats,
+            ..
+        } = &mut *guard;
+        let l = (layers.get_mut(i))
+            .and_then(Option::as_mut)
+            .ok_or(KError::InvalidArg)?;
+        let p = picks(&v, self.experts)?;
+        let before = l.held.clone();
+        let reads = l.place(p, self.most).ok_or(KError::InvalidArg)?;
+        // An ask though every pick has a slot: the device's table and the host's disagree.
+        if reads.is_empty() {
+            return Err(KError::InvalidArg);
+        }
+        let mut now = vec![false; self.experts as usize];
+        for &(x, _) in &reads {
+            now[x as usize] = true;
+        }
+        self.missed[i] += p.iter().filter(|&&x| now[x as usize]).count() as u64;
+        let (pieces, to) = file_pieces(&l.regions, &reads, |_, r, j| r.at + j * r.slice);
+        let (mut from, mut end) = (Vec::with_capacity(pieces.len()), 0u64);
+        for &(_, bytes) in &pieces {
+            from.push(end);
+            end += bytes.next_multiple_of(16);
+        }
+        if end > self.staging.bytes() {
+            return Err(KError::InvalidArg);
+        }
+        let t = Instant::now();
+        let staging = &mut self.staging;
+        reader.read(&pieces, |k, b| staging.write(from[k], b))?;
+        stats.read_ns += t.elapsed().as_nanos() as u64;
+        let link = &self.shared.link;
+        let copies = w + self.copies_at;
+        for (c, ((_, bytes), (&src, &dst))) in pieces.iter().zip(from.iter().zip(&to)).enumerate() {
+            for (h, x) in [src, dst, *bytes].into_iter().enumerate() {
+                let at = copies + 6 * c as u64 + 2 * h as u64;
+                link.store(at, x as u32, Ordering::Relaxed);
+                link.store(at + 1, (x >> 32) as u32, Ordering::Relaxed);
+            }
+        }
+        for &(_, j) in &reads {
+            let old = u64::from(before[j as usize]);
+            link.store(table + old, -1i32 as u32, Ordering::Relaxed);
+        }
+        for &(x, j) in &reads {
+            link.store(table + u64::from(x), j, Ordering::Relaxed);
+        }
+        stats.asks += 1;
+        stats.reads += reads.len() as u64;
+        stats.bytes += pieces.iter().map(|p| p.1).sum::<u64>();
+        stats.ask_ns += begun.elapsed().as_nanos() as u64;
+        Ok(pieces.len() as u32)
+    }
+
+    /// Counts layer `i`'s call `last`, which the device ended: its picks into the fading counts and
+    /// the profile, and its hits and misses.
+    fn count(&mut self, i: usize, last: u32) {
+        let missed = std::mem::take(&mut self.missed[i]);
+        if let Some(v) = self.at[i].and_then(|(w, _)| self.picks(w).ok()) {
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let l = st.layers.get_mut(i).and_then(Option::as_mut);
+            if let (Some(l), Ok(p)) = (l, picks(&v, self.experts)) {
+                l.count(p);
+            }
+            st.stats.steps += 1;
+            st.stats.hits += (v.len() as u64).saturating_sub(missed);
+            st.stats.misses += missed;
+            st.note(i, self.experts, &v);
+        }
+        // After the state holds it, so a settle that sees it sees the counts too.
+        self.shared.counted[i].store(last, Ordering::Release);
+    }
+}
+
+impl Store {
+    /// The device check is on.
+    fn checking(&self) -> bool {
+        self.check.as_ref().is_some_and(|c| c.on.get())
+    }
+
+    /// Store layer `layer`'s picks `ids` (i32 `[rows, used]`) as slots into `out`, on the device
+    /// through the device check: `Ok(false)`, with nothing run, where the check is off, inside a
+    /// capture, or where the picks outnumber a link's; the device refusing the route turns the check
+    /// off. A failure any store layer's link holds fails the step.
+    fn route(&self, s: &Stream, layer: usize, ids: &Tensor, out: &Tensor) -> Result<bool, KError> {
+        let Some(c) = self.check.as_ref().filter(|c| c.on.get()) else {
+            return Ok(false);
+        };
+        let (rows, k) = (ids.shape()[0], ids.shape()[1]);
+        if s.capturing() || rows * k > i64::from(c.max_picks) {
+            return Ok(false);
+        }
+        let Some(Some((off, table))) = c.at.get(layer).copied() else {
+            return Err(KError::InvalidArg);
+        };
+        c.status()?;
+        let last = &c.shared.last[layer];
+        let prev = last.load(Ordering::Relaxed);
+        let value = next_value(prev);
+        last.store(value, Ordering::Release);
+        c.shared.wake();
+        let r = ops::StoreRoute {
+            link: &c.link,
+            off,
+            max_picks: c.max_picks,
+            max_copies: c.max_copies,
+            staging: &c.staging,
+            slots: &self.buf,
+            value,
+            spin: SPIN,
+        };
+        let table = Tensor::new(&c.link, table, DType::I32, &[i64::from(self.experts)])?;
+        match ops::moe_store_route(s, &r, ids, rows as u32, &table, out) {
+            Ok(()) => Ok(true),
+            Err(e) => {
+                // No call: none in flight.
+                last.store(prev, Ordering::Release);
+                if e != KError::Unsupported {
+                    return Err(e);
+                }
+                c.on.set(false);
+                let why = larch_kernels::last_error();
+                eprintln!(
+                    "larch: the expert store steps on the host: no device check here ({why})"
+                );
+                Ok(false)
+            }
+        }
+    }
+
+    /// The device check over the store's layers, on `dev` for steps whose picks fill at most
+    /// `used` per row: its link memory, each layer's table as its slots hold now, and the answering
+    /// thread. `Unsupported` where `dev` has no link memory or a slot's bytes are not whole 16-byte
+    /// units, which the device's copies need.
+    fn start_check(&self, dev: &Device, used: u32) -> Result<Check, KError> {
+        let st = self.state();
+        let regions = || st.layers.iter().flatten().flat_map(|l| l.regions.iter());
+        if regions().any(|r| r.slice % 16 != 0 || r.at % 16 != 0) {
+            return Err(KError::Unsupported);
+        }
+        let max_picks = (st.layers.iter().flatten().map(StoreLayer::slots).max()).unwrap_or(0);
+        let max_picks = u32::try_from(max_picks).map_err(|_| KError::InvalidArg)?;
+        let most = used.max(1) as usize;
+        let max_copies = 3 * most as u32;
+        // Staging for `most` experts of the largest slices.
+        let mut biggest = [0u64; 3];
+        for l in st.layers.iter().flatten() {
+            for (b, r) in biggest.iter_mut().zip(&l.regions) {
+                *b = (*b).max(r.slice.next_multiple_of(16));
+            }
+        }
+        let staging_bytes = most as u64 * biggest.iter().sum::<u64>();
+        let per = store_link::bytes(max_picks, max_copies).next_multiple_of(256);
+        let table_bytes = (4 * u64::from(self.experts)).next_multiple_of(256);
+        let mut at = vec![None; st.layers.len()];
+        let n = st.layers.iter().flatten().count() as u64;
+        for (k, (i, _)) in (st.layers.iter().enumerate())
+            .filter(|(_, l)| l.is_some())
+            .enumerate()
+        {
+            at[i] = Some((k as u64 * per, n * per + k as u64 * table_bytes));
+        }
+        let (link, host) = Buffer::alloc_link(dev, n * (per + table_bytes))?;
+        let (staging, staged) = Buffer::alloc_link(dev, staging_bytes.max(16))?;
+        for (l, a) in st.layers.iter().zip(&at) {
+            if let (Some(l), Some((_, table))) = (l, a) {
+                for (x, &j) in l.slot_of.iter().enumerate() {
+                    host.store(table / 4 + x as u64, j as u32, Ordering::Relaxed);
+                }
+            }
+        }
+        let shared = Arc::new(Shared {
+            link: host,
+            last: (0..st.layers.len()).map(|_| AtomicU32::new(0)).collect(),
+            counted: (0..st.layers.len()).map(|_| AtomicU32::new(0)).collect(),
+            wake: (Mutex::new(false), Condvar::new()),
+            stop: AtomicBool::new(false),
+        });
+        let words = at.iter().map(|a| a.map(|(l, t)| (l / 4, t / 4))).collect();
+        let answerer = Answerer {
+            state: Arc::clone(&self.state),
+            shared: Arc::clone(&shared),
+            staging: staged,
+            at: words,
+            copies_at: store_link::copies_at(max_picks) / 4,
+            max_picks,
+            experts: self.experts,
+            most,
+            missed: vec![0; st.layers.len()],
+        };
+        let thread = std::thread::Builder::new()
+            .name("larch-store-answer".into())
+            .spawn(move || answerer.run())
+            .map_err(|_| KError::Oom)?;
+        Ok(Check {
+            link,
+            staging,
+            shared,
+            at,
+            max_picks,
+            max_copies,
+            on: Cell::new(true),
+            told: Cell::new(false),
+            answerer: Some(thread),
+        })
     }
 }
 
@@ -460,6 +933,33 @@ impl Transformer {
         }
     }
 
+    /// Turns the store's device check on or off, on `dev` (the device the store's buffers are on):
+    /// a step on a layer's slots then routes its picks on the device, which asks a host thread only
+    /// for an expert not in memory and otherwise runs on, in place of the host step that stops the
+    /// device at every store layer. Read-ahead is off while it is on. `Unsupported` where `dev` has
+    /// no link memory (CUDA, HIP) or a slot's bytes are not whole 16-byte units; a Metal device
+    /// whose compiler refuses the route turns it off at the first step. No-op without a store. A
+    /// graph captured before keeps the choice it was captured with: set it before any capture.
+    pub fn set_store_check(&mut self, dev: &Device, on: bool) -> Result<(), KError> {
+        let (Some(st), Some(m)) = (&mut self.store, self.moe) else {
+            return Ok(());
+        };
+        st.check = None;
+        if on {
+            st.check = Some(st.start_check(dev, m.used)?);
+        }
+        Ok(())
+    }
+
+    /// After a step's results reach the host: a failure of the store's device check in it or
+    /// before it, which its results must not be used past ([`crate::Model::step_status`]).
+    pub(super) fn store_status(&self) -> Result<(), KError> {
+        match self.store.as_ref().and_then(|st| st.check.as_ref()) {
+            Some(c) => c.status(),
+            None => Ok(()),
+        }
+    }
+
     /// The store layer whose experts a step of `rows` rows on store layer `layer`'s slots reads
     /// ahead: the next store layer, where read-ahead is on and the step fits its slots too.
     ///
@@ -469,8 +969,11 @@ impl Transformer {
     /// ones), behind every read a step needs now. The next layer's host step lands them before its
     /// own picks. A wrong guess costs a read and a slot, never a bit of output.
     fn store_ahead(&self, layer: usize, rows: i64) -> Option<usize> {
-        let st = self.store.as_ref().filter(|st| st.ahead)?;
-        let n = st.state.borrow().layers.len();
+        let st = self
+            .store
+            .as_ref()
+            .filter(|st| st.ahead && !st.checking())?;
+        let n = st.slots.len();
         let next = (layer + 1..n).find(|&i| st.slots(i).is_some())?;
         self.store_fits(next, rows).then_some(next)
     }
@@ -519,6 +1022,7 @@ impl Transformer {
         let slots = Tensor::new(&st.ids, 0, DType::I32, ids.shape())?;
         match s.capturing() {
             true => s.cut(host_tag(layer, rows, self.check.get()))?,
+            false if st.route(s, layer, ids, &slots)? => {}
             false => self.store_step(s, layer, ids, rows)?,
         }
         Ok(slots)
@@ -588,7 +1092,7 @@ impl Transformer {
         let begun = Instant::now();
         let [mut v, g] = self.store_picks(s, ids, next.is_some())?;
         let n = (live * k) as usize;
-        let mut state = st.state.borrow_mut();
+        let mut state = st.state();
         let t = Instant::now();
         state.land(s, &st.buf, layer)?;
         state.note(layer, m.experts, &v[..n]);
@@ -609,7 +1113,7 @@ impl Transformer {
             .filter(|(f, u)| **f && **u)
             .count() as u64;
         l.fresh.fill(false);
-        let reads = l.place(p).ok_or(KError::InvalidArg)?;
+        let reads = l.place(p, usize::MAX).ok_or(KError::InvalidArg)?;
         l.count(p);
         let (pieces, to) = file_pieces(&l.regions, &reads, |_, r, j| r.at + j * r.slice);
         let needed = reader.start(&pieces, false);
@@ -634,7 +1138,7 @@ impl Transformer {
             let l = (layers.get_mut(next))
                 .and_then(Option::as_mut)
                 .ok_or(KError::InvalidArg)?;
-            let reads = l.place(gp).ok_or(KError::InvalidArg)?;
+            let reads = l.place(gp, usize::MAX).ok_or(KError::InvalidArg)?;
             for &(x, _) in &reads {
                 l.fresh[x as usize] = true;
             }
@@ -674,7 +1178,7 @@ impl Transformer {
         }
         let begun = Instant::now();
         let [v, _] = self.store_picks(s, ids, false)?;
-        let mut state = st.state.borrow_mut();
+        let mut state = st.state();
         let t = Instant::now();
         state.land(s, &st.buf, layer)?;
         state.note(layer, m.experts, &v);
@@ -718,7 +1222,11 @@ impl Transformer {
 
     /// What the SSD expert store did so far; `None` without one.
     pub fn store_stats(&self) -> Option<StoreStats> {
-        Some(self.store.as_ref()?.state.borrow().stats)
+        let st = self.store.as_ref()?;
+        if let Some(c) = &st.check {
+            c.settle();
+        }
+        Some(st.state().stats)
     }
 
     /// The store buffer's bytes; 0 without one.
@@ -739,15 +1247,19 @@ impl Transformer {
         if (h.layers, h.experts, h.counts.len()) != (self.cfg.n_layers, m.experts, n) {
             return Err(KError::InvalidArg);
         }
-        st.state.get_mut().profile = Some((path, h));
+        st.state().profile = Some((path, h));
         Ok(())
     }
 }
 
 impl Drop for Store {
-    /// Writes the routing profile and, under LARCH_FIT_DIAGNOSTICS=1, the stats a last time.
+    /// Stops the answering thread, then writes the routing profile and, under
+    /// LARCH_FIT_DIAGNOSTICS=1, the stats a last time.
     fn drop(&mut self) {
-        self.state.get_mut().flush();
+        if let Some(c) = self.check.take() {
+            c.settle();
+        }
+        self.state().flush();
     }
 }
 
@@ -790,7 +1302,7 @@ impl State {
         let s = self.stats;
         eprintln!(
             "larch_expert_store_stats,steps={},temp_steps={},hits={},misses={},reads={},temp_reads={},\
-             ahead_reads={},ahead_used={},bytes={},read_ms={},step_ms={}",
+             ahead_reads={},ahead_used={},bytes={},read_ms={},step_ms={},asks={},ask_ms={}",
             s.steps,
             s.temp_steps,
             s.hits,
@@ -801,7 +1313,9 @@ impl State {
             s.ahead_used,
             s.bytes,
             s.read_ns / 1_000_000,
-            s.step_ns / 1_000_000
+            s.step_ns / 1_000_000,
+            s.asks,
+            s.ask_ns / 1_000_000
         );
     }
 }
@@ -1024,17 +1538,33 @@ mod tests {
         let mut l = layer(&[0, 1, 2], 6);
         l.count(&[0, 0, 0, 1, 2, 2]);
         // 1 is the coldest, but this step picks it: 2 goes.
-        assert_eq!(l.place(&[1, 4, 1]), Some(vec![(4, 2)]));
+        assert_eq!(l.place(&[1, 4, 1], usize::MAX), Some(vec![(4, 2)]));
         assert_eq!(l.slot_of, vec![0, 1, -1, -1, 2, -1]);
         assert_eq!(l.held, vec![0, 1, 4]);
-        assert_eq!(l.place(&[3, 5, 0, 1]), None, "4 experts, 3 slots");
+        assert_eq!(
+            l.place(&[3, 5, 0, 1], usize::MAX),
+            None,
+            "4 experts, 3 slots"
+        );
         assert_eq!(l.held, vec![0, 1, 4]);
         // 1 has 1 pick and 4 none: 4 goes.
-        assert_eq!(l.place(&[5]), Some(vec![(5, 2)]));
+        assert_eq!(l.place(&[5], usize::MAX), Some(vec![(5, 2)]));
         // Ties go to the lowest slot: 0 (3 picks) stays; 1 and 5 have 1 and 1.
         l.count(&[5]);
-        assert_eq!(l.place(&[2, 3]), Some(vec![(2, 1), (3, 2)]));
+        assert_eq!(l.place(&[2, 3], usize::MAX), Some(vec![(2, 1), (3, 2)]));
         assert_eq!(l.held, vec![0, 2, 3]);
+    }
+
+    /// A placement of at most `most` experts takes the first missing ones, and the next placement
+    /// of the same picks takes the rest without evicting them: a device-checked call's rounds.
+    #[test]
+    fn a_short_placement_leaves_the_rest_for_the_next_round() {
+        let mut l = layer(&[0, 1, 2], 6);
+        l.count(&[0, 0]);
+        assert_eq!(l.place(&[4, 3, 0], 1), Some(vec![(3, 1)]));
+        assert_eq!(l.place(&[4, 3, 0], 1), Some(vec![(4, 2)]));
+        assert_eq!(l.place(&[4, 3, 0], 1), Some(vec![]));
+        assert_eq!(l.held, vec![0, 3, 4]);
     }
 
     /// Counts halve each FADE_PICKS picks, so an old favourite cools.
@@ -1089,7 +1619,7 @@ mod tests {
         let st = m.store.as_ref().unwrap();
         // Layer 0's slots hold 0, 1 and 2, as read at the load.
         let slot_bytes = |p: usize, j: u64| {
-            let state = st.state.borrow();
+            let state = st.state();
             let r = state.layers[0].as_ref().unwrap().regions[p];
             let mut got = vec![0u8; r.slice as usize];
             s.download(&st.buf, r.at + j * r.slice, &mut got).unwrap();
@@ -1111,10 +1641,7 @@ mod tests {
         s.download(&st.ids, 0, &mut ids).unwrap();
         // 0 and 2 have no picks: 3 takes slot 0, the lower.
         assert_eq!(ids, [0, 1, 0, 0]);
-        assert_eq!(
-            st.state.borrow().layers[0].as_ref().unwrap().held,
-            [3, 1, 2]
-        );
+        assert_eq!(st.state().layers[0].as_ref().unwrap().held, [3, 1, 2]);
         for p in 0..3 {
             let (got, want) = slot_bytes(p, 0);
             assert!(got == want, "projection {p}: expert 3's bytes in slot 0");
@@ -1192,11 +1719,8 @@ mod tests {
         let st = m.store.as_ref().unwrap();
         let stats = m.store_stats().unwrap();
         assert_eq!((stats.misses, stats.ahead_reads), (0, 1));
-        assert_eq!(
-            st.state.borrow().layers[1].as_ref().unwrap().held,
-            [0, 2, 1]
-        );
-        assert!(st.state.borrow().pending[1].is_some());
+        assert_eq!(st.state().layers[1].as_ref().unwrap().held, [0, 2, 1]);
+        assert!(st.state().pending[1].is_some());
         // Layer 1 picks the guess: its read-ahead lands, and both hit.
         s.upload(route, DType::F32.bytes(e), &[2i32, 0]).unwrap();
         Model::run_host(&m, &s, host_tag(1, 1, false), 1).unwrap();
@@ -1205,7 +1729,7 @@ mod tests {
         let mut ids = [9i32; 2];
         s.download(&st.ids, 0, &mut ids).unwrap();
         assert_eq!(ids, [1, 0]);
-        let state = st.state.borrow();
+        let state = st.state();
         assert!(state.pending[1].is_none());
         for r in state.layers[1].as_ref().unwrap().regions {
             let mut got = vec![0u8; r.slice as usize];

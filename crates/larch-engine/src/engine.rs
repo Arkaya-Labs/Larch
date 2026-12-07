@@ -5973,6 +5973,7 @@ impl Engine {
         let after = Event::record(&self.s)?;
         out.resize(candidates + scored + tap_len, 0);
         download(&self.s, &loaded.samp, out)?;
+        loaded.model.step_status()?;
         let gpu_ns = gpu_time(before.elapsed_ns(&after))?;
         mark(&mut profile_marks, 4);
 

@@ -418,8 +418,9 @@ fn store_plan(resident: &[&[u32]]) -> ExpertPlan {
 /// The SSD expert store runs every MoE arch as its whole load, bit for bit, on the CPU reference,
 /// fused and not: a prompt in chunks (whose picks outnumber the slots: the temporary area), decode
 /// steps (on the slots, a missing expert read from the file over the coldest one), two decode rows
-/// and a decode row beside a chunk, without read-ahead and with it (layer 1's guessed experts read
-/// during layer 0). Each layer keeps 2 or 3 of its 4 experts. On the optimized CPU
+/// and a decode row beside a chunk, without read-ahead, with it (layer 1's guessed experts read
+/// during layer 0), and with the device check (the route on the device, which asks the answering
+/// thread for a missing expert). Each layer keeps 2 or 3 of its 4 experts. On the optimized CPU
 /// device the decode steps are bit for bit too; its prompts are not, since its `mmvq_id_mixed` sums
 /// cold pairs in double (larch.h promises `mmvq_id`'s bytes on the reference and CUDA only).
 #[test]
@@ -432,7 +433,7 @@ fn the_expert_store_runs_as_the_whole_load() {
         {
             let dev = Device::open(ordinal).unwrap();
             let reference = ordinal == CPU;
-            let run = |plan: Option<&ExpertPlan>, ahead: bool| {
+            let run = |plan: Option<&ExpertPlan>, ahead: bool, check: bool| {
                 let s = Stream::new(&dev).unwrap();
                 let mut model = match plan {
                     Some(p) => Transformer::load_cached(&path, &dev, &s, ROWS, p),
@@ -441,6 +442,7 @@ fn the_expert_store_runs_as_the_whole_load() {
                 .unwrap();
                 model.set_fused(Some(fused));
                 model.set_store_ahead(ahead);
+                model.set_store_check(&dev, check).unwrap();
                 let mut r = Run::on(s, model, &dev, 2);
                 let mut got = r.sequence(1, &tokens(8, 2), 0);
                 if reference {
@@ -449,25 +451,58 @@ fn the_expert_store_runs_as_the_whole_load() {
                     let beside = [Part::decode(0, 21, 3), Part::prefill(1, 9, &tokens(3, 3))];
                     got.extend(r.step(&beside));
                 }
+                r.model.step_status().unwrap();
                 (got, r.model.store_stats())
             };
-            let (want, none) = run(None, false);
+            let (want, none) = run(None, false, false);
             assert_eq!(none, None);
             let kept: [&[&[u32]]; 2] = [&[&[0, 1], &[3, 2]], &[&[2, 0, 1], &[1, 3, 0]]];
-            for (resident, ahead) in kept.into_iter().flat_map(|r| [(r, false), (r, true)]) {
-                let (got, stats) = run(Some(&store_plan(resident)), ahead);
+            let modes = [(false, false), (true, false), (false, true)];
+            for (resident, (ahead, check)) in kept.into_iter().flat_map(|r| modes.map(|m| (r, m))) {
+                let (got, stats) = run(Some(&store_plan(resident)), ahead, check);
                 let what = format!(
-                    "{arch:?} on {ordinal}, fused {fused}, {resident:?} kept, read-ahead {ahead}"
+                    "{arch:?} on {ordinal}, fused {fused}, {resident:?} kept, read-ahead {ahead}, \
+                     device check {check}"
                 );
                 same(&got, &want, &what);
                 let st = stats.expect("a store");
                 let all = st.misses > 0 && st.hits > 0 && (st.temp_reads > 0 || !reference);
                 assert!(all, "{what}: the steps miss nothing ({st:?})");
                 assert_eq!(st.ahead_reads > 0, ahead, "{what}: {st:?}");
+                // The check asks only for missing experts, each ask reading at least one.
+                assert_eq!(st.asks > 0, check, "{what}: {st:?}");
+                assert!(st.asks <= st.reads, "{what}: {st:?}");
             }
         }
         std::fs::remove_file(&path).unwrap();
     }
+}
+
+/// A failed answer of the device check fails its step and every one after it: with the model file
+/// truncated under the load, the answering thread cannot read a missing expert, so the step fails
+/// (at its next store layer, or by its status once its results are back), and so does every step
+/// after it (the store no longer trusts its slots).
+#[test]
+fn a_failed_answer_fails_the_step_and_every_one_after() {
+    let path = model_file(Arch::Qwen3Moe, "store-check-fails");
+    let dev = Device::open(CPU).unwrap();
+    let mut run = Run::cached(&path, &dev, 2, &store_plan(&[&[0, 1], &[3, 2]]));
+    run.model.set_store_check(&dev, true).unwrap();
+    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.set_len(0).unwrap();
+    let mut failed = None;
+    for (pos, &t) in tokens(16, 5).iter().enumerate() {
+        let step = run.step_with(&[Part::decode(0, pos as i32, t)], true);
+        if let Err(e) = step.and_then(|_| run.model.step_status()) {
+            failed = Some(e);
+            break;
+        }
+    }
+    assert_eq!(failed, Some(KError::InvalidArg), "no step missed an expert");
+    let next = run.step_with(&[Part::decode(0, 16, 1)], true);
+    assert_eq!(next.err(), Some(KError::InvalidArg));
+    assert_eq!(run.model.step_status(), Err(KError::InvalidArg));
+    std::fs::remove_file(&path).unwrap();
 }
 
 /// The store's check steps give each row its one-row decode's logits, bit for bit: a check chunk's

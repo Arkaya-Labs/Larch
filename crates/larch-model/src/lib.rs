@@ -345,6 +345,13 @@ pub trait Model: Send {
         Err(KError::Unsupported)
     }
 
+    /// After a step's results reach the host (its sync): a failure the device found in the step,
+    /// past which they must not be used, such as the SSD expert store's device check missing an
+    /// answer. `Ok` for a model that has none.
+    fn step_status(&self) -> Result<(), KError> {
+        Ok(())
+    }
+
     /// The host step before each forward pass, eager or a replay's first piece: the token
     /// embedding of the step's `ids` (every row, in row order, as `StepBatch::token_ids`) into the
     /// pass's input, for a model that gathers it in host memory, which a capture leaves out. The
