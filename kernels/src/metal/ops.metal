@@ -2273,10 +2273,12 @@ kernel void vv_kv_write(bytes_in k [[buffer(0)]], bytes_in v [[buffer(1)]], byte
 // contiguous dims per lane, so a position's v row is one 4-wide load per lane.
 inline uint acc_dim(uint i, uint lane) { return 128 * (i / 4) + 4 * lane + i % 4; }
 
-// Plain attention's walk: index i is position i.
+// Plain attention's walk: index i is position i, which the row's block table places.
 struct same_positions {
   uint operator()(uint i) const { return i; }
   uint of(uint, uint p0, ushort j) const { return p0 + j; }
+  int block_of(uint p, device const int* table, uint bt) const { return table[p / bt]; }
+  uint off(uint p, uint bt) const { return p % bt; }
 };
 
 // The online softmax of up to ATTN_GROUP q heads that share kv head kvh (GQA) over positions [first, last)
@@ -2285,7 +2287,9 @@ struct same_positions {
 // for the group, and a step needs one simd_max and one simd_sum per head, not one per position. Head g's
 // accumulator is acc[8 g .. 8 g + 7]. Loops over heads and slots have constant bounds, so every acc index
 // is a constant and acc stays in registers. The walk's indexes are positions through `pos`: pos(i) is the i-th,
-// pos.of(p, p0, j) the j-th of the step from index p0 where lane l holds position p (same_positions: the row's own).
+// pos.of(p, p0, j) the j-th of the step from index p0 where lane l holds position p (same_positions: the row's own),
+// and pos.block_of(p, table, bt) and pos.off(p, bt) its pool block and offset in it (the block table's, except
+// located_positions' slots).
 // ponytail: always ATTN_GROUP heads (unused ones have q = 0): multi-head attention scores 4x and 3 or 7 q
 // heads per kv head waste a quarter; give the group width a pipeline each when such a model's decode
 // profile shows attention.
@@ -2302,9 +2306,9 @@ void attend_range(device const half* kp, device const half* vp, device const int
     for (uint g = 0; g < ATTN_GROUP; ++g) s[g] = -INFINITY;
     if (lane < n) {
       p = pos(p0 + lane);
-      block = table[p / a.block_tokens];
+      block = pos.block_of(p, table, a.block_tokens);
       device const half* kr =
-          kp + ((u64(uint(block)) * a.block_tokens + p % a.block_tokens) * a.kv_heads + kvh) * a.hd;
+          kp + ((u64(uint(block)) * a.block_tokens + pos.off(p, a.block_tokens)) * a.kv_heads + kvh) * a.hd;
       float dot[ATTN_GROUP] = {};
       uint d = 0;
 #pragma unroll 4
@@ -2342,8 +2346,8 @@ void attend_range(device const half* kp, device const half* vp, device const int
       float ej[ATTN_GROUP];
 #pragma unroll
       for (uint g = 0; g < ATTN_GROUP; ++g) ej[g] = simd_shuffle(e[g], ushort(j));
-      const u64 slot =
-          u64(uint(simd_shuffle(block, ushort(j)))) * a.block_tokens + pos.of(p, p0, ushort(j)) % a.block_tokens;
+      const u64 slot = u64(uint(simd_shuffle(block, ushort(j)))) * a.block_tokens +
+                       pos.off(pos.of(p, p0, ushort(j)), a.block_tokens);
       device const half* vr = vp + (slot * a.kv_heads + kvh) * a.hd;
 #pragma unroll
       for (uint c = 0; c < 2; ++c) {
@@ -2801,21 +2805,54 @@ struct qsa_positions {
     return i < sel ? uint(picked[i / block]) * block + i % block : nb * block + (i - sel);
   }
   uint of(uint p, uint, ushort j) const { return simd_shuffle(p, j); }
+  int block_of(uint p, device const int* table, uint bt) const { return table[p / bt]; }
+  uint off(uint p, uint bt) const { return p % bt; }
+};
+
+// larch_qsa_attn_located's positions, in qsa_positions' order: the row's first `want` (min(nb, top)) located blocks,
+// `block` slots each from located[i], then the tail past its last whole block through the block table. A located
+// position is its pool slot with bit 31 set (the host keeps slots below 2^31), so block_of and off read it directly.
+#define QSA_LOCATED 0x80000000u
+struct located_positions {
+  device const int* located;
+  uint block, want, nb;
+  uint operator()(uint i) const {
+    const uint sel = want * block;
+    return i < sel ? (uint(located[i / block]) + i % block) | QSA_LOCATED : nb * block + (i - sel);
+  }
+  uint of(uint p, uint, ushort j) const { return simd_shuffle(p, j); }
+  int block_of(uint p, device const int* table, uint bt) const {
+    return (p & QSA_LOCATED) ? int((p & ~QSA_LOCATED) / bt) : table[p / bt];
+  }
+  uint off(uint p, uint bt) const { return (p & ~QSA_LOCATED) % bt; }
 };
 
 // QSA's decode and check rows (and, without NAX, its prefill) on attention's walk: simdgroup (split, head group, row)
-// over its share of the row's positions (qsa_positions), each share for vv_attn_split_reduce as vv_attn_split
+// over its share of the row's positions (rows.make's: qsa_positions or located_positions), each share for vv_attn_split_reduce as vv_attn_split
 // writes it, or with one split the output as vv_attn does. A share's bounds depend on the split count and the row's
 // own position count alone, so a check's rows sum as decode's do at the same table width, and a dense row as
 // vv_attn_split's at the same split count up to 16, bit for bit. One simdgroup a q head walking one position at a
 // time took 118 us a layer at 640 positions and 397 at 2,052 (m18 1-chat decode, M5, 6 Dec).
-kernel void vv_qsa_split(bytes_in q [[buffer(0)]], device const half* kp [[buffer(1)]],
-                         device const half* vp [[buffer(2)]], bytes_in bt [[buffer(3)]], bytes_in lens [[buffer(4)]],
-                         bytes_in start [[buffer(5)]], device const int* picked [[buffer(6)]],
-                         device float* partial [[buffer(7)]], device uchar* out [[buffer(8)]],
-                         constant qsa_split_args& qa [[buffer(9)]],
-                         uint2 tg [[threadgroup_position_in_grid]], uint2 tgs [[threadgroups_per_grid]],
-                         uint lane [[thread_index_in_simdgroup]]) {
+// Where vv_qsa_split's positions come from: the pass's picks, top a pass row.
+struct qsa_pick_rows {
+  device const int* picked;
+  qsa_positions make(uint pass_row, uint, uint block, uint top, uint nb) const {
+    return {picked + u64(pass_row) * top, block, top, nb, nb <= top};
+  }
+};
+// Where vv_qsa_located's come from: row r's located slots, stride ints a row.
+struct located_rows {
+  device const int* located;
+  uint stride;
+  located_positions make(uint, uint r, uint block, uint top, uint nb) const {
+    return {located + u64(r) * stride, block, min(nb, top), nb};
+  }
+};
+
+template <typename Rows>
+void qsa_walk(bytes_in q, device const half* kp, device const half* vp, bytes_in bt, bytes_in lens, bytes_in start,
+              Rows rows, device float* partial, device uchar* out, constant qsa_split_args& qa, uint2 tg, uint2 tgs,
+              uint lane, threadgroup half4* qs) {
   constant attn_args& a = qa.a;
   const uint groups = tgs.x / a.splits, split = tg.x / groups, r = qa.row0 + tg.y;
   const head_group h(a, tg.x % groups);
@@ -2844,11 +2881,10 @@ kernel void vv_qsa_split(bytes_in q [[buffer(0)]], device const half* kp [[buffe
     for (uint g = 0; g < h.ng && lane == 0; ++g) share(partial, a, r, h.h0 + g, split)[1] = 0.0f;
     return;
   }
-  threadgroup half4 qs[ATTN_GROUP * ATTN_MAX_HEAD_DIM / 4];
   float acc[8 * ATTN_GROUP] = {}, mx[ATTN_GROUP], sum[ATTN_GROUP] = {};
   for (uint g = 0; g < ATTN_GROUP; ++g) mx[g] = -INFINITY;
   load_q(q, a, r, h.h0, h.ng, lane, (threadgroup half*)qs);
-  const qsa_positions pos{picked + u64(tg.y) * qa.top, qa.block, qa.top, nb, dense};
+  const auto pos = rows.make(tg.y, r, qa.block, qa.top, nb);
   attend_range(kp, vp, (device const int*)(bt + s * a.bt_rs), a, h.kvh, lane, (threadgroup const half*)qs, first, end,
                mx, sum, acc, pos);
 #pragma unroll
@@ -2870,6 +2906,33 @@ kernel void vv_qsa_split(bytes_in q [[buffer(0)]], device const half* kp [[buffe
     for (uint i = 0; i < 8; ++i)
       if (const uint d = acc_dim(i, lane); d < a.hd) dst[2 + d] = acc[8 * g + i];
   }
+}
+
+kernel void vv_qsa_split(bytes_in q [[buffer(0)]], device const half* kp [[buffer(1)]],
+                         device const half* vp [[buffer(2)]], bytes_in bt [[buffer(3)]], bytes_in lens [[buffer(4)]],
+                         bytes_in start [[buffer(5)]], device const int* picked [[buffer(6)]],
+                         device float* partial [[buffer(7)]], device uchar* out [[buffer(8)]],
+                         constant qsa_split_args& qa [[buffer(9)]],
+                         uint2 tg [[threadgroup_position_in_grid]], uint2 tgs [[threadgroups_per_grid]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup half4 qs[ATTN_GROUP * ATTN_MAX_HEAD_DIM / 4];  // only a kernel may declare threadgroup memory
+  qsa_walk(q, kp, vp, bt, lens, start, qsa_pick_rows{picked}, partial, out, qa, tg, tgs, lane, qs);
+}
+
+// larch_qsa_attn_located: the same walk over located_positions, row r's located slots la.loc_stride ints apart. A row's
+// position count, so its shares, are vv_qsa_split's at the same row (min(nb, top) blocks plus the tail is the row's
+// own count when nb <= top), in qsa_positions' order: where the located slots hold the picked blocks' K and V, the
+// result is qsa_attn's, bit for bit.
+kernel void vv_qsa_located(bytes_in q [[buffer(0)]], device const half* kp [[buffer(1)]],
+                           device const half* vp [[buffer(2)]], bytes_in bt [[buffer(3)]], bytes_in lens [[buffer(4)]],
+                           bytes_in start [[buffer(5)]], device const int* located [[buffer(6)]],
+                           device float* partial [[buffer(7)]], device uchar* out [[buffer(8)]],
+                           constant qsa_located_args& la [[buffer(9)]],
+                           uint2 tg [[threadgroup_position_in_grid]], uint2 tgs [[threadgroups_per_grid]],
+                           uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup half4 qs[ATTN_GROUP * ATTN_MAX_HEAD_DIM / 4];
+  qsa_walk(q, kp, vp, bt, lens, start, located_rows{located, la.loc_stride}, partial, out, la.split, tg, tgs, lane,
+           qs);
 }
 
 // sample_prep with a penalty, 1 of 3: scratch row r = logits row r, which the penalty then edits.

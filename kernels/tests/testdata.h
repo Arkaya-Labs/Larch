@@ -85,8 +85,8 @@ static inline bool lacks_kernels(larch_device* dev, larch_stream* s, larch_dtype
   return r == LARCH_ERR_UNSUPPORTED;
 }
 // Each dtype's name, indexed by larch_dtype.
-static const char* const DTYPE[] = {"f32",  "f16",  "bf16", "i32",  "q4_k",     "q5_k",
-                                    "q6_k", "q8_0", "q4_0", "q5_0", "fp8_e4m3", "q3_k", "q2_k"};
+static const char* const DTYPE[] = {"f32",  "f16",  "bf16", "i32",  "q4_k",     "q5_k", "q6_k",
+                                    "q8_0", "q4_0", "q5_0", "fp8_e4m3", "q3_k", "q2_k", "nvfp4"};
 
 // n halves with magnitude in [2^-6, 2^hi), either sign.
 static inline bytes halves(size_t n, rng& g, int hi = 1) {

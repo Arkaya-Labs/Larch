@@ -1393,6 +1393,86 @@ pub fn qsa_attn(
     })
 }
 
+/// The first half of QSA's attention in two steps (larch.h `larch_qsa_select`): each row's picked
+/// blocks of `block` into `picks` (i32 `[rows, top_blocks]`, ascending, then -1), scored by the
+/// indexer's queries `iq` against the pooled keys in head `head` of `plane` at `plane_table`'s slots.
+/// Rows as for [`qsa_attn`].
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_select(
+    s: &Stream,
+    iq: &Tensor,
+    plane: &KvPool,
+    layer: u32,
+    head: u32,
+    plane_table: &Tensor,
+    q_start_pos: Option<&Tensor>,
+    lens: &Tensor,
+    block: u32,
+    top_blocks: u32,
+    picks: &Tensor,
+) -> Result<(), KError> {
+    let (iq, p, t) = (on(s, iq)?, plane.raw(s, layer)?, on(s, plane_table)?);
+    let (st, l, o) = (on_opt(s, q_start_pos)?, on(s, lens)?, written(s, picks)?);
+    // SAFETY: see the module docs; the pool buffers hold every layer (KvPool::raw).
+    check(unsafe {
+        sys::larch_qsa_select(
+            s.raw,
+            &iq,
+            &p,
+            head,
+            &t,
+            ptr(&st),
+            &l,
+            block,
+            top_blocks,
+            &o,
+        )
+    })
+}
+
+/// The second half (larch.h `larch_qsa_attn_located`): attention over the picked blocks at the
+/// pool slots in `located` (i32 `[rows, top_blocks]`, each a multiple of `block`, then -1) and the
+/// row's last incomplete block at `block_table`'s slots. Rows as for [`qsa_attn`].
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_attn_located(
+    s: &Stream,
+    q: &Tensor,
+    pool: &KvPool,
+    layer: u32,
+    located: &Tensor,
+    block_table: &Tensor,
+    q_start_pos: Option<&Tensor>,
+    lens: &Tensor,
+    block: u32,
+    top_blocks: u32,
+    scale: f32,
+    out: &Tensor,
+) -> Result<(), KError> {
+    let (q, p, lo, bt) = (
+        on(s, q)?,
+        pool.raw(s, layer)?,
+        on(s, located)?,
+        on(s, block_table)?,
+    );
+    let (st, l, o) = (on_opt(s, q_start_pos)?, on(s, lens)?, written(s, out)?);
+    // SAFETY: see the module docs; the pool buffers hold every layer (KvPool::raw).
+    check(unsafe {
+        sys::larch_qsa_attn_located(
+            s.raw,
+            &q,
+            &p,
+            &lo,
+            &bt,
+            ptr(&st),
+            &l,
+            block,
+            top_blocks,
+            scale,
+            &o,
+        )
+    })
+}
+
 /// The logits' soft cap, `out = cap tanh(x / cap)`, `x` and `out` f32 `[n, vocab]`; `out` may be `x`.
 pub fn softcap(s: &Stream, x: &Tensor, cap: f32, out: &Tensor) -> Result<(), KError> {
     let (x, o) = (on(s, x)?, written(s, out)?);

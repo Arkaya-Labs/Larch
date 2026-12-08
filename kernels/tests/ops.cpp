@@ -2478,7 +2478,7 @@ static int store_route_order(const side& x, bool must) {
              word(o_b, 2).load() != 0 || word(0, 4).load() != value_a || word(o_b, 4).load() != value_b) {
     std::fprintf(stderr, "%s: status %d, B asked %s, routes %d %d, route statuses %u %u: %s\n", name.c_str(), int(st),
                  b_first.load() == 1 ? "after A's answer" : b_first.load() == 0 ? "BEFORE A's answer" : "never",
-                 got_a, got_b, word(0, 2).load(), word(o_b, 2).load(), larch_last_error(x.dev));
+                 got_a, got_b, word(0, 2).load(), word(o_b, 2).load(), st == LARCH_OK ? "" : larch_last_error(x.dev));
     ++wrong;
   }
   for (larch_buffer* buf : {d, slots_a, slots_b, link, staging})

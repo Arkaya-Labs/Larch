@@ -298,6 +298,11 @@ larch_status qsa_pool(larch_stream*, const larch_kv_pool*, uint32_t, uint32_t, c
 larch_status qsa_attn(larch_stream*, const larch_tensor*, const larch_tensor*, const larch_kv_pool*,
                        const larch_kv_pool*, uint32_t, const larch_tensor*, const larch_tensor*, const larch_tensor*,
                        uint32_t, uint32_t, float, const larch_tensor*);
+larch_status qsa_select(larch_stream*, const larch_tensor*, const larch_kv_pool*, uint32_t, const larch_tensor*,
+                         const larch_tensor*, const larch_tensor*, uint32_t, uint32_t, const larch_tensor*);
+larch_status qsa_attn_located(larch_stream*, const larch_tensor*, const larch_kv_pool*, const larch_tensor*,
+                               const larch_tensor*, const larch_tensor*, const larch_tensor*, uint32_t, uint32_t, float,
+                               const larch_tensor*);
 // fast_cpu.cpp (lane c1)
 larch_status fast_mmvq_id(larch_stream*, const larch_tensor*, const larch_tensor*, const larch_tensor*,
                            const larch_tensor*, const larch_tensor*, const larch_tensor*);
@@ -422,6 +427,8 @@ static constexpr vv_ops table = {
     .qsa_write = cpu::qsa_write,
     .qsa_pool = cpu::qsa_pool,
     .qsa_attn = cpu::qsa_attn,
+    .qsa_select = cpu::qsa_select,
+    .qsa_attn_located = cpu::qsa_attn_located,
 };
 // A table of its own, so handles know their device and the fast CPU backend (lane c1) can replace these
 // slots without touching the reference's.

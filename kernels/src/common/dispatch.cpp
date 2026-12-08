@@ -801,6 +801,32 @@ larch_status larch_qsa_attn(larch_stream* s, const larch_tensor* q, const larch_
              top_blocks, scale, out);
 }
 
+larch_status larch_qsa_select(larch_stream* s, const larch_tensor* iq, const larch_kv_pool* plane, uint32_t head,
+                                const larch_tensor* plane_table_i32, const larch_tensor* q_start_pos_or_null,
+                                const larch_tensor* lens_i32, uint32_t block, uint32_t top_blocks,
+                                const larch_tensor* picks_i32) {
+  if (s && (!s->ops->qsa_select || no_pages(s, plane)))
+    return unsupported("qsa_select", s, s->ops->qsa_select ? NO_PAGES : NO_OP, [&](const cpu::sizer& b) {
+      cpu::check_qsa_select(b, iq, plane, head, plane_table_i32, q_start_pos_or_null, lens_i32, block, top_blocks,
+                            picks_i32);
+    });
+  VV_FORWARD(s, qsa_select, s, iq, plane, head, plane_table_i32, q_start_pos_or_null, lens_i32, block, top_blocks,
+             picks_i32);
+}
+
+larch_status larch_qsa_attn_located(larch_stream* s, const larch_tensor* q, const larch_kv_pool* pool,
+                                      const larch_tensor* located_i32, const larch_tensor* block_table_i32,
+                                      const larch_tensor* q_start_pos_or_null, const larch_tensor* lens_i32,
+                                      uint32_t block, uint32_t top_blocks, float scale, const larch_tensor* out) {
+  if (s && (!s->ops->qsa_attn_located || no_pages(s, pool)))
+    return unsupported("qsa_attn_located", s, s->ops->qsa_attn_located ? NO_PAGES : NO_OP, [&](const cpu::sizer& b) {
+      cpu::check_qsa_attn_located(b, q, pool, located_i32, block_table_i32, q_start_pos_or_null, lens_i32, block,
+                                  top_blocks, out);
+    });
+  VV_FORWARD(s, qsa_attn_located, s, q, pool, located_i32, block_table_i32, q_start_pos_or_null, lens_i32, block,
+             top_blocks, scale, out);
+}
+
 extern "C" {
 int vv_fault_quant_i8_probe = 0;
 }

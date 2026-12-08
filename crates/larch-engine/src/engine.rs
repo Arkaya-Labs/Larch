@@ -19,8 +19,8 @@ use larch_model::projector::{ImagePixels, Projector, ProjectorConfig};
 use larch_model::qwen_vision::EncodeJob;
 use larch_model::vision::IMAGE_TOKEN;
 use larch_model::{
-    DflashDrafter, EmbedRun, HostRows, IMAGE_CONTEXT, Model, ModelConfig, MtpDrafter, StateBatch,
-    StepBatch, Taps, Transformer,
+    DflashDrafter, EmbedRun, HostRows, IMAGE_CONTEXT, Model, ModelConfig, MtpDrafter, PageSpec,
+    StateBatch, StepBatch, Taps, Transformer,
 };
 use larch_records::{
     AbArm, AbCommand, AbEnd, AbReply, ActivationClass, ActivationEvent, ActivationResult,
@@ -1089,6 +1089,10 @@ fn layer_download(
     blocks: &[u32],
     out: &mut [u8],
 ) -> Result<(), KError> {
+    // A ghost (a page on the SSD) is no pool block to copy.
+    if blocks.iter().any(|&b| u64::from(b) >= n_blocks) {
+        return Err(KError::InvalidArg);
+    }
     let block = block_bytes(blocks, out.len())?;
     let reach = 1 + SPAN_GAP_BYTES / block.max(1);
     let cap = (SPAN_BYTES / block.max(1)).max(1);
@@ -1122,6 +1126,9 @@ fn layer_upload(
     blocks: &[u32],
     bytes: &[u8],
 ) -> Result<(), KError> {
+    if blocks.iter().any(|&b| u64::from(b) >= n_blocks) {
+        return Err(KError::InvalidArg);
+    }
     let block = block_bytes(blocks, bytes.len())?;
     let cap = (SPAN_BYTES / block.max(1)).max(1);
     let (order, spans) = block_spans(blocks, 1, to_u32(cap));
@@ -1218,6 +1225,54 @@ fn host_available(p: &larch_kernels::DeviceProps) -> Option<u64> {
     let line = info.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?;
     let kib: u64 = line.trim().strip_suffix("kB")?.trim().parse().ok()?;
     kib.checked_mul(1024)
+}
+
+/// `spec` ([`Model::page_spec`]) where a load may move history pages to the SSD: its KV in f16 on a
+/// device that runs the fetch step (CPU, Metal), and no drafter, whose own attention reads the
+/// block table with no fetch step.
+pub(crate) fn pages_on(
+    spec: Option<PageSpec>,
+    backend: KBackend,
+    kv: DType,
+    drafting: bool,
+) -> Option<PageSpec> {
+    let fetches = matches!(backend, KBackend::Cpu | KBackend::Metal);
+    spec.filter(|_| fetches && kv == DType::F16 && !drafting)
+}
+
+/// The context a load's KV pool must hold whole: all of `max_context`, or where history pages may
+/// go to the SSD (`paging`, [`pages_on`]), what one sequence of `max_context` keeps in the pool at
+/// most: its first and newest pages, a step's `rows` of new positions, the page its last position
+/// may share, and the page store's blocks for a whole context of pages on the SSD.
+pub(crate) fn pool_context(paging: Option<PageSpec>, max_context: u32, rows: u32) -> u32 {
+    let Some(p) = paging else {
+        return max_context;
+    };
+    let block = BLOCK_TOKENS as u32;
+    let (cache, plane) = p.blocks(max_context.div_ceil(block));
+    let kept = [
+        p.first_pages,
+        p.last_pages,
+        rows.div_ceil(block) + 1,
+        cache,
+        plane,
+    ];
+    let kept = kept.iter().fold(0u32, |n, &b| n.saturating_add(b));
+    max_context.min(kept.saturating_mul(block))
+}
+
+/// Resets the scheduler's pool to a load's blocks, with a ghost id for each page of a whole
+/// context where the load may move history pages to the SSD ([`pages_on`]).
+fn start_pool(sched: &mut Scheduler, loaded: &Loaded, s: &Stream) {
+    let d = &loaded.info.deployment;
+    sched.reset_pool(d.kv_pool_blocks);
+    let Ok(props) = s.device().props() else {
+        return;
+    };
+    let spec = loaded.model.page_spec(BLOCK_TOKENS as u32);
+    if let Some(spec) = pages_on(spec, props.backend, loaded.kv_dtype, loaded.draft.is_some()) {
+        sched.enable_pages(spec, d.ctx_max.div_ceil(BLOCK_TOKENS as u32));
+    }
 }
 
 /// The KV pool's layers and one block's bytes in one layer of K (or V) of `kv` pages, as [`KvPool`]
@@ -2055,6 +2110,13 @@ impl Loaded {
         let asked = opts.max_context;
         // The largest context that fit only without decode graphs, kept while smaller ones are tried.
         let mut first_fit = None;
+        // Where history pages may go to the SSD, the pool holds a context's first and newest pages.
+        let paging = pages_on(
+            (partial.model.as_ref()).and_then(|m| m.page_spec(BLOCK_TOKENS as u32)),
+            props.backend,
+            kv,
+            drafter.is_some() || opts.mtp(),
+        );
         // The image slots the fit may give back ([`smaller_fit`]); InternVL's tiles are not given:
         // one image takes up to 13 of them.
         let all_slots = match vision.as_ref().map(|v| &v.config) {
@@ -2073,6 +2135,7 @@ impl Loaded {
             let spare = (all_slots - image_slots) as u64 * slot_bytes;
             let (free, vision_bytes) = (free + spare, vision_bytes - spare);
             let dims = Dims::of(&mc, rows, max_context);
+            let pool_context = pool_context(paging, max_context, rows as u32);
             let bytes = dims.bytes(seqs_cap);
             // A check's rows are logits rows, within the `seqs_cap` rows the step buffers start with.
             let scratch = serving_scratch(&props, &mc, moe, rows as u32, max_context)
@@ -2083,17 +2146,17 @@ impl Loaded {
                     mtp_bytes(&mc, rows, max_context, draft_seats)
                 } else {
                     0
-                };
+                }
+                + crate::fit::page_store_bytes(paging, &mc, kv, free, max_context);
             let plan_for = |graphs, graph_seats, stream_want| {
                 crate::fit::fit_seats(
                     &props,
                     free,
                     &mc,
-                    max_context,
+                    (max_context, pool_context),
                     opts.kv_pool_fraction,
                     scratch,
-                    seats,
-                    graph_seats,
+                    (seats, graph_seats),
                     graphs,
                     s.capture_arena_held(),
                     mapped,
@@ -2659,6 +2722,9 @@ impl Engine {
             opts,
         };
         e.warm_up();
+        if let Some(l) = e.loaded.as_mut() {
+            start_pool(&mut e.sched, l, &e.s);
+        }
         e.sched.set_state_slots(state_slots);
         e.sched.state_size = (e.loaded.as_ref()).map_or(0, |l| l.model.state_size());
         if let Some(l) = e.loaded.as_ref() {
@@ -2824,6 +2890,7 @@ impl Engine {
             && self.switch.is_none()
             && self.drafter_switch.hold_by.is_none()
         {
+            self.settle_pages()?;
             self.sh.watch.idle();
             let message = self
                 .sh
@@ -3652,7 +3719,9 @@ impl Engine {
             let (blocks, slot, snap) = st.s.homes();
             let kv_n = 2 * layers * blocks.len() * block;
             let (state_n, snap_n) = (slot.map_or(0, |_| key.state), snap.map_or(0, |_| key.state));
-            if st.s.n_kv() == 0 || kv_n + state_n + snap_n > left {
+            // One with pages on the SSD recomputes: the copy reads pool blocks.
+            let paged = blocks.iter().any(|&b| u64::from(b) >= n_blocks);
+            if st.s.n_kv() == 0 || paged || kv_n + state_n + snap_n > left {
                 continue;
             }
             let bufs = (|| Some((host_bytes(kv_n)?, host_bytes(state_n)?, host_bytes(snap_n)?)))();
@@ -3772,7 +3841,8 @@ impl Engine {
     /// blocks that may be ones just freed; before anything else writes a block. Only a device error
     /// fails: a file that cannot be read back sends its sequence to read its history again.
     fn move_kv(&mut self, mut plan: Option<&mut crate::sched::StepPlan>) -> Result<(), KError> {
-        if self.sched.kv_out.is_empty() && self.sched.kv_in.is_empty() {
+        let paging = self.sched.pages.as_ref().is_some_and(|p| p.dirty);
+        if self.sched.kv_out.is_empty() && self.sched.kv_in.is_empty() && !paging {
             return Ok(());
         }
         let loaded = self.loaded.as_ref().expect("loaded engine");
@@ -3807,6 +3877,12 @@ impl Engine {
             });
             self.sched.kv_spilled(session, file.ok());
         }
+        // After the spills read their blocks (the page store may take them) and before the loads
+        // write theirs (they may be pages just moved out).
+        if paging {
+            self.sync_pages(plan.as_deref_mut())?;
+        }
+        let loaded = self.loaded.as_ref().expect("loaded engine");
         for mut load in std::mem::take(&mut self.sched.kv_in) {
             let (t0, mut took) = (Instant::now(), [Duration::ZERO; 2]);
             if !kv_from_file(&self.s, (&loaded.k, &loaded.v), shape, &mut load, &mut took)? {
@@ -3824,6 +3900,62 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    /// Brings the model's page store to the scheduler's ([`crate::sched::Paging`]): the pages moved
+    /// out this plan to the SSD, and the store's blocks. A device failure fails the step, and the
+    /// store fails every later one; a page file that refused the pages ends only the request whose
+    /// pages they were, and it leaves `plan` ([`Scheduler::pages_lost`]).
+    fn sync_pages(&mut self, plan: Option<&mut crate::sched::StepPlan>) -> Result<(), KError> {
+        let now = self.sh.now();
+        let Some(p) = self.sched.pages.as_mut() else {
+            return Ok(());
+        };
+        let loaded = self.loaded.as_mut().expect("loaded engine");
+        let mc = loaded.model.config();
+        let pool = KvPool {
+            k: &loaded.k,
+            v: &loaded.v,
+            n_blocks: self.sched.blocks.total() as u32,
+            block_tokens: BLOCK_TOKENS as u32,
+            n_layers: mc.kv_layers,
+            n_kv_heads: mc.n_kv_heads,
+            head_dim: mc.head_dim,
+            dtype: loaded.kv_dtype,
+        };
+        let ghosts = (self.sched.blocks.ghosts_total()) as u32;
+        if std::mem::take(&mut p.restart) {
+            let none = larch_model::PageStep {
+                ghosts,
+                ..Default::default()
+            };
+            // Copies nothing, so nothing to refuse.
+            loaded.model.sync_pages(&self.s, &pool, &none)?;
+        }
+        let step = larch_model::PageStep {
+            ghosts,
+            outs: &p.outs,
+            cache: &p.cache,
+            plane: &p.plane,
+        };
+        let kept = loaded.model.sync_pages(&self.s, &pool, &step)?;
+        p.outs.clear();
+        p.dirty = false;
+        if !kept {
+            // Pages leave only in a plan's grows, so a step's own call holds them.
+            let plan = plan.ok_or(KError::DeviceLost)?;
+            self.sched.pages_lost(plan, now);
+        }
+        Ok(())
+    }
+
+    /// Gives the page store's blocks back, and stops the store (its threads, its file), once no page
+    /// is on the SSD: before the engine waits idle, where no plan would.
+    fn settle_pages(&mut self) -> Result<(), KError> {
+        if self.loaded.is_none() || !self.sched.settle_idle_pages() {
+            return Ok(());
+        }
+        self.sync_pages(None)
     }
 
     /// Saves the states the step ended on at a checkpoint ([`Scheduler::saves`], and the turns' own
@@ -4246,7 +4378,7 @@ impl Engine {
                 }
             };
             loaded.info.caps.device_sample = old_caps.device_sample;
-            self.sched.reset_pool(loaded.info.deployment.kv_pool_blocks);
+            start_pool(&mut self.sched, &loaded, &self.s);
             self.sched.set_state_slots(loaded.model.state_slots());
             self.sched.state_size = loaded.model.state_size();
             let (layers, block) = kv_layout(loaded.model.config(), loaded.kv_dtype);
@@ -5544,8 +5676,11 @@ impl Engine {
                         .iter()
                         .any(|&t| t & IMAGE_TOKEN != 0)
             });
+        // A step whose sequence reads pages from the SSD stops for the host mid-pass, and its
+        // tables change every step: no graph while any page is there.
         let key = if !replay
             || n_taps > 0
+            || self.sched.pages_live()
             || (hybrid && self.opts.guessing() && backend != Backend::Cuda)
             || self.sched.version != 0
             || (*drafted && backend != Backend::Cuda)
@@ -6057,6 +6192,11 @@ impl Engine {
         let host = HostRows {
             context: &context,
             pooled: &pooled,
+            block_table: &packed[at[3]..at[3] + seq_rows * width],
+            table_width: width,
+            decode_lens: &packed[at[4]..at[4] + nd + pad],
+            prefill_q_start: &packed[at[5]..at[5] + plan.prefill.len()],
+            prefill_q_len: &packed[at[6]..at[6] + plan.prefill.len()],
         };
         loaded.model.host_rows(&self.s, &host)?;
         let replayed = if !runs.is_empty() {
@@ -8402,11 +8542,10 @@ mod tests {
                     before,
                     free,
                     c,
-                    2048,
+                    (2048, 2048),
                     0.85,
                     0,
-                    16,
-                    seats,
+                    (16, seats),
                     graphs,
                     false,
                     false,
