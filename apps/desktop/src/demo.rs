@@ -1028,11 +1028,13 @@ fn ledger(s: &mut Ecl) {
             id: folder.into(),
             kind: DashboardSourceKind::Folder,
             path: "/home/sam/Statements".into(),
+            connection: None,
         },
         DashboardSource {
             id: "7c6b5a4f3e2d1c0b".into(),
             kind: DashboardSourceKind::Mail,
             path: "/home/sam/Mail/bills.mbox".into(),
+            connection: None,
         },
     ]);
     s.dashboard.on_refresh(DashboardRefresh::Done {

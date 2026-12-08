@@ -697,11 +697,13 @@ fn two_sources() -> Vec<DashboardSource> {
             id: "a1b2c3d4e5f60718".into(),
             kind: DashboardSourceKind::Folder,
             path: "/home/sam/Statements".into(),
+            connection: None,
         },
         DashboardSource {
             id: "0f1e2d3c4b5a6978".into(),
             kind: DashboardSourceKind::Mail,
             path: "/home/sam/Mail/bills.mbox".into(),
+            connection: None,
         },
     ]
 }

@@ -612,9 +612,9 @@ pub struct Problem {
 pub struct Added {
     /// Its id, to remove it by.
     pub id: String,
-    /// "Folder" or "Mail export".
+    /// "Folder", "Mail export" or "Connected app".
     pub kind: &'static str,
-    /// Its path, as it was added.
+    /// Its path, as it was added; a connected app's server id.
     pub path: String,
 }
 
@@ -755,6 +755,7 @@ impl Model {
                 kind: match s.kind {
                     DashboardSourceKind::Folder => "Folder",
                     DashboardSourceKind::Mail => "Mail export",
+                    DashboardSourceKind::Connection => "Connected app",
                 },
                 path: line(&s.path),
             })
