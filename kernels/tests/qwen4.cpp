@@ -2,7 +2,7 @@
 // them) against the reference: the hyper-connection norm, mix and update, silu, the n-gram gate, and sparse
 // attention, whose dense rows must be larch_attn's on the same device (bit for bit on the reference; on a GPU within the
 // GPU pass's tolerance, since its larch_attn takes kernels of its own) and whose sparse rows must attend to exactly the
-// blocks the scores pick.
+// blocks the scores pick, and its prefill form at head_dim 256 past 64 rows.
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -355,11 +355,142 @@ static void sparse_attention() {
   outputs.push_back(dv);
 }
 
+// A prefill past a check's 64 rows at Qwen 4's head_dim 256 on 16-slot blocks, two spans (one from 0, one from
+// position 60) over the same positions: the shape Metal runs on its masked flash kernel (vv_qsa_paged_nax256) where
+// the device has NAX. Every row against the definition in double: dense rows attend to every position <= p, sparse
+// rows to the top blocks by score (ties to the lower block) and the tail.
+static void sparse_attention_prefill() {
+  constexpr int64_t N = 150, PG = 16, PGS = 10, KV = 2, D = 256, Q = 4, I = 2, ID = 16, B = 4, T = 8;
+  rng g(29);
+  std::vector<int32_t> table(static_cast<size_t>(PGS));
+  for (int64_t i = 0; i < PGS; ++i) table[size_t(i)] = int32_t((i * 3 + 1) % PGS);
+  const auto slot = [&](int64_t p) { return table[size_t(p / PG)] * PG + p % PG; };
+  larch_kv_pool pool = {buffer(nullptr, size_t(PG * PGS * KV * D * 2)), buffer(nullptr, size_t(PG * PGS * KV * D * 2)),
+                        uint32_t(PGS), uint32_t(PG), 1, uint32_t(KV), uint32_t(D), LARCH_F16, 0};
+  larch_kv_pool index = {buffer(nullptr, size_t(PG * PGS * ID * 2)), buffer(nullptr, size_t(PG * PGS * ID * 2)),
+                         uint32_t(PGS), uint32_t(PG), 1, 1, uint32_t(ID), LARCH_F16, 0};
+  std::vector<int32_t> slots(static_cast<size_t>(N));
+  for (int64_t p = 0; p < N; ++p) slots[size_t(p)] = int32_t(slot(p));
+  const larch_tensor slot_t = i32({N}, slots);
+  hvals k = f16({N, KV, D}, g, -1, 1), v = f16({N, KV, D}, g, -1, 1), raw = f16({N, 1, ID}, g, -1, 1);
+  OK(larch_kv_write(st, &k.t, &v.t, &slot_t, &pool));
+  OK(larch_qsa_write(st, &index, 0, B, &raw.t, nullptr, &slot_t));
+  const std::vector<float> kn = floats(size_t(ID), g, 0.5f, 1.5f);
+  const larch_tensor kn_t = f32({ID}, kn);
+  const larch_tensor pooled = tensor(LARCH_F16, {N, 1, ID}, nullptr, size_t(N * ID * 2));
+  OK(larch_qsa_pool(st, &index, 0, B, &slot_t, &kn_t, EPS, &pooled));
+  const std::vector<float> pooled_v = get(pooled, size_t(N * ID));
+  OK(larch_qsa_write(st, &index, 0, B, nullptr, &pooled, &slot_t));
+
+  // Rows: positions 0 .. 99, then 60 .. 149, each with its position's q and index query.
+  hvals qp = f16({N, Q, D}, g, -1, 1), iqp = f16({N, I, ID}, g, -1, 1);
+  std::vector<int64_t> at;
+  for (int64_t p = 0; p < 100; ++p) at.push_back(p);
+  for (int64_t p = 60; p < N; ++p) at.push_back(p);
+  const int64_t rows = int64_t(at.size()), row = Q * D;
+  std::vector<uint16_t> qh, iqh;
+  for (int64_t p : at) {
+    for (int64_t c = 0; c < row; ++c) qh.push_back(to_half(qp.v[size_t(p * row + c)]));
+    for (int64_t c = 0; c < I * ID; ++c) iqh.push_back(to_half(iqp.v[size_t(p * I * ID + c)]));
+  }
+  std::vector<int32_t> bts(table);
+  bts.insert(bts.end(), table.begin(), table.end());
+  const std::vector<int32_t> starts = {0, 60}, lens = {100, int32_t(N - 60)};
+  const larch_tensor qt = tensor(LARCH_F16, {rows, Q, D}, qh.data(), qh.size() * 2),
+                     iqt = tensor(LARCH_F16, {rows, I, ID}, iqh.data(), iqh.size() * 2), bt = i32({2, PGS}, bts),
+                     st_t = i32({2}, starts), ln_t = i32({2}, lens),
+                     out = tensor(LARCH_F16, {rows, Q, D}, nullptr, size_t(rows * row * 2));
+  const float scale = 1.0f / std::sqrt(float(D));
+  OK(larch_qsa_attn(st, &qt, &iqt, &pool, &index, 0, &bt, &st_t, &ln_t, B, T, scale, &out));
+  const std::vector<float> got = get(out, size_t(rows * row));
+  outputs.push_back(got);
+  int sparse_rows = 0;
+  std::vector<double> want(size_t(rows * row));
+  for (int64_t r = 0; r < rows; ++r) {
+    const int64_t p = at[size_t(r)], nbp = (p + 1) / B;
+    std::vector<int64_t> keep;
+    if (nbp <= T) {
+      for (int64_t t = 0; t <= p; ++t) keep.push_back(t);
+    } else {
+      ++sparse_rows;
+      std::vector<double> score(static_cast<size_t>(nbp), 0.0);
+      for (int64_t b = 0; b < nbp; ++b)
+        for (int64_t h = 0; h < I; ++h) {
+          double dot = 0;
+          for (int64_t c = 0; c < ID; ++c)
+            dot += double(iqp.v[size_t((p * I + h) * ID + c)]) * pooled_v[size_t((b * B + B - 1) * ID + c)];
+          score[size_t(b)] += std::max(0.0, dot);
+        }
+      std::vector<int64_t> order(static_cast<size_t>(nbp));
+      std::iota(order.begin(), order.end(), 0);
+      std::stable_sort(order.begin(), order.end(),
+                       [&](int64_t a, int64_t b) { return score[size_t(a)] > score[size_t(b)]; });
+      std::sort(order.begin(), order.begin() + T);
+      for (int64_t i = 0; i < T; ++i)
+        for (int64_t j = 0; j < B; ++j) keep.push_back(order[size_t(i)] * B + j);
+      for (int64_t t = nbp * B; t <= p; ++t) keep.push_back(t);
+    }
+    for (int64_t h = 0; h < Q; ++h) {
+      const int64_t kh = h / (Q / KV);
+      double mx = -1e300, sum = 0;
+      std::vector<double> sc;
+      for (int64_t t : keep) {
+        double dot = 0;
+        for (int64_t c = 0; c < D; ++c) dot += double(qp.v[size_t((p * Q + h) * D + c)]) * k.v[size_t((t * KV + kh) * D + c)];
+        sc.push_back(dot * scale);
+        mx = std::max(mx, sc.back());
+      }
+      std::vector<double> acc(size_t(D), 0.0);
+      for (size_t i = 0; i < keep.size(); ++i) {
+        const double e = std::exp(sc[i] - mx);
+        sum += e;
+        for (int64_t c = 0; c < D; ++c) acc[size_t(c)] += e * v.v[size_t((keep[i] * KV + kh) * D + c)];
+      }
+      int bad = 0;
+      for (int64_t c = 0; c < D; ++c) want[size_t(r * row + h * D + c)] = acc[size_t(c)] / sum;
+      for (int64_t c = 0; c < D; ++c) bad += !near(got[size_t(r * row + h * D + c)], acc[size_t(c)] / sum, 2e-3);
+      if (bad) std::fprintf(stderr, "qsa prefill: row %lld (position %lld) head %lld: %d off\n", (long long)r,
+                            (long long)p, (long long)h, bad);
+      CHECK(bad == 0);
+    }
+  }
+  CHECK(sparse_rows > 64);  // the masked rows, not only dense ones
+
+  // The decode form at head_dim 256: a row for each of these positions (dense, sparse past 32 positions, and a
+  // padding row), each attending up to its own position, is the span's row for it.
+  const std::vector<int64_t> dec = {30, 38, 99, 149, -1};
+  const int64_t n = int64_t(dec.size());
+  std::vector<int32_t> dbt, dl;
+  std::vector<uint16_t> dq, diq;
+  for (int64_t p : dec) {
+    dbt.insert(dbt.end(), table.begin(), table.end());
+    dl.push_back(int32_t(p + 1));
+    const int64_t src = std::max<int64_t>(p, 0);
+    for (int64_t c = 0; c < row; ++c) dq.push_back(to_half(qp.v[size_t(src * row + c)]));
+    for (int64_t c = 0; c < I * ID; ++c) diq.push_back(to_half(iqp.v[size_t(src * I * ID + c)]));
+  }
+  const larch_tensor dqt = tensor(LARCH_F16, {n, Q, D}, dq.data(), dq.size() * 2),
+                     diqt = tensor(LARCH_F16, {n, I, ID}, diq.data(), diq.size() * 2), dbtt = i32({n, PGS}, dbt),
+                     dlt = i32({n}, dl), dout = tensor(LARCH_F16, {n, Q, D}, nullptr, size_t(n * row * 2));
+  OK(larch_qsa_attn(st, &dqt, &diqt, &pool, &index, 0, &dbtt, nullptr, &dlt, B, T, scale, &dout));
+  const std::vector<float> dv = get(dout, size_t(n * row));
+  outputs.push_back(dv);
+  for (int64_t i = 0; i < n; ++i) {
+    const int64_t p = dec[size_t(i)], r = p < 100 ? p : 100 + p - 60;
+    int bad = 0;
+    for (int64_t c = 0; c < row; ++c)
+      bad += p < 0 ? dv[size_t(i * row + c)] != 0.0f : !near(dv[size_t(i * row + c)], want[size_t(r * row + c)], 2e-3);
+    if (bad) std::fprintf(stderr, "qsa decode: position %lld: %d off\n", (long long)p, bad);
+    CHECK(bad == 0);
+  }
+}
+
 static void run_all() {
   outputs.clear();
   hyper_connections();
   ngram_gate();
   sparse_attention();
+  sparse_attention_prefill();
 }
 
 int main() {

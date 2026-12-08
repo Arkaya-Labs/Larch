@@ -152,12 +152,15 @@ fn kv_block_bytes(c: &ModelConfig, kv: DType) -> u64 {
 /// Memory left to the OS and other apps: a fifth of a unified device's, less for any MoE on a
 /// unified GPU, whose experts take the same RAM on the CPU as on the GPU: at 15 % a 30B MoE at 3 bits
 /// runs all 48 layers on a 24 GB M5 with the KV pool it had with 3 on the CPU (measured 25 Oct 2026).
-/// `mapped`: the weights are Metal's wrap of the file (no expert layer in host memory). Those pages
+/// `mapped`: the device's weights are Metal's wrap of the file ([`host_layers_mapped`]). Those pages
 /// are clean file pages the OS can drop and read again, so they need no 15 % margin of their own:
 /// 4 %. llama.cpp serving four agents on the hybrid MoE target maps it and leaves 791 MiB of the 24 GB
 /// M5's 18,185 MiB working set (4.3 %, 29 Nov 2026); at 5 % Larch's pool held 33.5k tokens to its
-/// 81.9k (run 11's erratic 5 % margin had host layers, so copied, unpageable weights). Raise it if a
-/// load at 4 % shows memory pressure level 2 where llama.cpp's same load does not.
+/// 81.9k (run 11's erratic 5 % margin had host layers, so copied, unpageable weights). Host layers'
+/// experts, copied to the CPU, take the same RAM as on the GPU, so a mapped plan with host layers
+/// keeps 4 %: a 15 % plan's margin (11 % more, 2.1 GB of the 24 GB M5's 19.06 GB) only moved as many
+/// more bytes of experts to the CPU, the same RAM in all, and cost decode a layer per 381 MB on m18.
+/// Raise it if a load at 4 % shows memory pressure level 2 where llama.cpp's same load does not.
 fn headroom(before: &DeviceProps, c: &ModelConfig, mapped: bool) -> u64 {
     let unified = before.backend == Backend::Cpu || before.flags & DeviceProps::CAP_UNIFIED != 0;
     // Inkling 2 is an MoE too, and Metal wraps its file as the transformer's.
@@ -173,6 +176,15 @@ fn headroom(before: &DeviceProps, c: &ModelConfig, mapped: bool) -> u64 {
     } else {
         DISCRETE_HEADROOM
     }
+}
+
+/// Whether a load onto `before` that moves whole expert layers to the host still maps the file:
+/// Metal's wraps go around those layers' experts, which the load copies from the map to the CPU
+/// ([`larch_model::Transformer`]'s load), so the device's weights stay the file's pages. Elsewhere
+/// host layers mean an upload. A load whose wraps fail uploads instead, and the check after it
+/// takes the copied weights' headroom (`settle` in lib.rs).
+pub(crate) fn host_layers_mapped(before: &DeviceProps) -> bool {
+    before.backend == Backend::Metal
 }
 
 /// KV blocks a discrete CUDA hybrid keeps for each seat the plan admits, whole host layers or not.
@@ -418,9 +430,13 @@ pub(crate) fn guess_bytes(
 }
 
 /// The (rows, draft seats) a load plans in turn before it moves expert layers: its own `rows` and
-/// `seats`, then for a drafter (`drafting`) `small` rows (the 1024-token chunk's, when given and
-/// fewer), then fewer draft seats down to one. A host layer turns off the file's map and its 15 %
-/// headroom moves 5 to 7 layers: about 5 ms a step, the drafter's speed-up (24 GB M5, 15 Nov).
+/// `seats`, then `small` rows (the 1024-token chunk's, when given and fewer), for a drafter
+/// (`drafting`) at fewer draft seats down to one. A host layer turns off the file's map and its 15 %
+/// headroom moves 5 to 7 layers: about 5 ms a step, the drafter's speed-up (24 GB M5, 15 Nov), and
+/// with no drafter a fifth of decode: Qwen 4 (m18) at 8,192 positions ran 6 host layers at 25.9
+/// tok/s after an 8k prompt against llama.cpp's 32.9 on the GPU, where the 2,048-row chunk's
+/// buffers (about 190 MB more than 1,024's) were what it lacked (6 Dec). The smaller chunk costs a
+/// prefill about a tenth (a 30B MoE's 1,955 tokens: 5.3 s at 2,048, 6.8 s at 512, 25 Oct).
 pub(crate) fn draft_fits(
     drafting: bool,
     rows: u32,
@@ -428,9 +444,10 @@ pub(crate) fn draft_fits(
     seats: u32,
 ) -> impl Iterator<Item = (u32, u32)> {
     let chunk = small.filter(|&r| r < rows).unwrap_or(rows);
-    let fewer = (1..=seats).rev().map(move |k| (chunk, k));
-    let fewer = fewer.filter(move |&t| drafting && t != (rows, seats));
-    std::iter::once((rows, seats)).chain(fewer)
+    // Without a drafter, its own seats (none) at the smaller chunk only.
+    let least = if drafting { 1 } else { seats };
+    let fewer = (least..=seats).rev().map(move |k| (chunk, k));
+    std::iter::once((rows, seats)).chain(fewer.filter(move |&t| t != (rows, seats)))
 }
 
 /// The (rows, draft seats) attempts of [`draft_fits`], those whose plan keeps the most state slots
@@ -540,11 +557,12 @@ pub(crate) fn host_expert_layers(
     }
     let budget = (max_context, kv_pool_fraction, seats);
     let room = |mapped| weights_room(before, c, budget, reserve, mapped, kv);
-    // With no host layer the load maps the file, which earns the smaller headroom.
+    // With no host layer the load maps the file, which earns the smaller headroom; with some, only
+    // where it still maps ([`host_layers_mapped`]).
     if weights <= room(true) {
         return 0;
     }
-    let room = room(false);
+    let room = room(host_layers_mapped(before));
     let mut need = weights;
     for (i, &e) in experts.iter().enumerate() {
         if need <= room {
@@ -574,8 +592,9 @@ pub(crate) fn host_expert_layers_that_fit(
     let n = host_expert_layers(before, weights, experts, c, ctx, f, reserve, seats, kv);
     let left = weights.saturating_sub(experts[..n as usize].iter().sum());
     let budget = (max_context.min(c.ctx_train), kv_pool_fraction, seats);
-    let fits =
-        (n as usize) < experts.len() || left <= weights_room(before, c, budget, reserve, false, kv);
+    let mapped = host_layers_mapped(before);
+    let fits = (n as usize) < experts.len()
+        || left <= weights_room(before, c, budget, reserve, mapped, kv);
     fits.then_some(n)
 }
 
@@ -1199,11 +1218,11 @@ mod tests {
         assert!(layers(super::guess_bytes(0, None, Some(1), &c, 64, ctx, n)) > 0);
     }
 
-    /// A drafter's load a little short at its startup chunk takes the 1024-token chunk at its four
-    /// draft seats and no host layer; fewer seats come after, and a load without a drafter plans
-    /// its own rows and seats alone.
+    /// A load a little short at its startup chunk takes the 1024-token chunk and no host layer: a
+    /// drafter's at its four draft seats, fewer seats after; one without a drafter at its own seats
+    /// alone.
     #[test]
-    fn a_drafter_takes_the_smaller_chunk_before_host_layers() {
+    fn a_load_takes_the_smaller_chunk_before_host_layers() {
         let path = std::env::temp_dir().join(format!("larch-chunk-{}.gguf", std::process::id()));
         std::fs::write(&path, larch_model::tiny::dflash_gguf(7)).unwrap();
         let shape = DraftShape::read(&path).unwrap();
@@ -1239,9 +1258,18 @@ mod tests {
         let pick = |drafting| draft_fits(drafting, big, Some(small), 4).find(|&t| layers(t) == 0);
         assert!(layers((big, 4)) > 0);
         assert_eq!(pick(true), Some((small, 4)));
-        assert_eq!(pick(false), None);
+        // A plain load takes the smaller chunk too, at its own seats, before a host layer.
+        assert_eq!(pick(false), Some((small, 4)));
         let tries = |drafting, rows, seats| draft_fits(drafting, rows, Some(small), seats);
-        assert_eq!(tries(false, big, 4).collect::<Vec<_>>(), [(big, 4)]);
+        assert_eq!(
+            tries(false, big, 4).collect::<Vec<_>>(),
+            [(big, 4), (small, 4)]
+        );
+        assert_eq!(
+            tries(false, big, 0).collect::<Vec<_>>(),
+            [(big, 0), (small, 0)]
+        );
+        assert_eq!(tries(false, small, 0).collect::<Vec<_>>(), [(small, 0)]);
         assert_eq!(
             tries(true, big, 3).collect::<Vec<_>>(),
             [(big, 3), (small, 3), (small, 2), (small, 1)]
@@ -1607,6 +1635,13 @@ mod tests {
             super::seat_context(&metal, true, 32_768, 32_768, 4, 1),
             65_536
         );
+        // An automatic target of four slots (priced from one slot, not from its floor of four) keeps
+        // four 8K histories' KV, where a hand-set floor of four keeps one context's.
+        assert_eq!(
+            super::seat_context(&metal, true, 8_192, 8_192, 4, 1),
+            32_768
+        );
+        assert_eq!(super::seat_context(&metal, true, 8_192, 8_192, 4, 4), 8_192);
         // A load whose context can grow past the one it plans keeps the full price.
         assert_eq!(
             super::seat_context(&metal, true, 4_096, u32::MAX, 4, 1),
@@ -2230,7 +2265,8 @@ mod tests {
         assert_eq!(plan(Backend::Cuda, 40_000_000_000), 0);
         assert_eq!(plan(Backend::Cuda, 1 << 30), 48);
         // On Metal the whole model maps the file and needs only the 4 % headroom; a byte past
-        // that leaves the mapped plan, and its 15 % moves layers.
+        // that moves one layer, as the map wraps around it and keeps the 4 % (the 15 % of a copy
+        // would move seven of these 360 MB layers here).
         let mut moe = c.clone();
         moe.arch = larch_model::Arch::Qwen35Moe;
         let m5 = |free| {
@@ -2260,7 +2296,9 @@ mod tests {
             )
             + reserve;
         assert_eq!(m5(fits), 0);
-        assert!(m5(fits - 1) > 0, "{}", m5(fits - 1));
+        assert_eq!(m5(fits - 1), 1);
+        assert_eq!(m5(fits - 360_000_000), 1);
+        assert_eq!(m5(fits - 360_000_001), 2);
         // The CPU reference holds it all in host memory already.
         assert_eq!(plan(Backend::Cpu, 1 << 30), 0);
         // A longer context's pool leaves less room, so more layers move; past the model's own

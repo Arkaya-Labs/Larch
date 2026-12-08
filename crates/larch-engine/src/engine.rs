@@ -991,16 +991,20 @@ pub(crate) fn kv_dtype(s: &Stream, want: DType, c: &ModelConfig) -> Result<DType
     }
 }
 
-/// The plan's `mapped` (`fit::headroom`): no expert layer in host memory (`host_layers`, None for
-/// a load without that ledger), and on Metal the weights the file's wrap (`file_mapped`). A Metal
-/// load whose wraps failed, or whose host embedding's table had no tensor on one side, uploaded a
-/// copy, which the OS cannot drop as it can a file's pages: it takes the copied weights' headroom.
+/// The plan's `mapped` (`fit::headroom`): on Metal the weights the file's wrap (`file_mapped`),
+/// with or without expert layers in host memory (`fit::host_layers_mapped`); elsewhere no expert
+/// layer in host memory (`host_layers`, None for a load without that ledger). A Metal load whose
+/// wraps failed, or whose host embedding's table had no tensor on one side, uploaded a copy, which
+/// the OS cannot drop as it can a file's pages: it takes the copied weights' headroom.
 fn weights_mapped(
     backend: larch_kernels::Backend,
     host_layers: Option<u32>,
     file_mapped: bool,
 ) -> bool {
-    host_layers == Some(0) && (backend != larch_kernels::Backend::Metal || file_mapped)
+    match backend {
+        larch_kernels::Backend::Metal => file_mapped,
+        _ => host_layers == Some(0),
+    }
 }
 
 /// A layer copy's spans over `blocks`: `order` holds the blocks' indices sorted by id (a tie in
@@ -1530,14 +1534,33 @@ pub(crate) fn hybrid_slots(seats: u32) -> u32 {
 }
 
 /// Whether a hand-set `max_batch_seqs` (`want` slots, [`hybrid_slots`]) re-plans a load of a
-/// hybrid (`slots` state slots) whose experts partly sit in host memory (`in_ram`), planned for
-/// `planned` slots: when it asks for more slots than the load holds, or for fewer than its host
-/// layers pay for. Elsewhere the slots grow live from free memory ([`Engine::grow_seats`]) or cost
-/// no host layer. A split load's split layers count as its host layers (`in_ram`), and its plan
-/// takes the slots as whole layers' does: seats re-plan it alike. Whether a load splits follows
-/// its profile and `LARCH_EXPERT_CACHE`, never the seats.
+/// hybrid (`slots` state slots) whose slots cost host layers (`in_ram`, [`slots_cost_layers`]),
+/// planned for `planned` slots: when it asks for more slots than the load holds, or for fewer than
+/// its host layers pay for. Elsewhere the slots grow live from free memory ([`Engine::grow_seats`])
+/// or cost no host layer. A split load's split layers count as its host layers (`in_ram`), and its
+/// plan takes the slots as whole layers' does: seats re-plan it alike. Whether a load splits
+/// follows its profile and `LARCH_EXPERT_CACHE`, never the seats.
 fn replan_due(want: u32, slots: u32, in_ram: bool, planned: Option<u32>) -> bool {
     slots > 0 && in_ram && planned.is_some_and(|p| want > slots || want < p)
+}
+
+/// Whether a hybrid's slots past those it holds cost its plan host layers, so more of them re-plan
+/// the load instead of growing live: where experts already sit in host memory (`in_ram`), and on
+/// Metal at any count, whose unified memory pays a slot's state and KV from the bytes the weights
+/// take. A Metal load at no host layer keeps the slots that fit beside its experts and grows only
+/// into free memory, which a tight Mac has none of (m18 on the 24 GB M5 kept one slot, 5 Dec 2026).
+///
+/// The Metal-at-any-count case is opt-in (`LARCH_METAL_SEAT_SWITCH=1`): its reloads were never
+/// measured at default seats (every 1/4/8-chat number pins max_batch_seqs), and it would reload
+/// every planned hybrid MoE on a Mac, not only Qwen 4. Turn it on by default after a default-seat
+/// 1/4/8-chat bench of m18 and m13 shows the reload pays.
+fn slots_cost_layers(backend: Backend, in_ram: bool) -> bool {
+    in_ram || (backend == Backend::Metal && metal_seat_switch())
+}
+
+/// `LARCH_METAL_SEAT_SWITCH=1`: [`slots_cost_layers`]' Metal re-plan at no host layer.
+fn metal_seat_switch() -> bool {
+    std::env::var("LARCH_METAL_SEAT_SWITCH").is_ok_and(|v| v == "1")
 }
 
 /// The state slots a hybrid's many-chats plan pays for, with whole host layers and the prefill
@@ -1848,6 +1871,7 @@ impl Loaded {
                 false => partial.seats_auto.max(1),
             };
             w.asked.store(hybrid_slots(asked), Ordering::Relaxed);
+            w.asked_auto.store(!partial.seats_asked, Ordering::Relaxed);
             // The fit-gated default reserves too: its gate compares this load's fits with and
             // without graphs, which shows their real KV cost only when the load left them their
             // reserve (else graphs pass the gate on 0 bytes and never capture); `without` gets
@@ -4507,7 +4531,7 @@ impl Engine {
     /// [`replan_due`] for this load.
     fn replan_due(&self, want: u32) -> bool {
         let l = self.loaded.as_ref().expect("loaded engine");
-        let in_ram = l.info.class.experts_in_ram;
+        let in_ram = slots_cost_layers(l.info.caps.backend, l.info.class.experts_in_ram);
         replan_due(want, l.model.state_slots(), in_ram, l.seats_planned)
     }
 
@@ -4637,9 +4661,12 @@ impl Engine {
         resume
     }
 
-    /// Starts a demand switch ([`Demand`]) on a planned hybrid with host experts on CUDA, where
-    /// the plans were measured: new requests wait until no started one remains, at most
-    /// [`SWITCH_HOLD_NS`].
+    /// Starts a demand switch ([`Demand`]) on a planned hybrid whose slots cost host layers
+    /// ([`slots_cost_layers`]): with host experts on CUDA, where the plans were measured, and on
+    /// Metal, where a load holds only the slots that fit beside its experts: new requests wait
+    /// until no started one remains, at most [`SWITCH_HOLD_NS`].
+    // ponytail: Metal takes CUDA's thresholds; time them from a Mac's reload if its switches do
+    // not pay.
     fn watch_demand(&mut self, now: u64) {
         if self.switch.is_some() || self.demand_blocked() {
             // Time blocked is not time at one chat (or under load): the clock starts over after.
@@ -4648,9 +4675,10 @@ impl Engine {
         }
         let l = self.loaded.as_ref().expect("loaded engine");
         let slots = l.model.state_slots();
-        if l.info.caps.backend != Backend::Cuda
+        let backend = l.info.caps.backend;
+        if !matches!(backend, Backend::Cuda | Backend::Metal)
             || slots == 0
-            || !l.info.class.experts_in_ram
+            || !slots_cost_layers(backend, l.info.class.experts_in_ram)
             || l.seats_planned.is_none()
         {
             return;
@@ -6948,8 +6976,10 @@ mod tests {
         use larch_kernels::Backend::{Cuda, Metal};
         assert!(weights_mapped(Metal, Some(0), true));
         assert!(!weights_mapped(Metal, Some(0), false));
-        assert!(!weights_mapped(Metal, Some(2), true));
-        assert!(!weights_mapped(Metal, None, true));
+        // Host layers' experts sit in the gaps between the wraps, copied to the CPU.
+        assert!(weights_mapped(Metal, Some(2), true));
+        assert!(!weights_mapped(Metal, Some(2), false));
+        assert!(weights_mapped(Metal, None, true));
         assert!(weights_mapped(Cuda, Some(0), false));
         assert!(!weights_mapped(Cuda, Some(1), false));
     }
@@ -10761,6 +10791,17 @@ mod tests {
             !replan_due(4, 4, true, Some(1)),
             "crossing 4 seats on slots it holds picks no other plan"
         );
+        // On Metal a planned load's slots cost layers with host experts, or at any count with
+        // LARCH_METAL_SEAT_SWITCH=1.
+        use super::{metal_seat_switch, slots_cost_layers};
+        assert_eq!(
+            slots_cost_layers(Backend::Metal, false),
+            metal_seat_switch()
+        );
+        assert!(slots_cost_layers(Backend::Metal, true));
+        assert!(slots_cost_layers(Backend::Cuda, true));
+        assert!(!slots_cost_layers(Backend::Cuda, false));
+        assert!(!slots_cost_layers(Backend::Cpu, false));
         // A split load: its split layers are its host layers.
         assert!(replan_due(8, 4, true, Some(1)), "a split past its slots");
         assert!(
@@ -11759,6 +11800,26 @@ mod tests {
                 pressed >= 10,
                 "chats waited on full seats for {pressed} turns"
             );
+        }
+
+        /// A planned hybrid on Metal follows demand at no host layer only with
+        /// LARCH_METAL_SEAT_SWITCH=1 (as one with host experts on CUDA does); CUDA at no host layer
+        /// grows them live.
+        #[test]
+        fn a_metal_load_follows_demand_without_host_layers() {
+            let s = 1_000_000_000;
+            let metal = crate::engine::metal_seat_switch();
+            for (backend, switches) in [(Backend::Metal, metal), (Backend::Cuda, false)] {
+                let (mut e, _h) =
+                    engine(Arch::Qwen35, 0, Box::<SuffixDrafter>::default(), 0, false);
+                let l = e.loaded.as_mut().unwrap();
+                (l.info.caps.backend, l.info.class.experts_in_ram) = (backend, false);
+                l.seats_planned = Some(MANY_SEATS);
+                (e.auto, e.demand.many) = (true, true);
+                e.watch_demand(0);
+                e.watch_demand(121 * s);
+                assert_eq!(e.switch.is_some(), switches, "{backend:?}");
+            }
         }
 
         /// Demand's clock stops while a gate blocks it: one chat before and after a blocked

@@ -68,9 +68,9 @@ kernel void dequant(bytes_in w [[buffer(0)]], device uchar* out [[buffer(1)]], c
 // and multiplies each into every x row (rows <= 16). a = x, b = w, c = out.
 // Each column reads all of x again, so backend.mm sends 1 row to vv_mmvq1_*, 2-16 rows of the K-quants to
 // mmvq_mma (Q4_K, Q5_K and Q6_K from 3), and the other rows and formats to mmvq_ext and mmvq_mm below.
-// ponytail: mmvq_mma decodes the K-quants only. Q8_0, Q4_0 and Q5_0 keep mmvq_ext and mmvq_mm (Q8_0
-// 14336 x 4096 at 8 rows: 548 us, llama.cpp 541, M5, 10 Oct). Give mmvq_mma a 16-weight decoder for a format
-// when a model with it shows mmvq in W2 (Q3_K and Q5_K: the 35B's 8-chat decode, 27 Nov).
+// ponytail: mmvq_mma decodes the K-quants and Q8_0 (k a multiple of 64). Q4_0 and Q5_0 keep mmvq_ext and
+// mmvq_mm. Give mmvq_mma a 16-weight decoder for a format when a model with it shows mmvq in W2 (Q3_K and Q5_K:
+// the 35B's 8-chat decode, 27 Nov; Q8_0: Qwen 4's dense layers, 25 % of 4-chat decode on mmvq_ext4, 5 Dec).
 template <int QK, int BYTES, deq_fn F>
 kernel void mmvq(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], bytes_in bias [[buffer(2)]],
                  device uchar* out [[buffer(3)]], constant mm_args& a [[buffer(4)]],
@@ -304,6 +304,62 @@ kernel void vv_mmvq1_q3_k(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], by
   }
 }
 
+// mmvq at 1 row for Q8_0, after llama.cpp's kernel_mul_mv_q8_0_f32: lane (ix, il) takes quants 8 il .. 8 il + 7 of
+// blocks ix, ix + 8 KS, ... of each of its simdgroup's NR columns, loading their 8 x values once for all of them. The
+// threadgroup's SG simdgroups are SG / KS column groups of KS simdgroups that split k between them, summed in
+// simdgroup order (a narrow w, Qwen 4's 260-column hyper-connection downs, leaves most cores idle on columns alone).
+// mmvq's one-column kernel leaves 3 of 4 lanes idle at k 256 (Qwen 4's hyper-connection ups).
+template <short NR, short KS, short SG>
+kernel void mmvq1_q8_0(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], bytes_in bias [[buffer(2)]],
+                       device uchar* out [[buffer(3)]], constant mm_args& a [[buffer(4)]],
+                       uint tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                       ushort lane [[thread_index_in_simdgroup]]) {
+  threadgroup float part[SG][NR];
+  const ushort ks = sg % KS;
+  const uint n0 = (tg * (SG / KS) + sg / KS) * NR, nb = a.k / 32;
+  const short ix = lane / 4, il = lane % 4;
+  float sum[NR] = {};
+  if (n0 < a.n) {  // no return: a split's simdgroups meet at the barrier below
+    device const half* y = (device const half*)x + 32 * (ix + 8 * ks) + 8 * il;
+    for (uint ib = ix + 8 * ks; ib < nb; ib += 8 * KS, y += 8 * KS * 32) {
+      float yl[8];
+      for (short i = 0; i < 8; ++i) yl[i] = y[i];
+      for (short r = 0; r < NR; ++r) {
+        bytes_in b = w + min(n0 + r, a.n - 1) * a.b_rs + 34 * ib;  // a ragged tail recomputes column n - 1
+        device const ushort* q = (device const ushort*)(b + 2 + 8 * il);  // 2-byte aligned: blocks are 34 bytes
+        float s = 0;
+        for (short i = 0; i < 4; ++i) {
+          const char2 c = as_type<char2>(q[i]);
+          s += yl[2 * i] * float(c.x) + yl[2 * i + 1] * float(c.y);
+        }
+        sum[r] += s * h16(b);
+      }
+    }
+  }
+  for (short r = 0; r < NR; ++r) sum[r] = simd_sum(sum[r]);
+  if (KS > 1) {
+    if (!lane)
+      for (short r = 0; r < NR; ++r) part[sg][r] = sum[r];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (ks) return;
+    for (short r = 0; r < NR; ++r) {
+      sum[r] = part[sg][r];
+      for (short j = 1; j < KS; ++j) sum[r] += part[sg + j][r];
+    }
+  }
+  for (short r = 0; r < NR; ++r)
+    if (!lane && n0 + r < a.n) store_c(out, a, bias, 0, n0 + r, sum[r]);
+}
+// From k 512 (MMVQ1_Q8_SPLIT_K) llama.cpp's layout: 2 columns a threadgroup, its 4 simdgroups splitting k. Below it
+// each simdgroup takes 2 columns of its own: split 4 ways, Qwen 4's k 256 hyper-connection ups (8 blocks) leave 3 of
+// 4 simdgroups idle, 14.8 us a call at 256 x 8192 against 10.3 (M5 Pro, 6 Dec, median of 8; mmvq's one-column kernel
+// 22.2), and m18's 1-chat decode fell from 60.5 to 59.6 tok/s with the split at every k. From k 512 the split ties or
+// wins: 512 x 2048 6.4 us against 7.6 unsplit, 2048 x 512 6.0 and 8192 x 260 11.3 against 6.4 and 12.2 for one
+// column split 4 ways.
+typedef decltype(mmvq1_q8_0<MMVQ1_Q8_NR, 1, MMVQ1_Q8_SG>) mmvq1_q8_0_t;
+template [[host_name("vv_mmvq1_q8_0")]] kernel mmvq1_q8_0_t mmvq1_q8_0<MMVQ1_Q8_NR, 1, MMVQ1_Q8_SG>;
+template [[host_name("vv_mmvq1_q8_0_split")]] kernel mmvq1_q8_0_t mmvq1_q8_0<MMVQ1_Q8_NR, MMVQ1_Q8_SG, MMVQ1_Q8_SG>;
+
 // mmvq for 5-16 rows, the way llama.cpp's mul_mm does it: a threadgroup of 4 simdgroups owns 32 columns of
 // w. Per 128-deep step, each thread decodes one 32-element sub-block of one column into threadgroup memory
 // (as f16: ops.cpp's mmvq tolerance allows rounding w to f16) and x's rows are staged beside it, zero past
@@ -434,7 +490,18 @@ void deq16_q6_k(bytes_in b, int p, thread float* y) {
   }
 }
 
-// mmvq for 2-16 rows of the K-quants on simdgroup matrices, after llama.cpp's few-row MMA kernel (mul_mv_mma):
+// Q8_0 as 256-weight pieces of 8 blocks (34 bytes each, 272 a piece of 256): piece p is half p % 2 of block p / 2.
+// A row of k weights, k a multiple of 64, is k / 256 such pieces and a part of one, which mmvq_mma reads only
+// up to k.
+void deq16_q8_0(bytes_in b, int p, thread float* y) {
+  bytes_in blk = b + 34 * (p / 2);
+  const float d = h16(blk);
+  device const char* q = (device const char*)(blk + 2 + 16 * (p % 2));
+#pragma clang loop unroll(full)
+  for (int l = 0; l < 16; ++l) y[l] = d * float(q[l]);
+}
+
+// mmvq for 2-16 rows of the K-quants (and Q8_0) on simdgroup matrices, after llama.cpp's few-row MMA kernel (mul_mv_mma):
 // a threadgroup owns 8 NT columns of w and all 8 RT rows of x, and its MMVQ_MMA_SG simdgroups split k in 64-wide
 // steps. A lane decodes the 16 weights its A fragments hold straight into registers and loads the x values of
 // its B fragments, so threadgroup memory only sums the simdgroups' partial tiles at the end. The loops must be
@@ -1065,6 +1132,8 @@ template [[host_name("vv_mmvq_mma8_q4_k")]] kernel mmvq_mma_t mmvq_mma<144, deq1
 template [[host_name("vv_mmvq_mma16_q4_k")]] kernel mmvq_mma_t mmvq_mma<144, deq16_q4_k, 2>;
 template [[host_name("vv_mmvq_mma8_q6_k")]] kernel mmvq_mma_t mmvq_mma<210, deq16_q6_k, 1>;
 template [[host_name("vv_mmvq_mma16_q6_k")]] kernel mmvq_mma_t mmvq_mma<210, deq16_q6_k, 2>;
+template [[host_name("vv_mmvq_mma8_q8_0")]] kernel mmvq_mma_t mmvq_mma<272, deq16_q8_0, 1>;
+template [[host_name("vv_mmvq_mma16_q8_0")]] kernel mmvq_mma_t mmvq_mma<272, deq16_q8_0, 2>;
 template [[host_name("vv_embed_f32")]] kernel decltype(embed_plain<float>) embed_plain<float>;
 template [[host_name("vv_embed_f16")]] kernel decltype(embed_plain<half>) embed_plain<half>;
 
@@ -2176,25 +2245,35 @@ kernel void vv_kv_write(bytes_in k [[buffer(0)]], bytes_in v [[buffer(1)]], byte
 // contiguous dims per lane, so a position's v row is one 4-wide load per lane.
 inline uint acc_dim(uint i, uint lane) { return 128 * (i / 4) + 4 * lane + i % 4; }
 
+// Plain attention's walk: index i is position i.
+struct same_positions {
+  uint operator()(uint i) const { return i; }
+  uint of(uint, uint p0, ushort j) const { return p0 + j; }
+};
+
 // The online softmax of up to ATTN_GROUP q heads that share kv head kvh (GQA) over positions [first, last)
 // of one row's block table, 32 positions per step. Lane j scores position j for every head on its own (q
 // from threadgroup memory, k summed in d order like the CPU reference), so each k and v row is read once
 // for the group, and a step needs one simd_max and one simd_sum per head, not one per position. Head g's
 // accumulator is acc[8 g .. 8 g + 7]. Loops over heads and slots have constant bounds, so every acc index
-// is a constant and acc stays in registers.
+// is a constant and acc stays in registers. The walk's indexes are positions through `pos`: pos(i) is the i-th,
+// pos.of(p, p0, j) the j-th of the step from index p0 where lane l holds position p (same_positions: the row's own).
 // ponytail: always ATTN_GROUP heads (unused ones have q = 0): multi-head attention scores 4x and 3 or 7 q
 // heads per kv head waste a quarter; give the group width a pipeline each when such a model's decode
 // profile shows attention.
+template <typename Positions = same_positions>
 void attend_range(device const half* kp, device const half* vp, device const int* table, constant attn_args& a,
                   uint kvh, uint lane, threadgroup const half* qs, uint first, uint last, thread float* mx,
-                  thread float* sum, thread float* acc) {
+                  thread float* sum, thread float* acc, Positions pos = Positions()) {
   for (uint p0 = first; p0 < last; p0 += 32) {
-    const uint p = p0 + lane, n = min(32u, last - p0);
+    const uint n = min(32u, last - p0);
+    uint p = 0;
     int block = 0;
     float s[ATTN_GROUP];
 #pragma unroll
     for (uint g = 0; g < ATTN_GROUP; ++g) s[g] = -INFINITY;
     if (lane < n) {
+      p = pos(p0 + lane);
       block = table[p / a.block_tokens];
       device const half* kr =
           kp + ((u64(uint(block)) * a.block_tokens + p % a.block_tokens) * a.kv_heads + kvh) * a.hd;
@@ -2235,7 +2314,8 @@ void attend_range(device const half* kp, device const half* vp, device const int
       float ej[ATTN_GROUP];
 #pragma unroll
       for (uint g = 0; g < ATTN_GROUP; ++g) ej[g] = simd_shuffle(e[g], ushort(j));
-      const u64 slot = u64(uint(simd_shuffle(block, ushort(j)))) * a.block_tokens + (p0 + j) % a.block_tokens;
+      const u64 slot =
+          u64(uint(simd_shuffle(block, ushort(j)))) * a.block_tokens + pos.of(p, p0, ushort(j)) % a.block_tokens;
       device const half* vr = vp + (slot * a.kv_heads + kvh) * a.hd;
 #pragma unroll
       for (uint c = 0; c < 2; ++c) {
@@ -2679,6 +2759,89 @@ kernel void vv_attn_split_reduce(device const float* partial [[buffer(0)]], devi
 #pragma unroll
   for (uint i = 0; i < ATTN_MAX_HEAD_DIM / 32; ++i)
     if (lane + 32 * i < a.hd) output[lane + 32 * i] = half(total != 0.0f ? accum[i] / total : 0.0f);
+}
+
+// The positions a Qwen 4 sparse attention (QSA) row attends to, in order: a dense row's own, else its top picked blocks
+// (vv_qsa_select's, ascending, `block` positions each) and the tail past its last whole block (nb of them).
+struct qsa_positions {
+  device const int* picked;
+  uint block, top, nb;
+  bool dense;
+  uint operator()(uint i) const {
+    if (dense) return i;
+    const uint sel = top * block;
+    return i < sel ? uint(picked[i / block]) * block + i % block : nb * block + (i - sel);
+  }
+  uint of(uint p, uint, ushort j) const { return simd_shuffle(p, j); }
+};
+
+// QSA's decode and check rows (and, without NAX, its prefill) on attention's walk: simdgroup (split, head group, row)
+// over its share of the row's positions (qsa_positions), each share for vv_attn_split_reduce as vv_attn_split
+// writes it, or with one split the output as vv_attn does. A share's bounds depend on the split count and the row's
+// own position count alone, so a check's rows sum as decode's do at the same table width, and a dense row as
+// vv_attn_split's at the same split count up to 16, bit for bit. One simdgroup a q head walking one position at a
+// time took 118 us a layer at 640 positions and 397 at 2,052 (m18 1-chat decode, M5, 6 Dec).
+kernel void vv_qsa_split(bytes_in q [[buffer(0)]], device const half* kp [[buffer(1)]],
+                         device const half* vp [[buffer(2)]], bytes_in bt [[buffer(3)]], bytes_in lens [[buffer(4)]],
+                         bytes_in start [[buffer(5)]], device const int* picked [[buffer(6)]],
+                         device float* partial [[buffer(7)]], device uchar* out [[buffer(8)]],
+                         constant qsa_split_args& qa [[buffer(9)]],
+                         uint2 tg [[threadgroup_position_in_grid]], uint2 tgs [[threadgroups_per_grid]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+  constant attn_args& a = qa.a;
+  const uint groups = tgs.x / a.splits, split = tg.x / groups, r = qa.row0 + tg.y;
+  const head_group h(a, tg.x % groups);
+  uint s = r;
+  int last = -1;  // the row's position; -1 for padding
+  if (!a.prefill) {
+    last = at<int>(lens, a.lens_rs, r) - 1;
+  } else {  // row r is row r - begin of sequence s's span, at position start[s] + r - begin
+    for (uint t = 0, begin = 0; t < a.seqs; ++t) {
+      const uint len = uint(max(at<int>(lens, a.lens_rs, t), 0));
+      if (r < begin + len) {
+        s = t;
+        last = at<int>(start, a.start_rs, t) + int(r - begin);
+        break;
+      }
+      begin += len;
+    }
+  }
+  const uint nb = last >= 0 ? uint(last + 1) / qa.block : 0;
+  const bool dense = nb <= qa.top;
+  const uint n = last < 0 ? 0 : dense ? uint(last + 1) : qa.top * qa.block + (uint(last + 1) - nb * qa.block);
+  const uint used = min(a.splits, max(16u, n / QSA_SPLIT_POS));  // the rest stay empty
+  const uint first = split < used ? uint(u64(n) * split / used) : n;
+  const uint end = split < used ? uint(u64(n) * (split + 1) / used) : n;
+  if (a.splits > 1 && first == end) {  // the same for the whole threadgroup: the reduce skips a share of sum 0
+    for (uint g = 0; g < h.ng && lane == 0; ++g) share(partial, a, r, h.h0 + g, split)[1] = 0.0f;
+    return;
+  }
+  threadgroup half4 qs[ATTN_GROUP * ATTN_MAX_HEAD_DIM / 4];
+  float acc[8 * ATTN_GROUP] = {}, mx[ATTN_GROUP], sum[ATTN_GROUP] = {};
+  for (uint g = 0; g < ATTN_GROUP; ++g) mx[g] = -INFINITY;
+  load_q(q, a, r, h.h0, h.ng, lane, (threadgroup half*)qs);
+  const qsa_positions pos{picked + u64(tg.y) * qa.top, qa.block, qa.top, nb, dense};
+  attend_range(kp, vp, (device const int*)(bt + s * a.bt_rs), a, h.kvh, lane, (threadgroup const half*)qs, first, end,
+               mx, sum, acc, pos);
+#pragma unroll
+  for (uint g = 0; g < ATTN_GROUP; ++g) {
+    if (g >= h.ng) break;
+    if (a.splits == 1) {
+      device half* o = (device half*)(out + r * a.out_rs) + (h.h0 + g) * a.hd;
+#pragma unroll
+      for (uint i = 0; i < 8; ++i)
+        if (const uint d = acc_dim(i, lane); d < a.hd) o[d] = half(n > 0 ? acc[8 * g + i] / sum[g] : 0.0f);
+      continue;
+    }
+    device float* dst = share(partial, a, r, h.h0 + g, split);
+    if (lane == 0) {
+      dst[0] = mx[g];
+      dst[1] = sum[g];
+    }
+#pragma unroll
+    for (uint i = 0; i < 8; ++i)
+      if (const uint d = acc_dim(i, lane); d < a.hd) dst[2 + d] = acc[8 * g + i];
+  }
 }
 
 // sample_prep with a penalty, 1 of 3: scratch row r = logits row r, which the penalty then edits.

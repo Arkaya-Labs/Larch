@@ -1602,6 +1602,19 @@ fn an_added_library_survives_a_restart() {
     assert!(saved.contains(r#""code_mode":true"#), "{saved}");
 }
 
+/// A window set in settings.json stays there when the app writes the file again.
+#[test]
+fn the_window_setting_survives_a_settings_write() {
+    let dir = Temp::new();
+    fs::write(dir.0.join("settings.json"), r#"{"max_context": 8192}"#).unwrap();
+    let (first, _rx, _) = app(&dir.0);
+    first
+        .add_library(dir.0.join("elsewhere").to_str().unwrap())
+        .unwrap();
+    let saved = fs::read_to_string(dir.0.join("settings.json")).unwrap();
+    assert!(saved.contains(r#""max_context":8192"#), "{saved}");
+}
+
 /// Code mode is off unless settings.json turns it on: plain chat is the baseline, and a code run
 /// is refused by name.
 #[test]

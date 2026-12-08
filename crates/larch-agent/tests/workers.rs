@@ -21,7 +21,7 @@ use larch_kernels::{CPU, KError, KvPool, Stream, Tensor};
 use larch_model::{
     ChatTemplate, FakeModel, Model, ModelConfig, StepBatch, Tokenizer, gguf::Gguf, tiny,
 };
-use larch_records::{Read, ReadFrom, Record};
+use larch_records::{Read, ReadFrom, Record, knob_id};
 
 /// The fake model at 2 ms a step, recording the most sequences one step carried.
 struct Counting {
@@ -218,6 +218,41 @@ fn workers_leave_one_batch_slot_free() {
             "max_workers {max_workers}"
         );
     }
+}
+
+/// A group counts its own requests: where the KV pool holds one prompt's first turn at a time, one
+/// session runs at a time, though the engine decodes two and the workers would send seven, and
+/// every answer still comes. A window grown to the pool's size bounds no helper as 8,192 did.
+#[test]
+fn a_group_runs_no_more_sessions_than_the_pool_holds_at_its_longest_prompt() {
+    let mut opts = EngineOptions::new("fake".into(), CPU);
+    opts.max_context = 256;
+    opts.knob_overrides = vec![(knob_id::MAX_BATCH_SEQS, 2.0)];
+    let (larch, _, most) = engine_opts(
+        "{{ messages[-1].content }}{% if messages[0].role == 'system' %}{{ messages[0].content }}{% endif %}",
+        opts,
+    );
+    // Prompts past half the pool, with their answers and the template's estimate.
+    let pool = u64::from(larch.deployment().kv_pool_blocks) * 16;
+    let words = |from: usize| -> String {
+        let mut prompt = String::new();
+        let mut i = from;
+        while larch.token_ids(&prompt).len() < 180 {
+            prompt.push_str(&format!("w{} ", i % 50));
+            i += 1;
+        }
+        prompt
+    };
+    let longest = larch.token_ids(&words(0)).len() as u64;
+    assert!(
+        2 * (longest + 8 + 96) > pool,
+        "pool {pool}, prompt {longest}"
+    );
+    let prompts: Vec<String> = (0..4).map(|i| words(i * 7)).collect();
+    let got = Workers::default().run(&larch, "", &prompts, &params(), |_| None);
+    assert!(got.iter().all(|(_, error)| error.is_none()), "{got:?}");
+    assert_eq!(got.len(), 4);
+    assert_eq!(most.load(Ordering::Relaxed), 1);
 }
 
 #[test]
@@ -428,6 +463,61 @@ fn a_failed_retry_keeps_the_first_answer() {
         matches!(error, Some(EngineError::PromptTooLong { .. })),
         "{error:?}"
     );
+}
+
+/// A retry that fits the window only without its first exchange fails, and its prompt keeps the
+/// first answer: the retry never runs without the prompt (the evidence) it was given.
+#[test]
+fn a_retry_past_the_window_fails_and_keeps_the_first_answer() {
+    let mut opts = EngineOptions::new("fake".into(), CPU);
+    opts.max_context = 256;
+    let template = "{% for m in messages %}{{ m.content }}{% endfor %}";
+    let (larch, _, _) = engine_opts(template, opts);
+    let words = |n: usize| -> String {
+        let mut text = String::new();
+        while larch.token_ids(&text).len() < n {
+            text.push_str(&format!("w{} ", text.len() % 50));
+        }
+        text
+    };
+    let (prompt, feedback) = (words(150), words(100));
+    let got = Workers {
+        max_workers: 3,
+        prefix_cache: false,
+    }
+    .run(&larch, "", std::slice::from_ref(&prompt), &params(), |_| {
+        Some(feedback.clone())
+    });
+    let (answers, error) = &got[0];
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    assert!(error.is_some(), "{answers:?}");
+}
+
+/// One prompt the window cannot hold fails in its place, and the short prompts around it still
+/// run several at once, each group sized by its own prompts.
+#[test]
+fn one_prompt_past_the_window_leaves_the_others_running_together() {
+    let (larch, _, most) = engine();
+    let long: String = (0..3000).map(|i| format!("{i} ")).collect();
+    let mut prompts = prompts();
+    prompts.insert(1, long);
+    let got = Workers {
+        max_workers: 4,
+        prefix_cache: false,
+    }
+    .run(&larch, "", &prompts, &params(), |_| None);
+    assert_eq!(got.len(), prompts.len());
+    assert!(
+        matches!(got[1].1, Some(EngineError::PromptTooLong { .. })),
+        "{got:?}"
+    );
+    assert!(
+        got.iter()
+            .enumerate()
+            .all(|(i, (_, e))| i == 1 || e.is_none()),
+        "{got:?}"
+    );
+    assert_eq!(most.load(Ordering::Relaxed), 3);
 }
 
 #[test]

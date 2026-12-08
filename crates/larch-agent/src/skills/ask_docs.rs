@@ -2576,8 +2576,8 @@ impl AskDocs {
             for (i, a) in answers.iter().enumerate() {
                 // A retry the session fit into the context by dropping the excerpt and the first
                 // reply was about nothing; its "[]" would pass for an excerpt that says nothing.
-                // ponytail: such a retry still decodes up to REPLY_TOKENS that go unread; fail it
-                // up front (Overflow::Fail) once the audit log shows retries that lost the excerpt
+                // Workers' sessions refuse such a retry (`Overflow::Fail`, below); a session that
+                // drops exchanges is still caught here.
                 let parsed = if a.timings.dropped_exchanges > 0 {
                     Err("the session dropped the excerpt to fit the context".to_string())
                 } else {
@@ -2600,6 +2600,22 @@ impl AskDocs {
                 });
                 list = parsed.ok();
             }
+            // A retry past the context beside the excerpt and the first reply fails, and leaves
+            // the first, which did not parse: no list, as a retry that lost its excerpt.
+            let error = match (error, answers.first()) {
+                (Some(e @ EngineError::PromptTooLong { .. }), Some(first)) => {
+                    let why = format!("the retry does not fit the context beside the excerpt: {e}");
+                    turns.push(AuditEvent {
+                        session: first.session,
+                        kind: EventKind::Turn,
+                        step: Some("retry".into()),
+                        error: Some(why),
+                        ..AuditEvent::default()
+                    });
+                    None
+                }
+                (error, _) => error,
+            };
             // The turns that came are logged before the run fails.
             if let Some(e) = error {
                 failed.get_or_insert(e);

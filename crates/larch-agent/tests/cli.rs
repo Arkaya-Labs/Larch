@@ -902,11 +902,11 @@ fn ask_docs_checks_its_folder_before_it_loads_the_model() {
 #[test]
 fn a_failed_ask_docs_names_the_audit_log() {
     // A question past the context with the reply's tokens fails the workers step, which the
-    // audit log keeps.
+    // audit log keeps. Past the model's own 16,384 tokens, the most a grown window takes.
     let dir = data_dir(&long_question(TEMPLATE));
     fs::create_dir_all(dir.path().join("docs")).unwrap();
     fs::write(dir.path().join("docs/lease.md"), "Rent: $1,450 a month.\n").unwrap();
-    let out = ask_docs(dir.path(), "docs", &"word ".repeat(2000));
+    let out = ask_docs(dir.path(), "docs", &"word ".repeat(4000));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{stderr}");
     let log = dir.path().join("agent").join("log");
@@ -920,6 +920,29 @@ fn a_failed_ask_docs_names_the_audit_log() {
         logged.contains("\"step\":\"workers\"") && logged.contains("limit"),
         "{logged}"
     );
+}
+
+/// Without `--max-context`, ask-docs takes the window the memory holds, the tiny model's own
+/// 16,384 here, and `--max-context 8192` keeps the old one: a question past both fails at once,
+/// naming the limit each loaded.
+#[test]
+fn ask_docs_grows_its_window_unless_max_context_sets_it() {
+    let dir = data_dir(&long_question(TEMPLATE));
+    fs::create_dir_all(dir.path().join("docs")).unwrap();
+    fs::write(dir.path().join("docs/lease.md"), "Rent: $1,450 a month.\n").unwrap();
+    let question = "word ".repeat(4000);
+    let args = ["run", "ask-docs", "--allow", "docs", "--folder", "docs"];
+    for (set, limit) in [(None, 16_384), (Some("8192"), 8_192)] {
+        let set: Vec<&str> = set.map_or(vec![], |n| vec!["--max-context", n]);
+        let asked = [&args[..], &set, &["--question", &question]].concat();
+        let out = agent(dir.path(), &asked, "");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{stderr}");
+        assert!(
+            stderr.contains(&format!("the limit is {limit}")),
+            "{stderr}"
+        );
+    }
 }
 
 /// `run research` prints its planning line (and the brief and each progress line) as they come,
