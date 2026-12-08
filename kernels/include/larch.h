@@ -746,8 +746,9 @@ larch_status larch_moe_route_sigmoid(larch_stream*, const larch_tensor* logits_f
                                        const larch_tensor* out_ids_i32, const larch_tensor* out_weights_f32);
 /* larch_attn with inkling2's relative-position bias and per-query sinks (window, mask_or_null, splits and the span
  * layout as larch_attn's, which has no sinks argument here): row r (head h, at position p) gives position p' the
- * logit scale (q . k) + (b - sink[r, h]), b = rel_q[r, h] . rel_w[p - p'] when p - p' < extent, else 0, and one more
- * logit 0 with no value: llama.cpp adds b - sink through the mask, after the scale. rel_q: f16 or f32 [rows, heads, n_rel]. rel_w: f32 [extent, n_rel], the GGUF's {n_rel,
+ * logit scale (q . k) + (b - sink[r, h]), b = rel_q[r, h] . rel_w[p - p'] when 0 <= p - p' < extent, else 0 (a mask
+ * bit above the diagonal, p' > p, gets 0), and one more logit 0 with no value: llama.cpp adds b - sink through the
+ * mask, after the scale. rel_q: f16 or f32 [rows, heads, n_rel]. rel_w: f32 [extent, n_rel], the GGUF's {n_rel,
  * extent} table. sink: f16 or f32 [rows, heads]. The CPU reference forms each dot product in double.
  * q_lens_or_null NULL is larch_attn_decode's form, without a mask: one row per sequence (block_table_i32 [rows,
  * max_blocks]), q_start_pos_i32 holding each row's seq_len, so row r sits at seq_len - 1 and attends as a span of

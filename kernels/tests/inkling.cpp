@@ -411,6 +411,39 @@ static void attention(uint32_t window) {
   CHECK(std::all_of(dec.begin() + std::ptrdiff_t(whole.size()), dec.end(), [](uint8_t x) { return x == 0; }));
 }
 
+// attn_rel with a mask bit above the diagonal (a 2-row span whose row 0 also sees row 1): that pair's distance is
+// negative, so its bias is 0 (larch.h), never a read before rel_w. The rows before the table must not matter.
+static void mask_above_diagonal() {
+  constexpr int64_t BT = 4, NB = 2, HD = 8, H = 2, NREL = 4, EXT = 4, LEN = 4, P0 = 2, ROWS = 2, PAD = 2;
+  constexpr float SCALE = 0.35f;
+  const std::vector<int32_t> table = {1, 0};
+  const bytes k = halves(LEN * HD, g), v = halves(LEN * HD, g), q = halves(ROWS * H * HD, g);
+  const std::vector<float> rq = uniform(ROWS * H * NREL, -1, 1), rw = uniform(EXT * NREL, -1, 1),
+                           sink = uniform(ROWS * H, -1, 1);
+  larch_kv_pool pool = {buffer(nullptr, NB * BT * HD * 2), buffer(nullptr, NB * BT * HD * 2), uint32_t(NB), uint32_t(BT),
+                        1, 1, uint32_t(HD), LARCH_F16, 0};
+  std::vector<int32_t> slots(LEN);
+  for (int64_t p = 0; p < LEN; ++p) slots[size_t(p)] = int32_t(table[size_t(p / BT)] * BT + p % BT);
+  const larch_tensor kt = tensor(LARCH_F16, {LEN, 1, HD}, k.data(), k.size()),
+                     vt = tensor(LARCH_F16, {LEN, 1, HD}, v.data(), v.size()), st_ = i32({LEN}, slots);
+  OK(larch_kv_write(st, &kt, &vt, &st_, &pool));
+  const larch_tensor qt = tensor(LARCH_F16, {ROWS, H, HD}, q.data(), q.size()), bt = i32({1, 2}, table),
+                     start = i32({1}, {int32_t(P0)}), lens = i32({1}, {int32_t(ROWS)}), mask = i32({ROWS}, {3, 3}),
+                     rqt = f32({ROWS, H, NREL}, rq), skt = f32({ROWS, H}, sink);
+  std::vector<bytes> got;
+  for (const float sentinel : {-50.0f, 50.0f}) {
+    std::vector<float> padded(size_t(PAD * NREL), sentinel);
+    padded.insert(padded.end(), rw.begin(), rw.end());
+    larch_tensor rwt = f32({PAD + EXT, NREL}, padded);
+    rwt.offset = uint64_t(PAD * NREL * 4);
+    rwt.shape[0] = EXT;
+    const larch_tensor ot = out(LARCH_F16, {ROWS, H, HD});
+    if (!run(larch_attn_rel(st, &qt, &pool, &bt, &start, &lens, &mask, &rqt, &rwt, &skt, 0, 0, SCALE, &ot))) return;
+    got.push_back(fetch(ot.buf, ROWS * H * HD * 2));
+  }
+  CHECK(got[0] == got[1]);
+}
+
 static void cap() {
   const std::vector<float> x = uniform(64, -200, 200);
   const larch_tensor xt = f32({2, 32}, x), ot = out(LARCH_F32, {2, 32});
@@ -435,6 +468,7 @@ static void all() {
   route();
   attention(0);
   attention(3);
+  mask_above_diagonal();
   cap();
 }
 

@@ -913,9 +913,10 @@ struct attn {
   int64_t slot(int64_t seq, int64_t p) const { return pool_slot(table, block_tokens, n_blocks, seq, p); }
 
   // The relative bias of row `row`, head h, at distance `dist` (attn_rel): rel_q . rel_w[dist] within the extent.
+  // A mask bit above the diagonal gives a negative distance: 0, as llama.cpp's padded row, never a read before rel_w.
   double bias(int64_t row, int64_t h, int64_t dist) const {
     const int64_t n_rel = rel_w.cols;
-    if (dist >= rel_w.rows) return 0;
+    if (dist < 0 || dist >= rel_w.rows) return 0;
     double dot = 0;
     for (int64_t i = 0; i < n_rel; ++i) dot += double(rel_q.get(row, h * n_rel + i)) * rel_w.get(dist, i);
     return dot;
