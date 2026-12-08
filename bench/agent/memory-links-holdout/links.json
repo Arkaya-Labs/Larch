@@ -1,0 +1,137 @@
+{
+ "nodes": {
+  "theo": [
+   "Theo",
+   "brother",
+   "my brother"
+  ],
+  "saoirse": [
+   "Saoirse"
+  ],
+  "hana": [
+   "Hana",
+   "wife",
+   "my wife"
+  ],
+  "crestwood": [
+   "Crestwood High"
+  ],
+  "pepper": [
+   "Pepper",
+   "cat",
+   "our cat"
+  ],
+  "lindqvist": [
+   "Dr Lindqvist",
+   "Lindqvist"
+  ],
+  "anna": [
+   "Anna Kowal",
+   "Anna",
+   "physio",
+   "my physio"
+  ],
+  "grant": [
+   "Mr Grant",
+   "Grant",
+   "landlord",
+   "my landlord"
+  ],
+  "boiler": [
+   "boiler",
+   "Vaillant"
+  ],
+  "heatright": [
+   "HeatRight"
+  ],
+  "fallons": [
+   "Fallon's",
+   "Fallon"
+  ],
+  "galway": [
+   "Galway"
+  ]
+ },
+ "items": {
+  "daily/2024-07-01.md:1": [
+   "fallons",
+   "theo",
+   "saoirse"
+  ],
+  "daily/2024-07-03.md:1": [
+   "hana"
+  ],
+  "daily/2024-07-05.md:1": [
+   "pepper"
+  ],
+  "daily/2024-07-08.md:1": [
+   "anna"
+  ],
+  "daily/2024-07-10.md:1": [
+   "boiler",
+   "heatright"
+  ],
+  "daily/2024-07-11.md:1": [
+   "fallons"
+  ],
+  "facts/anna-clinic.md:7": [
+   "anna"
+  ],
+  "facts/anna-physio.md:7": [
+   "anna"
+  ],
+  "facts/boiler-vaillant.md:7": [
+   "boiler",
+   "heatright"
+  ],
+  "facts/books.md:7": [],
+  "facts/grant-landlord.md:7": [
+   "grant"
+  ],
+  "facts/grant-rent.md:7": [
+   "grant"
+  ],
+  "facts/grant-texts.md:7": [
+   "grant"
+  ],
+  "facts/hana-born.md:7": [
+   "hana"
+  ],
+  "facts/hana-coeliac.md:7": [
+   "hana"
+  ],
+  "facts/hana-wife.md:7": [
+   "hana",
+   "crestwood"
+  ],
+  "facts/heatright-phone.md:7": [
+   "heatright"
+  ],
+  "facts/pepper-age.md:7": [
+   "pepper"
+  ],
+  "facts/pepper-tablets.md:7": [
+   "pepper"
+  ],
+  "facts/pepper-vet.md:7": [
+   "pepper",
+   "lindqvist"
+  ],
+  "facts/recycling.md:7": [],
+  "facts/theo-galway.md:7": [
+   "theo",
+   "galway"
+  ],
+  "facts/theo-mobile.md:7": [
+   "theo"
+  ],
+  "facts/theo-pilot.md:7": [
+   "theo"
+  ],
+  "facts/theo-saoirse.md:7": [
+   "theo",
+   "saoirse"
+  ],
+  "facts/train.md:7": []
+ }
+}
