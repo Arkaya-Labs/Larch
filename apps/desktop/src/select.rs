@@ -10,8 +10,8 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    CursorStyle, Div, Font, HighlightStyle, Hsla, ParentElement, Pixels, Point, SharedString,
-    Styled, StyledText, TextLayout, TextRun, div,
+    CursorStyle, Div, ElementId, Font, HighlightStyle, Hsla, InteractiveText, IntoElement,
+    ParentElement, Pixels, Point, SharedString, Styled, StyledText, TextLayout, TextRun, div,
 };
 
 /// A piece's place in its thread, (item, block, line): reading order is key order.
@@ -32,6 +32,9 @@ pub const PAGE: usize = PLACES + 3;
 pub const POP: usize = PLACES + 4;
 /// The screen over everything when the engine stopped or never started.
 pub const ALERT: usize = PLACES + 5;
+
+/// A link in a piece of text: its bytes and where it goes.
+pub type Link = (Range<usize>, String);
 
 /// The place `key` is in: the thread, or one of the `PLACES`.
 fn place(key: Key) -> usize {
@@ -91,6 +94,33 @@ impl Selection {
         self.register(key, StyledText::new(text.clone()).with_runs(runs), text)
     }
 
+    /// `text` as in `text`, its `links` (byte ranges and addresses) opening in the browser on a
+    /// click.
+    pub fn linked(
+        &self,
+        key: Key,
+        text: String,
+        runs: Vec<TextRun>,
+        bg: Hsla,
+        links: Vec<Link>,
+    ) -> Div {
+        if links.is_empty() {
+            return self.text(key, text, runs, bg);
+        }
+        let runs = match self.range(key, &text) {
+            Some(r) => highlight(runs, r, bg),
+            None => runs,
+        };
+        let text = SharedString::from(text);
+        let styled = StyledText::new(text.clone()).with_runs(runs);
+        let layout = styled.layout().clone();
+        let (ranges, urls): (Vec<_>, Vec<_>) = links.into_iter().unzip();
+        let id = ElementId::Name(format!("link-{}-{}-{}", key.0, key.1, key.2).into());
+        let el = InteractiveText::new(id, styled)
+            .on_click(ranges, move |i, _, cx| cx.open_url(&urls[i]));
+        self.register_layout(key, layout, text, el)
+    }
+
     /// `text` in the style it inherits, registered at `key`.
     pub fn styled(&self, key: Key, text: impl Into<SharedString>) -> Div {
         let text = text.into();
@@ -118,17 +148,28 @@ impl Selection {
     }
 
     fn register(&self, key: Key, styled: StyledText, text: SharedString) -> Div {
+        let layout = styled.layout().clone();
+        self.register_layout(key, layout, text, styled)
+    }
+
+    fn register_layout(
+        &self,
+        key: Key,
+        layout: TextLayout,
+        text: SharedString,
+        el: impl IntoElement,
+    ) -> Div {
         let ready = Rc::new(Cell::new(false));
         self.pieces.borrow_mut().push(Piece {
             key,
             text,
-            layout: styled.layout().clone(),
+            layout,
             ready: ready.clone(),
         });
         div()
             .cursor(CursorStyle::IBeam)
             .on_children_prepainted(move |_, _, _| ready.set(true))
-            .child(styled)
+            .child(el)
     }
 
     /// Where the piece at `key` starts on screen, as last rendered.

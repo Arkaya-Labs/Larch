@@ -3624,6 +3624,9 @@ fn remembered(
         sources: &memory::AUTO,
         hits: memory::RECALL_HITS,
         today: memory::day(DATE).unwrap_or_else(memory::today),
+        // ponytail: the bench measures recall as shipped (`memory_links` off); score links with
+        // examples/memory_links.rs until they are on by default
+        links: false,
     };
     let hits = memory::recall_with(set.data_dir(), &q.question, how).map_err(|e| e.to_string())?;
     let place = |h: &Hit| {

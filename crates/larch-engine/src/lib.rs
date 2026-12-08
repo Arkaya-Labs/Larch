@@ -18,7 +18,6 @@ mod sample;
 mod sched;
 mod suffix;
 
-use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, sync_channel};
@@ -692,11 +691,15 @@ pub struct EngineOptions {
     /// [`larch_kernels::CPU`] or a GPU ordinal.
     pub device: i32,
     pub max_context: u32,
-    /// Makes `max_context` a ceiling: a context the device cannot hold is halved at load, down to
-    /// this floor, as a projector's is, instead of refused. None (the default) loads
-    /// `max_context` as asked or refuses it. `larch serve` sets it when `--set max_context` did
-    /// not choose the context. A model that can move expert layers to host memory does that
-    /// first, so the halving only comes when that is not enough.
+    /// Leaves the context to the load, as a projector's is: the weights are placed for
+    /// `max_context`, then the load takes the largest context up to the model's own (at most the
+    /// knob's maximum) that the memory left holds, halving from there, past `max_context` only
+    /// where that keeps the decode graphs and the host experts' streaming pool; a device that
+    /// cannot hold `max_context` halves it down to this floor instead of refusing. None (the
+    /// default) loads `max_context` as asked or refuses it. `larch serve` sets it when `--set
+    /// max_context` did not choose the context. A model that can move expert layers to host
+    /// memory does that for `max_context` first, so the halving below it only comes when that is
+    /// not enough.
     pub context_floor: Option<u32>,
     pub kv_pool_fraction: f32,
     /// The KV pool's pages: `DType::F16` (the default), or `DType::Q8_0`, 8 bits a value and an f16
@@ -706,10 +709,15 @@ pub struct EngineOptions {
     pub kv_dtype: DType,
     /// The most bytes of parked conversations' KV that may move out of the pool to unnamed files
     /// (the OS's page cache, then disk) instead of being dropped when the pool needs their blocks;
-    /// a conversation's next turn loads its KV back instead of computing its history again. 0 (the
-    /// default) drops them as before. `larch serve` sets it: agents take turns, so the pool is
-    /// short of the waiting ones while others run.
+    /// a conversation's next turn loads its KV back instead of computing its history again. A
+    /// running one that has to give way moves there too, and goes on where it stopped. 0 (the
+    /// default) drops them as before. `larch serve` and the app set it from the free disk space:
+    /// agents take turns, so the pool is short of the waiting ones while others run.
     pub kv_spill_bytes: usize,
+    /// The folder those unnamed files (and hybrid states past host memory) go in; None: the temp
+    /// folder, which is memory on Linux distributions that mount it as tmpfs. `larch serve` and
+    /// the app put them under the data folder.
+    pub kv_spill_dir: Option<PathBuf>,
     /// The share of a prompt chunk's time that the decode rows beside it then run alone before
     /// the next chunk (Metal paces chats this way by default; see the scheduler's
     /// `DECODE_SHARE`). `Some(0.0)` runs prompts at once; `None` keeps the backend's default.
@@ -910,6 +918,7 @@ impl EngineOptions {
             kv_pool_fraction: 0.85,
             kv_dtype: DType::F16,
             kv_spill_bytes: 0,
+            kv_spill_dir: None,
             decode_share: None,
             ring_capacity: larch_records::DEFAULT_CAPACITY,
             knob_overrides: Vec::new(),
@@ -1519,6 +1528,7 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
     });
     let host_plan = plan_experts(&experts, block_experts);
     let moe = MoeCfg::from_gguf(&header, c.arch)?;
+    let router = moe.and_then(|_| router_id(&file, &header));
     // The expert cache (per-expert residency, [`expert_cache`]): 0 keeps whole host layers, 1
     // places experts statically, 2 adds dynamic residency, and unset a hybrid MoE on CUDA places
     // them statically from its profile ([`profile`]) where [`fit::cheapest_split`] prices a split
@@ -1526,8 +1536,8 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
     // ran 161.8 tok/s at W4@1 and 298.2 at W4@4 against 136.0 and 245.8 for whole layers and the
     // prefill pool (27 Nov). Only dynamic residency records routes: a static split's in-place
     // rows go uncounted (`mixed_rows`), so its counts would drift colder with use.
-    // ponytail: one shipped profile, the hybrid MoE target's; record one on first use for other
-    // models once a static split counts its in-place rows.
+    // ponytail: shipped profiles for the hybrid MoE targets alone; record one on first use for
+    // other models once a static split counts its in-place rows.
     let env = cache_env();
     // The SSD expert store: its share (LARCH_EXPERT_STORE; unset, Qwen 4 on Metal's default),
     // read-ahead (LARCH_STORE_AHEAD=1) and the device check (on unless LARCH_STORE_CHECK=0; it
@@ -1878,7 +1888,7 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
         let start = moe
             .filter(|_| planned && cache.is_some())
             .and_then(|m| Histogram::for_load(&header, &c, m, &hist_path, len))
-            .map(|h| profile(h, &path, header.data_offset));
+            .map(|h| profile(h, router));
         // A per-expert attempt moved memory, so a fallback's check allows CUDA's free swing too.
         let mut tried = false;
         // The SSD expert store in place of host layers and the expert cache: one load at no host
@@ -1895,7 +1905,7 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                 // The profile beside the model (or a shipped one), which the store also records
                 // into.
                 let base = Histogram::for_load(&header, &c, m, &hist_path, len)
-                    .map(|h| profile(h, &path, header.data_offset));
+                    .map(|h| profile(h, router));
                 let counts = base.as_ref().filter(|h| plan_from(Some(h)).is_some());
                 let profiled = counts.is_some();
                 let routed: Vec<bool> = (0..c.n_layers)
@@ -2056,7 +2066,11 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                     dynamic,
                     store: false,
                 };
-                let place = Placement::default();
+                // Its prompt chunks read the cold experts in place from the pool's crossover.
+                let place = Placement {
+                    stream_rows: stream_rows_for(&before),
+                    ..Placement::default()
+                };
                 match mtp {
                     true => Transformer::load_cached_mtp(&path, dev, s, rows, &plan),
                     false => Transformer::load_planned(
@@ -2329,13 +2343,13 @@ fn store_resident(routed: &[bool], m: MoeCfg, share: f64, counts: Option<&[u64]>
 #[cfg(test)]
 thread_local! {
     /// Stands a value in for LARCH_EXPERT_CACHE (`Some(None)`: unset), and a profile in for the
-    /// shipped ones (its file's length, header id and histogram bytes).
+    /// shipped ones (its model's router id and histogram bytes).
     static FAKE_CACHE: std::cell::Cell<Option<Option<&'static str>>> =
         const { std::cell::Cell::new(None) };
     /// Stands a value in for LARCH_EXPERT_STORE (`Some(None)`: unset).
     static FAKE_STORE: std::cell::Cell<Option<Option<&'static str>>> =
         const { std::cell::Cell::new(None) };
-    static FAKE_PROFILE: std::cell::RefCell<Option<(u64, u64, Vec<u8>)>> =
+    static FAKE_PROFILE: std::cell::RefCell<Option<(u64, Vec<u8>)>> =
         const { std::cell::RefCell::new(None) };
     /// Stands in for [`first_charge`]: the tiny fixture's experts are far under the real one.
     static FAKE_FIRST_CHARGE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
@@ -2363,13 +2377,25 @@ fn store_env() -> Option<String> {
     std::env::var("LARCH_EXPERT_STORE").ok()
 }
 
-/// Routing profiles that ship with larch, each for the one model file it was recorded on: that
-/// file's length, [`header_id`] of its GGUF header, and the histogram (bench/routes).
-const PROFILES: &[(u64, u64, &[u8])] = &[(
-    17_117_951_808,
-    0x6a18_da79_eac0_85e8,
-    include_bytes!("../../../bench/routes/m13.experts"),
-)];
+/// Routing profiles that ship with larch, each for the model it was recorded on: that model's
+/// [`router_id`] and the histogram (bench/routes). A model's every download shares its routers:
+/// llama.cpp keeps them in f32 through conversion and quantization (7 Dec: the hybrid MoE
+/// target's and m18's first routers were byte-equal in every bartowski, ggml-org and Unsloth file
+/// tried, Q2_K to Q8_0, IQ and UD quants, one file or split), while a fine-tune's are its own. A
+/// profile counts prompt and generated tokens alike: a recording load runs eagerly, since a step
+/// replayed from a graph records nothing.
+const PROFILES: &[(u64, &[u8])] = &[
+    (
+        0xb9ac_aec1_88f6_2638,
+        include_bytes!("../../../bench/routes/m13.experts"),
+    ),
+    // m18, recorded on W4 at 4 chats with decode graphs off, so it holds W4's generated tokens as
+    // well as its prompts. W4's numbers on it are in-sample.
+    (
+        0xbe2a_285b_56a5_0862,
+        include_bytes!("../../../bench/routes/m18.experts"),
+    ),
+];
 
 /// Whether the streaming pool can read `file`'s host experts: through a map of the file, which a
 /// platform or filesystem may refuse (the model then builds no pool, so the plan pays nothing for
@@ -2379,38 +2405,52 @@ fn streams(file: &ModelFile) -> bool {
         .is_none_or(|f| larch_kernels::Mmap::map(f).is_ok())
 }
 
-/// FNV-1a of a GGUF's header, its first `header_len` bytes (to the data section): with the file's
-/// length, what tells a shipped profile's model file from another without reading the weights.
-fn header_id(path: &Path, header_len: u64) -> Option<u64> {
-    use std::io::Read;
-    let mut b = Vec::new();
-    File::open(path)
-        .ok()?
-        .take(header_len)
-        .read_to_end(&mut b)
-        .ok()?;
-    let fnv = |h: u64, &x: &u8| (h ^ u64::from(x)).wrapping_mul(0x0100_0000_01b3);
-    (b.len() as u64 == header_len).then(|| b.iter().fold(0xcbf2_9ce4_8422_2325, fnv))
+/// FNV-1a 64 of `b`.
+fn fnv(b: &[u8]) -> u64 {
+    (b.iter()).fold(0xcbf2_9ce4_8422_2325, |h, &x| {
+        (h ^ u64::from(x)).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
+/// [`fnv`] of a model's first router (`blk.N.ffn_gate_inp.weight`, lowest N), which names the
+/// model a shipped profile was recorded on whatever its quantization ([`PROFILES`]). `None`
+/// without routers, or for one past [`ROUTER_MAX`] or the file.
+fn router_id(file: &ModelFile, g: &Gguf) -> Option<u64> {
+    let layer = |t: &gguf::TensorInfo| {
+        let n = t.name.strip_prefix("blk.")?;
+        n.strip_suffix(".ffn_gate_inp.weight")?.parse::<u32>().ok()
+    };
+    let (_, t) = (g.tensors.iter())
+        .filter_map(|t| Some((layer(t)?, t)))
+        .min_by_key(|&(l, _)| l)?;
+    let mut b = vec![0; usize::try_from(t.bytes).ok().filter(|&n| n <= ROUTER_MAX)?];
+    file.read_exact_at(g.data_offset.checked_add(t.offset)?, &mut b)
+        .ok()?;
+    Some(fnv(&b))
+}
+
+/// A router's largest size [`router_id`] reads: a crafted header names any size. The hybrid MoE
+/// targets' are 2 MiB (2048 x 256 f32).
+const ROUTER_MAX: usize = 64 << 20;
+
 /// What a per-expert plan starts from: the histogram beside the model when it has counts, else a
-/// shipped profile of this very file (its length and [`header_id`]), else `start` as read (uniform
+/// shipped profile of this model (by its [`router_id`], `router`), else `start` as read (uniform
 /// or all zeros: [`plan_from`] keeps whole layers).
-fn profile(start: Histogram, path: &Path, header_len: u64) -> Histogram {
+fn profile(start: Histogram, router: Option<u64>) -> Histogram {
     if plan_from(Some(&start)).is_some() {
         return start;
     }
     let (len, layers, experts) = (start.file_len, start.layers, start.experts);
-    let pick = |table: &[(u64, u64, &[u8])]| {
-        (table.iter())
-            .filter(|p| p.0 == len)
-            .find(|p| header_id(path, header_len) == Some(p.1))
-            .and_then(|p| Histogram::parse(p.2, len, layers, experts))
+    let pick = |table: &[(u64, &[u8])]| {
+        let (_, b) = table.iter().find(|p| Some(p.0) == router)?;
+        // Recorded on one of the model's files: its header holds that file's length, and the
+        // plan this one's.
+        let recorded = u64::from_le_bytes(b.get(8..16)?.try_into().ok()?);
+        let h = Histogram::parse(b, recorded, layers, experts)?;
+        Some(Histogram { file_len: len, ..h })
     };
     #[cfg(test)]
-    if let Some(fake) =
-        FAKE_PROFILE.with_borrow(|f| f.as_ref().map(|(l, id, b)| pick(&[(*l, *id, b)])))
-    {
+    if let Some(fake) = FAKE_PROFILE.with_borrow(|f| f.as_ref().map(|(id, b)| pick(&[(*id, b)]))) {
         return fake.unwrap_or(start);
     }
     pick(PROFILES).unwrap_or(start)
@@ -3856,20 +3896,45 @@ mod tests {
     }
 
     /// The shipped profiles parse as their model's histograms (the hybrid MoE target: 40 layers of
-    /// 256 experts), and [`super::header_id`] is FNV-1a 64 of the header's bytes.
+    /// 256 experts) at the length they were recorded at, one a model; [`super::fnv`] is FNV-1a 64,
+    /// and [`super::router_id`] hashes the lowest layer's router alone, its bytes as stored.
     #[test]
     fn the_shipped_profiles_are_their_models_histograms() {
-        for &(len, _, b) in super::PROFILES {
+        use larch_model::{Arch, tiny};
+        for &(id, b) in super::PROFILES {
+            let len = u64::from_le_bytes(b[8..16].try_into().unwrap());
             let h = Histogram::parse(b, len, 40, 256).expect("a whole histogram");
             assert!(super::plan_from(Some(&h)).is_some(), "with counts");
+            assert_eq!(super::PROFILES.iter().filter(|p| p.0 == id).count(), 1);
         }
-        let p = std::env::temp_dir().join(format!("larch-header-id-{}", std::process::id()));
-        std::fs::write(&p, b"GGUF and more").unwrap();
         // python: h = 0xcbf29ce484222325; for x in b"GGUF": h = ((h ^ x) * 0x100000001b3) % 2**64
-        assert_eq!(super::header_id(&p, 4), Some(0x69ea_617d_4935_d0bc));
-        assert_eq!(super::header_id(&p, 0), Some(0xcbf2_9ce4_8422_2325));
-        assert_eq!(super::header_id(&p, 99), None, "past the file");
-        std::fs::remove_file(&p).unwrap();
+        assert_eq!(super::fnv(b"GGUF"), 0x69ea_617d_4935_d0bc);
+        assert_eq!(super::fnv(b""), 0xcbf2_9ce4_8422_2325);
+        let dir = std::env::temp_dir().join(format!("larch-router-id-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = |arch, seed| {
+            let p = dir.join(format!("{arch:?}-{seed}.gguf"));
+            std::fs::write(&p, tiny::gguf(arch, seed)).unwrap();
+            let (f, g) = larch_model::gguf::ModelFile::open(&p).unwrap();
+            (super::router_id(&f, &g), f, g)
+        };
+        let (got, f, g) = id(Arch::Qwen35Moe, 3);
+        let t = g.tensor("blk.0.ffn_gate_inp.weight").unwrap();
+        let mut b = vec![0; t.bytes as usize];
+        f.read_exact_at(g.data_offset + t.offset, &mut b).unwrap();
+        assert_eq!(got, Some(super::fnv(&b)), "layer 0's router");
+        for (i, part) in tiny::split(&tiny::gguf(Arch::Qwen35Moe, 3), 3)
+            .iter()
+            .enumerate()
+        {
+            std::fs::write(dir.join(format!("split-{:05}-of-00003.gguf", i + 1)), part).unwrap();
+        }
+        let (f, g) =
+            larch_model::gguf::ModelFile::open(&dir.join("split-00001-of-00003.gguf")).unwrap();
+        assert_eq!(super::router_id(&f, &g), got, "split in parts");
+        assert_ne!(got, id(Arch::Qwen35Moe, 4).0, "another model's routers");
+        assert_eq!(id(Arch::Llama, 3).0, None, "no routers");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// No histogram plans as the cache off does, compared as the plan itself; recorded counts do not.

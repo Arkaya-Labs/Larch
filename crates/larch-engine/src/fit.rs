@@ -855,19 +855,50 @@ pub(crate) const DOC_SLOTS: u32 = 2;
 pub const DOC_POOL_FRACTION: f32 = 0.95;
 
 /// The largest `max_context` a load takes: the knob's maximum, or the model's trained context.
-fn context_cap(c: &ModelConfig) -> u32 {
+pub(crate) fn context_cap(c: &ModelConfig) -> u32 {
     let most = larch_records::knob_spec(larch_records::knob_id::MAX_CONTEXT)
         .expect("registered")
         .max as u32;
     most.min(c.ctx_train)
 }
 
+/// The most context a load grows to when the caller leaves it to the load
+/// ([`crate::EngineOptions::context_floor`]): [`context_cap`], and at most
+/// [`DISCRETE_GROWN_CONTEXT`] on CUDA and HIP.
+pub(crate) fn grown_context(c: &ModelConfig, backend: Backend) -> u32 {
+    match backend {
+        Backend::Cuda | Backend::Hip => context_cap(c).min(DISCRETE_GROWN_CONTEXT),
+        _ => context_cap(c),
+    }
+}
+
+/// The most context a CUDA or HIP load grows to by itself. Their decode attention (`attend` in
+/// kernels/src/cuda/ops.cu) sizes its splits from the block table's width: past 64 splits of 512
+/// tokens, each split takes more of a row, so a long row runs on fewer CTAs than at this window
+/// (at 61,440, a 12k-token row on the HD256 tensor-core decode gets 16 instead of 24). A context
+/// the caller sets still goes past it.
+// ponytail: lift once `attend` keeps 512-token splits past 64 of them and a 5070 Ti A/B at the
+// wider window shows no decode loss against this one.
+pub(crate) const DISCRETE_GROWN_CONTEXT: u32 = 32_768;
+
+/// The most context the documents plan takes: [`context_cap`], at most [`DOC_CONTEXT_MAX`].
+fn document_cap(c: &ModelConfig) -> u32 {
+    context_cap(c).min(DOC_CONTEXT_MAX)
+}
+
+/// The most context the documents plan takes on any model: the knob's maximum before it rose to
+/// 1,048,576, and the longest document run checked (Folio at 128k).
+// ponytail: lift once a documents run past 131,072 passes on a large-memory device.
+const DOC_CONTEXT_MAX: u32 = 131_072;
+
 /// The documents plan's `max_context` for a document of `tokens`: with a turn's room rounded up
-/// to a context step, at most [`context_cap`].
+/// to a context step, at most [`document_cap`].
 pub(crate) fn document_context(tokens: u32, c: &ModelConfig) -> u32 {
     let wanted = u64::from(tokens) + u64::from(crate::TURN_ROOM);
     let step = u64::from(crate::DOC_CONTEXT_STEP);
-    wanted.next_multiple_of(step).min(u64::from(context_cap(c))) as u32
+    wanted
+        .next_multiple_of(step)
+        .min(u64::from(document_cap(c))) as u32
 }
 
 /// What the documents plan holds on `before`: the same host-expert plan a load makes
@@ -897,8 +928,8 @@ pub(crate) fn document_fit(
         host_expert_layers_that_fit(before, weights, experts, c, ctx, f, reserve(ctx, s), s, kv)
             .is_some_and(|n| most_host_layers.is_none_or(|most| n <= most))
     };
-    // The steps up to the largest context a load could take, which the last of them is.
-    let top = context_cap(c);
+    // The steps up to the largest context the plan takes, which the last of them is.
+    let top = document_cap(c);
     let steps =
         (1..=top.div_ceil(crate::DOC_CONTEXT_STEP)).map(|k| (k * crate::DOC_CONTEXT_STEP).min(top));
     let max_tokens = (steps.rev().find(|&ctx| fits(ctx, DOC_SLOTS)))
@@ -1009,16 +1040,19 @@ pub(crate) fn fit_seats(
     let block = kv_block_bytes(c, kv);
     let per_ctx = u64::from(max_context).div_ceil(BLOCK_TOKENS as u64);
     let per_pool = u64::from(pool_context.min(max_context)).div_ceil(BLOCK_TOKENS as u64);
-    // Preserve one full context (what the pool keeps of one) and headroom before optional graphs.
+    // Preserve one full context (what the pool keeps of one) and headroom before admitting optional
+    // graphs. A discrete hybrid's peaks for its other seats come after the graphs, before the
+    // streaming pool: on the 5070 Ti, eager decode ran Qwen 4's 4-chat step in 29.1 ms against 16.1
+    // (W4@8 122 against 203 tok/s, free memory 150 MB lower at this fit than after the weights),
+    // while a pool short of the peaks lost W4@4 11.6 % ([`SEAT_PEAK_BLOCKS`]).
+    let one_seat = pool_min(before, c, pool_context, kv_pool_fraction, 1, kv);
     let pool_min = pool_min(before, c, pool_context, kv_pool_fraction, max_seqs, kv);
     // When decode_graphs is on at load; switching it on live reserves them from what is then free.
     // Buckets past the startup seats run eager if max_batch_seqs rises live.
     // ponytail: graph slots sized at load; graph_bucket_max knob if users raise max_batch_seqs live
     let (desired_graph_bytes, arena) = graph_need(before, graph_seats, graphs, arena_held, checks);
-    let graph_room = free
-        .saturating_sub(headroom)
-        .saturating_sub(scratch_bytes)
-        .saturating_sub(pool_min);
+    let room = free.saturating_sub(headroom).saturating_sub(scratch_bytes);
+    let graph_room = room.saturating_sub(one_seat);
     let whole = mapped && (c.arch == Arch::Qwen3Moe || c.arch.hybrid_moe());
     // The floor's one seat is charged at least the measured one-row capture, host layers or not.
     let floor = graphs && graph_seats < max_seqs;
@@ -1031,7 +1065,8 @@ pub(crate) fn fit_seats(
     let graph_arena_bytes = if graph_bytes != 0 { arena } else { 0 };
     // The streaming pool is optional as the graphs are, after them: refused, those steps stay on
     // the CPU path, where a hard reserve would move about two more layers' experts to the host.
-    let stream_room = graph_room
+    let stream_room = room
+        .saturating_sub(pool_min)
         .saturating_sub(graph_arena_bytes)
         .saturating_sub(graph_bytes);
     let stream_pool_bytes = if stream_want <= stream_room {
@@ -1721,6 +1756,41 @@ mod tests {
         assert_eq!(blocks(&before, &c, 16_384, 8), 1024);
     }
 
+    /// The 5070 Ti W4@8 load whose free memory fell 150 MB after its weights: a hybrid's graphs
+    /// come out of its other seats' peak blocks, never out of one full context, and the streaming
+    /// pool still waits for every seat's peak.
+    #[test]
+    fn a_hybrids_graphs_come_before_its_other_seats_peaks() {
+        let c = m35b();
+        let before = card(Backend::Cuda, 15_631_122_432, DeviceProps::CAP_GRAPHS);
+        let (ctx, scratch, seats, f16) = (2560, 69 << 20, 4, DType::F16);
+        let (want, arena) = super::graph_need(&before, seats, true, false, 0);
+        let head = super::headroom(&before, &c, false);
+        let one = super::pool_min(&before, &c, ctx, 0.85, 1, f16);
+        let all = super::pool_min(&before, &c, ctx, 0.85, seats, f16);
+        assert!(want > 0 && one < all);
+        let plan = |free, stream| {
+            let (g, held, mapped) = (true, false, false);
+            fit(
+                &before, free, &c, ctx, 0.85, scratch, seats, g, held, mapped, stream, 0, f16,
+            )
+            .unwrap()
+        };
+        let free = head + scratch + one + arena + want;
+        let p = plan(free, 0);
+        assert_eq!((p.graph_bytes, p.graph_arena_bytes), (want, arena));
+        assert!(
+            u64::from(p.kv_blocks) >= u64::from(ctx).div_ceil(16),
+            "{p:?}"
+        );
+        // A byte less and the graphs give way to the one full context.
+        assert!(plan(free - 1, 0).graph_bytes < want);
+        let pool = 32 << 20;
+        assert_eq!(plan(free + pool, pool).stream_pool_bytes, 0);
+        let peaks = head + scratch + all + arena + want;
+        assert_eq!(plan(peaks + pool, pool).stream_pool_bytes, pool);
+    }
+
     #[test]
     fn expert_residency_keeps_the_hottest_experts_within_the_budget() {
         let mut c = m8b();
@@ -2045,6 +2115,27 @@ mod tests {
         assert_eq!(document_context(u32::MAX - 16_384, &c), 131_072);
         c.ctx_train = 40_960;
         assert_eq!(document_context(126_976, &c), 40_960);
+        // A model trained past 131,072 still stops there: no documents run has gone further.
+        c.ctx_train = 262_144;
+        assert_eq!(document_context(u32::MAX - 16_384, &c), 131_072);
+    }
+
+    /// A context left to the load grows to the model's own, but on CUDA and HIP to 32,768 at most.
+    #[test]
+    fn a_grown_context_stops_at_32k_on_cuda_and_hip() {
+        use super::grown_context;
+        let mut c = m8b();
+        c.ctx_train = 262_144;
+        for (backend, want) in [
+            (Backend::Cuda, 32_768),
+            (Backend::Hip, 32_768),
+            (Backend::Metal, 262_144),
+            (Backend::Cpu, 262_144),
+        ] {
+            assert_eq!(grown_context(&c, backend), want, "{backend:?}");
+        }
+        c.ctx_train = 16_384;
+        assert_eq!(grown_context(&c, Backend::Cuda), 16_384);
     }
 
     /// Where host experts prefill on the CPU, a document the plan could only hold with more host
@@ -2773,7 +2864,7 @@ mod tests {
             before in 0u64..(64 << 30),
             took in 0u64..(32 << 30),
             scratch in 0u64..(1 << 30),
-            ctx in 1u32..=131_072,
+            ctx in 1u32..=1_048_576,
             fraction in 0.30f32..=0.95,
             flags in 0u32..16,
             cpu in any::<bool>(),

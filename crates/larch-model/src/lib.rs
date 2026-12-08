@@ -350,6 +350,12 @@ pub trait Model: Send {
         (0, 0)
     }
 
+    /// Whether it records its routes into the histogram its next load plans from: its steps then
+    /// run eagerly, since a step replayed from a graph records nothing.
+    fn records_routes(&self) -> bool {
+        false
+    }
+
     /// Allocates the streaming pool [`Model::stream_pool_want`] names; `Ok(false)` with none to
     /// allocate. On `Err(KError::Oom)` there is no pool and the steps it would serve stay on the
     /// CPU path; any other error is the device's.

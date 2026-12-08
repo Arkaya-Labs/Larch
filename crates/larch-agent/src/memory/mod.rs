@@ -5,6 +5,7 @@
 pub mod capture;
 pub(crate) mod dates;
 mod index;
+mod links;
 
 use std::{
     fmt,
@@ -17,7 +18,9 @@ use larch::GenParams;
 use serde::{Deserialize, Serialize};
 
 pub(crate) use index::fts_query;
-pub use index::{Hit, RECALL_HITS, Recall, rebuild, recall, recall_with, today};
+pub use index::{
+    Hit, RECALL_HITS, RECALL_TOKENS, Recall, fit, rebuild, recall, recall_with, today,
+};
 
 use crate::{parse::Family, write_atomic};
 

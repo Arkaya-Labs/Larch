@@ -54,9 +54,9 @@ pub struct Options {
 pub fn run(opts: Options, err: &mut impl Write) -> Result<i32> {
     let key = env::var("LARCH_API_KEY").ok().filter(|k| !k.is_empty());
     let mut started = None;
-    let name = match (served(opts.port, key.as_deref())?, &opts.model) {
-        (Some(name), None) => name,
-        (Some(name), Some(model)) => {
+    let (name, context) = match (served(opts.port, key.as_deref())?, &opts.model) {
+        (Some(served), None) => served,
+        (Some((name, context)), Some(model)) => {
             let path = crate::find_model(model)?;
             let wanted = crate::serve::served_name(model, &path, None);
             // The same file by another name (a path here, an Ollama model there) is the same model.
@@ -71,7 +71,7 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<i32> {
                     opts.port
                 );
             }
-            name
+            (name, context)
         }
         (None, None) => bail!(
             "no larch serve on port {}: pass -m with the model to serve (a path, or a name such \
@@ -94,7 +94,7 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<i32> {
             opts.agent
         )?;
     }
-    let mut agent = agent_command(&opts.agent, &base, &name, key.as_deref());
+    let mut agent = agent_command(&opts.agent, &base, &name, context, key.as_deref());
     agent.args(&opts.args);
     let mut agent = match agent.spawn() {
         Ok(agent) => agent,
@@ -127,9 +127,9 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<i32> {
     Ok(status.code().unwrap_or(1))
 }
 
-/// The model `larch serve` on 127.0.0.1:`port` lists, None when nothing listens there. Something
-/// else on the port is an error, never a server to use.
-fn served(port: u16, key: Option<&str>) -> Result<Option<String>> {
+/// The model `larch serve` on 127.0.0.1:`port` lists and its context (0 when unlisted), None when
+/// nothing listens there. Something else on the port is an error, never a server to use.
+fn served(port: u16, key: Option<&str>) -> Result<Option<(String, u32)>> {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let Ok(mut conn) = TcpStream::connect_timeout(&addr, PROBE_TIMEOUT) else {
         return Ok(None);
@@ -152,7 +152,12 @@ fn served(port: u16, key: Option<&str>) -> Result<Option<String>> {
     }
     let id = reply.split_once("\r\n\r\n").and_then(|(head, body)| {
         let json: Value = serde_json::from_str(body).ok()?;
-        let id = json["data"][0]["id"].as_str().map(String::from);
+        let model = &json["data"][0];
+        let context = model["context_length"]
+            .as_u64()
+            .and_then(|c| u32::try_from(c).ok());
+        let context = context.unwrap_or(0);
+        let id = model["id"].as_str().map(|id| (id.to_owned(), context));
         id.filter(|_| head.starts_with("HTTP/1.1 200"))
     });
     match id {
@@ -216,8 +221,10 @@ fn start(
     Ok((guard, server))
 }
 
-/// The command that runs `agent` against the server at `base` serving `name`.
-fn agent_command(agent: &str, base: &str, name: &str, key: Option<&str>) -> Command {
+/// The command that runs `agent` against the server at `base` serving `name` with a `context`-token
+/// context (0: unknown). Each agent is told the context, since it cannot ask: one that assumes its
+/// own (Claude Code 1M for a name it does not know, OpenCode 200k) never compacts in time.
+fn agent_command(agent: &str, base: &str, name: &str, context: u32, key: Option<&str>) -> Command {
     let mut cmd = Command::new(agent);
     match agent {
         // Claude Code as an LLM gateway client, as the top of serve.rs explains:
@@ -229,6 +236,25 @@ fn agent_command(agent: &str, base: &str, name: &str, key: Option<&str>) -> Comm
                 .env("ANTHROPIC_DEFAULT_SONNET_MODEL", name)
                 .env("ANTHROPIC_DEFAULT_HAIKU_MODEL", name)
                 .env("CLAUDE_CODE_ATTRIBUTION_HEADER", "0");
+            // code.claude.com/docs/en/model-config: the window for a model ID it does not know.
+            if context > 0 {
+                cmd.env("CLAUDE_CODE_MAX_CONTEXT_TOKENS", context.to_string());
+                // The user's own cap wins.
+                let cap = match env::var(CLAUDE_OUTPUT).map(|v| v.parse()) {
+                    Ok(Ok(cap)) => cap,
+                    Ok(_) => 32_000,
+                    Err(_) => {
+                        cmd.env(CLAUDE_OUTPUT, claude_output_cap(context).to_string());
+                        claude_output_cap(context)
+                    }
+                };
+                let at = claude_compacts_at(context, cap);
+                if at < CLAUDE_PROMPT {
+                    eprintln!(
+                        "larch: Claude Code compacts at {at} tokens of this {context}-token context, under the up to {CLAUDE_PROMPT} its own prompt and tools take, so it may compact every turn; a larger context (a smaller model, or more free memory) avoids that"
+                    );
+                }
+            }
         }
         // A model provider through Codex's `-c` overrides (codex-rs/utils/cli/src/config_override.rs:
         // dotted keys, TOML values). Codex speaks only the Responses API (`wire_api`'s one value,
@@ -243,11 +269,27 @@ fn agent_command(agent: &str, base: &str, name: &str, key: Option<&str>) -> Comm
             if key.is_some() {
                 cmd.args(set("model_providers.larch.env_key", "LARCH_API_KEY"));
             }
+            // Codex's manual model metadata (developers.openai.com/codex/config-sample), compacting
+            // at four fifths, so the summary has room in the rest.
+            if context > 0 {
+                cmd.args(["-c".into(), format!("model_context_window={context}")]);
+                let compact = context / 5 * 4;
+                cmd.args([
+                    "-c".into(),
+                    format!("model_auto_compact_token_limit={compact}"),
+                ]);
+            }
         }
         // An OpenAI-compatible provider as OpenCode's provider docs configure llama-server
         // (opencode.ai/docs/providers), inline through OPENCODE_CONFIG_CONTENT (opencode.ai/docs/config).
         _ => {
             let mut options = json!({ "baseURL": format!("{base}/v1") });
+            // opencode.ai/docs/models: compaction keeps `output` free of `context`; a quarter
+            // leaves an answer its room.
+            let mut model = json!({ "name": name });
+            if context > 0 {
+                model["limit"] = json!({ "context": context, "output": context / 4 });
+            }
             if let Some(key) = key {
                 options["apiKey"] = json!(key);
             }
@@ -256,7 +298,7 @@ fn agent_command(agent: &str, base: &str, name: &str, key: Option<&str>) -> Comm
                     "npm": "@ai-sdk/openai-compatible",
                     "name": "Larch",
                     "options": options,
-                    "models": { name: { "name": name } },
+                    "models": { name: model },
                 }},
                 "model": format!("larch/{name}"),
             });
@@ -265,6 +307,29 @@ fn agent_command(agent: &str, base: &str, name: &str, key: Option<&str>) -> Comm
     }
     cmd
 }
+
+/// Claude Code's cap on one answer (code.claude.com/docs/en/env-vars).
+const CLAUDE_OUTPUT: &str = "CLAUDE_CODE_MAX_OUTPUT_TOKENS";
+
+/// Claude Code's answer cap for a `context`-token window. It compacts at
+/// [`claude_compacts_at`], and its cap for a model it does not know is 32,000, so a window under
+/// 80,000 compacts before its conversation has room. A quarter of the window gives the rest back,
+/// as OpenCode's `output` does, and 8,192 still leaves a reasoning turn its room.
+fn claude_output_cap(context: u32) -> u32 {
+    (context / 4).clamp(8_192, 32_000)
+}
+
+/// The tokens at which Claude Code compacts a `context`-token window with answer cap `cap`: the
+/// window less min(cap, 20,000) less 13,000. Read from Claude Code 2.1.337's own code on 6 Dec
+/// 2026 (its auto-compact threshold); its docs do not give the formula.
+fn claude_compacts_at(context: u32, cap: u32) -> u32 {
+    context
+        .saturating_sub(cap.min(20_000))
+        .saturating_sub(13_000)
+}
+
+/// The most tokens Claude Code's system prompt and tools take before a conversation starts.
+const CLAUDE_PROMPT: u32 = 20_000;
 
 /// How to install `agent`, from its own install instructions.
 fn install_hint(agent: &str) -> &'static str {
@@ -287,7 +352,7 @@ mod tests {
 
     #[test]
     fn claude_points_every_model_at_the_server() {
-        let cmd = agent_command("claude", "http://127.0.0.1:9", "qwen3.5:9b", None);
+        let cmd = agent_command("claude", "http://127.0.0.1:9", "qwen3.5:9b", 0, None);
         assert_eq!(cmd.get_program(), "claude");
         assert_eq!(
             env_of(&cmd, "ANTHROPIC_BASE_URL").unwrap(),
@@ -299,14 +364,34 @@ mod tests {
             assert_eq!(env_of(&cmd, &var).unwrap(), "qwen3.5:9b");
         }
         assert_eq!(env_of(&cmd, "CLAUDE_CODE_ATTRIBUTION_HEADER").unwrap(), "0");
-        let keyed = agent_command("claude", "http://127.0.0.1:9", "m", Some("k"));
+        assert_eq!(env_of(&cmd, "CLAUDE_CODE_MAX_CONTEXT_TOKENS"), None);
+        let keyed = agent_command("claude", "http://127.0.0.1:9", "m", 32_768, Some("k"));
         assert_eq!(env_of(&keyed, "ANTHROPIC_AUTH_TOKEN").unwrap(), "k");
+        let window = env_of(&keyed, "CLAUDE_CODE_MAX_CONTEXT_TOKENS");
+        assert_eq!(window.as_deref(), Some("32768"));
+        assert_eq!(env_of(&cmd, CLAUDE_OUTPUT), None);
+        let cap = env::var_os(CLAUDE_OUTPUT)
+            .is_none()
+            .then(|| "8192".to_owned());
+        assert_eq!(env_of(&keyed, CLAUDE_OUTPUT), cap);
+        // 61,440 on the 24 GB M5: it compacts at 33,080 tokens, not 28,440; past 128k, its own.
+        assert_eq!(claude_output_cap(61_440), 15_360);
+        assert_eq!(claude_output_cap(1_048_576), 32_000);
+        // 32,768 (a 16 GB card's serve window) compacts under Claude Code's own prompt: warned.
+        assert_eq!(
+            claude_compacts_at(32_768, claude_output_cap(32_768)),
+            11_576
+        );
+        assert_eq!(
+            claude_compacts_at(61_440, claude_output_cap(61_440)),
+            33_080
+        );
     }
 
     #[test]
     fn codex_gets_a_provider_on_its_command_line() {
         let args = |key| {
-            let cmd = agent_command("codex", "http://127.0.0.1:9", "m", key);
+            let cmd = agent_command("codex", "http://127.0.0.1:9", "m", 0, key);
             (cmd.get_args().map(|a| a.to_string_lossy().into_owned())).collect::<Vec<_>>()
         };
         assert_eq!(
@@ -328,11 +413,22 @@ mod tests {
             args(Some("k")).last().unwrap(),
             r#"model_providers.larch.env_key="LARCH_API_KEY""#
         );
+        let cmd = agent_command("codex", "http://127.0.0.1:9", "m", 32_768, None);
+        let args: Vec<_> = (cmd.get_args().map(|a| a.to_string_lossy().into_owned())).collect();
+        assert_eq!(
+            args[args.len() - 4..],
+            [
+                "-c",
+                "model_context_window=32768",
+                "-c",
+                "model_auto_compact_token_limit=26212"
+            ]
+        );
     }
 
     #[test]
     fn opencode_gets_an_inline_provider() {
-        let cmd = agent_command("opencode", "http://127.0.0.1:9", "m", Some("k"));
+        let cmd = agent_command("opencode", "http://127.0.0.1:9", "m", 65_536, Some("k"));
         let config: Value =
             serde_json::from_str(&env_of(&cmd, "OPENCODE_CONFIG_CONTENT").unwrap()).unwrap();
         assert_eq!(config["model"], "larch/m");
@@ -341,6 +437,10 @@ mod tests {
         assert_eq!(larch["options"]["baseURL"], "http://127.0.0.1:9/v1");
         assert_eq!(larch["options"]["apiKey"], "k");
         assert_eq!(larch["models"]["m"]["name"], "m");
+        assert_eq!(
+            larch["models"]["m"]["limit"],
+            json!({"context": 65_536, "output": 16_384})
+        );
     }
 
     /// Reads a request up to the end of its head, as serve does before it answers.
@@ -367,10 +467,11 @@ mod tests {
     #[test]
     fn a_running_server_is_found_and_anything_else_refused() {
         let larch = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n\
-                     {\"object\":\"list\",\"data\":[{\"id\":\"m12\",\"object\":\"model\"}]}";
+                     {\"object\":\"list\",\"data\":[{\"id\":\"m12\",\"object\":\"model\",\
+                     \"context_length\":65536}]}";
         assert_eq!(
-            served(answering(larch), None).unwrap().as_deref(),
-            Some("m12")
+            served(answering(larch), None).unwrap(),
+            Some(("m12".into(), 65_536))
         );
         let other = "HTTP/1.1 404 Not Found\r\n\r\nnope";
         let e = served(answering(other), None).unwrap_err().to_string();

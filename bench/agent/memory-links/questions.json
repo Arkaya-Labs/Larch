@@ -1,0 +1,450 @@
+[
+ {
+  "id": "m01",
+  "kind": "single",
+  "question": "What is my new address?",
+  "value": "41 Alder Street",
+  "answers": [
+   "facts/my-new-address-from-8-june.md:7"
+  ]
+ },
+ {
+  "id": "m02",
+  "kind": "single",
+  "question": "Which company is the van booked with?",
+  "value": "Rapid Removals",
+  "answers": [
+   "daily/2024-05-28.md:1"
+  ]
+ },
+ {
+  "id": "m03",
+  "kind": "single",
+  "question": "Who is my dentist?",
+  "value": "Okafor",
+  "answers": [
+   "facts/the-dentist-is-dr-okafor-at.md:7"
+  ]
+ },
+ {
+  "id": "m04",
+  "kind": "single",
+  "question": "When is the dentist appointment?",
+  "value": "18 June",
+  "answers": [
+   "daily/2024-06-04.md:1"
+  ]
+ },
+ {
+  "id": "m05",
+  "kind": "single",
+  "question": "How much is the rent?",
+  "value": "850",
+  "answers": [
+   "facts/the-rent-is-1-850-usd.md:7"
+  ]
+ },
+ {
+  "id": "m06",
+  "kind": "single",
+  "question": "What deposit did I pay on the lease?",
+  "value": "900",
+  "answers": [
+   "daily/2024-06-11.md:1"
+  ]
+ },
+ {
+  "id": "m07",
+  "kind": "single",
+  "question": "What is the plumber's phone number?",
+  "value": "07700 900417",
+  "answers": [
+   "facts/the-plumber-is-tomasz-nowak-phone.md:7"
+  ]
+ },
+ {
+  "id": "m08",
+  "kind": "single",
+  "question": "How much was the boiler quote in June?",
+  "value": "640",
+  "answers": [
+   "daily/2024-06-18.md:1"
+  ]
+ },
+ {
+  "id": "m09",
+  "kind": "single",
+  "question": "When does my car insurance renew?",
+  "value": "27 June",
+  "answers": [
+   "facts/my-car-insurance-renews-on-27.md:7"
+  ]
+ },
+ {
+  "id": "m10",
+  "kind": "single",
+  "question": "When does my flight to Porto leave?",
+  "value": "09:40",
+  "answers": [
+   "daily/2024-07-02.md:1"
+  ]
+ },
+ {
+  "id": "m11",
+  "kind": "single",
+  "question": "Am I allergic to anything?",
+  "value": "peanut",
+  "answers": [
+   "facts/i-am-vegetarian-and-allergic-to.md:7"
+  ]
+ },
+ {
+  "id": "m12",
+  "kind": "single",
+  "question": "Where does my sister Ines live?",
+  "value": "Rua das Flores",
+  "answers": [
+   "facts/my-sister-ines-lives-at-4.md:7"
+  ]
+ },
+ {
+  "id": "m13",
+  "kind": "single",
+  "question": "Where is the gym timetable?",
+  "value": "gym-times",
+  "answers": [
+   "facts/the-gym-timetable-is-in-health.md:7"
+  ]
+ },
+ {
+  "id": "m14",
+  "kind": "single",
+  "question": "Who is the teacher at parents evening?",
+  "value": "Adeyemi",
+  "answers": [
+   "daily/2024-07-15.md:1"
+  ]
+ },
+ {
+  "id": "m15",
+  "kind": "single",
+  "question": "What was on the Porto packing list last week?",
+  "value": "raincoat",
+  "answers": [
+   "daily/2024-07-20.md:1"
+  ]
+ },
+ {
+  "id": "m16",
+  "kind": "single",
+  "question": "Where is the dinner with Ines?",
+  "value": "Cantina 32",
+  "answers": [
+   "daily/2024-07-20.md:2"
+  ]
+ },
+ {
+  "id": "m17",
+  "kind": "single",
+  "question": "What did I book for the car this week?",
+  "value": "Leith Motors",
+  "answers": [
+   "daily/2024-07-25.md:1"
+  ]
+ },
+ {
+  "id": "m18",
+  "kind": "single",
+  "question": "What did Tomasz say about the boiler in July?",
+  "value": "180",
+  "answers": [
+   "daily/2024-07-09.md:1"
+  ]
+ },
+ {
+  "id": "m19",
+  "kind": "single",
+  "question": "Which car insurance did I choose in June?",
+  "value": "Harbour Mutual",
+  "answers": [
+   "daily/2024-06-27.md:1"
+  ]
+ },
+ {
+  "id": "m20",
+  "kind": "single",
+  "question": "What is the name of the dental practice?",
+  "value": "Leith Walk",
+  "answers": [
+   "facts/the-dentist-is-dr-okafor-at.md:7"
+  ]
+ },
+ {
+  "id": "l01",
+  "kind": "alias",
+  "question": "When is my sister's birthday?",
+  "value": "14 March",
+  "answers": [
+   "facts/ines-born.md:7"
+  ]
+ },
+ {
+  "id": "l02",
+  "kind": "alias",
+  "question": "What does my sister do for a living?",
+  "value": "architect",
+  "answers": [
+   "facts/ines-architect.md:7"
+  ]
+ },
+ {
+  "id": "l03",
+  "kind": "alias",
+  "question": "Who is my sister married to?",
+  "value": "Rui",
+  "answers": [
+   "facts/ines-partner.md:7"
+  ]
+ },
+ {
+  "id": "l04",
+  "kind": "alias",
+  "question": "Which school does my son go to?",
+  "value": "Abbeyhill",
+  "answers": [
+   "facts/leo-primary.md:7"
+  ]
+ },
+ {
+  "id": "l05",
+  "kind": "alias",
+  "question": "What medicine can't my son take?",
+  "value": "penicillin",
+  "answers": [
+   "facts/leo-penicillin.md:7"
+  ]
+ },
+ {
+  "id": "l06",
+  "kind": "alias",
+  "question": "When is my appraisal with my manager?",
+  "value": "12 September",
+  "answers": [
+   "daily/2024-06-28.md:1"
+  ]
+ },
+ {
+  "id": "l07",
+  "kind": "alias",
+  "question": "Which dates did my manager approve for my holiday?",
+  "value": "5 to 16 August",
+  "answers": [
+   "facts/priya-leave.md:7"
+  ]
+ },
+ {
+  "id": "l08",
+  "kind": "alias",
+  "question": "When is our dog's next jab?",
+  "value": "14 October",
+  "answers": [
+   "daily/2024-07-06.md:1"
+  ]
+ },
+ {
+  "id": "l09",
+  "kind": "alias",
+  "question": "What food does our dog eat?",
+  "value": "Lily's Kitchen",
+  "answers": [
+   "facts/biscuit-food.md:7"
+  ]
+ },
+ {
+  "id": "l10",
+  "kind": "alias",
+  "question": "Who is the dog's doctor?",
+  "value": "Moreau",
+  "answers": [
+   "facts/biscuit-vet.md:7"
+  ]
+ },
+ {
+  "id": "l11",
+  "kind": "alias",
+  "question": "What did my GP say about my blood test?",
+  "value": "vitamin D",
+  "answers": [
+   "daily/2024-06-22.md:1"
+  ]
+ },
+ {
+  "id": "l12",
+  "kind": "alias",
+  "question": "What did my dentist recommend?",
+  "value": "six months",
+  "answers": [
+   "daily/2024-06-14.md:1"
+  ]
+ },
+ {
+  "id": "b01",
+  "kind": "bridge",
+  "question": "How do I contact whoever repaired the boiler?",
+  "value": "07700 900417",
+  "answers": [
+   "facts/the-plumber-is-tomasz-nowak-phone.md:7",
+   "daily/2024-06-18.md:2"
+  ]
+ },
+ {
+  "id": "b02",
+  "kind": "bridge",
+  "question": "Who teaches the child who is allergic to penicillin?",
+  "value": "Adeyemi",
+  "answers": [
+   "facts/adeyemi-class.md:7"
+  ]
+ },
+ {
+  "id": "b03",
+  "kind": "bridge",
+  "question": "What time do I need to be in at the office where my manager is?",
+  "value": "08:30",
+  "answers": [
+   "facts/calder-hours.md:7"
+  ]
+ },
+ {
+  "id": "b04",
+  "kind": "bridge",
+  "question": "What is the phone number of the neighbour with the spare key?",
+  "value": "07700 900188",
+  "answers": [
+   "facts/marta-mobile.md:7"
+  ]
+ },
+ {
+  "id": "b05",
+  "kind": "bridge",
+  "question": "How do I reach the agency that handles repairs for the place I pay rent on?",
+  "value": "kenji.ito",
+  "answers": [
+   "facts/kenji-email.md:7"
+  ]
+ },
+ {
+  "id": "b06",
+  "kind": "bridge",
+  "question": "Can I pay by card at the restaurant where I am having dinner with my sister?",
+  "value": "cash",
+  "answers": [
+   "facts/cantina-cash.md:7"
+  ]
+ },
+ {
+  "id": "b07",
+  "kind": "bridge",
+  "question": "What plate is on the vehicle going to Leith Motors?",
+  "value": "SK19 TXV",
+  "answers": [
+   "facts/car-skoda.md:7"
+  ]
+ },
+ {
+  "id": "b08",
+  "kind": "bridge",
+  "question": "Which hotel are we in on the trip with the 09:40 flight?",
+  "value": "Casa Bolhão",
+  "answers": [
+   "facts/porto-stay.md:7"
+  ]
+ },
+ {
+  "id": "s01",
+  "kind": "single",
+  "question": "When are Leo's swimming lessons?",
+  "value": "Wednesday",
+  "answers": [
+   "facts/leo-swimming.md:7"
+  ]
+ },
+ {
+  "id": "s02",
+  "kind": "single",
+  "question": "Who has a spare key?",
+  "value": "Marta",
+  "answers": [
+   "facts/marta-key.md:7"
+  ]
+ },
+ {
+  "id": "s03",
+  "kind": "single",
+  "question": "What is Kenji's email?",
+  "value": "kenji.ito",
+  "answers": [
+   "facts/kenji-email.md:7"
+  ]
+ },
+ {
+  "id": "s04",
+  "kind": "single",
+  "question": "What breed is our dog?",
+  "value": "beagle",
+  "answers": [
+   "facts/biscuit-beagle.md:7"
+  ]
+ },
+ {
+  "id": "h01",
+  "kind": "hub",
+  "question": "Tell me everything I know about my sister.",
+  "value": "",
+  "answers": [
+   "daily/2024-06-12.md:1",
+   "daily/2024-07-09.md:2",
+   "daily/2024-07-20.md:2",
+   "facts/ines-architect.md:7",
+   "facts/ines-born.md:7",
+   "facts/ines-partner.md:7",
+   "facts/my-sister-ines-lives-at-4.md:7"
+  ]
+ },
+ {
+  "id": "h02",
+  "kind": "hub",
+  "question": "Tell me everything about our dog.",
+  "value": "",
+  "answers": [
+   "daily/2024-07-06.md:1",
+   "facts/biscuit-beagle.md:7",
+   "facts/biscuit-food.md:7",
+   "facts/biscuit-vet.md:7"
+  ]
+ },
+ {
+  "id": "h03",
+  "kind": "hub",
+  "question": "What do I know about my son?",
+  "value": "",
+  "answers": [
+   "facts/adeyemi-class.md:7",
+   "facts/leo-nine.md:7",
+   "facts/leo-penicillin.md:7",
+   "facts/leo-primary.md:7",
+   "facts/leo-swimming.md:7"
+  ]
+ },
+ {
+  "id": "h04",
+  "kind": "hub",
+  "question": "What do I know about my manager?",
+  "value": "",
+  "answers": [
+   "daily/2024-06-28.md:1",
+   "facts/priya-leave.md:7",
+   "facts/priya-manager.md:7"
+  ]
+ }
+]

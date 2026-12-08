@@ -6,6 +6,8 @@
 //! write.
 
 use std::{
+    cmp::Reverse,
+    collections::HashMap,
     fs::{self, File},
     io,
     path::{Path, PathBuf},
@@ -15,7 +17,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use serde_json::Value;
 
-use super::{ALL, MemoryError, Source, dates, dir, front_matter, is_slug, lock, read_lossy};
+use super::{ALL, MemoryError, Source, dates, dir, front_matter, is_slug, links, lock, read_lossy};
+use crate::memory::capture::SAID_LINE;
 
 /// One recall result: where the line is, the words around the match, and its BM25 score.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -30,11 +33,36 @@ pub struct Hit {
     pub score: f64,
     /// The row that matched.
     pub source: Source,
+    /// The row is a captured fact's `Said:` line, the user's words after its sentence.
+    #[serde(skip)]
+    pub said: bool,
 }
 
 /// Lines a recall returns when config.toml does not say: the research behind R6 found that
 /// models of 8B lose answers when more retrieved text fills the prompt.
 pub const RECALL_HITS: usize = 5;
+
+/// The recall tool's result budget, in tokens: `tool::truncate` cuts a longer result at 4 bytes a
+/// token, through the JSON, hiding the hits after the cut.
+pub const RECALL_TOKENS: u32 = 1000;
+
+/// The best of `hits` whose JSON array fits `RECALL_TOKENS` with room for a tail, each hit whole,
+/// and how many were left out: a listing's whole lines can be more than the budget.
+pub fn fit(mut hits: Vec<Hit>) -> (Vec<Hit>, usize) {
+    // The tail the tool adds after a fitted array, at most this long.
+    const TAIL: usize = 100;
+    let budget = RECALL_TOKENS as usize * 4 - TAIL;
+    let mut used = 2;
+    let kept = (hits.iter())
+        .take_while(|h| {
+            used += serde_json::to_string(h).map_or(usize::MAX / 2, |j| j.len() + 1);
+            used <= budget
+        })
+        .count();
+    let omitted = hits.len() - kept;
+    hits.truncate(kept);
+    (hits, omitted)
+}
 
 /// What a recall reads and how much it returns.
 #[derive(Clone, Copy, Debug)]
@@ -45,6 +73,10 @@ pub struct Recall<'a> {
     pub hits: usize,
     /// The day a date phrase counts from (`today()`, or a bench's fixed day).
     pub today: i64,
+    /// Lines that mention someone the question names, or a role a line gives them ("my
+    /// sister"), come first; a query that only names them lists all their lines (config.toml's
+    /// `memory_links`, `links::Graph`).
+    pub links: bool,
 }
 
 /// Today in days since 1970, UTC, as the daily notes are named.
@@ -340,12 +372,26 @@ pub(crate) fn fts_query(text: &str) -> String {
     words.join(" OR ")
 }
 
+impl Hit {
+    /// Whether this hit is the line `path`:`line` of `source`, or a captured fact's sentence
+    /// and the `Said:` line right after it, `said` for the other: the same fact, and two of a few
+    /// places on one fact leave out another. Other lines of a fact stay their own, a line written
+    /// below the `Said:` line too.
+    fn is(&self, path: &str, line: u32, source: Source, said: bool) -> bool {
+        self.path == path
+            && (self.line == line
+                || (source == Source::Fact
+                    && ((self.said && self.line == line + 1) || (said && line == self.line + 1))))
+    }
+}
+
 /// The best `RECALL_HITS` lines for `query` over every source, dated from today.
 pub fn recall(data_dir: &Path, query: &str) -> Result<Vec<Hit>, MemoryError> {
     let how = Recall {
         sources: &ALL,
         hits: RECALL_HITS,
         today: today(),
+        links: false,
     };
     recall_with(data_dir, query, how)
 }
@@ -353,7 +399,8 @@ pub fn recall(data_dir: &Path, query: &str) -> Result<Vec<Hit>, MemoryError> {
 /// The best `how.hits` lines for `query` in the rows of `how.sources`, rebuilding the index first
 /// when it is missing or older than the files. A date phrase at the query's start or end keeps
 /// the rows of its days and leaves the search; a phrase alone returns those days' lines, newest
-/// first. A note line found through its keys and its own words counts once.
+/// first. A note line found through its keys and its own words counts once, and so does a fact
+/// found through its sentence and its `Said:` line.
 pub fn recall_with(data_dir: &Path, query: &str, how: Recall) -> Result<Vec<Hit>, MemoryError> {
     if how.hits == 0 || fts_query(query).is_empty() {
         return Ok(Vec::new());
@@ -384,7 +431,8 @@ pub fn recall_with(data_dir: &Path, query: &str, how: Recall) -> Result<Vec<Hit>
             let Some(source) = Source::named(&r.get::<_, String>(4)?) else {
                 continue;
             };
-            if !hits.iter().any(|h| h.path == path && h.line == line) {
+            let said: bool = r.get(5)?;
+            if !hits.iter().any(|h| h.is(&path, line, source, said)) {
                 let (snippet, score) = (r.get(2)?, r.get(3)?);
                 hits.push(Hit {
                     path,
@@ -392,6 +440,7 @@ pub fn recall_with(data_dir: &Path, query: &str, how: Recall) -> Result<Vec<Hit>
                     snippet,
                     score,
                     source,
+                    said,
                 });
             }
         }
@@ -402,23 +451,168 @@ pub fn recall_with(data_dir: &Path, query: &str, how: Recall) -> Result<Vec<Hit>
     if !words.is_empty() {
         take(
             "SELECT path, line, coalesce(note, snippet(lines, 0, '', '', '...', 16)),
-             -bm25(lines), source FROM lines WHERE lines MATCH ?1
-             AND instr(?2, ' ' || source || ' ') > 0 AND (?3 IS NULL OR day BETWEEN ?3 AND ?4)
-             ORDER BY rank, path, line",
-            params![words, sources, from, to],
+             -bm25(lines), source, substr(text, 1, length(?5)) = ?5 FROM lines
+             WHERE lines MATCH ?1 AND instr(?2, ' ' || source || ' ') > 0
+             AND (?3 IS NULL OR day BETWEEN ?3 AND ?4) ORDER BY rank, path, line",
+            params![words, sources, from, to, SAID_LINE],
         )?;
     }
     // The other words of a dated question often name nothing in its days ("what did I do
     // yesterday"): their lines, newest first, fill the hits the words left.
     if range.is_some() {
         take(
-            "SELECT path, line, text, 0.0, source FROM lines
+            "SELECT path, line, text, 0.0, source, substr(text, 1, length(?4)) = ?4 FROM lines
              WHERE instr(?1, ' ' || source || ' ') > 0 AND source != 'key'
              AND day BETWEEN ?2 AND ?3 ORDER BY day DESC, path, line",
-            params![sources, from, to],
+            params![sources, from, to, SAID_LINE],
         )?;
     }
+    // A dated question keeps the days it asked for.
+    if how.links && range.is_none() {
+        return named_first(&conn, query, hits, &sources, how.hits);
+    }
     Ok(hits)
+}
+
+/// The places in a recall kept for the lines the query's other words find best when it names
+/// someone: a person with more lines than places would fill them all and push out a line that
+/// does not say the name ("Flight BA117 leaves at 18:40, booked for him").
+// ponytail: 0 lost plain answers on holdout5; 2 scored as 1 on all six sets; revisit with sets
+// where people have hundreds of lines
+const WORD_PLACES: usize = 1;
+
+/// `hits` with the lines that mention a name or role `query` says first (`links::Graph::said`),
+/// `n` places in all, `WORD_PLACES` of them kept for the lines that name no one the query does
+/// and best match its other words ("train" in "which train does my husband take"); for a query
+/// that only names someone, all their lines up to `MAX_RECALL_HITS`. A person's lines go by
+/// those words' rank over every row, then their place in `hits`, then facts before notes, then
+/// newest first. A line `hits` does not have keeps its whole text as its snippet and a score of
+/// 0. Measured in bench/agent/memory-links/README.md.
+fn named_first(
+    conn: &Connection,
+    query: &str,
+    hits: Vec<Hit>,
+    sources: &str,
+    n: usize,
+) -> Result<Vec<Hit>, MemoryError> {
+    let mut stmt = conn.prepare(
+        "SELECT path, line, text, source, day FROM lines
+         WHERE source IN ('fact', 'daily') AND instr(?1, ' ' || source || ' ') > 0",
+    )?;
+    type Row = (String, u32, String, String, Option<i64>);
+    let rows: Vec<Row> = stmt
+        .query_map([sources], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let graph = links::Graph::of(rows.iter().map(|r| (r.0.as_str(), r.1, r.2.as_str())));
+    let said = graph.said(query);
+    if said.named.is_empty() {
+        return Ok(hits);
+    }
+    let at: HashMap<(&str, u32), &Row> = rows.iter().map(|r| ((r.0.as_str(), r.1), r)).collect();
+    // Every row the other words find, best first: the top `n` alone would leave a person's
+    // other lines in path order, oldest notes first.
+    let mut ranked: Vec<(String, u32)> = Vec::new();
+    let rest = fts_query(&said.rest);
+    if !rest.is_empty() {
+        let mut stmt = conn.prepare(
+            "SELECT path, line FROM lines WHERE lines MATCH ?1
+             AND instr(?2, ' ' || source || ' ') > 0 ORDER BY rank, path, line",
+        )?;
+        for row in stmt.query_map([&rest, sources], |r| Ok((r.get(0)?, r.get(1)?)))? {
+            ranked.push(row?);
+        }
+    }
+    let mut rank: HashMap<&(String, u32), usize> = HashMap::new();
+    for (i, key) in ranked.iter().enumerate() {
+        rank.entry(key).or_insert(i);
+    }
+    let named = graph.lines(&said, |key| {
+        let row = at.get(&(key.0.as_str(), key.1));
+        let daily = row.is_some_and(|r| r.3 == "daily");
+        let day = row.and_then(|r| r.4).unwrap_or(i64::MIN);
+        let line = if daily {
+            -i64::from(key.1)
+        } else {
+            i64::from(key.1)
+        };
+        let plain = hits.iter().position(|h| h.path == key.0 && h.line == key.1);
+        let rank = rank.get(key).copied().unwrap_or(usize::MAX);
+        (rank, plain.unwrap_or(usize::MAX), daily, Reverse(day), line)
+    });
+    // "Everything about my sister" wants all her lines, not a question's few, up to the most
+    // `recall_hits` allows.
+    let places = if said.all {
+        n.max(named.len().min(crate::config::MAX_RECALL_HITS))
+    } else {
+        n
+    };
+    let kind = |p: &str, l: u32| {
+        let row = at.get(&(p, l));
+        let source = row
+            .and_then(|r| Source::named(&r.3))
+            .unwrap_or(Source::Fact);
+        (source, row.is_some_and(|r| r.2.starts_with(SAID_LINE)))
+    };
+    let hit = |p: &str, l: u32| -> Option<Hit> {
+        if let Some(h) = hits.iter().find(|h| h.path == p && h.line == l) {
+            return Some(h.clone());
+        }
+        let (source, said) = kind(p, l);
+        Some(Hit {
+            path: p.to_owned(),
+            line: l,
+            snippet: at.get(&(p, l))?.2.clone(),
+            score: 0.0,
+            source,
+            said,
+        })
+    };
+    let names = |p: &str, l: u32| {
+        let (source, said) = kind(p, l);
+        let probe = Hit {
+            path: p.to_owned(),
+            line: l,
+            snippet: String::new(),
+            score: 0.0,
+            source,
+            said,
+        };
+        (named.iter()).any(|(np, nl)| {
+            let (source, said) = kind(np, *nl);
+            probe.is(np, *nl, source, said)
+        })
+    };
+    let mut kept: Vec<Hit> = Vec::new();
+    for (p, l) in &ranked {
+        if kept.len() == WORD_PLACES {
+            break;
+        }
+        let (source, said) = kind(p, *l);
+        if !names(p, *l) && !kept.iter().any(|k| k.is(p, *l, source, said)) {
+            kept.extend(hit(p, *l));
+        }
+    }
+    let mut out: Vec<Hit> = Vec::with_capacity(places);
+    for (p, l) in &named {
+        if out.len() + kept.len() >= places {
+            break;
+        }
+        let (source, said) = kind(p, *l);
+        if !out.iter().any(|o| o.is(p, *l, source, said)) {
+            out.extend(hit(p, *l));
+        }
+    }
+    for h in kept.into_iter().chain(hits.iter().cloned()) {
+        if out.len() >= places {
+            break;
+        }
+        if !out.iter().any(|o| o.is(&h.path, h.line, h.source, h.said)) {
+            out.push(h);
+        }
+    }
+    Ok(out)
 }
 
 /// The first day a fact's body names, of the facts with the lines that best match `event` ("the
