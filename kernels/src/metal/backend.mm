@@ -90,6 +90,10 @@ struct kernels {
 //   64,256 was within noise of 32,128, and 0 cost 2.6 % MoE decode (M5, 26 Oct).
 // LARCH_METAL_PROFILE (default 0): each dispatch commits alone and its GPU time adds to its kernel's row of a
 //   table printed to stderr at exit. Profiling runs only: the gaps between dispatches are not timed.
+// LARCH_METAL_PROFILE_LOG (default 0, only with LARCH_METAL_PROFILE=1): each profiled dispatch or copy also waits
+//   for its command buffer and prints `larch_disp,<kernel>,<GPU us>` to stderr on the calling thread, so its line
+//   lands in order with the engine's own stderr lines (LARCH_VERIFY_TIME's phase marks) and a tool can split a
+//   step's kernels by phase (draft pass, state copies, the step itself). Profiling runs only.
 // LARCH_METAL_SIMD_KERNELS (default 1): 0 leaves out the simdgroup-matrix prefill kernels (vv_gemm_qs,
 //   vv_mmvq_id_mm_sg, vv_attn_flash_sg), so a GPU without the tensor API takes dequant + vv_gemm, mmvq_id_grouped
 //   and vv_attn.
@@ -138,7 +142,7 @@ struct kernels {
 struct feed {
   bool concurrent = true, commit = true, profile = false, simd_kernels = true, moe_prefetch = true, gdn_wide = true,
        moe_narrow = true, gdn_chunk = true, attn_nax = true, attn_nax_hm = false, moe_nax = true,
-       verify_one_row = false, row_share = false, expert_planes = false;
+       verify_one_row = false, row_share = false, expert_planes = false, profile_log = false;
   uint32_t moe_staged_rows = 0;
 };
 static constexpr uint32_t first_commit = 32, commit_every = 128;
@@ -218,6 +222,7 @@ static larch_status read_feed(feed* f) {
   for (const auto& [name, on] : {std::pair{"LARCH_METAL_CONCURRENT", &f->concurrent},
                                  std::pair{"LARCH_METAL_COMMIT", &f->commit},
                                  std::pair{"LARCH_METAL_PROFILE", &f->profile},
+                                 std::pair{"LARCH_METAL_PROFILE_LOG", &f->profile_log},
                                  std::pair{"LARCH_METAL_SIMD_KERNELS", &f->simd_kernels},
                                  std::pair{"LARCH_METAL_MOE_PREFETCH", &f->moe_prefetch},
                                  std::pair{"LARCH_METAL_GDN_WIDE", &f->gdn_wide},
@@ -796,6 +801,14 @@ static void commit(mtl_stream* s) {
   s->in_cb = 0;
 }
 
+// LARCH_METAL_PROFILE_LOG: waits for the dispatch just committed alone and prints its GPU time (see feed).
+static void log_dispatch(mtl_stream* s, const char* name) {
+  if (!s->dev->fed.profile_log || !s->last) return;
+  [s->last waitUntilCompleted];
+  if (s->last.status != MTLCommandBufferStatusCompleted) return;
+  std::fprintf(stderr, "larch_disp,%s,%.2f\n", name, std::max(0.0, s->last.GPUEndTime - s->last.GPUStartTime) * 1e6);
+}
+
 // Commits the open command buffer, a deferred dequant included: another stream or the host sees the result.
 static void flush(mtl_stream* s) {
   settle(s);
@@ -877,6 +890,7 @@ static void blit(mtl_stream* s, id<MTLBuffer> from, uint64_t from_off, id<MTLBuf
       r.seconds += std::max(0.0, cb.GPUEndTime - cb.GPUStartTime);
     }];
     commit(s);
+    log_dispatch(s, name.c_str());
   }
 }
 
@@ -1105,8 +1119,18 @@ void encode(mtl_stream* s, id<MTLComputePipelineState> pso, std::initializer_lis
           r.calls += 1;
           r.seconds += std::max(0.0, cb.GPUEndTime - cb.GPUStartTime);
         }];
+        commit(s);
+        if (f.profile_log) {
+          std::string name;
+          {
+            std::lock_guard<std::mutex> g(profile_lock);
+            name = pipeline_names()[key];
+          }
+          log_dispatch(s, name.c_str());
+        }
+      } else {
+        commit(s);
       }
-      commit(s);
     } else if (f.commit && s->in_cb >= (s->committed_early ? commit_every : first_commit)) {
       commit(s);
       s->committed_early = true;

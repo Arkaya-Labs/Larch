@@ -151,9 +151,23 @@ fn decodes_as_check(
 /// proposal board on, its host drafts' check rounds and its tables' calibration
 /// (`larch_board,host_rounds=N,greedy=own:labels:mean estimate:kept rate:worst tenth's
 /// gap;history:...,sampled=...`).
-fn verify_time_on() -> bool {
+pub(crate) fn verify_time_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARCH_VERIFY_TIME").is_ok_and(|v| v == "1"))
+}
+
+/// LARCH_VERIFY_TIME=1: marks where each phase of a step begins (`larch_phase,<phase>,<us>` on stderr, us since
+/// the first mark): `sched` (planning, the draft model's passes within it), `prep` (KV moves, state copies and
+/// loads, check starts), `exec` (the step's kernels: the `larch_verify_time` line's wall) and `post` (reading the
+/// step's results and the engine loop up to the next mark). The next `sched`, or `idle` (waiting for a request),
+/// ends the step. So a step's wall time adds up by phase, and with LARCH_METAL_PROFILE_LOG=1 each `larch_disp`
+/// line falls in the phase that ran it.
+fn phase_mark(phase: &str) {
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    if verify_time_on() {
+        let us = EPOCH.get_or_init(Instant::now).elapsed().as_micros();
+        eprintln!("larch_phase,{phase},{us}");
+    }
 }
 
 fn verify_time(plan: &StepPlan, check: bool, wall_ns: u64, gpu_ns: Option<u64>, kv: u64) {
@@ -2775,6 +2789,7 @@ impl Engine {
             && self.drafter_switch.hold_by.is_none()
         {
             self.sh.watch.idle();
+            phase_mark("idle");
             let message = self
                 .sh
                 .inbox
@@ -5004,6 +5019,7 @@ impl Engine {
             self.sh.watch.begin(self.sh.now());
         }
         self.ab_boundary();
+        phase_mark("sched");
         let start = self.sh.now();
         // What the unit cache holds, for the plan's image rules (`Scheduler::image_chunk`).
         match self.loaded.as_ref().and_then(|l| l.vision.as_ref()) {
@@ -5048,6 +5064,7 @@ impl Engine {
             }
             None => self.sched.schedule_with(&lim, start, None),
         };
+        phase_mark("prep");
         self.watch_pressure(&plan, start);
         // The plan's reclaims reach the ring before anything below can fail, so no span ever names
         // a ReclaimEvent that was not written.
@@ -5164,6 +5181,7 @@ impl Engine {
         let as_check = self.decodes_as_check(&plan);
         let treed =
             (plan.prefill.iter()).any(|p| self.sched.req(p.0).is_some_and(|r| !r.tree.is_empty()));
+        phase_mark("exec");
         let wall = Instant::now();
         let ran = match self.execute(&plan) {
             // A backend without the check kernels: the model refused the step before any op, so
@@ -5196,6 +5214,7 @@ impl Engine {
             r => r,
         };
         let (gpu_ns, kv_tokens, replayed, captured) = ran?;
+        phase_mark("post");
         if self.failed() {
             return Ok(());
         }
@@ -5272,13 +5291,15 @@ impl Engine {
                 .collect::<Vec<_>>()
                 .join(";");
             eprintln!(
-                "larch_guesses,rounds={},tried={},kept={},draft_us={},unguessed={unguessed},tree_rounds={},off_path={}",
+                "larch_guesses,rounds={},tried={},kept={},draft_us={},unguessed={unguessed},tree_rounds={},off_path={},price_drafted={},price_kept={}",
                 t.guess_rounds,
                 t.guesses_tried,
                 t.guesses_kept,
                 plan.draft_ns / 1000,
                 t.tree_rounds,
-                t.off_path
+                t.off_path,
+                t.price_drafted,
+                t.price_kept.map(|n| n.to_string()).join(";")
             );
             // Each table's labels, mean estimate, kept rate and worst tenth's gap, by source.
             if self.sched.board {

@@ -1053,6 +1053,12 @@ pub(crate) struct Totals {
     pub(crate) guess_k: [u64; MAX_GUESSES as usize + 1],
     /// Decode rows that checked no guess, by why ([`Unguessed`] as the index).
     pub(crate) unguessed: [u64; Unguessed::ALL.len()],
+    /// LARCH_VERIFY_TIME: drafted chains the price rule then checked none of, and of those whose
+    /// next tokens came in ([`Scheduler::price_audit`]), how many by the count of the chain's
+    /// first tokens the sequence then made (0 to [`MAX_GUESSES`]): what a check of the whole
+    /// chain would have kept.
+    pub(crate) price_drafted: u64,
+    pub(crate) price_kept: [u64; MAX_GUESSES as usize + 1],
 }
 
 /// Why a decode row checked no guess, the first reason that held ([`Scheduler::guess`]).
@@ -1206,6 +1212,12 @@ pub(crate) struct Scheduler {
     pub(crate) boards: [Board; 2],
     /// The board's chance of each of [`Self::draft`] where the check is the host draft alone.
     host_chances: Vec<f32>,
+    /// LARCH_VERIFY_TIME: each sequence's drafted chains the price rule checked none of, by the
+    /// token count they follow, until its tokens show what a check would have kept
+    /// ([`Totals::price_kept`]).
+    price_audit: HashMap<u64, Vec<(usize, Vec<u32>)>>,
+    /// Whether [`Self::price_audit`] keeps chains (LARCH_VERIFY_TIME=1).
+    pub(crate) audit_price: bool,
     /// The fewest guesses a tree takes where its sequence may take them (tests: a tiny random
     /// drafter's low acceptance keeps its checks to one guess, which branch nowhere).
     #[cfg(test)]
@@ -1364,6 +1376,8 @@ impl Scheduler {
             board: guess_board() && !guess_pool(),
             boards: Default::default(),
             host_chances: Vec::new(),
+            price_audit: HashMap::new(),
+            audit_price: crate::engine::verify_time_on(),
             #[cfg(test)]
             tree_min: 0,
             guess_max: 0,
@@ -3115,6 +3129,7 @@ impl Scheduler {
         plan: &mut StepPlan,
         mut d: Option<&mut (dyn Drafter + '_)>,
     ) -> usize {
+        self.settle_price_audit(id);
         let max = match self.barred(id, room, plan) {
             Ok(max) => max,
             Err(why) => {
@@ -3180,6 +3195,13 @@ impl Scheduler {
                     plan.explore,
                 ),
             };
+            if k == 0 && got > 0 && !probe && self.audit_price {
+                let r = &self.reqs[&id];
+                let chain = self.draft[..got].to_vec();
+                let at = r.seq.tokens.len();
+                self.tot.price_drafted += 1;
+                self.price_audit.entry(id).or_default().push((at, chain));
+            }
             // The host draft in the draft model's place where it expects more.
             if host && !probe {
                 let draft = match self.draft_conf.is_empty() {
@@ -3195,6 +3217,32 @@ impl Scheduler {
             }
         }
         self.take(id, k, why, a, plan)
+    }
+
+    /// Counts request `id`'s priced-out chains ([`Self::price_audit`]) whose kept count its tokens
+    /// now settle: the first token that differs, or the whole chain made. Under a check or after
+    /// its request left, a chain waits or goes uncounted.
+    fn settle_price_audit(&mut self, id: u64) {
+        let Some(list) = self.price_audit.get_mut(&id) else {
+            return;
+        };
+        let Some(r) = self.reqs.get(&id) else {
+            self.price_audit.remove(&id);
+            return;
+        };
+        let made = &r.seq.tokens[..r.seq.tokens.len() - r.guesses];
+        list.retain(|(at, chain)| {
+            let seen = made.get(*at..).unwrap_or(&[]);
+            let same = chain.iter().zip(seen).take_while(|(a, b)| a == b).count();
+            let settled = same < seen.len().min(chain.len()) || seen.len() >= chain.len();
+            if settled {
+                self.tot.price_kept[same.min(MAX_GUESSES as usize)] += 1;
+            }
+            !settled
+        });
+        if list.is_empty() {
+            self.price_audit.remove(&id);
+        }
     }
 
     /// Drafts decoding request `id`'s host draft onto the board ([`Req::host`]), up to `max` text
@@ -8507,6 +8555,54 @@ mod tests {
             let price = s.tot.unguessed[Unguessed::Price as usize];
             assert_eq!(price, 1 - drafts as u64, "{pass}");
         }
+    }
+
+    /// Proposes `chain` with no confidence in any of it, so the price rule checks none.
+    struct Unsure(Vec<u32>);
+
+    impl Drafter for Unsure {
+        fn propose(&mut self, _: u64, _: Namespace, _: &[u32], _: usize, _: &mut Vec<u32>) {}
+
+        fn propose_scored(
+            &mut self,
+            _: u64,
+            _: Namespace,
+            _: &[u32],
+            max: usize,
+            out: &mut Vec<u32>,
+            conf: &mut Vec<f32>,
+        ) -> bool {
+            out.extend(self.0.iter().take(max));
+            conf.extend(std::iter::repeat_n(0.0, out.len()));
+            true
+        }
+    }
+
+    /// A drafted chain the price rule checks none of counts, once the sequence's next tokens
+    /// come in, by how many of its first tokens they match: what checking it would have kept.
+    #[test]
+    fn a_priced_out_chain_counts_what_it_would_have_kept() {
+        let mut s = Scheduler::new(256);
+        (s.guess_max, s.drafter, s.audit_price) = (4, Box::new(GuessRight), true);
+        s.costs = Costs::fixed(|d, g| 1.0 + 0.25 * (d + g) as f64);
+        let limits = lim(Policy::DecodeFirst, 8, 64, 0.95);
+        let (r, _rx, _) = req(1, vec![5; 3], 6, 0);
+        s.admit(r);
+        let plan = s.schedule(&limits, 1);
+        complete_right(&mut s, &plan, 1);
+        // Every token made is 1: the chain's first two match, its third does not.
+        let mut d = Unsure(vec![1, 1, 2, 1]);
+        for t in 2..5 {
+            let plan = s.schedule_with(&limits, t, Some(&mut d));
+            assert_eq!(plan.guessed, 0);
+            complete_right(&mut s, &plan, t);
+        }
+        assert_eq!(s.tot.price_drafted, 3);
+        // The next plan settles what the tokens show: the first chain's third token differs; the
+        // later two match all that came after them so far, and wait.
+        s.settle_price_audit(1);
+        assert_eq!(s.tot.price_kept[2], 1, "{:?}", s.tot.price_kept);
+        assert_eq!(s.tot.price_kept.iter().sum::<u64>(), 1);
     }
 
     /// Drafts ahead: records each pass's asks (id, tokens, max) and answers a scored proposal
