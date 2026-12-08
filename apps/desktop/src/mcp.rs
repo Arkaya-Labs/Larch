@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use larch_app::contract::{McpServer, McpTransport};
+use larch_app::contract::{McpServer, McpServerStatus, McpTransport};
 use serde_json::{Value, json};
 
 /// Past this many tools from enabled servers the tab warns: in the phase 0 bench each extra tool
@@ -299,6 +299,79 @@ pub fn suggested() -> Vec<Card> {
     .iter()
     .map(card)
     .collect()
+}
+
+/// An app the tools page connects in one click ("Connect an app"): a remote server whose sign-in
+/// works with Larch's as it is (OAuth with dynamic client registration). It names its MCP Registry
+/// entry, not an endpoint: the click looks the entry up and installs it as that entry's card
+/// would, so the registry gives the URL, as it does for any other card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Preset {
+    /// The name its tile shows.
+    pub name: &'static str,
+    /// What it is for, in one line.
+    pub purpose: &'static str,
+    /// Its MCP Registry name (`server.name`), looked up when the user clicks Connect.
+    pub registry: &'static str,
+    /// Its read tool that lists items (a search), as the server names it.
+    pub lists: &'static str,
+    /// Its read tool that reads one item, as the server names it.
+    pub reads: &'static str,
+}
+
+/// The "Connect an app" row: Notion's own server, whose sign-in Larch's OAuth (dynamic client
+/// registration) completed for testers who trusted it in tasks.
+// ponytail: no mail, calendar or file app: no registry server for Gmail, Google Calendar, Google
+// Drive or Outlook signs in with Larch's sign-in as it is (Google's and Microsoft's sign-in
+// services register no client on the fly, and the hosted gateways were not verified). Add one when
+// such a server is checked end to end, or once Larch has its own Google or Microsoft sign-in client.
+pub const PRESETS: &[Preset] = &[Preset {
+    name: "Notion",
+    purpose: "Your Notion pages and databases: search them and read a page.",
+    registry: "com.notion/mcp",
+    lists: "notion-search",
+    reads: "notion-fetch",
+}];
+
+/// The server `preset` installs: its entry among `entries` (a registry search's), planned as that
+/// entry's card with no answers, under the preset's name. One click shows no install form, so a
+/// preset only connects to a remote server that asks for nothing but its sign-in; anything else
+/// is refused with a sentence for the user, and nothing is installed.
+pub fn preset_plan(
+    preset: &Preset,
+    entries: &[Value],
+    taken: &[String],
+) -> Result<McpServer, String> {
+    let name = preset.name;
+    let entry = entries
+        .iter()
+        .find(|e| {
+            let server = if e["server"].is_object() {
+                &e["server"]
+            } else {
+                *e
+            };
+            server["name"] == preset.registry
+        })
+        .ok_or_else(|| {
+            format!("{name} is not in the MCP Registry right now, so nothing was installed. Try again later, or search for it below.")
+        })?;
+    // Named as its tile is: Notion's entry has no title, and its card would name it "mcp".
+    let c = Card {
+        title: name.to_owned(),
+        ..card(entry)
+    };
+    let option = (c.options.iter())
+        .find(|o| o.supported && matches!(o.kind, OptionKind::Remote { .. }))
+        .ok_or_else(|| {
+            format!("{name}'s entry in the MCP Registry has no remote server this app can connect to, so nothing was installed. Search for it below to see what it offers.")
+        })?;
+    plan(&c, option, &BTreeMap::new(), taken).map_err(|missing| {
+        format!(
+            "{name} now asks for more than a sign-in ({}), so nothing was installed. Search for it below to fill that in.",
+            missing.join(" ")
+        )
+    })
 }
 
 /// A short, unique id for a new server: lower-case letters, digits and `-`.
@@ -601,6 +674,15 @@ pub fn describe(transport: &McpTransport, secrets: &[String]) -> String {
             format!("Runs on this computer: {env}{}", cmd.join(" "))
         }
     }
+}
+
+/// The outside tools a new chat takes: those of each server that is on and connected, but those
+/// no chat takes (`left_out`), which add no wrong pick. What [`tool_warning`] counts.
+pub fn chat_tool_count(servers: &[McpServerStatus]) -> usize {
+    (servers.iter())
+        .filter(|x| x.enabled && x.status == "connected")
+        .map(|x| x.tools.iter().filter(|t| t.left_out.is_none()).count())
+        .sum()
 }
 
 /// The tab's warning for this many tools from enabled servers.
@@ -958,6 +1040,166 @@ mod tests {
         assert_eq!(tool_warning(10), None);
         assert!(tool_warning(11).unwrap().contains("11 outside tools"));
         assert!(tool_warning(31).unwrap().contains("far more often"));
+    }
+
+    /// A preset of these tests' own, so they hold whatever `PRESETS` ships (an empty list too).
+    const NOTES: Preset = Preset {
+        name: "Notes",
+        purpose: "Synthetic notes.",
+        registry: "io.example/notes",
+        lists: "search",
+        reads: "fetch",
+    };
+
+    /// A connected-or-not server as `Hub::list` shows it, with `tools` tools.
+    fn status(source: &str, state: &str, tools: usize) -> McpServerStatus {
+        McpServerStatus {
+            id: server_id(source, &[]),
+            name: source.into(),
+            source: source.into(),
+            transport: McpTransport::Http {
+                url: "https://notes.example/mcp".into(),
+                headers: BTreeMap::new(),
+            },
+            enabled: true,
+            trusted: false,
+            status: state.into(),
+            tools: (0..tools)
+                .map(|i| larch_app::contract::McpToolInfo {
+                    name: format!("tool-{i}"),
+                    description: String::new(),
+                    read_only: true,
+                    left_out: None,
+                })
+                .collect(),
+            error: None,
+            signed_in: state == "connected",
+            can_sign_in: true,
+            signing: false,
+        }
+    }
+
+    /// One click installs the preset's registry entry as its card would: the remote the registry
+    /// gives (not the SSE one before it, nor its package), on and untrusted, under a free id; a
+    /// header's value is sent but never shown.
+    #[test]
+    fn a_preset_installs_its_registry_remote_untrusted_with_values_hidden() {
+        let entry = json!({"server": {"name": "io.example/notes", "title": "Notes",
+            "remotes": [{"type": "sse", "url": "https://notes.example/sse"},
+                {"type": "streamable-http", "url": "https://notes.example/mcp",
+                 "headers": [{"name": "X-Notes-Key", "value": "synthetic-key-123", "isSecret": true}]}],
+            "packages": [{"registryType": "npm", "identifier": "notes-mcp", "version": "1.0.0",
+                "transport": {"type": "stdio"}}]}});
+        let near = json!({"server": {"name": "io.example/notes-extra",
+            "remotes": [{"type": "streamable-http", "url": "https://extra.example/mcp"}]}});
+        let s = preset_plan(&NOTES, &[near, entry], &["notes".into()]).unwrap();
+        assert_eq!(
+            s.transport,
+            McpTransport::Http {
+                url: "https://notes.example/mcp".into(),
+                headers: BTreeMap::from([("X-Notes-Key".into(), "synthetic-key-123".into())]),
+            }
+        );
+        assert_eq!(
+            (s.id.as_str(), s.source.as_str()),
+            ("notes-2", "io.example/notes")
+        );
+        assert!(s.enabled && !s.trusted);
+        let shown = describe(&s.transport, &[]);
+        assert_eq!(
+            shown,
+            "Connects to https://notes.example/mcp with headers X-Notes-Key"
+        );
+    }
+
+    /// A preset whose entry is missing, runs only a program here, or now asks for a key installs
+    /// nothing, and says why in a sentence.
+    #[test]
+    fn a_preset_missing_from_the_registry_or_asking_more_installs_nothing() {
+        let err = preset_plan(&NOTES, &[], &[]).unwrap_err();
+        assert_eq!(
+            err,
+            "Notes is not in the MCP Registry right now, so nothing was installed. Try again later, or search for it below."
+        );
+        // A name that only starts like the preset's is another server.
+        let near = json!({"server": {"name": "io.example/notes-extra",
+            "remotes": [{"type": "streamable-http", "url": "https://extra.example/mcp"}]}});
+        assert_eq!(preset_plan(&NOTES, &[near], &[]).unwrap_err(), err);
+        let local = json!({"server": {"name": "io.example/notes", "packages": [{"registryType": "npm",
+            "identifier": "notes-mcp", "transport": {"type": "stdio"}}]}});
+        let refused = preset_plan(&NOTES, &[local], &[]).unwrap_err();
+        assert!(
+            refused.contains("no remote server") && refused.contains("nothing was installed"),
+            "{refused}"
+        );
+        let keyed = json!({"server": {"name": "io.example/notes", "remotes": [{"type": "streamable-http",
+            "url": "https://notes.example/mcp",
+            "headers": [{"name": "Authorization", "isRequired": true, "isSecret": true}]}]}});
+        let asks = preset_plan(&NOTES, &[keyed], &[]).unwrap_err();
+        assert!(
+            asks.contains("(Authorization is required.)") && asks.contains("nothing was installed"),
+            "{asks}"
+        );
+    }
+
+    /// A preset's server counts toward the tool warning as any other: past 10 tools on, it warns.
+    #[test]
+    fn a_connected_presets_tools_count_toward_the_tool_warning() {
+        let other = status("io.example/other", "connected", 4);
+        assert_eq!(
+            tool_warning(chat_tool_count(std::slice::from_ref(&other))),
+            None
+        );
+        let mut notes = status(NOTES.registry, "connected", 8);
+        let count = chat_tool_count(&[notes.clone(), other.clone()]);
+        assert_eq!(count, 12);
+        assert!(
+            tool_warning(count).unwrap().contains("12 outside tools"),
+            "{count}"
+        );
+        // Tools no chat takes add no wrong pick; a server still signing in has none yet.
+        notes.tools[0].left_out = Some("its schema is too big".into());
+        assert_eq!(chat_tool_count(&[notes.clone(), other.clone()]), 11);
+        let waiting = status(NOTES.registry, "needs-sign-in", 8);
+        assert_eq!(chat_tool_count(&[waiting, other]), 4);
+    }
+
+    /// The shipped presets name registry entries, never an endpoint, each once, and Notion's
+    /// resolves to the Streamable HTTP remote its entry gives (shaped as /v0/servers returned it on
+    /// 2026-12-08: that remote, then an SSE one).
+    #[test]
+    fn the_shipped_presets_resolve_through_the_registry() {
+        for (i, p) in PRESETS.iter().enumerate() {
+            assert!(
+                p.registry.contains('/') && !p.registry.contains("://"),
+                "{p:?}"
+            );
+            assert!(!p.purpose.is_empty() && p.lists != p.reads, "{p:?}");
+            assert!(
+                PRESETS[..i].iter().all(|q| q.registry != p.registry),
+                "{p:?}"
+            );
+        }
+        let notion = PRESETS.iter().find(|p| p.registry == "com.notion/mcp");
+        let Some(notion) = notion else { return };
+        let entry = json!({"server": {"$schema": "https://static.modelcontextprotocol.io/schemas/2025-09-29/server.schema.json",
+            "name": "com.notion/mcp", "version": "1.2.0",
+            "description": "Notion's official MCP server: search, read, and update your Notion workspace from AI tools",
+            "remotes": [{"type": "streamable-http", "url": "https://mcp.notion.com/mcp"},
+                {"type": "sse", "url": "https://mcp.notion.com/sse"}]},
+            "_meta": {"io.modelcontextprotocol.registry/official": {"status": "active", "isLatest": true}}});
+        let s = preset_plan(notion, &[entry], &[]).unwrap();
+        assert_eq!(
+            s.transport,
+            McpTransport::Http {
+                url: "https://mcp.notion.com/mcp".into(),
+                headers: BTreeMap::new(),
+            }
+        );
+        assert_eq!(
+            (s.id.as_str(), s.name.as_str(), s.source.as_str()),
+            ("notion", "Notion", "com.notion/mcp")
+        );
     }
 
     #[test]

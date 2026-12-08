@@ -622,6 +622,8 @@ pub struct Mcp {
     pub signing: HashMap<String, (McpSignIn, bool)>,
     /// The server whose "Trust in tasks" waits for the user to confirm what it unlocks.
     pub trusting: Option<String>,
+    /// "Connect an app" presets being looked up and installed, by registry name.
+    pub connecting: HashSet<&'static str>,
 }
 
 /// Hugging Face search and what is known of each repo.
@@ -2899,6 +2901,42 @@ impl Ecl {
                 self.mcp_add(server, format!("{name} is added and on."), cx);
             }
         }
+    }
+
+    /// "Connect an app": looks preset `i` up in the MCP Registry, installs it as its card would
+    /// (on, untrusted), then starts its sign-in, whose panel opens on the server's row. When the
+    /// registry no longer offers it as a remote that needs only a sign-in, nothing is installed
+    /// and a toast says why (`crate::mcp::preset_plan`).
+    pub fn mcp_connect(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some(&preset) = crate::mcp::PRESETS.get(i) else {
+            return;
+        };
+        if !self.mcp.connecting.insert(preset.registry) {
+            return;
+        }
+        let taken = self.mcp_taken();
+        self.try_call(
+            cx,
+            move |c| {
+                // Its full name finds it: the registry's search matches names.
+                let found = c.mcp_search(preset.registry, None)?;
+                let server = crate::mcp::preset_plan(&preset, &found.servers, &taken)?;
+                let id = server.id.clone();
+                c.mcp_add(server)?;
+                Ok(id)
+            },
+            move |s, id, cx| {
+                s.mcp.connecting.remove(preset.registry);
+                s.mcp_refresh(cx);
+                s.mcp_sign_in(id, cx);
+            },
+            move |s, e, cx| {
+                s.mcp.connecting.remove(preset.registry);
+                s.say(e);
+                s.mcp_refresh(cx);
+            },
+        );
+        cx.notify();
     }
 
     fn mcp_add(&mut self, server: McpServer, done: String, cx: &mut Context<Self>) {

@@ -78,7 +78,9 @@ reports why instead.
 ## MCP servers
 
 Add servers in the app under **Tools > Other apps**, or in the agent's `config.toml`. Larch supports
-servers over stdio and HTTP, including servers that sign in with OAuth.
+servers over stdio and HTTP, including servers that sign in with OAuth. **Connect an app** at the
+top of that page installs an app's own server from the MCP registry in one click and opens its
+sign-in; it starts untrusted, so tasks that run without you can't use it until you trust it.
 
 An MCP tool's arguments go to that server. A remote server sees what the model sends it, so only
 add servers you trust.
