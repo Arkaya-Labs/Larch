@@ -212,7 +212,8 @@ fn reference(
         block_table: &[],
         table_width: 0,
         decode_lens: &[],
-        pool: None,
+        prefill_q_start: &[],
+        prefill_q_len: &[],
     };
     m.host_rows(&s, &host).unwrap();
     m.forward_embeds(&s, &batch, Some(&state), &pool, &out, None, &[run])

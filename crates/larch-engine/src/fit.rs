@@ -210,17 +210,18 @@ fn seat_tokens(max_context: u32) -> u32 {
 }
 
 /// The context the KV floor prices for `slots` state slots of a model planned down to `floor`:
-/// `max_context`, or on Metal for a hybrid's slots past the floor, [`seat_tokens`] each.
+/// `pool_context` (what the pool keeps of one `max_context` sequence, all of it unless its history
+/// may go to the SSD), or on Metal for a hybrid's slots past the floor, [`seat_tokens`] each.
 pub(crate) fn seat_context(
     before: &DeviceProps,
     hybrid: bool,
-    max_context: u32,
+    (max_context, pool_context): (u32, u32),
     slots: u32,
     floor: u32,
 ) -> u32 {
     match before.backend == Backend::Metal && hybrid && slots > floor {
-        true => max_context.max(slots.saturating_mul(seat_tokens(max_context))),
-        false => max_context,
+        true => pool_context.max(slots.saturating_mul(seat_tokens(max_context))),
+        false => pool_context,
     }
 }
 
@@ -946,23 +947,37 @@ pub(crate) fn fit(
 ) -> Result<FitPlan, LoadError> {
     let (ctx, f, s) = (max_context, kv_pool_fraction, scratch_bytes);
     let (held, w) = (arena_held, stream_want);
+    let seats = (max_seqs, max_seqs);
     fit_seats(
-        before, free, c, ctx, f, s, max_seqs, max_seqs, graphs, held, mapped, w, checks, kv,
+        before,
+        free,
+        c,
+        (ctx, ctx),
+        f,
+        s,
+        seats,
+        graphs,
+        held,
+        mapped,
+        w,
+        checks,
+        kv,
     )
 }
 
 /// [`fit`] with decode graphs for `graph_seats` seats beside the KV pool's `max_seqs`: the gate's
 /// floor ([`crate::engine`]'s `gated_plan`) plans one seat's capture where all of them do not fit.
+/// `pool_context` is the context the pool must hold whole, `max_context` or less where a long
+/// sequence's history pages may go to the SSD ([`crate::engine`]'s `pool_context`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fit_seats(
     before: &DeviceProps,
     free: u64,
     c: &ModelConfig,
-    max_context: u32,
+    (max_context, pool_context): (u32, u32),
     kv_pool_fraction: f32,
     scratch_bytes: u64,
-    max_seqs: u32,
-    graph_seats: u32,
+    (max_seqs, graph_seats): (u32, u32),
     graphs: bool,
     arena_held: bool,
     mapped: bool,
@@ -970,14 +985,15 @@ pub(crate) fn fit_seats(
     checks: u32,
     kv: DType,
 ) -> Result<FitPlan, LoadError> {
-    if max_context == 0 {
+    if max_context == 0 || pool_context == 0 {
         return Err(LoadError::Backend(KError::InvalidArg.code()));
     }
     let headroom = headroom(before, c, mapped);
     let block = kv_block_bytes(c, kv);
     let per_ctx = u64::from(max_context).div_ceil(BLOCK_TOKENS as u64);
-    // Preserve one full context and headroom before admitting optional graphs.
-    let pool_min = pool_min(before, c, max_context, kv_pool_fraction, max_seqs, kv);
+    let per_pool = u64::from(pool_context.min(max_context)).div_ceil(BLOCK_TOKENS as u64);
+    // Preserve one full context (what the pool keeps of one) and headroom before optional graphs.
+    let pool_min = pool_min(before, c, pool_context, kv_pool_fraction, max_seqs, kv);
     // When decode_graphs is on at load; switching it on live reserves them from what is then free.
     // Buckets past the startup seats run eager if max_batch_seqs rises live.
     // ponytail: graph slots sized at load; graph_bucket_max knob if users raise max_batch_seqs live
@@ -1013,7 +1029,7 @@ pub(crate) fn fit_seats(
     if before.backend == Backend::Cpu {
         blocks = blocks.min(per_ctx * u64::from(max_seqs));
     }
-    if blocks < per_ctx {
+    if blocks < per_pool {
         return Err(LoadError::DoesNotFit {
             need: model_bytes + fixed + pool_min,
             have: before.vram_free,
@@ -1028,7 +1044,8 @@ pub(crate) fn fit_seats(
         headroom_bytes: headroom,
         kv_block_bytes: block,
         kv_blocks: blocks as u32,
-        max_seqs_fit: (blocks / per_ctx) as u32,
+        // One sequence of `max_context` at least: the pool holds it whole, or pages its history.
+        max_seqs_fit: (blocks / per_ctx).max(1) as u32,
         graph_floor: floor && graph_bytes != 0,
     })
 }
@@ -1402,6 +1419,70 @@ mod tests {
         }
     }
 
+    /// A load whose history pages may go to the SSD keeps in its pool only what one sequence of
+    /// its window holds there (its first and newest pages, a step's rows, the page store), so a
+    /// window past the pool fits, for one sequence, where the pool holds that much and not less.
+    #[test]
+    fn a_paged_window_fits_past_its_pool() {
+        use crate::engine::{pages_on, pool_context};
+        use larch_model::PageSpec;
+        // m18's: 129 first pages, 13 KV layers a block, 2 x top 512 x 10 sparse layers of cache,
+        // 3 index groups, 4 positions a pooled key.
+        let spec = PageSpec {
+            first_pages: 129,
+            last_pages: 64,
+            cells_per_block: 13,
+            cache_cells: 10_240,
+            plane_groups: 3,
+            ghosts_per_cell: 4,
+        };
+        assert_eq!(pages_on(Some(spec), Backend::Cuda, DType::F16, false), None);
+        assert_eq!(
+            pages_on(Some(spec), Backend::Metal, DType::Q8_0, false),
+            None
+        );
+        assert_eq!(pages_on(Some(spec), Backend::Metal, DType::F16, true), None);
+        let on = pages_on(Some(spec), Backend::Metal, DType::F16, false);
+        assert_eq!(on, Some(spec));
+        assert_eq!(pool_context(None, 262_144, 512), 262_144);
+        // 16,384 pages: a cache of 16,384 cells (1,261 blocks) and 4,096 x 3 pooled keys (946).
+        let pool = pool_context(on, 262_144, 512);
+        assert_eq!(pool, (129 + 64 + 33 + 1_261 + 946) * 16);
+        assert_eq!(pool_context(on, 8192, 512), 8192);
+        let c = m8b();
+        let before = card(Backend::Metal, 8 << 30, DeviceProps::CAP_UNIFIED);
+        let need = super::serving_need(&before, &c, pool, 0.85, 1 << 20, false, 1, DType::F16);
+        let at = |free, contexts| {
+            super::fit_seats(
+                &before,
+                free,
+                &c,
+                contexts,
+                0.85,
+                1 << 20,
+                (1, 1),
+                false,
+                true,
+                false,
+                0,
+                0,
+                DType::F16,
+            )
+        };
+        let p = at(need, (131_072, pool)).unwrap();
+        assert!(p.kv_blocks < 131_072 / 16 && p.max_seqs_fit == 1, "{p:?}");
+        let short = at(need - 1, (131_072, pool));
+        assert!(
+            matches!(short, Err(LoadError::DoesNotFit { .. })),
+            "{short:?}"
+        );
+        let whole = at(need, (131_072, 131_072));
+        assert!(
+            matches!(whole, Err(LoadError::DoesNotFit { .. })),
+            "{whole:?}"
+        );
+    }
+
     /// A hybrid's KV block holds only its attention layers: a quarter of the layers, a quarter of
     /// the bytes, and four times the full contexts in the same memory.
     #[test]
@@ -1537,7 +1618,7 @@ mod tests {
             let before = card(Backend::Metal, free, DeviceProps::CAP_UNIFIED);
             super::most_state_slots(8, 0, |s| {
                 let ctx = match agents {
-                    true => super::seat_context(&before, true, 32_768, s, 1),
+                    true => super::seat_context(&before, true, (32_768, 32_768), s, 1),
                     false => 32_768,
                 };
                 let reserve = scratch + u64::from(s) * slot;
@@ -1559,14 +1640,26 @@ mod tests {
         assert_eq!(slots(25_000_000_000, true), 8);
         // The floor's slots are never priced past max_context, and CUDA keeps its own floor.
         let metal = card(Backend::Metal, 1 << 30, DeviceProps::CAP_UNIFIED);
-        assert_eq!(super::seat_context(&metal, true, 32_768, 4, 4), 32_768);
-        assert_eq!(super::seat_context(&metal, false, 32_768, 8, 1), 32_768);
+        assert_eq!(
+            super::seat_context(&metal, true, (32_768, 32_768), 4, 4),
+            32_768
+        );
+        assert_eq!(
+            super::seat_context(&metal, false, (32_768, 32_768), 8, 1),
+            32_768
+        );
         let cuda = card(Backend::Cuda, 1 << 30, 0);
-        assert_eq!(super::seat_context(&cuda, true, 2304, 8, 1), 2304);
+        assert_eq!(super::seat_context(&cuda, true, (2304, 2304), 8, 1), 2304);
         // A shorter context prices each slot past the floor at one context, never more.
-        assert_eq!(super::seat_context(&metal, true, 4096, 4, 1), 16_384);
-        assert_eq!(super::seat_context(&metal, true, 4096, 1, 1), 4096);
-        assert_eq!(super::seat_context(&metal, true, 65_536, 2, 1), 65_536);
+        assert_eq!(
+            super::seat_context(&metal, true, (4096, 4096), 4, 1),
+            16_384
+        );
+        assert_eq!(super::seat_context(&metal, true, (4096, 4096), 1, 1), 4096);
+        assert_eq!(
+            super::seat_context(&metal, true, (65_536, 65_536), 2, 1),
+            65_536
+        );
         // A live grow stops at the slots the pool feeds.
         assert_eq!(super::fed_slots(Backend::Metal, 3_149, 32_768), 3);
         assert_eq!(super::fed_slots(Backend::Metal, 100, 32_768), 1);

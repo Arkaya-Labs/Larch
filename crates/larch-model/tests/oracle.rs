@@ -997,7 +997,8 @@ fn model_prefill_matches_llama_cpp() {
                 block_table: &[],
                 table_width: 0,
                 decode_lens: &[],
-                pool: None,
+                prefill_q_start: &[],
+                prefill_q_len: &[],
             };
             model.host_rows(&s, &host).unwrap();
             model

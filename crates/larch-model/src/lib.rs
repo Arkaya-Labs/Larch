@@ -178,13 +178,59 @@ pub struct HostRows<'a> {
     /// (zeros where that is negative): the first position of the block the row ends, where it ends one.
     pub pooled: &'a [[i32; 4]],
     /// The step's block table as uploaded ([`StepBatch::block_table`], `[seqs, table_width]` in row
-    /// order) and its decode rows' lengths ([`StepBatch::seq_lens`]), with the pool the step writes:
-    /// for a model that keeps pages of its own ([`Model::page_cache_blocks`]). Empty and `None` where
-    /// a caller has none, and such a model then keeps every page in the pool.
+    /// order), its decode rows' lengths ([`StepBatch::seq_lens`]) and its prompt sequences' first
+    /// positions and rows ([`StepBatch::prefill_q_start`], [`StepBatch::prefill_q_len`]): for a
+    /// model whose pages may be on the SSD ([`Model::page_spec`]), where an entry from the pool's
+    /// `n_blocks` on names a page in its page file. Empty where a caller has none.
     pub block_table: &'a [i32],
     pub table_width: usize,
     pub decode_lens: &'a [i32],
-    pub pool: Option<&'a KvPool<'a>>,
+    pub prefill_q_start: &'a [i32],
+    pub prefill_q_len: &'a [i32],
+}
+
+/// How a model's history pages may leave the pool for a page file on the SSD ([`Model::page_spec`]),
+/// as a scheduler of pool blocks needs it. A page that leaves gets a "ghost" block id, from the
+/// pool's `n_blocks` on: the page file's page `id - n_blocks`, which keeps the block's place in its
+/// sequence's block table, and its references, as a pool block's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageSpec {
+    /// Pages at a sequence's start, and its newest pages, that always stay in the pool: every row's
+    /// picks keep coming back to the first, and the next rows write and attend the newest whole.
+    pub first_pages: u32,
+    pub last_pages: u32,
+    /// Cells a pool block holds (one page of one of its layers), the store's cache cells at least
+    /// (the decode rows' picks read back), and the ghosts one cell's pooled keys hold per index group.
+    pub cells_per_block: u32,
+    pub cache_cells: u32,
+    pub plane_groups: u32,
+    pub ghosts_per_cell: u32,
+}
+
+impl PageSpec {
+    /// Pool blocks the page store keeps while ghost ids from the first up to `span` may live: its
+    /// cache (`.0`), which holds at least every ghost page of one layer (a prompt's rows read a
+    /// layer's whole history), and the pooled keys of those ghosts (`.1`).
+    pub fn blocks(&self, span: u32) -> (u32, u32) {
+        let cells = self.cells_per_block.max(1);
+        let cache = self.cache_cells.max(span).div_ceil(cells);
+        let plane =
+            (span.div_ceil(self.ghosts_per_cell.max(1)) * self.plane_groups).div_ceil(cells);
+        (cache, plane)
+    }
+}
+
+/// The scheduler's page store before a step ([`Model::sync_pages`]): ghost ids from the pool's
+/// `n_blocks` up to `n_blocks + ghosts`; the pool blocks whose pages leave for ghost ids `outs`
+/// (pool block, ghost id), which the model copies before anything in the step writes a block; and
+/// the pool blocks the scheduler keeps for the store, its `cache` and its `plane`, in order, each
+/// only appended to while a ghost lives, and empty once none does.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PageStep<'a> {
+    pub ghosts: u32,
+    pub outs: &'a [(u32, u32)],
+    pub cache: &'a [u32],
+    pub plane: &'a [u32],
 }
 
 /// [`HostRows::context`] for positions `rows` of the sequence `seq` (images already
@@ -388,22 +434,21 @@ pub trait Model: Send {
         Ok(())
     }
 
-    /// Pool blocks the model keeps for pages of its own (Qwen 4's history pages on the SSD,
-    /// `LARCH_QSA_PAGES`), which the engine carves off the top of the pool at load and never hands to
-    /// a sequence; 0 for none.
-    fn page_cache_blocks(&self) -> u32 {
-        0
+    /// How the model's history pages may leave a pool of `block_tokens`-position blocks for a page
+    /// file on the SSD (Qwen 4's sparse attention, `LARCH_QSA_PAGES`, on where the device runs it);
+    /// `None` where every page stays in the pool.
+    fn page_spec(&self, _block_tokens: u32) -> Option<PageSpec> {
+        None
     }
 
-    /// Blocks `blocks` of a pool of `blocks.end` blocks of `block_tokens` positions are the model's
-    /// ([`Model::page_cache_blocks`]) from now on, until the next call.
-    fn set_page_cache(
-        &mut self,
-        _s: &Stream,
-        _blocks: std::ops::Range<u32>,
-        _block_tokens: u32,
-    ) -> Result<(), KError> {
-        Ok(())
+    /// Brings the model's page store to `step` before a step's KV moves and writes: copies `outs`
+    /// to the page file, and takes the pool blocks the store may use. A model without
+    /// [`Model::page_spec`] refuses any page (`Unsupported`).
+    fn sync_pages(&mut self, _s: &Stream, _pool: &KvPool, step: &PageStep) -> Result<(), KError> {
+        match step.outs.is_empty() && step.cache.is_empty() && step.plane.is_empty() {
+            true => Ok(()),
+            false => Err(KError::Unsupported),
+        }
     }
 
     /// Adds `d` to the router logits of every later forward; `None` restores the base model exactly.

@@ -15,8 +15,8 @@ use larch_kernels::{
 };
 use larch_model::gguf::{Gguf, Value, write};
 use larch_model::{
-    Arch, ExpertPlan, Histogram, Model, ModelConfig, MoeCfg, MtpDrafter, Placement, QsaPages,
-    StateBatch, StepBatch, Taps, Transformer, context_rows, tiny,
+    Arch, ExpertPlan, Histogram, Model, ModelConfig, MoeCfg, MtpDrafter, PageStep, Placement,
+    QsaPages, StateBatch, StepBatch, Taps, Transformer, context_rows, tiny,
 };
 use larch_records::LoadError;
 
@@ -80,6 +80,9 @@ struct Run {
     /// The slots' blocks interleave in the pool (block b of slot s at b * slots + s), so no
     /// sequence's blocks are consecutive; else slot s holds blocks s * per to (s + 1) * per - 1.
     spread: bool,
+    /// (slot, page) in the block tables as these ids instead: pages moved to the SSD
+    /// ([`larch_model::PageStep`]).
+    ghosts: HashMap<(i32, i32), i32>,
 }
 
 impl Run {
@@ -137,6 +140,37 @@ impl Run {
             shift: 0,
             seqs: HashMap::new(),
             spread: false,
+            ghosts: HashMap::new(),
+        }
+    }
+
+    /// The steps' pool's blocks.
+    fn n_blocks(&self) -> u32 {
+        (CTX / BLOCK) as u32 * self.slots
+    }
+
+    /// [`Model::sync_pages`] on the steps' pool.
+    fn sync_pages(&mut self, step: &PageStep) -> Result<(), KError> {
+        let c = self.model.config().clone();
+        let pool = KvPool {
+            k: &self.k,
+            v: &self.v,
+            n_blocks: self.n_blocks(),
+            block_tokens: BLOCK as u32,
+            n_layers: c.n_layers,
+            n_kv_heads: c.n_kv_heads,
+            head_dim: c.head_dim,
+            dtype: DType::F16,
+        };
+        self.model.sync_pages(&self.s, &pool, step)
+    }
+
+    /// Pool block `b` of `slot`'s pages, as the steps place them.
+    fn block_of(&self, slot: i32, b: i32) -> i32 {
+        let per = (CTX / BLOCK) as i32;
+        match self.spread {
+            true => b * self.slots as i32 + slot,
+            false => slot * per + b,
         }
     }
 
@@ -197,9 +231,15 @@ impl Run {
                 })
             })
             .collect();
+        let ghosts = &self.ghosts;
         let table: Vec<i32> = seqs
             .iter()
-            .flat_map(|p| (0..per as i32).map(move |b| block_of(p.slot, b)))
+            .flat_map(|p| {
+                (0..per as i32).map(move |b| match ghosts.get(&(p.slot, b)) {
+                    Some(&g) => g,
+                    None => block_of(p.slot, b),
+                })
+            })
             .collect();
         let rows = tokens.len() as i64;
         let all: Vec<i32> = (0..rows as i32).collect();
@@ -293,7 +333,8 @@ impl Run {
             block_table: &table,
             table_width: per as usize,
             decode_lens: &lens,
-            pool: Some(&pool),
+            prefill_q_start: &starts,
+            prefill_q_len: &q_lens,
         };
         self.model.host_rows(&self.s, &host)?;
         run(
@@ -972,58 +1013,104 @@ fn qwen4_refuses_a_budget_of_part_blocks() {
     }
 }
 
-/// Qwen 4's history pages give the in-memory logits bit for bit: a decode row's sparse attention through
-/// select, the store routes and located attention, with every page kept (no read) and with all but the
-/// first and the newest two forced off the GPU into a page file, read back on each miss into a hot cache
-/// of 3 pool blocks (the pool's last, which the sequence never reaches), so most steps evict. The
-/// sequence's blocks are every other pool block, so the pages written together have gaps between them.
+/// Qwen 4's history pages on the SSD give the logits the same steps give with every page in the
+/// pool, bit for bit: slot 0's pages 1 to 9 move to the page file (its first page and newest stay),
+/// then its decode rows, and a prompt chunk of it, read back the pages their sparse attention
+/// picks, beside slot 1's rows, which attend fused (one beside it in the step's other rows, before
+/// and after). The decode rows run on a cache of 2 cells (one block), so most picks evict; the
+/// prompt chunk's, once the cache holds every ghost. The pages are every third pool block, so a
+/// window of pages written together has gaps, and their ghost ids go in another order than they.
 #[test]
 fn qwen4_history_pages_give_the_in_memory_logits() {
     let dev = Device::open(CPU).unwrap();
     let path = std::env::temp_dir().join(format!("larch-q4-pages-{}.gguf", std::process::id()));
     std::fs::write(&path, tiny::qwen4(7, 2 * tiny::IDX_BLOCK)).unwrap();
     let prompt = tokens(200, 3);
-    let steps = tokens(60, 5);
-    let run = |pages: Option<QsaPages>| {
-        let mut r = Run::new(&path, &dev, 2);
-        // Slot 0's blocks every other one: a window of pages written to the file has gaps.
+    let other = tokens(90, 4);
+    let steps = tokens(40, 5);
+    let chunk = tokens(40, 6);
+    let per = (CTX / BLOCK) as u32;
+    let run = |paged: bool| {
+        let mut r = Run::new(&path, &dev, 3);
         r.spread = true;
-        let on = pages.is_some();
-        r.model.set_qsa_pages(pages);
-        if on {
-            let per = (CTX / BLOCK) as u32;
-            r.model
-                .set_page_cache(&r.s, 2 * per - 3..2 * per, BLOCK as u32)
-                .unwrap();
-        }
+        r.model.set_qsa_pages(paged.then(|| QsaPages {
+            cache_cells: None,
+            dir: std::env::temp_dir(),
+        }));
         let mut out = r.sequence(0, &prompt, 64);
-        for (i, &t) in steps.iter().enumerate() {
-            out.extend(r.step(&[Part::decode(0, prompt.len() as i32 + i as i32, t)]));
+        out.extend(r.sequence(1, &other, 64));
+        let nb = r.n_blocks() as i32;
+        // Slot 2's blocks hold the store: a cache block, then a plane of two.
+        let store = |r: &Run, n: i32| (0..n).map(|b| r.block_of(2, b) as u32).collect::<Vec<_>>();
+        if paged {
+            let spec = r.model.page_spec(BLOCK as u32).unwrap();
+            assert_eq!(
+                (
+                    spec.cells_per_block,
+                    spec.plane_groups,
+                    spec.ghosts_per_cell
+                ),
+                (2, 1, 4)
+            );
+            let outs: Vec<(u32, u32)> = (1..10)
+                .map(|b| (r.block_of(0, b) as u32, (nb + b * 5 % 11) as u32))
+                .collect();
+            let (cache, plane) = (store(&r, 1), store(&r, 3)[1..].to_vec());
+            let step = PageStep {
+                ghosts: per,
+                outs: &outs,
+                cache: &cache,
+                plane: &plane,
+            };
+            r.sync_pages(&step).unwrap();
+            r.ghosts = (1..10).map(|b| ((0, b), nb + b * 5 % 11)).collect();
         }
+        let (mut n0, mut n1) = (prompt.len() as i32, other.len() as i32);
+        for (i, &t) in steps.iter().enumerate() {
+            let parts = match i % 3 {
+                0 => vec![Part::decode(0, n0, t)],
+                1 => vec![Part::decode(1, n1, t), Part::decode(0, n0, t)],
+                _ => vec![Part::decode(0, n0, t), Part::decode(1, n1, t)],
+            };
+            n1 += i32::from(i % 3 != 0);
+            n0 += 1;
+            out.extend(r.step(&parts));
+        }
+        if paged {
+            // Cells for every ghost: the cache grows (appended), the plane stays.
+            let (cache, plane) = (store(&r, 8), store(&r, 3)[1..].to_vec());
+            let cache = [&cache[..1], &cache[3..]].concat();
+            let step = PageStep {
+                ghosts: per,
+                outs: &[],
+                cache: &cache,
+                plane: &plane,
+            };
+            r.sync_pages(&step).unwrap();
+        }
+        // Slot 0's chunk beside slot 1's (before it), then slot 1's after it.
+        let parts = [
+            Part::prefill(1, n1, &chunk[..20]),
+            Part::prefill(0, n0, &chunk),
+        ];
+        out.extend(r.step(&parts));
+        let n0 = n0 + chunk.len() as i32;
+        let parts = [
+            Part::prefill(0, n0, &chunk[..33]),
+            Part::prefill(1, n1 + 20, &chunk[..9]),
+        ];
+        out.extend(r.step(&parts));
         (out, r.model.qsa_page_stats())
     };
-    let (want, none) = run(None);
+    let (want, none) = run(false);
     assert_eq!(none, None);
-    let pages = |keep| QsaPages {
-        cache: 3,
-        keep,
-        first_tokens: 16,
-        dir: std::env::temp_dir(),
-    };
-    let (kept, st) = run(Some(pages(None)));
-    same(&want, &kept, "every page kept");
-    let st = st.unwrap();
-    assert_eq!((st.steps, st.asks, st.pages_written), (60, 0, 0), "{st:?}");
-    let (forced, st) = run(Some(pages(Some(2))));
+    let (paged, st) = run(true);
     std::fs::remove_file(&path).unwrap();
-    same(&want, &forced, "pages off the GPU");
+    same(&want, &paged, "pages on the SSD");
     let st = st.unwrap();
-    assert_eq!(st.steps, 60, "{st:?}");
-    // More pages read than the cache's 3 slots: the misses evicted.
-    assert!(
-        st.asks > 0 && st.pages_read > 3 && st.pages_written > 10,
-        "{st:?}"
-    );
+    // Every decode step and both chunk steps routed slot 0; the decode rows' picks evicted.
+    assert_eq!((st.steps, st.pages_written), (42, 9), "{st:?}");
+    assert!(st.asks > 0 && st.misses > 2, "{st:?}");
     assert_eq!(st.pages_read, st.misses, "{st:?}");
 }
 

@@ -4515,40 +4515,51 @@ impl Model for Transformer {
         }
     }
 
-    fn page_cache_blocks(&self) -> u32 {
+    fn page_spec(&self, block_tokens: u32) -> Option<crate::PageSpec> {
         let pages = self
             .q4
             .as_ref()
             .and_then(|q| q.qsa.as_ref()?.pages.as_ref());
-        pages.map_or(0, qsa_pages::Pages::cache_blocks)
+        pages.and_then(|p| p.spec(block_tokens))
     }
 
-    fn set_page_cache(
+    fn sync_pages(
         &mut self,
         s: &Stream,
-        blocks: std::ops::Range<u32>,
-        block_tokens: u32,
+        pool: &KvPool,
+        step: &crate::PageStep,
     ) -> Result<(), KError> {
-        let row = DType::F16.bytes(u64::from(self.cfg.n_kv_heads) * u64::from(self.cfg.head_dim));
         let pages = self
             .q4
             .as_mut()
             .and_then(|q| q.qsa.as_mut()?.pages.as_mut());
         match pages {
-            Some(p) => p.start(s, blocks, block_tokens, row),
-            None => Ok(()),
+            Some(p) => p.sync(s, pool, step),
+            None if step.outs.is_empty() && step.cache.is_empty() && step.plane.is_empty() => {
+                Ok(())
+            }
+            None => Err(KError::Unsupported),
         }
     }
 }
 
 impl Transformer {
+    /// [`Model::page_spec`] of the model in `g` before it loads, for a load's plan: None where its
+    /// history pages cannot leave the pool.
+    pub fn page_spec_of(
+        g: &Gguf,
+        c: &ModelConfig,
+        block_tokens: u32,
+    ) -> Result<Option<crate::PageSpec>, LoadError> {
+        qwen4::page_spec_of(g, c, block_tokens)
+    }
+
     /// Qwen 4's history pages on the SSD from now on, in place of what `LARCH_QSA_PAGES` set at load
-    /// (`None` turns them off); they start at the next [`Model::set_page_cache`]. Any other model
-    /// ignores it.
+    /// (`None` turns them off), before a scheduler asks for [`Model::page_spec`]: a store that holds
+    /// pages drops them, and its page file. Any other model ignores it.
     pub fn set_qsa_pages(&mut self, pages: Option<QsaPages>) {
         if let Some(sp) = self.q4.as_mut().and_then(|q| q.qsa.as_mut()) {
-            let sparse: Vec<bool> = sp.layers.iter().map(Option::is_some).collect();
-            sp.pages = qsa_pages::Pages::new(pages, &sparse, sp.block, sp.top);
+            sp.set_pages(pages);
         }
     }
 

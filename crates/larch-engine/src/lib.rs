@@ -1504,6 +1504,9 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
     // Bounded by the file: a crafted header's unused tensors may claim any size, and the plan's
     // sums below are plain additions.
     let mtp_weights = mtp.then(|| Transformer::nextn_bytes(&header, &c).min(len));
+    // Where a long sequence's history pages may go to the SSD, the pool keeps only its first and
+    // newest pages, so the plan prices that (`engine::pool_context`) rather than a whole context.
+    let page_spec = Transformer::page_spec_of(&header, &c, sched::BLOCK_TOKENS as u32)?;
     let block_experts = mtp_weights.map_or(0, |w| {
         let n = c.n_layers;
         (["gate", "up", "down"].iter())
@@ -1535,6 +1538,9 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
         let kv = engine::kv_dtype(s, kv_want, &c).map_err(|e| LoadError::Backend(e.code()))?;
         // The effective max_context and fraction, as the fit after the load sees them.
         let (max_context, fraction) = *budget.lock().expect("load budget");
+        // What the pool keeps of one sequence of `max_context`, as `Loaded::load`'s fit counts it.
+        let paging = engine::pages_on(page_spec, before.backend, kv, drafter.is_some() || mtp);
+        let pool_context = engine::pool_context(paging, max_context, rows);
         // The most state slots a hybrid gets (`Loaded::load` sets it); the plan gives what fits.
         let cap = seqs.load(Ordering::Relaxed);
         // What a load of `rows` rows and `draft_seats` draft caches plans with; without
@@ -1605,7 +1611,7 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
         // after the load counts it, so a plan the check refuses is not loaded first.
         let layers_for = |slots: u32, swing: u64| {
             let (reserve, bytes) = (reserve(slots) + swing, t.get().bytes);
-            let (ctx, f) = (max_context, fraction);
+            let (ctx, f) = (pool_context, fraction);
             fit::host_expert_layers_with_pool(
                 &before,
                 bytes,
@@ -1623,7 +1629,7 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
         // layer moved for it: the slots past the floor then keep that room, so a second slot never
         // spends it, and the check after the load keeps it ([`pool_checked`]).
         let covers = |n: u32, swing: u64| {
-            let (ctx, f, bytes) = (max_context, fraction, t.get().bytes);
+            let (ctx, f, bytes) = (pool_context, fraction, t.get().bytes);
             let with = reserve(floor) + swing + pool.get();
             let fits = |k| k <= n;
             pool.get() > 0
@@ -1640,7 +1646,8 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
             let (f, bytes) = (fraction, t.get().bytes);
             let covers = covers(n, swing);
             fit::most_state_slots(cap, n, |s| {
-                let ctx = fit::seat_context(&before, c.arch.hybrid(), max_context, s, floor);
+                let contexts = (max_context, pool_context);
+                let ctx = fit::seat_context(&before, c.arch.hybrid(), contexts, s, floor);
                 match covers {
                     true => {
                         let reserve = reserve(s) + swing + pool.get();
@@ -1695,7 +1702,7 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
             let stream = pool_checked(covers, last, m.stream_pool_want().0, pool.get());
             let need = |slots: u32| {
                 let beside = kept_beside(&before, left, seats_of(slots), held, last, t.checks);
-                let (ctx, f) = (max_context, fraction);
+                let (ctx, f) = (pool_context, fraction);
                 let need =
                     fit::serving_need(&before, &c, ctx, f, beside, mapped, slots, kv) + stream;
                 load_check_need(before.backend, hybrid_moe, tried, need)
@@ -1980,7 +1987,7 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                     &hist.counts,
                     m,
                     &c,
-                    max_context,
+                    pool_context,
                     fraction,
                     reserve,
                     charge,
