@@ -19,7 +19,7 @@ memory on your machine, where `larch chat`'s `/status` and the app read it.
 | The agent reads an arXiv paper you named | `arxiv.org` | A request for that paper's PDF | Attach the PDF yourself |
 | You browse **Tools > Other apps** for MCP servers, or click **Connect** on an app there | `registry.modelcontextprotocol.io`, the official MCP registry | Your search words, or the registry name of the app you connect | Add servers by hand in `config.toml` |
 | A tool from a remote MCP server runs | That server | The tool's arguments, which the model writes and can include text from your chat | Only add MCP servers you trust, or local ones |
-| The dashboard refreshes a connected app you added to it | That app's MCP server | The arguments of its list and read tools: the search words and first date of the list, and each item's id. The items' text comes back and is read on your computer | Don't add connected apps to the dashboard |
+| The dashboard refreshes a connected app you added to it | That app's MCP server | The arguments of its list and read tools: which list to give (your private pages) and the address of each page whose title names a money document. The pages' text comes back and is read on your computer | Don't add connected apps to the dashboard |
 
 Every request goes from your computer directly to that host. None of them pass through a server run
 by Arkaya Labs.

@@ -107,23 +107,35 @@ struct Plan {
     read: &'static str,
     /// Its argument that names the item.
     read_arg: &'static str,
+    /// Words one of which a listed item's title must hold to be read (`DashboardConnection::titled`).
+    titled: &'static [&'static str],
 }
 
 /// The apps whose items the dashboard reads: the tools page's presets that list and read items.
+/// Notion's server does not label `notion-search` read-only, so the dashboard lists the user's
+/// private pages (`notion-list-pages`, which it does) and reads those titled as money documents.
+// shortcut: top-level private pages only, not their subpages or a teamspace's; follow a
+// listed page's subpages once a receipts page with child pages is the common case
 const PLANS: &[Plan] = &[Plan {
     registry: "com.notion/mcp",
-    list: "notion-search",
-    list_args: || {
-        json!({
-            "query": "receipt invoice bill statement subscription",
-            "page_size": CONNECTION_ITEMS,
-            "filters": {"created_date_range": {"start_date": ""}},
-        })
-    },
-    since: Some("/filters/created_date_range/start_date"),
-    since_days: 90,
+    list: "notion-list-pages",
+    list_args: || json!({"source": "private", "limit": CONNECTION_ITEMS}),
+    since: None,
+    since_days: 0,
     read: "notion-fetch",
     read_arg: "id",
+    titled: &[
+        "receipt",
+        "receipts",
+        "invoice",
+        "invoices",
+        "bill",
+        "bills",
+        "statement",
+        "statements",
+        "subscription",
+        "subscriptions",
+    ],
 }];
 
 /// A connected app's MCP server as a dashboard source sees it ([`ConnectedServers`]).
@@ -176,21 +188,31 @@ fn read_tool(id: &str, server: &ConnectedServer, name: &str) -> Result<Arc<dyn T
     Ok(tool.clone())
 }
 
-/// The item ids a list call's result names, in its order: the `id` of each object in its
-/// `results`, or in the list it is.
-fn items(result: &str) -> Result<Vec<String>, String> {
+/// The items a list call's result names, in its order, each its id and its title: the `id` of
+/// each object in its `results`, or in the list it is, else its `url`, which Notion's fetch
+/// takes in place of an id (`notion-list-pages` gives no id).
+fn items(result: &str) -> Result<Vec<(String, String)>, String> {
     let v: Value = serde_json::from_str(result)
         .map_err(|_| "its result is not the JSON list of items it should be".to_string())?;
     let list = (v.get("results").unwrap_or(&v).as_array())
         .ok_or_else(|| "its result holds no list of items".to_string())?;
     (list.iter())
         .map(|item| {
-            (item["id"].as_str())
+            let id = (item["id"].as_str().or(item["url"].as_str()))
                 .filter(|id| !id.is_empty() && id.len() <= ITEM_ID_BYTES)
-                .map(str::to_owned)
-                .ok_or_else(|| "an item in its result has no id this reads".to_string())
+                .ok_or_else(|| "an item in its result has no id this reads".to_string())?;
+            let title = item["title"].as_str().unwrap_or_default();
+            Ok((id.to_owned(), title.to_owned()))
         })
         .collect()
+}
+
+/// Whether `title` holds one of `words` as a whole word, case aside; any title does when there
+/// are none.
+fn titled(title: &str, words: &[String]) -> bool {
+    words.is_empty()
+        || (title.split(|c: char| !c.is_alphanumeric()))
+            .any(|w| words.iter().any(|t| w.eq_ignore_ascii_case(t)))
 }
 
 /// An item's text as the read call gave it: the `text` of a JSON object that has one, as
@@ -662,6 +684,7 @@ impl App {
             since_days: plan.since_days,
             read: plan.read.into(),
             read_arg: plan.read_arg.into(),
+            titled: plan.titled.iter().map(|w| (*w).to_owned()).collect(),
         };
         self.add_source(
             DashboardSourceKind::Connection,
@@ -1119,16 +1142,17 @@ impl Pass<'_> {
                 return Ok(());
             }
         };
-        // An item listed twice is read once.
+        // An item listed twice is read once, and one whose title names no money document not
+        // at all.
         let mut once = HashSet::new();
-        listed.retain(|item| once.insert(item.clone()));
+        listed.retain(|(item, title)| titled(title, &c.titled) && once.insert(item.clone()));
         if listed.len() > CONNECTION_ITEMS {
             self.problem(format!(
                 "Its list gave {} items: the first {CONNECTION_ITEMS} were read.",
                 listed.len()
             ));
         }
-        for item in listed.into_iter().take(CONNECTION_ITEMS) {
+        for (item, _) in listed.into_iter().take(CONNECTION_ITEMS) {
             if self.stop.load(Ordering::Relaxed) {
                 return Err(Ended::Cancelled);
             }
