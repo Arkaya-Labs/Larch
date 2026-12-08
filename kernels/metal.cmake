@@ -162,6 +162,10 @@ if(LARCH_BUILD_TESTS)
   endforeach()
   # ops on the plain 64 x 32 Q3_K expert tile, which the default's register-prefetch tile replaces.
   add_test(NAME ops_moe_plain_tile COMMAND "${CMAKE_COMMAND}" -E env "LARCH_METAL_MOE_PREFETCH=0" "$<TARGET_FILE:ops>")
+  # ops with Splash's staged expert passes from 2 rows (LARCH_METAL_MOE_STAGED_ROWS, default 8): mmvq_id's 7-row
+  # qwen3moe cases (Q4_K gate/up, k 2048; Q6_K weighted down, k 768) and 8-row hybrid cases (Q3_K and Q4_K, down at
+  # k 512: 2 K partitions) against the CPU reference. Before macOS 26.4 or Apple GPU family 10 today's kernels run them.
+  add_test(NAME ops_moe_staged COMMAND "${CMAKE_COMMAND}" -E env "LARCH_METAL_MOE_STAGED_ROWS=2" "$<TARGET_FILE:ops>")
 
   # Separate directory scopes deliberately retain the existing exact test name, so CI's Metal exclusion
   # continues to cover all four GPU comparisons while each forced process receives its real environment.

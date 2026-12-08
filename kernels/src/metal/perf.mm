@@ -1649,9 +1649,10 @@ pl_plan pl_tiles(const std::vector<int32_t>& ids, uint64_t slots, uint64_t r0, u
 // kernels. Then times both paths. Exits 1 when a check fails.
 // --path planes (native): Splash's staged passes (planes_staged.metal) on the planes (on the GGUF rows as they are)
 // instead of the column path: vv_pl_moe_group plans tiles of 8 routes on the GPU, vv_pl_moe_gather groups their x
-// rows, then the staged gate/up and down (--tile ignored) and vv_moe_reduce. The plan must equal pl_tiles' (a tile
-// column where its expert has at most 2 routes) and the activation is compared in route order; the staged passes are
-// not row-invariant, so no row-alone check (rows_alone=n/a). Exits 77 (ctest's skip) before macOS 26.4.
+// rows, then the staged gate/up (each route's activation at its route's row), vv_pl_moe_gather again for the
+// activation rows, the staged down (--tile ignored) and vv_moe_reduce. The plan must equal pl_tiles' (a tile column
+// where its expert has at most 2 routes); the staged passes are not row-invariant, so no row-alone check
+// (rows_alone=n/a). Exits 77 (ctest's skip) before macOS 26.4.
 void run_pl_id(const arguments& parsed) {
   require_only(parsed, {"--device", "--gate", "--down", "--experts", "--rows", "--slots", "--n", "--k", "--pool",
                         "--iterations", "--tile", "--partitions", "--path"});
@@ -1675,8 +1676,8 @@ void run_pl_id(const arguments& parsed) {
   if (n % PL_TILE_ROWS || k % PL_TILE_ROWS) fail("--n and --k must be multiples of 64");
   if (k % gq.block_elements || n % dq.block_elements) fail("--k must be whole --gate blocks and --n whole --down blocks");
   const uint64_t pairs = rows * slots;
-  if (staged && (pairs > PL_GROUP_MAX_PAIRS || k % 256))
-    fail("--path planes|native takes at most 1024 routes (--rows times --slots) and --k a multiple of 256");
+  if (staged && (pairs > PL_GROUP_MAX_PAIRS || k % 256 || n % 256))  // vv_pl_moe_gather: 256 columns a threadgroup
+    fail("--path planes|native takes at most 1024 routes (--rows times --slots) and --n and --k multiples of 256");
   bool mpp = false;  // larch_mpp, the staged passes' metallib, is built for macOS 26.4
   if (@available(macOS 26.4, *)) mpp = true;
   if (staged && !mpp) {
@@ -1759,18 +1760,19 @@ void run_pl_id(const arguments& parsed) {
   id<MTLBuffer> g_buf = pl_buffer(device, gp.data(), gp.size()), u_buf = pl_buffer(device, up.data(), up.size()),
                 d_buf = pl_buffer(device, dp.data(), dp.size()), x_buf = pl_buffer(device, x.data(), x.size()),
                 wt_buf = pl_buffer(device, wts.data(), pairs * 4);
-  // The staged passes' activation is grouped, with 8 rows past the last for the down pass's matmul.
-  id<MTLBuffer> act_buf = pl_buffer(device, nullptr, (pairs + (staged ? 8 : 0)) * n * 2),
+  id<MTLBuffer> act_buf = pl_buffer(device, nullptr, pairs * n * 2),
                 part_buf = pl_buffer(device, nullptr, pairs * k * 4),
                 out_buf = pl_buffer(device, nullptr, rows * k * 4);
   id<MTLBuffer> act_alone = pl_buffer(device, nullptr, pairs * n * 2), out_alone = pl_buffer(device, nullptr, rows * k * 4);
-  // The staged passes' plan (`pairs` tiles, those past the last of 0 rows) and grouped x rows (8 past the last).
-  id<MTLBuffer> ids_buf = nil, tiles_buf = nil, routes_buf = nil, xg_buf = nil;
+  // The staged passes' plan (`pairs` tiles, those past the last of 0 rows), grouped x and activation rows (8 past the
+  // last for the matmul).
+  id<MTLBuffer> ids_buf = nil, tiles_buf = nil, routes_buf = nil, xg_buf = nil, ag_buf = nil;
   if (staged) {
     ids_buf = pl_buffer(device, ids.data(), pairs * 4);
     tiles_buf = pl_buffer(device, nullptr, pairs * sizeof(pl_moe_tile));
     routes_buf = pl_buffer(device, nullptr, pairs * 4);
     xg_buf = pl_buffer(device, nullptr, (pairs + 8) * k * 2);
+    ag_buf = pl_buffer(device, nullptr, (pairs + 8) * n * 2);
   }
   // The plan of rows [r0, r1): its tiles and routes in buffers of their own.
   struct plan_buffers {
@@ -1797,13 +1799,9 @@ void run_pl_id(const arguments& parsed) {
     a.meta = g_meta;
     a.up_plane1 = g_plane1;
     a.up_meta = g_meta;
-    const MTLSize grid = MTLSizeMake(NSUInteger(n / 32), b.count, 1);
-    if (staged)  // the grouped x rows in, grouped activation rows out
-      pl_encode(e, gu_pipe, {{xg_buf, 0}, {g_buf, 0}, {u_buf, 0}, {b.tiles, 0}, {act, 0}}, &a, sizeof a, grid,
-                NSUInteger(64 * partitions));
-    else
-      pl_encode(e, gu_pipe, {{x_buf, 0}, {g_buf, 0}, {u_buf, 0}, {b.tiles, 0}, {b.routes, 0}, {act, 0}}, &a, sizeof a,
-                grid, NSUInteger(64 * partitions));
+    // The staged pass reads the grouped x rows.
+    pl_encode(e, gu_pipe, {{staged ? xg_buf : x_buf, 0}, {g_buf, 0}, {u_buf, 0}, {b.tiles, 0}, {b.routes, 0}, {act, 0}},
+              &a, sizeof a, MTLSizeMake(NSUInteger(n / 32), b.count, 1), NSUInteger(64 * partitions));
   };
   const auto layer = [&](id<MTLComputeCommandEncoder> e, const plan_buffers& b, uint64_t r0, uint64_t r1,
                          id<MTLBuffer> act, id<MTLBuffer> out) {
@@ -1820,6 +1818,15 @@ void run_pl_id(const arguments& parsed) {
                 MTLSizeMake(NSUInteger(pairs), NSUInteger(k / 256), 1), 256);
     }
     gate_up(e, b, act);
+    if (staged) {  // the activation rows grouped as x's: route p's row is act row p
+      pl_moe_args aa = {};
+      aa.x_rs = n * 2;
+      aa.k = uint32_t(n);
+      aa.slots = 1;
+      aa.tiles = uint32_t(pairs);
+      pl_encode(e, gather_pipe, {{act, 0}, {tiles_buf, 0}, {routes_buf, 0}, {ag_buf, 0}}, &aa, sizeof aa,
+                MTLSizeMake(NSUInteger(pairs), NSUInteger(n / 256), 1), 256);
+    }
     pl_moe_args d = {};
     d.x_rs = n * 2;
     d.out_rs = k * 4;
@@ -1831,8 +1838,8 @@ void run_pl_id(const arguments& parsed) {
     d.weighted = 0;  // f32 sums
     d.plane1 = d_plane1;
     d.meta = d_meta;
-    pl_encode(e, down_pipe, {{act, 0}, {d_buf, 0}, {b.tiles, 0}, {b.routes, 0}, {part_buf, 0}}, &d, sizeof d,
-              MTLSizeMake(NSUInteger(k / 64), b.count, 1), NSUInteger(64 * partitions));
+    pl_encode(e, down_pipe, {{staged ? ag_buf : act, 0}, {d_buf, 0}, {b.tiles, 0}, {b.routes, 0}, {part_buf, 0}}, &d,
+              sizeof d, MTLSizeMake(NSUInteger(k / 64), b.count, 1), NSUInteger(64 * partitions));
     id_args r = {};
     r.wt_rs = slots * 4;
     r.out_rs = k * 4;
@@ -1871,23 +1878,15 @@ void run_pl_id(const arguments& parsed) {
                 t[i].column == column;
     }
   }
-  // The activation in route order (staged: grouped row g is route routes[g]) against today's; today's down on it
-  // against Splash's down.
-  std::vector<uint16_t> act_routed(static_cast<size_t>(pairs * n));
-  const auto* ah = static_cast<const uint16_t*>(act_buf.contents);
-  const auto* routed = staged ? static_cast<const uint32_t*>(routes_buf.contents) : nullptr;
-  for (uint64_t gi = 0; gi < pairs; ++gi) {
-    const uint64_t route = routed ? routed[gi] : gi;
-    if (route >= pairs) fail("pl-id: vv_pl_moe_group wrote a route out of range");
-    std::memcpy(act_routed.data() + route * n, ah + gi * n, size_t(n * 2));
-  }
+  // The activation (in route order) against today's; today's down on it against Splash's down.
+  const auto* act_routed = static_cast<const uint16_t*>(act_buf.contents);
   std::vector<float> act_mine(static_cast<size_t>(pairs * n)), act_today(static_cast<size_t>(pairs * n));
   for (uint64_t i = 0; i < pairs * n; ++i) {
     act_mine[size_t(i)] = planes::half_bits_to_float(act_routed[size_t(i)]);
     act_today[size_t(i)] = planes::half_bits_to_float(act_ref[size_t(i)]);
   }
   const double act_rel = pl_max_rel(act_mine.data(), act_today.data(), pairs * n);
-  run.upload(act_vv, act_routed.data(), pairs * n * 2, "pl-id activation upload");
+  run.upload(act_vv, act_routed, pairs * n * 2, "pl-id activation upload");
   check(larch_mmvq_id(run.stream, &down_t, &act_t, &ids_t, nullptr, &wt_t, &out_t), run.device, "pl-id down ref");
   std::vector<float> out_ref(size_t(rows * k));
   check(larch_download(run.stream, out_vv, 0, out_ref.data(), rows * k * 4), run.device, "pl-id out download");

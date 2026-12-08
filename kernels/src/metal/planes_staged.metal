@@ -15,12 +15,12 @@
 // Changed (splash/VENDORED): f16 activations instead of bf16; five formats with a run-time switch (pl::format_switch)
 // instead of function constants; 8-row tiles only (Splash's decode plans run m8 and m8k2); expert scales and shared
 // experts left out (Larch's experts have neither); the gate/up activation as vv_silu_mul computes it from the f16
-// gate and up (silu_gu in ops.metal); the down pass stores each route's unweighted f32 sums at its route, for
-// vv_moe_reduce to add in slot order, where Splash stores bf16 grouped rows and combines them; a tile's column-tile
-// choice comes from its descriptor (pl_moe_tile::column) instead of Splash's tile scan; the native source decodes the
-// GGUF blocks in place to the planes' values (StagedColumn's per-lane walk, a block's header loaded once); the grouping
-// places each expert's routes in ascending route order (deterministic) where Splash's atomic cursors place them in
-// arrival order, and has no shared experts, slots or verified lanes.
+// gate and up (silu_gu in ops.metal), stored at its route's row; the down pass stores each route's unweighted f32 sums
+// at its route, for vv_moe_reduce to add in slot order, where Splash stores bf16 grouped rows and combines them; a
+// tile's column-tile choice comes from its descriptor (pl_moe_tile::column) instead of Splash's tile scan; the native
+// source decodes the GGUF blocks in place to the planes' values (StagedColumn's per-lane walk, a block's header loaded
+// once); the grouping places each expert's routes in ascending route order (deterministic) where Splash's atomic
+// cursors place them in arrival order, and has no shared experts, slots or verified lanes.
 // MPP's matmul2d picks its code path by the deployment target: this file builds into its own metallib for macOS 26.4
 // (Splash's floor), which a backend loads only there (metal.cmake).
 // Keep the source order of float operations: before the includes.
@@ -364,14 +364,16 @@ kernel void vv_pl_moe_gather(device const uchar *x [[buffer(0)]], device const p
 
 // The gate and up passes in one (moe_expert_gguf_gate_up): threadgroup (x, y) runs a gate simdgroup and an up
 // simdgroup on the same 32 columns of tile y (and their K partitions), each through its own stage over the tile's
-// grouped rows. Output: the grouped activation rows (out_rs apart), vv_silu_mul's expression of the f16 gate and up
-// sums. Tiles of 0 rows store nothing. Grid (n / 32, tiles), 64 Partitions threads. Bindings: grouped x (k halves a
-// row, 8 rows past the last readable), gate weights, up weights, tiles, out, args. vv_pl_moe_st_gu_k*: the weights
-// in planes; vv_nat_moe_st_gu_k*: the GGUF rows, args.plane1 and up_plane1 their row bytes.
+// grouped rows. Output: vv_silu_mul's expression of the f16 gate and up sums, each route's at its route's row (out_rs
+// apart), so out is [rows, slots, n] as larch_fused_moe_gate_up's. Tiles of 0 rows store nothing.
+// Grid (n / 32, tiles), 64 Partitions threads. Bindings: grouped x (k halves a row, 8 rows past the last readable),
+// gate weights, up weights, tiles, grouped routes, out, args. vv_pl_moe_st_gu_k*: the weights in planes;
+// vv_nat_moe_st_gu_k*: the GGUF rows, args.plane1 and up_plane1 their row bytes.
 template <template <class> class Col, ushort Partitions>
 kernel void vv_pl_moe_st_gu(device half *x [[buffer(0)]], device const uchar *gw [[buffer(1)]],
                             device const uchar *uw [[buffer(2)]], device const pl_moe_tile *tiles [[buffer(3)]],
-                            device uchar *out [[buffer(4)]], constant pl_moe_args &p [[buffer(5)]],
+                            device const uint *routes [[buffer(4)]], device uchar *out [[buffer(5)]],
+                            constant pl_moe_args &p [[buffer(6)]],
                             uint2 group [[threadgroup_position_in_grid]],
                             uint simd_group [[simdgroup_index_in_threadgroup]],
                             uint lane [[thread_index_in_simdgroup]]) {
@@ -393,7 +395,7 @@ kernel void vv_pl_moe_st_gu(device half *x [[buffer(0)]], device const uchar *gw
   if (partition != 0 || !up) return;
   for (uint r = 0; r < tile.rows; ++r) {
     const float g = float(gate[r][lane]), u = float(half(pl_st_total<Partitions>(stage, 1, r, lane)));
-    device half *o = (device half *)(out + ulong(tile.first + r) * p.out_rs);
+    device half *o = (device half *)(out + ulong(routes[tile.first + r]) * p.out_rs);
     o[origin + lane] = half(g / (1.0f + exp(-g)) * u);
   }
 }
