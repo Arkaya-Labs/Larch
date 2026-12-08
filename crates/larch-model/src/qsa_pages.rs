@@ -390,6 +390,11 @@ impl Pages {
             q.blocks[..n] == table[..n] && q.len + 1 == len
         });
         if !same {
+            // The totals so far, so a run's lines tell one sequence's counts from the next (the
+            // bench's warm-up routes a step of its own before the timed request).
+            if st.seq.is_some() {
+                st.stats.print();
+            }
             on.reset(&mut st);
         }
         let first = self.env.first_tokens / bt;
