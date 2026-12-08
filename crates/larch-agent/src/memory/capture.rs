@@ -253,9 +253,11 @@ pub fn shown(
 ) -> Vec<(String, String)> {
     let how = super::Recall {
         sources: &[super::Source::Fact],
-        // A fact has a line for its sentence and one for its `Said:`.
+        // Room for fact files `facts` leaves out: one without its `MEMORY.md` line is not known.
         hits: SHOWN_FACTS * 3,
         today: super::today(),
+        // The facts capture is shown stay what the words find.
+        links: false,
     };
     let hits = super::recall_with(data_dir, &messages.join("\n"), how).unwrap_or_default();
     let mut out: Vec<(String, String)> = Vec::new();
@@ -686,6 +688,9 @@ fn without(text: &str, offset: usize, gone: &[std::ops::Range<usize>]) -> String
 
 /// What comes between a captured fact's sentence and the user's own.
 pub const SAID: &str = "\nSaid: \"";
+
+/// How a captured fact's line of the user's own words starts: `SAID` without its line break.
+pub(crate) const SAID_LINE: &str = SAID.split_at(1).1;
 
 /// A fact file's text: the model's sentence, then the user's sentence it comes from.
 pub fn whole(text: &str, said: &str) -> String {

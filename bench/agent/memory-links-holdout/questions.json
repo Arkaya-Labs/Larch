@@ -1,0 +1,155 @@
+[
+ {
+  "id": "ha1",
+  "kind": "alias",
+  "question": "Where does my brother live?",
+  "value": "Galway",
+  "answers": [
+   "facts/theo-galway.md:7"
+  ]
+ },
+ {
+  "id": "ha2",
+  "kind": "alias",
+  "question": "Who is my brother marrying?",
+  "value": "Saoirse",
+  "answers": [
+   "facts/theo-saoirse.md:7"
+  ]
+ },
+ {
+  "id": "ha3",
+  "kind": "alias",
+  "question": "When is my wife's birthday?",
+  "value": "2 November",
+  "answers": [
+   "facts/hana-born.md:7"
+  ]
+ },
+ {
+  "id": "ha4",
+  "kind": "alias",
+  "question": "What can't my wife eat?",
+  "value": "gluten",
+  "answers": [
+   "facts/hana-coeliac.md:7"
+  ]
+ },
+ {
+  "id": "ha5",
+  "kind": "alias",
+  "question": "What medication does our cat take?",
+  "value": "thyroid",
+  "answers": [
+   "facts/pepper-tablets.md:7"
+  ]
+ },
+ {
+  "id": "ha6",
+  "kind": "alias",
+  "question": "How should I contact my landlord?",
+  "value": "texts",
+  "answers": [
+   "facts/grant-texts.md:7"
+  ]
+ },
+ {
+  "id": "ha7",
+  "kind": "alias",
+  "question": "When do I see my physio?",
+  "value": "Fridays",
+  "answers": [
+   "facts/anna-clinic.md:7"
+  ]
+ },
+ {
+  "id": "ha8",
+  "kind": "alias",
+  "question": "When is the cat's blood test?",
+  "value": "2 August",
+  "answers": [
+   "daily/2024-07-05.md:1"
+  ]
+ },
+ {
+  "id": "hb1",
+  "kind": "bridge",
+  "question": "What is the phone number of the person I had dinner with at Fallon's?",
+  "value": "087 555 0142",
+  "answers": [
+   "facts/theo-mobile.md:7"
+  ]
+ },
+ {
+  "id": "hb2",
+  "kind": "bridge",
+  "question": "Which vet looks after the pet on thyroid tablets?",
+  "value": "Lindqvist",
+  "answers": [
+   "facts/pepper-vet.md:7"
+  ]
+ },
+ {
+  "id": "hb3",
+  "kind": "bridge",
+  "question": "What is the urgent contact for whoever services our boiler?",
+  "value": "01 555 0199",
+  "answers": [
+   "facts/heatright-phone.md:7"
+  ]
+ },
+ {
+  "id": "hb4",
+  "kind": "bridge",
+  "question": "Where is the practice of whoever set my stretches?",
+  "value": "Harcourt",
+  "answers": [
+   "facts/anna-clinic.md:7"
+  ]
+ },
+ {
+  "id": "hb5",
+  "kind": "bridge",
+  "question": "When does the restaurant where I ate with my brother close?",
+  "value": "22:00",
+  "answers": [
+   "daily/2024-07-11.md:1"
+  ]
+ },
+ {
+  "id": "hs1",
+  "kind": "single",
+  "question": "Where does Hana teach?",
+  "value": "Crestwood",
+  "answers": [
+   "facts/hana-wife.md:7"
+  ]
+ },
+ {
+  "id": "hs2",
+  "kind": "single",
+  "question": "What time is my train to work?",
+  "value": "07:45",
+  "answers": [
+   "facts/train.md:7"
+  ]
+ },
+ {
+  "id": "hs3",
+  "kind": "single",
+  "question": "When is the HeatRight visit?",
+  "value": "30 July",
+  "answers": [
+   "daily/2024-07-10.md:1"
+  ]
+ },
+ {
+  "id": "hs4",
+  "kind": "single",
+  "question": "How old is Pepper?",
+  "value": "twelve",
+  "answers": [
+   "facts/pepper-age.md:7"
+  ]
+ }
+]
