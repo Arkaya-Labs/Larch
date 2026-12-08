@@ -43,19 +43,28 @@ file(GLOB METAL_SRC CONFIGURE_DEPENDS ${CMAKE_CURRENT_LIST_DIR}/src/metal/*.meta
 # MLX's NAX attention hardcodes macOS 26.2's cooperative-tensor layout (wrong output built for 26.0, M5, 11 Nov),
 # so it is its own metallib for 26.2, which the backend loads only there.
 set(METAL_NAX_SRC "${CMAKE_CURRENT_LIST_DIR}/src/metal/attn_full_nax.metal")
-list(REMOVE_ITEM METAL_SRC "${METAL_NAX_SRC}")
+# Splash's staged expert passes use MPP's matmul2d, whose code path follows the deployment target: their own metallib
+# for macOS 26.4 (Splash's floor), which the backend loads only there.
+set(METAL_MPP_SRC "${CMAKE_CURRENT_LIST_DIR}/src/metal/planes_staged.metal")
+list(REMOVE_ITEM METAL_SRC "${METAL_NAX_SRC}" "${METAL_MPP_SRC}")
 set(nax_target ${CMAKE_OSX_DEPLOYMENT_TARGET})
 if(nax_target VERSION_LESS 26.2)
   set(nax_target 26.2)
 endif()
+set(mpp_target ${CMAKE_OSX_DEPLOYMENT_TARGET})
+if(mpp_target VERSION_LESS 26.4)
+  set(mpp_target 26.4)
+endif()
 file(GLOB_RECURSE METAL_HDR CONFIGURE_DEPENDS ${CMAKE_CURRENT_LIST_DIR}/src/metal/*.h)  # with the vendored mlx/
 set(metal_dir "${CMAKE_CURRENT_BINARY_DIR}/metal")
 set(air_files "")
-foreach(src IN LISTS METAL_SRC METAL_NAX_SRC)
+foreach(src IN LISTS METAL_SRC METAL_NAX_SRC METAL_MPP_SRC)
   get_filename_component(name "${src}" NAME_WE)
   set(target ${CMAKE_OSX_DEPLOYMENT_TARGET})
   if(src STREQUAL METAL_NAX_SRC)
     set(target ${nax_target})
+  elseif(src STREQUAL METAL_MPP_SRC)
+    set(target ${mpp_target})
   endif()
   set(air "${metal_dir}/${name}.air")
   add_custom_command(OUTPUT "${air}"
@@ -66,14 +75,16 @@ foreach(src IN LISTS METAL_SRC METAL_NAX_SRC)
     COMMAND xcrun -sdk macosx metal -O3 -std=metal4.0 -mtargetos=macos${target} -Wall -Werror
             -fmetal-math-mode=safe -I "${CMAKE_CURRENT_LIST_DIR}/src/metal" -c "${src}" -o "${air}"
     DEPENDS "${src}" ${METAL_HDR} VERBATIM)
-  if(NOT src STREQUAL METAL_NAX_SRC)
+  if(NOT src STREQUAL METAL_NAX_SRC AND NOT src STREQUAL METAL_MPP_SRC)
     list(APPEND air_files "${air}")
   endif()
 endforeach()
-foreach(lib larch larch_nax)
+foreach(lib larch larch_nax larch_mpp)
   set(airs ${air_files})
   if(lib STREQUAL larch_nax)
     set(airs "${metal_dir}/attn_full_nax.air")
+  elseif(lib STREQUAL larch_mpp)
+    set(airs "${metal_dir}/planes_staged.air")
   endif()
   add_custom_command(OUTPUT "${metal_dir}/${lib}.metallib"
     COMMAND xcrun -sdk macosx metallib ${airs} -o "${metal_dir}/${lib}.metallib"
@@ -127,6 +138,27 @@ if(LARCH_BUILD_TESTS)
       "MTL_DEBUG_LAYER=1" "MTL_SHADER_VALIDATION=1" "$<TARGET_FILE:metal_perf>" pl-id --device 0 --gate ${gate}
       --down ${down} --experts 4 --rows 5 --slots 3 --n 256 --k 512 --iterations 1 --tile ${tile}
       --partitions ${parts})
+  endforeach()
+  # Splash's staged expert passes (metal_perf pl-id --path planes|native) on --pool 0 routes: 4 experts of 3 or 4
+  # routes (a ragged staged tile each), 8 of 16 (two full tiles each) and 48 of 3 or 2 (staged tiles and column
+  # tiles). 77 before macOS 26.4.
+  foreach(path planes native)
+    foreach(pair "q3_k;q4_k" "q4_k;q6_k" "q5_k;q8_0")
+      list(GET pair 0 gate)
+      list(GET pair 1 down)
+      foreach(shape "4;5;3" "8;16;8" "48;16;8")
+        list(GET shape 0 experts)
+        list(GET shape 1 rows)
+        list(GET shape 2 slots)
+        foreach(parts 1 2)
+          set(name metal_planes_moe_${path}_${gate}_${down}_e${experts}_p${parts})
+          add_test(NAME ${name} COMMAND "${CMAKE_COMMAND}" -E env "MTL_DEBUG_LAYER=1" "MTL_SHADER_VALIDATION=1"
+            "$<TARGET_FILE:metal_perf>" pl-id --device 0 --path ${path} --gate ${gate} --down ${down} --experts
+            ${experts} --rows ${rows} --slots ${slots} --pool 0 --n 256 --k 512 --iterations 1 --partitions ${parts})
+          set_tests_properties(${name} PROPERTIES SKIP_RETURN_CODE 77)
+        endforeach()
+      endforeach()
+    endforeach()
   endforeach()
   # ops on the plain 64 x 32 Q3_K expert tile, which the default's register-prefetch tile replaces.
   add_test(NAME ops_moe_plain_tile COMMAND "${CMAKE_COMMAND}" -E env "LARCH_METAL_MOE_PREFETCH=0" "$<TARGET_FILE:ops>")

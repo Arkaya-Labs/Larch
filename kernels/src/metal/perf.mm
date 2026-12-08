@@ -28,6 +28,8 @@ extern "C" const unsigned char larch_metallib[];
 extern "C" const std::size_t larch_metallib_len;
 extern "C" const unsigned char larch_nax_metallib[];  // attn_full_nax.metal, built for macOS 26.2
 extern "C" const std::size_t larch_nax_metallib_len;
+extern "C" const unsigned char larch_mpp_metallib[];  // planes_staged.metal, built for macOS 26.4
+extern "C" const std::size_t larch_mpp_metallib_len;
 
 namespace {
 
@@ -57,8 +59,8 @@ void usage() {
   std::puts("  metal_perf pl --device ORDINAL --format FORMAT --rows ROWS --n COLS --k WIDTH --iterations COUNT "
             "[--copies C] [--tile 1|2|4|8] [--splits S]   (Splash's column tile on its weight planes)");
   std::puts("  metal_perf pl-id --device ORDINAL --gate FORMAT --down FORMAT --experts COUNT --rows ROWS --slots USED "
-            "--n COLS --k WIDTH --iterations COUNT [--pool P] [--tile 2|4|8] [--partitions 1|2]   (Splash's expert "
-            "column path)");
+            "--n COLS --k WIDTH --iterations COUNT [--pool P] [--tile 2|4|8] [--partitions 1|2] "
+            "[--path column|planes|native]   (Splash's expert passes)");
   std::puts("  metal_perf repack-id --device ORDINAL --experts COUNT --rows ROWS --slots USED --n COLS --k WIDTH "
             "--weighted 0|1 --iterations COUNT   (Q3_K, k a multiple of 512: the repacked-expert prototype)");
   std::puts("  metal_perf affine-q3 --device ORDINAL --rows ROWS --n COLS --k WIDTH --iterations COUNT   (Q3_K, k a "
@@ -281,13 +283,15 @@ void wait_for(id<MTLCommandBuffer> command_buffer, const char* operation) {
   }
 }
 
-id<MTLComputePipelineState> metal_pipeline(id<MTLDevice> device, const std::string& name, bool nax = false) {
-  static id<MTLLibrary> libraries[2] = {nil, nil};  // loaded once a device: st builds 45 pipelines from it
-  __strong id<MTLLibrary>& library = libraries[nax];
+// `lib`: 0 larch.metallib, 1 larch_nax (macOS 26.2), 2 larch_mpp (macOS 26.4); load 1 and 2 only on those.
+id<MTLComputePipelineState> metal_pipeline(id<MTLDevice> device, const std::string& name, int lib = 0) {
+  static id<MTLLibrary> libraries[3] = {nil, nil, nil};  // loaded once a device: st builds 45 pipelines from it
+  __strong id<MTLLibrary>& library = libraries[lib];
   NSError* error = nil;
   if (library.device != device) {
-    dispatch_data_t data = nax ? dispatch_data_create(larch_nax_metallib, larch_nax_metallib_len, nullptr, ^{})
-                               : dispatch_data_create(larch_metallib, larch_metallib_len, nullptr, ^{});
+    const unsigned char* const images[3] = {larch_metallib, larch_nax_metallib, larch_mpp_metallib};
+    const std::size_t lengths[3] = {larch_metallib_len, larch_nax_metallib_len, larch_mpp_metallib_len};
+    dispatch_data_t data = dispatch_data_create(images[lib], lengths[lib], nullptr, ^{});
     library = [device newLibraryWithData:data error:&error];
     if (!library) {
       const char* detail = error.localizedDescription.UTF8String;
@@ -1643,9 +1647,17 @@ pl_plan pl_tiles(const std::vector<int32_t>& ids, uint64_t slots, uint64_t r0, u
 // partitions (default 1). Checks: the activation within 1e-2 of today's, the layer's output within 1e-2 of today's
 // down on the same activation, and every row's activation and output byte-equal to that row alone through the same
 // kernels. Then times both paths. Exits 1 when a check fails.
+// --path planes (native): Splash's staged passes (planes_staged.metal) on the planes (on the GGUF rows as they are)
+// instead of the column path: vv_pl_moe_group plans tiles of 8 routes on the GPU, vv_pl_moe_gather groups their x
+// rows, then the staged gate/up and down (--tile ignored) and vv_moe_reduce. The plan must equal pl_tiles' (a tile
+// column where its expert has at most 2 routes) and the activation is compared in route order; the staged passes are
+// not row-invariant, so no row-alone check (rows_alone=n/a). Exits 77 (ctest's skip) before macOS 26.4.
 void run_pl_id(const arguments& parsed) {
   require_only(parsed, {"--device", "--gate", "--down", "--experts", "--rows", "--slots", "--n", "--k", "--pool",
-                        "--iterations", "--tile", "--partitions"});
+                        "--iterations", "--tile", "--partitions", "--path"});
+  const std::string path = parsed.values.count("--path") ? required(parsed, "--path") : std::string("column");
+  if (path != "column" && path != "planes" && path != "native") fail("--path must be column, planes or native");
+  const bool staged = path != "column", native = path == "native";
   const uint64_t ordinal = bounded(parsed, "--device", 0, std::numeric_limits<int32_t>::max());
   const quant_format gq = format(required(parsed, "--gate")), dq = format(required(parsed, "--down"));
   const uint32_t gfmt = pl_format(gq.dtype), dfmt = pl_format(dq.dtype);
@@ -1656,13 +1668,21 @@ void run_pl_id(const arguments& parsed) {
   const uint64_t k = bounded(parsed, "--k", PL_TILE_ROWS, kMaxDimension);
   const uint64_t pool = parsed.values.count("--pool") ? bounded(parsed, "--pool", 0, experts) : 0;
   const uint64_t iterations = bounded(parsed, "--iterations", 1, kMaxIterations);
-  const uint64_t tile = parsed.values.count("--tile") ? bounded(parsed, "--tile", 2, 8) : 2;
+  const uint64_t tile = staged ? 8 : (parsed.values.count("--tile") ? bounded(parsed, "--tile", 2, 8) : 2);
   const uint64_t partitions = parsed.values.count("--partitions") ? bounded(parsed, "--partitions", 1, 2) : 1;
   if (tile != 2 && tile != 4 && tile != 8) fail("--tile must be 2, 4 or 8");
   if (pool && pool < slots) fail("--pool must be 0 or at least --slots");
   if (n % PL_TILE_ROWS || k % PL_TILE_ROWS) fail("--n and --k must be multiples of 64");
   if (k % gq.block_elements || n % dq.block_elements) fail("--k must be whole --gate blocks and --n whole --down blocks");
   const uint64_t pairs = rows * slots;
+  if (staged && (pairs > PL_GROUP_MAX_PAIRS || k % 256))
+    fail("--path planes|native takes at most 1024 routes (--rows times --slots) and --k a multiple of 256");
+  bool mpp = false;  // larch_mpp, the staged passes' metallib, is built for macOS 26.4
+  if (@available(macOS 26.4, *)) mpp = true;
+  if (staged && !mpp) {
+    std::printf("mode=pl-id path=%s skipped: the staged passes need macOS 26.4\n", path.c_str());
+    std::exit(77);
+  }
 
   rng g(67);
   const bytes gw = quant(gq.dtype, int64_t(experts * n), int64_t(k), g);
@@ -1716,20 +1736,42 @@ void run_pl_id(const arguments& parsed) {
   // Splash's path.
   id<MTLDevice> device = direct_device(ordinal);
   id<MTLCommandQueue> queue = [device newCommandQueue];
-  const std::string suffix = "_r" + std::to_string(tile) + "_k" + std::to_string(partitions);
-  id<MTLComputePipelineState> gu_pipe = metal_pipeline(device, "vv_pl_moe_gu" + suffix);
-  id<MTLComputePipelineState> down_pipe = metal_pipeline(device, "vv_pl_moe_down" + suffix);
+  const int lib = staged ? 2 : 0;  // the staged passes are in larch_mpp
+  const std::string prefix = native ? "vv_nat_moe_st_" : staged ? "vv_pl_moe_st_" : "vv_pl_moe_";
+  const std::string suffix = (staged ? std::string() : "_r" + std::to_string(tile)) + "_k" + std::to_string(partitions);
+  id<MTLComputePipelineState> gu_pipe = metal_pipeline(device, prefix + "gu" + suffix, lib);
+  id<MTLComputePipelineState> down_pipe = metal_pipeline(device, prefix + "down" + suffix, lib);
+  id<MTLComputePipelineState> group_pipe = staged ? metal_pipeline(device, "vv_pl_moe_group", 2) : nil;
+  id<MTLComputePipelineState> gather_pipe = staged ? metal_pipeline(device, "vv_pl_moe_gather", 2) : nil;
   id<MTLComputePipelineState> reduce_pipe = metal_pipeline(device, "vv_moe_reduce");
+  NSUInteger group_threads = 32;  // vv_pl_moe_group's one threadgroup: the routes rounded up to a power of two
+  while (group_threads < pairs) group_threads *= 2;
+  if (staged && group_threads > group_pipe.maxTotalThreadsPerThreadgroup)
+    fail("vv_pl_moe_group cannot take a thread a route");
   const pl_offsets go = pl_layout(gfmt, experts * n, k), dof = pl_layout(dfmt, experts * k, n);
-  const std::vector<uint8_t> gp = planes::repack(gw.data(), gfmt, experts * n, k, k / gq.block_elements * gq.block_bytes);
-  const std::vector<uint8_t> up = planes::repack(uw.data(), gfmt, experts * n, k, k / gq.block_elements * gq.block_bytes);
-  const std::vector<uint8_t> dp = planes::repack(dw.data(), dfmt, experts * k, n, n / dq.block_elements * dq.block_bytes);
+  // native binds the GGUF rows as they are, plane1 their row bytes (planes_abi.h); the other paths the planes.
+  const uint64_t g_rs = k / gq.block_elements * gq.block_bytes, d_rs = n / dq.block_elements * dq.block_bytes;
+  const std::vector<uint8_t> gp = native ? gw : planes::repack(gw.data(), gfmt, experts * n, k, g_rs);
+  const std::vector<uint8_t> up = native ? uw : planes::repack(uw.data(), gfmt, experts * n, k, g_rs);
+  const std::vector<uint8_t> dp = native ? dw : planes::repack(dw.data(), dfmt, experts * k, n, d_rs);
+  const uint64_t g_plane1 = native ? g_rs : go.plane1, g_meta = native ? 0 : go.meta;
+  const uint64_t d_plane1 = native ? d_rs : dof.plane1, d_meta = native ? 0 : dof.meta;
   id<MTLBuffer> g_buf = pl_buffer(device, gp.data(), gp.size()), u_buf = pl_buffer(device, up.data(), up.size()),
                 d_buf = pl_buffer(device, dp.data(), dp.size()), x_buf = pl_buffer(device, x.data(), x.size()),
                 wt_buf = pl_buffer(device, wts.data(), pairs * 4);
-  id<MTLBuffer> act_buf = pl_buffer(device, nullptr, pairs * n * 2), part_buf = pl_buffer(device, nullptr, pairs * k * 4),
+  // The staged passes' activation is grouped, with 8 rows past the last for the down pass's matmul.
+  id<MTLBuffer> act_buf = pl_buffer(device, nullptr, (pairs + (staged ? 8 : 0)) * n * 2),
+                part_buf = pl_buffer(device, nullptr, pairs * k * 4),
                 out_buf = pl_buffer(device, nullptr, rows * k * 4);
   id<MTLBuffer> act_alone = pl_buffer(device, nullptr, pairs * n * 2), out_alone = pl_buffer(device, nullptr, rows * k * 4);
+  // The staged passes' plan (`pairs` tiles, those past the last of 0 rows) and grouped x rows (8 past the last).
+  id<MTLBuffer> ids_buf = nil, tiles_buf = nil, routes_buf = nil, xg_buf = nil;
+  if (staged) {
+    ids_buf = pl_buffer(device, ids.data(), pairs * 4);
+    tiles_buf = pl_buffer(device, nullptr, pairs * sizeof(pl_moe_tile));
+    routes_buf = pl_buffer(device, nullptr, pairs * 4);
+    xg_buf = pl_buffer(device, nullptr, (pairs + 8) * k * 2);
+  }
   // The plan of rows [r0, r1): its tiles and routes in buffers of their own.
   struct plan_buffers {
     id<MTLBuffer> tiles, routes;
@@ -1740,7 +1782,7 @@ void run_pl_id(const arguments& parsed) {
                         pl_buffer(device, plan.routes.data(), plan.routes.size() * 4), uint32_t(plan.tiles.size())};
   };
   const pl_plan whole = pl_tiles(ids, slots, 0, rows, tile);
-  const plan_buffers whole_b = buffers_of(whole);
+  const plan_buffers whole_b = staged ? plan_buffers{tiles_buf, routes_buf, uint32_t(pairs)} : buffers_of(whole);
   // The gate/up pass of a plan into act, then the layer's rest for rows [r0, r1) into out.
   const auto gate_up = [&](id<MTLComputeCommandEncoder> e, const plan_buffers& b, id<MTLBuffer> act) {
     pl_moe_args a = {};
@@ -1751,15 +1793,32 @@ void run_pl_id(const arguments& parsed) {
     a.fmt = gfmt;
     a.slots = uint32_t(slots);
     a.tiles = b.count;
-    a.plane1 = go.plane1;
-    a.meta = go.meta;
-    a.up_plane1 = go.plane1;
-    a.up_meta = go.meta;
-    pl_encode(e, gu_pipe, {{x_buf, 0}, {g_buf, 0}, {u_buf, 0}, {b.tiles, 0}, {b.routes, 0}, {act, 0}}, &a, sizeof a,
-              MTLSizeMake(NSUInteger(n / 32), b.count, 1), NSUInteger(64 * partitions));
+    a.plane1 = g_plane1;
+    a.meta = g_meta;
+    a.up_plane1 = g_plane1;
+    a.up_meta = g_meta;
+    const MTLSize grid = MTLSizeMake(NSUInteger(n / 32), b.count, 1);
+    if (staged)  // the grouped x rows in, grouped activation rows out
+      pl_encode(e, gu_pipe, {{xg_buf, 0}, {g_buf, 0}, {u_buf, 0}, {b.tiles, 0}, {act, 0}}, &a, sizeof a, grid,
+                NSUInteger(64 * partitions));
+    else
+      pl_encode(e, gu_pipe, {{x_buf, 0}, {g_buf, 0}, {u_buf, 0}, {b.tiles, 0}, {b.routes, 0}, {act, 0}}, &a, sizeof a,
+                grid, NSUInteger(64 * partitions));
   };
   const auto layer = [&](id<MTLComputeCommandEncoder> e, const plan_buffers& b, uint64_t r0, uint64_t r1,
                          id<MTLBuffer> act, id<MTLBuffer> out) {
+    if (staged) {  // the plan, then the tiles' x rows grouped
+      const pl_group_args ga = {uint32_t(pairs), uint32_t(experts), 8, 2};
+      pl_encode(e, group_pipe, {{ids_buf, 0}, {tiles_buf, 0}, {routes_buf, 0}}, &ga, sizeof ga, MTLSizeMake(1, 1, 1),
+                group_threads);
+      pl_moe_args xa = {};
+      xa.x_rs = k * 2;
+      xa.k = uint32_t(k);
+      xa.slots = uint32_t(slots);
+      xa.tiles = uint32_t(pairs);
+      pl_encode(e, gather_pipe, {{x_buf, 0}, {tiles_buf, 0}, {routes_buf, 0}, {xg_buf, 0}}, &xa, sizeof xa,
+                MTLSizeMake(NSUInteger(pairs), NSUInteger(k / 256), 1), 256);
+    }
     gate_up(e, b, act);
     pl_moe_args d = {};
     d.x_rs = n * 2;
@@ -1770,8 +1829,8 @@ void run_pl_id(const arguments& parsed) {
     d.slots = uint32_t(slots);
     d.tiles = b.count;
     d.weighted = 0;  // f32 sums
-    d.plane1 = dof.plane1;
-    d.meta = dof.meta;
+    d.plane1 = d_plane1;
+    d.meta = d_meta;
     pl_encode(e, down_pipe, {{act, 0}, {d_buf, 0}, {b.tiles, 0}, {b.routes, 0}, {part_buf, 0}}, &d, sizeof d,
               MTLSizeMake(NSUInteger(k / 64), b.count, 1), NSUInteger(64 * partitions));
     id_args r = {};
@@ -1789,26 +1848,51 @@ void run_pl_id(const arguments& parsed) {
   };
   pl_run(queue, 1, [&](id<MTLComputeCommandEncoder> e, uint64_t) { layer(e, whole_b, 0, rows, act_buf, out_buf); },
          "pl-id check");
-  std::vector<plan_buffers> alone;
-  for (uint64_t r = 0; r < rows; ++r) alone.push_back(buffers_of(pl_tiles(ids, slots, r, r + 1, tile)));
-  pl_run(queue, rows, [&](id<MTLComputeCommandEncoder> e, uint64_t r) { layer(e, alone[r], r, r + 1, act_alone, out_alone); },
-         "pl-id rows alone");
-  // The activation against today's; today's down on Splash's activation against Splash's down.
-  std::vector<float> act_mine(size_t(pairs * n)), act_today(size_t(pairs * n));
+  bool same = true, grouped = true;  // the column path's rows alone; the staged plan against pl_tiles'
+  if (!staged) {
+    std::vector<plan_buffers> alone;
+    for (uint64_t r = 0; r < rows; ++r) alone.push_back(buffers_of(pl_tiles(ids, slots, r, r + 1, tile)));
+    pl_run(queue, rows,
+           [&](id<MTLComputeCommandEncoder> e, uint64_t r) { layer(e, alone[r], r, r + 1, act_alone, out_alone); },
+           "pl-id rows alone");
+    same = std::memcmp(act_buf.contents, act_alone.contents, size_t(pairs * n * 2)) == 0 &&
+           std::memcmp(out_buf.contents, out_alone.contents, size_t(rows * k * 4)) == 0;
+  } else {
+    const auto* t = static_cast<const pl_moe_tile*>(tiles_buf.contents);
+    grouped = std::memcmp(routes_buf.contents, whole.routes.data(), size_t(pairs * 4)) == 0;
+    for (size_t i = 0; i < size_t(pairs); ++i) {
+      if (i >= whole.tiles.size()) {
+        grouped = grouped && t[i].rows == 0;
+        continue;
+      }
+      const pl_moe_tile& w = whole.tiles[i];
+      const uint32_t column = std::count(ids.begin(), ids.end(), int32_t(w.expert)) <= 2 ? 1 : 0;
+      grouped = grouped && t[i].expert == w.expert && t[i].first == w.first && t[i].rows == w.rows &&
+                t[i].column == column;
+    }
+  }
+  // The activation in route order (staged: grouped row g is route routes[g]) against today's; today's down on it
+  // against Splash's down.
+  std::vector<uint16_t> act_routed(static_cast<size_t>(pairs * n));
   const auto* ah = static_cast<const uint16_t*>(act_buf.contents);
+  const auto* routed = staged ? static_cast<const uint32_t*>(routes_buf.contents) : nullptr;
+  for (uint64_t gi = 0; gi < pairs; ++gi) {
+    const uint64_t route = routed ? routed[gi] : gi;
+    if (route >= pairs) fail("pl-id: vv_pl_moe_group wrote a route out of range");
+    std::memcpy(act_routed.data() + route * n, ah + gi * n, size_t(n * 2));
+  }
+  std::vector<float> act_mine(static_cast<size_t>(pairs * n)), act_today(static_cast<size_t>(pairs * n));
   for (uint64_t i = 0; i < pairs * n; ++i) {
-    act_mine[size_t(i)] = planes::half_bits_to_float(ah[i]);
+    act_mine[size_t(i)] = planes::half_bits_to_float(act_routed[size_t(i)]);
     act_today[size_t(i)] = planes::half_bits_to_float(act_ref[size_t(i)]);
   }
   const double act_rel = pl_max_rel(act_mine.data(), act_today.data(), pairs * n);
-  run.upload(act_vv, act_buf.contents, pairs * n * 2, "pl-id activation upload");
+  run.upload(act_vv, act_routed.data(), pairs * n * 2, "pl-id activation upload");
   check(larch_mmvq_id(run.stream, &down_t, &act_t, &ids_t, nullptr, &wt_t, &out_t), run.device, "pl-id down ref");
   std::vector<float> out_ref(size_t(rows * k));
   check(larch_download(run.stream, out_vv, 0, out_ref.data(), rows * k * 4), run.device, "pl-id out download");
   run.sync("pl-id down reference");
   const double out_rel = pl_max_rel(static_cast<const float*>(out_buf.contents), out_ref.data(), rows * k);
-  const bool same = std::memcmp(act_buf.contents, act_alone.contents, size_t(pairs * n * 2)) == 0 &&
-                    std::memcmp(out_buf.contents, out_alone.contents, size_t(rows * k * 4)) == 0;
   const double pl_ns = pl_run(queue, iterations, [&](id<MTLComputeCommandEncoder> e, uint64_t) {
     layer(e, whole_b, 0, rows, act_buf, out_buf);
   }, "pl-id timing");
@@ -1816,20 +1900,25 @@ void run_pl_id(const arguments& parsed) {
     gate_up(e, whole_b, act_buf);
   }, "pl-id gate/up timing");
   const double it = double(iterations);
-  const bool ok = act_rel <= 1e-2 && out_rel <= 1e-2 && same;
-  std::printf("mode=pl-id gate=%s down=%s experts=%llu rows=%llu slots=%llu n=%llu k=%llu pool=%llu distinct=%llu "
-              "tiles=%u tile=%llu partitions=%llu iterations=%llu pl_us=%.3f pl_gu_us=%.3f larch_us=%.3f "
-              "larch_gu_us=%.3f larch_down_us=%.3f pl_vs_larch=%.3f act_rel=%.3g out_rel=%.3g rows_alone=%s %s\n",
-              required(parsed, "--gate").c_str(), required(parsed, "--down").c_str(),
+  const bool ok = act_rel <= 1e-2 && out_rel <= 1e-2 && same && grouped;
+  std::printf("mode=pl-id path=%s gate=%s down=%s experts=%llu rows=%llu slots=%llu n=%llu k=%llu pool=%llu "
+              "distinct=%llu tiles=%u tile=%llu partitions=%llu iterations=%llu pl_us=%.3f pl_gu_us=%.3f larch_us=%.3f "
+              "larch_gu_us=%.3f larch_down_us=%.3f pl_vs_larch=%.3f act_rel=%.3g out_rel=%.3g rows_alone=%s "
+              "grouping=%s %s\n",
+              path.c_str(), required(parsed, "--gate").c_str(), required(parsed, "--down").c_str(),
               static_cast<unsigned long long>(experts), static_cast<unsigned long long>(rows),
               static_cast<unsigned long long>(slots), static_cast<unsigned long long>(n),
               static_cast<unsigned long long>(k), static_cast<unsigned long long>(pool),
-              static_cast<unsigned long long>(whole.experts), whole_b.count, static_cast<unsigned long long>(tile),
+              static_cast<unsigned long long>(whole.experts), uint32_t(whole.tiles.size()),
+              static_cast<unsigned long long>(tile),
               static_cast<unsigned long long>(partitions), static_cast<unsigned long long>(iterations),
               pl_ns / 1e3 / it, pl_gu_ns / 1e3 / it, double(gu_ns + down_ns) / 1e3 / it, double(gu_ns) / 1e3 / it,
               double(down_ns) / 1e3 / it, pl_ns / double(gu_ns + down_ns), act_rel, out_rel,
-              same ? "byte-equal" : "DIFFER", ok ? "pass" : "FAIL");
-  if (!ok) fail("pl-id: an output differs from today's by more than 1e-2 of the peak, or from the row alone");
+              staged ? "n/a" : same ? "byte-equal" : "DIFFER", !staged ? "n/a" : grouped ? "match" : "DIFFER",
+              ok ? "pass" : "FAIL");
+  if (!ok)
+    fail("pl-id: an output differs from today's by more than 1e-2 of the peak, or from the row alone, or the staged "
+         "plan from pl_tiles'");
 }
 
 }  // namespace
