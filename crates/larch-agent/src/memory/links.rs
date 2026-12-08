@@ -500,19 +500,11 @@ impl Graph {
         rank: impl Fn(&(String, u32)) -> K,
     ) -> Vec<(String, u32)> {
         let named = &said.named;
-        let mut df: HashMap<usize, usize> = HashMap::new();
-        for (_, ids) in &self.lines {
-            for &id in ids {
-                *df.entry(id).or_default() += 1;
-            }
-        }
-        let total = self.lines.len() as f64;
-        // Above 0 even for a name every line says, so one line about one person is found.
-        let idf = |id: usize| (1.0 + total / *df.get(&id).unwrap_or(&1) as f64).ln();
+        let idf = self.idf();
         // Each line's score, and how many names it says besides the query's: of equal lines, the
         // ones about them alone come first ("Ines was born on 14 March" before a note that also
         // names Porto and a street).
-        let mut found: Vec<(f64, K, usize, &(String, u32))> = (self.lines.iter())
+        let found = (self.lines.iter())
             .filter_map(|(key, ids)| {
                 let s: f64 = ids
                     .iter()
@@ -523,14 +515,62 @@ impl Graph {
                 (s > 0.0).then(|| (s, rank(key), others, key))
             })
             .collect();
-        found.sort_by(|a, b| {
-            b.0.total_cmp(&a.0)
-                .then(a.1.cmp(&b.1))
-                .then(a.2.cmp(&b.2))
-                .then(a.3.cmp(b.3))
-        });
-        found.into_iter().map(|(_, _, _, k)| k.clone()).collect()
+        best_first(found)
     }
+
+    /// The lines that share a name with the seeds, none of them a seed: `seed` gives a seed
+    /// line's place (0 is the best). A shared name counts its rarity divided by one more than its
+    /// seed's place, so a line about whom the best seed names comes first ("Boiler quote from
+    /// Tomasz Nowak" leads to "Tomasz Nowak, phone 07700 900417"); then by `rank`, then fewest
+    /// names, then by key.
+    pub(crate) fn neighbours<K: Ord>(
+        &self,
+        seed: impl Fn(&(String, u32)) -> Option<usize>,
+        rank: impl Fn(&(String, u32)) -> K,
+    ) -> Vec<(String, u32)> {
+        let idf = self.idf();
+        let seeds: Vec<(usize, &[usize])> = (self.lines.iter())
+            .filter_map(|(key, ids)| seed(key).map(|at| (at, ids.as_slice())))
+            .collect();
+        let found = (self.lines.iter())
+            .filter(|(key, _)| seed(key).is_none())
+            .filter_map(|(key, ids)| {
+                let s: f64 = (seeds.iter())
+                    .map(|(at, names)| {
+                        let shared = ids.iter().filter(|i| names.contains(i));
+                        shared.map(|&i| idf(i)).sum::<f64>() / (at + 1) as f64
+                    })
+                    .sum();
+                (s > 0.0).then(|| (s, rank(key), ids.len(), key))
+            })
+            .collect();
+        best_first(found)
+    }
+
+    /// How rare a node's name is over all the lines: above 0 even for a name every line says, so
+    /// one line about one person is found.
+    fn idf(&self) -> impl Fn(usize) -> f64 {
+        let mut df: HashMap<usize, usize> = HashMap::new();
+        for (_, ids) in &self.lines {
+            for &id in ids {
+                *df.entry(id).or_default() += 1;
+            }
+        }
+        let total = self.lines.len() as f64;
+        move |id| (1.0 + total / *df.get(&id).unwrap_or(&1) as f64).ln()
+    }
+}
+
+/// The keys of (score, rank, names, key), highest score first, then lowest rank, then fewest
+/// names, then by key.
+fn best_first<K: Ord>(mut found: Vec<(f64, K, usize, &(String, u32))>) -> Vec<(String, u32)> {
+    found.sort_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then(a.1.cmp(&b.1))
+            .then(a.2.cmp(&b.2))
+            .then(a.3.cmp(b.3))
+    });
+    found.into_iter().map(|(_, _, _, k)| k.clone()).collect()
 }
 
 /// Who a query names, as `Graph::said` reads it.

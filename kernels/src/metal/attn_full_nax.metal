@@ -26,19 +26,29 @@ instantiate_kernel("vv_attn_full_nax64", attention_nax, half, 64, 32, 64, 64, 4,
 // against f16 (MLX's mixed mma). Masked scores take finite_min, so a dead row (past the tile's rows, whose Q loads
 // as zeros) stays finite and is never stored. Tile x counts the sequences' BQ-row tiles in order; the host launches
 // an upper bound, and the tiles past the last return at once. head_dim is exactly BD.
-template <int BD, int WM, int WN, bool HM>
-[[kernel, max_total_threads_per_threadgroup(WM * WN * 32)]] void attn_paged_nax(
-    const device uchar* q [[buffer(0)]], const device half* kp [[buffer(1)]], const device half* vp [[buffer(2)]],
-    const device uchar* bt [[buffer(3)]], const device uchar* lens [[buffer(4)]],
-    const device uchar* start [[buffer(5)]], device uchar* out [[buffer(6)]], constant attn_args& a [[buffer(7)]],
-    uint simd_lane_id [[thread_index_in_simdgroup]], uint simd_group_id [[simdgroup_index_in_threadgroup]],
-    uint3 tg [[threadgroup_position_in_grid]]) {
+//
+// With QSA (vv_qsa_paged_nax256, larch_qsa_attn's prefill form): the same tiles over the same positions, and a row
+// past the dense rows (nb = (p + 1) / block complete blocks, more than top) also masks every position before its
+// tail nb block .. p whose block is not set in its row of `sel` (vv_qsa_select's picks, a bit a block), as llama.cpp
+// masks flash attention to the picked blocks (qwen4exp.cpp build_qsa_sel). A step whose 32 positions a row keeps
+// none of leaves that row's softmax where it was: masked scores give exp2(0) = 1 against a finite_min max only
+// until the row's first kept position, whose factor exp2(finite_min - max) then clears them, and every row keeps
+// its own position.
+#define NAX_XCHG 512  // the score exchange's floats a simdgroup: its 16 x 32 scores, 8 a lane
+
+template <int BD, int WM, int WN, bool HM, bool QSA>
+METAL_FUNC void paged_nax(const device uchar* q, const device half* kp, const device half* vp, const device uchar* bt,
+                          const device uchar* lens, const device uchar* start, device uchar* out,
+                          constant attn_args& a, const device uint* sel, u64 sel_rs, uint block, uint top,
+                          threadgroup float* xchg, uint simd_lane_id, uint simd_group_id, uint3 tg) {
   constexpr short kU = 16, BQ = WM * kU, BK = 2 * kU, TK = BK / kU, TD = BD / kU, TDh = TD / WN, BDh = BD / WN;
   static_assert(TD % WN == 0 && TDh % 2 == 0, "each d group holds pairs of 16-wide head_dim fragments");
   using stile_t = NAXTile<float, 1, TK>;
   using otile_t = NAXTile<float, 1, TDh>;
   using frag_t = stile_t::NAXFrag_t;
   constexpr short kEPF = frag_t::kElemsPerFrag, kRowsPT = otile_t::kRowsPerThread;
+  constexpr short kXchg = TK * kEPF * 32;  // one simdgroup's scores in the exchange
+  static_assert(kXchg == NAX_XCHG, "the kernels size the exchange with NAX_XCHG");
 
   uint t = HM ? tg.y : tg.x, s = 0, first = 0, len = 0;
   for (; s < a.seqs; ++s, first += len, t -= (len + BQ - 1) / BQ) {
@@ -70,7 +80,19 @@ template <int BD, int WM, int WN, bool HM>
   const float scale2 = a.scale * 1.44269504089f;  // exp2 softmax
   const short2 coord = otile_t::NAXFrag_t::get_coord();
   const short sm = coord.y, sn = coord.x;
-  threadgroup float s_xchg[WM][WN][TK * kEPF * 32];
+  // QSA: per row this thread masks, from nb block on its tail; before it, a sparse row's picks.
+  uint tail[stile_t::kFragThrRows];
+  const device uint* picks[stile_t::kFragThrRows];
+  if constexpr (QSA) {
+    STEEL_PRAGMA_UNROLL
+    for (short ii = 0; ii < stile_t::kFragThrRows; ii++) {
+      const short lr = tm + ii * stile_t::kFragRowsJump + sm;  // the row in the tile; past `rows` a dead row
+      const uint nb = uint(pos0 + lr + 1) / block;
+      const bool sparse = uint(lr) < rows && nb > top;
+      tail[ii] = sparse ? nb * block : 0;
+      picks[ii] = sparse ? (const device uint*)((const device uchar*)sel + u64(first + j0 + lr) * sel_rs) : sel;
+    }
+  }
 
   const int kb_lim = (kend + BK - 1) / BK, kb_min_causal = pos0 / BK;
   for (int kb = 0; kb < kb_lim; kb++) {
@@ -107,7 +129,7 @@ template <int BD, int WM, int WN, bool HM>
     }
 
     if constexpr (WN > 1) {  // every d group's partial scores, added in d group order
-      threadgroup float* slot = s_xchg[row_group][d_group];
+      threadgroup float* slot = xchg + (row_group * WN + d_group) * kXchg;
       const short base = short(simd_lane_id) * (TK * kEPF);
       STEEL_PRAGMA_UNROLL
       for (short ik = 0; ik < TK; ik++) {
@@ -120,11 +142,11 @@ template <int BD, int WM, int WN, bool HM>
       for (short ik = 0; ik < TK; ik++) {
         thread auto& sf = Stile.frag_at(0, ik);
         STEEL_PRAGMA_UNROLL
-        for (short i = 0; i < kEPF; i++) sf[i] = s_xchg[row_group][0][base + ik * kEPF + i];
+        for (short i = 0; i < kEPF; i++) sf[i] = xchg[row_group * WN * kXchg + base + ik * kEPF + i];
         STEEL_PRAGMA_UNROLL
         for (short peer = 1; peer < WN; peer++)
           STEEL_PRAGMA_UNROLL
-          for (short i = 0; i < kEPF; i++) sf[i] += s_xchg[row_group][peer][base + ik * kEPF + i];
+          for (short i = 0; i < kEPF; i++) sf[i] += xchg[(row_group * WN + peer) * kXchg + base + ik * kEPF + i];
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -132,7 +154,7 @@ template <int BD, int WM, int WN, bool HM>
     STEEL_PRAGMA_UNROLL
     for (short ii = 0; ii < stile_t::kElemsPerTile; ii++) Stile.elems()[ii] *= scale2;
 
-    if (kb >= kb_min_causal) {  // causal: row position r sees keys c <= r (and so none at or past kend)
+    if (QSA || kb >= kb_min_causal) {  // causal: row position r sees keys c <= r (and so none at or past kend)
       const int base_row = pos0 + tm, base_col = kb * BK;
       STEEL_PRAGMA_UNROLL
       for (short ik = 0; ik < TK; ik++) {
@@ -143,7 +165,12 @@ template <int BD, int WM, int WN, bool HM>
           for (short jj = 0; jj < stile_t::kFragThrCols; jj++) {
             const int r = base_row + ii * stile_t::kFragRowsJump + sm, c = base_col + ik * kU + jj + sn;
             const short loc = ii * stile_t::kFragThrCols + jj;
-            fg[loc] = r < c ? Limits<float>::finite_min : fg[loc];
+            bool off = r < c;
+            if constexpr (QSA) {
+              const uint b = uint(c) / block;
+              off = off || (uint(c) < tail[ii] && !((picks[ii][b >> 5] >> (b & 31)) & 1u));
+            }
+            fg[loc] = off ? Limits<float>::finite_min : fg[loc];
           }
         }
       }
@@ -189,10 +216,37 @@ template <int BD, int WM, int WN, bool HM>
   else
     Otile.store(O, o_ld);
 }
+template <int BD, int WM, int WN, bool HM>
+[[kernel, max_total_threads_per_threadgroup(WM * WN * 32)]] void attn_paged_nax(
+    const device uchar* q [[buffer(0)]], const device half* kp [[buffer(1)]], const device half* vp [[buffer(2)]],
+    const device uchar* bt [[buffer(3)]], const device uchar* lens [[buffer(4)]],
+    const device uchar* start [[buffer(5)]], device uchar* out [[buffer(6)]], constant attn_args& a [[buffer(7)]],
+    uint simd_lane_id [[thread_index_in_simdgroup]], uint simd_group_id [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  threadgroup float xchg[WN > 1 ? WM * WN * NAX_XCHG : 1];
+  paged_nax<BD, WM, WN, HM, false>(q, kp, vp, bt, lens, start, out, a, nullptr, 0, 1, 0, xchg, simd_lane_id,
+                                   simd_group_id, tg);
+}
+
+// larch_qsa_attn's prefill rows (backend.mm qsa_attn): attn_paged_nax's tiles with QSA's mask, sel after out and the
+// mask's own args after attn_paged_nax's.
+template <int BD, int WM, int WN>
+[[kernel, max_total_threads_per_threadgroup(WM * WN * 32)]] void qsa_paged_nax(
+    const device uchar* q [[buffer(0)]], const device half* kp [[buffer(1)]], const device half* vp [[buffer(2)]],
+    const device uchar* bt [[buffer(3)]], const device uchar* lens [[buffer(4)]],
+    const device uchar* start [[buffer(5)]], device uchar* out [[buffer(6)]], const device uint* sel [[buffer(7)]],
+    constant qsa_nax_args& m [[buffer(8)]], uint simd_lane_id [[thread_index_in_simdgroup]],
+    uint simd_group_id [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {
+  threadgroup float xchg[WN > 1 ? WM * WN * NAX_XCHG : 1];
+  paged_nax<BD, WM, WN, false, true>(q, kp, vp, bt, lens, start, out, m.a, sel, m.sel_rs, m.block, m.top, xchg,
+                                     simd_lane_id, simd_group_id, tg);
+}
+
 // head_dim 64 and 128 without a split, 256 split in 4 (MLX's wide-head shape): 64 q rows, 4 simdgroups at 64 and
 // 128, 32 rows in 2 x 4 at 256 (16 KB of score exchange). HM (the _hm kernels, LARCH_METAL_ATTN_NAX_HM) swaps the
 // grid so x is the q head: the threadgroups that run together then read every kv head's half of the same pool slots,
-// for A/B timing at long contexts (1.5x MLX at 32K positions with x the tile, M5, 27 Nov).
+// for A/B timing at long contexts (1.5x MLX at 32K positions with x the tile, M5, 27 Nov). QSA at head_dim 256 only
+// (Qwen 4's), x the tile.
 #define PAGED_NAX(name, bd, wm, wn, hm)                                                     \
   template [[host_name(name)]] kernel decltype(attn_paged_nax<bd, wm, wn, hm>) attn_paged_nax<bd, wm, wn, hm>;
 PAGED_NAX("vv_attn_paged_nax64", 64, 4, 1, false)
@@ -201,6 +255,7 @@ PAGED_NAX("vv_attn_paged_nax256", 256, 2, 4, false)
 PAGED_NAX("vv_attn_paged_nax64_hm", 64, 4, 1, true)
 PAGED_NAX("vv_attn_paged_nax128_hm", 128, 4, 1, true)
 PAGED_NAX("vv_attn_paged_nax256_hm", 256, 2, 4, true)
+template [[host_name("vv_qsa_paged_nax256")]] kernel decltype(qsa_paged_nax<256, 2, 4>) qsa_paged_nax<256, 2, 4>;
 #pragma clang diagnostic pop
 
 // Grouped mmvq_id for a prefill on NAX fragments: MLX's affine_gather_qmm_rhs_nax (quantized_nax.h, transpose,

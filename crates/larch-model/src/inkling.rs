@@ -566,7 +566,7 @@ impl Inkling {
         let wrap = match Mmap::map(f.get_ref()) {
             Ok(map) if map.bytes() == len && g.data_offset.is_multiple_of(32) => {
                 // No gap: one wrap, or past the limit two that meet at a tensor.
-                let wraps = wrap_map(dev, &map, &spans, end, None)?;
+                let wraps = wrap_map(dev, &map, &spans, end, &[])?;
                 wraps.map(|(lo, hi)| (map, lo, hi.into_iter().next()))
             }
             _ => None,

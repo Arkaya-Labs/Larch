@@ -519,18 +519,19 @@ static void deferred_dequant() {
   }
 }
 
-// k 256 leaves 4 of mmvq_mma's 8 simdgroups without a k step.
+// k 256 leaves 4 of mmvq_mma's 8 simdgroups without a k step; Q8_0's k 256 and 768 are whole 64-wide steps, so it
+// takes mmvq_mma from 3 rows too (mmvq_tiles' k 96 keeps its other kernels).
 static void mmvq_rows() {
   constexpr int64_t n = 67;
   for (const int64_t k : {256, 768}) {
-    for (const larch_dtype q : {LARCH_Q3_K, LARCH_Q4_K, LARCH_Q5_K, LARCH_Q6_K}) {
+    for (const larch_dtype q : {LARCH_Q3_K, LARCH_Q4_K, LARCH_Q5_K, LARCH_Q6_K, LARCH_Q8_0}) {
       const both w = up(make(q, {n, k}, 2)), bias = up(make(LARCH_F32, {n}, 3));
       for (int64_t rows = 1; rows <= 16; ++rows) {
         const both x = up(make(LARCH_F16, {rows, k}, 5));
         for (const larch_dtype out_type : {LARCH_F16, LARCH_F32}) {
           for (const bool with_bias : {false, true}) {
             const both out = up(make(out_type, {rows, n}, 7));
-            const std::string name = "mmvq " + std::string(q == LARCH_Q3_K ? "q3_k" : q == LARCH_Q4_K ? "q4_k" : q == LARCH_Q5_K ? "q5_k" : "q6_k") + " k " +
+            const std::string name = "mmvq " + std::string(q == LARCH_Q3_K ? "q3_k" : q == LARCH_Q4_K ? "q4_k" : q == LARCH_Q5_K ? "q5_k" : q == LARCH_Q6_K ? "q6_k" : "q8_0") + " k " +
                                      std::to_string(k) + ", " + std::to_string(rows) + " rows " +
                                      (out_type == LARCH_F16 ? "f16" : "f32") +
                                      (with_bias ? " bias" : " no bias");
@@ -540,6 +541,23 @@ static void mmvq_rows() {
             same(name, out, out_type == LARCH_F16 ? 2e-3 : 1e-3, 1e-3);
           }
         }
+      }
+    }
+  }
+  // Q8_0 at 1 row: a partial 8-block step below k 512 (k 480), and from there, split 4 ways in k, a partial 32-block
+  // step (k 1056) and Qwen 4's narrow 8192 x 260.
+  for (const auto& [n_q8, k] : {std::pair<int64_t, int64_t>{67, 480}, {67, 1056}, {260, 8192}}) {
+    const both w = up(make(LARCH_Q8_0, {n_q8, k}, 2)), bias = up(make(LARCH_F32, {n_q8}, 3));
+    const both x = up(make(LARCH_F16, {1, k}, 5));
+    for (const larch_dtype out_type : {LARCH_F16, LARCH_F32}) {
+      for (const bool with_bias : {false, true}) {
+        const both out = up(make(out_type, {1, n_q8}, 7));
+        const std::string name = "mmvq q8_0 k " + std::to_string(k) + " n " + std::to_string(n_q8) + ", 1 row " +
+                                 (out_type == LARCH_F16 ? "f16" : "f32") + (with_bias ? " bias" : " no bias");
+        run(name, [&](int i) {
+          return larch_mmvq(sides[i].s, &w.t[i], &x.t[i], with_bias ? &bias.t[i] : nullptr, &out.t[i]);
+        });
+        same(name, out, out_type == LARCH_F16 ? 2e-3 : 1e-3, 1e-3);
       }
     }
   }
