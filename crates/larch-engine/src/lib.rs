@@ -7,6 +7,7 @@ mod engine;
 mod fault;
 mod fit;
 pub use fit::DOC_POOL_FRACTION;
+pub use sched::BLOCK_TOKENS;
 pub mod grammar;
 mod guard;
 mod guess;
