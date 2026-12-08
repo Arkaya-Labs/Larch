@@ -19,8 +19,9 @@
 // at its route, for vv_moe_reduce to add in slot order, where Splash stores bf16 grouped rows and combines them; a
 // tile's column-tile choice comes from its descriptor (pl_moe_tile::column) instead of Splash's tile scan; the native
 // source decodes the GGUF blocks in place to the planes' values (StagedColumn's per-lane walk, a block's header loaded
-// once); the grouping places each expert's routes in ascending route order (deterministic) where Splash's atomic
-// cursors place them in arrival order, and has no shared experts, slots or verified lanes.
+// once, as is each block part that several groups share); the grouping places each expert's routes in ascending
+// route order (deterministic) where Splash's atomic cursors place them in arrival order, and has no shared experts,
+// slots or verified lanes.
 // MPP's matmul2d picks its code path by the deployment target: this file builds into its own metallib for macOS 26.4
 // (Splash's floor), which a backend loads only there (metal.cmake).
 // Keep the source order of float operations: before the includes.
@@ -99,11 +100,14 @@ struct PlaneColumn {
   }
 };
 
-// The GGUF blocks of a native format, read in place (row r of a [N, k] tensor at w + r row_bytes): load(b, j) the
-// bytes group j of block b decodes from, loadMeta(b) the block's scale fields as the plane format's Meta (so F::coef
-// gives the planes' scales), codes(w, i, j) the 4 codes of elements 4i..4i+3 of group j, one a byte. Q4_K and Q5_K
-// read 16 bytes at once (rows 16-byte aligned: blocks of 144 and 176 bytes); Q3_K, Q6_K and Q8_0 blocks (110, 210,
-// 34 bytes) are 2-byte aligned, read a halfword at a time.
+// The GGUF blocks of a native format, read in place (row r of a [N, k] tensor at w + r row_bytes). A group's codes
+// come from two parts of its block that neighbouring groups share: Q (the low bits, qs/ql bytes) and H (the high
+// bits, hmask/qh; none for Q4_K and Q8_0). loadQ(b, j, p) and loadH(b, j, p) load group j of block b's part into the
+// payload p; qkey(j) and hkey(j) name the part inside the block, equal for groups that read the same bytes, so a walk
+// loads a part once for all the groups that share it (NativeColumn::load). loadMeta(b) gives the block's scale fields
+// as the plane format's Meta (so F::coef gives the planes' scales); codes(w, i, j) the 4 codes of elements 4i..4i+3 of
+// group j, one a byte. Q4_K and Q5_K read 16 bytes at once (rows 16-byte aligned: blocks of 144 and 176 bytes);
+// Q3_K, Q6_K and Q8_0 blocks (110, 210, 34 bytes) are 2-byte aligned, read a halfword at a time.
 inline uint pl_nat_u32(device const uchar *p) {
   device const ushort *h = (device const ushort *)p;
   return uint(h[0]) | uint(h[1]) << 16;
@@ -114,49 +118,57 @@ inline void pl_nat_words(device const uchar *p, thread uint (&w)[8]) {
 }
 template <class F>
 struct pl_nat;
-// Q4_K: d, dmin, 12 scale bytes, qs; group j is nibble j & 1 of qs bytes 32 (j >> 1) .. + 31.
+// Q4_K: d, dmin, 12 scale bytes, qs; group j is nibble j & 1 of qs bytes 32 (j >> 1) .. + 31 (Q shared by 2 groups).
 template <>
 struct pl_nat<pl::FmtQ4K> {
   struct Payload { uint4 q[2]; };
-  static Payload load(device const uchar *b, ushort j) {
+  static constexpr constant bool HasH = false;
+  static ushort qkey(ushort j) { return j >> 1; }
+  static ushort hkey(ushort) { return 0; }
+  static void loadQ(device const uchar *b, ushort j, thread Payload &r) {
     device const uint4 *q = (device const uint4 *)(b + 16 + 32 * (j >> 1));
-    Payload r;
     r.q[0] = q[0];
     r.q[1] = q[1];
-    return r;
   }
+  static void loadH(device const uchar *, ushort, thread Payload &) {}
   static uint4 loadMeta(device const uchar *b) { return *((device const uint4 *)b); }
   static uint codes(Payload w, ushort i, ushort j) { return (w.q[i >> 2][i & 3] >> (4 * (j & 1))) & 0x0F0F0F0Fu; }
 };
-// Q5_K: Q4_K's header, qh (bit j of byte e: element e's fifth bit), qs from 48 as Q4_K's.
+// Q5_K: Q4_K's header, qh (bit j of byte e: element e's fifth bit; H shared by the block's 8 groups), qs from 48 as
+// Q4_K's.
 template <>
 struct pl_nat<pl::FmtQ5K> {
   struct Payload { uint4 q[2], h[2]; };
-  static Payload load(device const uchar *b, ushort j) {
-    device const uint4 *q = (device const uint4 *)(b + 48 + 32 * (j >> 1)), *h = (device const uint4 *)(b + 16);
-    Payload r;
+  static constexpr constant bool HasH = true;
+  static ushort qkey(ushort j) { return j >> 1; }
+  static ushort hkey(ushort) { return 0; }
+  static void loadQ(device const uchar *b, ushort j, thread Payload &r) {
+    device const uint4 *q = (device const uint4 *)(b + 48 + 32 * (j >> 1));
     r.q[0] = q[0];
     r.q[1] = q[1];
+  }
+  static void loadH(device const uchar *b, ushort, thread Payload &r) {
+    device const uint4 *h = (device const uint4 *)(b + 16);
     r.h[0] = h[0];
     r.h[1] = h[1];
-    return r;
   }
   static uint4 loadMeta(device const uchar *b) { return *((device const uint4 *)b); }
   static uint codes(Payload w, ushort i, ushort j) {
     return ((w.q[i >> 2][i & 3] >> (4 * (j & 1))) & 0x0F0F0F0Fu) | (((w.h[i >> 2][i & 3] >> j) & 0x01010101u) << 4);
   }
 };
-// Q6_K: ql, qh, 16 int8 scales, d; group j = 4 n + u: nibble u >> 1 of ql bytes 64 n + 32 (u & 1) .., bit pair u of
-// qh bytes 128 + 32 n ...
+// Q6_K: ql, qh, 16 int8 scales, d; group j = 4 n + u: nibble u >> 1 of ql bytes 64 n + 32 (u & 1) .. (Q shared by
+// groups j and j + 2), bit pair u of qh bytes 128 + 32 n .. (H shared by 4 groups).
 template <>
 struct pl_nat<pl::FmtQ6K> {
   struct Payload { uint q[8], h[8]; };
-  static Payload load(device const uchar *b, ushort j) {
-    Payload r;
+  static constexpr constant bool HasH = true;
+  static ushort qkey(ushort j) { return 2 * (j >> 2) + (j & 1); }
+  static ushort hkey(ushort j) { return j >> 2; }
+  static void loadQ(device const uchar *b, ushort j, thread Payload &r) {
     pl_nat_words(b + 64 * (j >> 2) + 32 * (j & 1), r.q);
-    pl_nat_words(b + 128 + 32 * (j >> 2), r.h);
-    return r;
   }
+  static void loadH(device const uchar *b, ushort j, thread Payload &r) { pl_nat_words(b + 128 + 32 * (j >> 2), r.h); }
   static pl::FmtQ6K::Meta loadMeta(device const uchar *b) {
     pl::FmtQ6K::Meta m;
     m.sc = uint4(pl_nat_u32(b + 192), pl_nat_u32(b + 196), pl_nat_u32(b + 200), pl_nat_u32(b + 204));
@@ -167,17 +179,16 @@ struct pl_nat<pl::FmtQ6K> {
     return ((w.q[i] >> (4 * ((j >> 1) & 1))) & 0x0F0F0F0Fu) | (((w.h[i] >> (2 * (j & 3))) & 0x03030303u) << 4);
   }
 };
-// Q3_K: hmask (bit j of byte e: element e's high bit, set for +4), qs, 12 scale bytes, d; group j = 4 n + u: bit
-// pair u of qs bytes 32 + 32 n ...
+// Q3_K: hmask (bit j of byte e: element e's high bit, set for +4; H shared by the block's 8 groups), qs, 12 scale
+// bytes, d; group j = 4 n + u: bit pair u of qs bytes 32 + 32 n .. (Q shared by 4 groups).
 template <>
 struct pl_nat<pl::FmtQ3K> {
   struct Payload { uint q[8], h[8]; };
-  static Payload load(device const uchar *b, ushort j) {
-    Payload r;
-    pl_nat_words(b + 32 + 32 * (j >> 2), r.q);
-    pl_nat_words(b, r.h);
-    return r;
-  }
+  static constexpr constant bool HasH = true;
+  static ushort qkey(ushort j) { return j >> 2; }
+  static ushort hkey(ushort) { return 0; }
+  static void loadQ(device const uchar *b, ushort j, thread Payload &r) { pl_nat_words(b + 32 + 32 * (j >> 2), r.q); }
+  static void loadH(device const uchar *b, ushort, thread Payload &r) { pl_nat_words(b, r.h); }
   static uint4 loadMeta(device const uchar *b) {
     return uint4(uint(*((device const ushort *)(b + 108))), pl_nat_u32(b + 96), pl_nat_u32(b + 100),
                  pl_nat_u32(b + 104));
@@ -190,17 +201,20 @@ struct pl_nat<pl::FmtQ3K> {
 template <>
 struct pl_nat<pl::FmtQ80> {
   struct Payload { uint q[8]; };
-  static Payload load(device const uchar *b, ushort) {
-    Payload r;
-    pl_nat_words(b + 2, r.q);
-    return r;
-  }
+  static constexpr constant bool HasH = false;
+  static ushort qkey(ushort) { return 0; }
+  static ushort hkey(ushort) { return 0; }
+  static void loadQ(device const uchar *b, ushort, thread Payload &r) { pl_nat_words(b + 2, r.q); }
+  static void loadH(device const uchar *, ushort, thread Payload &) {}
   static ushort loadMeta(device const uchar *b) { return *((device const ushort *)b); }
   static uint codes(Payload w, ushort i, ushort) { return w.q[i]; }
 };
 
 // The GGUF rows of a [N, k] tensor at w, row_bytes apart (pl_moe_args' plane1 / up_plane1 for these passes; meta
-// unused). A block's header is loaded once, with its first group (or the walk's), its groups' bytes a group a step.
+// unused). The walk goes a group a step, but loads each block part once for the groups that share it (Q3_K: the
+// hmask once a block, the qs bytes once for 4 groups, so 24 words a block in place of 8 x 16), and a block's header
+// once, with its first group (or the walk's). A part that is not reloaded keeps the bytes the next group reads, so the
+// codes, values and sums are the per-group walk's, bit for bit; only fewer loads are issued.
 template <class F>
 struct NativeColumn {
   enum : uint { Groups = kPlFormats[F::Id].block_elements / 32, Bytes = kPlFormats[F::Id].block_bytes };
@@ -208,11 +222,18 @@ struct NativeColumn {
   device const uchar *row;
   typename N::Payload packed;
   typename F::Meta hdr;
+  uint qat, hat;  // block * Groups + the part's key of the loaded Q and H parts
   void at(device const uchar *w, ulong row_bytes, ulong, uint, uint column) thread { row = w + column * row_bytes; }
   void load(uint g, bool fresh) thread {
-    device const uchar *b = row + ulong(g / Groups) * Bytes;
-    packed = N::load(b, ushort(g % Groups));
-    if (fresh || g % Groups == 0) hdr = N::loadMeta(b);
+    const uint block = g / Groups;
+    const ushort j = ushort(g % Groups);
+    device const uchar *b = row + ulong(block) * Bytes;
+    const uint q = block * Groups + N::qkey(j), h = block * Groups + N::hkey(j);
+    if (fresh || q != qat) N::loadQ(b, j, packed);
+    if (N::HasH && (fresh || h != hat)) N::loadH(b, j, packed);
+    qat = q;
+    hat = h;
+    if (fresh || j == 0) hdr = N::loadMeta(b);
   }
   // The planes' value of 4 codes: staged_linear's (code - Zero) s or fma(code, s, m), Q8_0's code d, each the exact
   // product (or fma) rounded once to f32 and once to f16, as larch_dequant rounds ggml's f32 value.
