@@ -450,8 +450,8 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
       k.mmvq_id[t] = pipe(std::string("vv_mmvq_id_") + dtype_name[t], 128);
       k.mmvq_id_grouped[t] = pipe(std::string("vv_mmvq_id_grouped_") + dtype_name[t], 128);
       if (t == LARCH_Q8_0) {
-        k.mmvq1[t] = pipe("vv_mmvq1_q8_0", 128);
-        k.mmvq1_q8_split = pipe("vv_mmvq1_q8_0_split", 128);
+        k.mmvq1[t] = pipe("vv_mmvq1_q8_0", 32 * MMVQ1_Q8_SG);
+        k.mmvq1_q8_split = pipe("vv_mmvq1_q8_0_split", 32 * MMVQ1_Q8_SG);
       }
       if (t == LARCH_Q3_K || t == LARCH_Q4_K || t == LARCH_Q5_K || t == LARCH_Q6_K) {
         k.mmvq1[t] = pipe(std::string("vv_mmvq1_") + dtype_name[t], 32 * MMVQ1_SG);
@@ -1211,13 +1211,14 @@ void mmvq_rows(larch_stream* vs, const view& w, const view& x, const view& b, co
   const mm_args a{x.rs, w.rs, o.rs, b.rs, u32(x.rows), u32(w.rows), u32(w.cols), b.b ? 1u : 0u,
                   o.dtype == LARCH_F32 ? 1u : 0u, 1.0f, 0.0f, 0};
   auto* stream = static_cast<mtl_stream*>(vs);
-  // Q8_0 at 1 row, Qwen 4's dense layers: 364 calls a step took 43 % of m18's 1-chat decode on mmvq's one-column
-  // kernel (M5, 6 Dec). 8 columns a threadgroup, or 1 split 4 ways in k (ops.metal mmvq1_q8_0).
+  // Q8_0 at 1 row, Qwen 4's dense layers (356 calls a step in m18): 43 % of m18's 1-chat decode on mmvq's
+  // one-column kernel (#48's profile, M5). From k MMVQ1_Q8_SPLIT_K a threadgroup's simdgroups split k for its
+  // MMVQ1_Q8_NR columns; below it each simdgroup takes MMVQ1_Q8_NR of its own.
   if (x.rows == 1 && w.dtype == LARCH_Q8_0) {
     const bool split = w.cols >= MMVQ1_Q8_SPLIT_K;
-    const int64_t cols = split ? 1 : 8;
+    const int64_t cols = split ? MMVQ1_Q8_NR : MMVQ1_Q8_SG * MMVQ1_Q8_NR;
     groups(stream, split ? ks(vs).mmvq1_q8_split : ks(vs).mmvq1[w.dtype], {input(w), input(x), input_or(b, at(w)), at(o)},
-           a, (w.rows + cols - 1) / cols, 128);
+           a, (w.rows + cols - 1) / cols, 32 * MMVQ1_Q8_SG);
     return;
   }
   if (x.rows == 1 && ks(vs).mmvq1[w.dtype]) {  // m1 decode 24.6 to 26.0 tok/s (M5, 10 Oct)

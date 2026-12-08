@@ -350,13 +350,15 @@ kernel void mmvq1_q8_0(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], bytes
   for (short r = 0; r < NR; ++r)
     if (!lane && n0 + r < a.n) store_c(out, a, bias, 0, n0 + r, sum[r]);
 }
-// k under 1024 (32 blocks, a k step of every split simdgroup) on 2 columns a simdgroup, wider k split 4 ways on one:
-// m18's decode shapes (M5 Pro, 6 Dec; us a call, mmvq's one-column kernel in brackets): k 256 x n 8192 9.6 (22.2),
-// 512 x 2048 6.7 (11.1), 2048 x 512 6.3 (10.4), 8192 x 260 11.0 (14.9), 4096 x 2048 34.0 (48.4), the 2048 x 248320
-// output 1866 (2101). The k-split layout took 21.4 at k 256, where its 8 blocks leave 3 of 4 simdgroups idle.
-typedef decltype(mmvq1_q8_0<2, 1, 4>) mmvq1_q8_0_t;
-template [[host_name("vv_mmvq1_q8_0")]] kernel mmvq1_q8_0_t mmvq1_q8_0<2, 1, 4>;
-template [[host_name("vv_mmvq1_q8_0_split")]] kernel mmvq1_q8_0_t mmvq1_q8_0<1, 4, 4>;
+// From k 512 (MMVQ1_Q8_SPLIT_K) llama.cpp's layout: 2 columns a threadgroup, its 4 simdgroups splitting k. Below it
+// each simdgroup takes 2 columns of its own: split 4 ways, Qwen 4's k 256 hyper-connection ups (8 blocks) leave 3 of
+// 4 simdgroups idle, 14.8 us a call at 256 x 8192 against 10.3 (M5 Pro, 6 Dec, median of 8; mmvq's one-column kernel
+// 22.2), and m18's 1-chat decode fell from 60.5 to 59.6 tok/s with the split at every k. From k 512 the split ties or
+// wins: 512 x 2048 6.4 us against 7.6 unsplit, 2048 x 512 6.0 and 8192 x 260 11.3 against 6.4 and 12.2 for one
+// column split 4 ways.
+typedef decltype(mmvq1_q8_0<MMVQ1_Q8_NR, 1, MMVQ1_Q8_SG>) mmvq1_q8_0_t;
+template [[host_name("vv_mmvq1_q8_0")]] kernel mmvq1_q8_0_t mmvq1_q8_0<MMVQ1_Q8_NR, 1, MMVQ1_Q8_SG>;
+template [[host_name("vv_mmvq1_q8_0_split")]] kernel mmvq1_q8_0_t mmvq1_q8_0<MMVQ1_Q8_NR, MMVQ1_Q8_SG, MMVQ1_Q8_SG>;
 
 // mmvq for 5-16 rows, the way llama.cpp's mul_mm does it: a threadgroup of 4 simdgroups owns 32 columns of
 // w. Per 128-deep step, each thread decodes one 32-element sub-block of one column into threadgroup memory

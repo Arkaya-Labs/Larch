@@ -544,8 +544,9 @@ static void mmvq_rows() {
       }
     }
   }
-  // Q8_0 at 1 row from k 1024 splits k 4 ways: a partial 32-block step (k 1056) and Qwen 4's narrow 8192 x 260.
-  for (const auto& [n_q8, k] : {std::pair<int64_t, int64_t>{67, 1056}, {260, 8192}}) {
+  // Q8_0 at 1 row: a partial 8-block step below k 512 (k 480), and from there, split 4 ways in k, a partial 32-block
+  // step (k 1056) and Qwen 4's narrow 8192 x 260.
+  for (const auto& [n_q8, k] : {std::pair<int64_t, int64_t>{67, 480}, {67, 1056}, {260, 8192}}) {
     const both w = up(make(LARCH_Q8_0, {n_q8, k}, 2)), bias = up(make(LARCH_F32, {n_q8}, 3));
     const both x = up(make(LARCH_F16, {1, k}, 5));
     for (const larch_dtype out_type : {LARCH_F16, LARCH_F32}) {
