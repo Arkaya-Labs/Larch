@@ -9,7 +9,8 @@ computer and the documents stay there. It is a preview.
 ## In the app
 
 1. Open **Dashboard** in the sidebar (`Cmd 6` on macOS, `Ctrl 6` elsewhere). A model must be loaded.
-2. Press **Add a folder** or **Add a mail export** and pick the source. Add as many as you like.
+2. Press **Add a folder** or **Add a mail export** and pick the source, or **Add** beside a
+   connected app. Add as many as you like.
 3. Press **Refresh**. The page says how far it got (`Refreshing · 2 of 5 sources done`) and what it
    kept and dropped. **Cancel** stops it; what it stored before it stopped stays.
 4. Pick a month at the top. Click a figure, or move to it with `Tab` and press `Enter`, to open
@@ -21,7 +22,8 @@ again. **Remove** under **Read from** takes a source off the dashboard and its f
 its files are not touched.
 
 Your chats keep working while a refresh runs: the dashboard's requests are background work and
-always leave the engine one slot for a chat.
+always leave the engine one slot for a chat. A chat can answer from what the dashboard kept: memory
+recall searches its entries, each with the line it came from (see [Agent](agent.md#memory)).
 
 ## Sources
 

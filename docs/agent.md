@@ -99,6 +99,10 @@ later chats. Facts get saved two ways:
   facts in it. This is on by default; set `memory_capture = false` in the agent's `config.toml` to
   turn it off.
 
+`recall` also searches what the [Dashboard](dashboard.md) kept: each payment, bill or income with
+its date and the line it came from, so "how much do I owe my landlord?" finds the rent once a fact
+says who your landlord is ("Ridgeview Commons is my landlord").
+
 Memory is a set of plain files in `agent/memory` in your data directory. Nothing leaves your
 computer. You can read, edit or delete it under **Settings > Memory** or with any text editor, and
 `forget` works from any chat.
