@@ -1413,10 +1413,12 @@ pub fn start(mut opts: EngineOptions) -> Result<EngineHandle, LoadError> {
 /// `prefill_chunk_tokens` for a mixture-of-experts model (see [`start`]).
 const MOE_PREFILL_CHUNK: f64 = 2048.0;
 
-/// `prefill_chunk_tokens` for Inkling 2, whose scratch is about 440 KiB a row (m15): 128 rows take
-/// 59 MB of a 24 GB Mac's tight budget where the default scratch's 1,024 take 470. Its prefill
-/// time a row does not depend on the chunk (16-row slices: a 64-row chunk 658 ms, 28 Nov).
-const INKLING_PREFILL_CHUNK: f64 = 128.0;
+/// `prefill_chunk_tokens` for Inkling 2, whose scratch is about 440 KiB a row (m15) and whose window
+/// ring grows with the step's rows (1,024 + rows positions a chat). Grouped experts read each expert
+/// once a chunk, so a longer chunk costs less a row: m16 on a 24 GB M5 Pro prefills 351 tok/s at 128,
+/// 424-429 at 256 and 429-431 at 384 (pp 512; pp 2,048: 317-324, 386-390, 409-411; 29 Nov). 256
+/// keeps a 24,576-token chat on that Mac (ring 215 MB, scratch about 120 MB); 384 doesn't fit it.
+const INKLING_PREFILL_CHUNK: f64 = 256.0;
 
 #[cfg(test)]
 type FakeProps = std::rc::Rc<dyn Fn(DeviceProps) -> DeviceProps>;
