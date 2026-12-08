@@ -10,14 +10,15 @@ pub(crate) fn tools() -> Vec<Box<dyn Tool>> {
     vec![
         Builtin::boxed(
             "recall",
-            "Search memory and daily notes; source transcript searches past chats.",
+            "Search memory, daily notes and the money dashboard's entries; source transcript searches \
+             past chats, source ledger only the money entries.",
             Permission::Read,
             memory::RECALL_TOKENS,
             json!({
                 "type": "object",
                 "properties": {
                     "query": {"type": "string"},
-                    "source": {"enum": ["fact", "daily", "transcript"]}
+                    "source": {"enum": ["fact", "daily", "transcript", "ledger"]}
                 },
                 "required": ["query"]
             }),
@@ -64,7 +65,7 @@ pub(crate) fn tools() -> Vec<Box<dyn Tool>> {
     ]
 }
 
-/// Facts and daily notes, or the one source the model names: a daily note's keys find its lines
+/// Facts, daily notes and the dashboard's money entries, or the one source the model names: a daily note's keys find its lines
 /// too. Past chats only when named, so a forgotten fact does not come back from a transcript.
 // ponytail: a daily note still logs each `remember` call with its text, so a forgotten fact can
 // still come back from one; log the slug alone there if that matters
@@ -75,6 +76,7 @@ fn recall(args: &Value, ctx: &ToolCtx) -> Result<String, ToolError> {
         Some("fact") => &[Source::Fact],
         Some("daily") => &[Source::Daily, Source::Key],
         Some("transcript") => &[Source::Transcript],
+        Some("ledger") => &[Source::Ledger],
         _ => &memory::AUTO,
     };
     // Read per call, a small file, so ToolCtx keeps no config: an edit counts from the next one.

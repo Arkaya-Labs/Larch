@@ -2142,3 +2142,83 @@ fn a_listing_longer_than_the_recall_budget_keeps_whole_lines_and_counts_the_rest
         format!("... {omitted} more lines did not fit; recall a narrower question for them")
     );
 }
+
+/// The money dashboard's store with one invented entry, and its refresh record, which holds the
+/// word "rent" too but is no entry.
+fn a_ledger(data_dir: &Path) {
+    use larch_agent::ledger::{self, Category, Entry, EntryId, Kind, Money, Origin};
+    let source = ledger::Source {
+        origin: Origin::File {
+            path: "/home/user/Paperwork/statement-2026-11.pdf".into(),
+        },
+        sha256: String::new(),
+        line: 9,
+        page: Some(1),
+        quote: "11/01/2026 | Brackenfold Lettings - rent | $1,875.00 | | $4,210.55".into(),
+    };
+    let entry = Entry {
+        id: EntryId::of(&source, Kind::Charge),
+        kind: Kind::Charge,
+        payee: "Brackenfold Lettings".into(),
+        amount: Money::parse("$1,875.00").unwrap(),
+        date: chrono::NaiveDate::from_ymd_opt(2026, 11, 1).unwrap(),
+        due: None,
+        category: Category::Housing,
+        source,
+    };
+    let store = data_dir.join(ledger::store::DIR);
+    fs::create_dir_all(&store).unwrap();
+    let line = serde_json::to_string(&entry).unwrap();
+    fs::write(store.join(ledger::store::ENTRIES), format!("{line}\n")).unwrap();
+    fs::write(
+        store.join("runs.jsonl"),
+        "{\"outcome\":\"done\",\"note\":\"rent\"}\n",
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_dashboard_entry_is_one_whole_row_and_its_refresh_records_are_none() {
+    let dir = tempfile::tempdir().unwrap();
+    a_ledger(dir.path());
+    let hits = recall_with(dir.path(), "rent", how(&AUTO, "2026-12-01")).unwrap();
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    let hit = &hits[0];
+    assert_eq!(
+        (hit.source, hit.path.as_str(), hit.line),
+        (Source::Ledger, "dashboard/entries.jsonl", 1)
+    );
+    // The whole row, the checked line with it, and the file without its folder.
+    assert_eq!(
+        hit.snippet,
+        "2026-11-01: paid $1,875.00 to Brackenfold Lettings (housing). Line 9 of \
+         statement-2026-11.pdf, page 1 reads: 11/01/2026 | Brackenfold Lettings - rent | \
+         $1,875.00 | | $4,210.55"
+    );
+    // Dated by the entry: a question about another month leaves it out.
+    let october = recall_with(dir.path(), "rent in October", how(&AUTO, "2026-12-01")).unwrap();
+    assert!(october.is_empty(), "{october:?}");
+}
+
+#[test]
+fn links_lead_a_role_a_fact_gives_to_the_dashboard_entries_of_that_payee() {
+    let dir = tempfile::tempdir().unwrap();
+    a_ledger(dir.path());
+    remember(
+        dir.path(),
+        "Brackenfold Lettings is my landlord",
+        "user",
+        "agent",
+    )
+    .unwrap();
+    let question = "How much do I pay my landlord?";
+    let paid = |hits: &[larch_agent::memory::Hit]| hits.iter().any(|h| h.source == Source::Ledger);
+    let off = recall_with(dir.path(), question, how(&AUTO, "2026-12-01")).unwrap();
+    assert!(!paid(&off), "the words alone do not find it: {off:?}");
+    let on = Recall {
+        links: true,
+        ..how(&AUTO, "2026-12-01")
+    };
+    let on = recall_with(dir.path(), question, on).unwrap();
+    assert!(paid(&on), "{on:?}");
+}

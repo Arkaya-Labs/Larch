@@ -1,5 +1,6 @@
 //! `index.sqlite`: one FTS5 row per line of `facts/`, `daily/` and the engine's `chat/<id>.jsonl`
-//! transcripts (read, never written), plus one per key phrase in `keys/`, ranked by BM25. Each
+//! transcripts (read, never written), plus one per key phrase in `keys/` and one per entry the
+//! money dashboard kept (`dashboard/entries.jsonl`, read, never written), ranked by BM25. Each
 //! row carries its source and, for facts, notes and keys, its day. Derived: deleting it loses
 //! nothing. Memory writes never touch it: what they change is newer than the index, so the next
 //! recall rebuilds it from the names on disk, and a transcript that cannot be read never blocks a
@@ -18,7 +19,10 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::{ALL, MemoryError, Source, dates, dir, front_matter, is_slug, links, lock, read_lossy};
-use crate::memory::capture::SAID_LINE;
+use crate::{
+    ledger::{Entry, Kind, Origin, store},
+    memory::capture::SAID_LINE,
+};
 
 /// One recall result: where the line is, the words around the match, and its BM25 score.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -101,12 +105,13 @@ pub fn today() -> i64 {
 const DUP_SHARE: f64 = 0.7;
 
 /// The folders the index reads, relative to the data folder, the file extension in each and the
-/// source of its rows.
-const SOURCES: [(&str, &str, Source); 4] = [
+/// source of its rows. Of the dashboard's folder, only `ENTRIES` gives rows (`add`).
+const SOURCES: [(&str, &str, Source); 5] = [
     ("agent/memory/facts", "md", Source::Fact),
     ("agent/memory/daily", "md", Source::Daily),
     ("agent/memory/keys", "txt", Source::Key),
     ("chat", "jsonl", Source::Transcript),
+    (store::DIR, "jsonl", Source::Ledger),
 ];
 
 type Folders<'a> = [(&'a str, &'a str, Source)];
@@ -249,13 +254,19 @@ fn build(data_dir: &Path) -> Result<(), MemoryError> {
 
 /// One row per line: a fact's body lines, dated by its `created`; every daily line, dated by the
 /// file's name; a key, `<line> <phrase>`, as a row of the note line it points at, dated the same
-/// and holding that line's text; a transcript line's message texts, undated.
+/// and holding that line's text; a transcript line's message texts, undated; a dashboard entry
+/// in words (`ledger_text`), dated by its date and holding those words whole, as a key holds its
+/// line, so a hit shows the amount, the payee and the checked line together.
 // ponytail: transcript rows carry no day, so a dated recall leaves them out; date them by the
 // chat ID's start time when the recall tool's date questions miss chats
 // ponytail: a key names its note line by number, as notes are only appended to; a hand edit that
 // removes a line moves later keys onto other lines; keep the line's hash with its keys when
 // edited notes show up
 fn add(conn: &Connection, rel: &str, file: &Path, source: Source) -> Result<(), MemoryError> {
+    // The dashboard's folder holds its refresh records too, which say nothing about money.
+    if source == Source::Ledger && !rel.ends_with(&format!("/{}", store::ENTRIES)) {
+        return Ok(());
+    }
     let bytes = match fs::read(file) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -277,7 +288,7 @@ fn add(conn: &Connection, rel: &str, file: &Path, source: Source) -> Result<(), 
             (body_start(&text), created.and_then(|(_, v)| dates::iso(v)))
         }
         Source::Daily | Source::Key => (0, stem.and_then(dates::iso)),
-        Source::Transcript => (0, None),
+        Source::Transcript | Source::Ledger => (0, None),
     };
     let note = format!("agent/memory/daily/{}.md", stem.unwrap_or_default());
     let noted = match source {
@@ -297,8 +308,19 @@ fn add(conn: &Connection, rel: &str, file: &Path, source: Source) -> Result<(), 
         "INSERT INTO lines (text, path, line, source, day, note) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
     )?;
     for (i, line) in text.lines().enumerate().skip(body) {
+        let mut day = day;
         let (row, path, at, value) = match source {
             Source::Transcript => (transcript_text(line), rel, i + 1, None),
+            // A line that does not read as an entry (a store mid-write is never seen: it is
+            // renamed whole) gives no row rather than failing every recall.
+            Source::Ledger => {
+                let Ok(entry) = serde_json::from_str::<Entry>(line) else {
+                    continue;
+                };
+                day = dates::iso(&entry.date.to_string());
+                let words = ledger_text(&entry);
+                (words.clone(), rel, i + 1, Some(words))
+            }
             // A line that is no key (a hand edit), or a key whose line is gone, points at nothing.
             Source::Key => {
                 let Some((at, key)) = line.trim().split_once(' ') else {
@@ -311,7 +333,12 @@ fn add(conn: &Connection, rel: &str, file: &Path, source: Source) -> Result<(), 
                 else {
                     continue;
                 };
-                (key.trim().to_owned(), note.as_str(), at, Some(value))
+                (
+                    key.trim().to_owned(),
+                    note.as_str(),
+                    at,
+                    Some(value.to_owned()),
+                )
             }
             Source::Fact | Source::Daily => (line.trim().to_owned(), rel, i + 1, None),
         };
@@ -320,6 +347,46 @@ fn add(conn: &Connection, rel: &str, file: &Path, source: Source) -> Result<(), 
         }
     }
     Ok(())
+}
+
+/// A dashboard entry in words, its checked line last: "2026-11-01: paid $2,150.00 to Kestrel Row
+/// Residential (housing). Line 9 of statement.pdf, page 1 reads: ...". The payee never starts a sentence, so
+/// `links` reads its whole name, and the file is named without its folder.
+fn ledger_text(e: &Entry) -> String {
+    let (a, p) = (&e.amount, &e.payee);
+    let what = match e.kind {
+        Kind::Charge => format!("paid {a} to {p}"),
+        Kind::Income => format!("received {a} from {p}"),
+        Kind::BillDue => format!("a bill of {a} from {p}"),
+        Kind::Subscription => format!("subscription of {a} paid to {p}"),
+        Kind::Renewal => format!("renewal of {p} at {a}"),
+    };
+    let due = match (e.kind, e.due) {
+        (Kind::Renewal, Some(d)) => format!(", renews {d}"),
+        (_, Some(d)) => format!(", due {d}"),
+        (_, None) => String::new(),
+    };
+    let category = serde_json::to_value(e.category)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default();
+    let name = |p: &Path| {
+        p.file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+    };
+    let doc = match &e.source.origin {
+        Origin::File { path } => name(path),
+        Origin::Mail { file, .. } => format!("a message in {}", name(file)),
+        Origin::Connection { item_id, .. } => format!("connected app item {item_id}"),
+    };
+    let page = e
+        .source
+        .page
+        .map_or_else(String::new, |p| format!(", page {p}"));
+    format!(
+        "{}: {what} ({category}){due}. Line {} of {doc}{page} reads: {}",
+        e.date, e.source.line, e.source.quote
+    )
 }
 
 /// The 0-based line where a fact's body starts, after its `---` front matter.
@@ -502,7 +569,7 @@ fn named_first(
 ) -> Result<Vec<Hit>, MemoryError> {
     let mut stmt = conn.prepare(
         "SELECT path, line, text, source, day FROM lines
-         WHERE source IN ('fact', 'daily') AND instr(?1, ' ' || source || ' ') > 0",
+         WHERE source IN ('fact', 'daily', 'ledger') AND instr(?1, ' ' || source || ' ') > 0",
     )?;
     type Row = (String, u32, String, String, Option<i64>);
     let rows: Vec<Row> = stmt

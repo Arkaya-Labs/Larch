@@ -1,0 +1,251 @@
+[
+ {
+  "id": "s01",
+  "kind": "single",
+  "question": "When is the Copperwick Power bill due?",
+  "value": "December 9|Dec 9|2026-12-09|12/09",
+  "answers": [
+   "a028"
+  ]
+ },
+ {
+  "id": "s02",
+  "kind": "single",
+  "question": "How much is the Fernhollow Family Clinic bill?",
+  "value": "145",
+  "answers": [
+   "a029"
+  ]
+ },
+ {
+  "id": "s03",
+  "kind": "single",
+  "question": "What does Quillnest charge?",
+  "value": "4.99",
+  "answers": [
+   "a082",
+   "a083",
+   "a084"
+  ]
+ },
+ {
+  "id": "s04",
+  "kind": "single",
+  "question": "How much did I spend at Tinderwick Hardware?",
+  "value": "90.91",
+  "answers": [
+   "a064",
+   "a086"
+  ]
+ },
+ {
+  "id": "s05",
+  "kind": "single",
+  "question": "When does the Bluefinch Mutual renters insurance renew?",
+  "value": "December 20|Dec 20|2026-12-20|12/20",
+  "answers": [
+   "a075"
+  ]
+ },
+ {
+  "id": "s06",
+  "kind": "single",
+  "question": "How much is the Larkvale Mobile bill?",
+  "value": "58.40|58.4",
+  "answers": [
+   "a031",
+   "a032",
+   "a033"
+  ]
+ },
+ {
+  "id": "s07",
+  "kind": "single",
+  "question": "What will the rent be after the renewal?",
+  "value": "2,240|2240",
+  "answers": [
+   "a070"
+  ]
+ },
+ {
+  "id": "s08",
+  "kind": "single",
+  "question": "How much was the water bill from Fernhollow Utilities District?",
+  "value": "94.74",
+  "answers": [
+   "a030",
+   "a019"
+  ]
+ },
+ {
+  "id": "s09",
+  "kind": "single",
+  "question": "How much does the vehicle registration renewal cost?",
+  "value": "68",
+  "answers": [
+   "a076"
+  ]
+ },
+ {
+  "id": "s10",
+  "kind": "single",
+  "question": "How much did Studio Lerenhof pay me?",
+  "value": "1,250|1.250|1250|980",
+  "answers": [
+   "a071",
+   "a087"
+  ]
+ },
+ {
+  "id": "s11",
+  "kind": "single",
+  "question": "How much do I pay Nimbrel Fiber?",
+  "value": "65",
+  "answers": [
+   "a006",
+   "a013",
+   "a021",
+   "a034",
+   "a035",
+   "a036"
+  ]
+ },
+ {
+  "id": "d01",
+  "kind": "dated",
+  "question": "How much did StreamHollow charge in November?",
+  "value": "15.99",
+  "answers": [
+   "a074"
+  ]
+ },
+ {
+  "id": "d02",
+  "kind": "dated",
+  "question": "What did I pay Gallowmere Fuel in October?",
+  "value": "50.19|53.13",
+  "answers": [
+   "a050",
+   "a056"
+  ]
+ },
+ {
+  "id": "d03",
+  "kind": "dated",
+  "question": "How much was the electricity bill in September?",
+  "value": "74.00|74|79.80",
+  "answers": [
+   "a026",
+   "a003"
+  ]
+ },
+ {
+  "id": "r01",
+  "kind": "role",
+  "question": "How much do I pay my landlord each month?",
+  "value": "2,150|2150",
+  "answers": [
+   "a001",
+   "a008",
+   "a015"
+  ]
+ },
+ {
+  "id": "r02",
+  "kind": "role",
+  "question": "How much does my employer pay me?",
+  "value": "4,241.22|4241.22",
+  "answers": [
+   "a005",
+   "a012",
+   "a020",
+   "a077",
+   "a078",
+   "a079"
+  ]
+ },
+ {
+  "id": "r03",
+  "kind": "role",
+  "question": "How much does my gym cost?",
+  "value": "39",
+  "answers": [
+   "a037",
+   "a047",
+   "a058"
+  ]
+ },
+ {
+  "id": "r04",
+  "kind": "role",
+  "question": "How much is my phone bill?",
+  "value": "58.40|58.4",
+  "answers": [
+   "a004",
+   "a011",
+   "a018",
+   "a031",
+   "a032",
+   "a033"
+  ]
+ },
+ {
+  "id": "r05",
+  "kind": "role",
+  "question": "When is my electricity supplier's next bill due?",
+  "value": "December 9|Dec 9|2026-12-09|12/09",
+  "answers": [
+   "a028"
+  ]
+ },
+ {
+  "id": "r06",
+  "kind": "role",
+  "question": "When does my insurer's policy renew?",
+  "value": "December 20|Dec 20|2026-12-20|12/20",
+  "answers": [
+   "a075"
+  ]
+ },
+ {
+  "id": "r07",
+  "kind": "role",
+  "question": "How much does my doctor's bill come to?",
+  "value": "145",
+  "answers": [
+   "a029"
+  ]
+ },
+ {
+  "id": "r08",
+  "kind": "role",
+  "question": "How much does my streaming service cost now?",
+  "value": "15.99",
+  "answers": [
+   "a074"
+  ]
+ },
+ {
+  "id": "r09",
+  "kind": "role",
+  "question": "What will my landlord charge after the renewal?",
+  "value": "2,240|2240",
+  "answers": [
+   "a070"
+  ]
+ },
+ {
+  "id": "r10",
+  "kind": "role",
+  "question": "What does my internet provider charge?",
+  "value": "65",
+  "answers": [
+   "a006",
+   "a013",
+   "a021",
+   "a034",
+   "a035",
+   "a036"
+  ]
+ }
+]

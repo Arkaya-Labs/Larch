@@ -41,6 +41,9 @@ pub enum Source {
     Transcript,
     /// A key phrase a model turn extracted from a daily note line, pointing at that line.
     Key,
+    /// An entry the money dashboard kept (`dashboard/entries.jsonl`): one charge, income, bill,
+    /// subscription or renewal, with the document line Rust checked it against.
+    Ledger,
 }
 
 impl Source {
@@ -51,6 +54,7 @@ impl Source {
             Self::Daily => "daily",
             Self::Transcript => "transcript",
             Self::Key => "key",
+            Self::Ledger => "ledger",
         }
     }
 
@@ -60,11 +64,18 @@ impl Source {
     }
 }
 
-/// What automatic recall reads: the curated facts, the daily notes and their keys, never a
-/// transcript, which holds what was said and not what is true.
-pub const AUTO: [Source; 3] = [Source::Fact, Source::Daily, Source::Key];
+/// What automatic recall reads: the curated facts, the daily notes and their keys, and the
+/// dashboard's checked money entries, never a transcript, which holds what was said and not what
+/// is true.
+pub const AUTO: [Source; 4] = [Source::Fact, Source::Daily, Source::Key, Source::Ledger];
 /// Every source.
-pub const ALL: [Source; 4] = [Source::Fact, Source::Daily, Source::Transcript, Source::Key];
+pub const ALL: [Source; 5] = [
+    Source::Fact,
+    Source::Daily,
+    Source::Transcript,
+    Source::Key,
+    Source::Ledger,
+];
 
 /// Lines of `USER.md` in the system prompt.
 pub const USER_LINES: usize = 30;
