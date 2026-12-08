@@ -62,7 +62,8 @@ typedef enum {
                       embed, dequant and the mmvq_id calls) */
   /* ABI 8, weights only: Splash's planes of Q4_K, Q5_K, Q6_K, Q3_K and Q8_0 in 64-row tiles, the same block
    * elements and block bytes as their GGUF format, so a tensor is its GGUF rows' size (see larch_planes_repack).
-   * Every backend answers UNSUPPORTED for now. */
+   * Metal's mmvq_id, fused_moe_gate_up and fused_moe_down read them (LARCH_METAL_EXPERT_PLANES=1); other ops
+   * and backends answer UNSUPPORTED. */
   LARCH_PL_Q4_K,
   LARCH_PL_Q5_K,
   LARCH_PL_Q6_K,
