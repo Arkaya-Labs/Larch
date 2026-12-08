@@ -17,7 +17,7 @@ memory on your machine, where `larch chat`'s `/status` and the app read it.
 | A task runs a step that uses the web. Tasks may use the web by default | Your search provider and the pages' sites | As above | Turn the web off in the task's settings |
 | The agent reads a web page | The page's site | A normal page request | Don't use web tools |
 | The agent reads an arXiv paper you named | `arxiv.org` | A request for that paper's PDF | Attach the PDF yourself |
-| You browse **Tools > Other apps** for MCP servers | `registry.modelcontextprotocol.io`, the official MCP registry | Your search words | Add servers by hand in `config.toml` |
+| You browse **Tools > Other apps** for MCP servers, or click **Connect** on an app there | `registry.modelcontextprotocol.io`, the official MCP registry | Your search words, or the registry name of the app you connect | Add servers by hand in `config.toml` |
 | A tool from a remote MCP server runs | That server | The tool's arguments, which the model writes and can include text from your chat | Only add MCP servers you trust, or local ones |
 
 Every request goes from your computer directly to that host. None of them pass through a server run
