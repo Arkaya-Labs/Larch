@@ -1221,6 +1221,14 @@ fn used_spans(g: &Gguf, layers: u32) -> Vec<(u64, u64)> {
         .collect()
 }
 
+/// LARCH_ROUTE_SHARE=1: every eager step logs its MoE routes and prints how far its rows share
+/// experts ([`Transformer::print_route_share`]). A measuring switch: it reads each step's routes
+/// back as the step ends, one more wait a step, so its timings are not a plain run's.
+fn route_share() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARCH_ROUTE_SHARE").is_ok_and(|v| v == "1"))
+}
+
 /// A route's chosen ids (i32 `[rows, k]`) at byte `at` of `b`, then their weights (f32 `[rows, k]`).
 fn route_of(b: &Buffer, at: u64, rows: i64, k: i64) -> Result<(Tensor<'_>, Tensor<'_>), KError> {
     let w = at + DType::I32.bytes((rows * k) as u64);
@@ -4827,6 +4835,12 @@ impl Transformer {
         taps: Option<&Taps>,
         embeds: &[EmbedRun],
     ) -> Result<(), KError> {
+        if let (true, None, false, Some(m)) =
+            (route_share(), &self.route_log, s.capturing(), self.moe)
+        {
+            let log = Transformer::route_log_bytes(&self.cfg, m, self.max_rows as u32);
+            self.route_log = Some(Buffer::alloc(s.device(), log)?);
+        }
         if let Some(c) = self.cache.as_mut().map(RefCell::get_mut) {
             // ponytail: syncs the copy stream a step after its uploads (a few MB each); a
             // non-blocking event query in larch.h would drop even that rare wait.
@@ -4851,6 +4865,9 @@ impl Transformer {
         }
         self.count_routes(s)?;
         self.run(s, b, state, kv, logits, taps, embeds)?;
+        if route_share() && !s.capturing() {
+            self.print_route_share(s, b)?;
+        }
         if let Some(c) = self.cache.as_mut().map(RefCell::get_mut) {
             let logged = self.route_log.is_some() && !s.capturing();
             c.logged = logged.then(|| b.token_ids.shape()[0]);
@@ -4892,6 +4909,46 @@ impl Transformer {
         for (n, staged) in c.hist.counts.iter_mut().zip(&mut c.staged) {
             *n = n.saturating_add(std::mem::take(staged));
         }
+        Ok(())
+    }
+
+    /// LARCH_ROUTE_SHARE: one `larch_route_share` line for this eager step: whether it checks, its
+    /// rows and sequences, how many of its fully resident MoE layers logged routes, and the mean
+    /// count of distinct experts its rows picked in one of them (of rows x used picks). The rows
+    /// a layer's expert calls read once each is that count, so pairs over it is how far a step's
+    /// rows share expert reads.
+    fn print_route_share(&self, s: &Stream, b: &StepBatch) -> Result<(), KError> {
+        let (Some(log), Some(m)) = (&self.route_log, self.moe) else {
+            return Ok(());
+        };
+        let rows = b.token_ids.shape()[0] as usize;
+        let (e, k) = (m.experts as usize, m.used as usize);
+        let mut ids = vec![0i32; self.layers.len() * rows * k];
+        s.download(log, 0, &mut ids)?;
+        let mut seen = vec![false; e];
+        let (mut layers, mut distinct) = (0usize, 0usize);
+        for (layer, ids) in self.layers.iter().zip(ids.chunks_exact(rows * k)) {
+            if !matches!(layer.ffn, Ffn::Moe { host: false, .. }) {
+                continue;
+            }
+            seen.fill(false);
+            for &i in ids.iter().filter(|&&i| (i as usize) < e) {
+                distinct += usize::from(!std::mem::replace(&mut seen[i as usize], true));
+            }
+            layers += 1;
+        }
+        let seqs = b.decode_rows as usize
+            + if b.prefill_rows > 0 {
+                b.prefill_q_len.shape()[0] as usize
+            } else {
+                0
+            };
+        eprintln!(
+            "larch_route_share,check={},rows={rows},seqs={seqs},pairs={},layers={layers},distinct={:.2}",
+            u8::from(b.check),
+            rows * k,
+            distinct as f64 / layers.max(1) as f64
+        );
         Ok(())
     }
 
