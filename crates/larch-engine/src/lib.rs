@@ -1526,11 +1526,12 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
     // ponytail: one shipped profile, the hybrid MoE target's; record one on first use for other
     // models once a static split counts its in-place rows.
     let env = cache_env();
-    // The SSD expert store, opt-in: its share (LARCH_EXPERT_STORE), read-ahead (LARCH_STORE_AHEAD=1)
-    // and the device check (LARCH_STORE_CHECK=1, which turns read-ahead off).
-    let store = store_share(store_env().as_deref());
+    // The SSD expert store: its share (LARCH_EXPERT_STORE; unset, Qwen 4 on Metal's default),
+    // read-ahead (LARCH_STORE_AHEAD=1) and the device check (on unless LARCH_STORE_CHECK=0; it
+    // turns read-ahead off).
+    let store_ask = store_share(store_env().as_deref());
     let store_ahead = std::env::var("LARCH_STORE_AHEAD").is_ok_and(|v| v == "1");
-    let store_check = std::env::var("LARCH_STORE_CHECK").is_ok_and(|v| v == "1");
+    let store_check = !std::env::var("LARCH_STORE_CHECK").is_ok_and(|v| v == "0");
     let kv_want = opts.kv_dtype;
     let load = Box::new(move |dev: &Device, s: &Stream, rows| {
         let before = device_props(dev).map_err(|e| LoadError::Backend(e.code()))?;
@@ -1874,88 +1875,111 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
         // The SSD expert store in place of host layers and the expert cache: one load at no host
         // layer, the kept experts the profile's most picked where it has counts, and the check after
         // the load as a whole-layer load's at no host layer. A hand-set host layer count wins.
+        // Unset, Qwen 4 on Metal takes it ([`store_default`]), and a default store that does not
+        // fit gives way to the loads below.
         // ponytail: the plan before the load still prices every expert on the device, so the store
         // frees memory for the pool and the drafter only after it; price the store's bytes there
-        // when the store becomes a default.
+        // when the store becomes the default for a model that does not fit without it.
+        let store = store_ask.unwrap_or_else(|| store_default(c.arch, before.backend));
         if let (Some(m), Some(share), None) = (moe, store, forced) {
-            // The profile beside the model (or a shipped one), which the store also records into.
-            let base = Histogram::for_load(&header, &c, m, &hist_path, len)
-                .map(|h| profile(h, &path, header.data_offset));
-            let counts = base.as_ref().filter(|h| plan_from(Some(h)).is_some());
-            let profiled = counts.is_some();
-            let routed: Vec<bool> = (0..c.n_layers)
-                .map(|i| (header.tensor(&format!("blk.{i}.ffn_gate_exps.weight"))).is_some())
-                .collect();
-            let resident = store_resident(&routed, m, share, counts.map(|h| &h.counts[..]));
-            // The split layers' experts: those the store leaves in the file, and all of them.
-            let e = u64::from(m.experts);
-            let (mut left, mut split) = (0u64, 0u64);
-            for (i, r) in resident
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| r.len() < e as usize)
-            {
-                for p in ["gate", "up", "down"] {
-                    if let Some(t) = header.tensor(&format!("blk.{i}.ffn_{p}_exps.weight")) {
-                        left += t.bytes / e * (e - r.len() as u64);
-                        split += t.bytes;
+            let attempt = || -> Result<Box<dyn Model>, LoadError> {
+                // The profile beside the model (or a shipped one), which the store also records
+                // into.
+                let base = Histogram::for_load(&header, &c, m, &hist_path, len)
+                    .map(|h| profile(h, &path, header.data_offset));
+                let counts = base.as_ref().filter(|h| plan_from(Some(h)).is_some());
+                let profiled = counts.is_some();
+                let routed: Vec<bool> = (0..c.n_layers)
+                    .map(|i| (header.tensor(&format!("blk.{i}.ffn_gate_exps.weight"))).is_some())
+                    .collect();
+                let resident = store_resident(&routed, m, share, counts.map(|h| &h.counts[..]));
+                // The split layers' experts: those the store leaves in the file, and all of them.
+                let e = u64::from(m.experts);
+                let (mut left, mut split) = (0u64, 0u64);
+                for (i, r) in resident
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| r.len() < e as usize)
+                {
+                    for p in ["gate", "up", "down"] {
+                        if let Some(t) = header.tensor(&format!("blk.{i}.ffn_{p}_exps.weight")) {
+                            left += t.bytes / e * (e - r.len() as u64);
+                            split += t.bytes;
+                        }
                     }
                 }
-            }
-            let plan = ExpertPlan {
-                resident,
-                dynamic: false,
-                store: true,
-            };
-            let swing = load_check_need(before.backend, hybrid_moe, false, 0);
-            let slots = slots_for(0, swing);
-            host.store(0, Ordering::Relaxed);
-            placed(left, 0, planned, slots);
-            let (rows, host_embed) = (t.get().rows, t.get().host_embed);
-            let mut loaded = match mtp {
-                true => Transformer::load_cached_mtp(&path, dev, s, rows, &plan),
-                false => {
-                    let place = Placement::default();
-                    Transformer::load_planned(&path, dev, s, rows, place, Some(&plan), host_embed)
+                let plan = ExpertPlan {
+                    resident,
+                    dynamic: false,
+                    store: true,
+                };
+                let swing = load_check_need(before.backend, hybrid_moe, false, 0);
+                let slots = slots_for(0, swing);
+                host.store(0, Ordering::Relaxed);
+                placed(left, 0, planned, slots);
+                let (rows, host_embed) = (t.get().rows, t.get().host_embed);
+                let mut loaded = match mtp {
+                    true => Transformer::load_cached_mtp(&path, dev, s, rows, &plan),
+                    false => {
+                        let place = Placement::default();
+                        Transformer::load_planned(
+                            &path,
+                            dev,
+                            s,
+                            rows,
+                            place,
+                            Some(&plan),
+                            host_embed,
+                        )
+                    }
+                }?;
+                loaded.set_store_ahead(store_ahead);
+                // Without the check the store steps on the host, as before.
+                let checked = store_check && {
+                    let on = loaded.set_store_check(dev, true);
+                    if let Err(e) = on {
+                        eprintln!(
+                            "larch: the store's device check is off ({e}): it steps on the host"
+                        );
+                    }
+                    on.is_ok()
+                };
+                // The store counts its own picks into the profile beside the model, so the next
+                // load keeps the experts this one picked most (the expert cache records only host
+                // layers).
+                let base = base.unwrap_or_else(|| Histogram::uniform(len, c.n_layers, m.experts));
+                if let Err(e) = loaded.record_store_routes(hist_path.clone(), base) {
+                    eprintln!("larch_expert_store_profile,{e:?}");
                 }
-            }?;
-            loaded.set_store_ahead(store_ahead);
-            // Without the check the store steps on the host, as before.
-            let checked = store_check && {
-                let on = loaded.set_store_check(dev, true);
-                if let Err(e) = on {
+                // On the device: the weights less the split layers' experts, and the store buffer.
+                placed(
+                    split.saturating_sub(loaded.store_bytes()),
+                    0,
+                    planned,
+                    slots,
+                );
+                if diagnostics {
                     eprintln!(
-                        "larch: LARCH_STORE_CHECK=1 refused ({e}): the store steps on the host"
+                        "larch_expert_store_plan,{share},{left},{},{},{},{}",
+                        loaded.store_bytes(),
+                        u8::from(profiled),
+                        u8::from(store_ahead),
+                        u8::from(checked)
                     );
                 }
-                on.is_ok()
+                let tag = "larch_expert_store_load";
+                settle(loaded, tag, 0, true, planned, false, slots)
+                    .map(|m| Box::new(m) as Box<dyn Model>)
+                    .map_err(|r| r.0)
             };
-            // The store counts its own picks into the profile beside the model, so the next load
-            // keeps the experts this one picked most (the expert cache records only host layers).
-            let base = base.unwrap_or_else(|| Histogram::uniform(len, c.n_layers, m.experts));
-            if let Err(e) = loaded.record_store_routes(hist_path.clone(), base) {
-                eprintln!("larch_expert_store_profile,{e:?}");
+            match attempt() {
+                // The store's memory is free again: the loads below check what is left.
+                Err(LoadError::DoesNotFit { need, have }) if store_ask.is_none() => {
+                    eprintln!("larch: the expert store does not fit ({need} > {have} bytes)");
+                    tried = true;
+                }
+                got => return got,
             }
-            // On the device: the weights less the split layers' experts, and the store buffer.
-            placed(
-                split.saturating_sub(loaded.store_bytes()),
-                0,
-                planned,
-                slots,
-            );
-            if diagnostics {
-                eprintln!(
-                    "larch_expert_store_plan,{share},{left},{},{},{},{}",
-                    loaded.store_bytes(),
-                    u8::from(profiled),
-                    u8::from(store_ahead),
-                    u8::from(checked)
-                );
-            }
-            let tag = "larch_expert_store_load";
-            return settle(loaded, tag, 0, true, planned, false, slots)
-                .map(|m| Box::new(m) as Box<dyn Model>)
-                .map_err(|r| r.0);
         }
         if let (Some(m), Some(hist)) = (moe, plan_from(start.as_ref())) {
             let dynamic = cache == Some(true);
@@ -2239,16 +2263,35 @@ fn expert_cache(v: Option<&str>, default: bool) -> Option<bool> {
 
 /// LARCH_EXPERT_STORE (`v`): the share of each MoE layer's routed experts that the SSD expert
 /// store keeps in memory ([`ExpertPlan::store`]), in (0, 1]; 1 keeps them all (no store layer).
-/// `None` (unset, or any other value, with a warning) loads without the store.
-fn store_share(v: Option<&str>) -> Option<f64> {
+/// `None` when unset ([`store_default`] decides); `Some(None)`, no store, for `0`, `off` or any
+/// other value (with a warning).
+fn store_share(v: Option<&str>) -> Option<Option<f64>> {
     let v = v?;
-    match v.trim().parse::<f64>() {
-        Ok(f) if f > 0.0 && f <= 1.0 => Some(f),
-        _ => {
-            eprintln!("larch: LARCH_EXPERT_STORE={v} is not a share in (0, 1]: no expert store");
-            None
-        }
-    }
+    Some(match v.trim() {
+        "0" | "off" => None,
+        t => match t.parse::<f64>() {
+            Ok(f) if f > 0.0 && f <= 1.0 => Some(f),
+            _ => {
+                eprintln!(
+                    "larch: LARCH_EXPERT_STORE={v} is not a share in (0, 1]: no expert store"
+                );
+                None
+            }
+        },
+    })
+}
+
+/// The store's share where LARCH_EXPERT_STORE is unset, which only Qwen 4 on Metal takes.
+/// On the 24 GB M5 (7 Dec 2026, drafter off, context 4096, with the device check) m18 at 0.8
+/// ran 62.25 tok/s at 4 chats against 45.74 without the store, whose 2 state slots kept chats
+/// waiting, and 30.65 against 31.93 at 1 chat. The hybrid MoE target (q36) ran 9-14% slower with
+/// it at 1, 4 and 8 chats, so it loads without. Revisit with a share that follows free memory.
+const STORE_DEFAULT_SHARE: f64 = 0.8;
+
+/// The store a load of `arch` on `backend` takes where LARCH_EXPERT_STORE is unset.
+fn store_default(arch: larch_model::Arch, backend: larch_kernels::Backend) -> Option<f64> {
+    let on = arch == larch_model::Arch::Qwen4 && backend == larch_kernels::Backend::Metal;
+    on.then_some(STORE_DEFAULT_SHARE)
 }
 
 /// The store's kept experts per layer: every one of a layer without routed experts (`routed[i]`
@@ -3746,15 +3789,36 @@ mod tests {
         assert_eq!(expert_cache(None, false), None, "unset, elsewhere");
     }
 
-    /// LARCH_EXPERT_STORE takes a share in (0, 1] and nothing else.
+    /// LARCH_EXPERT_STORE takes a share in (0, 1]; 0, off and anything else load without the
+    /// store, and unset leaves it to the default.
     #[test]
     fn the_expert_store_takes_a_share() {
         use super::store_share;
         assert_eq!(store_share(None), None);
-        assert_eq!(store_share(Some("0.8")), Some(0.8));
-        assert_eq!(store_share(Some(" 1 ")), Some(1.0));
-        for bad in ["", "0", "-0.5", "1.5", "NaN", "all"] {
-            assert_eq!(store_share(Some(bad)), None, "{bad:?}");
+        assert_eq!(store_share(Some("0.8")), Some(Some(0.8)));
+        assert_eq!(store_share(Some(" 1 ")), Some(Some(1.0)));
+        for off in ["0", "off", "", "-0.5", "1.5", "NaN", "all"] {
+            assert_eq!(store_share(Some(off)), Some(None), "{off:?}");
+        }
+    }
+
+    /// Unset, only Qwen 4 on Metal loads with the store.
+    #[test]
+    fn only_qwen4_on_metal_takes_the_store_by_default() {
+        use larch_kernels::Backend::{Cpu, Cuda, Metal};
+        use larch_model::Arch::{Qwen3Moe, Qwen4, Qwen35Moe};
+        assert_eq!(super::store_default(Qwen4, Metal), Some(0.8));
+        for (arch, backend) in [
+            (Qwen35Moe, Metal),
+            (Qwen3Moe, Metal),
+            (Qwen4, Cuda),
+            (Qwen4, Cpu),
+        ] {
+            assert_eq!(
+                super::store_default(arch, backend),
+                None,
+                "{arch:?} on {backend:?}"
+            );
         }
     }
 
