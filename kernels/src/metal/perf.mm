@@ -1474,11 +1474,15 @@ id<MTLBuffer> pl_buffer(id<MTLDevice> device, const void* data, uint64_t bytes) 
   return b;
 }
 double pl_max_rel(const float* mine, const float* ref, uint64_t count) {
+  // Equal values (an f16 inf both sides included) add no error; an inf or nan on one side only fails.
   double peak = 0, err = 0;
   for (uint64_t i = 0; i < count; ++i) {
-    peak = std::max(peak, double(std::fabs(ref[i])));
+    if (mine[i] == ref[i]) continue;
+    if (!std::isfinite(mine[i]) || !std::isfinite(ref[i])) return std::numeric_limits<double>::infinity();
     err = std::max(err, double(std::fabs(mine[i] - ref[i])));
   }
+  for (uint64_t i = 0; i < count; ++i)
+    if (std::isfinite(ref[i])) peak = std::max(peak, double(std::fabs(ref[i])));
   return peak > 0 ? err / peak : err;
 }
 
@@ -1524,7 +1528,7 @@ void run_pl(const arguments& parsed) {
   for (uint64_t c = 0; c < copies; ++c)
     check(larch_upload(run.stream, w_vv, c * w.size(), w.data(), w.size()), run.device, "pl weight upload");
   run.upload(x_vv, x.data(), x.size(), "pl x upload");
-  const int64_t nn = int64_t(n), kk = int64_t(k), rr = int64_t(rows);
+  const int64_t nn = int64_t(n), kk = int64_t(k);
   larch_tensor weight = tensor(w_vv, q.dtype, 2, {nn, kk}, {kk / int64_t(q.block_elements), 1});
   std::vector<float> ref(size_t(rows * n));
   for (uint64_t r = 0; r < rows; ++r) {
@@ -1666,7 +1670,7 @@ void run_pl_id(const arguments& parsed) {
   const bytes dw = quant(dq.dtype, int64_t(experts * k), int64_t(n), g);
   const bytes x = halves(size_t(rows * k), g);
   const std::vector<int32_t> ids = draw_ids(rows, slots, experts, pool);
-  std::vector<float> wts(size_t(pairs));
+  std::vector<float> wts(static_cast<size_t>(pairs));
   for (auto& v : wts) v = std::uniform_real_distribution<float>(0.05f, 1.0f)(g);
 
   // Today's path through larch.h.
