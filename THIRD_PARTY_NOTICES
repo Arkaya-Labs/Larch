@@ -159,6 +159,7 @@ the fonts, including fonts embedded in application or server binaries.
 | `apps/desktop/assets/fonts/Figtree-Regular.ttf`, `Figtree-SemiBold.ttf` | Copyright 2022 The Figtree Project Authors (https://github.com/erikdkennedy/figtree) | `apps/desktop/assets/fonts/OFL.txt` |
 | `apps/desktop/assets/fonts/JetBrainsMono-Regular.ttf` | Copyright 2020 The JetBrains Mono Project Authors (https://github.com/JetBrains/JetBrainsMono) | `apps/desktop/assets/fonts/OFL.txt` |
 | `apps/desktop/assets/fonts/Fraunces-Medium.ttf` (static Medium instance, renamed family Fraunces) | Copyright 2020 The Fraunces Project Authors (https://github.com/undercasetype/Fraunces) | `apps/desktop/assets/fonts/OFL.txt` |
+| KaTeX fonts (`KaTeX_*.ttf`), compiled into the desktop app through the `ratex-katex-fonts` crate (MIT) for LaTeX math in replies | Copyright (c) 2009-2010, Design Science, Inc.; Copyright (c) 2014-2018 Khan Academy (https://github.com/KaTeX/KaTeX) | `apps/desktop/assets/fonts/OFL.txt` |
 
 The desktop app's fonts are compiled into its binary and into the installer
 window's, so their distributions must include `apps/desktop/assets/fonts/OFL.txt`. The console font notices are

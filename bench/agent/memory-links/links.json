@@ -1,0 +1,289 @@
+{
+ "nodes": {
+  "ines": [
+   "Ines",
+   "Ines Duarte",
+   "sister",
+   "my sister"
+  ],
+  "rui": [
+   "Rui"
+  ],
+  "tomasz": [
+   "Tomasz",
+   "Tomasz Nowak",
+   "plumber"
+  ],
+  "okafor": [
+   "Dr Okafor",
+   "Okafor",
+   "dentist"
+  ],
+  "leo": [
+   "Leo",
+   "son",
+   "my son"
+  ],
+  "adeyemi": [
+   "Mr Adeyemi",
+   "Adeyemi"
+  ],
+  "priya": [
+   "Priya",
+   "Priya Raman",
+   "manager",
+   "my manager",
+   "boss"
+  ],
+  "calder": [
+   "Calder Works",
+   "office"
+  ],
+  "biscuit": [
+   "Biscuit",
+   "dog",
+   "our dog"
+  ],
+  "moreau": [
+   "Dr Moreau",
+   "Moreau",
+   "vet"
+  ],
+  "hale": [
+   "Dr Hale",
+   "Hale",
+   "GP",
+   "my GP",
+   "doctor"
+  ],
+  "marta": [
+   "Marta",
+   "Marta Silva",
+   "neighbour"
+  ],
+  "kenji": [
+   "Kenji",
+   "Kenji Ito"
+  ],
+  "harbour_lettings": [
+   "Harbour Lettings"
+  ],
+  "harbour_mutual": [
+   "Harbour Mutual"
+  ],
+  "leith_motors": [
+   "Leith Motors"
+  ],
+  "leith_walk_dental": [
+   "Leith Walk Dental"
+  ],
+  "cantina": [
+   "Cantina 32"
+  ],
+  "porto": [
+   "Porto"
+  ],
+  "car": [
+   "car",
+   "Skoda",
+   "Skoda Octavia"
+  ],
+  "boiler": [
+   "boiler"
+  ],
+  "flat": [
+   "41 Alder Street",
+   "Alder Street",
+   "flat 3"
+  ],
+  "gym": [
+   "gym",
+   "FitCore"
+  ],
+  "rapid": [
+   "Rapid Removals"
+  ]
+ },
+ "items": {
+  "daily/2024-05-28.md:1": [
+   "rapid"
+  ],
+  "daily/2024-05-28.md:2": [
+   "flat"
+  ],
+  "daily/2024-06-04.md:1": [
+   "okafor"
+  ],
+  "daily/2024-06-04.md:2": [
+   "okafor",
+   "leith_walk_dental"
+  ],
+  "daily/2024-06-11.md:1": [],
+  "daily/2024-06-11.md:2": [
+   "harbour_lettings"
+  ],
+  "daily/2024-06-12.md:1": [
+   "ines"
+  ],
+  "daily/2024-06-14.md:1": [
+   "okafor"
+  ],
+  "daily/2024-06-18.md:1": [
+   "tomasz",
+   "boiler"
+  ],
+  "daily/2024-06-18.md:2": [
+   "tomasz"
+  ],
+  "daily/2024-06-22.md:1": [
+   "hale"
+  ],
+  "daily/2024-06-27.md:1": [
+   "car",
+   "harbour_mutual"
+  ],
+  "daily/2024-06-27.md:2": [],
+  "daily/2024-06-28.md:1": [
+   "priya"
+  ],
+  "daily/2024-07-02.md:1": [
+   "porto"
+  ],
+  "daily/2024-07-02.md:2": [],
+  "daily/2024-07-06.md:1": [
+   "biscuit"
+  ],
+  "daily/2024-07-09.md:1": [
+   "tomasz",
+   "boiler"
+  ],
+  "daily/2024-07-09.md:2": [
+   "ines",
+   "porto"
+  ],
+  "daily/2024-07-15.md:1": [
+   "adeyemi"
+  ],
+  "daily/2024-07-15.md:2": [
+   "gym"
+  ],
+  "daily/2024-07-17.md:1": [],
+  "daily/2024-07-20.md:1": [
+   "porto"
+  ],
+  "daily/2024-07-20.md:2": [
+   "ines",
+   "cantina"
+  ],
+  "daily/2024-07-22.md:1": [],
+  "daily/2024-07-25.md:1": [
+   "car",
+   "leith_motors"
+  ],
+  "daily/2024-07-25.md:2": [
+   "car",
+   "harbour_mutual"
+  ],
+  "facts/adeyemi-class.md:7": [
+   "adeyemi",
+   "leo"
+  ],
+  "facts/bins.md:7": [],
+  "facts/biscuit-beagle.md:7": [
+   "biscuit"
+  ],
+  "facts/biscuit-food.md:7": [
+   "biscuit"
+  ],
+  "facts/biscuit-vet.md:7": [
+   "biscuit",
+   "moreau"
+  ],
+  "facts/calder-hours.md:7": [
+   "calder"
+  ],
+  "facts/cantina-cash.md:7": [
+   "cantina"
+  ],
+  "facts/car-skoda.md:7": [
+   "car"
+  ],
+  "facts/cycling.md:7": [],
+  "facts/flat-white.md:7": [],
+  "facts/hale-gp.md:7": [
+   "hale"
+  ],
+  "facts/i-am-vegetarian-and-allergic-to.md:7": [],
+  "facts/ines-architect.md:7": [
+   "ines"
+  ],
+  "facts/ines-born.md:7": [
+   "ines"
+  ],
+  "facts/ines-partner.md:7": [
+   "ines",
+   "rui"
+  ],
+  "facts/kenji-email.md:7": [
+   "kenji"
+  ],
+  "facts/kenji-repairs.md:7": [
+   "kenji",
+   "harbour_lettings"
+  ],
+  "facts/leo-nine.md:7": [
+   "leo"
+  ],
+  "facts/leo-penicillin.md:7": [
+   "leo"
+  ],
+  "facts/leo-primary.md:7": [
+   "leo"
+  ],
+  "facts/leo-swimming.md:7": [
+   "leo"
+  ],
+  "facts/marta-key.md:7": [
+   "marta"
+  ],
+  "facts/marta-mobile.md:7": [
+   "marta"
+  ],
+  "facts/my-car-insurance-renews-on-27.md:7": [
+   "car",
+   "harbour_mutual"
+  ],
+  "facts/my-new-address-from-8-june.md:7": [
+   "flat"
+  ],
+  "facts/my-sister-ines-lives-at-4.md:7": [
+   "ines",
+   "porto"
+  ],
+  "facts/porto-stay.md:7": [
+   "porto"
+  ],
+  "facts/portuguese.md:7": [],
+  "facts/priya-leave.md:7": [
+   "priya"
+  ],
+  "facts/priya-manager.md:7": [
+   "priya",
+   "calder"
+  ],
+  "facts/the-dentist-is-dr-okafor-at.md:7": [
+   "okafor",
+   "leith_walk_dental"
+  ],
+  "facts/the-gym-timetable-is-in-health.md:7": [
+   "gym"
+  ],
+  "facts/the-plumber-is-tomasz-nowak-phone.md:7": [
+   "tomasz"
+  ],
+  "facts/the-rent-is-1-850-usd.md:7": [
+   "harbour_lettings"
+  ],
+  "facts/window-seat.md:7": []
+ }
+}

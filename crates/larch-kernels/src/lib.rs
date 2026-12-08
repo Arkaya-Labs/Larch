@@ -689,6 +689,92 @@ impl Mmap {
     pub fn bytes(&self) -> u64 {
         self.0.len
     }
+
+    /// Asks the OS to read `ranges` of the file into memory now, without waiting for them, so the
+    /// copies after it find their pages there (unix MADV_WILLNEED, Windows PrefetchVirtualMemory):
+    /// the reads go out together where a copy's page faults would take them one at a time. A hint:
+    /// a range past the file is dropped and the OS's answer ignored, so the copies still read
+    /// every page, only slower.
+    pub fn prefetch(&self, ranges: &[Range<u64>]) {
+        let m = &self.0;
+        let runs = page_runs(ranges, m.len, m.page);
+        #[cfg(unix)]
+        for (a, b) in runs {
+            // SAFETY: whole pages inside the live read-only mapping (each range lies in the file,
+            // which the map spans rounded up to pages); WILLNEED only schedules reads of them.
+            unsafe {
+                libc::madvise(
+                    m.ptr.add((a * m.page) as usize).cast(),
+                    ((b - a) * m.page) as usize,
+                    libc::MADV_WILLNEED,
+                );
+            }
+        }
+        #[cfg(windows)]
+        {
+            let entries: Vec<win::MemoryRange> = (runs.iter())
+                .map(|&(a, b)| win::MemoryRange {
+                    at: m.ptr.wrapping_add((a * m.page) as usize).cast(),
+                    bytes: ((b - a) * m.page) as usize,
+                })
+                .collect();
+            if !entries.is_empty() {
+                // SAFETY: each entry is whole pages inside the live view; the call only reads them in.
+                unsafe {
+                    win::PrefetchVirtualMemory(
+                        win::GetCurrentProcess(),
+                        entries.len(),
+                        entries.as_ptr(),
+                        0,
+                    );
+                }
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        let _ = runs;
+    }
+
+    /// Tells the OS that `range` of the file is read in no order (unix MADV_RANDOM), so a page fault
+    /// there reads its own page, not a readahead window that evicts others for pages never read. A
+    /// hint, ignored past the file and off unix (Windows sets it per file handle, at open).
+    pub fn random(&self, range: Range<u64>) {
+        #[cfg(unix)]
+        {
+            let m = &self.0;
+            if range.start >= range.end || range.end > m.len {
+                return;
+            }
+            let (a, b) = (range.start / m.page, range.end.div_ceil(m.page));
+            // SAFETY: whole pages inside the live read-only mapping; RANDOM only changes readahead.
+            unsafe {
+                libc::madvise(
+                    m.ptr.add((a * m.page) as usize).cast(),
+                    ((b - a) * m.page) as usize,
+                    libc::MADV_RANDOM,
+                );
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = range;
+    }
+}
+
+/// The pages `[first, end)` that `ranges` of a `len`-byte file touch, at `page` bytes a page, sorted
+/// and merged where they meet or overlap; empty ranges and any past the file are left out.
+fn page_runs(ranges: &[Range<u64>], len: u64, page: u64) -> Vec<(u64, u64)> {
+    let mut pages: Vec<(u64, u64)> = (ranges.iter())
+        .filter(|r| r.start < r.end && r.end <= len)
+        .map(|r| (r.start / page, r.end.div_ceil(page)))
+        .collect();
+    pages.sort_unstable();
+    let mut runs: Vec<(u64, u64)> = Vec::with_capacity(pages.len());
+    for (a, b) in pages {
+        match runs.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => runs.push((a, b)),
+        }
+    }
+    runs
 }
 
 impl Drop for Map {
@@ -708,7 +794,7 @@ impl Drop for Map {
     }
 }
 
-/// The four kernel32 calls a file map needs (kernel32 is in every Windows link), declared here
+/// The kernel32 calls a file map needs (kernel32 is in every Windows link), declared here
 /// rather than a windows-sys edge in both lockfiles.
 #[cfg(windows)]
 mod win {
@@ -734,6 +820,19 @@ mod win {
         ) -> *mut c_void;
         pub fn UnmapViewOfFile(base: *const c_void) -> i32;
         pub fn CloseHandle(handle: *mut c_void) -> i32;
+        pub fn GetCurrentProcess() -> *mut c_void;
+        pub fn PrefetchVirtualMemory(
+            process: *mut c_void,
+            entries: usize,
+            ranges: *const MemoryRange,
+            flags: u32,
+        ) -> i32;
+    }
+    /// WIN32_MEMORY_RANGE_ENTRY.
+    #[repr(C)]
+    pub struct MemoryRange {
+        pub at: *mut c_void,
+        pub bytes: usize,
     }
 }
 
@@ -1513,6 +1612,31 @@ impl GdnState<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file's ranges as whole pages, sorted and merged where they meet; an empty range and one
+    /// past the file go, and a mapped file takes the hints for any of them without a fault.
+    #[test]
+    fn prefetch_asks_for_whole_merged_pages_of_the_file() {
+        let r = |a, b| a..b;
+        let ranges = [
+            r(9000, 9001),
+            r(0, 10),
+            r(4090, 4100),
+            r(5, 5),
+            r(8192, 8193),
+            r(0, 99_999),
+        ];
+        assert_eq!(page_runs(&ranges, 20_000, 4096), [(0, 3)]);
+        assert_eq!(page_runs(&ranges[..2], 20_000, 4096), [(0, 1), (2, 3)]);
+        let path = std::env::temp_dir().join(format!("larch-prefetch-{}", std::process::id()));
+        std::fs::write(&path, vec![7u8; 3 * 4096 + 5]).unwrap();
+        let map = Mmap::map(&std::fs::File::open(&path).unwrap()).unwrap();
+        map.prefetch(&ranges);
+        map.random(0..map.bytes());
+        map.random(0..map.bytes() + 1);
+        drop(map);
+        std::fs::remove_file(&path).unwrap();
+    }
 
     fn f32s<'a>(b: &'a Buffer, off: u64) -> Tensor<'a> {
         Tensor::new(b, off, DType::F32, &[1, 4]).unwrap()
