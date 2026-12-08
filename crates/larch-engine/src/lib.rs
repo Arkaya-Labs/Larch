@@ -1541,6 +1541,10 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
     // other models once a static split counts its in-place rows.
     let env = cache_env();
     let kv_want = opts.kv_dtype;
+    // The most context a seat's chat can reach: the one this load plans, or for a context left to
+    // the load or a projector's (both grow past `opts.max_context` after the weights are placed,
+    // `Loaded::load`), any, so a seat keeps the full price ([`fit::seat_blocks`]).
+    let grows = opts.context_floor.is_some() || opts.mmproj.is_some();
     let load = Box::new(move |dev: &Device, s: &Stream, rows| {
         let before = device_props(dev).map_err(|e| LoadError::Backend(e.code()))?;
         // The pool's pages as `Loaded::load` picks them after this loader, so the plan prices them.
@@ -1658,7 +1662,15 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
             let (f, bytes) = (fraction, t.get().bytes);
             let covers = covers(n, swing);
             fit::most_state_slots(cap, n, |s| {
-                let ctx = fit::seat_context(&before, c.arch.hybrid(), max_context, s, priced_from);
+                let window = if grows { u32::MAX } else { max_context };
+                let ctx = fit::seat_context(
+                    &before,
+                    c.arch.hybrid(),
+                    max_context,
+                    window,
+                    s,
+                    priced_from,
+                );
                 match covers {
                     true => {
                         let reserve = reserve(s) + swing + pool.get();
@@ -1715,7 +1727,15 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                 let beside = kept_beside(&before, left, seats_of(slots), held, last, t.checks);
                 // The plan's own KV price for these slots, so the check after the load never
                 // passes slots on one context's KV that the plan priced a seat each.
-                let ctx = fit::seat_context(&before, c.arch.hybrid(), max_context, slots, priced_from);
+                let window = if grows { u32::MAX } else { max_context };
+                let ctx = fit::seat_context(
+                    &before,
+                    c.arch.hybrid(),
+                    max_context,
+                    window,
+                    slots,
+                    priced_from,
+                );
                 let f = fraction;
                 let need =
                     fit::serving_need(&before, &c, ctx, f, beside, mapped, slots, kv) + stream;
