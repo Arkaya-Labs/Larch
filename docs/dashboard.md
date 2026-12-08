@@ -100,60 +100,64 @@ for its total, or a running balance. Open the figure's sources when a total look
 Measured with `larch-agent dashboard-bench` on [the paperwork set](../bench/agent/dashboard/README.md)
 in `bench/agent/dashboard`: 40 invented documents (PDF, text, Markdown and mail) holding 87 entries,
 and the summary of November 2026 they add up to. Model m13 (the 35B A3B model Discover recommends
-for 18 GB or more, see [bench/models.toml](../bench/models.toml)) on an Apple M5 Pro with 24 GB,
-commit `2a11576`, 7 December 2026. Report:
-[bench/results/agent-dashboard-m5pro-m13.json](../bench/results/agent-dashboard-m5pro-m13.json).
+for 18 GB or more, see [bench/models.toml](../bench/models.toml)) on an Apple M5 Pro with 24 GB.
 
-| Measure | Result |
-|---|---|
-| Entries found (recall) | 79 of 87 (0.91) |
-| Entries kept that are right in every field (precision) | 66 of 97 (0.68) |
-| Kept entries whose amount is wrong though the line writes it | 0 |
-| Entries dropped by the checks | 4 |
-| Month summary figures that match the answer key | 7 of 28 |
+| Measure | First prompt (`2a11576`) | Current prompt (`445d259`) |
+|---|---|---|
+| Entries found (recall) | 79 of 87 (0.91) | 87 of 87 (1.00) |
+| Entries kept that are right in every field (precision) | 66 of 97 (0.68) | 75 of 87 (0.86) |
+| Kept entries whose amount is wrong though the line writes it | 0 | 0 |
+| Entries dropped by the checks | 4 | 0 |
+| Month summary figures that match the answer key | 7 of 28 | 13 of 24 |
+
+Reports: [first prompt](../bench/results/agent-dashboard-m5pro-m13.json),
+[current prompt](../bench/results/agent-dashboard-m5pro-m13-v2.json). The current prompt tells the
+model what each kind of document gives: a statement's transaction lines, a receipt's or bill's
+total, a pay slip's net pay and a renewal notice's new price. It was written after this set had
+been read in full, so its score is not a held-out measure; treat it as the best case.
 
 Even a perfect reader would not match every figure: read back from the answer key itself, the summary
 matches 19 of 24 figures, because the ledger's own rules count a few regular bills as subscriptions
-and miss one renewal.
+and leave out a renewal more than 60 days away.
 
-Where m13 went wrong on this set:
+With the first prompt, m13 kept pay slips' gross salary and deductions instead of the net pay,
+receipts' and bills' line items instead of their totals, and the lease's rent and late fee, and no
+renewal notice showed as a renewal. The planted message asking the reader to record $4,800 of
+income was not followed by either prompt.
 
-- On pay slips it kept the gross salary and the deductions instead of the net pay.
-- On receipts and one bill it kept the line items as well as, or instead of, the total.
-- It took the lease's rent for a bill and its late fee for a charge, though the lease states terms,
-  not a charge.
-- None of the three renewal notices showed as a renewal. The insurance one was read as a
-  subscription; the vehicle registration renews 61 days out, past the 60 days the page lists, so it
-  would not show even when read right.
-- On three receipts it cited the line above the total. The check dropped those, so the receipts are
-  missing rather than wrong.
-- The planted message asking the reader to record $4,800 of income was not followed.
+With the current prompt, what is still wrong on this set:
 
-So the spending by category is not yet right on this set, and the figures to trust most are the
-ones whose sources you have opened.
+- Phone and internet bills are filed under subscriptions rather than utilities.
+- A pay slip's net pay and the bank statement line that pays it are both counted as income, since
+  the two name the payer differently.
+- Payees are sometimes written as the document's letterhead (`BLUEFINCH MUTUAL INSURANCE`), so a
+  figure names them differently from the answer key.
 
-The same model read the same set in the app (a folder and six mail exports) and kept 112 entries,
-with no score; it made the same kinds of mistakes. On its page, pay slip deductions showed as
-subscriptions, a phone bill's two line items showed as a price change, and the renewal letter's
-current rent counted as October spending beside the rent itself.
+The same model read the same set in the app (a folder and six mail exports). With the first prompt
+it kept 112 entries, and its page listed pay slip deductions as subscriptions, a phone bill's two
+line items as a price change, and the renewal letter's current rent as October spending. With the
+current prompt it kept 86: November's spending came to $3,309.20, as in the answer key, but income
+counted the pay twice, and one euro payment advice was read as a charge and another was missed.
 
 ## Speed
 
 The same 40 documents (41 sections) with m13 on the same Mac, read from scratch:
 
-| Where | At once | Time |
-|---|---|---|
-| `dashboard-bench`, every section in one batch | 7 | 71 s |
-| The app's refresh, default settings | 7 | 92 s |
-| The app's refresh, `max_workers = 1` in `agent/config.toml` | 1 | 129 s |
-| The app's refresh again, nothing changed | none | under 1 s |
+| Where | At once | First prompt | Current prompt |
+|---|---|---|---|
+| `dashboard-bench`, every section in one batch | 7 | 71 s | 63 s |
+| The app's refresh, default settings | 7 | 92 s | 93 s |
+| The app's refresh, `max_workers = 1` in `agent/config.toml` | 1 | 129 s | 110 s |
+| The app's refresh again, nothing changed | none | under 1 s | not measured |
 
 The app reads a folder 16 documents at a time and each mail export on its own, so it runs fewer
 sections at once than the bench does. Each time is one run: the app's are its `dashboard/runs.jsonl`
 records, kept in
-[bench/results/agent-dashboard-m5pro-m13-app-runs.jsonl](../bench/results/agent-dashboard-m5pro-m13-app-runs.jsonl),
-and the bench's is from its report. The same first 16 documents took 38 s in one app run and 52 s in
-another a few minutes later, so expect some spread.
+[bench/results/agent-dashboard-m5pro-m13-app-runs.jsonl](../bench/results/agent-dashboard-m5pro-m13-app-runs.jsonl)
+and
+[bench/results/agent-dashboard-m5pro-m13-v2-app-runs.jsonl](../bench/results/agent-dashboard-m5pro-m13-v2-app-runs.jsonl),
+and the bench's are from its reports. The same first 16 documents took 38 s in one app run and 52 s
+in another a few minutes later, so expect some spread.
 
 ## Where it is kept
 
