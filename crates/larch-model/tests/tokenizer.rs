@@ -1085,3 +1085,22 @@ fn gguf_template_reads_thinking() {
     };
     check_thinking(&t, &read("chat"), &read("tools"));
 }
+
+/// m18's (Qwen 4) own template, whose assistant turns sit in `{% generation %}` blocks, against
+/// tokdump's renders, written next to the GGUF, outside git:
+///   tokdump chat <dir>/m18.gguf - tests/data/chat.json "26 Jul 2024" > <dir>/m18.chat.jsonl
+///   tokdump chat <dir>/m18.gguf - tests/data/chat-tools.json "26 Jul 2024" > <dir>/m18.tools.jsonl
+#[test]
+#[ignore = "needs the m18 GGUF and its renders: LARCH_MODELS=<dir>"]
+fn qwen4_template_renders() {
+    let dir = std::env::var("LARCH_MODELS").expect("LARCH_MODELS=<dir of the GGUFs>");
+    let (g, tok) = tokenizer_file(&format!("{dir}/m18.gguf"));
+    let mut t = ChatTemplate::from_gguf(&g, &tok).unwrap();
+    t.date = DATE.into();
+    let read = |c: &str| {
+        let dump = format!("{dir}/m18.{c}.jsonl");
+        std::fs::read_to_string(&dump).expect(&dump)
+    };
+    check_renders(&t, &read("chat"));
+    check_tool_renders(&t, &read("tools"));
+}

@@ -400,19 +400,6 @@ fn arch_runs(arch: &str) -> bool {
         )
 }
 
-/// `name-00001-of-00003.gguf` → (`name`, 1, 3).
-pub(crate) fn split_part(path: &str) -> Option<(&str, u32, u32)> {
-    let (rest, n) = path[..path.len() - ".gguf".len()].rsplit_once("-of-")?;
-    let (stem, i) = rest.rsplit_once('-')?;
-    let num = |s: &str| {
-        Some(s)
-            .filter(|s| s.len() == 5 && s.bytes().all(|b| b.is_ascii_digit()))?
-            .parse()
-            .ok()
-    };
-    Some((stem, num(i)?, num(n)?))
-}
-
 /// The GGUFs among a repo's files, a split set as one entry (only when every part is there),
 /// smallest first. A vision projector is not one: each model takes the one that matches it
 /// ([`pick_projector`](crate::pick_projector); any of the repo's, as a GGUF repo is one model in
@@ -427,12 +414,12 @@ fn group(files: Vec<Part>) -> Vec<Remote> {
             continue;
         }
         if name.contains("mmproj") {
-            if split_part(&p.path).is_none() {
+            if larch_fetch::split_part(&p.path).is_none() {
                 projectors.push(p);
             }
             continue;
         }
-        match split_part(&p.path) {
+        match larch_fetch::split_part(&p.path) {
             Some((stem, i, n)) => splits.entry((stem.into(), n)).or_default().push((i, p)),
             None => sets.push(vec![p]),
         }

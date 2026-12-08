@@ -217,8 +217,11 @@ larch_status gelu(larch_stream* vs, const larch_tensor* x, const larch_tensor* o
 // K and V of the segment pass through shared memory 64 rows at a time, each row's scores folded in
 // with an online softmax (f32), as flash attention does. The route where the tensor-core kernel
 // (attn_full_tc_k) cannot run: HIP, an arch below sm_80, rows not 16-byte aligned, or
-// LARCH_ATTN_FULL_TC=0. ponytail: head_dim 64 (a ViT's); other widths when an encoder needs one.
-constexpr int AF_ROWS = 64, AF_HD = 64;
+// LARCH_ATTN_FULL_TC=0, and every head_dim but 64 (the tensor-core kernel's one width). AF_HD is the
+// head_dim: 64 (InternViT's) or 72 (the Qwen 3.5 and Qwen 4 encoders'). ponytail: those two widths; add an
+// instance when an encoder needs another.
+constexpr int AF_ROWS = 64;
+template <int AF_HD>
 __global__ void __launch_bounds__(AF_ROWS) attn_full_k(const __half* q, int64_t q_ld, const __half* k, int64_t k_ld,
                                                        const __half* v, int64_t v_ld, __half* out, int64_t o_ld,
                                                        int seg, float scale) {
@@ -284,7 +287,8 @@ larch_status attn_full(larch_stream* vs, const larch_tensor* q, const larch_tens
     const cpu::attn_full_checked a = cpu::check_attn_full(sizer(s), q, k, v, seg_len, out);
     const view qv = a.q, kv = a.k, vv = a.v, o = a.out;
     aligned({qv, kv, vv, o});
-    if (qv.shape[2] != AF_HD) throw failure{LARCH_ERR_UNSUPPORTED, "attn_full: head_dim other than 64"};
+    const int64_t hd = qv.shape[2];
+    if (hd != 64 && hd != 72) throw failure{LARCH_ERR_UNSUPPORTED, "attn_full: head_dim other than 64 or 72"};
     // half2 rows: every row and head starts on 4 bytes.
     for (const view* t : {&qv, &kv, &vv, &o})
       if (reinterpret_cast<uintptr_t>(t->p) % 4 != 0 || t->ld % 2 != 0)
@@ -295,8 +299,8 @@ larch_status attn_full(larch_stream* vs, const larch_tensor* q, const larch_tens
       throw failure{LARCH_ERR_UNSUPPORTED, "attn_full: grid too large"};
     if (attn_full_tc(s, qv, kv, vv, o, int(seg_len), scale)) return;
     const dim3 grid(unsigned((seg_len + AF_ROWS - 1) / AF_ROWS), unsigned(qv.shape[1]), unsigned(segs));
-    launch(attn_full_k, grid, AF_ROWS, s.s, qv.as<__half>(), qv.ld, kv.as<__half>(), kv.ld, vv.as<__half>(), vv.ld,
-           o.as<__half>(), o.ld, int(seg_len), scale);
+    launch(hd == 64 ? attn_full_k<64> : attn_full_k<72>, grid, AF_ROWS, s.s, qv.as<__half>(), qv.ld, kv.as<__half>(),
+           kv.ld, vv.as<__half>(), vv.ld, o.as<__half>(), o.ld, int(seg_len), scale);
   });
 }
 

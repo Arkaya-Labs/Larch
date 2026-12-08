@@ -1057,6 +1057,20 @@ fn the_planner_reads_the_date_and_the_cutoff() {
     assert_eq!(steps(&run, "reflect").len(), 2);
 }
 
+/// A standard run whose one round finds no fact searches again with the planner's new queries,
+/// with its budgets given back, rather than end empty (a user's run, 6 Dec).
+#[test]
+fn a_run_with_no_fact_yet_searches_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_server, tools) = web(false);
+    let (result, run) = research(Research::default(), tmp.path(), &tools, EIGHT);
+    let (_, sources, _, stopped) = report(&result);
+    assert_eq!(steps(&run, "search").len(), 2, "{:?}", run.steps);
+    assert_eq!(steps(&run, "reflect").len(), 1);
+    assert_eq!(sources, [1]);
+    assert_eq!(stopped, "the round budget (2 rounds) was spent");
+}
+
 #[test]
 fn a_round_with_no_new_fact_stops_the_run() {
     let tmp = tempfile::tempdir().unwrap();
@@ -2126,8 +2140,15 @@ fn a_subject_no_page_writes_is_a_failure_in_one_line_not_a_report() {
     ))
     .unwrap();
     assert!(shown.contains("Round 1: 1 search\n\n"), "{shown}");
+    // A run that finds no fact searches again, twice, before it fails.
+    assert!(
+        shown.contains("Round 3 found no fact; searching again\n\nRound 4: 1 search"),
+        "{shown}"
+    );
     // The reply keeps the plan's line and the brief, not the run's passing steps.
-    let shown = shown.replace("Round 1: 1 search\n\n", "");
+    let shown: String = (shown.split_inclusive("\n\n"))
+        .filter(|l| !research::passing(l))
+        .collect();
     let failed = "Research failed: no page of the 1 page fetched names Larkspur pier, so there \
                   is no report.";
     assert_eq!(said, format!("{shown}{failed}"));

@@ -255,6 +255,46 @@ fn every_op_once() {
         Some(KError::InvalidArg)
     );
 
+    // Q8_0 pages: one position of 32 values, k = v = 0..31. ggml's q8_0 of it is d = 31 / 127 and
+    // q = round(x / d), so attention returns v as those values decode, within q8_0's step.
+    let x: Vec<u16> = (0..32).map(|i| h(i as f32)).collect();
+    let (k8, v8) = (
+        Buffer::alloc(&dev, 2 * 34).unwrap(),
+        Buffer::alloc(&dev, 2 * 34).unwrap(),
+    );
+    let pool8 = KvPool {
+        k: &k8,
+        v: &v8,
+        head_dim: 32,
+        dtype: DType::Q8_0,
+        ..pool
+    };
+    let xb = up(&dev, &s, &x);
+    let xt = t(&xb, F16, &[1, 1, 32]);
+    ops::kv_write(&s, &xt, &xt, &z, &pool8, 0).unwrap();
+    let mut page = [0u8; 34];
+    s.download(&k8, 0, &mut page).unwrap();
+    assert_eq!(page[2..].iter().map(|&b| b as i8).collect::<Vec<_>>(), {
+        let d = 31.0f32 / 127.0;
+        (0..32)
+            .map(|i| (i as f32 / d).round() as i8)
+            .collect::<Vec<_>>()
+    });
+    let out8 = Buffer::alloc(&dev, 64).unwrap();
+    let o8 = t(&out8, F16, &[1, 1, 32]);
+    ops::attn_decode(&s, &xt, &pool8, 0, &table, &o, 0, 1.0, &o8).unwrap();
+    let want: Vec<f32> = (0..32).map(|i| i as f32).collect();
+    close(&halves(&s, &out8, 32), &want, 0.13);
+    // A pool of another dtype (here BF16) is refused before any backend sees it.
+    let bf = KvPool {
+        dtype: DType::BF16,
+        ..pool8
+    };
+    assert_eq!(
+        ops::kv_write(&s, &xt, &xt, &z, &bf, 0).err(),
+        Some(KError::InvalidArg)
+    );
+
     // The top 2 of [0, 3, 1, 2], then -inf and id -1; the LSE is over all four.
     let logits = up(&dev, &s, &[0.0f32, 3.0, 1.0, 2.0]);
     let out = Buffer::alloc(&dev, 129 * 4).unwrap();
@@ -645,6 +685,58 @@ fn wrap_host_checks_before_ffi() {
     .unwrap();
     assert_eq!(refused, [Some(KError::InvalidArg); 4]);
     assert_eq!((detail.as_str(), cpu), ("", Some(KError::Unsupported)));
+}
+
+/// view_host's own checks run before the backend: an empty range, one past the buffer, a buffer that
+/// is not a host buffer and another device's host buffer are refused; a valid range reaches it, and the
+/// CPU reference answers Unsupported.
+#[test]
+fn view_host_checks_before_ffi() {
+    let (refused, detail, cpu) = std::thread::spawn(|| {
+        let dev = Device::open(CPU).unwrap();
+        let host = Buffer::alloc_host(&dev, 64).unwrap();
+        let plain = Buffer::alloc(&dev, 64).unwrap();
+        let other = Device::open(CPU).unwrap();
+        let theirs = Buffer::alloc_host(&other, 64).unwrap();
+        let refused = [
+            Buffer::view_host(&dev, &host, 8..8).err(),
+            Buffer::view_host(&dev, &host, 8..65).err(),
+            Buffer::view_host(&dev, &plain, 0..64).err(),
+            Buffer::view_host(&dev, &theirs, 0..64).err(),
+        ];
+        let detail = larch_kernels::last_error();
+        (refused, detail, Buffer::view_host(&dev, &host, 8..64).err())
+    })
+    .join()
+    .unwrap();
+    assert_eq!(refused, [Some(KError::InvalidArg); 4]);
+    assert_eq!((detail.as_str(), cpu), ("", Some(KError::Unsupported)));
+}
+
+/// On CUDA (GPU 0): a view of a page-locked host buffer reads back its bytes in place, keeps the host
+/// buffer alive past its own handle, and refuses uploads. Skips without a CUDA GPU.
+#[test]
+fn a_host_view_on_cuda_reads_the_host_bytes() {
+    let dev = match Device::open(0) {
+        Ok(d) if d.props().unwrap().backend == larch_kernels::Backend::Cuda => d,
+        _ => return,
+    };
+    let s = Stream::new(&dev).unwrap();
+    let host = Buffer::alloc_host(&dev, 4096).unwrap();
+    let cpu = Device::open(CPU).unwrap();
+    let cs = Stream::new(&cpu).unwrap();
+    let src: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+    cs.upload(&host, 0, &src).unwrap();
+    let view = Buffer::view_host(&dev, &host, 1024..4096).unwrap();
+    drop(host);
+    let mut got = vec![0u8; 3072];
+    s.download(&view, 0, &mut got).unwrap();
+    s.sync().unwrap();
+    assert_eq!(got, src[1024..]);
+    assert_eq!(
+        s.upload(&view, 0, &[0u8; 4]).err(),
+        Some(KError::InvalidArg)
+    );
 }
 
 /// On Metal (GPU 0): a wrapped range reads back as the file after the caller's map handle is gone, and

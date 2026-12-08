@@ -8,7 +8,9 @@
 use std::fs::File;
 use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 
-use larch_kernels::{Buffer, CPU, CPU_COMPUTE, DType, Device, KError, KvPool, Stream, Tensor, ops};
+use larch_kernels::{
+    Buffer, CPU, CPU_COMPUTE, DType, Device, Graph, KError, KvPool, Stream, Tensor, ops,
+};
 use larch_model::gguf::{self, Gguf, Value, code};
 use larch_model::learn::{DeviceSuffix, LearnError};
 use larch_model::{
@@ -76,6 +78,71 @@ fn gguf_reader() {
         let mut b = bytes.clone();
         b[at..at + 8].copy_from_slice(&u64::MAX.to_le_bytes());
         assert!(Gguf::parse(&b).is_err());
+    }
+}
+
+/// `parts` written as a split model's files into a new folder: the first part's path.
+fn write_split(parts: &[Vec<u8>], name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("larch-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let n = parts.len();
+    for (i, b) in parts.iter().enumerate() {
+        std::fs::write(dir.join(format!("m-{:05}-of-{n:05}.gguf", i + 1)), b).unwrap();
+    }
+    dir.join(format!("m-00001-of-{n:05}.gguf"))
+}
+
+/// A split model reads as the whole file: the same keys and tensors, each tensor's bytes where
+/// its offset says, by position and through `Read` and `Seek`, and in its own part's file. A
+/// later part, a missing one, or parts that disagree are refused.
+#[test]
+fn a_split_file_reads_as_the_whole() {
+    let whole = tiny::gguf(Arch::Qwen35Moe, 1);
+    let w = Gguf::parse(&whole).unwrap();
+    for n in [1, 2, 3] {
+        let first = write_split(&tiny::split(&whole, n), &format!("split{n}"));
+        let (mut f, g) = gguf::ModelFile::open(&first).unwrap();
+        assert_eq!(f.file().is_some(), n == 1, "{n} parts");
+        assert_eq!(g.tensors.len(), w.tensors.len());
+        for (a, b) in g.tensors.iter().zip(&w.tensors) {
+            assert_eq!(
+                (&a.name, &a.dims, a.ggml_type),
+                (&b.name, &b.dims, b.ggml_type)
+            );
+            let want = &whole[(w.data_offset + b.offset) as usize..][..b.bytes as usize];
+            let at = g.data_offset + a.offset;
+            let mut got = vec![0u8; a.bytes as usize];
+            f.read_exact_at(at, &mut got).unwrap();
+            assert_eq!(got, want, "{} of {n} parts", a.name);
+            f.seek(SeekFrom::Start(at)).unwrap();
+            f.read_exact(&mut got).unwrap();
+            assert_eq!(got, want, "{} read of {n} parts", a.name);
+            let (mut part, off) = f.part(at).unwrap();
+            part.seek(SeekFrom::Start(off)).unwrap();
+            part.read_exact(&mut got).unwrap();
+            assert_eq!(got, want, "{} in its part of {n} parts", a.name);
+        }
+        assert_eq!(f.seek(SeekFrom::End(0)).unwrap(), f.len());
+        assert_eq!(f.read(&mut [0u8; 8]).unwrap(), 0);
+        if n == 3 {
+            let bad = Err(LoadError::BadGguf(code::SPLIT, 0));
+            let second = first.with_file_name("m-00002-of-00003.gguf");
+            assert_eq!(gguf::ModelFile::open(&second).map(|_| ()), bad);
+            let renamed = first.with_file_name("m.gguf");
+            std::fs::copy(&first, &renamed).unwrap();
+            assert_eq!(gguf::ModelFile::open(&renamed).map(|_| ()), bad);
+            // A part that names itself another, then a missing part.
+            let part = std::fs::read(&second).unwrap();
+            let wrong = edit_bytes(&part, |kv, _| set(kv, "split.no", Value::U16(2)));
+            std::fs::write(&second, wrong).unwrap();
+            assert_eq!(gguf::ModelFile::open(&first).map(|_| ()), bad);
+            std::fs::remove_file(&second).unwrap();
+            assert_eq!(
+                gguf::ModelFile::open(&first).map(|_| ()),
+                Err(LoadError::Io)
+            );
+        }
+        std::fs::remove_dir_all(first.parent().unwrap()).unwrap();
     }
 }
 
@@ -416,6 +483,10 @@ struct Rig {
     logits: Buffer,
     /// Hand each step's ids to `Model::embed_tokens` before the forward pass, as the engine does.
     prime: bool,
+    /// The steps' [`StepBatch::check`]: the prefill chunks are check chunks.
+    check: bool,
+    /// Capture each step's forward pass in one graph (no cut allowed) and replay it.
+    capture: bool,
 }
 
 impl Rig {
@@ -457,6 +528,8 @@ impl Rig {
             input,
             logits,
             prime: false,
+            check: false,
+            capture: false,
         }
     }
 
@@ -525,7 +598,7 @@ impl Rig {
             prefill_q_len: t(6),
             logits_rows: t(7),
             attn_splits: 0,
-            check: false,
+            check: self.check,
         };
         let shape = [len(want), i64::from(tiny::VOCAB)];
         let logits = Tensor::new(&self.logits, 0, DType::F32, &shape).unwrap();
@@ -533,10 +606,21 @@ impl Rig {
         if self.prime {
             self.model.embed_tokens(&self.s, &tok).unwrap();
         }
-        self.model
-            .forward(&self.s, &batch, &kv, &logits)
-            .map_err(|e| (e, larch_kernels::last_error()))
-            .unwrap();
+        if self.capture {
+            let model = &mut self.model;
+            let (cut, last) =
+                Graph::capture_pieces(&self.s, |s| model.forward(s, &batch, &kv, &logits))
+                    .map_err(|e| (e, larch_kernels::last_error()))
+                    .unwrap()
+                    .expect("a device that captures graphs");
+            assert!(cut.is_empty(), "the step cut its graph {} times", cut.len());
+            last.launch(&self.s).unwrap();
+        } else {
+            self.model
+                .forward(&self.s, &batch, &kv, &logits)
+                .map_err(|e| (e, larch_kernels::last_error()))
+                .unwrap();
+        }
         let mut out = vec![0f32; want.len() * V];
         self.s.download(&self.logits, 0, &mut out).unwrap();
         out
@@ -834,6 +918,174 @@ fn streamed_prefill_computes_what_the_cpu_path_does() {
         }
         assert_eq!(r.model.streamed_steps(), 2, "{layers} host layers");
     }
+}
+
+/// On CUDA (GPU 0): a split layer's decode rows read its cold experts in place (`mmvq_id_mixed`
+/// over the host experts' page-locked weights) inside the step's graph, so a split load decodes as
+/// the resident load does, bit for bit: at 1 and 4 rows, a check step's rows as their one-row
+/// decodes, a decode row beside a prompt chunk as the same row alone, and each decode step replayed
+/// from one graph piece as it ran eagerly. Layer 0 keeps 2 of its 4 experts and layer 1 one, so
+/// every row's 2 experts in layer 1 include a cold one; the prompt rows, which keep the host path,
+/// count those cold pairs from their routed ids, and the decode rows count none. Skips without CUDA.
+#[test]
+fn split_layers_decode_their_cold_experts_in_place() {
+    let cuda = larch_kernels::Device::open(0)
+        .ok()
+        .and_then(|d| d.props().ok())
+        .is_some_and(|p| p.backend == larch_kernels::Backend::Cuda);
+    if !cuda {
+        return;
+    }
+    let b = tiny::gguf(Arch::Qwen3Moe, 1);
+    let split = plan(&[&[0, 1], &[3]], false);
+    let gpu = |name: &str, p: Option<&ExpertPlan>| {
+        let loaded = load_by_on(&b, name, 0, |path, d, s| match p {
+            Some(p) => Transformer::load_cached(path, d, s, MAX_ROWS, p),
+            None => Transformer::load_placed(path, d, s, MAX_ROWS, Placement::default()),
+        });
+        Rig::loaded(loaded.unwrap())
+    };
+    let (mut res, mut sp) = (
+        gpu("mixed-resident", None),
+        gpu("mixed-split", Some(&split)),
+    );
+    let prompt: Vec<i32> = (0..12)
+        .map(|i| (i * 37 + 11) % tiny::VOCAB as i32)
+        .collect();
+    let one = |r: &mut Rig| {
+        r.clear_kv();
+        (0..prompt.len())
+            .flat_map(|i| r.step(&[Some((prompt[i], i as i32, &TABLE_A))], &[], &[0]))
+            .collect::<Vec<f32>>()
+    };
+    let want = one(&mut res);
+    assert!(want.iter().all(|x| x.is_finite()));
+    assert_eq!(one(&mut sp), want, "1 row");
+    let tables: [&[i32]; 4] = [&TABLE_A, &TABLE_B, &[23, 22, 21, 20], &[19, 18, 17, 16]];
+    let four = |r: &mut Rig| {
+        r.clear_kv();
+        (0..6)
+            .flat_map(|i| {
+                let d: Vec<Decode> = (0..4)
+                    .map(|q| Some((prompt[(i + 3 * q) % 12], i as i32, tables[q])))
+                    .collect();
+                r.step(&d, &[], &[0, 1, 2, 3])
+            })
+            .collect::<Vec<f32>>()
+    };
+    assert_eq!(four(&mut sp), four(&mut res), "4 rows");
+    assert_eq!(
+        sp.model.expert_hits(),
+        Some((0, 0)),
+        "decode rows count no pairs"
+    );
+    // Three guesses checked at once: their one-row decodes' logits.
+    sp.clear_kv();
+    for (i, &t) in prompt[..4].iter().enumerate() {
+        sp.step(&[Some((t, i as i32, &TABLE_A))], &[], &[0]);
+    }
+    sp.check = true;
+    let checked = sp.step(&[], &[(&prompt[4..7], 4, &TABLE_A)], &[0, 1, 2]);
+    sp.check = false;
+    assert_eq!(checked, want[4 * V..7 * V], "a check step's rows");
+    // A decode row beside a prompt chunk: the row's logits alone, and the chunk's (on split_ffn
+    // from the row after it) the resident load's; the chunk's 7 rows count their 28 pairs in the 2
+    // split layers, a cold one in layer 1 for each row at least.
+    let chunk = [5, 9, 2, 200, 31, 7, 64];
+    let mixed = |r: &mut Rig| {
+        r.clear_kv();
+        for (i, &t) in prompt[..5].iter().enumerate() {
+            r.step(&[Some((t, i as i32, &TABLE_A))], &[], &[0]);
+        }
+        let alone = r.step(&[Some((prompt[5], 5, &TABLE_A))], &[], &[0]);
+        let decode = [Some((prompt[5], 5, &TABLE_A[..]))];
+        let beside = r.step(&decode, &[(&chunk, 0, &TABLE_B)], &[0, 7]);
+        (alone, beside)
+    };
+    let (alone, beside) = mixed(&mut sp);
+    assert_eq!(beside[..V], alone[..], "a decode row beside a prompt chunk");
+    let resident = mixed(&mut res).1;
+    close(
+        "a prompt chunk beside a decode row",
+        &resident[V..],
+        &beside[V..],
+    );
+    let (hits, misses) = sp.model.expert_hits().unwrap();
+    assert_eq!(
+        hits + misses,
+        7 * 2 * 2,
+        "only the prompt rows took the host path"
+    );
+    assert!(misses >= 7, "{misses} cold pairs");
+    // Each decode step in one graph piece, replayed as it ran.
+    for n in [1usize, 4] {
+        sp.clear_kv();
+        let d: Vec<Decode> = (0..n).map(|q| Some((prompt[q], 0, tables[q]))).collect();
+        let rows: Vec<i32> = (0..n as i32).collect();
+        let eager = sp.step(&d, &[], &rows);
+        sp.capture = true;
+        let replayed = sp.step(&d, &[], &rows);
+        sp.capture = false;
+        assert_eq!(replayed, eager, "{n} rows replayed");
+    }
+}
+
+/// On CUDA (GPU 0): with `stream_rows` set, a split load's eager prompt chunk of at least that many
+/// rows reads its cold experts in place as its decode rows do, so no pair takes the host path, and
+/// gives the resident load's logits; a decode row beside the chunk keeps the bits it has alone. A
+/// chunk under the crossover keeps the host path. Skips without CUDA.
+#[test]
+fn a_split_prompt_chunk_reads_its_cold_experts_in_place() {
+    let cuda = larch_kernels::Device::open(0)
+        .ok()
+        .and_then(|d| d.props().ok())
+        .is_some_and(|p| p.backend == larch_kernels::Backend::Cuda);
+    if !cuda {
+        return;
+    }
+    let b = tiny::gguf(Arch::Qwen3Moe, 1);
+    let split = plan(&[&[0, 1], &[3]], false);
+    let gpu = |name: &str, p: Option<&ExpertPlan>, stream_rows| {
+        let place = Placement {
+            stream_rows,
+            ..Placement::default()
+        };
+        let loaded = load_by_on(&b, name, 0, |path, d, s| {
+            Transformer::load_planned(path, d, s, MAX_ROWS, place, p, false)
+        });
+        Rig::loaded(loaded.unwrap())
+    };
+    let prompt: Vec<i32> = (0..6).map(|i| (i * 37 + 11) % tiny::VOCAB as i32).collect();
+    let chunk = [5, 9, 2, 200, 31, 7, 64];
+    let mixed = |r: &mut Rig| {
+        r.clear_kv();
+        for (i, &t) in prompt[..5].iter().enumerate() {
+            r.step(&[Some((t, i as i32, &TABLE_A))], &[], &[0]);
+        }
+        let alone = r.step(&[Some((prompt[5], 5, &TABLE_A))], &[], &[0]);
+        let decode = [Some((prompt[5], 5, &TABLE_A[..]))];
+        let beside = r.step(&decode, &[(&chunk, 0, &TABLE_B)], &[0, 7]);
+        (alone, beside)
+    };
+    let resident = mixed(&mut gpu("prompt-resident", None, 0)).1;
+    let mut sp = gpu("prompt-split", Some(&split), 3);
+    let (alone, beside) = mixed(&mut sp);
+    assert_eq!(beside[..V], alone[..], "a decode row beside a prompt chunk");
+    close("an in-place prompt chunk", &resident[V..], &beside[V..]);
+    assert_eq!(
+        sp.model.expert_hits(),
+        Some((0, 0)),
+        "no pair on the host path"
+    );
+    let mut few = gpu("prompt-split-few", Some(&split), 8);
+    let (alone, beside) = mixed(&mut few);
+    assert_eq!(beside[..V], alone[..], "under the crossover");
+    let (hits, misses) = few.model.expert_hits().unwrap();
+    assert_eq!(
+        hits + misses,
+        7 * 2 * 2,
+        "under the crossover, the host path"
+    );
 }
 
 #[test]

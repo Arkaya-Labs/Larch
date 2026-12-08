@@ -37,6 +37,11 @@ Type in the box at the bottom. The buttons under it add context to the next mess
 When the agent wants to write a file or run a command, the chat pauses and the request appears in
 **Needs you** on Home and in the chat.
 
+When GPU memory is short, an idle chat's working memory (its KV cache) moves to unnamed files in the
+`spill` folder of the app's data folder, so its next message does not read the whole chat again.
+The files are not encrypted, and they are deleted when the chat comes back or the app closes. Set
+`LARCH_KV_SPILL_BYTES=0` to turn this off (see [Configuration](configuration.md#environment-variables)).
+
 ## Models
 
 **Library** lists the models on disk. **Discover** searches Hugging Face; each result shows whether it

@@ -290,6 +290,7 @@ impl InklingCfg {
             qkv_bias: false,
             qk_norm: false,
             tie_embeddings: false,
+            hc: 1,
         }
     }
 }

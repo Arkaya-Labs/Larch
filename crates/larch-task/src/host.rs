@@ -541,6 +541,7 @@ fn serve_inner(
     owner
         .try_lock()
         .map_err(|e| format!("runtime data directory is already owned: {e}"))?;
+    let _owner = Locked(owner);
     let token = random_hex()?;
     let token_path = dir.join("token");
     if token_path.exists() {
@@ -879,7 +880,19 @@ pub fn runtime_dir(data_dir: &std::path::Path) -> Result<std::path::PathBuf, Str
 /// Advisory ownership of one data folder by the one model-hosting service: a lock file per
 /// folder, not per device. Every engine-starting entrypoint must take it on the same folder.
 pub struct DeviceLease {
-    _file: std::fs::File,
+    _file: Locked,
+}
+
+/// A file whose advisory lock is released on drop. Close alone leaves the lock on a description
+/// that a concurrent fork/exec briefly inherited (as `larch::chat::Transcript` notes), so the next
+/// lock right after a drop could fail.
+// ponytail: larch-setup's Transaction, larch-app's download lock and larch-fetch's index lock
+// still release on close alone; move this type to a crate they share when one of them flakes.
+struct Locked(std::fs::File);
+impl Drop for Locked {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
 }
 impl DeviceLease {
     /// Take the folder's lease; fails while another process holds it.
@@ -894,6 +907,8 @@ impl DeviceLease {
             .map_err(|e| e.to_string())?;
         file.try_lock()
             .map_err(|e| format!("device is already owned by another process: {e}"))?;
-        Ok(Self { _file: file })
+        Ok(Self {
+            _file: Locked(file),
+        })
     }
 }
