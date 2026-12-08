@@ -2354,6 +2354,98 @@ static int store_route(const side& x, bool must) {
   return wrong;
 }
 
+// Two store route calls that share a link run in stream order as their host sees them: Qwen 4's history pages route a
+// layer's K and then its V (larch-model qsa_pages.rs), and the host answers the V call with the copies it staged for
+// the K call, so the V call must not ask before the K call ends. Here the host holds call A's answer for 20 ms, and
+// call B (next on the stream, its bound bytes disjoint from A's) must not ask before that answer. Metal's concurrent
+// encoder once ran the two side by side.
+static int store_route_order(const side& x, bool must) {
+  const std::string name = "store route order";
+  const uint32_t max_picks = 1, max_copies = 1, experts = 4, value_a = 1u << 8, value_b = 2u << 8;
+  const uint64_t header = (LARCH_STORE_COPIES_AT(max_picks) + max_copies * sizeof(larch_store_copy) + 255) / 256 * 256;
+  // Link memory: A's header, B's header, A's table, B's table.
+  const uint64_t o_b = header, o_ta = 2 * header, o_tb = o_ta + 256, link_all = o_tb + 256;
+  larch_buffer *link = nullptr, *staging = nullptr, *d = nullptr;
+  void *lh = nullptr, *sh = nullptr;
+  const larch_status la = larch_buffer_alloc_link(x.dev, link_all, &link, &lh);
+  if (la == LARCH_ERR_UNSUPPORTED && !must) {
+    std::printf("%s: no link memory on this device: NOT RUN\n", name.c_str());
+    return 0;
+  }
+  int wrong = 0;
+  bool ok = la == LARCH_OK && larch_buffer_alloc_link(x.dev, 256, &staging, &sh) == LARCH_OK &&
+            larch_buffer_alloc(x.dev, 1024, &d) == LARCH_OK;
+  uint8_t* const lb = static_cast<uint8_t*>(lh);
+  const auto word = [lb](uint64_t at, uint64_t i) {
+    return std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(lb + at + 4 * i));
+  };
+  if (ok) {
+    std::memset(lb, 0, size_t(link_all));
+    for (const uint64_t t : {o_ta, o_tb})  // every expert in slot 0 but expert 1, which is not in memory
+      word(t, 1).store(uint32_t(-1));
+  }
+  // The host: puts expert 1 in slot 2 (no copies) for each ask; A's answer 20 ms after its ask.
+  std::atomic<bool> stop{false};
+  std::atomic<int> b_first{-1};  // at B's first ask: 1 when A had its answer, else 0
+  std::thread host([&] {
+    using clock = std::chrono::steady_clock;
+    clock::time_point a_asked{};
+    bool a_waits = false, a_answered = false;
+    const auto answer = [&](uint64_t h, uint64_t table, uint32_t ask) {
+      word(table, 1).store(2, std::memory_order_relaxed);
+      word(h, 3).store(0, std::memory_order_relaxed);
+      word(h, 1).store(ask, std::memory_order_release);
+    };
+    while (!stop.load(std::memory_order_acquire)) {
+      const uint32_t ask_b = word(o_b, 0).load(std::memory_order_acquire);
+      if (ask_b != word(o_b, 1).load(std::memory_order_relaxed)) {
+        if (b_first.load() < 0) b_first.store(a_answered ? 1 : 0);
+        answer(o_b, o_tb, ask_b);
+      }
+      const uint32_t ask_a = word(0, 0).load(std::memory_order_acquire);
+      if (ask_a != word(0, 1).load(std::memory_order_relaxed)) {
+        if (!a_waits) a_asked = clock::now(), a_waits = true;
+        if (clock::now() - a_asked >= std::chrono::milliseconds(20)) {
+          answer(0, o_ta, ask_a);
+          a_waits = false, a_answered = true;
+        }
+      }
+      std::this_thread::yield();
+    }
+  });
+  const auto i32 = [](larch_buffer* b, uint64_t o, int64_t n) {
+    return larch_tensor{b, o, LARCH_I32, 2, {1, n}, {n, 1}};
+  };
+  const larch_tensor ids = i32(d, 0, 1), out_a = i32(d, 256, 1), out_b = i32(d, 512, 1);
+  const larch_tensor table_a = {link, o_ta, LARCH_I32, 1, {experts}, {1}},
+                     table_b = {link, o_tb, LARCH_I32, 1, {experts}, {1}};
+  larch_store_route a{link, staging, d, 0, max_picks, max_copies, value_a, 1u << 30};
+  larch_store_route b = a;
+  b.off = o_b, b.value = value_b;
+  const int32_t pick = 1;
+  int32_t got_a = -1, got_b = -1;
+  larch_status st = ok ? larch_upload(x.s, d, 0, &pick, 4) : LARCH_ERR_INVALID_ARG;
+  if (st == LARCH_OK) st = larch_moe_store_route(x.s, &a, &ids, 1, &table_a, &out_a);
+  if (st == LARCH_OK) st = larch_moe_store_route(x.s, &b, &ids, 1, &table_b, &out_b);
+  if (st == LARCH_OK) st = larch_download(x.s, d, 256, &got_a, 4);
+  if (st == LARCH_OK) st = larch_download(x.s, d, 512, &got_b, 4);
+  if (st == LARCH_OK) st = larch_stream_sync(x.s);
+  stop.store(true);
+  host.join();
+  if (st == LARCH_ERR_UNSUPPORTED && !must) {
+    std::printf("%s: unsupported on this device: NOT RUN\n", name.c_str());
+  } else if (st != LARCH_OK || b_first.load() != 1 || got_a != 2 || got_b != 2 || word(0, 2).load() != 0 ||
+             word(o_b, 2).load() != 0 || word(0, 4).load() != value_a || word(o_b, 4).load() != value_b) {
+    std::fprintf(stderr, "%s: status %d, B asked %s, routes %d %d, route statuses %u %u: %s\n", name.c_str(), int(st),
+                 b_first.load() == 1 ? "after A's answer" : b_first.load() == 0 ? "BEFORE A's answer" : "never",
+                 got_a, got_b, word(0, 2).load(), word(o_b, 2).load(), larch_last_error(x.dev));
+    ++wrong;
+  }
+  for (larch_buffer* buf : {d, link, staging})
+    if (buf) larch_buffer_free(buf);
+  return wrong;
+}
+
 // Each (row, slot) pair of mmvq_id below MOE_GROUPED_ROWS (decode and check steps) gives the bytes of its row alone:
 // a pair's sum depends only on its own x row and expert, so a check step keeps decode's bytes (exact speculation). At
 // m13's gate (n 64 of k 2048, out per slot) and down (k 512, weighted over the slots in ascending order) shapes, an odd
@@ -2524,6 +2616,8 @@ int main() {
   wrong += mixed_bytes(ref) + mixed_store(ref) + store_route(ref, true);
   // The store route on the device: Metal must run it, CUDA lacks it, and the fast CPU device runs the reference's.
   wrong += store_route(dut, props.backend == LARCH_BACKEND_METAL || props.backend == LARCH_BACKEND_CPU);
+  wrong += store_route_order(ref, true);
+  wrong += store_route_order(dut, props.backend == LARCH_BACKEND_METAL || props.backend == LARCH_BACKEND_CPU);
   if (props.backend == LARCH_BACKEND_CUDA)
     wrong += mixed_bytes(dut) + mixed_wrapped(dut) + pairs_alone(dut);
   else
