@@ -402,6 +402,32 @@ enum Cmd {
         #[arg(long)]
         json: PathBuf,
     },
+    /// The dashboard bench: the money page's extractor over a paperwork set (its PDFs, text and
+    /// Markdown files as ask-docs reads them, its mail as the ledger does), each chunk of each
+    /// document one prompt to the model's workers. Scored against the set's answers.jsonl
+    /// (answers found, kept entries right, entries the checks dropped and why, wrong amounts the
+    /// checks let through) and its summary.json (the month's summary of the kept entries, figure
+    /// by figure); the report also has the set's hash, the model, the machine, the date, the wall
+    /// time, the documents, the chunks and how many sessions ran at once.
+    DashboardBench {
+        #[command(flatten)]
+        model: Model,
+        /// The set: docs/, answers.jsonl and summary.json; bench/agent/dashboard of the checkout
+        /// by default.
+        #[arg(long)]
+        set: Option<PathBuf>,
+        /// The machine's name in the report.
+        #[arg(long)]
+        machine: String,
+        /// A note the report keeps, such as why its score means nothing.
+        #[arg(long)]
+        note: Option<String>,
+        /// Where the report goes: written before the model loads, and again when scored. A model
+        /// bench/models.toml does not list gives no result, so its report may not go in
+        /// bench/results/.
+        #[arg(long)]
+        json: PathBuf,
+    },
     /// Folio's GPU measurement: documents filled to `--context`, read once and pinned, then the
     /// questions about the last document (the last file by name), with the first read, each
     /// answer's first token, what the device holds and a plain chat's speed before and after.
@@ -2320,6 +2346,83 @@ fn run() -> Result<ExitCode> {
                 "{} workflows x {runs}: pass@1 {:.3} · pass^{runs} {:.3}",
                 s.workflows, s.pass_at_1, s.pass_pow_k
             );
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::DashboardBench {
+            model,
+            set,
+            machine,
+            note,
+            json,
+        } => {
+            use larch_agent::{bench::dashboard, ledger::extract::OnWorkers};
+            let checkout =
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/agent/dashboard");
+            // The set is checked whole first, so a broken one fails before the model loads.
+            let set = dashboard::load(&set.unwrap_or(checkout))?;
+            let name = alias(&model.model);
+            let listed = model_sha256(&name);
+            anyhow::ensure!(
+                listed.is_some() || !in_results(&json),
+                "{name} is not in bench/models.toml, so its score is no result: write its report \
+                 outside bench/results/"
+            );
+            let mut report = dashboard::Report {
+                schema: dashboard::SCHEMA.into(),
+                model: name,
+                model_sha256: listed,
+                machine,
+                device: if model.cpu { "cpu" } else { "gpu" }.into(),
+                commit: bench::commit(Path::new(env!("CARGO_MANIFEST_DIR"))),
+                started_at: larch::bench::utc_now(),
+                note,
+                set: dashboard::SetId::of(&set),
+                ..Default::default()
+            };
+            // The header first, so a path it cannot write fails before the model loads.
+            save(&json, &report)?;
+            let (larch, engine, arch, data_dir, _) = load(&model, Some(larch::bench::DATE))?;
+            let workers = Workers {
+                prefix_cache: cache_on(&engine),
+                ..Workers::default()
+            };
+            let params = OnWorkers::params(
+                parse::family_for(&arch, None),
+                larch_agent::namespace(&data_dir),
+            );
+            report.at_once = Some(dashboard::AtOnce::of(&larch, workers, &params));
+            let stop = AtomicBool::new(false);
+            let on = OnWorkers {
+                larch: &larch,
+                workers,
+                params,
+                stop: &stop,
+            };
+            // PDFs' text is cached in a throwaway data folder, not the user's.
+            let scratch = tempfile::tempdir().context("making a data folder for the read")?;
+            let (run, score) = dashboard::measure(&set, scratch.path(), &on)?;
+            let precision = score
+                .precision
+                .map_or("none kept".to_owned(), |p| format!("{p:.3}"));
+            println!(
+                "{} documents, {} chunks in {:.0}s: recall {:.3} ({}/{}) · precision {precision} \
+                 ({}/{}) · {} dropped by the checks · {} wrong amounts · summary {}/{} figures",
+                run.documents,
+                run.chunks,
+                run.wall_seconds,
+                score.recall,
+                score.found,
+                score.expected,
+                score.right,
+                score.kept,
+                score.dropped,
+                score.wrong_amounts,
+                score.figures_matching,
+                score.figures,
+            );
+            report.run = Some(run);
+            report.score = Some(score);
+            save(&json, &report)?;
             Ok(ExitCode::SUCCESS)
         }
         Cmd::ReplayTable { report } => {

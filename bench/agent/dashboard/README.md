@@ -118,3 +118,42 @@ sum beside a running balance or a year-to-date figure on the same line; money th
 limits, line items, the lease's rent, the letter's current rent); entries dated outside the three months
 (the savings statement's July and August dividends) and outside November; and bills due before 1
 December, which `bills` leaves out.
+
+## The bench
+
+```sh
+target/release/larch-agent dashboard-bench -m <model> --machine <name> \
+    --json bench/results/agent-dashboard-<machine>-<model>.json   # --set: bench/agent/dashboard
+```
+
+It reads `docs/` as the ledger does (PDFs, text and Markdown files as ask-docs reads them, mail with
+`ledger::mail`), gives every chunk to the model's workers through the ledger's extractor
+(`ledger::extract::entries`, its Rust checks included), and scores what the checks kept
+(`larch-agent/src/bench/dashboard.rs`):
+
+- An entry is an answer's when it is from the same document and its line reads as the answer's
+  `quote` (each run of whitespace one space), so the score does not depend on how the ledger numbers
+  the lines of a PDF or a mail. One entry takes each answer, one of the answer's kind first.
+- `recall` is answers found / answers. `precision` is right entries / kept entries, an entry being
+  right when it is an answer's with its kind, amount and currency, date, due date and category. The
+  payee, which a document can name in more than one way, is counted on its own (`agree.payee`).
+- `wrong` lists every kept entry whose amount is not its answer's though its line writes it (a
+  balance or a year-to-date sum), and `wrong_amounts` counts them, zero included. `dropped_lines`
+  lists each entry the checks dropped and why, with the answer on its line when there is one.
+- `summary` compares the ledger's summary of the kept entries (`ledger::summary::summarize`, for
+  `month` on `asOf`) with `summary.json`, one figure at a time: each category spent, income, each
+  subscription, price change, bill and renewal row, and the coverage. Entries are compared as answer
+  ids; an answer with `same_as` stands for the line it names, since the ledger names both lines in
+  the figure where it counts them once.
+
+The ledger finds subscriptions and renewals by rules of its own (see `ledger/summary.rs`), and they
+are not all the ones above, so even a perfect extractor does not match every figure. The test
+`the_checkout_set_read_back_by_its_key_is_found_whole` reads the set back through the extractor with
+the key's own answers and prints the figures that differ.
+
+The report gives the set's `sha256`: that of `sha256sum`'s lines for `answers.jsonl`, `summary.json`
+and every file under `docs/`, by path. `cd bench/agent/dashboard && sha256sum answers.jsonl
+summary.json docs/* | LC_ALL=C sort -k2 | sha256sum` gives the same. It also gives the model's
+alias and its hash in `bench/models.toml` (none for a model the file does not list, whose report may
+not go in `bench/results/`), the machine, the commit, the start time, the wall time, the documents,
+the chunks and how many sessions ran at once.
