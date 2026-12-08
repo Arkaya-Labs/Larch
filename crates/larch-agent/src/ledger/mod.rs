@@ -666,6 +666,7 @@ where
 }
 
 pub mod extract;
+pub mod mail;
 pub mod store;
 pub mod summary;
 
