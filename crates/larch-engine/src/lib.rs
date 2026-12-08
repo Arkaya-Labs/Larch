@@ -19,7 +19,6 @@ mod sample;
 mod sched;
 mod suffix;
 
-use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, sync_channel};
@@ -1034,6 +1033,8 @@ pub(crate) struct Weights {
     pub(crate) ledger: Arc<Mutex<Ledger>>,
     /// The routed experts' shape; `None` for a dense model.
     pub(crate) moe: Option<MoeCfg>,
+    /// The file's architecture; `None` where larch does not run it.
+    pub(crate) arch: Option<larch_model::Arch>,
 }
 
 /// The loader's plan terms: the reserve beside the weights (LARCH_FIT_DIAGNOSTICS' ledger) and
@@ -1116,7 +1117,8 @@ impl Weights {
             *n = n.saturating_add(t.bytes);
         }
         let main = by_type.into_iter().max_by_key(|&(_, b)| b);
-        let (layers, moe) = ModelConfig::from_gguf(g).ok().map_or((0, None), |c| {
+        let c = ModelConfig::from_gguf(g).ok();
+        let (layers, moe) = c.as_ref().map_or((0, None), |c| {
             (c.n_layers, MoeCfg::from_gguf(g, c.arch).ok().flatten())
         });
         // The hybrid MoE target's built-in drafter (blk.40, nextn) is past the config's layers, and the load
@@ -1175,6 +1177,7 @@ impl Weights {
             graph_seats: Arc::default(),
             ledger: Arc::default(),
             moe,
+            arch: c.map(|c| c.arch),
         }
     }
 }
@@ -1195,6 +1198,7 @@ fn ggml_name(d: DType) -> &'static str {
         DType::Q5_0 => "Q5_0",
         DType::Q3K => "Q3_K",
         DType::Q2K => "Q2_K",
+        DType::Nvfp4 => "NVFP4",
     }
 }
 
@@ -1390,11 +1394,20 @@ pub fn start(mut opts: EngineOptions) -> Result<EngineHandle, LoadError> {
         opts.knob_overrides
             .insert(0, (knob_id::PREFILL_CHUNK_TOKENS, MOE_PREFILL_CHUNK));
     }
+    if weights.as_ref().and_then(|w| w.arch) == Some(larch_model::Arch::Inkling2Loop) {
+        opts.knob_overrides
+            .insert(0, (knob_id::PREFILL_CHUNK_TOKENS, INKLING_PREFILL_CHUNK));
+    }
     spawn(opts, load, weights)
 }
 
 /// `prefill_chunk_tokens` for a mixture-of-experts model (see [`start`]).
 const MOE_PREFILL_CHUNK: f64 = 2048.0;
+
+/// `prefill_chunk_tokens` for Inkling 2, whose scratch is about 440 KiB a row (m15): 128 rows take
+/// 59 MB of a 24 GB Mac's tight budget where the default scratch's 1,024 take 470. Its prefill
+/// time a row does not depend on the chunk (16-row slices: a 64-row chunk 658 ms, 28 Nov).
+const INKLING_PREFILL_CHUNK: f64 = 128.0;
 
 #[cfg(test)]
 type FakeProps = std::rc::Rc<dyn Fn(DeviceProps) -> DeviceProps>;
@@ -1466,6 +1479,42 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
         None => Weights::of(&header),
     };
     *weights.budget.lock().expect("load budget") = (opts.max_context, opts.kv_pool_fraction);
+    // Inkling 2 loads whole onto the device. Its state slots (the short convolutions and the window
+    // ring, about 194 MB a slot on m15) go to as many seats as leave the headroom, the serving scratch
+    // and one full context's pool, as the fit after the load counts them; it sizes the pool from what
+    // they leave.
+    // shortcut: no host experts, drafter or check spares (Inkling has none of them yet); plan them
+    // here when it gains them.
+    if c.arch == larch_model::Arch::Inkling2Loop {
+        let (seqs, budget) = (weights.seqs.clone(), weights.budget.clone());
+        let load: Loader = Box::new(move |dev: &Device, s: &Stream, rows| {
+            let props = |d| device_props(d).map_err(|e| LoadError::Backend(e.code()));
+            let mut m = larch_model::Inkling::load(&path, dev, s, rows)?;
+            m.alloc_state(s, 1)?;
+            let after = props(dev)?;
+            let (ctx, fraction) = *budget.lock().expect("load budget");
+            let scratch = fit::serving_scratch(&after, m.config(), None, rows, ctx);
+            // Inkling's KV pool is f16 (no q8 pages yet), as the fit priced it before the KV dtype.
+            let need = fit::serving_need(
+                &after,
+                m.config(),
+                ctx,
+                fraction,
+                scratch,
+                true,
+                1,
+                DType::F16,
+            );
+            let more = after.vram_free.saturating_sub(need) / m.slot_bytes().max(1);
+            let seats = u64::from(seqs.load(Ordering::Relaxed).max(1));
+            let slots = (1 + more).min(seats) as u32;
+            if slots > 1 {
+                m.alloc_state(s, slots)?;
+            }
+            Ok(Box::new(m) as Box<dyn Model>)
+        });
+        return Ok((load, Some(weights)));
+    }
     let (bytes, experts, host, budget, seqs, graph_seats, ledger) = (
         weights.bytes,
         weights.experts.clone(),
@@ -1524,6 +1573,7 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
     });
     let host_plan = plan_experts(&experts, block_experts);
     let moe = MoeCfg::from_gguf(&header, c.arch)?;
+    let router = moe.and_then(|_| router_id(&file, &header));
     // The expert cache (per-expert residency, [`expert_cache`]): 0 keeps whole host layers, 1
     // places experts statically, 2 adds dynamic residency, and unset a hybrid MoE on CUDA places
     // them statically from its profile ([`profile`]) where [`fit::cheapest_split`] prices a split
@@ -1531,10 +1581,14 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
     // ran 161.8 tok/s at W4@1 and 298.2 at W4@4 against 136.0 and 245.8 for whole layers and the
     // prefill pool (27 Nov). Only dynamic residency records routes: a static split's in-place
     // rows go uncounted (`mixed_rows`), so its counts would drift colder with use.
-    // ponytail: one shipped profile, the hybrid MoE target's; record one on first use for other
-    // models once a static split counts its in-place rows.
+    // ponytail: shipped profiles for the hybrid MoE targets alone; record one on first use for
+    // other models once a static split counts its in-place rows.
     let env = cache_env();
     let kv_want = opts.kv_dtype;
+    // The most context a seat's chat can reach: the one this load plans, or for a context left to
+    // the load or a projector's (both grow past `opts.max_context` after the weights are placed,
+    // `Loaded::load`), any, so a seat keeps the full price ([`fit::seat_blocks`]).
+    let grows = opts.context_floor.is_some() || opts.mmproj.is_some();
     let load = Box::new(move |dev: &Device, s: &Stream, rows| {
         let before = device_props(dev).map_err(|e| LoadError::Backend(e.code()))?;
         // The pool's pages as `Loaded::load` picks them after this loader, so the plan prices them.
@@ -1646,7 +1700,9 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
             let (f, bytes) = (fraction, t.get().bytes);
             let covers = covers(n, swing);
             fit::most_state_slots(cap, n, |s| {
-                let ctx = fit::seat_context(&before, c.arch.hybrid(), max_context, s, floor);
+                let window = if grows { u32::MAX } else { max_context };
+                let ctx =
+                    fit::seat_context(&before, c.arch.hybrid(), max_context, window, s, floor);
                 match covers {
                     true => {
                         let reserve = reserve(s) + swing + pool.get();
@@ -1861,7 +1917,7 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
         let start = moe
             .filter(|_| planned && cache.is_some())
             .and_then(|m| Histogram::for_load(&header, &c, m, &hist_path, len))
-            .map(|h| profile(h, &path, header.data_offset));
+            .map(|h| profile(h, router));
         // A per-expert attempt moved memory, so a fallback's check allows CUDA's free swing too.
         let mut tried = false;
         if let (Some(m), Some(hist)) = (moe, plan_from(start.as_ref())) {
@@ -1926,7 +1982,11 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                 });
                 placed(on_host.sum(), split as u32, true, slots);
                 let plan = ExpertPlan { resident, dynamic };
-                let place = Placement::default();
+                // Its prompt chunks read the cold experts in place from the pool's crossover.
+                let place = Placement {
+                    stream_rows: stream_rows_for(&before),
+                    ..Placement::default()
+                };
                 match mtp {
                     true => Transformer::load_cached_mtp(&path, dev, s, rows, &plan),
                     false => Transformer::load_planned(
@@ -2138,10 +2198,10 @@ fn expert_cache(v: Option<&str>, default: bool) -> Option<bool> {
 #[cfg(test)]
 thread_local! {
     /// Stands a value in for LARCH_EXPERT_CACHE (`Some(None)`: unset), and a profile in for the
-    /// shipped ones (its file's length, header id and histogram bytes).
+    /// shipped ones (its model's router id and histogram bytes).
     static FAKE_CACHE: std::cell::Cell<Option<Option<&'static str>>> =
         const { std::cell::Cell::new(None) };
-    static FAKE_PROFILE: std::cell::RefCell<Option<(u64, u64, Vec<u8>)>> =
+    static FAKE_PROFILE: std::cell::RefCell<Option<(u64, Vec<u8>)>> =
         const { std::cell::RefCell::new(None) };
     /// Stands in for [`first_charge`]: the tiny fixture's experts are far under the real one.
     static FAKE_FIRST_CHARGE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
@@ -2160,13 +2220,25 @@ fn cache_env() -> Option<String> {
     std::env::var("LARCH_EXPERT_CACHE").ok()
 }
 
-/// Routing profiles that ship with larch, each for the one model file it was recorded on: that
-/// file's length, [`header_id`] of its GGUF header, and the histogram (bench/routes).
-const PROFILES: &[(u64, u64, &[u8])] = &[(
-    17_117_951_808,
-    0x6a18_da79_eac0_85e8,
-    include_bytes!("../../../bench/routes/m13.experts"),
-)];
+/// Routing profiles that ship with larch, each for the model it was recorded on: that model's
+/// [`router_id`] and the histogram (bench/routes). A model's every download shares its routers:
+/// llama.cpp keeps them in f32 through conversion and quantization (7 Dec: the hybrid MoE
+/// target's and m18's first routers were byte-equal in every bartowski, ggml-org and Unsloth file
+/// tried, Q2_K to Q8_0, IQ and UD quants, one file or split), while a fine-tune's are its own. A
+/// profile counts prompt and generated tokens alike: a recording load runs eagerly, since a step
+/// replayed from a graph records nothing.
+const PROFILES: &[(u64, &[u8])] = &[
+    (
+        0xb9ac_aec1_88f6_2638,
+        include_bytes!("../../../bench/routes/m13.experts"),
+    ),
+    // m18, recorded on W4 at 4 chats with decode graphs off, so it holds W4's generated tokens as
+    // well as its prompts. W4's numbers on it are in-sample.
+    (
+        0xbe2a_285b_56a5_0862,
+        include_bytes!("../../../bench/routes/m18.experts"),
+    ),
+];
 
 /// Whether the streaming pool can read `file`'s host experts: through a map of the file, which a
 /// platform or filesystem may refuse (the model then builds no pool, so the plan pays nothing for
@@ -2176,38 +2248,52 @@ fn streams(file: &ModelFile) -> bool {
         .is_none_or(|f| larch_kernels::Mmap::map(f).is_ok())
 }
 
-/// FNV-1a of a GGUF's header, its first `header_len` bytes (to the data section): with the file's
-/// length, what tells a shipped profile's model file from another without reading the weights.
-fn header_id(path: &Path, header_len: u64) -> Option<u64> {
-    use std::io::Read;
-    let mut b = Vec::new();
-    File::open(path)
-        .ok()?
-        .take(header_len)
-        .read_to_end(&mut b)
-        .ok()?;
-    let fnv = |h: u64, &x: &u8| (h ^ u64::from(x)).wrapping_mul(0x0100_0000_01b3);
-    (b.len() as u64 == header_len).then(|| b.iter().fold(0xcbf2_9ce4_8422_2325, fnv))
+/// FNV-1a 64 of `b`.
+fn fnv(b: &[u8]) -> u64 {
+    (b.iter()).fold(0xcbf2_9ce4_8422_2325, |h, &x| {
+        (h ^ u64::from(x)).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
+/// [`fnv`] of a model's first router (`blk.N.ffn_gate_inp.weight`, lowest N), which names the
+/// model a shipped profile was recorded on whatever its quantization ([`PROFILES`]). `None`
+/// without routers, or for one past [`ROUTER_MAX`] or the file.
+fn router_id(file: &ModelFile, g: &Gguf) -> Option<u64> {
+    let layer = |t: &gguf::TensorInfo| {
+        let n = t.name.strip_prefix("blk.")?;
+        n.strip_suffix(".ffn_gate_inp.weight")?.parse::<u32>().ok()
+    };
+    let (_, t) = (g.tensors.iter())
+        .filter_map(|t| Some((layer(t)?, t)))
+        .min_by_key(|&(l, _)| l)?;
+    let mut b = vec![0; usize::try_from(t.bytes).ok().filter(|&n| n <= ROUTER_MAX)?];
+    file.read_exact_at(g.data_offset.checked_add(t.offset)?, &mut b)
+        .ok()?;
+    Some(fnv(&b))
+}
+
+/// A router's largest size [`router_id`] reads: a crafted header names any size. The hybrid MoE
+/// targets' are 2 MiB (2048 x 256 f32).
+const ROUTER_MAX: usize = 64 << 20;
+
 /// What a per-expert plan starts from: the histogram beside the model when it has counts, else a
-/// shipped profile of this very file (its length and [`header_id`]), else `start` as read (uniform
+/// shipped profile of this model (by its [`router_id`], `router`), else `start` as read (uniform
 /// or all zeros: [`plan_from`] keeps whole layers).
-fn profile(start: Histogram, path: &Path, header_len: u64) -> Histogram {
+fn profile(start: Histogram, router: Option<u64>) -> Histogram {
     if plan_from(Some(&start)).is_some() {
         return start;
     }
     let (len, layers, experts) = (start.file_len, start.layers, start.experts);
-    let pick = |table: &[(u64, u64, &[u8])]| {
-        (table.iter())
-            .filter(|p| p.0 == len)
-            .find(|p| header_id(path, header_len) == Some(p.1))
-            .and_then(|p| Histogram::parse(p.2, len, layers, experts))
+    let pick = |table: &[(u64, &[u8])]| {
+        let (_, b) = table.iter().find(|p| Some(p.0) == router)?;
+        // Recorded on one of the model's files: its header holds that file's length, and the
+        // plan this one's.
+        let recorded = u64::from_le_bytes(b.get(8..16)?.try_into().ok()?);
+        let h = Histogram::parse(b, recorded, layers, experts)?;
+        Some(Histogram { file_len: len, ..h })
     };
     #[cfg(test)]
-    if let Some(fake) =
-        FAKE_PROFILE.with_borrow(|f| f.as_ref().map(|(l, id, b)| pick(&[(*l, *id, b)])))
-    {
+    if let Some(fake) = FAKE_PROFILE.with_borrow(|f| f.as_ref().map(|(id, b)| pick(&[(*id, b)]))) {
         return fake.unwrap_or(start);
     }
     pick(PROFILES).unwrap_or(start)
@@ -3596,20 +3682,45 @@ mod tests {
     }
 
     /// The shipped profiles parse as their model's histograms (the hybrid MoE target: 40 layers of
-    /// 256 experts), and [`super::header_id`] is FNV-1a 64 of the header's bytes.
+    /// 256 experts) at the length they were recorded at, one a model; [`super::fnv`] is FNV-1a 64,
+    /// and [`super::router_id`] hashes the lowest layer's router alone, its bytes as stored.
     #[test]
     fn the_shipped_profiles_are_their_models_histograms() {
-        for &(len, _, b) in super::PROFILES {
+        use larch_model::{Arch, tiny};
+        for &(id, b) in super::PROFILES {
+            let len = u64::from_le_bytes(b[8..16].try_into().unwrap());
             let h = Histogram::parse(b, len, 40, 256).expect("a whole histogram");
             assert!(super::plan_from(Some(&h)).is_some(), "with counts");
+            assert_eq!(super::PROFILES.iter().filter(|p| p.0 == id).count(), 1);
         }
-        let p = std::env::temp_dir().join(format!("larch-header-id-{}", std::process::id()));
-        std::fs::write(&p, b"GGUF and more").unwrap();
         // python: h = 0xcbf29ce484222325; for x in b"GGUF": h = ((h ^ x) * 0x100000001b3) % 2**64
-        assert_eq!(super::header_id(&p, 4), Some(0x69ea_617d_4935_d0bc));
-        assert_eq!(super::header_id(&p, 0), Some(0xcbf2_9ce4_8422_2325));
-        assert_eq!(super::header_id(&p, 99), None, "past the file");
-        std::fs::remove_file(&p).unwrap();
+        assert_eq!(super::fnv(b"GGUF"), 0x69ea_617d_4935_d0bc);
+        assert_eq!(super::fnv(b""), 0xcbf2_9ce4_8422_2325);
+        let dir = std::env::temp_dir().join(format!("larch-router-id-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = |arch, seed| {
+            let p = dir.join(format!("{arch:?}-{seed}.gguf"));
+            std::fs::write(&p, tiny::gguf(arch, seed)).unwrap();
+            let (f, g) = larch_model::gguf::ModelFile::open(&p).unwrap();
+            (super::router_id(&f, &g), f, g)
+        };
+        let (got, f, g) = id(Arch::Qwen35Moe, 3);
+        let t = g.tensor("blk.0.ffn_gate_inp.weight").unwrap();
+        let mut b = vec![0; t.bytes as usize];
+        f.read_exact_at(g.data_offset + t.offset, &mut b).unwrap();
+        assert_eq!(got, Some(super::fnv(&b)), "layer 0's router");
+        for (i, part) in tiny::split(&tiny::gguf(Arch::Qwen35Moe, 3), 3)
+            .iter()
+            .enumerate()
+        {
+            std::fs::write(dir.join(format!("split-{:05}-of-00003.gguf", i + 1)), part).unwrap();
+        }
+        let (f, g) =
+            larch_model::gguf::ModelFile::open(&dir.join("split-00001-of-00003.gguf")).unwrap();
+        assert_eq!(super::router_id(&f, &g), got, "split in parts");
+        assert_ne!(got, id(Arch::Qwen35Moe, 4).0, "another model's routers");
+        assert_eq!(id(Arch::Llama, 3).0, None, "no routers");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// No histogram plans as the cache off does, compared as the plan itself; recorded counts do not.

@@ -606,7 +606,7 @@ pub struct RemoteModel {
     /// The model's trained context (`<arch>.context_length`).
     pub context_length: Option<u64>,
     /// Bytes of the routed experts (`*_exps` tensors), which the engine keeps in host memory
-    /// when the model does not fit whole.
+    /// when the model does not fit whole; 0 for a model whose experts it cannot (Inkling 2).
     #[serde(default)]
     pub expert_bytes: u64,
     /// The tensor types the engine cannot load, by GGML name ("BF16", "IQ3_S"); empty when it

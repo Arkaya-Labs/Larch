@@ -1,0 +1,245 @@
+[
+ {
+  "id": "qa01",
+  "kind": "alias",
+  "question": "What routine did my physical therapist prescribe?",
+  "value": "clamshells",
+  "answers": [
+   "facts/lucia-exercises.md:7"
+  ]
+ },
+ {
+  "id": "qa02",
+  "kind": "alias",
+  "question": "What holiday dates did my line manager sign off?",
+  "value": "14 to 25 July",
+  "answers": [
+   "facts/owen-leave.md:7"
+  ]
+ },
+ {
+  "id": "qa03",
+  "kind": "alias",
+  "question": "When is my father-in-law's operation?",
+  "value": "12 March",
+  "answers": [
+   "facts/graham-hip.md:7"
+  ]
+ },
+ {
+  "id": "qa04",
+  "kind": "alias",
+  "question": "What is my aunt's phone number?",
+  "value": "01792 448113",
+  "answers": [
+   "facts/bern-landline.md:7"
+  ]
+ },
+ {
+  "id": "qa05",
+  "kind": "alias",
+  "question": "What should our greyhound avoid eating?",
+  "value": "chicken",
+  "answers": [
+   "facts/juniper-food.md:7"
+  ]
+ },
+ {
+  "id": "qa06",
+  "kind": "alias",
+  "question": "Which day does our cleaner come?",
+  "value": "Friday",
+  "answers": [
+   "facts/dorota-fridays.md:7"
+  ]
+ },
+ {
+  "id": "qa07",
+  "kind": "alias",
+  "question": "How much will fixing our campervan cost?",
+  "value": "610",
+  "answers": [
+   "daily/2025-02-24.md:1"
+  ]
+ },
+ {
+  "id": "qa08",
+  "kind": "alias",
+  "question": "What food is off limits for my husband?",
+  "value": "gluten",
+  "answers": [
+   "facts/callum-coeliac.md:7"
+  ]
+ },
+ {
+  "id": "qa09",
+  "kind": "alias",
+  "question": "When is my appraisal with my line manager?",
+  "value": "6 March",
+  "answers": [
+   "daily/2025-02-20.md:1"
+  ]
+ },
+ {
+  "id": "qa10",
+  "kind": "alias",
+  "question": "When can I start running again according to my physical therapist?",
+  "value": "April",
+  "answers": [
+   "daily/2025-03-04.md:1"
+  ]
+ },
+ {
+  "id": "qa11",
+  "kind": "alias",
+  "question": "When is my aunt's party?",
+  "value": "10 May",
+  "answers": [
+   "daily/2025-03-08.md:1"
+  ]
+ },
+ {
+  "id": "qa12",
+  "kind": "alias",
+  "question": "When does our greyhound need vaccinating?",
+  "value": "2 April",
+  "answers": [
+   "daily/2025-03-11.md:1"
+  ]
+ },
+ {
+  "id": "qb01",
+  "kind": "bridge",
+  "question": "Which garage looks after the vehicle needing a clutch?",
+  "value": "Avon Autos",
+  "answers": [
+   "facts/avon-autos.md:7"
+  ]
+ },
+ {
+  "id": "qb02",
+  "kind": "bridge",
+  "question": "What is the address of the firm where my line manager works?",
+  "value": "Temple Quay",
+  "answers": [
+   "facts/halyard-office.md:7"
+  ]
+ },
+ {
+  "id": "qb03",
+  "kind": "bridge",
+  "question": "What medication does the relative living in Swansea take?",
+  "value": "metformin",
+  "answers": [
+   "facts/bern-diabetic.md:7"
+  ]
+ },
+ {
+  "id": "qb04",
+  "kind": "bridge",
+  "question": "When is the birthday of the man getting his hip replaced?",
+  "value": "2 June",
+  "answers": [
+   "facts/graham-birthday.md:7"
+  ]
+ },
+ {
+  "id": "qb05",
+  "kind": "bridge",
+  "question": "Which vet looks after the dog who is scared of the hoover?",
+  "value": "Severn Vets",
+  "answers": [
+   "facts/juniper-vet.md:7"
+  ]
+ },
+ {
+  "id": "qs01",
+  "kind": "single",
+  "question": "Where does Graham live?",
+  "value": "Cardiff",
+  "answers": [
+   "facts/graham-cardiff.md:7"
+  ]
+ },
+ {
+  "id": "qs02",
+  "kind": "single",
+  "question": "What is Bernadette's diabetes medication?",
+  "value": "metformin",
+  "answers": [
+   "facts/bern-diabetic.md:7"
+  ]
+ },
+ {
+  "id": "qs03",
+  "kind": "single",
+  "question": "When does the gym close on Sundays?",
+  "value": "20:00",
+  "answers": [
+   "facts/gym.md:7"
+  ]
+ },
+ {
+  "id": "qs04",
+  "kind": "single",
+  "question": "When is council tax paid?",
+  "value": "15th",
+  "answers": [
+   "facts/council-tax.md:7"
+  ]
+ },
+ {
+  "id": "qs05",
+  "kind": "single",
+  "question": "What time is physio?",
+  "value": "18:15",
+  "answers": [
+   "facts/physio-tuesdays.md:7"
+  ]
+ },
+ {
+  "id": "qs06",
+  "kind": "single",
+  "question": "Who is my PT?",
+  "value": "Lucia Brandt",
+  "answers": [
+   "facts/lucia-pt.md:7"
+  ]
+ },
+ {
+  "id": "qh01",
+  "kind": "hub",
+  "question": "Tell me everything about my aunt.",
+  "value": "",
+  "answers": [
+   "daily/2025-03-08.md:1",
+   "facts/bern-diabetic.md:7",
+   "facts/bern-landline.md:7",
+   "facts/bern-swansea.md:7"
+  ]
+ },
+ {
+  "id": "qh02",
+  "kind": "hub",
+  "question": "What do I know about Graham?",
+  "value": "",
+  "answers": [
+   "daily/2025-03-17.md:1",
+   "facts/graham-birthday.md:7",
+   "facts/graham-cardiff.md:7",
+   "facts/graham-hip.md:7"
+  ]
+ },
+ {
+  "id": "qh03",
+  "kind": "hub",
+  "question": "What's my history with my physical therapist?",
+  "value": "",
+  "answers": [
+   "daily/2025-03-04.md:1",
+   "facts/lucia-cancel.md:7",
+   "facts/lucia-exercises.md:7",
+   "facts/lucia-pt.md:7"
+  ]
+ }
+]

@@ -401,7 +401,14 @@ fn approved_template_fixtures_roundtrip_the_fully_tokenized_first_turn() {
         let rendered = chat.render(&messages, true).unwrap();
         let prefix = chat.render(&messages, false).unwrap();
         let header = rendered.strip_prefix(&prefix).unwrap();
-        assert!(!header.is_empty());
+        // Inkling 2's template (its GGUF's, byte for byte) has no generation prompt: the model
+        // opens its own turn, so there is no header to give a control token; the roundtrip above
+        // covers it.
+        if file.file_name().is_some_and(|n| n == "inkling2.jinja") {
+            assert!(header.is_empty(), "{file:?}");
+            continue;
+        }
+        assert!(!header.is_empty(), "{file:?}");
         let (v, _) = fixture_with(&[(header, 3), ("b", 1), ("c", 1)], 1024, &template);
         let mut s = v.session(SessionOptions {
             system: Some("system".into()),
