@@ -1463,7 +1463,12 @@ static void id_run(larch_stream* vs, const cpu::mmvq_id_checked& c, const id_mix
   // ponytail: grouped only up to k = 1024 MOE_GROUP_T (qwen3moe's 2048); raise MOE_GROUP_T when a model's k does.
   // Drafter mode runs per pair at any row count, 1-row decode included, so a row's bits never depend on the rows
   // beside it (the engine's check steps send up to 32 rows a call).
-  if (s->check || pairs < MOE_GROUP_PAIRS * experts || experts > MOE_ROUTE_MAX || w.cols > 1024 * MOE_GROUP_T) {
+  // The tiles walk k in steps (any width). Q3_K and Q6_K blocks of 64 pairs an expert take the 64 x 32 tile, and
+  // without it fall to the simdgroup tile or mmvq_id_grouped below, so they count only with one of those two.
+  const bool tall_fmt = w.dtype == LARCH_Q3_K || w.dtype == LARCH_Q6_K;
+  const bool tiled = (ks(vs).mmvq_id_mm[0][w.dtype] && (!tall_fmt || ks(vs).mmvq_id_mm[1][w.dtype])) ||
+                     ks(vs).mmvq_id_mm_sg[w.dtype];
+  if (s->check || pairs < MOE_GROUP_PAIRS * experts || experts > MOE_ROUTE_MAX || (w.cols > 1024 * MOE_GROUP_T && !tiled)) {
     if (s->dev->fed.profile && s->profiled && x.rows >= 2)
       pair_hist(s, ida, ids_rs, u32(x.rows), u32(slots),
                 std::string(s->check ? "check " : "") + dtype_name[w.dtype] + " " + std::to_string(n) + "x" +
@@ -1518,7 +1523,7 @@ static void id_run(larch_stream* vs, const cpu::mmvq_id_checked& c, const id_mix
     // 64 pairs x 32 columns where the decode outweighs the half-empty tiles. M5, 128 experts, 8 slots, 2048 rows:
     // Q3_K 768 x 2048 17.18 -> 14.71 ms, Q6_K 2048 x 768 21.34 -> 17.48 ms; Q4_K and Q5_K stay 32 x 64 (8.34 vs
     // 9.31, 12.21 vs 14.03 ms), as does Q3_K at 512 rows (6.46 vs 9.10 ms).
-    const bool tall = (w.dtype == LARCH_Q3_K || w.dtype == LARCH_Q6_K) && r * slots >= 64 * experts;
+    const bool tall = tall_fmt && r * slots >= 64 * experts;
     if (nax) {
       const int64_t tiles = std::min<int64_t>(r * slots, (r * slots + 31) / 32 + places - 1);
       each(s, ks(vs).moe_gather, {xa, input(lst), xsort}, ab, kp / 4, r * slots);
