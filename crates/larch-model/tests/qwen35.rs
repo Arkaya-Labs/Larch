@@ -15,8 +15,8 @@ use larch_kernels::{
 };
 use larch_model::gguf::{Gguf, Value, write};
 use larch_model::{
-    Arch, ExpertPlan, Model, ModelConfig, MoeCfg, MtpDrafter, Placement, StateBatch, StepBatch,
-    Taps, Transformer, context_rows, tiny,
+    Arch, ChatTemplate, ExpertPlan, Message, Model, ModelConfig, MoeCfg, MtpDrafter, Placement,
+    StateBatch, StepBatch, Taps, Tokenizer, Transformer, context_rows, tiny,
 };
 use larch_records::LoadError;
 
@@ -1425,6 +1425,231 @@ fn a_check_chunk_on_a_device() {
     };
     let mut run = Run::placed(&path, &dev, 3, place);
     check_chunks_match_decode(&mut run, &path.display().to_string());
+}
+
+/// `l`'s log-probabilities, in f64.
+fn log_softmax(l: &[f32]) -> Vec<f64> {
+    let m = l
+        .iter()
+        .fold(f64::NEG_INFINITY, |m, &x| m.max(f64::from(x)));
+    let z = m + l
+        .iter()
+        .map(|&x| (f64::from(x) - m).exp())
+        .sum::<f64>()
+        .ln();
+    l.iter().map(|&x| f64::from(x) - z).collect()
+}
+
+/// How far check rows' logits sit from decode's at the same positions of the same text.
+#[derive(Default)]
+struct Drift {
+    rows: usize,
+    /// Rows whose top token is not decode's: (conversation, position, decode's top, decode's top-two
+    /// gap, the check's top, the check's logit for it over its logit for decode's top).
+    flips: Vec<(usize, i32, usize, f32, usize, f32)>,
+    /// Decode rows whose top two are under 0.05 and under 0.5 apart: the rows a rounding can flip.
+    close: [usize; 2],
+    kl_sum: f64,
+    kl_max: f64,
+    logit_max: f32,
+}
+
+impl Drift {
+    fn add(&mut self, conv: usize, pos: i32, d: &[f32], c: &[f32]) {
+        assert!(
+            c.iter().all(|x| x.is_finite()),
+            "conversation {conv} position {pos}: not finite"
+        );
+        let top2 = |l: &[f32]| {
+            let (mut a, mut b) = (0, usize::MAX);
+            for i in 1..l.len() {
+                if l[i] > l[a] {
+                    (a, b) = (i, a);
+                } else if b == usize::MAX || l[i] > l[b] {
+                    b = i;
+                }
+            }
+            (a, l[a] - l[b])
+        };
+        let ((dt, gap), (ct, _)) = (top2(d), top2(c));
+        self.rows += 1;
+        self.close[0] += usize::from(gap < 0.05);
+        self.close[1] += usize::from(gap < 0.5);
+        if dt != ct {
+            self.flips.push((conv, pos, dt, gap, ct, c[ct] - c[dt]));
+        }
+        let (ld, lc) = (log_softmax(d), log_softmax(c));
+        let kl: f64 = ld.iter().zip(&lc).map(|(p, q)| p.exp() * (p - q)).sum();
+        self.kl_sum += kl;
+        self.kl_max = self.kl_max.max(kl);
+        let diff = d.iter().zip(c).map(|(x, y)| (x - y).abs());
+        self.logit_max = diff.fold(self.logit_max, f32::max);
+    }
+
+    fn line(&self) -> String {
+        format!(
+            "{} rows, {} top-token flips ({:.2} a 1,000), decode top two under 0.05 apart {} / under \
+             0.5 {}, KL(decode || check) mean {:.3e} max {:.3e}, largest |logit difference| {:.4}",
+            self.rows,
+            self.flips.len(),
+            1000.0 * self.flips.len() as f64 / self.rows.max(1) as f64,
+            self.close[0],
+            self.close[1],
+            self.kl_sum / self.rows.max(1) as f64,
+            self.kl_max,
+            self.logit_max
+        )
+    }
+}
+
+/// Slot 0 decodes `prompt`'s greedy answer, one token a step, to the slot's end or a token of
+/// `eog`; slot 1 reads the same prompt, then checks that answer in `rows`-row checks, every row
+/// kept, as checks whose guesses all hold. Both slots' state is reset first. The answer, then for
+/// each answer token but the last (at position prompt + j) decode's logits and the check's.
+fn answer_both_ways(
+    run: &mut Run,
+    prompt: &[i32],
+    eog: &[u32],
+    rows: usize,
+) -> (Vec<i32>, Vec<Vec<f32>>, Vec<Vec<f32>>) {
+    let argmax = |l: &[f32]| (0..l.len()).fold(0, |a, i| if l[i] > l[a] { i } else { a }) as i32;
+    // Only a model with recurrent state begins and ends a check.
+    let hybrid = run.model.state_slots() > 0;
+    if hybrid {
+        for slot in 0..2 {
+            run.model.reset_state(&run.s, slot).unwrap();
+        }
+    }
+    let p = prompt.len();
+    let last = run.sequence(0, prompt, ROWS as usize).pop().unwrap();
+    run.sequence(1, prompt, ROWS as usize);
+    let (mut answer, mut want) = (vec![argmax(&last)], Vec::new());
+    while p + answer.len() < CTX as usize && !eog.contains(&(answer[answer.len() - 1] as u32)) {
+        let (at, t) = ((p + answer.len() - 1) as i32, answer[answer.len() - 1]);
+        let l = run.step(&[Part::decode(0, at, t)]).pop().unwrap();
+        answer.push(argmax(&l));
+        want.push(l);
+    }
+    let mut got = Vec::new();
+    for (k, c) in answer[..want.len()].chunks(rows).enumerate() {
+        if hybrid {
+            run.model.begin_check(&run.s, 1, c.len() as u32).unwrap();
+        }
+        run.check = true;
+        got.extend(run.step(&[Part::prefill(1, (p + k * rows) as i32, c)]));
+        run.check = false;
+        if hybrid {
+            run.model.end_check(&run.s, 1, c.len() as u32).unwrap();
+        }
+    }
+    (answer, want, got)
+}
+
+/// [`answer_both_ways`] on the CPU reference, where checks are exact: a whole greedy answer
+/// checked 8 rows a check, check after check, gives decode's logits bit for bit (the control for
+/// [`check_rows_against_decode_on_a_device`]).
+#[test]
+fn a_checked_answer_is_decode_bit_for_bit() {
+    for arch in [Arch::Qwen35Moe, Arch::Qwen3Moe] {
+        let path = model_file(arch, &format!("answer-{arch:?}"));
+        let dev = Device::open(CPU).unwrap();
+        let mut run = Run::new(&path, &dev, 2);
+        std::fs::remove_file(&path).unwrap();
+        run.splits = 2;
+        let (answer, want, got) = answer_both_ways(&mut run, &tokens(40, 3), &[], 8);
+        assert_eq!(answer.len(), CTX as usize - 40, "{arch:?}");
+        same(&want, &got, &format!("{arch:?}"));
+    }
+}
+
+/// Check rows against decode on the same text, on a real GGUF and device (a Mac's Metal is device
+/// 0). For each of the first LARCH_CHECK_CONVS (default 8) conversations of the bench's chat
+/// prompts (LARCH_CHECK_PROMPTS) whose first prompt, rendered by the GGUF's template, fits in half
+/// a slot: slot 0 decodes the greedy answer, one token a step at LARCH_CHECK_SPLITS (default 16, as
+/// a drafter's load pins) attention splits, to the slot's end or an end-of-generation token; slot 1
+/// reads the same prompt, then checks that answer in LARCH_CHECK_ROWS-row checks (default 8), every
+/// row kept: checks whose guesses all hold. Prints, per conversation and in all, the rows whose top
+/// token differs from decode's (with decode's top-two gap: a flip of a near tie is rounding), the
+/// mean and largest KL(decode || check) and the largest logit difference. A measurement: it asserts
+/// only finite logits, and decode's logits bit for bit under exact checks. Once per switch, as
+/// LARCH_CHECK_SPAN is read once a process:
+///   LARCH_CHECK_GGUF=<model.gguf> [LARCH_CHECK_SPAN=0 | LARCH_EXACT_CHECKS=1] cargo test --release
+///   -p larch-model --test qwen35 -- --ignored --nocapture check_rows_against_decode
+#[test]
+#[ignore = "needs a GGUF: LARCH_CHECK_GGUF; LARCH_CHECK_DEVICE, LARCH_CHECK_PROMPTS, LARCH_CHECK_CONVS, LARCH_CHECK_SPLITS, LARCH_CHECK_ROWS"]
+fn check_rows_against_decode_on_a_device() {
+    let path = PathBuf::from(std::env::var("LARCH_CHECK_GGUF").unwrap());
+    let var = |k: &str, d: usize| std::env::var(k).map_or(d, |v| v.parse().unwrap());
+    let (convs, splits, rows) = (
+        var("LARCH_CHECK_CONVS", 8),
+        var("LARCH_CHECK_SPLITS", 16),
+        var("LARCH_CHECK_ROWS", 8),
+    );
+    let prompts = std::env::var("LARCH_CHECK_PROMPTS").map_or_else(
+        |_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../bench/prompts/chat.jsonl"),
+        PathBuf::from,
+    );
+    let (_, g) = larch_model::gguf::ModelFile::open(&path).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let chat = ChatTemplate::from_gguf(&g, &tok).unwrap();
+    let dev = check_device();
+    let exact = larch_model::exact_checks(dev.props().unwrap().backend);
+    let mut run = Run::new(&path, &dev, 2);
+    run.splits = splits as u32;
+    let (mut all, mut done) = (Drift::default(), 0);
+    let lines = std::fs::read_to_string(&prompts).unwrap();
+    for (conv, line) in lines
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| !l.trim().is_empty())
+    {
+        if done == convs {
+            break;
+        }
+        let v: serde_json::Value = serde_json::from_str(line).unwrap();
+        let messages: Vec<Message> = (v["messages"].as_array().unwrap().iter())
+            .take_while(|m| m["role"] != "assistant")
+            .map(|m| Message {
+                role: m["role"].as_str().unwrap().into(),
+                content: m["content"].as_str().unwrap().into(),
+            })
+            .collect();
+        let rendered = chat.render(&messages, true).unwrap();
+        let prompt: Vec<i32> = (tok.encode(&rendered, true).into_iter())
+            .map(|t| t as i32)
+            .collect();
+        let p = prompt.len();
+        if p > CTX as usize / 2 {
+            continue;
+        }
+        done += 1;
+        let (answer, want, got) = answer_both_ways(&mut run, &prompt, tok.eog(), rows);
+        let what = format!("conversation {conv}");
+        if exact && !want.is_empty() {
+            same(&want, &got, &what);
+        }
+        let mut one = Drift::default();
+        for (j, (d, c)) in want.iter().zip(&got).enumerate() {
+            one.add(conv, (p + j) as i32, d, c);
+            all.add(conv, (p + j) as i32, d, c);
+        }
+        println!(
+            "{what}: prompt {p}, answer {}: {}",
+            answer.len(),
+            one.line()
+        );
+    }
+    assert!(done > 0, "no conversation of {} fits", prompts.display());
+    let span = std::env::var("LARCH_CHECK_SPAN").unwrap_or_default();
+    println!(
+        "ALL ({done} conversations; exact checks {exact}, LARCH_CHECK_SPAN={span:?}, decode splits {splits}, {rows}-row checks): {}",
+        all.line()
+    );
+    for (conv, pos, dt, gap, ct, over) in &all.flips {
+        println!(
+            "  flip: conversation {conv} position {pos}: decode {dt} (top-two gap {gap:.4}), check {ct} ({over:.4} over decode's)"
+        );
+    }
 }
 
 /// A decode step captured in pieces, cut at each host-expert layer, replays (piece, host experts by
