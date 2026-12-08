@@ -290,12 +290,33 @@ __device__ int block_scan(int v, int* part, int* total) {
 
 constexpr int QSA_MAX_IQ = 2048;  // index heads x index head_dim
 
-// One block a sparse row: every complete block's score into scores (f32, >= 0, so its bits order as the floats do),
-// the top_blocks-th largest by a radix select over those bits, then the picked blocks in ascending order, ties to the
-// lower block. Dense rows and padding pick nothing.
-__global__ void __launch_bounds__(Q4_THREADS) qsa_select_k(qsa_args a, int64_t row0, float* scores, int64_t sc_ld,
-                                                            int32_t* picked) {
+// One thread a (sparse row, complete block): that block's score into scores (f32, >= 0, so its bits order as the floats
+// do). A row's blocks spread over gridDim.y blocks of threads: one thread block a row scanned a decode row's every
+// index block on one SM, 8,192 of them at 32k tokens. Each score's sum is the order qsa_select_k's was.
+__global__ void __launch_bounds__(Q4_THREADS) qsa_score_k(qsa_args a, int64_t row0, float* scores, int64_t sc_ld) {
   __shared__ float qs[QSA_MAX_IQ];
+  const int64_t r = row0 + blockIdx.x, b = int64_t(blockIdx.y) * blockDim.x + threadIdx.x;
+  int64_t seq, p;
+  if (!qsa_row(a, r, seq, p)) return;
+  const int64_t nb = (p + 1) / a.block;
+  if (nb <= a.top || int64_t(blockIdx.y) * blockDim.x >= nb) return;  // the whole block
+  for (int i = threadIdx.x; i < a.ih * a.ihd; i += blockDim.x) qs[i] = __half2float(a.iq[r * a.iq_ld + i]);
+  __syncthreads();
+  if (b >= nb) return;
+  const __half* key = a.pooled + qsa_slot(a, seq, b * a.block + a.block - 1) * a.pooled_ld;
+  float s = 0;
+  for (int h = 0; h < a.ih; ++h) {
+    float dot = 0;
+    for (int c = 0; c < a.ihd; ++c) dot += qs[h * a.ihd + c] * __half2float(key[c]);
+    s += fmaxf(0.0f, dot) * a.iscale;
+  }
+  scores[int64_t(blockIdx.x) * sc_ld + b] = s;
+}
+
+// One block a sparse row, after qsa_score_k: the top_blocks-th largest score by a radix select over its bits, then the
+// picked blocks in ascending order, ties to the lower block. Dense rows and padding pick nothing.
+__global__ void __launch_bounds__(Q4_THREADS) qsa_select_k(qsa_args a, int64_t row0, const float* scores,
+                                                            int64_t sc_ld, int32_t* picked) {
   __shared__ int hist[256];
   __shared__ int part[32];
   __shared__ uint32_t s_prefix;
@@ -305,19 +326,7 @@ __global__ void __launch_bounds__(Q4_THREADS) qsa_select_k(qsa_args a, int64_t r
   if (!qsa_row(a, r, seq, p)) return;
   const int64_t nb = (p + 1) / a.block;
   if (nb <= a.top) return;
-  float* sc = scores + int64_t(blockIdx.x) * sc_ld;
-  for (int i = threadIdx.x; i < a.ih * a.ihd; i += blockDim.x) qs[i] = __half2float(a.iq[r * a.iq_ld + i]);
-  __syncthreads();
-  for (int64_t b = threadIdx.x; b < nb; b += blockDim.x) {
-    const __half* key = a.pooled + qsa_slot(a, seq, b * a.block + a.block - 1) * a.pooled_ld;
-    float s = 0;
-    for (int h = 0; h < a.ih; ++h) {
-      float dot = 0;
-      for (int c = 0; c < a.ihd; ++c) dot += qs[h * a.ihd + c] * __half2float(key[c]);
-      s += fmaxf(0.0f, dot) * a.iscale;
-    }
-    sc[b] = s;
-  }
+  const float* sc = scores + int64_t(blockIdx.x) * sc_ld;
   // Radix select, 8 bits a pass from the top: the bits of the top-th largest score and how many of its ties to take.
   if (threadIdx.x == 0) s_prefix = 0, s_left = a.top;
   uint32_t mask = 0;
@@ -463,6 +472,8 @@ larch_status qsa_attn(larch_stream* vs, const larch_tensor* q, const larch_tenso
     // Blocks a row may score: every block its block table can hold.
     const int64_t max_nb = std::max<int64_t>(1, tv.cols * pool->block_tokens / block);
     const int64_t max_pos = int64_t(top_blocks + 1) * block;
+    const int64_t score_tiles = (max_nb + Q4_THREADS - 1) / Q4_THREADS;
+    if (score_tiles > 65535) throw failure{LARCH_ERR_UNSUPPORTED, "more QSA blocks a row than qsa_score_k's grid"};
     // Splits by the positions a row attends alone, so a check's rows (up to 64 a step) sum as decode
     // rows do, bit for bit; a larger prefill has rows enough to fill the device without them.
     const int splits = qv.rows > 64 ? 1 : int(std::clamp<int64_t>((max_pos + QSA_SPLIT - 1) / QSA_SPLIT, 1, 16));
@@ -475,7 +486,8 @@ larch_status qsa_attn(larch_stream* vs, const larch_tensor* q, const larch_tenso
     float* partial = reinterpret_cast<float*>(picked + chunk * top_blocks);
     for (int64_t r0 = 0; r0 < qv.rows; r0 += chunk) {
       const unsigned n = unsigned(std::min(chunk, qv.rows - r0));
-      launch(qsa_select_k, n, Q4_THREADS, s.s, a, r0, scores, max_nb, picked);
+      launch(qsa_score_k, dim3(n, unsigned(score_tiles)), Q4_THREADS, s.s, a, r0, scores, max_nb);
+      launch(qsa_select_k, n, Q4_THREADS, s.s, a, r0, static_cast<const float*>(scores), max_nb, picked);
       launch(qsa_attend_k, dim3(n, unsigned(pool->n_kv_heads), unsigned(splits)), dim3(32, unsigned(group)), s.s, a,
              r0, static_cast<const int32_t*>(picked), splits, partial);
       if (splits > 1)
