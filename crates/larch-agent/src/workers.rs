@@ -332,6 +332,10 @@ impl Workers {
                 })
                 .collect();
             let mut held = seats.take_sized(&sizes, p.class, stop);
+            // In `sizes`' order, so each retry's pop takes its own seat, not the last retry's.
+            if let Ok(h) = &mut held {
+                h.reverse();
+            }
             let retries: Vec<_> = (sessions.iter_mut().zip(feedback))
                 .map(|(session, feedback)| {
                     let feedback = feedback?;
