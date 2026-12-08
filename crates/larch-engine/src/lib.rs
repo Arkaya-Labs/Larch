@@ -2167,11 +2167,21 @@ fn cache_env() -> Option<String> {
 /// [`router_id`] and the histogram (bench/routes). A model's every download shares its routers:
 /// llama.cpp keeps them in f32 through conversion and quantization (7 Dec: the hybrid MoE
 /// target's and m18's first routers were byte-equal in every bartowski, ggml-org and Unsloth file
-/// tried, Q2_K to Q8_0, IQ and UD quants, one file or split), while a fine-tune's are its own.
-const PROFILES: &[(u64, &[u8])] = &[(
-    0xb9ac_aec1_88f6_2638,
-    include_bytes!("../../../bench/routes/m13.experts"),
-)];
+/// tried, Q2_K to Q8_0, IQ and UD quants, one file or split), while a fine-tune's are its own. A
+/// profile counts prompt and generated tokens alike: a recording load runs eagerly, since a step
+/// replayed from a graph records nothing.
+const PROFILES: &[(u64, &[u8])] = &[
+    (
+        0xb9ac_aec1_88f6_2638,
+        include_bytes!("../../../bench/routes/m13.experts"),
+    ),
+    // m18, recorded on W4 at 4 chats with decode graphs off, so it holds W4's generated tokens as
+    // well as its prompts. W4's numbers on it are in-sample.
+    (
+        0xbe2a_285b_56a5_0862,
+        include_bytes!("../../../bench/routes/m18.experts"),
+    ),
+];
 
 /// Whether the streaming pool can read `file`'s host experts: through a map of the file, which a
 /// platform or filesystem may refuse (the model then builds no pool, so the plan pays nothing for
