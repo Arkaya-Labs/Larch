@@ -3,11 +3,14 @@
 // with INVALID_ARG before it writes. Values in device memory (ids, slots, block tables, lengths) are
 // checked too, as a debugging aid only: on a GPU they are undefined behaviour.
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <numbers>
 #include <numeric>
 #include <optional>
+#include <thread>
 #include <vector>
 
 #include "cpu/cpu.h"
@@ -432,6 +435,30 @@ mmvq_id_mixed_checked check_mmvq_id_mixed(const sizer& bytes, const larch_tensor
   return m;
 }
 
+moe_store_route_checked check_moe_store_route(const sizer& bytes, const larch_store_route* r, const larch_tensor* ids,
+                                              uint32_t live, const larch_tensor* table, const larch_tensor* out) {
+  need(r != nullptr, "the route arguments are null");
+  moe_store_route_checked m;
+  m.link_bytes = bytes(r->link, "link");
+  m.staging_bytes = bytes(r->staging, "staging");
+  m.slots_bytes = bytes(r->slots, "slots");
+  m.ids = check_tensor(bytes, ids, "ids");
+  m.table = check_tensor(bytes, table, "table");
+  m.out = check_tensor(bytes, out, "out");
+  need(is(m.ids, LARCH_I32, 2) && m.ids.rows > 0 && m.ids.ld == m.ids.cols, "ids must be dense i32 [rows, used]");
+  need(is(m.out, LARCH_I32, 2) && m.out.rows == m.ids.rows && m.out.cols == m.ids.cols && m.out.ld == m.out.cols,
+       "out must be dense i32 of ids' shape");
+  need(is(m.table, LARCH_I32, 1) && m.table.rows > 0, "table must be i32 [experts]");
+  need(live >= 1 && int64_t(live) <= m.ids.rows, "live must be in [1, rows]");
+  need(int64_t(live) * m.ids.cols <= int64_t(r->max_picks), "live x used must be at most max_picks");
+  need(r->off % 8 == 0, "the link's offset must be a multiple of 8");
+  const uint64_t end = LARCH_STORE_COPIES_AT(r->max_picks) + uint64_t(r->max_copies) * sizeof(larch_store_copy);
+  need(r->off <= m.link_bytes && end <= m.link_bytes - r->off, "the link's header, picks and copies must fit link");
+  need(r->value % 256 == 0, "value's low 8 bits must be 0");
+  need(r->spin > 0, "spin must be positive");
+  return m;
+}
+
 // out from each (row, slot)'s expert ids[r, j] in [0, experts), whose row col `row(e, col, wr)` decodes into wr (and
 // whose bias, if any, it returns): y[r, j] = that row's GEMV of x's row r (or row (r, j)); out is y, or the weights' sum
 // of it over j ascending, rounded once. mmvq_id's sum, and mmvq_id_mixed's, which so match bit for bit. Each (r, col)
@@ -477,6 +504,70 @@ larch_status mmvq_id(larch_stream*, const larch_tensor* w_quant, const larch_ten
       w.row_f32(e * n + col, wr);
       return b.buf ? std::optional<double>(b.get(e * n + col, 0)) : std::nullopt;
     });
+  });
+}
+
+// The store route on the calling thread: it asks through the link's words, as atomics, and waits (yielding) for a
+// host thread's answer, so a host thread other than the caller must answer.
+larch_status moe_store_route(larch_stream*, const larch_store_route* r, const larch_tensor* ids_i32, uint32_t live,
+                             const larch_tensor* table_i32, const larch_tensor* out_i32) {
+  return run("moe_store_route", [&] {
+    const moe_store_route_checked c = check_moe_store_route(buffer_bytes, r, ids_i32, live, table_i32, out_i32);
+    const view ids = c.ids, table = c.table, out = c.out;
+    uint8_t* const link = r->link->host + r->off;
+    // Header word i, and the device's own writes to the picks, as atomics: the host reads them concurrently.
+    const auto word = [&](size_t i) { return std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(link + 4 * i)); };
+    const auto entry = [&](int64_t e) {
+      return int32_t(
+          std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(table.row(e))).load(std::memory_order_relaxed));
+    };
+    const auto fail = [&](uint32_t why) {
+      uint32_t none = 0;
+      word(2).compare_exchange_strong(none, why, std::memory_order_acq_rel);
+    };
+    const int64_t used = ids.cols, n = int64_t(live) * used, all = ids.rows * used, experts = table.rows;
+    for (int64_t i = 0; i < n; ++i)
+      word(8 + size_t(i)).store(uint32_t(ids.i32(i / used, i % used)), std::memory_order_relaxed);
+    word(5).store(uint32_t(n), std::memory_order_relaxed);
+    // The rounds, until one maps every live pick or fails; each exit ends the call.
+    [&] {
+      for (uint32_t round = 0;; ++round) {
+        bool missing = false;
+        for (int64_t i = 0; i < all; ++i) {
+          const int32_t e = ids.i32(i / used, i % used);
+          int32_t slot = 0;
+          if (i < n && e >= 0 && e < experts) {
+            slot = entry(e);
+            if (slot < 0) missing = true, slot = 0;
+          }
+          out.set_i32(i / used, i % used, slot);
+        }
+        if (!missing) return;
+        if (round > 255) return fail(LARCH_STORE_UNANSWERED);
+        if (word(2).load(std::memory_order_acquire)) return;  // an earlier failure stands
+        const uint32_t ask = r->value + round;
+        word(0).store(ask, std::memory_order_release);
+        uint32_t polls = 0;
+        while (word(1).load(std::memory_order_acquire) != ask) {
+          if (++polls >= r->spin) return fail(LARCH_STORE_TIMEOUT);
+          std::this_thread::yield();
+        }
+        if (word(2).load(std::memory_order_acquire)) return;  // the host failed
+        const uint32_t copies = word(3).load(std::memory_order_relaxed);
+        if (copies > r->max_copies) return fail(LARCH_STORE_BAD_COPY);
+        std::vector<larch_store_copy> list(copies);
+        if (copies) std::memcpy(list.data(), link + LARCH_STORE_COPIES_AT(r->max_picks), copies * sizeof list[0]);
+        for (const larch_store_copy& k : list) {
+          const bool whole = k.src % 16 == 0 && k.dst % 16 == 0 && k.bytes % 16 == 0;
+          if (!whole || k.src > c.staging_bytes || k.bytes > c.staging_bytes - k.src || k.dst > c.slots_bytes ||
+              k.bytes > c.slots_bytes - k.dst)
+            return fail(LARCH_STORE_BAD_COPY);
+        }
+        for (const larch_store_copy& k : list)
+          if (k.bytes) std::memcpy(r->slots->host + k.dst, r->staging->host + k.src, size_t(k.bytes));
+      }
+    }();
+    word(4).store(r->value, std::memory_order_release);  // routed: the call is over
   });
 }
 

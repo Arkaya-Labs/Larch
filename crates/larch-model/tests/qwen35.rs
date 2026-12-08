@@ -15,8 +15,8 @@ use larch_kernels::{
 };
 use larch_model::gguf::{Gguf, Value, write};
 use larch_model::{
-    Arch, ExpertPlan, Model, ModelConfig, MoeCfg, MtpDrafter, Placement, StateBatch, StepBatch,
-    Taps, Transformer, context_rows, tiny,
+    Arch, ExpertPlan, Histogram, Model, ModelConfig, MoeCfg, MtpDrafter, Placement, StateBatch,
+    StepBatch, Taps, Transformer, context_rows, tiny,
 };
 use larch_records::LoadError;
 
@@ -401,6 +401,243 @@ fn fused_entries_give_the_unfused_logits() {
                 &unfused,
                 &format!("{what}, every entry refused"),
             );
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+/// A plan for the SSD expert store that keeps `resident` of each layer's experts in memory.
+fn store_plan(resident: &[&[u32]]) -> ExpertPlan {
+    ExpertPlan {
+        resident: resident.iter().map(|r| r.to_vec()).collect(),
+        dynamic: false,
+        store: true,
+    }
+}
+
+/// The SSD expert store runs every MoE arch as its whole load, bit for bit, on the CPU reference,
+/// fused and not: a prompt in chunks (whose picks outnumber the slots: the temporary area), decode
+/// steps (on the slots, a missing expert read from the file over the coldest one), two decode rows
+/// and a decode row beside a chunk, without read-ahead, with it (layer 1's guessed experts read
+/// during layer 0), and with the device check (the route on the device, which asks the answering
+/// thread for a missing expert). Each layer keeps 2 or 3 of its 4 experts. On the optimized CPU
+/// device the decode steps are bit for bit too; its prompts are not, since its `mmvq_id_mixed` sums
+/// cold pairs in double (larch.h promises `mmvq_id`'s bytes on the reference and CUDA only).
+#[test]
+fn the_expert_store_runs_as_the_whole_load() {
+    for arch in [Arch::Qwen3Moe, Arch::Qwen35Moe, Arch::Qwen4] {
+        let path = model_file(arch, &format!("store-{arch:?}"));
+        for (ordinal, fused) in [CPU, CPU_COMPUTE]
+            .into_iter()
+            .flat_map(|o| [(o, false), (o, true)])
+        {
+            let dev = Device::open(ordinal).unwrap();
+            let reference = ordinal == CPU;
+            let run = |plan: Option<&ExpertPlan>, ahead: bool, check: bool| {
+                let s = Stream::new(&dev).unwrap();
+                let mut model = match plan {
+                    Some(p) => Transformer::load_cached(&path, &dev, &s, ROWS, p),
+                    None => Transformer::load_placed(&path, &dev, &s, ROWS, Placement::default()),
+                }
+                .unwrap();
+                model.set_fused(Some(fused));
+                model.set_store_ahead(ahead);
+                model.set_store_check(&dev, check).unwrap();
+                let mut r = Run::on(s, model, &dev, 2);
+                let mut got = r.sequence(1, &tokens(8, 2), 0);
+                if reference {
+                    got.extend(r.sequence(0, &tokens(20, 1), 7));
+                    got.extend(r.step(&[Part::decode(0, 20, 9), Part::decode(1, 8, 4)]));
+                    let beside = [Part::decode(0, 21, 3), Part::prefill(1, 9, &tokens(3, 3))];
+                    got.extend(r.step(&beside));
+                }
+                r.model.step_status().unwrap();
+                (got, r.model.store_stats())
+            };
+            let (want, none) = run(None, false, false);
+            assert_eq!(none, None);
+            let kept: [&[&[u32]]; 2] = [&[&[0, 1], &[3, 2]], &[&[2, 0, 1], &[1, 3, 0]]];
+            let modes = [(false, false), (true, false), (false, true)];
+            for (resident, (ahead, check)) in kept.into_iter().flat_map(|r| modes.map(|m| (r, m))) {
+                let (got, stats) = run(Some(&store_plan(resident)), ahead, check);
+                let what = format!(
+                    "{arch:?} on {ordinal}, fused {fused}, {resident:?} kept, read-ahead {ahead}, \
+                     device check {check}"
+                );
+                same(&got, &want, &what);
+                let st = stats.expect("a store");
+                let all = st.misses > 0 && st.hits > 0 && (st.temp_reads > 0 || !reference);
+                assert!(all, "{what}: the steps miss nothing ({st:?})");
+                assert_eq!(st.ahead_reads > 0, ahead, "{what}: {st:?}");
+                // The check asks only for missing experts, each ask reading at least one.
+                assert_eq!(st.asks > 0, check, "{what}: {st:?}");
+                assert!(st.asks <= st.reads, "{what}: {st:?}");
+            }
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+}
+
+/// A failed answer of the device check fails its step and every one after it: with the model file
+/// truncated under the load, the answering thread cannot read a missing expert, so the step fails
+/// (at its next store layer, or by its status once its results are back), and so does every step
+/// after it (the store no longer trusts its slots).
+#[test]
+fn a_failed_answer_fails_the_step_and_every_one_after() {
+    let path = model_file(Arch::Qwen3Moe, "store-check-fails");
+    let dev = Device::open(CPU).unwrap();
+    let mut run = Run::cached(&path, &dev, 2, &store_plan(&[&[0, 1], &[3, 2]]));
+    run.model.set_store_check(&dev, true).unwrap();
+    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.set_len(0).unwrap();
+    let mut failed = None;
+    for (pos, &t) in tokens(16, 5).iter().enumerate() {
+        let step = run.step_with(&[Part::decode(0, pos as i32, t)], true);
+        if let Err(e) = step.and_then(|_| run.model.step_status()) {
+            failed = Some(e);
+            break;
+        }
+    }
+    assert_eq!(failed, Some(KError::InvalidArg), "no step missed an expert");
+    let next = run.step_with(&[Part::decode(0, 16, 1)], true);
+    assert_eq!(next.err(), Some(KError::InvalidArg));
+    assert_eq!(run.model.step_status(), Err(KError::InvalidArg));
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// An answer the device stops waiting for fails its step and every one after it, as a failed one
+/// does: with no wait, the device gives up on its first poll, before the answering thread has read
+/// the expert, so the step fails with `Timeout` (the engine's fault for it), and so does every step
+/// after it.
+#[test]
+fn a_timed_out_answer_fails_the_step_and_every_one_after() {
+    let path = model_file(Arch::Qwen3Moe, "store-check-times-out");
+    let dev = Device::open(CPU).unwrap();
+    let mut run = Run::cached(&path, &dev, 2, &store_plan(&[&[0, 1], &[3, 2]]));
+    run.model.set_store_wait(std::time::Duration::ZERO);
+    run.model.set_store_check(&dev, true).unwrap();
+    let mut failed = None;
+    for (pos, &t) in tokens(16, 5).iter().enumerate() {
+        let step = run.step_with(&[Part::decode(0, pos as i32, t)], true);
+        if let Err(e) = step.and_then(|_| run.model.step_status()) {
+            failed = Some((e, pos as i32, t));
+            break;
+        }
+    }
+    let Some((e, pos, t)) = failed else {
+        panic!("no step missed an expert");
+    };
+    assert_eq!(e, KError::Timeout);
+    // The same step again, and the step after it.
+    let again = run.step_with(&[Part::decode(0, pos, t)], true);
+    assert_eq!(again.err(), Some(KError::Timeout));
+    assert_eq!(run.model.step_status(), Err(KError::Timeout));
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// The store's check steps give each row its one-row decode's logits, bit for bit: a check chunk's
+/// picks outnumber the slots and run through the temporary area, each decode row on the slots.
+#[test]
+fn a_stored_check_chunk_is_decode_bit_for_bit() {
+    for arch in [Arch::Qwen3Moe, Arch::Qwen35Moe, Arch::Qwen4] {
+        let what = format!("{arch:?} stored");
+        let path = model_file(arch, &format!("check-store-{arch:?}"));
+        let dev = Device::open(CPU).unwrap();
+        let mut run = Run::cached(&path, &dev, 3, &store_plan(&[&[0, 1], &[3, 2]]));
+        std::fs::remove_file(&path).unwrap();
+        check_chunks_match_decode(&mut run, &what);
+        let st = run.model.store_stats().unwrap();
+        assert!(st.misses > 0 && st.temp_steps > 0, "{what}: {st:?}");
+    }
+}
+
+/// The store keeps its routing profile beside the model: a load that never steps writes none, and
+/// one that steps writes, when it drops, the counts it started from plus each routed row's picks,
+/// in every layer (a prompt in chunks, through the temporary area, and decode steps on the slots).
+#[test]
+fn the_expert_store_records_its_routing_profile() {
+    for arch in [Arch::Qwen3Moe, Arch::Qwen35Moe, Arch::Qwen4] {
+        let path = model_file(arch, &format!("store-profile-{arch:?}"));
+        let hist = Histogram::path(&path);
+        let len = std::fs::metadata(&path).unwrap().len();
+        let (layers, experts) = (tiny::LAYERS, tiny::EXPERTS);
+        let mut base = Histogram::uniform(len, layers, experts);
+        base.counts.fill(3);
+        let dev = Device::open(CPU).unwrap();
+        let load = || {
+            let mut run = Run::cached(&path, &dev, 2, &store_plan(&[&[0, 1], &[3, 2]]));
+            run.model
+                .record_store_routes(hist.clone(), base.clone())
+                .unwrap();
+            run
+        };
+        drop(load());
+        assert!(
+            !hist.exists(),
+            "{arch:?}: a load that never stepped wrote a profile"
+        );
+        let mut run = load();
+        run.sequence(0, &tokens(6, 1), 3);
+        run.sequence(1, &tokens(4, 2), 0);
+        drop(run);
+        let got = Histogram::read(&hist, len, layers, experts).expect("a whole profile");
+        let picks = 10 * u64::from(tiny::EXPERTS_USED);
+        for (l, (c, b)) in got
+            .counts
+            .chunks(experts as usize)
+            .zip(base.counts.chunks(experts as usize))
+            .enumerate()
+        {
+            assert!(
+                c.iter().zip(b).all(|(c, b)| c >= b),
+                "{arch:?} layer {l}: {c:?}"
+            );
+            let added = c.iter().sum::<u64>() - b.iter().sum::<u64>();
+            assert_eq!(added, picks, "{arch:?} layer {l}: {c:?}");
+        }
+        std::fs::remove_file(&hist).unwrap();
+        std::fs::remove_file(&path).unwrap();
+    }
+}
+
+/// On Metal a load with host-expert layers still wraps the file: the host experts sit in the gaps
+/// between the wraps, copied from the map to the CPU device. It computes the logits of the same
+/// layers uploaded, bit for bit (a stream pool from a row count no step reaches makes the load
+/// upload, and changes no step). Skips without a Metal GPU.
+#[test]
+fn host_layers_keep_the_metal_map() {
+    let dev = match Device::open(0) {
+        Ok(d) if d.props().unwrap().backend == larch_kernels::Backend::Metal => d,
+        _ => return,
+    };
+    for arch in [Arch::Qwen4, Arch::Qwen35Moe, Arch::Qwen3Moe] {
+        let path = model_file(arch, &format!("metal-host-{arch:?}"));
+        for host in [1, 99] {
+            let logits = |stream_rows| {
+                let place = Placement {
+                    cpu_expert_layers: host,
+                    stream_rows,
+                };
+                let s = Stream::new(&dev).unwrap();
+                let model = Transformer::load_placed(&path, &dev, &s, ROWS, place).unwrap();
+                let mapped = model.file_mapped();
+                let mut run = Run::on(s, model, &dev, 2);
+                let toks = tokens(6, 3);
+                let mut out = run.sequence(0, &toks[..3], 3);
+                for (i, &t) in toks[3..5].iter().enumerate() {
+                    out.extend(run.step(&[Part::decode(0, 3 + i as i32, t)]));
+                }
+                out.extend(run.step(&[Part::decode(0, 5, toks[5]), Part::decode(1, 0, toks[0])]));
+                (mapped, out)
+            };
+            let what = format!("{arch:?}, {host} host layers");
+            let (mapped, got) = logits(0);
+            let (uploaded, want) = logits(u32::MAX);
+            assert!(
+                mapped && !uploaded,
+                "{what}: mapped {mapped}, uploaded {uploaded}"
+            );
+            same(&got, &want, &what);
         }
         std::fs::remove_file(path).unwrap();
     }
@@ -1532,6 +1769,7 @@ fn partial_plan(path: &Path, fraction: f64) -> ExpertPlan {
     ExpertPlan {
         resident: vec![(0..n).collect(); c.n_layers as usize],
         dynamic: false,
+        store: false,
     }
 }
 

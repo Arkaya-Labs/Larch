@@ -157,9 +157,9 @@ impl Default for Config {
             // ponytail: off until the memory bench shows recall with keys at least as good as
             // without on the Mac's models; then on
             memory_keys: false,
-            // ponytail: off until the 7B or 8B primary model passes G3 with it (the two 4 GB GPU
-            // models did, bench/agent/memory-links/README.md); then on
-            memory_links: false,
+            // On since m1 and m5, the 7B and 8B primary models, lost no answer with it on Metal
+            // (bench/agent/memory-links/README.md).
+            memory_links: true,
             memory_capture: true,
             // ponytail: off until the Mac's bench of off, logprob and probe picks the default
             router: router::Router::Off,

@@ -465,6 +465,27 @@ impl ModelFile {
         Ok(())
     }
 
+    /// Fills `buf` from byte `at` of the joined file without a cursor, so threads may read the same
+    /// `ModelFile` at once. The bytes lie in one part, as a tensor's do; `UnexpectedEof` otherwise.
+    pub fn read_exact_at_shared(&self, at: u64, buf: &mut [u8]) -> io::Result<()> {
+        let end = at.checked_add(buf.len() as u64);
+        let p = (self.parts.iter())
+            .find(|p| p.start <= at && end.is_some_and(|e| e <= p.end()))
+            .ok_or(io::ErrorKind::UnexpectedEof)?;
+        read_exact_at(&p.file, p.data + (at - p.start), buf)
+    }
+
+    /// Reads of every part skip the page cache from now on, where the platform can (macOS's
+    /// `F_NOCACHE`; elsewhere nothing changes): for a reader of bytes it keeps in memory of its own.
+    /// The setting holds for this `ModelFile`'s open files, which no other `ModelFile` shares.
+    pub fn skip_page_cache(&self) -> io::Result<()> {
+        #[cfg(target_os = "macos")]
+        for p in &self.parts {
+            larch_sys::no_page_cache(&p.file)?;
+        }
+        Ok(())
+    }
+
     /// Reads into `buf` from byte `at` of the joined file, up to the end of the part (or the zeros
     /// before the next) that holds it; 0 at the end.
     fn read_at(&self, at: u64, buf: &mut [u8]) -> io::Result<usize> {
@@ -481,6 +502,71 @@ impl ModelFile {
         let mut f = &p.file;
         f.seek(SeekFrom::Start(p.data + (at - p.start)))?;
         f.read(&mut buf[..n])
+    }
+}
+
+/// Reads, for each of `ids` in order, the `row` bytes at `at + id * row` of `file` into `out`, with
+/// up to [`ROW_READERS`] positional reads at once. A prompt's rows of a table far larger than memory
+/// (Qwen 4's 11.5 GB n-gram table) are mostly not in the page cache, so each read waits on the disk:
+/// about 80 us on a 24 GB M5, where one at a time took 0.63 s of a 512-token prefill's 1.40 s.
+// ponytail: Windows serializes reads on one synchronous handle, so its rows still read one at a time;
+// open a handle per reader if Windows prefill shows it.
+pub fn read_rows(file: &File, at: u64, row: u64, ids: &[u64], out: &mut [u8]) -> io::Result<()> {
+    let len = usize::try_from(row).map_err(|_| io::ErrorKind::InvalidInput)?;
+    if len == 0 || out.len() != ids.len() * len {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let read = |ids: &[u64], out: &mut [u8]| {
+        ids.iter()
+            .zip(out.chunks_exact_mut(len))
+            .try_for_each(|(&id, dst)| {
+                let from = id
+                    .checked_mul(row)
+                    .and_then(|o| o.checked_add(at))
+                    .ok_or(io::ErrorKind::InvalidInput)?;
+                read_exact_at(file, from, dst)
+            })
+    };
+    // A reader per few rows: a decode step's 16 rows take 4, a prefill's thousands all of them.
+    let readers = (ids.len() / 4).clamp(1, ROW_READERS);
+    if readers == 1 {
+        return read(ids, out);
+    }
+    let per = ids.len().div_ceil(readers);
+    std::thread::scope(|sc| {
+        let jobs: Vec<_> = (ids.chunks(per).zip(out.chunks_mut(per * len)))
+            .map(|(ids, out)| sc.spawn(move || read(ids, out)))
+            .collect();
+        jobs.into_iter()
+            .try_for_each(|j| j.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+    })
+}
+
+/// The most positional reads [`read_rows`] has in flight: an SSD serves a queue that deep far
+/// faster than one read at a time, and the readers mostly wait on it, not on a core.
+const ROW_READERS: usize = 32;
+
+/// Fills `buf` from byte `at` of `file` without moving a cursor another reader shares.
+fn read_exact_at(file: &File, at: u64, buf: &mut [u8]) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::FileExt::read_exact_at(file, buf, at)
+    }
+    #[cfg(windows)]
+    {
+        let (mut at, mut buf) = (at, buf);
+        while !buf.is_empty() {
+            match std::os::windows::fs::FileExt::seek_read(file, buf, at)? {
+                0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+                n => (at, buf) = (at + n as u64, &mut buf[n..]),
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (file, at, buf);
+        Err(io::ErrorKind::Unsupported.into())
     }
 }
 
@@ -590,4 +676,45 @@ pub fn header(
     }
     o.resize(o.len().next_multiple_of(32), 0);
     o
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// read_rows gathers each id's row in order, on one reader and on many, and fails, not reads
+    /// short, past the file's end.
+    #[test]
+    fn rows_read_in_order() {
+        let (at, row, n) = (100u64, 72u64, 4096u64);
+        let file: Vec<u8> = (0..at + row * n).map(|i| (i * 7 + i / 251) as u8).collect();
+        let path = std::env::temp_dir().join(format!("larch-rows-{}", std::process::id()));
+        std::fs::write(&path, &file).unwrap();
+        let f = File::open(&path).unwrap();
+        for count in [1usize, 3, 16, 1000] {
+            let ids: Vec<u64> = (0..count as u64).map(|i| (i * 2654435761) % n).collect();
+            let mut out = vec![0u8; count * row as usize];
+            read_rows(&f, at, row, &ids, &mut out).unwrap();
+            for (&id, got) in ids.iter().zip(out.chunks_exact(row as usize)) {
+                let from = (at + id * row) as usize;
+                assert_eq!(
+                    got,
+                    &file[from..from + row as usize],
+                    "{count} rows, id {id}"
+                );
+            }
+        }
+        let mut out = vec![0u8; 20 * row as usize];
+        let mut ids = vec![0u64; 20];
+        ids[17] = n;
+        assert!(
+            read_rows(&f, at, row, &ids, &mut out).is_err(),
+            "past the end"
+        );
+        assert!(
+            read_rows(&f, at, row, &ids[..2], &mut out).is_err(),
+            "out's length"
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
 }

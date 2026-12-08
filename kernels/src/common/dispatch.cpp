@@ -141,6 +141,17 @@ larch_status larch_buffer_alloc(larch_device* d, uint64_t bytes, larch_buffer** 
   return escaped();
 }
 
+larch_status larch_buffer_alloc_link(larch_device* d, uint64_t bytes, larch_buffer** out, void** host) try {
+  if (!d) return vv_fail(LARCH_ERR_INVALID_ARG, "larch_buffer_alloc_link: null handle");
+  if (!d->ops->buffer_alloc_link)
+    return vv_fail(LARCH_ERR_UNSUPPORTED, "larch_buffer_alloc_link: not on this backend");
+  return sized(d->ops->buffer_alloc_link(d, bytes, out, host), out, bytes);
+} catch (const std::bad_alloc&) {
+  return oom();
+} catch (...) {
+  return escaped();
+}
+
 larch_status larch_buffer_wrap_host(larch_device* d, void* host, uint64_t bytes, larch_buffer** out) try {
   return d ? sized(d->ops->buffer_wrap_host(d, host, bytes, out), out, bytes)
            : vv_fail(LARCH_ERR_INVALID_ARG, "larch_buffer_wrap_host: null handle");
@@ -274,6 +285,15 @@ larch_status larch_mmvq_id(larch_stream* s, const larch_tensor* w_quant, const l
       cpu::check_mmvq_id(b, w_quant, x_f16, ids_i32, bias_or_null, weights_or_null, out);
     });
   VV_FORWARD(s, mmvq_id, s, w_quant, x_f16, ids_i32, bias_or_null, weights_or_null, out);
+}
+
+larch_status larch_moe_store_route(larch_stream* s, const larch_store_route* r, const larch_tensor* ids_i32,
+                                     uint32_t live, const larch_tensor* table_i32, const larch_tensor* out_i32) {
+  if (s && !s->ops->moe_store_route)
+    return unsupported("moe_store_route", s, NO_OP, [&](const cpu::sizer& b) {
+      cpu::check_moe_store_route(b, r, ids_i32, live, table_i32, out_i32);
+    });
+  VV_FORWARD(s, moe_store_route, s, r, ids_i32, live, table_i32, out_i32);
 }
 
 larch_status larch_mmvq_id_mixed(larch_stream* s, const larch_tensor* w_hot, const larch_tensor* w_cold,

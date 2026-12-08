@@ -481,13 +481,18 @@ pub fn recall_with(data_dir: &Path, query: &str, how: Recall) -> Result<Vec<Hit>
 // where people have hundreds of lines
 const WORD_PLACES: usize = 1;
 
+/// The first places of a recall whose names pick the line its last place goes to (`named_first`).
+const HOP_SEEDS: usize = 3;
+
 /// `hits` with the lines that mention a name or role `query` says first (`links::Graph::said`),
 /// `n` places in all, `WORD_PLACES` of them kept for the lines that name no one the query does
 /// and best match its other words ("train" in "which train does my husband take"); for a query
 /// that only names someone, all their lines up to `MAX_RECALL_HITS`. A person's lines go by
 /// those words' rank over every row, then their place in `hits`, then facts before notes, then
-/// newest first. A line `hits` does not have keeps its whole text as its snippet and a score of
-/// 0. Measured in bench/agent/memory-links/README.md.
+/// newest first. Then the last place goes to the line that shares the most names with the first
+/// `HOP_SEEDS`, unless a later place holds such a line or the query lists someone's lines. A line
+/// `hits` does not have keeps its whole text as its snippet and a score of 0. Measured in
+/// bench/agent/memory-links/README.md.
 fn named_first(
     conn: &Connection,
     query: &str,
@@ -507,9 +512,6 @@ fn named_first(
         .collect::<rusqlite::Result<_>>()?;
     let graph = links::Graph::of(rows.iter().map(|r| (r.0.as_str(), r.1, r.2.as_str())));
     let said = graph.said(query);
-    if said.named.is_empty() {
-        return Ok(hits);
-    }
     let at: HashMap<(&str, u32), &Row> = rows.iter().map(|r| ((r.0.as_str(), r.1), r)).collect();
     // Every row the other words find, best first: the top `n` alone would leave a person's
     // other lines in path order, oldest notes first.
@@ -569,6 +571,41 @@ fn named_first(
             said,
         })
     };
+    // A bridge ("how do I contact whoever repaired the boiler"): the line that answers names
+    // someone only the found lines do ("Boiler quote from Tomasz Nowak"), so the best line that
+    // shares a name with the first `HOP_SEEDS` takes the last place, unless a later place holds
+    // such a line already, as a person's own lines do.
+    let hop = |mut out: Vec<Hit>| {
+        if said.all || n < 2 {
+            return out;
+        }
+        let seed = |key: &(String, u32)| {
+            let (source, said) = kind(&key.0, key.1);
+            (out.iter().take(HOP_SEEDS)).position(|h| h.is(&key.0, key.1, source, said))
+        };
+        let plain = |key: &(String, u32)| {
+            let place = hits.iter().position(|h| h.path == key.0 && h.line == key.1);
+            let rank = rank.get(key).copied();
+            (rank.unwrap_or(usize::MAX), place.unwrap_or(usize::MAX))
+        };
+        let near = graph.neighbours(seed, plain);
+        let linked = |h: &Hit| {
+            (near.iter()).any(|(p, l)| {
+                let (source, said) = kind(p, *l);
+                h.is(p, *l, source, said)
+            })
+        };
+        if !out.iter().skip(HOP_SEEDS).any(linked)
+            && let Some(h) = near.first().and_then(|(p, l)| hit(p, *l))
+        {
+            out.truncate(n - 1);
+            out.push(h);
+        }
+        out
+    };
+    if said.named.is_empty() {
+        return Ok(hop(hits.clone()));
+    }
     let names = |p: &str, l: u32| {
         let (source, said) = kind(p, l);
         let probe = Hit {
@@ -612,7 +649,7 @@ fn named_first(
             out.push(h);
         }
     }
-    Ok(out)
+    Ok(hop(out))
 }
 
 /// The first day a fact's body names, of the facts with the lines that best match `event` ("the

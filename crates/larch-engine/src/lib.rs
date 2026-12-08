@@ -7,6 +7,7 @@ mod engine;
 mod fault;
 mod fit;
 pub use fit::DOC_POOL_FRACTION;
+pub use sched::BLOCK_TOKENS;
 pub mod grammar;
 mod guard;
 mod guess;
@@ -1028,6 +1029,11 @@ pub(crate) struct Weights {
     /// 1 by default (the plan for one chat, the rest from what it leaves), `seqs` when
     /// `max_batch_seqs` was set by hand. Other models ignore it.
     pub(crate) asked: Arc<AtomicU32>,
+    /// Whether `asked` is the engine's automatic seat target ([`Engine`]'s demand switch or its
+    /// default), not `max_batch_seqs` set by hand: an automatic target's slots each keep a seat's
+    /// KV beside them ([`fit::seat_context`] from one slot), so a switch never loads slots whose
+    /// chats would only queue on the pool.
+    pub(crate) asked_auto: Arc<AtomicBool>,
     /// The seats fit() reserves decode graphs for (`max_batch_seqs`), 0 when decode_graphs is off
     /// at load: `Loaded::load` sets it before it calls the loader.
     pub(crate) graph_seats: Arc<AtomicU32>,
@@ -1176,6 +1182,7 @@ impl Weights {
             budget: Arc::default(),
             seqs: Arc::default(),
             asked: Arc::default(),
+            asked_auto: Arc::default(),
             graph_seats: Arc::default(),
             ledger: Arc::default(),
             moe,
@@ -1529,6 +1536,7 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
         weights.ledger.clone(),
     );
     let asked = weights.asked.clone();
+    let asked_auto = weights.asked_auto.clone();
     let forced = opts.cpu_expert_layers;
     // The most guessing chats the plan tries: with the count left to the load, as many as an
     // automatic drafter has seats for ([`fit::plan_guessing`] picks), else the count.
@@ -1588,6 +1596,12 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
     // ponytail: shipped profiles for the hybrid MoE targets alone; record one on first use for
     // other models once a static split counts its in-place rows.
     let env = cache_env();
+    // The SSD expert store: its share (LARCH_EXPERT_STORE; unset, Qwen 4 on Metal's default),
+    // read-ahead (LARCH_STORE_AHEAD=1) and the device check (on unless LARCH_STORE_CHECK=0; it
+    // turns read-ahead off).
+    let store_ask = store_share(store_env().as_deref());
+    let store_ahead = std::env::var("LARCH_STORE_AHEAD").is_ok_and(|v| v == "1");
+    let store_check = !std::env::var("LARCH_STORE_CHECK").is_ok_and(|v| v == "0");
     let kv_want = opts.kv_dtype;
     // The most context a seat's chat can reach: the one this load plans, or for a context left to
     // the load or a projector's (both grow past `opts.max_context` after the weights are placed,
@@ -1631,6 +1645,12 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
         let floor = match c.arch.hybrid() {
             true => asked.load(Ordering::Relaxed).clamp(1, cap.max(1)),
             false => 1,
+        };
+        // The slots priced at one context only: a hand-set floor's (they run as asked, queueing on
+        // the pool), never an automatic target's, whose every slot past the first keeps a seat's KV.
+        let priced_from = match asked_auto.load(Ordering::Relaxed) {
+            true => 1,
+            false => floor,
         };
         // A hybrid's seats stop at its state slots, so the buckets past them never capture.
         let seats_of = |slots: u32| {
@@ -1705,8 +1725,14 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
             let covers = covers(n, swing);
             fit::most_state_slots(cap, n, |s| {
                 let window = if grows { u32::MAX } else { max_context };
-                let ctx =
-                    fit::seat_context(&before, c.arch.hybrid(), max_context, window, s, floor);
+                let ctx = fit::seat_context(
+                    &before,
+                    c.arch.hybrid(),
+                    max_context,
+                    window,
+                    s,
+                    priced_from,
+                );
                 match covers {
                     true => {
                         let reserve = reserve(s) + swing + pool.get();
@@ -1751,12 +1777,28 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                       mut slots: u32|
          -> Result<Transformer, Refusal> {
             let (last, t) = (count as usize == experts.len(), t.get());
+            // As the engine's fit after the load (`weights_mapped`): on Metal, a planned map that
+            // fell back to an upload (the wraps failed) keeps the owned headroom, and the
+            // shortfall moves host layers instead of refusing the load after it.
+            let metal = before.backend == larch_kernels::Backend::Metal;
+            let mapped = mapped && (!metal || m.file_mapped());
             let left = scratch_after_load(t.scratch, mtp_weights);
             let covers = covers(count, load_check_need(before.backend, hybrid_moe, tried, 0));
             let stream = pool_checked(covers, last, m.stream_pool_want().0, pool.get());
             let need = |slots: u32| {
                 let beside = kept_beside(&before, left, seats_of(slots), held, last, t.checks);
-                let (ctx, f) = (max_context, fraction);
+                // The plan's own KV price for these slots, so the check after the load never
+                // passes slots on one context's KV that the plan priced a seat each.
+                let window = if grows { u32::MAX } else { max_context };
+                let ctx = fit::seat_context(
+                    &before,
+                    c.arch.hybrid(),
+                    max_context,
+                    window,
+                    slots,
+                    priced_from,
+                );
+                let f = fraction;
                 let need =
                     fit::serving_need(&before, &c, ctx, f, beside, mapped, slots, kv) + stream;
                 load_check_need(before.backend, hybrid_moe, tried, need)
@@ -1800,7 +1842,7 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
             && before.backend != larch_kernels::Backend::Cpu;
         let drafting = drafter.is_some() || mtp;
         let small = (!chunk_set).then_some(seqs_cap + engine::PREFILL_CHUNK_SCRATCH as u32);
-        // A drafter's smaller attempts at `rows` and up to `seats` draft seats, in the order the
+        // The smaller attempts at `rows` (a drafter's also at fewer draft seats), in the order the
         // loops below take them, each the first at no host layer: those that keep the most state
         // slots there first ([`fit::most_slots_first`]).
         let ranked = |swing: u64, seats: u32| {
@@ -1836,7 +1878,8 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                 let on_device = x.bytes.saturating_sub(experts[..n as usize].iter().sum());
                 let taken = on_device + reserve(slots) + load_growth(before.backend);
                 let free = before.vram_free.saturating_sub(taken);
-                let (ctx, mapped) = (max_context.min(c.ctx_train), n == 0);
+                let mapped = n == 0 || fit::host_layers_mapped(&before);
+                let ctx = max_context.min(c.ctx_train);
                 let plan = fit::fit(
                     &before,
                     free,
@@ -1924,6 +1967,125 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
             .map(|h| profile(h, router));
         // A per-expert attempt moved memory, so a fallback's check allows CUDA's free swing too.
         let mut tried = false;
+        // The SSD expert store in place of host layers and the expert cache: one load at no host
+        // layer, the kept experts the profile's most picked where it has counts, and the check after
+        // the load as a whole-layer load's at no host layer. A hand-set host layer count wins.
+        // Unset, Qwen 4 on Metal takes it where whole layers cannot seat every chat
+        // ([`store_default`]), and a default store that does not load gives way to the loads below.
+        // ponytail: the plan before the load still prices every expert on the device, so the store
+        // frees memory for the pool and the drafter only after it; price the store's bytes there
+        // when the store becomes the default for a model that does not fit without it.
+        let store = store_ask.unwrap_or_else(|| {
+            let swing = load_check_need(before.backend, hybrid_moe, false, 0);
+            let seats_all = || layers_for(cap.max(1), swing) == 0;
+            store_default(c.arch, before.backend, seats_all)
+        });
+        if let (Some(m), Some(share), None) = (moe, store, forced) {
+            let attempt = || -> Result<Box<dyn Model>, LoadError> {
+                // The profile beside the model (or a shipped one), which the store also records
+                // into.
+                let base = Histogram::for_load(&header, &c, m, &hist_path, len)
+                    .map(|h| profile(h, router));
+                let counts = base.as_ref().filter(|h| plan_from(Some(h)).is_some());
+                let profiled = counts.is_some();
+                let routed: Vec<bool> = (0..c.n_layers)
+                    .map(|i| (header.tensor(&format!("blk.{i}.ffn_gate_exps.weight"))).is_some())
+                    .collect();
+                let resident = store_resident(&routed, m, share, counts.map(|h| &h.counts[..]));
+                // The split layers' experts: those the store leaves in the file, and all of them.
+                let e = u64::from(m.experts);
+                let (mut left, mut split) = (0u64, 0u64);
+                for (i, r) in resident
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| r.len() < e as usize)
+                {
+                    for p in ["gate", "up", "down"] {
+                        if let Some(t) = header.tensor(&format!("blk.{i}.ffn_{p}_exps.weight")) {
+                            left += t.bytes / e * (e - r.len() as u64);
+                            split += t.bytes;
+                        }
+                    }
+                }
+                let plan = ExpertPlan {
+                    resident,
+                    dynamic: false,
+                    store: true,
+                };
+                let swing = load_check_need(before.backend, hybrid_moe, false, 0);
+                let slots = slots_for(0, swing);
+                host.store(0, Ordering::Relaxed);
+                placed(left, 0, planned, slots);
+                let (rows, host_embed) = (t.get().rows, t.get().host_embed);
+                let mut loaded = match mtp {
+                    true => Transformer::load_cached_mtp(&path, dev, s, rows, &plan),
+                    false => {
+                        let place = Placement::default();
+                        Transformer::load_planned(
+                            &path,
+                            dev,
+                            s,
+                            rows,
+                            place,
+                            Some(&plan),
+                            host_embed,
+                        )
+                    }
+                }?;
+                loaded.set_store_ahead(store_ahead);
+                // Without the check the store steps on the host, as before.
+                let checked = store_check && {
+                    let on = loaded.set_store_check(dev, true);
+                    if let Err(e) = on {
+                        eprintln!(
+                            "larch: the store's device check is off ({e}): it steps on the host"
+                        );
+                    }
+                    on.is_ok()
+                };
+                // The store counts its own picks into the profile beside the model, so the next
+                // load keeps the experts this one picked most (the expert cache records only host
+                // layers).
+                let base = base.unwrap_or_else(|| Histogram::uniform(len, c.n_layers, m.experts));
+                if let Err(e) = loaded.record_store_routes(hist_path.clone(), base) {
+                    eprintln!("larch_expert_store_profile,{e:?}");
+                }
+                // On the device: the weights less the split layers' experts, and the store buffer.
+                placed(
+                    split.saturating_sub(loaded.store_bytes()),
+                    0,
+                    planned,
+                    slots,
+                );
+                if diagnostics {
+                    eprintln!(
+                        "larch_expert_store_plan,{share},{left},{},{},{},{}",
+                        loaded.store_bytes(),
+                        u8::from(profiled),
+                        u8::from(store_ahead),
+                        u8::from(checked)
+                    );
+                }
+                let tag = "larch_expert_store_load";
+                settle(loaded, tag, 0, true, planned, false, slots)
+                    .map(|m| Box::new(m) as Box<dyn Model>)
+                    .map_err(|r| r.0)
+            };
+            match attempt() {
+                // The store's memory is free again: the loads below check what is left. A default
+                // store gives way on any failure (its reader, link or profile too): nobody asked
+                // for it, and the loads below fail on their own where the fault is not the store's.
+                Err(LoadError::DoesNotFit { need, have }) if store_ask.is_none() => {
+                    eprintln!("larch: the expert store does not fit ({need} > {have} bytes)");
+                    tried = true;
+                }
+                Err(e) if store_ask.is_none() => {
+                    eprintln!("larch: the expert store did not load ({e:?}): loading without it");
+                    tried = true;
+                }
+                got => return got,
+            }
+        }
         if let (Some(m), Some(hist)) = (moe, plan_from(start.as_ref())) {
             let dynamic = cache == Some(true);
             // Only dynamic residency records (see `cache`), so only it has a route log.
@@ -1985,7 +2147,11 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                     (e / u64::from(m.experts)) * (u64::from(m.experts) - r.len() as u64)
                 });
                 placed(on_host.sum(), split as u32, true, slots);
-                let plan = ExpertPlan { resident, dynamic };
+                let plan = ExpertPlan {
+                    resident,
+                    dynamic,
+                    store: false,
+                };
                 // Its prompt chunks read the cold experts in place from the pool's crossover.
                 let place = Placement {
                     stream_rows: stream_rows_for(&before),
@@ -2068,11 +2234,12 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                 false => Transformer::load_planned(&path, dev, s, rows, place, None, host_embed),
             }
             .map_err(unknown)?;
+            let mapped = layers == 0 || fit::host_layers_mapped(&before);
             let mut m = settle(
                 m,
                 "larch_host_experts_load",
                 layers,
-                layers == 0,
+                mapped,
                 planned,
                 tried,
                 slots,
@@ -2087,9 +2254,10 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
             }
             Ok(m)
         };
-        // A host layer costs a drafter its speed-up, so its smaller attempts come first, each at no
-        // host layer and through the check after its load, the most state slots first. The startup
-        // terms' refusal stands for their first load in the fallback, which plans with them again.
+        // A host layer costs a drafter its speed-up and any load a fifth of decode, so the smaller
+        // attempts come first, each at no host layer and through the check after its load, the
+        // most state slots first. The startup terms' refusal stands for their first load in the
+        // fallback, which plans with them again.
         let mut refused = None;
         for (rows, draft_seats) in ranked(swing, first.draft_seats)? {
             t.set(terms(rows, draft_seats as usize, true)?);
@@ -2101,9 +2269,12 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                 Err((LoadError::DoesNotFit { .. }, _)) => {}
                 Ok(m) if t.get() != first => {
                     let chunk = rows.saturating_sub(seqs_cap);
-                    eprintln!(
-                        "larch_drafter_fit,chunk={chunk},draft_seats={draft_seats},host_layers=0"
-                    );
+                    let tag = if drafting {
+                        "larch_drafter_fit"
+                    } else {
+                        "larch_chunk_fit"
+                    };
+                    eprintln!("{tag},chunk={chunk},draft_seats={draft_seats},host_layers=0");
                     return Ok(Box::new(m));
                 }
                 r => return r.map(|m| Box::new(m) as Box<dyn Model>).map_err(|r| r.0),
@@ -2199,11 +2370,78 @@ fn expert_cache(v: Option<&str>, default: bool) -> Option<bool> {
     }
 }
 
+/// LARCH_EXPERT_STORE (`v`): the share of each MoE layer's routed experts that the SSD expert
+/// store keeps in memory ([`ExpertPlan::store`]), in (0, 1]; 1 keeps them all (no store layer).
+/// `None` when unset ([`store_default`] decides); `Some(None)`, no store, for `0`, `off` or any
+/// other value (with a warning).
+fn store_share(v: Option<&str>) -> Option<Option<f64>> {
+    let v = v?;
+    Some(match v.trim() {
+        "0" | "off" => None,
+        t => match t.parse::<f64>() {
+            Ok(f) if f > 0.0 && f <= 1.0 => Some(f),
+            _ => {
+                eprintln!(
+                    "larch: LARCH_EXPERT_STORE={v} is not a share in (0, 1]: no expert store"
+                );
+                None
+            }
+        },
+    })
+}
+
+/// The store's share where LARCH_EXPERT_STORE is unset, which only Qwen 4 on Metal takes, and
+/// only where whole layers cannot seat every chat. On the 24 GB M5 (7 Dec 2026, drafter off,
+/// context 4096, with the device check) m18 at 0.8 ran 62.25 tok/s at 4 chats against 45.74
+/// without the store, whose 2 state slots kept chats waiting, and 30.65 against 31.93 at 1 chat.
+/// The hybrid MoE target (q36) ran 9-14% slower with it at 1, 4 and 8 chats, so it loads without.
+// ponytail: one share; revisit with a share that follows free memory once a Mac between 24 GB and
+// one that seats every chat is measured.
+const STORE_DEFAULT_SHARE: f64 = 0.8;
+
+/// The store a load of `arch` on `backend` takes where LARCH_EXPERT_STORE is unset: none where
+/// `seats_all` (the whole model on the device seats every chat), whose store would only cost the
+/// 1-chat loss above.
+fn store_default(
+    arch: larch_model::Arch,
+    backend: larch_kernels::Backend,
+    seats_all: impl FnOnce() -> bool,
+) -> Option<f64> {
+    let on = arch == larch_model::Arch::Qwen4 && backend == larch_kernels::Backend::Metal;
+    (on && !seats_all()).then_some(STORE_DEFAULT_SHARE)
+}
+
+/// The store's kept experts per layer: every one of a layer without routed experts (`routed[i]`
+/// false), else `share` of them, at least the routed count, the most picked by `counts` (a
+/// profile's, layer-major) first, ties and a layer without counts by number; each list ascending.
+fn store_resident(routed: &[bool], m: MoeCfg, share: f64, counts: Option<&[u64]>) -> Vec<Vec<u32>> {
+    let e = m.experts;
+    let keep = ((share * f64::from(e)).ceil() as u32).clamp(m.used.min(e), e) as usize;
+    (routed.iter().enumerate())
+        .map(|(i, &r)| {
+            let mut order: Vec<u32> = (0..e).collect();
+            if !r {
+                return order;
+            }
+            let at = i * e as usize;
+            if let Some(c) = counts.and_then(|c| c.get(at..at + e as usize)) {
+                order.sort_by_key(|&x| std::cmp::Reverse(c[x as usize])); // stable: ties by number
+            }
+            order.truncate(keep);
+            order.sort_unstable();
+            order
+        })
+        .collect()
+}
+
 #[cfg(test)]
 thread_local! {
     /// Stands a value in for LARCH_EXPERT_CACHE (`Some(None)`: unset), and a profile in for the
     /// shipped ones (its model's router id and histogram bytes).
     static FAKE_CACHE: std::cell::Cell<Option<Option<&'static str>>> =
+        const { std::cell::Cell::new(None) };
+    /// Stands a value in for LARCH_EXPERT_STORE (`Some(None)`: unset).
+    static FAKE_STORE: std::cell::Cell<Option<Option<&'static str>>> =
         const { std::cell::Cell::new(None) };
     static FAKE_PROFILE: std::cell::RefCell<Option<(u64, Vec<u8>)>> =
         const { std::cell::RefCell::new(None) };
@@ -2222,6 +2460,15 @@ fn cache_env() -> Option<String> {
         return v.map(str::to_owned);
     }
     std::env::var("LARCH_EXPERT_CACHE").ok()
+}
+
+/// LARCH_EXPERT_STORE, as the loader reads it.
+fn store_env() -> Option<String> {
+    #[cfg(test)]
+    if let Some(v) = FAKE_STORE.get() {
+        return v.map(str::to_owned);
+    }
+    std::env::var("LARCH_EXPERT_STORE").ok()
 }
 
 /// Routing profiles that ship with larch, each for the model it was recorded on: that model's
@@ -3683,6 +3930,66 @@ mod tests {
         }
         assert_eq!(expert_cache(None, true), Some(false), "unset, on CUDA");
         assert_eq!(expert_cache(None, false), None, "unset, elsewhere");
+    }
+
+    /// LARCH_EXPERT_STORE takes a share in (0, 1]; 0, off and anything else load without the
+    /// store, and unset leaves it to the default.
+    #[test]
+    fn the_expert_store_takes_a_share() {
+        use super::store_share;
+        assert_eq!(store_share(None), None);
+        assert_eq!(store_share(Some("0.8")), Some(Some(0.8)));
+        assert_eq!(store_share(Some(" 1 ")), Some(Some(1.0)));
+        for off in ["0", "off", "", "-0.5", "1.5", "NaN", "all"] {
+            assert_eq!(store_share(Some(off)), Some(None), "{off:?}");
+        }
+    }
+
+    /// Unset, only Qwen 4 on Metal loads with the store, and only where whole layers cannot seat
+    /// every chat.
+    #[test]
+    fn only_qwen4_on_metal_takes_the_store_by_default() {
+        use larch_kernels::Backend::{Cpu, Cuda, Metal};
+        use larch_model::Arch::{Qwen3Moe, Qwen4, Qwen35Moe};
+        assert_eq!(super::store_default(Qwen4, Metal, || false), Some(0.8));
+        // Room for every chat with every expert on the device: no store.
+        assert_eq!(super::store_default(Qwen4, Metal, || true), None);
+        for (arch, backend) in [
+            (Qwen35Moe, Metal),
+            (Qwen3Moe, Metal),
+            (Qwen4, Cuda),
+            (Qwen4, Cpu),
+        ] {
+            assert_eq!(
+                super::store_default(arch, backend, || false),
+                None,
+                "{arch:?} on {backend:?}"
+            );
+        }
+    }
+
+    /// The store keeps a layer's most picked experts, at least the routed count, ascending; a
+    /// layer without counts keeps the lowest-numbered, and one without routed experts all of them.
+    #[test]
+    fn the_expert_store_keeps_the_most_picked_experts() {
+        use super::store_resident;
+        let m = larch_model::MoeCfg {
+            experts: 8,
+            used: 2,
+            ffn: 4,
+        };
+        // Layer 0 counted (expert 5 most, then 1 and 6 tied, then 2), layer 1 all zero.
+        let mut counts = vec![0u64; 3 * 8];
+        counts[..8].copy_from_slice(&[0, 7, 3, 0, 0, 9, 7, 1]);
+        let routed = [true, true, false];
+        let kept = store_resident(&routed, m, 0.5, Some(&counts));
+        assert_eq!(kept[0], [1, 2, 5, 6]);
+        assert_eq!(kept[1], [0, 1, 2, 3]);
+        assert_eq!(kept[2], (0..8).collect::<Vec<u32>>());
+        // At least the routed count, at most every expert; no profile keeps by number.
+        assert_eq!(store_resident(&routed, m, 0.01, None)[0], [0, 1]);
+        assert_eq!(store_resident(&routed, m, 1.0, Some(&counts))[0].len(), 8);
+        assert_eq!(store_resident(&routed, m, 0.3, Some(&counts))[0], [1, 5, 6]);
     }
 
     /// The shipped profiles parse as their model's histograms (the hybrid MoE target: 40 layers of
