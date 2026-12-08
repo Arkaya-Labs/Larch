@@ -2357,15 +2357,17 @@ static int store_route(const side& x, bool must) {
 // Two store route calls that share a link run in stream order as their host sees them: Qwen 4's history pages route a
 // layer's K and then its V (larch-model qsa_pages.rs), and the host answers the V call with the copies it staged for
 // the K call, so the V call must not ask before the K call ends. Here the host holds call A's answer for 20 ms, and
-// call B (next on the stream, its bound bytes disjoint from A's) must not ask before that answer. Metal's concurrent
-// encoder once ran the two side by side.
+// call B (next on the stream, its bound bytes disjoint from A's: its own slots buffer, ids and outputs in a third)
+// must not ask before that answer. Metal's concurrent encoder once ran the two side by side.
 static int store_route_order(const side& x, bool must) {
   const std::string name = "store route order";
   const uint32_t max_picks = 1, max_copies = 1, experts = 4, value_a = 1u << 8, value_b = 2u << 8;
   const uint64_t header = (LARCH_STORE_COPIES_AT(max_picks) + max_copies * sizeof(larch_store_copy) + 255) / 256 * 256;
   // Link memory: A's header, B's header, A's table, B's table.
   const uint64_t o_b = header, o_ta = 2 * header, o_tb = o_ta + 256, link_all = o_tb + 256;
-  larch_buffer *link = nullptr, *staging = nullptr, *d = nullptr;
+  // d: the ids and both outputs; each call writes its own slots buffer, so the two share no written bytes outside
+  // the link.
+  larch_buffer *link = nullptr, *staging = nullptr, *d = nullptr, *slots_a = nullptr, *slots_b = nullptr;
   void *lh = nullptr, *sh = nullptr;
   const larch_status la = larch_buffer_alloc_link(x.dev, link_all, &link, &lh);
   if (la == LARCH_ERR_UNSUPPORTED && !must) {
@@ -2374,7 +2376,8 @@ static int store_route_order(const side& x, bool must) {
   }
   int wrong = 0;
   bool ok = la == LARCH_OK && larch_buffer_alloc_link(x.dev, 256, &staging, &sh) == LARCH_OK &&
-            larch_buffer_alloc(x.dev, 1024, &d) == LARCH_OK;
+            larch_buffer_alloc(x.dev, 1024, &d) == LARCH_OK && larch_buffer_alloc(x.dev, 256, &slots_a) == LARCH_OK &&
+            larch_buffer_alloc(x.dev, 256, &slots_b) == LARCH_OK;
   uint8_t* const lb = static_cast<uint8_t*>(lh);
   const auto word = [lb](uint64_t at, uint64_t i) {
     return std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(lb + at + 4 * i));
@@ -2419,9 +2422,9 @@ static int store_route_order(const side& x, bool must) {
   const larch_tensor ids = i32(d, 0, 1), out_a = i32(d, 256, 1), out_b = i32(d, 512, 1);
   const larch_tensor table_a = {link, o_ta, LARCH_I32, 1, {experts}, {1}},
                      table_b = {link, o_tb, LARCH_I32, 1, {experts}, {1}};
-  larch_store_route a{link, staging, d, 0, max_picks, max_copies, value_a, 1u << 30};
+  larch_store_route a{link, staging, slots_a, 0, max_picks, max_copies, value_a, 1u << 30};
   larch_store_route b = a;
-  b.off = o_b, b.value = value_b;
+  b.slots = slots_b, b.off = o_b, b.value = value_b;
   const int32_t pick = 1;
   int32_t got_a = -1, got_b = -1;
   larch_status st = ok ? larch_upload(x.s, d, 0, &pick, 4) : LARCH_ERR_INVALID_ARG;
@@ -2441,7 +2444,7 @@ static int store_route_order(const side& x, bool must) {
                  got_a, got_b, word(0, 2).load(), word(o_b, 2).load(), larch_last_error(x.dev));
     ++wrong;
   }
-  for (larch_buffer* buf : {d, link, staging})
+  for (larch_buffer* buf : {d, slots_a, slots_b, link, staging})
     if (buf) larch_buffer_free(buf);
   return wrong;
 }
