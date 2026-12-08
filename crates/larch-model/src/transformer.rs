@@ -3880,8 +3880,9 @@ impl Transformer {
     /// part (mmvq_id over the layer's slots, the ids remapped and the host experts' weights 0)
     /// joins the residual x here when a host part follows; the host's part (one row per (row,
     /// slot), its f32 outputs summed per row in slot order and rounded to f16 once) is then the
-    /// output, the scratch t. Qwen 4, whose residual is not x, sums both into the output. A row's bytes depend on the residency only: a part that has none of
-    /// its experts adds an exact 0, and the host part runs per pair at any batch ([`HOST_ROWS`]).
+    /// output, the scratch t. Qwen 4, whose residual is not x, sums both into the output. A row's
+    /// bytes depend on the residency only: a part that has none of its experts adds an exact 0, and
+    /// the host part runs per pair at any batch ([`HOST_ROWS`]).
     /// `count` is [`host_experts`](Self::host_experts)'.
     // ponytail: Metal's mmvq_id groups from 4 pairs per slot of the compact table, so its device
     // part can round otherwise than the row alone (and a check step's 3-row slices stop holding
