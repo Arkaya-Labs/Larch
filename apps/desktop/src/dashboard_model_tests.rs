@@ -11,8 +11,8 @@ use larch_app::contract::{
 };
 
 use super::{
-    FIRST_RUN, Figure, Model, Month, PAYEE_MAX, Panel, Problem, SourceRow, State, Status, Stop,
-    TileKind, View, clean, counts, coverage_line,
+    FIRST_RUN, Figure, HomeLine, Model, Month, PAYEE_MAX, Panel, Problem, SourceRow, State, Status,
+    Stop, TileKind, View, clean, counts, coverage_line,
 };
 
 fn d(y: i32, m: u32, day: u32) -> NaiveDate {
@@ -908,11 +908,16 @@ fn the_months_read_from_the_core_keep_those_with_something_in_them() {
     model.show(d(2026, 9, 1));
     model.read(&read);
     assert_eq!(model.title().as_deref(), Some("September 2026"));
-    // Its panel closes: the figures may have moved.
+    // Its panel closes: the figures may have moved. The keyboard stays on its stop.
     model.show(d(2026, 11, 1));
     model.select(Figure::Bill(0));
     model.read(&read);
     assert_eq!(model.open(), None);
+    assert_eq!(model.cursor(), Some(Stop::Figure(Figure::Bill(0))));
+    // November gone, the read shows the newest, October (kept though empty), with no stop yet.
+    model.read(&read[2..]);
+    assert_eq!(model.title().as_deref(), Some("October 2026"));
+    assert_eq!(model.cursor(), None);
 }
 
 #[test]
@@ -967,4 +972,135 @@ fn a_month_read_from_the_core_asks_it_for_the_lines_behind_a_figure() {
         panel.none,
         "Its lines could not be read: The dashboard changed since this figure was shown."
     );
+}
+
+/// Home's card on Dec 8, 2026, over `months`, with `sources` added.
+fn headline(months: &[LedgerSummary], sources: Vec<DashboardSource>) -> Option<super::Headline> {
+    let mut model = Model::default();
+    model.set_sources(sources);
+    model.read(months);
+    model.headline(d(2026, 12, 8))
+}
+
+/// The card's lines as (label, words).
+fn said(h: &super::Headline) -> Vec<(&str, &str)> {
+    h.lines.iter().map(|l| (l.label, l.text.as_str())).collect()
+}
+
+#[test]
+fn homes_month_card_is_hidden_without_a_source_or_a_month() {
+    let (november, _) = november();
+    let months = std::slice::from_ref(&november);
+    // The demo's model before its seed, and the live one before the core lists the sources.
+    assert_eq!(Model::default().headline(d(2026, 12, 8)), None);
+    // No source added: hidden, whatever the ledger still holds.
+    assert_eq!(headline(months, vec![]), None);
+    // A source, and no month made yet.
+    let mut model = Model::default();
+    model.set_sources(two_sources());
+    assert_eq!(model.headline(d(2026, 12, 8)), None);
+    model.set(d(2026, 12, 1), Month::Loading);
+    assert_eq!(model.headline(d(2026, 12, 8)), None);
+    // A month after today is not this month's headline.
+    let mut later = november.clone();
+    later.month = d(2027, 1, 1);
+    assert_eq!(headline(&[later], two_sources()), None);
+}
+
+#[test]
+fn homes_month_card_says_spend_bills_and_price_changes_for_none_one_and_many() {
+    // One bill, one price change; November is the newest month made on Dec 8, so it is named.
+    let (mut nov, _) = november();
+    let h = headline(std::slice::from_ref(&nov), two_sources()).unwrap();
+    assert_eq!(h.eyebrow, "November 2026");
+    assert_eq!(h.failed, None);
+    assert_eq!(
+        said(&h),
+        [
+            ("Spent", "$1,995.39"),
+            ("Bills", "1 bill due in 30 days · $84.20"),
+            ("Price changes", "1 price change"),
+        ]
+    );
+    // Each line links to its section: the tile, the first bill, the first price change.
+    let to: Vec<_> = h.lines.iter().map(|l| l.to).collect();
+    assert_eq!(
+        to,
+        [
+            Some(Stop::Figure(Figure::Tile(TileKind::Spent))),
+            Some(Stop::Figure(Figure::Bill(0))),
+            Some(Stop::Figure(Figure::PriceChange(0))),
+        ]
+    );
+    // Many.
+    let mut bill = nov.bills[0].clone();
+    bill.payee = "Brightline Fiber".into();
+    bill.amount = money("$65.00");
+    nov.bills.push(bill.clone());
+    bill.payee = "Northern Valley Water".into();
+    bill.amount = money("$58.12");
+    nov.bills.push(bill);
+    let mut change = nov.price_changes[0].clone();
+    change.payee = "Streamly".into();
+    nov.price_changes.push(change);
+    let h = headline(std::slice::from_ref(&nov), two_sources()).unwrap();
+    assert_eq!(
+        &said(&h)[1..],
+        [
+            ("Bills", "3 bills due in 30 days · $207.32"),
+            ("Price changes", "2 price changes"),
+        ]
+    );
+    // None: this month, read and empty, is "This month"; the bills line still links to its tile.
+    let mut december = empty_month();
+    december.month = d(2026, 12, 1);
+    december.as_of = d(2026, 12, 8);
+    december.coverage.read = 4;
+    let h = headline(&[december], two_sources()).unwrap();
+    assert_eq!(h.eyebrow, "This month");
+    assert_eq!(
+        h.lines,
+        [
+            HomeLine {
+                label: "Spent",
+                text: "Nothing spent".into(),
+                to: Some(Stop::Figure(Figure::Tile(TileKind::Spent))),
+            },
+            HomeLine {
+                label: "Bills",
+                text: "No bills due in 30 days".into(),
+                to: Some(Stop::Figure(Figure::Tile(TileKind::Bills))),
+            },
+            HomeLine {
+                label: "Price changes",
+                text: "No price changes".into(),
+                to: None,
+            },
+        ]
+    );
+}
+
+#[test]
+fn homes_month_card_says_why_a_month_failed_and_links_land_on_their_stop() {
+    let mut model = Model::default();
+    model.set_sources(two_sources());
+    model.set(
+        d(2026, 12, 1),
+        Month::Failed("the ledger file is locked.".into()),
+    );
+    let h = model.headline(d(2026, 12, 8)).unwrap();
+    assert_eq!(h.eyebrow, "This month");
+    assert_eq!(h.failed.as_deref(), Some("the ledger file is locked."));
+    assert!(h.lines.is_empty());
+    // A link shows its month with the keyboard on its stop; a stop the month lacks is none.
+    let (november, entries) = november();
+    model.ready(&november, &entries);
+    model.go_to(d(2026, 11, 1), Some(Stop::Figure(Figure::Bill(0))));
+    assert_eq!(model.title().as_deref(), Some("November 2026"));
+    assert_eq!(model.cursor(), Some(Stop::Figure(Figure::Bill(0))));
+    model.go_to(d(2026, 11, 1), Some(Stop::Figure(Figure::Bill(7))));
+    assert_eq!(model.cursor(), None);
+    // A month the page does not know changes nothing.
+    model.go_to(d(2025, 1, 1), None);
+    assert_eq!(model.title().as_deref(), Some("November 2026"));
 }

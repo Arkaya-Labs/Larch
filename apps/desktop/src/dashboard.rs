@@ -821,6 +821,16 @@ pub fn load(s: &mut Ecl, cx: &mut Context<Ecl>) {
     if s.core.is_none() {
         return;
     }
+    read(s, cx);
+    s.mcp_refresh(cx);
+}
+
+/// Reads the sources added and the months from the core: what the page and Home's card show.
+/// Under `--demo` there is no core, and nothing is read.
+pub fn read(s: &mut Ecl, cx: &mut Context<Ecl>) {
+    if s.core.is_none() {
+        return;
+    }
     if s.dashboard.title().is_none() {
         s.dashboard.set(this_month(), Month::Loading);
     }
@@ -830,7 +840,57 @@ pub fn load(s: &mut Ecl, cx: &mut Context<Ecl>) {
         |s, v, _| s.dashboard.set_sources(v),
     );
     read_months(s, cx);
-    s.mcp_refresh(cx);
+}
+
+/// Home's "This month" card: the month's spending, the bills due and the price changes, each a
+/// link to its section of the page. None without a source, or before a month is made.
+pub fn home_card(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Option<Div> {
+    let h = s.dashboard.headline(Local::now().date_naive())?;
+    let month = h.month;
+    let link = |i: usize, label: &str, text: String, to: Option<Stop>, cx: &mut Context<Ecl>| {
+        div()
+            .id(gpui::ElementId::Name(format!("home-month-{i}").into()))
+            .flex()
+            .flex_col()
+            .gap(u(4.))
+            .flex_1()
+            .min_w(u(180.))
+            .px(u(14.))
+            .py(u(10.))
+            .rounded(u(10.))
+            .cursor_pointer()
+            .hover(|st| st.bg(fade(th.accent, 0.06)))
+            .child(eyebrow(th, label.to_owned()))
+            .child(
+                div()
+                    .text_size(u(15.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(text),
+            )
+            .on_click(cx.listener(move |s, _, w, cx| {
+                s.go(Page::Dashboard, cx);
+                s.dashboard.go_to(month, to);
+                w.focus(&s.dash_focus);
+                reveal(s);
+                cx.notify();
+            }))
+    };
+    let mut card = card(th).gap(u(6.)).child(eyebrow(th, h.eyebrow.clone()));
+    if let Some(why) = h.failed {
+        card = card.child(link(
+            0,
+            "Dashboard",
+            format!("Could not be shown: {why}"),
+            None,
+            cx,
+        ));
+    }
+    let lines: Vec<_> = (h.lines.into_iter().enumerate())
+        .map(|(i, l)| link(i, l.label, l.text, l.to, cx))
+        .collect();
+    Some(card.when(!lines.is_empty(), |d| {
+        d.child(div().flex().flex_wrap().gap(u(8.)).children(lines))
+    }))
 }
 
 /// Reads this month and the ones before it (`MONTHS`) from the ledger. A month that cannot be

@@ -618,6 +618,31 @@ pub struct Added {
     pub path: String,
 }
 
+/// Home's "This month" card: the dashboard's headline, each line a link to its section.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Headline {
+    /// The month the figures are for.
+    pub month: NaiveDate,
+    /// "This month", or the month's name when the newest month made is an earlier one.
+    pub eyebrow: String,
+    /// Spent, bills due, price changes; none when the month could not be made.
+    pub lines: Vec<HomeLine>,
+    /// Why the month could not be made, in the ledger's words.
+    pub failed: Option<String>,
+}
+
+/// A line of Home's card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HomeLine {
+    /// "Spent", "Bills", "Price changes".
+    pub label: &'static str,
+    /// The figure in words: "$2,412.18", "1 bill due in 30 days · $84.20", "No price changes".
+    pub text: String,
+    /// The Dashboard's stop the link puts the keyboard on, and scrolls to; none when the section
+    /// has nothing to stop on.
+    pub to: Option<Stop>,
+}
+
 /// What the page shows.
 #[derive(Clone, Copy, Debug)]
 pub enum State<'a> {
@@ -718,10 +743,13 @@ impl Model {
     /// Sets the shown month and the ones around it from the core's `summaries`, read just now
     /// for this month and those before it. A month with nothing read in it is left out, unless
     /// it is the newest; the month shown stays shown when it is still there, and otherwise the
-    /// newest with figures (or the newest) is.
+    /// newest with figures (or the newest) is. The open panel closes, as the figures may have
+    /// moved; the keyboard stays where it was if the month shown still has that stop (a link from
+    /// Home's card put it there just before the page read the months).
     pub fn read(&mut self, summaries: &[LedgerSummary]) {
         let newest = summaries.iter().map(|s| first_day(s.month)).max();
         let was = self.shown;
+        let cursor = self.cursor;
         self.months.clear();
         self.shown = None;
         self.forget_figures();
@@ -737,9 +765,7 @@ impl Model {
         self.shown = (was.filter(|m| self.months.contains_key(m)))
             .or_else(|| self.months.keys().rev().find(figures).copied())
             .or(newest);
-        if was != self.shown {
-            self.cursor = None;
-        }
+        self.cursor = cursor.filter(|c| was == self.shown && self.stops().contains(c));
     }
 
     /// Sets the sources added, as the core listed them.
@@ -790,6 +816,81 @@ impl Model {
                 "Once Larch has read your statements, bills and receipts, each month's spending \
                  shows here, with the line every number came from.",
             ),
+        }
+    }
+
+    /// Home's card on `today`: the newest month made by then (this month, once the ledger is
+    /// read), or why it could not be made. None without a source added, and while nothing is made
+    /// yet. Under `--demo` the sample sources and months stand in.
+    pub fn headline(&self, today: NaiveDate) -> Option<Headline> {
+        if !self.sources.as_ref().is_some_and(|v| !v.is_empty()) {
+            return None;
+        }
+        let this = first_day(today);
+        let (&month, state) =
+            (self.months.range(..=this).rev()).find(|(_, m)| !matches!(m, Month::Loading))?;
+        let eyebrow = if month == this {
+            "This month".to_owned()
+        } else {
+            title(month)
+        };
+        let view = match state {
+            Month::Ready(v) => v,
+            Month::Failed(why) => {
+                return Some(Headline {
+                    month,
+                    eyebrow,
+                    lines: vec![],
+                    failed: Some(clean(why)),
+                });
+            }
+            Month::Loading => return None,
+        };
+        let tile = |k: TileKind| (view.tiles.iter()).find(|t| t.figure == Figure::Tile(k));
+        let spent = tile(TileKind::Spent).map_or_else(String::new, |t| t.values.join(", "));
+        let first = |rows: &[Row]| rows.first().map(|r| Stop::Figure(r.figure));
+        let due = format!("due in {DUE_WITHIN_DAYS} days");
+        let bills = match view.bills.len() {
+            0 => format!("No bills {due}"),
+            n => format!(
+                "{} {due} · {}",
+                count(n, "bill", "bills"),
+                tile(TileKind::Bills).map_or_else(String::new, |t| t.values.join(", "))
+            ),
+        };
+        let changes = match view.price_changes.len() {
+            0 => "No price changes".to_owned(),
+            n => count(n, "price change", "price changes"),
+        };
+        Some(Headline {
+            month,
+            eyebrow,
+            lines: vec![
+                HomeLine {
+                    label: "Spent",
+                    text: spent,
+                    to: Some(Stop::Figure(Figure::Tile(TileKind::Spent))),
+                },
+                HomeLine {
+                    label: "Bills",
+                    text: bills,
+                    to: first(&view.bills).or(Some(Stop::Figure(Figure::Tile(TileKind::Bills)))),
+                },
+                HomeLine {
+                    label: "Price changes",
+                    text: changes,
+                    to: first(&view.price_changes),
+                },
+            ],
+            failed: None,
+        })
+    }
+
+    /// Shows `month` with the keyboard on `to`, when the month has that stop: where a link from
+    /// Home's card lands.
+    pub fn go_to(&mut self, month: NaiveDate, to: Option<Stop>) {
+        if self.show(month) {
+            self.cursor = to.filter(|t| self.stops().contains(t));
         }
     }
 

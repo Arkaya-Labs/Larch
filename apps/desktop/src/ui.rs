@@ -1104,6 +1104,8 @@ impl Ecl {
         } else {
             s.refresh(cx);
             s.load_memory(cx);
+            // Home's This month card.
+            crate::dashboard::read(&mut s, cx);
             // From the start, not from the Tasks page's first visit: until then the workflow
             // service was never hosted, so schedules did not run and nothing told the user.
             s.task_watch = true;
@@ -3941,6 +3943,9 @@ impl Ecl {
         if p == Page::Dashboard {
             crate::dashboard::load(self, cx);
         }
+        if p == Page::Home {
+            crate::dashboard::read(self, cx);
+        }
         if p == Page::Tasks {
             crate::tasks::refresh(self, cx);
             crate::tasks::poll(self.task_poll, cx);
@@ -5091,6 +5096,8 @@ impl Ecl {
         let first = (self.core.is_some() && !self.autoload && self.models.is_empty())
             .then(|| crate::pages::first_model(self, th, cx));
         let needs = self.needs_card(th, cx);
+        // The dashboard's headline, apart from Needs you: its count means approvals alone.
+        let month = crate::dashboard::home_card(self, th, cx);
         let cont = self.continue_card(th, cx);
         let still = self.still();
         let sub = match (self.model_state(), self.model_name()) {
@@ -5137,6 +5144,7 @@ impl Ecl {
                     .child(self.composer_el(th, cx))
                     .children(first)
                     .children(needs)
+                    .children(month)
                     .child(
                         div()
                             .flex()
