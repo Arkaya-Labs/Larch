@@ -424,7 +424,7 @@ fn open(path: &Path) -> Result<(BufReader<File>, DraftShape), LoadError> {
         vocab,
         eps: float("attention.layer_norm_rms_epsilon")?,
         rope_base: float("rope.freq_base")?,
-        block: block as u32,
+        block: draft_rows(block as u32, v2.is_some()),
         mask_token,
         fc: find("fc.weight", &[d, taps * d])?,
         hidden_norm: find("hidden_norm.weight", &[d])?,
@@ -1456,6 +1456,26 @@ fn draft_vocab(vocab: i64, anchor: u32, before: &[u32]) -> i64 {
     }
 }
 
+/// LARCH_DRAFT_ROWS=n (2 up to the trained block): a DFlash2 draft runs the first n rows of its
+/// trained block a pass, the anchor and n - 1 guesses, as Splash does (8 of a block of 16:
+/// SPLASH_DRAFT_QUERY_ROWS; its loader: "the block it was trained to fill ... of which a cycle drafts
+/// the first"). Its weights have no part of the block's length, but its block rows see each other,
+/// so the guesses differ from the whole block's: a measuring switch until a run shows what it costs
+/// in kept guesses. Unset, or a draft without DFlash2's parts: the trained block.
+fn draft_rows(trained: u32, v2: bool) -> u32 {
+    static N: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let n = N.get_or_init(|| std::env::var("LARCH_DRAFT_ROWS").ok()?.parse().ok());
+    cut_rows(trained, v2, *n)
+}
+
+/// [`draft_rows`] for the rows `asked`.
+fn cut_rows(trained: u32, v2: bool, asked: Option<u32>) -> u32 {
+    match (asked, v2) {
+        (Some(n), true) => n.clamp(2, trained),
+        _ => trained,
+    }
+}
+
 fn draft_tile() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARCH_DRAFT_TILE").is_ok_and(|v| v == "1"))
@@ -1687,6 +1707,17 @@ fn tree(
 
 #[cfg(test)]
 mod tests {
+    /// LARCH_DRAFT_ROWS cuts a DFlash2 block to its first rows, never past the trained block or
+    /// under the anchor and one guess; a DFlash (v1) block keeps its rows.
+    #[test]
+    fn draft_rows_cut_only_a_dflash2_block() {
+        assert_eq!(cut_rows(16, true, Some(8)), 8);
+        assert_eq!(cut_rows(16, true, Some(40)), 16);
+        assert_eq!(cut_rows(16, true, Some(1)), 2);
+        assert_eq!(cut_rows(16, true, None), 16);
+        assert_eq!(cut_rows(16, false, Some(8)), 16);
+    }
+
     use super::*;
 
     /// The subset holds while the anchor and the 63 tokens before it lie below it or among the
