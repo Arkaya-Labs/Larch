@@ -20,6 +20,7 @@ static larch_device* dev;
 static larch_stream* st;
 static bool gpu = false;
 static bool any_refusal = false;  // a GPU that may refuse any fused call (see the header comment)
+static bool metal = false;        // Metal runs the written form (ABI 6) and may not refuse it
 static std::vector<larch_buffer*> owned;
 static rng g(7);
 
@@ -218,6 +219,7 @@ static void moe_down_written(larch_dtype dt, int64_t rows) {
   const larch_tensor want = random(LARCH_F16, {rows, D}), got = copy(want);
   const larch_status u = larch_mmvq_id(st, &dw, &act, &id, nullptr, &wt, &want);
   const larch_status f = larch_fused_moe_down(st, &dw, &act, &id, &wt, nullptr, nullptr, nullptr, &got);
+  CHECK(!metal || f == LARCH_OK, "%s: Metal must run the written form, not refuse it (%d)", name.c_str(), int(f));
   judge(name, f, u, fetch(want), fetch(got));
   if (rows <= 16) {
     const larch_tensor sw = random(dt, {D, SF}), sa = random(LARCH_F16, {rows, SF});
@@ -528,6 +530,7 @@ int main() {
       return 1;
     }
     any_refusal = props.backend != LARCH_BACKEND_CUDA || props.arch_code == 86 || props.arch_code == 89;
+    metal = props.backend == LARCH_BACKEND_METAL;
   }
   for (const larch_dtype t : QUANTS)
     for (const int64_t r : ROWS) moe_gate_up(t, t, r);

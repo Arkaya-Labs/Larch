@@ -190,6 +190,12 @@ static inline u32 st_splits(u32 n, u32 k, u32 cores) {
 #define MMVQ1_SG 2
 #define MMVQ1_NR 2
 #define MMVQ1N_C 4  // columns per simdgroup of mmvq_id1n (experts under 4 blocks wide)
+/// mmvq at 1 row for Q8_0 (ops.metal mmvq1_q8_0): MMVQ1_Q8_SG simdgroups a threadgroup and MMVQ1_Q8_NR columns a
+/// simdgroup. From k MMVQ1_Q8_SPLIT_K, as llama.cpp's kernel_mul_mv_q8_0_f32, the threadgroup's simdgroups share
+/// its MMVQ1_Q8_NR columns and split k; below it each simdgroup takes its own.
+#define MMVQ1_Q8_SG 4
+#define MMVQ1_Q8_NR 2
+#define MMVQ1_Q8_SPLIT_K 512
 
 /// Attention's shape limits, shared so host dispatch and kernel layout agree: one simdgroup serves up to
 /// ATTN_GROUP q heads of a kv head, each lane holds 2 chunks of 4 dims per head, and the split-K reduce
@@ -229,7 +235,7 @@ struct attn_args {
 #define GDN_SG 4          // simdgroups per gdn threadgroup
 #define GDN_WIDE_ROWS 32  // gdn rows a sequence, on average, up to which each simdgroup takes one state row
 #define GDN_MAX_HD 256
-#define GDN_MAX_TAPS 8
+#define GDN_MAX_TAPS 10  // Qwen 4's n-gram conv: 4 taps at dilation 3, the gaps zero
 struct gdn_args {
   u64 in_rs, out_rs, w_rs, alpha_rs, beta_rs, dt_rs, a_rs, slots_rs, lens_rs, snaps_rs, state_rs;
   u32 seqs, channels, taps, k_heads, v_heads, hd, has_snaps;
@@ -266,6 +272,56 @@ struct sample_row {
   u32 penalty_window;
 };
 
+/// Qwen 4 (qwen4.metal). hc_norm and ple_gate: a threadgroup a (row, stream) of d elements; hc_mix: thread (i, row)
+/// sums the hc streams; hc_post: thread (column of hc d, row), inject f32 (inj_f32) or f16.
+struct hc_args {
+  u64 x_rs, y_rs, z_rs, out_rs;
+  u32 d, hc, inj_f32;
+  float eps;
+};
+struct ple_args {
+  u64 x_rs, key_rs, value_rs, wk_rs, wq_rs, wc_rs, out_rs;
+  u32 d;
+  float eps;
+};
+
+/// qsa_write and qsa_pool: an index pool head of hd f16 (k and v rows idx_rs bytes apart, n_slots of them), blocks of
+/// `block` slots, the raw, pooled and out rows and the slots' strides; qsa_pool's w (f32 [hd], w_rs apart) and eps.
+#define QSA_MAX_HD 1024
+struct qsa_kv_args {
+  u64 idx_rs, raw_rs, pooled_rs, slots_rs, w_rs, out_rs;
+  u32 hd, block, n_slots, has_raw, has_pooled;
+  float eps;
+};
+
+/// qsa_attn's block picks (vv_qsa_score, vv_qsa_select): the index query [rows, ih, ihd] and pooled keys (pooled_rs
+/// apart); the block table and either spans (has_start) or decode lengths. Rows [row0, row0 + the grid's) of a pass;
+/// scores max_nb a row and top picked blocks a row in scratch.
+#define QSA_THREADS 256
+#define QSA_MAX_IQ 2048  // index heads x index head_dim
+struct qsa_args {
+  u64 iq_rs, pooled_rs, table_rs, start_rs, lens_rs;
+  u32 seqs, ih, ihd, block, top, block_tokens, max_nb, row0, has_start;
+  u32 sel_words;  // with has_sel, vv_qsa_select also sets a sparse row's picked blocks as bits, sel_words words a row
+  u32 has_sel;
+  float iscale;  // each index head's score weight, 1/sqrt(ihd) (llama.cpp's lightning indexer head weights)
+};
+/// vv_qsa_split (ops.metal): attention's split-K args (prefill: spans), then the picks: positions a block, top picked
+/// blocks a row from row row0 of the pass. A row of n positions takes min(a.splits, max(16, n / QSA_SPLIT_POS))
+/// shares: vv_attn_split's at 16 splits or fewer, and past 16 a share of half its positions (32 shares took m18's
+/// 2,051 positions in 74 us a layer, M5, 6 Dec).
+#define QSA_SPLIT_POS 64
+struct qsa_split_args {
+  attn_args a;
+  u32 block, top, row0;
+};
+/// vv_qsa_paged_nax256 (attn_full_nax.metal): attn_paged_nax's args, then its mask's: each q row's picked blocks in
+/// sel_rs bytes of bits (vv_qsa_select's), the pooled block and the top blocks a sparse row keeps.
+struct qsa_nax_args {
+  attn_args a;
+  u64 sel_rs;
+  u32 block, top;
+};
 /// Inkling 2's entries (larch.h ABI 6, inkling.metal). f32_* flags pick a tensor's f32 form over f16.
 /// softcap and loop_gate: thread (column, row); rs as each tensor's row stride.
 struct softcap_args {

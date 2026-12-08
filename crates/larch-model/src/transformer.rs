@@ -1132,41 +1132,67 @@ fn halves(mut spans: Vec<(u64, u64)>, len: u64) -> Option<(u64, u64)> {
     Some((lower, upper))
 }
 
-/// Where a map of `len` bytes holding the tensors `spans` (file start, end) leaves out the tensor
-/// `gap`: the page after the last tensor before it, and the page of the first after it. `None` when
-/// no tensor lies on one side of it, one overlaps it, or the two pages meet.
-fn around(spans: &[(u64, u64)], len: u64, gap: (u64, u64)) -> Option<[std::ops::Range<u64>; 2]> {
-    let others = || spans.iter().filter(|&&t| t != gap);
-    if others().any(|t| t.0 < gap.1 && gap.0 < t.1) {
-        return None;
+/// Where a map of `len` bytes holding the tensors `spans` (file start, end) leaves out the tensors
+/// `gaps`: each cuts from the page after the last other tensor before it (or, with none, from its
+/// own first page: the header's) to the page of the first other tensor after it, or to the map's
+/// end where none follows. Cuts that meet or overlap (two tables side by side) merge; a gap whose
+/// pages meet stays in the map. `None` when another tensor overlaps a gap, or a cut takes the
+/// file's first page: the first range is the weights buffer, where a tensor sits at its file offset.
+fn around(
+    spans: &[(u64, u64)],
+    len: u64,
+    gaps: &[(u64, u64)],
+) -> Option<Vec<std::ops::Range<u64>>> {
+    let others = || spans.iter().filter(|t| !gaps.contains(t));
+    let mut cuts = Vec::new();
+    for &gap in gaps {
+        if others().any(|t| t.0 < gap.1 && gap.0 < t.1) {
+            return None;
+        }
+        let lower = (others().filter(|t| t.1 <= gap.0).map(|t| t.1).max())
+            .map_or(gap.0 / PAGE * PAGE, |e| e.div_ceil(PAGE) * PAGE)
+            .min(len);
+        let upper =
+            (others().filter(|t| t.0 >= gap.1).map(|t| t.0).min()).map_or(len, |u| u / PAGE * PAGE);
+        if lower < upper {
+            cuts.push(lower..upper);
+        }
     }
-    let lower = others().filter(|t| t.1 <= gap.0).map(|t| t.1).max()?;
-    let upper = others().filter(|t| t.0 >= gap.1).map(|t| t.0).min()?;
-    let (lower, upper) = ((lower.div_ceil(PAGE) * PAGE).min(len), upper / PAGE * PAGE);
-    (lower < upper).then_some([0..lower, upper..len])
+    cuts.sort_unstable_by_key(|c| c.start);
+    let mut ranges = Vec::new();
+    let mut at = 0;
+    for c in cuts {
+        if c.start > at {
+            ranges.push(at..c.start);
+        }
+        at = at.max(c.end);
+    }
+    if at < len {
+        ranges.push(at..len);
+    }
+    ranges
+        .first()
+        .is_some_and(|r| r.start == 0)
+        .then_some(ranges)
 }
 
 /// A mapped load's buffers: the first wrap, then each later one with its file start.
 type Wraps = (Buffer, Vec<(Buffer, u64)>);
 
-/// The file map's first `len` bytes, holding the tensors `spans`, as wraps: one, or with `gap` (a
-/// host embedding's table) two around it ([`around`]); one past maxBufferLength splits at
-/// [`halves`]. A tensor at file offset `o` sits at `o - u` in the wrap that starts at `u`, the last
-/// that starts at or before it. `None` when a wrap still fails with Oom, the backend wraps nothing,
-/// or `gap` has no tensor on both sides: the upload decides.
+/// The file map's first `len` bytes, holding the tensors `spans`, as wraps: one, or around `gaps`
+/// (a host embedding's table, Qwen 4's n-gram table) one per range between them ([`around`]); one
+/// past maxBufferLength splits at [`halves`]. A tensor at file offset `o` sits at `o - u` in the
+/// wrap that starts at `u`, the last that starts at or before it. `None` when a wrap still fails
+/// with Oom, the backend wraps nothing, or [`around`] finds no ranges: the upload decides.
 pub(crate) fn wrap_map(
     dev: &Device,
     map: &Mmap,
     spans: &[(u64, u64)],
     len: u64,
-    gap: Option<(u64, u64)>,
+    gaps: &[(u64, u64)],
 ) -> Result<Option<Wraps>, LoadError> {
-    let ranges = match gap {
-        None => std::iter::once(0..len).collect(),
-        Some(gap) => match around(spans, len, gap) {
-            Some(r) => r.to_vec(),
-            None => return Ok(None),
-        },
+    let Some(ranges) = around(spans, len, gaps) else {
+        return Ok(None);
     };
     let wrap = |r: std::ops::Range<u64>| match Buffer::wrap_host(dev, map, r) {
         Ok(b) => Ok(Some(b)),
@@ -1877,18 +1903,29 @@ impl Transformer {
         // step's rows from the map, so the GPU's working set leaves it out as llama.cpp's does.
         let gap = (g.tensor("token_embd.weight").filter(|_| host_embed))
             .map(|t| (g.data_offset + t.offset, g.data_offset + t.offset + t.bytes));
-        let mut embd_map = None;
+        // Qwen 4's n-gram table stays in the map, outside every wrap: its own map reads a few rows a
+        // step, so the GPU's working set leaves it out as llama.cpp's does.
+        let table = (g.tensor("per_layer_token_embd.weight").filter(|_| q4))
+            .map(|t| (g.data_offset + t.offset, g.data_offset + t.offset + t.bytes));
+        // Whole host layers' routed experts, by file offset: a mapped load wraps around them as
+        // well and copies them from the map to the CPU device, so moving a layer to the host
+        // leaves the rest of the weights the file's clean pages (and the mapped headroom). A split
+        // layer's slot tables and the prefill stream pool place them by the upload's layout, so
+        // those load as uploads.
+        let wraps_host = host.is_empty() || (plan.is_none() && place.stream_rows == 0);
+        let host_gaps = host
+            .iter()
+            .map(|&(o, b)| (g.data_offset + o, g.data_offset + o + b));
+        let gaps: Vec<(u64, u64)> = gap.into_iter().chain(table).chain(host_gaps).collect();
+        let mut file_map = None;
         // A split model's parts are not one map: its load uploads.
         let mapped = match f.get_ref().file().map(Mmap::map) {
             // Where the wraps fail, or there is none, the upload loads or, past the limit, reports
             // DoesNotFit after the tensors are validated.
-            // Qwen 4's n-gram table stays in the map, outside any wrap.
-            Some(Ok(map))
-                if map.bytes() == len && g.data_offset % 32 == 0 && host.is_empty() && !q4 =>
-            {
-                let wraps = wrap_map(dev, &map, &spans, end, gap)?;
-                if wraps.is_some() && gap.is_some() {
-                    embd_map = Some(map);
+            Some(Ok(map)) if map.bytes() == len && g.data_offset % 32 == 0 && wraps_host => {
+                let wraps = wrap_map(dev, &map, &spans, end, &gaps)?;
+                if wraps.is_some() {
+                    file_map = Some(map);
                 }
                 wraps
             }
@@ -1898,8 +1935,10 @@ impl Transformer {
         let file_mapped = mapped.is_some();
         let base = if file_mapped { g.data_offset } else { 0 };
         // What the weights buffer leaves out, by data-section offset: the host experts and, on an
-        // upload, the side-only floats (the side buffer reads them from the file) and a host
-        // embedding's table.
+        // upload, the side-only floats (the side buffer reads them from the file), a host
+        // embedding's table and Qwen 4's n-gram table (10.7 GiB on the 35B), which its own map
+        // reads a few rows a step. A mapped load keeps every tensor at its file offset, the
+        // tables and the host experts in the gaps between its wraps.
         let embd = g
             .tensor("token_embd.weight")
             .filter(|_| host_embed)
@@ -1908,11 +1947,11 @@ impl Transformer {
         if mapped.is_none() {
             gone.extend(side_only(&g, &cfg).map(|t| (t.offset, t.bytes)));
             gone.extend(embd);
+            gone.extend(
+                (g.tensor("per_layer_token_embd.weight").filter(|_| q4))
+                    .map(|t| (t.offset, t.bytes)),
+            );
         }
-        // Qwen 4's n-gram table (10.7 GiB on the 35B) is read a few rows a step from the map.
-        gone.extend(
-            (g.tensor("per_layer_token_embd.weight").filter(|_| q4)).map(|t| (t.offset, t.bytes)),
-        );
         gone.sort_unstable();
         if let Some(w) = gone.windows(2).find(|w| w[0].0 + w[0].1 > w[1].0) {
             return Err(LoadError::BadGguf(code::TENSOR, g.data_offset + w[1].0));
@@ -1935,7 +1974,11 @@ impl Transformer {
             if gone.iter().any(|&(o, b)| t.offset < o + b && o < end) {
                 return Err(LoadError::BadGguf(code::TENSOR, g.data_offset + t.offset));
             }
-            Ok(t.offset - sum_before(&gone, t.offset))
+            // A mapped load's gone bytes are only host experts, in the gaps between its wraps.
+            match file_mapped {
+                true => Ok(t.offset),
+                false => Ok(t.offset - sum_before(&gone, t.offset)),
+            }
         };
 
         let find = |name: &str, shape: &[i64]| -> Result<Option<W>, LoadError> {
@@ -1964,8 +2007,10 @@ impl Transformer {
                     (s, shape.len())
                 }
             };
-            // A host embedding's offset is in its own table, never the map's.
-            let base = match name == "token_embd.weight" && embd.is_some() {
+            // A host embedding's offset is in its own table, a host expert's among the host
+            // experts, never the map's.
+            let own = name == "token_embd.weight" && embd.is_some();
+            let base = match own || host_names.iter().any(|h| h == name) {
                 true => 0,
                 false => base,
             };
@@ -2286,16 +2331,80 @@ impl Transformer {
         let alloc =
             |bytes: u64| Buffer::alloc(dev, bytes.max(1)).map_err(|e| fit_err(dev, bytes, e));
         let r = max_rows as i64;
-        let mut host_experts = None;
         let mut host_embd = None;
         // Each host tensor's (file start, bytes, offset in the host experts' weights).
         let mut host_at: Vec<(u64, u64, u64)> = Vec::new();
         let mut cache_dev = None;
+        let host_bytes: u64 = host.iter().map(|r| r.1).sum();
+        // The CPU device of the host experts and of an uploaded host embedding (a mapped one
+        // gathers its rows from the map on its own).
+        let cpu = match host.is_empty() && (embd.is_none() || file_mapped) {
+            true => None,
+            false => {
+                let cpu = Device::open(CPU_COMPUTE).map_err(backend)?;
+                // Beside a GPU only: a CPU backend's host layers have no driver to spare.
+                if s.device().props().map_err(backend)?.backend != Backend::Cpu {
+                    let logical = std::thread::available_parallelism().map_or(1, |n| n.get());
+                    cpu.set_threads(beside_gpu_threads(logical))
+                        .map_err(backend)?;
+                }
+                Some(cpu)
+            }
+        };
+        let on_cpu = || cpu.as_ref().ok_or(backend(KError::InvalidArg));
+        let calloc = |bytes: u64| {
+            let cpu = on_cpu()?;
+            Buffer::alloc(cpu, bytes.max(1)).map_err(|e| fit_err(cpu, bytes, e))
+        };
+        let cstream = || Stream::new(on_cpu()?).map_err(backend);
+        let he = match moe.filter(|_| !host.is_empty()) {
+            None => None,
+            Some(m) => {
+                let (k, cols) = (i64::from(m.used), i64::from(m.used) * i64::from(m.ffn));
+                let cbuf = |t: DType, cols: i64| calloc(t.bytes((r * cols) as u64));
+                // A split layer's host experts take each (row, slot) they get as a row,
+                // and return its weighted f32 output for the host to sum.
+                let split = !tables.is_empty();
+                let (held, out) = match split {
+                    true => (held_len, cbuf(DType::F32, k * d)?),
+                    false => (host_bytes, cbuf(DType::F16, d)?),
+                };
+                // Where the pool may stream them, in host memory the GPU copies from at
+                // full speed (page-locked: 57 against 22 GB/s through the file map and
+                // the staging on a 5070 Ti); plain memory where the device has none.
+                // As the pool below asks (no expert-cache plan, no split layer), and for
+                // a static split, whose decode rows read the cold experts in place.
+                let pool = place.stream_rows > 0 && plan.is_none() && !split;
+                let pinned = match pool || (split && !dynamic) {
+                    false => None,
+                    true => match Buffer::alloc_host(s.device(), held) {
+                        Ok(b) => Some(b),
+                        Err(KError::Unsupported | KError::Oom) => None,
+                        Err(e) => return Err(backend(e)),
+                    },
+                };
+                Some(HostExperts {
+                    weights: pinned.map_or_else(|| calloc(held), Ok)?,
+                    h: cbuf(DType::F16, if split { k * d } else { d })?,
+                    route: cbuf(DType::F32, 2 * k)?,
+                    gate: cbuf(DType::F16, cols)?,
+                    up: cbuf(DType::F16, cols)?,
+                    act: cbuf(DType::F16, cols)?,
+                    out,
+                    staging: Mutex::new(vec![
+                        0;
+                        (DType::F32.bytes((2 * r * k) as u64) + DType::F16.bytes((r * d) as u64))
+                            as usize
+                    ]),
+                    s: cstream()?,
+                })
+            }
+        };
         let (weights, hi) = match mapped {
             Some(b) => {
                 // A mapped table ([`MapRows`]): `max_rows` rows on the CPU device and on the GPU
                 // (1.9 MB at the hybrid MoE target's 2,112 rows), not the 218 MB table.
-                if let (Some(map), Some((off, _))) = (embd_map.take(), embd) {
+                if let (Some(map), Some((off, _))) = (file_map.clone(), embd) {
                     let cpu = Device::open(CPU_COMPUTE).map_err(backend)?;
                     let calloc = |bytes: u64| {
                         Buffer::alloc(&cpu, bytes.max(1)).map_err(|e| fit_err(&cpu, bytes, e))
@@ -2325,12 +2434,22 @@ impl Transformer {
                         primed: Cell::new(None),
                     });
                 }
+                // The host experts in file order, where `place_of` puts them, read through the map.
+                if let (Some(he), Some(map)) = (&he, &file_map) {
+                    let mut cpu_at = 0;
+                    for &(start, bytes) in &host {
+                        let at = g.data_offset + start;
+                        (he.s.upload_map(&he.weights, cpu_at, map, at..at + bytes))
+                            .map_err(backend)?;
+                        host_at.push((start, bytes, cpu_at));
+                        cpu_at += bytes;
+                    }
+                }
                 b
             }
             None => {
                 // As the map: a built-in drafter's layers at the file's end are not uploaded.
                 let data_len = end.saturating_sub(g.data_offset);
-                let host_bytes: u64 = host.iter().map(|r| r.1).sum();
                 if gone.last().is_some_and(|l| l.0 + l.1 > data_len) {
                     return Err(LoadError::BadGguf(code::TENSOR, len));
                 }
@@ -2385,70 +2504,6 @@ impl Transformer {
                     }
                     Ok::<(), LoadError>(())
                 };
-                let cpu = match host.is_empty() && embd.is_none() {
-                    true => None,
-                    false => {
-                        let cpu = Device::open(CPU_COMPUTE).map_err(backend)?;
-                        // Beside a GPU only: a CPU backend's host layers have no driver to spare.
-                        if s.device().props().map_err(backend)?.backend != Backend::Cpu {
-                            let logical =
-                                std::thread::available_parallelism().map_or(1, |n| n.get());
-                            cpu.set_threads(beside_gpu_threads(logical))
-                                .map_err(backend)?;
-                        }
-                        Some(cpu)
-                    }
-                };
-                let on_cpu = || cpu.as_ref().ok_or(backend(KError::InvalidArg));
-                let calloc = |bytes: u64| {
-                    let cpu = on_cpu()?;
-                    Buffer::alloc(cpu, bytes.max(1)).map_err(|e| fit_err(cpu, bytes, e))
-                };
-                let cstream = || Stream::new(on_cpu()?).map_err(backend);
-                let he = match moe.filter(|_| !host.is_empty()) {
-                    None => None,
-                    Some(m) => {
-                        let (k, cols) = (i64::from(m.used), i64::from(m.used) * i64::from(m.ffn));
-                        let cbuf = |t: DType, cols: i64| calloc(t.bytes((r * cols) as u64));
-                        // A split layer's host experts take each (row, slot) they get as a row,
-                        // and return its weighted f32 output for the host to sum.
-                        let split = !tables.is_empty();
-                        let (held, out) = match split {
-                            true => (held_len, cbuf(DType::F32, k * d)?),
-                            false => (host_bytes, cbuf(DType::F16, d)?),
-                        };
-                        // Where the pool may stream them, in host memory the GPU copies from at
-                        // full speed (page-locked: 57 against 22 GB/s through the file map and
-                        // the staging on a 5070 Ti); plain memory where the device has none.
-                        // As the pool below asks (no expert-cache plan, no split layer), and for
-                        // a static split, whose decode rows read the cold experts in place.
-                        let pool = place.stream_rows > 0 && plan.is_none() && !split;
-                        let pinned = match pool || (split && !dynamic) {
-                            false => None,
-                            true => match Buffer::alloc_host(s.device(), held) {
-                                Ok(b) => Some(b),
-                                Err(KError::Unsupported | KError::Oom) => None,
-                                Err(e) => return Err(backend(e)),
-                            },
-                        };
-                        Some(HostExperts {
-                            weights: pinned.map_or_else(|| calloc(held), Ok)?,
-                            h: cbuf(DType::F16, if split { k * d } else { d })?,
-                            route: cbuf(DType::F32, 2 * k)?,
-                            gate: cbuf(DType::F16, cols)?,
-                            up: cbuf(DType::F16, cols)?,
-                            act: cbuf(DType::F16, cols)?,
-                            out,
-                            staging: Mutex::new(vec![
-                                0;
-                                (DType::F32.bytes((2 * r * k) as u64)
-                                    + DType::F16.bytes((r * d) as u64))
-                                    as usize
-                            ]),
-                            s: cstream()?,
-                        })
-                    }
-                };
                 let he_embd = embd
                     .map(|(_, bytes)| {
                         Ok::<_, LoadError>(HostEmbed {
@@ -2502,11 +2557,11 @@ impl Transformer {
                 }
                 copy(at, data_len - at, s, &gpu, gpu_at)?;
                 cache_dev = slots;
-                host_experts = he;
                 host_embd = he_embd;
                 (weights, hi)
             }
         };
+        let mut host_experts = he;
         // ponytail: a split layer stays on the CPU path: the pool would come out of the resident set the
         // plan just filled, and one mmvq_id reads one buffer, so a row's experts would need two passes
         // and the split path's f32 sum. Stream its host experts if the expert cache becomes the default.
@@ -5047,25 +5102,91 @@ mod tests {
 
     /// A map around a host embedding's table ends at the page after the tensor before it and starts
     /// at the page of the tensor after it, as the q36 file lays them out (the head, its norm, then
-    /// the table); none where the table is first or last, a tensor overlaps it or the pages meet.
+    /// the table); none where the table takes the file's first page or a tensor overlaps it.
     #[test]
     fn a_map_wraps_around_the_host_table() {
         let (head, norm, table, blk) =
             ((100, 9000), (9000, 9100), (9216, 60_000), (60_000, 90_000));
         let spans = [head, norm, table, blk];
-        let [lo, hi] = around(&spans, 98_304, table).unwrap();
+        let r = around(&spans, 98_304, &[table]).unwrap();
+        let [lo, hi] = [r[0].clone(), r[1].clone()];
         assert_eq!((lo.clone(), hi.clone()), (0..PAGE, 49_152..98_304));
         assert!(lo.end >= norm.1 && hi.start <= blk.0 && hi.start % PAGE == 0);
-        assert!(around(&[table, blk], 98_304, table).is_none(), "first");
-        assert!(around(&[head, table], 98_304, table).is_none(), "last");
+        assert!(around(&[table, blk], 98_304, &[table]).is_none(), "first");
+        // Last: the map ends before it.
+        assert_eq!(
+            around(&[head, table], 98_304, &[table]),
+            Some(std::iter::once(0..PAGE).collect()),
+            "last"
+        );
         assert!(
-            around(&[head, (9000, 9300), table, blk], 98_304, table).is_none(),
+            around(&[head, (9000, 9300), table, blk], 98_304, &[table]).is_none(),
             "overlap"
         );
+        // First after a header past a page: the first range holds the header alone.
+        let first = (40_000, 100_000);
+        assert_eq!(
+            around(&[first, (100_000, 130_000)], 131_072, &[first]),
+            Some(vec![0..32_768, 98_304..131_072]),
+            "first after the header"
+        );
+        // The pages meet: no cut, the map keeps the table.
         let small = (9216, 20_000);
-        assert!(
-            around(&[head, small, (20_000, 30_000)], 32_768, small).is_none(),
+        assert_eq!(
+            around(&[head, small, (20_000, 30_000)], 32_768, &[small]),
+            Some(std::iter::once(0..32_768).collect()),
             "pages meet"
+        );
+        assert_eq!(
+            around(&spans, 98_304, &[]),
+            Some(std::iter::once(0..98_304).collect()),
+            "no gap"
+        );
+    }
+
+    /// Qwen 4 on a Mac: the map leaves out both the host embedding's table and the n-gram table,
+    /// in either order in the file, and every other tensor lies whole in one range.
+    #[test]
+    fn a_map_wraps_around_two_tables() {
+        let (head, embd, mid, ngram, blk) = (
+            (100, 9000),
+            (9216, 60_000),
+            (60_000, 70_000),
+            (81_920, 200_000),
+            (200_000, 230_000),
+        );
+        let spans = [head, embd, mid, ngram, blk];
+        for gaps in [[embd, ngram], [ngram, embd]] {
+            let r = around(&spans, 245_760, &gaps).unwrap();
+            assert_eq!(
+                r,
+                vec![0..PAGE, 49_152..81_920, 196_608..245_760],
+                "{gaps:?}"
+            );
+            for t in [head, mid, blk] {
+                assert!(
+                    r.iter().any(|r| r.start <= t.0 && t.1 <= r.end),
+                    "{t:?} in {r:?}"
+                );
+            }
+        }
+        // The n-gram table last: the map ends before it.
+        let r = around(&[head, embd, mid, ngram], 200_000, &[embd, ngram]).unwrap();
+        assert_eq!(r, vec![0..PAGE, 49_152..81_920]);
+        // Side by side, in either order: one cut.
+        let (embd, ngram) = ((9216, 60_000), (60_000, 200_000));
+        for (a, b) in [(embd, ngram), ((9216, 150_000), (150_000, 200_000))] {
+            let spans = [head, a, b, blk];
+            for gaps in [[a, b], [b, a]] {
+                let r = around(&spans, 245_760, &gaps);
+                assert_eq!(r, Some(vec![0..PAGE, 196_608..245_760]), "{gaps:?}");
+            }
+        }
+        // Side by side and first after the header.
+        let (a, b, blk) = ((40_000, 100_000), (100_000, 200_000), (200_000, 230_000));
+        assert_eq!(
+            around(&[a, b, blk], 245_760, &[a, b]),
+            Some(vec![0..32_768, 196_608..245_760])
         );
     }
 

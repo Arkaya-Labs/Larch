@@ -22,10 +22,12 @@ Other files name llama.cpp as the basis they were written after:
 `crates/larch-model/src/tokenizer.rs` ports llama.cpp's byte-level BPE and SPM
 tokenizers, and the Metal mat-vec kernels in `kernels/src/metal/ops.metal` follow
 `ggml-metal.metal`'s `kernel_mul_mv_q4_K_f32`, `_q5_K_f32`, `_q6_K_f32`,
-`mul_mv_ext`, `mul_mv_mma` and `kernel_mul_mm`. The terms below apply to any
+`kernel_mul_mv_q8_0_f32` (the one-row Q8_0 kernels `vv_mmvq1_q8_0` and
+`vv_mmvq1_q8_0_split`), `mul_mv_ext`, `mul_mv_mma` and `kernel_mul_mm`. The terms below apply to any
 material in them that is derived from llama.cpp.
 
 Source: https://github.com/ggml-org/llama.cpp/tree/c479922ac520a08969b4c1dc154d7bbb3c386d85/ggml/src/ggml-cuda
+Metal source: https://github.com/ggml-org/llama.cpp/blob/c479922ac520a08969b4c1dc154d7bbb3c386d85/ggml/src/ggml-metal/ggml-metal.metal
 License: https://github.com/ggml-org/llama.cpp/blob/c479922ac520a08969b4c1dc154d7bbb3c386d85/LICENSE
 
 ```text
