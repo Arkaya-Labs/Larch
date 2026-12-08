@@ -738,7 +738,9 @@ impl Pages {
                 let route = 2 * rank + half;
                 let (header, table) = w.at[route];
                 let sh = &on.shared;
-                let value = next_value(sh.last[route].load(Ordering::Relaxed));
+                // A prompt step queues a call a group, all before the device runs the first.
+                let before = sh.last[route].load(Ordering::Relaxed);
+                let value = next_value(before);
                 sh.last[route].store(value, Ordering::Release);
                 sh.wake();
                 let entries =
@@ -754,9 +756,8 @@ impl Pages {
                     spin: SPIN,
                 };
                 if let Err(e) = ops::moe_store_route(s, &call, &picks, n as u32, &entries, out) {
-                    // Nothing ran: the call is the answering thread's no more.
-                    sh.last[route]
-                        .store(sh.counted[route].load(Ordering::Acquire), Ordering::Release);
+                    // Nothing ran: the call is the answering thread's no more (those before it are).
+                    sh.last[route].store(before, Ordering::Release);
                     return Err(e);
                 }
             }
@@ -1075,20 +1076,25 @@ impl Answerer {
             let (mut busy, mut progress) = (false, false);
             for r in 0..routes {
                 let last = self.shared.last[r].load(Ordering::Acquire);
-                if last == self.shared.counted[r].load(Ordering::Relaxed) {
+                let counted = self.shared.counted[r].load(Ordering::Relaxed);
+                if last == counted {
                     continue;
                 }
                 busy = true;
                 let w = self.header(r);
                 let shared = Arc::clone(&self.shared);
                 let link = &shared.link;
+                // The device runs a route's calls in order, so an ask or an end past the last
+                // counted call is the call in flight's, though later ones may be queued.
                 let ask = link.load(w + store_link::ASK, Ordering::Acquire);
                 if ask != link.load(w + store_link::ANSWER, Ordering::Relaxed) {
-                    self.answer(r, ask, last);
+                    let live = in_flight(counted, last, ask & !0xff);
+                    self.answer(r, ask, live);
                     progress = true;
                 }
-                if link.load(w + store_link::ROUTED, Ordering::Acquire) == last {
-                    self.count(r, last);
+                let routed = link.load(w + store_link::ROUTED, Ordering::Acquire);
+                if in_flight(counted, last, routed) {
+                    self.count(r, routed);
                     progress = true;
                 }
             }
@@ -1125,15 +1131,15 @@ impl Answerer {
         }
     }
 
-    /// Answers route `r`'s ask `ask` (its call `last` in flight), or on a failure sets
-    /// `HOST_FAILED`. An ask of an older call, or one after a failure, gets no copies.
-    fn answer(&mut self, r: usize, ask: u32, last: u32) {
+    /// Answers route `r`'s ask `ask` of a call in flight (`live`), or on a failure sets
+    /// `HOST_FAILED`. An ask of no call in flight, or one after a failure, gets no copies.
+    fn answer(&mut self, r: usize, ask: u32, live: bool) {
         let w = self.header(r);
         let shared = Arc::clone(&self.shared);
         let link = &shared.link;
         let failed = link.load(w + store_link::STATUS, Ordering::Acquire) != 0;
         let begun = Instant::now();
-        let copies = match (ask & !0xff) != last || failed {
+        let copies = match !live || failed {
             true => Ok(0),
             false if r.is_multiple_of(2) => self.stage_k(r),
             false => self.stage_v(r),
@@ -1317,7 +1323,8 @@ impl Answerer {
         Ok(n as u32)
     }
 
-    /// Counts route `r`'s call `last`, which the device ended: a K route's picks mark their cells
+    /// Counts route `r`'s calls up to `last`, the latest the device ended: a K route's picks (of the
+    /// latest call whose picks the link still holds) mark their cells
     /// picked and count as picks.
     fn count(&mut self, r: usize, last: u32) {
         if r.is_multiple_of(2) {
@@ -1347,9 +1354,37 @@ impl Answerer {
     }
 }
 
+/// Whether call value `v` ([`next_value`]) comes after `from` and not after `to`: a call issued
+/// since `from` was counted, where `to` is the latest issued.
+fn in_flight(from: u32, to: u32, v: u32) -> bool {
+    let after = |a: u32, b: u32| (b.wrapping_sub(a) as i32) > 0;
+    v != 0 && after(from, v) && !after(to, v)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A prompt step queues a route's calls for every group before the device runs the first, so
+    /// an ask of any call after the last counted one is in flight, through the values' wrap.
+    #[test]
+    fn every_queued_call_is_in_flight() {
+        let calls = |from: u32, n: usize| {
+            std::iter::successors(Some(from), |&v| Some(next_value(v)))
+                .skip(1)
+                .take(n)
+                .collect::<Vec<_>>()
+        };
+        for from in [0, 256, u32::MAX - 255 - 512] {
+            let c = calls(from, 4);
+            let last = c[3];
+            assert!(c.iter().all(|&v| in_flight(from, last, v)), "{from}: {c:?}");
+            assert!(!in_flight(from, last, from) && !in_flight(from, last, next_value(last)));
+            assert!(!in_flight(from, last, 0) && !in_flight(last, last, last));
+            // One counted: the first is no longer in flight, the rest are.
+            assert!(!in_flight(c[0], last, c[0]) && in_flight(c[0], last, c[1]));
+        }
+    }
 
     #[test]
     fn the_switch_reads_its_settings() {

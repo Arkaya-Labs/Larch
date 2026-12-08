@@ -1020,9 +1020,21 @@ fn qwen4_refuses_a_budget_of_part_blocks() {
 /// and after). The decode rows run on a cache of 2 cells (one block), so most picks evict; the
 /// prompt chunk's, once the cache holds every ghost. The pages are every third pool block, so a
 /// window of pages written together has gaps, and their ghost ids go in another order than they.
+/// On the CPU reference, and on a Metal GPU where there is one.
 #[test]
 fn qwen4_history_pages_give_the_in_memory_logits() {
-    let dev = Device::open(CPU).unwrap();
+    let metal = Device::open(0)
+        .ok()
+        .filter(|d| d.props().unwrap().backend == larch_kernels::Backend::Metal);
+    for dev in [Some(Device::open(CPU).unwrap()), metal]
+        .into_iter()
+        .flatten()
+    {
+        history_pages_on(&dev);
+    }
+}
+
+fn history_pages_on(dev: &Device) {
     let path = std::env::temp_dir().join(format!("larch-q4-pages-{}.gguf", std::process::id()));
     std::fs::write(&path, tiny::qwen4(7, 2 * tiny::IDX_BLOCK)).unwrap();
     let prompt = tokens(200, 3);
@@ -1031,7 +1043,7 @@ fn qwen4_history_pages_give_the_in_memory_logits() {
     let chunk = tokens(40, 6);
     let per = (CTX / BLOCK) as u32;
     let run = |paged: bool| {
-        let mut r = Run::new(&path, &dev, 3);
+        let mut r = Run::new(&path, dev, 3);
         r.spread = true;
         r.model.set_qsa_pages(paged.then(|| QsaPages {
             cache_cells: None,
