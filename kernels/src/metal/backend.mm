@@ -127,9 +127,10 @@ struct kernels {
 //   kernels at 2 rows or more (mmvq_verify's one-row route) run all rows in each simdgroup (vv_mmvq1r_*), so an
 //   expert's or w's columns come from memory once and then from cache. Every row's bits stay the per-pair and
 //   one-row kernels' (ctest verify_row_share). Default 1 once a Mac A/B times decode and check steps no slower.
-// LARCH_METAL_MOE_STAGED_ROWS (default 0, off): mmvq_id and fused_moe_gate_up calls of that many rows up to 16
-//   (check steps) on Q3_K, Q4_K, Q5_K, Q6_K or Q8_0 experts take Splash's staged expert passes (planes_staged.metal,
-//   macOS 26.4 and Apple GPU family 10, else off): each expert's routes grouped on the GPU into tiles of up to 8 rows,
+// LARCH_METAL_MOE_STAGED_ROWS (default 0, off): mmvq_id and fused_moe_gate_up calls of that many rows up to 32
+//   (a check step's calls take at most 32 rows; several chats' checks pass 16 under fast checks) on Q3_K, Q4_K,
+//   Q5_K, Q6_K or Q8_0 experts take Splash's staged expert passes (planes_staged.metal, macOS 26.4 and Apple GPU
+//   family 10, else off): each expert's routes grouped on the GPU into tiles of up to 8 rows,
 //   so its weights are read once for them all. Not row-invariant: a row's bits depend on the rows that share its
 //   experts (fast checks, as Splash's), so exact checks (LARCH_EXACT_CHECKS=1) need it at 0. Off by default: reading
 //   the GGUF blocks in place, it measured (M5, q36 shapes, 7 Dec) 0.77-0.87x today's experts at 8-16 rows that share
@@ -1531,15 +1532,16 @@ uint32_t pl_format_of(larch_dtype t) {
 }
 
 // Whether LARCH_METAL_MOE_STAGED_ROWS's passes take mmvq_id's call of w (no bias) on x and ids into o: its rows (up
-// to 16), a format they decode, k whole gathers of 256 inputs, n whole down tiles of 64 columns, at most the
-// grouping's 1024 routes and 512 experts, and the layouts they address: dense ids, x rows on 16 bytes (dense per
-// slot), o's routes dense unless weighted, and Q4_K and Q5_K on 16 bytes (their blocks load 16 bytes at a time).
+// to 32, an engine check step's call), a format they decode, k whole gathers of 256 inputs, n whole down tiles of
+// 64 columns, at most the grouping's 1024 routes and 512 experts, and the layouts they address: dense ids, x rows on
+// 16 bytes (dense per slot), o's routes dense unless weighted, and Q4_K and Q5_K on 16 bytes (their blocks load 16
+// bytes at a time).
 bool staged_fits(const mtl_stream* s, const view& w, const view& x, const view& ids, const view& o, bool weighted) {
   const uint32_t from = s->dev->fed.moe_staged_rows;
   const int64_t slots = ids.cols, n = o.shape[o.ndim - 1], k = w.cols;
   const uint64_t elem = o.dtype == LARCH_F32 ? 4 : 2;
   const bool wide = w.dtype == LARCH_Q4_K || w.dtype == LARCH_Q5_K;
-  return from && x.rows >= int64_t(from) && x.rows <= 16 && pl_format_of(w.dtype) != PL_FORMATS && k % 256 == 0 &&
+  return from && x.rows >= int64_t(from) && x.rows <= 32 && pl_format_of(w.dtype) != PL_FORMATS && k % 256 == 0 &&
          n % 64 == 0 && x.rows * slots <= int64_t(PL_GROUP_MAX_PAIRS) && w.rows / n <= MOE_ROUTE_MAX &&
          ids.rs == uint64_t(slots) * 4 && x.off % 16 == 0 && x.rs % 16 == 0 &&
          (x.ndim == 2 || x.rs == uint64_t(slots * k) * 2) && (weighted || o.rs == uint64_t(slots * n) * elem) &&

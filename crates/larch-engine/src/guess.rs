@@ -123,10 +123,9 @@ impl Drafter for PromptLookup {
 
 /// The most sequences one engine drafts for with its drafter: each holds a cache of the full
 /// context, live or parked with its session. A sequence past them guesses with the scheduler's
-/// drafter.
-// ponytail: capped at four (the brief's "up to 4 chats"); raise when serving more chats with a
-// drafter shows in a bench.
-pub(crate) const DRAFT_SEATS: usize = 4;
+/// drafter. Eight, Splash's most lanes (SPLASH_MAXIMUM_BATCH_WIDTH): every chat of an 8-chat
+/// load may guess where the fit has room for its seat ([`crate::EngineOptions::drafter_auto`]).
+pub(crate) const DRAFT_SEATS: usize = 8;
 
 /// The draft seats a load allocates and its fit reserves for a startup `max_batch_seqs` and
 /// [`crate::EngineOptions::guess_chats`] `chats`: only that many sequences check in a step, so a
@@ -829,7 +828,9 @@ impl Hits {
 }
 
 /// Buckets of a step's decode rows and of its guessed rows: 0, 1, 2, 3-4, 5-8, 9-16, 17 and up.
-const BUCKETS: usize = 7;
+/// Cost buckets by rows: 0, 1, 2, 3-4, 5-8, 9-16, 17-32 and 33 or more, so a step of several
+/// chats' checks (up to 16 rows a chat under fast checks) is priced apart from one of 17 rows.
+const BUCKETS: usize = 8;
 /// Samples a bucket needs before its cost counts, and scored rounds before a calibration does.
 const MIN_SAMPLES: u32 = 4;
 /// The weight of a new sample once a bucket has 1 / COST_WEIGHT of them: about its last 8 count.
@@ -1135,7 +1136,7 @@ impl Costs {
 
     /// [`Costs::get`], else for an unmeasured bucket between two measured ones of the same decode
     /// bucket, their ns interpolated linearly at `guessed` rows; never past the largest measured.
-    // A bucket stands at its top row count (0, 1, 2, 4, 8, 16, 32), as `fixed` prices it: a check
+    // A bucket stands at its top row count (0, 1, 2, 4, 8, 16, 32, 64), as `fixed` prices it: a check
     // at the drafter's cap sits at or near its bucket's top (7 guesses read as 8).
     fn estimate(&self, decode: usize, guessed: usize) -> Option<f64> {
         if let Some(ns) = self.get(decode, guessed) {
@@ -1312,8 +1313,10 @@ mod tests {
 
     #[test]
     fn buckets_double() {
-        let b: Vec<usize> = [0, 1, 2, 3, 4, 5, 8, 9, 16, 17, 64].map(bucket).into();
-        assert_eq!(b, [0, 1, 2, 3, 3, 4, 4, 5, 5, 6, 6]);
+        let b: Vec<usize> = [0, 1, 2, 3, 4, 5, 8, 9, 16, 17, 32, 33, 64, 128]
+            .map(bucket)
+            .into();
+        assert_eq!(b, [0, 1, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 7]);
         assert!((expected(0.5, 2) - 1.75).abs() < 1e-12);
         assert_eq!(expected(0.0, 8), 1.0);
     }

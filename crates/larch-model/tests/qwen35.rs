@@ -2007,10 +2007,10 @@ fn hybrid_bytes_counts_what_the_load_takes() {
         let (g, c) = header(arch, &[]);
         Transformer::check_bytes(&g, &c, n).unwrap()
     };
-    // The spares, at most CHECK_SLOTS, and the record of a step's layer inputs: 64 rows of the
+    // The spares, at most CHECK_SLOTS, and the record of a step's layer inputs: 96 rows of the
     // one recurrent layer's f16 conv input and f32 alpha and beta (to 256 bytes), then the
-    // replay's four i32 tables of 64.
-    let record = (2 * 64 * ch + 2 * 4 * 64 * GDN_V_HEADS).next_multiple_of(256) + 4 * 4 * 64;
+    // replay's four i32 tables of 96.
+    let record = (2 * 96 * ch + 2 * 4 * 96 * GDN_V_HEADS).next_multiple_of(256) + 4 * 4 * 96;
     assert_eq!(spares(Arch::Qwen35Moe, 4), 4 * slot + record);
     let most = u64::from(Transformer::CHECK_SLOTS);
     assert_eq!(spares(Arch::Qwen35Moe, 9), most * slot + record);

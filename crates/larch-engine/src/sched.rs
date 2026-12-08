@@ -30,7 +30,8 @@ pub const BLOCK_TOKENS: usize = 16;
 
 /// The most rows a step of decoding sequences reaches with their checks (each sequence's last
 /// token plus its guesses): up to 16 rows a Metal step runs the matmuls through the same mmvq
-/// kernels as a one-row decode, so a check keeps decode's numerics.
+/// kernels as a one-row decode, so a check keeps decode's numerics. Under fast checks
+/// ([`Scheduler::fast_checks`]) as many a sequence that may check.
 const CHECK_ROWS: usize = 16;
 
 /// The tokens a step sampled, by request, in [`Scheduler::logits`] order.
@@ -1233,6 +1234,11 @@ pub(crate) struct Scheduler {
     /// The most sequences a step checks (the load's guessing chats, [`crate::EngineOptions::guess_chats`]),
     /// however many decode: the rest decode a row each, and the measured cost sizes each check.
     pub(crate) guess_chats: usize,
+    /// Check rows need not match a plain decode's bits (Metal without exact checks,
+    /// `larch_model::exact_checks`): a step reaches [`CHECK_ROWS`] rows a sequence that may
+    /// check, as Splash verifies up to 16 rows a lane (SPLASH_TARGET_VERIFY_ROWS), and the
+    /// measured step cost ([`Costs`]) picks how many it takes; else [`CHECK_ROWS`] in all.
+    pub(crate) fast_checks: bool,
     /// Every sequence's check rounds of this load (but a host draft's alone, [`guess_board`]), whose
     /// acceptance a new request starts from.
     accept: Hits,
@@ -1388,6 +1394,7 @@ impl Scheduler {
             tree_min: 0,
             guess_max: 0,
             guess_chats: CHECK_ROWS,
+            fast_checks: false,
             accept: Hits::default(),
             checkable: None,
             check_spares: None,
@@ -3075,8 +3082,8 @@ impl Scheduler {
     /// rows to feed (`used` tokens planned, a chunk to continue, a request that could start): a
     /// check step holds only decode rows and checks, which the model computes as decode rows
     /// (`StepBatch::check`), so prompts never wait on guesses. Else the room left up to
-    /// [`CHECK_ROWS`] beside one row a decoding sequence, within the logits rows past one a seat;
-    /// [`Self::decode_rows`] checks at most [`Self::guess_chats`] sequences in it.
+    /// [`Self::check_rows`] beside one row a decoding sequence, within the logits rows past one a
+    /// seat; [`Self::decode_rows`] checks at most [`Self::guess_chats`] sequences in it.
     fn guess_room(&self, lim: &Limits, used: usize, decoding: usize) -> usize {
         if self.prompts(lim, used)
             || self.guess_max == 0
@@ -3086,10 +3093,20 @@ impl Scheduler {
         {
             return 0;
         }
-        CHECK_ROWS
+        self.check_rows(decoding)
             .saturating_sub(decoding)
             .min(lim.logit_rows.saturating_sub(lim.max_batch_seqs))
             .min(lim.prefill_chunk_tokens.saturating_sub(used))
+    }
+
+    /// The most rows a step of `decoding` decoding sequences reaches with their checks:
+    /// [`CHECK_ROWS`], or under [`Self::fast_checks`] as many for each that may check (at most
+    /// [`Self::guess_chats`]).
+    fn check_rows(&self, decoding: usize) -> usize {
+        match self.fast_checks {
+            true => CHECK_ROWS * decoding.min(self.guess_chats).max(1),
+            false => CHECK_ROWS,
+        }
     }
 
     /// A prompt keeps the step from checking: `used` prompt tokens planned, a request that could

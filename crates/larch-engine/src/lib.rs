@@ -776,14 +776,15 @@ pub struct EngineOptions {
     /// guessing on, its block length bounding the guesses (15 for a block of 16), whatever
     /// `guesses` says; suffix drafts then serve only sequences the drafter has no context for.
     /// The drafter's weights, its caches for the load's guessing chats ([`Self::guess_chats`], at
-    /// most four) at `max_context` and its taps count in the fit. With the guessing chats left to
-    /// the load, it is planned as an automatic drafter (`drafter_auto`) is. `mtp`, or the model's own path, picks the model's built-in
+    /// most eight) at `max_context` and its taps count in the fit. With the guessing chats left to
+    /// the load, it guesses for one chat; naming the same file as `drafter_auto` plans the count
+    /// from memory instead. `mtp`, or the model's own path, picks the model's built-in
     /// multi-token-prediction block instead (Qwen 3.5's nextn; a model without one refuses the
     /// load). LARCH_DRAFTER initializes it.
     pub drafter: Option<PathBuf>,
     /// A drafter the engine picks up on its own, as `drafter` names one: the load plans with it
     /// and without it ([`fit::plan_guessing`], `larch_drafter_auto`) and keeps it at the most
-    /// guessing chats, up to four, that cost no chat (no more host expert layers, no fewer state
+    /// guessing chats, up to eight, that cost no chat (no more host expert layers, no fewer state
     /// slots, and the KV blocks without it up to every seat's full context); else at one guessing
     /// chat where that fits at no more host layers; else loads as without one. A hand-set
     /// [`Self::guess_chats`] plans that count only, and loads without the drafter where it costs a
@@ -798,8 +799,8 @@ pub struct EngineOptions {
     /// The most sequences a step checks guesses for, however many decode: the rest decode one
     /// row a step on the plain decode kernels, and the measured step cost picks each check's
     /// guesses, none included. A guessing load holds one spare state and one drafter cache for
-    /// each (within [`larch_model::Transformer::CHECK_SLOTS`] and four). 0 leaves the count to the
-    /// load: with a drafter, the most up to four whose memory costs no chat
+    /// each (within [`larch_model::Transformer::CHECK_SLOTS`] and eight). 0 leaves the count to the
+    /// load: with an automatic drafter, the most up to eight whose memory costs no chat
     /// ([`Self::drafter_auto`]), else one. LARCH_GUESS_CHATS initializes it; default 0. On a 24 GB
     /// M5 (28 Nov, 35B hybrid MoE with a DFlash drafter) the drafter ran 1.40x at one chat, and
     /// 0.64x at 8 chats with four guessing chats, whose caches and spares left 164 of 1,762 KV
@@ -1572,7 +1573,7 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                 guess,
             )
         };
-        // `cap` is the startup max_batch_seqs, capped at 8 (above DRAFT_SEATS): the engine's seats.
+        // `cap` is the startup max_batch_seqs, capped at 8 (DRAFT_SEATS): the engine's seats.
         // A cell, so a drafter's smaller attempts below re-plan through the same closures.
         let t = std::cell::Cell::new(terms(rows, guess::draft_seats(cap, guess_seqs), true)?);
         let graph_seats = graph_seats.load(Ordering::Relaxed);

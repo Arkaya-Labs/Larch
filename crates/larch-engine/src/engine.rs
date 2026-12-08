@@ -89,10 +89,10 @@ pub(crate) fn check_spares(opts: &EngineOptions, block: Option<u32>) -> u32 {
 
 /// The spare states a recurrent load with `checks` [`check_spares`] asks for: one for each of its
 /// `chats` guessing chats, the sequences a step may check ([`EngineOptions::guess_chats`]), as a
-/// check snapshots into one whatever its rows; the model holds at most
-/// [`Transformer::CHECK_SLOTS`].
+/// check snapshots into one whatever its rows; none where it does not guess. The model holds at
+/// most [`Transformer::CHECK_SLOTS`].
 pub(crate) fn state_spares(checks: u32, chats: u32) -> u32 {
-    checks.min(chats)
+    if checks == 0 { 0 } else { chats }
 }
 
 /// [`guess_count`] for a loaded model whose checks may be draft trees where `trees`.
@@ -2638,6 +2638,8 @@ impl Engine {
         e.sched.allow_trees(takes_trees(&*loaded.model));
         e.sched.guess_max = guess_max(&e.opts, loaded, e.sched.trees);
         e.sched.guess_chats = e.loaded.as_ref().expect("loaded engine").guess_chats as usize;
+        e.sched.fast_checks =
+            backend == Backend::Metal && !larch_model::exact_checks(KBackend::Metal);
         e.sched.configure_prefix_cache(if cache_compatible {
             e.opts.prefix_cache_blocks
         } else {
@@ -4228,6 +4230,8 @@ impl Engine {
             self.sched.allow_trees(takes_trees(&*loaded.model));
             self.sched.guess_max = guess_max(&opts, &loaded, self.sched.trees);
             self.sched.guess_chats = loaded.guess_chats as usize;
+            self.sched.fast_checks = loaded.info.caps.backend == Backend::Metal
+                && !larch_model::exact_checks(KBackend::Metal);
             self.sched.configure_prefix_cache(if cache_compatible {
                 opts.prefix_cache_blocks
             } else {
@@ -10890,19 +10894,19 @@ mod tests {
         );
         let a = l_big.auto.expect("planned");
         assert!(big.draft.is_some() && a.kept, "roomy: {a:?}");
-        // With the guessing chats left to the load, a roomy card takes all four.
+        // With the guessing chats left to the load, a roomy card takes all eight.
         if std::env::var_os("LARCH_GUESS_CHATS").is_none() {
-            assert_eq!(a.plan, crate::fit::Guessing::Keeps(4));
+            assert_eq!(a.plan, crate::fit::Guessing::Keeps(8));
             assert_eq!(
                 (big.guess_chats, big.draft.as_ref().unwrap().seats()),
-                (4, 4)
+                (8, 8)
             );
         }
     }
 
     /// From a card short of the drafter's host layers to a roomy one, the load follows its plan:
     /// without the drafter at the plain load's chats, at one guessing chat that costs state
-    /// slots, or at the most guessing chats (four on a roomy card) that cost none.
+    /// slots, or at the most guessing chats (eight on a roomy card) that cost none.
     #[test]
     fn a_drafter_loads_at_the_guessing_chats_memory_leaves() {
         if std::env::var_os("LARCH_GUESS_CHATS").is_some() {
@@ -10952,7 +10956,7 @@ mod tests {
         std::fs::remove_file(&dflash).unwrap();
         assert_eq!(seen.first(), Some(&Guessing::Plain), "{seen:?}");
         assert!(seen.contains(&Guessing::Switchable), "{seen:?}");
-        assert_eq!(seen.last(), Some(&Guessing::Keeps(4)), "{seen:?}");
+        assert_eq!(seen.last(), Some(&Guessing::Keeps(8)), "{seen:?}");
     }
 
     /// A hand-set seat count re-plans only a planned hybrid with host experts, and only when the
@@ -13904,8 +13908,14 @@ mod tests {
                         stats.rounds > 0 && stats.kept < stats.tried,
                         "{arch:?} {seed} {cap} {stats:?}"
                     );
-                    // The switch: the 200-token chat ran fewer rounds than tokens past its first.
-                    assert!(stats.rounds < 199, "{stats:?}");
+                    // The switch: the chats, every one in a draft seat, ran fewer rounds than
+                    // tokens past their first (on the CPU a check costs a plain step's time, so
+                    // only the switch leaves a step plain).
+                    let steps: usize = plain.iter().map(|o| o.ids.len().saturating_sub(1)).sum();
+                    assert!(
+                        (stats.rounds as usize) < steps,
+                        "{arch:?} {seed} {cap} {stats:?}"
+                    );
                 }
                 let stopped: Vec<Request> = (reqs.iter().zip(&plain))
                     .map(|(r, o)| {
@@ -14669,14 +14679,15 @@ mod tests {
             }
         }
 
-        /// A guessing hybrid where every chat checks holds a spare state slot for each row its
-        /// checks try past the first, never more than [`Transformer::CHECK_SLOTS`] (one a guessing
-        /// chat, see [`state_spares`]), and a check takes one whatever its rows,
-        /// up to [`Transformer::CHECK_ROWS`]: 3 guesses hold 4 spares, 8 hold the most. (Where
-        /// checks fold, on a backend with the tree ops, it holds none.)
+        /// A guessing hybrid where every chat checks holds a spare state slot for each guessing
+        /// chat, never more than [`Transformer::CHECK_SLOTS`] (see [`state_spares`]), however many
+        /// guesses its checks try, and a check takes one whatever its rows, up to
+        /// [`Transformer::CHECK_ROWS`]. (Where checks fold, on a backend with the tree ops, it
+        /// holds none.)
         #[test]
         fn a_guessing_hybrid_check_takes_one_spare() {
-            for (guesses, spares) in [(3, 4), (8, Transformer::CHECK_SLOTS)] {
+            for (guesses, spares) in [(3, Transformer::CHECK_SLOTS), (8, Transformer::CHECK_SLOTS)]
+            {
                 let (mut e, _h) = unfolded_if(true, || {
                     engine(Arch::Qwen35, guesses, Box::new(PromptLookup), 0, false)
                 });

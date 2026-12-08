@@ -365,8 +365,11 @@ impl Check {
 }
 
 /// The most rows of a step [`Replay`] records: a check step's checks and one row for every other
-/// sequence ([`Transformer::check_begin`] refuses a check past it).
-const REPLAY_ROWS: i64 = 64;
+/// sequence ([`Transformer::check_begin`] refuses a check past it). 96: [`Transformer::CHECK_SLOTS`]
+/// checks of [`Transformer::CHECK_ROWS`] rows and 32 other sequences; each row costs the record a
+/// row of conv input and alpha and beta a GDN layer (~16 KB on the 35B hybrid MoE, ~0.5 MB over its
+/// 30 GDN layers).
+const REPLAY_ROWS: i64 = 96;
 
 /// A guessing load's record of each Gated DeltaNet layer's inputs in its last step of up to
 /// `REPLAY_ROWS` rows (the conv input `[rows, channels]` f16, then alpha and beta `[rows, v_heads]`
@@ -470,9 +473,9 @@ impl Transformer {
     /// sequence in its own slot snapshots its first row into one, and the sequence lives there
     /// after a rewind until a step moves it home. Only a load that will guess has them
     /// ([`Model::alloc_checks`]).
-    // ponytail: 4 lets 4 chats check in one step; raise it when a bench at 8 chats shows checks
-    // refused for want of a spare.
-    pub const CHECK_SLOTS: u32 = 4;
+    /// Eight, so every chat of an 8-chat load may check in one step (the engine's most draft seats);
+    /// the load allocates one for each of its guessing chats only.
+    pub const CHECK_SLOTS: u32 = 8;
 
     /// The most rows a check may have (its last token and 7 guesses): a rewind replays its kept
     /// rows past the first from the step's record.
