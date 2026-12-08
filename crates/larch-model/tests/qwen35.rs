@@ -77,6 +77,9 @@ struct Run {
     shift: i32,
     /// Each slot's tokens by position, for a model's n-gram context ([`Model::embed_context`]).
     seqs: HashMap<i32, Vec<i32>>,
+    /// The slots' blocks interleave in the pool (block b of slot s at b * slots + s), so no
+    /// sequence's blocks are consecutive; else slot s holds blocks s * per to (s + 1) * per - 1.
+    spread: bool,
 }
 
 impl Run {
@@ -133,6 +136,7 @@ impl Run {
             planes: None,
             shift: 0,
             seqs: HashMap::new(),
+            spread: false,
         }
     }
 
@@ -179,17 +183,23 @@ impl Run {
             }
             None => (pos.clone(), vec![pos.len() as i64]),
         };
+        let (slots_n, spread) = (self.slots as i32, self.spread);
+        let block_of = move |slot: i32, b: i32| match spread {
+            true => b * slots_n + slot,
+            false => slot * per as i32 + b,
+        };
         let slot_ids: Vec<i32> = seqs
             .iter()
             .flat_map(|p| {
-                (p.start..)
-                    .take(p.tokens.len())
-                    .map(|q| if p.pad { -1 } else { p.slot * CTX as i32 + q })
+                (p.start..).take(p.tokens.len()).map(move |q| match p.pad {
+                    true => -1,
+                    false => block_of(p.slot, q / BLOCK as i32) * BLOCK as i32 + q % BLOCK as i32,
+                })
             })
             .collect();
         let table: Vec<i32> = seqs
             .iter()
-            .flat_map(|p| (0..per as i32).map(move |b| p.slot * per as i32 + b))
+            .flat_map(|p| (0..per as i32).map(move |b| block_of(p.slot, b)))
             .collect();
         let rows = tokens.len() as i64;
         let all: Vec<i32> = (0..rows as i32).collect();
@@ -965,7 +975,8 @@ fn qwen4_refuses_a_budget_of_part_blocks() {
 /// Qwen 4's history pages give the in-memory logits bit for bit: a decode row's sparse attention through
 /// select, the store routes and located attention, with every page kept (no read) and with all but the
 /// first and the newest two forced off the GPU into a page file, read back on each miss into a hot cache
-/// of 3 pool blocks (slot 1's last), so most steps evict.
+/// of 3 pool blocks (the pool's last, which the sequence never reaches), so most steps evict. The
+/// sequence's blocks are every other pool block, so the pages written together have gaps between them.
 #[test]
 fn qwen4_history_pages_give_the_in_memory_logits() {
     let dev = Device::open(CPU).unwrap();
@@ -975,6 +986,8 @@ fn qwen4_history_pages_give_the_in_memory_logits() {
     let steps = tokens(60, 5);
     let run = |pages: Option<QsaPages>| {
         let mut r = Run::new(&path, &dev, 2);
+        // Slot 0's blocks every other one: a window of pages written to the file has gaps.
+        r.spread = true;
         let on = pages.is_some();
         r.model.set_qsa_pages(pages);
         if on {
