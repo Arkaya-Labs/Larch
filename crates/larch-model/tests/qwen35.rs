@@ -1656,6 +1656,39 @@ fn a_split_check_chunk_is_decode_bit_for_bit() {
     }
 }
 
+/// Every layer split on the CPU reference runs as the whole load: a prompt in chunks and whole, then
+/// decode rows, where a step's experts lie on both sides. Qwen 4's residual is its hyper-connection
+/// streams, so its device part must reach the block's post with the host's.
+#[test]
+fn split_layers_run_as_the_whole_load() {
+    for arch in [Arch::Qwen3Moe, Arch::Qwen35Moe, Arch::Qwen4] {
+        let path = model_file(arch, &format!("split-whole-{arch:?}"));
+        let dev = Device::open(CPU).unwrap();
+        let mut whole = Run::new(&path, &dev, 2);
+        let mut split = Run::cached(&path, &dev, 2, &partial_plan(&path, 0.5));
+        std::fs::remove_file(&path).unwrap();
+        let run = |r: &mut Run| {
+            let mut got = r.sequence(0, &tokens(20, 1), 7);
+            got.extend(r.sequence(1, &tokens(9, 2), 9));
+            got.extend(r.step(&[Part::decode(0, 20, 9), Part::decode(1, 9, 4)]));
+            got
+        };
+        let (want, got) = (run(&mut whole), run(&mut split));
+        assert!(
+            split
+                .model
+                .expert_hits()
+                .is_some_and(|(h, m)| h > 0 && m > 0)
+        );
+        assert_eq!(got.len(), want.len());
+        // The whole load sums a row's experts in f32 and rounds once; split, each side rounds its own.
+        let off = got.iter().flatten().zip(want.iter().flatten());
+        let worst = off.map(|(g, w)| (g - w).abs()).fold(0f32, f32::max);
+        println!("{arch:?}: split against whole, worst logit difference {worst:e}");
+        assert!(worst < 5e-3, "{arch:?}: split logits off by {worst}");
+    }
+}
+
 /// `check_chunks_match_decode` on a real GGUF and device (a Mac's Metal is device 0), with the
 /// routed experts of the first LARCH_CHECK_HOST_LAYERS layers (default 0) on CPU_COMPUTE, as a
 /// MoE too big for the device runs. Metal's checks are exact only with LARCH_EXACT_CHECKS=1:

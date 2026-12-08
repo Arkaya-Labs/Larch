@@ -844,7 +844,7 @@ fn h_count(g: &Gguf) -> Result<i64, LoadError> {
 }
 
 /// f16 bits → f32.
-fn f16_to_f32(h: u16) -> f32 {
+pub(super) fn f16_to_f32(h: u16) -> f32 {
     let (sign, exp, man) = (
         u32::from(h >> 15) << 31,
         u32::from((h >> 10) & 0x1f),

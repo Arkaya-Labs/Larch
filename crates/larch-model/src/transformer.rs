@@ -3880,7 +3880,7 @@ impl Transformer {
     /// part (mmvq_id over the layer's slots, the ids remapped and the host experts' weights 0)
     /// joins the residual x here when a host part follows; the host's part (one row per (row,
     /// slot), its f32 outputs summed per row in slot order and rounded to f16 once) is then the
-    /// output, the scratch t. A row's bytes depend on the residency only: a part that has none of
+    /// output, the scratch t. Qwen 4, whose residual is not x, sums both into the output. A row's bytes depend on the residency only: a part that has none of
     /// its experts adds an exact 0, and the host part runs per pair at any batch ([`HOST_ROWS`]).
     /// `count` is [`host_experts`](Self::host_experts)'.
     // ponytail: Metal's mmvq_id groups from 4 pairs per slot of the compact table, so its device
@@ -4018,7 +4018,9 @@ impl Transformer {
                 c.no_host += 1;
                 return Ok(());
             }
-            ops::add(s, &resid, &out, &resid)?;
+            if self.q4.is_none() {
+                ops::add(s, &resid, &out, &resid)?;
+            }
         }
         let nm = miss.len() as i64;
         x.s.upload(&x.h, 0, &gather(&mut miss.iter().map(|m| m.0)))?;
@@ -4045,6 +4047,15 @@ impl Transformer {
         let mut y = vec![0f32; miss.len() * d as usize];
         x.s.download(&x.out, 0, &mut y)?;
         let mut sum = vec![0f32; live as usize * d as usize];
+        // Qwen 4's residual is its streams, which only the block's post adds to: x is not read, so the
+        // device's part goes out with the host's.
+        if self.q4.is_some() && !on.is_empty() {
+            let mut part = vec![0u16; sum.len()];
+            s.download(out.buffer(), out.offset(), &mut part)?;
+            for (a, &p) in sum.iter_mut().zip(&part) {
+                *a = qwen4::f16_to_f32(p);
+            }
+        }
         for (&(r, ..), y) in miss.iter().zip(y.chunks_exact(d as usize)) {
             for (a, b) in sum[r * d as usize..].iter_mut().zip(y) {
                 *a += b;
