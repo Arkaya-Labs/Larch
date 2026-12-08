@@ -1683,7 +1683,10 @@ larch_status moe_store_route(larch_stream* vs, const larch_store_route* r, const
     const store_route_args a{c.staging_bytes, c.slots_bytes, copies_at, u32(ids.rows * ids.cols),
                              live * u32(ids.cols), u32(table.rows), r->max_copies, r->value, r->spin};
     const NSUInteger threads = std::min<NSUInteger>(pso.maxTotalThreadsPerThreadgroup, 1024);
-    const arg link_arg{link->buf, r->off, copies_at + uint64_t(r->max_copies) * sizeof(larch_store_copy)};
+    // The link to its end, not only this call's header and copies: then calls that share a link overlap in what they
+    // bind, and the concurrent encoder runs them in stream order. Their host needs that order (it can answer a call
+    // with what it staged for the one before), and a call's bytes alone do not show it.
+    const arg link_arg{link->buf, r->off};
     encode(s, pso,
            {input(ids), input(table), at(out), link_arg, input(arg{staging->buf, 0, c.staging_bytes}),
             arg{slots->buf, 0, c.slots_bytes}},
