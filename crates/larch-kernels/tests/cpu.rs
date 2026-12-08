@@ -831,3 +831,48 @@ fn a_host_buffer_is_every_cpu_streams_own_then_a_copy_source() {
     // Another device's plain buffer is not a CPU stream's own.
     assert_eq!(cs.upload(&plain, 0, &data), Err(KError::InvalidArg));
 }
+
+/// larch_planes_repack on one Q8_0 tile: plane0 holds each row's 32 values in chunk order (element e at slot
+/// 8 ((e >> 2) & 3) + 4 (e >> 4) + (e & 3)), then the meta region each row's d, the GGUF rows' 64 * 34 bytes.
+#[test]
+fn planes_repack_q8_0() {
+    let (rows, k) = (64u64, 32u64);
+    assert_eq!(DType::PlQ8_0.bytes(rows * k), Q8_0.bytes(rows * k));
+    let mut src = vec![0u8; Q8_0.bytes(rows * k) as usize];
+    for (r, row) in src.chunks_mut(34).enumerate() {
+        row[..2].copy_from_slice(&(r as u16 + 0x3c00).to_le_bytes());
+        for e in 0..32 {
+            row[2 + e] = (r + 3 * e) as u8;
+        }
+    }
+    let mut dst = vec![0xaau8; src.len()];
+    larch_kernels::planes_repack(Q8_0, &src, &mut dst, rows, k).unwrap();
+    for r in 0..64usize {
+        for e in 0..32usize {
+            let slot = 8 * ((e >> 2) & 3) + 4 * (e >> 4) + (e & 3);
+            assert_eq!(dst[r * 32 + slot], (r + 3 * e) as u8, "row {r} element {e}");
+        }
+        assert_eq!(
+            dst[2048 + 2 * r..2050 + 2 * r],
+            (r as u16 + 0x3c00).to_le_bytes()
+        );
+    }
+    let mut in_place = src.clone();
+    larch_kernels::planes_repack_in_place(Q8_0, &mut in_place, rows, k).unwrap();
+    assert_eq!(in_place, dst);
+
+    // Refused: rows not whole tiles, slices of another size, a dtype without planes.
+    let mut short = vec![0u8; src.len() / 2];
+    assert_eq!(
+        larch_kernels::planes_repack(Q8_0, &src[..short.len()], &mut short, 32, k),
+        Err(KError::InvalidArg)
+    );
+    assert_eq!(
+        larch_kernels::planes_repack(Q8_0, &src, &mut short, rows, k),
+        Err(KError::InvalidArg)
+    );
+    assert_eq!(
+        larch_kernels::planes_repack_in_place(F16, &mut in_place, rows, 17),
+        Err(KError::InvalidArg)
+    );
+}

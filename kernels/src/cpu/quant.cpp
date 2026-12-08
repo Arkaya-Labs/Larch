@@ -24,6 +24,11 @@ type_info info(larch_dtype t) {
     case LARCH_FP8_E4M3: return {1, 1};
     case LARCH_Q3_K: return {256, 110};
     case LARCH_Q2_K: return {256, 84};
+    case LARCH_PL_Q4_K: return {256, 144};  // the planes: their GGUF format's blocks (larch_planes_repack)
+    case LARCH_PL_Q5_K: return {256, 176};
+    case LARCH_PL_Q6_K: return {256, 210};
+    case LARCH_PL_Q3_K: return {256, 110};
+    case LARCH_PL_Q8_0: return {32, 34};
   }
   throw bad_arg("unknown dtype " + std::to_string(int(t)));
 }
@@ -230,6 +235,11 @@ void to_f32(larch_dtype t, const uint8_t* src, int64_t n, float* dst) {
     case LARCH_Q6_K: block = q6_k; break;
     case LARCH_Q3_K: block = q3_k; break;
     case LARCH_Q2_K: block = q2_k; break;
+    case LARCH_PL_Q4_K:
+    case LARCH_PL_Q5_K:
+    case LARCH_PL_Q6_K:
+    case LARCH_PL_Q3_K:
+    case LARCH_PL_Q8_0: throw bad_arg("planes have no per-row decode (no_weights refuses them first)");
   }
   const type_info ti = info(t);
   for (int64_t i = 0; i < n / ti.block; ++i) block(src + i * ti.bytes, dst + i * ti.block);

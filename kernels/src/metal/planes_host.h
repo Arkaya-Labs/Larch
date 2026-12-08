@@ -1,5 +1,6 @@
 // Host side of the plane layout (planes_abi.h): the repack of native GGUF rows into planes and a decode of one
-// element from them, for metal_perf and the layout test (tests/planes_layout.cpp). The repack is Splash's
+// element from them, for larch_planes_repack (src/common/planes.cpp), metal_perf and the layout test
+// (tests/planes_layout.cpp). The repack is Splash's
 // gguf_repack_group (https://github.com/incoai/splash at 26e237f, Apache-2.0, splash/LICENSE,
 // runtime/metal/kernels/shared/gguf_repack.metal) for Q3_K, Q4_K, Q5_K, Q6_K and Q8_0, run on the CPU: bits moved,
 // none changed. The decode is the value the column tile (planes.metal) multiplies: Splash's staged_linear and
@@ -43,16 +44,17 @@ inline void store_pairs(const uint8_t* slots, uint8_t* dst) {
   }
 }
 
-// Group g of row n of a tensor of G groups a row in format fmt, from its native row `row`, into its planes. Splash
-// reads Q4_K's and Q5_K's codes as words (gguf_repack_k_words); this reads them as bytes, the same slots.
-inline void repack_group(const uint8_t* row, uint32_t fmt, uint32_t G, uint32_t n, uint32_t g, uint8_t* plane0,
-                         uint8_t* plane1, uint8_t* meta_plane) {
+// Group g of row r (0..63) of a tile of a tensor of G groups a row in format fmt (in-tile offsets o), from its native
+// row `row`, into the tile at `tile`. Splash reads Q4_K's and Q5_K's codes as words (gguf_repack_k_words); this reads
+// them as bytes, the same slots.
+inline void repack_group(const uint8_t* row, uint32_t fmt, const pl_offsets& o, uint32_t r, uint32_t g,
+                         uint8_t* tile) {
   const pl_format& f = kPlFormats[fmt];
   const uint32_t b = g / f.meta_groups, j = g % f.meta_groups;  // native block b holds meta unit b
   const uint8_t* blk = row + uint64_t(b) * f.block_bytes;
-  uint8_t* out0 = plane0 + pl_tile_index(n, g, G) * f.plane0_bytes;
-  uint8_t* out1 = plane1 + pl_tile_index(n, g, G) * f.plane1_bytes;
-  uint8_t* meta = meta_plane + pl_tile_index(n, b, G / f.meta_groups) * f.meta_bytes;
+  uint8_t* out0 = tile + uint64_t(pl_in_tile(r, g)) * f.plane0_bytes;
+  uint8_t* out1 = tile + o.plane1 + uint64_t(pl_in_tile(r, g)) * f.plane1_bytes;
+  uint8_t* meta = tile + o.meta + uint64_t(pl_in_tile(r, b)) * f.meta_bytes;
   uint8_t lo[32], hi[32];
   switch (fmt) {
     case PL_Q4K:
@@ -77,10 +79,7 @@ inline void repack_group(const uint8_t* row, uint32_t fmt, uint32_t G, uint32_t 
       }
       store_pairs(lo, out0);
       store_bits(hi, 2, out1);
-      if (j == 0) {
-        std::memcpy(meta, blk + 192, 16);
-        meta[16] = blk[208], meta[17] = blk[209], meta[18] = 0, meta[19] = 0;
-      }
+      if (j == 0) std::memcpy(meta, blk + 192, 18);  // scales[16], d
       break;
     }
     case PL_Q3K: {
@@ -92,8 +91,8 @@ inline void repack_group(const uint8_t* row, uint32_t fmt, uint32_t G, uint32_t 
       store_bits(lo, 2, out0);
       store_bits(hi, 1, out1);
       if (j == 0) {
-        meta[0] = blk[108], meta[1] = blk[109], meta[2] = 0, meta[3] = 0;
-        std::memcpy(meta + 4, blk + 96, 12);
+        meta[0] = blk[108], meta[1] = blk[109];  // d
+        std::memcpy(meta + 2, blk + 96, 12);
       }
       break;
     }
@@ -108,18 +107,33 @@ inline void repack_group(const uint8_t* row, uint32_t fmt, uint32_t G, uint32_t 
   }
 }
 
-// A [rows, k] tensor of native rows (row_bytes apart) as planes (pl_layout's bytes, zero padded).
-inline std::vector<uint8_t> repack(const uint8_t* src, uint32_t fmt, uint64_t rows, uint64_t k, uint64_t row_bytes) {
-  if (fmt >= PL_FORMATS || !kPlFormats[fmt].ggml_type) throw std::invalid_argument("planes: unknown format");
-  if (rows % PL_TILE_ROWS || k % kPlFormats[fmt].block_elements)
-    throw std::invalid_argument("planes: rows must be whole 64-row tiles and k whole blocks");
+// Whether fmt is a plane format and [rows, k] whole tiles of whole blocks of it.
+inline bool takes(uint32_t fmt, uint64_t rows, uint64_t k) {
+  return fmt < PL_FORMATS && kPlFormats[fmt].ggml_type && rows % PL_TILE_ROWS == 0 && k &&
+         k % kPlFormats[fmt].block_elements == 0;
+}
+
+// [rows, k] native rows at src as planes at dst, the same bytes (pl_layout's), a tile at a time through a copy of
+// its rows, so src == dst repacks in place. Requires takes(fmt, rows, k) and the byte count within uint64_t.
+inline void repack_into(const uint8_t* src, uint8_t* dst, uint32_t fmt, uint64_t rows, uint64_t k) {
   const pl_offsets o = pl_layout(fmt, rows, k);
-  std::vector<uint8_t> out(o.bytes, 0);
+  const uint64_t row_bytes = o.tile_bytes / PL_TILE_ROWS;
   const uint32_t G = uint32_t(k / 32);
-  for (uint64_t n = 0; n < rows; ++n)
-    for (uint32_t g = 0; g < G; ++g)
-      repack_group(src + n * row_bytes, fmt, G, uint32_t(n), g, out.data(), out.data() + o.plane1,
-                   out.data() + o.meta);
+  std::vector<uint8_t> rows_copy(o.tile_bytes);
+  for (uint64_t at = 0; at < o.bytes; at += o.tile_bytes) {
+    std::memcpy(rows_copy.data(), src + at, o.tile_bytes);
+    for (uint32_t r = 0; r < PL_TILE_ROWS; ++r)
+      for (uint32_t g = 0; g < G; ++g) repack_group(rows_copy.data() + r * row_bytes, fmt, o, r, g, dst + at);
+  }
+}
+
+// A [rows, k] tensor of native rows (row_bytes apart, which must be the GGUF row) as planes (pl_layout's bytes).
+inline std::vector<uint8_t> repack(const uint8_t* src, uint32_t fmt, uint64_t rows, uint64_t k, uint64_t row_bytes) {
+  if (!takes(fmt, rows, k)) throw std::invalid_argument("planes: not a plane format of whole tiles and blocks");
+  const pl_offsets o = pl_layout(fmt, rows, k);
+  if (row_bytes * PL_TILE_ROWS != o.tile_bytes) throw std::invalid_argument("planes: rows must be dense GGUF rows");
+  std::vector<uint8_t> out(o.bytes);
+  repack_into(src, out.data(), fmt, rows, k);
   return out;
 }
 
@@ -152,10 +166,11 @@ inline float decode(const uint8_t* planes_bytes, uint32_t fmt, uint64_t rows, ui
                     uint32_t e) {
   const pl_format& f = kPlFormats[fmt];
   const pl_offsets o = pl_layout(fmt, rows, k);
-  const uint32_t G = uint32_t(k / 32), j = g % f.meta_groups, s = pl_slot(e);
-  const uint8_t* p0 = planes_bytes + pl_tile_index(n, g, G) * f.plane0_bytes;
-  const uint8_t* p1 = planes_bytes + o.plane1 + pl_tile_index(n, g, G) * f.plane1_bytes;
-  const uint8_t* m = planes_bytes + o.meta + pl_tile_index(n, g / f.meta_groups, G / f.meta_groups) * f.meta_bytes;
+  const uint32_t j = g % f.meta_groups, s = pl_slot(e);
+  const uint8_t* tile = planes_bytes + uint64_t(n / PL_TILE_ROWS) * o.tile_bytes;
+  const uint8_t* p0 = tile + uint64_t(pl_in_tile(n, g)) * f.plane0_bytes;
+  const uint8_t* p1 = tile + o.plane1 + uint64_t(pl_in_tile(n, g)) * f.plane1_bytes;
+  const uint8_t* m = tile + o.meta + uint64_t(pl_in_tile(n, g / f.meta_groups)) * f.meta_bytes;
   const auto bits = [](const uint8_t* plane, uint32_t width, uint32_t slot) {
     return (plane[slot * width / 8] >> (slot * width % 8)) & ((1u << width) - 1);
   };
@@ -188,7 +203,7 @@ inline float decode(const uint8_t* planes_bytes, uint32_t fmt, uint64_t rows, ui
       // 6-bit scale i = 2 j + (e >= 16) of the 12 packed bytes: low 4 bits from byte i % 8 (>> 4 past 8), high 2
       // from byte 8 + i % 4 (>> 2 (i / 4)).
       const uint32_t i = 2 * j + (e >= 16 ? 1 : 0);
-      const uint32_t sc = ((m[4 + i % 8] >> (4 * (i / 8))) & 15) | ((m[4 + 8 + i % 4] >> (2 * (i / 4))) & 3) << 4;
+      const uint32_t sc = ((m[2 + i % 8] >> (4 * (i / 8))) & 15) | ((m[2 + 8 + i % 4] >> (2 * (i / 4))) & 3) << 4;
       const float scale = h16(m) * float(int(sc) - 32);
       const int code = int(bits(p0, 2, s) | bits(p1, 1, s) << 2) - 4;
       return round_half(float(code) * scale);

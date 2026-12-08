@@ -9,6 +9,10 @@
 
 struct vv_ops;
 
+// Splash's planes (larch_planes_repack): no backend has kernels for them yet, so every no_weights holds them.
+inline constexpr uint32_t VV_PLANES = 1u << LARCH_PL_Q4_K | 1u << LARCH_PL_Q5_K | 1u << LARCH_PL_Q6_K |
+                                      1u << LARCH_PL_Q3_K | 1u << LARCH_PL_Q8_0;
+
 struct larch_device {
   const vv_ops* ops;
 };
@@ -100,7 +104,7 @@ struct vv_ops {
   // backend lacks the pages of are refused the same way before its kv_write and attention ops run.
   uint32_t kv_dtypes = 1u << LARCH_F16;
   // The weight dtypes this backend has no kernels for, refused the same way before its quant ops run.
-  uint32_t no_weights = 1u << LARCH_Q3_K | 1u << LARCH_Q2_K;
+  uint32_t no_weights = 1u << LARCH_Q3_K | 1u << LARCH_Q2_K | VV_PLANES;
   larch_status (*device_set_threads)(larch_device*, uint32_t threads) = nullptr;
   larch_status (*buffer_alloc_host)(larch_device*, uint64_t bytes, larch_buffer** out, void** host) = nullptr;
   larch_status (*event_sync)(const larch_event*) = nullptr;

@@ -13,11 +13,14 @@
 using bytes = std::vector<uint8_t>;
 using rng = std::mt19937;
 
-// Elements per block of dtype t: 256 for the K quants, 32 for the other quants, 1 for plain dtypes.
+// Elements per block of dtype t: 256 for the K quants, 32 for the other quants, 1 for plain dtypes. The planes
+// (LARCH_PL_*) have their GGUF format's blocks.
 static inline int64_t block_of(int t) {
-  return t == LARCH_Q2_K || t == LARCH_Q3_K || t == LARCH_Q4_K || t == LARCH_Q5_K || t == LARCH_Q6_K ? 256
-         : t == LARCH_Q8_0 || t == LARCH_Q4_0 || t == LARCH_Q5_0 ? 32
-                                                                    : 1;
+  return t == LARCH_Q2_K || t == LARCH_Q3_K || t == LARCH_Q4_K || t == LARCH_Q5_K || t == LARCH_Q6_K ||
+                 t == LARCH_PL_Q3_K || t == LARCH_PL_Q4_K || t == LARCH_PL_Q5_K || t == LARCH_PL_Q6_K
+             ? 256
+         : t == LARCH_Q8_0 || t == LARCH_Q4_0 || t == LARCH_Q5_0 || t == LARCH_PL_Q8_0 ? 32
+                                                                                        : 1;
 }
 // Bytes per block of dtype t (per element for plain dtypes).
 static inline int64_t block_bytes(int t) {
@@ -28,14 +31,19 @@ static inline int64_t block_bytes(int t) {
     case LARCH_Q2_K:
       return 84;
     case LARCH_Q3_K:
+    case LARCH_PL_Q3_K:
       return 110;
     case LARCH_Q4_K:
+    case LARCH_PL_Q4_K:
       return 144;
     case LARCH_Q5_K:
+    case LARCH_PL_Q5_K:
       return 176;
     case LARCH_Q6_K:
+    case LARCH_PL_Q6_K:
       return 210;
     case LARCH_Q8_0:
+    case LARCH_PL_Q8_0:
       return 34;
     case LARCH_Q4_0:
       return 18;
@@ -83,7 +91,8 @@ static inline bool lacks_kernels(larch_device* dev, larch_stream* s, larch_dtype
 }
 // Each dtype's name, indexed by larch_dtype.
 static const char* const DTYPE[] = {"f32",  "f16",  "bf16", "i32",  "q4_k",     "q5_k",
-                                    "q6_k", "q8_0", "q4_0", "q5_0", "fp8_e4m3", "q3_k", "q2_k"};
+                                    "q6_k", "q8_0", "q4_0", "q5_0", "fp8_e4m3", "q3_k", "q2_k", "pl_q4_k",
+                                    "pl_q5_k", "pl_q6_k", "pl_q3_k", "pl_q8_0"};
 
 // n halves with magnitude in [2^-6, 2^hi), either sign.
 static inline bytes halves(size_t n, rng& g, int hi = 1) {

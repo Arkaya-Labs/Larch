@@ -14,3 +14,11 @@ crates/larch-model/tests/dflash/gen.py writes the same math out as its NumPy ref
 scripts/dflash_convert.py reads the checkpoint by those names. Changed: larch's ops and f16 activations instead of
 bf16 kernels, the selector on the host, Q8_0 weights instead of af4g64 planes, no verify budget or
 sampled proposals.
+../planes_abi.h, ../planes_formats.h, ../planes.metal, ../planes_staged.metal and ../planes_host.h port Splash's plane
+layout, its repack and its column tile from https://github.com/incoai/splash at 26e237f (files and changes in those
+headers). The one change to the layout: Splash stores a tensor's plane0, then its plane1, then its meta, each whole,
+with Q3_K's and Q6_K's meta padded (112 and 212 bytes a block); Larch stores each 64-row tile's plane0, plane1 and
+unpadded meta in the bytes of that tile's GGUF rows (110 and 210 bytes a block for those two), so a loader rewrites a
+tensor in place in its file image with every file offset unchanged (larch_planes_repack, as the earlier nq3 repack
+rewrote its tensors). Every entry's bits are Splash's; only addresses differ, and the kernels read the meta entries,
+now 2-byte aligned for Q3_K, Q6_K and Q8_0, as halfwords.

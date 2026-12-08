@@ -17,7 +17,7 @@
  * stream returns, or larch_event_sync on an event recorded on it after the download, and holds the
  * data once that returns LARCH_OK (a backend may finish earlier, never later).
  *
- * ABI 3 to 7 add entries a backend may lack: it then answers a call LARCH_ERR_UNSUPPORTED, after the
+ * ABI 3 to 8 add entries a backend may lack: it then answers a call LARCH_ERR_UNSUPPORTED, after the
  * same argument checks as every backend (so a malformed call is still INVALID_ARG). The CPU devices
  * have them all. */
 #ifndef LARCH_H
@@ -29,7 +29,7 @@
 extern "C" {
 #endif
 
-#define LARCH_ABI_VERSION 7
+#define LARCH_ABI_VERSION 8
 
 typedef enum {
   LARCH_OK = 0,
@@ -58,8 +58,16 @@ typedef enum {
   LARCH_Q5_0,
   LARCH_FP8_E4M3, /* KV pages only: OCP E4M3FN, one byte (bias 7, no infinity, S.1111.111 is NaN) */
   LARCH_Q3_K,     /* weights only: a GPU backend without its kernels answers UNSUPPORTED */
-  LARCH_Q2_K      /* ABI 5, weights only: a GPU backend answers UNSUPPORTED where it has no kernel for it (CUDA has
+  LARCH_Q2_K,     /* ABI 5, weights only: a GPU backend answers UNSUPPORTED where it has no kernel for it (CUDA has
                       embed, dequant and the mmvq_id calls) */
+  /* ABI 8, weights only: Splash's planes of Q4_K, Q5_K, Q6_K, Q3_K and Q8_0 in 64-row tiles, the same block
+   * elements and block bytes as their GGUF format, so a tensor is its GGUF rows' size (see larch_planes_repack).
+   * Every backend answers UNSUPPORTED for now. */
+  LARCH_PL_Q4_K,
+  LARCH_PL_Q5_K,
+  LARCH_PL_Q6_K,
+  LARCH_PL_Q3_K,
+  LARCH_PL_Q8_0
 } larch_dtype;
 
 /* larch_device_props.flags */
@@ -351,6 +359,13 @@ larch_status larch_quant_gemm_i8_split(larch_stream*, const larch_tensor* w_quan
 /* out_f16 = w_quant dequantized, the scratch gemm reads. w_quant: [n, k], any quant dtype.
  * out_f16: f16 [n, k]. */
 larch_status larch_dequant(larch_stream*, const larch_tensor* w_quant, const larch_tensor* out_f16);
+/* ABI 8, on the host (no device, no stream; every library has it): `rows` GGUF rows of k elements in `native`
+ * (Q4_K, Q5_K, Q6_K, Q3_K or Q8_0) at src as the matching LARCH_PL_* planes at dst, the same byte count
+ * (rows * k / block elements * block bytes). Tile t (rows [64 t, 64 t + 64)) is the bytes of those GGUF rows,
+ * rewritten in place of them, so a tensor keeps its GGUF file offset. src == dst repacks in place; other
+ * overlap is undefined. INVALID_ARG: another dtype, rows not a multiple of 64, k not a positive multiple of the
+ * block, a byte count past uint64_t, or a null pointer (dst is then untouched). */
+larch_status larch_planes_repack(larch_dtype native, const void* src, void* dst, uint64_t rows, uint64_t k);
 /* c = alpha * a b_t^T + beta * c + bias, as BLAS with the cuBLASLt bias epilogue (bias is not scaled);
  * c is not read when beta == 0. cuBLAS/hipBLAS/MPS or own. a_f16: f16 [m, k]. b_f16_t: f16 [n, k],
  * the weight, transposed. bias_or_null: f32 [n] or NULL. c: f16 [m, n]; f32 for the lm_head, and for an
