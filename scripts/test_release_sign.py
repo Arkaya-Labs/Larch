@@ -49,6 +49,12 @@ class FakeGitHub:
             self.add("larch-setup-" + target + (".exe" if "windows" in target else ""), body)
             # Setup's package also carries the installer window, for the uninstall entry and launchers.
             files = [[exe, hashlib.sha256(body).hexdigest(), len(body)], ["larch-installer", "0" * 64, 1]]
+            if "apple" in target:
+                # On macOS the window is a bundle, and the disk image holds the same bundle.
+                files[1:] = [[rs.MAC_SETUP + "/Contents/Info.plist", "1" * 64, 2],
+                             [rs.MAC_SETUP + "/Contents/MacOS/larch-installer", "2" * 64, 3]]
+                self.image = [list(f) for f in files[1:]]
+                self.add("larch-installer-" + target + ".dmg", b"disk image")
             components["setup"][target + "-cpu"] = self.archive(f"setup-{target}-cpu-{V}.tar.zst", b"pack " + body, files)
         manifest = {"schema": 1, "version": V, "channel": "stable", "components": components, "runtimes": {},
                     "flavours": flavours, "gated": []}
@@ -113,6 +119,7 @@ def signing(gh):
     stack.enter_context(mock.patch.object(r, "inventory", lambda path: gh.inventory[path.name]))
     stack.enter_context(mock.patch.object(rs, "download", lambda asset, path, token: path.write_bytes(gh.blobs[asset["id"]])))
     stack.enter_context(mock.patch.object(rs, "compiled_keys", lambda: ["PRIMARY", "BACKUP"]))
+    stack.enter_context(mock.patch.object(rs, "disk_image", lambda path: gh.image))
     stack.enter_context(mock.patch.object(rs, "sign", lambda path, key, comment, primary: pathlib.Path(str(path) + ".minisig").write_text(comment)))
     return stack
 
@@ -144,6 +151,77 @@ class MacOnly(unittest.TestCase):
             sums = dict(reversed(line.split("  ")) for line in gh.asset("SHA256SUMS").decode().splitlines())
             self.assertIn("larch-setup-aarch64-apple-darwin", sums)
             self.assertNotIn("larch-setup-x86_64-pc-windows-msvc.exe", sums)
+            # The Mac download is listed, and the page links it with the Gatekeeper step.
+            dmg = "larch-installer-aarch64-apple-darwin.dmg"
+            self.assertEqual(sums[dmg], hashlib.sha256(gh.asset(dmg)).hexdigest())
+            self.assertIn(url(dmg), body)
+            self.assertIn("Open Anyway", body)
+
+    def test_cuda_ships_on_the_5070_ti_gate_alone(self):
+        targets = ["x86_64-pc-windows-msvc"]
+        base = {"cpu-m8", "clean-windows", "gpu-update-open-app"}
+        with tempfile.TemporaryDirectory() as temp:
+            temp = pathlib.Path(temp)
+            args = argparse.Namespace(version=V, channel="stable", gate_record=gate_record(temp / "a.md", base | {"cuda-5070ti"}))
+            self.assertEqual(rs.gates(args, targets)[1], ["cpu", "cuda"])
+            args.gate_record = gate_record(temp / "b.md", base | {"cuda-4060", "cuda-3050"})
+            self.assertEqual(rs.gates(args, targets)[1], ["cpu"])
+
+    def test_a_disk_image_that_differs_from_the_setup_package_is_refused_before_signing(self):
+        gh = FakeGitHub({"aarch64-apple-darwin": ["cpu", "metal"]})
+        gh.image = gh.image[:1] + [[rs.MAC_SETUP + "/Contents/MacOS/larch-installer", "3" * 64, 3]]
+        with tempfile.TemporaryDirectory() as temp, signing(gh):
+            key = pathlib.Path(temp) / "primary.key"
+            key.write_text("secret")
+            args = argparse.Namespace(version=V, channel="stable", gate_record=None, secret_key=key)
+            with self.assertRaisesRegex(ValueError, "disk image differs"):
+                rs.candidate(args)
+            self.assertNotIn("candidate.json", gh.channels)
+
+
+def mac_image(root):
+    """A disk image root as a clean build mounts it: the bundle, an executable installer, volume metadata."""
+    program = root / rs.MAC_SETUP / "Contents/MacOS/larch-installer"
+    program.parent.mkdir(parents=True)
+    program.write_bytes(b"installer")
+    program.chmod(0o755)
+    (root / rs.MAC_SETUP / "Contents/Info.plist").write_bytes(b"plist")
+    (root / ".fseventsd").mkdir()
+    (root / ".fseventsd/fseventsd-uuid").write_bytes(b"id")
+    return program
+
+
+class MacDiskImage(unittest.TestCase):
+    def test_a_clean_image_lists_only_its_bundle_files(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            mac_image(root)
+            self.assertEqual([f[0] for f in rs.image_files(root)],
+                             [rs.MAC_SETUP + "/Contents/Info.plist", rs.MAC_SETUP + "/Contents/MacOS/larch-installer"])
+
+    def test_an_installer_without_its_execute_bit_is_refused(self):
+        with tempfile.TemporaryDirectory() as temp:
+            mac_image(pathlib.Path(temp)).chmod(0o644)
+            with self.assertRaisesRegex(ValueError, "not an executable"):
+                rs.image_files(pathlib.Path(temp))
+
+    def test_anything_else_at_the_root_is_refused_hidden_or_not(self):
+        for extra in (".hidden", "Read me", ".fseventsd/run.sh"):
+            with self.subTest(extra=extra), tempfile.TemporaryDirectory() as temp:
+                root = pathlib.Path(temp)
+                mac_image(root)
+                (root / extra).write_bytes(b"x")
+                if extra.endswith(".sh"):
+                    (root / extra).chmod(0o755)
+                with self.assertRaisesRegex(ValueError, "something other than"):
+                    rs.image_files(root)
+
+    def test_a_bundle_that_is_a_symlink_is_refused(self):
+        with tempfile.TemporaryDirectory() as temp, tempfile.TemporaryDirectory() as elsewhere:
+            mac_image(pathlib.Path(elsewhere))
+            (pathlib.Path(temp) / rs.MAC_SETUP).symlink_to(pathlib.Path(elsewhere) / rs.MAC_SETUP)
+            with self.assertRaisesRegex(ValueError, "something other than"):
+                rs.image_files(pathlib.Path(temp))
 
 
 class CandidateThenPublish(unittest.TestCase):
@@ -155,6 +233,7 @@ class CandidateThenPublish(unittest.TestCase):
                 mock.patch.object(r, "inventory", lambda path: gh.inventory[path.name]), \
                 mock.patch.object(rs, "download", lambda asset, path, token: path.write_bytes(gh.blobs[asset["id"]])), \
                 mock.patch.object(rs, "compiled_keys", lambda: ["PRIMARY", "BACKUP"]), \
+                mock.patch.object(rs, "disk_image", lambda path: gh.image), \
                 mock.patch.object(rs, "sign", lambda path, key, comment, primary: pathlib.Path(str(path) + ".minisig").write_text(comment)):
             temp = pathlib.Path(temp)
             key = temp / "primary.key"

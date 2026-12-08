@@ -143,19 +143,15 @@ pub(super) fn finish_uninstall(t: &Transaction) -> Result<()> {
     }
     #[cfg(windows)]
     {
-        // Values go through environment variables, never command interpolation. No recursive rmdir.
-        let script = "ping -n 3 127.0.0.1 >nul & del /q \"%LARCH_RUN_FILE%\" & rmdir \"%LARCH_RUN_DIR%\" & rmdir \"%LARCH_ROOT%\"";
-        use std::os::windows::process::CommandExt;
-        Command::new("cmd.exe")
-            .args(["/d", "/v:off", "/c", script])
-            .env("LARCH_RUN_FILE", exe)
-            .env("LARCH_RUN_DIR", dir)
-            .env("LARCH_ROOT", t.root())
-            .creation_flags(0x00000008 | 0x08000000)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()?;
+        // No recursive rmdir: only the run copy, then the folders if they are empty.
+        crate::command::after_exit(
+            "del /q \"%LARCH_RUN_FILE%\" & rmdir \"%LARCH_RUN_DIR%\" & rmdir \"%LARCH_ROOT%\"",
+            &[
+                ("LARCH_RUN_FILE", exe.as_os_str()),
+                ("LARCH_RUN_DIR", dir.as_os_str()),
+                ("LARCH_ROOT", t.root().as_os_str()),
+            ],
+        )?;
     }
     Ok(())
 }

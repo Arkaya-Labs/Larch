@@ -253,10 +253,11 @@ impl Drop for Parking {
 /// A session to park a reading turn in, unless another web answer holds one or `larch`'s model
 /// has recurrent layers: those reuse parked KV only on a whole-sequence match, which a prefill
 /// of the pages so far never is, so every prefill would be computed again.
-// ponytail: Qwen 3.5's architectures by name; read the engine's recurrent-state flag when the
-// facade shows it
+// ponytail: Qwen 3.5's and Qwen 4's architectures by name; read the engine's recurrent-state flag
+// when the facade shows it
 pub fn parking(larch: &Larch) -> Option<Parking> {
-    if larch.deployment().arch.as_str().starts_with("qwen35") {
+    let arch = larch.deployment().arch;
+    if arch.as_str().starts_with("qwen35") || arch.as_str() == "qwen4" {
         return None;
     }
     let engine = larch.engine_id();

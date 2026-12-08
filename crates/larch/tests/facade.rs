@@ -1936,7 +1936,7 @@ fn rejected_startup_never_prints_ready_and_unknown_controls_reject() {
     assert_eq!(
         result.unwrap_err().to_string(),
         "--set decode_graphs=1 rejected: Unsupported; \
-         --set max_context=100 rejected: OutOfRange { min: 512.0, max: 131072.0 }"
+         --set max_context=100 rejected: OutOfRange { min: 512.0, max: 1048576.0 }"
     );
     assert!(
         !String::from_utf8(err)

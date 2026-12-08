@@ -34,7 +34,7 @@ use larch::{
 };
 use larch_model::{
     ModelConfig,
-    gguf::{self, Gguf, TensorInfo, Value},
+    gguf::{self, Gguf, ModelFile, TensorInfo, Value},
 };
 use larch_records::{
     Authority, HealthState, KnobReply, KnobRequest, REGISTRY, Read, ReadFrom, Record, RevertTarget,
@@ -748,7 +748,7 @@ impl App {
                 state: Mutex::default(),
                 hub: hf::Hub::new(),
                 building: Mutex::default(),
-                others: Mutex::new(other_model_dirs()),
+                others: Mutex::new(larch_fetch::other_model_dirs()),
                 gpu: OnceLock::new(),
                 libraries: Mutex::new(libraries),
                 web: Arc::new(AtomicBool::new(tasks_web(&file))),
@@ -821,7 +821,7 @@ impl App {
         let mut found = Vec::new();
         for dir in self.inner.libraries() {
             let mut paths = Vec::new();
-            model_files(&dir, 0, &mut paths);
+            larch_fetch::model_files(&dir, 0, &mut paths);
             found.extend(
                 paths
                     .into_iter()
@@ -837,9 +837,9 @@ impl App {
         {
             let mut paths = Vec::new();
             if app == "Ollama" {
-                ollama_models(dir, &mut paths);
+                larch_fetch::ollama_models(dir, &mut paths);
             } else {
-                model_files(dir, *depth, &mut paths);
+                larch_fetch::model_files(dir, *depth, &mut paths);
             }
             found.extend(paths.into_iter().map(|p| (app.clone(), dir.clone(), p)));
         }
@@ -939,7 +939,7 @@ impl App {
         // Its projector goes with it, unless another model of the folder pairs with it too: a stray
         // projector would pair with the next model that takes the folder alone.
         let projectors = projectors_named_for(&file);
-        let mut doomed: Vec<PathBuf> = match hf::split_part(&name) {
+        let mut doomed: Vec<PathBuf> = match larch_fetch::split_part(&name) {
             Some((stem, _, n)) => (1..=n)
                 .map(|i| dir.join(format!("{stem}-{i:05}-of-{n:05}.gguf")))
                 .collect(),
@@ -960,8 +960,8 @@ impl App {
         // snapshot that means the whole snapshot, whose root projector its folders' models share.
         let mut others = Vec::new();
         match snapshot_of(&file) {
-            Some(root) => model_files(root, 1, &mut others),
-            None => model_files(&dir, 0, &mut others),
+            Some(root) => larch_fetch::model_files(root, 1, &mut others),
+            None => larch_fetch::model_files(&dir, 0, &mut others),
         }
         for projector in projectors {
             if others
@@ -1044,9 +1044,8 @@ impl App {
     }
 
     fn model_entry(&self, path: PathBuf) -> Option<ModelEntry> {
-        let file = File::open(&path).ok()?;
-        let size_bytes = file.metadata().ok()?.len();
-        let g = Gguf::read(BufReader::new(file), size_bytes).ok()?;
+        let (file, g) = ModelFile::open(&path).ok()?;
+        let size_bytes = file.len();
         let text = |key: &str| g.get(key).and_then(Value::as_str).map(str::to_owned);
         let supported = runnable(&g);
         let fit = match supported
@@ -1129,6 +1128,9 @@ impl App {
         }
         // The engine gives a GGUF model's prefix cache these blocks.
         let prefix_cache = opts.prefix_cache_blocks > 0;
+        // A chat the pool is short of (an idle one, or a helper that gives way) moves its KV to
+        // disk instead of losing it, and its next turn goes on from there.
+        larch::set_kv_spill(&mut opts, Some(self.inner.data.as_path()));
         // A vision projector beside the model loads with it (the engine makes room for a few
         // images); one that will not (a backend without the vision ops, a device without the room)
         // leaves the model to load alone, as it did before projectors were looked for, and the app
@@ -3601,7 +3603,7 @@ fn ggufs_beside(model: &Path) -> (Vec<PathBuf>, HashSet<String>) {
             }
             if lower.contains("mmproj") {
                 projectors.push(p);
-            } else if own && hf::split_part(&lower).is_none_or(|(_, part, _)| part == 1) {
+            } else if own && larch_fetch::split_part(&lower).is_none_or(|(_, part, _)| part == 1) {
                 models.insert(model_stem(name));
             }
         }
@@ -3658,7 +3660,7 @@ pub(crate) fn model_stem(name: &str) -> String {
     let Some(mut stem) = lower.strip_suffix(".gguf") else {
         return lower;
     };
-    if let Some((s, ..)) = hf::split_part(&lower) {
+    if let Some((s, ..)) = larch_fetch::split_part(&lower) {
         stem = s;
     }
     if let Some(rest) = stem.strip_prefix("mmproj") {
@@ -3752,9 +3754,11 @@ fn loads(t: &TensorInfo) -> bool {
 
 /// Whether the engine built for `backend` loads tensor `t`'s type: Q2_K only as routed experts
 /// (`larch repack`'s) and only where CUDA or the CPU runs them; no GPU has a Q2_K kernel for the
-/// other matrices, and Metal and HIP refuse Q2_K at load (`no_weights`).
+/// other matrices, and Metal and HIP refuse Q2_K at load (`no_weights`). bf16 only where the
+/// loader copies it ([`gguf::loads_bf16`]).
 fn loads_on(t: &TensorInfo, backend: &str) -> bool {
-    gguf::dtype(t.ggml_type).is_ok_and(|d| {
+    let bf16 = t.ggml_type == gguf::BF16 && gguf::loads_bf16(&t.name);
+    bf16 || gguf::dtype(t.ggml_type).is_ok_and(|d| {
         d != larch_kernels::DType::Q2K
             || (t.name.ends_with("_exps.weight") && matches!(backend, "cuda" | "cpu"))
     })
@@ -3949,103 +3953,6 @@ fn camel(v: impl Debug) -> String {
     s[..1].to_lowercase() + &s[1..]
 }
 
-/// Where other apps keep the GGUFs they download, from their documented defaults and overrides:
-/// (app, folder, how many folder levels below it the files sit).
-fn other_model_dirs() -> Vec<(String, PathBuf, usize)> {
-    let var = |k: &str| {
-        std::env::var_os(k)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    };
-    // A HOME set on Windows (MSYS2, Emacs) is not where these apps keep their models.
-    let home = home();
-    let at = |p: &str| home.as_ref().map(|h| h.join(p));
-    let cache = if cfg!(windows) {
-        var("LOCALAPPDATA")
-    } else if cfg!(target_os = "macos") {
-        at("Library/Caches")
-    } else {
-        var("XDG_CACHE_HOME").or_else(|| at(".cache"))
-    };
-    let app_data = if cfg!(windows) {
-        var("LOCALAPPDATA")
-    } else if cfg!(target_os = "macos") {
-        at("Library/Application Support")
-    } else {
-        var("XDG_DATA_HOME").or_else(|| at(".local/share"))
-    };
-    [
-        ("LM Studio", at(".lmstudio/models"), 2),
-        ("LM Studio", at(".cache/lm-studio/models"), 2),
-        (
-            "Ollama",
-            var("OLLAMA_MODELS").or_else(|| at(".ollama/models")),
-            0,
-        ),
-        // Where huggingface_hub keeps it, and Larch downloads to: `models--<owner>--<name>/
-        // snapshots/<commit>/`, and one folder more for a split model's parts.
-        ("Hugging Face", larch_fetch::hf_cache(), 4),
-        (
-            "llama.cpp",
-            var("LLAMA_CACHE").or_else(|| cache.map(|c| c.join("llama.cpp"))),
-            0,
-        ),
-        ("Jan", at("jan/models"), 2),
-        (
-            "Jan",
-            var("APPDATA")
-                .or_else(|| app_data.clone())
-                .map(|d| d.join("Jan/data/models")),
-            2,
-        ),
-        ("GPT4All", app_data.map(|d| d.join("nomic.ai/GPT4All")), 0),
-    ]
-    .into_iter()
-    .filter_map(|(app, dir, depth)| Some((app.to_owned(), dir?, depth)))
-    .collect()
-}
-
-/// The model GGUFs in `dir` and up to `depth` folder levels below it, sorted. Vision projectors
-/// and the second and later parts of a split model are not models on their own.
-fn model_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut paths: Vec<_> = entries.filter_map(|e| Some(e.ok()?.path())).collect();
-    paths.sort();
-    for p in paths {
-        let name = p
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_lowercase();
-        if p.is_dir() {
-            if depth > 0 {
-                model_files(&p, depth - 1, out);
-            }
-        } else if name.ends_with(".gguf") && !name.contains("mmproj") && whole_split(&p) {
-            out.push(p);
-        }
-    }
-}
-
-/// Whether `p` is a model on its own: not a split model's later part, and its first part only
-/// with every part beside it. A download that failed (or still runs) on part 2 listed part 1,
-/// which loaded only to fail, after unloading the model that was running.
-fn whole_split(p: &Path) -> bool {
-    let name = p.file_name().unwrap_or_default().to_string_lossy();
-    match hf::split_part(&name) {
-        None => true,
-        Some((stem, part, n)) => {
-            part == 1
-                && (2..=n).all(|i| {
-                    p.with_file_name(format!("{stem}-{i:05}-of-{n:05}.gguf"))
-                        .is_file()
-                })
-        }
-    }
-}
-
 /// Deletes a model file. A link in a Hugging Face cache snapshot (`<repo>/snapshots/<commit>/<path>`)
 /// takes the blob it links to (`<repo>/blobs/<hash>`) with it, and the links to that blob at the
 /// same path in the repo's other snapshots: left dangling, `hf cache scan` calls the repo corrupt.
@@ -4070,38 +3977,6 @@ fn remove_model_file(f: &Path) -> io::Result<()> {
         return fs::remove_file(&blob);
     }
     fs::remove_file(f)
-}
-
-/// Ollama's models: each manifest names its weights blob (a GGUF without the extension).
-fn ollama_models(dir: &Path, out: &mut Vec<PathBuf>) {
-    let mut manifests = Vec::new();
-    let mut stack = vec![(dir.join("manifests"), 0)];
-    while let Some((d, level)) = stack.pop() {
-        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
-            let p = e.path();
-            // host/namespace/model/tag
-            if p.is_dir() && level < 3 {
-                stack.push((p, level + 1));
-            } else if p.is_file() {
-                manifests.push(p);
-            }
-        }
-    }
-    manifests.sort();
-    for m in manifests {
-        let Some(json) = std::fs::read(&m)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        else {
-            continue;
-        };
-        let layers = json["layers"].as_array().into_iter().flatten();
-        for l in layers.filter(|l| l["mediaType"] == "application/vnd.ollama.image.model") {
-            if let Some(digest) = l["digest"].as_str() {
-                out.push(dir.join("blobs").join(digest.replace(':', "-")));
-            }
-        }
-    }
 }
 
 /// The sender a chat's agent hands its memory receipts to (its `remember`'s and its captures'):
@@ -4496,7 +4371,7 @@ mod tests {
         let part = |i: u32| dir.join(format!("Big-Q4_K_M-{i:05}-of-00003.gguf"));
         let listed = || {
             let mut out = Vec::new();
-            model_files(&dir, 0, &mut out);
+            larch_fetch::model_files(&dir, 0, &mut out);
             out
         };
         fs::write(part(1), b"").unwrap();
@@ -4622,21 +4497,26 @@ mod tests {
         }
     }
 
-    /// The MTP layer's bf16 routers (bartowski's Qwen3.5 35B) do not make the model unrunnable;
-    /// a bf16 tensor in the trunk does.
+    /// The MTP layer's bf16 routers (bartowski's Qwen3.5 35B) and Qwen 4's bf16 indexer and head
+    /// mix do not make the model unrunnable; a bf16 tensor elsewhere in the trunk does.
     #[test]
     fn bf16_in_the_mtp_layer_still_runs() {
-        let arch = larch_model::Arch::Qwen35Moe;
-        let mut g = Gguf::parse(&larch_model::tiny::gguf_mtp(arch, 3)).unwrap();
-        assert!(g.tensors.iter().any(|t| t.ggml_type == 30));
-        assert!(runnable(&g));
-        let i = g
-            .tensors
-            .iter()
-            .position(|t| t.name.starts_with("blk.0."))
-            .unwrap();
-        g.tensors[i].ggml_type = 30;
-        assert!(!runnable(&g));
+        use larch_model::{Arch, tiny};
+        for file in [
+            tiny::gguf_mtp(Arch::Qwen35Moe, 3),
+            tiny::gguf(Arch::Qwen4, 3),
+        ] {
+            let mut g = Gguf::parse(&file).unwrap();
+            assert!(g.tensors.iter().any(|t| t.ggml_type == 30));
+            assert!(runnable(&g));
+            let i = g
+                .tensors
+                .iter()
+                .position(|t| t.name.starts_with("blk.0."))
+                .unwrap();
+            g.tensors[i].ggml_type = 30;
+            assert!(!runnable(&g));
+        }
     }
 
     /// A receipt an agent sends reaches the UI as the chat's `memorySaved` event, with the

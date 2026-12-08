@@ -75,9 +75,8 @@ impl From<KError> for RepackError {
     }
 }
 
-/// GGML's Q2_K and BF16 type ids.
+/// GGML's Q2_K type id.
 const GGML_Q2_K: u32 = 10;
-const GGML_BF16: u32 = 30;
 
 /// The metadata key listing a mixed layer's cold experts (u32, ascending), whose rows are its
 /// `ffn_{gate,up,down}_cold_exps` tensors; its `ffn_*_exps` tensors hold the other experts, in id order.
@@ -176,6 +175,12 @@ fn write(
             "a general.alignment other than 32".into(),
         ));
     }
+    // A split model's first part holds only some of its tensors.
+    if (g.get("split.count")).is_some_and(|n| n.as_u64() != Some(1)) {
+        return Err(RepackError::Plan(
+            "a split model; merge its parts first (llama-gguf-split --merge)".into(),
+        ));
+    }
     // A mixed layer's tensors are not its experts' whole tensors; an empty array's element type,
     // which gguf::Value drops, would change in the copy.
     if let Some(l) = layers.iter().find(|&&l| g.get(&cold_key(l)).is_some()) {
@@ -202,8 +207,7 @@ fn write(
         let elems: u64 = t.dims.iter().product();
         let Some((l, p)) = plan(t) else {
             let bytes = match t.ggml_type {
-                ty if gguf::dtype(ty).is_ok() => t.bytes,
-                GGML_BF16 => 2 * elems,
+                ty if gguf::dtype(ty).is_ok() || ty == gguf::BF16 => t.bytes,
                 ty => {
                     return Err(RepackError::Plan(format!(
                         "{}: GGML type {ty} unsized",

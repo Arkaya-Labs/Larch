@@ -129,10 +129,8 @@ impl QwenVisionConfig {
             max_pixels: pixels("image_max_pixels", MAX_TOKENS * area)?.min(max_cap),
         };
         // Whole patches; llama.cpp's graph is written for a 2 x 2 merge; a head width attn_full
-        // takes (64 everywhere, 72 for the 35B's encoder on the CPU reference and Metal); stds that
+        // takes on every backend with a projector (64, or 72 for the 35B's encoder); stds that
         // divide; a position grid that resizes (and fits 16k rows); a token range that is one.
-        // ponytail: CUDA's attn_full is 64 only, so the engine refuses a 72-wide encoder on CUDA at
-        // load; add 72 to attn_full_tc_k when the 35B's images are wanted on CUDA.
         let ok = image_size.is_multiple_of(patch)
             && c.merge == 2
             && c.n_embd.is_multiple_of(c.n_head)

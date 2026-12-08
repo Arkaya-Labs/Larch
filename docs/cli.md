@@ -38,7 +38,7 @@ again. The conversation kept their attention state (the KV cache) from the previ
 | `--device <n>` | GPU ordinal. The default is 0 |
 | `--no-keep-kv` | Don't keep the conversation's state between turns. Each turn computes the whole prompt again |
 | `--mmproj <file>` | Vision projector GGUF for the model, so images in a resumed chat are seen again |
-| `--drafter <file>` | Draft model GGUF for speculative decoding, or `mtp` to use the model's own MTP block |
+| `--drafter <file>` | Draft model GGUF for speculative decoding, or `mtp` to use the model's own MTP block. The load keeps it at the most guessing chats (up to four) whose memory costs no chat, else at one, and loads without it where one would not fit on the GPU; `LARCH_GUESS_CHATS` sets the count by hand |
 | `--cpu` | Run on the CPU reference |
 | `--resume <id>` | Continue the transcript with this ID |
 | `--data-dir <dir>` | Base directory for transcripts |
@@ -80,6 +80,54 @@ larch serve -m <dir>/m4.gguf
 | `--device <n>`, `--cpu` | As for `chat` |
 
 Endpoints, request fields and authentication are in [HTTP API](api.md).
+
+`-m` takes a path or a name, such as an Ollama model like `qwen3.5:9b`: see
+[Models you already have](models.md#where-to-get-models).
+
+## Launch
+
+One command runs a coding agent on a local model:
+
+```sh
+larch launch claude -m qwen3.5:9b
+```
+
+`larch launch` uses the `larch serve` already listening on the port. If none is running, it starts one with
+`-m` and stops it when the agent exits. It then runs the agent with the settings that point it at the
+server. It never edits the agent's own configuration files. Ctrl-C reaches the agent, which stops its
+turn, and leaves the server running. The server's log goes to `logs/serve-<port>.log` in Larch's data
+folder, so it does not draw over the agent's screen.
+
+Run it again in another terminal and the second agent uses the same server, which serves both agents
+together. A server that `larch launch` started still stops when the agent it started for exits. For a
+server that agents come and go on, run `larch serve -m <model>` in a terminal of its own and launch
+agents without `-m`.
+
+| Agent | What it gets |
+|---|---|
+| `claude` (Claude Code) | `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN` and the three `ANTHROPIC_DEFAULT_*_MODEL` variables, set to the served model, `CLAUDE_CODE_MAX_CONTEXT_TOKENS` set to the server's context, and `CLAUDE_CODE_MAX_OUTPUT_TOKENS` set to a quarter of it, from 8,192 to 32,000, unless you set it |
+| `codex` (Codex CLI) | A `larch` model provider through `-c` overrides, on `/v1/responses` (`wire_api = "responses"`), with `model_context_window` set to the server's context and `model_auto_compact_token_limit` to four fifths of it |
+| `opencode` | A `larch` provider through `OPENCODE_CONFIG_CONTENT`, with the model's `limit` set to the server's context and a quarter of it for output |
+
+Each agent is told the server's context so that it compacts its conversation before the server
+refuses it; on its own, Claude Code assumes 1M tokens for a model name it does not know and
+OpenCode 200,000. Claude Code compacts at its window less its answer cap (at most 20,000) less
+13,000 (read from Claude Code 2.1.337's own code), so the smaller cap leaves the conversation more
+of a small window. Below about 44,000 tokens of context it still compacts before its own prompt and
+tools fit, and `larch launch claude` says so. A prompt past the
+context gets Anthropic's `prompt is too long` message on every API, and the code
+`context_length_exceeded` on the OpenAI APIs, which Codex compacts on.
+
+| Option | Effect |
+|---|---|
+| `-m <model>` | The model to serve when no server is running, as `serve -m` takes it. With a server running, it must be the model that server serves |
+| `--port <n>` | The port of the server to use or start. The default is `8080` |
+| `-- <args>` | Passed to the agent |
+
+`LARCH_API_KEY`, when set, is sent to the server and handed to the agent. Anthropic doesn't endorse
+or support routing Claude Code to non-Claude models through a gateway
+([its words](https://code.claude.com/docs/en/llm-gateway)), and the agent's quality depends on the
+model you choose.
 
 ## Benchmark
 

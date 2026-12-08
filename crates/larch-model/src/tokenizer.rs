@@ -110,7 +110,7 @@ enum Frag<'a> {
 }
 
 impl Tokenizer {
-    /// Reads `tokenizer.ggml.*`: byte-level BPE with the `llama-bpe`, `qwen2` or `qwen35`
+    /// Reads `tokenizer.ggml.*`: byte-level BPE with the `llama-bpe`, `qwen2`, `qwen35` or `qwen4`
     /// pre-tokeniser, or SPM.
     /// `UnsupportedArch` for another tokenizer; `BadGguf(KEY, 0)` for a missing or malformed key,
     /// including a vocabulary without a token for every byte.
@@ -128,6 +128,8 @@ impl Tokenizer {
                 }
                 ("gpt2", Some("qwen2")) => (false, 1, false, false, false, (11, 11)),
                 ("gpt2", Some("qwen35")) => (false, 1, true, false, false, (11, 11)),
+                // llama.cpp: Qwen 3.5's pre-tokeniser, but a whole-word token wins over the merges.
+                ("gpt2", Some("qwen4")) => (false, 1, true, true, false, (11, 11)),
                 _ => return Err(LoadError::UnsupportedArch),
             };
         let text = key("tokens")
@@ -367,7 +369,7 @@ impl Tokenizer {
     }
 
     /// Control and unknown tokens show no text in generated output (llama.cpp's `special = false`).
-    fn hidden(&self, id: u32) -> bool {
+    pub fn hidden(&self, id: u32) -> bool {
         matches!(
             self.kind.get(id as usize),
             Some(Kind::Control | Kind::Unknown)
