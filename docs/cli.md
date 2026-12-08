@@ -38,7 +38,7 @@ again. The conversation kept their attention state (the KV cache) from the previ
 | `--device <n>` | GPU ordinal. The default is 0 |
 | `--no-keep-kv` | Don't keep the conversation's state between turns. Each turn computes the whole prompt again |
 | `--mmproj <file>` | Vision projector GGUF for the model, so images in a resumed chat are seen again |
-| `--drafter <file>` | Draft model GGUF for speculative decoding, or `mtp` to use the model's own MTP block |
+| `--drafter <file>` | Draft model GGUF for speculative decoding, or `mtp` to use the model's own MTP block. The load keeps it at the most guessing chats (up to four) whose memory costs no chat, else at one, and loads without it where one would not fit on the GPU; `LARCH_GUESS_CHATS` sets the count by hand |
 | `--cpu` | Run on the CPU reference |
 | `--resume <id>` | Continue the transcript with this ID |
 | `--data-dir <dir>` | Base directory for transcripts |
@@ -105,9 +105,18 @@ agents without `-m`.
 
 | Agent | What it gets |
 |---|---|
-| `claude` (Claude Code) | `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN` and the three `ANTHROPIC_DEFAULT_*_MODEL` variables, set to the served model |
-| `codex` (Codex CLI) | A `larch` model provider through `-c` overrides, on `/v1/responses` (`wire_api = "responses"`) |
-| `opencode` | A `larch` provider through `OPENCODE_CONFIG_CONTENT` |
+| `claude` (Claude Code) | `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN` and the three `ANTHROPIC_DEFAULT_*_MODEL` variables, set to the served model, `CLAUDE_CODE_MAX_CONTEXT_TOKENS` set to the server's context, and `CLAUDE_CODE_MAX_OUTPUT_TOKENS` set to a quarter of it, from 8,192 to 32,000, unless you set it |
+| `codex` (Codex CLI) | A `larch` model provider through `-c` overrides, on `/v1/responses` (`wire_api = "responses"`), with `model_context_window` set to the server's context and `model_auto_compact_token_limit` to four fifths of it |
+| `opencode` | A `larch` provider through `OPENCODE_CONFIG_CONTENT`, with the model's `limit` set to the server's context and a quarter of it for output |
+
+Each agent is told the server's context so that it compacts its conversation before the server
+refuses it; on its own, Claude Code assumes 1M tokens for a model name it does not know and
+OpenCode 200,000. Claude Code compacts at its window less its answer cap (at most 20,000) less
+13,000 (read from Claude Code 2.1.337's own code), so the smaller cap leaves the conversation more
+of a small window. Below about 44,000 tokens of context it still compacts before its own prompt and
+tools fit, and `larch launch claude` says so. A prompt past the
+context gets Anthropic's `prompt is too long` message on every API, and the code
+`context_length_exceeded` on the OpenAI APIs, which Codex compacts on.
 
 | Option | Effect |
 |---|---|

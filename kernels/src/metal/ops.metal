@@ -10,13 +10,8 @@
 using namespace metal;
 using namespace mpp::tensor_ops;
 
-typedef device const uchar* bytes_in;
-
-static inline float h16(bytes_in p) { return float(*(device const half*)p); }
-template <typename T>
-static inline T at(bytes_in p, u64 rs, uint i) {  // element i of a vector, or row i's first element
-  return *(device const T*)(p + i * rs);
-}
+#include "quants.h"
+using namespace lq;
 
 /// metal_perf's peak-bandwidth probe: 16 bytes per thread, the tail byte by byte.
 kernel void vv_perf_copy(device const uchar* source [[buffer(0)]], device uchar* destination [[buffer(1)]],
@@ -29,155 +24,6 @@ kernel void vv_perf_copy(device const uchar* source [[buffer(0)]], device uchar*
   }
   const uint tail = uint(bytes - offset);
   for (uint byte = 0; byte < tail; ++byte) destination[offset + byte] = source[offset + byte];
-}
-
-// GGML block decoders, in ggml-quants.c's f32 expression order (the CPU reference's): each writes the
-// 32 elements of sub-block c of the block at b.
-// Not static: Metal silently drops kernel instantiations whose template argument is a static function.
-typedef void (*deq_fn)(bytes_in b, int c, thread float* y);
-
-void deq_q8_0(bytes_in b, int, thread float* y) {
-  const float d = h16(b);
-  for (int j = 0; j < 32; ++j) y[j] = float(as_type<char>(b[2 + j])) * d;
-}
-
-void deq_q4_0(bytes_in b, int, thread float* y) {
-  const float d = h16(b);
-  for (int j = 0; j < 16; ++j) {
-    y[j] = float(int(b[2 + j] & 0xF) - 8) * d;
-    y[j + 16] = float(int(b[2 + j] >> 4) - 8) * d;
-  }
-}
-
-void deq_q5_0(bytes_in b, int, thread float* y) {
-  const float d = h16(b);
-  const uint qh = uint(b[2]) | uint(b[3]) << 8 | uint(b[4]) << 16 | uint(b[5]) << 24;
-  for (int j = 0; j < 16; ++j) {
-    const int xh0 = int(((qh >> j) << 4) & 0x10), xh1 = int((qh >> (j + 12)) & 0x10);
-    y[j] = float(int((b[6 + j] & 0xF) | xh0) - 16) * d;
-    y[j + 16] = float(int((b[6 + j] >> 4) | xh1) - 16) * d;
-  }
-}
-
-// The 6-bit scale and min of sub-block j of a Q4_K/Q5_K block (ggml's get_scale_min_k4).
-static void scale_min_k4(int j, bytes_in q, thread float& sc, thread float& m) {
-  if (j < 4) {
-    sc = q[j] & 63;
-    m = q[j + 4] & 63;
-  } else {
-    sc = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
-    m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
-  }
-}
-
-void deq_q4_k(bytes_in b, int c, thread float* y) {
-  float sc, m;
-  scale_min_k4(c, b + 4, sc, m);
-  const float d = h16(b) * sc, mn = h16(b + 2) * m;
-  bytes_in q = b + 16 + 32 * (c / 2);
-  for (int l = 0; l < 32; ++l) y[l] = d * float(c & 1 ? q[l] >> 4 : q[l] & 0xF) - mn;
-}
-
-void deq_q5_k(bytes_in b, int c, thread float* y) {
-  float sc, m;
-  scale_min_k4(c, b + 4, sc, m);
-  const float d = h16(b) * sc, mn = h16(b + 2) * m;
-  bytes_in qh = b + 16, ql = b + 48 + 32 * (c / 2);
-  const uchar u = uchar(1 << c);
-  for (int l = 0; l < 32; ++l) y[l] = d * float((c & 1 ? ql[l] >> 4 : ql[l] & 0xF) + (qh[l] & u ? 16 : 0)) - mn;
-}
-
-// Sub-block c of a Q3_K block (hmask 32, qs 64, 12 scale bytes, d): bit pair u of half n, high bit 4 n + u of
-// hmask (clear: minus 4), 16 elements per signed 6-bit scale (low nibble from byte i % 8, top 2 bits from
-// byte 8 + i % 4 at bit 2 (i / 4), minus 32).
-// Two elements per 2-byte load (larch.h keeps weights 2-byte aligned and the block is 110 bytes): byte l is the
-// low byte of ushort l / 2.
-void deq_q3_k(bytes_in b, int c, thread float* y) {
-  const int n = c / 4, u = c % 4;
-  device const ushort* q = (device const ushort*)(b + 32 + 32 * n);
-  device const ushort* hm = (device const ushort*)b;
-  bytes_in s = b + 96;
-  const float d = h16(b + 108);
-  for (int h = 0; h < 2; ++h) {
-    const int i = 8 * n + 2 * u + h;
-    const float dl = d * float(int((i < 8 ? s[i] & 0xF : s[i - 8] >> 4) | (s[8 + i % 4] >> (2 * (i / 4)) & 3) << 4) - 32);
-    for (int l = 8 * h; l < 8 * h + 8; ++l) {
-      const uint qq = q[l], hh = hm[l];
-      y[2 * l] = dl * float(int((qq >> (2 * u)) & 3) - (hh >> (4 * n + u) & 1 ? 0 : 4));
-      y[2 * l + 1] = dl * float(int((qq >> (8 + 2 * u)) & 3) - (hh >> (8 + 4 * n + u) & 1 ? 0 : 4));
-    }
-  }
-}
-
-// Half h (16 elements) of deq_q3_k's sub-block c, for kernels that give each thread 16 elements.
-static void deq16_q3_k(bytes_in b, int c, int h, thread float* y) {
-  const int n = c / 4, u = c % 4, i = 8 * n + 2 * u + h;
-  device const ushort* q = (device const ushort*)(b + 32 + 32 * n);
-  device const ushort* hm = (device const ushort*)b;
-  bytes_in s = b + 96;
-  const float dl = h16(b + 108) * float(int((i < 8 ? s[i] & 0xF : s[i - 8] >> 4) | (s[8 + i % 4] >> (2 * (i / 4)) & 3) << 4) - 32);
-  for (int l = 0; l < 8; ++l) {
-    const uint qq = q[8 * h + l], hh = hm[8 * h + l];
-    y[2 * l] = dl * float(int((qq >> (2 * u)) & 3) - (hh >> (4 * n + u) & 1 ? 0 : 4));
-    y[2 * l + 1] = dl * float(int((qq >> (8 + 2 * u)) & 3) - (hh >> (8 + 4 * n + u) & 1 ? 0 : 4));
-  }
-}
-
-// deq16_q3_k in two halves, so a kernel can load step k + 1's bytes into registers while step k multiplies:
-// the bytes deq16_q3_k reads, then the same math on them. A zeroed q3k16 (d 0) decodes to zeros.
-struct q3k16 {
-  ushort q[8], hm[8];
-  uchar s0, s1;
-  half d;
-};
-static q3k16 load16_q3_k(bytes_in b, int c, int h) {
-  const int n = c / 4, u = c % 4, i = 8 * n + 2 * u + h;
-  device const ushort* q = (device const ushort*)(b + 32 + 32 * n);
-  device const ushort* hm = (device const ushort*)b;
-  q3k16 v;
-  for (int l = 0; l < 8; ++l) {
-    v.q[l] = q[8 * h + l];
-    v.hm[l] = hm[8 * h + l];
-  }
-  v.s0 = b[96 + (i < 8 ? i : i - 8)];
-  v.s1 = b[96 + 8 + i % 4];
-  v.d = *(device const half*)(b + 108);
-  return v;
-}
-static void dec16_q3_k(thread const q3k16& v, int c, int h, thread float* y) {
-  const int n = c / 4, u = c % 4, i = 8 * n + 2 * u + h;
-  const float dl = float(v.d) * float(int((i < 8 ? v.s0 & 0xF : v.s0 >> 4) | (v.s1 >> (2 * (i / 4)) & 3) << 4) - 32);
-  for (int l = 0; l < 8; ++l) {
-    const uint qq = v.q[l], hh = v.hm[l];
-    y[2 * l] = dl * float(int((qq >> (2 * u)) & 3) - (hh >> (4 * n + u) & 1 ? 0 : 4));
-    y[2 * l + 1] = dl * float(int((qq >> (8 + 2 * u)) & 3) - (hh >> (8 + 4 * n + u) & 1 ? 0 : 4));
-  }
-}
-
-void deq_q6_k(bytes_in b, int c, thread float* y) {
-  const int n = c / 4, q4 = c % 4;  // 128-element half, then 32-element quarter within it
-  bytes_in ql = b + 64 * n + 32 * (q4 & 1), qh = b + 128 + 32 * n;
-  device const char* sc = (device const char*)(b + 192 + 8 * n + 2 * q4);
-  const float d = h16(b + 208);
-  for (int l = 0; l < 32; ++l) {
-    const int q = int((q4 < 2 ? ql[l] & 0xF : ql[l] >> 4) | ((qh[l] >> (2 * q4)) & 3) << 4) - 32;
-    y[l] = d * float(sc[l / 16]) * float(q);
-  }
-}
-
-// Element l of sub-block c of a Q6_K block, as deq_q6_k decodes it, for kernels whose adjacent threads decode
-// adjacent elements.
-static float deq1_q6_k(bytes_in b, int c, int l) {
-  const int n = c / 4, q4 = c % 4;
-  const uchar ql = b[64 * n + 32 * (q4 & 1) + l], qh = b[128 + 32 * n + l];
-  const int q = int((q4 < 2 ? ql & 0xF : ql >> 4) | ((qh >> (2 * q4)) & 3) << 4) - 32;
-  return h16(b + 208) * float(((device const char*)b)[192 + 8 * n + 2 * q4 + l / 16]) * float(q);
-}
-
-// Sub-block c (32 elements) of a row of QK-element, BYTES-byte blocks.
-template <int QK, int BYTES, deq_fn F>
-static void deq32(bytes_in row, uint c, thread float* y) {
-  F(row + c / (QK / 32) * BYTES, int(c % (QK / 32)), y);
 }
 
 // Element (r, n) of a matmul's c: bias[n] added when there is one, then stored as c's f32 or f16.
@@ -220,11 +66,11 @@ kernel void dequant(bytes_in w [[buffer(0)]], device uchar* out [[buffer(1)]], c
 
 // mmvq: one simdgroup per output column n. Lane l decodes sub-blocks l, l + 32, ... of w's row n once
 // and multiplies each into every x row (rows <= 16). a = x, b = w, c = out.
-// Each column reads all of x again, so backend.mm sends 1 row of Q4_K and Q6_K to vv_mmvq1_*, 3-16 rows of
-// them to mmvq_mma, and more rows of the other formats, or 2 rows, to mmvq_ext and mmvq_mm below.
-// ponytail: mmvq_mma decodes Q4_K and Q6_K only. Q5_K, Q8_0, Q4_0 and Q5_0 keep mmvq_ext and mmvq_mm (Q8_0
+// Each column reads all of x again, so backend.mm sends 1 row to vv_mmvq1_*, 2-16 rows of the K-quants to
+// mmvq_mma (Q4_K, Q5_K and Q6_K from 3), and the other rows and formats to mmvq_ext and mmvq_mm below.
+// ponytail: mmvq_mma decodes the K-quants only. Q8_0, Q4_0 and Q5_0 keep mmvq_ext and mmvq_mm (Q8_0
 // 14336 x 4096 at 8 rows: 548 us, llama.cpp 541, M5, 10 Oct). Give mmvq_mma a 16-weight decoder for a format
-// when a model with it shows mmvq in W2.
+// when a model with it shows mmvq in W2 (Q3_K and Q5_K: the 35B's 8-chat decode, 27 Nov).
 template <int QK, int BYTES, deq_fn F>
 kernel void mmvq(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], bytes_in bias [[buffer(2)]],
                  device uchar* out [[buffer(3)]], constant mm_args& a [[buffer(4)]],
@@ -555,8 +401,19 @@ kernel void mmvq_ext(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], bytes_i
   }
 }
 
-// 16 weights, piece p (0-15) of a 256-weight Q4_K or Q6_K block, for mmvq_mma.
+// 16 weights, piece p (0-15) of a 256-weight K-quant block (elements 16 p to 16 p + 15), for mmvq_mma.
 typedef void (*deq16_fn)(bytes_in b, int p, thread float* y);
+void deq16p_q3_k(bytes_in b, int p, thread float* y) { deq16_q3_k(b, p / 2, p % 2, y); }
+void deq16_q5_k(bytes_in b, int p, thread float* y) {
+  const int c = p / 2, h = p % 2;
+  float sc, m;
+  scale_min_k4(c, b + 4, sc, m);
+  const float d = h16(b) * sc, mn = h16(b + 2) * m;
+  bytes_in qh = b + 16 + 16 * h, ql = b + 48 + 32 * (c / 2) + 16 * h;
+  const uchar u = uchar(1 << c);
+#pragma clang loop unroll(full)
+  for (int l = 0; l < 16; ++l) y[l] = d * float((c & 1 ? ql[l] >> 4 : ql[l] & 0xF) + (qh[l] & u ? 16 : 0)) - mn;
+}
 void deq16_q4_k(bytes_in b, int p, thread float* y) {
   const int c = p / 2;
   float sc, m;
@@ -577,7 +434,7 @@ void deq16_q6_k(bytes_in b, int p, thread float* y) {
   }
 }
 
-// mmvq for 3-16 rows of Q4_K and Q6_K on simdgroup matrices, after llama.cpp's few-row MMA kernel (mul_mv_mma):
+// mmvq for 2-16 rows of the K-quants on simdgroup matrices, after llama.cpp's few-row MMA kernel (mul_mv_mma):
 // a threadgroup owns 8 NT columns of w and all 8 RT rows of x, and its MMVQ_MMA_SG simdgroups split k in 64-wide
 // steps. A lane decodes the 16 weights its A fragments hold straight into registers and loads the x values of
 // its B fragments, so threadgroup memory only sums the simdgroups' partial tiles at the end. The loops must be
@@ -586,6 +443,24 @@ void deq16_q6_k(bytes_in b, int p, thread float* y) {
 // 16 (j / 2) + 8 (j % 2) + s of the step, so the A fragments of lane l hold piece fn / 2 of row fm.
 inline ushort mma_fm(ushort l) { return ((l / 4) & 4) + ((l / 2) % 4); }
 inline ushort mma_fn(ushort l) { return ((l / 4) & 2) * 2 + (l % 2) * 2; }
+
+// One 8x8x8 MMA on operands held in plain registers, c += a b, lane l holding elements (fm, fn), (fm, fn + 1) of
+// each. The simdgroup_matrix objects live only inside the call (MLX steel's pattern, as Splash's sgmatrix::mma_acc
+// has it), so the accumulators stay float2 registers: persistent simdgroup_matrix arrays read through
+// thread_elements() can be kept in thread memory.
+template <typename T>
+__attribute__((always_inline)) inline void mma_acc(thread float2& c, vec<T, 2> a, vec<T, 2> b) {
+  simdgroup_matrix<T, 8, 8> A, B;
+  simdgroup_float8x8 C, D;
+  A.thread_elements()[0] = a[0];
+  A.thread_elements()[1] = a[1];
+  B.thread_elements()[0] = b[0];
+  B.thread_elements()[1] = b[1];
+  C.thread_elements()[0] = c[0];
+  C.thread_elements()[1] = c[1];
+  simdgroup_multiply_accumulate(D, A, B, C);
+  c = float2(D.thread_elements()[0], D.thread_elements()[1]);
+}
 
 template <int BYTES, deq16_fn F, int RT>
 kernel void mmvq_mma(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], bytes_in bias [[buffer(2)]],
@@ -606,13 +481,13 @@ kernel void mmvq_mma(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], bytes_i
     for (int e = 0; e < 2; ++e)
       xr[rt][e] = (device const half*)(x + u64(min(uint(8 * rt + fn + e), a.m - 1)) * a.a_rs) + 16 * (fm / 2) +
                   8 * (fm % 2);
-  simdgroup_float8x8 c[RT][NT];
+  float2 c[RT][NT];
 #pragma clang loop unroll(full)
   for (int rt = 0; rt < RT; ++rt)
 #pragma clang loop unroll(full)
-    for (int t = 0; t < NT; ++t) c[rt][t] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    for (int t = 0; t < NT; ++t) c[rt][t] = 0.0f;
   for (uint g = sg; g < a.k / 64; g += MMVQ_MMA_SG) {
-    simdgroup_float8x8 b[RT][8];
+    float2 b[RT][8];
 #pragma clang loop unroll(full)
     for (int rt = 0; rt < RT; ++rt)
 #pragma clang loop unroll(full)
@@ -620,10 +495,7 @@ kernel void mmvq_mma(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], bytes_i
         const float4 u = float4(half4(((device const packed_half4*)(xr[rt][0] + 64 * g))[i]));
         const float4 v = float4(half4(((device const packed_half4*)(xr[rt][1] + 64 * g))[i]));
 #pragma clang loop unroll(full)
-        for (int s = 0; s < 4; ++s) {
-          b[rt][4 * i + s].thread_elements()[0] = u[s];
-          b[rt][4 * i + s].thread_elements()[1] = v[s];
-        }
+        for (int s = 0; s < 4; ++s) b[rt][4 * i + s] = float2(u[s], v[s]);
       }
     const int p = 4 * g + fn / 2;
 #pragma clang loop unroll(full)
@@ -631,13 +503,9 @@ kernel void mmvq_mma(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], bytes_i
       float y[16];
       F(wr[t] + p / 16 * BYTES, p % 16, y);
 #pragma clang loop unroll(full)
-      for (int s = 0; s < 8; ++s) {
-        simdgroup_float8x8 am;
-        am.thread_elements()[0] = y[s];
-        am.thread_elements()[1] = y[8 + s];
+      for (int s = 0; s < 8; ++s)
 #pragma clang loop unroll(full)
-        for (int rt = 0; rt < RT; ++rt) simdgroup_multiply_accumulate(c[rt][t], am, b[rt][s], c[rt][t]);
-      }
+        for (int rt = 0; rt < RT; ++rt) mma_acc(c[rt][t], float2(y[s], y[8 + s]), b[rt][s]);
     }
   }
 #pragma clang loop unroll(full)
@@ -645,7 +513,7 @@ kernel void mmvq_mma(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], bytes_i
 #pragma clang loop unroll(full)
     for (int t = 0; t < NT; ++t)
 #pragma clang loop unroll(full)
-      for (int e = 0; e < 2; ++e) red[((sg * RT + rt) * NT + t) * 64 + 2 * lane + e] = c[rt][t].thread_elements()[e];
+      for (int e = 0; e < 2; ++e) red[((sg * RT + rt) * NT + t) * 64 + 2 * lane + e] = c[rt][t][e];
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint i = sg * 32 + lane; i < RT * NT * 64; i += MMVQ_MMA_SG * 32) {
     float v = 0;
@@ -704,11 +572,18 @@ kernel void mmvq_id(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], bytes_in
   }
 }
 
+// fused_moe_gate_up's activation from a column's gate and up sums: each rounded to f16 as mmvq_id stores it, then
+// vv_silu_mul's expression, so the fused bytes are the sequence's.
+static inline float silu_gu(float g, float u) {
+  const float gh = float(half(g)), uh = float(half(u));
+  return gh / (1.0f + exp(-gh)) * uh;
+}
+
 // mmvq_id for Q3_K, Q4_K, Q5_K and Q6_K (BYTES 110, 144, 176 and 210) up to the grouped kernel's row counts: mmvq1's wide-load sums
 // over MMVQ1_NR columns of the chosen expert per simdgroup, for one (row, slot) pair or, weighted, one row over
 // its slots in ascending order. mmvq_id's one column per simdgroup decodes byte by byte, and at qwen3moe's
 // down projection (k = 768) leaves 8 of 32 lanes idle.
-template <int BYTES>
+template <int BYTES, bool GU = false>
 kernel void mmvq_id1(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], bytes_in ids [[buffer(2)]],
                      bytes_in bias [[buffer(3)]], bytes_in wt [[buffer(4)]], device uchar* out [[buffer(5)]],
                      constant id_args& a [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
@@ -720,7 +595,9 @@ kernel void mmvq_id1(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], bytes_i
   float acc[MMVQ1_NR] = {};
   for (uint j = first; j < last; ++j) {
     const uint e = uint(at<int>(ids + r * a.ids_rs, 4, j));
-    bytes_in we = w + u64(e) * a.n * a.w_rs, xr = x + r * a.x_rs + j * a.x_slot_rs;
+    float gv[MMVQ1_NR] = {};  // GU: the gate's sums, before pass 1's up
+    for (short pass = 0; pass < (GU ? 2 : 1); ++pass) {
+    bytes_in we = (GU && pass ? wt : w) + u64(e) * a.n * a.w_rs, xr = x + r * a.x_rs + j * a.x_slot_rs;
     float sum[MMVQ1_NR] = {};
     if (BYTES == 110)
       mmvq1_q3_k_sum(we, a.w_rs, n0, a.n, a.k, xr, lane, sum);
@@ -730,7 +607,84 @@ kernel void mmvq_id1(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], bytes_i
       mmvq1_q5_k_sum(we, a.w_rs, n0, a.n, a.k, xr, lane, sum);
     else
       mmvq1_q6_k_sum(we, a.w_rs, n0, a.n, a.k, xr, lane, sum);
+    if (GU && !pass) {
+      for (short c = 0; c < MMVQ1_NR; ++c) gv[c] = simd_sum(sum[c]);
+      continue;
+    }
     for (short c = 0; c < MMVQ1_NR; ++c) {
+      const uint n = min(n0 + c, a.n - 1);
+      float v = simd_sum(sum[c]);
+      if (GU) v = silu_gu(gv[c], v);
+      if (a.has_bias) v += at<float>(bias, a.bias_rs, e * a.n + n);
+      if (a.weighted) {
+        acc[c] += at<float>(wt + r * a.wt_rs, 4, j) * v;
+      } else if (!lane && n0 + c < a.n) {
+        device uchar* o = out + r * a.out_rs + j * a.out_slot_rs;
+        if (a.out_f32)
+          ((device float*)o)[n] = v;
+        else
+          ((device half*)o)[n] = half(v);
+      }
+    }
+    }
+  }
+  for (short c = 0; a.weighted && !lane && c < MMVQ1_NR && n0 + c < a.n; ++c) {
+    device uchar* o = out + r * a.out_rs;
+    if (a.out_f32)
+      ((device float*)o)[n0 + c] = acc[c];
+    else
+      ((device half*)o)[n0 + c] = half(acc[c]);
+  }
+}
+
+// Prototype for metal_perf repack-id only (no backend path yet): mmvq_id per (row, slot) pair on Q3_K experts that
+// perf.mm's repack_q3_k rearranged losslessly, on MLX's affine_gather_qmv_fast plan (qmv_fast_impl, mlx
+// quantized.h: 2 simdgroups, 4 rows of the expert each, 16 consecutive weights a lane, 512 of k a step).
+// A repacked row of nb blocks holds, at 16-byte-aligned stride a.w_rs: the 2-bit low parts of weights 4 m .. 4 m + 3
+// in byte m (nb x 64 bytes), then their high bits, 8 a byte (nb x 32), then each block's 12 scale bytes and its
+// fp16 d as GGUF has them. So a lane's 16 weights are one 4-byte and one 2-byte load, as in MLX's 3-bit packing,
+// and piece p's scale is sub-scale p of the block. Weighted, one row over its slots in ascending order.
+kernel void vv_mmvq_id_rq3(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], bytes_in ids [[buffer(2)]],
+                           bytes_in bias [[buffer(3)]], bytes_in wt [[buffer(4)]], device uchar* out [[buffer(5)]],
+                           constant id_args& a [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
+                           ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+  constexpr short RS = 4;
+  const uint n0 = (tg.x * 2 + sg) * RS;
+  if (n0 >= a.n) return;  // the whole simdgroup
+  const uint r = a.weighted ? tg.y : tg.y / a.slots, first = a.weighted ? 0 : tg.y % a.slots;
+  const uint last = a.weighted ? a.slots : first + 1, nb = a.k / 256;
+  float acc[RS] = {};
+  for (uint j = first; j < last; ++j) {
+    const uint e = uint(at<int>(ids + r * a.ids_rs, 4, j));
+    bytes_in we = w + u64(e) * a.n * a.w_rs;
+    device const half* xr = (device const half*)(x + r * a.x_rs + j * a.x_slot_rs);
+    bytes_in wr[RS];
+#pragma clang loop unroll(full)
+    for (short c = 0; c < RS; ++c) wr[c] = we + u64(min(n0 + c, a.n - 1)) * a.w_rs;  // a ragged tail recomputes n - 1
+    float sum[RS] = {};
+    for (uint k0 = 16 * lane; k0 < a.k; k0 += 512) {
+      float xv[16];
+#pragma clang loop unroll(full)
+      for (short i = 0; i < 4; ++i) {  // packed: larch.h promises x 2-byte alignment only
+        const float4 u = float4(half4(((device const packed_half4*)(xr + k0))[i]));
+#pragma clang loop unroll(full)
+        for (short l = 0; l < 4; ++l) xv[4 * i + l] = u[l];
+      }
+      const uint blk = k0 / 256, p = k0 % 256 / 16;
+#pragma clang loop unroll(full)
+      for (short c = 0; c < RS; ++c) {
+        const uint lo = *(device const uint*)(wr[c] + blk * 64 + 4 * p);
+        const uint hi = *(device const ushort*)(wr[c] + nb * 64 + blk * 32 + 2 * p);
+        bytes_in sc = wr[c] + nb * 96 + blk * 12;
+        const int s = int((p < 8 ? sc[p] & 0xF : sc[p - 8] >> 4) | (sc[8 + p % 4] >> (2 * (p / 4)) & 3) << 4) - 32;
+        float t = 0;
+#pragma clang loop unroll(full)
+        for (short l = 0; l < 16; ++l) t += xv[l] * float(int((lo >> (2 * l)) & 3) - ((hi >> l) & 1 ? 0 : 4));
+        sum[c] += h16(wr[c] + nb * 108 + blk * 2) * float(s) * t;
+      }
+    }
+#pragma clang loop unroll(full)
+    for (short c = 0; c < RS; ++c) {
       const uint n = min(n0 + c, a.n - 1);
       float v = simd_sum(sum[c]);
       if (a.has_bias) v += at<float>(bias, a.bias_rs, e * a.n + n);
@@ -745,12 +699,77 @@ kernel void mmvq_id1(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], bytes_i
       }
     }
   }
-  for (short c = 0; a.weighted && !lane && c < MMVQ1_NR && n0 + c < a.n; ++c) {
+  for (short c = 0; a.weighted && !lane && c < RS && n0 + c < a.n; ++c) {
     device uchar* o = out + r * a.out_rs;
     if (a.out_f32)
       ((device float*)o)[n0 + c] = acc[c];
     else
       ((device half*)o)[n0 + c] = half(acc[c]);
+  }
+}
+
+// Prototype for metal_perf affine-q3 only (no backend path): dense mmvq on Q3_K rewritten exactly into an MLX-style
+// affine 3-bit layout, on MLX's qmv_fast plan (quantized.h qmv_fast_impl and qdot<3>: 2 simdgroups of 4 columns, 16
+// weights a lane, 512 of k a step, x pre-divided by powers of 2 so each code is masked, never shifted). A row
+// (a.b_rs apart) holds the codes q + 4 (0..7) of its k weights, 8 in 3 bytes as MLX packs them (k 3 / 8 bytes),
+// then one int8 scale sc - 32 a 16 weights (k / 16), then each Q3_K block's fp16 d (k / 256 x 2). Weight = s
+// (code - 4) with s = d sc, the same f32 value Q3_K decodes, so a lane's 16 weights are one group:
+// sum = s (codes . x - 4 sum x). Grid (rows, ceil(n / 8)), out f32.
+kernel void vv_mmvq_aq3(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], device uchar* out [[buffer(2)]],
+                        constant mm_args& a [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]],
+                        ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+  constexpr short RS = 4;
+  const uint n0 = (tg.y * 2 + sg) * RS;
+  if (n0 >= a.n) return;  // the whole simdgroup
+  const uint code_bytes = a.k * 3 / 8, groups = a.k / 16;
+  device const half* xr = (device const half*)(x + tg.x * a.a_rs) + lane * 16;
+  bytes_in wr[RS];
+  for (short i = 0; i < RS; ++i) wr[i] = w + u64(min(n0 + i, a.n - 1)) * a.b_rs;
+  float res[RS] = {};
+  for (uint k0 = 0; k0 < a.k; k0 += 512, xr += 512) {
+    float xt[16], sum = 0.0f;
+#pragma unroll
+    for (short i = 0; i < 16; i += 8) {
+      const float v[8] = {float(xr[i]),     float(xr[i + 1]), float(xr[i + 2]), float(xr[i + 3]),
+                          float(xr[i + 4]), float(xr[i + 5]), float(xr[i + 6]), float(xr[i + 7])};
+      sum += v[0] + v[1] + v[2] + v[3] + v[4] + v[5] + v[6] + v[7];
+      xt[i] = v[0];
+      xt[i + 1] = v[1] / 8.0f;
+      xt[i + 2] = v[2] / 64.0f;
+      xt[i + 3] = v[3] / 2.0f;
+      xt[i + 4] = v[4] / 16.0f;
+      xt[i + 5] = v[5] / 128.0f;
+      xt[i + 6] = v[6] / 4.0f;
+      xt[i + 7] = v[7] / 32.0f;
+    }
+    const uint g = k0 / 16 + lane;
+#pragma unroll
+    for (short r = 0; r < RS; ++r) {
+      bytes_in c = wr[r] + g * 6;
+      float acc = 0.0f;
+#pragma unroll
+      for (short i = 0; i < 2; ++i) {
+        bytes_in b = c + 3 * i;
+        thread const float* t = xt + 8 * i;
+        acc += (b[0] & 0x07) * t[0];
+        acc += (b[0] & 0x38) * t[1];
+        acc += (b[0] & 0xc0) * t[2];
+        acc += (b[1] & 0x01) * (t[2] * 256.0f);
+        acc += (b[1] & 0x0e) * t[3];
+        acc += (b[1] & 0x70) * t[4];
+        acc += (b[1] & 0x80) * t[5];
+        acc += (b[2] & 0x03) * (t[5] * 256.0f);
+        acc += (b[2] & 0x1c) * t[6];
+        acc += (b[2] & 0xe0) * t[7];
+      }
+      const float s = float(*(device const half*)(wr[r] + code_bytes + groups + g / 16 * 2)) *
+                      float(*(device const char*)(wr[r] + code_bytes + g));
+      res[r] += s * (acc - 4.0f * sum);
+    }
+  }
+  for (short r = 0; r < RS; ++r) {
+    const float v = simd_sum(res[r]);
+    if (!lane && n0 + r < a.n) ((device float*)(out + tg.x * a.c_rs))[n0 + r] = v;
   }
 }
 
@@ -760,7 +779,7 @@ kernel void mmvq_id1(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], bytes_i
 // g, g + groups, ... of its columns' MMVQ1N_C x k / 256, so every group gets k / 256 units at any k. A unit runs
 // mmvq1's sum on one block of one column, with the lane's place in its group as mmvq1 gives it. As in MLX's
 // gather_qmv, all 32 lanes work at any expert width.
-template <int BYTES>
+template <int BYTES, bool GU = false>
 kernel void mmvq_id1n(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], bytes_in ids [[buffer(2)]],
                       bytes_in bias [[buffer(3)]], bytes_in wt [[buffer(4)]], device uchar* out [[buffer(5)]],
                       constant id_args& a [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
@@ -778,7 +797,9 @@ kernel void mmvq_id1n(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], bytes_
   float acc[C] = {};
   for (uint j = first; j < last; ++j) {
     const uint e = uint(at<int>(ids + r * a.ids_rs, 4, j));
-    bytes_in we = w + u64(e) * a.n * a.w_rs, xr = x + r * a.x_rs + j * a.x_slot_rs;
+    float gv[C] = {};  // GU: the gate's sums, before pass 1's up
+    for (short pass = 0; pass < (GU ? 2 : 1); ++pass) {
+    bytes_in we = (GU && pass ? wt : w) + u64(e) * a.n * a.w_rs, xr = x + r * a.x_rs + j * a.x_slot_rs;
     float sum[C] = {};
     for (uint u = g; u < C * nb; u += G) {
       const uint c = u / nb, ib = u % nb, col = min(n0 + c, a.n - 1);  // a ragged tail recomputes column n - 1
@@ -795,9 +816,14 @@ kernel void mmvq_id1n(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], bytes_
 #pragma clang loop unroll(full)
       for (short cc = 0; cc < C; ++cc) sum[cc] += cc == short(c) ? s[0] : 0.0f;
     }
+    if (GU && !pass) {
+      for (short c = 0; c < C; ++c) gv[c] = simd_sum(sum[c]);
+      continue;
+    }
     for (short c = 0; c < C; ++c) {
       const uint n = min(n0 + c, a.n - 1);
       float v = simd_sum(sum[c]);
+      if (GU) v = silu_gu(gv[c], v);
       if (a.has_bias) v += at<float>(bias, a.bias_rs, e * a.n + n);
       if (a.weighted) {
         acc[c] += at<float>(wt + r * a.wt_rs, 4, j) * v;
@@ -808,6 +834,7 @@ kernel void mmvq_id1n(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], bytes_
         else
           ((device half*)o)[n] = half(v);
       }
+    }
     }
   }
   for (short c = 0; a.weighted && !lane && c < C && n0 + c < a.n; ++c) {
@@ -989,6 +1016,18 @@ template [[host_name("vv_mmvq_id1n_q3_k")]] kernel decltype(mmvq_id1n<110>) mmvq
 template [[host_name("vv_mmvq_id1n_q4_k")]] kernel decltype(mmvq_id1n<144>) mmvq_id1n<144>;
 template [[host_name("vv_mmvq_id1n_q5_k")]] kernel decltype(mmvq_id1n<176>) mmvq_id1n<176>;
 template [[host_name("vv_mmvq_id1n_q6_k")]] kernel decltype(mmvq_id1n<210>) mmvq_id1n<210>;
+template [[host_name("vv_moe_gu_q3_k")]] kernel decltype(mmvq_id1<110>) mmvq_id1<110, true>;
+template [[host_name("vv_moe_gu_n_q3_k")]] kernel decltype(mmvq_id1n<110>) mmvq_id1n<110, true>;
+template [[host_name("vv_moe_gu_q4_k")]] kernel decltype(mmvq_id1<144>) mmvq_id1<144, true>;
+template [[host_name("vv_moe_gu_n_q4_k")]] kernel decltype(mmvq_id1n<144>) mmvq_id1n<144, true>;
+template [[host_name("vv_moe_gu_q5_k")]] kernel decltype(mmvq_id1<176>) mmvq_id1<176, true>;
+template [[host_name("vv_moe_gu_n_q5_k")]] kernel decltype(mmvq_id1n<176>) mmvq_id1n<176, true>;
+template [[host_name("vv_moe_gu_q6_k")]] kernel decltype(mmvq_id1<210>) mmvq_id1<210, true>;
+template [[host_name("vv_moe_gu_n_q6_k")]] kernel decltype(mmvq_id1n<210>) mmvq_id1n<210, true>;
+template [[host_name("vv_mmvq_mma8_q3_k")]] kernel mmvq_mma_t mmvq_mma<110, deq16p_q3_k, 1>;
+template [[host_name("vv_mmvq_mma16_q3_k")]] kernel mmvq_mma_t mmvq_mma<110, deq16p_q3_k, 2>;
+template [[host_name("vv_mmvq_mma8_q5_k")]] kernel mmvq_mma_t mmvq_mma<176, deq16_q5_k, 1>;
+template [[host_name("vv_mmvq_mma16_q5_k")]] kernel mmvq_mma_t mmvq_mma<176, deq16_q5_k, 2>;
 template [[host_name("vv_mmvq_mma8_q4_k")]] kernel mmvq_mma_t mmvq_mma<144, deq16_q4_k, 1>;
 template [[host_name("vv_mmvq_mma16_q4_k")]] kernel mmvq_mma_t mmvq_mma<144, deq16_q4_k, 2>;
 template [[host_name("vv_mmvq_mma8_q6_k")]] kernel mmvq_mma_t mmvq_mma<210, deq16_q6_k, 1>;
@@ -1168,65 +1207,6 @@ kernel void gemm_q(device half* a [[buffer(0)]], bytes_in w [[buffer(1)]], bytes
     store_c(c, p, bias, uint(m), uint(n), v);
   }
 }
-// Expert e's w rows n0 .. n0 + TN - 1, elements k0 .. k0 + MOE_MM_K - 1, decoded to f16 (gemm_q's rounding) into
-// ws4, rows L halves apart; columns past n and elements past k stage zeros. The w tile of both mmvq_id_mm kernels.
-template <int QK, int BYTES, deq_fn F, int TN, int L>
-static void stage_expert_w(bytes_in w, constant id_args& a, uint e, uint n0, uint k0, uint tid,
-                           threadgroup half4* ws4) {
-  constexpr int KC = MOE_MM_K, NT = MOE_MM_SG * 32, SUB = KC / 32;
-  const uint blocks = a.k / 32;
-  // Q6_K lane by element, so a simdgroup's byte loads are one block's adjacent bytes: M5, 512 rows, 2048 x 768,
-  // 6.18 -> 5.43 ms. Q3_K and Q4_K lost that way (6.46 -> 6.92, 2.86 -> 7.52 ms) and decode by sub-block.
-  if (BYTES == 210) {
-    for (uint i = tid; i < uint(TN * KC); i += NT) {
-      const uint r = i / KC, kk = k0 + i % KC;
-      float v = 0;
-      if (n0 + r < a.n && kk < a.k)
-        v = deq1_q6_k(w + u64(e * a.n + n0 + r) * a.w_rs + kk / 256 * BYTES, int(kk / 32 % 8), int(kk % 32));
-      ((threadgroup half*)ws4)[r * L + i % KC] = half(v);
-    }
-  } else if (BYTES == 110) {
-    // Q3_K by half sub-block, so a 32-column tile keeps all NT threads decoding.
-    for (uint i = tid; i < uint(TN * SUB * 2); i += NT) {
-      const uint r = i / (SUB * 2), hs = k0 / 16 + i % (SUB * 2), c = hs / 2;
-      float y[16] = {};
-      if (n0 + r < a.n && c < blocks)
-        deq16_q3_k(w + u64(e * a.n + n0 + r) * a.w_rs + c / 8 * BYTES, int(c % 8), int(hs % 2), y);
-      threadgroup half4* o = ws4 + (r * L + i % (SUB * 2) * 16) / 4;
-#pragma unroll
-      for (int j = 0; j < 4; ++j) o[j] = half4(y[4 * j], y[4 * j + 1], y[4 * j + 2], y[4 * j + 3]);
-    }
-  } else {
-    for (uint i = tid; i < uint(TN * SUB); i += NT) {
-      const uint r = i / SUB, c = k0 / 32 + i % SUB;
-      float y[32] = {};
-      if (n0 + r < a.n && c < blocks) deq32<QK, BYTES, F>(w + u64(e * a.n + n0 + r) * a.w_rs, c, y);
-      threadgroup half4* o = ws4 + (r * L + i % SUB * 32) / 4;
-#pragma unroll
-      for (int j = 0; j < 8; ++j) o[j] = half4(y[4 * j], y[4 * j + 1], y[4 * j + 2], y[4 * j + 3]);
-    }
-  }
-}
-
-// Pair q's x row: row q / slots, slot q % slots.
-static u64 pair_x_off(constant id_args& a, uint q) { return u64(q / a.slots) * a.x_rs + q % a.slots * a.x_slot_rs; }
-
-// Pair order[m]'s product v at column n of expert e: to out (r, slot), or weighted to the f32 [pairs, n] scratch.
-static void store_pair(device uchar* out, bytes_in bias, constant id_args& a, device const uint* order, uint m, uint e,
-                       uint n, float v) {
-  const uint q = order[m];
-  if (a.has_bias) v += at<float>(bias, a.bias_rs, e * a.n + n);
-  if (a.weighted) {
-    ((device float*)out)[u64(q) * a.n + n] = v;
-    return;
-  }
-  device uchar* o = out + q / a.slots * a.out_rs + q % a.slots * a.out_slot_rs;
-  if (a.out_f32)
-    ((device float*)o)[n] = v;
-  else
-    ((device half*)o)[n] = half(v);
-}
-
 // mmvq_id_mm PF's register loads for step k0: thread tid's XN x pieces (tid, tid + NT, ...; ~0 xoff or past k:
 // zeros) and its Q3_K w half sub-block (row r's, tid % HS of the step's; past n or k: a zeroed q3k16).
 template <int XN, int KC, int NT, int BYTES, int HS>
@@ -1607,6 +1587,70 @@ kernel void vv_rope(device uchar* qk [[buffer(0)]], bytes_in pos [[buffer(1)]], 
   x[p1] = half(x0 * s + x1 * c);
 }
 
+// fused_attn_in: simdgroup s of threadgroup g takes head (g % per_row) * simdgroups + s of row g / per_row, counting
+// q's heads then k's. A q head: its half of q_in (the other half to gate), vv_qk_norm, vv_rope, to q. A k head, where
+// the row's slot is not negative: the same from k (left as it was) to the pool, and v's head to the pool. Each step
+// is its own kernel's arithmetic, rounded to half where that kernel stores, so the result is the sequence's bytes.
+kernel void vv_attn_in(bytes_in q_in [[buffer(0)]], device uchar* q [[buffer(1)]], device uchar* gate [[buffer(2)]],
+                       bytes_in k [[buffer(3)]], bytes_in v [[buffer(4)]], bytes_in slots [[buffer(5)]],
+                       bytes_in pos [[buffer(6)]], bytes_in ff [[buffer(7)]], bytes_in qn [[buffer(8)]],
+                       bytes_in kn [[buffer(9)]], device half* kp [[buffer(10)]], device half* vp [[buffer(11)]],
+                       constant attn_in_args& a [[buffer(12)]], uint g [[threadgroup_position_in_grid]],
+                       ushort sg [[simdgroup_index_in_threadgroup]], ushort nsg [[simdgroups_per_threadgroup]],
+                       ushort lane [[thread_index_in_simdgroup]]) {
+  threadgroup half heads[8 * ATTN_IN_HD];
+  const uint total = a.heads + a.kv_heads, per_row = (total + nsg - 1) / nsg, r = g / per_row,
+             hh = g % per_row * nsg + sg, n = a.hd;
+  if (hh >= total) return;  // the whole simdgroup
+  const bool is_q = hh < a.heads;
+  const uint kh = hh - a.heads;
+  const int slot = at<int>(slots, a.slots_rs, r);
+  if (!is_q && slot < 0) return;
+  device const half* src = is_q ? (device const half*)(q_in + r * a.q_in_rs) + hh * (a.gated ? 2 * n : n)
+                                : (device const half*)(k + r * a.k_rs) + kh * n;
+  threadgroup half* x = heads + sg * ATTN_IN_HD;
+  float ss = 0;
+  for (uint i = lane; i < n; i += 32) {
+    x[i] = src[i];
+    ss += float(x[i]) * float(x[i]);
+  }
+  if (is_q && a.gated) {
+    device half* gr = (device half*)(gate + r * a.gate_rs) + hh * n;
+    for (uint i = lane; i < n; i += 32) gr[i] = src[n + i];
+  }
+  if (a.norm) {
+    bytes_in w = is_q ? qn : kn;
+    const u64 w_rs = is_q ? a.qn_rs : a.kn_rs;
+    const float scale = 1.0f / precise::sqrt(simd_sum(ss) / float(n) + a.eps);
+    for (uint i = lane; i < n; i += 32) x[i] = half(float(x[i]) * scale * at<float>(w, w_rs, i));
+  }
+  simdgroup_barrier(mem_flags::mem_threadgroup);  // every lane's x, before rope pairs them across lanes
+  device half* o = is_q ? (device half*)(q + r * a.q_rs) + hh * n : kp + u64(slot) * a.kv_heads * n + kh * n;
+  const constant rope_args& p = a.rope;
+  for (uint i = lane; i < p.n_dims / 2; i += 32) {
+    float theta = float(at<int>(pos, p.pos_rs, r));
+    for (uint j = 0; j < i; ++j) theta *= p.theta_scale;
+    const float extrap = theta / (p.has_ff ? at<float>(ff, p.ff_rs, i) : 1.0f), interp = p.freq_scale * extrap;
+    float t = interp;
+    if (p.ext_factor != 0.0f) {
+      const float y = (float(i) - p.lo) / max(0.001f, p.hi - p.lo);
+      const float mix = (1 - min(1.0f, max(0.0f, y))) * p.ext_factor;
+      t = interp * (1 - mix) + extrap * mix;
+    }
+    const float c = precise::cos(t) * p.mscale, s = precise::sin(t) * p.mscale;
+    const uint p0 = p.neox ? i : 2 * i, p1 = p.neox ? i + p.n_dims / 2 : p0 + 1;
+    const float x0 = x[p0], x1 = x[p1];
+    o[p0] = half(x0 * c - x1 * s);
+    o[p1] = half(x0 * s + x1 * c);
+  }
+  for (uint i = p.n_dims + lane; i < n; i += 32) o[i] = x[i];  // past rope's dims
+  if (!is_q) {
+    device const half* vr = (device const half*)(v + r * a.v_rs) + kh * n;
+    device half* vo = vp + u64(slot) * a.kv_heads * n + kh * n;
+    for (uint i = lane; i < n; i += 32) vo[i] = vr[i];
+  }
+}
+
 // layernorm: threadgroup r normalises row r as vv_rmsnorm, around its mean: out = (x - mean) / sqrt(var + eps) * w
 // + b, the mean and var each a sum of its own pass (the reference's order of ggml_norm).
 kernel void vv_layernorm(bytes_in x [[buffer(0)]], bytes_in w [[buffer(1)]], bytes_in b [[buffer(2)]],
@@ -1690,6 +1734,21 @@ kernel void vv_sigmoid_mul(bytes_in x [[buffer(0)]], bytes_in gate [[buffer(1)]]
   const float v = ((device const half*)(x + g.y * a.rs0))[g.x];
   const float z = ((device const half*)(gate + g.y * a.rs1))[a.cols == 1 ? 0 : g.x];
   ((device half*)(out + g.y * a.rs2))[g.x] = half(v * (1.0f / (1.0f + exp(-z))));
+}
+
+/// fused_moe_down's tail: thread (column, row) runs vv_sigmoid_mul on the shared expert's output and vv_add of it into
+/// x, then vv_add of the routed sum, the sequence's arithmetic in its order.
+kernel void vv_moe_down_tail(device uchar* x [[buffer(0)]], bytes_in sh [[buffer(1)]], bytes_in gate [[buffer(2)]],
+                             bytes_in t [[buffer(3)]], constant moe_tail_args& a [[buffer(4)]],
+                             uint2 g [[thread_position_in_grid]]) {
+  device float* xr = (device float*)(x + g.y * a.x_rs);
+  float v = xr[g.x];
+  if (a.shared) {
+    const float s = ((device const half*)(sh + g.y * a.sh_rs))[g.x];
+    const float z = *(device const half*)(gate + g.y * a.gate_rs);
+    v = v + float(half(s * (1.0f / (1.0f + exp(-z)))));
+  }
+  xr[g.x] = v + float(((device const half*)(t + g.y * a.t_rs))[g.x]);
 }
 
 // The first row of sequence s: the q_lens before it.

@@ -148,11 +148,87 @@ pub(crate) struct Seq {
     /// That state in host memory instead, once [`Scheduler::take_slot`] took its slot; empty
     /// while the step that took it has yet to copy it ([`StepPlan::spills`]).
     pub(crate) host: Option<Vec<u8>>,
+    /// That state on disk instead, once host memory had no room for it ([`Scheduler::spill_room`]);
+    /// its next turn reads it back ([`Scheduler::unspill_state`]).
+    pub(crate) disk: Option<std::fs::File>,
     /// Its last turn ended in tool calls ([`Scheduler::awaits_tools`]): it is back in seconds.
     awaits_tools: bool,
+    /// Its KV moved out of the pool instead of going ([`Scheduler::spill_kv`]): `blocks` is
+    /// empty meanwhile, and its next turn loads it back before it starts.
+    pub(crate) kv: Option<KvSpill>,
+    /// A hybrid's own checkpoint ([`Req::cut_save`]): the recurrent state after its first this
+    /// many tokens, a block boundary by its history end, in host memory. Its state parks at its
+    /// turn's end, past the reply the next prompt carries re-rendered; that turn resumes here
+    /// ([`Scheduler::resume_at_cut`]) instead of reading its history again. The prefix cache keeps
+    /// the same checkpoint only on a block it indexes, which it cannot for every agent's history.
+    pub(crate) cut: Option<(usize, Held)>,
+}
+
+/// A host-side recurrent state: in host memory, or in a file once host memory had no room.
+#[derive(Debug)]
+pub(crate) enum Held {
+    Ram(Arc<Vec<u8>>),
+    Disk(std::fs::File),
+}
+
+/// A new unnamed file in `dir`, or in the temp folder when None ([`crate::EngineOptions::kv_spill_dir`]).
+pub(crate) fn unnamed_file(dir: Option<&std::path::Path>) -> std::io::Result<std::fs::File> {
+    match dir {
+        Some(dir) => tempfile::tempfile_in(dir),
+        None => tempfile::tempfile(),
+    }
+}
+
+/// `bytes` in a new unnamed file in `dir` ([`unnamed_file`]); None where it cannot be written.
+fn to_file(dir: Option<&std::path::Path>, bytes: &[u8]) -> Option<std::fs::File> {
+    use std::io::Write;
+    let mut file = unnamed_file(dir).ok()?;
+    file.write_all(bytes).ok()?;
+    Some(file)
+}
+
+/// What [`to_file`] wrote.
+fn from_file(file: &mut std::fs::File) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, Seek};
+    let mut bytes = Vec::new();
+    file.rewind()?;
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// A parked sequence's KV out of the pool: its `blocks` blocks of every layer, as the engine's
+/// `layer_download` lays them out, in `file` once the step that freed them copied them there (None
+/// until then).
+#[derive(Debug)]
+pub(crate) struct KvSpill {
+    pub(crate) blocks: usize,
+    pub(crate) file: Option<std::fs::File>,
+}
+
+/// A spilled sequence's KV the engine loads back before the step ([`Scheduler::kv_in`]): `file`'s
+/// blocks from `skip` of `total` into `blocks`; the first `skip` came from the prefix cache.
+#[derive(Debug)]
+pub(crate) struct KvLoad {
+    pub(crate) session: u64,
+    pub(crate) blocks: Vec<u32>,
+    pub(crate) skip: usize,
+    pub(crate) total: usize,
+    pub(crate) file: std::fs::File,
+}
+
+/// `LARCH_PREFIX_DIAGNOSTICS=1`: log each parked sequence that goes whole, each state spill the
+/// host budget weighs, and each request's span (`larch_request_span`).
+fn diagnostics() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARCH_PREFIX_DIAGNOSTICS").is_ok_and(|v| v == "1"))
 }
 
 impl Seq {
+    /// Whether it holds a recurrent state: in its slot, in host memory or on disk.
+    fn stateful(&self) -> bool {
+        self.state.is_some() || self.host.is_some() || self.disk.is_some()
+    }
+
     /// A carried pin's history: `tokens` with KV, no blocks yet.
     pub(crate) fn of_pin(tokens: Vec<u32>) -> Self {
         Self {
@@ -160,6 +236,29 @@ impl Seq {
             tokens,
             ..Self::default()
         }
+    }
+}
+
+/// A started request a same-model reload carries mid-answer ([`Scheduler::suspend`]).
+pub(crate) struct Suspended {
+    req: Req,
+    /// It ran in the last step's plan, not waiting preempted.
+    running: bool,
+}
+
+impl Suspended {
+    /// Its homes in the old pool: its KV's blocks, its state's slot and its snapshot's.
+    pub(crate) fn homes(&self) -> (&[u32], Option<u32>, Option<u32>) {
+        (&self.req.seq.blocks, self.req.state_slot, self.req.snap)
+    }
+
+    /// The positions with KV.
+    pub(crate) fn n_kv(&self) -> usize {
+        self.req.seq.n_kv
+    }
+
+    pub(crate) fn id(&self) -> u64 {
+        self.req.id
     }
 }
 
@@ -237,6 +336,8 @@ struct Fit {
     /// `Req::save_at` and `Req::save_by` from this start.
     save_at: usize,
     save_by: usize,
+    /// `Req::cut_save` from this start.
+    cut_save: bool,
     /// A hybrid's pin read: it cuts and saves at every this many tokens, else 0.
     marks: usize,
     /// The tokens of the prompt's cached chain, checkpointed or not (S03's `available`).
@@ -292,6 +393,9 @@ fn truncate(blocks: &mut Blocks, s: &mut Seq, n: usize) {
         blocks.release(b);
     }
     s.n_kv = s.n_kv.min(n);
+    if s.cut.as_ref().is_some_and(|c| c.0 > s.n_kv) {
+        s.cut = None;
+    }
     if !s.n_kv.is_multiple_of(BLOCK_TOKENS) {
         let block = s.blocks[s.n_kv / BLOCK_TOKENS];
         assert_eq!(
@@ -361,6 +465,15 @@ pub(crate) struct Req {
     // document's read does: `fit`); cut for it too if the agent bench shows other sessions
     // prefilling its history again.
     save_by: usize,
+    /// A kept hybrid turn that started short of a free state slot for its snapshot at
+    /// `history_end`: it takes no snapshot (which would take another session's parked state and
+    /// KV) and cuts a chunk at `save_by` instead, the last block boundary before its history end,
+    /// keeping the state there as a checkpoint in host memory, as Splash keeps a turn's state at
+    /// the last whole page before its generation prompt. Its next turn loads it and reads at most
+    /// a block's tokens of history again; the turn itself runs one chunk cut, as with a snapshot.
+    // ponytail: decided at the turn's start from the free slots then; decide at the snapshot if a
+    // bench shows turns that started short of slots finding one free by their history end.
+    cut_save: bool,
     /// `Request::progress`: report each prefill chunk.
     progress: bool,
     /// A background request whose prompt is a pin's: a pinned document's read, which the pacing
@@ -391,8 +504,11 @@ pub(crate) struct Req {
     pub(crate) grammar: Option<Live>,
     cancel: Arc<AtomicBool>,
     pub(crate) completion: Arc<Mutex<Completion>>,
-    /// Prompt tokens reused from the parked sequence, set when it first runs.
+    /// Prompt tokens reused from the parked sequence, set when it first runs, and again on the
+    /// start after a restore that could not be read ([`Scheduler::kv_load_failed`]).
     cached: usize,
+    /// Its next start credits its reuse again: its first start's restore could not be read.
+    recredit: bool,
     /// Teacher forcing: fed in place of the sampled tokens, in order.
     pub(crate) forced: Vec<u32>,
     /// Teacher forcing: every computed position's top-64 goes here.
@@ -435,9 +551,10 @@ impl Req {
         )
     }
 
-    /// `save_by` where a chunk is cut for it: a request that parks nothing; else 0.
+    /// `save_by` where a chunk is cut for it: a request that parks nothing, or one short of a
+    /// snapshot slot (`cut_save`); else 0.
     fn cut_by(&self) -> usize {
-        if self.parks_as() == 0 {
+        if self.parks_as() == 0 || self.cut_save {
             self.save_by
         } else {
             0
@@ -457,6 +574,17 @@ impl Req {
     /// The session its sequence parks under at its end, 0 if none.
     pub(crate) fn parks_as(&self) -> u64 {
         if self.keep_kv { self.session } else { 0 }
+    }
+
+    /// Whether a reload can carry it mid-answer with copies of its KV and states: it observes no
+    /// positions, taps no rows, reads no pin and waits on no image row past its KV (the reload
+    /// drops the prepared images).
+    fn suspendable(&self) -> bool {
+        !self.observe
+            && self.activations.is_empty()
+            && !self.reads_pin
+            && self.pin_mark == 0
+            && (self.images.iter()).all(|i| (i.at + i.rows) as usize <= self.seq.n_kv)
     }
 
     /// Whether it may guess: it samples its own tokens (no grammar, scores, teacher forcing or
@@ -570,6 +698,7 @@ impl Req {
             snap: None,
             save_at: 0,
             save_by: 0,
+            cut_save: false,
             progress: r.progress,
             reads_pin: false,
             pin_mark: 0,
@@ -601,6 +730,7 @@ impl Req {
             arm: None,
             preemptions: 0,
             redo: 0,
+            recredit: false,
             reuse: NO_REUSE,
             t_submit,
             t_admit: 0,
@@ -687,6 +817,18 @@ pub(crate) struct Limits {
     pub(crate) logit_rows: usize,
 }
 
+/// Why the queue did not move on a step ([`StepPlan::denied`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Denied {
+    /// The first waiting request's start would pass the KV watermark or find too few free and
+    /// reclaimable blocks, or a running prompt's next chunk found too few.
+    Kv,
+    /// Every seat is taken: `max_batch_seqs`, or a hybrid's state slots below it.
+    Seats,
+    /// Anything else: the prefill budget, a busy tap seat, an image waiting for its tile, a hold.
+    Other,
+}
+
 /// What one step runs. Rows are the decode sequences (one token each) then the prefill chunks.
 #[derive(Debug, Default)]
 pub(crate) struct StepPlan {
@@ -694,6 +836,11 @@ pub(crate) struct StepPlan {
     /// (request, first position, tokens).
     pub(crate) prefill: Vec<(u64, usize, usize)>,
     pub(crate) n_preempted: u32,
+    /// Of `n_preempted`, those preempted for blocks, not by a cut of `max_batch_seqs`.
+    pub(crate) preempted_for_blocks: u32,
+    /// Why requests that never started still wait after this plan, None when none waits. The
+    /// starts stop at the first that waits, so its reason stands for the queue.
+    pub(crate) denied: Option<Denied>,
     pub(crate) n_reclaimed: u32,
     /// `EngineSample.cap_blocked_ready`.
     pub(crate) cap_blocked: u32,
@@ -778,6 +925,9 @@ pub(crate) struct Scheduler {
     /// (slot, block): states the last step ended on at a checkpoint of a block that holds none,
     /// for the engine to save ([`PrefixCache::reserve`], [`PrefixCache::keep`]) before the next.
     pub(crate) saves: Vec<(u32, u32)>,
+    /// (slot, request, tokens): states a [`Req::cut_save`] turn's step ended on at its own
+    /// checkpoint, for the engine to copy to host memory ([`Self::keep_cut`]) before the next.
+    pub(crate) cut_saves: Vec<(u32, u64, usize)>,
     /// (new mark block, the mark block before it): the old checkpoint goes once the new one is
     /// saved, so a partial export never finds neither.
     pub(crate) retire: Vec<(u32, u32)>,
@@ -827,6 +977,19 @@ pub(crate) struct Scheduler {
     /// Host memory spilled states may hold, set at load from what is free ([`SPILL_BYTES`] at
     /// most).
     pub(crate) spill_bytes: usize,
+    /// Bytes of one KV block across every layer, K and V: a parked sequence that reclaim takes
+    /// moves its KV out of the pool instead ([`Self::spill_kv`]), within [`Self::kv_spill_bytes`].
+    /// 0: it goes as before.
+    pub(crate) kv_block_bytes: usize,
+    /// The most bytes of parked KV out of the pool at once ([`crate::EngineOptions::kv_spill_bytes`]).
+    pub(crate) kv_spill_bytes: usize,
+    /// Where they go ([`crate::EngineOptions::kv_spill_dir`]).
+    pub(crate) kv_spill_dir: Option<std::path::PathBuf>,
+    /// (session, blocks) whose KV the engine copies out before anything else in the step, then
+    /// reports with [`Self::kv_spilled`]. The blocks are already free here.
+    pub(crate) kv_out: Vec<(u64, Vec<u32>)>,
+    /// Spilled KV the engine loads back after [`Self::kv_out`]'s copies, before the step.
+    pub(crate) kv_in: Vec<KvLoad>,
     /// The slots no running request holds.
     free_slots: Vec<u32>,
     /// Proposes each decoding sequence's guesses.
@@ -836,10 +999,20 @@ pub(crate) struct Scheduler {
     draft_conf: Vec<f32>,
     /// The most guesses a sequence's check step tries; 0 turns guessing off.
     pub(crate) guess_max: usize,
+    /// The most sequences a step checks (the load's guessing chats, [`crate::EngineOptions::guess_chats`]),
+    /// however many decode: the rest decode a row each, and the measured cost sizes each check.
+    pub(crate) guess_chats: usize,
+    /// Every sequence's check rounds of this load, whose acceptance a new request starts from.
+    accept: Hits,
     /// Whether the model takes checks (`Model::begin_check`): None until it first answers. A
     /// model that refuses its first one never guesses again; one that took a check before may
     /// refuse one for want of room (its spare state slots) and guesses on.
     pub(crate) checkable: Option<bool>,
+    /// A recurrent model's spare state slots free before this step's checks
+    /// ([`larch_model::Model::check_spares_free`], which the engine sets before each schedule):
+    /// a check snapshots its first row into one at most, so a step checks as many sequences. None:
+    /// no count, and the model refuses a check it cannot hold.
+    pub(crate) check_spares: Option<usize>,
     /// Step time by decode and guessed rows, which sizes each check.
     pub(crate) costs: Costs,
     /// Steps planned that could check, which set the exploring ones.
@@ -847,6 +1020,9 @@ pub(crate) struct Scheduler {
     /// Each state slot's fed tokens, as the engine's copies and resets leave them (tests' `step`).
     #[cfg(test)]
     shadow: HashMap<u32, Vec<u32>>,
+    /// The most sequences one planned step checked.
+    #[cfg(test)]
+    pub(crate) most_checks: usize,
     /// When the last step that ran a prompt chunk beside decode rows was planned, and the share
     /// of its time those rows then run alone.
     chunk_at: Option<(u64, f64)>,
@@ -878,8 +1054,10 @@ pub(crate) struct Scheduler {
 /// Decode-only time after each prompt chunk that ran beside decode rows, as a share of that
 /// chunk's step. An MoE on Metal reads a prompt in one 2048-token chunk (2.2 s on the 35B on an
 /// M5), during which the chats already replying got no token (1 Nov Mac run). ponytail: fixed
-/// share, Mac-measured; make it adaptive (the newest chat's wait against the decoders') if agent
-/// benches disagree.
+/// share, Mac-measured. Agent replays disagree (29 Nov, M5, the 35B MoE, 4 agents: share 0 cut
+/// first-token p50 from 9.3 s to 3.5 s and wall time from 270 s to 240 s, decode 83 to 87 ms a
+/// token), so `larch serve` runs at 0; make it adaptive (the newest chat's wait against the
+/// decoders') if the app's chats need the same.
 const DECODE_SHARE: f64 = 0.25;
 
 /// The largest prompt chunk beside decode rows while pacing is on: 512 tokens is 0.63 s on the
@@ -896,13 +1074,17 @@ impl Scheduler {
     /// Paces prompt chunks beside decode rows by [`DECODE_SHARE`] on Metal, where it was measured
     /// (CUDA's lane decides its own), and a pin read's chunks beside a chat's decode rows on every
     /// backend (a pinned document's read: nobody waits on it, a chat does; no other background
-    /// request is paced); `LARCH_DECODE_SHARE` overrides both.
-    pub(crate) fn pace_decode(&mut self, metal: bool) {
+    /// request is paced); `chat`, where set, replaces the chats' share on every backend, and
+    /// `LARCH_DECODE_SHARE` overrides both.
+    pub(crate) fn pace_decode(&mut self, metal: bool, chat: Option<f64>) {
         let set = std::env::var("LARCH_DECODE_SHARE")
             .ok()
             .and_then(|v| v.parse().ok())
             .filter(|v: &f64| v.is_finite() && *v >= 0.0);
-        self.decode_share = set.unwrap_or(if metal { DECODE_SHARE } else { 0.0 });
+        let chat = chat.filter(|v| v.is_finite() && *v >= 0.0);
+        self.decode_share = set
+            .or(chat)
+            .unwrap_or(if metal { DECODE_SHARE } else { 0.0 });
         self.pin_share = set.unwrap_or(DECODE_SHARE);
     }
 
@@ -914,6 +1096,7 @@ impl Scheduler {
             blocks: Blocks::new(n_blocks),
             prefix: PrefixCache::default(),
             saves: Vec::new(),
+            cut_saves: Vec::new(),
             retire: Vec::new(),
             pin_mark: PIN_MARK,
             gave_way: Vec::new(),
@@ -947,16 +1130,26 @@ impl Scheduler {
             state_slots: 0,
             state_size: 0,
             spill_bytes: SPILL_BYTES,
+            kv_block_bytes: 0,
+            kv_spill_bytes: 0,
+            kv_spill_dir: None,
+            kv_out: Vec::new(),
+            kv_in: Vec::new(),
             free_slots: Vec::new(),
             drafter: Box::<SuffixDrafter>::default(),
             draft: Vec::new(),
             draft_conf: Vec::new(),
             guess_max: 0,
+            guess_chats: CHECK_ROWS,
+            accept: Hits::default(),
             checkable: None,
+            check_spares: None,
             costs: Costs::default(),
             may_check: 0,
             #[cfg(test)]
             shadow: HashMap::new(),
+            #[cfg(test)]
+            most_checks: 0,
             version: 0,
             hold: false,
         }
@@ -976,6 +1169,7 @@ impl Scheduler {
         self.free_slots = (0..n).rev().collect();
         self.checkable = None;
         self.costs = Costs::default();
+        self.accept = Hits::default();
     }
 
     /// The model grew its state to `n` slots live: the new ones are free, the held ones unchanged.
@@ -994,6 +1188,8 @@ impl Scheduler {
     pub(crate) fn reset_pool(&mut self, n_blocks: u32) {
         assert!(self.is_idle(), "pool reset requires drained requests");
         self.invalidate_prefix_cache();
+        self.kv_out.clear();
+        self.kv_in.clear();
         let mut parked: Vec<_> = self.parked.drain().collect();
         parked.sort_unstable_by_key(|&(session, _)| session);
         for (session, mut p) in parked {
@@ -1016,6 +1212,8 @@ impl Scheduler {
         let sessions: Vec<u64> = (self.parked.iter())
             .filter(|(_, p)| p.namespace.1 == 0 && p.generation == self.generation)
             .filter(|(_, p)| !p.host.as_ref().is_some_and(Vec::is_empty))
+            // KV out of the pool stays for reset_pool to drop: the carry copies blocks.
+            .filter(|(_, p)| p.kv.is_none())
             .map(|(&session, _)| session)
             .collect();
         let mut out: Vec<_> = (sessions.into_iter())
@@ -1396,12 +1594,36 @@ impl Scheduler {
         self.waiting.len()
     }
 
+    /// The waiting requests that never started: preempted ones count as started.
+    pub(crate) fn unstarted(&self) -> usize {
+        (self.waiting.iter())
+            .filter(|id| self.reqs[id].t_admit == 0)
+            .count()
+    }
+
     pub(crate) fn n_running(&self) -> usize {
         self.running.len()
     }
 
     pub(crate) fn n_parked(&self) -> usize {
         self.parked.len()
+    }
+
+    /// The KV blocks the running and waiting requests need for their tokens so far (prompt and
+    /// generated), each counted whole: what the chats in flight take of the pool, which falls
+    /// short of it where this passes the pool's blocks.
+    pub(crate) fn demand_blocks(&self) -> usize {
+        (self.running.iter().chain(&self.waiting))
+            .map(|id| blocks_for(self.reqs[id].prompt_len + self.reqs[id].generated as usize))
+            .sum()
+    }
+
+    /// The foreground requests running or waiting: the chats a person waits on now, without
+    /// background work (a title, a document's read).
+    pub(crate) fn chats_in_flight(&self) -> usize {
+        (self.running.iter().chain(&self.waiting))
+            .filter(|id| self.reqs[id].class == Class::Foreground)
+            .count()
     }
 
     pub(crate) fn parked_blocks(&self) -> usize {
@@ -1458,12 +1680,15 @@ impl Scheduler {
         (r.namespace, r.version.unwrap_or(self.version))
     }
 
-    /// Takes the queue, oldest first, once no request has started (a demand switch resets the
-    /// pool under it); [`Self::admit`] queues each again.
+    /// Takes the queued requests that have not started, oldest first, for a switch that resets
+    /// the pool under them; [`Self::admit`] queues each again. The started stay: the demand
+    /// switch waits for them, the drafter switch carries them ([`Self::suspend`]).
     pub(crate) fn take_unstarted(&mut self) -> Vec<Req> {
-        assert!(!self.started(), "a switch waits for the started requests");
         let mut out = Vec::with_capacity(self.waiting.len());
-        for id in std::mem::take(&mut self.waiting) {
+        let (waiting, reqs) = (std::mem::take(&mut self.waiting), &self.reqs);
+        let (started, unstarted) = (waiting.into_iter()).partition(|id| reqs[id].version.is_some());
+        self.waiting = started;
+        for id in unstarted {
             let Some(mut r) = self.reqs.remove(&id) else {
                 continue;
             };
@@ -1473,6 +1698,92 @@ impl Scheduler {
             out.push(r);
         }
         out
+    }
+
+    /// Gives request `id` a pin read's marks, which keep it from going across a reload (tests).
+    #[cfg(test)]
+    pub(crate) fn set_pin_mark(&mut self, id: u64, mark: usize) {
+        self.reqs.get_mut(&id).expect("request").pin_mark = mark;
+    }
+
+    /// Whether a same-model reload can carry every started request mid-answer
+    /// ([`Self::suspend`]).
+    pub(crate) fn can_suspend(&self) -> bool {
+        self.reqs
+            .values()
+            .all(|r| r.version.is_none() || r.suspendable())
+    }
+
+    /// Takes every started request out of the plan for a same-model reload to carry with copies
+    /// of its KV and states: the running in their order, then the preempted in theirs, each without
+    /// this step's guesses. Each still names its homes in the old pool, which the copies read
+    /// before the teardown; [`Self::resume`] puts it back. The unstarted stay queued.
+    pub(crate) fn suspend(&mut self) -> Vec<Suspended> {
+        let reqs = &self.reqs;
+        let preempted = (self.waiting.iter()).filter(|id| reqs[id].version.is_some());
+        let ids: Vec<_> = (self.running.iter().map(|&id| (id, true)))
+            .chain(preempted.map(|&id| (id, false)))
+            .collect();
+        self.running.clear();
+        self.waiting.retain(|id| reqs[id].version.is_none());
+        let mut out = Vec::with_capacity(ids.len());
+        for (id, running) in ids {
+            let mut req = self.reqs.remove(&id).expect("request");
+            req.unguess();
+            self.background -= usize::from(req.class == Class::Background);
+            out.push(Suspended { req, running });
+        }
+        out
+    }
+
+    /// Puts a suspended request back on the new pool and returns its new homes, its KV's blocks
+    /// and its state's and snapshot's slots, which the engine fills from its copies: running as it
+    /// ran. One `lost` (not copied), with nothing computed, or short of room goes to the queue to
+    /// recompute its tokens instead, as a preemption does (None).
+    pub(crate) fn resume(
+        &mut self,
+        s: Suspended,
+        lost: bool,
+    ) -> Option<(Vec<u32>, Option<u32>, Option<u32>)> {
+        let Suspended { mut req, running } = s;
+        let id = req.id;
+        let (state, snap) = (req.state_slot.take().is_some(), req.snap.take().is_some());
+        let slots = usize::from(state) + usize::from(snap);
+        let room = self.blocks.free.len() >= req.seq.blocks.len() && self.free_slots.len() >= slots;
+        req.seq.generation = self.generation;
+        self.background += usize::from(req.class == Class::Background);
+        if lost || req.seq.n_kv == 0 || !room {
+            // The old pool's homes went with it: none to free.
+            req.redo = req.redo.max(req.seq.n_kv);
+            (req.seq.blocks, req.seq.n_kv) = (Vec::new(), 0);
+            if running {
+                req.preemptions += 1;
+                req.snapshot(self.arm, false);
+                self.tot.preemptions += 1;
+            }
+            self.waiting.push_back(id);
+            self.reqs.insert(id, req);
+            return None;
+        }
+        for b in &mut req.seq.blocks {
+            *b = self.blocks.alloc().expect("counted free");
+        }
+        self.blocks.completed(&req.seq, 0, req.seq.n_kv);
+        req.state_slot = state.then(|| self.free_slots.pop().expect("counted free"));
+        req.snap = snap.then(|| self.free_slots.pop().expect("counted free"));
+        let homes = (req.seq.blocks.clone(), req.state_slot, req.snap);
+        match running {
+            true => self.running.push(id),
+            false => self.waiting.push_back(id),
+        }
+        self.reqs.insert(id, req);
+        Some(homes)
+    }
+
+    /// A resumed request whose copy would not load: back to the queue to recompute, its new homes
+    /// freed.
+    pub(crate) fn unresume(&mut self, id: u64) {
+        self.preempt(id, &mut StepPlan::default(), false);
     }
 
     /// Queues a request. It holds no KV until it first runs (see [`Self::start`]).
@@ -1485,6 +1796,7 @@ impl Scheduler {
         r.reads_pin =
             r.class == Class::Background && self.prefix.is_pin(r.namespace, &r.seq.tokens);
         r.completion.lock().unwrap_or_else(|e| e.into_inner()).arm = self.arm;
+        r.hits = Hits::from_prior(self.accept.acceptance());
         self.waiting.push_back(r.id);
         self.reqs.insert(r.id, r);
     }
@@ -1570,7 +1882,8 @@ impl Scheduler {
         match state {
             Some(state) => p.host = Some(state),
             None => {
-                self.drop_parked(session, &mut 0);
+                let slot = self.drop_parked(session, &mut 0);
+                self.free_slots.extend(slot);
             }
         }
     }
@@ -1586,9 +1899,14 @@ impl Scheduler {
     }
 
     /// Drops `session`'s parked sequence whole, a Demand reclaim of its blocks (counted in
-    /// `reclaimed`), and returns its state slot.
+    /// `reclaimed`), and returns its state slot, which the caller takes or frees.
     fn drop_parked(&mut self, session: u64, reclaimed: &mut u32) -> Option<u32> {
         let mut p = self.parked.remove(&session).expect("parked");
+        if diagnostics() {
+            let (kv, state, host) = (p.kv.is_some(), p.state.is_some(), p.host.is_some());
+            let (blocks, n_kv) = (p.blocks.len(), p.n_kv);
+            eprintln!("larch_kv_drop,{session},{blocks},{n_kv},{kv},{state},{host}");
+        }
         *reclaimed += p.blocks.len() as u32;
         let id = self.reclaim_event(session, p.blocks.len(), p.n_kv, 0, ReclaimReason::Demand);
         free(&mut self.blocks, &mut p);
@@ -1600,9 +1918,18 @@ impl Scheduler {
     /// Whether one more spilled state fits [`Self::spill_bytes`], once the spilled sequences that leave
     /// it no room went whole, in eviction order. A copy still pending counts at its full size.
     fn spill_room(&mut self, reclaimed: &mut u32) -> bool {
+        if diagnostics() {
+            let held: usize = (self.parked.values().filter_map(|p| p.host.as_ref()))
+                .map(|h| h.len().max(self.state_size))
+                .sum();
+            eprintln!(
+                "larch_state_spill,{held},{},{}",
+                self.state_size, self.spill_bytes
+            );
+        }
         let held = |s: &Self| -> usize {
             let hosts = s.parked.values().filter_map(|p| p.host.as_ref());
-            hosts.map(|h| h.len().max(s.state_size)).sum()
+            hosts.map(|h| h.len().max(s.state_size)).sum::<usize>()
         };
         while held(self) + self.state_size > self.spill_bytes {
             let Some(session) =
@@ -1610,8 +1937,341 @@ impl Scheduler {
             else {
                 return false;
             };
-            self.drop_parked(session, reclaimed);
+            if !self.state_to_disk(session) {
+                self.drop_parked(session, reclaimed);
+            }
         }
+        true
+    }
+
+    /// Parked KV and states on disk now, in bytes, against [`Self::kv_spill_bytes`].
+    fn disk_held(&self) -> usize {
+        let cuts = (self.parked.values().map(|p| &p.cut))
+            .chain(self.reqs.values().map(|r| &r.seq.cut))
+            .filter(|c| matches!(c, Some((_, Held::Disk(_)))))
+            .count();
+        let states = self.parked.values().filter(|p| p.disk.is_some()).count() + cuts;
+        // A queued restore's file stays open (on disk) until the engine reads it back, after this
+        // turn's spills are written.
+        let loading: usize = self.kv_in.iter().map(|l| l.total).sum();
+        (self.kv_spilled_blocks().saturating_add(loading))
+            .saturating_mul(self.kv_block_bytes)
+            .saturating_add(states.saturating_mul(self.state_size))
+    }
+
+    /// Moves `session`'s parked state from host memory to a file, so host memory makes room
+    /// without its history going: 64 MB at SSD speed against reading 20k tokens again. False,
+    /// changing nothing, where [`Self::kv_spill_bytes`] has no room or the file cannot be written.
+    fn state_to_disk(&mut self, session: u64) -> bool {
+        if self.disk_held().saturating_add(self.state_size) > self.kv_spill_bytes {
+            return false;
+        }
+        let p = self.parked.get_mut(&session).expect("parked");
+        let host = p.host.as_ref().expect("a state in host memory");
+        let Some(file) = to_file(self.kv_spill_dir.as_deref(), host) else {
+            return false;
+        };
+        p.host = None;
+        p.disk = Some(file);
+        if diagnostics() {
+            eprintln!("larch_state_disk,out,{session}");
+        }
+        true
+    }
+
+    /// Reads the parked state of request `id`'s session back from disk into host memory, before
+    /// its start counts on it. A file that cannot be read drops the parked sequence whole, so the
+    /// turn reads its history again rather than resume from a state it does not have.
+    fn unspill_state(&mut self, id: u64, reclaimed: &mut u32) {
+        let session = self.reqs[&id].session;
+        let Some(p) = self.parked.get_mut(&session) else {
+            return;
+        };
+        let Some(mut file) = p.disk.take() else {
+            return;
+        };
+        match from_file(&mut file) {
+            Ok(state) => p.host = Some(state),
+            Err(_) => {
+                eprintln!(
+                    "larch: a parked state could not be read back from disk; its history is read again"
+                );
+                let slot = self.drop_parked(session, reclaimed);
+                self.free_slots.extend(slot);
+            }
+        }
+        if diagnostics() {
+            eprintln!("larch_state_disk,in,{session}");
+        }
+    }
+
+    /// Parked KV out of the pool now, in blocks.
+    fn kv_spilled_blocks(&self) -> usize {
+        (self.parked.values())
+            .filter_map(|p| p.kv.as_ref())
+            .map(|k| k.blocks)
+            .sum()
+    }
+
+    /// Moves `session`'s parked KV out of the pool, whole, instead of dropping it: its blocks go
+    /// free now ([`Self::kv_out`] names them for the engine to copy before the step writes them)
+    /// and its tokens, state and turn record stay, so its next turn loads the KV back
+    /// ([`Self::unspill_kv`]) instead of computing its history again. Blocks it shares (a system
+    /// prompt) are copied too, as the sequence's own. False, changing nothing, where spilling is
+    /// off, the sequence holds no KV, or [`Self::kv_spill_bytes`] has no room left for it.
+    fn spill_kv(&mut self, session: u64) -> bool {
+        let p = &self.parked[&session];
+        let n = p.blocks.len();
+        if self.kv_block_bytes == 0
+            || n == 0
+            || p.n_kv == 0
+            || p.kv.is_some()
+            // Loaded back this step: its blocks hold their KV only once the step's loads ran.
+            || self.kv_in.iter().any(|l| l.session == session)
+            || self.disk_held().saturating_add(n.saturating_mul(self.kv_block_bytes))
+                > self.kv_spill_bytes
+        {
+            return false;
+        }
+        let p = self.parked.get_mut(&session).expect("parked");
+        let blocks = std::mem::take(&mut p.blocks);
+        p.kv = Some(KvSpill {
+            blocks: n,
+            file: None,
+        });
+        for &b in &blocks {
+            self.blocks.release(b);
+        }
+        self.kv_out.push((session, blocks));
+        true
+    }
+
+    /// The engine copied (`Some`) or could not copy (`None`) the KV of `session`'s parked
+    /// sequence that [`Self::kv_out`] listed; one it could not goes as a reclaim would take it.
+    pub(crate) fn kv_spilled(&mut self, session: u64, file: Option<std::fs::File>) {
+        let Some(p) = (self.parked.get_mut(&session))
+            .filter(|p| p.kv.as_ref().is_some_and(|k| k.file.is_none()))
+        else {
+            return;
+        };
+        match file {
+            Some(file) => p.kv.as_mut().expect("spilled").file = Some(file),
+            None => {
+                let slot = self.drop_parked(session, &mut 0);
+                self.free_slots.extend(slot);
+            }
+        }
+    }
+
+    /// Moves request `id`'s parked hybrid sequence back to its own checkpoint ([`Seq::cut`]) where
+    /// its prompt leaves it before its end but past that checkpoint: the KV past it goes (or, out
+    /// of the pool, is not loaded back) and the checkpoint becomes its state in host memory, which
+    /// the start loads, as a state [`Self::take_slot`] moved there. Its turn then reuses its
+    /// history to the checkpoint, at most a block short of its history end.
+    fn resume_at_cut(&mut self, id: u64) {
+        let r = &self.reqs[&id];
+        let (session, ns, prompt) = (r.session, self.ns(r), &r.seq.tokens);
+        let Some(p) = self.parked.get(&session) else {
+            return;
+        };
+        let lcp = (p.tokens.iter().zip(prompt))
+            .take_while(|(a, b)| a == b)
+            .count();
+        let Some(at) = (p.cut.as_ref()).map(|c| c.0).filter(|&at| {
+            (p.state.is_some()
+                || p.host.as_ref().is_some_and(|h| !h.is_empty())
+                || p.disk.is_some())
+                && p.generation == self.generation
+                && p.namespace == ns
+                && lcp < p.n_kv
+                && at <= lcp
+                && at < prompt.len()
+        }) else {
+            return;
+        };
+        if diagnostics() {
+            eprintln!("larch_resume_at_cut,{session},{lcp},{},{at}", p.n_kv);
+        }
+        let p = self.parked.get_mut(&session).expect("parked");
+        let state = match p.cut.take().expect("cut").1 {
+            Held::Ram(state) => Arc::unwrap_or_clone(state),
+            Held::Disk(mut file) => match from_file(&mut file) {
+                Ok(state) => state,
+                // Its parked state at the end still stands; only this way back is lost.
+                Err(_) => {
+                    eprintln!("larch: a checkpoint could not be read back from disk");
+                    return;
+                }
+            },
+        };
+        if p.kv.is_some() {
+            p.n_kv = at;
+        } else {
+            truncate(&mut self.blocks, p, at);
+        }
+        p.tokens.truncate(at);
+        p.host = Some(state);
+        p.disk = None;
+        self.free_slots.extend(p.state.take());
+    }
+
+    /// Request `id`'s own checkpoint at `n` tokens ([`Self::cut_saves`]), copied from its state
+    /// slot: kept on its sequence, one per state slot whatever [`Self::spill_bytes`] says (as much
+    /// host memory as the slots' own states: 0.585 GB on the M5's q36 load), more while it has
+    /// room beside the parked states in host memory, the rest on disk within
+    /// [`Self::kv_spill_bytes`]; and offered to the prefix cache where `n` ends a block it indexes.
+    /// At 8 agents there, the spill budget alone (a quarter of the memory free at load) kept 63 of
+    /// 82, and 15 of the 19 left out read their history again.
+    pub(crate) fn keep_cut(&mut self, id: u64, n: usize, state: Vec<u8>) {
+        let Some(r) = self.reqs.get(&id) else {
+            return;
+        };
+        let block = r.seq.blocks[n / BLOCK_TOKENS - 1];
+        let hosts: usize = (self.parked.values().filter_map(|p| p.host.as_ref()))
+            .map(|h| h.len().max(self.state_size))
+            .sum();
+        // Every other cut held, parked or running; its own earlier one goes for this.
+        let others = (self.parked.values().map(|p| &p.cut))
+            .chain(
+                self.reqs
+                    .values()
+                    .filter(|o| o.id != id)
+                    .map(|o| &o.seq.cut),
+            )
+            .filter_map(|c| match c {
+                Some((_, Held::Ram(c))) => Some(c.len()),
+                _ => None,
+            });
+        let (cuts, bytes) = others.fold((0, 0), |(n, b), len| (n + 1, b + len));
+        let room =
+            cuts < self.state_slots as usize || hosts + bytes + state.len() <= self.spill_bytes;
+        let state = Arc::new(state);
+        if self.prefix.wants_checkpoint(block) {
+            self.prefix.keep_shared(block, state.clone());
+        }
+        if diagnostics() {
+            eprintln!("larch_cut_kept,{},{n},{room}", r.session);
+        }
+        // Past host memory's room it goes to disk, within the KV's disk budget, rather than leave
+        // the agent to read its history again.
+        let held = match room {
+            true => Some(Held::Ram(state)),
+            false if self.disk_held().saturating_add(state.len()) <= self.kv_spill_bytes => {
+                to_file(self.kv_spill_dir.as_deref(), &state).map(Held::Disk)
+            }
+            false => None,
+        };
+        if let Some(held) = held {
+            self.reqs.get_mut(&id).expect("request").seq.cut = Some((n, held));
+        }
+    }
+
+    /// Loads request `id`'s parked KV back into the pool before it starts, where it went out
+    /// ([`Self::spill_kv`]): the blocks the prefix cache still holds for its tokens are shared
+    /// again, fresh blocks take the rest and [`Self::kv_in`] names them for the engine to fill;
+    /// one [`Self::resume_at_cut`] cut comes back only that far. One its prompt no longer follows
+    /// (a hybrid's state stands at its end, so all of it) goes as a reclaim; so does one the pool
+    /// cannot hold while nothing runs. False while it must wait: its copy out runs this step, or the pool is short while other requests run.
+    fn unspill_kv(&mut self, id: u64, reclaimed: &mut u32) -> bool {
+        let r = &self.reqs[&id];
+        let (session, ns) = (r.session, self.ns(r));
+        let Some(p) = self.parked.get(&session) else {
+            return true;
+        };
+        let Some(spill) = &p.kv else {
+            return true;
+        };
+        let Some(file) = &spill.file else {
+            return false;
+        };
+        // A file short of its blocks (truncated, unreadable) is not loaded back: the conversation
+        // goes whole and its turn reads its history again, as a reclaim would leave it. The read
+        // before the step then never meets a short file, which would fail every chat's step.
+        let bytes = spill.blocks.saturating_mul(self.kv_block_bytes) as u64;
+        if file.metadata().map(|m| m.len()).ok() != Some(bytes) {
+            eprintln!(
+                "larch: a parked conversation's KV file is short or unreadable; its history is read again"
+            );
+            let slot = self.drop_parked(session, reclaimed);
+            self.free_slots.extend(slot);
+            return true;
+        }
+        let lcp = (p.tokens.iter().zip(&r.seq.tokens))
+            .take_while(|(a, b)| a == b)
+            .count();
+        let recurrent = p.stateful();
+        let useful = p.generation == self.generation
+            && p.namespace == ns
+            && if recurrent {
+                lcp >= p.n_kv && p.n_kv < r.seq.tokens.len()
+            } else {
+                lcp >= BLOCK_TOKENS
+            };
+        if !useful {
+            if diagnostics() {
+                let (same_gen, same_ns) = (p.generation == self.generation, p.namespace == ns);
+                let (n_kv, prompt) = (p.n_kv, r.seq.tokens.len());
+                let cut = p.cut.as_ref().map_or(0, |c| c.0);
+                eprintln!(
+                    "larch_kv_unspill_useless,{session},{lcp},{n_kv},{prompt},{same_gen},{same_ns},{cut}"
+                );
+            }
+            let slot = self.drop_parked(session, reclaimed);
+            self.free_slots.extend(slot);
+            return true;
+        }
+        let total = spill.blocks;
+        // A cut at its checkpoint loads only that far.
+        let keep = blocks_for(p.n_kv).min(total);
+        let mut chain = if self.prefix.capacity() > 0 {
+            self.prefix.lookup(p.namespace, &p.tokens)
+        } else {
+            Vec::new()
+        };
+        chain.truncate(keep);
+        // Held before reclaiming, so the cache's eviction cannot take them meanwhile.
+        for &b in &chain {
+            self.blocks.retain(b);
+        }
+        let need = keep - chain.len();
+        if self.blocks.free.len() < need && !self.reclaim_with(need, 0, reclaimed, false, true) {
+            for &b in &chain {
+                self.blocks.release(b);
+            }
+            if !self.running.is_empty() {
+                return false;
+            }
+            if diagnostics() {
+                eprintln!(
+                    "larch_kv_unspill_short,{session},{need},{}",
+                    self.blocks.free.len()
+                );
+            }
+            let slot = self.drop_parked(session, reclaimed);
+            self.free_slots.extend(slot);
+            return true;
+        }
+        self.prefix.touch(&chain);
+        let mut fresh: Vec<u32> = (0..need)
+            .map(|_| self.blocks.alloc().expect("reclaimed"))
+            .collect();
+        // The free list hands blocks back last freed first, so in falling order; rising, they
+        // form runs the load copies whole instead of one copy a block a layer.
+        fresh.sort_unstable();
+        let p = self.parked.get_mut(&session).expect("parked");
+        let file = p.kv.take().and_then(|k| k.file).expect("copied out");
+        p.blocks = chain;
+        let skip = p.blocks.len();
+        p.blocks.extend(&fresh);
+        let p = &self.parked[&session];
+        self.blocks.completed(p, skip * BLOCK_TOKENS, p.n_kv);
+        self.kv_in.push(KvLoad {
+            session,
+            blocks: fresh,
+            skip,
+            total,
+            file,
+        });
         true
     }
 
@@ -1647,6 +2307,20 @@ impl Scheduler {
     /// parked tail taken is a Demand reclaim for `work` tokens; its lost tokens move to the
     /// sequence's note.
     fn reclaim(&mut self, need: usize, work: usize, reclaimed: &mut u32, pin_read: bool) -> bool {
+        self.reclaim_with(need, work, reclaimed, pin_read, false)
+    }
+
+    /// [`Self::reclaim`]; with `spill`, a parked sequence it takes moves its KV out of the pool
+    /// where [`Self::spill_kv`] can, instead of going. Only a step's own reclaims spill: the engine
+    /// copies the freed blocks before anything in that step writes them.
+    fn reclaim_with(
+        &mut self,
+        need: usize,
+        work: usize,
+        reclaimed: &mut u32,
+        pin_read: bool,
+        spill: bool,
+    ) -> bool {
         let excluded = HashSet::new();
         // A pin goes cold only when that makes the room: blocks live requests hold are waited
         // for (or preempted) as without pins.
@@ -1664,12 +2338,15 @@ impl Scheduler {
             if self.prefix.evict(&mut self.blocks, &excluded) {
                 continue;
             }
-            let Some(session) = self.next_evicted(|_| true) else {
+            let Some(session) = self.next_evicted(|p| !p.blocks.is_empty()) else {
                 return false;
             };
+            if spill && self.spill_kv(session) {
+                continue;
+            }
             let p = self.parked.get_mut(&session).expect("parked");
             // A recurrent state stands at the sequence's end: such a sequence goes whole.
-            let take = match p.state.is_some() || p.host.is_some() {
+            let take = match p.stateful() {
                 true => p.blocks.len(),
                 false => (need - self.blocks.free.len()).min(p.blocks.len()),
             };
@@ -1700,7 +2377,9 @@ impl Scheduler {
             tokens.saturating_sub(seq.n_kv),
         );
         let pin_read = self.reqs[&id].reads_pin;
-        if need > self.blocks.free.len() && !self.reclaim(need, work, reclaimed, pin_read) {
+        if need > self.blocks.free.len()
+            && !self.reclaim_with(need, work, reclaimed, pin_read, true)
+        {
             return false;
         }
         for _ in 0..need {
@@ -1710,13 +2389,46 @@ impl Scheduler {
         true
     }
 
-    /// Back to the front of the waiting queue, to recompute its prompt and generated tokens.
-    fn preempt(&mut self, id: u64, plan: &mut StepPlan) {
+    /// The engine could not read back `load` ([`Self::unspill_kv`]), its blocks partly loaded: the
+    /// turn running on them, as a prefill chunk or a one-token decode row, leaves `plan` and waits
+    /// to read its history again; a parked sequence still holding them (the start waited) goes
+    /// whole. The step runs every other row.
+    pub(crate) fn kv_load_failed(&mut self, load: &KvLoad, plan: &mut StepPlan) {
+        // Whichever sequence holds the loaded blocks: the turn that queued the load or, where that
+        // start waited, another turn of the session that took the parked sequence in its place.
+        let session = load.session;
+        let holds = |seq: &Seq| load.blocks.first().is_some_and(|b| seq.blocks.contains(b));
+        let holder = (self.running.iter().copied()).find(|id| holds(&self.reqs[id].seq));
+        if let Some(id) = holder {
+            // A prefill chunk or a one-token remainder in the decode rows: either leaves the plan.
+            plan.unplan(id);
+            self.preempt(id, plan, false);
+            // Its usage credits what its next start reuses, not the restore it never had.
+            let r = self.reqs.get_mut(&id).expect("request");
+            self.reused_prompt_tokens -= r.cached as u64;
+            (r.cached, r.recredit) = (0, true);
+        } else if self.parked.get(&session).is_some_and(holds) {
+            let slot = self.drop_parked(session, &mut plan.n_reclaimed);
+            self.free_slots.extend(slot);
+        }
+    }
+
+    /// Back to the front of the waiting queue: where `copy` and it can be, with its KV copied out
+    /// of the pool ([`Self::copy_out`]), to go on from where it stopped; else to recompute its
+    /// prompt and generated tokens. `copy` is false where its blocks do not hold its KV (a read
+    /// that failed or never ran).
+    fn preempt(&mut self, id: u64, plan: &mut StepPlan, copy: bool) {
         let r = self.reqs.get_mut(&id).expect("request");
         r.unguess();
+        // Its count of tokens to recompute stands either way: a copy that does not come back
+        // (reclaimed, or a failed read) leaves it to recompute them.
         r.redo = r.redo.max(r.seq.n_kv);
-        free(&mut self.blocks, &mut r.seq);
-        self.free_slots.extend(r.state_slot.take());
+        if !(copy && self.copy_out(id)) {
+            let r = self.reqs.get_mut(&id).expect("request");
+            free(&mut self.blocks, &mut r.seq);
+            self.free_slots.extend(r.state_slot.take());
+        }
+        let r = self.reqs.get_mut(&id).expect("request");
         self.free_slots.extend(r.snap.take());
         r.preemptions += 1;
         r.snapshot(self.arm, false);
@@ -1724,6 +2436,66 @@ impl Scheduler {
         self.waiting.push_front(id);
         self.tot.preemptions += 1;
         plan.n_preempted += 1;
+    }
+
+    /// Parks request `id`'s sequence mid-answer under its session, its recurrent state with it,
+    /// and moves the KV out of the pool ([`Self::spill_kv`]), so the blocks go free now and its
+    /// restart loads them back ([`Self::unspill_kv`]) and goes on from where it stopped, where a
+    /// preemption would compute every token again. The copy goes after every other parked one, as
+    /// a conversation awaiting its tools does: its request is queued. A hybrid holding its
+    /// history-end snapshot (its state for the next turn, which its state now cannot give) parks
+    /// the snapshot instead, its KV cut back to the history end as its turn's end would, and its
+    /// restart computes the tokens past it again and takes the snapshot anew. Only where its
+    /// session keeps KV and parks nothing else, a reload could carry it, and the disk budget holds
+    /// it; false, changing nothing, otherwise.
+    fn copy_out(&mut self, id: u64) -> bool {
+        let r = &self.reqs[&id];
+        let session = r.session;
+        let bytes = r.seq.blocks.len().saturating_mul(self.kv_block_bytes);
+        if session == 0
+            || !r.keep_kv
+            || r.seq.n_kv == 0
+            || (r.snap.is_some()
+                && private_reuse(&self.blocks, &r.seq, r.history_end) != r.history_end)
+            || !r.suspendable()
+            || r.seq.generation != self.generation
+            || self.parked.contains_key(&session)
+            || self.released.contains(&session)
+            || self.kv_block_bytes == 0
+            || self.disk_held().saturating_add(bytes) > self.kv_spill_bytes
+        {
+            return false;
+        }
+        let r = self.reqs.get_mut(&id).expect("request");
+        let mut seq = std::mem::take(&mut r.seq);
+        r.seq.tokens = seq.tokens.clone();
+        // Blocks grown for a step it will not run hold nothing: they go free, not to disk.
+        let (keep, state) = match r.snap.take() {
+            Some(snap) => {
+                self.free_slots.extend(r.state_slot.take());
+                (r.history_end, Some(snap))
+            }
+            None => (seq.n_kv, r.state_slot.take()),
+        };
+        truncate(&mut self.blocks, &mut seq, keep);
+        // The last sampled token was never fed: its restart computes it.
+        seq.tokens.truncate(seq.n_kv);
+        seq.state = state;
+        seq.awaits_tools = true;
+        let n_kv = seq.n_kv;
+        self.parked.insert(session, seq);
+        if self.spill_kv(session) {
+            if diagnostics() {
+                eprintln!("larch_preempt_copy,{session},{n_kv}");
+            }
+            return true;
+        }
+        let mut seq = self.parked.remove(&session).expect("parked");
+        let r = self.reqs.get_mut(&id).expect("request");
+        r.state_slot = seq.state.take();
+        seq.tokens = std::mem::take(&mut r.seq.tokens);
+        r.seq = seq;
+        false
     }
 
     /// Plans one step (9.3). Every policy plans every running foreground decode row, and every
@@ -1763,7 +2535,7 @@ impl Scheduler {
                 .then(|| seated.find(|&v| self.reqs[&v].class == Class::Background))
                 .flatten();
             let newest = background.unwrap_or(*self.running.last().expect("running"));
-            self.preempt(newest, &mut plan);
+            self.preempt(newest, &mut plan, true);
         }
         self.pin_piece = usize::MAX;
         if lim.policy == Policy::PrefillFirst {
@@ -1823,6 +2595,15 @@ impl Scheduler {
             }
         }
         self.snapshots(&mut plan);
+        // A request that never started and waits past this plan: why, where the passes above
+        // reported nothing (a guess step feeds no prompt; a paced or spent budget is not memory).
+        if plan.denied.is_none() && self.unstarted() > 0 {
+            let full = self.running.len() >= lim.max_batch_seqs;
+            plan.denied = Some(if full { Denied::Seats } else { Denied::Other });
+        }
+        if self.unstarted() == 0 {
+            plan.denied = None;
+        }
         plan
     }
 
@@ -1883,6 +2664,13 @@ impl Scheduler {
             .find(|id| self.reqs[id].snap.is_some())
             .expect("max_batch_seqs is at most the state slots");
         let r = self.reqs.get_mut(&id).expect("request");
+        if diagnostics() {
+            eprintln!(
+                "larch_snapshot_stolen,{},{}",
+                r.session,
+                r.seq.cut.is_some()
+            );
+        }
         r.history_end = 0;
         r.snap.take().expect("a snapshot")
     }
@@ -1974,13 +2762,18 @@ impl Scheduler {
                 continue;
             }
             let n_kv = self.reqs[&id].seq.n_kv;
-            // A recurrent model rewinds one check a step.
-            let one = self.state_slots > 0 && plan.guessed > 0;
-            let left = if one {
-                0
-            } else {
-                plan.guess_room - plan.guessed
-            };
+            // At most `guess_chats` sequences check; a recurrent model's checks also share its
+            // free spares, each taking one at most.
+            let mut left = plan.guess_room - plan.guessed;
+            if plan.prefill.len() >= self.guess_chats {
+                left = 0;
+            }
+            if self.state_slots > 0
+                && let Some(free) = self.check_spares
+                && plan.prefill.len() >= free
+            {
+                left = 0;
+            }
             let k = self.guess(id, left, plan, d.as_deref_mut());
             loop {
                 if self.grow(id, n_kv + 1 + k, &mut plan.n_reclaimed) {
@@ -1988,6 +2781,11 @@ impl Scheduler {
                         // A check: the last token and its guesses, a logit for every row.
                         plan.prefill.push((id, n_kv, k + 1));
                         plan.guessed += k;
+                        // A step that checks feeds no prompt: its prefill rows are its checks.
+                        #[cfg(test)]
+                        {
+                            self.most_checks = self.most_checks.max(plan.prefill.len());
+                        }
                     } else {
                         plan.decode.push(id);
                     }
@@ -2001,7 +2799,8 @@ impl Scheduler {
                 // have left the block free; reserve for chunks as `start` does if a bench shows
                 // preemption churn under prefill_first.
                 plan.unplan(victim);
-                self.preempt(victim, plan);
+                self.preempt(victim, plan, true);
+                plan.preempted_for_blocks += 1;
                 if victim == id {
                     break;
                 }
@@ -2017,7 +2816,8 @@ impl Scheduler {
     /// rows to feed (`used` tokens planned, a chunk to continue, a request that could start): a
     /// check step holds only decode rows and checks, which the model computes as decode rows
     /// (`StepBatch::check`), so prompts never wait on guesses. Else the room left up to
-    /// [`CHECK_ROWS`] beside one row a decoding sequence, within the logits rows past one a seat.
+    /// [`CHECK_ROWS`] beside one row a decoding sequence, within the logits rows past one a seat;
+    /// [`Self::decode_rows`] checks at most [`Self::guess_chats`] sequences in it.
     fn guess_room(&self, lim: &Limits, used: usize, decoding: usize) -> usize {
         let prompts = used > 0
             || (!self.waiting.is_empty() && self.running.len() < lim.max_batch_seqs)
@@ -2290,10 +3090,12 @@ impl Scheduler {
                 };
                 // An older victim moves this row, and the ones after it, one seat down.
                 i -= usize::from(self.running[..at].contains(&victim));
-                self.preempt(victim, plan);
+                self.preempt(victim, plan, true);
+                plan.preempted_for_blocks += 1;
                 fits = self.grow(id, n_kv + len, &mut plan.n_reclaimed);
             }
             if !fits {
+                plan.denied.get_or_insert(Denied::Kv);
                 return false;
             }
             plan.prefill.push((id, n_kv, len));
@@ -2333,6 +3135,12 @@ impl Scheduler {
             {
                 return false;
             }
+            // KV and a state moved out of the pool come back first, so the start below reuses them.
+            self.unspill_state(id, &mut plan.n_reclaimed);
+            self.resume_at_cut(id);
+            if !self.unspill_kv(id, &mut plan.n_reclaimed) {
+                return false;
+            }
             // An activations request waits for a tap seat, and nothing behind it jumps the queue.
             if self.tapping > TAP_SEATS && !self.reqs[&id].activations.is_empty() {
                 let seated = self.running.iter();
@@ -2341,6 +3149,7 @@ impl Scheduler {
                     .count()
                     >= TAP_SEATS
                 {
+                    plan.denied.get_or_insert(Denied::Other);
                     return false;
                 }
             }
@@ -2352,8 +3161,12 @@ impl Scheduler {
                     usize::MAX
                 })
                 .min(self.piece(id));
-            let Some((start, len)) = self.start(id, most, lim, &mut plan.n_reclaimed) else {
-                return false;
+            let (start, len) = match self.start(id, most, lim, &mut plan.n_reclaimed) {
+                Ok(fit) => fit,
+                Err(denied) => {
+                    plan.denied.get_or_insert(denied);
+                    return false;
+                }
             };
             if observe {
                 *extra -= len - 1;
@@ -2422,7 +3235,7 @@ impl Scheduler {
         budget: usize,
         lim: &Limits,
         reclaimed: &mut u32,
-    ) -> Option<(usize, usize)> {
+    ) -> Result<(usize, usize), Denied> {
         let Fit {
             global,
             reuse,
@@ -2430,14 +3243,16 @@ impl Scheduler {
             len,
             save_at,
             save_by,
+            cut_save,
             marks,
             indexed,
         } = loop {
             match self.fit(id, budget, lim) {
                 Ok(fit) => break fit,
                 // Short of blocks that pins hold: a pin gives way before the request waits for them.
-                Err(true) if !self.reqs[&id].reads_pin && self.unpin_oldest() => {}
-                Err(_) => return None,
+                Err(Some(true)) if !self.reqs[&id].reads_pin && self.unpin_oldest() => {}
+                Err(Some(_)) => return Err(Denied::Kv),
+                Err(None) => return Err(Denied::Other),
             }
         };
         let r = &self.reqs[&id];
@@ -2471,9 +3286,11 @@ impl Scheduler {
             turn: r.reuse.turn,
             ..Note::default()
         };
-        if r.t_admit == 0 {
+        if r.t_admit == 0 || std::mem::take(&mut r.recredit) {
             r.cached = reuse;
             self.reused_prompt_tokens += reuse as u64;
+        }
+        if r.t_admit == 0 {
             if self.prefix.capacity() > 0
                 && r.prefix_cache
                 && !r.observe
@@ -2487,6 +3304,11 @@ impl Scheduler {
         }
         r.save_at = save_at;
         r.save_by = save_by;
+        r.cut_save = cut_save;
+        if cut_save {
+            // It parks the state at its turn's end: no snapshot, no chunk cut at the history end.
+            r.history_end = 0;
+        }
         r.pin_mark = marks;
         let session = r.session;
         if turn.is_some() {
@@ -2496,18 +3318,20 @@ impl Scheduler {
             self.grow(id, reuse + len, reclaimed),
             "checked before acquisition"
         );
-        Some((reuse, len))
+        Ok((reuse, len))
     }
 
     /// The match [`Self::start`] would commit for request `id`, and the chunk of at most `budget`
-    /// tokens it would get, or `Err` when that chunk does not fit (see `start`): true when only
-    /// blocks are short. Changes nothing.
-    fn fit(&self, id: u64, budget: usize, lim: &Limits) -> Result<Fit, bool> {
+    /// tokens it would get, or `Err` when that chunk does not fit (see `start`): None when an
+    /// image waits for its tile, else short of blocks, true when pins going cold would make the
+    /// room. Changes nothing.
+    fn fit(&self, id: u64, budget: usize, lim: &Limits) -> Result<Fit, Option<bool>> {
         let r = &self.reqs[&id];
         let prompt = &r.seq.tokens;
         let parked = self.parked.get(&r.session);
         let session_reuse = parked.map_or(0, |p| {
-            if p.generation != self.generation || p.namespace != self.ns(r) {
+            // KV out of the pool counts once it is back ([`Self::unspill_kv`]).
+            if p.generation != self.generation || p.namespace != self.ns(r) || p.kv.is_some() {
                 return 0;
             }
             let lcp = p
@@ -2527,7 +3351,7 @@ impl Scheduler {
         };
         // A recurrent state stands at the parked sequence's end: all of it or none.
         let session_reuse = match parked {
-            Some(p) if (p.state.is_some() || p.host.is_some()) && session_reuse < p.n_kv => 0,
+            Some(p) if p.stateful() && session_reuse < p.n_kv => 0,
             _ => session_reuse,
         };
         let mut chain = if self.eligible(r) {
@@ -2591,16 +3415,42 @@ impl Scheduler {
             }),
             false => [0; 2],
         };
-        let cut_by = if r.parks_as() == 0 { save_by } else { 0 };
+        // A kept turn whose snapshot may find no free slot, once its own start has taken one, saves
+        // a checkpoint by its history end. The other running turns' snapshots still to come and
+        // the starts queued behind it take free slots first, or a start takes a snapshot's
+        // (`steal_snapshot`): at 8 agents on the M5's q36 load, one slot each, a turn that started
+        // with two free found none by its history end, or lost its snapshot, 23 of 53 times.
+        let pending = (self.running.iter())
+            .filter(|&&o| o != id && self.reqs[&o].history_end > 0 && self.reqs[&o].snap.is_none())
+            .count()
+            + self.waiting.len().saturating_sub(1);
+        // Its own checkpoint stands by its history end, not past it: past it lies the reply the next
+        // prompt carries re-rendered, where the next turn's history may differ and miss it.
+        let by_end = save_by.min(r.history_end / BLOCK_TOKENS * BLOCK_TOKENS);
+        let cut_save = r.parks_as() != 0
+            && r.history_end > 0
+            && by_end > reuse
+            && self.free_slots.len() < 2 + pending;
+        let save_by = if cut_save { by_end } else { save_by };
+        let cut_by = if r.parks_as() == 0 || cut_save {
+            save_by
+        } else {
+            0
+        };
         // Alone, a request reads its images in whole chunks (fewer, larger steps); beside running
         // requests, a chunk ends where a tile does, so they wait for one tile (`image_chunk`).
         let len = (prompt.len() - reuse).min(budget).min(to_stop(
-            [save_at, cut_by, r.history_end, next_mark(marks, reuse)],
+            [
+                save_at,
+                cut_by,
+                if cut_save { 0 } else { r.history_end },
+                next_mark(marks, reuse),
+            ],
             reuse,
         ));
         let len = self.image_chunk(id, reuse, len);
         if len == 0 {
-            return Err(false);
+            return Err(None);
         }
         let need = blocks_for(reuse + len).saturating_sub(retained.len());
         let live: HashSet<_> = self
@@ -2629,10 +3479,10 @@ impl Scheduler {
         if need > room {
             // True when pins going cold would make the room ([`Self::start`]).
             let with_pins = self.blocks.free.len() + self.reclaimable_with(&reserved, true);
-            return Err(need <= with_pins);
+            return Err(Some(need <= with_pins));
         }
         if need + decoding > room || (!self.running.is_empty() && live.len() + newly_live > high) {
-            return Err(false);
+            return Err(Some(false));
         }
         Ok(Fit {
             global,
@@ -2641,6 +3491,7 @@ impl Scheduler {
             len,
             save_at,
             save_by,
+            cut_save,
             marks,
             indexed,
         })
@@ -2766,6 +3617,7 @@ impl Scheduler {
                 .count();
             r.hits.round(r.guesses as u32, kept as u32);
             r.hits.scored(&r.conf[..r.conf.len().min(kept + 1)]);
+            self.accept.round(r.guesses as u32, kept as u32);
             self.tot.guess_rounds += 1;
             self.tot.guesses_tried += r.guesses as u64;
             self.tot.guesses_kept += kept as u64;
@@ -2836,6 +3688,13 @@ impl Scheduler {
                 let len = (plan.prefill.iter().find(|p| p.0 == id)).map_or(1, |p| p.2);
                 let by = n.is_multiple_of(BLOCK_TOKENS) && n <= r.save_by && r.save_by - n < len;
                 if let Some(slot) = r.state_slot
+                    && n > 0
+                    && by
+                    && r.cut_save
+                {
+                    // Its own, whether or not the cache indexes the block.
+                    self.cut_saves.push((slot, id, n));
+                } else if let Some(slot) = r.state_slot
                     && n > 0
                     && (n == r.save_at || by)
                 {
@@ -2995,8 +3854,14 @@ impl Scheduler {
                 // at most one pool's worth of references and therefore <= pool * 16 tokens.
                 let mut held: usize = self.parked.values().map(|p| p.blocks.len()).sum();
                 while held + r.seq.blocks.len() > self.blocks.total() {
-                    let session =
-                        (self.next_evicted(|_| true)).expect("one sequence fits the pool");
+                    let session = (self.next_evicted(|p| !p.blocks.is_empty()))
+                        .expect("one sequence fits the pool");
+                    // Its KV out of the pool holds no reference: kept, not dropped.
+                    let n = self.parked[&session].blocks.len();
+                    if self.spill_kv(session) {
+                        held -= n;
+                        continue;
+                    }
                     let mut old = self.parked.remove(&session).expect("parked");
                     held -= old.blocks.len();
                     free(&mut self.blocks, &mut old);
@@ -3035,6 +3900,22 @@ impl Scheduler {
     /// touches no KV.
     fn end(&mut self, mut r: Req, end: Result<Finish, EngineError>, now: u64) {
         let span = r.span(end, now);
+        if diagnostics() {
+            // Queue wait is admit - submit, prefill first - admit, decode done - first.
+            eprintln!(
+                "larch_request_span,{},{},{},{},{},{},{},{},{},{}",
+                span.session_id,
+                span.turn_id,
+                span.t_submit_ns,
+                span.t_admit_ns,
+                span.t_first_ns,
+                span.t_done_ns,
+                span.prompt_tokens,
+                span.cached_tokens,
+                span.gen_tokens,
+                span.preemptions
+            );
+        }
         self.tot.finished += u64::from(end.is_ok());
         self.background -= usize::from(r.class == Class::Background);
         let mut completion = r.completion.lock().unwrap_or_else(|e| e.into_inner());
@@ -3103,9 +3984,9 @@ mod tests {
                 .chain(self.parked.values());
             let mut counts = vec![0u32; self.blocks.total()];
             for seq in owned {
-                assert!(
-                    seq.n_kv <= seq.tokens.len() && seq.n_kv <= seq.blocks.len() * BLOCK_TOKENS
-                );
+                // A spilled sequence's KV is out of the pool whole ([`Scheduler::spill_kv`]).
+                let resident = seq.kv.as_ref().map_or(seq.blocks.len(), |k| k.blocks);
+                assert!(seq.n_kv <= seq.tokens.len() && seq.n_kv <= resident * BLOCK_TOKENS);
                 let mut seen = HashSet::new();
                 for (i, &block) in seq.blocks.iter().enumerate() {
                     assert!(
@@ -3172,7 +4053,11 @@ mod tests {
                     s.n_kv,
                     "a parked sequence holds exactly its fed tokens"
                 );
-                assert!(blocks_for(s.n_kv) <= s.blocks.len());
+                assert!(s.kv.is_some() || blocks_for(s.n_kv) <= s.blocks.len());
+                assert!(
+                    s.kv.is_none() || s.blocks.is_empty(),
+                    "spilled KV is out whole"
+                );
             }
             assert!(
                 self.parked.keys().all(|s| !self.released.contains(s)),
@@ -3196,12 +4081,15 @@ mod tests {
                 );
                 assert!(r.seq.state.is_none(), "a request holds a parked state");
                 assert!(r.seq.host.is_none(), "a request holds a parked state");
+                assert!(r.seq.disk.is_none(), "a request holds a parked state");
                 slots.extend(r.state_slot);
                 slots.extend(r.snap);
             }
             for p in self.parked.values() {
                 // In its slot or in host memory, never both.
-                let homes = usize::from(p.state.is_some()) + usize::from(p.host.is_some());
+                let homes = usize::from(p.state.is_some())
+                    + usize::from(p.host.is_some())
+                    + usize::from(p.disk.is_some());
                 assert_eq!(homes, usize::from(self.state_slots > 0), "a parked state");
                 slots.extend(p.state);
             }
@@ -3388,6 +4276,39 @@ mod tests {
         assert_eq!(ask(&mut s, &mut t, 6, &[50; 25]), (0, 0));
     }
 
+    /// A hybrid's document longer than half the pool keeps its whole chain and its checkpoint in
+    /// the prefix cache, as serve leaves the cache's size to the engine: a second question about
+    /// it reads only its own words. Capped at half the pool, the chain stopped short of the
+    /// checkpoint, and a second question on a 59k-token document read all of it again (m13 on the
+    /// 24 GB M5, 102 s against 2.7 s at 24k, 6 Dec).
+    #[test]
+    fn a_second_question_reuses_a_document_longer_than_half_the_pool() {
+        // Chunks of 64: a kept turn saves only where a chunk ends within its last one.
+        let limits = lim(Policy::DecodeFirst, 4, 64, 0.95);
+        let doc: Vec<u32> = (0..256).collect(); // 16 of the pool's 24 blocks
+        for session in [0, 7] {
+            let mut s = Scheduler::new(24);
+            s.set_state_slots(4);
+            s.configure_prefix_cache(usize::MAX);
+            let mut t = 0;
+            let mut ask = |s: &mut Scheduler, id: u64, q: u32| {
+                // A kept conversation per question, as serve gives a sibling request its own.
+                let session = if session == 0 { 0 } else { session + id };
+                let (r, rx, _) = req(id, [&doc[..], &[q; 5]].concat(), 1, session);
+                s.admit(r);
+                run_all(s, &limits, &[90], &mut t);
+                cached(&rx)
+            };
+            assert_eq!(ask(&mut s, 1, 50), 0, "session {session}");
+            assert_eq!(
+                ask(&mut s, 2, 60),
+                256,
+                "session {session}: the second question"
+            );
+            s.check();
+        }
+    }
+
     /// A prompt's prompt-end checkpoint stands where its own repeat can look up to: a 64-token
     /// prompt's repeat loads the state at 48. A request that parks nothing cuts its chunk there;
     /// a kept session's prompt runs in the chunks it runs without checkpoints.
@@ -3423,6 +4344,74 @@ mod tests {
         };
         assert_eq!(ask(&mut s, 1), (0, 0));
         assert_eq!(ask(&mut s, 2), (48, 1), "the first repeat");
+    }
+
+    /// A kept hybrid turn short of a free slot for its snapshot cuts its chunk at the last block
+    /// before its history end, not at the history end, and checkpoints the state there, taking
+    /// no other session's slot; its next turn, whose history carries another answer, loads that
+    /// checkpoint. With a slot free it snapshots at the history end itself, where its chunk ends.
+    #[test]
+    fn a_kept_hybrid_turn_short_of_slots_checkpoints_by_its_history_end() {
+        let limits = lim(Policy::DecodeFirst, 1, 512, 0.95);
+        for (slots, first, cached_next) in [(1, 32, 32), (2, 40, 40)] {
+            let mut s = Scheduler::new(128);
+            s.set_state_slots(slots);
+            s.configure_prefix_cache(24);
+            let mut t = 0;
+            let history: Vec<u32> = (0..40).collect();
+            let turn = |s: &mut Scheduler, t: &mut u64, id, tail: &[u32]| {
+                let (tx, rx) = channel();
+                let r = Request {
+                    stop_tokens: vec![STOP],
+                    session: 7,
+                    keep_kv: true,
+                    history_end: (history.len() + tail.len()) as u32,
+                    ..Request::new([&history[..], tail, &[90, 91, 92]].concat(), 4)
+                };
+                s.admit(Req::new(id, r, tx, Arc::new(AtomicBool::new(false)), 1));
+                let chunk = step(s, &limits, &[90], t).prefill[0].2;
+                run_all(s, &limits, &[90], t);
+                (chunk, cached(&rx))
+            };
+            assert_eq!(turn(&mut s, &mut t, 1, &[]), (first, 0), "{slots} slots");
+            // The scripted answer and a new question: the parked reply is not its history.
+            assert_eq!(
+                turn(&mut s, &mut t, 2, &[80; 5]).1,
+                cached_next,
+                "{slots} slots"
+            );
+            s.check();
+        }
+    }
+
+    /// A history ending on a block boundary with a block or more of reply after it: the
+    /// checkpoint stands at the history end, which the next turn shares, not on the reply's last
+    /// whole block, which it re-renders.
+    #[test]
+    fn a_cut_checkpoint_stays_by_the_history_end() {
+        let limits = lim(Policy::DecodeFirst, 1, 512, 0.95);
+        let mut s = Scheduler::new(128);
+        s.set_state_slots(1);
+        s.configure_prefix_cache(24);
+        let mut t = 0;
+        let history: Vec<u32> = (0..32).collect();
+        let turn = |s: &mut Scheduler, t: &mut u64, id, tail: &[u32]| {
+            let (tx, rx) = channel();
+            let r = Request {
+                stop_tokens: vec![STOP],
+                session: 7,
+                keep_kv: true,
+                history_end: history.len() as u32,
+                ..Request::new([&history[..], tail].concat(), 4)
+            };
+            s.admit(Req::new(id, r, tx, Arc::new(AtomicBool::new(false)), 1));
+            run_all(s, &limits, &[90], t);
+            cached(&rx)
+        };
+        assert_eq!(turn(&mut s, &mut t, 1, &[60; 17]), 0);
+        // The reply comes back re-rendered: only the history is shared.
+        assert_eq!(turn(&mut s, &mut t, 2, &[70; 17]), 32);
+        s.check();
     }
 
     /// Identical prompts prefilled in one step publish onto one block and save it once: the
@@ -3811,15 +4800,15 @@ mod tests {
     fn automatic_reclaims_before_preemption_and_bounds_metadata() {
         let mut s = Scheduler::new(16);
         s.configure_prefix_cache(usize::MAX);
-        // Half the pool (toolcall-opt item 4).
-        assert_eq!(s.prefix.capacity(), 8);
+        // The whole pool, evicted on demand: a full cache still leaves a pool-sized prompt room.
+        assert_eq!(s.prefix.capacity(), 16);
         let limits = lim(Policy::DecodeFirst, 4, 128, 0.99);
         let mut t = 0;
         for id in 1..=8 {
             let (r, _, _) = req(id, vec![id as u32; 65], 1, 0);
             s.admit(r);
             run_all(&mut s, &limits, &[90], &mut t);
-            assert!(s.prefix.len() <= 8);
+            assert!(s.prefix.len() <= 16);
         }
         assert!(s.prefix.evictions > 0);
         let (r, _, _) = req(9, vec![99; 239], 1, 0);
@@ -4084,7 +5073,7 @@ mod tests {
         let before = s.blocks.refs.clone();
         let mut reclaimed = 0;
         let tight = lim(Policy::DecodeFirst, 8, 512, 0.01);
-        assert_eq!(s.start(3, 512, &tight, &mut reclaimed), None);
+        assert_eq!(s.start(3, 512, &tight, &mut reclaimed), Err(Denied::Kv));
         assert_eq!(s.blocks.refs, before);
         assert_eq!(reclaimed, 0);
         assert_eq!(s.reqs[&3].cached, 0);
@@ -4093,12 +5082,15 @@ mod tests {
 
     proptest! {
         #[test]
-        fn automatic_random_lifetimes(blocks in 4u32..32, lim in limits(), budget in background_rows(), hybrid in any::<bool>(), states in 0usize..4096, ops in prop::collection::vec(op(), 1..100)) {
+        fn automatic_random_lifetimes(blocks in 4u32..32, lim in limits(), budget in background_rows(), hybrid in any::<bool>(), extra_slots in 0u32..3, spill in 0u8..4, states in 0usize..4096, ops in prop::collection::vec(op(), 1..100)) {
             let mut s = Scheduler::new(blocks); s.configure_prefix_cache(8); s.background_rows = budget;
             // Checkpoints of 4 bytes a token: none, a few or many.
             s.prefix.state_budget = states;
-            // A hybrid model: the engine caps max_batch_seqs at its state slots.
-            if hybrid { s.set_state_slots(lim.max_batch_seqs as u32); }
+            // A hybrid model: the engine caps max_batch_seqs at its state slots, and may have more.
+            if hybrid { s.set_state_slots(lim.max_batch_seqs as u32 + extra_slots); }
+            // Parked KV to disk (serve's), parked states to host memory (a hybrid's), both or neither.
+            if spill & 1 != 0 { s.kv_block_bytes = 64; s.kv_spill_bytes = 64 * 64; }
+            if spill & 2 != 0 && hybrid { s.state_size = 64; s.spill_bytes = 64 * 3; }
             let mut t = 0; let mut next = 1;
             let mut handles = Vec::new();
             for op in ops {
@@ -4241,6 +5233,13 @@ mod tests {
         )
     }
 
+    thread_local! {
+        /// Sessions whose next KV load fails partway, as [`step`] replays the engine.
+        static FAILED_LOADS: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// Sessions whose next KV write to disk fails, as [`step`] replays the engine.
+        static FAILED_WRITES: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
     /// One step, with `tokens` as what the model samples; checks every per-step invariant.
     fn step(s: &mut Scheduler, lim: &Limits, tokens: &[u32], t: &mut u64) -> StepPlan {
         *t += 1;
@@ -4258,12 +5257,21 @@ mod tests {
             .iter()
             .map(|id| (*id, s.reqs[id].preemptions))
             .collect();
-        let plan = s.schedule(lim, *t);
+        let mut plan = s.schedule(lim, *t);
         for (id, preemptions) in queued {
             assert!(
                 s.reqs.get(&id).is_none_or(|r| r.preemptions == preemptions),
                 "request {id} started and was taken back in one step"
             );
+        }
+        // The engine's read of a KV file failing partway (`kv_from_file`) for these sessions.
+        let failing = FAILED_LOADS.with_borrow(|f| f.clone());
+        for session in failing {
+            if let Some(at) = s.kv_in.iter().position(|l| l.session == session) {
+                let load = s.kv_in.remove(at);
+                s.kv_load_failed(&load, &mut plan);
+                FAILED_LOADS.with_borrow_mut(|f| f.retain(|&x| x != session));
+            }
         }
         s.check();
         assert!(
@@ -4283,8 +5291,9 @@ mod tests {
             plan.prefill.iter().map(|p| p.2).sum::<usize>() <= budget,
             "over the token budget"
         );
+        // A step that only moves parked KV out of the pool plans no rows; the next starts on it.
         assert!(
-            !plan.is_empty() || s.is_idle(),
+            !plan.is_empty() || s.is_idle() || !s.kv_out.is_empty(),
             "work left but nothing planned"
         );
         if idle {
@@ -4316,6 +5325,27 @@ mod tests {
                 "running sequence {id} starved"
             );
         }
+        // KV out of the pool before anything else; this model tracks no KV bytes.
+        for (session, blocks) in std::mem::take(&mut s.kv_out) {
+            assert!(!blocks.is_empty(), "an empty spill");
+            if FAILED_WRITES.with_borrow(|f| f.contains(&session)) {
+                FAILED_WRITES.with_borrow_mut(|f| f.retain(|&x| x != session));
+                s.kv_spilled(session, None);
+                continue;
+            }
+            let file = tempfile::tempfile().unwrap();
+            file.set_len((blocks.len() * s.kv_block_bytes) as u64)
+                .unwrap();
+            s.kv_spilled(session, Some(file));
+        }
+        for load in &s.kv_in {
+            assert!(
+                load.blocks.is_sorted(),
+                "a restore's blocks rise: {:?}",
+                load.blocks
+            );
+        }
+        s.kv_in.clear();
         // Each row's state slot holds exactly the tokens before its first position, after the
         // spills, loads and copies (which run before the step, in that order) and the resets at
         // position 0. A checkpoint's bytes are the tokens its state was fed.
@@ -4383,6 +5413,13 @@ mod tests {
             .collect();
         s.complete(&plan, sampled, *t);
         s.check();
+        for (slot, id, n) in std::mem::take(&mut s.cut_saves) {
+            let fed: Vec<u8> = s.shadow[&slot]
+                .iter()
+                .flat_map(|t| t.to_le_bytes())
+                .collect();
+            s.keep_cut(id, n, fed);
+        }
         for (slot, block) in std::mem::take(&mut s.saves) {
             let fed: Vec<u8> = s.shadow[&slot]
                 .iter()
@@ -4734,6 +5771,47 @@ mod tests {
         assert_eq!((plan.n_reclaimed, s.parked[&5].blocks.len()), (0, 2));
     }
 
+    /// Each plan says why requests that never started still wait: too few KV blocks, every seat
+    /// taken, or anything else (here the prompt budget); nothing once none waits. A running
+    /// sequence preempted for blocks counts apart from one a cut of `max_batch_seqs` sends back.
+    #[test]
+    fn the_plan_says_why_the_queue_waits() {
+        let denied = |blocks: u32, lim: Limits, n: u64| {
+            let mut s = Scheduler::new(blocks);
+            for id in 1..=n {
+                let (r, _, _) = req(id, (0..64).collect(), 4, 0);
+                s.admit(r);
+            }
+            let plan = s.schedule(&lim, 1);
+            (plan.denied, s.unstarted())
+        };
+        let roomy = lim(Policy::DecodeFirst, 8, 512, 0.95);
+        // 64 tokens take 4 of 8 blocks; a second start would pass the watermark.
+        assert_eq!(denied(8, roomy, 3), (Some(Denied::Kv), 2));
+        assert_eq!(
+            denied(64, lim(Policy::DecodeFirst, 1, 512, 0.95), 3),
+            (Some(Denied::Seats), 2)
+        );
+        assert_eq!(
+            denied(64, lim(Policy::DecodeFirst, 8, 64, 0.95), 3),
+            (Some(Denied::Other), 2)
+        );
+        assert_eq!(denied(64, roomy, 3), (None, 0));
+        // Two sequences on 9 blocks: the first to grow past its fourth block takes the last one,
+        // and the other is preempted for one.
+        let mut s = Scheduler::new(9);
+        for id in 1..=2 {
+            let (r, _, _) = req(id, (0..64).collect(), 40, 0);
+            s.admit(r);
+        }
+        let (full, mut t) = (lim(Policy::DecodeFirst, 8, 512, 1.0), 0);
+        let preempted = (0..40)
+            .map(|_| step(&mut s, &full, &[1], &mut t))
+            .find(|plan| plan.n_preempted > 0)
+            .expect("a preemption");
+        assert_eq!(preempted.preempted_for_blocks, preempted.n_preempted);
+    }
+
     /// 4.5: max_batch_seqs bounds the running set under every policy, and a live cut preempts the
     /// newest sequences on the next step.
     #[test]
@@ -4754,6 +5832,8 @@ mod tests {
             assert_eq!(s.n_running(), 4);
             let plan = step(&mut s, &lim(policy, 2, 512, 0.95), &[1], &mut t);
             assert_eq!((plan.n_preempted, s.n_running()), (2, 2));
+            assert_eq!(plan.preempted_for_blocks, 0, "a cut is not short of memory");
+            assert_eq!(plan.denied, Some(Denied::Seats));
             assert_eq!(s.running, vec![10, 11], "the newest went back to the queue");
             run_all(&mut s, &lim(policy, 2, 512, 0.95), &[1], &mut t);
             for rx in rxs {
@@ -5837,6 +6917,11 @@ mod tests {
         let ids = |plan: &StepPlan| plan.prefill.iter().map(|p| p.0).collect::<Vec<_>>();
         let plan = s.schedule(&lim, 1);
         assert_eq!(ids(&plan), (1..=seats).collect::<Vec<_>>());
+        assert_eq!(
+            plan.denied,
+            Some(Denied::Other),
+            "a busy tap seat is not memory"
+        );
         s.complete(&plan, Vec::new(), 1);
         s.check();
         let plan = s.schedule(&lim, 2);
@@ -5982,7 +7067,7 @@ mod tests {
         admit_all(&mut s, &[(1, 48, bg), (2, 48, fg), (3, 48, fg)], 1);
         // Seat them by hand with 32, 16 and 8 tokens of KV in 2, 1 and 1 blocks: the pool is full.
         for (id, n) in [(1, 32), (2, 16), (3, 8)] {
-            assert!(s.start(id, n, &limits, &mut 0).is_some());
+            assert!(s.start(id, n, &limits, &mut 0).is_ok());
             s.waiting.retain(|&w| w != id);
             s.running.push(id);
             // As `complete` records the chunk.
@@ -6388,6 +7473,93 @@ mod tests {
         assert_eq!(checks, 0, "{:?}", s.tot.guess_k);
     }
 
+    /// A step checks at most [`Scheduler::guess_chats`] sequences, however many decode: of three
+    /// decoding chats, one checks at a limit of one and two at a limit of two, and the rest decode
+    /// a row each.
+    #[test]
+    fn at_most_the_guessing_chats_check() {
+        for chats in [1, 2] {
+            let (mut s, limits, _rx) = guessing(64, &[(1, 3), (2, 3), (3, 3)]);
+            (s.guess_chats, s.drafter) = (chats, Box::new(GuessRight));
+            let plan = s.schedule(&limits, 1);
+            s.complete(&plan, [token(1), token(2), token(3)], 1);
+            let plan = s.schedule(&limits, 2);
+            assert_eq!(plan.decoding, 3, "{chats}");
+            assert_eq!(plan.prefill.len(), chats, "{chats}");
+            assert_eq!(plan.decode.len(), 3 - chats, "{chats}");
+            assert!(plan.guessed > 0, "{chats}");
+        }
+    }
+
+    /// Proposes `max` guesses of the token [`token`] samples, for every request: a check keeps
+    /// them all when each of its rows samples it.
+    struct GuessRight;
+
+    impl Drafter for GuessRight {
+        fn propose(&mut self, _: u64, _: Namespace, _: &[u32], max: usize, out: &mut Vec<u32>) {
+            out.extend(std::iter::repeat_n(1, max));
+        }
+    }
+
+    /// Completes `plan` with a sampled token for each row it feeds a request: a check's last
+    /// token and guesses, a prompt chunk's one, a decode row's one.
+    fn complete_right(s: &mut Scheduler, plan: &StepPlan, t: u64) {
+        let checked = |id: u64| s.reqs[&id].guesses + 1;
+        let rows: Vec<_> = (plan.decode.iter().map(|&id| (id, 1)))
+            .chain(plan.prefill.iter().map(|p| match s.reqs[&p.0].guesses {
+                0 => (p.0, 1),
+                _ => (p.0, checked(p.0)),
+            }))
+            .collect();
+        let sampled: Vec<_> = (rows.into_iter())
+            .flat_map(|(id, n)| std::iter::repeat_n(token(id), n))
+            .collect();
+        s.complete(plan, sampled, t);
+    }
+
+    /// A new request starts at the load's acceptance, not a fixed 1/2: on the fast Metal checks'
+    /// one-chat costs (27 Nov, draft included), where a check pays only above about 0.6, a request
+    /// after well-kept rounds checks at its first decode step instead of decoding plainly until
+    /// a probe.
+    #[test]
+    fn a_new_request_starts_at_the_loads_acceptance() {
+        let ns = |_, g| match g {
+            0 => 18.5,
+            1 => 29.9,
+            2 => 34.2,
+            4 => 42.3,
+            _ => 58.3,
+        };
+        let mut s = Scheduler::new(256);
+        (s.guess_max, s.drafter) = (4, Box::new(GuessRight));
+        s.costs = Costs::fixed(ns);
+        let limits = lim(Policy::DecodeFirst, 8, 64, 0.95);
+        // A fresh load's first request starts at 1/2, which the costs leave plain.
+        let (r, _rx1, _) = req(1, vec![5; 3], 40, 0);
+        s.admit(r);
+        assert_eq!(s.reqs[&1].hits.acceptance(), 0.5);
+        assert_eq!(s.costs.pick(1, 0, 0.0, 0.5, 4, false), 0);
+        let mut t = 1;
+        while s.reqs.contains_key(&1) {
+            let plan = s.schedule(&limits, t);
+            complete_right(&mut s, &plan, t);
+            t += 1;
+        }
+        assert!(s.tot.guess_rounds > 0 && s.tot.guesses_kept == s.tot.guesses_tried);
+        let a = s.accept.acceptance();
+        assert!(a > 0.8, "{a}");
+        let (r, _rx2, _) = req(2, vec![5; 3], 40, 0);
+        s.admit(r);
+        assert_eq!(s.reqs[&2].hits.acceptance(), a);
+        let plan = s.schedule(&limits, t);
+        complete_right(&mut s, &plan, t);
+        t += 1;
+        // Its first decode step, not an exploring one, checks all four guesses.
+        let plan = s.schedule(&limits, t);
+        assert!(!plan.explore);
+        assert_eq!(plan.guessed, 4);
+    }
+
     /// Samples count a check's sequence as decoding and its rows as no prompt tokens.
     #[test]
     fn a_check_counts_as_decode_in_samples() {
@@ -6441,6 +7613,412 @@ mod tests {
         let reused: Vec<_> = rx.iter().map(cached).collect();
         assert_eq!(reused, [20_000; 4]);
         s.check();
+    }
+
+    /// Four agents taking turns on a dense model whose pool holds one and a half of their
+    /// conversations: without spilling, each turn's start drops the parked conversation it needs
+    /// next; with parked KV moving out of the pool, every later turn reuses its whole history.
+    #[test]
+    fn agents_past_the_pool_resume_from_spilled_kv() {
+        let limits = lim(Policy::DecodeFirst, 1, 2048, 0.99);
+        let system = conversation(0, 2048);
+        let history = |c: u32, turns: usize| {
+            let mut h = system.clone();
+            for t in 0..turns {
+                h.extend(conversation(c * 10 + t as u32, 1024));
+            }
+            h
+        };
+        let run = |spill: bool, hybrid: bool| {
+            // Up to 5120 tokens of conversation each; 384 blocks = 6144 tokens.
+            let mut s = Scheduler::new(384);
+            s.configure_prefix_cache(256);
+            if spill {
+                (s.kv_block_bytes, s.kv_spill_bytes) = (1, usize::MAX);
+            }
+            if hybrid {
+                // A slot each, a running turn's snapshot's and one spare: no state moves to host.
+                s.set_state_slots(6);
+                (s.state_size, s.spill_bytes) = (1, usize::MAX);
+            }
+            let mut t = 0;
+            let mut reused = Vec::new();
+            for turn in 1..=3 {
+                for c in 1..=4u32 {
+                    let id = u64::from(turn as u32 * 10 + c);
+                    let rx = agent_turn(&mut s, id, c, &history(c, turn));
+                    run_all(&mut s, &limits, &[90], &mut t);
+                    if turn > 1 {
+                        reused.push(cached(&rx));
+                    }
+                }
+            }
+            s.check();
+            reused
+        };
+        for hybrid in [false, true] {
+            let kept = run(true, hybrid);
+            // Each later turn reuses its previous turn's history (a dense model's whole prompt).
+            for (i, &r) in kept.iter().enumerate() {
+                let turn = 2 + i / 4;
+                assert!(
+                    r as usize >= system.len() + 1024 * (turn - 1),
+                    "{hybrid} {kept:?}"
+                );
+            }
+            let dropped = run(false, hybrid);
+            assert!(
+                dropped.iter().sum::<u32>() < kept.iter().sum::<u32>(),
+                "{hybrid} {dropped:?} against {kept:?}"
+            );
+        }
+    }
+
+    /// Two chats decoding long answers in a pool that holds one and a half of them: the newer
+    /// gives way. With KV moving out of the pool, it parks its KV and state mid-answer, its KV goes
+    /// to disk, and it goes on from where it stopped with nothing computed again; without, or where
+    /// the write to disk fails, it computes its tokens again. All answer the same, on a dense
+    /// model and a hybrid.
+    #[test]
+    fn a_chat_that_gives_way_copies_its_kv_out() {
+        let limits = lim(Policy::DecodeFirst, 2, 2048, 1.0);
+        let run = |spill: bool, fail: bool, hybrid: bool| {
+            if fail {
+                FAILED_WRITES.with_borrow_mut(|f| f.push(2));
+            }
+            // 140 tokens of KV each at the end; 12 blocks hold 192.
+            let mut s = Scheduler::new(12);
+            if spill {
+                (s.kv_block_bytes, s.kv_spill_bytes) = (1, usize::MAX);
+            }
+            if hybrid {
+                s.set_state_slots(4);
+                (s.state_size, s.spill_bytes) = (1, usize::MAX);
+            }
+            let mut t = 0;
+            let rx: Vec<_> = (1..=2u32)
+                .map(|c| {
+                    let (r, rx, _) = req(u64::from(c), conversation(c, 40), 100, u64::from(c));
+                    s.admit(r);
+                    rx
+                })
+                .collect();
+            run_all(&mut s, &limits, &[90], &mut t);
+            s.check();
+            assert!(FAILED_WRITES.with_borrow(Vec::is_empty), "the write ran");
+            let answers: Vec<Vec<u32>> = (rx.iter())
+                .map(|rx| {
+                    (rx.try_iter())
+                        .filter_map(|e| match e {
+                            EngineEvent::Token { id, .. } => Some(id),
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .collect();
+            (s.tot.preemptions, s.tot.recomputed_tokens, answers)
+        };
+        for hybrid in [false, true] {
+            let (preempted, recomputed, copied) = run(true, false, hybrid);
+            assert!(preempted > 0, "{hybrid}: nothing gave way");
+            assert_eq!(recomputed, 0, "{hybrid}: computed again");
+            let (preempted, recomputed, again) = run(false, false, hybrid);
+            assert!(preempted > 0 && recomputed > 0, "{hybrid}");
+            assert_eq!(copied, again, "{hybrid}: the answers");
+            let (preempted, recomputed, failed) = run(true, true, hybrid);
+            assert!(preempted > 0 && recomputed > 0, "{hybrid}: a failed write");
+            assert_eq!(copied, failed, "{hybrid}: the answers after a failed write");
+            assert!(
+                copied.iter().all(|a| a.len() == 100),
+                "{hybrid}: {copied:?}"
+            );
+        }
+    }
+
+    /// A hybrid chat holding its history-end snapshot when it gives way parks the snapshot, its
+    /// KV cut back to the history end: its restart computes only the tokens past it again, and
+    /// its turn's end parks the history for the next turn as it does without giving way.
+    #[test]
+    fn a_hybrid_chat_that_gives_way_keeps_its_history_end_snapshot() {
+        let limits = lim(Policy::DecodeFirst, 2, 2048, 1.0);
+        let run = |spill: bool| {
+            let mut s = Scheduler::new(12);
+            if spill {
+                (s.kv_block_bytes, s.kv_spill_bytes) = (1, usize::MAX);
+            }
+            // Spare slots: neither turn starts short of one for its snapshot.
+            s.set_state_slots(6);
+            (s.state_size, s.spill_bytes) = (1, usize::MAX);
+            let mut t = 0;
+            let rx: Vec<_> = (1..=2u32)
+                .map(|c| {
+                    let (mut r, rx, _) = req(u64::from(c), conversation(c, 40), 100, u64::from(c));
+                    r.history_end = 32;
+                    s.admit(r);
+                    rx
+                })
+                .collect();
+            run_all(&mut s, &limits, &[90], &mut t);
+            s.check();
+            let answers: Vec<Vec<u32>> = (rx.iter())
+                .map(|rx| {
+                    (rx.try_iter())
+                        .filter_map(|e| match e {
+                            EngineEvent::Token { id, .. } => Some(id),
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .collect();
+            let parked: Vec<usize> = (1..=2).map(|c| s.parked[&c].n_kv).collect();
+            (s.tot.preemptions, s.tot.recomputed_tokens, answers, parked)
+        };
+        let (preempted, copied, answers, parked) = run(true);
+        let (_, recomputed, again, parked_again) = run(false);
+        assert!(preempted > 0, "nothing gave way");
+        // Only the tokens past the history end, where a recompute takes them all.
+        assert!(
+            copied > 0 && copied < recomputed,
+            "{copied} of {recomputed}"
+        );
+        assert_eq!(answers, again);
+        assert!(answers.iter().all(|a| a.len() == 100), "{answers:?}");
+        assert_eq!((parked, parked_again), (vec![32, 32], vec![32, 32]));
+    }
+
+    /// A chat cancelled while its KV is out of the pool, after it gave way, ends as any cancel
+    /// does: its copy stays as its conversation's history, which the conversation's next turn
+    /// loads back and reuses.
+    #[test]
+    fn a_chat_cancelled_while_copied_out_leaves_its_history() {
+        let limits = lim(Policy::DecodeFirst, 2, 2048, 1.0);
+        let mut s = Scheduler::new(12);
+        (s.kv_block_bytes, s.kv_spill_bytes) = (1, usize::MAX);
+        let mut t = 0;
+        let (first, _one, _) = req(1, conversation(1, 40), 100, 1);
+        let (second, _two, cancel) = req(2, conversation(2, 40), 100, 2);
+        s.admit(first);
+        s.admit(second);
+        while s.tot.preemptions == 0 {
+            step(&mut s, &limits, &[90], &mut t);
+        }
+        let copied = s.parked[&2].n_kv;
+        assert!(copied > 40 && s.parked[&2].kv.is_some(), "{copied}");
+        cancel.store(true, Ordering::Relaxed);
+        run_all(&mut s, &limits, &[90], &mut t);
+        s.check();
+        assert!(!s.reqs.contains_key(&2));
+        assert_eq!(s.parked[&2].n_kv, copied);
+        let mut prompt = conversation(2, 40);
+        prompt.extend(conversation(3, 8));
+        let (next, rx, _) = req(3, prompt, 4, 2);
+        s.admit(next);
+        run_all(&mut s, &limits, &[90], &mut t);
+        s.check();
+        assert_eq!(cached(&rx), 40);
+    }
+
+    /// A KV file that fails partway through its read, after the scheduler checked its length:
+    /// that turn reads its history again while another chat keeps decoding, and nothing fails.
+    #[test]
+    fn a_kv_read_failing_partway_reads_its_history_again() {
+        let limits = lim(Policy::DecodeFirst, 2, 2048, 0.99);
+        let system = conversation(0, 2048);
+        let history = |c: u32, turns: usize| {
+            let mut h = system.clone();
+            for t in 0..turns {
+                h.extend(conversation(c * 10 + t as u32, 1024));
+            }
+            h
+        };
+        // With room, agent 1's turn starts on the load (a prefill chunk, or a decode row where
+        // one token follows its history) and goes back to the queue; short of blocks beside
+        // agent 4, its start waits and its parked sequence goes whole.
+        for (pool, started, one) in [(512, true, false), (512, true, true), (384, false, false)] {
+            let mut s = Scheduler::new(pool);
+            s.configure_prefix_cache(256);
+            (s.kv_block_bytes, s.kv_spill_bytes) = (1, usize::MAX);
+            let mut t = 0;
+            for c in 1..=4u32 {
+                agent_turn(&mut s, u64::from(10 + c), c, &history(c, 1));
+                run_all(&mut s, &limits, &[90], &mut t);
+            }
+            for c in 1..=4u64 {
+                if s.parked.get(&c).is_some_and(|p| p.kv.is_none()) {
+                    assert!(s.spill_kv(c));
+                    s.kv_spilled(c, Some(tempfile::tempfile().unwrap()));
+                    let file = s.parked[&c].kv.as_ref().unwrap().file.as_ref().unwrap();
+                    file.set_len(
+                        (s.parked[&c].kv.as_ref().unwrap().blocks * s.kv_block_bytes) as u64,
+                    )
+                    .unwrap();
+                }
+            }
+            s.kv_out.clear();
+            // Agent 4 decodes a long answer while agent 1's load fails.
+            let (tx, other) = channel();
+            let r = Request {
+                stop_tokens: vec![STOP],
+                session: 4,
+                keep_kv: true,
+                ..Request::new(history(4, 2), 64)
+            };
+            s.admit(Req::new(40, r, tx, Arc::new(AtomicBool::new(false)), 1));
+            step(&mut s, &limits, &[90], &mut t);
+            FAILED_LOADS.with_borrow_mut(|f| f.push(1));
+            let (preempted, credited) = (s.tot.preemptions, s.reused_prompt_tokens);
+            let rx = if one {
+                let mut prompt = s.parked[&1].tokens.clone();
+                prompt.push(7);
+                let (r, rx, _) = req(21, prompt, 1, 1);
+                s.admit(r);
+                rx
+            } else {
+                agent_turn(&mut s, 21, 1, &history(1, 2))
+            };
+            run_all(&mut s, &limits, &[90], &mut t);
+            assert!(FAILED_LOADS.with_borrow(Vec::is_empty), "the load ran");
+            s.check();
+            if started {
+                // It went back to the queue once and computes the history it had loaded again.
+                assert_eq!(s.tot.preemptions, preempted + 1, "pool {pool} one {one}");
+                assert!(s.tot.recomputed_tokens > 0, "pool {pool} one {one}");
+            }
+            // Its usage, and the scheduler's count, credit only what it reused in the end: the
+            // shared system prompt from the prefix cache.
+            let reused = cached(&rx) as usize;
+            assert_eq!(reused, system.len(), "pool {pool} one {one}");
+            assert_eq!(
+                s.reused_prompt_tokens - credited,
+                reused as u64,
+                "pool {pool} one {one}"
+            );
+            assert!(
+                other
+                    .try_iter()
+                    .any(|e| matches!(e, EngineEvent::Done { .. })),
+                "pool {pool}"
+            );
+        }
+    }
+
+    /// A restore queued for the engine still holds its file on disk, so it counts against the
+    /// disk budget until the engine reads it back.
+    #[test]
+    fn a_queued_restore_counts_against_the_disk_budget() {
+        let mut s = Scheduler::new(64);
+        s.kv_block_bytes = 10;
+        assert_eq!(s.disk_held(), 0);
+        s.kv_in.push(KvLoad {
+            session: 1,
+            blocks: vec![3, 4],
+            skip: 1,
+            total: 3,
+            file: tempfile::tempfile().unwrap(),
+        });
+        assert_eq!(s.disk_held(), 30);
+    }
+
+    /// A conversation whose KV file came up short reads its history again; the others resume as
+    /// before, and nothing fails.
+    #[test]
+    fn a_short_kv_file_reads_its_history_again() {
+        let limits = lim(Policy::DecodeFirst, 1, 2048, 0.99);
+        let system = conversation(0, 2048);
+        let history = |c: u32, turns: usize| {
+            let mut h = system.clone();
+            for t in 0..turns {
+                h.extend(conversation(c * 10 + t as u32, 1024));
+            }
+            h
+        };
+        let mut s = Scheduler::new(384);
+        s.configure_prefix_cache(256);
+        (s.kv_block_bytes, s.kv_spill_bytes) = (1, usize::MAX);
+        let mut t = 0;
+        for c in 1..=4u32 {
+            agent_turn(&mut s, u64::from(10 + c), c, &history(c, 1));
+            run_all(&mut s, &limits, &[90], &mut t);
+        }
+        // Agents 1 and 2 are on disk by now; cut agent 1's file short.
+        let short = (s.parked.get(&1).and_then(|p| p.kv.as_ref()))
+            .and_then(|k| k.file.as_ref())
+            .expect("agent 1's KV on disk");
+        short.set_len(1).unwrap();
+        assert!(s.parked.get(&2).is_some_and(|p| p.kv.is_some()));
+        let mut reused = Vec::new();
+        for c in 1..=2u32 {
+            let rx = agent_turn(&mut s, u64::from(20 + c), c, &history(c, 2));
+            run_all(&mut s, &limits, &[90], &mut t);
+            reused.push(cached(&rx) as usize);
+        }
+        s.check();
+        assert!(reused[0] < system.len() + 1024, "{reused:?}");
+        assert!(reused[1] >= system.len() + 1024, "{reused:?}");
+    }
+
+    /// Eight agents at once on a hybrid whose pool holds about two of their histories, as `larch
+    /// serve` runs them: every waiting one's KV moves to disk and each next turn loads it back.
+    /// With a slot each and no spare (the M5's q36 load), a turn takes no snapshot at its history
+    /// end: its state parks at its reply's end, which the next prompt does not repeat, and the
+    /// turn resumes at the checkpoint by its history end that went out with its KV, reading at
+    /// most a block of its history again.
+    #[test]
+    fn concurrent_agents_on_a_hybrid_resume_from_spilled_kv() {
+        for slots in [16, 8] {
+            concurrent_agents_on_a_hybrid(slots);
+        }
+    }
+
+    /// Eight agents on four state slots: the parked states past the slots outgrow host memory's
+    /// budget (one history's state here) and go to disk instead of taking their histories along.
+    #[test]
+    fn agents_past_the_slots_park_their_states_on_disk() {
+        concurrent_agents_on_a_hybrid(4);
+    }
+
+    fn concurrent_agents_on_a_hybrid(slots: u32) {
+        // The engine serves at most as many sequences at once as it has state slots.
+        let limits = lim(Policy::DecodeFirst, slots.min(8) as _, 2048, 0.99);
+        let system = conversation(0, 2048);
+        let history = |c: u32, turns: usize| {
+            let mut h = system.clone();
+            for t in 0..turns {
+                h.extend(conversation(c * 10 + t as u32, 1024));
+            }
+            h
+        };
+        let mut s = Scheduler::new(1280);
+        s.configure_prefix_cache(256);
+        (s.kv_block_bytes, s.kv_spill_bytes) = (1, usize::MAX);
+        s.set_state_slots(slots);
+        // The state spill budget holds a few parked states (1 byte each here), and no checkpoint of
+        // a 10k-token history (4 bytes a token): each agent still keeps its own, one per slot.
+        (s.state_size, s.spill_bytes) = (1, 64);
+        let mut t = 0;
+        let mut reused = Vec::new();
+        for turn in 1..=7 {
+            let rx: Vec<_> = (1..=8u32)
+                .map(|c| {
+                    agent_turn(
+                        &mut s,
+                        u64::from(turn as u32 * 10 + c),
+                        c,
+                        &history(c, turn),
+                    )
+                })
+                .collect();
+            run_all(&mut s, &limits, &[90], &mut t);
+            if turn > 1 {
+                reused.extend(rx.iter().map(cached));
+            }
+        }
+        s.check();
+        for (i, &r) in reused.iter().enumerate() {
+            let turn = 2 + i / 8;
+            let history = system.len() + 1024 * (turn - 1);
+            assert!(r as usize + BLOCK_TOKENS >= history, "{slots} {reused:?}");
+        }
     }
 
     /// A start that takes the slot of a parked conversation whose own next turn waits behind it:

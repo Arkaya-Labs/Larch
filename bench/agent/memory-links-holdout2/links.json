@@ -1,0 +1,163 @@
+{
+ "nodes": {
+  "dev": [
+   "Dev",
+   "Dev Malhotra",
+   "cousin",
+   "my cousin"
+  ],
+  "arup": [
+   "Arup"
+  ],
+  "leeds": [
+   "Leeds"
+  ],
+  "edith": [
+   "Edith",
+   "grandmother",
+   "my grandmother"
+  ],
+  "whitby": [
+   "Whitby"
+  ],
+  "sol": [
+   "Sol",
+   "Sol Rivera",
+   "flatmate",
+   "my flatmate"
+  ],
+  "fiona": [
+   "Fiona Walsh",
+   "Fiona",
+   "accountant",
+   "my accountant"
+  ],
+  "walsh_co": [
+   "Walsh & Co",
+   "Walsh"
+  ],
+  "ivy": [
+   "Ivy",
+   "daughter",
+   "my daughter"
+  ],
+  "bedes": [
+   "St Bede's"
+  ],
+  "jo": [
+   "Jo",
+   "partner",
+   "my partner"
+  ],
+  "infirmary": [
+   "Royal Infirmary"
+  ],
+  "corsa": [
+   "Corsa"
+  ],
+  "tariq": [
+   "Tariq",
+   "mechanic"
+  ],
+  "brook": [
+   "Brook Garage"
+  ],
+  "shelby": [
+   "Shelby",
+   "tortoise",
+   "our tortoise"
+  ],
+  "monzo": [
+   "Monzo"
+  ]
+ },
+ "items": {
+  "daily/2024-07-02.md:1": [
+   "ivy"
+  ],
+  "daily/2024-07-04.md:1": [
+   "dev"
+  ],
+  "daily/2024-07-06.md:1": [
+   "sol"
+  ],
+  "daily/2024-07-09.md:1": [
+   "brook",
+   "corsa"
+  ],
+  "daily/2024-07-12.md:1": [
+   "edith"
+  ],
+  "facts/brook-hours.md:7": [
+   "brook"
+  ],
+  "facts/dev-arup.md:7": [
+   "dev",
+   "arup"
+  ],
+  "facts/dev-born.md:7": [
+   "dev"
+  ],
+  "facts/dev-leeds.md:7": [
+   "dev",
+   "leeds"
+  ],
+  "facts/edith-hours.md:7": [
+   "edith"
+  ],
+  "facts/edith-lemon.md:7": [
+   "edith"
+  ],
+  "facts/edith-whitby.md:7": [
+   "edith",
+   "whitby"
+  ],
+  "facts/fiona-accountant.md:7": [
+   "fiona",
+   "walsh_co"
+  ],
+  "facts/fiona-deadline.md:7": [
+   "fiona"
+  ],
+  "facts/ivy-ballet.md:7": [
+   "ivy"
+  ],
+  "facts/ivy-peanuts.md:7": [
+   "ivy"
+  ],
+  "facts/ivy-school.md:7": [
+   "ivy",
+   "bedes"
+  ],
+  "facts/jo-corsa.md:7": [
+   "jo",
+   "corsa"
+  ],
+  "facts/jo-infirmary.md:7": [
+   "jo",
+   "infirmary"
+  ],
+  "facts/monzo.md:7": [
+   "monzo"
+  ],
+  "facts/running.md:7": [],
+  "facts/shelby-sleeps.md:7": [
+   "shelby"
+  ],
+  "facts/shelby-tortoise.md:7": [
+   "shelby"
+  ],
+  "facts/sol-flatmate.md:7": [
+   "sol"
+  ],
+  "facts/sol-vegan.md:7": [
+   "sol"
+  ],
+  "facts/tariq-garage.md:7": [
+   "tariq",
+   "brook",
+   "corsa"
+  ],
+  "facts/tea.md:7": []
+ }
+}

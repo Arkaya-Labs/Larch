@@ -1,0 +1,224 @@
+[
+ {
+  "id": "ia01",
+  "kind": "alias",
+  "question": "Where does my cousin work?",
+  "value": "Arup",
+  "answers": [
+   "facts/dev-arup.md:7"
+  ]
+ },
+ {
+  "id": "ia02",
+  "kind": "alias",
+  "question": "When is my cousin's birthday?",
+  "value": "9 April",
+  "answers": [
+   "facts/dev-born.md:7"
+  ]
+ },
+ {
+  "id": "ia03",
+  "kind": "alias",
+  "question": "What should I bake for my grandmother?",
+  "value": "lemon",
+  "answers": [
+   "facts/edith-lemon.md:7"
+  ]
+ },
+ {
+  "id": "ia04",
+  "kind": "alias",
+  "question": "When can I see my grandmother?",
+  "value": "2pm",
+  "answers": [
+   "facts/edith-hours.md:7"
+  ]
+ },
+ {
+  "id": "ia05",
+  "kind": "alias",
+  "question": "What can't my daughter eat?",
+  "value": "peanuts",
+  "answers": [
+   "facts/ivy-peanuts.md:7"
+  ]
+ },
+ {
+  "id": "ia06",
+  "kind": "alias",
+  "question": "When is my daughter's dance lesson?",
+  "value": "Saturdays",
+  "answers": [
+   "facts/ivy-ballet.md:7"
+  ]
+ },
+ {
+  "id": "ia07",
+  "kind": "alias",
+  "question": "What does my partner drive?",
+  "value": "Corsa",
+  "answers": [
+   "facts/jo-corsa.md:7"
+  ]
+ },
+ {
+  "id": "ia08",
+  "kind": "alias",
+  "question": "What does my flatmate not eat?",
+  "value": "vegan",
+  "answers": [
+   "facts/sol-vegan.md:7"
+  ]
+ },
+ {
+  "id": "ia09",
+  "kind": "alias",
+  "question": "What is my accountant's deadline?",
+  "value": "31 January",
+  "answers": [
+   "facts/fiona-deadline.md:7"
+  ]
+ },
+ {
+  "id": "ia10",
+  "kind": "alias",
+  "question": "When does our tortoise wake up?",
+  "value": "March",
+  "answers": [
+   "facts/shelby-sleeps.md:7"
+  ]
+ },
+ {
+  "id": "ia11",
+  "kind": "alias",
+  "question": "When is my daughter's next teeth appointment?",
+  "value": "4 September",
+  "answers": [
+   "daily/2024-07-02.md:1"
+  ]
+ },
+ {
+  "id": "ia12",
+  "kind": "alias",
+  "question": "When is my cousin coming to stay?",
+  "value": "15 August",
+  "answers": [
+   "daily/2024-07-04.md:1"
+  ]
+ },
+ {
+  "id": "ib01",
+  "kind": "bridge",
+  "question": "Which mechanic looks after my partner's vehicle?",
+  "value": "Tariq",
+  "answers": [
+   "facts/tariq-garage.md:7"
+  ]
+ },
+ {
+  "id": "ib02",
+  "kind": "bridge",
+  "question": "What time does the place fixing the Corsa's brakes shut?",
+  "value": "17:30",
+  "answers": [
+   "facts/brook-hours.md:7"
+  ]
+ },
+ {
+  "id": "ib03",
+  "kind": "bridge",
+  "question": "What diet does whoever pays the internet bill follow?",
+  "value": "vegan",
+  "answers": [
+   "facts/sol-vegan.md:7"
+  ]
+ },
+ {
+  "id": "ib04",
+  "kind": "bridge",
+  "question": "Where does the structural engineer in the family live?",
+  "value": "Leeds",
+  "answers": [
+   "facts/dev-leeds.md:7"
+  ]
+ },
+ {
+  "id": "ib05",
+  "kind": "bridge",
+  "question": "What is the firm of whoever wants my receipts?",
+  "value": "Walsh",
+  "answers": [
+   "facts/fiona-accountant.md:7"
+  ]
+ },
+ {
+  "id": "is01",
+  "kind": "single",
+  "question": "Where does my cousin Dev live?",
+  "value": "Leeds",
+  "answers": [
+   "facts/dev-leeds.md:7"
+  ]
+ },
+ {
+  "id": "is02",
+  "kind": "single",
+  "question": "What school is Ivy at?",
+  "value": "Bede",
+  "answers": [
+   "facts/ivy-school.md:7"
+  ]
+ },
+ {
+  "id": "is03",
+  "kind": "single",
+  "question": "Which bank do I use?",
+  "value": "Monzo",
+  "answers": [
+   "facts/monzo.md:7"
+  ]
+ },
+ {
+  "id": "is04",
+  "kind": "single",
+  "question": "How much did Brook Garage quote?",
+  "value": "240",
+  "answers": [
+   "daily/2024-07-09.md:1"
+  ]
+ },
+ {
+  "id": "is05",
+  "kind": "single",
+  "question": "Where does Jo work?",
+  "value": "Royal Infirmary",
+  "answers": [
+   "facts/jo-infirmary.md:7"
+  ]
+ },
+ {
+  "id": "ih01",
+  "kind": "hub",
+  "question": "Tell me everything about my daughter.",
+  "value": "",
+  "answers": [
+   "daily/2024-07-02.md:1",
+   "facts/ivy-ballet.md:7",
+   "facts/ivy-peanuts.md:7",
+   "facts/ivy-school.md:7"
+  ]
+ },
+ {
+  "id": "ih02",
+  "kind": "hub",
+  "question": "What do I know about my grandmother?",
+  "value": "",
+  "answers": [
+   "daily/2024-07-12.md:1",
+   "facts/edith-hours.md:7",
+   "facts/edith-lemon.md:7",
+   "facts/edith-whitby.md:7"
+  ]
+ }
+]

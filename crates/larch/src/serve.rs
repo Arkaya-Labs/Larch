@@ -16,6 +16,7 @@
 //! export ANTHROPIC_DEFAULT_OPUS_MODEL=larch ANTHROPIC_DEFAULT_SONNET_MODEL=larch \
 //!        ANTHROPIC_DEFAULT_HAIKU_MODEL=larch   # any name: the server runs the model it loaded
 //! export CLAUDE_CODE_ATTRIBUTION_HEADER=0   # keeps the attribution block out of the prompt
+//! export CLAUDE_CODE_MAX_CONTEXT_TOKENS=32768   # /v1/models' context_length: compacts in time
 //! claude
 //! ```
 //!
@@ -39,7 +40,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use clap::Args;
 use larch_engine::ImageSpan;
@@ -69,11 +70,14 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 /// The longest a stream stays silent while its request waits, prefills or holds back a call: agent
 /// clients abort a stream idle for long (Claude Code's watchdog), and a ping is bytes on the wire.
 const PING: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
-/// The context `larch serve` asks for when `--set max_context` does not choose one: room for an
-/// agent client's system prompt, tools and a working conversation. On the 35B MoE on a 24 GB Mac
-/// it fits with every expert layer on the GPU; 64k moves seven to host memory (27 Nov 2026). A
-/// MoE model short of memory moves expert layers to host memory before the context halves, so on
-/// a smaller GPU it can cost decode speed; `--set max_context=8192` keeps the old plan.
+/// The context `larch serve` places the weights for when `--set max_context` does not choose one:
+/// room for an agent client's system prompt, tools and a working conversation. It is not a cap:
+/// the load grows the context to the model's own where the memory left holds more, 32,768 at most
+/// on CUDA and HIP ([`larch_engine::EngineOptions::context_floor`]). A MoE model short of memory
+/// moves expert layers to host memory for this much, so on a smaller GPU it can cost decode speed
+/// (the 35B MoE on a 24 GB Mac fits it with every expert layer on the GPU; 64k would move seven,
+/// 27 Nov 2026); past it the context only takes memory no layer needs. `--set max_context=8192`
+/// keeps the old plan.
 const SERVE_CONTEXT: u32 = 32_768;
 /// `/v1/completions`' `max_tokens` when unset, as OpenAI and vLLM have it.
 const COMPLETION_TOKENS: u32 = 16;
@@ -180,20 +184,47 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
         .map(|s| crate::knob::assignment(s))
         .collect::<Result<_>>()?;
     // Conversations share their system prompt and tools through the prefix cache, so serve turns
-    // it on at the engine's cap (half the pool); LARCH_PREFIX_CACHE_BLOCKS still sets it.
+    // it on at the engine's cap (the whole pool); LARCH_PREFIX_CACHE_BLOCKS still sets it.
     if !env::var("LARCH_PREFIX_CACHE_BLOCKS").is_ok_and(|v| v.parse::<usize>().is_ok()) {
         load.prefix_cache_blocks = usize::MAX;
     }
     // Agent clients send 10-20k tokens before the conversation starts (Claude Code's first
-    // request is ~12k), past the engine's 8,192. Without `--set max_context`, serve asks for
-    // SERVE_CONTEXT as a ceiling the load halves down to the engine's default until it fits.
+    // request is ~12k), past the engine's 8,192. Without `--set max_context`, serve leaves the
+    // context to the load: it places the weights for SERVE_CONTEXT, grows the context to the
+    // model's own with the memory left, and halves down to the engine's default where even
+    // SERVE_CONTEXT does not fit.
     if !(load.knob_overrides.iter()).any(|(k, _)| *k == knob_id::MAX_CONTEXT) {
         load.context_floor = Some(load.max_context);
         load.max_context = SERVE_CONTEXT.max(load.max_context);
     }
+    // Agents resend their whole conversation every turn, so what serve keeps of them is its KV
+    // pool: it takes the documents plan's share of what the headroom leaves (`--set
+    // kv_pool_fraction` still sets it). At 0.85 the 35B MoE on a 24 GB Mac left 121 MB of the
+    // pool's room unused while four agents' turns lost their history (29 Nov 2026).
+    load.kv_pool_fraction = larch_engine::DOC_POOL_FRACTION;
+    // Agents take turns, so the pool is short of the waiting ones while others run: their KV moves
+    // to disk instead of going, and comes back for their next turn. A running one that has to give
+    // way moves there too, and goes on where it stopped. On a 24 GB Mac four agents' KV past the
+    // pool is about 1 GB; one 1M-token chat on the 35B is about 20 GB.
+    crate::set_kv_spill(&mut load, larch_fetch::data_dir().ok().as_deref());
+    // An agent waits on its whole next turn, so a new prompt runs at once beside the others'
+    // replies rather than in paced pieces: on a 24 GB Mac four agents' first-token p50 fell from
+    // 9.3 s to 3.5 s and the replay's wall time by 11 % (29 Nov 2026). LARCH_DECODE_SHARE still
+    // chooses.
+    load.decode_share = Some(0.0);
     // Bound before the weights load, so a taken port fails at once: under the supervisor a bind
     // that failed after the load would reload the whole model on every restart.
-    let listener = TcpListener::bind((opts.host.as_str(), opts.port))?;
+    let listener = TcpListener::bind((opts.host.as_str(), opts.port)).map_err(|e| {
+        let addr = format!("{}:{}", opts.host, opts.port);
+        match e.kind() {
+            io::ErrorKind::AddrInUse => anyhow!(
+                "{addr} is in use (another larch serve, or another server): stop it or pass --port"
+            ),
+            _ => anyhow::Error::new(e).context(format!("listening on {addr}")),
+        }
+    })?;
+    // The weights can take a minute to read; say what is happening until the ready line.
+    writeln!(err, "larch: loading {}", load.model.display())?;
     let larch = Larch::load(load)?;
     let rejected: Vec<_> = larch
         .rejected_overrides()
@@ -388,12 +419,11 @@ impl Server {
         Ok((tools, family.filter(|_| schema.is_none()), grammar, auto))
     }
 
-    /// Starts `p` on `tokens` in the session of the conversation they continue, so the engine
-    /// resumes its kept KV and a hybrid model's state (see [`Convs`]). `history` is the length of
-    /// the chat history the conversation's next request repeats (`Request::history_end`), 0 when
-    /// that is not known. A prompt with images runs statelessly. An Auto grammar (`auto`) past the
-    /// DFA limit drops, as a schema without a regex does, so a client with a long tool list still
-    /// gets answers.
+    /// Starts `p` on the prompt in the session of the conversation it continues, so the engine
+    /// resumes its kept KV and a hybrid model's state (see [`Convs`]). Its `history` is the length
+    /// of the chat history the conversation's next request repeats (`Request::history_end`), 0
+    /// when that is not known. An Auto grammar (`auto`) past the DFA limit drops, as a schema
+    /// without a regex does, so a client with a long tool list still gets answers.
     fn generate(
         &self,
         prompt: Rendered,
@@ -405,39 +435,48 @@ impl Server {
             history,
             images,
         } = prompt;
+        // ponytail: a pattern past the limit compiles up to it again on every request; remember
+        // refused patterns when a long tool list shows in request times.
+        let retry = |submit: &dyn Fn(Vec<u32>, GenParams) -> Result<TextStream, EngineError>,
+                     tokens: Vec<u32>,
+                     p: GenParams| {
+            let again = auto.then(|| (tokens.clone(), p.clone()));
+            match (submit(tokens, p), again) {
+                (Err(EngineError::InvalidRequest(invalid::GRAMMAR_SIZE)), Some((tokens, p))) => {
+                    eprintln!(
+                        "serve: tool calls run without the grammar: {}",
+                        GrammarError::TooLarge
+                    );
+                    submit(tokens, GenParams { grammar: None, ..p })
+                }
+                (r, _) => r,
+            }
+        };
         // ponytail: a prompt with images runs outside any kept conversation, so on a hybrid model
         // each such turn prefills whole; give it a session when image-heavy agents show that.
+        if !images.is_empty() {
+            return retry(
+                &|tokens, p| self.larch.generate_images(tokens, images.clone(), p),
+                tokens,
+                p,
+            );
+        }
         // Reserved under the lock, submitted outside it: a grammar compile must not hold up
         // every other request's start.
-        let session = images.is_empty().then(|| {
-            (self.convs.lock().unwrap_or_else(PoisonError::into_inner)).pick(&self.larch, &tokens)
-        });
+        let session =
+            (self.convs.lock().unwrap_or_else(PoisonError::into_inner)).pick(&self.larch, &tokens);
         let end = match history as usize {
             0 => tokens.len(),
             n => n.min(tokens.len()),
         };
-        let kept = (session.as_ref()).map(|s| (s.id(), tokens[..end].to_vec()));
-        let submit = |tokens, p| match &session {
-            Some(s) => s.generate_tokens(tokens, history, p),
-            None => self.larch.generate_images(tokens, images.clone(), p),
-        };
-        // ponytail: a pattern past the limit compiles up to it again on every request; remember
-        // refused patterns when a long tool list shows in request times.
-        let again = auto.then(|| (tokens.clone(), p.clone()));
-        let r = match (submit(tokens, p), again) {
-            (Err(EngineError::InvalidRequest(invalid::GRAMMAR_SIZE)), Some((tokens, p))) => {
-                eprintln!(
-                    "serve: tool calls run without the grammar: {}",
-                    GrammarError::TooLarge
-                );
-                submit(tokens, GenParams { grammar: None, ..p })
-            }
-            (r, _) => r,
-        };
-        if let Some(session) = &session {
-            (self.convs.lock().unwrap_or_else(PoisonError::into_inner))
-                .done(session, kept.filter(|_| r.is_ok()));
-        }
+        let kept = (session.id(), tokens[..end].to_vec());
+        let r = retry(
+            &|tokens, p| session.generate_tokens(tokens, history, p),
+            tokens,
+            p,
+        );
+        (self.convs.lock().unwrap_or_else(PoisonError::into_inner))
+            .done(&session, r.is_ok().then_some(kept));
         r
     }
 
@@ -458,12 +497,22 @@ impl Server {
     }
 }
 
-/// The conversations [`Convs`] keeps an engine session for, least recently used first out. Each
-/// keeps its host-side history; its KV and a hybrid model's state stay in the engine's pool and
+/// The conversations [`Convs`] keeps an engine session for: past it, short ones go first (an
+/// agent's one-shot side requests, such as a command check or a title), then the least recently
+/// used. Each keeps its host-side history; its KV and a hybrid model's state stay in the engine's pool and
 /// state slots (a state whose slot another needs moves to host memory), which the engine reclaims
 /// least recently parked first, a conversation awaiting its tool results last, when it needs the
-/// room.
-const CONVERSATIONS: usize = 16;
+/// room. States moved to host memory stay within the engine's `SPILL_BYTES` (2 GiB) whatever the
+/// count: about 32 of m13's (roughly 64 MB each, an estimate from its shapes), so 32 conversations
+/// may fill it where 16 held half; past it a state goes to the disk budget, or goes.
+const CONVERSATIONS: usize = 32;
+/// A conversation this short costs about two seconds of prefill to read again on a 35B MoE on the
+/// 24 GB M5 (less on a faster GPU), so it goes before a longer one, which is a main agent or a
+/// sub-agent under way: in a replay of two main agents with three sub-agents each, dropping by turn
+/// count instead dropped the second wave's sub-agents after their first answer, and they read
+/// 54,906 tokens again (6 Dec 2026). This favors agents: a person's short chat through an OpenAI
+/// client goes before a stale long agent conversation, however recent the chat.
+const SHORT_CONVERSATION: usize = 2_048;
 
 /// A conversation's engine session and the prompt history its kept KV holds.
 struct Conv {
@@ -530,11 +579,11 @@ impl Convs {
                  {shared} of its {of} tokens",
                 prompt.len()
             );
-            self.started += 1;
             // Its client resends the whole conversation: a cancelled or past-the-cap
             // conversation's release leaves the chains its answered turns share.
             let mut session = larch.session(SessionOptions::default());
             session.shares_prefix = true;
+            self.started += 1;
             self.list.push(Conv {
                 session: Arc::new(session),
                 id: 0,
@@ -558,7 +607,9 @@ impl Convs {
         let c = &mut self.list[at];
         c.reserved = false;
         match kept {
-            Some((id, history)) => (c.id, c.history, c.used) = (id, history, self.clock),
+            Some((id, history)) => {
+                (c.id, c.history, c.used) = (id, history, self.clock);
+            }
             // A failed submit leaves the KV as it was; a conversation it opened goes again, so a
             // rejected request never retires a kept one.
             None if c.used == 0 => drop(self.list.swap_remove(at)),
@@ -567,14 +618,20 @@ impl Convs {
         self.prune();
     }
 
-    /// Past the cap after a burst of parallel requests, the idle ones go, oldest first. Run after
-    /// each submit, and every second ([`serve`]): a burst's turns may all still run at their last
-    /// submit, and no later request may come.
+    /// Past the cap after a burst of parallel requests, the idle ones go: short ones first, so a
+    /// main agent waiting out its sub-agents' side requests keeps its history, then the oldest.
+    /// Run after each submit, and every second ([`serve`]): a burst's turns may all still run at
+    /// their last submit, and no later request may come.
     fn prune(&mut self) {
+        // ponytail: a conversation awaiting its tool results is not told apart here; the engine
+        // reclaims its parked KV last. Track it here if a measured agent loses one to the cap.
         while self.list.len() > CONVERSATIONS
             && let Some(old) = (0..self.list.len())
                 .filter(|&i| !self.list[i].reserved && !self.list[i].session.busy())
-                .min_by_key(|&i| self.list[i].used)
+                .min_by_key(|&i| {
+                    let c = &self.list[i];
+                    (c.history.len() > SHORT_CONVERSATION, c.used)
+                })
         {
             self.list.swap_remove(old);
         }
@@ -639,6 +696,18 @@ impl From<EngineError> for Fail {
     }
 }
 
+/// Anthropic's words for a prompt past the window, which Claude Code and Hermes compact their
+/// conversation on.
+const TOO_LONG: &str = "prompt is too long: ";
+
+/// OpenAI's code for a prompt past the window where `message` is one: Codex compacts on the code
+/// alone and never reads the message.
+fn overflow_code(message: &str) -> Option<&'static str> {
+    message
+        .starts_with(TOO_LONG)
+        .then_some("context_length_exceeded")
+}
+
 /// The HTTP status and the client's message for an engine error.
 fn engine_status(e: EngineError) -> (u16, String) {
     let status = match e {
@@ -648,9 +717,8 @@ fn engine_status(e: EngineError) -> (u16, String) {
         _ => 500,
     };
     let message = match e {
-        // Anthropic's words, which Claude Code compacts its conversation on.
         EngineError::PromptTooLong { tokens, limit } => {
-            format!("prompt is too long: {tokens} tokens > {limit} maximum")
+            format!("{TOO_LONG}{tokens} tokens > {limit} maximum")
         }
         EngineError::InvalidRequest(invalid::CHAT_TEMPLATE) => {
             "the model's chat template refused these messages".into()
@@ -816,7 +884,11 @@ fn handle(server: &Server, conn: TcpStream) -> io::Result<()> {
             "request head too large or incomplete",
         );
     };
-    let api = if head.path.starts_with("/v1/messages") {
+    // Clients differ on whether their base URL ends in /v1 (llama-server and vLLM answer both) and
+    // some add a trailing slash: the routes are matched without either.
+    let path = head.path.trim_end_matches('/');
+    let path = path.strip_prefix("/v1").unwrap_or(path);
+    let api = if path.starts_with("/messages") {
         Api::Anthropic
     } else {
         Api::OpenAi
@@ -827,7 +899,7 @@ fn handle(server: &Server, conn: TcpStream) -> io::Result<()> {
     if head.length > MAX_BODY {
         return error(&mut out, api, 413, "request body too large");
     }
-    let route = (head.method.as_str(), head.path.as_str());
+    let route = (head.method.as_str(), path);
     // Probes hold no data and need no key. The key is checked before the body is read, so a
     // client without it never makes the server hold a body.
     let open = route == ("GET", "/health");
@@ -860,15 +932,32 @@ fn handle(server: &Server, conn: TcpStream) -> io::Result<()> {
     let mut body = vec![0; head.length];
     reader.read_exact(&mut body)?;
     let result = match route {
+        // A browser pointed at the server, or a client's probe of its base URL.
+        ("GET", "") => {
+            let base = format!("http://{}", head.host.as_deref().unwrap_or("127.0.0.1"));
+            let text = format!(
+                "larch serve is running {}.\nOpenAI clients: base URL {base}/v1\nAnthropic \
+                 clients: base URL {base}\n",
+                server.name
+            );
+            send(&mut out, 200, "text/plain; charset=utf-8", text.as_bytes()).map_err(Fail::Io)
+        }
         ("GET", "/health") => health(server, &mut out).map_err(Fail::Io),
-        ("GET", "/v1/models") => respond(&mut out, 200, &models(server)).map_err(Fail::Io),
+        ("GET", "/models") => respond(&mut out, 200, &models(server)).map_err(Fail::Io),
+        // OpenAI's retrieve: whatever the name, the one model this server runs.
+        ("GET", p) if p.starts_with("/models/") => {
+            respond(&mut out, 200, &models(server)["data"][0]).map_err(Fail::Io)
+        }
         ("GET", "/api/status") => respond(&mut out, 200, &server.status()).map_err(Fail::Io),
-        ("POST", "/v1/chat/completions") => chat(server, &body, &conn, &mut out),
-        ("POST", "/v1/completions") => completions(server, &body, &conn, &mut out),
-        ("POST", "/v1/messages") => messages(server, &body, &conn, &mut out),
-        ("POST", "/v1/messages/count_tokens") => count_tokens(server, &body, &mut out),
-        ("POST", "/v1/responses") => responses(server, &body, &conn, &mut out),
-        (method, path) => Err(Fail::Status(404, format!("no route for {method} {path}"))),
+        ("POST", "/chat/completions") => chat(server, &body, &conn, &mut out),
+        ("POST", "/completions") => completions(server, &body, &conn, &mut out),
+        ("POST", "/messages") => messages(server, &body, &conn, &mut out),
+        ("POST", "/messages/count_tokens") => count_tokens(server, &body, &mut out),
+        ("POST", "/responses") => responses(server, &body, &conn, &mut out),
+        (method, _) => Err(Fail::Status(
+            404,
+            format!("no route for {method} {}", head.path),
+        )),
     };
     match result {
         Ok(()) => Ok(()),
@@ -980,6 +1069,7 @@ impl Server {
             "load": watch.engine.map(|e| json!({
                 "running": e.n_running, "waiting": e.n_waiting, "parked": e.n_parked,
                 "kv_util": e.kv_util.get(), "preemptions": e.tot_preemptions,
+                "recomputed_tokens": e.tot_recomputed_tokens,
                 "parked_reclaimed": watch.reclaimed, "new_conversations": started,
                 "prefix_cache_hits": cache.map(|c| c.hits),
                 "prefix_cache_lookups": cache.map(|c| c.lookups),
@@ -1064,6 +1154,14 @@ fn body<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Result<T, Fail> {
     serde_json::from_slice(body).map_err(|e| bad(format!("invalid request: {e}")))
 }
 
+/// A field's default when it is null as when it is absent: clients and SDKs send `"tools": null`,
+/// `"stream": null` or an assistant message's `"tool_calls": null` for "not given".
+fn or_default<'de, D: serde::Deserializer<'de>, T: Default + Deserialize<'de>>(
+    d: D,
+) -> Result<T, D::Error> {
+    Ok(Option::deserialize(d)?.unwrap_or_default())
+}
+
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Stop {
@@ -1083,7 +1181,7 @@ impl Stop {
 
 #[derive(Deserialize)]
 struct StreamOptions {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     include_usage: bool,
 }
 
@@ -1091,7 +1189,7 @@ struct StreamOptions {
 #[derive(Deserialize)]
 struct ChatIn {
     messages: Vec<MessageIn>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     stream: bool,
     stream_options: Option<StreamOptions>,
     max_tokens: Option<u32>,
@@ -1100,11 +1198,11 @@ struct ChatIn {
     top_p: Option<f32>,
     seed: Option<u64>,
     stop: Option<Stop>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     tools: Vec<Value>,
     tool_choice: Option<Value>,
     n: Option<u32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     logprobs: bool,
     frequency_penalty: Option<f32>,
     presence_penalty: Option<f32>,
@@ -1116,7 +1214,7 @@ struct ChatIn {
     /// Ollama's: `false` turns thinking off; `true` or an effort turns it on.
     think: Option<Value>,
     /// llama-server's: run to the cap, past the model's end of turn ([`GenParams::ignore_eos`]).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     ignore_eos: bool,
 }
 
@@ -1137,15 +1235,15 @@ struct MessageIn {
     role: String,
     #[serde(default)]
     content: Value,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     tool_calls: Vec<CallIn>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     tool_call_id: String,
 }
 
 #[derive(Deserialize)]
 struct CallIn {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     id: String,
     function: FunctionIn,
 }
@@ -1479,7 +1577,7 @@ fn chat(server: &Server, raw: &[u8], conn: &TcpStream, out: &mut &TcpStream) -> 
 #[derive(Deserialize)]
 struct CompletionIn {
     prompt: Value,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     stream: bool,
     stream_options: Option<StreamOptions>,
     max_tokens: Option<u32>,
@@ -1489,13 +1587,13 @@ struct CompletionIn {
     stop: Option<Stop>,
     n: Option<u32>,
     logprobs: Option<Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     echo: bool,
     suffix: Option<Value>,
     frequency_penalty: Option<f32>,
     presence_penalty: Option<f32>,
     /// As [`ChatIn::ignore_eos`].
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     ignore_eos: bool,
 }
 
@@ -1634,15 +1732,15 @@ struct MessagesIn {
     /// `{"type": "json_schema", "schema": ...}`.
     output_config: Option<Value>,
     output_format: Option<Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     stop_sequences: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     stream: bool,
     temperature: Option<f32>,
     top_p: Option<f32>,
     top_k: Option<u32>,
     /// As [`ChatIn::ignore_eos`].
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     ignore_eos: bool,
 }
 
@@ -1651,7 +1749,7 @@ struct MessagesIn {
 struct PromptIn {
     messages: Vec<AnthropicIn>,
     system: Option<Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     tools: Vec<ToolIn>,
     tool_choice: Option<Value>,
     /// `{"type": "enabled" | "adaptive" | "disabled"}`; unset is no thinking, as in Anthropic's API.
@@ -1683,7 +1781,7 @@ struct AnthropicIn {
 #[derive(Deserialize)]
 struct ToolIn {
     name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     description: String,
     #[serde(default)]
     input_schema: Value,
@@ -2024,13 +2122,13 @@ struct ResponsesIn {
     input: Value,
     instructions: Option<String>,
     /// The flat function shape: `{"type": "function", "name", "description", "parameters"}`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     tools: Vec<Value>,
     tool_choice: Option<Value>,
     max_output_tokens: Option<u32>,
     temperature: Option<f32>,
     top_p: Option<f32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     stream: bool,
     /// Its `effort` `none` turns thinking off; any other effort turns it on.
     reasoning: Option<Value>,
@@ -2038,7 +2136,7 @@ struct ResponsesIn {
     text: Option<Value>,
     previous_response_id: Option<Value>,
     /// As [`ChatIn::ignore_eos`].
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     ignore_eos: bool,
 }
 
@@ -2448,7 +2546,8 @@ fn responses(
         Err(Cut::Engine(e)) => {
             let (_, message) = engine_status(e);
             let mut failed = response("failed", &output, None);
-            failed["error"] = json!({"code": "server_error", "message": message});
+            let code = overflow_code(&message).unwrap_or("server_error");
+            failed["error"] = json!({"code": code, "message": message});
             send(out, json!({"type": "response.failed", "response": failed}))?;
         }
         Err(Cut::Client(e)) => return Err(e.into()),
@@ -2678,7 +2777,8 @@ fn error_body(api: Api, status: u16, message: &str) -> Value {
             } else {
                 "server_error"
             };
-            json!({"error": {"message": message, "type": kind, "param": null, "code": null}})
+            let code = overflow_code(message);
+            json!({"error": {"message": message, "type": kind, "param": null, "code": code}})
         }
         Api::Anthropic => {
             let kind = match status {
@@ -3008,6 +3108,37 @@ mod tests {
             chunks.last().unwrap()["usage"]["completion_tokens"],
             completion
         );
+    }
+
+    /// A base URL without /v1 or with a trailing slash reaches the same routes, the root says what
+    /// runs there, a model is retrieved by any name, and a null field is an absent one.
+    #[test]
+    fn clients_reach_the_routes_however_they_spell_them() {
+        let f = Fixture::new(None, Duration::ZERO);
+        let (status, body) = f.call("GET", "/", "", "");
+        assert_eq!(status, 200);
+        assert!(body.contains("/v1"), "{body}");
+        assert_eq!(f.call("GET", "/models", "", "").0, 200);
+        let (status, body) = f.call("GET", "/v1/models/anything", "", "");
+        assert_eq!((status, json(&body)["id"].clone()), (200, json!("fake")));
+        let req = json!({
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "hello", "tool_calls": null},
+                {"role": "user", "content": "again"},
+            ],
+            "tools": null, "stream": null, "stop": null, "logprobs": null,
+        });
+        for path in ["/chat/completions", "/v1/chat/completions/"] {
+            f.say("Hello there");
+            let (status, body) = f.post(path, &req);
+            assert_eq!(status, 200, "{path}: {body}");
+            assert_eq!(
+                json(&body)["choices"][0]["message"]["content"],
+                "Hello there"
+            );
+        }
+        assert_eq!(f.call("GET", "/v1/nothing", "", "").0, 404);
     }
 
     #[test]
@@ -3348,17 +3479,27 @@ mod tests {
         ] {
             let (status, body) = f.call("POST", "/v1/chat/completions", key, &refused.to_string());
             assert_eq!(status, 400, "{refused}: {body}");
-            if refused["max_tokens"] == 32000 {
-                // Anthropic's words, which Claude Code compacts its conversation on.
-                let message = json(&body)["error"]["message"].clone();
-                assert!(
-                    message
-                        .as_str()
-                        .unwrap()
-                        .starts_with("prompt is too long: ")
-                );
-            }
+            // Anthropic's words, which Claude Code compacts its conversation on, and OpenAI's code,
+            // which Codex does; no code for any other refusal.
+            let error = &json(&body)["error"];
+            let message = error["message"].as_str().unwrap();
+            let overflow = refused["max_tokens"] == 32000;
+            assert_eq!(
+                message.starts_with("prompt is too long: "),
+                overflow,
+                "{body}"
+            );
+            let code = overflow.then_some("context_length_exceeded");
+            assert_eq!(error["code"], json!(code), "{body}");
         }
+        let long = json!({"input": "a ".repeat(1 << 16)}).to_string();
+        let (status, body) = f.call("POST", "/v1/responses", key, &long);
+        assert_eq!(status, 400, "{body}");
+        assert_eq!(
+            json(&body)["error"]["code"],
+            "context_length_exceeded",
+            "{body}"
+        );
         let (status, _) = f.call("POST", "/v1/chat/completions", key, "{");
         assert_eq!(status, 400);
         let image = json!({"max_tokens": 5, "messages": [{"role": "user", "content": [{"type": "image"}]}]});
@@ -5005,7 +5146,7 @@ mod tests {
     /// (all of it on a hybrid model, which resumes from the recurrent state parked there), and
     /// answers at temperature 0 as a server that never saw the conversation does.
     fn conversations_reuse_their_own_prompts(arch: larch_model::Arch) {
-        let hybrid = arch == larch_model::Arch::Qwen35;
+        let hybrid = arch.hybrid();
         let (larch, tokenizer) = tiny_model(arch);
         let f = Fixture::serving(larch, tokenizer);
         let all = [claude_code_steps(), mini_swe_steps(), openai_tool_steps()];
@@ -5134,6 +5275,8 @@ mod tests {
     #[test]
     fn hybrid_conversations_reuse_their_own_prompts() {
         conversations_reuse_their_own_prompts(larch_model::Arch::Qwen35);
+        // Qwen 4: its n-gram context and its sparse attention's index (in the KV pool) resume too.
+        conversations_reuse_their_own_prompts(larch_model::Arch::Qwen4);
     }
 
     /// After a burst of parallel conversations past the cap, the next request trims the idle
@@ -5181,6 +5324,45 @@ mod tests {
         }
         convs.prune();
         assert_eq!(convs.list.len(), CONVERSATIONS);
+    }
+
+    /// A main agent's conversation waits out its sub-agents' turns and their one-shot side
+    /// requests (a command check, a title), and a sub-agent waits for its first tool result:
+    /// past the cap, the short one-shots go first, oldest first, and the long conversations stay,
+    /// however long they waited and however few turns they ran.
+    #[test]
+    fn one_shot_requests_give_way_before_a_conversation_that_goes_on() {
+        let (larch, _) = tiny_model(larch_model::Arch::Qwen35);
+        let mut convs = Convs::default();
+        let long = |first: u32| -> Vec<u32> {
+            let mut h = vec![first];
+            h.resize(SHORT_CONVERSATION + 1, 7);
+            h
+        };
+        let main = convs.pick(&larch, &long(1));
+        convs.done(&main, Some((main.id(), long(1))));
+        let mut next = long(1);
+        next.push(8);
+        let again = convs.pick(&larch, &next);
+        assert!(Arc::ptr_eq(&again, &main), "the main agent's second turn");
+        convs.done(&main, Some((main.id(), next)));
+        let sub = convs.pick(&larch, &long(2));
+        convs.done(&sub, Some((sub.id(), long(2))));
+        for i in 0..CONVERSATIONS as u32 + 3 {
+            let side = convs.pick(&larch, &[100 + i, 100 + i]);
+            convs.done(&side, Some((side.id(), vec![100 + i])));
+        }
+        assert_eq!(convs.list.len(), CONVERSATIONS);
+        for (agent, what) in [(&main, "main agent"), (&sub, "sub-agent")] {
+            assert!(
+                (convs.list.iter()).any(|c| Arc::ptr_eq(&c.session, agent)),
+                "the {what}'s conversation went for a one-shot"
+            );
+        }
+        assert!(
+            (convs.list.iter()).all(|c| c.history[0] <= 2 || c.history[0] >= 105),
+            "the oldest one-shots went"
+        );
     }
 
     #[test]

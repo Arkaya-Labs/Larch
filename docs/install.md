@@ -3,8 +3,8 @@
 This page installs Larch from a release, keeps it up to date and removes it. To build it yourself,
 see [Building from source](build.md).
 
-Larch 0.1.0 is for Apple silicon Macs only. Windows and Linux builds are coming soon; until then,
-the install commands below say so on those systems and stop without changing anything.
+Larch 0.1.1 is for Apple silicon Macs and Windows 11 PCs. Linux builds are coming soon; until then,
+the install commands below say so on Linux and stop without changing anything.
 
 ## Before you start
 
@@ -30,7 +30,23 @@ Open PowerShell (not as administrator) and run:
 irm https://github.com/Arkaya-Labs/Larch/releases/latest/download/install.ps1 | iex
 ```
 
-### macOS and Linux
+### macOS
+
+Download [Larch for Mac](https://github.com/Arkaya-Labs/Larch/releases/latest/download/larch-installer-aarch64-apple-darwin.dmg), open it and double-click **Larch Setup**. It opens the same
+Setup window as the command below and installs Larch.app into your Applications folder.
+
+Larch is not yet signed by Apple, so the first time you open Larch Setup macOS says it could not
+verify it and offers only **Done** and **Move to Trash**. Click Done, open **System Settings >
+Privacy & Security**, scroll to Security, click **Open Anyway** next to "Larch Setup" and enter your
+password. You do this once: the Larch app that Setup installs, and its updates, open without it.
+
+Or install from the terminal, which skips that step:
+
+```sh
+curl -fsSL https://github.com/Arkaya-Labs/Larch/releases/latest/download/install.sh | bash
+```
+
+### Linux
 
 ```sh
 curl -fsSL https://github.com/Arkaya-Labs/Larch/releases/latest/download/install.sh | bash

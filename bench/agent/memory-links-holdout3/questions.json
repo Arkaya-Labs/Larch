@@ -1,0 +1,269 @@
+[
+ {
+  "id": "ja01",
+  "kind": "alias",
+  "question": "What operation did my stepdad have?",
+  "value": "knee",
+  "answers": [
+   "facts/gareth-knee.md:7"
+  ]
+ },
+ {
+  "id": "ja02",
+  "kind": "alias",
+  "question": "How does my stepdad like a cuppa?",
+  "value": "two sugars",
+  "answers": [
+   "facts/gareth-tea.md:7"
+  ]
+ },
+ {
+  "id": "ja03",
+  "kind": "alias",
+  "question": "When's my stepdad's rehab appointment?",
+  "value": "11 March",
+  "answers": [
+   "daily/2025-03-03.md:1"
+  ]
+ },
+ {
+  "id": "ja04",
+  "kind": "alias",
+  "question": "What herb does my sister-in-law hate?",
+  "value": "coriander",
+  "answers": [
+   "facts/noor-coriander.md:7"
+  ]
+ },
+ {
+  "id": "ja05",
+  "kind": "alias",
+  "question": "How did my niece do in her mocks?",
+  "value": "maths 7",
+  "answers": [
+   "daily/2025-03-05.md:1"
+  ]
+ },
+ {
+  "id": "ja06",
+  "kind": "alias",
+  "question": "When is my godson's birthday?",
+  "value": "19 May",
+  "answers": [
+   "facts/ollie-born.md:7"
+  ]
+ },
+ {
+  "id": "ja07",
+  "kind": "alias",
+  "question": "What is my godson into at the moment?",
+  "value": "dinosaurs",
+  "answers": [
+   "facts/ollie-dinosaurs.md:7"
+  ]
+ },
+ {
+  "id": "ja08",
+  "kind": "alias",
+  "question": "When does my colleague finish up?",
+  "value": "28 March",
+  "answers": [
+   "facts/brennan-last-day.md:7"
+  ]
+ },
+ {
+  "id": "ja09",
+  "kind": "alias",
+  "question": "What's the penalty for bailing on my therapist last minute?",
+  "value": "70 GBP",
+  "answers": [
+   "facts/vance-cancel.md:7"
+  ]
+ },
+ {
+  "id": "ja10",
+  "kind": "alias",
+  "question": "Where's my best mate tying the knot?",
+  "value": "Bath",
+  "answers": [
+   "facts/femi-wedding.md:7"
+  ]
+ },
+ {
+  "id": "ja11",
+  "kind": "alias",
+  "question": "Where did my ex move to?",
+  "value": "Glasgow",
+  "answers": [
+   "facts/marcus-glasgow.md:7"
+  ]
+ },
+ {
+  "id": "ja12",
+  "kind": "alias",
+  "question": "When are our rabbit's claws being trimmed?",
+  "value": "2 April",
+  "answers": [
+   "daily/2025-03-14.md:1"
+  ]
+ },
+ {
+  "id": "ja13",
+  "kind": "alias",
+  "question": "How much do I owe the gardener each time?",
+  "value": "25 GBP",
+  "answers": [
+   "facts/rhys-fee.md:7"
+  ]
+ },
+ {
+  "id": "jb01",
+  "kind": "bridge",
+  "question": "What day is my sister-in-law's bakery shut?",
+  "value": "Mondays",
+  "answers": [
+   "facts/crumb-closed.md:7"
+  ]
+ },
+ {
+  "id": "jb02",
+  "kind": "bridge",
+  "question": "What does the person teaching my niece cost?",
+  "value": "30 GBP",
+  "answers": [
+   "facts/haddad-fee.md:7"
+  ]
+ },
+ {
+  "id": "jb03",
+  "kind": "bridge",
+  "question": "How do I get hold of my stepdad's carer?",
+  "value": "07700 900562",
+  "answers": [
+   "facts/bronwen-phone.md:7"
+  ]
+ },
+ {
+  "id": "jb04",
+  "kind": "bridge",
+  "question": "When is my godson's dad's wedding?",
+  "value": "6 September",
+  "answers": [
+   "facts/femi-wedding.md:7"
+  ]
+ },
+ {
+  "id": "jb05",
+  "kind": "bridge",
+  "question": "How early can I get into the wall where my climbing coach works?",
+  "value": "06:30",
+  "answers": [
+   "facts/bloc-yard-hours.md:7"
+  ]
+ },
+ {
+  "id": "jb06",
+  "kind": "bridge",
+  "question": "When should I pay the woman who lives downstairs?",
+  "value": "1st",
+  "answers": [
+   "facts/pemberton-rent.md:7"
+  ]
+ },
+ {
+  "id": "jb07",
+  "kind": "bridge",
+  "question": "What time does help arrive for whoever just had a knee replacement?",
+  "value": "8",
+  "answers": [
+   "facts/bronwen-carer.md:7"
+  ]
+ },
+ {
+  "id": "js01",
+  "kind": "single",
+  "question": "What team is Ollie Brennan on?",
+  "value": "payments",
+  "answers": [
+   "facts/brennan-colleague.md:7"
+  ]
+ },
+ {
+  "id": "js02",
+  "kind": "single",
+  "question": "Who has my bike?",
+  "value": "Marcus",
+  "answers": [
+   "facts/marcus-ex.md:7"
+  ]
+ },
+ {
+  "id": "js03",
+  "kind": "single",
+  "question": "When does the coach to London leave?",
+  "value": "07:15",
+  "answers": [
+   "facts/coach-london.md:7"
+  ]
+ },
+ {
+  "id": "js04",
+  "kind": "single",
+  "question": "What is Bronwen's phone number?",
+  "value": "07700 900562",
+  "answers": [
+   "facts/bronwen-phone.md:7"
+  ]
+ },
+ {
+  "id": "js05",
+  "kind": "single",
+  "question": "What did the water meter read?",
+  "value": "0412",
+  "answers": [
+   "daily/2025-03-18.md:1"
+  ]
+ },
+ {
+  "id": "js06",
+  "kind": "single",
+  "question": "What did Rhys say about the apple tree?",
+  "value": "pruning",
+  "answers": [
+   "daily/2025-03-11.md:1"
+  ]
+ },
+ {
+  "id": "js07",
+  "kind": "single",
+  "question": "Which instrument am I learning?",
+  "value": "cello",
+  "answers": [
+   "facts/cello.md:7"
+  ]
+ },
+ {
+  "id": "jh01",
+  "kind": "hub",
+  "question": "Tell me everything about my stepdad.",
+  "value": "",
+  "answers": [
+   "daily/2025-03-03.md:1",
+   "facts/bronwen-carer.md:7",
+   "facts/gareth-knee.md:7",
+   "facts/gareth-stepdad.md:7",
+   "facts/gareth-tea.md:7"
+  ]
+ },
+ {
+  "id": "jh02",
+  "kind": "hub",
+  "question": "What do I know about my godson?",
+  "value": "",
+  "answers": [
+   "facts/ollie-born.md:7",
+   "facts/ollie-dinosaurs.md:7",
+   "facts/ollie-godson.md:7"
+  ]
+ }
+]

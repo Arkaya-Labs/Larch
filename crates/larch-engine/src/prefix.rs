@@ -69,10 +69,13 @@ impl PrefixCache {
         self.clear(blocks);
         self.index = HashMap::new();
         self.entries = HashMap::new();
-        // At most half the KV pool, which is evicted on demand: at a quarter a 4 GB GPU could not
-        // keep a 3.2k-token tool prompt, so each MCP turn prefilled 38% of it again (first token
-        // 806 ms, against 73 ms at a half, the same answers; toolcall-opt item 4).
-        self.capacity = capacity.min(blocks.total() / 2).min(MAX_ENTRIES);
+        // At most the KV pool, which is evicted on demand before a parked or live sequence gives
+        // way (`Scheduler::reclaim_with`). At a quarter a 4 GB GPU could not keep a 3.2k-token
+        // tool prompt, so each MCP turn prefilled 38% of it again (toolcall-opt item 4); at a half,
+        // a hybrid's 59k-token document on the 24 GB M5 (4,267 blocks) kept its chain only to
+        // 34k, short of its checkpoints, so a second question read all of it again (m13: 102 s,
+        // against 2.7 s for a 24k document, 6 Dec).
+        self.capacity = capacity.min(blocks.total()).min(MAX_ENTRIES);
         self.state_budget = CHECKPOINT_BYTES;
         self.turn_blocks = TURN_BLOCKS;
     }
@@ -345,6 +348,11 @@ impl PrefixCache {
     /// Keeps `state` as `block`'s checkpoint if the block is still an entry without one and the
     /// budget still has room; else drops it.
     pub(crate) fn keep(&mut self, block: u32, state: Vec<u8>) {
+        self.keep_shared(block, Arc::new(state));
+    }
+
+    /// [`Self::keep`] of a state another holder shares (a parked sequence's own checkpoint).
+    pub(crate) fn keep_shared(&mut self, block: u32, state: Arc<Vec<u8>>) {
         self.clock += 1;
         let room = self.state_bytes.saturating_add(state.len()) <= self.state_budget;
         if let Some(e) = self.entries.get_mut(&block)
@@ -352,7 +360,7 @@ impl PrefixCache {
             && room
         {
             self.state_bytes += state.len();
-            e.state = Some((Arc::new(state), self.clock));
+            e.state = Some((state, self.clock));
         }
     }
 

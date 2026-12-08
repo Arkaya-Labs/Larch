@@ -18,8 +18,6 @@ mod sample;
 mod sched;
 mod suffix;
 
-use std::fs::File;
-use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, sync_channel};
@@ -29,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use larch_kernels::{DType, Device, DeviceProps, Stream};
 pub use larch_model::RouterDeltas;
-use larch_model::gguf::{self, Gguf};
+use larch_model::gguf::{self, Gguf, ModelFile};
 use larch_model::projector::{ImagePixels, ProjectorConfig};
 use larch_model::vision::{IMAGE_TOKEN, Image, image_tokens};
 use larch_model::{ExpertPlan, Histogram, Model, ModelConfig, MoeCfg, Placement, Transformer};
@@ -690,13 +688,39 @@ pub struct EngineOptions {
     /// [`larch_kernels::CPU`] or a GPU ordinal.
     pub device: i32,
     pub max_context: u32,
-    /// Makes `max_context` a ceiling: a context the device cannot hold is halved at load, down to
-    /// this floor, as a projector's is, instead of refused. None (the default) loads
-    /// `max_context` as asked or refuses it. `larch serve` sets it when `--set max_context` did
-    /// not choose the context. A model that can move expert layers to host memory does that
-    /// first, so the halving only comes when that is not enough.
+    /// Leaves the context to the load, as a projector's is: the weights are placed for
+    /// `max_context`, then the load takes the largest context up to the model's own (at most the
+    /// knob's maximum) that the memory left holds, halving from there, past `max_context` only
+    /// where that keeps the decode graphs and the host experts' streaming pool; a device that
+    /// cannot hold `max_context` halves it down to this floor instead of refusing. None (the
+    /// default) loads `max_context` as asked or refuses it. `larch serve` sets it when `--set
+    /// max_context` did not choose the context. A model that can move expert layers to host
+    /// memory does that for `max_context` first, so the halving below it only comes when that is
+    /// not enough.
     pub context_floor: Option<u32>,
     pub kv_pool_fraction: f32,
+    /// The KV pool's pages: `DType::F16` (the default), or `DType::Q8_0`, 8 bits a value and an f16
+    /// scale a 32 (larch.h `larch_kv_pool`), 17 / 32 of the bytes. Only the CPU device has Q8_0
+    /// pages; a backend without them (Metal, CUDA and HIP), or a model whose head_dim is not a
+    /// multiple of 32, loads F16 (`engine::kv_dtype`).
+    pub kv_dtype: DType,
+    /// The most bytes of parked conversations' KV that may move out of the pool to unnamed files
+    /// (the OS's page cache, then disk) instead of being dropped when the pool needs their blocks;
+    /// a conversation's next turn loads its KV back instead of computing its history again. A
+    /// running one that has to give way moves there too, and goes on where it stopped. 0 (the
+    /// default) drops them as before. `larch serve` and the app set it from the free disk space:
+    /// agents take turns, so the pool is short of the waiting ones while others run.
+    pub kv_spill_bytes: usize,
+    /// The folder those unnamed files (and hybrid states past host memory) go in; None: the temp
+    /// folder, which is memory on Linux distributions that mount it as tmpfs. `larch serve` and
+    /// the app put them under the data folder.
+    pub kv_spill_dir: Option<PathBuf>,
+    /// The share of a prompt chunk's time that the decode rows beside it then run alone before
+    /// the next chunk (Metal paces chats this way by default; see the scheduler's
+    /// `DECODE_SHARE`). `Some(0.0)` runs prompts at once; `None` keeps the backend's default.
+    /// `LARCH_DECODE_SHARE` overrides both. `larch serve` sets 0: an agent waits on its whole
+    /// next turn, so the newest prompt's first token matters more than the others' token pace.
+    pub decode_share: Option<f64>,
     /// A power of two.
     pub ring_capacity: usize,
     /// Startup knob values (`--set k=v`).
@@ -746,15 +770,19 @@ pub struct EngineOptions {
     /// A DFlash drafter GGUF (`scripts/dflash_convert.py`) for this model: loading one turns
     /// guessing on, its block length bounding the guesses (15 for a block of 16), whatever
     /// `guesses` says; suffix drafts then serve only sequences the drafter has no context for.
-    /// The drafter's weights, its caches for four sequences at `max_context` and its
-    /// taps count in the fit. `mtp`, or the model's own path, picks the model's built-in
+    /// The drafter's weights, its caches for the load's guessing chats ([`Self::guess_chats`], at
+    /// most four) at `max_context` and its taps count in the fit. With the guessing chats left to
+    /// the load, it is planned as an automatic drafter (`drafter_auto`) is. `mtp`, or the model's own path, picks the model's built-in
     /// multi-token-prediction block instead (Qwen 3.5's nextn; a model without one refuses the
     /// load). LARCH_DRAFTER initializes it.
     pub drafter: Option<PathBuf>,
-    /// A drafter the engine picks up on its own, as `drafter` names one, kept only where it costs
-    /// no chat: the load plans with it and without it and keeps it at no more host expert layers
-    /// and no fewer state slots (`larch_drafter_auto`), else loads as without one. A `drafter`
-    /// naming another file wins. LARCH_DRAFTER_AUTO initializes it.
+    /// A drafter the engine picks up on its own, as `drafter` names one: the load plans with it
+    /// and without it ([`fit::plan_guessing`], `larch_drafter_auto`) and keeps it at the most
+    /// guessing chats, up to four, that cost no chat (no more host expert layers, no fewer state
+    /// slots, and the KV blocks without it up to every seat's full context); else at one guessing
+    /// chat where that fits at no more host layers; else loads as without one. A hand-set
+    /// [`Self::guess_chats`] plans that count only, and loads without the drafter where it costs a
+    /// chat. A `drafter` naming another file wins. LARCH_DRAFTER_AUTO initializes it.
     pub drafter_auto: Option<PathBuf>,
     /// With a drafter: the most guesses a check tries, 0 for the drafter's block length less one
     /// (a block of 16 guesses 15; a recurrent model's spare state bounds either to 7), or 3 for the
@@ -762,6 +790,16 @@ pub struct EngineOptions {
     /// LARCH_DRAFTER_GUESSES initializes it; default 4, the MTP block's too (0 asks for its 3):
     /// on the M5 a full block kept ~2.4 guesses a round and ran at 0.5x, a block of 4 ran at ~1.1-1.45x.
     pub drafter_guesses: u32,
+    /// The most sequences a step checks guesses for, however many decode: the rest decode one
+    /// row a step on the plain decode kernels, and the measured step cost picks each check's
+    /// guesses, none included. A guessing load holds one spare state and one drafter cache for
+    /// each (within [`larch_model::Transformer::CHECK_SLOTS`] and four). 0 leaves the count to the
+    /// load: with a drafter, the most up to four whose memory costs no chat
+    /// ([`Self::drafter_auto`]), else one. LARCH_GUESS_CHATS initializes it; default 0. On a 24 GB
+    /// M5 (28 Nov, 35B hybrid MoE with a DFlash drafter) the drafter ran 1.40x at one chat, and
+    /// 0.64x at 8 chats with four guessing chats, whose caches and spares left 164 of 1,762 KV
+    /// blocks, so chats waited.
+    pub guess_chats: u32,
     /// Tests only: the host memory a reload's carry may copy, in place of what the host has free.
     #[doc(hidden)]
     pub carry_bytes: Option<usize>,
@@ -825,6 +863,16 @@ impl EngineOptions {
         self.guesses > 0 || self.drafter.is_some()
     }
 
+    /// [`Self::guess_chats`], 0 counting as 1: a load's guessing chats where no plan picked them.
+    pub(crate) fn guess_seqs(&self) -> u32 {
+        self.guess_chats.max(1)
+    }
+
+    /// Whether the load picks its guessing chats ([`Self::guess_chats`] 0).
+    pub(crate) fn guess_auto(&self) -> bool {
+        self.guess_chats == 0
+    }
+
     /// Whether the drafter is the model's own MTP block (see `drafter`).
     pub(crate) fn mtp(&self) -> bool {
         let canon = |p: &Path| std::fs::canonicalize(p);
@@ -865,6 +913,10 @@ impl EngineOptions {
             max_context: 8192,
             context_floor: None,
             kv_pool_fraction: 0.85,
+            kv_dtype: DType::F16,
+            kv_spill_bytes: 0,
+            kv_spill_dir: None,
+            decode_share: None,
             ring_capacity: larch_records::DEFAULT_CAPACITY,
             knob_overrides: Vec::new(),
             telemetry: TelemetryTier::T1,
@@ -896,6 +948,10 @@ impl EngineOptions {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(4),
+            guess_chats: std::env::var("LARCH_GUESS_CHATS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
         }
     }
 }
@@ -995,8 +1051,39 @@ pub(crate) struct Ledger {
     pub(crate) rows: u32,
     /// The draft caches the load planned for, which `Loaded::load` then allocates.
     pub(crate) draft_seats: u32,
-    /// An automatic drafter's chats with it and without it, and whether the load kept it.
-    pub(crate) auto: Option<(fit::Chats, fit::Chats, bool)>,
+    /// An automatic drafter's plan, and whether the load kept it.
+    pub(crate) auto: Option<AutoPlan>,
+}
+
+/// An automatic drafter's plan ([`fit::plan_guessing`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AutoPlan {
+    /// The chats of its plan with the drafter (None where none fit).
+    pub(crate) with: Option<fit::Chats>,
+    /// The chats of its plan without it.
+    pub(crate) without: fit::Chats,
+    /// The KV blocks every seat's full context takes ([`fit::costs_no_chat`]).
+    pub(crate) target: u32,
+    /// Whether the engine may turn the drafter off ([`fit::Guessing::Switchable`]).
+    pub(crate) switch: bool,
+    pub(crate) plan: fit::Guessing,
+    /// Whether the load kept the drafter.
+    pub(crate) kept: bool,
+}
+
+impl AutoPlan {
+    /// The plan again for `with`, the chats a load of it got: guessing chats that cost no chat
+    /// still keep it; where they cost chats it stays as [`fit::Guessing::Switchable`] where that
+    /// is allowed at no more host layers; else the load goes without it.
+    pub(crate) fn recheck(&self, with: Option<fit::Chats>) -> fit::Guessing {
+        use fit::Guessing::*;
+        match (self.plan, with) {
+            (Plain, _) | (_, None) => Plain,
+            (Keeps(k), Some(w)) if fit::costs_no_chat(w, self.without, self.target) => Keeps(k),
+            (_, Some(w)) if self.switch && w.host_layers <= self.without.host_layers => Switchable,
+            _ => Plain,
+        }
+    }
 }
 
 /// What a load of `rows` rows and `draft_seats` draft caches plans with: the weight bytes it
@@ -1277,8 +1364,9 @@ pub struct EngineHandle {
 /// Loads the GGUF at `opts.model` and starts the engine; returns once it is Ready or failed.
 pub fn start(mut opts: EngineOptions) -> Result<EngineHandle, LoadError> {
     // An explicit drafter wins, the same file too (`auto_drafter` reads that as a last choice).
+    // With the guessing chats left to the load, memory decides it as an automatic one's.
     if opts.drafter.is_some() {
-        opts.drafter_auto = None;
+        opts.drafter_auto = opts.drafter.clone().filter(|_| opts.guess_auto());
     }
     // A documents plan loads without a drafter, so the loader plans for none; the engine keeps the
     // person's drafter for the plan it goes back to.
@@ -1367,12 +1455,9 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
     // ponytail: a second header parse (the loader parses it too); take the bytes from the model
     // once larch-model exposes them, or sooner if the parse shows in the start-to-Ready time.
     let path = opts.model.clone();
-    let file = File::open(&path).map_err(|_| LoadError::Io)?;
-    let len = file.metadata().map_err(|_| LoadError::Io)?.len();
-    // The streaming pool reads host experts through a map of this file: where the platform or the
-    // filesystem cannot map it, the model builds no pool, so the plan pays nothing for one.
-    let maps = larch_kernels::Mmap::map(&file).is_ok();
-    let header = Gguf::read(BufReader::new(file), len)?;
+    let (file, header) = ModelFile::open(&path)?;
+    let len = file.len();
+    let maps = streams(&file);
     let c = ModelConfig::from_gguf(&header)?;
     let weights = match &plain {
         Some((_, w, _)) => w.clone(),
@@ -1390,6 +1475,13 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
     );
     let asked = weights.asked.clone();
     let forced = opts.cpu_expert_layers;
+    // The most guessing chats the plan tries: with the count left to the load, as many as an
+    // automatic drafter has seats for ([`fit::plan_guessing`] picks), else the count.
+    let auto_seats = opts.guess_auto() && plain.is_some();
+    let guess_seqs = match auto_seats {
+        true => guess::DRAFT_SEATS as u32,
+        false => opts.guess_seqs(),
+    };
     // `start` reads the header before it sets an MoE's startup chunk, so only a chunk set by hand
     // is here; a reload's options carry the startup one, and its load keeps that.
     let chunk_set = (opts.knob_overrides.iter()).any(|&(k, _)| k == knob_id::PREFILL_CHUNK_TOKENS);
@@ -1404,14 +1496,18 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
     // What `Loaded::load` takes after this loader, which the plan must leave room for, and the
     // check-step graph slots beside the decode buckets.
     let checks = engine::check_spares(opts, drafter.as_ref().map(larch_model::DraftShape::block));
-    let spares_of = |n| match n {
+    let spares_of = |n, chats| match engine::state_spares(n, chats) {
         0 => Ok(0),
         n => Transformer::check_bytes(&header, &c, n),
     };
-    let spares = spares_of(checks)?;
+    // Their bytes at each count of draft seats a plan may take: a spare for each guessing chat
+    // where the load picks them, else for the hand-set count.
+    let spares = (0..=guess::DRAFT_SEATS as u32)
+        .map(|k| spares_of(checks, if auto_seats { k } else { opts.guess_seqs() }))
+        .collect::<Result<Vec<_>, _>>()?;
     // The plan without the automatic drafter: its check spares and their bytes.
     let plain_checks = match &plain {
-        Some((_, _, n)) => Some((*n, spares_of(*n)?)),
+        Some((_, _, n)) => Some((*n, spares_of(*n, opts.guess_seqs())?)),
         None => None,
     };
     // Bounded by the file: a crafted header's unused tensors may claim any size, and the plan's
@@ -1426,6 +1522,7 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
     });
     let host_plan = plan_experts(&experts, block_experts);
     let moe = MoeCfg::from_gguf(&header, c.arch)?;
+    let router = moe.and_then(|_| router_id(&file, &header));
     // The expert cache (per-expert residency, [`expert_cache`]): 0 keeps whole host layers, 1
     // places experts statically, 2 adds dynamic residency, and unset a hybrid MoE on CUDA places
     // them statically from its profile ([`profile`]) where [`fit::cheapest_split`] prices a split
@@ -1433,11 +1530,18 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
     // ran 161.8 tok/s at W4@1 and 298.2 at W4@4 against 136.0 and 245.8 for whole layers and the
     // prefill pool (27 Nov). Only dynamic residency records routes: a static split's in-place
     // rows go uncounted (`mixed_rows`), so its counts would drift colder with use.
-    // ponytail: one shipped profile, the hybrid MoE target's; record one on first use for other
-    // models once a static split counts its in-place rows.
+    // ponytail: shipped profiles for the hybrid MoE targets alone; record one on first use for
+    // other models once a static split counts its in-place rows.
     let env = cache_env();
+    let kv_want = opts.kv_dtype;
+    // The most context a seat's chat can reach: the one this load plans, or for a context left to
+    // the load or a projector's (both grow past `opts.max_context` after the weights are placed,
+    // `Loaded::load`), any, so a seat keeps the full price ([`fit::seat_blocks`]).
+    let grows = opts.context_floor.is_some() || opts.mmproj.is_some();
     let load = Box::new(move |dev: &Device, s: &Stream, rows| {
         let before = device_props(dev).map_err(|e| LoadError::Backend(e.code()))?;
+        // The pool's pages as `Loaded::load` picks them after this loader, so the plan prices them.
+        let kv = engine::kv_dtype(s, kv_want, &c).map_err(|e| LoadError::Backend(e.code()))?;
         // The effective max_context and fraction, as the fit after the load sees them.
         let (max_context, fraction) = *budget.lock().expect("load budget");
         // The most state slots a hybrid gets (`Loaded::load` sets it); the plan gives what fits.
@@ -1445,9 +1549,10 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
         // What a load of `rows` rows and `draft_seats` draft caches plans with; without
         // `drafting`, an automatic drafter's plan without it.
         let terms = |rows: u32, draft_seats: usize, drafting: bool| {
+            let seats = draft_seats.min(guess::DRAFT_SEATS);
             let (drafter, mtp_weights, (checks, spares)) = match plain_checks {
                 Some(plain) if !drafting => (None, None, plain),
-                _ => (drafter.as_ref(), mtp_weights, (checks, spares)),
+                _ => (drafter.as_ref(), mtp_weights, (checks, spares[seats])),
             };
             let guess = (drafter, mtp_weights, checks, spares);
             row_terms(
@@ -1464,7 +1569,7 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
         };
         // `cap` is the startup max_batch_seqs, capped at 8 (above DRAFT_SEATS): the engine's seats.
         // A cell, so a drafter's smaller attempts below re-plan through the same closures.
-        let t = std::cell::Cell::new(terms(rows, guess::draft_seats(cap), true)?);
+        let t = std::cell::Cell::new(terms(rows, guess::draft_seats(cap, guess_seqs), true)?);
         let graph_seats = graph_seats.load(Ordering::Relaxed);
         // The fewest state slots the plan keeps: more host layers before fewer of them. Only a
         // hybrid's seats cost state; another model's KV floor stays at one seat's.
@@ -1490,7 +1595,7 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
         // layers' (`stream_pool_want`), so the plan never reserves less than the model asks.
         // A per-expert attempt plans without it (the split layers stream nothing); the whole
         // layers after one that does not load have it back where the cache was not asked for.
-        let hybrid_moe = c.arch == larch_model::Arch::Qwen35Moe;
+        let hybrid_moe = c.arch.hybrid_moe();
         let cache = expert_cache(
             env.as_deref(),
             hybrid_moe && before.backend == larch_kernels::Backend::Cuda,
@@ -1520,6 +1625,7 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                 reserve,
                 slots,
                 pool.get(),
+                kv,
             )
         };
         // Whether `n` host layers at the floor's slots leave the pool its room, whether or not a
@@ -1532,7 +1638,7 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
             pool.get() > 0
                 && n > 0
                 && fit::host_expert_layers_that_fit(
-                    &before, bytes, &host_plan, &c, ctx, f, with, floor,
+                    &before, bytes, &host_plan, &c, ctx, f, with, floor, kv,
                 )
                 .is_some_and(fits)
         };
@@ -1540,19 +1646,26 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
         // room, a count that no number of layers fits counts as more than every layer, so the
         // slots never take it (with no pool the check after the load gives slots up instead).
         let slots_for = |n: u32, swing: u64| {
-            let (ctx, f, bytes) = (max_context, fraction, t.get().bytes);
+            let (f, bytes) = (fraction, t.get().bytes);
             let covers = covers(n, swing);
-            fit::most_state_slots(cap, n, |s| match covers {
-                true => {
-                    let reserve = reserve(s) + swing + pool.get();
-                    fit::host_expert_layers_that_fit(
-                        &before, bytes, &host_plan, &c, ctx, f, reserve, s,
-                    )
-                    .unwrap_or(u32::MAX)
-                }
-                false => {
-                    let reserve = reserve(s) + swing;
-                    fit::host_expert_layers(&before, bytes, &host_plan, &c, ctx, f, reserve, s)
+            fit::most_state_slots(cap, n, |s| {
+                let window = if grows { u32::MAX } else { max_context };
+                let ctx =
+                    fit::seat_context(&before, c.arch.hybrid(), max_context, window, s, floor);
+                match covers {
+                    true => {
+                        let reserve = reserve(s) + swing + pool.get();
+                        fit::host_expert_layers_that_fit(
+                            &before, bytes, &host_plan, &c, ctx, f, reserve, s, kv,
+                        )
+                        .unwrap_or(u32::MAX)
+                    }
+                    false => {
+                        let reserve = reserve(s) + swing;
+                        fit::host_expert_layers(
+                            &before, bytes, &host_plan, &c, ctx, f, reserve, s, kv,
+                        )
+                    }
                 }
             })
         };
@@ -1589,7 +1702,8 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
             let need = |slots: u32| {
                 let beside = kept_beside(&before, left, seats_of(slots), held, last, t.checks);
                 let (ctx, f) = (max_context, fraction);
-                let need = fit::serving_need(&before, &c, ctx, f, beside, mapped, slots) + stream;
+                let need =
+                    fit::serving_need(&before, &c, ctx, f, beside, mapped, slots, kv) + stream;
                 load_check_need(before.backend, hybrid_moe, tried, need)
             };
             loop {
@@ -1629,18 +1743,33 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
         let planned = forced.is_none()
             && !experts.is_empty()
             && before.backend != larch_kernels::Backend::Cpu;
-        // A drafter's smaller attempts at the startup terms (below).
-        let first = t.get();
         let drafting = drafter.is_some() || mtp;
         let small = (!chunk_set).then_some(seqs_cap + engine::PREFILL_CHUNK_SCRATCH as u32);
-        let tries =
-            || fit::draft_fits(drafting, first.rows, small, first.draft_seats).filter(|_| planned);
-        // An automatic drafter: the whole-layer plans with it (its first attempt at no host layer,
-        // as the load below takes it) and without it, before any load. One that would cost a chat
-        // refuses, and the plain loader loads (`model_loader`).
+        // A drafter's smaller attempts at `rows` and up to `seats` draft seats, in the order the
+        // loops below take them, each the first at no host layer: those that keep the most state
+        // slots there first ([`fit::most_slots_first`]).
+        let ranked = |swing: u64, seats: u32| {
+            let was = t.get();
+            let tries = fit::draft_fits(drafting, rows, small, seats).filter(|_| planned);
+            let ranked = fit::most_slots_first(tries, |rows, seats| {
+                t.set(terms(rows, seats as usize, true)?);
+                Ok(match (c.arch.hybrid(), layers_for(floor, swing)) {
+                    (true, 0) => slots_for(0, swing),
+                    _ => 0,
+                })
+            });
+            t.set(was);
+            ranked
+        };
+        // An automatic drafter: the whole-layer plans with it at each count of guessing chats
+        // (its first attempt at no host layer, as the load below takes it) and without it,
+        // before any load ([`fit::plan_guessing`]). One that loads without it refuses, and the
+        // plain loader loads (`model_loader`).
         if plain_checks.is_some() {
+            let top = t.get();
             let swing = load_check_need(before.backend, hybrid_moe, false, 0);
-            // What `x`'s plan leaves the chats; its KV blocks as the fit after the load counts.
+            // What `x`'s plan leaves the chats, None where it does not fit; its KV blocks as the
+            // fit after the load counts them, with what the load's stream takes besides the plan.
             let chats = |x: RowTerms| {
                 t.set(x);
                 let n = layers_for(floor, swing);
@@ -1650,7 +1779,8 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                     0
                 };
                 let on_device = x.bytes.saturating_sub(experts[..n as usize].iter().sum());
-                let free = before.vram_free.saturating_sub(on_device + reserve(slots));
+                let taken = on_device + reserve(slots) + load_growth(before.backend);
+                let free = before.vram_free.saturating_sub(taken);
                 let (ctx, mapped) = (max_context.min(c.ctx_train), n == 0);
                 let plan = fit::fit(
                     &before,
@@ -1665,36 +1795,78 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                     mapped,
                     0,
                     0,
+                    kv,
                 );
-                fit::Chats {
+                plan.ok().map(|p| fit::Chats {
                     host_layers: n,
                     state_slots: slots,
-                    kv_blocks: plan.map_or(0, |p| p.kv_blocks),
-                }
+                    kv_blocks: p.kv_blocks,
+                })
             };
-            let mut with = first;
-            for (rows, draft_seats) in tries() {
-                t.set(terms(rows, draft_seats as usize, true)?);
-                if layers_for(floor, swing) == 0 {
-                    with = t.get();
-                    break;
+            // The plan at `k` draft seats: its first attempt at no host layer, else its own
+            // terms. A hand-set count's also takes fewer seats, as its load below does.
+            let at = |k: u32| {
+                let own = terms(rows, k as usize, true)?;
+                t.set(own);
+                for (rows, seats) in ranked(swing, k)? {
+                    if auto_seats && seats != k {
+                        continue;
+                    }
+                    t.set(terms(rows, seats as usize, true)?);
+                    if layers_for(floor, swing) == 0 {
+                        return Ok(t.get());
+                    }
                 }
-            }
-            let without = terms(first.rows, first.draft_seats as usize, false)?;
-            let (with, without) = (chats(with), chats(without));
-            t.set(first);
-            ledger.lock().expect("load ledger").auto = Some((with, without, false));
-            if !fit::drafter_keeps(with, without) {
-                return Err(LoadError::DoesNotFit { need: 0, have: 0 });
+                Ok(own)
+            };
+            let without = chats(terms(top.rows, top.draft_seats as usize, false)?);
+            let ctx = max_context.min(c.ctx_train);
+            let target = cap
+                .max(1)
+                .saturating_mul(ctx.div_ceil(sched::BLOCK_TOKENS as u32));
+            // One switch at a time: the seat switch already serves a CUDA hybrid with host
+            // experts, and a hand-set count never switches.
+            let cuda = before.backend == larch_kernels::Backend::Cuda;
+            let seat_switch = cuda && c.arch.hybrid() && without.is_some_and(|w| w.host_layers > 0);
+            let switch = auto_seats && !seat_switch;
+            let (plan, with) = match without {
+                Some(without) => {
+                    let counts: Vec<u32> = match auto_seats {
+                        true => (1..=top.draft_seats).rev().collect(),
+                        false => vec![top.draft_seats],
+                    };
+                    let plan = |k| Ok::<_, LoadError>(chats(at(k)?));
+                    fit::plan_guessing(counts, switch, without, target, plan)?
+                }
+                None => (fit::Guessing::Plain, None),
+            };
+            t.set(top);
+            ledger.lock().expect("load ledger").auto = Some(AutoPlan {
+                with,
+                without: without.unwrap_or_default(),
+                target,
+                switch,
+                plan,
+                kept: false,
+            });
+            let seats = match plan {
+                fit::Guessing::Keeps(k) => k,
+                fit::Guessing::Switchable => 1,
+                fit::Guessing::Plain => return Err(LoadError::DoesNotFit { need: 0, have: 0 }),
+            };
+            if seats != top.draft_seats {
+                t.set(terms(rows, seats as usize, true)?);
             }
         }
+        // The startup terms, at the draft seats the plan took.
+        let first = t.get();
         // A crafted expert_count has no histogram: the whole-layer load below refuses that file.
         let hist_path = Histogram::path(&path);
         // What the load records from, usable or not; only counts make it a per-expert plan.
         let start = moe
             .filter(|_| planned && cache.is_some())
             .and_then(|m| Histogram::for_load(&header, &c, m, &hist_path, len))
-            .map(|h| profile(h, &path, header.data_offset));
+            .map(|h| profile(h, router));
         // A per-expert attempt moved memory, so a fallback's check allows CUDA's free swing too.
         let mut tried = false;
         if let (Some(m), Some(hist)) = (moe, plan_from(start.as_ref())) {
@@ -1732,6 +1904,7 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                     reserve,
                     charge,
                     slots,
+                    kv,
                 );
                 let Some(resident) = resident else {
                     return Err((LoadError::DoesNotFit { need: 0, have: 0 }, 0));
@@ -1758,7 +1931,11 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                 });
                 placed(on_host.sum(), split as u32, true, slots);
                 let plan = ExpertPlan { resident, dynamic };
-                let place = Placement::default();
+                // Its prompt chunks read the cold experts in place from the pool's crossover.
+                let place = Placement {
+                    stream_rows: stream_rows_for(&before),
+                    ..Placement::default()
+                };
                 match mtp {
                     true => Transformer::load_cached_mtp(&path, dev, s, rows, &plan),
                     false => Transformer::load_planned(
@@ -1856,10 +2033,10 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
             Ok(m)
         };
         // A host layer costs a drafter its speed-up, so its smaller attempts come first, each at no
-        // host layer and through the check after its load. The startup terms' refusal stands for
-        // their first load in the fallback, which plans with them again.
+        // host layer and through the check after its load, the most state slots first. The startup
+        // terms' refusal stands for their first load in the fallback, which plans with them again.
         let mut refused = None;
-        for (rows, draft_seats) in tries() {
+        for (rows, draft_seats) in ranked(swing, first.draft_seats)? {
             t.set(terms(rows, draft_seats as usize, true)?);
             if layers_for(floor, swing) > 0 {
                 continue;
@@ -1891,33 +2068,43 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
     let auto: Loader = Box::new(move |dev: &Device, s: &Stream, rows| {
         let loaded = load(dev, s, rows);
         let mut l = ledger.lock().expect("load ledger");
-        let Some((mut with, without, _)) = l.auto else {
+        let Some(mut a) = l.auto else {
             return loaded;
         };
         // Past the plan, what the load got decides; one short of memory may fit without the
-        // drafter. The KV blocks stay the plan's: the fit after the load counts them.
+        // drafter. The KV blocks stay the plan's here: `Loaded::load` checks them again after
+        // its fit (`larch_guess_plan`).
         let oom = LoadError::Backend(larch_kernels::KError::Oom.code());
-        match &loaded {
-            Ok(m) => {
+        match (&loaded, &mut a.with) {
+            (Ok(m), Some(with)) => {
                 with.host_layers = host.load(Ordering::Relaxed);
                 with.state_slots = m.state_slots();
             }
-            Err(LoadError::DoesNotFit { .. }) => {}
-            Err(e) if *e == oom => {}
-            Err(_) => return loaded,
+            (Ok(_), None) => {}
+            (Err(LoadError::DoesNotFit { .. }), _) => {}
+            (Err(e), _) if *e == oom => {}
+            (Err(_), _) => return loaded,
         }
-        let kept = loaded.is_ok() && fit::drafter_keeps(with, without);
-        l.auto = Some((with, without, kept));
+        a.plan = match &loaded {
+            Ok(_) => a.recheck(a.with),
+            Err(_) => fit::Guessing::Plain,
+        };
+        a.kept = a.plan != fit::Guessing::Plain;
+        l.auto = Some(a);
+        let (kept, with, without) = (a.kept, a.with.unwrap_or_default(), a.without);
         drop(l);
         eprintln!(
-            "larch_drafter_auto,kept={},host_layers={}/{},state_slots={}/{},kv_blocks={}/{}",
+            "larch_drafter_auto,kept={},plan={:?},switch={},host_layers={}/{},state_slots={}/{},kv_blocks={}/{},target={}",
             u8::from(kept),
+            a.plan,
+            u8::from(a.switch),
             with.host_layers,
             without.host_layers,
             with.state_slots,
             without.state_slots,
             with.kv_blocks,
-            without.kv_blocks
+            without.kv_blocks,
+            a.target
         );
         match kept {
             true => loaded,
@@ -1960,10 +2147,10 @@ fn expert_cache(v: Option<&str>, default: bool) -> Option<bool> {
 #[cfg(test)]
 thread_local! {
     /// Stands a value in for LARCH_EXPERT_CACHE (`Some(None)`: unset), and a profile in for the
-    /// shipped ones (its file's length, header id and histogram bytes).
+    /// shipped ones (its model's router id and histogram bytes).
     static FAKE_CACHE: std::cell::Cell<Option<Option<&'static str>>> =
         const { std::cell::Cell::new(None) };
-    static FAKE_PROFILE: std::cell::RefCell<Option<(u64, u64, Vec<u8>)>> =
+    static FAKE_PROFILE: std::cell::RefCell<Option<(u64, Vec<u8>)>> =
         const { std::cell::RefCell::new(None) };
     /// Stands in for [`first_charge`]: the tiny fixture's experts are far under the real one.
     static FAKE_FIRST_CHARGE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
@@ -1982,46 +2169,80 @@ fn cache_env() -> Option<String> {
     std::env::var("LARCH_EXPERT_CACHE").ok()
 }
 
-/// Routing profiles that ship with larch, each for the one model file it was recorded on: that
-/// file's length, [`header_id`] of its GGUF header, and the histogram (bench/routes).
-const PROFILES: &[(u64, u64, &[u8])] = &[(
-    17_117_951_808,
-    0x6a18_da79_eac0_85e8,
-    include_bytes!("../../../bench/routes/m13.experts"),
-)];
+/// Routing profiles that ship with larch, each for the model it was recorded on: that model's
+/// [`router_id`] and the histogram (bench/routes). A model's every download shares its routers:
+/// llama.cpp keeps them in f32 through conversion and quantization (7 Dec: the hybrid MoE
+/// target's and m18's first routers were byte-equal in every bartowski, ggml-org and Unsloth file
+/// tried, Q2_K to Q8_0, IQ and UD quants, one file or split), while a fine-tune's are its own. A
+/// profile counts prompt and generated tokens alike: a recording load runs eagerly, since a step
+/// replayed from a graph records nothing.
+const PROFILES: &[(u64, &[u8])] = &[
+    (
+        0xb9ac_aec1_88f6_2638,
+        include_bytes!("../../../bench/routes/m13.experts"),
+    ),
+    // m18, recorded on W4 at 4 chats with decode graphs off, so it holds W4's generated tokens as
+    // well as its prompts. W4's numbers on it are in-sample.
+    (
+        0xbe2a_285b_56a5_0862,
+        include_bytes!("../../../bench/routes/m18.experts"),
+    ),
+];
 
-/// FNV-1a of a GGUF's header, its first `header_len` bytes (to the data section): with the file's
-/// length, what tells a shipped profile's model file from another without reading the weights.
-fn header_id(path: &Path, header_len: u64) -> Option<u64> {
-    use std::io::Read;
-    let mut b = Vec::new();
-    File::open(path)
-        .ok()?
-        .take(header_len)
-        .read_to_end(&mut b)
-        .ok()?;
-    let fnv = |h: u64, &x: &u8| (h ^ u64::from(x)).wrapping_mul(0x0100_0000_01b3);
-    (b.len() as u64 == header_len).then(|| b.iter().fold(0xcbf2_9ce4_8422_2325, fnv))
+/// Whether the streaming pool can read `file`'s host experts: through a map of the file, which a
+/// platform or filesystem may refuse (the model then builds no pool, so the plan pays nothing for
+/// one); a split model's pool reads its pinned host copy alone.
+fn streams(file: &ModelFile) -> bool {
+    file.file()
+        .is_none_or(|f| larch_kernels::Mmap::map(f).is_ok())
 }
 
+/// FNV-1a 64 of `b`.
+fn fnv(b: &[u8]) -> u64 {
+    (b.iter()).fold(0xcbf2_9ce4_8422_2325, |h, &x| {
+        (h ^ u64::from(x)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// [`fnv`] of a model's first router (`blk.N.ffn_gate_inp.weight`, lowest N), which names the
+/// model a shipped profile was recorded on whatever its quantization ([`PROFILES`]). `None`
+/// without routers, or for one past [`ROUTER_MAX`] or the file.
+fn router_id(file: &ModelFile, g: &Gguf) -> Option<u64> {
+    let layer = |t: &gguf::TensorInfo| {
+        let n = t.name.strip_prefix("blk.")?;
+        n.strip_suffix(".ffn_gate_inp.weight")?.parse::<u32>().ok()
+    };
+    let (_, t) = (g.tensors.iter())
+        .filter_map(|t| Some((layer(t)?, t)))
+        .min_by_key(|&(l, _)| l)?;
+    let mut b = vec![0; usize::try_from(t.bytes).ok().filter(|&n| n <= ROUTER_MAX)?];
+    file.read_exact_at(g.data_offset.checked_add(t.offset)?, &mut b)
+        .ok()?;
+    Some(fnv(&b))
+}
+
+/// A router's largest size [`router_id`] reads: a crafted header names any size. The hybrid MoE
+/// targets' are 2 MiB (2048 x 256 f32).
+const ROUTER_MAX: usize = 64 << 20;
+
 /// What a per-expert plan starts from: the histogram beside the model when it has counts, else a
-/// shipped profile of this very file (its length and [`header_id`]), else `start` as read (uniform
+/// shipped profile of this model (by its [`router_id`], `router`), else `start` as read (uniform
 /// or all zeros: [`plan_from`] keeps whole layers).
-fn profile(start: Histogram, path: &Path, header_len: u64) -> Histogram {
+fn profile(start: Histogram, router: Option<u64>) -> Histogram {
     if plan_from(Some(&start)).is_some() {
         return start;
     }
     let (len, layers, experts) = (start.file_len, start.layers, start.experts);
-    let pick = |table: &[(u64, u64, &[u8])]| {
-        (table.iter())
-            .filter(|p| p.0 == len)
-            .find(|p| header_id(path, header_len) == Some(p.1))
-            .and_then(|p| Histogram::parse(p.2, len, layers, experts))
+    let pick = |table: &[(u64, &[u8])]| {
+        let (_, b) = table.iter().find(|p| Some(p.0) == router)?;
+        // Recorded on one of the model's files: its header holds that file's length, and the
+        // plan this one's.
+        let recorded = u64::from_le_bytes(b.get(8..16)?.try_into().ok()?);
+        let h = Histogram::parse(b, recorded, layers, experts)?;
+        Some(Histogram { file_len: len, ..h })
     };
     #[cfg(test)]
-    if let Some(fake) =
-        FAKE_PROFILE.with_borrow(|f| f.as_ref().map(|(l, id, b)| pick(&[(*l, *id, b)])))
-    {
+    if let Some(fake) = FAKE_PROFILE.with_borrow(|f| f.as_ref().map(|(id, b)| pick(&[(*id, b)]))) {
         return fake.unwrap_or(start);
     }
     pick(PROFILES).unwrap_or(start)
@@ -2083,6 +2304,20 @@ fn row_terms(
             max_context,
             draft_seats,
         );
+    // What guessing adds to the reserve, by part (the ledger shows only its sum).
+    if (spares > 0 || drafter.is_some() || mtp_weights.is_some())
+        && std::env::var("LARCH_FIT_DIAGNOSTICS").is_ok_and(|v| v == "1")
+    {
+        let ctx = max_context.min(c.ctx_train);
+        let (load, caches, positions) = drafter.map_or((0, 0, 0), |d| {
+            let caches = fit::drafter_bytes(d, c.d_model, rows as usize, ctx, draft_seats);
+            (d.load_bytes(), caches, d.cache_positions(ctx))
+        });
+        eprintln!(
+            "larch_guess_bytes,rows={rows},draft_seats={draft_seats},check_spares={checks},spare_bytes={spares},drafter_load={load},drafter_caches={caches},cache_positions={positions},mtp_weights={}",
+            mtp_weights.unwrap_or(0)
+        );
+    }
     // A hybrid's own scratch, and the recurrent state each slot adds to it.
     let hybrid_base = Transformer::hybrid_bytes(header, c, rows, 0)?;
     let slot_bytes = Transformer::hybrid_bytes(header, c, rows, 1)? - hybrid_base;
@@ -2139,10 +2374,8 @@ pub(crate) struct DocTerms {
 impl DocTerms {
     /// Reads `opts.model`'s header, once per load ([`document_plan`] runs from the result).
     pub(crate) fn read(opts: &EngineOptions) -> Result<Self, LoadError> {
-        let file = File::open(&opts.model).map_err(|_| LoadError::Io)?;
-        let len = file.metadata().map_err(|_| LoadError::Io)?.len();
-        let maps = larch_kernels::Mmap::map(&file).is_ok();
-        let header = Gguf::read(BufReader::new(file), len)?;
+        let (file, header) = ModelFile::open(&opts.model)?;
+        let maps = streams(&file);
         let c = ModelConfig::from_gguf(&header)?;
         let moe = MoeCfg::from_gguf(&header, c.arch)?;
         let weights = Weights::of(&header);
@@ -2152,7 +2385,7 @@ impl DocTerms {
             ..opts.clone()
         };
         let checks = engine::check_spares(&plain, None);
-        let spares = match checks {
+        let spares = match engine::state_spares(checks, plain.guess_seqs()) {
             0 => 0,
             n => Transformer::check_bytes(&header, &c, n)?,
         };
@@ -2171,7 +2404,7 @@ impl DocTerms {
 /// load saw it: the header's terms at the documents plan's slots and no drafter (the plan's
 /// reload runs without one: its memory is not in the fit), from the same helpers the loader's plan
 /// uses. `rows`, `graphs` and `held` are the engine's own; `max_seats` is the load's
-/// `max_batch_seqs`. Where host experts prefill on the CPU (no streaming pool: unified memory,
+/// `max_batch_seqs`; `kv` the loaded pool's page dtype. Where host experts prefill on the CPU (no streaming pool: unified memory,
 /// HIP, an MoE that is not hybrid), the plan keeps no more host layers than `base_host_layers`,
 /// the load outside the plan's: each layer more reads the whole document's experts on the CPU (a
 /// 77-page paper took 40 minutes to read on an M5, 21 Nov), so a longer one is read by section.
@@ -2182,6 +2415,7 @@ fn document_plan(
     max_seats: u32,
     base_host_layers: u32,
     tokens: u32,
+    kv: DType,
 ) -> Result<DocFit, LoadError> {
     let DocTerms {
         header,
@@ -2194,7 +2428,8 @@ fn document_plan(
     let (moe, maps) = (*moe, *maps);
     let guess = (None, None, *checks, *spares);
     let terms = |ctx, slots| {
-        let draft_seats = guess::draft_seats(slots);
+        // No drafter: the seats price nothing.
+        let draft_seats = guess::draft_seats(slots, 1);
         row_terms(
             header,
             c,
@@ -2209,12 +2444,7 @@ fn document_plan(
     };
     terms(0, fit::DOC_SLOTS)?;
     let routers = routers_bytes(c, moe);
-    let swing = load_check_need(
-        before.backend,
-        c.arch == larch_model::Arch::Qwen35Moe,
-        false,
-        0,
-    );
+    let swing = load_check_need(before.backend, c.arch.hybrid_moe(), false, 0);
     // The terms only fail on the header, which the call above read; a failure there is no fit.
     // A hybrid's graph seats stop at its state slots, as the loader's `seats_of` has it.
     let reserve = |ctx, slots| {
@@ -2239,7 +2469,7 @@ fn document_plan(
     // still lose its pool; cap the plan too if a CUDA documents reload logs that (`streams=0`).
     let most = (pool == 0).then_some(base_host_layers);
     Ok(fit::document_fit(
-        before, bytes, &host_plan, c, reserve, pool, max_seats, most, tokens,
+        before, bytes, &host_plan, c, reserve, pool, max_seats, most, tokens, kv,
     ))
 }
 
@@ -2413,6 +2643,21 @@ fn replan_margin(backend: larch_kernels::Backend, largest: u64) -> u64 {
 // or find what moves the reading (in-flight load work or WDDM residency; try a stream sync before
 // it) and drop the allowance.
 const FREE_SWING: u64 = 68 << 20;
+
+/// What a first load's stream takes on `backend` beside the plan's terms, which the fit after the
+/// load finds gone from free memory: on Metal the stream's staging copy (64 MiB) and the rest it
+/// grows to while the weights go up. The 35B hybrid MoE target on the 24 GB M5 (29 Nov) lost
+/// 78,148,800 B at a 2,560-token context and 78,126,272 B at 512 with the drafter, 202 KV blocks
+/// at either, so a plan without it held every chat's context where the load did not.
+// ponytail: the measured figure rounded up to 75 MiB, an allowance and not a bound, on Metal only,
+// where it was measured. If `larch_guess_plan` shows `checked` other than `plan`, measure that
+// load's figure (free before less weights, ledger terms and free after) and raise or add it.
+fn load_growth(backend: larch_kernels::Backend) -> u64 {
+    match backend {
+        larch_kernels::Backend::Metal => 75 << 20,
+        _ => 0,
+    }
+}
 
 /// `load(first)`, and while it refuses with `DoesNotFit` and the count is `planned`, `load` with the
 /// fewest more host-expert layers whose experts (`experts[i]` bytes) cover the refusal's shortfall,
@@ -3206,6 +3451,7 @@ impl EngineHandle {
 
 #[cfg(test)]
 mod tests {
+    use larch_kernels::DType;
     use larch_model::gguf::{Gguf, TensorInfo};
 
     use super::{Histogram, Weights};
@@ -3354,7 +3600,18 @@ mod tests {
         };
         super::plan_from(start).and_then(|h| {
             fit::expert_residency(
-                &before, weights, &experts, &h.counts, m, &c, 1795, 0.85, reserve, 0, 1,
+                &before,
+                weights,
+                &experts,
+                &h.counts,
+                m,
+                &c,
+                1795,
+                0.85,
+                reserve,
+                0,
+                1,
+                DType::F16,
             )
         })
     }
@@ -3374,20 +3631,45 @@ mod tests {
     }
 
     /// The shipped profiles parse as their model's histograms (the hybrid MoE target: 40 layers of
-    /// 256 experts), and [`super::header_id`] is FNV-1a 64 of the header's bytes.
+    /// 256 experts) at the length they were recorded at, one a model; [`super::fnv`] is FNV-1a 64,
+    /// and [`super::router_id`] hashes the lowest layer's router alone, its bytes as stored.
     #[test]
     fn the_shipped_profiles_are_their_models_histograms() {
-        for &(len, _, b) in super::PROFILES {
+        use larch_model::{Arch, tiny};
+        for &(id, b) in super::PROFILES {
+            let len = u64::from_le_bytes(b[8..16].try_into().unwrap());
             let h = Histogram::parse(b, len, 40, 256).expect("a whole histogram");
             assert!(super::plan_from(Some(&h)).is_some(), "with counts");
+            assert_eq!(super::PROFILES.iter().filter(|p| p.0 == id).count(), 1);
         }
-        let p = std::env::temp_dir().join(format!("larch-header-id-{}", std::process::id()));
-        std::fs::write(&p, b"GGUF and more").unwrap();
         // python: h = 0xcbf29ce484222325; for x in b"GGUF": h = ((h ^ x) * 0x100000001b3) % 2**64
-        assert_eq!(super::header_id(&p, 4), Some(0x69ea_617d_4935_d0bc));
-        assert_eq!(super::header_id(&p, 0), Some(0xcbf2_9ce4_8422_2325));
-        assert_eq!(super::header_id(&p, 99), None, "past the file");
-        std::fs::remove_file(&p).unwrap();
+        assert_eq!(super::fnv(b"GGUF"), 0x69ea_617d_4935_d0bc);
+        assert_eq!(super::fnv(b""), 0xcbf2_9ce4_8422_2325);
+        let dir = std::env::temp_dir().join(format!("larch-router-id-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = |arch, seed| {
+            let p = dir.join(format!("{arch:?}-{seed}.gguf"));
+            std::fs::write(&p, tiny::gguf(arch, seed)).unwrap();
+            let (f, g) = larch_model::gguf::ModelFile::open(&p).unwrap();
+            (super::router_id(&f, &g), f, g)
+        };
+        let (got, f, g) = id(Arch::Qwen35Moe, 3);
+        let t = g.tensor("blk.0.ffn_gate_inp.weight").unwrap();
+        let mut b = vec![0; t.bytes as usize];
+        f.read_exact_at(g.data_offset + t.offset, &mut b).unwrap();
+        assert_eq!(got, Some(super::fnv(&b)), "layer 0's router");
+        for (i, part) in tiny::split(&tiny::gguf(Arch::Qwen35Moe, 3), 3)
+            .iter()
+            .enumerate()
+        {
+            std::fs::write(dir.join(format!("split-{:05}-of-00003.gguf", i + 1)), part).unwrap();
+        }
+        let (f, g) =
+            larch_model::gguf::ModelFile::open(&dir.join("split-00001-of-00003.gguf")).unwrap();
+        assert_eq!(super::router_id(&f, &g), got, "split in parts");
+        assert_ne!(got, id(Arch::Qwen35Moe, 4).0, "another model's routers");
+        assert_eq!(id(Arch::Llama, 3).0, None, "no routers");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// No histogram plans as the cache off does, compared as the plan itself; recorded counts do not.
@@ -3739,19 +4021,29 @@ mod tests {
             c.ctx_train,
         ) = (40, 10, 2, 256, 262_144);
         let (weights, ctx, e) = (16_209_005_056, 1795, 381_681_664);
-        let scratch = 653_144_244 - fit::serving_need(&before, &c, ctx, 0.85, 0, false, 4);
+        let scratch =
+            653_144_244 - fit::serving_need(&before, &c, ctx, 0.85, 0, false, 4, DType::F16);
         // The model's own allocations the plan counts beside the weights and the serving scratch.
         let own = 578_451_072 - scratch;
         let free = |n: u32| 696_832_000 + u64::from(n) * e - 5 * e;
         let load = |experts: &[u64], graphs: bool| {
             let seats = if graphs { 4 } else { 0 };
             let reserve = own + super::kept_beside(&before, scratch, seats, false, false, 0);
-            let planned =
-                fit::host_expert_layers(&before, weights, experts, &c, ctx, 0.85, reserve, 4);
+            let planned = fit::host_expert_layers(
+                &before,
+                weights,
+                experts,
+                &c,
+                ctx,
+                0.85,
+                reserve,
+                4,
+                DType::F16,
+            );
             let n = super::more_host_layers_on_refusal(planned, experts, true, |n| {
                 let last = n as usize == experts.len();
                 let beside = super::kept_beside(&before, scratch, seats, false, last, 0);
-                let need = fit::serving_need(&before, &c, ctx, 0.85, beside, n == 0, 4);
+                let need = fit::serving_need(&before, &c, ctx, 0.85, beside, n == 0, 4, DType::F16);
                 super::fits_after_load(n, true, before.vram_free, free(n), need)
             })
             .unwrap();
@@ -3768,6 +4060,7 @@ mod tests {
                 false,
                 0,
                 0,
+                DType::F16,
             );
             (planned, n, plan.unwrap())
         };
@@ -3805,20 +4098,30 @@ mod tests {
             c.ctx_train,
         ) = (40, 10, 2, 256, 262_144);
         let (weights, ctx, e, block) = (16_209_005_056u64, 1795, 381_681_664u64, 856u64 << 20);
-        let serving = 653_144_244 - fit::serving_need(&before, &c, ctx, 0.85, 0, false, 1);
+        let serving =
+            653_144_244 - fit::serving_need(&before, &c, ctx, 0.85, 0, false, 1, DType::F16);
         let own = 578_451_072 - serving;
         let scratch = serving + block;
         let experts = vec![e; 40];
         let reserve = own + super::kept_beside(&before, scratch, 0, false, false, 0);
-        let planned =
-            fit::host_expert_layers(&before, weights, &experts, &c, ctx, 0.85, reserve, 1);
+        let planned = fit::host_expert_layers(
+            &before,
+            weights,
+            &experts,
+            &c,
+            ctx,
+            0.85,
+            reserve,
+            1,
+            DType::F16,
+        );
         assert!(planned > 0 && planned < 40, "{planned}");
         // What the load leaves: the weights the plan keeps on the device, its own, and the block.
         let free = |n: u32| before.vram_free - (weights - u64::from(n) * e) - own - block;
         let n = super::more_host_layers_on_refusal(planned, &experts, true, |n| {
             let left = super::scratch_after_load(scratch, Some(block));
             let beside = super::kept_beside(&before, left, 0, false, false, 0);
-            let need = fit::serving_need(&before, &c, ctx, 0.85, beside, n == 0, 1);
+            let need = fit::serving_need(&before, &c, ctx, 0.85, beside, n == 0, 1, DType::F16);
             super::fits_after_load(n, true, before.vram_free, free(n), need)
         })
         .unwrap();
@@ -3836,6 +4139,7 @@ mod tests {
             false,
             0,
             0,
+            DType::F16,
         );
         assert!(plan.is_ok());
     }
@@ -3862,13 +4166,15 @@ mod tests {
         // The hybrid MoE target's blk.40: 897,955,840 B, 855,638,016 of them routed experts.
         let (weights, ctx, e) = (16_209_005_056u64, 1795, 381_681_664u64);
         let (block, bx) = (897_955_840u64, 855_638_016u64);
-        let serving = 653_144_244 - fit::serving_need(&before, &c, ctx, 0.85, 0, false, 1);
+        let serving =
+            653_144_244 - fit::serving_need(&before, &c, ctx, 0.85, 0, false, 1, DType::F16);
         let own = 578_451_072 - serving;
         let scratch = serving + block;
         let experts = vec![e; 40];
         let reserve = own + super::kept_beside(&before, scratch, 0, false, false, 0);
-        let plan =
-            |ex: &[u64]| fit::host_expert_layers(&before, weights, ex, &c, ctx, 0.85, reserve, 1);
+        let plan = |ex: &[u64]| {
+            fit::host_expert_layers(&before, weights, ex, &c, ctx, 0.85, reserve, 1, DType::F16)
+        };
         let ex = super::plan_experts(&experts, bx);
         let (device, host) = (plan(&experts), plan(&ex));
         assert_eq!(ex[1..], experts[1..]);
@@ -3880,7 +4186,7 @@ mod tests {
         let n = super::more_host_layers_on_refusal(host, &ex, true, |n| {
             let left = super::scratch_after_load(scratch, Some(block));
             let beside = super::kept_beside(&before, left, 0, false, false, 0);
-            let need = fit::serving_need(&before, &c, ctx, 0.85, beside, n == 0, 1);
+            let need = fit::serving_need(&before, &c, ctx, 0.85, beside, n == 0, 1, DType::F16);
             super::fits_after_load(n, true, before.vram_free, free(n), need)
         })
         .unwrap();

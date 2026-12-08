@@ -7,7 +7,7 @@
 //! current free memory and credit for the old buffers. Weights or scratch that do not fit at all
 //! fail before this, in the loader, with the same error.
 
-use larch_kernels::{Backend, DeviceProps, KError};
+use larch_kernels::{Backend, DType, DeviceProps, KError};
 use larch_model::{Arch, DraftShape, ModelConfig, MoeCfg, MtpDrafter};
 use larch_records::LoadError;
 
@@ -142,13 +142,11 @@ pub(crate) struct FitPlan {
     pub(crate) graph_floor: bool,
 }
 
-/// Bytes of one 16-token block, K and V, every layer that keeps KV, f16.
-fn kv_block_bytes(c: &ModelConfig) -> u64 {
-    2 * u64::from(c.kv_layers)
-        * BLOCK_TOKENS as u64
-        * u64::from(c.n_kv_heads)
-        * u64::from(c.head_dim)
-        * 2
+/// Bytes of one 16-token block, K and V, every layer that keeps KV, in `kv` pages: F16, or Q8_0
+/// (34 bytes a 32 values; the engine picks it only for a head_dim that is a multiple of 32).
+fn kv_block_bytes(c: &ModelConfig, kv: DType) -> u64 {
+    let values = BLOCK_TOKENS as u64 * u64::from(c.n_kv_heads) * u64::from(c.head_dim);
+    2 * u64::from(c.kv_layers) * kv.bytes(values)
 }
 
 /// Memory left to the OS and other apps: a fifth of a unified device's, less for any MoE on a
@@ -156,18 +154,20 @@ fn kv_block_bytes(c: &ModelConfig) -> u64 {
 /// runs all 48 layers on a 24 GB M5 with the KV pool it had with 3 on the CPU (measured 25 Oct 2026).
 /// `mapped`: the weights are Metal's wrap of the file (no expert layer in host memory). Those pages
 /// are clean file pages the OS can drop and read again, so they need no 15 % margin of their own:
-/// 5 %, about what llama.cpp leaves when it maps the hybrid MoE target (run 11's erratic 5 % margin had host
-/// layers, so copied, unpageable weights).
+/// 4 %. llama.cpp serving four agents on the hybrid MoE target maps it and leaves 791 MiB of the 24 GB
+/// M5's 18,185 MiB working set (4.3 %, 29 Nov 2026); at 5 % Larch's pool held 33.5k tokens to its
+/// 81.9k (run 11's erratic 5 % margin had host layers, so copied, unpageable weights). Raise it if a
+/// load at 4 % shows memory pressure level 2 where llama.cpp's same load does not.
 fn headroom(before: &DeviceProps, c: &ModelConfig, mapped: bool) -> u64 {
     let unified = before.backend == Backend::Cpu || before.flags & DeviceProps::CAP_UNIFIED != 0;
-    let moe = matches!(c.arch, Arch::Qwen3Moe | Arch::Qwen35Moe);
+    let moe = c.arch == Arch::Qwen3Moe || c.arch.hybrid_moe();
     if unified && before.backend == Backend::Metal && moe && mapped {
-        before.vram_total / 20
+        before.vram_total / 25
     } else if unified && before.backend != Backend::Cpu && moe {
         before.vram_total / 20 * 3
     } else if unified {
         before.vram_total / 5
-    } else if before.backend == Backend::Cuda && matches!(c.arch, Arch::Qwen35Moe) {
+    } else if before.backend == Backend::Cuda && c.arch.hybrid_moe() {
         HOST_PLAN_HEADROOM
     } else {
         DISCRETE_HEADROOM
@@ -182,6 +182,63 @@ fn headroom(before: &DeviceProps, c: &ModelConfig, mapped: bool) -> u64 {
 // or when a workload with longer chats fills the pool.
 const SEAT_PEAK_BLOCKS: u64 = 75;
 
+/// The most KV tokens a hybrid on Metal keeps for each state slot past the plan's floor
+/// ([`seat_tokens`]): a slot runs a chat only with room for that chat's history beside it.
+/// Unified memory pays a slot's state from the same bytes as the pool, so slots the pool cannot
+/// feed only queue agents on the pool instead.
+// ponytail: about an agent's history at turn 9 of the replay (20-21.6k tokens, 7.4k of them the
+// shared system prompt, counted once). On the M5 24 GB, q36 at 8 slots left 3,149 blocks (394 a
+// slot) and 4 agents queued 58 s; this gives 4 slots there and 8 on 32 GB and up. Re-derive when
+// an agent workload with longer histories fills the pool at 4 slots.
+pub(crate) const METAL_SEAT_TOKENS: u32 = 16_384;
+
+/// The KV blocks a Metal hybrid keeps beside each state slot past its floor: [`METAL_SEAT_TOKENS`],
+/// or `window` where that is shorter, as no chat's history outgrows the context it is served at.
+/// Whole blocks, as a chat's last block is: at 4,100 tokens, 8 seats need 8 x 257 blocks, not
+/// 8 x 4,100 tokens' 2,050. `window` is the most context the deployment can serve: a load whose
+/// context can grow past the one it plans (a context left to the load, or a projector's) passes
+/// `u32::MAX` and keeps the full price. On the M5 24 GB at max_context 4096 (7 Dec), pricing
+/// 16,384 a slot planned q36 with the DFlash drafter onto 2 slots, so a 4-chat bench decoded at
+/// most 2 chats a step and the others waited (first token p50 6.9 s against 0.68 s without the
+/// drafter, which got 4).
+pub(crate) fn seat_blocks(window: u32) -> u32 {
+    METAL_SEAT_TOKENS.min(window).div_ceil(BLOCK_TOKENS as u32)
+}
+
+/// The context the KV floor prices for `slots` state slots of a model planned down to `floor`:
+/// `max_context`, or on Metal for a hybrid's slots past the floor, [`seat_blocks`] of `window`
+/// each.
+pub(crate) fn seat_context(
+    before: &DeviceProps,
+    hybrid: bool,
+    max_context: u32,
+    window: u32,
+    slots: u32,
+    floor: u32,
+) -> u32 {
+    match before.backend == Backend::Metal && hybrid && slots > floor {
+        true => {
+            let seat = seat_blocks(window).saturating_mul(BLOCK_TOKENS as u32);
+            max_context.max(slots.saturating_mul(seat))
+        }
+        false => max_context,
+    }
+}
+
+/// The most state slots a Metal hybrid's `pool_blocks` feed ([`seat_blocks`] of `window` each),
+/// at least one; `u32::MAX` elsewhere.
+pub(crate) fn fed_slots(backend: Backend, pool_blocks: u64, window: u32) -> u32 {
+    match backend {
+        Backend::Metal => {
+            let each = u64::from(seat_blocks(window));
+            u32::try_from(pool_blocks / each.max(1))
+                .unwrap_or(u32::MAX)
+                .max(1)
+        }
+        _ => u32::MAX,
+    }
+}
+
 /// The smallest pool of which `kv_pool_fraction` holds one full `max_context` (a discrete CUDA
 /// hybrid: at least [`SEAT_PEAK_BLOCKS`] for each of `seats`). The division can round down onto a
 /// byte that the pool's own rounding still rejects, so that byte is credited.
@@ -191,14 +248,15 @@ fn pool_min(
     max_context: u32,
     kv_pool_fraction: f32,
     seats: u32,
+    kv: DType,
 ) -> u64 {
     let blocks = u64::from(max_context).div_ceil(BLOCK_TOKENS as u64);
-    let floor = if before.backend == Backend::Cuda && matches!(c.arch, Arch::Qwen35Moe) {
+    let floor = if before.backend == Backend::Cuda && c.arch.hybrid_moe() {
         SEAT_PEAK_BLOCKS * u64::from(seats)
     } else {
         0
     };
-    let full = blocks.max(floor) * kv_block_bytes(c);
+    let full = blocks.max(floor) * kv_block_bytes(c, kv);
     let mut pool_min = (full as f64 / f64::from(kv_pool_fraction)).ceil() as u64;
     pool_min += u64::from(((pool_min as f64 * f64::from(kv_pool_fraction)) as u64) < full);
     pool_min
@@ -207,6 +265,7 @@ fn pool_min(
 /// What the fit after a load needs free beside the model: the headroom, `scratch` and the KV
 /// floor for `seats` (one full `max_context` at least). A planned host-expert load checks it, so a
 /// plan short of the model's real allocations moves one more layer instead of failing that fit.
+#[allow(clippy::too_many_arguments)] // the fit's inputs and the KV page dtype that prices a block
 pub(crate) fn serving_need(
     before: &DeviceProps,
     c: &ModelConfig,
@@ -215,6 +274,7 @@ pub(crate) fn serving_need(
     scratch: u64,
     mapped: bool,
     seats: u32,
+    kv: DType,
 ) -> u64 {
     headroom(before, c, mapped)
         + scratch
@@ -224,6 +284,7 @@ pub(crate) fn serving_need(
             max_context.min(c.ctx_train),
             kv_pool_fraction,
             seats,
+            kv,
         )
 }
 
@@ -292,11 +353,19 @@ fn weights_room(
     (max_context, kv_pool_fraction, seats): (u32, f32, u32),
     reserve: u64,
     mapped: bool,
+    kv: DType,
 ) -> u64 {
     before
         .vram_free
         .saturating_sub(headroom(before, c, mapped))
-        .saturating_sub(pool_min(before, c, max_context, kv_pool_fraction, seats))
+        .saturating_sub(pool_min(
+            before,
+            c,
+            max_context,
+            kv_pool_fraction,
+            seats,
+            kv,
+        ))
         .saturating_sub(reserve)
 }
 
@@ -313,8 +382,10 @@ pub(crate) fn drafter_bytes(
 ) -> u64 {
     let positions = u64::from(d.cache_positions(max_context));
     let taps = d.target_layers().len() as u64 * rows as u64 * u64::from(d_model);
-    // Each seat's cache also holds its [16, pages] i32 table: 4 bytes a position.
-    seats as u64 * (d.cache_bytes_per_position() + 4) * positions + 4 * taps + 4 * rows as u64
+    // Each seat's cache also holds its [16, pages] i32 table, 4 bytes a position, and a ring's
+    // context rows.
+    let seat = (d.cache_bytes_per_position() + 4) * positions + d.context_bytes();
+    seats as u64 * seat + 4 * taps + 4 * rows as u64
 }
 
 /// The target's MTP drafter's device bytes past the block's weights: `seats` caches of
@@ -361,6 +432,27 @@ pub(crate) fn draft_fits(
     std::iter::once((rows, seats)).chain(fewer)
 }
 
+/// The (rows, draft seats) attempts of [`draft_fits`], those whose plan keeps the most state slots
+/// (`slots` of each, 0 where it moves a host layer) first, in their own order on a tie. A chat that
+/// waits for a slot costs more than a smaller prompt chunk or fewer draft seats (24 GB M5, 27 Nov:
+/// the hybrid MoE target's drafter load took the 2048-row chunk and 1 state slot, and 8 chats ran
+/// at 40.4 tok/s against 77.2 on the 8 slots of the load without it).
+pub(crate) fn most_slots_first<E>(
+    tries: impl Iterator<Item = (u32, u32)>,
+    mut slots: impl FnMut(u32, u32) -> Result<u32, E>,
+) -> Result<Vec<(u32, u32)>, E> {
+    let mut ranked = Vec::new();
+    for (rows, seats) in tries {
+        ranked.push((std::cmp::Reverse(slots(rows, seats)?), rows, seats));
+    }
+    // Stable: a tie keeps draft_fits' order.
+    ranked.sort_by_key(|r| r.0);
+    Ok(ranked
+        .into_iter()
+        .map(|(_, rows, seats)| (rows, seats))
+        .collect())
+}
+
 /// What a plan leaves the chats: host expert layers, a hybrid's state slots (0 for another
 /// model) and KV blocks.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -370,12 +462,56 @@ pub(crate) struct Chats {
     pub(crate) kv_blocks: u32,
 }
 
-/// Whether an automatic drafter stays: its load (`with`) serves the chats the load `without` it
-/// does, at no more host layers and no fewer state slots. Its KV blocks are its cost, so they
-/// do not decide (24 GB M5, 15 Nov: 8 chats ran one after another on its 1 slot, 123.5 to 73.0
-/// tok/s).
-pub(crate) fn drafter_keeps(with: Chats, without: Chats) -> bool {
-    with.host_layers <= without.host_layers && with.state_slots >= without.state_slots
+/// Whether a drafter's plan (`with`) costs no chat against the plan `without` it: no more host
+/// layers, no fewer state slots (24 GB M5, 15 Nov: 8 chats ran one after another on its 1 slot,
+/// 123.5 to 73.0 tok/s), and the KV blocks without it up to `target`, the blocks every seat's
+/// full context takes (24 GB M5, 28 Nov: 8 chats on the 164 blocks four guessing chats left of
+/// 1,762 waited 20.8 s for a first token, and ran at 0.64x). A plain pool short of `target`
+/// lends the drafter no block.
+pub(crate) fn costs_no_chat(with: Chats, without: Chats, target: u32) -> bool {
+    with.host_layers <= without.host_layers
+        && with.state_slots >= without.state_slots
+        && with.kv_blocks >= without.kv_blocks.min(target)
+}
+
+/// What a load does with its drafter ([`plan_guessing`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Guessing {
+    /// Keeps it at this many guessing chats, which cost no chat ([`costs_no_chat`]).
+    Keeps(u32),
+    /// Keeps it at one guessing chat that costs chats, at no more host layers: the engine may
+    /// turn the drafter off for a burst of chats.
+    Switchable,
+    /// Loads without it.
+    Plain,
+}
+
+/// The plan for a drafter, from the plans `plan(k)` at `k` guessing chats (None where one does
+/// not fit) and the plan `without` it: the most of `counts` (largest first) that costs no chat;
+/// else, where `switch`, one guessing chat that fits at no more host layers (a host layer slows
+/// every step by about the drafter's gain, which no switch for waiting chats would see); else
+/// none. Also the chats of the plan it takes (or the last one tried).
+pub(crate) fn plan_guessing<E>(
+    counts: impl IntoIterator<Item = u32>,
+    switch: bool,
+    without: Chats,
+    target: u32,
+    mut plan: impl FnMut(u32) -> Result<Option<Chats>, E>,
+) -> Result<(Guessing, Option<Chats>), E> {
+    let mut last = None;
+    for k in counts {
+        last = plan(k)?;
+        match last {
+            Some(with) if costs_no_chat(with, without, target) => {
+                return Ok((Guessing::Keeps(k), last));
+            }
+            Some(with) if k == 1 && switch && with.host_layers <= without.host_layers => {
+                return Ok((Guessing::Switchable, last));
+            }
+            _ => {}
+        }
+    }
+    Ok((Guessing::Plain, last))
 }
 
 /// [`larch_model::Placement::cpu_expert_layers`] for a load onto `before`: 0 when the `weights`
@@ -394,6 +530,7 @@ pub(crate) fn host_expert_layers(
     kv_pool_fraction: f32,
     reserve: u64,
     seats: u32,
+    kv: DType,
 ) -> u32 {
     // The fit clamps the context to the model's; so does the plan.
     let max_context = max_context.min(c.ctx_train);
@@ -401,7 +538,7 @@ pub(crate) fn host_expert_layers(
         return 0;
     }
     let budget = (max_context, kv_pool_fraction, seats);
-    let room = |mapped| weights_room(before, c, budget, reserve, mapped);
+    let room = |mapped| weights_room(before, c, budget, reserve, mapped, kv);
     // With no host layer the load maps the file, which earns the smaller headroom.
     if weights <= room(true) {
         return 0;
@@ -430,13 +567,14 @@ pub(crate) fn host_expert_layers_that_fit(
     kv_pool_fraction: f32,
     reserve: u64,
     seats: u32,
+    kv: DType,
 ) -> Option<u32> {
     let (ctx, f) = (max_context, kv_pool_fraction);
-    let n = host_expert_layers(before, weights, experts, c, ctx, f, reserve, seats);
+    let n = host_expert_layers(before, weights, experts, c, ctx, f, reserve, seats, kv);
     let left = weights.saturating_sub(experts[..n as usize].iter().sum());
     let budget = (max_context.min(c.ctx_train), kv_pool_fraction, seats);
     let fits =
-        (n as usize) < experts.len() || left <= weights_room(before, c, budget, reserve, false);
+        (n as usize) < experts.len() || left <= weights_room(before, c, budget, reserve, false, kv);
     fits.then_some(n)
 }
 
@@ -455,14 +593,15 @@ pub(crate) fn host_expert_layers_with_pool(
     reserve: u64,
     seats: u32,
     pool: u64,
+    kv: DType,
 ) -> u32 {
     let (ctx, f) = (max_context, kv_pool_fraction);
-    let n = host_expert_layers(before, weights, experts, c, ctx, f, reserve, seats);
+    let n = host_expert_layers(before, weights, experts, c, ctx, f, reserve, seats, kv);
     if n == 0 || pool == 0 {
         return n;
     }
     let with = reserve + pool;
-    host_expert_layers_that_fit(before, weights, experts, c, ctx, f, with, seats).unwrap_or(n)
+    host_expert_layers_that_fit(before, weights, experts, c, ctx, f, with, seats, kv).unwrap_or(n)
 }
 
 /// A hybrid's recurrent state slots for a placement of `n` host layers: the most up to `cap` for
@@ -497,17 +636,28 @@ pub(crate) fn expert_residency(
     reserve: u64,
     charge: u64,
     seats: u32,
+    kv: DType,
 ) -> Option<Vec<Vec<u32>>> {
     let max_context = max_context.min(c.ctx_train);
     if before.backend == Backend::Cpu || max_context == 0 {
         return None;
     }
     let budget = (max_context, kv_pool_fraction, seats);
-    if weights <= weights_room(before, c, budget, reserve, true) {
+    if weights <= weights_room(before, c, budget, reserve, true, kv) {
         return None;
     }
     let (ctx, f) = (max_context, kv_pool_fraction);
-    let left = resident_budget(before, weights, experts, c, ctx, f, reserve + charge, seats)?;
+    let left = resident_budget(
+        before,
+        weights,
+        experts,
+        c,
+        ctx,
+        f,
+        reserve + charge,
+        seats,
+        kv,
+    )?;
     if experts.iter().sum::<u64>() <= left {
         return Some(vec![(0..m.experts).collect(); experts.len()]);
     }
@@ -547,10 +697,11 @@ pub(crate) fn resident_budget(
     kv_pool_fraction: f32,
     reserve: u64,
     seats: u32,
+    kv: DType,
 ) -> Option<u64> {
     let budget = (max_context.min(c.ctx_train), kv_pool_fraction, seats);
     let fixed = weights.saturating_sub(experts.iter().sum()) + 3 * 256 * experts.len() as u64;
-    weights_room(before, c, budget, reserve, false).checked_sub(fixed)
+    weights_room(before, c, budget, reserve, false, kv).checked_sub(fixed)
 }
 
 /// [`capped_split`] at the cap whose decode step of `rows` rows costs least: `split_us` a split layer
@@ -682,19 +833,50 @@ pub(crate) const DOC_SLOTS: u32 = 2;
 pub const DOC_POOL_FRACTION: f32 = 0.95;
 
 /// The largest `max_context` a load takes: the knob's maximum, or the model's trained context.
-fn context_cap(c: &ModelConfig) -> u32 {
+pub(crate) fn context_cap(c: &ModelConfig) -> u32 {
     let most = larch_records::knob_spec(larch_records::knob_id::MAX_CONTEXT)
         .expect("registered")
         .max as u32;
     most.min(c.ctx_train)
 }
 
+/// The most context a load grows to when the caller leaves it to the load
+/// ([`crate::EngineOptions::context_floor`]): [`context_cap`], and at most
+/// [`DISCRETE_GROWN_CONTEXT`] on CUDA and HIP.
+pub(crate) fn grown_context(c: &ModelConfig, backend: Backend) -> u32 {
+    match backend {
+        Backend::Cuda | Backend::Hip => context_cap(c).min(DISCRETE_GROWN_CONTEXT),
+        _ => context_cap(c),
+    }
+}
+
+/// The most context a CUDA or HIP load grows to by itself. Their decode attention (`attend` in
+/// kernels/src/cuda/ops.cu) sizes its splits from the block table's width: past 64 splits of 512
+/// tokens, each split takes more of a row, so a long row runs on fewer CTAs than at this window
+/// (at 61,440, a 12k-token row on the HD256 tensor-core decode gets 16 instead of 24). A context
+/// the caller sets still goes past it.
+// ponytail: lift once `attend` keeps 512-token splits past 64 of them and a 5070 Ti A/B at the
+// wider window shows no decode loss against this one.
+pub(crate) const DISCRETE_GROWN_CONTEXT: u32 = 32_768;
+
+/// The most context the documents plan takes: [`context_cap`], at most [`DOC_CONTEXT_MAX`].
+fn document_cap(c: &ModelConfig) -> u32 {
+    context_cap(c).min(DOC_CONTEXT_MAX)
+}
+
+/// The most context the documents plan takes on any model: the knob's maximum before it rose to
+/// 1,048,576, and the longest document run checked (Folio at 128k).
+// ponytail: lift once a documents run past 131,072 passes on a large-memory device.
+const DOC_CONTEXT_MAX: u32 = 131_072;
+
 /// The documents plan's `max_context` for a document of `tokens`: with a turn's room rounded up
-/// to a context step, at most [`context_cap`].
+/// to a context step, at most [`document_cap`].
 pub(crate) fn document_context(tokens: u32, c: &ModelConfig) -> u32 {
     let wanted = u64::from(tokens) + u64::from(crate::TURN_ROOM);
     let step = u64::from(crate::DOC_CONTEXT_STEP);
-    wanted.next_multiple_of(step).min(u64::from(context_cap(c))) as u32
+    wanted
+        .next_multiple_of(step)
+        .min(u64::from(document_cap(c))) as u32
 }
 
 /// What the documents plan holds on `before`: the same host-expert plan a load makes
@@ -717,14 +899,15 @@ pub(crate) fn document_fit(
     max_seats: u32,
     most_host_layers: Option<u32>,
     tokens: u32,
+    kv: DType,
 ) -> crate::DocFit {
     let f = DOC_POOL_FRACTION;
     let fits = |ctx, s| {
-        host_expert_layers_that_fit(before, weights, experts, c, ctx, f, reserve(ctx, s), s)
+        host_expert_layers_that_fit(before, weights, experts, c, ctx, f, reserve(ctx, s), s, kv)
             .is_some_and(|n| most_host_layers.is_none_or(|most| n <= most))
     };
-    // The steps up to the largest context a load could take, which the last of them is.
-    let top = context_cap(c);
+    // The steps up to the largest context the plan takes, which the last of them is.
+    let top = document_cap(c);
     let steps =
         (1..=top.div_ceil(crate::DOC_CONTEXT_STEP)).map(|k| (k * crate::DOC_CONTEXT_STEP).min(top));
     let max_tokens = (steps.rev().find(|&ctx| fits(ctx, DOC_SLOTS)))
@@ -741,6 +924,7 @@ pub(crate) fn document_fit(
             reserve(ctx, s),
             s,
             pool,
+            kv,
         )
     };
     let base = layers(DOC_SLOTS);
@@ -785,11 +969,12 @@ pub(crate) fn fit(
     mapped: bool,
     stream_want: u64,
     checks: u32,
+    kv: DType,
 ) -> Result<FitPlan, LoadError> {
     let (ctx, f, s) = (max_context, kv_pool_fraction, scratch_bytes);
     let (held, w) = (arena_held, stream_want);
     fit_seats(
-        before, free, c, ctx, f, s, max_seqs, max_seqs, graphs, held, mapped, w, checks,
+        before, free, c, ctx, f, s, max_seqs, max_seqs, graphs, held, mapped, w, checks, kv,
     )
 }
 
@@ -810,24 +995,28 @@ pub(crate) fn fit_seats(
     mapped: bool,
     stream_want: u64,
     checks: u32,
+    kv: DType,
 ) -> Result<FitPlan, LoadError> {
     if max_context == 0 {
         return Err(LoadError::Backend(KError::InvalidArg.code()));
     }
     let headroom = headroom(before, c, mapped);
-    let block = kv_block_bytes(c);
+    let block = kv_block_bytes(c, kv);
     let per_ctx = u64::from(max_context).div_ceil(BLOCK_TOKENS as u64);
-    // Preserve one full context and headroom before admitting optional graphs.
-    let pool_min = pool_min(before, c, max_context, kv_pool_fraction, max_seqs);
+    // Preserve one full context and headroom before admitting optional graphs. A discrete hybrid's
+    // peaks for its other seats come after the graphs, before the streaming pool: on the 5070 Ti,
+    // eager decode ran Qwen 4's 4-chat step in 29.1 ms against 16.1 (W4@8 122 against 203 tok/s,
+    // free memory 150 MB lower at this fit than after the weights), while a pool short of the
+    // peaks lost W4@4 11.6 % ([`SEAT_PEAK_BLOCKS`]).
+    let one_seat = pool_min(before, c, max_context, kv_pool_fraction, 1, kv);
+    let pool_min = pool_min(before, c, max_context, kv_pool_fraction, max_seqs, kv);
     // When decode_graphs is on at load; switching it on live reserves them from what is then free.
     // Buckets past the startup seats run eager if max_batch_seqs rises live.
     // ponytail: graph slots sized at load; graph_bucket_max knob if users raise max_batch_seqs live
     let (desired_graph_bytes, arena) = graph_need(before, graph_seats, graphs, arena_held, checks);
-    let graph_room = free
-        .saturating_sub(headroom)
-        .saturating_sub(scratch_bytes)
-        .saturating_sub(pool_min);
-    let whole = mapped && matches!(c.arch, Arch::Qwen3Moe | Arch::Qwen35Moe);
+    let room = free.saturating_sub(headroom).saturating_sub(scratch_bytes);
+    let graph_room = room.saturating_sub(one_seat);
+    let whole = mapped && (c.arch == Arch::Qwen3Moe || c.arch.hybrid_moe());
     // The floor's one seat is charged at least the measured one-row capture, host layers or not.
     let floor = graphs && graph_seats < max_seqs;
     let graph_bytes = graph_quota(
@@ -839,7 +1028,8 @@ pub(crate) fn fit_seats(
     let graph_arena_bytes = if graph_bytes != 0 { arena } else { 0 };
     // The streaming pool is optional as the graphs are, after them: refused, those steps stay on
     // the CPU path, where a hard reserve would move about two more layers' experts to the host.
-    let stream_room = graph_room
+    let stream_room = room
+        .saturating_sub(pool_min)
         .saturating_sub(graph_arena_bytes)
         .saturating_sub(graph_bytes);
     let stream_pool_bytes = if stream_want <= stream_room {
@@ -876,7 +1066,7 @@ pub(crate) fn fit_seats(
 
 #[cfg(test)]
 mod tests {
-    use larch_kernels::{Backend, DeviceProps};
+    use larch_kernels::{Backend, DType, DeviceProps};
     use larch_model::{DraftShape, FakeModel, Model, ModelConfig, MoeCfg};
     use larch_records::LoadError;
     use proptest::prelude::*;
@@ -983,11 +1173,23 @@ mod tests {
         let c = m8b();
         let (ctx, fraction, weights) = (8192, 0.85, 8u64 << 30);
         let mut before = card(Backend::Cuda, 0, 0);
-        let room = super::serving_need(&before, &c, ctx, fraction, 0, true, 1) + weights;
+        let room =
+            super::serving_need(&before, &c, ctx, fraction, 0, true, 1, DType::F16) + weights;
         before.vram_free = room;
         let experts = [1u64 << 30; 4];
-        let layers =
-            |reserve| host_expert_layers(&before, weights, &experts, &c, ctx, fraction, reserve, 1);
+        let layers = |reserve| {
+            host_expert_layers(
+                &before,
+                weights,
+                &experts,
+                &c,
+                ctx,
+                fraction,
+                reserve,
+                1,
+                DType::F16,
+            )
+        };
         let n = DRAFT_SEATS;
         assert_eq!(layers(super::guess_bytes(0, None, None, &c, 64, ctx, n)), 0);
         assert!(layers(super::guess_bytes(0, Some(&shape), None, &c, 64, ctx, n)) > 0);
@@ -1013,14 +1215,25 @@ mod tests {
                 + super::guess_bytes(0, Some(&shape), None, &c, rows, ctx, seats as usize)
         };
         let mut before = card(Backend::Cuda, 0, 0);
-        let need = super::serving_need(&before, &c, ctx, fraction, 0, true, 1) + weights;
+        let need =
+            super::serving_need(&before, &c, ctx, fraction, 0, true, 1, DType::F16) + weights;
         // Short by half of what the smaller chunk saves.
         let short = (reserve(big, 4) - reserve(small, 4)) / 2;
         before.vram_free = need + reserve(big, 4) - short;
         let experts = [1u64 << 30; 4];
         let layers = |(rows, seats)| {
             let reserve = reserve(rows, seats);
-            host_expert_layers(&before, weights, &experts, &c, ctx, fraction, reserve, 1)
+            host_expert_layers(
+                &before,
+                weights,
+                &experts,
+                &c,
+                ctx,
+                fraction,
+                reserve,
+                1,
+                DType::F16,
+            )
         };
         let pick = |drafting| draft_fits(drafting, big, Some(small), 4).find(|&t| layers(t) == 0);
         assert!(layers((big, 4)) > 0);
@@ -1040,27 +1253,119 @@ mod tests {
         assert_eq!(tries(true, small, 1).collect::<Vec<_>>(), [(small, 1)]);
     }
 
-    /// An automatic drafter stays at the plain load's host layers and state slots, whatever its
-    /// KV blocks; one state slot fewer or one host layer more drops it.
+    /// A drafter's attempts go most state slots first, draft_fits' order on a tie, and the first
+    /// refusal of the plan stops the ranking.
     #[test]
-    fn an_automatic_drafter_stays_only_where_it_costs_no_chat() {
-        let chats = |host_layers, state_slots, kv_blocks| super::Chats {
+    fn a_drafter_tries_the_most_state_slots_first() {
+        let (big, small) = (64 + 2048, 64 + 1024);
+        let slots = |t: (u32, u32)| match t {
+            (r, _) if r == big => 1,
+            (_, 4) => 2,
+            (_, 3 | 2) => 3,
+            _ => 0,
+        };
+        let ranked = super::most_slots_first(draft_fits(true, big, Some(small), 4), |r, s| {
+            Ok::<_, ()>(slots((r, s)))
+        });
+        assert_eq!(
+            ranked.unwrap(),
+            [(small, 3), (small, 2), (small, 4), (big, 4), (small, 1)]
+        );
+        let refused = super::most_slots_first(draft_fits(true, big, Some(small), 4), |r, _| {
+            if r == small { Err("refused") } else { Ok(1) }
+        });
+        assert_eq!(refused, Err("refused"));
+    }
+
+    fn chats(host_layers: u32, state_slots: u32, kv_blocks: u32) -> super::Chats {
+        super::Chats {
             host_layers,
             state_slots,
             kv_blocks,
-        };
-        let plain = chats(0, 8, 1762);
+        }
+    }
+
+    /// A drafter costs no chat at the plain load's host layers and state slots and its KV blocks
+    /// up to every seat's full context; one block below the target, one state slot fewer or one
+    /// host layer more costs one. A plain pool below the target lends no block.
+    #[test]
+    fn a_drafter_costs_no_chat_only_at_the_plain_plans_chats() {
+        use super::costs_no_chat;
+        // 8 seats of a 2,560-token context: 160 blocks each.
+        let (plain, target) = (chats(0, 8, 1762), 1280);
         assert!(
-            super::drafter_keeps(chats(0, 8, 581), plain),
-            "same slots and layers"
+            costs_no_chat(chats(0, 8, 1280), plain, target),
+            "at the target"
+        );
+        assert!(costs_no_chat(chats(0, 8, 1281), plain, target), "above it");
+        assert!(
+            !costs_no_chat(chats(0, 8, 1279), plain, target),
+            "one block below"
         );
         assert!(
-            !super::drafter_keeps(chats(0, 1, 1762), plain),
+            !costs_no_chat(chats(0, 1, 1762), plain, target),
             "fewer slots"
         );
         assert!(
-            !super::drafter_keeps(chats(1, 8, 1762), plain),
+            !costs_no_chat(chats(1, 8, 1762), plain, target),
             "more host layers"
+        );
+        let short = chats(0, 8, 900);
+        assert!(
+            costs_no_chat(chats(0, 8, 900), short, target),
+            "the plain pool, below the target"
+        );
+        assert!(
+            !costs_no_chat(chats(0, 8, 899), short, target),
+            "one block of it"
+        );
+    }
+
+    /// The most guessing chats that cost no chat, from four down; else one that fits at no more
+    /// host layers where the switch is allowed; else none. A hand-set count plans that count only.
+    #[test]
+    fn a_drafter_takes_the_most_guessing_chats_that_cost_no_chat() {
+        use super::{Guessing, plan_guessing};
+        let (plain, target) = (chats(0, 8, 1762), 1280);
+        // Each guessing chat takes 300 blocks of a pool of `room`.
+        let plan = |room: u32| {
+            move |k: u32| Ok::<_, ()>(room.checked_sub(300 * k).map(|kv| chats(0, 8, kv)))
+        };
+        let auto = || (1..=4).rev();
+        let pick = |room, switch| {
+            plan_guessing(auto(), switch, plain, target, plan(room))
+                .unwrap()
+                .0
+        };
+        assert_eq!(pick(2480, true), Guessing::Keeps(4), "a big pool");
+        assert_eq!(pick(2479, true), Guessing::Keeps(3));
+        assert_eq!(pick(1580, true), Guessing::Keeps(1));
+        assert_eq!(
+            pick(1579, true),
+            Guessing::Switchable,
+            "one chat costs blocks"
+        );
+        assert_eq!(pick(1579, false), Guessing::Plain, "no switch here");
+        assert_eq!(
+            pick(299, true),
+            Guessing::Plain,
+            "one guessing chat does not fit"
+        );
+        let hand = plan_guessing([2], true, plain, target, plan(2479)).unwrap();
+        assert_eq!(hand, (Guessing::Keeps(2), Some(chats(0, 8, 1879))));
+        let hand = plan_guessing([2], true, plain, target, plan(1580))
+            .unwrap()
+            .0;
+        assert_eq!(hand, Guessing::Plain, "a hand-set count costing blocks");
+        let layer = |k: u32| Ok::<_, ()>(Some(chats(1, 8, 1762 - k)));
+        let one = plan_guessing(auto(), true, plain, target, layer).unwrap().0;
+        assert_eq!(one, Guessing::Plain, "a host layer more");
+        let slots = |k: u32| Ok::<_, ()>(Some(chats(0, 8 - k, 1762)));
+        let one = plan_guessing(auto(), true, plain, target, slots).unwrap().0;
+        assert_eq!(
+            one,
+            Guessing::Switchable,
+            "a state slot fewer: chats wait, the switch sees it"
         );
     }
 
@@ -1072,12 +1377,19 @@ mod tests {
         let shape = DraftShape::read(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
         let (d_model, rows, ctx) = (m8b().d_model, 64, 8192);
-        let cache = (shape.cache_bytes_per_position() + 4) * u64::from(shape.cache_positions(ctx));
-        let bytes = |n| super::drafter_bytes(&shape, d_model, rows, ctx, draft_seats(n));
+        let cache = (shape.cache_bytes_per_position() + 4) * u64::from(shape.cache_positions(ctx))
+            + shape.context_bytes();
+        let bytes = |n| super::drafter_bytes(&shape, d_model, rows, ctx, draft_seats(n, 8));
         assert!(cache > 0);
         assert_eq!(bytes(4) - bytes(1), 3 * cache);
-        assert_eq!(draft_seats(0), 1);
-        assert_eq!(draft_seats(16), DRAFT_SEATS);
+        assert_eq!(draft_seats(0, 8), 1);
+        assert_eq!(draft_seats(16, 8), DRAFT_SEATS);
+        // One seat a chat that may check: at the default one chat, one cache whatever the seats.
+        let one_chat = super::drafter_bytes(&shape, d_model, rows, ctx, draft_seats(8, 1));
+        assert_eq!(one_chat, bytes(1));
+        assert_eq!(draft_seats(16, 1), 1);
+        assert_eq!(draft_seats(16, 2), 2);
+        assert_eq!(draft_seats(0, 0), 1);
     }
 
     /// serving_need is exactly what the fit after a load needs free: one byte less refuses.
@@ -1086,7 +1398,7 @@ mod tests {
         let c = m8b();
         for flags in [0, DeviceProps::CAP_UNIFIED] {
             let before = card(Backend::Metal, 8 << 30, flags);
-            let need = super::serving_need(&before, &c, 8192, 0.85, 1 << 20, false, 1);
+            let need = super::serving_need(&before, &c, 8192, 0.85, 1 << 20, false, 1, DType::F16);
             let at = |free| {
                 fit(
                     &before,
@@ -1101,6 +1413,7 @@ mod tests {
                     false,
                     0,
                     0,
+                    DType::F16,
                 )
             };
             assert!(at(need).is_ok(), "{flags}");
@@ -1132,6 +1445,7 @@ mod tests {
                 false,
                 0,
                 0,
+                DType::F16,
             )
         };
         let (d, h) = (plan(&dense).unwrap(), plan(&hybrid).unwrap());
@@ -1139,7 +1453,7 @@ mod tests {
         assert!(h.max_seqs_fit >= 4 * d.max_seqs_fit, "{h:?} against {d:?}");
     }
 
-    /// Any MoE on a unified GPU (Qwen 3 or Qwen 3.5) leaves 15 % to the OS, 5 % on Metal when its
+    /// Any MoE on a unified GPU (Qwen 3 or Qwen 3.5) leaves 15 % to the OS, 4 % on Metal when its
     /// weights are the mapped file; a dense model or the CPU reference a fifth.
     #[test]
     fn a_unified_moe_leaves_less_headroom() {
@@ -1148,7 +1462,7 @@ mod tests {
         let metal = card(Backend::Metal, 8 << 30, DeviceProps::CAP_UNIFIED);
         assert_eq!(super::headroom(&metal, &moe, false), (8 << 30) / 20 * 3);
         assert_eq!(super::headroom(&metal, &dense, false), (8 << 30) / 5);
-        assert_eq!(super::headroom(&metal, &moe, true), (8 << 30) / 20);
+        assert_eq!(super::headroom(&metal, &moe, true), (8 << 30) / 25);
         assert_eq!(super::headroom(&metal, &dense, true), (8 << 30) / 5);
         let mut hybrid = moe.clone();
         hybrid.arch = larch_model::Arch::Qwen35Moe;
@@ -1214,13 +1528,165 @@ mod tests {
         let layers = |slots| {
             let (before, weights, experts, reserve) = target(slots);
             let reserve = reserve + crate::FREE_SWING;
-            host_expert_layers(&before, weights, &experts, &c, 2304, 0.85, reserve, slots)
+            host_expert_layers(
+                &before,
+                weights,
+                &experts,
+                &c,
+                2304,
+                0.85,
+                reserve,
+                slots,
+                DType::F16,
+            )
         };
         assert_eq!((layers(1), layers(8)), (4, 6));
         assert_eq!(super::most_state_slots(8, 4, layers), 3);
         assert_eq!(super::most_state_slots(8, 5, layers), 7);
         assert_eq!(super::most_state_slots(8, 6, layers), 8);
         assert_eq!(super::most_state_slots(1, 4, layers), 1);
+    }
+
+    /// On Metal a hybrid keeps a slot past its floor only with an agent's history of KV beside it:
+    /// the M5 24 GB's 19.06 GB free (q36, 15,458 MiB mapped, 85 MiB a slot, 370 MiB scratch) feeds
+    /// 4 slots at max_context 32768, where the old floor of one context gave 8; 32 GB keeps 8.
+    #[test]
+    fn a_metal_hybrid_keeps_the_slots_its_pool_feeds() {
+        let c = m35b();
+        let (weights, slot, scratch) = (15_458u64 << 20, 85u64 << 20, 370u64 << 20);
+        let experts = vec![381_681_664; 40];
+        let slots = |free: u64, agents: bool| {
+            let before = card(Backend::Metal, free, DeviceProps::CAP_UNIFIED);
+            super::most_state_slots(8, 0, |s| {
+                let ctx = match agents {
+                    true => super::seat_context(&before, true, 32_768, 32_768, s, 1),
+                    false => 32_768,
+                };
+                let reserve = scratch + u64::from(s) * slot;
+                host_expert_layers(
+                    &before,
+                    weights,
+                    &experts,
+                    &c,
+                    ctx,
+                    0.95,
+                    reserve,
+                    s,
+                    DType::F16,
+                )
+            })
+        };
+        assert_eq!(slots(19_060_000_000, false), 8);
+        assert_eq!(slots(19_060_000_000, true), 4);
+        assert_eq!(slots(25_000_000_000, true), 8);
+        // The floor's slots are never priced past max_context, and CUDA keeps its own floor.
+        let metal = card(Backend::Metal, 1 << 30, DeviceProps::CAP_UNIFIED);
+        assert_eq!(
+            super::seat_context(&metal, true, 32_768, 32_768, 4, 4),
+            32_768
+        );
+        assert_eq!(
+            super::seat_context(&metal, false, 32_768, 32_768, 8, 1),
+            32_768
+        );
+        let cuda = card(Backend::Cuda, 1 << 30, 0);
+        assert_eq!(super::seat_context(&cuda, true, 2304, 2304, 8, 1), 2304);
+        // A live grow stops at the slots the pool feeds.
+        assert_eq!(super::fed_slots(Backend::Metal, 3_149, 32_768), 3);
+        assert_eq!(super::fed_slots(Backend::Metal, 100, 32_768), 1);
+        assert_eq!(super::fed_slots(Backend::Cuda, 100, 32_768), u32::MAX);
+        // A seat never holds more than one context: at 4096 a slot is fed by 256 blocks.
+        assert_eq!(super::fed_slots(Backend::Metal, 3_149, 4_096), 12);
+        assert_eq!(super::fed_slots(Backend::Metal, 1_024, 4_096), 4);
+        assert_eq!(
+            super::seat_context(&metal, true, 4_096, 4_096, 4, 1),
+            16_384
+        );
+        assert_eq!(
+            super::seat_context(&metal, true, 32_768, 32_768, 4, 1),
+            65_536
+        );
+        // A load whose context can grow past the one it plans keeps the full price.
+        assert_eq!(
+            super::seat_context(&metal, true, 4_096, u32::MAX, 4, 1),
+            65_536
+        );
+    }
+
+    /// The load's KV floor and the live grow price a seat in the same whole blocks: the pool a
+    /// plan of `s` seats asks for feeds exactly `s` of them, at a context that is not a multiple
+    /// of a block too (4,100 tokens: 8 seats need 2,056 blocks, not 2,050).
+    #[test]
+    fn a_planned_pool_feeds_the_seats_it_was_priced_for() {
+        let metal = card(Backend::Metal, 1 << 30, DeviceProps::CAP_UNIFIED);
+        let block = crate::sched::BLOCK_TOKENS as u32;
+        for window in [
+            4_096,
+            4_100,
+            5_000,
+            8_192,
+            8_193,
+            16_383,
+            16_384,
+            20_000,
+            u32::MAX,
+        ] {
+            let max_context = window.min(65_536);
+            for s in 2..=8 {
+                let blocks =
+                    super::seat_context(&metal, true, max_context, window, s, 1).div_ceil(block);
+                let fed = super::fed_slots(Backend::Metal, u64::from(blocks), window);
+                assert!(
+                    fed >= s,
+                    "{s} seats at {window}: {blocks} blocks feed {fed}"
+                );
+                let one_short = super::fed_slots(Backend::Metal, u64::from(blocks - 1), window);
+                assert!(
+                    one_short < s || max_context > s * super::seat_blocks(window) * block,
+                    "{s} seats at {window}: a block short still feeds {one_short}"
+                );
+            }
+        }
+        assert_eq!(
+            super::seat_context(&metal, true, 4_100, 4_100, 8, 1),
+            8 * 257 * 16
+        );
+        assert_eq!(super::fed_slots(Backend::Metal, 2_056, 4_100), 8);
+        assert_eq!(super::fed_slots(Backend::Metal, 2_050, 4_100), 7);
+    }
+
+    /// A seat holds at most one context: on the M5 24 GB with the DFlash drafter's reserve beside
+    /// q36 (7 Dec: the drafter load planned 2 slots at max_context 4096 when a slot was priced
+    /// 16,384 tokens, and a 4-chat bench decoded at most 2 chats a step), max_context 4096 keeps
+    /// at least 4 slots, and an agent's context keeps the old price.
+    #[test]
+    fn a_metal_hybrid_seat_is_priced_at_most_one_context() {
+        let c = m35b();
+        let (weights, slot, scratch) = (15_458u64 << 20, 85u64 << 20, 370u64 << 20);
+        let drafter = 1_000u64 << 20;
+        let experts = vec![381_681_664; 40];
+        let before = card(Backend::Metal, 19_060_000_000, DeviceProps::CAP_UNIFIED);
+        let slots = |max_context: u32| {
+            super::most_state_slots(8, 0, |s| {
+                let ctx = super::seat_context(&before, true, max_context, max_context, s, 1);
+                let reserve = scratch + drafter + u64::from(s) * slot;
+                host_expert_layers(
+                    &before,
+                    weights,
+                    &experts,
+                    &c,
+                    ctx,
+                    0.95,
+                    reserve,
+                    s,
+                    DType::F16,
+                )
+            })
+        };
+        // The old price, 16,384 tokens a slot whatever the context, planned 2 here.
+        assert_eq!(slots(16_384), 2);
+        assert_eq!(slots(32_768), 2);
+        assert!(slots(4_096) >= 4, "{}", slots(4_096));
     }
 
     /// The hybrid MoE target's KV floor at 2304 on the 5070 Ti: the measured per-chat peak for
@@ -1231,8 +1697,8 @@ mod tests {
         let c = m35b();
         let (before, ..) = target(1);
         let blocks = |b: &DeviceProps, c: &ModelConfig, ctx, seats| {
-            (super::pool_min(b, c, ctx, 0.85, seats) as f64 * f64::from(0.85f32)) as u64
-                / super::kv_block_bytes(c)
+            (super::pool_min(b, c, ctx, 0.85, seats, DType::F16) as f64 * f64::from(0.85f32)) as u64
+                / super::kv_block_bytes(c, DType::F16)
         };
         assert_eq!(blocks(&before, &c, 2304, 1), 144);
         assert_eq!(blocks(&before, &c, 2304, 4), 300);
@@ -1243,6 +1709,41 @@ mod tests {
         let metal = card(Backend::Metal, 8 << 30, DeviceProps::CAP_UNIFIED);
         assert_eq!(blocks(&metal, &c, 2304, 8), 144);
         assert_eq!(blocks(&before, &c, 16_384, 8), 1024);
+    }
+
+    /// The 5070 Ti W4@8 load whose free memory fell 150 MB after its weights: a hybrid's graphs
+    /// come out of its other seats' peak blocks, never out of one full context, and the streaming
+    /// pool still waits for every seat's peak.
+    #[test]
+    fn a_hybrids_graphs_come_before_its_other_seats_peaks() {
+        let c = m35b();
+        let before = card(Backend::Cuda, 15_631_122_432, DeviceProps::CAP_GRAPHS);
+        let (ctx, scratch, seats, f16) = (2560, 69 << 20, 4, DType::F16);
+        let (want, arena) = super::graph_need(&before, seats, true, false, 0);
+        let head = super::headroom(&before, &c, false);
+        let one = super::pool_min(&before, &c, ctx, 0.85, 1, f16);
+        let all = super::pool_min(&before, &c, ctx, 0.85, seats, f16);
+        assert!(want > 0 && one < all);
+        let plan = |free, stream| {
+            let (g, held, mapped) = (true, false, false);
+            fit(
+                &before, free, &c, ctx, 0.85, scratch, seats, g, held, mapped, stream, 0, f16,
+            )
+            .unwrap()
+        };
+        let free = head + scratch + one + arena + want;
+        let p = plan(free, 0);
+        assert_eq!((p.graph_bytes, p.graph_arena_bytes), (want, arena));
+        assert!(
+            u64::from(p.kv_blocks) >= u64::from(ctx).div_ceil(16),
+            "{p:?}"
+        );
+        // A byte less and the graphs give way to the one full context.
+        assert!(plan(free - 1, 0).graph_bytes < want);
+        let pool = 32 << 20;
+        assert_eq!(plan(free + pool, pool).stream_pool_bytes, 0);
+        let peaks = head + scratch + all + arena + want;
+        assert_eq!(plan(peaks + pool, pool).stream_pool_bytes, pool);
     }
 
     #[test]
@@ -1260,12 +1761,23 @@ mod tests {
         let plan = |b: Backend, free: u64, counts: &[u64]| {
             let d = card(b, free, 0);
             expert_residency(
-                &d, weights, &experts, counts, m, &c, 8192, 0.85, reserve, 0, 1,
+                &d,
+                weights,
+                &experts,
+                counts,
+                m,
+                &c,
+                8192,
+                0.85,
+                reserve,
+                0,
+                1,
+                DType::F16,
             )
         };
         let room = free
             - (512 << 20)
-            - super::pool_min(&card(Backend::Cuda, 0, 0), &c, 8192, 0.85, 1)
+            - super::pool_min(&card(Backend::Cuda, 0, 0), &c, 8192, 0.85, 1, DType::F16)
             - reserve;
         let fixed = weights - 48 * each + 3 * 256 * 48;
         let held = |r: &[Vec<u32>]| r.iter().map(|l| l.len() as u64).sum::<u64>() * (each / 256);
@@ -1310,7 +1822,18 @@ mod tests {
         };
         let routes = include_bytes!("../../../bench/routes/m13.experts");
         let h = larch_model::Histogram::parse(routes, 17_117_951_808, 40, 256).unwrap();
-        let left = resident_budget(&before, weights, &experts, &c, 2560, 0.85, reserve, 4).unwrap();
+        let left = resident_budget(
+            &before,
+            weights,
+            &experts,
+            &c,
+            2560,
+            0.85,
+            reserve,
+            4,
+            DType::F16,
+        )
+        .unwrap();
         let split = |r: &[Vec<u32>]| r.iter().filter(|l| l.len() < 256).count();
         let on_host = |r: &[Vec<u32>]| r.iter().map(|l| 256 - l.len()).sum::<usize>();
         let share = |r: &[Vec<u32>]| super::cold_pairs(r, &h.counts, m) / 320.0;
@@ -1376,7 +1899,18 @@ mod tests {
                     ffn: 512,
                 };
                 let r = expert_residency(
-                    &d, weights, &experts, &skew, m, &c, 8192, 0.85, reserve, charge, 1,
+                    &d,
+                    weights,
+                    &experts,
+                    &skew,
+                    m,
+                    &c,
+                    8192,
+                    0.85,
+                    reserve,
+                    charge,
+                    1,
+                    DType::F16,
                 )
                 .unwrap();
                 let held = r.iter().map(|l| l.len() as u64).sum::<u64>() * (each / e);
@@ -1385,7 +1919,7 @@ mod tests {
                 let gaps = tensors * 31 + (16 << 10);
                 let taken = weights - 48 * each + gaps + 3 * 256 * 48 + held;
                 let free = d.vram_free - taken - reserve - log - stream;
-                let need = super::serving_need(&d, &c, 8192, 0.85, 0, false, 1);
+                let need = super::serving_need(&d, &c, 8192, 0.85, 0, false, 1, DType::F16);
                 assert!(free >= need, "{dynamic} {step}: {free} < {need}");
             }
         }
@@ -1404,11 +1938,21 @@ mod tests {
         let headroom = super::headroom(&card(Backend::Cuda, 0, 0), &c, true);
         let free = weights
             + headroom
-            + super::pool_min(&card(Backend::Cuda, 0, 0), &c, 8192, 0.85, 1)
+            + super::pool_min(&card(Backend::Cuda, 0, 0), &c, 8192, 0.85, 1, DType::F16)
             + reserve;
         let d = card(Backend::Cuda, free, 0);
         assert_eq!(
-            host_expert_layers(&d, weights, &experts, &c, 8192, 0.85, reserve, 1),
+            host_expert_layers(
+                &d,
+                weights,
+                &experts,
+                &c,
+                8192,
+                0.85,
+                reserve,
+                1,
+                DType::F16
+            ),
             0
         );
         let m = MoeCfg {
@@ -1417,7 +1961,18 @@ mod tests {
             ffn: 512,
         };
         let plan = expert_residency(
-            &d, weights, &experts, &counts, m, &c, 8192, 0.85, reserve, charge, 1,
+            &d,
+            weights,
+            &experts,
+            &counts,
+            m,
+            &c,
+            8192,
+            0.85,
+            reserve,
+            charge,
+            1,
+            DType::F16,
         );
         assert_eq!(plan, None);
     }
@@ -1436,11 +1991,22 @@ mod tests {
         let reserve = 1 << 30;
         let plan = |free: u64, pool: u64| {
             let d = card(Backend::Cuda, free, 0);
-            host_expert_layers_with_pool(&d, weights, &experts, &c, 8192, 0.85, reserve, 1, pool)
+            host_expert_layers_with_pool(
+                &d,
+                weights,
+                &experts,
+                &c,
+                8192,
+                0.85,
+                reserve,
+                1,
+                pool,
+                DType::F16,
+            )
         };
         let resident = weights
             + super::DISCRETE_HEADROOM
-            + super::pool_min(&card(Backend::Cuda, 0, 0), &c, 8192, 0.85, 1)
+            + super::pool_min(&card(Backend::Cuda, 0, 0), &c, 8192, 0.85, 1, DType::F16)
             + reserve;
         assert_eq!(plan(resident, 0), 0);
         assert_eq!(plan(resident, POOL), 0, "resident: no pool");
@@ -1476,6 +2042,7 @@ mod tests {
                 8,
                 None,
                 tokens,
+                DType::F16,
             )
         };
         // 131,072 tokens of context, 16,384 of them a turn's: the longest document.
@@ -1503,6 +2070,27 @@ mod tests {
         assert_eq!(document_context(u32::MAX - 16_384, &c), 131_072);
         c.ctx_train = 40_960;
         assert_eq!(document_context(126_976, &c), 40_960);
+        // A model trained past 131,072 still stops there: no documents run has gone further.
+        c.ctx_train = 262_144;
+        assert_eq!(document_context(u32::MAX - 16_384, &c), 131_072);
+    }
+
+    /// A context left to the load grows to the model's own, but on CUDA and HIP to 32,768 at most.
+    #[test]
+    fn a_grown_context_stops_at_32k_on_cuda_and_hip() {
+        use super::grown_context;
+        let mut c = m8b();
+        c.ctx_train = 262_144;
+        for (backend, want) in [
+            (Backend::Cuda, 32_768),
+            (Backend::Hip, 32_768),
+            (Backend::Metal, 262_144),
+            (Backend::Cpu, 262_144),
+        ] {
+            assert_eq!(grown_context(&c, backend), want, "{backend:?}");
+        }
+        c.ctx_train = 16_384;
+        assert_eq!(grown_context(&c, Backend::Cuda), 16_384);
     }
 
     /// Where host experts prefill on the CPU, a document the plan could only hold with more host
@@ -1527,6 +2115,7 @@ mod tests {
                 8,
                 most,
                 tokens,
+                DType::F16,
             )
         };
         let roomy = plan(80 << 30, None, 100_000);
@@ -1563,6 +2152,7 @@ mod tests {
                 cap,
                 None,
                 100_000,
+                DType::F16,
             )
         };
         let roomy = plan(80 << 30, 8);
@@ -1594,6 +2184,7 @@ mod tests {
                 8,
                 None,
                 100_000,
+                DType::F16,
             )
         };
         let (offloaded, resident) = (plan(16, 1 << 30), plan(80, 1 << 30));
@@ -1622,6 +2213,7 @@ mod tests {
                 0.85,
                 reserve,
                 1,
+                DType::F16,
             )
         };
         // A 16 GiB card with 15.5 GB free: the rest of the model fits once n layers move, not n - 1.
@@ -1629,30 +2221,41 @@ mod tests {
         let n = plan(Backend::Cuda, free) as usize;
         let room = free
             - (512 << 20)
-            - super::pool_min(&card(Backend::Cuda, 0, 0), &c, 8192, 0.85, 1)
+            - super::pool_min(&card(Backend::Cuda, 0, 0), &c, 8192, 0.85, 1, DType::F16)
             - reserve;
         let left = |n: usize| weights - experts[..n].iter().sum::<u64>();
         assert!(n > 0 && left(n) <= room && left(n - 1) > room, "{n}");
         // Room for everything moves nothing; no room at all moves every layer.
         assert_eq!(plan(Backend::Cuda, 40_000_000_000), 0);
         assert_eq!(plan(Backend::Cuda, 1 << 30), 48);
-        // On Metal the whole model maps the file and needs only the 5 % headroom; a byte past
+        // On Metal the whole model maps the file and needs only the 4 % headroom; a byte past
         // that leaves the mapped plan, and its 15 % moves layers.
         let mut moe = c.clone();
         moe.arch = larch_model::Arch::Qwen35Moe;
         let m5 = |free| {
             let mut d = card(Backend::Metal, free, DeviceProps::CAP_UNIFIED);
             d.vram_total = 20_000_000_000;
-            host_expert_layers(&d, weights, &experts, &moe, 8192, 0.85, reserve, 1)
+            host_expert_layers(
+                &d,
+                weights,
+                &experts,
+                &moe,
+                8192,
+                0.85,
+                reserve,
+                1,
+                DType::F16,
+            )
         };
         let fits = weights
-            + 1_000_000_000
+            + 800_000_000
             + super::pool_min(
                 &card(Backend::Metal, 0, DeviceProps::CAP_UNIFIED),
                 &moe,
                 8192,
                 0.85,
                 1,
+                DType::F16,
             )
             + reserve;
         assert_eq!(m5(fits), 0);
@@ -1671,6 +2274,7 @@ mod tests {
                 0.85,
                 reserve,
                 1,
+                DType::F16,
             )
         };
         assert!(
@@ -1690,7 +2294,8 @@ mod tests {
                 8192,
                 0.85,
                 0,
-                1
+                1,
+                DType::F16
             ),
             0
         );
@@ -1733,6 +2338,7 @@ mod tests {
                 mapped,
                 0,
                 0,
+                DType::F16,
             );
             p.unwrap().graph_bytes
         };
@@ -1791,6 +2397,7 @@ mod tests {
                     false,
                     0,
                     0,
+                    DType::F16,
                 )
                 .unwrap();
                 let expected = if !capable {
@@ -1868,6 +2475,7 @@ mod tests {
             false,
             0,
             0,
+            DType::F16,
         )
         .unwrap();
         let metadata = graph_reserve(Backend::Cuda, 16, 0)
@@ -1875,6 +2483,50 @@ mod tests {
         let available = before.vram_free - (512 << 20) - (34 << 20) - metadata - (64 << 20);
         let expected = (available as f64 * f64::from(0.85_f32)) as u64 / p.kv_block_bytes;
         assert_eq!(u64::from(p.kv_blocks), expected);
+    }
+
+    /// Q8_0 pages price a block at 34 bytes a 32 values: the 8B row's 128 KiB a token of f16 is 68 KiB,
+    /// so the same free memory holds 32 / 17 as many blocks, and a fraction 17 / 32 of the f16 one
+    /// holds the same blocks in 17 / 32 of the bytes (an A/B at a fixed block count).
+    #[test]
+    fn q8_0_pages_price_a_block_by_their_bytes() {
+        let c = m8b();
+        let (f16, q8) = (
+            super::kv_block_bytes(&c, DType::F16),
+            super::kv_block_bytes(&c, DType::Q8_0),
+        );
+        assert_eq!((f16, q8), (16 * (128 << 10), 16 * (68 << 10)));
+        let before = card(Backend::Metal, 24 << 30, DeviceProps::CAP_UNIFIED);
+        let plan = |kv, fraction| {
+            let free = before.vram_free - 5_027_783_488;
+            fit(
+                &before,
+                free,
+                &c,
+                8192,
+                fraction,
+                34 << 20,
+                4,
+                false,
+                false,
+                true,
+                0,
+                0,
+                kv,
+            )
+            .unwrap()
+        };
+        let (a, b) = (plan(DType::F16, 0.85), plan(DType::Q8_0, 0.85));
+        assert_eq!(b.kv_block_bytes, q8);
+        assert!(u64::from(b.kv_blocks) * 17 / 32 <= u64::from(a.kv_blocks) + 1);
+        assert!(u64::from(b.kv_blocks) * 17 / 32 + 1 >= u64::from(a.kv_blocks));
+        let same = plan(DType::Q8_0, 0.85 * 17.0 / 32.0);
+        assert!(
+            same.kv_blocks.abs_diff(a.kv_blocks) <= 1,
+            "{} vs {}",
+            same.kv_blocks,
+            a.kv_blocks
+        );
     }
 
     /// A held arena is outside `free` already (a reload after a capture): the refit keeps the same
@@ -1896,6 +2548,7 @@ mod tests {
             false,
             0,
             0,
+            DType::F16,
         )
         .unwrap();
         let held = fit(
@@ -1911,6 +2564,7 @@ mod tests {
             false,
             0,
             0,
+            DType::F16,
         )
         .unwrap();
         assert_eq!(
@@ -1947,6 +2601,7 @@ mod tests {
             false,
             0,
             0,
+            DType::F16,
         )
         .unwrap();
         assert_eq!(p.graph_bytes, 5 * GRAPH_BYTES);
@@ -1981,6 +2636,7 @@ mod tests {
             false,
             0,
             0,
+            DType::F16,
         )
         .unwrap();
         assert_eq!(p.graph_bytes, 0);
@@ -1999,6 +2655,7 @@ mod tests {
             false,
             0,
             0,
+            DType::F16,
         )
         .unwrap();
         assert_eq!(p.graph_bytes, GRAPH_BYTES);
@@ -2017,6 +2674,7 @@ mod tests {
             false,
             0,
             0,
+            DType::F16,
         ) {
             Err(LoadError::DoesNotFit { need, have }) => assert_eq!(need, have + 1),
             other => panic!("even the eager context must fit its real budget: {other:?}"),
@@ -2043,6 +2701,7 @@ mod tests {
                 false,
                 want,
                 0,
+                DType::F16,
             )
             .unwrap()
         };
@@ -2083,6 +2742,7 @@ mod tests {
             false,
             0,
             0,
+            DType::F16,
         )
         .unwrap();
         assert_eq!(p.graph_bytes, 12 * GRAPH_BYTES);
@@ -2110,6 +2770,7 @@ mod tests {
             false,
             0,
             0,
+            DType::F16,
         ) {
             Err(LoadError::DoesNotFit { need, have }) => {
                 assert!(need > have && have == before.vram_free, "{need} {have}")
@@ -2140,6 +2801,7 @@ mod tests {
             false,
             0,
             0,
+            DType::F16,
         ) {
             Err(LoadError::DoesNotFit { need, have }) => assert!(need > have, "{need} {have}"),
             r => panic!("{r:?}"),
@@ -2154,7 +2816,7 @@ mod tests {
             before in 0u64..(64 << 30),
             took in 0u64..(32 << 30),
             scratch in 0u64..(1 << 30),
-            ctx in 1u32..=131_072,
+            ctx in 1u32..=1_048_576,
             fraction in 0.30f32..=0.95,
             flags in 0u32..16,
             cpu in any::<bool>(),
@@ -2162,7 +2824,7 @@ mod tests {
         ) {
             let backend = if cpu { Backend::Cpu } else { Backend::Cuda };
             let d = card(backend, before, flags);
-            match fit(&d, before.saturating_sub(took), &m8b(), ctx, fraction, scratch, 16, true, false, false, pool, 0) {
+            match fit(&d, before.saturating_sub(took), &m8b(), ctx, fraction, scratch, 16, true, false, false, pool, 0, DType::F16) {
                 Ok(p) => {
                     if flags & DeviceProps::CAP_GRAPHS == 0 {
                         prop_assert_eq!(p.graph_bytes, 0);

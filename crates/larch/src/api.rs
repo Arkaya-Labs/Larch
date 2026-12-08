@@ -2,8 +2,6 @@
 
 use std::{
     collections::HashMap,
-    fs::File,
-    io::BufReader,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     path::{Path, PathBuf},
     sync::{
@@ -20,7 +18,9 @@ use larch_engine::{
 };
 use larch_model::projector::{ImagePixels, ProjectorConfig};
 use larch_model::vision::{Image, image_tokens};
-use larch_model::{ChatTemplate, Detokenizer, Message, ModelConfig, MoeCfg, Tokenizer, gguf::Gguf};
+use larch_model::{
+    ChatTemplate, Detokenizer, Message, ModelConfig, MoeCfg, Tokenizer, gguf::ModelFile,
+};
 use larch_records::{
     DeploymentSnapshot, Health, HealthState, KnobControl, RejectReason, RingHandle, knob_id,
 };
@@ -515,9 +515,8 @@ impl Larch {
     /// The tokenizer and template are read first, so a bad header fails before the weights load.
     pub fn load(opts: LoadOptions) -> Result<Self, LoadError> {
         let (tokenizer, template, moe) = {
-            let file = File::open(&opts.model).map_err(|_| LoadError::Io)?;
-            let len = file.metadata().map_err(|_| LoadError::Io)?.len();
-            let g = Gguf::read(BufReader::new(file), len)?; // dropped before the weights load
+            // Every part of a split model: its config reads tensors of any part.
+            let (_, g) = ModelFile::open(&opts.model)?; // dropped before the weights load
             let tokenizer = Tokenizer::from_gguf(&g)?;
             let template = ChatTemplate::from_gguf(&g, &tokenizer)?;
             let cfg = ModelConfig::from_gguf(&g)?;
@@ -656,7 +655,7 @@ impl Larch {
     /// stream (with [`GenParams::progress`], so it reports [`TextEvent::Prefilled`]) ends when the document is cached, and a
     /// stream dropped before then withdraws the part read. A document the plan cannot hold is
     /// `InvalidRequest(DOC_TOO_LONG)`, whose `document_fit(..).max_tokens` says how long one may
-    /// be (the longest pin is that, not the context's 131,072: a turn's room is kept out);
+    /// be (the longest pin is that, not the context's most: a turn's room is kept out);
     /// an engine without a prefix cache is `InvalidRequest(NO_PREFIX_CACHE)`. The pins held with
     /// [`TURN_ROOM`] must fit the KV pool: one that would pass that is
     /// `InvalidRequest(PINS_FULL)`; drop (after exporting) the pins the active chat no longer
