@@ -212,15 +212,15 @@ inline void dequant32_chunks(typename F::Payload w, typename F::Meta meta, ushor
 // depend on the other rows, on its place among them or on Rows. The chain is written as multiplies and adds, whose
 // order `reassociate(off)` keeps. Each thread loads the next group's payload while the group's FMAs run, and its meta
 // unit when the next group enters a new one, and reads the activations 16 bytes at a time (row_at(r) is 16-byte
-// aligned: rows of K a multiple of 32 halves in buffers bound 16-byte aligned). The planes of the tensor at w, plane1
+// aligned: rows of K a multiple of 32 halves in buffers bound 16-byte aligned). The planes of the tensor at `planes`, plane1
 // and meta at pl_layout's in-tile offsets: `column`'s tile is the tile_bytes = meta + units 64 meta bytes from tile
-// column / 64's start, w + (column / 64) tile_bytes.
+// column / 64's start, planes + (column / 64) tile_bytes.
 template <class F, ushort Rows, class RowAt>
-inline void column_dot_rows(RowAt row_at, uint rows, uint input_size, device const uchar *w, ulong plane1, ulong meta,
-                            uint column, uint g_begin, uint g_end, thread float (&sums)[Rows]) {
+inline void column_dot_rows(RowAt row_at, uint rows, uint input_size, device const uchar *planes, ulong plane1,
+                            ulong meta, uint column, uint g_begin, uint g_end, thread float (&sums)[Rows]) {
   const uint groups = input_size / 32, units = groups / F::MetaGroups;
   const uint plane_tile = column / PL_TILE_ROWS, plane_row = column % PL_TILE_ROWS;
-  device const uchar *tile = w + ulong(plane_tile) * (meta + ulong(units) * PL_TILE_ROWS * F::MetaBytes);
+  device const uchar *tile = planes + ulong(plane_tile) * (meta + ulong(units) * PL_TILE_ROWS * F::MetaBytes);
   device const uchar *tw0 = tile + ulong(plane_row) * F::P0;
   device const uchar *tw1 = tile + plane1 + ulong(plane_row) * F::P1;
   device const uchar *tmeta = tile + meta + ulong(plane_row) * F::MetaBytes;

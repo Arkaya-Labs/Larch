@@ -2441,9 +2441,10 @@ static const vv_ops table = {
     .qk_norm = qk_norm,
     .sample_prep = sample_prep,
     // ponytail: no Q2_K kernels; add them to the per-dtype kernels when a mixed-expert file must run on Metal.
-    // Planes dtypes reach the ops: mmvq_id, fused_moe_gate_up and fused_moe_down run them (moe_planes), the others
-    // refuse them (native_weights), all UNSUPPORTED without LARCH_METAL_EXPERT_PLANES's passes.
-    .no_weights = 1u << LARCH_Q2_K,
+    // Planes dtypes reach only mmvq_id, fused_moe_gate_up and fused_moe_down (moe_planes; UNSUPPORTED without
+    // LARCH_METAL_EXPERT_PLANES's passes); dispatch refuses them for every other op (native_weights checks again).
+    .no_weights = 1u << LARCH_Q2_K | VV_PLANES,
+    .expert_weights = VV_PLANES,
     .mmvq_verify = mmvq_verify,
     .mmvq_id = mmvq_id,
     .sigmoid_mul = sigmoid_mul,
