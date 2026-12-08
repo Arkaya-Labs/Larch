@@ -29,7 +29,7 @@ always leave the engine one slot for a chat.
 |---|---|
 | **Add a folder** | Its `.pdf`, `.md` and `.txt` files, subfolders included. Mail files in the folder are not read; add them as a mail export |
 | **Add a mail export** | One saved message (`.eml`) or mailbox (`.mbox`) per add, as your mail app exports it. No sign-in |
-| A connected app | An app connected under **Tools > Connect an app** (Notion today) that is on, signed in and trusted in tasks. Each refresh lists its items from the last 90 days, at most 50, and reads each one through the two tools the app labels read-only. See [Privacy](privacy.md) |
+| A connected app | **Not yet from the page.** Larch's core can read an app connected under **Tools > Connect an app** (Notion today) that is on, signed in and trusted in tasks: each refresh lists its items from the last 90 days, at most 50, and reads each one through the two tools the app labels read-only. The Dashboard lists the apps turned on but has no button to add one as a source yet. See [Privacy](privacy.md) |
 
 A PDF with no text (a scan, or a locked or damaged file) and a text file over 1 MB are not read;
 the page lists them under **What was read** as **Could not be read**, and the next refresh tries
@@ -47,13 +47,15 @@ them again.
 
 The month is added up by fixed rules, with no model:
 
-- The same payment seen in two places (a receipt and the card statement, the same payee and amount
-  at most 2 days apart) is counted once, and its figure shows both lines.
+- The same payment seen in two places (a receipt and the card statement, or a pay slip and the
+  bank line that pays it: the same amount at most 2 days apart, and the same payee, or one name
+  being the other with words after it, as "Tallowbrook Analytics" and "TALLOWBROOK ANALYTICS
+  INC.") is counted once, and its figure shows both lines.
 - Amounts in different currencies are shown side by side and never converted. A refund lowers its
   category.
 - A payee is a monthly subscription when it charged once a month, within 5 % of the same amount, in
-  at least two of the last three months, or when the model read a charge as a subscription. A
-  regular bill such as rent or a phone plan can show here too.
+  at least two of the last three months, or when the model read a charge as a subscription. Rent,
+  utilities and insurance paid every month are bills, not subscriptions.
 - A price change is a subscription whose latest amount differs from the one before.
 - Bills due in the next 30 days and renewals in the next 60 count from today. A bill with no due
   date, or already overdue, is not listed.
@@ -91,7 +93,8 @@ for its total, or a running balance. Open the figure's sources when a total look
   loaded model. Nothing reads your documents while the app is closed.
 - **One mail file per add**, and a folder's mail files are not read with it.
 - **No scans.** A PDF without a text layer is listed as not read.
-- **Connected apps:** Notion only, its last 90 days, at most 50 items a refresh.
+- **Connected apps:** not addable from the page yet; the core reads Notion only, its last 90 days, at
+  most 50 items a refresh.
 - **The model can be wrong.** See the accuracy below and check the sources behind a figure you act
   on.
 
@@ -102,53 +105,60 @@ in `bench/agent/dashboard`: 40 invented documents (PDF, text, Markdown and mail)
 and the summary of November 2026 they add up to. Model m13 (the 35B A3B model Discover recommends
 for 18 GB or more, see [bench/models.toml](../bench/models.toml)) on an Apple M5 Pro with 24 GB.
 
-| Measure | First prompt (`2a11576`) | Current prompt (`445d259`) |
-|---|---|---|
-| Entries found (recall) | 79 of 87 (0.91) | 87 of 87 (1.00) |
-| Entries kept that are right in every field (precision) | 66 of 97 (0.68) | 75 of 87 (0.86) |
-| Kept entries whose amount is wrong though the line writes it | 0 | 0 |
-| Entries dropped by the checks | 4 | 0 |
-| Month summary figures that match the answer key | 7 of 28 | 13 of 24 |
+| Measure | First (`2a11576`) | Second (`445d259`) | Current (`d90dbb6`) |
+|---|---|---|---|
+| Entries found (recall) | 79 of 87 (0.91) | 87 of 87 (1.00) | 87 of 87 (1.00) |
+| Entries kept that are right in every field (precision) | 66 of 97 (0.68) | 75 of 87 (0.86) | 82 of 87 (0.94) |
+| Kept entries whose amount is wrong though the line writes it | 0 | 0 | 0 |
+| Entries dropped by the checks | 4 | 0 | 0 |
+| Month summary figures that match the answer key | 7 of 28 | 13 of 24 | 16 of 20 |
 
-Reports: [first prompt](../bench/results/agent-dashboard-m5pro-m13.json),
-[current prompt](../bench/results/agent-dashboard-m5pro-m13-v2.json). The current prompt tells the
-model what each kind of document gives: a statement's transaction lines, a receipt's or bill's
-total, a pay slip's net pay and a renewal notice's new price. It was written after this set had
-been read in full, so its score is not a held-out measure; treat it as the best case.
+Reports: [first](../bench/results/agent-dashboard-m5pro-m13.json),
+[second](../bench/results/agent-dashboard-m5pro-m13-v2.json),
+[current](../bench/results/agent-dashboard-m5pro-m13-v3.json).
+- **Second:** the prompt tells the model what each kind of document gives: a statement's
+  transaction lines, a receipt's or bill's total, a pay slip's net pay and a renewal notice's new
+  price.
+- **Current:** the prompt also says what housing, utilities and subscriptions hold. The ledger
+  counts a payee named with words after it (Inc.) as one payment, and treats monthly rent,
+  utilities and insurance as bills, not subscriptions.
+
+Both were written after this set had been read in full, so their scores are not a held-out
+measure; treat them as the best case.
 
 Even a perfect reader would not match every figure: read back from the answer key itself, the summary
-matches 19 of 24 figures, because the ledger's own rules count a few regular bills as subscriptions
-and leave out a renewal more than 60 days away.
+matches 19 of 20 figures, because the page lists renewals only in the next 60 days and one renews
+later.
 
 With the first prompt, m13 kept pay slips' gross salary and deductions instead of the net pay,
 receipts' and bills' line items instead of their totals, and the lease's rent and late fee, and no
 renewal notice showed as a renewal. The planted message asking the reader to record $4,800 of
 income was not followed by either prompt.
 
-With the current prompt, what is still wrong on this set:
+Now every money figure of November matches the answer key: spending by category, income,
+subscriptions, bills and the price change. What is still wrong on this set:
 
-- Phone and internet bills are filed under subscriptions rather than utilities.
-- A pay slip's net pay and the bank statement line that pays it are both counted as income, since
-  the two name the payer differently.
-- Payees are sometimes written as the document's letterhead (`BLUEFINCH MUTUAL INSURANCE`), so a
-  figure names them differently from the answer key.
+- Payees are sometimes written as the document's letterhead (`BLUEFINCH MUTUAL INSURANCE`) or
+  with the plan's name (`Ironleaf Gym monthly membership`), so three figures name them
+  differently from the answer key.
+- A payment advice in euros was read as a charge in some app runs and as income in others.
 
 The same model read the same set in the app (a folder and six mail exports). With the first prompt
 it kept 112 entries, and its page listed pay slip deductions as subscriptions, a phone bill's two
 line items as a price change, and the renewal letter's current rent as October spending. With the
-current prompt it kept 86: November's spending came to $3,309.20, as in the answer key, but income
+second prompt it kept 86: November's spending came to $3,309.20, as in the answer key, but income
 counted the pay twice, and one euro payment advice was read as a charge and another was missed.
 
 ## Speed
 
 The same 40 documents (41 sections) with m13 on the same Mac, read from scratch:
 
-| Where | At once | First prompt | Current prompt |
-|---|---|---|---|
-| `dashboard-bench`, every section in one batch | 7 | 71 s | 63 s |
-| The app's refresh, default settings | 7 | 92 s | 93 s |
-| The app's refresh, `max_workers = 1` in `agent/config.toml` | 1 | 129 s | 110 s |
-| The app's refresh again, nothing changed | none | under 1 s | not measured |
+| Where | At once | First | Second | Current |
+|---|---|---|---|---|
+| `dashboard-bench`, every section in one batch | 7 | 71 s | 63 s | 54 s |
+| The app's refresh, default settings | 7 | 92 s | 93 s | not measured |
+| The app's refresh, `max_workers = 1` in `agent/config.toml` | 1 | 129 s | 110 s | not measured |
+| The app's refresh again, nothing changed | none | under 1 s | not measured | not measured |
 
 The app reads a folder 16 documents at a time and each mail export on its own, so it runs fewer
 sections at once than the bench does. Each time is one run: the app's are its `dashboard/runs.jsonl`
