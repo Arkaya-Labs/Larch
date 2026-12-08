@@ -52,7 +52,7 @@ void usage() {
   std::puts("  metal_perf st --device ORDINAL --format FORMAT|all --n COLS --k WIDTH --iterations COUNT");
   std::puts("  metal_perf dequant --device ORDINAL --format FORMAT --n ROWS --k WIDTH --iterations COUNT");
   std::puts("  metal_perf mmvq-id --device ORDINAL --format FORMAT --experts COUNT --rows ROWS --slots USED --n COLS "
-            "--k WIDTH --weighted 0|1 --iterations COUNT");
+            "--k WIDTH --weighted 0|1 --iterations COUNT [--pool P]");
   std::puts("  metal_perf repack-id --device ORDINAL --experts COUNT --rows ROWS --slots USED --n COLS --k WIDTH "
             "--weighted 0|1 --iterations COUNT   (Q3_K, k a multiple of 512: the repacked-expert prototype)");
   std::puts("  metal_perf affine-q3 --device ORDINAL --rows ROWS --n COLS --k WIDTH --iterations COUNT   (Q3_K, k a "
@@ -689,9 +689,13 @@ void run_st(const arguments& parsed) {
 
 // An MoE layer's expert matmul at decode or a small prefill: row r, slot j picks expert (r * slots + j) % experts,
 // so up to rows * slots experts are read. Weighted is the down projection: x per slot, out their weighted sum.
+// --pool P (default 0, the above): the rows of a check share experts as Splash's gguf-moe-benchmark "pooled"
+// routing draws them (dev/benchmarks/gguf_moe_benchmark.mm at 26e237f): per lane of 8 rows the experts are
+// shuffled and the first P form the lane's pool, from which each row picks `slots` distinct ones at random
+// (std::mt19937 seed 9). Splash uses P = 3 x top-k (24 for the 35B's top 8). The traffic counts distinct experts.
 void run_mmvq_id(const arguments& parsed) {
   require_only(parsed, {"--device", "--format", "--experts", "--rows", "--slots", "--n", "--k", "--weighted",
-                        "--iterations"});
+                        "--iterations", "--pool"});
   const uint64_t ordinal = bounded(parsed, "--device", 0, std::numeric_limits<int32_t>::max());
   const quant_format quant = format(required(parsed, "--format"));
   const uint64_t experts = bounded(parsed, "--experts", 1, 512);
@@ -709,8 +713,25 @@ void run_mmvq_id(const arguments& parsed) {
   const uint64_t pairs = product(rows, slots, "mmvq-id pairs");
   const uint64_t x_bytes = product(product(weighted ? pairs : rows, k, "mmvq-id x elements"), 2, "mmvq-id x bytes");
   const uint64_t out_bytes = product(product(weighted ? rows : pairs, n, "mmvq-id output elements"), 2, "out bytes");
+  const uint64_t pool = parsed.values.count("--pool") ? bounded(parsed, "--pool", 0, experts) : 0;
+  if (pool && pool < slots) fail("--pool must be 0 or at least --slots");
   std::vector<int32_t> ids(static_cast<size_t>(pairs));
-  for (uint64_t p = 0; p < pairs; ++p) ids[size_t(p)] = int32_t(p % experts);
+  if (!pool) {
+    for (uint64_t p = 0; p < pairs; ++p) ids[size_t(p)] = int32_t(p % experts);
+  } else {
+    std::mt19937 local(9);
+    std::vector<int32_t> order(static_cast<size_t>(experts));
+    for (uint64_t e = 0; e < experts; ++e) order[size_t(e)] = int32_t(e);
+    for (uint64_t r = 0; r < rows; ++r) {
+      if (r % 8 == 0) std::shuffle(order.begin(), order.end(), local);
+      std::vector<int32_t> candidates(order.begin(), order.begin() + int64_t(pool));
+      std::shuffle(candidates.begin(), candidates.end(), local);
+      for (uint64_t j = 0; j < slots; ++j) ids[size_t(r * slots + j)] = candidates[size_t(j)];
+    }
+  }
+  std::vector<int32_t> seen(ids);
+  std::sort(seen.begin(), seen.end());
+  const uint64_t distinct = uint64_t(std::unique(seen.begin(), seen.end()) - seen.begin());
   const std::vector<float> weights(static_cast<size_t>(pairs), 1.0f / float(slots));
   session run(ordinal);
   larch_buffer* w_buffer = run.allocate(weight_bytes, "mmvq-id weights");
@@ -743,13 +764,14 @@ void run_mmvq_id(const arguments& parsed) {
       check(larch_mmvq_id(run.stream, &weight, &activation, &chosen, nullptr, wt, &output), run.device,
             "larch_mmvq_id");
   });
-  const uint64_t read = product(product(std::min(pairs, experts), expert_bytes, "read bytes"), iterations, "traffic");
+  const uint64_t read = product(product(distinct, expert_bytes, "read bytes"), iterations, "traffic");
   std::printf("mode=mmvq-id device=%llu format=%s experts=%llu rows=%llu slots=%llu n=%llu k=%llu weighted=%d "
-              "iterations=%llu gpu_ns=%llu us_per_call=%.3f expert_gbps=%.6f\n",
+              "pool=%llu distinct=%llu iterations=%llu gpu_ns=%llu us_per_call=%.3f expert_gbps=%.6f\n",
               static_cast<unsigned long long>(ordinal), required(parsed, "--format").c_str(),
               static_cast<unsigned long long>(experts), static_cast<unsigned long long>(rows),
               static_cast<unsigned long long>(slots), static_cast<unsigned long long>(n),
-              static_cast<unsigned long long>(k), int(weighted), static_cast<unsigned long long>(iterations),
+              static_cast<unsigned long long>(k), int(weighted), static_cast<unsigned long long>(pool),
+              static_cast<unsigned long long>(distinct), static_cast<unsigned long long>(iterations),
               static_cast<unsigned long long>(elapsed_ns), double(elapsed_ns) / 1e3 / double(iterations),
               bytes_per_ns(read, elapsed_ns));
 }
