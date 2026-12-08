@@ -107,6 +107,102 @@
     },
     "reference_backend": "CUDA"
   },
+  "m15": {
+    "bound": 0.43417031809966344,
+    "bound_rule": "1.5 x max over pairs of the p99 (nearest rank) over positions",
+    "gate": "per backend and mode: top-1 >= 0.99 on positions whose reference gap exceeds the margin, and mean KL over all positions <= bound",
+    "kl": "per position, KL(p_ref || q) over the reference top 64 plus one bucket for the rest; an id outside q's top 64 takes q's 64th logprob (a lower bound on that term)",
+    "llama_cpp": "b12723 (abca69200)",
+    "margin": 3.3739013075828552,
+    "margin_rule": "largest reference top-1/top-2 gap (nats) at which any pair's top-1 differs",
+    "model_sha256": "e64276656f072e9b2197a61723667cbdb71da66a716ffd966e572c21088f3cd3",
+    "pairs": [
+      {
+        "backend": "CPU",
+        "device": "CPU",
+        "dump_sha256": "d685f61280298e124cbc8138c060661b3af8c9aeee7eb11307272b0dc104aaf3",
+        "flip_gap": 3.3739013075828552,
+        "max_kl": 2.9042661166818178,
+        "mean_kl": 0.02578762881865824,
+        "n_batch": 512,
+        "n_ubatch": 512,
+        "p99_kl": 0.289446878733109,
+        "positions": 24861,
+        "top1": 0.8989582076344476
+      },
+      {
+        "backend": "MTL",
+        "device": "MTL0",
+        "dump_sha256": "6a67649ca3aae279f2bf9c12151063c47ab51c6ca720889b4cc20dd4674aac38",
+        "flip_gap": 0.6308956146240234,
+        "max_kl": 0.25845146179860107,
+        "mean_kl": 6.197385960480908e-05,
+        "n_batch": 64,
+        "n_ubatch": 64,
+        "p99_kl": 7.06075643718545e-11,
+        "positions": 24861,
+        "top1": 0.9997184344957967
+      }
+    ],
+    "prompts": 100,
+    "prompts_sha256": "62c3cf44864a48b302d417bd28e821cb8d92c1877ea438106e416dd61ab0f3c2",
+    "reference": {
+      "backend": "MTL",
+      "device": "MTL0",
+      "dump_sha256": "2a2a5dbb2e7a92cf2e4675d9cb684b515ece2a5387e1ec73a8108848e918b9fb",
+      "n_batch": 32,
+      "n_ubatch": 32
+    },
+    "reference_backend": "MTL"
+  },
+  "m16": {
+    "bound": 0.43053058529498744,
+    "bound_rule": "1.5 x max over pairs of the p99 (nearest rank) over positions",
+    "gate": "per backend and mode: top-1 >= 0.99 on positions whose reference gap exceeds the margin, and mean KL over all positions <= bound",
+    "kl": "per position, KL(p_ref || q) over the reference top 64 plus one bucket for the rest; an id outside q's top 64 takes q's 64th logprob (a lower bound on that term)",
+    "llama_cpp": "b12723 (abca69200)",
+    "margin": 3.3369141221046448,
+    "margin_rule": "largest reference top-1/top-2 gap (nats) at which any pair's top-1 differs",
+    "model_sha256": "78fcedcf93c5d1bfe83e225513b71392bb52259be0eaa5f8899c856a2e5834ae",
+    "pairs": [
+      {
+        "backend": "CPU",
+        "device": "CPU",
+        "dump_sha256": "329b442645ec224f6269aefe63cfa95298be6cfde4719a4cd4fc3ebb84fcdcdb",
+        "flip_gap": 3.3369141221046448,
+        "max_kl": 2.9048107634234035,
+        "mean_kl": 0.025925862083425764,
+        "n_batch": 512,
+        "n_ubatch": 512,
+        "p99_kl": 0.2870203901966583,
+        "positions": 24861,
+        "top1": 0.8963034471662443
+      },
+      {
+        "backend": "MTL",
+        "device": "MTL0",
+        "dump_sha256": "60fccf8d661e486ba602e444031fa730fd9213739ce20ab05d8224dfff66f1e0",
+        "flip_gap": 0.6657067537307739,
+        "max_kl": 0.2580992616038562,
+        "mean_kl": 6.22149826034044e-05,
+        "n_batch": 64,
+        "n_ubatch": 64,
+        "p99_kl": 7.535750526884892e-11,
+        "positions": 24861,
+        "top1": 0.9997586581392542
+      }
+    ],
+    "prompts": 100,
+    "prompts_sha256": "62c3cf44864a48b302d417bd28e821cb8d92c1877ea438106e416dd61ab0f3c2",
+    "reference": {
+      "backend": "MTL",
+      "device": "MTL0",
+      "dump_sha256": "b3eee2d482161cc64fabbdcf8921589d1e18c31026e100ddd202b8cc3fa39e2a",
+      "n_batch": 32,
+      "n_ubatch": 32
+    },
+    "reference_backend": "MTL"
+  },
   "m2": {
     "bound": 0.022720053141737005,
     "bound_rule": "1.5 x max over pairs of the p99 (nearest rank) over positions",

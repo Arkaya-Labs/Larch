@@ -615,9 +615,14 @@ impl Convs {
             None if c.used == 0 => drop(self.list.swap_remove(at)),
             None => {}
         }
-        // Past the cap after a burst of parallel requests, the idle ones go: short ones first, so
-        // a main agent waiting out its sub-agents' side requests keeps its history, then the
-        // oldest.
+        self.prune();
+    }
+
+    /// Past the cap after a burst of parallel requests, the idle ones go: short ones first, so a
+    /// main agent waiting out its sub-agents' side requests keeps its history, then the oldest.
+    /// Run after each submit, and every second ([`serve`]): a burst's turns may all still run at
+    /// their last submit, and no later request may come.
+    fn prune(&mut self) {
         // ponytail: a conversation awaiting its tool results is not told apart here; the engine
         // reclaims its parked KV last. Track it here if a measured agent loses one to the cap.
         while self.list.len() > CONVERSATIONS
@@ -643,6 +648,7 @@ fn serve(server: &Server, listener: TcpListener) {
         s.spawn(|| {
             loop {
                 server.poll(&mut server.watch());
+                (server.convs.lock().unwrap_or_else(PoisonError::into_inner)).prune();
                 thread::sleep(Duration::from_secs(1));
             }
         });
@@ -3350,6 +3356,28 @@ mod tests {
         assert_eq!(prompt(json!({"reasoning_effort": "high"})), on);
     }
 
+    /// A prompt that ends with the template's generation prompt, thinking on or off, has its chat
+    /// history's length as its history end, however the client rendered it: a raw completion of
+    /// a rendered chat then saves a hybrid's checkpoint where its next turn can load it. Any other
+    /// prompt has none.
+    #[test]
+    fn a_rendered_prompt_has_its_history_end() {
+        let (larch, _) = tiny_model(larch_model::Arch::Llama);
+        let rt = &larch.runtime;
+        let user = [ToolMessage {
+            role: "user".into(),
+            content: "hi there".into(),
+            ..ToolMessage::default()
+        }];
+        for thinking in [None, Some(false)] {
+            let prompt = rt.encode_messages(&user, &[], thinking).unwrap();
+            let end = rt.history_len(&user, &[], thinking, &prompt);
+            assert!(end > 0 && (end as usize) < prompt.len(), "{thinking:?}");
+            assert_eq!(rt.history_end(&prompt), end, "{thinking:?}");
+        }
+        assert_eq!(rt.history_end(&rt.tokenizer.encode("hi there", false)), 0);
+    }
+
     #[test]
     fn a_completion_streams_the_think_block_its_prompt_opens() {
         let (larch, tokenizer) =
@@ -5291,6 +5319,33 @@ mod tests {
             convs.list.iter().all(|c| c.history[0] >= 3),
             "the oldest went"
         );
+    }
+
+    /// A burst past the cap whose turns all still run at their last submit trims back once they
+    /// end, with no later request.
+    #[test]
+    fn a_finished_burst_trims_back_to_the_cap() {
+        let (larch, _) = tiny_model(larch_model::Arch::Llama);
+        let mut convs = Convs::default();
+        let burst: Vec<_> = (0..CONVERSATIONS as u32 + 3)
+            .map(|i| convs.pick(&larch, &[i + 1, i + 1]))
+            .collect();
+        let p = GenParams {
+            max_tokens: 64,
+            ..GenParams::default()
+        };
+        let streams: Vec<_> = (burst.iter())
+            .map(|s| s.generate_tokens(vec![1, 2], 0, p.clone()).unwrap())
+            .collect();
+        for (i, session) in burst.iter().enumerate() {
+            convs.done(session, Some((session.id(), vec![i as u32])));
+        }
+        assert_eq!(convs.list.len(), CONVERSATIONS + 3, "running turns stay");
+        for stream in streams {
+            stream.for_each(drop);
+        }
+        convs.prune();
+        assert_eq!(convs.list.len(), CONVERSATIONS);
     }
 
     /// A main agent's conversation waits out its sub-agents' turns and their one-shot side

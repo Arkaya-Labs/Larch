@@ -317,7 +317,10 @@ pub struct Request {
     /// With `keep_kv` on a model with recurrent layers (Qwen 3.5): the prompt's chat history, which
     /// the session's next prompt repeats (the prompt without its generation prompt). The sequence
     /// parks with its state at this position, so the next turn runs on from there. 0, or a value
-    /// past the prompt, parks the state at the turn's end. Other models ignore it.
+    /// past the prompt, parks the state at the turn's end. A request that parks nothing (no
+    /// `keep_kv`) saves its prompt's checkpoint at the last block boundary up to it rather than
+    /// in its generation prompt, where the conversation's next prompt puts this turn's answer.
+    /// Other models ignore it.
     pub history_end: u32,
     /// When set, each token's `top` holds these ids with their exact full-vocabulary logprobs, in
     /// this order, in place of the most likely ones: System One's label scores. At most
@@ -1032,6 +1035,8 @@ pub(crate) struct Weights {
     pub(crate) ledger: Arc<Mutex<Ledger>>,
     /// The routed experts' shape; `None` for a dense model.
     pub(crate) moe: Option<MoeCfg>,
+    /// The file's architecture; `None` where larch does not run it.
+    pub(crate) arch: Option<larch_model::Arch>,
 }
 
 /// The loader's plan terms: the reserve beside the weights (LARCH_FIT_DIAGNOSTICS' ledger) and
@@ -1114,7 +1119,8 @@ impl Weights {
             *n = n.saturating_add(t.bytes);
         }
         let main = by_type.into_iter().max_by_key(|&(_, b)| b);
-        let (layers, moe) = ModelConfig::from_gguf(g).ok().map_or((0, None), |c| {
+        let c = ModelConfig::from_gguf(g).ok();
+        let (layers, moe) = c.as_ref().map_or((0, None), |c| {
             (c.n_layers, MoeCfg::from_gguf(g, c.arch).ok().flatten())
         });
         // The hybrid MoE target's built-in drafter (blk.40, nextn) is past the config's layers, and the load
@@ -1173,6 +1179,7 @@ impl Weights {
             graph_seats: Arc::default(),
             ledger: Arc::default(),
             moe,
+            arch: c.map(|c| c.arch),
         }
     }
 }
@@ -1193,6 +1200,7 @@ fn ggml_name(d: DType) -> &'static str {
         DType::Q5_0 => "Q5_0",
         DType::Q3K => "Q3_K",
         DType::Q2K => "Q2_K",
+        DType::Nvfp4 => "NVFP4",
     }
 }
 
@@ -1388,11 +1396,20 @@ pub fn start(mut opts: EngineOptions) -> Result<EngineHandle, LoadError> {
         opts.knob_overrides
             .insert(0, (knob_id::PREFILL_CHUNK_TOKENS, MOE_PREFILL_CHUNK));
     }
+    if weights.as_ref().and_then(|w| w.arch) == Some(larch_model::Arch::Inkling2Loop) {
+        opts.knob_overrides
+            .insert(0, (knob_id::PREFILL_CHUNK_TOKENS, INKLING_PREFILL_CHUNK));
+    }
     spawn(opts, load, weights)
 }
 
 /// `prefill_chunk_tokens` for a mixture-of-experts model (see [`start`]).
 const MOE_PREFILL_CHUNK: f64 = 2048.0;
+
+/// `prefill_chunk_tokens` for Inkling 2, whose scratch is about 440 KiB a row (m15): 128 rows take
+/// 59 MB of a 24 GB Mac's tight budget where the default scratch's 1,024 take 470. Its prefill
+/// time a row does not depend on the chunk (16-row slices: a 64-row chunk 658 ms, 28 Nov).
+const INKLING_PREFILL_CHUNK: f64 = 128.0;
 
 #[cfg(test)]
 type FakeProps = std::rc::Rc<dyn Fn(DeviceProps) -> DeviceProps>;
@@ -1464,6 +1481,42 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
         None => Weights::of(&header),
     };
     *weights.budget.lock().expect("load budget") = (opts.max_context, opts.kv_pool_fraction);
+    // Inkling 2 loads whole onto the device. Its state slots (the short convolutions and the window
+    // ring, about 194 MB a slot on m15) go to as many seats as leave the headroom, the serving scratch
+    // and one full context's pool, as the fit after the load counts them; it sizes the pool from what
+    // they leave.
+    // shortcut: no host experts, drafter or check spares (Inkling has none of them yet); plan them
+    // here when it gains them.
+    if c.arch == larch_model::Arch::Inkling2Loop {
+        let (seqs, budget) = (weights.seqs.clone(), weights.budget.clone());
+        let load: Loader = Box::new(move |dev: &Device, s: &Stream, rows| {
+            let props = |d| device_props(d).map_err(|e| LoadError::Backend(e.code()));
+            let mut m = larch_model::Inkling::load(&path, dev, s, rows)?;
+            m.alloc_state(s, 1)?;
+            let after = props(dev)?;
+            let (ctx, fraction) = *budget.lock().expect("load budget");
+            let scratch = fit::serving_scratch(&after, m.config(), None, rows, ctx);
+            // Inkling's KV pool is f16 (no q8 pages yet), as the fit priced it before the KV dtype.
+            let need = fit::serving_need(
+                &after,
+                m.config(),
+                ctx,
+                fraction,
+                scratch,
+                true,
+                1,
+                DType::F16,
+            );
+            let more = after.vram_free.saturating_sub(need) / m.slot_bytes().max(1);
+            let seats = u64::from(seqs.load(Ordering::Relaxed).max(1));
+            let slots = (1 + more).min(seats) as u32;
+            if slots > 1 {
+                m.alloc_state(s, slots)?;
+            }
+            Ok(Box::new(m) as Box<dyn Model>)
+        });
+        return Ok((load, Some(weights)));
+    }
     let (bytes, experts, host, budget, seqs, graph_seats, ledger) = (
         weights.bytes,
         weights.experts.clone(),

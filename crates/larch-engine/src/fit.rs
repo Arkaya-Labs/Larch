@@ -160,7 +160,8 @@ fn kv_block_bytes(c: &ModelConfig, kv: DType) -> u64 {
 /// load at 4 % shows memory pressure level 2 where llama.cpp's same load does not.
 fn headroom(before: &DeviceProps, c: &ModelConfig, mapped: bool) -> u64 {
     let unified = before.backend == Backend::Cpu || before.flags & DeviceProps::CAP_UNIFIED != 0;
-    let moe = c.arch == Arch::Qwen3Moe || c.arch.hybrid_moe();
+    // Inkling 2 is an MoE too, and Metal wraps its file as the transformer's.
+    let moe = c.arch == Arch::Qwen3Moe || c.arch.hybrid_moe() || c.arch == Arch::Inkling2Loop;
     if unified && before.backend == Backend::Metal && moe && mapped {
         before.vram_total / 25
     } else if unified && before.backend != Backend::Cpu && moe {

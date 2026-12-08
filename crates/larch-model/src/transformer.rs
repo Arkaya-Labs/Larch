@@ -1113,7 +1113,7 @@ pub struct Transformer {
 }
 
 /// Apple silicon's 16 KiB pages; a multiple of every smaller page, which wrap_host checks.
-const PAGE: u64 = 1 << 14;
+pub(crate) const PAGE: u64 = 1 << 14;
 
 /// Where `len` bytes holding the tensors `spans` (start, end) split into two buffers where one
 /// passes the device's buffer limit: the lower ends at the page after the last tensor that starts
@@ -1154,7 +1154,7 @@ type Wraps = (Buffer, Vec<(Buffer, u64)>);
 /// [`halves`]. A tensor at file offset `o` sits at `o - u` in the wrap that starts at `u`, the last
 /// that starts at or before it. `None` when a wrap still fails with Oom, the backend wraps nothing,
 /// or `gap` has no tensor on both sides: the upload decides.
-fn wrap_map(
+pub(crate) fn wrap_map(
     dev: &Device,
     map: &Mmap,
     spans: &[(u64, u64)],
@@ -1703,6 +1703,15 @@ impl Transformer {
         let len = file.len();
         let mut f = BufReader::new(file);
         let cfg = ModelConfig::from_gguf(&g)?;
+        // Inkling 2 has its own model (crate::Inkling).
+        if cfg.arch == Arch::Inkling2Loop {
+            return Err(LoadError::UnsupportedArch);
+        }
+        // NVFP4 weights need their `.scale` tensors, which only Inkling's loader applies: another
+        // architecture's NVFP4 file would load and give wrong logits, so it is refused.
+        if let Some(t) = g.tensors.iter().find(|t| t.ggml_type == gguf::NVFP4) {
+            return Err(LoadError::UnsupportedQuant(t.ggml_type));
+        }
         let mmvq_max_rows = mmvq_crossover(device_backend, cfg.d_model);
         let (d, hd, ffn, vocab) = (
             cfg.d_model as i64,
