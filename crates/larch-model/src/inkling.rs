@@ -215,6 +215,9 @@ impl InklingCfg {
             && c.weights_scale.is_finite()
             && c.softcap.is_finite()
             && c.softcap >= 0.0
+            // Every count then sits in a non-empty tensor the file bounds: at d_model 0 none would.
+            && c.d_model > 0
+            && heads > 0
             && kv_heads > 0
             && heads.is_multiple_of(kv_heads)
             && head_dim > 0
