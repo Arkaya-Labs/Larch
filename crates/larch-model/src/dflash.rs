@@ -1198,7 +1198,7 @@ impl DflashDrafter {
         head: &Tensor,
         asks: &[Ask],
     ) -> Result<Vec<BlockScores>, KError> {
-        if !self.rows_attend.load(Ordering::Relaxed) {
+        if span_attend() && !self.rows_attend.load(Ordering::Relaxed) {
             let refused = Cell::new(false);
             match self.pass_with(s, embed, head, asks, Some(&refused)) {
                 Err(KError::Unsupported) if refused.get() => {
@@ -1588,6 +1588,15 @@ fn cut_rows(trained: u32, v2: bool, asked: Option<u32>) -> u32 {
         (Some(n), true) => n.clamp(2, trained),
         _ => trained,
     }
+}
+
+/// LARCH_DRAFT_SPAN=0: a block's rows attend as decode rows (`attn_decode`), as on a backend that
+/// refuses spans, not as one `larch_attn` span. A measuring switch: the span's shared K and V reads
+/// changed the kept guesses on the M5 (8 Dec: 2.27 a round against 2.63), so a run can tell the
+/// draft's part from the check rows' (`LARCH_CHECK_SPAN`).
+fn span_attend() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARCH_DRAFT_SPAN").is_ok_and(|v| v == "0"))
 }
 
 fn draft_tile() -> bool {

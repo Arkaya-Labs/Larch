@@ -4761,9 +4761,13 @@ impl Transformer {
     /// The split count of a check step's spans: decode's with exact checks, so each row is its
     /// one-row decode (larch.h's verify contract); else 0, where a span's rows may share K and V
     /// reads (Metal's vv_attn_span). A row a threadgroup took 1.73 ms more at 8 rows than at 1 in
-    /// an M5 check step, Splash's shared reads 0.08 ms (profiled, 8 Dec).
+    /// an M5 check step, Splash's shared reads 0.08 ms (profiled, 8 Dec). LARCH_CHECK_SPAN=0, a
+    /// measuring switch, keeps decode's splits without exact checks (see dflash.rs span_attend).
     fn span_splits(&self, b: &StepBatch) -> u32 {
-        match self.exact_checks {
+        static SHARED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let shared =
+            *SHARED.get_or_init(|| !std::env::var("LARCH_CHECK_SPAN").is_ok_and(|v| v == "0"));
+        match self.exact_checks || !shared {
             true => b.attn_splits,
             false => 0,
         }
