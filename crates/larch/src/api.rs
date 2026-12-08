@@ -220,6 +220,9 @@ pub(crate) struct Runtime {
     pub prepared: Mutex<Vec<([u8; 32], Arc<ImagePixels>)>>,
     /// Milliseconds the last model load or reload took; 0 before one was measured.
     pub load_ms: AtomicU64,
+    /// The template's generation prompts, thinking on and off, as tokens, longest first
+    /// ([`Runtime::history_end`]); built on the first request.
+    pub generation: OnceLock<Vec<Vec<u32>>>,
 }
 
 /// The images [`Runtime::prepared`] keeps: a message carries at most 8, and one is about 8 MB.
@@ -376,6 +379,37 @@ impl Runtime {
             .map_or(0, |h| h.len() as u32)
     }
 
+    /// The length of `prompt` without the template's generation prompt (thinking on or off) when
+    /// it ends with one, else 0: the chat history the conversation's next prompt repeats, however
+    /// a client rendered it (`Request::history_end`). A raw completion of a rendered chat saves a
+    /// hybrid model's checkpoint by there, where the next turn can load it.
+    pub fn history_end(&self, prompt: &[u32]) -> u32 {
+        let generation = self.generation.get_or_init(|| {
+            let probe = [ToolMessage {
+                role: "user".into(),
+                content: "hi".into(),
+                ..ToolMessage::default()
+            }];
+            let suffix = |thinking| {
+                let render = |generation| {
+                    (self.template)
+                        .render_tools_thinking(&probe, &[], generation, thinking)
+                        .ok()
+                };
+                let (full, history) = (render(true)?, render(false)?);
+                let suffix = full.strip_prefix(history.as_str())?;
+                Some(self.tokenizer.encode(suffix, false)).filter(|t| !t.is_empty())
+            };
+            let mut all: Vec<Vec<u32>> =
+                [None, Some(false)].into_iter().filter_map(suffix).collect();
+            all.sort_by_key(|t| std::cmp::Reverse(t.len()));
+            all
+        });
+        (generation.iter())
+            .find_map(|g| prompt.strip_suffix(&g[..]))
+            .map_or(0, |h| h.len() as u32)
+    }
+
     /// Whether `prompt` ends inside a `<think>` block it opened, as Qwen 3.5's generation prompt
     /// does: the reply then starts in the block.
     pub fn opens_thinking(&self, prompt: &[u32]) -> bool {
@@ -464,6 +498,7 @@ impl Runtime {
         };
         let cfg = self.knobs.effective();
         let value = |id: u16| cfg.values[id as usize] as f32;
+        let history_end = self.history_end(&prompt);
         Request {
             prompt,
             images: Vec::new(),
@@ -494,7 +529,7 @@ impl Runtime {
             prefix_cache: p.prefix_cache,
             shares_prefix: false,
             cache_namespace: p.cache_namespace,
-            history_end: 0,
+            history_end,
             score_ids: p.score_ids.clone(),
             activations: Vec::new(),
             activation_rows: Vec::new(),
@@ -549,6 +584,7 @@ impl Larch {
                 moe: None,
                 prepared: Mutex::new(Vec::new()),
                 load_ms: AtomicU64::new(0),
+                generation: OnceLock::new(),
             }),
         }
     }
