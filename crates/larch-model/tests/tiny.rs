@@ -1031,6 +1031,64 @@ fn split_layers_decode_their_cold_experts_in_place() {
     }
 }
 
+/// On CUDA (GPU 0): with `stream_rows` set, a split load's eager prompt chunk of at least that many
+/// rows reads its cold experts in place as its decode rows do, so no pair takes the host path, and
+/// gives the resident load's logits; a decode row beside the chunk keeps the bits it has alone. A
+/// chunk under the crossover keeps the host path. Skips without CUDA.
+#[test]
+fn a_split_prompt_chunk_reads_its_cold_experts_in_place() {
+    let cuda = larch_kernels::Device::open(0)
+        .ok()
+        .and_then(|d| d.props().ok())
+        .is_some_and(|p| p.backend == larch_kernels::Backend::Cuda);
+    if !cuda {
+        return;
+    }
+    let b = tiny::gguf(Arch::Qwen3Moe, 1);
+    let split = plan(&[&[0, 1], &[3]], false);
+    let gpu = |name: &str, p: Option<&ExpertPlan>, stream_rows| {
+        let place = Placement {
+            stream_rows,
+            ..Placement::default()
+        };
+        let loaded = load_by_on(&b, name, 0, |path, d, s| {
+            Transformer::load_planned(path, d, s, MAX_ROWS, place, p, false)
+        });
+        Rig::loaded(loaded.unwrap())
+    };
+    let prompt: Vec<i32> = (0..6).map(|i| (i * 37 + 11) % tiny::VOCAB as i32).collect();
+    let chunk = [5, 9, 2, 200, 31, 7, 64];
+    let mixed = |r: &mut Rig| {
+        r.clear_kv();
+        for (i, &t) in prompt[..5].iter().enumerate() {
+            r.step(&[Some((t, i as i32, &TABLE_A))], &[], &[0]);
+        }
+        let alone = r.step(&[Some((prompt[5], 5, &TABLE_A))], &[], &[0]);
+        let decode = [Some((prompt[5], 5, &TABLE_A[..]))];
+        let beside = r.step(&decode, &[(&chunk, 0, &TABLE_B)], &[0, 7]);
+        (alone, beside)
+    };
+    let resident = mixed(&mut gpu("prompt-resident", None, 0)).1;
+    let mut sp = gpu("prompt-split", Some(&split), 3);
+    let (alone, beside) = mixed(&mut sp);
+    assert_eq!(beside[..V], alone[..], "a decode row beside a prompt chunk");
+    close("an in-place prompt chunk", &resident[V..], &beside[V..]);
+    assert_eq!(
+        sp.model.expert_hits(),
+        Some((0, 0)),
+        "no pair on the host path"
+    );
+    let mut few = gpu("prompt-split-few", Some(&split), 8);
+    let (alone, beside) = mixed(&mut few);
+    assert_eq!(beside[..V], alone[..], "under the crossover");
+    let (hits, misses) = few.model.expert_hits().unwrap();
+    assert_eq!(
+        hits + misses,
+        7 * 2 * 2,
+        "under the crossover, the host path"
+    );
+}
+
 #[test]
 fn tensor_slot_prefill_is_bit_identical_at_64_and_512_rows() {
     // Child processes isolate the slot setting from parallel tests in this binary.

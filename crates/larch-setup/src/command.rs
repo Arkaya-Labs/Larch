@@ -6,6 +6,11 @@ use std::{
     sync::mpsc,
     time::{Duration, Instant},
 };
+/// CREATE_NO_WINDOW: a console program started with it gets a hidden console, which the programs it
+/// starts share. Never combine it with DETACHED_PROCESS: Windows then ignores it, the program has no
+/// console, and each console program it starts opens a window of its own.
+#[cfg(windows)]
+pub const NO_WINDOW: u32 = 0x0800_0000;
 /// A missing tool and an unfinished tool are distinct from a reported failure.
 #[derive(Debug)]
 pub enum Output {
@@ -45,9 +50,9 @@ pub fn run(command: &mut Command, timeout: Duration) -> Result<Output> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        // CREATE_NO_WINDOW: under the installer window this process has no console, so a console
-        // tool (PowerShell, the self-tested larch) would otherwise flash one of its own.
-        command.creation_flags(0x0800_0000);
+        // Under the installer window this process has no console, so a console tool (PowerShell,
+        // the self-tested larch) would otherwise flash one of its own.
+        command.creation_flags(NO_WINDOW);
     }
     let mut child = match command
         .stdin(Stdio::null())
@@ -119,5 +124,47 @@ pub fn text(program: &str, args: &[&str]) -> Result<Option<String>> {
             ..
         } => Ok(Some(stdout)),
         _ => Ok(None),
+    }
+}
+/// Runs the `cmd.exe` commands `script` about two seconds from now, once this process has exited,
+/// for files Windows will not remove while their program runs. Values reach `script` only through
+/// the environment variables in `vars`, never by interpolation.
+#[cfg(windows)]
+pub fn after_exit(script: &str, vars: &[(&str, &std::ffi::OsStr)]) -> io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    Command::new("cmd.exe")
+        .args(["/d", "/v:off", "/c"])
+        // Verbatim: std's argument quoting escapes `"` as `\"`, which cmd does not undo, so a
+        // quoted path would reach del and rmdir with stray backslashes.
+        .raw_arg(format!("ping -n 3 127.0.0.1 >nul & {script}"))
+        .envs(vars.iter().copied())
+        .creation_flags(NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(drop)
+}
+#[cfg(all(test, windows))]
+mod tests {
+    /// The scheduled script runs and reaches a quoted path with a space in it.
+    #[test]
+    fn after_exit_removes_a_quoted_path() {
+        let dir = std::env::temp_dir().join(format!("larch after exit {}", std::process::id()));
+        let file = dir.join("run copy.exe");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&file, b"x").unwrap();
+        super::after_exit(
+            "del /q \"%LARCH_TEST_FILE%\"",
+            &[("LARCH_TEST_FILE", file.as_os_str())],
+        )
+        .unwrap();
+        let start = std::time::Instant::now();
+        while file.exists() && start.elapsed() < std::time::Duration::from_secs(30) {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        let removed = !file.exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(removed, "the script did not remove {}", file.display());
     }
 }

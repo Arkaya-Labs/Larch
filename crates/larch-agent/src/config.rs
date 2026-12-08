@@ -21,8 +21,8 @@ use crate::{
 /// The keys, as an error lists them.
 const KEYS: &str = "tool_format, git_tools, allowed, mcp_allow, max_workers, docs_workers, \
 docs_window, docs_keep_ready, docs_cache_bytes, web_pages, web_reader, research_keep, paper_tokens, \
-doc_followups, followup_tokens, thinking_budget, answer_max_tokens, recall_hits, memory_keys, memory_capture, \
-router, router_margin, tool_grammar, \
+doc_followups, followup_tokens, thinking_budget, answer_max_tokens, recall_hits, memory_keys, memory_links, \
+memory_capture, router, router_margin, tool_grammar, \
 outside_pick, probe_low, probe_high, code_experts, code_verify, \
 brave_key, serper_key, tavily_key and exa_key";
 /// The most lines `recall_hits` lets a recall return.
@@ -95,6 +95,10 @@ pub struct Config {
     pub recall_hits: usize,
     /// Whether a model turn extracts key phrases from each daily note line of a chat.
     pub memory_keys: bool,
+    /// Whether the recall tool puts first the lines that mention someone the question names or a
+    /// role a line gives them ("my sister"), and lists all their lines for a query that only
+    /// names them ("everything about my sister"), `memory::Recall::links`.
+    pub memory_links: bool,
     /// Whether the loaded model reads each chat turn's user message in the background after the
     /// turn and saves the lasting facts in it (`memory::capture`).
     pub memory_capture: bool,
@@ -153,6 +157,9 @@ impl Default for Config {
             // ponytail: off until the memory bench shows recall with keys at least as good as
             // without on the Mac's models; then on
             memory_keys: false,
+            // ponytail: off until the 7B or 8B primary model passes G3 with it (the two 4 GB GPU
+            // models did, bench/agent/memory-links/README.md); then on
+            memory_links: false,
             memory_capture: true,
             // ponytail: off until the Mac's bench of off, logprob and probe picks the default
             router: router::Router::Off,
@@ -405,6 +412,9 @@ fn parse(text: &str) -> Result<Config, (usize, String)> {
             }
             "memory_keys" => {
                 config.memory_keys = value.as_bool().ok_or_else(|| wrong("true or false"))?
+            }
+            "memory_links" => {
+                config.memory_links = value.as_bool().ok_or_else(|| wrong("true or false"))?
             }
             "code_experts" => {
                 config.code_experts = value.as_bool().ok_or_else(|| wrong("true or false"))?

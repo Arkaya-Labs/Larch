@@ -1,0 +1,334 @@
+[
+ {
+  "id": "ps01",
+  "kind": "single",
+  "question": "What time is my husband's flight?",
+  "value": "18:40",
+  "answers": [
+   "daily/2026-03-04.md:1"
+  ]
+ },
+ {
+  "id": "ps02",
+  "kind": "single",
+  "question": "When is my husband's dentist appointment?",
+  "value": "3 April",
+  "answers": [
+   "daily/2026-02-27.md:1"
+  ]
+ },
+ {
+  "id": "ps03",
+  "kind": "single",
+  "question": "Where do I collect my husband's reading glasses?",
+  "value": "Wardle Opticians",
+  "answers": [
+   "daily/2026-02-11.md:1"
+  ]
+ },
+ {
+  "id": "ps04",
+  "kind": "single",
+  "question": "which train does my husband take in the morning",
+  "value": "07:52",
+  "answers": [
+   "facts/commute.md:7"
+  ]
+ },
+ {
+  "id": "ps05",
+  "kind": "single",
+  "question": "When is our anniversary dinner?",
+  "value": "22 March",
+  "answers": [
+   "facts/anniversary.md:7"
+  ]
+ },
+ {
+  "id": "ps06",
+  "kind": "single",
+  "question": "What is my sister's new mobile number?",
+  "value": "07700 900731",
+  "answers": [
+   "daily/2026-03-04.md:2"
+  ]
+ },
+ {
+  "id": "ps07",
+  "kind": "single",
+  "question": "when does my sister's coach get in",
+  "value": "11:05",
+  "answers": [
+   "daily/2026-03-07.md:1"
+  ]
+ },
+ {
+  "id": "pt01",
+  "kind": "single",
+  "question": "when is the electricity bill due",
+  "value": "28th",
+  "answers": [
+   "facts/electricity-bill.md:7"
+  ]
+ },
+ {
+  "id": "pt02",
+  "kind": "single",
+  "question": "when will my passport expire",
+  "value": "June",
+  "answers": [
+   "facts/passport.md:7"
+  ]
+ },
+ {
+  "id": "pt03",
+  "kind": "single",
+  "question": "What is the router password?",
+  "value": "sticker",
+  "answers": [
+   "facts/router-password.md:7"
+  ]
+ },
+ {
+  "id": "pt04",
+  "kind": "single",
+  "question": "what's bill's mobile number",
+  "value": "07700 900245",
+  "answers": [
+   "facts/bill-mobile.md:7"
+  ]
+ },
+ {
+  "id": "pt05",
+  "kind": "single",
+  "question": "what did tom say about my router",
+  "value": "problem",
+  "answers": [
+   "daily/2026-02-26.md:1"
+  ]
+ },
+ {
+  "id": "pt06",
+  "kind": "single",
+  "question": "Who is my dentist?",
+  "value": "Sato",
+  "answers": [
+   "facts/dentist.md:7"
+  ]
+ },
+ {
+  "id": "po01",
+  "kind": "single",
+  "question": "which night does the green bin go out",
+  "value": "Wednesday",
+  "answers": [
+   "facts/green-bin.md:7"
+  ]
+ },
+ {
+  "id": "po02",
+  "kind": "single",
+  "question": "When is the car's MOT due?",
+  "value": "30 April",
+  "answers": [
+   "daily/2026-02-05.md:1"
+  ]
+ },
+ {
+  "id": "po03",
+  "kind": "single",
+  "question": "When are Ada's piano lessons?",
+  "value": "Mondays",
+  "answers": [
+   "facts/ada-piano.md:7"
+  ]
+ },
+ {
+  "id": "po04",
+  "kind": "single",
+  "question": "Which swim club is Felix in?",
+  "value": "Kirkstall Otters",
+  "answers": [
+   "facts/felix-swim.md:7"
+  ]
+ },
+ {
+  "id": "po05",
+  "kind": "single",
+  "question": "When is the boiler service?",
+  "value": "17 March",
+  "answers": [
+   "daily/2026-03-06.md:1"
+  ]
+ },
+ {
+  "id": "po06",
+  "kind": "single",
+  "question": "When are the library books due back?",
+  "value": "21 March",
+  "answers": [
+   "daily/2026-03-03.md:1"
+  ]
+ },
+ {
+  "id": "pa01",
+  "kind": "alias",
+  "question": "What can't my husband eat?",
+  "value": "shellfish",
+  "answers": [
+   "facts/matteo-shellfish.md:7"
+  ]
+ },
+ {
+  "id": "pa02",
+  "kind": "alias",
+  "question": "When was my husband born?",
+  "value": "9 November",
+  "answers": [
+   "facts/matteo-birthday.md:7"
+  ]
+ },
+ {
+  "id": "pa03",
+  "kind": "alias",
+  "question": "What new role did my husband land?",
+  "value": "associate director",
+  "answers": [
+   "daily/2026-01-15.md:1"
+  ]
+ },
+ {
+  "id": "pa04",
+  "kind": "alias",
+  "question": "When is my husband's football?",
+  "value": "Tuesdays",
+  "answers": [
+   "daily/2025-09-12.md:1"
+  ]
+ },
+ {
+  "id": "pa05",
+  "kind": "alias",
+  "question": "When is my husband's mother coming to stay?",
+  "value": "4 April",
+  "answers": [
+   "daily/2026-02-03.md:1"
+  ]
+ },
+ {
+  "id": "pa06",
+  "kind": "alias",
+  "question": "What is my sister's profession?",
+  "value": "midwife",
+  "answers": [
+   "facts/freya-midwife.md:7"
+  ]
+ },
+ {
+  "id": "pa07",
+  "kind": "alias",
+  "question": "When is my sister's wedding?",
+  "value": "12 September",
+  "answers": [
+   "daily/2025-11-01.md:1"
+  ]
+ },
+ {
+  "id": "pa08",
+  "kind": "alias",
+  "question": "What did my sister loan us?",
+  "value": "gazebo",
+  "answers": [
+   "daily/2025-10-18.md:1"
+  ]
+ },
+ {
+  "id": "pa09",
+  "kind": "alias",
+  "question": "When is my niece's birthday?",
+  "value": "18 May",
+  "answers": [
+   "facts/isla-six.md:7"
+  ]
+ },
+ {
+  "id": "pa10",
+  "kind": "alias",
+  "question": "Where is my sister's bachelorette party?",
+  "value": "Edinburgh",
+  "answers": [
+   "daily/2026-02-01.md:1"
+  ]
+ },
+ {
+  "id": "pb01",
+  "kind": "bridge",
+  "question": "What is the phone number of the man lending us his trailer?",
+  "value": "07700 900245",
+  "answers": [
+   "facts/bill-mobile.md:7"
+  ]
+ },
+ {
+  "id": "pb02",
+  "kind": "bridge",
+  "question": "Which city is the relative who lent us a gazebo in?",
+  "value": "Glasgow",
+  "answers": [
+   "facts/freya-sister.md:7"
+  ]
+ },
+ {
+  "id": "pb03",
+  "kind": "bridge",
+  "question": "Where is the gig of the friend driving us to the airport?",
+  "value": "Brudenell",
+  "answers": [
+   "daily/2026-03-06.md:2"
+  ]
+ },
+ {
+  "id": "ph01",
+  "kind": "hub",
+  "question": "Tell me everything about my husband.",
+  "value": "",
+  "answers": [
+   "facts/matteo-birthday.md:7",
+   "facts/matteo-husband.md:7",
+   "facts/matteo-shellfish.md:7"
+  ]
+ },
+ {
+  "id": "ph02",
+  "kind": "hub",
+  "question": "what do you know about teo",
+  "value": "",
+  "answers": [
+   "facts/matteo-birthday.md:7",
+   "facts/matteo-husband.md:7",
+   "facts/matteo-shellfish.md:7"
+  ]
+ },
+ {
+  "id": "ph03",
+  "kind": "hub",
+  "question": "What do you know about Freya?",
+  "value": "",
+  "answers": [
+   "facts/freya-midwife.md:7",
+   "facts/freya-sister.md:7",
+   "facts/isla-six.md:7"
+  ]
+ },
+ {
+  "id": "ph04",
+  "kind": "hub",
+  "question": "Tell me everything about my sister.",
+  "value": "",
+  "answers": [
+   "facts/freya-midwife.md:7",
+   "facts/freya-sister.md:7",
+   "facts/isla-six.md:7"
+  ]
+ }
+]

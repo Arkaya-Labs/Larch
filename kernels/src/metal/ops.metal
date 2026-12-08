@@ -304,6 +304,62 @@ kernel void vv_mmvq1_q3_k(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], by
   }
 }
 
+// mmvq at 1 row for Q8_0, after llama.cpp's kernel_mul_mv_q8_0_f32: lane (ix, il) takes quants 8 il .. 8 il + 7 of
+// blocks ix, ix + 8 KS, ... of each of its simdgroup's NR columns, loading their 8 x values once for all of them. The
+// threadgroup's SG simdgroups are SG / KS column groups of KS simdgroups that split k between them, summed in
+// simdgroup order (a narrow w, Qwen 4's 260-column hyper-connection downs, leaves most cores idle on columns alone).
+// mmvq's one-column kernel leaves 3 of 4 lanes idle at k 256 (Qwen 4's hyper-connection ups).
+template <short NR, short KS, short SG>
+kernel void mmvq1_q8_0(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], bytes_in bias [[buffer(2)]],
+                       device uchar* out [[buffer(3)]], constant mm_args& a [[buffer(4)]],
+                       uint tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                       ushort lane [[thread_index_in_simdgroup]]) {
+  threadgroup float part[SG][NR];
+  const ushort ks = sg % KS;
+  const uint n0 = (tg * (SG / KS) + sg / KS) * NR, nb = a.k / 32;
+  const short ix = lane / 4, il = lane % 4;
+  float sum[NR] = {};
+  if (n0 < a.n) {  // no return: a split's simdgroups meet at the barrier below
+    device const half* y = (device const half*)x + 32 * (ix + 8 * ks) + 8 * il;
+    for (uint ib = ix + 8 * ks; ib < nb; ib += 8 * KS, y += 8 * KS * 32) {
+      float yl[8];
+      for (short i = 0; i < 8; ++i) yl[i] = y[i];
+      for (short r = 0; r < NR; ++r) {
+        bytes_in b = w + min(n0 + r, a.n - 1) * a.b_rs + 34 * ib;  // a ragged tail recomputes column n - 1
+        device const ushort* q = (device const ushort*)(b + 2 + 8 * il);  // 2-byte aligned: blocks are 34 bytes
+        float s = 0;
+        for (short i = 0; i < 4; ++i) {
+          const char2 c = as_type<char2>(q[i]);
+          s += yl[2 * i] * float(c.x) + yl[2 * i + 1] * float(c.y);
+        }
+        sum[r] += s * h16(b);
+      }
+    }
+  }
+  for (short r = 0; r < NR; ++r) sum[r] = simd_sum(sum[r]);
+  if (KS > 1) {
+    if (!lane)
+      for (short r = 0; r < NR; ++r) part[sg][r] = sum[r];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (ks) return;
+    for (short r = 0; r < NR; ++r) {
+      sum[r] = part[sg][r];
+      for (short j = 1; j < KS; ++j) sum[r] += part[sg + j][r];
+    }
+  }
+  for (short r = 0; r < NR; ++r)
+    if (!lane && n0 + r < a.n) store_c(out, a, bias, 0, n0 + r, sum[r]);
+}
+// From k 512 (MMVQ1_Q8_SPLIT_K) llama.cpp's layout: 2 columns a threadgroup, its 4 simdgroups splitting k. Below it
+// each simdgroup takes 2 columns of its own: split 4 ways, Qwen 4's k 256 hyper-connection ups (8 blocks) leave 3 of
+// 4 simdgroups idle, 14.8 us a call at 256 x 8192 against 10.3 (M5 Pro, 6 Dec, median of 8; mmvq's one-column kernel
+// 22.2), and m18's 1-chat decode fell from 60.5 to 59.6 tok/s with the split at every k. From k 512 the split ties or
+// wins: 512 x 2048 6.4 us against 7.6 unsplit, 2048 x 512 6.0 and 8192 x 260 11.3 against 6.4 and 12.2 for one
+// column split 4 ways.
+typedef decltype(mmvq1_q8_0<MMVQ1_Q8_NR, 1, MMVQ1_Q8_SG>) mmvq1_q8_0_t;
+template [[host_name("vv_mmvq1_q8_0")]] kernel mmvq1_q8_0_t mmvq1_q8_0<MMVQ1_Q8_NR, 1, MMVQ1_Q8_SG>;
+template [[host_name("vv_mmvq1_q8_0_split")]] kernel mmvq1_q8_0_t mmvq1_q8_0<MMVQ1_Q8_NR, MMVQ1_Q8_SG, MMVQ1_Q8_SG>;
+
 // mmvq for 5-16 rows, the way llama.cpp's mul_mm does it: a threadgroup of 4 simdgroups owns 32 columns of
 // w. Per 128-deep step, each thread decodes one 32-element sub-block of one column into threadgroup memory
 // (as f16: ops.cpp's mmvq tolerance allows rounding w to f16) and x's rows are staged beside it, zero past

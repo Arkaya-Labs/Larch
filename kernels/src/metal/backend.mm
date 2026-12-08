@@ -39,7 +39,8 @@ struct kernels {
   id<MTLComputePipelineState> embed[DTYPES], dequant[DTYPES], mmvq[DTYPES];
   id<MTLComputePipelineState> mmvq_mm[2][DTYPES];  // up to 8 and up to 16 rows
   id<MTLComputePipelineState> mmvq_ext[2][DTYPES];  // up to 4 and up to 8 rows
-  id<MTLComputePipelineState> mmvq1[DTYPES];        // 1 row: Q3_K, Q4_K, Q5_K and Q6_K, nil for the others
+  id<MTLComputePipelineState> mmvq1[DTYPES];        // 1 row: Q3_K-Q6_K and Q8_0 (below k MMVQ1_Q8_SPLIT_K), nil others
+  id<MTLComputePipelineState> mmvq1_q8_split;       // Q8_0 at 1 row from k MMVQ1_Q8_SPLIT_K (mmvq1[Q8_0] below it)
   id<MTLComputePipelineState> mmvq_mma[2][DTYPES];  // up to 8 and up to 16 rows: the K-quants
   // fused_moe_gate_up's per-pair kernels (mmvq_id1 and mmvq_id1n's, both sums then silu_mul's expression):
   // the K-quants, nil for the others; _n is under 1024 wide, as mmvq_id picks it.
@@ -453,6 +454,10 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
       k.mmvq[t] = pipe(std::string("vv_mmvq_") + dtype_name[t], 128);
       k.mmvq_id[t] = pipe(std::string("vv_mmvq_id_") + dtype_name[t], 128);
       k.mmvq_id_grouped[t] = pipe(std::string("vv_mmvq_id_grouped_") + dtype_name[t], 128);
+      if (t == LARCH_Q8_0) {
+        k.mmvq1[t] = pipe("vv_mmvq1_q8_0", 32 * MMVQ1_Q8_SG);
+        k.mmvq1_q8_split = pipe("vv_mmvq1_q8_0_split", 32 * MMVQ1_Q8_SG);
+      }
       if (t == LARCH_Q3_K || t == LARCH_Q4_K || t == LARCH_Q5_K || t == LARCH_Q6_K) {
         k.mmvq1[t] = pipe(std::string("vv_mmvq1_") + dtype_name[t], 32 * MMVQ1_SG);
         k.mmvq_id1[t] = pipe(std::string("vv_mmvq_id1_") + dtype_name[t], 32 * MMVQ1_SG);
@@ -1226,6 +1231,16 @@ void mmvq_rows(larch_stream* vs, const view& w, const view& x, const view& b, co
   const mm_args a{x.rs, w.rs, o.rs, b.rs, u32(x.rows), u32(w.rows), u32(w.cols), b.b ? 1u : 0u,
                   o.dtype == LARCH_F32 ? 1u : 0u, 1.0f, 0.0f, 0};
   auto* stream = static_cast<mtl_stream*>(vs);
+  // Q8_0 at 1 row, Qwen 4's dense layers (356 calls a step in m18): 43 % of m18's 1-chat decode on mmvq's
+  // one-column kernel (#48's profile, M5). From k MMVQ1_Q8_SPLIT_K a threadgroup's simdgroups split k for its
+  // MMVQ1_Q8_NR columns; below it each simdgroup takes MMVQ1_Q8_NR of its own.
+  if (x.rows == 1 && w.dtype == LARCH_Q8_0) {
+    const bool split = w.cols >= MMVQ1_Q8_SPLIT_K;
+    const int64_t cols = split ? MMVQ1_Q8_NR : MMVQ1_Q8_SG * MMVQ1_Q8_NR;
+    groups(stream, split ? ks(vs).mmvq1_q8_split : ks(vs).mmvq1[w.dtype], {input(w), input(x), input_or(b, at(w)), at(o)},
+           a, (w.rows + cols - 1) / cols, 32 * MMVQ1_Q8_SG);
+    return;
+  }
   if (x.rows == 1 && ks(vs).mmvq1[w.dtype]) {  // m1 decode 24.6 to 26.0 tok/s (M5, 10 Oct)
     const int64_t cols = MMVQ1_SG * MMVQ1_NR;
     groups(stream, ks(vs).mmvq1[w.dtype], {input(w), input(x), input_or(b, at(w)), at(o)}, a, (w.rows + cols - 1) / cols,
@@ -1967,6 +1982,7 @@ larch_status fused_moe_down(larch_stream* vs, const larch_tensor* down_w, const 
   bool written = false;  // ABI 6: an f16 x (no shared expert) is written with the routed down alone
   larch_status st = run("fused_moe_down", [&] {
     c = cpu::check_fused_moe_down(sizer(vs), down_w, act, ids, weights, shared_w, shared_act, shared_gate, x);
+    if (c.x.dtype == LARCH_F16) throw unsupported("an f16 x (ABI 6's written form)");
     writable(view(c.x));
     if ((written = c.x.dtype == LARCH_F16)) return;
     rows = c.x.rows, d = c.x.cols;

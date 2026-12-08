@@ -1182,6 +1182,62 @@ fn conversations_past_the_pool_run_on_from_spilled_kv() {
     }
 }
 
+/// Two chats on a pool that holds one and a half of their answers, dense and hybrid: the newer
+/// gives way mid-answer, its KV (and a hybrid's state) copied out of the pool to disk, and goes on
+/// from there with nothing computed again; each answers as it does alone.
+#[test]
+fn a_chat_that_gives_way_goes_on_from_its_copied_kv() {
+    for arch in [Arch::Llama, Arch::Qwen35, Arch::Qwen35Moe] {
+        let name = format!("larch-engine-copy-out-{arch:?}-{}.gguf", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, tiny::gguf(arch, 3)).unwrap();
+        let mut opts = EngineOptions::new(path.clone(), CPU);
+        // The CPU pool holds max_context a seat: 64 tokens for the one seat it loads with, which
+        // two seats then share, each answer taking 60 past a one-block prompt.
+        opts.max_context = 64;
+        opts.kv_spill_bytes = 64 << 20;
+        opts.knob_overrides = vec![(knob_id::MAX_BATCH_SEQS, 1.0)];
+        let e = start(opts).unwrap();
+        assert_eq!(e.deployment().kv_pool_blocks, 4, "{arch:?}");
+        let two = KnobRequest::new(knob_id::MAX_BATCH_SEQS, 2.0, Authority::Human);
+        assert!(matches!(e.knobs().set(two), KnobReply::Applied { .. }));
+        let ask = |c: u32, session: u64| Request {
+            session,
+            keep_kv: session != 0,
+            ignore_eos: true,
+            ..Request::new((0..4).map(|i| 3 + (i * 7 + c * 11) % 200).collect(), 56)
+        };
+        // One group, so both start in the same step: submitted one by one, the tiny model's first
+        // answer can end before the second arrives, and nothing gives way.
+        let group = (0..2).map(|c| ask(c, 10 + u64::from(c))).collect();
+        let handles = e.submit_group(group).unwrap();
+        let together: Vec<_> = handles.into_iter().map(|h| ids(&run(h).0)).collect();
+        let alone: Vec<_> = (0..2)
+            .map(|c| ids(&run(e.submit(ask(c, 0)).unwrap()).0))
+            .collect();
+        // Read after the runs alone: the engine writes a span after its request hears of the end,
+        // and the chat that gave way ends last.
+        let recs = records(&e);
+        let preempted: u16 = (recs.iter())
+            .filter_map(|r| match r {
+                Record::RequestSpan(_, s) => Some(s.preemptions),
+                _ => None,
+            })
+            .sum();
+        let recomputed = (recs.iter())
+            .filter_map(|r| match r {
+                Record::EngineSample(_, s) => Some(s.tot_recomputed_tokens),
+                _ => None,
+            })
+            .max();
+        assert_eq!(together, alone, "{arch:?}");
+        assert!(preempted > 0, "{arch:?}: nothing gave way");
+        assert_eq!(recomputed, Some(0), "{arch:?}: computed again");
+        e.shutdown();
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
 /// The first generated token's top logprobs agree between two runs (ids present in both).
 fn same_distribution(a: &[(u32, f32)], b: &[(u32, f32)]) {
     let common: Vec<(f32, f32)> = a
