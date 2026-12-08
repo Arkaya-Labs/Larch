@@ -2221,4 +2221,16 @@ fn links_lead_a_role_a_fact_gives_to_the_dashboard_entries_of_that_payee() {
     };
     let on = recall_with(dir.path(), question, on).unwrap();
     assert!(paid(&on), "{on:?}");
+    // The recall tool's `source: ledger`: the role still comes from the fact, which is not
+    // returned.
+    let ledger = Recall {
+        links: true,
+        ..how(&[Source::Ledger], "2026-12-01")
+    };
+    let ledger = recall_with(dir.path(), question, ledger).unwrap();
+    assert!(paid(&ledger), "{ledger:?}");
+    assert!(
+        ledger.iter().all(|h| h.source == Source::Ledger),
+        "{ledger:?}"
+    );
 }

@@ -56,15 +56,37 @@ Answers holding the value, m13's extraction, the memory_links.rs answer prompt:
 
 Recall took 0.4 ms a question plain and 0.9 to 1.0 ms with links, with no model.
 
-What is still wrong:
+Through the agent's own chat loop (`larch-agent chat`, the code the app's chat runs), m13, on a
+profile refreshed in the app's core from `bench/agent/dashboard` (a folder and one mailbox, plus the
+November StreamHollow receipt), with the role facts written "*Name* is my *role*". Each question was
+asked in a fresh chat with no earlier chats, one run each:
+
+- **8 of 9 answered right:** landlord, employer, phone bill with its latest due date, streaming
+  price, doctor's bill, electricity due date, insurer renewal, and "no record" for an accountant.
+- **The ninth went to web search:** the chat loop sent "How much did StreamHollow charge in
+  November?" to the web, not to memory.
+
+Getting there took three fixes, each found in those chats:
+
+1. **The recall tool offered `fact`, `daily` and `ledger` as sources.** The model narrowed money
+   questions to facts, found the landlord's name and not the rent. The schema now offers `memory`
+   (everything) and `transcript`. The old names still work for a caller that sends them.
+2. **Each chat noted its recall results in the daily note**, and the next recall found those copies
+   first. A `recall` call is no longer noted.
+3. **Three months of one bill tied, and ties went oldest first.** Ledger rows now tie newest first.
+   Newest first for every source lost an alias answer on the memory sets, so only ledger rows do.
+
+The seven memory sets still give #67's numbers: alias 58/67, bridge 15/33, single 85/85.
+
+What is still wrong (recall and answers harness):
 
 - **A payee the documents name two ways.** The extraction wrote the insurer's renewal as
   `BLUEFINCH MUTUAL INSURANCE` and its bank lines as `Bluefinch Mutual`, which `links.rs` keeps
   as two names (it joins a one-word name to a longer one, never two longer ones), so "my insurer"
   does not reach the renewal (r06).
 - **Several bills from one payee.** With all of Copperwick Power's lines in front of them, both
-  models gave an older bill's due date for "next bill" (r05; m10 also s01): a payee's ledger
-  lines are not ordered newest first.
+  models gave an older bill's due date for "next bill" (r05; m10 also s01). Measured before ledger
+  ties went newest first (fix 3 above).
 - **Guesses.** Without links, a model that did not find the line said it did not know. With links,
   on r06 both models answered from the payee's other lines instead (m13: "renews on the 5th of
   each month"). Answers that state a wrong figure or date, rather than saying they do not know,

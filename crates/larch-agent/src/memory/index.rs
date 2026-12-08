@@ -513,14 +513,17 @@ pub fn recall_with(data_dir: &Path, query: &str, how: Recall) -> Result<Vec<Hit>
         }
         Ok(())
     };
-    // Ties go by path and line, so a rebuilt index returns the same order. A key's snippet is
+    // Ties go by path and line, so a rebuilt index returns the same order; between ledger rows,
+    // newest first, as three months of one bill read alike but for their dates. (Newest first for
+    // every source lost an alias answer on bench/agent/memory-links*.) A key's snippet is
     // its note line, the value.
     if !words.is_empty() {
         take(
             "SELECT path, line, coalesce(note, snippet(lines, 0, '', '', '...', 16)),
              -bm25(lines), source, substr(text, 1, length(?5)) = ?5 FROM lines
              WHERE lines MATCH ?1 AND instr(?2, ' ' || source || ' ') > 0
-             AND (?3 IS NULL OR day BETWEEN ?3 AND ?4) ORDER BY rank, path, line",
+             AND (?3 IS NULL OR day BETWEEN ?3 AND ?4) ORDER BY rank,
+             CASE source WHEN 'ledger' THEN -day END, path, line",
             params![words, sources, from, to, SAID_LINE],
         )?;
     }
@@ -567,13 +570,16 @@ fn named_first(
     sources: &str,
     n: usize,
 ) -> Result<Vec<Hit>, MemoryError> {
+    // Names and roles come from every fact, note and ledger line, whatever `sources` reads: a
+    // recall of the ledger alone still knows that "my landlord" is the payee a fact names. Only
+    // lines of `sources` are returned (`hit`).
     let mut stmt = conn.prepare(
         "SELECT path, line, text, source, day FROM lines
-         WHERE source IN ('fact', 'daily', 'ledger') AND instr(?1, ' ' || source || ' ') > 0",
+         WHERE source IN ('fact', 'daily', 'ledger')",
     )?;
     type Row = (String, u32, String, String, Option<i64>);
     let rows: Vec<Row> = stmt
-        .query_map([sources], |r| {
+        .query_map([], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -629,6 +635,9 @@ fn named_first(
             return Some(h.clone());
         }
         let (source, said) = kind(p, l);
+        if !sources.contains(&format!(" {} ", source.as_str())) {
+            return None;
+        }
         Some(Hit {
             path: p.to_owned(),
             line: l,
@@ -663,7 +672,7 @@ fn named_first(
             })
         };
         if !out.iter().skip(HOP_SEEDS).any(linked)
-            && let Some(h) = near.first().and_then(|(p, l)| hit(p, *l))
+            && let Some(h) = near.iter().find_map(|(p, l)| hit(p, *l))
         {
             out.truncate(n - 1);
             out.push(h);

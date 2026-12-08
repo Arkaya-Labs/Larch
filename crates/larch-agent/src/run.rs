@@ -1757,7 +1757,9 @@ impl<'a> Turn<'a> {
                 let summary = each.get(i + 1).cloned().unwrap_or_else(|| joined.clone());
                 let run = &mut self.agent.run;
                 run.ran.insert(call_key(call), entry);
-                (run.done).push(format!("{} {}: {summary}", call.name, target(&call.args)));
+                if noted(call) {
+                    (run.done).push(format!("{} {}: {summary}", call.name, target(&call.args)));
+                }
                 self.events.push_back(AgentEvent::ToolResult {
                     name: call.name.clone(),
                     summary: summary.clone(),
@@ -2448,9 +2450,11 @@ impl<'a> Turn<'a> {
         // A retry that fails again gets no third run.
         let retried = a.run.ran.get(&call_key(call)).is_some_and(|r| r.1);
         (a.run.ran).insert(call_key(call), (a.run.steps, network && !retried, false));
-        a.run
-            .done
-            .push(format!("{} {}: {summary}", call.name, target(&call.args)));
+        if noted(call) {
+            a.run
+                .done
+                .push(format!("{} {}: {summary}", call.name, target(&call.args)));
+        }
         self.events.push_back(AgentEvent::ToolResult {
             name: call.name.clone(),
             summary,
@@ -3381,6 +3385,12 @@ impl Agent {
         }
         Ok(())
     }
+}
+
+/// Whether the daily note keeps `call`: not a `recall`, whose line would copy what memory holds
+/// (a money entry, a fact) back into memory, where the next recall finds the copy before the line.
+fn noted(call: &ToolCall) -> bool {
+    call.name != "recall"
 }
 
 /// A finished step's numbers as the transcript keeps them.

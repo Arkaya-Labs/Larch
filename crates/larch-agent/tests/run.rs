@@ -112,6 +112,18 @@ fn an_answer_without_a_call_is_text_then_done() {
 }
 
 #[test]
+fn a_recall_is_no_daily_note_line() {
+    let fake = Fake::new(32768);
+    let mut agent = fake.agent();
+    fake.say(&call("recall", json!({"query": "landlord rent"})));
+    fake.say("I have nothing on that.");
+    let got = events(agent.turn("how much is my rent?").unwrap());
+    assert_eq!(names(&got), ["call", "result", "text", "done"]);
+    // Its line would copy what memory holds back into memory, where recall finds it first.
+    assert!(!daily_note(&fake).exists());
+}
+
+#[test]
 fn a_read_call_runs_and_its_result_goes_back() {
     let fake = Fake::new(32768);
     fs::write(fake.files().join("a.txt"), "alpha\nbeta\n").unwrap();
