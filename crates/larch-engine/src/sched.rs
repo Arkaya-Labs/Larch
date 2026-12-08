@@ -553,7 +553,7 @@ pub(crate) struct Req {
     /// that prefix then loads.
     save_at: usize,
     /// The last block boundary a prompt's own repeat can look up to (`PrefixCache::lookup` stops
-    /// before its last token), 0 for none. A request that parks nothing (a stateless repeat's
+    /// before its last token), and not past its `save_end`, 0 for none. A request that parks nothing (a stateless repeat's
     /// only reuse) cuts a chunk there to save; one that parks its state, which its next turn
     /// reuses, saves only where a chunk already ends on a block boundary within its last chunk
     /// before it, so its steps are the ones it runs without checkpoints.
@@ -561,6 +561,11 @@ pub(crate) struct Req {
     // document's read does: `fit`); cut for it too if the agent bench shows other sessions
     // prefilling its history again.
     save_by: usize,
+    /// A request that parks nothing: its prompt's chat history end (`Request::history_end`), 0 for
+    /// none. Its `save_by` stands by it, not by the generation prompt after it: the conversation's
+    /// next prompt repeats the history and puts the answer where the generation prompt was, so a
+    /// checkpoint past the history end is one it can never load.
+    save_end: usize,
     /// A kept hybrid turn that started short of a free state slot for its snapshot at
     /// `history_end`: it takes no snapshot (which would take another session's parked state and
     /// KV) and cuts a chunk at `save_by` instead, the last block boundary before its history end,
@@ -813,6 +818,7 @@ impl Req {
             snap: None,
             save_at: 0,
             save_by: 0,
+            save_end: 0,
             cut_save: false,
             progress: r.progress,
             reads_pin: false,
@@ -2032,6 +2038,10 @@ impl Scheduler {
     /// Queues a request. It holds no KV until it first runs (see [`Self::start`]).
     pub(crate) fn admit(&mut self, mut r: Req) {
         if self.state_slots == 0 || r.session == 0 || !r.keep_kv || r.history_end > r.prompt_len {
+            // One that parks nothing still saves its prompt's checkpoint by its history end.
+            if r.parks_as() == 0 && r.history_end <= r.prompt_len {
+                r.save_end = r.history_end;
+            }
             r.history_end = 0;
         }
         self.tapping += usize::from(!r.activations.is_empty());
@@ -4196,9 +4206,11 @@ impl Scheduler {
         // A pinned document's read saves at its last whole block, even one that ends the prompt: a
         // question after it repeats the whole chain, which `lookup` bounds by its own last token.
         let pin = self.prefix.is_pin(r.namespace, prompt);
-        let last = match pin {
-            true => prompt.len(),
-            false => prompt.len() - 1,
+        // A conversation's turn that parks nothing saves by its history end (`Req::save_end`).
+        let last = match (pin, r.save_end) {
+            (true, _) => prompt.len(),
+            (false, 0) => prompt.len() - 1,
+            (false, end) => end.min(prompt.len() - 1),
         };
         // On a block boundary it saves one block earlier too: its own repeat looks up only that far,
         // and would find no checkpoint and read the document again.
@@ -5197,6 +5209,45 @@ mod tests {
         };
         assert_eq!(ask(&mut s, 1), (0, 0));
         assert_eq!(ask(&mut s, 2), (48, 1), "the first repeat");
+    }
+
+    /// A turn of a conversation that parks nothing (larch serve's raw completions) saves its
+    /// checkpoint by its history end, not inside its generation prompt: the next turn puts the
+    /// answer where the generation prompt was, so a checkpoint past the history end never loads
+    /// (q36, 1 chat, 8 Dec: a turn's checkpoint at its prompt's last block left the next turn 320
+    /// tokens more to read than Splash).
+    #[test]
+    fn a_stateless_turn_checkpoints_by_its_history_end() {
+        let limits = lim(Policy::DecodeFirst, 4, 512, 0.95);
+        let history: Vec<u32> = (0..62).collect();
+        let turn = |s: &mut Scheduler, t: &mut u64, id, tail: &[u32], end: usize| {
+            let (tx, rx) = channel();
+            let r = Request {
+                stop_tokens: vec![STOP],
+                history_end: end as u32,
+                ..Request::new([&history[..], tail].concat(), 1)
+            };
+            s.admit(Req::new(id, r, tx, Arc::new(AtomicBool::new(false)), 1));
+            run_all(s, &limits, &[90], t);
+            cached(&rx)
+        };
+        // Without a history end the 65-token prompt saves at 64, past where the next differs.
+        for (end, reused) in [(0, 0), (62, 48)] {
+            let mut s = Scheduler::new(128);
+            s.set_state_slots(4);
+            s.configure_prefix_cache(24);
+            let mut t = 0;
+            // The generation prompt: the next turn repeats its first token, not the others.
+            assert_eq!(turn(&mut s, &mut t, 1, &[500, 501, 502], end), 0);
+            // The answer where 501 was, then the next question.
+            let next = [500, 700, 701, 702, 703, 600, 601, 602];
+            assert_eq!(
+                turn(&mut s, &mut t, 2, &next, 0),
+                reused,
+                "history end {end}"
+            );
+            s.check();
+        }
     }
 
     /// A kept hybrid turn short of a free slot for its snapshot cuts its chunk at the last block
