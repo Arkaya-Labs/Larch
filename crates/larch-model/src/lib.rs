@@ -13,6 +13,7 @@ pub mod gguf;
 pub mod learn;
 pub mod odds;
 pub mod oracle;
+mod planes;
 pub mod projector;
 pub mod q2k;
 pub mod qwen_vision;

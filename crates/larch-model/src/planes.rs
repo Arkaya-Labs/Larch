@@ -1,0 +1,321 @@
+//! Routed-expert tensors rewritten at load into Splash's weight planes (kernels/src/metal/planes_abi.h) for
+//! Metal's planes expert kernels, under `LARCH_METAL_EXPERT_PLANES=1` (off by default). The planes of a
+//! 64-row tile hold the tile's GGUF bytes rearranged, so a tensor keeps its size and offset and a load
+//! rewrites it tile by tile on its way to the device (as nq3's load-time repack did, c382523).
+
+use larch_kernels::{Buffer, DType, Device, KError, Stream, Tensor, ops};
+
+/// Rows a plane tile holds (planes_abi.h `PL_TILE_ROWS`).
+pub const TILE_ROWS: u64 = 64;
+
+/// The grouping's most experts (backend.mm `MOE_ROUTE_MAX`).
+const MAX_EXPERTS: u64 = 512;
+
+/// Whether `LARCH_METAL_EXPERT_PLANES=1`.
+pub fn switch() -> bool {
+    std::env::var("LARCH_METAL_EXPERT_PLANES").is_ok_and(|v| v == "1")
+}
+
+/// Says once a process, on stderr, why a load with the switch on keeps its experts native.
+pub fn native(why: &str) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| eprintln!("larch_expert_planes_native,{why}"));
+}
+
+/// The planes dtype of a native format [`converts`] takes.
+pub fn planes(native: DType) -> Option<DType> {
+    match native {
+        DType::Q3K => Some(DType::PlQ3K),
+        DType::Q4K => Some(DType::PlQ4K),
+        DType::Q5K => Some(DType::PlQ5K),
+        DType::Q6K => Some(DType::PlQ6K),
+        DType::Q8_0 => Some(DType::PlQ8_0),
+        _ => None,
+    }
+}
+
+/// Whether `s`'s device runs expert kernels on planes: one zero expert of 64 rows of Q8_0 planes
+/// through `mmvq_id` at one row. Metal answers UNSUPPORTED up front where its planes passes did not
+/// load (before macOS 26.4, or without Apple GPU family 10 and the tensor API), as does any backend
+/// without them; then the load keeps its experts native.
+pub fn runs(dev: &Device, s: &Stream) -> Result<bool, KError> {
+    // w [64, 256] at 0, x [1, 256] at 17,408, ids [1, 1] at 17,920, out [1, 1, 64] at 17,936.
+    let b = Buffer::alloc(dev, 18_064)?;
+    s.upload(&b, 0, &[0u8; 18_064])?;
+    let pl = planes(DType::Q8_0).ok_or(KError::InvalidArg)?;
+    let w = Tensor::new(&b, 0, pl, &[TILE_ROWS as i64, 256])?;
+    let x = Tensor::new(&b, 17_408, DType::F16, &[1, 256])?;
+    let ids = Tensor::new(&b, 17_920, DType::I32, &[1, 1])?;
+    let out = Tensor::new(&b, 17_936, DType::F16, &[1, 1, TILE_ROWS as i64])?;
+    match ops::mmvq_id(s, &w, &x, &ids, None, None, &out).and_then(|()| s.sync()) {
+        Ok(()) => Ok(true),
+        Err(KError::Unsupported) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether this tensor is one the switch rewrites: a routed expert tensor
+/// (`blk.N.ffn_{gate,up,down}_exps.weight`, an MTP block's too) of Q3_K, Q4_K, Q5_K, Q6_K or Q8_0
+/// with GGML dims `[k, n, experts]` that the planes kernels take at every row count: `k` whole
+/// gathers of 256 inputs, `n` whole tiles of 64 rows, at most 512 experts.
+pub fn converts(name: &str, dtype: DType, dims: &[u64]) -> bool {
+    let &[k, n, experts] = dims else {
+        return false;
+    };
+    let routed =
+        (name.strip_prefix("blk.").and_then(|r| r.split_once('.'))).is_some_and(|(layer, rest)| {
+            layer.parse::<u32>().is_ok()
+                && ["gate", "up", "down"]
+                    .iter()
+                    .any(|p| rest == format!("ffn_{p}_exps.weight"))
+        });
+    let format = matches!(
+        dtype,
+        DType::Q3K | DType::Q4K | DType::Q5K | DType::Q6K | DType::Q8_0
+    );
+    routed
+        && format
+        && k.is_multiple_of(256)
+        && n > 0
+        && n.is_multiple_of(TILE_ROWS)
+        && (1..=MAX_EXPERTS).contains(&experts)
+}
+
+/// A tensor the upload rewrites: its data-section bytes `[off, off + bytes)`, whole tiles of `tile`
+/// bytes (64 rows), `k` elements a row of `native`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Span {
+    pub off: u64,
+    pub bytes: u64,
+    pub tile: u64,
+    pub native: DType,
+    pub k: u64,
+}
+
+/// The [`Span`] of a tensor [`converts`] takes whose bytes are its dims' (else `None`: it loads as it is).
+pub fn span(name: &str, dtype: DType, dims: &[u64], off: u64, bytes: u64) -> Option<Span> {
+    if !converts(name, dtype, dims) {
+        return None;
+    }
+    let row = dtype.checked_bytes(dims[0])?;
+    let tile = row.checked_mul(TILE_ROWS)?;
+    let rows = dims[1].checked_mul(dims[2])?;
+    (row.checked_mul(rows)? == bytes).then_some(Span {
+        off,
+        bytes,
+        tile,
+        native: dtype,
+        k: dims[0],
+    })
+}
+
+/// Rewrites `buf`, whole tiles of `span` from one of its tiles, into planes in place.
+pub fn repack(span: &Span, buf: &mut [u8]) -> Result<(), KError> {
+    let rows = buf.len() as u64 / span.tile * TILE_ROWS;
+    larch_kernels::planes_repack_in_place(span.native, buf, rows, span.k)
+}
+
+/// The next piece of an upload of data-section bytes `[from, end)` at `at`, read `chunk` bytes at a
+/// time: whole tiles of the span `at` is in (at least one, at most what fits in `chunk`, never past
+/// the span), or plain bytes up to the next span. `Err(span offset)` where a span is not whole inside
+/// `[from, end)` or `at` is not on one of its tiles, so a piece would not be whole tiles.
+pub fn piece(
+    spans: &[Span],
+    from: u64,
+    at: u64,
+    end: u64,
+    chunk: u64,
+) -> Result<(u64, Option<&Span>), u64> {
+    match spans.iter().find(|t| t.off <= at && at < t.off + t.bytes) {
+        Some(t) => {
+            if t.off < from || t.off + t.bytes > end || !(at - t.off).is_multiple_of(t.tile) {
+                return Err(t.off);
+            }
+            let tiles = (chunk / t.tile).max(1);
+            Ok(((tiles * t.tile).min(t.off + t.bytes - at), Some(t)))
+        }
+        None => {
+            let next = (spans.iter().map(|t| t.off))
+                .filter(|&o| o > at)
+                .min()
+                .unwrap_or(u64::MAX);
+            Ok((chunk.min(end - at).min(next - at), None))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converts_routed_experts_of_the_five_formats() {
+        // The hybrid MoE target's: gate/up [256, 512, 2048], down [256, 2048, 512] (dims row first).
+        assert!(converts(
+            "blk.0.ffn_gate_exps.weight",
+            DType::Q3K,
+            &[2048, 512, 256]
+        ));
+        assert!(converts(
+            "blk.39.ffn_up_exps.weight",
+            DType::Q4K,
+            &[2048, 512, 256]
+        ));
+        assert!(converts(
+            "blk.7.ffn_down_exps.weight",
+            DType::Q5K,
+            &[512, 2048, 256]
+        ));
+        assert!(converts(
+            "blk.1.ffn_down_exps.weight",
+            DType::Q6K,
+            &[512, 2048, 256]
+        ));
+        // An MTP block's experts, past the trunk's layers.
+        assert!(converts(
+            "blk.40.ffn_gate_exps.weight",
+            DType::Q8_0,
+            &[2048, 512, 256]
+        ));
+    }
+
+    #[test]
+    fn keeps_every_other_tensor_native() {
+        let gate = "blk.0.ffn_gate_exps.weight";
+        let ok = [2048, 512, 256];
+        for name in [
+            "blk.0.ffn_gate_shexp.weight",
+            "blk.0.ffn_gate_cold_exps.weight",
+            "blk.0.ffn_gate.weight",
+            "blk.x.ffn_gate_exps.weight",
+            "token_embd.weight",
+            "blk.0.ffn_gate_exps.weight.extra",
+        ] {
+            assert!(!converts(name, DType::Q4K, &ok), "{name}");
+        }
+        for t in [DType::Q2K, DType::Q4_0, DType::Q5_0, DType::F16, DType::F32] {
+            assert!(!converts(gate, t, &ok), "{t:?}");
+        }
+        assert!(!converts(gate, DType::Q8_0, &[2080, 512, 256])); // k not whole 256-input gathers
+        assert!(!converts(gate, DType::Q4K, &[2048, 96, 256])); // an expert not whole 64-row tiles
+        assert!(!converts(gate, DType::Q4K, &[2048, 512, 513])); // past the grouping's 512 experts
+        assert!(!converts(gate, DType::Q4K, &[2048, 512])); // not stacked experts
+    }
+
+    #[test]
+    fn a_span_is_only_a_tensor_whose_bytes_are_its_dims() {
+        // Q8_0, k 256: 272 bytes a row, 17,408 a tile; 3 experts of 64 rows.
+        let dims = [256, 64, 3];
+        let t = span(
+            "blk.2.ffn_up_exps.weight",
+            DType::Q8_0,
+            &dims,
+            4096,
+            3 * 17408,
+        )
+        .unwrap();
+        assert_eq!((t.tile, t.k, t.native), (17408, 256, DType::Q8_0));
+        assert_eq!(
+            span("blk.2.ffn_up_exps.weight", DType::Q8_0, &dims, 4096, 17408),
+            None
+        );
+        assert_eq!(
+            span("output.weight", DType::Q8_0, &dims, 4096, 3 * 17408),
+            None
+        );
+    }
+
+    #[test]
+    fn pieces_are_whole_tiles_of_a_span_and_plain_bytes_stop_at_it() {
+        let t = span(
+            "blk.0.ffn_down_exps.weight",
+            DType::Q8_0,
+            &[256, 64, 3],
+            1000,
+            3 * 17408,
+        )
+        .unwrap();
+        let spans = [t];
+        let chunk = 2 * 17408 + 5;
+        let end = 100_000;
+        // Plain bytes up to the span, then two tiles, the last tile, plain bytes to the end.
+        assert_eq!(piece(&spans, 0, 0, end, chunk), Ok((1000, None)));
+        assert_eq!(
+            piece(&spans, 0, 1000, end, chunk),
+            Ok((2 * 17408, Some(&t)))
+        );
+        assert_eq!(
+            piece(&spans, 0, 1000 + 2 * 17408, end, chunk),
+            Ok((17408, Some(&t)))
+        );
+        let past = 1000 + 3 * 17408;
+        assert_eq!(piece(&spans, 0, past, end, chunk), Ok((chunk, None)));
+        assert_eq!(piece(&spans, 0, end - 10, end, chunk), Ok((10, None)));
+        // A chunk under a tile still moves a whole tile.
+        assert_eq!(piece(&spans, 0, 1000, end, 100), Ok((17408, Some(&t))));
+        // Plain bytes with no span ahead.
+        assert_eq!(piece(&[], 0, 0, 50, chunk), Ok((50, None)));
+    }
+
+    #[test]
+    fn an_upload_in_pieces_rewrites_each_span_as_a_whole_repack_does() {
+        // 100 plain bytes, a Q4_K tensor of 3 tiles (k 512: 288 bytes a row, 18,432 a tile), 50 plain bytes.
+        let t = span(
+            "blk.3.ffn_gate_exps.weight",
+            DType::Q4K,
+            &[512, 64, 3],
+            100,
+            3 * 18432,
+        )
+        .unwrap();
+        let end = 100 + t.bytes + 50;
+        let mut seed = 9u64;
+        let file: Vec<u8> = (0..end)
+            .map(|_| {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (seed >> 56) as u8
+            })
+            .collect();
+        let mut want = file.clone();
+        let tensor = &file[100..(100 + t.bytes) as usize];
+        larch_kernels::planes_repack(
+            DType::Q4K,
+            tensor,
+            &mut want[100..(100 + t.bytes) as usize],
+            192,
+            512,
+        )
+        .unwrap();
+        assert_ne!(want, file);
+        let (spans, mut got, mut at) = ([t], Vec::new(), 0);
+        while at < end {
+            let (n, s) = piece(&spans, 0, at, end, 2 * 18432 + 7).unwrap();
+            let mut c = file[at as usize..(at + n) as usize].to_vec();
+            if let Some(s) = s {
+                repack(s, &mut c).unwrap();
+            }
+            got.extend(c);
+            at += n;
+        }
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn a_piece_that_would_cut_a_tile_is_refused() {
+        let t = span(
+            "blk.0.ffn_down_exps.weight",
+            DType::Q8_0,
+            &[256, 64, 3],
+            1000,
+            3 * 17408,
+        )
+        .unwrap();
+        let spans = [t];
+        // The upload starts inside the span, ends inside it, or reaches it off a tile.
+        assert_eq!(piece(&spans, 2000, 2000, 100_000, 1 << 20), Err(1000));
+        assert_eq!(piece(&spans, 0, 1000, 20_000, 1 << 20), Err(1000));
+        assert_eq!(piece(&spans, 0, 1001, 100_000, 1 << 20), Err(1000));
+    }
+}

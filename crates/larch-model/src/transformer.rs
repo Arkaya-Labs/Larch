@@ -24,6 +24,7 @@ use larch_records::LoadError;
 use crate::card::{self, Route};
 use crate::experts::Histogram;
 use crate::gguf::{self, Gguf, code};
+use crate::planes;
 use crate::{
     Arch, EmbedRun, Model, ModelConfig, MoeCfg, RouterDeltas, StateBatch, StepBatch, Taps,
 };
@@ -1870,6 +1871,42 @@ impl Transformer {
             .map(|t| t.1.div_ceil(PAGE) * PAGE)
             .max()
             .map_or(len, |e| e.min(len));
+        // Routed experts the upload rewrites into planes for Metal's planes expert kernels
+        // (LARCH_METAL_EXPERT_PLANES=1, off by default): a whole-resident load only (no host experts,
+        // expert tables, host embedding or mixed layer), so each is one span of `gpu`, and never with
+        // exact checks, whose rows the planes kernels do not keep apart; there, and on a device
+        // without the planes kernels, the load stays native. The same bytes as the map plus one
+        // staging chunk; only tensors the upload copies whole.
+        let planes_spans: Vec<planes::Span> = match planes::switch() {
+            false => Vec::new(),
+            true if device_backend != Backend::Metal => {
+                planes::native("not_metal");
+                Vec::new()
+            }
+            true if !(host.is_empty()
+                && tables.is_empty()
+                && !host_embed
+                && cold.iter().all(Option::is_none)) =>
+            {
+                planes::native("not_whole_resident");
+                Vec::new()
+            }
+            true if crate::exact_checks(device_backend) => {
+                planes::native("exact_checks");
+                Vec::new()
+            }
+            true if !planes::runs(dev, s).map_err(backend)? => {
+                planes::native("unsupported");
+                Vec::new()
+            }
+            true => (g.tensors.iter())
+                .filter(|t| t.offset + t.bytes <= end.saturating_sub(g.data_offset))
+                .filter_map(|t| {
+                    let native = gguf::dtype(t.ggml_type).ok()?;
+                    planes::span(&t.name, native, &t.dims, t.offset, t.bytes)
+                })
+                .collect(),
+        };
         // A host embedding's table, by file offset: a mapped load wraps around it and gathers each
         // step's rows from the map, so the GPU's working set leaves it out as llama.cpp's does.
         let gap = (g.tensor("token_embd.weight").filter(|_| host_embed))
@@ -1881,7 +1918,11 @@ impl Transformer {
             // DoesNotFit after the tensors are validated.
             // Qwen 4's n-gram table stays in the map, outside any wrap.
             Some(Ok(map))
-                if map.bytes() == len && g.data_offset % 32 == 0 && host.is_empty() && !q4 =>
+                if map.bytes() == len
+                    && g.data_offset % 32 == 0
+                    && host.is_empty()
+                    && !q4
+                    && planes_spans.is_empty() =>
             {
                 let wraps = wrap_map(dev, &map, &spans, end, gap)?;
                 if wraps.is_some() && gap.is_some() {
@@ -1945,6 +1986,11 @@ impl Transformer {
             // 6.1: vectors (norms, biases, rope_freqs) are f32; matrices go through mmvq or dequant,
             // which take quants only, except the embedding table when it is not also the lm_head.
             let dtype = gguf::dtype(t.ggml_type)?;
+            let dtype = match (planes_spans.iter()).any(|p| (p.off, p.bytes) == (t.offset, t.bytes))
+            {
+                true => planes::planes(dtype).ok_or(LoadError::UnsupportedQuant(t.ggml_type))?,
+                false => dtype,
+            };
             let ok = match shape.len() {
                 1 => dtype == DType::F32,
                 _ => dtype.block() > 1 || (name == "token_embd.weight" && !cfg.tie_embeddings),
@@ -2363,14 +2409,28 @@ impl Transformer {
                     .collect();
                 let mut staging = vec![0u8; chunk.min(data_len) as usize];
                 // File bytes `from..from + n` to `to..` of the layout `dst` holds: each buffer
-                // from its start, the bytes where two overlap into both.
+                // from its start, the bytes where two overlap into both. A planes span goes in
+                // whole 64-row tiles, rewritten on the way.
                 let mut copy = |from: u64, n: u64, s: &Stream, dst: &[(&Buffer, u64)], to: u64| {
                     f.seek(SeekFrom::Start(g.data_offset + from))
                         .map_err(|_| LoadError::Io)?;
-                    for off in (0..n).step_by(chunk as usize) {
-                        let c = &mut staging[..chunk.min(n - off) as usize];
+                    let mut off = 0;
+                    while off < n {
+                        let (step, span) =
+                            planes::piece(&planes_spans, from, from + off, from + n, chunk)
+                                .map_err(|at| {
+                                    LoadError::BadGguf(code::TENSOR, g.data_offset + at)
+                                })?;
+                        if staging.len() < step as usize {
+                            staging.resize(step as usize, 0);
+                        }
+                        let c = &mut staging[..step as usize];
                         f.read_exact(c).map_err(|_| LoadError::Io)?;
+                        if let Some(p) = span {
+                            planes::repack(p, c).map_err(backend)?;
+                        }
                         let at = to + off;
+                        off += step;
                         for &(b, start) in dst {
                             let lo = at.max(start);
                             let hi = (at + c.len() as u64).min(start + b.bytes());
