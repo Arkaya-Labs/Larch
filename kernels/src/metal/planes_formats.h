@@ -48,6 +48,13 @@ inline QuantCoef k4_coef(uint4 hdr, ushort j) {
   return {float2(float(d) * float(sc)), float2(-float(dmin) * float(m))};
 }
 
+// The little-endian word of the 4 bytes at p, read as two halfwords (p 2-byte aligned: Q6_K's and Q3_K's meta
+// entries, 18 and 14 bytes apart in a tile, planes_abi.h).
+inline uint halfwords(device const uchar *p) {
+  device const ushort *h = (device const ushort *)p;
+  return uint(h[0]) | uint(h[1]) << 16;
+}
+
 // Scale bytes 2j, 2j + 1 of 16 bytes: bytes 2(j & 1), 2(j & 1) + 1 of word j >> 1, in bits 0..15.
 inline uint scale_pair(packed_uint4 bytes, ushort j) {
   const uint word = j < 2 ? bytes.x : j < 4 ? bytes.y : j < 6 ? bytes.z : bytes.w;
@@ -78,7 +85,8 @@ struct FmtQ5K {
   static uint4 codes(Chunk q) { return nibble_pairs(q.x) | (((uint4(q.y) >> uint4(0, 2, 4, 6)) & 0x00010001u) << 4); }
   static QuantCoef coef(Meta hdr, ushort j) { return k4_coef(hdr, j); }
 };
-// Q6_K: plane0 low 4 bits, plane1 the high 2 bits (halfword c = chunk c); meta 16 int8 scales, then half d.
+// Q6_K: plane0 low 4 bits, plane1 the high 2 bits (halfword c = chunk c); meta 16 int8 scales, then half d (18
+// bytes, 2-byte aligned, read as halfwords into Splash's padded unit: d in bits 0..15 of Meta::d).
 // value = d * sc * (q - 32) with one scale per 16-group.
 struct FmtQ6K {
   PL_FORMAT(PL_Q6K, 32);
@@ -89,8 +97,8 @@ struct FmtQ6K {
   }
   static Meta loadMeta(device const uchar *m) {
     Meta r;
-    r.sc = *((device const packed_uint4 *)m);
-    r.d = *((device const uint *)(m + 16));
+    r.sc = packed_uint4(uint4(halfwords(m), halfwords(m + 4), halfwords(m + 8), halfwords(m + 12)));
+    r.d = uint(*((device const ushort *)(m + 16)));
     return r;
   }
   static Chunk chunk(Payload w, ushort c) { return uint2(w.a[c], spread2(w.b[c >> 1] >> (16 * (c & 1)))); }
@@ -101,8 +109,9 @@ struct FmtQ6K {
     return {float2(d * float(as_type<char>(uchar(pair & 0xFFu))), d * float(as_type<char>(uchar(pair >> 8))))};
   }
 };
-// Q3_K: plane0 low 2 bits (halfword c = chunk c), plane1 the hmask bits (byte c = chunk c); meta half d, 2 zero
-// bytes, the 12 packed scale bytes. value = d * (sc - 32) * (q - 4) with one scale per 16-group.
+// Q3_K: plane0 low 2 bits (halfword c = chunk c), plane1 the hmask bits (byte c = chunk c); meta half d, then the 12
+// packed scale bytes (14 bytes, 2-byte aligned), read as halfwords into Splash's padded unit: d in bits 0..15 of x,
+// the scale bytes in y, z and w. value = d * (sc - 32) * (q - 4) with one scale per 16-group.
 struct FmtQ3K {
   PL_FORMAT(PL_Q3K, 4);
   static constexpr constant bool Int8 = false;
@@ -110,7 +119,9 @@ struct FmtQ3K {
   static Payload load(device const uchar *p0, device const uchar *p1) {
     return {*((device const uint2 *)p0), *((device const uint *)p1)};
   }
-  static Meta loadMeta(device const uchar *m) { return *((device const uint4 *)m); }
+  static Meta loadMeta(device const uchar *m) {
+    return uint4(uint(*((device const ushort *)m)), halfwords(m + 2), halfwords(m + 6), halfwords(m + 10));
+  }
   static Chunk chunk(Payload w, ushort c) {
     return uint2(spread2(w.a[c >> 1] >> (16 * (c & 1))), spread1(w.b >> (16 * (c >> 1))) >> (8 * (c & 1)));
   }
@@ -201,16 +212,18 @@ inline void dequant32_chunks(typename F::Payload w, typename F::Meta meta, ushor
 // depend on the other rows, on its place among them or on Rows. The chain is written as multiplies and adds, whose
 // order `reassociate(off)` keeps. Each thread loads the next group's payload while the group's FMAs run, and its meta
 // unit when the next group enters a new one, and reads the activations 16 bytes at a time (row_at(r) is 16-byte
-// aligned: rows of K a multiple of 32 halves in buffers bound 16-byte aligned).
+// aligned: rows of K a multiple of 32 halves in buffers bound 16-byte aligned). The planes of the tensor at w, plane1
+// and meta at pl_layout's in-tile offsets: `column`'s tile is the tile_bytes = meta + units 64 meta bytes from tile
+// column / 64's start, w + (column / 64) tile_bytes.
 template <class F, ushort Rows, class RowAt>
-inline void column_dot_rows(RowAt row_at, uint rows, uint input_size, device const uchar *w0, device const uchar *w1,
-                            device const uchar *meta, uint column, uint g_begin, uint g_end,
-                            thread float (&sums)[Rows]) {
+inline void column_dot_rows(RowAt row_at, uint rows, uint input_size, device const uchar *w, ulong plane1, ulong meta,
+                            uint column, uint g_begin, uint g_end, thread float (&sums)[Rows]) {
   const uint groups = input_size / 32, units = groups / F::MetaGroups;
   const uint plane_tile = column / PL_TILE_ROWS, plane_row = column % PL_TILE_ROWS;
-  device const uchar *tw0 = w0 + (ulong(plane_tile) * groups * PL_TILE_ROWS + plane_row) * F::P0;
-  device const uchar *tw1 = w1 + (ulong(plane_tile) * groups * PL_TILE_ROWS + plane_row) * F::P1;
-  device const uchar *tmeta = meta + (ulong(plane_tile) * units * PL_TILE_ROWS + plane_row) * F::MetaBytes;
+  device const uchar *tile = w + ulong(plane_tile) * (meta + ulong(units) * PL_TILE_ROWS * F::MetaBytes);
+  device const uchar *tw0 = tile + ulong(plane_row) * F::P0;
+  device const uchar *tw1 = tile + plane1 + ulong(plane_row) * F::P1;
+  device const uchar *tmeta = tile + meta + ulong(plane_row) * F::MetaBytes;
 #pragma unroll
   for (ushort r = 0; r < Rows; ++r) sums[r] = 0.0f;
   if (g_begin >= g_end) return;

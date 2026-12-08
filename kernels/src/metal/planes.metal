@@ -42,7 +42,7 @@ kernel void vv_pl_col(device const uchar *x [[buffer(0)]], device const uchar *w
   pl::format_switch(p.fmt, [&](auto f) {
     typedef decltype(f) F;
     pl::column_dot_rows<F, Rows>([&](uint r) { return (device const half *)(x + ulong(r) * p.x_rs); }, p.rows, K, w,
-                                 w + p.plane1, w + p.meta, column, first, last, sums);
+                                 p.plane1, p.meta, column, first, last, sums);
   });
 #pragma unroll
   for (ushort r = 0; r < Rows; ++r) parts[sg][r][lane] = sums[r];
@@ -117,7 +117,7 @@ kernel void vv_pl_moe_gu(device const uchar *x [[buffer(0)]], device const uchar
     typedef decltype(f) F;
     pl::column_dot_rows<F, Rows>(
         [&](uint r) { return (device const half *)(x + ulong(routes[tile.first + r] / p.slots) * p.x_rs); },
-        tile.rows, K, w, w + plane1, w + meta, row, first, last, sums);
+        tile.rows, K, w, plane1, meta, row, first, last, sums);
   });
   if (Partitions > 1) {
 #pragma unroll
@@ -170,7 +170,7 @@ kernel void vv_pl_moe_down(device const uchar *x [[buffer(0)]], device const uch
     typedef decltype(f) F;
     pl::column_dot_rows<F, Rows>(
         [&](uint r) { return (device const half *)(x + ulong(routes[tile.first + r]) * p.x_rs); }, tile.rows, K, w,
-        w + p.plane1, w + p.meta, row, first, last, sums);
+        p.plane1, p.meta, row, first, last, sums);
   });
   if (Partitions > 1) {
 #pragma unroll

@@ -73,18 +73,20 @@ inline void pl_elements(thread Acc &acc, Fn fn) {
 // new one or `fresh` (a walk's first group); dequant(g, sink) decodes the loaded group g as dequant32_chunks does,
 // sink(c, lo, hi) with lo elements 4c..4c+3 and hi 16+4c..16+4c+3, each the f16 value larch_dequant gives.
 
-// The planes (planes_abi.h) of a [N, k] tensor at w, plane1 and meta at pl_layout's offsets.
+// The planes (planes_abi.h) of a [N, k] tensor at w, plane1 and meta at pl_layout's in-tile offsets: column's tile
+// starts (column / 64) tile_bytes into w, tile_bytes = meta + units 64 meta bytes.
 template <class F>
 struct PlaneColumn {
   device const uchar *p0, *p1, *pm;
   typename F::Payload packed;
   typename F::Meta hdr;
   void at(device const uchar *w, ulong plane1, ulong meta, uint k, uint column) thread {
-    const uint groups = k / 32, units = groups / F::MetaGroups;
-    const ulong tile = column / PL_TILE_ROWS, row = column % PL_TILE_ROWS;
-    p0 = w + (tile * groups * PL_TILE_ROWS + row) * F::P0;
-    p1 = w + plane1 + (tile * groups * PL_TILE_ROWS + row) * F::P1;
-    pm = w + meta + (tile * units * PL_TILE_ROWS + row) * F::MetaBytes;
+    const uint units = k / 32 / F::MetaGroups;
+    const ulong row = column % PL_TILE_ROWS;
+    device const uchar *tile = w + ulong(column / PL_TILE_ROWS) * (meta + ulong(units) * PL_TILE_ROWS * F::MetaBytes);
+    p0 = tile + row * F::P0;
+    p1 = tile + plane1 + row * F::P1;
+    pm = tile + meta + row * F::MetaBytes;
   }
   void load(uint g, bool fresh) thread {
     packed = F::load(p0 + ulong(g) * PL_TILE_ROWS * F::P0, p1 + ulong(g) * PL_TILE_ROWS * F::P1);
