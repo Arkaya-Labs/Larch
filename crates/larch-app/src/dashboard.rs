@@ -194,15 +194,34 @@ fn items(result: &str) -> Result<Vec<String>, String> {
 }
 
 /// An item's text as the read call gave it: the `text` of a JSON object that has one, as
-/// Notion's fetch answers (its page's lines), else the result itself.
+/// Notion's fetch answers (its page's lines, in Markdown, Markdown's escapes undone), else the
+/// result itself.
 fn item_text(result: String) -> String {
     match serde_json::from_str::<Value>(&result) {
         Ok(Value::Object(mut o)) => match o.remove("text") {
-            Some(Value::String(text)) => text,
+            Some(Value::String(text)) => unescaped(&text),
             _ => result,
         },
         _ => result,
     }
+}
+
+/// `markdown` with each backslash escape (a backslash before ASCII punctuation) undone: Notion
+/// writes a page's "$2,450.00" as "\$2,450.00", which is no sum, and a quote the user would not
+/// recognise.
+fn unescaped(markdown: &str) -> String {
+    let mut out = String::with_capacity(markdown.len());
+    let mut chars = markdown.chars().peekable();
+    while let Some(c) = chars.next() {
+        match chars.peek() {
+            Some(&next) if c == '\\' && next.is_ascii_punctuation() => {
+                out.push(next);
+                chars.next();
+            }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// A tool that keeps its whole result, which `tool::run` cuts at the tool's result cap.
@@ -1288,6 +1307,21 @@ impl Pass<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_notion_items_markdown_escapes_are_undone() {
+        let fetched = json!({
+            "title": "Bill",
+            "text": "Amount due: \\$2,450.00\nC:\\\\Users\\\\a, 2 \\* 3, \\n stays, \\q stays",
+        })
+        .to_string();
+        assert_eq!(
+            item_text(fetched),
+            "Amount due: $2,450.00\nC:\\Users\\a, 2 * 3, \\n stays, \\q stays"
+        );
+        // A result that is no object with a text is kept as it is, backslashes and all.
+        assert_eq!(item_text("Total: \\$5.00".into()), "Total: \\$5.00");
+    }
 
     #[test]
     fn a_stop_stops_the_job_and_waits_for_it_to_let_go() {
