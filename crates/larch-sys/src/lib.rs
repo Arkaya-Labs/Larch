@@ -87,3 +87,24 @@ pub fn exit_now(code: i32) -> ! {
         std::process::abort()
     }
 }
+
+/// Reads of `file` from now on skip the page cache (macOS's `F_NOCACHE`), for data read once in a
+/// while into memory of the caller's own, such as an MoE expert the SSD store reads: cached, its
+/// pages would take back the memory the store gave up. Every descriptor of the same open file
+/// shares the setting, so open the file for this reader alone.
+#[cfg(target_os = "macos")]
+pub fn no_page_cache(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    unsafe extern "C" {
+        fn fcntl(fd: std::ffi::c_int, cmd: std::ffi::c_int, ...) -> std::ffi::c_int;
+    }
+    // <sys/fcntl.h>: F_NOCACHE is 48 on macOS; a nonzero argument turns it on.
+    const F_NOCACHE: std::ffi::c_int = 48;
+    let on: std::ffi::c_int = 1;
+    // SAFETY: the descriptor is open for as long as `file` is borrowed, and F_NOCACHE takes one int
+    // argument and only sets a flag on that open file.
+    if unsafe { fcntl(file.as_raw_fd(), F_NOCACHE, on) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}

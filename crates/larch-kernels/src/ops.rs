@@ -13,7 +13,7 @@
 //! SAFETY (every call below): the first two checks hold, so the backend reads and writes only the
 //! tensors' ranges, apart from the device values above.
 
-use crate::{ConvState, GdnState, KError, KvPool, SampleParams, Stream, Tensor, check};
+use crate::{Buffer, ConvState, GdnState, KError, KvPool, SampleParams, Stream, Tensor, check};
 use larch_sys as sys;
 
 fn on(s: &Stream, t: &Tensor) -> Result<sys::larch_tensor, KError> {
@@ -355,6 +355,94 @@ pub fn mmvq_id_mixed(
     );
     // SAFETY: see the module docs.
     check(unsafe { sys::larch_mmvq_id_mixed(s.raw, &h, &c, &t, &x, &i, ptr(&wt), &o) })
+}
+
+/// The words of a store link's header (larch.h `larch_store_link`), and where its picks and copies
+/// start, for [`moe_store_route`]'s answering thread.
+pub mod store_link {
+    /// The device: `value + round`, when it asks.
+    pub const ASK: u64 = 0;
+    /// The host: the ask it answered.
+    pub const ANSWER: u64 = 1;
+    /// The device's first failure (or the host's `HOST_FAILED`), else 0.
+    pub const STATUS: u64 = 2;
+    /// The host, with an answer: the copies to run.
+    pub const COPIES: u64 = 3;
+    /// The device: the call's value, once its live picks are in the picks (every call).
+    pub const ROUTED: u64 = 4;
+    /// The device, with `ROUTED`: live rows x used.
+    pub const PICKS: u64 = 5;
+    /// The first pick's word.
+    pub const PICK0: u64 = 8;
+    /// Bytes of one copy (`larch_store_copy`: src, dst, bytes, each a little-endian u64).
+    pub const COPY_BYTES: u64 = 24;
+    pub use larch_sys::{
+        LARCH_STORE_BAD_COPY as BAD_COPY, LARCH_STORE_HOST_FAILED as HOST_FAILED,
+        LARCH_STORE_TIMEOUT as TIMEOUT, LARCH_STORE_UNANSWERED as UNANSWERED,
+    };
+
+    /// The byte where the copies start (larch.h `LARCH_STORE_COPIES_AT`).
+    pub fn copies_at(max_picks: u32) -> u64 {
+        (32 + 4 * u64::from(max_picks)).next_multiple_of(8)
+    }
+
+    /// The bytes of a link of `max_picks` picks and `max_copies` copies.
+    pub fn bytes(max_picks: u32, max_copies: u32) -> u64 {
+        copies_at(max_picks) + COPY_BYTES * u64::from(max_copies)
+    }
+}
+
+/// [`moe_store_route`]'s link: the layer's header, picks and copies at `off` of `link`, the staging
+/// the host reads experts into (both link memory, [`Buffer::alloc_link`]), and the store buffer the
+/// copies write.
+pub struct StoreRoute<'a> {
+    pub link: &'a Buffer,
+    pub off: u64,
+    pub max_picks: u32,
+    pub max_copies: u32,
+    pub staging: &'a Buffer,
+    pub slots: &'a Buffer,
+    /// This call's: its low 8 bits 0, and not the layer's last call's.
+    pub value: u32,
+    /// Polls of the answer per ask before the device gives up (`store_link::TIMEOUT`).
+    pub spin: u32,
+}
+
+/// The expert store's route of one layer (ABI 9): each live pick of `ids` (i32 `[rows, used]`)
+/// through `table` (i32 `[experts]` in link memory: a slot, or < 0 for an expert not in memory) into
+/// `out`, asking the host through the link only while a pick has no slot (larch.h
+/// `larch_moe_store_route`). A host thread must answer, also on the CPU devices, where the call runs
+/// (and waits) on the calling thread. Refused inside a capture; a backend without it answers
+/// [`KError::Unsupported`].
+pub fn moe_store_route(
+    s: &Stream,
+    r: &StoreRoute,
+    ids: &Tensor,
+    live: u32,
+    table: &Tensor,
+    out: &Tensor,
+) -> Result<(), KError> {
+    s.outside_capture()?;
+    if r.slots.inner.readonly {
+        return Err(KError::InvalidArg);
+    }
+    for b in [r.link, r.staging, r.slots] {
+        s.uses(b)?;
+    }
+    let (i, t, o) = (on(s, ids)?, on(s, table)?, written(s, out)?);
+    let raw = sys::larch_store_route {
+        link: r.link.inner.raw,
+        staging: r.staging.inner.raw,
+        slots: r.slots.inner.raw,
+        off: r.off,
+        max_picks: r.max_picks,
+        max_copies: r.max_copies,
+        value: r.value,
+        spin: r.spin,
+    };
+    // SAFETY: see the module docs; the backend checks that the link's header, picks and copies lie
+    // inside `link`, and each copy it runs inside `staging` and `slots`.
+    check(unsafe { sys::larch_moe_store_route(s.raw, &raw, &i, live, &t, &o) })
 }
 
 /// [`mmvq_id`] of `gate` and of `up` on `x` by `ids`, then [`silu_mul`], into `out` (f16 `[rows, slots, N]`), in
