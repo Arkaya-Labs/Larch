@@ -2,8 +2,6 @@
 
 use std::{
     collections::HashMap,
-    fs::File,
-    io::BufReader,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     path::{Path, PathBuf},
     sync::{
@@ -20,7 +18,9 @@ use larch_engine::{
 };
 use larch_model::projector::{ImagePixels, ProjectorConfig};
 use larch_model::vision::{Image, image_tokens};
-use larch_model::{ChatTemplate, Detokenizer, Message, ModelConfig, MoeCfg, Tokenizer, gguf::Gguf};
+use larch_model::{
+    ChatTemplate, Detokenizer, Message, ModelConfig, MoeCfg, Tokenizer, gguf::ModelFile,
+};
 use larch_records::{
     DeploymentSnapshot, Health, HealthState, KnobControl, RejectReason, RingHandle, knob_id,
 };
@@ -112,6 +112,9 @@ pub struct GenParams {
     /// `score_ids`; a bad or empty pattern is `InvalidRequest(GRAMMAR_PATTERN)`, one past the
     /// DFA size limit `InvalidRequest(GRAMMAR_SIZE)`.
     pub grammar: Option<Grammar>,
+    /// Never stop at the model's end of turn, so the answer runs to `max_tokens` (llama-server's
+    /// `ignore_eos`, for load tests). The engine refuses it with a `grammar` or `score_ids`.
+    pub ignore_eos: bool,
 }
 
 impl Default for GenParams {
@@ -136,6 +139,7 @@ impl Default for GenParams {
             score_ids: Vec::new(),
             class: Class::Foreground,
             grammar: None,
+            ignore_eos: false,
         }
     }
 }
@@ -484,10 +488,11 @@ impl Runtime {
             max_tokens,
             stop_tokens: self.tokenizer.eog().to_vec(),
             logprobs: p.logprobs,
-            ignore_eos: false,
+            ignore_eos: p.ignore_eos,
             session: 0,
             keep_kv: false,
             prefix_cache: p.prefix_cache,
+            shares_prefix: false,
             cache_namespace: p.cache_namespace,
             history_end: 0,
             score_ids: p.score_ids.clone(),
@@ -512,9 +517,8 @@ impl Larch {
     /// The tokenizer and template are read first, so a bad header fails before the weights load.
     pub fn load(opts: LoadOptions) -> Result<Self, LoadError> {
         let (tokenizer, template, moe) = {
-            let file = File::open(&opts.model).map_err(|_| LoadError::Io)?;
-            let len = file.metadata().map_err(|_| LoadError::Io)?.len();
-            let g = Gguf::read(BufReader::new(file), len)?; // dropped before the weights load
+            // Every part of a split model: its config reads tensors of any part.
+            let (_, g) = ModelFile::open(&opts.model)?; // dropped before the weights load
             let tokenizer = Tokenizer::from_gguf(&g)?;
             let template = ChatTemplate::from_gguf(&g, &tokenizer)?;
             let cfg = ModelConfig::from_gguf(&g)?;
@@ -593,7 +597,19 @@ impl Larch {
     /// Generates without a session; the engine never parks this request's KV.
     pub fn generate(&self, prompt: Prompt, p: GenParams) -> Result<TextStream, EngineError> {
         let tokens = self.runtime.encode_prompt(prompt, &p.tools, p.thinking)?;
-        let request = self.runtime.request(tokens, &p);
+        self.generate_images(tokens, Vec::new(), p)
+    }
+
+    /// [`Larch::generate`] on tokens the caller rendered, with the `images` their prompt places
+    /// ([`Runtime::encode_images`]); none is a plain token prompt.
+    pub(crate) fn generate_images(
+        &self,
+        tokens: Vec<u32>,
+        images: Vec<ImageSpan>,
+        p: GenParams,
+    ) -> Result<TextStream, EngineError> {
+        let mut request = self.runtime.request(tokens, &p);
+        request.images = images;
         let opens = self.runtime.opens_thinking(&request.prompt);
         let (handle, next) = self.runtime.submit(request, &p)?;
         Ok(TextStream::new(
@@ -641,7 +657,7 @@ impl Larch {
     /// stream (with [`GenParams::progress`], so it reports [`TextEvent::Prefilled`]) ends when the document is cached, and a
     /// stream dropped before then withdraws the part read. A document the plan cannot hold is
     /// `InvalidRequest(DOC_TOO_LONG)`, whose `document_fit(..).max_tokens` says how long one may
-    /// be (the longest pin is that, not the context's 131,072: a turn's room is kept out);
+    /// be (the longest pin is that, not the context's most: a turn's room is kept out);
     /// an engine without a prefix cache is `InvalidRequest(NO_PREFIX_CACHE)`. The pins held with
     /// [`TURN_ROOM`] must fit the KV pool: one that would pass that is
     /// `InvalidRequest(PINS_FULL)`; drop (after exporting) the pins the active chat no longer

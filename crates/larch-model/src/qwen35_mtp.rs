@@ -5,6 +5,12 @@
 //! full-attention decoder layer with its own KV, the shared head norm and the target's head. Its KV
 //! position p holds that pair, so every committed position goes through [`MtpDrafter::observe`];
 //! [`MtpDrafter::propose`] chains its guesses, each step feeding its own output hidden state.
+//!
+//! Qwen 4's (`src/models/qwen4exp.cpp`, `graph_mtp`) pairs the token with the target's hyper-connection
+//! streams before the head mix, `hc * d` wide: each stream normed on its own, its own
+//! `eh_proj(concat(enorm(embed(token)), hnorm_j(h_j)))`, then the block's layer between its mixes
+//! (its attention sparse with an index of its own), its own head mix and the target's head; the
+//! streams are the next step's hidden state.
 
 use std::ops::Range;
 
@@ -26,12 +32,13 @@ const PAGE: u32 = 16;
 /// The most guesses one [`MtpDrafter::propose`] makes.
 pub const MTP_GUESSES: u32 = 16;
 
-/// One sequence's MTP context: the block's K and V of every observed position, and the target's
-/// final hidden state at the last one, which the next position pairs with.
+/// One sequence's MTP context: the block's K and V of every observed position (and Qwen 4's index
+/// beside them, a second pool layer), and the target's final hidden state at the last one, which
+/// the next position pairs with.
 pub struct MtpCache {
     k: Buffer,
     v: Buffer,
-    /// f32 `[1, d]`.
+    /// f32 `[1, hc d]`.
     h: Buffer,
     len: u32,
 }
@@ -63,11 +70,11 @@ pub struct MtpDrafter {
     /// i32: tokens `[rows]`, positions `[rows]`, hidden-state gather ids or decode lengths `[rows]`,
     /// then the chunk's start and length.
     aux: Buffer,
-    /// f16 `[rows, 2 d]`: the normed embedding and hidden state.
+    /// f16 `[rows hc, 2 d]`: the normed embedding and hidden state, a row a stream.
     cat: Buffer,
     /// i32 `0..rows`.
     iota: Buffer,
-    /// f32 `[1, d]` zeros: the hidden state before position 0.
+    /// f32 `[1, hc d]` zeros: the hidden state before position 0.
     zero: Buffer,
     /// i32 `[1, pages]`: `0..pages`, every cache's own pages.
     table: Buffer,
@@ -75,11 +82,22 @@ pub struct MtpDrafter {
     logits: Buffer,
     /// sample_prep's top-64 values, ids and LSE, one row a guess.
     top: Buffer,
-    /// f32 `[rows, d]`: every batch row's final hidden state ([`MtpDrafter::taps`]).
+    /// f32 `[rows, hc d]`: every batch row's final hidden state ([`MtpDrafter::taps`]).
     taps: Buffer,
     rows: i64,
     d: i64,
+    /// The hidden state's width: `hc d`.
+    w: i64,
+    /// Pool layers a cache holds: the block's K and V, then Qwen 4's index.
+    layers: u32,
     vocab: i64,
+}
+
+/// An [`MtpCache`]'s pool layers for a target of config `c`: Qwen 4's block keeps its sparse
+/// attention's index in a second.
+// ponytail: a Qwen 4 GGUF whose block attends densely sizes the unused index layer too.
+fn cache_layers(c: &ModelConfig) -> u32 {
+    1 + u32::from(c.arch == Arch::Qwen4)
 }
 
 impl Transformer {
@@ -90,15 +108,9 @@ impl Transformer {
         (g.tensors.iter())
             .filter(|t| t.name.starts_with(&at))
             .fold(0, |a, t| {
-                let side = t.name.contains("ffn_gate_inp");
+                let side = t.name.contains("ffn_gate_inp") || t.name.contains(".indexer.");
                 let n = t.dims.iter().fold(1u64, |a, &d| a.saturating_mul(d));
-                // bf16 (GGML type 30) has no DType, so the header leaves it at 0 bytes.
-                let raw = if t.ggml_type == 30 {
-                    n.saturating_mul(2)
-                } else {
-                    t.bytes
-                };
-                a.saturating_add(raw)
+                a.saturating_add(t.bytes)
                     .saturating_add(if side { n.saturating_mul(2) } else { 0 })
             })
     }
@@ -113,37 +125,108 @@ impl Transformer {
         kv: &KvPool,
         cat: &Tensor,
         iota: &Tensor,
+        pooled: u64,
     ) -> Result<(), KError> {
         // Its rows are plain rows, whatever step ran last.
         self.check.set(false);
         let m = self.mtp.as_ref().ok_or(KError::InvalidArg)?;
         let rows = b.token_ids.shape()[0];
-        let (d, eps) = (i64::from(self.cfg.d_model), self.cfg.rms_eps);
-        if rows > self.max_rows || cat.shape() != [rows, 2 * d] {
+        let (d, eps, hc) = (
+            i64::from(self.cfg.d_model),
+            self.cfg.rms_eps,
+            i64::from(self.cfg.hc),
+        );
+        if rows > self.max_rows || cat.shape() != [rows * hc, 2 * d] {
             return Err(KError::InvalidArg);
         }
         let sc = &self.sc;
         let x = Tensor::new(&sc.x, 0, DType::F32, &[rows, d])?;
-        let hin = Tensor::new(&sc.t, 0, DType::F32, &[rows, d])?;
-        let h = Tensor::new(&sc.h, 0, DType::F16, &[rows, d])?;
+        let hin = self.nextn_in(rows)?;
         ops::embed(s, &self.embed_table()?, &b.token_ids, &x)?;
-        ops::rmsnorm(s, &x, &self.t(m.enorm)?, eps, &cat.cols(0, d)?)?;
-        ops::rmsnorm(s, &hin, &self.t(m.hnorm)?, eps, &cat.cols(d, d)?)?;
-        self.linear(s, m.eh_proj, None, cat, &h)?;
-        // f16 to the f32 residual stream: a row gather widens.
-        ops::embed(s, &h, &iota.rows(0, rows)?, &x)?;
         let io = self.attn_io(rows)?;
-        self.layer(s, self.layers.len(), &m.layer, b, None, kv, &io)
+        let Some(q) = &self.q4 else {
+            let h = Tensor::new(&sc.h, 0, DType::F16, &[rows, d])?;
+            ops::rmsnorm(s, &x, &self.t(m.enorm)?, eps, &cat.cols(0, d)?)?;
+            ops::rmsnorm(s, &hin, &self.t(m.hnorm)?, eps, &cat.cols(d, d)?)?;
+            self.linear(s, m.eh_proj, None, cat, &h)?;
+            // f16 to the f32 residual stream: a row gather widens.
+            ops::embed(s, &h, &iota.rows(0, rows)?, &x)?;
+            return self.layer(s, self.layers.len(), &m.layer, b, None, kv, &io);
+        };
+        // A row a stream: stream j's own norm of its hidden state beside the normed embedding.
+        let streams = cat.reshape(&[rows, hc * 2 * d])?;
+        for j in 0..hc {
+            let hnorm = W {
+                off: m.hnorm.off + DType::F32.bytes((j * d) as u64),
+                shape: [d, 0],
+                ..m.hnorm
+            };
+            ops::rmsnorm(s, &x, &self.t(m.enorm)?, eps, &streams.cols(2 * j * d, d)?)?;
+            ops::rmsnorm(
+                s,
+                &hin.cols(j * d, d)?,
+                &self.t(hnorm)?,
+                eps,
+                &streams.cols((2 * j + 1) * d, d)?,
+            )?;
+        }
+        let xw = Tensor::new(&q.xw, 0, DType::F32, &[rows * hc, d])?;
+        self.linear(s, m.eh_proj, None, cat, &xw)?;
+        let sp = q.qsa.as_ref();
+        sp.inspect(|sp| sp.draft.set(Some(DType::I32.bytes(4 * pooled))));
+        let r = self.hc_layer(s, self.layers.len(), &m.layer, b, None, kv, &io);
+        sp.inspect(|sp| sp.draft.set(None));
+        r
     }
 
-    /// The logits `[1, vocab]` of the MTP block's one-row output in `x`, its head norm left in `h`.
-    fn nextn_head(&self, s: &Stream, logits: &Tensor) -> Result<(), KError> {
+    /// The block's hidden-state input, f32 `[rows, hc d]`: the scratch's `t`, Qwen 4's normed streams'
+    /// (whose mixes come after the block's norms read it).
+    fn nextn_in(&self, rows: i64) -> Result<Tensor<'_>, KError> {
+        let w = i64::from(self.cfg.hc) * i64::from(self.cfg.d_model);
+        match &self.q4 {
+            Some(q) => Tensor::new(&q.xn, 0, DType::F32, &[rows, w]),
+            None => Tensor::new(&self.sc.t, 0, DType::F32, &[rows, w]),
+        }
+    }
+
+    /// Stages the pooled positions of the block's rows at positions `from..from + n`, row by row in
+    /// Qwen 4's sparse attention's `pos` ([`crate::HostRows::pooled`], text rows); nothing on any
+    /// other model.
+    fn nextn_pooled(&self, s: &Stream, from: u32, n: u32) -> Result<(), KError> {
+        let Some(sp) = self.q4.as_ref().and_then(|q| q.qsa.as_ref()) else {
+            return Ok(());
+        };
+        let planes: Vec<[i32; 4]> = (from..from + n)
+            .map(|p| match (p + 1).checked_sub(sp.block.max(1)) {
+                Some(q) => [q as i32, q as i32, q as i32, 0],
+                None => [0; 4],
+            })
+            .collect();
+        s.upload(&sp.pos, 0, planes.as_flattened())
+    }
+
+    /// The logits `[1, vocab]` of the MTP block's one-row output in `x` (Qwen 4's streams), its head
+    /// norm (mix) left in `h`.
+    fn nextn_head(&self, s: &Stream, logits: &Tensor, iota: &Tensor) -> Result<(), KError> {
         let m = self.mtp.as_ref().ok_or(KError::InvalidArg)?;
         let d = i64::from(self.cfg.d_model);
         let x = Tensor::new(&self.sc.x, 0, DType::F32, &[1, d])?;
         let h = Tensor::new(&self.sc.h, 0, DType::F16, &[1, d])?;
-        ops::rmsnorm(s, &x, &self.t(m.head_norm)?, self.cfg.rms_eps, &h)?;
+        match self.q4.as_ref().and_then(|q| q.mtp_head.as_ref()) {
+            Some(mix) => self.hc_head_by(s, mix, 1, &iota.rows(0, 1)?, &h)?,
+            None => ops::rmsnorm(s, &x, &self.t(m.head_norm)?, self.cfg.rms_eps, &h)?,
+        }
         self.linear(s, self.output, None, &h, logits)
+    }
+
+    /// The block's output hidden state of its one row, f32 `[1, hc d]`: the scratch's `h` (f16, Qwen
+    /// 3.5's normed row), Qwen 4's streams.
+    fn nextn_out(&self) -> Result<Tensor<'_>, KError> {
+        let d = i64::from(self.cfg.d_model);
+        match &self.q4 {
+            Some(q) => Tensor::new(&q.xw, 0, DType::F32, &[1, q.hc * d]),
+            None => Tensor::new(&self.sc.h, 0, DType::F16, &[1, d]),
+        }
     }
 }
 
@@ -160,7 +243,11 @@ impl MtpDrafter {
             return Ok(None);
         }
         let dev = s.device();
-        let (d, vocab) = (i64::from(t.cfg.d_model), i64::from(t.cfg.vocab));
+        let (d, vocab, hc) = (
+            i64::from(t.cfg.d_model),
+            i64::from(t.cfg.vocab),
+            i64::from(t.cfg.hc),
+        );
         let r = (rows as i64).max(i64::from(MTP_GUESSES));
         // Below 2^30 positions, the u32 position sums below cannot overflow.
         let pages = (max_context.checked_add(MTP_GUESSES))
@@ -171,57 +258,63 @@ impl MtpDrafter {
         let buf = |t: DType, n: i64| Buffer::alloc(dev, t.bytes(n as u64).max(1));
         let m = MtpDrafter {
             aux: buf(DType::I32, 3 * r + 2)?,
-            cat: buf(DType::F16, r * 2 * d)?,
+            cat: buf(DType::F16, r * hc * 2 * d)?,
             iota: buf(DType::I32, r)?,
-            zero: buf(DType::F32, d)?,
+            zero: buf(DType::F32, hc * d)?,
             table: buf(DType::I32, i64::from(pages))?,
             pages,
             logits: buf(DType::F32, vocab)?,
             top: buf(DType::F32, g * 129)?,
-            taps: buf(DType::F32, r * d)?,
+            taps: buf(DType::F32, r * hc * d)?,
             rows: r,
             d,
+            w: hc * d,
+            layers: cache_layers(&t.cfg),
             vocab,
         };
         s.upload(&m.iota, 0, &(0..r as i32).collect::<Vec<_>>())?;
-        s.upload(&m.zero, 0, &vec![0f32; d as usize])?;
+        s.upload(&m.zero, 0, &vec![0f32; (hc * d) as usize])?;
         s.upload(&m.table, 0, &(0..pages as i32).collect::<Vec<_>>())?;
         Ok(Some(m))
     }
 
     /// Device bytes of [`MtpDrafter::new`] for a target of config `c`.
     pub fn scratch_bytes(c: &ModelConfig, rows: usize, max_context: u32) -> u64 {
-        let (d, vocab) = (u64::from(c.d_model), u64::from(c.vocab));
+        let (d, vocab, w) = (
+            u64::from(c.d_model),
+            u64::from(c.vocab),
+            u64::from(c.hc) * u64::from(c.d_model),
+        );
         let r = (rows as u64).max(u64::from(MTP_GUESSES));
         let pages = u64::from(max_context.saturating_add(MTP_GUESSES).div_ceil(PAGE));
         4 * (3 * r + 2)
-            + 4 * r * d
+            + 4 * r * u64::from(c.hc) * d
             + 4 * r
-            + 4 * d
+            + 4 * w
             + 4 * pages
             + 4 * vocab
             + 4 * 129 * u64::from(MTP_GUESSES)
-            + 4 * r * d
+            + 4 * r * w
     }
 
     /// Device bytes of one [`MtpCache`] of a target of config `c` at `max_context`.
     pub fn cache_bytes(c: &ModelConfig, max_context: u32) -> u64 {
         let page = u64::from(PAGE);
         let positions = (u64::from(max_context) + u64::from(MTP_GUESSES)).div_ceil(page) * page;
-        let kvd = u64::from(c.n_kv_heads) * u64::from(c.head_dim);
-        2 * DType::F16.bytes(positions * kvd) + 4 * u64::from(c.d_model)
+        let kvd = u64::from(c.n_kv_heads) * u64::from(c.head_dim) * u64::from(cache_layers(c));
+        2 * DType::F16.bytes(positions * kvd) + 4 * u64::from(c.hc) * u64::from(c.d_model)
     }
 
     /// An empty cache, sized as the drafter.
     pub fn cache(&self, t: &Transformer, s: &Stream) -> Result<MtpCache, KError> {
         let dev = s.device();
         let c = &t.cfg;
-        let kvd = u64::from(c.n_kv_heads) * u64::from(c.head_dim);
+        let kvd = u64::from(c.n_kv_heads) * u64::from(c.head_dim) * u64::from(self.layers);
         let bytes = DType::F16.bytes(u64::from(self.pages) * u64::from(PAGE) * kvd);
         Ok(MtpCache {
             k: Buffer::alloc(dev, bytes)?,
             v: Buffer::alloc(dev, bytes)?,
-            h: Buffer::alloc(dev, 4 * self.d as u64)?,
+            h: Buffer::alloc(dev, 4 * self.w as u64)?,
             len: 0,
         })
     }
@@ -233,7 +326,7 @@ impl MtpDrafter {
             layers: &[],
             final_state: true,
             rows: Tensor::new(&self.iota, 0, DType::I32, &[n])?,
-            out: Tensor::new(&self.taps, 0, DType::F32, &[n, self.d])?,
+            out: Tensor::new(&self.taps, 0, DType::F32, &[n, self.w])?,
         })
     }
 
@@ -243,7 +336,7 @@ impl MtpDrafter {
             v: &c.v,
             n_blocks: self.pages,
             block_tokens: PAGE,
-            n_layers: 1,
+            n_layers: self.layers,
             n_kv_heads: t.cfg.n_kv_heads,
             head_dim: t.cfg.head_dim,
             dtype: DType::F16,
@@ -292,14 +385,14 @@ impl MtpDrafter {
         v.resize(3 * r as usize, 0);
         v.extend([c.len as i32, k as i32]);
         s.upload(&self.aux, 0, &v)?;
-        let d = self.d;
-        let taps = Tensor::new(&self.taps, 0, DType::F32, &[n as i64, d])?;
-        let hin = Tensor::new(&t.sc.t, 0, DType::F32, &[k, d])?;
+        let w = self.w;
+        let taps = Tensor::new(&self.taps, 0, DType::F32, &[n as i64, w])?;
+        let hin = t.nextn_in(k)?;
         let kept = if c.len == 0 { &self.zero } else { &c.h };
         let one = Tensor::new(&self.iota, 0, DType::I32, &[1])?;
         ops::embed(
             s,
-            &Tensor::new(kept, 0, DType::F32, &[1, d])?,
+            &Tensor::new(kept, 0, DType::F32, &[1, w])?,
             &one,
             &hin.rows(0, 1)?,
         )?;
@@ -307,7 +400,8 @@ impl MtpDrafter {
             ops::embed(s, &taps, &self.i32s(2 * r, k - 1)?, &hin.rows(1, k - 1)?)?;
         }
         let last = self.i32s(2 * r + k - 1, 1)?;
-        ops::embed(s, &taps, &last, &Tensor::new(&c.h, 0, DType::F32, &[1, d])?)?;
+        ops::embed(s, &taps, &last, &Tensor::new(&c.h, 0, DType::F32, &[1, w])?)?;
+        t.nextn_pooled(s, c.len, k as u32)?;
         let (tok, pos) = (self.i32s(0, k)?, self.i32s(r, k)?);
         let b = StepBatch {
             token_ids: tok,
@@ -323,9 +417,10 @@ impl MtpDrafter {
             attn_splits: 0,
             check: false,
         };
-        let cat = Tensor::new(&self.cat, 0, DType::F16, &[k, 2 * d])?;
+        let (d, hc) = (self.d, self.w / self.d);
+        let cat = Tensor::new(&self.cat, 0, DType::F16, &[k * hc, 2 * d])?;
         let iota = Tensor::new(&self.iota, 0, DType::I32, &[r])?;
-        t.nextn_block(s, &b, &self.pool(t, c), &cat, &iota)?;
+        t.nextn_block(s, &b, &self.pool(t, c), &cat, &iota, 0)?;
         c.len += k as u32;
         Ok(())
     }
@@ -350,16 +445,17 @@ impl MtpDrafter {
         if !fits {
             return Err(KError::InvalidArg);
         }
-        let (r, d, g) = (self.rows, self.d, i64::from(MTP_GUESSES));
+        let (r, d, w, g) = (self.rows, self.d, self.w, i64::from(MTP_GUESSES));
         let mut v = vec![0i32; r as usize];
         v[0] = anchor as i32;
         v.extend((0..r as i32).map(|j| c.len as i32 + j));
         v.extend((0..r as i32).map(|j| c.len as i32 + j + 1));
         v.resize(3 * r as usize + 2, 0);
         s.upload(&self.aux, 0, &v)?;
+        t.nextn_pooled(s, c.len, n)?;
         let one = Tensor::new(&self.iota, 0, DType::I32, &[1])?;
         let iota = Tensor::new(&self.iota, 0, DType::I32, &[r])?;
-        let cat = Tensor::new(&self.cat, 0, DType::F16, &[1, 2 * d])?;
+        let cat = Tensor::new(&self.cat, 0, DType::F16, &[w / d, 2 * d])?;
         let logits = Tensor::new(&self.logits, 0, DType::F32, &[1, self.vocab])?;
         let ids = |i: i64| Tensor::new(&self.top, 4 * 64 * (g + i) as u64, DType::I32, &[1, 64]);
         let kept = if c.len == 0 { &self.zero } else { &c.h };
@@ -371,16 +467,11 @@ impl MtpDrafter {
             penalty_window: 0,
         };
         for i in 0..i64::from(n) {
-            let hin = Tensor::new(&t.sc.t, 0, DType::F32, &[1, d])?;
+            let hin = t.nextn_in(1)?;
             // The first step pairs with the target's hidden state, each later one with its own.
             match i {
-                0 => ops::embed(s, &Tensor::new(kept, 0, DType::F32, &[1, d])?, &one, &hin)?,
-                _ => ops::embed(
-                    s,
-                    &Tensor::new(&t.sc.h, 0, DType::F16, &[1, d])?,
-                    &one,
-                    &hin,
-                )?,
+                0 => ops::embed(s, &Tensor::new(kept, 0, DType::F32, &[1, w])?, &one, &hin)?,
+                _ => ops::embed(s, &t.nextn_out()?, &one, &hin)?,
             }
             let tok = match i {
                 0 => self.i32s(0, 1)?,
@@ -400,8 +491,8 @@ impl MtpDrafter {
                 attn_splits: 0,
                 check: false,
             };
-            t.nextn_block(s, &b, &pool, &cat, &iota)?;
-            t.nextn_head(s, &logits)?;
+            t.nextn_block(s, &b, &pool, &cat, &iota, i as u64)?;
+            t.nextn_head(s, &logits, &iota)?;
             let vals = Tensor::new(&self.top, 4 * 64 * i as u64, DType::F32, &[1, 64])?;
             let lse = Tensor::new(&self.top, 4 * (128 * g + i) as u64, DType::F32, &[1])?;
             ops::sample_prep(s, &logits, &[p], None, &vals, &ids(i)?, &lse)?;
@@ -585,11 +676,21 @@ mod tests {
     }
 
     /// One observe of a step's four rows leaves the cache as four one-row observes do, which pair
-    /// each row with the kept hidden state only: the same guesses and logits.
+    /// each row with the kept hidden state only: the same guesses and logits, in Qwen 3.5 and in
+    /// Qwen 4 (its streams' hidden states, its block's sparse index).
     #[test]
     fn observing_rows_together_pairs_them_as_one_by_one() {
-        let path = std::env::temp_dir().join(format!("larch-mtp-rows-{}.gguf", std::process::id()));
-        std::fs::write(&path, tiny::gguf_mtp(Arch::Qwen35Moe, 7)).unwrap();
+        for arch in [Arch::Qwen35Moe, Arch::Qwen4] {
+            observe_rows(arch);
+        }
+    }
+
+    fn observe_rows(arch: Arch) {
+        let path = std::env::temp_dir().join(format!(
+            "larch-mtp-rows-{arch:?}-{}.gguf",
+            std::process::id()
+        ));
+        std::fs::write(&path, tiny::gguf_mtp(arch, 7)).unwrap();
         let dev = Device::open(CPU).unwrap();
         let s = Stream::new(&dev).unwrap();
         let t = Transformer::load_mtp(&path, &dev, &s, 8, Placement::default()).unwrap();
@@ -597,7 +698,7 @@ mod tests {
         let dr = MtpDrafter::new(&t, &s, 8, 64).unwrap().unwrap();
         // Stand-in final states of a 4-row step.
         let mut seed = 0x9e37_79b9u32;
-        let taps: Vec<f32> = (0..4 * dr.d)
+        let taps: Vec<f32> = (0..4 * dr.w)
             .map(|_| {
                 seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 (seed >> 8) as f32 / (1u32 << 23) as f32 - 1.0
@@ -620,12 +721,41 @@ mod tests {
             dr.propose(&t, &s, &b, 23, 2).unwrap(),
             dr.last_logits(&s).unwrap(),
         );
-        assert_eq!(ga, gb);
+        assert_eq!(ga, gb, "{arch:?}");
         let err = la
             .iter()
             .zip(&lb)
             .fold(0f32, |m, (x, y)| m.max((x - y).abs()));
-        assert!(err < 1e-3, "{err}");
+        assert!(err < 1e-3, "{arch:?}: {err}");
+        assert!(
+            la.iter().all(|x| x.is_finite()) && la.iter().any(|&x| x != 0.0),
+            "{arch:?}"
+        );
+    }
+
+    /// Qwen 4's drafter allocates what the fit reserves for it, and its guesses run: the block's
+    /// streams, its own index beside its K and V, its head mix.
+    #[test]
+    fn qwen4_drafter_takes_what_the_fit_reserves() {
+        let path = std::env::temp_dir().join(format!("larch-mtp-q4-{}.gguf", std::process::id()));
+        std::fs::write(&path, tiny::gguf_mtp(Arch::Qwen4, 3)).unwrap();
+        let dev = Device::open(CPU).unwrap();
+        let s = Stream::new(&dev).unwrap();
+        let t = Transformer::load_mtp(&path, &dev, &s, 8, Placement::default()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let dr = MtpDrafter::new(&t, &s, 8, 64).unwrap().unwrap();
+        let c = dr.cache(&t, &s).unwrap();
+        let bufs = [
+            &dr.aux, &dr.cat, &dr.iota, &dr.zero, &dr.table, &dr.logits, &dr.top, &dr.taps,
+        ];
+        let got: u64 = bufs.iter().map(|b| b.bytes()).sum();
+        assert_eq!(got, MtpDrafter::scratch_bytes(&t.cfg, 8, 64));
+        let got = c.k.bytes() + c.v.bytes() + c.h.bytes();
+        assert_eq!(got, MtpDrafter::cache_bytes(&t.cfg, 64));
+        assert_eq!((dr.w, dr.layers), (tiny::HC as i64 * dr.d, 2));
+        let guesses = dr.propose(&t, &s, &c, 17, 4).unwrap();
+        assert_eq!(guesses.len(), 4);
+        assert!(dr.last_logits(&s).unwrap().iter().all(|x| x.is_finite()));
     }
 
     /// The fit's figure holds the bf16 tensors' raw bytes, which the header's size leaves at 0
@@ -638,8 +768,8 @@ mod tests {
         let (mut want, mut bf16) = (0, 0);
         for t in g.tensors.iter().filter(|t| t.name.starts_with(&at)) {
             let n: u64 = t.dims.iter().product();
-            bf16 += u32::from(t.ggml_type == 30);
-            want += if t.ggml_type == 30 { 2 * n } else { t.bytes };
+            bf16 += u32::from(t.ggml_type == gguf::BF16);
+            want += t.bytes;
             want += if t.name.contains("ffn_gate_inp") {
                 2 * n
             } else {

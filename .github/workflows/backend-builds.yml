@@ -88,7 +88,9 @@ jobs:
     concurrency:
       group: backend-builds-cuda-windows-${{ github.ref }}${{ inputs.release && '-release' || '' }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' && !inputs.release }}
-    timeout-minutes: 120
+    # A release runs the tests (~65 min) and then builds the fat-binary archives (over 55 min) on a
+    # hosted runner without the caches; 0.1.1's run hit a 120-minute limit in the archive build.
+    timeout-minutes: 300
     env:
       LARCH_BACKEND: CUDA
     defaults:
@@ -248,7 +250,8 @@ jobs:
     concurrency:
       group: backend-builds-cuda-linux-${{ github.ref }}${{ inputs.release && '-release' || '' }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' && !inputs.release }}
-    timeout-minutes: 120
+    # The 0.1.1 release run took 111 of the old 120 minutes here.
+    timeout-minutes: 300
     container: nvidia/cuda:13.4.2-devel-ubuntu24.04@sha256:7005688f5eaa5a9aaa9e555f546107c4454446a543347fd48b0bdb63ea027ad2
     env:
       LARCH_BACKEND: CUDA
@@ -357,7 +360,8 @@ jobs:
     concurrency:
       group: backend-builds-hip-linux-${{ github.ref }}${{ inputs.release && '-release' || '' }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' && !inputs.release }}
-    timeout-minutes: 90
+    # The 0.1.1 release run took 80 of the old 90 minutes here.
+    timeout-minutes: 300
     env:
       ROCM_IMAGE: rocm/dev-ubuntu-24.04:10.0.0-full@sha256:a90cf047f615abe70fbef83c64def0a2d549ef37a39c8ea545430aba4981b374
       ROCM: larch-ci-rocm

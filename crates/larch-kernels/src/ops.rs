@@ -381,8 +381,9 @@ pub fn fused_moe_gate_up(
 
 /// The shared expert's down projection of `shared` = (weight, activation, f16 `[rows, 1]` gate), when given, gated
 /// and added to the f32 residual `x`, then the routed experts' weighted down projection of `act` added to it, in
-/// one call (`larch_fused_moe_down`): [`mmvq`], [`sigmoid_mul`] and [`add`], then [`mmvq_id`] and [`add`].
-/// `Unsupported` where the backend lacks it.
+/// one call (`larch_fused_moe_down`): [`mmvq`], [`sigmoid_mul`] and [`add`], then [`mmvq_id`] and [`add`]. Without
+/// `shared`, an f16 `x` is written with the routed down alone ([`mmvq_id`]'s bytes). `Unsupported` where the
+/// backend lacks it.
 pub fn fused_moe_down(
     s: &Stream,
     down: &Tensor,
@@ -402,24 +403,29 @@ pub fn fused_moe_down(
     check(unsafe { sys::larch_fused_moe_down(s.raw, &d, &a, &i, &w, p(0), p(1), p(2), &x) })
 }
 
-/// The MoE block's inputs in one call (`larch_fused_moe_in`): [`rmsnorm`] of `x` into `h`, the router's logits of
-/// `h` ([`gemm`]) and [`moe_route`] into `ids` and `weights`; with `shared` = (gate, up, activation, gate input,
-/// gate), the shared expert's [`mmvq`] gate and up, their [`silu_mul`] and its gate input's [`gemm`].
-/// `Unsupported` where the backend lacks it.
+/// The MoE block's inputs in one call (`larch_fused_moe_in`): [`rmsnorm`] of `x` into `h` where `norm` = (x, its
+/// norm weight), else `h` as it is; the router's logits of `h` ([`gemm`]) and [`moe_route`] into `ids` and
+/// `weights`; with `shared` = (gate, up, activation, gate input, gate), the shared expert's [`mmvq`] gate and up,
+/// their [`silu_mul`] and its gate input's [`gemm`]. `Unsupported` where the backend lacks it.
 #[allow(clippy::too_many_arguments)]
 pub fn fused_moe_in(
     s: &Stream,
-    x: &Tensor,
-    norm: &Tensor,
+    norm: Option<(&Tensor, &Tensor)>,
     eps: f32,
     h: &Tensor,
     router: &Tensor,
     [logits, ids, weights]: [&Tensor; 3],
     shared: Option<[&Tensor; 5]>,
 ) -> Result<(), KError> {
-    let (x, n, r) = (on(s, x)?, on(s, norm)?, on(s, router)?);
+    let xn = norm
+        .map(|(x, n)| Ok::<_, KError>([on(s, x)?, on(s, n)?]))
+        .transpose()?;
+    let r = on(s, router)?;
     let (h, l, i, w) = (
-        written(s, h)?,
+        match norm {
+            Some(_) => written(s, h)?,
+            None => on(s, h)?,
+        },
         written(s, logits)?,
         written(s, ids)?,
         written(s, weights)?,
@@ -436,12 +442,13 @@ pub fn fused_moe_in(
         })
         .transpose()?;
     let p = |k: usize| sh.as_ref().map_or(std::ptr::null(), |t| &t[k] as *const _);
+    let q = |k: usize| xn.as_ref().map_or(std::ptr::null(), |t| &t[k] as *const _);
     // SAFETY: see the module docs.
     check(unsafe {
         sys::larch_fused_moe_in(
             s.raw,
-            &x,
-            &n,
+            q(0),
+            q(1),
             eps,
             &h,
             &r,
@@ -1141,6 +1148,157 @@ pub fn attn_rel(
             &sk,
             window,
             splits,
+            scale,
+            &o,
+        )
+    })
+}
+
+/// Qwen 4's grouped rmsnorm: each of the `hc` streams of `x` f32 `[n, hc * d]` normed on its own and
+/// scaled by its row of `w` f32 `[hc, d]`, into `out` f16 `[n, hc * d]`.
+pub fn hc_norm(s: &Stream, x: &Tensor, w: &Tensor, eps: f32, out: &Tensor) -> Result<(), KError> {
+    let (x, w, o) = (on(s, x)?, on(s, w)?, written(s, out)?);
+    // SAFETY: see the module docs.
+    check(unsafe { sys::larch_hc_norm(s.raw, &x, &w, eps, &o) })
+}
+
+/// `out = silu(x)`, f16; `out` may be `x`.
+pub fn silu(s: &Stream, x: &Tensor, out: &Tensor) -> Result<(), KError> {
+    let (x, o) = (on(s, x)?, written(s, out)?);
+    // SAFETY: see the module docs.
+    check(unsafe { sys::larch_silu(s.raw, &x, &o) })
+}
+
+/// The hyper-connection streams' gated mix: `out[r] = sum_s xn[r, s] * sigmoid(gate[r, s])`, `xn` and
+/// `gate` f16 `[n, hc * d]`, `out` f16 `[n, d]`.
+pub fn hc_mix(s: &Stream, xn: &Tensor, gate: &Tensor, out: &Tensor) -> Result<(), KError> {
+    let (x, g, o) = (on(s, xn)?, on(s, gate)?, written(s, out)?);
+    // SAFETY: see the module docs.
+    check(unsafe { sys::larch_hc_mix(s.raw, &x, &g, &o) })
+}
+
+/// The hyper-connection update in place: `x[r, s] += 2 sigmoid(inject[r, s]) y[r]`, `x` f32
+/// `[n, hc * d]`, `y` f16 `[n, d]`, `inject` f16 or f32 `[n, hc]`.
+pub fn hc_post(s: &Stream, x: &Tensor, y: &Tensor, inject: &Tensor) -> Result<(), KError> {
+    let (x, y, i) = (written(s, x)?, on(s, y)?, on(s, inject)?);
+    // SAFETY: see the module docs.
+    check(unsafe { sys::larch_hc_post(s.raw, &x, &y, &i) })
+}
+
+/// Qwen 4's n-gram embedding gate on the streams `x` in place, writing the conv's input `conv_in`
+/// (larch.h `larch_ple_gate`).
+#[allow(clippy::too_many_arguments)]
+pub fn ple_gate(
+    s: &Stream,
+    x: &Tensor,
+    key: &Tensor,
+    value: &Tensor,
+    wk: &Tensor,
+    wq: &Tensor,
+    wc: &Tensor,
+    eps: f32,
+    conv_in: &Tensor,
+) -> Result<(), KError> {
+    let (x, k, v) = (written(s, x)?, on(s, key)?, on(s, value)?);
+    let (wk, wq, wc, o) = (on(s, wk)?, on(s, wq)?, on(s, wc)?, written(s, conv_in)?);
+    // SAFETY: see the module docs.
+    check(unsafe { sys::larch_ple_gate(s.raw, &x, &k, &v, &wk, &wq, &wc, eps, &o) })
+}
+
+/// QSA's index writes (larch.h `larch_qsa_write`): `raw` (f16 `[rows, 1, head_dim]`) into k of the
+/// index's head `head` at each row's slot, and `pooled` into v where the slot ends a block of `block`.
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_write(
+    s: &Stream,
+    index: &KvPool,
+    layer: u32,
+    head: u32,
+    block: u32,
+    raw: Option<&Tensor>,
+    pooled: Option<&Tensor>,
+    slots: &Tensor,
+) -> Result<(), KError> {
+    let (p, r, o, sl) = (
+        index.raw(s, layer)?,
+        on_opt(s, raw)?,
+        on_opt(s, pooled)?,
+        on(s, slots)?,
+    );
+    // SAFETY: see the module docs; the pool buffers hold every layer (KvPool::raw).
+    check(unsafe { sys::larch_qsa_write(s.raw, &p, head, block, ptr(&r), ptr(&o), &sl) })
+}
+
+/// QSA's pooled keys (larch.h `larch_qsa_pool`): at each row whose slot ends a block of `block`,
+/// rmsnorm(mean of the block's keys in the index's head `head`) * `w`; zeros at every other row.
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_pool(
+    s: &Stream,
+    index: &KvPool,
+    layer: u32,
+    head: u32,
+    block: u32,
+    slots: &Tensor,
+    w: &Tensor,
+    eps: f32,
+    out: &Tensor,
+) -> Result<(), KError> {
+    let (p, sl, w, o) = (
+        index.raw(s, layer)?,
+        on(s, slots)?,
+        on(s, w)?,
+        written(s, out)?,
+    );
+    // SAFETY: see the module docs; the pool buffers hold every layer (KvPool::raw).
+    check(unsafe { sys::larch_qsa_pool(s.raw, &p, head, block, &sl, &w, eps, &o) })
+}
+
+/// QSA's attention (larch.h `larch_qsa_attn`) over the index's head `head`: spans from `q_start_pos`
+/// with `lens` = q_lens, or one decode row per sequence with `lens` = seq_lens when `q_start_pos` is
+/// `None`.
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_attn(
+    s: &Stream,
+    q: &Tensor,
+    iq: &Tensor,
+    pool: &KvPool,
+    index: &KvPool,
+    layer: u32,
+    index_layer: u32,
+    head: u32,
+    block_table: &Tensor,
+    q_start_pos: Option<&Tensor>,
+    lens: &Tensor,
+    block: u32,
+    top_blocks: u32,
+    scale: f32,
+    out: &Tensor,
+) -> Result<(), KError> {
+    let (q, iq, p, ip) = (
+        on(s, q)?,
+        on(s, iq)?,
+        pool.raw(s, layer)?,
+        index.raw(s, index_layer)?,
+    );
+    let (bt, st, l, o) = (
+        on(s, block_table)?,
+        on_opt(s, q_start_pos)?,
+        on(s, lens)?,
+        written(s, out)?,
+    );
+    // SAFETY: see the module docs; the pool buffers hold every layer (KvPool::raw).
+    check(unsafe {
+        sys::larch_qsa_attn(
+            s.raw,
+            &q,
+            &iq,
+            &p,
+            &ip,
+            head,
+            &bt,
+            ptr(&st),
+            &l,
+            block,
+            top_blocks,
             scale,
             &o,
         )

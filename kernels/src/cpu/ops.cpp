@@ -36,7 +36,7 @@ meta layer_view(const larch_buffer* b, uint64_t size, larch_dtype t, int64_t row
 }
 
 // One layer of the pool buffer b as [slots, n_kv_heads * head_dim] of the pool's dtype.
-static meta pool_layer(const sizer& bytes, const larch_kv_pool* p, const larch_buffer* b, const char* what) {
+meta pool_layer(const sizer& bytes, const larch_kv_pool* p, const larch_buffer* b, const char* what) {
   const uint64_t size = bytes(b, what);
   if (!b) throw bad_arg(std::string(what) + " is null");  // as check_tensor: never an absent pool buffer
   need(p->dtype == LARCH_F16 || p->dtype == LARCH_Q8_0 || p->dtype == LARCH_FP8_E4M3,
@@ -824,8 +824,8 @@ larch_status kv_write(larch_stream*, const larch_tensor* k, const larch_tensor* 
 }
 
 // The checks all three attention ops share: the pool layer, q, out, the block table and the GQA mapping.
-static attn_checked check_attn_layer(const sizer& bytes, const larch_tensor* qt, const larch_kv_pool* pool,
-                                     const larch_tensor* bt, const larch_tensor* ot) {
+attn_checked check_attn_layer(const sizer& bytes, const larch_tensor* qt, const larch_kv_pool* pool,
+                              const larch_tensor* bt, const larch_tensor* ot) {
   need(pool != nullptr, "pool is null");
   attn_checked a;
   a.k = pool_layer(bytes, pool, pool->k, "pool k");
@@ -908,6 +908,14 @@ attn_checked check_attn_rel(const sizer& bytes, const larch_tensor* q, const lar
   return a;
 }
 
+int64_t pool_slot(const meta& table_meta, int64_t block_tokens, int64_t n_blocks, int64_t seq, int64_t p) {
+  const view table = table_meta;
+  need(p < table.cols * block_tokens, "sequence longer than its block table");
+  const int32_t b = table.i32(seq, p / block_tokens);
+  need(b >= 0 && b < n_blocks, "block id out of range");
+  return int64_t(b) * block_tokens + p % block_tokens;
+}
+
 // The attention state: the checked tensors and the GQA mapping. With rel_q (attn_rel), sinks holds each row's sink
 // logits and every logit takes the relative bias.
 struct attn {
@@ -932,17 +940,13 @@ struct attn {
         scale(sc) {}
 
   // The slot of position p of sequence seq.
-  int64_t slot(int64_t seq, int64_t p) const {
-    need(p < table.cols * block_tokens, "sequence longer than its block table");
-    const int32_t b = table.i32(seq, p / block_tokens);
-    need(b >= 0 && b < n_blocks, "block id out of range");
-    return int64_t(b) * block_tokens + p % block_tokens;
-  }
+  int64_t slot(int64_t seq, int64_t p) const { return pool_slot(table, block_tokens, n_blocks, seq, p); }
 
   // The relative bias of row `row`, head h, at distance `dist` (attn_rel): rel_q . rel_w[dist] within the extent.
+  // A mask bit above the diagonal gives a negative distance: 0, as llama.cpp's padded row, never a read before rel_w.
   double bias(int64_t row, int64_t h, int64_t dist) const {
     const int64_t n_rel = rel_w.cols;
-    if (dist >= rel_w.rows) return 0;
+    if (dist < 0 || dist >= rel_w.rows) return 0;
     double dot = 0;
     for (int64_t i = 0; i < n_rel; ++i) dot += double(rel_q.get(row, h * n_rel + i)) * rel_w.get(dist, i);
     return dot;
@@ -1015,6 +1019,11 @@ struct attn {
     }
   }
 };
+
+void attend_slots(const attn_checked& c, const larch_kv_pool* pool, float scale, int64_t row,
+                  const std::vector<int64_t>& slots) {
+  attn(c, pool, scale).attend(row, slots);
+}
 
 // Row r attends to positions [0, seq_lens[r]) through row r of the block table; seq_lens 0 is padding
 // and gives zeros. splits is a speed hint with no effect here.

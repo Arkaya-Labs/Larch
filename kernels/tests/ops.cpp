@@ -1468,7 +1468,7 @@ static void layernorm() {
           run);
 }
 
-static void attn_full(const larch_device_props& props) {
+static void attn_full() {
   const auto run = [](uint32_t seg) {
     return [seg](larch_stream* s, const larch_tensor* t) {
       return larch_attn_full(s, &t[0], &t[1], &t[2], seg, 0.125f, &t[3]);
@@ -1479,10 +1479,6 @@ static void attn_full(const larch_device_props& props) {
   for (const auto& [rows, heads, hd, seg] :
        {std::tuple<int64_t, int64_t, int64_t, uint32_t>{1025, 16, 64, 1025}, {130, 2, 64, 65}, {3, 1, 64, 3},
         {64, 1, 64, 1}, {0, 1, 64, 1}, {100, 2, 72, 50}, {40, 3, 72, 40}}) {
-    if (hd == 72 && (props.backend == LARCH_BACKEND_CUDA || props.backend == LARCH_BACKEND_HIP)) {
-      std::printf("ops: attn_full head_dim 72 not on this backend (%s): NOT RUN\n", props.name);
-      continue;
-    }
     const std::string name = "attn_full [" + std::to_string(rows) + ", " + std::to_string(heads) + ", " +
                              std::to_string(hd) + "], segments of " + std::to_string(seg);
     rng g = seeded(name);
@@ -2227,7 +2223,7 @@ int main() {
   } else {
     std::printf("ops: gelu_erf and to_f16 not on this backend (%s): NOT RUN\n", props.name);
   }
-  attn_full(props);
+  attn_full();
   sigmoid_mul();
   draft_conv();
   if (props.backend != LARCH_BACKEND_HIP)  // HIP has no entry

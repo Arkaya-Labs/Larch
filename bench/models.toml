@@ -157,3 +157,12 @@ sha256 = "78fcedcf93c5d1bfe83e225513b71392bb52259be0eaa5f8899c856a2e5834ae"
 size = 16610544608
 use = []
 revision = "8078d149286eec7193795413b9e0643da6d11fa1"
+# Qwen 4 (qwen4exp), 5 Dec 2026: the trunk is 16.0 GiB (m13's class); the file also holds its 10.7 GiB
+# n-gram table, read a few rows a step from the file, and the MTP block.
+[m18]
+repo = "bartowski/Qwen4-35B-A3B-GGUF"
+file = "Qwen4-35B-A3B-Q3_K_M.gguf"
+sha256 = "e36621e05ecf7f35b40ed0b774fed9a0875f7862956842c3b3cb22fe2899b713"
+size = 29715747104
+use = []
+revision = "beca70cfdea28322e3ed11e224848936fb0ccfc6"

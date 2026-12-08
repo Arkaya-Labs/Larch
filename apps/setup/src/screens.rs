@@ -1566,7 +1566,15 @@ fn side(th: &Theme, step: Option<usize>, licenses: impl IntoElement) -> Div {
                 .flex()
                 .items_center()
                 .gap(u(10.))
-                .child(print("larch", 26., th.sun, th.ink))
+                // The app's own logo: the still tree, cut in the sidebar's colour.
+                .child(crate::tree::tree(
+                    crate::tree::Tree::new(crate::tree::Mood::Ready),
+                    34.,
+                    225.,
+                    true,
+                    *th,
+                    th.side,
+                ))
                 .child(serif("Larch", 28.)),
         )
         .child(steps)

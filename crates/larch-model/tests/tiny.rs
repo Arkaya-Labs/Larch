@@ -81,6 +81,71 @@ fn gguf_reader() {
     }
 }
 
+/// `parts` written as a split model's files into a new folder: the first part's path.
+fn write_split(parts: &[Vec<u8>], name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("larch-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let n = parts.len();
+    for (i, b) in parts.iter().enumerate() {
+        std::fs::write(dir.join(format!("m-{:05}-of-{n:05}.gguf", i + 1)), b).unwrap();
+    }
+    dir.join(format!("m-00001-of-{n:05}.gguf"))
+}
+
+/// A split model reads as the whole file: the same keys and tensors, each tensor's bytes where
+/// its offset says, by position and through `Read` and `Seek`, and in its own part's file. A
+/// later part, a missing one, or parts that disagree are refused.
+#[test]
+fn a_split_file_reads_as_the_whole() {
+    let whole = tiny::gguf(Arch::Qwen35Moe, 1);
+    let w = Gguf::parse(&whole).unwrap();
+    for n in [1, 2, 3] {
+        let first = write_split(&tiny::split(&whole, n), &format!("split{n}"));
+        let (mut f, g) = gguf::ModelFile::open(&first).unwrap();
+        assert_eq!(f.file().is_some(), n == 1, "{n} parts");
+        assert_eq!(g.tensors.len(), w.tensors.len());
+        for (a, b) in g.tensors.iter().zip(&w.tensors) {
+            assert_eq!(
+                (&a.name, &a.dims, a.ggml_type),
+                (&b.name, &b.dims, b.ggml_type)
+            );
+            let want = &whole[(w.data_offset + b.offset) as usize..][..b.bytes as usize];
+            let at = g.data_offset + a.offset;
+            let mut got = vec![0u8; a.bytes as usize];
+            f.read_exact_at(at, &mut got).unwrap();
+            assert_eq!(got, want, "{} of {n} parts", a.name);
+            f.seek(SeekFrom::Start(at)).unwrap();
+            f.read_exact(&mut got).unwrap();
+            assert_eq!(got, want, "{} read of {n} parts", a.name);
+            let (mut part, off) = f.part(at).unwrap();
+            part.seek(SeekFrom::Start(off)).unwrap();
+            part.read_exact(&mut got).unwrap();
+            assert_eq!(got, want, "{} in its part of {n} parts", a.name);
+        }
+        assert_eq!(f.seek(SeekFrom::End(0)).unwrap(), f.len());
+        assert_eq!(f.read(&mut [0u8; 8]).unwrap(), 0);
+        if n == 3 {
+            let bad = Err(LoadError::BadGguf(code::SPLIT, 0));
+            let second = first.with_file_name("m-00002-of-00003.gguf");
+            assert_eq!(gguf::ModelFile::open(&second).map(|_| ()), bad);
+            let renamed = first.with_file_name("m.gguf");
+            std::fs::copy(&first, &renamed).unwrap();
+            assert_eq!(gguf::ModelFile::open(&renamed).map(|_| ()), bad);
+            // A part that names itself another, then a missing part.
+            let part = std::fs::read(&second).unwrap();
+            let wrong = edit_bytes(&part, |kv, _| set(kv, "split.no", Value::U16(2)));
+            std::fs::write(&second, wrong).unwrap();
+            assert_eq!(gguf::ModelFile::open(&first).map(|_| ()), bad);
+            std::fs::remove_file(&second).unwrap();
+            assert_eq!(
+                gguf::ModelFile::open(&first).map(|_| ()),
+                Err(LoadError::Io)
+            );
+        }
+        std::fs::remove_dir_all(first.parent().unwrap()).unwrap();
+    }
+}
+
 /// Loads `bytes` onto the CPU reference, with room beyond the largest mmvq crossover.
 fn load(bytes: &[u8], name: &str) -> Result<(Stream, Transformer), LoadError> {
     load_placed(bytes, name, Placement::default())
@@ -963,6 +1028,64 @@ fn split_layers_decode_their_cold_experts_in_place() {
         sp.capture = false;
         assert_eq!(replayed, eager, "{n} rows replayed");
     }
+}
+
+/// On CUDA (GPU 0): with `stream_rows` set, a split load's eager prompt chunk of at least that many
+/// rows reads its cold experts in place as its decode rows do, so no pair takes the host path, and
+/// gives the resident load's logits; a decode row beside the chunk keeps the bits it has alone. A
+/// chunk under the crossover keeps the host path. Skips without CUDA.
+#[test]
+fn a_split_prompt_chunk_reads_its_cold_experts_in_place() {
+    let cuda = larch_kernels::Device::open(0)
+        .ok()
+        .and_then(|d| d.props().ok())
+        .is_some_and(|p| p.backend == larch_kernels::Backend::Cuda);
+    if !cuda {
+        return;
+    }
+    let b = tiny::gguf(Arch::Qwen3Moe, 1);
+    let split = plan(&[&[0, 1], &[3]], false);
+    let gpu = |name: &str, p: Option<&ExpertPlan>, stream_rows| {
+        let place = Placement {
+            stream_rows,
+            ..Placement::default()
+        };
+        let loaded = load_by_on(&b, name, 0, |path, d, s| {
+            Transformer::load_planned(path, d, s, MAX_ROWS, place, p, false)
+        });
+        Rig::loaded(loaded.unwrap())
+    };
+    let prompt: Vec<i32> = (0..6).map(|i| (i * 37 + 11) % tiny::VOCAB as i32).collect();
+    let chunk = [5, 9, 2, 200, 31, 7, 64];
+    let mixed = |r: &mut Rig| {
+        r.clear_kv();
+        for (i, &t) in prompt[..5].iter().enumerate() {
+            r.step(&[Some((t, i as i32, &TABLE_A))], &[], &[0]);
+        }
+        let alone = r.step(&[Some((prompt[5], 5, &TABLE_A))], &[], &[0]);
+        let decode = [Some((prompt[5], 5, &TABLE_A[..]))];
+        let beside = r.step(&decode, &[(&chunk, 0, &TABLE_B)], &[0, 7]);
+        (alone, beside)
+    };
+    let resident = mixed(&mut gpu("prompt-resident", None, 0)).1;
+    let mut sp = gpu("prompt-split", Some(&split), 3);
+    let (alone, beside) = mixed(&mut sp);
+    assert_eq!(beside[..V], alone[..], "a decode row beside a prompt chunk");
+    close("an in-place prompt chunk", &resident[V..], &beside[V..]);
+    assert_eq!(
+        sp.model.expert_hits(),
+        Some((0, 0)),
+        "no pair on the host path"
+    );
+    let mut few = gpu("prompt-split-few", Some(&split), 8);
+    let (alone, beside) = mixed(&mut few);
+    assert_eq!(beside[..V], alone[..], "under the crossover");
+    let (hits, misses) = few.model.expert_hits().unwrap();
+    assert_eq!(
+        hits + misses,
+        7 * 2 * 2,
+        "under the crossover, the host path"
+    );
 }
 
 #[test]
@@ -2578,4 +2701,22 @@ fn repacked_tiny_runs_on_the_gpu_as_on_the_cpu_reference() {
     })
     .err();
     assert_eq!(err, Some(LoadError::UnsupportedQuant(10)));
+}
+
+/// An NVFP4 matrix outside Inkling is refused at load: the loader would not apply its `.scale`
+/// tensors, so the logits would be wrong (llama.cpp multiplies each matmul by them).
+#[test]
+fn nvfp4_outside_inkling_is_refused() {
+    let file = edit(Arch::Qwen3, |_, t| {
+        let q = t.iter_mut().find(|e| e.0 == "blk.0.attn_q.weight").unwrap();
+        (q.2, q.3) = (
+            40,
+            vec![0; (q.1.iter().product::<u64>() / 64 * 36) as usize],
+        );
+    });
+    let err = load_by(&file, "nvfp4-qwen3", |p, d, s| {
+        Transformer::load_placed(p, d, s, MAX_ROWS, Placement::default())
+    })
+    .err();
+    assert_eq!(err, Some(LoadError::UnsupportedQuant(40)));
 }

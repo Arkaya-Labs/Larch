@@ -417,6 +417,50 @@ larch_status fused_moe_down(larch_stream*, const larch_tensor*, const larch_tens
                              const larch_tensor*, const larch_tensor*, const larch_tensor*, const larch_tensor*,
                              const larch_tensor*);
 
+// Qwen 4 (qwen4.cpp). hc_norm: norm_checked with w f32 [hc, d]; silu: elementwise_checked (a = x, no b); hc_mix:
+// a = xn, b = gate; hc_post: a = x, b = y, out = inject.
+norm_checked check_hc_norm(const sizer&, const larch_tensor* x, const larch_tensor* w, const larch_tensor* out);
+elementwise_checked check_silu(const sizer&, const larch_tensor* x, const larch_tensor* out);
+elementwise_checked check_hc_mix(const sizer&, const larch_tensor* xn, const larch_tensor* gate,
+                                 const larch_tensor* out);
+elementwise_checked check_hc_post(const sizer&, const larch_tensor* x, const larch_tensor* y,
+                                  const larch_tensor* inject);
+struct ple_gate_checked {
+  meta x, key, value, wk, wq, wc, out;
+};
+ple_gate_checked check_ple_gate(const sizer&, const larch_tensor* x, const larch_tensor* key,
+                                const larch_tensor* value, const larch_tensor* wk, const larch_tensor* wq,
+                                const larch_tensor* wc, const larch_tensor* out);
+// qsa_write and qsa_pool: k and v are the index pool layer's head `head`, [slots, head_dim]; the raw and pooled
+// rows (null buf when absent) and the slots.
+struct qsa_checked {
+  meta k, v, raw, pooled, slots, w, out;
+};
+qsa_checked check_qsa_write(const sizer&, const larch_kv_pool* index, uint32_t head, uint32_t block,
+                            const larch_tensor* raw, const larch_tensor* pooled, const larch_tensor* slots);
+qsa_checked check_qsa_pool(const sizer&, const larch_kv_pool* index, uint32_t head, uint32_t block,
+                           const larch_tensor* slots, const larch_tensor* w, const larch_tensor* out);
+// qsa_attn: attn_checked's (start null in the decode form) plus the index query and the head's pooled keys.
+struct qsa_attn_checked {
+  attn_checked attn;
+  meta iq, pooled;
+};
+qsa_attn_checked check_qsa_attn(const sizer&, const larch_tensor* q, const larch_tensor* iq,
+                                const larch_kv_pool* pool, const larch_kv_pool* index, uint32_t head,
+                                const larch_tensor* block_table, const larch_tensor* q_start_pos,
+                                const larch_tensor* lens, uint32_t block, uint32_t top_blocks,
+                                const larch_tensor* out);
+// One layer of pool buffer b as [slots, n_kv_heads * head_dim] of the pool's dtype (ops.cpp).
+meta pool_layer(const sizer& bytes, const larch_kv_pool* p, const larch_buffer* b, const char* what);
+// The checks all three attention ops share (ops.cpp).
+attn_checked check_attn_layer(const sizer& bytes, const larch_tensor* q, const larch_kv_pool* pool,
+                              const larch_tensor* block_table, const larch_tensor* out);
+// Row `row` of q attends to `slots` in order, all heads, as larch_attn's rows (ops.cpp).
+void attend_slots(const attn_checked& c, const larch_kv_pool* pool, float scale, int64_t row,
+                  const std::vector<int64_t>& slots);
+// The slot of position p of block table row seq, for a pool of `block_tokens` and `n_blocks` (ops.cpp).
+int64_t pool_slot(const meta& table, int64_t block_tokens, int64_t n_blocks, int64_t seq, int64_t p);
+
 // A checked CPU tensor with its memory. Plain dtypes only for get/set; quant tensors are read a row at a
 // time.
 struct view : meta {

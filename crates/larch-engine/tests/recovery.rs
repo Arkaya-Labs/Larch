@@ -224,7 +224,7 @@ fn reload_rejects_invalid_values() {
             ..Default::default()
         },
         ReloadChange {
-            max_context: Some(131073),
+            max_context: Some(1_048_577),
             ..Default::default()
         },
         ReloadChange {

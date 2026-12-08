@@ -129,7 +129,7 @@ enum Frag<'a> {
 }
 
 impl Tokenizer {
-    /// Reads `tokenizer.ggml.*`: byte-level BPE with the `llama-bpe`, `qwen2` or `qwen35`
+    /// Reads `tokenizer.ggml.*`: byte-level BPE with the `llama-bpe`, `qwen2`, `qwen35` or `qwen4`
     /// pre-tokeniser, or SPM.
     /// `UnsupportedArch` for another tokenizer; `BadGguf(KEY, 0)` for a missing or malformed key,
     /// including a vocabulary without a token for every byte.
@@ -148,6 +148,8 @@ impl Tokenizer {
                 ("gpt2", Some("qwen2")) => (false, 1, false, false, false, (11, 11)),
                 ("gpt2", Some("qwen35")) => (false, 1, true, false, false, (11, 11)),
                 ("gpt2", Some("inkling2")) => (false, 3, false, true, false, (11, 11)),
+                // llama.cpp: Qwen 3.5's pre-tokeniser, but a whole-word token wins over the merges.
+                ("gpt2", Some("qwen4")) => (false, 1, true, true, false, (11, 11)),
                 _ => return Err(LoadError::UnsupportedArch),
             };
         let gpt4o = pre == Some("inkling2");
@@ -402,7 +404,7 @@ impl Tokenizer {
     }
 
     /// Control and unknown tokens show no text in generated output (llama.cpp's `special = false`).
-    fn hidden(&self, id: u32) -> bool {
+    pub fn hidden(&self, id: u32) -> bool {
         matches!(
             self.kind.get(id as usize),
             Some(Kind::Control | Kind::Unknown)
@@ -767,8 +769,8 @@ fn gpt4o_split(text: &str) -> Vec<&str> {
                 return j + k + l + suffix(j + k + l);
             }
         }
-        // \p{N}{1,3}
-        let digits = run(i, &|i| is(i, &number)).min(3);
+        // \p{N}{1,3}, scanning no further: a whole run's scan per match is quadratic in its length.
+        let digits = (i..i + 3).take_while(|&j| is(j, &number)).count();
         if digits > 0 {
             return i + digits;
         }
@@ -893,4 +895,22 @@ fn overlap(text: &str, stop: &str) -> usize {
                 .starts_with(&text.as_bytes()[text.len() - k..])
         })
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::gpt4o_split;
+
+    /// A long digit run splits in threes, in time linear in its length (a whole-run scan per
+    /// match took about 14 s for these 300,000 digits in a release build).
+    #[test]
+    fn gpt4o_digits_split_in_threes_linearly() {
+        let digits = "1234567890".repeat(30_000);
+        let start = std::time::Instant::now();
+        let pieces = gpt4o_split(&digits);
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(pieces.len(), 100_000);
+        assert!(pieces.iter().all(|p| p.len() == 3));
+        assert_eq!(pieces.concat(), digits);
+    }
 }
