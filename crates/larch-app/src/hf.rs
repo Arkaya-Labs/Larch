@@ -762,6 +762,10 @@ impl App {
             let head_dim = u("attention.key_length")
                 .or_else(|| Some(u("embedding_length")? / n_heads.max(1)))?;
             // The layers holding KV: a hybrid's attention layers only, without its MTP block.
+            // shortcut: Inkling 2's are its 8 full visits; a chat's window ring and convolution
+            // state (194 MB a chat on m15) aren't counted, inside the 512 MiB
+            // headroom for one chat. Count a slot's state per chat once the engine exposes its
+            // size from a header, or if Discover says a model fits that then fails to load.
             let layers =
                 ModelConfig::from_gguf(g).map_or(u("block_count"), |c| Some(c.kv_layers.into()));
             [layers?, kv_heads, head_dim]
@@ -771,6 +775,8 @@ impl App {
         let tensors = heads.iter().flat_map(|(g, _)| &g.tensors);
         let trunk = trunk(g);
         let loaded = tensors.clone().filter(|t| trunk(t));
+        let hosts = ModelConfig::from_gguf(g)
+            .is_ok_and(|c| matches!(larch_model::MoeCfg::from_gguf(g, c.arch), Ok(Some(_))));
         let m = RemoteModel {
             supported: runnable(g) && known_types(loaded.clone()),
             quant: quant_label(g, tensors.clone()),
@@ -792,9 +798,11 @@ impl App {
                 .fold(0, u64::saturating_add),
             kv_bytes_per_token,
             context_length: u("context_length"),
+            // Only a model the engine can split (an MoeCfg arch) keeps its experts in host memory;
+            // Inkling 2's must all fit on the device.
             expert_bytes: tensors
                 .clone()
-                .filter(|t| t.name.ends_with("_exps.weight"))
+                .filter(|t| t.name.ends_with("_exps.weight") && hosts)
                 .map(|t| t.bytes)
                 .sum(),
             unloadable: unloadable(loaded),

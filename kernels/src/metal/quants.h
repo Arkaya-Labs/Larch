@@ -44,6 +44,29 @@ void deq_q5_0(bytes_in b, int, thread float* y) {
   }
 }
 
+// ggml_ue4m3_to_fp32 (larch.h's NVFP4 scale): an unsigned E4M3 at half its value, 0x00 and 0x7F decoding to 0. Every
+// step is exact, so the scale is the CPU reference's bit for bit.
+float ue4m3(uchar x) {
+  if (x == 0 || x == 0x7F) return 0.0f;
+  const int e = (x >> 3) & 0xF, m = x & 7;
+  return (e == 0 ? ldexp(float(m), -9) : ldexp(1.0f + float(m) / 8.0f, e - 7)) * 0.5f;
+}
+
+// NVFP4 (64 weights in 36 bytes): sub-block c is scale groups 2c and 2c + 1, 16 weights each, weight j < 8 of group s
+// the low nibble of byte 4 + 8 s + j and weight j + 8 its high nibble, kvalues_mxfp4[code] times the group's scale.
+constant char kvalues_mxfp4[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+constant float kvalues_mxfp4_f[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};  // mmvq1's: no int conversion
+void deq_nvfp4(bytes_in b, int c, thread float* y) {
+  for (int h = 0; h < 2; ++h) {
+    const int s = 2 * c + h;
+    const float d = ue4m3(b[s]);
+    for (int j = 0; j < 8; ++j) {
+      y[16 * h + j] = float(kvalues_mxfp4[b[4 + 8 * s + j] & 0xF]) * d;
+      y[16 * h + j + 8] = float(kvalues_mxfp4[b[4 + 8 * s + j] >> 4]) * d;
+    }
+  }
+}
+
 // The 6-bit scale and min of sub-block j of a Q4_K/Q5_K block (ggml's get_scale_min_k4).
 static void scale_min_k4(int j, bytes_in q, thread float& sc, thread float& m) {
   if (j < 4) {
