@@ -4512,6 +4512,7 @@ impl Engine {
         let want = want.min(crate::fit::fed_slots(
             backend,
             self.sched.blocks.total() as u64,
+            self.cfg.values[knob_id::MAX_CONTEXT as usize] as u32,
         ));
         if slots >= want {
             self.grow_at = self.step + GROW_RETRY_STEPS;
