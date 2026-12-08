@@ -1,0 +1,113 @@
+// The plane layout of Splash's weight image, for the formats Larch's models use (Q3_K, Q4_K, Q5_K, Q6_K, Q8_0),
+// shared by the host repack (planes_host.h) and the column tile (planes.metal). Ported from Splash
+// (https://github.com/incoai/splash at 26e237f, Apache-2.0, splash/LICENSE) runtime/metal/abi/QuantFormat.h and
+// Gguf.h: the same bytes for these formats (splash/VENDORED).
+//
+// A [N, K] tensor (N a multiple of PL_TILE_ROWS, K of its native block) with G = K / 32 groups a row is stored in
+// tiles of T = PL_TILE_ROWS rows as
+//   plane0 [N / T][G][T][plane0 bytes]
+//   plane1 [N / T][G][T][plane1 bytes]   (none when plane1 bytes is 0)
+//   meta   [N / T][G / meta groups][T][meta bytes]
+// one after another, each from a 16-byte boundary (pl_offsets). A meta unit is one native block's scale fields.
+// Inside a group of 32 the elements are in lane-owned chunk order: chunk c (0..3) holds elements 4c..4c+3 and
+// 16+4c..16+4c+3 as pairs p = 0..3, pair p being elements e0 and e0 + 1 with e0 = 16 (p >> 1) + 4c + 2 (p & 1);
+// element e is at slot pl_slot(e) = 8c + 2p + (e & 1). 4-bit codes (Q4_K, the low bits of Q5_K and Q6_K): word c
+// holds slots 8c..8c+7, pair p's e0 at bits 4p and e1 at 16 + 4p. Every other field is a little-endian bit string
+// of the 32 slots: Q8_0 values (8 bits), Q6_K high and Q3_K low bits (2), Q5_K fifth and Q3_K hmask bits (1).
+#pragma once
+
+#ifdef __METAL_VERSION__
+#define PL_CONSTANT constant constexpr
+typedef ulong pl_u64;
+typedef uint pl_u32;
+#else
+#include <cstdint>
+#define PL_CONSTANT inline constexpr
+typedef uint64_t pl_u64;
+typedef uint32_t pl_u32;
+#endif
+
+// Format ids: the index of kPlFormats, and the format a kernel decodes (Splash's GGUF_FMT_* ids for these five).
+#define PL_Q4K 0u
+#define PL_Q5K 3u
+#define PL_Q6K 4u
+#define PL_Q3K 5u
+#define PL_Q80 6u
+#define PL_FORMATS 7u
+
+struct pl_format {
+  pl_u32 ggml_type;       // GGUF tensor type (0: no format at this id)
+  pl_u32 block_elements;  // elements per native block
+  pl_u32 block_bytes;     // bytes per native block
+  pl_u32 plane0_bytes;    // per row and group of 32
+  pl_u32 plane1_bytes;    // per row and group of 32
+  pl_u32 meta_bytes;      // per row and meta unit
+  pl_u32 meta_groups;     // groups of 32 per meta unit
+};
+
+PL_CONSTANT pl_format kPlFormats[PL_FORMATS] = {
+    {12, 256, 144, 16, 0, 16, 8},  // Q4_K. meta: d, dmin, 12 scale bytes
+    {0, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 0, 0, 0, 0},
+    {13, 256, 176, 16, 4, 16, 8},  // Q5_K. plane1: fifth bits; meta as Q4_K
+    {14, 256, 210, 16, 8, 20, 8},  // Q6_K. plane1: high 2 bits; meta: 16 int8 scales, d, 0, 0
+    {11, 256, 110, 8, 4, 16, 8},   // Q3_K. plane1: hmask bits; meta: d, 0, 0, 12 scale bytes
+    {8, 32, 34, 32, 0, 2, 1},      // Q8_0. meta: d
+};
+
+// A plane tile holds one 64-column tile of every kernel, so any projection or expert of a multiple of 64 rows starts
+// on a tile.
+#define PL_TILE_ROWS 64u
+
+// The column tile (Splash's GGUF_COLUMN_*): GGUF_COLUMN_SPLITS simdgroups of 32 columns, one a lane, each summing
+// its share of K for every live row.
+#define PL_COLUMN_COLUMNS 32u
+#define PL_COLUMN_SPLITS 8u
+#define PL_COLUMN_THREADS (PL_COLUMN_SPLITS * 32u)
+
+// The chunk-order slot of element e (0..31) of a group.
+inline constexpr pl_u32 pl_slot(pl_u32 e) { return 8 * ((e >> 2) & 3) + 4 * (e >> 4) + (e & 3); }
+
+// Index of (row, block) in a [rows / T][blocks][T] plane (blocks = G) or meta plane (blocks = meta units a row).
+inline constexpr pl_u64 pl_tile_index(pl_u32 row, pl_u32 block, pl_u32 blocks) {
+  return (pl_u64(row / PL_TILE_ROWS) * blocks + block) * PL_TILE_ROWS + row % PL_TILE_ROWS;
+}
+
+// Byte offsets of a [rows, k] tensor's plane1 and meta from its plane0, and its total bytes, each part from a
+// 16-byte boundary.
+struct pl_offsets {
+  pl_u64 plane1, meta, bytes;
+};
+inline pl_offsets pl_layout(pl_u32 fmt, pl_u64 rows, pl_u64 k) {
+  const pl_u64 groups = rows * (k / 32), p0 = groups * kPlFormats[fmt].plane0_bytes,
+               p1 = groups * kPlFormats[fmt].plane1_bytes,
+               m = rows * (k / 32 / kPlFormats[fmt].meta_groups) * kPlFormats[fmt].meta_bytes;
+  const pl_u64 at1 = (p0 + 15) / 16 * 16, atm = (at1 + p1 + 15) / 16 * 16;
+  return {at1, atm, (atm + m + 15) / 16 * 16};
+}
+
+// The column tile's arguments (Splash's GgufColumnParams, plus row strides): `rows` live rows of x, each x_rs bytes
+// apart, their outputs out_rs bytes apart (f32, or f16 with out_f16).
+struct pl_column_args {
+  pl_u64 x_rs, out_rs;
+  pl_u32 rows, k, n, fmt, splits, out_f16;
+  pl_u64 plane1, meta;  // pl_layout's offsets of the tensor bound at w
+};
+
+// One expert tile of a column-tile expert pass: `rows` routes of one expert, at grouped routes [first, first + rows).
+struct pl_moe_tile {
+  pl_u32 expert, first, rows, pad;
+};
+
+// An expert pass on the column tile (Splash's moe_expert_gguf_gate_up / _down column path): routes are (row, slot)
+// pairs r * slots + j of ids [rows, slots]. gate/up: route's input is x row r (x_rs apart), output [route][n] f16
+// silu(gate) * up as ops.metal's vv_silu_mul computes it from f16 gate and up. down: route's input is x row route
+// (x_rs apart), output [route][n] f32 sums times the route's weight (wt, f32 [rows, slots]); a second pass adds a
+// row's slots in ascending slot order (vv_moe_reduce's order). Experts are n rows apart in w (expert e's rows
+// [e n, e n + n)), N = experts * n, planes of the whole [N, k] tensor.
+struct pl_moe_args {
+  pl_u64 x_rs, out_rs;
+  pl_u32 n, k, fmt, slots, tiles, weighted;
+  pl_u64 plane1, meta;            // pl_layout's offsets of the [experts * n, k] tensor
+  pl_u64 up_plane1, up_meta;      // the up tensor's (gate/up only)
+};

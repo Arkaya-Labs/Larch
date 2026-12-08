@@ -105,6 +105,29 @@ if(LARCH_BUILD_TESTS)
   add_test(NAME metal_staged COMMAND "${CMAKE_COMMAND}" -E env "MTL_DEBUG_LAYER=1" "MTL_SHADER_VALIDATION=1"
     "$<TARGET_FILE:metal_perf>" st --device 0 --format all --n 80 --k 2048 --iterations 1)
   set_tests_properties(metal_staged PROPERTIES SKIP_RETURN_CODE 77)
+  # Splash's column tile on its weight planes (metal_perf pl): 5 rows in tiles of 2 and 4 (a ragged last tile), split
+  # 1 and 4 ways along K, each row within 1e-2 of larch_mmvq and byte-equal to vv_pl_col_r1 on that row alone.
+  foreach(fmt q3_k q4_k q5_k q6_k q8_0)
+    foreach(case "2;1" "4;4")
+      list(GET case 0 tile)
+      list(GET case 1 splits)
+      add_test(NAME metal_planes_${fmt}_t${tile}_s${splits} COMMAND "${CMAKE_COMMAND}" -E env "MTL_DEBUG_LAYER=1"
+        "MTL_SHADER_VALIDATION=1" "$<TARGET_FILE:metal_perf>" pl --device 0 --format ${fmt} --rows 5 --n 128
+        --k 2048 --iterations 1 --tile ${tile} --splits ${splits})
+    endforeach()
+  endforeach()
+  # Splash's expert column path (metal_perf pl-id): 5 rows of 3 routes over 4 experts (so tiles share an expert and
+  # one is ragged), against larch_fused_moe_gate_up and the weighted larch_mmvq_id, and each row alone.
+  foreach(case "q4_k;q6_k;2;1" "q3_k;q4_k;4;2" "q5_k;q8_0;8;1")
+    list(GET case 0 gate)
+    list(GET case 1 down)
+    list(GET case 2 tile)
+    list(GET case 3 parts)
+    add_test(NAME metal_planes_moe_${gate}_${down}_t${tile}_p${parts} COMMAND "${CMAKE_COMMAND}" -E env
+      "MTL_DEBUG_LAYER=1" "MTL_SHADER_VALIDATION=1" "$<TARGET_FILE:metal_perf>" pl-id --device 0 --gate ${gate}
+      --down ${down} --experts 4 --rows 5 --slots 3 --n 256 --k 512 --iterations 1 --tile ${tile}
+      --partitions ${parts})
+  endforeach()
   # ops on the plain 64 x 32 Q3_K expert tile, which the default's register-prefetch tile replaces.
   add_test(NAME ops_moe_plain_tile COMMAND "${CMAKE_COMMAND}" -E env "LARCH_METAL_MOE_PREFETCH=0" "$<TARGET_FILE:ops>")
 
