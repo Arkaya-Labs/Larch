@@ -687,6 +687,35 @@ impl Hub {
         })
     }
 
+    /// The servers as a dashboard source calls them, by id: each one's state and its tools, which
+    /// run only while it is still on and trusted, as a step's do. The dashboard checks the state.
+    pub(crate) fn dashboard_servers(&self) -> crate::dashboard::ConnectedServers {
+        let entries = self.entries.clone();
+        Arc::new(move |id: &str| {
+            let list = lock(&entries);
+            let e = (list.iter().find(|e| e.saved.id == id)).ok_or_else(|| unknown(id))?;
+            let tools = (e.live.chat_tools().into_iter())
+                .map(|t| {
+                    Arc::new(Trusted {
+                        tool: Box::new(t),
+                        entries: Arc::downgrade(&entries),
+                        id: e.saved.id.clone(),
+                        install: e.saved.install.clone(),
+                    }) as Arc<dyn Tool>
+                })
+                .collect();
+            Ok(crate::dashboard::ConnectedServer {
+                name: e.saved.name.clone(),
+                registry: e.saved.source.clone(),
+                install: e.saved.install.clone(),
+                enabled: e.saved.enabled,
+                connected: e.state == State::Connected,
+                trusted: e.saved.trusted,
+                tools,
+            })
+        })
+    }
+
     fn live(&self, id: &str) -> Result<Arc<Server>, String> {
         (lock(&self.entries).iter().find(|e| e.saved.id == id))
             .map(|e| e.live.clone())
@@ -1030,6 +1059,54 @@ for line in sys.stdin:
             std::thread::sleep(Duration::from_millis(20));
         }
         panic!("{:?}", h.list());
+    }
+
+    /// A dashboard source sees a server's state and its tools, which run only while it stays on
+    /// and trusted.
+    #[test]
+    fn the_dashboard_sees_a_servers_state_and_calls_it_only_while_trusted() {
+        let dir = scratch("dashboard");
+        let (h, _) = hub(&dir);
+        h.add(notes_server(&dir)).unwrap();
+        connected(&h, "notes");
+        let servers = h.dashboard_servers();
+        let Err(e) = servers("other") else {
+            panic!("no server has the id other")
+        };
+        assert!(e.contains("no MCP server"), "{e}");
+        let s = servers("notes").unwrap();
+        assert!(s.enabled && s.connected && !s.trusted);
+        assert_eq!((&*s.name, &*s.registry), ("notes", "custom"));
+        let saved = fs::read_to_string(dir.join("mcp.json")).unwrap();
+        assert!(
+            !s.install.is_empty() && saved.contains(&s.install),
+            "{saved}"
+        );
+        let [tool] = &s.tools[..] else {
+            panic!("{} tools", s.tools.len())
+        };
+        assert_eq!(tool.spec().name, "notes__search");
+        assert_eq!(tool.spec().permission, larch_agent::tool::Permission::Read);
+        let ctx = ToolCtx {
+            allowed: Vec::new(),
+            data_dir: dir.clone(),
+            source: String::new(),
+        };
+        let args = serde_json::json!({});
+        assert!(
+            tool.call(&args, &ctx)
+                .unwrap_err()
+                .to_string()
+                .contains("no longer trusted")
+        );
+        h.set_trusted("notes", true).unwrap();
+        assert!(servers("notes").unwrap().trusted);
+        assert_eq!(tool.call(&args, &ctx).unwrap(), "found");
+        h.set_trusted("notes", false).unwrap();
+        assert!(tool.call(&args, &ctx).is_err());
+        h.set_enabled("notes", false).unwrap();
+        let s = servers("notes").unwrap();
+        assert!(!s.enabled && !s.connected);
     }
 
     /// A workflow is granted a server only while it is on and trusted, under that install's own

@@ -1,22 +1,27 @@
 //! The dashboard's core with a scripted extractor (no model): its sources, a refresh's events
-//! and store, an unchanged folder read once, a cancel, and the refusal without a model. Payees,
-//! accounts, people and files are invented.
+//! and store, an unchanged folder read once, a cancel, the refusal without a model, and a
+//! connected app read through a scripted in-process tool pair. Payees, accounts, people, pages
+//! and files are invented.
 
 use std::{
     fs,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc::{Receiver, Sender, channel},
     },
     time::{Duration, Instant},
 };
 
-use chrono::NaiveDate;
-use larch_agent::ledger::{Category, Money, Summary, store};
+use chrono::{Days, Local, NaiveDate};
+use larch_agent::{
+    ledger::{Category, Money, Origin, Summary, store},
+    mcp::client::tool_name,
+    tool::{Permission, Tool, ToolCtx, ToolError, ToolSpec},
+};
 use larch_app::{
-    App, Event,
+    App, CONNECTION_ITEMS, ConnectedServer, ConnectedServers, Event,
     contract::{DashboardProgress, DashboardRefresh, DashboardSourceKind},
 };
 use larch_kernels::CPU;
@@ -473,4 +478,452 @@ fn the_refresh_event_is_named_and_shaped_as_the_contract_says() {
         e.payload().to_string(),
         format!(r#"{{"state":"failed","message":"m","cancelled":true,{counts}}}"#)
     );
+}
+
+/// The scripted app's server id.
+const SERVER: &str = "ledgers";
+
+/// A scripted connected app: Notion's registry entry, as the tools page's preset installs it,
+/// whose list and read tools answer from `pages` in process.
+struct Scripted {
+    trusted: bool,
+    /// The server labels its read tool read-only.
+    read_only: bool,
+    install: String,
+    /// Each page's id and text, in the list's order.
+    pages: Vec<(String, String)>,
+    /// A page whose read fails.
+    failing: Option<String>,
+    /// The list call fails.
+    list_fails: bool,
+    /// Each call made: the tool's name and its arguments.
+    calls: Vec<(String, Value)>,
+}
+
+impl Scripted {
+    fn new(pages: &[(&str, &str)]) -> Arc<Mutex<Scripted>> {
+        Arc::new(Mutex::new(Scripted {
+            trusted: true,
+            read_only: true,
+            install: "install-1".into(),
+            pages: (pages.iter())
+                .map(|(id, text)| (id.to_string(), text.to_string()))
+                .collect(),
+            failing: None,
+            list_fails: false,
+            calls: Vec::new(),
+        }))
+    }
+}
+
+/// One of the scripted app's tools.
+struct ScriptedTool {
+    name: &'static str,
+    permission: Permission,
+    app: Arc<Mutex<Scripted>>,
+}
+
+impl Tool for ScriptedTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: tool_name(SERVER, self.name),
+            description: String::new(),
+            schema: json!({"type": "object", "properties": {}}),
+            permission: self.permission,
+            untrusted_results: true,
+            // An MCP tool's: `tool::run` cuts a result past 8 KiB.
+            max_result_tokens: 2048,
+            max_args_tokens: 512,
+        }
+    }
+
+    fn call(&self, args: &Value, _: &ToolCtx) -> Result<String, ToolError> {
+        let mut app = self.app.lock().unwrap();
+        app.calls.push((self.name.into(), args.clone()));
+        if self.name == "notion-search" {
+            if app.list_fails {
+                return Err(ToolError::Outside("the workspace is unavailable".into()));
+            }
+            let results: Vec<Value> = (app.pages.iter())
+                .map(|(id, _)| json!({"id": id, "title": format!("Page {id}")}))
+                .collect();
+            return Ok(json!({ "results": results }).to_string());
+        }
+        let id = args["id"].as_str().unwrap_or_default();
+        if app.failing.as_deref() == Some(id) {
+            return Err(ToolError::Outside("the page is locked".into()));
+        }
+        let (_, text) = (app.pages.iter().find(|(p, _)| p == id))
+            .ok_or_else(|| ToolError::Outside("no such page".into()))?;
+        Ok(json!({"title": format!("Page {id}"), "text": text}).to_string())
+    }
+}
+
+/// The app's servers: the scripted one alone, as it stands at each call.
+fn servers(app: &Arc<Mutex<Scripted>>) -> ConnectedServers {
+    let app = app.clone();
+    Arc::new(move |id: &str| {
+        if id != SERVER {
+            return Err(format!("No MCP server has the id {id}."));
+        }
+        let s = app.lock().unwrap();
+        let read = match s.read_only {
+            true => Permission::Read,
+            false => Permission::WriteExternal,
+        };
+        let tool = |name, permission| {
+            Arc::new(ScriptedTool {
+                name,
+                permission,
+                app: app.clone(),
+            }) as Arc<dyn Tool>
+        };
+        Ok(ConnectedServer {
+            name: "Ledgers".into(),
+            registry: "com.notion/mcp".into(),
+            install: s.install.clone(),
+            enabled: true,
+            connected: true,
+            trusted: s.trusted,
+            tools: vec![
+                tool("notion-search", Permission::Read),
+                tool("notion-fetch", read),
+            ],
+        })
+    })
+}
+
+/// Two pages: a fiber bill, and a receipt whose line is past the first 8 KiB.
+fn pages() -> Vec<(String, String)> {
+    let filler = "A note with no sum in it.\n".repeat(400);
+    vec![
+        (
+            "p1".into(),
+            "Nimbrel Fiber invoice\n2026-11-04 Monthly service $64.99\n".into(),
+        ),
+        (
+            "p2".into(),
+            format!("# Quillnest Books\n{filler}2026-11-02 Paperback $18.40\n"),
+        ),
+    ]
+}
+
+/// The scripted app with `pages()`, added to the dashboard.
+fn connected(app: &App) -> Arc<Mutex<Scripted>> {
+    let scripted = Scripted::new(&[]);
+    scripted.lock().unwrap().pages = pages();
+    let list = app
+        .dashboard_add_connection_with(SERVER, servers(&scripted))
+        .unwrap();
+    assert_eq!(list.len(), 1);
+    scripted
+}
+
+/// The `dashboard` lines of the audit log.
+fn audited(dir: &Path) -> Vec<Value> {
+    let mut lines = Vec::new();
+    for f in fs::read_dir(dir.join("data/agent/log")).unwrap() {
+        let text = fs::read_to_string(f.unwrap().path()).unwrap();
+        lines.extend(
+            (text.lines())
+                .map(|l| serde_json::from_str::<Value>(l).unwrap())
+                .filter(|v| v["skill"] == "dashboard"),
+        );
+    }
+    lines
+}
+
+/// The end of a refresh, with its problems.
+fn ended(rx: &Receiver<Event>) -> (DashboardProgress, Vec<(String, String)>) {
+    match refresh_events(rx).pop().unwrap() {
+        DashboardRefresh::Done { progress, problems } => (
+            progress,
+            problems.into_iter().map(|p| (p.source, p.reason)).collect(),
+        ),
+        other => panic!("not done: {other:?}"),
+    }
+}
+
+#[test]
+fn a_connected_apps_items_are_listed_read_and_stored_with_each_call_audited() {
+    let dir = Temp::new();
+    let (app, rx) = app(&dir.0);
+    let scripted = connected(&app);
+    let list = app.dashboard_sources().unwrap();
+    assert_eq!(list[0].kind, DashboardSourceKind::Connection);
+    assert_eq!(list[0].path, SERVER);
+    let c = list[0].connection.as_ref().unwrap();
+    assert_eq!(
+        (&*c.list, &*c.read, &*c.read_arg),
+        ("notion-search", "notion-fetch", "id")
+    );
+    assert_eq!(c.install, "install-1");
+    // Adding it again adds nothing.
+    assert_eq!(
+        app.dashboard_add_connection_with(SERVER, servers(&scripted))
+            .unwrap(),
+        list
+    );
+    assert!(
+        scripted.lock().unwrap().calls.is_empty(),
+        "adding calls nothing"
+    );
+
+    let prompts = Arc::new(AtomicUsize::new(0));
+    app.dashboard_refresh_with_servers(script(prompts.clone()), servers(&scripted))
+        .unwrap();
+    let end = done(&refresh_events(&rx));
+    assert_eq!((end.documents_read, end.kept, end.dropped), (2, 2, 1));
+
+    let s = november(&app);
+    assert_eq!(spent(&s, Category::Utilities), [usd("$64.99")]);
+    // Past the 8 KiB a chat's read of the tool would keep: the item is read whole.
+    assert_eq!(spent(&s, Category::Other), [usd("$18.40")]);
+    let ids = &s.spent[&Category::Utilities].entries;
+    let source = &app.dashboard_entry_sources(ids).unwrap()[0];
+    assert_eq!(source.quote, "2026-11-04 Monthly service $64.99");
+    assert_eq!(
+        source.origin,
+        Origin::Connection {
+            server_id: SERVER.into(),
+            item_id: "p1".into()
+        }
+    );
+
+    // The list call asks for the last 90 days' receipts; each read names its item alone.
+    let calls = scripted.lock().unwrap().calls.clone();
+    let names: Vec<&str> = calls.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["notion-search", "notion-fetch", "notion-fetch"]);
+    let first = Local::now().date_naive() - Days::new(90);
+    assert_eq!(
+        calls[0].1["filters"]["created_date_range"]["start_date"],
+        first.format("%Y-%m-%d").to_string()
+    );
+    assert_eq!(calls[0].1["page_size"], CONNECTION_ITEMS);
+    assert!(calls[0].1["query"].as_str().unwrap().contains("receipt"));
+    assert_eq!(
+        (&calls[1].1, &calls[2].1),
+        (&json!({"id": "p1"}), &json!({"id": "p2"}))
+    );
+
+    // One audit line a call, as a chat's read has.
+    let lines = audited(&dir.0);
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    for (line, name) in lines.iter().zip(&names) {
+        assert_eq!(line["kind"], "call");
+        assert_eq!(line["tool"], tool_name(SERVER, name));
+        assert!(
+            line["args_hash"].is_string() && line["result_bytes"].is_u64(),
+            "{line}"
+        );
+    }
+    assert!(lines[2]["result_bytes"].as_u64().unwrap() > 8192);
+
+    // Taken off, its entries go with it.
+    app.dashboard_remove_source(&list[0].id).unwrap();
+    assert_eq!(november(&app).coverage.read, 0);
+}
+
+#[test]
+fn a_second_refresh_of_an_unchanged_app_reads_nothing_new() {
+    let dir = Temp::new();
+    let (app, rx) = app(&dir.0);
+    let scripted = connected(&app);
+    let prompts = Arc::new(AtomicUsize::new(0));
+    app.dashboard_refresh_with_servers(script(prompts.clone()), servers(&scripted))
+        .unwrap();
+    assert_eq!(done(&refresh_events(&rx)).documents_read, 2);
+    let first = prompts.load(Ordering::Relaxed);
+    let stored = fs::read(dir.0.join("data/dashboard").join(store::SOURCES)).unwrap();
+
+    app.dashboard_refresh_with_servers(script(prompts.clone()), servers(&scripted))
+        .unwrap();
+    let end = done(&refresh_events(&rx));
+    assert_eq!((end.documents_read, end.documents_unchanged), (0, 2));
+    assert_eq!(prompts.load(Ordering::Relaxed), first, "no model work");
+    let now = fs::read(dir.0.join("data/dashboard").join(store::SOURCES)).unwrap();
+    assert_eq!(now, stored);
+
+    // A page that changed is read again, alone; one the list no longer gives keeps its entries.
+    {
+        let mut s = scripted.lock().unwrap();
+        s.pages.truncate(1);
+        s.pages[0].1 = "Nimbrel Fiber invoice, again\n2026-11-04 Monthly service $64.99\n".into();
+    }
+    app.dashboard_refresh_with_servers(script(prompts.clone()), servers(&scripted))
+        .unwrap();
+    let end = done(&refresh_events(&rx));
+    assert_eq!((end.documents_read, end.documents_unchanged), (1, 0));
+    assert_eq!(prompts.load(Ordering::Relaxed), first + 1);
+    let s = november(&app);
+    assert_eq!(spent(&s, Category::Utilities), [usd("$64.99")]);
+    assert_eq!(spent(&s, Category::Other), [usd("$18.40")]);
+}
+
+#[test]
+fn an_untrusted_server_is_neither_added_nor_called() {
+    let dir = Temp::new();
+    let (app, rx) = app(&dir.0);
+    let scripted = Scripted::new(&[("p1", "2026-11-04 Monthly service $64.99\n")]);
+    scripted.lock().unwrap().trusted = false;
+    let err = app
+        .dashboard_add_connection_with(SERVER, servers(&scripted))
+        .unwrap_err();
+    assert!(err.contains("not trusted"), "{err}");
+    assert!(app.dashboard_sources().unwrap().is_empty());
+    let err = app
+        .dashboard_add_connection_with("elsewhere", servers(&scripted))
+        .unwrap_err();
+    assert!(err.contains("No MCP server"), "{err}");
+
+    // Trusted when added, untrusted since: the refresh calls nothing and says why.
+    scripted.lock().unwrap().trusted = true;
+    let list = app
+        .dashboard_add_connection_with(SERVER, servers(&scripted))
+        .unwrap();
+    scripted.lock().unwrap().trusted = false;
+    let prompts = Arc::new(AtomicUsize::new(0));
+    app.dashboard_refresh_with_servers(script(prompts.clone()), servers(&scripted))
+        .unwrap();
+    let (end, problems) = ended(&rx);
+    assert_eq!((end.sources_done, end.documents_read), (1, 0));
+    assert_eq!(problems.len(), 1);
+    assert_eq!(problems[0].0, list[0].id);
+    assert!(problems[0].1.contains("not trusted"), "{problems:?}");
+    assert!(scripted.lock().unwrap().calls.is_empty());
+    assert_eq!(prompts.load(Ordering::Relaxed), 0);
+
+    // Installed again under its id: another server, not called until it is added again.
+    {
+        let mut s = scripted.lock().unwrap();
+        s.trusted = true;
+        s.install = "install-2".into();
+    }
+    app.dashboard_refresh_with_servers(script(prompts.clone()), servers(&scripted))
+        .unwrap();
+    let (_, problems) = ended(&rx);
+    assert!(problems[0].1.contains("installed again"), "{problems:?}");
+    assert!(scripted.lock().unwrap().calls.is_empty());
+}
+
+#[test]
+fn a_tool_not_labelled_read_only_is_never_called() {
+    let dir = Temp::new();
+    let (app, _rx) = app(&dir.0);
+    let scripted = Scripted::new(&[("p1", "2026-11-04 Monthly service $64.99\n")]);
+    scripted.lock().unwrap().read_only = false;
+    let err = app
+        .dashboard_add_connection_with(SERVER, servers(&scripted))
+        .unwrap_err();
+    assert!(
+        err.contains("does not label its tool notion-fetch read-only"),
+        "{err}"
+    );
+    assert!(app.dashboard_sources().unwrap().is_empty());
+    assert!(scripted.lock().unwrap().calls.is_empty());
+}
+
+#[test]
+fn a_list_past_the_cap_has_only_the_cap_read() {
+    let dir = Temp::new();
+    let (app, rx) = app(&dir.0);
+    let n = CONNECTION_ITEMS + 3;
+    let ids: Vec<String> = (0..n).map(|i| format!("p{i}")).collect();
+    let texts: Vec<String> = (0..n)
+        .map(|i| format!("Page {i}\nNothing owed.\n"))
+        .collect();
+    let pages: Vec<(&str, &str)> = ids
+        .iter()
+        .map(String::as_str)
+        .zip(texts.iter().map(String::as_str))
+        .collect();
+    let scripted = Scripted::new(&pages);
+    let list = app
+        .dashboard_add_connection_with(SERVER, servers(&scripted))
+        .unwrap();
+    app.dashboard_refresh_with_servers(script_free(), servers(&scripted))
+        .unwrap();
+    let (end, problems) = ended(&rx);
+    assert_eq!(end.documents_read, CONNECTION_ITEMS);
+    assert_eq!(
+        problems,
+        [(
+            list[0].id.clone(),
+            format!("Its list gave {n} items: the first {CONNECTION_ITEMS} were read.")
+        )]
+    );
+    let calls = scripted.lock().unwrap().calls.clone();
+    assert_eq!(calls.len(), 1 + CONNECTION_ITEMS);
+    assert_eq!(
+        calls.last().unwrap().1,
+        json!({"id": format!("p{}", CONNECTION_ITEMS - 1)})
+    );
+}
+
+#[test]
+fn a_failing_call_fails_its_item_or_source_and_never_the_others() {
+    let dir = Temp::new();
+    let folder = bills(&dir.0);
+    let (app, rx) = app(&dir.0);
+    let scripted = connected(&app);
+    app.dashboard_add_folder(folder.to_str().unwrap()).unwrap();
+    scripted.lock().unwrap().failing = Some("p1".into());
+
+    // A read that fails stores its item as failed, with why; the others are read.
+    let prompts = Arc::new(AtomicUsize::new(0));
+    app.dashboard_refresh_with_servers(script(prompts.clone()), servers(&scripted))
+        .unwrap();
+    let end = done(&refresh_events(&rx));
+    assert_eq!(
+        (end.sources_done, end.documents_read, end.documents_failed),
+        (2, 3, 1)
+    );
+    let s = november(&app);
+    let [failed] = &s.coverage.failed[..] else {
+        panic!("{:?}", s.coverage.failed)
+    };
+    assert_eq!(
+        failed.origin,
+        Origin::Connection {
+            server_id: SERVER.into(),
+            item_id: "p1".into()
+        }
+    );
+    assert!(
+        failed.reason.contains("the page is locked"),
+        "{}",
+        failed.reason
+    );
+    // The folder's two files and the app's receipt, which the folder's matches and so counts once.
+    assert_eq!(s.coverage.read, 3);
+    assert_eq!(spent(&s, Category::Utilities), [usd("$64.99")]);
+    assert_eq!(spent(&s, Category::Other), [usd("$18.40")]);
+
+    // A list that fails keeps what was stored of the app, and the folder is still gone through.
+    {
+        let mut s = scripted.lock().unwrap();
+        s.failing = None;
+        s.list_fails = true;
+    }
+    app.dashboard_refresh_with_servers(script(prompts.clone()), servers(&scripted))
+        .unwrap();
+    let (end, problems) = ended(&rx);
+    assert_eq!((end.sources_done, end.documents_unchanged), (2, 2));
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        problems[0].1.contains("the workspace is unavailable"),
+        "{problems:?}"
+    );
+    assert_eq!(november(&app).coverage.read, 3);
+
+    // The failed item is read at the next refresh that reaches it.
+    scripted.lock().unwrap().list_fails = false;
+    app.dashboard_refresh_with_servers(script(prompts.clone()), servers(&scripted))
+        .unwrap();
+    let end = done(&refresh_events(&rx));
+    assert_eq!((end.documents_read, end.documents_failed), (1, 0));
+    let s = november(&app);
+    assert!(s.coverage.failed.is_empty());
+    assert_eq!(s.coverage.read, 4);
+    assert_eq!(spent(&s, Category::Utilities), [usd("$64.99")]);
 }

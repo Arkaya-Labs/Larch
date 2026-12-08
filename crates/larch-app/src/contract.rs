@@ -951,7 +951,7 @@ pub struct McpChanged {
     pub id: String,
 }
 
-/// A folder or mail file the dashboard reads (`dashboard_sources`):
+/// A folder, mail file or connected app the dashboard reads (`dashboard_sources`):
 /// `{"id":"3f9a…","kind":"folder","path":"/home/a/Statements"}`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -961,12 +961,16 @@ pub struct DashboardSource {
     pub id: String,
     /// What it is.
     pub kind: DashboardSourceKind,
-    /// Its real path, as it was added.
+    /// A folder's or mail file's real path, as it was added; a connected app's MCP server id.
     pub path: String,
+    /// A connected app's calls; none for a folder or mail file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<DashboardConnection>,
 }
 
 /// What a dashboard source is: `"folder"` (its `.pdf`, `.md` and `.txt` files, as ask-docs reads
-/// a folder) or `"mail"` (an `.eml` or `.mbox` file).
+/// a folder), `"mail"` (an `.eml` or `.mbox` file) or `"connection"` (a connected app's items,
+/// read through its MCP server's read tools).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DashboardSourceKind {
@@ -974,6 +978,33 @@ pub enum DashboardSourceKind {
     Folder,
     /// A mail file.
     Mail,
+    /// A connected app.
+    Connection,
+}
+
+/// The read calls a connected-app source makes at each refresh: the list call, then the read call
+/// once per item it lists. Both are tools the server labels read-only.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardConnection {
+    /// The server's install (`McpServer::install`): a server installed again under the same id is
+    /// another, and is not called until it is added again.
+    pub install: String,
+    /// The tool that lists items, as the server names it.
+    pub list: String,
+    /// Its arguments, all that is sent with it.
+    pub list_args: serde_json::Value,
+    /// Where in `list_args` (a JSON pointer) each refresh puts the date `since_days` before today,
+    /// so the list covers that window as of the refresh; none for a list with no date.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
+    /// The window's length in days.
+    #[serde(default)]
+    pub since_days: u32,
+    /// The tool that reads one item, as the server names it.
+    pub read: String,
+    /// Its one argument, which names the item: the item's id, as the list gave it.
+    pub read_arg: String,
 }
 
 /// How far a dashboard refresh got, counted from its start.

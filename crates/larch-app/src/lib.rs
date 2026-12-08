@@ -4,6 +4,8 @@
 pub mod connections;
 pub mod contract;
 mod dashboard;
+#[doc(hidden)]
+pub use dashboard::{CONNECTION_ITEMS, ConnectedServer, ConnectedServers};
 mod faster;
 pub mod handoff;
 mod hf;
