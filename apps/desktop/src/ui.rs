@@ -38,6 +38,7 @@ actions!(
     [
         NewChat,
         GoHome,
+        GoDashboard,
         GoChats,
         GoTasks,
         GoModels,
@@ -87,6 +88,7 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("M-1 … M-5", "Home, Chats, Tasks, Models, Tools"),
     ("M-,", "Settings"),
     ("M-Alt-B", "Show or hide a chat's side panel (Advanced)"),
+    ("Tab … Enter", "Dashboard: go to a figure, show its sources"),
     ("M-q", "Quit"),
     ("Esc", "Close a popover or a dialog"),
 ];
@@ -107,6 +109,8 @@ pub fn now_ms() -> u64 {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Page {
     Home,
+    /// A month of the money ledger (dashboard.rs).
+    Dashboard,
     Chats,
     Tasks,
     Chat,
@@ -651,6 +655,12 @@ pub struct Hf {
 /// The window.
 pub struct Ecl {
     pub core: Option<Arc<larch_app::App>>,
+    /// The Dashboard's months; nothing fills it from the core yet, only `--demo`.
+    pub dashboard: crate::dashboard_model::Model,
+    /// The Dashboard's focus, for its keys.
+    pub dash_focus: FocusHandle,
+    /// The Dashboard's scroll, so the keyboard's stop is brought into view.
+    pub dash_scroll: ScrollHandle,
     pub tasks: crate::tasks_model::Model,
     pub task_goal: Entity<TextInput>,
     /// The composer's steps, one field each, in order.
@@ -1060,6 +1070,9 @@ impl Ecl {
             focus: cx.focus_handle(),
             tour: None,
             tour_focus: cx.focus_handle(),
+            dashboard: Default::default(),
+            dash_focus: cx.focus_handle(),
+            dash_scroll: ScrollHandle::new(),
             tour_refocus: false,
             sel: Selection::default(),
             ctx: None,
@@ -3847,6 +3860,7 @@ fn a_model_switch_reads_as_loading_while_the_old_name_stays() {
 /// MCP and Connect pages share Tools, and Settings is at the foot.
 const NAV: &[(Page, &str, &str)] = &[
     (Page::Home, "home", "Home"),
+    (Page::Dashboard, "page", "Dashboard"),
     (Page::Chats, "chat", "Chats"),
     (Page::Tasks, "tasks", "Tasks"),
     (Page::Models, "models", "Models"),
@@ -7010,6 +7024,8 @@ impl Render for Ecl {
             // A page without the composer takes the focus back, so the shortcuts keep working.
             match self.page {
                 Page::Home | Page::Chat => window.focus(&self.composer.focus_handle(cx)),
+                // Its own focus, under which its keys (Tab, Enter) live.
+                Page::Dashboard => window.focus(&self.dash_focus),
                 _ => window.focus(&self.focus),
             }
         }
@@ -7153,6 +7169,7 @@ impl Render for Ecl {
                 .pb(u(40.))
                 .child(self.chats_page(&th, cx))
                 .into_any_element(),
+            Page::Dashboard => crate::dashboard::page(self, &th, cx).into_any_element(),
             Page::Chat => self.chat_page(&th, cx).into_any_element(),
             Page::Tasks => crate::tasks::page(self, &th, cx).into_any_element(),
             Page::Models => crate::pages::models(self, &th, cx).into_any_element(),
@@ -7167,6 +7184,7 @@ impl Render for Ecl {
             .track_focus(&self.focus)
             .on_action(cx.listener(|s, _: &NewChat, w, cx| s.new_chat(w, cx)))
             .on_action(cx.listener(|s, _: &GoHome, _, cx| s.go(Page::Home, cx)))
+            .on_action(cx.listener(|s, _: &GoDashboard, _, cx| s.go(Page::Dashboard, cx)))
             .on_action(cx.listener(|s, _: &GoChats, _, cx| s.go(Page::Chats, cx)))
             .on_action(cx.listener(|s, _: &GoTasks, _, cx| s.go(Page::Tasks, cx)))
             .on_action(cx.listener(|s, _: &GoModels, _, cx| s.go(Page::Models, cx)))
@@ -7189,6 +7207,7 @@ impl Render for Ecl {
                 }
                 (s.popover, s.attach_menu) = (false, false);
                 s.docview = None;
+                s.dashboard.close();
                 s.armed = None;
                 s.editing = None;
                 s.editing_knob = None;
