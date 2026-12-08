@@ -287,6 +287,17 @@ larch_status larch_mmvq_id_mixed(larch_stream* s, const larch_tensor* w_hot, con
   VV_FORWARD(s, mmvq_id_mixed, s, w_hot, w_cold, table_i32, x_f16, ids_i32, weights_or_null, out);
 }
 
+larch_status larch_mmvq_id_i8(larch_stream* s, const larch_tensor* w_hot, const larch_tensor* w_cold_or_null,
+                                const larch_tensor* table_or_null, const larch_tensor* x_f16,
+                                const larch_tensor* ids_i32, const larch_tensor* weights_or_null,
+                                const larch_tensor* out) {
+  if (s && (!s->ops->mmvq_id_i8 || no_weights(s, w_hot) || no_weights(s, w_cold_or_null)))
+    return unsupported("mmvq_id_i8", s, s->ops->mmvq_id_i8 ? NO_WEIGHTS : NO_OP, [&](const cpu::sizer& b) {
+      cpu::check_mmvq_id_i8(b, w_hot, w_cold_or_null, table_or_null, x_f16, ids_i32, weights_or_null, out);
+    });
+  VV_FORWARD(s, mmvq_id_i8, s, w_hot, w_cold_or_null, table_or_null, x_f16, ids_i32, weights_or_null, out);
+}
+
 larch_status larch_dequant(larch_stream* s, const larch_tensor* w_quant, const larch_tensor* out_f16) {
   if (no_weights(s, w_quant))
     return unsupported("dequant", s, NO_WEIGHTS, [&](const cpu::sizer& b) { cpu::check_dequant(b, w_quant, out_f16); });

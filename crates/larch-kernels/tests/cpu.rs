@@ -178,6 +178,22 @@ fn every_op_once() {
     let one = t(&out, F16, &[1, 1]);
     ops::mmvq_id(&s, &wet, &x1, &rids, None, Some(&rw), &one).unwrap();
     close(&halves(&s, &out, 1), &[56.0], 0.0);
+    // The same under the INT8 policy (mmvq_id_i8): x's ones quantize to codes of 127 at scale 1 / 127.
+    ops::mmvq_id_i8(&s, &wet, None, &x1, &rids, None, &t(&out, F16, &[1, 2, 1])).unwrap();
+    close(&halves(&s, &out, 2), &[64.0, 32.0], 0.0);
+    // ... and over a split layer: expert 0 is cold slot 0, expert 1 hot slot 0.
+    let (hot, cold, table) = (
+        up(&dev, &s, &q8x2[34..]),
+        up(&dev, &s, &q8x2[..34]),
+        up(&dev, &s, &[-1i32, 0]),
+    );
+    let (ht, ct, tt) = (
+        t(&hot, Q8_0, &[1, 32]),
+        t(&cold, Q8_0, &[1, 32]),
+        t(&table, I32, &[2]),
+    );
+    ops::mmvq_id_i8(&s, &ht, Some((&ct, &tt)), &x1, &rids, Some(&rw), &one).unwrap();
+    close(&halves(&s, &out, 1), &[56.0], 0.0);
 
     // 2 * (1 * 3 + 2 * 4) + 1; alpha and beta swapped would give 1.
     let a = up(&dev, &s, &[1.0, 2.0].map(h));

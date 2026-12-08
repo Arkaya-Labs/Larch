@@ -58,7 +58,9 @@ const ID_ROWS: i64 = 3;
 const METAL_ID_ROWS: i64 = 32;
 /// The staging chunk of the weight upload.
 const CHUNK: u64 = 64 << 20;
-/// Rows from which CUDA's mmvq_id may group its pairs by expert, which the fused MoE entries do not reproduce.
+/// Rows from which CUDA's mmvq_id may group its pairs by expert, which the fused MoE entries do not reproduce, and
+/// from which a routed projection on an activation-INT8 device takes [`ops::mmvq_id_i8`] ([`Experts::i8`]); check
+/// steps' slices ([`ID_ROWS`]) stay under it.
 const FUSED_ID_ROWS: i64 = 33;
 
 /// The fused entries on by default (`LARCH_FUSED` unset): each at least 1.3x its op sequence at one row in
@@ -1234,42 +1236,56 @@ fn untag(tag: u64) -> (usize, i64, bool) {
     (layer as usize, i64::from(tag as u32), tag >> 63 != 0)
 }
 
-/// A routed projection's experts: one stacked tensor (`[experts * N, k]`), or a mixed layer's hot and
-/// cold slot tensors and its expert table ([`ops::mmvq_id_mixed`]).
+/// A routed projection's experts: one stacked tensor (`[experts * N, k]`), or a mixed layer's hot
+/// slot tensor beside its cold one and its expert table ([`ops::mmvq_id_mixed`]).
 #[derive(Clone, Copy)]
-enum Experts<'a> {
-    One(Tensor<'a>),
-    Mixed {
-        hot: Tensor<'a>,
-        cold: Tensor<'a>,
-        table: Tensor<'a>,
-    },
+struct Experts<'a> {
+    hot: Tensor<'a>,
+    cold: Option<(Tensor<'a>, Tensor<'a>)>,
+    /// Calls of [`FUSED_ID_ROWS`] rows or more (prompt chunks) take [`ops::mmvq_id_i8`] first: the
+    /// device's activation INT8 ([`Transformer::quant_i8`]).
+    i8: bool,
 }
 
 impl<'a> Experts<'a> {
+    /// One stacked tensor, on the exact path at any row count.
+    fn one(w: Tensor<'a>) -> Self {
+        Experts {
+            hot: w,
+            cold: None,
+            i8: false,
+        }
+    }
+
     /// A layer's gate, up and down experts `w` as tensors `t` places them, a mixed layer's beside
-    /// its `cold` ones and the expert `table` on the same device.
+    /// its `cold` ones and the expert `table` on the same device; `i8` as [`Experts::i8`].
     fn of(
         w: [W; 3],
         cold: Option<Cold>,
         table: Option<&'a Buffer>,
+        i8: bool,
         t: impl Fn(W) -> Result<Tensor<'a>, KError>,
     ) -> Result<[Experts<'a>; 3], KError> {
         let one = |i: usize| -> Result<Experts<'a>, KError> {
-            let Some(c) = cold else {
-                return Ok(Experts::One(t(w[i])?));
+            let cold = match cold {
+                None => None,
+                Some(c) => {
+                    let table = table.ok_or(KError::InvalidArg)?;
+                    let table = Tensor::new(table, 0, DType::I32, &[table.bytes() as i64 / 4])?;
+                    Some((t([c.gate, c.up, c.down][i])?, table))
+                }
             };
-            let table = table.ok_or(KError::InvalidArg)?;
-            Ok(Experts::Mixed {
+            Ok(Experts {
                 hot: t(w[i])?,
-                cold: t([c.gate, c.up, c.down][i])?,
-                table: Tensor::new(table, 0, DType::I32, &[table.bytes() as i64 / 4])?,
+                cold,
+                i8,
             })
         };
         Ok([one(0)?, one(1)?, one(2)?])
     }
 
-    /// `ops::mmvq_id` (no bias), or `ops::mmvq_id_mixed` of a mixed layer.
+    /// `ops::mmvq_id` (no bias), or `ops::mmvq_id_mixed` of a mixed layer; first `ops::mmvq_id_i8`
+    /// where [`Experts::i8`] takes the rows, unless the device refuses it.
     fn mmvq_id(
         &self,
         s: &Stream,
@@ -1278,11 +1294,16 @@ impl<'a> Experts<'a> {
         weights: Option<&Tensor>,
         out: &Tensor,
     ) -> Result<(), KError> {
-        match self {
-            Experts::One(w) => ops::mmvq_id(s, w, x, ids, None, weights, out),
-            Experts::Mixed { hot, cold, table } => {
-                ops::mmvq_id_mixed(s, hot, cold, table, x, ids, weights, out)
+        let cold = self.cold.as_ref().map(|(c, t)| (c, t));
+        if self.i8 && x.shape()[0] >= FUSED_ID_ROWS {
+            match ops::mmvq_id_i8(s, &self.hot, cold, x, ids, weights, out) {
+                Err(KError::Unsupported) => {}
+                r => return r,
             }
+        }
+        match cold {
+            None => ops::mmvq_id(s, &self.hot, x, ids, None, weights, out),
+            Some((c, t)) => ops::mmvq_id_mixed(s, &self.hot, c, t, x, ids, weights, out),
         }
     }
 }
@@ -1335,9 +1356,15 @@ fn host_routed(
     // Decode shapes: past a few rows the pairs group by expert, which the fused entry leaves to the
     // sequence through scratch of its own (routed_act reuses the host experts').
     let fused = match (&gate, &up, check) {
-        (Experts::One(g), Experts::One(u), 0) if h.shape()[0] <= FUSED_HOST_ROWS => {
-            ops::fused_moe_gate_up(s, g, u, h, ids, &act)
-        }
+        (
+            Experts {
+                hot: g, cold: None, ..
+            },
+            Experts {
+                hot: u, cold: None, ..
+            },
+            0,
+        ) if h.shape()[0] <= FUSED_HOST_ROWS => ops::fused_moe_gate_up(s, g, u, h, ids, &act),
         _ => Err(KError::Unsupported),
     };
     let act = match fused {
@@ -1424,8 +1451,8 @@ fn adapt<'a>(
     let x = Tensor::new(act, 0, DType::F16, &[rows, k, ef])?;
     let t = Tensor::new(t, 0, DType::F16, &[rows, k, r])?;
     let y = Tensor::new(y, 0, DType::F16, &[rows, d])?;
-    mmvq_id(s, check, &Experts::One(a), &x, ids, None, &t)?;
-    mmvq_id(s, check, &Experts::One(b), &t, ids, Some(weights), &y)?;
+    mmvq_id(s, check, &Experts::one(a), &x, ids, None, &t)?;
+    mmvq_id(s, check, &Experts::one(b), &t, ids, Some(weights), &y)?;
     Ok(y)
 }
 
@@ -2895,18 +2922,22 @@ impl Transformer {
                     ..expert
                 }
                 .t(&slot)?;
-                let w = match (cold, cold_at, table) {
-                    (None, _, _) => Experts::One(hot),
-                    (Some(c), Some(at), Some(table)) => Experts::Mixed {
-                        hot,
-                        cold: W {
+                let cold = match (cold, cold_at, table) {
+                    (None, _, _) => None,
+                    (Some(c), Some(at), Some(table)) => Some((
+                        W {
                             off: at,
                             ..[c.gate, c.up, c.down][i]
                         }
                         .t(&slot)?,
-                        table: Tensor::new(table, 0, DType::I32, &[table.bytes() as i64 / 4])?,
-                    },
+                        Tensor::new(table, 0, DType::I32, &[table.bytes() as i64 / 4])?,
+                    )),
                     _ => return Err(KError::InvalidArg),
+                };
+                let w = Experts {
+                    hot,
+                    cold,
+                    i8: self.quant_i8,
                 };
                 match i {
                     0 => mmvq_id(s, 0, &w, h, ids, None, &g)?,
@@ -3163,7 +3194,7 @@ impl Transformer {
         if !host {
             let sc = [&self.sc.gate, &self.sc.up, &self.sc.act];
             let table = self.cold_tables.get(layer).and_then(Option::as_ref);
-            let experts = Experts::of(experts, cold, table, |w| self.t(w))?;
+            let experts = Experts::of(experts, cold, table, self.quant_i8, |w| self.t(w))?;
             routed(s, self.check_rows(), experts, sc, m, h, &ids, &weights, out)?;
             if let Some(ad) = ad {
                 let act = [sc[2], sc[0], sc[1]];
@@ -3232,7 +3263,7 @@ impl Transformer {
         s.cut(host_tag(layer, rows, self.check.get()))
     }
 
-    /// [`moe_ffn`](Self::moe_ffn)'s rows of a split layer that run through [`Experts::Mixed`] (hot
+    /// [`moe_ffn`](Self::moe_ffn)'s rows of a split layer that run through mixed [`Experts`] (hot
     /// experts in the device slots, cold ones read in place from host memory), into `out`: every row
     /// of a check step, else the decode rows that lead the step, and the prompt rows of an eager
     /// step with at least [`Placement::stream_rows`] of them, in a call of their own so the decode
@@ -3278,10 +3309,10 @@ impl Transformer {
         let at = DType::I32.bytes((layer as i64 * e) as u64);
         let table = Tensor::new(tables, at, DType::I32, &[e])?;
         let mixed = |i: usize| -> Result<Experts, KError> {
-            Ok(Experts::Mixed {
+            Ok(Experts {
                 hot: sp.dev[i].t(dev)?,
-                cold: sp.host[i].t(view)?,
-                table,
+                cold: Some((sp.host[i].t(view)?, table)),
+                i8: self.quant_i8,
             })
         };
         let sc = [&self.sc.gate, &self.sc.up, &self.sc.act];
@@ -3494,7 +3525,7 @@ impl Transformer {
                     self.shared_down_add(s, sh, x)?;
                 }
                 let t = Tensor::new(&self.sc.gate, 0, DType::F16, &[rows, d])?;
-                mmvq_id(s, 0, &Experts::One(down), &act, &ids, Some(&weights), &t)?;
+                mmvq_id(s, 0, &Experts::one(down), &act, &ids, Some(&weights), &t)?;
                 ops::add(s, x, &t, x)
             }
             r => r,
@@ -3517,7 +3548,7 @@ impl Transformer {
         match self.fused_call(|| ops::fused_moe_gate_up(s, &gate, &up, h, ids, &act)) {
             Err(KError::Unsupported) => {
                 let sc = [&self.sc.gate, &self.sc.up, &self.sc.act];
-                let experts = [&Experts::One(gate), &Experts::One(up)];
+                let experts = [&Experts::one(gate), &Experts::one(up)];
                 routed_act(s, 0, experts, sc, m, h, ids)?;
             }
             r => r?,
@@ -3650,7 +3681,7 @@ impl Transformer {
         let xo = Tensor::new(&x.out, 0, DType::F16, &[live, d])?;
         let sc = [&x.gate, &x.up, &x.act];
         let table = self.cold_tables.get(layer).and_then(Option::as_ref);
-        let experts = Experts::of([gate, up, down], cold, table, |w| w.t(&x.weights))?;
+        let experts = Experts::of([gate, up, down], cold, table, false, |w| w.t(&x.weights))?;
         host_routed(&x.s, host_rows, experts, sc, m, &xh, &xi, &xw, &xo)?;
         let act = [&x.act, &x.gate, &x.up];
         let y = ad
@@ -3817,7 +3848,7 @@ impl Transformer {
             let hd = h.rows(if all { from } else { 0 }, nd)?;
             let od = out.rows(0, nd)?;
             let id_rows = if check { self.id_rows } else { 0 };
-            let experts = [Experts::One(g?), Experts::One(u?), Experts::One(dn?)];
+            let experts = [Experts::one(g?), Experts::one(u?), Experts::one(dn?)];
             routed(s, id_rows, experts, sc, m, &hd, &ids, &weights, &od)?;
             if !all {
                 // Back to their rows; a row without a resident expert gets an exact 0.
@@ -3855,7 +3886,7 @@ impl Transformer {
                 xw.rows(at, n)?,
                 xo.rows(at, n)?,
             );
-            let experts = [Experts::One(g), Experts::One(u), Experts::One(dn)];
+            let experts = [Experts::one(g), Experts::one(u), Experts::one(dn)];
             host_routed(&x.s, host_rows, experts, sc, m, &xh, &xi, &xw, &xo)?;
         }
         let mut y = vec![0f32; miss.len() * d as usize];
@@ -5080,6 +5111,69 @@ mod tests {
     }
     use crate::{Arch, tiny};
     use larch_kernels::CPU;
+
+    /// INT8 experts run calls of [`FUSED_ID_ROWS`] rows or more (prompt chunks) as `mmvq_id_i8` and
+    /// shorter ones (decode, a check step's slices) as `mmvq_id`, bit for bit; other experts run
+    /// `mmvq_id` at any row count.
+    #[test]
+    fn int8_experts_take_prompt_rows_only() {
+        let dev = Device::open(CPU).unwrap();
+        let s = Stream::new(&dev).unwrap();
+        let (e, n, k, slots) = (4i64, 8i64, 64i64, 2i64);
+        let buf = |bytes: &[u8]| {
+            let b = Buffer::alloc(&dev, bytes.len() as u64).unwrap();
+            s.upload(&b, 0, bytes).unwrap();
+            b
+        };
+        let vals: Vec<f32> = (0..e * n * k)
+            .map(|i| (i * 37 % 101 - 50) as f32 / 25.0)
+            .collect();
+        let mut q = vec![0u8; (e * n * k / 32 * 34) as usize];
+        q8_0(&vals, &mut q);
+        let wb = buf(&q);
+        let w = Tensor::new(&wb, 0, DType::Q8_0, &[e * n, k]).unwrap();
+        let rows = 40i64;
+        let xs: Vec<u8> = (0..rows * k)
+            .flat_map(|i| f16_bits((i * 53 % 97 - 48) as f32 / 7.0).to_le_bytes())
+            .collect();
+        let ids: Vec<u8> = (0..rows * slots)
+            .flat_map(|i| ((i * 3 + i / slots) as i32 % e as i32).to_le_bytes())
+            .collect();
+        let (xb, ib) = (buf(&xs), buf(&ids));
+        let ob = Buffer::alloc(&dev, (rows * slots * n * 2) as u64).unwrap();
+        let run = |r: i64, f: &dyn Fn(&Tensor, &Tensor, &Tensor) -> Result<(), KError>| {
+            let x = Tensor::new(&xb, 0, DType::F16, &[r, k]).unwrap();
+            let i = Tensor::new(&ib, 0, DType::I32, &[r, slots]).unwrap();
+            let o = Tensor::new(&ob, 0, DType::F16, &[r, slots, n]).unwrap();
+            f(&x, &i, &o).unwrap();
+            let mut got = vec![0u8; (r * slots * n * 2) as usize];
+            s.download(&ob, 0, &mut got).unwrap();
+            got
+        };
+        let [plain, int8] = [false, true].map(|i8| Experts {
+            i8,
+            ..Experts::one(w)
+        });
+        for r in [FUSED_ID_ROWS - 1, FUSED_ID_ROWS, rows] {
+            let id = run(r, &|x, i, o| ops::mmvq_id(&s, &w, x, i, None, None, o));
+            let id8 = run(r, &|x, i, o| ops::mmvq_id_i8(&s, &w, None, x, i, None, o));
+            assert_ne!(
+                id, id8,
+                "the policies agree at {r} rows: the test cannot tell them apart"
+            );
+            let want = if r < FUSED_ID_ROWS { &id } else { &id8 };
+            assert_eq!(
+                &run(r, &|x, i, o| int8.mmvq_id(&s, x, i, None, o)),
+                want,
+                "{r} rows"
+            );
+            assert_eq!(
+                run(r, &|x, i, o| plain.mmvq_id(&s, x, i, None, o)),
+                id,
+                "{r} rows"
+            );
+        }
+    }
 
     /// Two logical CPUs stay with the engine's thread and the GPU driver's; never fewer than one.
     #[test]

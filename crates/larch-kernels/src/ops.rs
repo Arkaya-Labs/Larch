@@ -357,6 +357,32 @@ pub fn mmvq_id_mixed(
     check(unsafe { sys::larch_mmvq_id_mixed(s.raw, &h, &c, &t, &x, &i, ptr(&wt), &o) })
 }
 
+/// [`mmvq_id`] without a bias, or with `cold` (the cold tensor and the table) [`mmvq_id_mixed`], under
+/// [`quant_gemm_i8`]'s activation-INT8 policy (ABI 7): each (row, slot) is that projection of its row
+/// by its expert's rows, Q3_K included, and never depends on the other pairs. For prompt-length batches;
+/// a backend without it, or a dtype or shape it lacks, answers [`KError::Unsupported`] before writing.
+#[allow(clippy::too_many_arguments)]
+pub fn mmvq_id_i8(
+    s: &Stream,
+    hot: &Tensor,
+    cold: Option<(&Tensor, &Tensor)>,
+    x: &Tensor,
+    ids: &Tensor,
+    weights: Option<&Tensor>,
+    out: &Tensor,
+) -> Result<(), KError> {
+    let h = on(s, hot)?;
+    let (c, t) = (on_opt(s, cold.map(|c| c.0))?, on_opt(s, cold.map(|c| c.1))?);
+    let (x, i, wt, o) = (
+        on(s, x)?,
+        on(s, ids)?,
+        on_opt(s, weights)?,
+        written(s, out)?,
+    );
+    // SAFETY: see the module docs.
+    check(unsafe { sys::larch_mmvq_id_i8(s.raw, &h, ptr(&c), ptr(&t), &x, &i, ptr(&wt), &o) })
+}
+
 /// [`mmvq_id`] of `gate` and of `up` on `x` by `ids`, then [`silu_mul`], into `out` (f16 `[rows, slots, N]`), in
 /// one call: the routed experts' activation (`larch_fused_moe_gate_up`). `Unsupported` where the backend lacks it;
 /// the caller then runs the three ops.

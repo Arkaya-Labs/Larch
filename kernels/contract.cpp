@@ -27,6 +27,7 @@ constexpr int NUL = LARCH_Q2_K + 1;
 constexpr dtypes F32 = 1u << LARCH_F32, F16 = 1u << LARCH_F16, I32 = 1u << LARCH_I32, OPT = 1u << NUL;
 constexpr dtypes QUANT = 1u << LARCH_Q2_K | 1u << LARCH_Q3_K | 1u << LARCH_Q4_K | 1u << LARCH_Q5_K | 1u << LARCH_Q6_K | 1u << LARCH_Q8_0 |
                          1u << LARCH_Q4_0 | 1u << LARCH_Q5_0;
+constexpr dtypes I8_QUANT = QUANT & ~(1u << LARCH_Q2_K);  // the quants with an INT8 policy (quant_gemm_i8's, Q3_K)
 constexpr dtypes KV = F16 | 1u << LARCH_Q8_0 | 1u << LARCH_FP8_E4M3;  // the pool dtypes
 const char* const NAMES[] = {"f32",  "f16",  "bf16", "i32",  "q4_k",     "q5_k",
                              "q6_k", "q8_0", "q4_0", "q5_0", "fp8_e4m3", "q3_k", "q2_k", "NULL"};
@@ -281,6 +282,16 @@ static const std::vector<op> OPS = with_bad_pools({
       {{1, 2}, F16 | F32}},
      [](larch_stream* s, const larch_tensor* const* t) {
        return lacking(larch_mmvq_id_mixed(s, t[0], t[1], t[2], t[3], t[4], t[5], t[6]));
+     }},
+    // ABI 7: mmvq_id's shapes without a bias, under the INT8 policy, which Q2_K lacks (the mixed form's one dtype for
+    // both expert tensors is no per-argument set: kernels/tests/quant_gemm.cpp checks it).
+    {"mmvq_id_i8", {{{4, 256}, I8_QUANT}, {{1, 256}, F16}, {{1, 2}, I32, 1}, {{1, 2, 2}, F16 | F32}},
+     [](larch_stream* s, const larch_tensor* const* t) {
+       return lacking(larch_mmvq_id_i8(s, t[0], nullptr, nullptr, t[1], t[2], nullptr, t[3]));
+     }},
+    {"mmvq_id_i8, weighted", {{{4, 256}, I8_QUANT}, {{1, 2, 256}, F16}, {{1, 2}, I32, 1}, {{1, 2}, F32}, {{1, 2}, F16 | F32}},
+     [](larch_stream* s, const larch_tensor* const* t) {
+       return lacking(larch_mmvq_id_i8(s, t[0], nullptr, nullptr, t[1], t[2], t[3], t[4]));
      }},
     // The fused entries (ABI 4), on mmvq_id's shapes: a backend may lack one, a dtype pair or a route.
     {"fused_moe_gate_up", {{{4, 256}, QUANT}, {{4, 256}, QUANT}, {{1, 256}, F16}, {{1, 2}, I32, 1}, {{1, 2, 2}, F16}},

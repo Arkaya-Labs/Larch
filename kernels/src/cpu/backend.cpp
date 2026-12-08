@@ -253,6 +253,8 @@ larch_status mmvq_id(larch_stream*, const larch_tensor*, const larch_tensor*, co
                       const larch_tensor*, const larch_tensor*, const larch_tensor*);
 larch_status mmvq_id_mixed(larch_stream*, const larch_tensor*, const larch_tensor*, const larch_tensor*,
                             const larch_tensor*, const larch_tensor*, const larch_tensor*, const larch_tensor*);
+larch_status mmvq_id_i8(larch_stream*, const larch_tensor*, const larch_tensor*, const larch_tensor*,
+                         const larch_tensor*, const larch_tensor*, const larch_tensor*, const larch_tensor*);
 larch_status sigmoid_mul(larch_stream*, const larch_tensor*, const larch_tensor*, const larch_tensor*);
 larch_status layernorm(larch_stream*, const larch_tensor*, const larch_tensor*, const larch_tensor*, float,
                         const larch_tensor*);
@@ -389,6 +391,7 @@ static constexpr vv_ops table = {
     .qsa_write = cpu::qsa_write,
     .qsa_pool = cpu::qsa_pool,
     .qsa_attn = cpu::qsa_attn,
+    .mmvq_id_i8 = cpu::mmvq_id_i8,
 };
 // A table of its own, so handles know their device and the fast CPU backend (lane c1) can replace these
 // slots without touching the reference's.

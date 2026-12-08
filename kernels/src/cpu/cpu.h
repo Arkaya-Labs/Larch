@@ -86,7 +86,7 @@ void to_f32(larch_dtype t, const uint8_t* src, int64_t n, float* dst);
 // quantize_row_q8_0_ref) or fp8_e4m3.
 void kv_from_f32(larch_dtype t, const float* src, int64_t n, uint8_t* dst);
 // Group g (32 weights) of a quant row as quant_gemm_i8 reads it: weight j is s[j / 16] q[j] - m, with GGML's own
-// scales (Q6_K: one per 16 weights) and minimum (0 for the symmetric formats).
+// scales (Q6_K and Q3_K: one per 16 weights) and minimum (0 for the symmetric formats).
 void i8_group(larch_dtype t, const uint8_t* row, int64_t g, int8_t* q, float* s, float* m);
 larch_status quant_gemm_i8(larch_stream*, const larch_tensor*, const larch_tensor*,
                             const larch_tensor*, const larch_tensor*);
@@ -170,6 +170,11 @@ struct mmvq_id_mixed_checked {
 mmvq_id_mixed_checked check_mmvq_id_mixed(const sizer&, const larch_tensor* w_hot, const larch_tensor* w_cold,
                                           const larch_tensor* table, const larch_tensor* x, const larch_tensor* ids,
                                           const larch_tensor* weights, const larch_tensor* out);
+// mmvq_id_i8: mmvq_id's checks without a bias, or with w_cold and table (both or neither) mmvq_id_mixed's; every
+// expert tensor of one dtype with an INT8 policy (any quant but Q2_K).
+mmvq_id_mixed_checked check_mmvq_id_i8(const sizer&, const larch_tensor* w_hot, const larch_tensor* w_cold_or_null,
+                                       const larch_tensor* table_or_null, const larch_tensor* x, const larch_tensor* ids,
+                                       const larch_tensor* weights, const larch_tensor* out);
 // dequant (out is f16 of w's shape).
 struct dequant_checked {
   meta w, out;

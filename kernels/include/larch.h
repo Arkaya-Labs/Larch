@@ -17,7 +17,7 @@
  * stream returns, or larch_event_sync on an event recorded on it after the download, and holds the
  * data once that returns LARCH_OK (a backend may finish earlier, never later).
  *
- * ABI 3 to 6 add entries a backend may lack: it then answers a call LARCH_ERR_UNSUPPORTED, after the
+ * ABI 3 to 7 add entries a backend may lack: it then answers a call LARCH_ERR_UNSUPPORTED, after the
  * same argument checks as every backend (so a malformed call is still INVALID_ARG). The CPU devices
  * have them all. */
 #ifndef LARCH_H
@@ -29,7 +29,7 @@
 extern "C" {
 #endif
 
-#define LARCH_ABI_VERSION 6
+#define LARCH_ABI_VERSION 7
 
 typedef enum {
   LARCH_OK = 0,
@@ -348,6 +348,18 @@ larch_status larch_quant_gemm_i8(larch_stream*, const larch_tensor* w_quant, con
  * writing output; callers retain their existing projection route. CPU quant_gemm_i8 is its reference. */
 larch_status larch_quant_gemm_i8_split(larch_stream*, const larch_tensor* w_quant, const larch_tensor* x_f16,
                                          const larch_tensor* bias_or_null, const larch_tensor* out);
+/* ABI 7: larch_mmvq_id (w_cold_or_null and table_or_null NULL) or larch_mmvq_id_mixed (both given) without a bias,
+ * under larch_quant_gemm_i8's policy instead: each (row, slot) pair's y[r, j] is larch_quant_gemm_i8 of its x row by
+ * its expert's rows, and with weights_f32 out[r] is the f32 sum over j ascending of weights[r, j] y[r, j], rounded
+ * once. Every expert tensor is of one dtype with an INT8 policy: quant_gemm_i8's, and Q3_K (a scale per 16 weights,
+ * as Q6_K). A pair's result depends only on its x row, expert and the backend, never on the other pairs, so it is
+ * the same in any batch; it differs from larch_mmvq_id's. For prompt-length batches (prefill): CPU is the
+ * reference, and a backend may lack the entry, a dtype or a shape and answer a valid call UNSUPPORTED before it
+ * writes anything; the caller then runs larch_mmvq_id or larch_mmvq_id_mixed. */
+larch_status larch_mmvq_id_i8(larch_stream*, const larch_tensor* w_hot, const larch_tensor* w_cold_or_null,
+                                const larch_tensor* table_or_null, const larch_tensor* x_f16,
+                                const larch_tensor* ids_i32, const larch_tensor* weights_or_null,
+                                const larch_tensor* out);
 /* out_f16 = w_quant dequantized, the scratch gemm reads. w_quant: [n, k], any quant dtype.
  * out_f16: f16 [n, k]. */
 larch_status larch_dequant(larch_stream*, const larch_tensor* w_quant, const larch_tensor* out_f16);

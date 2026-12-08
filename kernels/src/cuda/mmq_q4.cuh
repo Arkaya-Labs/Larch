@@ -100,8 +100,8 @@ __global__ void pack(const __half* x, int64_t ld, int64_t rows, int64_t padded_r
 
 
 // One K256 step of 128 weight rows in shared memory: row r's words [0, 64) are its 256 int8 codes in K order and
-// words [64, 80) one float2 per 32-group: (d sc, -dmin m) for Q4_K/Q5_K, (d, 0) for Q8_0/Q4_0/Q5_0 and, for Q6_K,
-// the scales of the group's two 16-weight sub-blocks. Codes times the first scale (Q6_K: per half) plus the activation sum times the second
+// words [64, 80) one float2 per 32-group: (d sc, -dmin m) for Q4_K/Q5_K, (d, 0) for Q8_0/Q4_0/Q5_0 and, for Q6_K and
+// Q3_K, the scales of the group's two 16-weight sub-blocks. Codes times the first scale (Q6_K: per half) plus the activation sum times the second
 // give the GGML weight. tile<T> holds a step's bytes in registers, loaded ahead
 // of the step that unpacks them (store). Codes: row 8 i + warp, lane l; metadata: row tid / 2, groups 4 (tid % 2)
 // to +3. Rows past n and blocks past kend are zero.
@@ -211,6 +211,52 @@ template <> struct tile<LARCH_Q6_K> {
   }
 };
 
+// Q3_K, 110-byte blocks (2-byte aligned): hmask[32], qs[64], 12 scale bytes, d. Element 128 n + 32 u + l is bits 2 u
+// of qs[32 n + l], less 4 where bit 4 n + u of hmask[l] is clear; sub-block i (16 weights) has scale d (s_i - 32), s_i
+// 6 bits: low nibble from scale byte i % 8 (high nibble for i >= 8), top bits from byte 8 + i % 4 at 2 (i / 4). Lane l
+// loads qs word l % 16 (half n = l % 16 / 8, bytes 4 t.., t = l % 8) and hmask word t, and stores quarters
+// u = 2 (l / 16) + v; lanes of n = 1 store v = 1 first, so each store's 32 words lie in 32 banks.
+template <> struct tile<LARCH_Q3_K> {
+  uint32_t q[16], h[16], sc[3], d;
+  __device__ void load(const uint8_t* w, int64_t w_ld, int64_t n, int64_t n0, int64_t k0, int64_t, bool) {
+    const int tid = int(threadIdx.x), lane = tid % 32, warp = tid / 32;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      const int64_t row = n0 + 8 * i + warp;
+      const uint8_t* b = w + row * w_ld + k0 / 256 * 110;
+      q[i] = row < n ? word(b + 32 + 4 * (lane % 16), false) : 0;
+      h[i] = row < n ? word(b + 4 * (lane % 8), false) : 0;
+    }
+    const int64_t row = n0 + tid / 2;
+    const uint8_t* b = w + row * w_ld + k0 / 256 * 110;
+#pragma unroll
+    for (int i = 0; i < 3; ++i) sc[i] = row < n ? word(b + 96 + 4 * i, false) : 0;
+    d = row < n ? *reinterpret_cast<const uint16_t*>(b + 108) : 0;
+  }
+  __device__ void store(uint32_t* wx) const {
+    const int tid = int(threadIdx.x), lane = tid % 32, warp = tid / 32, n = lane % 16 / 8, t = lane % 8;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      uint32_t* r = wx + (8 * i + warp) * weight_stride + 32 * n + t;
+#pragma unroll
+      for (int v = 0; v < 2; ++v) {
+        const int u = 2 * (lane / 16) + (v ^ n);
+        r[8 * u] = sub4(((q[i] >> (2 * u)) & 0x03030303) | ((h[i] >> (4 * n + u)) & 0x01010101) << 2, 0x04040404);
+      }
+    }
+    // Sub-blocks 8 x to 8 x + 7 (x = tid % 2): their bytes of the 16 six-bit scales, 0-3 in lo and 4-7 in hi.
+    const int x = tid % 2;
+    const uint32_t lo = ((sc[0] >> (4 * x)) & 0x0f0f0f0f) | ((sc[2] >> (4 * x)) & 0x03030303) << 4;
+    const uint32_t hi = ((sc[1] >> (4 * x)) & 0x0f0f0f0f) | ((sc[2] >> (4 * x + 2)) & 0x03030303) << 4;
+    float2* out = meta_at(wx);
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+      const uint32_t v = (g < 2 ? lo : hi) >> (16 * (g % 2));
+      out[g] = make_float2(half_at(d, 0) * float(int(v & 63) - 32), half_at(d, 0) * float(int(v >> 8 & 63) - 32));
+    }
+  }
+};
+
 // The 32-weight formats, d first: Q8_0 then 32 int8 codes; Q4_0 then 16 bytes, low nibbles elements 0-15 and high
 // ones 16-31, code q - 8; Q5_0 then 32 fifth bits (bit e for element e) before those 16 bytes, code q - 16. Lane l
 // reads block l / 4 of the step (8 per K256), quarter l % 4. 34-, 18- and 22-byte blocks are only ever 2-byte
@@ -269,9 +315,31 @@ template <> struct tile<LARCH_Q8_0> : tile32<LARCH_Q8_0> {};
 template <> struct tile<LARCH_Q4_0> : tile32<LARCH_Q4_0> {};
 template <> struct tile<LARCH_Q5_0> : tile32<LARCH_Q5_0> {};
 
+// A grouped tile's activation rows (the expert form, mmvq_id_i8): tile row i < live is pair p = pairs[i], packed row
+// p / slots + (p % slots) slot_rows (slot_rows 0 where a row's slots share it), and rows past live are zeros. Without
+// pairs, rows m0.. in order.
+struct gather {
+  const int32_t* pairs = nullptr;
+  int slots = 1, live = 0;
+  int64_t slot_rows = 0;
+};
+
 // One K128 half of J packed activation rows into shared y, as one asynchronous copy group (cp.async on sm_80+).
 template <int J>
-__device__ __forceinline__ void fetch(uint32_t* y, const uint32_t* x, int64_t padded_rows, int64_t m0, int64_t chunk) {
+__device__ __forceinline__ void fetch(uint32_t* y, const uint32_t* x, int64_t padded_rows, int64_t m0, int64_t chunk,
+                                      const gather& rows) {
+  if (rows.pairs) {
+    constexpr int per = activation_stride / 4;  // 16-byte words a row
+    for (int i = int(threadIdx.x); i < J * per; i += 256) {
+      const bool live = i / per < rows.live;
+      const int32_t p = live ? rows.pairs[i / per] : 0;
+      const int64_t row = p / rows.slots + p % rows.slots * rows.slot_rows;
+      const uint4* src = reinterpret_cast<const uint4*>(x + (chunk * padded_rows + row) * activation_stride);
+      __pipeline_memcpy_async(reinterpret_cast<uint4*>(y) + i, src + i % per, 16, live ? 0 : 16);
+    }
+    __pipeline_commit();
+    return;
+  }
   const uint4* src = reinterpret_cast<const uint4*>(x + (chunk * padded_rows + m0) * activation_stride);
   for (int i = int(threadIdx.x); i < J * activation_stride / 4; i += 256)
     __pipeline_memcpy_async(reinterpret_cast<uint4*>(y) + i, src + i, 16);
@@ -283,7 +351,7 @@ __device__ __forceinline__ void fetch(uint32_t* y, const uint32_t* x, int64_t pa
 template <int T>
 __device__ __forceinline__ void dot(float (&acc)[4], const uint32_t (&a)[4], const uint32_t (&b)[2],
                                     const float2 (&dm)[2], const float2 (&ds)[2]) {
-  if constexpr (T == LARCH_Q6_K) {
+  if constexpr (T == LARCH_Q6_K || T == LARCH_Q3_K) {
     int lo[4] = {}, hi[4] = {};
     mma16(a[0], a[1], b[0], lo);
     mma16(a[2], a[3], b[1], hi);
@@ -303,12 +371,12 @@ __device__ __forceinline__ void dot(float (&acc)[4], const uint32_t (&a)[4], con
 template<int J> constexpr int shared_bytes = (weight_rows * weight_stride + 2 * J * activation_stride) * 4;
 // One warp loads each packed weight row once; eight warps each own sixteen output rows.
 // Integer accumulators reset at each scale group: |dot| <= 32*128*127 = 520192, exact in f32.
-// Segment boundaries are K256 step boundaries; no scale group is split.
+// Segment boundaries are K256 step boundaries; no scale group is split. rows: fetch's (a grouped tile's pairs).
 template<int T, int J, bool Ahead>
 __device__ __forceinline__ void accumulate_segment(
     const uint8_t* w, int64_t w_ld, int64_t n, const uint32_t* x,
     int64_t padded_rows, bool aligned4, int64_t n0, int64_t m0, int64_t kbegin,
-    int64_t kend, uint32_t* memory, float (&acc)[J / 8][4]) {
+    int64_t kend, uint32_t* memory, float (&acc)[J / 8][4], const gather& rows = {}) {
   uint32_t* wx = memory;
   uint32_t* y = wx + weight_rows * weight_stride;
   const int tid = int(threadIdx.x), lane = tid % 32, warp = tid / 32;
@@ -320,10 +388,10 @@ __device__ __forceinline__ void accumulate_segment(
   tile<T> next;
   __syncthreads();  // a previous segment's fragments are read
   if constexpr (ahead) next.load(w, w_ld, n, n0, kbegin, kend, aligned4);
-  fetch<J>(y, x, padded_rows, m0, kbegin / 128);
+  fetch<J>(y, x, padded_rows, m0, kbegin / 128, rows);
   for (int64_t k0 = kbegin; k0 < kend; k0 += 256) {
     __syncthreads();  // the previous step's fragments are read
-    if (k0 + 128 < kend) fetch<J>(y + J * activation_stride, x, padded_rows, m0, k0 / 128 + 1);
+    if (k0 + 128 < kend) fetch<J>(y + J * activation_stride, x, padded_rows, m0, k0 / 128 + 1, rows);
     else __pipeline_commit();
     if constexpr (!ahead) next.load(w, w_ld, n, n0, k0, kend, aligned4);
     next.store(wx);
@@ -335,7 +403,7 @@ __device__ __forceinline__ void accumulate_segment(
       if (half) {
         if (k0 + 128 >= kend) break;
         __syncthreads();  // half 0's fragments are read
-        if (k0 + 256 < kend) fetch<J>(y, x, padded_rows, m0, k0 / 128 + 2);
+        if (k0 + 256 < kend) fetch<J>(y, x, padded_rows, m0, k0 / 128 + 2, rows);
         else __pipeline_commit();
         __pipeline_wait_prior(1);
         __syncthreads();
@@ -401,10 +469,13 @@ __device__ __forceinline__ void accumulate_segment(
 
 // sm_86/sm_89 keep two CTAs of the J8/J16 tiles resident (their J32+ shared tiles allow one), except Q6_K and Q5_0,
 // which would spill within 128 registers. sm_120 takes no bound: any bound changes its measured code (J128 spills).
+// VV_I8_ID_BOUNDS is quant.cu's gemm_id's (J16, rows gathered per pair): Q3_K and Q5_K spill there too.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
 #define VV_I8_BOUNDS(T, J) __launch_bounds__(256, (J) <= 16 && (T) != LARCH_Q6_K && (T) != LARCH_Q5_0 ? 2 : 1)
+#define VV_I8_ID_BOUNDS(T) __launch_bounds__(256, (T) == LARCH_Q4_K || (T) == LARCH_Q8_0 || (T) == LARCH_Q4_0 ? 2 : 1)
 #else
 #define VV_I8_BOUNDS(T, J)
+#define VV_I8_ID_BOUNDS(T)
 #endif
 template<int T, int J>
 __global__ void VV_I8_BOUNDS(T, J)
