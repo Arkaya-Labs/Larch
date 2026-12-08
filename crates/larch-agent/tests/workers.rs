@@ -465,6 +465,61 @@ fn a_failed_retry_keeps_the_first_answer() {
     );
 }
 
+/// A retry that fits the window only without its first exchange fails, and its prompt keeps the
+/// first answer: the retry never runs without the prompt (the evidence) it was given.
+#[test]
+fn a_retry_past_the_window_fails_and_keeps_the_first_answer() {
+    let mut opts = EngineOptions::new("fake".into(), CPU);
+    opts.max_context = 256;
+    let template = "{% for m in messages %}{{ m.content }}{% endfor %}";
+    let (larch, _, _) = engine_opts(template, opts);
+    let words = |n: usize| -> String {
+        let mut text = String::new();
+        while larch.token_ids(&text).len() < n {
+            text.push_str(&format!("w{} ", text.len() % 50));
+        }
+        text
+    };
+    let (prompt, feedback) = (words(150), words(100));
+    let got = Workers {
+        max_workers: 3,
+        prefix_cache: false,
+    }
+    .run(&larch, "", std::slice::from_ref(&prompt), &params(), |_| {
+        Some(feedback.clone())
+    });
+    let (answers, error) = &got[0];
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    assert!(error.is_some(), "{answers:?}");
+}
+
+/// One prompt the window cannot hold fails in its place, and the short prompts around it still
+/// run several at once, each group sized by its own prompts.
+#[test]
+fn one_prompt_past_the_window_leaves_the_others_running_together() {
+    let (larch, _, most) = engine();
+    let long: String = (0..3000).map(|i| format!("{i} ")).collect();
+    let mut prompts = prompts();
+    prompts.insert(1, long);
+    let got = Workers {
+        max_workers: 4,
+        prefix_cache: false,
+    }
+    .run(&larch, "", &prompts, &params(), |_| None);
+    assert_eq!(got.len(), prompts.len());
+    assert!(
+        matches!(got[1].1, Some(EngineError::PromptTooLong { .. })),
+        "{got:?}"
+    );
+    assert!(
+        got.iter()
+            .enumerate()
+            .all(|(i, (_, e))| i == 1 || e.is_none()),
+        "{got:?}"
+    );
+    assert_eq!(most.load(Ordering::Relaxed), 3);
+}
+
 #[test]
 fn the_retries_of_a_group_run_together() {
     let (larch, _, most) = engine();

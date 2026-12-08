@@ -12,10 +12,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use larch::{EngineError, Finish, GenParams, Larch, SessionOptions, TextEvent, Timings, Usage};
+use larch::{
+    EngineError, Finish, GenParams, Larch, Overflow, SessionOptions, TextEvent, Timings, Usage,
+    api::Class,
+};
 
-use crate::runtime::inference::{SeatAdmission, Seated};
-use crate::skills::read_papers::{self, TEMPLATE_TOKENS};
+use crate::runtime::inference::{SeatAdmission, Seated, blocks_of};
+use crate::skills::read_papers::TEMPLATE_TOKENS;
 
 /// One helper of a chat turn: a worker's share of a skill's work (a section, a paper), for the
 /// chat to show beside its progress line (`Agent::helpers`).
@@ -138,26 +141,40 @@ pub struct Answer {
     pub thinking: Option<String>,
 }
 
-/// Sessions of one group the KV pool holds at once, each at the group's longest first turn: the
-/// system prompt, the longest prompt and `max_tokens` (the whole window where it sets none). The
-/// window, grown to what the memory holds, no longer bounds a helper, so its group counts its own
-/// requests, as `read_papers::at_once` counts readers, and the engine preempts none for another.
-// ponytail: a retry's feedback and answer are not counted; count them if a run shows a retry giving
-// way
-fn pool_holds(larch: &Larch, system: &str, prompts: &[String], p: &GenParams) -> usize {
-    let tokens = |s: &str| larch.token_ids(s).len() as u64;
-    let d = larch.deployment();
-    let answer = match p.max_tokens {
-        0 => u64::from(d.ctx_max),
+/// The tokens of `p`'s answer: `max_tokens`, or the whole window where it sets none.
+fn answer_tokens(larch: &Larch, p: &GenParams) -> u64 {
+    match p.max_tokens {
+        0 => u64::from(larch.deployment().ctx_max),
         n => u64::from(n),
-    };
-    let longest = prompts.iter().map(|s| tokens(s)).max().unwrap_or(0);
-    let each = tokens(system) + longest + answer + TEMPLATE_TOKENS;
-    let all = Workers {
-        max_workers: usize::MAX,
-        prefix_cache: false,
-    };
-    read_papers::at_once(usize::MAX, all, u64::from(d.kv_pool_blocks), each)
+    }
+}
+
+/// The KV blocks each prompt's session holds at its first turn: the system prompt, the prompt,
+/// its answer ([`answer_tokens`]) and the template's estimate. The window, grown to what the
+/// memory holds, no longer bounds a helper, so each counts its own request.
+fn first_blocks(larch: &Larch, system: &str, prompts: &[String], p: &GenParams) -> Vec<u64> {
+    let tokens = |s: &str| larch.token_ids(s).len() as u64;
+    let base = tokens(system) + answer_tokens(larch, p) + TEMPLATE_TOKENS;
+    prompts
+        .iter()
+        .map(|s| blocks_of(base + tokens(s)))
+        .collect()
+}
+
+/// The end of the group that starts at `from`: up to `most` prompts whose blocks (`blocks`) fit
+/// `room` together, and at least the first, so one past `room` (or past the window, which the
+/// engine refuses as it is sent) goes alone and the prompts after it still run several at once.
+fn group_end(blocks: &[u64], from: usize, most: usize, room: u64) -> usize {
+    let mut end = from + 1;
+    let mut held = blocks[from];
+    while end < blocks.len() && end - from < most {
+        held = held.saturating_add(blocks[end]);
+        if held > room {
+            break;
+        }
+        end += 1;
+    }
+    end
 }
 
 impl Workers {
@@ -229,7 +246,8 @@ impl Workers {
     ) -> Vec<(Vec<Answer>, Option<EngineError>)> {
         tell(tasks, 0..prompts.len(), |_| HelperState::Queued);
         let seats = SeatAdmission::of(larch);
-        let n = (seats.group(p.class, self.at_once())).min(pool_holds(larch, system, prompts, p));
+        let most = seats.group(p.class, self.at_once());
+        let blocks = first_blocks(larch, system, prompts, p);
         if self.prefix_cache && !system.is_empty() && !prompts.is_empty() {
             // An engine that fails it fails the sessions too, and they say so. `stop` cancels it
             // as it does the sessions, and a stop already set sends it not at all: a run stopped
@@ -238,10 +256,12 @@ impl Workers {
         }
         // ponytail: each group's KV stays parked until its slowest answer; keep_kv false is the
         // lever if a long document's group runs the pool short
+        // A retry past the window fails, and its prompt keeps the first answer: one that dropped
+        // the oldest exchange would answer without the prompt and the evidence it was given.
         let opts = SessionOptions {
             system: (!system.is_empty()).then(|| system.into()),
             keep_kv: self.prefix_cache,
-            ..SessionOptions::default()
+            on_overflow: Overflow::Fail,
         };
         let mut answers: Vec<(Vec<Answer>, Option<EngineError>)> =
             Vec::with_capacity(prompts.len());
@@ -255,10 +275,19 @@ impl Workers {
             })
         };
         // Streams buffer without bound, so reading them in order stalls no worker.
-        // ponytail: a group of n starts after the previous group's slowest answer; refill each
-        // slot as its answer ends when the review bench shows idle slots
-        for chunk in prompts.chunks(n) {
+        // ponytail: a group starts after the previous group's slowest answer; refill each slot as
+        // its answer ends when the review bench shows idle slots
+        while answers.len() < prompts.len() {
             let done = answers.len();
+            // A group sized by what the engine's pool has free beside the requests running (the
+            // chat's turn, other groups): a foreground group never waits for it, and a background
+            // one waits for its blocks (`take_sized`), so it counts the whole pool.
+            let room = match p.class {
+                Class::Foreground => seats.room(),
+                Class::Background => seats.pool_blocks(),
+            };
+            let end = group_end(&blocks, done, most, room);
+            let chunk = &prompts[done..end];
             if stop.load(Ordering::Relaxed) {
                 answers.extend(
                     chunk
@@ -269,7 +298,7 @@ impl Workers {
                 continue;
             }
             let mut sessions: Vec<_> = chunk.iter().map(|_| larch.session(opts.clone())).collect();
-            let held = match seats.take(chunk.len(), p.class, stop) {
+            let held = match seats.take_sized(&blocks[done..end], p.class, stop) {
                 Ok(held) => held,
                 Err(e) => {
                     answers.extend(chunk.iter().map(|_| (Vec::new(), Some(e))));
@@ -288,11 +317,21 @@ impl Workers {
                 .map(|(j, s)| s.and_then(|s| read(s, stop, &mut |e| live(done + j, e))))
                 .collect();
             // Every retry of the group is sent before any is read, so they batch too; the firsts
-            // are read, so their seats are free for them.
+            // are read, so their seats are free for them. A retry holds its first turn, its answer
+            // and the feedback beside its own answer.
             let feedback: Vec<_> = (firsts.iter())
                 .map(|first| retry(first.as_ref().ok()?))
                 .collect();
-            let mut held = seats.take(feedback.iter().flatten().count(), p.class, stop);
+            let sizes: Vec<u64> = (firsts.iter().zip(&feedback).zip(&blocks[done..end]))
+                .filter_map(|((first, feedback), &first_blocks)| {
+                    let (first, feedback) = (first.as_ref().ok()?, feedback.as_ref()?);
+                    let more = u64::from(first.usage.completion_tokens)
+                        + larch.token_ids(feedback).len() as u64
+                        + answer_tokens(larch, p);
+                    Some(first_blocks + blocks_of(more))
+                })
+                .collect();
+            let mut held = seats.take_sized(&sizes, p.class, stop);
             let retries: Vec<_> = (sessions.iter_mut().zip(feedback))
                 .map(|(session, feedback)| {
                     let feedback = feedback?;

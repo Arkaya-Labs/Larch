@@ -148,6 +148,23 @@ fn no_vision(why: Option<&str>) -> String {
         None => larch_agent::NO_VISION.into(),
     }
 }
+/// The window a load asks for. Set in settings.json (`set`), that one, which then stays what it is.
+/// Else the largest the memory holds, up to the model's own (as `larch serve`'s): the weights are
+/// placed for the default context, and the load grows it with what is left. Helpers still run
+/// several at once, seated by their own size (`SeatAdmission::of`), and a long chat compacts
+/// later. The memory is read once, as the model loads: other programs that take memory later
+/// leave the window as it is, and the engine then moves a waiting chat's KV to disk where it
+/// can. With code mode on (`coding`) it keeps the default: code mode's reviewer and experts count
+/// a whole window each, which a grown window turns off (`load_grown` in larch-agent says when
+/// that changes).
+fn window(opts: &mut LoadOptions, set: Option<u32>, coding: bool) {
+    match set {
+        Some(n) => opts.max_context = n,
+        None if !coding => opts.context_floor = Some(opts.max_context),
+        None => {}
+    }
+}
+
 /// Code mode runs its tests and commands only through the sandbox, which Linux, macOS and Windows
 /// have. It is built only with the test-only `code-mode` feature: it scores below the plain model
 /// on Polyglot (14/30 vs 17/30, 15 Nov) and waits on a redo, so no release build can turn it on.
@@ -292,6 +309,10 @@ struct Inner {
     /// `"code_mode"` in settings.json (default off), read once at start: a change in a chat with a
     /// folder starts a code run only with it on, on an OS with the sandbox (`Inner::coding_on`).
     code_mode: bool,
+    /// `"max_context"` in settings.json, read once at start: the window every load asks for, which
+    /// then stays what it is (8192 keeps the window the app had before it grew to what the memory
+    /// holds). Unset, the window grows ([`window`]).
+    max_context: Option<u32>,
     /// Worktrees of an earlier run of the app that the sweep at start could not remove; the
     /// next code run's chat is told once.
     orphans: Mutex<Vec<String>>,
@@ -753,6 +774,9 @@ impl App {
                 libraries: Mutex::new(libraries),
                 web: Arc::new(AtomicBool::new(tasks_web(&file))),
                 code_mode: settings["code_mode"].as_bool().unwrap_or_default(),
+                max_context: (settings["max_context"].as_u64())
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|&n| n > 0),
                 orphans,
                 tasks: Mutex::default(),
                 projector_errors: Mutex::default(),
@@ -1131,15 +1155,7 @@ impl App {
         // A chat the pool is short of (an idle one, or a helper that gives way) moves its KV to
         // disk instead of losing it, and its next turn goes on from there.
         larch::set_kv_spill(&mut opts, Some(self.inner.data.as_path()));
-        // The window is the largest the memory holds, up to the model's own (as `larch serve`'s):
-        // the weights are placed for the default context, and the load grows it with what is
-        // left. Helpers still run several at once, seated by their own size
-        // (`SeatAdmission::of`), and a long chat compacts later. With code mode on it keeps the
-        // default: code mode's reviewer and experts count a whole window each, which a grown
-        // window turns off (`load_grown` in larch-agent says when that changes).
-        if !self.inner.coding_on() {
-            opts.context_floor = Some(opts.max_context);
-        }
+        window(&mut opts, self.inner.max_context, self.inner.coding_on());
         // A vision projector beside the model loads with it (the engine makes room for a few
         // images); one that will not (a backend without the vision ops, a device without the room)
         // leaves the model to load alone, as it did before projectors were looked for, and the app
@@ -2344,6 +2360,9 @@ impl Inner {
         let mut json = serde_json::json!({ "libraries": added, "tasks_web": tasks_web });
         if self.code_mode {
             json["code_mode"] = true.into();
+        }
+        if let Some(n) = self.max_context {
+            json["max_context"] = n.into();
         }
         write_synced(&settings, &temp, json.to_string().as_bytes())
     }
@@ -4041,6 +4060,25 @@ fn chat_helper(h: &larch_agent::workers::Helper) -> ChatHelper {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// settings.json's `max_context` is the window a load asks for and keeps; unset, the window
+    /// grows from the default, except with code mode on.
+    #[test]
+    fn the_window_setting_keeps_the_window_it_names() {
+        let at = |set, coding| {
+            let mut opts = LoadOptions::new("m.gguf".into(), larch_kernels::CPU);
+            let default = opts.max_context;
+            window(&mut opts, set, coding);
+            (opts.max_context, opts.context_floor, default)
+        };
+        let (ctx, floor, _) = at(Some(8192), false);
+        assert_eq!((ctx, floor), (8192, None));
+        assert_eq!(at(Some(4096), true).0, 4096);
+        let (ctx, floor, default) = at(None, false);
+        assert_eq!((ctx, floor), (default, Some(default)));
+        let (ctx, floor, default) = at(None, true);
+        assert_eq!((ctx, floor), (default, None));
+    }
 
     #[test]
     fn task_api_creates_the_service_data_directory() {

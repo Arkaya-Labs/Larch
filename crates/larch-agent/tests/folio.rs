@@ -218,6 +218,24 @@ fn a_set_too_slow_to_read_goes_to_ask_docs() {
     assert_eq!((held.kind, held.pinned(&v)), (Kind::Large, false));
 }
 
+/// A set the pin refuses as too slow goes in as plain text where the loaded context holds it beside
+/// a turn, though it is past the default context's room; where it does not, it goes to ask_docs.
+#[test]
+fn a_set_too_slow_to_pin_is_plain_text_where_the_loaded_context_holds_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let v = engine(dir.path(), false);
+    let run = Run {
+        v: &v,
+        data: dir.path(),
+        stop: AtomicBool::new(false),
+    };
+    cache::keep_read_rate(&cache::dir(dir.path()), v.model_path(), 100, 120.0).unwrap();
+    let held = Held::open(&run.env(32_768), document(900), &mut |_| {}, &mut || {}).unwrap();
+    assert_eq!((held.kind, held.pinned(&v)), (Kind::Small, false));
+    let held = Held::open(&run.env(8_192), document(5_000), &mut |_| {}, &mut || {}).unwrap();
+    assert_eq!((held.kind, held.pinned(&v)), (Kind::Large, false));
+}
+
 #[test]
 fn no_room_is_made_when_the_loaded_context_already_holds_the_document() {
     let dir = tempfile::tempdir().unwrap();

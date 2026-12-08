@@ -26,7 +26,7 @@ use larch::{
 use larch_model::Message;
 use serde_json::Value;
 
-use crate::runtime::inference::{SeatAdmission, Seated};
+use crate::runtime::inference::{SeatAdmission, Seated, blocks_of};
 use crate::{
     Agent,
     audit::{AuditEvent, EventKind},
@@ -82,6 +82,14 @@ const MIN_TAIL: usize = 256;
 /// Tokens the chat template may add around the history's messages and the new one, beyond the
 /// parked KV and the new message's bytes (`Turn::continue_cut`).
 const TEMPLATE_TOKENS: u32 = 64;
+
+/// The tokens a turn holds while it runs: its `parked` history (rendered, with the hidden
+/// thinking), its `message` of that many bytes (a token is at least a byte), its `reply` and the
+/// thinking's `close`, and the template's.
+fn turn_tokens(parked: u32, message: usize, reply: u32, close: u32) -> u64 {
+    let fixed = [parked, reply, close, TEMPLATE_TOKENS].map(u64::from);
+    fixed.iter().sum::<u64>() + message as u64
+}
 
 /// Who the agent is and its rules; memory and the date follow it in the system prompt.
 const HOUSE: &str = "You are Larch, a personal assistant on the user's own computer. Answer \
@@ -971,24 +979,37 @@ impl<'a> Turn<'a> {
             }
         }
         // A turn ends by its drop, which a wait would not see; a step is foreground, which seats
-        // never hold back, so it needs no stop.
+        // never hold back, so it needs no stop. It holds its blocks of the pool while it runs, so
+        // helper groups size by what is left (`SeatAdmission::take_sized`).
         let (seats, never, class) = (
             SeatAdmission::of(&a.larch),
             AtomicBool::default(),
             params.class,
         );
+        let reply = match params.max_tokens {
+            0 => a.max_context / 8,
+            n => n,
+        };
+        let close = match params.thinking_budget {
+            Some(_) => a.close_tokens,
+            None => 0,
+        };
+        let parked = a.session.tokens_in_kv();
+        let blocks = |text: &str| blocks_of(turn_tokens(parked, text.len(), reply, close));
         let session = &mut a.session;
         let stream = match next {
             Next::Turn(text) | Next::User(text)
                 if a.run.phase == Phase::Chat && !a.run.images.is_empty() =>
             {
                 let images = std::mem::take(&mut a.run.images);
-                seats.seat(class, &never, || {
+                let blocks = blocks(&text);
+                seats.seat_sized(class, &never, blocks, || {
                     session.send_images(&text, &images, reading(params))
                 })
             }
             Next::Turn(text) | Next::User(text) => {
-                seats.seat(class, &never, || session.send(&text, params))
+                let blocks = blocks(&text);
+                seats.seat_sized(class, &never, blocks, || session.send(&text, params))
             }
             Next::Continue(text) => {
                 return self.continue_cut(&format!("{text}\n\n{CONTINUE}"), params);
@@ -1106,18 +1127,16 @@ impl<'a> Turn<'a> {
         // The parked KV holds the rendered history and the hidden thinking, and a token is at
         // least a byte, so this is never less than the facade counts.
         let parked = a.session.tokens_in_kv();
-        let need = [parked, reply, close, TEMPLATE_TOKENS]
-            .map(u64::from)
-            .iter()
-            .sum::<u64>()
-            + message.len() as u64;
+        let need = turn_tokens(parked, message.len(), reply, close);
         let (seats, never, class) = (
             SeatAdmission::of(&a.larch),
             AtomicBool::default(),
             params.class,
         );
+        let blocks = blocks_of(need);
         if parked > 0 && need <= u64::from(a.max_context) {
-            return match seats.seat(class, &never, || a.session.send(message, params)) {
+            return match seats.seat_sized(class, &never, blocks, || a.session.send(message, params))
+            {
                 Ok(stream) => step(stream, history, self.agent.stop_loops),
                 Err(e) => self.fail(e.to_string()),
             };
@@ -1130,7 +1149,9 @@ impl<'a> Turn<'a> {
         for tried in continuations(&history, &cut) {
             let session = &mut self.agent.session;
             let sent = match session.restore(strict.clone(), tried.clone()) {
-                Ok(()) => seats.seat(class, &never, || session.send(message, params.clone())),
+                Ok(()) => seats.seat_sized(class, &never, blocks, || {
+                    session.send(message, params.clone())
+                }),
                 Err(e) => Err(e),
             };
             match sent {

@@ -291,12 +291,15 @@ impl Drop for SharedPermit {
 pub struct SeatAdmission {
     state: std::sync::Arc<(Mutex<Pool>, std::sync::Condvar)>,
 }
-/// The seats' count: what runs, how much may, and the background takers waiting, first first.
+/// The seats' count: what runs, how much may, and the background takers waiting, first first;
+/// and the KV blocks the requests running hold of the engine's pool (`blocks`, 0 when not known).
 struct Pool {
     active: usize,
     capacity: usize,
     waiting: std::collections::VecDeque<u64>,
     next: u64,
+    blocks: u64,
+    held: u64,
 }
 impl SeatAdmission {
     /// `capacity` seats of their own, which no engine's other callers share: a test's, or a host
@@ -310,16 +313,19 @@ impl SeatAdmission {
             capacity,
             waiting: Default::default(),
             next: 0,
+            blocks: 0,
+            held: 0,
         };
         Ok(Self {
             state: std::sync::Arc::new((Mutex::new(pool), std::sync::Condvar::new())),
         })
     }
 }
-/// One taken seat, freed when settled or dropped.
+/// One taken seat and the KV blocks its request is sized for, freed when settled or dropped.
 pub struct SeatPermit {
     state: std::sync::Arc<(Mutex<Pool>, std::sync::Condvar)>,
     released: bool,
+    blocks: u64,
 }
 impl Admission for SeatAdmission {
     type Permit = SeatPermit;
@@ -373,6 +379,11 @@ fn seats_for(fit_max_seqs: u32, kv_pool_blocks: u32, decode: u32) -> usize {
     usize::try_from(fit).unwrap_or(usize::MAX).max(1)
 }
 
+/// KV blocks a request of `tokens` (its history, prompt and answer) holds: whole blocks.
+pub fn blocks_of(tokens: u64) -> u64 {
+    tokens.div_ceil(KV_BLOCK_TOKENS)
+}
+
 /// The engines' seats by `Larch::engine_id`, so every caller of one engine in the process finds
 /// the same handle (`SeatAdmission::of`) without each signature on the way carrying it. Tests
 /// that each load their own engine never share seats.
@@ -382,7 +393,8 @@ static SEATS: Mutex<Vec<(u64, SeatAdmission)>> = Mutex::new(Vec::new());
 
 impl SeatAdmission {
     /// The seats of `larch`'s engine, shared by every model caller in the process: as many as
-    /// its KV pool fits helpers ([`helper_seats`]), unless its loader set them (`install`).
+    /// its KV pool fits helpers ([`helper_seats`]), unless its loader set them (`install`), and
+    /// its pool's blocks, which the requests running share by their size (`take_sized`).
     pub fn of(larch: &Larch) -> SeatAdmission {
         let engine = larch.engine_id();
         let mut all = SEATS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -390,6 +402,7 @@ impl SeatAdmission {
             return seats.clone();
         }
         let seats = SeatAdmission::new(helper_seats(larch)).expect("a positive capacity");
+        seats.pool().blocks = u64::from(larch.deployment().kv_pool_blocks);
         all.push((engine, seats.clone()));
         seats
     }
@@ -415,6 +428,24 @@ impl SeatAdmission {
         self.pool().capacity
     }
 
+    /// The engine's KV blocks no request running holds now (`u64::MAX` where the pool is not
+    /// known): what a group that does not wait (foreground) is sized against.
+    pub fn room(&self) -> u64 {
+        let pool = self.pool();
+        match pool.blocks {
+            0 => u64::MAX,
+            blocks => blocks.saturating_sub(pool.held),
+        }
+    }
+
+    /// The engine's KV pool in blocks (`u64::MAX` where it is not known).
+    pub fn pool_blocks(&self) -> u64 {
+        match self.pool().blocks {
+            0 => u64::MAX,
+            blocks => blocks,
+        }
+    }
+
     /// The most of `want` requests of `class` one group may send together: a background group
     /// waits for all its seats at once, so it is never larger than the pool.
     pub fn group(&self, class: Class, want: usize) -> usize {
@@ -437,8 +468,24 @@ impl SeatAdmission {
         class: Class,
         stop: &AtomicBool,
     ) -> Result<Vec<SeatPermit>, EngineError> {
+        self.take_sized(&vec![0; n], class, stop)
+    }
+
+    /// [`Self::take`] for requests of `sizes` KV blocks each, which they hold of the engine's pool
+    /// until their seats are freed. Background takers also wait until the pool has their blocks
+    /// beside what the requests running hold, or nothing is held (a request past the pool runs
+    /// alone, and the engine makes room as it can). A foreground taker never waits, and its blocks
+    /// hold background work back.
+    pub fn take_sized(
+        &self,
+        sizes: &[u64],
+        class: Class,
+        stop: &AtomicBool,
+    ) -> Result<Vec<SeatPermit>, EngineError> {
         use std::sync::atomic::Ordering;
         let (_, ready) = &*self.state;
+        let n = sizes.len();
+        let want = sizes.iter().fold(0u64, |a, &b| a.saturating_add(b));
         let mut pool = self.pool();
         if class == Class::Background && n > pool.capacity {
             let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
@@ -464,7 +511,10 @@ impl SeatAdmission {
                     return Err(EngineError::Cancelled);
                 }
                 let first = pool.waiting.front() == Some(&ticket);
-                if first && pool.capacity.saturating_sub(pool.active) >= n {
+                let room = pool.blocks == 0
+                    || pool.held == 0
+                    || pool.held.saturating_add(want) <= pool.blocks;
+                if first && pool.capacity.saturating_sub(pool.active) >= n && room {
                     break;
                 }
                 // The stop is a flag nobody signals, so the wait looks at it now and then.
@@ -477,10 +527,12 @@ impl SeatAdmission {
             ready.notify_all();
         }
         pool.active += n;
-        Ok((0..n)
-            .map(|_| SeatPermit {
+        pool.held = pool.held.saturating_add(want);
+        Ok((sizes.iter())
+            .map(|&blocks| SeatPermit {
                 state: self.state.clone(),
                 released: false,
+                blocks,
             })
             .collect())
     }
@@ -492,10 +544,22 @@ impl SeatAdmission {
         stop: &AtomicBool,
         send: impl FnOnce() -> Result<TextStream, EngineError>,
     ) -> Result<Seated, EngineError> {
+        self.seat_sized(class, stop, 0, send)
+    }
+
+    /// [`Self::seat`] for a request of `blocks` KV blocks ([`blocks_of`]), which it holds of the
+    /// engine's pool until it ends ([`Self::take_sized`]).
+    pub fn seat_sized(
+        &self,
+        class: Class,
+        stop: &AtomicBool,
+        blocks: u64,
+        send: impl FnOnce() -> Result<TextStream, EngineError>,
+    ) -> Result<Seated, EngineError> {
         let seat = self
-            .take(1, class, stop)?
+            .take_sized(&[blocks], class, stop)?
             .pop()
-            .expect("take(1) gives one seat");
+            .expect("take_sized of one gives one seat");
         seat.hold(send())
     }
 
@@ -523,7 +587,11 @@ impl Iterator for Seated {
     type Item = TextEvent;
     fn next(&mut self) -> Option<TextEvent> {
         let event = self.stream.next();
-        if !matches!(event, Some(TextEvent::Text { .. })) {
+        // Prefilled and thinking come before the end, which alone frees the seat and its blocks.
+        if matches!(
+            event,
+            None | Some(TextEvent::Done { .. } | TextEvent::Error(_))
+        ) {
             self.seat = None;
         }
         event
@@ -557,6 +625,7 @@ impl SeatPermit {
         // it would never come back.
         let mut pool = lock.lock().unwrap_or_else(PoisonError::into_inner);
         pool.active = pool.active.checked_sub(1).ok_or("seat counter underflow")?;
+        pool.held = pool.held.saturating_sub(self.blocks);
         self.released = true;
         // Every waiter: the first in line may need more seats than this one frees.
         ready.notify_all();
@@ -578,6 +647,34 @@ impl Drop for SeatPermit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A background taker waits until the pool has its blocks beside what the requests running
+    /// hold (a foreground turn's too, which never waits), and runs alone past the whole pool.
+    #[test]
+    fn background_takers_wait_for_their_blocks() {
+        let seats = SeatAdmission::new(8).unwrap();
+        seats.pool().blocks = 100;
+        let never = AtomicBool::default();
+        let turn = seats.take_sized(&[70], Class::Foreground, &never).unwrap();
+        assert_eq!(seats.room(), 30);
+        let waiter = seats.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t = std::thread::spawn(move || {
+            let got = waiter.take_sized(&[20, 20], Class::Background, &AtomicBool::default());
+            tx.send(()).unwrap();
+            got.map(|g| g.len())
+        });
+        let waited = rx.recv_timeout(std::time::Duration::from_millis(100));
+        assert!(waited.is_err(), "40 blocks were given beside 70 of 100");
+        drop(turn);
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert_eq!(t.join().unwrap(), Ok(2));
+        assert_eq!(seats.room(), 100);
+        // Past the whole pool, alone.
+        let big = seats.take_sized(&[150], Class::Background, &never).unwrap();
+        assert_eq!(seats.room(), 0);
+        drop(big);
+    }
     use std::time::Duration;
 
     /// Waits until `seats` has `n` background takers in line.

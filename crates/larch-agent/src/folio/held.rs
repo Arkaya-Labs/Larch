@@ -125,7 +125,14 @@ impl Held {
         };
         let rate = cache::read_rate(&cache::dir(env.data), env.larch.model_path());
         let fit = |n: u32| in_time(env.larch.document_fit(n), n, rate);
-        let plan = route(docs, env.context.min(PLAIN_CONTEXT), count, fit);
+        // Pinned past the default context's plain-text room, so its file keeps it; a set the pin
+        // refuses (too slow to read in time) goes in as text where the loaded context holds it.
+        let plan = match route(docs.clone(), env.context.min(PLAIN_CONTEXT), count, fit) {
+            Route::Large { .. } if env.context > PLAIN_CONTEXT => {
+                route(docs, env.context, count, fit)
+            }
+            plan => plan,
+        };
         let (docs, kind) = match plan {
             Route::Small(docs) => (docs, Kind::Small),
             Route::Pinned(docs, _) => (docs, Kind::Pinned),
@@ -250,7 +257,14 @@ impl Held {
             }
         }
         if !full && !self.read(env, on, unpin_others)? {
-            // Too slow to wait for: the set is read by section from now on (`Kind::Large`).
+            // Too slow to wait for. Where the loaded context holds it as text beside a turn, it
+            // goes in so (`Kind::Small`), as `open` routes a set the pin refuses.
+            if total.saturating_add(super::small_room(env.context)) <= env.context {
+                self.kind = Kind::Small;
+                on(AgentEvent::Documents(Documents::Ready));
+                return Ok(());
+            }
+            // Else it is read by section from now on (`Kind::Large`).
             self.kind = Kind::Large;
             on(AgentEvent::Notice(SLOW.into()));
             // The pages a read at the rate it just kept takes `READ_SECS` for, as `route` says it.
