@@ -1028,6 +1028,11 @@ pub(crate) struct Weights {
     /// 1 by default (the plan for one chat, the rest from what it leaves), `seqs` when
     /// `max_batch_seqs` was set by hand. Other models ignore it.
     pub(crate) asked: Arc<AtomicU32>,
+    /// Whether `asked` is the engine's automatic seat target ([`Engine`]'s demand switch or its
+    /// default), not `max_batch_seqs` set by hand: an automatic target's slots each keep a seat's
+    /// KV beside them ([`fit::seat_context`] from one slot), so a switch never loads slots whose
+    /// chats would only queue on the pool.
+    pub(crate) asked_auto: Arc<AtomicBool>,
     /// The seats fit() reserves decode graphs for (`max_batch_seqs`), 0 when decode_graphs is off
     /// at load: `Loaded::load` sets it before it calls the loader.
     pub(crate) graph_seats: Arc<AtomicU32>,
@@ -1035,6 +1040,8 @@ pub(crate) struct Weights {
     pub(crate) ledger: Arc<Mutex<Ledger>>,
     /// The routed experts' shape; `None` for a dense model.
     pub(crate) moe: Option<MoeCfg>,
+    /// The file's architecture; `None` where larch does not run it.
+    pub(crate) arch: Option<larch_model::Arch>,
 }
 
 /// The loader's plan terms: the reserve beside the weights (LARCH_FIT_DIAGNOSTICS' ledger) and
@@ -1117,7 +1124,8 @@ impl Weights {
             *n = n.saturating_add(t.bytes);
         }
         let main = by_type.into_iter().max_by_key(|&(_, b)| b);
-        let (layers, moe) = ModelConfig::from_gguf(g).ok().map_or((0, None), |c| {
+        let c = ModelConfig::from_gguf(g).ok();
+        let (layers, moe) = c.as_ref().map_or((0, None), |c| {
             (c.n_layers, MoeCfg::from_gguf(g, c.arch).ok().flatten())
         });
         // The hybrid MoE target's built-in drafter (blk.40, nextn) is past the config's layers, and the load
@@ -1173,9 +1181,11 @@ impl Weights {
             budget: Arc::default(),
             seqs: Arc::default(),
             asked: Arc::default(),
+            asked_auto: Arc::default(),
             graph_seats: Arc::default(),
             ledger: Arc::default(),
             moe,
+            arch: c.map(|c| c.arch),
         }
     }
 }
@@ -1196,6 +1206,7 @@ fn ggml_name(d: DType) -> &'static str {
         DType::Q5_0 => "Q5_0",
         DType::Q3K => "Q3_K",
         DType::Q2K => "Q2_K",
+        DType::Nvfp4 => "NVFP4",
     }
 }
 
@@ -1391,11 +1402,20 @@ pub fn start(mut opts: EngineOptions) -> Result<EngineHandle, LoadError> {
         opts.knob_overrides
             .insert(0, (knob_id::PREFILL_CHUNK_TOKENS, MOE_PREFILL_CHUNK));
     }
+    if weights.as_ref().and_then(|w| w.arch) == Some(larch_model::Arch::Inkling2Loop) {
+        opts.knob_overrides
+            .insert(0, (knob_id::PREFILL_CHUNK_TOKENS, INKLING_PREFILL_CHUNK));
+    }
     spawn(opts, load, weights)
 }
 
 /// `prefill_chunk_tokens` for a mixture-of-experts model (see [`start`]).
 const MOE_PREFILL_CHUNK: f64 = 2048.0;
+
+/// `prefill_chunk_tokens` for Inkling 2, whose scratch is about 440 KiB a row (m15): 128 rows take
+/// 59 MB of a 24 GB Mac's tight budget where the default scratch's 1,024 take 470. Its prefill
+/// time a row does not depend on the chunk (16-row slices: a 64-row chunk 658 ms, 28 Nov).
+const INKLING_PREFILL_CHUNK: f64 = 128.0;
 
 #[cfg(test)]
 type FakeProps = std::rc::Rc<dyn Fn(DeviceProps) -> DeviceProps>;
@@ -1467,6 +1487,42 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
         None => Weights::of(&header),
     };
     *weights.budget.lock().expect("load budget") = (opts.max_context, opts.kv_pool_fraction);
+    // Inkling 2 loads whole onto the device. Its state slots (the short convolutions and the window
+    // ring, about 194 MB a slot on m15) go to as many seats as leave the headroom, the serving scratch
+    // and one full context's pool, as the fit after the load counts them; it sizes the pool from what
+    // they leave.
+    // shortcut: no host experts, drafter or check spares (Inkling has none of them yet); plan them
+    // here when it gains them.
+    if c.arch == larch_model::Arch::Inkling2Loop {
+        let (seqs, budget) = (weights.seqs.clone(), weights.budget.clone());
+        let load: Loader = Box::new(move |dev: &Device, s: &Stream, rows| {
+            let props = |d| device_props(d).map_err(|e| LoadError::Backend(e.code()));
+            let mut m = larch_model::Inkling::load(&path, dev, s, rows)?;
+            m.alloc_state(s, 1)?;
+            let after = props(dev)?;
+            let (ctx, fraction) = *budget.lock().expect("load budget");
+            let scratch = fit::serving_scratch(&after, m.config(), None, rows, ctx);
+            // Inkling's KV pool is f16 (no q8 pages yet), as the fit priced it before the KV dtype.
+            let need = fit::serving_need(
+                &after,
+                m.config(),
+                ctx,
+                fraction,
+                scratch,
+                true,
+                1,
+                DType::F16,
+            );
+            let more = after.vram_free.saturating_sub(need) / m.slot_bytes().max(1);
+            let seats = u64::from(seqs.load(Ordering::Relaxed).max(1));
+            let slots = (1 + more).min(seats) as u32;
+            if slots > 1 {
+                m.alloc_state(s, slots)?;
+            }
+            Ok(Box::new(m) as Box<dyn Model>)
+        });
+        return Ok((load, Some(weights)));
+    }
     let (bytes, experts, host, budget, seqs, graph_seats, ledger) = (
         weights.bytes,
         weights.experts.clone(),
@@ -1477,6 +1533,7 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
         weights.ledger.clone(),
     );
     let asked = weights.asked.clone();
+    let asked_auto = weights.asked_auto.clone();
     let forced = opts.cpu_expert_layers;
     // The most guessing chats the plan tries: with the count left to the load, as many as an
     // automatic drafter has seats for ([`fit::plan_guessing`] picks), else the count.
@@ -1546,6 +1603,10 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
     let store_ahead = std::env::var("LARCH_STORE_AHEAD").is_ok_and(|v| v == "1");
     let store_check = !std::env::var("LARCH_STORE_CHECK").is_ok_and(|v| v == "0");
     let kv_want = opts.kv_dtype;
+    // The most context a seat's chat can reach: the one this load plans, or for a context left to
+    // the load or a projector's (both grow past `opts.max_context` after the weights are placed,
+    // `Loaded::load`), any, so a seat keeps the full price ([`fit::seat_blocks`]).
+    let grows = opts.context_floor.is_some() || opts.mmproj.is_some();
     let load = Box::new(move |dev: &Device, s: &Stream, rows| {
         let before = device_props(dev).map_err(|e| LoadError::Backend(e.code()))?;
         // The pool's pages as `Loaded::load` picks them after this loader, so the plan prices them.
@@ -1593,6 +1654,12 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
         let floor = match c.arch.hybrid() {
             true => asked.load(Ordering::Relaxed).clamp(1, cap.max(1)),
             false => 1,
+        };
+        // The slots priced at one context only: a hand-set floor's (they run as asked, queueing on
+        // the pool), never an automatic target's, whose every slot past the first keeps a seat's KV.
+        let priced_from = match asked_auto.load(Ordering::Relaxed) {
+            true => 1,
+            false => floor,
         };
         // A hybrid's seats stop at its state slots, so the buckets past them never capture.
         let seats_of = |slots: u32| {
@@ -1666,8 +1733,15 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
             let (f, bytes) = (fraction, t.get().bytes);
             let covers = covers(n, swing);
             fit::most_state_slots(cap, n, |s| {
-                let contexts = (max_context, pool_context);
-                let ctx = fit::seat_context(&before, c.arch.hybrid(), contexts, s, floor);
+                let window = if grows { u32::MAX } else { max_context };
+                let ctx = fit::seat_context(
+                    &before,
+                    c.arch.hybrid(),
+                    pool_context,
+                    window,
+                    s,
+                    priced_from,
+                );
                 match covers {
                     true => {
                         let reserve = reserve(s) + swing + pool.get();
@@ -1722,7 +1796,18 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
             let stream = pool_checked(covers, last, m.stream_pool_want().0, pool.get());
             let need = |slots: u32| {
                 let beside = kept_beside(&before, left, seats_of(slots), held, last, t.checks);
-                let (ctx, f) = (pool_context, fraction);
+                // The plan's own KV price for these slots, so the check after the load never
+                // passes slots on one context's KV that the plan priced a seat each.
+                let window = if grows { u32::MAX } else { max_context };
+                let ctx = fit::seat_context(
+                    &before,
+                    c.arch.hybrid(),
+                    pool_context,
+                    window,
+                    slots,
+                    priced_from,
+                );
+                let f = fraction;
                 let need =
                     fit::serving_need(&before, &c, ctx, f, beside, mapped, slots, kv) + stream;
                 load_check_need(before.backend, hybrid_moe, tried, need)
@@ -1894,12 +1979,16 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
         // The SSD expert store in place of host layers and the expert cache: one load at no host
         // layer, the kept experts the profile's most picked where it has counts, and the check after
         // the load as a whole-layer load's at no host layer. A hand-set host layer count wins.
-        // Unset, Qwen 4 on Metal takes it ([`store_default`]), and a default store that does not
-        // fit gives way to the loads below.
+        // Unset, Qwen 4 on Metal takes it where whole layers cannot seat every chat
+        // ([`store_default`]), and a default store that does not load gives way to the loads below.
         // ponytail: the plan before the load still prices every expert on the device, so the store
         // frees memory for the pool and the drafter only after it; price the store's bytes there
         // when the store becomes the default for a model that does not fit without it.
-        let store = store_ask.unwrap_or_else(|| store_default(c.arch, before.backend));
+        let store = store_ask.unwrap_or_else(|| {
+            let swing = load_check_need(before.backend, hybrid_moe, false, 0);
+            let seats_all = || layers_for(cap.max(1), swing) == 0;
+            store_default(c.arch, before.backend, seats_all)
+        });
         if let (Some(m), Some(share), None) = (moe, store, forced) {
             let attempt = || -> Result<Box<dyn Model>, LoadError> {
                 // The profile beside the model (or a shipped one), which the store also records
@@ -1992,9 +2081,15 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                     .map_err(|r| r.0)
             };
             match attempt() {
-                // The store's memory is free again: the loads below check what is left.
+                // The store's memory is free again: the loads below check what is left. A default
+                // store gives way on any failure (its reader, link or profile too): nobody asked
+                // for it, and the loads below fail on their own where the fault is not the store's.
                 Err(LoadError::DoesNotFit { need, have }) if store_ask.is_none() => {
                     eprintln!("larch: the expert store does not fit ({need} > {have} bytes)");
+                    tried = true;
+                }
+                Err(e) if store_ask.is_none() => {
+                    eprintln!("larch: the expert store did not load ({e:?}): loading without it");
                     tried = true;
                 }
                 got => return got,
@@ -2304,17 +2399,25 @@ fn store_share(v: Option<&str>) -> Option<Option<f64>> {
     })
 }
 
-/// The store's share where LARCH_EXPERT_STORE is unset, which only Qwen 4 on Metal takes.
-/// On the 24 GB M5 (7 Dec 2026, drafter off, context 4096, with the device check) m18 at 0.8
-/// ran 62.25 tok/s at 4 chats against 45.74 without the store, whose 2 state slots kept chats
-/// waiting, and 30.65 against 31.93 at 1 chat. The hybrid MoE target (q36) ran 9-14% slower with
-/// it at 1, 4 and 8 chats, so it loads without. Revisit with a share that follows free memory.
+/// The store's share where LARCH_EXPERT_STORE is unset, which only Qwen 4 on Metal takes, and
+/// only where whole layers cannot seat every chat. On the 24 GB M5 (7 Dec 2026, drafter off,
+/// context 4096, with the device check) m18 at 0.8 ran 62.25 tok/s at 4 chats against 45.74
+/// without the store, whose 2 state slots kept chats waiting, and 30.65 against 31.93 at 1 chat.
+/// The hybrid MoE target (q36) ran 9-14% slower with it at 1, 4 and 8 chats, so it loads without.
+// ponytail: one share; revisit with a share that follows free memory once a Mac between 24 GB and
+// one that seats every chat is measured.
 const STORE_DEFAULT_SHARE: f64 = 0.8;
 
-/// The store a load of `arch` on `backend` takes where LARCH_EXPERT_STORE is unset.
-fn store_default(arch: larch_model::Arch, backend: larch_kernels::Backend) -> Option<f64> {
+/// The store a load of `arch` on `backend` takes where LARCH_EXPERT_STORE is unset: none where
+/// `seats_all` (the whole model on the device seats every chat), whose store would only cost the
+/// 1-chat loss above.
+fn store_default(
+    arch: larch_model::Arch,
+    backend: larch_kernels::Backend,
+    seats_all: impl FnOnce() -> bool,
+) -> Option<f64> {
     let on = arch == larch_model::Arch::Qwen4 && backend == larch_kernels::Backend::Metal;
-    on.then_some(STORE_DEFAULT_SHARE)
+    (on && !seats_all()).then_some(STORE_DEFAULT_SHARE)
 }
 
 /// The store's kept experts per layer: every one of a layer without routed experts (`routed[i]`
@@ -3851,12 +3954,15 @@ mod tests {
         }
     }
 
-    /// Unset, only Qwen 4 on Metal loads with the store.
+    /// Unset, only Qwen 4 on Metal loads with the store, and only where whole layers cannot seat
+    /// every chat.
     #[test]
     fn only_qwen4_on_metal_takes_the_store_by_default() {
         use larch_kernels::Backend::{Cpu, Cuda, Metal};
         use larch_model::Arch::{Qwen3Moe, Qwen4, Qwen35Moe};
-        assert_eq!(super::store_default(Qwen4, Metal), Some(0.8));
+        assert_eq!(super::store_default(Qwen4, Metal, || false), Some(0.8));
+        // Room for every chat with every expert on the device: no store.
+        assert_eq!(super::store_default(Qwen4, Metal, || true), None);
         for (arch, backend) in [
             (Qwen35Moe, Metal),
             (Qwen3Moe, Metal),
@@ -3864,7 +3970,7 @@ mod tests {
             (Qwen4, Cpu),
         ] {
             assert_eq!(
-                super::store_default(arch, backend),
+                super::store_default(arch, backend, || false),
                 None,
                 "{arch:?} on {backend:?}"
             );

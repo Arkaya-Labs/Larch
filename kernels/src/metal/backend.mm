@@ -32,8 +32,8 @@ extern "C" const std::size_t larch_nax_metallib_len;
 
 /// Every kernel of ops.metal as a pipeline, built at open. A per-dtype slot is nil where the op has no
 /// kernel for that dtype; the op's host checks rule those dtypes out first.
-// Per-dtype tables run to LARCH_Q3_K; Q2_K has no slot (no_weights refuses it first).
-constexpr int DTYPES = LARCH_Q3_K + 1;
+// Per-dtype tables run to LARCH_NVFP4; Q2_K's slot stays nil (no_weights refuses it first).
+constexpr int DTYPES = LARCH_NVFP4 + 1;
 
 struct kernels {
   id<MTLComputePipelineState> embed[DTYPES], dequant[DTYPES], mmvq[DTYPES];
@@ -53,18 +53,22 @@ struct kernels {
   id<MTLComputePipelineState> mmvq_id_mm[2][DTYPES];  // the tensor path's grouped mmvq_id, [64 x 32 tile]
   // The grouped mmvq_id on NAX fragments under LARCH_METAL_MOE_NAX: Q3_K and Q4_K, nil for the others
   id<MTLComputePipelineState> mmvq_id_nax[DTYPES];
-  id<MTLComputePipelineState> mmvq_id1[DTYPES];  // Q3_K, Q4_K, Q5_K and Q6_K, nil for the others
+  id<MTLComputePipelineState> mmvq_id1[DTYPES];  // Q3_K, Q4_K, Q5_K, Q6_K and NVFP4, nil for the others
   id<MTLComputePipelineState> mmvq_id1n[DTYPES];  // the same formats, for experts under 1024 wide
   id<MTLComputePipelineState> attn_flash[3];                 // head_dim up to 64, 128 and 256
   // The simdgroup-matrix kernels for GPUs without the tensor API; nil when LARCH_METAL_SIMD_KERNELS=0.
   id<MTLComputePipelineState> gemm_qs[DTYPES], mmvq_id_mm_sg[DTYPES];
   id<MTLComputePipelineState> attn_flash_sg[3];  // head_dim up to 64, 128 and 256
   id<MTLComputePipelineState> gemm, gemv, gemm_tensor, gemm_tensor_deep, rmsnorm, qk_norm, rope, silu_mul, add, kv_write, attn, attn_split,
+      gemm_f32, gemv_f32, gemv_f32_narrow, rmsnorm_f32,  // gemm_ex and rmsnorm_f32 (f32 in and out)
       attn_split_reduce, sp_copy, sp_penalty, sp_part, sp_merge, moe_route, moe_group, moe_gather, moe_reduce,
       moe_remap, sigmoid_mul, gdn_conv, gdn, gdn1, layernorm, gelu, rope_multi, draft_conv, attn_in, moe_down_tail;
   // Qwen 4 (qwen4.metal)
   id<MTLComputePipelineState> hc_norm, silu, hc_mix, hc_post, ple_gate, qsa_write, qsa_pool, qsa_score, qsa_select,
       qsa_split, qsa_located;
+  // Inkling 2's entries (inkling.metal)
+  id<MTLComputePipelineState> short_conv, short_conv_rows, short_conv_state, clip_norm, depth_mix, depth_mix_reg, loop_gate, situ_mul, moe_route_sigmoid, attn_rel,
+      attn_rel3, attn_rel_reduce, softcap;
   id<MTLComputePipelineState> attn_full_sg[2], attn_full_nax;  // head_dim 64 and 72; NAX 64, nil without the tensor API
   // Paged prefill attention on NAX fragments, head_dim exactly 64, 128 and 256 (attn_full_nax.metal); nil without
   // macOS 26.2 and the tensor API, or with LARCH_METAL_ATTN_NAX=0
@@ -310,8 +314,8 @@ static uint32_t gpu_cores(id<MTLDevice> dev) {
 }
 
 // The suffix of a per-dtype kernel's name in ops.metal.
-static const char* const dtype_name[] = {"f32",  "f16",  "bf16", "i32",      "q4_k", "q5_k",
-                                         "q6_k", "q8_0", "q4_0", "q5_0", "fp8_e4m3", "q3_k"};
+static const char* const dtype_name[] = {"f32",  "f16",  "bf16", "i32",      "q4_k", "q5_k", "q6_k",
+                                         "q8_0", "q4_0", "q5_0", "fp8_e4m3", "q3_k", "q2_k", "nvfp4"};
 static_assert(std::size(dtype_name) == DTYPES, "one name per larch_dtype");
 
 // Apple's figures (6.4); the Rust side reports them as Estimated. Unknown chips get 0 (Missing).
@@ -447,7 +451,8 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
     };
     kernels k{};
     for (const larch_dtype t :
-         {LARCH_F32, LARCH_F16, LARCH_Q3_K, LARCH_Q4_K, LARCH_Q5_K, LARCH_Q6_K, LARCH_Q8_0, LARCH_Q4_0, LARCH_Q5_0}) {
+         {LARCH_F32, LARCH_F16, LARCH_Q3_K, LARCH_Q4_K, LARCH_Q5_K, LARCH_Q6_K, LARCH_Q8_0, LARCH_Q4_0, LARCH_Q5_0,
+          LARCH_NVFP4}) {
       k.embed[t] = pipe(std::string("vv_embed_") + dtype_name[t], 256);  // each
       if (!cpu::is_quant(t)) continue;
       k.dequant[t] = pipe(std::string("vv_dequant_") + dtype_name[t], 256);  // each
@@ -465,9 +470,10 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
         k.moe_gu[t] = pipe(std::string("vv_moe_gu_") + dtype_name[t], 32 * MMVQ1_SG);
         if (fed.moe_narrow) k.moe_gu_n[t] = opt(std::string("vv_moe_gu_n_") + dtype_name[t], 32 * MMVQ1_SG);
       }
+      if (t == LARCH_NVFP4) k.mmvq_id1[t] = pipe("vv_mmvq_id1_nvfp4", 32 * MMVQ1_SG);
       // G1's best step (M5, 14 Nov): 32 inputs for the K-quants, 128 for Q8_0. All three row tiles or none, so a format
       // never changes kernel with the row count.
-      if (tensor_capable && !tensor_off && t != LARCH_Q4_0 && t != LARCH_Q5_0) {
+      if (tensor_capable && !tensor_off && t != LARCH_Q4_0 && t != LARCH_Q5_0 && t != LARCH_NVFP4) {
         auto& st_tiles = k.mmvq_st;
         for (int m = 0; m < 3; ++m)
           st_tiles[m][t] = opt(std::string("vv_mmvq_st") + (t == LARCH_Q8_0 ? "128" : "32") + "_m" +
@@ -490,6 +496,9 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
     }
     k.gemm = pipe("vv_gemm", 128);
     k.gemv = pipe("vv_gemv", 32 * GEMV_SG);
+    k.gemm_f32 = pipe("vv_gemm_f32", 128);
+    k.gemv_f32 = pipe("vv_gemv_f32", 32 * GEMV_SG);
+    k.gemv_f32_narrow = pipe("vv_gemv_f32_narrow", 32);
     if (tensor_forced || tensor_timed) {  // timed and nil: simdgroup GEMM without a race
       k.gemm_tensor = opt("vv_gemm_tensor", 32 * GEMM_TENSOR_SG);
       if (!st && !k.gemm_tensor && tensor_forced)
@@ -497,6 +506,7 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
                      "Metal tensor GEMM has no " + std::to_string(GEMM_TENSOR_SG) + "-simdgroup launch");
     }
     k.rmsnorm = pipe("vv_rmsnorm", 256);
+    k.rmsnorm_f32 = pipe("vv_rmsnorm_f32", 256);
     k.qk_norm = pipe("vv_qk_norm", 256);
     k.rope = pipe("vv_rope", 256);  // each, as are the five below
     k.silu_mul = pipe("vv_silu_mul", 256);
@@ -519,6 +529,19 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
     k.gelu = pipe("vv_gelu", 256);  // each
     k.rope_multi = pipe("vv_rope_multi", 256);  // each
     k.draft_conv = pipe("vv_draft_conv", 256);  // each
+    k.short_conv = pipe("vv_short_conv", 256);  // each, as are loop_gate, situ_mul and softcap
+    k.short_conv_rows = pipe("vv_short_conv_rows", 256);  // each, as is short_conv_state
+    k.short_conv_state = pipe("vv_short_conv_state", 256);
+    k.loop_gate = pipe("vv_loop_gate", 256);
+    k.situ_mul = pipe("vv_situ_mul", 256);
+    k.softcap = pipe("vv_softcap", 256);
+    k.clip_norm = pipe("vv_clip_norm", 32);
+    k.depth_mix = pipe("vv_depth_mix", DEPTH_THREADS);
+    k.depth_mix_reg = pipe("vv_depth_mix_reg", 32);  // its row width checked against the pipeline at each call
+    k.moe_route_sigmoid = pipe("vv_moe_route_sigmoid", 32);
+    k.attn_rel = pipe("vv_attn_rel", 32);
+    k.attn_rel3 = pipe("vv_attn_rel3", 32);
+    k.attn_rel_reduce = pipe("vv_attn_rel_reduce", 32);
     k.attn_in = pipe("vv_attn_in", 256);
     k.moe_down_tail = pipe("vv_moe_down_tail", 256);  // each
     k.hc_norm = pipe("vv_hc_norm", 256);
@@ -598,7 +621,7 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
     if (d->tensor_gemm) {  // only for the tensor path: nil keeps the shallow tile, and the deferred dequant
       d->k.gemm_tensor_deep = opt("vv_gemm_tensor_deep", 32 * GEMM_TENSOR_DEEP_SG);
       for (const larch_dtype t :
-           {LARCH_Q3_K, LARCH_Q4_K, LARCH_Q5_K, LARCH_Q6_K, LARCH_Q8_0, LARCH_Q4_0, LARCH_Q5_0})
+           {LARCH_Q3_K, LARCH_Q4_K, LARCH_Q5_K, LARCH_Q6_K, LARCH_Q8_0, LARCH_Q4_0, LARCH_Q5_0, LARCH_NVFP4})
         for (int v = 0; v < 4; ++v) {
           const int big = v / 2, narrow = v % 2;
           d->k.gemm_q[big][narrow][t] = opt(
@@ -606,7 +629,7 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
               GEMM_Q_SG * 32);
         }
       for (const larch_dtype t :
-           {LARCH_Q3_K, LARCH_Q4_K, LARCH_Q5_K, LARCH_Q6_K, LARCH_Q8_0, LARCH_Q4_0, LARCH_Q5_0})
+           {LARCH_Q3_K, LARCH_Q4_K, LARCH_Q5_K, LARCH_Q6_K, LARCH_Q8_0, LARCH_Q4_0, LARCH_Q5_0, LARCH_NVFP4})
         for (int tall = 0; tall < 2; ++tall)
           d->k.mmvq_id_mm[tall][t] =
               opt(std::string(tall ? "vv_mmvq_id_mm64x32_" : "vv_mmvq_id_mm_") + dtype_name[t], MOE_MM_SG * 32);
@@ -1117,15 +1140,27 @@ larch_status embed(larch_stream* vs, const larch_tensor* table, const larch_tens
   });
 }
 
-larch_status rmsnorm(larch_stream* vs, const larch_tensor* x, const larch_tensor* w, float eps,
-                      const larch_tensor* out) {
-  return run("rmsnorm", [&] {
-    const auto checked = cpu::check_rmsnorm(sizer(vs), x, w, out);
+// rmsnorm and rmsnorm_f32: vv_rmsnorm stores out_dtype.
+larch_status rmsnorm_as(const char* op, larch_dtype out_dtype, larch_stream* vs, const larch_tensor* x,
+                        const larch_tensor* w, float eps, const larch_tensor* out) {
+  return run(op, [&] {
+    const auto checked = cpu::check_rmsnorm(sizer(vs), x, w, out, out_dtype);
     const view xv = checked.x, wv = checked.w, o = checked.out;
     writable(o);
-    groups(static_cast<mtl_stream*>(vs), ks(vs).rmsnorm, {input(xv), input(wv), at(o)},
-           rms_args{xv.rs, wv.rs, o.rs, u32(xv.cols), 1, eps}, xv.rows, norm_threads(xv.cols));
+    groups(static_cast<mtl_stream*>(vs), out_dtype == LARCH_F32 ? ks(vs).rmsnorm_f32 : ks(vs).rmsnorm,
+           {input(xv), input(wv), at(o)}, rms_args{xv.rs, wv.rs, o.rs, u32(xv.cols), 1, eps}, xv.rows,
+           norm_threads(xv.cols));
   });
+}
+
+larch_status rmsnorm(larch_stream* vs, const larch_tensor* x, const larch_tensor* w, float eps,
+                      const larch_tensor* out) {
+  return rmsnorm_as("rmsnorm", LARCH_F16, vs, x, w, eps, out);
+}
+
+larch_status rmsnorm_f32(larch_stream* vs, const larch_tensor* x, const larch_tensor* w, float eps,
+                          const larch_tensor* out) {
+  return rmsnorm_as("rmsnorm_f32", LARCH_F32, vs, x, w, eps, out);
 }
 
 // vv_rope's arguments: ggml's rope_yarn constants, computed as the CPU reference computes them.
@@ -1833,6 +1868,32 @@ larch_status gemm(larch_stream* vs, const larch_tensor* a_f16, const larch_tenso
   });
 }
 
+// c = alpha a b^T + beta c, all f32: vv_gemv_f32 to GEMV_F32_M rows (each weight read once for every row), else
+// vv_gemm_f32's tiles. shortcut: no transposed a or untransposed b (only Inkling's router and controllers call it),
+// UNSUPPORTED as the contract allows; add them when a Metal training path needs them.
+larch_status gemm_ex(larch_stream* vs, const larch_tensor* a, const larch_tensor* b, const larch_tensor* c,
+                     uint32_t trans_a, uint32_t trans_b, float alpha, float beta) {
+  return run("gemm_ex", [&] {
+    const auto checked = cpu::check_gemm_ex(sizer(vs), a, b, c, trans_a, trans_b);
+    if (trans_a || !trans_b) throw unsupported("Metal has c = alpha a b^T + beta c only");
+    const view av = checked.a, bv = checked.b, cv = checked.c;
+    writable(cv);
+    const uint32_t m_fast = av.cols <= bv.rows ? 1u : 0u;  // as gemm()
+    const mm_args p{av.rs, bv.rs, cv.rs, 0, u32(av.rows), u32(bv.rows), u32(av.cols), 0, 1, alpha, beta, m_fast};
+    auto* stream = static_cast<mtl_stream*>(vs);
+    const arg aa = input(av), bb = input(bv), cc = at(cv);
+    if (av.rows <= GEMV_F32_M) {
+      const bool narrow = av.cols <= GEMV_NARROW_K;
+      if (av.rows > 0)
+        groups(stream, narrow ? ks(vs).gemv_f32_narrow : ks(vs).gemv_f32, {aa, bb, aa, cc}, p, bv.rows,
+               narrow ? 32 : 32 * GEMV_SG);
+      return;
+    }
+    const int64_t rows = (av.rows + 31) / 32, cols = (bv.rows + 31) / 32;
+    groups(stream, ks(vs).gemm_f32, {aa, bb, aa, cc}, p, m_fast ? rows : cols, 128, m_fast ? cols : rows);
+  });
+}
+
 larch_status silu_mul(larch_stream* vs, const larch_tensor* gate, const larch_tensor* up,
                        const larch_tensor* out) {
   return run("silu_mul", [&] {
@@ -1984,7 +2045,6 @@ larch_status fused_moe_down(larch_stream* vs, const larch_tensor* down_w, const 
   bool written = false;  // ABI 6: an f16 x (no shared expert) is written with the routed down alone
   larch_status st = run("fused_moe_down", [&] {
     c = cpu::check_fused_moe_down(sizer(vs), down_w, act, ids, weights, shared_w, shared_act, shared_gate, x);
-    if (c.x.dtype == LARCH_F16) throw unsupported("an f16 x (ABI 6's written form)");
     writable(view(c.x));
     if ((written = c.x.dtype == LARCH_F16)) return;
     rows = c.x.rows, d = c.x.cols;
@@ -2111,6 +2171,17 @@ uint32_t automatic_attn_splits(const mtl_stream* stream, const attn_view& a, con
   return u32(std::clamp(desired, int64_t(1), std::min<int64_t>(ATTN_MAX_SPLITS, a.table.cols)));
 }
 
+// Grows the stream's split-K scratch to every (row, q head, split)'s partial_stride floats.
+void split_scratch(mtl_stream* stream, const attn_view& a, uint32_t split_count, uint32_t partial_stride) {
+  const int64_t partials = cpu::mul(cpu::mul(a.q.rows, a.q.shape[1]), int64_t(split_count));
+  const uint64_t bytes = uint64_t(cpu::mul(cpu::mul(partials, int64_t(partial_stride)), int64_t(sizeof(float))));
+  if (bytes > stream->dev->dev.maxBufferLength) throw std::bad_alloc();
+  if (stream->attn_scratch.length < bytes) {
+    stream->attn_scratch = [stream->dev->dev newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+    if (!stream->attn_scratch) throw std::bad_alloc();
+  }
+}
+
 // Split-K decode, or with span 1 larch_attn's causal spans on decode's kernels (vv_attn_split's prefill rows).
 void attend_split_k(larch_stream* vs, const attn_view& a, const larch_kv_pool* pool, uint32_t splits, float scale,
                     uint32_t span = 0) {
@@ -2126,14 +2197,8 @@ void attend_split_k(larch_stream* vs, const attn_view& a, const larch_kv_pool* p
   const arg query = input(a.q), key = input(a.k), value = input(a.v), table = input(a.table),
             lengths = input(a.lens), starts = input_or(a.start, at(a.lens)), output = at(a.out);
   const uint32_t partial_stride = pool->head_dim + 2;
-  const int64_t partials = cpu::mul(cpu::mul(a.q.rows, a.q.shape[1]), int64_t(split_count));
-  const uint64_t bytes = uint64_t(cpu::mul(cpu::mul(partials, int64_t(partial_stride)), int64_t(sizeof(float))));
   auto* mutable_stream = static_cast<mtl_stream*>(vs);
-  if (bytes > mutable_stream->dev->dev.maxBufferLength) throw std::bad_alloc();
-  if (mutable_stream->attn_scratch.length < bytes) {
-    mutable_stream->attn_scratch = [mutable_stream->dev->dev newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
-    if (!mutable_stream->attn_scratch) throw std::bad_alloc();
-  }
+  split_scratch(mutable_stream, a, split_count, partial_stride);
   const attn_args args{a.q.rs, a.out.rs, a.table.rs, a.lens.rs, a.start.rs, u32(a.q.shape[1]), pool->n_kv_heads,
                        pool->head_dim, pool->block_tokens, u32(a.table.rows), span, split_count, partial_stride, scale,
                        u32(a.q.rows)};
@@ -2523,6 +2588,184 @@ larch_status sample_prep(larch_stream* vs, const larch_tensor* logits, const lar
   });
 }
 
+// Inkling 2's entries (larch.h ABI 6): the CPU reference's checks, then inkling.metal's kernels.
+
+larch_status short_conv(larch_stream* vs, const larch_tensor* x, const larch_tensor* w, const larch_tensor* dyn,
+                         const larch_tensor* residual, const larch_conv_state* state, uint32_t offset,
+                         const larch_tensor* slots_i32, const larch_tensor* q_lens_i32,
+                         const larch_tensor* snap_slots_or_null, const larch_tensor* out) {
+  return run("short_conv", [&] {
+    const cpu::short_conv_checked c = cpu::check_short_conv(sizer(vs), x, w, dyn, residual, state, offset, slots_i32,
+                                                            q_lens_i32, snap_slots_or_null, out);
+    const view xv = c.in, wv = c.w, dv = c.dyn, rv = c.residual, o = c.out, st = c.state, slots = c.slots,
+               lens = c.lens, snaps = c.snaps;
+    writable(o);
+    writable(st);
+    if (state->kernel > GDN_MAX_TAPS)
+      throw unsupported("a conv kernel wider than " + std::to_string(GDN_MAX_TAPS));
+    const float scale = 1.0f / sqrtf(float((dv.b ? 2 : 1) * state->kernel + 1));
+    const short_conv_args args{xv.rs, wv.rs, dv.rs, rv.rs, o.rs, slots.rs, lens.rs, snaps.rs, st.rs, u32(slots.rows),
+                               u32(xv.cols), state->kernel, state->channels, offset, dv.b ? u32(dv.shape[1]) : 1u,
+                               dv.b ? 1u : 0u, dv.dtype == LARCH_F32 ? 1u : 0u, rv.b ? 1u : 0u,
+                               o.dtype == LARCH_F32 ? 1u : 0u, snaps.b ? 1u : 0u, scale};
+    auto* s = static_cast<mtl_stream*>(vs);
+    const std::initializer_list<arg> bind = {input(xv),    input(wv),  input_or(dv, at(xv)), input_or(rv, at(xv)),
+                                             at(st),       input(slots), input(lens), input_or(snaps, at(lens)), at(o)};
+    if (xv.rows <= slots.rows * SHORT_CONV_WALK_ROWS) {  // decode: one dispatch, a thread a sequence
+      each(s, ks(vs).short_conv, bind, args, xv.cols, slots.rows);
+      return;
+    }
+    each(s, ks(vs).short_conv_rows, bind, args, xv.cols, xv.rows);
+    each(s, ks(vs).short_conv_state, {input(xv), at(st), input(slots), input(lens)}, args, xv.cols, slots.rows);
+  });
+}
+
+larch_status clip_norm(larch_stream* vs, const larch_tensor* x, const larch_tensor* scale, float t,
+                        const larch_tensor* pos_i32, uint32_t floor, float alpha, const larch_tensor* out) {
+  return run("clip_norm", [&] {
+    const cpu::clip_norm_checked c = cpu::check_clip_norm(sizer(vs), x, scale, t, pos_i32, floor, alpha, out);
+    const view xv = c.x, sv = c.scale, pv = c.pos, o = c.out;
+    writable(o);
+    if (xv.shape[2] > CLIP_MAX_DIM) throw unsupported("a head wider than " + std::to_string(CLIP_MAX_DIM));
+    const clip_args args{xv.rs,
+                         sv.rs,
+                         pv.rs,
+                         o.rs,
+                         u32(xv.shape[1]),
+                         u32(xv.shape[2]),
+                         xv.dtype == LARCH_F32 ? 1u : 0u,
+                         o.dtype == LARCH_F32 ? 1u : 0u,
+                         sv.b ? 1u : 0u,
+                         pv.b ? 1u : 0u,
+                         pv.b ? floor : 1u,
+                         t,
+                         alpha};
+    groups(static_cast<mtl_stream*>(vs), ks(vs).clip_norm,
+           {input(xv), input_or(sv, at(xv)), input_or(pv, at(xv)), at(o)}, args, xv.shape[1], 32, xv.rows);
+  });
+}
+
+larch_status depth_mix(larch_stream* vs, const larch_tensor* states, const larch_tensor* query,
+                        const larch_tensor* out) {
+  return run("depth_mix", [&] {
+    const auto c = cpu::check_depth_mix(sizer(vs), states, query, out);
+    const view sv = c.a, qv = c.b, o = c.out;
+    writable(o);
+    if (sv.shape[0] > DEPTH_MAX_STATES || qv.rows > DEPTH_MAX_Q)
+      throw unsupported("more than " + std::to_string(DEPTH_MAX_STATES) + " states or " +
+                        std::to_string(DEPTH_MAX_Q) + " queries");
+    const int64_t d = sv.shape[2];
+    // Every state in registers (inkling2's d 2,304: 576 threads) where a thread per 4 columns fits the pipeline.
+    const NSUInteger threads = NSUInteger((d / 4 + 31) / 32 * 32);
+    const bool reg = d % 4 == 0 && d / 4 <= DEPTH_REG_THREADS && threads <= ks(vs).depth_mix_reg.maxTotalThreadsPerThreadgroup;
+    groups(static_cast<mtl_stream*>(vs), reg ? ks(vs).depth_mix_reg : ks(vs).depth_mix, {input(sv), input(qv), at(o)},
+           depth_args{sv.rs, qv.rs, o.rs, u32(sv.shape[0]), u32(d), u32(qv.rows)}, sv.shape[1],
+           reg ? threads : DEPTH_THREADS);
+  });
+}
+
+larch_status loop_gate(larch_stream* vs, const larch_tensor* x, const larch_tensor* msg, const larch_tensor* gain,
+                        const larch_tensor* forget, const larch_tensor* out) {
+  return run("loop_gate", [&] {
+    const cpu::loop_gate_checked c = cpu::check_loop_gate(sizer(vs), x, msg, gain, forget, out);
+    const view xv = c.x, mv = c.msg, gv = c.gain, fv = c.forget, o = c.out;
+    writable(o);
+    each(static_cast<mtl_stream*>(vs), ks(vs).loop_gate, {input(xv), input(mv), input(gv), input(fv), at(o)},
+         loop_gate_args{xv.rs, mv.rs, gv.rs, fv.rs, o.rs, gv.dtype == LARCH_F32 ? 1u : 0u,
+                        fv.dtype == LARCH_F32 ? 1u : 0u},
+         xv.cols, xv.rows);
+  });
+}
+
+larch_status situ_mul(larch_stream* vs, const larch_tensor* gate_up, const larch_tensor* ids,
+                       const larch_tensor* scale, float beta, float lin_beta, const larch_tensor* out) {
+  return run("situ_mul", [&] {
+    const cpu::situ_checked c = cpu::check_situ_mul(sizer(vs), gate_up, ids, scale, beta, lin_beta, out);
+    const view gv = c.gate_up, iv = c.ids, sv = c.scale, o = c.out;
+    writable(o);
+    const situ_args args{gv.rs, iv.rs, sv.rs, o.rs, u32(o.shape[2]), gv.dtype == LARCH_F32 ? 1u : 0u,
+                         sv.b ? 1u : 0u, sv.b ? u32(sv.rows) : 0u, beta, lin_beta};
+    each(static_cast<mtl_stream*>(vs), ks(vs).situ_mul, {input(gv), input(iv), input_or(sv, at(iv)), at(o)}, args,
+         o.shape[2], o.shape[1], o.shape[0]);
+  });
+}
+
+larch_status moe_route_sigmoid(larch_stream* vs, const larch_tensor* logits, const larch_tensor* bias, float eps,
+                                float scale, const larch_tensor* down_scale, const larch_tensor* out_ids,
+                                const larch_tensor* out_weights) {
+  return run("moe_route_sigmoid", [&] {
+    const cpu::route_sigmoid_checked c =
+        cpu::check_moe_route_sigmoid(sizer(vs), logits, bias, eps, scale, down_scale, out_ids, out_weights);
+    const view lv = c.logits, bv = c.bias, dv = c.down_scale, iv = c.ids, wv = c.weights;
+    writable(iv);
+    writable(wv);
+    if (lv.cols > MOE_ROUTE_MAX) throw unsupported("more than " + std::to_string(MOE_ROUTE_MAX) + " experts");
+    const route_sigmoid_args args{lv.rs, iv.rs, wv.rs, bv.rs, dv.rs, u32(lv.cols), u32(iv.cols), bv.b ? 1u : 0u,
+                                  dv.b ? 1u : 0u, eps, scale};
+    groups(static_cast<mtl_stream*>(vs), ks(vs).moe_route_sigmoid,
+           {input(lv), input_or(bv, at(lv)), input_or(dv, at(lv)), at(iv), at(wv)}, args, lv.rows, 32);
+  });
+}
+
+// Split-K always, through the stream's attention scratch: splits 0 means 16, and a row takes at most one split per
+// ATTN_SPLIT_POS of its positions (vv_attn_rel), so rows of a span, rows alone and decode rows (q_lens_i32 NULL, the
+// seq_lens in q_start_pos_i32) run the same bounds.
+// ponytail: one lane a position, its head's q . k a serial walk of head_dim; the fused one-pass kernel Splash
+// shows is the speed step, after parity.
+larch_status attn_rel(larch_stream* vs, const larch_tensor* q, const larch_kv_pool* pool,
+                       const larch_tensor* block_table_i32, const larch_tensor* q_start_pos_i32,
+                       const larch_tensor* q_lens_i32, const larch_tensor* mask_or_null, const larch_tensor* rel_q,
+                       const larch_tensor* rel_w, const larch_tensor* sink, uint32_t window, uint32_t splits,
+                       float scale, const larch_tensor* out) {
+  return run("attn_rel", [&] {
+    const cpu::attn_checked c = cpu::check_attn_rel(sizer(vs), q, pool, block_table_i32, q_start_pos_i32, q_lens_i32,
+                                                    mask_or_null, rel_q, rel_w, sink, out);
+    const attn_view a = c;
+    const view mv = c.mask, rq = c.rel_q, rw = c.rel_w, sk = c.sinks;
+    writable(a.out);
+    if (pool->head_dim > ATTN_MAX_HEAD_DIM) throw unsupported("head_dim > 256");
+    if (rw.cols > ATTN_REL_MAX_NREL)
+      throw unsupported("more than " + std::to_string(ATTN_REL_MAX_NREL) + " relative dims");
+    if (!a.q.rows) return;
+    const uint32_t split_count = splits ? std::min<uint32_t>(splits, ATTN_MAX_SPLITS) : 16, stride = pool->head_dim + 2;
+    auto* stream = static_cast<mtl_stream*>(vs);
+    split_scratch(stream, a, split_count, stride);
+    const attn_args at_args{a.q.rs, a.out.rs, a.table.rs, a.lens.rs, a.start.rs, u32(a.q.shape[1]), pool->n_kv_heads,
+                            pool->head_dim, pool->block_tokens, u32(a.table.rows), 1, split_count, stride, scale,
+                            u32(a.q.rows)};
+    const attn_rel_args args{at_args,
+                             mv.rs,
+                             rq.rs,
+                             rw.rs,
+                             sk.rs,
+                             u32(rw.cols),
+                             u32(rw.rows),
+                             window,
+                             mv.b ? 1u : 0u,
+                             rq.dtype == LARCH_F32 ? 1u : 0u,
+                             sk.dtype == LARCH_F32 ? 1u : 0u,
+                             q_lens_i32 ? 0u : 1u};
+    // Three q heads a kv head (inkling2's): vv_attn_rel3 reads each K and V row once for the three.
+    const bool three = a.q.shape[1] == 3 * int64_t(pool->n_kv_heads);
+    groups(stream, three ? ks(vs).attn_rel3 : ks(vs).attn_rel,
+           {input(a.q), input(a.k), input(a.v), input(a.table), input(a.lens), input_or(a.start, at(a.lens)),
+            input_or(mv, at(a.lens)), input(rq), input(rw), input(sk), {stream->attn_scratch, 0}},
+           args, cpu::mul(three ? int64_t(pool->n_kv_heads) : a.q.shape[1], int64_t(split_count)), 32, a.q.rows);
+    groups(stream, ks(vs).attn_rel_reduce, {input(arg{stream->attn_scratch, 0}), at(a.out)}, at_args, a.q.shape[1],
+           32, a.q.rows);
+  });
+}
+
+larch_status softcap(larch_stream* vs, const larch_tensor* x, float cap, const larch_tensor* out) {
+  return run("softcap", [&] {
+    const auto c = cpu::check_softcap(sizer(vs), x, cap, out);
+    const view xv = c.a, o = c.out;
+    writable(o);
+    each(static_cast<mtl_stream*>(vs), ks(vs).softcap, {input(xv), at(o)}, softcap_args{xv.rs, o.rs, cap}, xv.cols,
+         xv.rows);
+  });
+}
+
 }  // namespace
 
 static const vv_ops table = {
@@ -2571,6 +2814,8 @@ static const vv_ops table = {
     .moe_route = moe_route,
     .gdn_conv = gdn_conv,
     .gdn = gdn,
+    .gemm_ex = gemm_ex,
+    .rmsnorm_f32 = rmsnorm_f32,
     .layernorm = layernorm,
     .gelu = gelu,
     .attn_full = attn_full,
@@ -2579,6 +2824,14 @@ static const vv_ops table = {
     .fused_moe_down = fused_moe_down,
     .fused_attn_in = fused_attn_in,
     .draft_conv = draft_conv,
+    .short_conv = short_conv,
+    .clip_norm = clip_norm,
+    .depth_mix = depth_mix,
+    .loop_gate = loop_gate,
+    .situ_mul = situ_mul,
+    .moe_route_sigmoid = moe_route_sigmoid,
+    .attn_rel = attn_rel,
+    .softcap = softcap,
     .hc_norm = hc_norm,
     .silu = silu,
     .hc_mix = hc_mix,

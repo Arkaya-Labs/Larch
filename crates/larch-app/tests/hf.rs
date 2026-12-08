@@ -427,6 +427,35 @@ fn inspect_reads_the_header_with_ranges() {
     assert_eq!(hub.ranges(path).len(), 2);
 }
 
+/// Inkling 2's experts count toward what the device must hold (the engine cannot leave them in host
+/// memory, as it does a qwen3moe's), and its NVFP4 experts load where the backend decodes NVFP4.
+#[test]
+fn inkling_experts_stay_on_the_device() {
+    let hub = Hub::start();
+    let (app, _rx, _dir) = app(&hub);
+    for (repo, model, hosted) in [
+        ("org/inkling", tiny::inkling_gguf_nvfp4(3), false),
+        ("org/moe", tiny::gguf(Arch::Qwen3Moe, 3), true),
+    ] {
+        hub.tree(
+            repo,
+            json!([entry("model-Q4_K_M.gguf", &model, Some(sha(&model)))]),
+            json!([]),
+        );
+        hub.route(
+            &format!("/{repo}/resolve/main/model-Q4_K_M.gguf"),
+            file(model.clone()),
+        );
+        let m = app.hf_inspect(repo, "model-Q4_K_M.gguf").unwrap();
+        assert_eq!(m.expert_bytes > 0, hosted, "{repo}");
+        // The tiny Inkling's first layer has NVFP4 experts; CUDA refuses NVFP4 at load.
+        let decodes = hosted || matches!(larch_kernels::BACKEND, "cpu" | "metal");
+        assert_eq!(m.supported, decodes, "{repo}");
+        let refused: &[&str] = if decodes { &[] } else { &["NVFP4"] };
+        assert_eq!(m.unloadable, refused, "{repo}");
+    }
+}
+
 #[test]
 fn download_verifies_and_lists_the_model() {
     let hub = Hub::start();

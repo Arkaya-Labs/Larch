@@ -17,6 +17,9 @@ pub enum Arch {
     Qwen3Moe,
     Qwen35,
     Qwen35Moe,
+    /// Inkling 2 (`inkling2_loop`): [`crate::Inkling`] runs it, not [`crate::Transformer`]; its config
+    /// comes from [`crate::InklingCfg`].
+    Inkling2Loop,
     Qwen4,
 }
 
@@ -99,6 +102,11 @@ impl ModelConfig {
             "qwen3moe" => Arch::Qwen3Moe,
             "qwen35" => Arch::Qwen35,
             "qwen35moe" => Arch::Qwen35Moe,
+            // Its own reader checks every key; the engine sees each visit as a layer of the KV pool.
+            "inkling2_loop" => {
+                let ink = crate::InklingCfg::from_gguf(g)?.ok_or(LoadError::UnsupportedArch)?;
+                return Ok(ink.model_config());
+            }
             "qwen4exp" => Arch::Qwen4,
             _ => return Err(LoadError::UnsupportedArch),
         };

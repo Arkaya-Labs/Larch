@@ -26,7 +26,7 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -57,10 +57,20 @@ const FADE_PICKS: u32 = 1024;
 // at once. Size it from the Mac's per-layer wait.
 const READERS: usize = 8;
 
-/// Polls of its answer a device-checked route makes per ask before it gives up
-/// ([`store_link::TIMEOUT`]).
-// ponytail: picked, not measured (about 0.4 s at 0.1 us a poll); size it from the Mac's spin probe.
-pub(super) const SPIN: u32 = 1 << 22;
+/// How long a device-checked route waits for each answer before it gives up
+/// ([`store_link::TIMEOUT`]), which fails the step and every one after it
+/// ([`Transformer::store_status`]); [`Transformer::set_store_wait`] sets another. The device has no
+/// clock, so the check turns it into polls at the rate it measures on the device when it starts
+/// ([`spin_for`]). An answer reads at most `used` experts (about 11 MB at q36's sizes), which the
+/// M5's SSD reads in milliseconds; a second leaves room for stalls under memory pressure, while a
+/// longer wait holds the GPU longer in one command, which macOS ends once it runs too long (as
+/// under heavy swap in 0.1.1).
+// ponytail: picked, not measured; set it from the Mac's longest answer (`ask_max_ns`) under swap.
+pub(super) const STORE_WAIT: Duration = Duration::from_secs(1);
+
+/// The polls the check times to measure the device's poll rate ([`spin_for`]): about 14 ms at
+/// the M5's fastest system-scope load (220 ns, Splash's figure), well past a call's own cost.
+const CALIBRATE: u32 = 1 << 16;
 
 /// How long the answering thread spins on calls in flight that make no progress before it polls
 /// once a millisecond, so a call the device never runs (a lost device) does not hold a core.
@@ -326,6 +336,8 @@ pub struct StoreStats {
     /// answers (placement and [`read_ns`](Self::read_ns)), in nanoseconds.
     pub asks: u64,
     pub ask_ns: u64,
+    /// The longest answer, in nanoseconds: the margin to the device's wait ([`STORE_WAIT`]).
+    pub ask_max_ns: u64,
 }
 
 /// The store: its buffer, the ids its slot steps run on, the table of a step through the temporary
@@ -341,6 +353,8 @@ pub(super) struct Store {
     ahead: bool,
     /// The device check ([`Transformer::set_store_check`]), whose answering thread shares the state.
     check: Option<Check>,
+    /// How long its route waits for an answer ([`STORE_WAIT`]).
+    wait: Duration,
     experts: u32,
     /// Per layer, its slots; `None` outside the store. Here too, so a step need not wait for the
     /// state while the answering thread reads.
@@ -363,6 +377,8 @@ struct State {
     /// Steps since the last write, and whether LARCH_FIT_DIAGNOSTICS=1 prints the stats then.
     since: u64,
     diag: bool,
+    /// The thread that writes the profile and prints the stats ([`State::flush`]).
+    writer: Writer,
 }
 
 impl Store {
@@ -409,6 +425,7 @@ impl Store {
             table,
             ahead: false,
             check: None,
+            wait: STORE_WAIT,
             experts: m.experts,
             slots: layers
                 .iter()
@@ -425,6 +442,7 @@ impl Store {
                 dirty: false,
                 since: 0,
                 diag: std::env::var("LARCH_FIT_DIAGNOSTICS").is_ok_and(|v| v == "1"),
+                writer: Writer::default(),
             })),
         })
     }
@@ -468,6 +486,8 @@ struct Check {
     at: Vec<Option<(u64, u64)>>,
     max_picks: u32,
     max_copies: u32,
+    /// Polls per ask: [`Store::wait`] at the device's measured rate ([`spin_for`]).
+    spin: u32,
     /// Off once the device refused the route: the host steps run from then on.
     on: Cell<bool>,
     /// A failure printed already.
@@ -570,6 +590,13 @@ pub(super) fn next_value(last: u32) -> u32 {
     }
 }
 
+/// Whether call value `v` ([`next_value`]) comes after `from` and not after `to`: a call issued
+/// since `from` was counted, where `to` is the latest issued.
+fn in_flight(from: u32, to: u32, v: u32) -> bool {
+    let after = |a: u32, b: u32| (b.wrapping_sub(a) as i32) > 0;
+    v != 0 && after(from, v) && !after(to, v)
+}
+
 /// The answering thread: answers each store layer's asks while it has a call in flight, and counts
 /// each call's picks once the device ends it.
 struct Answerer {
@@ -598,23 +625,22 @@ impl Answerer {
                     continue;
                 };
                 let last = self.shared.last[i].load(Ordering::Acquire);
-                if last == self.shared.counted[i].load(Ordering::Relaxed) {
+                let counted = self.shared.counted[i].load(Ordering::Relaxed);
+                if last == counted {
                     continue;
                 }
                 busy = true;
+                // The device runs a layer's calls in order, so an ask or an end past the last
+                // counted call is the call in flight's, though later ones may be queued.
                 let link = &self.shared.link;
                 let ask = link.load(w + store_link::ASK, Ordering::Acquire);
                 if ask != link.load(w + store_link::ANSWER, Ordering::Relaxed) {
-                    self.answer(i, ask, last);
+                    self.answer(i, ask, in_flight(counted, last, ask & !0xff));
                     progress = true;
                 }
-                if self
-                    .shared
-                    .link
-                    .load(w + store_link::ROUTED, Ordering::Acquire)
-                    == last
-                {
-                    self.count(i, last);
+                let routed = (self.shared.link).load(w + store_link::ROUTED, Ordering::Acquire);
+                if in_flight(counted, last, routed) {
+                    self.count(i, routed);
                     progress = true;
                 }
             }
@@ -642,10 +668,10 @@ impl Answerer {
             .collect())
     }
 
-    /// Answers layer `i`'s ask `ask` (its call `last` in flight): stages the experts its picks miss
-    /// and hands over their copies, or on a failure sets `HOST_FAILED`. An ask of an older call, or
-    /// one after a failure, gets an answer with no copies.
-    fn answer(&mut self, i: usize, ask: u32, last: u32) {
+    /// Answers layer `i`'s ask `ask` of a call in flight (`live`): stages the experts its picks miss
+    /// and hands over their copies, or on a failure sets `HOST_FAILED`. An ask of no call in flight,
+    /// or one after a failure, gets an answer with no copies.
+    fn answer(&mut self, i: usize, ask: u32, live: bool) {
         let Some((w, _)) = self.at[i] else {
             return;
         };
@@ -654,7 +680,7 @@ impl Answerer {
             .link
             .load(w + store_link::STATUS, Ordering::Acquire)
             != 0;
-        let copies = match (ask & !0xff) != last || failed {
+        let copies = match !live || failed {
             true => Ok(0),
             false => self.stage(i),
         };
@@ -734,12 +760,15 @@ impl Answerer {
         stats.asks += 1;
         stats.reads += reads.len() as u64;
         stats.bytes += pieces.iter().map(|p| p.1).sum::<u64>();
-        stats.ask_ns += begun.elapsed().as_nanos() as u64;
+        let took = begun.elapsed().as_nanos() as u64;
+        stats.ask_ns += took;
+        stats.ask_max_ns = stats.ask_max_ns.max(took);
         Ok(pieces.len() as u32)
     }
 
-    /// Counts layer `i`'s call `last`, which the device ended: its picks into the fading counts and
-    /// the profile, and its hits and misses.
+    /// Counts layer `i`'s calls up to `last`, the latest the device ended: the picks the link holds
+    /// (the latest call's whose picks it still holds) into the fading counts and the profile, and
+    /// the hits and misses.
     fn count(&mut self, i: usize, last: u32) {
         let missed = std::mem::take(&mut self.missed[i]);
         if let Some(v) = self.at[i].and_then(|(w, _)| self.picks(w).ok()) {
@@ -793,7 +822,7 @@ impl Store {
             staging: &c.staging,
             slots: &self.buf,
             value,
-            spin: SPIN,
+            spin: c.spin,
         };
         let table = Tensor::new(&c.link, table, DType::I32, &[i64::from(self.experts)])?;
         match ops::moe_store_route(s, &r, ids, rows as u32, &table, out) {
@@ -819,7 +848,11 @@ impl Store {
     /// thread. `Unsupported` where `dev` has no link memory or a slot's bytes are not whole 16-byte
     /// units, which the device's copies need.
     fn start_check(&self, dev: &Device, used: u32) -> Result<Check, KError> {
+        let spin = spin_for(dev, &self.buf, self.wait)?;
         let st = self.state();
+        if st.diag {
+            eprintln!("larch_expert_store_wait,{},{spin}", self.wait.as_millis());
+        }
         let regions = || st.layers.iter().flatten().flat_map(|l| l.regions.iter());
         if regions().any(|r| r.slice % 16 != 0 || r.at % 16 != 0) {
             return Err(KError::Unsupported);
@@ -885,11 +918,55 @@ impl Store {
             at,
             max_picks,
             max_copies,
+            spin,
             on: Cell::new(true),
             told: Cell::new(false),
             answerer: Some(thread),
         })
     }
+}
+
+/// The polls of its answer a route on `dev` makes in `wait`, at least 1: the rate of one call on a
+/// link of its own whose ask nobody answers, timed over [`CALIBRATE`] polls after a first call that
+/// readies the route (a Metal device compiles it then). `slots` only stands in for the slots the
+/// call never writes. Fails as the route does where `dev` has none.
+pub(super) fn spin_for(dev: &Device, slots: &Buffer, wait: Duration) -> Result<u32, KError> {
+    if wait.is_zero() {
+        return Ok(1);
+    }
+    let s = Stream::new(dev)?;
+    // The header and its one pick at 0, the table (one expert, not in memory) at 256.
+    let (link, host) = Buffer::alloc_link(dev, 512)?;
+    let (staging, _) = Buffer::alloc_link(dev, 16)?;
+    host.store(64, -1i32 as u32, Ordering::Relaxed);
+    let ids = Buffer::alloc(dev, 16)?;
+    let out = Buffer::alloc(dev, 16)?;
+    s.upload(&ids, 0, &[0i32])?;
+    let ids = Tensor::new(&ids, 0, DType::I32, &[1, 1])?;
+    let out = Tensor::new(&out, 0, DType::I32, &[1, 1])?;
+    let table = Tensor::new(&link, 256, DType::I32, &[1])?;
+    let call = |value: u32, spin: u32| -> Result<Duration, KError> {
+        // Each call times out: clear the status it left, or the next would not ask.
+        host.store(store_link::STATUS, 0, Ordering::Release);
+        let r = ops::StoreRoute {
+            link: &link,
+            off: 0,
+            max_picks: 1,
+            max_copies: 0,
+            staging: &staging,
+            slots,
+            value,
+            spin,
+        };
+        let begun = Instant::now();
+        ops::moe_store_route(&s, &r, &ids, 1, &table, &out)?;
+        s.sync()?;
+        Ok(begun.elapsed())
+    };
+    call(256, 1)?;
+    let took = call(512, CALIBRATE)?.as_secs_f64().max(1e-9);
+    let polls = wait.as_secs_f64() * f64::from(CALIBRATE) / took;
+    Ok(polls.clamp(1.0, f64::from(u32::MAX)) as u32)
 }
 
 /// The file pieces (offset, bytes) of the (expert, place) pairs `experts`, each one's gate, up and
@@ -932,6 +1009,15 @@ impl Transformer {
     pub fn set_store_ahead(&mut self, on: bool) {
         if let Some(st) = &mut self.store {
             st.ahead = on;
+        }
+    }
+
+    /// How long the store's device check waits for each answer before it fails the step
+    /// ([`STORE_WAIT`] unless set); no-op without a store. Takes effect at the next
+    /// [`Transformer::set_store_check`].
+    pub fn set_store_wait(&mut self, wait: Duration) {
+        if let Some(st) = &mut self.store {
+            st.wait = wait;
         }
     }
 
@@ -1088,6 +1174,12 @@ impl Transformer {
         };
         let (rows, k) = (ids.shape()[0], ids.shape()[1]);
         if !(1..=rows).contains(&live) || k != i64::from(m.used) || ids.dtype() != DType::I32 {
+            return Err(KError::InvalidArg);
+        }
+        // It moves experts between slots and the device check's tables would not follow, so a
+        // later route would read a slot that holds another expert. The route takes every step on
+        // the slots while the check is on (one table size, at most a link's picks, no captures).
+        if st.checking() {
             return Err(KError::InvalidArg);
         }
         let next = self.store_ahead(layer, rows);
@@ -1256,12 +1348,17 @@ impl Transformer {
 
 impl Drop for Store {
     /// Stops the answering thread, then writes the routing profile and, under
-    /// LARCH_FIT_DIAGNOSTICS=1, the stats a last time.
+    /// LARCH_FIT_DIAGNOSTICS=1, the stats a last time, and waits for the writer.
     fn drop(&mut self) {
         if let Some(c) = self.check.take() {
             c.settle();
         }
-        self.state().flush();
+        let writer = {
+            let mut st = self.state();
+            st.flush();
+            std::mem::take(&mut st.writer)
+        };
+        drop(writer);
     }
 }
 
@@ -1287,38 +1384,109 @@ impl State {
         }
     }
 
-    /// Writes the profile, if picks came since the last write, and under LARCH_FIT_DIAGNOSTICS=1
-    /// prints what the store did so far, one line. A failed write warns and the store goes on: the
-    /// profile only places the next load's experts.
+    /// Hands the writer a copy of the profile, if picks came since the last write, and under
+    /// LARCH_FIT_DIAGNOSTICS=1 of the stats: the copy is all it does under the state's lock, on the
+    /// thread that steps or answers the device ([`Writer`]).
     fn flush(&mut self) {
         self.since = 0;
-        if let (Some((path, h)), true) = (&self.profile, self.dirty) {
-            match h.write(path) {
-                Ok(()) => self.dirty = false,
-                Err(e) => eprintln!("larch_expert_store_profile,{e}"),
+        let profile = match (&self.profile, self.dirty) {
+            (Some((path, h)), true) => Some((path.clone(), h.clone())),
+            _ => None,
+        };
+        self.dirty = false;
+        let stats = self.diag.then_some(self.stats);
+        if profile.is_some() || stats.is_some() {
+            self.writer.send(Flush { profile, stats });
+        }
+    }
+}
+
+/// What one [`State::flush`] hands the writer.
+struct Flush {
+    profile: Option<(PathBuf, Histogram)>,
+    stats: Option<StoreStats>,
+}
+
+/// The thread that writes the routing profile (a whole file, synced: on macOS a full flush to the
+/// SSD) and prints the stats, so a slow disk never holds the store's lock, a step or an answer the
+/// device waits on. It takes the newest of the flushes waiting for it, and the store's drop waits
+/// for its last one, so the file ends with the last counts. Started at the first flush.
+#[derive(Default)]
+struct Writer {
+    to: Option<Sender<Flush>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Writer {
+    fn send(&mut self, f: Flush) {
+        if self.to.is_none() {
+            let (to, from) = channel();
+            match std::thread::Builder::new()
+                .name("larch-store-profile".into())
+                .spawn(move || write_flushes(&from))
+            {
+                Ok(t) => (self.to, self.thread) = (Some(to), Some(t)),
+                Err(e) => {
+                    // Without the thread the store goes on and writes nothing: the profile only
+                    // places the next load's experts.
+                    eprintln!("larch_expert_store_profile,{e}");
+                    return;
+                }
             }
         }
-        if !self.diag {
-            return;
+        if let Some(to) = &self.to {
+            // A writer that stopped (it panicked) leaves the profile as it last wrote it.
+            let _ = to.send(f);
         }
-        let s = self.stats;
-        eprintln!(
-            "larch_expert_store_stats,steps={},temp_steps={},hits={},misses={},reads={},temp_reads={},\
-             ahead_reads={},ahead_used={},bytes={},read_ms={},step_ms={},asks={},ask_ms={}",
-            s.steps,
-            s.temp_steps,
-            s.hits,
-            s.misses,
-            s.reads,
-            s.temp_reads,
-            s.ahead_reads,
-            s.ahead_used,
-            s.bytes,
-            s.read_ns / 1_000_000,
-            s.step_ns / 1_000_000,
-            s.asks,
-            s.ask_ns / 1_000_000
-        );
+    }
+}
+
+impl Drop for Writer {
+    /// Waits for the flushes sent so far.
+    fn drop(&mut self) {
+        self.to = None;
+        if let Some(t) = self.thread.take() {
+            // A writer that panicked has nothing left to write.
+            let _ = t.join();
+        }
+    }
+}
+
+/// The writer's loop: each flush (the newest of those waiting) written and printed, until the
+/// store drops. A failed write warns and the store goes on: the profile only places the next
+/// load's experts.
+fn write_flushes(from: &Receiver<Flush>) {
+    while let Ok(mut f) = from.recv() {
+        for next in from.try_iter() {
+            f.profile = next.profile.or(f.profile);
+            f.stats = next.stats.or(f.stats);
+        }
+        if let Some((path, h)) = &f.profile
+            && let Err(e) = h.write(path)
+        {
+            eprintln!("larch_expert_store_profile,{e}");
+        }
+        if let Some(s) = f.stats {
+            eprintln!(
+                "larch_expert_store_stats,steps={},temp_steps={},hits={},misses={},reads={},temp_reads={},\
+                 ahead_reads={},ahead_used={},bytes={},read_ms={},step_ms={},asks={},ask_ms={},\
+                 ask_max_ms={}",
+                s.steps,
+                s.temp_steps,
+                s.hits,
+                s.misses,
+                s.reads,
+                s.temp_reads,
+                s.ahead_reads,
+                s.ahead_used,
+                s.bytes,
+                s.read_ns / 1_000_000,
+                s.step_ns / 1_000_000,
+                s.asks,
+                s.ask_ns / 1_000_000,
+                s.ask_max_ns / 1_000_000
+            );
+        }
     }
 }
 
@@ -1535,6 +1703,65 @@ mod tests {
             file: 0,
         };
         StoreLayer::new([r; 3], resident, experts)
+    }
+
+    /// A prompt step may queue a layer's calls before the device runs the first, so an ask of any
+    /// call after the last counted one is in flight, through the values' wrap.
+    #[test]
+    fn every_queued_call_is_in_flight() {
+        let calls = |from: u32, n: usize| {
+            std::iter::successors(Some(from), |&v| Some(next_value(v)))
+                .skip(1)
+                .take(n)
+                .collect::<Vec<_>>()
+        };
+        for from in [0, 256, u32::MAX - 255 - 512] {
+            let c = calls(from, 4);
+            let last = c[3];
+            assert!(c.iter().all(|&v| in_flight(from, last, v)), "{from}: {c:?}");
+            assert!(!in_flight(from, last, from) && !in_flight(from, last, next_value(last)));
+            assert!(!in_flight(from, last, 0) && !in_flight(last, last, last));
+            // One counted: the first is no longer in flight, the rest are.
+            assert!(!in_flight(c[0], last, c[0]) && in_flight(c[0], last, c[1]));
+        }
+    }
+
+    /// The writer writes the newest profile it was handed, and its drop waits for it.
+    #[test]
+    fn the_writer_keeps_the_last_profile() {
+        let dir = std::env::temp_dir().join(format!("larch-store-writer-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("m.experts");
+        let mut w = Writer::default();
+        for n in 1..=3u64 {
+            let mut h = Histogram::uniform(7, 2, 4);
+            h.counts.fill(n);
+            w.send(Flush {
+                profile: Some((path.clone(), h)),
+                stats: None,
+            });
+        }
+        // A flush with no new picks keeps the last profile.
+        w.send(Flush {
+            profile: None,
+            stats: None,
+        });
+        drop(w);
+        let got = Histogram::read(&path, 7, 2, 4).expect("a profile");
+        assert!(got.counts.iter().all(|&c| c == 3), "{:?}", got.counts);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The device check's wait becomes polls at the device's rate: none for no wait, and more for
+    /// a longer one.
+    #[test]
+    fn the_wait_becomes_polls() {
+        let dev = Device::open(CPU).unwrap();
+        let slots = Buffer::alloc(&dev, 16).unwrap();
+        assert_eq!(spin_for(&dev, &slots, Duration::ZERO), Ok(1));
+        let short = spin_for(&dev, &slots, Duration::from_millis(1)).unwrap();
+        let long = spin_for(&dev, &slots, Duration::from_secs(10)).unwrap();
+        assert!(long > short && short >= 1, "{short} {long}");
     }
 
     /// A pick in memory keeps its slot, a missing one takes the coldest slot the step leaves, and

@@ -560,6 +560,36 @@ fn a_failed_answer_fails_the_step_and_every_one_after() {
     std::fs::remove_file(&path).unwrap();
 }
 
+/// An answer the device stops waiting for fails its step and every one after it, as a failed one
+/// does: with no wait, the device gives up on its first poll, before the answering thread has read
+/// the expert, so the step fails with `Timeout` (the engine's fault for it), and so does every step
+/// after it.
+#[test]
+fn a_timed_out_answer_fails_the_step_and_every_one_after() {
+    let path = model_file(Arch::Qwen3Moe, "store-check-times-out");
+    let dev = Device::open(CPU).unwrap();
+    let mut run = Run::cached(&path, &dev, 2, &store_plan(&[&[0, 1], &[3, 2]]));
+    run.model.set_store_wait(std::time::Duration::ZERO);
+    run.model.set_store_check(&dev, true).unwrap();
+    let mut failed = None;
+    for (pos, &t) in tokens(16, 5).iter().enumerate() {
+        let step = run.step_with(&[Part::decode(0, pos as i32, t)], true);
+        if let Err(e) = step.and_then(|_| run.model.step_status()) {
+            failed = Some((e, pos as i32, t));
+            break;
+        }
+    }
+    let Some((e, pos, t)) = failed else {
+        panic!("no step missed an expert");
+    };
+    assert_eq!(e, KError::Timeout);
+    // The same step again, and the step after it.
+    let again = run.step_with(&[Part::decode(0, pos, t)], true);
+    assert_eq!(again.err(), Some(KError::Timeout));
+    assert_eq!(run.model.step_status(), Err(KError::Timeout));
+    std::fs::remove_file(&path).unwrap();
+}
+
 /// The store's check steps give each row its one-row decode's logits, bit for bit: a check chunk's
 /// picks outnumber the slots and run through the temporary area, each decode row on the slots.
 #[test]

@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 use larch_kernels::ops::{self, StoreRoute, store_link};
 use larch_kernels::{Backend, Buffer, DType, KError, KvPool, Link, Stream, Tensor};
 
-use super::store::{Reader, SPIN, SPIN_FOR, Shared, next_value};
+use super::store::{Reader, SPIN_FOR, STORE_WAIT, Shared, next_value, spin_for};
 use crate::{PageSpec, PageStep};
 
 /// The first tokens of a sequence, whose pages always stay in the pool: every row's picks keep
@@ -214,6 +214,9 @@ struct On {
     words: Words,
     max_picks: u32,
     max_copies: u32,
+    /// The polls of its answer each route call makes before it gives up: [`STORE_WAIT`] at the
+    /// device's rate ([`spin_for`]), as the expert store's.
+    spin: u32,
     /// The pool's blocks (ghost ids start there) and the ghost ids.
     nb: u32,
     ghosts: u32,
@@ -577,6 +580,7 @@ impl Pages {
         let (link, host) = Buffer::alloc_link(dev, 4 * (args + 2 * u64::from(MAX_GROUPS)))?;
         let half = u64::from(bt) * row;
         let (staging, staged) = Buffer::alloc_link(dev, 2 * u64::from(STAGED_PAGES) * half)?;
+        let spin = spin_for(dev, &staging, STORE_WAIT)?;
         let pick_bytes = DType::I32.bytes(u64::from(max_picks));
         let (picks, located, spare) = (
             Buffer::alloc(dev, pick_bytes)?,
@@ -671,6 +675,7 @@ impl Pages {
             words,
             max_picks,
             max_copies,
+            spin,
             nb,
             ghosts,
             answerer: Some(answerer),
@@ -910,7 +915,7 @@ impl Pages {
                     staging: &on.staging,
                     slots,
                     value,
-                    spin: SPIN,
+                    spin: on.spin,
                 };
                 if let Err(e) = ops::moe_store_route(s, &call, &picks, n as u32, &entries, out) {
                     // Nothing ran: the call is the answering thread's no more (those before it are).
