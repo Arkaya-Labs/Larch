@@ -182,17 +182,27 @@ fn headroom(before: &DeviceProps, c: &ModelConfig, mapped: bool) -> u64 {
 // or when a workload with longer chats fills the pool.
 const SEAT_PEAK_BLOCKS: u64 = 75;
 
-/// KV tokens a hybrid on Metal keeps for each state slot past the plan's floor: a slot runs a chat
-/// only with room for that chat's history beside it. Unified memory pays a slot's state from the
-/// same bytes as the pool, so slots the pool cannot feed only queue agents on the pool instead.
+/// The most KV tokens a hybrid on Metal keeps for each state slot past the plan's floor
+/// ([`seat_tokens`]): a slot runs a chat only with room for that chat's history beside it.
+/// Unified memory pays a slot's state from the same bytes as the pool, so slots the pool cannot
+/// feed only queue agents on the pool instead.
 // ponytail: about an agent's history at turn 9 of the replay (20-21.6k tokens, 7.4k of them the
 // shared system prompt, counted once). On the M5 24 GB, q36 at 8 slots left 3,149 blocks (394 a
 // slot) and 4 agents queued 58 s; this gives 4 slots there and 8 on 32 GB and up. Re-derive when
 // an agent workload with longer histories fills the pool at 4 slots.
 pub(crate) const METAL_SEAT_TOKENS: u32 = 16_384;
 
+/// The KV tokens a Metal hybrid keeps beside each state slot past its floor: [`METAL_SEAT_TOKENS`],
+/// or `max_context` where that is shorter, as no chat's history outgrows its context. On the M5
+/// 24 GB at max_context 4096 (7 Dec), pricing 16,384 a slot planned q36 with the DFlash drafter
+/// onto 2 slots, so a 4-chat bench decoded at most 2 chats a step and the others waited
+/// (first token p50 6.9 s against 0.68 s without the drafter, which got 4).
+pub(crate) fn seat_tokens(max_context: u32) -> u32 {
+    METAL_SEAT_TOKENS.min(max_context)
+}
+
 /// The context the KV floor prices for `slots` state slots of a model planned down to `floor`:
-/// `max_context`, or on Metal for a hybrid's slots past the floor, [`METAL_SEAT_TOKENS`] each.
+/// `max_context`, or on Metal for a hybrid's slots past the floor, [`seat_tokens`] each.
 pub(crate) fn seat_context(
     before: &DeviceProps,
     hybrid: bool,
@@ -201,18 +211,20 @@ pub(crate) fn seat_context(
     floor: u32,
 ) -> u32 {
     match before.backend == Backend::Metal && hybrid && slots > floor {
-        true => max_context.max(slots.saturating_mul(METAL_SEAT_TOKENS)),
+        true => max_context.max(slots.saturating_mul(seat_tokens(max_context))),
         false => max_context,
     }
 }
 
-/// The most state slots a Metal hybrid's `pool_blocks` feed ([`METAL_SEAT_TOKENS`] each), at
-/// least one; `u32::MAX` elsewhere.
-pub(crate) fn fed_slots(backend: Backend, pool_blocks: u64) -> u32 {
+/// The most state slots a Metal hybrid's `pool_blocks` feed ([`seat_tokens`] of `max_context`
+/// each), at least one; `u32::MAX` elsewhere.
+pub(crate) fn fed_slots(backend: Backend, pool_blocks: u64, max_context: u32) -> u32 {
     match backend {
         Backend::Metal => {
-            let each = u64::from(METAL_SEAT_TOKENS) / BLOCK_TOKENS as u64;
-            u32::try_from(pool_blocks / each).unwrap_or(u32::MAX).max(1)
+            let each = u64::from(seat_tokens(max_context)).div_ceil(BLOCK_TOKENS as u64);
+            u32::try_from(pool_blocks / each.max(1))
+                .unwrap_or(u32::MAX)
+                .max(1)
         }
         _ => u32::MAX,
     }
@@ -1565,9 +1577,48 @@ mod tests {
         let cuda = card(Backend::Cuda, 1 << 30, 0);
         assert_eq!(super::seat_context(&cuda, true, 2304, 8, 1), 2304);
         // A live grow stops at the slots the pool feeds.
-        assert_eq!(super::fed_slots(Backend::Metal, 3_149), 3);
-        assert_eq!(super::fed_slots(Backend::Metal, 100), 1);
-        assert_eq!(super::fed_slots(Backend::Cuda, 100), u32::MAX);
+        assert_eq!(super::fed_slots(Backend::Metal, 3_149, 32_768), 3);
+        assert_eq!(super::fed_slots(Backend::Metal, 100, 32_768), 1);
+        assert_eq!(super::fed_slots(Backend::Cuda, 100, 32_768), u32::MAX);
+        // A seat never holds more than one context: at 4096 a slot is fed by 256 blocks.
+        assert_eq!(super::fed_slots(Backend::Metal, 3_149, 4_096), 12);
+        assert_eq!(super::fed_slots(Backend::Metal, 1_024, 4_096), 4);
+        assert_eq!(super::seat_context(&metal, true, 4_096, 4, 1), 16_384);
+        assert_eq!(super::seat_context(&metal, true, 32_768, 4, 1), 65_536);
+    }
+
+    /// A seat holds at most one context: on the M5 24 GB with the DFlash drafter's reserve beside
+    /// q36 (7 Dec: the drafter load planned 2 slots at max_context 4096 when a slot was priced
+    /// 16,384 tokens, and a 4-chat bench decoded at most 2 chats a step), max_context 4096 keeps
+    /// at least 4 slots, and an agent's context keeps the old price.
+    #[test]
+    fn a_metal_hybrid_seat_is_priced_at_most_one_context() {
+        let c = m35b();
+        let (weights, slot, scratch) = (15_458u64 << 20, 85u64 << 20, 370u64 << 20);
+        let drafter = 1_000u64 << 20;
+        let experts = vec![381_681_664; 40];
+        let before = card(Backend::Metal, 19_060_000_000, DeviceProps::CAP_UNIFIED);
+        let slots = |max_context: u32| {
+            super::most_state_slots(8, 0, |s| {
+                let ctx = super::seat_context(&before, true, max_context, s, 1);
+                let reserve = scratch + drafter + u64::from(s) * slot;
+                host_expert_layers(
+                    &before,
+                    weights,
+                    &experts,
+                    &c,
+                    ctx,
+                    0.95,
+                    reserve,
+                    s,
+                    DType::F16,
+                )
+            })
+        };
+        // The old price, 16,384 tokens a slot whatever the context, planned 2 here.
+        assert_eq!(slots(16_384), 2);
+        assert_eq!(slots(32_768), 2);
+        assert!(slots(4_096) >= 4, "{}", slots(4_096));
     }
 
     /// The hybrid MoE target's KV floor at 2304 on the 5070 Ti: the measured per-chat peak for
