@@ -17,6 +17,9 @@ anyhow = "1"
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 chrono = { version = "0.4", features = ["serde"] }
+# Mail's charsets (ledger::mail), by their WHATWG labels; in the lock already (lopdf's, through
+# pdf-extract).
+encoding_rs = "0.8"
 # Free bytes of the data volume for the document cache's default budget; in the lock already (larch-task).
 fs2 = "0.4"
 getrandom = "0.3"

@@ -665,5 +665,7 @@ where
     }
 }
 
+pub mod mail;
+
 #[cfg(test)]
 mod tests;
