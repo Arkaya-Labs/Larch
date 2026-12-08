@@ -3350,6 +3350,28 @@ mod tests {
         assert_eq!(prompt(json!({"reasoning_effort": "high"})), on);
     }
 
+    /// A prompt that ends with the template's generation prompt, thinking on or off, has its chat
+    /// history's length as its history end, however the client rendered it: a raw completion of
+    /// a rendered chat then saves a hybrid's checkpoint where its next turn can load it. Any other
+    /// prompt has none.
+    #[test]
+    fn a_rendered_prompt_has_its_history_end() {
+        let (larch, _) = tiny_model(larch_model::Arch::Llama);
+        let rt = &larch.runtime;
+        let user = [ToolMessage {
+            role: "user".into(),
+            content: "hi there".into(),
+            ..ToolMessage::default()
+        }];
+        for thinking in [None, Some(false)] {
+            let prompt = rt.encode_messages(&user, &[], thinking).unwrap();
+            let end = rt.history_len(&user, &[], thinking, &prompt);
+            assert!(end > 0 && (end as usize) < prompt.len(), "{thinking:?}");
+            assert_eq!(rt.history_end(&prompt), end, "{thinking:?}");
+        }
+        assert_eq!(rt.history_end(&rt.tokenizer.encode("hi there", false)), 0);
+    }
+
     #[test]
     fn a_completion_streams_the_think_block_its_prompt_opens() {
         let (larch, tokenizer) =
