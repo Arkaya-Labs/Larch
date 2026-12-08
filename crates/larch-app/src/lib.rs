@@ -3,6 +3,7 @@
 
 pub mod connections;
 pub mod contract;
+mod dashboard;
 mod faster;
 pub mod handoff;
 mod hf;
@@ -85,6 +86,8 @@ pub enum Event {
     Allowed(FolderAllowed),
     /// `mcp:status`.
     Mcp(McpChanged),
+    /// `dashboard:refresh`.
+    Dashboard(DashboardRefresh),
 }
 
 impl Event {
@@ -104,6 +107,7 @@ impl Event {
             Event::FasterFailed(_) => "faster:failed".into(),
             Event::Allowed(_) => "code:allowed".into(),
             Event::Mcp(_) => "mcp:status".into(),
+            Event::Dashboard(_) => "dashboard:refresh".into(),
         }
     }
 
@@ -123,6 +127,7 @@ impl Event {
             Event::FasterFailed(f) => serde_json::to_value(f),
             Event::Allowed(a) => serde_json::to_value(a),
             Event::Mcp(m) => serde_json::to_value(m),
+            Event::Dashboard(d) => serde_json::to_value(d),
         }
         .expect("contract types serialize")
     }
@@ -303,6 +308,10 @@ struct Inner {
     names: Mutex<Names>,
     /// The MCP servers the user installed (`<data>/mcp.json`); their tools join each new chat.
     mcp: mcp::Hub,
+    /// The dashboard's refresh job and the lock its sources' list is edited under
+    /// (`dashboard.rs`). Its own lock, not the state's: unload stops the job while holding the
+    /// state.
+    dashboard: dashboard::Slot,
     /// Dropped with the app, which stops its idle pin watch (`watch_idle_pins`).
     _idle_watch: mpsc::Sender<()>,
 }
@@ -426,8 +435,13 @@ struct Loaded {
 impl State {
     /// Closes every chat (their transcripts stay) and hands back the engine for the caller to drop;
     /// refused while a model loads, a reply is being written, or a stopped one or a chat's naming
-    /// still holds the engine past `STOPPING`.
-    fn unload(&mut self, names: &Mutex<Names>) -> Result<Option<Loaded>, String> {
+    /// still holds the engine past `STOPPING`; a dashboard refresh is stopped, and refuses it
+    /// likewise while it still holds the engine.
+    fn unload(
+        &mut self,
+        names: &Mutex<Names>,
+        dashboard: &dashboard::Slot,
+    ) -> Result<Option<Loaded>, String> {
         if self.loading {
             return Err("A model is already loading.".into());
         }
@@ -446,6 +460,10 @@ impl State {
         if !stop_naming(names, STOPPING) {
             return Err("The chats being named are still ending: try again in a moment.".into());
         }
+        // A refresh holds a clone of the engine; what it stored stays.
+        if !dashboard.stop(STOPPING) {
+            return Err("The dashboard refresh is still ending: try again in a moment.".into());
+        }
         // A capture never outlives its engine: each closing agent joins its own, cancelled
         // here first, so no stream holds the old engine while the next one loads.
         memory::capture::cancel_all();
@@ -461,8 +479,9 @@ impl State {
         &mut self,
         tasks: &mut Option<task::Hosted>,
         names: &Mutex<Names>,
+        dashboard: &dashboard::Slot,
     ) -> Result<(Option<Loaded>, bool), String> {
-        let old = self.unload(names)?;
+        let old = self.unload(names, dashboard)?;
         match unhost(tasks) {
             Ok(hosted) => Ok((old, hosted)),
             Err(e) => {
@@ -758,6 +777,7 @@ impl App {
                 projector_errors: Mutex::default(),
                 names: Mutex::default(),
                 mcp,
+                dashboard: dashboard::Slot::default(),
                 _idle_watch: idle_watch,
             }),
         };
@@ -921,7 +941,8 @@ impl App {
         }
         if in_use(&st) {
             // The engine maps the file, and Windows refuses to delete a mapped file: shut it down first.
-            let (old, hosted) = st.unload_hosted(&mut tasks, &self.inner.names)?;
+            let (old, hosted) =
+                st.unload_hosted(&mut tasks, &self.inner.names, &self.inner.dashboard)?;
             drop(st);
             drop(old);
             (self.inner.emit)(Event::Health(Health::Empty));
@@ -1092,7 +1113,8 @@ impl App {
         let mut tasks = self.inner.tasks();
         let (old, hosted) = {
             let mut st = self.inner.ready()?;
-            let (old, hosted) = st.unload_hosted(&mut tasks, &self.inner.names)?;
+            let (old, hosted) =
+                st.unload_hosted(&mut tasks, &self.inner.names, &self.inner.dashboard)?;
             st.loading = true;
             (old, hosted)
         };
