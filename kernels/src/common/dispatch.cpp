@@ -372,6 +372,18 @@ larch_status larch_gelu(larch_stream* s, const larch_tensor* x, const larch_tens
   VV_FORWARD(s, gelu, s, x, out);
 }
 
+larch_status larch_gelu_erf(larch_stream* s, const larch_tensor* x, const larch_tensor* out) {
+  if (s && !s->ops->gelu_erf)
+    return unsupported("gelu_erf", s, NO_OP, [&](const cpu::sizer& b) { cpu::check_gelu(b, x, out); });
+  VV_FORWARD(s, gelu_erf, s, x, out);
+}
+
+larch_status larch_to_f16(larch_stream* s, const larch_tensor* x_f32, const larch_tensor* out) {
+  if (s && !s->ops->to_f16)
+    return unsupported("to_f16", s, NO_OP, [&](const cpu::sizer& b) { cpu::check_to_f16(b, x_f32, out); });
+  VV_FORWARD(s, to_f16, s, x_f32, out);
+}
+
 larch_status larch_add(larch_stream* s, const larch_tensor* a_f32, const larch_tensor* b_f16,
                          const larch_tensor* out) {
   VV_FORWARD(s, add, s, a_f32, b_f16, out);
