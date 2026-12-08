@@ -19,7 +19,7 @@ use gpui::{
 use larch_app::contract::Health;
 
 use crate::dashboard_model::{
-    FIRST_RUN, Figure, MONTHS, Month, Panel, Row, SourceRow, State, Status, Stop, View, apps,
+    FIRST_RUN, Figure, MONTHS, Month, Panel, Row, SourceRow, State, Status, Stop, View,
 };
 use crate::theme::{Theme, fade};
 use crate::ui::{Btn, Ecl, Page, bar, button, card, eyebrow, mono, serif, shadow, tag, u};
@@ -764,7 +764,7 @@ fn status_line(st: &Status, th: &Theme, cx: &mut Context<Ecl>) -> Div {
 /// apps with a link to Tools.
 fn added(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
     let list = s.dashboard.sources();
-    let connected = apps(&s.mcp.servers);
+    let connected = s.dashboard.apps(&s.mcp.servers);
     card(th)
         .gap(u(6.))
         .child(eyebrow(th, format!("Read from · {}", list.len())).pb(u(6.)))
@@ -799,7 +799,22 @@ fn added(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
         .when(connected.is_empty(), |d| {
             d.child(quiet(th, "No connected apps are turned on."))
         })
-        .children(connected.into_iter().map(|a| quiet(th, &a)))
+        .children(connected.into_iter().map(|a| {
+            div()
+                .flex()
+                .items_center()
+                .gap(u(12.))
+                .child(div().flex_1().min_w_0().child(quiet(th, &a.label)))
+                .when_some(a.add, |d, id| {
+                    d.child(div().px(u(14.)).child(button(
+                        th,
+                        format!("dash-add-app-{id}"),
+                        "Add",
+                        Btn::Ghost,
+                        cx.listener(move |s, _, _, cx| add_app(s, id.clone(), cx)),
+                    )))
+                })
+        }))
         .child(div().flex().px(u(14.)).pt(u(4.)).child(button(
             th,
             "dash-tools",
@@ -978,6 +993,16 @@ fn add(s: &mut Ecl, mail: bool, cx: &mut Context<Ecl>) {
             );
         },
         cx,
+    );
+}
+
+/// Adds the connected app whose MCP server is `id` as a source; the core says why when it
+/// cannot (a tool not labelled read-only, an app it does not know how to read).
+fn add_app(s: &mut Ecl, id: String, cx: &mut Context<Ecl>) {
+    s.call(
+        cx,
+        move |c| c.dashboard_add_connection(&id),
+        |s, v, _| s.dashboard.set_sources(v),
     );
 }
 

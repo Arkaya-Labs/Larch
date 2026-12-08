@@ -1104,3 +1104,55 @@ fn homes_month_card_says_why_a_month_failed_and_links_land_on_their_stop() {
     model.go_to(d(2025, 1, 1), None);
     assert_eq!(model.title().as_deref(), Some("November 2026"));
 }
+
+#[test]
+fn a_connected_trusted_app_not_added_yet_can_be_added() {
+    let server = |id: &str, status: &str, enabled: bool, trusted: bool| {
+        larch_app::contract::McpServerStatus {
+            id: id.into(),
+            name: format!("App {id}"),
+            source: "com.example/notes".into(),
+            transport: larch_agent::mcp::client::Transport::Http {
+                url: "https://notes.example/mcp".into(),
+                headers: BTreeMap::new(),
+            },
+            enabled,
+            trusted,
+            status: status.into(),
+            tools: Vec::new(),
+            error: None,
+            signed_in: true,
+            can_sign_in: true,
+            signing: false,
+        }
+    };
+    let servers = [
+        server("a", "connected", true, true),
+        server("b", "connected", true, false),
+        server("c", "connected", true, true),
+        server("d", "needs-sign-in", true, true),
+        server("e", "connected", false, true),
+    ];
+    let mut m = Model::default();
+    m.set_sources(vec![DashboardSource {
+        id: "s1".into(),
+        kind: DashboardSourceKind::Connection,
+        path: "c".into(),
+        connection: None,
+    }]);
+    let got: Vec<(String, Option<String>)> = (m.apps(&servers).into_iter())
+        .map(|a| (a.label, a.add))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("App a · connected".to_owned(), Some("a".to_owned())),
+            (
+                "App b · connected · trust it in tasks to read it here".to_owned(),
+                None
+            ),
+            ("App c · connected · added".to_owned(), None),
+            ("App d · needs sign-in".to_owned(), None),
+        ]
+    );
+}

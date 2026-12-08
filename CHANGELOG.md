@@ -7,8 +7,8 @@ before 1.0, a minor version can change interfaces and file formats.
 
 ### App
 - **Dashboard** (preview): a month of your money from the statements, bills, receipts, pay slips
-  and mail you add: folders of PDF, text and Markdown files, and `.eml` and `.mbox` mail exports.
-  Spending by category, income, subscriptions, bills due in 30
+  and mail you add: folders of PDF, text and Markdown files, `.eml` and `.mbox` mail exports, and
+  Notion through **Connect an app**. Spending by category, income, subscriptions, bills due in 30
   days, price changes and renewals, and every figure opens the lines it came from. The model reads
   with no tools, and a number is kept only where Larch finds it on the line the model cited. It
   runs on the loaded model while the app is open. See [Dashboard](docs/dashboard.md).

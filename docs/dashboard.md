@@ -29,7 +29,7 @@ always leave the engine one slot for a chat.
 |---|---|
 | **Add a folder** | Its `.pdf`, `.md` and `.txt` files, subfolders included. Mail files in the folder are not read; add them as a mail export |
 | **Add a mail export** | One saved message (`.eml`) or mailbox (`.mbox`) per add, as your mail app exports it. No sign-in |
-| A connected app | **Not yet from the page.** Larch's core can read an app connected under **Tools > Connect an app** (Notion today) that is on, signed in and trusted in tasks: each refresh lists its items from the last 90 days, at most 50, and reads each one through the two tools the app labels read-only. The Dashboard lists the apps turned on but has no button to add one as a source yet. See [Privacy](privacy.md) |
+| A connected app | An app connected under **Tools > Connect an app** (Notion today) that is on, signed in and trusted in tasks: **Add** beside it under **Connected apps**. Each refresh lists its items from the last 90 days, at most 50, and reads each one through the two tools the app labels read-only. See [Privacy](privacy.md) |
 
 A PDF with no text (a scan, or a locked or damaged file) and a text file over 1 MB are not read;
 the page lists them under **What was read** as **Could not be read**, and the next refresh tries
@@ -93,8 +93,7 @@ for its total, or a running balance. Open the figure's sources when a total look
   loaded model. Nothing reads your documents while the app is closed.
 - **One mail file per add**, and a folder's mail files are not read with it.
 - **No scans.** A PDF without a text layer is listed as not read.
-- **Connected apps:** not addable from the page yet; the core reads Notion only, its last 90 days, at
-  most 50 items a refresh.
+- **Connected apps:** Notion only, its last 90 days, at most 50 items a refresh.
 - **The model can be wrong.** See the accuracy below and check the sources behind a figure you act
   on.
 

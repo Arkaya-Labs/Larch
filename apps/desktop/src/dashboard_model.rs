@@ -1229,22 +1229,45 @@ pub fn counts(p: &DashboardProgress) -> String {
     parts.join(", ")
 }
 
-/// The connected apps the page lists: those turned on, each with how it is, "Bank feed ·
-/// connected".
-pub fn apps(servers: &[McpServerStatus]) -> Vec<String> {
-    (servers.iter())
-        .filter(|s| s.enabled)
-        .map(|s| {
-            let how = match s.status.as_str() {
-                "connected" => "connected",
-                "connecting" => "connecting",
-                "needs-sign-in" => "needs sign-in",
-                "error" => "not working",
-                _ => "off",
-            };
-            format!("{} · {how}", clean(&s.name))
-        })
-        .collect()
+/// A connected app as the page lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectedApp {
+    /// How it is, in words: "Bank feed · connected".
+    pub label: String,
+    /// Its server id, when it can be added as a source: connected, trusted in tasks and not
+    /// added yet. The core checks the rest (two read-only tools to list and read its items, and
+    /// an app the dashboard knows how to read) and says why when it cannot.
+    pub add: Option<String>,
+}
+
+impl Model {
+    /// The connected apps the page lists: those turned on, each with how it is and, for one it
+    /// can read, its id to add it by.
+    pub fn apps(&self, servers: &[McpServerStatus]) -> Vec<ConnectedApp> {
+        let added = |id: &str| {
+            (self.sources.iter().flatten())
+                .any(|s| s.kind == DashboardSourceKind::Connection && s.path == id)
+        };
+        (servers.iter())
+            .filter(|s| s.enabled)
+            .map(|s| {
+                let connected = s.status == "connected";
+                let how = match s.status.as_str() {
+                    _ if connected && !s.trusted => "connected · trust it in tasks to read it here",
+                    _ if connected && added(&s.id) => "connected · added",
+                    "connected" => "connected",
+                    "connecting" => "connecting",
+                    "needs-sign-in" => "needs sign-in",
+                    "error" => "not working",
+                    _ => "off",
+                };
+                ConnectedApp {
+                    label: format!("{} · {how}", clean(&s.name)),
+                    add: (connected && s.trusted && !added(&s.id)).then(|| s.id.clone()),
+                }
+            })
+            .collect()
+    }
 }
 
 /// "November 2026".
