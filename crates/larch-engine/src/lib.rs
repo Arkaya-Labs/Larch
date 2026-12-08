@@ -114,6 +114,9 @@ pub mod invalid {
     /// its blocks went with the pool, but the file is good, so import it again; not a bad file,
     /// as [`PIN_CHANGED`] is. Told once, to the import's next step.
     pub const IMPORT_TORN: u16 = 31;
+    /// With `EngineError::Internal`: the SSD refused a write of the request's history pages (a full
+    /// or failing disk), and the pages it held there are gone. That request ends; the others go on.
+    pub const PAGE_FILE: u16 = 0x200;
 }
 
 /// Tokens of room the documents plan leaves beside a pinned document for the whole next turn: the
@@ -1576,6 +1579,9 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
     // Bounded by the file: a crafted header's unused tensors may claim any size, and the plan's
     // sums below are plain additions.
     let mtp_weights = mtp.then(|| Transformer::nextn_bytes(&header, &c).min(len));
+    // Where a long sequence's history pages may go to the SSD, the pool keeps only its first and
+    // newest pages, so the plan prices that (`engine::pool_context`) rather than a whole context.
+    let page_spec = Transformer::page_spec_of(&header, &c, sched::BLOCK_TOKENS as u32)?;
     let block_experts = mtp_weights.map_or(0, |w| {
         let n = c.n_layers;
         (["gate", "up", "down"].iter())
@@ -1613,6 +1619,11 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
         let kv = engine::kv_dtype(s, kv_want, &c).map_err(|e| LoadError::Backend(e.code()))?;
         // The effective max_context and fraction, as the fit after the load sees them.
         let (max_context, fraction) = *budget.lock().expect("load budget");
+        // What the pool keeps of one sequence of `max_context`, as `Loaded::load`'s fit counts it.
+        let paging = engine::pages_on(page_spec, before.backend, kv, drafter.is_some() || mtp);
+        let pool_context = engine::pool_context(paging, max_context, rows);
+        // The page store's buffers beside the pool, as `Loaded::load`'s fit adds them to its scratch.
+        let page_store = fit::page_store_bytes(paging, &c, kv, before.vram_free, max_context);
         // The most state slots a hybrid gets (`Loaded::load` sets it); the plan gives what fits.
         let cap = seqs.load(Ordering::Relaxed);
         // What a load of `rows` rows and `draft_seats` draft caches plans with; without
@@ -1624,7 +1635,7 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                 _ => (drafter.as_ref(), mtp_weights, (checks, spares[seats])),
             };
             let guess = (drafter, mtp_weights, checks, spares);
-            row_terms(
+            let t = row_terms(
                 &header,
                 &c,
                 moe,
@@ -1634,7 +1645,11 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                 rows,
                 draft_seats,
                 guess,
-            )
+            )?;
+            Ok::<_, LoadError>(RowTerms {
+                scratch: t.scratch + page_store,
+                ..t
+            })
         };
         // `cap` is the startup max_batch_seqs, capped at 8 (above DRAFT_SEATS): the engine's seats.
         // A cell, so a drafter's smaller attempts below re-plan through the same closures.
@@ -1689,7 +1704,7 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
         // after the load counts it, so a plan the check refuses is not loaded first.
         let layers_for = |slots: u32, swing: u64| {
             let (reserve, bytes) = (reserve(slots) + swing, t.get().bytes);
-            let (ctx, f) = (max_context, fraction);
+            let (ctx, f) = (pool_context, fraction);
             fit::host_expert_layers_with_pool(
                 &before,
                 bytes,
@@ -1707,7 +1722,7 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
         // layer moved for it: the slots past the floor then keep that room, so a second slot never
         // spends it, and the check after the load keeps it ([`pool_checked`]).
         let covers = |n: u32, swing: u64| {
-            let (ctx, f, bytes) = (max_context, fraction, t.get().bytes);
+            let (ctx, f, bytes) = (pool_context, fraction, t.get().bytes);
             let with = reserve(floor) + swing + pool.get();
             let fits = |k| k <= n;
             pool.get() > 0
@@ -1728,7 +1743,7 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                 let ctx = fit::seat_context(
                     &before,
                     c.arch.hybrid(),
-                    max_context,
+                    pool_context,
                     window,
                     s,
                     priced_from,
@@ -1793,7 +1808,7 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                 let ctx = fit::seat_context(
                     &before,
                     c.arch.hybrid(),
-                    max_context,
+                    pool_context,
                     window,
                     slots,
                     priced_from,
@@ -2116,7 +2131,7 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                     &hist.counts,
                     m,
                     &c,
-                    max_context,
+                    pool_context,
                     fraction,
                     reserve,
                     charge,

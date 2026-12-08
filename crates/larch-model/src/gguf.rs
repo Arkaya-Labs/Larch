@@ -547,7 +547,7 @@ pub fn read_rows(file: &File, at: u64, row: u64, ids: &[u64], out: &mut [u8]) ->
 const ROW_READERS: usize = 32;
 
 /// Fills `buf` from byte `at` of `file` without moving a cursor another reader shares.
-fn read_exact_at(file: &File, at: u64, buf: &mut [u8]) -> io::Result<()> {
+pub(crate) fn read_exact_at(file: &File, at: u64, buf: &mut [u8]) -> io::Result<()> {
     #[cfg(unix)]
     {
         std::os::unix::fs::FileExt::read_exact_at(file, buf, at)
@@ -559,6 +559,30 @@ fn read_exact_at(file: &File, at: u64, buf: &mut [u8]) -> io::Result<()> {
             match std::os::windows::fs::FileExt::seek_read(file, buf, at)? {
                 0 => return Err(io::ErrorKind::UnexpectedEof.into()),
                 n => (at, buf) = (at + n as u64, &mut buf[n..]),
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (file, at, buf);
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// Writes all of `buf` at byte `at` of `file` without moving a cursor another thread shares.
+pub(crate) fn write_all_at(file: &File, at: u64, buf: &[u8]) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::FileExt::write_all_at(file, buf, at)
+    }
+    #[cfg(windows)]
+    {
+        let (mut at, mut buf) = (at, buf);
+        while !buf.is_empty() {
+            match std::os::windows::fs::FileExt::seek_write(file, buf, at)? {
+                0 => return Err(io::ErrorKind::WriteZero.into()),
+                n => (at, buf) = (at + n as u64, &buf[n..]),
             }
         }
         Ok(())

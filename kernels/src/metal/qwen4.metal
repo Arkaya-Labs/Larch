@@ -204,13 +204,15 @@ kernel void vv_qsa_score(bytes_in iq [[buffer(0)]], bytes_in pooled [[buffer(1)]
   uint seq;
   int p;
   if (!qsa_row(start, lens, a, r, seq, p)) return;
-  const uint nb = uint(p + 1) / a.block, b = tg.y * nt + tid;
+  // At most the blocks the table holds: a longer row is malformed (the CPU reference refuses it), and this keeps its
+  // reads and score writes in bounds.
+  const uint nb = min(uint(p + 1) / a.block, a.max_nb), b = tg.y * nt + tid;
   if (nb <= a.top || tg.y * nt >= nb) return;  // the whole threadgroup
   device const half* qrow = (device const half*)(iq + u64(r) * a.iq_rs);
   for (uint i = tid; i < a.ih * a.ihd; i += nt) qs[i] = qrow[i];
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (b >= nb) return;
-  const u64 slot = qsa_slot(table, a, seq, b * a.block + a.block - 1);
+  const u64 slot = qsa_slot(table, a, seq, b * a.key_mul + a.key_add);
   device const half* key = (device const half*)(pooled + slot * a.pooled_rs);
   float s = 0;
   for (uint h = 0; h < a.ih; ++h) {
@@ -224,7 +226,7 @@ kernel void vv_qsa_score(bytes_in iq [[buffer(0)]], bytes_in pooled [[buffer(1)]
 /// qsa_select: threadgroup a sparse row (row0 + the threadgroup's): of vv_qsa_score's scores, the top-th largest by a
 /// radix select over their bits, 8 bits a pass, then the picked blocks in ascending order, ties to the lower block, and
 /// with has_sel the same picks as bits of the row's sel words (bit b % 32 of word b / 32, every word to the one holding
-/// block nb - 1). Dense rows and padding pick nothing.
+/// block nb - 1). Dense rows and padding pick nothing, unless fill (larch_qsa_select's -1 padding).
 kernel void vv_qsa_select(bytes_in start [[buffer(0)]], bytes_in lens [[buffer(1)]], device float* scores [[buffer(2)]],
                           device int* picked [[buffer(3)]], device uint* sel [[buffer(4)]],
                           constant qsa_args& a [[buffer(5)]],
@@ -236,9 +238,16 @@ kernel void vv_qsa_select(bytes_in start [[buffer(0)]], bytes_in lens [[buffer(1
   const uint r = a.row0 + tg, nt = QSA_THREADS, nsg = QSA_THREADS / 32;
   uint seq;
   int p;
-  if (!qsa_row(start, lens, a, r, seq, p)) return;
-  const uint nb = uint(p + 1) / a.block;
-  if (nb <= a.top) return;
+  device int* row_picked = picked + u64(a.pick_row0 + tg) * a.picks_stride;
+  if (!qsa_row(start, lens, a, r, seq, p)) {  // padding: with fill, no picks
+    for (uint i = tid; a.fill && i < a.top; i += nt) row_picked[i] = -1;
+    return;
+  }
+  const uint nb = min(uint(p + 1) / a.block, a.max_nb);  // vv_qsa_score's bound
+  if (nb <= a.top) {  // dense: with fill, every block, then -1
+    for (uint i = tid; a.fill && i < a.top; i += nt) row_picked[i] = i < nb ? int(i) : -1;
+    return;
+  }
   device float* sc = scores + u64(tg) * a.max_nb;
   if (tid == 0) s_prefix = 0, s_left = a.top;
   uint mask = 0;
@@ -263,7 +272,6 @@ kernel void vv_qsa_select(bytes_in start [[buffer(0)]], bytes_in lens [[buffer(1
   }
   const uint t = s_prefix, ties = s_left;  // of the blocks whose score is t, the first `ties` are picked
   uint ties_before = 0, out_before = 0;
-  device int* row_picked = picked + u64(tg) * a.top;
   for (uint b0 = 0; b0 < nb; b0 += nt) {
     const uint b = b0 + tid;
     const uint key = b < nb ? as_type<uint>(sc[b]) : 0;

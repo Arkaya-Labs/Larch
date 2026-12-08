@@ -732,6 +732,37 @@ larch_status larch_qsa_attn(larch_stream*, const larch_tensor* q, const larch_te
                               const larch_tensor* q_start_pos_or_null, const larch_tensor* lens_i32, uint32_t block,
                               uint32_t top_blocks, float scale, const larch_tensor* out);
 
+/* larch_qsa_attn in two steps, so a sequence's K and V pages need not all be in the pool: larch_qsa_select picks the
+ * blocks, the caller puts each picked block's positions anywhere in the pool, and larch_qsa_attn_located attends to
+ * them there. Rows, lens and q_start_pos_or_null are larch_qsa_attn's; a row at p has nb = (p + 1) / block complete
+ * blocks.
+ *
+ * The index plane: a larch_kv_pool of f16 whose position b of a sequence, through plane_table_i32 (i32 [seqs, max
+ * plane blocks], larch_kv_pool's slot rule), holds the pooled key of block b in k of head `head` (v is not read). It
+ * holds only the pooled keys, so it can stay whole while the sequence's pages do not; larch_qsa_write fills it (raw =
+ * the pooled keys, block 1, a row's plane slot where its position ends a block, else -1).
+ *
+ * larch_qsa_select: picks_i32 (i32 [rows, top_blocks]) row r = 0 .. nb - 1 when nb <= top_blocks, else the
+ * top_blocks blocks b < nb of highest score, ties to the lower b, in ascending order; then -1 to the row's end. A
+ * padding row (decode form, len 0) is all -1. score(b) is larch_qsa_attn's, over block b's key in the plane: so with
+ * the same keys, the picks are the blocks larch_qsa_attn attends to. iq: as larch_qsa_attn's, its index head_dim the
+ * plane's.
+ *
+ * larch_qsa_attn_located: row r attends to the positions at slots located[r, i] .. located[r, i] + block - 1 for each
+ * i in order while located[r, i] >= 0, then to positions nb block .. p through the block table, as larch_qsa_attn
+ * sums its positions in order: the same result as larch_qsa_attn where located[r] holds, in order, the slots now
+ * holding the blocks it picks. located_i32: i32 [rows, top_blocks]; per row exactly min(nb, top_blocks) entries >= 0,
+ * first, each a multiple of block below the pool's n_blocks * block_tokens; the rest -1. The pool is f16, its
+ * block_tokens a multiple of block. A padding row (decode form, len 0) has no entry >= 0 and gives zeros. */
+larch_status larch_qsa_select(larch_stream*, const larch_tensor* iq, const larch_kv_pool* plane, uint32_t head,
+                                const larch_tensor* plane_table_i32, const larch_tensor* q_start_pos_or_null,
+                                const larch_tensor* lens_i32, uint32_t block, uint32_t top_blocks,
+                                const larch_tensor* picks_i32);
+larch_status larch_qsa_attn_located(larch_stream*, const larch_tensor* q, const larch_kv_pool* pool,
+                                      const larch_tensor* located_i32, const larch_tensor* block_table_i32,
+                                      const larch_tensor* q_start_pos_or_null, const larch_tensor* lens_i32,
+                                      uint32_t block, uint32_t top_blocks, float scale, const larch_tensor* out);
+
 /* ABI 7: Inkling 2 (inkling2_loop, llama.cpp's src/models/inkling2.cpp and inkling2-loop.cpp). The CPU devices have
  * them all; a GPU backend may lack any and answer a valid call UNSUPPORTED. Each states its f32 steps in ggml's order,
  * which the CPU reference keeps (its sums in double). */

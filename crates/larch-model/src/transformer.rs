@@ -28,6 +28,8 @@ use crate::{
     Arch, EmbedRun, Model, ModelConfig, MoeCfg, RouterDeltas, StateBatch, StepBatch, Taps,
 };
 
+#[path = "qsa_pages.rs"]
+mod qsa_pages;
 #[path = "qwen35.rs"]
 mod qwen35;
 #[path = "qwen35_mtp.rs"]
@@ -37,6 +39,7 @@ mod qwen4;
 #[path = "store.rs"]
 mod store;
 
+pub use qsa_pages::{PageStats, QsaPages};
 pub use qwen35_mtp::{MTP_GUESSES, MtpCache, MtpDrafter};
 pub use store::StoreStats;
 
@@ -4413,7 +4416,13 @@ impl Model for Transformer {
     }
 
     fn step_status(&self) -> Result<(), KError> {
-        self.store_status()
+        self.store_status()?;
+        // A history page the answering thread could not read left its route's slot unfilled.
+        let pages = self
+            .q4
+            .as_ref()
+            .and_then(|q| q.qsa.as_ref()?.pages.as_ref());
+        pages.map_or(Ok(()), qsa_pages::Pages::status)
     }
 
     fn run_host(&self, s: &Stream, tag: u64, live: u32) -> Result<(), KError> {
@@ -4548,6 +4557,76 @@ impl Model for Transformer {
             Some(_) => self.host_rows_q4(s, rows),
             None => Ok(()),
         }
+    }
+
+    fn page_spec(&self, block_tokens: u32) -> Option<crate::PageSpec> {
+        let pages = self
+            .q4
+            .as_ref()
+            .and_then(|q| q.qsa.as_ref()?.pages.as_ref());
+        let row = DType::F16.bytes(u64::from(self.cfg.n_kv_heads) * u64::from(self.cfg.head_dim));
+        pages.and_then(|p| p.spec(block_tokens, row))
+    }
+
+    fn sync_pages(
+        &mut self,
+        s: &Stream,
+        pool: &KvPool,
+        step: &crate::PageStep,
+    ) -> Result<bool, KError> {
+        let pages = self
+            .q4
+            .as_mut()
+            .and_then(|q| q.qsa.as_mut()?.pages.as_mut());
+        match pages {
+            Some(p) => p.sync(s, pool, step),
+            None if step.outs.is_empty() && step.cache.is_empty() && step.plane.is_empty() => {
+                Ok(true)
+            }
+            None => Err(KError::Unsupported),
+        }
+    }
+}
+
+impl Transformer {
+    /// [`Model::page_spec`] of the model in `g` before it loads, for a load's plan: None where its
+    /// history pages cannot leave the pool.
+    pub fn page_spec_of(
+        g: &Gguf,
+        c: &ModelConfig,
+        block_tokens: u32,
+    ) -> Result<Option<crate::PageSpec>, LoadError> {
+        qwen4::page_spec_of(g, c, block_tokens)
+    }
+
+    /// Qwen 4's history pages on the SSD from now on, in place of what `LARCH_QSA_PAGES` set at load
+    /// (`None` turns them off), before a scheduler asks for [`Model::page_spec`]: a store that holds
+    /// pages drops them, and its page file. Any other model ignores it.
+    pub fn set_qsa_pages(&mut self, pages: Option<QsaPages>) {
+        if let Some(sp) = self.q4.as_mut().and_then(|q| q.qsa.as_mut()) {
+            sp.set_pages(pages);
+        }
+    }
+
+    /// Empties the history pages' file, so every later read of a page comes back short: a test's
+    /// stand-in for an SSD that fails a read. Debug builds only.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn empty_qsa_page_file(&self) -> std::io::Result<()> {
+        let pages = self
+            .q4
+            .as_ref()
+            .and_then(|q| q.qsa.as_ref()?.pages.as_ref());
+        pages.map_or(Ok(()), qsa_pages::Pages::empty_file)
+    }
+
+    /// The history pages' fetch-step counts since they started; `None` while they are off.
+    pub fn qsa_page_stats(&self) -> Option<PageStats> {
+        let pages = self
+            .q4
+            .as_ref()
+            .and_then(|q| q.qsa.as_ref()?.pages.as_ref());
+        pages.and_then(qsa_pages::Pages::stats)
     }
 }
 
