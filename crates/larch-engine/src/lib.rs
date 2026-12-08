@@ -1964,12 +1964,16 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
         // The SSD expert store in place of host layers and the expert cache: one load at no host
         // layer, the kept experts the profile's most picked where it has counts, and the check after
         // the load as a whole-layer load's at no host layer. A hand-set host layer count wins.
-        // Unset, Qwen 4 on Metal takes it ([`store_default`]), and a default store that does not
-        // fit gives way to the loads below.
+        // Unset, Qwen 4 on Metal takes it where whole layers cannot seat every chat
+        // ([`store_default`]), and a default store that does not load gives way to the loads below.
         // ponytail: the plan before the load still prices every expert on the device, so the store
         // frees memory for the pool and the drafter only after it; price the store's bytes there
         // when the store becomes the default for a model that does not fit without it.
-        let store = store_ask.unwrap_or_else(|| store_default(c.arch, before.backend));
+        let store = store_ask.unwrap_or_else(|| {
+            let swing = load_check_need(before.backend, hybrid_moe, false, 0);
+            let seats_all = || layers_for(cap.max(1), swing) == 0;
+            store_default(c.arch, before.backend, seats_all)
+        });
         if let (Some(m), Some(share), None) = (moe, store, forced) {
             let attempt = || -> Result<Box<dyn Model>, LoadError> {
                 // The profile beside the model (or a shipped one), which the store also records
@@ -2062,9 +2066,15 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                     .map_err(|r| r.0)
             };
             match attempt() {
-                // The store's memory is free again: the loads below check what is left.
+                // The store's memory is free again: the loads below check what is left. A default
+                // store gives way on any failure (its reader, link or profile too): nobody asked
+                // for it, and the loads below fail on their own where the fault is not the store's.
                 Err(LoadError::DoesNotFit { need, have }) if store_ask.is_none() => {
                     eprintln!("larch: the expert store does not fit ({need} > {have} bytes)");
+                    tried = true;
+                }
+                Err(e) if store_ask.is_none() => {
+                    eprintln!("larch: the expert store did not load ({e:?}): loading without it");
                     tried = true;
                 }
                 got => return got,
@@ -2374,17 +2384,25 @@ fn store_share(v: Option<&str>) -> Option<Option<f64>> {
     })
 }
 
-/// The store's share where LARCH_EXPERT_STORE is unset, which only Qwen 4 on Metal takes.
-/// On the 24 GB M5 (7 Dec 2026, drafter off, context 4096, with the device check) m18 at 0.8
-/// ran 62.25 tok/s at 4 chats against 45.74 without the store, whose 2 state slots kept chats
-/// waiting, and 30.65 against 31.93 at 1 chat. The hybrid MoE target (q36) ran 9-14% slower with
-/// it at 1, 4 and 8 chats, so it loads without. Revisit with a share that follows free memory.
+/// The store's share where LARCH_EXPERT_STORE is unset, which only Qwen 4 on Metal takes, and
+/// only where whole layers cannot seat every chat. On the 24 GB M5 (7 Dec 2026, drafter off,
+/// context 4096, with the device check) m18 at 0.8 ran 62.25 tok/s at 4 chats against 45.74
+/// without the store, whose 2 state slots kept chats waiting, and 30.65 against 31.93 at 1 chat.
+/// The hybrid MoE target (q36) ran 9-14% slower with it at 1, 4 and 8 chats, so it loads without.
+// ponytail: one share; revisit with a share that follows free memory once a Mac between 24 GB and
+// one that seats every chat is measured.
 const STORE_DEFAULT_SHARE: f64 = 0.8;
 
-/// The store a load of `arch` on `backend` takes where LARCH_EXPERT_STORE is unset.
-fn store_default(arch: larch_model::Arch, backend: larch_kernels::Backend) -> Option<f64> {
+/// The store a load of `arch` on `backend` takes where LARCH_EXPERT_STORE is unset: none where
+/// `seats_all` (the whole model on the device seats every chat), whose store would only cost the
+/// 1-chat loss above.
+fn store_default(
+    arch: larch_model::Arch,
+    backend: larch_kernels::Backend,
+    seats_all: impl FnOnce() -> bool,
+) -> Option<f64> {
     let on = arch == larch_model::Arch::Qwen4 && backend == larch_kernels::Backend::Metal;
-    on.then_some(STORE_DEFAULT_SHARE)
+    (on && !seats_all()).then_some(STORE_DEFAULT_SHARE)
 }
 
 /// The store's kept experts per layer: every one of a layer without routed experts (`routed[i]`
@@ -3921,12 +3939,15 @@ mod tests {
         }
     }
 
-    /// Unset, only Qwen 4 on Metal loads with the store.
+    /// Unset, only Qwen 4 on Metal loads with the store, and only where whole layers cannot seat
+    /// every chat.
     #[test]
     fn only_qwen4_on_metal_takes_the_store_by_default() {
         use larch_kernels::Backend::{Cpu, Cuda, Metal};
         use larch_model::Arch::{Qwen3Moe, Qwen4, Qwen35Moe};
-        assert_eq!(super::store_default(Qwen4, Metal), Some(0.8));
+        assert_eq!(super::store_default(Qwen4, Metal, || false), Some(0.8));
+        // Room for every chat with every expert on the device: no store.
+        assert_eq!(super::store_default(Qwen4, Metal, || true), None);
         for (arch, backend) in [
             (Qwen35Moe, Metal),
             (Qwen3Moe, Metal),
@@ -3934,7 +3955,7 @@ mod tests {
             (Qwen4, Cpu),
         ] {
             assert_eq!(
-                super::store_default(arch, backend),
+                super::store_default(arch, backend, || false),
                 None,
                 "{arch:?} on {backend:?}"
             );
