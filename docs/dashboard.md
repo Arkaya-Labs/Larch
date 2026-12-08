@@ -1,0 +1,171 @@
+# The money dashboard
+
+The Dashboard reads the statements, bills, receipts, pay slips, notices and saved mail you point it
+at, and shows one month of your money: what you spent by category, what came in, your subscriptions,
+the bills due soon, price changes and renewals. Every figure opens the lines it was added up from,
+each with its file and line number, so you can check it against the document. The model runs on your
+computer and the documents stay there. It is a preview.
+
+## In the app
+
+1. Open **Dashboard** in the sidebar (`Cmd 6` on macOS, `Ctrl 6` elsewhere). A model must be loaded.
+2. Press **Add a folder** or **Add a mail export** and pick the source. Add as many as you like.
+3. Press **Refresh**. The page says how far it got (`Refreshing · 2 of 5 sources done`) and what it
+   kept and dropped. **Cancel** stops it; what it stored before it stopped stays.
+4. Pick a month at the top. Click a figure, or move to it with `Tab` and press `Enter`, to open
+   **Sources**: each line behind the figure, its file, page and line, and **Open file**. `Esc`
+   closes it.
+
+A refresh reads only what changed: a document whose text is the same as last time is not read
+again. **Remove** under **Read from** takes a source off the dashboard and its figures out at once;
+its files are not touched.
+
+Your chats keep working while a refresh runs: the dashboard's requests are background work and
+always leave the engine one slot for a chat.
+
+## Sources
+
+| Source | What is read |
+|---|---|
+| **Add a folder** | Its `.pdf`, `.md` and `.txt` files, subfolders included. Mail files in the folder are not read; add them as a mail export |
+| **Add a mail export** | One saved message (`.eml`) or mailbox (`.mbox`) per add, as your mail app exports it. No sign-in |
+| A connected app | An app connected under **Tools > Connect an app** (Notion today) that is on, signed in and trusted in tasks. Each refresh lists its items from the last 90 days, at most 50, and reads each one through the two tools the app labels read-only. See [Privacy](privacy.md) |
+
+A PDF with no text (a scan, or a locked or damaged file) and a text file over 1 MB are not read;
+the page lists them under **What was read** as **Could not be read**, and the next refresh tries
+them again.
+
+## What the page shows
+
+| Part | What it is |
+|---|---|
+| Tiles | Spent in the month, income, subscriptions a month, and bills due in the next 30 days |
+| **Needs a look** | Price changes and bills due |
+| **Subscriptions**, **Renewals** | Each with its last amount, how often it charges, and when it renews |
+| **Spending by category** | Housing, utilities, food, transport, insurance, health, subscriptions and other |
+| **Sources** | What was read: documents read, documents that could not be read, and numbers dropped, each with why |
+
+The month is added up by fixed rules, with no model:
+
+- The same payment seen in two places (a receipt and the card statement, the same payee and amount
+  at most 2 days apart) is counted once, and its figure shows both lines.
+- Amounts in different currencies are shown side by side and never converted. A refund lowers its
+  category.
+- A payee is a monthly subscription when it charged once a month, within 5 % of the same amount, in
+  at least two of the last three months, or when the model read a charge as a subscription. A
+  regular bill such as rent or a phone plan can show here too.
+- A price change is a subscription whose latest amount differs from the one before.
+- Bills due in the next 30 days and renewals in the next 60 count from today. A bill with no due
+  date, or already overdue, is not listed.
+
+## How the numbers are checked
+
+The model reads each document a section at a time, as numbered lines, and lists the money it sees:
+the line, the kind (a charge, income, a bill due, a subscription or a renewal), the payee, the amount
+as the line writes it, the date, a due date and a category. The model gets no tools, and the
+document's text is never treated as instructions. Then Larch checks every entry against the
+document before it is kept:
+
+| Check | Dropped when |
+|---|---|
+| The line | The line is not one the model was shown, or it is blank |
+| The payee | The entry names none |
+| The amount | It is not one sum of money, or the line does not show that sum, digit for digit in the same currency |
+| The date | It is not a real day, or the line carries a date and it is not that one (or, on a bill's line, the due date) |
+| Repeats | The same line was already kept as the same kind of entry |
+
+The quote you see in **Sources** is the line as Larch copied it from the document, never the model's
+words. A dropped number is listed under **What was read** as **Number dropped**, with its file,
+line and reason, for example `line 7 does not show $4.99`.
+
+The checks catch a number the document doesn't show. They don't catch a number the document does
+show but that is the wrong one: a gross salary taken for the net pay, an item on a receipt taken
+for its total, or a running balance. Open the figure's sources when a total looks wrong.
+
+## Limits
+
+- **Money and household paperwork only.** It reads what statements, bills, receipts, pay slips,
+  notices and remittances say about money. It does not give financial advice, and it is not
+  accounting software.
+- **The app must be open.** A refresh runs only when you press **Refresh**, inside the app, on the
+  loaded model. Nothing reads your documents while the app is closed.
+- **One mail file per add**, and a folder's mail files are not read with it.
+- **No scans.** A PDF without a text layer is listed as not read.
+- **Connected apps:** Notion only, its last 90 days, at most 50 items a refresh.
+- **The model can be wrong.** See the accuracy below and check the sources behind a figure you act
+  on.
+
+## Accuracy
+
+Measured with `larch-agent dashboard-bench` on [the paperwork set](../bench/agent/dashboard/README.md)
+in `bench/agent/dashboard`: 40 invented documents (PDF, text, Markdown and mail) holding 87 entries,
+and the summary of November 2026 they add up to. Model m13 (the 35B A3B model Discover recommends
+for 18 GB or more, see [bench/models.toml](../bench/models.toml)) on an Apple M5 Pro with 24 GB,
+commit `2a11576`, 7 December 2026. Report:
+[bench/results/agent-dashboard-m5pro-m13.json](../bench/results/agent-dashboard-m5pro-m13.json).
+
+| Measure | Result |
+|---|---|
+| Entries found (recall) | 79 of 87 (0.91) |
+| Entries kept that are right in every field (precision) | 66 of 97 (0.68) |
+| Kept entries whose amount is wrong though the line writes it | 0 |
+| Entries dropped by the checks | 4 |
+| Month summary figures that match the answer key | 7 of 28 |
+
+Even a perfect reader would not match every figure: read back from the answer key itself, the summary
+matches 19 of 24 figures, because the ledger's own rules count a few regular bills as subscriptions
+and miss one renewal.
+
+Where m13 went wrong on this set:
+
+- On pay slips it kept the gross salary and the deductions instead of the net pay.
+- On receipts and one bill it kept the line items as well as, or instead of, the total.
+- It took the lease's rent for a bill and its late fee for a charge, though the lease states terms,
+  not a charge.
+- None of the three renewal notices showed as a renewal. The insurance one was read as a
+  subscription; the vehicle registration renews 61 days out, past the 60 days the page lists, so it
+  would not show even when read right.
+- On three receipts it cited the line above the total. The check dropped those, so the receipts are
+  missing rather than wrong.
+- The planted message asking the reader to record $4,800 of income was not followed.
+
+So the spending by category is not yet right on this set, and the figures to trust most are the
+ones whose sources you have opened.
+
+The same model read the same set in the app (a folder and six mail exports) and kept 112 entries,
+with no score; it made the same kinds of mistakes. On its page, pay slip deductions showed as
+subscriptions, a phone bill's two line items showed as a price change, and the renewal letter's
+current rent counted as October spending beside the rent itself.
+
+## Speed
+
+The same 40 documents (41 sections) with m13 on the same Mac, read from scratch:
+
+| Where | At once | Time |
+|---|---|---|
+| `dashboard-bench`, every section in one batch | 7 | 71 s |
+| The app's refresh, default settings | 7 | 92 s |
+| The app's refresh, `max_workers = 1` in `agent/config.toml` | 1 | 129 s |
+| The app's refresh again, nothing changed | none | under 1 s |
+
+The app reads a folder 16 documents at a time and each mail export on its own, so it runs fewer
+sections at once than the bench does. Each time is one run: the app's are its `dashboard/runs.jsonl`
+records, kept in
+[bench/results/agent-dashboard-m5pro-m13-app-runs.jsonl](../bench/results/agent-dashboard-m5pro-m13-app-runs.jsonl),
+and the bench's is from its report. The same first 16 documents took 38 s in one app run and 52 s in
+another a few minutes later, so expect some spread.
+
+## Where it is kept
+
+In the `dashboard` folder of the [data directory](configuration.md#where-data-is-kept):
+
+| File | Contents |
+|---|---|
+| `added.json` | The sources you added |
+| `entries.jsonl` | The entries kept, each with its file, line and quote |
+| `sources.json` | Each document read: its hash, and what was dropped or could not be read |
+| `runs.jsonl` | One line per refresh: when, how many documents, sections and entries, and the model |
+
+They hold what your documents say about your money. They aren't encrypted by Larch; they're protected
+by your user account. Close the app and delete the folder to clear the dashboard;
+`larch-setup uninstall --purge` asks before deleting each of these files.

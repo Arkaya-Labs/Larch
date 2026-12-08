@@ -3,6 +3,23 @@
 Notable changes to Larch, newest first. Versions follow [Semantic Versioning](https://semver.org/);
 before 1.0, a minor version can change interfaces and file formats.
 
+## Unreleased
+
+### App
+- **Dashboard** (preview): a month of your money from the statements, bills, receipts, pay slips
+  and mail you add: folders of PDF, text and Markdown files, `.eml` and `.mbox` mail exports, and
+  Notion through **Connect an app**. Spending by category, income, subscriptions, bills due in 30
+  days, price changes and renewals, and every figure opens the lines it came from. The model reads
+  with no tools, and a number is kept only where Larch finds it on the line the model cited. It
+  runs on the loaded model while the app is open. See [Dashboard](docs/dashboard.md).
+- Home's **This month** card shows the month's spending, bills due and price changes.
+- **Tools > Connect an app** installs an app's own MCP server from the MCP registry in one click and
+  opens its sign-in, starting with Notion.
+
+### Agent
+- `larch-agent dashboard-bench` scores the Dashboard's reader on an invented paperwork set with an
+  answer key (`bench/agent/dashboard`).
+
 ## 0.1.1
 
 Larch for Windows, and fixes for the Mac install.

@@ -34,13 +34,18 @@ Larch works with no network once it's installed and has a model:
 1. Download the GGUF files you want while you're online.
 2. Don't use **Research**, **Web**, or remote MCP servers.
 
-Chat, documents, memory, tasks with the web turned off, and `larch serve` all work offline.
+Chat, documents, memory, the Dashboard's folders and mail exports, tasks with the web turned off,
+and `larch serve` all work offline.
 
 ## What's stored on disk
 
 Your data directory ([where it is](configuration.md#where-data-is-kept)) holds chat transcripts,
 agent memory, the document cache and the agent's audit log. They aren't encrypted by Larch; they're
 protected by your user account like your other files. `larch-setup uninstall --purge` deletes them.
+
+The Dashboard keeps what it read from your statements, bills and mail in the `dashboard` folder
+there: each amount with the line of your document it came from. `--purge` asks before deleting each
+of its files; delete the folder yourself to clear it at once.
 
 ## The local server
 
