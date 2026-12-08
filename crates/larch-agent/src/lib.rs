@@ -389,8 +389,9 @@ pub const LEAST_CONTEXT: u32 = 2048;
 /// `load` on `opts`, and if the model does not fit the device, again at half the context each
 /// time, down to `LEAST_CONTEXT`: on a 4 GB GPU, a model past about 1.4 GB fits only with less
 /// than the default's KV beside it. A refusal whose `need` the halving left as it was is not the
-/// context's (the weights or the scratch do not fit), so it ends the tries. The loaded model and
-/// the context it got.
+/// context's (the weights or the scratch do not fit), so it ends the tries. A context left to the
+/// load (`context_floor`) halves with it, never above the context asked. The loaded model and
+/// the context it asked (a load that grew the window says so in its deployment's `ctx_max`).
 pub fn load_fitting<T>(
     mut opts: larch::LoadOptions,
     mut load: impl FnMut(larch::LoadOptions) -> Result<T, larch::LoadError>,
@@ -403,6 +404,7 @@ pub fn load_fitting<T>(
             {
                 needed = Some(need);
                 opts.max_context = (opts.max_context / 2).max(LEAST_CONTEXT);
+                opts.context_floor = (opts.context_floor).map(|f| f.min(opts.max_context));
             }
             got => return got.map(|loaded| (loaded, opts.max_context)),
         }
@@ -2535,6 +2537,22 @@ mod tests {
             Err(weights)
         });
         assert_eq!((got, tried), (Err(weights), vec![8192, 4096]));
+        // A context left to the load halves its floor with it, so the load may still take less.
+        let mut grown = opts.clone();
+        grown.context_floor = Some(grown.max_context);
+        let mut tried = Vec::new();
+        let got = super::load_fitting(grown, |o| {
+            tried.push((o.max_context, o.context_floor));
+            match o.max_context <= 2048 {
+                true => Ok(o.max_context),
+                false => Err(LoadError::DoesNotFit {
+                    need: o.max_context.into(),
+                    have: 2048,
+                }),
+            }
+        });
+        let floors = vec![(8192, Some(8192)), (4096, Some(4096)), (2048, Some(2048))];
+        assert_eq!((got, tried), (Ok((2048, 2048)), floors));
         let mut tries = 0;
         let got = super::load_fitting(opts, |_| -> Result<u32, _> {
             tries += 1;

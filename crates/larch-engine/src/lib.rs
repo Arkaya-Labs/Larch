@@ -7,6 +7,7 @@ mod engine;
 mod fault;
 mod fit;
 pub use fit::DOC_POOL_FRACTION;
+pub use sched::BLOCK_TOKENS;
 pub mod grammar;
 mod guard;
 mod guess;
@@ -317,7 +318,10 @@ pub struct Request {
     /// With `keep_kv` on a model with recurrent layers (Qwen 3.5): the prompt's chat history, which
     /// the session's next prompt repeats (the prompt without its generation prompt). The sequence
     /// parks with its state at this position, so the next turn runs on from there. 0, or a value
-    /// past the prompt, parks the state at the turn's end. Other models ignore it.
+    /// past the prompt, parks the state at the turn's end. A request that parks nothing (no
+    /// `keep_kv`) saves its prompt's checkpoint at the last block boundary up to it rather than
+    /// in its generation prompt, where the conversation's next prompt puts this turn's answer.
+    /// Other models ignore it.
     pub history_end: u32,
     /// When set, each token's `top` holds these ids with their exact full-vocabulary logprobs, in
     /// this order, in place of the most likely ones: System One's label scores. At most

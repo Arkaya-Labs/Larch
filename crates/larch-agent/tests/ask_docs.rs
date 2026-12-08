@@ -2532,8 +2532,8 @@ fn a_worker_whose_retry_fails_has_its_first_turn_logged() {
 
 #[test]
 fn a_retry_that_lost_its_excerpt_counts_as_no_list() {
-    // The session drops the excerpt and the first reply to fit the retry, so the "[]" the worker
-    // gives is about nothing: a worker without a list, not one that found nothing.
+    // The retry does not fit beside the excerpt and the first reply, so it fails (it would be
+    // about nothing without them): a worker without a list, not one that found nothing.
     let tmp = tempfile::tempdir().unwrap();
     let folder = folder(tmp.path(), &[("lease.md", LEASE)]);
     let run = ask(tmp.path(), &folder, "How much is the rent? Forget.");

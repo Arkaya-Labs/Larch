@@ -1946,6 +1946,38 @@ fn links_put_first_the_lines_a_role_names() {
 }
 
 #[test]
+fn links_give_the_last_place_to_the_line_a_found_name_leads_to() {
+    let dir = tempfile::tempdir().unwrap();
+    for text in [
+        "Tomasz Nowak repaired the boiler on 18 June",
+        "Tomasz Nowak's number is 07700 900417",
+        "The boiler pressure should sit at 1.5 bar",
+        "The boiler service is due every October",
+        "The old boiler was put in during 2009",
+        "Bleed the radiators before the boiler service",
+    ] {
+        remember(dir.path(), text, "user", "agent").unwrap();
+    }
+    let question = "How do I contact whoever repaired the boiler?";
+    let number =
+        |hits: &[larch_agent::memory::Hit]| hits.iter().any(|h| h.snippet.contains("07700"));
+    let off = recall_with(dir.path(), question, how(&AUTO, "2024-07-26")).unwrap();
+    assert!(
+        !number(&off),
+        "no word of the question is on its line: {off:?}"
+    );
+    assert_eq!(off.len(), 5, "{off:?}");
+    let on = Recall {
+        links: true,
+        ..how(&AUTO, "2024-07-26")
+    };
+    let on = recall_with(dir.path(), question, on).unwrap();
+    assert!(number(&on), "{on:?}");
+    assert_eq!(on.len(), 5, "{on:?}");
+    assert_eq!(on[..4], off[..4], "only the last place changes: {on:?}");
+}
+
+#[test]
 fn links_keep_a_word_hit_and_list_facts_first_for_a_person_with_many_lines() {
     let dir = tempfile::tempdir().unwrap();
     let memory = dir.path().join("agent/memory");
