@@ -1025,6 +1025,11 @@ pub(crate) struct Weights {
     /// 1 by default (the plan for one chat, the rest from what it leaves), `seqs` when
     /// `max_batch_seqs` was set by hand. Other models ignore it.
     pub(crate) asked: Arc<AtomicU32>,
+    /// Whether `asked` is the engine's automatic seat target ([`Engine`]'s demand switch or its
+    /// default), not `max_batch_seqs` set by hand: an automatic target's slots each keep a seat's
+    /// KV beside them ([`fit::seat_context`] from one slot), so a switch never loads slots whose
+    /// chats would only queue on the pool.
+    pub(crate) asked_auto: Arc<AtomicBool>,
     /// The seats fit() reserves decode graphs for (`max_batch_seqs`), 0 when decode_graphs is off
     /// at load: `Loaded::load` sets it before it calls the loader.
     pub(crate) graph_seats: Arc<AtomicU32>,
@@ -1170,6 +1175,7 @@ impl Weights {
             budget: Arc::default(),
             seqs: Arc::default(),
             asked: Arc::default(),
+            asked_auto: Arc::default(),
             graph_seats: Arc::default(),
             ledger: Arc::default(),
             moe,
@@ -1474,6 +1480,7 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
         weights.ledger.clone(),
     );
     let asked = weights.asked.clone();
+    let asked_auto = weights.asked_auto.clone();
     let forced = opts.cpu_expert_layers;
     // The most guessing chats the plan tries: with the count left to the load, as many as an
     // automatic drafter has seats for ([`fit::plan_guessing`] picks), else the count.
@@ -1573,6 +1580,12 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
             true => asked.load(Ordering::Relaxed).clamp(1, cap.max(1)),
             false => 1,
         };
+        // The slots priced at one context only: a hand-set floor's (they run as asked, queueing on
+        // the pool), never an automatic target's, whose every slot past the first keeps a seat's KV.
+        let priced_from = match asked_auto.load(Ordering::Relaxed) {
+            true => 1,
+            false => floor,
+        };
         // A hybrid's seats stop at its state slots, so the buckets past them never capture.
         let seats_of = |slots: u32| {
             if c.arch.hybrid() {
@@ -1645,7 +1658,7 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
             let (f, bytes) = (fraction, t.get().bytes);
             let covers = covers(n, swing);
             fit::most_state_slots(cap, n, |s| {
-                let ctx = fit::seat_context(&before, c.arch.hybrid(), max_context, s, floor);
+                let ctx = fit::seat_context(&before, c.arch.hybrid(), max_context, s, priced_from);
                 match covers {
                     true => {
                         let reserve = reserve(s) + swing + pool.get();
@@ -1700,7 +1713,10 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
             let stream = pool_checked(covers, last, m.stream_pool_want().0, pool.get());
             let need = |slots: u32| {
                 let beside = kept_beside(&before, left, seats_of(slots), held, last, t.checks);
-                let (ctx, f) = (max_context, fraction);
+                // The plan's own KV price for these slots, so the check after the load never
+                // passes slots on one context's KV that the plan priced a seat each.
+                let ctx = fit::seat_context(&before, c.arch.hybrid(), max_context, slots, priced_from);
+                let f = fraction;
                 let need =
                     fit::serving_need(&before, &c, ctx, f, beside, mapped, slots, kv) + stream;
                 load_check_need(before.backend, hybrid_moe, tried, need)

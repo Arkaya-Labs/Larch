@@ -1861,6 +1861,7 @@ impl Loaded {
                 false => partial.seats_auto.max(1),
             };
             w.asked.store(hybrid_slots(asked), Ordering::Relaxed);
+            w.asked_auto.store(!partial.seats_asked, Ordering::Relaxed);
             // The fit-gated default reserves too: its gate compares this load's fits with and
             // without graphs, which shows their real KV cost only when the load left them their
             // reserve (else graphs pass the gate on 0 bytes and never capture); `without` gets

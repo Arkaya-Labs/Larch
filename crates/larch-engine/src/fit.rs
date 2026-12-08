@@ -1602,6 +1602,10 @@ mod tests {
         assert_eq!(super::seat_context(&metal, true, 4096, 4, 1), 16_384);
         assert_eq!(super::seat_context(&metal, true, 4096, 1, 1), 4096);
         assert_eq!(super::seat_context(&metal, true, 65_536, 2, 1), 65_536);
+        // An automatic target of four slots (priced from one slot, not from its floor of four) keeps
+        // four 8K histories' KV, where a hand-set floor of four keeps one context's.
+        assert_eq!(super::seat_context(&metal, true, 8192, 4, 1), 32_768);
+        assert_eq!(super::seat_context(&metal, true, 8192, 4, 4), 8192);
         // A live grow stops at the slots the pool feeds.
         assert_eq!(super::fed_slots(Backend::Metal, 3_149, 32_768), 3);
         assert_eq!(super::fed_slots(Backend::Metal, 100, 32_768), 1);

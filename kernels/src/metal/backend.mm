@@ -1746,7 +1746,6 @@ larch_status fused_moe_down(larch_stream* vs, const larch_tensor* down_w, const 
   bool written = false;  // ABI 6: an f16 x (no shared expert) is written with the routed down alone
   larch_status st = run("fused_moe_down", [&] {
     c = cpu::check_fused_moe_down(sizer(vs), down_w, act, ids, weights, shared_w, shared_act, shared_gate, x);
-    if (c.x.dtype == LARCH_F16) throw unsupported("an f16 x (ABI 6's written form)");
     writable(view(c.x));
     if ((written = c.x.dtype == LARCH_F16)) return;
     rows = c.x.rows, d = c.x.cols;
