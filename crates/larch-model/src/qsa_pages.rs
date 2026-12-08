@@ -39,6 +39,11 @@ const READERS: usize = 32;
 /// Rows a routed call takes at most (its picks and its located slots).
 const ROWS: u32 = 2;
 
+/// Pages one write of the page file covers at most: every sparse layer's K and V of each, one
+/// contiguous range of the file (20 MiB on m18). The 7 Dec Mac run wrote 16 KiB pieces, one per
+/// layer and half, and spent 3.6 s putting 28k tokens' pages out.
+const WRITE_PAGES: usize = 64;
+
 /// Qwen 4's history pages on the SSD ([`crate::Transformer::set_qsa_pages`], or `LARCH_QSA_PAGES` at
 /// load).
 #[derive(Clone, Debug, PartialEq)]
@@ -172,6 +177,8 @@ pub struct PageStats {
     /// Pages written to the page file, every sparse layer's K and V.
     pub pages_written: u64,
     pub write_ns: u64,
+    /// The engine thread's time in the host step before each routed pass, writes included.
+    pub prepare_ns: u64,
 }
 
 /// Routed steps between two stats lines.
@@ -181,7 +188,7 @@ impl PageStats {
     fn print(&self) {
         let ms = |ns: u64| ns as f64 / 1e6;
         eprintln!(
-            "larch_qsa_pages_stats,steps={},picks={},misses={},asks={},pages_read={},mb_read={:.1},read_ms={:.1},ask_ms={:.1},pages_written={},write_ms={:.1}",
+            "larch_qsa_pages_stats,steps={},picks={},misses={},asks={},pages_read={},mb_read={:.1},read_ms={:.1},ask_ms={:.1},pages_written={},write_ms={:.1},prepare_ms={:.1}",
             self.steps,
             self.picks,
             self.misses,
@@ -192,6 +199,7 @@ impl PageStats {
             ms(self.ask_ns),
             self.pages_written,
             ms(self.write_ns),
+            ms(self.prepare_ns),
         );
     }
 }
@@ -360,6 +368,7 @@ impl Pages {
         if len <= (self.top + 1) * self.block || pool.dtype != DType::F16 {
             return Ok(());
         }
+        let begun = Instant::now();
         let mut st = on.state.lock().unwrap_or_else(PoisonError::into_inner);
         let bt = st.block_tokens;
         let n_pages = len.div_ceil(bt);
@@ -426,6 +435,7 @@ impl Pages {
             set(b, v);
         }
         q.entries = nb;
+        st.stats.prepare_ns += begun.elapsed().as_nanos() as u64;
         st.stats.steps += 1;
         if st.stats.steps.is_multiple_of(STATS_STEPS) {
             st.stats.print();
@@ -629,7 +639,8 @@ impl State {
     }
 
     /// Writes pages `pages` of the sequence, every sparse layer's K and V, from the pool to the page
-    /// file; each run of consecutive pool blocks downloads in one call per layer and half.
+    /// file: each run of consecutive pool blocks in pieces of up to [`WRITE_PAGES`] pages, each piece
+    /// one write of the file range its pages fill (page-major: a page's layers and halves in turn).
     fn write_through(
         &mut self,
         s: &Stream,
@@ -642,32 +653,35 @@ impl State {
             .iter()
             .map(|&b| b as u32)
             .collect();
-        let half = self.half as usize;
-        let mut runs = Vec::new();
+        let (half, ranks) = (self.half as usize, self.layers.len());
+        let page_bytes = 2 * half * ranks;
+        let mut pieces = Vec::new();
         let mut i = 0;
         while i < blocks.len() {
             let mut j = i + 1;
-            while j < blocks.len() && blocks[j] == blocks[j - 1] + 1 {
+            while j < blocks.len() && blocks[j] == blocks[j - 1] + 1 && j - i < WRITE_PAGES {
                 j += 1;
             }
-            runs.push(i..j);
+            pieces.push(i..j);
             i = j;
         }
-        let mut bytes = Vec::new();
-        for rank in 0..self.layers.len() {
-            let layer = self.layers[rank].kv_layer;
-            for (h, buf) in [pool.k, pool.v].into_iter().enumerate() {
-                for run in &runs {
-                    bytes.resize(run.len() * half, 0u8);
-                    s.download(buf, self.pool_at(layer, blocks[run.start]), &mut bytes)?;
-                    for (k, page) in run.clone().enumerate() {
-                        let at = self.file_at(pages.start + page as u32, rank) + (h * half) as u64;
-                        let page = &bytes[k * half..(k + 1) * half];
-                        (crate::gguf::write_all_at(&self.file, at, page))
-                            .map_err(|_| KError::InvalidArg)?;
+        let (mut part, mut out) = (Vec::new(), Vec::new());
+        for piece in pieces {
+            let n = piece.len();
+            part.resize(n * half, 0u8);
+            out.resize(n * page_bytes, 0u8);
+            for rank in 0..ranks {
+                let layer = self.layers[rank].kv_layer;
+                for (h, buf) in [pool.k, pool.v].into_iter().enumerate() {
+                    s.download(buf, self.pool_at(layer, blocks[piece.start]), &mut part)?;
+                    for k in 0..n {
+                        let at = k * page_bytes + (2 * rank + h) * half;
+                        out[at..at + half].copy_from_slice(&part[k * half..(k + 1) * half]);
                     }
                 }
             }
+            let at = self.file_at(pages.start + piece.start as u32, 0);
+            (crate::gguf::write_all_at(&self.file, at, &out)).map_err(|_| KError::InvalidArg)?;
         }
         let q = self.seq.as_mut().ok_or(KError::InvalidArg)?;
         q.written = pages.end;
