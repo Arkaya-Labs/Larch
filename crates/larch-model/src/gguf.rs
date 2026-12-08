@@ -136,6 +136,8 @@ const GGML_TYPES: [(u32, DType); 11] = [
 
 /// GGML's bf16 type id: no op takes it, but a loader converts the tensors [`loads_bf16`] names.
 pub const BF16: u32 = 30;
+/// GGML's NVFP4 type id ([`DType::Nvfp4`]): only Inkling's loader applies its `.scale` tensors.
+pub const NVFP4: u32 = 40;
 
 /// Whether a loader reads tensor `name` in bf16: Qwen 4's indexer projections and head mix, as
 /// side copies (an MTP block's bf16 routers are its drafter's, outside the trunk).

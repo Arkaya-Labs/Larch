@@ -1707,6 +1707,11 @@ impl Transformer {
         if cfg.arch == Arch::Inkling2Loop {
             return Err(LoadError::UnsupportedArch);
         }
+        // NVFP4 weights need their `.scale` tensors, which only Inkling's loader applies: another
+        // architecture's NVFP4 file would load and give wrong logits, so it is refused.
+        if let Some(t) = g.tensors.iter().find(|t| t.ggml_type == gguf::NVFP4) {
+            return Err(LoadError::UnsupportedQuant(t.ggml_type));
+        }
         let mmvq_max_rows = mmvq_crossover(device_backend, cfg.d_model);
         let (d, hd, ffn, vocab) = (
             cfg.d_model as i64,
