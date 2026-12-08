@@ -17,10 +17,10 @@ use std::{
 
 use larch::{
     EngineError, Finish, GenParams, Larch, SessionOptions,
-    api::{Grammar, json_schema_regex},
+    api::{Grammar, GrammarError, json_schema_regex},
 };
 use rusqlite::{Connection, params};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use crate::runtime::inference::SeatAdmission;
@@ -397,6 +397,13 @@ impl std::error::Error for FactsError {}
 /// brackets around it do not matter. A `[` inside text that a failed parse already read starts no
 /// list, and the error is the one of the parse that read furthest.
 pub fn parse_facts(text: &str, finish: Finish) -> Result<Vec<Fact>, FactsError> {
+    parse_list(text, matches!(finish, Finish::Length))
+}
+
+/// `parse_facts` for a list of any `T`, the same way: `[]` alone is nothing found, else the first
+/// non-empty JSON list of `T` that starts at a `[`. `cut` says the reply ended at `max_tokens`,
+/// which is then the error when no list parses.
+pub(crate) fn parse_list<T: DeserializeOwned>(text: &str, cut: bool) -> Result<Vec<T>, FactsError> {
     if text.trim() == "[]" {
         return Ok(Vec::new());
     }
@@ -408,13 +415,13 @@ pub fn parse_facts(text: &str, finish: Finish) -> Result<Vec<Fact>, FactsError> 
             continue;
         }
         let mut de = serde_json::Deserializer::from_str(&text[at..]);
-        match Vec::<Fact>::deserialize(&mut de) {
+        match Vec::<T>::deserialize(&mut de) {
             Ok(list) if !list.is_empty() => return Ok(list),
             Ok(_) => empty = true,
             Err(e) => failed = Some((at + stopped_at(&text[at..], &e), e)),
         }
     }
-    if matches!(finish, Finish::Length) {
+    if cut {
         return Err(FactsError::Cut);
     }
     let e = match failed {
@@ -424,7 +431,7 @@ pub fn parse_facts(text: &str, finish: Finish) -> Result<Vec<Fact>, FactsError> 
             "an empty list is the reply [] alone, with no fence, words or blank around or in it",
         ),
         // No list at all: the parser says what it found instead.
-        None => serde_json::from_str::<Vec<Fact>>(text)
+        None => serde_json::from_str::<Vec<T>>(text)
             .err()
             .unwrap_or_else(|| serde::de::Error::custom("no list")),
     };
@@ -442,14 +449,20 @@ pub fn facts_grammar() -> Grammar {
         "required": ["line", "claim"],
         "additionalProperties": false
     });
-    let fact = json_schema_regex(&fact).expect("the fact's schema has a regex");
+    list_grammar(&fact).expect("the fact's schema has a regex")
+}
+
+/// `[]` alone, or a list of what the JSON schema `item` describes: the grammar `parse_list`
+/// always reads.
+pub(crate) fn list_grammar(item: &Value) -> Result<Grammar, GrammarError> {
+    let item = json_schema_regex(item)?;
     // The engine's JSON whitespace (`grammar::WS`), but none in an empty list, which
-    // `parse_facts` takes only as `[]`.
+    // `parse_list` takes only as `[]`.
     let ws = r"(?: |\n {0,16})?";
-    Grammar {
+    Ok(Grammar {
         trigger: None,
-        pattern: format!(r"\[(?:\]|{ws}{fact}(?:{ws},{ws}{fact})*{ws}\])"),
-    }
+        pattern: format!(r"\[(?:\]|{ws}{item}(?:{ws},{ws}{item})*{ws}\])"),
+    })
 }
 
 /// The byte of `text` where the parse that gave `e` stopped.
@@ -674,9 +687,14 @@ pub struct Gathered {
 impl Gathered {
     /// The page, from 1, that `line` of `file` is on, for a PDF whose pages are known.
     pub fn page(&self, file: &Path, line: u32) -> Option<usize> {
-        let starts = self.pages.get(file)?;
-        Some(starts.partition_point(|&s| s <= line).max(1))
+        Some(page_of(self.pages.get(file)?, line))
     }
+}
+
+/// The page, from 1, that `line` is on, for a text whose pages start on the lines `starts`
+/// (`page_lines`).
+pub(crate) fn page_of(starts: &[u32], line: u32) -> usize {
+    starts.partition_point(|&s| s <= line).max(1)
 }
 
 /// The line each page of `text` starts on, counted from 1 as `split` counts, for a text with a
@@ -1583,7 +1601,7 @@ const STOP_WORDS: &[&str] = &[
 ];
 
 /// A date in a claim: month (1 to 12), day, and year when it is written.
-type Date = (i64, i64, Option<i64>);
+pub(crate) type Date = (i64, i64, Option<i64>);
 
 /// The pairs of `cited` (indices, the first one lower) whose facts disagree: from different
 /// files, their claims share three or more words beyond the stop words and numbers, their lines
@@ -1618,7 +1636,7 @@ pub fn conflicts(cited: &[Cited]) -> Vec<(usize, usize)> {
 }
 
 /// Whether two dates are one day: the same month and day, and the same year when both say one.
-fn same_date(a: &Date, b: &Date) -> bool {
+pub(crate) fn same_date(a: &Date, b: &Date) -> bool {
     a.0 == b.0 && a.1 == b.1 && (a.2.is_none() || b.2.is_none() || a.2 == b.2)
 }
 
@@ -1723,7 +1741,7 @@ fn scaled(digits: &str, after: &str) -> String {
 /// The dates in the claim: a day before or after a month's name, with the year after them when
 /// there is one ("3 November 2026", "November 3, 2026", "22 Oct").
 // ponytail: no 2026-11-03 or 11/03 dates; read them when claims write dates so
-fn dates(claim: &str) -> Vec<Date> {
+pub(crate) fn dates(claim: &str) -> Vec<Date> {
     let tokens: Vec<String> = claim
         .split(|c: char| !c.is_alphanumeric())
         .filter(|t| !t.is_empty())
