@@ -2742,9 +2742,10 @@ kernel void attn_span(bytes_in q [[buffer(0)]], device half* kp [[buffer(1)]], d
     uint any = 0;  // the row sees a position of this block
 #pragma unroll
     for (uint c = 0; c < CPT; ++c) {
+      // i: the span row at pp, whose mask bit decides; causal rows see up to their own position, j0 + j in the span.
       const uint col = CPT * part + c, pp = p0 + col, i = pp - p_start;
       const bool seen = live && pp < hi && pp >= row_lo &&
-                        (pp < p_start || (a.masked ? i < 32 && (bits >> i & 1) : i <= j));
+                        (pp < p_start || (a.masked ? i < 32 && (bits >> i & 1) : pp <= pos));
       x[c] = seen ? ss[r * LS + col] * a.scale : -INFINITY;
       any |= uint(seen);
       mx = max(mx, x[c]);
