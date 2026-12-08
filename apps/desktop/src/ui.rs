@@ -27,6 +27,7 @@ use crate::images;
 use crate::input::{PastedFiles, PastedImage, Submitted, TextInput};
 pub use crate::kit::*;
 use crate::logic::{self, Block, Span, Task};
+use crate::math;
 use crate::picker;
 use crate::prefs::{Mode, Motion, Prefs};
 use crate::select::{self, Selection};
@@ -3690,7 +3691,8 @@ pub fn on_note(b: Stateful<Div>) -> Stateful<Div> {
         .border_color(fade(ink, 0.3))
 }
 
-/// Reply Markdown, thread item `item`: paragraphs, lists, headings, code with a Copy button, all
+/// Reply Markdown, thread item `item`: paragraphs, nested lists, headings, quotes, rules, tables,
+/// links, code with a Copy button and LaTeX math (`math.rs`), all
 /// selectable.
 pub fn markdown(th: &Theme, sel: &Selection, item: usize, text: &str) -> Div {
     let th = *th;
@@ -3714,40 +3716,139 @@ pub fn markdown(th: &Theme, sel: &Selection, item: usize, text: &str) -> Div {
                         .line_height(u(24.))
                         .flex()
                         .flex_col()
-                        .children(lines.iter().enumerate().map(|(n, l)| {
-                            let (t, runs) = rich(&th, l);
-                            sel.text((item, i, n), t, runs, bg)
-                        }))
+                        .children(
+                            (lines.iter().enumerate())
+                                .map(|(n, l)| line(&th, sel, (item, i, n), l, bg)),
+                        )
                         .into_any_element(),
-                    Block::List { ordered, items } => {
+                    Block::List(items) => {
                         // As wide as the longest number: "10." in an 18 px column wrapped its dot
                         // onto a line of its own.
-                        let digits = items.len().to_string().len() as f32;
-                        let mark = if ordered { 10. + 8.5 * digits } else { 18. };
+                        let digits = (items.iter())
+                            .filter_map(|l| l.mark.as_ref().map(|m| m.len()))
+                            .max();
+                        let mark = digits.map_or(18., |d| 1.5 + 8.5 * d as f32);
                         div()
                             .flex()
                             .flex_col()
                             .gap(u(4.))
                             .text_size(u(15.))
                             .line_height(u(24.))
-                            .children(items.iter().enumerate().map(|(n, it)| {
+                            .children(items.iter().enumerate().map(|(n, li)| {
+                                let bullet = ["•", "◦", "▪"][li.depth % 3];
                                 div()
                                     .flex()
                                     .gap(u(8.))
-                                    .child(div().flex_none().w(u(mark)).text_color(th.ink3).child(
-                                        if ordered {
-                                            format!("{}.", n + 1)
-                                        } else {
-                                            "•".into()
-                                        },
-                                    ))
-                                    .child({
-                                        let (t, runs) = rich(&th, it);
-                                        sel.text((item, i, n), t, runs, bg).flex_1().min_w_0()
-                                    })
+                                    .pl(u(22. * li.depth as f32))
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .w(u(if li.mark.is_some() { mark } else { 18. }))
+                                            .text_color(th.ink3)
+                                            .child(li.mark.clone().unwrap_or(bullet.into())),
+                                    )
+                                    .child(
+                                        line(&th, sel, (item, i, n), &li.text, bg)
+                                            .flex_1()
+                                            .min_w_0(),
+                                    )
                             }))
                             .into_any_element()
                     }
+                    Block::Quote(lines) => div()
+                        .border_l_2()
+                        .border_color(th.line)
+                        .pl(u(14.))
+                        .text_size(u(15.))
+                        .line_height(u(24.))
+                        .flex()
+                        .flex_col()
+                        .children(
+                            (lines.iter().enumerate())
+                                .map(|(n, l)| line(&th, sel, (item, i, n), l, bg)),
+                        )
+                        .into_any_element(),
+                    Block::Rule => div().my(u(6.)).h(px(1.)).bg(th.line).into_any_element(),
+                    Block::Table { head, align, rows } => {
+                        let cols = head.len().max(rows.iter().map(Vec::len).max().unwrap_or(0));
+                        // Each column as wide as its longest cell asks, within reason.
+                        let weight: Vec<f32> = (0..cols)
+                            .map(|c| {
+                                let len = (std::iter::once(&head).chain(&rows))
+                                    .filter_map(|r| r.get(c))
+                                    .map(|t| t.chars().count())
+                                    .max()
+                                    .unwrap_or(0);
+                                len.clamp(4, 40) as f32
+                            })
+                            .collect();
+                        let row = |r: usize, cells: &[String], top: bool| {
+                            div()
+                                .flex()
+                                .when(r > 0, |d| d.border_t_1().border_color(th.line))
+                                .when(top, |d| d.bg(th.sunk).font_weight(FontWeight::SEMIBOLD))
+                                .children((0..cols).map(|c| {
+                                    let mut cell =
+                                        div().flex_basis(px(0.)).min_w_0().px(u(10.)).py(u(6.));
+                                    cell.style().flex_grow = Some(weight[c]);
+                                    let text = cells.get(c).map_or("", String::as_str);
+                                    let (t, mut runs, links) = rich(&th, text);
+                                    if top {
+                                        (runs.iter_mut())
+                                            .for_each(|run| run.font.weight = FontWeight::SEMIBOLD);
+                                    }
+                                    let el =
+                                        sel.linked((item, i, r * cols + c), t, runs, bg, links);
+                                    match align.get(c) {
+                                        Some(logic::Align::Right) => cell.text_right(),
+                                        Some(logic::Align::Center) => cell.text_center(),
+                                        _ => cell,
+                                    }
+                                    .child(el)
+                                }))
+                        };
+                        div()
+                            .rounded(u(8.))
+                            .border_1()
+                            .border_color(th.line)
+                            .overflow_hidden()
+                            .text_size(u(14.))
+                            .line_height(u(21.))
+                            .flex()
+                            .flex_col()
+                            .child(row(0, &head, true))
+                            .children(
+                                rows.iter()
+                                    .enumerate()
+                                    .map(|(r, cells)| row(r + 1, cells, false)),
+                            )
+                            .into_any_element()
+                    }
+                    Block::Math(tex) => match math::display(&tex, th.ink.into(), 17.) {
+                        Some(f) => div()
+                            .id(gpui::ElementId::Name(format!("{id}-math-{i}").into()))
+                            .overflow_x_scroll()
+                            .flex()
+                            .child(
+                                img(f.image)
+                                    .flex_none()
+                                    .mx_auto()
+                                    .w(u(f.width))
+                                    .h(u(f.height)),
+                            )
+                            .into_any_element(),
+                        // Still streaming, or something RaTeX does not know: the source.
+                        None => div()
+                            .text_size(u(13.))
+                            .line_height(u(20.))
+                            .text_color(th.ink2)
+                            .child({
+                                let mono = font("JetBrains Mono");
+                                let runs = select::plain(&tex, mono, th.ink2.into());
+                                sel.text((item, i, 0), tex, runs, bg)
+                            })
+                            .into_any_element(),
+                    },
                     Block::Code { lang, body } => {
                         let copy = body.clone();
                         div()
@@ -3825,11 +3926,58 @@ fn page_runs(th: &Theme, page: &str, hit: Option<std::ops::Range<usize>>) -> Vec
         .collect()
 }
 
-/// One line of reply text and the runs of its bold, italic and code spans.
-pub fn rich(th: &Theme, line: &str) -> (String, Vec<TextRun>) {
+/// A line of reply text, selectable, its links opening on a click.
+fn line(th: &Theme, sel: &Selection, key: select::Key, src: &str, bg: Hsla) -> Div {
+    let (t, runs, links) = rich(th, src);
+    sel.linked(key, t, runs, bg, links)
+}
+
+/// One line of reply text, the runs of its bold, italic, code, struck, link and math spans, and
+/// its links (byte ranges and addresses).
+pub fn rich(th: &Theme, line: &str) -> (String, Vec<TextRun>, Vec<select::Link>) {
     let mut text = String::new();
     let mut runs = Vec::new();
+    let mut links = Vec::new();
+    let run = |len: usize, f: gpui::Font, color: Rgba, k: &Span| TextRun {
+        len,
+        font: f,
+        color: color.into(),
+        background_color: (*k == Span::Code).then(|| th.sunk.into()),
+        underline: matches!(k, Span::Link(_)).then(|| gpui::UnderlineStyle {
+            thickness: px(1.),
+            color: Some(fade(th.accent, 0.5)),
+            wavy: false,
+        }),
+        strikethrough: (*k == Span::Strike).then(|| gpui::StrikethroughStyle {
+            thickness: px(1.),
+            color: Some(th.ink2.into()),
+        }),
+    };
     for (s, k) in logic::spans(line) {
+        let start = text.len();
+        text.push_str(&s);
+        match &k {
+            Span::Math => {
+                // TeX sets variables in italics and a function's name (`sin`) upright.
+                let mut at = 0;
+                for (word, italic) in math_words(&s) {
+                    let f = if italic {
+                        gpui::Font {
+                            style: gpui::FontStyle::Italic,
+                            ..font("KaTeX_Math")
+                        }
+                    } else {
+                        font("KaTeX_Main")
+                    };
+                    runs.push(run(word.len(), f, th.ink, &k));
+                    at += word.len();
+                }
+                debug_assert_eq!(at, s.len());
+                continue;
+            }
+            Span::Link(url) => links.push((start..text.len(), url.clone())),
+            _ => {}
+        }
         let mut f = font(if k == Span::Code {
             "JetBrains Mono"
         } else {
@@ -3840,21 +3988,57 @@ pub fn rich(th: &Theme, line: &str) -> (String, Vec<TextRun>) {
             Span::Italic => f.style = gpui::FontStyle::Italic,
             _ => {}
         }
-        runs.push(TextRun {
-            len: s.len(),
-            font: f,
-            color: if k == Span::Code {
-                th.ink2.into()
-            } else {
-                th.ink.into()
-            },
-            background_color: (k == Span::Code).then(|| th.sunk.into()),
-            underline: None,
-            strikethrough: None,
-        });
-        text.push_str(&s);
+        let color = match k {
+            Span::Code => th.ink2,
+            Span::Link(_) => th.accent,
+            Span::Strike => th.ink2,
+            _ => th.ink,
+        };
+        runs.push(run(s.len(), f, color, &k));
     }
-    (text, runs)
+    (text, runs, links)
+}
+
+/// Inline math cut where italics start or stop: letters are italic, except a function's name
+/// (`sin`, `log`) and a word of four letters or more (`\text{…}`).
+fn math_words(s: &str) -> Vec<(&str, bool)> {
+    const UPRIGHT: &[&str] = &[
+        "sin", "cos", "tan", "cot", "sec", "csc", "log", "ln", "lg", "exp", "lim", "max", "min",
+        "sup", "inf", "det", "dim", "ker", "deg", "gcd", "arg", "Pr", "mod", "sinh", "cosh",
+        "tanh", "if", "and", "or", "for",
+    ];
+    let mut out: Vec<(&str, bool)> = Vec::new();
+    let mut start = 0;
+    let mut chars = s.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if !c.is_alphabetic() {
+            continue;
+        }
+        let mut end = i + c.len_utf8();
+        while let Some(&(j, d)) = chars.peek() {
+            if !d.is_alphabetic() {
+                break;
+            }
+            end = j + d.len_utf8();
+            chars.next();
+        }
+        let word = &s[i..end];
+        // Latin and lowercase Greek letters are variables; capital Greek stands upright.
+        let variable = word
+            .chars()
+            .all(|c| c.is_ascii_alphabetic() || ('α'..='ω').contains(&c));
+        if variable && !UPRIGHT.contains(&word) && word.chars().count() < 4 {
+            if i > start {
+                out.push((&s[start..i], false));
+            }
+            out.push((word, true));
+            start = end;
+        }
+    }
+    if start < s.len() {
+        out.push((&s[start..], false));
+    }
+    out
 }
 
 /// The shadow under a raised card, a popover or a dialog, by theme.

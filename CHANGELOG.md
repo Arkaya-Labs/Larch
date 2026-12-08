@@ -5,6 +5,13 @@ before 1.0, a minor version can change interfaces and file formats.
 
 ## Unreleased
 
+### App and agent
+- Memory recall finds people by the roles other lines give them: "when is my sister's birthday?"
+  finds "Ines was born on 14 March 1991" when another line says "my sister Ines". "Tell me
+  everything about my sister" lists her lines, and "how do I contact whoever repaired the boiler?"
+  reaches the plumber's number through the line that names him. `memory_links = false` in
+  `agent/config.toml` turns it off.
+
 ### App
 - **Dashboard** (preview): a month of your money from the statements, bills, receipts, pay slips
   and mail you add: folders of PDF, text and Markdown files, `.eml` and `.mbox` mail exports, and
@@ -81,13 +88,6 @@ Larch for Windows, and fixes for the Mac install.
 - Mixture-of-experts models that keep some expert layers in system RAM beside an NVIDIA GPU run
   faster with several chats, and `larch faster` writes a smaller copy of such a model that fits on
   the GPU.
-
-### App and agent
-- Memory recall finds people by the roles other lines give them: "when is my sister's birthday?"
-  finds "Ines was born on 14 March 1991" when another line says "my sister Ines". "Tell me
-  everything about my sister" lists her lines, and "how do I contact whoever repaired the boiler?"
-  reaches the plumber's number through the line that names him. `memory_links = false` in
-  `agent/config.toml` turns it off.
 
 ## 0.1.0 (25 Nov 2026)
 

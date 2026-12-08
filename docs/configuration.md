@@ -62,11 +62,12 @@ brave_key = ""
 | `thinking_budget` | `100` | Tokens the model may think before answering, up to 4096. `0` turns thinking off |
 | `answer_max_tokens` | `0` | Longest answer after thinking. `0` is no limit |
 | `tool_format` | from the model | `qwen3`, `llama3` or `mistral` |
+| `memory_links` | `true` | Memory recall links lines that name the same person, so a question about a role or a name finds the other lines about them. `false` turns it off |
 | `brave_key`, `serper_key`, `tavily_key`, `exa_key` | none | Web search provider keys |
 
 The remaining keys (`router`, `router_margin`, `tool_grammar`, `probe_low`, `probe_high`,
 `outside_pick`, `code_experts`, `code_verify`, `docs_workers`, `docs_window`, `max_workers`,
-`paper_tokens`, `doc_followups`, `followup_tokens`, `memory_keys`, `memory_links`, `web_reader`) tune
+`paper_tokens`, `doc_followups`, `followup_tokens`, `memory_keys`, `web_reader`) tune
 experiments and benchmarks. Leave them at their defaults.
 
 ## Environment variables

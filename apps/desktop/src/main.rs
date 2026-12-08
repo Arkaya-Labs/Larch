@@ -12,6 +12,7 @@ mod images;
 mod input;
 mod kit;
 mod logic;
+mod math;
 mod mcp;
 mod pages;
 mod picker;
@@ -220,6 +221,13 @@ fn main() {
                     .text_system()
                     .add_fonts(vec![Cow::Borrowed(asset(f).unwrap_or_default())])
                 {
+                    eprintln!("cannot load {f}: {e}");
+                }
+            }
+            // KaTeX's faces for inline math (`ui::rich`): letters in Math italic, the rest Main.
+            for f in ["KaTeX_Main-Regular.ttf", "KaTeX_Math-Italic.ttf"] {
+                let bytes = ratex_katex_fonts::ttf_bytes(f).unwrap_or_default();
+                if let Err(e) = cx.text_system().add_fonts(vec![bytes]) {
                     eprintln!("cannot load {f}: {e}");
                 }
             }
