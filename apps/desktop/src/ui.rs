@@ -660,7 +660,8 @@ pub struct Hf {
 /// The window.
 pub struct Ecl {
     pub core: Option<Arc<larch_app::App>>,
-    /// The Dashboard's months; nothing fills it from the core yet, only `--demo`.
+    /// The Dashboard's months, sources and refresh: read from the core (dashboard.rs), or under
+    /// `--demo` sample data.
     pub dashboard: crate::dashboard_model::Model,
     /// The Dashboard's focus, for its keys.
     pub dash_focus: FocusHandle,
@@ -1723,8 +1724,7 @@ impl Ecl {
             Event::Allowed(_) => {}
             // A server connected, failed, signed in or was turned off.
             Event::Mcp(_) => self.mcp_refresh(cx),
-            // The Dashboard page draws sample data only so far; nothing listens to a refresh.
-            Event::Dashboard(_) => {}
+            Event::Dashboard(e) => crate::dashboard::on_refresh(self, e, cx),
         }
         cx.notify();
     }
@@ -3937,6 +3937,9 @@ impl Ecl {
         if self.core.is_none() {
             cx.notify();
             return;
+        }
+        if p == Page::Dashboard {
+            crate::dashboard::load(self, cx);
         }
         if p == Page::Tasks {
             crate::tasks::refresh(self, cx);

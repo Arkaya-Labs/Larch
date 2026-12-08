@@ -1,20 +1,28 @@
 //! The Dashboard page: one month of the money ledger, drawn from its presentation model
-//! (dashboard_model.rs), which words every figure. It makes no core calls yet; `--demo` seeds the
-//! model with sample months.
+//! (dashboard_model.rs), which words every figure, the refresh and the empty states. The calls to
+//! the core sit at the end of this file (`load`, `refresh`, `add`, …): each runs off the draw
+//! path through `Ecl::call`, and its answer goes to the model. Under `--demo` there is no core,
+//! and the sample months demo.rs sets stand alone.
 //!
 //! Every figure says its value in text, never by colour alone, and is a keyboard stop: Tab and
 //! Shift-Tab move through the month switcher and the figures, Enter or Space opens a figure's
 //! sources (or switches the month), and Esc closes the sources through the window's Dismiss.
 
+use std::path::Path;
+
+use chrono::{Datelike, Local, Months};
 use gpui::{
     AnyElement, Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement, KeyBinding,
-    ParentElement, Stateful, StatefulInteractiveElement, Styled, actions, div,
+    ParentElement, PathPromptOptions, Stateful, StatefulInteractiveElement, Styled, actions, div,
     prelude::FluentBuilder, px,
 };
+use larch_app::contract::Health;
 
-use crate::dashboard_model::{Figure, Panel, Row, SourceRow, State, Stop, View};
+use crate::dashboard_model::{
+    FIRST_RUN, Figure, MONTHS, Month, Panel, Row, SourceRow, State, Status, Stop, View, apps,
+};
 use crate::theme::{Theme, fade};
-use crate::ui::{Btn, Ecl, bar, button, card, eyebrow, mono, serif, shadow, tag, u};
+use crate::ui::{Btn, Ecl, Page, bar, button, card, eyebrow, mono, serif, shadow, tag, u};
 
 actions!(dashboard, [NextStop, PrevStop, Activate]);
 
@@ -75,7 +83,9 @@ fn reveal(s: &Ecl) {
 /// The page: the month, and beside or over it the open figure's sources.
 pub fn page(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
     let mut sections: Vec<AnyElement> = vec![header(s, th, cx).into_any_element()];
-    match s.dashboard.state() {
+    let state = s.dashboard.state();
+    match state {
+        State::FirstRun => sections.push(first_run(th, cx).into_any_element()),
         State::Ready(v) => {
             sections.push(tiles(s, v, th, cx).into_any_element());
             sections.push(needs(s, v, th, cx).into_any_element());
@@ -97,18 +107,7 @@ pub fn page(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
             sections.push(sources(s, v, th, cx).into_any_element());
         }
         State::Empty(v) => {
-            let (head, body) = match (v, s.dashboard.title()) {
-                (Some(_), Some(month)) => (
-                    format!("Nothing in {month}."),
-                    "No spending, income, subscriptions or bills were found in what was read \
-                     for this month.",
-                ),
-                _ => (
-                    "No months to show yet.".to_owned(),
-                    "Once Larch has read your statements, bills and receipts, each month's \
-                     spending shows here, with the line every number came from.",
-                ),
-            };
+            let (head, body) = s.dashboard.empty_words(v);
             sections.push(message(th, None, &head, body).into_any_element());
             if let Some(v) = v {
                 sections.push(sources(s, v, th, cx).into_any_element());
@@ -139,6 +138,11 @@ pub fn page(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
             );
         }
     }
+    // The sources and connected apps, under the month: after its sections, so their places (`at`)
+    // stay as they are.
+    if s.dashboard.has_sources() && !matches!(state, State::FirstRun) {
+        sections.push(added(s, th, cx).into_any_element());
+    }
     let column = div()
         .id("dashboard")
         .flex_1()
@@ -166,18 +170,20 @@ pub fn page(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
         .on_action(cx.listener(|s, _: &NextStop, _, cx| {
             s.dashboard.next();
             reveal(s);
+            lines(s, cx);
             cx.notify();
         }))
         .on_action(cx.listener(|s, _: &PrevStop, _, cx| {
             s.dashboard.prev();
             reveal(s);
+            lines(s, cx);
             cx.notify();
         }))
         .on_action(cx.listener(|s, _: &Activate, _, cx| {
-            // The months switched between are in the model already: the page asks the core
-            // for nothing yet.
+            // The months switched between are in the model already, read with the page.
             s.dashboard.activate();
             reveal(s);
+            lines(s, cx);
             cx.notify();
         }))
         .relative()
@@ -188,8 +194,19 @@ pub fn page(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
         .children(panel)
 }
 
-/// The month's name, when it was made, and the switcher.
+/// The month's name, when it was made, and the switcher; under them, once the sources are known,
+/// the refresh.
 fn header(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(u(16.))
+        .child(title(s, th, cx))
+        .when(s.dashboard.has_sources(), |d| d.child(controls(s, th, cx)))
+}
+
+/// The month's name, when it was made, and the switcher.
+fn title(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
     let m = &s.dashboard;
     let switch = |stop: Stop, to: Option<chrono::NaiveDate>, cx: &mut Context<Ecl>| {
         let (arrow, id) = match stop {
@@ -290,6 +307,7 @@ fn figure(
         .on_click(cx.listener(move |s, _, w, cx| {
             w.focus(&s.dash_focus);
             s.dashboard.select(f);
+            lines(s, cx);
             cx.notify();
         }))
 }
@@ -562,9 +580,14 @@ fn panel(p: &Panel, th: &Theme, beside: bool, cx: &mut Context<Ecl>) -> AnyEleme
         )
         .child(div().h(u(1.)).bg(th.line))
         .when(p.rows.is_empty(), |d| {
-            d.child(div().text_size(u(13.5)).text_color(th.ink2).child(p.none))
+            d.child(
+                div()
+                    .text_size(u(13.5))
+                    .text_color(th.ink2)
+                    .child(p.none.clone()),
+            )
         })
-        .children(p.rows.iter().map(|r| source(th, r)));
+        .children((p.rows.iter().enumerate()).map(|(i, r)| source(th, i, r, cx)));
     if beside {
         body.into_any_element()
     } else {
@@ -581,8 +604,9 @@ fn panel(p: &Panel, th: &Theme, beside: bool, cx: &mut Context<Ecl>) -> AnyEleme
     }
 }
 
-/// A source line: what the entry is, where its line is, and the line as Rust copied it.
-fn source(th: &Theme, r: &SourceRow) -> Div {
+/// A source line: what the entry is, where its line is, the line as Rust copied it, and for a
+/// line in a file, Open file.
+fn source(th: &Theme, i: usize, r: &SourceRow, cx: &mut Context<Ecl>) -> Div {
     let place = if r.place.is_empty() {
         r.file.clone()
     } else if r.file.is_empty() {
@@ -621,4 +645,312 @@ fn source(th: &Theme, r: &SourceRow) -> Div {
                 .clone()
                 .map(|w| div().text_size(u(13.)).text_color(th.ink2).child(w)),
         )
+        .children(r.open.clone().map(|path| {
+            div().flex().child(button(
+                th,
+                format!("dash-open-{i}"),
+                "Open file",
+                Btn::Ghost,
+                cx.listener(move |s, _, _, cx| open_file(s, &path, cx)),
+            ))
+        }))
+}
+
+/// The page before any source is added: what it does, and the two ways to add one.
+fn first_run(th: &Theme, cx: &mut Context<Ecl>) -> Div {
+    message(th, None, "See where your money goes.", FIRST_RUN)
+        .gap(u(10.))
+        .child(add_buttons(th, cx))
+}
+
+/// Add a folder, and Add a mail export.
+fn add_buttons(th: &Theme, cx: &mut Context<Ecl>) -> Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .gap(u(8.))
+        .child(button(
+            th,
+            "dash-add-folder",
+            "Add a folder",
+            Btn::Primary,
+            cx.listener(|s, _, _, cx| add(s, false, cx)),
+        ))
+        .child(button(
+            th,
+            "dash-add-mail",
+            "Add a mail export",
+            Btn::Outline,
+            cx.listener(|s, _, _, cx| add(s, true, cx)),
+        ))
+}
+
+/// The refresh: where it is in words, Refresh or Cancel, and a link to Models when no model is
+/// ready to read with.
+fn controls(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
+    let status = s.dashboard.status();
+    let running = status.as_ref().is_some_and(|st| st.running);
+    let act = if running {
+        button(
+            th,
+            "dash-cancel",
+            "Cancel",
+            Btn::Ghost,
+            cx.listener(|s, _, _, cx| cancel(s, cx)),
+        )
+    } else {
+        button(
+            th,
+            "dash-refresh",
+            "Refresh",
+            Btn::Primary,
+            cx.listener(|s, _, _, cx| refresh(s, cx)),
+        )
+    };
+    div()
+        .flex()
+        .items_start()
+        .gap(u(14.))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .children(status.map(|st| status_line(&st, th, cx))),
+        )
+        .child(act)
+}
+
+/// The refresh's line: its heading, its counts or reason, the sources it could not read and why.
+fn status_line(st: &Status, th: &Theme, cx: &mut Context<Ecl>) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(u(4.))
+        .pl(u(12.))
+        .border_l(u(3.))
+        .border_color(if st.trouble { th.lose } else { th.line })
+        .child(
+            div()
+                .text_size(u(14.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(st.head.clone()),
+        )
+        .when(!st.detail.is_empty(), |d| {
+            d.child(
+                div()
+                    .text_size(u(13.))
+                    .text_color(th.ink2)
+                    .child(st.detail.clone()),
+            )
+        })
+        .children(st.problems.iter().map(|p| {
+            div()
+                .text_size(u(13.))
+                .text_color(th.ink2)
+                .child(format!("{} — {}", p.source, p.reason))
+        }))
+        .when(st.to_models, |d| {
+            d.child(div().flex().pt(u(4.)).child(button(
+                th,
+                "dash-models",
+                "Go to Models",
+                Btn::Outline,
+                cx.listener(|s, _, _, cx| s.go(Page::Models, cx)),
+            )))
+        })
+}
+
+/// The sources the dashboard reads, each with Remove, the ways to add one, and the connected
+/// apps with a link to Tools.
+fn added(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
+    let list = s.dashboard.sources();
+    let connected = apps(&s.mcp.servers);
+    card(th)
+        .gap(u(6.))
+        .child(eyebrow(th, format!("Read from · {}", list.len())).pb(u(6.)))
+        .when(list.is_empty(), |d| d.child(quiet(th, "No sources added.")))
+        .children(list.into_iter().map(|a| {
+            let id = a.id.clone();
+            div()
+                .flex()
+                .items_center()
+                .gap(u(12.))
+                .px(u(14.))
+                .py(u(6.))
+                .child(tag(th, a.kind).flex_none())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(u(13.5))
+                        .child(a.path),
+                )
+                .child(button(
+                    th,
+                    format!("dash-remove-{}", a.id),
+                    "Remove",
+                    Btn::Ghost,
+                    cx.listener(move |s, _, _, cx| remove(s, id.clone(), cx)),
+                ))
+        }))
+        .child(div().px(u(14.)).pt(u(4.)).child(add_buttons(th, cx)))
+        .child(eyebrow(th, "Connected apps").pt(u(14.)).pb(u(4.)))
+        .when(connected.is_empty(), |d| {
+            d.child(quiet(th, "No connected apps are turned on."))
+        })
+        .children(connected.into_iter().map(|a| quiet(th, &a)))
+        .child(div().flex().px(u(14.)).pt(u(4.)).child(button(
+            th,
+            "dash-tools",
+            "Open Tools",
+            Btn::Ghost,
+            cx.listener(|s, _, _, cx| s.go(Page::Mcp, cx)),
+        )))
+}
+
+/// This month's first day.
+fn this_month() -> chrono::NaiveDate {
+    let today = Local::now().date_naive();
+    today.with_day(1).unwrap_or(today)
+}
+
+/// Reads the page from the core when it opens: the sources added, the months and the connected
+/// apps. Under `--demo` there is no core, and nothing is read.
+pub fn load(s: &mut Ecl, cx: &mut Context<Ecl>) {
+    if s.core.is_none() {
+        return;
+    }
+    if s.dashboard.title().is_none() {
+        s.dashboard.set(this_month(), Month::Loading);
+    }
+    s.call(
+        cx,
+        |c| c.dashboard_sources(),
+        |s, v, _| s.dashboard.set_sources(v),
+    );
+    read_months(s, cx);
+    s.mcp_refresh(cx);
+}
+
+/// Reads this month and the ones before it (`MONTHS`) from the ledger. A month that cannot be
+/// read is shown failed, with why.
+fn read_months(s: &mut Ecl, cx: &mut Context<Ecl>) {
+    let this = this_month();
+    s.try_call(
+        cx,
+        move |c| {
+            (0..MONTHS)
+                .filter_map(|k| this.checked_sub_months(Months::new(k)))
+                .map(|m| c.dashboard_summary(m))
+                .collect::<Result<Vec<_>, _>>()
+        },
+        |s, v, _| s.dashboard.read(&v),
+        move |s, e, _| {
+            s.dashboard.set(this, Month::Failed(e));
+            s.dashboard.show(this);
+        },
+    );
+}
+
+/// A refresh event: its progress, or its end, after which the months are read again.
+pub fn on_refresh(s: &mut Ecl, e: larch_app::contract::DashboardRefresh, cx: &mut Context<Ecl>) {
+    if s.dashboard.on_refresh(e) {
+        read_months(s, cx);
+    }
+}
+
+/// Starts the refresh. The core's refusal is shown on the page, with a link to Models when no
+/// model is ready.
+fn refresh(s: &mut Ecl, cx: &mut Context<Ecl>) {
+    if !s.dashboard.starting() {
+        return;
+    }
+    let no_model = s.core.is_some() && s.st.health != Health::Ready;
+    s.try_call(
+        cx,
+        |c| c.dashboard_refresh(),
+        |s, (), _| s.dashboard.started(),
+        move |s, e, _| s.dashboard.refused(e, no_model),
+    );
+}
+
+/// Asks the running refresh to stop.
+fn cancel(s: &mut Ecl, cx: &mut Context<Ecl>) {
+    s.call(
+        cx,
+        |c| c.dashboard_cancel(),
+        |s, (), _| s.dashboard.stopping(),
+    );
+}
+
+/// Adds a source the picker gives: a folder, or a mail export when `mail`.
+fn add(s: &mut Ecl, mail: bool, cx: &mut Context<Ecl>) {
+    let o = PathPromptOptions {
+        files: mail,
+        directories: !mail,
+        multiple: false,
+        prompt: Some("Add".into()),
+    };
+    s.pick(
+        o,
+        move |s, paths, cx| {
+            let Some(path) = paths.and_then(|p| p.into_iter().next()) else {
+                return;
+            };
+            let Some(path) = path.to_str().map(str::to_owned) else {
+                s.say(format!(
+                    "Larch cannot add {}: its name is not valid text.",
+                    path.display()
+                ));
+                return;
+            };
+            s.call(
+                cx,
+                move |c| {
+                    if mail {
+                        c.dashboard_add_mail(&path)
+                    } else {
+                        c.dashboard_add_folder(&path)
+                    }
+                },
+                |s, v, _| s.dashboard.set_sources(v),
+            );
+        },
+        cx,
+    );
+}
+
+/// Removes the source `id`. What was read from it goes at the next refresh.
+fn remove(s: &mut Ecl, id: String, cx: &mut Context<Ecl>) {
+    s.call(
+        cx,
+        move |c| c.dashboard_remove_source(&id),
+        |s, v, _| s.dashboard.set_sources(v),
+    );
+}
+
+/// Asks the core for the lines behind the open figure, when the page was not given them.
+fn lines(s: &mut Ecl, cx: &mut Context<Ecl>) {
+    let Some((month, figure, ids)) = s.dashboard.wanted() else {
+        return;
+    };
+    s.dashboard.asked(month, figure);
+    s.try_call(
+        cx,
+        move |c| c.dashboard_entry_sources(&ids),
+        move |s, got, _| s.dashboard.answered(month, figure, Ok(got)),
+        move |s, e, _| s.dashboard.answered(month, figure, Err(e)),
+    );
+}
+
+/// Opens the file a source line is in with the system's app for it.
+fn open_file(s: &mut Ecl, path: &Path, cx: &mut Context<Ecl>) {
+    if s.core.is_none() {
+        s.say("This is the demo, so its files are not on this computer.");
+    } else if !path.is_file() {
+        s.say(format!("{} is no longer there.", path.display()));
+    } else {
+        cx.open_with_system(path);
+    }
 }

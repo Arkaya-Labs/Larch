@@ -1021,6 +1021,37 @@ fn ledger(s: &mut Ecl) {
     s.dashboard
         .set(this, crate::dashboard_model::Month::Loading);
     s.dashboard.show(month(1));
+    // The two sources read, and the last refresh, which could not read all of one.
+    let folder = "5e1d0c2b9a8f7e6d";
+    s.dashboard.set_sources(vec![
+        DashboardSource {
+            id: folder.into(),
+            kind: DashboardSourceKind::Folder,
+            path: "/home/sam/Statements".into(),
+        },
+        DashboardSource {
+            id: "7c6b5a4f3e2d1c0b".into(),
+            kind: DashboardSourceKind::Mail,
+            path: "/home/sam/Mail/bills.mbox".into(),
+        },
+    ]);
+    s.dashboard.on_refresh(DashboardRefresh::Done {
+        progress: DashboardProgress {
+            sources_done: 2,
+            sources_total: 2,
+            documents_read: 3,
+            documents_unchanged: 38,
+            documents_failed: 1,
+            kept: 31,
+            dropped: 2,
+        },
+        problems: vec![DashboardProblem {
+            source: folder.into(),
+            reason: "The folder holds more files than are looked at: those past them were not \
+                     read."
+                .into(),
+        }],
+    });
 }
 
 /// A file the demo's ledger read.

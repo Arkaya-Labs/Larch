@@ -3,23 +3,37 @@
 //! adds the month up; this only groups, words and orders what it gives, and keeps which entries
 //! stand behind each figure so the page can show their sources.
 //!
+//! It also keeps what the page knows of the live core: the sources added, where a refresh is
+//! (`Refresh`, worded by `Model::status`) and the lines behind an open figure as the core gave
+//! them. Under `--demo` none of that is set, and the sample months stand alone.
+//!
 //! Payees, quotes, file names and reasons come from documents, mail and connected apps: untrusted
 //! text, shown as data and never acted on. Control and direction-override characters are taken out
 //! (`clean`, `line`) before the page draws any of it, so a line cannot break the layout or reorder
 //! what sits beside it.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
 
 use chrono::{Datelike, NaiveDate};
 use larch_agent::ledger::DUE_WITHIN_DAYS;
 use larch_app::contract::{
+    DashboardProblem, DashboardProgress, DashboardRefresh, DashboardSource, DashboardSourceKind,
     LedgerCadence, LedgerCategory, LedgerCurrency, LedgerEntry, LedgerEntryId, LedgerMoney,
-    LedgerOrigin, LedgerSummary, LedgerTotal,
+    LedgerOrigin, LedgerSource, LedgerSummary, LedgerTotal, McpServerStatus,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
 /// Characters of a payee a row shows before it is cut; the source panel shows the whole name.
 pub const PAYEE_MAX: usize = 40;
+
+/// The months the page reads from the ledger: this one and the ones before it, a year in all.
+pub const MONTHS: u32 = 12;
+
+/// What the page says before any source is added: what it does, and where it all stays.
+pub const FIRST_RUN: &str = "Larch reads your statements, bills and receipts into a month-by-month \
+                             view of your spending, with the line every number came from, and \
+                             everything stays on this computer.";
 
 /// One of the four headline tiles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -117,6 +131,8 @@ pub struct SourceRow {
     pub quote: Option<String>,
     /// Why it was left out, for a source not read or a number dropped.
     pub why: Option<String>,
+    /// The file to open, for a line in a file (not in mail or a connected app).
+    pub open: Option<PathBuf>,
 }
 
 /// The source panel of a selected figure.
@@ -129,7 +145,7 @@ pub struct Panel {
     /// Its sources, one per entry, in the ledger's order.
     pub rows: Vec<SourceRow>,
     /// What the panel says when `rows` is empty.
-    pub none: &'static str,
+    pub none: String,
 }
 
 /// One month as the page shows it, made once from the ledger's `Summary` and its entries.
@@ -157,6 +173,8 @@ pub struct View {
     pub coverage: String,
     /// The sources not read and the numbers dropped, with why.
     pub left_out: Vec<SourceRow>,
+    /// The documents read for the month.
+    pub read: usize,
     /// Each figure's entry ids.
     behind: HashMap<Figure, Vec<LedgerEntryId>>,
     /// The month's entries, by id.
@@ -343,6 +361,7 @@ impl View {
                     place,
                     quote: None,
                     why: Some(clean(&u.reason)),
+                    open: file_of(&u.origin),
                 }
             })
             .chain(coverage.dropped.iter().map(|d| {
@@ -356,6 +375,7 @@ impl View {
                     place,
                     quote: None,
                     why: Some(clean(&d.reason)),
+                    open: file_of(&d.origin),
                 }
             }))
             .collect();
@@ -372,6 +392,7 @@ impl View {
             mixed,
             coverage: coverage_line(coverage.read, coverage.failed.len(), coverage.dropped.len()),
             left_out,
+            read: coverage.read,
             behind,
             entries: entries.iter().map(|e| (e.id.clone(), e.clone())).collect(),
         }
@@ -406,8 +427,20 @@ impl View {
             .collect()
     }
 
-    /// The source panel of `figure`, if the month has it.
-    pub fn panel(&self, figure: Figure) -> Option<Panel> {
+    /// The entries behind `figure`, in the ledger's order.
+    pub fn ids(&self, figure: Figure) -> Option<&[LedgerEntryId]> {
+        self.behind.get(&figure).map(Vec::as_slice)
+    }
+
+    /// Some entry behind `figure` is not among those the view was given, so its line has to be
+    /// asked of the core.
+    fn lacks(&self, figure: Figure) -> bool {
+        (self.ids(figure).unwrap_or_default().iter()).any(|id| !self.entries.contains_key(id))
+    }
+
+    /// The source panel of `figure`, if the month has it. `lines`, the lines the core gave for
+    /// it, stand in for the entries the view was not given.
+    pub fn panel(&self, figure: Figure, lines: Option<&Lines>) -> Option<Panel> {
         let list = |rows: &[Row], i: usize| {
             rows.get(i)
                 .map(|r| (r.full.clone(), vec![r.amount.clone(), r.detail.clone()]))
@@ -435,19 +468,46 @@ impl View {
                     title: "What was read".into(),
                     value: vec![self.coverage.clone()],
                     rows: self.left_out.clone(),
-                    none: "Nothing was left out.",
+                    none: "Nothing was left out.".into(),
                 });
             }
         };
-        let rows = (self.behind.get(&figure)?.iter())
-            .map(|id| match self.entries.get(id) {
-                Some(e) => source_row(e, self.month),
-                None => SourceRow {
+        let ids = self.behind.get(&figure)?;
+        let got = match lines {
+            Some(Lines::Got(got)) => got.as_slice(),
+            _ => &[],
+        };
+        // Until the core gives the lines the view lacks, the panel says why it lists none.
+        let none = match lines {
+            Some(Lines::Asked) if self.lacks(figure) => {
+                return Some(Panel {
+                    title,
+                    value,
+                    rows: vec![],
+                    none: "Reading the lines behind this figure…".into(),
+                });
+            }
+            Some(Lines::Failed(why)) if self.lacks(figure) => {
+                return Some(Panel {
+                    title,
+                    value,
+                    rows: vec![],
+                    none: format!("Its lines could not be read: {}", clean(why)),
+                });
+            }
+            _ => "No lines are behind this figure.".into(),
+        };
+        let rows = (ids.iter().enumerate())
+            .map(|(i, id)| match (self.entries.get(id), got.get(i)) {
+                (Some(e), _) => source_row(e, self.month),
+                (None, Some(s)) => line_row(s),
+                (None, None) => SourceRow {
                     what: format!("Entry {}", id.as_str()),
                     file: String::new(),
                     place: String::new(),
                     quote: None,
                     why: Some("Its line is not among this month's entries.".into()),
+                    open: None,
                 },
             })
             .collect();
@@ -455,7 +515,7 @@ impl View {
             title,
             value,
             rows,
-            none: "No lines are behind this figure.",
+            none,
         })
     }
 }
@@ -471,9 +531,98 @@ pub enum Month {
     Ready(Box<View>),
 }
 
+/// The lines behind the open figure, as the core gave them (`dashboard_entry_sources`), for a
+/// month read from the core, whose entries the page is not given.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Lines {
+    /// Asked for; the core has not answered.
+    Asked,
+    /// The core could not give them: why.
+    Failed(String),
+    /// One per entry behind the figure, in its order.
+    Got(Vec<LedgerSource>),
+}
+
+/// Where the dashboard's refresh is, as the page last heard.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Refresh {
+    /// None asked for since the page opened.
+    #[default]
+    Idle,
+    /// Asked for; the core has not said it started.
+    Starting,
+    /// Running, this far.
+    Running(DashboardProgress),
+    /// Asked to stop; it ends after the document it is reading.
+    Stopping(DashboardProgress),
+    /// The core would not start it: its words, and whether no model is ready to read with.
+    Refused {
+        /// The core's words: "Load a model first."
+        message: String,
+        /// No model is ready, so the page links to Models.
+        no_model: bool,
+    },
+    /// It went through every source.
+    Done {
+        /// The counts at the end.
+        progress: DashboardProgress,
+        /// The sources it could not go through whole.
+        problems: Vec<DashboardProblem>,
+    },
+    /// It stopped before the end; what it stored stays.
+    Failed {
+        /// Why, in the core's words.
+        message: String,
+        /// Stopped on purpose (Cancel, or a model change).
+        cancelled: bool,
+        /// The counts when it stopped.
+        progress: DashboardProgress,
+    },
+}
+
+/// The refresh line the page draws, worded from `Refresh`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Status {
+    /// What is happening or happened: "Refreshing · 2 of 5 sources done".
+    pub head: String,
+    /// The counts in words, or the core's reason; empty when there is nothing more to say.
+    pub detail: String,
+    /// The sources not gone through whole, each with why, and any problem of the refresh itself.
+    pub problems: Vec<Problem>,
+    /// A refresh runs: the page offers Cancel in place of Refresh.
+    pub running: bool,
+    /// No model is ready: the page links to Models.
+    pub to_models: bool,
+    /// Something went wrong, which the page says in words and marks.
+    pub trouble: bool,
+}
+
+/// A source a refresh could not go through whole.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Problem {
+    /// The source's path as it was added, or the words for one since removed or for the
+    /// refresh itself.
+    pub source: String,
+    /// Why, in the core's words.
+    pub reason: String,
+}
+
+/// A source on the page's list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Added {
+    /// Its id, to remove it by.
+    pub id: String,
+    /// "Folder" or "Mail export".
+    pub kind: &'static str,
+    /// Its path, as it was added.
+    pub path: String,
+}
+
 /// What the page shows.
 #[derive(Clone, Copy, Debug)]
 pub enum State<'a> {
+    /// No source added and nothing in the ledger: what the page does, and the ways to add one.
+    FirstRun,
     /// The month is being made.
     Loading,
     /// The month could not be made: why.
@@ -497,7 +646,8 @@ pub enum Stop {
 }
 
 /// The Dashboard's state: the months it knows, the one shown, the keyboard's place and the
-/// figure whose sources are open.
+/// figure whose sources are open; and, from the live core, the sources added, the refresh and
+/// the open figure's lines.
 #[derive(Clone, Debug, Default)]
 pub struct Model {
     /// Every month the page can switch to, by its first day.
@@ -508,6 +658,12 @@ pub struct Model {
     cursor: Option<Stop>,
     /// The figure whose source panel is open.
     open: Option<Figure>,
+    /// The sources added, once the core has listed them; never under `--demo`.
+    sources: Option<Vec<DashboardSource>>,
+    /// Where the refresh is.
+    refresh: Refresh,
+    /// The lines the core gave for a figure of a month.
+    lines: Option<(NaiveDate, Figure, Lines)>,
 }
 
 impl Model {
@@ -559,9 +715,95 @@ impl Model {
         self.months.range(after..).next().map(|(m, _)| *m)
     }
 
+    /// Sets the shown month and the ones around it from the core's `summaries`, read just now
+    /// for this month and those before it. A month with nothing read in it is left out, unless
+    /// it is the newest; the month shown stays shown when it is still there, and otherwise the
+    /// newest with figures (or the newest) is.
+    pub fn read(&mut self, summaries: &[LedgerSummary]) {
+        let newest = summaries.iter().map(|s| first_day(s.month)).max();
+        let was = self.shown;
+        self.months.clear();
+        self.shown = None;
+        self.forget_figures();
+        for s in summaries {
+            let c = &s.coverage;
+            let view = View::of(s, &[]);
+            let anything = !view.is_empty() || c.read > 0 || !c.failed.is_empty();
+            if anything || Some(view.month) == newest {
+                self.months.insert(view.month, Month::Ready(Box::new(view)));
+            }
+        }
+        let figures = |m: &&NaiveDate| matches!(&self.months[*m], Month::Ready(v) if !v.is_empty());
+        self.shown = (was.filter(|m| self.months.contains_key(m)))
+            .or_else(|| self.months.keys().rev().find(figures).copied())
+            .or(newest);
+        if was != self.shown {
+            self.cursor = None;
+        }
+    }
+
+    /// Sets the sources added, as the core listed them.
+    pub fn set_sources(&mut self, sources: Vec<DashboardSource>) {
+        self.sources = Some(sources);
+    }
+
+    /// The sources added, in the order they were; none before the core lists them.
+    pub fn sources(&self) -> Vec<Added> {
+        (self.sources.iter().flatten())
+            .map(|s| Added {
+                id: s.id.clone(),
+                kind: match s.kind {
+                    DashboardSourceKind::Folder => "Folder",
+                    DashboardSourceKind::Mail => "Mail export",
+                },
+                path: line(&s.path),
+            })
+            .collect()
+    }
+
+    /// The sources have been listed, so the page can list and add them.
+    pub fn has_sources(&self) -> bool {
+        self.sources.is_some()
+    }
+
+    /// What the page says for nothing to show (`State::Empty`): a heading and a line.
+    pub fn empty_words(&self, view: Option<&View>) -> (String, &'static str) {
+        let month = self.title();
+        match (view, month) {
+            (Some(v), Some(month))
+                if v.read == 0 && v.left_out.is_empty() && self.has_sources() =>
+            {
+                (
+                    format!("Nothing read for {month} yet."),
+                    "Refresh reads the sources below; each month's spending then shows here, with \
+                 the line every number came from.",
+                )
+            }
+            (Some(_), Some(month)) => (
+                format!("Nothing in {month}."),
+                "No spending, income, subscriptions or bills were found in what was read for \
+                 this month.",
+            ),
+            _ => (
+                "No months to show yet.".into(),
+                "Once Larch has read your statements, bills and receipts, each month's spending \
+                 shows here, with the line every number came from.",
+            ),
+        }
+    }
+
     /// What the page shows.
     pub fn state(&self) -> State<'_> {
+        let none_added = self.sources.as_ref().is_some_and(Vec::is_empty);
         match self.shown.and_then(|m| self.months.get(&m)) {
+            _ if none_added
+                && self
+                    .months
+                    .values()
+                    .all(|m| !matches!(m, Month::Ready(v) if !v.is_empty())) =>
+            {
+                State::FirstRun
+            }
             None => State::Empty(None),
             Some(Month::Loading) => State::Loading,
             Some(Month::Failed(why)) => State::Failed(why),
@@ -661,7 +903,190 @@ impl Model {
 
     /// The open figure's source panel.
     pub fn panel(&self) -> Option<Panel> {
-        self.view()?.panel(self.open?)
+        let open = self.open?;
+        let lines = (self.lines.as_ref())
+            .filter(|(m, f, _)| Some(*m) == self.shown && *f == open)
+            .map(|(_, _, l)| l);
+        self.view()?.panel(open, lines)
+    }
+
+    /// The entries whose lines the core has to give for the open figure, with its month, when
+    /// the page was not given them and has not asked yet.
+    pub fn wanted(&self) -> Option<(NaiveDate, Figure, Vec<LedgerEntryId>)> {
+        let (month, figure) = (self.shown?, self.open?);
+        let view = self.view()?;
+        let asked = (self.lines.as_ref()).is_some_and(|(m, f, _)| *m == month && *f == figure);
+        (!asked && figure != Figure::Coverage && view.lacks(figure))
+            .then(|| (month, figure, view.ids(figure).unwrap_or_default().to_vec()))
+    }
+
+    /// The lines of `figure` in `month` have been asked of the core.
+    pub fn asked(&mut self, month: NaiveDate, figure: Figure) {
+        self.lines = Some((month, figure, Lines::Asked));
+    }
+
+    /// The core's answer for the lines of `figure` in `month`. One for a figure or month since
+    /// left, or after the month was read again, is dropped.
+    pub fn answered(
+        &mut self,
+        month: NaiveDate,
+        figure: Figure,
+        got: Result<Vec<LedgerSource>, String>,
+    ) {
+        if (self.lines.as_ref())
+            .is_some_and(|(m, f, l)| (*m, *f, l) == (month, figure, &Lines::Asked))
+        {
+            let lines = match got {
+                Ok(v) => Lines::Got(v),
+                Err(e) => Lines::Failed(e),
+            };
+            self.lines = Some((month, figure, lines));
+        }
+    }
+
+    /// A refresh was asked for. False, changing nothing, while one starts or runs.
+    pub fn starting(&mut self) -> bool {
+        if self.busy() {
+            return false;
+        }
+        self.refresh = Refresh::Starting;
+        true
+    }
+
+    /// The core started the refresh. Its first event may have come first, so this changes only
+    /// a refresh still starting.
+    pub fn started(&mut self) {
+        if self.refresh == Refresh::Starting {
+            self.refresh = Refresh::Running(DashboardProgress::default());
+        }
+    }
+
+    /// The core would not start the refresh, saying `message`; `no_model` when no model is
+    /// ready, so the page links to Models.
+    pub fn refused(&mut self, message: String, no_model: bool) {
+        self.refresh = Refresh::Refused { message, no_model };
+    }
+
+    /// Cancel was asked for: the refresh ends after the document it is reading.
+    pub fn stopping(&mut self) {
+        if let Refresh::Running(p) = &self.refresh {
+            self.refresh = Refresh::Stopping(p.clone());
+        }
+    }
+
+    /// A refresh event. Returns whether it ended, so the months are to be read again.
+    pub fn on_refresh(&mut self, e: DashboardRefresh) -> bool {
+        match e {
+            DashboardRefresh::Progress(p) => {
+                self.refresh = match self.refresh {
+                    Refresh::Stopping(_) => Refresh::Stopping(p),
+                    _ => Refresh::Running(p),
+                };
+                false
+            }
+            DashboardRefresh::Done { progress, problems } => {
+                self.refresh = Refresh::Done { progress, problems };
+                true
+            }
+            DashboardRefresh::Failed {
+                message,
+                cancelled,
+                progress,
+            } => {
+                self.refresh = Refresh::Failed {
+                    message,
+                    cancelled,
+                    progress,
+                };
+                true
+            }
+        }
+    }
+
+    /// A refresh starts or runs.
+    pub fn busy(&self) -> bool {
+        matches!(
+            self.refresh,
+            Refresh::Starting | Refresh::Running(_) | Refresh::Stopping(_)
+        )
+    }
+
+    /// The refresh line, in words; none before a refresh is asked for.
+    pub fn status(&self) -> Option<Status> {
+        let quiet = |head: String, detail: String| Status {
+            head,
+            detail,
+            problems: vec![],
+            running: true,
+            to_models: false,
+            trouble: false,
+        };
+        Some(match &self.refresh {
+            Refresh::Idle => return None,
+            Refresh::Starting => quiet("Starting the refresh…".into(), String::new()),
+            Refresh::Running(p) => quiet(format!("Refreshing · {}", done(p)), counts(p)),
+            Refresh::Stopping(p) => quiet(format!("Stopping · {}", done(p)), counts(p)),
+            Refresh::Refused { message, no_model } => Status {
+                head: clean(message),
+                detail: String::new(),
+                problems: vec![],
+                running: false,
+                to_models: *no_model,
+                trouble: true,
+            },
+            Refresh::Done {
+                progress,
+                problems: raw,
+            } => {
+                let problems: Vec<Problem> = (raw.iter())
+                    .map(|p| Problem {
+                        // No source: a problem of the refresh itself (its record not kept).
+                        source: match (self.sources.iter().flatten()).find(|s| s.id == p.source) {
+                            _ if p.source.is_empty() => "This refresh".into(),
+                            Some(s) => line(&s.path),
+                            None => "A source since removed".into(),
+                        },
+                        reason: clean(&p.reason),
+                    })
+                    .collect();
+                let unread = raw.iter().filter(|p| !p.source.is_empty()).count();
+                let head = match unread {
+                    0 => format!(
+                        "Refreshed · {} gone through",
+                        count(progress.sources_total, "source", "sources")
+                    ),
+                    n => format!(
+                        "Refreshed · {} of {} could not be read whole",
+                        n,
+                        count(progress.sources_total, "source", "sources")
+                    ),
+                };
+                Status {
+                    head,
+                    detail: counts(progress),
+                    trouble: !problems.is_empty(),
+                    problems,
+                    running: false,
+                    to_models: false,
+                }
+            }
+            Refresh::Failed {
+                message,
+                cancelled,
+                progress,
+            } => Status {
+                head: if *cancelled {
+                    format!("Refresh stopped · {}", done(progress))
+                } else {
+                    format!("The refresh did not finish · {}", done(progress))
+                },
+                detail: format!("{}. {}", counts(progress), clean(message)),
+                problems: vec![],
+                running: false,
+                to_models: false,
+                trouble: !*cancelled,
+            },
+        })
     }
 
     /// A shown month that changed loses its figures: their places in the lists may have moved.
@@ -670,7 +1095,54 @@ impl Model {
             self.cursor = None;
         }
         self.open = None;
+        self.lines = None;
     }
+}
+
+/// "2 of 5 sources done".
+fn done(p: &DashboardProgress) -> String {
+    format!(
+        "{} of {} done",
+        p.sources_done,
+        count(p.sources_total, "source", "sources")
+    )
+}
+
+/// A refresh's counts: "12 documents read, 3 unchanged, 1 could not be read, 40 numbers kept,
+/// 2 dropped". A count of none is left out, unless nothing at all was read.
+pub fn counts(p: &DashboardProgress) -> String {
+    let mut parts = vec![count(p.documents_read, "document", "documents") + " read"];
+    if p.documents_unchanged > 0 {
+        parts.push(format!("{} unchanged", p.documents_unchanged));
+    }
+    if p.documents_failed > 0 {
+        parts.push(format!("{} could not be read", p.documents_failed));
+    }
+    if p.kept > 0 {
+        parts.push(count(p.kept, "number", "numbers") + " kept");
+    }
+    if p.dropped > 0 {
+        parts.push(format!("{} dropped", p.dropped));
+    }
+    parts.join(", ")
+}
+
+/// The connected apps the page lists: those turned on, each with how it is, "Bank feed ·
+/// connected".
+pub fn apps(servers: &[McpServerStatus]) -> Vec<String> {
+    (servers.iter())
+        .filter(|s| s.enabled)
+        .map(|s| {
+            let how = match s.status.as_str() {
+                "connected" => "connected",
+                "connecting" => "connecting",
+                "needs-sign-in" => "needs sign-in",
+                "error" => "not working",
+                _ => "off",
+            };
+            format!("{} · {how}", clean(&s.name))
+        })
+        .collect()
 }
 
 /// "November 2026".
@@ -865,6 +1337,34 @@ fn source_row(e: &LedgerEntry, month: NaiveDate) -> SourceRow {
         place: join(std::iter::once(place).chain(at.into_iter().flatten())),
         quote: Some(line(&e.source.quote)),
         why: None,
+        open: file_of(&e.source.origin),
+    }
+}
+
+/// The panel's row of a line the core gave (`dashboard_entry_sources`) for an entry the page was
+/// not given: where the line is, and the line.
+fn line_row(s: &LedgerSource) -> SourceRow {
+    let (file, place) = origin(&s.origin);
+    let at = [
+        s.page.map(|p| format!("page {p}")),
+        Some(format!("line {}", s.line)),
+    ];
+    SourceRow {
+        what: file,
+        file: String::new(),
+        place: join(std::iter::once(place).chain(at.into_iter().flatten())),
+        quote: Some(line(&s.quote)),
+        why: None,
+        open: file_of(&s.origin),
+    }
+}
+
+/// The file `o` is, when it is one the system can open on its own: not a message in a mail file
+/// or an item in a connected app.
+fn file_of(o: &LedgerOrigin) -> Option<PathBuf> {
+    match o {
+        LedgerOrigin::File { path } => Some(path.clone()),
+        LedgerOrigin::Mail { .. } | LedgerOrigin::Connection { .. } => None,
     }
 }
 

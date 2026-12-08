@@ -4,14 +4,15 @@ use std::path::PathBuf;
 
 use chrono::NaiveDate;
 use larch_app::contract::{
+    DashboardProblem, DashboardProgress, DashboardRefresh, DashboardSource, DashboardSourceKind,
     LedgerBill, LedgerCadence, LedgerCategory, LedgerCoverage, LedgerDropped, LedgerEntry,
     LedgerEntryId, LedgerKind, LedgerMoney, LedgerOrigin, LedgerPriceChange, LedgerSource,
     LedgerSubscription, LedgerSummary, LedgerTotal, LedgerUnread,
 };
 
 use super::{
-    Figure, Model, Month, PAYEE_MAX, Panel, SourceRow, State, Stop, TileKind, View, clean,
-    coverage_line,
+    FIRST_RUN, Figure, Model, Month, PAYEE_MAX, Panel, Problem, SourceRow, State, Status, Stop,
+    TileKind, View, clean, counts, coverage_line,
 };
 
 fn d(y: i32, m: u32, day: u32) -> NaiveDate {
@@ -342,7 +343,7 @@ fn zero_bills_say_none_is_due_and_until_when() {
     assert!(view.bills.is_empty());
     assert!(!view.figures().iter().any(|f| matches!(f, Figure::Bill(_))));
     // Its panel says nothing is behind it, not that nothing was left out.
-    let panel = view.panel(Figure::Tile(TileKind::Bills)).unwrap();
+    let panel = view.panel(Figure::Tile(TileKind::Bills), None).unwrap();
     assert!(panel.rows.is_empty());
     assert_eq!(panel.none, "No lines are behind this figure.");
 }
@@ -361,7 +362,7 @@ fn a_long_payee_is_cut_on_its_row_and_whole_in_its_panel() {
     assert_eq!(row.payee.chars().count(), PAYEE_MAX);
     assert!(row.payee.ends_with('…'));
     assert!(long.starts_with(row.payee.trim_end_matches('…')));
-    assert_eq!(view.panel(row.figure).unwrap().title, long);
+    assert_eq!(view.panel(row.figure, None).unwrap().title, long);
     // The tile names the next bill cut too.
     let note = tile(&view, TileKind::Bills).note.clone().unwrap();
     assert!(note.contains(&row.payee), "{note}");
@@ -411,7 +412,7 @@ fn a_figure_of_two_entries_lists_both_sources_in_its_panel() {
         .unwrap();
     let Panel {
         title, value, rows, ..
-    } = view.panel(tune.figure).unwrap();
+    } = view.panel(tune.figure, None).unwrap();
     assert_eq!(title, "Tunefield");
     assert_eq!(value, ["$12.99 a month", "Last charged Nov 14"]);
     assert_eq!(
@@ -423,6 +424,7 @@ fn a_figure_of_two_entries_lists_both_sources_in_its_panel() {
                 place: "page 2, line 31".into(),
                 quote: Some("10/14 TUNEFIELD MUSIC  10.99".into()),
                 why: None,
+                open: Some("/home/sam/Statements/card-2026-10.pdf".into()),
             },
             SourceRow {
                 what: "Tunefield · $12.99 · Nov 14".into(),
@@ -430,11 +432,12 @@ fn a_figure_of_two_entries_lists_both_sources_in_its_panel() {
                 place: "page 2, line 33".into(),
                 quote: Some("11/14 TUNEFIELD MUSIC  12.99".into()),
                 why: None,
+                open: Some("/home/sam/Statements/card-2026-11.pdf".into()),
             },
         ]
     );
     // A file with no pages gives its line alone.
-    let bill = view.panel(view.bills[0].figure).unwrap();
+    let bill = view.panel(view.bills[0].figure, None).unwrap();
     assert_eq!(bill.rows[0].place, "line 8");
 }
 
@@ -443,7 +446,7 @@ fn an_entry_missing_from_the_month_is_said_not_skipped() {
     let (summary, mut entries) = november();
     entries.retain(|e| e.payee != "Riverside Power");
     let view = View::of(&summary, &entries);
-    let rows = view.panel(view.bills[0].figure).unwrap().rows;
+    let rows = view.panel(view.bills[0].figure, None).unwrap().rows;
     assert_eq!(rows.len(), 1);
     assert!(rows[0].what.starts_with("Entry "));
     assert_eq!(
@@ -474,8 +477,17 @@ fn the_coverage_panel_lists_what_was_left_out_and_why() {
         view.coverage,
         "41 documents read, 1 could not be read, 1 number dropped"
     );
-    let panel = view.panel(Figure::Coverage).unwrap();
+    let panel = view.panel(Figure::Coverage, None).unwrap();
     assert_eq!(panel.none, "Nothing was left out.");
+    // A file can be opened; a message in a mail file is not one the system opens on its own.
+    let open: Vec<_> = panel.rows.iter().map(|r| r.open.as_deref()).collect();
+    assert_eq!(
+        open,
+        [
+            Some(std::path::Path::new("/home/sam/Statements/scan-0007.pdf")),
+            None
+        ]
+    );
     let rows: Vec<_> = panel
         .rows
         .iter()
@@ -627,7 +639,7 @@ fn the_keyboard_reaches_every_figure_and_the_month_switcher() {
     let view = model.view().unwrap();
     for f in view.figures() {
         assert!(stops.contains(&Stop::Figure(f)), "{f:?}");
-        assert!(view.panel(f).is_some(), "{f:?}");
+        assert!(view.panel(f, None).is_some(), "{f:?}");
     }
     // Tab goes round; Enter opens; the open panel follows Tab; Esc closes it.
     model.prev();
@@ -667,4 +679,290 @@ fn a_month_that_changes_while_shown_closes_its_panel() {
     model.set(d(2026, 11, 1), Month::Loading);
     assert_eq!((model.open(), model.cursor()), (None, None));
     assert!(model.panel().is_none());
+}
+
+fn progress(done: usize, total: usize, read: usize) -> DashboardProgress {
+    DashboardProgress {
+        sources_done: done,
+        sources_total: total,
+        documents_read: read,
+        ..Default::default()
+    }
+}
+
+/// A statements folder and a mail export, as the core lists them.
+fn two_sources() -> Vec<DashboardSource> {
+    vec![
+        DashboardSource {
+            id: "a1b2c3d4e5f60718".into(),
+            kind: DashboardSourceKind::Folder,
+            path: "/home/sam/Statements".into(),
+        },
+        DashboardSource {
+            id: "0f1e2d3c4b5a6978".into(),
+            kind: DashboardSourceKind::Mail,
+            path: "/home/sam/Mail/bills.mbox".into(),
+        },
+    ]
+}
+
+#[test]
+fn a_refresh_says_how_far_it_is_in_sources_and_documents() {
+    let mut model = Model::default();
+    assert_eq!(model.status(), None);
+    assert!(model.starting());
+    let st = model.status().unwrap();
+    assert_eq!(
+        (st.head.as_str(), st.running),
+        ("Starting the refresh…", true)
+    );
+    // Its first event can come before the core says it started; that does not undo it.
+    let mut p = progress(2, 5, 12);
+    (p.documents_unchanged, p.documents_failed, p.kept, p.dropped) = (3, 1, 40, 2);
+    assert!(!model.on_refresh(DashboardRefresh::Progress(p.clone())));
+    model.started();
+    let st = model.status().unwrap();
+    assert_eq!(st.head, "Refreshing · 2 of 5 sources done");
+    assert_eq!(
+        st.detail,
+        "12 documents read, 3 unchanged, 1 could not be read, 40 numbers kept, 2 dropped"
+    );
+    assert!(st.running && !st.trouble);
+    // One at a time.
+    assert!(!model.starting());
+    // One source, one document, nothing else yet.
+    model.on_refresh(DashboardRefresh::Progress(progress(0, 1, 1)));
+    let st = model.status().unwrap();
+    assert_eq!(st.head, "Refreshing · 0 of 1 source done");
+    assert_eq!(st.detail, "1 document read");
+    assert_eq!(counts(&progress(0, 0, 0)), "0 documents read");
+    // Cancel: it stays stopping while the job ends its document, then says it stopped.
+    model.stopping();
+    model.on_refresh(DashboardRefresh::Progress(progress(1, 1, 4)));
+    assert_eq!(
+        model.status().unwrap().head,
+        "Stopping · 1 of 1 source done"
+    );
+    assert!(model.on_refresh(DashboardRefresh::Failed {
+        message: "Stopped. What the refresh stored before it stopped stays.".into(),
+        cancelled: true,
+        progress: progress(1, 1, 4),
+    }));
+    let st = model.status().unwrap();
+    assert_eq!(st.head, "Refresh stopped · 1 of 1 source done");
+    assert_eq!(
+        st.detail,
+        "4 documents read. Stopped. What the refresh stored before it stopped stays."
+    );
+    assert!(!st.running && !st.trouble);
+    // A failure is trouble, in the core's words; another refresh can start.
+    model.on_refresh(DashboardRefresh::Failed {
+        message: "The refresh stopped: the disk is full.".into(),
+        cancelled: false,
+        progress: progress(0, 2, 0),
+    });
+    let st = model.status().unwrap();
+    assert_eq!(st.head, "The refresh did not finish · 0 of 2 sources done");
+    assert!(st.trouble);
+    assert!(model.starting());
+}
+
+#[test]
+fn with_no_model_the_refresh_says_the_cores_words_and_links_to_models() {
+    let mut model = Model::default();
+    model.set_sources(two_sources());
+    assert!(model.starting());
+    model.refused("Load a model first.".into(), true);
+    assert_eq!(
+        model.status(),
+        Some(Status {
+            head: "Load a model first.".into(),
+            detail: String::new(),
+            problems: vec![],
+            running: false,
+            to_models: true,
+            trouble: true,
+        })
+    );
+    // Refused for another reason, Models is no help.
+    assert!(model.starting());
+    model.refused("The dashboard is already refreshing.".into(), false);
+    let st = model.status().unwrap();
+    assert_eq!(st.head, "The dashboard is already refreshing.");
+    assert!(!st.to_models && !st.running);
+}
+
+#[test]
+fn a_source_the_refresh_could_not_read_is_named_with_its_reason() {
+    let mut model = Model::default();
+    model.set_sources(two_sources());
+    let ended = model.on_refresh(DashboardRefresh::Done {
+        progress: progress(2, 2, 9),
+        problems: vec![
+            DashboardProblem {
+                source: "0f1e2d3c4b5a6978".into(),
+                // Untrusted words are drawn on one line.
+                reason: "The mail file could not be opened:\npermission denied.".into(),
+            },
+            DashboardProblem {
+                source: "ffffffffffffffff".into(),
+                reason: "The folder is gone.".into(),
+            },
+            DashboardProblem {
+                source: String::new(),
+                reason: "The refresh's timing record was not kept: disk full".into(),
+            },
+        ],
+    });
+    assert!(ended, "the months are read again after a refresh");
+    let st = model.status().unwrap();
+    assert_eq!(
+        st.head,
+        "Refreshed · 2 of 2 sources could not be read whole"
+    );
+    assert_eq!(st.detail, "9 documents read");
+    assert!(st.trouble && !st.running);
+    assert_eq!(
+        st.problems,
+        [
+            Problem {
+                source: "/home/sam/Mail/bills.mbox".into(),
+                reason: "The mail file could not be opened: permission denied.".into(),
+            },
+            Problem {
+                source: "A source since removed".into(),
+                reason: "The folder is gone.".into(),
+            },
+            Problem {
+                source: "This refresh".into(),
+                reason: "The refresh's timing record was not kept: disk full".into(),
+            },
+        ]
+    );
+    // A refresh that read everything is no trouble.
+    model.on_refresh(DashboardRefresh::Done {
+        progress: progress(2, 2, 9),
+        problems: vec![],
+    });
+    let st = model.status().unwrap();
+    assert_eq!(st.head, "Refreshed · 2 sources gone through");
+    assert!(!st.trouble && st.problems.is_empty());
+}
+
+#[test]
+fn before_any_source_the_page_says_what_it_does_and_where_it_stays() {
+    // Under --demo the sources are never listed: no first run, the sample months stand.
+    let mut model = Model::default();
+    assert!(matches!(model.state(), State::Empty(None)));
+    assert!(!model.has_sources());
+    // Listed, and none: the first run, also once this month is read and has nothing.
+    model.set_sources(vec![]);
+    assert!(matches!(model.state(), State::FirstRun));
+    model.read(&[empty_month()]);
+    assert!(matches!(model.state(), State::FirstRun));
+    assert!(FIRST_RUN.contains("everything stays on this computer"));
+    assert_eq!(FIRST_RUN.matches(". ").count(), 0, "one sentence");
+    // A source added, not read yet: the month says to refresh.
+    model.set_sources(two_sources());
+    let State::Empty(view) = model.state() else {
+        panic!("a month with nothing read is empty")
+    };
+    let (head, body) = model.empty_words(view);
+    assert_eq!(head, "Nothing read for November 2026 yet.");
+    assert!(body.starts_with("Refresh reads the sources below"));
+    // Read and empty.
+    let mut quiet = empty_month();
+    quiet.coverage.read = 2;
+    model.read(&[quiet]);
+    let State::Empty(view) = model.state() else {
+        panic!("a month with nothing found is empty")
+    };
+    assert_eq!(model.empty_words(view).0, "Nothing in November 2026.");
+    // Every source removed, but the ledger still holds a month: it is shown, not the first run.
+    model.set_sources(vec![]);
+    model.read(&[november().0]);
+    assert!(matches!(model.state(), State::Ready(_)));
+    assert_eq!(model.sources(), []);
+}
+
+#[test]
+fn the_months_read_from_the_core_keep_those_with_something_in_them() {
+    let mut model = Model::default();
+    let (november, _) = november();
+    let mut december = empty_month();
+    december.month = d(2026, 12, 1);
+    let mut october = empty_month();
+    october.month = d(2026, 10, 1);
+    let mut september = empty_month();
+    september.month = d(2026, 9, 1);
+    september.coverage.read = 2;
+    let read = [december, november, october, september];
+    model.read(&read);
+    // December is the newest, kept though empty; October had nothing read, so is left out.
+    assert_eq!(model.title().as_deref(), Some("November 2026"));
+    assert_eq!(model.later(), Some(d(2026, 12, 1)));
+    assert_eq!(model.earlier(), Some(d(2026, 9, 1)));
+    // The month shown stays shown when the months are read again.
+    model.show(d(2026, 9, 1));
+    model.read(&read);
+    assert_eq!(model.title().as_deref(), Some("September 2026"));
+    // Its panel closes: the figures may have moved.
+    model.show(d(2026, 11, 1));
+    model.select(Figure::Bill(0));
+    model.read(&read);
+    assert_eq!(model.open(), None);
+}
+
+#[test]
+fn a_month_read_from_the_core_asks_it_for_the_lines_behind_a_figure() {
+    let (summary, entries) = november();
+    let mut model = Model::default();
+    model.read(std::slice::from_ref(&summary));
+    let month = d(2026, 11, 1);
+    // The coverage panel needs no lines.
+    model.select(Figure::Coverage);
+    assert_eq!(model.wanted(), None);
+    model.select(Figure::Bill(0));
+    let (m, f, ids) = model.wanted().expect("the bill's lines are asked for");
+    assert_eq!((m, f), (month, Figure::Bill(0)));
+    let bill: Vec<_> = (entries.iter()).filter(|e| ids.contains(&e.id)).collect();
+    assert_eq!(bill.len(), 1);
+    model.asked(month, Figure::Bill(0));
+    assert_eq!(model.wanted(), None, "asked once");
+    let panel = model.panel().unwrap();
+    assert!(panel.rows.is_empty());
+    assert_eq!(panel.none, "Reading the lines behind this figure…");
+    // An answer for another figure is dropped.
+    model.answered(month, Figure::Bill(1), Ok(vec![]));
+    assert_eq!(
+        model.panel().unwrap().none,
+        "Reading the lines behind this figure…"
+    );
+    model.answered(month, Figure::Bill(0), Ok(vec![bill[0].source.clone()]));
+    assert_eq!(
+        model.panel().unwrap().rows,
+        [SourceRow {
+            what: "riverside-power-nov.pdf".into(),
+            file: String::new(),
+            place: "line 8".into(),
+            quote: Some(bill[0].source.quote.clone()),
+            why: None,
+            open: Some("/home/sam/Statements/riverside-power-nov.pdf".into()),
+        }]
+    );
+    // Another figure asks again; the core's refusal is said.
+    model.select(Figure::Tile(TileKind::Spent));
+    let (m, f, _) = model.wanted().unwrap();
+    model.asked(m, f);
+    model.answered(
+        m,
+        f,
+        Err("The dashboard changed since this figure was shown.".into()),
+    );
+    let panel = model.panel().unwrap();
+    assert!(panel.rows.is_empty());
+    assert_eq!(
+        panel.none,
+        "Its lines could not be read: The dashboard changed since this figure was shown."
+    );
 }
