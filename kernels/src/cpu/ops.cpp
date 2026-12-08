@@ -643,7 +643,7 @@ larch_status mmvq_id_i8(larch_stream*, const larch_tensor* w_hot, const larch_te
     // Column col of each chosen expert, decoded once.
     std::vector<std::optional<i8_weights>> column(static_cast<size_t>(experts));
     for (int64_t col = 0; col < n; ++col) {
-      for (auto& c : column) c.reset();
+      for (auto& slot : column) slot.reset();
       for (int64_t r = 0; r < x.rows; ++r) {
         double sum = 0.0;
         for (int64_t j = 0; j < slots; ++j) {
