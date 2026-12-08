@@ -1975,7 +1975,12 @@ impl Loaded {
             .model
             .as_ref()
             .map_or((0, 0), |m| m.stream_pool_want());
-        let graphs_on = cfg.values[knob_id::DECODE_GRAPHS as usize] != 0.0;
+        // A load that records its routes runs eagerly: a replayed decode step records nothing, and
+        // a histogram of prompts alone cost m18 W4@8 18.6 % on the 5070 Ti (generated tokens route
+        // to other experts).
+        // ponytail: write the routes into the route log inside the graphs if a recording's speed matters.
+        let recording = partial.model.as_ref().is_some_and(|m| m.records_routes());
+        let graphs_on = cfg.values[knob_id::DECODE_GRAPHS as usize] != 0.0 && !recording;
         let paid = weights
             .as_ref()
             .is_some_and(|w| w.ledger.lock().expect("load ledger").graphs_paid);
@@ -4455,6 +4460,7 @@ impl Engine {
         let want = want.min(crate::fit::fed_slots(
             backend,
             self.sched.blocks.total() as u64,
+            self.cfg.values[knob_id::MAX_CONTEXT as usize] as u32,
         ));
         if slots >= want {
             self.grow_at = self.step + GROW_RETRY_STEPS;
@@ -10346,14 +10352,15 @@ mod tests {
         }
         if let Some((h, delta)) = shipped {
             std::fs::write(&model, &file).unwrap();
-            let id = crate::header_id(&model, g.data_offset).unwrap();
+            let (f, _) = larch_model::gguf::ModelFile::open(&model).unwrap();
+            let id = crate::router_id(&f, &g).unwrap();
             h.write(&hist).unwrap();
             let b = std::fs::read(&hist).unwrap();
             std::fs::remove_file(&hist).unwrap();
             if let Some(h) = beside {
                 h.write(&hist).unwrap();
             }
-            crate::FAKE_PROFILE.set(Some((file.len() as u64 + delta, id, b)));
+            crate::FAKE_PROFILE.set(Some((id + delta, b)));
         }
         crate::FAKE_CACHE.set(Some(cache));
         let (loaded, _, n, l) = fake_cuda_seats(short, |_, _| 1 << 30, None, Some(4), None);
@@ -10534,10 +10541,11 @@ mod tests {
     }
 
     /// A plain load (LARCH_EXPERT_CACHE unset) of a hybrid MoE on CUDA splits from a profile shipped
-    /// for its very file, matched by length and header; one for a file a byte longer is another
-    /// model's. A histogram beside the model wins over the shipped profile. `=0`, no profile, or
-    /// another file's load what whole layers load (the pool's plan), byte for byte; `=1` splits
-    /// from the shipped profile too.
+    /// for its model, matched by its routers: one recorded on another of its files (another
+    /// quantization, another length) too, one for other routers is another model's. A histogram
+    /// beside the model wins over the shipped profile. `=0`, no profile, or another model's load
+    /// what whole layers load (the pool's plan), byte for byte; `=1` splits from the shipped
+    /// profile too.
     #[test]
     fn a_plain_load_splits_from_its_shipped_profile() {
         let hot = hot();
@@ -10548,6 +10556,11 @@ mod tests {
         crate::FAKE_POOL.set(Some(layer0()));
         let whole = plan_with(Some("0"), None, None);
         let split = plan_with(None, None, Some((&hot, 0)));
+        let other_quant = larch_model::Histogram {
+            file_len: hot.file_len + 4_096,
+            ..hot.clone()
+        };
+        let quant = plan_with(None, None, Some((&other_quant, 0)));
         let got = [
             plan_with(None, None, None),
             plan_with(None, None, Some((&hot, 1))),
@@ -10560,7 +10573,8 @@ mod tests {
         crate::FAKE_POOL.set(None);
         assert_eq!(whole.0, 2, "whole layers move the pool's layer too");
         assert!(split.0 > 0 && split.1 > whole.1, "{split:?} {whole:?}");
-        assert_eq!(got, [whole; 3], "no profile, another file's, =0");
+        assert_eq!(got, [whole; 3], "no profile, another model's, =0");
+        assert_eq!(quant, split, "recorded on another quantization");
         assert_eq!(beside, split, "the file beside, as the shipped one");
         assert!(
             even_beside != split && wins == even_beside,
