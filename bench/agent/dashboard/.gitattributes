@@ -1,0 +1,4 @@
+# The test compares these files byte for byte with what gen.py writes; bench/.gitattributes keeps
+# LF line ends on every checkout. A PDF is bytes: its xref holds byte offsets and its entries end
+# in a space, as the format requires.
+*.pdf binary

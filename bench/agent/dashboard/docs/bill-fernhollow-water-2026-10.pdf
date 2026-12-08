@@ -1,0 +1,50 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>
+endobj
+5 0 obj
+<< /Length 615 >>
+stream
+BT
+/F1 9 Tf
+12 TL
+40 752 Td
+(FERNHOLLOW UTILITIES DISTRICT) Tj
+T* (Water and sewer bill) Tj
+T* (Account: FUD-0091-334) Tj
+T* (Customer: Mara Okafor) Tj
+T* (Service address: 88 Juniper Lane, Apt 4C, Fernhollow) Tj
+T* (Bill date: October 15, 2026) Tj
+T* (Service period: July 1, 2026 to September 30, 2026 \(quarterly\)) Tj
+T* (Water used: 9 CCF \(hundred cubic feet\)) Tj
+T* (Water base charge: $24.00) Tj
+T* (Water usage: 9 CCF at $4.36 per CCF: $39.24) Tj
+T* (Sewer charge: $31.50) Tj
+T* (Amount due: $94.74) Tj
+T* (Due date: November 20, 2026) Tj
+T* (Pay online, by phone at 555-0166, or by bank bill pay.) Tj
+ET
+endstream
+endobj
+xref
+0 6
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000115 00000 n 
+0000000241 00000 n 
+0000000336 00000 n 
+trailer
+<< /Size 6 /Root 1 0 R >>
+startxref
+1001
+%%EOF
