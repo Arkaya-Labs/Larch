@@ -32,7 +32,7 @@ pub use tokcheck::{TokcheckError, tokcheck};
 pub use tokenizer::{Detokenizer, INKLING_TAGS, Tokenizer};
 pub use transformer::{
     ExpertPlan, MMVQ_MAX_ROWS, MTP_GUESSES, MtpCache, MtpDrafter, PREFILL_STREAM_ROWS, Placement,
-    RouteCase, Transformer,
+    RouteCase, StoreStats, Transformer,
 };
 
 use larch_kernels::{Backend, DType, KError, KvPool, Stream, Tensor};
@@ -351,6 +351,13 @@ pub trait Model: Send {
     /// that never cuts.
     fn run_host(&self, _s: &Stream, _tag: u64, _live: u32) -> Result<(), KError> {
         Err(KError::Unsupported)
+    }
+
+    /// After a step's results reach the host (its sync): a failure the device found in the step,
+    /// past which they must not be used, such as the SSD expert store's device check missing an
+    /// answer. `Ok` for a model that has none.
+    fn step_status(&self) -> Result<(), KError> {
+        Ok(())
     }
 
     /// The host step before each forward pass, eager or a replay's first piece: the token

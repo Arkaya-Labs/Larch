@@ -609,11 +609,12 @@ kernel void mmvq_id(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], bytes_in
   const uint last = a.weighted ? a.slots : first + 1;
   float y[32], sum = 0;
   for (uint j = first; j < last; ++j) {
-    const uint row = uint(at<int>(ids + r * a.ids_rs, 4, j)) * a.n + n;
+    const uint e = uint(at<int>(ids + r * a.ids_rs, 4, j)), row = e * a.n + n;
     device const half* xr = (device const half*)(x + r * a.x_rs + j * a.x_slot_rs);
+    bytes_in wr = w + expert_at(a, e) + u64(n) * a.w_rs;
     float acc = 0;
     for (uint c = lane; c < a.k / 32; c += 32) {
-      deq32<QK, BYTES, F>(w + u64(row) * a.w_rs, c, y);
+      deq32<QK, BYTES, F>(wr, c, y);
       float s = 0;
       for (int i = 0; i < 32; ++i) s += y[i] * float(xr[c * 32 + i]);
       acc += s;
@@ -693,7 +694,7 @@ kernel void mmvq_id1(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], bytes_i
     const uint e = uint(at<int>(ids + r * a.ids_rs, 4, j));
     float gv[MMVQ1_NR] = {};  // GU: the gate's sums, before pass 1's up
     for (short pass = 0; pass < (GU ? 2 : 1); ++pass) {
-    bytes_in we = (GU && pass ? wt : w) + u64(e) * a.n * a.w_rs, xr = x + r * a.x_rs + j * a.x_slot_rs;
+    bytes_in we = (GU && pass ? wt : w) + expert_at(a, e), xr = x + r * a.x_rs + j * a.x_slot_rs;
     float sum[MMVQ1_NR] = {};
     if (BYTES == 110)
       mmvq1_q3_k_sum(we, a.w_rs, n0, a.n, a.k, xr, lane, sum);
@@ -754,7 +755,7 @@ kernel void vv_mmvq_id_rq3(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], b
   float acc[RS] = {};
   for (uint j = first; j < last; ++j) {
     const uint e = uint(at<int>(ids + r * a.ids_rs, 4, j));
-    bytes_in we = w + u64(e) * a.n * a.w_rs;
+    bytes_in we = w + expert_at(a, e);
     device const half* xr = (device const half*)(x + r * a.x_rs + j * a.x_slot_rs);
     bytes_in wr[RS];
 #pragma clang loop unroll(full)
@@ -897,7 +898,7 @@ kernel void mmvq_id1n(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], bytes_
     const uint e = uint(at<int>(ids + r * a.ids_rs, 4, j));
     float gv[C] = {};  // GU: the gate's sums, before pass 1's up
     for (short pass = 0; pass < (GU ? 2 : 1); ++pass) {
-    bytes_in we = (GU && pass ? wt : w) + u64(e) * a.n * a.w_rs, xr = x + r * a.x_rs + j * a.x_slot_rs;
+    bytes_in we = (GU && pass ? wt : w) + expert_at(a, e), xr = x + r * a.x_rs + j * a.x_slot_rs;
     float sum[C] = {};
     for (uint u = g; u < C * nb; u += G) {
       const uint c = u / nb, ib = u % nb, col = min(n0 + c, a.n - 1);  // a ragged tail recomputes column n - 1
@@ -975,6 +976,15 @@ kernel void vv_moe_group(bytes_in ids [[buffer(0)]], device uint* g [[buffer(1)]
   }
 }
 
+// mmvq_id_mixed's ids as mmvq_id's kernels take them: pair (r, j)'s expert e = ids[r, j] has table entry t, hot
+// slot t (t >= 0) or cold slot -1 - t, which expert_at places at id split - 1 - t. Thread (j, r), into i32 [rows,
+// slots] out.
+kernel void vv_moe_remap(bytes_in ids [[buffer(0)]], bytes_in table [[buffer(1)]], device int* out [[buffer(2)]],
+                         constant remap_args& a [[buffer(3)]], uint2 p [[thread_position_in_grid]]) {
+  const int t = at<int>(table, a.table_rs, uint(at<int>(ids + p.y * a.ids_rs, 4, p.x)));
+  out[p.y * a.slots + p.x] = t >= 0 ? t : int(a.split) - 1 - t;
+}
+
 // mmvq_id grouped by expert: one simdgroup per column n of expert tg.y, over the pairs vv_moe_group listed for
 // it. Each pair's sum runs in mmvq_id's order, so the results match its bits. Weighted, out is f32 [pairs, n]
 // scratch that vv_moe_reduce sums.
@@ -989,9 +999,10 @@ kernel void mmvq_id_grouped(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], 
   const uint p0 = g[e], p1 = g[e + 1], blocks = a.k / 32, row = e * a.n + n;
   if (p0 == p1) return;
   device const uint* order = g + a.experts + 1;
+  bytes_in wr = w + expert_at(a, e) + u64(n) * a.w_rs;
   float y[MOE_GROUP_T][32];
   for (uint t = 0; t < MOE_GROUP_T; ++t)
-    if (lane + 32 * t < blocks) deq32<QK, BYTES, F>(w + u64(row) * a.w_rs, lane + 32 * t, y[t]);
+    if (lane + 32 * t < blocks) deq32<QK, BYTES, F>(wr, lane + 32 * t, y[t]);
   for (uint i = p0; i < p1; ++i) {
     const uint q = order[i], r = q / a.slots, j = q % a.slots;
     device const half* xr = (device const half*)(x + r * a.x_rs + j * a.x_slot_rs);
@@ -1336,7 +1347,7 @@ static void pf_load(bytes_in x, bytes_in w, constant id_args& a, threadgroup con
   }
   const uint hs = k0 / 16 + tid % HS, c = hs / 2;
   if (r < a.n && c < blocks) {
-    wq = load16_q3_k(w + u64(e * a.n + r) * a.w_rs + c / 8 * BYTES, int(c % 8), int(hs % 2));
+    wq = load16_q3_k(w + expert_at(a, e) + u64(r) * a.w_rs + c / 8 * BYTES, int(c % 8), int(hs % 2));
   } else {
     for (int l = 0; l < 8; ++l) wq.q[l] = wq.hm[l] = 0;
     wq.s0 = wq.s1 = 0;
@@ -1602,7 +1613,7 @@ kernel void mmvq_id_mm_sg(bytes_in w [[buffer(0)]], bytes_in x [[buffer(1)]], de
   threadgroup half* xs = ws + TN * L;
   threadgroup float* cs = (threadgroup float*)smem;
   threadgroup u64 xoff[TM];  // byte offset of each pair's x row; ~0: past the expert's pairs, staged as zeros
-  bytes_in we = w + u64(e) * a.n * a.w_rs;  // expert e's rows
+  bytes_in we = w + expert_at(a, e);  // expert e's rows
   for (uint m0 = p0; m0 < p1; m0 += TM) {
     for (uint m = tid; m < TM; m += NT) {
       const uint q = m0 + m < p1 ? order[m0 + m] : 0;

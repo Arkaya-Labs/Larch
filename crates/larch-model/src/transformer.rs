@@ -34,7 +34,11 @@ mod qwen35;
 mod qwen35_mtp;
 #[path = "qwen4.rs"]
 mod qwen4;
+#[path = "store.rs"]
+mod store;
+
 pub use qwen35_mtp::{MTP_GUESSES, MtpCache, MtpDrafter};
+pub use store::StoreStats;
 
 /// CUDA step-row ceiling for Q4_K/Q6_K in models at least 3584 wide; otherwise 16.
 // ponytail: CUDA R=32 from cold Q4_K/Q6_K layer totals on sm_120 (11 Oct 2026);
@@ -450,6 +454,14 @@ pub struct ExpertPlan {
     /// Dynamic residency: host memory keeps every expert of a split layer, and hot host experts
     /// move into cold device slots between steps (see [`Transformer::load_cached`]).
     pub dynamic: bool,
+    /// The SSD expert store, in place of host memory: a split layer keeps its resident experts in
+    /// slots of the device's store buffer, and a step reads each expert it picks that is not there
+    /// from the model file into the slot of a cold one (`store.rs`). Its output is the whole
+    /// layer's, bit for bit, where the device's `mmvq_id_mixed` gives `mmvq_id`'s bytes (larch.h:
+    /// the CPU reference, CUDA and Metal); a device without the call refuses the load. A store layer keeps
+    /// at least the routed count of experts. Leaves `dynamic` unused, and refuses a mixed-layer file
+    /// as the expert cache does.
+    pub store: bool,
 }
 
 /// A split MoE layer: gate, up and down of its resident experts in slots of [`ExpertCache::dev`]
@@ -1110,6 +1122,8 @@ pub struct Transformer {
     fused_on: Fused,
     /// [`Transformer::refuse_fused`]: every fused entry answers UNSUPPORTED without running.
     refuse_fused: bool,
+    /// The SSD expert store ([`ExpertPlan::store`]), whose buffer [`store::STORE_BASE`] offsets index.
+    store: Option<store::Store>,
 }
 
 /// Apple silicon's 16 KiB pages; a multiple of every smaller page, which wrap_host checks.
@@ -1776,6 +1790,18 @@ impl Transformer {
                 .collect::<Result<_, _>>()?,
             _ => Vec::new(),
         };
+        // The SSD expert store takes the plan's split layers: their experts leave the weights as a
+        // split layer's do, into the store buffer and the file, not host memory.
+        let (splits, stored) = match (plan.is_some_and(|p| p.store), moe) {
+            (true, Some(m)) => {
+                let layout = store::Layout::plan(&g, &splits, m, d)?;
+                (
+                    Vec::new(),
+                    splits.iter().any(Option::is_some).then_some(layout),
+                )
+            }
+            _ => (splits, None),
+        };
         // The MTP block's experts leave the device first: a whole-layer load with any host layer
         // keeps them in host memory (one CPU section a drafter step).
         let off_device = |i: u32| {
@@ -1916,7 +1942,14 @@ impl Transformer {
         let host_gaps = host
             .iter()
             .map(|&(o, b)| (g.data_offset + o, g.data_offset + o + b));
-        let gaps: Vec<(u64, u64)> = gap.into_iter().chain(table).chain(host_gaps).collect();
+        // The store layers' experts, by file offset: the wraps go around them as around host layers'.
+        let store_spans = stored
+            .as_ref()
+            .zip(moe)
+            .map_or_else(Vec::new, |(l, m)| l.spans(m.experts));
+        let gaps: Vec<(u64, u64)> = (gap.into_iter().chain(table).chain(host_gaps))
+            .chain(store_spans.iter().copied())
+            .collect();
         let mut file_map = None;
         // A split model's parts are not one map: its load uploads.
         let mapped = match f.get_ref().file().map(Mmap::map) {
@@ -1944,6 +1977,7 @@ impl Transformer {
             .filter(|_| host_embed)
             .map(|t| (t.offset, t.bytes));
         let mut gone = host.clone();
+        gone.extend((store_spans.iter()).map(|&(a, b)| (a - g.data_offset, b - a)));
         if mapped.is_none() {
             gone.extend(side_only(&g, &cfg).map(|t| (t.offset, t.bytes)));
             gone.extend(embd);
@@ -1974,7 +2008,7 @@ impl Transformer {
             if gone.iter().any(|&(o, b)| t.offset < o + b && o < end) {
                 return Err(LoadError::BadGguf(code::TENSOR, g.data_offset + t.offset));
             }
-            // A mapped load's gone bytes are only host experts, in the gaps between its wraps.
+            // A mapped load's gone bytes are only host and store experts, in the gaps between its wraps.
             match file_mapped {
                 true => Ok(t.offset),
                 false => Ok(t.offset - sum_before(&gone, t.offset)),
@@ -2233,14 +2267,24 @@ impl Transformer {
                                 })
                             }
                         };
+                        // A store layer's experts in the store buffer, as the layout checked them.
+                        let views = stored.as_ref().and_then(|l| l.views(i as usize, m.experts));
+                        let [gate, up, down] = match views {
+                            Some(v) => v,
+                            None => [
+                                need(&n("ffn_gate_exps.weight"), &[he, ef, d])?,
+                                need(&n("ffn_up_exps.weight"), &[he, ef, d])?,
+                                need(&n("ffn_down_exps.weight"), &[he, d, ef])?,
+                            ],
+                        };
                         Ffn::Moe {
                             router: side(&n("ffn_gate_inp.weight"), &[e, d])?,
                             raw: (cfg.arch == Arch::Qwen3Moe)
                                 .then(|| raw(&n("ffn_gate_inp.weight"), &[e, d]))
                                 .transpose()?,
-                            gate: need(&n("ffn_gate_exps.weight"), &[he, ef, d])?,
-                            up: need(&n("ffn_up_exps.weight"), &[he, ef, d])?,
-                            down: need(&n("ffn_down_exps.weight"), &[he, d, ef])?,
+                            gate,
+                            up,
+                            down,
                             host: off_device(i),
                             shared,
                             cold: cold
@@ -2732,6 +2776,13 @@ impl Transformer {
                 Ok(Some(b))
             })
             .collect::<Result<Vec<_>, LoadError>>()?;
+        // The store layers' kept experts, read from the file into their slots.
+        let store = match (stored, moe) {
+            (Some(layout), Some(m)) => {
+                Some(store::Store::fill(layout, path, m, r as u64, s, alloc)?)
+            }
+            _ => None,
+        };
         let buf = |t: DType, cols: i64| alloc(t.bytes((r * cols) as u64));
         let largest = (layers.iter().chain(mtp.as_ref().map(|m| &m.layer)))
             .flat_map(Layer::linears)
@@ -2822,6 +2873,7 @@ impl Transformer {
             fused: larch_kernels::routes().fused,
             fused_on: fused_defaults(device_backend, props.arch_code),
             refuse_fused: false,
+            store,
         };
         t.refuse_unsupported(dev, s)?;
         Ok(t)
@@ -2835,6 +2887,32 @@ impl Transformer {
     fn refuse_unsupported(&self, dev: &Device, s: &Stream) -> Result<(), LoadError> {
         if let Some(q4) = &self.q4 {
             q4.refuse_unsupported(dev, s)?;
+        }
+        // A store's prompt steps take mmvq_id_mixed at each of its experts' dtypes: one row on zeros
+        // each, the table at 512, x at 1024, the id at 1536, the output at 2048.
+        for dtype in self
+            .store
+            .as_ref()
+            .map_or_else(Vec::new, store::Store::dtypes)
+        {
+            let ran = (|| {
+                let b = Buffer::alloc(dev, 4096)?;
+                s.upload(&b, 0, &[0u8; 4096])?;
+                let w = Tensor::new(&b, 0, dtype, &[1, 256])?;
+                let table = Tensor::new(&b, 512, DType::I32, &[1])?;
+                let x = Tensor::new(&b, 1024, DType::F16, &[1, 256])?;
+                let ids = Tensor::new(&b, 1536, DType::I32, &[1, 1])?;
+                let out = Tensor::new(&b, 2048, DType::F16, &[1, 1, 1])?;
+                ops::mmvq_id_mixed(s, &w, &w, &table, &x, &ids, None, &out)?;
+                s.sync()
+            })();
+            match ran {
+                Err(KError::Unsupported) => {
+                    let ty = gguf::ggml_type(dtype).unwrap_or(0);
+                    return Err(LoadError::UnsupportedQuant(ty));
+                }
+                r => r.map_err(backend)?,
+            }
         }
         let layers: Vec<&Layer> = self
             .layers
@@ -3227,8 +3305,14 @@ impl Transformer {
         if !host {
             let sc = [&self.sc.gate, &self.sc.up, &self.sc.act];
             let table = self.cold_tables.get(layer).and_then(Option::as_ref);
-            let experts = Experts::of(experts, cold, table, |w| self.t(w))?;
-            routed(s, self.check_rows(), experts, sc, m, h, &ids, &weights, out)?;
+            match self.store_fits(layer, rows) {
+                true => {
+                    let ex = Experts::of(experts, cold, table, |w| self.t(w))?;
+                    let on = self.store_ids(s, layer, h, &ids)?;
+                    routed(s, self.check_rows(), ex, sc, m, h, &on, &weights, out)?;
+                }
+                false => self.store_mixed(s, layer, m, h, &ids, &weights, out)?,
+            }
             if let Some(ad) = ad {
                 let act = [sc[2], sc[0], sc[1]];
                 let y = adapt(s, self.check_rows(), ad, act, m, &ids, &weights, rows, d)?;
@@ -3544,6 +3628,7 @@ impl Transformer {
                 (ids, weights, sh)
             }
         };
+        let ids = self.store_ids(s, layer, h, &ids)?;
         let act = self.fused_act(s, [experts[0], experts[1]], h, &ids)?;
         let down = self.t(experts[2])?;
         let sd = sh.as_ref().map(|(w, a, g)| (self.t(*w), a, g));
@@ -3604,8 +3689,8 @@ impl Transformer {
     }
 
     /// Whether layer `layer`'s MoE block at `rows` rows takes [`Transformer::fused_moe`]: a resident layer, no
-    /// adapters or router deltas, every projection on mmvq, and room for the shared expert's activation in t (and
-    /// for its refused down's output in gate).
+    /// adapters or router deltas, every projection on mmvq, room for the shared expert's activation in t (and
+    /// for its refused down's output in gate), and a store layer's picks in its slots.
     fn moe_fusable(
         &self,
         layer: usize,
@@ -3623,6 +3708,7 @@ impl Transformer {
             && shared_ok
             && self.adapters.get(layer).is_none_or(Option::is_none)
             && self.router_deltas.get(layer).is_none_or(Option::is_none)
+            && self.store_fits(layer, rows)
     }
 
     /// The host experts of `layer` in a step of `rows` rows, the section between moe_route and the
@@ -3988,6 +4074,10 @@ impl Transformer {
         if w.side {
             return w.t(self.side.as_ref().ok_or(KError::InvalidArg)?);
         }
+        if let Some(off) = w.off.checked_sub(store::STORE_BASE) {
+            let st = self.store.as_ref().ok_or(KError::InvalidArg)?;
+            return W { off, ..w }.t(st.buf());
+        }
         match self.hi.iter().rev().find(|(_, at)| w.off >= *at) {
             Some((b, at)) => W {
                 off: w.off - at,
@@ -4322,8 +4412,15 @@ impl Model for Transformer {
         Ok(true)
     }
 
+    fn step_status(&self) -> Result<(), KError> {
+        self.store_status()
+    }
+
     fn run_host(&self, s: &Stream, tag: u64, live: u32) -> Result<(), KError> {
         let (layer, rows, check) = untag(tag);
+        if self.store_replay(s, layer, rows, i64::from(live))? {
+            return Ok(());
+        }
         // On an all-split load no layer waits on the route log, so a replay's routes skew nothing.
         let count = self.split_cache().is_some() && self.route_log.is_none();
         self.host_experts(s, layer, rows, 0, i64::from(live), check, count)
@@ -5244,6 +5341,7 @@ mod tests {
             let plan = ExpertPlan {
                 resident,
                 dynamic: false,
+                store: false,
             };
             let mut m = Transformer::load_cached(&path, &dev, &s, 3, &plan).unwrap();
             let h = Histogram::uniform(0, tiny::LAYERS, tiny::EXPERTS);
@@ -6832,6 +6930,7 @@ mod tests {
         let plan = ExpertPlan {
             resident: vec![vec![0, 1], vec![3]],
             dynamic: false,
+            store: false,
         };
         let mut m = Transformer::load_chunked(
             &path,
@@ -7011,6 +7110,7 @@ mod tests {
         let plan = ExpertPlan {
             resident: vec![vec![0, 1], vec![3]],
             dynamic: false,
+            store: false,
         };
         let m = Transformer::load_cached(&path, &dev, &s, 8, &plan).unwrap();
         std::fs::remove_file(&path).unwrap();
@@ -7049,6 +7149,7 @@ mod tests {
             let plan = ExpertPlan {
                 resident,
                 dynamic: false,
+                store: false,
             };
             let mut m = Transformer::load_cached(&path, &dev, &s, 8, &plan).unwrap();
             let h = Histogram::uniform(0, tiny::LAYERS, tiny::EXPERTS);
@@ -7089,6 +7190,7 @@ mod tests {
         let plan = ExpertPlan {
             resident: vec![vec![0, 1], vec![3]],
             dynamic: false,
+            store: false,
         };
         let split = Transformer::load_cached(&path, &dev, &s, 8, &plan).unwrap();
         std::fs::remove_file(&path).unwrap();
