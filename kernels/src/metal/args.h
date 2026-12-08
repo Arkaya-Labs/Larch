@@ -321,6 +321,7 @@ struct qsa_nax_args {
   attn_args a;
   u64 sel_rs;
   u32 block, top;
+};
 /// Inkling 2's entries (larch.h ABI 6, inkling.metal). f32_* flags pick a tensor's f32 form over f16.
 /// softcap and loop_gate: thread (column, row); rs as each tensor's row stride.
 struct softcap_args {
