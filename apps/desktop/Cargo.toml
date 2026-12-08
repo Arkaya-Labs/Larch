@@ -29,6 +29,14 @@ iana-time-zone = "0.1"
 gpui = "0.2.2"
 # A BMP or TIFF screenshot from the clipboard becomes a PNG larch decodes (gpui's own version).
 image = { version = "0.25", default-features = false, features = ["bmp", "tiff", "png", "gif"] }
+# LaTeX formulas in replies (math.rs): RaTeX, a pure-Rust KaTeX port, lays them out and writes
+# an SVG of the glyph outlines gpui draws; its KaTeX fonts also set inline math. No chemistry
+# (mhchem) for now, which would add fancy-regex.
+ratex-katex-fonts = "0.1.16"
+ratex-layout = { version = "0.1.16", default-features = false }
+ratex-parser = { version = "0.1.16", default-features = false }
+ratex-svg = { version = "0.1.16", default-features = false, features = ["embed-fonts"] }
+ratex-types = "0.1.16"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

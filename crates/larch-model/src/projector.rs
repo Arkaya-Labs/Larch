@@ -1,10 +1,12 @@
-//! Either image projector the engine pairs with a text model, by its GGUF header: InternVL's
-//! (`internvl`, [`crate::vision`]: 448-pixel tiles, sequential positions) or Qwen3-VL's
-//! (`qwen3vl_merger`, [`crate::qwen_vision`]: the whole image at about its size, M-RoPE positions).
+//! Any image projector the engine pairs with a text model, by its GGUF header: InternVL's
+//! (`internvl`, [`crate::vision`]: 448-pixel tiles, sequential positions), Qwen3-VL's
+//! (`qwen3vl_merger`, [`crate::qwen_vision`]: the whole image at about its size, M-RoPE positions) or
+//! Inkling 2's (`inkling2v`, [`crate::inkling_vision`]: the whole image at its size, sequential
+//! positions, in a message block of its own).
 //!
 //! The engine encodes an image in **units** and caches encoded units: an InternVL tile of
-//! `tile_tokens` rows, or a Qwen image whole (one unit of all its rows), so a step that reaches an
-//! image row encodes the unit holding it at most once.
+//! `tile_tokens` rows, or a Qwen or Inkling image whole (one unit of all its rows), so a step that
+//! reaches an image row encodes the unit holding it at most once.
 
 use std::fs::File;
 use std::io::BufReader;
@@ -14,14 +16,16 @@ use larch_kernels::{Device, KError, Stream, Tensor};
 use larch_records::LoadError;
 
 use crate::gguf::Gguf;
+use crate::inkling_vision::{self, InklingPixels, InklingVision, InklingVisionConfig};
 use crate::qwen_vision::{self, EncodeJob, QwenPixels, QwenVision, QwenVisionConfig};
 use crate::vision::{self, Pixels, Rgb, Vision, VisionConfig};
 
-/// Either projector's geometry.
+/// A projector's geometry.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ProjectorConfig {
     InternVl(VisionConfig),
     Qwen(QwenVisionConfig),
+    Inkling(InklingVisionConfig),
 }
 
 impl ProjectorConfig {
@@ -29,7 +33,12 @@ impl ProjectorConfig {
     /// the type's own errors for a bad file of a known one.
     pub fn from_gguf(g: &Gguf) -> Result<ProjectorConfig, LoadError> {
         match VisionConfig::from_gguf(g) {
-            Err(LoadError::UnsupportedArch) => QwenVisionConfig::from_gguf(g).map(Self::Qwen),
+            Err(LoadError::UnsupportedArch) => match QwenVisionConfig::from_gguf(g) {
+                Err(LoadError::UnsupportedArch) => {
+                    InklingVisionConfig::from_gguf(g).map(Self::Inkling)
+                }
+                r => r.map(Self::Qwen),
+            },
             r => r.map(Self::InternVl),
         }
     }
@@ -39,6 +48,7 @@ impl ProjectorConfig {
         match self {
             Self::InternVl(c) => c.proj_dim,
             Self::Qwen(c) => c.proj_dim,
+            Self::Inkling(c) => c.proj_dim,
         }
     }
 
@@ -47,6 +57,7 @@ impl ProjectorConfig {
         match self {
             Self::InternVl(c) => c.tokens_for(w, h),
             Self::Qwen(c) => c.tokens_for(w, h),
+            Self::Inkling(c) => c.tokens_for(w, h),
         }
     }
 
@@ -55,6 +66,7 @@ impl ProjectorConfig {
         match self {
             Self::InternVl(c) => c.tile_tokens(),
             Self::Qwen(c) => c.tokens_for(w, h),
+            Self::Inkling(c) => c.tokens_for(w, h),
         }
     }
 
@@ -63,6 +75,7 @@ impl ProjectorConfig {
         match self {
             Self::InternVl(c) => c.tile_tokens(),
             Self::Qwen(c) => c.max_tokens(),
+            Self::Inkling(c) => c.max_tokens(),
         }
     }
 
@@ -71,6 +84,7 @@ impl ProjectorConfig {
         match self {
             Self::InternVl(c) => (vision::MAX_TILES + 1) * c.tile_tokens(),
             Self::Qwen(c) => c.max_tokens(),
+            Self::Inkling(c) => c.max_tokens(),
         }
     }
 
@@ -78,7 +92,7 @@ impl ProjectorConfig {
     /// y = i / nx), which then takes max(nx, ny) positions; None for sequential positions.
     pub fn grid_for(&self, w: u32, h: u32) -> Option<(u32, u32)> {
         match self {
-            Self::InternVl(_) => None,
+            Self::InternVl(_) | Self::Inkling(_) => None,
             Self::Qwen(c) => {
                 let (gx, gy) = c.grid_for(w, h);
                 Some((gx / c.merge, gy / c.merge))
@@ -91,6 +105,17 @@ impl ProjectorConfig {
         match self {
             Self::InternVl(_) => (vision::IMAGE_BEGIN, vision::IMAGE_END),
             Self::Qwen(_) => (qwen_vision::IMAGE_BEGIN, qwen_vision::IMAGE_END),
+            Self::Inkling(_) => (inkling_vision::IMAGE_BEGIN, inkling_vision::IMAGE_END),
+        }
+    }
+
+    /// `rendered` (a chat with `mark` where each image goes) laid out for this projector's model:
+    /// Inkling 2 gives each image a message block of its own ([`inkling_vision::split_media`]); the
+    /// others take the marks where they are.
+    pub fn split_media<'a>(&self, rendered: &'a str, mark: &str) -> std::borrow::Cow<'a, str> {
+        match self {
+            Self::Inkling(_) => inkling_vision::split_media(rendered, mark).into(),
+            _ => rendered.into(),
         }
     }
 
@@ -99,6 +124,7 @@ impl ProjectorConfig {
         match self {
             Self::InternVl(c) => ImagePixels::InternVl(Pixels::new(img, c)),
             Self::Qwen(c) => ImagePixels::Qwen(QwenPixels::new(img, c)),
+            Self::Inkling(c) => ImagePixels::Inkling(InklingPixels::new(img, c)),
         }
     }
 
@@ -110,6 +136,11 @@ impl ProjectorConfig {
                 patches: vec![0; (c.patches() * c.patch_len()) as usize],
             }),
             Self::Qwen(c) => ImagePixels::Qwen(QwenPixels {
+                gx: c.merge,
+                gy: c.merge,
+                patches: vec![0; (c.merge * c.merge * c.patch_len()) as usize],
+            }),
+            Self::Inkling(c) => ImagePixels::Inkling(InklingPixels {
                 gx: c.merge,
                 gy: c.merge,
                 patches: vec![0; (c.merge * c.merge * c.patch_len()) as usize],
@@ -137,6 +168,18 @@ impl ProjectorConfig {
                     patches: vec![0; (g * g * c.patch_len()) as usize],
                 })
             }
+            Self::Inkling(c) => {
+                let mut side = WARM_UP_SIDE;
+                while side > 1 && side * side > c.max_tokens() {
+                    side -= 1;
+                }
+                let g = side * c.merge;
+                ImagePixels::Inkling(InklingPixels {
+                    gx: g,
+                    gy: g,
+                    patches: vec![0; (g * g * c.patch_len()) as usize],
+                })
+            }
         }
     }
 }
@@ -144,11 +187,12 @@ impl ProjectorConfig {
 /// Rows per side of the Qwen warm-up input ([`ProjectorConfig::warm_up_input`]).
 pub const WARM_UP_SIDE: u32 = 16;
 
-/// An image cut for either encoder.
+/// An image cut for one encoder.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ImagePixels {
     InternVl(Pixels),
     Qwen(QwenPixels),
+    Inkling(InklingPixels),
 }
 
 impl ImagePixels {
@@ -156,7 +200,7 @@ impl ImagePixels {
     pub fn units(&self) -> u32 {
         match self {
             Self::InternVl(p) => p.tiles,
-            Self::Qwen(_) => 1,
+            Self::Qwen(_) | Self::Inkling(_) => 1,
         }
     }
 
@@ -164,6 +208,7 @@ impl ImagePixels {
     pub fn unit_rows(&self, c: &ProjectorConfig) -> u32 {
         match (self, c) {
             (Self::Qwen(p), ProjectorConfig::Qwen(q)) => p.tokens(q),
+            (Self::Inkling(p), ProjectorConfig::Inkling(q)) => p.tokens(q),
             _ => c.max_unit_rows(),
         }
     }
@@ -184,15 +229,24 @@ impl ImagePixels {
                     && rows <= q.max_tokens()
                     && p.patches.len() == (p.gx * p.gy * q.patch_len()) as usize
             }
+            (Self::Inkling(p), ProjectorConfig::Inkling(q)) => {
+                let m = q.merge;
+                p.gx.is_multiple_of(m)
+                    && p.gy.is_multiple_of(m)
+                    && p.tokens(q) == rows
+                    && rows <= q.max_tokens()
+                    && p.patches.len() == (p.gx * p.gy * q.patch_len()) as usize
+            }
             _ => false,
         }
     }
 }
 
-/// Either projector on a device.
+/// A projector on a device.
 pub enum Projector {
     InternVl(Vision),
     Qwen(QwenVision),
+    Inkling(InklingVision),
 }
 
 impl Projector {
@@ -210,6 +264,9 @@ impl Projector {
         match ProjectorConfig::from_gguf(&g)? {
             ProjectorConfig::InternVl(_) => Vision::load(path, dev, s, d_model).map(Self::InternVl),
             ProjectorConfig::Qwen(_) => QwenVision::load(path, dev, s, d_model).map(Self::Qwen),
+            ProjectorConfig::Inkling(_) => {
+                InklingVision::load(path, dev, s, d_model).map(Self::Inkling)
+            }
         }
     }
 
@@ -226,6 +283,7 @@ impl Projector {
         match self {
             Self::InternVl(v) => ProjectorConfig::InternVl(*v.config()),
             Self::Qwen(v) => ProjectorConfig::Qwen(*v.config()),
+            Self::Inkling(v) => ProjectorConfig::Inkling(*v.config()),
         }
     }
 
@@ -242,14 +300,15 @@ impl Projector {
         match (self, px) {
             (Self::InternVl(v), ImagePixels::InternVl(p)) => v.encode_tile(s, p, unit, out),
             (Self::Qwen(v), ImagePixels::Qwen(p)) if unit == 0 => v.encode(s, p, out),
+            (Self::Inkling(v), ImagePixels::Inkling(p)) if unit == 0 => v.encode(s, p, out),
             _ => Err(KError::InvalidArg),
         }
     }
 
-    /// Whether a unit can be encoded some layers at a time ([`Self::begin`]): a Qwen image can, an
-    /// InternVL tile (about 110 ms on a 3050) encodes in one call.
+    /// Whether a unit can be encoded some layers at a time ([`Self::begin`]): a Qwen or Inkling
+    /// image can, an InternVL tile (about 110 ms on a 3050) encodes in one call.
     pub fn sliced(&self) -> bool {
-        matches!(self, Self::Qwen(_))
+        matches!(self, Self::Qwen(_) | Self::Inkling(_))
     }
 
     /// The encoder's layers: what [`Self::advance`] counts.
@@ -257,6 +316,7 @@ impl Projector {
         match self {
             Self::InternVl(v) => v.config().n_layer,
             Self::Qwen(v) => v.config().n_layer,
+            Self::Inkling(v) => v.config().n_layer,
         }
     }
 
@@ -266,7 +326,8 @@ impl Projector {
     pub fn begin(&self, s: &Stream, px: &ImagePixels, unit: u32) -> Result<EncodeJob, KError> {
         match (self, px) {
             (Self::Qwen(v), ImagePixels::Qwen(p)) if unit == 0 => v.begin(s, p),
-            (Self::Qwen(_), _) => Err(KError::InvalidArg),
+            (Self::Inkling(v), ImagePixels::Inkling(p)) if unit == 0 => v.begin(s, p),
+            (Self::Qwen(_) | Self::Inkling(_), _) => Err(KError::InvalidArg),
             _ => Err(KError::Unsupported),
         }
     }
@@ -275,6 +336,7 @@ impl Projector {
     pub fn advance(&self, s: &Stream, job: &mut EncodeJob, layers: u32) -> Result<bool, KError> {
         match self {
             Self::Qwen(v) => v.advance(s, job, layers),
+            Self::Inkling(v) => v.advance(s, job, layers),
             Self::InternVl(_) => Err(KError::Unsupported),
         }
     }
@@ -283,6 +345,7 @@ impl Projector {
     pub fn finish(&self, s: &Stream, job: EncodeJob, out: &Tensor) -> Result<(), KError> {
         match self {
             Self::Qwen(v) => v.finish(s, job, out),
+            Self::Inkling(v) => v.finish(s, job, out),
             Self::InternVl(_) => Err(KError::Unsupported),
         }
     }
@@ -293,6 +356,7 @@ impl Projector {
         match self {
             Self::InternVl(v) => v.ids(n),
             Self::Qwen(v) => v.ids(n),
+            Self::Inkling(v) => v.ids(n),
         }
     }
 }

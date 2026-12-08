@@ -847,3 +847,90 @@ fn a_host_buffer_is_every_cpu_streams_own_then_a_copy_source() {
     // Another device's plain buffer is not a CPU stream's own.
     assert_eq!(cs.upload(&plain, 0, &data), Err(KError::InvalidArg));
 }
+
+#[test]
+fn qsa_in_two_steps() {
+    // One decode row at position 5 over blocks of 2 (3 complete), top 1. The plane's pooled keys
+    // (block b at slot b) give block 1 the only positive score, so select picks it.
+    let (dev, s) = cpu();
+    let pk = up(&dev, &s, &[0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0].map(h));
+    let pv = up(&dev, &s, &[0u16; 8]);
+    let plane = KvPool {
+        k: &pk,
+        v: &pv,
+        n_blocks: 1,
+        block_tokens: 4,
+        n_layers: 1,
+        n_kv_heads: 1,
+        head_dim: 2,
+        dtype: F16,
+    };
+    let iq = up(&dev, &s, &[1.0, 0.0].map(h));
+    let (zero, lens, picks) = (
+        up(&dev, &s, &[0i32]),
+        up(&dev, &s, &[6i32]),
+        up(&dev, &s, &[7i32]),
+    );
+    let (lens, picks_t) = (t(&lens, I32, &[1]), t(&picks, I32, &[1, 1]));
+    ops::qsa_select(
+        &s,
+        &t(&iq, F16, &[1, 1, 2]),
+        &plane,
+        0,
+        0,
+        &t(&zero, I32, &[1, 1]),
+        None,
+        &lens,
+        2,
+        1,
+        &picks_t,
+    )
+    .unwrap();
+    let mut got = [0i32; 1];
+    s.download(&picks, 0, &mut got).unwrap();
+    assert_eq!(got, [1]);
+
+    // The picked block's positions sit at slots 4 and 5, every other slot holds junk v. With q zero
+    // the two positions weigh the same, so the output is the mean of their v.
+    let kb = up(&dev, &s, &[0u16; 16]);
+    let mut v = [100.0f32; 16];
+    v[8..12].copy_from_slice(&[2.0, 4.0, 4.0, 8.0]);
+    let vb = up(&dev, &s, &v.map(h));
+    let pool = KvPool {
+        k: &kb,
+        v: &vb,
+        n_blocks: 4,
+        block_tokens: 2,
+        n_layers: 1,
+        n_kv_heads: 1,
+        head_dim: 2,
+        dtype: F16,
+    };
+    let (q, located, table) = (
+        up(&dev, &s, &[0u16; 2]),
+        up(&dev, &s, &[4i32]),
+        up(&dev, &s, &[0i32, 1, 2]),
+    );
+    let out = Buffer::alloc(&dev, 4).unwrap();
+    let call = |located: &Tensor| {
+        ops::qsa_attn_located(
+            &s,
+            &t(&q, F16, &[1, 1, 2]),
+            &pool,
+            0,
+            located,
+            &t(&table, I32, &[1, 3]),
+            None,
+            &lens,
+            2,
+            1,
+            1.0,
+            &t(&out, F16, &[1, 1, 2]),
+        )
+    };
+    call(&t(&located, I32, &[1, 1])).unwrap();
+    close(&halves(&s, &out, 2), &[3.0, 6.0], 0.0);
+    // A slot that is not the start of a block is refused.
+    let odd = up(&dev, &s, &[3i32]);
+    assert_eq!(call(&t(&odd, I32, &[1, 1])).err(), Some(KError::InvalidArg));
+}

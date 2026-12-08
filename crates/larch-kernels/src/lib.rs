@@ -75,7 +75,7 @@ use std::marker::PhantomData;
 use std::ops::Range;
 use std::panic::{self, AssertUnwindSafe};
 use std::ptr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use bytemuck::Pod;
@@ -220,6 +220,8 @@ pub enum DType {
     Q5_0,
     Q3K,
     Q2K,
+    /// GGML's NVFP4 (type 40): 64 E2M1 weights and four E4M3 scales in 36 bytes; the CPU devices only.
+    Nvfp4,
 }
 
 impl DType {
@@ -227,6 +229,7 @@ impl DType {
     pub const fn block(self) -> u64 {
         match self {
             DType::Q2K | DType::Q3K | DType::Q4K | DType::Q5K | DType::Q6K => 256,
+            DType::Nvfp4 => 64,
             DType::Q8_0 | DType::Q4_0 | DType::Q5_0 => 32,
             _ => 1,
         }
@@ -245,6 +248,7 @@ impl DType {
             DType::Q5_0 => 22,
             DType::Q3K => 110,
             DType::Q2K => 84,
+            DType::Nvfp4 => 36,
         }
     }
 
@@ -263,7 +267,7 @@ impl DType {
     }
 
     /// The byte alignment of a tensor's offset: the element size, or 2 for a quant block (every block
-    /// size is even, with its f16 scales at even offsets).
+    /// size is even, with its f16 scales at even offsets; NVFP4's are bytes).
     const fn align(self) -> u64 {
         if self.block() == 1 {
             self.block_bytes()
@@ -287,6 +291,7 @@ impl DType {
             DType::Q5_0 => T::LARCH_Q5_0,
             DType::Q3K => T::LARCH_Q3_K,
             DType::Q2K => T::LARCH_Q2_K,
+            DType::Nvfp4 => T::LARCH_NVFP4,
         }
     }
 }
@@ -568,6 +573,33 @@ impl Buffer {
         Ok(b)
     }
 
+    /// `bytes` of zeroed link memory on `dev` (`larch_buffer_alloc_link`): memory that `dev`'s ops and the
+    /// host's threads both read and write while ops run, as the expert store's route
+    /// ([`ops::moe_store_route`]) and its answering thread do. The buffer goes to ops as any other; the
+    /// [`Link`] is the host's side, for any thread. `Unsupported` where the backend has none (CUDA, HIP).
+    pub fn alloc_link(dev: &Device, bytes: u64) -> Result<(Buffer, Link), KError> {
+        let (mut raw, mut host) = (ptr::null_mut(), ptr::null_mut());
+        // SAFETY: the device is open and both are valid out pointers; RawBuffer frees the buffer, and
+        // with it the memory.
+        check(unsafe { sys::larch_buffer_alloc_link(dev.raw(), bytes, &mut raw, &mut host) })?;
+        let b = Buffer::new(raw, bytes, false, dev);
+        let len = usize::try_from(bytes).map_err(|_| KError::Oom)?;
+        let host: *mut u8 = host.cast();
+        // Words are read as atomics: the backends give page- or allocator-aligned memory.
+        if host.is_null() || !(host as usize).is_multiple_of(8) {
+            return Err(KError::InvalidArg);
+        }
+        // SAFETY: `host` is valid for `bytes` writes while the buffer lives, and nothing has the new
+        // memory yet.
+        unsafe { ptr::write_bytes(host, 0, len) };
+        let link = Link {
+            _keep: Arc::clone(&b.inner),
+            host,
+            bytes,
+        };
+        Ok((b, link))
+    }
+
     /// Its size as allocated.
     pub fn bytes(&self) -> u64 {
         self.inner.bytes
@@ -576,6 +608,82 @@ impl Buffer {
     fn in_range(&self, off: u64, bytes: u64) -> bool {
         off.checked_add(bytes)
             .is_some_and(|end| end <= self.inner.bytes)
+    }
+}
+
+/// The host's side of link memory ([`Buffer::alloc_link`]), which keeps the memory alive. Its 4-byte
+/// words are read and written as atomics, and bytes copied in and out, while device ops may read and
+/// write the same memory: Rust keeps no reference into it beyond one word's atomic for one access, so
+/// bytes written while an op reads them cost that op wrong values, never the host's memory safety.
+/// Byte writes take `&mut self`, so no other Rust thread reads or writes this link's bytes meanwhile.
+pub struct Link {
+    _keep: Arc<RawBuffer>,
+    host: *mut u8,
+    bytes: u64,
+}
+
+// SAFETY: the memory lives as long as `_keep`; every access is a word's atomic or a byte copy through
+// the raw pointer, and byte writes need `&mut self`, so two Rust threads never race on its bytes.
+unsafe impl Send for Link {}
+// SAFETY: as above: shared, it offers atomics and byte reads only.
+unsafe impl Sync for Link {}
+
+impl Link {
+    /// Its size in bytes.
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Word `i` (bytes `4 i` to `4 i + 3`) as an atomic. Panics past the end.
+    fn word(&self, i: u64) -> &AtomicU32 {
+        assert!(
+            i < self.bytes / 4,
+            "link word {i} past {} bytes",
+            self.bytes
+        );
+        // SAFETY: inside the live memory, 4-byte aligned (8-aligned base); every Rust access to these
+        // bytes is through an atomic or a byte copy, and the device's are atomics too where larch.h
+        // shares a word.
+        unsafe { AtomicU32::from_ptr(self.host.add(4 * i as usize).cast()) }
+    }
+
+    /// Word `i`, read with `order`. Panics past the end.
+    pub fn load(&self, i: u64, order: Ordering) -> u32 {
+        self.word(i).load(order)
+    }
+
+    /// Writes `v` to word `i` with `order`. Panics past the end.
+    pub fn store(&self, i: u64, v: u32, order: Ordering) {
+        self.word(i).store(v, order)
+    }
+
+    /// Copies `src` into the memory from byte `off`; `InvalidArg` past the end.
+    pub fn write(&mut self, off: u64, src: &[u8]) -> Result<(), KError> {
+        let end = off
+            .checked_add(src.len() as u64)
+            .ok_or(KError::InvalidArg)?;
+        if end > self.bytes {
+            return Err(KError::InvalidArg);
+        }
+        // SAFETY: the range lies inside the live memory, `src` is Rust memory apart from it, and
+        // `&mut self` keeps every other Rust access to this link's bytes out meanwhile.
+        unsafe { ptr::copy_nonoverlapping(src.as_ptr(), self.host.add(off as usize), src.len()) };
+        Ok(())
+    }
+
+    /// Copies the memory from byte `off` into `dst`; `InvalidArg` past the end.
+    pub fn read(&self, off: u64, dst: &mut [u8]) -> Result<(), KError> {
+        let end = off
+            .checked_add(dst.len() as u64)
+            .ok_or(KError::InvalidArg)?;
+        if end > self.bytes {
+            return Err(KError::InvalidArg);
+        }
+        // SAFETY: as in `write`; no Rust thread writes the bytes while `&self` is shared.
+        unsafe {
+            ptr::copy_nonoverlapping(self.host.add(off as usize), dst.as_mut_ptr(), dst.len())
+        };
+        Ok(())
     }
 }
 
@@ -1606,11 +1714,65 @@ impl GdnState<'_> {
     }
 }
 
+/// The short convolutions' state of one layer group (Inkling 2), in `n_slots` slots per layer: `conv` f16
+/// `[n_layers][n_slots][kernel - 1][channels]`, several convolutions of a layer at their own channel offsets
+/// (larch.h's `larch_conv_state`).
+#[derive(Clone, Copy)]
+pub struct ConvState<'a> {
+    pub conv: &'a Buffer,
+    pub n_slots: u32,
+    pub n_layers: u32,
+    pub kernel: u32,
+    pub channels: u32,
+}
+
+impl ConvState<'_> {
+    /// Bytes `conv` needs.
+    pub fn bytes(&self) -> Option<u64> {
+        [self.n_slots, self.kernel.checked_sub(1)?, self.channels, 2]
+            .iter()
+            .try_fold(u64::from(self.n_layers), |a, &d| {
+                a.checked_mul(u64::from(d))
+            })
+    }
+
+    /// The state at `layer`, checked as [`GdnState::raw`] checks its buffers: writable, large enough and on
+    /// `s`'s device. The backend checks the geometry.
+    fn raw(&self, s: &Stream, layer: u32) -> Result<sys::larch_conv_state, KError> {
+        let need = self.bytes().ok_or(KError::InvalidArg)?;
+        if layer >= self.n_layers || self.conv.inner.readonly || self.conv.inner.bytes < need {
+            return Err(KError::InvalidArg);
+        }
+        s.uses(self.conv)?;
+        Ok(sys::larch_conv_state {
+            conv: self.conv.inner.raw,
+            n_slots: self.n_slots,
+            n_layers: self.n_layers,
+            layer,
+            kernel: self.kernel,
+            channels: self.channels,
+        })
+    }
+}
+
 /// The Rust half of graph replay and of read-only buffers on the CPU reference, which has neither:
 /// tests open the capture window (between larch_graph_begin and _end) and set the read-only flag
 /// (wrap_host's) themselves.
 #[cfg(test)]
 mod tests {
+    /// ops::store_link mirrors larch.h's store link: a 32-byte header, then 24-byte copies.
+    #[test]
+    fn the_store_link_is_larch_h() {
+        use super::ops::store_link;
+        assert_eq!(std::mem::size_of::<super::sys::larch_store_link>(), 32);
+        assert_eq!(
+            std::mem::size_of::<super::sys::larch_store_copy>() as u64,
+            store_link::COPY_BYTES
+        );
+        assert_eq!(store_link::copies_at(2), 40);
+        assert_eq!(store_link::copies_at(3), 48);
+    }
+
     use super::*;
 
     /// A file's ranges as whole pages, sorted and merged where they meet; an empty range and one

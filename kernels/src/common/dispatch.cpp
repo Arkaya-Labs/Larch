@@ -141,6 +141,17 @@ larch_status larch_buffer_alloc(larch_device* d, uint64_t bytes, larch_buffer** 
   return escaped();
 }
 
+larch_status larch_buffer_alloc_link(larch_device* d, uint64_t bytes, larch_buffer** out, void** host) try {
+  if (!d) return vv_fail(LARCH_ERR_INVALID_ARG, "larch_buffer_alloc_link: null handle");
+  if (!d->ops->buffer_alloc_link)
+    return vv_fail(LARCH_ERR_UNSUPPORTED, "larch_buffer_alloc_link: not on this backend");
+  return sized(d->ops->buffer_alloc_link(d, bytes, out, host), out, bytes);
+} catch (const std::bad_alloc&) {
+  return oom();
+} catch (...) {
+  return escaped();
+}
+
 larch_status larch_buffer_wrap_host(larch_device* d, void* host, uint64_t bytes, larch_buffer** out) try {
   return d ? sized(d->ops->buffer_wrap_host(d, host, bytes, out), out, bytes)
            : vv_fail(LARCH_ERR_INVALID_ARG, "larch_buffer_wrap_host: null handle");
@@ -276,6 +287,15 @@ larch_status larch_mmvq_id(larch_stream* s, const larch_tensor* w_quant, const l
   VV_FORWARD(s, mmvq_id, s, w_quant, x_f16, ids_i32, bias_or_null, weights_or_null, out);
 }
 
+larch_status larch_moe_store_route(larch_stream* s, const larch_store_route* r, const larch_tensor* ids_i32,
+                                     uint32_t live, const larch_tensor* table_i32, const larch_tensor* out_i32) {
+  if (s && !s->ops->moe_store_route)
+    return unsupported("moe_store_route", s, NO_OP, [&](const cpu::sizer& b) {
+      cpu::check_moe_store_route(b, r, ids_i32, live, table_i32, out_i32);
+    });
+  VV_FORWARD(s, moe_store_route, s, r, ids_i32, live, table_i32, out_i32);
+}
+
 larch_status larch_mmvq_id_mixed(larch_stream* s, const larch_tensor* w_hot, const larch_tensor* w_cold,
                                    const larch_tensor* table_i32, const larch_tensor* x_f16,
                                    const larch_tensor* ids_i32, const larch_tensor* weights_or_null,
@@ -361,6 +381,18 @@ larch_status larch_attn_full(larch_stream* s, const larch_tensor* q, const larch
 larch_status larch_gelu(larch_stream* s, const larch_tensor* x, const larch_tensor* out) {
   if (s && !s->ops->gelu) return unsupported("gelu", s, NO_OP, [&](const cpu::sizer& b) { cpu::check_gelu(b, x, out); });
   VV_FORWARD(s, gelu, s, x, out);
+}
+
+larch_status larch_gelu_erf(larch_stream* s, const larch_tensor* x, const larch_tensor* out) {
+  if (s && !s->ops->gelu_erf)
+    return unsupported("gelu_erf", s, NO_OP, [&](const cpu::sizer& b) { cpu::check_gelu(b, x, out); });
+  VV_FORWARD(s, gelu_erf, s, x, out);
+}
+
+larch_status larch_to_f16(larch_stream* s, const larch_tensor* x_f32, const larch_tensor* out) {
+  if (s && !s->ops->to_f16)
+    return unsupported("to_f16", s, NO_OP, [&](const cpu::sizer& b) { cpu::check_to_f16(b, x_f32, out); });
+  VV_FORWARD(s, to_f16, s, x_f32, out);
 }
 
 larch_status larch_add(larch_stream* s, const larch_tensor* a_f32, const larch_tensor* b_f16,
@@ -634,6 +666,87 @@ larch_status larch_draft_conv(larch_stream* s, const larch_tensor* x_f16, const 
   VV_FORWARD(s, draft_conv, s, x_f16, dyn_f32, base_f32, stage, out);
 }
 
+larch_status larch_short_conv(larch_stream* s, const larch_tensor* x_f16, const larch_tensor* w_f32,
+                                const larch_tensor* dyn_or_null, const larch_tensor* residual_or_null,
+                                const larch_conv_state* state, uint32_t offset, const larch_tensor* slots_i32,
+                                const larch_tensor* q_lens_i32, const larch_tensor* snap_slots_or_null,
+                                const larch_tensor* out) {
+  if (s && !s->ops->short_conv)
+    return unsupported("short_conv", s, NO_OP, [&](const cpu::sizer& b) {
+      cpu::check_short_conv(b, x_f16, w_f32, dyn_or_null, residual_or_null, state, offset, slots_i32, q_lens_i32,
+                            snap_slots_or_null, out);
+    });
+  VV_FORWARD(s, short_conv, s, x_f16, w_f32, dyn_or_null, residual_or_null, state, offset, slots_i32, q_lens_i32,
+             snap_slots_or_null, out);
+}
+
+larch_status larch_clip_norm(larch_stream* s, const larch_tensor* x, const larch_tensor* scale_or_null, float t,
+                               const larch_tensor* pos_or_null, uint32_t floor, float alpha, const larch_tensor* out) {
+  if (s && !s->ops->clip_norm)
+    return unsupported("clip_norm", s, NO_OP, [&](const cpu::sizer& b) {
+      cpu::check_clip_norm(b, x, scale_or_null, t, pos_or_null, floor, alpha, out);
+    });
+  VV_FORWARD(s, clip_norm, s, x, scale_or_null, t, pos_or_null, floor, alpha, out);
+}
+
+larch_status larch_depth_mix(larch_stream* s, const larch_tensor* states_f32, const larch_tensor* query_f32,
+                               const larch_tensor* out_f32) {
+  if (s && !s->ops->depth_mix)
+    return unsupported("depth_mix", s, NO_OP,
+                       [&](const cpu::sizer& b) { cpu::check_depth_mix(b, states_f32, query_f32, out_f32); });
+  VV_FORWARD(s, depth_mix, s, states_f32, query_f32, out_f32);
+}
+
+larch_status larch_loop_gate(larch_stream* s, const larch_tensor* x_f32, const larch_tensor* msg_f32,
+                               const larch_tensor* gain, const larch_tensor* forget, const larch_tensor* out) {
+  if (s && !s->ops->loop_gate)
+    return unsupported("loop_gate", s, NO_OP,
+                       [&](const cpu::sizer& b) { cpu::check_loop_gate(b, x_f32, msg_f32, gain, forget, out); });
+  VV_FORWARD(s, loop_gate, s, x_f32, msg_f32, gain, forget, out);
+}
+
+larch_status larch_situ_mul(larch_stream* s, const larch_tensor* gate_up, const larch_tensor* ids_i32,
+                              const larch_tensor* scale_or_null, float beta, float lin_beta, const larch_tensor* out) {
+  if (s && !s->ops->situ_mul)
+    return unsupported("situ_mul", s, NO_OP, [&](const cpu::sizer& b) {
+      cpu::check_situ_mul(b, gate_up, ids_i32, scale_or_null, beta, lin_beta, out);
+    });
+  VV_FORWARD(s, situ_mul, s, gate_up, ids_i32, scale_or_null, beta, lin_beta, out);
+}
+
+larch_status larch_moe_route_sigmoid(larch_stream* s, const larch_tensor* logits_f32, const larch_tensor* bias_or_null,
+                                       float eps, float scale, const larch_tensor* down_scale_or_null,
+                                       const larch_tensor* out_ids_i32, const larch_tensor* out_weights_f32) {
+  if (s && !s->ops->moe_route_sigmoid)
+    return unsupported("moe_route_sigmoid", s, NO_OP, [&](const cpu::sizer& b) {
+      cpu::check_moe_route_sigmoid(b, logits_f32, bias_or_null, eps, scale, down_scale_or_null, out_ids_i32,
+                                   out_weights_f32);
+    });
+  VV_FORWARD(s, moe_route_sigmoid, s, logits_f32, bias_or_null, eps, scale, down_scale_or_null, out_ids_i32,
+             out_weights_f32);
+}
+
+larch_status larch_attn_rel(larch_stream* s, const larch_tensor* q, const larch_kv_pool* pool,
+                              const larch_tensor* block_table_i32, const larch_tensor* q_start_pos_i32,
+                              const larch_tensor* q_lens_i32, const larch_tensor* mask_or_null,
+                              const larch_tensor* rel_q, const larch_tensor* rel_w_f32, const larch_tensor* sink,
+                              uint32_t window, uint32_t splits, float scale, const larch_tensor* out) {
+  const char* why = !s ? nullptr : !s->ops->attn_rel ? NO_OP : no_pages(s, pool) ? NO_PAGES : nullptr;
+  if (why)
+    return unsupported("attn_rel", s, why, [&](const cpu::sizer& b) {
+      cpu::check_attn_rel(b, q, pool, block_table_i32, q_start_pos_i32, q_lens_i32, mask_or_null, rel_q, rel_w_f32,
+                          sink, out);
+    });
+  VV_FORWARD(s, attn_rel, s, q, pool, block_table_i32, q_start_pos_i32, q_lens_i32, mask_or_null, rel_q, rel_w_f32,
+             sink, window, splits, scale, out);
+}
+
+larch_status larch_softcap(larch_stream* s, const larch_tensor* x_f32, float cap, const larch_tensor* out) {
+  if (s && !s->ops->softcap)
+    return unsupported("softcap", s, NO_OP, [&](const cpu::sizer& b) { cpu::check_softcap(b, x_f32, cap, out); });
+  VV_FORWARD(s, softcap, s, x_f32, cap, out);
+}
+
 larch_status larch_hc_norm(larch_stream* s, const larch_tensor* x, const larch_tensor* w, float eps,
                              const larch_tensor* out) {
   if (s && !s->ops->hc_norm)
@@ -696,6 +809,32 @@ larch_status larch_qsa_attn(larch_stream* s, const larch_tensor* q, const larch_
                           top_blocks, out);
     });
   VV_FORWARD(s, qsa_attn, s, q, iq, pool, index, head, block_table_i32, q_start_pos_or_null, lens_i32, block,
+             top_blocks, scale, out);
+}
+
+larch_status larch_qsa_select(larch_stream* s, const larch_tensor* iq, const larch_kv_pool* plane, uint32_t head,
+                                const larch_tensor* plane_table_i32, const larch_tensor* q_start_pos_or_null,
+                                const larch_tensor* lens_i32, uint32_t block, uint32_t top_blocks,
+                                const larch_tensor* picks_i32) {
+  if (s && (!s->ops->qsa_select || no_pages(s, plane)))
+    return unsupported("qsa_select", s, s->ops->qsa_select ? NO_PAGES : NO_OP, [&](const cpu::sizer& b) {
+      cpu::check_qsa_select(b, iq, plane, head, plane_table_i32, q_start_pos_or_null, lens_i32, block, top_blocks,
+                            picks_i32);
+    });
+  VV_FORWARD(s, qsa_select, s, iq, plane, head, plane_table_i32, q_start_pos_or_null, lens_i32, block, top_blocks,
+             picks_i32);
+}
+
+larch_status larch_qsa_attn_located(larch_stream* s, const larch_tensor* q, const larch_kv_pool* pool,
+                                      const larch_tensor* located_i32, const larch_tensor* block_table_i32,
+                                      const larch_tensor* q_start_pos_or_null, const larch_tensor* lens_i32,
+                                      uint32_t block, uint32_t top_blocks, float scale, const larch_tensor* out) {
+  if (s && (!s->ops->qsa_attn_located || no_pages(s, pool)))
+    return unsupported("qsa_attn_located", s, s->ops->qsa_attn_located ? NO_PAGES : NO_OP, [&](const cpu::sizer& b) {
+      cpu::check_qsa_attn_located(b, q, pool, located_i32, block_table_i32, q_start_pos_or_null, lens_i32, block,
+                                  top_blocks, out);
+    });
+  VV_FORWARD(s, qsa_attn_located, s, q, pool, located_i32, block_table_i32, q_start_pos_or_null, lens_i32, block,
              top_blocks, scale, out);
 }
 

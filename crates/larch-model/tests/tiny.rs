@@ -858,6 +858,7 @@ fn a_host_embedding_computes_what_the_device_one_does() {
     let split = ExpertPlan {
         resident: vec![vec![0, 1], vec![3]],
         dynamic: false,
+        store: false,
     };
     for plan in [None, Some(&split)] {
         let run = |host: bool, prime: bool| {
@@ -1788,6 +1789,7 @@ fn plan(resident: &[&[u32]], dynamic: bool) -> ExpertPlan {
     ExpertPlan {
         resident: resident.iter().map(|r| r.to_vec()).collect(),
         dynamic,
+        store: false,
     }
 }
 
@@ -2701,4 +2703,22 @@ fn repacked_tiny_runs_on_the_gpu_as_on_the_cpu_reference() {
     })
     .err();
     assert_eq!(err, Some(LoadError::UnsupportedQuant(10)));
+}
+
+/// An NVFP4 matrix outside Inkling is refused at load: the loader would not apply its `.scale`
+/// tensors, so the logits would be wrong (llama.cpp multiplies each matmul by them).
+#[test]
+fn nvfp4_outside_inkling_is_refused() {
+    let file = edit(Arch::Qwen3, |_, t| {
+        let q = t.iter_mut().find(|e| e.0 == "blk.0.attn_q.weight").unwrap();
+        (q.2, q.3) = (
+            40,
+            vec![0; (q.1.iter().product::<u64>() / 64 * 36) as usize],
+        );
+    });
+    let err = load_by(&file, "nvfp4-qwen3", |p, d, s| {
+        Transformer::load_placed(p, d, s, MAX_ROWS, Placement::default())
+    })
+    .err();
+    assert_eq!(err, Some(LoadError::UnsupportedQuant(40)));
 }

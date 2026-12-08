@@ -100,9 +100,10 @@ struct vv_ops {
   // backend lacks the pages of are refused the same way before its kv_write and attention ops run.
   uint32_t kv_dtypes = 1u << LARCH_F16;
   // The weight dtypes this backend has no kernels for, refused the same way before its quant ops run.
-  uint32_t no_weights = 1u << LARCH_Q3_K | 1u << LARCH_Q2_K;
+  uint32_t no_weights = 1u << LARCH_Q3_K | 1u << LARCH_Q2_K | 1u << LARCH_NVFP4;
   larch_status (*device_set_threads)(larch_device*, uint32_t threads) = nullptr;
   larch_status (*buffer_alloc_host)(larch_device*, uint64_t bytes, larch_buffer** out, void** host) = nullptr;
+  larch_status (*buffer_alloc_link)(larch_device*, uint64_t bytes, larch_buffer** out, void** host) = nullptr;
   larch_status (*event_sync)(const larch_event*) = nullptr;
   // Waits for this table's own events only; dispatch.cpp waits on the host for another table's.
   larch_status (*stream_wait)(larch_stream*, const larch_event*) = nullptr;
@@ -116,6 +117,9 @@ struct vv_ops {
                                  const larch_tensor* table_i32, const larch_tensor* x_f16,
                                  const larch_tensor* ids_i32, const larch_tensor* weights_or_null,
                                  const larch_tensor* out) = nullptr;
+  // ABI 9.
+  larch_status (*moe_store_route)(larch_stream*, const larch_store_route* r, const larch_tensor* ids_i32,
+                                   uint32_t live, const larch_tensor* table_i32, const larch_tensor* out_i32) = nullptr;
   larch_status (*sigmoid_mul)(larch_stream*, const larch_tensor* x, const larch_tensor* gate,
                                const larch_tensor* out) = nullptr;
   larch_status (*attn)(larch_stream*, const larch_tensor* q, const larch_kv_pool* pool,
@@ -161,6 +165,8 @@ struct vv_ops {
   larch_status (*layernorm)(larch_stream*, const larch_tensor* x, const larch_tensor* w,
                              const larch_tensor* b_or_null, float eps, const larch_tensor* out) = nullptr;
   larch_status (*gelu)(larch_stream*, const larch_tensor* x, const larch_tensor* out) = nullptr;
+  larch_status (*gelu_erf)(larch_stream*, const larch_tensor* x, const larch_tensor* out) = nullptr;
+  larch_status (*to_f16)(larch_stream*, const larch_tensor* x_f32, const larch_tensor* out) = nullptr;
   larch_status (*attn_full)(larch_stream*, const larch_tensor* q, const larch_tensor* k, const larch_tensor* v,
                              uint32_t seg_len, float scale, const larch_tensor* out) = nullptr;
   larch_status (*rope_multi)(larch_stream*, const larch_tensor* qk, const larch_tensor* pos_i32,
@@ -199,6 +205,28 @@ struct vv_ops {
                                  const larch_tensor* gate) = nullptr;
   larch_status (*draft_conv)(larch_stream*, const larch_tensor* x, const larch_tensor* dyn,
                               const larch_tensor* base, uint32_t stage, const larch_tensor* out) = nullptr;
+  // ABI 7, Inkling 2: null answers UNSUPPORTED after the shared checks, as above.
+  larch_status (*short_conv)(larch_stream*, const larch_tensor* x, const larch_tensor* w, const larch_tensor* dyn,
+                              const larch_tensor* residual, const larch_conv_state* state, uint32_t offset,
+                              const larch_tensor* slots_i32, const larch_tensor* q_lens_i32,
+                              const larch_tensor* snap_slots, const larch_tensor* out) = nullptr;
+  larch_status (*clip_norm)(larch_stream*, const larch_tensor* x, const larch_tensor* scale, float t,
+                             const larch_tensor* pos_i32, uint32_t floor, float alpha, const larch_tensor* out) = nullptr;
+  larch_status (*depth_mix)(larch_stream*, const larch_tensor* states, const larch_tensor* query,
+                             const larch_tensor* out) = nullptr;
+  larch_status (*loop_gate)(larch_stream*, const larch_tensor* x, const larch_tensor* msg, const larch_tensor* gain,
+                             const larch_tensor* forget, const larch_tensor* out) = nullptr;
+  larch_status (*situ_mul)(larch_stream*, const larch_tensor* gate_up, const larch_tensor* ids,
+                            const larch_tensor* scale, float beta, float lin_beta, const larch_tensor* out) = nullptr;
+  larch_status (*moe_route_sigmoid)(larch_stream*, const larch_tensor* logits, const larch_tensor* bias, float eps,
+                                     float scale, const larch_tensor* down_scale, const larch_tensor* out_ids,
+                                     const larch_tensor* out_weights) = nullptr;
+  larch_status (*attn_rel)(larch_stream*, const larch_tensor* q, const larch_kv_pool* pool,
+                            const larch_tensor* block_table_i32, const larch_tensor* q_start_pos_i32,
+                            const larch_tensor* q_lens_i32, const larch_tensor* mask, const larch_tensor* rel_q,
+                            const larch_tensor* rel_w, const larch_tensor* sink, uint32_t window, uint32_t splits,
+                            float scale, const larch_tensor* out) = nullptr;
+  larch_status (*softcap)(larch_stream*, const larch_tensor* x, float cap, const larch_tensor* out) = nullptr;
   // ABI 6, Qwen 4.
   larch_status (*hc_norm)(larch_stream*, const larch_tensor* x, const larch_tensor* w, float eps,
                            const larch_tensor* out) = nullptr;
@@ -219,7 +247,15 @@ struct vv_ops {
                             const larch_kv_pool* index, uint32_t head, const larch_tensor* block_table,
                             const larch_tensor* q_start_pos, const larch_tensor* lens, uint32_t block,
                             uint32_t top_blocks, float scale, const larch_tensor* out) = nullptr;
-  // ABI 7.
+  larch_status (*qsa_select)(larch_stream*, const larch_tensor* iq, const larch_kv_pool* plane, uint32_t head,
+                              const larch_tensor* plane_table, const larch_tensor* q_start_pos,
+                              const larch_tensor* lens, uint32_t block, uint32_t top_blocks,
+                              const larch_tensor* picks) = nullptr;
+  larch_status (*qsa_attn_located)(larch_stream*, const larch_tensor* q, const larch_kv_pool* pool,
+                                    const larch_tensor* located, const larch_tensor* block_table,
+                                    const larch_tensor* q_start_pos, const larch_tensor* lens, uint32_t block,
+                                    uint32_t top_blocks, float scale, const larch_tensor* out) = nullptr;
+  // ABI 10.
   larch_status (*mmvq_id_i8)(larch_stream*, const larch_tensor* w_hot, const larch_tensor* w_cold_or_null,
                               const larch_tensor* table_or_null, const larch_tensor* x_f16,
                               const larch_tensor* ids_i32, const larch_tensor* weights_or_null,

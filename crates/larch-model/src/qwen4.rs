@@ -22,8 +22,10 @@
 //!   without its norm, `fused_moe_down` written for the post); the others add into a residual of
 //!   one stream or norm it, so they are off.
 
+use super::qsa_pages::Routed;
 use super::*;
 use crate::gguf::Value;
+use std::fs::File;
 
 /// A hyper-connection mix's weights: its norm, f32 `[hc, d]` with 1 / hc folded in, at byte `norm` of
 /// [`Qwen4::buf`]; `down` `[rank (+ hc), hc d]`, whose last `hc` rows are the inject where `inject`;
@@ -36,17 +38,15 @@ pub(super) struct Mix {
     pub inject: bool,
 }
 
-/// The n-gram table's host side: the table in the file map from byte `at`, `row` bytes a row of
-/// `dtype`; each step's rows go through the CPU device's `stage` (the backend's memcpy reads the map,
-/// never Rust) and `bytes` into `rows` on the device, `heads` rows a batch row.
+/// The n-gram table's host side: the table in its part `file` from byte `at`, `row` bytes a row of
+/// `dtype`, never on the device; each step's rows read into `bytes` ([`gguf::read_rows`]) and go to
+/// `rows` on the device, `heads` rows a batch row.
 struct PleTable {
-    map: Mmap,
+    file: File,
     at: u64,
     row: u64,
     dtype: DType,
     n: u64,
-    cpu: Stream,
-    stage: Buffer,
     bytes: RefCell<Vec<u8>>,
     rows: Buffer,
 }
@@ -112,6 +112,8 @@ pub(super) struct Sparse {
     /// i32 `[rows, 4]`: each row's pooled key's rope positions ([`crate::HostRows::pooled`]); with
     /// the MTP block, [`crate::MTP_GUESSES`] rows at least.
     pub(super) pos: Buffer,
+    /// The history pages on the SSD, under `LARCH_QSA_PAGES`.
+    pub(super) pages: Option<super::qsa_pages::Pages>,
 }
 
 /// Qwen 4's weights beyond Qwen 3.5's, and their scratch.
@@ -525,7 +527,53 @@ fn sparse_shape(g: &Gguf, c: &ModelConfig) -> Result<Option<Shape>, LoadError> {
     }))
 }
 
+/// How a `qwen4exp` GGUF's history pages may leave a pool of `block_tokens`-position blocks
+/// ([`crate::Model::page_spec`] once it loads), read from the file and `LARCH_QSA_PAGES`: None for
+/// another arch, a file with a dense attention layer, or the pages turned off.
+pub(super) fn page_spec_of(
+    g: &Gguf,
+    c: &ModelConfig,
+    block_tokens: u32,
+) -> Result<Option<crate::PageSpec>, LoadError> {
+    let Some(sh) = sparse_shape(g, c)? else {
+        return Ok(None);
+    };
+    let recurrent = qwen35::Hybrid::from_gguf(g, c)?.map_or(0, |h| h.gdn_layers());
+    let attn = c.n_layers - recurrent;
+    // As `Sparse::load` numbers them: every attention layer sparse, the index layers after them.
+    let layers: Vec<Option<(u32, u32)>> = (0..attn)
+        .map(|r| (sh.layers == attn).then_some((attn + r / sh.per_row, r % sh.per_row)))
+        .collect();
+    let env = super::qsa_pages::QsaPages::read(|k| std::env::var(k).ok());
+    let kv_layers = attn + sh.layers.div_ceil(sh.per_row);
+    let pages = super::qsa_pages::Pages::new(env, &layers, sh.block, sh.top, sh.per_row, kv_layers);
+    let row = DType::F16.bytes(u64::from(c.n_kv_heads) * u64::from(c.head_dim));
+    Ok(pages.and_then(|p| p.spec(block_tokens, row)))
+}
+
+/// The history pages of a model whose attention layers' indexers are `layers` (`env` from
+/// [`super::qsa_pages::QsaPages::read`]): its pool holds the attention layers, then the index layers.
+fn pages(
+    env: Option<super::qsa_pages::QsaPages>,
+    layers: &[Option<Qsa>],
+    block: u32,
+    top: u32,
+    per_row: u32,
+) -> Option<super::qsa_pages::Pages> {
+    let sparse: Vec<Option<(u32, u32)>> = (layers.iter())
+        .map(|l| l.as_ref().map(|q| (q.layer, q.head)))
+        .collect();
+    let n = sparse.iter().flatten().count() as u32;
+    let kv_layers = layers.len() as u32 + n.div_ceil(per_row.max(1));
+    super::qsa_pages::Pages::new(env, &sparse, block, top, per_row, kv_layers)
+}
+
 impl Sparse {
+    /// The history pages from now on, as `env` sets them (`None` turns them off).
+    pub(super) fn set_pages(&mut self, env: Option<super::qsa_pages::QsaPages>) {
+        self.pages = pages(env, &self.layers, self.block, self.top, self.per_row);
+    }
+
     fn load(
         g: &Gguf,
         c: &ModelConfig,
@@ -588,7 +636,10 @@ impl Sparse {
             false => rows,
         };
         let alloc = |b: u64| Buffer::alloc(dev, b.max(1)).map_err(|e| fit_err(dev, b, e));
+        let env = super::qsa_pages::QsaPages::read(|k| std::env::var(k).ok());
+        let pages = pages(env, &layers, block, top, per_row);
         Ok(Some(Sparse {
+            pages,
             layers,
             mtp,
             draft: Cell::new(None),
@@ -716,12 +767,8 @@ impl Ple {
         };
         // The table's own part of a split model: a tensor lies in one part.
         let (part, at) = (file.part(g.data_offset + t.offset)).ok_or(LoadError::Io)?;
-        let map = Mmap::map(part).map_err(|_| LoadError::Io)?;
-        // Each step reads scattered rows of a table larger than many hosts' page cache: no readahead.
-        map.random(at..at + row * dims[0] as u64);
-        let cpu = Device::open(CPU_COMPUTE).map_err(backend)?;
+        let part = part.try_clone().map_err(|_| LoadError::Io)?;
         let staged = row * (rows as u64) * n_heads as u64;
-        let calloc = |b: u64| Buffer::alloc(&cpu, b.max(1)).map_err(|e| fit_err(&cpu, b, e));
         let dalloc = |b: u64| Buffer::alloc(dev, b.max(1)).map_err(|e| fit_err(dev, b, e));
         Ok(Some(Ple {
             layer,
@@ -739,13 +786,11 @@ impl Ple {
             image,
             dim,
             table: PleTable {
-                map,
+                file: part,
                 at,
                 row,
                 dtype,
                 n: dims[0] as u64,
-                cpu: Stream::new(&cpu).map_err(backend)?,
-                stage: calloc(staged)?,
                 bytes: RefCell::new(vec![0; staged as usize]),
                 rows: dalloc(staged)?,
             },
@@ -840,26 +885,21 @@ impl Transformer {
             if ids.iter().any(|&id| id >= t.n) {
                 return Err(KError::InvalidArg);
             }
-            // Every row's pages asked for at once, before the copies fault on them one by one: on
-            // m18 (10.7 GiB table, 5070 Ti, WSL) a 512-row chunk that took ~3,800 major faults spent
-            // 735-950 ms in the forward, one with under 100 about 230 ms.
-            let span = |id: u64| t.at + id * t.row..t.at + (id + 1) * t.row;
-            t.map
-                .prefetch(&ids.iter().map(|&id| span(id)).collect::<Vec<_>>());
-            for (i, &id) in ids.iter().enumerate() {
-                let from = t.at + id * t.row;
-                t.cpu
-                    .upload_map(&t.stage, i as u64 * t.row, &t.map, from..from + t.row)?;
-            }
             let mut bytes = t.bytes.borrow_mut();
             let bytes = &mut bytes[..ids.len() * t.row as usize];
             if !bytes.is_empty() {
-                t.cpu.download(&t.stage, 0, bytes)?;
+                // A file read that fails (a drive gone, a file cut short) fails the step, as a map's
+                // fault would have failed the process.
+                gguf::read_rows(&t.file, t.at, t.row, &ids, bytes)
+                    .map_err(|_| KError::InvalidArg)?;
                 s.upload(&t.rows, 0, bytes)?;
             }
         }
         if let Some(sp) = &q.qsa {
             s.upload(&sp.pos, 0, h.pooled.as_flattened())?;
+            if let Some(p) = &sp.pages {
+                p.prepare(h)?;
+            }
         }
         q.primed.set(Some(rows));
         Ok(())
@@ -944,12 +984,52 @@ impl Transformer {
                 &attn.rows(r0, n)?,
             )
         };
-        if nd > 0 {
-            run(0, nd, &b.block_table.rows(0, nd)?, None, &b.seq_lens)?;
+        let decode = |r0: i64, n: i64| match n {
+            0 => Ok(()),
+            _ => run(
+                r0,
+                n,
+                &b.block_table.rows(r0, n)?,
+                None,
+                &b.seq_lens.rows(r0, n)?,
+            ),
+        };
+        // Prompt sequences k0 .. k0 + n, from row r0 of the prompt rows.
+        let prompt = |k0: i64, n: i64, r0: i64, rows: i64| match n {
+            0 => Ok(()),
+            _ => {
+                let table = b.block_table.rows(nd + k0, n)?;
+                let (start, lens) = (b.prefill_q_start.rows(k0, n)?, b.prefill_q_len.rows(k0, n)?);
+                run(nd + r0, rows, &table, Some(&start), &lens)
+            }
+        };
+        let nps = b.prefill_q_len.shape()[0];
+        // The step's sequence with pages on the SSD reads them through the store; every other one
+        // attends fused, around its rows.
+        let routed = sp.pages.as_ref().and_then(|p| p.routed().map(|r| (p, r)));
+        let Some((p, routed)) = routed else {
+            decode(0, nd)?;
+            prompt(0, nps, 0, np)?;
+            return Ok(true);
+        };
+        // The MTP block's own pool holds no page of the SSD's: the engine drafts for no sequence
+        // while pages are off the pool.
+        if sp.draft.get().is_some() || !p.attend(s, b, kv, layer, q, &iq, scale, attn)? {
+            return Err(KError::InvalidArg);
         }
-        if np > 0 {
-            let table = b.block_table.rows(nd, b.prefill_q_len.shape()[0])?;
-            run(nd, np, &table, Some(&b.prefill_q_start), &b.prefill_q_len)?;
+        match routed {
+            Routed::Decode { row } => {
+                let row = i64::from(row);
+                decode(0, row)?;
+                decode(row + 1, nd - row - 1)?;
+                prompt(0, nps, 0, np)?;
+            }
+            Routed::Prefill { seq, row, len } => {
+                let (k, row, len) = (i64::from(seq), i64::from(row), i64::from(len));
+                decode(0, nd)?;
+                prompt(0, k, 0, row)?;
+                prompt(k + 1, nps - k - 1, row + len, np - row - len)?;
+            }
         }
         Ok(true)
     }
@@ -1121,6 +1201,7 @@ impl Transformer {
             Some(r) => r,
             None => self.route(s, i, router, false, h)?,
         };
+        let ids = self.store_ids(s, i, h, &ids)?;
         let act = self.fused_act(s, [gate, up], h, &ids)?;
         let down = self.t(down)?;
         match self.fused_call(|| ops::fused_moe_down(s, &down, &act, &ids, &weights, None, t)) {
