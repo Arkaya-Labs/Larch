@@ -65,7 +65,7 @@ struct kernels {
       moe_remap, sigmoid_mul, gdn_conv, gdn, gdn1, layernorm, gelu, rope_multi, draft_conv, attn_in, moe_down_tail;
   // Qwen 4 (qwen4.metal)
   id<MTLComputePipelineState> hc_norm, silu, hc_mix, hc_post, ple_gate, qsa_write, qsa_pool, qsa_score, qsa_select,
-      qsa_split;
+      qsa_split, qsa_located;
   // Inkling 2's entries (inkling.metal)
   id<MTLComputePipelineState> short_conv, short_conv_rows, short_conv_state, clip_norm, depth_mix, depth_mix_reg, loop_gate, situ_mul, moe_route_sigmoid, attn_rel,
       attn_rel3, attn_rel_reduce, softcap;
@@ -554,6 +554,7 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
     k.qsa_score = pipe("vv_qsa_score", QSA_THREADS);
     k.qsa_select = pipe("vv_qsa_select", QSA_THREADS);
     k.qsa_split = pipe("vv_qsa_split", 32);  // attention's walk, as vv_attn_split
+    k.qsa_located = pipe("vv_qsa_located", 32);
     // MLX attention's constants: no mask, causal, sinks, window or lse; unaligned, so the last query and key
     // blocks always take the bounds-checked loads (a uniform branch per block, nothing on whole blocks).
     MTLFunctionConstantValues* dense = [MTLFunctionConstantValues new];
@@ -589,7 +590,8 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
       k.attn_flash_sg[wide] = opt("vv_attn_flash_sg" + std::to_string(64 << wide), ATTN_FLASH_SG * 32);
     if (st) return st;
     if (k.attn.threadExecutionWidth != 32 || k.attn_split.threadExecutionWidth != 32 ||
-        k.attn_split_reduce.threadExecutionWidth != 32 || k.qsa_split.threadExecutionWidth != 32)
+        k.attn_split_reduce.threadExecutionWidth != 32 || k.qsa_split.threadExecutionWidth != 32 ||
+        k.qsa_located.threadExecutionWidth != 32)
       return vv_fail(LARCH_ERR_UNSUPPORTED, "Metal: attention SIMD width is not 32");
 
     larch_device_props p = {};
@@ -2396,7 +2398,8 @@ larch_status qsa_attn(larch_stream* vs, const larch_tensor* q, const larch_tenso
       const int64_t n = std::min(chunk, qv.rows - r0);
       const qsa_args args{iqv.rs, pv.rs, tv.rs, sv.rs, lv.rs, u32(tv.rows), u32(iqv.shape[1]), u32(iqv.shape[2]),
                           block, top_blocks, pool->block_tokens, u32(max_nb), u32(r0), sv.b ? 1u : 0u, sel_words,
-                          flash ? 1u : 0u, 1.0f / std::sqrt(float(iqv.shape[2]))};
+                          flash ? 1u : 0u, 1.0f / std::sqrt(float(iqv.shape[2])), block, block - 1, 0, top_blocks,
+                          0};
       groups(s, ks(vs).qsa_score, {input(iqv), input(pv), input(tv), start_arg, lens_arg, scores}, args, n, QSA_THREADS,
              (max_nb + QSA_THREADS - 1) / QSA_THREADS);
       groups(s, ks(vs).qsa_select, {start_arg, lens_arg, input(scores), picked, sel}, args, n, QSA_THREADS);
@@ -2415,6 +2418,96 @@ larch_status qsa_attn(larch_stream* vs, const larch_tensor* q, const larch_tenso
       groups(s, nax, {input(qv), input(kv), input(vv), input(tv), lens_arg, start_arg, at(ov), input(sel)},
              qsa_nax_args{a, uint64_t(sel_words) * 4, block, top_blocks}, tiles, 256, qv.shape[1]);
     }
+  });
+}
+
+// larch_qsa_select: vv_qsa_score over the plane head's keys (block b at plane position b) and vv_qsa_select with fill
+// straight into picks, in passes of rows whose scores fit 32 MiB of scratch: qsa_attn's picks, over the same keys.
+larch_status qsa_select(larch_stream* vs, const larch_tensor* iq, const larch_kv_pool* plane, uint32_t head,
+                         const larch_tensor* plane_table, const larch_tensor* q_start_pos, const larch_tensor* lens,
+                         uint32_t block, uint32_t top_blocks, const larch_tensor* picks) {
+  return run("qsa_select", [&] {
+    const cpu::qsa_select_checked c = cpu::check_qsa_select(sizer(vs), iq, plane, head, plane_table, q_start_pos,
+                                                             lens, block, top_blocks, picks);
+    const view iqv = c.iq, kv = c.keys, tv = c.table, sv = c.start, lv = c.lens, pv = c.picks;
+    writable(pv);
+    if (plane->dtype != LARCH_F16) throw unsupported("a QSA plane other than f16");
+    if (iqv.shape[1] * iqv.shape[2] > QSA_MAX_IQ) throw unsupported("an index query over " + std::to_string(QSA_MAX_IQ));
+    if (top_blocks > (1u << 20) || block > (1u << 20)) throw unsupported("QSA blocks too large");
+    if (pv.rs % 4) throw unsupported("a picks row stride that is not whole ints");
+    if (!iqv.rows) return;
+    auto* s = static_cast<mtl_stream*>(vs);
+    // Blocks a row may score: every plane position its plane table can hold.
+    const int64_t max_nb = std::max<int64_t>(1, cpu::mul(tv.cols, int64_t(plane->block_tokens)));
+    if (max_nb > int64_t(UINT32_MAX)) throw unsupported("a plane table over 2^32 positions");
+    const int64_t chunk = std::clamp<int64_t>((int64_t(32) << 20) / (max_nb * 4), 1, iqv.rows);
+    const uint64_t score_bytes = uint64_t(chunk * max_nb) * 4;
+    if (score_bytes > s->dev->dev.maxBufferLength) throw std::bad_alloc();
+    if (s->qsa_scratch.length < score_bytes) {  // work queued with the old one keeps it alive
+      s->qsa_scratch = [s->dev->dev newBufferWithLength:score_bytes options:MTLResourceStorageModePrivate];
+      if (!s->qsa_scratch) throw std::bad_alloc();
+    }
+    const arg scores{s->qsa_scratch, 0, score_bytes};
+    const arg lens_arg = input(lv), start_arg = input_or(sv, lens_arg);
+    for (int64_t r0 = 0; r0 < iqv.rows; r0 += chunk) {
+      const int64_t n = std::min(chunk, iqv.rows - r0);
+      const qsa_args args{iqv.rs, kv.rs, tv.rs, sv.rs, lv.rs, u32(tv.rows), u32(iqv.shape[1]), u32(iqv.shape[2]),
+                          block, top_blocks, plane->block_tokens, u32(max_nb), u32(r0), sv.b ? 1u : 0u, 0, 0,
+                          1.0f / std::sqrt(float(iqv.shape[2])), 1, 0, u32(r0), u32(pv.rs / 4), 1};
+      groups(s, ks(vs).qsa_score, {input(iqv), input(kv), input(tv), start_arg, lens_arg, scores}, args, n, QSA_THREADS,
+             (max_nb + QSA_THREADS - 1) / QSA_THREADS);
+      // sel is unused without has_sel: the scores stand in, read-only.
+      groups(s, ks(vs).qsa_select, {start_arg, lens_arg, input(scores), at(pv), input(scores)}, args, n,
+             QSA_THREADS);
+    }
+  });
+}
+
+// larch_qsa_attn_located: qsa_attn's split-K walk (vv_qsa_located, then with splits vv_attn_split_reduce) over each
+// row's located slots, then its tail through the block table. The split count is qsa_attn's at the same rows, so a
+// decode or check row sums as qsa_attn's does where the located slots hold the picked blocks.
+larch_status qsa_attn_located(larch_stream* vs, const larch_tensor* q, const larch_kv_pool* pool,
+                               const larch_tensor* located, const larch_tensor* block_table,
+                               const larch_tensor* q_start_pos, const larch_tensor* lens, uint32_t block,
+                               uint32_t top_blocks, float scale, const larch_tensor* out) {
+  return run("qsa_attn_located", [&] {
+    const cpu::qsa_located_checked c = cpu::check_qsa_attn_located(sizer(vs), q, pool, located, block_table,
+                                                                   q_start_pos, lens, block, top_blocks, out);
+    const view qv = c.attn.q, ov = c.attn.out, kv = c.attn.k, vv = c.attn.v, tv = c.attn.table, sv = c.attn.start,
+               lv = c.attn.lens, locv = c.located;
+    writable(ov);
+    if (pool->head_dim > ATTN_MAX_HEAD_DIM) throw unsupported("a head_dim over 256");
+    if (top_blocks > (1u << 20) || block > (1u << 20)) throw unsupported("QSA blocks too large");
+    if (locv.rs % 4) throw unsupported("a located row stride that is not whole ints");
+    // located_positions marks a located slot with bit 31.
+    if (cpu::mul(int64_t(pool->n_blocks), int64_t(pool->block_tokens)) > (int64_t(1) << 31))
+      throw unsupported("a pool of more than 2^31 slots");
+    if (!qv.rows) return;
+    auto* s = static_cast<mtl_stream*>(vs);
+    // qsa_attn's split count (see there).
+    const int64_t max_pos = int64_t(top_blocks + 1) * block;
+    const int64_t most = std::max<int64_t>(16, (max_pos - 1) / QSA_SPLIT_POS);
+    const uint32_t splits =
+        qv.rows > 64 ? 1 : u32(std::max<int64_t>(1, std::min({most, int64_t(ATTN_MAX_SPLITS), tv.cols})));
+    const uint32_t partial_stride = pool->head_dim + 2;
+    const uint64_t shares = splits > 1 ? uint64_t(cpu::mul(qv.rows * qv.shape[1], int64_t(splits))) : 1,
+                   part_bytes = shares * partial_stride * 4;
+    if (part_bytes > s->dev->dev.maxBufferLength) throw std::bad_alloc();
+    if (s->qsa_scratch.length < part_bytes) {  // work queued with the old one keeps it alive
+      s->qsa_scratch = [s->dev->dev newBufferWithLength:part_bytes options:MTLResourceStorageModePrivate];
+      if (!s->qsa_scratch) throw std::bad_alloc();
+    }
+    const arg partial{s->qsa_scratch, 0, part_bytes};
+    const arg lens_arg = input(lv), start_arg = input_or(sv, lens_arg);
+    const attn_args walk{qv.rs, ov.rs, tv.rs, lv.rs, sv.rs, u32(qv.shape[1]), pool->n_kv_heads, pool->head_dim,
+                         pool->block_tokens, u32(tv.rows), sv.b ? 1u : 0u, splits, partial_stride, scale, u32(qv.rows)};
+    const int64_t pass = 32768;  // rows a dispatch: under Metal's 65,535 threadgroups along y
+    for (int64_t r0 = 0; r0 < qv.rows; r0 += pass)
+      groups(s, ks(vs).qsa_located,
+             {input(qv), input(kv), input(vv), input(tv), lens_arg, start_arg, input(locv), partial, at(ov)},
+             qsa_located_args{qsa_split_args{walk, block, top_blocks, u32(r0)}, u32(locv.rs / 4)},
+             cpu::mul(head_groups(c.attn, pool), int64_t(splits)), 32, std::min(pass, qv.rows - r0));
+    if (splits > 1) groups(s, ks(vs).attn_split_reduce, {input(partial), at(ov)}, walk, qv.shape[1], 32, qv.rows);
   });
 }
 
@@ -2747,6 +2840,8 @@ static const vv_ops table = {
     .qsa_write = qsa_write,
     .qsa_pool = qsa_pool,
     .qsa_attn = qsa_attn,
+    .qsa_select = qsa_select,
+    .qsa_attn_located = qsa_attn_located,
 };
 
 const vv_ops* vv_metal_ops() { return &table; }
