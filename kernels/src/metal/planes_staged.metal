@@ -442,8 +442,7 @@ kernel void vv_pl_moe_st_down(device half *x [[buffer(0)]], device const uchar *
       vv_pl_moe_st_gu<NativeColumn, P>;                                                                            \
   template [[host_name("vv_nat_moe_st_down_k" #P)]] kernel decltype(vv_pl_moe_st_down<NativeColumn, P>)           \
       vv_pl_moe_st_down<NativeColumn, P>;
-PL_ST(1)
-PL_ST(2)
+PL_ST(1)  // 2 K partitions asked 33,792 bytes of threadgroup memory on the M5 (limit 32,768)
 #undef PL_ST
 
 // The expert tiles of a decode step (moe_group_routes), as pl_group_args describes them. Thread t counts routes t,

@@ -61,7 +61,7 @@ struct kernels {
   id<MTLComputePipelineState> mmvq_id1s[DTYPES], mmvq_id1ns[DTYPES], mmvq1r[DTYPES];
   // LARCH_METAL_MOE_STAGED_ROWS's passes (planes_staged.metal, larch_mpp): the grouping, the gather, and the gate/up
   // and down passes on the GGUF rows at 1 and 2 K partitions; nil when the switch is off
-  id<MTLComputePipelineState> moe_st_group, moe_st_gather, moe_st_gu[2], moe_st_down[2];
+  id<MTLComputePipelineState> moe_st_group, moe_st_gather, moe_st_gu, moe_st_down;
   id<MTLComputePipelineState> attn_flash[3];                 // head_dim up to 64, 128 and 256
   // The simdgroup-matrix kernels for GPUs without the tensor API; nil when LARCH_METAL_SIMD_KERNELS=0.
   id<MTLComputePipelineState> gemm_qs[DTYPES], mmvq_id_mm_sg[DTYPES];
@@ -583,16 +583,13 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
         if (from) {
           k.moe_st_group = opt("vv_pl_moe_group", 256);  // any whole simdgroups up to 1024
           k.moe_st_gather = opt("vv_pl_moe_gather", 256);
-          for (int parts = 1; parts <= 2; ++parts) {
-            k.moe_st_gu[parts - 1] = opt("vv_nat_moe_st_gu_k" + std::to_string(parts), 64 * parts);
-            k.moe_st_down[parts - 1] = opt("vv_nat_moe_st_down_k" + std::to_string(parts), 64 * parts);
-          }
+          k.moe_st_gu = opt("vv_nat_moe_st_gu_k1", 64);
+          k.moe_st_down = opt("vv_nat_moe_st_down_k1", 64);
         }
         from = lib;
       }
     }
-    if (!k.moe_st_group || !k.moe_st_gather || !k.moe_st_gu[0] || !k.moe_st_gu[1] || !k.moe_st_down[0] ||
-        !k.moe_st_down[1])
+    if (!k.moe_st_group || !k.moe_st_gather || !k.moe_st_gu || !k.moe_st_down)
       fed.moe_staged_rows = 0;
     k.gdn_conv = pipe("vv_gdn_conv", 256);
     k.gdn = pipe("vv_gdn", 32 * GDN_SG);
@@ -1469,15 +1466,14 @@ bool staged_fits(const mtl_stream* s, const view& w, const view& x, const view& 
 // stores each route's activation, or the down pass its sums, at the route's row of o (f16 or f32 as o is). Weighted
 // (wt), the down pass's f32 sums go to scratch [pairs, n] and vv_moe_reduce adds them by weight in ascending slot
 // order (a: mmvq_id's arguments), as ROW_SHARE's weighted route does.
-// ponytail: 2 K partitions at k <= 512, else 1 (Splash's decode plan picked m8k2); take Splash's partition law if a
-// profile shows the passes short of threadgroups.
+// One K partition: the 2-partition passes asked 33,792 bytes of threadgroup memory on the M5 (limit 32,768), and
+// Splash measured them 0-8% apart (gguf-moe partitions).
 void moe_staged(mtl_stream* s, const view& w, const view* u, const view& x, const view& ids, const view& wt,
                 const view& o, const id_args& a) {
   writable(o);
   const kernels& kk = s->dev->k;
   const bool weighted = wt.b != nullptr;
   const int64_t slots = ids.cols, n = o.shape[o.ndim - 1], k = w.cols, pairs = x.rows * slots;
-  const int parts = k <= 512 ? 2 : 1;
   const uint64_t tiles = uint64_t(pairs) * sizeof(pl_moe_tile), routes = (uint64_t(pairs) * 4 + 15) / 16 * 16,
                  grouped = uint64_t(pairs + 8) * uint64_t(k) * 2, sums = weighted ? uint64_t(pairs * n) * 4 : 0;
   id<MTLBuffer> scratch = moe_scratch(s, tiles + routes + grouped + sums);
@@ -1498,12 +1494,12 @@ void moe_staged(mtl_stream* s, const view& w, const view* u, const view& x, cons
   p.plane1 = w.rs;  // the GGUF rows' bytes (planes_abi.h's native note)
   if (u) {
     p.up_plane1 = u->rs;
-    groups(s, kk.moe_st_gu[parts - 1], {input(xg), input(w), input(*u), input(tl), input(rt), at(o)}, p, n / 32,
-           NSUInteger(64 * parts), pairs);
+    groups(s, kk.moe_st_gu, {input(xg), input(w), input(*u), input(tl), input(rt), at(o)}, p, n / 32,
+           64, pairs);
     return;
   }
-  groups(s, kk.moe_st_down[parts - 1], {input(xg), input(w), input(tl), input(rt), weighted ? part : at(o)}, p,
-         n / 64, NSUInteger(64 * parts), pairs);
+  groups(s, kk.moe_st_down, {input(xg), input(w), input(tl), input(rt), weighted ? part : at(o)}, p,
+         n / 64, 64, pairs);
   if (weighted) each(s, kk.moe_reduce, {input(part), input(wt), at(o)}, a, n, x.rows);
 }
 

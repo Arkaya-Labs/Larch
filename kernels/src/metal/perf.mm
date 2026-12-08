@@ -1478,10 +1478,11 @@ id<MTLBuffer> pl_buffer(id<MTLDevice> device, const void* data, uint64_t bytes) 
   return b;
 }
 double pl_max_rel(const float* mine, const float* ref, uint64_t count) {
-  // Equal values (an f16 inf both sides included) add no error; an inf or nan on one side only fails.
+  // Equal values (an f16 inf both sides included, and nan both sides: random weights can overflow f16 activations,
+  // then inf - inf) add no error; an inf or nan on one side only fails.
   double peak = 0, err = 0;
   for (uint64_t i = 0; i < count; ++i) {
-    if (mine[i] == ref[i]) continue;
+    if (mine[i] == ref[i] || (std::isnan(mine[i]) && std::isnan(ref[i]))) continue;
     if (!std::isfinite(mine[i]) || !std::isfinite(ref[i])) return std::numeric_limits<double>::infinity();
     err = std::max(err, double(std::fabs(mine[i] - ref[i])));
   }
@@ -1671,6 +1672,7 @@ void run_pl_id(const arguments& parsed) {
   const uint64_t iterations = bounded(parsed, "--iterations", 1, kMaxIterations);
   const uint64_t tile = staged ? 8 : (parsed.values.count("--tile") ? bounded(parsed, "--tile", 2, 8) : 2);
   const uint64_t partitions = parsed.values.count("--partitions") ? bounded(parsed, "--partitions", 1, 2) : 1;
+  if (partitions != 1 && path != "column") fail("the staged passes run 1 K partition (planes_staged.metal)");
   if (tile != 2 && tile != 4 && tile != 8) fail("--tile must be 2, 4 or 8");
   if (pool && pool < slots) fail("--pool must be 0 or at least --slots");
   if (n % PL_TILE_ROWS || k % PL_TILE_ROWS) fail("--n and --k must be multiples of 64");

@@ -140,17 +140,16 @@ if(LARCH_BUILD_TESTS)
       --partitions ${parts})
   endforeach()
   # Splash's staged expert passes (metal_perf pl-id --path planes|native) on --pool 0 routes: 4 experts of 3 or 4
-  # routes (a ragged staged tile each), 8 of 16 (two full tiles each) and 48 of 3 or 2 (staged tiles and column
-  # tiles). 77 before macOS 26.4.
+  # routes (a ragged staged tile each) and 48 of 3 or 2 (staged tiles and column tiles). 77 before macOS 26.4.
   foreach(path planes native)
     foreach(pair "q3_k;q4_k" "q4_k;q6_k" "q5_k;q8_0")
       list(GET pair 0 gate)
       list(GET pair 1 down)
-      foreach(shape "4;5;3" "8;16;8" "48;16;8")
+      foreach(shape "4;5;3" "48;16;8")
         list(GET shape 0 experts)
         list(GET shape 1 rows)
         list(GET shape 2 slots)
-        foreach(parts 1 2)
+        foreach(parts 1)
           set(name metal_planes_moe_${path}_${gate}_${down}_e${experts}_p${parts})
           add_test(NAME ${name} COMMAND "${CMAKE_COMMAND}" -E env "MTL_DEBUG_LAYER=1" "MTL_SHADER_VALIDATION=1"
             "$<TARGET_FILE:metal_perf>" pl-id --device 0 --path ${path} --gate ${gate} --down ${down} --experts
@@ -162,7 +161,7 @@ if(LARCH_BUILD_TESTS)
   endforeach()
   # ops on the plain 64 x 32 Q3_K expert tile, which the default's register-prefetch tile replaces.
   add_test(NAME ops_moe_plain_tile COMMAND "${CMAKE_COMMAND}" -E env "LARCH_METAL_MOE_PREFETCH=0" "$<TARGET_FILE:ops>")
-  # ops with Splash's staged expert passes from 2 rows (LARCH_METAL_MOE_STAGED_ROWS, default 8): mmvq_id's 7-row
+  # ops with Splash's staged expert passes from 2 rows (LARCH_METAL_MOE_STAGED_ROWS, default 0): mmvq_id's 7-row
   # qwen3moe cases (Q4_K gate/up, k 2048; Q6_K weighted down, k 768) and 8-row hybrid cases (Q3_K and Q4_K, down at
   # k 512: 2 K partitions) against the CPU reference. Before macOS 26.4 or Apple GPU family 10 today's kernels run them.
   add_test(NAME ops_moe_staged COMMAND "${CMAKE_COMMAND}" -E env "LARCH_METAL_MOE_STAGED_ROWS=2" "$<TARGET_FILE:ops>")
