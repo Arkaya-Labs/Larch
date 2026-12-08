@@ -170,6 +170,15 @@ struct mmvq_id_mixed_checked {
 mmvq_id_mixed_checked check_mmvq_id_mixed(const sizer&, const larch_tensor* w_hot, const larch_tensor* w_cold,
                                           const larch_tensor* table, const larch_tensor* x, const larch_tensor* ids,
                                           const larch_tensor* weights, const larch_tensor* out);
+// moe_store_route: ids and out i32 [rows, used], dense rows; table i32 [experts]; live in [1, rows]; the link's
+// header, picks and copies inside link (off a multiple of 8, live x used <= max_picks); value's low 8 bits 0; spin > 0.
+// link, staging and slots are the stream's buffers; their sizes are returned.
+struct moe_store_route_checked {
+  meta ids, table, out;
+  uint64_t link_bytes = 0, staging_bytes = 0, slots_bytes = 0;
+};
+moe_store_route_checked check_moe_store_route(const sizer&, const larch_store_route* r, const larch_tensor* ids,
+                                              uint32_t live, const larch_tensor* table, const larch_tensor* out);
 // dequant (out is f16 of w's shape).
 struct dequant_checked {
   meta w, out;

@@ -103,6 +103,7 @@ struct vv_ops {
   uint32_t no_weights = 1u << LARCH_Q3_K | 1u << LARCH_Q2_K | 1u << LARCH_NVFP4;
   larch_status (*device_set_threads)(larch_device*, uint32_t threads) = nullptr;
   larch_status (*buffer_alloc_host)(larch_device*, uint64_t bytes, larch_buffer** out, void** host) = nullptr;
+  larch_status (*buffer_alloc_link)(larch_device*, uint64_t bytes, larch_buffer** out, void** host) = nullptr;
   larch_status (*event_sync)(const larch_event*) = nullptr;
   // Waits for this table's own events only; dispatch.cpp waits on the host for another table's.
   larch_status (*stream_wait)(larch_stream*, const larch_event*) = nullptr;
@@ -116,6 +117,9 @@ struct vv_ops {
                                  const larch_tensor* table_i32, const larch_tensor* x_f16,
                                  const larch_tensor* ids_i32, const larch_tensor* weights_or_null,
                                  const larch_tensor* out) = nullptr;
+  // ABI 9.
+  larch_status (*moe_store_route)(larch_stream*, const larch_store_route* r, const larch_tensor* ids_i32,
+                                   uint32_t live, const larch_tensor* table_i32, const larch_tensor* out_i32) = nullptr;
   larch_status (*sigmoid_mul)(larch_stream*, const larch_tensor* x, const larch_tensor* gate,
                                const larch_tensor* out) = nullptr;
   larch_status (*attn)(larch_stream*, const larch_tensor* q, const larch_kv_pool* pool,

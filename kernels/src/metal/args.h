@@ -97,9 +97,19 @@ struct mm_args {
 
 /// mmvq_id: row r's slot j multiplies x's row r (x_slot_rs 0) or (r, j) by row ids[r, j] * n + column of w.
 /// Weighted, out's row r is the slots' sum by wt[r, j]; else out's (r, j) is that slot's product.
+/// mmvq_id_mixed sets split and cold: expert ids from split on have their rows cold bytes past w (expert_at);
+/// both 0 (mmvq_id) place every expert e at row e * n.
 struct id_args {
   u64 x_rs, x_slot_rs, w_rs, ids_rs, wt_rs, out_rs, out_slot_rs, bias_rs;
   u32 n, k, slots, has_bias, out_f32, weighted, experts, rows;
+  u64 cold;
+  u32 split, pad;
+};
+
+/// vv_moe_remap: mmvq_id_mixed's ids through its table, as mmvq_id's kernels take them (expert_at).
+struct remap_args {
+  u64 ids_rs, table_rs;
+  u32 slots, split;
 };
 
 /// mmvq_id grouped by expert (a prefill): from MOE_GROUP_PAIRS (row, slot) pairs per expert, each simdgroup

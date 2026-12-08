@@ -253,6 +253,8 @@ larch_status mmvq_id(larch_stream*, const larch_tensor*, const larch_tensor*, co
                       const larch_tensor*, const larch_tensor*, const larch_tensor*);
 larch_status mmvq_id_mixed(larch_stream*, const larch_tensor*, const larch_tensor*, const larch_tensor*,
                             const larch_tensor*, const larch_tensor*, const larch_tensor*, const larch_tensor*);
+larch_status moe_store_route(larch_stream*, const larch_store_route*, const larch_tensor*, uint32_t,
+                              const larch_tensor*, const larch_tensor*);
 larch_status sigmoid_mul(larch_stream*, const larch_tensor*, const larch_tensor*, const larch_tensor*);
 larch_status layernorm(larch_stream*, const larch_tensor*, const larch_tensor*, const larch_tensor*, float,
                         const larch_tensor*);
@@ -368,12 +370,14 @@ static constexpr vv_ops table = {
     .no_weights = 0,
     .device_set_threads = cpu::device_set_threads,
     .buffer_alloc_host = cpu::buffer_alloc_host,
+    .buffer_alloc_link = cpu::buffer_alloc_host,
     .event_sync = cpu::event_sync,
     .stream_wait = cpu::stream_wait,
     .mmvq_verify = cpu::mmvq_verify,
     .mmvq_id = cpu::mmvq_id,
     // The fast CPU device runs its own (fast_mmvq_id_mixed): its mmvq_id's sums for the hot experts.
     .mmvq_id_mixed = cpu::mmvq_id_mixed,
+    .moe_store_route = cpu::moe_store_route,
     .sigmoid_mul = cpu::sigmoid_mul,
     .attn = cpu::attn,
     .sample = cpu::sample,

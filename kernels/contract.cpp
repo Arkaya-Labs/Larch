@@ -52,6 +52,11 @@ struct op {
 // heads of f16. check() sets it up per op; the pool argument of an op only picks its dtype.
 constexpr uint64_t POOL_BYTES = 2048;
 static larch_buffer *pool_k, *pool_v;
+// moe_store_route's link (header, 2 picks, 3 copies), staging and slots, set up per device in main(); store_r is the
+// valid call's route arguments. The contract's table maps every expert to slot 0, so a valid call never asks.
+constexpr uint64_t STORE_LINK_BYTES = 256, STORE_BYTES = 1024;
+static larch_buffer *store_link, *store_staging, *store_slots;
+static larch_store_route store_r;
 static larch_kv_pool pool_now;
 static const larch_kv_pool* pool(const larch_tensor* t) {
   if (t) pool_now.dtype = t->dtype;
@@ -302,6 +307,45 @@ static const std::vector<op> OPS = with_bad_pools({
      [](larch_stream* s, const larch_tensor* const* t) {
        return lacking(larch_mmvq_id_mixed(s, t[0], t[1], t[2], t[3], t[4], t[5], t[6]));
      }},
+    // ABI 9: one row of 2 picks of expert 1 over a table of 2 experts, each in slot 0. A GPU backend may lack it, and
+    // Metal refuses a table outside link memory (UNSUPPORTED), as this one is.
+    {"moe_store_route", {{{1, 2}, I32, 1}, {{2}, I32, 0, DIM0}, {{1, 2}, I32}},
+     [](larch_stream* s, const larch_tensor* const* t) {
+       return lacking(larch_moe_store_route(s, &store_r, t[0], 1, t[1], t[2]));
+     }},
+    {"moe_store_route, no live row", {{{1, 2}, I32, 1}, {{2}, I32, 0, DIM0}, {{1, 2}, I32}},
+     [](larch_stream* s, const larch_tensor* const* t) { return larch_moe_store_route(s, &store_r, t[0], 0, t[1], t[2]); },
+     true},
+    {"moe_store_route, live past rows", {{{1, 2}, I32, 1}, {{2}, I32, 0, DIM0}, {{1, 2}, I32}},
+     [](larch_stream* s, const larch_tensor* const* t) { return larch_moe_store_route(s, &store_r, t[0], 2, t[1], t[2]); },
+     true},
+    {"moe_store_route, bad route arguments", {{{1, 2}, I32, 1}, {{2}, I32, 0, DIM0}, {{1, 2}, I32}},
+     [](larch_stream* s, const larch_tensor* const* t) {
+       larch_status worst = LARCH_ERR_INVALID_ARG;  // every variant must be refused
+       const auto refused = [&](larch_store_route r) {
+         if (larch_moe_store_route(s, &r, t[0], 1, t[1], t[2]) != LARCH_ERR_INVALID_ARG) worst = LARCH_OK;
+       };
+       larch_store_route r = store_r;
+       r.max_picks = 1;  // fewer than live x used
+       refused(r);
+       r = store_r;
+       r.off = 4;  // not a multiple of 8
+       refused(r);
+       r = store_r;
+       r.off = STORE_LINK_BYTES - 8;  // the header past the link
+       refused(r);
+       r = store_r;
+       r.value = 1;  // low 8 bits set
+       refused(r);
+       r = store_r;
+       r.spin = 0;
+       refused(r);
+       r = store_r;
+       r.link = nullptr;
+       refused(r);
+       return larch_moe_store_route(s, nullptr, t[0], 1, t[1], t[2]) == LARCH_ERR_INVALID_ARG ? worst : LARCH_OK;
+     },
+     true},
     // The fused entries (ABI 4), on mmvq_id's shapes: a backend may lack one, a dtype pair or a route.
     {"fused_moe_gate_up", {{{4, 256}, QUANT}, {{4, 256}, QUANT}, {{1, 256}, F16}, {{1, 2}, I32, 1}, {{1, 2, 2}, F16}},
      [](larch_stream* s, const larch_tensor* const* t) {
@@ -1091,6 +1135,15 @@ int main() {
     on_cuda = ok && larch_device_props_get(dev, &props) == LARCH_OK && props.backend == LARCH_BACKEND_CUDA;
     for (larch_buffer** b : {&pool_k, &pool_v, &gdn_conv_buf, &gdn_ssm_buf})
       ok = ok && larch_buffer_alloc(dev, POOL_BYTES, b) == LARCH_OK;
+    // Link memory where the backend has it; else device memory, whose op is UNSUPPORTED after the same checks.
+    for (larch_buffer** b : {&store_link, &store_staging}) {
+      void* host = nullptr;
+      const uint64_t bytes = b == &store_link ? STORE_LINK_BYTES : STORE_BYTES;
+      if (ok && larch_buffer_alloc_link(dev, bytes, b, &host) == LARCH_OK) std::memset(host, 0, size_t(bytes));
+      else ok = ok && larch_buffer_alloc(dev, bytes, b) == LARCH_OK;
+    }
+    ok = ok && larch_buffer_alloc(dev, STORE_BYTES, &store_slots) == LARCH_OK;
+    store_r = {store_link, store_staging, store_slots, 0, 2, 3, 256, 1};
     if (!ok) {
       std::fprintf(stderr, "device %d: setup failed: %s\n", ordinal, larch_last_error(dev));
       return 1;
@@ -1100,7 +1153,8 @@ int main() {
     for (const std::vector<op>* ops : {&OPS, &GDN_OPS})
       for (const op& o : *ops) wrong += check(dev, s, o, ordinal != -2);
     wrong += verify(dev, s);
-    for (larch_buffer* b : {pool_k, pool_v, gdn_conv_buf, gdn_ssm_buf}) larch_buffer_free(b);
+    for (larch_buffer* b : {pool_k, pool_v, gdn_conv_buf, gdn_ssm_buf, store_link, store_staging, store_slots})
+      larch_buffer_free(b);
     larch_stream_destroy(s);
     larch_device_close(dev);
   }
