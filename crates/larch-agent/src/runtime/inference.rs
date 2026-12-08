@@ -475,7 +475,7 @@ impl SeatAdmission {
     /// until their seats are freed. Background takers also wait until the pool has their blocks
     /// beside what the requests running hold, or nothing is held (a request past the pool runs
     /// alone, and the engine makes room as it can). A foreground taker never waits, and its blocks
-    /// hold background work back.
+    /// hold background work back. The permits come in the order of `sizes`, each holding its own.
     pub fn take_sized(
         &self,
         sizes: &[u64],
@@ -674,6 +674,22 @@ mod tests {
         let big = seats.take_sized(&[150], Class::Background, &never).unwrap();
         assert_eq!(seats.room(), 0);
         drop(big);
+    }
+    /// Each permit holds the blocks of its own place in `sizes`: the first ending frees its own.
+    #[test]
+    fn a_permit_frees_its_own_blocks() {
+        let seats = SeatAdmission::new(8).unwrap();
+        seats.pool().blocks = 100;
+        let never = AtomicBool::default();
+        let mut held = (seats
+            .take_sized(&[10, 30], Class::Background, &never)
+            .unwrap())
+        .into_iter();
+        assert_eq!(seats.room(), 60);
+        drop(held.next());
+        assert_eq!(seats.room(), 70, "the first permit held 10 blocks");
+        drop(held);
+        assert_eq!(seats.room(), 100);
     }
     use std::time::Duration;
 
