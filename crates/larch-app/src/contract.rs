@@ -1005,6 +1005,10 @@ pub struct DashboardConnection {
     pub read: String,
     /// Its one argument, which names the item: the item's id, as the list gave it.
     pub read_arg: String,
+    /// Words one of which an item's title must hold to be read ("receipt", "bill"), whole words,
+    /// case aside; none reads every item listed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub titled: Vec<String>,
 }
 
 /// How far a dashboard refresh got, counted from its start.

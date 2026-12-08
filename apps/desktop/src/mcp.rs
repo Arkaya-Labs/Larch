@@ -329,7 +329,7 @@ pub const PRESETS: &[Preset] = &[Preset {
     name: "Notion",
     purpose: "Your Notion pages and databases: search them and read a page.",
     registry: "com.notion/mcp",
-    lists: "notion-search",
+    lists: "notion-list-pages",
     reads: "notion-fetch",
 }];
 

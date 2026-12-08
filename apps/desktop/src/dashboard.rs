@@ -85,7 +85,7 @@ pub fn page(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
     let mut sections: Vec<AnyElement> = vec![header(s, th, cx).into_any_element()];
     let state = s.dashboard.state();
     match state {
-        State::FirstRun => sections.push(first_run(th, cx).into_any_element()),
+        State::FirstRun => sections.push(first_run(s, th, cx).into_any_element()),
         State::Ready(v) => {
             sections.push(tiles(s, v, th, cx).into_any_element());
             sections.push(needs(s, v, th, cx).into_any_element());
@@ -657,10 +657,36 @@ fn source(th: &Theme, i: usize, r: &SourceRow, cx: &mut Context<Ecl>) -> Div {
 }
 
 /// The page before any source is added: what it does, and the two ways to add one.
-fn first_run(th: &Theme, cx: &mut Context<Ecl>) -> Div {
+fn first_run(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
+    // Before any source, a connected app that can be read is offered beside the files.
+    let ready: Vec<_> = (s.dashboard.apps(&s.mcp.servers).into_iter())
+        .filter(|a| a.add.is_some())
+        .collect();
     message(th, None, "See where your money goes.", FIRST_RUN)
         .gap(u(10.))
         .child(add_buttons(th, cx))
+        .when(!ready.is_empty(), |d| {
+            d.child(eyebrow(th, "Or read a connected app").pt(u(6.)))
+                .children(ready.into_iter().map(|a| app_row(th, a, cx)))
+        })
+}
+
+/// A connected app's row: how it is and, for one that can be read, Add.
+fn app_row(th: &Theme, a: crate::dashboard_model::ConnectedApp, cx: &mut Context<Ecl>) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(u(12.))
+        .child(div().flex_1().min_w_0().child(quiet(th, &a.label)))
+        .when_some(a.add, |d, id| {
+            d.child(div().px(u(14.)).child(button(
+                th,
+                format!("dash-add-app-{id}"),
+                "Add",
+                Btn::Ghost,
+                cx.listener(move |s, _, _, cx| add_app(s, id.clone(), cx)),
+            )))
+        })
 }
 
 /// Add a folder, and Add a mail export.
@@ -799,22 +825,7 @@ fn added(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
         .when(connected.is_empty(), |d| {
             d.child(quiet(th, "No connected apps are turned on."))
         })
-        .children(connected.into_iter().map(|a| {
-            div()
-                .flex()
-                .items_center()
-                .gap(u(12.))
-                .child(div().flex_1().min_w_0().child(quiet(th, &a.label)))
-                .when_some(a.add, |d, id| {
-                    d.child(div().px(u(14.)).child(button(
-                        th,
-                        format!("dash-add-app-{id}"),
-                        "Add",
-                        Btn::Ghost,
-                        cx.listener(move |s, _, _, cx| add_app(s, id.clone(), cx)),
-                    )))
-                })
-        }))
+        .children(connected.into_iter().map(|a| app_row(th, a, cx)))
         .child(div().flex().px(u(14.)).pt(u(4.)).child(button(
             th,
             "dash-tools",

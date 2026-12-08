@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use chrono::{Days, Local, NaiveDate};
+use chrono::NaiveDate;
 use larch_agent::{
     ledger::{Category, Money, Origin, Summary, store},
     mcp::client::tool_name,
@@ -540,13 +540,16 @@ impl Tool for ScriptedTool {
     fn call(&self, args: &Value, _: &ToolCtx) -> Result<String, ToolError> {
         let mut app = self.app.lock().unwrap();
         app.calls.push((self.name.into(), args.clone()));
-        if self.name == "notion-search" {
+        if self.name == "notion-list-pages" {
             if app.list_fails {
                 return Err(ToolError::Outside("the workspace is unavailable".into()));
             }
-            let results: Vec<Value> = (app.pages.iter())
-                .map(|(id, _)| json!({"id": id, "title": format!("Page {id}")}))
+            // As Notion lists pages: a url and a title, no id. The diary names no money
+            // document, so it is never read.
+            let mut results: Vec<Value> = (app.pages.iter())
+                .map(|(id, _)| json!({"type": "page", "url": id, "title": format!("Receipt {id}")}))
                 .collect();
+            results.push(json!({"type": "page", "url": "diary", "title": "Daily schedule"}));
             return Ok(json!({ "results": results }).to_string());
         }
         let id = args["id"].as_str().unwrap_or_default();
@@ -586,7 +589,7 @@ fn servers(app: &Arc<Mutex<Scripted>>) -> ConnectedServers {
             connected: true,
             trusted: s.trusted,
             tools: vec![
-                tool("notion-search", Permission::Read),
+                tool("notion-list-pages", Permission::Read),
                 tool("notion-fetch", read),
             ],
         })
@@ -655,8 +658,9 @@ fn a_connected_apps_items_are_listed_read_and_stored_with_each_call_audited() {
     let c = list[0].connection.as_ref().unwrap();
     assert_eq!(
         (&*c.list, &*c.read, &*c.read_arg),
-        ("notion-search", "notion-fetch", "id")
+        ("notion-list-pages", "notion-fetch", "id")
     );
+    assert!(c.titled.iter().any(|w| w == "receipt"), "{:?}", c.titled);
     assert_eq!(c.install, "install-1");
     // Adding it again adds nothing.
     assert_eq!(
@@ -690,17 +694,15 @@ fn a_connected_apps_items_are_listed_read_and_stored_with_each_call_audited() {
         }
     );
 
-    // The list call asks for the last 90 days' receipts; each read names its item alone.
+    // The list call asks for the user's private pages; only those titled as money documents
+    // are read (not the diary), each read naming its item alone.
     let calls = scripted.lock().unwrap().calls.clone();
     let names: Vec<&str> = calls.iter().map(|(n, _)| n.as_str()).collect();
-    assert_eq!(names, ["notion-search", "notion-fetch", "notion-fetch"]);
-    let first = Local::now().date_naive() - Days::new(90);
+    assert_eq!(names, ["notion-list-pages", "notion-fetch", "notion-fetch"]);
     assert_eq!(
-        calls[0].1["filters"]["created_date_range"]["start_date"],
-        first.format("%Y-%m-%d").to_string()
+        calls[0].1,
+        json!({"source": "private", "limit": CONNECTION_ITEMS})
     );
-    assert_eq!(calls[0].1["page_size"], CONNECTION_ITEMS);
-    assert!(calls[0].1["query"].as_str().unwrap().contains("receipt"));
     assert_eq!(
         (&calls[1].1, &calls[2].1),
         (&json!({"id": "p1"}), &json!({"id": "p2"}))
