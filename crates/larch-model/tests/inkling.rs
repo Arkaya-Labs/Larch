@@ -7,7 +7,7 @@ use std::io::BufReader;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use larch_kernels::{Buffer, CPU, DType, Device, KvPool, Stream, Tensor};
+use larch_kernels::{Backend, Buffer, CPU, DType, Device, KvPool, Stream, Tensor};
 use larch_model::gguf::Gguf;
 use larch_model::oracle::{self, Dump, Top, compare};
 use larch_model::{EmbedRun, Inkling, InklingCfg, Model, StateBatch, StepBatch, Tokenizer, tiny};
@@ -1020,4 +1020,24 @@ fn inkling_image_chat_is_llama_cpps() {
         "{} image chats render and tokenise as llama.cpp's",
         d.prompts.len()
     );
+}
+
+/// The fit gives weights that are Metal's wrap of the file a mapped load's headroom (4 %, not a
+/// copy's 15 %, which cost m16 its context on a 24 GB Mac): Inkling reports its wrap on Metal and no
+/// wrap on the CPU devices, which copy.
+#[test]
+fn inkling_reports_its_file_wrap() {
+    let path = tiny_file("wrap");
+    for ordinal in [CPU, 0] {
+        let Ok(dev) = Device::open(ordinal) else {
+            continue;
+        };
+        let metal = dev.props().unwrap().backend == Backend::Metal;
+        if ordinal != CPU && !metal {
+            continue;
+        }
+        let s = Stream::new(&dev).unwrap();
+        let model = Inkling::load(&path, &dev, &s, ROWS).unwrap();
+        assert_eq!(model.file_mapped(), metal, "device {ordinal}");
+    }
 }

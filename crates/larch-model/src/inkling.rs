@@ -466,8 +466,8 @@ pub struct Inkling {
     sc: Scratch,
     /// f16 `[visits][slots][conv - 1][channels]` and its slots.
     state: Option<(Buffer, u32)>,
-    /// The file map the wraps read; last, so the wraps drop first.
-    _map: Option<Mmap>,
+    /// The file map the wraps read, when the weights are its wraps; last, so the wraps drop first.
+    map: Option<Mmap>,
 }
 
 /// The f16 and the f32 tensor of `shape` at the start of `buf`.
@@ -839,7 +839,7 @@ impl Inkling {
             output_query,
             sc,
             state: None,
-            _map: map,
+            map,
         })
     }
 
@@ -1740,6 +1740,12 @@ impl Model for Inkling {
             at += bytes as usize;
         }
         s.sync()
+    }
+
+    /// Metal's wrap of the file holds the weights exactly when the load kept the file's map: the
+    /// fit then leaves them a mapped load's headroom (`fit::headroom`), not a copy's.
+    fn file_mapped(&self) -> bool {
+        self.map.is_some()
     }
 
     fn load_state(&mut self, s: &Stream, slot: u32, bytes: &[u8]) -> Result<(), KError> {
