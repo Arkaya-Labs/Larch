@@ -10,6 +10,7 @@ mod dflash;
 mod experts;
 mod fake;
 pub mod gguf;
+mod inkling;
 pub mod learn;
 pub mod oracle;
 pub mod projector;
@@ -26,8 +27,9 @@ pub use config::{Arch, ModelConfig, MoeCfg, RopeCfg};
 pub use dflash::{DflashDrafter, DraftCache, DraftShape};
 pub use experts::Histogram;
 pub use fake::FakeModel;
+pub use inkling::{Inkling, InklingCfg};
 pub use tokcheck::{TokcheckError, tokcheck};
-pub use tokenizer::{Detokenizer, Tokenizer};
+pub use tokenizer::{Detokenizer, INKLING_TAGS, Tokenizer};
 pub use transformer::{
     ExpertPlan, MMVQ_MAX_ROWS, MTP_GUESSES, MtpCache, MtpDrafter, PREFILL_STREAM_ROWS, Placement,
     RouteCase, StoreStats, Transformer,
@@ -365,6 +367,23 @@ pub trait Model: Send {
     /// device, so a caller that calls it once calls it before every pass. Nothing for any other
     /// model.
     fn embed_tokens(&self, _s: &Stream, _ids: &[i32]) -> Result<(), KError> {
+        Ok(())
+    }
+
+    /// The host step before each forward pass of a model with state slots, beside
+    /// [`Model::embed_tokens`] and called as it is: each sequence's state slot and rows (as
+    /// [`StateBatch`] holds them), each row's position and KV slot (as [`StepBatch`]'s, -1 a padding
+    /// row's) and the block table's width, for a model that keeps attention history in its slots
+    /// (Inkling 2's window ring). Nothing for any other model.
+    fn state_rows(
+        &self,
+        _s: &Stream,
+        _slots: &[i32],
+        _lens: &[i32],
+        _positions: &[i32],
+        _kv_slots: &[i32],
+        _width: usize,
+    ) -> Result<(), KError> {
         Ok(())
     }
 

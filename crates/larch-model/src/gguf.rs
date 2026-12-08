@@ -120,7 +120,7 @@ pub struct Gguf {
 }
 
 /// GGML type id ↔ larch dtype, for the types the ops take (architecture 6.1).
-const GGML_TYPES: [(u32, DType); 10] = [
+const GGML_TYPES: [(u32, DType); 11] = [
     (0, DType::F32),
     (1, DType::F16),
     (2, DType::Q4_0),
@@ -131,10 +131,13 @@ const GGML_TYPES: [(u32, DType); 10] = [
     (12, DType::Q4K),
     (13, DType::Q5K),
     (14, DType::Q6K),
+    (40, DType::Nvfp4),
 ];
 
 /// GGML's bf16 type id: no op takes it, but a loader converts the tensors [`loads_bf16`] names.
 pub const BF16: u32 = 30;
+/// GGML's NVFP4 type id ([`DType::Nvfp4`]): only Inkling's loader applies its `.scale` tensors.
+pub const NVFP4: u32 = 40;
 
 /// Whether a loader reads tensor `name` in bf16: Qwen 4's indexer projections and head mix, as
 /// side copies (an MTP block's bf16 routers are its drafter's, outside the trunk).
