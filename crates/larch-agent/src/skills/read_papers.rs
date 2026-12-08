@@ -1165,8 +1165,8 @@ pub(crate) fn params(family: Option<Family>, namespace: u64) -> GenParams {
 // request when larch exposes its token count
 pub(crate) const TEMPLATE_TOKENS: u64 = 96;
 
-/// Tokens of one KV block: the engine gives each sequence whole blocks.
-pub const KV_BLOCK_TOKENS: u64 = 16;
+/// Tokens of one KV block: the engine gives each sequence whole blocks (`BLOCK_TOKENS`).
+pub const KV_BLOCK_TOKENS: u64 = larch_engine::BLOCK_TOKENS as u64;
 
 /// Readers that fit at once: one per paper, at most `workers.max_workers` (the chat waits on the
 /// call, so its slot is free), and no more than a pool of `pool_blocks` KV blocks holds at `each`

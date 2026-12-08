@@ -237,8 +237,8 @@ pub(crate) fn oldest_exchange(messages: &[ChatMessage]) -> Option<usize> {
     Some(next + 1)
 }
 
-/// Tokens a KV pool block holds (larch-engine's `sched::BLOCK_TOKENS`, not exported).
-pub(crate) const KV_BLOCK_TOKENS: u32 = 16;
+/// Tokens a KV pool block holds (larch-engine's `BLOCK_TOKENS`).
+pub(crate) const KV_BLOCK_TOKENS: u32 = larch_engine::BLOCK_TOKENS as u32;
 
 /// The share of the room (the context, or the KV pool when it holds less) a prompt's images may fill
 /// as pixels, newest first: an older image past it shows as its note ("pixels while recent").

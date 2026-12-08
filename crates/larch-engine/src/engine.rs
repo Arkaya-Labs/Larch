@@ -1604,8 +1604,18 @@ fn replan_due(want: u32, slots: u32, in_ram: bool, planned: Option<u32>) -> bool
 /// Metal at any count, whose unified memory pays a slot's state and KV from the bytes the weights
 /// take. A Metal load at no host layer keeps the slots that fit beside its experts and grows only
 /// into free memory, which a tight Mac has none of (m18 on the 24 GB M5 kept one slot, 5 Dec 2026).
+///
+/// The Metal-at-any-count case is opt-in (`LARCH_METAL_SEAT_SWITCH=1`): its reloads were never
+/// measured at default seats (every 1/4/8-chat number pins max_batch_seqs), and it would reload
+/// every planned hybrid MoE on a Mac, not only Qwen 4. Turn it on by default after a default-seat
+/// 1/4/8-chat bench of m18 and m13 shows the reload pays.
 fn slots_cost_layers(backend: Backend, in_ram: bool) -> bool {
-    in_ram || backend == Backend::Metal
+    in_ram || (backend == Backend::Metal && metal_seat_switch())
+}
+
+/// `LARCH_METAL_SEAT_SWITCH=1`: [`slots_cost_layers`]' Metal re-plan at no host layer.
+fn metal_seat_switch() -> bool {
+    std::env::var("LARCH_METAL_SEAT_SWITCH").is_ok_and(|v| v == "1")
 }
 
 /// The state slots a hybrid's many-chats plan pays for, with whole host layers and the prefill
@@ -10945,9 +10955,14 @@ mod tests {
             !replan_due(4, 4, true, Some(1)),
             "crossing 4 seats on slots it holds picks no other plan"
         );
-        // On Metal any planned load's slots cost layers, host experts or not.
-        use super::slots_cost_layers;
-        assert!(slots_cost_layers(Backend::Metal, false));
+        // On Metal a planned load's slots cost layers with host experts, or at any count with
+        // LARCH_METAL_SEAT_SWITCH=1.
+        use super::{metal_seat_switch, slots_cost_layers};
+        assert_eq!(
+            slots_cost_layers(Backend::Metal, false),
+            metal_seat_switch()
+        );
+        assert!(slots_cost_layers(Backend::Metal, true));
         assert!(slots_cost_layers(Backend::Cuda, true));
         assert!(!slots_cost_layers(Backend::Cuda, false));
         assert!(!slots_cost_layers(Backend::Cpu, false));
@@ -11951,12 +11966,14 @@ mod tests {
             );
         }
 
-        /// A planned hybrid on Metal follows demand at no host layer, as one with host experts on
-        /// CUDA does: its slots cost layers either way. CUDA at no host layer grows them live.
+        /// A planned hybrid on Metal follows demand at no host layer only with
+        /// LARCH_METAL_SEAT_SWITCH=1 (as one with host experts on CUDA does); CUDA at no host layer
+        /// grows them live.
         #[test]
         fn a_metal_load_follows_demand_without_host_layers() {
             let s = 1_000_000_000;
-            for (backend, switches) in [(Backend::Metal, true), (Backend::Cuda, false)] {
+            let metal = crate::engine::metal_seat_switch();
+            for (backend, switches) in [(Backend::Metal, metal), (Backend::Cuda, false)] {
                 let (mut e, _h) =
                     engine(Arch::Qwen35, 0, Box::<SuffixDrafter>::default(), 0, false);
                 let l = e.loaded.as_mut().unwrap();
