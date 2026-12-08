@@ -216,8 +216,8 @@ fn titled(title: &str, words: &[String]) -> bool {
 }
 
 /// An item's text as the read call gave it: the `text` of a JSON object that has one, as
-/// Notion's fetch answers (its page's lines, in Markdown, Markdown's escapes undone), else the
-/// result itself.
+/// Notion's fetch answers (its page's lines, in Markdown, Markdown's escapes undone and its line
+/// breaks made lines), else the result itself.
 fn item_text(result: String) -> String {
     match serde_json::from_str::<Value>(&result) {
         Ok(Value::Object(mut o)) => match o.remove("text") {
@@ -228,17 +228,27 @@ fn item_text(result: String) -> String {
     }
 }
 
-/// `markdown` with each backslash escape (a backslash before ASCII punctuation) undone: Notion
-/// writes a page's "$2,450.00" as "\$2,450.00", which is no sum, and a quote the user would not
-/// recognise.
+/// `markdown` with each backslash escape (a backslash before ASCII punctuation) undone and each
+/// `<br>` tag a line break: Notion writes a page's "$2,450.00" as "\$2,450.00", which is no sum,
+/// and a quote the user would not recognise, and lines pasted into one block as one line joined by
+/// `<br />`, which the line check drops as a line of many sums.
 fn unescaped(markdown: &str) -> String {
     let mut out = String::with_capacity(markdown.len());
-    let mut chars = markdown.chars().peekable();
-    while let Some(c) = chars.next() {
-        match chars.peek() {
-            Some(&next) if c == '\\' && next.is_ascii_punctuation() => {
+    let mut rest = markdown;
+    while let Some(c) = rest.chars().next() {
+        if let Some(tag) = ["<br>", "<br/>", "<br />"]
+            .iter()
+            .find(|t| rest.starts_with(**t))
+        {
+            out.push('\n');
+            rest = &rest[tag.len()..];
+            continue;
+        }
+        rest = &rest[c.len_utf8()..];
+        match rest.chars().next() {
+            Some(next) if c == '\\' && next.is_ascii_punctuation() => {
                 out.push(next);
-                chars.next();
+                rest = &rest[1..];
             }
             _ => out.push(c),
         }
@@ -1343,6 +1353,9 @@ mod tests {
             item_text(fetched),
             "Amount due: $2,450.00\nC:\\Users\\a, 2 * 3, \\n stays, \\q stays"
         );
+        // Lines pasted into one block come joined by `<br />`; an escaped tag is text.
+        let fetched = json!({"text": "a · \\$1.00<br />b · \\$2.00<br>c<br/>\\<br />"}).to_string();
+        assert_eq!(item_text(fetched), "a · $1.00\nb · $2.00\nc\n<br />");
         // A result that is no object with a text is kept as it is, backslashes and all.
         assert_eq!(item_text("Total: \\$5.00".into()), "Total: \\$5.00");
     }
