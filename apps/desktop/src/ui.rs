@@ -1723,6 +1723,8 @@ impl Ecl {
             Event::Allowed(_) => {}
             // A server connected, failed, signed in or was turned off.
             Event::Mcp(_) => self.mcp_refresh(cx),
+            // The Dashboard page draws sample data only so far; nothing listens to a refresh.
+            Event::Dashboard(_) => {}
         }
         cx.notify();
     }

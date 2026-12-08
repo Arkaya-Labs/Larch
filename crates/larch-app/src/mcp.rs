@@ -101,7 +101,7 @@ fn read_saved<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
 }
 
 /// Writes `json` to `path` readable by the user alone, through a synced temporary file.
-fn write_private(path: &Path, json: &[u8]) -> Result<(), String> {
+pub(crate) fn write_private(path: &Path, json: &[u8]) -> Result<(), String> {
     let temp = path.with_extension("json.tmp");
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
