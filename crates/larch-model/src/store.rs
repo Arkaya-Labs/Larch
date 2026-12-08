@@ -1396,30 +1396,31 @@ impl Reader {
     pub(super) fn new(threads: usize, name: &str, read: Arc<ReadAt>) -> std::io::Result<Reader> {
         let queue = Arc::new((Mutex::new(Queue::default()), Condvar::new()));
         let (tx, done) = channel();
-        let workers = (0..threads)
-            .map(|n| {
-                let (read, queue, tx) = (Arc::clone(&read), Arc::clone(&queue), tx.clone());
-                std::thread::Builder::new()
-                    .name(format!("{name}-{n}"))
-                    .spawn(move || {
-                        while let Some(mut j) = next_job(&queue) {
-                            let ok = read(j.at, &mut j.buf).is_ok();
-                            let (batch, i, buf) = (j.batch, j.i, j.buf);
-                            if tx.send(Done { batch, i, buf, ok }).is_err() {
-                                return;
-                            }
-                        }
-                    })
-            })
-            .collect::<std::io::Result<Vec<_>>>()?;
-        Ok(Reader {
+        let mut reader = Reader {
             queue,
             done,
             early: Vec::new(),
             spare: Vec::new(),
             batches: 0,
-            workers,
-        })
+            workers: Vec::with_capacity(threads),
+        };
+        for n in 0..threads {
+            let (read, queue, tx) = (Arc::clone(&read), Arc::clone(&reader.queue), tx.clone());
+            // A thread that cannot start drops `reader`, which stops and joins the ones that did.
+            let worker = std::thread::Builder::new()
+                .name(format!("{name}-{n}"))
+                .spawn(move || {
+                    while let Some(mut j) = next_job(&queue) {
+                        let ok = read(j.at, &mut j.buf).is_ok();
+                        let (batch, i, buf) = (j.batch, j.i, j.buf);
+                        if tx.send(Done { batch, i, buf, ok }).is_err() {
+                            return;
+                        }
+                    }
+                })?;
+            reader.workers.push(worker);
+        }
+        Ok(reader)
     }
 
     /// Starts reading every (file offset, bytes) piece of `pieces`, as a step's needed reads, or

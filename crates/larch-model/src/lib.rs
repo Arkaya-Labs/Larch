@@ -205,9 +205,26 @@ pub struct PageSpec {
     pub cache_cells: u32,
     pub plane_groups: u32,
     pub ghosts_per_cell: u32,
+    /// Bytes the page store keeps outside the pool while it runs ([`PageSpec::outside`]): its
+    /// staging, read and write buffers and pick lists; more for each pool block or ghost id (its
+    /// tables); and more for each plane block (the pooled keys a page-out holds until it read
+    /// every block that leaves for the plane).
+    pub outside_bytes: u64,
+    pub outside_page_bytes: u64,
+    pub outside_plane_bytes: u64,
 }
 
 impl PageSpec {
+    /// Bytes the page store keeps outside the pool at most, beside a pool of `pool` blocks with
+    /// ghost ids up to `span`: what a memory plan reserves beside the pool where pages may leave.
+    pub fn outside(&self, pool: u32, span: u32) -> u64 {
+        let pages = u64::from(pool) + u64::from(span);
+        let plane = u64::from(self.blocks(span).1);
+        (self.outside_bytes)
+            .saturating_add(pages.saturating_mul(self.outside_page_bytes))
+            .saturating_add(plane.saturating_mul(self.outside_plane_bytes))
+    }
+
     /// Pool blocks the page store keeps while ghost ids from the first up to `span` may live: its
     /// cache (`.0`), which holds at least every ghost page of one layer (a prompt's rows read a
     /// layer's whole history), and the pooled keys of those ghosts (`.1`).
@@ -442,11 +459,13 @@ pub trait Model: Send {
     }
 
     /// Brings the model's page store to `step` before a step's KV moves and writes: copies `outs`
-    /// to the page file, and takes the pool blocks the store may use. A model without
-    /// [`Model::page_spec`] refuses any page (`Unsupported`).
-    fn sync_pages(&mut self, _s: &Stream, _pool: &KvPool, step: &PageStep) -> Result<(), KError> {
+    /// to the page file, and takes the pool blocks the store may use. False, with nothing in the
+    /// pool changed, where the page file refused the pages that leave (a full or failing disk): the
+    /// store stopped, and the pages it held are gone, so the sequence that held them must end. A
+    /// model without [`Model::page_spec`] refuses any page (`Unsupported`).
+    fn sync_pages(&mut self, _s: &Stream, _pool: &KvPool, step: &PageStep) -> Result<bool, KError> {
         match step.outs.is_empty() && step.cache.is_empty() && step.plane.is_empty() {
-            true => Ok(()),
+            true => Ok(true),
             false => Err(KError::Unsupported),
         }
     }

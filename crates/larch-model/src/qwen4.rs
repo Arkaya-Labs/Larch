@@ -547,7 +547,8 @@ pub(super) fn page_spec_of(
     let env = super::qsa_pages::QsaPages::read(|k| std::env::var(k).ok());
     let kv_layers = attn + sh.layers.div_ceil(sh.per_row);
     let pages = super::qsa_pages::Pages::new(env, &layers, sh.block, sh.top, sh.per_row, kv_layers);
-    Ok(pages.and_then(|p| p.spec(block_tokens)))
+    let row = DType::F16.bytes(u64::from(c.n_kv_heads) * u64::from(c.head_dim));
+    Ok(pages.and_then(|p| p.spec(block_tokens, row)))
 }
 
 /// The history pages of a model whose attention layers' indexers are `layers` (`env` from

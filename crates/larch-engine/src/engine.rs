@@ -1994,7 +1994,8 @@ impl Loaded {
                     mtp_bytes(&mc, rows, max_context, draft_seats)
                 } else {
                     0
-                };
+                }
+                + crate::fit::page_store_bytes(paging, &mc, kv, free, max_context);
             let plan_for = |graphs, graph_seats, stream_want| {
                 crate::fit::fit_seats(
                     &props,
@@ -2684,6 +2685,7 @@ impl Engine {
             && self.switch.is_none()
             && self.drafter_switch.hold_by.is_none()
         {
+            self.settle_pages()?;
             self.sh.watch.idle();
             let message = self
                 .sh
@@ -3662,7 +3664,7 @@ impl Engine {
         // After the spills read their blocks (the page store may take them) and before the loads
         // write theirs (they may be pages just moved out).
         if paging {
-            self.sync_pages()?;
+            self.sync_pages(plan.as_deref_mut())?;
         }
         let loaded = self.loaded.as_ref().expect("loaded engine");
         for mut load in std::mem::take(&mut self.sched.kv_in) {
@@ -3683,9 +3685,11 @@ impl Engine {
     }
 
     /// Brings the model's page store to the scheduler's ([`crate::sched::Paging`]): the pages moved
-    /// out this plan to the SSD, and the store's blocks. A failure fails the step, and the store
-    /// fails every later one ([`Model::sync_pages`]).
-    fn sync_pages(&mut self) -> Result<(), KError> {
+    /// out this plan to the SSD, and the store's blocks. A device failure fails the step, and the
+    /// store fails every later one; a page file that refused the pages ends only the request whose
+    /// pages they were, and it leaves `plan` ([`Scheduler::pages_lost`]).
+    fn sync_pages(&mut self, plan: Option<&mut crate::sched::StepPlan>) -> Result<(), KError> {
+        let now = self.sh.now();
         let Some(p) = self.sched.pages.as_mut() else {
             return Ok(());
         };
@@ -3707,6 +3711,7 @@ impl Engine {
                 ghosts,
                 ..Default::default()
             };
+            // Copies nothing, so nothing to refuse.
             loaded.model.sync_pages(&self.s, &pool, &none)?;
         }
         let step = larch_model::PageStep {
@@ -3715,10 +3720,24 @@ impl Engine {
             cache: &p.cache,
             plane: &p.plane,
         };
-        loaded.model.sync_pages(&self.s, &pool, &step)?;
+        let kept = loaded.model.sync_pages(&self.s, &pool, &step)?;
         p.outs.clear();
         p.dirty = false;
+        if !kept {
+            // Pages leave only in a plan's grows, so a step's own call holds them.
+            let plan = plan.ok_or(KError::DeviceLost)?;
+            self.sched.pages_lost(plan, now);
+        }
         Ok(())
+    }
+
+    /// Gives the page store's blocks back, and stops the store (its threads, its file), once no page
+    /// is on the SSD: before the engine waits idle, where no plan would.
+    fn settle_pages(&mut self) -> Result<(), KError> {
+        if self.loaded.is_none() || !self.sched.settle_idle_pages() {
+            return Ok(());
+        }
+        self.sync_pages(None)
     }
 
     /// Saves the states the step ended on at a checkpoint ([`Scheduler::saves`], and the turns' own

@@ -114,6 +114,9 @@ pub mod invalid {
     /// its blocks went with the pool, but the file is good, so import it again; not a bad file,
     /// as [`PIN_CHANGED`] is. Told once, to the import's next step.
     pub const IMPORT_TORN: u16 = 31;
+    /// With `EngineError::Internal`: the SSD refused a write of the request's history pages (a full
+    /// or failing disk), and the pages it held there are gone. That request ends; the others go on.
+    pub const PAGE_FILE: u16 = 0x200;
 }
 
 /// Tokens of room the documents plan leaves beside a pinned document for the whole next turn: the
@@ -1542,6 +1545,8 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
         // What the pool keeps of one sequence of `max_context`, as `Loaded::load`'s fit counts it.
         let paging = engine::pages_on(page_spec, before.backend, kv, drafter.is_some() || mtp);
         let pool_context = engine::pool_context(paging, max_context, rows);
+        // The page store's buffers beside the pool, as `Loaded::load`'s fit adds them to its scratch.
+        let page_store = fit::page_store_bytes(paging, &c, kv, before.vram_free, max_context);
         // The most state slots a hybrid gets (`Loaded::load` sets it); the plan gives what fits.
         let cap = seqs.load(Ordering::Relaxed);
         // What a load of `rows` rows and `draft_seats` draft caches plans with; without
@@ -1553,7 +1558,7 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                 _ => (drafter.as_ref(), mtp_weights, (checks, spares[seats])),
             };
             let guess = (drafter, mtp_weights, checks, spares);
-            row_terms(
+            let t = row_terms(
                 &header,
                 &c,
                 moe,
@@ -1563,7 +1568,11 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                 rows,
                 draft_seats,
                 guess,
-            )
+            )?;
+            Ok::<_, LoadError>(RowTerms {
+                scratch: t.scratch + page_store,
+                ..t
+            })
         };
         // `cap` is the startup max_batch_seqs, capped at 8 (above DRAFT_SEATS): the engine's seats.
         // A cell, so a drafter's smaller attempts below re-plan through the same closures.

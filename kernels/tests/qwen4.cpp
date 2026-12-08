@@ -406,6 +406,7 @@ static void sparse_attention_prefill() {
   outputs.push_back(got);
   int sparse_rows = 0;
   std::vector<double> want(size_t(rows * row));
+  std::vector<std::vector<int64_t>> top_of(static_cast<size_t>(rows));
   for (int64_t r = 0; r < rows; ++r) {
     const int64_t p = at[size_t(r)], nbp = (p + 1) / B;
     std::vector<int64_t> keep;
@@ -426,6 +427,7 @@ static void sparse_attention_prefill() {
       std::stable_sort(order.begin(), order.end(),
                        [&](int64_t a, int64_t b) { return score[size_t(a)] > score[size_t(b)]; });
       std::sort(order.begin(), order.begin() + T);
+      top_of[size_t(r)].assign(order.begin(), order.begin() + T);
       for (int64_t i = 0; i < T; ++i)
         for (int64_t j = 0; j < B; ++j) keep.push_back(order[size_t(i)] * B + j);
       for (int64_t t = nbp * B; t <= p; ++t) keep.push_back(t);
@@ -455,6 +457,44 @@ static void sparse_attention_prefill() {
     }
   }
   CHECK(sparse_rows > 64);  // the masked rows, not only dense ones
+
+  // The span from position 60 as a history on the SSD attends (qsa_pages.rs): in groups of 32 rows,
+  // each row to its picks located at their pool slots and to its tail through the block table. Within
+  // the bound above of the definition on every device: the positions the one call over its 90 rows
+  // attends (Metal's flash kernel where it has NAX, one split a row elsewhere), summed in another
+  // order; bit for bit that call's rows on the reference.
+  {
+    const int64_t first = 100, n_rows = rows - first, group = 32;
+    std::vector<float> paged(size_t(n_rows * row));
+    bool ran = true;
+    for (int64_t g0 = 0; g0 < n_rows && ran; g0 += group) {
+      const int64_t n = std::min(group, n_rows - g0);
+      std::vector<int32_t> loc(size_t(n * T));
+      for (int64_t i = 0; i < n; ++i)
+        for (int64_t j = 0; j < T; ++j) loc[size_t(i * T + j)] = int32_t(slot(top_of[size_t(first + g0 + i)][size_t(j)] * B));
+      const std::vector<uint16_t> qg(qh.begin() + (first + g0) * row, qh.begin() + (first + g0 + n) * row);
+      const std::vector<int32_t> gs = {int32_t(60 + g0)}, gl = {int32_t(n)};
+      const larch_tensor qgt = tensor(LARCH_F16, {n, Q, D}, qg.data(), qg.size() * 2), loc_t = i32({n, T}, loc),
+                         tail = i32({1, PGS}, table), gs_t = i32({1}, gs), gl_t = i32({1}, gl),
+                         go = tensor(LARCH_F16, {n, Q, D}, nullptr, size_t(n * row * 2));
+      const larch_status at = larch_qsa_attn_located(st, &qgt, &pool, &loc_t, &tail, &gs_t, &gl_t, B, T, scale, &go);
+      if (gpu_pass && at == LARCH_ERR_UNSUPPORTED) {
+        std::printf("qwen4: GPU 0 lacks qsa_attn_located: the paged prefill NOT RUN there\n");
+        ran = false;
+        break;
+      }
+      OK(at);
+      const std::vector<float> part = get(go, size_t(n * row));
+      std::copy(part.begin(), part.end(), paged.begin() + g0 * row);
+    }
+    if (ran) {
+      int bad = 0;
+      for (int64_t i = 0; i < n_rows * row; ++i) bad += !near(paged[size_t(i)], want[size_t(first * row + i)], 2e-3);
+      if (bad) std::fprintf(stderr, "qsa paged prefill: %d values off\n", bad);
+      CHECK(bad == 0);
+      if (!gpu_pass) CHECK(std::vector<float>(got.begin() + first * row, got.end()) == paged);
+    }
+  }
 
   // The decode form at head_dim 256: a row for each of these positions (dense, sparse past 32 positions, and a
   // padding row), each attending up to its own position, is the span's row for it.

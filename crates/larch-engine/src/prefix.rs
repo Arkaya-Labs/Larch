@@ -410,7 +410,7 @@ impl PrefixCache {
     /// Release/reset withdraws this session's entries and their descendants. Readers keep their
     /// pins; withdrawing eligibility never frees their physical KV or changes their tables.
     pub(crate) fn release_session(&mut self, session: u64, blocks: &mut Blocks) {
-        self.withdraw(blocks, |entry| entry.source == session);
+        self.withdraw(blocks, |_, entry| entry.source == session);
     }
 
     /// A chain a successful stateless request read is no longer one session's: that session's
@@ -448,14 +448,29 @@ impl PrefixCache {
     }
 
     pub(crate) fn cancel(&mut self, producer: u64, blocks: &mut Blocks) {
-        self.withdraw(blocks, |entry| entry.producer == producer);
+        self.withdraw(blocks, |_, entry| entry.producer == producer);
     }
 
-    fn withdraw(&mut self, blocks: &mut Blocks, matches: impl Fn(&Entry) -> bool) {
+    /// Whether `block` is an entry no pin holds, which [`Self::let_go`] may take.
+    pub(crate) fn detachable(&self, block: u32) -> bool {
+        self.entries.get(&block).is_some_and(|e| !e.pinned)
+    }
+
+    /// Withdraws `block`'s entry (one [`Self::detachable`]) and every entry after it on its chains,
+    /// as a release does: their readers keep their references and tables. A page that leaves the
+    /// pool for the SSD takes it, so a long sequence's own published blocks never keep its history
+    /// in the pool. A pin holds whole chains from their first block, so none of the entries after
+    /// an entry no pin holds is a pin's.
+    pub(crate) fn let_go(&mut self, blocks: &mut Blocks, block: u32) {
+        debug_assert!(self.detachable(block), "a pinned block let go");
+        self.withdraw(blocks, |b, _| b == block);
+    }
+
+    fn withdraw(&mut self, blocks: &mut Blocks, matches: impl Fn(u32, &Entry) -> bool) {
         let mut removed: HashSet<_> = self
             .entries
             .iter()
-            .filter(|(_, e)| matches(e))
+            .filter(|&(&b, e)| matches(b, e))
             .map(|(&block, _)| block)
             .collect();
         if removed.is_empty() {

@@ -150,7 +150,7 @@ impl Run {
     }
 
     /// [`Model::sync_pages`] on the steps' pool.
-    fn sync_pages(&mut self, step: &PageStep) -> Result<(), KError> {
+    fn sync_pages(&mut self, step: &PageStep) -> Result<bool, KError> {
         let c = self.model.config().clone();
         let pool = KvPool {
             k: &self.k,
@@ -1074,7 +1074,7 @@ fn history_pages_on(dev: &Device) {
                 cache: &cache,
                 plane: &plane,
             };
-            r.sync_pages(&step).unwrap();
+            assert!(r.sync_pages(&step).unwrap());
             r.ghosts = (1..10).map(|b| ((0, b), nb + b * 5 % 11)).collect();
         }
         let (mut n0, mut n1) = (prompt.len() as i32, other.len() as i32);
@@ -1098,7 +1098,7 @@ fn history_pages_on(dev: &Device) {
                 cache: &cache,
                 plane: &plane,
             };
-            r.sync_pages(&step).unwrap();
+            assert!(r.sync_pages(&step).unwrap());
         }
         // Slot 0's chunk beside slot 1's (before it), then slot 1's after it.
         let parts = [
@@ -1124,6 +1124,57 @@ fn history_pages_on(dev: &Device) {
     assert_eq!((st.steps, st.pages_written), (42, 9), "{st:?}");
     assert!(st.asks > 0 && st.misses > 2, "{st:?}");
     assert_eq!(st.pages_read, st.misses, "{st:?}");
+}
+
+/// A page the SSD cannot give back fails its step's status ([`Model::step_status`], which the engine
+/// checks before it samples), and every later step fails: with the page file emptied once the pages
+/// left, the first decode row that picks a page off the cache gets no bytes for it.
+#[cfg(debug_assertions)]
+#[test]
+fn a_failed_page_read_fails_the_step_and_every_one_after() {
+    let path = std::env::temp_dir().join(format!("larch-q4-badread-{}.gguf", std::process::id()));
+    std::fs::write(&path, tiny::qwen4(7, 2 * tiny::IDX_BLOCK)).unwrap();
+    let dev = Device::open(CPU).unwrap();
+    let mut r = Run::new(&path, &dev, 3);
+    std::fs::remove_file(&path).unwrap();
+    r.model.set_qsa_pages(Some(QsaPages {
+        cache_cells: None,
+        dir: std::env::temp_dir(),
+    }));
+    let prompt = tokens(200, 3);
+    r.sequence(0, &prompt, 64);
+    let nb = r.n_blocks() as i32;
+    let per = (CTX / BLOCK) as u32;
+    let store = |r: &Run, n: i32| (0..n).map(|b| r.block_of(2, b) as u32).collect::<Vec<_>>();
+    let outs: Vec<(u32, u32)> = (1..10)
+        .map(|b| (r.block_of(0, b) as u32, (nb + b) as u32))
+        .collect();
+    let (cache, plane) = (store(&r, 1), store(&r, 3)[1..].to_vec());
+    let step = PageStep {
+        ghosts: per,
+        outs: &outs,
+        cache: &cache,
+        plane: &plane,
+    };
+    assert!(r.sync_pages(&step).unwrap());
+    r.ghosts = (1..10).map(|b| ((0, b), nb + b)).collect();
+    assert_eq!(r.model.step_status(), Ok(()));
+    r.model.empty_qsa_page_file().unwrap();
+    let mut n = prompt.len() as i32;
+    let mut failed = None;
+    for &t in &tokens(20, 5) {
+        // The pass itself runs: the route leaves the page's slot unfilled.
+        r.step_with(&[Part::decode(0, n, t)], true).unwrap();
+        if let Err(e) = r.model.step_status() {
+            failed = Some(e);
+            break;
+        }
+        n += 1;
+    }
+    assert_eq!(failed, Some(KError::InvalidArg), "no step read a page");
+    let next = r.step_with(&[Part::decode(0, n + 1, 1)], true);
+    assert_eq!(next.err(), Some(KError::InvalidArg));
+    assert_eq!(r.model.step_status(), Err(KError::InvalidArg));
 }
 
 /// A hybrid model refuses a step without its state that it runs with it, and a slot out of range to

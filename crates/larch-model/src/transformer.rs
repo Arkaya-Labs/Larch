@@ -4378,7 +4378,13 @@ impl Model for Transformer {
     }
 
     fn step_status(&self) -> Result<(), KError> {
-        self.store_status()
+        self.store_status()?;
+        // A history page the answering thread could not read left its route's slot unfilled.
+        let pages = self
+            .q4
+            .as_ref()
+            .and_then(|q| q.qsa.as_ref()?.pages.as_ref());
+        pages.map_or(Ok(()), qsa_pages::Pages::status)
     }
 
     fn run_host(&self, s: &Stream, tag: u64, live: u32) -> Result<(), KError> {
@@ -4520,7 +4526,8 @@ impl Model for Transformer {
             .q4
             .as_ref()
             .and_then(|q| q.qsa.as_ref()?.pages.as_ref());
-        pages.and_then(|p| p.spec(block_tokens))
+        let row = DType::F16.bytes(u64::from(self.cfg.n_kv_heads) * u64::from(self.cfg.head_dim));
+        pages.and_then(|p| p.spec(block_tokens, row))
     }
 
     fn sync_pages(
@@ -4528,7 +4535,7 @@ impl Model for Transformer {
         s: &Stream,
         pool: &KvPool,
         step: &crate::PageStep,
-    ) -> Result<(), KError> {
+    ) -> Result<bool, KError> {
         let pages = self
             .q4
             .as_mut()
@@ -4536,7 +4543,7 @@ impl Model for Transformer {
         match pages {
             Some(p) => p.sync(s, pool, step),
             None if step.outs.is_empty() && step.cache.is_empty() && step.plane.is_empty() => {
-                Ok(())
+                Ok(true)
             }
             None => Err(KError::Unsupported),
         }
@@ -4561,6 +4568,18 @@ impl Transformer {
         if let Some(sp) = self.q4.as_mut().and_then(|q| q.qsa.as_mut()) {
             sp.set_pages(pages);
         }
+    }
+
+    /// Empties the history pages' file, so every later read of a page comes back short: a test's
+    /// stand-in for an SSD that fails a read. Debug builds only.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn empty_qsa_page_file(&self) -> std::io::Result<()> {
+        let pages = self
+            .q4
+            .as_ref()
+            .and_then(|q| q.qsa.as_ref()?.pages.as_ref());
+        pages.map_or(Ok(()), qsa_pages::Pages::empty_file)
     }
 
     /// The history pages' fetch-step counts since they started; `None` while they are off.

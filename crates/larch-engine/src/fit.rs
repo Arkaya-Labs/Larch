@@ -8,7 +8,7 @@
 //! fail before this, in the loader, with the same error.
 
 use larch_kernels::{Backend, DType, DeviceProps, KError};
-use larch_model::{Arch, DraftShape, ModelConfig, MoeCfg, MtpDrafter};
+use larch_model::{Arch, DraftShape, ModelConfig, MoeCfg, MtpDrafter, PageSpec};
 use larch_records::LoadError;
 
 use crate::sched::BLOCK_TOKENS;
@@ -147,6 +147,23 @@ pub(crate) struct FitPlan {
 fn kv_block_bytes(c: &ModelConfig, kv: DType) -> u64 {
     let values = BLOCK_TOKENS as u64 * u64::from(c.n_kv_heads) * u64::from(c.head_dim);
     2 * u64::from(c.kv_layers) * kv.bytes(values)
+}
+
+/// Bytes the SSD page store keeps outside the KV pool where a load's history pages may leave it
+/// (`paging`, [`crate::engine::pages_on`]): as much as a pool of all of `free` beside a whole
+/// `max_context` of pages on the SSD would ask ([`PageSpec::outside`]), so the plan reserves it
+/// beside the pool as it does the serving scratch.
+pub(crate) fn page_store_bytes(
+    paging: Option<PageSpec>,
+    c: &ModelConfig,
+    kv: DType,
+    free: u64,
+    max_context: u32,
+) -> u64 {
+    paging.map_or(0, |p| {
+        let pool = u32::try_from(free / kv_block_bytes(c, kv).max(1)).unwrap_or(u32::MAX);
+        p.outside(pool, max_context.div_ceil(BLOCK_TOKENS as u32))
+    })
 }
 
 /// Memory left to the OS and other apps: a fifth of a unified device's, less for any MoE on a
@@ -1427,7 +1444,9 @@ mod tests {
         use crate::engine::{pages_on, pool_context};
         use larch_model::PageSpec;
         // m18's: 129 first pages, 13 KV layers a block, 2 x top 512 x 10 sparse layers of cache,
-        // 3 index groups, 4 positions a pooled key.
+        // 3 index groups, 4 positions a pooled key; outside the pool its page store's 57 MiB of
+        // buffers (two 16 MiB stagings' worth, a 21.8 MiB page-out window), 496 bytes a page and
+        // 12,376 a plane block (`Pages::spec` at a 1 KiB row).
         let spec = PageSpec {
             first_pages: 129,
             last_pages: 64,
@@ -1435,6 +1454,9 @@ mod tests {
             cache_cells: 10_240,
             plane_groups: 3,
             ghosts_per_cell: 4,
+            outside_bytes: 59_858_659,
+            outside_page_bytes: 496,
+            outside_plane_bytes: 12_376,
         };
         assert_eq!(pages_on(Some(spec), Backend::Cuda, DType::F16, false), None);
         assert_eq!(
@@ -1450,6 +1472,15 @@ mod tests {
         assert_eq!(pool, (129 + 64 + 33 + 1_261 + 946) * 16);
         assert_eq!(pool_context(on, 8192, 512), 8192);
         let c = m8b();
+        // The page store beside the pool: as much as a pool of all of free (4,096 of the 8B's 2 MiB
+        // blocks in 8 GiB) and 16,384 ghosts ask, none where pages stay in the pool.
+        let store = super::page_store_bytes(on, &c, DType::F16, 8 << 30, 262_144);
+        assert_eq!(store, spec.outside(4_096, 16_384));
+        assert_eq!(store, 59_858_659 + (4_096 + 16_384) * 496 + 946 * 12_376);
+        assert_eq!(
+            super::page_store_bytes(None, &c, DType::F16, 8 << 30, 262_144),
+            0
+        );
         let before = card(Backend::Metal, 8 << 30, DeviceProps::CAP_UNIFIED);
         let need = super::serving_need(&before, &c, pool, 0.85, 1 << 20, false, 1, DType::F16);
         let at = |free, contexts| {

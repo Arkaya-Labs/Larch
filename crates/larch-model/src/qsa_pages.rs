@@ -64,6 +64,30 @@ const MAX_GROUPS: u32 = 512;
 /// holds 64 (1 MiB a layer and half on m18).
 const WINDOW_BLOCKS: u32 = 64;
 
+/// Host bytes the store's tables keep a page at most: its entry in the routed sequence's table
+/// mirror (4, 8 with the vector's spare room) and its ghost's in the page map (8 and a control
+/// byte, 21 in a map at most 7/16 full).
+const HOST_PAGE_BYTES: u64 = 29;
+
+/// Host bytes the store's tables keep a cache cell at most: its entry in the cell map (12 and a
+/// control byte, 30 in a map at most 7/16 full), its held (12) and picked (1) marks, and its
+/// block's place in the cache's list (4).
+const HOST_CELL_BYTES: u64 = 47;
+
+/// Bytes a device may round one of the store's buffers up by: a page of Apple GPU memory.
+const BUFFER_ROUNDING: u64 = 16 << 10;
+
+/// A page-out's run of consecutive plane rows: its first row's byte and its range of the keys.
+type Run = (u64, std::ops::Range<usize>);
+
+/// Bytes a [`Run`] takes.
+const RUN_BYTES: u64 = std::mem::size_of::<Run>() as u64;
+
+/// Host bytes an answer's own lists take a pick of its call at most: the pages it wants (a set of
+/// 4 and a control byte, 12 at 7/16 full), those missing (4), placed (16) and their reads (16),
+/// with room for the vectors' spare capacity.
+const ASK_PICK_BYTES: u64 = 64;
+
 /// Page files of this process so far: each store's own name, as tests run models side by side.
 static FILES: AtomicU64 = AtomicU64::new(0);
 
@@ -97,8 +121,48 @@ impl QsaPages {
             },
         };
         let dir = var("LARCH_QSA_PAGES_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
+        // A load plans a window past the pool only where the pages have somewhere to go.
+        let probe = page_file(&dir).and_then(|(f, named)| {
+            let wrote = std::io::Write::write_all(&mut &f, &[0]);
+            if let Some(p) = named {
+                let _ = std::fs::remove_file(p);
+            }
+            wrote
+        });
+        if let Err(e) = probe {
+            eprintln!(
+                "larch: history pages stay in memory: no page file in {} ({e})",
+                dir.display()
+            );
+            return None;
+        }
         Some(QsaPages { cache_cells, dir })
     }
+}
+
+/// A new page file in `dir`, readable and writable by this user only, and unnamed where the system
+/// lets an open file lose its name (so a killed process leaves none behind); else its name, which
+/// the store removes when it stops.
+fn page_file(dir: &std::path::Path) -> std::io::Result<(File, Option<PathBuf>)> {
+    let mut last = None;
+    for _ in 0..8 {
+        let n = FILES.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("larch-qsa-pages-{}-{n}.bin", std::process::id()));
+        let mut open = std::fs::OpenOptions::new();
+        open.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+        match open.open(&path) {
+            Ok(file) => {
+                let named = std::fs::remove_file(&path).is_err().then_some(path);
+                return Ok((file, named));
+            }
+            // A name a process before this one (with this id) left behind.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::ErrorKind::AlreadyExists.into()))
 }
 
 /// One sparse layer: its KV layer, and where the index keeps its pooled keys (KV layer, head).
@@ -178,7 +242,8 @@ struct Words {
 /// What the stepping thread and the answering thread share behind a lock.
 struct State {
     file: File,
-    path: PathBuf,
+    /// The page file's name where it kept one ([`page_file`]).
+    path: Option<PathBuf>,
     /// Bytes of one page of one layer in K (and in V), and of one position.
     half: u64,
     row: u64,
@@ -247,6 +312,10 @@ pub struct PageStats {
     pub write_ns: u64,
     /// The engine thread's time in the host step before each routed pass.
     pub prepare_ns: u64,
+    /// Bytes outside the pool: the store's device buffers (its link, staging and pick lists), and
+    /// the most a page-out's buffers held.
+    pub device_bytes: u64,
+    pub write_bytes: u64,
 }
 
 /// Routed steps between two stats lines.
@@ -256,7 +325,7 @@ impl PageStats {
     fn print(&self) {
         let ms = |ns: u64| ns as f64 / 1e6;
         eprintln!(
-            "larch_qsa_pages_stats,steps={},picks={},misses={},asks={},pages_read={},mb_read={:.1},read_ms={:.1},ask_ms={:.1},pages_written={},write_ms={:.1},prepare_ms={:.1}",
+            "larch_qsa_pages_stats,steps={},picks={},misses={},asks={},pages_read={},mb_read={:.1},read_ms={:.1},ask_ms={:.1},pages_written={},write_ms={:.1},prepare_ms={:.1},device_mb={:.1},write_mb={:.1}",
             self.steps,
             self.picks,
             self.misses,
@@ -268,6 +337,8 @@ impl PageStats {
             self.pages_written,
             ms(self.write_ns),
             ms(self.prepare_ns),
+            self.device_bytes as f64 / 1e6,
+            self.write_bytes as f64 / 1e6,
         );
     }
 }
@@ -325,8 +396,9 @@ impl Pages {
         (self.sparse.len() as u32).div_ceil(self.per_row)
     }
 
-    /// How pages leave a pool of `block_tokens`-position blocks ([`crate::Model::page_spec`]).
-    pub fn spec(&self, block_tokens: u32) -> Option<PageSpec> {
+    /// How pages leave a pool of `block_tokens`-position blocks of `row` bytes a position in each
+    /// layer's K or V ([`crate::Model::page_spec`]).
+    pub fn spec(&self, block_tokens: u32, row: u64) -> Option<PageSpec> {
         if block_tokens == 0 || !block_tokens.is_multiple_of(self.block) {
             return None;
         }
@@ -334,13 +406,44 @@ impl Pages {
         // the pages kept first cover those too.
         let first = FIRST_TOKENS.max((self.top + 1) * self.block);
         let ranks = self.sparse.len() as u32;
+        // What `start` allocates and `write_out` and the answers hold, as they size it.
+        let (r, groups) = (u64::from(ranks), u64::from(self.groups()));
+        let per = u64::from(block_tokens / self.block);
+        let half = u64::from(block_tokens) * row;
+        let staged = 2 * u64::from(STAGED_PAGES) * half;
+        let keys = groups * (per * row + RUN_BYTES);
+        let window = u64::from(WINDOW_BLOCKS) * (half + 2 * r * half + keys);
+        let max_picks = GROUP_ROWS * self.top;
+        let head = store_link::bytes(max_picks, STAGED_PAGES).next_multiple_of(8) / 4;
+        let link = 4 * (2 * r * head + 2 * u64::from(MAX_GROUPS));
+        let picks = 3 * DType::I32.bytes(u64::from(max_picks));
+        // An answer's lists, each rank's pending copies (a staging's worth at most), and the cache
+        // cells' host places past one a page: up to the cache's floor and a block's rounding.
+        let cache_cells = (self.env.cache_cells).unwrap_or(2 * self.top * ranks);
+        let host = u64::from(max_picks) * ASK_PICK_BYTES
+            + r * u64::from(STAGED_PAGES) * std::mem::size_of::<Pending>() as u64
+            + u64::from(cache_cells + self.kv_layers) * HOST_CELL_BYTES;
         Some(PageSpec {
             first_pages: first.div_ceil(block_tokens),
             last_pages: LAST_PAGES,
             cells_per_block: self.kv_layers,
-            cache_cells: (self.env.cache_cells).unwrap_or(2 * self.top * ranks),
+            cache_cells,
             plane_groups: self.groups(),
             ghosts_per_cell: self.block,
+            // The staging (device) and the reader's buffers for as many pages (host), a page-out's
+            // window, the link's fixed words, the three pick lists, the device's rounding of its
+            // five buffers and the host's lists.
+            outside_bytes: 2 * staged + window + link + picks + 5 * BUFFER_ROUNDING + host,
+            // The link's tables (each route's, each index group's plane, each rank's tail), the
+            // host's, a cache cell's place for each ghost the cache holds past its floor, and a
+            // page-out's entry (12).
+            outside_page_bytes: 4 * ((2 * r + groups) * per + r)
+                + HOST_PAGE_BYTES
+                + HOST_CELL_BYTES
+                + 12,
+            // A page-out's keys of a plane block it reads first, and the plane's list and set
+            // (4 and 4 and a control byte, 12 at 7/16 full).
+            outside_plane_bytes: keys + 16,
         })
     }
 
@@ -351,12 +454,14 @@ impl Pages {
 
     /// Brings the store to the scheduler's `step` ([`crate::Model::sync_pages`]): starts it at the
     /// first page that leaves, takes its kept blocks, copies the pages that leave now to the page
-    /// file (their pooled keys to the plane), and stops it once no page is off the pool.
-    pub fn sync(&mut self, s: &Stream, pool: &KvPool, step: &PageStep) -> Result<(), KError> {
+    /// file (their pooled keys to the plane), and stops it once no page is off the pool. False where
+    /// the page file refused the pages that leave: the store stopped, and every page it held is
+    /// gone.
+    pub fn sync(&mut self, s: &Stream, pool: &KvPool, step: &PageStep) -> Result<bool, KError> {
         if step.outs.is_empty() && step.cache.is_empty() && step.plane.is_empty() {
             // Dropping the store stops its thread and removes its page file.
             self.on = None;
-            return Ok(());
+            return Ok(true);
         }
         let row = DType::F16.bytes(u64::from(pool.n_kv_heads) * u64::from(pool.head_dim));
         let index_head = row / u64::from(self.per_row);
@@ -410,7 +515,7 @@ impl Pages {
         st.held.resize(cells, None);
         st.picked.resize(cells, false);
         if step.outs.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
         for &(b, g) in step.outs {
             let x = g.checked_sub(on.nb).filter(|&x| x < on.ghosts);
@@ -422,9 +527,14 @@ impl Pages {
         for &(_, g) in step.outs {
             st.forget(link, g - on.nb);
         }
-        st.write_out(s, pool, step.outs)?;
+        let written = st.write_out(s, pool, step.outs)?;
         st.stats.write_ns += begun.elapsed().as_nanos() as u64;
-        Ok(())
+        if !written {
+            drop(st);
+            eprintln!("larch: the history page file refused a write; its chat's pages are gone");
+            self.on = None;
+        }
+        Ok(written)
     }
 
     /// Starts the store over a pool of `pool.n_blocks` blocks of `row`-byte positions, with ghost
@@ -468,15 +578,22 @@ impl Pages {
         let half = u64::from(bt) * row;
         let (staging, staged) = Buffer::alloc_link(dev, 2 * u64::from(STAGED_PAGES) * half)?;
         let pick_bytes = DType::I32.bytes(u64::from(max_picks));
-        let n = FILES.fetch_add(1, Ordering::Relaxed);
-        let path = (self.env.dir).join(format!("larch-qsa-pages-{}-{n}.bin", std::process::id()));
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)
-            .map_err(|_| KError::InvalidArg)?;
+        let (picks, located, spare) = (
+            Buffer::alloc(dev, pick_bytes)?,
+            Buffer::alloc(dev, pick_bytes)?,
+            Buffer::alloc(dev, pick_bytes)?,
+        );
+        let (file, path) = page_file(&self.env.dir).map_err(|_| KError::InvalidArg)?;
+        // Removes a named file if anything below fails; the store's drop does once it runs.
+        struct Named(Option<PathBuf>);
+        impl Drop for Named {
+            fn drop(&mut self) {
+                if let Some(p) = self.0.take() {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+        let mut named = Named(path);
         #[cfg(target_os = "macos")]
         if let Err(e) = larch_sys::no_page_cache(&file) {
             eprintln!("larch: the history pages go through the page cache ({e})");
@@ -487,7 +604,7 @@ impl Pages {
             Reader::new(READERS, "larch-pages", Arc::new(read)).map_err(|_| KError::InvalidArg)?;
         let state = Arc::new(Mutex::new(State {
             file,
-            path,
+            path: named.0.take(),
             half,
             row,
             bt,
@@ -509,7 +626,13 @@ impl Pages {
             mirror: Vec::new(),
             page_of: HashMap::new(),
             reader,
-            stats: PageStats::default(),
+            stats: PageStats {
+                device_bytes: [&link, &staging, &picks, &located, &spare]
+                    .iter()
+                    .map(|b| b.bytes())
+                    .sum(),
+                ..PageStats::default()
+            },
         }));
         let shared = Arc::new(Shared {
             link: host,
@@ -526,16 +649,23 @@ impl Pages {
             max_picks,
             clock: 0,
         };
-        let answerer = std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("larch-pages".into())
-            .spawn(move || answerer.run())
-            .map_err(|_| KError::InvalidArg)?;
+            .spawn(move || answerer.run());
+        let Ok(answerer) = thread else {
+            // The state's reader threads stop with it; its file goes once nothing holds it.
+            let st = state.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(p) = &st.path {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err(KError::InvalidArg);
+        };
         Ok(On {
             link,
             staging,
-            picks: Buffer::alloc(dev, pick_bytes)?,
-            located: Buffer::alloc(dev, pick_bytes)?,
-            spare: Buffer::alloc(dev, pick_bytes)?,
+            picks,
+            located,
+            spare,
             shared,
             state,
             words,
@@ -630,6 +760,24 @@ impl Pages {
         Ok(())
     }
 
+    /// After a step's results reach the host: a failure of a fetch in it or before it (a page the
+    /// answering thread could not read, an ask it never answered), past which they must not be used
+    /// ([`crate::Model::step_status`]). It stays until the store stops.
+    pub fn status(&self) -> Result<(), KError> {
+        self.on.as_ref().map_or(Ok(()), On::status)
+    }
+
+    /// Empties the page file, so every later read of a page comes back short: a test's stand-in
+    /// for an SSD that fails a read. Debug builds only.
+    #[cfg(debug_assertions)]
+    pub fn empty_file(&self) -> std::io::Result<()> {
+        let Some(on) = &self.on else {
+            return Ok(());
+        };
+        let st = on.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.file.set_len(0)
+    }
+
     /// The fetch step's counts, once the answering thread has counted every call the device ended (a
     /// second at most); `None` while the store is stopped.
     pub fn stats(&self) -> Option<PageStats> {
@@ -698,7 +846,16 @@ impl Pages {
         let group = sp.index_layer - self.sparse[0].index_layer;
         let link = |at: u64, n: u32| Tensor::new(&on.link, 4 * at, DType::I32, &[1, i64::from(n)]);
         let plane_table = link(w.plane[group as usize], w.entries)?;
-        let tail = link(w.tail[rank], w.pages)?;
+        // As wide as the step's block table: the device splits a row's positions by the table it
+        // is given where a call has 64 rows or fewer, so the located rows split as the step's own
+        // in-memory attention does, bit for bit (a decode row; a prompt row of a chunk of 64 rows
+        // or fewer). A longer chunk's rows attend in one split in memory, or on Metal's flash
+        // kernel, and in groups of GROUP_ROWS here: the same positions, summed in another order.
+        let width = (b.block_table.shape().last().copied())
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n <= w.pages)
+            .ok_or(KError::InvalidArg)?;
+        let tail = link(w.tail[rank], width)?;
         let nd = i64::from(b.decode_rows);
         // Per group: its first row of the step, its rows, and its span (prompt rows) or None.
         let groups: Vec<(i64, i64, Option<u64>)> = match routed {
@@ -808,7 +965,9 @@ impl Drop for On {
         }
         let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         st.stats.print();
-        let _ = std::fs::remove_file(&st.path);
+        if let Some(p) = &st.path {
+            let _ = std::fs::remove_file(p);
+        }
     }
 }
 
@@ -946,33 +1105,54 @@ impl State {
     /// (page-major: a page's layers and halves in turn), and each index group's pooled keys to the
     /// ghost's plane rows. By pool block, in windows of up to [`WINDOW_BLOCKS`]: one download per
     /// layer and half covers a window's blocks, and each run of consecutive ghost pages in it is one
-    /// write of the file range those pages fill. The plane rows go up once every block is read, so
-    /// a plane block may be one that leaves now.
-    fn write_out(&mut self, s: &Stream, pool: &KvPool, outs: &[(u32, u32)]) -> Result<(), KError> {
-        let mut at: Vec<(u32, u32)> = outs.iter().map(|&(b, g)| (b, g - self.nb)).collect();
+    /// write of the file range those pages fill. A block that leaves may be one the plane takes
+    /// now, so those go first, and the keys go up once no block still to read is one they land in:
+    /// the plane's blocks' own keys after the last of them, any other window's after it (the
+    /// bytes [`PageSpec::outside`] counts).
+    ///
+    /// False where the page file refuses a write (a full or failing disk): pages before it may sit
+    /// in the file and their keys in the plane, which only the store reads, and nothing else in
+    /// the pool changed.
+    fn write_out(
+        &mut self,
+        s: &Stream,
+        pool: &KvPool,
+        outs: &[(u32, u32)],
+    ) -> Result<bool, KError> {
+        let plane: HashSet<u32> = self.plane.iter().copied().collect();
+        let mut at: Vec<(bool, u32, u32)> = (outs.iter())
+            .map(|&(b, g)| (!plane.contains(&b), b, g - self.nb))
+            .collect();
         at.sort_unstable();
+        let first_others = at.iter().take_while(|a| !a.0).count();
         let (half, ranks) = (self.half as usize, self.sparse.len());
         let page_bytes = 2 * half * ranks;
         let (row, per, block) = (self.row as usize, self.per as usize, self.block as usize);
         let first_index = self.sparse[0].index_layer;
-        let (mut part, mut out, mut keys) = (Vec::new(), Vec::new(), Vec::new());
-        let mut runs: Vec<(u64, Vec<u8>)> = Vec::new();
+        let most = (WINDOW_BLOCKS as usize).min(at.len());
+        let (groups, held) = (self.groups as usize, first_others.max(most));
+        // Sized once: no buffer grows past what the plan counts.
+        let mut part = Vec::with_capacity(WINDOW_BLOCKS as usize * half);
+        let mut out = Vec::with_capacity(most * page_bytes);
+        let mut keys = Vec::with_capacity(held * groups * per * row);
+        // Runs of consecutive plane rows: (first row's byte, its range of `keys`).
+        let mut runs: Vec<Run> = Vec::with_capacity(held * groups);
         let mut i = 0;
         while i < at.len() {
-            let first = at[i].0;
+            let (kind, first) = (at[i].0, at[i].1);
             let mut j = i + 1;
-            while j < at.len() && at[j].0 < first + WINDOW_BLOCKS {
+            while j < at.len() && at[j].0 == kind && at[j].1 < first + WINDOW_BLOCKS {
                 j += 1;
             }
             let window = &at[i..j];
-            let span = (window[window.len() - 1].0 - first + 1) as usize;
+            let span = (window[window.len() - 1].1 - first + 1) as usize;
             part.resize(span * half, 0u8);
             out.resize(window.len() * page_bytes, 0u8);
             for rank in 0..ranks {
                 let layer = self.sparse[rank].kv_layer;
                 for (h, buf) in [pool.k, pool.v].into_iter().enumerate() {
                     s.download(buf, self.pool_at(layer, first), &mut part)?;
-                    for (k, &(b, _)) in window.iter().enumerate() {
+                    for (k, &(_, b, _)) in window.iter().enumerate() {
                         let (src, dst) = (
                             (b - first) as usize * half,
                             k * page_bytes + (2 * rank + h) * half,
@@ -984,39 +1164,48 @@ impl State {
             let mut k = 0;
             while k < window.len() {
                 let mut e = k + 1;
-                while e < window.len() && window[e].1 == window[e - 1].1 + 1 {
+                while e < window.len() && window[e].2 == window[e - 1].2 + 1 {
                     e += 1;
                 }
                 let bytes = &out[k * page_bytes..e * page_bytes];
-                (crate::gguf::write_all_at(&self.file, self.file_at(window[k].1, 0), bytes))
-                    .map_err(|_| KError::InvalidArg)?;
+                if crate::gguf::write_all_at(&self.file, self.file_at(window[k].2, 0), bytes)
+                    .is_err()
+                {
+                    return Ok(false);
+                }
                 k = e;
             }
             // Each block's pooled keys sit in its index V at the last position of each QSA block.
             for g in 0..self.groups {
                 s.download(pool.v, self.pool_at(first_index + g, first), &mut part)?;
-                for &(b, x) in window {
-                    keys.clear();
+                for &(_, b, x) in window {
+                    let dst = self.plane_row(x, g, 0).ok_or(KError::InvalidArg)? * self.row;
+                    let from = keys.len();
                     for q in 0..per {
                         let src = (b - first) as usize * half + ((q + 1) * block - 1) * row;
                         keys.extend_from_slice(&part[src..src + row]);
                     }
-                    let dst = self.plane_row(x, g, 0).ok_or(KError::InvalidArg)? * self.row;
                     match runs.last_mut() {
-                        Some((at, bytes)) if *at + bytes.len() as u64 == dst => {
-                            bytes.extend_from_slice(&keys)
-                        }
-                        _ => runs.push((dst, keys.clone())),
+                        Some((d, r)) if *d + r.len() as u64 == dst => r.end = keys.len(),
+                        _ => runs.push((dst, from..keys.len())),
                     }
                 }
             }
             i = j;
-        }
-        for (dst, bytes) in runs {
-            s.upload(pool.v, dst, &bytes)?;
+            if i >= first_others {
+                for (dst, r) in runs.drain(..) {
+                    s.upload(pool.v, dst, &keys[r])?;
+                }
+                keys.clear();
+            }
         }
         self.stats.pages_written += outs.len() as u64;
-        Ok(())
+        let bytes = part.capacity()
+            + out.capacity()
+            + keys.capacity()
+            + runs.capacity() * RUN_BYTES as usize;
+        self.stats.write_bytes = self.stats.write_bytes.max(bytes as u64);
+        Ok(true)
     }
 
     /// The ghost page of each pick (a QSA block of the routed sequence) where it is one, in pick
@@ -1396,16 +1585,128 @@ mod tests {
         assert_eq!(QsaPages::read(env(&[("LARCH_QSA_PAGES", "0")])), None);
         assert_eq!(QsaPages::read(env(&[("LARCH_QSA_PAGES", "off")])), None);
         assert_eq!(QsaPages::read(env(&[("LARCH_QSA_PAGES", "x")])), None);
-        let set = QsaPages::read(env(&[
-            ("LARCH_QSA_PAGES", "64"),
-            ("LARCH_QSA_PAGES_DIR", "/x"),
-        ]));
+        // A folder that takes a page file; one that does not keeps the pages in memory.
+        let dir = std::env::temp_dir();
+        let dir_var = dir.to_str().unwrap().to_string();
+        let set = QsaPages::read(|k: &str| match k {
+            "LARCH_QSA_PAGES" => Some("64".into()),
+            "LARCH_QSA_PAGES_DIR" => Some(dir_var.clone()),
+            _ => None,
+        });
         assert_eq!(
             set,
             Some(QsaPages {
                 cache_cells: Some(64),
-                dir: "/x".into()
+                dir
             })
+        );
+        let missing = env(&[("LARCH_QSA_PAGES_DIR", "/larch-no-such-folder")]);
+        assert_eq!(QsaPages::read(missing), None);
+    }
+
+    /// A page-out copies each page to the page file and its pooled keys to the plane, though the
+    /// plane's block is one that leaves after a window whose keys land in it; and the memory plan
+    /// counts every byte the store holds outside the pool.
+    #[test]
+    fn a_page_out_keeps_every_byte_and_the_plan_counts_its_buffers() {
+        use larch_kernels::{CPU, Device};
+        let dev = Device::open(CPU).unwrap();
+        let s = Stream::new(&dev).unwrap();
+        let env = QsaPages {
+            cache_cells: None,
+            dir: std::env::temp_dir(),
+        };
+        let mut p = Pages::new(Some(env), &[Some((2, 0)), Some((2, 1))], 4, 2, 2, 3).unwrap();
+        // 3 layers of 100 blocks of 16 positions, 8 bytes a position; many ghosts, so the
+        // tables outweigh the staging.
+        let (nb, ghosts, row) = (100u32, 50_000u32, 8u64);
+        let half = 16 * row;
+        let bytes = 3 * u64::from(nb) * half;
+        let fill = |seed: u64| -> Vec<u8> { (0..bytes).map(|i| (i * seed % 251) as u8).collect() };
+        let (k0, v0) = (fill(7), fill(13));
+        let (k, v) = (
+            Buffer::alloc(&dev, bytes).unwrap(),
+            Buffer::alloc(&dev, bytes).unwrap(),
+        );
+        s.upload(&k, 0, &k0).unwrap();
+        s.upload(&v, 0, &v0).unwrap();
+        let pool = KvPool {
+            k: &k,
+            v: &v,
+            n_blocks: nb,
+            block_tokens: 16,
+            n_layers: 3,
+            n_kv_heads: 1,
+            head_dim: 4,
+            dtype: DType::F16,
+        };
+        // Two windows; the plane's block leaves in the second, after the first's keys.
+        let outs: Vec<(u32, u32)> = (0..6)
+            .chain(70..76)
+            .zip(0..12)
+            .map(|(b, x)| (b, nb + x))
+            .collect();
+        let step = PageStep {
+            ghosts,
+            outs: &outs,
+            cache: &[90],
+            plane: &[72],
+        };
+        assert!(p.sync(&s, &pool, &step).unwrap());
+        let mut plane = vec![0u8; bytes as usize];
+        s.download(&v, 0, &mut plane).unwrap();
+        let on = p.on.as_ref().unwrap();
+        let st = on.state.lock().unwrap();
+        let at = |layer: u64, b: u32| ((layer * u64::from(nb) + u64::from(b)) * half) as usize;
+        for &(b, g) in &outs {
+            let x = g - nb;
+            for rank in 0..2 {
+                let mut page = vec![0u8; 2 * half as usize];
+                crate::gguf::read_exact_at(&st.file, st.file_at(x, rank), &mut page).unwrap();
+                let (kb, vb) = page.split_at(half as usize);
+                let from = at(rank as u64, b);
+                assert_eq!(
+                    kb,
+                    &k0[from..from + half as usize],
+                    "page {x} rank {rank} K"
+                );
+                assert_eq!(
+                    vb,
+                    &v0[from..from + half as usize],
+                    "page {x} rank {rank} V"
+                );
+            }
+            for j in 0..4 {
+                let to = (st.plane_row(x, 0, j).unwrap() * row) as usize;
+                let from = at(2, b) + ((j as usize + 1) * 4 - 1) * row as usize;
+                assert_eq!(plane[to..to + 8], v0[from..from + 8], "page {x} key {j}");
+            }
+        }
+        // The device buffers as `start` sizes them: the staging, the link and the pick lists.
+        let (r, groups, per, pages) = (2u64, 1u64, 4u64, u64::from(nb + ghosts));
+        let max_picks = GROUP_ROWS * 2;
+        let head = store_link::bytes(max_picks, STAGED_PAGES).next_multiple_of(8) / 4;
+        let words =
+            2 * r * head + (2 * r + groups) * pages * per + r * pages + 2 * u64::from(MAX_GROUPS);
+        let staged = 2 * u64::from(STAGED_PAGES) * half;
+        let device = staged + 4 * words + 3 * 4 * u64::from(max_picks);
+        assert_eq!(st.stats.device_bytes, device);
+        // A page-out's buffers: a window of K and V, and the keys of the plane's blocks it holds.
+        let keys = groups * (per * row + RUN_BYTES);
+        let window = u64::from(WINDOW_BLOCKS) * (half + 2 * r * half + keys);
+        assert!(st.stats.write_bytes > 0 && st.stats.write_bytes <= window);
+        // The plan: those, the reader's buffers (a staging's worth of pages), the device's
+        // rounding and the host's lists.
+        let spec = p.spec(16, row).unwrap();
+        let host = u64::from(max_picks) * ASK_PICK_BYTES
+            + r * u64::from(STAGED_PAGES) * std::mem::size_of::<Pending>() as u64
+            + u64::from(spec.cache_cells + 3) * HOST_CELL_BYTES
+            + pages * (HOST_PAGE_BYTES + HOST_CELL_BYTES + 12)
+            + u64::from(spec.blocks(ghosts).1) * 16;
+        let plane_keys = u64::from(spec.blocks(ghosts).1) * keys;
+        assert_eq!(
+            spec.outside(nb, ghosts),
+            device + staged + window + plane_keys + 5 * BUFFER_ROUNDING + host
         );
     }
 
@@ -1421,7 +1722,7 @@ mod tests {
         assert_eq!(p.rank, vec![Some(0), Some(1)]);
         assert_eq!(p.groups(), 1);
         assert!(Pages::new(env(), &[None, Some((2, 0))], 4, 2, 2, 3).is_none());
-        let spec = p.spec(16).unwrap();
+        let spec = p.spec(16, 64).unwrap();
         // (2 + 1) blocks of 4 under 2,048 tokens: the first 128 pages; 2 rows x 2 picks x 2 layers.
         assert_eq!((spec.first_pages, spec.last_pages), (128, 64));
         assert_eq!((spec.cells_per_block, spec.cache_cells), (3, 8));
@@ -1429,6 +1730,21 @@ mod tests {
         // 8 cells in 3 blocks; 10 ghosts take 3 plane cells, in 1 block.
         assert_eq!(spec.blocks(0), (3, 0));
         assert_eq!(spec.blocks(10), (4, 1));
-        assert!(p.spec(6).is_none());
+        assert!(p.spec(6, 64).is_none());
+        // m18's 10 sparse layers, 4 a row of 3 index layers, top 512 of 4-position blocks, 1 KiB
+        // rows: the figures the engine's fit test plans with.
+        let layers: Vec<_> = (0..10).map(|r| Some((10 + r / 4, r % 4))).collect();
+        let m18 = Pages::new(env(), &layers, 4, 512, 4, 13)
+            .unwrap()
+            .spec(16, 1024)
+            .unwrap();
+        assert_eq!(
+            (
+                m18.outside_bytes,
+                m18.outside_page_bytes,
+                m18.outside_plane_bytes
+            ),
+            (59_858_659, 496, 12_376)
+        );
     }
 }
