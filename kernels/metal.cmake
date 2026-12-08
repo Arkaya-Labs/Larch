@@ -165,6 +165,11 @@ if(LARCH_BUILD_TESTS)
   # qwen3moe cases (Q4_K gate/up, k 2048; Q6_K weighted down, k 768) and 8-row hybrid cases (Q3_K and Q4_K, down at
   # k 512: 2 K partitions) against the CPU reference. Before macOS 26.4 or Apple GPU family 10 today's kernels run them.
   add_test(NAME ops_moe_staged COMMAND "${CMAKE_COMMAND}" -E env "LARCH_METAL_MOE_STAGED_ROWS=2" "$<TARGET_FILE:ops>")
+  # planes_moe (LARCH_METAL_EXPERT_PLANES's experts against the GGUF rows at 1, 2, 8, 16 and 200 rows) again under the
+  # API and shader validation layers, which fault an out-of-bounds plane read. 77 before macOS 26.4.
+  add_test(NAME metal_planes_moe_ops COMMAND "${CMAKE_COMMAND}" -E env "LARCH_METAL_EXPERT_PLANES=1" "MTL_DEBUG_LAYER=1"
+    "MTL_SHADER_VALIDATION=1" "$<TARGET_FILE:planes_moe>")
+  set_tests_properties(metal_planes_moe_ops PROPERTIES SKIP_RETURN_CODE 77)
 
   # Separate directory scopes deliberately retain the existing exact test name, so CI's Metal exclusion
   # continues to cover all four GPU comparisons while each forced process receives its real environment.

@@ -62,6 +62,10 @@ struct kernels {
   // LARCH_METAL_MOE_STAGED_ROWS's passes (planes_staged.metal, larch_mpp): the grouping, the gather, and the gate/up
   // and down passes on the GGUF rows at 1 and 2 K partitions; nil when the switch is off
   id<MTLComputePipelineState> moe_st_group, moe_st_gather, moe_st_gu, moe_st_down;
+  // LARCH_METAL_EXPERT_PLANES's passes on planes dtypes (LARCH_PL_*): the staged gate/up and down passes on the planes
+  // (larch_mpp, beside moe_st_group and moe_st_gather) and the column passes of 2-route tiles (planes.metal); all or
+  // none, nil when the switch is off or larch_mpp does not load, and then every planes call is UNSUPPORTED
+  id<MTLComputePipelineState> pl_st_gu, pl_st_down, pl_gu, pl_down;
   id<MTLComputePipelineState> attn_flash[3];                 // head_dim up to 64, 128 and 256
   // The simdgroup-matrix kernels for GPUs without the tensor API; nil when LARCH_METAL_SIMD_KERNELS=0.
   id<MTLComputePipelineState> gemm_qs[DTYPES], mmvq_id_mm_sg[DTYPES];
@@ -125,10 +129,16 @@ struct kernels {
 //   the GGUF blocks in place, it measured (M5, q36 shapes, 7 Dec) 0.77-0.87x today's experts at 8-16 rows that share
 //   experts but 1.54x at 8 random rows; the same passes on Splash's planes ran at Splash's speed (0.46-0.56x shared,
 //   ~1.0x random), so turn it on once the loader repacks experts into planes (ctest ops_moe_staged runs it from 2).
+// LARCH_METAL_EXPERT_PLANES (default 0): 1 builds the passes that read planes dtypes (LARCH_PL_*, which larch-model's
+//   loader writes for routed experts under the same switch), so mmvq_id, fused_moe_gate_up and fused_moe_down run on
+//   them (moe_planes); where larch_mpp cannot load (before macOS 26.4, or without Apple GPU family 10 and the tensor
+//   API) every planes call answers UNSUPPORTED at once, which the loader's probe reads to keep the experts native.
+//   Not row-invariant past 1 row (fast checks): exact checks (LARCH_EXACT_CHECKS=1) do not mix with it, so the loader
+//   keeps experts native under them, and a planes call here never takes drafter mode's per-pair kernels.
 struct feed {
   bool concurrent = true, commit = true, profile = false, simd_kernels = true, moe_prefetch = true, gdn_wide = true,
        moe_narrow = true, gdn_chunk = true, attn_nax = true, attn_nax_hm = false, moe_nax = true,
-       verify_one_row = false, row_share = false;
+       verify_one_row = false, row_share = false, expert_planes = false;
   uint32_t moe_staged_rows = 0;
 };
 static constexpr uint32_t first_commit = 32, commit_every = 128;
@@ -217,7 +227,8 @@ static larch_status read_feed(feed* f) {
                                  std::pair{"LARCH_METAL_ATTN_NAX_HM", &f->attn_nax_hm},
                                  std::pair{"LARCH_METAL_MOE_NAX", &f->moe_nax},
                                  std::pair{"LARCH_METAL_VERIFY_ONE_ROW", &f->verify_one_row},
-                                 std::pair{"LARCH_METAL_ROW_SHARE", &f->row_share}}) {
+                                 std::pair{"LARCH_METAL_ROW_SHARE", &f->row_share},
+                                 std::pair{"LARCH_METAL_EXPERT_PLANES", &f->expert_planes}}) {
     const char* c = std::getenv(name);
     if (c && std::strcmp(c, "0") && std::strcmp(c, "1"))
       return vv_fail(LARCH_ERR_INVALID_ARG, std::string(name) + " must be 0 or 1");
@@ -575,22 +586,35 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
         from = lib;
       }
     }
-    // LARCH_METAL_MOE_STAGED_ROWS's passes; the switch goes off where they cannot load.
+    // LARCH_METAL_MOE_STAGED_ROWS's passes and LARCH_METAL_EXPERT_PLANES's; each switch goes off where its passes
+    // cannot load.
     if (@available(macOS 26.4, *)) {
-      if (fed.moe_staged_rows && tensor_capable && !tensor_off) {
+      if ((fed.moe_staged_rows || fed.expert_planes) && tensor_capable && !tensor_off) {
         dispatch_data_t mpp = dispatch_data_create(larch_mpp_metallib, larch_mpp_metallib_len, nullptr, ^{});
         from = [dev newLibraryWithData:mpp error:nil];
         if (from) {
           k.moe_st_group = opt("vv_pl_moe_group", 256);  // any whole simdgroups up to 1024
           k.moe_st_gather = opt("vv_pl_moe_gather", 256);
-          k.moe_st_gu = opt("vv_nat_moe_st_gu_k1", 64);
-          k.moe_st_down = opt("vv_nat_moe_st_down_k1", 64);
+          if (fed.moe_staged_rows) {
+            k.moe_st_gu = opt("vv_nat_moe_st_gu_k1", 64);
+            k.moe_st_down = opt("vv_nat_moe_st_down_k1", 64);
+          }
+          if (fed.expert_planes) {
+            k.pl_st_gu = opt("vv_pl_moe_st_gu_k1", 64);
+            k.pl_st_down = opt("vv_pl_moe_st_down_k1", 64);
+          }
         }
         from = lib;
+        if (fed.expert_planes && k.moe_st_group && k.moe_st_gather && k.pl_st_gu && k.pl_st_down) {
+          k.pl_gu = opt("vv_pl_moe_gu_r2_k1", 64);  // planes.metal, in larch.metallib
+          k.pl_down = opt("vv_pl_moe_down_r2_k1", 64);
+        }
       }
     }
     if (!k.moe_st_group || !k.moe_st_gather || !k.moe_st_gu || !k.moe_st_down)
       fed.moe_staged_rows = 0;
+    if (!k.moe_st_group || !k.moe_st_gather || !k.pl_st_gu || !k.pl_st_down || !k.pl_gu || !k.pl_down)
+      k.pl_st_gu = k.pl_st_down = k.pl_gu = k.pl_down = nil;
     k.gdn_conv = pipe("vv_gdn_conv", 256);
     k.gdn = pipe("vv_gdn", 32 * GDN_SG);
     k.gdn1 = pipe("vv_gdn1", 32 * GDN_SG);
@@ -982,6 +1006,25 @@ cpu::sizer sizer(larch_stream* vs) {
 
 void writable(const view& v) { need(!v.b->readonly, "an output is a read-only wrapped buffer"); }
 
+// The plane format (planes_abi.h) of a planes dtype (larch.h's LARCH_PL_*: planes_abi.h's tile-local planes of the
+// GGUF format's bytes), or PL_FORMATS for any other dtype.
+uint32_t pl_planes_of(larch_dtype t) {
+  switch (t) {
+    case LARCH_PL_Q3_K: return PL_Q3K;
+    case LARCH_PL_Q4_K: return PL_Q4K;
+    case LARCH_PL_Q5_K: return PL_Q5K;
+    case LARCH_PL_Q6_K: return PL_Q6K;
+    case LARCH_PL_Q8_0: return PL_Q80;
+    default: return PL_FORMATS;
+  }
+}
+
+// Refuses planes weights: only mmvq_id, fused_moe_gate_up and fused_moe_down read them (moe_planes), and the
+// per-dtype kernel tables run to LARCH_Q3_K.
+void native_weights(const view& w, const char* op) {
+  if (pl_planes_of(w.dtype) != PL_FORMATS) throw unsupported(std::string(op) + ": planes weights (experts only)");
+}
+
 struct arg {  // a kernel buffer argument: bytes [off, off + len) of buf, which the kernel writes unless ro
   id<MTLBuffer> buf;
   uint64_t off;
@@ -1132,6 +1175,7 @@ larch_status embed(larch_stream* vs, const larch_tensor* table, const larch_tens
   return run("embed", [&] {
     const auto checked = cpu::check_embed(sizer(vs), table, ids_i32, out_f32);
     const view t = checked.table, ids = checked.ids, o = checked.out;
+    native_weights(t, "embed");
     writable(o);
     const int64_t per_thread = cpu::is_quant(t.dtype) ? 32 : 1;
     each(static_cast<mtl_stream*>(vs), ks(vs).embed[t.dtype], {input(t), input(ids), at(o)},
@@ -1300,6 +1344,7 @@ larch_status mmvq(larch_stream* vs, const larch_tensor* w_quant, const larch_ten
                    const larch_tensor* bias_or_null, const larch_tensor* out) {
   return run("mmvq", [&] {
     const auto checked = cpu::check_mmvq(sizer(vs), w_quant, x_f16, bias_or_null, out);
+    native_weights(checked.b_t, "mmvq");
     writable(checked.c);
     static_cast<mtl_stream*>(vs)->check = false;
     mmvq_rows(vs, checked.b_t, checked.a, checked.bias, checked.c);
@@ -1318,6 +1363,7 @@ larch_status mmvq_verify(larch_stream* vs, const larch_tensor* w_quant, const la
   return run("mmvq_verify", [&] {
     const auto checked = cpu::check_mmvq_verify(sizer(vs), w_quant, x_f16, bias_or_null, out);
     const view w = checked.b_t, x = checked.a, o = checked.c, b = checked.bias;
+    native_weights(w, "mmvq_verify");
     writable(o);
     auto* s = static_cast<mtl_stream*>(vs);
     const bool one_row = s->dev->fed.verify_one_row;
@@ -1467,7 +1513,8 @@ bool staged_fits(const mtl_stream* s, const view& w, const view& x, const view& 
 // (wt), the down pass's f32 sums go to scratch [pairs, n] and vv_moe_reduce adds them by weight in ascending slot
 // order (a: mmvq_id's arguments), as ROW_SHARE's weighted route does.
 // One K partition: the 2-partition passes asked 33,792 bytes of threadgroup memory on the M5 (limit 32,768), and
-// Splash measured them 0-8% apart (gguf-moe partitions).
+// Splash measured them 0-8% apart (gguf-moe partitions). Planes weights (moe_planes) take the planes passes, args'
+// plane1 and meta pl_layout's tile-relative offsets; GGUF rows the native passes, plane1 their row bytes.
 void moe_staged(mtl_stream* s, const view& w, const view* u, const view& x, const view& ids, const view& wt,
                 const view& o, const id_args& a) {
   writable(o);
@@ -1488,19 +1535,103 @@ void moe_staged(mtl_stream* s, const view& w, const view* u, const view& x, cons
   groups(s, kk.moe_st_gather, {input(x), input(tl), input(rt), xg}, p, pairs, 256, k / 256);
   p.out_rs = uint64_t(n) * ((weighted || o.dtype == LARCH_F32) ? 4 : 2);
   p.n = u32(n);
-  p.fmt = pl_format_of(w.dtype);
+  const bool planes = pl_planes_of(w.dtype) != PL_FORMATS;
+  p.fmt = planes ? pl_planes_of(w.dtype) : pl_format_of(w.dtype);
   p.slots = u32(slots);
   p.weighted = (!weighted && o.dtype == LARCH_F16) ? 2u : 0u;  // the down pass's f16 store
   p.plane1 = w.rs;  // the GGUF rows' bytes (planes_abi.h's native note)
+  if (planes) {
+    const pl_offsets l = pl_layout(p.fmt, uint64_t(w.rows), uint64_t(k));
+    p.plane1 = l.plane1, p.meta = l.meta;
+  }
   if (u) {
     p.up_plane1 = u->rs;
-    groups(s, kk.moe_st_gu, {input(xg), input(w), input(*u), input(tl), input(rt), at(o)}, p, n / 32,
-           64, pairs);
+    if (planes) {
+      const pl_offsets l = pl_layout(p.fmt, uint64_t(u->rows), uint64_t(k));
+      p.up_plane1 = l.plane1, p.up_meta = l.meta;
+    }
+    groups(s, planes ? kk.pl_st_gu : kk.moe_st_gu, {input(xg), input(w), input(*u), input(tl), input(rt), at(o)}, p,
+           n / 32, 64, pairs);
     return;
   }
-  groups(s, kk.moe_st_down, {input(xg), input(w), input(tl), input(rt), weighted ? part : at(o)}, p,
-         n / 64, 64, pairs);
+  groups(s, planes ? kk.pl_st_down : kk.moe_st_down, {input(xg), input(w), input(tl), input(rt), weighted ? part : at(o)},
+         p, n / 64, 64, pairs);
   if (weighted) each(s, kk.moe_reduce, {input(part), input(wt), at(o)}, a, n, x.rows);
+}
+
+// `rows` rows of v from row r0 (its first dimension's).
+view rows_of(const view& v, int64_t r0, int64_t rows) {
+  view r = v;
+  r.off += uint64_t(r0) * v.rs;
+  r.rows = r.shape[0] = rows;
+  return r;
+}
+
+// LARCH_METAL_EXPERT_PLANES: mmvq_id's call (u null, no bias) or fused_moe_gate_up's (u up's weights, the same planes
+// dtype) on planes weights, which no other kernel reads, so a call the passes cannot take is UNSUPPORTED (the loader
+// converts only experts of k whole 256-input gathers, n whole 64-row tiles and at most 512 experts). Calls of 1 or 2
+// rows take the column passes (vv_pl_moe_gu_r2_k1, vv_pl_moe_down_r2_k1: each expert's routes in tiles of 2 that read
+// its weights once, then vv_moe_reduce when weighted), the planes path metal_perf pl-id timed there (7 Dec, M5, q36
+// shapes: ~150 us a layer at 1 row and 1.3-1.5x today's at 2, against ~87 us on today's per-pair GGUF kernels); a
+// down pass reads x a route a row, so mmvq_id on one x row a row of several slots takes the staged passes, whose
+// tiles of at most 2 routes run that column tile too. 3 rows or more take the staged passes (moe_staged) as Splash
+// runs its check rows, in calls of at most PL_GROUP_MAX_PAIRS routes, the grouping's cap.
+// ponytail: a prefill runs the staged passes over chunks of 1024 / slots rows; Splash's prefill matrix tile is not
+// ported and the cost here is unmeasured: time a q36 prompt and port the matrix tile if it loses to the GGUF kernels.
+void moe_planes(mtl_stream* s, const view& w, const view* u, const view& x, const view& ids, const view& wt,
+                const view& o, const id_args& a) {
+  const kernels& kk = s->dev->k;
+  if (!kk.pl_st_gu)
+    throw unsupported("planes weights need LARCH_METAL_EXPERT_PLANES=1, macOS 26.4, Apple GPU family 10 and the "
+                      "tensor API");
+  writable(o);
+  const bool weighted = wt.b != nullptr;
+  const int64_t slots = ids.cols, n = o.shape[o.ndim - 1], k = w.cols;
+  const uint64_t elem = o.dtype == LARCH_F32 ? 4 : 2;
+  const uint32_t fmt = pl_planes_of(w.dtype);
+  // staged_fits' layouts, and the planes' 16-byte parts from a 16-byte w.
+  if (n <= 0 || k % 256 || n % 64 || w.rows % n || w.rows / n > MOE_ROUTE_MAX || slots > int64_t(PL_GROUP_MAX_PAIRS) ||
+      ids.rs != uint64_t(slots) * 4 || x.off % 16 || x.rs % 16 || (x.ndim == 3 && x.rs != uint64_t(slots * k) * 2) ||
+      (!weighted && o.rs != uint64_t(slots * n) * elem) || w.off % 16 ||
+      (u && (u->dtype != w.dtype || u->rows != w.rows || u->off % 16)))
+    throw unsupported("planes experts: a shape or layout the planes passes do not take");
+  if (!x.rows) return;
+  if (x.rows <= 2 && x.rows * slots <= int64_t(PL_GROUP_MAX_PAIRS) && (u || x.ndim == 3 || slots == 1)) {
+    const int64_t pairs = x.rows * slots;
+    const uint64_t tiles = uint64_t(pairs) * sizeof(pl_moe_tile), routes = (uint64_t(pairs) * 4 + 15) / 16 * 16,
+                   sums = weighted ? uint64_t(pairs * n) * 4 : 0;
+    id<MTLBuffer> scratch = moe_scratch(s, tiles + routes + sums);
+    const arg tl{scratch, 0, tiles}, rt{scratch, tiles, routes}, part{scratch, tiles + routes, sums};
+    groups(s, kk.moe_st_group, {input(ids), tl, rt}, pl_group_args{u32(pairs), u32(w.rows / n), 2, 2}, 1, 256);
+    pl_moe_args p = {};
+    p.x_rs = x.ndim == 3 ? uint64_t(k) * 2 : x.rs;  // the gate/up pass reads row route / slots, the down pass route
+    p.out_rs = uint64_t(n) * ((weighted || o.dtype == LARCH_F32) ? 4 : 2);
+    p.n = u32(n);
+    p.k = u32(k);
+    p.fmt = fmt;
+    p.slots = x.ndim == 3 ? 1u : u32(slots);
+    p.tiles = u32(pairs);
+    p.weighted = (!weighted && o.dtype == LARCH_F16) ? 2u : 0u;  // the down pass's f16 store
+    const pl_offsets lw = pl_layout(fmt, uint64_t(w.rows), uint64_t(k));
+    p.plane1 = lw.plane1, p.meta = lw.meta;
+    if (u) {
+      const pl_offsets lu = pl_layout(fmt, uint64_t(u->rows), uint64_t(k));
+      p.up_plane1 = lu.plane1, p.up_meta = lu.meta;
+      groups(s, kk.pl_gu, {input(x), input(w), input(*u), input(tl), input(rt), at(o)}, p, n / 32, 64, pairs);
+      return;
+    }
+    groups(s, kk.pl_down, {input(x), input(w), input(tl), input(rt), weighted ? part : at(o)}, p, n / 64, 64, pairs);
+    if (weighted) each(s, kk.moe_reduce, {input(part), input(wt), at(o)}, a, n, x.rows);
+    return;
+  }
+  const int64_t per = int64_t(PL_GROUP_MAX_PAIRS) / slots;
+  for (int64_t r0 = 0; r0 < x.rows; r0 += per) {
+    const int64_t r = std::min(per, x.rows - r0);
+    id_args ar = a;
+    ar.rows = u32(r);
+    moe_staged(s, w, u, rows_of(x, r0, r), rows_of(ids, r0, r), weighted ? rows_of(wt, r0, r) : wt,
+               rows_of(o, r0, r), ar);
+  }
 }
 
 // 4 simdgroups per threadgroup over w's columns, by (row, slot) pairs, or by rows when weighted.
@@ -1522,6 +1653,11 @@ larch_status mmvq_id(larch_stream* vs, const larch_tensor* w_quant, const larch_
                     weighted ? 0 : uint64_t(n) * elem, b.rs, u32(n), u32(w.cols), u32(slots), b.b ? 1u : 0u,
                     o.dtype == LARCH_F32 ? 1u : 0u, weighted ? 1u : 0u, u32(experts), u32(x.rows)};
     mtl_stream* s = static_cast<mtl_stream*>(vs);
+    if (pl_planes_of(w.dtype) != PL_FORMATS) {  // LARCH_METAL_EXPERT_PLANES
+      if (b.b) throw unsupported("mmvq_id: planes weights with a bias");
+      moe_planes(s, w, nullptr, x, ids, wt, o, a);
+      return;
+    }
     if (!b.b && staged_fits(s, w, x, ids, o, weighted)) {  // LARCH_METAL_MOE_STAGED_ROWS
       moe_staged(s, w, nullptr, x, ids, wt, o, a);
       return;
@@ -1638,6 +1774,7 @@ larch_status dequant(larch_stream* vs, const larch_tensor* w_quant, const larch_
   return run("dequant", [&] {
     const auto checked = cpu::check_dequant(sizer(vs), w_quant, out_f16);
     const view w = checked.w, o = checked.out;
+    native_weights(w, "dequant");
     writable(o);
     const arg wa = at(w), oa = at(o);
     auto* s = static_cast<mtl_stream*>(vs);
@@ -1950,6 +2087,14 @@ larch_status fused_moe_gate_up(larch_stream* vs, const larch_tensor* gate_w, con
     if (g.rows > UINT32_MAX || g.cols > UINT32_MAX || pairs > int64_t(UINT32_MAX))
       throw unsupported("fused_moe_gate_up: a dimension or rows x slots of 2^32 or more");
     mtl_stream* s = static_cast<mtl_stream*>(vs);
+    // Planes gate and up (LARCH_METAL_EXPERT_PLANES) take the planes passes; with one of them planes, the sequence
+    // runs.
+    const bool planes_g = pl_planes_of(g.dtype) != PL_FORMATS, planes_u = pl_planes_of(u.dtype) != PL_FORMATS;
+    if (planes_g && planes_u && g.dtype == u.dtype) {
+      moe_planes(s, g, &u, x, ids, view(), o, id_args{});
+      return;
+    }
+    if (planes_g || planes_u) throw unsupported("fused_moe_gate_up: one of gate and up in planes");
     // Where mmvq_id takes LARCH_METAL_MOE_STAGED_ROWS's passes for gate and up, so does this (their sums, then
     // silu_mul's expression: the sequence's bytes); where it takes them for one or in two formats, the sequence runs.
     const bool staged_g = staged_fits(s, g, x, ids, o, false), staged_u = staged_fits(s, u, x, ids, o, false);
@@ -2296,7 +2441,9 @@ static const vv_ops table = {
     .qk_norm = qk_norm,
     .sample_prep = sample_prep,
     // ponytail: no Q2_K kernels; add them to the per-dtype kernels when a mixed-expert file must run on Metal.
-    .no_weights = 1u << LARCH_Q2_K | VV_PLANES,
+    // Planes dtypes reach the ops: mmvq_id, fused_moe_gate_up and fused_moe_down run them (moe_planes), the others
+    // refuse them (native_weights), all UNSUPPORTED without LARCH_METAL_EXPERT_PLANES's passes.
+    .no_weights = 1u << LARCH_Q2_K,
     .mmvq_verify = mmvq_verify,
     .mmvq_id = mmvq_id,
     .sigmoid_mul = sigmoid_mul,
