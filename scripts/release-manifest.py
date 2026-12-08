@@ -351,9 +351,22 @@ def window(args, env, temp, stage):
         notices(app / "Contents/Resources")
         (app / "Contents/Info.plist").write_bytes(plistlib.dumps({"CFBundleExecutable":"larch-installer", "CFBundleIdentifier":"com.arkaya-labs.larch.setup", "CFBundleName":"Larch Setup", "CFBundlePackageType":"APPL", "CFBundleShortVersionString":args.version, "CFBundleVersion":args.version, "CFBundleIconFile":"icon.icns", "LSMinimumSystemVersion":"11.0", "NSHighResolutionCapable":True}))
         run("codesign", "--force", "--sign", "-", app)
-        # ditto keeps the bundle's signature and modes; Finder and Safari open the zip in place.
-        run("ditto", "-c", "-k", "--keepParent", app, dest / f"larch-installer-{target}.zip")
         shutil.copytree(app, stage / app.name, symlinks=True)
+        # The Mac download: a disk image holding only this bundle, which release-sign checks file for
+        # file against setup's package before it lists the image in SHA256SUMS.
+        disk = temp / "disk"
+        disk.mkdir()
+        shutil.copytree(app, disk / app.name, symlinks=True)
+        image = dest / f"larch-installer-{target}.dmg"
+        # hdiutil on hosted runners can fail for a moment with "Resource busy"; a retry clears it.
+        for attempt in range(3):
+            try:
+                run("hdiutil", "create", "-volname", "Larch", "-srcfolder", disk, "-fs", "APFS", "-format", "UDZO", "-ov", image)
+                break
+            except subprocess.CalledProcessError:
+                if attempt == 2:
+                    raise
+                time.sleep(10)
     else:
         suffix = ".exe" if windows else ""
         shutil.copy2(binary, dest / f"larch-installer-{target}{suffix}")

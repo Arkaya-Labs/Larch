@@ -35,7 +35,22 @@ pub use transformer::{
     RouteCase, Transformer,
 };
 
-use larch_kernels::{DType, KError, KvPool, Stream, Tensor};
+use larch_kernels::{Backend, DType, KError, KvPool, Stream, Tensor};
+
+/// Whether a check step on `backend` computes every row bit-identically to a one-row decode
+/// ([`StepBatch::check`]), so a guessing load's output is its output without guesses. Off on Metal,
+/// where those row-independent kernels made every step of a guessing load about 24% slower (M5,
+/// 27 Nov 2026): a check there takes the decode kernels of its row count, so guessed text can differ
+/// from unguessed text where the model's top two tokens nearly tie, as text already differs with
+/// how many chats share a step. `LARCH_EXACT_CHECKS=1` keeps the exact kernels on Metal, `0` drops
+/// them anywhere.
+// ponytail: CUDA keeps exact checks unmeasured (its check steps were exact but slower than plain); time
+// it there and drop them the same way if they cost.
+pub fn exact_checks(backend: Backend) -> bool {
+    larch_kernels::routes()
+        .exact_checks
+        .unwrap_or(backend != Backend::Metal)
+}
 
 /// One step's inputs, built by the executor; every tensor is i32 on the model's device. Rows are the
 /// decode rows (one per decoding sequence) followed by the prefill rows (each prefilling sequence's
@@ -65,8 +80,10 @@ pub struct StepBatch<'a> {
     pub logits_rows: Tensor<'a>,
     /// `larch_attn_decode`'s split-K count; 0 lets the backend pick.
     pub attn_splits: u32,
-    /// The prefill chunks are check chunks (a decoding sequence's last token plus guesses): the model
-    /// must compute every row bit-identically to a one-row decode at the same `attn_splits`.
+    /// The prefill chunks are check chunks (a decoding sequence's last token plus guesses), each row
+    /// attending as a one-row decode at the same `attn_splits`. Where [`exact_checks`] holds, the model
+    /// computes every row bit-identically to a one-row decode; elsewhere its projections take the
+    /// decode kernels of the step's row count.
     pub check: bool,
 }
 
@@ -89,12 +106,12 @@ pub struct Taps<'a> {
     /// Layers (0-based) whose output residual stream is copied, in `out`'s block order.
     pub layers: &'a [u16],
     /// Also copy the final hidden state: the output norm's f16 result widened to f32 (f16-rounded,
-    /// as the head reads it).
+    /// as the head reads it); Qwen 4's streams before its head mix, `hc * d_model` wide.
     pub final_state: bool,
     /// `[n]` i32 batch rows to copy, such as each tapped sequence's last row. Each must be below the
     /// batch's rows: device values, which no GPU op checks (as `StepBatch::logits_rows`).
     pub rows: Tensor<'a>,
-    /// f32 `[blocks * n, d_model]`, blocks = `layers.len()` (+ 1 for the final state): block `k`
+    /// f32 `[blocks * n, hc * d_model]`, blocks = `layers.len()` (+ 1 for the final state): block `k`
     /// (rows `k * n .. (k + 1) * n`) holds `layers[k]` at `rows`, the final state the last block.
     pub out: Tensor<'a>,
 }
@@ -112,7 +129,7 @@ impl<'a> Taps<'a> {
         let fits = self.layers.iter().all(|&l| u32::from(l) < c.n_layers)
             && blocks > 0
             && self.out.dtype() == DType::F32
-            && shape.is_some_and(|r| self.out.shape() == [r, i64::from(c.d_model)]);
+            && shape.is_some_and(|r| self.out.shape() == [r, i64::from(c.hc * c.d_model)]);
         if !fits {
             return Err(KError::InvalidArg);
         }
@@ -148,6 +165,27 @@ pub struct EmbedRun<'a> {
     pub row: u32,
     pub table: Tensor<'a>,
     pub ids: Tensor<'a>,
+}
+
+/// [`HostRows::context`]'s value for an image's row.
+pub const IMAGE_CONTEXT: i32 = -2;
+
+/// What a step's rows need from the host beyond the batch's tensors ([`Model::host_rows`]), in row
+/// order, padding rows included.
+pub struct HostRows<'a> {
+    /// Per row, its own token then the [`Model::context_tokens`] before it in its sequence, nearest
+    /// first: -1 where the sequence has none, [`IMAGE_CONTEXT`] for an image's row ([`context_rows`]).
+    pub context: &'a [i32],
+    /// Per row at KV index p, the four M-RoPE positions of KV index p + 1 - [`Model::pool_block`]
+    /// (zeros where that is negative): the first position of the block the row ends, where it ends one.
+    pub pooled: &'a [[i32; 4]],
+}
+
+/// [`HostRows::context`] for positions `rows` of the sequence `seq` (images already
+/// [`IMAGE_CONTEXT`]): each position's token, then the `n` before it nearest first, -1 before the start.
+pub fn context_rows(seq: &[i32], rows: std::ops::Range<usize>, n: usize) -> Vec<i32> {
+    rows.flat_map(|p| (0..=n).map(move |j| p.checked_sub(j).map_or(-1, |q| seq[q])))
+        .collect()
 }
 
 /// What the engine drives: a config and one forward pass per step.
@@ -231,10 +269,22 @@ pub trait Model: Send {
         Err(KError::Unsupported)
     }
 
+    /// Whether its weights are the device's wrap of the model file, clean pages the OS can drop
+    /// and read again, rather than a copy (an upload); false for a model that copied them.
+    fn file_mapped(&self) -> bool {
+        false
+    }
+
     /// The device bytes the host-expert streaming pool wants and the prefill rows it starts at
     /// ([`Placement::stream_rows`]); (0, 0) for a model with none to allocate.
     fn stream_pool_want(&self) -> (u64, u32) {
         (0, 0)
+    }
+
+    /// Whether it records its routes into the histogram its next load plans from: its steps then
+    /// run eagerly, since a step replayed from a graph records nothing.
+    fn records_routes(&self) -> bool {
+        false
     }
 
     /// Allocates the streaming pool [`Model::stream_pool_want`] names; `Ok(false)` with none to
@@ -255,6 +305,13 @@ pub trait Model: Send {
     /// without. Zeroes the state.
     fn alloc_checks(&mut self, _s: &Stream, _spares: u32) -> Result<(), larch_records::LoadError> {
         Ok(())
+    }
+
+    /// The spare state slots [`Model::begin_check`] could take now: a check of more than one row
+    /// takes one at most (none while its sequence lives in a spare). None where the model keeps no count (no recurrent state, or a wrapper that does
+    /// not say): a check it cannot hold is then refused (`Unsupported`).
+    fn check_spares_free(&self) -> Option<u32> {
+        None
     }
 
     /// Before a check step of `rows` rows on recurrent-state `slot`: the next forward on it may be rewound.
@@ -320,6 +377,24 @@ pub trait Model: Send {
         _kv_slots: &[i32],
         _width: usize,
     ) -> Result<(), KError> {
+        Ok(())
+    }
+
+    /// Tokens before a row that its input reads ([`HostRows::context`]): Qwen 4's n-gram table's
+    /// n - 1; 0 for a model that reads none.
+    fn context_tokens(&self) -> usize {
+        0
+    }
+
+    /// Positions a block of the model's sparse attention pools ([`HostRows::pooled`]); 0 without one.
+    fn pool_block(&self) -> usize {
+        0
+    }
+
+    /// The host step before each forward pass (eager or replayed) of a model with
+    /// [`Model::context_tokens`] or [`Model::pool_block`] > 0, beside [`Model::embed_tokens`]: such a
+    /// model refuses an eager pass not primed so (`InvalidArg`).
+    fn host_rows(&self, _s: &Stream, _rows: &HostRows) -> Result<(), KError> {
         Ok(())
     }
 

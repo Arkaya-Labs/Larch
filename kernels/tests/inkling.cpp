@@ -1,4 +1,4 @@
-// Inkling 2's entries (ABI 6) on the CPU reference, then (inkling_gpu) on GPU 0 where it has them: each against
+// Inkling 2's entries (ABI 7) on the CPU reference, then (inkling_gpu) on GPU 0 where it has them: each against
 // larch.h's definition in double, then what chunked prefill, draft rollback and decode rely on, bit for bit: a
 // sequence split over short_conv calls gives the outputs and state of one call, a snapshot is the live state after
 // its row, other channels and slots are left alone, and attn_rel's rows of a span equal each row as its own span.

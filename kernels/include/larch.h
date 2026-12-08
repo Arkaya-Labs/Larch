@@ -17,7 +17,7 @@
  * stream returns, or larch_event_sync on an event recorded on it after the download, and holds the
  * data once that returns LARCH_OK (a backend may finish earlier, never later).
  *
- * ABI 3 to 6 add entries a backend may lack: it then answers a call LARCH_ERR_UNSUPPORTED, after the
+ * ABI 3 to 7 add entries a backend may lack: it then answers a call LARCH_ERR_UNSUPPORTED, after the
  * same argument checks as every backend (so a malformed call is still INVALID_ARG). The CPU devices
  * have them all. */
 #ifndef LARCH_H
@@ -29,7 +29,7 @@
 extern "C" {
 #endif
 
-#define LARCH_ABI_VERSION 6
+#define LARCH_ABI_VERSION 7
 
 typedef enum {
   LARCH_OK = 0,
@@ -60,7 +60,7 @@ typedef enum {
   LARCH_Q3_K,     /* weights only: a GPU backend without its kernels answers UNSUPPORTED */
   LARCH_Q2_K,     /* ABI 5, weights only: a GPU backend answers UNSUPPORTED where it has no kernel for it (CUDA has
                       embed, dequant and the mmvq_id calls) */
-  LARCH_NVFP4     /* ABI 6, weights only (GGML type 40): 64 weights a block in 36 bytes, four scales then 32 bytes of
+  LARCH_NVFP4     /* ABI 7, weights only (GGML type 40): 64 weights a block in 36 bytes, four scales then 32 bytes of
                       E2M1 codes. Sub-block s (16 weights) has scale d_s = ggml_ue4m3_to_fp32(byte s): an unsigned
                       E4M3 (bias 7, the sign bit ignored) at half its value, 0x00 and 0x7F decoding to 0; its weight
                       j < 8 is the low nibble of byte 4 + 8 s + j and weight j + 8 its high nibble, each the value
@@ -554,7 +554,9 @@ larch_status larch_fused_moe_gate_up(larch_stream*, const larch_tensor* gate_w, 
 /* The down projections into the f32 residual x_f32 [rows, d], in place. With shared_w (all three shared
  * arguments or none): larch_mmvq(shared_w, shared_act_f16, NULL, t), larch_sigmoid_mul(t, shared_gate_f16,
  * t) (shared_gate_f16: f16 [rows, 1]) and larch_add(x, t, x); then larch_mmvq_id(down_w, act_f16, ids_i32,
- * NULL, weights_f32, t) and larch_add(x, t, x), t f16 [rows, d]. */
+ * NULL, weights_f32, t) and larch_add(x, t, x), t f16 [rows, d]. ABI 6: without the shared arguments, x_f32 may
+ * be f16 [rows, d]; it is then written, not added: larch_mmvq_id(down_w, act_f16, ids_i32, NULL, weights_f32, x),
+ * the routed output a hyper-connected model posts to its streams (larch_hc_post). */
 larch_status larch_fused_moe_down(larch_stream*, const larch_tensor* down_w, const larch_tensor* act_f16,
                                     const larch_tensor* ids_i32, const larch_tensor* weights_f32,
                                     const larch_tensor* shared_w_or_null, const larch_tensor* shared_act_or_null,
@@ -563,7 +565,9 @@ larch_status larch_fused_moe_down(larch_stream*, const larch_tensor* down_w, con
  * NULL, logits_f32, 1, 0) and larch_moe_route(logits_f32, 0, ids_i32, weights_f32); with shared_gate_w (the five
  * shared arguments, or none): larch_mmvq(shared_gate_w, h, NULL, g), larch_mmvq(shared_up_w, h, NULL, u),
  * larch_silu_mul(g, u, shared_act_f16) and the shared expert's gate input larch_gemm(h, gate_inp_f16, NULL,
- * shared_gate_f16, 1, 0) (gate_inp_f16: f16 [1, d]; shared_gate_f16: f16 [rows, 1]). Both gemms are replaced. */
+ * shared_gate_f16, 1, 0) (gate_inp_f16: f16 [1, d]; shared_gate_f16: f16 [rows, 1]). Both gemms are replaced.
+ * ABI 6: x_f32 and norm_w may both be NULL: h_f16 is then the block's input, read and not written, and no norm
+ * runs (a hyper-connected model's larch_hc_mix makes the input). */
 larch_status larch_fused_moe_in(larch_stream*, const larch_tensor* x_f32, const larch_tensor* norm_w, float eps,
                                   const larch_tensor* h_f16, const larch_tensor* router_f16,
                                   const larch_tensor* logits_f32, const larch_tensor* ids_i32,
@@ -618,7 +622,65 @@ larch_status larch_fused_attn_in(larch_stream*, const larch_tensor* q_in_f16, co
 larch_status larch_draft_conv(larch_stream*, const larch_tensor* x_f16, const larch_tensor* dyn_f32,
                                 const larch_tensor* base_f32, uint32_t stage, const larch_tensor* out);
 
-/* ABI 6: Inkling 2 (inkling2_loop, llama.cpp's src/models/inkling2.cpp and inkling2-loop.cpp). The CPU devices have
+/* ABI 6: Qwen 4 (llama.cpp's qwen4exp). A hyper-connected model keeps hc residual streams a row, f32 [rows, hc, d]
+ * seen as [rows, hc d], and mixes them into each block's input and back from its output. A GPU backend may lack
+ * these entries and answer a valid call UNSUPPORTED. */
+
+/* llama.cpp's grouped rmsnorm: each stream normed on its own, out[r, s] = x[r, s] / sqrt(mean(x[r, s]^2) + eps) *
+ * w[s]. x: f32 [rows, hc d]. w: f32 [hc, d]. out: f16 [rows, hc d]. */
+larch_status larch_hc_norm(larch_stream*, const larch_tensor* x, const larch_tensor* w, float eps,
+                             const larch_tensor* out);
+/* out = silu(x) = x / (1 + e^-x). x, out: f16 [rows, n]; out may be x itself (same buffer, offset and strides). */
+larch_status larch_silu(larch_stream*, const larch_tensor* x, const larch_tensor* out);
+/* The streams' gated mix: out[r] = sum over s ascending of xn[r, s] * sigmoid(gate[r, s]), in f32, rounded once.
+ * xn, gate: f16 [rows, hc d], d = out's width. out: f16 [rows, d]. */
+larch_status larch_hc_mix(larch_stream*, const larch_tensor* xn, const larch_tensor* gate, const larch_tensor* out);
+/* The streams' update, in place: x[r, s] += 2 sigmoid(inject[r, s]) y[r] per stream s, in f32. x: f32 [rows, hc d].
+ * y: f16 [rows, d]. inject: f16 or f32 [rows, hc]. */
+larch_status larch_hc_post(larch_stream*, const larch_tensor* x, const larch_tensor* y, const larch_tensor* inject);
+/* Qwen 4's n-gram embedding gate on the streams x (f32 [rows, hc d]), in place. Per row r and stream s, in f32:
+ * k = rmsnorm(key[r, s]) wk[s] and q = rmsnorm(x[r, s]) wq[s] (eps each), t = sum(k q) / sqrt(d),
+ * g = sigmoid(sgn(t) sqrt(max(|t|, 1e-6))) and v = g value[r]; then conv_in[r, s] = rmsnorm(v) wc[s] and
+ * x[r, s] += v. key: f16 [rows, hc d]. value: f16 [rows, d]. wk, wq, wc: f32 [hc, d]. conv_in: f16 [rows, hc d]. */
+larch_status larch_ple_gate(larch_stream*, const larch_tensor* x, const larch_tensor* key, const larch_tensor* value,
+                              const larch_tensor* wk, const larch_tensor* wq, const larch_tensor* wc, float eps,
+                              const larch_tensor* conv_in);
+
+/* Qwen 4's sparse attention (QSA). Its index cache is a larch_kv_pool on the attention pool's blocks (the same
+ * n_blocks, block_tokens and block table), f16, whose rows hold n_kv_heads heads of the indexer's head_dim: a layer
+ * keeps its keys in head `head`, so the index of several layers shares a row (an engine keeps it in extra layers of
+ * the attention pool itself, which then moves, saves and shares it with the attention's). In that head, k holds each
+ * position's raw indexer key and v, at the last slot of each block of `block` positions, that block's pooled key.
+ * block_tokens must be a multiple of block, so a block's slots are consecutive and slot s ends one exactly when
+ * s % block == block - 1.
+ *
+ * larch_qsa_write: per row r whose slots_i32[r] (i32 [rows]) is >= 0, k of the head at that slot = raw[r]; with
+ * pooled, at the rows whose slot ends a block, v of the head = pooled[r]. raw, pooled: f16 [rows, 1, head_dim], either
+ * NULL.
+ * larch_qsa_pool: out[r] = rmsnorm(mean over j ascending of k of the head at slot s - block + 1 + j) * w, in f32,
+ * rounded once, at a row whose slot s ends a block; zeros at every other row. w: f32 [head_dim]. out: f16 [rows, 1,
+ * head_dim], which the caller ropes to the block's first position and stores with larch_qsa_write. */
+larch_status larch_qsa_write(larch_stream*, const larch_kv_pool* index, uint32_t head, uint32_t block,
+                               const larch_tensor* raw_or_null, const larch_tensor* pooled_or_null,
+                               const larch_tensor* slots_i32);
+larch_status larch_qsa_pool(larch_stream*, const larch_kv_pool* index, uint32_t head, uint32_t block,
+                              const larch_tensor* slots_i32, const larch_tensor* w, float eps, const larch_tensor* out);
+/* Attention over the pool (larch_attn's q, pool, scale and out, without mask, sinks or window), each row keeping only
+ * some positions. Row r sits at position p: with q_start_pos_or_null, rows as larch_attn's spans (p = q_start_pos[s] +
+ * j, lens = q_lens, i32 [seqs], block table row s); without it, one row a sequence as larch_attn_decode's (lens =
+ * seq_lens, i32 [rows], p = seq_lens[r] - 1, 0 = padding, whose output is zero). With nb = (p + 1) / block complete
+ * blocks, the row attends to every position <= p when nb <= top_blocks; else to the top_blocks blocks b < nb of
+ * highest score, ties to the lower b, then to positions nb block .. p, all in ascending order. score(b) = sum over the
+ * indexer heads h, in order, of max(0, iq[r, h] . v of the index's head `head` at b's last position) / sqrt(index
+ * head_dim), f32, each term weighted before it is added (llama.cpp's lightning indexer with every head weight that
+ * scale). iq: f16 [rows, index heads, index head_dim], normed and roped; every complete block's pooled key must
+ * already be in the index pool. */
+larch_status larch_qsa_attn(larch_stream*, const larch_tensor* q, const larch_tensor* iq, const larch_kv_pool* pool,
+                              const larch_kv_pool* index, uint32_t head, const larch_tensor* block_table_i32,
+                              const larch_tensor* q_start_pos_or_null, const larch_tensor* lens_i32, uint32_t block,
+                              uint32_t top_blocks, float scale, const larch_tensor* out);
+
+/* ABI 7: Inkling 2 (inkling2_loop, llama.cpp's src/models/inkling2.cpp and inkling2-loop.cpp). The CPU devices have
  * them all; a GPU backend may lack any and answer a valid call UNSUPPORTED. Each states its f32 steps in ggml's order,
  * which the CPU reference keeps (its sums in double). */
 

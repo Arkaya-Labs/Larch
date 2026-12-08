@@ -24,7 +24,7 @@ const FAULT_EXIT: i32 = 3;
 pub const READY_LINE: &str = "larch: ready";
 
 /// Set by `run` for its child: the address of the supervisor's guard listener.
-const ADDR_VAR: &str = "LARCH_SUPERVISOR_ADDR";
+pub(crate) const ADDR_VAR: &str = "LARCH_SUPERVISOR_ADDR";
 /// How long a child waits to reach its supervisor's guard before giving up.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -62,19 +62,20 @@ fn next_delay(
 }
 
 /// What `run` waits on while a child runs.
-enum Event {
+pub(crate) enum Event {
     /// The child printed `READY_LINE`, this long after its spawn.
     Ready(Duration),
     /// The child exited: its status, and the wall-clock time and instant when `wait()` returned.
     Exited(io::Result<ExitStatus>, SystemTime, Instant),
 }
 
-/// Copies the child's stderr to ours and sends `Event::Ready` on the first `READY_LINE`; returns
-/// its last non-empty line.
-fn tee_stderr(
+/// Copies the child's stderr to ours, or to `log` once it is ready when given, and sends
+/// `Event::Ready` on the first `READY_LINE`; returns its last non-empty line.
+pub(crate) fn tee_stderr(
     stderr: ChildStderr,
     start: Instant,
     ready_tx: &mpsc::Sender<Event>,
+    mut log: Option<std::fs::File>,
 ) -> Option<String> {
     let (mut last, mut ready) = (None, false);
     let (mut reader, mut line, mut ours) = (BufReader::new(stderr), Vec::new(), io::stderr());
@@ -85,8 +86,12 @@ fn tee_stderr(
         .read_until(b'\n', &mut line)
         .is_ok_and(|n| n > 0)
     {
-        // Our own stderr failing must not stop us draining the child's, or the child blocks on it.
-        let _ = ours.write_all(&line);
+        // Our own stderr (or the log) failing must not stop us draining the child's, or the child
+        // blocks on it.
+        let _ = match &mut log {
+            Some(log) if ready => log.write_all(&line),
+            _ => ours.write_all(&line),
+        };
         let text = String::from_utf8_lossy(&line);
         let text = text.trim();
         if !text.is_empty() {
@@ -285,7 +290,7 @@ pub fn run(command: &[OsString], log: &mut impl Write) -> Result<()> {
         let (tx, events) = mpsc::channel();
         let (tee_tx, tee) = mpsc::channel();
         let ready_tx = tx.clone();
-        thread::spawn(move || tee_tx.send(tee_stderr(stderr, start, &ready_tx)));
+        thread::spawn(move || tee_tx.send(tee_stderr(stderr, start, &ready_tx, None)));
         // Timed here, so neither our log writes nor the cleanup below delay it, and the next
         // child's recovery_ms leaves none of the downtime out.
         thread::spawn(move || {
@@ -356,6 +361,29 @@ pub fn run(command: &[OsString], log: &mut impl Write) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With a log, the lines after the ready line go there instead of our stderr.
+    #[cfg(unix)]
+    #[test]
+    fn a_log_takes_the_lines_after_ready() {
+        let path = std::env::temp_dir().join(format!("larch-tee-{}.log", process::id()));
+        let mut child = Command::new("sh")
+            .args([
+                "-c",
+                "echo loading >&2; echo 'larch: ready' >&2; echo serving >&2",
+            ])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (tx, ready) = mpsc::channel();
+        let log = std::fs::File::create(&path).unwrap();
+        let last = tee_stderr(child.stderr.take().unwrap(), Instant::now(), &tx, Some(log));
+        child.wait().unwrap();
+        assert!(matches!(ready.try_recv(), Ok(Event::Ready(_))));
+        assert_eq!(last.as_deref(), Some("serving"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "serving\n");
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn backoff_steps_then_caps_then_resets_after_a_healthy_run() {

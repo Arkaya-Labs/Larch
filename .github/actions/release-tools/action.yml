@@ -45,7 +45,7 @@ runs:
       run: |
         $ErrorActionPreference = 'Stop'
         $zip = Join-Path $env:RUNNER_TEMP zstd-v1.5.7-win64.zip
-        Invoke-WebRequest https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-v1.5.7-win64.zip -OutFile $zip
+        Invoke-WebRequest https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-v1.5.7-win64.zip -OutFile $zip -MaximumRetryCount 5 -RetryIntervalSec 15
         if ((Get-FileHash $zip -Algorithm SHA256).Hash -ine 'acb4e8111511749dc7a3ebedca9b04190e37a17afeb73f55d4425dbf0b90fad9') { throw 'zstd tool checksum mismatch' }
         $dir = Join-Path $env:RUNNER_TEMP zstd-1.5.7
         Expand-Archive $zip $dir -Force

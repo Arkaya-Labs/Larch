@@ -704,6 +704,71 @@ larch_status larch_softcap(larch_stream* s, const larch_tensor* x_f32, float cap
   VV_FORWARD(s, softcap, s, x_f32, cap, out);
 }
 
+larch_status larch_hc_norm(larch_stream* s, const larch_tensor* x, const larch_tensor* w, float eps,
+                             const larch_tensor* out) {
+  if (s && !s->ops->hc_norm)
+    return unsupported("hc_norm", s, NO_OP, [&](const cpu::sizer& b) { cpu::check_hc_norm(b, x, w, out); });
+  VV_FORWARD(s, hc_norm, s, x, w, eps, out);
+}
+
+larch_status larch_silu(larch_stream* s, const larch_tensor* x, const larch_tensor* out) {
+  if (s && !s->ops->silu)
+    return unsupported("silu", s, NO_OP, [&](const cpu::sizer& b) { cpu::check_silu(b, x, out); });
+  VV_FORWARD(s, silu, s, x, out);
+}
+
+larch_status larch_hc_mix(larch_stream* s, const larch_tensor* xn, const larch_tensor* gate, const larch_tensor* out) {
+  if (s && !s->ops->hc_mix)
+    return unsupported("hc_mix", s, NO_OP, [&](const cpu::sizer& b) { cpu::check_hc_mix(b, xn, gate, out); });
+  VV_FORWARD(s, hc_mix, s, xn, gate, out);
+}
+
+larch_status larch_hc_post(larch_stream* s, const larch_tensor* x, const larch_tensor* y, const larch_tensor* inject) {
+  if (s && !s->ops->hc_post)
+    return unsupported("hc_post", s, NO_OP, [&](const cpu::sizer& b) { cpu::check_hc_post(b, x, y, inject); });
+  VV_FORWARD(s, hc_post, s, x, y, inject);
+}
+
+larch_status larch_ple_gate(larch_stream* s, const larch_tensor* x, const larch_tensor* key, const larch_tensor* value,
+                              const larch_tensor* wk, const larch_tensor* wq, const larch_tensor* wc, float eps,
+                              const larch_tensor* conv_in) {
+  if (s && !s->ops->ple_gate)
+    return unsupported("ple_gate", s, NO_OP,
+                       [&](const cpu::sizer& b) { cpu::check_ple_gate(b, x, key, value, wk, wq, wc, conv_in); });
+  VV_FORWARD(s, ple_gate, s, x, key, value, wk, wq, wc, eps, conv_in);
+}
+
+larch_status larch_qsa_write(larch_stream* s, const larch_kv_pool* index, uint32_t head, uint32_t block,
+                               const larch_tensor* raw_or_null, const larch_tensor* pooled_or_null,
+                               const larch_tensor* slots_i32) {
+  if (s && (!s->ops->qsa_write || no_pages(s, index)))
+    return unsupported("qsa_write", s, s->ops->qsa_write ? NO_PAGES : NO_OP, [&](const cpu::sizer& b) {
+      cpu::check_qsa_write(b, index, head, block, raw_or_null, pooled_or_null, slots_i32);
+    });
+  VV_FORWARD(s, qsa_write, s, index, head, block, raw_or_null, pooled_or_null, slots_i32);
+}
+
+larch_status larch_qsa_pool(larch_stream* s, const larch_kv_pool* index, uint32_t head, uint32_t block,
+                              const larch_tensor* slots_i32, const larch_tensor* w, float eps, const larch_tensor* out) {
+  if (s && (!s->ops->qsa_pool || no_pages(s, index)))
+    return unsupported("qsa_pool", s, s->ops->qsa_pool ? NO_PAGES : NO_OP,
+                       [&](const cpu::sizer& b) { cpu::check_qsa_pool(b, index, head, block, slots_i32, w, out); });
+  VV_FORWARD(s, qsa_pool, s, index, head, block, slots_i32, w, eps, out);
+}
+
+larch_status larch_qsa_attn(larch_stream* s, const larch_tensor* q, const larch_tensor* iq, const larch_kv_pool* pool,
+                              const larch_kv_pool* index, uint32_t head, const larch_tensor* block_table_i32,
+                              const larch_tensor* q_start_pos_or_null, const larch_tensor* lens_i32, uint32_t block,
+                              uint32_t top_blocks, float scale, const larch_tensor* out) {
+  if (s && (!s->ops->qsa_attn || no_pages(s, pool) || no_pages(s, index)))
+    return unsupported("qsa_attn", s, s->ops->qsa_attn ? NO_PAGES : NO_OP, [&](const cpu::sizer& b) {
+      cpu::check_qsa_attn(b, q, iq, pool, index, head, block_table_i32, q_start_pos_or_null, lens_i32, block,
+                          top_blocks, out);
+    });
+  VV_FORWARD(s, qsa_attn, s, q, iq, pool, index, head, block_table_i32, q_start_pos_or_null, lens_i32, block,
+             top_blocks, scale, out);
+}
+
 extern "C" {
 int vv_fault_quant_i8_probe = 0;
 }

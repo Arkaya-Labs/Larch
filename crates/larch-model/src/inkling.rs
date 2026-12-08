@@ -29,7 +29,7 @@ use larch_kernels::{Buffer, ConvState, DType, Device, KError, KvPool, Mmap, Stre
 use larch_records::LoadError;
 
 use crate::gguf::{self, Gguf, Value, code};
-use crate::transformer::{PAGE, wrap_halves};
+use crate::transformer::{PAGE, wrap_map};
 use crate::{Arch, Model, ModelConfig, RopeCfg, StateBatch, StepBatch, Taps};
 
 /// llama.cpp's limit on cache slots (`LLAMA_MAX_LAYERS`), which bounds the visits.
@@ -297,6 +297,7 @@ impl InklingCfg {
             qkv_bias: false,
             qk_norm: false,
             tie_embeddings: false,
+            hc: 1,
         }
     }
 }
@@ -561,15 +562,9 @@ impl Inkling {
             (spans.iter().map(|t| t.1.div_ceil(PAGE) * PAGE).max()).map_or(len, |e| e.min(len));
         let wrap = match Mmap::map(f.get_ref()) {
             Ok(map) if map.bytes() == len && g.data_offset.is_multiple_of(32) => {
-                match Buffer::wrap_host(dev, &map, 0..end) {
-                    Ok(b) => Some((map, b, None)),
-                    Err(KError::Oom) => {
-                        let halves = wrap_halves(dev, &map, spans, end)?;
-                        halves.map(|(lo, hi, at)| (map, lo, Some((hi, at))))
-                    }
-                    Err(KError::Unsupported) => None,
-                    Err(e) => return Err(backend(e)),
-                }
+                // No gap: one wrap, or past the limit two that meet at a tensor.
+                let wraps = wrap_map(dev, &map, &spans, end, None)?;
+                wraps.map(|(lo, hi)| (map, lo, hi.into_iter().next()))
             }
             _ => None,
         };
