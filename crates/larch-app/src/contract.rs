@@ -43,13 +43,21 @@
 //! may call its read tools), `mcp_test(id) -> Vec<McpToolInfo>` (connects
 //! if it is not), `mcp_sign_in(id) -> McpSignIn` (a remote server behind OAuth: the page to open;
 //! the rest ends in `mcp:status`), `mcp_sign_in_finish(id, url)` (the address the browser ended on,
-//! when its return could not reach this computer), `mcp_sign_out(id)`. Every command returns `Result<_, String>`; the error is shown to the user as it is.
+//! when its return could not reach this computer), `mcp_sign_out(id)`,
+//! `dashboard_sources() -> Vec<DashboardSource>`, `dashboard_add_folder(path) ->
+//! Vec<DashboardSource>`, `dashboard_add_mail(path) -> Vec<DashboardSource>` (an `.eml` or `.mbox`
+//! file), `dashboard_remove_source(id) -> Vec<DashboardSource>` (its entries go at once; refused
+//! while a refresh runs), `dashboard_refresh()` (one background job on the loaded model, ending in
+//! `dashboard:refresh` `done` or `failed`), `dashboard_cancel()`, `dashboard_summary(month) ->
+//! Summary` (larch-agent's ledger), `dashboard_entry_sources(ids) -> Vec<Source>`. Every command
+//! returns `Result<_, String>`; the error is shown to the user as it is.
 //!
 //! Events: `chat:<id>` carries [`ChatEvent`], `engine:sample` [`EngineSample`] (about 4 a second),
 //! `engine:config` [`ConfigChange`], `engine:failed` [`Failed`], `engine:health` [`Health`] (on every
 //! change), `download:progress` [`DownloadProgress`], `download:done` [`DownloadDone`],
 //! `download:failed` [`DownloadFailed`], `code:allowed` [`FolderAllowed`] (on every save of a folder's allowances), `mcp:status`
-//! [`McpChanged`] (a server connected, failed or was turned off).
+//! [`McpChanged`] (a server connected, failed or was turned off), `dashboard:refresh`
+//! [`DashboardRefresh`] (a refresh's progress, then its end).
 
 use serde::{Deserialize, Serialize};
 
@@ -941,4 +949,92 @@ pub struct McpSearch {
 #[serde(rename_all = "camelCase")]
 pub struct McpChanged {
     pub id: String,
+}
+
+/// A folder or mail file the dashboard reads (`dashboard_sources`):
+/// `{"id":"3f9a…","kind":"folder","path":"/home/a/Statements"}`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardSource {
+    /// The first 16 hex digits of the SHA-256 of its kind and path: the same path added again is
+    /// the same source.
+    pub id: String,
+    /// What it is.
+    pub kind: DashboardSourceKind,
+    /// Its real path, as it was added.
+    pub path: String,
+}
+
+/// What a dashboard source is: `"folder"` (its `.pdf`, `.md` and `.txt` files, as ask-docs reads
+/// a folder) or `"mail"` (an `.eml` or `.mbox` file).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DashboardSourceKind {
+    /// A folder.
+    Folder,
+    /// A mail file.
+    Mail,
+}
+
+/// How far a dashboard refresh got, counted from its start.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardProgress {
+    /// Sources gone through, of `sources_total`.
+    pub sources_done: usize,
+    /// Sources the refresh goes through: those added when it started.
+    pub sources_total: usize,
+    /// Documents read and stored, new or changed since they were last read.
+    pub documents_read: usize,
+    /// Documents that could not be read (a scan, a chunk the model gave no list for), stored
+    /// with why; the next refresh reads them again.
+    pub documents_failed: usize,
+    /// Documents unchanged since they were last read, which no model read again.
+    pub documents_unchanged: usize,
+    /// Entries kept from the documents read.
+    pub kept: usize,
+    /// Entries the model reported and Rust did not keep.
+    pub dropped: usize,
+}
+
+/// A source a refresh could not go through whole: what was stored of it before stays.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardProblem {
+    /// The source's id (`DashboardSource::id`).
+    pub source: String,
+    /// Why, in words the page shows.
+    pub reason: String,
+}
+
+/// `dashboard:refresh`, tagged by `state`: `{"state":"progress","sourcesDone":1,…}` after each
+/// batch of documents and each source, then one `done` or `failed`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    tag = "state"
+)]
+pub enum DashboardRefresh {
+    /// How far it got.
+    Progress(DashboardProgress),
+    /// It went through every source; `dashboard_summary` shows what it stored.
+    Done {
+        /// The counts at the end.
+        #[serde(flatten)]
+        progress: DashboardProgress,
+        /// Sources it could not go through whole.
+        problems: Vec<DashboardProblem>,
+    },
+    /// It stopped: what it stored before stays. `cancelled` when `dashboard_cancel` or a model
+    /// change stopped it.
+    Failed {
+        /// Why, in words the page shows.
+        message: String,
+        /// Stopped on purpose.
+        cancelled: bool,
+        /// The counts when it stopped.
+        #[serde(flatten)]
+        progress: DashboardProgress,
+    },
 }
