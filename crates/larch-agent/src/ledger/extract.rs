@@ -38,7 +38,8 @@ exactly as the line writes it, with its currency sign or code and nothing else (
 as \"a month\" or \"per year\" after it), and with no plus or minus sign unless it is a refund, \
 which is negative; date, the day the line or the \
 excerpt dates it, as YYYY-MM-DD; due, the day a bill is due or a plan renews, as YYYY-MM-DD, or \
-null; category, one of housing, utilities, food, transport, insurance, health, subscriptions, \
+null; category, one of housing (rent, a mortgage), utilities (power, water, gas, internet, \
+phone), food, transport, insurance, health, subscriptions (streaming, software, memberships), \
 income or other. List only money paid, received or asked for: a statement gives one entry per \
 transaction line, and none for its balances or totals; a receipt or invoice gives one entry, the \
 total paid or charged, and none for its items, subtotal, tax, tip or fees; a bill gives one \

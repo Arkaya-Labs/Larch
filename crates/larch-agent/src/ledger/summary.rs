@@ -4,7 +4,9 @@
 //!
 //! - **One charge seen twice.** Two entries are one, counted once, when they come from different
 //!   sources, are of one class (spending: a charge or a subscription; income; a bill due; a
-//!   renewal), name the same payee (`payee_key`: letters and digits, case aside), have the same
+//!   renewal), name the same payee (`same_payee`: by `payee_key`, letters and digits, case aside,
+//!   one name being the other or the other with words after it, as a bank line's "Tallowbrook
+//!   Analytics" and the pay slip's "TALLOWBROOK ANALYTICS INC."), have the same
 //!   amount, and are dated at most `SAME_WITHIN_DAYS` days apart. Taken by date, an entry joins
 //!   the earliest group whose first entry it matches; a group holds at most one entry of each
 //!   source, so two equal charges in one statement stay two. A group is dated, categorized and
@@ -18,7 +20,9 @@
 //!   `SUBSCRIPTION_MONTHS` months that end with the month's end, are a subscription when in at
 //!   least `RECURRING_IN` of the last `RECURRING_MONTHS` months (the month and the ones before
 //!   it) the payee has exactly one group, and two of those, in the same currency, are within
-//!   `TOLERANCE_PERCENT` of the larger; its cadence is then monthly. They are one too when any of
+//!   `TOLERANCE_PERCENT` of the larger, and its latest is no regular bill (`BILL_CATEGORIES`:
+//!   rent, utilities and insurance, which `bills` lists); its cadence is then monthly. They are
+//!   one too when any of
 //!   their entries is of kind `Subscription`; its cadence is then that of the shortest gap
 //!   between two of the groups (`cadence`), or none. A row has the latest group's payee, amount
 //!   and date, and the ids of all the payee's groups in those months.
@@ -121,6 +125,21 @@ impl Group<'_> {
     }
 }
 
+/// Spending in these categories that comes back every month is a bill, not a subscription.
+const BILL_CATEGORIES: [Category; 3] =
+    [Category::Housing, Category::Utilities, Category::Insurance];
+
+/// Whether two `payee_key`s name one payee in one payment: the same, or one is the other with
+/// words after it ("tallowbrook analytics" and "tallowbrook analytics inc"). Only the "seen
+/// twice" rule uses it, where the amount, the days and the sources already have to agree.
+fn same_payee(a: &str, b: &str) -> bool {
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    long == short
+        || long
+            .strip_prefix(short)
+            .is_some_and(|rest| rest.starts_with(' '))
+}
+
 /// `payee` as payees compare: its runs of letters and digits, lower-cased, one space between
 /// them. "LARKSPUR LANE RENTALS" and "Larkspur Lane Rentals." are one payee; "Larkspur Lane
 /// Rentals, LLC" is another.
@@ -147,7 +166,7 @@ fn groups(entries: &[Entry]) -> Vec<Group<'_>> {
         let start = groups.partition_point(|g| g.date() < from);
         let same = groups[start..].iter_mut().find(|g| {
             class(g.first().kind) == class(e.kind)
-                && g.key == key
+                && same_payee(&g.key, &key)
                 && g.amount() == e.amount
                 && g.members.iter().all(|m| m.source.origin != e.source.origin)
         });
@@ -252,7 +271,9 @@ fn recurring(gs: &[&Group], first: NaiveDate) -> Option<(Subscription, Option<Pr
         .filter(|gs| gs.len() == 1)
         .map(|gs| gs[0].amount())
         .collect();
-    let charged = singles.len() >= RECURRING_IN
+    let bill = BILL_CATEGORIES.contains(&latest.first().category);
+    let charged = !bill
+        && singles.len() >= RECURRING_IN
         && singles.iter().enumerate().any(|(i, a)| {
             singles[i + 1..]
                 .iter()

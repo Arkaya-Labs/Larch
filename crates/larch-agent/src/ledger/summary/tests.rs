@@ -300,6 +300,22 @@ fn one_charge_in_two_sources_counts_once() {
             usd(901),
         ),
         (
+            "a receipt that names the payee with Inc. after it is the same charge",
+            vec![
+                statement(c, "Tinderwick Hardware", usd(9_091), 14),
+                receipt(c, "TINDERWICK HARDWARE, INC.", usd(9_091), 14),
+            ],
+            usd(9_091),
+        ),
+        (
+            "a name that only starts the same is another payee",
+            vec![
+                statement(c, "Corner Grocer", usd(450), 7),
+                receipt(c, "Corner Grocery", usd(450), 7),
+            ],
+            usd(900),
+        ),
+        (
             "another payee is another charge",
             vec![
                 statement(c, "Corner Grocer", usd(450), 7),
@@ -386,6 +402,18 @@ fn subscriptions_and_their_price_changes() {
                 Some(Cadence::Monthly),
                 day(2026, 10, 5),
             )],
+            changes: vec![],
+        },
+        Case {
+            name: "rent every month is a bill, not a subscription",
+            entries: [8, 9, 10]
+                .map(|m| Entry {
+                    category: Category::Housing,
+                    ..charge("Larkspur Lane Rentals", usd(185_000), day(2026, m, 1))
+                })
+                .to_vec(),
+            month: oct,
+            rows: vec![],
             changes: vec![],
         },
         Case {
