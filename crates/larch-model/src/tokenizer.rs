@@ -769,8 +769,8 @@ fn gpt4o_split(text: &str) -> Vec<&str> {
                 return j + k + l + suffix(j + k + l);
             }
         }
-        // \p{N}{1,3}
-        let digits = run(i, &|i| is(i, &number)).min(3);
+        // \p{N}{1,3}, scanning no further: a whole run's scan per match is quadratic in its length.
+        let digits = (i..i + 3).take_while(|&j| is(j, &number)).count();
         if digits > 0 {
             return i + digits;
         }
@@ -895,4 +895,22 @@ fn overlap(text: &str, stop: &str) -> usize {
                 .starts_with(&text.as_bytes()[text.len() - k..])
         })
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::gpt4o_split;
+
+    /// A long digit run splits in threes, in time linear in its length (a whole-run scan per
+    /// match took about 14 s for these 300,000 digits in a release build).
+    #[test]
+    fn gpt4o_digits_split_in_threes_linearly() {
+        let digits = "1234567890".repeat(30_000);
+        let start = std::time::Instant::now();
+        let pieces = gpt4o_split(&digits);
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(pieces.len(), 100_000);
+        assert!(pieces.iter().all(|p| p.len() == 3));
+        assert_eq!(pieces.concat(), digits);
+    }
 }
