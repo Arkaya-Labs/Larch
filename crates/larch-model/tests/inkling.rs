@@ -323,6 +323,8 @@ fn malformed_keys_are_refused() {
             Some(Value::Arr(vec![Value::Bool(true); 5])),
         ),
         ("attention.relative_extent", None),
+        ("embedding_length", Some(Value::U32(0))), // would leave the other counts unbounded
+        ("attention.head_count", Some(Value::U32(0))),
     ] {
         assert_eq!(with(&k(key), val), bad, "{key}");
     }

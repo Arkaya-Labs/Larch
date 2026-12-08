@@ -218,7 +218,7 @@ pub static REGISTRY: &[KnobSpec] = {
         knob!(TOP_K_DEFAULT,          "top_k_default",          U32,  Count,    0..=64,       default 40,   step 1,  RequestScoped,  QualityAffecting,       ALL),
         knob!(REPEAT_PENALTY_DEFAULT, "repeat_penalty_default", F32,  None,     1..=2,        default 1,    step 0,  RequestScoped,  QualityAffecting,       ALL),
         knob!(KV_POOL_FRACTION,       "kv_pool_fraction",       F32,  Ratio,    0.30..=0.95,  default 0.85, step 0,  ModelReload,    ResourceOrAvailability, ALL),
-        knob!(MAX_CONTEXT,            "max_context",            U32,  Tokens,   512..=131072, default 8192, step 1,  ModelReload,    ResourceOrAvailability, ALL),
+        knob!(MAX_CONTEXT,            "max_context",            U32,  Tokens,   512..=1048576, default 8192, step 1,  ModelReload,    ResourceOrAvailability, ALL),
         knob!(DEVICE,                 "device",                 U32,  None,     0..=63,       default 0,    step 1,  ProcessRestart, ResourceOrAvailability, ALL),
     ]
 };

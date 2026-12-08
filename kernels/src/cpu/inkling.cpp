@@ -1,4 +1,4 @@
-// CPU reference of larch.h's Inkling 2 entries (ABI 6), in llama.cpp's math (src/models/inkling2.cpp,
+// CPU reference of larch.h's Inkling 2 entries (ABI 7), in llama.cpp's math (src/models/inkling2.cpp,
 // inkling2-loop.cpp and build_moe_ffn's sigmoid gating and SITU): the f32 steps in ggml's order, sums and dot
 // products in double. attn_rel is in ops.cpp, beside attn.
 #include <algorithm>

@@ -199,7 +199,7 @@ struct vv_ops {
                                  const larch_tensor* gate) = nullptr;
   larch_status (*draft_conv)(larch_stream*, const larch_tensor* x, const larch_tensor* dyn,
                               const larch_tensor* base, uint32_t stage, const larch_tensor* out) = nullptr;
-  // ABI 6, Inkling 2: null answers UNSUPPORTED after the shared checks, as above.
+  // ABI 7, Inkling 2: null answers UNSUPPORTED after the shared checks, as above.
   larch_status (*short_conv)(larch_stream*, const larch_tensor* x, const larch_tensor* w, const larch_tensor* dyn,
                               const larch_tensor* residual, const larch_conv_state* state, uint32_t offset,
                               const larch_tensor* slots_i32, const larch_tensor* q_lens_i32,
@@ -221,6 +221,26 @@ struct vv_ops {
                             const larch_tensor* rel_w, const larch_tensor* sink, uint32_t window, uint32_t splits,
                             float scale, const larch_tensor* out) = nullptr;
   larch_status (*softcap)(larch_stream*, const larch_tensor* x, float cap, const larch_tensor* out) = nullptr;
+  // ABI 6, Qwen 4.
+  larch_status (*hc_norm)(larch_stream*, const larch_tensor* x, const larch_tensor* w, float eps,
+                           const larch_tensor* out) = nullptr;
+  larch_status (*silu)(larch_stream*, const larch_tensor* x, const larch_tensor* out) = nullptr;
+  larch_status (*hc_mix)(larch_stream*, const larch_tensor* xn, const larch_tensor* gate,
+                          const larch_tensor* out) = nullptr;
+  larch_status (*hc_post)(larch_stream*, const larch_tensor* x, const larch_tensor* y,
+                           const larch_tensor* inject) = nullptr;
+  larch_status (*ple_gate)(larch_stream*, const larch_tensor* x, const larch_tensor* key, const larch_tensor* value,
+                            const larch_tensor* wk, const larch_tensor* wq, const larch_tensor* wc, float eps,
+                            const larch_tensor* conv_in) = nullptr;
+  larch_status (*qsa_write)(larch_stream*, const larch_kv_pool* index, uint32_t head, uint32_t block,
+                             const larch_tensor* raw, const larch_tensor* pooled, const larch_tensor* slots) = nullptr;
+  larch_status (*qsa_pool)(larch_stream*, const larch_kv_pool* index, uint32_t head, uint32_t block,
+                            const larch_tensor* slots, const larch_tensor* w, float eps,
+                            const larch_tensor* out) = nullptr;
+  larch_status (*qsa_attn)(larch_stream*, const larch_tensor* q, const larch_tensor* iq, const larch_kv_pool* pool,
+                            const larch_kv_pool* index, uint32_t head, const larch_tensor* block_table,
+                            const larch_tensor* q_start_pos, const larch_tensor* lens, uint32_t block,
+                            uint32_t top_blocks, float scale, const larch_tensor* out) = nullptr;
 };
 
 // The debug op's entry (dispatch.cpp): INVALID_ARG for a null handle or while the stream captures,

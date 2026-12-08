@@ -24,6 +24,37 @@ pub mod pipe;
 #[cfg(feature = "kernels")]
 pub const BACKEND: &str = env!("LARCH_BUILT_BACKEND");
 
+/// Ignores the terminal's Ctrl-C in this process from now on, as a shell does while the job it
+/// started holds the terminal. A child started earlier keeps its own handling, but one started
+/// later inherits the ignoring (Unix `SIG_IGN`, the Windows console's flag), so call this after
+/// the spawn.
+pub fn ignore_interrupts() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn signal(signum: std::ffi::c_int, handler: usize) -> usize;
+        }
+        // SIGINT is 2 and SIG_IGN 1 on Linux and macOS alike; SIG_ERR is -1.
+        // SAFETY: SIG_IGN installs no handler, so no code of ours ever runs in a signal context.
+        if unsafe { signal(2, 1) } == usize::MAX {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SetConsoleCtrlHandler(handler: *const std::ffi::c_void, add: i32) -> i32;
+        }
+        // SAFETY: a null handler with TRUE only sets this process's ignore-Ctrl-C flag; nothing
+        // is called back.
+        if unsafe { SetConsoleCtrlHandler(std::ptr::null(), 1) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 /// Ends the process now with `code`, skipping the user-mode teardown `std::process::exit` runs and a
 /// sticky device fault or a TDR can hang (architecture 9.11, #73): the C exit handlers on Unix, every
 /// module's process-detach callback (DLL detach: cuBLAS, the driver's user-mode part) on Windows.

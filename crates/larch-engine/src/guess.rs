@@ -83,10 +83,16 @@ impl Drafter for PromptLookup {
 // drafter shows in a bench.
 pub(crate) const DRAFT_SEATS: usize = 4;
 
-/// The draft seats a load allocates and its fit reserves for a startup `max_batch_seqs`: a live
-/// raise leaves the extra sequences to the scheduler's drafter, so one chat pays for one cache.
-pub(crate) fn draft_seats(max_batch_seqs: u32) -> usize {
-    (max_batch_seqs as usize).clamp(1, DRAFT_SEATS)
+/// The draft seats a load allocates and its fit reserves for a startup `max_batch_seqs` and
+/// [`crate::EngineOptions::guess_chats`] `chats`: only that many sequences check in a step, so a
+/// cache past them would hold context no check reads. A live raise leaves the extra sequences to
+/// the scheduler's drafter, so one chat pays for one cache.
+// ponytail: a seat goes to the first sequence that starts while one is free (or takes the oldest
+// parked one), so of several chats only the first guesses with the drafter when it later decodes
+// alone; hand the seat to the sole decoder (its cache refilled from the prompt) if a bench shows
+// that case.
+pub(crate) fn draft_seats(max_batch_seqs: u32, chats: u32) -> usize {
+    (max_batch_seqs.min(chats) as usize).clamp(1, DRAFT_SEATS)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,6 +138,10 @@ enum Kind {
 pub(crate) struct Draft {
     kind: Kind,
     seats: Vec<Seat>,
+    /// The tokens each seat's cache holds, one a position: a request with no seat whose prompt
+    /// starts with a free or parked seat's (a prefix-cache hit of a session-less chat's next
+    /// turn) takes that seat over ([`Draft::sync`]).
+    held: Vec<Vec<u32>>,
 }
 
 /// MTP guesses a check tries when no cap is asked: llama.cpp's `--draft-max` default.
@@ -174,6 +184,7 @@ impl Draft {
                 d_model: i64::from(d_model),
             },
             seats: vec![Seat::Free; seats],
+            held: vec![Vec::new(); seats],
         })
     }
 
@@ -190,6 +201,7 @@ impl Draft {
         Ok(Draft {
             kind: Kind::Mtp { d, caches },
             seats: vec![Seat::Free; seats],
+            held: vec![Vec::new(); seats],
         })
     }
 
@@ -243,8 +255,9 @@ impl Draft {
     }
 
     /// Request `id`'s seat, its cache cut back to `start`, the first position its step feeds; a
-    /// new seat at position 0, or its session's parked one, else none.
-    fn sync(&mut self, id: u64, session: u64, start: u32) -> Option<usize> {
+    /// new seat at position 0, its session's parked one, or a free or parked seat holding the
+    /// request's first `start` tokens (`seq`, its tokens), else none.
+    fn sync(&mut self, id: u64, session: u64, start: u32, seq: &[u32]) -> Option<usize> {
         let at = self.seat(id).or_else(|| {
             let parked = (session != 0)
                 .then(|| {
@@ -264,7 +277,22 @@ impl Draft {
             // A parked turn's positions are this session's prompt as far as the KV it reuses.
             // ponytail: not checked token by token; a session whose history was edited just
             // guesses worse (a guess never changes output).
-            let i = parked.or_else(|| (start == 0).then(free).flatten())?;
+            // A session-less chat's next turn reuses its prompt's KV from the prefix cache, so
+            // it starts past 0 with no session: the seat whose tokens it continues takes it.
+            let prefix = &seq[..(start as usize).min(seq.len())];
+            let same = || {
+                (start > 0)
+                    .then(|| {
+                        (0..self.seats.len()).find(|&i| {
+                            !matches!(self.seats[i], Seat::Live { .. })
+                                && self.held[i].starts_with(prefix)
+                        })
+                    })
+                    .flatten()
+            };
+            let i = parked
+                .or_else(same)
+                .or_else(|| (start == 0).then(free).flatten())?;
             self.seats[i] = Seat::Live { id, session };
             Some(i)
         })?;
@@ -273,7 +301,9 @@ impl Draft {
             Kind::Dflash { caches, .. } => caches[at].truncate(start),
             Kind::Mtp { caches, .. } => caches[at].truncate(start),
         }
-        if self.len(at) < start {
+        let len = self.len(at);
+        self.held[at].truncate(len as usize);
+        if len < start {
             self.seats[at] = Seat::Free;
             return None;
         }
@@ -281,7 +311,7 @@ impl Draft {
     }
 
     /// Feeds request `id`'s committed rows of the step whose taps [`Self::taps`] described for
-    /// `n` rows: batch rows `rows`, from position `start`, holding `tokens` (the MTP block reads
+    /// `n` rows: batch rows `rows`, from position `start`, of its tokens `seq` (the MTP block reads
     /// them). `untapped`: the step ran without the drafter's taps, so the request loses its seat.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn observe(
@@ -293,18 +323,21 @@ impl Draft {
         start: usize,
         n: usize,
         rows: std::ops::Range<u32>,
-        tokens: &[u32],
+        seq: &[u32],
         untapped: bool,
     ) -> Result<(), KError> {
         if untapped {
             if let Some(i) = self.seat(id) {
                 self.seats[i] = Seat::Free;
+                self.held[i].clear();
             }
             return Ok(());
         }
-        let Some(i) = self.sync(id, session, start as u32) else {
+        let Some(i) = self.sync(id, session, start as u32, seq) else {
             return Ok(());
         };
+        let tokens = &seq[start..start + rows.len()];
+        self.held[i].extend_from_slice(tokens);
         match &mut self.kind {
             Kind::Dflash {
                 d,
@@ -346,6 +379,12 @@ impl Draft {
         }
     }
 
+    /// The seats it holds a cache for (tests).
+    #[cfg(test)]
+    pub(crate) fn seats(&self) -> usize {
+        self.seats.len()
+    }
+
     /// Each seated request and the positions its cache holds (tests).
     #[cfg(test)]
     pub(crate) fn live(&self) -> Vec<(u64, u32)> {
@@ -365,7 +404,7 @@ impl Draft {
             let logits = match &self.kind {
                 Kind::Dflash { d, caches, .. } => {
                     let (embed, head) = model.embed_and_head().expect("a model that embeds");
-                    d.propose(s, &caches[i], &embed, &head, 1, 2).unwrap();
+                    d.propose(s, &caches[i], &embed, &head, 1, &[], 2).unwrap();
                     d.last_logits(s, 2).unwrap()
                 }
                 Kind::Mtp { d, caches } => {
@@ -428,7 +467,8 @@ impl DraftStep<'_> {
                     return;
                 };
                 let n = max.min(d.block() as usize - 1) as u32;
-                d.propose(self.s, &caches[i], &embed, &head, anchor, n)
+                let before = &tokens[..tokens.len() - 1];
+                d.propose(self.s, &caches[i], &embed, &head, anchor, before, n)
             }
             Kind::Mtp { d, caches } => {
                 let Some(t) = self.model.transformer() else {
@@ -481,8 +521,8 @@ const MAX_BACKOFF: u32 = 1024;
 /// What a sequence's acceptance evidence keeps a round: about its last 10 rounds count. A step
 /// without a check leaves it alone; a sequence the pick leaves plain retries by probing.
 const ACCEPT_DECAY: f64 = 0.9;
-/// The highest acceptance one-guess probes can show, every one kept: a probe runs only where
-/// this would flip the pick (11/12 at this decay).
+/// The highest acceptance one-guess probes can show from the default prior, every one kept: a
+/// probe runs only where this would flip the pick (11/12 at this decay).
 pub(crate) const PROBE_TOP: f64 = {
     let kept = 1.0 / (1.0 - ACCEPT_DECAY);
     (kept + 1.0) / (kept + 2.0)
@@ -506,6 +546,8 @@ pub(crate) struct Hits {
     conf: f64,
     judged: f64,
     scored: u32,
+    /// The acceptance before any round ([`Hits::acceptance`]).
+    prior: f64,
 }
 
 impl Default for Hits {
@@ -520,11 +562,24 @@ impl Default for Hits {
             conf: 0.0,
             judged: 0.0,
             scored: 0,
+            prior: 0.5,
         }
     }
 }
 
 impl Hits {
+    /// A record whose acceptance starts at `prior`, the load's so far (the scheduler's record of
+    /// every sequence's rounds): a fixed 1/2 sits below where a check pays once plain steps are
+    /// cheap (the fast Metal checks, 27 Nov), so each new chat decoded plainly until a one-guess
+    /// probe, up to [`EXPLORE`] steps in (22 of 38 steps of a copy-back answer whose checks keep
+    /// 6 of 7 guesses).
+    pub(crate) fn from_prior(prior: f64) -> Hits {
+        Hits {
+            prior,
+            ..Hits::default()
+        }
+    }
+
     /// Whether this decode step may guess; counts a skipped step.
     pub(crate) fn may_guess(&mut self) -> bool {
         if self.skip > 0 {
@@ -563,9 +618,10 @@ impl Hits {
     }
 
     /// The chance its next guess is kept: each round keeps guesses until its first miss, so
-    /// kept / (kept + misses), from a prior of one of each (1/2).
+    /// kept / (kept + misses), from a prior worth two guesses at [`Hits::from_prior`]'s rate (one
+    /// of each by default, 1/2).
     pub(crate) fn acceptance(&self) -> f64 {
-        (self.accepted + 1.0) / (self.accepted + self.missed + 2.0)
+        (self.accepted + 2.0 * self.prior) / (self.accepted + self.missed + 2.0)
     }
 
     /// Records the draft's chance of each guess a round judged (up to its first miss, as

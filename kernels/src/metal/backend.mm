@@ -31,20 +31,26 @@ extern "C" const std::size_t larch_nax_metallib_len;
 
 /// Every kernel of ops.metal as a pipeline, built at open. A per-dtype slot is nil where the op has no
 /// kernel for that dtype; the op's host checks rule those dtypes out first.
-constexpr int DTYPES = LARCH_NVFP4 + 1;  // the per-dtype tables' length: one slot per larch_dtype
+// Per-dtype tables run to LARCH_NVFP4; Q2_K's slot stays nil (no_weights refuses it first).
+constexpr int DTYPES = LARCH_NVFP4 + 1;
 
 struct kernels {
   id<MTLComputePipelineState> embed[DTYPES], dequant[DTYPES], mmvq[DTYPES];
   id<MTLComputePipelineState> mmvq_mm[2][DTYPES];  // up to 8 and up to 16 rows
   id<MTLComputePipelineState> mmvq_ext[2][DTYPES];  // up to 4 and up to 8 rows
   id<MTLComputePipelineState> mmvq1[DTYPES];        // 1 row: Q3_K, Q4_K, Q5_K and Q6_K, nil for the others
-  id<MTLComputePipelineState> mmvq_mma[2][DTYPES];  // up to 8 and up to 16 rows: Q4_K and Q6_K
+  id<MTLComputePipelineState> mmvq_mma[2][DTYPES];  // up to 8 and up to 16 rows: the K-quants
+  // fused_moe_gate_up's per-pair kernels (mmvq_id1 and mmvq_id1n's, both sums then silu_mul's expression):
+  // the K-quants, nil for the others; _n is under 1024 wide, as mmvq_id picks it.
+  id<MTLComputePipelineState> moe_gu[DTYPES], moe_gu_n[DTYPES];
   // mmvq_verify's staged tile at 8, 16 and 32 rows (vv_mmvq_st, staged.metal): Q3_K to Q8_0 on Apple GPU family 10,
   // nil elsewhere
   id<MTLComputePipelineState> mmvq_st[3][DTYPES];
   id<MTLComputePipelineState> gemm_q[2][2][DTYPES];  // [rows > GEMM_Q_M_SMALL][k <= n]; nil: none
   id<MTLComputePipelineState> mmvq_id[DTYPES], mmvq_id_grouped[DTYPES];
   id<MTLComputePipelineState> mmvq_id_mm[2][DTYPES];  // the tensor path's grouped mmvq_id, [64 x 32 tile]
+  // The grouped mmvq_id on NAX fragments under LARCH_METAL_MOE_NAX: Q3_K and Q4_K, nil for the others
+  id<MTLComputePipelineState> mmvq_id_nax[DTYPES];
   id<MTLComputePipelineState> mmvq_id1[DTYPES];  // Q3_K, Q4_K, Q5_K, Q6_K and NVFP4, nil for the others
   id<MTLComputePipelineState> mmvq_id1n[DTYPES];  // the same formats, for experts under 1024 wide
   id<MTLComputePipelineState> attn_flash[3];                 // head_dim up to 64, 128 and 256
@@ -54,11 +60,14 @@ struct kernels {
   id<MTLComputePipelineState> gemm, gemv, gemm_tensor, gemm_tensor_deep, rmsnorm, qk_norm, rope, silu_mul, add, kv_write, attn, attn_split,
       gemm_f32, gemv_f32, gemv_f32_narrow, rmsnorm_f32,  // gemm_ex and rmsnorm_f32 (f32 in and out)
       attn_split_reduce, sp_copy, sp_penalty, sp_part, sp_merge, moe_route, moe_group, moe_gather, moe_reduce,
-      sigmoid_mul, gdn_conv, gdn, gdn1, layernorm, gelu, rope_multi, draft_conv;
+      sigmoid_mul, gdn_conv, gdn, gdn1, layernorm, gelu, rope_multi, draft_conv, attn_in, moe_down_tail;
   // Inkling 2's entries (inkling.metal)
   id<MTLComputePipelineState> short_conv, short_conv_rows, short_conv_state, clip_norm, depth_mix, depth_mix_reg, loop_gate, situ_mul, moe_route_sigmoid, attn_rel,
       attn_rel3, attn_rel_reduce, softcap;
   id<MTLComputePipelineState> attn_full_sg[2], attn_full_nax;  // head_dim 64 and 72; NAX 64, nil without the tensor API
+  // Paged prefill attention on NAX fragments, head_dim exactly 64, 128 and 256 (attn_full_nax.metal); nil without
+  // macOS 26.2 and the tensor API, or with LARCH_METAL_ATTN_NAX=0
+  id<MTLComputePipelineState> attn_paged_nax[3];
   id<MTLComputePipelineState> gdn_chunk[2];  // head_dim 64 and 128; nil when LARCH_METAL_GDN_CHUNK=0
 };
 // How a device's streams feed the GPU, read from the environment at device_open, which rejects a value other
@@ -83,9 +92,16 @@ struct kernels {
 //   at a time on simdgroup matrices (MLX's chunked delta rule); 0 keeps vv_gdn's row-by-row walk, for A/B timing.
 // LARCH_METAL_MOE_NARROW (default 1): mmvq_id at decode and check row counts on experts under 1024 wide takes
 //   vv_mmvq_id1n, which keeps all 32 lanes busy; 0 keeps vv_mmvq_id1, for A/B timing.
+// LARCH_METAL_MOE_NAX (default 1): a prefill's grouped Q3_K and Q4_K mmvq_id under 32 pairs an expert takes
+//   vv_mmvq_id_nax (MLX's affine_gather_qmm_rhs_nax on NAX fragments, macOS 26.2 and the tensor API) instead of
+//   the MPP tiles; 0 keeps them, for A/B timing.
+// LARCH_METAL_ATTN_NAX (default 1): flash prefill at head_dim 64, 128 or 256 takes vv_attn_paged_nax (MLX's NAX
+//   attention over the paged pool, macOS 26.2 and the tensor API); 0 keeps vv_attn_flash, for A/B timing.
+// LARCH_METAL_ATTN_NAX_HM (default 0): 1 launches vv_attn_paged_nax with the q head as grid x (the _hm kernels),
+//   for A/B timing at long contexts.
 struct feed {
   bool concurrent = true, commit = true, profile = false, simd_kernels = true, moe_prefetch = true, gdn_wide = true,
-       moe_narrow = true, gdn_chunk = true;
+       moe_narrow = true, gdn_chunk = true, attn_nax = true, attn_nax_hm = false, moe_nax = true;
 };
 static constexpr uint32_t first_commit = 32, commit_every = 128;
 struct mtl_device : larch_device {
@@ -94,12 +110,14 @@ struct mtl_device : larch_device {
   kernels k;
   bool tensor_gemm;  // gemm uses vv_gemm_tensor (forced, or faster when timed at open)
   feed fed;          // read at open
+  // Every buffer's allocation, on every stream's queue (see resident()); nil when it cannot be made.
+  id<MTLResidencySet> resident = nil;
 };
 struct mtl_buffer : larch_buffer {
   id<MTLBuffer> buf;
   uint64_t bytes;         // what the caller asked for; buf.length may be rounded up to whole pages
   bool readonly = false;  // wrap_host's: the GGUF mapping is read-only, and a GPU write to it is lost
-  id<MTLResidencySet> resident = nil;  // keeps buf resident from allocation on (see resident())
+  id<MTLResidencySet> resident = nil;  // the device's set holding buf (see resident()); nil when none
 };
 struct mtl_stream : larch_stream {
   id<MTLCommandQueue> queue;
@@ -113,6 +131,7 @@ struct mtl_stream : larch_stream {
   id<MTLBuffer> attn_scratch;  // split-K attention's f32 partials, grown on demand; nil before
   id<MTLBuffer> sp_parts;      // sample_prep's partials (vv_sp_part), grown on demand; nil before
   id<MTLBuffer> moe_scratch;   // grouped mmvq_id's pair lists and weighted partials, grown on demand; nil before
+  mtl_buffer fuse{};  // fused_moe_down's two f16 [rows, d] outputs, grown on demand; buf nil before
   id<MTLBuffer> st_parts, st_counters;  // mmvq_verify's K-split parts and per-tile counters (zero between calls); nil before
   id<MTLComputeCommandEncoder> enc;  // open on cb for every dispatch until a blit or commit; nil when none
   // A dequant this stream deferred (see dequant()): w's and out's buffers, offsets and row strides, w's shape and
@@ -164,7 +183,10 @@ static larch_status read_feed(feed* f) {
                                  std::pair{"LARCH_METAL_MOE_PREFETCH", &f->moe_prefetch},
                                  std::pair{"LARCH_METAL_GDN_WIDE", &f->gdn_wide},
                                  std::pair{"LARCH_METAL_MOE_NARROW", &f->moe_narrow},
-                                 std::pair{"LARCH_METAL_GDN_CHUNK", &f->gdn_chunk}}) {
+                                 std::pair{"LARCH_METAL_GDN_CHUNK", &f->gdn_chunk},
+                                 std::pair{"LARCH_METAL_ATTN_NAX", &f->attn_nax},
+                                 std::pair{"LARCH_METAL_ATTN_NAX_HM", &f->attn_nax_hm},
+                                 std::pair{"LARCH_METAL_MOE_NAX", &f->moe_nax}}) {
     const char* c = std::getenv(name);
     if (c && std::strcmp(c, "0") && std::strcmp(c, "1"))
       return vv_fail(LARCH_ERR_INVALID_ARG, std::string(name) + " must be 0 or 1");
@@ -207,9 +229,27 @@ static void print_moe_hist() {
                  (unsigned long long)r.bins[2], (unsigned long long)r.bins[3], (unsigned long long)r.bins[4],
                  (unsigned long long)r.bins[5], r.tile_rows ? 100.0 * double(r.pairs) / double(r.tile_rows) : 0.0);
 }
+struct pair_hist_row {
+  uint64_t calls = 0, pairs = 0, distinct = 0;
+};
+static std::map<std::string, pair_hist_row>& pair_hist_rows() {
+  static auto* m = new std::map<std::string, pair_hist_row>;
+  return *m;
+}
+static void print_pair_hist() {
+  if (pair_hist_rows().empty()) return;
+  std::fprintf(stderr, "larch metal per-pair mmvq_id: distinct experts (summed over calls)\n%-34s %8s %10s %10s %7s\n",
+               "shape", "calls", "pairs", "distinct", "ratio");
+  for (const auto& [name, r] : pair_hist_rows())
+    std::fprintf(stderr, "%-34s %8llu %10llu %10llu %6.3f\n", name.c_str(), (unsigned long long)r.calls,
+                 (unsigned long long)r.pairs, (unsigned long long)r.distinct,
+                 r.pairs ? double(r.distinct) / double(r.pairs) : 0.0);
+}
+
 static void print_profile() {
   std::lock_guard<std::mutex> g(profile_lock);
   print_moe_hist();
+  print_pair_hist();
   std::vector<std::pair<std::string, profile_row>> rows(profile_rows().begin(), profile_rows().end());
   std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.second.seconds > b.second.seconds; });
   double total = 0;
@@ -410,6 +450,8 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
         k.mmvq1[t] = pipe(std::string("vv_mmvq1_") + dtype_name[t], 32 * MMVQ1_SG);
         k.mmvq_id1[t] = pipe(std::string("vv_mmvq_id1_") + dtype_name[t], 32 * MMVQ1_SG);
         if (fed.moe_narrow) k.mmvq_id1n[t] = opt(std::string("vv_mmvq_id1n_") + dtype_name[t], 32 * MMVQ1_SG);
+        k.moe_gu[t] = pipe(std::string("vv_moe_gu_") + dtype_name[t], 32 * MMVQ1_SG);
+        if (fed.moe_narrow) k.moe_gu_n[t] = opt(std::string("vv_moe_gu_n_") + dtype_name[t], 32 * MMVQ1_SG);
       }
       if (t == LARCH_NVFP4) k.mmvq_id1[t] = pipe("vv_mmvq_id1_nvfp4", 32 * MMVQ1_SG);
       // G1's best step (M5, 14 Nov): 32 inputs for the K-quants, 128 for Q8_0. All three row tiles or none, so a format
@@ -422,7 +464,8 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
                                32);
         if (!st_tiles[0][t] || !st_tiles[1][t] || !st_tiles[2][t]) st_tiles[0][t] = st_tiles[1][t] = st_tiles[2][t] = nil;
       }
-      for (int wide = 0; wide < 2 && (t == LARCH_Q4_K || t == LARCH_Q6_K); ++wide)  // nil keeps the others
+      const bool k_quant = t == LARCH_Q3_K || t == LARCH_Q4_K || t == LARCH_Q5_K || t == LARCH_Q6_K;
+      for (int wide = 0; wide < 2 && k_quant; ++wide)  // nil keeps the others
         k.mmvq_mma[wide][t] =
             opt(std::string(wide ? "vv_mmvq_mma16_" : "vv_mmvq_mma8_") + dtype_name[t], 32 * MMVQ_MMA_SG);
       for (int wide = 0; wide < 2; ++wide)
@@ -481,6 +524,8 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
     k.attn_rel = pipe("vv_attn_rel", 32);
     k.attn_rel3 = pipe("vv_attn_rel3", 32);
     k.attn_rel_reduce = pipe("vv_attn_rel_reduce", 32);
+    k.attn_in = pipe("vv_attn_in", 256);
+    k.moe_down_tail = pipe("vv_moe_down_tail", 256);  // each
     // MLX attention's constants: no mask, causal, sinks, window or lse; unaligned, so the last query and key
     // blocks always take the bounds-checked loads (a uniform branch per block, nothing on whole blocks).
     MTLFunctionConstantValues* dense = [MTLFunctionConstantValues new];
@@ -496,6 +541,11 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
         from = [dev newLibraryWithData:nax error:&err];
         if (!from) return vv_fail(LARCH_ERR_DRIVER, std::string("larch_nax.metallib: ") + err.localizedDescription.UTF8String);
         k.attn_full_nax = opt("vv_attn_full_nax64", 32 * ATTN_FULL_SG, dense);
+        for (int wide = 0; wide < 3 && fed.attn_nax; ++wide)  // 4, 4 and 2 x 4 simdgroups (attn_full_nax.metal)
+          k.attn_paged_nax[wide] = opt("vv_attn_paged_nax" + std::to_string(64 << wide) + (fed.attn_nax_hm ? "_hm" : ""),
+                                       wide == 2 ? 256 : 128);
+        for (int t : {LARCH_Q3_K, LARCH_Q4_K})
+          if (fed.moe_nax) k.mmvq_id_nax[t] = opt(std::string("vv_mmvq_id_nax32_") + dtype_name[t], 128);
         from = lib;
       }
     }
@@ -529,6 +579,7 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
     p.runtime_version = p.driver_version = os_version();
     p.flags = LARCH_CAP_UNIFIED | LARCH_CAP_BF16;
     auto* d = new mtl_device{{vv_metal_ops()}, dev, p, k, tensor_forced, fed};
+    d->resident = [dev newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:nil];
     // A lost device takes the fault path (D2, 6.4); any other failed timing keeps the simdgroup GEMM.
     const larch_status timed = tensor_timed && k.gemm_tensor ? pick_gemm(d) : LARCH_OK;
     if (timed == LARCH_ERR_DEVICE_LOST) {
@@ -576,14 +627,19 @@ static void device_close(larch_device* d) { delete static_cast<mtl_device*>(d); 
 
 // Metal maps an allocation's pages when a command buffer first uses it: for m1's 2 x 4.3 GB KV pool and
 // its 4.9 GB mapping, 220 to 270 ms inside the first step (TTFT 545 to 320 ms on 52 tokens, M5, 10 Oct).
-// Requesting residency here moves that to load, as cudaMalloc commits memory up front. nil when the set
-// cannot be made: the buffer works as before and pays on first use.
-static id<MTLResidencySet> resident(id<MTLDevice> dev, id<MTLBuffer> b) {
-  id<MTLResidencySet> rs = [dev newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:nil];
-  [rs addAllocation:b];
-  [rs commit];
-  [rs requestResidency];
-  return rs;
+// Requesting residency here moves that to load, as cudaMalloc commits memory up front. The set must also be on
+// the queues (stream_create): requested alone, it let the driver unwire a 7.25 GiB file-map wrap that a long
+// prefill's command buffers did not bind, and the next decode waited 88 to 440 ms while it was wired again
+// (q36 after 2k-8k token prompts, Metal System Trace, M5, 30 Nov). Returns the set holding b, nil when the
+// device has none: the buffer works as before and pays on first use.
+static std::mutex residency_mu;  // a residency set is not documented as safe to change from two threads
+static id<MTLResidencySet> resident(const mtl_device* d, id<MTLBuffer> b) {
+  if (!d->resident) return nil;
+  std::lock_guard<std::mutex> g(residency_mu);
+  [d->resident addAllocation:b];
+  [d->resident commit];
+  [d->resident requestResidency];
+  return d->resident;
 }
 
 static larch_status buffer_alloc(larch_device* vd, uint64_t bytes, larch_buffer** out) {
@@ -595,7 +651,7 @@ static larch_status buffer_alloc(larch_device* vd, uint64_t bytes, larch_buffer*
                                        std::to_string(d->dev.maxBufferLength));
   id<MTLBuffer> b = [d->dev newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
   if (!b) return vv_fail(LARCH_ERR_OOM, "buffer_alloc: " + std::to_string(bytes) + " bytes");
-  *out = new mtl_buffer{{vv_metal_ops()}, b, bytes, false, resident(d->dev, b)};
+  *out = new mtl_buffer{{vv_metal_ops()}, b, bytes, false, resident(d, b)};
   return LARCH_OK;
 }
 
@@ -616,11 +672,19 @@ static larch_status buffer_wrap_host(larch_device* vd, void* host, uint64_t byte
                                              options:MTLResourceStorageModeShared
                                          deallocator:nil];
   if (!b) return vv_fail(LARCH_ERR_OOM, what);
-  *out = new mtl_buffer{{vv_metal_ops()}, b, bytes, true, resident(d->dev, b)};
+  *out = new mtl_buffer{{vv_metal_ops()}, b, bytes, true, resident(d, b)};
   return LARCH_OK;
 }
 
-static void buffer_free(larch_buffer* b) { delete static_cast<mtl_buffer*>(b); }
+static void buffer_free(larch_buffer* vb) {
+  auto* b = static_cast<mtl_buffer*>(vb);
+  if (b && b->resident) {
+    std::lock_guard<std::mutex> g(residency_mu);
+    [b->resident removeAllocation:b->buf];
+    [b->resident commit];
+  }
+  delete b;
+}
 
 // b is ours, host is set when bytes are moved, and [off, off + bytes) lies inside what was allocated.
 static bool in_range(const mtl_buffer* b, uint64_t off, const void* host, uint64_t bytes) {
@@ -682,8 +746,9 @@ static larch_status stream_create(larch_device* vd, larch_stream** out) {
   auto* d = static_cast<mtl_device*>(vd);
   id<MTLCommandQueue> q = [d->dev newCommandQueue];
   if (!q) return vv_fail(LARCH_ERR_DRIVER, "newCommandQueue failed");
-  *out = new mtl_stream{{vv_metal_ops()}, q, nil, nil, [NSMutableArray new], nil, 0, d, nil, nil, nil, nil, nil, nil,
-                        nil, {}, {}, 0, false};
+  if (d->resident) [q addResidencySet:d->resident];
+  *out = new mtl_stream{{vv_metal_ops()}, q, nil, nil, [NSMutableArray new], nil, 0, d, nil, nil, nil, nil, {}, nil,
+                        nil, nil, {}, {}, 0, false};
   return LARCH_OK;
 }
 
@@ -1053,25 +1118,30 @@ larch_status rmsnorm_f32(larch_stream* vs, const larch_tensor* x, const larch_te
   return rmsnorm_as("rmsnorm_f32", LARCH_F32, vs, x, w, eps, out);
 }
 
+// vv_rope's arguments: ggml's rope_yarn constants, computed as the CPU reference computes them.
+rope_args rope_arguments(const cpu::rope_checked& c, const larch_rope_params* p) {
+  const view q = c.qk, pos = c.pos, ff = c.freq_factors;
+  const int64_t nd = p->n_dims;
+  const auto corr_dim = [&](float n_rot) {
+    return float(nd) * logf(float(p->n_ctx_orig) / (n_rot * 2 * float(M_PI))) / (2 * logf(p->freq_base));
+  };
+  const float lo = std::max(0.0f, floorf(corr_dim(p->beta_fast)));
+  const float hi = std::min(float(nd - 1), ceilf(corr_dim(p->beta_slow)));
+  float mscale = p->attn_factor;
+  if (p->ext_factor != 0.0f) mscale *= 1.0f + 0.1f * logf(1.0f / p->freq_scale);
+  return rope_args{q.rs, pos.rs, ff.rs, u32(q.shape[1]), u32(q.shape[2]), u32(nd), p->neox ? 1u : 0u,
+                   p->freq_factors ? 1u : 0u, powf(p->freq_base, -2.0f / float(nd)), p->freq_scale,
+                   p->ext_factor, mscale, lo, hi};
+}
+
 larch_status rope(larch_stream* vs, const larch_tensor* qk, const larch_tensor* pos_i32,
                    const larch_rope_params* p) {
   return run("rope", [&] {
     const auto checked = cpu::check_rope(sizer(vs), qk, pos_i32, p);
     const view q = checked.qk, pos = checked.pos, ff = checked.freq_factors;
-    const int64_t nd = p->n_dims;
     writable(q);
-    // ggml's rope_yarn constants, computed as the CPU reference computes them.
-    const auto corr_dim = [&](float n_rot) {
-      return float(nd) * logf(float(p->n_ctx_orig) / (n_rot * 2 * float(M_PI))) / (2 * logf(p->freq_base));
-    };
-    const float lo = std::max(0.0f, floorf(corr_dim(p->beta_fast)));
-    const float hi = std::min(float(nd - 1), ceilf(corr_dim(p->beta_slow)));
-    float mscale = p->attn_factor;
-    if (p->ext_factor != 0.0f) mscale *= 1.0f + 0.1f * logf(1.0f / p->freq_scale);
-    const rope_args a{q.rs, pos.rs, ff.rs, u32(q.shape[1]), u32(q.shape[2]), u32(nd), p->neox ? 1u : 0u,
-                      p->freq_factors ? 1u : 0u, powf(p->freq_base, -2.0f / float(nd)), p->freq_scale,
-                      p->ext_factor, mscale, lo, hi};
-    each(static_cast<mtl_stream*>(vs), ks(vs).rope, {at(q), input(pos), input_or(ff, at(pos))}, a, nd / 2, q.shape[1], q.rows);
+    each(static_cast<mtl_stream*>(vs), ks(vs).rope, {at(q), input(pos), input_or(ff, at(pos))},
+         rope_arguments(checked, p), p->n_dims / 2, q.shape[1], q.rows);
   });
 }
 
@@ -1159,9 +1229,11 @@ void mmvq_rows(larch_stream* vs, const view& w, const view& x, const view& b, co
            32 * MMVQ1_SG);
     return;
   }
-  // Q4_K and Q6_K from 3 rows: the few-row MMA kernel beat the others at every m1 shape and row count (M5,
-  // 10 Oct: 8 rows of 14336 x 4096 Q4_K 473 to 318 us, llama.cpp 319). At 2 rows the shared-x kernel won.
-  if (x.rows >= 3 && ks(vs).mmvq_mma[x.rows > 8][w.dtype]) {
+  // The K-quants from 3 rows (Q3_K from 2): the few-row MMA kernel beat the others at every m1 shape and row count
+  // (M5, 10 Oct: 8 rows of 14336 x 4096 Q4_K 473 to 318 us, llama.cpp 319). At 2 rows the shared-x kernel won
+  // for Q4_K, Q5_K and Q6_K (Q5_K 12288 x 2048: 140 vs 168 us), but on Q3_K it took 361 us to the MMA kernel's 138
+  // (M5, 27 Nov; 8 rows 467 to 139).
+  if (x.rows >= (w.dtype == LARCH_Q3_K ? 2 : 3) && ks(vs).mmvq_mma[x.rows > 8][w.dtype]) {
     const int64_t cols = 8 * MMVQ_MMA_NT;
     groups(stream, ks(vs).mmvq_mma[x.rows > 8][w.dtype], {input(w), input(x), input_or(b, at(w)), at(o)}, a,
            (w.rows + cols - 1) / cols, 32 * MMVQ_MMA_SG);
@@ -1276,6 +1348,31 @@ static void moe_hist(mtl_stream* s, id<MTLBuffer> lists, uint32_t experts, std::
   commit(s);
 }
 
+// LARCH_METAL_PROFILE's per-pair calls at 2 rows or more (check steps and few-row decode): copies the ids to the
+// host and adds, per "dtype n x k, R rows" name, the calls, pairs and distinct experts when the copy completes, so
+// a kernel that reads each expert once for all its rows can be sized. Profiling runs only: it commits a buffer.
+static void pair_hist(mtl_stream* s, const view& ids, uint32_t rows, uint32_t slots, std::string name) {
+  const uint64_t bytes = uint64_t(rows - 1) * ids.rs + uint64_t(slots) * 4;
+  id<MTLBuffer> h = [s->dev->dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+  if (!h) return;
+  blit(s, ids.b->buf, ids.off, h, 0, bytes);
+  const uint64_t rs = ids.rs;
+  [current(s) addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+    if (cb.status != MTLCommandBufferStatusCompleted) return;
+    const uint8_t* g = static_cast<const uint8_t*>(h.contents);
+    std::vector<int32_t> e;
+    for (uint32_t r = 0; r < rows; ++r)
+      for (uint32_t j = 0; j < slots; ++j) e.push_back(reinterpret_cast<const int32_t*>(g + r * rs)[j]);
+    const uint64_t pairs = e.size();
+    std::sort(e.begin(), e.end());
+    const uint64_t distinct = uint64_t(std::unique(e.begin(), e.end()) - e.begin());
+    std::lock_guard<std::mutex> l(profile_lock);
+    pair_hist_row& row = pair_hist_rows()[name];
+    row.calls += 1, row.pairs += pairs, row.distinct += distinct;
+  }];
+  commit(s);
+}
+
 // 4 simdgroups per threadgroup over w's columns, by (row, slot) pairs, or by rows when weighted.
 larch_status mmvq_id(larch_stream* vs, const larch_tensor* w_quant, const larch_tensor* x_f16,
                       const larch_tensor* ids_i32, const larch_tensor* bias_or_null,
@@ -1304,6 +1401,10 @@ larch_status mmvq_id(larch_stream* vs, const larch_tensor* w_quant, const larch_
     const bool tiled = (ks(vs).mmvq_id_mm[0][w.dtype] && (!tall_fmt || ks(vs).mmvq_id_mm[1][w.dtype])) ||
                        ks(vs).mmvq_id_mm_sg[w.dtype];
     if (s->check || pairs < MOE_GROUP_PAIRS * experts || experts > MOE_ROUTE_MAX || (w.cols > 1024 * MOE_GROUP_T && !tiled)) {
+      if (s->dev->fed.profile && s->profiled && x.rows >= 2)
+        pair_hist(s, ids, u32(x.rows), u32(slots),
+                  std::string(s->check ? "check " : "") + dtype_name[w.dtype] + " " + std::to_string(n) + "x" +
+                      std::to_string(w.cols) + ", " + std::to_string(x.rows) + " rows");
       id<MTLComputePipelineState> narrow = w.cols < 1024 ? ks(vs).mmvq_id1n[w.dtype] : nil;
       const int64_t cols = MMVQ1_SG * (narrow ? MMVQ1N_C : MMVQ1_NR);
       if (id<MTLComputePipelineState> one = narrow ? narrow : ks(vs).mmvq_id1[w.dtype])
@@ -1321,7 +1422,14 @@ larch_status mmvq_id(larch_stream* vs, const larch_tensor* w_quant, const larch_
     const int64_t kp = (w.cols + MOE_MM_K - 1) / MOE_MM_K * MOE_MM_K, pairs_max = std::min(x.rows, block) * slots;
     // ponytail: gate and up's gathered x is not blocked: 256 MiB at the 8,192-token chunk maximum for k 2048. Block
     // it under MOE_PARTIAL_BYTES too if a 16 GB Mac's fit shows it.
-    const bool gathered = ks(vs).mmvq_id_mm[0][w.dtype];  // only the 32 x 64 tile reads it
+    // The NAX tile (MLX's 32-row one) under 32 pairs an expert, where it won. FW5, M5, 256 experts of the hybrid
+    // MoE, 8 slots: 400 and 512 rows gate/up 0.84-0.92x the MPP tile's time, down 0.96-1.00x; prompt 512 and 2048
+    // tokens +8.9 and +10.6 %. At 32 and 64 pairs an expert (a 1024-row down block, a 2048-row gate/up on MLX's
+    // 64-row tile) Q3_K took 1.15 and 1.08x.
+    // ponytail: the 64-row NAX tile (MLX's past 64 pairs) lost on Q3_K against the prefetching 64 x 32 MPP tile and
+    // won on Q4_K gate/up (0.80x); instantiate it for Q4_K if a long-prompt profile shows Q4_K experts leading.
+    const id<MTLComputePipelineState> nax = pairs_max < 32 * experts ? ks(vs).mmvq_id_nax[w.dtype] : nil;
+    const bool gathered = ks(vs).mmvq_id_mm[0][w.dtype] || nax;  // the 32 x 64 tile and the NAX tile read it
     const uint64_t lists = (uint64_t(experts + 1 + pairs_max) * 4 + 15) / 16 * 16;
     const uint64_t parts = weighted ? (uint64_t(pairs_max * n) * 4 + 15) / 16 * 16 : 0;
     const uint64_t bytes = lists + parts + (gathered ? uint64_t(pairs_max * kp) * 2 : 0);
@@ -1346,7 +1454,12 @@ larch_status mmvq_id(larch_stream* vs, const larch_tensor* w_quant, const larch_
       // Q3_K 768 x 2048 17.18 -> 14.71 ms, Q6_K 2048 x 768 21.34 -> 17.48 ms; Q4_K and Q5_K stay 32 x 64 (8.34 vs
       // 9.31, 12.21 vs 14.03 ms), as does Q3_K at 512 rows (6.46 vs 9.10 ms).
       const bool tall = tall_fmt && r * slots >= 64 * experts;
-      if (id<MTLComputePipelineState> mm = ks(vs).mmvq_id_mm[tall][w.dtype]) {
+      if (nax) {
+        const int64_t tiles = std::min<int64_t>(r * slots, (r * slots + 31) / 32 + experts - 1);
+        each(s, ks(vs).moe_gather, {xa, input(lst), xsort}, ab, kp / 4, r * slots);
+        groups(s, nax, {input(w), input(xsort), input(lst), input_or(b, at(w)), weighted ? part : oa}, ab, (n + 63) / 64,
+               128, tiles);
+      } else if (id<MTLComputePipelineState> mm = ks(vs).mmvq_id_mm[tall][w.dtype]) {
         if (!tall) each(s, ks(vs).moe_gather, {xa, input(lst), xsort}, ab, kp / 4, r * slots);  // tall stages x
         groups(s, mm, {input(w), tall ? xa : input(xsort), input(lst), input_or(b, at(w)), weighted ? part : oa}, ab,
                (n + (tall ? 31 : 63)) / (tall ? 32 : 64), MOE_MM_SG * 32, experts);
@@ -1623,6 +1736,97 @@ larch_status kv_write(larch_stream* vs, const larch_tensor* k, const larch_tenso
   });
 }
 
+// mmvq_id of gate_w and of up_w and their silu_mul in one kernel where mmvq_id would run per (row, slot) pair: the
+// same kernel's sums for each, each rounded to f16 as mmvq_id stores it, then silu_mul's expression, so the bytes are
+// the sequence's. Elsewhere (a prefill, mixed formats, formats without the kernel) UNSUPPORTED: the sequence runs.
+larch_status fused_moe_gate_up(larch_stream* vs, const larch_tensor* gate_w, const larch_tensor* up_w,
+                               const larch_tensor* x_f16, const larch_tensor* ids_i32, const larch_tensor* out) {
+  return run("fused_moe_gate_up", [&] {
+    const auto c = cpu::check_fused_moe_gate_up(sizer(vs), gate_w, up_w, x_f16, ids_i32, out);
+    const view g = c.gate.w, u = c.up.w, x = c.gate.x, ids = c.gate.ids, o = c.gate.out;
+    const int64_t slots = ids.cols, n = o.shape[o.ndim - 1], experts = g.rows / n, pairs = x.rows * slots;
+    if (g.rows > UINT32_MAX || g.cols > UINT32_MAX || pairs > int64_t(UINT32_MAX))
+      throw unsupported("fused_moe_gate_up: a dimension or rows x slots of 2^32 or more");
+    mtl_stream* s = static_cast<mtl_stream*>(vs);
+    // mmvq_id's per-pair test, so the fused call takes the kernel the sequence would.
+    const bool per_pair = s->check || pairs < MOE_GROUP_PAIRS * experts || experts > MOE_ROUTE_MAX ||
+                          g.cols > 1024 * MOE_GROUP_T;
+    if (!per_pair || g.dtype != u.dtype || g.rs != u.rs) throw unsupported("fused_moe_gate_up: not one per-pair format");
+    const id<MTLComputePipelineState> narrow = g.cols < 1024 ? ks(vs).moe_gu_n[g.dtype] : nil;
+    const id<MTLComputePipelineState> pso = narrow ? narrow : ks(vs).moe_gu[g.dtype];
+    if (!pso) throw unsupported("fused_moe_gate_up: no fused kernel for this format");
+    writable(o);
+    const id_args a{x.rs, x.ndim == 3 ? uint64_t(g.cols) * 2 : 0, g.rs, ids.rs, 0, o.rs, uint64_t(n) * 2, 0, u32(n),
+                    u32(g.cols), u32(slots), 0, 0, 0, u32(experts), u32(x.rows)};
+    const int64_t cols = MMVQ1_SG * (narrow ? MMVQ1N_C : MMVQ1_NR);
+    groups(s, pso, {input(g), input(x), input(ids), input(g), input(u), at(o)}, a, (n + cols - 1) / cols,
+           32 * MMVQ1_SG, pairs);
+  });
+}
+
+// The shared expert's mmvq and the routed experts' weighted mmvq_id into scratch, then one vv_moe_down_tail for the
+// shared gate's sigmoid_mul and both adds: the sequence's kernels and arithmetic, so its bytes, in 3 dispatches of 5.
+larch_status fused_moe_down(larch_stream* vs, const larch_tensor* down_w, const larch_tensor* act,
+                            const larch_tensor* ids, const larch_tensor* weights, const larch_tensor* shared_w,
+                            const larch_tensor* shared_act, const larch_tensor* shared_gate, const larch_tensor* x) {
+  auto* s = static_cast<mtl_stream*>(vs);
+  cpu::fused_down_checked c;
+  int64_t rows = 0, d = 0;
+  larch_status st = run("fused_moe_down", [&] {
+    c = cpu::check_fused_moe_down(sizer(vs), down_w, act, ids, weights, shared_w, shared_act, shared_gate, x);
+    if (c.x.dtype == LARCH_F16) throw unsupported("an f16 x (ABI 6's written form)");
+    writable(view(c.x));
+    rows = c.x.rows, d = c.x.cols;
+    const uint64_t bytes = uint64_t(rows * d) * 4;  // two f16 [rows, d]
+    if (rows && (!s->fuse.buf || s->fuse.bytes < bytes)) {  // work queued with the old buffer keeps it alive
+      if (bytes > s->dev->dev.maxBufferLength) throw std::bad_alloc();
+      s->fuse.buf = [s->dev->dev newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+      if (!s->fuse.buf) throw std::bad_alloc();
+      s->fuse.ops = vv_metal_ops();
+      s->fuse.bytes = static_cast<larch_buffer&>(s->fuse).bytes = bytes;
+    }
+  });
+  if (st || !rows) return st;
+  const uint64_t one = uint64_t(rows * d) * 2;
+  const larch_tensor sh{&s->fuse, 0, LARCH_F16, 2, {rows, d}, {d, 1}}, t{&s->fuse, one, LARCH_F16, 2, {rows, d}, {d, 1}};
+  if (shared_w && (st = mmvq(vs, shared_w, shared_act, nullptr, &sh))) return st;
+  if ((st = mmvq_id(vs, down_w, act, ids, nullptr, weights, &t))) return st;
+  return run("fused_moe_down", [&] {
+    const view xv = c.x;
+    const arg sa{s->fuse.buf, 0, one}, ta{s->fuse.buf, one, one};
+    each(s, ks(vs).moe_down_tail, {at(xv), input(sa), shared_w ? input(view(c.shared_gate)) : input(sa), input(ta)},
+         moe_tail_args{xv.rs, uint64_t(d) * 2, shared_w ? uint64_t(c.shared_gate.row_bytes) : 0, uint64_t(d) * 2,
+                       shared_w ? 1u : 0u},
+         d, rows);
+  });
+}
+
+// The gated split, both norms, rope and the KV write in one vv_attn_in, which takes each step's arithmetic, so its
+// bytes are the sequence's. Head dims past ATTN_IN_HD answer UNSUPPORTED.
+larch_status fused_attn_in(larch_stream* vs, const larch_tensor* q_in, const larch_tensor* k, const larch_tensor* v,
+                            const larch_tensor* q_norm, const larch_tensor* k_norm, float eps,
+                            const larch_tensor* pos, const larch_rope_params* p, const larch_tensor* slots,
+                            const larch_kv_pool* pool, const larch_tensor* q, const larch_tensor* gate) {
+  return run("fused_attn_in", [&] {
+    const auto c = cpu::check_fused_attn_in(sizer(vs), q_in, k, v, q_norm, k_norm, pos, p, slots, pool, q, gate);
+    const view qi = c.q_in, qo = c.q_rope.qk, g = c.gate, kv = c.kv.k, vv = c.kv.v, sl = c.kv.slots, pk = c.kv.pool_k,
+               pv = c.kv.pool_v, ps = c.q_rope.pos, ff = c.q_rope.freq_factors, qn = c.q_norm.w, kn = c.k_norm.w;
+    writable(qo);
+    if (gate) writable(g);
+    need(!pk.b->readonly && !pv.b->readonly, "the pool is a read-only wrapped buffer");
+    const int64_t heads = qo.shape[1], kv_heads = kv.shape[1], hd = qo.shape[2];
+    if (hd > ATTN_IN_HD) throw unsupported("head_dim past " + std::to_string(ATTN_IN_HD));
+    const attn_in_args a{qi.rs, qo.rs, g.rs, kv.rs, vv.rs, sl.rs, qn.rs, kn.rs, u32(heads), u32(kv_heads), u32(hd),
+                         gate ? 1u : 0u, q_norm ? 1u : 0u, eps, rope_arguments(c.q_rope, p)};
+    // As qk_norm: a simdgroup a head, one a threadgroup under 16 rows, up to 8 from 16.
+    const int64_t total = heads + kv_heads, per = qo.rows < 16 ? 1 : std::min<int64_t>(total, 8);
+    groups(static_cast<mtl_stream*>(vs), ks(vs).attn_in,
+           {input(qi), at(qo), at_or(g, at(qo)), input(kv), input(vv), input(sl), input(ps), input_or(ff, at(ps)),
+            input_or(qn, at(ps)), input_or(kn, at(ps)), at(pk), at(pv)},
+           a, qo.rows * ((total + per - 1) / per), NSUInteger(per * 32));
+  });
+}
+
 // Both attention ops use the same Metal views of the shared checker's result.
 struct attn_view {
   view q, out, table, k, v, start, lens;
@@ -1661,6 +1865,17 @@ void attend(larch_stream* vs, const attn_view& a, const larch_kv_pool* pool, uin
   if (prefill && flash_ok && flash && pool->block_tokens == ATTN_FLASH_BLOCK && pool->head_dim % 8 == 0 && !(a.k.off % 16) &&
       !(a.v.off % 16)) {
     // Each sequence's rows in tiles: at most one partial tile per sequence.
+    // head_dim exactly 64, 128 or 256 on NAX: 64 q rows a tile (32 at 256), K and V read in place, no staging.
+    // At 512 rows and 8,192 positions vv_attn_flash took 3.2x MLX's time (21.1 vs 6.5 ms at 16 q / 2 kv heads,
+    // d256, M5, 27 Nov).
+    if (const id<MTLComputePipelineState> nax = ks(vs).attn_paged_nax[wide];
+        nax && pool->head_dim == (64u << wide) && !(a.q.rs % 2) && !(a.out.rs % 2)) {
+      const int64_t tile = wide == 2 ? 32 : 64;
+      const int64_t tiles = (a.q.rows + tile - 1) / tile + a.table.rows;
+      const bool hm = stream->dev->fed.attn_nax_hm;
+      groups(stream, nax, bufs, args, hm ? a.q.shape[1] : tiles, wide == 2 ? 256 : 128, hm ? tiles : a.q.shape[1]);
+      return;
+    }
     const int64_t tile = wide == 2 && flash == ks(vs).attn_flash[wide] ? ATTN_FLASH_ROWS256 : ATTN_FLASH_ROWS;
     groups(stream, flash, bufs, args, (a.q.rows + tile - 1) / tile + a.table.rows, ATTN_FLASH_SG * 32,
            a.q.shape[1]);
@@ -2064,6 +2279,9 @@ static const vv_ops table = {
     .gelu = gelu,
     .attn_full = attn_full,
     .rope_multi = rope_multi,
+    .fused_moe_gate_up = fused_moe_gate_up,
+    .fused_moe_down = fused_moe_down,
+    .fused_attn_in = fused_attn_in,
     .draft_conv = draft_conv,
     .short_conv = short_conv,
     .clip_norm = clip_norm,

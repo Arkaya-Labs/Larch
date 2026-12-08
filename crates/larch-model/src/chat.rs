@@ -106,6 +106,36 @@ pub struct ChatTemplate {
     pub date: String,
 }
 
+/// `src` with Hugging Face's `{% generation %}` and `{% endgeneration %}` (the assistant-token mask
+/// of `return_assistant_tokens_mask`, which Qwen 4's and Inkling 2's templates wrap each assistant
+/// turn in) as `{% if true %}` and `{% endif %}`, their whitespace control kept: llama.cpp parses
+/// both tags as statements that render nothing, so the body renders as written. minijinja has no
+/// such tag.
+fn generation_as_if(src: &str) -> Cow<'_, str> {
+    if !src.contains("generation") {
+        return Cow::Borrowed(src);
+    }
+    let mut out = String::with_capacity(src.len());
+    let mut rest = src;
+    while let Some(open) = rest.find("{%") {
+        let Some(len) = rest[open + 2..].find("%}") else {
+            break;
+        };
+        let inner = &rest[open + 2..open + 2 + len];
+        let word = inner.trim_matches(|c: char| c == '-' || c == '+' || c.is_whitespace());
+        out.push_str(&rest[..open + 2]);
+        match word {
+            "generation" => out.push_str(&inner.replacen("generation", "if true", 1)),
+            "endgeneration" => out.push_str(&inner.replacen("endgeneration", "endif", 1)),
+            _ => out.push_str(inner),
+        }
+        out.push_str("%}");
+        rest = &rest[open + 2 + len + 2..];
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
+}
+
 impl ChatTemplate {
     /// The GGUF's `tokenizer.chat_template`, or ChatML when it has none.
     pub fn from_gguf(g: &Gguf, tok: &Tokenizer) -> Result<ChatTemplate, LoadError> {
@@ -134,7 +164,7 @@ impl ChatTemplate {
             Err(Error::new(ErrorKind::InvalidOperation, msg))
         });
         env.add_filter("tojson", tojson);
-        env.add_template_owned("chat", without_generation_tags(src).into_owned())
+        env.add_template_owned("chat", generation_as_if(src).into_owned())
             .map_err(|_| LoadError::Template(code::SYNTAX))?;
         let text = |id: Option<u32>| {
             id.map(|i| String::from_utf8_lossy(tok.decode_piece(i)).into_owned())
@@ -314,46 +344,6 @@ impl ChatTemplate {
         }
         Ok(out)
     }
-}
-
-/// `src` with transformers' `{% generation %}` and `{% endgeneration %}` tags (which mark the
-/// assistant's tokens for training masks) as `{% if true %}` and `{% endif %}`, so the text between
-/// renders as llama.cpp renders it: it ignores both tags. The whitespace markers are kept, so trim
-/// works as written. Inkling 2's template wraps each assistant message in them.
-fn without_generation_tags(src: &str) -> Cow<'_, str> {
-    if !src.contains("generation") {
-        return Cow::Borrowed(src);
-    }
-    let mut out = String::with_capacity(src.len());
-    let mut rest = src;
-    while let Some(at) = rest.find("{%") {
-        out.push_str(&rest[..at]);
-        let tag = &rest[at..];
-        let Some(end) = tag.find("%}") else {
-            break;
-        };
-        let inner = &tag[2..end];
-        let (open, body) = match inner.strip_prefix(['-', '+']) {
-            Some(b) => (&inner[..1], b),
-            None => ("", inner),
-        };
-        let (body, close) = match body.strip_suffix(['-', '+']) {
-            Some(b) => (b, &body[b.len()..]),
-            None => (body, ""),
-        };
-        let word = match body.trim() {
-            "generation" => Some("if true"),
-            "endgeneration" => Some("endif"),
-            _ => None,
-        };
-        match word {
-            Some(w) => out.push_str(&format!("{{%{open} {w} {close}%}}")),
-            None => out.push_str(&tag[..end + 2]),
-        }
-        rest = &tag[end + 2..];
-    }
-    out.push_str(rest);
-    Cow::Owned(out)
 }
 
 /// llama.cpp's Jinja `tojson`: Python's separators (`, ` and `: `; `,` and newlines with `indent`)
@@ -543,6 +533,43 @@ fn date_string(days: i64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::generation_as_if;
+
+    /// Qwen 4's `{%- generation -%}` blocks compile and render their body as llama.cpp does, with
+    /// the tags' whitespace control; other tags and text, `generation` in it included, stay as they
+    /// are.
+    #[test]
+    fn generation_tags_render_their_body() {
+        let src = "{%- for m in messages -%}\n{{- m.role + ':' -}}\n{%- if m.role == 'assistant' -%}\n  \
+                   {%- generation -%}\n  {{- m.content -}}\n  {%- endgeneration -%}\n{%- else -%}\n\
+                   {{- m.content -}}\n{%- endif -%}\n{{- ';' -}}\n{%- endfor -%}{% generation %}x{% endgeneration %}";
+        let plain = src
+            .replace("{%- generation -%}", "")
+            .replace("{%- endgeneration -%}", "")
+            .replace("{% generation %}", "")
+            .replace("{% endgeneration %}", "");
+        let mut env = minijinja::Environment::new();
+        env.set_trim_blocks(true);
+        env.set_lstrip_blocks(true);
+        assert!(
+            env.add_template("raw", src).is_err(),
+            "minijinja has no generation tag"
+        );
+        env.add_template_owned("with", generation_as_if(src).into_owned())
+            .unwrap();
+        env.add_template_owned("plain", plain).unwrap();
+        let messages = minijinja::context! { messages => vec![
+            minijinja::context! { role => "user", content => "hi" },
+            minijinja::context! { role => "assistant", content => "  generation  " },
+        ]};
+        let render = |n| env.get_template(n).unwrap().render(&messages).unwrap();
+        assert_eq!(render("with"), render("plain"));
+        assert_eq!(render("with"), "user:hi;assistant:  generation  ;x");
+        let other = "{{ 'generation' }}{% if a %}generation{% endif %}{# generation #}";
+        assert_eq!(generation_as_if(other), other);
+        assert_eq!(generation_as_if("no tags"), "no tags");
+    }
+
     #[test]
     fn date_string() {
         assert_eq!(super::date_string(0), "01 Jan 1970");

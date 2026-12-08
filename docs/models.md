@@ -47,6 +47,22 @@ larch chat -m path/to/model.gguf
 The app downloads into the shared Hugging Face cache, the folder llama.cpp and the `huggingface_hub`
 tools also use, so a file you already have there isn't downloaded twice.
 
+**Models you already have:** `-m` on `chat`, `serve` and `launch` also takes a name, and reads the
+file where it is, without copying or downloading it:
+
+| You pass | Larch looks for |
+|---|---|
+| A path | That file |
+| `m4` or `m4.gguf` | The file in Larch's models folder |
+| `qwen3.5:9b` | The weights file of the Ollama model of that name, as `ollama run` takes it (`OLLAMA_MODELS` moves Ollama's folder) |
+| `Qwen3.5-9B-Q4_K_M.gguf` | A file of that name, in any case, in the folders of LM Studio, the Hugging Face cache, llama.cpp, Jan and GPT4All |
+
+A name that matches more than one file prints them all; pass the path of the one you want.
+
+Ollama's weights file is a GGUF, but Ollama converts some newer models itself, and those files can
+differ from the GGUFs llama.cpp makes. If one of them doesn't load, pass the GGUF from Hugging Face
+instead.
+
 ## The tested models
 
 These are the models every change is checked against. Their exact files and hashes are in
