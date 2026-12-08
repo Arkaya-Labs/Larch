@@ -207,6 +207,17 @@ static inline u32 st_splits(u32 n, u32 k, u32 cores) {
 #define ATTN_FLASH_SG 4
 #define ATTN_FLASH_BLOCK 16
 
+/// Span attention (vv_attn_span, larch_attn at splits 0 or with a window): a threadgroup fuses ATTN_FLASH_ROWS
+/// (ATTN_FLASH_ROWS256 past head_dim 128) rows as span rows x the ATTN_GROUP q heads of a kv head, so each pool
+/// block's K and V are read once for all of them. Without a window it takes calls of up to ATTN_SPAN_MAX_ROWS q rows
+/// (check and draft spans; the rest keep vv_attn_split). The automatic split count aims at ATTN_SPAN_TGS threadgroups
+/// a GPU core and at least ATTN_SPAN_BLOCKS blocks a split of the table's width.
+// ponytail: both counts are first guesses from Splash's draft grid (8 query groups x 16 splits of 128 keys);
+// LARCH_METAL_SPAN_SPLITS sweeps the split count on the Mac, then set them from that table.
+#define ATTN_SPAN_MAX_ROWS 64
+#define ATTN_SPAN_TGS 16
+#define ATTN_SPAN_BLOCKS 4
+
 /// Attention's tensor strides and geometry; split-K decode also uses splits and partial_stride, and flash
 /// prefill bounds its rows by q_rows.
 struct attn_args {
@@ -215,6 +226,8 @@ struct attn_args {
   float scale;
   u32 q_rows;
   u64 mask_rs;  // vv_attn_split_tree's mask (i32 [rows]) row stride
+  u32 window;   // vv_attn_span: larch_attn's window (0: none)
+  u32 masked;   // vv_attn_span: 1 when the mask buffer holds larch_attn's mask, else rows are causal
 };
 
 /// gdn_conv and gdn (Gated DeltaNet): the strides, the layer's state slots (state_rs bytes apart) and geometry.

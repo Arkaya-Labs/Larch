@@ -971,7 +971,10 @@ pub fn attn_prefill(
 /// The general attention entry: prefill's spans at decode's `splits`, each row attending to every
 /// position before its span, then to its span's rows causally, or with `mask` (i32 `[rows]`, bit i =
 /// the span's row i; every span <= 32 rows) to those its entry names: a draft tree's ancestors and
-/// itself.
+/// itself. `window` > 0 keeps only positions less than `window` before a row's own (sliding-window
+/// layers). At nonzero `splits` without a window each row is bit-identical to its one-row decode;
+/// at splits 0 or with a window a backend may read a span's K and V once for all its rows, and a
+/// backend without windows answers [`KError::Unsupported`].
 #[allow(clippy::too_many_arguments)]
 pub fn attn(
     s: &Stream,
@@ -982,6 +985,7 @@ pub fn attn(
     q_start_pos: &Tensor,
     q_lens: &Tensor,
     mask: Option<&Tensor>,
+    window: u32,
     splits: u32,
     scale: f32,
     out: &Tensor,
@@ -989,7 +993,7 @@ pub fn attn(
     let (q, p, bt) = (on(s, q)?, pool.raw(s, layer)?, on(s, block_table)?);
     let (st, ql, o) = (on(s, q_start_pos)?, on(s, q_lens)?, written(s, out)?);
     let m = on_opt(s, mask)?;
-    // SAFETY: see the module docs; a null mask is the causal entry, null sinks and window 0 none.
+    // SAFETY: see the module docs; a null mask is the causal entry, null sinks none.
     check(unsafe {
         sys::larch_attn(
             s.raw,
@@ -1000,7 +1004,7 @@ pub fn attn(
             &ql,
             ptr(&m),
             std::ptr::null(),
-            0,
+            window,
             splits,
             scale,
             &o,

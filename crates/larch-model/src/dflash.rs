@@ -3,12 +3,14 @@
 //! [`DflashDrafter::target_layers`], concatenated per position, go through `fc` and `hidden_norm`
 //! into context K/V of every draft layer, cached per sequence in a [`DraftCache`]. A block is the
 //! anchor (the last sampled token, not yet run by the target) and mask tokens after it, attending to
-//! the context and bidirectionally to each other; the mask rows' greedy tokens are the guesses. Each
-//! block row attends as a decode row over the context and the whole block, so the drafter needs only
-//! `attn_decode`, which every backend has, and no masked `larch_attn`. A sliding layer's row is
-//! causal: a decode row over its own position's window and the block rows up to itself. The
-//! embedding and head are the target's ([`crate::Model::embed_and_head`]). GGUFs come from
-//! `scripts/dflash_convert.py`.
+//! the context and bidirectionally to each other; the mask rows' greedy tokens are the guesses. A
+//! block's rows attend as one `larch_attn` span (a mask of every block row; a sliding layer's
+//! window), which a backend may run reading the context's K and V once for all of them. A sliding
+//! layer's row is causal: its own position's window and the block rows up to itself. Where a backend
+//! refuses that call (windows or masks), each block row attends as a decode row (`attn_decode`, which
+//! every backend has) over the context and the whole block, a sliding row over its window from the
+//! page that holds its first position. The embedding and head are the target's
+//! ([`crate::Model::embed_and_head`]). GGUFs come from `scripts/dflash_convert.py`.
 //!
 //! DFlash2 (Inco's `DFlash2DraftModel`; its math ported from Splash, Apache-2.0: what and how in
 //! kernels/src/metal/splash/VENDORED, the licence beside it) adds three parts. Each layer's
@@ -20,10 +22,12 @@
 //! Its block rows see each other in every layer, and a cache whose layers all slide is a ring of
 //! the window, not the whole context.
 
+use std::cell::Cell;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use larch_kernels::{Buffer, DType, Device, KError, KvPool, SampleParams, Stream, Tensor, ops};
 use larch_records::LoadError;
@@ -133,7 +137,8 @@ impl DraftCache {
 const CTX_EXTRA: u32 = 1024;
 
 /// Activations for [`ROWS`] rows; `aux` holds a call's i32 inputs (gather ids or tokens, positions,
-/// each row's attended length in a full and in a sliding layer: [`DflashDrafter::aux`]).
+/// each row's attended length in a full and in a sliding layer, its slot, its span mask, and each
+/// ask's span starts and length: [`DflashDrafter::aux`]).
 struct Scratch {
     x: Buffer,
     h: Buffer,
@@ -539,7 +544,7 @@ impl Scratch {
             buf(f32, d),
             buf(f32, sh.vocab),
             buf(f32, 129),
-            buf(DType::I32, taps + 4),
+            buf(DType::I32, taps + 8),
             f32.bytes((taps * d) as u64),
             buf(DType::I32, i64::from(window_pages(sh.window))),
             sh.v2.as_ref().map_or(0, |v| buf(f32, 4 * d / v.group)),
@@ -558,6 +563,9 @@ pub struct DflashDrafter {
     v2: Option<V2Host>,
     /// Rows its activations hold: [`ROWS`] a block it was loaded for.
     cap: i64,
+    /// The backend refused a block's `larch_attn` span (a window or a mask): its rows attend as
+    /// decode rows from then on.
+    rows_attend: AtomicBool,
 }
 
 /// Rows of `blocks` blocks' activations, one block at least.
@@ -682,6 +690,7 @@ impl DflashDrafter {
             sc,
             v2,
             cap,
+            rows_attend: AtomicBool::new(false),
         })
     }
 
@@ -805,14 +814,16 @@ impl DflashDrafter {
     /// `at` and its rows), part after part, its rows' positions from `at`; then each row's attended
     /// length (the context and the whole block); then a sliding layer's (its own position's window
     /// from [`Self::window_page`] and the block rows up to itself, or DFlash2's whole block); then
-    /// each row's slot in its cache. Returns (positions, lengths, sliding lengths, slots), each of
-    /// every part's rows.
+    /// each row's slot in its cache; then each row's span mask (every row of its block). Then for
+    /// each part its span's start in a full layer (`at`) and in a sliding layer (`at` past
+    /// [`Self::span_page`]), and its rows. Returns (positions, lengths, sliding lengths, slots,
+    /// masks), each of every part's rows, and (starts, sliding starts, rows), each of every part.
     fn aux(
         &self,
         s: &Stream,
         ids: &[i32],
         parts: &[(&DraftCache, u32, i64)],
-    ) -> Result<[Tensor<'_>; 4], KError> {
+    ) -> Result<[Tensor<'_>; 8], KError> {
         let taps = self.sh.target_layers.len() as i64;
         let mut v = ids.to_vec();
         v.resize((self.cap * taps) as usize, 0);
@@ -833,16 +844,39 @@ impl DflashDrafter {
             let p = at..at + rows as u32;
             v.extend(p.map(|p| if c.ring { p % slots } else { p } as i32));
         }
+        for &(_, _, rows) in parts {
+            let all = ((1u64 << rows as u32) - 1) as i32;
+            v.extend(std::iter::repeat_n(all, rows as usize));
+        }
+        v.extend(parts.iter().map(|&(_, at, _)| at as i32));
+        v.extend(
+            parts
+                .iter()
+                .map(|&(_, at, _)| (at - self.span_page(at) * PAGE) as i32),
+        );
+        v.extend(parts.iter().map(|&(_, _, rows)| rows as i32));
         s.upload(&self.sc.aux, 0, &v)?;
         let rows: i64 = parts.iter().map(|p| p.2).sum();
+        let n = parts.len() as i64;
         let i32 = |off: i64, n: i64| Tensor::new(&self.sc.aux, 4 * off as u64, DType::I32, &[n]);
         let p = self.cap * taps;
+        let q = p + 5 * rows;
         Ok([
             i32(p, rows)?,
             i32(p + rows, rows)?,
             i32(p + 2 * rows, rows)?,
             i32(p + 3 * rows, rows)?,
+            i32(p + 4 * rows, rows)?,
+            i32(q, n)?,
+            i32(q + n, n)?,
+            i32(q + 2 * n, n)?,
         ])
+    }
+
+    /// The first page a block's span reads in a sliding layer from position `at`: its first row's
+    /// window page, the earliest of its rows' ([`Self::window_table`] of one row).
+    fn span_page(&self, at: u32) -> u32 {
+        self.window_page(at + 1)
     }
 
     /// A sliding layer's block table for a block of `rows` rows from `c.len()`: row r from its
@@ -923,7 +957,7 @@ impl DflashDrafter {
                     (0..k).map(move |j| (j * n + i64::from(rows[(a + r) as usize])) as i32)
                 })
                 .collect();
-            let [pos, _, _, slots] = self.aux(s, &ids, &[(c, c.len + a as u32, m)])?;
+            let [pos, _, _, slots, ..] = self.aux(s, &ids, &[(c, c.len + a as u32, m)])?;
             let gather = Tensor::new(&sc.aux, 0, DType::I32, &[m * k])?;
             let cat = Tensor::new(&sc.cat, 0, DType::F32, &[m * k, d])?;
             ops::embed(s, taps, &gather, &cat)?;
@@ -1010,7 +1044,7 @@ impl DflashDrafter {
             let ids: Vec<i32> = (0..m as u32)
                 .map(|r| ((p + r) % c.ctx_slots) as i32)
                 .collect();
-            let [pos, _, _, slots] = self.aux(s, &ids, &[(c, p, m)])?;
+            let [pos, _, _, slots, ..] = self.aux(s, &ids, &[(c, p, m)])?;
             let gather = Tensor::new(&self.sc.aux, 0, DType::I32, &[m])?;
             let ctx = Tensor::new(&self.sc.ctx, 0, DType::F32, &[m, d])?;
             ops::embed(s, &table, &gather, &ctx)?;
@@ -1153,13 +1187,38 @@ impl DflashDrafter {
         }
     }
 
-    /// One pass of [`DflashDrafter::scores`]: refused past the rows it has room for.
+    /// One pass of [`DflashDrafter::scores`]: refused past the rows it has room for. Its blocks'
+    /// rows attend as spans until the backend refuses one; that pass then runs again, and every
+    /// later one, with each row as a decode row (a pass keeps no state but the block's own K and
+    /// V, which the rerun writes again).
     fn pass(
         &self,
         s: &Stream,
         embed: &Tensor,
         head: &Tensor,
         asks: &[Ask],
+    ) -> Result<Vec<BlockScores>, KError> {
+        if !self.rows_attend.load(Ordering::Relaxed) {
+            let refused = Cell::new(false);
+            match self.pass_with(s, embed, head, asks, Some(&refused)) {
+                Err(KError::Unsupported) if refused.get() => {
+                    self.rows_attend.store(true, Ordering::Relaxed)
+                }
+                r => return r,
+            }
+        }
+        self.pass_with(s, embed, head, asks, None)
+    }
+
+    /// [`Self::pass`] with each block's rows attending as one span (`span`, set when the backend
+    /// refuses it) or as decode rows (None).
+    fn pass_with(
+        &self,
+        s: &Stream,
+        embed: &Tensor,
+        head: &Tensor,
+        asks: &[Ask],
+        span: Option<&Cell<bool>>,
     ) -> Result<Vec<BlockScores>, KError> {
         let (d, hd, eps) = (self.sh.d, self.sh.head_dim, self.sh.eps);
         let (nh, nkv) = (self.sh.heads, self.sh.kv_heads);
@@ -1203,9 +1262,28 @@ impl DflashDrafter {
             .iter()
             .map(|a| (a.cache, a.cache.len, rows_of(a)))
             .collect();
-        let [pos, lens, window_lens, slots] = self.aux(s, &ids, &parts)?;
+        let [
+            pos,
+            lens,
+            window_lens,
+            slots,
+            masks,
+            span_at,
+            span_window_at,
+            span_rows,
+        ] = self.aux(s, &ids, &parts)?;
         let tokens = Tensor::new(&sc.aux, 0, DType::I32, &[rows])?;
-        // Each ask's cache, its block's tables and its rows of the per-row inputs.
+        // An ask's block as one larch_attn span: its cache's table from page 0 and from its first
+        // row's window page (one row each), the span's start in each, its rows and its mask.
+        struct Span<'p> {
+            table: Tensor<'p>,
+            window_table: Option<Tensor<'p>>,
+            at: Tensor<'p>,
+            window_at: Tensor<'p>,
+            rows: Tensor<'p>,
+            mask: Tensor<'p>,
+        }
+        // Each ask's cache, its block's tables and its rows of the per-row inputs, or its span.
         struct Part<'p> {
             pool: KvPool<'p>,
             table: Tensor<'p>,
@@ -1213,26 +1291,44 @@ impl DflashDrafter {
             lens: Tensor<'p>,
             window_lens: Tensor<'p>,
             slots: Tensor<'p>,
+            span: Option<Span<'p>>,
             start: i64,
             rows: i64,
         }
         let mut each = Vec::with_capacity(asks.len());
-        for (a, &start) in asks.iter().zip(&starts) {
-            let (c, n) = (a.cache, rows_of(a));
+        for (k, (a, &start)) in asks.iter().zip(&starts).enumerate() {
+            let (c, n, k) = (a.cache, rows_of(a), k as i64);
+            let window = |rows| match self.sh.window {
+                0 => Ok(None),
+                _ => self.window_table(s, c, rows, start).map(Some),
+            };
+            let span_part = match span {
+                None => None,
+                Some(_) => Some(Span {
+                    table: Tensor::new(&c.table, 0, DType::I32, &[1, i64::from(c.pages)])?,
+                    window_table: window(1)?,
+                    at: span_at.rows(k, 1)?,
+                    window_at: span_window_at.rows(k, 1)?,
+                    rows: span_rows.rows(k, 1)?,
+                    mask: masks.rows(start, n)?,
+                }),
+            };
             each.push(Part {
                 pool: self.pool(c),
                 table: Tensor::new(&c.table, 0, DType::I32, &[n, i64::from(c.pages)])?,
-                window_table: match self.sh.window {
-                    0 => None,
-                    _ => Some(self.window_table(s, c, n, start)?),
+                window_table: match span {
+                    None => window(n)?,
+                    Some(_) => None,
                 },
                 lens: lens.rows(start, n)?,
                 window_lens: window_lens.rows(start, n)?,
                 slots: slots.rows(start, n)?,
+                span: span_part,
                 start,
                 rows: n,
             });
         }
+        let bidir = self.sh.v2.is_some();
         let x = Tensor::new(&sc.x, 0, DType::F32, &[rows, d])?;
         let h = Tensor::new(&sc.h, 0, DType::F16, &[rows, d])?;
         let t = Tensor::new(&sc.t, 0, DType::F16, &[rows, d])?;
@@ -1277,11 +1373,29 @@ impl DflashDrafter {
                 // The block's K and V sit past the context, where the next observe overwrites them.
                 let (k, v) = (k.rows(at, n)?, v.rows(at, n)?);
                 ops::kv_write(s, &k, &v, &p.slots, &p.pool, i as u32)?;
+                let (q, out) = (q.rows(at, n)?, attn.rows(at, n)?);
+                if let (Some(sp), Some(refused)) = (&p.span, span) {
+                    // A sliding layer from its first row's window page, each row keeping its own
+                    // window; a DFlash sliding row is causal, every other row sees the whole block.
+                    let (table, start, window) = match (&sp.window_table, l.sliding) {
+                        (Some(wt), true) => (wt, &sp.window_at, self.sh.window),
+                        _ => (&sp.table, &sp.at, 0),
+                    };
+                    let mask = (bidir || !l.sliding).then_some(&sp.mask);
+                    let call = ops::attn(
+                        s, &q, &p.pool, i as u32, table, start, &sp.rows, mask, window, 0, scale,
+                        &out,
+                    );
+                    if matches!(call, Err(KError::Unsupported)) {
+                        refused.set(true);
+                    }
+                    call?;
+                    continue;
+                }
                 let (rows_table, rows_lens) = match (&p.window_table, l.sliding) {
                     (Some(wt), true) => (wt, &p.window_lens),
                     _ => (&p.table, &p.lens),
                 };
-                let (q, out) = (q.rows(at, n)?, attn.rows(at, n)?);
                 ops::attn_decode(
                     s, &q, &p.pool, i as u32, rows_table, rows_lens, 0, scale, &out,
                 )?;

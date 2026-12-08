@@ -67,6 +67,8 @@ struct kernels {
   // none, nil when the switch is off or larch_mpp does not load, and then every planes call is UNSUPPORTED
   id<MTLComputePipelineState> pl_st_gu, pl_st_down, pl_gu, pl_down;
   id<MTLComputePipelineState> attn_flash[3];                 // head_dim up to 64, 128 and 256
+  // vv_attn_span at head_dim up to 64, 128 and 256; nil without the tensor API or with LARCH_METAL_SPAN_ATTN=0
+  id<MTLComputePipelineState> attn_span[3];
   // The simdgroup-matrix kernels for GPUs without the tensor API; nil when LARCH_METAL_SIMD_KERNELS=0.
   id<MTLComputePipelineState> gemm_qs[DTYPES], mmvq_id_mm_sg[DTYPES];
   id<MTLComputePipelineState> attn_flash_sg[3];  // head_dim up to 64, 128 and 256
@@ -139,11 +141,15 @@ struct kernels {
 //   API) every planes call answers UNSUPPORTED at once, which the loader's probe reads to keep the experts native.
 //   Not row-invariant past 1 row (fast checks): exact checks (LARCH_EXACT_CHECKS=1) do not mix with it, so the loader
 //   keeps experts native under them, and a planes call here never takes drafter mode's per-pair kernels.
+// LARCH_METAL_SPAN_ATTN (default 1): larch_attn at splits 0 or with a window (check spans under fast checks, the
+//   drafter's block rows) takes vv_attn_span on the tensor API, which reads each pool block's K and V once for a
+//   span's rows and heads instead of once a row; 0 keeps vv_attn_split a row (and refuses windows), for A/B timing.
+// LARCH_METAL_SPAN_SPLITS (default 0, auto): vv_attn_span's split count, 1 to ATTN_MAX_SPLITS, for the Mac's sweep.
 struct feed {
   bool concurrent = true, commit = true, profile = false, simd_kernels = true, moe_prefetch = true, gdn_wide = true,
        moe_narrow = true, gdn_chunk = true, attn_nax = true, attn_nax_hm = false, moe_nax = true,
-       verify_one_row = false, row_share = false, expert_planes = false, profile_log = false;
-  uint32_t moe_staged_rows = 0;
+       verify_one_row = false, row_share = false, expert_planes = false, profile_log = false, span_attn = true;
+  uint32_t moe_staged_rows = 0, span_splits = 0;
 };
 static constexpr uint32_t first_commit = 32, commit_every = 128;
 struct mtl_device : larch_device {
@@ -233,7 +239,8 @@ static larch_status read_feed(feed* f) {
                                  std::pair{"LARCH_METAL_MOE_NAX", &f->moe_nax},
                                  std::pair{"LARCH_METAL_VERIFY_ONE_ROW", &f->verify_one_row},
                                  std::pair{"LARCH_METAL_ROW_SHARE", &f->row_share},
-                                 std::pair{"LARCH_METAL_EXPERT_PLANES", &f->expert_planes}}) {
+                                 std::pair{"LARCH_METAL_EXPERT_PLANES", &f->expert_planes},
+                                 std::pair{"LARCH_METAL_SPAN_ATTN", &f->span_attn}}) {
     const char* c = std::getenv(name);
     if (c && std::strcmp(c, "0") && std::strcmp(c, "1"))
       return vv_fail(LARCH_ERR_INVALID_ARG, std::string(name) + " must be 0 or 1");
@@ -245,6 +252,13 @@ static larch_status read_feed(feed* f) {
     if (end == c || *end || rows < 0 || rows > 16)
       return vv_fail(LARCH_ERR_INVALID_ARG, "LARCH_METAL_MOE_STAGED_ROWS must be 0 to 16");
     f->moe_staged_rows = uint32_t(rows);
+  }
+  if (const char* c = std::getenv("LARCH_METAL_SPAN_SPLITS")) {
+    char* end = nullptr;
+    const long splits = std::strtol(c, &end, 10);
+    if (end == c || *end || splits < 0 || splits > ATTN_MAX_SPLITS)
+      return vv_fail(LARCH_ERR_INVALID_ARG, "LARCH_METAL_SPAN_SPLITS must be 0 to " + std::to_string(ATTN_MAX_SPLITS));
+    f->span_splits = uint32_t(splits);
   }
   return LARCH_OK;
 }
@@ -629,6 +643,8 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
       k.gdn_chunk[wide] = opt("vv_gdn_chunk" + std::to_string(64 << wide), 32 * GDN_SG);
     for (int wide = 0; wide < 3 && tensor_capable && !tensor_off; ++wide)  // nil keeps vv_attn
       k.attn_flash[wide] = opt("vv_attn_flash" + std::to_string(64 << wide), ATTN_FLASH_SG * 32);
+    for (int wide = 0; wide < 3 && tensor_capable && !tensor_off && fed.span_attn; ++wide)  // nil keeps vv_attn_split
+      k.attn_span[wide] = opt("vv_attn_span" + std::to_string(64 << wide), ATTN_FLASH_SG * 32);
     for (int wide = 0; wide < 3 && fed.simd_kernels; ++wide)  // nil keeps vv_attn
       k.attn_flash_sg[wide] = opt("vv_attn_flash_sg" + std::to_string(64 << wide), ATTN_FLASH_SG * 32);
     if (st) return st;
@@ -2227,7 +2243,8 @@ void attend(larch_stream* vs, const attn_view& a, const larch_kv_pool* pool, uin
   // ponytail: each lane holds 2 chunks of 4 dims per head; add chunks if a model with head_dim > 256 lands.
   if (pool->head_dim > ATTN_MAX_HEAD_DIM) throw unsupported("head_dim > 256");
   const attn_args args{a.q.rs, a.out.rs, a.table.rs, a.lens.rs, a.start.rs, u32(a.q.shape[1]), pool->n_kv_heads,
-                       pool->head_dim, pool->block_tokens, u32(a.table.rows), prefill, 1, 0, scale, u32(a.q.rows), 0};
+                       pool->head_dim, pool->block_tokens, u32(a.table.rows), prefill, 1, 0, scale, u32(a.q.rows), 0,
+                       0, 0};
   const std::initializer_list<arg> bufs = {input(a.q),     input(a.k),    input(a.v),
                                            input(a.table), input(a.lens), input_or(a.start, at(a.lens)),
                                            at(a.out)};
@@ -2277,6 +2294,19 @@ uint32_t automatic_attn_splits(const mtl_stream* stream, const attn_view& a, con
   return u32(std::clamp(desired, int64_t(1), std::min<int64_t>(ATTN_MAX_SPLITS, a.table.cols)));
 }
 
+// The stream's split-K partials for a call of a's rows and q heads at `splits`: (max, sum, head_dim accumulators) a
+// (row, q head, split), grown on demand.
+id<MTLBuffer> attn_partials(mtl_stream* stream, const attn_view& a, const larch_kv_pool* pool, uint32_t splits) {
+  const int64_t partials = cpu::mul(cpu::mul(a.q.rows, a.q.shape[1]), int64_t(splits));
+  const uint64_t bytes = uint64_t(cpu::mul(cpu::mul(partials, int64_t(pool->head_dim + 2)), int64_t(sizeof(float))));
+  if (bytes > stream->dev->dev.maxBufferLength) throw std::bad_alloc();
+  if (stream->attn_scratch.length < bytes) {
+    stream->attn_scratch = [stream->dev->dev newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+    if (!stream->attn_scratch) throw std::bad_alloc();
+  }
+  return stream->attn_scratch;
+}
+
 // Split-K decode, or with span 1 larch_attn's causal spans on decode's kernels (vv_attn_split's prefill rows). With a
 // mask (span 1), vv_attn_split_tree at every split count: at one split its share and the reduce's weight of exactly 1
 // give vv_attn's bytes, so a tree row is still decode's.
@@ -2296,22 +2326,55 @@ void attend_split_k(larch_stream* vs, const attn_view& a, const larch_kv_pool* p
   const arg query = input(a.q), key = input(a.k), value = input(a.v), table = input(a.table),
             lengths = input(a.lens), starts = input_or(a.start, at(a.lens)), output = at(a.out);
   const uint32_t partial_stride = pool->head_dim + 2;
-  const int64_t partials = cpu::mul(cpu::mul(a.q.rows, a.q.shape[1]), int64_t(split_count));
-  const uint64_t bytes = uint64_t(cpu::mul(cpu::mul(partials, int64_t(partial_stride)), int64_t(sizeof(float))));
   auto* mutable_stream = static_cast<mtl_stream*>(vs);
-  if (bytes > mutable_stream->dev->dev.maxBufferLength) throw std::bad_alloc();
-  if (mutable_stream->attn_scratch.length < bytes) {
-    mutable_stream->attn_scratch = [mutable_stream->dev->dev newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
-    if (!mutable_stream->attn_scratch) throw std::bad_alloc();
-  }
+  attn_partials(mutable_stream, a, pool, split_count);
   const attn_args args{a.q.rs, a.out.rs, a.table.rs, a.lens.rs, a.start.rs, u32(a.q.shape[1]), pool->n_kv_heads,
                        pool->head_dim, pool->block_tokens, u32(a.table.rows), span, split_count, partial_stride, scale,
-                       u32(a.q.rows), tree ? a.mask.rs : 0};
+                       u32(a.q.rows), tree ? a.mask.rs : 0, 0, 0};
   groups(mutable_stream, tree ? ks(vs).attn_split_tree : ks(vs).attn_split,
          {query, key, value, table, lengths, starts, {mutable_stream->attn_scratch, 0}, tree ? input(a.mask) : lengths},
          args, cpu::mul(head_groups(a, pool), int64_t(split_count)), 32, a.q.rows);
   groups(mutable_stream, ks(vs).attn_split_reduce, {input(arg{mutable_stream->attn_scratch, 0}), output}, args, a.q.shape[1], 32,
          a.q.rows);
+}
+
+// larch_attn at splits 0 or with a window on vv_attn_span: a span's rows and a kv head's q heads in one tile, so each
+// pool block's K and V are read once for all of them (larch.h lets rows differ from decode by rounding there), then
+// vv_attn_split_reduce. False where it cannot run, and the caller keeps vv_attn_split: no tensor API or
+// LARCH_METAL_SPAN_ATTN=0, head_dim not a multiple of 8, blocks other than ATTN_FLASH_BLOCK slots, pool offsets not
+// 16-byte aligned (MPP reads K and V in place, as flash prefill), or past ATTN_SPAN_MAX_ROWS rows without a window.
+bool attend_span(larch_stream* vs, const attn_view& a, const larch_kv_pool* pool, uint32_t window, float scale) {
+  if (pool->head_dim > ATTN_MAX_HEAD_DIM || pool->head_dim % 8 || pool->block_tokens != ATTN_FLASH_BLOCK ||
+      a.k.off % 16 || a.v.off % 16 || (!window && a.q.rows > ATTN_SPAN_MAX_ROWS))
+    return false;
+  const int wide = pool->head_dim <= 64 ? 0 : pool->head_dim <= 128 ? 1 : 2;
+  const id<MTLComputePipelineState> span = ks(vs).attn_span[wide];
+  if (!span) return false;
+  writable(a.out);
+  if (!a.q.rows) return true;
+  auto* stream = static_cast<mtl_stream*>(vs);
+  const int64_t rt = (wide == 2 ? ATTN_FLASH_ROWS256 : ATTN_FLASH_ROWS) / ATTN_GROUP;  // span rows a tile
+  const int64_t units = head_groups(a, pool), tiles = (a.q.rows + rt - 1) / rt;
+  uint32_t splits = stream->dev->fed.span_splits;
+  if (!splits) {
+    // From shapes only: lengths and starts are device data.
+    const int64_t want = int64_t(core_count(stream, span)) * ATTN_SPAN_TGS;
+    const int64_t most = std::clamp<int64_t>(a.table.cols / ATTN_SPAN_BLOCKS, 1, ATTN_MAX_SPLITS);
+    splits = u32(std::clamp<int64_t>((want + units * tiles - 1) / (units * tiles), 1, most));
+  }
+  const id<MTLBuffer> partials = attn_partials(stream, a, pool, splits);
+  const bool masked = a.mask.b != nullptr;
+  const attn_args args{a.q.rs, a.out.rs, a.table.rs, a.lens.rs, a.start.rs, u32(a.q.shape[1]), pool->n_kv_heads,
+                       pool->head_dim, pool->block_tokens, u32(a.table.rows), 1, splits, pool->head_dim + 2, scale,
+                       u32(a.q.rows), masked ? a.mask.rs : 0, window, masked ? 1u : 0u};
+  const arg lengths = input(a.lens);
+  // Tiles of each sequence's rows in order: at most one partial tile per sequence.
+  groups(stream, span,
+         {input(a.q), input(a.k), input(a.v), input(a.table), lengths, input(a.start), {partials, 0},
+          masked ? input(a.mask) : lengths},
+         args, cpu::mul(units, int64_t(splits)), ATTN_FLASH_SG * 32, tiles + a.table.rows);
+  groups(stream, ks(vs).attn_split_reduce, {input(arg{partials, 0}), at(a.out)}, args, a.q.shape[1], 32, a.q.rows);
+  return true;
 }
 
 larch_status attn_decode(larch_stream* vs, const larch_tensor* q, const larch_kv_pool* pool,
@@ -2333,11 +2396,12 @@ larch_status attn_prefill(larch_stream* vs, const larch_tensor* q, const larch_k
   });
 }
 
-// larch.h's general entry for a check step's spans: each row runs as attn_decode's row over the positions it keeps
-// (start + j + 1 of them for a chain, the context and its mask bits for a tree) at the same split count, kernels and
-// split bounds, so it is bit-identical to attn_decode at the same nonzero splits (the verify contract). Sinks or a
-// window answer UNSUPPORTED, after every check.
-// ponytail: no attention sinks or sliding window (no Metal model has either).
+// larch.h's general entry for a check step's spans. At nonzero splits without a window, each row runs as attn_decode's
+// row over the positions it keeps (start + j + 1 of them for a chain, the context and its mask bits for a tree) at the
+// same split count, kernels and split bounds, so it is bit-identical to attn_decode (the verify contract). At splits 0
+// (fast checks, the drafter) or with a window, a span's rows share K and V reads on vv_attn_span where it runs; a
+// window without it, or sinks, answer UNSUPPORTED, after every check.
+// ponytail: no attention sinks (no Metal model has them).
 larch_status attn(larch_stream* vs, const larch_tensor* q, const larch_kv_pool* pool,
                    const larch_tensor* block_table_i32, const larch_tensor* q_start_pos_i32,
                    const larch_tensor* q_lens_i32, const larch_tensor* mask_or_null,
@@ -2346,7 +2410,9 @@ larch_status attn(larch_stream* vs, const larch_tensor* q, const larch_kv_pool* 
   return run("attn", [&] {
     const attn_view a = cpu::check_attn(sizer(vs), q, pool, block_table_i32, q_start_pos_i32, q_lens_i32,
                                         mask_or_null, sinks_or_null, out);
-    if (sinks_or_null || window) throw unsupported("attention sinks or a sliding window");
+    if (sinks_or_null) throw unsupported("attention sinks");
+    if ((!splits || window) && attend_span(vs, a, pool, window, scale)) return;
+    if (window) throw unsupported("a sliding window without vv_attn_span");
     attend_split_k(vs, a, pool, std::min(splits, 16u), scale, 1);  // attn_decode's split count
   });
 }

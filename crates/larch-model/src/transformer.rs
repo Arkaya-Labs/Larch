@@ -4711,8 +4711,9 @@ impl Transformer {
                 )?;
             }
             if np > 0 && (b.check || b.tree_mask.is_some()) {
-                // Causal or tree spans at decode's splits: each row as attn_decode of that row
-                // alone over its branch.
+                // Causal or tree spans: with exact checks at decode's splits, each row as
+                // attn_decode of that row alone over its branch; else at splits 0, where a backend
+                // may read a span's K and V once for all its rows.
                 let table = b.block_table.rows(nd, b.prefill_q_len.shape()[0])?;
                 let (qr, ar) = (q.rows(nd, np)?, attn.rows(nd, np)?);
                 ops::attn(
@@ -4724,7 +4725,8 @@ impl Transformer {
                     &b.prefill_q_start,
                     &b.prefill_q_len,
                     b.tree_mask.as_ref(),
-                    b.attn_splits,
+                    0,
+                    self.span_splits(b),
                     *scale,
                     &ar,
                 )?;
@@ -4754,6 +4756,17 @@ impl Transformer {
         }
         self.linear(s, a.wo, None, &flat(attn)?, out)?;
         Ok(false)
+    }
+
+    /// The split count of a check step's spans: decode's with exact checks, so each row is its
+    /// one-row decode (larch.h's verify contract); else 0, where a span's rows may share K and V
+    /// reads (Metal's vv_attn_span). A row a threadgroup took 1.73 ms more at 8 rows than at 1 in
+    /// an M5 check step, Splash's shared reads 0.08 ms (profiled, 8 Dec).
+    fn span_splits(&self, b: &StepBatch) -> u32 {
+        match self.exact_checks {
+            true => b.attn_splits,
+            false => 0,
+        }
     }
 
     /// A check step's own kernels, masked attention and the verify GEMV, on this step's scratch
@@ -4786,7 +4799,8 @@ impl Transformer {
                 &b.prefill_q_start,
                 &b.prefill_q_len,
                 b.tree_mask.as_ref(),
-                b.attn_splits,
+                0,
+                self.span_splits(b),
                 1.0,
                 &out.rows(nd, np)?,
             )?;

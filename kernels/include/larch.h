@@ -432,7 +432,9 @@ larch_status larch_attn_prefill(larch_stream*, const larch_tensor* q, const larc
  * The verify contract: without sinks and window, each row is bit-identical to larch_attn_decode, at
  * the same nonzero splits, of that row alone over a sequence whose positions hold, in order, the K and
  * V of the positions the row attends to; so a chain's row j equals decode with seq_len
- * q_start_pos + j + 1, and a tree's rows equal decode along each branch. */
+ * q_start_pos + j + 1, and a tree's rows equal decode along each branch. At splits 0, or with a window,
+ * a backend may compute a sequence's rows together, reading each position's K and V once for all of
+ * them: each row then equals that decode only within f16 rounding, not bit for bit. */
 larch_status larch_attn(larch_stream*, const larch_tensor* q, const larch_kv_pool* pool,
                           const larch_tensor* block_table_i32, const larch_tensor* q_start_pos_i32,
                           const larch_tensor* q_lens_i32, const larch_tensor* mask_or_null,

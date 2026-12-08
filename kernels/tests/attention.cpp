@@ -947,6 +947,7 @@ static void check_spans(side& cpu, side& dut) {
           for (const auto& [mask, window, sinks] :
                {std::tuple{true, 0u, false}, std::tuple{false, 4u, false}, std::tuple{false, 0u, true}}) {
             if (mask && trees) continue;  // check_tree: this backend checks trees
+            if (window && props.backend == LARCH_BACKEND_METAL) continue;  // check_span_windows: Metal may run them
             larch_status st = LARCH_OK;
             shape refused = causal(hd, group, start, lens, splits, false);
             refused.mask = mask, refused.window = window, refused.sinks = sinks, refused.status = &st;
@@ -976,6 +977,64 @@ static void check_spans(side& cpu, side& dut) {
     std::fprintf(stderr, "attention: a captured span past the arena returned %d, want UNSUPPORTED\n", int(st));
     std::exit(1);
   }
+}
+
+// Windows and whole-span masks (a drafter block's rows see each other; a sliding layer keeps p - p' < window) on
+// larch_attn, within the f16 tolerance of the CPU reference: spans of 1-16 rows at windows inside the span, past a page
+// boundary and past the context, head dims 64, 128 and 256, GQA 1, 4 and 8, splits 0 and 4, one and three sequences.
+// Metal runs them on vv_attn_span where the tensor API is (LARCH_TEST_SPAN=1 makes its refusal a failure, for the
+// Mac job that must run it); a backend without windows answers UNSUPPORTED and writes nothing.
+static void check_span_windows(side& cpu, side& dut) {
+  larch_device_props props{};
+  require(larch_device_props_get(dut.d, &props), dut.d);
+  const char* required = std::getenv("LARCH_TEST_SPAN");
+  const bool must = required && std::strcmp(required, "1") == 0;
+  const int kv = 2;
+  std::vector<std::pair<std::vector<int32_t>, std::vector<int32_t>>> spans = {
+      {{0}, {8}}, {{15}, {1}}, {{37}, {8}}, {{511}, {16}}, {{2047}, {8}}, {{4000}, {5}}, {{17, 600, 3000}, {8, 3, 16}}};
+  for (int hd : {64, 128, 256})
+    for (int group : {1, 4, 8})
+      for (const auto& [start, lens] : spans)
+        for (const uint32_t window : {0u, 4u, 20u, 600u})
+          for (const bool all : {true, false}) {
+            if (!window && !all) continue;  // causal without a window: check_spans
+            const int seqs = int(start.size()), heads = kv * group, row_width = heads * hd;
+            int span = 0;
+            for (int s = 0; s < seqs; ++s) span = std::max(span, start[size_t(s)] + lens[size_t(s)]);
+            const int width = (span + 15) / 16 + 1, blocks = width + 3, rows = std::accumulate(lens.begin(), lens.end(), 0);
+            rng g(uint32_t(131 * hd + 17 * group + 7 * span + window));
+            const bytes q = halves(size_t(rows * row_width), g), k = halves(size_t(blocks * 16 * 2 * kv * hd), g),
+                        v = halves(k.size() / 2, g);
+            std::vector<int32_t> table(size_t(seqs * (width + 1)), -1);
+            for (int s = 0; s < seqs; ++s) {
+              std::vector<int32_t> permutation(static_cast<size_t>(blocks));
+              std::iota(permutation.begin(), permutation.end(), 0);
+              std::shuffle(permutation.begin(), permutation.end(), g);
+              std::copy_n(permutation.begin(), width, table.begin() + s * (width + 1));
+            }
+            for (const uint32_t splits : {0u, 4u}) {
+              shape c{hd, kv, group, lens, start, splits};
+              c.q_pad = 0;
+              c.span = true;
+              c.window = window;
+              if (all)
+                for (const int32_t n : lens) c.tree.insert(c.tree.end(), size_t(n), int32_t((1u << n) - 1));
+              shape reference = c;
+              reference.splits = 0;
+              const bytes want = run(cpu, reference, q, k, v, table, width, rows);
+              larch_status st = LARCH_OK;
+              c.status = &st;
+              const bytes got = run(dut, c, q, k, v, table, width, rows);
+              if (st == LARCH_OK) {
+                compare(want, got, c);
+              } else if (st != LARCH_ERR_UNSUPPORTED || (must && props.backend == LARCH_BACKEND_METAL) ||
+                         (!window && props.backend != LARCH_BACKEND_CUDA && props.backend != LARCH_BACKEND_HIP)) {
+                std::fprintf(stderr, "attention: span hd%d gqa%d window %u mask %d splits %u returned %d\n", hd, group,
+                             window, int(all), splits, int(st));
+                std::exit(1);
+              }
+            }
+          }
 }
 
 // The default route of the tensor-core prefill (common/arch.h, the function ops.cu calls): both kernels are correct, so
@@ -1194,6 +1253,7 @@ int main(int argc, char** argv) {
   check_capture_exhaustion(cpu, dut, 1, 128);
   check_capture_exhaustion(cpu, dut, 16, 8);
   check_spans(cpu, dut);
+  check_span_windows(cpu, dut);
   std::puts("attention CPU oracle grid passed");
   return 0;
 }

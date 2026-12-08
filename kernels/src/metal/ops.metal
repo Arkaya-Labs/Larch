@@ -2638,6 +2638,157 @@ template [[host_name("vv_attn_flash64")]] kernel decltype(attn_flash<64>) attn_f
 template [[host_name("vv_attn_flash128")]] kernel decltype(attn_flash<128>) attn_flash<128>;
 template [[host_name("vv_attn_flash256")]] kernel decltype(attn_flash<256>) attn_flash<256>;
 
+// Span attention, split-K on the tensor API: larch_attn at splits 0 or with a window (backend.mm attend_span), where
+// rows need not match decode bit for bit (larch.h). Threadgroup (unit x split, tile): tile counts the sequences' tiles
+// of RT = BR / ATTN_GROUP span rows in order (the host launches an upper bound, and the tiles past the last return at
+// once); unit is a kv head's group of up to ATTN_GROUP q heads (head_group). Its BR fused rows are (span row j, head
+// g) at j * ATTN_GROUP + g, so S = Q K^T and O += P V (MPP matmul2d with f32 accumulate, P rounded to f16 for its
+// multiply as attn_flash's) read each pool block's K and V once for every row and head of the tile, as Splash's
+// paged and draft attention do. Row j of sequence s sits at p = start[s] + j and keeps larch_attn's positions: those
+// before start[s], then the span rows i <= j, or with a.masked those whose bit i its mask entry sets; with a.window
+// only positions p' with p - p' < window. The split takes a contiguous share of the blocks the tile sees and writes
+// vv_attn_split's partials (max, sum, unnormalised accumulators) for vv_attn_split_reduce. A block where a row sees
+// no position leaves its state alone, so a row that sees nothing in a split leaves sum 0, which the reduce skips;
+// a seen position's -Inf score is the softmax's, as decode's.
+template <int DK>
+kernel void attn_span(bytes_in q [[buffer(0)]], device half* kp [[buffer(1)]], device half* vp [[buffer(2)]],
+                      bytes_in bt [[buffer(3)]], bytes_in lens [[buffer(4)]], bytes_in start [[buffer(5)]],
+                      device float* partial [[buffer(6)]], bytes_in mask [[buffer(7)]],
+                      constant attn_args& a [[buffer(8)]], uint2 tg [[threadgroup_position_in_grid]],
+                      uint2 tgs [[threadgroups_per_grid]], uint tid [[thread_index_in_threadgroup]]) {
+  // Q rows LQ halves apart, S rows LS floats, P rows LP halves; TPR threads share a softmax row.
+  constexpr uint BR = DK > 128 ? ATTN_FLASH_ROWS256 : ATTN_FLASH_ROWS, G = ATTN_GROUP, RT = BR / G;
+  constexpr uint BT = ATTN_FLASH_BLOCK, LQ = DK + 8, LS = BT + 1, LP = BT + 8, NT = ATTN_FLASH_SG * 32;
+  constexpr uint TPR = NT / BR, CPT = BT / TPR;
+  static_assert(BR % G == 0 && NT % BR == 0 && BT % TPR == 0 && TPR <= 32,
+                "whole span rows a tile; a softmax row's threads are lanes of one simdgroup");
+  const uint units = tgs.x / a.splits, split = tg.x / units;
+  const head_group h(a, tg.x % units);
+  uint t = tg.y, s = 0, first = 0, len = 0;
+  for (; s < a.seqs; ++s, first += len, t -= (len + RT - 1) / RT) {
+    len = uint(max(at<int>(lens, a.lens_rs, s), 0));
+    if (t < (len + RT - 1) / RT) break;
+  }
+  // Past the last tile, or past q's rows: lens that sum past them are a caller bug the host cannot see.
+  if (s == a.seqs || first + t * RT >= a.q_rows) return;  // the whole threadgroup
+  const uint j0 = t * RT, rows = min(min(RT, len - j0), a.q_rows - first - j0);
+  const uint p_start = uint(at<int>(start, a.start_rs, s));
+  // The tile sees [lo, hi): from its first row's window start to its last row's position (causal) or the span's end.
+  const uint lo = a.window && p_start + j0 + 1 > a.window ? p_start + j0 + 1 - a.window : 0;
+  const uint hi = p_start + (a.masked ? len : j0 + rows);
+  const uint b0 = lo / BT, blocks = (hi + BT - 1) / BT - b0;
+  const uint sb = b0 + uint(u64(blocks) * split / a.splits), se = b0 + uint(u64(blocks) * (split + 1) / a.splits);
+  device const int* table = (device const int*)(bt + s * a.bt_rs);
+
+  // Thread (r, part) runs the softmax of fused row r, columns CPT part ..; a dead row (past the tile's rows or the
+  // unit's heads) sees nothing and is never written.
+  const uint r = tid / TPR, part = tid % TPR, j = r / G, g = r % G;
+  const bool live = j < rows && g < h.ng;
+  const uint pos = p_start + j0 + j, row_lo = a.window && pos + 1 > a.window ? pos + 1 - a.window : 0;
+  const uint bits = live && a.masked
+      ? uint(at<int>(mask, a.mask_rs, first + j0 + j)) & (len >= 32 ? ~0u : (1u << len) - 1) : 0u;
+  device float* dst = share(partial, a, first + j0 + j, h.h0 + g, split);
+  if (sb == se) {  // the same for the whole threadgroup: an empty share is sum 0
+    if (live && part == 0) dst[1] = 0.0f;
+    return;
+  }
+
+  threadgroup half4 qs4[BR * LQ / 4];
+  threadgroup half* qs = (threadgroup half*)qs4;
+  threadgroup float ss[BR * LS], rescale[BR];
+  threadgroup half ps[BR * LP];
+  for (uint i = tid; i < BR * DK / 4; i += NT) {  // zero past the tile's rows, the unit's heads and head_dim
+    const uint f = i / (DK / 4), d = i % (DK / 4) * 4, fj = f / G, fg = f % G;
+    qs4[f * LQ / 4 + d / 4] = fj < rows && fg < h.ng && d < a.hd
+        ? half4(*(device const packed_half4*)((device const half*)(q + u64(first + j0 + fj) * a.q_rs) +
+                                              (h.h0 + fg) * a.hd + d))
+        : half4(0);
+  }
+
+  using dev_t = tensor<device half, dextents<int, 2>, tensor_inline>;
+  using tg_t = tensor<threadgroup half, dextents<int, 2>, tensor_inline>;
+  constexpr auto qk_desc = matmul2d_descriptor(BR, BT, static_cast<int>(dynamic_extent), false, true, false,
+                                               matmul2d_descriptor::mode::multiply_accumulate);
+  constexpr auto pv_desc = matmul2d_descriptor(BR, DK, static_cast<int>(dynamic_extent), false, false, false,
+                                               matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<qk_desc, execution_simdgroups<ATTN_FLASH_SG>> qk;
+  matmul2d<pv_desc, execution_simdgroups<ATTN_FLASH_SG>> pv;
+  const tg_t qt(qs, dextents<int, 2>(int(a.hd), int(BR)), array<int, 2>({1, int(LQ)}));
+  const int slot_rs = int(a.kv_heads * a.hd);  // halves between a kv head's consecutive slots
+  auto o = pv.template get_destination_cooperative_tensor<tg_t, dev_t, float>();
+#pragma unroll
+  for (uint16_t i = 0; i < o.get_capacity(); ++i)
+    if (o.is_valid_element(i)) o[i] = 0.0f;
+  float m = -INFINITY, l = 0;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint b = sb; b < se; ++b) {
+    const uint p0 = b * BT, n = min(BT, hi - p0);
+    const u64 block = (u64(uint(table[b])) * BT * a.kv_heads + h.kvh) * a.hd;
+    const dev_t kt(kp + block, dextents<int, 2>(int(a.hd), int(n)), array<int, 2>({1, slot_rs}));
+    auto sc = qk.template get_destination_cooperative_tensor<tg_t, dev_t, float>();
+#pragma unroll
+    for (uint16_t i = 0; i < sc.get_capacity(); ++i)
+      if (sc.is_valid_element(i)) sc[i] = 0.0f;
+    qk.run(qt, kt, sc);
+#pragma unroll
+    for (uint16_t i = 0; i < sc.get_capacity(); ++i)
+      if (sc.is_valid_element(i)) {
+        const auto at_i = sc.get_multidimensional_index(i);
+        ss[at_i[1] * LS + at_i[0]] = sc[i];
+      }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float x[CPT], mx = -INFINITY;
+    uint any = 0;  // the row sees a position of this block
+#pragma unroll
+    for (uint c = 0; c < CPT; ++c) {
+      const uint col = CPT * part + c, pp = p0 + col, i = pp - p_start;
+      const bool seen = live && pp < hi && pp >= row_lo &&
+                        (pp < p_start || (a.masked ? i < 32 && (bits >> i & 1) : i <= j));
+      x[c] = seen ? ss[r * LS + col] * a.scale : -INFINITY;
+      any |= uint(seen);
+      mx = max(mx, x[c]);
+    }
+    for (ushort o_ = 1; o_ < TPR; o_ *= 2) {
+      mx = max(mx, simd_shuffle_xor(mx, o_));
+      any |= simd_shuffle_xor(any, o_);
+    }
+    const float mn = any ? max(m, mx) : m, corr = any ? exp(m - mn) : 1.0f;
+    float sum = 0;
+#pragma unroll
+    for (uint c = 0; c < CPT; ++c) {
+      const float e = any ? exp(x[c] - mn) : 0.0f;
+      sum += e;
+      ps[r * LP + CPT * part + c] = half(e);
+    }
+    for (ushort o_ = 1; o_ < TPR; o_ *= 2) sum += simd_shuffle_xor(sum, o_);
+    l = l * corr + sum;
+    m = mn;
+    if (part == 0) rescale[r] = corr;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+    for (uint16_t i = 0; i < o.get_capacity(); ++i)
+      if (o.is_valid_element(i)) o[i] *= rescale[o.get_multidimensional_index(i)[1]];
+    const tg_t pt(ps, dextents<int, 2>(int(n), int(BR)), array<int, 2>({1, int(LP)}));
+    const dev_t vt(vp + block, dextents<int, 2>(int(a.hd), int(n)), array<int, 2>({1, slot_rs}));
+    pv.run(pt, vt, o);
+  }
+  if (live && part == 0) {
+    dst[0] = m;
+    dst[1] = l;
+  }
+#pragma unroll
+  for (uint16_t i = 0; i < o.get_capacity(); ++i) {
+    if (!o.is_valid_element(i)) continue;
+    const auto at_i = o.get_multidimensional_index(i);
+    const uint row = uint(at_i[1]), d = uint(at_i[0]), rj = row / G, rg = row % G;
+    if (rj < rows && rg < h.ng && d < a.hd) share(partial, a, first + j0 + rj, h.h0 + rg, split)[2 + d] = o[i];
+  }
+}
+template [[host_name("vv_attn_span64")]] kernel decltype(attn_span<64>) attn_span<64>;
+template [[host_name("vv_attn_span128")]] kernel decltype(attn_span<128>) attn_span<128>;
+template [[host_name("vv_attn_span256")]] kernel decltype(attn_span<256>) attn_span<256>;
+
 // Prefill attention, flash style, on simdgroup matrices: attn_flash for the GPUs without the tensor API (M1 to M4,
 // or LARCH_METAL_TENSOR=0), where vv_attn re-reads every earlier K and V row for each q row. Same tiles and grid:
 // threadgroup (tile, q head) takes ATTN_FLASH_ROWS q rows of one sequence. Simdgroup g owns rows 8 g .. 8 g + 7 and
