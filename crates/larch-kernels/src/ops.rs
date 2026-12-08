@@ -714,6 +714,20 @@ pub fn gelu(s: &Stream, x: &Tensor, out: &Tensor) -> Result<(), KError> {
     check(unsafe { sys::larch_gelu(s.raw, &x, &o) })
 }
 
+/// `out = gelu(x)`, ggml_gelu_erf's exact form (Inkling 2's ViT); `out` may be `x`.
+pub fn gelu_erf(s: &Stream, x: &Tensor, out: &Tensor) -> Result<(), KError> {
+    let (x, o) = (on(s, x)?, written(s, out)?);
+    // SAFETY: see the module docs.
+    check(unsafe { sys::larch_gelu_erf(s.raw, &x, &o) })
+}
+
+/// `out = x` rounded to f16: an f32 residual into a gemm with no norm between (Inkling 2's merger).
+pub fn to_f16(s: &Stream, x: &Tensor, out: &Tensor) -> Result<(), KError> {
+    let (x, o) = (on(s, x)?, written(s, out)?);
+    // SAFETY: see the module docs.
+    check(unsafe { sys::larch_to_f16(s.raw, &x, &o) })
+}
+
 /// Gated DeltaNet step 1, the causal conv and SiLU of `x` `[n, channels]` with `w` f32
 /// `[channels, kernel]` over `state`'s `layer`: `q_lens[s]` rows per sequence, sequence `s` in slot
 /// `slots[s]`; a row whose `snaps` entry is >= 0 also leaves its state in that slot.

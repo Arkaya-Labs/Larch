@@ -322,6 +322,8 @@ impl Runtime {
             .template
             .render_tools_thinking(messages, tools, true, thinking)
             .map_err(|_| EngineError::InvalidRequest(invalid::CHAT_TEMPLATE))?;
+        // Inkling 2 gives each image a message block of its own, as llama.cpp's chat code does.
+        let rendered = v.split_media(&rendered, &IMAGE_MARK.to_string());
         let parts: Vec<&str> = rendered.split(IMAGE_MARK).collect();
         // A template that dropped or repeated a message's content cannot place its images.
         if parts.len() != images.len() + 1 {

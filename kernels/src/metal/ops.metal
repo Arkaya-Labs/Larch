@@ -1849,6 +1849,23 @@ kernel void vv_gelu(bytes_in x [[buffer(0)]], device uchar* out [[buffer(1)]], c
       half(0.5f * v * (1.0f + precise::tanh(0.79788456080286535588f * v * (1.0f + 0.044715f * v * v))));
 }
 
+// gelu_erf, ggml_gelu_erf in f32 with ggml-metal's erf (Abramowitz and Stegun 7.1.26, error under 1.5e-7; MSL has
+// no erf): rs0 x, rs2 out. Each thread reads the x it writes, so out may be x.
+kernel void vv_gelu_erf(bytes_in x [[buffer(0)]], device uchar* out [[buffer(1)]], constant ew_args& a [[buffer(2)]],
+                        uint2 g [[thread_position_in_grid]]) {
+  const float v = ((device const half*)(x + g.y * a.rs0))[g.x];
+  const float z = fabs(v * 0.70710678118654752440f), t = 1.0f / (1.0f + 0.3275911f * z);
+  const float e = 1.0f - (((((1.061405429f * t - 1.453152027f) * t) + 1.421413741f) * t - 0.284496736f) * t +
+                          0.254829592f) * t * exp(-z * z);
+  ((device half*)(out + g.y * a.rs2))[g.x] = half(0.5f * v * (1.0f + sign(v) * e));
+}
+
+// to_f16: f32 x rounded to f16 (to nearest even). rs0 x, rs2 out.
+kernel void vv_to_f16(bytes_in x [[buffer(0)]], device uchar* out [[buffer(1)]], constant ew_args& a [[buffer(2)]],
+                      uint2 g [[thread_position_in_grid]]) {
+  ((device half*)(out + g.y * a.rs2))[g.x] = half(((device const float*)(x + g.y * a.rs0))[g.x]);
+}
+
 // out = silu(gate) * up. rs0 gate, rs1 up, rs2 out.
 kernel void vv_silu_mul(bytes_in gate [[buffer(0)]], bytes_in up [[buffer(1)]], device uchar* out [[buffer(2)]],
                         constant ew_args& a [[buffer(3)]], uint2 g [[thread_position_in_grid]]) {

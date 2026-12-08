@@ -427,6 +427,14 @@ larch_status larch_sigmoid_mul(larch_stream*, const larch_tensor* x, const larch
  * activation. x, out: f16 [rows, d]; out may be x itself (same buffer, offset and strides), no other
  * overlap. A GPU backend may lack it and answer a valid call UNSUPPORTED. */
 larch_status larch_gelu(larch_stream*, const larch_tensor* x, const larch_tensor* out);
+/* ABI 8: out = 0.5 x (1 + erf(x / sqrt(2))) in f32, ggml_gelu_erf: the exact GELU, Inkling 2's ViT and
+ * projector activation. x, out as larch_gelu's; out may be x itself, no other overlap. A GPU backend may
+ * lack it and answer a valid call UNSUPPORTED. */
+larch_status larch_gelu_erf(larch_stream*, const larch_tensor* x, const larch_tensor* out);
+/* ABI 8: out = x rounded to f16 (to nearest, ties to even): an f32 residual into a linear layer with no norm
+ * between (Inkling 2's ViT output into its merger). x_f32: f32 [rows, d]. out: f16 [rows, d]. A GPU backend
+ * may lack it and answer a valid call UNSUPPORTED. */
+larch_status larch_to_f16(larch_stream*, const larch_tensor* x_f32, const larch_tensor* out);
 /* The residual update out = a_f32 + b_f16, no broadcast. a_f32: f32 [rows, d], the residual stream.
  * b_f16: f16 [rows, d]. out: f32 [rows, d]; out may be a_f32 itself (same buffer, offset and
  * strides), no other overlap. */

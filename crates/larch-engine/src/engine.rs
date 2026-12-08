@@ -709,8 +709,9 @@ struct Loaded {
 /// Encoded units the engine keeps, InternVL tiles: a step's image rows come from them, and a later
 /// turn whose prefix lost its KV finds a recent image's tiles here.
 const TILE_SLOTS: usize = 16;
-/// The same for Qwen images, each a unit of up to `max_tokens` rows (13 MB a slot at 1600 rows of
-/// 2048).
+/// The same for Qwen and Inkling images, each a unit of up to `max_tokens` rows (13 MB a slot at
+/// 1600 rows of 2048): the most, which the fit gives back before it halves the context
+/// ([`smaller_fit`]).
 const IMAGE_SLOTS: usize = 4;
 
 /// The projector and everything image rows need, allocated at load, so a step allocates nothing:
@@ -1771,6 +1772,27 @@ fn climb(fits: u32, short: u32) -> Option<u32> {
     (short.saturating_sub(fits) > CONTEXT_STEP).then(|| mid.max(fits + CONTEXT_STEP))
 }
 
+/// The fit's next try after a `context` that did not fit with `slots` of a projector's `all` image
+/// slots: half the slots at the same context (4, 2, then 1), then half the context ([`halve`], from
+/// `asked`, the caller's), down to `floor`, with every slot back. A slot is a cache: an image's rows
+/// are read within one step, so one slot serves, and a later turn that reads an image again
+/// re-encodes it (about 0.4 s at 1,600 rows).
+/// On a 24 GB Mac two of Inkling's 15 MB slots stood between a 4,096 and an 8,192 context.
+fn smaller_fit(
+    context: u32,
+    slots: usize,
+    all: usize,
+    floor: Option<u32>,
+    asked: u32,
+) -> Option<(u32, usize)> {
+    if slots > 1 {
+        return Some((context, slots / 2));
+    }
+    floor
+        .filter(|&f| context > f)
+        .map(|f| (halve(context, asked, f), all))
+}
+
 /// Whether graphs keep `GRAPH_FIT_MIN_KV` of the pool's blocks without them; [`gated_plan`] holds
 /// both every seat's graphs and their floor (one seat's) to it.
 /// `set_aside`: device bytes the load gave something beside the text model (a vision projector). They
@@ -1952,7 +1974,7 @@ impl Loaded {
         // its room, and before the pool's, so its memory is not the KV's. Its width is checked
         // against the model's below.
         let before_vision = crate::device_props(dev).map_err(backend_err)?.vram_free;
-        let vision = match &opts.mmproj {
+        let mut vision = match &opts.mmproj {
             None => None,
             Some(path) => {
                 let width = Projector::width(path)?;
@@ -1962,7 +1984,7 @@ impl Loaded {
                 let unit = u64::from(config.max_unit_rows()) * row;
                 let slots = match config {
                     ProjectorConfig::InternVl(_) => TILE_SLOTS,
-                    ProjectorConfig::Qwen(_) => IMAGE_SLOTS,
+                    ProjectorConfig::Qwen(_) | ProjectorConfig::Inkling(_) => IMAGE_SLOTS,
                 };
                 Some(VisionRt {
                     tiles: alloc(dev, slots as u64 * unit, partial.startup)?,
@@ -2095,12 +2117,23 @@ impl Loaded {
             kv,
             drafter.is_some() || opts.mtp(),
         );
+        // The image slots the fit may give back ([`smaller_fit`]); InternVL's tiles are not given:
+        // one image takes up to 13 of them.
+        let all_slots = match vision.as_ref().map(|v| &v.config) {
+            Some(ProjectorConfig::Qwen(_) | ProjectorConfig::Inkling(_)) => IMAGE_SLOTS,
+            _ => 0,
+        };
+        let slot_bytes = (vision.as_ref()).map_or(0, |v| v.tiles.bytes() / v.slots.len() as u64);
+        let mut image_slots = all_slots;
         // The last context that did not fit, or fit only at a speed cost, above the one tried: a
         // context left to the load climbs back toward it from the half that fit.
         let mut short_of: Option<u32> = None;
         // Climbing: the largest context that fit whole so far, and its plan.
         let mut climbed = None;
         let (dims, [ib, lb, sb], scratch, plan, graphs) = loop {
+            // The slots given back are free, and not the projector's.
+            let spare = (all_slots - image_slots) as u64 * slot_bytes;
+            let (free, vision_bytes) = (free + spare, vision_bytes - spare);
             let dims = Dims::of(&mc, rows, max_context);
             let pool_context = pool_context(paging, max_context, rows as u32);
             let bytes = dims.bytes(seqs_cap);
@@ -2191,18 +2224,24 @@ impl Loaded {
                 }
                 continue;
             }
+            let smaller = smaller_fit(max_context, image_slots, all_slots, floor, asked);
             match planned {
-                Err(LoadError::DoesNotFit { .. })
-                    if first_fit.is_none() && floor.is_some_and(|f| max_context > f) =>
-                {
-                    let floor = floor.unwrap_or(max_context);
-                    short_of = Some(max_context);
-                    max_context = halve(max_context, asked, floor);
+                Err(LoadError::DoesNotFit { .. }) if first_fit.is_none() && smaller.is_some() => {
+                    let (context, slots) = smaller.expect("checked");
+                    if context < max_context {
+                        short_of = Some(max_context);
+                    }
+                    (max_context, image_slots) = (context, slots);
                 }
                 Ok((p, kept)) if trade_context(lost(&p, kept), raised, max_context, asked) => {
                     short_of = Some(max_context);
-                    first_fit.get_or_insert((max_context, (dims, bytes, scratch, p, kept)));
+                    first_fit.get_or_insert((
+                        max_context,
+                        image_slots,
+                        (dims, bytes, scratch, p, kept),
+                    ));
                     max_context = halve(max_context, asked, crate::VISION_MIN_CONTEXT);
+                    image_slots = all_slots;
                 }
                 // A floor is not the graphs a smaller context may still get whole.
                 Ok((p, kept)) if !graphs_on || (kept && p.graph_bytes > 0 && !p.graph_floor) => {
@@ -2220,8 +2259,9 @@ impl Loaded {
                 }
                 // No smaller context got the graphs: the largest that fit, as before.
                 planned => match first_fit.take() {
-                    Some((context, chosen)) => {
+                    Some((context, slots, chosen)) => {
                         max_context = context;
+                        image_slots = slots;
                         break chosen;
                     }
                     None => {
@@ -2234,6 +2274,15 @@ impl Loaded {
         if !graphs {
             cfg.values[knob_id::DECODE_GRAPHS as usize] = 0.0;
         }
+        // The slots the fit gave back: the smaller tiles first, then the old ones go (the KV pool
+        // is not allocated yet, so both fit).
+        if image_slots < all_slots
+            && let Some(v) = vision.as_mut()
+        {
+            v.tiles = alloc(dev, image_slots as u64 * slot_bytes, partial.startup)?;
+            v.slots = vec![None; image_slots];
+        }
+        let vision_bytes = vision_bytes - (all_slots - image_slots) as u64 * slot_bytes;
         if std::env::var("LARCH_FIT_DIAGNOSTICS").is_ok_and(|v| v == "1")
             && let Some(w) = &weights
         {
@@ -7057,8 +7106,8 @@ mod tests {
         Capture, Dims, EffectiveConfig, Engine, FitPlan, GRAPH_BYTES, GraphKey, Loaded, Partial,
         Refusal, block_spans, budget_layers, capture_charge, eager_line, gated_plan,
         graph_decode_bucket, graph_reserve, graphs_fit, graphs_fit_gated, layer_download,
-        layer_upload, mixed_key, remeasured_charge, says_eager, startup_config, step_floor,
-        weights_mapped,
+        layer_upload, mixed_key, remeasured_charge, says_eager, smaller_fit, startup_config,
+        step_floor, weights_mapped,
     };
     use crate::{
         EngineEvent, EngineOptions, Finish, Forced, ModelClass, ReloadChange, Request, start_with,
@@ -7203,6 +7252,44 @@ mod tests {
         assert_eq!(budget_layers(Some(ns), 300, 24), 5);
         assert_eq!(budget_layers(Some(1.0), 1, 24), 24);
         assert_eq!(budget_layers(Some(1e9), 1590, 24), 1);
+    }
+
+    /// A load that does not fit gives back image slots, 4 then 2 then 1, before it halves the
+    /// context, and each halving tries every slot again; InternVL's tiles and a load without a
+    /// projector only halve.
+    #[test]
+    fn the_fit_gives_back_image_slots_before_the_context() {
+        let mut tries = vec![(16_384, 4)];
+        while let Some(next) =
+            (tries.last()).and_then(|&(c, n)| smaller_fit(c, n, 4, Some(4096), 16_384))
+        {
+            tries.push(next);
+        }
+        assert_eq!(
+            tries,
+            [
+                (16_384, 4),
+                (16_384, 2),
+                (16_384, 1),
+                (8192, 4),
+                (8192, 2),
+                (8192, 1),
+                (4096, 4),
+                (4096, 2),
+                (4096, 1)
+            ]
+        );
+        assert_eq!(
+            smaller_fit(16_384, 0, 0, Some(2048), 16_384),
+            Some((8192, 0))
+        );
+        assert_eq!(smaller_fit(3000, 0, 0, Some(2048), 3000), Some((2048, 0)));
+        assert_eq!(smaller_fit(16_384, 0, 0, None, 16_384), None);
+        // A context raised above the caller's (a projector's) halves to the caller's first.
+        assert_eq!(
+            smaller_fit(32_768, 1, 4, Some(2048), 20_000),
+            Some((20_000, 4))
+        );
     }
 
     /// A Qwen projector asks for a context four times InternVL's: its model's KV is about a ninth.
