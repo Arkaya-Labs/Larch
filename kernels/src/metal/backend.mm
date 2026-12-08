@@ -117,18 +117,19 @@ struct kernels {
 //   kernels at 2 rows or more (mmvq_verify's one-row route) run all rows in each simdgroup (vv_mmvq1r_*), so an
 //   expert's or w's columns come from memory once and then from cache. Every row's bits stay the per-pair and
 //   one-row kernels' (ctest verify_row_share). Default 1 once a Mac A/B times decode and check steps no slower.
-// LARCH_METAL_MOE_STAGED_ROWS (default 8; 0 off): mmvq_id and fused_moe_gate_up calls of that many rows up to 16
+// LARCH_METAL_MOE_STAGED_ROWS (default 0, off): mmvq_id and fused_moe_gate_up calls of that many rows up to 16
 //   (check steps) on Q3_K, Q4_K, Q5_K, Q6_K or Q8_0 experts take Splash's staged expert passes (planes_staged.metal,
 //   macOS 26.4 and Apple GPU family 10, else off): each expert's routes grouped on the GPU into tiles of up to 8 rows,
 //   so its weights are read once for them all. Not row-invariant: a row's bits depend on the rows that share its
-//   experts (fast checks, as Splash's), so exact checks (LARCH_EXACT_CHECKS=1) need it at 0. At the q36 shapes (M5)
-//   Splash's own tile took about half the per-pair kernels' time at 8 to 16 check rows that share experts and lost to
-//   them at 1 to 4 rows; revisit the default once this port is timed there (ctest ops_moe_staged runs it from 2).
+//   experts (fast checks, as Splash's), so exact checks (LARCH_EXACT_CHECKS=1) need it at 0. Off by default: reading
+//   the GGUF blocks in place, it measured (M5, q36 shapes, 7 Dec) 0.77-0.87x today's experts at 8-16 rows that share
+//   experts but 1.54x at 8 random rows; the same passes on Splash's planes ran at Splash's speed (0.46-0.56x shared,
+//   ~1.0x random), so turn it on once the loader repacks experts into planes (ctest ops_moe_staged runs it from 2).
 struct feed {
   bool concurrent = true, commit = true, profile = false, simd_kernels = true, moe_prefetch = true, gdn_wide = true,
        moe_narrow = true, gdn_chunk = true, attn_nax = true, attn_nax_hm = false, moe_nax = true,
        verify_one_row = false, row_share = false;
-  uint32_t moe_staged_rows = 8;
+  uint32_t moe_staged_rows = 0;
 };
 static constexpr uint32_t first_commit = 32, commit_every = 128;
 struct mtl_device : larch_device {

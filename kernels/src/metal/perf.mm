@@ -1689,7 +1689,8 @@ void run_pl_id(const arguments& parsed) {
   const bytes gw = quant(gq.dtype, int64_t(experts * n), int64_t(k), g);
   const bytes uw = quant(gq.dtype, int64_t(experts * n), int64_t(k), g);
   const bytes dw = quant(dq.dtype, int64_t(experts * k), int64_t(n), g);
-  const bytes x = halves(size_t(rows * k), g);
+  // x in [2^-6, 2^-5): random expert weights (up to ~100) would push larger activations past f16 (inf, then nan).
+  const bytes x = halves(size_t(rows * k), g, -5);
   const std::vector<int32_t> ids = draw_ids(rows, slots, experts, pool);
   std::vector<float> wts(static_cast<size_t>(pairs));
   for (auto& v : wts) v = std::uniform_real_distribution<float>(0.05f, 1.0f)(g);
