@@ -40,6 +40,7 @@ fn step(now: &str, st: StepState) -> Step {
 /// Fills `s` with the mockup's chats, models, engine numbers and memory.
 pub fn seed(s: &mut Ecl) {
     tasks(s);
+    dashboard(s);
     let now = now_ms();
     let min = 60_000;
     let gpu = (16. * GB) as u64;
@@ -795,6 +796,597 @@ fn tasks(s: &mut Ecl) {
         .collect();
 }
 
+/// The Dashboard's long payee, to see a name cut in its row and whole in the side panel.
+const LONG_PAYEE: &str = "The Very Long Name Community Credit Union Membership Dues Department";
+
+/// A sample statement's lines: kind, payee, the words the statement prints, group, day of the
+/// month, and the sum this month, last month and the month before ("" where there is none).
+type Lines = &'static [(
+    LedgerKind,
+    &'static str,
+    &'static str,
+    LedgerCategory,
+    u32,
+    [&'static str; 3],
+)];
+
+/// The sample checking account, in US dollars. Every payee here is invented.
+const CHECKING: Lines = &[
+    (
+        LedgerKind::Charge,
+        "Cedar Grove Apartments",
+        "CEDAR GROVE APTS RENT",
+        LedgerCategory::Housing,
+        1,
+        ["$1,850.00", "$1,850.00", "$1,850.00"],
+    ),
+    (
+        LedgerKind::Subscription,
+        "Fernhollow Fitness",
+        "FERNHOLLOW FITNESS",
+        LedgerCategory::Subscriptions,
+        1,
+        ["$39.00", "$39.00", "$39.00"],
+    ),
+    (
+        LedgerKind::Charge,
+        "Pinecone Transit",
+        "PINECONE TRANSIT CARD",
+        LedgerCategory::Transport,
+        2,
+        ["$40.00", "$40.00", "$40.00"],
+    ),
+    (
+        LedgerKind::Charge,
+        "Maple Street Market",
+        "MAPLE STREET MARKET",
+        LedgerCategory::Food,
+        3,
+        ["$86.42", "$74.18", "$92.60"],
+    ),
+    (
+        LedgerKind::Subscription,
+        "Glimmerpost Letters",
+        "GLIMMERPOST LETTERS",
+        LedgerCategory::Subscriptions,
+        5,
+        ["$4.00", "", ""],
+    ),
+    (
+        LedgerKind::Charge,
+        "Harborlight Utilities",
+        "HARBORLIGHT UTILITIES",
+        LedgerCategory::Utilities,
+        6,
+        ["$96.31", "$88.70", "$79.95"],
+    ),
+    (
+        LedgerKind::Subscription,
+        "Quillfeather Streaming",
+        "QUILLFEATHER STREAMING",
+        LedgerCategory::Subscriptions,
+        8,
+        ["$17.99", "$15.99", "$15.99"],
+    ),
+    (
+        LedgerKind::Charge,
+        "Brightkettle Café",
+        "BRIGHTKETTLE CAFE",
+        LedgerCategory::Food,
+        9,
+        ["$14.50", "$11.25", "$16.80"],
+    ),
+    (
+        LedgerKind::Charge,
+        "Riverbend Pharmacy",
+        "RIVERBEND PHARMACY",
+        LedgerCategory::Health,
+        11,
+        ["$23.18", "$9.99", "$41.06"],
+    ),
+    (
+        LedgerKind::Subscription,
+        "Bramblecloud Storage",
+        "BRAMBLECLOUD STORAGE",
+        LedgerCategory::Subscriptions,
+        12,
+        ["$2.99", "$2.99", "$2.99"],
+    ),
+    (
+        LedgerKind::Charge,
+        "Larkspur Mobile",
+        "LARKSPUR MOBILE",
+        LedgerCategory::Utilities,
+        15,
+        ["$45.00", "$45.00", "$45.00"],
+    ),
+    (
+        LedgerKind::Charge,
+        "Maple Street Market",
+        "MAPLE STREET MARKET",
+        LedgerCategory::Food,
+        17,
+        ["$112.07", "$131.55", "$58.13"],
+    ),
+    (
+        LedgerKind::Charge,
+        "Copperleaf Mutual",
+        "COPPERLEAF MUTUAL AUTO",
+        LedgerCategory::Insurance,
+        20,
+        ["$128.00", "$128.00", "$128.00"],
+    ),
+    (
+        LedgerKind::Charge,
+        "Quickfill Fuel",
+        "QUICKFILL FUEL 0412",
+        LedgerCategory::Transport,
+        23,
+        ["$52.40", "$47.85", "$49.10"],
+    ),
+    (
+        LedgerKind::Subscription,
+        LONG_PAYEE,
+        "VERY LONG NAME CMTY CU DUES",
+        LedgerCategory::Subscriptions,
+        25,
+        ["", "", "$60.00"],
+    ),
+    (
+        LedgerKind::Income,
+        "Checking interest",
+        "INTEREST PAID",
+        LedgerCategory::Income,
+        28,
+        ["$1.12", "$1.09", "$1.04"],
+    ),
+];
+
+/// The sample travel card, in euros, so the page shows two currencies.
+const TRAVEL_CARD: Lines = &[
+    (
+        LedgerKind::Subscription,
+        "Ottilie Language Lessons",
+        "OTTILIE SPRACHKURS",
+        LedgerCategory::Subscriptions,
+        20,
+        ["€12.00", "€12.00", "€12.00"],
+    ),
+    (
+        LedgerKind::Charge,
+        "Lindenblatt Bakery",
+        "BAECKEREI LINDENBLATT",
+        LedgerCategory::Food,
+        21,
+        ["€8.40", "", "€6.10"],
+    ),
+];
+
+/// Why the sample month whose ledger could not be read shows no figures.
+const DASH_FAILED: &str = "Could not read this month's ledger: permission denied (os error 13).";
+
+/// The Dashboard's sample months: this month and the two before it in full, then one whose
+/// ledger could not be read and one where nothing was. `LARCH_DEMO_DASHBOARD=loading`, `empty` or
+/// `error` puts this month in that state instead, to see each as the page opens.
+fn dashboard(s: &mut Ecl) {
+    use crate::dashboard_model::{Load, View};
+    use chrono::Months;
+    let today = chrono::Local::now().date_naive();
+    let (months, entries) = ledger_months(today);
+    let Some(this) = months.last().map(|m| m.0) else {
+        return;
+    };
+    for (month, summary) in months {
+        let view = View::new(summary, entries.clone());
+        s.dash.set(month, Load::Ready(Box::new(view)));
+    }
+    if let Some(month) = this.checked_sub_months(Months::new(3)) {
+        s.dash.set(month, Load::Failed(DASH_FAILED.into()));
+    }
+    match std::env::var("LARCH_DEMO_DASHBOARD").as_deref() {
+        Ok("loading") => s.dash.set(this, Load::Loading),
+        Ok("error") => s.dash.set(this, Load::Failed(DASH_FAILED.into())),
+        Ok("empty") => {
+            let nothing = demo_summary(this, today, &[], LedgerCoverage::default());
+            s.dash
+                .set(this, Load::Ready(Box::new(View::new(nothing, vec![]))));
+        }
+        _ => {}
+    }
+    s.dash.show_latest();
+}
+
+/// Where a sample line is: its source, a number standing in for the source's digest, and its
+/// page and line.
+struct At {
+    origin: LedgerOrigin,
+    doc: u64,
+    page: Option<u32>,
+    line: u32,
+}
+
+/// A sample entry on the line `quote`, which writes `amount` as the ledger would find it there.
+fn demo_entry(
+    kind: LedgerKind,
+    payee: &str,
+    amount: &str,
+    date: chrono::NaiveDate,
+    category: LedgerCategory,
+    at: At,
+    quote: String,
+) -> LedgerEntry {
+    let source = LedgerSource {
+        origin: at.origin,
+        // The demo has no source text to hash: the document's number stands in for its digest,
+        // which only tells a source's versions apart and is never shown.
+        sha256: format!("{:064x}", at.doc),
+        line: at.line,
+        page: at.page,
+        quote,
+    };
+    LedgerEntry {
+        id: LedgerEntryId::of(&source, kind),
+        kind,
+        payee: payee.into(),
+        amount: LedgerMoney::parse(amount).expect("the demo writes each sum one way"),
+        date,
+        due: None,
+        category,
+        source,
+    }
+}
+
+/// The sample ledger around `today`, oldest month first: the month four back, with nothing read,
+/// then this month and the two before it in full; and every entry they cite.
+fn ledger_months(
+    today: chrono::NaiveDate,
+) -> (Vec<(chrono::NaiveDate, LedgerSummary)>, Vec<LedgerEntry>) {
+    use chrono::{Datelike, Days, Months};
+    let this = today.with_day(1).unwrap_or(today);
+    let first = |back: u32| this.checked_sub_months(Months::new(back)).unwrap_or(this);
+    let last_day = |f: chrono::NaiveDate| {
+        (f.checked_add_months(Months::new(1)))
+            .and_then(|n| n.pred_opt())
+            .unwrap_or(f)
+    };
+    let file = |path: String| LedgerOrigin::File { path: path.into() };
+    let mut entries = Vec::new();
+    let mut full = Vec::new();
+    for back in [2u32, 1, 0] {
+        let k = back as usize;
+        let f = first(back);
+        let as_of = if back == 0 { today } else { last_day(f) };
+        // This month's lines fall no later than today.
+        let on = |day: u32| {
+            let day = if back == 0 { day.min(today.day()) } else { day };
+            f.checked_add_days(Days::new(u64::from(day - 1)))
+                .unwrap_or(f)
+        };
+        let doc = |n: u64| u64::from(back) * 10 + n;
+        let ym = f.format("%Y-%m").to_string();
+        let statements = [
+            (
+                CHECKING,
+                format!("Statements/checking-{ym}.pdf"),
+                1,
+                "%m/%d",
+            ),
+            (
+                TRAVEL_CARD,
+                format!("Statements/travel-card-{ym}.pdf"),
+                2,
+                "%d.%m.",
+            ),
+        ];
+        for (lines, path, n, day_format) in statements {
+            let printed = lines.iter().filter(|l| !l.5[k].is_empty());
+            // A line of print every other line of text, ten to a page.
+            for (i, (kind, payee, words, category, day, sums)) in (0u32..).zip(printed) {
+                let date = on(*day);
+                let amount = sums[k];
+                let at = At {
+                    origin: file(path.clone()),
+                    doc: doc(n),
+                    page: Some(1 + i / 10),
+                    line: 12 + 2 * i,
+                };
+                let quote = format!("{}  {words:<28}  {amount}", date.format(day_format));
+                entries.push(demo_entry(*kind, payee, amount, date, *category, at, quote));
+            }
+        }
+        // Pay, as the payroll app connected to Larch lists it.
+        for (n, day) in [(3, 15), (4, 28)] {
+            let date = on(day);
+            let at = At {
+                origin: LedgerOrigin::Connection {
+                    server_id: "payroll".into(),
+                    item_id: format!("paystub-{}", date.format("%Y-%m-%d")),
+                },
+                doc: doc(n),
+                page: None,
+                line: 9,
+            };
+            let (payee, amount) = ("Ottermere Studio", "$3,420.00");
+            let quote = format!("Net pay  {amount}");
+            let category = LedgerCategory::Income;
+            entries.push(demo_entry(
+                LedgerKind::Income,
+                payee,
+                amount,
+                date,
+                category,
+                at,
+                quote,
+            ));
+        }
+        // The month's bills, due after the day it was summed up.
+        let bills = [
+            (
+                5,
+                "Harborlight Utilities",
+                "harborlight",
+                ["$101.44", "$96.31", "$88.70"][k],
+                LedgerCategory::Utilities,
+                9,
+            ),
+            (
+                6,
+                "Copperleaf Mutual",
+                "copperleaf-auto",
+                "$128.00",
+                LedgerCategory::Insurance,
+                16,
+            ),
+        ];
+        for (n, payee, name, amount, category, days) in bills {
+            let due = as_of.checked_add_days(Days::new(days)).unwrap_or(as_of);
+            let at = At {
+                origin: file(format!("Bills/{name}-{ym}.pdf")),
+                doc: doc(n),
+                page: Some(1),
+                line: 8,
+            };
+            let quote = format!("Amount due {amount} by {}", due.format("%b %-d, %Y"));
+            let mut e = demo_entry(
+                LedgerKind::BillDue,
+                payee,
+                amount,
+                as_of,
+                category,
+                at,
+                quote,
+            );
+            e.due = Some(due);
+            entries.push(e);
+        }
+        // A plan renewing, as its notice in the mail says.
+        let renewal = [
+            Some((
+                "Copperleaf Mutual",
+                "home policy",
+                "$612.00",
+                LedgerCategory::Insurance,
+                24,
+            )),
+            Some((
+                "Larkspur Mobile",
+                "phone plan",
+                "$45.00",
+                LedgerCategory::Utilities,
+                20,
+            )),
+            None,
+        ][k];
+        if let Some((payee, what, amount, category, days)) = renewal {
+            let renews = as_of.checked_add_days(Days::new(days)).unwrap_or(as_of);
+            let at = At {
+                origin: LedgerOrigin::Mail {
+                    file: "Mail/inbox.mbox".into(),
+                    message_id: format!("<renewal-{ym}@example.invalid>"),
+                },
+                doc: doc(7),
+                page: None,
+                line: 3,
+            };
+            let quote = format!(
+                "Your {what} renews on {} at {amount}.",
+                renews.format("%B %-d, %Y")
+            );
+            let mut e = demo_entry(
+                LedgerKind::Renewal,
+                payee,
+                amount,
+                as_of,
+                category,
+                at,
+                quote,
+            );
+            e.due = Some(renews);
+            entries.push(e);
+        }
+        full.push((f, as_of, k, ym));
+    }
+    let gone = first(4);
+    let nothing = LedgerCoverage {
+        read: 0,
+        failed: vec![LedgerUnread {
+            origin: file(format!("Statements/checking-{}.pdf", gone.format("%Y-%m"))),
+            reason: "The file is password-protected.".into(),
+        }],
+        kept: 0,
+        dropped: vec![],
+    };
+    let mut months = vec![(
+        gone,
+        demo_summary(gone, last_day(gone), &entries[..0], nothing),
+    )];
+    for (f, as_of, k, ym) in full {
+        let kept = entries
+            .iter()
+            .filter(|e| e.date >= f && e.date <= as_of)
+            .count();
+        let unread = |path: String, reason: &str| LedgerUnread {
+            origin: file(path),
+            reason: reason.into(),
+        };
+        let dropped = |origin, line, reason: &str| LedgerDropped {
+            origin,
+            line,
+            reason: reason.into(),
+        };
+        let coverage = match k {
+            0 => LedgerCoverage {
+                read: 41,
+                failed: vec![
+                    unread(
+                        format!("Scans/receipt-{ym}-07.jpg"),
+                        "No text could be read from the image.",
+                    ),
+                    unread(
+                        format!("Statements/brokerage-{ym}.pdf"),
+                        "The file is password-protected.",
+                    ),
+                ],
+                kept,
+                dropped: vec![
+                    dropped(
+                        file(format!("Statements/checking-{ym}.pdf")),
+                        Some(31),
+                        "The amount was not on the line the worker cited.",
+                    ),
+                    dropped(
+                        LedgerOrigin::Mail {
+                            file: "Mail/inbox.mbox".into(),
+                            message_id: format!("<offer-{ym}@example.invalid>"),
+                        },
+                        Some(12),
+                        "The line has two sums and nothing says which was charged.",
+                    ),
+                    dropped(
+                        file(format!("Bills/harborlight-{ym}.pdf")),
+                        None,
+                        "The worker cited no line.",
+                    ),
+                ],
+            },
+            1 => LedgerCoverage {
+                read: 38,
+                failed: vec![],
+                kept,
+                dropped: vec![dropped(
+                    file(format!("Statements/travel-card-{ym}.pdf")),
+                    Some(14),
+                    "The date could not be read.",
+                )],
+            },
+            _ => LedgerCoverage {
+                read: 35,
+                failed: vec![unread(
+                    format!("Scans/receipt-{ym}-19.jpg"),
+                    "No text could be read from the image.",
+                )],
+                kept,
+                dropped: vec![],
+            },
+        };
+        months.push((f, demo_summary(f, as_of, &entries, coverage)));
+    }
+    (months, entries)
+}
+
+/// The sample summary of the month starting `first` as of `as_of`, from `entries`. Only the demo
+/// adds entries up here; the page gets its summaries from the ledger.
+fn demo_summary(
+    first: chrono::NaiveDate,
+    as_of: chrono::NaiveDate,
+    entries: &[LedgerEntry],
+    coverage: LedgerCoverage,
+) -> LedgerSummary {
+    use std::collections::BTreeMap;
+    let total = |of: &[&LedgerEntry]| {
+        let mut by: BTreeMap<LedgerCurrency, i64> = BTreeMap::new();
+        for e in of {
+            *by.entry(e.amount.currency).or_default() += e.amount.minor;
+        }
+        LedgerTotal {
+            amounts: (by.into_iter())
+                .map(|(currency, minor)| LedgerMoney { minor, currency })
+                .collect(),
+            entries: of.iter().map(|e| e.id.clone()).collect(),
+        }
+    };
+    let month: Vec<&LedgerEntry> = (entries.iter())
+        .filter(|e| e.date >= first && e.date <= as_of)
+        .collect();
+    let of = |kind: LedgerKind| month.iter().copied().filter(move |e| e.kind == kind);
+    let mut spent: BTreeMap<LedgerCategory, Vec<&LedgerEntry>> = BTreeMap::new();
+    for e in of(LedgerKind::Charge).chain(of(LedgerKind::Subscription)) {
+        spent.entry(e.category).or_default().push(e);
+    }
+    // Every subscription seen up to this month, its entries oldest first.
+    let mut subscriptions: BTreeMap<&str, Vec<&LedgerEntry>> = BTreeMap::new();
+    for e in entries
+        .iter()
+        .filter(|e| e.kind == LedgerKind::Subscription && e.date <= as_of)
+    {
+        subscriptions.entry(&e.payee).or_default().push(e);
+    }
+    let price_changes = (subscriptions.values())
+        .filter_map(|seen| match seen.as_slice() {
+            [.., was, now] if was.amount != now.amount && now.date >= first => {
+                Some(LedgerPriceChange {
+                    payee: now.payee.clone(),
+                    was: was.amount,
+                    now: now.amount,
+                    entries: vec![was.id.clone(), now.id.clone()],
+                })
+            }
+            _ => None,
+        })
+        .collect();
+    LedgerSummary {
+        month: first,
+        as_of,
+        spent: spent.into_iter().map(|(c, of)| (c, total(&of))).collect(),
+        income: total(&of(LedgerKind::Income).collect::<Vec<_>>()),
+        subscriptions: (subscriptions.into_iter())
+            .filter_map(|(payee, seen)| {
+                let last = seen.last()?;
+                Some(LedgerSubscription {
+                    payee: payee.into(),
+                    amount: last.amount,
+                    cadence: match payee {
+                        LONG_PAYEE => Some(LedgerCadence::Yearly),
+                        // Seen once: how often it charges is not known yet.
+                        "Glimmerpost Letters" => None,
+                        _ => Some(LedgerCadence::Monthly),
+                    },
+                    last_seen: last.date,
+                    entries: seen.iter().map(|e| e.id.clone()).collect(),
+                })
+            })
+            .collect(),
+        bills: (of(LedgerKind::BillDue))
+            .map(|e| LedgerBill {
+                payee: e.payee.clone(),
+                amount: e.amount,
+                due: e.due.unwrap_or(e.date),
+                entries: vec![e.id.clone()],
+            })
+            .collect(),
+        price_changes,
+        renewals: (of(LedgerKind::Renewal))
+            .map(|e| LedgerRenewal {
+                payee: e.payee.clone(),
+                amount: e.amount,
+                renews: e.due.unwrap_or(e.date),
+                entries: vec![e.id.clone()],
+            })
+            .collect(),
+        coverage,
+    }
+}
+
 fn helper(task: &str, now: &str, st: StepState, frac: Option<f32>) -> crate::crew::Helper {
     crate::crew::Helper {
         task: task.into(),
@@ -842,6 +1434,72 @@ mod tests {
         for c in cites {
             let hit = c.hit.clone().expect("each demo quote is on its page");
             assert!(!c.missing && c.page[hit].len() > 10, "{}", c.label);
+        }
+    }
+
+    /// The sample months add up to their entries, every entry a figure cites is there, and each
+    /// sum is on the line its entry quotes, as the ledger keeps only such numbers.
+    #[test]
+    fn the_demo_ledger_adds_up_and_quotes_its_sums() {
+        use crate::dashboard_model::View;
+        use chrono::NaiveDate;
+        use larch_app::contract::{LedgerCurrency, LedgerEntryId, LedgerMoney};
+        use std::collections::BTreeMap;
+        // Late in a month, and on its first day, when all of this month's lines fall on it.
+        for today in [(2026, 12, 29), (2027, 3, 1)] {
+            let today = NaiveDate::from_ymd_opt(today.0, today.1, today.2).unwrap();
+            let (months, entries) = super::ledger_months(today);
+            let by: BTreeMap<&LedgerEntryId, _> = entries.iter().map(|e| (&e.id, e)).collect();
+            assert_eq!(by.len(), entries.len(), "two sample lines share an id");
+            for e in &entries {
+                let sum = e.amount.to_string();
+                assert!(
+                    e.source.quote.contains(&sum),
+                    "{sum} is not on {}",
+                    e.source.quote
+                );
+                assert!(e.date <= today);
+            }
+            let add = |ids: &[LedgerEntryId]| {
+                let mut sums: BTreeMap<LedgerCurrency, i64> = BTreeMap::new();
+                for id in ids {
+                    *sums.entry(by[id].amount.currency).or_default() += by[id].amount.minor;
+                }
+                (sums.into_iter())
+                    .map(|(currency, minor)| LedgerMoney { minor, currency })
+                    .collect::<Vec<_>>()
+            };
+            for (_, s) in &months {
+                for t in s.spent.values().chain([&s.income]) {
+                    assert_eq!(t.amounts, add(&t.entries));
+                }
+                let cited = (s.subscriptions.iter().flat_map(|x| &x.entries))
+                    .chain(s.bills.iter().flat_map(|x| &x.entries))
+                    .chain(s.price_changes.iter().flat_map(|x| &x.entries))
+                    .chain(s.renewals.iter().flat_map(|x| &x.entries));
+                for id in cited {
+                    assert!(
+                        by.contains_key(id),
+                        "{} is cited but not an entry",
+                        id.as_str()
+                    );
+                }
+            }
+            // The newest month has every part of the page, in two currencies.
+            let (_, now) = months.last().unwrap();
+            assert_eq!(now.price_changes.len(), 1);
+            assert!(now.spent.values().any(|t| t.amounts.len() == 2));
+            assert!(!now.bills.is_empty() && !now.renewals.is_empty());
+            assert!(
+                now.subscriptions
+                    .iter()
+                    .any(|x| x.payee == super::LONG_PAYEE)
+            );
+            assert_eq!(now.coverage.failed.len(), 2);
+            // The oldest has nothing in it, and says what it could not read.
+            let (_, gone) = &months[0];
+            assert!(View::new(gone.clone(), vec![]).is_empty());
+            assert_eq!(gone.coverage.failed.len(), 1);
         }
     }
 }

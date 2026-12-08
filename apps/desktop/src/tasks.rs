@@ -1434,7 +1434,8 @@ pub fn page(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
     crate::ui::selects(page, cx)
 }
 
-fn empty(th: &Theme, head: &str, body: &str) -> Div {
+/// A page's empty state: a serif line and a quieter one under it.
+pub(crate) fn empty(th: &Theme, head: &str, body: &str) -> Div {
     div()
         .flex()
         .flex_col()

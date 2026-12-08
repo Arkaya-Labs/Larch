@@ -38,6 +38,7 @@ actions!(
     [
         NewChat,
         GoHome,
+        GoDashboard,
         GoChats,
         GoTasks,
         GoModels,
@@ -63,10 +64,12 @@ pub fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new(&k("M-n"), NewChat, Some("Ecl")),
         KeyBinding::new(&k("M-1"), GoHome, Some("Ecl")),
         KeyBinding::new(&k("M-2"), GoChats, Some("Ecl")),
-        // In the sidebar's order.
+        // In the sidebar's order, but for Dashboard: it came later, and takes M-6 so the other
+        // pages keep their keys.
         KeyBinding::new(&k("M-3"), GoTasks, Some("Ecl")),
         KeyBinding::new(&k("M-4"), GoModels, Some("Ecl")),
         KeyBinding::new(&k("M-5"), GoTools, Some("Ecl")),
+        KeyBinding::new(&k("M-6"), GoDashboard, Some("Ecl")),
         KeyBinding::new(&k("M-,"), GoSettings, Some("Ecl")),
         KeyBinding::new(&k("M-."), StopReply, Some("Ecl")),
         KeyBinding::new(&k("M-l"), FocusComposer, Some("Ecl")),
@@ -85,6 +88,7 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Shift-Enter", "New line"),
     ("M-.", "Stop the reply"),
     ("M-1 … M-5", "Home, Chats, Tasks, Models, Tools"),
+    ("M-6", "Dashboard"),
     ("M-,", "Settings"),
     ("M-Alt-B", "Show or hide a chat's side panel (Advanced)"),
     ("M-q", "Quit"),
@@ -107,6 +111,8 @@ pub fn now_ms() -> u64 {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Page {
     Home,
+    /// A month of money from the ledger (dashboard.rs).
+    Dashboard,
     Chats,
     Tasks,
     Chat,
@@ -651,6 +657,10 @@ pub struct Hf {
 /// The window.
 pub struct Ecl {
     pub core: Option<Arc<larch_app::App>>,
+    /// The Dashboard's months; filled by `--demo` only until the core serves the ledger.
+    pub dash: crate::dashboard_model::Model,
+    /// The Dashboard page's focus, so its Tab steps through the figures.
+    pub dash_focus: FocusHandle,
     pub tasks: crate::tasks_model::Model,
     pub task_goal: Entity<TextInput>,
     /// The composer's steps, one field each, in order.
@@ -955,6 +965,8 @@ impl Ecl {
             update_later: false,
             update_failed,
             core,
+            dash: Default::default(),
+            dash_focus: cx.focus_handle(),
             tasks: crate::tasks_model::Model::default(),
             task_goal,
             task_steps: Vec::new(),
@@ -3847,6 +3859,9 @@ fn a_model_switch_reads_as_loading_while_the_old_name_stays() {
 /// MCP and Connect pages share Tools, and Settings is at the foot.
 const NAV: &[(Page, &str, &str)] = &[
     (Page::Home, "home", "Home"),
+    // No icon draws a chart or money; the page icon, a document, stands for the statements and
+    // bills the page is read from.
+    (Page::Dashboard, "page", "Dashboard"),
     (Page::Chats, "chat", "Chats"),
     (Page::Tasks, "tasks", "Tasks"),
     (Page::Models, "models", "Models"),
@@ -7010,6 +7025,7 @@ impl Render for Ecl {
             // A page without the composer takes the focus back, so the shortcuts keep working.
             match self.page {
                 Page::Home | Page::Chat => window.focus(&self.composer.focus_handle(cx)),
+                Page::Dashboard => window.focus(&self.dash_focus),
                 _ => window.focus(&self.focus),
             }
         }
@@ -7146,6 +7162,7 @@ impl Render for Ecl {
                 .pb(u(40.))
                 .child(self.home(&th, cx))
                 .into_any_element(),
+            Page::Dashboard => crate::dashboard::page(self, &th, cx).into_any_element(),
             Page::Chats => div()
                 .id("chats")
                 .size_full()
@@ -7167,6 +7184,7 @@ impl Render for Ecl {
             .track_focus(&self.focus)
             .on_action(cx.listener(|s, _: &NewChat, w, cx| s.new_chat(w, cx)))
             .on_action(cx.listener(|s, _: &GoHome, _, cx| s.go(Page::Home, cx)))
+            .on_action(cx.listener(|s, _: &GoDashboard, _, cx| s.go(Page::Dashboard, cx)))
             .on_action(cx.listener(|s, _: &GoChats, _, cx| s.go(Page::Chats, cx)))
             .on_action(cx.listener(|s, _: &GoTasks, _, cx| s.go(Page::Tasks, cx)))
             .on_action(cx.listener(|s, _: &GoModels, _, cx| s.go(Page::Models, cx)))
@@ -7189,6 +7207,7 @@ impl Render for Ecl {
                 }
                 (s.popover, s.attach_menu) = (false, false);
                 s.docview = None;
+                s.dash.close();
                 s.armed = None;
                 s.editing = None;
                 s.editing_knob = None;
