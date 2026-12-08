@@ -341,6 +341,10 @@ fn zero_bills_say_none_is_due_and_until_when() {
     assert_eq!(bills.note.as_deref(), Some("Nothing due by Dec 28"));
     assert!(view.bills.is_empty());
     assert!(!view.figures().iter().any(|f| matches!(f, Figure::Bill(_))));
+    // Its panel says nothing is behind it, not that nothing was left out.
+    let panel = view.panel(Figure::Tile(TileKind::Bills)).unwrap();
+    assert!(panel.rows.is_empty());
+    assert_eq!(panel.none, "No lines are behind this figure.");
 }
 
 #[test]
@@ -405,7 +409,9 @@ fn a_figure_of_two_entries_lists_both_sources_in_its_panel() {
         .iter()
         .find(|r| r.full == "Tunefield")
         .unwrap();
-    let Panel { title, value, rows } = view.panel(tune.figure).unwrap();
+    let Panel {
+        title, value, rows, ..
+    } = view.panel(tune.figure).unwrap();
     assert_eq!(title, "Tunefield");
     assert_eq!(value, ["$12.99 a month", "Last charged Nov 14"]);
     assert_eq!(
@@ -469,6 +475,7 @@ fn the_coverage_panel_lists_what_was_left_out_and_why() {
         "41 documents read, 1 could not be read, 1 number dropped"
     );
     let panel = view.panel(Figure::Coverage).unwrap();
+    assert_eq!(panel.none, "Nothing was left out.");
     let rows: Vec<_> = panel
         .rows
         .iter()
@@ -534,6 +541,37 @@ fn subscriptions_add_up_by_the_month_and_say_what_they_leave_out() {
     assert_eq!(
         puzzle.detail,
         "Last charged Nov 27 · how often is not known yet"
+    );
+}
+
+#[test]
+fn a_sum_past_what_a_number_holds_says_so_and_the_last_dates_do_not_panic() {
+    let (mut summary, entries) = november();
+    // A weekly sum this large is more than an i64 holds once made monthly, even on its own.
+    summary.subscriptions.clear();
+    summary.subscriptions.push(LedgerSubscription {
+        payee: "Boundless Weekly".into(),
+        amount: LedgerMoney {
+            minor: i64::MAX / 2,
+            currency: money("$1.00").currency,
+        },
+        cadence: Some(LedgerCadence::Weekly),
+        last_seen: d(2026, 11, 27),
+        entries: vec![],
+    });
+    let view = View::of(&summary, &entries);
+    assert_eq!(
+        tile(&view, TileKind::Subscriptions).values,
+        ["Too large to add up"]
+    );
+
+    // Thirty days past the last date a calendar holds is no date at all.
+    let mut summary = empty_month();
+    summary.as_of = NaiveDate::MAX;
+    let view = View::of(&summary, &[]);
+    assert_eq!(
+        tile(&view, TileKind::Bills).note.as_deref(),
+        Some("Nothing due")
     );
 }
 

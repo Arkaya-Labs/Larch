@@ -562,12 +562,7 @@ fn panel(p: &Panel, th: &Theme, beside: bool, cx: &mut Context<Ecl>) -> AnyEleme
         )
         .child(div().h(u(1.)).bg(th.line))
         .when(p.rows.is_empty(), |d| {
-            d.child(
-                div()
-                    .text_size(u(13.5))
-                    .text_color(th.ink2)
-                    .child("Nothing was left out."),
-            )
+            d.child(div().text_size(u(13.5)).text_color(th.ink2).child(p.none))
         })
         .children(p.rows.iter().map(|r| source(th, r)));
     if beside {
@@ -579,6 +574,8 @@ fn panel(p: &Panel, th: &Theme, beside: bool, cx: &mut Context<Ecl>) -> AnyEleme
             .right_0()
             .h_full()
             .shadow(shadow(th))
+            // Over the page, so a click on the panel stays on it.
+            .occlude()
             .child(body)
             .into_any_element()
     }

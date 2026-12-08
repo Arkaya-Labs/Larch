@@ -128,6 +128,8 @@ pub struct Panel {
     pub value: Vec<String>,
     /// Its sources, one per entry, in the ledger's order.
     pub rows: Vec<SourceRow>,
+    /// What the panel says when `rows` is empty.
+    pub none: &'static str,
 }
 
 /// One month as the page shows it, made once from the ledger's `Summary` and its entries.
@@ -285,11 +287,11 @@ impl View {
         let unknown = (summary.subscriptions.iter())
             .filter(|s| s.cadence.is_none())
             .count();
-        let monthly = add_up(
-            (summary.subscriptions.iter())
-                .filter_map(|s| Some((s.amount, s.cadence?)))
-                .map(|(m, c)| per_month(m, c)),
-        );
+        let monthly = (summary.subscriptions.iter())
+            .filter_map(|s| Some((s.amount, s.cadence?)))
+            .map(|(m, c)| per_month(m, c).ok_or(()))
+            .collect::<Result<Vec<_>, ()>>()
+            .and_then(|v| add_up(v.into_iter()));
         let n = summary.subscriptions.len();
         let mut note = (n > 0).then(|| count(n, "subscription", "subscriptions"));
         if unknown > 0
@@ -312,13 +314,16 @@ impl View {
             Figure::Tile(TileKind::Bills),
             ids(summary.bills.iter().flat_map(|b| &b.entries)),
         );
-        let due_by = as_of + chrono::Days::new(DUE_WITHIN_DAYS);
+        let due_by = as_of.checked_add_days(chrono::Days::new(DUE_WITHIN_DAYS));
         let bills_tile = Tile {
             figure: Figure::Tile(TileKind::Bills),
             label: format!("Bills due in {DUE_WITHIN_DAYS} days"),
             values: sums(add_up(summary.bills.iter().map(|b| b.amount)), "None due"),
             note: Some(match &next_bill {
-                None => format!("Nothing due by {}", day(due_by, as_of)),
+                None => match due_by {
+                    Some(by) => format!("Nothing due by {}", day(by, as_of)),
+                    None => "Nothing due".into(),
+                },
                 Some((payee, due)) => format!(
                     "{} · next {}, {}",
                     count(summary.bills.len(), "bill", "bills"),
@@ -430,6 +435,7 @@ impl View {
                     title: "What was read".into(),
                     value: vec![self.coverage.clone()],
                     rows: self.left_out.clone(),
+                    none: "Nothing was left out.",
                 });
             }
         };
@@ -445,7 +451,12 @@ impl View {
                 },
             })
             .collect();
-        Some(Panel { title, value, rows })
+        Some(Panel {
+            title,
+            value,
+            rows,
+            none: "No lines are behind this figure.",
+        })
     }
 }
 
@@ -739,8 +750,8 @@ fn every(c: LedgerCadence) -> &'static str {
 }
 
 /// What a subscription of `m` every `c` costs a month, to the nearest minor unit: a week is 52
-/// in 12 months.
-fn per_month(m: LedgerMoney, c: LedgerCadence) -> LedgerMoney {
+/// in 12 months. `None` past an `i64`, which only a weekly sum near the top of one reaches.
+fn per_month(m: LedgerMoney, c: LedgerCadence) -> Option<LedgerMoney> {
     let (num, den): (i128, i128) = match c {
         LedgerCadence::Weekly => (52, 12),
         LedgerCadence::Monthly => (1, 1),
@@ -750,12 +761,10 @@ fn per_month(m: LedgerMoney, c: LedgerCadence) -> LedgerMoney {
     let x = i128::from(m.minor) * num;
     // Half away from zero.
     let minor = (x + x.signum() * den / 2) / den;
-    LedgerMoney {
-        // At most 52/12 of an i64, so a weekly sum near the top of an i64 saturates; the ledger's
-        // sums never come near.
-        minor: i64::try_from(minor).unwrap_or(if minor < 0 { i64::MIN } else { i64::MAX }),
+    Some(LedgerMoney {
+        minor: i64::try_from(minor).ok()?,
         currency: m.currency,
-    }
+    })
 }
 
 /// The sums of `amounts`, one per currency in code order; `Err` if one passes an `i64`.

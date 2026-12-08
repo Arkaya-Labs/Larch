@@ -68,6 +68,8 @@ pub fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new(&k("M-3"), GoTasks, Some("Ecl")),
         KeyBinding::new(&k("M-4"), GoModels, Some("Ecl")),
         KeyBinding::new(&k("M-5"), GoTools, Some("Ecl")),
+        // Added after the others, so it takes the next number and theirs stay as they were.
+        KeyBinding::new(&k("M-6"), GoDashboard, Some("Ecl")),
         KeyBinding::new(&k("M-,"), GoSettings, Some("Ecl")),
         KeyBinding::new(&k("M-."), StopReply, Some("Ecl")),
         KeyBinding::new(&k("M-l"), FocusComposer, Some("Ecl")),
@@ -86,6 +88,7 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Shift-Enter", "New line"),
     ("M-.", "Stop the reply"),
     ("M-1 … M-5", "Home, Chats, Tasks, Models, Tools"),
+    ("M-6", "Dashboard"),
     ("M-,", "Settings"),
     ("M-Alt-B", "Show or hide a chat's side panel (Advanced)"),
     ("Tab … Enter", "Dashboard: go to a figure, show its sources"),
