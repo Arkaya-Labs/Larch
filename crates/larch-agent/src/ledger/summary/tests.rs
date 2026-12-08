@@ -1,0 +1,735 @@
+//! Each summary rule, table by table, with its edges: month ends, the leap day, a skipped
+//! month, two currencies, one charge in two sources, sums past an `i64`. Payees and files are
+//! invented.
+
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use super::*;
+use crate::ledger::{Origin, Source};
+
+/// Lines of the synthetic sources, so no two entries share an id.
+static LINE: AtomicU32 = AtomicU32::new(1);
+
+fn day(year: i32, month: u32, day: u32) -> NaiveDate {
+    NaiveDate::from_ymd_opt(year, month, day).unwrap()
+}
+
+fn money(minor: i64, code: &str) -> Money {
+    Money {
+        minor,
+        currency: code.parse().unwrap(),
+    }
+}
+
+fn usd(minor: i64) -> Money {
+    money(minor, "USD")
+}
+
+fn eur(minor: i64) -> Money {
+    money(minor, "EUR")
+}
+
+/// An entry of `kind` on a new line of the synthetic file `file`, in the kind's usual category.
+fn entry(file: &str, kind: Kind, payee: &str, amount: Money, date: NaiveDate) -> Entry {
+    let source = Source {
+        origin: Origin::File { path: file.into() },
+        sha256: larch::bench::hex(&larch::bench::sha256(file.as_bytes())),
+        line: LINE.fetch_add(1, Ordering::Relaxed),
+        page: None,
+        quote: format!("{date} {payee} {amount}"),
+    };
+    let category = match kind {
+        Kind::Charge => Category::Other,
+        Kind::Subscription => Category::Subscriptions,
+        Kind::Income => Category::Income,
+        Kind::BillDue => Category::Utilities,
+        Kind::Renewal => Category::Insurance,
+    };
+    Entry {
+        id: EntryId::of(&source, kind),
+        kind,
+        payee: payee.into(),
+        amount,
+        date,
+        due: None,
+        category,
+        source,
+    }
+}
+
+/// A charge in the statement.
+fn charge(payee: &str, amount: Money, date: NaiveDate) -> Entry {
+    entry("statements/card.txt", Kind::Charge, payee, amount, date)
+}
+
+fn in_category(mut e: Entry, category: Category) -> Entry {
+    e.category = category;
+    e
+}
+
+fn due_on(mut e: Entry, due: NaiveDate) -> Entry {
+    e.due = Some(due);
+    e
+}
+
+fn ids(entries: &[&Entry]) -> Vec<EntryId> {
+    entries.iter().map(|e| e.id.clone()).collect()
+}
+
+#[test]
+fn payees_compare_by_letters_and_digits() {
+    let cases = [
+        ("Larkspur Lane Rentals", "larkspur lane rentals"),
+        ("LARKSPUR  LANE RENTALS.", "larkspur lane rentals"),
+        ("  Tidepool-Streaming*Plan 2 ", "tidepool streaming plan 2"),
+        ("Larkspur Lane Rentals, LLC", "larkspur lane rentals llc"),
+        ("Café Ümlaut", "café ümlaut"),
+        ("", ""),
+    ];
+    for (payee, key) in cases {
+        assert_eq!(payee_key(payee), key, "{payee}");
+    }
+}
+
+#[test]
+fn cadence_is_the_shortest_gap() {
+    let d = |m, n| day(2026, m, n);
+    let cases = [
+        (vec![], None),
+        (vec![d(10, 1)], None),
+        (vec![d(10, 1), d(10, 8)], Some(Cadence::Weekly)),
+        (vec![d(1, 31), d(2, 28)], Some(Cadence::Monthly)),
+        (vec![d(8, 5), d(10, 5)], None),
+        (vec![d(1, 15), d(4, 15)], Some(Cadence::Quarterly)),
+        (vec![day(2025, 11, 1), d(10, 31)], Some(Cadence::Yearly)),
+        (vec![d(1, 1), d(1, 20)], None),
+        // The shortest gap decides: a weekly plan that missed a week is still weekly.
+        (vec![d(10, 1), d(10, 15), d(10, 22)], Some(Cadence::Weekly)),
+    ];
+    for (dates, want) in cases {
+        assert_eq!(cadence(&dates), want, "{dates:?}");
+    }
+}
+
+#[test]
+fn spent_and_income_keep_to_the_month() {
+    struct Case {
+        name: &'static str,
+        entries: Vec<Entry>,
+        month: NaiveDate,
+        /// Each category's sums, and how many entries are behind them.
+        spent: Vec<(Category, Vec<Money>, usize)>,
+        income: Vec<Money>,
+    }
+    let food = |amount, date| in_category(charge("Corner Grocer", amount, date), Category::Food);
+    let cases = [
+        Case {
+            name: "the month's first and last days, not the days around them",
+            entries: vec![
+                food(usd(100), day(2026, 9, 30)),
+                food(usd(200), day(2026, 10, 1)),
+                food(usd(400), day(2026, 10, 31)),
+                food(usd(800), day(2026, 11, 1)),
+            ],
+            month: day(2026, 10, 1),
+            spent: vec![(Category::Food, vec![usd(600)], 2)],
+            income: vec![],
+        },
+        Case {
+            name: "the leap day is February's",
+            entries: vec![
+                food(usd(100), day(2028, 2, 28)),
+                food(usd(200), day(2028, 2, 29)),
+                food(usd(400), day(2028, 3, 1)),
+            ],
+            month: day(2028, 2, 10),
+            spent: vec![(Category::Food, vec![usd(300)], 2)],
+            income: vec![],
+        },
+        Case {
+            name: "two currencies are two sums",
+            entries: vec![
+                in_category(
+                    charge("Larkspur Lane Rentals", usd(185_000), day(2026, 10, 1)),
+                    Category::Housing,
+                ),
+                in_category(
+                    charge("Quayside Lettings", eur(90_000), day(2026, 10, 2)),
+                    Category::Housing,
+                ),
+                food(usd(4_250), day(2026, 10, 3)),
+            ],
+            month: day(2026, 10, 1),
+            spent: vec![
+                (Category::Housing, vec![eur(90_000), usd(185_000)], 2),
+                (Category::Food, vec![usd(4_250)], 1),
+            ],
+            income: vec![],
+        },
+        Case {
+            name: "a refund lowers its category",
+            entries: vec![
+                food(usd(5_000), day(2026, 10, 3)),
+                food(usd(-2_000), day(2026, 10, 9)),
+            ],
+            month: day(2026, 10, 1),
+            spent: vec![(Category::Food, vec![usd(3_000)], 2)],
+            income: vec![],
+        },
+        Case {
+            name: "income is its own figure, in each currency",
+            entries: vec![
+                entry(
+                    "pay/october.txt",
+                    Kind::Income,
+                    "Quillfeather Studio",
+                    usd(412_000),
+                    day(2026, 10, 15),
+                ),
+                entry(
+                    "pay/october.txt",
+                    Kind::Income,
+                    "Harbourlight Press",
+                    eur(10_000),
+                    day(2026, 10, 20),
+                ),
+                entry(
+                    "pay/september.txt",
+                    Kind::Income,
+                    "Quillfeather Studio",
+                    usd(412_000),
+                    day(2026, 9, 15),
+                ),
+            ],
+            month: day(2026, 10, 1),
+            spent: vec![],
+            income: vec![eur(10_000), usd(412_000)],
+        },
+        Case {
+            name: "a subscription is spending; a bill due and a renewal are not",
+            entries: vec![
+                entry(
+                    "mail/receipts.txt",
+                    Kind::Subscription,
+                    "Tidepool Streaming",
+                    usd(1_299),
+                    day(2026, 10, 5),
+                ),
+                entry(
+                    "bills/power.txt",
+                    Kind::BillDue,
+                    "Brightwave Power",
+                    usd(8_412),
+                    day(2026, 10, 20),
+                ),
+                entry(
+                    "mail/renewals.txt",
+                    Kind::Renewal,
+                    "Northfield Mutual",
+                    usd(48_000),
+                    day(2026, 10, 28),
+                ),
+            ],
+            month: day(2026, 10, 1),
+            spent: vec![(Category::Subscriptions, vec![usd(1_299)], 1)],
+            income: vec![],
+        },
+        Case {
+            name: "no entries",
+            entries: vec![],
+            month: day(2026, 10, 1),
+            spent: vec![],
+            income: vec![],
+        },
+    ];
+    for case in cases {
+        let s = summarize(&case.entries, case.month, day(2026, 10, 31));
+        assert_eq!(s.month, first_of(case.month), "{}", case.name);
+        let spent: Vec<(Category, Vec<Money>, usize)> = (s.spent.iter())
+            .map(|(c, t)| (*c, t.amounts.clone(), t.entries.len()))
+            .collect();
+        let mut want = case.spent;
+        want.sort_by_key(|(c, _, _)| *c);
+        assert_eq!(spent, want, "{}", case.name);
+        assert_eq!(s.income.amounts, case.income, "{}", case.name);
+        assert_eq!(s.coverage.kept, case.entries.len(), "{}", case.name);
+        assert!(s.coverage.dropped.is_empty(), "{}", case.name);
+    }
+}
+
+#[test]
+fn one_charge_in_two_sources_counts_once() {
+    let on = |n| day(2026, 10, n);
+    let statement =
+        |kind, payee: &str, amount, n| entry("statements/card.txt", kind, payee, amount, on(n));
+    let receipt =
+        |kind, payee: &str, amount, n| entry("mail/receipts.txt", kind, payee, amount, on(n));
+    let other = |kind, payee: &str, amount, n| entry("mail/other.txt", kind, payee, amount, on(n));
+    let c = Kind::Charge;
+    let cases = [
+        (
+            "statement and receipt, two days apart, payee in other case",
+            vec![
+                statement(c, "LARKSPUR LANE RENTALS", usd(185_000), 1),
+                receipt(c, "Larkspur Lane Rentals", usd(185_000), 3),
+            ],
+            usd(185_000),
+        ),
+        (
+            "three days apart are two charges",
+            vec![
+                statement(c, "Larkspur Lane Rentals", usd(185_000), 1),
+                receipt(c, "Larkspur Lane Rentals", usd(185_000), 4),
+            ],
+            usd(370_000),
+        ),
+        (
+            "two equal charges in one statement are two",
+            vec![
+                statement(c, "Corner Grocer", usd(450), 7),
+                statement(c, "Corner Grocer", usd(450), 7),
+            ],
+            usd(900),
+        ),
+        (
+            "another amount is another charge",
+            vec![
+                statement(c, "Corner Grocer", usd(450), 7),
+                receipt(c, "Corner Grocer", usd(451), 7),
+            ],
+            usd(901),
+        ),
+        (
+            "another payee is another charge",
+            vec![
+                statement(c, "Corner Grocer", usd(450), 7),
+                receipt(c, "Corner Bakery", usd(450), 7),
+            ],
+            usd(900),
+        ),
+        (
+            "a charge and a subscription receipt are one",
+            vec![
+                statement(c, "Tidepool Streaming", usd(1_299), 5),
+                receipt(Kind::Subscription, "Tidepool Streaming", usd(1_299), 5),
+            ],
+            usd(1_299),
+        ),
+        (
+            "a charge and an income are not",
+            vec![
+                statement(c, "Corner Grocer", usd(450), 7),
+                receipt(Kind::Income, "Corner Grocer", usd(450), 7),
+            ],
+            usd(450),
+        ),
+        (
+            "each joins the first charge it is near, not a chain",
+            vec![
+                statement(c, "Corner Grocer", usd(450), 1),
+                receipt(c, "Corner Grocer", usd(450), 3),
+                other(c, "Corner Grocer", usd(450), 5),
+            ],
+            usd(900),
+        ),
+    ];
+    for (name, entries, spent) in cases {
+        let s = summarize(&entries, on(1), on(31));
+        let total = s.spent.values().next().unwrap();
+        assert_eq!(total.amounts, vec![spent], "{name}");
+        // Counted once or not, every entry's source stays on the figure.
+        let spending: Vec<&Entry> = (entries.iter())
+            .filter(|e| class(e.kind) == Class::Spending)
+            .collect();
+        let mut on_figure = total.entries.clone();
+        on_figure.sort();
+        let mut want = ids(&spending);
+        want.sort();
+        assert_eq!(on_figure, want, "{name}");
+    }
+}
+
+#[test]
+fn subscriptions_and_their_price_changes() {
+    struct Case {
+        name: &'static str,
+        entries: Vec<Entry>,
+        month: NaiveDate,
+        /// Payee, amount, cadence and last day of each subscription.
+        rows: Vec<(&'static str, Money, Option<Cadence>, NaiveDate)>,
+        /// Was and now of each price change.
+        changes: Vec<(Money, Money)>,
+    }
+    let plan = |amount, date| charge("Tidepool Streaming", amount, date);
+    let named = |amount, date| {
+        entry(
+            "mail/receipts.txt",
+            Kind::Subscription,
+            "Fernleaf Cloud",
+            amount,
+            date,
+        )
+    };
+    let oct = day(2026, 10, 1);
+    let cases = [
+        Case {
+            name: "a charge in each of the last three months",
+            entries: vec![
+                plan(usd(999), day(2026, 8, 5)),
+                plan(usd(999), day(2026, 9, 5)),
+                plan(usd(999), day(2026, 10, 5)),
+            ],
+            month: oct,
+            rows: vec![(
+                "Tidepool Streaming",
+                usd(999),
+                Some(Cadence::Monthly),
+                day(2026, 10, 5),
+            )],
+            changes: vec![],
+        },
+        Case {
+            name: "a subscription that skipped a month",
+            entries: vec![
+                plan(usd(999), day(2026, 8, 5)),
+                plan(usd(999), day(2026, 10, 5)),
+            ],
+            month: oct,
+            rows: vec![(
+                "Tidepool Streaming",
+                usd(999),
+                Some(Cadence::Monthly),
+                day(2026, 10, 5),
+            )],
+            changes: vec![],
+        },
+        Case {
+            name: "one month is not enough",
+            entries: vec![plan(usd(999), day(2026, 10, 5))],
+            month: oct,
+            rows: vec![],
+            changes: vec![],
+        },
+        Case {
+            name: "months before the last three do not count",
+            entries: vec![
+                plan(usd(999), day(2026, 6, 5)),
+                plan(usd(999), day(2026, 7, 5)),
+                plan(usd(999), day(2026, 10, 5)),
+            ],
+            month: oct,
+            rows: vec![],
+            changes: vec![],
+        },
+        Case {
+            name: "charges after the month do not count",
+            entries: vec![
+                plan(usd(999), day(2026, 10, 5)),
+                plan(usd(999), day(2026, 11, 5)),
+            ],
+            month: oct,
+            rows: vec![],
+            changes: vec![],
+        },
+        Case {
+            name: "amounts more than 5% apart are not one plan",
+            entries: vec![
+                plan(usd(1_000), day(2026, 9, 5)),
+                plan(usd(1_060), day(2026, 10, 5)),
+            ],
+            month: oct,
+            rows: vec![],
+            changes: vec![],
+        },
+        Case {
+            name: "within 5% is one plan, and its price changed",
+            entries: vec![
+                plan(usd(1_000), day(2026, 9, 5)),
+                plan(usd(1_050), day(2026, 10, 5)),
+            ],
+            month: oct,
+            rows: vec![(
+                "Tidepool Streaming",
+                usd(1_050),
+                Some(Cadence::Monthly),
+                day(2026, 10, 5),
+            )],
+            changes: vec![(usd(1_000), usd(1_050))],
+        },
+        Case {
+            name: "a raise after two equal months",
+            entries: vec![
+                plan(usd(999), day(2026, 8, 5)),
+                plan(usd(999), day(2026, 9, 5)),
+                plan(usd(1_299), day(2026, 10, 5)),
+            ],
+            month: oct,
+            rows: vec![(
+                "Tidepool Streaming",
+                usd(1_299),
+                Some(Cadence::Monthly),
+                day(2026, 10, 5),
+            )],
+            changes: vec![(usd(999), usd(1_299))],
+        },
+        Case {
+            name: "several charges a month are shopping, not a plan",
+            entries: vec![
+                charge("Corner Grocer", usd(8_520), day(2026, 9, 3)),
+                charge("Corner Grocer", usd(8_610), day(2026, 9, 17)),
+                charge("Corner Grocer", usd(8_550), day(2026, 10, 2)),
+                charge("Corner Grocer", usd(8_590), day(2026, 10, 16)),
+            ],
+            month: oct,
+            rows: vec![],
+            changes: vec![],
+        },
+        Case {
+            name: "two currencies are not one plan",
+            entries: vec![
+                plan(usd(999), day(2026, 9, 5)),
+                plan(eur(999), day(2026, 10, 5)),
+            ],
+            month: oct,
+            rows: vec![],
+            changes: vec![],
+        },
+        Case {
+            name: "a refund is not a charge of the plan",
+            entries: vec![
+                plan(usd(999), day(2026, 9, 5)),
+                plan(usd(999), day(2026, 10, 5)),
+                plan(usd(-999), day(2026, 10, 6)),
+            ],
+            month: oct,
+            rows: vec![(
+                "Tidepool Streaming",
+                usd(999),
+                Some(Cadence::Monthly),
+                day(2026, 10, 5),
+            )],
+            changes: vec![],
+        },
+        Case {
+            name: "an entry of kind Subscription, once: no cadence yet",
+            entries: vec![named(usd(4_800), day(2026, 3, 9))],
+            month: oct,
+            rows: vec![("Fernleaf Cloud", usd(4_800), None, day(2026, 3, 9))],
+            changes: vec![],
+        },
+        Case {
+            name: "of kind Subscription, weekly",
+            entries: vec![
+                named(usd(300), day(2026, 10, 1)),
+                named(usd(300), day(2026, 10, 8)),
+                named(usd(300), day(2026, 10, 15)),
+            ],
+            month: oct,
+            rows: vec![(
+                "Fernleaf Cloud",
+                usd(300),
+                Some(Cadence::Weekly),
+                day(2026, 10, 15),
+            )],
+            changes: vec![],
+        },
+        Case {
+            name: "of kind Subscription, yearly, both charges in the twelve months",
+            entries: vec![
+                named(usd(4_800), day(2025, 11, 1)),
+                named(usd(5_400), day(2026, 10, 31)),
+            ],
+            month: oct,
+            rows: vec![(
+                "Fernleaf Cloud",
+                usd(5_400),
+                Some(Cadence::Yearly),
+                day(2026, 10, 31),
+            )],
+            changes: vec![(usd(4_800), usd(5_400))],
+        },
+        Case {
+            name: "of kind Subscription, more than twelve months ago",
+            entries: vec![named(usd(4_800), day(2025, 10, 31))],
+            month: oct,
+            rows: vec![],
+            changes: vec![],
+        },
+        Case {
+            name: "the leap day, in the last three months of March",
+            entries: vec![
+                plan(usd(999), day(2028, 1, 29)),
+                plan(usd(999), day(2028, 2, 29)),
+            ],
+            month: day(2028, 3, 1),
+            rows: vec![(
+                "Tidepool Streaming",
+                usd(999),
+                Some(Cadence::Monthly),
+                day(2028, 2, 29),
+            )],
+            changes: vec![],
+        },
+    ];
+    for case in cases {
+        let s = summarize(&case.entries, case.month, case.month);
+        let rows: Vec<_> = (s.subscriptions.iter())
+            .map(|r| (r.payee.as_str(), r.amount, r.cadence, r.last_seen))
+            .collect();
+        assert_eq!(rows, case.rows, "{}", case.name);
+        let changes: Vec<_> = s.price_changes.iter().map(|c| (c.was, c.now)).collect();
+        assert_eq!(changes, case.changes, "{}", case.name);
+        // A row carries every positive charge of its payee in the twelve months.
+        for row in &s.subscriptions {
+            let since = months_before(first_of(case.month), SUBSCRIPTION_MONTHS - 1);
+            let mut want: Vec<&Entry> = (case.entries.iter())
+                .filter(|e| e.payee == row.payee && e.amount.minor > 0)
+                .filter(|e| e.date >= since && e.date <= row.last_seen)
+                .collect();
+            want.sort_by_key(|e| e.date);
+            assert_eq!(row.entries, ids(&want), "{}", case.name);
+        }
+        for change in &s.price_changes {
+            assert_eq!(change.entries.len(), 2, "{}", case.name);
+        }
+    }
+}
+
+#[test]
+fn bills_and_renewals_by_their_due_dates() {
+    let bill = |payee: &str, due| {
+        due_on(
+            entry(
+                "bills/due.txt",
+                Kind::BillDue,
+                payee,
+                usd(8_412),
+                day(2026, 9, 1),
+            ),
+            due,
+        )
+    };
+    let renewal = |payee: &str, due| {
+        due_on(
+            entry(
+                "mail/renewals.txt",
+                Kind::Renewal,
+                payee,
+                usd(48_000),
+                day(2026, 9, 1),
+            ),
+            due,
+        )
+    };
+    // (today, a bill's due date, listed?)
+    let cases = [
+        (day(2026, 10, 15), day(2026, 10, 15), true),
+        (day(2026, 10, 15), day(2026, 11, 14), true),
+        (day(2026, 10, 15), day(2026, 11, 15), false),
+        (day(2026, 10, 15), day(2026, 10, 14), false),
+        // 2028 has a February 29th: thirty days from February 28th is March 29th.
+        (day(2028, 2, 28), day(2028, 3, 29), true),
+        (day(2028, 2, 28), day(2028, 3, 30), false),
+        (day(2027, 2, 28), day(2027, 3, 30), true),
+        (day(2026, 12, 20), day(2027, 1, 19), true),
+    ];
+    for (today, due, listed) in cases {
+        let entries = [bill("Brightwave Power", due)];
+        let s = summarize(&entries, today, today);
+        assert_eq!(s.bills.len(), usize::from(listed), "{today} {due}");
+    }
+    // (today, a renewal's date, listed?)
+    let cases = [
+        (day(2026, 10, 15), day(2026, 12, 14), true),
+        (day(2026, 10, 15), day(2026, 12, 15), false),
+        (day(2026, 10, 15), day(2026, 10, 15), true),
+        (day(2026, 10, 15), day(2026, 10, 1), false),
+    ];
+    for (today, renews, listed) in cases {
+        let entries = [renewal("Northfield Mutual", renews)];
+        let s = summarize(&entries, today, today);
+        assert_eq!(s.renewals.len(), usize::from(listed), "{today} {renews}");
+    }
+
+    // Soonest first; one bill in two sources once, with both; no due date, not listed.
+    let today = day(2026, 10, 15);
+    let water = bill("Rivermead Water", day(2026, 11, 2));
+    let power = bill("Brightwave Power", day(2026, 10, 20));
+    let mut power_mail = entry(
+        "mail/bills.txt",
+        Kind::BillDue,
+        "BRIGHTWAVE POWER",
+        usd(8_412),
+        day(2026, 9, 2),
+    );
+    power_mail.due = Some(day(2026, 10, 20));
+    let undated = entry(
+        "bills/due.txt",
+        Kind::BillDue,
+        "Harbor Gas",
+        usd(3_100),
+        day(2026, 9, 1),
+    );
+    let entries = vec![
+        water.clone(),
+        power.clone(),
+        power_mail.clone(),
+        undated,
+        renewal("Northfield Mutual", day(2026, 12, 1)),
+        renewal("Oakridge Auto Cover", day(2026, 11, 1)),
+    ];
+    let s = summarize(&entries, today, today);
+    let bills: Vec<_> = (s.bills.iter())
+        .map(|b| (b.payee.as_str(), b.due, b.entries.clone()))
+        .collect();
+    assert_eq!(
+        bills,
+        vec![
+            (
+                "Brightwave Power",
+                day(2026, 10, 20),
+                ids(&[&power, &power_mail])
+            ),
+            ("Rivermead Water", day(2026, 11, 2), ids(&[&water])),
+        ]
+    );
+    let renewals: Vec<_> = (s.renewals.iter())
+        .map(|r| (r.payee.as_str(), r.renews))
+        .collect();
+    assert_eq!(
+        renewals,
+        vec![
+            ("Oakridge Auto Cover", day(2026, 11, 1)),
+            ("Northfield Mutual", day(2026, 12, 1)),
+        ]
+    );
+}
+
+#[test]
+fn a_sum_past_an_i64_is_dropped_not_wrapped() {
+    let big = in_category(
+        charge("Gilded Vault Holdings", usd(i64::MAX), day(2026, 10, 1)),
+        Category::Housing,
+    );
+    let more = in_category(
+        charge("Gilded Vault Annex", usd(1), day(2026, 10, 2)),
+        Category::Housing,
+    );
+    let euros = in_category(
+        charge("Gilded Vault Europe", eur(1), day(2026, 10, 3)),
+        Category::Housing,
+    );
+    let entries = [big.clone(), more.clone(), euros.clone()];
+    let s = summarize(&entries, day(2026, 10, 1), day(2026, 10, 31));
+    let housing = &s.spent[&Category::Housing];
+    assert_eq!(housing.amounts, vec![eur(1), usd(i64::MAX)]);
+    assert_eq!(housing.entries, ids(&[&big, &euros]));
+    assert_eq!(
+        s.coverage.dropped,
+        vec![Dropped {
+            origin: more.source.origin.clone(),
+            line: Some(more.source.line),
+            reason: TOO_LARGE.into(),
+        }]
+    );
+}
