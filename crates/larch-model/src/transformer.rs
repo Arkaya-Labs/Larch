@@ -2658,7 +2658,7 @@ impl Transformer {
                         let c = &mut staging[..step as usize];
                         f.read_exact(c).map_err(|_| LoadError::Io)?;
                         if let Some(p) = span {
-                            planes::repack(p, c).map_err(backend)?;
+                            planes::repack_threads(p, c).map_err(backend)?;
                         }
                         let at = to + off;
                         off += step;

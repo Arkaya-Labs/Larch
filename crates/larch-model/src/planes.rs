@@ -131,6 +131,24 @@ pub fn repack(span: &Span, buf: &mut [u8]) -> Result<(), KError> {
     larch_kernels::planes_repack_in_place(span.native, buf, rows, span.k)
 }
 
+/// [`repack`] of `buf`'s whole tiles split across up to the machine's cores, each thread its own tiles,
+/// so the bytes are [`repack`]'s. The load runs it on every piece of a span (64 MB at most): on one thread
+/// the q36 planes load took ~31 s against ~5 s mapped (8 Dec, M5 24 GB).
+pub fn repack_threads(span: &Span, buf: &mut [u8]) -> Result<(), KError> {
+    let tiles = buf.len() as u64 / span.tile;
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()) as u64;
+    if threads <= 1 || tiles <= 1 {
+        return repack(span, buf);
+    }
+    let per = tiles.div_ceil(threads.min(tiles)) * span.tile;
+    std::thread::scope(|sc| {
+        let parts: Vec<_> = (buf.chunks_mut(per as usize))
+            .map(|part| sc.spawn(move || repack(span, part)))
+            .collect();
+        (parts.into_iter()).try_for_each(|h| h.join().unwrap_or(Err(KError::Launch)))
+    })
+}
+
 /// The next piece of an upload of data-section bytes `[from, end)` at `at`, read `chunk` bytes at a
 /// time: whole tiles of the span `at` is in (at least one, at most what fits in `chunk`, never past
 /// the span), or plain bytes up to the next span. `Err(span offset)` where a span is not whole inside
@@ -316,6 +334,10 @@ mod tests {
             at += n;
         }
         assert_eq!(got, want);
+        // The threaded repack of the whole span is the same bytes.
+        let mut threaded = file[100..(100 + t.bytes) as usize].to_vec();
+        repack_threads(&t, &mut threaded).unwrap();
+        assert_eq!(threaded, want[100..(100 + t.bytes) as usize]);
     }
 
     #[test]
