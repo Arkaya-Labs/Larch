@@ -99,6 +99,10 @@ $key.SetValue('NoRepair',1,[Microsoft.Win32.RegistryValueKind]::DWord)
 $key.SetValue('UninstallString',$env:LARCH_UNINSTALL)
 $key.Flush()
 $key.Dispose()"#;
+/// One PowerShell call's limit. A cold powershell.exe start under antivirus scanning, plus a PATH write's
+/// two WM_SETTINGCHANGE broadcasts (each waits up to a second per unresponsive window), passed 10 s on a
+/// user's Windows 11 PC on 9 Dec 2026 and left the install half rolled back.
+const PS_TIMEOUT: Duration = Duration::from_secs(60);
 fn ps(script: &str, variables: &[(&str, OsString)], roots: &Roots) -> Result<String> {
     let mut command = Command::new("powershell.exe");
     let script = format!("[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);\n{script}");
@@ -107,7 +111,7 @@ fn ps(script: &str, variables: &[(&str, OsString)], roots: &Roots) -> Result<Str
     for (name, value) in variables {
         command.env(name, value);
     }
-    match command::run(&mut command,Duration::from_secs(10))? {Output::Finished{success:true,stdout,..}=>Ok(stdout),Output::Finished{stderr,..}=>Err(Error::Refused(format!("Windows integration failed: {}",stderr.trim().replace(['\r','\n']," ")))),Output::Missing=>Err(Error::Refused("PowerShell is unavailable; user settings were preserved; retry setup with Windows PowerShell installed".into())),Output::TimedOut=>Err(Error::Refused("PowerShell timed out; run larch-setup repair to check user settings".into()))}
+    match command::run(&mut command,PS_TIMEOUT)? {Output::Finished{success:true,stdout,..}=>Ok(stdout),Output::Finished{stderr,..}=>Err(Error::Refused(format!("Windows integration failed: {}",stderr.trim().replace(['\r','\n']," ")))),Output::Missing=>Err(Error::Refused("PowerShell is unavailable; user settings were preserved; retry setup with Windows PowerShell installed".into())),Output::TimedOut=>Err(Error::Refused("PowerShell timed out; run larch-setup repair to check user settings".into()))}
 }
 impl Effects {
     fn ps(&self, script: &str, variables: &[(&str, OsString)]) -> Result<String> {
