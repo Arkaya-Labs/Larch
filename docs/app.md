@@ -37,6 +37,11 @@ Type in the box at the bottom. The buttons under it add context to the next mess
 When the agent wants to write a file or run a command, the chat pauses and the request appears in
 **Needs you** on Home and in the chat.
 
+When GPU memory is short, an idle chat's working memory (its KV cache) moves to unnamed files in the
+`spill` folder of the app's data folder, so its next message does not read the whole chat again.
+The files are not encrypted, and they are deleted when the chat comes back or the app closes. Set
+`LARCH_KV_SPILL_BYTES=0` to turn this off (see [Configuration](configuration.md#environment-variables)).
+
 ## Models
 
 **Library** lists the models on disk. **Discover** searches Hugging Face; each result shows whether it
@@ -48,6 +53,20 @@ button, and **Add a folder** for GGUF files you already have. The first model yo
 itself.
 
 Switching models unloads the current one first. Chats keep their history but start a fresh context.
+
+A chat's context is as long as the GPU memory holds beside the model, up to the model's own length
+(on a 24 GB Mac with the 35B, about 61,000 tokens; on NVIDIA and AMD cards, 32,768 at most for now).
+Larch reads the free memory once, as the model loads: if other programs take memory later, the
+context stays as it is. Helpers that read pages or document sections still run several at once,
+sized by what each one asks for and what the chats running hold. When they need more memory than is
+free, a waiting chat's memory moves to disk and comes back for its next turn, while the disk has the
+room (a quarter of the disk's free space past 10 GiB, at most 32 GiB, in the app's data folder); if
+it does not, or a write fails, that chat's history is read again on its next turn. With code mode on, the context stays at 8,192 tokens, since code mode sizes its
+reviewer and experts by the whole context.
+
+To keep a fixed context, add `"max_context": 8192` (or another number of tokens) to `settings.json`
+in the app's data folder and restart the app. The model then loads with that context, or does not
+load if it does not fit.
 
 ### Faster on this computer
 

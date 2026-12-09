@@ -2,11 +2,12 @@
 //! preemption by recompute, 16-token blocks and parked sessions. Pure host code: the engine thread
 //! runs each [`StepPlan`] on the device and hands the sampled tokens to [`Scheduler::complete`].
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
+use larch_model::PageSpec;
 use larch_model::vision::IMAGE_TOKEN;
 use larch_records::{
     EngineError, Finish, Outcome, ReclaimEvent, ReclaimReason, RequestClass, RequestSpan, ReuseMiss,
@@ -21,6 +22,7 @@ use crate::prefix::PrefixCache;
 use crate::suffix::SuffixDrafter;
 use crate::{Class, EngineEvent, MAX_GUESSES, Request, SampledToken, SamplingParams};
 
+/// Tokens a KV pool block holds: the engine gives each sequence whole blocks.
 pub const BLOCK_TOKENS: usize = 16;
 
 /// The most rows a step of decoding sequences reaches with their checks (each sequence's last
@@ -67,27 +69,70 @@ pub(crate) const TAP_SEATS: usize = 4;
 pub(crate) const BACKGROUND_ROWS: usize = usize::MAX;
 
 /// The KV block free list. Freeing a free block panics: a double free is a scheduler bug.
+///
+/// Ids from the pool's [`Blocks::total`] on are ghosts ([`Scheduler::enable_pages`]): pages a
+/// sequence moved to the model's page file on the SSD (page `id - total`), which keep their place
+/// in its block table and their references as pool blocks do. They hold no pool memory: the free
+/// list, [`Blocks::used`] and the tokens used count the pool alone.
 pub(crate) struct Blocks {
     free: Vec<u32>,
     is_free: Vec<bool>,
     pub(crate) refs: Vec<u32>,
     computed: Vec<u8>,
     tokens_used: usize,
+    pool: u32,
+    /// Free ghost ids, the lowest taken first so the page file stays short.
+    ghosts: BTreeSet<u32>,
 }
 
 impl Blocks {
     fn new(n: u32) -> Blocks {
+        Blocks::with_ghosts(n, 0)
+    }
+
+    /// `n` pool blocks and `ghosts` ghost ids after them.
+    fn with_ghosts(n: u32, ghosts: u32) -> Blocks {
+        let all = n as usize + ghosts as usize;
         Blocks {
             free: (0..n).rev().collect(),
-            is_free: vec![true; n as usize],
-            refs: vec![0; n as usize],
-            computed: vec![0; n as usize],
+            is_free: vec![true; all],
+            refs: vec![0; all],
+            computed: vec![0; all],
             tokens_used: 0,
+            pool: n,
+            ghosts: (n..n + ghosts).collect(),
         }
     }
 
     pub(crate) fn total(&self) -> usize {
-        self.is_free.len()
+        self.pool as usize
+    }
+
+    /// Whether `b` is a ghost: a page on the SSD.
+    pub(crate) fn is_ghost(&self, b: u32) -> bool {
+        b >= self.pool
+    }
+
+    /// The ghost ids, handed out or free.
+    pub(crate) fn ghosts_total(&self) -> usize {
+        self.is_free.len() - self.total()
+    }
+
+    /// The ghost ids handed out.
+    pub(crate) fn ghosts_live(&self) -> usize {
+        self.is_free.len() - self.total() - self.ghosts.len()
+    }
+
+    /// Of `blocks`, those in the pool.
+    pub(crate) fn in_pool(&self, blocks: &[u32]) -> usize {
+        blocks.iter().filter(|&&b| b < self.pool).count()
+    }
+
+    fn alloc_ghost(&mut self) -> Option<u32> {
+        let g = self.ghosts.pop_first()?;
+        self.is_free[g as usize] = false;
+        self.refs[g as usize] = 1;
+        Some(g)
     }
 
     pub(crate) fn used(&self) -> usize {
@@ -102,8 +147,11 @@ impl Blocks {
     }
 
     fn set_computed(&mut self, block: u32, n: usize) {
+        let ghost = self.is_ghost(block);
         let old = &mut self.computed[block as usize];
-        self.tokens_used = self.tokens_used - usize::from(*old) + n;
+        if !ghost {
+            self.tokens_used = self.tokens_used - usize::from(*old) + n;
+        }
         *old = n as u8;
     }
 
@@ -128,7 +176,10 @@ impl Blocks {
         }
         self.set_computed(b, 0);
         self.is_free[b as usize] = true;
-        self.free.push(b);
+        match self.is_ghost(b) {
+            true => _ = self.ghosts.insert(b),
+            false => self.free.push(b),
+        }
     }
 }
 
@@ -171,10 +222,18 @@ pub(crate) enum Held {
     Disk(std::fs::File),
 }
 
-/// `bytes` in a new unnamed file; None where it cannot be written.
-fn to_file(bytes: &[u8]) -> Option<std::fs::File> {
+/// A new unnamed file in `dir`, or in the temp folder when None ([`crate::EngineOptions::kv_spill_dir`]).
+pub(crate) fn unnamed_file(dir: Option<&std::path::Path>) -> std::io::Result<std::fs::File> {
+    match dir {
+        Some(dir) => tempfile::tempfile_in(dir),
+        None => tempfile::tempfile(),
+    }
+}
+
+/// `bytes` in a new unnamed file in `dir` ([`unnamed_file`]); None where it cannot be written.
+fn to_file(dir: Option<&std::path::Path>, bytes: &[u8]) -> Option<std::fs::File> {
     use std::io::Write;
-    let mut file = tempfile::tempfile().ok()?;
+    let mut file = unnamed_file(dir).ok()?;
     file.write_all(bytes).ok()?;
     Some(file)
 }
@@ -398,12 +457,13 @@ fn truncate(blocks: &mut Blocks, s: &mut Seq, n: usize) {
     }
 }
 
-/// A shared full block may be read, but a truncation into it must recompute a private tail.
+/// A shared full block may be read, but a truncation into it must recompute a private tail; so
+/// must one into a page on the SSD, which no step writes.
 fn private_reuse(blocks: &Blocks, s: &Seq, n: usize) -> usize {
     if !n.is_multiple_of(BLOCK_TOKENS)
         && s.blocks
             .get(n / BLOCK_TOKENS)
-            .is_some_and(|&b| blocks.refs[b as usize] > 1)
+            .is_some_and(|&b| blocks.refs[b as usize] > 1 || blocks.is_ghost(b))
     {
         n / BLOCK_TOKENS * BLOCK_TOKENS
     } else {
@@ -449,7 +509,7 @@ pub(crate) struct Req {
     /// that prefix then loads.
     save_at: usize,
     /// The last block boundary a prompt's own repeat can look up to (`PrefixCache::lookup` stops
-    /// before its last token), 0 for none. A request that parks nothing (a stateless repeat's
+    /// before its last token), and not past its `save_end`, 0 for none. A request that parks nothing (a stateless repeat's
     /// only reuse) cuts a chunk there to save; one that parks its state, which its next turn
     /// reuses, saves only where a chunk already ends on a block boundary within its last chunk
     /// before it, so its steps are the ones it runs without checkpoints.
@@ -457,6 +517,11 @@ pub(crate) struct Req {
     // document's read does: `fit`); cut for it too if the agent bench shows other sessions
     // prefilling its history again.
     save_by: usize,
+    /// A request that parks nothing: its prompt's chat history end (`Request::history_end`), 0 for
+    /// none. Its `save_by` stands by it, not by the generation prompt after it: the conversation's
+    /// next prompt repeats the history and puts the answer where the generation prompt was, so a
+    /// checkpoint past the history end is one it can never load.
+    save_end: usize,
     /// A kept hybrid turn that started short of a free state slot for its snapshot at
     /// `history_end`: it takes no snapshot (which would take another session's parked state and
     /// KV) and cuts a chunk at `save_by` instead, the last block boundary before its history end,
@@ -690,6 +755,7 @@ impl Req {
             snap: None,
             save_at: 0,
             save_by: 0,
+            save_end: 0,
             cut_save: false,
             progress: r.progress,
             reads_pin: false,
@@ -911,8 +977,36 @@ pub(crate) struct Totals {
     pub(crate) guess_k: [u64; MAX_GUESSES as usize + 1],
 }
 
+/// How a model's history pages leave the pool for its page file ([`Scheduler::enable_pages`]).
+/// One sequence at a time holds pages on the SSD (ghosts): the running one that holds them, else,
+/// when a row is short of blocks, the running sequence with the most pages that may go. Its oldest
+/// pages go first, never its first ones or its newest. While any ghost lives, the model's page
+/// store keeps pool blocks of its own (cache cells for the pages it reads back, and the ghosts'
+/// pooled keys), which only grow meanwhile and go back to the pool once no ghost lives.
+pub(crate) struct Paging {
+    spec: PageSpec,
+    /// (pool block, ghost) this plan moved to the SSD, for the engine to copy before anything in
+    /// the step writes a block.
+    pub(crate) outs: Vec<(u32, u32)>,
+    /// The store's pool blocks: its cache cells', and its ghosts' pooled keys'.
+    pub(crate) cache: Vec<u32>,
+    pub(crate) plane: Vec<u32>,
+    /// Ghost pages from the first to this one may hold pooled keys: what `plane` covers.
+    span: u32,
+    /// The store's blocks went back since the engine last told the model: the model drops its
+    /// store before it takes `cache` and `plane`.
+    pub(crate) restart: bool,
+    /// The engine owes the model a [`larch_model::Model::sync_pages`].
+    pub(crate) dirty: bool,
+}
+
 pub(crate) struct Scheduler {
     pub(crate) blocks: Blocks,
+    /// Pages on the SSD; None keeps every page in the pool.
+    pub(crate) pages: Option<Paging>,
+    /// A running prompt whose next chunk found no block with nothing else in the plan to give way
+    /// ([`Self::chunks`]), for [`Self::schedule_with`] to end where pages on the SSD cannot help.
+    stalled: Option<u64>,
     pub(crate) prefix: PrefixCache,
     /// (slot, block): states the last step ended on at a checkpoint of a block that holds none,
     /// for the engine to save ([`PrefixCache::reserve`], [`PrefixCache::keep`]) before the next.
@@ -975,6 +1069,8 @@ pub(crate) struct Scheduler {
     pub(crate) kv_block_bytes: usize,
     /// The most bytes of parked KV out of the pool at once ([`crate::EngineOptions::kv_spill_bytes`]).
     pub(crate) kv_spill_bytes: usize,
+    /// Where they go ([`crate::EngineOptions::kv_spill_dir`]).
+    pub(crate) kv_spill_dir: Option<std::path::PathBuf>,
     /// (session, blocks) whose KV the engine copies out before anything else in the step, then
     /// reports with [`Self::kv_spilled`]. The blocks are already free here.
     pub(crate) kv_out: Vec<(u64, Vec<u32>)>,
@@ -1084,6 +1180,8 @@ impl Scheduler {
             slice_images: false,
             units_ready: HashSet::new(),
             blocks: Blocks::new(n_blocks),
+            pages: None,
+            stalled: None,
             prefix: PrefixCache::default(),
             saves: Vec::new(),
             cut_saves: Vec::new(),
@@ -1122,6 +1220,7 @@ impl Scheduler {
             spill_bytes: SPILL_BYTES,
             kv_block_bytes: 0,
             kv_spill_bytes: 0,
+            kv_spill_dir: None,
             kv_out: Vec::new(),
             kv_in: Vec::new(),
             free_slots: Vec::new(),
@@ -1188,6 +1287,234 @@ impl Scheduler {
             self.forget(session, p.note.turn, ReuseMiss::Reloaded, id, p.tokens);
         }
         self.blocks = Blocks::new(n_blocks);
+        // Every pool comes with its model, whose page store goes with it.
+        self.pages = None;
+    }
+
+    /// Lets history pages leave a pool of drained requests (just reset) for the model's page file,
+    /// as `spec` says, with a ghost id for each of `ghosts` pages: a whole context's.
+    pub(crate) fn enable_pages(&mut self, spec: PageSpec, ghosts: u32) {
+        assert!(
+            self.is_idle() && self.parked.is_empty() && self.prefix.len() == 0,
+            "pages start with a drained pool"
+        );
+        let n = self.blocks.total() as u32;
+        self.blocks = Blocks::with_ghosts(n, ghosts);
+        self.pages = Some(Paging {
+            spec,
+            outs: Vec::new(),
+            cache: Vec::new(),
+            plane: Vec::new(),
+            span: 0,
+            restart: false,
+            dirty: false,
+        });
+    }
+
+    /// Whether any page is on the SSD: steps then run eager, and nothing guesses.
+    pub(crate) fn pages_live(&self) -> bool {
+        self.blocks.ghosts_live() > 0
+    }
+
+    /// [`Self::settle_pages`] while no plan runs, before the engine waits idle: whether the engine
+    /// owes the model a [`larch_model::Model::sync_pages`] now (the store's blocks went back).
+    pub(crate) fn settle_idle_pages(&mut self) -> bool {
+        self.settle_pages();
+        self.pages.as_ref().is_some_and(|p| p.dirty)
+    }
+
+    /// The page file refused this plan's pages (the model's store stopped, [`Paging::outs`]): the
+    /// running sequence that holds pages on the SSD lost them. Its request leaves `plan` and ends
+    /// with [`crate::invalid::PAGE_FILE`], its blocks and pages free; every other row runs, and the
+    /// next plan gives the store's blocks back.
+    pub(crate) fn pages_lost(&mut self, plan: &mut StepPlan, now: u64) {
+        let ghost = |seq: &Seq| seq.blocks.iter().any(|&b| self.blocks.is_ghost(b));
+        let holder = (self.reqs.values()).find(|r| ghost(&r.seq)).map(|r| r.id);
+        if let Some(id) = holder {
+            plan.unplan(id);
+            let lost = EngineError::Internal(crate::invalid::PAGE_FILE);
+            self.finish(id, Err(lost), now);
+        }
+    }
+
+    /// Gives the page store's blocks back to the pool once no ghost lives, before a plan.
+    fn settle_pages(&mut self) {
+        let live = self.pages_live();
+        let Some(p) = self.pages.as_mut() else {
+            return;
+        };
+        if live || (p.cache.is_empty() && p.plane.is_empty()) {
+            return;
+        }
+        for b in p.cache.drain(..).chain(p.plane.drain(..)) {
+            self.blocks.release(b);
+        }
+        p.span = 0;
+        (p.restart, p.dirty) = (true, true);
+    }
+
+    /// The pages of a sequence of `blocks` and `n_kv` positions that may go to the SSD now,
+    /// oldest first: past its first pages and before its newest computed ones, in the pool and
+    /// its own. A block a restore this plan queued fills ([`Self::kv_in`]) stays until the next
+    /// plan: the engine copies the pages that leave before the restores write their blocks, so
+    /// its bytes are not there yet.
+    fn pageable<'a>(&'a self, blocks: &'a [u32], n_kv: usize) -> impl Iterator<Item = usize> + 'a {
+        let spec = self.pages.as_ref().map(|p| p.spec);
+        let (first, end) = spec.map_or((0, 0), |p| {
+            let end = (n_kv / BLOCK_TOKENS).saturating_sub(p.last_pages as usize);
+            (p.first_pages as usize, end.min(blocks.len()))
+        });
+        let loading: HashSet<u32> = (self.kv_in.iter())
+            .flat_map(|l| l.blocks.iter().copied())
+            .collect();
+        (first..end).filter(move |&i| {
+            let b = blocks[i];
+            // Its own, or the cache's beside it where the cache may let go ([`Self::page_out`]).
+            let own = match self.blocks.refs[b as usize] {
+                1 => true,
+                2 => self.prefix.detachable(b),
+                _ => false,
+            };
+            !self.blocks.is_ghost(b) && own && !loading.contains(&b)
+        })
+    }
+
+    /// The store's blocks short of what ghosts up to `span` need.
+    fn store_short(&self, span: u32) -> usize {
+        let p = self.pages.as_ref().expect("paging");
+        let (cache, plane) = p.spec.blocks(span);
+        (cache as usize).saturating_sub(p.cache.len())
+            + (plane as usize).saturating_sub(p.plane.len())
+    }
+
+    /// Blocks paging out `seq`'s pages would free at most, its store's growth taken: what
+    /// [`Self::page_out`] gives at least, where `seq` holds the pages.
+    fn page_room(&self, blocks: &[u32], n_kv: usize) -> usize {
+        let Some(p) = &self.pages else {
+            return 0;
+        };
+        let n = self
+            .pageable(blocks, n_kv)
+            .count()
+            .min(self.blocks.ghosts.len());
+        // The ghosts it takes may lie past every live one: the most store they may ask.
+        let span = (p.span as usize + n).min(self.blocks.is_free.len() - self.blocks.total());
+        n.saturating_sub(self.store_short(span as u32))
+    }
+
+    /// The running sequence whose pages may go to the SSD: the one holding ghosts, else the one
+    /// with the most pages that may go; None while a parked sequence holds ghosts.
+    fn page_holder(&self) -> Option<u64> {
+        self.pages.as_ref()?;
+        let ghost = |seq: &Seq| seq.blocks.iter().any(|&b| self.blocks.is_ghost(b));
+        let live = self.pages_live();
+        if live {
+            return (self.reqs.values()).find(|r| ghost(&r.seq)).map(|r| r.id);
+        }
+        (self.reqs.values())
+            .map(|r| (self.pageable(&r.seq.blocks, r.seq.n_kv).count(), r.id))
+            .filter(|&(n, _)| n > 0)
+            .max()
+            .map(|(_, id)| id)
+    }
+
+    /// What paging out gives a start of request `r` that keeps `retained` (from the cache when
+    /// `global`) for `reuse` positions, as [`Self::grow`] then takes it: from the running sequence
+    /// holding pages on the SSD, or from its own parked one that does; with no page there, from
+    /// whichever of them and the running sequences has the most to give.
+    fn start_page_room(&self, r: &Req, global: bool, retained: &[u32], reuse: usize) -> usize {
+        if self.pages.is_none() {
+            return 0;
+        }
+        let ghost = |b: &[u32]| b.iter().any(|&x| self.blocks.is_ghost(x));
+        let mine = match global {
+            true => 0,
+            false => self.page_room(retained, reuse),
+        };
+        let running = (self.reqs.values()).filter(|q| q.id != r.id);
+        if !self.pages_live() {
+            let most = running
+                .map(|q| self.page_room(&q.seq.blocks, q.seq.n_kv))
+                .max();
+            return most.unwrap_or(0).max(mine);
+        }
+        if let Some(q) = running.clone().find(|q| ghost(&q.seq.blocks)) {
+            return self.page_room(&q.seq.blocks, q.seq.n_kv);
+        }
+        match self.parked.get(&r.session) {
+            Some(p) if !global && ghost(&p.blocks) => mine,
+            _ => 0,
+        }
+    }
+
+    /// Drops the parked sequence that holds pages on the SSD, where no running one holds them, and
+    /// gives the page store's blocks back: false where there is none.
+    fn drop_parked_pages(&mut self, reclaimed: &mut u32) -> bool {
+        let ghost = |seq: &Seq| seq.blocks.iter().any(|&b| self.blocks.is_ghost(b));
+        if self.reqs.values().any(|r| ghost(&r.seq)) {
+            return false;
+        }
+        let Some(session) = (self.parked.iter())
+            .find(|(_, p)| ghost(p))
+            .map(|(&s, _)| s)
+        else {
+            return false;
+        };
+        let slot = self.drop_parked(session, reclaimed);
+        self.free_slots.extend(slot);
+        self.settle_pages();
+        true
+    }
+
+    /// Moves the holder's ([`Self::page_holder`]) oldest pages to the SSD until `free` pool blocks
+    /// are free beside what its page store takes; false, with nothing moved, where its pages
+    /// would run out first ([`Self::page_room`]).
+    fn page_out(&mut self, free: usize) -> bool {
+        let Some(id) = self.page_holder() else {
+            return false;
+        };
+        let seq = &self.reqs[&id].seq;
+        if self.blocks.free.len() + self.page_room(&seq.blocks, seq.n_kv) < free {
+            return false;
+        }
+        let mut at = self
+            .pageable(&seq.blocks, seq.n_kv)
+            .collect::<Vec<_>>()
+            .into_iter();
+        let pool = self.blocks.total() as u32;
+        loop {
+            let span = self.pages.as_ref().expect("paging").span;
+            let short = self.store_short(span);
+            if self.blocks.free.len() >= free + short {
+                let p = self.pages.as_mut().expect("paging");
+                let (cache, plane) = p.spec.blocks(span);
+                while p.cache.len() < cache as usize {
+                    p.cache.push(self.blocks.alloc().expect("counted"));
+                }
+                while p.plane.len() < plane as usize {
+                    p.plane.push(self.blocks.alloc().expect("counted"));
+                }
+                p.dirty |= short > 0;
+                return true;
+            }
+            let i = at.next().expect("counted by page_room");
+            // The cache lets go of a page that leaves, and of the blocks after it on its chains:
+            // it shares pool blocks only.
+            let b = self.reqs[&id].seq.blocks[i];
+            if self.blocks.refs[b as usize] > 1 {
+                self.prefix.let_go(&mut self.blocks, b);
+            }
+            let g = self.blocks.alloc_ghost().expect("counted by page_room");
+            let seq = &mut self.reqs.get_mut(&id).expect("holder").seq;
+            let b = std::mem::replace(&mut seq.blocks[i], g);
+            let n = self.blocks.computed[b as usize];
+            self.blocks.set_computed(g, usize::from(n));
+            self.blocks.release(b);
+            let p = self.pages.as_mut().expect("paging");
+            p.span = p.span.max(g - pool + 1);
+            p.outs.push((b, g));
+            p.dirty = true;
+        }
     }
 
     /// Takes the parked sequences a same-model reload may carry across ([`Self::carry_in`]), most
@@ -1202,7 +1529,7 @@ impl Scheduler {
             .filter(|(_, p)| p.namespace.1 == 0 && p.generation == self.generation)
             .filter(|(_, p)| !p.host.as_ref().is_some_and(Vec::is_empty))
             // KV out of the pool stays for reset_pool to drop: the carry copies blocks.
-            .filter(|(_, p)| p.kv.is_none())
+            .filter(|(_, p)| p.kv.is_none() && self.blocks.in_pool(&p.blocks) == p.blocks.len())
             .map(|(&session, _)| session)
             .collect();
         let mut out: Vec<_> = (sessions.into_iter())
@@ -1615,13 +1942,19 @@ impl Scheduler {
             .count()
     }
 
+    /// The pool blocks parked sessions hold, each once where the prefix cache may share them: a
+    /// page on the SSD holds none.
     pub(crate) fn parked_blocks(&self) -> usize {
         if self.prefix.capacity() == 0 {
-            self.parked.values().map(|s| s.blocks.len()).sum()
+            self.parked
+                .values()
+                .map(|s| self.blocks.in_pool(&s.blocks))
+                .sum()
         } else {
             self.parked
                 .values()
                 .flat_map(|s| s.blocks.iter().copied())
+                .filter(|&b| !self.blocks.is_ghost(b))
                 .collect::<HashSet<_>>()
                 .len()
         }
@@ -1772,12 +2105,16 @@ impl Scheduler {
     /// A resumed request whose copy would not load: back to the queue to recompute, its new homes
     /// freed.
     pub(crate) fn unresume(&mut self, id: u64) {
-        self.preempt(id, &mut StepPlan::default());
+        self.preempt(id, &mut StepPlan::default(), false);
     }
 
     /// Queues a request. It holds no KV until it first runs (see [`Self::start`]).
     pub(crate) fn admit(&mut self, mut r: Req) {
         if self.state_slots == 0 || r.session == 0 || !r.keep_kv || r.history_end > r.prompt_len {
+            // One that parks nothing still saves its prompt's checkpoint by its history end.
+            if r.parks_as() == 0 && r.history_end <= r.prompt_len {
+                r.save_end = r.history_end;
+            }
             r.history_end = 0;
         }
         self.tapping += usize::from(!r.activations.is_empty());
@@ -1956,7 +2293,8 @@ impl Scheduler {
             return false;
         }
         let p = self.parked.get_mut(&session).expect("parked");
-        let Some(file) = to_file(p.host.as_ref().expect("a state in host memory")) else {
+        let host = p.host.as_ref().expect("a state in host memory");
+        let Some(file) = to_file(self.kv_spill_dir.as_deref(), host) else {
             return false;
         };
         p.host = None;
@@ -2012,6 +2350,8 @@ impl Scheduler {
         let n = p.blocks.len();
         if self.kv_block_bytes == 0
             || n == 0
+            // The spill copies pool blocks: pages on the SSD stay where they are, with the sequence.
+            || self.blocks.in_pool(&p.blocks) != n
             || p.n_kv == 0
             || p.kv.is_some()
             // Loaded back this step: its blocks hold their KV only once the step's loads ran.
@@ -2145,7 +2485,7 @@ impl Scheduler {
         let held = match room {
             true => Some(Held::Ram(state)),
             false if self.disk_held().saturating_add(state.len()) <= self.kv_spill_bytes => {
-                to_file(&state).map(Held::Disk)
+                to_file(self.kv_spill_dir.as_deref(), &state).map(Held::Disk)
             }
             false => None,
         };
@@ -2284,6 +2624,7 @@ impl Scheduler {
             .flat_map(|s| s.blocks.iter().copied())
             .chain(self.prefix.unpinned())
             .chain(self.prefix.blocks().filter(|_| pins))
+            .filter(|&b| !self.blocks.is_ghost(b))
             .filter(|b| !live.contains(b) && !excluded.contains(b))
             .collect::<HashSet<_>>()
             .len()
@@ -2368,7 +2709,23 @@ impl Scheduler {
         if need > self.blocks.free.len()
             && !self.reclaim_with(need, work, reclaimed, pin_read, true)
         {
-            return false;
+            // What reclaim cannot give, the sequence holding pages on the SSD moves there.
+            if self.pages.is_none() {
+                return false;
+            }
+            let rest = need.saturating_sub(self.reclaimable(&HashSet::new()));
+            let paged = self.page_out(rest) || {
+                // One sequence holds pages there at a time: a parked one that does goes whole, as
+                // a reclaim takes a parked sequence, and a running one moves its own.
+                self.drop_parked_pages(reclaimed)
+                    && self.page_out(need.saturating_sub(self.reclaimable(&HashSet::new())))
+            };
+            if !paged
+                || need > self.blocks.free.len()
+                    && !self.reclaim_with(need, work, reclaimed, pin_read, true)
+            {
+                return false;
+            }
         }
         for _ in 0..need {
             let b = self.blocks.alloc().expect("reclaimed");
@@ -2390,7 +2747,7 @@ impl Scheduler {
         if let Some(id) = holder {
             // A prefill chunk or a one-token remainder in the decode rows: either leaves the plan.
             plan.unplan(id);
-            self.preempt(id, plan);
+            self.preempt(id, plan, false);
             // Its usage credits what its next start reuses, not the restore it never had.
             let r = self.reqs.get_mut(&id).expect("request");
             self.reused_prompt_tokens -= r.cached as u64;
@@ -2401,13 +2758,22 @@ impl Scheduler {
         }
     }
 
-    /// Back to the front of the waiting queue, to recompute its prompt and generated tokens.
-    fn preempt(&mut self, id: u64, plan: &mut StepPlan) {
+    /// Back to the front of the waiting queue: where `copy` and it can be, with its KV copied out
+    /// of the pool ([`Self::copy_out`]), to go on from where it stopped; else to recompute its
+    /// prompt and generated tokens. `copy` is false where its blocks do not hold its KV (a read
+    /// that failed or never ran).
+    fn preempt(&mut self, id: u64, plan: &mut StepPlan, copy: bool) {
         let r = self.reqs.get_mut(&id).expect("request");
         r.unguess();
+        // Its count of tokens to recompute stands either way: a copy that does not come back
+        // (reclaimed, or a failed read) leaves it to recompute them.
         r.redo = r.redo.max(r.seq.n_kv);
-        free(&mut self.blocks, &mut r.seq);
-        self.free_slots.extend(r.state_slot.take());
+        if !(copy && self.copy_out(id)) {
+            let r = self.reqs.get_mut(&id).expect("request");
+            free(&mut self.blocks, &mut r.seq);
+            self.free_slots.extend(r.state_slot.take());
+        }
+        let r = self.reqs.get_mut(&id).expect("request");
         self.free_slots.extend(r.snap.take());
         r.preemptions += 1;
         r.snapshot(self.arm, false);
@@ -2415,6 +2781,66 @@ impl Scheduler {
         self.waiting.push_front(id);
         self.tot.preemptions += 1;
         plan.n_preempted += 1;
+    }
+
+    /// Parks request `id`'s sequence mid-answer under its session, its recurrent state with it,
+    /// and moves the KV out of the pool ([`Self::spill_kv`]), so the blocks go free now and its
+    /// restart loads them back ([`Self::unspill_kv`]) and goes on from where it stopped, where a
+    /// preemption would compute every token again. The copy goes after every other parked one, as
+    /// a conversation awaiting its tools does: its request is queued. A hybrid holding its
+    /// history-end snapshot (its state for the next turn, which its state now cannot give) parks
+    /// the snapshot instead, its KV cut back to the history end as its turn's end would, and its
+    /// restart computes the tokens past it again and takes the snapshot anew. Only where its
+    /// session keeps KV and parks nothing else, a reload could carry it, and the disk budget holds
+    /// it; false, changing nothing, otherwise.
+    fn copy_out(&mut self, id: u64) -> bool {
+        let r = &self.reqs[&id];
+        let session = r.session;
+        let bytes = r.seq.blocks.len().saturating_mul(self.kv_block_bytes);
+        if session == 0
+            || !r.keep_kv
+            || r.seq.n_kv == 0
+            || (r.snap.is_some()
+                && private_reuse(&self.blocks, &r.seq, r.history_end) != r.history_end)
+            || !r.suspendable()
+            || r.seq.generation != self.generation
+            || self.parked.contains_key(&session)
+            || self.released.contains(&session)
+            || self.kv_block_bytes == 0
+            || self.disk_held().saturating_add(bytes) > self.kv_spill_bytes
+        {
+            return false;
+        }
+        let r = self.reqs.get_mut(&id).expect("request");
+        let mut seq = std::mem::take(&mut r.seq);
+        r.seq.tokens = seq.tokens.clone();
+        // Blocks grown for a step it will not run hold nothing: they go free, not to disk.
+        let (keep, state) = match r.snap.take() {
+            Some(snap) => {
+                self.free_slots.extend(r.state_slot.take());
+                (r.history_end, Some(snap))
+            }
+            None => (seq.n_kv, r.state_slot.take()),
+        };
+        truncate(&mut self.blocks, &mut seq, keep);
+        // The last sampled token was never fed: its restart computes it.
+        seq.tokens.truncate(seq.n_kv);
+        seq.state = state;
+        seq.awaits_tools = true;
+        let n_kv = seq.n_kv;
+        self.parked.insert(session, seq);
+        if self.spill_kv(session) {
+            if diagnostics() {
+                eprintln!("larch_preempt_copy,{session},{n_kv}");
+            }
+            return true;
+        }
+        let mut seq = self.parked.remove(&session).expect("parked");
+        let r = self.reqs.get_mut(&id).expect("request");
+        r.state_slot = seq.state.take();
+        seq.tokens = std::mem::take(&mut r.seq.tokens);
+        r.seq = seq;
+        false
     }
 
     /// Plans one step (9.3). Every policy plans every running foreground decode row, and every
@@ -2437,6 +2863,7 @@ impl Scheduler {
     ) -> StepPlan {
         let mut plan = StepPlan::default();
         self.step_tile = false;
+        self.settle_pages();
         let cancelled: Vec<u64> = self
             .reqs
             .values()
@@ -2454,7 +2881,7 @@ impl Scheduler {
                 .then(|| seated.find(|&v| self.reqs[&v].class == Class::Background))
                 .flatten();
             let newest = background.unwrap_or(*self.running.last().expect("running"));
-            self.preempt(newest, &mut plan);
+            self.preempt(newest, &mut plan, true);
         }
         self.pin_piece = usize::MAX;
         if lim.policy == Policy::PrefillFirst {
@@ -2514,6 +2941,20 @@ impl Scheduler {
             }
         }
         self.snapshots(&mut plan);
+        // With pages on the SSD the pool holds a sequence's first and newest pages, and paging out
+        // gives every other one: a prompt running alone that still finds no block for its next chunk
+        // holds pages that cannot leave (a pin's), and would wait forever. It ends instead.
+        if let Some(id) = self.stalled.take()
+            && plan.is_empty()
+            && self.pages.is_some()
+            && self.running == [id]
+            && self.kv_in.is_empty()
+            && self.kv_out.is_empty()
+        {
+            let seq = &self.reqs[&id].seq;
+            let (tokens, limit) = (seq.tokens.len() as u32, seq.n_kv as u32);
+            self.finish(id, Err(EngineError::PromptTooLong { tokens, limit }), now);
+        }
         // A request that never started and waits past this plan: why, where the passes above
         // reported nothing (a guess step feeds no prompt; a paced or spent budget is not memory).
         if plan.denied.is_none() && self.unstarted() > 0 {
@@ -2718,7 +3159,7 @@ impl Scheduler {
                 // have left the block free; reserve for chunks as `start` does if a bench shows
                 // preemption churn under prefill_first.
                 plan.unplan(victim);
-                self.preempt(victim, plan);
+                self.preempt(victim, plan, true);
                 plan.preempted_for_blocks += 1;
                 if victim == id {
                     break;
@@ -2744,8 +3185,10 @@ impl Scheduler {
                 let r = &self.reqs[id];
                 r.seq.pending() > 1 || (r.seq.pending() == 1 && !r.activations.is_empty())
             });
+        // A drafter reads its own pool through the block table, which holds no page on the SSD.
         if prompts
             || self.guess_max == 0
+            || self.pages_live()
             || self.checkable == Some(false)
             || self.reqs.values().any(|r| r.observe)
             || guess_off()
@@ -3009,11 +3452,14 @@ impl Scheduler {
                 };
                 // An older victim moves this row, and the ones after it, one seat down.
                 i -= usize::from(self.running[..at].contains(&victim));
-                self.preempt(victim, plan);
+                self.preempt(victim, plan, true);
                 plan.preempted_for_blocks += 1;
                 fits = self.grow(id, n_kv + len, &mut plan.n_reclaimed);
             }
             if !fits {
+                if plan.is_empty() {
+                    self.stalled = Some(id);
+                }
                 plan.denied.get_or_insert(Denied::Kv);
                 return false;
             }
@@ -3305,9 +3751,11 @@ impl Scheduler {
         // A pinned document's read saves at its last whole block, even one that ends the prompt: a
         // question after it repeats the whole chain, which `lookup` bounds by its own last token.
         let pin = self.prefix.is_pin(r.namespace, prompt);
-        let last = match pin {
-            true => prompt.len(),
-            false => prompt.len() - 1,
+        // A conversation's turn that parks nothing saves by its history end (`Req::save_end`).
+        let last = match (pin, r.save_end) {
+            (true, _) => prompt.len(),
+            (false, 0) => prompt.len() - 1,
+            (false, end) => end.min(prompt.len() - 1),
         };
         // On a block boundary it saves one block earlier too: its own repeat looks up only that far,
         // and would find no checkpoint and read the document again.
@@ -3372,15 +3820,23 @@ impl Scheduler {
             return Err(None);
         }
         let need = blocks_for(reuse + len).saturating_sub(retained.len());
+        // Pool blocks: a page on the SSD holds no pool memory.
+        let pooled = |b: &u32| !self.blocks.is_ghost(*b);
         let live: HashSet<_> = self
             .reqs
             .values()
             .flat_map(|r| r.seq.blocks.iter().copied())
+            .filter(pooled)
             .collect();
         let reserved: HashSet<_> = retained.iter().copied().collect();
-        let newly_live = retained.iter().filter(|b| !live.contains(b)).count() + need;
+        let newly_live = (retained.iter())
+            .filter(|b| pooled(b) && !live.contains(b))
+            .count()
+            + need;
         let high = (lim.kv_preempt_watermark * self.blocks.total() as f64) as usize;
-        let room = self.blocks.free.len() + self.reclaimable(&reserved);
+        let room = self.blocks.free.len()
+            + self.reclaimable(&reserved)
+            + self.start_page_room(r, global, &retained, reuse);
         // Under prefill_first the decode rows grow after the starts: a start leaves each of them its
         // next block, so `decode` never takes back a start (#196). The scan runs only past a
         // conservative bound (every running row needing a block), so it also runs on some steps
@@ -3593,7 +4049,10 @@ impl Scheduler {
                 && !r.cancel.load(Ordering::Relaxed)
             {
                 let r = self.reqs.get_mut(&id).expect("request");
-                let n = r.seq.n_kv.min(r.publishable());
+                // The cache shares pool blocks only: none from a page on the SSD on.
+                let pooled = (r.seq.blocks.iter()).position(|&b| self.blocks.is_ghost(b));
+                let n = (r.seq.n_kv.min(r.publishable()))
+                    .min(pooled.map_or(usize::MAX, |i| i * BLOCK_TOKENS));
                 self.prefix.publish(
                     &mut self.blocks,
                     r.seq.namespace,
@@ -3771,18 +4230,21 @@ impl Scheduler {
                 // Sharing removes the old implicit bound on parked CPU token histories. Bound
                 // their block-table references separately from unique physical KV occupancy:
                 // at most one pool's worth of references and therefore <= pool * 16 tokens.
-                let mut held: usize = self.parked.values().map(|p| p.blocks.len()).sum();
-                while held + r.seq.blocks.len() > self.blocks.total() {
+                let mut held: usize = (self.parked.values())
+                    .map(|p| self.blocks.in_pool(&p.blocks))
+                    .sum();
+                let mine = self.blocks.in_pool(&r.seq.blocks);
+                while held + mine > self.blocks.total() {
                     let session = (self.next_evicted(|p| !p.blocks.is_empty()))
                         .expect("one sequence fits the pool");
                     // Its KV out of the pool holds no reference: kept, not dropped.
-                    let n = self.parked[&session].blocks.len();
+                    let n = self.blocks.in_pool(&self.parked[&session].blocks);
                     if self.spill_kv(session) {
                         held -= n;
                         continue;
                     }
                     let mut old = self.parked.remove(&session).expect("parked");
-                    held -= old.blocks.len();
+                    held -= self.blocks.in_pool(&old.blocks);
                     free(&mut self.blocks, &mut old);
                     self.free_slots.extend(old.state);
                     old.tokens.append(&mut old.note.tail);
@@ -3901,7 +4363,7 @@ mod tests {
                 .values()
                 .map(|r| &r.seq)
                 .chain(self.parked.values());
-            let mut counts = vec![0u32; self.blocks.total()];
+            let mut counts = vec![0u32; self.blocks.refs.len()];
             for seq in owned {
                 // A spilled sequence's KV is out of the pool whole ([`Scheduler::spill_kv`]).
                 let resident = seq.kv.as_ref().map_or(seq.blocks.len(), |k| k.blocks);
@@ -3923,14 +4385,52 @@ mod tests {
                 }
             }
             for block in self.prefix.blocks() {
+                assert!(
+                    !self.blocks.is_ghost(block),
+                    "a page on the SSD in the cache"
+                );
                 counts[block as usize] += 1;
+            }
+            if let Some(p) = &self.pages {
+                for &b in p.cache.iter().chain(&p.plane) {
+                    assert!(!self.blocks.is_ghost(b), "the page store holds a ghost");
+                    counts[b as usize] += 1;
+                }
+                // While a ghost lives, the store holds what the ghosts up to its span need.
+                if self.pages_live() {
+                    assert_eq!(self.store_short(p.span), 0, "the page store short");
+                    let pool = self.blocks.total() as u32;
+                    let top = (pool..pool + self.blocks.ghosts_total() as u32)
+                        .rfind(|&g| !self.blocks.is_free[g as usize]);
+                    assert!(
+                        top.is_some_and(|g| g - pool < p.span),
+                        "a ghost past the span"
+                    );
+                }
+                // One sequence holds ghosts, past its first pages.
+                let holders = (self.reqs.values().map(|r| &r.seq))
+                    .chain(self.parked.values())
+                    .filter(|q| q.blocks.iter().any(|&b| self.blocks.is_ghost(b)));
+                let mut n = 0;
+                for q in holders {
+                    n += 1;
+                    let first = q.blocks.iter().position(|&b| self.blocks.is_ghost(b));
+                    assert!(
+                        first >= Some(p.spec.first_pages as usize),
+                        "a first page on the SSD"
+                    );
+                }
+                assert!(n <= 1, "pages on the SSD in {n} sequences");
             }
             assert_eq!(
                 counts, self.blocks.refs,
                 "all references must have exactly one owner"
             );
             assert_eq!(
-                counts.iter().filter(|&&n| n > 0).count(),
+                counts[..self.blocks.total()]
+                    .iter()
+                    .filter(|&&n| n > 0)
+                    .count(),
                 self.blocks.used()
             );
             assert!(self.prefix.len() - self.prefix.pinned() <= self.prefix.capacity());
@@ -3946,7 +4446,10 @@ mod tests {
             let seated = seated.filter(|id| !self.reqs[id].activations.is_empty());
             assert!(seated.count() <= TAP_SEATS, "activations past their seats");
             assert!(
-                self.parked.values().map(|p| p.blocks.len()).sum::<usize>() <= self.blocks.total(),
+                (self.parked.values())
+                    .map(|p| self.blocks.in_pool(&p.blocks))
+                    .sum::<usize>()
+                    <= self.blocks.total(),
                 "parked host metadata must remain pool bounded"
             );
             assert!(self.used_tokens() <= self.blocks.used() * BLOCK_TOKENS);
@@ -3958,6 +4461,9 @@ mod tests {
                 .chain(self.parked.values())
             {
                 for (i, &block) in seq.blocks.iter().enumerate() {
+                    if self.blocks.is_ghost(block) {
+                        continue;
+                    }
                     physical_tokens[block as usize] = physical_tokens[block as usize]
                         .max(seq.n_kv.saturating_sub(i * BLOCK_TOKENS).min(BLOCK_TOKENS));
                 }
@@ -4195,6 +4701,39 @@ mod tests {
         assert_eq!(ask(&mut s, &mut t, 6, &[50; 25]), (0, 0));
     }
 
+    /// A hybrid's document longer than half the pool keeps its whole chain and its checkpoint in
+    /// the prefix cache, as serve leaves the cache's size to the engine: a second question about
+    /// it reads only its own words. Capped at half the pool, the chain stopped short of the
+    /// checkpoint, and a second question on a 59k-token document read all of it again (m13 on the
+    /// 24 GB M5, 102 s against 2.7 s at 24k, 6 Dec).
+    #[test]
+    fn a_second_question_reuses_a_document_longer_than_half_the_pool() {
+        // Chunks of 64: a kept turn saves only where a chunk ends within its last one.
+        let limits = lim(Policy::DecodeFirst, 4, 64, 0.95);
+        let doc: Vec<u32> = (0..256).collect(); // 16 of the pool's 24 blocks
+        for session in [0, 7] {
+            let mut s = Scheduler::new(24);
+            s.set_state_slots(4);
+            s.configure_prefix_cache(usize::MAX);
+            let mut t = 0;
+            let mut ask = |s: &mut Scheduler, id: u64, q: u32| {
+                // A kept conversation per question, as serve gives a sibling request its own.
+                let session = if session == 0 { 0 } else { session + id };
+                let (r, rx, _) = req(id, [&doc[..], &[q; 5]].concat(), 1, session);
+                s.admit(r);
+                run_all(s, &limits, &[90], &mut t);
+                cached(&rx)
+            };
+            assert_eq!(ask(&mut s, 1, 50), 0, "session {session}");
+            assert_eq!(
+                ask(&mut s, 2, 60),
+                256,
+                "session {session}: the second question"
+            );
+            s.check();
+        }
+    }
+
     /// A prompt's prompt-end checkpoint stands where its own repeat can look up to: a 64-token
     /// prompt's repeat loads the state at 48. A request that parks nothing cuts its chunk there;
     /// a kept session's prompt runs in the chunks it runs without checkpoints.
@@ -4230,6 +4769,45 @@ mod tests {
         };
         assert_eq!(ask(&mut s, 1), (0, 0));
         assert_eq!(ask(&mut s, 2), (48, 1), "the first repeat");
+    }
+
+    /// A turn of a conversation that parks nothing (larch serve's raw completions) saves its
+    /// checkpoint by its history end, not inside its generation prompt: the next turn puts the
+    /// answer where the generation prompt was, so a checkpoint past the history end never loads
+    /// (q36, 1 chat, 8 Dec: a turn's checkpoint at its prompt's last block left the next turn 320
+    /// tokens more to read than Splash).
+    #[test]
+    fn a_stateless_turn_checkpoints_by_its_history_end() {
+        let limits = lim(Policy::DecodeFirst, 4, 512, 0.95);
+        let history: Vec<u32> = (0..62).collect();
+        let turn = |s: &mut Scheduler, t: &mut u64, id, tail: &[u32], end: usize| {
+            let (tx, rx) = channel();
+            let r = Request {
+                stop_tokens: vec![STOP],
+                history_end: end as u32,
+                ..Request::new([&history[..], tail].concat(), 1)
+            };
+            s.admit(Req::new(id, r, tx, Arc::new(AtomicBool::new(false)), 1));
+            run_all(s, &limits, &[90], t);
+            cached(&rx)
+        };
+        // Without a history end the 65-token prompt saves at 64, past where the next differs.
+        for (end, reused) in [(0, 0), (62, 48)] {
+            let mut s = Scheduler::new(128);
+            s.set_state_slots(4);
+            s.configure_prefix_cache(24);
+            let mut t = 0;
+            // The generation prompt: the next turn repeats its first token, not the others.
+            assert_eq!(turn(&mut s, &mut t, 1, &[500, 501, 502], end), 0);
+            // The answer where 501 was, then the next question.
+            let next = [500, 700, 701, 702, 703, 600, 601, 602];
+            assert_eq!(
+                turn(&mut s, &mut t, 2, &next, 0),
+                reused,
+                "history end {end}"
+            );
+            s.check();
+        }
     }
 
     /// A kept hybrid turn short of a free slot for its snapshot cuts its chunk at the last block
@@ -4686,15 +5264,15 @@ mod tests {
     fn automatic_reclaims_before_preemption_and_bounds_metadata() {
         let mut s = Scheduler::new(16);
         s.configure_prefix_cache(usize::MAX);
-        // Half the pool (toolcall-opt item 4).
-        assert_eq!(s.prefix.capacity(), 8);
+        // The whole pool, evicted on demand: a full cache still leaves a pool-sized prompt room.
+        assert_eq!(s.prefix.capacity(), 16);
         let limits = lim(Policy::DecodeFirst, 4, 128, 0.99);
         let mut t = 0;
         for id in 1..=8 {
             let (r, _, _) = req(id, vec![id as u32; 65], 1, 0);
             s.admit(r);
             run_all(&mut s, &limits, &[90], &mut t);
-            assert!(s.prefix.len() <= 8);
+            assert!(s.prefix.len() <= 16);
         }
         assert!(s.prefix.evictions > 0);
         let (r, _, _) = req(9, vec![99; 239], 1, 0);
@@ -5122,6 +5700,10 @@ mod tests {
     thread_local! {
         /// Sessions whose next KV load fails partway, as [`step`] replays the engine.
         static FAILED_LOADS: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// The page file refusing the next plan's pages that leave (`Model::sync_pages` false).
+        static REFUSED_PAGES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Sessions whose next KV write to disk fails, as [`step`] replays the engine.
+        static FAILED_WRITES: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
     /// One step, with `tokens` as what the model samples; checks every per-step invariant.
@@ -5147,6 +5729,14 @@ mod tests {
                 s.reqs.get(&id).is_none_or(|r| r.preemptions == preemptions),
                 "request {id} started and was taken back in one step"
             );
+        }
+        // The page file refusing this plan's pages, after the spills and before the loads, as the
+        // engine's `move_kv` runs them.
+        let refused = REFUSED_PAGES.get() && s.pages.as_ref().is_some_and(|p| !p.outs.is_empty());
+        if refused {
+            REFUSED_PAGES.set(false);
+            s.pages.as_mut().unwrap().outs.clear();
+            s.pages_lost(&mut plan, *t);
         }
         // The engine's read of a KV file failing partway (`kv_from_file`) for these sessions.
         let failing = FAILED_LOADS.with_borrow(|f| f.clone());
@@ -5175,9 +5765,10 @@ mod tests {
             plan.prefill.iter().map(|p| p.2).sum::<usize>() <= budget,
             "over the token budget"
         );
-        // A step that only moves parked KV out of the pool plans no rows; the next starts on it.
+        // A step that only moves parked KV out of the pool, or back into it, plans no rows; the
+        // next starts on it.
         assert!(
-            !plan.is_empty() || s.is_idle() || !s.kv_out.is_empty(),
+            !plan.is_empty() || s.is_idle() || !s.kv_out.is_empty() || !s.kv_in.is_empty(),
             "work left but nothing planned"
         );
         if idle {
@@ -5209,9 +5800,31 @@ mod tests {
                 "running sequence {id} starved"
             );
         }
+        // The pages moved to the SSD: pool blocks to ghosts, copied before the step, so before the
+        // step's restores write their blocks: none is a block a restore fills.
+        let total = s.blocks.total() as u32;
+        let loading: HashSet<u32> = (s.kv_in.iter())
+            .flat_map(|l| l.blocks.iter().copied())
+            .collect();
+        if let Some(p) = s.pages.as_mut() {
+            for &(b, g) in &p.outs {
+                assert!(b < total && g >= total, "a page out from {b} to {g}");
+                assert!(
+                    !loading.contains(&b),
+                    "a page out of {b} before its restore"
+                );
+            }
+            p.outs.clear();
+            (p.dirty, p.restart) = (false, false);
+        }
         // KV out of the pool before anything else; this model tracks no KV bytes.
         for (session, blocks) in std::mem::take(&mut s.kv_out) {
             assert!(!blocks.is_empty(), "an empty spill");
+            if FAILED_WRITES.with_borrow(|f| f.contains(&session)) {
+                FAILED_WRITES.with_borrow_mut(|f| f.retain(|&x| x != session));
+                s.kv_spilled(session, None);
+                continue;
+            }
             let file = tempfile::tempfile().unwrap();
             file.set_len((blocks.len() * s.kv_block_bytes) as u64)
                 .unwrap();
@@ -5584,6 +6197,287 @@ mod tests {
         s.admit(r3);
         run_all(&mut s, &lim, &[1], &mut t);
         assert_eq!(cached(&rx3), 8192 - 256);
+    }
+
+    /// Pages on the SSD for a pool of 64 blocks: first 4 and newest 4 pages kept, a page store of 8
+    /// cells a block, 4 cells at least, one index group, 4 ghosts' pooled keys a cell.
+    fn paged(cache: usize) -> Scheduler {
+        paged_with(cache, 4)
+    }
+
+    /// [`paged`] with a page store of `cells` cells at least.
+    fn paged_with(cache: usize, cells: u32) -> Scheduler {
+        let mut s = Scheduler::new(64);
+        s.configure_prefix_cache(cache);
+        let spec = PageSpec {
+            first_pages: 4,
+            last_pages: 4,
+            cells_per_block: 8,
+            cache_cells: cells,
+            plane_groups: 1,
+            ghosts_per_cell: 4,
+            outside_bytes: 0,
+            outside_page_bytes: 0,
+            outside_plane_bytes: 0,
+        };
+        s.enable_pages(spec, 256);
+        s
+    }
+
+    /// A chat past the pool moves its oldest pages to the SSD instead of stopping, its first and
+    /// newest pages kept; its next turn reuses all of it, pages on the SSD included; another chat
+    /// then takes the pool back from it parked; with the prefix cache on, the cache lets go of the
+    /// pages that leave.
+    #[test]
+    fn a_chat_past_the_pool_moves_its_oldest_pages_to_the_ssd() {
+        for cache in [0, 32] {
+            let lim = lim(Policy::DecodeFirst, 4, 256, 0.95);
+            let mut s = paged(cache);
+            let mut t = 0;
+            let conv: Vec<u32> = (0..2000).map(|i| i % 13 + 1).collect();
+            let (r, rx, _c) = req(1, conv.clone(), 40, 9);
+            s.admit(r);
+            run_all(&mut s, &lim, &[2], &mut t);
+            assert!(matches!(
+                rx.try_iter().last(),
+                Some(EngineEvent::Done { .. })
+            ));
+            assert_eq!(s.tot.preemptions, 0, "cache {cache}");
+            let p = &s.parked[&9];
+            assert!(s.blocks.in_pool(&p.blocks) <= 64 && p.blocks.len() > 120);
+            assert!(s.pages_live());
+            // Its pages on the SSD hold no pool block.
+            assert_eq!(
+                s.parked_blocks(),
+                s.blocks.in_pool(&p.blocks),
+                "cache {cache}"
+            );
+            let n_kv = p.n_kv;
+
+            let mut next = p.tokens.clone();
+            next.extend([3, 4, 5]);
+            let (r, rx, _c) = req(2, next, 30, 9);
+            s.admit(r);
+            run_all(&mut s, &lim, &[2], &mut t);
+            assert_eq!(cached(&rx) as usize, n_kv, "cache {cache}");
+            assert_eq!(s.tot.preemptions, 0, "cache {cache}");
+
+            let (r, rx, _c) = req(3, vec![6; 500], 20, 5);
+            s.admit(r);
+            run_all(&mut s, &lim, &[2], &mut t);
+            assert!(matches!(
+                rx.try_iter().last(),
+                Some(EngineEvent::Done { .. })
+            ));
+            // The next plan gives the page store's blocks back once no ghost lives.
+            if !s.pages_live() {
+                step(&mut s, &lim, &[2], &mut t);
+                let p = s.pages.as_ref().unwrap();
+                assert!(p.cache.is_empty() && p.plane.is_empty());
+            }
+        }
+    }
+
+    /// A kept turn whose KV moved to a file comes back past the pool (with no prefix cache, and with
+    /// a chat decoding beside it): the start's restored blocks get their bytes only after the step's
+    /// page copies (the step harness checks), so its pages leave the step after; both finish.
+    #[test]
+    fn a_restored_turn_pages_out_only_once_its_restore_ran() {
+        for beside in [false, true] {
+            let lim = lim(Policy::DecodeFirst, 4, 256, 0.95);
+            let mut s = paged(0);
+            (s.kv_block_bytes, s.kv_spill_bytes) = (1, usize::MAX);
+            let mut t = 0;
+            // 56 blocks of history, kept.
+            let history: Vec<u32> = (0..896).map(|i| i % 17 + 1).collect();
+            let (r, _rx, _c) = req(1, history.clone(), 1, 9);
+            s.admit(r);
+            run_all(&mut s, &lim, &[2], &mut t);
+            // Another chat takes the pool: the kept turn's KV moves to its file.
+            let (r, _rx, _c) = req(2, vec![6; 600], 1, 5);
+            s.admit(r);
+            run_all(&mut s, &lim, &[2], &mut t);
+            assert!(s.parked[&9].kv.is_some(), "the history moved out");
+            let p = &s.parked[&9];
+            let mut next = p.tokens.clone();
+            next.extend((0..160).map(|i| i % 7 + 30));
+            let rx_beside = beside.then(|| {
+                let (r, rx, _c) = req(3, vec![8; 20], 200, 0);
+                s.admit(r);
+                step(&mut s, &lim, &[2], &mut t);
+                rx
+            });
+            let (r, rx, _c) = req(4, next, 20, 9);
+            s.admit(r);
+            run_all(&mut s, &lim, &[2], &mut t);
+            // It reads its history back from the file, not again.
+            let reused = cached(&rx);
+            assert!(reused >= 800, "beside {beside}: {reused}");
+            if let Some(rx) = rx_beside {
+                cached(&rx);
+            }
+            assert!(s.pages_live(), "beside {beside}: no page left");
+        }
+    }
+
+    /// One chat's prompt past the pool, where the prefix cache may hold nearly the whole pool and
+    /// the page store needs more blocks than the pages the cache does not hold: the blocks the cache
+    /// took from its first chunks leave for the SSD with the rest (the cache lets go of them) and it
+    /// finishes, whether its session keeps it or not.
+    #[test]
+    fn a_long_prompt_moves_its_own_cached_pages_to_the_ssd() {
+        // The cache holds half the pool at most (32 blocks); a store of 30 cache blocks and one
+        // plane block passes the 28 pages it does not hold.
+        for (cache, session) in [(24, 0), (32, 0), (32, 9)] {
+            let lim = lim(Policy::DecodeFirst, 4, 128, 0.95);
+            let mut s = paged_with(cache, 240);
+            let mut t = 0;
+            let prompt: Vec<u32> = (0..2000).map(|i| i % 19 + 1).collect();
+            let (r, rx, _c) = req(1, prompt, 20, session);
+            s.admit(r);
+            run_all(&mut s, &lim, &[2], &mut t);
+            cached(&rx);
+            assert_eq!(s.tot.preemptions, 0, "cache {cache}, session {session}");
+        }
+    }
+
+    /// A pinned document's own read past the pool, where the pin may hold all but a turn's room of
+    /// it: its pinned pages cannot leave, and a pin's read makes no pin go cold, so once its next
+    /// chunk finds no block it ends with the length it reached rather than wait forever.
+    #[test]
+    fn a_pin_read_its_pinned_pages_cannot_make_room_for_ends() {
+        let lim = lim(Policy::DecodeFirst, 4, 128, 0.95);
+        let mut s = paged_with(32, 240);
+        s.prefix.turn_blocks = 8;
+        let mut t = 0;
+        let doc: Vec<u32> = (0..2000).map(|i| i % 29 + 1).collect();
+        s.prefix.pin(1, 0, doc.clone());
+        let (r, rx, _c) = req(1, doc, 1, 0);
+        s.admit(r);
+        run_all(&mut s, &lim, &[2], &mut t);
+        match rx.try_iter().last() {
+            Some(EngineEvent::Error(EngineError::PromptTooLong { tokens, limit })) => {
+                assert_eq!(tokens, 2000);
+                assert!(limit > 0 && limit < 2000, "{limit}");
+            }
+            e => panic!("{e:?}"),
+        }
+        assert!(s.is_idle());
+    }
+
+    /// The page file refusing a write (a full disk) ends only the chat whose pages they were, with
+    /// its own error; the chat beside it finishes, every page is free, and a later chat past the
+    /// pool pages out again (the store starts over).
+    #[test]
+    fn a_refused_page_write_ends_only_its_own_chat() {
+        let lim = lim(Policy::DecodeFirst, 4, 128, 0.95);
+        let mut s = paged(0);
+        let mut t = 0;
+        let (r, rx_short, _c1) = req(1, vec![4; 40], 300, 0);
+        s.admit(r);
+        step(&mut s, &lim, &[2], &mut t);
+        let long: Vec<u32> = (0..1500).map(|i| i % 23 + 1).collect();
+        let (r, rx_long, _c2) = req(2, long.clone(), 20, 7);
+        s.admit(r);
+        REFUSED_PAGES.set(true);
+        run_all(&mut s, &lim, &[2], &mut t);
+        assert!(!REFUSED_PAGES.get(), "no page left the pool");
+        match rx_long.try_iter().last() {
+            Some(EngineEvent::Error(EngineError::Internal(c))) => {
+                assert_eq!(c, crate::invalid::PAGE_FILE)
+            }
+            e => panic!("{e:?}"),
+        }
+        cached(&rx_short);
+        assert!(!s.pages_live() && !s.parked.contains_key(&7));
+        let (r, rx, _c3) = req(3, long, 20, 8);
+        s.admit(r);
+        run_all(&mut s, &lim, &[2], &mut t);
+        cached(&rx);
+        assert!(s.pages_live());
+    }
+
+    /// The last page on the SSD going while no plan follows (the request cancelled mid-answer, or
+    /// a parked chat's session released) leaves the page store's blocks for the idle settle, which
+    /// gives them back and owes the model the sync that stops its store.
+    #[test]
+    fn the_page_store_goes_once_idle_after_the_last_page() {
+        let lim = lim(Policy::DecodeFirst, 4, 128, 0.95);
+        for release in [false, true] {
+            let mut s = paged(0);
+            let mut t = 0;
+            let long: Vec<u32> = (0..1500).map(|i| i % 23 + 1).collect();
+            let (r, rx, cancel) = req(1, long, 400, 7);
+            s.admit(r);
+            while !s.pages_live() || release && !s.is_idle() {
+                step(&mut s, &lim, &[2], &mut t);
+            }
+            match release {
+                true => {
+                    cached(&rx);
+                    s.release_session(7);
+                }
+                false => {
+                    cancel.store(true, Ordering::Relaxed);
+                    step(&mut s, &lim, &[2], &mut t);
+                }
+            }
+            assert!(s.is_idle() && !s.pages_live(), "release {release}");
+            let p = s.pages.as_ref().unwrap();
+            assert!(
+                !p.cache.is_empty(),
+                "release {release}: nothing to give back"
+            );
+            assert!(s.settle_idle_pages(), "release {release}");
+            let p = s.pages.as_ref().unwrap();
+            assert!(p.cache.is_empty() && p.plane.is_empty() && p.restart);
+            s.check();
+        }
+    }
+
+    /// Two chats past the pool with the prefix cache off: one holds pages on the SSD at a time and
+    /// the other waits or is taken back, and both finish, admitted in either order, together as
+    /// prompts or the second beside the first's decode rows. Once both sessions end, no page is on
+    /// the SSD, and the next plan gives the page store's blocks back.
+    #[test]
+    fn two_chats_past_the_pool_both_finish() {
+        for (first, mixed) in [(1, false), (2, false), (1, true), (2, true)] {
+            let lim = lim(Policy::DecodeFirst, 4, 128, 0.95);
+            let mut s = paged(0);
+            let mut t = 0;
+            let prompt = |c: u32, n: u32| (0..n).map(|i| c * 1000 + i % 23 + 1).collect::<Vec<_>>();
+            let chats = [(1, prompt(1, 1500), 1), (2, prompt(2, 1200), 2)];
+            let order: Vec<_> = match first {
+                1 => chats.iter().collect(),
+                _ => chats.iter().rev().collect(),
+            };
+            let mut rxs = Vec::new();
+            for (k, (id, p, session)) in order.into_iter().enumerate() {
+                let (r, rx, _c) = req(*id, p.clone(), 40, *session);
+                s.admit(r);
+                rxs.push(rx);
+                if mixed && k == 0 {
+                    // The first one's prompt is in, and it decodes.
+                    while s.reqs.values().any(|r| r.seq.pending() > 1) {
+                        step(&mut s, &lim, &[2], &mut t);
+                    }
+                    step(&mut s, &lim, &[2], &mut t);
+                }
+            }
+            run_all(&mut s, &lim, &[2], &mut t);
+            for rx in &rxs {
+                cached(rx);
+            }
+            s.release_session(1);
+            s.release_session(2);
+            assert!(!s.pages_live(), "first {first}, mixed {mixed}");
+            let (r, rx, _c) = req(3, vec![5; 30], 2, 0);
+            s.admit(r);
+            run_all(&mut s, &lim, &[2], &mut t);
+            cached(&rx);
+            let p = s.pages.as_ref().unwrap();
+            assert!(p.cache.is_empty() && p.plane.is_empty());
+        }
     }
 
     /// D14 partial_block: n_kv not a multiple of 16 through park, match and reclaim.
@@ -7551,6 +8445,150 @@ mod tests {
                 "{hybrid} {dropped:?} against {kept:?}"
             );
         }
+    }
+
+    /// Two chats decoding long answers in a pool that holds one and a half of them: the newer
+    /// gives way. With KV moving out of the pool, it parks its KV and state mid-answer, its KV goes
+    /// to disk, and it goes on from where it stopped with nothing computed again; without, or where
+    /// the write to disk fails, it computes its tokens again. All answer the same, on a dense
+    /// model and a hybrid.
+    #[test]
+    fn a_chat_that_gives_way_copies_its_kv_out() {
+        let limits = lim(Policy::DecodeFirst, 2, 2048, 1.0);
+        let run = |spill: bool, fail: bool, hybrid: bool| {
+            if fail {
+                FAILED_WRITES.with_borrow_mut(|f| f.push(2));
+            }
+            // 140 tokens of KV each at the end; 12 blocks hold 192.
+            let mut s = Scheduler::new(12);
+            if spill {
+                (s.kv_block_bytes, s.kv_spill_bytes) = (1, usize::MAX);
+            }
+            if hybrid {
+                s.set_state_slots(4);
+                (s.state_size, s.spill_bytes) = (1, usize::MAX);
+            }
+            let mut t = 0;
+            let rx: Vec<_> = (1..=2u32)
+                .map(|c| {
+                    let (r, rx, _) = req(u64::from(c), conversation(c, 40), 100, u64::from(c));
+                    s.admit(r);
+                    rx
+                })
+                .collect();
+            run_all(&mut s, &limits, &[90], &mut t);
+            s.check();
+            assert!(FAILED_WRITES.with_borrow(Vec::is_empty), "the write ran");
+            let answers: Vec<Vec<u32>> = (rx.iter())
+                .map(|rx| {
+                    (rx.try_iter())
+                        .filter_map(|e| match e {
+                            EngineEvent::Token { id, .. } => Some(id),
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .collect();
+            (s.tot.preemptions, s.tot.recomputed_tokens, answers)
+        };
+        for hybrid in [false, true] {
+            let (preempted, recomputed, copied) = run(true, false, hybrid);
+            assert!(preempted > 0, "{hybrid}: nothing gave way");
+            assert_eq!(recomputed, 0, "{hybrid}: computed again");
+            let (preempted, recomputed, again) = run(false, false, hybrid);
+            assert!(preempted > 0 && recomputed > 0, "{hybrid}");
+            assert_eq!(copied, again, "{hybrid}: the answers");
+            let (preempted, recomputed, failed) = run(true, true, hybrid);
+            assert!(preempted > 0 && recomputed > 0, "{hybrid}: a failed write");
+            assert_eq!(copied, failed, "{hybrid}: the answers after a failed write");
+            assert!(
+                copied.iter().all(|a| a.len() == 100),
+                "{hybrid}: {copied:?}"
+            );
+        }
+    }
+
+    /// A hybrid chat holding its history-end snapshot when it gives way parks the snapshot, its
+    /// KV cut back to the history end: its restart computes only the tokens past it again, and
+    /// its turn's end parks the history for the next turn as it does without giving way.
+    #[test]
+    fn a_hybrid_chat_that_gives_way_keeps_its_history_end_snapshot() {
+        let limits = lim(Policy::DecodeFirst, 2, 2048, 1.0);
+        let run = |spill: bool| {
+            let mut s = Scheduler::new(12);
+            if spill {
+                (s.kv_block_bytes, s.kv_spill_bytes) = (1, usize::MAX);
+            }
+            // Spare slots: neither turn starts short of one for its snapshot.
+            s.set_state_slots(6);
+            (s.state_size, s.spill_bytes) = (1, usize::MAX);
+            let mut t = 0;
+            let rx: Vec<_> = (1..=2u32)
+                .map(|c| {
+                    let (mut r, rx, _) = req(u64::from(c), conversation(c, 40), 100, u64::from(c));
+                    r.history_end = 32;
+                    s.admit(r);
+                    rx
+                })
+                .collect();
+            run_all(&mut s, &limits, &[90], &mut t);
+            s.check();
+            let answers: Vec<Vec<u32>> = (rx.iter())
+                .map(|rx| {
+                    (rx.try_iter())
+                        .filter_map(|e| match e {
+                            EngineEvent::Token { id, .. } => Some(id),
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .collect();
+            let parked: Vec<usize> = (1..=2).map(|c| s.parked[&c].n_kv).collect();
+            (s.tot.preemptions, s.tot.recomputed_tokens, answers, parked)
+        };
+        let (preempted, copied, answers, parked) = run(true);
+        let (_, recomputed, again, parked_again) = run(false);
+        assert!(preempted > 0, "nothing gave way");
+        // Only the tokens past the history end, where a recompute takes them all.
+        assert!(
+            copied > 0 && copied < recomputed,
+            "{copied} of {recomputed}"
+        );
+        assert_eq!(answers, again);
+        assert!(answers.iter().all(|a| a.len() == 100), "{answers:?}");
+        assert_eq!((parked, parked_again), (vec![32, 32], vec![32, 32]));
+    }
+
+    /// A chat cancelled while its KV is out of the pool, after it gave way, ends as any cancel
+    /// does: its copy stays as its conversation's history, which the conversation's next turn
+    /// loads back and reuses.
+    #[test]
+    fn a_chat_cancelled_while_copied_out_leaves_its_history() {
+        let limits = lim(Policy::DecodeFirst, 2, 2048, 1.0);
+        let mut s = Scheduler::new(12);
+        (s.kv_block_bytes, s.kv_spill_bytes) = (1, usize::MAX);
+        let mut t = 0;
+        let (first, _one, _) = req(1, conversation(1, 40), 100, 1);
+        let (second, _two, cancel) = req(2, conversation(2, 40), 100, 2);
+        s.admit(first);
+        s.admit(second);
+        while s.tot.preemptions == 0 {
+            step(&mut s, &limits, &[90], &mut t);
+        }
+        let copied = s.parked[&2].n_kv;
+        assert!(copied > 40 && s.parked[&2].kv.is_some(), "{copied}");
+        cancel.store(true, Ordering::Relaxed);
+        run_all(&mut s, &limits, &[90], &mut t);
+        s.check();
+        assert!(!s.reqs.contains_key(&2));
+        assert_eq!(s.parked[&2].n_kv, copied);
+        let mut prompt = conversation(2, 40);
+        prompt.extend(conversation(3, 8));
+        let (next, rx, _) = req(3, prompt, 4, 2);
+        s.admit(next);
+        run_all(&mut s, &limits, &[90], &mut t);
+        s.check();
+        assert_eq!(cached(&rx), 40);
     }
 
     /// A KV file that fails partway through its read, after the scheduler checked its length:

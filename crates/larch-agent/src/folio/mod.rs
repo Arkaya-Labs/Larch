@@ -449,6 +449,12 @@ pub enum Route {
     },
 }
 
+/// The most context a chat's set is held against as plain text (the `context` [`route`] gets):
+/// the default load's, so a set past about 2,048 tokens is pinned, and its file keeps it across
+/// idle pauses and restarts, whatever window the load grew to (the app grows it to what the
+/// memory holds). A grown window spares such a pin only its reload into the documents plan.
+pub const PLAIN_CONTEXT: u32 = 8_192;
+
 /// The room a turn keeps beside a plain-text set in a loaded `context`: `TURN_ROOM`, the documents
 /// plan's, where the context is big enough for it to leave a quarter, and three quarters of a
 /// smaller context. At the default 8192 a note of up to 2,048 tokens goes in as text, not through

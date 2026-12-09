@@ -48,6 +48,7 @@ fn a_missing_file_is_the_defaults() {
         },
         recall_hits: 5,
         memory_keys: false,
+        memory_links: true,
         memory_capture: true,
         router: Router::Off,
         router_margin: router::MARGIN,
@@ -101,6 +102,7 @@ fn every_key_reads_with_comments_crlf_a_bom_and_a_home_folder() {
          answer_max_tokens = 2000\r\n\
          recall_hits = 10\r\n\
          memory_keys = true\r\n\
+         memory_links = false\r\n\
          memory_capture = false\r\n\
          router = \"logprob\"\r\n\
          router_margin = 3.5\r\n\
@@ -132,6 +134,7 @@ fn every_key_reads_with_comments_crlf_a_bom_and_a_home_folder() {
         },
         recall_hits: 10,
         memory_keys: true,
+        memory_links: false,
         memory_capture: false,
         router: Router::Logprob,
         router_margin: 3.5,
@@ -225,6 +228,7 @@ fn a_value_the_key_does_not_take_fails_with_the_key_and_its_line() {
     for (text, says) in [
         ("git_tools = \"yes\"", "git_tools"),
         ("memory_keys = 1", "memory_keys takes true or false"),
+        ("memory_links = 1", "memory_links takes true or false"),
         ("tool_grammar = \"off\"", "tool_grammar takes true or false"),
         (
             "router = \"gate\"",

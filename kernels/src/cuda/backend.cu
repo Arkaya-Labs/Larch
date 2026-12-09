@@ -663,7 +663,8 @@ static const vv_ops table = {
     .quant_gemm_i8_split = cuda::quant_gemm_i8_split,
     // ponytail: HIP keeps the default (Q3_K refused) and builds no Q3_K kernels; take Q3_K there when ctest ops
     // passes it on an RDNA card.
-    .no_weights = 0,
+    // ponytail: no NVFP4 kernels yet (Inkling 2's experts); drop the bit when quant.cu decodes it.
+    .no_weights = 1u << LARCH_NVFP4,
     // ponytail: CUDA only; HIP's hipHostMalloc would serve the same once a ROCm card runs the stream pool.
     .buffer_alloc_host = buffer_alloc_host,
     .mmvq_verify = cuda::mmvq_verify,
@@ -710,6 +711,9 @@ static const vv_ops table = {
     .qsa_write = cuda::qsa_write,
     .qsa_pool = cuda::qsa_pool,
     .qsa_attn = cuda::qsa_attn,
+#if !defined(__HIP_PLATFORM_AMD__)
+    .mmvq_id_i8 = cuda::mmvq_id_i8,
+#endif
 };
 
 const vv_ops* vv_cuda_ops() { return &table; }

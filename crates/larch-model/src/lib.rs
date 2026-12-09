@@ -10,6 +10,8 @@ mod dflash;
 mod experts;
 mod fake;
 pub mod gguf;
+mod inkling;
+pub mod inkling_vision;
 pub mod learn;
 pub mod oracle;
 pub mod projector;
@@ -26,11 +28,12 @@ pub use config::{Arch, ModelConfig, MoeCfg, RopeCfg};
 pub use dflash::{DflashDrafter, DraftCache, DraftShape};
 pub use experts::Histogram;
 pub use fake::FakeModel;
+pub use inkling::{Inkling, InklingCfg};
 pub use tokcheck::{TokcheckError, tokcheck};
-pub use tokenizer::{Detokenizer, Tokenizer};
+pub use tokenizer::{Detokenizer, INKLING_TAGS, Tokenizer};
 pub use transformer::{
-    ExpertPlan, MMVQ_MAX_ROWS, MTP_GUESSES, MtpCache, MtpDrafter, PREFILL_STREAM_ROWS, Placement,
-    RouteCase, Transformer,
+    ExpertPlan, MMVQ_MAX_ROWS, MTP_GUESSES, MtpCache, MtpDrafter, PREFILL_STREAM_ROWS, PageStats,
+    Placement, QsaPages, RouteCase, StoreStats, Transformer,
 };
 
 use larch_kernels::{Backend, DType, KError, KvPool, Stream, Tensor};
@@ -177,6 +180,77 @@ pub struct HostRows<'a> {
     /// Per row at KV index p, the four M-RoPE positions of KV index p + 1 - [`Model::pool_block`]
     /// (zeros where that is negative): the first position of the block the row ends, where it ends one.
     pub pooled: &'a [[i32; 4]],
+    /// The step's block table as uploaded ([`StepBatch::block_table`], `[seqs, table_width]` in row
+    /// order), its decode rows' lengths ([`StepBatch::seq_lens`]) and its prompt sequences' first
+    /// positions and rows ([`StepBatch::prefill_q_start`], [`StepBatch::prefill_q_len`]): for a
+    /// model whose pages may be on the SSD ([`Model::page_spec`]), where an entry from the pool's
+    /// `n_blocks` on names a page in its page file. Empty where a caller has none.
+    pub block_table: &'a [i32],
+    pub table_width: usize,
+    pub decode_lens: &'a [i32],
+    pub prefill_q_start: &'a [i32],
+    pub prefill_q_len: &'a [i32],
+}
+
+/// How a model's history pages may leave the pool for a page file on the SSD ([`Model::page_spec`]),
+/// as a scheduler of pool blocks needs it. A page that leaves gets a "ghost" block id, from the
+/// pool's `n_blocks` on: the page file's page `id - n_blocks`, which keeps the block's place in its
+/// sequence's block table, and its references, as a pool block's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageSpec {
+    /// Pages at a sequence's start, and its newest pages, that always stay in the pool: every row's
+    /// picks keep coming back to the first, and the next rows write and attend the newest whole.
+    pub first_pages: u32,
+    pub last_pages: u32,
+    /// Cells a pool block holds (one page of one of its layers), the store's cache cells at least
+    /// (the decode rows' picks read back), and the ghosts one cell's pooled keys hold per index group.
+    pub cells_per_block: u32,
+    pub cache_cells: u32,
+    pub plane_groups: u32,
+    pub ghosts_per_cell: u32,
+    /// Bytes the page store keeps outside the pool while it runs ([`PageSpec::outside`]): its
+    /// staging, read and write buffers and pick lists; more for each pool block or ghost id (its
+    /// tables); and more for each plane block (the pooled keys a page-out holds until it read
+    /// every block that leaves for the plane).
+    pub outside_bytes: u64,
+    pub outside_page_bytes: u64,
+    pub outside_plane_bytes: u64,
+}
+
+impl PageSpec {
+    /// Bytes the page store keeps outside the pool at most, beside a pool of `pool` blocks with
+    /// ghost ids up to `span`: what a memory plan reserves beside the pool where pages may leave.
+    pub fn outside(&self, pool: u32, span: u32) -> u64 {
+        let pages = u64::from(pool) + u64::from(span);
+        let plane = u64::from(self.blocks(span).1);
+        (self.outside_bytes)
+            .saturating_add(pages.saturating_mul(self.outside_page_bytes))
+            .saturating_add(plane.saturating_mul(self.outside_plane_bytes))
+    }
+
+    /// Pool blocks the page store keeps while ghost ids from the first up to `span` may live: its
+    /// cache (`.0`), which holds at least every ghost page of one layer (a prompt's rows read a
+    /// layer's whole history), and the pooled keys of those ghosts (`.1`).
+    pub fn blocks(&self, span: u32) -> (u32, u32) {
+        let cells = self.cells_per_block.max(1);
+        let cache = self.cache_cells.max(span).div_ceil(cells);
+        let plane =
+            (span.div_ceil(self.ghosts_per_cell.max(1)) * self.plane_groups).div_ceil(cells);
+        (cache, plane)
+    }
+}
+
+/// The scheduler's page store before a step ([`Model::sync_pages`]): ghost ids from the pool's
+/// `n_blocks` up to `n_blocks + ghosts`; the pool blocks whose pages leave for ghost ids `outs`
+/// (pool block, ghost id), which the model copies before anything in the step writes a block; and
+/// the pool blocks the scheduler keeps for the store, its `cache` and its `plane`, in order, each
+/// only appended to while a ghost lives, and empty once none does.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PageStep<'a> {
+    pub ghosts: u32,
+    pub outs: &'a [(u32, u32)],
+    pub cache: &'a [u32],
+    pub plane: &'a [u32],
 }
 
 /// [`HostRows::context`] for positions `rows` of the sequence `seq` (images already
@@ -279,6 +353,12 @@ pub trait Model: Send {
         (0, 0)
     }
 
+    /// Whether it records its routes into the histogram its next load plans from: its steps then
+    /// run eagerly, since a step replayed from a graph records nothing.
+    fn records_routes(&self) -> bool {
+        false
+    }
+
     /// Allocates the streaming pool [`Model::stream_pool_want`] names; `Ok(false)` with none to
     /// allocate. On `Err(KError::Oom)` there is no pool and the steps it would serve stay on the
     /// CPU path; any other error is the device's.
@@ -345,6 +425,13 @@ pub trait Model: Send {
         Err(KError::Unsupported)
     }
 
+    /// After a step's results reach the host (its sync): a failure the device found in the step,
+    /// past which they must not be used, such as the SSD expert store's device check missing an
+    /// answer. `Ok` for a model that has none.
+    fn step_status(&self) -> Result<(), KError> {
+        Ok(())
+    }
+
     /// The host step before each forward pass, eager or a replay's first piece: the token
     /// embedding of the step's `ids` (every row, in row order, as `StepBatch::token_ids`) into the
     /// pass's input, for a model that gathers it in host memory, which a capture leaves out. The
@@ -352,6 +439,23 @@ pub trait Model: Send {
     /// device, so a caller that calls it once calls it before every pass. Nothing for any other
     /// model.
     fn embed_tokens(&self, _s: &Stream, _ids: &[i32]) -> Result<(), KError> {
+        Ok(())
+    }
+
+    /// The host step before each forward pass of a model with state slots, beside
+    /// [`Model::embed_tokens`] and called as it is: each sequence's state slot and rows (as
+    /// [`StateBatch`] holds them), each row's position and KV slot (as [`StepBatch`]'s, -1 a padding
+    /// row's) and the block table's width, for a model that keeps attention history in its slots
+    /// (Inkling 2's window ring). Nothing for any other model.
+    fn state_rows(
+        &self,
+        _s: &Stream,
+        _slots: &[i32],
+        _lens: &[i32],
+        _positions: &[i32],
+        _kv_slots: &[i32],
+        _width: usize,
+    ) -> Result<(), KError> {
         Ok(())
     }
 
@@ -371,6 +475,25 @@ pub trait Model: Send {
     /// model refuses an eager pass not primed so (`InvalidArg`).
     fn host_rows(&self, _s: &Stream, _rows: &HostRows) -> Result<(), KError> {
         Ok(())
+    }
+
+    /// How the model's history pages may leave a pool of `block_tokens`-position blocks for a page
+    /// file on the SSD (Qwen 4's sparse attention, `LARCH_QSA_PAGES`, on where the device runs it);
+    /// `None` where every page stays in the pool.
+    fn page_spec(&self, _block_tokens: u32) -> Option<PageSpec> {
+        None
+    }
+
+    /// Brings the model's page store to `step` before a step's KV moves and writes: copies `outs`
+    /// to the page file, and takes the pool blocks the store may use. False, with nothing in the
+    /// pool changed, where the page file refused the pages that leave (a full or failing disk): the
+    /// store stopped, and the pages it held are gone, so the sequence that held them must end. A
+    /// model without [`Model::page_spec`] refuses any page (`Unsupported`).
+    fn sync_pages(&mut self, _s: &Stream, _pool: &KvPool, step: &PageStep) -> Result<bool, KError> {
+        match step.outs.is_empty() && step.cache.is_empty() && step.plane.is_empty() {
+            true => Ok(true),
+            false => Err(KError::Unsupported),
+        }
     }
 
     /// Adds `d` to the router logits of every later forward; `None` restores the base model exactly.
