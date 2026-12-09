@@ -1,0 +1,210 @@
+{
+ "nodes": {
+  "callum": [
+   "Callum",
+   "Callum Pryce",
+   "Cal",
+   "husband",
+   "my husband"
+  ],
+  "redland": [
+   "Redland Green",
+   "Redland Green School"
+  ],
+  "graham": [
+   "Graham",
+   "Graham Pryce",
+   "father-in-law",
+   "my father-in-law"
+  ],
+  "cardiff": [
+   "Cardiff"
+  ],
+  "bernadette": [
+   "Bernadette",
+   "Bern",
+   "aunt",
+   "my aunt",
+   "auntie"
+  ],
+  "swansea": [
+   "Swansea"
+  ],
+  "lucia": [
+   "Lucia",
+   "Lucia Brandt",
+   "Dr Brandt",
+   "Brandt",
+   "physical therapist",
+   "my physical therapist"
+  ],
+  "kingsdown": [
+   "Kingsdown Physio",
+   "Kingsdown"
+  ],
+  "owen": [
+   "Owen",
+   "Owen Thackeray",
+   "line manager",
+   "my line manager"
+  ],
+  "halyard": [
+   "Halyard Systems",
+   "Halyard"
+  ],
+  "juniper": [
+   "Juniper",
+   "Juno",
+   "greyhound",
+   "our greyhound"
+  ],
+  "severn_vets": [
+   "Severn Vets"
+  ],
+  "dorota": [
+   "Dorota",
+   "cleaner",
+   "our cleaner"
+  ],
+  "marigold": [
+   "Marigold",
+   "campervan",
+   "our campervan",
+   "camper",
+   "Volkswagen T4"
+  ],
+  "avon_autos": [
+   "Avon Autos"
+  ],
+  "clifton_lets": [
+   "Clifton Lets"
+  ],
+  "bristol": [
+   "Bristol"
+  ],
+  "valencia": [
+   "Valencia"
+  ]
+ },
+ "items": {
+  "daily/2025-02-20.md:1": [
+   "owen"
+  ],
+  "daily/2025-02-24.md:1": [
+   "marigold"
+  ],
+  "daily/2025-03-04.md:1": [
+   "lucia"
+  ],
+  "daily/2025-03-08.md:1": [
+   "bernadette"
+  ],
+  "daily/2025-03-11.md:1": [
+   "juniper"
+  ],
+  "daily/2025-03-14.md:1": [],
+  "daily/2025-03-17.md:1": [
+   "graham"
+  ],
+  "daily/2025-03-20.md:1": [
+   "dorota"
+  ],
+  "daily/2025-03-25.md:1": [
+   "juniper"
+  ],
+  "daily/2025-03-28.md:1": [
+   "owen"
+  ],
+  "daily/2025-04-02.md:1": [],
+  "facts/avon-autos.md:7": [
+   "avon_autos",
+   "marigold"
+  ],
+  "facts/bern-diabetic.md:7": [
+   "bernadette"
+  ],
+  "facts/bern-landline.md:7": [
+   "bernadette"
+  ],
+  "facts/bern-swansea.md:7": [
+   "bernadette",
+   "swansea"
+  ],
+  "facts/bristol-home.md:7": [
+   "bristol",
+   "callum",
+   "juniper"
+  ],
+  "facts/callum-coeliac.md:7": [
+   "callum"
+  ],
+  "facts/callum-husband.md:7": [
+   "callum",
+   "redland"
+  ],
+  "facts/coffee.md:7": [],
+  "facts/council-tax.md:7": [],
+  "facts/dorota-fridays.md:7": [
+   "dorota"
+  ],
+  "facts/graham-birthday.md:7": [
+   "graham"
+  ],
+  "facts/graham-cardiff.md:7": [
+   "graham",
+   "cardiff",
+   "callum"
+  ],
+  "facts/graham-hip.md:7": [
+   "graham"
+  ],
+  "facts/gym.md:7": [],
+  "facts/halyard-office.md:7": [
+   "halyard"
+  ],
+  "facts/juniper-food.md:7": [
+   "juniper"
+  ],
+  "facts/juniper-greyhound.md:7": [
+   "juniper"
+  ],
+  "facts/juniper-hoover.md:7": [
+   "juniper"
+  ],
+  "facts/juniper-vet.md:7": [
+   "juniper",
+   "severn_vets"
+  ],
+  "facts/lucia-cancel.md:7": [
+   "lucia"
+  ],
+  "facts/lucia-exercises.md:7": [
+   "lucia"
+  ],
+  "facts/lucia-pt.md:7": [
+   "lucia",
+   "kingsdown"
+  ],
+  "facts/marigold-van.md:7": [
+   "marigold"
+  ],
+  "facts/owen-leave.md:7": [
+   "owen"
+  ],
+  "facts/owen-manager.md:7": [
+   "owen",
+   "halyard"
+  ],
+  "facts/physio-tuesdays.md:7": [],
+  "facts/rent.md:7": [
+   "clifton_lets"
+  ],
+  "facts/the-users-cleaner-is-dorota-60.md:7": [
+   "dorota"
+  ],
+  "facts/valencia.md:7": [
+   "callum",
+   "valencia"
+  ]
+ }
+}

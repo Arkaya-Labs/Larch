@@ -12,7 +12,7 @@ pub(crate) fn tools() -> Vec<Box<dyn Tool>> {
             "recall",
             "Search memory and daily notes; source transcript searches past chats.",
             Permission::Read,
-            1000,
+            memory::RECALL_TOKENS,
             json!({
                 "type": "object",
                 "properties": {
@@ -78,16 +78,21 @@ fn recall(args: &Value, ctx: &ToolCtx) -> Result<String, ToolError> {
         _ => &memory::AUTO,
     };
     // Read per call, a small file, so ToolCtx keeps no config: an edit counts from the next one.
-    let hits = config::load(&ctx.data_dir)
-        .map_err(|e| ToolError::Invalid(e.to_string()))?
-        .recall_hits;
+    let config = config::load(&ctx.data_dir).map_err(|e| ToolError::Invalid(e.to_string()))?;
     let how = Recall {
         sources,
-        hits,
+        hits: config.recall_hits,
         today: memory::today(),
+        links: config.memory_links,
     };
     let hits = memory::recall_with(&ctx.data_dir, str_arg(args, "query")?, how)?;
-    Ok(json!(hits).to_string())
+    // Whole hits and a count, not JSON cut mid-hit: a listing's lines can pass the budget.
+    let (hits, omitted) = memory::fit(hits);
+    let json = json!(hits).to_string();
+    Ok(match omitted {
+        0 => json,
+        n => format!("{json}\n... {n} more lines did not fit; recall a narrower question for them"),
+    })
 }
 
 /// What comes before the old text in `remember`'s result when it updated a fact. The model gets

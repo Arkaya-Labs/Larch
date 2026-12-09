@@ -97,9 +97,19 @@ struct mm_args {
 
 /// mmvq_id: row r's slot j multiplies x's row r (x_slot_rs 0) or (r, j) by row ids[r, j] * n + column of w.
 /// Weighted, out's row r is the slots' sum by wt[r, j]; else out's (r, j) is that slot's product.
+/// mmvq_id_mixed sets split and cold: expert ids from split on have their rows cold bytes past w (expert_at);
+/// both 0 (mmvq_id) place every expert e at row e * n.
 struct id_args {
   u64 x_rs, x_slot_rs, w_rs, ids_rs, wt_rs, out_rs, out_slot_rs, bias_rs;
   u32 n, k, slots, has_bias, out_f32, weighted, experts, rows;
+  u64 cold;
+  u32 split, pad;
+};
+
+/// vv_moe_remap: mmvq_id_mixed's ids through its table, as mmvq_id's kernels take them (expert_at).
+struct remap_args {
+  u64 ids_rs, table_rs;
+  u32 slots, split;
 };
 
 /// mmvq_id grouped by expert (a prefill): from MOE_GROUP_PAIRS (row, slot) pairs per expert, each simdgroup
@@ -179,12 +189,23 @@ static inline u32 st_splits(u32 n, u32 k, u32 cores) {
 /// narrow matrix (a gated-delta ssm_alpha or ssm_beta, 32 columns; a shared-expert gate, 1) still fills the GPU.
 #define GEMV_M 8
 #define GEMV_SG 4
+/// gemm_ex (f32) to GEMV_F32_M rows: vv_gemv_f32, one simdgroup a column (vv_gemv_f32_narrow) at k <= GEMV_NARROW_K,
+/// whose k / 4 lanes fill one simdgroup at most. The 32 x 32 tiles left Inkling's [16, 4,608] x [64, 4,608]^T on 2
+/// threadgroups: 298 us, against 4.7 us at 1 row (M5 Pro, 28 Nov).
+#define GEMV_F32_M 16
+#define GEMV_NARROW_K 128
 
 /// mmvq at 1 row (Q4_K, Q6_K): MMVQ1_SG simdgroups per threadgroup, MMVQ1_NR columns each, as llama.cpp's
 /// mul_mv for these formats.
 #define MMVQ1_SG 2
 #define MMVQ1_NR 2
 #define MMVQ1N_C 4  // columns per simdgroup of mmvq_id1n (experts under 4 blocks wide)
+/// mmvq at 1 row for Q8_0 (ops.metal mmvq1_q8_0): MMVQ1_Q8_SG simdgroups a threadgroup and MMVQ1_Q8_NR columns a
+/// simdgroup. From k MMVQ1_Q8_SPLIT_K, as llama.cpp's kernel_mul_mv_q8_0_f32, the threadgroup's simdgroups share
+/// its MMVQ1_Q8_NR columns and split k; below it each simdgroup takes its own.
+#define MMVQ1_Q8_SG 4
+#define MMVQ1_Q8_NR 2
+#define MMVQ1_Q8_SPLIT_K 512
 
 /// Attention's shape limits, shared so host dispatch and kernel layout agree: one simdgroup serves up to
 /// ATTN_GROUP q heads of a kv head, each lane holds 2 chunks of 4 dims per head, and the split-K reduce
@@ -238,7 +259,7 @@ struct attn_args {
 #define GDN_SG 4          // simdgroups per gdn threadgroup
 #define GDN_WIDE_ROWS 32  // gdn rows a sequence, on average, up to which each simdgroup takes one state row
 #define GDN_MAX_HD 256
-#define GDN_MAX_TAPS 8
+#define GDN_MAX_TAPS 10  // Qwen 4's n-gram conv: 4 taps at dilation 3, the gaps zero
 /// vv_gdn_few (Splash's verify_gdn_fused layout): GDN_FEW_SG simdgroups a v head, which stage GDN_FEW_ROWS of a
 /// sequence's rows at a time (Splash's narrow rows: its 16-row kernel ran 13-19% slower at 8 rows for its larger
 /// threadgroup memory), over GDN_FEW_SPLIT threadgroups a head (Splash: 1). gdn steps of more than one and up to
@@ -289,4 +310,129 @@ struct sample_row {
   u32 top_k;
   float repeat_penalty;
   u32 penalty_window;
+};
+
+/// Qwen 4 (qwen4.metal). hc_norm and ple_gate: a threadgroup a (row, stream) of d elements; hc_mix: thread (i, row)
+/// sums the hc streams; hc_post: thread (column of hc d, row), inject f32 (inj_f32) or f16.
+struct hc_args {
+  u64 x_rs, y_rs, z_rs, out_rs;
+  u32 d, hc, inj_f32;
+  float eps;
+};
+struct ple_args {
+  u64 x_rs, key_rs, value_rs, wk_rs, wq_rs, wc_rs, out_rs;
+  u32 d;
+  float eps;
+};
+
+/// qsa_write and qsa_pool: an index pool head of hd f16 (k and v rows idx_rs bytes apart, n_slots of them), blocks of
+/// `block` slots, the raw, pooled and out rows and the slots' strides; qsa_pool's w (f32 [hd], w_rs apart) and eps.
+#define QSA_MAX_HD 1024
+struct qsa_kv_args {
+  u64 idx_rs, raw_rs, pooled_rs, slots_rs, w_rs, out_rs;
+  u32 hd, block, n_slots, has_raw, has_pooled;
+  float eps;
+};
+
+/// qsa_attn's and qsa_select's block picks (vv_qsa_score, vv_qsa_select): the index query [rows, ih, ihd] and pooled
+/// keys (pooled_rs apart); the block table and either spans (has_start) or decode lengths. Rows [row0, row0 + the
+/// grid's) of a pass; scores max_nb a row in scratch. Block b's key is at position b key_mul + key_add of the table
+/// (qsa_attn: the block's last position in the pool; qsa_select: plane position b). A pass row tg's top picks go to
+/// row pick_row0 + tg of picked, picks_stride ints apart; with fill, every pick of a row as larch_qsa_select says
+/// (a dense row's blocks, then -1), else only a sparse row's.
+#define QSA_THREADS 256
+#define QSA_MAX_IQ 2048  // index heads x index head_dim
+struct qsa_args {
+  u64 iq_rs, pooled_rs, table_rs, start_rs, lens_rs;
+  u32 seqs, ih, ihd, block, top, block_tokens, max_nb, row0, has_start;
+  u32 sel_words;  // with has_sel, vv_qsa_select also sets a sparse row's picked blocks as bits, sel_words words a row
+  u32 has_sel;
+  float iscale;  // each index head's score weight, 1/sqrt(ihd) (llama.cpp's lightning indexer head weights)
+  u32 key_mul, key_add, pick_row0, picks_stride, fill;
+};
+/// vv_qsa_split (ops.metal): attention's split-K args (prefill: spans), then the picks: positions a block, top picked
+/// blocks a row from row row0 of the pass. A row of n positions takes min(a.splits, max(16, n / QSA_SPLIT_POS))
+/// shares: vv_attn_split's at 16 splits or fewer, and past 16 a share of half its positions (32 shares took m18's
+/// 2,051 positions in 74 us a layer, M5, 6 Dec).
+#define QSA_SPLIT_POS 64
+struct qsa_split_args {
+  attn_args a;
+  u32 block, top, row0;
+};
+/// vv_qsa_located (ops.metal): vv_qsa_split's args, and the located rows' stride in ints.
+struct qsa_located_args {
+  qsa_split_args split;
+  u32 loc_stride;
+};
+/// vv_qsa_paged_nax256 (attn_full_nax.metal): attn_paged_nax's args, then its mask's: each q row's picked blocks in
+/// sel_rs bytes of bits (vv_qsa_select's), the pooled block and the top blocks a sparse row keeps.
+struct qsa_nax_args {
+  attn_args a;
+  u64 sel_rs;
+  u32 block, top;
+};
+/// Inkling 2's entries (larch.h ABI 6, inkling.metal). f32_* flags pick a tensor's f32 form over f16.
+/// softcap and loop_gate: thread (column, row); rs as each tensor's row stride.
+struct softcap_args {
+  u64 x_rs, out_rs;
+  float cap;
+};
+struct loop_gate_args {
+  u64 x_rs, msg_rs, gain_rs, forget_rs, out_rs;
+  u32 f32_gain, f32_forget;
+};
+/// situ_mul: thread (k, slot, row) of gu [rows, slots, 2 ff].
+struct situ_args {
+  u64 gu_rs, ids_rs, scale_rs, out_rs;
+  u32 ff, f32_in, has_scale, experts;
+  float beta, lin_beta;
+};
+/// clip_norm: one simdgroup per (head, row), up to CLIP_MAX_DIM elements a head.
+#define CLIP_MAX_DIM 256
+struct clip_args {
+  u64 x_rs, scale_rs, pos_rs, out_rs;
+  u32 heads, dim, f32_in, f32_out, has_scale, has_pos, floor;
+  float t, alpha;
+};
+/// depth_mix: one threadgroup of DEPTH_THREADS per row, up to DEPTH_MAX_STATES states and DEPTH_MAX_Q queries, so
+/// each thread holds a partial sum of squares per state and a partial dot per (state, query) in registers.
+#define DEPTH_THREADS 256
+#define DEPTH_MAX_STATES 16
+#define DEPTH_MAX_Q 4
+/// depth_mix with every state in registers (vv_depth_mix_reg): a thread per 4 columns, d / 4 of them up to this.
+#define DEPTH_REG_THREADS 1024
+struct depth_args {
+  u64 st_rs, q_rs, out_rs;
+  u32 n, d, nq;
+};
+/// moe_route_sigmoid: route_args' one simdgroup a row, with the bias and the down projections' scales.
+struct route_sigmoid_args {
+  u64 lg_rs, ids_rs, w_rs, bias_rs, down_rs;
+  u32 experts, k, has_bias, has_down;
+  float eps, scale;
+};
+/// short_conv: thread (channel c, sequence s), gdn_conv's walk, kernels up to GDN_MAX_TAPS wide. The state's slot
+/// rows are state_rs bytes apart; a slot's tap i of channel c is element i * channels + offset + c.
+/// short_conv: up to SHORT_CONV_WALK_ROWS rows a sequence on average, vv_short_conv's one dispatch walks them;
+/// more, vv_short_conv_rows takes a thread a row and vv_short_conv_state the slots (the same bits). C 2,304, M5 Pro,
+/// 28 Nov, metal_perf short-conv, walk against rows: 1 row 3.8 / 5.2 us, 8 sequences of 1 6.5 / 8.9, of 8 11.5 /
+/// 18.7; one sequence of 4 rows 7.6 / 6.8, 8 6.7 / 6.0, 16 8.8 / 7.7, 512 293 / 88.
+#define SHORT_CONV_WALK_ROWS 8
+struct short_conv_args {
+  u64 x_rs, w_rs, dyn_rs, res_rs, out_rs, slots_rs, lens_rs, snaps_rs, state_rs;
+  u32 seqs, c, taps, channels, offset, heads, has_dyn, f32_dyn, has_res, f32_out, has_snaps;
+  float scale;
+};
+/// attn_rel: simdgroup (split, q head, row), up to ATTN_REL_MAX_NREL relative dims; attn_args' strides and geometry,
+/// with mask, rel_q, rel_w and sink. decode: larch.h's decode form, row r its own sequence at lens[r] - 1. Each row uses at most min(splits, its positions / ATTN_REL_SPLIT_POS) splits, and
+/// never fewer than 1, so a row's bits depend only on its own positions and the call's splits.
+#define ATTN_REL_MAX_NREL 128
+/// attn_rel's positions a split (vv_attn_split's ATTN_SPLIT_POS is 128): 64 gives a 1,024-position decode row its
+/// 16 splits, 128 simdgroups (M5 Pro, 28 Nov, 24 q and 8 kv heads of 128: 1 row 63 -> 43 us, 8 rows 180 -> 179;
+/// 32 a split with up to 32 or 64 splits: 41-45 us and 190-213).
+#define ATTN_REL_SPLIT_POS 64
+struct attn_rel_args {
+  attn_args at;
+  u64 mask_rs, relq_rs, relw_rs, sink_rs;
+  u32 n_rel, extent, window, has_mask, f32_relq, f32_sink, decode;
 };

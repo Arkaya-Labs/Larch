@@ -13,7 +13,7 @@
 //! SAFETY (every call below): the first two checks hold, so the backend reads and writes only the
 //! tensors' ranges, apart from the device values above.
 
-use crate::{GdnState, KError, KvPool, SampleParams, Stream, Tensor, check};
+use crate::{Buffer, ConvState, GdnState, KError, KvPool, SampleParams, Stream, Tensor, check};
 use larch_sys as sys;
 
 fn on(s: &Stream, t: &Tensor) -> Result<sys::larch_tensor, KError> {
@@ -357,6 +357,120 @@ pub fn mmvq_id_mixed(
     check(unsafe { sys::larch_mmvq_id_mixed(s.raw, &h, &c, &t, &x, &i, ptr(&wt), &o) })
 }
 
+/// [`mmvq_id`] without a bias, or with `cold` (the cold tensor and the table) [`mmvq_id_mixed`], under
+/// [`quant_gemm_i8`]'s activation-INT8 policy (ABI 10): each (row, slot) is that projection of its row
+/// by its expert's rows, Q3_K included, and never depends on the other pairs. For prompt-length batches;
+/// a backend without it, or a dtype or shape it lacks, answers [`KError::Unsupported`] before writing.
+#[allow(clippy::too_many_arguments)]
+pub fn mmvq_id_i8(
+    s: &Stream,
+    hot: &Tensor,
+    cold: Option<(&Tensor, &Tensor)>,
+    x: &Tensor,
+    ids: &Tensor,
+    weights: Option<&Tensor>,
+    out: &Tensor,
+) -> Result<(), KError> {
+    let h = on(s, hot)?;
+    let (c, t) = (on_opt(s, cold.map(|c| c.0))?, on_opt(s, cold.map(|c| c.1))?);
+    let (x, i, wt, o) = (
+        on(s, x)?,
+        on(s, ids)?,
+        on_opt(s, weights)?,
+        written(s, out)?,
+    );
+    // SAFETY: see the module docs.
+    check(unsafe { sys::larch_mmvq_id_i8(s.raw, &h, ptr(&c), ptr(&t), &x, &i, ptr(&wt), &o) })
+}
+
+/// The words of a store link's header (larch.h `larch_store_link`), and where its picks and copies
+/// start, for [`moe_store_route`]'s answering thread.
+pub mod store_link {
+    /// The device: `value + round`, when it asks.
+    pub const ASK: u64 = 0;
+    /// The host: the ask it answered.
+    pub const ANSWER: u64 = 1;
+    /// The device's first failure (or the host's `HOST_FAILED`), else 0.
+    pub const STATUS: u64 = 2;
+    /// The host, with an answer: the copies to run.
+    pub const COPIES: u64 = 3;
+    /// The device: the call's value, once its live picks are in the picks (every call).
+    pub const ROUTED: u64 = 4;
+    /// The device, with `ROUTED`: live rows x used.
+    pub const PICKS: u64 = 5;
+    /// The first pick's word.
+    pub const PICK0: u64 = 8;
+    /// Bytes of one copy (`larch_store_copy`: src, dst, bytes, each a little-endian u64).
+    pub const COPY_BYTES: u64 = 24;
+    pub use larch_sys::{
+        LARCH_STORE_BAD_COPY as BAD_COPY, LARCH_STORE_HOST_FAILED as HOST_FAILED,
+        LARCH_STORE_TIMEOUT as TIMEOUT, LARCH_STORE_UNANSWERED as UNANSWERED,
+    };
+
+    /// The byte where the copies start (larch.h `LARCH_STORE_COPIES_AT`).
+    pub fn copies_at(max_picks: u32) -> u64 {
+        (32 + 4 * u64::from(max_picks)).next_multiple_of(8)
+    }
+
+    /// The bytes of a link of `max_picks` picks and `max_copies` copies.
+    pub fn bytes(max_picks: u32, max_copies: u32) -> u64 {
+        copies_at(max_picks) + COPY_BYTES * u64::from(max_copies)
+    }
+}
+
+/// [`moe_store_route`]'s link: the layer's header, picks and copies at `off` of `link`, the staging
+/// the host reads experts into (both link memory, [`Buffer::alloc_link`]), and the store buffer the
+/// copies write.
+pub struct StoreRoute<'a> {
+    pub link: &'a Buffer,
+    pub off: u64,
+    pub max_picks: u32,
+    pub max_copies: u32,
+    pub staging: &'a Buffer,
+    pub slots: &'a Buffer,
+    /// This call's: its low 8 bits 0, and not the layer's last call's.
+    pub value: u32,
+    /// Polls of the answer per ask before the device gives up (`store_link::TIMEOUT`).
+    pub spin: u32,
+}
+
+/// The expert store's route of one layer (ABI 9): each live pick of `ids` (i32 `[rows, used]`)
+/// through `table` (i32 `[experts]` in link memory: a slot, or < 0 for an expert not in memory) into
+/// `out`, asking the host through the link only while a pick has no slot (larch.h
+/// `larch_moe_store_route`). A host thread must answer, also on the CPU devices, where the call runs
+/// (and waits) on the calling thread. Refused inside a capture; a backend without it answers
+/// [`KError::Unsupported`].
+pub fn moe_store_route(
+    s: &Stream,
+    r: &StoreRoute,
+    ids: &Tensor,
+    live: u32,
+    table: &Tensor,
+    out: &Tensor,
+) -> Result<(), KError> {
+    s.outside_capture()?;
+    if r.slots.inner.readonly {
+        return Err(KError::InvalidArg);
+    }
+    for b in [r.link, r.staging, r.slots] {
+        s.uses(b)?;
+    }
+    let (i, t, o) = (on(s, ids)?, on(s, table)?, written(s, out)?);
+    let raw = sys::larch_store_route {
+        link: r.link.inner.raw,
+        staging: r.staging.inner.raw,
+        slots: r.slots.inner.raw,
+        off: r.off,
+        max_picks: r.max_picks,
+        max_copies: r.max_copies,
+        value: r.value,
+        spin: r.spin,
+    };
+    // SAFETY: see the module docs; the backend checks that the link's header, picks and copies lie
+    // inside `link`, and each copy it runs inside `staging` and `slots`.
+    check(unsafe { sys::larch_moe_store_route(s.raw, &raw, &i, live, &t, &o) })
+}
+
 /// [`mmvq_id`] of `gate` and of `up` on `x` by `ids`, then [`silu_mul`], into `out` (f16 `[rows, slots, N]`), in
 /// one call: the routed experts' activation (`larch_fused_moe_gate_up`). `Unsupported` where the backend lacks it;
 /// the caller then runs the three ops.
@@ -624,6 +738,20 @@ pub fn gelu(s: &Stream, x: &Tensor, out: &Tensor) -> Result<(), KError> {
     let (x, o) = (on(s, x)?, written(s, out)?);
     // SAFETY: see the module docs.
     check(unsafe { sys::larch_gelu(s.raw, &x, &o) })
+}
+
+/// `out = gelu(x)`, ggml_gelu_erf's exact form (Inkling 2's ViT); `out` may be `x`.
+pub fn gelu_erf(s: &Stream, x: &Tensor, out: &Tensor) -> Result<(), KError> {
+    let (x, o) = (on(s, x)?, written(s, out)?);
+    // SAFETY: see the module docs.
+    check(unsafe { sys::larch_gelu_erf(s.raw, &x, &o) })
+}
+
+/// `out = x` rounded to f16: an f32 residual into a gemm with no norm between (Inkling 2's merger).
+pub fn to_f16(s: &Stream, x: &Tensor, out: &Tensor) -> Result<(), KError> {
+    let (x, o) = (on(s, x)?, written(s, out)?);
+    // SAFETY: see the module docs.
+    check(unsafe { sys::larch_to_f16(s.raw, &x, &o) })
 }
 
 /// Gated DeltaNet step 1, the causal conv and SiLU of `x` `[n, channels]` with `w` f32
@@ -1044,6 +1172,196 @@ pub fn sample_prep(
     check(unsafe { sys::larch_sample_prep(s.raw, &l, per_row.as_ptr(), ptr(&pen), &v, &i, &e) })
 }
 
+/// Inkling 2's causal short convolution with a residual over channels `offset..` of `state`'s `layer`:
+/// `x` f16 `[n, C]`, `w` f32 `[C, kernel]`, optional per-head taps `dyn_taps` `[n, heads, kernel]` and
+/// residual f32 `[n, C]`; sequences and snapshots as [`gdn_conv`]. `out` f16 or f32 `[n, C]` may be the
+/// residual.
+#[allow(clippy::too_many_arguments)]
+pub fn short_conv(
+    s: &Stream,
+    x: &Tensor,
+    w: &Tensor,
+    dyn_taps: Option<&Tensor>,
+    residual: Option<&Tensor>,
+    state: &ConvState,
+    layer: u32,
+    offset: u32,
+    slots: &Tensor,
+    q_lens: &Tensor,
+    snaps: Option<&Tensor>,
+    out: &Tensor,
+) -> Result<(), KError> {
+    let (x, w, d, r) = (
+        on(s, x)?,
+        on(s, w)?,
+        on_opt(s, dyn_taps)?,
+        on_opt(s, residual)?,
+    );
+    let st = state.raw(s, layer)?;
+    let (sl, ql, sn, o) = (
+        on(s, slots)?,
+        on(s, q_lens)?,
+        on_opt(s, snaps)?,
+        written(s, out)?,
+    );
+    // SAFETY: see the module docs; the state buffer holds every layer (ConvState::raw).
+    check(unsafe {
+        sys::larch_short_conv(
+            s.raw,
+            &x,
+            &w,
+            ptr(&d),
+            ptr(&r),
+            &st,
+            offset,
+            &sl,
+            &ql,
+            ptr(&sn),
+            &o,
+        )
+    })
+}
+
+/// Inkling 2's clip of `x` `[n, heads, dim]` to an L2 norm of at most `t` per head, after the optional
+/// per-channel `scale` f32 `[heads, dim]`; with `pos` (i32 `[n]`, and `floor`, `alpha`) times the
+/// log-scaled position. `out` may be `x`.
+#[allow(clippy::too_many_arguments)]
+pub fn clip_norm(
+    s: &Stream,
+    x: &Tensor,
+    scale: Option<&Tensor>,
+    t: f32,
+    pos: Option<&Tensor>,
+    floor: u32,
+    alpha: f32,
+    out: &Tensor,
+) -> Result<(), KError> {
+    let (x, sc, p, o) = (
+        on(s, x)?,
+        on_opt(s, scale)?,
+        on_opt(s, pos)?,
+        written(s, out)?,
+    );
+    // SAFETY: see the module docs.
+    check(unsafe { sys::larch_clip_norm(s.raw, &x, ptr(&sc), t, ptr(&p), floor, alpha, &o) })
+}
+
+/// Inkling 2's attention over the depth: `states` f32 `[states, n, d]` normalised and mixed per row by
+/// the softmax of their scores against each `query` f32 `[q, d]`, into `out` f32 `[n, q, d]`.
+pub fn depth_mix(s: &Stream, states: &Tensor, query: &Tensor, out: &Tensor) -> Result<(), KError> {
+    let (st, q, o) = (on(s, states)?, on(s, query)?, written(s, out)?);
+    // SAFETY: see the module docs.
+    check(unsafe { sys::larch_depth_mix(s.raw, &st, &q, &o) })
+}
+
+/// Inkling 2's loop controller: `out = (x - tanh(forget) x) + tanh(gain) msg`, `x`, `msg` and `out`
+/// f32 `[n, d]`, `gain` and `forget` f16 or f32 `[n, d]`; `out` may be `x`.
+pub fn loop_gate(
+    s: &Stream,
+    x: &Tensor,
+    msg: &Tensor,
+    gain: &Tensor,
+    forget: &Tensor,
+    out: &Tensor,
+) -> Result<(), KError> {
+    let (x, m, g, f, o) = (
+        on(s, x)?,
+        on(s, msg)?,
+        on(s, gain)?,
+        on(s, forget)?,
+        written(s, out)?,
+    );
+    // SAFETY: see the module docs.
+    check(unsafe { sys::larch_loop_gate(s.raw, &x, &m, &g, &f, &o) })
+}
+
+/// Inkling 2's expert activation (SITU) on the fused gate-up output `gate_up` `[n, slots, 2 ff]`, each
+/// slot's expert `ids` i32 `[n, slots]` scaling it by `scale[expert]` when given; `out` f16
+/// `[n, slots, ff]`.
+pub fn situ_mul(
+    s: &Stream,
+    gate_up: &Tensor,
+    ids: &Tensor,
+    scale: Option<&Tensor>,
+    beta: f32,
+    lin_beta: f32,
+    out: &Tensor,
+) -> Result<(), KError> {
+    let (gu, i, sc, o) = (
+        on(s, gate_up)?,
+        on(s, ids)?,
+        on_opt(s, scale)?,
+        written(s, out)?,
+    );
+    // SAFETY: see the module docs.
+    check(unsafe { sys::larch_situ_mul(s.raw, &gu, &i, ptr(&sc), beta, lin_beta, &o) })
+}
+
+/// MoE routing with sigmoid gating: the `k` largest `sigmoid(logits) + bias` per row of `logits` f32
+/// `[n, experts]`, their unbiased sigmoids divided by their sum plus `eps`, times `scale` (0 means 1)
+/// and each expert's `down_scale`.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_route_sigmoid(
+    s: &Stream,
+    logits: &Tensor,
+    bias: Option<&Tensor>,
+    eps: f32,
+    scale: f32,
+    down_scale: Option<&Tensor>,
+    ids: &Tensor,
+    weights: &Tensor,
+) -> Result<(), KError> {
+    let (l, b, d) = (on(s, logits)?, on_opt(s, bias)?, on_opt(s, down_scale)?);
+    let (i, w) = (written(s, ids)?, written(s, weights)?);
+    // SAFETY: see the module docs.
+    check(unsafe { sys::larch_moe_route_sigmoid(s.raw, &l, ptr(&b), eps, scale, ptr(&d), &i, &w) })
+}
+
+/// Inkling 2's attention: [`attn`]'s spans (sliding `window` when > 0) with a relative-position bias
+/// (`rel_q` `[n, heads, n_rel]` against `rel_w` f32 `[extent, n_rel]`) and each row's sink logits
+/// `sink` `[n, heads]`. `q_lens` `None` is [`attn_decode`]'s form: `q_start_pos` holds each row's
+/// seq_len (0: a padding row, whose output is zero).
+#[allow(clippy::too_many_arguments)]
+pub fn attn_rel(
+    s: &Stream,
+    q: &Tensor,
+    pool: &KvPool,
+    layer: u32,
+    block_table: &Tensor,
+    q_start_pos: &Tensor,
+    q_lens: Option<&Tensor>,
+    rel_q: &Tensor,
+    rel_w: &Tensor,
+    sink: &Tensor,
+    window: u32,
+    splits: u32,
+    scale: f32,
+    out: &Tensor,
+) -> Result<(), KError> {
+    let (q, p, bt) = (on(s, q)?, pool.raw(s, layer)?, on(s, block_table)?);
+    let (st, ql) = (on(s, q_start_pos)?, on_opt(s, q_lens)?);
+    let (rq, rw, sk, o) = (on(s, rel_q)?, on(s, rel_w)?, on(s, sink)?, written(s, out)?);
+    // SAFETY: see the module docs; a null mask is the causal span.
+    check(unsafe {
+        sys::larch_attn_rel(
+            s.raw,
+            &q,
+            &p,
+            &bt,
+            &st,
+            ptr(&ql),
+            std::ptr::null(),
+            &rq,
+            &rw,
+            &sk,
+            window,
+            splits,
+            scale,
+            &o,
+        )
+    })
+}
+
 /// Qwen 4's grouped rmsnorm: each of the `hc` streams of `x` f32 `[n, hc * d]` normed on its own and
 /// scaled by its row of `w` f32 `[hc, d]`, into `out` f16 `[n, hc * d]`.
 pub fn hc_norm(s: &Stream, x: &Tensor, w: &Tensor, eps: f32, out: &Tensor) -> Result<(), KError> {
@@ -1193,4 +1511,91 @@ pub fn qsa_attn(
             &o,
         )
     })
+}
+
+/// The first half of QSA's attention in two steps (larch.h `larch_qsa_select`): each row's picked
+/// blocks of `block` into `picks` (i32 `[rows, top_blocks]`, ascending, then -1), scored by the
+/// indexer's queries `iq` against the pooled keys in head `head` of `plane` at `plane_table`'s slots.
+/// Rows as for [`qsa_attn`].
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_select(
+    s: &Stream,
+    iq: &Tensor,
+    plane: &KvPool,
+    layer: u32,
+    head: u32,
+    plane_table: &Tensor,
+    q_start_pos: Option<&Tensor>,
+    lens: &Tensor,
+    block: u32,
+    top_blocks: u32,
+    picks: &Tensor,
+) -> Result<(), KError> {
+    let (iq, p, t) = (on(s, iq)?, plane.raw(s, layer)?, on(s, plane_table)?);
+    let (st, l, o) = (on_opt(s, q_start_pos)?, on(s, lens)?, written(s, picks)?);
+    // SAFETY: see the module docs; the pool buffers hold every layer (KvPool::raw).
+    check(unsafe {
+        sys::larch_qsa_select(
+            s.raw,
+            &iq,
+            &p,
+            head,
+            &t,
+            ptr(&st),
+            &l,
+            block,
+            top_blocks,
+            &o,
+        )
+    })
+}
+
+/// The second half (larch.h `larch_qsa_attn_located`): attention over the picked blocks at the
+/// pool slots in `located` (i32 `[rows, top_blocks]`, each a multiple of `block`, then -1) and the
+/// row's last incomplete block at `block_table`'s slots. Rows as for [`qsa_attn`].
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_attn_located(
+    s: &Stream,
+    q: &Tensor,
+    pool: &KvPool,
+    layer: u32,
+    located: &Tensor,
+    block_table: &Tensor,
+    q_start_pos: Option<&Tensor>,
+    lens: &Tensor,
+    block: u32,
+    top_blocks: u32,
+    scale: f32,
+    out: &Tensor,
+) -> Result<(), KError> {
+    let (q, p, lo, bt) = (
+        on(s, q)?,
+        pool.raw(s, layer)?,
+        on(s, located)?,
+        on(s, block_table)?,
+    );
+    let (st, l, o) = (on_opt(s, q_start_pos)?, on(s, lens)?, written(s, out)?);
+    // SAFETY: see the module docs; the pool buffers hold every layer (KvPool::raw).
+    check(unsafe {
+        sys::larch_qsa_attn_located(
+            s.raw,
+            &q,
+            &p,
+            &lo,
+            &bt,
+            ptr(&st),
+            &l,
+            block,
+            top_blocks,
+            scale,
+            &o,
+        )
+    })
+}
+
+/// The logits' soft cap, `out = cap tanh(x / cap)`, `x` and `out` f32 `[n, vocab]`; `out` may be `x`.
+pub fn softcap(s: &Stream, x: &Tensor, cap: f32, out: &Tensor) -> Result<(), KError> {
+    let (x, o) = (on(s, x)?, written(s, out)?);
+    // SAFETY: see the module docs.
+    check(unsafe { sys::larch_softcap(s.raw, &x, cap, &o) })
 }

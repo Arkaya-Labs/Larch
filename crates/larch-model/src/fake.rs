@@ -18,6 +18,12 @@ impl FakeModel {
         FakeModel::with_layers(vocab, 1)
     }
 
+    /// The fake reporting `arch`, for what a caller does by architecture.
+    pub fn with_arch(mut self, arch: Arch) -> FakeModel {
+        self.cfg.arch = arch;
+        self
+    }
+
     /// A fake with `vocab` tokens and `n_layers` layers to tap.
     pub fn with_layers(vocab: u32, n_layers: u32) -> FakeModel {
         let rope = RopeCfg {

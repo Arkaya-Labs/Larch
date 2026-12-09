@@ -25,17 +25,18 @@
 using dtypes = uint32_t;  // a set: bit t for larch_dtype t, bit NUL for a NULL tensor
 constexpr int NUL = LARCH_PL_Q8_0 + 1;
 constexpr dtypes F32 = 1u << LARCH_F32, F16 = 1u << LARCH_F16, I32 = 1u << LARCH_I32, OPT = 1u << NUL;
-constexpr dtypes QUANT = 1u << LARCH_Q2_K | 1u << LARCH_Q3_K | 1u << LARCH_Q4_K | 1u << LARCH_Q5_K | 1u << LARCH_Q6_K | 1u << LARCH_Q8_0 |
+constexpr dtypes QUANT = 1u << LARCH_NVFP4 | 1u << LARCH_Q2_K | 1u << LARCH_Q3_K | 1u << LARCH_Q4_K | 1u << LARCH_Q5_K | 1u << LARCH_Q6_K | 1u << LARCH_Q8_0 |
                          1u << LARCH_Q4_0 | 1u << LARCH_Q5_0;
+constexpr dtypes I8_QUANT = QUANT & ~(1u << LARCH_Q2_K | 1u << LARCH_NVFP4);  // the quants with an INT8 policy (quant_gemm_i8's, Q3_K)
 constexpr dtypes KV = F16 | 1u << LARCH_Q8_0 | 1u << LARCH_FP8_E4M3;  // the pool dtypes
-// Splash's planes (ABI 8): no backend has kernels for them yet, so a valid call with one in place of a QUANT
+// Splash's planes (ABI 12): no backend has kernels for them yet, so a valid call with one in place of a QUANT
 // weight (not a pool) is UNSUPPORTED on every device. They stay out of the dtype product (which keeps its size) and get a pass of
 // their own: each in each argument of the first allowed combination.
 constexpr dtypes PLANES = 1u << LARCH_PL_Q4_K | 1u << LARCH_PL_Q5_K | 1u << LARCH_PL_Q6_K | 1u << LARCH_PL_Q3_K |
                           1u << LARCH_PL_Q8_0;
 const char* const NAMES[] = {"f32",  "f16",  "bf16", "i32",  "q4_k",     "q5_k",
-                             "q6_k", "q8_0", "q4_0", "q5_0", "fp8_e4m3", "q3_k", "q2_k", "pl_q4_k",
-                             "pl_q5_k", "pl_q6_k", "pl_q3_k", "pl_q8_0", "NULL"};
+                             "q6_k", "q8_0", "q4_0", "q5_0", "fp8_e4m3", "q3_k", "q2_k", "nvfp4",
+                             "pl_q4_k", "pl_q5_k", "pl_q6_k", "pl_q3_k", "pl_q8_0", "NULL"};
 constexpr uint32_t DIM0 = 1, DIM1 = 2, DIM2 = 4, POOL = ~0u;
 
 struct arg {
@@ -58,6 +59,11 @@ struct op {
 // heads of f16. check() sets it up per op; the pool argument of an op only picks its dtype.
 constexpr uint64_t POOL_BYTES = 2048;
 static larch_buffer *pool_k, *pool_v;
+// moe_store_route's link (header, 2 picks, 3 copies), staging and slots, set up per device in main(); store_r is the
+// valid call's route arguments. The contract's table maps every expert to slot 0, so a valid call never asks.
+constexpr uint64_t STORE_LINK_BYTES = 256, STORE_BYTES = 1024;
+static larch_buffer *store_link, *store_staging, *store_slots;
+static larch_store_route store_r;
 static larch_kv_pool pool_now;
 static const larch_kv_pool* pool(const larch_tensor* t) {
   if (t) pool_now.dtype = t->dtype;
@@ -102,8 +108,21 @@ static larch_status gdn_conv(larch_stream* s, const larch_tensor* const* t) {
 static larch_status gdn(larch_stream* s, const larch_tensor* const* t) {
   return lacking(larch_gdn(s, t[0], t[1], t[2], t[3], t[4], 1e-6f, &gdn_now, t[5], t[6], t[7], t[8]));
 }
+// Inkling 2's short convolutions' state (ABI 7), set up by check() over the GDN conv buffer: 2 slots of one layer,
+// kernel 4, 64 channels, of which the rows below take 32 at offset 32.
+static larch_conv_state conv_now;
+static larch_status short_conv(larch_stream* s, const larch_tensor* const* t, const larch_conv_state* st,
+                               uint32_t offset) {
+  return lacking(larch_short_conv(s, t[0], t[1], t[2], t[3], st, offset, t[4], t[5], t[6], t[7]));
+}
+// attn_rel on an 8-bit pool must be refused on a GPU even where it exists, as attn.
+static larch_status attn_rel(larch_stream* s, const larch_tensor* const* t) {
+  const larch_status got =
+      larch_attn_rel(s, t[0], pool(t[1]), t[2], t[3], t[4], t[5], t[6], t[7], t[8], 2, 0, 0.35f, t[9]);
+  return pool_now.dtype == LARCH_F16 ? lacking(got) : got;
+}
 
-// ABI 7: a draft tree's ops, on the same state, and kv_copy on the pool.
+// ABI 11: a draft tree's ops, on the same state, and kv_copy on the pool.
 static larch_status gdn_conv_tree(larch_stream* s, const larch_tensor* const* t) {
   return lacking(larch_gdn_conv_tree(s, t[0], t[1], &gdn_now, t[2], t[3], t[4], t[5], t[6]));
 }
@@ -125,6 +144,13 @@ static const std::vector<arg> DRAW_ARGS = {{{1, 64}, F32}, {{1, 64}, I32}, {{1},
                                            {{1}, I32},     {{1}, I32, 5},  {{1}, F32}};
 static const std::vector<arg> CONV_ARGS = {{{1, 32}, F16}, {{32, 4}, F32}, {{1}, I32}, {{1}, I32, 1}, {{1}, I32, 1},
                                            {{1, 32}, F16}};
+// short_conv: x, w, dyn, residual, slots, q_lens, snaps, out (the valid arguments of its `bad` rows).
+static const std::vector<arg> SHORT_CONV_ARGS = {{{2, 32}, F16},           {{32, 4}, F32},
+                                                 {{2, 2, 4}, F16 | F32 | OPT}, {{2, 32}, F32 | OPT},
+                                                 {{1}, I32},               {{1}, I32, 2},
+                                                 {{2}, I32 | OPT, -1},     {{2, 32}, F16 | F32}};
+static const std::vector<arg> CLIP_ARGS = {{{2, 2, 32}, F16 | F32}, {{2, 32}, F32 | OPT}, {{2}, I32 | OPT},
+                                           {{2, 2, 32}, F16 | F32}};
 static const std::vector<arg> GDN_ARGS = {{{1, 32}, F16}, {{1, 2}, F32}, {{1, 2}, F32}, {{2}, F32}, {{2}, F32},
                                           {{1}, I32}, {{1}, I32, 1}, {{1}, I32, 1}, {{1, 16}, F16}};
 static larch_status draw(larch_stream* s, const larch_tensor* const* t, const larch_draw_params* p) {
@@ -151,10 +177,10 @@ static std::vector<op> with_bad_pools(std::vector<op> ops) {
   for (size_t i = 0, n = ops.size(); i < n; ++i) {
     const bool pooled = std::any_of(ops[i].args.begin(), ops[i].args.end(), [](const arg& a) { return a.free == POOL; });
     if (ops[i].bad || !pooled) continue;
-    // The index ops read one head of the pool's rows, of any count, and kv_copy ties no tensor to the pool's heads:
-    // three heads are no fault there.
+    // The index ops and qsa_select read one head of the pool's rows, of any count, and kv_copy ties no tensor to the
+    // pool's heads: three heads are no fault there.
     const bool one_head = ops[i].name.rfind("qsa_write", 0) == 0 || ops[i].name.rfind("qsa_pool", 0) == 0 ||
-                          ops[i].name == "kv_copy";
+                          ops[i].name.rfind("qsa_select", 0) == 0 || ops[i].name == "kv_copy";
     for (const auto& [what, rule] : rules) {
       if (one_head && std::string(what) == "n_kv_heads 3") continue;
       op o = ops[i];
@@ -301,6 +327,55 @@ static const std::vector<op> OPS = with_bad_pools({
      [](larch_stream* s, const larch_tensor* const* t) {
        return lacking(larch_mmvq_id_mixed(s, t[0], t[1], t[2], t[3], t[4], t[5], t[6]));
      }},
+    // ABI 10: mmvq_id's shapes without a bias, under the INT8 policy, which Q2_K and NVFP4 lack (the mixed form's one dtype for
+    // both expert tensors is no per-argument set: kernels/tests/quant_gemm.cpp checks it).
+    {"mmvq_id_i8", {{{4, 256}, I8_QUANT}, {{1, 256}, F16}, {{1, 2}, I32, 1}, {{1, 2, 2}, F16 | F32}},
+     [](larch_stream* s, const larch_tensor* const* t) {
+       return lacking(larch_mmvq_id_i8(s, t[0], nullptr, nullptr, t[1], t[2], nullptr, t[3]));
+     }},
+    {"mmvq_id_i8, weighted", {{{4, 256}, I8_QUANT}, {{1, 2, 256}, F16}, {{1, 2}, I32, 1}, {{1, 2}, F32}, {{1, 2}, F16 | F32}},
+     [](larch_stream* s, const larch_tensor* const* t) {
+       return lacking(larch_mmvq_id_i8(s, t[0], nullptr, nullptr, t[1], t[2], t[3], t[4]));
+     }},
+    // ABI 9: one row of 2 picks of expert 1 over a table of 2 experts, each in slot 0. A GPU backend may lack it, and
+    // Metal refuses a table outside link memory (UNSUPPORTED), as this one is.
+    {"moe_store_route", {{{1, 2}, I32, 1}, {{2}, I32, 0, DIM0}, {{1, 2}, I32}},
+     [](larch_stream* s, const larch_tensor* const* t) {
+       return lacking(larch_moe_store_route(s, &store_r, t[0], 1, t[1], t[2]));
+     }},
+    {"moe_store_route, no live row", {{{1, 2}, I32, 1}, {{2}, I32, 0, DIM0}, {{1, 2}, I32}},
+     [](larch_stream* s, const larch_tensor* const* t) { return larch_moe_store_route(s, &store_r, t[0], 0, t[1], t[2]); },
+     true},
+    {"moe_store_route, live past rows", {{{1, 2}, I32, 1}, {{2}, I32, 0, DIM0}, {{1, 2}, I32}},
+     [](larch_stream* s, const larch_tensor* const* t) { return larch_moe_store_route(s, &store_r, t[0], 2, t[1], t[2]); },
+     true},
+    {"moe_store_route, bad route arguments", {{{1, 2}, I32, 1}, {{2}, I32, 0, DIM0}, {{1, 2}, I32}},
+     [](larch_stream* s, const larch_tensor* const* t) {
+       larch_status worst = LARCH_ERR_INVALID_ARG;  // every variant must be refused
+       const auto refused = [&](larch_store_route r) {
+         if (larch_moe_store_route(s, &r, t[0], 1, t[1], t[2]) != LARCH_ERR_INVALID_ARG) worst = LARCH_OK;
+       };
+       larch_store_route r = store_r;
+       r.max_picks = 1;  // fewer than live x used
+       refused(r);
+       r = store_r;
+       r.off = 4;  // not a multiple of 8
+       refused(r);
+       r = store_r;
+       r.off = STORE_LINK_BYTES - 8;  // the header past the link
+       refused(r);
+       r = store_r;
+       r.value = 1;  // low 8 bits set
+       refused(r);
+       r = store_r;
+       r.spin = 0;
+       refused(r);
+       r = store_r;
+       r.link = nullptr;
+       refused(r);
+       return larch_moe_store_route(s, nullptr, t[0], 1, t[1], t[2]) == LARCH_ERR_INVALID_ARG ? worst : LARCH_OK;
+     },
+     true},
     // The fused entries (ABI 4), on mmvq_id's shapes: a backend may lack one, a dtype pair or a route.
     {"fused_moe_gate_up", {{{4, 256}, QUANT}, {{4, 256}, QUANT}, {{1, 256}, F16}, {{1, 2}, I32, 1}, {{1, 2, 2}, F16}},
      [](larch_stream* s, const larch_tensor* const* t) {
@@ -487,6 +562,48 @@ static const std::vector<op> OPS = with_bad_pools({
        return larch_qsa_attn(s, t[0], t[1], pool(t[2]), pool(t[2]), 0, t[3], nullptr, t[4], 0, 2, 0.35f, t[5]);
      },
      true},
+    // QSA in two steps: the plane on pool_now's slots (its 1 kv head of 32 holds the pooled keys), top 2 blocks of 4;
+    // located rows at position 0 have no complete block, so every entry is -1.
+    {"qsa_select",
+     {{{1, 1, 32}, F16, 0, DIM1}, {{1}, F16, 0, POOL}, {{1, 1}, I32, 0, DIM1}, {{1}, I32, 1}, {{1, 2}, I32}},
+     [](larch_stream* s, const larch_tensor* const* t) {
+       return lacking(larch_qsa_select(s, t[0], pool(t[1]), 0, t[2], nullptr, t[3], 4, 2, t[4]));
+     }},
+    {"qsa_select, spans",
+     {{{2, 1, 32}, F16, 0, DIM1}, {{1}, F16, 0, POOL}, {{1, 1}, I32, 0, DIM1}, {{1}, I32}, {{1}, I32, 2},
+      {{2, 2}, I32}},
+     [](larch_stream* s, const larch_tensor* const* t) {
+       return lacking(larch_qsa_select(s, t[0], pool(t[1]), 0, t[2], t[3], t[4], 4, 2, t[5]));
+     }},
+    {"qsa_select, head past the plane's",
+     {{{1, 1, 32}, F16}, {{1}, F16, 0, POOL}, {{1, 1}, I32}, {{1}, I32, 1}, {{1, 2}, I32}},
+     [](larch_stream* s, const larch_tensor* const* t) {
+       return larch_qsa_select(s, t[0], pool(t[1]), 1, t[2], nullptr, t[3], 4, 2, t[4]);
+     },
+     true},
+    {"qsa_select, block 0", {{{1, 1, 32}, F16}, {{1}, F16, 0, POOL}, {{1, 1}, I32}, {{1}, I32, 1}, {{1, 2}, I32}},
+     [](larch_stream* s, const larch_tensor* const* t) {
+       return larch_qsa_select(s, t[0], pool(t[1]), 0, t[2], nullptr, t[3], 0, 2, t[4]);
+     },
+     true},
+    {"qsa_attn_located",
+     {{{1, 2, 32}, F16}, {{1}, F16, 0, POOL}, {{1, 2}, I32, -1}, {{1, 1}, I32, 0, DIM1}, {{1}, I32, 1},
+      {{1, 2, 32}, F16}},
+     [](larch_stream* s, const larch_tensor* const* t) {
+       return lacking(larch_qsa_attn_located(s, t[0], pool(t[1]), t[2], t[3], nullptr, t[4], 4, 2, 0.35f, t[5]));
+     }},
+    {"qsa_attn_located, spans",
+     {{{2, 2, 32}, F16}, {{1}, F16, 0, POOL}, {{2, 2}, I32, -1}, {{1, 1}, I32, 0, DIM1}, {{1}, I32}, {{1}, I32, 2},
+      {{2, 2, 32}, F16}},
+     [](larch_stream* s, const larch_tensor* const* t) {
+       return lacking(larch_qsa_attn_located(s, t[0], pool(t[1]), t[2], t[3], t[4], t[5], 4, 2, 0.35f, t[6]));
+     }},
+    {"qsa_attn_located, block not dividing block_tokens",
+     {{{1, 2, 32}, F16}, {{1}, F16, 0, POOL}, {{1, 2}, I32, -1}, {{1, 1}, I32}, {{1}, I32, 1}, {{1, 2, 32}, F16}},
+     [](larch_stream* s, const larch_tensor* const* t) {
+       return larch_qsa_attn_located(s, t[0], pool(t[1]), t[2], t[3], nullptr, t[4], 3, 2, 0.35f, t[5]);
+     },
+     true},
     {"add", {{{1, 256}, F32}, {{1, 256}, F16}, {{1, 256}, F32}},
      [](larch_stream* s, const larch_tensor* const* t) { return larch_add(s, t[0], t[1], t[2]); }},
     {"add, out == a", {{{1, 256}, F32}, {{1, 256}, F16}},
@@ -595,6 +712,126 @@ static const std::vector<op> OPS = with_bad_pools({
        return lacking(larch_moe_route(s, t[0], 0.0f, t[1], t[2]));
      },
      true},
+    // Inkling 2's entries (ABI 7): a GPU backend may lack each.
+    {"short_conv", SHORT_CONV_ARGS,
+     [](larch_stream* s, const larch_tensor* const* t) { return short_conv(s, t, &conv_now, 32); }},
+    {"short_conv, out == residual", {{{2, 32}, F16}, {{32, 4}, F32}, {{2, 2, 4}, F16 | F32 | OPT}, {{2, 32}, F32},
+                                     {{1}, I32}, {{1}, I32, 2}, {{2}, I32 | OPT, -1}},
+     [](larch_stream* s, const larch_tensor* const* t) {
+       return lacking(larch_short_conv(s, t[0], t[1], t[2], t[3], &conv_now, 0, t[4], t[5], t[6], t[3]));
+     }},
+    {"short_conv, offset + C past the channels", SHORT_CONV_ARGS,
+     [](larch_stream* s, const larch_tensor* const* t) { return short_conv(s, t, &conv_now, 33); }, true},
+    {"short_conv, state NULL", SHORT_CONV_ARGS,
+     [](larch_stream* s, const larch_tensor* const* t) { return short_conv(s, t, nullptr, 0); }, true},
+    {"short_conv, conv NULL", SHORT_CONV_ARGS,
+     [](larch_stream* s, const larch_tensor* const* t) {
+       larch_conv_state st = conv_now;
+       st.conv = nullptr;
+       return short_conv(s, t, &st, 0);
+     },
+     true},
+    {"short_conv, layer >= n_layers", SHORT_CONV_ARGS,
+     [](larch_stream* s, const larch_tensor* const* t) {
+       larch_conv_state st = conv_now;
+       st.layer = 1;
+       return short_conv(s, t, &st, 0);
+     },
+     true},
+    {"short_conv, state past its buffer", SHORT_CONV_ARGS,
+     [](larch_stream* s, const larch_tensor* const* t) {
+       larch_conv_state st = conv_now;
+       st.n_slots = 8;
+       return short_conv(s, t, &st, 0);
+     },
+     true},
+    {"short_conv, kernel 1", SHORT_CONV_ARGS,
+     [](larch_stream* s, const larch_tensor* const* t) {
+       larch_conv_state st = conv_now;
+       st.kernel = 1;
+       return short_conv(s, t, &st, 0);
+     },
+     true},
+    {"short_conv, n_slots 0", SHORT_CONV_ARGS,
+     [](larch_stream* s, const larch_tensor* const* t) {
+       larch_conv_state st = conv_now;
+       st.n_slots = 0;
+       return short_conv(s, t, &st, 0);
+     },
+     true},
+    {"clip_norm", CLIP_ARGS,
+     [](larch_stream* s, const larch_tensor* const* t) {
+       return lacking(larch_clip_norm(s, t[0], t[1], 2.0f, t[2], 8, 0.1f, t[3]));
+     }},
+    {"clip_norm, out == x", {{{2, 2, 32}, F16 | F32}, {{2, 32}, F32 | OPT}, {{2}, I32 | OPT}},
+     [](larch_stream* s, const larch_tensor* const* t) {
+       return lacking(larch_clip_norm(s, t[0], t[1], 2.0f, t[2], 8, 0.1f, t[0]));
+     }},
+    {"clip_norm, t 0", CLIP_ARGS,
+     [](larch_stream* s, const larch_tensor* const* t) {
+       return lacking(larch_clip_norm(s, t[0], t[1], 0.0f, t[2], 8, 0.1f, t[3]));
+     },
+     true},
+    {"clip_norm, floor 0", CLIP_ARGS,
+     [](larch_stream* s, const larch_tensor* const* t) {
+       return lacking(larch_clip_norm(s, t[0], t[1], 2.0f, t[2], 0, 0.1f, t[3]));
+     },
+     true},
+    {"clip_norm, alpha < 0", CLIP_ARGS,
+     [](larch_stream* s, const larch_tensor* const* t) {
+       return lacking(larch_clip_norm(s, t[0], t[1], 2.0f, t[2], 8, -0.1f, t[3]));
+     },
+     true},
+    {"depth_mix", {{{3, 2, 32}, F32, 0, DIM0}, {{2, 32}, F32}, {{2, 2, 32}, F32}},
+     [](larch_stream* s, const larch_tensor* const* t) { return lacking(larch_depth_mix(s, t[0], t[1], t[2])); }},
+    {"loop_gate", {{{2, 32}, F32}, {{2, 32}, F32}, {{2, 32}, F16 | F32}, {{2, 32}, F16 | F32}, {{2, 32}, F32}},
+     [](larch_stream* s, const larch_tensor* const* t) {
+       return lacking(larch_loop_gate(s, t[0], t[1], t[2], t[3], t[4]));
+     }},
+    {"loop_gate, out == x", {{{2, 32}, F32}, {{2, 32}, F32}, {{2, 32}, F16 | F32}, {{2, 32}, F16 | F32}},
+     [](larch_stream* s, const larch_tensor* const* t) {
+       return lacking(larch_loop_gate(s, t[0], t[1], t[2], t[3], t[0]));
+     }},
+    {"situ_mul", {{{2, 2, 64}, F16 | F32}, {{2, 2}, I32}, {{8}, F32 | OPT, 0, DIM0}, {{2, 2, 32}, F16}},
+     [](larch_stream* s, const larch_tensor* const* t) {
+       return lacking(larch_situ_mul(s, t[0], t[1], t[2], 4.0f, 25.0f, t[3]));
+     }},
+    {"situ_mul, beta 0", {{{2, 2, 64}, F16}, {{2, 2}, I32}, {{8}, F32 | OPT}, {{2, 2, 32}, F16}},
+     [](larch_stream* s, const larch_tensor* const* t) {
+       return lacking(larch_situ_mul(s, t[0], t[1], t[2], 0.0f, 25.0f, t[3]));
+     },
+     true},
+    {"moe_route_sigmoid", {{{2, 8}, F32}, {{8}, F32 | OPT}, {{8}, F32 | OPT}, {{2, 2}, I32, 9}, {{2, 2}, F32}},
+     [](larch_stream* s, const larch_tensor* const* t) {
+       return lacking(larch_moe_route_sigmoid(s, t[0], t[1], 1e-20f, 8.0f, t[2], t[3], t[4]));
+     }},
+    {"moe_route_sigmoid, eps < 0", {{{2, 8}, F32}, {{8}, F32 | OPT}, {{8}, F32 | OPT}, {{2, 2}, I32, 9}, {{2, 2}, F32}},
+     [](larch_stream* s, const larch_tensor* const* t) {
+       return lacking(larch_moe_route_sigmoid(s, t[0], t[1], -1.0f, 8.0f, t[2], t[3], t[4]));
+     },
+     true},
+    {"moe_route_sigmoid, k > experts", {{{2, 2}, F32}, {{2}, F32 | OPT}, {{2}, F32 | OPT}, {{2, 3}, I32, 9}, {{2, 3}, F32}},
+     [](larch_stream* s, const larch_tensor* const* t) {
+       return lacking(larch_moe_route_sigmoid(s, t[0], t[1], 0.0f, 0.0f, t[2], t[3], t[4]));
+     },
+     true},
+    {"attn_rel",
+     {{{1, 2, 32}, F16}, {{1}, KV, 0, POOL}, {{1, 1}, I32, 0, DIM1}, {{1}, I32}, {{1}, I32, 1}, {{1}, I32 | OPT, 1},
+      {{1, 2, 16}, F16 | F32}, {{8, 16}, F32, 0, DIM0}, {{1, 2}, F16 | F32}, {{1, 2, 32}, F16}},
+     attn_rel},
+    // Decode's form: q_lens NULL, q_start_pos the seq_lens (0: a padding row).
+    {"attn_rel, decode",
+     {{{1, 2, 32}, F16}, {{1}, KV, 0, POOL}, {{1, 1}, I32, 0, DIM1}, {{1}, I32}, {{1, 2, 16}, F16 | F32},
+      {{8, 16}, F32, 0, DIM0}, {{1, 2}, F16 | F32}, {{1, 2, 32}, F16}},
+     [](larch_stream* s, const larch_tensor* const* t) {
+       const larch_status got =
+           larch_attn_rel(s, t[0], pool(t[1]), t[2], t[3], nullptr, nullptr, t[4], t[5], t[6], 2, 0, 0.35f, t[7]);
+       return pool_now.dtype == LARCH_F16 ? lacking(got) : got;
+     }},
+    {"softcap", {{{2, 32}, F32}, {{2, 32}, F32}},
+     [](larch_stream* s, const larch_tensor* const* t) { return lacking(larch_softcap(s, t[0], 30.0f, t[1])); }},
+    {"softcap, cap 0", {{{2, 32}, F32}, {{2, 32}, F32}},
+     [](larch_stream* s, const larch_tensor* const* t) { return lacking(larch_softcap(s, t[0], 0.0f, t[1])); }, true},
 });
 
 static const std::vector<op> GDN_OPS = with_bad_states({
@@ -637,7 +874,8 @@ static const std::vector<op> GDN_OPS = with_bad_states({
 
 // A dense tensor over b; the last dim counts blocks for quant.
 static larch_tensor tensor(larch_buffer* b, int dtype, const std::vector<int64_t>& shape) {
-  const int64_t block = dtype == LARCH_PL_Q8_0                                               ? 32
+  const int64_t block = dtype == LARCH_NVFP4                                                 ? 64
+                        : dtype == LARCH_PL_Q8_0                                               ? 32
                         : (dtype >= LARCH_Q4_K && dtype <= LARCH_Q6_K) || dtype >= LARCH_Q3_K ? 256
                         : dtype >= LARCH_Q8_0 && dtype <= LARCH_FP8_E4M3                      ? 32
                                                                                                 : 1;
@@ -684,6 +922,7 @@ static int check(larch_device* dev, larch_stream* s, const op& o, bool dtypes) {
   pool_now = {pool_k, pool_v, 1, 16, 1, 1, 32, LARCH_F16, 0};
   if (o.pool_rule) o.pool_rule(pool_now);
   gdn_now = {gdn_conv_buf, gdn_ssm_buf, 2, 1, 0, 4, 1, 2, 8};
+  conv_now = {gdn_conv_buf, 2, 1, 0, 4, 64};
   if (o.state_rule) o.state_rule(gdn_now);
   for (size_t i = 0; i < n; ++i) {
     int64_t elems = 1;
@@ -727,7 +966,7 @@ static int check(larch_device* dev, larch_stream* s, const op& o, bool dtypes) {
       eight_bit = eight_bit || (o.args[i].free == POOL && pick[i] != LARCH_F16);
       const bool q2_kernel = on_cuda && (o.name.starts_with("embed") || o.name.starts_with("dequant") ||
                                          o.name.starts_with("mmvq_id"));
-      may_lack = may_lack || pick[i] == LARCH_Q3_K || (pick[i] == LARCH_Q2_K && !q2_kernel);
+      may_lack = may_lack || pick[i] == LARCH_Q3_K || pick[i] == LARCH_NVFP4 || (pick[i] == LARCH_Q2_K && !q2_kernel);
       if (pick[i] != NUL) t[i] = tensor(bufs[i].first, pick[i], o.args[i].shape);
       p[i] = pick[i] == NUL ? nullptr : &t[i];
       combo += (i ? ", " : "") + std::string(NAMES[pick[i]]);
@@ -989,6 +1228,15 @@ int main() {
     on_cuda = ok && larch_device_props_get(dev, &props) == LARCH_OK && props.backend == LARCH_BACKEND_CUDA;
     for (larch_buffer** b : {&pool_k, &pool_v, &gdn_conv_buf, &gdn_ssm_buf})
       ok = ok && larch_buffer_alloc(dev, POOL_BYTES, b) == LARCH_OK;
+    // Link memory where the backend has it; else device memory, whose op is UNSUPPORTED after the same checks.
+    for (larch_buffer** b : {&store_link, &store_staging}) {
+      void* host = nullptr;
+      const uint64_t bytes = b == &store_link ? STORE_LINK_BYTES : STORE_BYTES;
+      if (ok && larch_buffer_alloc_link(dev, bytes, b, &host) == LARCH_OK) std::memset(host, 0, size_t(bytes));
+      else ok = ok && larch_buffer_alloc(dev, bytes, b) == LARCH_OK;
+    }
+    ok = ok && larch_buffer_alloc(dev, STORE_BYTES, &store_slots) == LARCH_OK;
+    store_r = {store_link, store_staging, store_slots, 0, 2, 3, 256, 1};
     if (!ok) {
       std::fprintf(stderr, "device %d: setup failed: %s\n", ordinal, larch_last_error(dev));
       return 1;
@@ -998,7 +1246,8 @@ int main() {
     for (const std::vector<op>* ops : {&OPS, &GDN_OPS})
       for (const op& o : *ops) wrong += check(dev, s, o, ordinal != -2);
     wrong += verify(dev, s);
-    for (larch_buffer* b : {pool_k, pool_v, gdn_conv_buf, gdn_ssm_buf}) larch_buffer_free(b);
+    for (larch_buffer* b : {pool_k, pool_v, gdn_conv_buf, gdn_ssm_buf, store_link, store_staging, store_slots})
+      larch_buffer_free(b);
     larch_stream_destroy(s);
     larch_device_close(dev);
   }

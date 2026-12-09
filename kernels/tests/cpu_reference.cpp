@@ -129,7 +129,7 @@ static void f16_conversion() {
 }
 
 // Known answers for every quant type, from quant_answers.py: 2 rows of 512 elements of LCG bytes with
-// the f16 scale fields masked to [0, 1), decoded by gguf-py. Then mmvq on the same weights against a
+// the f16 scale fields masked to [0, 1) (NVFP4's E4M3 scale bytes below 1), decoded by gguf-py. Then mmvq on the same weights against a
 // naive dot product over those decoded values.
 static void quant_known_answers() {
   struct answer {
@@ -148,13 +148,16 @@ static void quant_known_answers() {
       {LARCH_Q8_0, 34, {0}, 0x018f1636440f15edu, 0x1b27dd5ef720afadu, -3.36914062f, -0.310546875f},
       {LARCH_Q4_0, 18, {0}, 0x248f8e34b93ae30au, 0x572d3032e27fcabdu, -0.0142478943f, 0.000392198563f},
       {LARCH_Q5_0, 22, {0}, 0x8d6c2dec59caa3d5u, 0xe719fcba43eb9a39u, -0.000108003616f, -0.00174188614f},
+      {LARCH_NVFP4, 36, {}, 0x1fcf880fb5b7f92fu, 0x7b9f31909de7e894u, -0.0625f, 0.0f},
   };
   for (const answer& a : answers) {
     std::vector<uint8_t> raw(size_t(2 * 512 / block_of(a.t) * a.bytes));
     uint64_t s = uint64_t(a.t);
     for (uint8_t& b : raw) b = uint8_t((s = s * 6364136223846793005u + 1442695040888963407u) >> 56);
-    for (size_t blk = 0; blk < raw.size(); blk += size_t(a.bytes))
+    for (size_t blk = 0; blk < raw.size(); blk += size_t(a.bytes)) {
       for (const int o : a.scales) raw[blk + size_t(o) + 1] &= 0x3b;
+      for (size_t o = 0; a.t == LARCH_NVFP4 && o < 4; ++o) raw[blk + o] &= 0x3f;  // E4M3 scales below 1
+    }
     const larch_tensor w = tensor(a.t, {2, 512}, raw.data(), raw.size()), ids = i32({2}, {0, 1});
     const larch_tensor y = out(LARCH_F32, {2, 512}), h = out(LARCH_F16, {2, 512});
     OK(larch_embed(st, &w, &ids, &y));
@@ -471,8 +474,8 @@ static uint16_t exact_h(float v) {
   return uint16_t((v < 0 ? 0x8000 : 0) | (e + 15) << 10 | m);
 }
 
-// layernorm, gelu and attn_full against their definitions, in double: a ViT's norm (with and without a bias) and
-// ggml_gelu's tanh form, in place too.
+// layernorm, gelu, gelu_erf and attn_full against their definitions, in double: a ViT's norm (with and without a
+// bias), ggml_gelu's tanh form and the exact (erf) form, in place too.
 static void vit_ops_by_definition() {
   const std::vector<float> x = {3, -4, 1, 0.5f, 100.25f, 102, 99, 108}, w = {1, 0.5f, 2, -1}, b = {0.5f, -1, 0, 2};
   const larch_tensor xt = f32({2, 4}, x), wt = f32({4}, w), bt = f32({4}, b), o = out(LARCH_F16, {2, 4}),
@@ -499,6 +502,14 @@ static void vit_ops_by_definition() {
     const double v = g[i], want = 0.5 * v * (1 + std::tanh(std::sqrt(2 / std::numbers::pi) * (v + 0.044715 * v * v * v)));
     CHECK(near(gy[i], want, 1e-3) && gi[i] == gy[i]);
   }
+  const larch_tensor et = f16({2, 8}, gh), eo = out(LARCH_F16, {2, 8});
+  OK(larch_gelu_erf(st, &et, &eo));
+  OK(larch_gelu_erf(st, &et, &et));  // in place: out == x
+  const std::vector<float> ey = from_h(read<uint16_t>(eo, 16)), ei = from_h(read<uint16_t>(et, 16));
+  for (size_t i = 0; i < 16; ++i) {
+    const double v = g[i];
+    CHECK(near(ey[i], 0.5 * v * (1 + std::erf(v / std::numbers::sqrt2)), 1e-3) && ei[i] == ey[i]);
+  }
   // attn_full: two segments of two rows, one head of 2; each row's softmax over its own segment only.
   const std::vector<float> qf = {1, 0, 0, 1, 2, 0, 0, 0}, kf = {1, 0, 0, 1, 1, 1, 0, 0}, vf = {1, 2, 3, 4, 5, 6, 7, 8};
   h16 qh, kh, vh;
@@ -522,6 +533,13 @@ static void vit_ops_by_definition() {
   BAD(larch_layernorm(st, &xt, &wt, &b5, 1e-5f, &o));  // b wider than a row
   BAD(larch_layernorm(st, &xt, &wt, &bt, 1e-5f, &xt));  // f32 out
   BAD(larch_gelu(st, &gt, &g9));                      // out wider than x
+  BAD(larch_gelu_erf(st, &gt, &g9));                  // out wider than x
+  // to_f16: f32 values rounded to nearest even, ties included (1 + 2^-11 lies halfway between 1 and 1 + 2^-10).
+  const larch_tensor ft = f32({1, 4}, {1.0f + 0x1p-11f, 1.0f + 0x1.8p-10f, -65504.0f, 0.1f}), fo = out(LARCH_F16, {1, 4});
+  OK(larch_to_f16(st, &ft, &fo));
+  const std::vector<uint16_t> fh = read<uint16_t>(fo, 4);
+  CHECK(fh[0] == 0x3C00 && fh[1] == 0x3C02 && fh[2] == 0xFBFF && fh[3] == 0x2E66);
+  BAD(larch_to_f16(st, &gt, &go));  // x f16
 }
 
 static void sample_prep_order_and_penalty() {

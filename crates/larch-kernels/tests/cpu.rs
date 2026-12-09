@@ -178,6 +178,22 @@ fn every_op_once() {
     let one = t(&out, F16, &[1, 1]);
     ops::mmvq_id(&s, &wet, &x1, &rids, None, Some(&rw), &one).unwrap();
     close(&halves(&s, &out, 1), &[56.0], 0.0);
+    // The same under the INT8 policy (mmvq_id_i8): x's ones quantize to codes of 127 at scale 1 / 127.
+    ops::mmvq_id_i8(&s, &wet, None, &x1, &rids, None, &t(&out, F16, &[1, 2, 1])).unwrap();
+    close(&halves(&s, &out, 2), &[64.0, 32.0], 0.0);
+    // ... and over a split layer: expert 0 is cold slot 0, expert 1 hot slot 0.
+    let (hot, cold, table) = (
+        up(&dev, &s, &q8x2[34..]),
+        up(&dev, &s, &q8x2[..34]),
+        up(&dev, &s, &[-1i32, 0]),
+    );
+    let (ht, ct, tt) = (
+        t(&hot, Q8_0, &[1, 32]),
+        t(&cold, Q8_0, &[1, 32]),
+        t(&table, I32, &[2]),
+    );
+    ops::mmvq_id_i8(&s, &ht, Some((&ct, &tt)), &x1, &rids, Some(&rw), &one).unwrap();
+    close(&halves(&s, &out, 1), &[56.0], 0.0);
 
     // 2 * (1 * 3 + 2 * 4) + 1; alpha and beta swapped would give 1.
     let a = up(&dev, &s, &[1.0, 2.0].map(h));
@@ -875,4 +891,91 @@ fn planes_repack_q8_0() {
         larch_kernels::planes_repack_in_place(F16, &mut in_place, rows, 17),
         Err(KError::InvalidArg)
     );
+}
+
+#[test]
+fn qsa_in_two_steps() {
+    // One decode row at position 5 over blocks of 2 (3 complete), top 1. The plane's pooled keys
+    // (block b at slot b) give block 1 the only positive score, so select picks it.
+    let (dev, s) = cpu();
+    let pk = up(&dev, &s, &[0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0].map(h));
+    let pv = up(&dev, &s, &[0u16; 8]);
+    let plane = KvPool {
+        k: &pk,
+        v: &pv,
+        n_blocks: 1,
+        block_tokens: 4,
+        n_layers: 1,
+        n_kv_heads: 1,
+        head_dim: 2,
+        dtype: F16,
+    };
+    let iq = up(&dev, &s, &[1.0, 0.0].map(h));
+    let (zero, lens, picks) = (
+        up(&dev, &s, &[0i32]),
+        up(&dev, &s, &[6i32]),
+        up(&dev, &s, &[7i32]),
+    );
+    let (lens, picks_t) = (t(&lens, I32, &[1]), t(&picks, I32, &[1, 1]));
+    ops::qsa_select(
+        &s,
+        &t(&iq, F16, &[1, 1, 2]),
+        &plane,
+        0,
+        0,
+        &t(&zero, I32, &[1, 1]),
+        None,
+        &lens,
+        2,
+        1,
+        &picks_t,
+    )
+    .unwrap();
+    let mut got = [0i32; 1];
+    s.download(&picks, 0, &mut got).unwrap();
+    assert_eq!(got, [1]);
+
+    // The picked block's positions sit at slots 4 and 5, every other slot holds junk v. With q zero
+    // the two positions weigh the same, so the output is the mean of their v.
+    let kb = up(&dev, &s, &[0u16; 16]);
+    let mut v = [100.0f32; 16];
+    v[8..12].copy_from_slice(&[2.0, 4.0, 4.0, 8.0]);
+    let vb = up(&dev, &s, &v.map(h));
+    let pool = KvPool {
+        k: &kb,
+        v: &vb,
+        n_blocks: 4,
+        block_tokens: 2,
+        n_layers: 1,
+        n_kv_heads: 1,
+        head_dim: 2,
+        dtype: F16,
+    };
+    let (q, located, table) = (
+        up(&dev, &s, &[0u16; 2]),
+        up(&dev, &s, &[4i32]),
+        up(&dev, &s, &[0i32, 1, 2]),
+    );
+    let out = Buffer::alloc(&dev, 4).unwrap();
+    let call = |located: &Tensor| {
+        ops::qsa_attn_located(
+            &s,
+            &t(&q, F16, &[1, 1, 2]),
+            &pool,
+            0,
+            located,
+            &t(&table, I32, &[1, 3]),
+            None,
+            &lens,
+            2,
+            1,
+            1.0,
+            &t(&out, F16, &[1, 1, 2]),
+        )
+    };
+    call(&t(&located, I32, &[1, 1])).unwrap();
+    close(&halves(&s, &out, 2), &[3.0, 6.0], 0.0);
+    // A slot that is not the start of a block is refused.
+    let odd = up(&dev, &s, &[3i32]);
+    assert_eq!(call(&t(&odd, I32, &[1, 1])).err(), Some(KError::InvalidArg));
 }

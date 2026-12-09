@@ -383,3 +383,64 @@ fn malformed_and_unreached_targets_do_not_fault() {
         check("ignored", trigger, false);
     }
 }
+
+/// The fake model, whose step status fails from its `fail_at`-th check on, as a step whose SSD
+/// history read failed does (its results came back from KV it never had).
+struct FailingStatus {
+    inner: FakeModel,
+    checks: std::sync::atomic::AtomicU32,
+    fail_at: u32,
+}
+impl Model for FailingStatus {
+    fn config(&self) -> &ModelConfig {
+        self.inner.config()
+    }
+    fn forward(
+        &mut self,
+        s: &Stream,
+        b: &StepBatch,
+        kv: &KvPool,
+        logits: &Tensor,
+    ) -> Result<(), KError> {
+        self.inner.forward(s, b, kv, logits)
+    }
+    fn step_status(&self) -> Result<(), KError> {
+        let n = 1 + (self.checks).fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        match n >= self.fail_at {
+            true => Err(KError::InvalidArg),
+            false => Ok(()),
+        }
+    }
+}
+
+/// A step whose status fails once its results are back never reaches its request: failing on the
+/// first token's step, mid-answer or on the last token's, the request gets the tokens of the steps
+/// before it and then the fault's error, never that step's token or a Done.
+#[test]
+fn a_failed_step_status_publishes_no_token() {
+    for fail_at in [1u32, 2, 3] {
+        let e = start_with(
+            options(false),
+            Box::new(move |_, _, _| {
+                Ok(Box::new(FailingStatus {
+                    inner: FakeModel::new(64),
+                    checks: Default::default(),
+                    fail_at,
+                }))
+            }),
+        )
+        .unwrap();
+        let r = e.submit(Request::new(vec![1], 3)).unwrap();
+        let mut tokens = 0;
+        let end = loop {
+            match r.events.recv_timeout(DEADLINE).expect("an event") {
+                EngineEvent::Token { .. } => tokens += 1,
+                EngineEvent::Prefilled { .. } => {}
+                end => break end,
+            }
+        };
+        assert!(matches!(end, EngineEvent::Error(_)), "{fail_at}: {end:?}");
+        assert_eq!(tokens, fail_at - 1, "failing at {fail_at}");
+        assert_eq!(e.health().state, HealthState::Failed);
+    }
+}
