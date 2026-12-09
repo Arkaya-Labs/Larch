@@ -2,11 +2,15 @@
 //! engine checks them in one multi-row step (sched.rs, engine.rs), and [`Costs`] sizes each check
 //! from the measured step time and the sequence's acceptance ([`Hits`]).
 
+use std::collections::HashMap;
+
 use larch_kernels::{Buffer, DType, Device, KError, Stream, Tensor};
+use larch_model::odds::{Acceptance, Label, POSITIONS, RowOdds};
 use larch_model::{
-    DflashDrafter, DraftCache, MTP_GUESSES, Model, MtpCache, MtpDrafter, Taps, Transformer,
+    Ask, DflashDrafter, DraftCache, MTP_GUESSES, Model, MtpCache, MtpDrafter, Taps, Transformer,
 };
 
+use crate::MAX_GUESSES;
 use crate::guard;
 use crate::sched::Namespace;
 
@@ -32,6 +36,47 @@ pub trait Drafter {
     ) -> bool {
         false
     }
+
+    /// For a drafter that grows draft trees: a tree of up to `guesses` guesses after `tokens`
+    /// (rows 1.., the last token's row 0), each guess in `out` with its parent row in `parents`
+    /// (0 = the last token's row, guess i is row i + 1, each after its parent), and true. A drafter
+    /// that estimates them by the acceptance `model` puts each guess's odds in `odds` (its chance
+    /// never above its parent's), which the scheduler sizes the check by and labels its rows
+    /// with; else it leaves `odds` empty. False, proposing nothing, for any other drafter.
+    #[allow(clippy::too_many_arguments)]
+    fn propose_tree(
+        &mut self,
+        _id: u64,
+        _ns: Namespace,
+        _tokens: &[u32],
+        _guesses: usize,
+        _out: &mut Vec<u32>,
+        _parents: &mut Vec<i32>,
+        _model: &Acceptance,
+        _odds: &mut Vec<RowOdds>,
+    ) -> bool {
+        false
+    }
+
+    /// For a host drafter the proposal board prices ([`crate::board`]): proposes as
+    /// [`Drafter::propose`] does into `p.tokens`, each token's share of its context's continuations
+    /// in `p.shares`, and the source and match length it drafted from. Any other drafter leaves `p`
+    /// as it is (no source: no proposal).
+    fn propose_host(
+        &mut self,
+        _id: u64,
+        _ns: Namespace,
+        _tokens: &[u32],
+        _max: usize,
+        _p: &mut crate::board::Proposal,
+    ) {
+    }
+
+    /// Drafts ahead for decoding requests `asks` (each id, its tokens and the `max` its
+    /// [`Drafter::propose_scored`] will ask), in one pass where the drafter can, so each request's
+    /// next `propose_scored` with that `max` takes its draft from it. Nothing for a drafter that
+    /// drafts one sequence at a time.
+    fn draft_ahead(&mut self, _asks: &[(u64, &[u32], usize)]) {}
 
     /// Whether its proposals depend on other requests' outputs, which a seeded sampled request
     /// must not take: its guesses decide how its RNG is drawn.
@@ -78,10 +123,9 @@ impl Drafter for PromptLookup {
 
 /// The most sequences one engine drafts for with its drafter: each holds a cache of the full
 /// context, live or parked with its session. A sequence past them guesses with the scheduler's
-/// drafter.
-// ponytail: capped at four (the brief's "up to 4 chats"); raise when serving more chats with a
-// drafter shows in a bench.
-pub(crate) const DRAFT_SEATS: usize = 4;
+/// drafter. Eight, Splash's most lanes (SPLASH_MAXIMUM_BATCH_WIDTH): every chat of an 8-chat
+/// load may guess where the fit has room for its seat ([`crate::EngineOptions::drafter_auto`]).
+pub(crate) const DRAFT_SEATS: usize = 8;
 
 /// The draft seats a load allocates and its fit reserves for a startup `max_batch_seqs` and
 /// [`crate::EngineOptions::guess_chats`] `chats`: only that many sequences check in a step, so a
@@ -157,6 +201,15 @@ pub(crate) fn drafted(asked: u32, block: Option<u32>) -> u32 {
     if asked > 0 { asked.min(cap) } else { default }
 }
 
+/// The blocks of rows a DFlash drafter's activations hold beside `seats` draft seats: one a seat
+/// when the guess pool (LARCH_GUESS_POOL=1) drafts every checking seat in one pass, else one.
+pub(crate) fn draft_blocks(seats: usize) -> u32 {
+    match crate::sched::guess_pool() {
+        true => seats.max(1) as u32,
+        false => 1,
+    }
+}
+
 impl Draft {
     /// `seats` caches and the taps beside DFlash drafter `d` ([`crate::fit::drafter_bytes`]).
     pub(crate) fn dflash(
@@ -209,6 +262,18 @@ impl Draft {
     /// less the anchor, the MTP block's chain length.
     pub(crate) fn guesses(&self, asked: u32) -> u32 {
         drafted(asked, self.block())
+    }
+
+    /// [`Draft::guesses`] where checks may be draft trees: a tree is as deep as the block but may
+    /// be wider, so a tree drafter's cap is `asked` (0: [`MAX_GUESSES`]).
+    pub(crate) fn tree_guesses(&self, asked: u32) -> u32 {
+        match &self.kind {
+            Kind::Dflash { d, .. } if d.grows_trees() => match asked {
+                0 => MAX_GUESSES,
+                n => n.min(MAX_GUESSES),
+            },
+            _ => self.guesses(asked),
+        }
     }
 
     /// A DFlash drafter's block rows; None for the MTP block.
@@ -312,7 +377,9 @@ impl Draft {
 
     /// Feeds request `id`'s committed rows of the step whose taps [`Self::taps`] described for
     /// `n` rows: batch rows `rows`, from position `start`, of its tokens `seq` (the MTP block reads
-    /// them). `untapped`: the step ran without the drafter's taps, so the request loses its seat.
+    /// them). A draft tree's kept branch skips rows: row `rows[0] + t` holds the token at
+    /// `start + t`, and the branch's rows go to the positions from `start` on. `untapped`: the
+    /// step ran without the drafter's taps, so the request loses its seat.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn observe(
         &mut self,
@@ -322,7 +389,7 @@ impl Draft {
         session: u64,
         start: usize,
         n: usize,
-        rows: std::ops::Range<u32>,
+        rows: &[u32],
         seq: &[u32],
         untapped: bool,
     ) -> Result<(), KError> {
@@ -336,8 +403,11 @@ impl Draft {
         let Some(i) = self.sync(id, session, start as u32, seq) else {
             return Ok(());
         };
-        let tokens = &seq[start..start + rows.len()];
-        self.held[i].extend_from_slice(tokens);
+        let first = rows.first().copied().unwrap_or(0);
+        let tokens: Vec<u32> = (rows.iter())
+            .map(|&r| seq[start + (r - first) as usize])
+            .collect();
+        self.held[i].extend_from_slice(&tokens);
         match &mut self.kind {
             Kind::Dflash {
                 d,
@@ -348,11 +418,17 @@ impl Draft {
             } => {
                 let k = d.target_layers().len() as i64;
                 let taps = Tensor::new(taps, 0, DType::F32, &[k * n as i64, *d_model])?;
-                d.observe(s, &mut caches[i], &taps, rows)
+                d.observe_rows(s, &mut caches[i], &taps, rows)
             }
             Kind::Mtp { d, caches } => {
                 let t = model.transformer().ok_or(KError::InvalidArg)?;
-                d.observe(t, s, &mut caches[i], n, rows, tokens)
+                // The MTP block checks chains: its rows are consecutive.
+                let first = rows.first().copied().unwrap_or(0);
+                let range = first..first + rows.len() as u32;
+                if !range.clone().eq(rows.iter().copied()) {
+                    return Err(KError::InvalidArg);
+                }
+                d.observe(t, s, &mut caches[i], n, range, &tokens)
             }
         }
     }
@@ -441,9 +517,22 @@ pub(crate) struct DraftStep<'a> {
     pub(crate) model: &'a dyn Model,
     /// The first device error, which fails the step after scheduling.
     pub(crate) err: Option<KError>,
+    /// [`Drafter::draft_ahead`]'s drafts: each request's guesses asked, its guesses and their
+    /// chances.
+    pub(crate) ahead: HashMap<u64, (u32, Vec<u32>, Vec<f32>)>,
 }
 
 impl DraftStep<'_> {
+    /// Request `id`'s seat when its cache holds every one of `tokens` but the last, which it
+    /// drafts from.
+    fn drafting(&self, id: u64, tokens: &[u32]) -> Option<usize> {
+        let dr = self.draft;
+        let seated = dr
+            .seat(id)
+            .filter(|&i| dr.len(i) as usize + 1 == tokens.len());
+        seated.filter(|_| self.err.is_none())
+    }
+
     /// [`Drafter::propose`], with a DFlash drafter's chance of each guess in `conf`.
     fn guesses(
         &mut self,
@@ -454,19 +543,23 @@ impl DraftStep<'_> {
         conf: &mut Vec<f32>,
     ) {
         let dr = self.draft;
-        let seated = dr
-            .seat(id)
-            .filter(|&i| dr.len(i) as usize + 1 == tokens.len());
-        let Some(i) = seated.filter(|_| self.err.is_none()) else {
+        let ahead = self.ahead.remove(&id);
+        let Some(i) = self.drafting(id, tokens) else {
             return;
         };
         let anchor = *tokens.last().expect("a decoding sequence has tokens");
         let got = match &dr.kind {
             Kind::Dflash { d, caches, .. } => {
+                let n = max.min(d.block() as usize - 1) as u32;
+                // Drafted ahead with the same count: a DFlash block's guesses depend on its rows.
+                if let Some((_, g, p)) = ahead.filter(|a| a.0 == n) {
+                    out.extend(g);
+                    conf.extend(p);
+                    return;
+                }
                 let Some((embed, head)) = self.model.embed_and_head() else {
                     return;
                 };
-                let n = max.min(d.block() as usize - 1) as u32;
                 let before = &tokens[..tokens.len() - 1];
                 d.propose(self.s, &caches[i], &embed, &head, anchor, before, n)
             }
@@ -490,6 +583,51 @@ impl DraftStep<'_> {
 }
 
 impl Drafter for DraftStep<'_> {
+    fn propose_tree(
+        &mut self,
+        id: u64,
+        _: Namespace,
+        tokens: &[u32],
+        guesses: usize,
+        out: &mut Vec<u32>,
+        parents: &mut Vec<i32>,
+        model: &Acceptance,
+        odds: &mut Vec<RowOdds>,
+    ) -> bool {
+        let Some(i) = self.drafting(id, tokens) else {
+            return false;
+        };
+        let Kind::Dflash { d, caches, .. } = &self.draft.kind else {
+            return false;
+        };
+        let Some((embed, head)) = self.model.embed_and_head() else {
+            return false;
+        };
+        let (before, anchor) = tokens.split_at(tokens.len() - 1);
+        match d.propose_tree(
+            self.s,
+            &caches[i],
+            &embed,
+            &head,
+            anchor[0],
+            before,
+            guesses + 1,
+            model,
+        ) {
+            Ok((g, p, c)) => {
+                out.extend(g);
+                parents.extend(p);
+                odds.extend(c);
+                true
+            }
+            Err(KError::Unsupported) => false,
+            Err(e) => {
+                self.err = Some(e);
+                false
+            }
+        }
+    }
+
     fn propose(&mut self, id: u64, _: Namespace, tokens: &[u32], max: usize, out: &mut Vec<u32>) {
         self.guesses(id, tokens, max, out, &mut Vec::new());
     }
@@ -509,6 +647,46 @@ impl Drafter for DraftStep<'_> {
             self.guesses(id, tokens, max, out, conf);
         }
         dflash
+    }
+
+    /// A DFlash drafter's asks of seated requests in one [`DflashDrafter::propose_many`] (as few
+    /// passes as its load's rows allow): each block reads the layers' weights and the head once.
+    fn draft_ahead(&mut self, asks: &[(u64, &[u32], usize)]) {
+        let Kind::Dflash { d, caches, .. } = &self.draft.kind else {
+            return;
+        };
+        let Some((embed, head)) = self.model.embed_and_head() else {
+            return;
+        };
+        let mut ids = Vec::with_capacity(asks.len());
+        let mut many = Vec::with_capacity(asks.len());
+        for &(id, tokens, max) in asks {
+            let Some(i) = self.drafting(id, tokens) else {
+                continue;
+            };
+            let (before, anchor) = (&tokens[..tokens.len() - 1], tokens[tokens.len() - 1]);
+            let n = max.min(d.block() as usize - 1) as u32;
+            if n == 0 {
+                continue;
+            }
+            ids.push((id, n));
+            many.push(Ask {
+                cache: &caches[i],
+                anchor,
+                before,
+                n,
+            });
+        }
+        if many.is_empty() {
+            return;
+        }
+        match d.propose_many(self.s, &embed, &head, &many) {
+            Ok(got) => {
+                let each = ids.into_iter().zip(got);
+                self.ahead = each.map(|((id, n), (g, p))| (id, (n, g, p))).collect();
+            }
+            Err(e) => self.err = Some(e),
+        }
     }
 }
 
@@ -650,13 +828,42 @@ impl Hits {
 }
 
 /// Buckets of a step's decode rows and of its guessed rows: 0, 1, 2, 3-4, 5-8, 9-16, 17 and up.
-const BUCKETS: usize = 7;
+/// Cost buckets by rows: 0, 1, 2, 3-4, 5-8, 9-16, 17-32 and 33 or more, so a step of several
+/// chats' checks (up to 16 rows a chat under fast checks) is priced apart from one of 17 rows.
+const BUCKETS: usize = 8;
 /// Samples a bucket needs before its cost counts, and scored rounds before a calibration does.
 const MIN_SAMPLES: u32 = 4;
 /// The weight of a new sample once a bucket has 1 / COST_WEIGHT of them: about its last 8 count.
 const COST_WEIGHT: f64 = 0.125;
 /// Every this many steps that may check explores ([`Costs::pick`]).
 pub(crate) const EXPLORE: u64 = 16;
+/// Beside another decoding sequence, the most a step's checks may stretch it, in plain steps of
+/// the same sequences ([`Costs::buy`]): every row waits for the step.
+// ponytail: a fixed 2x (the council's cap, 7 Dec); fit it if a bench shows the token gaps of
+// chats that check nothing beside ones that check much.
+const STEP_CAP: f64 = 2.0;
+
+/// A guessed row [`Costs::buy`] may take: guess `depth` (from 1) of sequence `seq`, kept with
+/// chance `p` given every guess before it was, times theirs (its path chance), so `p` never
+/// grows with depth.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Row {
+    pub(crate) seq: usize,
+    pub(crate) depth: usize,
+    pub(crate) p: f64,
+}
+
+/// What a step's guessed rows may take ([`Costs::buy`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Budget {
+    /// Guessed rows.
+    pub(crate) rows: usize,
+    /// Sequences that check.
+    pub(crate) seqs: usize,
+    /// Whether each sequence that checks pays a pass of the draft model: before the drafts, with
+    /// one loaded; after them their time is spent.
+    pub(crate) drafts: bool,
+}
 
 fn bucket(n: usize) -> usize {
     match n {
@@ -669,6 +876,85 @@ fn bucket(n: usize) -> usize {
 /// first miss ending it: 1 + a + ... + a^k.
 pub(crate) fn expected(a: f64, k: usize) -> f64 {
     (0..=k as i32).map(|i| a.powi(i)).sum()
+}
+
+/// A draft tree's guesses (`parents` in preorder as [`Drafter::propose_tree`] gives them) in the
+/// order a smaller check keeps them, as (row, chance): likeliest first, each chance capped by its
+/// parent's, the earlier row first among equal ones, so each row comes after its parent. A check
+/// of the first k emits 1 + their chances' sum tokens on average (Splash's VerifyBudget).
+pub(crate) fn tree_order(parents: &[i32], odds: &[RowOdds]) -> Vec<(usize, f32)> {
+    let mut capped: Vec<f32> = Vec::with_capacity(odds.len());
+    for (&p, c) in parents.iter().zip(odds.iter().map(|o| o.chance)) {
+        let up = match usize::try_from(p) {
+            Ok(0) => 1.0,
+            Ok(p) => capped.get(p - 1).copied().unwrap_or(0.0),
+            Err(_) => 0.0,
+        };
+        // f32::max takes 0 over a NaN.
+        capped.push(c.max(0.0).min(up));
+    }
+    let mut order: Vec<(usize, f32)> = capped.into_iter().enumerate().collect();
+    order.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    order
+}
+
+/// Cuts a draft tree (`tokens`, `parents` and `odds` in preorder) to the rows of `keep`
+/// ([`tree_order`]'s first k), still in preorder, each parent renumbered; a row whose parent is not
+/// kept goes too. Returns how many it kept.
+pub(crate) fn cut_tree(
+    tokens: &mut Vec<u32>,
+    parents: &mut Vec<i32>,
+    odds: &mut Vec<RowOdds>,
+    keep: &[(usize, f32)],
+) -> usize {
+    let mut kept = vec![false; tokens.len()];
+    for &(r, _) in keep {
+        kept[r] = true;
+    }
+    // Each old row's new row number, 0 while not kept.
+    let mut new = vec![0i32; tokens.len()];
+    let mut n = 0;
+    for i in 0..tokens.len() {
+        let parent = match usize::try_from(parents[i]) {
+            Ok(0) => 0,
+            Ok(p) if p <= i && new[p - 1] > 0 => new[p - 1],
+            _ => continue,
+        };
+        if !kept[i] {
+            continue;
+        }
+        (tokens[n], parents[n], odds[n]) = (tokens[i], parent, odds[i]);
+        n += 1;
+        new[i] = n as i32;
+    }
+    tokens.truncate(n);
+    parents.truncate(n);
+    odds.truncate(n);
+    n
+}
+
+/// The labels of a checked tree ([`Drafter::propose_tree`]'s `guesses`, `parents` and `odds`)
+/// whose walk kept `path` (row 0 first) and selected `picked` at its rows: each guess whose parent
+/// is on the path, kept where the parent's selection is its token (Splash's treeLabels).
+pub(crate) fn tree_labels(
+    guesses: &[u32],
+    parents: &[i32],
+    odds: &[RowOdds],
+    path: &[u32],
+    picked: &[u32],
+) -> Vec<Label> {
+    let place = |row: i32| path.iter().position(|&r| i64::from(r) == i64::from(row));
+    (guesses.iter().zip(parents).zip(odds))
+        .filter_map(|((&t, &p), o)| {
+            let at = place(p)?;
+            Some(Label {
+                position: at.min(POSITIONS - 1),
+                feature: o.feature,
+                accepted: picked.get(at)? == &t,
+                cap: o.cap,
+            })
+        })
+        .collect()
 }
 
 /// The tokens a check of the first `k` guesses emits on average when guess i is kept with chance
@@ -698,6 +984,9 @@ pub(crate) fn chained(conf: &[f32], scale: f64, k: usize) -> f64 {
 pub(crate) struct Costs {
     /// (mean ns, samples).
     t: [[(f64, u32); BUCKETS]; BUCKETS],
+    /// The draft model's passes before a step, by the sequences it drafted for: (mean ns,
+    /// samples). Only [`Costs::buy`] prices them; [`Costs::pick`]'s check buckets hold them.
+    d: [(f64, u32); BUCKETS],
     /// Tests' fixed tables ignore the CPU's real step times.
     #[cfg(test)]
     frozen: bool,
@@ -720,6 +1009,126 @@ impl Costs {
         *mean += (ns as f64 - *mean) * (1.0 / f64::from(*n)).max(COST_WEIGHT);
     }
 
+    /// Records the draft model's passes for `seqs` sequences before a step, which took `ns`; 0
+    /// sequences or ns is no measurement.
+    pub(crate) fn record_draft(&mut self, seqs: usize, ns: u64) {
+        #[cfg(test)]
+        if self.frozen {
+            return;
+        }
+        if seqs == 0 || ns == 0 {
+            return;
+        }
+        let (mean, n) = &mut self.d[bucket(seqs)];
+        *n = n.saturating_add(1);
+        *mean += (ns as f64 - *mean) * (1.0 / f64::from(*n)).max(COST_WEIGHT);
+    }
+
+    /// The draft model's passes for `seqs` sequences: their bucket's measured ns, else the
+    /// largest measured smaller bucket's scaled to `seqs` (a pass a sequence, as without a
+    /// batched draft), else 0: unmeasured, so the drafts run and measure it.
+    pub(crate) fn draft_ns(&self, seqs: usize) -> f64 {
+        if seqs == 0 {
+            return 0.0;
+        }
+        let b = bucket(seqs);
+        if self.d[b].1 >= MIN_SAMPLES {
+            return self.d[b].0;
+        }
+        let top = |b: usize| f64::from(1u32 << (b - 1));
+        (1..b)
+            .rev()
+            .find(|&x| self.d[x].1 >= MIN_SAMPLES)
+            .map_or(0.0, |x| self.d[x].0 * seqs as f64 / top(x))
+    }
+
+    /// The guessed rows each of `seqs` sequences checks in a step of `decode` decoding sequences
+    /// beside `guessed` rows already planned, whose guesses emit `gain` tokens beyond one a
+    /// sequence: one pool for every sequence's `rows`, taken best path chance first (a sequence's
+    /// guesses in order, the shallower on a tie), the prefix whose step emits the most expected
+    /// tokens per measured ns, the shorter on a tie. Each sequence that checks pays the draft
+    /// model's pass where `budget.drafts` says so ([`Costs::draft_ns`]), so no check is planned
+    /// whose rows are worth less than its drafts. Within `budget`, and beside another decoding
+    /// sequence within [`STEP_CAP`] times a plain step's time: a check slows every row of its
+    /// step. None when the step without them is unmeasured. Exploring, the longest prefix whose
+    /// bucket is unmeasured, if any, so every bucket gets measured.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn buy(
+        &self,
+        decode: usize,
+        guessed: usize,
+        gain: f64,
+        rows: &mut [Row],
+        seqs: usize,
+        budget: Budget,
+        explore: bool,
+    ) -> Vec<usize> {
+        rows.sort_by(|a, b| {
+            (b.p.total_cmp(&a.p))
+                .then(a.depth.cmp(&b.depth))
+                .then(a.seq.cmp(&b.seq))
+        });
+        // The rows the pool may take, in order: a sequence's guesses one after another (a guess
+        // whose parent the budget left out goes too), within the budget.
+        let (mut took, mut barred) = (vec![0; seqs], vec![false; seqs]);
+        let (mut order, mut checking) = (Vec::new(), 0);
+        for r in rows.iter() {
+            if order.len() == budget.rows {
+                break;
+            }
+            if barred[r.seq] || took[r.seq] + 1 != r.depth {
+                barred[r.seq] = true;
+                continue;
+            }
+            if took[r.seq] == 0 {
+                if checking == budget.seqs {
+                    barred[r.seq] = true;
+                    continue;
+                }
+                checking += 1;
+            }
+            took[r.seq] += 1;
+            order.push(*r);
+        }
+        let n = if explore
+            && let Some(n) = (1..=order.len())
+                .rev()
+                .find(|&n| self.get(decode, guessed + n).is_none())
+        {
+            n
+        } else if let Some(ns) = self.get(decode, guessed) {
+            let plain = self.get(decode, 0);
+            let mut tokens = decode as f64 + gain;
+            let (mut best, mut checking) = ((0, tokens / ns), 0);
+            for (i, r) in order.iter().enumerate() {
+                tokens += r.p;
+                checking += usize::from(r.depth == 1);
+                let Some(ns) = self.estimate(decode, guessed + i + 1) else {
+                    continue;
+                };
+                if decode > 1 && plain.is_some_and(|p| ns > STEP_CAP * p) {
+                    break;
+                }
+                let drafts = match budget.drafts {
+                    true => self.draft_ns(checking),
+                    false => 0.0,
+                };
+                let per_ns = tokens / (ns + drafts);
+                if per_ns > best.1 {
+                    best = (i + 1, per_ns);
+                }
+            }
+            best.0
+        } else {
+            0
+        };
+        let mut k = vec![0; seqs];
+        for r in &order[..n] {
+            k[r.seq] += 1;
+        }
+        k
+    }
+
     fn get(&self, decode: usize, guessed: usize) -> Option<f64> {
         let (mean, n) = self.t[bucket(decode)][bucket(guessed)];
         (n >= MIN_SAMPLES).then_some(mean)
@@ -727,7 +1136,7 @@ impl Costs {
 
     /// [`Costs::get`], else for an unmeasured bucket between two measured ones of the same decode
     /// bucket, their ns interpolated linearly at `guessed` rows; never past the largest measured.
-    // A bucket stands at its top row count (0, 1, 2, 4, 8, 16, 32), as `fixed` prices it: a check
+    // A bucket stands at its top row count (0, 1, 2, 4, 8, 16, 32, 64), as `fixed` prices it: a check
     // at the drafter's cap sits at or near its bucket's top (7 guesses read as 8).
     fn estimate(&self, decode: usize, guessed: usize) -> Option<f64> {
         if let Some(ns) = self.get(decode, guessed) {
@@ -792,6 +1201,16 @@ impl Costs {
             }
         }
         best.0
+    }
+
+    /// This table with the draft model's passes for n sequences at `ns(n)`, at each bucket's
+    /// largest count (tests).
+    #[cfg(test)]
+    pub(crate) fn with_drafts(mut self, ns: impl Fn(usize) -> f64) -> Costs {
+        for (b, cell) in self.d.iter_mut().enumerate().skip(1) {
+            *cell = (ns(1 << (b - 1)), MIN_SAMPLES);
+        }
+        self
     }
 
     /// The (mean ns, samples) of a bucket (tests).
@@ -894,10 +1313,79 @@ mod tests {
 
     #[test]
     fn buckets_double() {
-        let b: Vec<usize> = [0, 1, 2, 3, 4, 5, 8, 9, 16, 17, 64].map(bucket).into();
-        assert_eq!(b, [0, 1, 2, 3, 3, 4, 4, 5, 5, 6, 6]);
+        let b: Vec<usize> = [0, 1, 2, 3, 4, 5, 8, 9, 16, 17, 32, 33, 64, 128]
+            .map(bucket)
+            .into();
+        assert_eq!(b, [0, 1, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 7]);
         assert!((expected(0.5, 2) - 1.75).abs() < 1e-12);
         assert_eq!(expected(0.0, 8), 1.0);
+    }
+    /// A tree's rows by chance capped by their parent's, the earlier first among equal ones; a
+    /// cut keeps them in preorder with their parents renumbered, and drops a row cut off its parent.
+    #[test]
+    fn a_tree_cut_to_its_likeliest_rows() {
+        // Rows 1..=5 in preorder: 1 <- 0, 2 <- 1, 3 <- 1, 4 <- 0, 5 <- 4. Row 3 claims more than
+        // its parent, row 5 a NaN.
+        let parents = [0, 1, 1, 0, 4];
+        let odds = [0.6, 0.5, 0.9, 0.3, f32::NAN].map(|chance| RowOdds {
+            chance,
+            feature: chance,
+            cap: 1.0,
+        });
+        let order = tree_order(&parents, &odds);
+        assert_eq!(order, [(0, 0.6), (2, 0.6), (1, 0.5), (3, 0.3), (4, 0.0)]);
+        let tokens = vec![11, 12, 13, 14, 15];
+        let cut = |k: usize| {
+            let (mut t, mut p, mut o) = (tokens.clone(), parents.to_vec(), odds.to_vec());
+            let n = cut_tree(&mut t, &mut p, &mut o, &order[..k]);
+            assert_eq!((n, t.len(), p.len(), o.len()), (k, k, k, k));
+            (t, p, o)
+        };
+        let rows = |k| {
+            let (t, p, _) = cut(k);
+            (t, p)
+        };
+        assert_eq!(rows(0), (vec![], vec![]));
+        assert_eq!(rows(2), (vec![11, 13], vec![0, 1]));
+        assert_eq!(cut(2).2, [odds[0], odds[2]]);
+        assert_eq!(rows(4), (vec![11, 12, 13, 14], vec![0, 1, 1, 0]));
+        assert_eq!(rows(5), (tokens.clone(), parents.to_vec()));
+        // Row 5 kept without its parent goes.
+        let (mut t, mut p, mut o) = (tokens.clone(), parents.to_vec(), odds.to_vec());
+        assert_eq!(cut_tree(&mut t, &mut p, &mut o, &[(0, 1.0), (4, 1.0)]), 1);
+        assert_eq!((t, p, o.len()), (vec![11], vec![0], 1));
+    }
+
+    /// A walk that kept rows 0, 1, 3 of the tree 1 <- 0, 2 <- 0, 3 <- 1, 4 <- 1, 5 <- 3, 6 <- 2,
+    /// selecting tokens 11, 13, 99 there: rows under the path are labeled (row 6, under row 2 off
+    /// it, is not), each kept where its parent's selection is its token, at its parent's place.
+    #[test]
+    fn a_walk_labels_the_rows_under_its_path() {
+        let guesses = [11, 12, 13, 14, 15, 16];
+        let parents = [0, 0, 1, 1, 3, 2];
+        let odds: Vec<RowOdds> = (0..6)
+            .map(|i| RowOdds {
+                chance: 0.5,
+                feature: i as f32,
+                cap: 1.0 - i as f32 / 10.0,
+            })
+            .collect();
+        let labels = tree_labels(&guesses, &parents, &odds, &[0, 1, 3], &[11, 13, 99]);
+        let got: Vec<_> = labels
+            .iter()
+            .map(|l| (l.feature, l.position, l.accepted))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (0.0, 0, true),
+                (1.0, 0, false),
+                (2.0, 1, true),
+                (3.0, 1, false),
+                (4.0, 2, false)
+            ]
+        );
+        assert_eq!(labels[2].cap, 0.8);
     }
 
     /// k maximises the step's expected tokens per ns: none when a check costs more than its rows
@@ -953,6 +1441,103 @@ mod tests {
             h.scored(&[0.75, 0.75]);
         }
         assert!((h.calibration() - 0.5 / 0.75).abs() < 1e-12);
+    }
+
+    /// Each of `accept`'s sequences' first `max` guesses, kept at its acceptance.
+    fn chains(accept: &[f64], max: usize) -> Vec<Row> {
+        let mut rows = Vec::new();
+        for (seq, &a) in accept.iter().enumerate() {
+            rows.extend((1..=max).map(|depth| Row {
+                seq,
+                depth,
+                p: a.powi(depth as i32),
+            }));
+        }
+        rows
+    }
+
+    const ALL: Budget = Budget {
+        rows: 16,
+        seqs: 16,
+        drafts: false,
+    };
+
+    /// One sequence's pool, no draft to price, is [`Costs::pick`]'s check, exploring or not.
+    #[test]
+    fn one_sequences_pool_is_its_pick() {
+        let tables = [
+            Costs::fixed(|d, g| (d + g) as f64),
+            Costs::fixed(|d, g| 100.0 + (d + g) as f64),
+            Costs::fixed(|d, g| 1.0 + 0.25 * (d + g) as f64),
+            Costs::default(),
+        ];
+        for (t, c) in tables.iter().enumerate() {
+            for decode in [1, 4] {
+                for a in [0.0, 0.1, 0.5, 0.6, 0.9, 0.95, 1.0] {
+                    for explore in [false, true] {
+                        let pick = c.pick(decode, 0, 0.0, a, 8, explore);
+                        let k = c.buy(decode, 0, 0.0, &mut chains(&[a], 8), 1, ALL, explore);
+                        assert_eq!(k, [pick], "table {t} decode {decode} a {a} {explore}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The pool takes the likeliest rows first across sequences, whatever their order: two
+    /// confident sequences check four guesses each where a guessed row costs 0.4 of a decode row,
+    /// and one at 0.1 none; four rows go to the surest sequence, one checking sequence is it.
+    #[test]
+    fn the_pool_takes_the_likeliest_rows_across_sequences() {
+        let c = Costs::fixed(|d, g| 1.0 + 0.25 * d as f64 + 0.1 * g as f64);
+        let accept = [0.8, 0.95, 0.1];
+        let buy = |budget| c.buy(4, 0, 0.0, &mut chains(&accept, 4), 3, budget, false);
+        assert_eq!(buy(ALL), [4, 4, 0]);
+        assert_eq!(buy(Budget { rows: 4, ..ALL }), [0, 4, 0]);
+        assert_eq!(buy(Budget { seqs: 1, ..ALL }), [0, 4, 0]);
+    }
+
+    /// A sequence drafts only where its rows also pay for the draft model's pass: rows that pay
+    /// on the step's time alone buy nothing once a pass costs more than they gain. A spent pass,
+    /// or an unmeasured one, costs nothing, so the drafts run and measure it.
+    #[test]
+    fn a_draft_pays_for_itself() {
+        let cuda = Costs::fixed(|d, g| 1.0 + 0.25 * (d + g) as f64);
+        let drafts = Budget {
+            drafts: true,
+            ..ALL
+        };
+        let buy = |c: &Costs, budget| c.buy(1, 0, 0.0, &mut chains(&[0.95], 8), 1, budget, false);
+        assert_eq!(buy(&cuda, drafts), [8]);
+        let dear = cuda.clone().with_drafts(|n| 10.0 * n as f64);
+        assert_eq!(buy(&dear, drafts), [0]);
+        assert_eq!(buy(&dear, ALL), [8]);
+        assert_eq!(buy(&cuda.clone().with_drafts(|n| n as f64), drafts), [8]);
+        // A bucket unmeasured: the largest smaller measured one's, a pass a sequence.
+        let mut c = Costs::default();
+        assert_eq!(c.draft_ns(3), 0.0);
+        for _ in 0..MIN_SAMPLES {
+            c.record_draft(1, 2);
+            c.record_draft(0, 50);
+        }
+        assert_eq!(
+            (c.draft_ns(0), c.draft_ns(1), c.draft_ns(3)),
+            (0.0, 2.0, 6.0)
+        );
+        for _ in 0..MIN_SAMPLES {
+            c.record_draft(4, 5);
+        }
+        assert_eq!((c.draft_ns(4), c.draft_ns(8)), (5.0, 10.0));
+    }
+
+    /// Beside another decoding sequence, checks stretch a step at most [`STEP_CAP`] times a plain
+    /// one; alone, the sequence's own pick stands.
+    #[test]
+    fn checks_stretch_a_shared_step_at_most_twice() {
+        let c = Costs::fixed(|d, g| (10 * d + 3 * g) as f64);
+        assert_eq!(c.buy(1, 0, 0.0, &mut chains(&[1.0], 8), 1, ALL, false), [8]);
+        assert_eq!(c.buy(2, 0, 0.0, &mut chains(&[1.0], 8), 1, ALL, false), [4]);
+        assert_eq!(c.pick(2, 0, 0.0, 1.0, 8, false), 8);
     }
 
     /// With only plain steps and full checks measured, a short check is priced between them, so

@@ -23,14 +23,20 @@
 #include "tests/testdata.h"
 
 using dtypes = uint32_t;  // a set: bit t for larch_dtype t, bit NUL for a NULL tensor
-constexpr int NUL = LARCH_NVFP4 + 1;
+constexpr int NUL = LARCH_PL_Q8_0 + 1;
 constexpr dtypes F32 = 1u << LARCH_F32, F16 = 1u << LARCH_F16, I32 = 1u << LARCH_I32, OPT = 1u << NUL;
 constexpr dtypes QUANT = 1u << LARCH_NVFP4 | 1u << LARCH_Q2_K | 1u << LARCH_Q3_K | 1u << LARCH_Q4_K | 1u << LARCH_Q5_K | 1u << LARCH_Q6_K | 1u << LARCH_Q8_0 |
                          1u << LARCH_Q4_0 | 1u << LARCH_Q5_0;
 constexpr dtypes I8_QUANT = QUANT & ~(1u << LARCH_Q2_K | 1u << LARCH_NVFP4);  // the quants with an INT8 policy (quant_gemm_i8's, Q3_K)
 constexpr dtypes KV = F16 | 1u << LARCH_Q8_0 | 1u << LARCH_FP8_E4M3;  // the pool dtypes
+// Splash's planes (ABI 12): no backend has kernels for them yet, so a valid call with one in place of a QUANT
+// weight (not a pool) is UNSUPPORTED on every device. They stay out of the dtype product (which keeps its size) and get a pass of
+// their own: each in each argument of the first allowed combination.
+constexpr dtypes PLANES = 1u << LARCH_PL_Q4_K | 1u << LARCH_PL_Q5_K | 1u << LARCH_PL_Q6_K | 1u << LARCH_PL_Q3_K |
+                          1u << LARCH_PL_Q8_0;
 const char* const NAMES[] = {"f32",  "f16",  "bf16", "i32",  "q4_k",     "q5_k",
-                             "q6_k", "q8_0", "q4_0", "q5_0", "fp8_e4m3", "q3_k", "q2_k", "nvfp4", "NULL"};
+                             "q6_k", "q8_0", "q4_0", "q5_0", "fp8_e4m3", "q3_k", "q2_k", "nvfp4",
+                             "pl_q4_k", "pl_q5_k", "pl_q6_k", "pl_q3_k", "pl_q8_0", "NULL"};
 constexpr uint32_t DIM0 = 1, DIM1 = 2, DIM2 = 4, POOL = ~0u;
 
 struct arg {
@@ -72,10 +78,15 @@ static larch_gdn_state gdn_now;
 static bool on_gpu = false;
 // CUDA has Q2_K's embed, dequant and mmvq_id calls (larch.h), so it may not refuse those.
 static bool on_cuda = false;
+// A call with a planes weight: its UNSUPPORTED is the contract's own answer (larch.h), never a lacking entry's, so the
+// lacking wrappers below pass it through and the planes pass reads what the op answered.
+static bool planes_call = false;
 static larch_status lacking_weights(larch_status got, bool may_lack) {
-  return on_gpu && may_lack && got == LARCH_ERR_UNSUPPORTED ? LARCH_OK : got;
+  return on_gpu && !planes_call && may_lack && got == LARCH_ERR_UNSUPPORTED ? LARCH_OK : got;
 }
-static larch_status lacking(larch_status got) { return on_gpu && got == LARCH_ERR_UNSUPPORTED ? LARCH_OK : got; }
+static larch_status lacking(larch_status got) {
+  return on_gpu && !planes_call && got == LARCH_ERR_UNSUPPORTED ? LARCH_OK : got;
+}
 // lacking, on an f16 pool only: an 8-bit pool's UNSUPPORTED on a GPU is the contract's own answer.
 static larch_status lacking_on(const larch_tensor* pool_arg, larch_status got) {
   return pool_arg && pool_arg->dtype == LARCH_F16 ? lacking(got) : got;
@@ -114,6 +125,17 @@ static larch_status attn_rel(larch_stream* s, const larch_tensor* const* t) {
   const larch_status got =
       larch_attn_rel(s, t[0], pool(t[1]), t[2], t[3], t[4], t[5], t[6], t[7], t[8], 2, 0, 0.35f, t[9]);
   return pool_now.dtype == LARCH_F16 ? lacking(got) : got;
+}
+
+// ABI 11: a draft tree's ops, on the same state, and kv_copy on the pool.
+static larch_status gdn_conv_tree(larch_stream* s, const larch_tensor* const* t) {
+  return lacking(larch_gdn_conv_tree(s, t[0], t[1], &gdn_now, t[2], t[3], t[4], t[5], t[6]));
+}
+static larch_status gdn_tree(larch_stream* s, const larch_tensor* const* t) {
+  return lacking(larch_gdn_tree(s, t[0], t[1], t[2], t[3], t[4], 1e-6f, &gdn_now, t[5], t[6], t[7], t[8], t[9]));
+}
+static larch_status kv_copy(larch_stream* s, const larch_tensor* const* t) {
+  return lacking_on(t[2], larch_kv_copy(s, t[0], t[1], pool(t[2])));
 }
 
 static const larch_sample_params SAMPLE = {1.0f, 0, 1.0f, 1};
@@ -160,9 +182,10 @@ static std::vector<op> with_bad_pools(std::vector<op> ops) {
   for (size_t i = 0, n = ops.size(); i < n; ++i) {
     const bool pooled = std::any_of(ops[i].args.begin(), ops[i].args.end(), [](const arg& a) { return a.free == POOL; });
     if (ops[i].bad || !pooled) continue;
-    // The index ops and qsa_select read one head of the pool's rows, of any count: three heads are no fault there.
+    // The index ops and qsa_select read one head of the pool's rows, of any count, and kv_copy ties no tensor to the
+    // pool's heads: three heads are no fault there.
     const bool one_head = ops[i].name.rfind("qsa_write", 0) == 0 || ops[i].name.rfind("qsa_pool", 0) == 0 ||
-                          ops[i].name.rfind("qsa_select", 0) == 0;
+                          ops[i].name.rfind("qsa_select", 0) == 0 || ops[i].name == "kv_copy";
     for (const auto& [what, rule] : rules) {
       if (one_head && std::string(what) == "n_kv_heads 3") continue;
       op o = ops[i];
@@ -443,11 +466,11 @@ static const std::vector<op> OPS = with_bad_pools({
                                                     pool(t[5]), t[6], t[7]));
      }},
     // UNSUPPORTED (no direct path on this backend or for this weight type) answers a valid call
-    // only: a malformed one is INVALID_ARG on every backend.
+    // only: a malformed one is INVALID_ARG on every backend. Planes keep it, as everywhere.
     {"quant_gemm", {{{2, 256}, QUANT}, {{1, 256}, F16}, {{2}, F32 | OPT}, {{1, 2}, F16 | F32}},
      [](larch_stream* s, const larch_tensor* const* t) {
        const larch_status got = larch_quant_gemm(s, t[0], t[1], t[2], t[3]);
-       return got == LARCH_ERR_UNSUPPORTED ? LARCH_OK : got;
+       return got == LARCH_ERR_UNSUPPORTED && !(t[0] && PLANES >> t[0]->dtype & 1) ? LARCH_OK : got;
      }},
     {"dequant", {{{2, 256}, QUANT}, {{2, 256}, F16}},
      [](larch_stream* s, const larch_tensor* const* t) { return larch_dequant(s, t[0], t[1]); }},
@@ -591,6 +614,7 @@ static const std::vector<op> OPS = with_bad_pools({
     {"add, out == a", {{{1, 256}, F32}, {{1, 256}, F16}},
      [](larch_stream* s, const larch_tensor* const* t) { return larch_add(s, t[0], t[1], t[0]); }},
     {"kv_write", {{{1, 1, 32}, F16}, {{1, 1, 32}, F16}, {{1}, I32}, {{1}, KV, 0, POOL}}, kv_write},
+    {"kv_copy", {{{1}, I32}, {{1}, I32, 1}, {{1}, KV, 0, POOL}}, kv_copy},
     {"kv_write, q8_0 pool of head_dim 16", {{{1, 1, 16}, F16}, {{1, 1, 16}, F16}, {{1}, I32}},
      [](larch_stream* s, const larch_tensor* const* t) {
        larch_kv_pool p = pool_now;
@@ -818,6 +842,13 @@ static const std::vector<op> OPS = with_bad_pools({
 static const std::vector<op> GDN_OPS = with_bad_states({
     {"gdn_conv", {{{1, 32}, F16}, {{32, 4}, F32}, {{1}, I32}, {{1}, I32, 1}, {{1}, I32 | OPT, 1}, {{1, 32}, F16}},
      gdn_conv},
+    {"gdn_conv_tree",
+     {{{1, 32}, F16}, {{32, 4}, F32}, {{1}, I32}, {{1}, I32, 1}, {{1}, I32, -1}, {{1}, I32 | OPT, 0}, {{1, 32}, F16}},
+     gdn_conv_tree},
+    {"gdn_tree",
+     {{{1, 32}, F16}, {{1, 2}, F32}, {{1, 2}, F32}, {{2}, F32}, {{2}, F32}, {{1}, I32}, {{1}, I32, 1}, {{1}, I32, -1},
+      {{1}, I32 | OPT, 0}, {{1, 16}, F16}},
+     gdn_tree},
     {"gdn_conv, state NULL", CONV_ARGS,
      [](larch_stream* s, const larch_tensor* const* t) {
        return lacking(larch_gdn_conv(s, t[0], t[1], nullptr, t[2], t[3], t[4], t[5]));
@@ -848,10 +879,11 @@ static const std::vector<op> GDN_OPS = with_bad_states({
 
 // A dense tensor over b; the last dim counts blocks for quant.
 static larch_tensor tensor(larch_buffer* b, int dtype, const std::vector<int64_t>& shape) {
-  const int64_t block = dtype == LARCH_NVFP4                                                ? 64
+  const int64_t block = dtype == LARCH_NVFP4                                                 ? 64
+                        : dtype == LARCH_PL_Q8_0                                               ? 32
                         : (dtype >= LARCH_Q4_K && dtype <= LARCH_Q6_K) || dtype >= LARCH_Q3_K ? 256
-                        : dtype >= LARCH_Q8_0 && dtype <= LARCH_FP8_E4M3              ? 32
-                                                                                        : 1;
+                        : dtype >= LARCH_Q8_0 && dtype <= LARCH_FP8_E4M3                      ? 32
+                                                                                                : 1;
   larch_tensor t = {b, 0, larch_dtype(dtype), uint32_t(shape.size()), {}, {}};
   for (int64_t d = int64_t(shape.size()) - 1, stride = 1; d >= 0; --d) {
     t.shape[d] = shape[size_t(d)];
@@ -930,10 +962,12 @@ static int check(larch_device* dev, larch_stream* s, const op& o, bool dtypes) {
   std::vector<const larch_tensor*> p(n);
   int wrong = 0;
   const auto call = [&](const std::vector<int>& pick) {
-    bool allowed = true, eight_bit = false, may_lack = false;
+    bool allowed = true, eight_bit = false, may_lack = false, planes = false;
     std::string combo;
     for (size_t i = 0; i < n; ++i) {
-      allowed = allowed && (o.args[i].allowed >> pick[i] & 1);
+      const bool plane = (PLANES >> pick[i] & 1) && (o.args[i].allowed & QUANT) && o.args[i].free != POOL;
+      planes = planes || plane;
+      allowed = allowed && (plane || (o.args[i].allowed >> pick[i] & 1));
       eight_bit = eight_bit || (o.args[i].free == POOL && pick[i] != LARCH_F16);
       const bool q2_kernel = on_cuda && (o.name.starts_with("embed") || o.name.starts_with("dequant") ||
                                          o.name.starts_with("mmvq_id"));
@@ -946,11 +980,14 @@ static int check(larch_device* dev, larch_stream* s, const op& o, bool dtypes) {
     // an 8-bit pool must be refused, never run.
     // ponytail: GPU pages are f16 only; when a GPU backend gains 8-bit pages (v20-21), check its output against
     // the CPU reference's here instead.
-    const larch_status want =
-        !allowed ? LARCH_ERR_INVALID_ARG : on_gpu && eight_bit ? LARCH_ERR_UNSUPPORTED : LARCH_OK;
+    const larch_status want = !allowed                    ? LARCH_ERR_INVALID_ARG
+                              : planes || (on_gpu && eight_bit) ? LARCH_ERR_UNSUPPORTED
+                                                                : LARCH_OK;
     // A GPU backend without Q3_K kernels refuses a valid Q3_K call as it does a lacking entry (vv_ops::no_weights), and
     // one without a Q2_K kernel for the op a valid Q2_K call.
-    const larch_status got = lacking_weights(o.run(s, p.data()), allowed && may_lack);
+    planes_call = planes;
+    const larch_status got = lacking_weights(o.run(s, p.data()), allowed && may_lack && !planes);
+    planes_call = false;
     if (got != want && ++wrong <= 5)
       std::fprintf(stderr, "%s(%s): got %d, want %d (%s)\n", o.name.c_str(), combo.c_str(), got, want,
                    got == LARCH_OK ? "accepted" : larch_last_error(dev));
@@ -962,7 +999,8 @@ static int check(larch_device* dev, larch_stream* s, const op& o, bool dtypes) {
   std::vector<std::vector<int>> all(n), choice(n);
   uint64_t combos = 1;
   for (size_t i = 0; i < n; ++i) {
-    for (int d = 0; d <= (o.args[i].allowed & OPT ? NUL : NUL - 1); ++d) all[i].push_back(d);
+    for (int d = 0; d <= (o.args[i].allowed & OPT ? NUL : NUL - 1); ++d)
+      if (!(PLANES >> d & 1)) all[i].push_back(d);
     combos *= all[i].size();
   }
   const bool wide = combos > 1771561;
@@ -983,6 +1021,14 @@ static int check(larch_device* dev, larch_stream* s, const op& o, bool dtypes) {
   for (size_t i = 0; i < n && dtypes && wide && !o.bad; ++i)
     for (const int d : all[i])
       if (!(o.args[i].allowed >> d & 1)) {
+        for (size_t j = 0; j < n; ++j) pick[j] = std::countr_zero(o.args[j].allowed);
+        pick[i] = d;
+        call(pick);
+      }
+  // The planes in each argument of the first allowed combination: UNSUPPORTED in a QUANT weight, else INVALID_ARG.
+  for (size_t i = 0; i < n && dtypes && !o.bad; ++i)
+    for (int d = 0; d < NUL; ++d)
+      if (PLANES >> d & 1) {
         for (size_t j = 0; j < n; ++j) pick[j] = std::countr_zero(o.args[j].allowed);
         pick[i] = d;
         call(pick);

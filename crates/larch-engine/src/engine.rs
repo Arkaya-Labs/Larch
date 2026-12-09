@@ -36,11 +36,11 @@ use crate::fit::{
     mixed_reserve, mtp_bytes, serving_scratch,
 };
 use crate::guard::{Guard, Target};
-use crate::guess::{Draft, DraftStep, drafted};
-use crate::sample::{CANDIDATES, Row, check, top};
+use crate::guess::{Draft, DraftStep, draft_blocks, drafted};
+use crate::sample::{CANDIDATES, Row, check, keyed, top};
 use crate::sched::{
     BLOCK_TOKENS, Denied, Limits, Logit, PinnedChain, Policy, Sampled, Scheduler, Seq, StepPlan,
-    Suspended, TAP_SEATS, unnamed_file,
+    Suspended, TAP_SEATS, Unguessed, unnamed_file,
 };
 use crate::suffix::SuffixDrafter;
 use crate::{
@@ -55,46 +55,62 @@ use sha2::{Digest, Sha256};
 const GUESS_SPLITS: u32 = 16;
 
 /// The most guesses a check of a load with `opts` tries: `drafted` (the drafter's, see
-/// [`crate::guess::drafted`]), else `guesses`; a `recurrent` model's check holds at most
-/// [`Transformer::CHECK_ROWS`] rows.
-pub(crate) fn guess_count(opts: &EngineOptions, drafted: Option<u32>, recurrent: bool) -> u32 {
+/// [`crate::guess::drafted`]), else `guesses`, at most `most` ([`check_most`]).
+pub(crate) fn guess_count(opts: &EngineOptions, drafted: Option<u32>, most: u32) -> u32 {
     let n = match drafted {
         Some(d) => d,
         None => opts.guesses,
     };
-    let spares = match recurrent {
-        false => MAX_GUESSES,
-        true => Transformer::CHECK_ROWS - 1,
-    };
-    n.min(MAX_GUESSES).min(spares)
+    n.min(MAX_GUESSES).min(most)
+}
+
+/// The most guesses a check of `model` holds: a recurrent model's check holds at most
+/// [`Transformer::CHECK_ROWS`] rows, or [`Transformer::FOLD_ROWS`] where its checks fold.
+fn check_most(model: &dyn Model) -> u32 {
+    match (model.state_slots() > 0, model.tree_checks()) {
+        (false, _) => MAX_GUESSES,
+        (true, true) => Transformer::FOLD_ROWS - 1,
+        (true, false) => Transformer::CHECK_ROWS - 1,
+    }
 }
 
 /// The check-step graph slots a load with `opts` reserves ([`guess_count`] and one), its drafter
 /// DFlash with `block` rows or else the MTP block or plain guesses; 0 when it does not guess.
-/// [`state_spares`] of it are the spare states a recurrent model asks for.
+/// [`state_spares`] of it are the spare states a recurrent model asks for. Sized before the load
+/// knows whether its checks fold, as an unfolded recurrent model's: a folding check takes no spare,
+/// and no backend that folds captures check graphs (CPU, and Metal, which runs checks eager).
 pub(crate) fn check_spares(opts: &EngineOptions, block: Option<u32>) -> u32 {
     if !opts.guessing() {
         return 0;
     }
     let drafted = (block.is_some() || opts.mtp()).then(|| drafted(opts.drafter_guesses, block));
-    (guess_count(opts, drafted, true) + 1).min(Transformer::CHECK_ROWS)
+    (guess_count(opts, drafted, Transformer::CHECK_ROWS - 1) + 1).min(Transformer::CHECK_ROWS)
 }
 
 /// The spare states a recurrent load with `checks` [`check_spares`] asks for: one for each of its
 /// `chats` guessing chats, the sequences a step may check ([`EngineOptions::guess_chats`]), as a
-/// check snapshots into one whatever its rows; the model holds at most
-/// [`Transformer::CHECK_SLOTS`].
+/// check snapshots into one whatever its rows; none where it does not guess. The model holds at
+/// most [`Transformer::CHECK_SLOTS`].
 pub(crate) fn state_spares(checks: u32, chats: u32) -> u32 {
-    checks.min(chats)
+    if checks == 0 { 0 } else { chats }
 }
 
-/// [`guess_count`] for a loaded model.
-fn guess_max(opts: &EngineOptions, loaded: &Loaded) -> usize {
-    let drafted = loaded
-        .draft
-        .as_ref()
-        .map(|d| d.guesses(opts.drafter_guesses));
-    guess_count(opts, drafted, loaded.model.state_slots() > 0) as usize
+/// [`guess_count`] for a loaded model whose checks may be draft trees where `trees`.
+fn guess_max(opts: &EngineOptions, loaded: &Loaded, trees: bool) -> usize {
+    let asked = opts.drafter_guesses;
+    let drafted = (loaded.draft.as_ref()).map(|d| match trees {
+        true => d.tree_guesses(asked),
+        false => d.guesses(asked),
+    });
+    guess_count(opts, drafted, check_most(loaded.model.as_ref())) as usize
+}
+
+/// Whether a loaded model takes draft trees ([`StepBatch::tree_mask`]): a recurrent one only
+/// where its checks fold ([`Model::tree_checks`]), and none that reads host rows a token's
+/// ancestors would change (Qwen 4's n-gram context and pooled positions).
+fn takes_trees(model: &dyn Model) -> bool {
+    let host_rows = model.context_tokens() > 0 || model.pool_block() > 0;
+    (model.state_slots() == 0 || model.tree_checks()) && !host_rows
 }
 
 /// Recent tokens the repetition penalty looks at (llama.cpp's `penalty_last_n`).
@@ -126,16 +142,35 @@ fn decodes_as_check(
 }
 
 /// LARCH_VERIFY_TIME=1: each pure decode or check step prints its rows, chats, checking chats,
-/// guessed rows, whether it ran the check kernels, its wall and GPU time and the last one-row
-/// plain step's wall time (`larch_verify_time,...` on stderr), so a run reads a check step's cost
-/// in plain steps; and each step that may guess, the guess counters so far and its draft forward's
-/// time (`larch_guesses,...`).
-fn verify_time_on() -> bool {
+/// guessed rows, whether it ran the check kernels, its wall and GPU time, the last one-row plain
+/// step's wall time, the KV positions its rows read, and the draft model's passes before it and
+/// the drafts' time, outside the wall time (`larch_verify_time,...` on stderr), so a run reads a
+/// check step's cost in plain steps and by context length; and each step with decode
+/// rows, the guess counters so far, its draft forward's time and, by why, the decode rows so far
+/// that checked no guess (`larch_guesses,...`, `unguessed=prompt:N;off:N;...`), and with the
+/// proposal board on, its host drafts' check rounds and its tables' calibration
+/// (`larch_board,host_rounds=N,greedy=own:labels:mean estimate:kept rate:worst tenth's
+/// gap;history:...,sampled=...`).
+pub(crate) fn verify_time_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARCH_VERIFY_TIME").is_ok_and(|v| v == "1"))
 }
 
-fn verify_time(plan: &StepPlan, check: bool, wall_ns: u64, gpu_ns: Option<u64>) {
+/// LARCH_VERIFY_TIME=1: marks where each phase of a step begins (`larch_phase,<phase>,<us>` on stderr, us since
+/// the first mark): `sched` (planning, the draft model's passes within it), `prep` (KV moves, state copies and
+/// loads, check starts), `exec` (the step's kernels: the `larch_verify_time` line's wall) and `post` (reading the
+/// step's results and the engine loop up to the next mark). The next `sched`, or `idle` (waiting for a request),
+/// ends the step. So a step's wall time adds up by phase, and with LARCH_METAL_PROFILE_LOG=1 each `larch_disp`
+/// line falls in the phase that ran it.
+fn phase_mark(phase: &str) {
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    if verify_time_on() {
+        let us = EPOCH.get_or_init(Instant::now).elapsed().as_micros();
+        eprintln!("larch_phase,{phase},{us}");
+    }
+}
+
+fn verify_time(plan: &StepPlan, check: bool, wall_ns: u64, gpu_ns: Option<u64>, kv: u64) {
     static PLAIN1: AtomicU64 = AtomicU64::new(0);
     if !verify_time_on() || !(plan.prefill.is_empty() || plan.guessed > 0) {
         return;
@@ -145,7 +180,7 @@ fn verify_time(plan: &StepPlan, check: bool, wall_ns: u64, gpu_ns: Option<u64>) 
         PLAIN1.store(wall_ns, Ordering::Relaxed);
     }
     eprintln!(
-        "larch_verify_time,rows={rows},chats={},checks={},guessed={},check={},wall_us={},gpu_us={},plain1_us={}",
+        "larch_verify_time,rows={rows},chats={},checks={},guessed={},check={},wall_us={},gpu_us={},plain1_us={},kv={kv},drafts={},draft_us={}",
         plan.decode.len() + plan.prefill.len(),
         // A step that checks feeds no prompt: its prefill rows are its checks.
         if plan.guessed > 0 {
@@ -157,7 +192,9 @@ fn verify_time(plan: &StepPlan, check: bool, wall_ns: u64, gpu_ns: Option<u64>) 
         u8::from(check),
         wall_ns / 1000,
         gpu_ns.map_or(-1, |n| (n / 1000) as i64),
-        PLAIN1.load(Ordering::Relaxed) / 1000
+        PLAIN1.load(Ordering::Relaxed) / 1000,
+        plan.drafts,
+        plan.draft_ns / 1000
     );
 }
 
@@ -488,7 +525,8 @@ impl Dims {
             + self.seqs * (self.max_blocks + 5)
             + logit_rows * (1 + PENALTY_WINDOW)
             + scores
-            + self.tap_seats;
+            + self.tap_seats
+            + TREE_INTS * self.rows;
         [
             ints,
             logit_rows * self.vocab,
@@ -497,6 +535,11 @@ impl Dims {
         .map(|n| (n * 4).max(4) as u64)
     }
 }
+
+/// The ints a step's input takes per row for its draft trees: a check row's
+/// [`StepBatch::tree_mask`] entry, then two a moved row for the kept branches' KV moves after the
+/// step ([`Engine::move_tree_kv`]).
+const TREE_INTS: usize = 3;
 
 /// Router deltas, their version and the caller waiting for them.
 type Swap = (
@@ -992,11 +1035,12 @@ pub(crate) fn kv_dtype(s: &Stream, want: DType, c: &ModelConfig) -> Result<DType
     }
 }
 
-/// The plan's `mapped` (`fit::headroom`): on Metal the weights the file's wrap (`file_mapped`),
-/// with or without expert layers in host memory (`fit::host_layers_mapped`); elsewhere no expert
-/// layer in host memory (`host_layers`, None for a load without that ledger). A Metal load whose
-/// wraps failed, or whose host embedding's table had no tensor on one side, uploaded a copy, which
-/// the OS cannot drop as it can a file's pages: it takes the copied weights' headroom.
+/// The plan's `mapped` (`fit::headroom`): on Metal the weights the file's wrap (`file_mapped`), or
+/// the routed experts the loader rewrote into planes (`Model::expert_planes`), with or without
+/// expert layers in host memory (`fit::host_layers_mapped`); elsewhere no expert layer in host
+/// memory (`host_layers`, None for a load without that ledger). A Metal load whose wraps failed,
+/// or whose host embedding's table had no tensor on one side, uploaded a copy, which the OS cannot
+/// drop as it can a file's pages: it takes the copied weights' headroom.
 fn weights_mapped(
     backend: larch_kernels::Backend,
     host_layers: Option<u32>,
@@ -2036,7 +2080,7 @@ impl Loaded {
         // The drafter's weights count as the model's: in what the load took.
         let drafter = match &opts.drafter {
             Some(path) if !opts.mtp() => {
-                let d = DflashDrafter::load(path, dev, s)?;
+                let d = DflashDrafter::load_for(path, dev, s, draft_blocks(draft_seats))?;
                 let lends = partial
                     .model
                     .as_ref()
@@ -2070,7 +2114,10 @@ impl Loaded {
             weights
                 .as_ref()
                 .map(|w| w.host_layers.load(Ordering::Relaxed)),
-            partial.model.as_ref().is_some_and(|m| m.file_mapped()),
+            partial
+                .model
+                .as_ref()
+                .is_some_and(|m| m.file_mapped() || m.expert_planes()),
         );
         let (stream_want, stream_rows) = partial
             .model
@@ -2738,8 +2785,12 @@ impl Engine {
         e.sched
             .pace_decode(backend == Backend::Metal, e.opts.decode_share);
         e.sched.pin_mark = e.opts.pin_mark.unwrap_or(crate::sched::PIN_MARK);
-        e.sched.guess_max = guess_max(&e.opts, e.loaded.as_ref().expect("loaded engine"));
+        let loaded = e.loaded.as_ref().expect("loaded engine");
+        e.sched.allow_trees(takes_trees(&*loaded.model));
+        e.sched.guess_max = guess_max(&e.opts, loaded, e.sched.trees);
         e.sched.guess_chats = e.loaded.as_ref().expect("loaded engine").guess_chats as usize;
+        e.sched.fast_checks =
+            backend == Backend::Metal && !larch_model::exact_checks(KBackend::Metal);
         e.sched.configure_prefix_cache(if cache_compatible {
             e.opts.prefix_cache_blocks
         } else {
@@ -2892,6 +2943,7 @@ impl Engine {
         {
             self.settle_pages()?;
             self.sh.watch.idle();
+            phase_mark("idle");
             let message = self
                 .sh
                 .inbox
@@ -4392,8 +4444,11 @@ impl Engine {
                     .ok()
                     .and_then(|p| host_available(&p)),
             );
-            self.sched.guess_max = guess_max(&opts, &loaded);
+            self.sched.allow_trees(takes_trees(&*loaded.model));
+            self.sched.guess_max = guess_max(&opts, &loaded, self.sched.trees);
             self.sched.guess_chats = loaded.guess_chats as usize;
+            self.sched.fast_checks = loaded.info.caps.backend == Backend::Metal
+                && !larch_model::exact_checks(KBackend::Metal);
             self.sched.configure_prefix_cache(if cache_compatible {
                 opts.prefix_cache_blocks
             } else {
@@ -5189,6 +5244,7 @@ impl Engine {
             self.sh.watch.begin(self.sh.now());
         }
         self.ab_boundary();
+        phase_mark("sched");
         let start = self.sh.now();
         // What the unit cache holds, for the plan's image rules (`Scheduler::image_chunk`).
         match self.loaded.as_ref().and_then(|l| l.vision.as_ref()) {
@@ -5223,6 +5279,7 @@ impl Engine {
                     s: &self.s,
                     model: &*loaded.model,
                     err: None,
+                    ahead: Default::default(),
                 };
                 let plan = self.sched.schedule_with(&lim, start, Some(&mut d));
                 if let Some(e) = d.err {
@@ -5232,6 +5289,7 @@ impl Engine {
             }
             None => self.sched.schedule_with(&lim, start, None),
         };
+        phase_mark("prep");
         self.watch_pressure(&plan, start);
         // The plan's reclaims reach the ring before anything below can fail, so no span ever names
         // a ReclaimEvent that was not written.
@@ -5290,12 +5348,26 @@ impl Engine {
                     continue;
                 }
                 let slot = r.state_slot.expect("a running sequence");
-                match loaded.model.begin_check(&self.s, slot, len as u32) {
+                let treed = !r.tree.is_empty();
+                let begun = match treed {
+                    false => loaded.model.begin_check(&self.s, slot, len as u32),
+                    true => {
+                        let parents: Vec<i32> = std::iter::once(-1).chain(r.tree.clone()).collect();
+                        loaded.model.begin_tree_check(&self.s, slot, &parents)
+                    }
+                };
+                match begun {
                     Ok(()) => {
                         self.sched.checkable = Some(true);
                         checks.push((id, slot));
                     }
-                    Err(KError::Unsupported) => self.sched.uncheck(&mut plan, id),
+                    Err(KError::Unsupported) => {
+                        // A model that refuses a tree checks chains from now on.
+                        if treed {
+                            self.sched.trees = false;
+                        }
+                        self.sched.uncheck(&mut plan, id)
+                    }
                     Err(e) => return Err(e),
                 }
             }
@@ -5332,6 +5404,9 @@ impl Engine {
         }
         let before = (self.sched.guess_max > 0).then(|| self.sh.now());
         let as_check = self.decodes_as_check(&plan);
+        let treed =
+            (plan.prefill.iter()).any(|p| self.sched.req(p.0).is_some_and(|r| !r.tree.is_empty()));
+        phase_mark("exec");
         let wall = Instant::now();
         let ran = match self.execute(&plan) {
             // A backend without the check kernels: the model refused the step before any op, so
@@ -5352,37 +5427,61 @@ impl Engine {
                 for id in ids {
                     self.sched.uncheck(&mut plan, id);
                 }
-                self.sched.checkable = Some(false);
+                // A backend without the tree entries checks chains from now on; one without
+                // checks at all never guesses again.
+                match treed {
+                    true => self.sched.trees = false,
+                    false => self.sched.checkable = Some(false),
+                }
                 self.sched.logits(&plan, &mut loaded.staging.rows);
                 self.execute(&plan)
             }
             r => r,
         };
         let (gpu_ns, kv_tokens, replayed, captured) = ran?;
+        phase_mark("post");
         if self.failed() {
             return Ok(());
         }
         let check = plan.guessed > 0 || self.decodes_as_check(&plan);
-        verify_time(&plan, check, wall.elapsed().as_nanos() as u64, gpu_ns);
+        verify_time(
+            &plan,
+            check,
+            wall.elapsed().as_nanos() as u64,
+            gpu_ns,
+            kv_tokens,
+        );
         // A plain decode step or a check step (which feeds no prompt) prices the next checks; a
         // backend without GPU timing gives the step's own time.
         if let Some(before) = before
             && prices_checks(&plan, captured)
         {
             let ns = gpu_ns.unwrap_or_else(|| self.sh.now().saturating_sub(before));
-            // A check's draft forward ran during scheduling, outside `before` and `gpu_ns`.
-            let draft = if plan.guessed > 0 { plan.draft_ns } else { 0 };
+            // A check's draft forward ran during scheduling, outside `before` and `gpu_ns`: the
+            // check steps' cost holds it, or a pooled load prices it on its own.
+            let draft = match plan.guessed > 0 && !self.sched.pool_guesses {
+                true => plan.draft_ns,
+                false => 0,
+            };
             let rows = plan.decode.len() + plan.prefill.len();
             self.sched.costs.record(rows, plan.guessed, ns + draft);
+        }
+        if self.sched.pool_guesses {
+            (self.sched.costs).record_draft(plan.drafts, plan.draft_ns);
         }
         if self.sched.tapping() {
             self.publish_taps();
         }
         self.observe_drafts(&plan)?;
+        self.move_tree_kv(&plan)?;
         let loaded = self.loaded.as_mut().expect("loaded engine");
         for (id, slot) in checks {
             let fed = loaded.staging.sampled.iter().filter(|s| s.0 == id).count();
-            loaded.model.end_check(&self.s, slot, fed as u32)?;
+            let r = self.sched.req(id).expect("planned request");
+            match r.tree.is_empty() {
+                true => loaded.model.end_check(&self.s, slot, fed as u32)?,
+                false => loaded.model.end_tree_check(&self.s, slot, &r.path[..fed])?,
+            }
         }
         self.sched.complete(
             &plan,
@@ -5402,22 +5501,36 @@ impl Engine {
         if let Some(d) = &mut self.loaded.as_mut().expect("loaded engine").draft {
             d.finished(|id| self.sched.req(id).is_none(), now);
         }
+        let t = &self.sched.tot;
         if plan.guess_room > 0 {
-            let t = &self.sched.tot;
             *self.sh.guesses.lock().unwrap_or_else(|e| e.into_inner()) = GuessStats {
                 rounds: t.guess_rounds,
                 tried: t.guesses_tried,
                 kept: t.guesses_kept,
                 k: t.guess_k,
             };
-            if verify_time_on() {
-                eprintln!(
-                    "larch_guesses,rounds={},tried={},kept={},draft_us={}",
-                    t.guess_rounds,
-                    t.guesses_tried,
-                    t.guesses_kept,
-                    plan.draft_ns / 1000
-                );
+        }
+        if verify_time_on() && (plan.guess_room > 0 || !plan.decode.is_empty()) {
+            let unguessed = (Unguessed::ALL.iter().zip(&t.unguessed))
+                .map(|(w, n)| format!("{}:{n}", w.name()))
+                .collect::<Vec<_>>()
+                .join(";");
+            eprintln!(
+                "larch_guesses,rounds={},tried={},kept={},draft_us={},unguessed={unguessed},tree_rounds={},off_path={},price_drafted={},price_kept={}",
+                t.guess_rounds,
+                t.guesses_tried,
+                t.guesses_kept,
+                plan.draft_ns / 1000,
+                t.tree_rounds,
+                t.off_path,
+                t.price_drafted,
+                t.price_kept.map(|n| n.to_string()).join(";")
+            );
+            // Each table's labels, mean estimate, kept rate and worst tenth's gap, by source.
+            if self.sched.board {
+                let [greedy, sampled] = self.sched.boards.each_ref().map(|b| b.line());
+                let host = t.host_rounds;
+                eprintln!("larch_board,host_rounds={host},greedy={greedy},sampled={sampled}");
             }
         }
         self.flush_spans();
@@ -5476,6 +5589,58 @@ impl Engine {
         }
     }
 
+    /// After a step of draft trees: each check's kept rows past the first to the positions after
+    /// its first, where its sequence reads them (`ops::kv_copy`, every layer). A call never reads a
+    /// slot it writes: a move that would, waits for the next call.
+    fn move_tree_kv(&mut self, plan: &StepPlan) -> Result<(), KError> {
+        let loaded = self.loaded.as_mut().expect("loaded engine");
+        let mut moves: Vec<(i32, i32)> = Vec::new();
+        for &(id, start, _) in &plan.prefill {
+            let r = self.sched.req(id).expect("planned request");
+            if r.tree.is_empty() {
+                continue;
+            }
+            let fed = loaded.staging.sampled.iter().filter(|s| s.0 == id).count();
+            let path = r.path[..fed].iter().enumerate();
+            for (i, &t) in path.filter(|&(i, &t)| t as usize != i) {
+                moves.push((r.seq.slot(start + t as usize), r.seq.slot(start + i)));
+            }
+        }
+        if moves.is_empty() {
+            return Ok(());
+        }
+        let mc = loaded.model.config();
+        let pool = KvPool {
+            k: &loaded.k,
+            v: &loaded.v,
+            n_blocks: self.sched.blocks.total() as u32,
+            block_tokens: BLOCK_TOKENS as u32,
+            n_layers: mc.kv_layers,
+            n_kv_heads: mc.n_kv_heads,
+            head_dim: mc.head_dim,
+            dtype: loaded.kv_dtype,
+        };
+        // Past every region a step uploads: the input's last two ints a row ([`TREE_INTS`]).
+        let room = 2 * loaded.dims.rows;
+        let base = loaded.input.bytes() / 4 - room as u64;
+        let mut round: Vec<(i32, i32)> = Vec::new();
+        let flush = |round: &mut Vec<(i32, i32)>| -> Result<(), KError> {
+            let n = round.len();
+            let (from, to): (Vec<i32>, Vec<i32>) = round.drain(..).unzip();
+            self.s
+                .upload(&loaded.input, base * 4, &[from, to].concat())?;
+            let t = |i: u64| Tensor::new(&loaded.input, (base + i) * 4, DType::I32, &[n as i64]);
+            ops::kv_copy(&self.s, &t(0)?, &t(n as u64)?, &pool)
+        };
+        for (f, t) in moves {
+            if round.iter().any(|&(rf, rt)| rf == t || rt == f) || round.len() == room / 2 {
+                flush(&mut round)?;
+            }
+            round.push((f, t));
+        }
+        flush(&mut round)
+    }
+
     /// Feeds the drafter every position the step committed: each sequence's decode row, prompt
     /// chunk, or a check's rows up to the last token it kept (the step's sampled tokens, before
     /// [`Scheduler::complete`] drops the rest), from the step's taps of every row.
@@ -5505,6 +5670,11 @@ impl Engine {
                 0 => len,
                 _ => st.sampled.iter().filter(|s| s.0 == id).count(),
             } as u32;
+            // A tree's kept rows are its walk's, in order; a chain's its first `kept`.
+            let rows: Vec<u32> = match r.tree.is_empty() {
+                true => (first..first + kept).collect(),
+                false => r.path[..kept as usize].iter().map(|&t| first + t).collect(),
+            };
             let (session, untapped) = (r.parks_as(), !st.drafted);
             draft.observe(
                 &self.s,
@@ -5513,7 +5683,7 @@ impl Engine {
                 session,
                 start,
                 n,
-                first..first + kept,
+                &rows,
                 &r.seq.tokens,
                 untapped,
             )?;
@@ -5676,9 +5846,13 @@ impl Engine {
                         .iter()
                         .any(|&t| t & IMAGE_TOKEN != 0)
             });
+        // A tree's check reads a mask no capture holds: eager.
+        let treed = (plan.prefill.iter())
+            .any(|p| !(self.sched.req(p.0).expect("planned request").tree).is_empty());
         // A step whose sequence reads pages from the SSD stops for the host mid-pass, and its
         // tables change every step: no graph while any page is there.
         let key = if !replay
+            || treed
             || n_taps > 0
             || self.sched.pages_live()
             || (hybrid && self.opts.guessing() && backend != Backend::Cuda)
@@ -5847,7 +6021,9 @@ impl Engine {
             at[i] = at[i - 1] + lengths[i - 1];
         }
         let tap_rows = at[9] + lengths[9];
-        packed.resize(tap_rows + n_taps, 0);
+        // A tree step's masks (its check rows') follow the taps.
+        let (tree_at, np_rows) = (tap_rows + n_taps, token_rows - nd - pad);
+        packed.resize(tree_at + if treed { np_rows } else { 0 }, 0);
         packed.fill(0);
         packed[at[2]..at[2] + lengths[2]].fill(-1);
         packed[at[8]..at[9]].fill(-1);
@@ -5859,9 +6035,23 @@ impl Engine {
         let (context_n, block) = (loaded.model.context_tokens(), loaded.model.pool_block());
         let host_on = context_n > 0 || block > 0;
         let (mut context, mut pooled) = (Vec::new(), Vec::new());
+        // A tree's check row t sits at its check's start plus its depth (its rope position), its
+        // K and V at start + t.
+        let at_depth = |id: u64, p: usize| {
+            let r = req(id);
+            if r.tree.is_empty() {
+                return p;
+            }
+            let (mut d, mut row) = (0, p - r.seq.n_kv);
+            while row > 0 {
+                (d, row) = (d + 1, r.tree[row - 1] as usize);
+            }
+            r.seq.n_kv + d
+        };
         let mut feed = |id: u64, p: usize| {
             let s = &req(id).seq;
             let t = s.tokens[p];
+            let (kv, p) = (p, at_depth(id, p));
             packed[at[0] + row] = if t & IMAGE_TOKEN != 0 {
                 image_rows.push((row, id, p));
                 0
@@ -5882,7 +6072,7 @@ impl Engine {
                 Some(_) if multi => packed[at[1] + 4 * row..][..4].copy_from_slice(&four(p)),
                 Some(_) => packed[at[1] + row] = four(p)[0],
             }
-            packed[at[2] + row] = s.slot(p);
+            packed[at[2] + row] = s.slot(kv);
             if host_on {
                 let token = |q: usize| match s.tokens[q] {
                     t if t & IMAGE_TOKEN != 0 => IMAGE_CONTEXT,
@@ -5978,6 +6168,23 @@ impl Engine {
         for (slot, t) in packed[tap_rows..].iter_mut().zip(&taps[..n_taps]) {
             *slot = t.1;
         }
+        if treed {
+            // Each check row's mask: its parent's and its own bit (a chain's parent the row before).
+            let masks = &mut packed[tree_at..];
+            let mut m = 0;
+            for &(id, _, len) in &plan.prefill {
+                let tree = &req(id).tree;
+                for t in 0..len {
+                    let parent = match t {
+                        0 => None,
+                        t if tree.is_empty() => Some(t - 1),
+                        t => Some(tree[t - 1] as usize),
+                    };
+                    masks[m] = parent.map_or(0, |p| masks[m - t + p]) | 1 << t;
+                    m += 1;
+                }
+            }
+        }
         if hybrid {
             let lens = plan
                 .decode
@@ -6052,6 +6259,15 @@ impl Engine {
             logits_rows: t(7)?,
             attn_splits: splits,
             check: as_check,
+            tree_mask: match treed {
+                true => Some(Tensor::new(
+                    &loaded.input,
+                    (tree_at * 4) as u64,
+                    DType::I32,
+                    &[np_rows as i64],
+                )?),
+                false => None,
+            },
         };
         let mc = loaded.model.config();
         let (vocab, d_model) = (mc.vocab, mc.d_model as usize);
@@ -6413,10 +6629,21 @@ impl Engine {
             // A check's rows are its sequence's, in order: row j checks guess j, and the first row
             // that does not keep its guess (or keeps a stop token) emits the sequence's last token
             // this step. Grammar sequences never guess.
-            if l.sample && stopped != Some(l.id) {
-                let guess = (r.guesses > 0)
-                    .then(|| r.seq.tokens.get(l.pos + 1).copied())
-                    .flatten();
+            // A tree's check samples the rows its walk reaches: row 0, then the child of each
+            // sampled row whose guess it keeps.
+            let tree_row = (!r.tree.is_empty()).then(|| l.pos - r.seq.n_kv);
+            if tree_row == Some(0) {
+                r.path.clear();
+                r.path.push(0);
+            }
+            let walked = tree_row.is_none_or(|t| r.path.last() == Some(&(t as u32)));
+            if l.sample && stopped != Some(l.id) && walked {
+                let guess = match tree_row {
+                    Some(_) => None,
+                    None => (r.guesses > 0)
+                        .then(|| r.seq.tokens.get(l.pos + 1).copied())
+                        .flatten(),
+                };
                 let top_n = r.top_n();
                 let t = match r.grammar.as_mut().filter(|g| g.constrained()) {
                     Some(g) => {
@@ -6436,7 +6663,17 @@ impl Engine {
                     }
                     None => {
                         let ban: &[u32] = if r.ignore_eos { &r.stop_tokens } else { &[] };
-                        let mut t = check(&row, &r.sampling, top_n, ban, guess, &mut r.rng);
+                        // The noise of the position the row holds: a tree row's is its depth's.
+                        let at = match tree_row {
+                            Some(_) => r.seq.n_kv + r.path.len() - 1,
+                            None => l.pos,
+                        };
+                        // A request queued while checks could be trees draws by keyed noise to
+                        // its end, whatever a later tree fallback does (`Req::keyed`).
+                        let mut t = match r.keyed && r.sampling.temperature > 0.0 {
+                            true => keyed(&row, &r.sampling, top_n, ban, r.noise_key, at as u64),
+                            false => check(&row, &r.sampling, top_n, ban, guess, &mut r.rng),
+                        };
                         if !r.score_ids.is_empty() {
                             t.top = (r.score_ids.iter())
                                 .zip(scores.by_ref())
@@ -6450,7 +6687,15 @@ impl Engine {
                     g.advance(t.id, &r.stop_tokens);
                 }
                 let stops = !r.ignore_eos && r.stop_tokens.contains(&t.id);
-                if r.guesses > 0 && (guess != Some(t.id) || stops) {
+                if let Some(row) = tree_row {
+                    let n_kv = r.seq.n_kv;
+                    let child = (row + 1..=r.guesses)
+                        .find(|&c| r.tree[c - 1] as usize == row && r.seq.tokens[n_kv + c] == t.id);
+                    r.path.extend(child.map(|c| c as u32));
+                    if child.is_none() || stops {
+                        stopped = Some(l.id);
+                    }
+                } else if r.guesses > 0 && (guess != Some(t.id) || stops) {
                     stopped = Some(l.id);
                 }
                 sampled.push((l.id, t));
@@ -9713,10 +9958,10 @@ mod tests {
             tap_seats: 0,
             tap_floats: 0,
         };
-        // The new buffers total 296219136 bytes, while net growth is only 263065600.
+        // The new buffers total 296226048 bytes, while net growth is only 263065600.
         // A free-memory figure just below the new total funds net growth but not the swap peak.
-        assert!(!dims.growth_fits(296_219_135, 64, 576, 0));
-        assert!(dims.growth_fits(296_219_136, 64, 576, 0));
+        assert!(!dims.growth_fits(296_226_047, 64, 576, 0));
+        assert!(dims.growth_fits(296_226_048, 64, 576, 0));
     }
 
     /// #107's growth rules merged with this branch's: an observed prefill grows only to the rows
@@ -10971,19 +11216,19 @@ mod tests {
         );
         let a = l_big.auto.expect("planned");
         assert!(big.draft.is_some() && a.kept, "roomy: {a:?}");
-        // With the guessing chats left to the load, a roomy card takes all four.
+        // With the guessing chats left to the load, a roomy card takes all eight.
         if std::env::var_os("LARCH_GUESS_CHATS").is_none() {
-            assert_eq!(a.plan, crate::fit::Guessing::Keeps(4));
+            assert_eq!(a.plan, crate::fit::Guessing::Keeps(8));
             assert_eq!(
                 (big.guess_chats, big.draft.as_ref().unwrap().seats()),
-                (4, 4)
+                (8, 8)
             );
         }
     }
 
     /// From a card short of the drafter's host layers to a roomy one, the load follows its plan:
     /// without the drafter at the plain load's chats, at one guessing chat that costs state
-    /// slots, or at the most guessing chats (four on a roomy card) that cost none.
+    /// slots, or at the most guessing chats (eight on a roomy card) that cost none.
     #[test]
     fn a_drafter_loads_at_the_guessing_chats_memory_leaves() {
         if std::env::var_os("LARCH_GUESS_CHATS").is_some() {
@@ -11033,7 +11278,7 @@ mod tests {
         std::fs::remove_file(&dflash).unwrap();
         assert_eq!(seen.first(), Some(&Guessing::Plain), "{seen:?}");
         assert!(seen.contains(&Guessing::Switchable), "{seen:?}");
-        assert_eq!(seen.last(), Some(&Guessing::Keeps(4)), "{seen:?}");
+        assert_eq!(seen.last(), Some(&Guessing::Keeps(8)), "{seen:?}");
     }
 
     /// A hand-set seat count re-plans only a planned hybrid with host experts, and only when the
@@ -11484,7 +11729,7 @@ mod tests {
         use std::sync::atomic::{AtomicU64, Ordering};
 
         use super::*;
-        use crate::engine::{MANY_SEATS, check_key, evict_lru};
+        use crate::engine::{MANY_SEATS, check_key, evict_lru, guess_max};
         use crate::guess::{Costs, Drafter, PromptLookup};
         use crate::sched::Namespace;
         use crate::suffix::SuffixDrafter;
@@ -11720,6 +11965,18 @@ mod tests {
             /// The clock [`engine_chats`] gives its engine, where a test sets one.
             static CLOCK: std::cell::RefCell<Option<Arc<AtomicU64>>> =
                 const { std::cell::RefCell::new(None) };
+            /// [`engine_chats`]' hybrids snapshot their checks into spares, as on a backend without
+            /// the tree ops ([`Transformer::set_check_fold`]), where a test sets it
+            /// ([`unfolded_if`]).
+            static UNFOLDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+
+        /// `f` with [`engine_chats`]' hybrids checking into spares where `on`.
+        fn unfolded_if<T>(on: bool, f: impl FnOnce() -> T) -> T {
+            UNFOLDED.set(on);
+            let out = f();
+            UNFOLDED.set(false);
+            out
         }
 
         /// [`engine_on`] with `chats` [`EngineOptions::guess_chats`].
@@ -11743,7 +12000,7 @@ mod tests {
                 false => tiny::gguf(arch, 3),
             };
             std::fs::write(&path, file).unwrap();
-            let p = path.clone();
+            let (p, fold) = (path.clone(), !UNFOLDED.get());
             let load = Box::new(move |dev: &_, s: &_, rows| {
                 let mut m = match mtp {
                     true => Transformer::load_mtp(&p, dev, s, rows, Default::default())?,
@@ -11751,6 +12008,7 @@ mod tests {
                 };
                 if arch.hybrid() {
                     m.alloc_state(s, 8)?;
+                    m.set_check_fold(fold);
                 }
                 Ok(match refuse {
                     true => Box::new(Refuses(m)) as Box<dyn Model>,
@@ -13614,19 +13872,24 @@ mod tests {
                 let reqs = prompts(seed);
                 let (plain, _) = run(Arch::Qwen35, false, 0, Box::new(PromptLookup), &reqs);
                 let refs = refs(&reqs, &plain);
-                let (mut e, h) = engine_chats(
-                    CPU,
-                    0,
-                    Arch::Qwen35,
-                    8,
-                    Box::new(Oracle(refs, seed)),
-                    0,
-                    false,
-                    None,
-                )
+                // Checks that fold take no spare: the guessing chats alone hold them to one.
+                let fold = seed == 0;
+                let (mut e, h) = unfolded_if(!fold, || {
+                    engine_chats(
+                        CPU,
+                        0,
+                        Arch::Qwen35,
+                        8,
+                        Box::new(Oracle(refs, seed)),
+                        0,
+                        false,
+                        None,
+                    )
+                })
                 .unwrap();
                 let model = &e.loaded.as_ref().unwrap().model;
-                assert_eq!(model.check_spares_free(), Some(1));
+                let spares = (!fold).then_some(1);
+                assert_eq!(model.check_spares_free(), spares, "{seed}");
                 let hs: Vec<_> = reqs.iter().map(|r| h.submit(r.clone()).unwrap()).collect();
                 let outs = drive(&mut e, &hs);
                 same(&outs, &plain);
@@ -13966,32 +14229,41 @@ mod tests {
         }
 
         /// Draft length from the step cost, the output unchanged throughout. Where a check costs
-        /// its rows (as on the CPU), every sequence decodes plainly: nothing tried. Where rows are nearly free, a drafter that is always right checks the most guesses
-        /// allowed and one that misses checks few; a recurrent model's checks stay within its
-        /// spare state slots.
+        /// its rows (as on the CPU), every sequence decodes plainly: nothing tried. Where rows are
+        /// nearly free, a drafter that is always right checks the most guesses allowed and one
+        /// that misses checks few; a recurrent model's checks stay within its spare state slots
+        /// where they do not fold, and hold a dense model's where they do.
         #[test]
         fn draft_length_follows_the_step_cost() {
             let reqs = prompts(0);
-            for arch in [Arch::Llama, Arch::Qwen35] {
+            for (arch, unfolded) in [
+                (Arch::Llama, false),
+                (Arch::Qwen35, false),
+                (Arch::Qwen35, true),
+            ] {
                 let (plain, _) = run(arch, false, 0, Box::new(PromptLookup), &reqs);
                 let refs = refs(&reqs, &plain);
                 let rows = Some(Costs::fixed(|d, g| (d + g) as f64));
                 let right = || Box::new(Right(refs.clone()));
-                let (out, s) = run_costs(arch, false, 8, right(), rows, &reqs);
+                let costs = |d: Box<dyn Drafter + Send>, c| {
+                    unfolded_if(unfolded, || run_costs(arch, false, 8, d, c, &reqs))
+                };
+                let (out, s) = costs(right(), rows);
                 same(&out, &plain);
                 assert!(
                     unchecked(s) && s.k[0] > 0 && s.k[0] == s.k.iter().sum::<u64>(),
                     "{s:?}"
                 );
                 let cheap = || Some(Costs::fixed(|d, g| 100.0 + (d + g) as f64));
-                let (out, hit) = run_costs(arch, false, 8, right(), cheap(), &reqs);
+                let (out, hit) = costs(right(), cheap());
                 same(&out, &plain);
-                let (out, miss) = run_costs(arch, false, 8, Box::new(Random(1)), cheap(), &reqs);
+                let (out, miss) = costs(Box::new(Random(1)), cheap());
                 same(&out, &plain);
-                let top = if arch.hybrid() { 7 } else { 8 };
+                let top = if unfolded { 7 } else { 8 };
                 let most = (1..=top).max_by_key(|&k| (hit.k[k], k)).unwrap();
-                assert_eq!(most, top, "{arch:?} {hit:?}");
-                assert!(hit.k[top + 1..].iter().all(|&n| n == 0), "{arch:?} {hit:?}");
+                assert_eq!(most, top, "{arch:?} {unfolded} {hit:?}");
+                let past = hit.k[top + 1..].iter().all(|&n| n == 0);
+                assert!(past, "{arch:?} {unfolded} {hit:?}");
                 let mean = |s: GuessStats| {
                     let n: u64 = s.k.iter().sum();
                     (s.k.iter().enumerate())
@@ -14144,16 +14416,22 @@ mod tests {
                 let mut reqs = prompts(seed);
                 reqs.push(Request::new(prompts(seed + 7)[2].prompt.clone(), 200));
                 let (plain, _) = run(arch, false, 0, Box::new(PromptLookup), &reqs);
-                // The hybrid model's 8 spare state slots bound its checks to 7 guesses.
-                for cap in if arch.hybrid() { [4, 8] } else { [0, 4] } {
+                // The hybrid's checks fold here, so they hold the full block as a dense model's.
+                for cap in [0, 4] {
                     let (out, stats) = run_dflash(arch, cap, &reqs);
                     same(&out, &plain);
                     assert!(
                         stats.rounds > 0 && stats.kept < stats.tried,
                         "{arch:?} {seed} {cap} {stats:?}"
                     );
-                    // The switch: the 200-token chat ran fewer rounds than tokens past its first.
-                    assert!(stats.rounds < 199, "{stats:?}");
+                    // The switch: the chats, every one in a draft seat, ran fewer rounds than
+                    // tokens past their first (on the CPU a check costs a plain step's time, so
+                    // only the switch leaves a step plain).
+                    let steps: usize = plain.iter().map(|o| o.ids.len().saturating_sub(1)).sum();
+                    assert!(
+                        (stats.rounds as usize) < steps,
+                        "{arch:?} {seed} {cap} {stats:?}"
+                    );
                 }
                 let stopped: Vec<Request> = (reqs.iter().zip(&plain))
                     .map(|(r, o)| {
@@ -14165,6 +14443,34 @@ mod tests {
                 let (plain, _) = run(arch, false, 0, Box::new(PromptLookup), &stopped);
                 let (out, _) = run_dflash(arch, 4, &stopped);
                 same(&out, &plain);
+            }
+        }
+
+        /// One pool of guesses a step (LARCH_GUESS_POOL=1), with host drafters and with DFlash and
+        /// DFlash2 draft models whose passes it prices and runs for all its chats at once (in
+        /// passes of the one block's rows these loads hold), on the dense and the MoE hybrid
+        /// targets: the same output as without guesses, with rounds checked.
+        #[test]
+        fn pooled_greedy_output_is_unchanged() {
+            for (arch, seed) in [(Arch::Llama, 0), (Arch::Qwen35Moe, 3)] {
+                let reqs = prompts(seed);
+                let (plain, _) = run(arch, false, 0, Box::new(PromptLookup), &reqs);
+                let refs = refs(&reqs, &plain);
+                let drafts: [(u32, Box<dyn Drafter + Send>, Option<Drafted>); 4] = [
+                    (8, Box::new(PromptLookup), None),
+                    (8, Box::new(Oracle(refs, seed)), None),
+                    (0, Box::new(PromptLookup), Some(Drafted::Dflash(4))),
+                    (0, Box::new(PromptLookup), Some(Drafted::Dflash2(7))),
+                ];
+                for (guesses, drafter, draft) in drafts {
+                    let (mut e, h) = engine_with(arch, guesses, drafter, 0, false, draft);
+                    e.sched.pool_guesses = true;
+                    let hs: Vec<_> = reqs.iter().map(|r| h.submit(r.clone()).unwrap()).collect();
+                    let out = drive(&mut e, &hs);
+                    same(&out, &plain);
+                    let stats = h.guess_stats();
+                    assert!(stats.rounds > 0, "{arch:?} {guesses} {stats:?}");
+                }
             }
         }
 
@@ -14180,6 +14486,291 @@ mod tests {
                 let (out, stats) = run_draft(arch, Drafted::Dflash2(7), &reqs);
                 same(&out, &plain);
                 assert!(stats.rounds > 0, "{arch:?} {stats:?}");
+            }
+        }
+
+        /// DFlash2 draft trees (LARCH_DRAFT_TREE) checked in place of chains, on the dense, hybrid
+        /// and MoE hybrid targets (the hybrids folding their checks): the same output as without
+        /// guesses, with tree rounds. A dense target's trees may be wider than the drafter's block.
+        #[test]
+        fn dflash2_tree_greedy_output_is_unchanged() {
+            for (arch, seed) in [(Arch::Llama, 0), (Arch::Qwen35, 2), (Arch::Qwen35Moe, 3)] {
+                let mut reqs = prompts(seed);
+                reqs.push(Request::new(prompts(seed + 7)[2].prompt.clone(), 200));
+                let (plain, _) = run(arch, false, 0, Box::new(PromptLookup), &reqs);
+                let draft = Some(Drafted::Dflash2(15));
+                let (mut e, h) = engine_with(arch, 0, Box::new(PromptLookup), 0, false, draft);
+                (e.sched.trees, e.sched.tree_min) = (true, 7);
+                let loaded = e.loaded.as_ref().unwrap();
+                e.sched.guess_max = guess_max(&e.opts, loaded, true);
+                // A hybrid's trees fold, so its checks hold as many rows as a dense model's.
+                assert_eq!(e.sched.guess_max, crate::MAX_GUESSES as usize, "{arch:?}");
+                let hs: Vec<_> = reqs.iter().map(|r| h.submit(r.clone()).unwrap()).collect();
+                let out = drive(&mut e, &hs);
+                same(&out, &plain);
+                let t = &e.sched.tot;
+                assert!(t.tree_rounds > 0, "{arch:?}: {t:?}");
+                assert!(t.guess_k[7..].iter().any(|&n| n > 0), "{arch:?}: {t:?}");
+                if !arch.hybrid() {
+                    assert!(t.guess_k[8..].iter().any(|&n| n > 0), "{arch:?}: {t:?}");
+                }
+            }
+        }
+
+        use larch_model::odds::{Acceptance, RowOdds};
+
+        /// Guesses trees from the plain run's outputs: row 1 a wrong token beside the right one
+        /// (row 2), whose child (row 3) has a wrong child (row 4) beside the right one (row 5), and
+        /// on (row 6): every kept branch leaves the likeliest path, so its KV moves (rows 2 and 3
+        /// onto 1 and 2 cannot share a copy) and a hybrid reruns its kept branch.
+        struct TreeOracle(Vec<Vec<u32>>);
+
+        impl Drafter for TreeOracle {
+            fn propose(&mut self, _: u64, _: Namespace, _: &[u32], _: usize, _: &mut Vec<u32>) {}
+
+            fn propose_tree(
+                &mut self,
+                _: u64,
+                _: Namespace,
+                tokens: &[u32],
+                guesses: usize,
+                out: &mut Vec<u32>,
+                parents: &mut Vec<i32>,
+                _: &Acceptance,
+                _: &mut Vec<RowOdds>,
+            ) -> bool {
+                let Some(full) =
+                    (self.0.iter()).find(|f| f.len() > tokens.len() && f.starts_with(tokens))
+                else {
+                    return false;
+                };
+                let next = &full[tokens.len()..];
+                let wrong = |t: u32| (t + 1) % tiny::VOCAB;
+                let rows = [(wrong(next[0]), 0), (next[0], 0)]
+                    .into_iter()
+                    .chain(next.get(1).map(|&t| (t, 2)))
+                    .chain(next.get(2).map(|&t| (wrong(t), 3)))
+                    .chain(next.get(2).map(|&t| (t, 3)))
+                    .chain(next.get(3).map(|&t| (t, 5)));
+                for (t, p) in rows.take(guesses) {
+                    out.push(t);
+                    parents.push(p);
+                }
+                true
+            }
+        }
+
+        /// Trees of guesses the target keeps off their likeliest path ([`TreeOracle`]), on the
+        /// dense, hybrid and MoE hybrid targets, five chats at once: the same output as without
+        /// guesses, most rounds kept off their path, more than a guess a round kept.
+        #[test]
+        fn trees_kept_off_their_path_leave_output_unchanged() {
+            for (arch, seed) in [(Arch::Llama, 0), (Arch::Qwen35, 2), (Arch::Qwen35Moe, 3)] {
+                let reqs = prompts(seed);
+                let (plain, _) = run(arch, false, 0, Box::new(PromptLookup), &reqs);
+                let full = (reqs.iter().zip(&plain))
+                    .map(|(r, o)| [&r.prompt[..], &o.ids[..]].concat())
+                    .collect();
+                let (mut e, h) = engine(arch, 7, Box::new(TreeOracle(full)), 0, false);
+                (e.sched.trees, e.sched.tree_min) = (true, 7);
+                let hs: Vec<_> = reqs.iter().map(|r| h.submit(r.clone()).unwrap()).collect();
+                let out = drive(&mut e, &hs);
+                same(&out, &plain);
+                let t = &e.sched.tot;
+                // A round that kept no guess (its next token not the drafted one) stays on the path.
+                assert!(t.off_path * 2 > t.tree_rounds, "{arch:?}: {t:?}");
+                assert!(t.guesses_kept > t.tree_rounds, "{arch:?}: {t:?}");
+            }
+        }
+
+        /// Sampled requests (serve's defaults: temperature 0.7, top-p 0.95, top-k 40), seeded and
+        /// not, where checks may be trees: each token is drawn by keyed noise, so trees kept off
+        /// their path ([`TreeOracle`]) and DFlash2's trees give the very output of no guesses, on
+        /// the dense, hybrid and MoE hybrid targets, with tree rounds kept.
+        #[test]
+        fn sampled_trees_keep_the_keyed_output() {
+            for (arch, seed) in [(Arch::Llama, 0), (Arch::Qwen35, 2), (Arch::Qwen35Moe, 3)] {
+                let reqs: Vec<Request> = (prompts(seed).into_iter().enumerate())
+                    .map(|(i, mut r)| {
+                        r.sampling = SamplingParams {
+                            temperature: 0.7,
+                            top_p: 0.95,
+                            top_k: 40,
+                            repeat_penalty: 1.0,
+                            seed: (i % 2 == 0).then_some(i as u64),
+                        };
+                        r
+                    })
+                    .collect();
+                let go = |(mut e, h): (Engine, EngineHandle)| {
+                    (e.sched.trees, e.sched.tree_min) = (true, 7);
+                    let hs: Vec<_> = reqs.iter().map(|r| h.submit(r.clone()).unwrap()).collect();
+                    let out = drive(&mut e, &hs);
+                    (out, e.sched.tot)
+                };
+                let (plain, _) = go(engine(arch, 0, Box::new(PromptLookup), 0, false));
+                let oracle = Box::new(TreeOracle(refs(&reqs, &plain)));
+                let (out, t) = go(engine(arch, 7, oracle, 0, false));
+                same(&out, &plain);
+                assert!(t.off_path * 2 > t.tree_rounds, "{arch:?}: {t:?}");
+                assert!(t.guesses_kept > t.tree_rounds, "{arch:?}: {t:?}");
+                let draft = Some(Drafted::Dflash2(15));
+                let dflash2 = engine_with(arch, 0, Box::new(PromptLookup), 0, false, draft);
+                let (out, t) = go(dflash2);
+                same(&out, &plain);
+                assert!(t.tree_rounds > 0, "{arch:?}: {t:?}");
+            }
+        }
+
+        /// A tree fallback mid-run (a model that refuses a tree clears `sched.trees`): requests
+        /// already admitted keep drawing by keyed noise, so their sampled output, seeded and not,
+        /// stays the keyed run's while every later check is a chain.
+        #[test]
+        fn a_tree_fallback_leaves_each_request_keyed() {
+            for (arch, seed) in [(Arch::Llama, 0), (Arch::Qwen35, 2), (Arch::Qwen35Moe, 3)] {
+                let reqs: Vec<Request> = (prompts(seed).into_iter().enumerate())
+                    .map(|(i, mut r)| {
+                        r.sampling = SamplingParams {
+                            temperature: 0.7,
+                            top_p: 0.95,
+                            top_k: 40,
+                            repeat_penalty: 1.0,
+                            seed: (i % 2 == 0).then_some(i as u64),
+                        };
+                        r
+                    })
+                    .collect();
+                let (mut e, h) = engine(arch, 0, Box::new(PromptLookup), 0, false);
+                e.sched.trees = true;
+                let hs: Vec<_> = reqs.iter().map(|r| h.submit(r.clone()).unwrap()).collect();
+                let keyed = drive(&mut e, &hs);
+                let oracle = Box::new(TreeOracle(refs(&reqs, &keyed)));
+                let (mut e, h) = engine(arch, 7, oracle, 0, false);
+                (e.sched.trees, e.sched.tree_min) = (true, 7);
+                let hs: Vec<_> = reqs.iter().map(|r| h.submit(r.clone()).unwrap()).collect();
+                for _ in 0..64 {
+                    if e.sched.tot.tree_rounds > 0 {
+                        break;
+                    }
+                    assert!(e.turn().unwrap());
+                }
+                let rounds = e.sched.tot.tree_rounds;
+                assert!(rounds > 0, "{arch:?}");
+                // As begin_tree_check's or end_check's Unsupported: chains from now on.
+                e.sched.trees = false;
+                let out = drive(&mut e, &hs);
+                same(&out, &keyed);
+                assert_eq!(e.sched.tot.tree_rounds, rounds, "{arch:?}");
+            }
+        }
+
+        /// The proposal board ([`crate::board`]) with the suffix drafter beside DFlash2, on the
+        /// dense, hybrid and MoE hybrid targets: greedy chains, then trees with greedy and keyed
+        /// sampled requests, among them a prompt that repeats itself, give the output of no
+        /// guesses; greedy host drafts are checked alone, and every step's host draft is labelled,
+        /// the unchecked ones too.
+        #[test]
+        fn the_board_keeps_output() {
+            for (arch, seed) in [(Arch::Llama, 0), (Arch::Qwen35, 2), (Arch::Qwen35Moe, 3)] {
+                let mut greedy = prompts(seed);
+                let copy: Vec<u32> = (0..48).map(|i| 3 + (i % 16) * 5).collect();
+                greedy.push(Request::new(copy, 96));
+                let n = greedy.len();
+                let sampled: Vec<Request> = (greedy.iter().cloned().enumerate())
+                    .map(|(i, mut r)| {
+                        // The repeating prompt, last, unseeded (a seeded sampled request takes
+                        // no suffix drafts, which read other requests' outputs) and at top-k 1,
+                        // so its text repeats as greedy text does and its host drafts are kept.
+                        let last = i + 1 == n;
+                        r.sampling = SamplingParams {
+                            temperature: 0.7,
+                            top_p: 0.95,
+                            top_k: if last { 1 } else { 40 },
+                            repeat_penalty: 1.0,
+                            seed: (i % 2 == 0 && !last).then_some(i as u64),
+                        };
+                        r
+                    })
+                    .collect();
+                for (trees, reqs) in [(false, &greedy), (true, &greedy), (true, &sampled)] {
+                    let go = |(mut e, h): (Engine, EngineHandle), board: bool| {
+                        e.sched.trees = trees;
+                        e.sched.board = board;
+                        let hs: Vec<_> =
+                            reqs.iter().map(|r| h.submit(r.clone()).unwrap()).collect();
+                        let out = drive(&mut e, &hs);
+                        (out, e.sched.tot, e.sched.boards.clone())
+                    };
+                    let what = format!("{arch:?} trees {trees}");
+                    let (plain, _, _) =
+                        go(engine(arch, 0, Box::new(PromptLookup), 0, false), false);
+                    let draft = Some(Drafted::Dflash2(15));
+                    let suffix = Box::<SuffixDrafter>::default();
+                    let (out, t, boards) = go(engine_with(arch, 0, suffix, 0, false, draft), true);
+                    same(&out, &plain);
+                    let labels: u64 = (boards.iter())
+                        .flat_map(|b| b.calib.iter().flatten())
+                        .map(|t| t.n)
+                        .sum();
+                    assert!(
+                        t.host_rounds > 0 && labels > t.host_rounds,
+                        "{what}: {labels} {t:?}"
+                    );
+                    let sampled: u64 = boards[1].calib.iter().flatten().map(|t| t.n).sum();
+                    let greedy = reqs[0].sampling.temperature == 0.0;
+                    assert_eq!(sampled == 0, greedy, "{what}: {labels} {sampled}");
+                }
+            }
+        }
+
+        /// On a Metal device with exact checks, the dense and MoE hybrid targets: greedy and keyed
+        /// sampled requests whose checks are draft trees ([`TreeOracle`], kept off their path, and
+        /// DFlash2's) give the output of the same load with no guess, so Metal's tree attention,
+        /// GDN tree steps and KV moves keep each row its branch's.
+        /// LARCH_EXACT_CHECKS=1 LARCH_TEST_DEVICE=0 cargo test --release -p larch-engine --lib --
+        /// --ignored metal_tree_checks
+        #[test]
+        #[ignore = "needs a Metal device: LARCH_TEST_DEVICE, and LARCH_EXACT_CHECKS=1"]
+        fn metal_tree_checks_keep_output() {
+            let device = std::env::var("LARCH_TEST_DEVICE").unwrap().parse().unwrap();
+            let exact = larch_model::exact_checks(larch_kernels::Backend::Metal);
+            assert!(
+                exact,
+                "Metal checks are exact only with LARCH_EXACT_CHECKS=1"
+            );
+            for (arch, seed) in [(Arch::Llama, 0), (Arch::Qwen35Moe, 3)] {
+                let reqs: Vec<Request> = (prompts(seed).into_iter().enumerate())
+                    .map(|(i, mut r)| {
+                        if i % 2 == 1 {
+                            r.sampling = SamplingParams {
+                                temperature: 0.7,
+                                top_p: 0.95,
+                                top_k: 40,
+                                repeat_penalty: 1.0,
+                                seed: Some(i as u64),
+                            };
+                        }
+                        r
+                    })
+                    .collect();
+                let go = |guesses: u32, d: Box<dyn Drafter + Send>, draft: Option<Drafted>| {
+                    let (mut e, h) = engine_on(device, arch, guesses, d, 0, false, draft).unwrap();
+                    (e.sched.trees, e.sched.tree_min) = (true, 7);
+                    let hs: Vec<_> = reqs.iter().map(|r| h.submit(r.clone()).unwrap()).collect();
+                    let out = drive(&mut e, &hs);
+                    (out, e.sched.tot)
+                };
+                let (plain, _) = go(0, Box::new(PromptLookup), None);
+                let (out, t) = go(7, Box::new(TreeOracle(refs(&reqs, &plain))), None);
+                same(&out, &plain);
+                assert!(
+                    t.off_path > 0 && t.guesses_kept > t.tree_rounds,
+                    "{arch:?}: {t:?}"
+                );
+                let draft = Some(Drafted::Dflash2(15));
+                let (out, t) = go(0, Box::new(PromptLookup), draft);
+                same(&out, &plain);
+                assert!(t.tree_rounds > 0, "{arch:?}: {t:?}");
             }
         }
 
@@ -14646,14 +15237,18 @@ mod tests {
             }
         }
 
-        /// A guessing hybrid where every chat checks holds a spare state slot for each row its
-        /// checks try past the first, never more than [`Transformer::CHECK_SLOTS`] (one a guessing
-        /// chat, see [`state_spares`]), and a check takes one whatever its rows,
-        /// up to [`Transformer::CHECK_ROWS`]: 3 guesses hold 4 spares, 8 hold the most.
+        /// A guessing hybrid where every chat checks holds a spare state slot for each guessing
+        /// chat, never more than [`Transformer::CHECK_SLOTS`] (see [`state_spares`]), however many
+        /// guesses its checks try, and a check takes one whatever its rows, up to
+        /// [`Transformer::CHECK_ROWS`]. (Where checks fold, on a backend with the tree ops, it
+        /// holds none.)
         #[test]
         fn a_guessing_hybrid_check_takes_one_spare() {
-            for (guesses, spares) in [(3, 4), (8, Transformer::CHECK_SLOTS)] {
-                let (mut e, _h) = engine(Arch::Qwen35, guesses, Box::new(PromptLookup), 0, false);
+            for (guesses, spares) in [(3, Transformer::CHECK_SLOTS), (8, Transformer::CHECK_SLOTS)]
+            {
+                let (mut e, _h) = unfolded_if(true, || {
+                    engine(Arch::Qwen35, guesses, Box::new(PromptLookup), 0, false)
+                });
                 let model = &mut e.loaded.as_mut().unwrap().model;
                 assert_eq!(model.check_spares_free(), Some(spares), "{guesses}");
                 let rows = Transformer::CHECK_ROWS;

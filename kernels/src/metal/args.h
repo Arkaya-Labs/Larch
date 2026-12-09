@@ -228,6 +228,17 @@ static inline u32 st_splits(u32 n, u32 k, u32 cores) {
 #define ATTN_FLASH_SG 4
 #define ATTN_FLASH_BLOCK 16
 
+/// Span attention (vv_attn_span, larch_attn at splits 0 or with a window): a threadgroup fuses ATTN_FLASH_ROWS
+/// (ATTN_FLASH_ROWS256 past head_dim 128) rows as span rows x the ATTN_GROUP q heads of a kv head, so each pool
+/// block's K and V are read once for all of them. Without a window it takes calls of up to ATTN_SPAN_MAX_ROWS q rows
+/// (check and draft spans; the rest keep vv_attn_split). The automatic split count aims at ATTN_SPAN_TGS threadgroups
+/// a GPU core and at least ATTN_SPAN_BLOCKS blocks a split of the table's width.
+// ponytail: both counts are first guesses from Splash's draft grid (8 query groups x 16 splits of 128 keys);
+// LARCH_METAL_SPAN_SPLITS sweeps the split count on the Mac, then set them from that table.
+#define ATTN_SPAN_MAX_ROWS 64
+#define ATTN_SPAN_TGS 16
+#define ATTN_SPAN_BLOCKS 4
+
 /// Attention's tensor strides and geometry; split-K decode also uses splits and partial_stride, and flash
 /// prefill bounds its rows by q_rows.
 struct attn_args {
@@ -235,6 +246,9 @@ struct attn_args {
   u32 heads, kv_heads, hd, block_tokens, seqs, prefill, splits, partial_stride;
   float scale;
   u32 q_rows;
+  u64 mask_rs;  // vv_attn_split_tree's mask (i32 [rows]) row stride
+  u32 window;   // vv_attn_span: larch_attn's window (0: none)
+  u32 masked;   // vv_attn_span: 1 when the mask buffer holds larch_attn's mask, else rows are causal
 };
 
 /// gdn_conv and gdn (Gated DeltaNet): the strides, the layer's state slots (state_rs bytes apart) and geometry.
@@ -246,10 +260,26 @@ struct attn_args {
 #define GDN_WIDE_ROWS 32  // gdn rows a sequence, on average, up to which each simdgroup takes one state row
 #define GDN_MAX_HD 256
 #define GDN_MAX_TAPS 10  // Qwen 4's n-gram conv: 4 taps at dilation 3, the gaps zero
+/// vv_gdn_few (Splash's verify_gdn_fused layout): GDN_FEW_SG simdgroups a v head, which stage GDN_FEW_ROWS of a
+/// sequence's rows at a time (Splash's narrow rows: its 16-row kernel ran 13-19% slower at 8 rows for its larger
+/// threadgroup memory), over GDN_FEW_SPLIT threadgroups a head (Splash: 1). gdn steps of more than one and up to
+/// GDN_FEW_MAX rows a sequence on average (check steps) take it at head_dim 64 and 128.
+#define GDN_FEW_SG 8
+#define GDN_FEW_ROWS 8
+#define GDN_FEW_SPLIT 1
+#define GDN_FEW_MAX 16
 struct gdn_args {
   u64 in_rs, out_rs, w_rs, alpha_rs, beta_rs, dt_rs, a_rs, slots_rs, lens_rs, snaps_rs, state_rs;
   u32 seqs, channels, taps, k_heads, v_heads, hd, has_snaps;
   float eps, scale;
+  u64 parents_rs, keeps_rs;  // the tree kernels' parents (i32 [rows]) and keeps (i32 [seqs]) strides
+  u32 has_keeps;
+};
+
+/// kv_copy: byte j of slot from[i] to slot to[i] at layer z / 2 of K (z even) or V; slots past `slots` copy nothing.
+struct kv_copy_args {
+  u64 from_rs, to_rs, row_bytes, layer_bytes;
+  u32 slots;
 };
 
 /// draft_conv: the row strides, d, its channels per group and the groups, the stage's first tap row and an f32 out.

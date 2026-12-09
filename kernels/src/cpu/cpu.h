@@ -224,6 +224,12 @@ struct kv_write_checked {
 };
 kv_write_checked check_kv_write(const sizer&, const larch_tensor* k, const larch_tensor* v,
                                 const larch_tensor* slots, const larch_kv_pool* pool);
+// kv_copy; pool_k and pool_v as kv_write's.
+struct kv_copy_checked {
+  meta from, to, pool_k, pool_v;
+};
+kv_copy_checked check_kv_copy(const sizer&, const larch_tensor* from, const larch_tensor* to,
+                              const larch_kv_pool* pool);
 // attn_decode (lens = seq_lens, no start), attn_prefill and attn (mask and sinks optional); k and v as
 // kv_write's pool_k and pool_v.
 struct attn_checked {
@@ -334,6 +340,12 @@ attn_checked check_attn_rel(const sizer&, const larch_tensor* q, const larch_kv_
                             const larch_tensor* block_table, const larch_tensor* q_start_pos,
                             const larch_tensor* q_lens, const larch_tensor* mask, const larch_tensor* rel_q,
                             const larch_tensor* rel_w, const larch_tensor* sink, const larch_tensor* out);
+// gdn_conv_tree and gdn_tree: their op's checks, then parents (i32 [rows]) and keeps (i32 [seqs], optional).
+struct gdn_tree_checked {
+  meta parents, keeps;
+};
+gdn_tree_checked check_gdn_tree(const sizer&, const gdn_checked& op, const larch_tensor* parents,
+                                const larch_tensor* keeps);
 
 // The fused entries (fused.cpp): each runs its sequence's own checks, in sequence order, plus the ones
 // that tie the steps together. x is a residual stream updated in place.

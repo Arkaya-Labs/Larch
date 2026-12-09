@@ -7,6 +7,7 @@
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 
+use crate::board::{Proposal, Source};
 use crate::guess::Drafter;
 use crate::sched::Namespace;
 
@@ -169,8 +170,9 @@ impl Sam {
         (v, l)
     }
 
-    /// Appends up to `room` tokens following state `v`, the most frequent first.
-    fn draft(&self, mut v: u32, room: usize, out: &mut Vec<u32>) {
+    /// Appends up to `room` tokens following state `v`, the most frequent first, and each one's
+    /// share of its context's continuations to `shares`.
+    fn draft(&self, mut v: u32, room: usize, out: &mut Vec<u32>, shares: &mut Vec<f32>) {
         let mut p = 1.0f32;
         for _ in 0..room {
             let next = &self.st[v as usize].next;
@@ -180,11 +182,13 @@ impl Sam {
             let Some(&(c, w)) = next.iter().max_by_key(|e| (count(e), e.0 != SEP)) else {
                 return;
             };
-            p *= self.st[w as usize].count as f32 / total.max(1) as f32;
+            let share = self.st[w as usize].count as f32 / total.max(1) as f32;
+            p *= share;
             if c == SEP || p < FLOOR {
                 return;
             }
             out.push(c);
+            shares.push(share);
             v = w;
         }
     }
@@ -204,8 +208,19 @@ pub(crate) struct SuffixDrafter {
     global: HashMap<Namespace, Sam>,
 }
 
-impl Drafter for SuffixDrafter {
-    fn propose(&mut self, id: u64, ns: Namespace, tokens: &[u32], max: usize, out: &mut Vec<u32>) {
+impl SuffixDrafter {
+    /// [`Drafter::propose`], with each guess's share in `shares`; returns the automaton it drafted
+    /// from (the request's own or its namespace's outputs) and the match's length, None for no
+    /// draft.
+    fn draft(
+        &mut self,
+        id: u64,
+        ns: Namespace,
+        tokens: &[u32],
+        max: usize,
+        out: &mut Vec<u32>,
+        shares: &mut Vec<f32>,
+    ) -> Option<(Source, u32)> {
         // ponytail: the automaton spans the whole context (~150 B a token, built at the first
         // guess); index only the last 32k tokens if long contexts with guessing show in RAM or
         // plan time.
@@ -219,18 +234,48 @@ impl Drafter for SuffixDrafter {
         }
         let tail = &tokens[tokens.len().saturating_sub(TAIL)..];
         let own: &Sam = own;
-        let mine = (own, own.find(tail));
-        let theirs = global(&mut self.global, &self.recent, ns).map(|g| (g, g.find(tail)));
+        let mine = (own, own.find(tail), Source::Own);
+        let theirs =
+            global(&mut self.global, &self.recent, ns).map(|g| (g, g.find(tail), Source::History));
         // The longer match first; the other if it drafts nothing (an output's end, say).
         let (first, second) = match theirs {
             Some(t) if t.1.1 > mine.1.1 => (t, Some(mine)),
             t => (mine, t),
         };
-        for (sam, (v, l)) in [Some(first), second].into_iter().flatten() {
-            if l >= MIN_MATCH && out.is_empty() {
-                sam.draft(v, max.min(PER_MATCH * l as usize), out);
+        let start = out.len();
+        for (sam, (v, l), source) in [Some(first), second].into_iter().flatten() {
+            if l >= MIN_MATCH {
+                sam.draft(v, max.min(PER_MATCH * l as usize), out, shares);
+                if out.len() > start {
+                    return Some((source, l));
+                }
             }
         }
+        None
+    }
+}
+
+impl Drafter for SuffixDrafter {
+    fn propose(&mut self, id: u64, ns: Namespace, tokens: &[u32], max: usize, out: &mut Vec<u32>) {
+        self.draft(id, ns, tokens, max, out, &mut Vec::new());
+    }
+
+    fn propose_host(
+        &mut self,
+        id: u64,
+        ns: Namespace,
+        tokens: &[u32],
+        max: usize,
+        p: &mut Proposal,
+    ) {
+        p.tokens.clear();
+        p.shares.clear();
+        p.agree.clear();
+        (p.source, p.matched) = match self.draft(id, ns, tokens, max, &mut p.tokens, &mut p.shares)
+        {
+            Some((s, l)) => (Some(s), l),
+            None => (None, 0),
+        };
     }
 
     fn uses_history(&self) -> bool {

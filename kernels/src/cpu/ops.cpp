@@ -1008,6 +1008,44 @@ larch_status kv_write(larch_stream*, const larch_tensor* k, const larch_tensor* 
   });
 }
 
+kv_copy_checked check_kv_copy(const sizer& bytes, const larch_tensor* from_i32, const larch_tensor* to_i32,
+                              const larch_kv_pool* pool) {
+  need(pool != nullptr, "pool is null");
+  kv_copy_checked a;
+  a.pool_k = pool_layer(bytes, pool, pool->k, "pool k");
+  a.pool_v = pool_layer(bytes, pool, pool->v, "pool v");
+  a.from = check_tensor(bytes, from_i32, "from");
+  a.to = check_tensor(bytes, to_i32, "to");
+  need(is(a.from, LARCH_I32, 1) && is(a.to, LARCH_I32, 1) && a.from.rows == a.to.rows,
+       "from and to must be i32 [n]");
+  return a;
+}
+
+// Copies the K and V of slot from[i] to slot to[i] at every layer, byte for byte, after the debug checks on the
+// slots.
+larch_status kv_copy(larch_stream*, const larch_tensor* from_i32, const larch_tensor* to_i32,
+                      const larch_kv_pool* pool) {
+  return run("kv_copy", [&] {
+    const kv_copy_checked a = check_kv_copy(buffer_bytes, from_i32, to_i32, pool);
+    const view kp = a.pool_k, from = a.from, to = a.to;
+    std::vector<int8_t> named(static_cast<size_t>(kp.rows));  // 1 read, 2 written
+    for (int64_t i = 0; i < from.rows; ++i) {
+      const int32_t f = from.i32(i), t = to.i32(i);
+      need(f >= 0 && f < kp.rows && t >= 0 && t < kp.rows, "slot out of range");
+      need(named[size_t(t)] == 0 && named[size_t(f)] != 2 && f != t, "a slot written twice or both read and written");
+      named[size_t(f)] = 1;
+      named[size_t(t)] = 2;
+    }
+    for (uint32_t l = 0; l < pool->n_layers; ++l) {
+      larch_kv_pool at = *pool;
+      at.layer = l;
+      const view k = pool_layer(buffer_bytes, &at, at.k, "pool k"), v = pool_layer(buffer_bytes, &at, at.v, "pool v");
+      for (int64_t i = 0; i < from.rows; ++i)
+        for (const view* p : {&k, &v}) std::memcpy(p->row(to.i32(i)), p->row(from.i32(i)), size_t(p->row_bytes));
+    }
+  });
+}
+
 // The checks all three attention ops share: the pool layer, q, out, the block table and the GQA mapping.
 attn_checked check_attn_layer(const sizer& bytes, const larch_tensor* qt, const larch_kv_pool* pool,
                               const larch_tensor* bt, const larch_tensor* ot) {

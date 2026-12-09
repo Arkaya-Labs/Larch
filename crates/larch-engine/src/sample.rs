@@ -41,6 +41,51 @@ pub(crate) fn check(
     guess: Option<u32>,
     rng: &mut ChaCha8Rng,
 ) -> SampledToken {
+    draw(row, p, logprobs, ban, Noise::Rng(guess, rng))
+}
+
+/// [`sample`] by keyed noise (Gumbel-max): the candidate p allows whose logit over the temperature
+/// plus a Gumbel noise drawn from (`key`, `pos`, its id) alone is largest. Distributed exactly as
+/// `sample`'s draw, and a function of the row's logits and the key: a sequence's token at a
+/// position is the same whichever rows run beside it or guessed it, so a check of a draft tree
+/// walks a sampled sequence as a greedy one (each row's token, then its child of that token).
+pub(crate) fn keyed(
+    row: &Row,
+    p: &SamplingParams,
+    logprobs: u8,
+    ban: &[u32],
+    key: u64,
+    pos: u64,
+) -> SampledToken {
+    draw(row, p, logprobs, ban, Noise::Keyed(key, pos))
+}
+
+/// Where a sampled row's draw comes from.
+enum Noise<'r> {
+    /// The request's RNG, a guessed token checked first ([`check`]).
+    Rng(Option<u32>, &'r mut ChaCha8Rng),
+    /// Keyed noise ([`keyed`]): the request's key and the position.
+    Keyed(u64, u64),
+}
+
+/// SplitMix64's finalizer.
+fn mix(mut z: u64) -> u64 {
+    z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// A Gumbel(0, 1) draw from (key, position, token) alone.
+fn gumbel(key: u64, pos: u64, id: u32) -> f64 {
+    let bits = mix(mix(key ^ mix(pos)) ^ u64::from(id));
+    // Uniform in (0, 1), never at either end.
+    let u = ((bits >> 11) as f64 + 0.5) * (1.0 / (1u64 << 53) as f64);
+    -(-u.ln()).ln()
+}
+
+/// [`check`] and [`keyed`]: the draw from `noise`.
+fn draw(row: &Row, p: &SamplingParams, logprobs: u8, ban: &[u32], noise: Noise) -> SampledToken {
     // ignore_eos (9.7): a banned id has a -inf logit, as under llama-server's ignore_eos, so it is
     // never drawn. Logprobs keep the full-vocabulary LSE and the top list still shows it, as
     // llama-server's default n_probs reports the model's distribution.
@@ -96,7 +141,20 @@ pub(crate) fn check(
             .count()
             .max(1);
         // Temperature, then draw.
-        let w = |i: usize| (logit(i) / f64::from(p.temperature)).exp();
+        let t = f64::from(p.temperature);
+        let (guess, rng) = match noise {
+            Noise::Rng(guess, rng) => (guess, rng),
+            Noise::Keyed(key, pos) => {
+                let score = |i: usize| logit(i) / t + gumbel(key, pos, pool.ids[i] as u32);
+                let best = (1..n).fold(0, |b, i| if score(i) > score(b) { i } else { b });
+                return SampledToken {
+                    id: pool.ids[best] as u32,
+                    logprob: pool.vals[best] - row.lse,
+                    top: top(row, usize::from(logprobs)),
+                };
+            }
+        };
+        let w = |i: usize| (logit(i) / t).exp();
         let mut unit = || (rng.next_u64() >> 11) as f64 * (1.0 / (1u64 << 53) as f64);
         let g = guess.and_then(|g| (0..n).position(|i| pool.ids[i] as u32 == g));
         match g {
@@ -227,6 +285,21 @@ mod tests {
         let total: f64 = w.iter().sum();
         let mut rng = ChaCha8Rng::seed_from_u64(3);
         let n = 200_000;
+        // Keyed noise over keys and positions: the same distribution, the same token for the same
+        // key and position, ban and greedy as `sample`'s.
+        let mut counts = [0u32; 4];
+        for i in 0..n as u64 {
+            let id = keyed(&row, &p, 0, &[], i / 7, i % 7).id;
+            assert_eq!(keyed(&row, &p, 0, &[], i / 7, i % 7).id, id);
+            counts[ids.iter().position(|&i| i as u32 == id).unwrap()] += 1;
+        }
+        assert_eq!(counts[3], 0);
+        for i in 0..3 {
+            let f = f64::from(counts[i]) / f64::from(n);
+            assert!((f - w[i] / total).abs() < 0.005, "keyed: {counts:?}");
+        }
+        assert!((0..400).all(|k| keyed(&row, &params(50.0, 1.0, 0), 0, &[7, 9, 3], k, 0).id == 4));
+        assert_eq!(keyed(&row, &params(0.0, 1.0, 0), 0, &[], 5, 5).id, 7);
         for guess in [7, 9, 4, 100] {
             let mut counts = [0u32; 4];
             for _ in 0..n {

@@ -826,6 +826,84 @@ pub fn gdn(
     })
 }
 
+/// [`gdn_conv`] over a draft tree of rows per sequence: row t of a sequence follows its row
+/// `parents[t]` (i32 `[n]`; -1: the slot's state) in place of row t - 1, and every row's output is
+/// the op's on its branch alone (`larch_gdn_conv_tree`). A slot changes only where `keeps` (i32
+/// `[seqs]`) names one of its sequence's rows, -1 none: it then holds the state after that row's
+/// branch. So a check writes no state, and its kept branch is its rows again with the last kept.
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_conv_tree(
+    s: &Stream,
+    x: &Tensor,
+    w: &Tensor,
+    state: &GdnState,
+    layer: u32,
+    slots: &Tensor,
+    q_lens: &Tensor,
+    parents: &Tensor,
+    keeps: Option<&Tensor>,
+    out: &Tensor,
+) -> Result<(), KError> {
+    let (x, w, st) = (on(s, x)?, on(s, w)?, state.raw(s, layer)?);
+    let (sl, ql, pa, k, o) = (
+        on(s, slots)?,
+        on(s, q_lens)?,
+        on(s, parents)?,
+        on_opt(s, keeps)?,
+        written(s, out)?,
+    );
+    // SAFETY: see the module docs; the state buffers hold every layer (GdnState::raw).
+    check(unsafe { sys::larch_gdn_conv_tree(s.raw, &x, &w, &st, &sl, &ql, &pa, ptr(&k), &o) })
+}
+
+/// [`gdn`] over a draft tree of rows per sequence: `parents` and `keeps` as [`gdn_conv_tree`]'s
+/// (`larch_gdn_tree`).
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_tree(
+    s: &Stream,
+    qkv: &Tensor,
+    alpha: &Tensor,
+    beta: &Tensor,
+    dt_bias: &Tensor,
+    a: &Tensor,
+    eps: f32,
+    state: &GdnState,
+    layer: u32,
+    slots: &Tensor,
+    q_lens: &Tensor,
+    parents: &Tensor,
+    keeps: Option<&Tensor>,
+    out: &Tensor,
+) -> Result<(), KError> {
+    let (q, al, be) = (on(s, qkv)?, on(s, alpha)?, on(s, beta)?);
+    let (dt, a, st) = (on(s, dt_bias)?, on(s, a)?, state.raw(s, layer)?);
+    let (sl, ql, pa, k, o) = (
+        on(s, slots)?,
+        on(s, q_lens)?,
+        on(s, parents)?,
+        on_opt(s, keeps)?,
+        written(s, out)?,
+    );
+    // SAFETY: see the module docs; the state buffers hold every layer (GdnState::raw).
+    check(unsafe {
+        sys::larch_gdn_tree(
+            s.raw,
+            &q,
+            &al,
+            &be,
+            &dt,
+            &a,
+            eps,
+            &st,
+            &sl,
+            &ql,
+            &pa,
+            ptr(&k),
+            &o,
+        )
+    })
+}
+
 /// [`silu_mul`] on f32 tensors.
 pub fn silu_mul_f32(s: &Stream, gate: &Tensor, up: &Tensor, out: &Tensor) -> Result<(), KError> {
     let (g, u, o) = (on(s, gate)?, on(s, up)?, written(s, out)?);
@@ -967,6 +1045,14 @@ pub fn kv_write(
     check(unsafe { sys::larch_kv_write(s.raw, &k, &v, &sl, &p) })
 }
 
+/// Copies the K and V of slot `from[i]` to slot `to[i]` at every layer of `pool`, byte for byte: i32
+/// `[n]` each, no slot written twice and none both read and written (`larch_kv_copy`).
+pub fn kv_copy(s: &Stream, from: &Tensor, to: &Tensor, pool: &KvPool) -> Result<(), KError> {
+    let (f, t, p) = (on(s, from)?, on(s, to)?, pool.raw(s, 0)?);
+    // SAFETY: see the module docs; the pool buffers hold every layer (KvPool::raw).
+    check(unsafe { sys::larch_kv_copy(s.raw, &f, &t, &p) })
+}
+
 /// One query row per sequence, attending to `seq_lens[r]` positions; 0 marks a padding row.
 #[allow(clippy::too_many_arguments)]
 pub fn attn_decode(
@@ -1010,8 +1096,13 @@ pub fn attn_prefill(
     check(unsafe { sys::larch_attn_prefill(s.raw, &q, &p, &bt, &st, &ql, scale, &o) })
 }
 
-/// The general attention entry, causal: prefill's spans at decode's `splits`, each row attending to
-/// every position before it.
+/// The general attention entry: prefill's spans at decode's `splits`, each row attending to every
+/// position before its span, then to its span's rows causally, or with `mask` (i32 `[rows]`, bit i =
+/// the span's row i; every span <= 32 rows) to those its entry names: a draft tree's ancestors and
+/// itself. `window` > 0 keeps only positions less than `window` before a row's own (sliding-window
+/// layers). At nonzero `splits` without a window each row is bit-identical to its one-row decode;
+/// at splits 0 or with a window a backend may read a span's K and V once for all its rows, and a
+/// backend without windows answers [`KError::Unsupported`].
 #[allow(clippy::too_many_arguments)]
 pub fn attn(
     s: &Stream,
@@ -1021,13 +1112,16 @@ pub fn attn(
     block_table: &Tensor,
     q_start_pos: &Tensor,
     q_lens: &Tensor,
+    mask: Option<&Tensor>,
+    window: u32,
     splits: u32,
     scale: f32,
     out: &Tensor,
 ) -> Result<(), KError> {
     let (q, p, bt) = (on(s, q)?, pool.raw(s, layer)?, on(s, block_table)?);
     let (st, ql, o) = (on(s, q_start_pos)?, on(s, q_lens)?, written(s, out)?);
-    // SAFETY: see the module docs; null mask and sinks and window 0 are the causal entry.
+    let m = on_opt(s, mask)?;
+    // SAFETY: see the module docs; a null mask is the causal entry, null sinks none.
     check(unsafe {
         sys::larch_attn(
             s.raw,
@@ -1036,9 +1130,9 @@ pub fn attn(
             &bt,
             &st,
             &ql,
+            ptr(&m),
             std::ptr::null(),
-            std::ptr::null(),
-            0,
+            window,
             splits,
             scale,
             &o,

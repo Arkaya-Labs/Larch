@@ -178,6 +178,10 @@ pub(crate) fn page_store_bytes(
 /// keeps 4 %: a 15 % plan's margin (11 % more, 2.1 GB of the 24 GB M5's 19.06 GB) only moved as many
 /// more bytes of experts to the CPU, the same RAM in all, and cost decode a layer per 381 MB on m18.
 /// Raise it if a load at 4 % shows memory pressure level 2 where llama.cpp's same load does not.
+/// A load the loader rewrote into planes (`Model::expert_planes`) counts as mapped after the load:
+/// its copy holds the file's bytes, and Splash keeps max(2 %, 1 GiB) under the working set for the
+/// same load (8 Dec, M5 24 GB, q36, 4 chats with the drafter: 1,762 KV blocks against 1,440
+/// native). Raise it if a planes load shows memory pressure level 2 where the mapped one does not.
 fn headroom(before: &DeviceProps, c: &ModelConfig, mapped: bool) -> u64 {
     let unified = before.backend == Backend::Cpu || before.flags & DeviceProps::CAP_UNIFIED != 0;
     // Inkling 2 is an MoE too, and Metal wraps its file as the transformer's.
@@ -442,7 +446,8 @@ pub(crate) fn guess_bytes(
     let ctx = max_context.min(c.ctx_train);
     spares
         + drafter.map_or(0, |d| {
-            d.load_bytes() + drafter_bytes(d, c.d_model, rows as usize, ctx, seats)
+            let blocks = crate::guess::draft_blocks(seats);
+            d.load_bytes_for(blocks) + drafter_bytes(d, c.d_model, rows as usize, ctx, seats)
         })
         + mtp.map_or(0, |w| w + mtp_bytes(c, rows as usize, ctx, seats))
 }

@@ -17,7 +17,7 @@
  * stream returns, or larch_event_sync on an event recorded on it after the download, and holds the
  * data once that returns LARCH_OK (a backend may finish earlier, never later).
  *
- * ABI 3 to 10 add entries a backend may lack: it then answers a call LARCH_ERR_UNSUPPORTED, after the
+ * ABI 3 to 12 add entries a backend may lack: it then answers a call LARCH_ERR_UNSUPPORTED, after the
  * same argument checks as every backend (so a malformed call is still INVALID_ARG). The CPU devices
  * have them all. */
 #ifndef LARCH_H
@@ -29,7 +29,7 @@
 extern "C" {
 #endif
 
-#define LARCH_ABI_VERSION 10
+#define LARCH_ABI_VERSION 12
 
 typedef enum {
   LARCH_OK = 0,
@@ -60,12 +60,21 @@ typedef enum {
   LARCH_Q3_K,     /* weights only: a GPU backend without its kernels answers UNSUPPORTED */
   LARCH_Q2_K,     /* ABI 5, weights only: a GPU backend answers UNSUPPORTED where it has no kernel for it (CUDA has
                       embed, dequant and the mmvq_id calls) */
-  LARCH_NVFP4     /* ABI 7, weights only (GGML type 40): 64 weights a block in 36 bytes, four scales then 32 bytes of
+  LARCH_NVFP4,    /* ABI 7, weights only (GGML type 40): 64 weights a block in 36 bytes, four scales then 32 bytes of
                       E2M1 codes. Sub-block s (16 weights) has scale d_s = ggml_ue4m3_to_fp32(byte s): an unsigned
                       E4M3 (bias 7, the sign bit ignored) at half its value, 0x00 and 0x7F decoding to 0; its weight
                       j < 8 is the low nibble of byte 4 + 8 s + j and weight j + 8 its high nibble, each the value
                       kvalues_mxfp4[code] d_s (codes 0-15: 0 1 2 3 4 6 8 12 0 -1 -2 -3 -4 -6 -8 -12). A GPU backend
                       answers UNSUPPORTED where it has no kernel for it (every one, for now). */
+  /* ABI 12, weights only: Splash's planes of Q4_K, Q5_K, Q6_K, Q3_K and Q8_0 in 64-row tiles, the same block
+   * elements and block bytes as their GGUF format, so a tensor is its GGUF rows' size (see larch_planes_repack).
+   * Metal's mmvq_id, fused_moe_gate_up and fused_moe_down read them (LARCH_METAL_EXPERT_PLANES=1); other ops
+   * and backends answer UNSUPPORTED. */
+  LARCH_PL_Q4_K,
+  LARCH_PL_Q5_K,
+  LARCH_PL_Q6_K,
+  LARCH_PL_Q3_K,
+  LARCH_PL_Q8_0
 } larch_dtype;
 
 /* larch_device_props.flags */
@@ -421,6 +430,13 @@ larch_status larch_mmvq_id_i8(larch_stream*, const larch_tensor* w_hot, const la
 /* out_f16 = w_quant dequantized, the scratch gemm reads. w_quant: [n, k], any quant dtype.
  * out_f16: f16 [n, k]. */
 larch_status larch_dequant(larch_stream*, const larch_tensor* w_quant, const larch_tensor* out_f16);
+/* ABI 12, on the host (no device, no stream; every library has it): `rows` GGUF rows of k elements in `native`
+ * (Q4_K, Q5_K, Q6_K, Q3_K or Q8_0) at src as the matching LARCH_PL_* planes at dst, the same byte count
+ * (rows * k / block elements * block bytes). Tile t (rows [64 t, 64 t + 64)) is the bytes of those GGUF rows,
+ * rewritten in place of them, so a tensor keeps its GGUF file offset. src == dst repacks in place; other
+ * overlap is undefined. INVALID_ARG: another dtype, rows not a multiple of 64, k not a positive multiple of the
+ * block, a byte count past uint64_t, or a null pointer (dst is then untouched). */
+larch_status larch_planes_repack(larch_dtype native, const void* src, void* dst, uint64_t rows, uint64_t k);
 /* c = alpha * a b_t^T + beta * c + bias, as BLAS with the cuBLASLt bias epilogue (bias is not scaled);
  * c is not read when beta == 0. cuBLAS/hipBLAS/MPS or own. a_f16: f16 [m, k]. b_f16_t: f16 [n, k],
  * the weight, transposed. bias_or_null: f32 [n] or NULL. c: f16 [m, n]; f32 for the lm_head, and for an
@@ -457,6 +473,12 @@ larch_status larch_add(larch_stream*, const larch_tensor* a_f32, const larch_ten
  * n_kv_heads, head_dim]. slots_i32: i32 [rows]. */
 larch_status larch_kv_write(larch_stream*, const larch_tensor* k, const larch_tensor* v,
                               const larch_tensor* slots_i32, const larch_kv_pool* pool);
+/* ABI 11: copies the K and V of slot from_i32[i] to slot to_i32[i] at every one of the pool's n_layers
+ * layers (its layer is checked as by every op, and names none), byte for byte, for each i: a draft tree's
+ * kept branch moved to its positions. from_i32, to_i32: i32 [n]; every slot in range, no slot named twice
+ * in to_i32 and none named in both (a slot copied onto itself is the caller's to skip). */
+larch_status larch_kv_copy(larch_stream*, const larch_tensor* from_i32, const larch_tensor* to_i32,
+                             const larch_kv_pool* pool);
 /* Attention, all three ops: per head, softmax(scale * q k^T) v over the pool's layer. q: f16 [rows,
  * n_heads, head_dim], head_dim the pool's, n_heads a multiple of n_kv_heads; q head h reads kv head
  * h / (n_heads / n_kv_heads) (GQA). out: f16, q's shape. Positions are read from the pool, so
@@ -488,7 +510,9 @@ larch_status larch_attn_prefill(larch_stream*, const larch_tensor* q, const larc
  * The verify contract: without sinks and window, each row is bit-identical to larch_attn_decode, at
  * the same nonzero splits, of that row alone over a sequence whose positions hold, in order, the K and
  * V of the positions the row attends to; so a chain's row j equals decode with seq_len
- * q_start_pos + j + 1, and a tree's rows equal decode along each branch. */
+ * q_start_pos + j + 1, and a tree's rows equal decode along each branch. At splits 0, or with a window,
+ * a backend may compute a sequence's rows together, reading each position's K and V once for all of
+ * them: each row then equals that decode only within f16 rounding, not bit for bit. */
 larch_status larch_attn(larch_stream*, const larch_tensor* q, const larch_kv_pool* pool,
                           const larch_tensor* block_table_i32, const larch_tensor* q_start_pos_i32,
                           const larch_tensor* q_lens_i32, const larch_tensor* mask_or_null,
@@ -608,6 +632,24 @@ larch_status larch_gdn(larch_stream*, const larch_tensor* qkv, const larch_tenso
                          const larch_gdn_state* state, const larch_tensor* slots_i32,
                          const larch_tensor* q_lens_i32, const larch_tensor* snap_slots_or_null,
                          const larch_tensor* out);
+/* ABI 11, the two ops over a tree of rows per sequence (a draft tree's check), which write a slot only where
+ * asked: each takes the arguments of its op above but snap_slots, under its checks, then parents_i32 (i32
+ * [rows]): row t of a sequence follows that sequence's row parents_i32[r] (with -1 <= it < t), or the
+ * slot's state for -1, in place of row t - 1. Every row's output is then the op's on the rows of its
+ * branch alone (its ancestors from the root in order, then itself), bit for bit on the same device;
+ * parents t - 1 (a chain) give the op's outputs. keeps_i32_or_null (i32 [seqs], NULL for all -1): with
+ * -1 <= keeps_i32[s] < q_lens_i32[s], sequence s's slot then holds the op's state after the rows of its row
+ * keeps_i32[s]'s branch, else (-1) it keeps the state it had. So a check runs its rows writing nothing,
+ * and keeps a branch by running its recorded rows again with that branch's last row kept. */
+larch_status larch_gdn_conv_tree(larch_stream*, const larch_tensor* x, const larch_tensor* w,
+                                   const larch_gdn_state* state, const larch_tensor* slots_i32,
+                                   const larch_tensor* q_lens_i32, const larch_tensor* parents_i32,
+                                   const larch_tensor* keeps_i32_or_null, const larch_tensor* out);
+larch_status larch_gdn_tree(larch_stream*, const larch_tensor* qkv, const larch_tensor* alpha,
+                              const larch_tensor* beta, const larch_tensor* dt_bias, const larch_tensor* a, float eps,
+                              const larch_gdn_state* state, const larch_tensor* slots_i32,
+                              const larch_tensor* q_lens_i32, const larch_tensor* parents_i32,
+                              const larch_tensor* keeps_i32_or_null, const larch_tensor* out);
 
 /* Fused layer entries (ABI 4): each is a sequence of the ops above in one call, for one- and few-row decode.
  * Each takes exactly the arguments of its sequence's ops, under their checks, and gives the bytes of that

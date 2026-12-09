@@ -282,3 +282,189 @@ fn a_q4_k_drafter_proposes() {
     let logits = drafter.last_logits(&s, 7).unwrap();
     assert!(logits.iter().all(|v| v.is_finite()) && logits.iter().any(|&v| v != 0.0));
 }
+
+/// One pass for several sequences gives each the guesses and chances it gets alone, bit for bit on
+/// the CPU, which computes each row on its own: DFlash and DFlash2 (its window's ring, its convs
+/// and selector), caches of different lengths, anchors and guess counts. Past the rows its load
+/// made room for, a pass is refused.
+#[test]
+fn a_batched_proposal_is_each_ones_own() {
+    let dev = Device::open(CPU).unwrap();
+    let s = Stream::new(&dev).unwrap();
+    for name in ["dflash", "dflash2"] {
+        let path = Path::new(DATA).join(format!("{name}-tiny.gguf"));
+        let one = DflashDrafter::load(&path, &dev, &s).unwrap();
+        let many = DflashDrafter::load_for(&path, &dev, &s, 3).unwrap();
+        let bytes = std::fs::read(Path::new(DATA).join(format!("{name}-case.gguf"))).unwrap();
+        let g = Gguf::parse(&bytes).unwrap();
+        let load = |name: &str| {
+            let t = g.tensor(name).unwrap();
+            let at = (g.data_offset + t.offset) as usize;
+            let b = Buffer::alloc(&dev, t.bytes).unwrap();
+            s.upload(&b, 0, &bytes[at..at + t.bytes as usize]).unwrap();
+            (b, larch_model::gguf::dtype(t.ggml_type).unwrap(), t.shape())
+        };
+        let ((tb, tdt, ts), (eb, edt, es), (hb, hdt, hs)) = (
+            load("taps.0"),
+            load("token_embd.weight"),
+            load("output.weight"),
+        );
+        let taps = Tensor::new(&tb, 0, tdt, &ts).unwrap();
+        let embed = Tensor::new(&eb, 0, edt, &es).unwrap();
+        let head = Tensor::new(&hb, 0, hdt, &hs).unwrap();
+        let rows = (ts[0] / one.target_layers().len() as i64) as u32;
+        // Three sequences fed the taps 1, 2 and 5 times, on each drafter.
+        let caches = |d: &DflashDrafter| -> Vec<larch_model::DraftCache> {
+            [1, 2, 5]
+                .map(|times| {
+                    let mut c = d.cache(&dev, &s, 256).unwrap();
+                    for _ in 0..times {
+                        d.observe(&s, &mut c, &taps, 0..rows).unwrap();
+                    }
+                    c
+                })
+                .into()
+        };
+        let (alone, together) = (caches(&one), caches(&many));
+        let block = one.block();
+        let wants = [(1, block - 1), (5, 3), (9, 2)];
+        let ask = |c, (anchor, n): (u32, u32)| larch_model::Ask {
+            cache: c,
+            anchor,
+            before: &[],
+            n,
+        };
+        let want: Vec<_> = (alone.iter().zip(wants))
+            .map(|(c, w)| {
+                let a = ask(c, w);
+                one.propose(&s, a.cache, &embed, &head, a.anchor, a.before, a.n)
+                    .unwrap()
+            })
+            .collect();
+        let asks: Vec<_> = (together.iter().zip(wants))
+            .map(|(c, w)| ask(c, w))
+            .collect();
+        let got = many.propose_many(&s, &embed, &head, &asks).unwrap();
+        assert_eq!(got, want, "{name}");
+        // One at a time on the larger load too, and past its rows in more passes: on the load
+        // for one block, and one full block more than three blocks of 16 rows hold.
+        let first = many.propose_many(&s, &embed, &head, &asks[..1]).unwrap();
+        assert_eq!(first[..], want[..1], "{name}");
+        let asks_alone: Vec<_> = (alone.iter().zip(wants)).map(|(c, w)| ask(c, w)).collect();
+        let passes = one.propose_many(&s, &embed, &head, &asks_alone).unwrap();
+        assert_eq!(passes, want, "{name}");
+        let (full, own) = (
+            ask(&together[2], (1, block - 1)),
+            ask(&alone[2], (1, block - 1)),
+        );
+        let its = one.propose_many(&s, &embed, &head, &[own]).unwrap();
+        let most = (3 * 16 / block) as usize;
+        let got = many.propose_many(&s, &embed, &head, &vec![full; most + 1]);
+        assert_eq!(got.unwrap(), vec![its[0].clone(); most + 1], "{name}");
+        assert!(
+            many.propose_many(&s, &embed, &head, &[])
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+/// DFlash2's draft tree holds its chain as the likeliest path from the anchor, as far as that path
+/// reaches in the tree's rows, each row after its parent, its chances never above its parent's; a
+/// drafter without the selector grows none. A tree's kept branch observed by its rows (not
+/// consecutive) leaves the cache that those rows' taps observed in order leave, bit for bit.
+#[test]
+fn a_tree_holds_the_chain_and_observes_its_branch() {
+    let dev = Device::open(CPU).unwrap();
+    let s = Stream::new(&dev).unwrap();
+    let prior = larch_model::odds::Acceptance::PRIOR;
+    for name in ["dflash", "dflash2"] {
+        let path = Path::new(DATA).join(format!("{name}-tiny.gguf"));
+        let d = DflashDrafter::load(&path, &dev, &s).unwrap();
+        let bytes = std::fs::read(Path::new(DATA).join(format!("{name}-case.gguf"))).unwrap();
+        let g = Gguf::parse(&bytes).unwrap();
+        let raw = |name: &str| {
+            let t = g.tensor(name).unwrap();
+            let at = (g.data_offset + t.offset) as usize;
+            let dt = larch_model::gguf::dtype(t.ggml_type).unwrap();
+            (&bytes[at..at + t.bytes as usize], dt, t.shape())
+        };
+        let upload = |b: &[u8]| {
+            let buf = Buffer::alloc(&dev, b.len() as u64).unwrap();
+            s.upload(&buf, 0, b).unwrap();
+            buf
+        };
+        let ((tb, tdt, ts), (eb, edt, es), (hb, hdt, hs)) = (
+            raw("taps.0"),
+            raw("token_embd.weight"),
+            raw("output.weight"),
+        );
+        let (taps_buf, eb, hb) = (upload(tb), upload(eb), upload(hb));
+        assert_eq!(tdt, DType::F32);
+        let taps = Tensor::new(&taps_buf, 0, tdt, &ts).unwrap();
+        let embed = Tensor::new(&eb, 0, edt, &es).unwrap();
+        let head = Tensor::new(&hb, 0, hdt, &hs).unwrap();
+        let k = d.target_layers().len();
+        let rows = ts[0] as usize / k;
+        let mut c = d.cache(&dev, &s, 256).unwrap();
+        d.observe(&s, &mut c, &taps, 0..rows as u32).unwrap();
+        let block = d.block();
+        let tree = d.propose_tree(&s, &c, &embed, &head, 1, &[], 10_000, &prior);
+        if !d.grows_trees() {
+            assert_eq!(tree, Err(larch_kernels::KError::Unsupported), "{name}");
+        } else {
+            let (chain, _) = d.propose(&s, &c, &embed, &head, 1, &[], block - 1).unwrap();
+            let (tokens, parents, odds) = tree.unwrap();
+            assert!(tokens.len() < 16 && tokens.len() >= chain.len(), "{name}");
+            assert_eq!((parents.len(), odds.len()), (tokens.len(), tokens.len()));
+            for (i, &p) in parents.iter().enumerate() {
+                assert!(
+                    (0..=i as i32).contains(&p),
+                    "{name}: row {} after its parent",
+                    i + 1
+                );
+                let up = if p == 0 {
+                    1.0
+                } else {
+                    odds[p as usize - 1].chance
+                };
+                assert!(
+                    odds[i].chance > 0.0 && odds[i].chance <= up,
+                    "{name}: row {}",
+                    i + 1
+                );
+            }
+            // Rows 1, 2, .. each the child of the row before: the likeliest path.
+            let deep = (parents.iter().enumerate()).take_while(|&(i, &p)| p == i as i32);
+            let deep = deep.count();
+            assert!(deep >= 1, "{name}: {parents:?}");
+            assert_eq!(tokens[..deep], chain[..deep], "{name}");
+        }
+        // Rows 0, 2 and 3 observed in place, and observed in order from taps that hold them.
+        let branch = [0u32, 2, 3];
+        let mut f = vec![0f32; ts[0] as usize * ts[1] as usize];
+        s.download(&taps_buf, 0, &mut f).unwrap();
+        let width = ts[1] as usize;
+        let mut moved = Vec::new();
+        for j in 0..k {
+            for &r in &branch {
+                moved.extend_from_slice(&f[(j * rows + r as usize) * width..][..width]);
+            }
+        }
+        let moved_buf = Buffer::alloc(&dev, 4 * moved.len() as u64).unwrap();
+        s.upload(&moved_buf, 0, &moved).unwrap();
+        let in_order = Tensor::new(&moved_buf, 0, DType::F32, &[(k * 3) as i64, ts[1]]).unwrap();
+        let (mut a, mut b) = (
+            d.cache(&dev, &s, 256).unwrap(),
+            d.cache(&dev, &s, 256).unwrap(),
+        );
+        d.observe(&s, &mut a, &taps, 0..rows as u32).unwrap();
+        d.observe(&s, &mut b, &taps, 0..rows as u32).unwrap();
+        d.observe_rows(&s, &mut a, &taps, &branch).unwrap();
+        d.observe(&s, &mut b, &in_order, 0..3).unwrap();
+        assert_eq!(a.len(), b.len(), "{name}");
+        let next = |c| d.propose(&s, c, &embed, &head, 7, &[], block - 1).unwrap();
+        assert_eq!(next(&a), next(&b), "{name}");
+        assert!(d.observe_rows(&s, &mut a, &taps, &[rows as u32]).is_err());
+    }
+}

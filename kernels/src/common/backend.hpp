@@ -9,6 +9,10 @@
 
 struct vv_ops;
 
+// Splash's planes (larch_planes_repack): no backend has kernels for them yet, so every no_weights holds them.
+inline constexpr uint32_t VV_PLANES = 1u << LARCH_PL_Q4_K | 1u << LARCH_PL_Q5_K | 1u << LARCH_PL_Q6_K |
+                                      1u << LARCH_PL_Q3_K | 1u << LARCH_PL_Q8_0;
+
 struct larch_device {
   const vv_ops* ops;
 };
@@ -100,7 +104,10 @@ struct vv_ops {
   // backend lacks the pages of are refused the same way before its kv_write and attention ops run.
   uint32_t kv_dtypes = 1u << LARCH_F16;
   // The weight dtypes this backend has no kernels for, refused the same way before its quant ops run.
-  uint32_t no_weights = 1u << LARCH_Q3_K | 1u << LARCH_Q2_K | 1u << LARCH_NVFP4;
+  uint32_t no_weights = 1u << LARCH_Q3_K | 1u << LARCH_Q2_K | 1u << LARCH_NVFP4 | VV_PLANES;
+  // Of no_weights, the dtypes the routed-expert entries still take (mmvq_id, fused_moe_gate_up, fused_moe_down's
+  // down_w): Metal's planes (LARCH_METAL_EXPERT_PLANES), which every other op refuses before it runs.
+  uint32_t expert_weights = 0;
   larch_status (*device_set_threads)(larch_device*, uint32_t threads) = nullptr;
   larch_status (*buffer_alloc_host)(larch_device*, uint64_t bytes, larch_buffer** out, void** host) = nullptr;
   larch_status (*buffer_alloc_link)(larch_device*, uint64_t bytes, larch_buffer** out, void** host) = nullptr;
@@ -260,6 +267,18 @@ struct vv_ops {
                               const larch_tensor* table_or_null, const larch_tensor* x_f16,
                               const larch_tensor* ids_i32, const larch_tensor* weights_or_null,
                               const larch_tensor* out) = nullptr;
+  // ABI 11: a draft tree's check (larch.h).
+  larch_status (*gdn_conv_tree)(larch_stream*, const larch_tensor* x, const larch_tensor* w,
+                                 const larch_gdn_state* state, const larch_tensor* slots_i32,
+                                 const larch_tensor* q_lens_i32, const larch_tensor* parents_i32,
+                                 const larch_tensor* keeps_i32_or_null, const larch_tensor* out) = nullptr;
+  larch_status (*gdn_tree)(larch_stream*, const larch_tensor* qkv, const larch_tensor* alpha,
+                            const larch_tensor* beta, const larch_tensor* dt_bias, const larch_tensor* a, float eps,
+                            const larch_gdn_state* state, const larch_tensor* slots_i32,
+                            const larch_tensor* q_lens_i32, const larch_tensor* parents_i32,
+                            const larch_tensor* keeps_i32_or_null, const larch_tensor* out) = nullptr;
+  larch_status (*kv_copy)(larch_stream*, const larch_tensor* from_i32, const larch_tensor* to_i32,
+                           const larch_kv_pool* pool) = nullptr;
 };
 
 // The debug op's entry (dispatch.cpp): INVALID_ARG for a null handle or while the stream captures,

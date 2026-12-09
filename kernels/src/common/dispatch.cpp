@@ -78,6 +78,10 @@ static constexpr const char* NO_WEIGHTS = "no kernels for this weight dtype on t
 static bool no_weights(const larch_stream* s, const larch_tensor* w) {
   return s && w && uint32_t(w->dtype) < 32 && (s->ops->no_weights >> w->dtype & 1);
 }
+// no_weights for a routed expert's weights, which may also be one of vv_ops::expert_weights.
+static bool no_expert_weights(const larch_stream* s, const larch_tensor* w) {
+  return no_weights(s, w) && !(uint32_t(w->dtype) < 32 && (s->ops->expert_weights >> w->dtype & 1));
+}
 
 uint32_t larch_abi_version(void) { return LARCH_ABI_VERSION; }
 
@@ -280,7 +284,7 @@ larch_status larch_mmvq_verify(larch_stream* s, const larch_tensor* w_quant, con
 larch_status larch_mmvq_id(larch_stream* s, const larch_tensor* w_quant, const larch_tensor* x_f16,
                              const larch_tensor* ids_i32, const larch_tensor* bias_or_null,
                              const larch_tensor* weights_or_null, const larch_tensor* out) {
-  if (s && (!s->ops->mmvq_id || no_weights(s, w_quant)))
+  if (s && (!s->ops->mmvq_id || no_expert_weights(s, w_quant)))
     return unsupported("mmvq_id", s, s->ops->mmvq_id ? NO_WEIGHTS : NO_OP, [&](const cpu::sizer& b) {
       cpu::check_mmvq_id(b, w_quant, x_f16, ids_i32, bias_or_null, weights_or_null, out);
     });
@@ -558,18 +562,20 @@ larch_status larch_gdn(larch_stream* s, const larch_tensor* qkv, const larch_ten
 // The fused entries (ABI 4): why s's backend answers one UNSUPPORTED after the shared checks (it lacks the entry, a
 // weight's kernels or the pool's pages), or null when it runs it.
 static const char* lacks(const larch_stream* s, bool slot, std::initializer_list<const larch_tensor*> weights,
-                         const larch_kv_pool* pool = nullptr) {
+                         const larch_kv_pool* pool = nullptr, std::initializer_list<const larch_tensor*> experts = {}) {
   if (!s) return nullptr;
   if (!slot) return NO_OP;
   for (const larch_tensor* w : weights)
     if (no_weights(s, w)) return NO_WEIGHTS;
+  for (const larch_tensor* w : experts)
+    if (no_expert_weights(s, w)) return NO_WEIGHTS;
   return no_pages(s, pool) ? NO_PAGES : nullptr;
 }
 
 larch_status larch_fused_moe_gate_up(larch_stream* s, const larch_tensor* gate_w, const larch_tensor* up_w,
                                        const larch_tensor* x_f16, const larch_tensor* ids_i32,
                                        const larch_tensor* out) {
-  if (const char* why = lacks(s, s && s->ops->fused_moe_gate_up, {gate_w, up_w}))
+  if (const char* why = lacks(s, s && s->ops->fused_moe_gate_up, {}, nullptr, {gate_w, up_w}))
     return unsupported("fused_moe_gate_up", s, why, [&](const cpu::sizer& b) {
       cpu::check_fused_moe_gate_up(b, gate_w, up_w, x_f16, ids_i32, out);
     });
@@ -580,7 +586,7 @@ larch_status larch_fused_moe_down(larch_stream* s, const larch_tensor* down_w, c
                                     const larch_tensor* ids_i32, const larch_tensor* weights_f32,
                                     const larch_tensor* shared_w_or_null, const larch_tensor* shared_act_or_null,
                                     const larch_tensor* shared_gate_or_null, const larch_tensor* x_f32) {
-  if (const char* why = lacks(s, s && s->ops->fused_moe_down, {down_w, shared_w_or_null}))
+  if (const char* why = lacks(s, s && s->ops->fused_moe_down, {shared_w_or_null}, nullptr, {down_w}))
     return unsupported("fused_moe_down", s, why, [&](const cpu::sizer& b) {
       cpu::check_fused_moe_down(b, down_w, act_f16, ids_i32, weights_f32, shared_w_or_null, shared_act_or_null,
                                 shared_gate_or_null, x_f32);
@@ -656,6 +662,41 @@ larch_status larch_fused_attn_in(larch_stream* s, const larch_tensor* q_in_f16, 
     });
   VV_FORWARD(s, fused_attn_in, s, q_in_f16, k_f16, v_f16, q_norm_or_null, k_norm_or_null, eps, pos_i32, p, slots_i32,
              pool, q_f16, gate_or_null);
+}
+
+larch_status larch_gdn_conv_tree(larch_stream* s, const larch_tensor* x, const larch_tensor* w,
+                                   const larch_gdn_state* state, const larch_tensor* slots_i32,
+                                   const larch_tensor* q_lens_i32, const larch_tensor* parents_i32,
+                                   const larch_tensor* keeps_i32_or_null, const larch_tensor* out) {
+  if (s && !s->ops->gdn_conv_tree)
+    return unsupported("gdn_conv_tree", s, NO_OP, [&](const cpu::sizer& b) {
+      cpu::check_gdn_tree(b, cpu::check_gdn_conv(b, x, w, state, slots_i32, q_lens_i32, nullptr, out), parents_i32,
+                          keeps_i32_or_null);
+    });
+  VV_FORWARD(s, gdn_conv_tree, s, x, w, state, slots_i32, q_lens_i32, parents_i32, keeps_i32_or_null, out);
+}
+
+larch_status larch_gdn_tree(larch_stream* s, const larch_tensor* qkv, const larch_tensor* alpha,
+                              const larch_tensor* beta, const larch_tensor* dt_bias, const larch_tensor* a, float eps,
+                              const larch_gdn_state* state, const larch_tensor* slots_i32,
+                              const larch_tensor* q_lens_i32, const larch_tensor* parents_i32,
+                              const larch_tensor* keeps_i32_or_null, const larch_tensor* out) {
+  if (s && !s->ops->gdn_tree)
+    return unsupported("gdn_tree", s, NO_OP, [&](const cpu::sizer& b) {
+      cpu::check_gdn_tree(
+          b, cpu::check_gdn(b, qkv, alpha, beta, dt_bias, a, eps, state, slots_i32, q_lens_i32, nullptr, out),
+          parents_i32, keeps_i32_or_null);
+    });
+  VV_FORWARD(s, gdn_tree, s, qkv, alpha, beta, dt_bias, a, eps, state, slots_i32, q_lens_i32, parents_i32,
+             keeps_i32_or_null, out);
+}
+
+larch_status larch_kv_copy(larch_stream* s, const larch_tensor* from_i32, const larch_tensor* to_i32,
+                             const larch_kv_pool* pool) {
+  if (s && (!s->ops->kv_copy || no_pages(s, pool)))
+    return unsupported("kv_copy", s, s->ops->kv_copy ? NO_PAGES : NO_OP,
+                       [&](const cpu::sizer& b) { cpu::check_kv_copy(b, from_i32, to_i32, pool); });
+  VV_FORWARD(s, kv_copy, s, from_i32, to_i32, pool);
 }
 
 larch_status larch_draft_conv(larch_stream* s, const larch_tensor* x_f16, const larch_tensor* dyn_f32,
