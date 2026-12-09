@@ -394,6 +394,12 @@ pub trait Tool: Send + Sync {
     fn needs(&self) -> Vec<String> {
         Vec::new()
     }
+    /// A JSON Schema a call's arguments may fit in place of `spec`'s: values an earlier release
+    /// offered the model, which its saved chats and other callers still send. The model is never
+    /// shown it, nor told of it when a call fits neither (`Registry::resolve`).
+    fn accepts(&self) -> Option<Value> {
+        None
+    }
 }
 
 type Call = fn(&Value, &ToolCtx) -> Result<String, ToolError>;
@@ -404,6 +410,8 @@ pub(crate) struct Builtin {
     spec: ToolSpec,
     call: Call,
     prepare: Prepare,
+    /// `Tool::accepts`.
+    accepts: Option<Value>,
 }
 
 impl Builtin {
@@ -424,6 +432,31 @@ impl Builtin {
             schema,
             call,
         ))
+    }
+
+    /// `boxed`, whose calls may fit `accepts` in place of `schema` (`Tool::accepts`).
+    pub fn accepting(
+        name: &str,
+        description: &str,
+        permission: Permission,
+        max_result_tokens: u32,
+        schema: Value,
+        mut accepts: Value,
+        call: Call,
+    ) -> Box<dyn Tool> {
+        accepts["additionalProperties"] = Value::Bool(false);
+        let tool = Self::new(
+            name,
+            description,
+            permission,
+            max_result_tokens,
+            schema,
+            call,
+        );
+        Box::new(Builtin {
+            accepts: Some(accepts),
+            ..tool
+        })
     }
 
     /// A built-in write, whose `prepare` runs before the user is asked.
@@ -480,6 +513,7 @@ impl Builtin {
             spec,
             call,
             prepare: |args, _| Ok(args.clone()),
+            accepts: None,
         }
     }
 }
@@ -495,6 +529,10 @@ impl Tool for Builtin {
 
     fn prepare(&self, args: &Value, ctx: &ToolCtx) -> Result<Value, ToolError> {
         (self.prepare)(args, ctx)
+    }
+
+    fn accepts(&self) -> Option<Value> {
+        self.accepts.clone()
     }
 }
 
@@ -528,6 +566,10 @@ impl Tool for Renamed {
 
     fn opens<'a>(&self, args: &'a Value) -> Option<&'a str> {
         self.tool.opens(args)
+    }
+
+    fn accepts(&self) -> Option<Value> {
+        self.tool.accepts()
     }
 }
 
@@ -617,12 +659,18 @@ impl Registry {
     /// `tool`'s spec, with `note` when the registry is `noted`.
     fn spec_of(&self, tool: &dyn Tool) -> ToolSpec {
         let mut spec = tool.spec();
+        spec.schema = self.with_note(spec.schema);
+        spec
+    }
+
+    /// `schema` with `note` when the registry is `noted`.
+    fn with_note(&self, mut schema: Value) -> Value {
         if self.note {
             let why = "one short line: why this call";
-            spec.schema["properties"]["note"] =
+            schema["properties"]["note"] =
                 serde_json::json!({"type": "string", "description": why});
         }
-        spec
+        schema
     }
 
     /// Puts `tool` in place of the tool of its name, or adds it: a code task's `run_tests`
@@ -686,7 +734,8 @@ impl Registry {
         call
     }
 
-    /// The tool `call` names, if `allow` includes it and the arguments fit its schema.
+    /// The tool `call` names, if `allow` includes it and the arguments fit its schema, or what it
+    /// still `accepts`; a call that fits neither gets the schema's error.
     pub fn resolve(&self, call: &ToolCall, allow: &[&str]) -> Result<&dyn Tool, ValidateError> {
         let tool = self
             .get(&call.name)
@@ -695,7 +744,14 @@ impl Registry {
                 name: call.name.clone(),
                 available: self.specs(allow).into_iter().map(|s| s.name).collect(),
             })?;
-        validate(call, &self.spec_of(tool))?;
+        let spec = self.spec_of(tool);
+        if let Err(e) = validate(call, &spec) {
+            let schema = tool.accepts().map(|s| self.with_note(s));
+            let old = schema.map(|schema| ToolSpec { schema, ..spec });
+            if !old.is_some_and(|old| validate(call, &old).is_ok()) {
+                return Err(e);
+            }
+        }
         Ok(tool)
     }
 }

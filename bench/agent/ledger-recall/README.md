@@ -3,8 +3,9 @@
 Money questions about what the dashboard has already read, asked through memory recall: does
 `memory::recall_with` put the ledger entry that answers the question in its 5 places, plain and
 with `memory_links`, and does a model answer from those places? Recall indexes the dashboard's
-checked entries (`dashboard/entries.jsonl`) as memory rows of their own (`Source::Ledger`) and lets
-the name graph read them.
+checked entries (`dashboard/entries.jsonl`) as memory rows of their own (`Source::Ledger`), in a
+table of their own so their words never weigh the other sources', and lets them join the names the
+facts and notes give.
 
 **Everything here is invented**, as in `bench/agent/dashboard`, whose answer key the questions
 point at. The questions were written by hand, by someone who had read that set and knew how the
@@ -42,10 +43,14 @@ Recall@5, the right ledger entry among the places:
 |---|---|---|---|
 | The key | single | 11 of 11 | 11 of 11 |
 | | dated | 3 of 3 | 3 of 3 |
-| | role | 1 of 8 | 8 of 8 |
+| | role | 3 of 8 | 8 of 8 |
 | m13's extraction | single | 11 of 11 | 11 of 11 |
 | | dated | 3 of 3 | 3 of 3 |
 | | role | 1 of 8 | 7 of 8 |
+
+The key's rows are from 9 December 2026, after ledger rows got a table of their own: plain role
+recall went from 1 to 3 of 8 (r02 and r04), the rest is unchanged. m13's extraction and the answer
+rows below were measured before that and were not run again.
 
 Answers holding the value, m13's extraction, the memory_links.rs answer prompt:
 
@@ -70,7 +75,8 @@ Getting there took three fixes, each found in those chats:
 
 1. **The recall tool offered `fact`, `daily` and `ledger` as sources.** The model narrowed money
    questions to facts, and found who was paid and not how much. The schema now offers `memory`
-   (everything) and `transcript`. The old names still work for a caller that sends them.
+   (everything) and `transcript`. `fact` and `daily`, which the tool offered before, still read
+   those alone for a caller that sends them.
 2. **Each chat noted its recall results in the daily note**, and the next recall found those copies
    first. A `recall` call is no longer noted.
 3. **Three months of one bill tied, and ties went oldest first.** Ledger rows now tie newest first.

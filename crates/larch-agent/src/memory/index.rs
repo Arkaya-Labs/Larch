@@ -1,14 +1,15 @@
 //! `index.sqlite`: one FTS5 row per line of `facts/`, `daily/` and the engine's `chat/<id>.jsonl`
-//! transcripts (read, never written), plus one per key phrase in `keys/` and one per entry the
-//! money dashboard kept (`dashboard/entries.jsonl`, read, never written), ranked by BM25. Each
-//! row carries its source and, for facts, notes and keys, its day. Derived: deleting it loses
+//! transcripts (read, never written), plus one per key phrase in `keys/`, ranked by BM25, and in a
+//! table of its own one per entry the money dashboard kept (`dashboard/entries.jsonl`, read,
+//! never written), so its words never weigh the others'. Each row carries its source and, for
+//! facts, notes, keys and entries, its day. Derived: deleting it loses
 //! nothing. Memory writes never touch it: what they change is newer than the index, so the next
 //! recall rebuilds it from the names on disk, and a transcript that cannot be read never blocks a
 //! write.
 
 use std::{
     cmp::Reverse,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, File},
     io,
     path::{Path, PathBuf},
@@ -20,7 +21,7 @@ use serde_json::Value;
 
 use super::{ALL, MemoryError, Source, dates, dir, front_matter, is_slug, links, lock, read_lossy};
 use crate::{
-    ledger::{Entry, Kind, Origin, store},
+    ledger::{Entry, EntryId, Kind, Origin, store},
     memory::capture::SAID_LINE,
 };
 
@@ -153,34 +154,52 @@ fn sources(data_dir: &Path, folders: &Folders) -> io::Result<Vec<(String, PathBu
     Ok(files)
 }
 
+/// What an index holds, in `PRAGMA user_version`: one built by an earlier build, of another
+/// version, is built again. 1: dashboard entries in their own table (`ledger`), at their line of
+/// `entries.jsonl`.
+const VERSION: i64 = 1;
+
+/// The dashboard store's two files, read together for its entries (`ledger_rows`): its folder
+/// also holds the refresh records, whose changes say nothing of the entries.
+const LEDGER_FILES: [&str; 2] = [store::ENTRIES, store::SOURCES];
+
+/// The source folders the index watches the times of: all but the dashboard's, whose
+/// `LEDGER_FILES` it watches instead.
+fn watched_folders() -> impl Iterator<Item = &'static str> {
+    (SOURCES.iter())
+        .map(|(folder, ..)| *folder)
+        .filter(|f| *f != store::DIR)
+}
+
 /// Whether the index is missing or a source file or folder changed since it was written; a
 /// folder's time moves when a file in it is added or deleted. The same time counts as newer:
 /// file times come from a coarse clock (one tick is milliseconds on Linux), so a note written
 /// right after an index update carries the index's exact time.
 // ponytail: a whole rebuild when any file is newer; refresh per file when recall latency shows it
+// shortcut: a refresh that changes the dashboard's entries rebuilds the whole index too; rebuild
+// the `ledger` table alone when recall after a refresh shows the cost
 fn stale(data_dir: &Path) -> Result<bool, MemoryError> {
     let Ok(built) = fs::metadata(index_path(data_dir)).and_then(|m| m.modified()) else {
         return Ok(true);
     };
-    let folders = SOURCES.iter().map(|(folder, ..)| data_dir.join(folder));
+    let folders = watched_folders().map(|folder| data_dir.join(folder));
+    let ledger = LEDGER_FILES.map(|name| data_dir.join(store::DIR).join(name));
     let files = sources(data_dir, &SOURCES)?
         .into_iter()
         .map(|(_, path, _)| path);
-    if folders.chain(files).any(|p| {
+    if folders.chain(ledger).chain(files).any(|p| {
         fs::metadata(p)
             .and_then(|m| m.modified())
             .is_ok_and(|t| t >= built)
     }) {
         return Ok(true);
     }
-    // A folder that went leaves no time behind, and one put back keeps its old time, so the
-    // index keeps the list of folders it was built from. An index whose list or columns cannot be
-    // read (one built before it had them) is built again: it is derived from the files.
+    // A folder or a store file that went leaves no time behind, and one put back keeps its old
+    // time, so the index keeps the list it was built from. An index of another version, or whose
+    // list cannot be read, is built again: it is derived from the files.
     let conn = Connection::open(index_path(data_dir))?;
-    if conn
-        .prepare("SELECT source, day, note FROM lines LIMIT 0")
-        .is_err()
-    {
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version != VERSION {
         return Ok(true);
     }
     let Ok(built_from) = conn
@@ -196,24 +215,30 @@ fn stale(data_dir: &Path) -> Result<bool, MemoryError> {
     Ok(built_from != present(data_dir)?)
 }
 
-/// The source folders that exist, in `SOURCES` order.
+/// The watched source folders that exist, in `SOURCES` order, then the dashboard store's files
+/// that do.
 fn present(data_dir: &Path) -> io::Result<Vec<String>> {
-    let mut folders = Vec::new();
-    for (folder, ..) in SOURCES {
-        match fs::metadata(data_dir.join(folder)) {
-            Ok(_) => folders.push(folder.to_owned()),
+    let ledger = LEDGER_FILES.map(|name| format!("{}/{name}", store::DIR));
+    let mut found = Vec::new();
+    for name in watched_folders().map(str::to_owned).chain(ledger) {
+        match fs::metadata(data_dir.join(&name)) {
+            Ok(_) => found.push(name),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
     }
-    Ok(folders)
+    Ok(found)
 }
 
-/// A new `lines` table in `conn`, filled from the files in `folders`.
+/// New `lines` and `ledger` tables in `conn`, filled from the files in `folders`. The dashboard's
+/// entries have a table of their own, so the BM25 weights of the other sources' words, and the
+/// order of their lines, are the same whatever the ledger holds.
 fn fill(conn: &mut Connection, data_dir: &Path, folders: &Folders) -> Result<(), MemoryError> {
     conn.execute_batch(
         "CREATE VIRTUAL TABLE lines USING fts5(text, path UNINDEXED, line UNINDEXED,
-         source UNINDEXED, day UNINDEXED, note UNINDEXED)",
+         source UNINDEXED, day UNINDEXED, note UNINDEXED);
+         CREATE VIRTUAL TABLE ledger USING fts5(text, path UNINDEXED, line UNINDEXED,
+         day UNINDEXED)",
     )?;
     let tx = conn.transaction()?;
     for (rel, file, source) in sources(data_dir, folders)? {
@@ -256,6 +281,7 @@ fn build(data_dir: &Path) -> Result<(), MemoryError> {
     for folder in folders {
         conn.execute("INSERT INTO folders (name) VALUES (?1)", [folder])?;
     }
+    conn.pragma_update(None, "user_version", VERSION)?;
     conn.close().map_err(|(_, e)| e)?;
     File::options()
         .write(true)
@@ -264,40 +290,57 @@ fn build(data_dir: &Path) -> Result<(), MemoryError> {
     Ok(fs::rename(&tmp, &path)?)
 }
 
-/// The entries of the dashboard store whose `entries.jsonl` is `file`, as `Store::open` reads them
-/// for the Dashboard: one line each, those of a source an interrupted write tore left out, and
-/// none when the store does not read, as the Dashboard then shows only why. A chat never cites
-/// an entry the Dashboard would not show.
-fn ledger_snapshot(file: &Path) -> Vec<u8> {
+/// The entries of the dashboard store whose `entries.jsonl` is `file`, each with its line in
+/// that file, of those `Store::open` gives the Dashboard: a source an interrupted write tore is
+/// left out, and every entry when the store does not read, as the Dashboard then shows only why.
+/// A chat never cites an entry the Dashboard would not show, nor another line than the entry's.
+fn ledger_rows(file: &Path) -> Vec<(usize, Entry)> {
     let Some(data_dir) = file.parent().and_then(Path::parent) else {
         return Vec::new();
     };
     let Ok(store) = store::Store::open(data_dir) else {
         return Vec::new();
     };
-    let lines = store
-        .entries()
-        .iter()
-        .filter_map(|e| serde_json::to_string(e).ok());
-    lines.collect::<Vec<_>>().join("\n").into_bytes()
+    // By the id each line's source and kind make, which the store checks or makes again.
+    let shown: HashSet<&EntryId> = store.entries().iter().map(|e| &e.id).collect();
+    let Ok(bytes) = fs::read(file) else {
+        return Vec::new();
+    };
+    (String::from_utf8_lossy(&bytes).lines().enumerate())
+        .filter_map(|(i, line)| {
+            let entry: Entry = serde_json::from_str(line).ok()?;
+            let id = EntryId::of(&entry.source, entry.kind);
+            shown.contains(&id).then_some((i + 1, entry))
+        })
+        .collect()
+}
+
+/// One `ledger` row per entry `ledger_rows` gives: the entry in words (`ledger_text`), at its line
+/// of `rel`, dated by its date, so a hit shows the amount, the payee and the checked line together.
+fn add_ledger(conn: &Connection, rel: &str, file: &Path) -> Result<(), MemoryError> {
+    let mut insert =
+        conn.prepare("INSERT INTO ledger (text, path, line, day) VALUES (?1, ?2, ?3, ?4)")?;
+    for (line, entry) in ledger_rows(file) {
+        let day = dates::iso(&entry.date.to_string());
+        insert.execute(params![ledger_text(&entry), rel, line as i64, day])?;
+    }
+    Ok(())
 }
 
 /// One row per line: a fact's body lines, dated by its `created`; every daily line, dated by the
 /// file's name; a key, `<line> <phrase>`, as a row of the note line it points at, dated the same
-/// and holding that line's text; a transcript line's message texts, undated; a dashboard entry
-/// in words (`ledger_text`), dated by its date and holding those words whole, as a key holds its
-/// line, so a hit shows the amount, the payee and the checked line together.
+/// and holding that line's text; a transcript line's message texts, undated. A dashboard entry
+/// goes in the `ledger` table (`add_ledger`).
 // ponytail: transcript rows carry no day, so a dated recall leaves them out; date them by the
 // chat ID's start time when the recall tool's date questions miss chats
 // ponytail: a key names its note line by number, as notes are only appended to; a hand edit that
 // removes a line moves later keys onto other lines; keep the line's hash with its keys when
 // edited notes show up
 fn add(conn: &Connection, rel: &str, file: &Path, source: Source) -> Result<(), MemoryError> {
-    let read = match source {
-        Source::Ledger => Ok(ledger_snapshot(file)),
-        _ => fs::read(file),
-    };
-    let bytes = match read {
+    if source == Source::Ledger {
+        return add_ledger(conn, rel, file);
+    }
+    let bytes = match fs::read(file) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         // A running chat holds its transcript locked, and Windows locks block reads
@@ -338,19 +381,8 @@ fn add(conn: &Connection, rel: &str, file: &Path, source: Source) -> Result<(), 
         "INSERT INTO lines (text, path, line, source, day, note) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
     )?;
     for (i, line) in text.lines().enumerate().skip(body) {
-        let mut day = day;
         let (row, path, at, value) = match source {
             Source::Transcript => (transcript_text(line), rel, i + 1, None),
-            // A line that does not read as an entry (a store mid-write is never seen: it is
-            // renamed whole) gives no row rather than failing every recall.
-            Source::Ledger => {
-                let Ok(entry) = serde_json::from_str::<Entry>(line) else {
-                    continue;
-                };
-                day = dates::iso(&entry.date.to_string());
-                let words = ledger_text(&entry);
-                (words.clone(), rel, i + 1, Some(words))
-            }
             // A line that is no key (a hand edit), or a key whose line is gone, points at nothing.
             Source::Key => {
                 let Some((at, key)) = line.trim().split_once(' ') else {
@@ -370,7 +402,9 @@ fn add(conn: &Connection, rel: &str, file: &Path, source: Source) -> Result<(), 
                     Some(value.to_owned()),
                 )
             }
-            Source::Fact | Source::Daily => (line.trim().to_owned(), rel, i + 1, None),
+            Source::Fact | Source::Daily | Source::Ledger => {
+                (line.trim().to_owned(), rel, i + 1, None)
+            }
         };
         if !row.is_empty() {
             insert.execute(params![row, path, at as i64, source.as_str(), day, value])?;
@@ -482,6 +516,24 @@ impl Hit {
     }
 }
 
+/// The lines that match `?1` of the sources `?2` names, dated from `?3` to `?4` when `?3` is set,
+/// best first, as `path, line, snippet, BM25 score, source, said` (a fact's `Said:` line, `?5`).
+/// The dashboard's entries are scored in a table of their own (`fill`), so they never move the
+/// other sources' lines, and they are merged here: after a line of the same score, dated ones
+/// newest first, as three months of one bill read alike but for their dates, and one with no
+/// day last. (Newest first for every source lost an alias answer on bench/agent/memory-links*.)
+/// Other ties go by path and line, so a rebuilt index returns the same order. A key's snippet is
+/// its note line, the value.
+const MATCHED: &str = "SELECT path, line, snippet, score, source, said FROM (
+     SELECT path, line, coalesce(note, snippet(lines, 0, '', '', '...', 16)) AS snippet,
+     -bm25(lines) AS score, source, substr(text, 1, length(?5)) = ?5 AS said, 0 AS ledger,
+     NULL AS dated FROM lines WHERE lines MATCH ?1 AND instr(?2, ' ' || source || ' ') > 0
+     AND (?3 IS NULL OR day BETWEEN ?3 AND ?4)
+     UNION ALL
+     SELECT path, line, text, -bm25(ledger), 'ledger', 0, 1, day FROM ledger
+     WHERE ledger MATCH ?1 AND instr(?2, ' ledger ') > 0 AND (?3 IS NULL OR day BETWEEN ?3 AND ?4))
+     ORDER BY score DESC, ledger, dated IS NULL, -dated, path, line";
+
 /// The best `RECALL_HITS` lines for `query` over every source, dated from today.
 pub fn recall(data_dir: &Path, query: &str) -> Result<Vec<Hit>, MemoryError> {
     let how = Recall {
@@ -543,28 +595,21 @@ pub fn recall_with(data_dir: &Path, query: &str, how: Recall) -> Result<Vec<Hit>
         }
         Ok(())
     };
-    // Ties go by path and line, so a rebuilt index returns the same order: facts and notes
-    // first, then ledger rows newest first, as three months of one bill read alike but for their
-    // dates, and a ledger row with no day last. (Newest first for every source lost an alias
-    // answer on bench/agent/memory-links*.) A key's snippet is its note line, the value.
     if !words.is_empty() {
-        take(
-            "SELECT path, line, coalesce(note, snippet(lines, 0, '', '', '...', 16)),
-             -bm25(lines), source, substr(text, 1, length(?5)) = ?5 FROM lines
-             WHERE lines MATCH ?1 AND instr(?2, ' ' || source || ' ') > 0
-             AND (?3 IS NULL OR day BETWEEN ?3 AND ?4) ORDER BY rank, source = 'ledger',
-             CASE source WHEN 'ledger' THEN day IS NULL END,
-             CASE source WHEN 'ledger' THEN -day END, path, line",
-            params![words, sources, from, to, SAID_LINE],
-        )?;
+        take(MATCHED, params![words, sources, from, to, SAID_LINE])?;
     }
     // The other words of a dated question often name nothing in its days ("what did I do
     // yesterday"): their lines, newest first, fill the hits the words left.
     if range.is_some() {
         take(
-            "SELECT path, line, text, 0.0, source, substr(text, 1, length(?4)) = ?4 FROM lines
-             WHERE instr(?1, ' ' || source || ' ') > 0 AND source != 'key'
-             AND day BETWEEN ?2 AND ?3 ORDER BY day DESC, path, line",
+            "SELECT path, line, text, 0.0, source, said FROM (
+             SELECT path, line, text, source, substr(text, 1, length(?4)) = ?4 AS said, day
+             FROM lines WHERE instr(?1, ' ' || source || ' ') > 0 AND source != 'key'
+             AND day BETWEEN ?2 AND ?3
+             UNION ALL
+             SELECT path, line, text, 'ledger', 0, day FROM ledger
+             WHERE instr(?1, ' ledger ') > 0 AND day BETWEEN ?2 AND ?3)
+             ORDER BY day DESC, path, line",
             params![sources, from, to, SAID_LINE],
         )?;
     }
@@ -606,7 +651,9 @@ fn named_first(
     // and a payee never makes a name of its own or splits an alias.
     let mut stmt = conn.prepare(
         "SELECT path, line, text, source, day FROM lines
-         WHERE source IN ('fact', 'daily', 'ledger') AND instr(?1, ' ' || source || ' ') > 0",
+         WHERE source IN ('fact', 'daily') AND instr(?1, ' ' || source || ' ') > 0
+         UNION ALL
+         SELECT path, line, text, 'ledger', day FROM ledger WHERE instr(?1, ' ledger ') > 0",
     )?;
     type Row = (String, u32, String, String, Option<i64>);
     let rows: Vec<Row> = stmt
@@ -627,11 +674,10 @@ fn named_first(
     let mut ranked: Vec<(String, u32)> = Vec::new();
     let rest = fts_query(&said.rest);
     if !rest.is_empty() {
-        let mut stmt = conn.prepare(
-            "SELECT path, line FROM lines WHERE lines MATCH ?1
-             AND instr(?2, ' ' || source || ' ') > 0 ORDER BY rank, path, line",
-        )?;
-        for row in stmt.query_map([&rest, sources], |r| Ok((r.get(0)?, r.get(1)?)))? {
+        let mut stmt = conn.prepare(MATCHED)?;
+        let none: Option<i64> = None;
+        let params = params![rest, sources, none, none, SAID_LINE];
+        for row in stmt.query_map(params, |r| Ok((r.get(0)?, r.get(1)?)))? {
             ranked.push(row?);
         }
     }

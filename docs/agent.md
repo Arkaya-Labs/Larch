@@ -102,7 +102,9 @@ later chats. Facts get saved two ways:
 
 `recall` also searches what the [Dashboard](dashboard.md) kept: each payment, bill or income with
 its date and the line it came from, so "how much does my employer pay me?" finds the pay once a
-fact says who your employer is ("Tallowbrook Analytics is my employer").
+fact says who your employer is ("Tallowbrook Analytics is my employer"). Those entries are ranked
+apart from your facts, notes and past chats, so they never change how those come up, and a search
+of past chats alone never reads them.
 
 Memory is a set of plain files in `agent/memory` in your data directory. Nothing leaves your
 computer. You can read, edit or delete it under **Settings > Memory** or with any text editor, and
