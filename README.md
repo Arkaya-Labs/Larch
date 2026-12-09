@@ -14,11 +14,10 @@ licence. It is early: expect rough edges, and read [what isn't supported yet](#w
 
 ## Install
 
-On Windows, in PowerShell (Larch for Windows is in the 0.1.1 pre-release, so this command installs
-from the candidate channel):
+On Windows, in PowerShell:
 
 ```powershell
-& ([scriptblock]::Create((irm https://github.com/Arkaya-Labs/Larch/releases/latest/download/install.ps1))) --channel candidate
+& ([scriptblock]::Create((irm https://github.com/Arkaya-Labs/Larch/releases/latest/download/install.ps1)))
 ```
 
 On macOS (Apple silicon), you have two options.
@@ -31,9 +30,10 @@ curl -fsSL https://github.com/Arkaya-Labs/Larch/releases/latest/download/install
 
 **Option 2: the .dmg.** Before you download it: Larch is not yet signed by Apple, so the first time
 you open Larch Setup, macOS blocks it. Click Done, go to System Settings > Privacy & Security and
-click Open Anyway. Then open Larch Setup again. Download [Larch for Mac](https://github.com/Arkaya-Labs/Larch/releases/download/v0.1.1/larch-installer-aarch64-apple-darwin.dmg), open it and double-click Larch Setup.
+click Open Anyway. Then open Larch Setup again. Download [Larch for Mac](https://github.com/Arkaya-Labs/Larch/releases/latest/download/larch-installer-aarch64-apple-darwin.dmg), open it and double-click Larch Setup.
 
-On Linux (x86-64), use the same terminal command as Option 1.
+On Linux (x86-64), the installer comes in the next release. Until then, [build Larch from
+source](docs/build.md).
 
 Each of these opens the Larch Setup window, which asks whether you want the app, the command line
 tools or both, picks the build for your GPU, and offers a model that fits your memory. Every file it
@@ -67,25 +67,30 @@ files. The full list, and which sizes fit which cards, is in [Hardware](docs/har
 
 ## How fast it is
 
-On one RTX 5070 Ti, with Llama 3.1 8B and Qwen 2.5 7B at Q4_K_M, Larch served 8 and 16 chats at
-once with 11 to 15 % more total throughput than llama.cpp's server loop and 42 to 50 % lower p99
-time per output token. Over HTTP it served 20 to 49 % more than Ollama at the same loads.
+On one RTX 5070 Ti (16 GB), with Llama 3.1 8B and Qwen 2.5 7B at Q4_K_M, Larch served 8 chats at once
+with 17 % more total throughput than llama.cpp and 16 chats with 31 to 36 % more, with 57 to 64 % lower
+p99 time per output token. Over HTTP it served 46 to 76 % more than Ollama at 8 and 16 chats. On
+Qwen 3.5 35B-A3B, a mixture-of-experts model larger than the card, it served 32 % more than llama.cpp
+(with its tuned `--n-cpu-moe 3`) at 1 chat, 26 % more at 4 and 7 % more at 8, with the experts that don't fit read in place from
+system memory.
 
-It was slower in other cases. Its p99 time to first token was 16 to 46 % higher than llama.cpp's at
-those loads, a single chat ran 4 % behind llama.cpp on Llama 3.1 8B, in llama.cpp's fixed batched
-benchmark it was 10 to 20 % slower at 4 to 16 sequences, and on a 12-turn single chat its first token
-took 2.0 to 2.5 times as long as Ollama's.
+It was slower in other cases. With one chat it was even with llama.cpp, and its p99 time to first
+token was 33 to 35 % higher at 1 chat and 17 to 19 % higher at 8. In llama.cpp's fixed
+pp512/tg128 benchmark it was 10 to 16 % slower at 8 and 16 sequences. On multi-turn chats at 4 and 8 it
+was 6 to 11 % behind vLLM, which ran AWQ weights rather than the same GGUF.
 
-These numbers are from 17 October 2026 (Larch `4a540ae`, llama.cpp b11458, Ollama 0.40.1). The
-method, the commands and the raw data are in
-[bench/results/final-sweep-2026-10-17.md](bench/results/final-sweep-2026-10-17.md), and
-[Performance](docs/performance.md) explains how to run the same tests on your machine.
+The 8B and 7B numbers are from 25 November 2026 (Larch `488cd91`, llama.cpp b12723, Ollama 0.40.18,
+vLLM 0.34.0), in [bench/results/fresh-sweep-2026-11-25.md](bench/results/fresh-sweep-2026-11-25.md).
+The 35B numbers are from 26 to 28 November, in
+[bench/results/35b-moe-kernel-2026-11-28.md](bench/results/35b-moe-kernel-2026-11-28.md). Each has the
+method, the commands and the raw data, and [Performance](docs/performance.md) explains how to run the
+same tests on your machine.
 
 ## What isn't there yet
 
 - AMD GPUs are a preview and the installer doesn't offer them.
 - Prefill (reading a long prompt) is slower than llama.cpp's when many requests arrive at once.
-- On a single chat, Ollama returns the first token sooner.
+- The first token comes later than llama.cpp's, most of all with a single chat.
 - Architectures other than Llama, Mistral, Qwen and Inkling 2 (on a Mac or the CPU) don't load.
   Gemma, Phi, DeepSeek and gpt-oss are not supported.
 
