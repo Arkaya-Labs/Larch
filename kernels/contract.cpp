@@ -23,11 +23,12 @@
 #include "tests/testdata.h"
 
 using dtypes = uint32_t;  // a set: bit t for larch_dtype t, bit NUL for a NULL tensor
-constexpr int NUL = LARCH_PL_Q8_0 + 1;
+constexpr int NUL = LARCH_IQ3_S + 1;
 constexpr dtypes F32 = 1u << LARCH_F32, F16 = 1u << LARCH_F16, I32 = 1u << LARCH_I32, OPT = 1u << NUL;
+constexpr dtypes IQ = 1u << LARCH_IQ4_NL | 1u << LARCH_IQ4_XS | 1u << LARCH_IQ3_S;
 constexpr dtypes QUANT = 1u << LARCH_NVFP4 | 1u << LARCH_Q2_K | 1u << LARCH_Q3_K | 1u << LARCH_Q4_K | 1u << LARCH_Q5_K | 1u << LARCH_Q6_K | 1u << LARCH_Q8_0 |
-                         1u << LARCH_Q4_0 | 1u << LARCH_Q5_0;
-constexpr dtypes I8_QUANT = QUANT & ~(1u << LARCH_Q2_K | 1u << LARCH_NVFP4);  // the quants with an INT8 policy (quant_gemm_i8's, Q3_K)
+                         1u << LARCH_Q4_0 | 1u << LARCH_Q5_0 | IQ;
+constexpr dtypes I8_QUANT = QUANT & ~(1u << LARCH_Q2_K | 1u << LARCH_NVFP4 | IQ);  // the quants with an INT8 policy (quant_gemm_i8's, Q3_K)
 constexpr dtypes KV = F16 | 1u << LARCH_Q8_0 | 1u << LARCH_FP8_E4M3;  // the pool dtypes
 // Splash's planes (ABI 12): no backend has kernels for them yet, so a valid call with one in place of a QUANT
 // weight (not a pool) is UNSUPPORTED on every device. They stay out of the dtype product (which keeps its size) and get a pass of
@@ -36,7 +37,8 @@ constexpr dtypes PLANES = 1u << LARCH_PL_Q4_K | 1u << LARCH_PL_Q5_K | 1u << LARC
                           1u << LARCH_PL_Q8_0;
 const char* const NAMES[] = {"f32",  "f16",  "bf16", "i32",  "q4_k",     "q5_k",
                              "q6_k", "q8_0", "q4_0", "q5_0", "fp8_e4m3", "q3_k", "q2_k", "nvfp4",
-                             "pl_q4_k", "pl_q5_k", "pl_q6_k", "pl_q3_k", "pl_q8_0", "NULL"};
+                             "pl_q4_k", "pl_q5_k", "pl_q6_k", "pl_q3_k", "pl_q8_0", "iq4_nl",
+                             "iq4_xs", "iq3_s", "NULL"};
 constexpr uint32_t DIM0 = 1, DIM1 = 2, DIM2 = 4, POOL = ~0u;
 
 struct arg {
@@ -76,7 +78,8 @@ static larch_gdn_state gdn_now;
 
 // A GPU backend may lack an ABI 3 entry and answer a valid call UNSUPPORTED; a CPU device never does.
 static bool on_gpu = false;
-// CUDA has Q2_K's embed, dequant and mmvq_id calls (larch.h), so it may not refuse those.
+// CUDA has Q2_K's embed, dequant and mmvq_id calls and the IQ quants' embed, dequant and mmvq (larch.h), so it may
+// not refuse those.
 static bool on_cuda = false;
 // A call with a planes weight: its UNSUPPORTED is the contract's own answer (larch.h), never a lacking entry's, so the
 // lacking wrappers below pass it through and the planes pass reads what the op answered.
@@ -879,11 +882,14 @@ static const std::vector<op> GDN_OPS = with_bad_states({
 
 // A dense tensor over b; the last dim counts blocks for quant.
 static larch_tensor tensor(larch_buffer* b, int dtype, const std::vector<int64_t>& shape) {
-  const int64_t block = dtype == LARCH_NVFP4                                                 ? 64
-                        : dtype == LARCH_PL_Q8_0                                               ? 32
-                        : (dtype >= LARCH_Q4_K && dtype <= LARCH_Q6_K) || dtype >= LARCH_Q3_K ? 256
-                        : dtype >= LARCH_Q8_0 && dtype <= LARCH_FP8_E4M3                      ? 32
-                                                                                                : 1;
+  const int64_t block = dtype == LARCH_NVFP4 ? 64
+                        : dtype == LARCH_PL_Q8_0 || dtype == LARCH_IQ4_NL ? 32
+                        : (dtype >= LARCH_Q4_K && dtype <= LARCH_Q6_K) || dtype == LARCH_Q3_K || dtype == LARCH_Q2_K ||
+                                (dtype >= LARCH_PL_Q4_K && dtype <= LARCH_PL_Q3_K) || dtype == LARCH_IQ4_XS ||
+                                dtype == LARCH_IQ3_S
+                            ? 256
+                        : dtype >= LARCH_Q8_0 && dtype <= LARCH_FP8_E4M3 ? 32
+                                                                         : 1;
   larch_tensor t = {b, 0, larch_dtype(dtype), uint32_t(shape.size()), {}, {}};
   for (int64_t d = int64_t(shape.size()) - 1, stride = 1; d >= 0; --d) {
     t.shape[d] = shape[size_t(d)];
@@ -971,7 +977,8 @@ static int check(larch_device* dev, larch_stream* s, const op& o, bool dtypes) {
       eight_bit = eight_bit || (o.args[i].free == POOL && pick[i] != LARCH_F16);
       const bool q2_kernel = on_cuda && (o.name.starts_with("embed") || o.name.starts_with("dequant") ||
                                          o.name.starts_with("mmvq_id"));
-      may_lack = may_lack || pick[i] == LARCH_Q3_K || pick[i] == LARCH_NVFP4 || (pick[i] == LARCH_Q2_K && !q2_kernel);
+      may_lack = may_lack || pick[i] == LARCH_Q3_K || pick[i] == LARCH_NVFP4 || (pick[i] == LARCH_Q2_K && !q2_kernel) ||
+                 (pick[i] != NUL && IQ >> pick[i] & 1 && !on_cuda);
       if (pick[i] != NUL) t[i] = tensor(bufs[i].first, pick[i], o.args[i].shape);
       p[i] = pick[i] == NUL ? nullptr : &t[i];
       combo += (i ? ", " : "") + std::string(NAMES[pick[i]]);
@@ -983,8 +990,8 @@ static int check(larch_device* dev, larch_stream* s, const op& o, bool dtypes) {
     const larch_status want = !allowed                    ? LARCH_ERR_INVALID_ARG
                               : planes || (on_gpu && eight_bit) ? LARCH_ERR_UNSUPPORTED
                                                                 : LARCH_OK;
-    // A GPU backend without Q3_K kernels refuses a valid Q3_K call as it does a lacking entry (vv_ops::no_weights), and
-    // one without a Q2_K kernel for the op a valid Q2_K call.
+    // A GPU backend without Q3_K kernels refuses a valid Q3_K call as it does a lacking entry (vv_ops::no_weights), one
+    // without a Q2_K kernel for the op a valid Q2_K call, and one other than CUDA a valid IQ quant call.
     planes_call = planes;
     const larch_status got = lacking_weights(o.run(s, p.data()), allowed && may_lack && !planes);
     planes_call = false;

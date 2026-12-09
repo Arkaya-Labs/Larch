@@ -541,9 +541,9 @@ int main(int argc, char** argv) {
         return 1;
       }
     }
-  // Q3_K and Q2_K have no int8 policy: both the oracle and the device refuse them, with or without rows, and write
-  // nothing.
-  for (const larch_dtype q : {LARCH_Q3_K, LARCH_Q2_K}) {
+  // Q3_K, Q2_K and the IQ quants have no int8 policy: both the oracle and the device refuse them, with or without
+  // rows, and write nothing.
+  for (const larch_dtype q : {LARCH_Q3_K, LARCH_Q2_K, LARCH_IQ4_NL, LARCH_IQ4_XS, LARCH_IQ3_S}) {
     for (const int64_t rows : {0, 1}) {
       const test c = quant_i8_case(rows, 1, 256, LARCH_F16, false, q);
       for (const side* on : {&ref, &dut}) {
@@ -691,8 +691,9 @@ int main(int argc, char** argv) {
     wrong += check(ref, dut, c);
     ++count;
   }
-  // Q3_K too: its prefill keeps dequant + gemm.
-  for (const larch_dtype fmt : {LARCH_Q5_K, LARCH_Q4_0, LARCH_Q5_0, LARCH_Q3_K, LARCH_Q4_K}) {
+  // Q3_K and the IQ quants too: their prefill keeps dequant + gemm.
+  for (const larch_dtype fmt :
+       {LARCH_Q5_K, LARCH_Q4_0, LARCH_Q5_0, LARCH_Q3_K, LARCH_IQ4_NL, LARCH_IQ4_XS, LARCH_IQ3_S, LARCH_Q4_K}) {
     test c = quant_case(ref, fmt, 33, 17, block_of(fmt) * 3, LARCH_F16, true, false, false);
     if (fmt == LARCH_Q4_K) c.args[0].skew = 1;
     c.run = [](larch_stream* s, const larch_tensor* t) {

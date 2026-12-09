@@ -229,16 +229,26 @@ pub enum DType {
     PlQ6K,
     PlQ3K,
     PlQ8_0,
+    /// GGML's i-quants (ABI 13): a GPU backend without their kernels answers `Unsupported`.
+    IQ4NL,
+    IQ4XS,
+    IQ3S,
 }
 
 impl DType {
     /// Elements per block (1 for plain types).
     pub const fn block(self) -> u64 {
         match self {
-            DType::Q2K | DType::Q3K | DType::Q4K | DType::Q5K | DType::Q6K => 256,
+            DType::Q2K
+            | DType::Q3K
+            | DType::Q4K
+            | DType::Q5K
+            | DType::Q6K
+            | DType::IQ4XS
+            | DType::IQ3S => 256,
             DType::PlQ3K | DType::PlQ4K | DType::PlQ5K | DType::PlQ6K => 256,
             DType::Nvfp4 => 64,
-            DType::Q8_0 | DType::Q4_0 | DType::Q5_0 | DType::PlQ8_0 => 32,
+            DType::Q8_0 | DType::Q4_0 | DType::Q5_0 | DType::PlQ8_0 | DType::IQ4NL => 32,
             _ => 1,
         }
     }
@@ -257,6 +267,9 @@ impl DType {
             DType::Q3K | DType::PlQ3K => 110,
             DType::Q2K => 84,
             DType::Nvfp4 => 36,
+            DType::IQ4NL => 18,
+            DType::IQ4XS => 136,
+            DType::IQ3S => 110,
         }
     }
 
@@ -305,6 +318,9 @@ impl DType {
             DType::PlQ6K => T::LARCH_PL_Q6_K,
             DType::PlQ3K => T::LARCH_PL_Q3_K,
             DType::PlQ8_0 => T::LARCH_PL_Q8_0,
+            DType::IQ4NL => T::LARCH_IQ4_NL,
+            DType::IQ4XS => T::LARCH_IQ4_XS,
+            DType::IQ3S => T::LARCH_IQ3_S,
         }
     }
 }

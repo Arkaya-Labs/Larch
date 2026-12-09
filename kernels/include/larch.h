@@ -17,7 +17,7 @@
  * stream returns, or larch_event_sync on an event recorded on it after the download, and holds the
  * data once that returns LARCH_OK (a backend may finish earlier, never later).
  *
- * ABI 3 to 12 add entries a backend may lack: it then answers a call LARCH_ERR_UNSUPPORTED, after the
+ * ABI 3 to 13 add entries a backend may lack: it then answers a call LARCH_ERR_UNSUPPORTED, after the
  * same argument checks as every backend (so a malformed call is still INVALID_ARG). The CPU devices
  * have them all. */
 #ifndef LARCH_H
@@ -29,7 +29,7 @@
 extern "C" {
 #endif
 
-#define LARCH_ABI_VERSION 12
+#define LARCH_ABI_VERSION 13
 
 typedef enum {
   LARCH_OK = 0,
@@ -74,7 +74,13 @@ typedef enum {
   LARCH_PL_Q5_K,
   LARCH_PL_Q6_K,
   LARCH_PL_Q3_K,
-  LARCH_PL_Q8_0
+  LARCH_PL_Q8_0,
+  /* ABI 13, weights only, GGML's i-quants: a GPU backend without their kernels answers UNSUPPORTED. CUDA has every call
+   * but quant_gemm's direct path and the fused entries' dense projections (a shared expert, fused_moe_in, fused_gdn_in,
+   * fused_proj_add), which refuse them. Their ids are explicit, after the planes' 18. */
+  LARCH_IQ4_NL = 19, /* 32 weights in 18 bytes: f16 d, 16 bytes of 4-bit indices into GGML's kvalues_iq4nl */
+  LARCH_IQ4_XS,      /* 256 weights in 136 bytes: f16 d, 6-bit scales per 32 (scales_h, scales_l), IQ4_NL's indices */
+  LARCH_IQ3_S        /* 256 weights in 110 bytes: f16 d, 9-bit indices into GGML's iq3s_grid, signs, 4-bit scales */
 } larch_dtype;
 
 /* larch_device_props.flags */
@@ -304,13 +310,12 @@ larch_status larch_rope_multi(larch_stream*, const larch_tensor* qk, const larch
                                 const larch_rope_multi_params* p);
 /* The decode GEMV, its own op and not gemm with alpha 1 and beta 0: out[r, n] = sum_k w[n, k] x[r, k]
  * + bias[n], reading w once for all rows; out is written, never read.
- * w_quant: [n, k] in Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, Q4_0, Q5_0 or NVFP4. x_f16: f16 [rows, k] with rows <= 16 (more
- * rows go through dequant + gemm). bias_or_null: f32 [n] or NULL. out: f16 [rows, n]; f32 only for
- * the lm_head. On CUDA sm_86 and sm_89, one row, the rows routed to larch_mmvq_verify's kernel (2 to 8
- * rows on sm_89, 2 to 4 on sm_86, where the route takes the format) and larch_mmvq_verify may sum up
- * to 16 products of one 16-weight run in f16, x scaled per run into range by a power of two, then
- * accumulate in f32, so a row's bytes never depend on its batch; LARCH_DECODE_H2=0 keeps f32
- * throughout. */
+ * w_quant: [n, k] in Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, Q4_0, Q5_0, NVFP4, IQ4_NL, IQ4_XS or IQ3_S.
+ * x_f16: f16 [rows, k] with rows <= 16 (more rows go through dequant + gemm). bias_or_null: f32 [n] or NULL.
+ * out: f16 [rows, n]; f32 only for the lm_head. On CUDA sm_86 and sm_89, one row, the rows routed to
+ * larch_mmvq_verify's kernel (2 to 8 rows on sm_89, 2 to 4 on sm_86, where the route takes the format) and
+ * larch_mmvq_verify may sum up to 16 products of one 16-weight run in f16, x scaled per run into range by a power of
+ * two, then accumulate in f32, so a row's bytes never depend on its batch; LARCH_DECODE_H2=0 keeps f32 throughout. */
 larch_status larch_mmvq(larch_stream*, const larch_tensor* w_quant, const larch_tensor* x_f16,
                           const larch_tensor* bias_or_null, const larch_tensor* out);
 /* The verify GEMV of exact speculation: mmvq's shapes and dtypes with up to 32 rows, each row
@@ -397,8 +402,8 @@ larch_status larch_moe_store_route(larch_stream*, const larch_store_route* r, co
 larch_status larch_quant_gemm(larch_stream*, const larch_tensor* w_quant, const larch_tensor* x_f16,
                                 const larch_tensor* bias_or_null, const larch_tensor* out);
 /* Explicit approximate quantized GEMM, separate from the f16-rounding contract above.
- * Shapes/output dtypes match quant_gemm, except Q2_K, Q3_K and NVFP4. Q4_K, Q5_K, Q6_K, Q8_0, Q4_0 and Q5_0 weights retain their
- * original scales and minima (Q6_K: a scale per 16 weights).
+ * Shapes/output dtypes match quant_gemm, except Q2_K, Q3_K, NVFP4 and the IQ quants. Q4_K, Q5_K, Q6_K, Q8_0, Q4_0 and
+ * Q5_0 weights retain their original scales and minima (Q6_K: a scale per 16 weights).
  * Each contiguous group of 32 f16 activations is quantized to signed i8 with scale max(abs(x))/127
  * and nearest-even rounding. Weight-minimum correction uses the sum of the original activations;
  * scaled integer dot products accumulate in f32. A zero activation group has zero scale and codes.

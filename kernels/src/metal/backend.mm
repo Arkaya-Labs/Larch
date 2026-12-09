@@ -35,7 +35,8 @@ extern "C" const std::size_t larch_mpp_metallib_len;
 
 /// Every kernel of ops.metal as a pipeline, built at open. A per-dtype slot is nil where the op has no
 /// kernel for that dtype; the op's host checks rule those dtypes out first.
-// Per-dtype tables run to LARCH_NVFP4; Q2_K's slot stays nil (no_weights refuses it first).
+// Per-dtype tables run to LARCH_NVFP4; Q2_K's slot stays nil and the IQ quants have none (no_weights refuses them
+// first).
 constexpr int DTYPES = LARCH_NVFP4 + 1;
 
 struct kernels {
@@ -3433,10 +3434,10 @@ static const vv_ops table = {
     .attn_prefill = attn_prefill,
     .qk_norm = qk_norm,
     .sample_prep = sample_prep,
-    // ponytail: no Q2_K kernels; add them to the per-dtype kernels when a mixed-expert file must run on Metal.
-    // Planes dtypes reach only mmvq_id, fused_moe_gate_up and fused_moe_down (moe_planes; UNSUPPORTED without
-    // LARCH_METAL_EXPERT_PLANES's passes); dispatch refuses them for every other op (native_weights checks again).
-    .no_weights = 1u << LARCH_Q2_K | VV_PLANES,
+    // ponytail: no Q2_K or IQ kernels; add them to the per-dtype kernels when a mixed-expert or Unsloth UD file must
+    // run on Metal. Planes dtypes reach only mmvq_id, fused_moe_gate_up and fused_moe_down (moe_planes; UNSUPPORTED
+    // without LARCH_METAL_EXPERT_PLANES's passes); dispatch refuses them for every other op (native_weights checks again).
+    .no_weights = 1u << LARCH_Q2_K | VV_PLANES | 1u << LARCH_IQ4_NL | 1u << LARCH_IQ4_XS | 1u << LARCH_IQ3_S,
     .expert_weights = VV_PLANES,
     .buffer_alloc_link = buffer_alloc_link,
     .mmvq_verify = mmvq_verify,

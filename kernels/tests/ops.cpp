@@ -2713,16 +2713,18 @@ int main() {
     train();
   else
     std::printf("ops: training ops not on this backend (%s): NOT RUN\n", props.name);
-  // A GPU backend may lack Q3_K kernels (vv_ops::no_weights) and refuse its valid calls UNSUPPORTED; those
-  // cases are dropped and counted as not run. Malformed Q3_K calls still must be INVALID_ARG. CUDA has them, so a
+  // A GPU backend may lack Q3_K or IQ quant kernels (vv_ops::no_weights) and refuse their valid calls UNSUPPORTED;
+  // those cases are dropped and counted as not run. Malformed calls still must be INVALID_ARG. CUDA has them, so a
   // refusal there is a failure, not a skip.
-  if (lacks_kernels(dut.dev, dut.s, LARCH_Q3_K)) {
-    if (props.backend == LARCH_BACKEND_CUDA) return std::fputs("ops: CUDA refused a valid q3_k mmvq\n", stderr), 1;
+  for (const larch_dtype q : {LARCH_Q3_K, LARCH_IQ4_NL, LARCH_IQ4_XS, LARCH_IQ3_S}) {
+    if (!lacks_kernels(dut.dev, dut.s, q)) continue;
+    if (props.backend == LARCH_BACKEND_CUDA)
+      return std::fprintf(stderr, "ops: CUDA refused a valid %s mmvq\n", DTYPE[q]), 1;
     const size_t all = tests.size();
-    std::erase_if(tests, [](const test& c) {
-      return c.want == LARCH_OK && std::any_of(c.args.begin(), c.args.end(), [](const arg& a) { return a.t == LARCH_Q3_K; });
+    std::erase_if(tests, [q](const test& c) {
+      return c.want == LARCH_OK && std::any_of(c.args.begin(), c.args.end(), [q](const arg& a) { return a.t == q; });
     });
-    std::printf("ops: no q3_k on this device: %zu cases NOT RUN\n", all - tests.size());
+    std::printf("ops: no %s on this device: %zu cases NOT RUN\n", DTYPE[q], all - tests.size());
   }
   // Metal and HIP have no Q2_K kernels and refuse its valid calls UNSUPPORTED: dropped likewise. CUDA has the ops
   // these cases call (embed, dequant, mmvq_id), so a refusal there is a failure.

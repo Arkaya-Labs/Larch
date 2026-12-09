@@ -6,6 +6,7 @@
 # small = CPU checks of the driver; tokenizer = the tokenizer merge gate; r4 = requirement-R4 coverage;
 # parity = the small-model parity gate (m8 is m4's model at another quantization, with its tokenizer);
 # decider = the separate small model the agent's score router asks for a tool choice.
+# iquant = a real file for the i-quant kernels: m13's model with IQ3_S expert gate/up and IQ4_XS expert down.
 # catalog = the models the installer offers to download (scripts/release-manifest.py signs them into the
 # release manifest): each needs a pinned revision, the machine memory it is offered at (min_mem_gb) and
 # its upstream license. min_mem_gb sits 1 GiB under the memory size it is meant for (7 for an 8 GB
@@ -157,6 +158,14 @@ sha256 = "78fcedcf93c5d1bfe83e225513b71392bb52259be0eaa5f8899c856a2e5834ae"
 size = 16610544608
 use = []
 revision = "8078d149286eec7193795413b9e0643da6d11fa1"
+
+[m17]
+repo = "unsloth/Qwen3.5-35B-A3B-GGUF"
+file = "Qwen3.5-35B-A3B-UD-IQ4_XS.gguf"
+sha256 = "745def087c9ec34d12a94eb9b31eb52dba958b36def510b7e8f6f2e6bf1be123"
+size = 17486174848
+use = ["iquant"]
+revision = "bc014a17be43adabd7066b7a86075ff935c6a4e2"
 # Qwen 4 (qwen4exp), 5 Dec 2026: the trunk is 16.0 GiB (m13's class); the file also holds its 10.7 GiB
 # n-gram table, read a few rows a step from the file, and the MTP block.
 [m18]

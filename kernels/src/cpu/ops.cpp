@@ -661,7 +661,7 @@ struct i8_weights {
 };
 
 // The dtypes with an INT8 policy (i8_group's).
-static bool i8_policy(larch_dtype t) { return is_quant(t) && t != LARCH_Q2_K && t != LARCH_NVFP4; }
+static bool i8_policy(larch_dtype t) { return is_quant(t) && t != LARCH_Q2_K && t != LARCH_NVFP4 && t < LARCH_IQ4_NL; }
 
 // Independent scalar oracle for the explicit activation-INT8 contract. Integer dots are bounded
 // per 32 values; double sums isolate CUDA's f32 accumulation error from activation approximation.
@@ -671,7 +671,8 @@ larch_status quant_gemm_i8(larch_stream*, const larch_tensor* w_quant, const lar
     const matmul_checked checked = check_quant_gemm(buffer_bytes, w_quant, x_f16, bias_or_null, out);
     const view w = checked.b_t, x = checked.a, b = checked.bias, o = checked.c;
     // Refuse before the empty-row return, so the answer does not depend on the row count.
-    need(w.dtype != LARCH_Q3_K && w.dtype != LARCH_Q2_K && w.dtype != LARCH_NVFP4, "no int8 policy for this dtype");
+    need(w.dtype != LARCH_Q3_K && i8_policy(w.dtype),
+         "no int8 policy for this dtype");
     if (!x.rows) return;
     std::vector<std::vector<i8_activation>> packed;
     for (int64_t r = 0; r < x.rows; ++r) packed.push_back(i8_row(x, r, 0, w.cols));

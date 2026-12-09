@@ -112,7 +112,7 @@ static const variant VARIANTS[] = {{0, 0, 0, -1}, {0, 0, 0, 0}, {2, 0, 0, 1}, {2
                                    {0, 8, 0, 1},  {0, 8, 0, 0}, {0, 0, 2, 1}, {0, 0, 2, 0}};
 
 // The rows cuda::mmvq runs on mmvq_verify's kernel on sm_120 (quant.cu's MMVQ_ROUTE), per format from Q4_K on in
-// dtype order, then Q3_K's (every row); elsewhere it keeps its own kernel, whose rows may differ.
+// dtype order, then Q3_K's and the IQ quants' (every row); elsewhere it keeps its own kernel, whose rows may differ.
 static const std::vector<int64_t> ROUTED[] = {
     {2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14},                // q4_k
     {2, 3, 4, 5, 6, 7, 8, 9, 10, 14, 15, 16},            // q5_k
@@ -146,7 +146,7 @@ static bool gate(larch_dtype q, const shape& c, const variant& v, larch_dtype od
   const larch_tensor w = view(v.woff ? w2.b : wb, v.woff, q, n, k), b = {bias_buf, 0, LARCH_F32, 1, {n}, {1}};
   const larch_tensor* bp = bias ? &b : nullptr;
   const bool route = c.flags & ROUTE;
-  const std::vector<int64_t>& route_rows = ROUTED[q == LARCH_Q3_K ? 6 : q - LARCH_Q4_K];
+  const std::vector<int64_t>& route_rows = ROUTED[q == LARCH_Q3_K || q >= LARCH_IQ4_NL ? 6 : q - LARCH_Q4_K];
   const auto x = [&](int64_t first, int64_t rows) {
     return view(xb.b, v.xoff + 2 * uint64_t(first * (k + pad)), LARCH_F16, rows, k, k + pad);
   };
@@ -206,15 +206,16 @@ static bool gate(larch_dtype q, const shape& c, const variant& v, larch_dtype od
 // One-row mmvq bytes on sm_89 with 24 SMs, per CUDA format: FNV-1a of case A then B. hash: d605acb's f32 decoder
 // (LARCH_DECODE_H2=0); h2: b5090142's half2 decoder, the default route (0: no half2 decoder). Expected hash 0: not
 // pinned yet, the row prints what it got and fails nothing. New rows go last: every row draws from one rng.
-// ponytail: Q3_K unpinned, so a rewrite that moves its bytes stays green; copy both hashes from the first sm_89
-// 24-SM run's verify and verify_f32 `pinned q3_k` lines.
+// ponytail: Q3_K and the IQ quants unpinned, so a rewrite that moves their bytes stays green; copy both hashes from the
+// first sm_89 24-SM run's verify and verify_f32 `pinned` lines.
 static const struct {
   larch_dtype q;
   uint64_t hash, h2;
 } PINNED[] = {{LARCH_Q4_K, 0x332b237db21229cb, 0xa649e1b6b1b1a064}, {LARCH_Q5_K, 0x5ef84d428e9fd6f3, 0},
               {LARCH_Q6_K, 0x00bcaabfeec14d38, 0xa3a457a8e870e841}, {LARCH_Q8_0, 0x29d2da5daccdfbaa, 0},
               {LARCH_Q4_0, 0xeab42025f3dbff53, 0},                  {LARCH_Q5_0, 0x7ef2c12c95676d7c, 0},
-              {LARCH_Q3_K, 0, 0}};
+              {LARCH_Q3_K, 0, 0},                                    {LARCH_IQ4_NL, 0, 0},
+              {LARCH_IQ4_XS, 0, 0},                                  {LARCH_IQ3_S, 0, 0}};
 
 // larch_mmvq at one row must keep its bytes across kernel rewrites. A: 4096x4096, f32, no bias, x aligned.
 // B: 128x4096, f16, bias, w and x 2 bytes off 16-byte alignment (the K quants' raised KS, and the unaligned loops).

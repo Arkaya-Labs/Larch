@@ -1369,7 +1369,12 @@ impl<'a> Experts<'a> {
         out: &Tensor,
     ) -> Result<(), KError> {
         let cold = self.cold.as_ref().map(|(c, t)| (c, t));
-        if self.i8 && x.shape()[0] >= FUSED_ID_ROWS {
+        // mmvq_id_i8 takes only dtypes with an INT8 policy (larch.h): Q2_K, NVFP4 and the i-quants have none.
+        let policy = !matches!(
+            self.hot.dtype(),
+            DType::Q2K | DType::Nvfp4 | DType::IQ4NL | DType::IQ4XS | DType::IQ3S
+        );
+        if self.i8 && policy && x.shape()[0] >= FUSED_ID_ROWS {
             match ops::mmvq_id_i8(s, &self.hot, cold, x, ids, weights, out) {
                 Err(KError::Unsupported) => {}
                 r => return r,
@@ -3010,11 +3015,13 @@ impl Transformer {
         Ok(t)
     }
 
-    /// A load whose device lacks a call its Q2_K weights need is refused here with UnsupportedQuant
-    /// (Q2_K's GGML type), not at its first step: mmvq for a Q2_K matrix that `linear` runs,
-    /// mmvq_id for Q2_K experts (a host layer's may stream to the device) and the mixed call for a
-    /// mixed layer, each a one-row call on zeros in a buffer of its own (a zero-row call may return
-    /// before a backend looks at the dtype). Qwen 4's own calls first, refused with UnsupportedArch.
+    /// A load whose device lacks a call its Q2_K or IQ weights need is refused here with UnsupportedQuant
+    /// (the dtype's GGML type), not at its first step: mmvq for such a matrix that `linear` runs (or, for an IQ
+    /// quant, the device's embedding table, which a backend without IQ mmvq has no embed for either), mmvq_id for
+    /// such experts (a host layer's may stream to the device) and the mixed call for a mixed layer (Q2_K: any,
+    /// as a repacked layer's cold experts are Q2_K; an IQ quant: one whose experts are of it), each a one-row
+    /// call on zeros in a buffer of its own (a zero-row call may return before a backend looks at the dtype).
+    /// Qwen 4's own calls first, refused with UnsupportedArch.
     fn refuse_unsupported(&self, dev: &Device, s: &Stream) -> Result<(), LoadError> {
         if let Some(q4) = &self.q4 {
             q4.refuse_unsupported(dev, s)?;
@@ -3050,8 +3057,6 @@ impl Transformer {
             .iter()
             .chain(self.mtp.as_ref().map(|m| &m.layer))
             .collect();
-        let q2 = |w: &W| w.dtype == DType::Q2K && !w.side;
-        let dense = q2(&self.output) || layers.iter().any(|l| l.linears().iter().any(q2));
         let moe = |f: &dyn Fn(&[W; 3], Option<Cold>) -> bool| {
             layers.iter().any(|l| match l.ffn {
                 Ffn::Moe {
@@ -3064,44 +3069,53 @@ impl Transformer {
                 Ffn::Dense { .. } => false,
             })
         };
-        let routed = moe(&|w, _| w.iter().any(q2));
-        let mixed = moe(&|_, c| c.is_some());
-        if !(dense || routed || mixed) {
-            return Ok(());
+        for dt in [DType::Q2K, DType::IQ4NL, DType::IQ4XS, DType::IQ3S] {
+            let of = |w: &W| w.dtype == dt && !w.side;
+            let dense = of(&self.output)
+                || (dt != DType::Q2K && self.tok_embd.as_ref().is_some_and(of))
+                || layers.iter().any(|l| l.linears().iter().any(of));
+            let routed = moe(&|w, _| w.iter().any(of));
+            let mixed = moe(&|w, c| c.is_some() && (dt == DType::Q2K || w.iter().any(of)));
+            if !(dense || routed || mixed) {
+                continue;
+            }
+            // Zeros: one row of 256 weights (at most 144 bytes) at 0, the table (expert 0 at hot slot 0) at 256, one
+            // f16 row of x at 512, its id (expert 0) at 1024, the output at 1280.
+            let ran = (|| {
+                let b = Buffer::alloc(dev, 2048)?;
+                s.upload(&b, 0, &[0u8; 2048])?;
+                let w = Tensor::new(&b, 0, dt, &[1, 256])?;
+                let table = Tensor::new(&b, 256, DType::I32, &[1])?;
+                let x = Tensor::new(&b, 512, DType::F16, &[1, 256])?;
+                let ids = Tensor::new(&b, 1024, DType::I32, &[1, 1])?;
+                let out = Tensor::new(&b, 1280, DType::F16, &[1, 1, 1])?;
+                if dense {
+                    ops::mmvq(
+                        s,
+                        &w,
+                        &x,
+                        None,
+                        &Tensor::new(&b, 1280, DType::F16, &[1, 1])?,
+                    )?;
+                }
+                if routed {
+                    ops::mmvq_id(s, &w, &x, &ids, None, None, &out)?;
+                }
+                if mixed {
+                    ops::mmvq_id_mixed(s, &w, &w, &table, &x, &ids, None, &out)?;
+                }
+                s.sync()
+            })();
+            match ran {
+                Err(KError::Unsupported) => {
+                    return Err(LoadError::UnsupportedQuant(
+                        gguf::ggml_type(dt).unwrap_or(0),
+                    ));
+                }
+                r => r.map_err(backend)?,
+            }
         }
-        // Zeros: one Q2_K block at 0, the table (expert 0 at hot slot 0) at 128, one f16 row of x at
-        // 256, its id (expert 0) at 768, the output at 1024.
-        let ran = (|| {
-            let b = Buffer::alloc(dev, 2048)?;
-            s.upload(&b, 0, &[0u8; 2048])?;
-            let w = Tensor::new(&b, 0, DType::Q2K, &[1, 256])?;
-            let table = Tensor::new(&b, 128, DType::I32, &[1])?;
-            let x = Tensor::new(&b, 256, DType::F16, &[1, 256])?;
-            let ids = Tensor::new(&b, 768, DType::I32, &[1, 1])?;
-            let out = Tensor::new(&b, 1024, DType::F16, &[1, 1, 1])?;
-            if dense {
-                ops::mmvq(
-                    s,
-                    &w,
-                    &x,
-                    None,
-                    &Tensor::new(&b, 1024, DType::F16, &[1, 1])?,
-                )?;
-            }
-            if routed {
-                ops::mmvq_id(s, &w, &x, &ids, None, None, &out)?;
-            }
-            if mixed {
-                ops::mmvq_id_mixed(s, &w, &w, &table, &x, &ids, None, &out)?;
-            }
-            s.sync()
-        })();
-        match ran {
-            Err(KError::Unsupported) => Err(LoadError::UnsupportedQuant(
-                gguf::ggml_type(DType::Q2K).unwrap_or(0),
-            )),
-            r => r.map_err(backend),
-        }
+        Ok(())
     }
 
     /// Sets this model's choice of fused entries in place of `LARCH_FUSED`'s ([`larch_kernels::Routes::fused`]):
@@ -5647,6 +5661,38 @@ mod tests {
     }
     use crate::{Arch, tiny};
     use larch_kernels::CPU;
+
+    /// An INT8 device's experts in a dtype with no INT8 policy (here IQ4_NL) run prompt rows as
+    /// `mmvq_id`, which `mmvq_id_i8` would refuse as an invalid call.
+    #[test]
+    fn experts_without_an_int8_policy_keep_mmvq_id() {
+        let dev = Device::open(CPU).unwrap();
+        let s = Stream::new(&dev).unwrap();
+        let (e, n, k, slots, rows) = (4i64, 8i64, 64i64, 2i64, FUSED_ID_ROWS + 7);
+        let buf = |bytes: &[u8]| {
+            let b = Buffer::alloc(&dev, bytes.len() as u64).unwrap();
+            s.upload(&b, 0, bytes).unwrap();
+            b
+        };
+        let wb = buf(&vec![0u8; (e * n * k / 32 * 18) as usize]);
+        let w = Tensor::new(&wb, 0, DType::IQ4NL, &[e * n, k]).unwrap();
+        let xs: Vec<u8> = (0..rows * k)
+            .flat_map(|i| f16_bits((i % 7) as f32).to_le_bytes())
+            .collect();
+        let ids: Vec<u8> = (0..rows * slots)
+            .flat_map(|i| (i as i32 % e as i32).to_le_bytes())
+            .collect();
+        let (xb, ib) = (buf(&xs), buf(&ids));
+        let ob = Buffer::alloc(&dev, (rows * slots * n * 2) as u64).unwrap();
+        let x = Tensor::new(&xb, 0, DType::F16, &[rows, k]).unwrap();
+        let i = Tensor::new(&ib, 0, DType::I32, &[rows, slots]).unwrap();
+        let o = Tensor::new(&ob, 0, DType::F16, &[rows, slots, n]).unwrap();
+        let int8 = Experts {
+            i8: true,
+            ..Experts::one(w)
+        };
+        int8.mmvq_id(&s, &x, &i, None, &o).unwrap();
+    }
 
     /// INT8 experts run calls of [`FUSED_ID_ROWS`] rows or more (prompt chunks) as `mmvq_id_i8` and
     /// shorter ones (decode, a check step's slices) as `mmvq_id`, bit for bit; other experts run
