@@ -746,7 +746,8 @@ fn a_second_refresh_of_an_unchanged_app_reads_nothing_new() {
     let now = fs::read(dir.0.join("data/dashboard").join(store::SOURCES)).unwrap();
     assert_eq!(now, stored);
 
-    // A page that changed is read again, alone; one the list no longer gives keeps its entries.
+    // A page that changed is read again, alone; one the whole list no longer gives (deleted, or
+    // renamed past the money words) loses its entries.
     {
         let mut s = scripted.lock().unwrap();
         s.pages.truncate(1);
@@ -759,7 +760,59 @@ fn a_second_refresh_of_an_unchanged_app_reads_nothing_new() {
     assert_eq!(prompts.load(Ordering::Relaxed), first + 1);
     let s = november(&app);
     assert_eq!(spent(&s, Category::Utilities), [usd("$64.99")]);
-    assert_eq!(spent(&s, Category::Other), [usd("$18.40")]);
+    assert!(spent(&s, Category::Other).is_empty());
+
+    // A list as long as it asks for may have been cut: a page it leaves out keeps its entries.
+    // With the diary, the list gives 51 items, then 50 without the book receipt.
+    {
+        let mut s = scripted.lock().unwrap();
+        s.pages.push(pages().remove(1));
+        let fillers = (0..CONNECTION_ITEMS - 2).map(|i| (format!("f{i}"), "No sum.\n".into()));
+        s.pages.extend(fillers);
+    }
+    app.dashboard_refresh_with_servers(script(prompts.clone()), servers(&scripted))
+        .unwrap();
+    done(&refresh_events(&rx));
+    assert_eq!(spent(&november(&app), Category::Other), [usd("$18.40")]);
+    scripted.lock().unwrap().pages.remove(1);
+    app.dashboard_refresh_with_servers(script(prompts.clone()), servers(&scripted))
+        .unwrap();
+    done(&refresh_events(&rx));
+    assert_eq!(spent(&november(&app), Category::Other), [usd("$18.40")]);
+}
+
+#[test]
+fn a_connection_saved_without_title_words_reads_only_money_pages() {
+    let dir = Temp::new();
+    let (app, rx) = app(&dir.0);
+    let scripted = connected(&app);
+    // As an `added.json` written before connections kept their words.
+    let added = dir.0.join("data/dashboard/added.json");
+    let mut list: Value = serde_json::from_slice(&fs::read(&added).unwrap()).unwrap();
+    list[0]["connection"]
+        .as_object_mut()
+        .unwrap()
+        .remove("titled");
+    fs::write(&added, list.to_string()).unwrap();
+    let c = app.dashboard_sources().unwrap()[0]
+        .connection
+        .clone()
+        .unwrap();
+    assert!(c.titled.is_empty());
+
+    app.dashboard_refresh_with_servers(script_free(), servers(&scripted))
+        .unwrap();
+    assert_eq!(done(&refresh_events(&rx)).documents_read, 2);
+    let calls = scripted.lock().unwrap().calls.clone();
+    let read: Vec<&Value> = (calls.iter())
+        .filter(|(name, _)| name == "notion-fetch")
+        .map(|(_, args)| args)
+        .collect();
+    assert_eq!(
+        read,
+        [&json!({"id": "p1"}), &json!({"id": "p2"})],
+        "not the diary"
+    );
 }
 
 #[test]

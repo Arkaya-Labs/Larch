@@ -114,6 +114,14 @@ const CURRENCIES: &[(&str, u32)] = &[
 // dollars' signs when sources write them so
 const SIGNS: [(char, &str); 3] = [('$', "USD"), ('€', "EUR"), ('£', "GBP")];
 
+/// The currencies whose sums write `,` between thousands and `.` before the minor digits, so one
+/// `,` before three digits is thousands: "$1,850" is $1,850.00, as leases and notices write it.
+/// In the others a lone `,` or `.` before three digits stays `Ambiguous`: "1,859 €" is as likely a
+/// price a litre (1.859) as 1,859 euros.
+const COMMA_THOUSANDS: [&str; 10] = [
+    "AUD", "CAD", "CNY", "GBP", "HKD", "INR", "MXN", "NZD", "SGD", "USD",
+];
+
 /// A currency the ledger reads (one of `CURRENCIES`). On the wire, its ISO 4217 code: `"USD"`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Currency {
@@ -200,7 +208,7 @@ pub enum MoneyError {
     UnknownCurrency(String),
     /// Two signs, two codes, or a sign beside another currency's code: "€12 USD".
     Currencies,
-    /// One separator before three digits, which may be thousands or decimals: "$1,850".
+    /// One separator before three digits, which may be thousands or decimals: "1,850 €".
     Ambiguous,
     /// More digits after the decimal separator than the currency has: "$1,850.505".
     Precision,
@@ -236,8 +244,10 @@ impl Money {
     /// - With both `,` and `.`, the last is the decimal separator and comes once; the other
     ///   separates thousands. With one of them, twice or more it separates thousands; once, it
     ///   is the decimal separator before one or two digits, and before three it is `Ambiguous`
-    ///   ("$1,850", "1.850 EUR", "$3.459") unless the currency has no minor digits ("JPY
-    ///   1,850"). Thousands come in groups of three after a first group of one to three digits.
+    ///   ("1.850 EUR", "1,850 €", "$3.459") unless the currency has no minor digits ("JPY
+    ///   1,850") or it is a `,` in a currency that writes one between thousands
+    ///   (`COMMA_THOUSANDS`: "$1,850"). Thousands come in groups of three after a first group of
+    ///   one to three digits.
     /// - At most the currency's minor digits after the decimal separator, padded: "$12.5" is
     ///   $12.50.
     /// - `$`, `€` and `£` alone are USD, EUR and GBP (`SIGNS`); a sign and a code together name
@@ -273,7 +283,7 @@ impl Money {
             (Some(a), Some(b)) if a.sign != b.sign && a.currency == b.currency => a.currency,
             (Some(_), Some(_)) => return Err(MoneyError::Currencies),
         };
-        let minor = minor_units(number, currency.digits)?;
+        let minor = minor_units(number, currency)?;
         if minus && minor == 0 {
             return Err(MoneyError::NegativeZero);
         }
@@ -353,9 +363,31 @@ fn mark(s: &str) -> Result<(Option<Mark>, &str), MoneyError> {
     ))
 }
 
-/// The minor units of `number`, ASCII digits and separators only, in a currency of `digits`
-/// minor digits, read as `Money::parse` says.
-fn minor_units(number: &str, digits: u32) -> Result<i64, MoneyError> {
+/// The one currency `text` names, by a sign or by a code with no letter beside it, if it names
+/// exactly one: a statement whose rows write bare sums ("1,850.00") names its currency elsewhere,
+/// in its header or its totals.
+pub fn named_currency(text: &str) -> Option<Currency> {
+    let mut named = None;
+    let mut before = None;
+    for (i, c) in text.char_indices() {
+        // Only at a word's start, so a run of capitals is looked at once, not at each letter.
+        if !before.is_some_and(char::is_alphabetic)
+            && let Ok((Some(m), _)) = mark(&text[i..])
+        {
+            match named {
+                Some(n) if n != m.currency => return None,
+                _ => named = Some(m.currency),
+            }
+        }
+        before = Some(c);
+    }
+    named
+}
+
+/// The minor units of `number`, ASCII digits and separators only, in `currency`, read as
+/// `Money::parse` says.
+fn minor_units(number: &str, currency: Currency) -> Result<i64, MoneyError> {
+    let digits = currency.digits;
     let digit = |c: char| c.is_ascii_digit();
     if !number.starts_with(digit) || !number.ends_with(digit) {
         return Err(MoneyError::Malformed);
@@ -375,7 +407,8 @@ fn minor_units(number: &str, digits: u32) -> Result<i64, MoneyError> {
             } else if !once {
                 false
             } else if after.len() == 3 {
-                if digits > 0 {
+                let thousands = sep == "," && COMMA_THOUSANDS.contains(&currency.code);
+                if digits > 0 && !thousands {
                     return Err(MoneyError::Ambiguous);
                 }
                 false

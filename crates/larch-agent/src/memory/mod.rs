@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) use index::fts_query;
 pub use index::{
-    Hit, RECALL_HITS, RECALL_TOKENS, Recall, fit, rebuild, recall, recall_with, today,
+    Hit, RECALL_HITS, RECALL_TOKENS, Recall, fit, holds_ledger, rebuild, recall, recall_with, today,
 };
 
 use crate::{parse::Family, write_atomic};
@@ -66,7 +66,8 @@ impl Source {
 
 /// What automatic recall reads: the curated facts, the daily notes and their keys, and the
 /// dashboard's checked money entries, never a transcript, which holds what was said and not what
-/// is true.
+/// is true. An entry's line is from the user's mail and documents, so a recall that returns one
+/// marks the chat untrusted (`holds_ledger`).
 pub const AUTO: [Source; 4] = [Source::Fact, Source::Daily, Source::Key, Source::Ledger];
 /// Every source.
 pub const ALL: [Source; 5] = [

@@ -260,6 +260,68 @@ fn an_amount_in_a_currency_its_line_does_not_write_is_dropped() {
 }
 
 #[test]
+fn a_bare_sum_is_in_the_one_currency_its_document_names() {
+    let text = "Harrowgate Bank checking statement, all amounts in USD\n\
+                10/01 LARKSPUR LANE RENTALS 1,850.00\n\
+                10/03 NORTHWIND POWER 82.15\n\
+                10/05 Ref 4471\n\
+                10/06 PAYROLL TALLOWBROOK -1,912.60\n";
+    let script = Script::new(vec![vec![listing(&[
+        // Written with the sign the document names, or bare as the line writes it.
+        entry(
+            2,
+            "charge",
+            "Larkspur Lane Rentals",
+            "$1,850.00",
+            "2026-10-01",
+        ),
+        entry(3, "charge", "Northwind Power", "82.15", "2026-10-03"),
+        // A number with no cents is a reference, never a sum.
+        entry(4, "charge", "Harrowgate Bank", "$4,471", "2026-10-05"),
+        entry(5, "income", "Tallowbrook", "1,912.60", "2026-10-06"),
+    ])]]);
+    let out = extract::entries(&script, &[Document::new(file("statement.txt"), text)]);
+    assert_eq!(
+        dropped(&out.coverage),
+        [(Some(4), "line 4 does not show $4,471")]
+    );
+    let kept: Vec<(u32, String)> = (out.entries.iter())
+        .map(|e| (e.source.line, e.amount.to_string()))
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            (2, "$1,850.00".to_owned()),
+            (3, "$82.15".to_owned()),
+            (5, "$1,912.60".to_owned()),
+        ]
+    );
+    // A document naming two currencies says nothing of its bare sums (the test above), and one
+    // naming none leaves them bare.
+    let script = Script::new(vec![vec![listing(&[entry(
+        1,
+        "charge",
+        "Northwind Power",
+        "82.15",
+        "2026-10-03",
+    )])]]);
+    let out = extract::entries(
+        &script,
+        &[Document::new(
+            file("notes.txt"),
+            "10/03 NORTHWIND POWER 82.15\n",
+        )],
+    );
+    assert_eq!(
+        dropped(&out.coverage),
+        [(
+            Some(1),
+            "the amount \"82.15\" is not one sum: the sum names no currency"
+        )]
+    );
+}
+
+#[test]
 fn a_line_the_worker_did_not_read_is_dropped() {
     // Two paragraphs over the chunk size, a blank line between them: two chunks, lines 1 to 21
     // and 23 to 43.
@@ -666,7 +728,7 @@ fn gathered_files_become_documents_and_a_scan_is_unread() {
     let (rent, fee) = (line("Monthly rent: $1,850"), line("late fee of $75"));
     let said = [
         entry(fee, "charge", "Harbor Point", "$75", "2026-09-05"),
-        // "$1,850" may be dollars or cents: no sum the ledger reads.
+        // A lease's whole dollars: "$1,850" is $1,850.00.
         entry(rent, "charge", "Harbor Point", "$1,850", "2026-09-01"),
     ];
     // Each worker lists what is said of the lines it reads.
@@ -695,13 +757,12 @@ fn gathered_files_become_documents_and_a_scan_is_unread() {
         "{}",
         fee_entry.source.quote
     );
+    let rent_entry = &out.entries[1];
     assert_eq!(
-        dropped(&out.coverage),
-        [(
-            u32::try_from(rent).ok(),
-            "the amount \"$1,850\" is not one sum: the separator may be thousands or decimals"
-        )]
+        (rent_entry.amount, u64::from(rent_entry.source.line)),
+        (money("$1,850.00"), rent)
     );
+    assert!(dropped(&out.coverage).is_empty(), "{:?}", out.coverage);
 }
 
 /// The workers' grammar holds a reply to what the extractor reads: `[]` alone, or a list of whole

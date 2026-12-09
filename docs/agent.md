@@ -28,9 +28,10 @@ Tools fall into four kinds, and each kind has its own rule:
 | Changes outside this computer | An MCP tool that sends a message or edits a remote document | Yes, unless you allowed that tool |
 | Spending money | A tool that buys something or calls a paid service | Always |
 
-Once a chat has read anything from outside your control, such as a web page or an MCP result, every
-change asks again for the rest of that chat, even where you had allowed it. That stops a web page
-from telling the model to write files on your behalf.
+Once a chat has read anything from outside your control, such as a web page, an MCP result or a
+line of your mail or documents that memory recall found among the Dashboard's entries, every change
+asks again for the rest of that chat, even where you had allowed it. That stops a web page or a
+message from telling the model to write files on your behalf.
 
 In the app, requests show under **Needs you** with **Allow once**, **Always in this folder** or
 **No**. In the terminal you answer `y` or `n`. Every request and its outcome are written to the

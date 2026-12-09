@@ -1006,7 +1006,8 @@ pub struct DashboardConnection {
     /// Its one argument, which names the item: the item's id, as the list gave it.
     pub read_arg: String,
     /// Words one of which an item's title must hold to be read ("receipt", "bill"), whole words,
-    /// case aside; none reads every item listed.
+    /// case aside. None takes the words the dashboard keeps for the app, so a connection saved
+    /// without them never reads every item listed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub titled: Vec<String>,
 }

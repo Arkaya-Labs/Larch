@@ -78,6 +78,10 @@ fn money_reads_each_form() {
         ("$-12.00", -1_200, "USD"),
         ("USD -12", -1_200, "USD"),
         ("-12,50 €", -1_250, "EUR"),
+        // One `,` before three digits is thousands where the currency writes `,` there.
+        ("$1,850", 185_000, "USD"),
+        ("£12,000", 1_200_000, "GBP"),
+        ("CAD 1,850", 185_000, "CAD"),
         ("$92,233,720,368,547,758.07", i64::MAX, "USD"),
         ("-$92,233,720,368,547,758.07", -i64::MAX, "USD"),
     ];
@@ -130,11 +134,15 @@ fn money_reads_back_what_it_shows() {
 fn money_refuses_what_it_cannot_read_exactly() {
     use MoneyError::*;
     let cases = [
-        // One separator before three digits: thousands, or decimals as in "$3.459" a gallon.
-        ("$1,850", Ambiguous),
+        // One separator before three digits: thousands, or decimals as in "$3.459" a gallon or
+        // "1,859 €" a litre. Only a `,` in a currency that writes it between thousands is read.
         ("1.850 EUR", Ambiguous),
+        ("1,850 €", Ambiguous),
         ("$3.459", Ambiguous),
-        ("0,850 GBP", Ambiguous),
+        ("£0.850", Ambiguous),
+        ("0,850 EUR", Ambiguous),
+        // As thousands, a first group of 0 is no number.
+        ("0,850 GBP", Malformed),
         // Separators no rule reads.
         ("$1,850,00", Malformed),
         ("1.850.00 EUR", Malformed),

@@ -2697,8 +2697,9 @@ pub(crate) struct Marks {
 }
 
 impl Agent {
-    /// Whether the chat has read a result of a tool whose results are untrusted, or shows an
-    /// image: the model still reads what it returned, so the chat's writes and spends ask
+    /// Whether the chat has read a result of a tool whose results are untrusted, a recall that
+    /// returned a dashboard entry's line (`memory::holds_ledger`), or shows an image: the model
+    /// still reads what it returned, so the chat's writes and spends ask
     /// (`Permission::asks`). An image is content anyone can draw: what the model reads off it
     /// (and its notes) is untrusted as a fetched page is. From the history's calls and images and
     /// a summary's `UNTRUSTED_NOTE`, so a reopened chat keeps it; once true it stays true while the
@@ -2708,6 +2709,7 @@ impl Agent {
         let now = (history.iter()).any(|m| {
             context::shows_images(m)
                 || context::summary_says(m, context::UNTRUSTED_NOTE)
+                || (m.role == Role::Tool && crate::memory::holds_ledger(&m.content))
                 || (m.tool_calls.iter()).any(|c| {
                     // An outside tool no longer installed counts as untrusted, as it was.
                     (self.registry.get(&c.name))

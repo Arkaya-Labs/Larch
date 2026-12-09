@@ -1106,8 +1106,9 @@ impl Pass<'_> {
 
     /// Reads the connected app's items: its list call, then its read call for each item it lists,
     /// up to `CONNECTION_ITEMS`. A read that fails stores its item as failed, with why; a server
-    /// that cannot be called or a list that fails keeps what was stored of it. An item the list
-    /// no longer gives keeps its entries, as a list's window moves past items that still are.
+    /// that cannot be called or a list that fails keeps what was stored of it. An item a whole
+    /// list no longer gives loses its entries; one a dated list's window moved past, or a list
+    /// cut at `CONNECTION_ITEMS` left out, keeps them, as it may still be there.
     fn connection(&mut self) -> Result<(), Ended> {
         let id = self.source.path.clone();
         let Some(c) = self.source.connection.clone() else {
@@ -1121,12 +1122,20 @@ impl Pass<'_> {
                     server.name
                 ));
             }
+            // A connection saved with no words takes its app's, never every item it lists.
+            let words = match &c.titled[..] {
+                [] => (PLANS.iter().find(|p| p.registry == server.registry))
+                    .map(|p| p.titled.iter().map(|w| (*w).to_owned()).collect())
+                    .unwrap_or_default(),
+                words => words.to_vec(),
+            };
             Ok((
                 read_tool(&id, &server, &c.list)?,
                 read_tool(&id, &server, &c.read)?,
+                words,
             ))
         });
-        let (list, read) = match tools {
+        let (list, read, words) = match tools {
             Ok(tools) => tools,
             Err(e) => {
                 self.problem(e);
@@ -1145,17 +1154,22 @@ impl Pass<'_> {
                 }
             }
         }
-        let mut listed = match self.call(&*list, &args).and_then(|r| items(&r)) {
+        let listed = match self.call(&*list, &args).and_then(|r| items(&r)) {
             Ok(listed) => listed,
             Err(e) => {
                 self.problem(format!("Its list call ({}) failed: {e}", c.list));
                 return Ok(());
             }
         };
+        // A list with no window that came back short of the most it asks for was not cut: an item
+        // it no longer gives (deleted, or renamed past `titled`) is gone, and so are its entries.
+        let whole = c.since.is_none() && listed.len() < CONNECTION_ITEMS;
         // An item listed twice is read once, and one whose title names no money document not
         // at all.
         let mut once = HashSet::new();
-        listed.retain(|(item, title)| titled(title, &c.titled) && once.insert(item.clone()));
+        let listed: Vec<_> = (listed.into_iter())
+            .filter(|(item, title)| titled(title, &words) && once.insert(item.clone()))
+            .collect();
         if listed.len() > CONNECTION_ITEMS {
             self.problem(format!(
                 "Its list gave {} items: the first {CONNECTION_ITEMS} were read.",
@@ -1184,7 +1198,7 @@ impl Pass<'_> {
             };
             self.see(doc)?;
         }
-        self.finish(false)
+        self.finish(whole)
     }
 
     /// Calls `tool` with `args` as a chat's read is called (`tool::run`: one line in the audit

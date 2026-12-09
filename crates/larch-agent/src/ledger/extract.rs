@@ -17,7 +17,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    Category, Coverage, Dropped, Entry, EntryId, Extract, Kind, Money, Origin, Source, Unread,
+    Category, Coverage, Currency, Dropped, Entry, EntryId, Extract, Kind, Money, MoneyError,
+    Origin, Source, Unread,
 };
 use crate::{
     parse::Family,
@@ -365,6 +366,8 @@ struct Text<'a> {
     sha256: String,
     /// The lines, without their line breaks: line n is `lines[n - 1]`.
     lines: Vec<&'a str>,
+    /// The one currency the text names (`named_currency`), which its bare sums are in.
+    currency: Option<Currency>,
 }
 
 impl<'a> Text<'a> {
@@ -375,6 +378,7 @@ impl<'a> Text<'a> {
             lines: (doc.text.split_inclusive('\n'))
                 .map(|l| l.trim_end_matches(['\n', '\r']))
                 .collect(),
+            currency: super::named_currency(&doc.text),
         }
     }
 }
@@ -385,7 +389,9 @@ impl<'a> Text<'a> {
 ///   quote, never from the reply.
 /// - It names a payee.
 /// - Its amount reads as one sum (`Money::parse`) and the line writes that sum (`writes`): the
-///   same currency and the same digits, thousands separators aside. The sign is the reply's,
+///   same currency and the same digits, thousands separators aside. In a document that names one
+///   currency, an amount or a sum on the line with no currency mark is in that one. The sign is
+///   the reply's,
 ///   since an amount is positive whichever way it went and the kind says which: a statement may
 ///   show a debit as "-1,850.00".
 /// - Its date, and its due date if it has one, are days written `YYYY-MM-DD`, and when the line
@@ -406,9 +412,12 @@ fn check(doc: &Document, text: &Text, ex: &Excerpt, reported: Reported) -> Resul
         return Err("no payee".into());
     }
     let written = &reported.amount;
-    let amount = Money::parse(written)
-        .map_err(|e| format!("the amount \"{written}\" is not one sum: {e}"))?;
-    if !writes(quote, written, amount) {
+    let amount = match (Money::parse(written), text.currency) {
+        (Err(MoneyError::NoCurrency), Some(c)) => Money::parse(&format!("{written} {c}")),
+        (read, _) => read,
+    }
+    .map_err(|e| format!("the amount \"{written}\" is not one sum: {e}"))?;
+    if !writes(quote, written, amount, text.currency) {
         return Err(format!("line {n} does not show {written}"));
     }
     let day = |text: &str, what: &str| {
@@ -479,8 +488,11 @@ const AROUND: usize = 16;
 /// separators on the line, with a currency mark and blanks around it (no letter or digit just
 /// outside), reads with `Money::parse` as a sum in `amount`'s currency and of its size, and has
 /// `written`'s digits in their order, so "$1850.00" is on "$1,850.00" and "$12.5" is not on
-/// "$12.50". A minus on either side is the kind's business, not the digits'.
-fn writes(line: &str, written: &str, amount: Money) -> bool {
+/// "$12.50". A minus on either side is the kind's business, not the digits'. When `bare`, the
+/// one currency the document names, is `amount`'s, a run with no mark is read in it if it writes
+/// the currency's minor digits, as a statement's rows do ("1,850.00"), so an account or reference
+/// number is never taken for a sum.
+fn writes(line: &str, written: &str, amount: Money, bare: Option<Currency>) -> bool {
     let digits = |s: &str| s.chars().filter(char::is_ascii_digit).collect::<String>();
     let want = digits(written);
     let number = |c: char| c.is_ascii_digit() || c == ',' || c == '.';
@@ -509,15 +521,25 @@ fn writes(line: &str, written: &str, amount: Money) -> bool {
             .take(AROUND + 1)
             .filter(|&e| !word(line[e..].chars().next()))
             .collect();
+        let same = |m: Money| {
+            m.currency == amount.currency && m.minor.unsigned_abs() == amount.minor.unsigned_abs()
+        };
         let found = befores.iter().any(|&s| {
-            afters.iter().any(|&e| {
-                Money::parse(&line[s..e]).is_ok_and(|m| {
-                    m.currency == amount.currency
-                        && m.minor.unsigned_abs() == amount.minor.unsigned_abs()
-                })
-            })
+            afters
+                .iter()
+                .any(|&e| Money::parse(&line[s..e]).is_ok_and(same))
         });
-        if found {
+        let run = &line[start..end];
+        let cents = amount.currency.minor_digits() as usize;
+        let alone = !word(line[..start].chars().next_back()) && !word(line[end..].chars().next());
+        let unmarked = bare == Some(amount.currency)
+            && alone
+            && cents > 0
+            && run
+                .rfind([',', '.'])
+                .is_some_and(|at| run.len() - at - 1 == cents)
+            && Money::parse(&format!("{run} {}", amount.currency)).is_ok_and(same);
+        if found || unmarked {
             return true;
         }
     }

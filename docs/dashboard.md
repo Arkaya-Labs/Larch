@@ -31,7 +31,7 @@ recall searches its entries, each with the line it came from (see [Agent](agent.
 |---|---|
 | **Add a folder** | Its `.pdf`, `.md` and `.txt` files, subfolders included. Mail files in the folder are not read; add them as a mail export |
 | **Add a mail export** | One saved message (`.eml`) or mailbox (`.mbox`) per add, as your mail app exports it. No sign-in |
-| A connected app | An app connected under **Tools > Connect an app** (Notion today) that is on, signed in and trusted in tasks: **Add** beside it under **Connected apps**. Each refresh lists your top-level private Notion pages and reads those whose title says receipt, invoice, bill, statement or subscription, at most 50, through two tools Notion labels read-only. See [Privacy](privacy.md) |
+| A connected app | An app connected under **Tools > Connect an app** (Notion today) that is on, signed in and trusted in tasks: **Add** beside it under **Connected apps**. Each refresh lists your top-level private Notion pages and reads those whose title says receipt, invoice, bill, statement or subscription, at most 50, through two tools Notion labels read-only. A page deleted or renamed since leaves the dashboard, unless the list came back full (50 pages) and may have been cut. See [Privacy](privacy.md) |
 
 A PDF with no text (a scan, or a locked or damaged file) and a text file over 1 MB are not read;
 the page lists them under **What was read** as **Could not be read**, and the next refresh tries
@@ -77,6 +77,12 @@ document before it is kept:
 | The amount | It is not one sum of money, or the line does not show that sum, digit for digit in the same currency |
 | The date | It is not a real day, or the line carries a date and it is not that one (or, on a bill's line, the due date) |
 | Repeats | The same line was already kept as the same kind of entry |
+
+A sum is read only one way. `$1,850` is $1,850.00, as the dollar, the pound and other currencies
+that put `,` between thousands write it. `1,850 €` and `$3.459` are dropped, as either may be
+thousands or decimals (a price a litre or a gallon). A statement row with no currency mark
+(`10/01 RENT 1,850.00`) is read in the one currency the rest of the document names, when it shows
+the cents; in a document that names two currencies, or none, it is dropped.
 
 The quote you see in **Sources** is the line as Larch copied it from the document, never the model's
 words. A dropped number is listed under **What was read** as **Number dropped**, with its file,

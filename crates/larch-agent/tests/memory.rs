@@ -2198,6 +2198,19 @@ fn a_dashboard_entry_is_one_whole_row_and_its_refresh_records_are_none() {
     // Dated by the entry: a question about another month leaves it out.
     let october = recall_with(dir.path(), "rent in October", how(&AUTO, "2026-12-01")).unwrap();
     assert!(october.is_empty(), "{october:?}");
+    // The recall's JSON says it holds a document's line, which makes a chat untrusted; a fact
+    // that quotes the words does not.
+    assert!(larch_agent::memory::holds_ledger(&json!(hits).to_string()));
+    remember(
+        dir.path(),
+        r#"My notes say "source":"ledger""#,
+        "user",
+        "agent",
+    )
+    .unwrap();
+    let fact = recall_with(dir.path(), "notes say", how(&[Source::Fact], "2026-12-01")).unwrap();
+    assert_eq!(fact.len(), 1, "{fact:?}");
+    assert!(!larch_agent::memory::holds_ledger(&json!(fact).to_string()));
 }
 
 #[test]

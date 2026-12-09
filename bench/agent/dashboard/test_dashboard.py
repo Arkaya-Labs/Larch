@@ -54,7 +54,12 @@ def mark(s):
     return (s[:3], False), s[3:]
 
 
-def minor_units(number, digits):
+# `COMMA_THOUSANDS`: one `,` before three digits is thousands in these ("$1,850").
+COMMA_THOUSANDS = {"AUD", "CAD", "CNY", "GBP", "HKD", "INR", "MXN", "NZD", "SGD", "USD"}
+
+
+def minor_units(number, currency):
+    digits = DIGITS[currency]
     if not (number[0].isdigit() and number[-1].isdigit()):
         raise Refused("Malformed")
     at = max(number.rfind(","), number.rfind("."))
@@ -70,7 +75,7 @@ def minor_units(number, digits):
         elif not once:
             decimal = False
         elif len(after) == 3:
-            if digits > 0:
+            if digits > 0 and not (sep == "," and currency in COMMA_THOUSANDS):
                 raise Refused("Ambiguous")
             decimal = False
         else:
@@ -110,7 +115,7 @@ def parse_money(text):
     if before and after and (before[1] == after[1] or before[0] != after[0]):
         raise Refused("Currencies")
     currency = (before or after)[0]
-    minor = minor_units(number, DIGITS[currency])
+    minor = minor_units(number, currency)
     if minus and minor == 0:
         raise Refused("NegativeZero")
     return (-minor if minus else minor), currency
@@ -159,7 +164,8 @@ class MoneyMirror(unittest.TestCase):
         self.assertEqual(parse_money("$-12.00"), (-1200, "USD"))
         self.assertEqual(parse_money("$12.5"), (1250, "USD"))
         self.assertEqual(parse_money("JPY 1,850"), (1850, "JPY"))
-        for text, why in [("1,850.00", "NoCurrency"), ("$1,850", "Ambiguous"), ("1.850 EUR", "Ambiguous"),
+        self.assertEqual(parse_money("$1,850"), (185000, "USD"))
+        for text, why in [("1,850.00", "NoCurrency"), ("1,850 €", "Ambiguous"), ("1.850 EUR", "Ambiguous"),
                           ("$3.459", "Ambiguous"), ("€12 USD", "Currencies"), ("$1,850.505", "Precision"),
                           ("-$0.00", "NegativeZero"), ("$01.00", "Malformed"), ("total $12.00", "Malformed"),
                           ("XYZ 12", "UnknownCurrency")]:

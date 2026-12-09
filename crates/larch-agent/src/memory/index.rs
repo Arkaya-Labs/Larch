@@ -42,6 +42,14 @@ pub struct Hit {
     pub said: bool,
 }
 
+/// Whether `result`, a recall's JSON, holds a dashboard entry: its quote is a line of the user's
+/// mail or documents, which anyone who sent them wrote, so a chat that reads one is untrusted as
+/// after a fetched page (`Agent::untrusted`). A snippet's own quotes are escaped in the JSON, so no
+/// text recalled can say it.
+pub fn holds_ledger(result: &str) -> bool {
+    result.contains(r#""source":"ledger""#)
+}
+
 /// Lines a recall returns when config.toml does not say: the research behind R6 found that
 /// models of 8B lose answers when more retrieved text fills the prompt.
 pub const RECALL_HITS: usize = 5;
