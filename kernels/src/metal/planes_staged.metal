@@ -518,7 +518,8 @@ PL_ST_WIDE(64, 1)
 // reads a thread, where a scan of the lower routes a route took O(pairs^2) for a prefill chunk's thousands). One
 // threadgroup of a multiple of 32 threads, at most 1024 (backend.mm: 256; perf.mm: the routes rounded up to a power of
 // two, 32 to 1024). Bindings: ids (i32 [pairs], each in [0, experts)), tiles (`pairs` of them), grouped routes
-// (`pairs`), args. pairs <= PL_GROUP_MAX_PAIRS, experts <= 512, tile_rows >= 1. Threadgroup memory: 20,736 bytes.
+// (`pairs`), args. pairs <= PL_GROUP_MAX_PAIRS, experts <= 512, tile_rows >= 1. Threadgroup memory: 12,544 bytes
+// at PL_GROUP_MAX_PAIRS 4096.
 kernel void vv_pl_moe_group(device const int *ids [[buffer(0)]], device pl_moe_tile *tiles [[buffer(1)]],
                             device uint *routes [[buffer(2)]], constant pl_group_args &p [[buffer(3)]],
                             uint t [[thread_index_in_threadgroup]], uint threads [[threads_per_threadgroup]],
