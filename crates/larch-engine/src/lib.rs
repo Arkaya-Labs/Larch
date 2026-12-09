@@ -1737,8 +1737,9 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
         // The most state slots up to the cap that `n` host layers leave room for; past the pool's
         // room, a count that no number of layers fits counts as more than every layer, so the
         // slots never take it (with no pool the check after the load gives slots up instead).
-        let slots_for = |n: u32, swing: u64| {
-            let (f, bytes) = (fraction, t.get().bytes);
+        // `bytes`: the weights the plan keeps on the device (a store's are less than the file's).
+        let slots_with = |n: u32, swing: u64, bytes: u64| {
+            let f = fraction;
             let covers = covers(n, swing);
             fit::most_state_slots(cap, n, |s| {
                 let window = if grows { u32::MAX } else { max_context };
@@ -1767,6 +1768,7 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                 }
             })
         };
+        let slots_for = |n: u32, swing: u64| slots_with(n, swing, t.get().bytes);
         // What one placement keeps on the device, its plan's terms and whether it paid for the graphs.
         let placed = |host_bytes: u64, count: u32, planned: bool, slots: u32| {
             let (seats, t) = (seats_of(slots), t.get());
@@ -2030,7 +2032,10 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                     store: true,
                 };
                 let swing = load_check_need(before.backend, hybrid_moe, false, 0);
-                let slots = slots_for(0, swing);
+                // The experts the store leaves in the file never reach the device, so the slots
+                // get their room (priced as all on the device, m18 at 8192 got 1 slot on the 24 GB
+                // M5, 9 Dec 2026). The store buffer comes out of it after the load (`placed`).
+                let slots = slots_with(0, swing, t.get().bytes.saturating_sub(left));
                 host.store(0, Ordering::Relaxed);
                 placed(left, 0, planned, slots);
                 let (rows, host_embed) = (t.get().rows, t.get().host_embed);
