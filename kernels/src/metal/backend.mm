@@ -1573,7 +1573,9 @@ larch_status mmvq_verify(larch_stream* vs, const larch_tensor* w_quant, const la
       throw unsupported("no staged tile (Apple GPU family 10 and the tensor API)");
     s->check = true;
     if (!x.rows) return;
-    if (one_row && ks(vs).mmvq1[w.dtype]) {
+    // Q8_0's vv_mmvq1_q8_0 (llama.cpp's layout, from dev) runs one row a call, not mmvq1_each_row's grid: its rows
+    // take the loop below, each on mmvq_rows' one-row Q8_0 route, so each row's bits are a one-row decode's.
+    if (one_row && ks(vs).mmvq1[w.dtype] && w.dtype != LARCH_Q8_0) {
       mmvq1_each_row(s, w, x, b, o);
       return;
     }
