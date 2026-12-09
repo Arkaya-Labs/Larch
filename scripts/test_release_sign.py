@@ -304,7 +304,8 @@ class DraftHandoff(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp, mock.patch.dict(os.environ, {"RELEASES_WRITE": "t"}), \
                 mock.patch.object(r, "api", gh.api), \
                 mock.patch.object(r, "upload", lambda release, path, token: gh.add(path.name, path.read_bytes())), \
-                mock.patch.object(r, "download", lambda asset, path, token: path.write_bytes(gh.blobs[asset["id"]])):
+                mock.patch.object(r, "download", lambda asset, path, token: path.write_bytes(gh.blobs[asset["id"]])), \
+                mock.patch.object(r, "declared_flavours", lambda: {"x86_64-unknown-linux-gnu": ["cpu"]}):
             temp = pathlib.Path(temp)
 
             def main(*argv):
@@ -326,6 +327,25 @@ class DraftHandoff(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "published release"):
                     main(*argv)
             self.assertEqual(len(gh.release["assets"]), 2)
+
+    def test_an_undeclared_flavour_is_built_but_not_staged(self):
+        # 0.1.1 and 0.1.2: backend-builds.yml built Linux CUDA and HIP for a Windows-and-Mac release,
+        # staged them, and the draft step refused them ("no matching native audit report").
+        gh = FakeGitHub()
+        with tempfile.TemporaryDirectory() as temp, mock.patch.dict(os.environ, {"RELEASES_WRITE": "t"}), \
+                mock.patch.object(r, "api", gh.api), \
+                mock.patch.object(r, "upload", lambda release, path, token: gh.add(path.name, path.read_bytes())), \
+                mock.patch.object(r, "declared_flavours", lambda: {"x86_64-pc-windows-msvc": ["cpu", "cuda"]}), \
+                contextlib.redirect_stdout(open(os.devnull, "w")):
+            temp = pathlib.Path(temp)
+            names = ["app-x86_64-unknown-linux-gnu-cuda-" + V + ".tar.zst", "cli-x86_64-unknown-linux-gnu-hip-" + V + ".tar.zst",
+                     "cli-x86_64-pc-windows-msvc-cuda-" + V + ".tar.zst", "cuda-x86_64-pc-windows-msvc-cuda-" + V + ".provenance.json"]
+            for name in names:
+                (temp / name).write_bytes(b"x")
+            before = {a["name"] for a in gh.release["assets"]}
+            with mock.patch.object(sys, "argv", ["release-manifest.py", "--version", V, "--stage", *(str(temp / n) for n in names)]):
+                r.main()
+            self.assertEqual(sorted({a["name"] for a in gh.release["assets"]} - before), sorted(names[2:]))
 
 
 class Unpacked(unittest.TestCase):

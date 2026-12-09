@@ -426,6 +426,11 @@ def release_by_tag(tag, token):
         page += 1
 
 
+def declared_flavours():
+    """The flavours this release ships, by target: rules.json's `flavours` table."""
+    return json.loads((ROOT / "crates/larch-setup/release/rules.json").read_text())["flavours"]
+
+
 def upload(release, path, token):
     """Replace one draft asset while streaming its bytes."""
     import urllib.parse
@@ -824,7 +829,14 @@ def main():
     elif args.stage:
         # Release assets, not Actions artifacts: one release's runtimes outgrow the artifact quota.
         release = open_draft(args.version, os.environ["RELEASES_WRITE"])
+        declared = declared_flavours()
         for path in args.stage:
+            # backend-builds.yml builds every CUDA and HIP flavour together; a flavour rules.json does
+            # not declare stays off the draft, which refuses an archive it was not asked to ship.
+            match = ARCHIVE.match(path.name)
+            if match and match[3] not in declared.get(match[2], []):
+                print("not staged (" + match[2] + " " + match[3] + " is not a declared flavour): " + path.name)
+                continue
             upload(release, path, os.environ["RELEASES_WRITE"])
     elif args.unstage:
         args.archives.mkdir(parents=True, exist_ok=True)
