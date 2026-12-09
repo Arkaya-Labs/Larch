@@ -170,6 +170,14 @@ if(LARCH_BUILD_TESTS)
   add_test(NAME metal_planes_moe_ops COMMAND "${CMAKE_COMMAND}" -E env "LARCH_METAL_EXPERT_PLANES=1" "MTL_DEBUG_LAYER=1"
     "MTL_SHADER_VALIDATION=1" "$<TARGET_FILE:planes_moe>")
   set_tests_properties(metal_planes_moe_ops PROPERTIES SKIP_RETURN_CODE 77)
+  # planes_moe on LARCH_METAL_PL_TILE_ROWS's forced tiles: 8 rows at every call (the rule before) and 64 (an M5 Pro's
+  # long prompt chunks', which the rule picks nowhere else). Its default run takes 32-row tiles at 8 and 200 rows (16
+  # experts) and 16 at 16 rows.
+  foreach(tile_rows 8 64)
+    add_test(NAME metal_planes_moe_tile${tile_rows} COMMAND "${CMAKE_COMMAND}" -E env "LARCH_METAL_EXPERT_PLANES=1"
+      "LARCH_METAL_PL_TILE_ROWS=${tile_rows}" "$<TARGET_FILE:planes_moe>")
+    set_tests_properties(metal_planes_moe_tile${tile_rows} PROPERTIES SKIP_RETURN_CODE 77)
+  endforeach()
 
   # Separate directory scopes deliberately retain the existing exact test name, so CI's Metal exclusion
   # continues to cover all four GPU comparisons while each forced process receives its real environment.

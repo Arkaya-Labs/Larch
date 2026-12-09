@@ -133,10 +133,20 @@ struct pl_moe_args {
 // stores them ([experts * n, k] row-major blocks), so no load-time repack is needed.
 
 // vv_pl_moe_group: the expert tiles of `pairs` routes (ids i32, route p = r * slots + j) over `experts`: each expert's
-// routes in ascending route order, cut into tiles of at most tile_rows (8), experts ascending; a tile's `column` is 1
-// where its expert has at most column_rows (2) routes in all. Tiles past the last get rows = 0 (every pass skips
-// them), so a pass's grid can hold `pairs` tiles without reading a count back.
+// routes in ascending route order, cut into tiles of at most tile_rows (2, 8, 16, 32 or 64), experts ascending; a
+// tile's `column` is 1 where its expert has at most column_rows (2) routes in all. Tiles past the last get rows = 0
+// (every pass skips them), so a pass's grid can hold `pairs` tiles, or pl_max_tiles, without reading a count back.
 struct pl_group_args {
   pl_u32 pairs, experts, tile_rows, column_rows;
 };
-#define PL_GROUP_MAX_PAIRS 1024u  // one threadgroup groups them
+// One threadgroup groups them, holding each route's expert in 16 bits (16 KB): a 1024-row prompt chunk of 8 experts
+// a row in one call, so each expert's weights are read once per tile of the chunk's routes, not once per 128 rows.
+#define PL_GROUP_MAX_PAIRS 8192u
+
+// The most tiles vv_pl_moe_group can cut `pairs` routes over `experts` into at tile_rows: each expert with routes
+// takes its routes / tile_rows tiles rounded up, at most one more than rounded down, so a pass's grid of this many
+// covers every tile (and of far fewer empty ones than `pairs` at a prompt chunk's).
+inline pl_u32 pl_max_tiles(pl_u32 pairs, pl_u32 experts, pl_u32 tile_rows) {
+  const pl_u32 bound = pairs / tile_rows + (experts < pairs ? experts : pairs);
+  return bound < pairs ? bound : pairs;
+}

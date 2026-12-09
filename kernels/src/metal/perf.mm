@@ -1679,7 +1679,8 @@ void run_pl_id(const arguments& parsed) {
   if (k % gq.block_elements || n % dq.block_elements) fail("--k must be whole --gate blocks and --n whole --down blocks");
   const uint64_t pairs = rows * slots;
   if (staged && (pairs > PL_GROUP_MAX_PAIRS || k % 256 || n % 256))  // vv_pl_moe_gather: 256 columns a threadgroup
-    fail("--path planes|native takes at most 1024 routes (--rows times --slots) and --n and --k multiples of 256");
+    fail("--path planes|native takes at most " + std::to_string(PL_GROUP_MAX_PAIRS) +
+         " routes (--rows times --slots) and --n and --k multiples of 256");
   bool mpp = false;  // larch_mpp, the staged passes' metallib, is built for macOS 26.4
   if (@available(macOS 26.4, *)) mpp = true;
   if (staged && !mpp) {
@@ -1748,8 +1749,9 @@ void run_pl_id(const arguments& parsed) {
   id<MTLComputePipelineState> group_pipe = staged ? metal_pipeline(device, "vv_pl_moe_group", 2) : nil;
   id<MTLComputePipelineState> gather_pipe = staged ? metal_pipeline(device, "vv_pl_moe_gather", 2) : nil;
   id<MTLComputePipelineState> reduce_pipe = metal_pipeline(device, "vv_moe_reduce");
-  NSUInteger group_threads = 32;  // vv_pl_moe_group's one threadgroup: the routes rounded up to a power of two
-  while (group_threads < pairs) group_threads *= 2;
+  // vv_pl_moe_group's one threadgroup: the routes rounded up to a power of two, at most 1024 threads
+  NSUInteger group_threads = 32;
+  while (group_threads < pairs && group_threads < 1024) group_threads *= 2;
   if (staged && group_threads > group_pipe.maxTotalThreadsPerThreadgroup)
     fail("vv_pl_moe_group cannot take a thread a route");
   const pl_offsets go = pl_layout(gfmt, experts * n, k), dof = pl_layout(dfmt, experts * k, n);
