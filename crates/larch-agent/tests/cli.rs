@@ -1081,3 +1081,29 @@ fn folio_bench_reads_the_documents_asks_the_questions_and_writes_its_report() {
     assert_eq!(r["decode_documents"]["tok_s"].as_array().unwrap().len(), 3);
     assert!(r["stamps"].as_array().unwrap().len() >= 2, "{r}");
 }
+
+#[test]
+fn dashboard_bench_refuses_a_broken_set_and_an_unlisted_models_result() {
+    let dir = data_dir(TEMPLATE);
+    let run = |set: Option<&Path>, json: &Path| {
+        let mut args = vec!["dashboard-bench", "--machine", "test", "--json"];
+        args.push(json.to_str().unwrap());
+        if let Some(set) = set {
+            args.extend(["--set", set.to_str().unwrap()]);
+        }
+        let out = agent(dir.path(), &args, "");
+        assert!(!out.status.success());
+        assert!(!json.exists(), "{}", json.display());
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    // A set without its key fails before the model loads, and leaves no report.
+    let set = dir.path().join("set");
+    fs::create_dir_all(set.join("docs")).unwrap();
+    let err = run(Some(&set), &dir.path().join("dashboard.json"));
+    assert!(err.contains("answers.jsonl"), "{err}");
+    // The tiny model is in no bench/models.toml, so its score is no result.
+    let results = dir.path().join("bench/results");
+    fs::create_dir_all(&results).unwrap();
+    let err = run(None, &results.join("agent-dashboard-test-tiny.json"));
+    assert!(err.contains("not in bench/models.toml"), "{err}");
+}

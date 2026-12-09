@@ -1,0 +1,262 @@
+{
+  "month": "2026-11-01",
+  "asOf": "2026-12-01",
+  "spent": {
+    "housing": {
+      "amounts": [
+        {
+          "minor": 215000,
+          "currency": "USD"
+        }
+      ],
+      "entries": [
+        "a015"
+      ]
+    },
+    "utilities": {
+      "amounts": [
+        {
+          "minor": 28794,
+          "currency": "USD"
+        }
+      ],
+      "entries": [
+        "a017",
+        "a018",
+        "a019",
+        "a021"
+      ]
+    },
+    "food": {
+      "amounts": [
+        {
+          "minor": 56207,
+          "currency": "USD"
+        }
+      ],
+      "entries": [
+        "a059",
+        "a060",
+        "a062",
+        "a063",
+        "a065",
+        "a067",
+        "a080",
+        "a069"
+      ]
+    },
+    "transport": {
+      "amounts": [
+        {
+          "minor": 8000,
+          "currency": "USD"
+        }
+      ],
+      "entries": [
+        "a061",
+        "a068"
+      ]
+    },
+    "insurance": {
+      "amounts": [
+        {
+          "minor": 9650,
+          "currency": "USD"
+        }
+      ],
+      "entries": [
+        "a016"
+      ]
+    },
+    "health": {
+      "amounts": [
+        {
+          "minor": 2380,
+          "currency": "USD"
+        }
+      ],
+      "entries": [
+        "a085"
+      ]
+    },
+    "subscriptions": {
+      "amounts": [
+        {
+          "minor": 5998,
+          "currency": "USD"
+        }
+      ],
+      "entries": [
+        "a058",
+        "a084",
+        "a074"
+      ]
+    },
+    "other": {
+      "amounts": [
+        {
+          "minor": 4891,
+          "currency": "USD"
+        }
+      ],
+      "entries": [
+        "a064",
+        "a066"
+      ]
+    }
+  },
+  "income": {
+    "amounts": [
+      {
+        "minor": 125000,
+        "currency": "EUR"
+      },
+      {
+        "minor": 424439,
+        "currency": "USD"
+      }
+    ],
+    "entries": [
+      "a071",
+      "a020",
+      "a022"
+    ]
+  },
+  "subscriptions": [
+    {
+      "payee": "Ironleaf Gym",
+      "amount": {
+        "minor": 3900,
+        "currency": "USD"
+      },
+      "cadence": "monthly",
+      "lastSeen": "2026-11-02",
+      "entries": [
+        "a037",
+        "a047",
+        "a058"
+      ]
+    },
+    {
+      "payee": "Quillnest",
+      "amount": {
+        "minor": 499,
+        "currency": "USD"
+      },
+      "cadence": "monthly",
+      "lastSeen": "2026-11-03",
+      "entries": [
+        "a082",
+        "a083",
+        "a084"
+      ]
+    },
+    {
+      "payee": "StreamHollow",
+      "amount": {
+        "minor": 1599,
+        "currency": "USD"
+      },
+      "cadence": "monthly",
+      "lastSeen": "2026-11-12",
+      "entries": [
+        "a072",
+        "a073",
+        "a074"
+      ]
+    }
+  ],
+  "bills": [
+    {
+      "payee": "Copperwick Power",
+      "amount": {
+        "minor": 7333,
+        "currency": "USD"
+      },
+      "due": "2026-12-09",
+      "entries": [
+        "a028"
+      ]
+    },
+    {
+      "payee": "Larkvale Mobile",
+      "amount": {
+        "minor": 5840,
+        "currency": "USD"
+      },
+      "due": "2026-12-14",
+      "entries": [
+        "a033"
+      ]
+    },
+    {
+      "payee": "Fernhollow Family Clinic",
+      "amount": {
+        "minor": 14500,
+        "currency": "USD"
+      },
+      "due": "2026-12-15",
+      "entries": [
+        "a029"
+      ]
+    }
+  ],
+  "priceChanges": [
+    {
+      "payee": "StreamHollow",
+      "was": {
+        "minor": 1299,
+        "currency": "USD"
+      },
+      "now": {
+        "minor": 1599,
+        "currency": "USD"
+      },
+      "entries": [
+        "a073",
+        "a074"
+      ]
+    }
+  ],
+  "renewals": [
+    {
+      "payee": "Bluefinch Mutual",
+      "amount": {
+        "minor": 21400,
+        "currency": "USD"
+      },
+      "renews": "2026-12-20",
+      "entries": [
+        "a075"
+      ]
+    },
+    {
+      "payee": "Kestrel Row Residential",
+      "amount": {
+        "minor": 224000,
+        "currency": "USD"
+      },
+      "renews": "2027-01-01",
+      "entries": [
+        "a070"
+      ]
+    },
+    {
+      "payee": "Fernhollow County Vehicle Licensing Office",
+      "amount": {
+        "minor": 6800,
+        "currency": "USD"
+      },
+      "renews": "2027-01-31",
+      "entries": [
+        "a076"
+      ]
+    }
+  ],
+  "coverage": {
+    "read": 40,
+    "failed": [],
+    "kept": 87,
+    "dropped": []
+  }
+}

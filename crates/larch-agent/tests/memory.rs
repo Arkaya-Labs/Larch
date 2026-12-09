@@ -1309,24 +1309,54 @@ fn the_recall_tool_reads_past_chats_only_when_asked() {
         source: "test".into(),
     };
     let registry = Registry::builtin();
-    let paths_for = |args: Value| -> Vec<String> {
-        let out = registry.get("recall").unwrap().call(&args, &ctx).unwrap();
+    // As a chat calls it: the registry checks the arguments against the schema first.
+    let run = |args: Value| -> Result<Vec<String>, String> {
+        let call = larch_agent::parse::ToolCall {
+            name: "recall".into(),
+            args,
+        };
+        let tool = (registry.resolve(&call, &["recall"])).map_err(|e| e.to_string())?;
+        let out = tool.call(&call.args, &ctx).unwrap();
         let hits: Vec<Value> = serde_json::from_str(&out).unwrap();
-        (hits.iter())
+        Ok((hits.iter())
             .map(|h| h["path"].as_str().unwrap().to_owned())
-            .collect()
+            .collect())
     };
-    // Without a source, facts and daily notes: a forgotten fact never comes back from a chat.
-    let auto = paths_for(json!({"query": "billing port"}));
-    assert_eq!(auto.len(), 2, "{auto:?}");
-    assert!(!auto.contains(&"chat/abc.jsonl".to_owned()), "{auto:?}");
-    for (source, path) in [
+    // Without a source, or `memory`, facts and daily notes: a forgotten fact never comes back
+    // from a chat.
+    for args in [
+        json!({"query": "billing port"}),
+        json!({"query": "billing port", "source": "memory"}),
+    ] {
+        let auto = run(args).unwrap();
+        assert_eq!(auto.len(), 2, "{auto:?}");
+        assert!(!auto.contains(&"chat/abc.jsonl".to_owned()), "{auto:?}");
+    }
+    let chats = run(json!({"query": "billing port", "source": "transcript"}));
+    assert_eq!(chats.unwrap(), ["chat/abc.jsonl"]);
+    // The narrower sources are no longer offered, but a call that names one, as a chat saved
+    // before did, reads it alone, and never the ledger.
+    a_ledger(dir.path());
+    for (source, want) in [
         ("fact", "agent/memory/facts/billing-runs-on-port-8443.md"),
         ("daily", "agent/memory/daily/2026-10-10.md"),
-        ("transcript", "chat/abc.jsonl"),
     ] {
-        let got = paths_for(json!({"query": "billing port", "source": source}));
-        assert_eq!(got, [path], "{source}");
+        let found = run(json!({"query": "billing port rent", "source": source})).unwrap();
+        assert_eq!(found, [want], "{source}");
+    }
+    let shown = registry.get("recall").unwrap().spec().schema;
+    assert_eq!(
+        shown["properties"]["source"]["enum"],
+        json!(["memory", "transcript"])
+    );
+    // Another is refused, told only what the model is offered.
+    for source in ["ledger", "facts"] {
+        let err = run(json!({"query": "billing port", "source": source})).unwrap_err();
+        assert!(
+            err.contains("memory") && err.contains("transcript"),
+            "{source}: {err}"
+        );
+        assert!(!err.contains("daily"), "{source}: {err}");
     }
 }
 
@@ -2141,4 +2171,505 @@ fn a_listing_longer_than_the_recall_budget_keeps_whole_lines_and_counts_the_rest
         tail,
         format!("... {omitted} more lines did not fit; recall a narrower question for them")
     );
+}
+
+/// The money dashboard's store with one invented entry, and its refresh record, which holds the
+/// word "rent" too but is no entry.
+fn a_ledger(data_dir: &Path) {
+    use larch_agent::ledger::{Category, Kind};
+    let quote = "11/01/2026 | Brackenfold Lettings - rent | $1,875.00 | | $4,210.55";
+    an_entry(
+        data_dir,
+        Kind::Charge,
+        "Brackenfold Lettings",
+        Category::Housing,
+        quote,
+    );
+}
+
+/// The money dashboard's store with one invented entry of $1,875.00 on line 9 of a statement,
+/// dated 1 November 2026, and its refresh record, which holds the word "rent" but is no entry.
+fn an_entry(
+    data_dir: &Path,
+    kind: larch_agent::ledger::Kind,
+    payee: &str,
+    category: larch_agent::ledger::Category,
+    quote: &str,
+) {
+    use larch_agent::ledger::{self, Entry, EntryId, Money, Origin};
+    let source = ledger::Source {
+        origin: Origin::File {
+            path: "/home/user/Paperwork/statement-2026-11.pdf".into(),
+        },
+        sha256: String::new(),
+        line: 9,
+        page: Some(1),
+        quote: quote.into(),
+    };
+    let entry = Entry {
+        id: EntryId::of(&source, kind),
+        kind,
+        payee: payee.into(),
+        amount: Money::parse("$1,875.00").unwrap(),
+        date: chrono::NaiveDate::from_ymd_opt(2026, 11, 1).unwrap(),
+        due: None,
+        category,
+        source,
+    };
+    ledger::store::with_entries(data_dir, &[entry]).unwrap();
+    fs::write(
+        data_dir.join(ledger::store::DIR).join("runs.jsonl"),
+        "{\"outcome\":\"done\",\"note\":\"rent\"}\n",
+    )
+    .unwrap();
+}
+
+#[test]
+fn recall_reads_the_dashboard_as_the_dashboard_does() {
+    use larch_agent::ledger::{self, Entry, EntryId, Money, store::Store};
+    let dir = tempfile::tempdir().unwrap();
+    a_ledger(dir.path());
+    let rows = |dir: &Path| -> Vec<String> {
+        let hits = recall_with(dir, "Brackenfold", how(&AUTO, "2026-12-01")).unwrap();
+        hits.into_iter().map(|h| h.snippet).collect()
+    };
+    assert!(
+        rows(dir.path())[0].contains("$1,875.00"),
+        "{:?}",
+        rows(dir.path())
+    );
+    // A refresh stopped between its two renames: the entries are of a new text, the records of
+    // the old. The Dashboard hides the source until it is read again, and so does recall.
+    let file = dir
+        .path()
+        .join(ledger::store::DIR)
+        .join(ledger::store::ENTRIES);
+    let old: Entry = serde_json::from_str(fs::read_to_string(&file).unwrap().trim()).unwrap();
+    let source = ledger::Source {
+        sha256: "a newer text".into(),
+        ..old.source.clone()
+    };
+    let new = Entry {
+        id: EntryId::of(&source, old.kind),
+        amount: Money::parse("$9,999.00").unwrap(),
+        source,
+        ..old
+    };
+    fs::write(&file, serde_json::to_string(&new).unwrap() + "\n").unwrap();
+    assert!(Store::open(dir.path()).unwrap().entries().is_empty());
+    assert!(rows(dir.path()).is_empty(), "{:?}", rows(dir.path()));
+    // A store that does not read gives recall no money, as the Dashboard shows only why.
+    fs::write(&file, "not an entry\n").unwrap();
+    assert!(Store::open(dir.path()).is_err());
+    assert!(rows(dir.path()).is_empty());
+}
+
+#[test]
+fn a_dashboard_entry_is_one_whole_row_and_its_refresh_records_are_none() {
+    let dir = tempfile::tempdir().unwrap();
+    a_ledger(dir.path());
+    let hits = recall_with(dir.path(), "rent", how(&AUTO, "2026-12-01")).unwrap();
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    let hit = &hits[0];
+    assert_eq!(
+        (hit.source, hit.path.as_str(), hit.line),
+        (Source::Ledger, "dashboard/entries.jsonl", 1)
+    );
+    // The whole row, the checked line with it, and the file without its folder.
+    assert_eq!(
+        hit.snippet,
+        "2026-11-01: paid $1,875.00 to Brackenfold Lettings (housing). Line 9 of \
+         statement-2026-11.pdf, page 1 reads: 11/01/2026 | Brackenfold Lettings - rent | \
+         $1,875.00 | | $4,210.55"
+    );
+    // Dated by the entry: a question about another month leaves it out.
+    let october = recall_with(dir.path(), "rent in October", how(&AUTO, "2026-12-01")).unwrap();
+    assert!(october.is_empty(), "{october:?}");
+    // A refresh that changed nothing appends its record: the index is not built again for it.
+    let index = memory(dir.path()).join("index.sqlite");
+    let built = fs::metadata(&index).unwrap().modified().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let runs = dir.path().join("dashboard/runs.jsonl");
+    let mut more = fs::read_to_string(&runs).unwrap();
+    more.push_str("{\"outcome\":\"done\"}\n");
+    fs::write(&runs, more).unwrap();
+    recall_with(dir.path(), "rent", how(&AUTO, "2026-12-01")).unwrap();
+    assert_eq!(fs::metadata(&index).unwrap().modified().unwrap(), built);
+    // The recall's JSON says it holds a document's line, which makes a chat untrusted; a fact
+    // that quotes the words does not.
+    assert!(larch_agent::memory::holds_ledger(&json!(hits).to_string()));
+    remember(
+        dir.path(),
+        r#"My notes say "source":"ledger""#,
+        "user",
+        "agent",
+    )
+    .unwrap();
+    let fact = recall_with(dir.path(), "notes say", how(&[Source::Fact], "2026-12-01")).unwrap();
+    assert_eq!(fact.len(), 1, "{fact:?}");
+    assert!(!larch_agent::memory::holds_ledger(&json!(fact).to_string()));
+}
+
+#[test]
+fn links_lead_a_role_a_fact_gives_to_the_dashboard_entries_of_that_payee() {
+    use larch_agent::ledger::{Category, Kind};
+    let dir = tempfile::tempdir().unwrap();
+    let quote = "11/01/2026 | TALLOWBROOK ANALYTICS PAYROLL | $1,875.00 | | $4,210.55";
+    an_entry(
+        dir.path(),
+        Kind::Income,
+        "Tallowbrook Analytics",
+        Category::Income,
+        quote,
+    );
+    remember(
+        dir.path(),
+        "Tallowbrook Analytics is my employer",
+        "user",
+        "agent",
+    )
+    .unwrap();
+    let question = "How much does my employer pay me?";
+    let paid = |hits: &[larch_agent::memory::Hit]| hits.iter().any(|h| h.source == Source::Ledger);
+    let off = recall_with(dir.path(), question, how(&AUTO, "2026-12-01")).unwrap();
+    assert!(!paid(&off), "the words alone do not find it: {off:?}");
+    let on = Recall {
+        links: true,
+        ..how(&AUTO, "2026-12-01")
+    };
+    let on = recall_with(dir.path(), question, on).unwrap();
+    assert!(paid(&on), "{on:?}");
+    // A recall of the ledger alone reads no fact, so it knows no employer.
+    let ledger = Recall {
+        links: true,
+        ..how(&[Source::Ledger], "2026-12-01")
+    };
+    let ledger = recall_with(dir.path(), question, ledger).unwrap();
+    assert!(!paid(&ledger), "{ledger:?}");
+}
+
+#[test]
+fn a_transcript_recall_is_ranked_by_transcripts_alone() {
+    // A fact that names the sister is no transcript: with links on, a recall of past chats keeps
+    // the order their words give.
+    let dir = tempfile::tempdir().unwrap();
+    remember(dir.path(), "My sister Ines lives in Porto", "user", "agent").unwrap();
+    let message = |role, content: &str| ChatMessage {
+        role,
+        content: content.into(),
+        truncated: false,
+        ..ChatMessage::default()
+    };
+    let chats = [
+        ("a", "My sister called about the weekend."),
+        ("b", "My sister sent the photos."),
+        ("c", "My sister is moving house."),
+        ("d", "My sister liked the film."),
+        ("e", "My sister will visit in May."),
+        ("f", "My sister asked about the car."),
+        ("g", "Pottery is a new hobby."),
+    ];
+    for (chat, said) in chats {
+        let history = vec![
+            message(Role::User, said),
+            message(Role::Assistant, "Noted."),
+        ];
+        let chat = dir.path().join(format!("chat/{chat}.jsonl"));
+        drop(Transcript::create(&chat, SessionOptions::default(), history).unwrap());
+    }
+    let query = "my sister hobby";
+    let plain = how(&[Source::Transcript], "2026-12-01");
+    let keys = |how: Recall| -> Vec<(String, u32)> {
+        let hits = recall_with(dir.path(), query, how).unwrap();
+        hits.into_iter().map(|h| (h.path, h.line)).collect()
+    };
+    let words = keys(plain);
+    assert_eq!(words.len(), 5, "{words:?}");
+    assert_eq!(
+        keys(Recall {
+            links: true,
+            ..plain
+        }),
+        words
+    );
+    // Facts alone too: the chats' lines never come in.
+    let facts = recall_with(
+        dir.path(),
+        query,
+        Recall {
+            links: true,
+            ..how(&[Source::Fact], "2026-12-01")
+        },
+    );
+    assert!(facts.unwrap().iter().all(|h| h.source == Source::Fact));
+}
+
+#[test]
+fn a_payee_never_splits_an_alias_the_facts_make() {
+    use larch_agent::ledger::{Category, Kind};
+    let dir = tempfile::tempdir().unwrap();
+    remember(
+        dir.path(),
+        "My sister Ines Ramos lives in Porto",
+        "user",
+        "agent",
+    )
+    .unwrap();
+    let born = remember(
+        dir.path(),
+        "Ines was born on 14 March 1991",
+        "user",
+        "agent",
+    )
+    .unwrap();
+    let born = format!("agent/memory/facts/{}.md", born.slug);
+    let question = "When is my sister's birthday?";
+    let linked = Recall {
+        links: true,
+        ..how(&AUTO, "2026-12-01")
+    };
+    let found = |dir: &Path| -> Vec<String> {
+        let hits = recall_with(dir, question, linked).unwrap();
+        hits.into_iter().map(|h| h.path).collect()
+    };
+    assert!(found(dir.path()).contains(&born), "{:?}", found(dir.path()));
+    // A bakery of the same first name is paid: "Ines" still means the sister, not one of two.
+    let quote = "11/01/2026 | Ines Bakery | $1,875.00";
+    an_entry(
+        dir.path(),
+        Kind::Charge,
+        "Ines Bakery",
+        Category::Food,
+        quote,
+    );
+    assert!(found(dir.path()).contains(&born), "{:?}", found(dir.path()));
+}
+
+/// A charge of `dollars` to `payee` on line 1 of the receipt `file`, quoting `quote`, dated
+/// 1 November 2026.
+fn a_payment(file: &str, payee: &str, dollars: u32, quote: &str) -> larch_agent::ledger::Entry {
+    use larch_agent::ledger::{self, Category, Entry, EntryId, Kind, Money, Origin};
+    let source = ledger::Source {
+        origin: Origin::File {
+            path: format!("/home/user/Receipts/{file}").into(),
+        },
+        sha256: format!("text of {file}"),
+        line: 1,
+        page: None,
+        quote: quote.into(),
+    };
+    Entry {
+        id: EntryId::of(&source, Kind::Charge),
+        kind: Kind::Charge,
+        payee: payee.into(),
+        amount: Money::parse(&format!("${dollars}.00")).unwrap(),
+        date: chrono::NaiveDate::from_ymd_opt(2026, 11, 1).unwrap(),
+        due: None,
+        category: Category::Other,
+        source,
+    }
+}
+
+#[test]
+fn ledger_rows_never_move_the_lines_of_another_source() {
+    // One chat says each word, the shorter one first; then the dashboard keeps 64 entries that
+    // say the first word too. Scored with them, that word would weigh next to nothing and the
+    // chats would swap: they are scored apart.
+    let dir = tempfile::tempdir().unwrap();
+    let message = |role, content: &str| ChatMessage {
+        role,
+        content: content.into(),
+        truncated: false,
+        ..ChatMessage::default()
+    };
+    let chats = [
+        ("a", "A heron at the pond."),
+        (
+            "b",
+            "The kestrel hovered over the field by the old barn for a long while.",
+        ),
+        ("c", "Lunch was soup and bread."),
+        ("d", "The train was late again."),
+    ];
+    for (chat, said) in chats {
+        let history = vec![
+            message(Role::User, said),
+            message(Role::Assistant, "Noted."),
+        ];
+        let chat = dir.path().join(format!("chat/{chat}.jsonl"));
+        drop(Transcript::create(&chat, SessionOptions::default(), history).unwrap());
+    }
+    remember(
+        dir.path(),
+        "The heron book is on the shelf",
+        "user",
+        "agent",
+    )
+    .unwrap();
+    remember(
+        dir.path(),
+        "My kestrel photo won a prize at the club show this year",
+        "user",
+        "agent",
+    )
+    .unwrap();
+    let order = |sources: &[Source], links: bool| -> Vec<(String, u32)> {
+        let how = Recall {
+            hits: 100,
+            links,
+            ..how(sources, "2026-12-01")
+        };
+        let hits = recall_with(dir.path(), "heron kestrel", how).unwrap();
+        (hits.into_iter())
+            .filter(|h| h.source != Source::Ledger)
+            .map(|h| (h.path, h.line))
+            .collect()
+    };
+    let chats = order(&[Source::Transcript], false);
+    assert_eq!(
+        chats.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(),
+        ["chat/a.jsonl", "chat/b.jsonl"]
+    );
+    let memory = order(&AUTO, false);
+    assert_eq!(memory.len(), 2, "{memory:?}");
+    let linked = order(&[Source::Transcript], true);
+    let entries: Vec<_> = (1..=64)
+        .map(|i| {
+            let quote = format!("Heron Garden Centre heron seed ${i}.00");
+            a_payment(&format!("heron-{i}.txt"), "Heron Garden Centre", i, &quote)
+        })
+        .collect();
+    larch_agent::ledger::store::with_entries(dir.path(), &entries).unwrap();
+    assert_eq!(order(&[Source::Transcript], false), chats);
+    assert_eq!(order(&[Source::Transcript], true), linked);
+    assert_eq!(order(&AUTO, false), memory);
+    // The entries are there, merged after the lines of the same score.
+    let all = recall_with(dir.path(), "heron kestrel", how(&AUTO, "2026-12-01")).unwrap();
+    assert!(all.iter().any(|h| h.source == Source::Ledger), "{all:?}");
+}
+
+#[test]
+fn a_payment_to_someone_the_facts_name_leads_to_their_facts() {
+    // The words find the payment; the name on it, which a fact gives, leads to the fact that
+    // answers.
+    let dir = tempfile::tempdir().unwrap();
+    remember(
+        dir.path(),
+        "Call Tomasz Nowak on 555-0101",
+        "reference",
+        "agent",
+    )
+    .unwrap();
+    remember(dir.path(), "The flat has a combi boiler", "user", "agent").unwrap();
+    let quote = "11/01/2026 | Tomasz Nowak boiler repair | $180.00";
+    let paid = a_payment("boiler.txt", "Tomasz Nowak", 180, quote);
+    larch_agent::ledger::store::with_entries(dir.path(), &[paid]).unwrap();
+    let question = "who did I pay for the boiler repair, and how do I contact them";
+    let found = |links: bool| -> Vec<larch_agent::memory::Hit> {
+        let how = Recall {
+            links,
+            ..how(&AUTO, "2026-12-01")
+        };
+        recall_with(dir.path(), question, how).unwrap()
+    };
+    let number = |hits: &[larch_agent::memory::Hit]| {
+        hits.iter()
+            .any(|h| h.source == Source::Fact && h.snippet.contains("555-0101"))
+    };
+    let plain = found(false);
+    assert!(plain[0].source == Source::Ledger, "{plain:?}");
+    assert!(!number(&plain), "{plain:?}");
+    let linked = found(true);
+    assert!(number(&linked), "{linked:?}");
+}
+
+#[test]
+fn a_dashboard_hit_cites_the_line_its_entry_is_on() {
+    use larch_agent::ledger::{self, Entry, EntryId, store::Store};
+    let dir = tempfile::tempdir().unwrap();
+    let torn = a_payment("torn.txt", "Fernlow Books", 12, "Fernlow Books $12.00");
+    let kept = a_payment("kept.txt", "Ashgrove Bakery", 7, "Ashgrove Bakery $7.00");
+    ledger::store::with_entries(dir.path(), &[torn.clone(), kept.clone()]).unwrap();
+    // A refresh stopped between its renames left a new text's entry for the first file: the
+    // Dashboard hides that file's entry, and the bakery's stays on line 2.
+    let source = ledger::Source {
+        sha256: "a newer text".into(),
+        ..torn.source.clone()
+    };
+    let newer = Entry {
+        id: EntryId::of(&source, torn.kind),
+        source,
+        ..torn
+    };
+    let file = dir
+        .path()
+        .join(ledger::store::DIR)
+        .join(ledger::store::ENTRIES);
+    let lines = [&newer, &kept].map(|e| serde_json::to_string(e).unwrap());
+    fs::write(&file, lines.join("\n") + "\n").unwrap();
+    assert_eq!(Store::open(dir.path()).unwrap().entries(), [kept]);
+    let hits = recall_with(dir.path(), "Fernlow Ashgrove", how(&AUTO, "2026-12-01")).unwrap();
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(
+        (hits[0].path.as_str(), hits[0].line),
+        ("dashboard/entries.jsonl", 2)
+    );
+    assert!(
+        hits[0].snippet.contains("Ashgrove Bakery $7.00"),
+        "{hits:?}"
+    );
+}
+
+#[test]
+fn an_index_of_an_earlier_version_is_built_again() {
+    let dir = tempfile::tempdir().unwrap();
+    one_of_each(dir.path());
+    assert_eq!(recall(dir.path(), "billing port").unwrap().len(), 3);
+    // An earlier build's index, newer than every file: its rows are of another version, and none
+    // of them is read.
+    let path = memory(dir.path()).join("index.sqlite");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("DELETE FROM lines; PRAGMA user_version = 0;")
+        .unwrap();
+    drop(conn);
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+    let file = File::options().write(true).open(&path).unwrap();
+    file.set_modified(later).unwrap();
+    assert_eq!(recall(dir.path(), "billing port").unwrap().len(), 3);
+}
+
+#[test]
+fn the_index_follows_the_dashboards_two_files_and_not_its_refresh_records() {
+    use larch_agent::ledger::store::{DIR, ENTRIES, SOURCES};
+    let dir = tempfile::tempdir().unwrap();
+    a_ledger(dir.path());
+    let rent = || -> usize {
+        let hits = recall_with(dir.path(), "rent", how(&AUTO, "2026-12-01")).unwrap();
+        hits.len()
+    };
+    assert_eq!(rent(), 1);
+    let index = memory(dir.path()).join("index.sqlite");
+    let built = || fs::metadata(&index).unwrap().modified().unwrap();
+    let first = built();
+    let pause = || std::thread::sleep(std::time::Duration::from_millis(50));
+    // Refresh records come and go: a new log after the last is deleted or rotated.
+    let store = dir.path().join(DIR);
+    pause();
+    fs::remove_file(store.join("runs.jsonl")).unwrap();
+    rent();
+    fs::write(store.join("runs.jsonl"), "{\"outcome\":\"done\"}\n").unwrap();
+    rent();
+    assert_eq!(built(), first, "a refresh record rebuilt the index");
+    // `sources.json` written in place, as a repair does: the entry it no longer records is
+    // hidden, and comes back when it does again.
+    let records = fs::read_to_string(store.join(SOURCES)).unwrap();
+    pause();
+    fs::write(store.join(SOURCES), "[]").unwrap();
+    assert_eq!(rent(), 0);
+    pause();
+    fs::write(store.join(SOURCES), &records).unwrap();
+    assert_eq!(rent(), 1);
+    // Both files gone: no entry.
+    fs::remove_file(store.join(ENTRIES)).unwrap();
+    assert_eq!(rent(), 0);
 }

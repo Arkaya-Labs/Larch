@@ -43,13 +43,21 @@
 //! may call its read tools), `mcp_test(id) -> Vec<McpToolInfo>` (connects
 //! if it is not), `mcp_sign_in(id) -> McpSignIn` (a remote server behind OAuth: the page to open;
 //! the rest ends in `mcp:status`), `mcp_sign_in_finish(id, url)` (the address the browser ended on,
-//! when its return could not reach this computer), `mcp_sign_out(id)`. Every command returns `Result<_, String>`; the error is shown to the user as it is.
+//! when its return could not reach this computer), `mcp_sign_out(id)`,
+//! `dashboard_sources() -> Vec<DashboardSource>`, `dashboard_add_folder(path) ->
+//! Vec<DashboardSource>`, `dashboard_add_mail(path) -> Vec<DashboardSource>` (an `.eml` or `.mbox`
+//! file), `dashboard_remove_source(id) -> Vec<DashboardSource>` (its entries go at once; refused
+//! while a refresh runs), `dashboard_refresh()` (one background job on the loaded model, ending in
+//! `dashboard:refresh` `done` or `failed`), `dashboard_cancel()`, `dashboard_summary(month) ->
+//! Summary` (larch-agent's ledger), `dashboard_entry_sources(ids) -> Vec<Source>`. Every command
+//! returns `Result<_, String>`; the error is shown to the user as it is.
 //!
 //! Events: `chat:<id>` carries [`ChatEvent`], `engine:sample` [`EngineSample`] (about 4 a second),
 //! `engine:config` [`ConfigChange`], `engine:failed` [`Failed`], `engine:health` [`Health`] (on every
 //! change), `download:progress` [`DownloadProgress`], `download:done` [`DownloadDone`],
 //! `download:failed` [`DownloadFailed`], `code:allowed` [`FolderAllowed`] (on every save of a folder's allowances), `mcp:status`
-//! [`McpChanged`] (a server connected, failed or was turned off).
+//! [`McpChanged`] (a server connected, failed or was turned off), `dashboard:refresh`
+//! [`DashboardRefresh`] (a refresh's progress, then its end).
 
 use serde::{Deserialize, Serialize};
 
@@ -63,6 +71,19 @@ pub use larch_agent::code::allow::{Allowed, Decision};
 
 /// A save the user can undo: `{"slug","text","old","was":{"kind","source"},"created"}`.
 pub use larch_agent::memory::{Gone, Receipt};
+
+/// The money page (larch-agent's `ledger`): a month's `LedgerSummary`, each figure with the
+/// `LedgerEntryId`s of the entries behind it, each `LedgerEntry` with the `LedgerSource` line it
+/// stands on, and sums as `LedgerMoney`. Every name is the ledger's own with `Ledger` in front,
+/// as `Entry`, `Source` or `Subscription` alone would say nothing beside the window's other types.
+pub use larch_agent::ledger::{
+    Bill as LedgerBill, Cadence as LedgerCadence, Category as LedgerCategory,
+    Coverage as LedgerCoverage, Currency as LedgerCurrency, Dropped as LedgerDropped,
+    Entry as LedgerEntry, EntryId as LedgerEntryId, Kind as LedgerKind, Money as LedgerMoney,
+    Origin as LedgerOrigin, PriceChange as LedgerPriceChange, Renewal as LedgerRenewal,
+    Source as LedgerSource, Subscription as LedgerSubscription, Summary as LedgerSummary,
+    Total as LedgerTotal, Unread as LedgerUnread,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -928,4 +949,128 @@ pub struct McpSearch {
 #[serde(rename_all = "camelCase")]
 pub struct McpChanged {
     pub id: String,
+}
+
+/// A folder, mail file or connected app the dashboard reads (`dashboard_sources`):
+/// `{"id":"3f9a…","kind":"folder","path":"/home/a/Statements"}`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardSource {
+    /// The first 16 hex digits of the SHA-256 of its kind and path: the same path added again is
+    /// the same source.
+    pub id: String,
+    /// What it is.
+    pub kind: DashboardSourceKind,
+    /// A folder's or mail file's real path, as it was added; a connected app's MCP server id.
+    pub path: String,
+    /// A connected app's calls; none for a folder or mail file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<DashboardConnection>,
+}
+
+/// What a dashboard source is: `"folder"` (its `.pdf`, `.md` and `.txt` files, as ask-docs reads
+/// a folder), `"mail"` (an `.eml` or `.mbox` file) or `"connection"` (a connected app's items,
+/// read through its MCP server's read tools).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DashboardSourceKind {
+    /// A folder.
+    Folder,
+    /// A mail file.
+    Mail,
+    /// A connected app.
+    Connection,
+}
+
+/// The read calls a connected-app source makes at each refresh: the list call, then the read call
+/// once per item it lists. Both are tools the server labels read-only.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardConnection {
+    /// The server's install (`McpServer::install`): a server installed again under the same id is
+    /// another, and is not called until it is added again.
+    pub install: String,
+    /// The tool that lists items, as the server names it.
+    pub list: String,
+    /// Its arguments, all that is sent with it.
+    pub list_args: serde_json::Value,
+    /// Where in `list_args` (a JSON pointer) each refresh puts the date `since_days` before today,
+    /// so the list covers that window as of the refresh; none for a list with no date.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
+    /// The window's length in days.
+    #[serde(default)]
+    pub since_days: u32,
+    /// The tool that reads one item, as the server names it.
+    pub read: String,
+    /// Its one argument, which names the item: the item's id, as the list gave it.
+    pub read_arg: String,
+    /// Words one of which an item's title must hold to be read ("receipt", "bill"), whole words,
+    /// case aside. None takes the words the dashboard keeps for the app, so a connection saved
+    /// without them never reads every item listed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub titled: Vec<String>,
+}
+
+/// How far a dashboard refresh got, counted from its start.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardProgress {
+    /// Sources gone through, of `sources_total`.
+    pub sources_done: usize,
+    /// Sources the refresh goes through: those added when it started.
+    pub sources_total: usize,
+    /// Documents read and stored, new or changed since they were last read.
+    pub documents_read: usize,
+    /// Documents that could not be read (a scan, a chunk the model gave no list for), stored
+    /// with why; the next refresh reads them again.
+    pub documents_failed: usize,
+    /// Documents unchanged since they were last read, which no model read again.
+    pub documents_unchanged: usize,
+    /// Entries kept from the documents read.
+    pub kept: usize,
+    /// Entries the model reported and Rust did not keep.
+    pub dropped: usize,
+}
+
+/// A source a refresh could not go through whole: what was stored of it before stays.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardProblem {
+    /// The source's id (`DashboardSource::id`).
+    pub source: String,
+    /// Why, in words the page shows.
+    pub reason: String,
+}
+
+/// `dashboard:refresh`, tagged by `state`: `{"state":"progress","sourcesDone":1,…}` after each
+/// batch of documents and each source, then one `done` or `failed`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    tag = "state"
+)]
+pub enum DashboardRefresh {
+    /// How far it got.
+    Progress(DashboardProgress),
+    /// It went through every source; `dashboard_summary` shows what it stored.
+    Done {
+        /// The counts at the end.
+        #[serde(flatten)]
+        progress: DashboardProgress,
+        /// Sources it could not go through whole.
+        problems: Vec<DashboardProblem>,
+    },
+    /// It stopped: what it stored before stays. `cancelled` when `dashboard_cancel` or a model
+    /// change stopped it.
+    Failed {
+        /// Why, in words the page shows.
+        message: String,
+        /// Stopped on purpose.
+        cancelled: bool,
+        /// The counts when it stopped.
+        #[serde(flatten)]
+        progress: DashboardProgress,
+    },
 }

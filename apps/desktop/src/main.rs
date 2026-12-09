@@ -5,6 +5,8 @@
 
 mod context_menu;
 mod crew;
+mod dashboard;
+mod dashboard_model;
 mod demo;
 mod images;
 mod input;
@@ -232,6 +234,7 @@ fn main() {
             cx.bind_keys(input::bindings());
             cx.bind_keys(ui::bindings());
             cx.bind_keys(tour::bindings());
+            cx.bind_keys(dashboard::bindings());
             // Cmd-Q and the app menu's Quit: a quit runs the quit observers (ui.rs stops the
             // tasks), then the process exits and the engine's GPU memory goes with it.
             cx.on_action(|_: &ui::Quit, cx| cx.quit());

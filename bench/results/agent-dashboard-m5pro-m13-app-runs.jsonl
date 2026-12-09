@@ -1,0 +1,4 @@
+{"start":"2026-12-08T05:49:43.915992+00:00","end":"2026-12-08T05:51:52.580723+00:00","outcome":"done","sources":7,"documents":40,"unchanged":0,"chunks":41,"retries":0,"entries":113,"dropped":0,"model":"m13","atOnce":1}
+{"start":"2026-12-08T05:51:54.510424+00:00","end":"2026-12-08T05:53:26.473906+00:00","outcome":"done","sources":7,"documents":40,"unchanged":0,"chunks":41,"retries":0,"entries":112,"dropped":0,"model":"m13","atOnce":7}
+{"start":"2026-12-08T05:54:24.518153+00:00","end":"2026-12-08T05:54:24.568534+00:00","outcome":"done","sources":7,"documents":0,"unchanged":40,"chunks":0,"retries":0,"entries":0,"dropped":0,"model":"m13","atOnce":7}
+{"start":"2026-12-08T05:54:27.107708+00:00","end":"2026-12-08T05:55:19.446816+00:00","outcome":"cancelled","sources":0,"documents":16,"unchanged":0,"chunks":17,"retries":0,"entries":52,"dropped":0,"model":"m13","atOnce":7}

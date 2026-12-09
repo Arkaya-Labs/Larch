@@ -21,6 +21,7 @@ Inside it:
 | `agent/memory/` | What the agent remembers about you |
 | `agent/log/` | The agent's audit log, one `.jsonl` file per day |
 | `doc-cache/` | Documents Larch has read, kept for after a restart |
+| `dashboard/` | The Dashboard's sources, the entries it kept from them and its refreshes. See [Dashboard](dashboard.md#where-it-is-kept) |
 
 Chats, memory and logs can hold anything you or the model wrote. Treat them as private and redact
 them before you share them in a bug report.

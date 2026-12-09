@@ -184,6 +184,21 @@ impl Workers {
         self.max_workers.saturating_sub(1).max(1)
     }
 
+    /// The requests of `class` one group runs at once on `larch`: `at_once`, as the engine's
+    /// seats admit (`SeatAdmission::group`). Background work takes one seat fewer than the engine
+    /// has too, whatever `max_workers` says: a setting above the engine's seats would otherwise
+    /// take them all. With one seat, a chat goes ahead of the next step rather than beside it.
+    pub fn group(&self, larch: &Larch, class: larch::api::Class) -> usize {
+        let seats = SeatAdmission::of(larch);
+        let want = match class {
+            larch::api::Class::Background => {
+                (self.at_once()).min(seats.capacity().saturating_sub(1).max(1))
+            }
+            larch::api::Class::Foreground => self.at_once(),
+        };
+        seats.group(class, want)
+    }
+
     /// Each prompt's answers, in prompt order: the first, then, when `retry` returns feedback
     /// for it, the answer to that feedback sent as the next user message of the same session.
     /// A retry is never checked again. With the answers comes the engine error that stopped the
@@ -246,7 +261,7 @@ impl Workers {
     ) -> Vec<(Vec<Answer>, Option<EngineError>)> {
         tell(tasks, 0..prompts.len(), |_| HelperState::Queued);
         let seats = SeatAdmission::of(larch);
-        let most = seats.group(p.class, self.at_once());
+        let most = self.group(larch, p.class);
         let blocks = first_blocks(larch, system, prompts, p);
         if self.prefix_cache && !system.is_empty() && !prompts.is_empty() {
             // An engine that fails it fails the sessions too, and they say so. `stop` cancels it

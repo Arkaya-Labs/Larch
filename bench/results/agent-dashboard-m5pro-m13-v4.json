@@ -1,0 +1,653 @@
+{
+  "schema": "larch-agent-dashboard/1",
+  "model": "m13",
+  "model_sha256": "eaef9194110fa86144b003e22f5058a3fb2810be0828c805ff0bec21601d2db8",
+  "machine": "m5pro",
+  "device": "gpu",
+  "commit": "af7e54fa079abca9079502adf07910da90705d07-dirty",
+  "started_at": "2026-12-09T04:32:34Z",
+  "note": null,
+  "set": {
+    "name": "dashboard",
+    "sha256": "4f23d224884985afdb105767cfcc505edce0e04a554d8465f967d5c748a28361",
+    "files": 40,
+    "answers": 87,
+    "month": "2026-11-01",
+    "as_of": "2026-12-01"
+  },
+  "at_once": {
+    "max_workers": 8,
+    "sessions": 7
+  },
+  "run": {
+    "documents": 40,
+    "unread": [],
+    "chunks": 41,
+    "retried": 0,
+    "read_seconds": 0.574895,
+    "extract_seconds": 45.489853,
+    "wall_seconds": 46.068842291
+  },
+  "score": {
+    "expected": 87,
+    "kept": 87,
+    "found": 87,
+    "right": 82,
+    "recall": 1.0,
+    "precision": 0.9425287356321839,
+    "wrong_amounts": 0,
+    "agree": {
+      "kind": 86,
+      "amount": 87,
+      "date": 87,
+      "due": 85,
+      "category": 84,
+      "payee": 73
+    },
+    "dropped": 0,
+    "dropped_on_answers": 0,
+    "failed": [],
+    "dropped_lines": [],
+    "wrong": [],
+    "missed": [],
+    "extra": [],
+    "figures_matching": 16,
+    "figures": 20,
+    "summary": [
+      {
+        "figure": "spent: housing",
+        "matches": true,
+        "differs": [],
+        "expected": {
+          "amounts": [
+            {
+              "minor": 215000,
+              "currency": "USD"
+            }
+          ],
+          "entries": [
+            "a015"
+          ]
+        },
+        "got": {
+          "amounts": [
+            {
+              "minor": 215000,
+              "currency": "USD"
+            }
+          ],
+          "entries": [
+            "a015"
+          ]
+        }
+      },
+      {
+        "figure": "spent: utilities",
+        "matches": true,
+        "differs": [],
+        "expected": {
+          "amounts": [
+            {
+              "minor": 28794,
+              "currency": "USD"
+            }
+          ],
+          "entries": [
+            "a017",
+            "a018",
+            "a019",
+            "a021"
+          ]
+        },
+        "got": {
+          "amounts": [
+            {
+              "minor": 28794,
+              "currency": "USD"
+            }
+          ],
+          "entries": [
+            "a017",
+            "a018",
+            "a019",
+            "a021"
+          ]
+        }
+      },
+      {
+        "figure": "spent: food",
+        "matches": true,
+        "differs": [],
+        "expected": {
+          "amounts": [
+            {
+              "minor": 56207,
+              "currency": "USD"
+            }
+          ],
+          "entries": [
+            "a059",
+            "a060",
+            "a062",
+            "a063",
+            "a065",
+            "a067",
+            "a080",
+            "a069"
+          ]
+        },
+        "got": {
+          "amounts": [
+            {
+              "minor": 56207,
+              "currency": "USD"
+            }
+          ],
+          "entries": [
+            "a059",
+            "a060",
+            "a062",
+            "a063",
+            "a065",
+            "a067",
+            "a080",
+            "a069"
+          ]
+        }
+      },
+      {
+        "figure": "spent: transport",
+        "matches": true,
+        "differs": [],
+        "expected": {
+          "amounts": [
+            {
+              "minor": 8000,
+              "currency": "USD"
+            }
+          ],
+          "entries": [
+            "a061",
+            "a068"
+          ]
+        },
+        "got": {
+          "amounts": [
+            {
+              "minor": 8000,
+              "currency": "USD"
+            }
+          ],
+          "entries": [
+            "a061",
+            "a068"
+          ]
+        }
+      },
+      {
+        "figure": "spent: insurance",
+        "matches": true,
+        "differs": [],
+        "expected": {
+          "amounts": [
+            {
+              "minor": 9650,
+              "currency": "USD"
+            }
+          ],
+          "entries": [
+            "a016"
+          ]
+        },
+        "got": {
+          "amounts": [
+            {
+              "minor": 9650,
+              "currency": "USD"
+            }
+          ],
+          "entries": [
+            "a016"
+          ]
+        }
+      },
+      {
+        "figure": "spent: health",
+        "matches": true,
+        "differs": [],
+        "expected": {
+          "amounts": [
+            {
+              "minor": 2380,
+              "currency": "USD"
+            }
+          ],
+          "entries": [
+            "a085"
+          ]
+        },
+        "got": {
+          "amounts": [
+            {
+              "minor": 2380,
+              "currency": "USD"
+            }
+          ],
+          "entries": [
+            "a085"
+          ]
+        }
+      },
+      {
+        "figure": "spent: subscriptions",
+        "matches": true,
+        "differs": [],
+        "expected": {
+          "amounts": [
+            {
+              "minor": 5998,
+              "currency": "USD"
+            }
+          ],
+          "entries": [
+            "a058",
+            "a084",
+            "a074"
+          ]
+        },
+        "got": {
+          "amounts": [
+            {
+              "minor": 5998,
+              "currency": "USD"
+            }
+          ],
+          "entries": [
+            "a058",
+            "a084",
+            "a074"
+          ]
+        }
+      },
+      {
+        "figure": "spent: other",
+        "matches": true,
+        "differs": [],
+        "expected": {
+          "amounts": [
+            {
+              "minor": 4891,
+              "currency": "USD"
+            }
+          ],
+          "entries": [
+            "a064",
+            "a066"
+          ]
+        },
+        "got": {
+          "amounts": [
+            {
+              "minor": 4891,
+              "currency": "USD"
+            }
+          ],
+          "entries": [
+            "a064",
+            "a086",
+            "a066"
+          ]
+        }
+      },
+      {
+        "figure": "income",
+        "matches": true,
+        "differs": [],
+        "expected": {
+          "amounts": [
+            {
+              "minor": 125000,
+              "currency": "EUR"
+            },
+            {
+              "minor": 424439,
+              "currency": "USD"
+            }
+          ],
+          "entries": [
+            "a071",
+            "a020",
+            "a022"
+          ]
+        },
+        "got": {
+          "amounts": [
+            {
+              "minor": 125000,
+              "currency": "EUR"
+            },
+            {
+              "minor": 424439,
+              "currency": "USD"
+            }
+          ],
+          "entries": [
+            "a071",
+            "a079",
+            "a020",
+            "a022"
+          ]
+        }
+      },
+      {
+        "figure": "subscriptions: Ironleaf Gym",
+        "matches": false,
+        "differs": [
+          "payee"
+        ],
+        "expected": {
+          "payee": "Ironleaf Gym",
+          "amount": {
+            "minor": 3900,
+            "currency": "USD"
+          },
+          "cadence": "monthly",
+          "lastSeen": "2026-11-02",
+          "entries": [
+            "a037",
+            "a047",
+            "a058"
+          ]
+        },
+        "got": {
+          "payee": "Ironleaf Gym monthly membership",
+          "amount": {
+            "minor": 3900,
+            "currency": "USD"
+          },
+          "cadence": "monthly",
+          "lastSeen": "2026-11-02",
+          "entries": [
+            "a037",
+            "a047",
+            "a058"
+          ]
+        }
+      },
+      {
+        "figure": "subscriptions: Quillnest",
+        "matches": true,
+        "differs": [],
+        "expected": {
+          "payee": "Quillnest",
+          "amount": {
+            "minor": 499,
+            "currency": "USD"
+          },
+          "cadence": "monthly",
+          "lastSeen": "2026-11-03",
+          "entries": [
+            "a082",
+            "a083",
+            "a084"
+          ]
+        },
+        "got": {
+          "payee": "Quillnest",
+          "amount": {
+            "minor": 499,
+            "currency": "USD"
+          },
+          "cadence": "monthly",
+          "lastSeen": "2026-11-03",
+          "entries": [
+            "a082",
+            "a083",
+            "a084"
+          ]
+        }
+      },
+      {
+        "figure": "subscriptions: StreamHollow",
+        "matches": true,
+        "differs": [],
+        "expected": {
+          "payee": "StreamHollow",
+          "amount": {
+            "minor": 1599,
+            "currency": "USD"
+          },
+          "cadence": "monthly",
+          "lastSeen": "2026-11-12",
+          "entries": [
+            "a072",
+            "a073",
+            "a074"
+          ]
+        },
+        "got": {
+          "payee": "StreamHollow",
+          "amount": {
+            "minor": 1599,
+            "currency": "USD"
+          },
+          "cadence": "monthly",
+          "lastSeen": "2026-11-12",
+          "entries": [
+            "a072",
+            "a073",
+            "a074"
+          ]
+        }
+      },
+      {
+        "figure": "priceChanges: StreamHollow",
+        "matches": true,
+        "differs": [],
+        "expected": {
+          "payee": "StreamHollow",
+          "was": {
+            "minor": 1299,
+            "currency": "USD"
+          },
+          "now": {
+            "minor": 1599,
+            "currency": "USD"
+          },
+          "entries": [
+            "a073",
+            "a074"
+          ]
+        },
+        "got": {
+          "payee": "StreamHollow",
+          "was": {
+            "minor": 1299,
+            "currency": "USD"
+          },
+          "now": {
+            "minor": 1599,
+            "currency": "USD"
+          },
+          "entries": [
+            "a073",
+            "a074"
+          ]
+        }
+      },
+      {
+        "figure": "bills: Copperwick Power",
+        "matches": true,
+        "differs": [],
+        "expected": {
+          "payee": "Copperwick Power",
+          "amount": {
+            "minor": 7333,
+            "currency": "USD"
+          },
+          "due": "2026-12-09",
+          "entries": [
+            "a028"
+          ]
+        },
+        "got": {
+          "payee": "COPPERWICK POWER",
+          "amount": {
+            "minor": 7333,
+            "currency": "USD"
+          },
+          "due": "2026-12-09",
+          "entries": [
+            "a028"
+          ]
+        }
+      },
+      {
+        "figure": "bills: Larkvale Mobile",
+        "matches": true,
+        "differs": [],
+        "expected": {
+          "payee": "Larkvale Mobile",
+          "amount": {
+            "minor": 5840,
+            "currency": "USD"
+          },
+          "due": "2026-12-14",
+          "entries": [
+            "a033"
+          ]
+        },
+        "got": {
+          "payee": "LARKVALE MOBILE",
+          "amount": {
+            "minor": 5840,
+            "currency": "USD"
+          },
+          "due": "2026-12-14",
+          "entries": [
+            "a033"
+          ]
+        }
+      },
+      {
+        "figure": "bills: Fernhollow Family Clinic",
+        "matches": true,
+        "differs": [],
+        "expected": {
+          "payee": "Fernhollow Family Clinic",
+          "amount": {
+            "minor": 14500,
+            "currency": "USD"
+          },
+          "due": "2026-12-15",
+          "entries": [
+            "a029"
+          ]
+        },
+        "got": {
+          "payee": "FERNHOLLOW FAMILY CLINIC",
+          "amount": {
+            "minor": 14500,
+            "currency": "USD"
+          },
+          "due": "2026-12-15",
+          "entries": [
+            "a029"
+          ]
+        }
+      },
+      {
+        "figure": "renewals: Bluefinch Mutual",
+        "matches": false,
+        "differs": [
+          "payee"
+        ],
+        "expected": {
+          "payee": "Bluefinch Mutual",
+          "amount": {
+            "minor": 21400,
+            "currency": "USD"
+          },
+          "renews": "2026-12-20",
+          "entries": [
+            "a075"
+          ]
+        },
+        "got": {
+          "payee": "BLUEFINCH MUTUAL INSURANCE",
+          "amount": {
+            "minor": 21400,
+            "currency": "USD"
+          },
+          "renews": "2026-12-20",
+          "entries": [
+            "a075"
+          ]
+        }
+      },
+      {
+        "figure": "renewals: Kestrel Row Residential",
+        "matches": false,
+        "differs": [
+          "payee"
+        ],
+        "expected": {
+          "payee": "Kestrel Row Residential",
+          "amount": {
+            "minor": 224000,
+            "currency": "USD"
+          },
+          "renews": "2027-01-01",
+          "entries": [
+            "a070"
+          ]
+        },
+        "got": {
+          "payee": "KESTREL ROW RESIDENTIAL LLC",
+          "amount": {
+            "minor": 224000,
+            "currency": "USD"
+          },
+          "renews": "2027-01-01",
+          "entries": [
+            "a070"
+          ]
+        }
+      },
+      {
+        "figure": "renewals: Fernhollow County Vehicle Licensing Office",
+        "matches": false,
+        "differs": [],
+        "expected": {
+          "payee": "Fernhollow County Vehicle Licensing Office",
+          "amount": {
+            "minor": 6800,
+            "currency": "USD"
+          },
+          "renews": "2027-01-31",
+          "entries": [
+            "a076"
+          ]
+        },
+        "got": null
+      },
+      {
+        "figure": "coverage",
+        "matches": true,
+        "differs": [],
+        "expected": {
+          "read": 40,
+          "failed": 0,
+          "kept": 87,
+          "dropped": 0
+        },
+        "got": {
+          "read": 40,
+          "failed": 0,
+          "kept": 87,
+          "dropped": 0
+        }
+      }
+    ]
+  }
+}

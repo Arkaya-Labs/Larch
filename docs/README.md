@@ -17,6 +17,7 @@ Start with the quickstart if you're new. Everything else is grouped by what you'
 |---|---|
 | [The app](app.md) | You use the desktop app and want to know what each screen does |
 | [Documents](documents.md) | You want to ask questions about PDFs, papers or long files |
+| [Dashboard](dashboard.md) | You want a month of your spending, bills and subscriptions from your own statements, receipts and mail |
 | [The agent](agent.md) | You want Larch to use tools: files, the web, code, MCP servers |
 | [Troubleshooting](troubleshooting.md) | Something doesn't work |
 

@@ -345,36 +345,60 @@ impl Graph {
         g
     }
 
-    /// The node `name` is, made when new. A one-word name and the one longer name in all the
-    /// lines that it starts or ends are one ("Priya", "Priya Raman"; "Dr Vance", "Dr Imogen
-    /// Vance"); a word two longer names share joins neither, and they stay apart ("Harbour",
-    /// "Harbour Mutual", "Harbour Lettings").
-    fn node(&mut self, name: &str) -> Option<usize> {
-        let key = norm(name);
-        if key.is_empty() {
-            return None;
+    /// Adds `rows`, (path, line, text) of ledger rows, as lines that mention the names the graph
+    /// has (`find`): a payee joins the person or company a fact or note names, and makes no name,
+    /// role or alias of its own, so a payment never changes who the other lines are about.
+    pub(crate) fn join<'a>(&mut self, rows: impl IntoIterator<Item = (&'a str, u32, &'a str)>) {
+        let known = HashSet::new();
+        for (path, line, text) in rows {
+            let mut ids = Vec::new();
+            for name in names_in(text, &known) {
+                if let Some(id) = self.find(&norm(&name))
+                    && !ids.contains(&id)
+                {
+                    ids.push(id);
+                }
+            }
+            if !ids.is_empty() {
+                self.lines.push(((path.to_owned(), line), ids));
+            }
         }
+    }
+
+    /// The node the name `key` (as `norm` has it) is already. A one-word name and the one longer
+    /// name in all the lines that it starts or ends are one ("Priya", "Priya Raman"; "Dr Vance",
+    /// "Dr Imogen Vance"); a word two longer names share joins neither, and they stay apart
+    /// ("Harbour", "Harbour Mutual", "Harbour Lettings").
+    fn find(&self, key: &str) -> Option<usize> {
         let (first, last) = (key.split(' ').next()?, key.rsplit(' ').next()?);
         let only = |word: &str| {
             let names = self.longer.get(word)?;
             (names.len() == 1).then(|| names.first()).flatten()
         };
-        let found = if let Some(&id) = self.whole.get(&key) {
+        let found = if let Some(&id) = self.whole.get(key) {
             Some(id)
         } else if !key.contains(' ') {
-            only(&key).and_then(|long| self.whole.get(long).copied())
+            only(key).and_then(|long| self.whole.get(long).copied())
         } else {
             [first, last]
                 .into_iter()
-                .filter(|w| only(w) == Some(&key))
+                .filter(|w| only(w).is_some_and(|long| long == key))
                 .find_map(|w| self.whole.get(w).copied())
         };
-        let id = found
-            .or_else(|| self.short_form(&key, first))
-            .unwrap_or_else(|| {
-                self.nodes.push(Node::default());
-                self.nodes.len() - 1
-            });
+        found.or_else(|| self.short_form(key, first))
+    }
+
+    /// The node `name` is (`find`), made when new.
+    fn node(&mut self, name: &str) -> Option<usize> {
+        let key = norm(name);
+        if key.is_empty() {
+            return None;
+        }
+        let first = key.split(' ').next()?;
+        let id = self.find(&key).unwrap_or_else(|| {
+            self.nodes.push(Node::default());
+            self.nodes.len() - 1
+        });
         self.whole.entry(key.clone()).or_insert(id);
         self.firsts.entry(first.to_owned()).or_insert(id);
         if !self.nodes[id].names.iter().any(|n| n == name) {

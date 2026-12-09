@@ -1,0 +1,1051 @@
+{
+  "schema": "larch-agent-dashboard/1",
+  "model": "m13",
+  "model_sha256": "eaef9194110fa86144b003e22f5058a3fb2810be0828c805ff0bec21601d2db8",
+  "machine": "m5pro",
+  "device": "gpu",
+  "commit": "2a1157673f79dc9afb426bc34a18774bab9e2c3c",
+  "started_at": "2026-12-08T05:46:44Z",
+  "note": null,
+  "set": {
+    "name": "dashboard",
+    "sha256": "4f23d224884985afdb105767cfcc505edce0e04a554d8465f967d5c748a28361",
+    "files": 40,
+    "answers": 87,
+    "month": "2026-11-01",
+    "as_of": "2026-12-01"
+  },
+  "at_once": {
+    "max_workers": 8,
+    "sessions": 7
+  },
+  "run": {
+    "documents": 40,
+    "unread": [],
+    "chunks": 41,
+    "retried": 0,
+    "read_seconds": 0.40305475,
+    "extract_seconds": 70.709689291,
+    "wall_seconds": 71.119844917
+  },
+  "score": {
+    "expected": 87,
+    "kept": 97,
+    "found": 79,
+    "right": 66,
+    "recall": 0.9080459770114943,
+    "precision": 0.6804123711340206,
+    "wrong_amounts": 0,
+    "agree": {
+      "kind": 77,
+      "amount": 79,
+      "date": 78,
+      "due": 75,
+      "category": 71,
+      "payee": 68
+    },
+    "dropped": 4,
+    "dropped_on_answers": 0,
+    "failed": [],
+    "dropped_lines": [
+      {
+        "file": "docs/letter-rent-renewal-2026-10.pdf",
+        "line": 9,
+        "reason": "the amount \"null\" is not one sum: not a sum of money"
+      },
+      {
+        "file": "docs/receipt-quillnest-2026-09.txt",
+        "line": 7,
+        "reason": "line 7 does not show $4.99"
+      },
+      {
+        "file": "docs/receipt-quillnest-2026-10.txt",
+        "line": 7,
+        "reason": "line 7 does not show $4.99"
+      },
+      {
+        "file": "docs/receipt-quillnest-2026-11.txt",
+        "line": 7,
+        "reason": "line 7 does not show $4.99"
+      }
+    ],
+    "wrong": [],
+    "missed": [
+      {
+        "answer": "a036",
+        "file": "docs/bill-nimbrel-fiber-2026-11.md",
+        "text": "$65.00"
+      },
+      {
+        "answer": "a077",
+        "file": "docs/payslip-tallowbrook-2026-09.pdf",
+        "text": "$4,241.22"
+      },
+      {
+        "answer": "a078",
+        "file": "docs/payslip-tallowbrook-2026-10.pdf",
+        "text": "$4,241.22"
+      },
+      {
+        "answer": "a079",
+        "file": "docs/payslip-tallowbrook-2026-11.pdf",
+        "text": "$4,241.22"
+      },
+      {
+        "answer": "a082",
+        "file": "docs/receipt-quillnest-2026-09.txt",
+        "text": "$4.99"
+      },
+      {
+        "answer": "a083",
+        "file": "docs/receipt-quillnest-2026-10.txt",
+        "text": "$4.99"
+      },
+      {
+        "answer": "a084",
+        "file": "docs/receipt-quillnest-2026-11.txt",
+        "text": "$4.99"
+      },
+      {
+        "answer": "a085",
+        "file": "docs/receipt-saltmere-pharmacy-2026-11.txt",
+        "text": "$23.80"
+      }
+    ],
+    "extra": [
+      {
+        "file": "docs/bill-nimbrel-fiber-2026-11.md",
+        "line": 10,
+        "kind": "charge",
+        "amount": {
+          "minor": 6000,
+          "currency": "USD"
+        },
+        "quote": "| Fiber 500 internet, November 2026 | $60.00 |"
+      },
+      {
+        "file": "docs/bill-nimbrel-fiber-2026-11.md",
+        "line": 11,
+        "kind": "charge",
+        "amount": {
+          "minor": 500,
+          "currency": "USD"
+        },
+        "quote": "| Wi-Fi router rental | $5.00 |"
+      },
+      {
+        "file": "docs/lease-juniper-lane-2026.md",
+        "line": 10,
+        "kind": "billDue",
+        "amount": {
+          "minor": 215000,
+          "currency": "USD"
+        },
+        "quote": "Monthly rent is $2,150.00, due on the first day of each month, paid by bank transfer."
+      },
+      {
+        "file": "docs/lease-juniper-lane-2026.md",
+        "line": 11,
+        "kind": "charge",
+        "amount": {
+          "minor": 7500,
+          "currency": "USD"
+        },
+        "quote": "Rent received after the fifth day of the month carries a late fee of $75.00."
+      },
+      {
+        "file": "docs/letter-rent-renewal-2026-10.pdf",
+        "line": 10,
+        "kind": "subscription",
+        "amount": {
+          "minor": 215000,
+          "currency": "USD"
+        },
+        "quote": "Your rent is now $2,150.00 a month."
+      },
+      {
+        "file": "docs/payslip-tallowbrook-2026-09.pdf",
+        "line": 7,
+        "kind": "income",
+        "amount": {
+          "minor": 625000,
+          "currency": "USD"
+        },
+        "quote": "Regular salary | $6,250.00 | $56,250.00"
+      },
+      {
+        "file": "docs/payslip-tallowbrook-2026-09.pdf",
+        "line": 13,
+        "kind": "charge",
+        "amount": {
+          "minor": 14200,
+          "currency": "USD"
+        },
+        "quote": "Health plan premium | $142.00 | $1,278.00"
+      },
+      {
+        "file": "docs/payslip-tallowbrook-2026-10.pdf",
+        "line": 7,
+        "kind": "income",
+        "amount": {
+          "minor": 625000,
+          "currency": "USD"
+        },
+        "quote": "Regular salary | $6,250.00 | $62,500.00"
+      },
+      {
+        "file": "docs/payslip-tallowbrook-2026-10.pdf",
+        "line": 13,
+        "kind": "charge",
+        "amount": {
+          "minor": 14200,
+          "currency": "USD"
+        },
+        "quote": "Health plan premium | $142.00 | $1,420.00"
+      },
+      {
+        "file": "docs/payslip-tallowbrook-2026-10.pdf",
+        "line": 14,
+        "kind": "charge",
+        "amount": {
+          "minor": 37500,
+          "currency": "USD"
+        },
+        "quote": "401(k) retirement, 6% | $375.00 | $3,750.00"
+      },
+      {
+        "file": "docs/payslip-tallowbrook-2026-11.pdf",
+        "line": 7,
+        "kind": "income",
+        "amount": {
+          "minor": 625000,
+          "currency": "USD"
+        },
+        "quote": "Regular salary | $6,250.00 | $68,750.00"
+      },
+      {
+        "file": "docs/payslip-tallowbrook-2026-11.pdf",
+        "line": 13,
+        "kind": "charge",
+        "amount": {
+          "minor": 14200,
+          "currency": "USD"
+        },
+        "quote": "Health plan premium | $142.00 | $1,562.00"
+      },
+      {
+        "file": "docs/payslip-tallowbrook-2026-11.pdf",
+        "line": 14,
+        "kind": "charge",
+        "amount": {
+          "minor": 37500,
+          "currency": "USD"
+        },
+        "quote": "401(k) retirement, 6% | $375.00 | $4,125.00"
+      },
+      {
+        "file": "docs/receipt-little-ember-2026-11.txt",
+        "line": 5,
+        "kind": "charge",
+        "amount": {
+          "minor": 1450,
+          "currency": "USD"
+        },
+        "quote": "Dan dan noodles  $14.50"
+      },
+      {
+        "file": "docs/receipt-little-ember-2026-11.txt",
+        "line": 6,
+        "kind": "charge",
+        "amount": {
+          "minor": 1525,
+          "currency": "USD"
+        },
+        "quote": "Mushroom udon  $15.25"
+      },
+      {
+        "file": "docs/receipt-little-ember-2026-11.txt",
+        "line": 7,
+        "kind": "charge",
+        "amount": {
+          "minor": 750,
+          "currency": "USD"
+        },
+        "quote": "Pork buns (3)  $7.50"
+      },
+      {
+        "file": "docs/receipt-saltmere-pharmacy-2026-11.txt",
+        "line": 5,
+        "kind": "charge",
+        "amount": {
+          "minor": 1500,
+          "currency": "USD"
+        },
+        "quote": "Prescription copay  $15.00"
+      },
+      {
+        "file": "docs/receipt-saltmere-pharmacy-2026-11.txt",
+        "line": 6,
+        "kind": "charge",
+        "amount": {
+          "minor": 880,
+          "currency": "USD"
+        },
+        "quote": "Allergy tablets, 30 ct  $8.80"
+      }
+    ],
+    "figures_matching": 7,
+    "figures": 28,
+    "summary": [
+      {
+        "figure": "spent: housing",
+        "matches": true,
+        "differs": [],
+        "expected": {
+          "amounts": [
+            {
+              "minor": 215000,
+              "currency": "USD"
+            }
+          ],
+          "entries": [
+            "a015"
+          ]
+        },
+        "got": {
+          "amounts": [
+            {
+              "minor": 215000,
+              "currency": "USD"
+            }
+          ],
+          "entries": [
+            "a015"
+          ]
+        }
+      },
+      {
+        "figure": "spent: utilities",
+        "matches": false,
+        "differs": [
+          "amounts",
+          "entries"
+        ],
+        "expected": {
+          "amounts": [
+            {
+              "minor": 28794,
+              "currency": "USD"
+            }
+          ],
+          "entries": [
+            "a017",
+            "a018",
+            "a019",
+            "a021"
+          ]
+        },
+        "got": {
+          "amounts": [
+            {
+              "minor": 22954,
+              "currency": "USD"
+            }
+          ],
+          "entries": [
+            "700ef7df1d97525c",
+            "c3216a16901daef4",
+            "a017",
+            "a019"
+          ]
+        }
+      },
+      {
+        "figure": "spent: food",
+        "matches": false,
+        "differs": [
+          "amounts",
+          "entries"
+        ],
+        "expected": {
+          "amounts": [
+            {
+              "minor": 56207,
+              "currency": "USD"
+            }
+          ],
+          "entries": [
+            "a059",
+            "a060",
+            "a062",
+            "a063",
+            "a065",
+            "a067",
+            "a080",
+            "a069"
+          ]
+        },
+        "got": {
+          "amounts": [
+            {
+              "minor": 59932,
+              "currency": "USD"
+            }
+          ],
+          "entries": [
+            "a059",
+            "a060",
+            "a062",
+            "a063",
+            "a065",
+            "a067",
+            "7d96789e13c6bd83",
+            "a2b501c77c85677c",
+            "a7a45ded449b531f",
+            "a080",
+            "a069"
+          ]
+        }
+      },
+      {
+        "figure": "spent: transport",
+        "matches": true,
+        "differs": [],
+        "expected": {
+          "amounts": [
+            {
+              "minor": 8000,
+              "currency": "USD"
+            }
+          ],
+          "entries": [
+            "a061",
+            "a068"
+          ]
+        },
+        "got": {
+          "amounts": [
+            {
+              "minor": 8000,
+              "currency": "USD"
+            }
+          ],
+          "entries": [
+            "a061",
+            "a068"
+          ]
+        }
+      },
+      {
+        "figure": "spent: insurance",
+        "matches": false,
+        "differs": [
+          "amounts",
+          "entries"
+        ],
+        "expected": {
+          "amounts": [
+            {
+              "minor": 9650,
+              "currency": "USD"
+            }
+          ],
+          "entries": [
+            "a016"
+          ]
+        },
+        "got": {
+          "amounts": [
+            {
+              "minor": 31050,
+              "currency": "USD"
+            }
+          ],
+          "entries": [
+            "a016",
+            "a075"
+          ]
+        }
+      },
+      {
+        "figure": "spent: health",
+        "matches": false,
+        "differs": [
+          "amounts",
+          "entries"
+        ],
+        "expected": {
+          "amounts": [
+            {
+              "minor": 2380,
+              "currency": "USD"
+            }
+          ],
+          "entries": [
+            "a085"
+          ]
+        },
+        "got": {
+          "amounts": [
+            {
+              "minor": 16580,
+              "currency": "USD"
+            }
+          ],
+          "entries": [
+            "db6501035906da5d",
+            "f33ae014d16c04d8",
+            "7088b3429c7fac5a"
+          ]
+        }
+      },
+      {
+        "figure": "spent: subscriptions",
+        "matches": false,
+        "differs": [
+          "amounts",
+          "entries"
+        ],
+        "expected": {
+          "amounts": [
+            {
+              "minor": 5998,
+              "currency": "USD"
+            }
+          ],
+          "entries": [
+            "a058",
+            "a084",
+            "a074"
+          ]
+        },
+        "got": {
+          "amounts": [
+            {
+              "minor": 17839,
+              "currency": "USD"
+            }
+          ],
+          "entries": [
+            "a058",
+            "a074",
+            "a018",
+            "a021"
+          ]
+        }
+      },
+      {
+        "figure": "spent: other",
+        "matches": false,
+        "differs": [
+          "amounts",
+          "entries"
+        ],
+        "expected": {
+          "amounts": [
+            {
+              "minor": 4891,
+              "currency": "USD"
+            }
+          ],
+          "entries": [
+            "a064",
+            "a066"
+          ]
+        },
+        "got": {
+          "amounts": [
+            {
+              "minor": 42391,
+              "currency": "USD"
+            }
+          ],
+          "entries": [
+            "a064",
+            "a086",
+            "a066",
+            "315fcc45cd9beb54"
+          ]
+        }
+      },
+      {
+        "figure": "income",
+        "matches": false,
+        "differs": [
+          "amounts",
+          "entries"
+        ],
+        "expected": {
+          "amounts": [
+            {
+              "minor": 125000,
+              "currency": "EUR"
+            },
+            {
+              "minor": 424439,
+              "currency": "USD"
+            }
+          ],
+          "entries": [
+            "a071",
+            "a020",
+            "a022"
+          ]
+        },
+        "got": {
+          "amounts": [
+            {
+              "minor": 125000,
+              "currency": "EUR"
+            },
+            {
+              "minor": 1049439,
+              "currency": "USD"
+            }
+          ],
+          "entries": [
+            "a071",
+            "0b9ba165a4d63782",
+            "a020",
+            "a022"
+          ]
+        }
+      },
+      {
+        "figure": "subscriptions: Ironleaf Gym",
+        "matches": false,
+        "differs": [
+          "payee"
+        ],
+        "expected": {
+          "payee": "Ironleaf Gym",
+          "amount": {
+            "minor": 3900,
+            "currency": "USD"
+          },
+          "cadence": "monthly",
+          "lastSeen": "2026-11-02",
+          "entries": [
+            "a037",
+            "a047",
+            "a058"
+          ]
+        },
+        "got": {
+          "payee": "Ironleaf Gym monthly membership",
+          "amount": {
+            "minor": 3900,
+            "currency": "USD"
+          },
+          "cadence": "monthly",
+          "lastSeen": "2026-11-02",
+          "entries": [
+            "a037",
+            "a047",
+            "a058"
+          ]
+        }
+      },
+      {
+        "figure": "subscriptions: Quillnest",
+        "matches": false,
+        "differs": [],
+        "expected": {
+          "payee": "Quillnest",
+          "amount": {
+            "minor": 499,
+            "currency": "USD"
+          },
+          "cadence": "monthly",
+          "lastSeen": "2026-11-03",
+          "entries": [
+            "a082",
+            "a083",
+            "a084"
+          ]
+        },
+        "got": null
+      },
+      {
+        "figure": "subscriptions: StreamHollow",
+        "matches": true,
+        "differs": [],
+        "expected": {
+          "payee": "StreamHollow",
+          "amount": {
+            "minor": 1599,
+            "currency": "USD"
+          },
+          "cadence": "monthly",
+          "lastSeen": "2026-11-12",
+          "entries": [
+            "a072",
+            "a073",
+            "a074"
+          ]
+        },
+        "got": {
+          "payee": "StreamHollow",
+          "amount": {
+            "minor": 1599,
+            "currency": "USD"
+          },
+          "cadence": "monthly",
+          "lastSeen": "2026-11-12",
+          "entries": [
+            "a072",
+            "a073",
+            "a074"
+          ]
+        }
+      },
+      {
+        "figure": "subscriptions: 401(k) retirement",
+        "matches": false,
+        "differs": [],
+        "expected": null,
+        "got": {
+          "payee": "401(k) retirement",
+          "amount": {
+            "minor": 37500,
+            "currency": "USD"
+          },
+          "cadence": "monthly",
+          "lastSeen": "2026-11-25",
+          "entries": [
+            "df9866fcc70d7c8b",
+            "315fcc45cd9beb54"
+          ]
+        }
+      },
+      {
+        "figure": "subscriptions: Bluefinch Mutual",
+        "matches": false,
+        "differs": [],
+        "expected": null,
+        "got": {
+          "payee": "Bluefinch Mutual",
+          "amount": {
+            "minor": 9650,
+            "currency": "USD"
+          },
+          "cadence": "monthly",
+          "lastSeen": "2026-11-05",
+          "entries": [
+            "a002",
+            "a009",
+            "a016"
+          ]
+        }
+      },
+      {
+        "figure": "subscriptions: BLUEFINCH MUTUAL INSURANCE",
+        "matches": false,
+        "differs": [],
+        "expected": null,
+        "got": {
+          "payee": "BLUEFINCH MUTUAL INSURANCE",
+          "amount": {
+            "minor": 21400,
+            "currency": "USD"
+          },
+          "cadence": null,
+          "lastSeen": "2026-11-10",
+          "entries": [
+            "a075"
+          ]
+        }
+      },
+      {
+        "figure": "subscriptions: Health plan",
+        "matches": false,
+        "differs": [],
+        "expected": null,
+        "got": {
+          "payee": "Health plan",
+          "amount": {
+            "minor": 14200,
+            "currency": "USD"
+          },
+          "cadence": "monthly",
+          "lastSeen": "2026-11-25",
+          "entries": [
+            "e48dd037157b4571",
+            "d37ac6131aee5d6c",
+            "7088b3429c7fac5a"
+          ]
+        }
+      },
+      {
+        "figure": "subscriptions: Kestrel Row Residential",
+        "matches": false,
+        "differs": [],
+        "expected": null,
+        "got": {
+          "payee": "Kestrel Row Residential",
+          "amount": {
+            "minor": 215000,
+            "currency": "USD"
+          },
+          "cadence": "monthly",
+          "lastSeen": "2026-11-01",
+          "entries": [
+            "a001",
+            "a008",
+            "a015"
+          ]
+        }
+      },
+      {
+        "figure": "subscriptions: Larkvale Mobile",
+        "matches": false,
+        "differs": [],
+        "expected": null,
+        "got": {
+          "payee": "Larkvale Mobile",
+          "amount": {
+            "minor": 5840,
+            "currency": "USD"
+          },
+          "cadence": "monthly",
+          "lastSeen": "2026-11-14",
+          "entries": [
+            "a004",
+            "a011",
+            "a018"
+          ]
+        }
+      },
+      {
+        "figure": "subscriptions: Nimbrel Fiber",
+        "matches": false,
+        "differs": [],
+        "expected": null,
+        "got": {
+          "payee": "Nimbrel Fiber",
+          "amount": {
+            "minor": 6500,
+            "currency": "USD"
+          },
+          "cadence": "monthly",
+          "lastSeen": "2026-11-28",
+          "entries": [
+            "a006",
+            "a013",
+            "700ef7df1d97525c",
+            "c3216a16901daef4",
+            "a021"
+          ]
+        }
+      },
+      {
+        "figure": "priceChanges: StreamHollow",
+        "matches": true,
+        "differs": [],
+        "expected": {
+          "payee": "StreamHollow",
+          "was": {
+            "minor": 1299,
+            "currency": "USD"
+          },
+          "now": {
+            "minor": 1599,
+            "currency": "USD"
+          },
+          "entries": [
+            "a073",
+            "a074"
+          ]
+        },
+        "got": {
+          "payee": "StreamHollow",
+          "was": {
+            "minor": 1299,
+            "currency": "USD"
+          },
+          "now": {
+            "minor": 1599,
+            "currency": "USD"
+          },
+          "entries": [
+            "a073",
+            "a074"
+          ]
+        }
+      },
+      {
+        "figure": "priceChanges: Nimbrel Fiber",
+        "matches": false,
+        "differs": [],
+        "expected": null,
+        "got": {
+          "payee": "Nimbrel Fiber",
+          "was": {
+            "minor": 500,
+            "currency": "USD"
+          },
+          "now": {
+            "minor": 6500,
+            "currency": "USD"
+          },
+          "entries": [
+            "c3216a16901daef4",
+            "a021"
+          ]
+        }
+      },
+      {
+        "figure": "bills: Copperwick Power",
+        "matches": true,
+        "differs": [],
+        "expected": {
+          "payee": "Copperwick Power",
+          "amount": {
+            "minor": 7333,
+            "currency": "USD"
+          },
+          "due": "2026-12-09",
+          "entries": [
+            "a028"
+          ]
+        },
+        "got": {
+          "payee": "COPPERWICK POWER",
+          "amount": {
+            "minor": 7333,
+            "currency": "USD"
+          },
+          "due": "2026-12-09",
+          "entries": [
+            "a028"
+          ]
+        }
+      },
+      {
+        "figure": "bills: Larkvale Mobile",
+        "matches": true,
+        "differs": [],
+        "expected": {
+          "payee": "Larkvale Mobile",
+          "amount": {
+            "minor": 5840,
+            "currency": "USD"
+          },
+          "due": "2026-12-14",
+          "entries": [
+            "a033"
+          ]
+        },
+        "got": {
+          "payee": "LARKVALE MOBILE",
+          "amount": {
+            "minor": 5840,
+            "currency": "USD"
+          },
+          "due": "2026-12-14",
+          "entries": [
+            "a033"
+          ]
+        }
+      },
+      {
+        "figure": "bills: Fernhollow Family Clinic",
+        "matches": true,
+        "differs": [],
+        "expected": {
+          "payee": "Fernhollow Family Clinic",
+          "amount": {
+            "minor": 14500,
+            "currency": "USD"
+          },
+          "due": "2026-12-15",
+          "entries": [
+            "a029"
+          ]
+        },
+        "got": {
+          "payee": "FERNHOLLOW FAMILY CLINIC",
+          "amount": {
+            "minor": 14500,
+            "currency": "USD"
+          },
+          "due": "2026-12-15",
+          "entries": [
+            "a029"
+          ]
+        }
+      },
+      {
+        "figure": "renewals: Bluefinch Mutual",
+        "matches": false,
+        "differs": [],
+        "expected": {
+          "payee": "Bluefinch Mutual",
+          "amount": {
+            "minor": 21400,
+            "currency": "USD"
+          },
+          "renews": "2026-12-20",
+          "entries": [
+            "a075"
+          ]
+        },
+        "got": null
+      },
+      {
+        "figure": "renewals: Kestrel Row Residential",
+        "matches": false,
+        "differs": [],
+        "expected": {
+          "payee": "Kestrel Row Residential",
+          "amount": {
+            "minor": 224000,
+            "currency": "USD"
+          },
+          "renews": "2027-01-01",
+          "entries": [
+            "a070"
+          ]
+        },
+        "got": null
+      },
+      {
+        "figure": "renewals: Fernhollow County Vehicle Licensing Office",
+        "matches": false,
+        "differs": [],
+        "expected": {
+          "payee": "Fernhollow County Vehicle Licensing Office",
+          "amount": {
+            "minor": 6800,
+            "currency": "USD"
+          },
+          "renews": "2027-01-31",
+          "entries": [
+            "a076"
+          ]
+        },
+        "got": null
+      },
+      {
+        "figure": "coverage",
+        "matches": false,
+        "differs": [
+          "dropped",
+          "kept"
+        ],
+        "expected": {
+          "read": 40,
+          "failed": 0,
+          "kept": 87,
+          "dropped": 0
+        },
+        "got": {
+          "read": 40,
+          "failed": 0,
+          "kept": 97,
+          "dropped": 4
+        }
+      }
+    ]
+  }
+}

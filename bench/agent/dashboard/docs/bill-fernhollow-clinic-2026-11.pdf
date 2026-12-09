@@ -1,0 +1,49 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>
+endobj
+5 0 obj
+<< /Length 632 >>
+stream
+BT
+/F1 9 Tf
+12 TL
+40 752 Td
+(FERNHOLLOW FAMILY CLINIC) Tj
+T* (Patient statement) Tj
+T* (Statement date: November 16, 2026) Tj
+T* (Patient: Mara Okafor | Account: FFC-208113) Tj
+T* (Insurance: Meridale Health Plan, member MHP-4471902) Tj
+T* (Date of service | Description | Charge) Tj
+T* (10/21/2026 | Office visit, established patient | $245.00) Tj
+T* (10/21/2026 | Basic metabolic panel \(lab\) | $96.00) Tj
+T* (Total charges: $341.00) Tj
+T* (Insurance payments: -$196.00) Tj
+T* (Amount due from patient: $145.00) Tj
+T* (Please pay by December 15, 2026.) Tj
+T* (Pay online, by phone at 555-0185, or by cheque to the clinic.) Tj
+ET
+endstream
+endobj
+xref
+0 6
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000115 00000 n 
+0000000241 00000 n 
+0000000336 00000 n 
+trailer
+<< /Size 6 /Root 1 0 R >>
+startxref
+1018
+%%EOF

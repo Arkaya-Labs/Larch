@@ -3370,6 +3370,7 @@ dependencies = [
  "base64",
  "chrono",
  "clap",
+ "encoding_rs",
  "find-msvc-tools",
  "fs2",
  "getrandom 0.3.4",

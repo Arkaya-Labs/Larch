@@ -17,10 +17,10 @@ use std::{
 
 use larch::{
     EngineError, Finish, GenParams, Larch, SessionOptions,
-    api::{Grammar, json_schema_regex},
+    api::{Grammar, GrammarError, json_schema_regex},
 };
 use rusqlite::{Connection, params};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use crate::runtime::inference::SeatAdmission;
@@ -397,6 +397,13 @@ impl std::error::Error for FactsError {}
 /// brackets around it do not matter. A `[` inside text that a failed parse already read starts no
 /// list, and the error is the one of the parse that read furthest.
 pub fn parse_facts(text: &str, finish: Finish) -> Result<Vec<Fact>, FactsError> {
+    parse_list(text, matches!(finish, Finish::Length))
+}
+
+/// `parse_facts` for a list of any `T`, the same way: `[]` alone is nothing found, else the first
+/// non-empty JSON list of `T` that starts at a `[`. `cut` says the reply ended at `max_tokens`,
+/// which is then the error when no list parses.
+pub(crate) fn parse_list<T: DeserializeOwned>(text: &str, cut: bool) -> Result<Vec<T>, FactsError> {
     if text.trim() == "[]" {
         return Ok(Vec::new());
     }
@@ -408,13 +415,13 @@ pub fn parse_facts(text: &str, finish: Finish) -> Result<Vec<Fact>, FactsError> 
             continue;
         }
         let mut de = serde_json::Deserializer::from_str(&text[at..]);
-        match Vec::<Fact>::deserialize(&mut de) {
+        match Vec::<T>::deserialize(&mut de) {
             Ok(list) if !list.is_empty() => return Ok(list),
             Ok(_) => empty = true,
             Err(e) => failed = Some((at + stopped_at(&text[at..], &e), e)),
         }
     }
-    if matches!(finish, Finish::Length) {
+    if cut {
         return Err(FactsError::Cut);
     }
     let e = match failed {
@@ -424,7 +431,7 @@ pub fn parse_facts(text: &str, finish: Finish) -> Result<Vec<Fact>, FactsError> 
             "an empty list is the reply [] alone, with no fence, words or blank around or in it",
         ),
         // No list at all: the parser says what it found instead.
-        None => serde_json::from_str::<Vec<Fact>>(text)
+        None => serde_json::from_str::<Vec<T>>(text)
             .err()
             .unwrap_or_else(|| serde::de::Error::custom("no list")),
     };
@@ -442,14 +449,20 @@ pub fn facts_grammar() -> Grammar {
         "required": ["line", "claim"],
         "additionalProperties": false
     });
-    let fact = json_schema_regex(&fact).expect("the fact's schema has a regex");
+    list_grammar(&fact).expect("the fact's schema has a regex")
+}
+
+/// `[]` alone, or a list of what the JSON schema `item` describes: the grammar `parse_list`
+/// always reads.
+pub(crate) fn list_grammar(item: &Value) -> Result<Grammar, GrammarError> {
+    let item = json_schema_regex(item)?;
     // The engine's JSON whitespace (`grammar::WS`), but none in an empty list, which
-    // `parse_facts` takes only as `[]`.
+    // `parse_list` takes only as `[]`.
     let ws = r"(?: |\n {0,16})?";
-    Grammar {
+    Ok(Grammar {
         trigger: None,
-        pattern: format!(r"\[(?:\]|{ws}{fact}(?:{ws},{ws}{fact})*{ws}\])"),
-    }
+        pattern: format!(r"\[(?:\]|{ws}{item}(?:{ws},{ws}{item})*{ws}\])"),
+    })
 }
 
 /// The byte of `text` where the parse that gave `e` stopped.
@@ -666,6 +679,14 @@ pub struct Gathered {
     /// `.md` and `.txt` files over `MAX_FILE_BYTES`, which are not read (counted in `skipped`
     /// too): the notes name them.
     pub oversized: Vec<PathBuf>,
+    /// The other documents listed and not read this time (counted in `skipped` too): past
+    /// `MAX_FILES` or the PDFs one call reads, stopped, or a read error. They are there, so a
+    /// reader that keeps what it read of a folder keeps theirs.
+    pub passed: Vec<PathBuf>,
+    /// The first document listed and not read because `MAX_FILES` were, relative to the folder
+    /// asked about: where a later gather of the folder may start (`gather_from`), so a folder of
+    /// more is read whole over several.
+    pub next: Option<PathBuf>,
     /// For each PDF read, the line each of its pages starts on, from the first page's 1:
     /// what turns a citation's line into its page (`Gathered::page`).
     pub pages: BTreeMap<PathBuf, Vec<u32>>,
@@ -674,9 +695,14 @@ pub struct Gathered {
 impl Gathered {
     /// The page, from 1, that `line` of `file` is on, for a PDF whose pages are known.
     pub fn page(&self, file: &Path, line: u32) -> Option<usize> {
-        let starts = self.pages.get(file)?;
-        Some(starts.partition_point(|&s| s <= line).max(1))
+        Some(page_of(self.pages.get(file)?, line))
     }
+}
+
+/// The page, from 1, that `line` is on, for a text whose pages start on the lines `starts`
+/// (`page_lines`).
+pub(crate) fn page_of(starts: &[u32], line: u32) -> usize {
+    starts.partition_point(|&s| s <= line).max(1)
 }
 
 /// The line each page of `text` starts on, counted from 1 as `split` counts, for a text with a
@@ -743,7 +769,20 @@ pub fn with_pages(markdown: &str, facts: &Facts, g: &Gathered) -> String {
 /// an error. The walk stops after `MAX_ENTRIES` entries, and `stopped` says so.
 pub fn gather(ctx: &ToolCtx, folder: &str) -> Result<Gathered, ToolError> {
     let mut pdfs = MAX_PDFS;
-    gather_until(ctx, folder, &AtomicBool::default(), &mut pdfs)
+    gather_until(ctx, folder, &AtomicBool::default(), &mut pdfs, None)
+}
+
+/// `gather` on `folder`, which starts at `start` (a `Gathered::next`), or past where it would be,
+/// and goes round to the documents before it; `stop` ends each PDF's extraction as in
+/// `gather_in`.
+pub fn gather_from(
+    ctx: &ToolCtx,
+    folder: &str,
+    stop: &AtomicBool,
+    start: Option<&Path>,
+) -> Result<Gathered, ToolError> {
+    let mut pdfs = MAX_PDFS;
+    gather_until(ctx, folder, stop, &mut pdfs, start)
 }
 
 /// `gather` on `folder`, or with none on every folder and file attached, each folder's paths
@@ -756,8 +795,8 @@ pub fn gather_in(
 ) -> Result<Gathered, ToolError> {
     let mut pdfs = MAX_PDFS;
     let all = match (folder, ctx.allowed.as_slice()) {
-        (Some(folder), _) => return gather_until(ctx, folder, stop, &mut pdfs),
-        (None, [] | [_]) => return gather_until(ctx, &first(ctx), stop, &mut pdfs),
+        (Some(folder), _) => return gather_until(ctx, folder, stop, &mut pdfs, None),
+        (None, [] | [_]) => return gather_until(ctx, &first(ctx), stop, &mut pdfs, None),
         (None, all) => all,
     };
     let mut merged = Gathered {
@@ -766,7 +805,7 @@ pub fn gather_in(
     };
     for attached in all {
         let shown = attached.to_string_lossy();
-        let g = match gather_until(ctx, &shown, stop, &mut pdfs) {
+        let g = match gather_until(ctx, &shown, stop, &mut pdfs, None) {
             Ok(g) => g,
             Err(_) => {
                 merged.unlisted.push(attached.clone());
@@ -793,6 +832,7 @@ pub fn gather_in(
         merged.stopped |= g.stopped;
         merged.others.extend(g.others);
         merged.blank.extend(g.blank.into_iter().map(at));
+        merged.passed.extend(g.passed.into_iter().map(at));
     }
     Ok(merged)
 }
@@ -803,15 +843,22 @@ pub(crate) fn first(ctx: &ToolCtx) -> String {
     first.unwrap_or(".").into()
 }
 
-/// `gather`, which extracts at most `pdfs` PDFs and counts them off, and ends an extraction
-/// once `stop` is set.
+/// `gather`, which extracts at most `pdfs` PDFs and counts them off, ends an extraction once
+/// `stop` is set, and starts at `start` (`gather_from`).
 fn gather_until(
     ctx: &ToolCtx,
     folder: &str,
     stop: &AtomicBool,
     pdfs: &mut usize,
+    start: Option<&Path>,
 ) -> Result<Gathered, ToolError> {
-    let (root, found, mut gathered) = listed(ctx, folder)?;
+    let (root, mut found, mut gathered) = listed(ctx, folder)?;
+    // The walk lists each folder's names sorted, before and after its subfolders' as their names
+    // fall, which is the order `Path` compares in.
+    if let Some(start) = start {
+        let at = found.partition_point(|p| p.as_path() < start);
+        found.rotate_left(at);
+    }
     let (bases, data) = scope(ctx, &root);
     let data = data.as_deref();
     for rel in found {
@@ -826,11 +873,16 @@ fn gather_until(
             }
             None => {
                 gathered.skipped += 1;
+                if gathered.files >= MAX_FILES && gathered.next.is_none() {
+                    gathered.next = Some(rel.clone());
+                }
                 let path = root.join(&rel);
                 if extension(&path).is_some_and(|e| e != ".pdf")
                     && fs::metadata(&path).is_ok_and(|m| m.len() > MAX_FILE_BYTES)
                 {
                     gathered.oversized.push(rel);
+                } else {
+                    gathered.passed.push(rel);
                 }
                 continue;
             }
@@ -1583,7 +1635,7 @@ const STOP_WORDS: &[&str] = &[
 ];
 
 /// A date in a claim: month (1 to 12), day, and year when it is written.
-type Date = (i64, i64, Option<i64>);
+pub(crate) type Date = (i64, i64, Option<i64>);
 
 /// The pairs of `cited` (indices, the first one lower) whose facts disagree: from different
 /// files, their claims share three or more words beyond the stop words and numbers, their lines
@@ -1618,7 +1670,7 @@ pub fn conflicts(cited: &[Cited]) -> Vec<(usize, usize)> {
 }
 
 /// Whether two dates are one day: the same month and day, and the same year when both say one.
-fn same_date(a: &Date, b: &Date) -> bool {
+pub(crate) fn same_date(a: &Date, b: &Date) -> bool {
     a.0 == b.0 && a.1 == b.1 && (a.2.is_none() || b.2.is_none() || a.2 == b.2)
 }
 
@@ -1723,7 +1775,7 @@ fn scaled(digits: &str, after: &str) -> String {
 /// The dates in the claim: a day before or after a month's name, with the year after them when
 /// there is one ("3 November 2026", "November 3, 2026", "22 Oct").
 // ponytail: no 2026-11-03 or 11/03 dates; read them when claims write dates so
-fn dates(claim: &str) -> Vec<Date> {
+pub(crate) fn dates(claim: &str) -> Vec<Date> {
     let tokens: Vec<String> = claim
         .split(|c: char| !c.is_alphanumeric())
         .filter(|t| !t.is_empty())

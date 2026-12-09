@@ -12,6 +12,7 @@ is a preview.
 | Item | What's there |
 |---|---|
 | **Home** | Start a chat, see what needs your approval, pick up the last chat, and check GPU memory |
+| **Dashboard** | A month of your money from the statements, bills, receipts and mail you add, each figure with the lines it came from. See [Dashboard](dashboard.md) |
 | **Chats** | Every saved chat. Search, rename, pin or archive them |
 | **Tasks** | Jobs that run on their own, on a schedule or when something happens. Describe one in words and Larch drafts the steps |
 | **Models** | The models you have, new ones to download, and what fits on this computer |
@@ -100,7 +101,8 @@ On macOS use `Cmd` where this table says `Ctrl`.
 | `Ctrl L` | Go to the message box |
 | `Enter` / `Shift Enter` | Send / new line |
 | `Ctrl .` | Stop the reply |
-| `Ctrl 1`, `Ctrl 2`, `Ctrl 3` | Home, Chats, Models |
+| `Ctrl 1` … `Ctrl 5` | Home, Chats, Tasks, Models, Tools |
+| `Ctrl 6` | Dashboard |
 | `Ctrl ,` | Settings |
 | `Esc` | Close a popover or dialog |
 | `Ctrl Q` | Quit |
