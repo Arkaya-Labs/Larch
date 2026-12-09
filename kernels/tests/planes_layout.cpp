@@ -103,7 +103,7 @@ int main() {
           // One f16 ulp of the larger magnitude: 2^(exponent - 10), subnormals 2^-24.
           const float a = std::fmax(std::fabs(mine), std::fabs(want));
           int ex;
-          std::frexp(a, &ex);
+          static_cast<void>(std::frexp(a, &ex));  // MSVC marks frexp [[nodiscard]]
           const float ulp = std::ldexp(1.0f, ex - 11 < -24 ? -24 : ex - 11);
           if (!exact && std::fabs(mine - want) <= ulp) {
             ++off_by_ulp;

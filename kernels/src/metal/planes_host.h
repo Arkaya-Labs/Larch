@@ -154,7 +154,7 @@ inline float round_half(float v) {
   if (!std::isfinite(v) || v == 0.0f) return v;
   const float a = std::fabs(v);
   int e;
-  std::frexp(a, &e);  // a = m 2^e, m in [0.5, 1)
+  static_cast<void>(std::frexp(a, &e));  // a = m 2^e, m in [0.5, 1); MSVC marks frexp [[nodiscard]]
   const int ulp_exp = e - 11 < -24 ? -24 : e - 11;  // 11 significant bits, subnormals at 2^-24
   const float q = std::ldexp(std::nearbyint(std::ldexp(a, -ulp_exp)), ulp_exp);
   const float r = q > 65504.0f ? INFINITY : q;
