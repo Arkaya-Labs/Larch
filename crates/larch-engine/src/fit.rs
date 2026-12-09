@@ -178,16 +178,15 @@ pub(crate) fn page_store_bytes(
 /// keeps 4 %: a 15 % plan's margin (11 % more, 2.1 GB of the 24 GB M5's 19.06 GB) only moved as many
 /// more bytes of experts to the CPU, the same RAM in all, and cost decode a layer per 381 MB on m18.
 /// Raise it if a load at 4 % shows memory pressure level 2 where llama.cpp's same load does not.
+/// A load the loader rewrote into planes (`Model::expert_planes`) counts as mapped after the load:
+/// its copy holds the file's bytes, and Splash keeps max(2 %, 1 GiB) under the working set for the
+/// same load (8 Dec, M5 24 GB, q36, 4 chats with the drafter: 1,762 KV blocks against 1,440
+/// native). Raise it if a planes load shows memory pressure level 2 where the mapped one does not.
 fn headroom(before: &DeviceProps, c: &ModelConfig, mapped: bool) -> u64 {
     let unified = before.backend == Backend::Cpu || before.flags & DeviceProps::CAP_UNIFIED != 0;
     // Inkling 2 is an MoE too, and Metal wraps its file as the transformer's.
     let moe = c.arch == Arch::Qwen3Moe || c.arch.hybrid_moe() || c.arch == Arch::Inkling2Loop;
-    // A planes load (larch_model::planes_wanted) uploads the routed experts rewritten, so it is not mapped, but its
-    // bytes equal the file's and Splash keeps max(2 %, 1 GiB) under the working set for the same load: it keeps the
-    // mapped margin. Measured 8 Dec (M5 24 GB, q36, 4 chats with the drafter): 1,762 KV blocks against 1,440 native.
-    // ponytail: raise it if a planes load shows memory pressure level 2 where the mapped one does not.
-    let planes = larch_model::planes_wanted(before, c.arch);
-    if unified && before.backend == Backend::Metal && moe && (mapped || planes) {
+    if unified && before.backend == Backend::Metal && moe && mapped {
         before.vram_total / 25
     } else if unified && before.backend != Backend::Cpu && moe {
         before.vram_total / 20 * 3

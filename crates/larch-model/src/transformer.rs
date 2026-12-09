@@ -1067,6 +1067,8 @@ pub struct Transformer {
     hi: Vec<(Buffer, u64)>,
     /// `weights` (and `hi`) wrap the file map ([`Model::file_mapped`]); false for an upload.
     file_mapped: bool,
+    /// The upload rewrote the routed experts into planes ([`Model::expert_planes`]).
+    expert_planes: bool,
     /// Float matrices as f16, which gemm takes (GGUFs keep them f32): the MoE routers, the shared
     /// experts' gates and Gated DeltaNet's alpha and beta where they are not quantized.
     // ponytail: routers rounded to f16 (gemm's weight dtype); add an f32 router GEMV if qwen3moe
@@ -2072,6 +2074,7 @@ impl Transformer {
             _ => None,
         };
         let file_mapped = mapped.is_some();
+        let expert_planes = !planes_spans.is_empty();
         let base = if file_mapped { g.data_offset } else { 0 };
         // What the weights buffer leaves out, by data-section offset: the host experts and, on an
         // upload, the side-only floats (the side buffer reads them from the file), a host
@@ -2954,6 +2957,7 @@ impl Transformer {
             weights,
             hi,
             file_mapped,
+            expert_planes,
             cold_tables,
             stream_tables,
             side,
@@ -4559,6 +4563,10 @@ impl Model for Transformer {
 
     fn file_mapped(&self) -> bool {
         self.file_mapped
+    }
+
+    fn expert_planes(&self) -> bool {
+        self.expert_planes
     }
 
     fn records_routes(&self) -> bool {
@@ -6424,6 +6432,10 @@ mod tests {
             let mapped = m.weights.bytes() == bytes.len() as u64;
             assert_eq!(mapped, metal, "{arch:?}: mapped exactly on Metal");
             assert_eq!(m.file_mapped(), metal, "{arch:?}: reports its map");
+            assert!(
+                !m.expert_planes(),
+                "{arch:?}: a mapped or CPU load keeps its experts native"
+            );
 
             let mut ws = vec![
                 ("token_embd.weight".to_string(), m.tok_embd),

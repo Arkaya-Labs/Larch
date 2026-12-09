@@ -1803,9 +1803,10 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
             let (last, t) = (count as usize == experts.len(), t.get());
             // As the engine's fit after the load (`weights_mapped`): on Metal, a planned map that
             // fell back to an upload (the wraps failed) keeps the owned headroom, and the
-            // shortfall moves host layers instead of refusing the load after it.
+            // shortfall moves host layers instead of refusing the load after it. A planes load
+            // keeps the mapped margin (`fit::headroom`), only where the loader took planes.
             let metal = before.backend == larch_kernels::Backend::Metal;
-            let mapped = mapped && (!metal || m.file_mapped());
+            let mapped = mapped && (!metal || m.file_mapped() || m.expert_planes());
             let left = scratch_after_load(t.scratch, mtp_weights);
             let covers = covers(count, load_check_need(before.backend, hybrid_moe, tried, 0));
             let stream = pool_checked(covers, last, m.stream_pool_want().0, pool.get());

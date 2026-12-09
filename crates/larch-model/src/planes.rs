@@ -133,20 +133,30 @@ pub fn repack(span: &Span, buf: &mut [u8]) -> Result<(), KError> {
 
 /// [`repack`] of `buf`'s whole tiles split across up to the machine's cores, each thread its own tiles,
 /// so the bytes are [`repack`]'s. The load runs it on every piece of a span (64 MB at most): on one thread
-/// the q36 planes load took ~31 s against ~5 s mapped (8 Dec, M5 24 GB).
+/// the q36 planes load took ~31 s against ~5 s mapped (8 Dec, M5 24 GB). A part whose thread the OS
+/// cannot start (`Builder::spawn_scoped`'s error, where `Scope::spawn` panics) is repacked on this
+/// thread after the others finish.
 pub fn repack_threads(span: &Span, buf: &mut [u8]) -> Result<(), KError> {
     let tiles = buf.len() as u64 / span.tile;
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()) as u64;
     if threads <= 1 || tiles <= 1 {
         return repack(span, buf);
     }
-    let per = tiles.div_ceil(threads.min(tiles)) * span.tile;
+    let per = (tiles.div_ceil(threads.min(tiles)) * span.tile) as usize;
+    let mut left = Vec::new();
     std::thread::scope(|sc| {
-        let parts: Vec<_> = (buf.chunks_mut(per as usize))
-            .map(|part| sc.spawn(move || repack(span, part)))
-            .collect();
+        let mut parts = Vec::new();
+        for (i, part) in buf.chunks_mut(per).enumerate() {
+            match std::thread::Builder::new().spawn_scoped(sc, move || repack(span, part)) {
+                Ok(h) => parts.push(h),
+                Err(_) => left.push(i),
+            }
+        }
         (parts.into_iter()).try_for_each(|h| h.join().unwrap_or(Err(KError::Launch)))
-    })
+    })?;
+    (buf.chunks_mut(per).enumerate())
+        .filter(|(i, _)| left.contains(i))
+        .try_for_each(|(_, part)| repack(span, part))
 }
 
 /// The next piece of an upload of data-section bytes `[from, end)` at `at`, read `chunk` bytes at a

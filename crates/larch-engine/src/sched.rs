@@ -655,10 +655,15 @@ pub(crate) struct Req {
     pub(crate) sampling: SamplingParams,
     class: Class,
     pub(crate) rng: ChaCha8Rng,
-    /// The key of its keyed sampling noise ([`crate::sample::keyed`]), which a sampled request
-    /// draws by where checks may be trees: its seed's (else its id's), on a stream apart from
-    /// `rng`'s draws.
+    /// The key of its keyed sampling noise ([`crate::sample::keyed`]), which a sampled
+    /// [`Self::keyed`] request draws by: its seed's (else its id's), on a stream apart from `rng`'s
+    /// draws.
     pub(crate) noise_key: u64,
+    /// Draws its sampled tokens by keyed noise, not `rng`: set when it is queued, from whether
+    /// checks may be trees then ([`Scheduler::trees`]), and kept, so a later fallback to chain
+    /// checks changes how its guesses are checked but never how it samples. Trees check only such
+    /// requests.
+    pub(crate) keyed: bool,
     pub(crate) grammar: Option<Live>,
     cancel: Arc<AtomicBool>,
     pub(crate) completion: Arc<Mutex<Completion>>,
@@ -895,6 +900,7 @@ impl Req {
                 k.set_stream(1);
                 k.next_u64()
             },
+            keyed: false,
             grammar,
             cancel,
             completion: Arc::new(Mutex::new(Completion::new(events, span))),
@@ -1292,6 +1298,7 @@ pub(crate) struct Scheduler {
     /// the trees checked: greedy requests', then sampled ones' (a sampled row is kept less often).
     pub(crate) odds: [Odds; 2],
     /// Whether checks may be draft trees ([`tree_checks`]): false once the backend refused one.
+    /// A request queued while it is true samples by keyed noise to its end ([`Req::keyed`]).
     pub(crate) trees: bool,
     /// Whether the proposal board runs ([`guess_board`]).
     pub(crate) board: bool,
@@ -2373,6 +2380,7 @@ impl Scheduler {
             r.class == Class::Background && self.prefix.is_pin(r.namespace, &r.seq.tokens);
         r.completion.lock().unwrap_or_else(|e| e.into_inner()).arm = self.arm;
         r.hits = Hits::from_prior(self.accept.acceptance());
+        r.keyed = self.trees;
         self.waiting.push_back(r.id);
         self.reqs.insert(r.id, r);
     }
@@ -3744,7 +3752,8 @@ impl Scheduler {
         // As `propose`: a seeded sampled request takes no guesses from other requests' outputs.
         let replayable = r.sampling.seed.is_some() && r.sampling.temperature > 0.0;
         let history = d.is_none() && replayable && self.drafter.uses_history();
-        if !self.trees || r.sampling.repeat_penalty != 1.0 || history {
+        let sampled = r.sampling.temperature > 0.0;
+        if !self.trees || (sampled && !r.keyed) || r.sampling.repeat_penalty != 1.0 || history {
             return None;
         }
         let (draft, tree, odds) = (&mut self.draft, &mut self.draft_tree, &mut self.draft_odds);
@@ -3752,7 +3761,7 @@ impl Scheduler {
         tree.clear();
         odds.clear();
         self.draft_conf.clear();
-        let sampled = usize::from(r.sampling.temperature > 0.0);
+        let sampled = usize::from(sampled);
         let (ns, tokens) = (r.seq.namespace, &r.seq.tokens);
         let model = &self.odds[sampled].model;
         let started = std::time::Instant::now();

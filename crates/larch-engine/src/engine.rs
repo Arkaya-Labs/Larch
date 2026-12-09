@@ -1035,11 +1035,12 @@ pub(crate) fn kv_dtype(s: &Stream, want: DType, c: &ModelConfig) -> Result<DType
     }
 }
 
-/// The plan's `mapped` (`fit::headroom`): on Metal the weights the file's wrap (`file_mapped`),
-/// with or without expert layers in host memory (`fit::host_layers_mapped`); elsewhere no expert
-/// layer in host memory (`host_layers`, None for a load without that ledger). A Metal load whose
-/// wraps failed, or whose host embedding's table had no tensor on one side, uploaded a copy, which
-/// the OS cannot drop as it can a file's pages: it takes the copied weights' headroom.
+/// The plan's `mapped` (`fit::headroom`): on Metal the weights the file's wrap (`file_mapped`), or
+/// the routed experts the loader rewrote into planes (`Model::expert_planes`), with or without
+/// expert layers in host memory (`fit::host_layers_mapped`); elsewhere no expert layer in host
+/// memory (`host_layers`, None for a load without that ledger). A Metal load whose wraps failed,
+/// or whose host embedding's table had no tensor on one side, uploaded a copy, which the OS cannot
+/// drop as it can a file's pages: it takes the copied weights' headroom.
 fn weights_mapped(
     backend: larch_kernels::Backend,
     host_layers: Option<u32>,
@@ -2113,7 +2114,10 @@ impl Loaded {
             weights
                 .as_ref()
                 .map(|w| w.host_layers.load(Ordering::Relaxed)),
-            partial.model.as_ref().is_some_and(|m| m.file_mapped()),
+            partial
+                .model
+                .as_ref()
+                .is_some_and(|m| m.file_mapped() || m.expert_planes()),
         );
         let (stream_want, stream_rows) = partial
             .model
@@ -6597,8 +6601,6 @@ impl Engine {
         let mut scores = scores.iter();
         sampled.clear();
         let mut stopped = None;
-        // Where checks may be trees, a sampled request draws every token by keyed noise.
-        let keyed_noise = self.sched.trees;
         for (i, l) in rows.iter().enumerate() {
             let row = Row {
                 vals: &vals[i * c..][..c],
@@ -6666,7 +6668,9 @@ impl Engine {
                             Some(_) => r.seq.n_kv + r.path.len() - 1,
                             None => l.pos,
                         };
-                        let mut t = match keyed_noise && r.sampling.temperature > 0.0 {
+                        // A request queued while checks could be trees draws by keyed noise to
+                        // its end, whatever a later tree fallback does (`Req::keyed`).
+                        let mut t = match r.keyed && r.sampling.temperature > 0.0 {
                             true => keyed(&row, &r.sampling, top_n, ban, r.noise_key, at as u64),
                             false => check(&row, &r.sampling, top_n, ban, guess, &mut r.rng),
                         };
@@ -14600,6 +14604,48 @@ mod tests {
                 let (out, t) = go(dflash2);
                 same(&out, &plain);
                 assert!(t.tree_rounds > 0, "{arch:?}: {t:?}");
+            }
+        }
+
+        /// A tree fallback mid-run (a model that refuses a tree clears `sched.trees`): requests
+        /// already admitted keep drawing by keyed noise, so their sampled output, seeded and not,
+        /// stays the keyed run's while every later check is a chain.
+        #[test]
+        fn a_tree_fallback_leaves_each_request_keyed() {
+            for (arch, seed) in [(Arch::Llama, 0), (Arch::Qwen35, 2), (Arch::Qwen35Moe, 3)] {
+                let reqs: Vec<Request> = (prompts(seed).into_iter().enumerate())
+                    .map(|(i, mut r)| {
+                        r.sampling = SamplingParams {
+                            temperature: 0.7,
+                            top_p: 0.95,
+                            top_k: 40,
+                            repeat_penalty: 1.0,
+                            seed: (i % 2 == 0).then_some(i as u64),
+                        };
+                        r
+                    })
+                    .collect();
+                let (mut e, h) = engine(arch, 0, Box::new(PromptLookup), 0, false);
+                e.sched.trees = true;
+                let hs: Vec<_> = reqs.iter().map(|r| h.submit(r.clone()).unwrap()).collect();
+                let keyed = drive(&mut e, &hs);
+                let oracle = Box::new(TreeOracle(refs(&reqs, &keyed)));
+                let (mut e, h) = engine(arch, 7, oracle, 0, false);
+                (e.sched.trees, e.sched.tree_min) = (true, 7);
+                let hs: Vec<_> = reqs.iter().map(|r| h.submit(r.clone()).unwrap()).collect();
+                for _ in 0..64 {
+                    if e.sched.tot.tree_rounds > 0 {
+                        break;
+                    }
+                    assert!(e.turn().unwrap());
+                }
+                let rounds = e.sched.tot.tree_rounds;
+                assert!(rounds > 0, "{arch:?}");
+                // As begin_tree_check's or end_check's Unsupported: chains from now on.
+                e.sched.trees = false;
+                let out = drive(&mut e, &hs);
+                same(&out, &keyed);
+                assert_eq!(e.sched.tot.tree_rounds, rounds, "{arch:?}");
             }
         }
 

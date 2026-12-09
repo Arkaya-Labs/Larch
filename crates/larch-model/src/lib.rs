@@ -31,7 +31,6 @@ pub use dflash::{Ask, DflashDrafter, DraftCache, DraftShape, DraftTree, Proposal
 pub use experts::Histogram;
 pub use fake::FakeModel;
 pub use inkling::{Inkling, InklingCfg};
-pub use planes::wanted as planes_wanted;
 pub use tokcheck::{TokcheckError, tokcheck};
 pub use tokenizer::{Detokenizer, INKLING_TAGS, Tokenizer};
 pub use transformer::{
@@ -353,6 +352,12 @@ pub trait Model: Send {
     /// Whether its weights are the device's wrap of the model file, clean pages the OS can drop
     /// and read again, rather than a copy (an upload); false for a model that copied them.
     fn file_mapped(&self) -> bool {
+        false
+    }
+
+    /// Whether the load rewrote its routed experts into planes (`planes::wanted`, when the loader
+    /// took it): an upload of the file's own bytes, which keeps a mapped load's memory margin.
+    fn expert_planes(&self) -> bool {
         false
     }
 

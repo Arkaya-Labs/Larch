@@ -753,6 +753,9 @@ fn host_layers_keep_the_metal_map() {
                 let s = Stream::new(&dev).unwrap();
                 let model = Transformer::load_placed(&path, &dev, &s, ROWS, place).unwrap();
                 let mapped = model.file_mapped();
+                // Host layers keep the experts native, so the fit after the load takes an upload's
+                // margin, not a planes load's.
+                assert!(!model.expert_planes(), "{arch:?}: host layers load planes");
                 let mut run = Run::on(s, model, &dev, 2);
                 let toks = tokens(6, 3);
                 let mut out = run.sequence(0, &toks[..3], 3);
