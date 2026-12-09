@@ -1274,6 +1274,7 @@ fn how<'a>(sources: &'a [Source], today: &str) -> Recall<'a> {
         sources,
         hits: 5,
         today: day(today).unwrap(),
+        links: false,
     }
 }
 
@@ -1920,4 +1921,224 @@ fn two_updates_undo_newest_first_and_the_oldest_waits() {
     assert_eq!(text(), "The desk is 4 feet wide");
     larch_agent::memory::undo(data, &r0).unwrap();
     assert!(list(data).unwrap().is_empty());
+}
+
+#[test]
+fn links_put_first_the_lines_a_role_names() {
+    let dir = tempfile::tempdir().unwrap();
+    for text in [
+        "My sister Ines lives at 4 Rua das Flores, Porto",
+        "Ines was born on 14 March 1991",
+        "The bins go out on Tuesday night",
+    ] {
+        remember(dir.path(), text, "user", "agent").unwrap();
+    }
+    let question = "When is my sister's birthday?";
+    let born = |hits: &[larch_agent::memory::Hit]| hits.iter().any(|h| h.snippet.contains("born"));
+    let off = recall_with(dir.path(), question, how(&AUTO, "2024-07-26")).unwrap();
+    assert!(!born(&off), "the words alone do not find it: {off:?}");
+    let on = Recall {
+        links: true,
+        ..how(&AUTO, "2024-07-26")
+    };
+    let on = recall_with(dir.path(), question, on).unwrap();
+    assert!(born(&on), "{on:?}");
+}
+
+#[test]
+fn links_give_the_last_place_to_the_line_a_found_name_leads_to() {
+    let dir = tempfile::tempdir().unwrap();
+    for text in [
+        "Tomasz Nowak repaired the boiler on 18 June",
+        "Tomasz Nowak's number is 07700 900417",
+        "The boiler pressure should sit at 1.5 bar",
+        "The boiler service is due every October",
+        "The old boiler was put in during 2009",
+        "Bleed the radiators before the boiler service",
+    ] {
+        remember(dir.path(), text, "user", "agent").unwrap();
+    }
+    let question = "How do I contact whoever repaired the boiler?";
+    let number =
+        |hits: &[larch_agent::memory::Hit]| hits.iter().any(|h| h.snippet.contains("07700"));
+    let off = recall_with(dir.path(), question, how(&AUTO, "2024-07-26")).unwrap();
+    assert!(
+        !number(&off),
+        "no word of the question is on its line: {off:?}"
+    );
+    assert_eq!(off.len(), 5, "{off:?}");
+    let on = Recall {
+        links: true,
+        ..how(&AUTO, "2024-07-26")
+    };
+    let on = recall_with(dir.path(), question, on).unwrap();
+    assert!(number(&on), "{on:?}");
+    assert_eq!(on.len(), 5, "{on:?}");
+    assert_eq!(on[..4], off[..4], "only the last place changes: {on:?}");
+}
+
+#[test]
+fn links_keep_a_word_hit_and_list_facts_first_for_a_person_with_many_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let memory = dir.path().join("agent/memory");
+    std::fs::create_dir_all(memory.join("facts")).unwrap();
+    std::fs::create_dir_all(memory.join("daily")).unwrap();
+    for day in 1..=12 {
+        std::fs::write(
+            memory.join(format!("daily/2024-06-{day:02}.md")),
+            format!("- 19:00Z chat 1-1: read_file diary.txt: Dinner with Callum, note {day}\n"),
+        )
+        .unwrap();
+    }
+    for (slug, text) in [
+        (
+            "callum-halyard",
+            "The user's husband Callum works at Halyard.",
+        ),
+        (
+            "boston-flight",
+            "Flight BA117 to Boston leaves Friday at 18:40, booked for him.",
+        ),
+    ] {
+        std::fs::write(
+            memory.join(format!("facts/{slug}.md")),
+            format!("---\ntype: user\ncreated: 2024-06-20T09:00:05Z\nsource: chat 1\nconfidence: medium\n---\n{text}\n"),
+        )
+        .unwrap();
+    }
+    let on = || Recall {
+        links: true,
+        ..how(&AUTO, "2024-07-26")
+    };
+    let hits = recall_with(dir.path(), "What time is my husband's flight?", on()).unwrap();
+    let paths: Vec<&str> = hits.iter().map(|h| h.path.as_str()).collect();
+    assert!(
+        paths.contains(&"agent/memory/facts/boston-flight.md"),
+        "{paths:?}"
+    );
+    assert_eq!(
+        paths[0], "agent/memory/facts/callum-halyard.md",
+        "{paths:?}"
+    );
+    let hits = recall_with(dir.path(), "Tell me everything about my husband", on()).unwrap();
+    let paths: Vec<&str> = hits.iter().map(|h| h.path.as_str()).collect();
+    assert_eq!(
+        paths[0], "agent/memory/facts/callum-halyard.md",
+        "{paths:?}"
+    );
+    assert_eq!(
+        paths[1], "agent/memory/daily/2024-06-12.md",
+        "newest note first: {paths:?}"
+    );
+}
+
+#[test]
+fn a_captured_fact_takes_one_place_for_its_sentence_and_its_words() {
+    let dir = tempfile::tempdir().unwrap();
+    let facts = dir.path().join("agent/memory/facts");
+    std::fs::create_dir_all(&facts).unwrap();
+    std::fs::write(
+        facts.join("dev-leeds.md"),
+        "---\ntype: user\ncreated: 2024-05-02T09:00:05Z\nsource: chat 1\nconfidence: medium\n---\n\
+         The user's cousin Dev lives in Leeds.\nSaid: \"my cousin Dev lives up in Leeds\"\n",
+    )
+    .unwrap();
+    remember(dir.path(), "Dev works at Arup in Leeds", "user", "agent").unwrap();
+    for links in [false, true] {
+        let how = Recall {
+            links,
+            ..how(&AUTO, "2024-07-26")
+        };
+        let hits = recall_with(dir.path(), "cousin Dev Leeds", how).unwrap();
+        let paths: Vec<&str> = hits.iter().map(|h| h.path.as_str()).collect();
+        assert_eq!(paths.len(), 2, "links {links}: {paths:?}");
+        assert_ne!(paths[0], paths[1], "links {links}: {paths:?}");
+    }
+}
+
+#[test]
+fn each_line_of_a_fact_written_on_several_lines_is_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let facts = dir.path().join("agent/memory/facts");
+    std::fs::create_dir_all(&facts).unwrap();
+    std::fs::write(
+        facts.join("trip.md"),
+        "---\ntype: user\ncreated: 2024-05-02T09:00:05Z\nsource: chat 1\nconfidence: medium\n---\n\
+         The Lisbon trip flies out on 3 June.\nThe Lisbon hotel is Casa Alfama.\n",
+    )
+    .unwrap();
+    let hits = recall_with(dir.path(), "Lisbon", how(&AUTO, "2024-07-26")).unwrap();
+    let mut lines: Vec<u32> = hits.iter().map(|h| h.line).collect();
+    lines.sort_unstable();
+    assert_eq!(lines, [7, 8], "{hits:?}");
+    // A captured fact's sentence and Said line are one hit; a line added below them by hand is
+    // its own.
+    std::fs::write(
+        facts.join("trip.md"),
+        "---\ntype: user\ncreated: 2024-05-02T09:00:05Z\nsource: chat 1\nconfidence: medium\n---\n\
+         The Lisbon trip flies out on 3 June.\nSaid: \"Lisbon in June\"\n\
+         The Lisbon hotel is Casa Alfama.\n",
+    )
+    .unwrap();
+    let hits = recall_with(dir.path(), "Lisbon", how(&AUTO, "2024-07-26")).unwrap();
+    let lines: Vec<u32> = hits.iter().map(|h| h.line).collect();
+    assert_eq!(hits.len(), 2, "{hits:?}");
+    assert!(lines.contains(&9), "{hits:?}");
+    assert!(lines.contains(&7) != lines.contains(&8), "{hits:?}");
+}
+
+#[test]
+fn a_listing_longer_than_the_recall_budget_keeps_whole_lines_and_counts_the_rest() {
+    use larch_agent::audit::{Audit, AuditEvent};
+    let dir = tempfile::tempdir().unwrap();
+    let memory = dir.path().join("agent/memory");
+    fs::create_dir_all(memory.join("facts")).unwrap();
+    fs::create_dir_all(memory.join("daily")).unwrap();
+    // Long notes, as a pasted diary line makes them: twelve pass the tool's 4,000 bytes.
+    let filler = "the long walk home along the river and the market ".repeat(8);
+    for day in 1..=12 {
+        fs::write(
+            memory.join(format!("daily/2024-06-{day:02}.md")),
+            format!("- 19:00Z chat 1-1: read_file diary.txt: Dinner with Callum, {filler}{day}\n"),
+        )
+        .unwrap();
+    }
+    fs::write(
+        memory.join("facts/callum.md"),
+        "---\ntype: user\ncreated: 2024-06-20T09:00:05Z\nsource: chat 1\nconfidence: medium\n\
+         ---\nThe user's husband Callum works at Halyard.\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("agent/config.toml"),
+        "memory_links = true\nrecall_hits = 10\n",
+    )
+    .unwrap();
+    let ctx = ToolCtx {
+        allowed: Vec::new(),
+        data_dir: dir.path().to_path_buf(),
+        source: "test".into(),
+    };
+    let registry = Registry::builtin();
+    let out = larch_agent::tool::run(
+        registry.get("recall").unwrap(),
+        &json!({"query": "Tell me everything about my husband"}),
+        &ctx,
+        &Audit::new(dir.path()),
+        AuditEvent::default(),
+    )
+    .unwrap();
+    assert!(out.len() <= 4000, "{}", out.len());
+    let (array, tail) = out.split_once('\n').expect(&out);
+    let hits: Vec<Value> = serde_json::from_str(array).unwrap();
+    assert!(!hits.is_empty() && hits.len() < 10, "{out}");
+    assert_eq!(hits[0]["path"], "agent/memory/facts/callum.md");
+    for h in &hits[1..] {
+        assert!(h["snippet"].as_str().unwrap().contains(&filler), "{h}");
+    }
+    let omitted = 10 - hits.len();
+    assert_eq!(
+        tail,
+        format!("... {omitted} more lines did not fit; recall a narrower question for them")
+    );
 }

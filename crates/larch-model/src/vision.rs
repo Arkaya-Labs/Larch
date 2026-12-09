@@ -476,7 +476,7 @@ pub(crate) fn clip_eps(g: &Gguf) -> Result<f32, LoadError> {
 
 /// llama.cpp's Pillow-exact separable resample (bicubic, a = -0.5; 22-bit fixed point; the horizontal
 /// pass stored as u8 before the vertical one).
-fn resize(src: &Rgb, w: u32, h: u32) -> Rgb {
+pub(crate) fn resize(src: &Rgb, w: u32, h: u32) -> Rgb {
     const BITS: u32 = 22;
     let clip8 = |v: i32| (v >> BITS).clamp(0, 255) as u8;
     let filter = |x: f64| {

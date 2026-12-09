@@ -86,8 +86,8 @@ method, the commands and the raw data are in
 - AMD GPUs are a preview and the installer doesn't offer them.
 - Prefill (reading a long prompt) is slower than llama.cpp's when many requests arrive at once.
 - On a single chat, Ollama returns the first token sooner.
-- Architectures other than Llama, Mistral and Qwen don't load. Gemma, Phi, DeepSeek and gpt-oss are
-  not supported.
+- Architectures other than Llama, Mistral, Qwen and Inkling 2 (on a Mac or the CPU) don't load.
+  Gemma, Phi, DeepSeek and gpt-oss are not supported.
 
 ## Documentation
 

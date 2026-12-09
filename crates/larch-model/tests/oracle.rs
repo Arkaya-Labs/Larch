@@ -994,6 +994,11 @@ fn model_prefill_matches_llama_cpp() {
             let host = HostRows {
                 context: &context_rows(&all, start..end, model.context_tokens()),
                 pooled: &pooled,
+                block_table: &[],
+                table_width: 0,
+                decode_lens: &[],
+                prefill_q_start: &[],
+                prefill_q_len: &[],
             };
             model.host_rows(&s, &host).unwrap();
             model

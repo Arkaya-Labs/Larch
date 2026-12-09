@@ -833,6 +833,7 @@ mod tests {
         let plan = ExpertPlan {
             resident: vec![vec![0]; tiny::LAYERS as usize],
             dynamic: false,
+            store: false,
         };
         let split = Transformer::load_cached_mtp(&path, &dev, &s, 8, &plan).unwrap();
         std::fs::remove_file(&path).unwrap();
@@ -880,6 +881,7 @@ mod tests {
         let plan = ExpertPlan {
             resident,
             dynamic: false,
+            store: false,
         };
         let mut t = Transformer::load_cached_mtp(&path, &dev, &s, 8, &plan).unwrap();
         let start = Histogram::uniform(0, tiny::LAYERS, tiny::EXPERTS);

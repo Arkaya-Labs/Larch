@@ -35,6 +35,7 @@ use larch::{
 use larch_model::{
     ModelConfig,
     gguf::{self, Gguf, ModelFile, TensorInfo, Value},
+    projector::ProjectorConfig,
 };
 use larch_records::{
     Authority, HealthState, KnobReply, KnobRequest, REGISTRY, Read, ReadFrom, Record, RevertTarget,
@@ -148,6 +149,23 @@ fn no_vision(why: Option<&str>) -> String {
         None => larch_agent::NO_VISION.into(),
     }
 }
+/// The window a load asks for. Set in settings.json (`set`), that one, which then stays what it is.
+/// Else the largest the memory holds, up to the model's own (as `larch serve`'s): the weights are
+/// placed for the default context, and the load grows it with what is left. Helpers still run
+/// several at once, seated by their own size (`SeatAdmission::of`), and a long chat compacts
+/// later. The memory is read once, as the model loads: other programs that take memory later
+/// leave the window as it is, and the engine then moves a waiting chat's KV to disk where it
+/// can. With code mode on (`coding`) it keeps the default: code mode's reviewer and experts count
+/// a whole window each, which a grown window turns off (`load_grown` in larch-agent says when
+/// that changes).
+fn window(opts: &mut LoadOptions, set: Option<u32>, coding: bool) {
+    match set {
+        Some(n) => opts.max_context = n,
+        None if !coding => opts.context_floor = Some(opts.max_context),
+        None => {}
+    }
+}
+
 /// Code mode runs its tests and commands only through the sandbox, which Linux, macOS and Windows
 /// have. It is built only with the test-only `code-mode` feature: it scores below the plain model
 /// on Polyglot (14/30 vs 17/30, 15 Nov) and waits on a redo, so no release build can turn it on.
@@ -292,6 +310,10 @@ struct Inner {
     /// `"code_mode"` in settings.json (default off), read once at start: a change in a chat with a
     /// folder starts a code run only with it on, on an OS with the sandbox (`Inner::coding_on`).
     code_mode: bool,
+    /// `"max_context"` in settings.json, read once at start: the window every load asks for, which
+    /// then stays what it is (8192 keeps the window the app had before it grew to what the memory
+    /// holds). Unset, the window grows ([`window`]).
+    max_context: Option<u32>,
     /// Worktrees of an earlier run of the app that the sweep at start could not remove; the
     /// next code run's chat is told once.
     orphans: Mutex<Vec<String>>,
@@ -753,6 +775,9 @@ impl App {
                 libraries: Mutex::new(libraries),
                 web: Arc::new(AtomicBool::new(tasks_web(&file))),
                 code_mode: settings["code_mode"].as_bool().unwrap_or_default(),
+                max_context: (settings["max_context"].as_u64())
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|&n| n > 0),
                 orphans,
                 tasks: Mutex::default(),
                 projector_errors: Mutex::default(),
@@ -1131,6 +1156,7 @@ impl App {
         // A chat the pool is short of (an idle one, or a helper that gives way) moves its KV to
         // disk instead of losing it, and its next turn goes on from there.
         larch::set_kv_spill(&mut opts, Some(self.inner.data.as_path()));
+        window(&mut opts, self.inner.max_context, self.inner.coding_on());
         // A vision projector beside the model loads with it (the engine makes room for a few
         // images); one that will not (a backend without the vision ops, a device without the room)
         // leaves the model to load alone, as it did before projectors were looked for, and the app
@@ -2335,6 +2361,9 @@ impl Inner {
         let mut json = serde_json::json!({ "libraries": added, "tasks_web": tasks_web });
         if self.code_mode {
             json["code_mode"] = true.into();
+        }
+        if let Some(n) = self.max_context {
+            json["max_context"] = n.into();
         }
         write_synced(&settings, &temp, json.to_string().as_bytes())
     }
@@ -3559,12 +3588,11 @@ fn read_image(file: &Path) -> Result<Vec<u8>, String> {
 /// The vision projector beside the model at `model`: the `mmproj*.gguf` in its folder that
 /// [`pick_projector`] pairs with it, or the folder's one projector beside its one model when that
 /// projector's name names no model (`mmproj-model-f16.gguf`, as some repos ship it). Only a projector
-/// larch reads by its header (InternVL's or Qwen3-VL's), and only where the backend has the vision
-/// ops (not Metal).
+/// larch reads by its header (InternVL's, Qwen3-VL's or Inkling 2's); on a Mac only Inkling 2's, the
+/// one whose image gate has run on Metal (InternVL's and Qwen's encoders have not been checked there).
+// ponytail: Metal has every op InternVL's and Qwen's encoders use; widen this once their image gates
+// (vision.rs's and qwen_vision.rs's) pass on a Mac.
 fn mmproj_beside(model: &Path) -> Option<PathBuf> {
-    if cfg!(target_os = "macos") {
-        return None;
-    }
     let base = model.file_name()?.to_str()?;
     let (projectors, models) = ggufs_beside(model);
     let names = || projectors.iter().filter_map(|p| p.file_name()?.to_str());
@@ -3578,7 +3606,11 @@ fn mmproj_beside(model: &Path) -> Option<PathBuf> {
     let path = projectors
         .iter()
         .find(|p| p.file_name() == Some(name.as_ref()))?;
-    vision_projector(path).then(|| path.clone())
+    let here =
+        |c: ProjectorConfig| !cfg!(target_os = "macos") || matches!(c, ProjectorConfig::Inkling(_));
+    vision_projector(path)
+        .filter(|&c| here(c))
+        .map(|_| path.clone())
 }
 
 /// The projectors that may go with the model at `model`: those in its folder, then, for a model in
@@ -3701,20 +3733,17 @@ pub(crate) fn pick_projector<'a>(
         .or_else(|| usable.first().copied().filter(|_| any))
 }
 
-/// Whether the GGUF at `path` is a projector with keys larch can use, by its header.
-fn vision_projector(path: &Path) -> bool {
-    let read = || {
-        let file = File::open(path).ok()?;
-        let len = file.metadata().ok()?.len();
-        Some(reads_images(&Gguf::read(BufReader::new(file), len).ok()?))
-    };
-    read().unwrap_or(false)
+/// The geometry of the projector at `path`, by its header, when it has keys larch can use.
+fn vision_projector(path: &Path) -> Option<ProjectorConfig> {
+    let file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    ProjectorConfig::from_gguf(&Gguf::read(BufReader::new(file), len).ok()?).ok()
 }
 
-/// Whether the GGUF header `g` is a vision projector larch loads (InternVL's or Qwen3-VL's, which
-/// Qwen 3.5's mmproj is).
+/// Whether the GGUF header `g` is a vision projector larch loads (InternVL's, Qwen3-VL's, which
+/// Qwen 3.5's mmproj is, or Inkling 2's).
 pub(crate) fn reads_images(g: &Gguf) -> bool {
-    larch_model::projector::ProjectorConfig::from_gguf(g).is_ok()
+    ProjectorConfig::from_gguf(g).is_ok()
 }
 
 /// The header parses as a model larch runs and the file holds its first layer: an MTP draft file
@@ -3728,16 +3757,24 @@ fn runnable(g: &Gguf) -> bool {
         && known_types(g.tensors.iter().filter(|t| trunk(t)))
 }
 
-/// Whether the main pass loads a tensor: not one of the MTP layers past the trunk
+/// Whether the main pass loads a tensor as stored: not one of the MTP layers past the trunk
 /// (`blk.{n_layers}` on, `nextn_predict_layers`), whose bf16 routers the MTP drafter converts
-/// itself (bartowski's Qwen3.5 GGUFs carry two).
+/// itself (bartowski's Qwen3.5 GGUFs carry two), nor an Inkling 2 bf16 float, which its loader
+/// widens (every one but the embedding, the head and the experts, which it reads as stored).
 fn trunk(g: &Gguf) -> impl Fn(&TensorInfo) -> bool + use<> {
-    let n = ModelConfig::from_gguf(g).map_or(u32::MAX, |c| c.n_layers);
+    let c = ModelConfig::from_gguf(g);
+    let n = c.as_ref().map_or(u32::MAX, |c| c.n_layers);
+    let inkling = c.is_ok_and(|c| c.arch == larch_model::Arch::Inkling2Loop);
     move |t| {
-        t.name
-            .strip_prefix("blk.")
-            .and_then(|r| r.split('.').next()?.parse::<u32>().ok())
-            .is_none_or(|i| i < n)
+        let widened = inkling
+            && t.ggml_type == gguf::BF16
+            && !matches!(t.name.as_str(), "token_embd.weight" | "output.weight")
+            && !t.name.ends_with("_exps.weight");
+        !widened
+            && t.name
+                .strip_prefix("blk.")
+                .and_then(|r| r.split('.').next()?.parse::<u32>().ok())
+                .is_none_or(|i| i < n)
     }
 }
 
@@ -3754,23 +3791,27 @@ fn loads(t: &TensorInfo) -> bool {
 
 /// Whether the engine built for `backend` loads tensor `t`'s type: Q2_K only as routed experts
 /// (`larch repack`'s) and only where CUDA or the CPU runs them; no GPU has a Q2_K kernel for the
-/// other matrices, and Metal and HIP refuse Q2_K at load (`no_weights`). bf16 only where the
-/// loader copies it ([`gguf::loads_bf16`]).
+/// other matrices, and Metal and HIP refuse Q2_K at load (`no_weights`). NVFP4 on the CPU and Metal,
+/// which decode it (CUDA refuses it at load, `no_weights`). bf16 only where the loader copies it
+/// ([`gguf::loads_bf16`]).
 fn loads_on(t: &TensorInfo, backend: &str) -> bool {
     let bf16 = t.ggml_type == gguf::BF16 && gguf::loads_bf16(&t.name);
-    bf16 || gguf::dtype(t.ggml_type).is_ok_and(|d| {
-        d != larch_kernels::DType::Q2K
-            || (t.name.ends_with("_exps.weight") && matches!(backend, "cuda" | "cpu"))
+    bf16 || gguf::dtype(t.ggml_type).is_ok_and(|d| match d {
+        larch_kernels::DType::Q2K => {
+            t.name.ends_with("_exps.weight") && matches!(backend, "cuda" | "cpu")
+        }
+        larch_kernels::DType::Nvfp4 => matches!(backend, "cpu" | "metal"),
+        _ => true,
     })
 }
 
 /// GGML's type names, by id; "" for retired ids.
 #[rustfmt::skip]
-const GGML_NAMES: [&str; 40] = [
+const GGML_NAMES: [&str; 41] = [
     "F32", "F16", "Q4_0", "Q4_1", "", "", "Q5_0", "Q5_1", "Q8_0", "Q8_1", "Q2_K", "Q3_K", "Q4_K",
     "Q5_K", "Q6_K", "Q8_K", "IQ2_XXS", "IQ2_XS", "IQ3_XXS", "IQ1_S", "IQ4_NL", "IQ3_S", "IQ2_S",
     "IQ4_XS", "I8", "I16", "I32", "I64", "F64", "IQ1_M", "BF16", "", "", "", "TQ1_0", "TQ2_0", "",
-    "", "", "MXFP4",
+    "", "", "MXFP4", "NVFP4",
 ];
 
 /// The tensor types among `tensors` the engine cannot load, by GGML name, each once in id order;
@@ -4032,6 +4073,25 @@ fn chat_helper(h: &larch_agent::workers::Helper) -> ChatHelper {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// settings.json's `max_context` is the window a load asks for and keeps; unset, the window
+    /// grows from the default, except with code mode on.
+    #[test]
+    fn the_window_setting_keeps_the_window_it_names() {
+        let at = |set, coding| {
+            let mut opts = LoadOptions::new("m.gguf".into(), larch_kernels::CPU);
+            let default = opts.max_context;
+            window(&mut opts, set, coding);
+            (opts.max_context, opts.context_floor, default)
+        };
+        let (ctx, floor, _) = at(Some(8192), false);
+        assert_eq!((ctx, floor), (8192, None));
+        assert_eq!(at(Some(4096), true).0, 4096);
+        let (ctx, floor, default) = at(None, false);
+        assert_eq!((ctx, floor), (default, Some(default)));
+        let (ctx, floor, default) = at(None, true);
+        assert_eq!((ctx, floor), (default, None));
+    }
 
     #[test]
     fn task_api_creates_the_service_data_directory() {
@@ -4361,6 +4421,28 @@ mod tests {
         if !cfg!(target_os = "macos") {
             assert_eq!(paired, Some(dir.join("mmproj-F16.gguf")));
         }
+    }
+
+    /// Inkling 2's projector reads images by its header and pairs by unsloth's generic name, on a
+    /// Mac too: its image gate has run on Metal.
+    #[test]
+    fn inkling_projector_pairs_on_every_platform() {
+        use larch_model::tiny::Projector;
+        assert!(reads_images(
+            &Gguf::parse(&Projector::inkling(32, 1).gguf()).unwrap()
+        ));
+        let dir = std::env::temp_dir().join(format!("larch-inkling-pair-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let model = dir.join("Inkling-2-Mini-UD-Q4_K_M.gguf");
+        fs::write(&model, b"GGUF").unwrap();
+        fs::write(
+            dir.join("mmproj-F16.gguf"),
+            Projector::inkling(32, 1).gguf(),
+        )
+        .unwrap();
+        let paired = mmproj_beside(&model);
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(paired, Some(dir.join("mmproj-F16.gguf")));
     }
 
     #[test]

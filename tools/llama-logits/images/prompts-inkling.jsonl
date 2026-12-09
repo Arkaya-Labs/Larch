@@ -1,0 +1,110 @@
+{"messages": [{"role": "user", "content": "<__media__>\nWhat colour is the disc?"}, {"role": "assistant", "content": "The disc is red."}], "images": ["red.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nHow many squares are there?"}, {"role": "assistant", "content": "There are three squares."}], "images": ["three.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nWhat word is written?"}, {"role": "assistant", "content": "TIGER."}], "images": ["word.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nDescribe the picture in one sentence."}, {"role": "assistant", "content": "A yellow sun shines over a green field under a blue sky."}], "images": ["wide.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nWhat colour is the square in the middle?"}, {"role": "assistant", "content": "It is black."}], "images": ["alpha.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nWhat shape is in the picture?"}, {"role": "assistant", "content": "A circle."}], "images": ["red.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nWhat colour are the squares?"}, {"role": "assistant", "content": "They are blue."}], "images": ["three.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nRead the text in the image."}, {"role": "assistant", "content": "The text says TIGER."}], "images": ["word.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nWhat colour is the sky?"}, {"role": "assistant", "content": "Blue."}], "images": ["wide.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\n<__media__>\nWhat is different between the two images?"}, {"role": "assistant", "content": "The first shows one thing and the second shows another."}], "images": ["red.png", "three.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nDescribe the image."}, {"role": "assistant", "content": "A red circle on a white background."}], "images": ["red.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nDescribe the image."}, {"role": "assistant", "content": "Three blue squares in a row on white."}], "images": ["three.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nWhat colour is the text?"}, {"role": "assistant", "content": "Black."}], "images": ["word.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nIs there a sun?"}, {"role": "assistant", "content": "Yes, a yellow sun in the upper right."}], "images": ["wide.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nDescribe the image."}, {"role": "assistant", "content": "A black square inside a green frame."}], "images": ["alpha.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nIs the background dark?"}, {"role": "assistant", "content": "No, the background is white."}], "images": ["red.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nAre the squares the same size?"}, {"role": "assistant", "content": "Yes, they are the same size."}], "images": ["three.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nHow many letters are in the word?"}, {"role": "assistant", "content": "Five letters."}], "images": ["word.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nWhat is at the bottom?"}, {"role": "assistant", "content": "A green field."}], "images": ["wide.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\n<__media__>\nWhat is different between the two images?"}, {"role": "assistant", "content": "The first shows one thing and the second shows another."}], "images": ["three.png", "word.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nWhat is in the center?"}, {"role": "assistant", "content": "A red disc."}], "images": ["red.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nCount the shapes."}, {"role": "assistant", "content": "Three."}], "images": ["three.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nIs the word an animal?"}, {"role": "assistant", "content": "Yes, a tiger is an animal."}], "images": ["word.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nWhat time of day might it be?"}, {"role": "assistant", "content": "It looks like daytime."}], "images": ["wide.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nIs there a hole?"}, {"role": "assistant", "content": "There is a dark square in the middle."}], "images": ["alpha.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nWhat colour is the disc?"}, {"role": "assistant", "content": "The disc is red."}], "images": ["red.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nHow many squares are there?"}, {"role": "assistant", "content": "There are three squares."}], "images": ["three.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nWhat word is written?"}, {"role": "assistant", "content": "TIGER."}], "images": ["word.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nDescribe the picture in one sentence."}, {"role": "assistant", "content": "A yellow sun shines over a green field under a blue sky."}], "images": ["wide.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\n<__media__>\nWhat is different between the two images?"}, {"role": "assistant", "content": "The first shows one thing and the second shows another."}], "images": ["word.png", "wide.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nWhat shape is in the picture?"}, {"role": "assistant", "content": "A circle."}], "images": ["red.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nWhat colour are the squares?"}, {"role": "assistant", "content": "They are blue."}], "images": ["three.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nRead the text in the image."}, {"role": "assistant", "content": "The text says TIGER."}], "images": ["word.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nWhat colour is the sky?"}, {"role": "assistant", "content": "Blue."}], "images": ["wide.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nWhat colour is the border?"}, {"role": "assistant", "content": "Green."}], "images": ["alpha.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nDescribe the image."}, {"role": "assistant", "content": "A red circle on a white background."}], "images": ["red.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nDescribe the image."}, {"role": "assistant", "content": "Three blue squares in a row on white."}], "images": ["three.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nWhat colour is the text?"}, {"role": "assistant", "content": "Black."}], "images": ["word.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nIs there a sun?"}, {"role": "assistant", "content": "Yes, a yellow sun in the upper right."}], "images": ["wide.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\n<__media__>\nWhat is different between the two images?"}, {"role": "assistant", "content": "The first shows one thing and the second shows another."}], "images": ["wide.png", "alpha.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nIs the background dark?"}, {"role": "assistant", "content": "No, the background is white."}], "images": ["red.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nAre the squares the same size?"}, {"role": "assistant", "content": "Yes, they are the same size."}], "images": ["three.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nHow many letters are in the word?"}, {"role": "assistant", "content": "Five letters."}], "images": ["word.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nWhat is at the bottom?"}, {"role": "assistant", "content": "A green field."}], "images": ["wide.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nHow many colours are there?"}, {"role": "assistant", "content": "Two colours."}], "images": ["alpha.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nWhat is in the center?"}, {"role": "assistant", "content": "A red disc."}], "images": ["red.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nCount the shapes."}, {"role": "assistant", "content": "Three."}], "images": ["three.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nIs the word an animal?"}, {"role": "assistant", "content": "Yes, a tiger is an animal."}], "images": ["word.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nWhat time of day might it be?"}, {"role": "assistant", "content": "It looks like daytime."}], "images": ["wide.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\n<__media__>\nWhat is different between the two images?"}, {"role": "assistant", "content": "The first shows one thing and the second shows another."}], "images": ["alpha.png", "red.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nWhat colour is the disc?"}, {"role": "assistant", "content": "The disc is red."}], "images": ["red.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nHow many squares are there?"}, {"role": "assistant", "content": "There are three squares."}], "images": ["three.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nWhat word is written?"}, {"role": "assistant", "content": "TIGER."}], "images": ["word.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nDescribe the picture in one sentence."}, {"role": "assistant", "content": "A yellow sun shines over a green field under a blue sky."}], "images": ["wide.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nWhat colour is the square in the middle?"}, {"role": "assistant", "content": "It is black."}], "images": ["alpha.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nWhat shape is in the picture?"}, {"role": "assistant", "content": "A circle."}], "images": ["red.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nWhat colour are the squares?"}, {"role": "assistant", "content": "They are blue."}], "images": ["three.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nRead the text in the image."}, {"role": "assistant", "content": "The text says TIGER."}], "images": ["word.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nWhat colour is the sky?"}, {"role": "assistant", "content": "Blue."}], "images": ["wide.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\n<__media__>\nWhat is different between the two images?"}, {"role": "assistant", "content": "The first shows one thing and the second shows another."}], "images": ["red.png", "three.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nDescribe the image."}, {"role": "assistant", "content": "A red circle on a white background."}], "images": ["red.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nDescribe the image."}, {"role": "assistant", "content": "Three blue squares in a row on white."}], "images": ["three.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nWhat colour is the text?"}, {"role": "assistant", "content": "Black."}], "images": ["word.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nIs there a sun?"}, {"role": "assistant", "content": "Yes, a yellow sun in the upper right."}], "images": ["wide.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nDescribe the image."}, {"role": "assistant", "content": "A black square inside a green frame."}], "images": ["alpha.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nIs the background dark?"}, {"role": "assistant", "content": "No, the background is white."}], "images": ["red.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nAre the squares the same size?"}, {"role": "assistant", "content": "Yes, they are the same size."}], "images": ["three.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nHow many letters are in the word?"}, {"role": "assistant", "content": "Five letters."}], "images": ["word.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nWhat is at the bottom?"}, {"role": "assistant", "content": "A green field."}], "images": ["wide.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\n<__media__>\nWhat is different between the two images?"}, {"role": "assistant", "content": "The first shows one thing and the second shows another."}], "images": ["three.png", "word.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nWhat is in the center?"}, {"role": "assistant", "content": "A red disc."}], "images": ["red.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nCount the shapes."}, {"role": "assistant", "content": "Three."}], "images": ["three.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nIs the word an animal?"}, {"role": "assistant", "content": "Yes, a tiger is an animal."}], "images": ["word.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nWhat time of day might it be?"}, {"role": "assistant", "content": "It looks like daytime."}], "images": ["wide.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nIs there a hole?"}, {"role": "assistant", "content": "There is a dark square in the middle."}], "images": ["alpha.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nWhat colour is the disc?"}, {"role": "assistant", "content": "The disc is red."}], "images": ["red.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nHow many squares are there?"}, {"role": "assistant", "content": "There are three squares."}], "images": ["three.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nWhat word is written?"}, {"role": "assistant", "content": "TIGER."}], "images": ["word.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nDescribe the picture in one sentence."}, {"role": "assistant", "content": "A yellow sun shines over a green field under a blue sky."}], "images": ["wide.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\n<__media__>\nWhat is different between the two images?"}, {"role": "assistant", "content": "The first shows one thing and the second shows another."}], "images": ["word.png", "wide.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nWhat shape is in the picture?"}, {"role": "assistant", "content": "A circle."}], "images": ["red.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nWhat colour are the squares?"}, {"role": "assistant", "content": "They are blue."}], "images": ["three.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nRead the text in the image."}, {"role": "assistant", "content": "The text says TIGER."}], "images": ["word.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nWhat colour is the sky?"}, {"role": "assistant", "content": "Blue."}], "images": ["wide.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nWhat colour is the border?"}, {"role": "assistant", "content": "Green."}], "images": ["alpha.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nDescribe the image."}, {"role": "assistant", "content": "A red circle on a white background."}], "images": ["red.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nDescribe the image."}, {"role": "assistant", "content": "Three blue squares in a row on white."}], "images": ["three.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nWhat colour is the text?"}, {"role": "assistant", "content": "Black."}], "images": ["word.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nIs there a sun?"}, {"role": "assistant", "content": "Yes, a yellow sun in the upper right."}], "images": ["wide.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\n<__media__>\nWhat is different between the two images?"}, {"role": "assistant", "content": "The first shows one thing and the second shows another."}], "images": ["wide.png", "alpha.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nIs the background dark?"}, {"role": "assistant", "content": "No, the background is white."}], "images": ["red.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nAre the squares the same size?"}, {"role": "assistant", "content": "Yes, they are the same size."}], "images": ["three.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nHow many letters are in the word?"}, {"role": "assistant", "content": "Five letters."}], "images": ["word.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nWhat is at the bottom?"}, {"role": "assistant", "content": "A green field."}], "images": ["wide.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nHow many colours are there?"}, {"role": "assistant", "content": "Two colours."}], "images": ["alpha.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nWhat is in the center?"}, {"role": "assistant", "content": "A red disc."}], "images": ["red.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nCount the shapes."}, {"role": "assistant", "content": "Three."}], "images": ["three.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nIs the word an animal?"}, {"role": "assistant", "content": "Yes, a tiger is an animal."}], "images": ["word.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nWhat time of day might it be?"}, {"role": "assistant", "content": "It looks like daytime."}], "images": ["wide.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\n<__media__>\nWhat is different between the two images?"}, {"role": "assistant", "content": "The first shows one thing and the second shows another."}], "images": ["alpha.png", "red.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nWhat colour is the barn?"}, {"role": "assistant", "content": "The barn is red."}], "images": ["photo.jpg"]}
+{"messages": [{"role": "user", "content": "<__media__>\nDescribe the picture in one sentence."}, {"role": "assistant", "content": "A red barn stands in a green field under a blue sky."}], "images": ["photo.jpg"]}
+{"messages": [{"role": "user", "content": "<__media__>\nWhat word is written?"}, {"role": "assistant", "content": "ZEBRA."}], "images": ["progressive.jpg"]}
+{"messages": [{"role": "user", "content": "<__media__>\nHow many letters does the word have?"}, {"role": "assistant", "content": "Five."}], "images": ["progressive.jpg"]}
+{"messages": [{"role": "user", "content": "<__media__>\nWhat word is written?"}, {"role": "assistant", "content": "UP."}], "images": ["exif6.jpg.oracle.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nWhat colour is the bar under the word?"}, {"role": "assistant", "content": "Blue."}], "images": ["exif6.jpg.oracle.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nHow many triangles are there?"}, {"role": "assistant", "content": "There are three triangles."}], "images": ["lossless.webp.oracle.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nWhat colour are the triangles?"}, {"role": "assistant", "content": "Green."}], "images": ["lossless.webp.oracle.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nWhat colour is the disc?"}, {"role": "assistant", "content": "The disc is yellow."}], "images": ["transparent.gif.oracle.png"]}
+{"messages": [{"role": "user", "content": "<__media__>\nWhat shape is shown?"}, {"role": "assistant", "content": "A disc."}], "images": ["transparent.gif.oracle.png"]}

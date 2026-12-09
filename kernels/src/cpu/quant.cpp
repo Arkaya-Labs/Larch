@@ -24,6 +24,7 @@ type_info info(larch_dtype t) {
     case LARCH_FP8_E4M3: return {1, 1};
     case LARCH_Q3_K: return {256, 110};
     case LARCH_Q2_K: return {256, 84};
+    case LARCH_NVFP4: return {64, 36};
   }
   throw bad_arg("unknown dtype " + std::to_string(int(t)));
 }
@@ -76,6 +77,18 @@ void i8_group(larch_dtype t, const uint8_t* row, int64_t g, int8_t* q, float* s,
         q[l] = int8_t(((u < 2 ? ql[l] & 0xF : ql[l] >> 4) | ((b[128 + 32 * n + l] >> (2 * u)) & 3) << 4) - 32);
       s[0] = half(b + 208) * float(int8_t(b[192 + 2 * (g % 8)]));
       s[1] = half(b + 208) * float(int8_t(b[193 + 2 * (g % 8)]));
+      return;
+    }
+    case LARCH_Q3_K: {  // elements 32 (g % 8).. of block g / 8: bits 2 u of qs[32 n..] and bit 4 n + u of hmask, n, u
+      // the group's half and quarter; scales 2 (g % 8) and + 1
+      const uint8_t* b = row + g / 8 * 110;
+      const int n = int(g % 8) / 4, u = int(g % 4);
+      for (int l = 0; l < 32; ++l)
+        q[l] = int8_t(((b[32 + 32 * n + l] >> (2 * u)) & 3) - (b[l] >> (4 * n + u) & 1 ? 0 : 4));
+      int sc[16];
+      scales_q3_k(b, sc);
+      s[0] = half(b + 108) * float(sc[2 * (g % 8)]);
+      s[1] = half(b + 108) * float(sc[2 * (g % 8) + 1]);
       return;
     }
     case LARCH_Q8_0: {  // block g: d, then 32 int8 codes
@@ -208,6 +221,26 @@ static void q6_k(const uint8_t* b, float* y) {
   }
 }
 
+// ggml_ue4m3_to_fp32: an unsigned E4M3 scale at half its value (kvalues_mxfp4 hold twice the E2M1 values).
+static float ue4m3(uint8_t x) {
+  if (x == 0 || x == 0x7F) return 0.0f;
+  const int e = (x >> 3) & 0xF, m = x & 7;
+  const float raw = e == 0 ? std::ldexp(float(m), -9) : std::ldexp(1.0f + float(m) / 8.0f, e - 7);
+  return raw * 0.5f;
+}
+
+static void nvfp4(const uint8_t* b, float* y) {
+  static constexpr int8_t values[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+  for (int s = 0; s < 4; ++s) {
+    const float d = ue4m3(b[s]);
+    const uint8_t* q = b + 4 + 8 * s;
+    for (int j = 0; j < 8; ++j) {
+      y[16 * s + j] = float(values[q[j] & 0xF]) * d;
+      y[16 * s + j + 8] = float(values[q[j] >> 4]) * d;
+    }
+  }
+}
+
 void to_f32(larch_dtype t, const uint8_t* src, int64_t n, float* dst) {
   void (*block)(const uint8_t*, float*) = nullptr;
   switch (t) {
@@ -230,6 +263,7 @@ void to_f32(larch_dtype t, const uint8_t* src, int64_t n, float* dst) {
     case LARCH_Q6_K: block = q6_k; break;
     case LARCH_Q3_K: block = q3_k; break;
     case LARCH_Q2_K: block = q2_k; break;
+    case LARCH_NVFP4: block = nvfp4; break;
   }
   const type_info ti = info(t);
   for (int64_t i = 0; i < n / ti.block; ++i) block(src + i * ti.bytes, dst + i * ti.block);
