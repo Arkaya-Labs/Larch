@@ -50,6 +50,7 @@ struct stream : larch_stream {
   int shared_mem_per_block = 0;  // device default, cached outside capture
   int image_arch = 0;  // __CUDA_ARCH__ of the code it runs (arch::cuda_image), e.g. 860: what sm_80 routes need
   uint32_t quant_i8_tiles[6] = {};  // per format from Q4_K: supported query tile sizes, configured once per stream
+  uint32_t quant_i8_id = 0;  // bit T: mmvq_id_i8's grouped tile launches at dtype T (quant_i8_init)
   uint8_t* capture_scratch = nullptr;  // shared by graphs on this uniquely identified stream
   mutable uint64_t capture_used = 0;
   bool capturing = false;
@@ -203,6 +204,8 @@ larch_status quant_gemm_i8(larch_stream*, const larch_tensor*, const larch_tenso
                             const larch_tensor*);
 larch_status quant_gemm_i8_split(larch_stream*, const larch_tensor*, const larch_tensor*, const larch_tensor*,
                                   const larch_tensor*);
+larch_status mmvq_id_i8(larch_stream*, const larch_tensor*, const larch_tensor*, const larch_tensor*,
+                         const larch_tensor*, const larch_tensor*, const larch_tensor*, const larch_tensor*);
 larch_status dequant(larch_stream*, const larch_tensor*, const larch_tensor*);
 larch_status mmvq_id(larch_stream*, const larch_tensor*, const larch_tensor*, const larch_tensor*,
                       const larch_tensor*, const larch_tensor*, const larch_tensor*);

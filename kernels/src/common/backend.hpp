@@ -255,6 +255,11 @@ struct vv_ops {
                                     const larch_tensor* located, const larch_tensor* block_table,
                                     const larch_tensor* q_start_pos, const larch_tensor* lens, uint32_t block,
                                     uint32_t top_blocks, float scale, const larch_tensor* out) = nullptr;
+  // ABI 10.
+  larch_status (*mmvq_id_i8)(larch_stream*, const larch_tensor* w_hot, const larch_tensor* w_cold_or_null,
+                              const larch_tensor* table_or_null, const larch_tensor* x_f16,
+                              const larch_tensor* ids_i32, const larch_tensor* weights_or_null,
+                              const larch_tensor* out) = nullptr;
 };
 
 // The debug op's entry (dispatch.cpp): INVALID_ARG for a null handle or while the stream captures,

@@ -1303,10 +1303,10 @@ impl Transformer {
         let (slots, cold) = (l.slots() as u64, (reads.len() as u64).max(1));
         let mixed = |p: usize| -> Result<Experts, KError> {
             let r = &l.regions[p];
-            Ok(Experts::Mixed {
+            Ok(Experts {
                 hot: self.t(r.w(r.at, slots))?,
-                cold: self.t(r.w(temp[p], cold))?,
-                table,
+                cold: Some((self.t(r.w(temp[p], cold))?, table)),
+                i8: self.quant_i8,
             })
         };
         let experts = [mixed(0)?, mixed(1)?, mixed(2)?];

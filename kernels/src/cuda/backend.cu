@@ -711,6 +711,9 @@ static const vv_ops table = {
     .qsa_write = cuda::qsa_write,
     .qsa_pool = cuda::qsa_pool,
     .qsa_attn = cuda::qsa_attn,
+#if !defined(__HIP_PLATFORM_AMD__)
+    .mmvq_id_i8 = cuda::mmvq_id_i8,
+#endif
 };
 
 const vv_ops* vv_cuda_ops() { return &table; }

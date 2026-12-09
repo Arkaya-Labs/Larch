@@ -79,6 +79,18 @@ void i8_group(larch_dtype t, const uint8_t* row, int64_t g, int8_t* q, float* s,
       s[1] = half(b + 208) * float(int8_t(b[193 + 2 * (g % 8)]));
       return;
     }
+    case LARCH_Q3_K: {  // elements 32 (g % 8).. of block g / 8: bits 2 u of qs[32 n..] and bit 4 n + u of hmask, n, u
+      // the group's half and quarter; scales 2 (g % 8) and + 1
+      const uint8_t* b = row + g / 8 * 110;
+      const int n = int(g % 8) / 4, u = int(g % 4);
+      for (int l = 0; l < 32; ++l)
+        q[l] = int8_t(((b[32 + 32 * n + l] >> (2 * u)) & 3) - (b[l] >> (4 * n + u) & 1 ? 0 : 4));
+      int sc[16];
+      scales_q3_k(b, sc);
+      s[0] = half(b + 108) * float(sc[2 * (g % 8)]);
+      s[1] = half(b + 108) * float(sc[2 * (g % 8) + 1]);
+      return;
+    }
     case LARCH_Q8_0: {  // block g: d, then 32 int8 codes
       const uint8_t* b = row + g * 34;
       s[0] = s[1] = half(b);

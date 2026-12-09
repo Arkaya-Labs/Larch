@@ -844,7 +844,7 @@ fn h_count(g: &Gguf) -> Result<i64, LoadError> {
 }
 
 /// f16 bits → f32.
-fn f16_to_f32(h: u16) -> f32 {
+pub(super) fn f16_to_f32(h: u16) -> f32 {
     let (sign, exp, man) = (
         u32::from(h >> 15) << 31,
         u32::from((h >> 10) & 0x1f),
@@ -1206,7 +1206,7 @@ impl Transformer {
         let down = self.t(down)?;
         match self.fused_call(|| ops::fused_moe_down(s, &down, &act, &ids, &weights, None, t)) {
             Err(KError::Unsupported) => {
-                mmvq_id(s, 0, &Experts::One(down), &act, &ids, Some(&weights), t)
+                mmvq_id(s, 0, &Experts::one(down), &act, &ids, Some(&weights), t)
             }
             r => r,
         }
