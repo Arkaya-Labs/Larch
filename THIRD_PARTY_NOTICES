@@ -141,6 +141,21 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## Splash
+
+`kernels/src/metal/staged.metal` (the staged decode tile) and the DFlash2 draft in
+`crates/larch-model/src/dflash.rs`, with its reference `crates/larch-model/tests/dflash/gen.py`
+and `scripts/dflash_convert.py`, are derived from Splash (Inco) at commit
+`d8af1054aab0f97de21d043e01aa98af3754f10e`. They are written after Splash's
+kernels and draft model rather than copied verbatim.
+`kernels/src/metal/splash/VENDORED` lists the upstream files each part follows and
+what was changed, and Splash's Apache License, Version 2.0 is reproduced beside it
+in `kernels/src/metal/splash/LICENSE`, the same licence as this repository's
+`LICENSE`.
+
+Source: https://github.com/incoai/splash/tree/d8af1054aab0f97de21d043e01aa98af3754f10e
+License: https://github.com/incoai/splash/blob/d8af1054aab0f97de21d043e01aa98af3754f10e/LICENSE
+
 ## gpui example code
 
 `apps/desktop/src/input.rs` is adapted from `examples/input.rs` in gpui 0.2.2
