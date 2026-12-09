@@ -23,8 +23,12 @@ its files are not touched.
 
 Your chats keep working while a refresh runs: the dashboard's requests are background work and
 leave the engine one of its seats for a chat. On an engine with one seat, a chat goes ahead of the
-refresh's next step instead of beside it. A chat can answer from what the dashboard kept: memory
-recall searches its entries, each with the line it came from (see [Agent](agent.md#memory)).
+refresh's next step instead of beside it. A refresh holds the model only while the model reads, so
+**Cancel**, or loading another model, never waits on a slow folder, mail file or app. A connected
+app gets one dashboard call at a time: refreshing again after a cancel waits for the call the
+cancel left, rather than send another behind it. A chat can answer from what the dashboard kept:
+memory recall searches its entries, each with the line it came from (see
+[Agent](agent.md#memory)).
 
 ## Sources
 
@@ -32,14 +36,14 @@ recall searches its entries, each with the line it came from (see [Agent](agent.
 |---|---|
 | **Add a folder** | Its `.pdf`, `.md` and `.txt` files, subfolders included. Mail files in the folder are not read; add them as a mail export |
 | **Add a mail export** | One saved message (`.eml`) or mailbox (`.mbox`) per add, as your mail app exports it. No sign-in |
-| A connected app | An app connected under **Tools > Connect an app** (Notion today) that is on, signed in and trusted in tasks: **Add** beside it under **Connected apps**. Each refresh lists your top-level private Notion pages and reads those whose title says receipt, invoice, bill, statement or subscription, at most 50, through two tools Notion labels read-only. A page deleted or renamed since leaves the dashboard, unless the list came back full (50 pages) and may have been cut. See [Privacy](privacy.md) |
+| A connected app | An app connected under **Tools > Connect an app** (Notion today) that is on, signed in and trusted in tasks: **Add** beside it under **Connected apps**. Each refresh lists your top-level private Notion pages and reads those whose title says receipt, invoice, bill, statement or subscription, at most 50, through two tools Notion labels read-only. A page deleted or renamed since leaves the dashboard only when the list is known to be whole: fewer than 50 pages, nothing saying more follow, and every page titled. Otherwise a page the list leaves out keeps what was read of it. See [Privacy](privacy.md) |
 
 A PDF with no text (a scan, or a locked or damaged file) and a text file over 1 MB are not read;
 the page lists them under **What was read** as **Could not be read**, and the next refresh tries
 them again. A document read before that cannot be read now (a page that timed out, a reply that
 did not come) keeps what it gave, listed with why, until a refresh reads it. A refresh reads at
-most 200 text files and 20 new PDFs of a folder; the rest keep what was read of them and are read
-by the next refresh.
+most 200 text files and 20 new PDFs of a folder; the rest keep what was read of them, and the next
+refresh starts with them, so a larger folder is read whole over a few refreshes.
 
 ## What the page shows
 

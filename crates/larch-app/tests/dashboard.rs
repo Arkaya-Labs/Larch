@@ -499,8 +499,17 @@ struct Scripted {
     list_fails: bool,
     /// How long the list call waits before it fails, as a server that does not answer.
     list_wait: Option<Duration>,
+    /// The list leaves this page out.
+    hidden: Option<String>,
+    /// The list gives this page no title.
+    untitled: Option<String>,
+    /// The list says more items follow (a next cursor).
+    more: bool,
     /// Each call made: the tool's name and its arguments.
     calls: Vec<(String, Value)>,
+    /// Calls running now, and the most that ever ran at once.
+    active: usize,
+    most_active: usize,
 }
 
 impl Scripted {
@@ -515,7 +524,12 @@ impl Scripted {
             failing: None,
             list_fails: false,
             list_wait: None,
+            hidden: None,
+            untitled: None,
+            more: false,
             calls: Vec::new(),
+            active: 0,
+            most_active: 0,
         }))
     }
 }
@@ -547,8 +561,11 @@ impl Tool for ScriptedTool {
         if self.name == "notion-list-pages" {
             if let Some(wait) = app.list_wait {
                 // As a server that has not answered: the lock is let go while it waits.
+                app.active += 1;
+                app.most_active = app.most_active.max(app.active);
                 drop(app);
                 thread::sleep(wait);
+                self.app.lock().unwrap().active -= 1;
                 return Err(ToolError::Outside("no answer".into()));
             }
             if app.list_fails {
@@ -557,10 +574,18 @@ impl Tool for ScriptedTool {
             // As Notion lists pages: a url and a title, no id. The diary names no money
             // document, so it is never read.
             let mut results: Vec<Value> = (app.pages.iter())
-                .map(|(id, _)| json!({"type": "page", "url": id, "title": format!("Receipt {id}")}))
+                .filter(|(id, _)| app.hidden.as_ref() != Some(id))
+                .map(|(id, _)| match app.untitled.as_ref() == Some(id) {
+                    true => json!({"type": "page", "url": id}),
+                    false => json!({"type": "page", "url": id, "title": format!("Receipt {id}")}),
+                })
                 .collect();
             results.push(json!({"type": "page", "url": "diary", "title": "Daily schedule"}));
-            return Ok(json!({ "results": results }).to_string());
+            let mut list = json!({ "results": results });
+            if app.more {
+                list["next_cursor"] = json!("page-2");
+            }
+            return Ok(list.to_string());
         }
         let id = args["id"].as_str().unwrap_or_default();
         if app.failing.as_deref() == Some(id) {
@@ -1055,6 +1080,131 @@ fn a_stop_does_not_wait_for_a_call_that_hangs() {
         ),
         "{end:?}"
     );
+}
+
+#[test]
+fn a_refresh_after_a_stop_never_sends_a_call_beside_the_one_left_running() {
+    let dir = Temp::new();
+    let (app, rx) = app(&dir.0);
+    let scripted = connected(&app);
+    scripted.lock().unwrap().list_wait = Some(Duration::from_secs(2));
+    let lists = |s: &Arc<Mutex<Scripted>>| {
+        let s = s.lock().unwrap();
+        (s.calls.iter())
+            .filter(|(name, _)| name == "notion-list-pages")
+            .count()
+    };
+    // Two stops and starts while the first list call hangs: the second refresh waits for that
+    // call, and stops, without sending one of its own.
+    for _ in 0..2 {
+        app.dashboard_refresh_with_servers(script_free(), servers(&scripted))
+            .unwrap();
+        thread::sleep(Duration::from_millis(200));
+        app.dashboard_cancel().unwrap();
+        let end = refresh_events(&rx).pop().unwrap();
+        assert!(
+            matches!(
+                &end,
+                DashboardRefresh::Failed {
+                    cancelled: true,
+                    ..
+                }
+            ),
+            "{end:?}"
+        );
+    }
+    assert_eq!(lists(&scripted), 1);
+    // Once the hung call ends, the next refresh's call goes, one at a time throughout.
+    scripted.lock().unwrap().list_wait = None;
+    let started = Instant::now();
+    while scripted.lock().unwrap().active > 0 {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the call hangs"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    app.dashboard_refresh_with_servers(script_free(), servers(&scripted))
+        .unwrap();
+    done(&refresh_events(&rx));
+    assert_eq!(lists(&scripted), 2);
+    assert_eq!(scripted.lock().unwrap().most_active, 1);
+}
+
+#[test]
+fn a_list_that_may_leave_items_out_removes_none_of_theirs() {
+    let dir = Temp::new();
+    let (app, rx) = app(&dir.0);
+    let scripted = connected(&app);
+    app.dashboard_refresh_with_servers(script_free(), servers(&scripted))
+        .unwrap();
+    done(&refresh_events(&rx));
+    let both = november(&app).spent;
+    let refresh = |rx: &Receiver<Event>| {
+        app.dashboard_refresh_with_servers(script_free(), servers(&scripted))
+            .unwrap();
+        ended(rx).1
+    };
+    // The list gives p1 alone and says more follow: p2 may be on its next page.
+    {
+        let mut s = scripted.lock().unwrap();
+        s.hidden = Some("p2".into());
+        s.more = true;
+    }
+    let problems = refresh(&rx);
+    assert!(
+        problems
+            .iter()
+            .any(|(_, why)| why.contains("more items follow")),
+        "{problems:?}"
+    );
+    assert_eq!(november(&app).spent, both);
+    // p2 listed with no title: whether it is a money page is not known, so it is neither read
+    // nor dropped.
+    {
+        let mut s = scripted.lock().unwrap();
+        (s.hidden, s.more, s.untitled) = (None, false, Some("p2".into()));
+    }
+    let problems = refresh(&rx);
+    assert!(
+        problems.iter().any(|(_, why)| why.contains("no title")),
+        "{problems:?}"
+    );
+    assert_eq!(november(&app).spent, both);
+    // A whole list without p2: it is gone, and so are its entries.
+    {
+        let mut s = scripted.lock().unwrap();
+        (s.hidden, s.untitled) = (Some("p2".into()), None);
+    }
+    let problems = refresh(&rx);
+    assert!(problems.is_empty(), "{problems:?}");
+    let s = november(&app);
+    assert_ne!(s.spent, both);
+    assert_eq!(spent(&s, Category::Utilities), [usd("$64.99")]);
+}
+
+#[test]
+fn a_folder_past_the_files_one_pass_reads_is_read_whole_over_refreshes() {
+    let dir = Temp::new();
+    let folder = dir.0.join("many");
+    fs::create_dir_all(&folder).unwrap();
+    for i in 0..larch_agent::skills::ask_docs::MAX_FILES {
+        fs::write(folder.join(format!("f{i:03}.txt")), "No sum.\n").unwrap();
+    }
+    // The last file by name, past the files one pass reads.
+    let last = "Nimbrel Fiber invoice\n2026-11-04 Monthly service $64.99\n";
+    fs::write(folder.join("z.txt"), last).unwrap();
+    let (app, rx) = app(&dir.0);
+    app.dashboard_add_folder(folder.to_str().unwrap()).unwrap();
+    app.dashboard_refresh_with(script_free()).unwrap();
+    let (_, problems) = ended(&rx);
+    assert!(problems[0].1.contains("starts with them"), "{problems:?}");
+    assert_eq!(spent(&november(&app), Category::Utilities), []);
+    // The next refresh starts with it, and goes round to the files before.
+    app.dashboard_refresh_with(script_free()).unwrap();
+    let (progress, _) = ended(&rx);
+    assert_eq!(progress.documents_read, 1, "{progress:?}");
+    assert_eq!(spent(&november(&app), Category::Utilities), [usd("$64.99")]);
 }
 
 #[test]

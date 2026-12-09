@@ -5,6 +5,7 @@ use std::{
     ffi::OsStr,
     fmt, fs, io,
     path::{Component, Path, PathBuf},
+    sync::atomic::AtomicBool,
 };
 
 use serde::{Deserialize, Serialize};
@@ -367,6 +368,17 @@ pub trait Tool: Send + Sync {
     fn spec(&self) -> ToolSpec;
     /// Runs the tool on arguments that passed `validate`.
     fn call(&self, args: &Value, ctx: &ToolCtx) -> Result<String, ToolError>;
+    /// `call`, which gives up once `stop` is set where the tool can: an outside server's call
+    /// still waiting for its connection is never sent, and over stdio one waiting for its reply
+    /// stops waiting (`McpTool`). Another tool runs to its end.
+    fn call_or_stop(
+        &self,
+        args: &Value,
+        ctx: &ToolCtx,
+        _stop: &AtomicBool,
+    ) -> Result<String, ToolError> {
+        self.call(args, ctx)
+    }
     /// Runs the checks `call` would fail, before the user is asked to allow a write, and returns
     /// the arguments as the call will run them: a path made the one it resolves to.
     fn prepare(&self, args: &Value, _ctx: &ToolCtx) -> Result<Value, ToolError> {
@@ -499,6 +511,15 @@ impl Tool for Renamed {
 
     fn call(&self, args: &Value, ctx: &ToolCtx) -> Result<String, ToolError> {
         self.tool.call(args, ctx)
+    }
+
+    fn call_or_stop(
+        &self,
+        args: &Value,
+        ctx: &ToolCtx,
+        stop: &AtomicBool,
+    ) -> Result<String, ToolError> {
+        self.tool.call_or_stop(args, ctx, stop)
     }
 
     fn prepare(&self, args: &Value, ctx: &ToolCtx) -> Result<Value, ToolError> {

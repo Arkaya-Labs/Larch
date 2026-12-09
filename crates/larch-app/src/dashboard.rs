@@ -25,7 +25,7 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, Weak,
+        Arc, Mutex, PoisonError, RwLock, TryLockError, Weak,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -46,7 +46,6 @@ use larch_agent::{
     },
     mcp::client::tool_name,
     parse::family_for,
-    runtime::inference::SeatAdmission,
     skills::ask_docs::{self, MAX_FILE_BYTES, MAX_FILES, MAX_PDFS},
     tool::{self, Permission, Tool, ToolCtx, ToolError},
     workers::Workers,
@@ -69,6 +68,10 @@ pub const ADDED: &str = "added.json";
 
 /// The refreshes' timing records in the store's folder, one JSON object a line ([`RunRecord`]).
 pub const RUNS: &str = "runs.jsonl";
+
+/// Where each folder's next refresh starts reading, in the store's folder: a JSON object of source
+/// ids, each the first file (relative to the folder) its last refresh left past `MAX_FILES`.
+pub const RESUME: &str = "resume.json";
 
 /// Documents read and stored together: their chunks go to the workers in one call, and a cancel
 /// loses at most one batch's reading.
@@ -189,23 +192,37 @@ fn read_tool(id: &str, server: &ConnectedServer, name: &str) -> Result<Arc<dyn T
     Ok(tool.clone())
 }
 
-/// The items a list call's result names, in its order, each its id and its title: the `id` of
-/// each object in its `results`, or in the list it is, else its `url`, which Notion's fetch
-/// takes in place of an id (`notion-list-pages` gives no id).
-fn items(result: &str) -> Result<Vec<(String, String)>, String> {
+/// A list call's items, in its order, and whether it says more follow.
+type Listed = (Vec<(String, Option<String>)>, bool);
+
+/// The items a list call's result names, in its order, each its id and its title, none when the
+/// item gives no title: the `id` of each object in its `results`, or in the list it is, else its
+/// `url`, which Notion's fetch takes in place of an id (`notion-list-pages` gives no id). And
+/// whether the result says more items follow, as a page of Notion's API or of an MCP list does:
+/// a `has_more` that is true, or a next cursor.
+fn items(result: &str) -> Result<Listed, String> {
     let v: Value = serde_json::from_str(result)
         .map_err(|_| "its result is not the JSON list of items it should be".to_string())?;
     let list = (v.get("results").unwrap_or(&v).as_array())
         .ok_or_else(|| "its result holds no list of items".to_string())?;
-    (list.iter())
+    let cursor = [
+        "next_cursor",
+        "nextCursor",
+        "next_page_token",
+        "nextPageToken",
+    ]
+    .iter()
+    .any(|k| v.get(k).is_some_and(|c| !c.is_null() && *c != json!("")));
+    let more = cursor || [v.get("has_more"), v.get("hasMore")].contains(&Some(&json!(true)));
+    let listed = (list.iter())
         .map(|item| {
             let id = (item["id"].as_str().or(item["url"].as_str()))
                 .filter(|id| !id.is_empty() && id.len() <= ITEM_ID_BYTES)
                 .ok_or_else(|| "an item in its result has no id this reads".to_string())?;
-            let title = item["title"].as_str().unwrap_or_default();
-            Ok((id.to_owned(), title.to_owned()))
+            Ok((id.to_owned(), item["title"].as_str().map(str::to_owned)))
         })
-        .collect()
+        .collect::<Result<_, String>>()?;
+    Ok((listed, more))
 }
 
 /// Whether `title` holds one of `words` as a whole word, case aside; any title does when there
@@ -257,10 +274,12 @@ fn unescaped(markdown: &str) -> String {
     out
 }
 
-/// A tool that keeps its whole result, which `tool::run` cuts at the tool's result cap.
+/// A tool that keeps its whole result, which `tool::run` cuts at the tool's result cap, and
+/// gives up its call once its job stops (`Tool::call_or_stop`).
 struct Whole {
     tool: Arc<dyn Tool>,
     result: Mutex<Option<String>>,
+    job: Arc<Job>,
 }
 
 impl Tool for Whole {
@@ -269,43 +288,60 @@ impl Tool for Whole {
     }
 
     fn call(&self, args: &Value, ctx: &ToolCtx) -> Result<String, ToolError> {
-        let text = self.tool.call(args, ctx)?;
+        let text = self.tool.call_or_stop(args, ctx, &self.job.stop)?;
         *lock(&self.result) = Some(text.clone());
         Ok(text)
     }
 }
 
-/// The dashboard's refresh job, which at most one runs of, and the lock the sources' list is
-/// edited under: a job is running while the job thread still holds its [`Job`].
+/// The dashboard's refresh job, which at most one runs of, the lock the sources' list is edited
+/// under, and the connected apps' calls under way.
 #[derive(Default)]
-pub(crate) struct Slot(Mutex<Option<Weak<Job>>>);
+pub(crate) struct Slot {
+    /// The job, running while its thread still holds its [`Job`].
+    job: Mutex<Option<Weak<Job>>>,
+    /// A token for each connected app, by server id, that a call's thread holds while the call
+    /// runs: one call to an app at a time, whichever refresh made it (`Pass::call`).
+    calls: Mutex<HashMap<String, Arc<()>>>,
+}
 
-/// One refresh, which its thread alone holds strongly, until it let go of the engine.
+/// One refresh, which its thread holds until it ends.
 #[derive(Default)]
 struct Job {
-    /// Set by `dashboard_cancel` or a model change: the job ends after its batch under way, and
-    /// the workers' requests are cancelled at once.
+    /// Set by `dashboard_cancel` or a model change: the job ends at its next look, and the
+    /// workers' requests and a connected app's call are cancelled at once.
     stop: AtomicBool,
+    /// The engine, for a refresh on the model: held only while a batch is extracted
+    /// (`Reader::read`), so reading a source (a folder, a mail file, a connected app's call) never
+    /// holds it, and taken away by a stop (`Slot::stop`) or at the job's end.
+    engine: RwLock<Option<Larch>>,
 }
 
 impl Slot {
-    /// Stops the running refresh, if one runs, and waits up to `limit` for it to end, and so to
-    /// let go of its engine; false when it still runs.
+    /// Stops the running refresh, if one runs, and waits up to `limit` for it to let go of its
+    /// engine, which a batch under extraction holds until its workers' cancelled requests end;
+    /// false when it still holds it. The job may still be reading a source, which ends it at its
+    /// next look at `stop`; it never takes the engine again.
     pub(crate) fn stop(&self, limit: Duration) -> bool {
-        let Some(job) = lock(&self.0).clone() else {
+        let Some(job) = lock(&self.job).as_ref().and_then(Weak::upgrade) else {
             return true;
         };
-        if let Some(running) = job.upgrade() {
-            running.stop.store(true, Ordering::Relaxed);
-        }
+        job.stop.store(true, Ordering::Relaxed);
         let end = Instant::now() + limit;
-        while job.strong_count() > 0 {
-            if Instant::now() >= end {
-                return false;
+        loop {
+            match job.engine.try_write() {
+                Ok(mut engine) => {
+                    *engine = None;
+                    return true;
+                }
+                Err(TryLockError::Poisoned(e)) => {
+                    *e.into_inner() = None;
+                    return true;
+                }
+                Err(TryLockError::WouldBlock) if Instant::now() >= end => return false,
+                Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(10)),
             }
-            thread::sleep(Duration::from_millis(10));
         }
-        true
     }
 }
 
@@ -316,10 +352,8 @@ fn running(slot: &Option<Weak<Job>>) -> bool {
 
 /// What reads the documents: the loaded model's workers, or a test's scripted extractor.
 enum Reader {
-    /// The extractor's workers (`OnWorkers`) on the loaded engine.
+    /// The extractor's workers (`OnWorkers`) on the engine its job holds (`Job::engine`).
     Model {
-        /// The engine, a clone the job holds until it ends.
-        larch: Larch,
         /// How many run at once.
         workers: Workers,
         /// The workers' request: background, held to the extractor's grammar. Boxed, as it is
@@ -328,24 +362,31 @@ enum Reader {
         /// The model's file name without `.gguf`: its alias in bench/models.toml where the file
         /// is kept under it.
         model: String,
+        /// The workers' requests that run at once (`Workers::group`), for the timing record.
+        at_once: usize,
     },
     /// A test's extractor, which needs no model.
     Scripted(Box<dyn Extract + Send>),
 }
 
 impl Reader {
-    /// The entries `docs` show, counting the prompts in `run`.
-    fn read(&self, docs: &[Document], stop: &AtomicBool, run: &mut Run) -> Extracted {
+    /// The entries `docs` show, counting the prompts in `run`; none when a stop took the engine
+    /// away (`Slot::stop`). The engine is held while the workers run, and no longer.
+    fn read(
+        &self,
+        docs: &[Document],
+        stop: &AtomicBool,
+        run: &mut Run,
+        engine: &RwLock<Option<Larch>>,
+    ) -> Option<Extracted> {
+        let held = engine.read().unwrap_or_else(PoisonError::into_inner);
         let on;
         let inner: &dyn Extract = match self {
             Reader::Model {
-                larch,
-                workers,
-                params,
-                ..
+                workers, params, ..
             } => {
                 on = OnWorkers {
-                    larch,
+                    larch: held.as_ref()?,
                     workers: *workers,
                     params: (**params).clone(),
                     stop,
@@ -364,22 +405,14 @@ impl Reader {
         run.documents += docs.len();
         run.chunks += counted.chunks.get();
         run.retries += counted.retries.get();
-        extracted
+        Some(extracted)
     }
 
     /// The model's alias and the workers' requests that ran at once, for the timing record; none
     /// for a scripted extractor.
     fn described(&self) -> (Option<String>, Option<usize>) {
         match self {
-            Reader::Model {
-                larch,
-                workers,
-                params,
-                model,
-            } => {
-                let at_once = SeatAdmission::of(larch).group(params.class, workers.at_once());
-                (Some(model.clone()), Some(at_once))
-            }
+            Reader::Model { model, at_once, .. } => (Some(model.clone()), Some(*at_once)),
             Reader::Scripted(_) => (None, None),
         }
     }
@@ -523,6 +556,22 @@ fn save_added(data: &Path, list: &[DashboardSource]) -> Result<(), String> {
     write_private(&dir.join(ADDED), &json)
 }
 
+/// Where each folder's next refresh starts (`RESUME`); none when the file is missing or does not
+/// read, which only starts each folder at its first file.
+fn read_resume(data: &Path) -> HashMap<String, PathBuf> {
+    (fs::read(dir(data).join(RESUME)).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// Saves where each folder's next refresh starts.
+fn save_resume(data: &Path, resume: &HashMap<String, PathBuf>) -> Result<(), String> {
+    let dir = dir(data);
+    private_dir(&dir)?;
+    let json = serde_json::to_vec_pretty(resume).map_err(|e| e.to_string())?;
+    write_private(&dir.join(RESUME), &json)
+}
+
 /// Appends `record` to `runs.jsonl`, readable by the user alone, synced.
 fn save_run(data: &Path, record: &RunRecord) -> Result<(), String> {
     let dir = dir(data);
@@ -615,7 +664,7 @@ fn ctx(inner: &Inner, root: &Path) -> ToolCtx {
 impl App {
     /// The folders and mail files the dashboard reads, in the order they were added.
     pub fn dashboard_sources(&self) -> Result<Vec<DashboardSource>, String> {
-        let _list = lock(&self.inner.dashboard.0);
+        let _list = lock(&self.inner.dashboard.job);
         read_added(&self.inner.data)
     }
 
@@ -712,7 +761,7 @@ impl App {
         path: String,
         connection: Option<DashboardConnection>,
     ) -> Result<Vec<DashboardSource>, String> {
-        let _list = lock(&self.inner.dashboard.0);
+        let _list = lock(&self.inner.dashboard.job);
         let data = &self.inner.data;
         let mut list = read_added(data)?;
         let source = DashboardSource {
@@ -734,7 +783,7 @@ impl App {
     /// files stay. Refused while a refresh runs, which reads the sources it started with. The
     /// sources left.
     pub fn dashboard_remove_source(&self, id: &str) -> Result<Vec<DashboardSource>, String> {
-        let slot = lock(&self.inner.dashboard.0);
+        let slot = lock(&self.inner.dashboard.job);
         if running(&slot) {
             return Err(
                 "The dashboard is refreshing: stop the refresh or wait for it to end first.".into(),
@@ -765,7 +814,7 @@ impl App {
         // unload takes them (the app's, then the slot's): an unload comes first and this finds
         // no model, or comes after and finds the job to stop (`Slot::stop`).
         let st = self.inner.ready()?;
-        let reader = {
+        let (reader, engine) = {
             let m = st.model.as_ref().ok_or_else(|| st.no_model().to_owned())?;
             let data = &self.inner.data;
             let config = config::load(data).map_err(|e| e.to_string())?;
@@ -776,17 +825,20 @@ impl App {
             });
             let name = (Path::new(&m.path).file_name())
                 .map_or_else(String::new, |f| f.to_string_lossy().into_owned());
-            Reader::Model {
-                larch: m.larch.clone(),
-                workers: Workers {
-                    max_workers: config.max_workers,
-                    prefix_cache: m.prefix_cache,
-                },
+            let workers = Workers {
+                max_workers: config.max_workers,
+                prefix_cache: m.prefix_cache,
+            };
+            let reader = Reader::Model {
+                at_once: workers.group(&m.larch, params.class),
+                workers,
                 params,
                 model: name.strip_suffix(".gguf").unwrap_or(&name).to_owned(),
-            }
+            };
+            (reader, m.larch.clone())
         };
-        let started = self.start_refresh(reader, self.inner.mcp.dashboard_servers());
+        let servers = self.inner.mcp.dashboard_servers();
+        let started = self.start_refresh(reader, servers, Some(engine));
         drop(st);
         started
     }
@@ -799,7 +851,7 @@ impl App {
         extract: impl Extract + Send + 'static,
     ) -> Result<(), String> {
         let servers = self.inner.mcp.dashboard_servers();
-        self.start_refresh(Reader::Scripted(Box::new(extract)), servers)
+        self.start_refresh(Reader::Scripted(Box::new(extract)), servers, None)
     }
 
     /// `dashboard_refresh_with` with `servers` in place of the app's MCP servers.
@@ -809,13 +861,13 @@ impl App {
         extract: impl Extract + Send + 'static,
         servers: ConnectedServers,
     ) -> Result<(), String> {
-        self.start_refresh(Reader::Scripted(Box::new(extract)), servers)
+        self.start_refresh(Reader::Scripted(Box::new(extract)), servers, None)
     }
 
     /// Stops the running refresh; `dashboard:refresh` `failed` (cancelled) follows. What it
     /// stored stays.
     pub fn dashboard_cancel(&self) -> Result<(), String> {
-        let slot = lock(&self.inner.dashboard.0);
+        let slot = lock(&self.inner.dashboard.job);
         match slot.as_ref().and_then(Weak::upgrade) {
             Some(job) => {
                 job.stop.store(true, Ordering::Relaxed);
@@ -858,14 +910,23 @@ impl App {
             .collect()
     }
 
-    /// Starts the refresh job with `reader`, and `servers` for connected apps, unless one runs.
-    fn start_refresh(&self, reader: Reader, servers: ConnectedServers) -> Result<(), String> {
-        let mut slot = lock(&self.inner.dashboard.0);
+    /// Starts the refresh job with `reader` on `engine`, and `servers` for connected apps, unless
+    /// one runs.
+    fn start_refresh(
+        &self,
+        reader: Reader,
+        servers: ConnectedServers,
+        engine: Option<Larch>,
+    ) -> Result<(), String> {
+        let mut slot = lock(&self.inner.dashboard.job);
         if running(&slot) {
             return Err(RUNNING.into());
         }
         let sources = read_added(&self.inner.data)?;
-        let job = Arc::new(Job::default());
+        let job = Arc::new(Job {
+            engine: RwLock::new(engine),
+            ..Job::default()
+        });
         *slot = Some(Arc::downgrade(&job));
         let inner = self.inner.clone();
         let spawned = thread::Builder::new()
@@ -881,7 +942,8 @@ impl App {
 
 impl Inner {
     /// The refresh thread: reads `sources` with `reader`, lets go of the engine, writes the timing
-    /// record, says how it ended and empties the slot, and only then lets go of `job`.
+    /// record, says how it ended and empties the slot, and only then lets go of `job`, which a
+    /// connected app's call a stop left running may hold a while longer.
     fn refresh_job(
         &self,
         job: Arc<Job>,
@@ -892,7 +954,8 @@ impl Inner {
         let start = Utc::now();
         let mut run = Run::default();
         run.progress.sources_total = sources.len();
-        let ended = self.refresh(&job.stop, &reader, servers, sources, &mut run);
+        let ended = self.refresh(&job, &reader, servers, sources, &mut run);
+        *job.engine.write().unwrap_or_else(PoisonError::into_inner) = None;
         let (model, at_once) = reader.described();
         drop(reader);
         let p = &run.progress;
@@ -947,7 +1010,7 @@ impl Inner {
         };
         // Said under the slot's lock, which is emptied with it: a refresh asked for once the end
         // is heard is not refused as running, and none starts before the end is said.
-        let mut slot = lock(&self.dashboard.0);
+        let mut slot = lock(&self.dashboard.job);
         (self.emit)(Event::Dashboard(event));
         *slot = None;
         drop(slot);
@@ -958,12 +1021,13 @@ impl Inner {
     /// added; a progress event after each batch and each source.
     fn refresh(
         &self,
-        stop: &AtomicBool,
+        job: &Arc<Job>,
         reader: &Reader,
         servers: &ConnectedServers,
         sources: &[DashboardSource],
         run: &mut Run,
     ) -> Result<(), Ended> {
+        let stop = &job.stop;
         let failed = |e: store::StoreError| Ended::Failed(e.to_string());
         let audit = Audit::new(&self.data);
         let mut store = Store::open(&self.data).map_err(failed)?;
@@ -981,6 +1045,7 @@ impl Inner {
                 reader,
                 servers,
                 audit: &audit,
+                job,
                 stop,
                 run,
                 now: HashSet::new(),
@@ -1019,6 +1084,8 @@ struct Pass<'a> {
     servers: &'a ConnectedServers,
     /// The audit log a connected app's calls are written to.
     audit: &'a Audit,
+    job: &'a Arc<Job>,
+    /// The job's stop.
     stop: &'a AtomicBool,
     run: &'a mut Run,
     /// The documents the source holds now.
@@ -1030,12 +1097,16 @@ struct Pass<'a> {
 }
 
 impl Pass<'_> {
-    /// Reads the folder's documents as ask-docs gathers them. A folder that cannot be listed
-    /// keeps what was stored of it.
+    /// Reads the folder's documents as ask-docs gathers them, from the file its last refresh left
+    /// past `MAX_FILES` round to the one before, so a folder of more files is read whole over
+    /// several refreshes. A folder that cannot be listed keeps what was stored of it.
     fn folder(&mut self) -> Result<(), Ended> {
         let root = PathBuf::from(&self.source.path);
         let ctx = ctx(self.inner, &root);
-        let g = match ask_docs::gather_in(&ctx, Some(&self.source.path), self.stop) {
+        let mut resume = read_resume(&self.inner.data);
+        let start = resume.get(&self.source.id).cloned();
+        let g = ask_docs::gather_from(&ctx, &self.source.path, self.stop, start.as_deref());
+        let g = match g {
             Ok(g) => g,
             Err(e) => {
                 self.problem(format!("The folder could not be read: {e}"));
@@ -1065,6 +1136,7 @@ impl Pass<'_> {
         let passed: Vec<Origin> = (g.passed.iter())
             .map(|rel| under(&root, Origin::File { path: rel.clone() }))
             .collect();
+        let next = g.next.clone();
         let (texts, unread) = extract::documents(g);
         for mut d in texts {
             d.origin = under(&root, d.origin);
@@ -1075,14 +1147,24 @@ impl Pass<'_> {
         }
         if !passed.is_empty() {
             self.problem(format!(
-                "{} files were not read this time (past the {MAX_FILES} files or {MAX_PDFS} PDFs \
-                 one pass reads, or a read error): what was read of them before stays, and the \
-                 next refresh reads them.",
+                "{} files were not read this time (past the {MAX_FILES} files or {MAX_PDFS} new \
+                 PDFs one pass reads, or a read error): what was read of them before stays, and \
+                 the next refresh starts with them.",
                 passed.len()
             ));
         }
         self.now.extend(passed);
-        self.finish(whole)
+        self.finish(whole)?;
+        // Moved on only once the pass is stored: a stopped one starts where it started.
+        let id = self.source.id.clone();
+        let moved = match next {
+            Some(next) => resume.insert(id, next.clone()) != Some(next),
+            None => resume.remove(&id).is_some(),
+        };
+        if moved && let Err(e) = save_resume(&self.inner.data, &resume) {
+            self.problem(format!("Where its next refresh starts was not kept: {e}"));
+        }
+        Ok(())
     }
 
     /// Reads the mail file's messages one by one. Its broken messages are stored together as one
@@ -1188,21 +1270,40 @@ impl Pass<'_> {
         if self.stop.load(Ordering::Relaxed) {
             return Err(Ended::Cancelled);
         }
-        let listed = match listed.and_then(|r| items(&r)) {
+        let (listed, more) = match listed.and_then(|r| items(&r)) {
             Ok(listed) => listed,
             Err(e) => {
                 self.problem(format!("Its list call ({}) failed: {e}", c.list));
                 return Ok(());
             }
         };
-        // A list with no window that came back short of the most it asks for was not cut: an item
-        // it no longer gives (deleted, or renamed past `titled`) is gone, and so are its entries.
-        let whole = c.since.is_none() && listed.len() < CONNECTION_ITEMS;
-        // An item listed twice is read once, and one whose title names no money document not
-        // at all.
+        let untitled = listed.iter().filter(|(_, title)| title.is_none()).count();
+        if more {
+            self.problem(
+                "Its list says more items follow than one call gives: what was stored of those \
+                 stays."
+                    .into(),
+            );
+        }
+        if untitled > 0 && !words.is_empty() {
+            self.problem(format!(
+                "{untitled} items it listed have no title, so whether they are money documents is \
+                 not known: they were not read, and what was stored of them stays."
+            ));
+        }
+        // A list with no window that came back short of the most it asks for, with nothing to
+        // follow and every item titled, holds every item: one it no longer gives (deleted, or
+        // renamed past `titled`) is gone, and so are its entries. Otherwise an item it does not
+        // give may still be there, and keeps them.
+        let whole = c.since.is_none() && listed.len() < CONNECTION_ITEMS && !more && untitled == 0;
+        // An item listed twice is read once, and one whose title names no money document, or
+        // that has no title to tell, not at all.
         let mut once = HashSet::new();
         let listed: Vec<_> = (listed.into_iter())
-            .filter(|(item, title)| titled(title, &words) && once.insert(item.clone()))
+            .filter(|(item, title)| {
+                let money = (title.as_deref()).map_or(words.is_empty(), |t| titled(t, &words));
+                money && once.insert(item.clone())
+            })
             .collect();
         if listed.len() > CONNECTION_ITEMS {
             self.problem(format!(
@@ -1242,12 +1343,31 @@ impl Pass<'_> {
     /// Calls `tool` with `args` as a chat's read is called (`tool::run`: one line in the audit
     /// log), and returns its whole result, which `run` would cut at the tool's result cap.
     /// The call runs on a thread of its own, so a stop never waits on a server that has not
-    /// answered (an MCP call may take two minutes): the job goes on at once, and the call's
-    /// thread ends with the call, its result dropped. The caller checks `stop` after each call.
+    /// answered (an MCP call may take two minutes): the job goes on at once, the call is given up
+    /// where it can be (`Tool::call_or_stop`), and its thread ends with it, its result dropped.
+    /// One call to an app runs at a time, so a refresh started after a stop waits, or stops, for
+    /// the call the stopped one left, rather than queue another behind it. The caller checks
+    /// `stop` after each call.
     fn call(&self, tool: &Arc<dyn Tool>, args: &Value) -> Result<String, String> {
+        let stopped = || Err("the refresh was stopped".to_string());
+        let token = loop {
+            {
+                let mut calls = lock(&self.inner.dashboard.calls);
+                let token = calls.entry(self.source.path.clone()).or_default();
+                // Held by the map alone: no call to the app runs.
+                if Arc::strong_count(token) == 1 {
+                    break token.clone();
+                }
+            }
+            if self.stop.load(Ordering::Relaxed) {
+                return stopped();
+            }
+            thread::sleep(Duration::from_millis(50));
+        };
         let whole = Whole {
             tool: tool.clone(),
             result: Mutex::new(None),
+            job: self.job.clone(),
         };
         let ctx = ToolCtx {
             allowed: Vec::new(),
@@ -1263,6 +1383,7 @@ impl Pass<'_> {
         let spawned = thread::Builder::new()
             .name("larch-dashboard-call".into())
             .spawn(move || {
+                let _running = token;
                 let ran = tool::run(&whole, &args, &ctx, &audit, event);
                 let result = ran.map(|_| lock(&whole.result).take().unwrap_or_default());
                 // The job may have stopped waiting: nothing then reads it.
@@ -1273,7 +1394,7 @@ impl Pass<'_> {
             match rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(result) => return result,
                 Err(mpsc::RecvTimeoutError::Timeout) if self.stop.load(Ordering::Relaxed) => {
-                    return Err("the refresh was stopped".into());
+                    return stopped();
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -1343,7 +1464,10 @@ impl Pass<'_> {
             }
         }
         if !texts.is_empty() {
-            let extracted = self.reader.read(&texts, self.stop, self.run);
+            let read = self
+                .reader
+                .read(&texts, self.stop, self.run, &self.job.engine);
+            let extracted = read.ok_or(Ended::Cancelled)?;
             for e in extracted.entries {
                 if let Some(Ok(read)) = results.get_mut(&e.source.origin) {
                     read.entries.push(e);
@@ -1436,18 +1560,49 @@ mod tests {
     }
 
     #[test]
-    fn a_stop_stops_the_job_and_waits_for_it_to_let_go() {
+    fn a_stop_waits_for_the_engine_a_batch_holds_and_not_for_a_read() {
         let slot = Slot::default();
         assert!(slot.stop(Duration::from_millis(30)), "none runs");
         let job = Arc::new(Job::default());
-        *lock(&slot.0) = Some(Arc::downgrade(&job));
+        *lock(&slot.job) = Some(Arc::downgrade(&job));
+        // A batch under extraction holds the engine (`Reader::read`): the stop waits for it.
+        let extracting = job.engine.read().unwrap();
         assert!(
             !slot.stop(Duration::from_millis(30)),
-            "it still holds its job"
+            "a batch still holds the engine"
         );
         assert!(job.stop.load(Ordering::Relaxed));
-        drop(job);
-        assert!(slot.stop(Duration::from_millis(30)));
+        drop(extracting);
+        // A job reading a source that does not answer (a mail file, an app's call) holds no
+        // engine: it runs on until its next look at the stop, and the stop is done at once.
+        let started = Instant::now();
+        assert!(slot.stop(Duration::from_secs(5)));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(job.engine.read().unwrap().is_none());
+        assert_eq!(Arc::strong_count(&job), 1, "the job still runs");
+    }
+
+    #[test]
+    fn a_list_says_whether_more_follow_and_which_items_have_no_title() {
+        let (listed, more) = items(r#"{"results": [{"url": "a", "title": "Receipt"}]}"#).unwrap();
+        assert_eq!(listed, [("a".to_owned(), Some("Receipt".to_owned()))]);
+        assert!(!more);
+        for more_follow in [
+            r#"{"results": [], "has_more": true}"#,
+            r#"{"results": [], "next_cursor": "c2"}"#,
+            r#"{"results": [], "nextCursor": "c2"}"#,
+        ] {
+            assert!(items(more_follow).unwrap().1, "{more_follow}");
+        }
+        for done in [
+            r#"{"results": [], "has_more": false, "next_cursor": null}"#,
+            r#"{"results": [], "nextCursor": ""}"#,
+            r#"[]"#,
+        ] {
+            assert!(!items(done).unwrap().1, "{done}");
+        }
+        let (listed, _) = items(r#"[{"id": "b"}, {"id": "c", "title": 7}]"#).unwrap();
+        assert_eq!(listed, [("b".to_owned(), None), ("c".to_owned(), None)]);
     }
 
     #[test]

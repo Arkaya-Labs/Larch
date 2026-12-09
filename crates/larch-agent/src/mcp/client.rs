@@ -2,13 +2,17 @@
 //! HTTP, lists its tools and calls them. Each tool joins a chat as an [`McpTool`]
 //! (`AgentOptions::outside`), named `<server>__<tool>`.
 //!
-//! One request runs at a time per connection; a call waits for the one before it.
+//! One request runs at a time per connection; a call waits for the one before it. A call given a
+//! stop (`call_or_stop`) that is set while it waits is never sent; over stdio it also stops waiting
+//! for its reply, which the server is told of (`notifications/cancelled`). Over HTTP a request
+//! sent waits for its reply or its timeout: ureq's blocking request cannot be cut short.
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -84,6 +88,9 @@ pub enum McpError {
     /// A 404 for a request in a session (Streamable HTTP): the server forgot the session and ran
     /// nothing, so a new one may send it again.
     Expired,
+    /// Its caller stopped it (`call_or_stop`) before an answer came: unsent, or no longer waited
+    /// for.
+    Cancelled,
 }
 
 impl fmt::Display for McpError {
@@ -104,6 +111,7 @@ impl fmt::Display for McpError {
             }
             Self::Forbidden => f.write_str("HTTP 403: the server refused this account (forbidden)"),
             Self::Expired => f.write_str("the server ended the session"),
+            Self::Cancelled => f.write_str("the call was stopped before the server answered"),
         }
     }
 }
@@ -206,7 +214,7 @@ impl Client {
             Transport::Stdio { .. } => START,
             Transport::Http { .. } => QUICK,
         };
-        let result = request(&conn, "initialize", init, wait)?;
+        let result = request(&conn, "initialize", init, wait, &NEVER)?;
         let protocol = result["protocolVersion"]
             .as_str()
             .unwrap_or_default()
@@ -240,7 +248,7 @@ impl Client {
                 Some(c) => json!({"cursor": c}),
                 None => json!({}),
             };
-            let page = request(&self.conn, "tools/list", params, QUICK)?;
+            let page = request(&self.conn, "tools/list", params, QUICK, &NEVER)?;
             let Some(list) = page["tools"].as_array() else {
                 return Err(McpError::Protocol("tools/list has no tools array".into()));
             };
@@ -272,11 +280,22 @@ impl Client {
     /// Runs `name` with `args`: the result's text content, or the server's error text as `Err`
     /// when it marks the result `isError`.
     pub fn call(&self, name: &str, args: &Value) -> Result<Result<String, String>, McpError> {
+        self.call_or_stop(name, args, &NEVER)
+    }
+
+    /// `call`, given up once `stop` is set: see the module's first paragraph.
+    pub fn call_or_stop(
+        &self,
+        name: &str,
+        args: &Value,
+        stop: &AtomicBool,
+    ) -> Result<Result<String, String>, McpError> {
         let result = request(
             &self.conn,
             "tools/call",
             json!({"name": name, "arguments": args}),
             CALL,
+            stop,
         )?;
         let text = content_text(&result);
         Ok(match result["isError"] == json!(true) {
@@ -347,15 +366,26 @@ fn lock(conn: &Mutex<Conn>) -> std::sync::MutexGuard<'_, Conn> {
     conn.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// A stop never set: a request nothing stops.
+static NEVER: AtomicBool = AtomicBool::new(false);
+
+/// How often a stdio request that waits for its reply looks at its stop.
+const TICK: Duration = Duration::from_millis(50);
+
 fn request(
     conn: &Mutex<Conn>,
     method: &str,
     params: Value,
     wait: Duration,
+    stop: &AtomicBool,
 ) -> Result<Value, McpError> {
     let mut c = lock(conn);
+    // A call stopped while it waited for the connection is not sent.
+    if stop.load(Ordering::Relaxed) {
+        return Err(McpError::Cancelled);
+    }
     let reply = match &mut *c {
-        Conn::Stdio(s) => s.request(method, params, wait)?,
+        Conn::Stdio(s) => s.request(method, params, wait, stop)?,
         Conn::Http(h) => h.request(method, params, wait)?,
     };
     if let Some(e) = reply.get("error") {
@@ -446,15 +476,30 @@ impl StdioConn {
             .map_err(|e| McpError::Io(e.to_string()))
     }
 
-    fn request(&mut self, method: &str, params: Value, wait: Duration) -> Result<Value, McpError> {
+    fn request(
+        &mut self,
+        method: &str,
+        params: Value,
+        wait: Duration,
+        stop: &AtomicBool,
+    ) -> Result<Value, McpError> {
         self.next += 1;
         let id = self.next;
         self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))?;
         let deadline = Instant::now() + wait;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
-            let line = match self.lines.recv_timeout(left) {
+            let line = match self.lines.recv_timeout(left.min(TICK)) {
                 Ok(line) => line,
+                // A reply that comes later carries an id no later request waits for, and is
+                // skipped as one.
+                Err(RecvTimeoutError::Timeout) if stop.load(Ordering::Relaxed) => {
+                    let cancel = json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                        "params": {"requestId": id, "reason": "the caller stopped"}});
+                    let _ = self.send(&cancel);
+                    return Err(McpError::Cancelled);
+                }
+                Err(RecvTimeoutError::Timeout) if left > TICK => continue,
                 Err(RecvTimeoutError::Timeout) => {
                     return Err(McpError::Timeout(static_name(method)));
                 }
@@ -706,7 +751,7 @@ pub struct Server {
     pub id: String,
     transport: Transport,
     log: Option<PathBuf>,
-    on: std::sync::atomic::AtomicBool,
+    on: AtomicBool,
     client: Mutex<Option<Arc<Client>>>,
     tools: Mutex<Vec<RemoteTool>>,
     auth: Option<Arc<Auth>>,
@@ -732,7 +777,7 @@ impl Server {
             id: id.into(),
             transport,
             log,
-            on: std::sync::atomic::AtomicBool::new(true),
+            on: AtomicBool::new(true),
             client: Mutex::default(),
             tools: Mutex::default(),
             auth,
@@ -762,7 +807,6 @@ impl Server {
 
     /// Connects if it is not connected, and lists the tools again.
     pub fn connect(&self) -> Result<Vec<RemoteTool>, McpError> {
-        use std::sync::atomic::Ordering;
         self.on.store(true, Ordering::Relaxed);
         let mut client = self.client()?;
         let mut listed = client.tools();
@@ -793,7 +837,7 @@ impl Server {
 
     /// Turns it off: the connection closes (its program stops) and calls fail until a connect.
     pub fn close(&self) {
-        self.on.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.on.store(false, Ordering::Relaxed);
         self.client
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -816,17 +860,32 @@ impl Server {
 
     /// Runs one tool. A broken connection is dropped, so the next call starts it again.
     pub fn call(&self, name: &str, args: &Value) -> Result<Result<String, String>, McpError> {
-        if !self.on.load(std::sync::atomic::Ordering::Relaxed) {
+        self.call_or_stop(name, args, &NEVER)
+    }
+
+    /// `call`, given up once `stop` is set (`Client::call_or_stop`); a stopped call leaves the
+    /// connection as it is.
+    pub fn call_or_stop(
+        &self,
+        name: &str,
+        args: &Value,
+        stop: &AtomicBool,
+    ) -> Result<Result<String, String>, McpError> {
+        if !self.on.load(Ordering::Relaxed) {
             return Err(McpError::Io(format!(
                 "the server '{}' is turned off",
                 self.id
             )));
         }
-        let mut out = self.client().and_then(|client| client.call(name, args));
+        let mut out = self
+            .client()
+            .and_then(|client| client.call_or_stop(name, args, stop));
         // The server forgot the session and ran nothing: the call goes once more on a new one.
         if matches!(out, Err(McpError::Expired)) {
             self.reconnect();
-            out = self.client().and_then(|client| client.call(name, args));
+            out = self
+                .client()
+                .and_then(|client| client.call_or_stop(name, args, stop));
         }
         if matches!(
             out,
@@ -970,8 +1029,17 @@ impl Tool for McpTool {
     }
 
     /// Sends `args` as they are: the ones prepared, allowed and audited, never resolved again.
-    fn call(&self, args: &Value, _ctx: &ToolCtx) -> Result<String, ToolError> {
-        match self.server.call(&self.remote, args) {
+    fn call(&self, args: &Value, ctx: &ToolCtx) -> Result<String, ToolError> {
+        self.call_or_stop(args, ctx, &NEVER)
+    }
+
+    fn call_or_stop(
+        &self,
+        args: &Value,
+        _ctx: &ToolCtx,
+        stop: &AtomicBool,
+    ) -> Result<String, ToolError> {
+        match self.server.call_or_stop(&self.remote, args, stop) {
             Ok(Ok(text)) => Ok(text),
             Ok(Err(text)) => Err(ToolError::Outside(text)),
             Err(e) => Err(ToolError::Outside(e.to_string())),
