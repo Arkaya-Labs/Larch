@@ -3,8 +3,7 @@
 This page installs Larch from a release, keeps it up to date and removes it. To build it yourself,
 see [Building from source](build.md).
 
-Larch 0.1.1 is for Apple silicon Macs and Windows 11 PCs. Linux builds are coming soon; until then,
-the install commands below say so on Linux and stop without changing anything.
+Larch 0.1.2 is for Apple silicon Macs, Windows 11 PCs and 64-bit x86 Linux.
 
 ## Before you start
 
