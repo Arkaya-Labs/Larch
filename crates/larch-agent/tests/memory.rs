@@ -2647,11 +2647,14 @@ fn the_index_follows_the_dashboards_two_files_and_not_its_refresh_records() {
         let hits = recall_with(dir.path(), "rent", how(&AUTO, "2026-12-01")).unwrap();
         hits.len()
     };
+    let pause = || std::thread::sleep(std::time::Duration::from_millis(50));
+    // The store's files older than the index by more than a clock tick: one of the index's own
+    // time counts as newer (`stale`), which would rebuild it at the next recall whatever changed.
+    pause();
     assert_eq!(rent(), 1);
     let index = memory(dir.path()).join("index.sqlite");
     let built = || fs::metadata(&index).unwrap().modified().unwrap();
     let first = built();
-    let pause = || std::thread::sleep(std::time::Duration::from_millis(50));
     // Refresh records come and go: a new log after the last is deleted or rotated.
     let store = dir.path().join(DIR);
     pause();
