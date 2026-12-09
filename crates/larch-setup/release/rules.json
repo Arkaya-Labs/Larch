@@ -6,6 +6,7 @@
   ],
   "amd_ids": {},
   "flavours": {
+    "x86_64-unknown-linux-gnu":["cpu","cuda","hip"],
     "aarch64-apple-darwin":["cpu","metal"],
     "x86_64-pc-windows-msvc":["cpu","cuda"]
   },
