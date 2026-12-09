@@ -2,7 +2,7 @@
 //! (dashboard_model.rs), which words every figure, the refresh and the empty states. The calls to
 //! the core sit at the end of this file (`load`, `refresh`, `add`, …): each runs off the draw
 //! path through `Ecl::call`, and its answer goes to the model. Under `--demo` there is no core,
-//! and the sample months demo.rs sets stand alone.
+//! and the page has nothing to show.
 //!
 //! Every figure says its value in text, never by colour alone, and is a keyboard stop: Tab and
 //! Shift-Tab move through the month switcher and the figures, Enter or Space opens a figure's
@@ -1042,9 +1042,7 @@ fn lines(s: &mut Ecl, cx: &mut Context<Ecl>) {
 
 /// Opens the file a source line is in with the system's app for it.
 fn open_file(s: &mut Ecl, path: &Path, cx: &mut Context<Ecl>) {
-    if s.core.is_none() {
-        s.say("This is the demo, so its files are not on this computer.");
-    } else if !path.is_file() {
+    if !path.is_file() {
         s.say(format!("{} is no longer there.", path.display()));
     } else {
         cx.open_with_system(path);

@@ -661,8 +661,8 @@ pub struct Hf {
 /// The window.
 pub struct Ecl {
     pub core: Option<Arc<larch_app::App>>,
-    /// The Dashboard's months, sources and refresh: read from the core (dashboard.rs), or under
-    /// `--demo` sample data.
+    /// The Dashboard's months, sources and refresh, read from the core (dashboard.rs); empty
+    /// under `--demo`.
     pub dashboard: crate::dashboard_model::Model,
     /// The Dashboard's focus, for its keys.
     pub dash_focus: FocusHandle,

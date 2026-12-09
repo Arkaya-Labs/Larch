@@ -2,9 +2,9 @@
 
 Money questions about what the dashboard has already read, asked through memory recall: does
 `memory::recall_with` put the ledger entry that answers the question in its 5 places, plain and
-with `memory_links`, and does a model answer from those places? An experiment on the `Demo-memory`
-branch, which indexes the dashboard's checked entries (`dashboard/entries.jsonl`) as memory rows
-of their own (`Source::Ledger`) and lets the name graph read them.
+with `memory_links`, and does a model answer from those places? Recall indexes the dashboard's
+checked entries (`dashboard/entries.jsonl`) as memory rows of their own (`Source::Ledger`) and lets
+the name graph read them.
 
 **Everything here is invented**, as in `bench/agent/dashboard`, whose answer key the questions
 point at. The questions were written by hand, by someone who had read that set and knew how the
@@ -14,8 +14,8 @@ name rules work: treat the scores as a first look, not a held-out measure.
 
 | File | What |
 |---|---|
-| `facts/` | The user's memory: nine facts that give a payee a role ("Kestrel Row Residential is my landlord", "My gym is Ironleaf Gym"), in the forms `memory/links.rs` reads, and three that have nothing to do with money |
-| `questions.json` | 24 questions: `single` (names the payee or the document's words), `dated` (a date phrase too) and `role` (says only the role a fact gives the payee). `answers` are `bench/agent/dashboard/answers.jsonl` ids, any one of which answers it; `value` is what a right answer says, alternatives split by `\|` |
+| `facts/` | The user's memory: eight facts that give a payee a role ("My employer is Tallowbrook Analytics", "My gym is Ironleaf Gym"), in the forms `memory/links.rs` reads, and three that have nothing to do with money |
+| `questions.json` | 22 questions: `single` (names the payee or the document's words), `dated` (a date phrase too) and `role` (says only the role a fact gives the payee). `answers` are `bench/agent/dashboard/answers.jsonl` ids, any one of which answers it; `value` is what a right answer says, alternatives split by `\|` |
 
 ## Run
 
@@ -42,34 +42,34 @@ Recall@5, the right ledger entry among the places:
 |---|---|---|---|
 | The key | single | 11 of 11 | 11 of 11 |
 | | dated | 3 of 3 | 3 of 3 |
-| | role | 2 of 10 | 10 of 10 |
+| | role | 1 of 8 | 8 of 8 |
 | m13's extraction | single | 11 of 11 | 11 of 11 |
 | | dated | 3 of 3 | 3 of 3 |
-| | role | 2 of 10 | 9 of 10 |
+| | role | 1 of 8 | 7 of 8 |
 
 Answers holding the value, m13's extraction, the memory_links.rs answer prompt:
 
-| Model | single /11 | dated /3 | role /10 |
+| Model | single /11 | dated /3 | role /8 |
 |---|---|---|---|
-| m13 | 11 → 11 | 3 → 3 | 2 → 8 |
-| m10 | 10 → 10 | 3 → 3 | 2 → 8 |
+| m13 | 11 → 11 | 3 → 3 | 1 → 6 |
+| m10 | 11 → 10 | 3 → 3 | 1 → 6 |
 
-Recall took 0.4 ms a question plain and 0.9 to 1.0 ms with links, with no model.
+Recall took 0.4 to 0.7 ms a question plain and 1.0 to 1.6 ms with links, with no model.
 
 Through the agent's own chat loop (`larch-agent chat`, the code the app's chat runs), m13, on a
 profile refreshed in the app's core from `bench/agent/dashboard` (a folder and one mailbox, plus the
 November StreamHollow receipt), with the role facts written "*Name* is my *role*". Each question was
 asked in a fresh chat with no earlier chats, one run each:
 
-- **8 of 9 answered right:** landlord, employer, phone bill with its latest due date, streaming
-  price, doctor's bill, electricity due date, insurer renewal, and "no record" for an accountant.
+- **7 of 8 answered right:** employer, phone bill with its latest due date, streaming price,
+  doctor's bill, electricity due date, insurer renewal, and "no record" for an accountant.
 - **The ninth went to web search:** the chat loop sent "How much did StreamHollow charge in
   November?" to the web, not to memory.
 
 Getting there took three fixes, each found in those chats:
 
 1. **The recall tool offered `fact`, `daily` and `ledger` as sources.** The model narrowed money
-   questions to facts, found the landlord's name and not the rent. The schema now offers `memory`
+   questions to facts, and found who was paid and not how much. The schema now offers `memory`
    (everything) and `transcript`. The old names still work for a caller that sends them.
 2. **Each chat noted its recall results in the daily note**, and the next recall found those copies
    first. A `recall` call is no longer noted.

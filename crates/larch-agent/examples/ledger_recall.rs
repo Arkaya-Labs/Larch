@@ -10,7 +10,7 @@
 //! The ledger is bench/agent/dashboard's answer key as the dashboard would keep it (a perfect
 //! extraction), or a dashboard store's `entries.jsonl` (`--entries`), each entry matched to the
 //! key by its file's name and its quote. The set's `facts/` are the user's memory: the roles
-//! ("Kestrel Row Residential is my landlord") that its `role` questions need.
+//! ("My employer is Tallowbrook Analytics") that its `role` questions need.
 
 use std::{
     collections::{BTreeMap, HashMap},

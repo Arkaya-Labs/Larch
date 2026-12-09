@@ -101,8 +101,8 @@ later chats. Facts get saved two ways:
   turn it off.
 
 `recall` also searches what the [Dashboard](dashboard.md) kept: each payment, bill or income with
-its date and the line it came from, so "how much do I owe my landlord?" finds the rent once a fact
-says who your landlord is ("Ridgeview Commons is my landlord").
+its date and the line it came from, so "how much does my employer pay me?" finds the pay once a
+fact says who your employer is ("Tallowbrook Analytics is my employer").
 
 Memory is a set of plain files in `agent/memory` in your data directory. Nothing leaves your
 computer. You can read, edit or delete it under **Settings > Memory** or with any text editor, and

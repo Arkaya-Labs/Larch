@@ -140,17 +140,6 @@
   ]
  },
  {
-  "id": "r01",
-  "kind": "role",
-  "question": "How much do I pay my landlord each month?",
-  "value": "2,150|2150",
-  "answers": [
-   "a001",
-   "a008",
-   "a015"
-  ]
- },
- {
   "id": "r02",
   "kind": "role",
   "question": "How much does my employer pay me?",
@@ -223,15 +212,6 @@
   "value": "15.99",
   "answers": [
    "a074"
-  ]
- },
- {
-  "id": "r09",
-  "kind": "role",
-  "question": "What will my landlord charge after the renewal?",
-  "value": "2,240|2240",
-  "answers": [
-   "a070"
   ]
  },
  {

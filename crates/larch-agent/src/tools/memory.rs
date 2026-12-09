@@ -66,8 +66,8 @@ pub(crate) fn tools() -> Vec<Box<dyn Tool>> {
 }
 
 /// Facts, daily notes with their keys, and the dashboard's money entries, all at once (`memory`):
-/// a model that could narrow a money question to facts ("my landlord" is a fact) found the
-/// landlord and not the rent. Past chats only when named, so a forgotten fact does not come back
+/// a model that could narrow a money question to facts ("my employer" is a fact) found the
+/// employer and not the pay. Past chats only when named, so a forgotten fact does not come back
 /// from a transcript.
 // ponytail: a daily note still logs each `remember` call with its text, so a forgotten fact can
 // still come back from one; log the slug alone there if that matters

@@ -579,7 +579,7 @@ fn named_first(
     n: usize,
 ) -> Result<Vec<Hit>, MemoryError> {
     // Names and roles come from every fact, note and ledger line, whatever `sources` reads: a
-    // recall of the ledger alone still knows that "my landlord" is the payee a fact names. Only
+    // recall of the ledger alone still knows that "my employer" is the payee a fact names. Only
     // lines of `sources` are returned (`hit`).
     let mut stmt = conn.prepare(
         "SELECT path, line, text, source, day FROM lines

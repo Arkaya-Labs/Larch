@@ -853,7 +853,7 @@ fn a_source_the_refresh_could_not_read_is_named_with_its_reason() {
 
 #[test]
 fn before_any_source_the_page_says_what_it_does_and_where_it_stays() {
-    // Under --demo the sources are never listed: no first run, the sample months stand.
+    // Under --demo the sources are never listed: no first run.
     let mut model = Model::default();
     assert!(matches!(model.state(), State::Empty(None)));
     assert!(!model.has_sources());
@@ -991,7 +991,7 @@ fn said(h: &super::Headline) -> Vec<(&str, &str)> {
 fn homes_month_card_is_hidden_without_a_source_or_a_month() {
     let (november, _) = november();
     let months = std::slice::from_ref(&november);
-    // The demo's model before its seed, and the live one before the core lists the sources.
+    // The model under --demo, and the live one before the core lists the sources.
     assert_eq!(Model::default().headline(d(2026, 12, 8)), None);
     // No source added: hidden, whatever the ledger still holds.
     assert_eq!(headline(months, vec![]), None);

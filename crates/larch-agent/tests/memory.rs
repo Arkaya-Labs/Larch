@@ -2146,7 +2146,27 @@ fn a_listing_longer_than_the_recall_budget_keeps_whole_lines_and_counts_the_rest
 /// The money dashboard's store with one invented entry, and its refresh record, which holds the
 /// word "rent" too but is no entry.
 fn a_ledger(data_dir: &Path) {
-    use larch_agent::ledger::{self, Category, Entry, EntryId, Kind, Money, Origin};
+    use larch_agent::ledger::{Category, Kind};
+    let quote = "11/01/2026 | Brackenfold Lettings - rent | $1,875.00 | | $4,210.55";
+    an_entry(
+        data_dir,
+        Kind::Charge,
+        "Brackenfold Lettings",
+        Category::Housing,
+        quote,
+    );
+}
+
+/// The money dashboard's store with one invented entry of $1,875.00 on line 9 of a statement,
+/// dated 1 November 2026, and its refresh record, which holds the word "rent" but is no entry.
+fn an_entry(
+    data_dir: &Path,
+    kind: larch_agent::ledger::Kind,
+    payee: &str,
+    category: larch_agent::ledger::Category,
+    quote: &str,
+) {
+    use larch_agent::ledger::{self, Entry, EntryId, Money, Origin};
     let source = ledger::Source {
         origin: Origin::File {
             path: "/home/user/Paperwork/statement-2026-11.pdf".into(),
@@ -2154,16 +2174,16 @@ fn a_ledger(data_dir: &Path) {
         sha256: String::new(),
         line: 9,
         page: Some(1),
-        quote: "11/01/2026 | Brackenfold Lettings - rent | $1,875.00 | | $4,210.55".into(),
+        quote: quote.into(),
     };
     let entry = Entry {
-        id: EntryId::of(&source, Kind::Charge),
-        kind: Kind::Charge,
-        payee: "Brackenfold Lettings".into(),
+        id: EntryId::of(&source, kind),
+        kind,
+        payee: payee.into(),
         amount: Money::parse("$1,875.00").unwrap(),
         date: chrono::NaiveDate::from_ymd_opt(2026, 11, 1).unwrap(),
         due: None,
-        category: Category::Housing,
+        category,
         source,
     };
     let store = data_dir.join(ledger::store::DIR);
@@ -2215,16 +2235,24 @@ fn a_dashboard_entry_is_one_whole_row_and_its_refresh_records_are_none() {
 
 #[test]
 fn links_lead_a_role_a_fact_gives_to_the_dashboard_entries_of_that_payee() {
+    use larch_agent::ledger::{Category, Kind};
     let dir = tempfile::tempdir().unwrap();
-    a_ledger(dir.path());
+    let quote = "11/01/2026 | TALLOWBROOK ANALYTICS PAYROLL | $1,875.00 | | $4,210.55";
+    an_entry(
+        dir.path(),
+        Kind::Income,
+        "Tallowbrook Analytics",
+        Category::Income,
+        quote,
+    );
     remember(
         dir.path(),
-        "Brackenfold Lettings is my landlord",
+        "Tallowbrook Analytics is my employer",
         "user",
         "agent",
     )
     .unwrap();
-    let question = "How much do I pay my landlord?";
+    let question = "How much does my employer pay me?";
     let paid = |hits: &[larch_agent::memory::Hit]| hits.iter().any(|h| h.source == Source::Ledger);
     let off = recall_with(dir.path(), question, how(&AUTO, "2026-12-01")).unwrap();
     assert!(!paid(&off), "the words alone do not find it: {off:?}");

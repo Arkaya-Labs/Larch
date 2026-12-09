@@ -5,7 +5,7 @@
 //!
 //! It also keeps what the page knows of the live core: the sources added, where a refresh is
 //! (`Refresh`, worded by `Model::status`) and the lines behind an open figure as the core gave
-//! them. Under `--demo` none of that is set, and the sample months stand alone.
+//! them. Under `--demo` none of that is set.
 //!
 //! Payees, quotes, file names and reasons come from documents, mail and connected apps: untrusted
 //! text, shown as data and never acted on. Control and direction-override characters are taken out
@@ -704,7 +704,9 @@ impl Model {
         }
     }
 
-    /// Sets the month of `summary` from it and its `entries`.
+    /// Sets the month of `summary` from it and its `entries`, as the tests make a month; the page
+    /// reads the core's months through `read`.
+    #[cfg(test)]
     pub fn ready(&mut self, summary: &LedgerSummary, entries: &[LedgerEntry]) {
         let view = View::of(summary, entries);
         self.set(view.month, Month::Ready(Box::new(view)));
@@ -821,7 +823,7 @@ impl Model {
 
     /// Home's card on `today`: the newest month made by then (this month, once the ledger is
     /// read), or why it could not be made. None without a source added, and while nothing is made
-    /// yet. Under `--demo` the sample sources and months stand in.
+    /// yet.
     pub fn headline(&self, today: NaiveDate) -> Option<Headline> {
         if !self.sources.as_ref().is_some_and(|v| !v.is_empty()) {
             return None;

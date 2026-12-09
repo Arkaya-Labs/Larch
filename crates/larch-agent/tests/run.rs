@@ -115,7 +115,7 @@ fn an_answer_without_a_call_is_text_then_done() {
 fn a_recall_is_no_daily_note_line() {
     let fake = Fake::new(32768);
     let mut agent = fake.agent();
-    fake.say(&call("recall", json!({"query": "landlord rent"})));
+    fake.say(&call("recall", json!({"query": "rent"})));
     fake.say("I have nothing on that.");
     let got = events(agent.turn("how much is my rent?").unwrap());
     assert_eq!(names(&got), ["call", "result", "text", "done"]);

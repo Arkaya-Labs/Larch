@@ -27,8 +27,8 @@ before 1.0, a minor version can change interfaces and file formats.
 - `larch-agent dashboard-bench` scores the Dashboard's reader on an invented paperwork set with an
   answer key (`bench/agent/dashboard`).
 - Memory recall also searches the Dashboard's entries, each with the line it came from, and links a
-  payee to the role a fact gives it, so a chat answers "how much do I owe my landlord?" from the
-  bills read (`bench/agent/ledger-recall`).
+  payee to the role a fact gives it, so a chat answers "how much does my employer pay me?" from
+  the pay slips read (`bench/agent/ledger-recall`).
 
 ## 0.1.1
 
