@@ -82,6 +82,7 @@ struct kernels {
   // macOS 26.2 and the tensor API, or with LARCH_METAL_ATTN_NAX=0
   id<MTLComputePipelineState> attn_paged_nax[3];
   id<MTLComputePipelineState> gdn_chunk[2];  // head_dim 64 and 128; nil when LARCH_METAL_GDN_CHUNK=0
+  id<MTLComputePipelineState> gdn_few[2];    // head_dim 64 and 128; nil when LARCH_METAL_GDN_FEW=0
 };
 // How a device's streams feed the GPU, read from the environment at device_open, which rejects a value other
 // than 0 or 1 (0 to 16 for LARCH_METAL_MOE_STAGED_ROWS):
@@ -107,6 +108,10 @@ struct kernels {
 //   check steps) give each simdgroup one state row (vv_gdn1); 0 keeps GDN_ROWS rows a simdgroup, for A/B timing.
 // LARCH_METAL_GDN_CHUNK (default 1): the other gdn steps (prefill) at head_dim 64 or 128 take vv_gdn_chunk, 8 rows
 //   at a time on simdgroup matrices (MLX's chunked delta rule); 0 keeps vv_gdn's row-by-row walk, for A/B timing.
+// LARCH_METAL_GDN_FEW (default 1): gdn steps of more than one and up to GDN_FEW_MAX rows a sequence on average
+//   (check steps) at head_dim 64 or 128 take vv_gdn_few (Splash's verify_gdn_fused layout: each row's norms and
+//   gates staged once a v head, state rows in registers), vv_gdn1's bits; 0 keeps vv_gdn1 (LARCH_METAL_GDN_WIDE's
+//   path), for A/B timing.
 // LARCH_METAL_MOE_NARROW (default 1): mmvq_id at decode and check row counts on experts under 1024 wide takes
 //   vv_mmvq_id1n, which keeps all 32 lanes busy; 0 keeps vv_mmvq_id1, for A/B timing.
 // LARCH_METAL_MOE_NAX (default 1): a prefill's grouped Q3_K and Q4_K mmvq_id under 32 pairs an expert takes
@@ -153,7 +158,7 @@ struct kernels {
 // LARCH_METAL_SPAN_SPLITS (default 0, auto): vv_attn_span's split count, 1 to ATTN_MAX_SPLITS, for the Mac's sweep.
 struct feed {
   bool concurrent = true, commit = true, profile = false, simd_kernels = true, moe_prefetch = true, gdn_wide = true,
-       moe_narrow = true, gdn_chunk = true, attn_nax = true, attn_nax_hm = false, moe_nax = true,
+       moe_narrow = true, gdn_chunk = true, gdn_few = true, attn_nax = true, attn_nax_hm = false, moe_nax = true,
        verify_one_row = false, row_share = false, expert_planes = false, profile_log = false, span_attn = true;
   uint32_t moe_staged_rows = 0, span_splits = 0, pl_tile_rows = 0;
 };
@@ -241,6 +246,7 @@ static larch_status read_feed(feed* f) {
                                  std::pair{"LARCH_METAL_GDN_WIDE", &f->gdn_wide},
                                  std::pair{"LARCH_METAL_MOE_NARROW", &f->moe_narrow},
                                  std::pair{"LARCH_METAL_GDN_CHUNK", &f->gdn_chunk},
+                                 std::pair{"LARCH_METAL_GDN_FEW", &f->gdn_few},
                                  std::pair{"LARCH_METAL_ATTN_NAX", &f->attn_nax},
                                  std::pair{"LARCH_METAL_ATTN_NAX_HM", &f->attn_nax_hm},
                                  std::pair{"LARCH_METAL_MOE_NAX", &f->moe_nax},
@@ -676,6 +682,8 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
     k.gdn_tree = pipe("vv_gdn_tree", 32 * GDN_SG);
     for (int wide = 0; wide < 2 && fed.gdn_chunk; ++wide)
       k.gdn_chunk[wide] = opt("vv_gdn_chunk" + std::to_string(64 << wide), 32 * GDN_SG);
+    for (int wide = 0; wide < 2 && fed.gdn_few; ++wide)  // nil keeps vv_gdn1
+      k.gdn_few[wide] = opt("vv_gdn_few" + std::to_string(64 << wide), 32 * GDN_FEW_SG);
     for (int wide = 0; wide < 3 && tensor_capable && !tensor_off; ++wide)  // nil keeps vv_attn
       k.attn_flash[wide] = opt("vv_attn_flash" + std::to_string(64 << wide), ATTN_FLASH_SG * 32);
     for (int wide = 0; wide < 3 && tensor_capable && !tensor_off && fed.span_attn; ++wide)  // nil keeps vv_attn_split
@@ -2073,8 +2081,21 @@ larch_status gdn(larch_stream* vs, const larch_tensor* qkv, const larch_tensor* 
     // ponytail: by the call's average rows a sequence, so a prefill batched with many decodes walks rows one
     // simdgroup a row; split the call by sequence length when mixed batches show gdn in a profile.
     const bool few = in.rows <= GDN_WIDE_ROWS * slots.rows, wide = few && s->dev->fed.gdn_wide;
-    id<MTLComputePipelineState> chunk =
-        few || (state->head_dim != 64 && state->head_dim != 128) ? nil : ks(vs).gdn_chunk[state->head_dim / 128];
+    const bool hd64_128 = state->head_dim == 64 || state->head_dim == 128;
+    // Check steps: vv_gdn_few, a threadgroup a v head (split GDN_FEW_SPLIT ways) and sequence; a sequence of other
+    // lengths in the same call takes its rows in chunks. One row a sequence keeps vv_gdn1, faster there.
+    if (id<MTLComputePipelineState> few_rows =
+            in.rows > slots.rows && in.rows <= GDN_FEW_MAX * slots.rows && hd64_128
+                ? ks(vs).gdn_few[state->head_dim / 128]
+                : nil) {
+      encode(s, few_rows,
+             {input(in), input(al), input(be), input(dt), input(av), at(st), input(slots), input(lens),
+              input_or(snaps, at(lens)), at(o)},
+             gdn_arguments(c, state, eps), MTLSizeMake(GDN_FEW_SPLIT, state->v_heads, NSUInteger(slots.rows)),
+             MTLSizeMake(32, GDN_FEW_SG, 1), false);
+      return;
+    }
+    id<MTLComputePipelineState> chunk = few || !hd64_128 ? nil : ks(vs).gdn_chunk[state->head_dim / 128];
     const uint32_t rows_per_group = (chunk ? 8 : wide ? 1 : GDN_ROWS) * GDN_SG;
     encode(s, chunk ? chunk : wide ? ks(vs).gdn1 : ks(vs).gdn,
            {input(in), input(al), input(be), input(dt), input(av), at(st), input(slots), input(lens),

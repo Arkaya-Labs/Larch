@@ -2090,6 +2090,145 @@ kernel void vv_gdn_tree(bytes_in qkv [[buffer(0)]], bytes_in alpha [[buffer(1)]]
   }
 }
 
+/// gdn for steps of a few rows a sequence (check steps): Splash's verify_gdn_fused structure (runtime/metal/kernels/
+/// decode/gdn.metal, without its tape and fold) on vv_gdn's math. Threadgroup (split x, v head h, sequence s) of
+/// GDN_FEW_SG simdgroups, holding HD / GDN_FEW_SPLIT rows of h's matrix M from jt. Per chunk of up to GDN_FEW_ROWS of
+/// the sequence's rows, a prologue stages what every vv_gdn simdgroup redoes for itself, once for the threadgroup,
+/// one simdgroup a row: q, k and v as read (f16), 1 / |q|, 1 / |k|, the decay e^g, b and the row's snapshot slot.
+/// Then each simdgroup walks its rows of M two at a time in registers (Splash's RowsInFlight) through the chunk's
+/// rows, loading its next two rows before storing these. A row's math is gdn_step's op for op (q and k scaled as
+/// read, the same sums), so the outputs, snapshots and state are vv_gdn1's bits. A sequence of more rows than a
+/// chunk takes its chunks in turn, its state through the live slot between them; one of none leaves the slot as is.
+template <uint HD>
+kernel void vv_gdn_few(bytes_in qkv [[buffer(0)]], bytes_in alpha [[buffer(1)]], bytes_in beta [[buffer(2)]],
+                       bytes_in dt_bias [[buffer(3)]], bytes_in a_log [[buffer(4)]], device uchar* st [[buffer(5)]],
+                       bytes_in slots [[buffer(6)]], bytes_in lens [[buffer(7)]], bytes_in snaps [[buffer(8)]],
+                       device uchar* out [[buffer(9)]], constant gdn_args& a [[buffer(10)]],
+                       uint3 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]]) {
+  constexpr uint E = HD / 32, C = GDN_FEW_ROWS, F = 2, ROWS = HD / GDN_FEW_SPLIT, BATCHES = ROWS / (GDN_FEW_SG * F);
+  static_assert(BATCHES > 0 && BATCHES * GDN_FEW_SG * F * GDN_FEW_SPLIT == HD, "whole row pairs a simdgroup");
+  static_assert(C % GDN_FEW_SG == 0, "whole prologue rows a simdgroup");
+  // 3 C HD halves and 5 C words: 6,304 bytes at HD 128 and C 8 (shader validation counts it twice against 32 KB).
+  threadgroup half tq[C][HD], tk[C][HD], tv[C][HD];
+  threadgroup float tqi[C], tki[C], tgate[C], tb[C];
+  threadgroup int tsnap[C];
+  const uint h = tg.y, s = tg.z, kq = h % a.k_heads, jt = tg.x * ROWS;
+  const uint r0 = gdn_first_row(lens, a, s), len = uint(max(at<int>(lens, a.lens_rs, s), 0));
+  if (len == 0) return;  // the whole threadgroup, before any barrier
+  const u64 head = (u64(h) * HD + jt) * HD;  // floats from a slot's start to row jt of h's matrix
+  device float* live = (device float*)(st + u64(uint(at<int>(slots, a.slots_rs, s))) * a.state_rs) + head;
+  const float dt = at<float>(dt_bias, a.dt_rs, h), av = at<float>(a_log, a.a_rs, h);
+  for (uint c0 = 0; c0 < len; c0 += C) {
+    const uint n = min(C, len - c0);
+    // The prologue: row t of the chunk on simdgroup t % GDN_FEW_SG. A simdgroup past the chunk's rows computes its
+    // last row again and writes none of it, as Splash's prologue does (skipping that work miscompiled on Apple9).
+    for (uint p = 0; p < C / GDN_FEW_SG; ++p) {
+      const uint t = p * GDN_FEW_SG + sg, r = r0 + c0 + min(t, n - 1);
+      device const half* row = (device const half*)(qkv + u64(r) * a.in_rs);
+      half qh[E], kh[E], vh[E];
+      float qq = 0, kk = 0;
+#pragma unroll
+      for (uint e = 0; e < E; ++e) {
+        qh[e] = row[kq * HD + 32 * e + lane];
+        kh[e] = row[(a.k_heads + kq) * HD + 32 * e + lane];
+        vh[e] = row[(2 * a.k_heads + h) * HD + 32 * e + lane];
+        const float q = float(qh[e]), k = float(kh[e]);
+        qq += q * q;
+        kk += k * k;
+      }
+      const float qi = 1.0f / sqrt(simd_sum(qq) + a.eps), ki = 1.0f / sqrt(simd_sum(kk) + a.eps);
+      const float x = at<float>(alpha + u64(r) * a.alpha_rs, 4, h) + dt;
+      const float gate = exp((x > 20.0f ? x : log(1.0f + exp(x))) * av);
+      const float b = 1.0f / (1.0f + exp(-at<float>(beta + u64(r) * a.beta_rs, 4, h)));
+      if (t < n) {
+#pragma unroll
+        for (uint e = 0; e < E; ++e) {
+          tq[t][32 * e + lane] = qh[e];
+          tk[t][32 * e + lane] = kh[e];
+          tv[t][32 * e + lane] = vh[e];
+        }
+        if (lane == 0) {
+          tqi[t] = qi;
+          tki[t] = ki;
+          tgate[t] = gate;
+          tb[t] = b;
+          tsnap[t] = a.has_snaps ? at<int>(snaps, a.snaps_rs, r) : -1;
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // The scan: batch i's rows of M are jt + j0 and jt + j0 + 1, j0 = (i GDN_FEW_SG + sg) F.
+    float m[F][E], nx[F][E] = {};
+#pragma unroll
+    for (uint j = 0; j < F; ++j)
+#pragma unroll
+      for (uint e = 0; e < E; ++e) m[j][e] = live[(sg * F + j) * HD + 32 * e + lane];
+    for (uint i = 0; i < BATCHES; ++i) {
+      const uint j0 = (i * GDN_FEW_SG + sg) * F;
+      if (i + 1 < BATCHES) {
+        const uint j1 = j0 + GDN_FEW_SG * F;
+#pragma unroll
+        for (uint j = 0; j < F; ++j)
+#pragma unroll
+          for (uint e = 0; e < E; ++e) nx[j][e] = live[(j1 + j) * HD + 32 * e + lane];
+      }
+      for (uint t = 0; t < n; ++t) {
+        // gdn_step's arithmetic, its q and k from the prologue's halves and norms.
+        float q[E], k[E];
+        const float qi = tqi[t], ki = tki[t], gate = tgate[t], b = tb[t];
+#pragma unroll
+        for (uint e = 0; e < E; ++e) {
+          q[e] = float(tq[t][32 * e + lane]);
+          k[e] = float(tk[t][32 * e + lane]);
+        }
+#pragma unroll
+        for (uint e = 0; e < E; ++e) q[e] *= qi, k[e] *= ki;
+        float mk[F], o[F];
+#pragma unroll
+        for (uint j = 0; j < F; ++j) {
+          mk[j] = 0;
+#pragma unroll
+          for (uint e = 0; e < E; ++e) {
+            m[j][e] *= gate;
+            mk[j] += m[j][e] * k[e];
+          }
+          mk[j] = simd_sum(mk[j]);
+        }
+#pragma unroll
+        for (uint j = 0; j < F; ++j) {
+          const float d = (float(tv[t][jt + j0 + j]) - mk[j]) * b;
+          float mq = 0;
+#pragma unroll
+          for (uint e = 0; e < E; ++e) {
+            m[j][e] += d * k[e];
+            mq += m[j][e] * q[e];
+          }
+          o[j] = simd_sum(mq) * a.scale;
+        }
+        gdn_out<F>(o, out, a, r0 + c0 + t, h, jt + j0, lane);
+        const int snap = tsnap[t];
+        if (snap >= 0) {
+          device float* dst = (device float*)(st + u64(uint(snap)) * a.state_rs) + head;
+#pragma unroll
+          for (uint j = 0; j < F; ++j)
+#pragma unroll
+            for (uint e = 0; e < E; ++e) dst[(j0 + j) * HD + 32 * e + lane] = m[j][e];
+        }
+      }
+#pragma unroll
+      for (uint j = 0; j < F; ++j)
+#pragma unroll
+        for (uint e = 0; e < E; ++e) {
+          live[(j0 + j) * HD + 32 * e + lane] = m[j][e];
+          m[j][e] = nx[j][e];
+        }
+    }
+    // The next chunk's prologue overwrites what this one's scan reads.
+    if (c0 + C < len) threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+
 // Element col of chunk row i (sequence row r + i) of qkv, 0 past the chunk's n rows.
 static inline float gdn_in(bytes_in qkv, u64 rs, uint r, uint i, uint n, uint col) {
   return i < n ? float(((device const half*)(qkv + u64(r + i) * rs))[col]) : 0.0f;
@@ -2297,6 +2436,8 @@ template [[host_name("vv_gdn")]] kernel decltype(vv_gdn<GDN_ROWS>) vv_gdn<GDN_RO
 template [[host_name("vv_gdn1")]] kernel decltype(vv_gdn<1>) vv_gdn<1>;
 template [[host_name("vv_gdn_chunk64")]] kernel decltype(vv_gdn_chunk<64>) vv_gdn_chunk<64>;
 template [[host_name("vv_gdn_chunk128")]] kernel decltype(vv_gdn_chunk<128>) vv_gdn_chunk<128>;
+template [[host_name("vv_gdn_few64")]] kernel decltype(vv_gdn_few<64>) vv_gdn_few<64>;
+template [[host_name("vv_gdn_few128")]] kernel decltype(vv_gdn_few<128>) vv_gdn_few<128>;
 
 // out = a + b, out may be a. rs0 a, rs1 b, rs2 out.
 kernel void vv_add(bytes_in a_ [[buffer(0)]], bytes_in b [[buffer(1)]], device uchar* out [[buffer(2)]],

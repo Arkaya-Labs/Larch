@@ -239,6 +239,14 @@ struct attn_args {
 #define GDN_WIDE_ROWS 32  // gdn rows a sequence, on average, up to which each simdgroup takes one state row
 #define GDN_MAX_HD 256
 #define GDN_MAX_TAPS 8
+/// vv_gdn_few (Splash's verify_gdn_fused layout): GDN_FEW_SG simdgroups a v head, which stage GDN_FEW_ROWS of a
+/// sequence's rows at a time (Splash's narrow rows: its 16-row kernel ran 13-19% slower at 8 rows for its larger
+/// threadgroup memory), over GDN_FEW_SPLIT threadgroups a head (Splash: 1). gdn steps of more than one and up to
+/// GDN_FEW_MAX rows a sequence on average (check steps) take it at head_dim 64 and 128.
+#define GDN_FEW_SG 8
+#define GDN_FEW_ROWS 8
+#define GDN_FEW_SPLIT 1
+#define GDN_FEW_MAX 16
 struct gdn_args {
   u64 in_rs, out_rs, w_rs, alpha_rs, beta_rs, dt_rs, a_rs, slots_rs, lens_rs, snaps_rs, state_rs;
   u32 seqs, channels, taps, k_heads, v_heads, hd, has_snaps;
