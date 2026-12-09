@@ -25,7 +25,10 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
-use super::{Dropped, Entry, EntryId, Origin, Summary, Unread, summary::summarize};
+use super::{
+    Dropped, Entry, EntryId, ID_HEX, Kind, Origin, Source, Summary, Unread,
+    summary::summarize_months,
+};
 
 /// The store's folder in the data folder.
 pub const DIR: &str = "dashboard";
@@ -309,7 +312,20 @@ impl Store {
     /// coverage: those read, those that failed or are `torn` and why, and what their readers
     /// dropped.
     pub fn summary(&self, month: NaiveDate, today: NaiveDate) -> Summary {
-        let mut summary = summarize(&self.entries, month, today);
+        self.summaries(&[month], today).remove(0)
+    }
+
+    /// `summary` of each of `months`, the entries grouped once (`summarize_months`).
+    pub fn summaries(&self, months: &[NaiveDate], today: NaiveDate) -> Vec<Summary> {
+        let mut summaries = summarize_months(&self.entries, months, today);
+        for summary in &mut summaries {
+            self.cover(summary);
+        }
+        summaries
+    }
+
+    /// Adds the sources' part of `summary`'s coverage.
+    fn cover(&self, summary: &mut Summary) {
         let coverage = &mut summary.coverage;
         let whole = |r: &&SourceRecord| {
             r.error.is_none() && r.failed.is_none() && !self.torn.contains(&r.origin)
@@ -334,7 +350,6 @@ impl Store {
         let dropped = self.sources.iter().filter(whole).flat_map(|r| &r.dropped);
         let summed = std::mem::take(&mut coverage.dropped);
         coverage.dropped = dropped.cloned().chain(summed).collect();
-        summary
     }
 }
 
@@ -510,7 +525,8 @@ fn reconcile(entries: Vec<Entry>, sources: &[SourceRecord]) -> (Vec<Entry>, Vec<
 }
 
 /// The entries in `file`, none when it does not exist. A line that is no entry, or whose id is
-/// not its source line's and kind's, is `StoreError::Corrupt`.
+/// not its source line's and kind's, is `StoreError::Corrupt`; one an earlier build named
+/// (`preview_id`) reads with its id of now.
 fn read_entries(file: &Path) -> Result<Vec<Entry>, StoreError> {
     let Some(bytes) = read_file(file)? else {
         return Ok(Vec::new());
@@ -527,17 +543,27 @@ fn read_entries(file: &Path) -> Result<Vec<Entry>, StoreError> {
     }
     let mut entries = Vec::with_capacity(lines.len());
     for (i, line) in lines.into_iter().enumerate() {
-        let entry: Entry =
+        let mut entry: Entry =
             serde_json::from_slice(line).map_err(|e| corrupt(i + 1, e.to_string()))?;
-        if entry.id != EntryId::of(&entry.source, entry.kind) {
+        let id = EntryId::of(&entry.source, entry.kind);
+        if entry.id != id && entry.id != preview_id(&entry.source, entry.kind) {
             return Err(corrupt(
                 i + 1,
                 "the id is not its source line's and kind's".into(),
             ));
         }
+        entry.id = id;
         entries.push(entry);
     }
     Ok(entries)
+}
+
+/// The id builds before the origin was part of it gave the entry of `kind` on `source`'s line:
+/// of its text's SHA-256, line and kind alone. The next write of the store gives the id of now.
+fn preview_id(source: &Source, kind: Kind) -> EntryId {
+    let key = format!("{}:{}:{}", source.sha256, source.line, kind.id_name());
+    let hash = larch::bench::hex(&larch::bench::sha256(key.as_bytes()));
+    EntryId(hash[..ID_HEX].to_owned())
 }
 
 /// The records in `file`, none when it does not exist. The file holds a JSON list with one

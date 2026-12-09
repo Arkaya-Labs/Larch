@@ -9,7 +9,12 @@
 //! prompt, never in the system prompt; workers get no tools, and nothing a worker writes is kept
 //! until Rust has checked it against the line.
 
-use std::{collections::BTreeSet, iter, path::PathBuf, sync::atomic::AtomicBool};
+use std::{
+    collections::{BTreeSet, HashSet},
+    iter,
+    path::PathBuf,
+    sync::atomic::AtomicBool,
+};
 
 use chrono::{Datelike, NaiveDate};
 use larch::{GenParams, Larch, api::Grammar};
@@ -366,6 +371,8 @@ struct Text<'a> {
     lines: Vec<&'a str>,
     /// The one currency the text names (`named_currency`), which its bare sums are in.
     currency: Option<Currency>,
+    /// Its words: runs of letters and digits, lower-cased.
+    words: HashSet<String>,
 }
 
 impl<'a> Text<'a> {
@@ -377,6 +384,7 @@ impl<'a> Text<'a> {
                 .map(|l| l.trim_end_matches(['\n', '\r']))
                 .collect(),
             currency: super::named_currency(&doc.text),
+            words: words(&doc.text).collect(),
         }
     }
 }
@@ -385,16 +393,21 @@ impl<'a> Text<'a> {
 ///
 /// - Its line is one of `ex`'s, with text; the line is copied whole from the document as the
 ///   quote, never from the reply.
-/// - It names a payee.
+/// - It names a payee, and the document names it: some word of it (`payee_words`) is a word of
+///   the text.
 /// - Its amount reads as one sum (`Money::parse`) and the line writes that sum (`writes`): the
 ///   same currency and the same digits, thousands separators aside. In a document that names one
 ///   currency, an amount or a sum on the line with no currency mark is in that one.
 /// - Its sign is the reply's, since a statement may show a debit as "-1,850.00", but a negative
 ///   amount, a refund, needs a minus on the line's sum or a word of `REFUND_WORDS` on the line,
-///   and a line that says `REFUND_ONLY` gives no positive entry but income.
+///   and a line that says `REFUND_ONLY` gives no positive entry but income. Income needs a word
+///   of `INCOME_WORDS` on its line, or the lines read to say they are a remittance
+///   (`REMITTANCE`): a purchase is no income.
 /// - Its date, and its due date if it has one, are days written `YYYY-MM-DD`, and when the line
 ///   carries a date (`days`) the date is one of them, or the due date is every one of them, as on
-///   a bill's line that gives only the day it is due. The due date is on some line of `ex`.
+///   a bill's line that gives only the day it is due. The due date is on its line, or on the
+///   nearest of the lines read that show a date and say it is due (`DUE_WORDS`): a bill writes it
+///   beside or below its amount, and another bill's, or the day it was issued, is not.
 fn check(doc: &Document, text: &Text, ex: &Excerpt, reported: Reported) -> Result<Entry, String> {
     let (first, last) = shows(ex);
     let n = reported.line;
@@ -408,6 +421,9 @@ fn check(doc: &Document, text: &Text, ex: &Excerpt, reported: Reported) -> Resul
     let payee = reported.payee.trim();
     if payee.is_empty() {
         return Err("no payee".into());
+    }
+    if !payee_words(payee).any(|w| text.words.contains(&w)) {
+        return Err(format!("the payee {payee} is not named in the document"));
     }
     let written = &reported.amount;
     let amount = match (Money::parse(written), text.currency) {
@@ -429,6 +445,13 @@ fn check(doc: &Document, text: &Text, ex: &Excerpt, reported: Reported) -> Resul
     }
     if amount.minor > 0 && reported.kind != Kind::Income && says(&REFUND_ONLY) {
         return Err(format!("line {n} is a refund, which is negative"));
+    }
+    let read =
+        || (first..=last).filter_map(|k| Some((k, *text.lines.get(usize::try_from(k - 1).ok()?)?)));
+    let remittance =
+        || read().any(|(_, l)| REMITTANCE.iter().any(|r| l.to_lowercase().contains(r)));
+    if reported.kind == Kind::Income && !says(&INCOME_WORDS) && !remittance() {
+        return Err(format!("line {n} shows no income"));
     }
     let day = |text: &str, what: &str| {
         yyyy_mm_dd(text).ok_or_else(|| format!("the {what} \"{text}\" is not a day as YYYY-MM-DD"))
@@ -453,12 +476,23 @@ fn check(doc: &Document, text: &Text, ex: &Excerpt, reported: Reported) -> Resul
     if !on_line.is_empty() && !dated && !only_due {
         return Err(format!("line {n} does not show the date {date}"));
     }
-    // A due date is on some line read, as a bill writes it beside or below its amount.
     if let Some(due) = due {
-        let shown = (first..=last).filter_map(|k| text.lines.get(usize::try_from(k - 1).ok()?));
-        if !shown.flat_map(|l| days(l)).any(|r| is(due)(&r)) {
+        let says_due = |l: &str| {
+            let l = l.to_lowercase();
+            DUE_WORDS.iter().any(|w| l.contains(w))
+        };
+        let due_lines: Vec<(u64, Vec<Vec<Date>>)> = (read())
+            .filter(|&(k, l)| k != n && says_due(l))
+            .map(|(k, l)| (k.abs_diff(n), days(l)))
+            .filter(|(_, d)| !d.is_empty())
+            .collect();
+        let nearest = due_lines.iter().map(|(d, _)| *d).min();
+        let near = (due_lines.iter())
+            .filter(|(d, _)| Some(*d) == nearest)
+            .any(|(_, readings)| readings.iter().any(is(due)));
+        if !on_line.iter().any(is(due)) && !near {
             return Err(format!(
-                "lines {first} to {last} do not show the due date {due}"
+                "the due date {due} is not on line {n} or on the due line nearest it"
             ));
         }
     }
@@ -514,6 +548,63 @@ const REFUND_WORDS: [&str; 9] = [
 ];
 /// Words that make a line's sum money back and nothing else: no positive charge, bill or renewal.
 const REFUND_ONLY: [&str; 5] = ["refund", "refunded", "reversal", "reversed", "chargeback"];
+
+/// Words of a line whose sum may be income: pay, a deposit, a dividend, money back.
+const INCOME_WORDS: [&str; 21] = [
+    "pay",
+    "payroll",
+    "salary",
+    "salaries",
+    "wage",
+    "wages",
+    "dividend",
+    "dividends",
+    "interest",
+    "deposit",
+    "deposits",
+    "credit",
+    "credited",
+    "refund",
+    "refunded",
+    "reimbursement",
+    "earnings",
+    "income",
+    "bonus",
+    "remittance",
+    "remitted",
+];
+
+/// What lines read say, lower-cased, when they are a payer's advice of a payment to the user,
+/// whose amount line says only "Amount".
+const REMITTANCE: [&str; 2] = ["remittance", "payment advice"];
+
+/// What a line that gives a due date says, lower-cased: the day a bill is due, a plan next
+/// charges or renews, or a registration expires.
+// shortcut: English words only; add the user's languages when a bill in another one loses its
+// due date
+const DUE_WORDS: [&str; 9] = [
+    "due", "pay by", "payable", "deadline", "before", "renew", "expir", "until", "next",
+];
+
+/// Words of a payee too common to say the document names it.
+const PAYEE_SKIP: [&str; 9] = ["the", "and", "inc", "llc", "ltd", "co", "of", "for", "corp"];
+
+/// The words of `text`: its runs of letters and digits, lower-cased.
+fn words(text: &str) -> impl Iterator<Item = String> + '_ {
+    (text.split(|c: char| !c.is_alphanumeric()))
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+}
+
+/// The words of `payee` that say a document names it: those of three or more letters or digits
+/// not in `PAYEE_SKIP`, or, when it has none ("BP"), every word not in it.
+fn payee_words(payee: &str) -> impl Iterator<Item = String> {
+    let all: Vec<String> = words(payee)
+        .filter(|w| !PAYEE_SKIP.contains(&w.as_str()))
+        .collect();
+    let long = all.iter().any(|w| w.chars().count() >= 3);
+    (all.into_iter()).filter(move |w| !long || w.chars().count() >= 3)
+}
 
 /// Characters around a number in which `writes` looks for its currency, a minus and blanks.
 const AROUND: usize = 16;

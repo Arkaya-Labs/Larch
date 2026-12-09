@@ -385,20 +385,21 @@ fn a_cut_never_splits_what_the_eye_reads_as_one_character() {
 
 #[test]
 fn coverage_is_worded_for_none_one_and_many() {
-    assert_eq!(coverage_line(0, 0, 0), "No documents read");
+    assert_eq!(coverage_line(0, 0, 0, 0), "No documents read");
     assert_eq!(
-        coverage_line(0, 2, 0),
+        coverage_line(0, 2, 0, 0),
         "No documents read, 2 could not be read"
     );
     assert_eq!(
-        coverage_line(1, 1, 1),
-        "1 document read, 1 could not be read, 1 number dropped"
+        coverage_line(1, 1, 1, 1),
+        "1 document read, 1 could not be read, 1 number dropped, 1 payment may be counted twice"
     );
     assert_eq!(
-        coverage_line(41, 2, 3),
-        "41 documents read, 2 could not be read, 3 numbers dropped"
+        coverage_line(41, 2, 3, 2),
+        "41 documents read, 2 could not be read, 3 numbers dropped, 2 payments may be counted \
+         twice"
     );
-    assert_eq!(coverage_line(41, 0, 0), "41 documents read");
+    assert_eq!(coverage_line(41, 0, 0, 0), "41 documents read");
 }
 
 #[test]
@@ -514,6 +515,76 @@ fn the_coverage_panel_lists_what_was_left_out_and_why() {
                 "bills.mbox",
                 "message <k2@example.invalid>, line 40",
                 Some("$1,850 may be thousands or decimals.")
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_payment_that_may_be_counted_twice_is_listed_with_the_other() {
+    let (mut summary, entries) = november();
+    let line = entry(
+        "card-2026-11.pdf",
+        Some(1),
+        14,
+        LedgerKind::Charge,
+        "Corner Grocer",
+        "$12.50",
+        d(2026, 11, 14),
+        LedgerCategory::Food,
+        "11/14 CORNER GROCER 12.50",
+    );
+    let receipt = entry(
+        "receipt-corner-grocer.txt",
+        None,
+        9,
+        LedgerKind::Charge,
+        "Corner Grocer",
+        "$12.50",
+        d(2026, 11, 15),
+        LedgerCategory::Food,
+        "TOTAL $12.50",
+    );
+    summary.coverage.maybe_same = vec![[line, receipt]];
+    let view = View::of(&summary, &entries);
+    assert_eq!(
+        view.coverage,
+        "41 documents read, 1 payment may be counted twice"
+    );
+    let panel = view.panel(Figure::Coverage, None).unwrap();
+    let rows: Vec<_> = (panel.rows.iter())
+        .map(|r| {
+            (
+                r.what.as_str(),
+                r.file.as_str(),
+                r.place.as_str(),
+                r.quote.as_deref(),
+                r.why.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (
+                "Corner Grocer · $12.50 · Nov 14",
+                "card-2026-11.pdf",
+                "page 1, line 14",
+                Some("11/14 CORNER GROCER 12.50"),
+                Some(
+                    "Maybe the same payment as the one in receipt-corner-grocer.txt on Nov 15: \
+                     both are counted"
+                )
+            ),
+            (
+                "Corner Grocer · $12.50 · Nov 15",
+                "receipt-corner-grocer.txt",
+                "line 9",
+                Some("TOTAL $12.50"),
+                Some(
+                    "Maybe the same payment as the one in card-2026-11.pdf on Nov 14: both are \
+                     counted"
+                )
             ),
         ]
     );

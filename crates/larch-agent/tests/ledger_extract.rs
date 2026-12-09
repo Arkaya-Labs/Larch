@@ -405,7 +405,7 @@ fn a_date_the_line_does_not_show_is_dropped() {
                 Amount due $82.15 by Nov 15, 2026\n\
                 Your plan renews on 1 December 2026 at $99.00\n\
                 Statement date 2026-10-20, amount due $45.00 by 2026-11-15\n\
-                Gift from a friend $20.00\n";
+                Deposit: gift from a friend $20.00\n";
     let script = Script::new(vec![vec![listing(&[
         // Kept: the line's date; a day and month without a year; a date in words.
         entry(2, "charge", "Larkspur", "$1,850.00", "2026-10-01"),
@@ -423,7 +423,7 @@ fn a_date_the_line_does_not_show_is_dropped() {
         // Kept: a line with no date leaves the date to the excerpt.
         entry(8, "income", "A friend", "$20.00", "2026-10-31"),
         // Dropped: another day; another year; the line's own form, not YYYY-MM-DD; no day.
-        entry(2, "income", "Larkspur", "$1,850.00", "2026-10-02"),
+        entry(2, "billDue", "Larkspur", "$1,850.00", "2026-10-02"),
         entry(4, "charge", "Streamly Plus", "$15.49", "2026-05-10"),
         entry(2, "subscription", "Larkspur", "$1,850.00", "10/01/2026"),
         entry(8, "charge", "A friend", "$20.00", "2026-02-30"),
@@ -481,7 +481,7 @@ fn a_figure_date_is_read_either_way_round_and_a_sum_is_no_date() {
                 03/10 CAFE AURORA $4.50\n\
                 ACME 12.05 EUR and 1.850.000 EUR\n";
     let script = Script::new(vec![vec![listing(&[
-        entry(1, "income", "Cafe Aurora", "$4.50", "2026-10-04"),
+        entry(1, "subscription", "Cafe Aurora", "$4.50", "2026-10-04"),
         entry(1, "charge", "Cafe Aurora", "$4.50", "2026-03-10"),
         entry(2, "subscription", "Cafe Aurora", "$4.50", "2026-10-03"),
         entry(3, "charge", "Acme", "12,05 EUR", "2026-07-01"),
@@ -536,7 +536,7 @@ fn a_line_gives_one_entry_and_each_copy_of_a_text_its_own() {
 }
 
 #[test]
-fn a_refund_is_negative_on_its_line_and_a_due_date_is_on_a_line_read() {
+fn a_refund_is_negative_on_its_line_and_a_due_date_is_on_its_due_line() {
     let text = "Orchardine card statement\n\
                 Nov 18 | Quillnest Books | $18.40\n\
                 Nov 20 | Larkspire Outfitters - refund | -$42.00\n\
@@ -551,7 +551,7 @@ fn a_refund_is_negative_on_its_line_and_a_due_date_is_on_a_line_read() {
         ),
         // A refund the line does not show.
         entry(2, "charge", "Quillnest Books", "-$18.40", "2026-11-18"),
-        // A bill due a day no line gives, then one the lines do give.
+        // A bill due a day no line gives, then the day its due line gives.
         due(
             entry(4, "billDue", "Copperwick Power", "$73.33", "2026-11-21"),
             "2026-12-15",
@@ -570,7 +570,10 @@ fn a_refund_is_negative_on_its_line_and_a_due_date_is_on_a_line_read() {
             (Some(3), "line 3 is a refund, which is negative"),
             (Some(3), "line 3 is a refund, which is negative"),
             (Some(2), "line 2 shows no refund of -$18.40"),
-            (Some(4), "lines 1 to 5 do not show the due date 2026-12-15"),
+            (
+                Some(4),
+                "the due date 2026-12-15 is not on line 4 or on the due line nearest it"
+            ),
         ]
     );
     let kept: Vec<_> = (out.entries.iter())
@@ -583,6 +586,134 @@ fn a_refund_is_negative_on_its_line_and_a_due_date_is_on_a_line_read() {
             (3, Kind::Charge, -4_200, None),
         ]
     );
+}
+
+#[test]
+fn a_due_date_is_its_own_bills_and_never_the_day_it_was_issued() {
+    // Two bills in one text, each with its due date below its amount.
+    let text = "Invoice 1 from Brightwave Power, issued Nov 2, 2026\n\
+                Amount due: $84.20\n\
+                Due date: Nov 24, 2026\n\
+                \n\
+                Invoice 2 from Rivermead Water, issued Nov 3, 2026\n\
+                Amount due: $41.10\n\
+                Please pay by Dec 1, 2026\n";
+    let script = Script::new(vec![vec![listing(&[
+        // The first bill with the second's due date, then with the day it was issued.
+        due(
+            entry(2, "billDue", "Brightwave Power", "$84.20", "2026-11-02"),
+            "2026-12-01",
+        ),
+        due(
+            entry(2, "billDue", "Brightwave Power", "$84.20", "2026-11-02"),
+            "2026-11-02",
+        ),
+        // Each with its own.
+        due(
+            entry(2, "billDue", "Brightwave Power", "$84.20", "2026-11-02"),
+            "2026-11-24",
+        ),
+        due(
+            entry(6, "billDue", "Rivermead Water", "$41.10", "2026-11-03"),
+            "2026-12-01",
+        ),
+    ])]]);
+    let out = extract::entries(&script, &[Document::new(file("bills.txt"), text)]);
+    let not_its = "the due date 2026-12-01 is not on line 2 or on the due line nearest it";
+    let issued = "the due date 2026-11-02 is not on line 2 or on the due line nearest it";
+    assert_eq!(
+        dropped(&out.coverage),
+        [(Some(2), not_its), (Some(2), issued)]
+    );
+    let kept: Vec<_> = out.entries.iter().map(|e| (e.source.line, e.due)).collect();
+    assert_eq!(
+        kept,
+        [(2, Some(day(2026, 11, 24))), (6, Some(day(2026, 12, 1)))]
+    );
+
+    // A plan's next charge, as its receipt gives it below the total.
+    let receipt = "QUILLNEST\n\
+                   Total: $4.99\n\
+                   Paid with Visa ending 0952\n\
+                   Next billing date: November 3, 2026\n";
+    let plan = entry(2, "subscription", "Quillnest", "$4.99", "2026-10-03");
+    let script = Script::new(vec![vec![listing(&[due(plan, "2026-11-03")])]]);
+    let out = extract::entries(&script, &[Document::new(file("receipt.txt"), receipt)]);
+    assert_eq!(out.entries.len(), 1, "{:?}", out.coverage.dropped);
+}
+
+#[test]
+fn income_and_a_payee_need_the_words_that_say_so() {
+    let text = "Orchardine card statement\n\
+                Nov 14 | Tinderwick Hardware | $90.91\n\
+                Nov 25 | Tallowbrook Analytics - payroll | $4,241.22\n\
+                Nov 30 | Dividend | $3.17\n";
+    let script = Script::new(vec![vec![listing(&[
+        // A purchase as income.
+        entry(2, "income", "Tinderwick Hardware", "$90.91", "2026-11-14"),
+        // A payee the text never names.
+        entry(2, "charge", "Harbor Lumber", "$90.91", "2026-11-14"),
+        // Kept: the purchase, the pay and the dividend; the bank's name is a word of the text.
+        entry(
+            2,
+            "charge",
+            "TINDERWICK HARDWARE, INC.",
+            "$90.91",
+            "2026-11-14",
+        ),
+        entry(
+            3,
+            "income",
+            "Tallowbrook Analytics",
+            "$4,241.22",
+            "2026-11-25",
+        ),
+        entry(4, "income", "Orchardine", "$3.17", "2026-11-30"),
+    ])]]);
+    let out = extract::entries(&script, &[Document::new(file("card.txt"), text)]);
+    assert_eq!(
+        dropped(&out.coverage),
+        [
+            (Some(2), "line 2 shows no income"),
+            (
+                Some(2),
+                "the payee Harbor Lumber is not named in the document"
+            ),
+        ]
+    );
+    let kept: Vec<_> = out
+        .entries
+        .iter()
+        .map(|e| (e.source.line, e.kind))
+        .collect();
+    assert_eq!(
+        kept,
+        [(2, Kind::Charge), (3, Kind::Income), (4, Kind::Income)]
+    );
+
+    // A payer's advice says "Amount" alone: the lines read say it is a payment to the user. The
+    // same line on the payee's invoice is no income.
+    let amount = entry(
+        3,
+        "income",
+        "Studio Lerenhof B.V.",
+        "980,00 EUR",
+        "2026-09-04",
+    );
+    for (heading, kept) in [
+        ("Betalingsadvies / Payment advice", 1),
+        ("Factuur / Invoice", 0),
+    ] {
+        let text = format!("STUDIO LERENHOF B.V.\n{heading}\nBedrag / Amount: 980,00 EUR\n");
+        let script = Script::new(vec![vec![listing(std::slice::from_ref(&amount))]]);
+        let out = extract::entries(&script, &[Document::new(file("advice.txt"), text)]);
+        assert_eq!(
+            out.entries.len(),
+            kept,
+            "{heading}: {:?}",
+            out.coverage.dropped
+        );
+    }
 }
 
 #[test]

@@ -888,7 +888,7 @@ impl App {
     pub fn dashboard_summaries(&self, months: &[NaiveDate]) -> Result<Vec<Summary>, String> {
         let store = Store::open(&self.inner.data).map_err(|e| e.to_string())?;
         let today = Local::now().date_naive();
-        Ok(months.iter().map(|&m| store.summary(m, today)).collect())
+        Ok(store.summaries(months, today))
     }
 
     /// The line each of `ids` stands on, in their order: what a figure on the page rests on. An id

@@ -315,12 +315,20 @@ fn one_charge_in_two_sources_counts_once() {
     let c = Kind::Charge;
     let cases = [
         (
-            "statement and receipt, two days apart, payee in other case",
+            "statement and receipt of one day, payee in other case",
             vec![
                 statement(c, "LARKSPUR LANE RENTALS", usd(185_000), 1),
-                receipt(c, "Larkspur Lane Rentals", usd(185_000), 3),
+                receipt(c, "Larkspur Lane Rentals", usd(185_000), 1),
             ],
             usd(185_000),
+        ),
+        (
+            "two days apart are two charges, maybe one (`maybe_seen_twice`)",
+            vec![
+                statement(c, "Larkspur Lane Rentals", usd(185_000), 1),
+                receipt(c, "Larkspur Lane Rentals", usd(185_000), 3),
+            ],
+            usd(370_000),
         ),
         (
             "three days apart are two charges",
@@ -387,13 +395,23 @@ fn one_charge_in_two_sources_counts_once() {
             usd(450),
         ),
         (
-            "each joins the first charge it is near, not a chain",
+            "a receipt joins its statement line of the day, not the next day's other receipt",
             vec![
-                statement(c, "Corner Grocer", usd(450), 1),
-                receipt(c, "Corner Grocer", usd(450), 3),
-                other(c, "Corner Grocer", usd(450), 5),
+                statement(c, "Corner Grocer", usd(450), 7),
+                receipt(c, "Corner Grocer", usd(450), 7),
+                other(c, "Corner Grocer", usd(450), 8),
             ],
             usd(900),
+        ),
+        (
+            "two receipts of a day and one statement line of it are three: which is which is not \
+             known",
+            vec![
+                statement(c, "Corner Grocer", usd(450), 7),
+                receipt(c, "Corner Grocer", usd(450), 7),
+                other(c, "Corner Grocer", usd(450), 7),
+            ],
+            usd(1_350),
         ),
         (
             "two receipts of one shop on one day for one sum are two",
@@ -420,6 +438,85 @@ fn one_charge_in_two_sources_counts_once() {
         want.sort();
         assert_eq!(on_figure, want, "{name}");
     }
+}
+
+#[test]
+fn maybe_seen_twice() {
+    let on = |n| day(2026, 10, n);
+    let statement =
+        |payee: &str, amount, d| entry("statements/card.txt", Kind::Charge, payee, amount, d);
+    let receipt = |file: &str, amount, d| entry(file, Kind::Charge, "Corner Grocer", amount, d);
+    // The statement's other line makes it a text of several lines.
+    let other = statement("Tollgate Parking", usd(190), on(2));
+    let ids = |pairs: &[[Entry; 2]]| {
+        (pairs.iter())
+            .map(|[a, b]| [a.id.clone(), b.id.clone()])
+            .collect::<Vec<_>>()
+    };
+
+    // A $12.50 receipt the day after the statement's $12.50 line at that shop: two purchases or
+    // one, so both count, and the month lists them.
+    let line = statement("Corner Grocer", usd(1_250), on(14));
+    let next_day = receipt("mail/receipt.txt", usd(1_250), on(15));
+    let entries = [line.clone(), other.clone(), next_day.clone()];
+    let s = summarize(&entries, on(1), on(31));
+    assert_eq!(s.spent[&Category::Other].amounts, [usd(2_690)]);
+    assert_eq!(
+        ids(&s.coverage.maybe_same),
+        [[line.id.clone(), next_day.id.clone()]]
+    );
+
+    // On one day, one to one, they are one, and nothing is listed.
+    let same_day = receipt("mail/receipt.txt", usd(1_250), on(14));
+    let s = summarize(&[line.clone(), other.clone(), same_day], on(1), on(31));
+    assert_eq!(s.spent[&Category::Other].amounts, [usd(1_440)]);
+    assert!(s.coverage.maybe_same.is_empty());
+
+    // Two receipts of that day: three charges, and each receipt listed with the line.
+    let (a, b) = (
+        receipt("mail/a.txt", usd(1_250), on(14)),
+        receipt("mail/b.txt", usd(1_250), on(14)),
+    );
+    let s = summarize(
+        &[line.clone(), other.clone(), a.clone(), b.clone()],
+        on(1),
+        on(31),
+    );
+    assert_eq!(s.spent[&Category::Other].amounts, [usd(3_940)]);
+    let sorted = |mut pairs: Vec<[EntryId; 2]>| {
+        pairs.iter_mut().for_each(|p| p.sort());
+        pairs.sort();
+        pairs
+    };
+    assert_eq!(
+        sorted(ids(&s.coverage.maybe_same)),
+        sorted(vec![
+            [line.id.clone(), a.id.clone()],
+            [line.id.clone(), b.id.clone()]
+        ])
+    );
+
+    // A pair across a month's end is listed in both months, and in no other.
+    let (end, start) = (
+        statement("Corner Grocer", usd(1_250), on(31)),
+        receipt("mail/receipt.txt", usd(1_250), day(2026, 11, 1)),
+    );
+    let entries = [end.clone(), other, start.clone()];
+    let pair = [end.id.clone(), start.id.clone()];
+    for month in [on(1), day(2026, 11, 1)] {
+        let s = summarize(&entries, month, month);
+        assert_eq!(
+            ids(&s.coverage.maybe_same),
+            std::slice::from_ref(&pair),
+            "{month}"
+        );
+    }
+    assert!(
+        summarize(&entries, day(2026, 12, 1), on(1))
+            .coverage
+            .maybe_same
+            .is_empty()
+    );
 }
 
 #[test]
@@ -747,6 +844,8 @@ fn bills_and_renewals_by_their_due_dates() {
         usd(8_412),
         day(2026, 9, 2),
     );
+    // The bill's mail on the bill's day: one bill.
+    power_mail.date = day(2026, 9, 1);
     power_mail.due = Some(day(2026, 10, 20));
     let undated = entry(
         "bills/due.txt",

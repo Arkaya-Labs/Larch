@@ -53,15 +53,20 @@ refresh starts with them, so a larger folder is read whole over a few refreshes.
 | **Needs a look** | Price changes and bills due |
 | **Subscriptions**, **Renewals** | Each with its last amount, how often it charges, and when it renews |
 | **Spending by category** | Housing, utilities, food, transport, insurance, health, subscriptions and other |
-| **Sources** | What was read: documents read, documents that could not be read, and numbers dropped, each with why |
+| **Sources** | What was read: documents read, documents that could not be read, numbers dropped, and payments that may be counted twice, each with why |
 
 The month is added up by fixed rules, with no model:
 
-- The same payment seen in two places is counted once, and its figure shows both lines: a line
-  of a statement and a receipt, bill or pay slip that gives one sum (the same amount at most 2
-  days apart, and the same payee, or one name being the other with words after it, as
-  "Tallowbrook Analytics" and "TALLOWBROOK ANALYTICS INC."), or one file saved twice. Two
-  receipts of one shop on one day for one sum are two payments, as nothing shows they are one.
+- The same payment seen in two places is counted once, and its figure shows both lines: one
+  file saved twice, or a line of a statement and a receipt, bill or pay slip that gives one sum,
+  with the same amount on the same day and the same payee (or one name being the other with
+  words after it, as "Tallowbrook Analytics" and "TALLOWBROOK ANALYTICS INC."), when each is the
+  other's only such match. Two receipts of one shop on one day for one sum are two payments, as
+  nothing shows they are one.
+- A statement line and a receipt that match but are a day or two apart, or that match more than
+  one other, are both counted, and **What was read** lists both, each saying it may be the same
+  payment as the other: a statement may post a day after the purchase, or the shop may have been
+  paid twice. Check the two lines.
 - Amounts in different currencies are shown side by side and never converted. A refund lowers its
   category.
 - A payee is a monthly subscription when it charged once a month, within 5 % of the same amount, in
@@ -82,10 +87,12 @@ document before it is kept:
 | Check | Dropped when |
 |---|---|
 | The line | The line is not one the model was shown, or it is blank |
-| The payee | The entry names none |
+| The payee | The entry names none, or the document never names it: no word of it (of three letters or more) is a word of the document |
 | The amount | It is not one sum of money, or the line does not show that sum, digit for digit in the same currency |
 | The sign | A refund (a negative amount) whose line shows no minus and no word such as refund or credit; or a positive charge, bill or renewal on a line that says refund or reversal |
-| The date | It is not a real day, or the line carries a date and it is not that one (or, on a bill's line, the due date). A due date must be on one of the lines read |
+| Income | Its line has no word such as pay, payroll, salary, deposit, dividend, interest or credit, and the lines read are not a payment advice or remittance |
+| The date | It is not a real day, or the line carries a date and it is not that one (or, on a bill's line, the due date) |
+| The due date | It is not on the entry's line, nor on the nearest line that shows a date and says due, pay by, payable, next, renews, expires, before or until: another bill's due date, or the day a bill was issued, is dropped |
 | Repeats | The line already gave an entry: one line is one entry |
 
 A sum is read only one way. `$1,850` is $1,850.00, as the dollar, the pound and other currencies
@@ -100,7 +107,9 @@ line and reason, for example `line 7 does not show $4.99`.
 
 The checks catch a number the document doesn't show. They don't catch a number the document does
 show but that is the wrong one: a gross salary taken for the net pay, an item on a receipt taken
-for its total, or a running balance. Open the figure's sources when a total looks wrong.
+for its total, or a running balance. Nor do they catch a payment read as the wrong kind when its
+line says it could be either: a deposit line of a statement read as a charge. Open the figure's
+sources when a total looks wrong.
 
 ## Limits
 
@@ -147,7 +156,11 @@ measure; treat them as the best case.
 The checks and the "seen twice" rule changed after review (one entry a line, a refund's sign, a
 due date on a line read, a statement line and a receipt as one payment). Read again with them, m13
 gives the same scores as the current column, in 46 s
-([report](../bench/results/agent-dashboard-m5pro-m13-v4.json)).
+([report](../bench/results/agent-dashboard-m5pro-m13-v4.json)). They changed again after a second
+review (a due date on its own bill's due line, a payee the document names, income its line or a
+payment advice says, a statement line and a receipt as one payment only on one day and one to
+one), and m13 again gives the same scores, in 48 s
+([report](../bench/results/agent-dashboard-m5pro-m13-v5.json)).
 
 Even a perfect reader would not match every figure: read back from the answer key itself, the summary
 matches 19 of 20 figures, because the page lists renewals only in the next 60 days and one renews

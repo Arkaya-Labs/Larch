@@ -368,6 +368,7 @@ fn month() -> (Vec<Entry>, Summary) {
                 line: Some(30),
                 reason: "the amount is not on the cited line".into(),
             }],
+            maybe_same: vec![[entries[0].clone(), entries[1].clone()]],
         },
     };
     (entries, summary)

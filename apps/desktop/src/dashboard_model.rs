@@ -171,7 +171,8 @@ pub struct View {
     pub mixed: bool,
     /// "41 documents read, 2 could not be read, 3 numbers dropped".
     pub coverage: String,
-    /// The sources not read and the numbers dropped, with why.
+    /// The sources not read, the numbers dropped and the payments that may be counted twice,
+    /// with why.
     pub left_out: Vec<SourceRow>,
     /// The documents read for the month.
     pub read: usize,
@@ -378,6 +379,17 @@ impl View {
                     open: file_of(&d.origin),
                 }
             }))
+            // Each of a pair that may be one payment, both counted, with where the other is.
+            .chain(coverage.maybe_same.iter().flat_map(|[a, b]| {
+                [(a, b), (b, a)].map(|(e, other)| SourceRow {
+                    why: Some(format!(
+                        "Maybe the same payment as the one in {} on {}: both are counted",
+                        origin(&other.source.origin).0,
+                        day(other.date, summary.month)
+                    )),
+                    ..source_row(e, summary.month)
+                })
+            }))
             .collect();
 
         View {
@@ -390,7 +402,12 @@ impl View {
             renewals,
             categories,
             mixed,
-            coverage: coverage_line(coverage.read, coverage.failed.len(), coverage.dropped.len()),
+            coverage: coverage_line(
+                coverage.read,
+                coverage.failed.len(),
+                coverage.dropped.len(),
+                coverage.maybe_same.len(),
+            ),
             left_out,
             read: coverage.read,
             behind,
@@ -1326,9 +1343,9 @@ pub fn until(d: NaiveDate, as_of: NaiveDate) -> String {
     }
 }
 
-/// The coverage line: "41 documents read, 2 could not be read, 3 numbers dropped". A part with
-/// nothing to say is left out, unless nothing at all was read.
-pub fn coverage_line(read: usize, failed: usize, dropped: usize) -> String {
+/// The coverage line: "41 documents read, 2 could not be read, 3 numbers dropped, 1 payment may
+/// be counted twice". A part with nothing to say is left out, unless nothing at all was read.
+pub fn coverage_line(read: usize, failed: usize, dropped: usize, maybe_same: usize) -> String {
     let mut parts = vec![match read {
         0 => "No documents read".to_owned(),
         n => count(n, "document", "documents") + " read",
@@ -1338,6 +1355,9 @@ pub fn coverage_line(read: usize, failed: usize, dropped: usize) -> String {
     }
     if dropped > 0 {
         parts.push(count(dropped, "number", "numbers") + " dropped");
+    }
+    if maybe_same > 0 {
+        parts.push(count(maybe_same, "payment", "payments") + " may be counted twice");
     }
     parts.join(", ")
 }

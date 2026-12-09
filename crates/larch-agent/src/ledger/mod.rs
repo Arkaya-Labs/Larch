@@ -659,6 +659,11 @@ pub struct Coverage {
     pub kept: usize,
     /// What was not kept, and why.
     pub dropped: Vec<Dropped>,
+    /// Pairs of a statement line and a receipt, bill or pay slip that may be one payment seen
+    /// twice, the earlier first: both are counted, as nothing in the texts tells them apart
+    /// (`summary`'s "maybe seen twice").
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub maybe_same: Vec<[Entry; 2]>,
 }
 
 /// One month on the money page. Every figure carries the ids of the entries behind it, so the

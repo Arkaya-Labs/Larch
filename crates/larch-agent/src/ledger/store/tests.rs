@@ -415,6 +415,37 @@ fn nothing_is_written_for_a_reader_that_does_not_fit() {
 }
 
 #[test]
+fn a_store_an_earlier_build_wrote_opens_with_the_ids_of_now() {
+    let (data, store) = three();
+    let now: Vec<EntryId> = store.entries().iter().map(|e| e.id.clone()).collect();
+    // The ids builds gave before an entry's origin was part of its id.
+    let old: Vec<String> = (store.entries().iter())
+        .map(|e| {
+            let old = Entry {
+                id: preview_id(&e.source, e.kind),
+                ..e.clone()
+            };
+            serde_json::to_string(&old).unwrap()
+        })
+        .collect();
+    let file = data.path().join(DIR).join(ENTRIES);
+    fs::write(&file, old.join("\n") + "\n").unwrap();
+    assert!(!fs::read_to_string(&file).unwrap().contains(now[0].as_str()));
+    let mut store = Store::open(data.path()).unwrap();
+    let read: Vec<EntryId> = store.entries().iter().map(|e| e.id.clone()).collect();
+    assert_eq!(read, now);
+    // The next write keeps them.
+    let asked = RefCell::default();
+    let seen = [seen("a", "A2"), seen("b", "B1"), seen("c", "C1")];
+    store.refresh(&seen, at(10), reader(&asked)).unwrap();
+    let written = fs::read_to_string(&file).unwrap();
+    for id in &now[2..] {
+        assert!(written.contains(id.as_str()), "{written}");
+    }
+    assert_eq!(Store::open(data.path()).unwrap().entries(), store.entries());
+}
+
+#[test]
 fn a_corrupt_line_is_reported_at_its_number_and_left_alone() {
     let (data, store) = three();
     let (entries, sources) = files(&data);
