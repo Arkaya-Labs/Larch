@@ -336,7 +336,7 @@ static void moe_in_unnormed(int shared, int64_t rows) {
   w.insert(w.end(), input.begin(), input.end());  // h stays as it was
   const bytes after = fetch(h);
   o.insert(o.end(), after.begin(), after.end());
-  judge(name, f, us, w, o, rows > 8);  // the router's gemm
+  judge(name, f, us, w, o, rows > 8 || (sh && iq(shared)));  // the router's gemm
   release();
 }
 
