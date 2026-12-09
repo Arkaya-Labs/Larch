@@ -5,6 +5,10 @@ before 1.0, a minor version can change interfaces and file formats.
 
 ## Unreleased
 
+### Platforms
+- Linux on 64-bit x86: CPU and NVIDIA CUDA, and AMD HIP when its release gate passes. Install with
+  `install.sh`, the same command as on a Mac.
+
 ### App and agent
 - Memory recall finds people by the roles other lines give them: "when is my sister's birthday?"
   finds "Ines was born on 14 March 1991" when another line says "my sister Ines". "Tell me
