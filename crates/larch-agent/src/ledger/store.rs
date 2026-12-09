@@ -5,7 +5,8 @@
 //!
 //! A refresh (`Store::refresh`) is one operation: a source whose text's SHA-256 is unchanged is
 //! skipped, a new or changed one (or one whose last read failed) is read and its entries replace
-//! the old ones, and a source no longer there loses its entries. Both files are staged first,
+//! the old ones, and a source no longer there loses its entries. A read that fails keeps the
+//! entries of the last good one, and says why (`SourceRecord::failed`) until a read succeeds. Both files are staged first,
 //! then renamed, entries first. A crash between the two renames leaves `sources.json` behind
 //! `entries.jsonl`; opening the store then finds each source whose entries disagree with its
 //! record (`Store::torn`), hides those entries, and reads the source again at the next refresh.
@@ -55,6 +56,10 @@ pub struct SourceRecord {
     pub dropped: Vec<Dropped>,
     /// Why it could not be read, when it could not; it then has no entries.
     pub error: Option<String>,
+    /// Why the last read of it failed after one that did not: its entries are still those of
+    /// `sha256`'s text, and the next refresh reads it again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<String>,
 }
 
 /// A source as a refresh finds it.
@@ -81,7 +86,8 @@ pub struct Read {
 pub struct Refreshed {
     /// Read, and their entries replaced.
     pub read: usize,
-    /// Read, and failed: their entries are gone and the next refresh tries again.
+    /// Read, and failed: they keep the entries of their last good read, if any, and the next
+    /// refresh tries again.
     pub failed: usize,
     /// Kept as they were: unchanged, or their text could not be had.
     pub skipped: usize,
@@ -159,6 +165,8 @@ pub struct Store {
     sources: Vec<SourceRecord>,
     /// Sources whose entries disagreed with their record when the store opened.
     torn: Vec<Origin>,
+    /// Each source's place in `sources`: a refresh asks `stale` once a document.
+    at: HashMap<Origin, usize>,
 }
 
 impl Store {
@@ -172,6 +180,7 @@ impl Store {
         Ok(Store {
             dir,
             entries,
+            at: places(&sources),
             sources,
             torn,
         })
@@ -195,15 +204,17 @@ impl Store {
     }
 
     /// The sources of `seen` that a refresh reads, with the SHA-256 of their text: those with a
-    /// text not read yet, changed, last read with an error, or `torn`.
+    /// text not read yet, changed, last read with an error or a failure, or `torn`.
     pub fn stale(&self, seen: &[Seen]) -> Vec<(Origin, String)> {
-        let records: HashMap<&Origin, &SourceRecord> =
-            self.sources.iter().map(|r| (&r.origin, r)).collect();
         (seen.iter())
             .filter_map(|s| {
                 let sha256 = s.sha256.as_ref()?;
-                let fresh = records.get(&s.origin).is_some_and(|r| {
-                    &r.sha256 == sha256 && r.error.is_none() && !self.torn.contains(&s.origin)
+                let record = self.at.get(&s.origin).map(|&i| &self.sources[i]);
+                let fresh = record.is_some_and(|r| {
+                    &r.sha256 == sha256
+                        && r.error.is_none()
+                        && r.failed.is_none()
+                        && !self.torn.contains(&s.origin)
                 });
                 (!fresh).then(|| (s.origin.clone(), sha256.clone()))
             })
@@ -251,14 +262,26 @@ impl Store {
             .zip(results)
             .map(|((origin, sha256), r)| (origin, (sha256, r)))
             .collect();
+        // Each source's entries, found once: a scan of every entry for each source kept took time
+        // in the square of a mail archive's size.
+        let mut own: HashMap<&Origin, Vec<&Entry>> = HashMap::new();
+        for e in &self.entries {
+            own.entry(&e.source.origin).or_default().push(e);
+        }
         let mut next = Next::default();
         for record in &self.sources {
+            let old = own.get(&record.origin).map_or(&[][..], Vec::as_slice);
             if !present.contains(&record.origin) {
                 next.done.removed += 1;
             } else if let Some((sha256, result)) = fresh.remove(&record.origin) {
-                next.read(record.origin.clone(), sha256, result, now);
+                match result {
+                    // A failure keeps the last good read's entries: a page that timed out or a
+                    // reply that did not come leaves the month as it was.
+                    Err(why) if record.error.is_none() => next.keep_failed(record, old, why),
+                    result => next.read(record.origin.clone(), sha256, result, now),
+                }
             } else {
-                next.keep(record, &self.entries);
+                next.keep(record, old);
             }
         }
         // New sources, in the order the refresh saw them.
@@ -277,6 +300,7 @@ impl Store {
         }
         save(&self.dir, &entries, &sources)?;
         let (entries, torn) = reconcile(entries, &sources);
+        self.at = places(&sources);
         (self.entries, self.sources, self.torn) = (entries, sources, torn);
         Ok(done)
     }
@@ -287,10 +311,16 @@ impl Store {
     pub fn summary(&self, month: NaiveDate, today: NaiveDate) -> Summary {
         let mut summary = summarize(&self.entries, month, today);
         let coverage = &mut summary.coverage;
-        let whole = |r: &&SourceRecord| r.error.is_none() && !self.torn.contains(&r.origin);
+        let whole = |r: &&SourceRecord| {
+            r.error.is_none() && r.failed.is_none() && !self.torn.contains(&r.origin)
+        };
         coverage.read = self.sources.iter().filter(whole).count();
         let failed = (self.sources.iter()).filter_map(|r| {
-            let reason = r.error.clone()?;
+            let reason = match (&r.error, &r.failed) {
+                (Some(e), _) => e.clone(),
+                (None, Some(why)) => format!("{why}; what it gave before stays"),
+                (None, None) => return None,
+            };
             Some(Unread {
                 origin: r.origin.clone(),
                 reason,
@@ -306,6 +336,46 @@ impl Store {
         coverage.dropped = dropped.cloned().chain(summed).collect();
         summary
     }
+}
+
+/// The store in `data_dir` holding `entries` alone, each source read now with the entries it
+/// gave, ids made again from their lines (`EntryId::of`): for a bench or a test that starts from
+/// entries, not documents.
+pub fn with_entries(data_dir: &Path, entries: &[Entry]) -> Result<Store, StoreError> {
+    let mut by_source: Vec<(Seen, Vec<Entry>)> = Vec::new();
+    for e in entries {
+        let e = Entry {
+            id: EntryId::of(&e.source, e.kind),
+            ..e.clone()
+        };
+        match by_source
+            .iter_mut()
+            .find(|(s, _)| s.origin == e.source.origin)
+        {
+            Some((_, own)) => own.push(e),
+            None => {
+                let seen = Seen {
+                    origin: e.source.origin.clone(),
+                    sha256: Some(e.source.sha256.clone()),
+                };
+                by_source.push((seen, vec![e]));
+            }
+        }
+    }
+    let seen: Vec<Seen> = by_source.iter().map(|(s, _)| s.clone()).collect();
+    let mut store = Store::open(data_dir)?;
+    store.refresh(&seen, Utc::now(), |stale| {
+        (stale.iter())
+            .map(|(origin, _)| {
+                let own = by_source.iter().find(|(s, _)| s.origin == *origin);
+                Ok(Read {
+                    entries: own.map(|(_, e)| e.clone()).unwrap_or_default(),
+                    dropped: Vec::new(),
+                })
+            })
+            .collect()
+    })?;
+    Ok(store)
 }
 
 /// The store a refresh is making, and what it did so far.
@@ -346,17 +416,35 @@ impl Next {
             entries: read.entries.len(),
             dropped: read.dropped,
             error,
+            failed: None,
         });
         self.entries.extend(read.entries);
     }
 
-    /// Keeps `record` and its entries of `old` as they are.
-    fn keep(&mut self, record: &SourceRecord, old: &[Entry]) {
+    /// Keeps `record` and its entries, `own`, as after a good read, with why reading it again
+    /// failed.
+    fn keep_failed(&mut self, record: &SourceRecord, own: &[&Entry], why: String) {
+        self.keep(record, own);
+        self.done.skipped -= 1;
+        self.done.failed += 1;
+        if let Some(r) = self.sources.last_mut() {
+            r.failed = Some(why);
+        }
+    }
+
+    /// Keeps `record` and its entries, `own`, as they are.
+    fn keep(&mut self, record: &SourceRecord, own: &[&Entry]) {
         self.done.skipped += 1;
         self.sources.push(record.clone());
-        let own = old.iter().filter(|e| e.source.origin == record.origin);
-        self.entries.extend(own.cloned());
+        self.entries.extend(own.iter().map(|&e| e.clone()));
     }
+}
+
+/// Each record's place in `sources`, by its source.
+fn places(sources: &[SourceRecord]) -> HashMap<Origin, usize> {
+    (sources.iter().enumerate())
+        .map(|(i, r)| (r.origin.clone(), i))
+        .collect()
 }
 
 /// Whether what a reader gave for the source `origin` with text `sha256` fits it: every entry of

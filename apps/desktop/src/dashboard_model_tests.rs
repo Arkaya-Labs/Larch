@@ -1156,3 +1156,17 @@ fn a_connected_trusted_app_not_added_yet_can_be_added() {
         ]
     );
 }
+
+#[test]
+fn a_months_read_asked_before_another_cannot_put_its_figures_back() {
+    let (november, _) = november();
+    let mut model = Model::default();
+    model.set_sources(two_sources());
+    // A read starts; a source is removed and the months are read again before the first answers.
+    let before = model.reading();
+    let after = model.reading();
+    assert!(model.read_as_of(after, &[empty_month()]));
+    assert!(!model.read_as_of(before, &[november]));
+    assert!(model.view().is_some_and(View::is_empty));
+    assert!(model.latest(after) && !model.latest(before));
+}

@@ -258,6 +258,53 @@ fn spent_and_income_keep_to_the_month() {
 }
 
 #[test]
+fn copies_of_one_text_count_once() {
+    let on = |n| day(2026, 10, n);
+    let line = entry(
+        "statements/card.txt",
+        Kind::Charge,
+        "Corner Grocer",
+        usd(450),
+        on(7),
+    );
+    let pay = entry(
+        "statements/card.txt",
+        Kind::Income,
+        "Payroll",
+        usd(100),
+        on(20),
+    );
+    // The same statement saved again elsewhere: each line under its own id.
+    let copy = |e: &Entry| {
+        let source = Source {
+            origin: Origin::File {
+                path: "backup/card.txt".into(),
+            },
+            ..e.source.clone()
+        };
+        Entry {
+            id: EntryId::of(&source, e.kind),
+            source,
+            ..e.clone()
+        }
+    };
+    let receipt = entry(
+        "mail/receipts.txt",
+        Kind::Charge,
+        "Corner Grocer",
+        usd(450),
+        on(7),
+    );
+    let entries = vec![line.clone(), copy(&line), pay.clone(), copy(&pay), receipt];
+    let s = summarize(&entries, on(1), on(31));
+    // Both copies and the receipt are one charge, and the figure shows all three.
+    let spent = s.spent.values().next().unwrap();
+    assert_eq!(spent.amounts, [usd(450)]);
+    assert_eq!(spent.entries.len(), 3);
+    assert_eq!(s.income.amounts, [usd(100)]);
+}
+
+#[test]
 fn one_charge_in_two_sources_counts_once() {
     let on = |n| day(2026, 10, n);
     let statement =
@@ -348,8 +395,18 @@ fn one_charge_in_two_sources_counts_once() {
             ],
             usd(900),
         ),
+        (
+            "two receipts of one shop on one day for one sum are two",
+            vec![
+                receipt(c, "Corner Grocer", usd(450), 7),
+                other(c, "Corner Grocer", usd(450), 7),
+            ],
+            usd(900),
+        ),
     ];
-    for (name, entries, spent) in cases {
+    for (name, mut entries, spent) in cases {
+        // The statement gives its pay too, so it is a text of several lines, as a statement is.
+        entries.push(statement(Kind::Income, "Payroll", usd(100), 20));
         let s = summarize(&entries, on(1), on(31));
         let total = s.spent.values().next().unwrap();
         assert_eq!(total.amounts, vec![spent], "{name}");

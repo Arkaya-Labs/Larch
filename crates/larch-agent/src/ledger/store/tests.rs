@@ -243,7 +243,7 @@ fn a_refresh_reads_what_changed_and_keeps_the_rest() {
             after: vec!["a", "b", "c"],
         },
         Case {
-            name: "one changed and its read failed",
+            name: "one changed and its read failed: it keeps its last good read",
             seen: vec![seen("a", "A1"), seen("b", "B2"), seen("c", "C1")],
             fails: Some("the reader stopped"),
             asked: vec!["b"],
@@ -253,6 +253,23 @@ fn a_refresh_reads_what_changed_and_keeps_the_rest() {
                 ..Refreshed::default()
             },
             after: vec!["a", "b", "c"],
+        },
+        Case {
+            name: "one is new and its read failed",
+            seen: vec![
+                seen("a", "A1"),
+                seen("d", "D1"),
+                seen("b", "B1"),
+                seen("c", "C1"),
+            ],
+            fails: Some("the reader stopped"),
+            asked: vec!["d"],
+            done: Refreshed {
+                failed: 1,
+                skipped: 3,
+                ..Refreshed::default()
+            },
+            after: vec!["a", "b", "c", "d"],
         },
     ];
     for case in cases {
@@ -278,26 +295,33 @@ fn a_refresh_reads_what_changed_and_keeps_the_rest() {
         let after: Vec<Origin> = case.after.iter().map(|n| file(n)).collect();
         assert_eq!(origins(&store), after, "{name}");
 
-        // What was not read is as it was, read time and entries; what was read is replaced.
+        // What was not read is as it was, read time and entries; what was read is replaced,
+        // unless its read failed after a good one, which stays with why.
         for record in store.sources() {
-            let read = want.contains(&record.origin);
+            let read = want.contains(&record.origin) && record.failed.is_none();
             assert_eq!(record.read_at, if read { at(10) } else { at(9) }, "{name}");
             let own: Vec<&Entry> = (store.entries().iter())
                 .filter(|e| e.source.origin == record.origin)
                 .collect();
             assert_eq!(own.len(), record.entries, "{name}");
-            match (read, &record.error) {
-                (true, Some(why)) => {
+            let old: Vec<&Entry> = (before.iter())
+                .filter(|e| e.source.origin == record.origin)
+                .collect();
+            match (read, &record.error, &record.failed) {
+                (true, Some(why), None) => {
                     assert_eq!(Some(why.as_str()), case.fails, "{name}");
                     assert!(own.is_empty(), "{name}");
                 }
-                (true, None) => assert!(own.iter().all(|e| e.source.sha256 == record.sha256)),
-                (false, _) => {
-                    let old: Vec<&Entry> = (before.iter())
-                        .filter(|e| e.source.origin == record.origin)
-                        .collect();
+                (true, None, None) => {
+                    assert!(own.iter().all(|e| e.source.sha256 == record.sha256))
+                }
+                (false, None, Some(why)) => {
+                    assert_eq!(Some(why.as_str()), case.fails, "{name}");
+                    assert!(!own.is_empty(), "{name}");
                     assert_eq!(own, old, "{name}");
                 }
+                (false, None, None) => assert_eq!(own, old, "{name}"),
+                other => panic!("{name}: {other:?}"),
             }
         }
         // The files say the same.
@@ -305,13 +329,14 @@ fn a_refresh_reads_what_changed_and_keeps_the_rest() {
         assert_eq!(reopened.entries(), store.entries(), "{name}");
         assert_eq!(reopened.sources(), store.sources(), "{name}");
 
-        // A failed read is tried again, its text unchanged.
+        // A failed read is tried again, its text unchanged, and a good one clears why.
         if case.fails.is_some() {
             let asked = RefCell::default();
             let done = store.refresh(&case.seen, at(11), reader(&asked)).unwrap();
-            assert_eq!(*asked.borrow(), vec![file("b")], "{name}");
+            assert_eq!(*asked.borrow(), want, "{name}");
             assert_eq!(done.read, 1, "{name}");
-            assert!(store.sources().iter().all(|r| r.error.is_none()), "{name}");
+            let clear = |r: &SourceRecord| r.error.is_none() && r.failed.is_none();
+            assert!(store.sources().iter().all(clear), "{name}");
         }
     }
 }
@@ -537,21 +562,22 @@ fn the_summary_adds_what_the_sources_say() {
         .unwrap();
     let day = NaiveDate::from_ymd_opt(2026, 10, 1).unwrap();
     let s = store.summary(day, day);
+    // b's new text could not be read: it is listed with why, and its last good read stays.
     assert_eq!(s.coverage.read, 2);
-    assert_eq!(s.coverage.kept, 4);
+    assert_eq!(s.coverage.kept, 6);
     assert_eq!(
         s.coverage.failed,
         vec![Unread {
             origin: file("b"),
-            reason: "the server did not answer".into()
+            reason: "the server did not answer; what it gave before stays".into()
         }]
     );
     let dropped: Vec<&Origin> = s.coverage.dropped.iter().map(|d| &d.origin).collect();
     assert_eq!(dropped, vec![&file("a"), &file("c")]);
-    // a's and c's two charges each.
+    // Each source's two charges.
     let food = &s.spent[&Category::Food];
     let sum: i64 = store.entries().iter().map(|e| e.amount.minor).sum();
     assert_eq!(food.amounts.len(), 1);
     assert_eq!(food.amounts[0].minor, sum);
-    assert_eq!(food.entries.len(), 4);
+    assert_eq!(food.entries.len(), 6);
 }

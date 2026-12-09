@@ -74,11 +74,9 @@ pub(crate) fn tools() -> Vec<Box<dyn Tool>> {
 fn recall(args: &Value, ctx: &ToolCtx) -> Result<String, ToolError> {
     // A chat that opened with memory on may still offer it until its next turn.
     memory::check_on(&ctx.data_dir)?;
+    // The schema offers `memory` and `transcript` alone: with `fact` and `daily` as well, a model
+    // narrowed money questions to facts. A call naming another is refused before it gets here.
     let sources: &[Source] = match args.get("source").and_then(Value::as_str) {
-        // Not offered to the model, which narrowed money questions to facts with them, but kept
-        // for a caller that names one.
-        Some("fact") => &[Source::Fact],
-        Some("daily") => &[Source::Daily, Source::Key],
         Some("transcript") => &[Source::Transcript],
         _ => &memory::AUTO,
     };

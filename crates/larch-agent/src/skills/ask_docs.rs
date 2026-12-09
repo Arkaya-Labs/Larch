@@ -679,6 +679,10 @@ pub struct Gathered {
     /// `.md` and `.txt` files over `MAX_FILE_BYTES`, which are not read (counted in `skipped`
     /// too): the notes name them.
     pub oversized: Vec<PathBuf>,
+    /// The other documents listed and not read this time (counted in `skipped` too): past
+    /// `MAX_FILES` or the PDFs one call reads, stopped, or a read error. They are there, so a
+    /// reader that keeps what it read of a folder keeps theirs.
+    pub passed: Vec<PathBuf>,
     /// For each PDF read, the line each of its pages starts on, from the first page's 1:
     /// what turns a citation's line into its page (`Gathered::page`).
     pub pages: BTreeMap<PathBuf, Vec<u32>>,
@@ -811,6 +815,7 @@ pub fn gather_in(
         merged.stopped |= g.stopped;
         merged.others.extend(g.others);
         merged.blank.extend(g.blank.into_iter().map(at));
+        merged.passed.extend(g.passed.into_iter().map(at));
     }
     Ok(merged)
 }
@@ -849,6 +854,8 @@ fn gather_until(
                     && fs::metadata(&path).is_ok_and(|m| m.len() > MAX_FILE_BYTES)
                 {
                     gathered.oversized.push(rel);
+                } else {
+                    gathered.passed.push(rel);
                 }
                 continue;
             }

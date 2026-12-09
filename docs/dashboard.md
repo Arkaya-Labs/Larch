@@ -22,7 +22,8 @@ again. **Remove** under **Read from** takes a source off the dashboard and its f
 its files are not touched.
 
 Your chats keep working while a refresh runs: the dashboard's requests are background work and
-always leave the engine one slot for a chat. A chat can answer from what the dashboard kept: memory
+leave the engine one of its seats for a chat. On an engine with one seat, a chat goes ahead of the
+refresh's next step instead of beside it. A chat can answer from what the dashboard kept: memory
 recall searches its entries, each with the line it came from (see [Agent](agent.md#memory)).
 
 ## Sources
@@ -35,7 +36,10 @@ recall searches its entries, each with the line it came from (see [Agent](agent.
 
 A PDF with no text (a scan, or a locked or damaged file) and a text file over 1 MB are not read;
 the page lists them under **What was read** as **Could not be read**, and the next refresh tries
-them again.
+them again. A document read before that cannot be read now (a page that timed out, a reply that
+did not come) keeps what it gave, listed with why, until a refresh reads it. A refresh reads at
+most 200 text files and 20 new PDFs of a folder; the rest keep what was read of them and are read
+by the next refresh.
 
 ## What the page shows
 
@@ -49,10 +53,11 @@ them again.
 
 The month is added up by fixed rules, with no model:
 
-- The same payment seen in two places (a receipt and the card statement, or a pay slip and the
-  bank line that pays it: the same amount at most 2 days apart, and the same payee, or one name
-  being the other with words after it, as "Tallowbrook Analytics" and "TALLOWBROOK ANALYTICS
-  INC.") is counted once, and its figure shows both lines.
+- The same payment seen in two places is counted once, and its figure shows both lines: a line
+  of a statement and a receipt, bill or pay slip that gives one sum (the same amount at most 2
+  days apart, and the same payee, or one name being the other with words after it, as
+  "Tallowbrook Analytics" and "TALLOWBROOK ANALYTICS INC."), or one file saved twice. Two
+  receipts of one shop on one day for one sum are two payments, as nothing shows they are one.
 - Amounts in different currencies are shown side by side and never converted. A refund lowers its
   category.
 - A payee is a monthly subscription when it charged once a month, within 5 % of the same amount, in
@@ -75,8 +80,9 @@ document before it is kept:
 | The line | The line is not one the model was shown, or it is blank |
 | The payee | The entry names none |
 | The amount | It is not one sum of money, or the line does not show that sum, digit for digit in the same currency |
-| The date | It is not a real day, or the line carries a date and it is not that one (or, on a bill's line, the due date) |
-| Repeats | The same line was already kept as the same kind of entry |
+| The sign | A refund (a negative amount) whose line shows no minus and no word such as refund or credit; or a positive charge, bill or renewal on a line that says refund or reversal |
+| The date | It is not a real day, or the line carries a date and it is not that one (or, on a bill's line, the due date). A due date must be on one of the lines read |
+| Repeats | The line already gave an entry: one line is one entry |
 
 A sum is read only one way. `$1,850` is $1,850.00, as the dollar, the pound and other currencies
 that put `,` between thousands write it. `1,850 €` and `$3.459` are dropped, as either may be
@@ -133,6 +139,11 @@ Reports: [first](../bench/results/agent-dashboard-m5pro-m13.json),
 
 Both were written after this set had been read in full, so their scores are not a held-out
 measure; treat them as the best case.
+
+The checks and the "seen twice" rule changed after review (one entry a line, a refund's sign, a
+due date on a line read, a statement line and a receipt as one payment). Read again with them, m13
+gives the same scores as the current column, in 46 s
+([report](../bench/results/agent-dashboard-m5pro-m13-v4.json)).
 
 Even a perfect reader would not match every figure: read back from the answer key itself, the summary
 matches 19 of 20 figures, because the page lists renewals only in the next 60 days and one renews

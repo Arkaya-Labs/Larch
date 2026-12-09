@@ -2,15 +2,18 @@
 //! model, no file and no clock (the caller says what day it is). The rules, as the page and the
 //! docs describe them:
 //!
-//! - **One charge seen twice.** Two entries are one, counted once, when they come from different
-//!   sources, are of one class (spending: a charge or a subscription; income; a bill due; a
-//!   renewal), name the same payee (`same_payee`: by `payee_key`, letters and digits, case aside,
-//!   one name being the other or the other with words after it, as a bank line's "Tallowbrook
-//!   Analytics" and the pay slip's "TALLOWBROOK ANALYTICS INC."), have the same
-//!   amount, and are dated at most `SAME_WITHIN_DAYS` days apart. Taken by date, an entry joins
-//!   the earliest group whose first entry it matches; a group holds at most one entry of each
-//!   source, so two equal charges in one statement stay two. A group is dated, categorized and
-//!   named by its first entry, and every figure it is in carries the ids of all its entries.
+//! - **One text read twice.** Entries of the same line of the same text (two copies of one
+//!   file) are one, counted once.
+//! - **One charge seen twice.** Two entries are one, counted once, when one comes from a text
+//!   that gave several entries (a statement) and the other from a text that gave one (a receipt,
+//!   a bill, a pay slip), are of one class (spending: a charge or a subscription; income; a bill
+//!   due; a renewal), name the same payee (`same_payee`: by `payee_key`, letters and digits, case
+//!   aside, one name being the other or the other with words after it, as a bank line's
+//!   "Tallowbrook Analytics" and the pay slip's "TALLOWBROOK ANALYTICS INC."), have the same
+//!   amount, and are dated at most `SAME_WITHIN_DAYS` days apart. Two receipts of one shop on
+//!   one day for one sum are two payments, and so are two lines of statements. Taken by date, an
+//!   entry joins the earliest group whose first entry it matches. A group is dated, categorized
+//!   and named by its first entry, and every figure it is in carries the ids of all its entries.
 //! - **Spent** is the month's spending groups (dated from its first day to its last) by
 //!   category, and **income** its income groups. A refund, a negative charge, lowers its sum.
 //! - **Currencies** are never added together: a figure has one sum per currency. A group that
@@ -33,7 +36,7 @@
 //!   or overdue, is not listed.
 //! - **Renewals** from `today` to `RENEWALS_WITHIN_DAYS` days after it, the same way.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{Datelike, Days, Months, NaiveDate};
 
@@ -92,7 +95,7 @@ fn class(kind: Kind) -> Class {
 /// Entries counted as one: one charge as each source that shows it, the first the earliest.
 #[derive(Debug)]
 struct Group<'a> {
-    /// The entries, by date; never two of one source.
+    /// The entries, by date: copies of one line, or the entries of two texts (`groups`).
     members: Vec<&'a Entry>,
     /// The first entry's `payee_key`.
     key: String,
@@ -152,8 +155,22 @@ pub fn payee_key(payee: &str) -> String {
     lowered.join(" ")
 }
 
-/// The groups of `entries`, by date: see the module's first rule.
+/// The groups of `entries`, by date: see the module's first two rules.
 fn groups(entries: &[Entry]) -> Vec<Group<'_>> {
+    // The lines each text gave entries on, copies of it once: a statement gives several, a
+    // receipt one.
+    let mut per_text: HashMap<&str, HashSet<u32>> = HashMap::new();
+    for e in entries {
+        (per_text.entry(e.source.sha256.as_str()).or_default()).insert(e.source.line);
+    }
+    let several = |e: &Entry| {
+        per_text
+            .get(e.source.sha256.as_str())
+            .is_some_and(|l| l.len() > 1)
+    };
+    let copy = |a: &Entry, b: &Entry| {
+        a.source.sha256 == b.source.sha256 && a.source.line == b.source.line && a.kind == b.kind
+    };
     let mut order: Vec<(usize, &Entry)> = entries.iter().enumerate().collect();
     order.sort_by(|(i, a), (j, b)| (a.date, &a.id, i).cmp(&(b.date, &b.id, j)));
     let mut groups: Vec<Group> = Vec::new();
@@ -165,10 +182,14 @@ fn groups(entries: &[Entry]) -> Vec<Group<'_>> {
         // Groups start in date order, so those whose first entry is close enough are the last.
         let start = groups.partition_point(|g| g.date() < from);
         let same = groups[start..].iter_mut().find(|g| {
-            class(g.first().kind) == class(e.kind)
-                && same_payee(&g.key, &key)
-                && g.amount() == e.amount
-                && g.members.iter().all(|m| m.source.origin != e.source.origin)
+            let texts: HashSet<&str> = g.members.iter().map(|m| m.source.sha256.as_str()).collect();
+            g.members.iter().any(|m| copy(m, e))
+                || (texts.len() == 1
+                    && !texts.contains(e.source.sha256.as_str())
+                    && several(g.first()) != several(e)
+                    && class(g.first().kind) == class(e.kind)
+                    && same_payee(&g.key, &key)
+                    && g.amount() == e.amount)
         });
         match same {
             Some(g) => g.members.push(e),

@@ -292,7 +292,8 @@ pub fn entries(workers: &(impl Extract + ?Sized), documents: &[Document]) -> Ext
 
     let texts: Vec<Text> = documents.iter().map(Text::of).collect();
     let mut whole = vec![true; documents.len()];
-    let mut kept: BTreeSet<EntryId> = BTreeSet::new();
+    // A line of a document gives one entry: a refund is not a bill too.
+    let mut kept: BTreeSet<(usize, u32)> = BTreeSet::new();
     let mut out = Extracted::default();
     for ((i, ex), list) in chunks.iter().zip(lists) {
         let doc = &documents[*i];
@@ -311,14 +312,11 @@ pub fn entries(workers: &(impl Extract + ?Sized), documents: &[Document]) -> Ext
         for reported in list {
             let line = u32::try_from(reported.line).ok();
             let reason = match check(doc, &texts[*i], ex, reported) {
-                Ok(entry) if kept.insert(entry.id.clone()) => {
+                Ok(entry) if kept.insert((*i, entry.source.line)) => {
                     out.entries.push(entry);
                     continue;
                 }
-                Ok(entry) => format!(
-                    "line {} already gave an entry of this kind",
-                    entry.source.line
-                ),
+                Ok(entry) => format!("line {} already gave an entry", entry.source.line),
                 Err(reason) => reason,
             };
             out.coverage.dropped.push(Dropped {
@@ -390,13 +388,13 @@ impl<'a> Text<'a> {
 /// - It names a payee.
 /// - Its amount reads as one sum (`Money::parse`) and the line writes that sum (`writes`): the
 ///   same currency and the same digits, thousands separators aside. In a document that names one
-///   currency, an amount or a sum on the line with no currency mark is in that one. The sign is
-///   the reply's,
-///   since an amount is positive whichever way it went and the kind says which: a statement may
-///   show a debit as "-1,850.00".
+///   currency, an amount or a sum on the line with no currency mark is in that one.
+/// - Its sign is the reply's, since a statement may show a debit as "-1,850.00", but a negative
+///   amount, a refund, needs a minus on the line's sum or a word of `REFUND_WORDS` on the line,
+///   and a line that says `REFUND_ONLY` gives no positive entry but income.
 /// - Its date, and its due date if it has one, are days written `YYYY-MM-DD`, and when the line
 ///   carries a date (`days`) the date is one of them, or the due date is every one of them, as on
-///   a bill's line that gives only the day it is due.
+///   a bill's line that gives only the day it is due. The due date is on some line of `ex`.
 fn check(doc: &Document, text: &Text, ex: &Excerpt, reported: Reported) -> Result<Entry, String> {
     let (first, last) = shows(ex);
     let n = reported.line;
@@ -417,8 +415,20 @@ fn check(doc: &Document, text: &Text, ex: &Excerpt, reported: Reported) -> Resul
         (read, _) => read,
     }
     .map_err(|e| format!("the amount \"{written}\" is not one sum: {e}"))?;
-    if !writes(quote, written, amount, text.currency) {
+    let Some(minus) = writes(quote, written, amount, text.currency) else {
         return Err(format!("line {n} does not show {written}"));
+    };
+    // A refund is negative, and the line says so: by a minus on the sum or in words. A line
+    // that says it is a refund gives no positive spending, bill or renewal.
+    let says = |words: &[&str]| {
+        (quote.split(|c: char| !c.is_alphanumeric()))
+            .any(|w| words.iter().any(|r| w.eq_ignore_ascii_case(r)))
+    };
+    if amount.minor < 0 && !minus && !says(&REFUND_WORDS) {
+        return Err(format!("line {n} shows no refund of {written}"));
+    }
+    if amount.minor > 0 && reported.kind != Kind::Income && says(&REFUND_ONLY) {
+        return Err(format!("line {n} is a refund, which is negative"));
     }
     let day = |text: &str, what: &str| {
         yyyy_mm_dd(text).ok_or_else(|| format!("the {what} \"{text}\" is not a day as YYYY-MM-DD"))
@@ -442,6 +452,15 @@ fn check(doc: &Document, text: &Text, ex: &Excerpt, reported: Reported) -> Resul
     let only_due = due.is_some_and(|due| on_line.iter().all(is(due)));
     if !on_line.is_empty() && !dated && !only_due {
         return Err(format!("line {n} does not show the date {date}"));
+    }
+    // A due date is on some line read, as a bill writes it beside or below its amount.
+    if let Some(due) = due {
+        let shown = (first..=last).filter_map(|k| text.lines.get(usize::try_from(k - 1).ok()?));
+        if !shown.flat_map(|l| days(l)).any(|r| is(due)(&r)) {
+            return Err(format!(
+                "lines {first} to {last} do not show the due date {due}"
+            ));
+        }
     }
     // `n` is a line of the document, which `u32` counts (`Excerpt::first`).
     let line = u32::try_from(n).map_err(|_| format!("line {n} is past the lines counted"))?;
@@ -481,18 +500,34 @@ fn yyyy_mm_dd(text: &str) -> Option<NaiveDate> {
     )
 }
 
+/// Words a line says a sum is money back in: a negative amount needs one of them, or a minus.
+const REFUND_WORDS: [&str; 9] = [
+    "refund",
+    "refunded",
+    "return",
+    "returned",
+    "credit",
+    "credited",
+    "reversal",
+    "reversed",
+    "chargeback",
+];
+/// Words that make a line's sum money back and nothing else: no positive charge, bill or renewal.
+const REFUND_ONLY: [&str; 5] = ["refund", "refunded", "reversal", "reversed", "chargeback"];
+
 /// Characters around a number in which `writes` looks for its currency, a minus and blanks.
 const AROUND: usize = 16;
 
-/// Whether `line` writes `amount`, which the worker wrote as `written`: some run of digits and
+/// Whether `line` writes `amount`, and with a minus, which the worker wrote as `written`: some
+/// run of digits and
 /// separators on the line, with a currency mark and blanks around it (no letter or digit just
 /// outside), reads with `Money::parse` as a sum in `amount`'s currency and of its size, and has
 /// `written`'s digits in their order, so "$1850.00" is on "$1,850.00" and "$12.5" is not on
 /// "$12.50". A minus on either side is the kind's business, not the digits'. When `bare`, the
 /// one currency the document names, is `amount`'s, a run with no mark is read in it if it writes
 /// the currency's minor digits, as a statement's rows do ("1,850.00"), so an account or reference
-/// number is never taken for a sum.
-fn writes(line: &str, written: &str, amount: Money, bare: Option<Currency>) -> bool {
+/// number is never taken for a sum. None when it does not.
+fn writes(line: &str, written: &str, amount: Money, bare: Option<Currency>) -> Option<bool> {
     let digits = |s: &str| s.chars().filter(char::is_ascii_digit).collect::<String>();
     let want = digits(written);
     let number = |c: char| c.is_ascii_digit() || c == ',' || c == '.';
@@ -524,11 +559,12 @@ fn writes(line: &str, written: &str, amount: Money, bare: Option<Currency>) -> b
         let same = |m: Money| {
             m.currency == amount.currency && m.minor.unsigned_abs() == amount.minor.unsigned_abs()
         };
-        let found = befores.iter().any(|&s| {
-            afters
-                .iter()
-                .any(|&e| Money::parse(&line[s..e]).is_ok_and(same))
-        });
+        // Whether the line writes it, and with a minus: a refund's.
+        let found = (befores.iter())
+            .flat_map(|&s| afters.iter().map(move |&e| (s, e)))
+            .filter_map(|(s, e)| Money::parse(&line[s..e]).ok().filter(|m| same(*m)))
+            .map(|m| m.minor < 0)
+            .max();
         let run = &line[start..end];
         let cents = amount.currency.minor_digits() as usize;
         let alone = !word(line[..start].chars().next_back()) && !word(line[end..].chars().next());
@@ -539,11 +575,14 @@ fn writes(line: &str, written: &str, amount: Money, bare: Option<Currency>) -> b
                 .rfind([',', '.'])
                 .is_some_and(|at| run.len() - at - 1 == cents)
             && Money::parse(&format!("{run} {}", amount.currency)).is_ok_and(same);
-        if found || unmarked {
-            return true;
+        if found.is_some() {
+            return found;
+        }
+        if unmarked {
+            return Some(line[..start].trim_end().ends_with('-'));
         }
     }
-    false
+    None
 }
 
 /// The dates `line` writes, each as the days it may be read as (month, day, and year when

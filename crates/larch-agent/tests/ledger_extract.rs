@@ -478,12 +478,13 @@ fn a_date_the_line_does_not_show_is_dropped() {
 fn a_figure_date_is_read_either_way_round_and_a_sum_is_no_date() {
     // 03/10 may be 10 March or 3 October; 12.05 and 1.850.000 are sums, which date nothing.
     let text = "03/10 CAFE AURORA $4.50\n\
+                03/10 CAFE AURORA $4.50\n\
                 ACME 12.05 EUR and 1.850.000 EUR\n";
     let script = Script::new(vec![vec![listing(&[
-        entry(1, "charge", "Cafe Aurora", "$4.50", "2026-03-10"),
-        entry(1, "subscription", "Cafe Aurora", "$4.50", "2026-10-03"),
         entry(1, "income", "Cafe Aurora", "$4.50", "2026-10-04"),
-        entry(2, "charge", "Acme", "12,05 EUR", "2026-07-01"),
+        entry(1, "charge", "Cafe Aurora", "$4.50", "2026-03-10"),
+        entry(2, "subscription", "Cafe Aurora", "$4.50", "2026-10-03"),
+        entry(3, "charge", "Acme", "12,05 EUR", "2026-07-01"),
     ])]]);
     let out = extract::entries(&script, &[Document::new(file("card.txt"), text)]);
     let kept: Vec<_> = out.entries.iter().map(|e| (e.kind, e.date)).collect();
@@ -502,26 +503,86 @@ fn a_figure_date_is_read_either_way_round_and_a_sum_is_no_date() {
 }
 
 #[test]
-fn a_line_gives_one_entry_of_each_kind_and_one_text_gives_its_entries_once() {
+fn a_line_gives_one_entry_and_each_copy_of_a_text_its_own() {
     let rent = entry(4, "charge", "Larkspur Lane", "$1,850.00", "2026-10-01");
     let reply = listing(&[
         rent.clone(),
         rent.clone(),
         entry(4, "billDue", "Larkspur Lane", "$1,850.00", "2026-10-01"),
     ]);
-    // The same statement saved twice: the same text, the same ids.
+    // The same statement saved twice: each copy keeps its line, under its own id, so removing
+    // one leaves the other's (the summary counts them once).
     let docs = [
         Document::new(file("a/october.txt"), STATEMENT),
         Document::new(file("b/october.txt"), STATEMENT),
     ];
     let script = Script::new(vec![vec![reply.clone(), reply]]);
     let out = extract::entries(&script, &docs);
-    let kept: Vec<_> = out.entries.iter().map(|e| e.kind).collect();
-    assert_eq!(kept, [Kind::Charge, Kind::BillDue]);
-    let again = "line 4 already gave an entry of this kind";
+    let kept: Vec<_> = (out.entries.iter())
+        .map(|e| (e.kind, e.source.origin.clone()))
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            (Kind::Charge, file("a/october.txt")),
+            (Kind::Charge, file("b/october.txt"))
+        ]
+    );
+    assert_ne!(out.entries[0].id, out.entries[1].id);
+    let again = "line 4 already gave an entry";
     assert_eq!(dropped(&out.coverage), [(Some(4), again); 4]);
     assert_eq!(out.coverage.dropped[3].origin, file("b/october.txt"));
     assert_eq!((out.coverage.read, out.coverage.kept), (2, 2));
+}
+
+#[test]
+fn a_refund_is_negative_on_its_line_and_a_due_date_is_on_a_line_read() {
+    let text = "Orchardine card statement\n\
+                Nov 18 | Quillnest Books | $18.40\n\
+                Nov 20 | Larkspire Outfitters - refund | -$42.00\n\
+                Nov 21 | Copperwick Power | $73.33\n\
+                Payment due: Dec 9, 2026\n";
+    let script = Script::new(vec![vec![listing(&[
+        // The refund as spending, then as a bill: neither.
+        entry(3, "charge", "Larkspire Outfitters", "$42.00", "2026-11-20"),
+        due(
+            entry(3, "billDue", "Larkspire Outfitters", "$42.00", "2026-11-20"),
+            "2026-12-15",
+        ),
+        // A refund the line does not show.
+        entry(2, "charge", "Quillnest Books", "-$18.40", "2026-11-18"),
+        // A bill due a day no line gives, then one the lines do give.
+        due(
+            entry(4, "billDue", "Copperwick Power", "$73.33", "2026-11-21"),
+            "2026-12-15",
+        ),
+        due(
+            entry(4, "billDue", "Copperwick Power", "$73.33", "2026-11-21"),
+            "2026-12-09",
+        ),
+        // The refund as it is.
+        entry(3, "charge", "Larkspire Outfitters", "-$42.00", "2026-11-20"),
+    ])]]);
+    let out = extract::entries(&script, &[Document::new(file("card.txt"), text)]);
+    assert_eq!(
+        dropped(&out.coverage),
+        [
+            (Some(3), "line 3 is a refund, which is negative"),
+            (Some(3), "line 3 is a refund, which is negative"),
+            (Some(2), "line 2 shows no refund of -$18.40"),
+            (Some(4), "lines 1 to 5 do not show the due date 2026-12-15"),
+        ]
+    );
+    let kept: Vec<_> = (out.entries.iter())
+        .map(|e| (e.source.line, e.kind, e.amount.minor, e.due))
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            (4, Kind::BillDue, 7_333, Some(day(2026, 12, 9))),
+            (3, Kind::Charge, -4_200, None),
+        ]
+    );
 }
 
 #[test]

@@ -246,7 +246,16 @@ impl Workers {
     ) -> Vec<(Vec<Answer>, Option<EngineError>)> {
         tell(tasks, 0..prompts.len(), |_| HelperState::Queued);
         let seats = SeatAdmission::of(larch);
-        let most = seats.group(p.class, self.at_once());
+        // Background work takes one seat fewer than the engine has too, whatever `max_workers`
+        // says: a setting above the engine's seats would otherwise take them all. With one seat,
+        // a chat goes ahead of the next step rather than beside it.
+        let want = match p.class {
+            larch::api::Class::Background => {
+                (self.at_once()).min(seats.capacity().saturating_sub(1).max(1))
+            }
+            larch::api::Class::Foreground => self.at_once(),
+        };
+        let most = seats.group(p.class, want);
         let blocks = first_blocks(larch, system, prompts, p);
         if self.prefix_cache && !system.is_empty() && !prompts.is_empty() {
             // An engine that fails it fails the sessions too, and they say so. `stop` cancels it

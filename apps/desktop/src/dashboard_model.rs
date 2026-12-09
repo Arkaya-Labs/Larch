@@ -689,6 +689,9 @@ pub struct Model {
     refresh: Refresh,
     /// The lines the core gave for a figure of a month.
     lines: Option<(NaiveDate, Figure, Lines)>,
+    /// Reads of the months asked of the core (`reading`): the answer to an older one is dropped,
+    /// so a read that began before a source was removed cannot put its figures back.
+    reads: u64,
 }
 
 impl Model {
@@ -768,6 +771,27 @@ impl Model {
             .or_else(|| self.months.keys().rev().find(figures).copied())
             .or(newest);
         self.cursor = cursor.filter(|c| was == self.shown && self.stops().contains(c));
+    }
+
+    /// A read of the months is asked of the core: its number, for `read_as_of`.
+    pub fn reading(&mut self) -> u64 {
+        self.reads += 1;
+        self.reads
+    }
+
+    /// Whether `read` is the latest read asked (`reading`).
+    pub fn latest(&self, read: u64) -> bool {
+        read == self.reads
+    }
+
+    /// `read` of `summaries`, the answer to the read numbered `read`, unless a later one was
+    /// asked since: whether it was taken.
+    pub fn read_as_of(&mut self, read: u64, summaries: &[LedgerSummary]) -> bool {
+        let latest = self.latest(read);
+        if latest {
+            self.read(summaries);
+        }
+        latest
     }
 
     /// Sets the sources added, as the core listed them.

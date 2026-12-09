@@ -27,6 +27,7 @@ use std::{
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     thread,
     time::{Duration, Instant},
@@ -46,7 +47,7 @@ use larch_agent::{
     mcp::client::tool_name,
     parse::family_for,
     runtime::inference::SeatAdmission,
-    skills::ask_docs::{self, MAX_FILE_BYTES},
+    skills::ask_docs::{self, MAX_FILE_BYTES, MAX_FILES, MAX_PDFS},
     tool::{self, Permission, Tool, ToolCtx, ToolError},
     workers::Workers,
 };
@@ -257,12 +258,12 @@ fn unescaped(markdown: &str) -> String {
 }
 
 /// A tool that keeps its whole result, which `tool::run` cuts at the tool's result cap.
-struct Whole<'a> {
-    tool: &'a dyn Tool,
+struct Whole {
+    tool: Arc<dyn Tool>,
     result: Mutex<Option<String>>,
 }
 
-impl Tool for Whole<'_> {
+impl Tool for Whole {
     fn spec(&self) -> tool::ToolSpec {
         self.tool.spec()
     }
@@ -755,12 +756,16 @@ impl App {
 
     /// Starts reading the sources into the store on a thread of its own, on the loaded model:
     /// its progress and end arrive as `dashboard:refresh` events. Its workers' requests are
-    /// background work on the seats the engine's callers share, one fewer than the engine fits,
-    /// so a chat sent meanwhile starts at once. Refused while one runs, with no model loaded, or
-    /// while one loads.
+    /// background work on the seats the engine's callers share, one fewer than the engine has, so
+    /// a chat sent meanwhile starts at once; on an engine with one seat, a chat goes ahead of the
+    /// refresh's next step instead. Refused while one runs, with no model loaded, or while one
+    /// loads.
     pub fn dashboard_refresh(&self) -> Result<(), String> {
+        // The engine is taken and the job put in its slot under the app's lock, in the order an
+        // unload takes them (the app's, then the slot's): an unload comes first and this finds
+        // no model, or comes after and finds the job to stop (`Slot::stop`).
+        let st = self.inner.ready()?;
         let reader = {
-            let st = self.inner.ready()?;
             let m = st.model.as_ref().ok_or_else(|| st.no_model().to_owned())?;
             let data = &self.inner.data;
             let config = config::load(data).map_err(|e| e.to_string())?;
@@ -781,7 +786,9 @@ impl App {
                 model: name.strip_suffix(".gguf").unwrap_or(&name).to_owned(),
             }
         };
-        self.start_refresh(reader, self.inner.mcp.dashboard_servers())
+        let started = self.start_refresh(reader, self.inner.mcp.dashboard_servers());
+        drop(st);
+        started
     }
 
     /// `dashboard_refresh` with `extract` in place of the model's workers: a test's way to script
@@ -820,8 +827,16 @@ impl App {
 
     /// The summary of the month `month` is in, as of today, from what the store holds.
     pub fn dashboard_summary(&self, month: NaiveDate) -> Result<Summary, String> {
+        let mut one = self.dashboard_summaries(&[month])?;
+        Ok(one.remove(0))
+    }
+
+    /// `dashboard_summary` of each of `months`, from one read of the store: the months the page
+    /// shows come from one pair of files, read and grouped once.
+    pub fn dashboard_summaries(&self, months: &[NaiveDate]) -> Result<Vec<Summary>, String> {
         let store = Store::open(&self.inner.data).map_err(|e| e.to_string())?;
-        Ok(store.summary(month, Local::now().date_naive()))
+        let today = Local::now().date_naive();
+        Ok(months.iter().map(|&m| store.summary(m, today)).collect())
     }
 
     /// The line each of `ids` stands on, in their order: what a figure on the page rests on. An id
@@ -1045,6 +1060,11 @@ impl Pass<'_> {
                 "{n} of its subfolders could not be listed: what was stored of them stays."
             ));
         }
+        // A file listed but not read this time (past the files or PDFs one pass reads, or a read
+        // error) is there: it keeps what was read of it, and the next refresh tries it.
+        let passed: Vec<Origin> = (g.passed.iter())
+            .map(|rel| under(&root, Origin::File { path: rel.clone() }))
+            .collect();
         let (texts, unread) = extract::documents(g);
         for mut d in texts {
             d.origin = under(&root, d.origin);
@@ -1053,6 +1073,15 @@ impl Pass<'_> {
         for u in unread {
             self.see(Doc::Unread(under(&root, u.origin), u.reason))?;
         }
+        if !passed.is_empty() {
+            self.problem(format!(
+                "{} files were not read this time (past the {MAX_FILES} files or {MAX_PDFS} PDFs \
+                 one pass reads, or a read error): what was read of them before stays, and the \
+                 next refresh reads them.",
+                passed.len()
+            ));
+        }
+        self.now.extend(passed);
         self.finish(whole)
     }
 
@@ -1154,7 +1183,12 @@ impl Pass<'_> {
                 }
             }
         }
-        let listed = match self.call(&*list, &args).and_then(|r| items(&r)) {
+        let listed = self.call(&list, &args);
+        // A list a stop cut short is no list, and no problem of the source's.
+        if self.stop.load(Ordering::Relaxed) {
+            return Err(Ended::Cancelled);
+        }
+        let listed = match listed.and_then(|r| items(&r)) {
             Ok(listed) => listed,
             Err(e) => {
                 self.problem(format!("Its list call ({}) failed: {e}", c.list));
@@ -1185,7 +1219,11 @@ impl Pass<'_> {
                 server_id: id.clone(),
                 item_id: item,
             };
-            let doc = match self.call(&*read, &args) {
+            let read_now = self.call(&read, &args);
+            if self.stop.load(Ordering::Relaxed) {
+                return Err(Ended::Cancelled);
+            }
+            let doc = match read_now {
                 Ok(r) if r.len() as u64 > MAX_FILE_BYTES => Doc::Unread(
                     origin,
                     format!(
@@ -1203,9 +1241,12 @@ impl Pass<'_> {
 
     /// Calls `tool` with `args` as a chat's read is called (`tool::run`: one line in the audit
     /// log), and returns its whole result, which `run` would cut at the tool's result cap.
-    fn call(&self, tool: &dyn Tool, args: &Value) -> Result<String, String> {
+    /// The call runs on a thread of its own, so a stop never waits on a server that has not
+    /// answered (an MCP call may take two minutes): the job goes on at once, and the call's
+    /// thread ends with the call, its result dropped. The caller checks `stop` after each call.
+    fn call(&self, tool: &Arc<dyn Tool>, args: &Value) -> Result<String, String> {
         let whole = Whole {
-            tool,
+            tool: tool.clone(),
             result: Mutex::new(None),
         };
         let ctx = ToolCtx {
@@ -1217,9 +1258,29 @@ impl Pass<'_> {
             skill: Some("dashboard".into()),
             ..AuditEvent::default()
         };
-        tool::run(&whole, args, &ctx, self.audit, event).map_err(|e| e.to_string())?;
-        let result = lock(&whole.result).take();
-        Ok(result.unwrap_or_default())
+        let (args, audit) = (args.clone(), self.audit.clone());
+        let (tx, rx) = mpsc::channel();
+        let spawned = thread::Builder::new()
+            .name("larch-dashboard-call".into())
+            .spawn(move || {
+                let ran = tool::run(&whole, &args, &ctx, &audit, event);
+                let result = ran.map(|_| lock(&whole.result).take().unwrap_or_default());
+                // The job may have stopped waiting: nothing then reads it.
+                let _ = tx.send(result.map_err(|e| e.to_string()));
+            });
+        spawned.map_err(|e| format!("the call could not start: {e}"))?;
+        loop {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(result) => return result,
+                Err(mpsc::RecvTimeoutError::Timeout) if self.stop.load(Ordering::Relaxed) => {
+                    return Err("the refresh was stopped".into());
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("the call ended without a result".into());
+                }
+            }
+        }
     }
 
     /// Notes that this source was not gone through whole, and why.

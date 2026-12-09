@@ -10,7 +10,7 @@
 
 use std::path::Path;
 
-use chrono::{Datelike, Local, Months};
+use chrono::{Datelike, Local, Months, NaiveDate};
 use gpui::{
     AnyElement, Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement, KeyBinding,
     ParentElement, PathPromptOptions, Stateful, StatefulInteractiveElement, Styled, actions, div,
@@ -923,18 +923,23 @@ pub fn home_card(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Option<Div> {
 /// read is shown failed, with why.
 fn read_months(s: &mut Ecl, cx: &mut Context<Ecl>) {
     let this = this_month();
+    let read = s.dashboard.reading();
     s.try_call(
         cx,
         move |c| {
-            (0..MONTHS)
+            let months: Vec<NaiveDate> = (0..MONTHS)
                 .filter_map(|k| this.checked_sub_months(Months::new(k)))
-                .map(|m| c.dashboard_summary(m))
-                .collect::<Result<Vec<_>, _>>()
+                .collect();
+            c.dashboard_summaries(&months)
         },
-        |s, v, _| s.dashboard.read(&v),
+        move |s, v, _| {
+            s.dashboard.read_as_of(read, &v);
+        },
         move |s, e, _| {
-            s.dashboard.set(this, Month::Failed(e));
-            s.dashboard.show(this);
+            if s.dashboard.latest(read) {
+                s.dashboard.set(this, Month::Failed(e));
+                s.dashboard.show(this);
+            }
         },
     );
 }
@@ -1017,12 +1022,17 @@ fn add_app(s: &mut Ecl, id: String, cx: &mut Context<Ecl>) {
     );
 }
 
-/// Removes the source `id`. What was read from it goes at the next refresh.
+/// Removes the source `id`, and what was read from it with it: the open figure closes, and the
+/// page and Home's card read the months again.
 fn remove(s: &mut Ecl, id: String, cx: &mut Context<Ecl>) {
     s.call(
         cx,
         move |c| c.dashboard_remove_source(&id),
-        |s, v, _| s.dashboard.set_sources(v),
+        |s, v, cx| {
+            s.dashboard.set_sources(v);
+            s.dashboard.close();
+            read_months(s, cx);
+        },
     );
 }
 

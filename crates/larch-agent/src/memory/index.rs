@@ -113,7 +113,7 @@ pub fn today() -> i64 {
 const DUP_SHARE: f64 = 0.7;
 
 /// The folders the index reads, relative to the data folder, the file extension in each and the
-/// source of its rows. Of the dashboard's folder, only `ENTRIES` gives rows (`add`).
+/// source of its rows. Of the dashboard's folder, only `ENTRIES` is read (`sources`).
 const SOURCES: [(&str, &str, Source); 5] = [
     ("agent/memory/facts", "md", Source::Fact),
     ("agent/memory/daily", "md", Source::Daily),
@@ -140,6 +140,10 @@ fn sources(data_dir: &Path, folders: &Folders) -> io::Result<Vec<(String, PathBu
         for entry in entries {
             let path = entry?.path();
             let name = path.file_name().and_then(|n| n.to_str());
+            // The dashboard's folder holds its refresh records too, which say nothing about money
+            // and grow at every refresh: only its entries are read, or make the index stale.
+            let read = |n: &&str| source != Source::Ledger || *n == store::ENTRIES;
+            let name = name.filter(read);
             if let Some(name) = name.filter(|_| path.extension().is_some_and(|e| e == ext)) {
                 files.push((format!("{folder}/{name}"), path, source));
             }
@@ -260,6 +264,24 @@ fn build(data_dir: &Path) -> Result<(), MemoryError> {
     Ok(fs::rename(&tmp, &path)?)
 }
 
+/// The entries of the dashboard store whose `entries.jsonl` is `file`, as `Store::open` reads them
+/// for the Dashboard: one line each, those of a source an interrupted write tore left out, and
+/// none when the store does not read, as the Dashboard then shows only why. A chat never cites
+/// an entry the Dashboard would not show.
+fn ledger_snapshot(file: &Path) -> Vec<u8> {
+    let Some(data_dir) = file.parent().and_then(Path::parent) else {
+        return Vec::new();
+    };
+    let Ok(store) = store::Store::open(data_dir) else {
+        return Vec::new();
+    };
+    let lines = store
+        .entries()
+        .iter()
+        .filter_map(|e| serde_json::to_string(e).ok());
+    lines.collect::<Vec<_>>().join("\n").into_bytes()
+}
+
 /// One row per line: a fact's body lines, dated by its `created`; every daily line, dated by the
 /// file's name; a key, `<line> <phrase>`, as a row of the note line it points at, dated the same
 /// and holding that line's text; a transcript line's message texts, undated; a dashboard entry
@@ -271,11 +293,11 @@ fn build(data_dir: &Path) -> Result<(), MemoryError> {
 // removes a line moves later keys onto other lines; keep the line's hash with its keys when
 // edited notes show up
 fn add(conn: &Connection, rel: &str, file: &Path, source: Source) -> Result<(), MemoryError> {
-    // The dashboard's folder holds its refresh records too, which say nothing about money.
-    if source == Source::Ledger && !rel.ends_with(&format!("/{}", store::ENTRIES)) {
-        return Ok(());
-    }
-    let bytes = match fs::read(file) {
+    let read = match source {
+        Source::Ledger => Ok(ledger_snapshot(file)),
+        _ => fs::read(file),
+    };
+    let bytes = match read {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         // A running chat holds its transcript locked, and Windows locks block reads
@@ -521,16 +543,17 @@ pub fn recall_with(data_dir: &Path, query: &str, how: Recall) -> Result<Vec<Hit>
         }
         Ok(())
     };
-    // Ties go by path and line, so a rebuilt index returns the same order; between ledger rows,
-    // newest first, as three months of one bill read alike but for their dates. (Newest first for
-    // every source lost an alias answer on bench/agent/memory-links*.) A key's snippet is
-    // its note line, the value.
+    // Ties go by path and line, so a rebuilt index returns the same order: facts and notes
+    // first, then ledger rows newest first, as three months of one bill read alike but for their
+    // dates, and a ledger row with no day last. (Newest first for every source lost an alias
+    // answer on bench/agent/memory-links*.) A key's snippet is its note line, the value.
     if !words.is_empty() {
         take(
             "SELECT path, line, coalesce(note, snippet(lines, 0, '', '', '...', 16)),
              -bm25(lines), source, substr(text, 1, length(?5)) = ?5 FROM lines
              WHERE lines MATCH ?1 AND instr(?2, ' ' || source || ' ') > 0
-             AND (?3 IS NULL OR day BETWEEN ?3 AND ?4) ORDER BY rank,
+             AND (?3 IS NULL OR day BETWEEN ?3 AND ?4) ORDER BY rank, source = 'ledger',
+             CASE source WHEN 'ledger' THEN day IS NULL END,
              CASE source WHEN 'ledger' THEN -day END, path, line",
             params![words, sources, from, to, SAID_LINE],
         )?;
@@ -578,20 +601,25 @@ fn named_first(
     sources: &str,
     n: usize,
 ) -> Result<Vec<Hit>, MemoryError> {
-    // Names and roles come from every fact, note and ledger line, whatever `sources` reads: a
-    // recall of the ledger alone still knows that "my employer" is the payee a fact names. Only
-    // lines of `sources` are returned (`hit`).
+    // Names and roles come from the facts and notes `sources` reads; a ledger line of `sources`
+    // only joins the names they give (`Graph::join`), so no row outside `sources` moves a place,
+    // and a payee never makes a name of its own or splits an alias.
     let mut stmt = conn.prepare(
         "SELECT path, line, text, source, day FROM lines
-         WHERE source IN ('fact', 'daily', 'ledger')",
+         WHERE source IN ('fact', 'daily', 'ledger') AND instr(?1, ' ' || source || ' ') > 0",
     )?;
     type Row = (String, u32, String, String, Option<i64>);
     let rows: Vec<Row> = stmt
-        .query_map([], |r| {
+        .query_map([sources], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         })?
         .collect::<rusqlite::Result<_>>()?;
-    let graph = links::Graph::of(rows.iter().map(|r| (r.0.as_str(), r.1, r.2.as_str())));
+    fn key(r: &Row) -> (&str, u32, &str) {
+        (r.0.as_str(), r.1, r.2.as_str())
+    }
+    let ledger = |r: &&Row| r.3 == Source::Ledger.as_str();
+    let mut graph = links::Graph::of(rows.iter().filter(|r| !ledger(r)).map(key));
+    graph.join(rows.iter().filter(ledger).map(key));
     let said = graph.said(query);
     let at: HashMap<(&str, u32), &Row> = rows.iter().map(|r| ((r.0.as_str(), r.1), r)).collect();
     // Every row the other words find, best first: the top `n` alone would leave a person's
@@ -680,7 +708,7 @@ fn named_first(
             })
         };
         if !out.iter().skip(HOP_SEEDS).any(linked)
-            && let Some(h) = near.iter().find_map(|(p, l)| hit(p, *l))
+            && let Some(h) = near.first().and_then(|(p, l)| hit(p, *l))
         {
             out.truncate(n - 1);
             out.push(h);

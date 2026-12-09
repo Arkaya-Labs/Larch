@@ -153,10 +153,7 @@ fn a_recall_that_returns_a_dashboard_line_makes_the_chat_untrusted() {
         category: Category::Housing,
         source,
     };
-    let store = fake.data().join(ledger::store::DIR);
-    fs::create_dir_all(&store).unwrap();
-    let line = serde_json::to_string(&entry).unwrap();
-    fs::write(store.join(ledger::store::ENTRIES), format!("{line}\n")).unwrap();
+    ledger::store::with_entries(&fake.data(), &[entry]).unwrap();
     fake.say(&call("recall", json!({"query": "rent"})));
     fake.say("Your rent is $1,875.00.");
     events(agent.turn("and now?").unwrap());

@@ -163,13 +163,8 @@ fn main() -> anyhow::Result<()> {
         let e = e?;
         fs::copy(e.path(), facts.join(e.file_name()))?;
     }
-    let store = data.path().join(ledger::store::DIR);
-    fs::create_dir_all(&store)?;
-    let lines: Vec<String> = entries
-        .iter()
-        .map(serde_json::to_string)
-        .collect::<Result<_, _>>()?;
-    fs::write(store.join(ledger::store::ENTRIES), lines.join("\n") + "\n")?;
+    // Through the store, as the dashboard writes it, so recall reads it as it reads the app's.
+    ledger::store::with_entries(data.path(), &entries)?;
 
     let larch = match &model {
         Some(m) => {

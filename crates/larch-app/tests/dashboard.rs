@@ -11,6 +11,7 @@ use std::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc::{Receiver, Sender, channel},
     },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -496,6 +497,8 @@ struct Scripted {
     failing: Option<String>,
     /// The list call fails.
     list_fails: bool,
+    /// How long the list call waits before it fails, as a server that does not answer.
+    list_wait: Option<Duration>,
     /// Each call made: the tool's name and its arguments.
     calls: Vec<(String, Value)>,
 }
@@ -511,6 +514,7 @@ impl Scripted {
                 .collect(),
             failing: None,
             list_fails: false,
+            list_wait: None,
             calls: Vec::new(),
         }))
     }
@@ -541,6 +545,12 @@ impl Tool for ScriptedTool {
         let mut app = self.app.lock().unwrap();
         app.calls.push((self.name.into(), args.clone()));
         if self.name == "notion-list-pages" {
+            if let Some(wait) = app.list_wait {
+                // As a server that has not answered: the lock is let go while it waits.
+                drop(app);
+                thread::sleep(wait);
+                return Err(ToolError::Outside("no answer".into()));
+            }
             if app.list_fails {
                 return Err(ToolError::Outside("the workspace is unavailable".into()));
             }
@@ -949,10 +959,11 @@ fn a_failing_call_fails_its_item_or_source_and_never_the_others() {
         "{}",
         failed.reason
     );
-    // The folder's two files and the app's receipt, which the folder's matches and so counts once.
+    // The folder's two files and the app's receipt: two receipts of one shop, one day and one
+    // sum are two payments, as nothing shows they are one.
     assert_eq!(s.coverage.read, 3);
     assert_eq!(spent(&s, Category::Utilities), [usd("$64.99")]);
-    assert_eq!(spent(&s, Category::Other), [usd("$18.40")]);
+    assert_eq!(spent(&s, Category::Other), [usd("$36.80")]);
 
     // A list that fails keeps what was stored of the app, and the folder is still gone through.
     {
@@ -980,5 +991,95 @@ fn a_failing_call_fails_its_item_or_source_and_never_the_others() {
     let s = november(&app);
     assert!(s.coverage.failed.is_empty());
     assert_eq!(s.coverage.read, 4);
+    assert_eq!(spent(&s, Category::Utilities), [usd("$129.98")]);
+}
+
+#[test]
+fn a_read_that_fails_after_a_good_one_keeps_what_it_gave() {
+    let dir = Temp::new();
+    let (app, rx) = app(&dir.0);
+    let scripted = connected(&app);
+    app.dashboard_refresh_with_servers(script_free(), servers(&scripted))
+        .unwrap();
+    done(&refresh_events(&rx));
+    // The page times out: the month stays as it was, and the page is listed with why.
+    scripted.lock().unwrap().failing = Some("p1".into());
+    app.dashboard_refresh_with_servers(script_free(), servers(&scripted))
+        .unwrap();
+    assert_eq!(done(&refresh_events(&rx)).documents_failed, 1);
+    let s = november(&app);
     assert_eq!(spent(&s, Category::Utilities), [usd("$64.99")]);
+    let [failed] = &s.coverage.failed[..] else {
+        panic!("{:?}", s.coverage.failed)
+    };
+    assert!(
+        failed.reason.contains("the page is locked") && failed.reason.contains("stays"),
+        "{}",
+        failed.reason
+    );
+    // Read again once it answers, its text unchanged.
+    scripted.lock().unwrap().failing = None;
+    app.dashboard_refresh_with_servers(script_free(), servers(&scripted))
+        .unwrap();
+    assert_eq!(done(&refresh_events(&rx)).documents_read, 1);
+    let s = november(&app);
+    assert!(s.coverage.failed.is_empty());
+    assert_eq!(spent(&s, Category::Utilities), [usd("$64.99")]);
+}
+
+#[test]
+fn a_stop_does_not_wait_for_a_call_that_hangs() {
+    let dir = Temp::new();
+    let (app, rx) = app(&dir.0);
+    let scripted = connected(&app);
+    scripted.lock().unwrap().list_wait = Some(Duration::from_secs(20));
+    app.dashboard_refresh_with_servers(script_free(), servers(&scripted))
+        .unwrap();
+    thread::sleep(Duration::from_millis(200));
+    let asked = Instant::now();
+    app.dashboard_cancel().unwrap();
+    let end = refresh_events(&rx).pop().unwrap();
+    assert!(
+        asked.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        asked.elapsed()
+    );
+    // Cancelled, not a list that failed.
+    assert!(
+        matches!(
+            &end,
+            DashboardRefresh::Failed {
+                cancelled: true,
+                ..
+            }
+        ),
+        "{end:?}"
+    );
+}
+
+#[test]
+fn a_folder_past_the_files_one_pass_reads_keeps_what_it_read_of_the_rest() {
+    let dir = Temp::new();
+    let folder = dir.0.join("many");
+    fs::create_dir_all(&folder).unwrap();
+    for i in 0..larch_agent::skills::ask_docs::MAX_FILES {
+        fs::write(folder.join(format!("f{i:03}.txt")), "No sum.\n").unwrap();
+    }
+    // The last file by name.
+    let last = "Nimbrel Fiber invoice\n2026-11-04 Monthly service $64.99\n";
+    fs::write(folder.join("z.txt"), last).unwrap();
+    let (app, rx) = app(&dir.0);
+    app.dashboard_add_folder(folder.to_str().unwrap()).unwrap();
+    fs::remove_file(folder.join("f000.txt")).unwrap();
+    app.dashboard_refresh_with(script_free()).unwrap();
+    done(&refresh_events(&rx));
+    assert_eq!(spent(&november(&app), Category::Utilities), [usd("$64.99")]);
+    // One more file, first by name: z.txt is past the files one pass reads, and keeps its line.
+    fs::write(folder.join("a.txt"), "No sum.\n").unwrap();
+    fs::write(folder.join("f000.txt"), "No sum.\n").unwrap();
+    app.dashboard_refresh_with(script_free()).unwrap();
+    let (_, problems) = ended(&rx);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].1.contains("not read this time"), "{problems:?}");
+    assert_eq!(spent(&november(&app), Category::Utilities), [usd("$64.99")]);
 }

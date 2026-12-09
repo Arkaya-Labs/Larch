@@ -202,9 +202,10 @@ fn money_refuses_what_it_cannot_read_exactly() {
 fn entry_ids_hold_still() {
     let s = source(OCTOBER, 12);
     let id = EntryId::of(&s, Kind::Charge);
-    // The first 16 hex digits of the SHA-256 of "<OCTOBER>:12:charge", from coreutils'
-    // sha256sum: a kept entry's id never changes, from run to run or release to release.
-    assert_eq!(id.as_str(), "ed4794f7f1d7ff2f");
+    // The first 16 hex digits of the SHA-256 of
+    // `{"kind":"file","path":"statements/october.txt"}:<OCTOBER>:12:charge`, from shasum -a 256:
+    // a kept entry's id never changes, from run to run or release to release.
+    assert_eq!(id.as_str(), "5cbc76d701804c6d");
     assert_eq!(EntryId::of(&source(OCTOBER, 12), Kind::Charge), id);
 
     // The text, the line and the kind each change it.
@@ -213,18 +214,23 @@ fn entry_ids_hold_still() {
     let kinds: BTreeSet<EntryId> = KINDS.iter().map(|&k| EntryId::of(&s, k)).collect();
     assert_eq!(kinds.len(), KINDS.len());
 
-    // Where the text was found and what was quoted from it do not: the same statement saved as
-    // a mail attachment is the same entry.
+    // Where the text was found changes it too: the same statement saved as a mail attachment
+    // keeps its own entry, which the summary counts once with this one.
     let elsewhere = Source {
         origin: Origin::Mail {
             file: "mail/inbox.mbox".into(),
             message_id: "<a1@example.invalid>".into(),
         },
+        ..s.clone()
+    };
+    assert_ne!(EntryId::of(&elsewhere, Kind::Charge), id);
+    // The page and the quote do not.
+    let quoted = Source {
         page: Some(2),
         quote: "Rent  $1,850.00".into(),
         ..s
     };
-    assert_eq!(EntryId::of(&elsewhere, Kind::Charge), id);
+    assert_eq!(EntryId::of(&quoted, Kind::Charge), id);
 }
 
 /// A synthetic month: rent, power, a streaming plan whose price went up, pay and a renewal.

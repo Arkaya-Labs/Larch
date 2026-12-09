@@ -506,11 +506,18 @@ pub struct EntryId(String);
 
 impl EntryId {
     /// The id of the entry of `kind` on `source`'s line: the first 16 hex digits of the SHA-256
-    /// of the source's `sha256`, `line` and the kind, and of nothing a model wrote. Reading the
-    /// same text again gives the same ids, and the same text in two files gives one entry; a
-    /// line holds at most one entry of each kind.
+    /// of the source's origin, `sha256`, `line` and the kind, and of nothing a model wrote.
+    /// Reading the same text again gives the same ids; the same text in two files gives each its
+    /// own entry, so removing one leaves the other's, and the summary counts them once.
     pub fn of(source: &Source, kind: Kind) -> EntryId {
-        let key = format!("{}:{}:{}", source.sha256, source.line, kind.id_name());
+        // An origin serializes the same way every time: a tagged enum of strings, fields in order.
+        let origin = serde_json::to_string(&source.origin).unwrap_or_default();
+        let key = format!(
+            "{origin}:{}:{}:{}",
+            source.sha256,
+            source.line,
+            kind.id_name()
+        );
         let hash = larch::bench::hex(&larch::bench::sha256(key.as_bytes()));
         EntryId(hash[..ID_HEX].to_owned())
     }
