@@ -1204,7 +1204,9 @@ impl Transformer {
         let ids = self.store_ids(s, i, h, &ids)?;
         let act = self.fused_act(s, [gate, up], h, &ids)?;
         let down = self.t(down)?;
-        match self.fused_call(|| ops::fused_moe_down(s, &down, &act, &ids, &weights, None, t)) {
+        match self.fused_call(false, || {
+            ops::fused_moe_down(s, &down, &act, &ids, &weights, None, t)
+        }) {
             Err(KError::Unsupported) => {
                 mmvq_id(s, 0, &Experts::one(down), &act, &ids, Some(&weights), t)
             }

@@ -1055,8 +1055,9 @@ impl Transformer {
                     self.t(l.beta)?,
                 ];
                 let outs = projs.map(|p| p.1);
-                let r =
-                    self.fused_call(|| ops::fused_gdn_in(s, x, &nw, eps, h, ws.each_ref(), outs));
+                let r = self.fused_call(true, || {
+                    ops::fused_gdn_in(s, x, &nw, eps, h, ws.each_ref(), outs)
+                });
                 if matches!(r, Err(KError::Unsupported)) {
                     ops::rmsnorm(s, x, &nw, eps, h)?;
                     false
@@ -1230,7 +1231,7 @@ impl Transformer {
         let (dt, a, cw) = (w(l.dt)?, w(l.a)?, w(l.conv)?);
         if self.fusing(self.fused_on.gdn) {
             let (state, nw) = ((gs, l.layer), w(l.norm)?);
-            let r = self.fused_call(|| {
+            let r = self.fused_call(false, || {
                 let ab = [alpha, beta, &dt, &a];
                 ops::fused_gdn(
                     s,

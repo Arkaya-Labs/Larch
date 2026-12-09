@@ -143,13 +143,20 @@ fn quant_gemm_device(backend: Backend, arch_code: u32, profiled: bool) -> bool {
     backend == Backend::Cuda && (arch_code == 120 || profiled)
 }
 
-/// The fused entries on by default with `LARCH_FUSED` unset: [`FUSED`] where they were measured, Metal's [`METAL_FUSED`].
-// ponytail: sm_120 only, like quant_gemm_device: on sm_86/89 the H2 decoder refuses fused_moe_in and the shared
-// fused_moe_down, so those MoE steps would run fallback placements no GPU run has covered. Add 86 and 89 when the
-// 3050 and 4060 pass the fused ctest, `larch parity --mode all` and a fused-on vs off bench there.
+/// The CUDA archs where the fused entries' defaults ([`FUSED`]) apply with `LARCH_FUSED` unset.
+// ponytail: measured on sm_120 (5070 Ti, 15 and 28 Nov 2026). sm_86 and sm_89 by judgment, 28 Nov 2026, not run: the
+// same 32-lane kernels, and llama.cpp b12723 fuses its own MoE gate/up mmvq on every CUDA arch (ggml-cuda.cu's
+// ggml_cuda_should_fuse_mul_mat has no arch check). There the H2 decoder makes the entries with an mmvq projection
+// inside refuse at one row (Transformer::refuse_h2_fused): those run as their ops, gate_up and attn_in stay fused.
+// Drop an arch if the fused ctest or `larch parity --mode all` fails on the 3050 or 4060, or LARCH_FUSED=0 is faster
+// there in a W4@1 or W4@4 A-B (LARCH_FUSED=0 is the rollback with no rebuild).
+const FUSED_DEFAULT_ARCHES: [u32; 3] = [86, 89, 120];
+
+/// The fused entries on by default with `LARCH_FUSED` unset: [`FUSED`] on [`FUSED_DEFAULT_ARCHES`], Metal's
+/// [`METAL_FUSED`].
 fn fused_defaults(backend: Backend, arch_code: u32) -> Fused {
     match backend {
-        Backend::Cuda if arch_code == 120 => FUSED,
+        Backend::Cuda if FUSED_DEFAULT_ARCHES.contains(&arch_code) => FUSED,
         // LARCH_METAL_FUSED_MOE=1: Metal's fused_moe_gate_up and fused_moe_down (the sequence's bytes, fewer
         // dispatches), opt-in until a bench on the Mac shows the gain.
         Backend::Metal => Fused {
@@ -1127,6 +1134,8 @@ pub struct Transformer {
     fused_on: Fused,
     /// [`Transformer::refuse_fused`]: every fused entry answers UNSUPPORTED without running.
     refuse_fused: bool,
+    /// [`Transformer::refuse_h2_fused`]: the entries CUDA's H2 route refuses answer UNSUPPORTED.
+    refuse_h2: bool,
     /// The SSD expert store ([`ExpertPlan::store`]), whose buffer [`store::STORE_BASE`] offsets index.
     store: Option<store::Store>,
 }
@@ -2903,6 +2912,7 @@ impl Transformer {
             fused: larch_kernels::routes().fused,
             fused_on: fused_defaults(device_backend, props.arch_code),
             refuse_fused: false,
+            refuse_h2: false,
             store,
         };
         t.refuse_unsupported(dev, s)?;
@@ -3016,9 +3026,22 @@ impl Transformer {
         self.refuse_fused = refuse;
     }
 
-    /// A fused entry's `call`, or UNSUPPORTED without it under [`Transformer::refuse_fused`].
-    fn fused_call(&self, call: impl FnOnce() -> Result<(), KError>) -> Result<(), KError> {
-        if self.refuse_fused {
+    /// Makes the fused entries that sm_86/89's H2 route refuses at one row (those with an mmvq projection inside:
+    /// `fused_proj_add`, `fused_moe_in`, `fused_gdn_in`, `fused_moe_down` with a shared expert) answer UNSUPPORTED,
+    /// the others run: the mix a fused-on step takes there.
+    #[doc(hidden)]
+    pub fn refuse_h2_fused(&mut self, refuse: bool) {
+        self.refuse_h2 = refuse;
+    }
+
+    /// A fused entry's `call`, or UNSUPPORTED without it under [`Transformer::refuse_fused`], or under
+    /// [`Transformer::refuse_h2_fused`] where the entry has an mmvq projection inside (`h2`).
+    fn fused_call(
+        &self,
+        h2: bool,
+        call: impl FnOnce() -> Result<(), KError>,
+    ) -> Result<(), KError> {
+        if self.refuse_fused || (h2 && self.refuse_h2) {
             Err(KError::Unsupported)
         } else {
             call()
@@ -3295,7 +3318,7 @@ impl Transformer {
             return Ok(false);
         }
         let w = self.t(w)?;
-        match self.fused_call(|| ops::fused_proj_add(s, &w, input, gate, x)) {
+        match self.fused_call(true, || ops::fused_proj_add(s, &w, input, gate, x)) {
             Err(KError::Unsupported) => Ok(false),
             r => r.map(|()| true),
         }
@@ -3568,7 +3591,9 @@ impl Transformer {
         let out = [&logits, &ids, &weights];
         let eps = self.cfg.rms_eps;
         let xn = norm.as_ref().map(|(x, w)| (*x, w));
-        match self.fused_call(|| ops::fused_moe_in(s, xn, eps, h, &router_t, out, five)) {
+        match self.fused_call(true, || {
+            ops::fused_moe_in(s, xn, eps, h, &router_t, out, five)
+        }) {
             Err(KError::Unsupported) => {
                 if let Some((x, w)) = &norm {
                     ops::rmsnorm(s, x, w, eps, h)?;
@@ -3671,7 +3696,9 @@ impl Transformer {
             None => None,
         };
         let three = sd.as_ref().map(|(w, a, g)| [w, *a, *g]);
-        match self.fused_call(|| ops::fused_moe_down(s, &down, &act, &ids, &weights, three, x)) {
+        match self.fused_call(three.is_some(), || {
+            ops::fused_moe_down(s, &down, &act, &ids, &weights, three, x)
+        }) {
             Err(KError::Unsupported) => {
                 if let Some(sh) = &sh {
                     self.shared_down_add(s, sh, x)?;
@@ -3697,7 +3724,9 @@ impl Transformer {
         let (rows, k, ef) = (h.shape()[0], i64::from(m.used), i64::from(m.ffn));
         let (gate, up) = (self.t(gate)?, self.t(up)?);
         let act = Tensor::new(&self.sc.act, 0, DType::F16, &[rows, k, ef])?;
-        match self.fused_call(|| ops::fused_moe_gate_up(s, &gate, &up, h, ids, &act)) {
+        match self.fused_call(false, || {
+            ops::fused_moe_gate_up(s, &gate, &up, h, ids, &act)
+        }) {
             Err(KError::Unsupported) => {
                 let sc = [&self.sc.gate, &self.sc.up, &self.sc.act];
                 let experts = [&Experts::one(gate), &Experts::one(up)];
@@ -4879,7 +4908,7 @@ impl Transformer {
             let n = norms.as_ref().map(|[a, b]| [a, b]);
             let qi = pairs.as_ref().unwrap_or(q);
             let pool = (kv, layer);
-            match self.fused_call(|| {
+            match self.fused_call(false, || {
                 ops::fused_attn_in(
                     s,
                     qi,
@@ -5672,6 +5701,21 @@ mod tests {
             shape,
             ndim: 2,
             side: false,
+        }
+    }
+
+    /// The fused entries default on for CUDA's sm_86, sm_89 and sm_120 only; HIP and the CPU take none.
+    #[test]
+    fn fused_defaults_take_sm86_sm89_sm120() {
+        for arch in [75, 80, 86, 87, 89, 90, 100, 120, 121] {
+            assert_eq!(
+                fused_defaults(Backend::Cuda, arch).moe,
+                [86, 89, 120].contains(&arch),
+                "sm_{arch}"
+            );
+        }
+        for backend in [Backend::Cpu, Backend::Hip] {
+            assert!(!fused_defaults(backend, 120).moe, "{backend:?}");
         }
     }
 
