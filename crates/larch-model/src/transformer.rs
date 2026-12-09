@@ -1677,8 +1677,8 @@ impl Transformer {
     /// f16 KV, on the hybrid MoE target on a 24 GB M5); unless the head reuses the table.
     pub fn embeds_on_host(props: &DeviceProps, c: &ModelConfig, moe: bool) -> bool {
         let cuda = props.backend == Backend::Cuda && props.flags & DeviceProps::CAP_UNIFIED == 0;
-        // A planes load (LARCH_METAL_EXPERT_PLANES=1) must be whole-resident, so it keeps the table on the device.
-        let planes = std::env::var("LARCH_METAL_EXPERT_PLANES").is_ok_and(|v| v == "1");
+        // A planes load ([`planes::wanted`]) must be whole-resident, so it keeps the table on the device.
+        let planes = planes::wanted(props, c.arch);
         moe && !c.tie_embeddings && (cuda || (props.backend == Backend::Metal && !planes))
     }
 
@@ -1987,12 +1987,12 @@ impl Transformer {
             .max()
             .map_or(len, |e| e.min(len));
         // Routed experts the upload rewrites into planes for Metal's planes expert kernels
-        // (LARCH_METAL_EXPERT_PLANES=1, off by default): a whole-resident load only (no host experts,
+        // ([`planes::wanted`]: on by default for qwen35moe on Apple GPU family 10): a whole-resident load only (no host experts,
         // expert tables, SSD expert store, host embedding or mixed layer), so each is one span of `gpu`, and never with
         // exact checks, whose rows the planes kernels do not keep apart; there, and on a device
         // without the planes kernels, the load stays native. The same bytes as the map plus one
         // staging chunk; only tensors the upload copies whole.
-        let planes_spans: Vec<planes::Span> = match planes::switch() {
+        let planes_spans: Vec<planes::Span> = match planes::wanted(&props, cfg.arch) {
             false => Vec::new(),
             true if device_backend != Backend::Metal => {
                 planes::native("not_metal");

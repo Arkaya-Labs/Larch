@@ -154,8 +154,9 @@ struct kernels {
 //   the GGUF blocks in place, it measured (M5, q36 shapes, 7 Dec) 0.77-0.87x today's experts at 8-16 rows that share
 //   experts but 1.54x at 8 random rows; the same passes on Splash's planes ran at Splash's speed (0.46-0.56x shared,
 //   ~1.0x random), so turn it on once the loader repacks experts into planes (ctest ops_moe_staged runs it from 2).
-// LARCH_METAL_EXPERT_PLANES (default 0): 1 builds the passes that read planes dtypes (LARCH_PL_*, which larch-model's
-//   loader writes for routed experts under the same switch), so mmvq_id, fused_moe_gate_up and fused_moe_down run on
+// LARCH_METAL_EXPERT_PLANES (default 1): builds the passes that read planes dtypes (LARCH_PL_*, which larch-model's
+//   loader writes for routed experts: planes::wanted, on by default for qwen35moe on Apple10; 0 here keeps every
+//   load native), so mmvq_id, fused_moe_gate_up and fused_moe_down run on
 //   them (moe_planes); where larch_mpp cannot load (before macOS 26.4, or without Apple GPU family 10 and the tensor
 //   API) every planes call answers UNSUPPORTED at once, which the loader's probe reads to keep the experts native.
 //   Not row-invariant past 1 row (fast checks): exact checks (LARCH_EXACT_CHECKS=1) do not mix with it, so the loader
@@ -171,7 +172,7 @@ struct kernels {
 struct feed {
   bool concurrent = true, commit = true, profile = false, simd_kernels = true, moe_prefetch = true, gdn_wide = true,
        moe_narrow = true, gdn_chunk = true, gdn_few = true, attn_nax = true, attn_nax_hm = false, moe_nax = true,
-       verify_one_row = false, row_share = false, expert_planes = false, profile_log = false, span_attn = true;
+       verify_one_row = false, row_share = false, expert_planes = true, profile_log = false, span_attn = true;
   uint32_t moe_staged_rows = 0, span_splits = 0, pl_tile_rows = 0;
 };
 static constexpr uint32_t first_commit = 32, commit_every = 128;

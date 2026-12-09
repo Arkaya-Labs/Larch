@@ -1,9 +1,11 @@
 //! Routed-expert tensors rewritten at load into Splash's weight planes (kernels/src/metal/planes_abi.h) for
-//! Metal's planes expert kernels, under `LARCH_METAL_EXPERT_PLANES=1` (off by default). The planes of a
+//! Metal's planes expert kernels ([`wanted`]: on by default for qwen35moe on Apple GPU family 10). The planes of a
 //! 64-row tile hold the tile's GGUF bytes rearranged, so a tensor keeps its size and offset and a load
 //! rewrites it tile by tile on its way to the device (as nq3's load-time repack did, c382523).
 
-use larch_kernels::{Buffer, DType, Device, KError, Stream, Tensor, ops};
+use larch_kernels::{Backend, Buffer, DType, Device, DeviceProps, KError, Stream, Tensor, ops};
+
+use crate::config::Arch;
 
 /// Rows a plane tile holds (planes_abi.h `PL_TILE_ROWS`).
 pub const TILE_ROWS: u64 = 64;
@@ -11,9 +13,23 @@ pub const TILE_ROWS: u64 = 64;
 /// The grouping's most experts (backend.mm `MOE_ROUTE_MAX`).
 const MAX_EXPERTS: u64 = 512;
 
-/// Whether `LARCH_METAL_EXPERT_PLANES=1`.
-pub fn switch() -> bool {
-    std::env::var("LARCH_METAL_EXPERT_PLANES").is_ok_and(|v| v == "1")
+/// Apple GPU family 10's `MTLGPUFamily` value (an M5's), from which Metal's planes passes may load.
+const APPLE10: u32 = 1010;
+
+/// Whether a load of `arch` on a device of `props` rewrites its routed experts into planes:
+/// `LARCH_METAL_EXPERT_PLANES=1` always, any other value never; unset, a qwen35moe load on Apple GPU
+/// family 10 or later, the case measured (8 Dec, M5 24 GB, the hybrid MoE target with the 16/32/64-row
+/// tiles and vv_gdn_few, no drafter): 8 chats 107.4 -> 112.4 tok/s against the 8-row tiles and
+/// 102.5 against native (P1); load ~31 s against ~5 s for the CPU repack. The load stays native where
+/// [`runs`] fails (before macOS 26.4) or the load is not whole-resident.
+// ponytail: other archs (Qwen 4, Inkling) stay opt-in until an A/B on each shows the same.
+pub fn wanted(props: &DeviceProps, arch: Arch) -> bool {
+    match std::env::var("LARCH_METAL_EXPERT_PLANES") {
+        Ok(v) => v == "1",
+        Err(_) => {
+            props.backend == Backend::Metal && props.arch_code >= APPLE10 && arch == Arch::Qwen35Moe
+        }
+    }
 }
 
 /// Says once a process, on stderr, why a load with the switch on keeps its experts native.

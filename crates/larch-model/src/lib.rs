@@ -31,6 +31,7 @@ pub use dflash::{Ask, DflashDrafter, DraftCache, DraftShape, DraftTree, Proposal
 pub use experts::Histogram;
 pub use fake::FakeModel;
 pub use inkling::{Inkling, InklingCfg};
+pub use planes::wanted as planes_wanted;
 pub use tokcheck::{TokcheckError, tokcheck};
 pub use tokenizer::{Detokenizer, INKLING_TAGS, Tokenizer};
 pub use transformer::{

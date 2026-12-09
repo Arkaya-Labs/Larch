@@ -182,11 +182,11 @@ fn headroom(before: &DeviceProps, c: &ModelConfig, mapped: bool) -> u64 {
     let unified = before.backend == Backend::Cpu || before.flags & DeviceProps::CAP_UNIFIED != 0;
     // Inkling 2 is an MoE too, and Metal wraps its file as the transformer's.
     let moe = c.arch == Arch::Qwen3Moe || c.arch.hybrid_moe() || c.arch == Arch::Inkling2Loop;
-    // A planes load (LARCH_METAL_EXPERT_PLANES=1) uploads the routed experts rewritten, so it is not mapped, but its
+    // A planes load (larch_model::planes_wanted) uploads the routed experts rewritten, so it is not mapped, but its
     // bytes equal the file's and Splash keeps max(2 %, 1 GiB) under the working set for the same load: it keeps the
     // mapped margin. Measured 8 Dec (M5 24 GB, q36, 4 chats with the drafter): 1,762 KV blocks against 1,440 native.
     // ponytail: raise it if a planes load shows memory pressure level 2 where the mapped one does not.
-    let planes = std::env::var("LARCH_METAL_EXPERT_PLANES").is_ok_and(|v| v == "1");
+    let planes = larch_model::planes_wanted(before, c.arch);
     if unified && before.backend == Backend::Metal && moe && (mapped || planes) {
         before.vram_total / 25
     } else if unified && before.backend != Backend::Cpu && moe {
