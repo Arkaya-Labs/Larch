@@ -978,6 +978,7 @@ fn model_prefill_matches_llama_cpp() {
                 logits_rows: t[6],
                 attn_splits: 0,
                 check: false,
+                tree_mask: None,
             };
             let shape = [tokens.len() as i64, vocab as i64];
             let logits = Tensor::new(&out, 0, DType::F32, &shape).unwrap();

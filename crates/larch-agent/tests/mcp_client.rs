@@ -243,3 +243,86 @@ fn a_stdio_server_ends_with_the_app_however_the_app_ends() {
     }
     assert!(!alive(), "the server {pid} outlived the app");
 }
+
+/// A stdio MCP server that answers a call to `slow` after a second and any other at once, with the
+/// tool's name, and writes each message it gets to the file its argument names.
+#[cfg(unix)]
+const SLOW_SERVER: &str = r#"
+import json, sys, time
+log = open(sys.argv[1], "a")
+for line in sys.stdin:
+    log.write(line)
+    log.flush()
+    m = json.loads(line)
+    if "id" not in m:
+        continue
+    if m["method"] == "initialize":
+        r = {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}},
+             "serverInfo": {"name": "slow"}}
+    elif m["method"] == "tools/call":
+        name = m["params"]["name"]
+        if name == "slow":
+            time.sleep(1)
+        r = {"content": [{"type": "text", "text": name}]}
+    else:
+        r = {"tools": []}
+    print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": r}), flush=True)
+"#;
+
+#[cfg(unix)]
+#[test]
+fn a_stopped_call_is_never_sent_and_one_waiting_for_its_reply_stops_waiting() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("got.jsonl");
+    let transport = Transport::Stdio {
+        command: "python3".into(),
+        args: vec![
+            "-c".into(),
+            SLOW_SERVER.into(),
+            log.to_str().unwrap().into(),
+        ],
+        env: BTreeMap::new(),
+        secret_args: Vec::new(),
+    };
+    let client = Client::connect(&transport, None).unwrap();
+    let calls = || {
+        let got = fs::read_to_string(&log).unwrap();
+        (got.lines())
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .filter(|m| m["method"] == "tools/call")
+            .map(|m| m["params"]["name"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    // Stopped before it had the connection: not sent.
+    let stopped = AtomicBool::new(true);
+    let out = client.call_or_stop("first", &json!({}), &stopped);
+    assert!(matches!(out, Err(McpError::Cancelled)), "{out:?}");
+    // Stopped while it waits for a reply a second away: back long before it, and the server is
+    // told.
+    let stop = Arc::new(AtomicBool::new(false));
+    let setter = stop.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        setter.store(true, Ordering::Relaxed);
+    });
+    let asked = Instant::now();
+    let out = client.call_or_stop("slow", &json!({}), &stop);
+    assert!(matches!(out, Err(McpError::Cancelled)), "{out:?}");
+    assert!(
+        asked.elapsed() < Duration::from_millis(700),
+        "{:?}",
+        asked.elapsed()
+    );
+    // The connection still works: the next call gets its own reply, not the late one.
+    let out = client.call("fast", &json!({})).unwrap();
+    assert_eq!(out.as_deref(), Ok("fast"));
+    assert_eq!(calls(), ["slow", "fast"]);
+    let got = fs::read_to_string(&log).unwrap();
+    assert!(got.contains("notifications/cancelled"), "{got}");
+}

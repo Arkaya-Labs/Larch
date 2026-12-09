@@ -26,6 +26,11 @@ type_info info(larch_dtype t) {
     case LARCH_Q3_K: return {256, 110};
     case LARCH_Q2_K: return {256, 84};
     case LARCH_NVFP4: return {64, 36};
+    case LARCH_PL_Q4_K: return {256, 144};  // the planes: their GGUF format's blocks (larch_planes_repack)
+    case LARCH_PL_Q5_K: return {256, 176};
+    case LARCH_PL_Q6_K: return {256, 210};
+    case LARCH_PL_Q3_K: return {256, 110};
+    case LARCH_PL_Q8_0: return {32, 34};
     case LARCH_IQ4_NL: return {32, 18};
     case LARCH_IQ4_XS: return {256, 136};
     case LARCH_IQ3_S: return {256, 110};
@@ -311,6 +316,11 @@ void to_f32(larch_dtype t, const uint8_t* src, int64_t n, float* dst) {
     case LARCH_Q3_K: block = q3_k; break;
     case LARCH_Q2_K: block = q2_k; break;
     case LARCH_NVFP4: block = nvfp4; break;
+    case LARCH_PL_Q4_K:
+    case LARCH_PL_Q5_K:
+    case LARCH_PL_Q6_K:
+    case LARCH_PL_Q3_K:
+    case LARCH_PL_Q8_0: throw bad_arg("planes have no per-row decode (no_weights refuses them first)");
     case LARCH_IQ4_NL: block = iq4_nl; break;
     case LARCH_IQ4_XS: block = iq4_xs; break;
     case LARCH_IQ3_S: block = iq3_s; break;

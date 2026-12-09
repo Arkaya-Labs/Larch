@@ -39,6 +39,7 @@ actions!(
     [
         NewChat,
         GoHome,
+        GoDashboard,
         GoChats,
         GoTasks,
         GoModels,
@@ -68,6 +69,8 @@ pub fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new(&k("M-3"), GoTasks, Some("Ecl")),
         KeyBinding::new(&k("M-4"), GoModels, Some("Ecl")),
         KeyBinding::new(&k("M-5"), GoTools, Some("Ecl")),
+        // Added after the others, so it takes the next number and theirs stay as they were.
+        KeyBinding::new(&k("M-6"), GoDashboard, Some("Ecl")),
         KeyBinding::new(&k("M-,"), GoSettings, Some("Ecl")),
         KeyBinding::new(&k("M-."), StopReply, Some("Ecl")),
         KeyBinding::new(&k("M-l"), FocusComposer, Some("Ecl")),
@@ -86,8 +89,10 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Shift-Enter", "New line"),
     ("M-.", "Stop the reply"),
     ("M-1 … M-5", "Home, Chats, Tasks, Models, Tools"),
+    ("M-6", "Dashboard"),
     ("M-,", "Settings"),
     ("M-Alt-B", "Show or hide a chat's side panel (Advanced)"),
+    ("Tab … Enter", "Dashboard: go to a figure, show its sources"),
     ("M-q", "Quit"),
     ("Esc", "Close a popover or a dialog"),
 ];
@@ -108,6 +113,8 @@ pub fn now_ms() -> u64 {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Page {
     Home,
+    /// A month of the money ledger (dashboard.rs).
+    Dashboard,
     Chats,
     Tasks,
     Chat,
@@ -623,6 +630,8 @@ pub struct Mcp {
     pub signing: HashMap<String, (McpSignIn, bool)>,
     /// The server whose "Trust in tasks" waits for the user to confirm what it unlocks.
     pub trusting: Option<String>,
+    /// "Connect an app" presets being looked up and installed, by registry name.
+    pub connecting: HashSet<&'static str>,
 }
 
 /// Hugging Face search and what is known of each repo.
@@ -652,6 +661,13 @@ pub struct Hf {
 /// The window.
 pub struct Ecl {
     pub core: Option<Arc<larch_app::App>>,
+    /// The Dashboard's months, sources and refresh, read from the core (dashboard.rs); empty
+    /// under `--demo`.
+    pub dashboard: crate::dashboard_model::Model,
+    /// The Dashboard's focus, for its keys.
+    pub dash_focus: FocusHandle,
+    /// The Dashboard's scroll, so the keyboard's stop is brought into view.
+    pub dash_scroll: ScrollHandle,
     pub tasks: crate::tasks_model::Model,
     pub task_goal: Entity<TextInput>,
     /// The composer's steps, one field each, in order.
@@ -1061,6 +1077,9 @@ impl Ecl {
             focus: cx.focus_handle(),
             tour: None,
             tour_focus: cx.focus_handle(),
+            dashboard: Default::default(),
+            dash_focus: cx.focus_handle(),
+            dash_scroll: ScrollHandle::new(),
             tour_refocus: false,
             sel: Selection::default(),
             ctx: None,
@@ -1086,6 +1105,8 @@ impl Ecl {
         } else {
             s.refresh(cx);
             s.load_memory(cx);
+            // Home's This month card.
+            crate::dashboard::read(&mut s, cx);
             // From the start, not from the Tasks page's first visit: until then the workflow
             // service was never hosted, so schedules did not run and nothing told the user.
             s.task_watch = true;
@@ -1706,6 +1727,7 @@ impl Ecl {
             Event::Allowed(_) => {}
             // A server connected, failed, signed in or was turned off.
             Event::Mcp(_) => self.mcp_refresh(cx),
+            Event::Dashboard(e) => crate::dashboard::on_refresh(self, e, cx),
         }
         cx.notify();
     }
@@ -2902,6 +2924,42 @@ impl Ecl {
         }
     }
 
+    /// "Connect an app": looks preset `i` up in the MCP Registry, installs it as its card would
+    /// (on, untrusted), then starts its sign-in, whose panel opens on the server's row. When the
+    /// registry no longer offers it as a remote that needs only a sign-in, nothing is installed
+    /// and a toast says why (`crate::mcp::preset_plan`).
+    pub fn mcp_connect(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some(&preset) = crate::mcp::PRESETS.get(i) else {
+            return;
+        };
+        if !self.mcp.connecting.insert(preset.registry) {
+            return;
+        }
+        let taken = self.mcp_taken();
+        self.try_call(
+            cx,
+            move |c| {
+                // Its full name finds it: the registry's search matches names.
+                let found = c.mcp_search(preset.registry, None)?;
+                let server = crate::mcp::preset_plan(&preset, &found.servers, &taken)?;
+                let id = server.id.clone();
+                c.mcp_add(server)?;
+                Ok(id)
+            },
+            move |s, id, cx| {
+                s.mcp.connecting.remove(preset.registry);
+                s.mcp_refresh(cx);
+                s.mcp_sign_in(id, cx);
+            },
+            move |s, e, cx| {
+                s.mcp.connecting.remove(preset.registry);
+                s.say(e);
+                s.mcp_refresh(cx);
+            },
+        );
+        cx.notify();
+    }
+
     fn mcp_add(&mut self, server: McpServer, done: String, cx: &mut Context<Self>) {
         self.call(
             cx,
@@ -4039,6 +4097,7 @@ fn a_model_switch_reads_as_loading_while_the_old_name_stays() {
 /// MCP and Connect pages share Tools, and Settings is at the foot.
 const NAV: &[(Page, &str, &str)] = &[
     (Page::Home, "home", "Home"),
+    (Page::Dashboard, "page", "Dashboard"),
     (Page::Chats, "chat", "Chats"),
     (Page::Tasks, "tasks", "Tasks"),
     (Page::Models, "models", "Models"),
@@ -4072,6 +4131,12 @@ impl Ecl {
         if self.core.is_none() {
             cx.notify();
             return;
+        }
+        if p == Page::Dashboard {
+            crate::dashboard::load(self, cx);
+        }
+        if p == Page::Home {
+            crate::dashboard::read(self, cx);
         }
         if p == Page::Tasks {
             crate::tasks::refresh(self, cx);
@@ -5223,6 +5288,8 @@ impl Ecl {
         let first = (self.core.is_some() && !self.autoload && self.models.is_empty())
             .then(|| crate::pages::first_model(self, th, cx));
         let needs = self.needs_card(th, cx);
+        // The dashboard's headline, apart from Needs you: its count means approvals alone.
+        let month = crate::dashboard::home_card(self, th, cx);
         let cont = self.continue_card(th, cx);
         let still = self.still();
         let sub = match (self.model_state(), self.model_name()) {
@@ -5269,6 +5336,7 @@ impl Ecl {
                     .child(self.composer_el(th, cx))
                     .children(first)
                     .children(needs)
+                    .children(month)
                     .child(
                         div()
                             .flex()
@@ -7202,6 +7270,8 @@ impl Render for Ecl {
             // A page without the composer takes the focus back, so the shortcuts keep working.
             match self.page {
                 Page::Home | Page::Chat => window.focus(&self.composer.focus_handle(cx)),
+                // Its own focus, under which its keys (Tab, Enter) live.
+                Page::Dashboard => window.focus(&self.dash_focus),
                 _ => window.focus(&self.focus),
             }
         }
@@ -7345,6 +7415,7 @@ impl Render for Ecl {
                 .pb(u(40.))
                 .child(self.chats_page(&th, cx))
                 .into_any_element(),
+            Page::Dashboard => crate::dashboard::page(self, &th, cx).into_any_element(),
             Page::Chat => self.chat_page(&th, cx).into_any_element(),
             Page::Tasks => crate::tasks::page(self, &th, cx).into_any_element(),
             Page::Models => crate::pages::models(self, &th, cx).into_any_element(),
@@ -7359,6 +7430,7 @@ impl Render for Ecl {
             .track_focus(&self.focus)
             .on_action(cx.listener(|s, _: &NewChat, w, cx| s.new_chat(w, cx)))
             .on_action(cx.listener(|s, _: &GoHome, _, cx| s.go(Page::Home, cx)))
+            .on_action(cx.listener(|s, _: &GoDashboard, _, cx| s.go(Page::Dashboard, cx)))
             .on_action(cx.listener(|s, _: &GoChats, _, cx| s.go(Page::Chats, cx)))
             .on_action(cx.listener(|s, _: &GoTasks, _, cx| s.go(Page::Tasks, cx)))
             .on_action(cx.listener(|s, _: &GoModels, _, cx| s.go(Page::Models, cx)))
@@ -7381,6 +7453,7 @@ impl Render for Ecl {
                 }
                 (s.popover, s.attach_menu) = (false, false);
                 s.docview = None;
+                s.dashboard.close();
                 s.armed = None;
                 s.editing = None;
                 s.editing_knob = None;

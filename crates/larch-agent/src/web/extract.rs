@@ -426,7 +426,7 @@ fn implied_ends(stack: &mut Vec<Elem>, name: &str) {
 
 /// `s` with its character references decoded; an unknown one stays as written.
 // ponytail: the common named references only; the full table of 2,231 if pages show `&name;`
-fn decode(s: &str) -> String {
+pub(crate) fn decode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     while let Some(amp) = rest.find('&') {

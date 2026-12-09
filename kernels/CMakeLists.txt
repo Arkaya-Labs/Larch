@@ -227,21 +227,35 @@ if(LARCH_BUILD_TESTS)
   # It runs alone under `ctest --parallel`, so the other tests' threads never push it past that timeout.
   set_tests_properties(fast_mmvq_id PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
   # verify skips (77) where GPU 0 is absent or neither CUDA nor Metal with the staged tile: HIP has no mmvq_verify.
-  set_tests_properties(verify PROPERTIES SKIP_RETURN_CODE 77)
+  # verify pins rows byte-equal to each row alone (exact checks); Splash's staged expert tile (Metal,
+  # LARCH_METAL_MOE_STAGED_ROWS, fast checks) is not row-invariant, so every verify run turns it off.
+  set_tests_properties(verify PROPERTIES ENVIRONMENT LARCH_METAL_MOE_STAGED_ROWS=0 SKIP_RETURN_CODE 77)
+  # planes_moe: experts on planes dtypes (LARCH_METAL_EXPERT_PLANES) against the GGUF rows, on a Metal GPU 0 with the
+  # planes passes (macOS 26.4, Apple GPU family 10); skips (77) elsewhere.
+  set_tests_properties(planes_moe PROPERTIES ENVIRONMENT LARCH_METAL_EXPERT_PLANES=1 SKIP_RETURN_CODE 77)
   # wrap_host skips (77) without a CUDA GPU 0 that keeps page-locked host buffers.
   set_tests_properties(wrap_host PROPERTIES SKIP_RETURN_CODE 77)
   # quant.cu routes Q4_K, Q6_K and Q3_K mmvq (one row, routed rows) to half2 on sm_86/89 unless LARCH_DECODE_H2=0;
   # verify pins the half2 decoder's bytes, verify_f32 the f32 decoder's (Q3_K's row prints its hash and pins nothing
   # yet), and both run the whole gate on their path.
   add_test(NAME verify_f32 COMMAND verify)
-  set_tests_properties(verify_f32 PROPERTIES ENVIRONMENT LARCH_DECODE_H2=0 SKIP_RETURN_CODE 77)
+  set_tests_properties(verify_f32 PROPERTIES ENVIRONMENT "LARCH_DECODE_H2=0;LARCH_METAL_MOE_STAGED_ROWS=0" SKIP_RETURN_CODE 77)
+  # verify again on Metal with mmvq_verify on the one-row kernels: every checked row must be byte-equal to larch_mmvq
+  # of that row alone, a drafter-off decode's row. Skips (77) on a GPU 0 that is not Metal.
+  add_test(NAME verify_one_row COMMAND verify)
+  set_tests_properties(verify_one_row PROPERTIES ENVIRONMENT "LARCH_METAL_VERIFY_ONE_ROW=1;LARCH_METAL_MOE_STAGED_ROWS=0" SKIP_RETURN_CODE 77)
+  # and with rows sharing weight reads (LARCH_METAL_ROW_SHARE): the same rows, and drafter mmvq_id's, byte for byte.
+  add_test(NAME verify_row_share COMMAND verify)
+  set_tests_properties(verify_row_share PROPERTIES
+                       ENVIRONMENT "LARCH_METAL_VERIFY_ONE_ROW=1;LARCH_METAL_ROW_SHARE=1;LARCH_METAL_MOE_STAGED_ROWS=0" SKIP_RETURN_CODE 77)
   # ops again on the CPU device the engine computes on (-2), whose fast slots replace the reference's.
   add_test(NAME ops_cpu_device COMMAND ops)
   set_tests_properties(ops_cpu_device PROPERTIES ENVIRONMENT LARCH_TEST_DEVICE=-2)
   # fused on the CPU device too, whose fast mmvq_id the fused sequence must run as well.
   add_test(NAME fused_cpu_device COMMAND fused)
   set_tests_properties(fused_cpu_device PROPERTIES ENVIRONMENT LARCH_TEST_DEVICE=-2)
-  # gdn again with its half on GPU 0 (77 where that is not CUDA, so Metal's entries go untested here).
+  # gdn again with its half on GPU 0: every rule on CUDA, the tree entries on Metal (whose gdn needs head_dim 32 up),
+  # 77 elsewhere.
   add_test(NAME gdn_gpu COMMAND gdn)
   set_tests_properties(gdn_gpu PROPERTIES ENVIRONMENT LARCH_TEST_GDN_GPU=1 SKIP_RETURN_CODE 77)
   # inkling again with its GPU half (77 without a GPU or where GPU 0 lacks an entry); inkling_shapes checks GPU 0

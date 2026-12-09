@@ -28,9 +28,10 @@ Tools fall into four kinds, and each kind has its own rule:
 | Changes outside this computer | An MCP tool that sends a message or edits a remote document | Yes, unless you allowed that tool |
 | Spending money | A tool that buys something or calls a paid service | Always |
 
-Once a chat has read anything from outside your control, such as a web page or an MCP result, every
-change asks again for the rest of that chat, even where you had allowed it. That stops a web page
-from telling the model to write files on your behalf.
+Once a chat has read anything from outside your control, such as a web page, an MCP result or a
+line of your mail or documents that memory recall found among the Dashboard's entries, every change
+asks again for the rest of that chat, even where you had allowed it. That stops a web page or a
+message from telling the model to write files on your behalf.
 
 In the app, requests show under **Needs you** with **Allow once**, **Always in this folder** or
 **No**. In the terminal you answer `y` or `n`. Every request and its outcome are written to the
@@ -78,7 +79,9 @@ reports why instead.
 ## MCP servers
 
 Add servers in the app under **Tools > Other apps**, or in the agent's `config.toml`. Larch supports
-servers over stdio and HTTP, including servers that sign in with OAuth.
+servers over stdio and HTTP, including servers that sign in with OAuth. **Connect an app** at the
+top of that page installs an app's own server from the MCP registry in one click and opens its
+sign-in; it starts untrusted, so tasks that run without you can't use it until you trust it.
 
 An MCP tool's arguments go to that server. A remote server sees what the model sends it, so only
 add servers you trust.
@@ -96,6 +99,12 @@ later chats. Facts get saved two ways:
 - After each turn, the loaded model reads your message in the background and saves any lasting
   facts in it. This is on by default; set `memory_capture = false` in the agent's `config.toml` to
   turn it off.
+
+`recall` also searches what the [Dashboard](dashboard.md) kept: each payment, bill or income with
+its date and the line it came from, so "how much does my employer pay me?" finds the pay once a
+fact says who your employer is ("Tallowbrook Analytics is my employer"). Those entries are ranked
+apart from your facts, notes and past chats, so they never change how those come up, and a search
+of past chats alone never reads them.
 
 Memory is a set of plain files in `agent/memory` in your data directory. Nothing leaves your
 computer. You can read, edit or delete it under **Settings > Memory** or with any text editor, and

@@ -488,6 +488,10 @@ pub struct Req {
     /// Nonempty HTTP chunks received, including partial work on cancelled answers.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub http_chunks: Option<u32>,
+    /// sha256 of the streamed answer's text (OpenAI streams), so two runs can show whether they
+    /// wrote the same answer; null where none streamed to its end.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_sha256: Option<String>,
     /// Cancelled on purpose (`--cancel-rate`), so its `Cancelled` is not a failure.
     #[serde(skip)]
     pub cancel: bool,
@@ -2117,7 +2121,7 @@ fn openai_stream(o: &OpenAi, body: &str, r: &mut Req, now: impl Fn() -> f64) -> 
     r.http_chunk_gaps_ms = Some(Vec::new());
     r.http_chunks = Some(0);
     r.gen_tokens_known = Some(false);
-    let (mut last_chunk, mut usage) = (None, Value::Null);
+    let (mut last_chunk, mut usage, mut text) = (None, Value::Null, String::new());
     for line in lines {
         let line = line?;
         // llama-server (cpp-httplib) sends a stream error as an `error:` line; SSE comments,
@@ -2169,6 +2173,7 @@ fn openai_stream(o: &OpenAi, body: &str, r: &mut Req, now: impl Fn() -> f64) -> 
             r.gen_tokens = generated;
             r.gen_tokens_known = Some(true);
             r.cached_tokens = cached;
+            r.output_sha256 = Some(hex(&sha256(text.as_bytes())));
             return Ok(true);
         }
         let v: Value = serde_json::from_str(data).context("OpenAI stream")?;
@@ -2182,8 +2187,9 @@ fn openai_stream(o: &OpenAi, body: &str, r: &mut Req, now: impl Fn() -> f64) -> 
             continue;
         };
         let received = now();
-        if c["text"].as_str().is_some_and(|t| !t.is_empty()) {
+        if let Some(t) = c["text"].as_str().filter(|t| !t.is_empty()) {
             chunk(r, &mut last_chunk, received);
+            text.push_str(t);
         }
         if let Some(f) = c["finish_reason"].as_str() {
             r.finish_reason = Some(f.into());

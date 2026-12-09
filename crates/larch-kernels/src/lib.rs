@@ -29,8 +29,8 @@ pub struct Routes {
     pub prefill_stream_rows: Option<u32>,
     /// `LARCH_FUSED`: the fused layer entries (larch.h ABI 4), chosen by larch-model at load. `0` keeps every
     /// layer on its unfused ops, `1` takes every entry, including those off by default; `None` takes the entries
-    /// on by default (larch-model's `FUSED`, on CUDA sm_120 only), where a gemm-replacing entry is on only once it
-    /// gives the unfused path's bytes or passes parity against it.
+    /// on by default (larch-model's `FUSED`, on CUDA sm_86, sm_89 and sm_120), where a gemm-replacing entry is on
+    /// only once it gives the unfused path's bytes or passes parity against it.
     pub fused: Option<bool>,
     /// `LARCH_EXACT_CHECKS`: check steps on the row-independent kernels, so guessed output is unguessed
     /// output bit for bit (larch-model's `exact_checks`). `1` forces them on, `0` off; `None` keeps them
@@ -205,7 +205,7 @@ impl Backend {
     }
 }
 
-/// Element types, GGML's block layouts byte for byte.
+/// Element types, GGML's block layouts byte for byte, and Splash's planes of five of them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DType {
     F32,
@@ -222,7 +222,14 @@ pub enum DType {
     Q2K,
     /// GGML's NVFP4 (type 40): 64 E2M1 weights and four E4M3 scales in 36 bytes; the CPU devices only.
     Nvfp4,
-    /// GGML's i-quants (ABI 11): a GPU backend without their kernels answers `Unsupported`.
+    /// Splash's planes of Q4_K, Q5_K, Q6_K, Q3_K and Q8_0 in 64-row tiles ([`planes_repack`]): the same block
+    /// elements and bytes as their GGUF format. Weights only; no backend has kernels for them yet.
+    PlQ4K,
+    PlQ5K,
+    PlQ6K,
+    PlQ3K,
+    PlQ8_0,
+    /// GGML's i-quants (ABI 13): a GPU backend without their kernels answers `Unsupported`.
     IQ4NL,
     IQ4XS,
     IQ3S,
@@ -239,8 +246,9 @@ impl DType {
             | DType::Q6K
             | DType::IQ4XS
             | DType::IQ3S => 256,
+            DType::PlQ3K | DType::PlQ4K | DType::PlQ5K | DType::PlQ6K => 256,
             DType::Nvfp4 => 64,
-            DType::Q8_0 | DType::Q4_0 | DType::Q5_0 | DType::IQ4NL => 32,
+            DType::Q8_0 | DType::Q4_0 | DType::Q5_0 | DType::PlQ8_0 | DType::IQ4NL => 32,
             _ => 1,
         }
     }
@@ -250,13 +258,13 @@ impl DType {
         match self {
             DType::F32 | DType::I32 => 4,
             DType::F16 | DType::BF16 => 2,
-            DType::Q4K => 144,
-            DType::Q5K => 176,
-            DType::Q6K => 210,
-            DType::Q8_0 => 34,
+            DType::Q4K | DType::PlQ4K => 144,
+            DType::Q5K | DType::PlQ5K => 176,
+            DType::Q6K | DType::PlQ6K => 210,
+            DType::Q8_0 | DType::PlQ8_0 => 34,
             DType::Q4_0 => 18,
             DType::Q5_0 => 22,
-            DType::Q3K => 110,
+            DType::Q3K | DType::PlQ3K => 110,
             DType::Q2K => 84,
             DType::Nvfp4 => 36,
             DType::IQ4NL => 18,
@@ -305,11 +313,71 @@ impl DType {
             DType::Q3K => T::LARCH_Q3_K,
             DType::Q2K => T::LARCH_Q2_K,
             DType::Nvfp4 => T::LARCH_NVFP4,
+            DType::PlQ4K => T::LARCH_PL_Q4_K,
+            DType::PlQ5K => T::LARCH_PL_Q5_K,
+            DType::PlQ6K => T::LARCH_PL_Q6_K,
+            DType::PlQ3K => T::LARCH_PL_Q3_K,
+            DType::PlQ8_0 => T::LARCH_PL_Q8_0,
             DType::IQ4NL => T::LARCH_IQ4_NL,
             DType::IQ4XS => T::LARCH_IQ4_XS,
             DType::IQ3S => T::LARCH_IQ3_S,
         }
     }
+}
+
+/// `larch_planes_repack`: `rows` GGUF rows of `k` elements in `native` (Q4_K, Q5_K, Q6_K, Q3_K or Q8_0) at `src`
+/// as the matching `DType::Pl*` planes at `dst`, the same bytes, one 64-row tile in the bytes of its rows. Both
+/// slices must be exactly the tensor's bytes; `InvalidArg` for another size, another dtype, rows not a multiple of
+/// 64 or k not of the block.
+pub fn planes_repack(
+    native: DType,
+    src: &[u8],
+    dst: &mut [u8],
+    rows: u64,
+    k: u64,
+) -> Result<(), KError> {
+    let bytes = repack_bytes(native, rows, k)?;
+    if src.len() as u64 != bytes || dst.len() as u64 != bytes {
+        return Err(KError::InvalidArg);
+    }
+    // SAFETY: src and dst are valid for the tensor's `bytes` bytes each (checked above), dst writable; a shared and a
+    // mutable borrow never overlap, and the call keeps neither pointer past its return.
+    check(unsafe {
+        sys::larch_planes_repack(
+            native.raw(),
+            src.as_ptr().cast(),
+            dst.as_mut_ptr().cast(),
+            rows,
+            k,
+        )
+    })
+}
+
+/// [`planes_repack`] in place: `buf` holds the GGUF rows and then their planes, as a loader rewrites a tensor in its
+/// file image.
+pub fn planes_repack_in_place(
+    native: DType,
+    buf: &mut [u8],
+    rows: u64,
+    k: u64,
+) -> Result<(), KError> {
+    if buf.len() as u64 != repack_bytes(native, rows, k)? {
+        return Err(KError::InvalidArg);
+    }
+    let p = buf.as_mut_ptr();
+    // SAFETY: buf is valid and writable for the tensor's bytes (checked above); larch_planes_repack takes src == dst
+    // (larch.h) and keeps no pointer past its return.
+    check(unsafe {
+        sys::larch_planes_repack(native.raw(), p.cast_const().cast(), p.cast(), rows, k)
+    })
+}
+
+/// The bytes of `rows` rows of `k` elements of `native`, `InvalidArg` for a partial block or past u64.
+fn repack_bytes(native: DType, rows: u64, k: u64) -> Result<u64, KError> {
+    native
+        .checked_bytes(k)
+        .and_then(|row| row.checked_mul(rows))
+        .ok_or(KError::InvalidArg)
 }
 
 /// `larch_device_props`, read when asked.

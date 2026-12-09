@@ -74,6 +74,7 @@ fn transformer(path: &Path, device: i32, d: Option<&RouterDeltas>) -> (Vec<f32>,
         logits_rows: t[1],
         attn_splits: 0,
         check: false,
+        tree_mask: None,
     };
     let lb = Buffer::alloc(&dev, (n * vocab * 4) as u64).unwrap();
     let ob = Buffer::alloc(&dev, (n * d * 4) as u64).unwrap();

@@ -1778,7 +1778,9 @@ impl<'a> Turn<'a> {
                 let summary = each.get(i + 1).cloned().unwrap_or_else(|| joined.clone());
                 let run = &mut self.agent.run;
                 run.ran.insert(call_key(call), entry);
-                (run.done).push(format!("{} {}: {summary}", call.name, target(&call.args)));
+                if noted(call) {
+                    (run.done).push(format!("{} {}: {summary}", call.name, target(&call.args)));
+                }
                 self.events.push_back(AgentEvent::ToolResult {
                     name: call.name.clone(),
                     summary: summary.clone(),
@@ -2469,9 +2471,11 @@ impl<'a> Turn<'a> {
         // A retry that fails again gets no third run.
         let retried = a.run.ran.get(&call_key(call)).is_some_and(|r| r.1);
         (a.run.ran).insert(call_key(call), (a.run.steps, network && !retried, false));
-        a.run
-            .done
-            .push(format!("{} {}: {summary}", call.name, target(&call.args)));
+        if noted(call) {
+            a.run
+                .done
+                .push(format!("{} {}: {summary}", call.name, target(&call.args)));
+        }
         self.events.push_back(AgentEvent::ToolResult {
             name: call.name.clone(),
             summary,
@@ -2693,8 +2697,9 @@ pub(crate) struct Marks {
 }
 
 impl Agent {
-    /// Whether the chat has read a result of a tool whose results are untrusted, or shows an
-    /// image: the model still reads what it returned, so the chat's writes and spends ask
+    /// Whether the chat has read a result of a tool whose results are untrusted, a recall that
+    /// returned a dashboard entry's line (`memory::holds_ledger`), or shows an image: the model
+    /// still reads what it returned, so the chat's writes and spends ask
     /// (`Permission::asks`). An image is content anyone can draw: what the model reads off it
     /// (and its notes) is untrusted as a fetched page is. From the history's calls and images and
     /// a summary's `UNTRUSTED_NOTE`, so a reopened chat keeps it; once true it stays true while the
@@ -2704,6 +2709,7 @@ impl Agent {
         let now = (history.iter()).any(|m| {
             context::shows_images(m)
                 || context::summary_says(m, context::UNTRUSTED_NOTE)
+                || (m.role == Role::Tool && crate::memory::holds_ledger(&m.content))
                 || (m.tool_calls.iter()).any(|c| {
                     // An outside tool no longer installed counts as untrusted, as it was.
                     (self.registry.get(&c.name))
@@ -3402,6 +3408,12 @@ impl Agent {
         }
         Ok(())
     }
+}
+
+/// Whether the daily note keeps `call`: not a `recall`, whose line would copy what memory holds
+/// (a money entry, a fact) back into memory, where the next recall finds the copy before the line.
+fn noted(call: &ToolCall) -> bool {
+    call.name != "recall"
 }
 
 /// A finished step's numbers as the transcript keeps them.

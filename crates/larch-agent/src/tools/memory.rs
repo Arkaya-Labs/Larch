@@ -8,16 +8,27 @@ use crate::tool::{Builtin, Permission, Tool, ToolCtx, ToolError, str_arg};
 
 pub(crate) fn tools() -> Vec<Box<dyn Tool>> {
     vec![
-        Builtin::boxed(
+        Builtin::accepting(
             "recall",
-            "Search memory and daily notes; source transcript searches past chats.",
+            "Search memory, notes and money (bills, payments, income, renewals); source \
+             transcript searches past chats instead.",
             Permission::Read,
             memory::RECALL_TOKENS,
             json!({
                 "type": "object",
                 "properties": {
                     "query": {"type": "string"},
-                    "source": {"enum": ["fact", "daily", "transcript"]}
+                    "source": {"enum": ["memory", "transcript"]}
+                },
+                "required": ["query"]
+            }),
+            // The sources the tool offered before the dashboard's money joined memory, which
+            // saved chats and other callers still send.
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "source": {"enum": ["memory", "transcript", "fact", "daily"]}
                 },
                 "required": ["query"]
             }),
@@ -64,17 +75,23 @@ pub(crate) fn tools() -> Vec<Box<dyn Tool>> {
     ]
 }
 
-/// Facts and daily notes, or the one source the model names: a daily note's keys find its lines
-/// too. Past chats only when named, so a forgotten fact does not come back from a transcript.
+/// Facts, daily notes with their keys, and the dashboard's money entries, all at once (`memory`):
+/// a model that could narrow a money question to facts ("my employer" is a fact) found the
+/// employer and not the pay. Past chats only when named, so a forgotten fact does not come back
+/// from a transcript. `fact` and `daily`, which the tool offered before, still read those alone.
 // ponytail: a daily note still logs each `remember` call with its text, so a forgotten fact can
 // still come back from one; log the slug alone there if that matters
 fn recall(args: &Value, ctx: &ToolCtx) -> Result<String, ToolError> {
     // A chat that opened with memory on may still offer it until its next turn.
     memory::check_on(&ctx.data_dir)?;
+    // The schema offers `memory` and `transcript` alone: with `fact` and `daily` as well, a model
+    // narrowed money questions to facts. A call naming another is refused before it gets here,
+    // but for those two, which saved chats and other callers still send, and which never read the
+    // ledger.
     let sources: &[Source] = match args.get("source").and_then(Value::as_str) {
+        Some("transcript") => &[Source::Transcript],
         Some("fact") => &[Source::Fact],
         Some("daily") => &[Source::Daily, Source::Key],
-        Some("transcript") => &[Source::Transcript],
         _ => &memory::AUTO,
     };
     // Read per call, a small file, so ToolCtx keeps no config: an edit counts from the next one.

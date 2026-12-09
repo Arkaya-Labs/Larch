@@ -13,7 +13,9 @@ pub mod gguf;
 mod inkling;
 pub mod inkling_vision;
 pub mod learn;
+pub mod odds;
 pub mod oracle;
+mod planes;
 pub mod projector;
 pub mod q2k;
 pub mod qwen_vision;
@@ -25,7 +27,7 @@ pub mod vision;
 
 pub use chat::{ChatTemplate, Message, ToolCall, ToolMessage};
 pub use config::{Arch, ModelConfig, MoeCfg, RopeCfg};
-pub use dflash::{DflashDrafter, DraftCache, DraftShape};
+pub use dflash::{Ask, DflashDrafter, DraftCache, DraftShape, DraftTree, Proposal};
 pub use experts::Histogram;
 pub use fake::FakeModel;
 pub use inkling::{Inkling, InklingCfg};
@@ -86,6 +88,12 @@ pub struct StepBatch<'a> {
     /// computes every row bit-identically to a one-row decode; elsewhere its projections take the
     /// decode kernels of the step's row count.
     pub check: bool,
+    /// `[prefill_rows]` i32, a draft tree's check: each prefill row attends, past its chunk's start,
+    /// to the chunk rows whose bit is set in its entry (its branch: its ancestors and itself), its
+    /// position its depth past the start, as `larch_attn`'s mask; None: causal chunks. A chunk of a
+    /// tree is at most 32 rows, and a recurrent model takes one only as a tree check
+    /// ([`Model::begin_tree_check`]).
+    pub tree_mask: Option<Tensor<'a>>,
 }
 
 /// The recurrent layers' view of one step (Qwen 3.5's Gated DeltaNet), whose state lives in slots
@@ -347,6 +355,12 @@ pub trait Model: Send {
         false
     }
 
+    /// Whether the load rewrote its routed experts into planes (`planes::wanted`, when the loader
+    /// took it): an upload of the file's own bytes, which keeps a mapped load's memory margin.
+    fn expert_planes(&self) -> bool {
+        false
+    }
+
     /// The device bytes the host-expert streaming pool wants and the prefill rows it starts at
     /// ([`Placement::stream_rows`]); (0, 0) for a model with none to allocate.
     fn stream_pool_want(&self) -> (u64, u32) {
@@ -393,6 +407,34 @@ pub trait Model: Send {
     /// After that check step: keep the state as it stood after the first `kept` rows (1..=rows).
     fn end_check(&mut self, _s: &Stream, _slot: u32, _kept: u32) -> Result<(), KError> {
         Err(KError::Unsupported)
+    }
+
+    /// Whether [`Model::begin_tree_check`] takes draft trees, not chains alone.
+    fn tree_checks(&self) -> bool {
+        false
+    }
+
+    /// [`Model::begin_check`] of a draft tree of `parents.len()` rows: row t follows row
+    /// `parents[t]` (-1 for row 0, else an earlier row) in place of row t - 1. A model without
+    /// [`Model::tree_checks`] takes a chain (parents t - 1) as `begin_check`, else `Unsupported`.
+    fn begin_tree_check(&mut self, s: &Stream, slot: u32, parents: &[i32]) -> Result<(), KError> {
+        let chain = parents.iter().enumerate().all(|(t, &p)| p == t as i32 - 1);
+        let rows = u32::try_from(parents.len()).map_err(|_| KError::InvalidArg)?;
+        match chain {
+            true => self.begin_check(s, slot, rows),
+            false => Err(KError::Unsupported),
+        }
+    }
+
+    /// After that check step: keep the state as it stood after the rows `path`, a branch of the
+    /// tree from row 0, in order. A chain's branch is its first rows, as [`Model::end_check`] keeps.
+    fn end_tree_check(&mut self, s: &Stream, slot: u32, path: &[u32]) -> Result<(), KError> {
+        let chain = path.iter().enumerate().all(|(i, &t)| t as usize == i);
+        let kept = u32::try_from(path.len()).map_err(|_| KError::InvalidArg)?;
+        match chain {
+            true => self.end_check(s, slot, kept),
+            false => Err(KError::InvalidArg),
+        }
     }
 
     /// Before a graph replay of a guessing load, with the step's slots and rows per sequence: routes

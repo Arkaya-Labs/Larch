@@ -43,19 +43,28 @@ file(GLOB METAL_SRC CONFIGURE_DEPENDS ${CMAKE_CURRENT_LIST_DIR}/src/metal/*.meta
 # MLX's NAX attention hardcodes macOS 26.2's cooperative-tensor layout (wrong output built for 26.0, M5, 11 Nov),
 # so it is its own metallib for 26.2, which the backend loads only there.
 set(METAL_NAX_SRC "${CMAKE_CURRENT_LIST_DIR}/src/metal/attn_full_nax.metal")
-list(REMOVE_ITEM METAL_SRC "${METAL_NAX_SRC}")
+# Splash's staged expert passes use MPP's matmul2d, whose code path follows the deployment target: their own metallib
+# for macOS 26.4 (Splash's floor), which the backend loads only there.
+set(METAL_MPP_SRC "${CMAKE_CURRENT_LIST_DIR}/src/metal/planes_staged.metal")
+list(REMOVE_ITEM METAL_SRC "${METAL_NAX_SRC}" "${METAL_MPP_SRC}")
 set(nax_target ${CMAKE_OSX_DEPLOYMENT_TARGET})
 if(nax_target VERSION_LESS 26.2)
   set(nax_target 26.2)
 endif()
+set(mpp_target ${CMAKE_OSX_DEPLOYMENT_TARGET})
+if(mpp_target VERSION_LESS 26.4)
+  set(mpp_target 26.4)
+endif()
 file(GLOB_RECURSE METAL_HDR CONFIGURE_DEPENDS ${CMAKE_CURRENT_LIST_DIR}/src/metal/*.h)  # with the vendored mlx/
 set(metal_dir "${CMAKE_CURRENT_BINARY_DIR}/metal")
 set(air_files "")
-foreach(src IN LISTS METAL_SRC METAL_NAX_SRC)
+foreach(src IN LISTS METAL_SRC METAL_NAX_SRC METAL_MPP_SRC)
   get_filename_component(name "${src}" NAME_WE)
   set(target ${CMAKE_OSX_DEPLOYMENT_TARGET})
   if(src STREQUAL METAL_NAX_SRC)
     set(target ${nax_target})
+  elseif(src STREQUAL METAL_MPP_SRC)
+    set(target ${mpp_target})
   endif()
   set(air "${metal_dir}/${name}.air")
   add_custom_command(OUTPUT "${air}"
@@ -66,14 +75,16 @@ foreach(src IN LISTS METAL_SRC METAL_NAX_SRC)
     COMMAND xcrun -sdk macosx metal -O3 -std=metal4.0 -mtargetos=macos${target} -Wall -Werror
             -fmetal-math-mode=safe -I "${CMAKE_CURRENT_LIST_DIR}/src/metal" -c "${src}" -o "${air}"
     DEPENDS "${src}" ${METAL_HDR} VERBATIM)
-  if(NOT src STREQUAL METAL_NAX_SRC)
+  if(NOT src STREQUAL METAL_NAX_SRC AND NOT src STREQUAL METAL_MPP_SRC)
     list(APPEND air_files "${air}")
   endif()
 endforeach()
-foreach(lib larch larch_nax)
+foreach(lib larch larch_nax larch_mpp)
   set(airs ${air_files})
   if(lib STREQUAL larch_nax)
     set(airs "${metal_dir}/attn_full_nax.air")
+  elseif(lib STREQUAL larch_mpp)
+    set(airs "${metal_dir}/planes_staged.air")
   endif()
   add_custom_command(OUTPUT "${metal_dir}/${lib}.metallib"
     COMMAND xcrun -sdk macosx metallib ${airs} -o "${metal_dir}/${lib}.metallib"
@@ -105,8 +116,71 @@ if(LARCH_BUILD_TESTS)
   add_test(NAME metal_staged COMMAND "${CMAKE_COMMAND}" -E env "MTL_DEBUG_LAYER=1" "MTL_SHADER_VALIDATION=1"
     "$<TARGET_FILE:metal_perf>" st --device 0 --format all --n 80 --k 2048 --iterations 1)
   set_tests_properties(metal_staged PROPERTIES SKIP_RETURN_CODE 77)
+  # Splash's column tile on its weight planes (metal_perf pl): 5 rows in tiles of 2 and 4 (a ragged last tile), split
+  # 1 and 4 ways along K, each row within 1e-2 of larch_mmvq and byte-equal to vv_pl_col_r1 on that row alone. Every
+  # metal_perf test exits 77 without a Metal device (a hosted runner).
+  foreach(fmt q3_k q4_k q5_k q6_k q8_0)
+    foreach(case "2;1" "4;4")
+      list(GET case 0 tile)
+      list(GET case 1 splits)
+      add_test(NAME metal_planes_${fmt}_t${tile}_s${splits} COMMAND "${CMAKE_COMMAND}" -E env "MTL_DEBUG_LAYER=1"
+        "MTL_SHADER_VALIDATION=1" "$<TARGET_FILE:metal_perf>" pl --device 0 --format ${fmt} --rows 5 --n 128
+        --k 2048 --iterations 1 --tile ${tile} --splits ${splits})
+      set_tests_properties(metal_planes_${fmt}_t${tile}_s${splits} PROPERTIES SKIP_RETURN_CODE 77)
+    endforeach()
+  endforeach()
+  # Splash's expert column path (metal_perf pl-id): 5 rows of 3 routes over 4 experts (so tiles share an expert and
+  # one is ragged), against larch_fused_moe_gate_up and the weighted larch_mmvq_id, and each row alone.
+  foreach(case "q4_k;q6_k;2;1" "q3_k;q4_k;4;2" "q5_k;q8_0;8;1")
+    list(GET case 0 gate)
+    list(GET case 1 down)
+    list(GET case 2 tile)
+    list(GET case 3 parts)
+    add_test(NAME metal_planes_moe_${gate}_${down}_t${tile}_p${parts} COMMAND "${CMAKE_COMMAND}" -E env
+      "MTL_DEBUG_LAYER=1" "MTL_SHADER_VALIDATION=1" "$<TARGET_FILE:metal_perf>" pl-id --device 0 --gate ${gate}
+      --down ${down} --experts 4 --rows 5 --slots 3 --n 256 --k 512 --iterations 1 --tile ${tile}
+      --partitions ${parts})
+    set_tests_properties(metal_planes_moe_${gate}_${down}_t${tile}_p${parts} PROPERTIES SKIP_RETURN_CODE 77)
+  endforeach()
+  # Splash's staged expert passes (metal_perf pl-id --path planes|native) on --pool 0 routes: 4 experts of 3 or 4
+  # routes (a ragged staged tile each) and 48 of 3 or 2 (staged tiles and column tiles). 77 before macOS 26.4.
+  foreach(path planes native)
+    foreach(pair "q3_k;q4_k" "q4_k;q6_k" "q5_k;q8_0")
+      list(GET pair 0 gate)
+      list(GET pair 1 down)
+      foreach(shape "4;5;3" "48;16;8")
+        list(GET shape 0 experts)
+        list(GET shape 1 rows)
+        list(GET shape 2 slots)
+        foreach(parts 1)
+          set(name metal_planes_moe_${path}_${gate}_${down}_e${experts}_p${parts})
+          add_test(NAME ${name} COMMAND "${CMAKE_COMMAND}" -E env "MTL_DEBUG_LAYER=1" "MTL_SHADER_VALIDATION=1"
+            "$<TARGET_FILE:metal_perf>" pl-id --device 0 --path ${path} --gate ${gate} --down ${down} --experts
+            ${experts} --rows ${rows} --slots ${slots} --pool 0 --n 256 --k 512 --iterations 1 --partitions ${parts})
+          set_tests_properties(${name} PROPERTIES SKIP_RETURN_CODE 77)
+        endforeach()
+      endforeach()
+    endforeach()
+  endforeach()
   # ops on the plain 64 x 32 Q3_K expert tile, which the default's register-prefetch tile replaces.
   add_test(NAME ops_moe_plain_tile COMMAND "${CMAKE_COMMAND}" -E env "LARCH_METAL_MOE_PREFETCH=0" "$<TARGET_FILE:ops>")
+  # ops with Splash's staged expert passes from 2 rows (LARCH_METAL_MOE_STAGED_ROWS, default 0): mmvq_id's 7-row
+  # qwen3moe cases (Q4_K gate/up, k 2048; Q6_K weighted down, k 768) and 8-row hybrid cases (Q3_K and Q4_K, down at
+  # k 512: 2 K partitions) against the CPU reference. Before macOS 26.4 or Apple GPU family 10 today's kernels run them.
+  add_test(NAME ops_moe_staged COMMAND "${CMAKE_COMMAND}" -E env "LARCH_METAL_MOE_STAGED_ROWS=2" "$<TARGET_FILE:ops>")
+  # planes_moe (LARCH_METAL_EXPERT_PLANES's experts against the GGUF rows at 1, 2, 8, 16 and 200 rows) again under the
+  # API and shader validation layers, which fault an out-of-bounds plane read. 77 before macOS 26.4.
+  add_test(NAME metal_planes_moe_ops COMMAND "${CMAKE_COMMAND}" -E env "LARCH_METAL_EXPERT_PLANES=1" "MTL_DEBUG_LAYER=1"
+    "MTL_SHADER_VALIDATION=1" "$<TARGET_FILE:planes_moe>")
+  set_tests_properties(metal_planes_moe_ops PROPERTIES SKIP_RETURN_CODE 77)
+  # planes_moe on LARCH_METAL_PL_TILE_ROWS's forced tiles: 8 rows at every call (the rule before) and 64 (an M5 Pro's
+  # long prompt chunks', which the rule picks nowhere else). Its default run takes 32-row tiles at 8 and 200 rows (16
+  # experts) and 16 at 16 rows.
+  foreach(tile_rows 8 64)
+    add_test(NAME metal_planes_moe_tile${tile_rows} COMMAND "${CMAKE_COMMAND}" -E env "LARCH_METAL_EXPERT_PLANES=1"
+      "LARCH_METAL_PL_TILE_ROWS=${tile_rows}" "$<TARGET_FILE:planes_moe>")
+    set_tests_properties(metal_planes_moe_tile${tile_rows} PROPERTIES SKIP_RETURN_CODE 77)
+  endforeach()
 
   # Separate directory scopes deliberately retain the existing exact test name, so CI's Metal exclusion
   # continues to cover all four GPU comparisons while each forced process receives its real environment.

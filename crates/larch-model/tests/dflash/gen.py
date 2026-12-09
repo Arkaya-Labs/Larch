@@ -11,8 +11,9 @@ converted with --quant q4_k, which tests/dflash.rs loads and proposes with (no r
 
 The reference is z-lab's dflash/model_mlx.py DFlashDraftModel forward in f64 numpy, on the same
 weights the GGUF holds (Q8_0 matrices dequantized). Layer 0 is a sliding layer: causal within the
-block, and a context window that starts at the page (PAGE positions) holding z-lab's first visible
-position, as larch's drafter attends through whole pages.
+block, and z-lab's context window, the positions less than the window before a row's own, which
+larch's drafter keeps exactly (a block's span takes the window per row; decode rows attend through
+whole pages only where a backend refuses the span).
 
 The DFlash2 reference is Splash's DFlashDraft.cpp, draft.metal and the draft_select kernels of
 sampling.metal (Apache-2.0), written out in f64: each half of a layer between a dynamic conv of its
@@ -235,10 +236,9 @@ class Reference:
             keys, vals = np.repeat(keys, H // KV, 1), np.repeat(vals, H // KV, 1)
             sc = np.einsum("lhd,shd->hls", q, keys) / np.sqrt(hd)
             if CFG["layer_types"][i] == "sliding_attention":
-                # z-lab: key k visible to query p if k <= p and p - k < window; larch from that
-                # key's page on.
+                # z-lab: key k visible to query p if k <= p and p - k < window.
                 query, key = off + S + np.arange(L)[:, None], np.arange(off + S + L)[None]
-                first = np.maximum(query + 1 - CFG["sliding_window"], 0) // PAGE * PAGE
+                first = np.maximum(query + 1 - CFG["sliding_window"], 0)
                 # DFlash2 (draft_attention_split_phase): every block row sees the whole block.
                 seen = key < off + S + L if v2 else key <= query
                 sc = np.where(seen & (key >= first), sc, -np.inf)

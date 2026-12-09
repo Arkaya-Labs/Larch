@@ -149,9 +149,9 @@ static void quant_known_answers() {
       {LARCH_Q4_0, 18, {0}, 0x248f8e34b93ae30au, 0x572d3032e27fcabdu, -0.0142478943f, 0.000392198563f},
       {LARCH_Q5_0, 22, {0}, 0x8d6c2dec59caa3d5u, 0xe719fcba43eb9a39u, -0.000108003616f, -0.00174188614f},
       {LARCH_NVFP4, 36, {}, 0x1fcf880fb5b7f92fu, 0x7b9f31909de7e894u, -0.0625f, 0.0f},
-      {LARCH_IQ4_NL, 18, {0}, 0x8f1f95dbdb6eaf59u, 0x07692b152e3f0aeeu, -0.00844478607f, -4.49890137f},
-      {LARCH_IQ4_XS, 136, {0}, 0x1a44561e53cf2e4du, 0xe45a6ff68df93702u, 84.734375f, -0.291606903f},
-      {LARCH_IQ3_S, 110, {0}, 0x8cbec7e0ef811fbfu, 0x2d4cc2be33bb8577u, -0.888999939f, -4.87683105f},
+      {LARCH_IQ4_NL, 18, {0}, 0x8b4acaac6583c85fu, 0x519a70e66e7b151cu, 0.145771027f, -3.26269531f},
+      {LARCH_IQ4_XS, 136, {0}, 0xe28006de61589d5du, 0xab7533bedff64c98u, 0.102242231f, 6.70829773f},
+      {LARCH_IQ3_S, 110, {0}, 0x921d9f2bb39f6dc7u, 0xb5644801074e0660u, 3.36676025f, 0.27797699f},
   };
   for (const answer& a : answers) {
     std::vector<uint8_t> raw(size_t(2 * 512 / block_of(a.t) * a.bytes));
@@ -750,6 +750,42 @@ static void attention_window_and_sinks() {
   BAD(larch_attn(st, &q33, &pool, &table, &s33, &l33, &m33, nullptr, 0, 0, 0.35f, &o33));
 }
 
+// larch_kv_copy over 2 layers of 3 blocks of 4 slots, 1 kv head of 32: f16 and q8_0 pools (the bytes move as they
+// are) filled with random bytes, viewed at layer 1: slots 5 and 9 to 1 and 2 moves just those, at both layers. Then
+// a slot written twice, one both read and written, one onto itself and one out of range.
+static void kv_copy_moves_slots() {
+  for (const larch_dtype t : {LARCH_F16, LARCH_Q8_0}) {
+    const size_t slot = t == LARCH_F16 ? 64 : 34, all = 2 * 12 * slot;  // a q8_0 slot: one block of 32
+    std::vector<uint8_t> k0(all), v0(all);
+    for (uint8_t& b : k0) b = uint8_t(gen());
+    for (uint8_t& b : v0) b = uint8_t(gen());
+    const larch_tensor kb = tensor(LARCH_I32, {1}, k0.data(), all), vb = tensor(LARCH_I32, {1}, v0.data(), all);
+    const larch_kv_pool pool = {kb.buf, vb.buf, 3, 4, 2, 1, 32, t, 1};
+    const larch_tensor from = i32({2}, {5, 9}), to = i32({2}, {1, 2});
+    OK(larch_kv_copy(st, &from, &to, &pool));
+    const std::vector<uint8_t> k1 = read<uint8_t>(kb, all), v1 = read<uint8_t>(vb, all);
+    for (const auto& [was, now] : {std::pair{&k0, &k1}, std::pair{&v0, &v1}}) {
+      std::vector<uint8_t> want = *was;
+      for (const size_t layer : {0, 1}) {
+        const auto at = [&](size_t s) { return layer * 12 * slot + s * slot; };
+        std::copy_n(was->begin() + ptrdiff_t(at(5)), slot, want.begin() + ptrdiff_t(at(1)));
+        std::copy_n(was->begin() + ptrdiff_t(at(9)), slot, want.begin() + ptrdiff_t(at(2)));
+      }
+      CHECK(*now == want);
+    }
+    for (const auto& [f, d] : {std::pair<std::vector<int32_t>, std::vector<int32_t>>{{5, 9}, {1, 1}},
+                               {{5, 1}, {1, 2}},
+                               {{5, 2}, {1, 2}},
+                               {{5, 12}, {1, 2}},
+                               {{-1, 9}, {1, 2}}}) {
+      const larch_tensor bf = i32({2}, f), bt = i32({2}, d);
+      BAD(larch_kv_copy(st, &bf, &bt, &pool));
+    }
+    const larch_tensor three = i32({3}, {5, 9, 10});
+    BAD(larch_kv_copy(st, &three, &to, &pool));
+  }
+}
+
 // splitmix64 by stepping its state, written apart from the reference.
 static uint64_t splitmix(uint64_t seed, uint64_t index) {
   uint64_t z = seed;
@@ -1046,6 +1082,7 @@ int main() {
   kv_pages();
   experts();
   attention_window_and_sinks();
+  kv_copy_moves_slots();
   device_sampler();
   moe_routing();
   cpu_device();

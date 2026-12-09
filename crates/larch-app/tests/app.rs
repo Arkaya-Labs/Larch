@@ -17,7 +17,8 @@ use larch_app::contract::{Decision, Tests};
 use larch_app::{
     App, Event,
     contract::{
-        Allowed, ChatEvent, Fit, FolderAllowed, Health, Intent, KnobResult, Role, SendParams,
+        Allowed, ChatEvent, DashboardRefresh, Fit, FolderAllowed, Health, Intent, KnobResult, Role,
+        SendParams,
     },
 };
 use larch_kernels::CPU;
@@ -327,6 +328,50 @@ fn an_agent_turn_never_waits_behind_background_seats() {
 }
 
 /// A send that fails once it holds its seat gives back the seat and the chat's turn.
+/// A dashboard refresh reads with the extractor's workers on the loaded model, as background
+/// work on the engine's seats, and lets go of every seat it took. The tiny model's 512-token
+/// context holds no extractor prompt, so the document is stored as failed, with why: this checks
+/// the plumbing alone. The bill is invented.
+#[test]
+fn a_dashboard_refresh_runs_its_workers_on_the_loaded_model() {
+    let dir = Temp::new();
+    let (app, rx) = loaded(&dir.0);
+    let bills = dir.0.join("bills");
+    fs::create_dir(&bills).unwrap();
+    fs::write(bills.join("fiber.txt"), "2026-11-04 Nimbrel Fiber $64.99\n").unwrap();
+    app.dashboard_add_folder(bills.to_str().unwrap()).unwrap();
+    app.dashboard_refresh().unwrap();
+    let end = Instant::now() + DEADLINE;
+    let (progress, problems) = loop {
+        match rx
+            .recv_timeout(end - Instant::now())
+            .expect("the refresh ends")
+        {
+            Event::Dashboard(DashboardRefresh::Done { progress, problems }) => {
+                break (progress, problems);
+            }
+            Event::Dashboard(d @ DashboardRefresh::Failed { .. }) => panic!("{d:?}"),
+            _ => {}
+        }
+    };
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!((progress.sources_done, progress.documents_failed), (1, 1));
+    let november = chrono::NaiveDate::from_ymd_opt(2026, 11, 1).unwrap();
+    let failed = app.dashboard_summary(november).unwrap().coverage.failed;
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert!(failed[0].reason.contains("were not read"), "{failed:?}");
+    // Its timing record names the model by its file and the requests sent at once.
+    let runs = fs::read_to_string(dir.0.join("dashboard/runs.jsonl")).unwrap();
+    let run: serde_json::Value = serde_json::from_str(runs.trim()).unwrap();
+    assert_eq!(
+        (&run["outcome"], &run["model"]),
+        (&"done".into(), &"tiny".into())
+    );
+    assert!(run["atOnce"].as_u64().is_some_and(|n| n >= 1), "{run}");
+    assert_eq!(run["chunks"], 1);
+    assert!(all_free(&app.seats().unwrap()));
+}
+
 #[test]
 fn a_send_failing_after_its_seat_frees_both() {
     let dir = Temp::new();

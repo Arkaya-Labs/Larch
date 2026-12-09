@@ -8,6 +8,7 @@ pub mod code;
 pub mod config;
 mod context;
 pub mod folio;
+pub mod ledger;
 pub mod mcp;
 pub mod memory;
 pub mod parse;

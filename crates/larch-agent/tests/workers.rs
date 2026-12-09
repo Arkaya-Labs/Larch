@@ -737,6 +737,23 @@ fn two_background_worker_runs_on_one_seat_never_run_side_by_side() {
 }
 
 #[test]
+fn a_background_group_leaves_a_seat_for_a_chat_whatever_max_workers_says() {
+    use larch_agent::runtime::inference::SeatAdmission;
+    let (larch, _, most) = engine();
+    let want: Vec<_> = prompts().iter().map(|p| alone(&larch, "", p)).collect();
+    most.store(0, Ordering::Relaxed);
+    SeatAdmission::install(&larch, 2).unwrap();
+    // Five workers would send four at once; the engine has two seats, and one stays free.
+    let workers = Workers {
+        max_workers: 5,
+        prefix_cache: false,
+    };
+    let got = firsts(workers.run(&larch, "", &prompts(), &background(), |_| None));
+    assert_eq!(got, want.into_iter().map(Ok).collect::<Vec<_>>());
+    assert_eq!(most.load(Ordering::Relaxed), 1, "one seat left for a chat");
+}
+
+#[test]
 fn a_foreground_worker_group_keeps_its_size_and_never_waits_behind_background_seats() {
     use larch_agent::runtime::inference::SeatAdmission;
     use std::sync::{atomic::AtomicBool, mpsc};

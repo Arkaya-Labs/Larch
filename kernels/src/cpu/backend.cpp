@@ -336,6 +336,15 @@ larch_status gdn(larch_stream*, const larch_tensor*, const larch_tensor*, const 
                   const larch_tensor*, const larch_tensor*, float, const larch_gdn_state*, const larch_tensor*,
                   const larch_tensor*, const larch_tensor*, const larch_tensor*);
 
+larch_status gdn_conv_tree(larch_stream*, const larch_tensor*, const larch_tensor*, const larch_gdn_state*,
+                            const larch_tensor*, const larch_tensor*, const larch_tensor*, const larch_tensor*,
+                            const larch_tensor*);
+larch_status gdn_tree(larch_stream*, const larch_tensor*, const larch_tensor*, const larch_tensor*,
+                       const larch_tensor*, const larch_tensor*, float, const larch_gdn_state*, const larch_tensor*,
+                       const larch_tensor*, const larch_tensor*, const larch_tensor*, const larch_tensor*);
+// ops.cpp
+larch_status kv_copy(larch_stream*, const larch_tensor*, const larch_tensor*, const larch_kv_pool*);
+
 }  // namespace cpu
 
 static constexpr vv_ops table = {
@@ -374,7 +383,7 @@ static constexpr vv_ops table = {
     .sample_prep = cpu::sample_prep,
     .quant_gemm_i8 = cpu::quant_gemm_i8,
     .kv_dtypes = 1u << LARCH_F16 | 1u << LARCH_Q8_0 | 1u << LARCH_FP8_E4M3,
-    .no_weights = 0,
+    .no_weights = VV_PLANES,
     .device_set_threads = cpu::device_set_threads,
     .buffer_alloc_host = cpu::buffer_alloc_host,
     .buffer_alloc_link = cpu::buffer_alloc_host,
@@ -432,6 +441,9 @@ static constexpr vv_ops table = {
     .qsa_select = cpu::qsa_select,
     .qsa_attn_located = cpu::qsa_attn_located,
     .mmvq_id_i8 = cpu::mmvq_id_i8,
+    .gdn_conv_tree = cpu::gdn_conv_tree,
+    .gdn_tree = cpu::gdn_tree,
+    .kv_copy = cpu::kv_copy,
 };
 // A table of its own, so handles know their device and the fast CPU backend (lane c1) can replace these
 // slots without touching the reference's.

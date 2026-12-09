@@ -5,12 +5,34 @@ before 1.0, a minor version can change interfaces and file formats.
 
 ## Unreleased
 
+### Platforms
+- Linux on 64-bit x86: CPU and NVIDIA CUDA, and AMD HIP when its release gate passes. Install with
+  `install.sh`, the same command as on a Mac.
+
 ### App and agent
 - Memory recall finds people by the roles other lines give them: "when is my sister's birthday?"
   finds "Ines was born on 14 March 1991" when another line says "my sister Ines". "Tell me
   everything about my sister" lists her lines, and "how do I contact whoever repaired the boiler?"
   reaches the plumber's number through the line that names him. `memory_links = false` in
   `agent/config.toml` turns it off.
+
+### App
+- **Dashboard** (preview): a month of your money from the statements, bills, receipts, pay slips
+  and mail you add: folders of PDF, text and Markdown files, `.eml` and `.mbox` mail exports, and
+  Notion through **Connect an app**. Spending by category, income, subscriptions, bills due in 30
+  days, price changes and renewals, and every figure opens the lines it came from. The model reads
+  with no tools, and a number is kept only where Larch finds it on the line the model cited. It
+  runs on the loaded model while the app is open. See [Dashboard](docs/dashboard.md).
+- Home's **This month** card shows the month's spending, bills due and price changes.
+- **Tools > Connect an app** installs an app's own MCP server from the MCP registry in one click and
+  opens its sign-in, starting with Notion.
+
+### Agent
+- `larch-agent dashboard-bench` scores the Dashboard's reader on an invented paperwork set with an
+  answer key (`bench/agent/dashboard`).
+- Memory recall also searches the Dashboard's entries, each with the line it came from, and links a
+  payee to the role a fact gives it, so a chat answers "how much does my employer pay me?" from
+  the pay slips read (`bench/agent/ledger-recall`).
 
 ## 0.1.1
 

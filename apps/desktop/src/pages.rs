@@ -2,8 +2,8 @@
 
 use gpui::{
     AnyElement, App, AppContext, Bounds, Context, Div, FontWeight, InteractiveElement, IntoElement,
-    MouseMoveEvent, ParentElement, PathBuilder, PathPromptOptions, Pixels, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, Window, canvas, div, fill, linear_color_stop,
+    MouseMoveEvent, ParentElement, PathBuilder, PathPromptOptions, Pixels, Rgba, SharedString,
+    Stateful, StatefulInteractiveElement, Styled, Window, canvas, div, fill, linear_color_stop,
     linear_gradient, point, prelude::FluentBuilder, px, size,
 };
 use larch_app::contract::*;
@@ -1566,16 +1566,13 @@ fn notice(th: &Theme, text: impl Into<SharedString>) -> Div {
 /// MCP tools: your servers (status, tools, on/off, sign-in), "add your own", and the MCP Registry's
 /// servers with an install form that shows what will run before anything does.
 pub fn mcp(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Stateful<Div> {
-    // The tools chats take: one a chat leaves out adds no wrong pick.
-    let on_tools: usize = (s.mcp.servers.iter())
-        .filter(|x| x.enabled && x.status == "connected")
-        .map(|x| x.tools.iter().filter(|t| t.left_out.is_none()).count())
-        .sum();
+    let on_tools = crate::mcp::chat_tool_count(&s.mcp.servers);
     // First: a page's text registers in reading order.
     let intro = div().text_size(u(14.)).text_color(th.ink2).child(s.sel.label(
         PAGE,
         "MCP servers give your chats more tools: a calendar, a database, a service's API. Each one runs on this computer or is reached over the internet, and while it is on its tools join every new chat. A tool that does more than read asks you first.",
     ));
+    let presets = mcp_presets(s, th, cx);
     let mut mine = card(th)
         .p(u(24.))
         .gap(u(14.))
@@ -1612,6 +1609,7 @@ pub fn mcp(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Stateful<Div> {
         .when_some(crate::mcp::tool_warning(on_tools), |d, w| {
             d.child(notice(th, w))
         })
+        .when_some(presets, |d, p| d.child(p))
         .child(mine)
         .child(mcp_custom(s, th, cx))
         .child(
@@ -1648,17 +1646,134 @@ pub fn mcp(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Stateful<Div> {
     selects(page(body, "mcp"), cx)
 }
 
-fn mcp_server_row(s: &Ecl, th: &Theme, srv: &McpServerStatus, cx: &mut Context<Ecl>) -> Div {
-    let busy = s.mcp.busy.contains(&srv.id);
-    let (label, color) = match srv.status.as_str() {
-        _ if busy => ("Connecting…".to_owned(), th.ink3),
+/// "Connect an app": a tile per preset (`crate::mcp::PRESETS`). Connect looks it up in the MCP
+/// Registry, installs it and starts its sign-in (`Ecl::mcp_connect`); installed, the tile shows its
+/// state, and once signed in its trust switch, with what trusting unlocks. None while no preset
+/// ships.
+fn mcp_presets(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Option<Div> {
+    if crate::mcp::PRESETS.is_empty() {
+        return None;
+    }
+    let mut row = div().flex().flex_wrap().gap(u(12.));
+    for (i, p) in crate::mcp::PRESETS.iter().enumerate() {
+        row = row.child(mcp_preset(s, th, i, p, cx));
+    }
+    Some(
+        card(th)
+            .p(u(24.))
+            .gap(u(14.))
+            .child(eyebrow(th, "Connect an app"))
+            .child(row),
+    )
+}
+
+fn mcp_preset(s: &Ecl, th: &Theme, i: usize, p: &crate::mcp::Preset, cx: &mut Context<Ecl>) -> Div {
+    let name = div()
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(s.sel.label(PAGE, p.name));
+    let purpose = div()
+        .text_size(u(13.))
+        .text_color(th.ink2)
+        .child(s.sel.label(PAGE, p.purpose));
+    let mut foot = div().flex().flex_wrap().items_center().gap(u(8.));
+    let note = match s.mcp.servers.iter().find(|x| x.source == p.registry) {
+        None if s.mcp.connecting.contains(p.registry) => {
+            foot = foot.child(
+                div()
+                    .text_size(u(13.))
+                    .text_color(th.ink3)
+                    .child(s.sel.label(PAGE, "Connecting…")),
+            );
+            None
+        }
+        None => {
+            foot = foot.child(button(
+                th,
+                format!("mcp-connect-{i}"),
+                "Connect",
+                Btn::Primary,
+                click(cx, move |s, cx| s.mcp_connect(i, cx)),
+            ));
+            Some(
+                "Installs it from the MCP Registry, then asks you to sign in at its site. Nothing runs on this computer.",
+            )
+        }
+        Some(srv) => {
+            let (label, color) = mcp_status(s, th, srv);
+            foot = foot.child(
+                div()
+                    .text_size(u(13.))
+                    .text_color(color)
+                    .child(s.sel.label(PAGE, label)),
+            );
+            let asking = s.mcp.trusting.as_deref() == Some(srv.id.as_str());
+            match srv.signed_in && srv.status == "connected" {
+                // The server row's trust switch: trusting opens what it unlocks on that row.
+                true if !asking => {
+                    let (id, trusted) = (srv.id.clone(), srv.trusted);
+                    foot = foot.child(button(
+                        th,
+                        format!("mcp-preset-trust-{i}"),
+                        if trusted {
+                            "Untrust in tasks"
+                        } else {
+                            "Trust in tasks"
+                        },
+                        Btn::Ghost,
+                        click(cx, move |s, cx| match trusted {
+                            true => s.mcp_set_trusted(id.clone(), false, cx),
+                            false => s.mcp.trusting = Some(id.clone()),
+                        }),
+                    ));
+                    Some(if trusted {
+                        "Trusted: tasks that run without you may call the tools it labels read-only."
+                    } else {
+                        "Trusting it lets tasks that run without you call the tools it labels read-only."
+                    })
+                }
+                true => None,
+                false => Some("Sign in and manage it below, under Your MCP servers."),
+            }
+        }
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap(u(6.))
+        .p(u(14.))
+        .min_w(u(240.))
+        .flex_1()
+        .rounded(u(10.))
+        .bg(th.sunk)
+        .child(name)
+        .child(purpose)
+        .child(foot)
+        .when_some(note, |d, n| {
+            d.child(
+                div()
+                    .text_size(u(12.5))
+                    .text_color(th.ink3)
+                    .child(s.sel.label(PAGE, n)),
+            )
+        })
+}
+
+/// A server's state as its row and its preset tile show it.
+fn mcp_status(s: &Ecl, th: &Theme, srv: &McpServerStatus) -> (String, Rgba) {
+    match srv.status.as_str() {
+        _ if s.mcp.busy.contains(&srv.id) => ("Connecting…".to_owned(), th.ink3),
         "connecting" => ("Connecting…".to_owned(), th.ink3),
         "connected" => (format!("On · {} tools", srv.tools.len()), th.keep),
         "needs-sign-in" => ("Needs sign-in".to_owned(), th.ember),
         "error" => ("Could not connect".to_owned(), th.lose),
         "off" => ("Off".to_owned(), th.ink3),
         other => (other.to_owned(), th.ink3),
-    };
+    }
+}
+
+fn mcp_server_row(s: &Ecl, th: &Theme, srv: &McpServerStatus, cx: &mut Context<Ecl>) -> Div {
+    let busy = s.mcp.busy.contains(&srv.id);
+    let (label, color) = mcp_status(s, th, srv);
     // Every env and header value is masked already; name them all as secrets for the line.
     let secrets: Vec<String> = match &srv.transport {
         McpTransport::Stdio { env, .. } => env.keys().cloned().collect(),

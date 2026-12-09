@@ -11,8 +11,8 @@ TYPES = [("Q2_K", T.Q2_K, 12, 256, 84, (80, 82)), ("Q3_K", T.Q3_K, 11, 256, 110,
          ("Q4_0", T.Q4_0, 8, 32, 18, (0,)), ("Q5_0", T.Q5_0, 9, 32, 22, (0,)),
          # NVFP4's four scales are E4M3 bytes, masked to exponents up to 7 instead (below 1).
          ("NVFP4", T.NVFP4, 13, 64, 36, ()),
-         ("IQ4_NL", T.IQ4_NL, 14, 32, 18, (0,)), ("IQ4_XS", T.IQ4_XS, 15, 256, 136, (0,)),
-         ("IQ3_S", T.IQ3_S, 16, 256, 110, (0,))]
+         ("IQ4_NL", T.IQ4_NL, 19, 32, 18, (0,)), ("IQ4_XS", T.IQ4_XS, 20, 256, 136, (0,)),
+         ("IQ3_S", T.IQ3_S, 21, 256, 110, (0,))]
 
 
 def fnv(b):

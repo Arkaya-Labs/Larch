@@ -24,11 +24,14 @@
 #include "cpu/cpu.h"  // the GGML block table, size checks and bad_arg the CPU reference's checks use
 #include "metal/args.h"
 #include "metal/mlx/backend/metal/kernels/steel/attn/params.h"  // MLX attention's AttnParams
+#include "metal/planes_abi.h"                                   // the staged expert passes' arguments
 
 extern "C" const unsigned char larch_metallib[];
 extern "C" const std::size_t larch_metallib_len;
 extern "C" const unsigned char larch_nax_metallib[];  // attn_full_nax.metal, built for macOS 26.2
 extern "C" const std::size_t larch_nax_metallib_len;
+extern "C" const unsigned char larch_mpp_metallib[];  // planes_staged.metal, built for macOS 26.4
+extern "C" const std::size_t larch_mpp_metallib_len;
 
 /// Every kernel of ops.metal as a pipeline, built at open. A per-dtype slot is nil where the op has no
 /// kernel for that dtype; the op's host checks rule those dtypes out first.
@@ -56,14 +59,29 @@ struct kernels {
   id<MTLComputePipelineState> mmvq_id_nax[DTYPES];
   id<MTLComputePipelineState> mmvq_id1[DTYPES];  // Q3_K, Q4_K, Q5_K, Q6_K and NVFP4, nil for the others
   id<MTLComputePipelineState> mmvq_id1n[DTYPES];  // the same formats, for experts under 1024 wide
+  // Under LARCH_METAL_ROW_SHARE (nil otherwise): mmvq_id1 and mmvq_id1n with pairs that pick one expert run together
+  // (SHARE), and vv_mmvq1_* with its rows in one simdgroup
+  id<MTLComputePipelineState> mmvq_id1s[DTYPES], mmvq_id1ns[DTYPES], mmvq1r[DTYPES];
+  // LARCH_METAL_MOE_STAGED_ROWS's passes (planes_staged.metal, larch_mpp): the grouping, the gather, and the gate/up
+  // and down passes on the GGUF rows at 1 and 2 K partitions; nil when the switch is off
+  id<MTLComputePipelineState> moe_st_group, moe_st_gather, moe_st_gu, moe_st_down;
+  // LARCH_METAL_EXPERT_PLANES's passes on planes dtypes (LARCH_PL_*): the staged gate/up and down passes on the planes
+  // (larch_mpp, beside moe_st_group and moe_st_gather) and the column passes of 2-route tiles (planes.metal); all or
+  // none, nil when the switch is off or larch_mpp does not load, and then every planes call is UNSUPPORTED. The staged
+  // passes at tiles of 8 << i rows (pl_tile): [0] with the others, [1] to [3] each pair nil where it does not build
+  id<MTLComputePipelineState> pl_st_gu[4], pl_st_down[4], pl_gu, pl_down;
   id<MTLComputePipelineState> attn_flash[3];                 // head_dim up to 64, 128 and 256
+  // vv_attn_span at head_dim up to 64, 128 and 256; nil without the tensor API or with LARCH_METAL_SPAN_ATTN=0
+  id<MTLComputePipelineState> attn_span[3];
   // The simdgroup-matrix kernels for GPUs without the tensor API; nil when LARCH_METAL_SIMD_KERNELS=0.
   id<MTLComputePipelineState> gemm_qs[DTYPES], mmvq_id_mm_sg[DTYPES];
   id<MTLComputePipelineState> attn_flash_sg[3];  // head_dim up to 64, 128 and 256
-  id<MTLComputePipelineState> gemm, gemv, gemm_tensor, gemm_tensor_deep, rmsnorm, qk_norm, rope, silu_mul, add, kv_write, attn, attn_split,
+  id<MTLComputePipelineState> gemm, gemv, gemm_tensor, gemm_tensor_deep, rmsnorm, qk_norm, rope, silu_mul, add, kv_write,
+      kv_copy, attn, attn_split, attn_split_tree,
       gemm_f32, gemv_f32, gemv_f32_narrow, rmsnorm_f32,  // gemm_ex and rmsnorm_f32 (f32 in and out)
       attn_split_reduce, sp_copy, sp_penalty, sp_part, sp_merge, moe_route, moe_group, moe_gather, moe_reduce,
-      moe_remap, sigmoid_mul, gdn_conv, gdn, gdn1, layernorm, gelu, gelu_erf, to_f16, rope_multi, draft_conv, attn_in, moe_down_tail;
+      moe_remap, sigmoid_mul, gdn_conv, gdn, gdn1, gdn_conv_tree, gdn_tree, layernorm, gelu, gelu_erf, to_f16,
+      rope_multi, draft_conv, attn_in, moe_down_tail;
   // Qwen 4 (qwen4.metal)
   id<MTLComputePipelineState> hc_norm, silu, hc_mix, hc_post, ple_gate, qsa_write, qsa_pool, qsa_score, qsa_select,
       qsa_split, qsa_located;
@@ -77,9 +95,10 @@ struct kernels {
   // Its QSA form for Qwen 4's prefill rows at head_dim 256 (vv_qsa_paged_nax256); nil as attn_paged_nax[2]
   id<MTLComputePipelineState> qsa_paged_nax;
   id<MTLComputePipelineState> gdn_chunk[2];  // head_dim 64 and 128; nil when LARCH_METAL_GDN_CHUNK=0
+  id<MTLComputePipelineState> gdn_few[2];    // head_dim 64 and 128; nil when LARCH_METAL_GDN_FEW=0
 };
 // How a device's streams feed the GPU, read from the environment at device_open, which rejects a value other
-// than 0 or 1:
+// than 0 or 1 (0 to 16 for LARCH_METAL_MOE_STAGED_ROWS):
 // LARCH_METAL_CONCURRENT (default 1): dispatches share a concurrent encoder, with a barrier only where one binds
 //   bytes that a dispatch since the last barrier wrote, or writes bytes one read. A serial encoder puts a barrier
 //   between every two, and a decode step of a MoE model is about 1,000 small dispatches.
@@ -88,6 +107,10 @@ struct kernels {
 //   64,256 was within noise of 32,128, and 0 cost 2.6 % MoE decode (M5, 26 Oct).
 // LARCH_METAL_PROFILE (default 0): each dispatch commits alone and its GPU time adds to its kernel's row of a
 //   table printed to stderr at exit. Profiling runs only: the gaps between dispatches are not timed.
+// LARCH_METAL_PROFILE_LOG (default 0, only with LARCH_METAL_PROFILE=1): each profiled dispatch or copy also waits
+//   for its command buffer and prints `larch_disp,<kernel>,<GPU us>` to stderr on the calling thread, so its line
+//   lands in order with the engine's own stderr lines (LARCH_VERIFY_TIME's phase marks) and a tool can split a
+//   step's kernels by phase (draft pass, state copies, the step itself). Profiling runs only.
 // LARCH_METAL_SIMD_KERNELS (default 1): 0 leaves out the simdgroup-matrix prefill kernels (vv_gemm_qs,
 //   vv_mmvq_id_mm_sg, vv_attn_flash_sg), so a GPU without the tensor API takes dequant + vv_gemm, mmvq_id_grouped
 //   and vv_attn.
@@ -98,6 +121,10 @@ struct kernels {
 //   check steps) give each simdgroup one state row (vv_gdn1); 0 keeps GDN_ROWS rows a simdgroup, for A/B timing.
 // LARCH_METAL_GDN_CHUNK (default 1): the other gdn steps (prefill) at head_dim 64 or 128 take vv_gdn_chunk, 8 rows
 //   at a time on simdgroup matrices (MLX's chunked delta rule); 0 keeps vv_gdn's row-by-row walk, for A/B timing.
+// LARCH_METAL_GDN_FEW (default 1): gdn steps of more than one and up to GDN_FEW_MAX rows a sequence on average
+//   (check steps) at head_dim 64 or 128 take vv_gdn_few (Splash's verify_gdn_fused layout: each row's norms and
+//   gates staged once a v head, state rows in registers), vv_gdn1's bits; 0 keeps vv_gdn1 (LARCH_METAL_GDN_WIDE's
+//   path), for A/B timing.
 // LARCH_METAL_MOE_NARROW (default 1): mmvq_id at decode and check row counts on experts under 1024 wide takes
 //   vv_mmvq_id1n, which keeps all 32 lanes busy; 0 keeps vv_mmvq_id1, for A/B timing.
 // LARCH_METAL_MOE_NAX (default 1): a prefill's grouped Q3_K and Q4_K mmvq_id under 32 pairs an expert takes
@@ -107,9 +134,47 @@ struct kernels {
 //   attention over the paged pool, macOS 26.2 and the tensor API); 0 keeps vv_attn_flash, for A/B timing.
 // LARCH_METAL_ATTN_NAX_HM (default 0): 1 launches vv_attn_paged_nax with the q head as grid x (the _hm kernels),
 //   for A/B timing at long contexts.
+// LARCH_METAL_VERIFY_ONE_ROW (default 0): 1 runs mmvq_verify (the exact check steps' projections) on the kernels a
+//   one-row decode takes, every row on its own (vv_mmvq1_* at all its rows in one call, the other formats one row a
+//   call), so a checked row gets a drafter-off decode's bits and a one-row step pays no staged-tile cost; 0 keeps
+//   the staged tile, which was 1.2-2.3x one-row mmvq at one row (M5, 27 Nov). Default 1 once a Mac A/B times
+//   check rows at 1, 4 and 8 checking rows no slower than the tile.
+// LARCH_METAL_ROW_SHARE (default 0): 1 lets rows share weight reads where each row keeps its one-row bits. mmvq_id's
+//   per-pair route (decode and check steps) at 2 rows or more runs every (row, slot) pair that picked an expert in
+//   one threadgroup after another (vv_mmvq_id1s_*, vv_mmvq_id1ns_*; a weighted call writes each pair's f32 sums and
+//   adds them by weight in ascending slot order, as the weighted kernel does, with vv_moe_reduce), and the one-row
+//   kernels at 2 rows or more (mmvq_verify's one-row route) run all rows in each simdgroup (vv_mmvq1r_*), so an
+//   expert's or w's columns come from memory once and then from cache. Every row's bits stay the per-pair and
+//   one-row kernels' (ctest verify_row_share). Default 1 once a Mac A/B times decode and check steps no slower.
+// LARCH_METAL_MOE_STAGED_ROWS (default 0, off): mmvq_id and fused_moe_gate_up calls of that many rows up to 32
+//   (a check step's calls take at most 32 rows; several chats' checks pass 16 under fast checks) on Q3_K, Q4_K,
+//   Q5_K, Q6_K or Q8_0 experts take Splash's staged expert passes (planes_staged.metal, macOS 26.4 and Apple GPU
+//   family 10, else off): each expert's routes grouped on the GPU into tiles of up to 8 rows,
+//   so its weights are read once for them all. Not row-invariant: a row's bits depend on the rows that share its
+//   experts (fast checks, as Splash's), so exact checks (LARCH_EXACT_CHECKS=1) need it at 0. Off by default: reading
+//   the GGUF blocks in place, it measured (M5, q36 shapes, 7 Dec) 0.77-0.87x today's experts at 8-16 rows that share
+//   experts but 1.54x at 8 random rows; the same passes on Splash's planes ran at Splash's speed (0.46-0.56x shared,
+//   ~1.0x random), so turn it on once the loader repacks experts into planes (ctest ops_moe_staged runs it from 2).
+// LARCH_METAL_EXPERT_PLANES (default 1): builds the passes that read planes dtypes (LARCH_PL_*, which larch-model's
+//   loader writes for routed experts: planes::wanted, on by default for qwen35moe on Apple10; 0 here keeps every
+//   load native), so mmvq_id, fused_moe_gate_up and fused_moe_down run on
+//   them (moe_planes); where larch_mpp cannot load (before macOS 26.4, or without Apple GPU family 10 and the tensor
+//   API) every planes call answers UNSUPPORTED at once, which the loader's probe reads to keep the experts native.
+//   Not row-invariant past 1 row (fast checks): exact checks (LARCH_EXACT_CHECKS=1) do not mix with it, so the loader
+//   keeps experts native under them, and a planes call here never takes drafter mode's per-pair kernels.
+// LARCH_METAL_PL_TILE_ROWS (default 0, Splash's rule): the rows of LARCH_METAL_EXPERT_PLANES's staged expert tiles,
+//   8, 16, 32 or 64 at every call of 3 rows or more, for A/B timing; 0 picks them as Splash's selectMoe does
+//   (pl_tile: 16 at 9 to 16 rows, 8 at a route an expert or fewer, 64 on an M5 Pro's long prompt chunks, else 32),
+//   where 8 everywhere was the rule before (prompt chunks then read each expert's weights once per 8 routes).
+// LARCH_METAL_SPAN_ATTN (default 1): larch_attn at splits 0 or with a window (check spans under fast checks, the
+//   drafter's block rows) takes vv_attn_span on the tensor API, which reads each pool block's K and V once for a
+//   span's rows and heads instead of once a row; 0 keeps vv_attn_split a row (and refuses windows), for A/B timing.
+// LARCH_METAL_SPAN_SPLITS (default 0, auto): vv_attn_span's split count, 1 to ATTN_MAX_SPLITS, for the Mac's sweep.
 struct feed {
   bool concurrent = true, commit = true, profile = false, simd_kernels = true, moe_prefetch = true, gdn_wide = true,
-       moe_narrow = true, gdn_chunk = true, attn_nax = true, attn_nax_hm = false, moe_nax = true;
+       moe_narrow = true, gdn_chunk = true, gdn_few = true, attn_nax = true, attn_nax_hm = false, moe_nax = true,
+       verify_one_row = false, row_share = false, expert_planes = true, profile_log = false, span_attn = true;
+  uint32_t moe_staged_rows = 0, span_splits = 0, pl_tile_rows = 0;
 };
 static constexpr uint32_t first_commit = 32, commit_every = 128;
 struct mtl_device : larch_device {
@@ -120,6 +185,7 @@ struct mtl_device : larch_device {
   feed fed;          // read at open
   // Every buffer's allocation, on every stream's queue (see resident()); nil when it cannot be made.
   id<MTLResidencySet> resident = nil;
+  uint32_t pl_wide_routes = 0;  // pl_wide_routes(dev), read at open
   // moe_store_route's pipeline, compiled at its first call (store_route_pipeline); nil with the reason when refused.
   mutable std::once_flag store_route_once{};
   mutable id<MTLComputePipelineState> store_route = nil;
@@ -170,7 +236,8 @@ struct mtl_stream : larch_stream {
   bool committed_early = false;      // since the last sync: later command buffers take the longer run
   bool profiled = true;              // LARCH_METAL_PROFILE times its dispatches; pick_gemm's stream stays out
   // Drafter mode: the last dense GEMV was mmvq_verify (set there, cleared by mmvq and dequant), as in every step of a
-  // guessing engine (larch.h's mmvq_verify) and none of a plain one; mmvq_id then runs per pair at any row count.
+  // guessing engine (larch.h's mmvq_verify) and none of a plain one; mmvq_id then runs per pair at any row count
+  // (but LARCH_METAL_MOE_STAGED_ROWS').
   bool check = false;
 };
 // An event sits between two command buffers: `prev`, the last one committed before it (nil if none),
@@ -193,18 +260,45 @@ static larch_status read_feed(feed* f) {
   for (const auto& [name, on] : {std::pair{"LARCH_METAL_CONCURRENT", &f->concurrent},
                                  std::pair{"LARCH_METAL_COMMIT", &f->commit},
                                  std::pair{"LARCH_METAL_PROFILE", &f->profile},
+                                 std::pair{"LARCH_METAL_PROFILE_LOG", &f->profile_log},
                                  std::pair{"LARCH_METAL_SIMD_KERNELS", &f->simd_kernels},
                                  std::pair{"LARCH_METAL_MOE_PREFETCH", &f->moe_prefetch},
                                  std::pair{"LARCH_METAL_GDN_WIDE", &f->gdn_wide},
                                  std::pair{"LARCH_METAL_MOE_NARROW", &f->moe_narrow},
                                  std::pair{"LARCH_METAL_GDN_CHUNK", &f->gdn_chunk},
+                                 std::pair{"LARCH_METAL_GDN_FEW", &f->gdn_few},
                                  std::pair{"LARCH_METAL_ATTN_NAX", &f->attn_nax},
                                  std::pair{"LARCH_METAL_ATTN_NAX_HM", &f->attn_nax_hm},
-                                 std::pair{"LARCH_METAL_MOE_NAX", &f->moe_nax}}) {
+                                 std::pair{"LARCH_METAL_MOE_NAX", &f->moe_nax},
+                                 std::pair{"LARCH_METAL_VERIFY_ONE_ROW", &f->verify_one_row},
+                                 std::pair{"LARCH_METAL_ROW_SHARE", &f->row_share},
+                                 std::pair{"LARCH_METAL_EXPERT_PLANES", &f->expert_planes},
+                                 std::pair{"LARCH_METAL_SPAN_ATTN", &f->span_attn}}) {
     const char* c = std::getenv(name);
     if (c && std::strcmp(c, "0") && std::strcmp(c, "1"))
       return vv_fail(LARCH_ERR_INVALID_ARG, std::string(name) + " must be 0 or 1");
     if (c) *on = *c == '1';
+  }
+  if (const char* c = std::getenv("LARCH_METAL_MOE_STAGED_ROWS")) {
+    char* end = nullptr;
+    const long rows = std::strtol(c, &end, 10);
+    if (end == c || *end || rows < 0 || rows > 16)
+      return vv_fail(LARCH_ERR_INVALID_ARG, "LARCH_METAL_MOE_STAGED_ROWS must be 0 to 16");
+    f->moe_staged_rows = uint32_t(rows);
+  }
+  if (const char* c = std::getenv("LARCH_METAL_PL_TILE_ROWS")) {
+    char* end = nullptr;
+    const long rows = std::strtol(c, &end, 10);
+    if (end == c || *end || (rows != 0 && rows != 8 && rows != 16 && rows != 32 && rows != 64))
+      return vv_fail(LARCH_ERR_INVALID_ARG, "LARCH_METAL_PL_TILE_ROWS must be 0, 8, 16, 32 or 64");
+    f->pl_tile_rows = uint32_t(rows);
+  }
+  if (const char* c = std::getenv("LARCH_METAL_SPAN_SPLITS")) {
+    char* end = nullptr;
+    const long splits = std::strtol(c, &end, 10);
+    if (end == c || *end || splits < 0 || splits > ATTN_MAX_SPLITS)
+      return vv_fail(LARCH_ERR_INVALID_ARG, "LARCH_METAL_SPAN_SPLITS must be 0 to " + std::to_string(ATTN_MAX_SPLITS));
+    f->span_splits = uint32_t(splits);
   }
   return LARCH_OK;
 }
@@ -312,6 +406,16 @@ static uint32_t gpu_cores(id<MTLDevice> dev) {
                                                            kIORegistryIterateRecursively | kIORegistryIterateParents));
   IOObjectRelease(e);
   return [n isKindOfClass:NSNumber.class] ? [n unsignedIntValue] : 0;
+}
+
+// Splash's MoeCalibration::wideTileRoutes (KernelCalibration.hpp), which pl_tile reads: the routes an expert from
+// which a prompt call's staged expert passes take 64-row tiles. On an M5 Pro (Apple GPU family 10 but not 11, 16 to
+// 31 cores) 64 from 20 cores and 128 below; 0 (never) on every other GPU, the 10-core M5 included.
+static uint32_t pl_wide_routes(id<MTLDevice> dev) {
+  if (![dev supportsFamily:MTLGPUFamilyApple10] || [dev supportsFamily:MTLGPUFamily(MTLGPUFamilyApple10 + 1)])
+    return 0;
+  const uint32_t cores = gpu_cores(dev);
+  return cores < 16 || cores >= 32 ? 0 : cores < 20 ? 128 : 64;
 }
 
 // The suffix of a per-dtype kernel's name in ops.metal.
@@ -470,6 +574,11 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
         if (fed.moe_narrow) k.mmvq_id1n[t] = opt(std::string("vv_mmvq_id1n_") + dtype_name[t], 32 * MMVQ1_SG);
         k.moe_gu[t] = pipe(std::string("vv_moe_gu_") + dtype_name[t], 32 * MMVQ1_SG);
         if (fed.moe_narrow) k.moe_gu_n[t] = opt(std::string("vv_moe_gu_n_") + dtype_name[t], 32 * MMVQ1_SG);
+        if (fed.row_share) {
+          k.mmvq_id1s[t] = pipe(std::string("vv_mmvq_id1s_") + dtype_name[t], 32 * MMVQ1_SG);
+          if (fed.moe_narrow) k.mmvq_id1ns[t] = opt(std::string("vv_mmvq_id1ns_") + dtype_name[t], 32 * MMVQ1_SG);
+          k.mmvq1r[t] = pipe(std::string("vv_mmvq1r_") + dtype_name[t], 32 * MMVQ1_SG);
+        }
       }
       if (t == LARCH_NVFP4) k.mmvq_id1[t] = pipe("vv_mmvq_id1_nvfp4", 32 * MMVQ1_SG);
       // G1's best step (M5, 14 Nov): 32 inputs for the K-quants, 128 for Q8_0. All three row tiles or none, so a format
@@ -513,10 +622,12 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
     k.silu_mul = pipe("vv_silu_mul", 256);
     k.add = pipe("vv_add", 256);
     k.kv_write = pipe("vv_kv_write", 256);
+    k.kv_copy = pipe("vv_kv_copy", 256);
     k.sp_copy = pipe("vv_sp_copy", 256);
     k.sp_penalty = pipe("vv_sp_penalty", 256);
     k.attn = pipe("vv_attn", 32);
     k.attn_split = pipe("vv_attn_split", 32);
+    k.attn_split_tree = pipe("vv_attn_split_tree", 32);
     k.attn_split_reduce = pipe("vv_attn_split_reduce", 32);
     k.sp_part = pipe("vv_sp_part", SP_THREADS);
     k.sp_merge = pipe("vv_sp_merge", 32);  // sized from its pipeline, in whole simdgroups
@@ -582,19 +693,65 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
         from = lib;
       }
     }
+    // LARCH_METAL_MOE_STAGED_ROWS's passes and LARCH_METAL_EXPERT_PLANES's; each switch goes off where its passes
+    // cannot load.
+    if (@available(macOS 26.4, *)) {
+      if ((fed.moe_staged_rows || fed.expert_planes) && tensor_capable && !tensor_off) {
+        dispatch_data_t mpp = dispatch_data_create(larch_mpp_metallib, larch_mpp_metallib_len, nullptr, ^{});
+        from = [dev newLibraryWithData:mpp error:nil];
+        if (from) {
+          k.moe_st_group = opt("vv_pl_moe_group", 256);  // any whole simdgroups up to 1024
+          k.moe_st_gather = opt("vv_pl_moe_gather", 256);
+          if (fed.moe_staged_rows) {
+            k.moe_st_gu = opt("vv_nat_moe_st_gu_k1", 64);
+            k.moe_st_down = opt("vv_nat_moe_st_down_k1", 64);
+          }
+          if (fed.expert_planes) {
+            k.pl_st_gu[0] = opt("vv_pl_moe_st_gu_k1", 64);
+            k.pl_st_down[0] = opt("vv_pl_moe_st_down_k1", 64);
+            // The wider tiles' pairs (pl_tile; 64 rows only where its rule or LARCH_METAL_PL_TILE_ROWS can pick
+            // them): a pair that does not build (threadgroup memory) leaves its calls to the next smaller.
+            for (int i = 1; i < 4; ++i) {
+              if (i == 3 && !pl_wide_routes(dev) && fed.pl_tile_rows != 64) break;
+              const std::string m = "_m" + std::to_string(8 << i) + "_k1";
+              k.pl_st_gu[i] = opt("vv_pl_moe_st_gu" + m, 64);
+              k.pl_st_down[i] = opt("vv_pl_moe_st_down" + m, 64);
+              if (!k.pl_st_gu[i] || !k.pl_st_down[i]) k.pl_st_gu[i] = k.pl_st_down[i] = nil;
+            }
+          }
+        }
+        from = lib;
+        if (fed.expert_planes && k.moe_st_group && k.moe_st_gather && k.pl_st_gu[0] && k.pl_st_down[0]) {
+          k.pl_gu = opt("vv_pl_moe_gu_r2_k1", 64);  // planes.metal, in larch.metallib
+          k.pl_down = opt("vv_pl_moe_down_r2_k1", 64);
+        }
+      }
+    }
+    if (!k.moe_st_group || !k.moe_st_gather || !k.moe_st_gu || !k.moe_st_down)
+      fed.moe_staged_rows = 0;
+    if (!k.moe_st_group || !k.moe_st_gather || !k.pl_st_gu[0] || !k.pl_st_down[0] || !k.pl_gu || !k.pl_down) {
+      for (int i = 0; i < 4; ++i) k.pl_st_gu[i] = k.pl_st_down[i] = nil;
+      k.pl_gu = k.pl_down = nil;
+    }
     k.gdn_conv = pipe("vv_gdn_conv", 256);
     k.gdn = pipe("vv_gdn", 32 * GDN_SG);
     k.gdn1 = pipe("vv_gdn1", 32 * GDN_SG);
+    k.gdn_conv_tree = pipe("vv_gdn_conv_tree", 256);
+    k.gdn_tree = pipe("vv_gdn_tree", 32 * GDN_SG);
     for (int wide = 0; wide < 2 && fed.gdn_chunk; ++wide)
       k.gdn_chunk[wide] = opt("vv_gdn_chunk" + std::to_string(64 << wide), 32 * GDN_SG);
+    for (int wide = 0; wide < 2 && fed.gdn_few; ++wide)  // nil keeps vv_gdn1
+      k.gdn_few[wide] = opt("vv_gdn_few" + std::to_string(64 << wide), 32 * GDN_FEW_SG);
     for (int wide = 0; wide < 3 && tensor_capable && !tensor_off; ++wide)  // nil keeps vv_attn
       k.attn_flash[wide] = opt("vv_attn_flash" + std::to_string(64 << wide), ATTN_FLASH_SG * 32);
+    for (int wide = 0; wide < 3 && tensor_capable && !tensor_off && fed.span_attn; ++wide)  // nil keeps vv_attn_split
+      k.attn_span[wide] = opt("vv_attn_span" + std::to_string(64 << wide), ATTN_FLASH_SG * 32);
     for (int wide = 0; wide < 3 && fed.simd_kernels; ++wide)  // nil keeps vv_attn
       k.attn_flash_sg[wide] = opt("vv_attn_flash_sg" + std::to_string(64 << wide), ATTN_FLASH_SG * 32);
     if (st) return st;
     if (k.attn.threadExecutionWidth != 32 || k.attn_split.threadExecutionWidth != 32 ||
-        k.attn_split_reduce.threadExecutionWidth != 32 || k.qsa_split.threadExecutionWidth != 32 ||
-        k.qsa_located.threadExecutionWidth != 32)
+        k.attn_split_tree.threadExecutionWidth != 32 || k.attn_split_reduce.threadExecutionWidth != 32 ||
+        k.qsa_split.threadExecutionWidth != 32 || k.qsa_located.threadExecutionWidth != 32)
       return vv_fail(LARCH_ERR_UNSUPPORTED, "Metal: attention SIMD width is not 32");
 
     larch_device_props p = {};
@@ -613,6 +770,7 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
     p.runtime_version = p.driver_version = os_version();
     p.flags = LARCH_CAP_UNIFIED | LARCH_CAP_BF16;
     auto* d = new mtl_device{{vv_metal_ops()}, dev, p, k, tensor_forced, fed};
+    d->pl_wide_routes = pl_wide_routes(dev);
     d->resident = [dev newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:nil];
     // A lost device takes the fault path (D2, 6.4); any other failed timing keeps the simdgroup GEMM.
     const larch_status timed = tensor_timed && k.gemm_tensor ? pick_gemm(d) : LARCH_OK;
@@ -776,6 +934,14 @@ static void commit(mtl_stream* s) {
   s->in_cb = 0;
 }
 
+// LARCH_METAL_PROFILE_LOG: waits for the dispatch just committed alone and prints its GPU time (see feed).
+static void log_dispatch(mtl_stream* s, const char* name) {
+  if (!s->dev->fed.profile_log || !s->last) return;
+  [s->last waitUntilCompleted];
+  if (s->last.status != MTLCommandBufferStatusCompleted) return;
+  std::fprintf(stderr, "larch_disp,%s,%.2f\n", name, std::max(0.0, s->last.GPUEndTime - s->last.GPUStartTime) * 1e6);
+}
+
 // Commits the open command buffer, a deferred dequant included: another stream or the host sees the result.
 static void flush(mtl_stream* s) {
   settle(s);
@@ -857,6 +1023,7 @@ static void blit(mtl_stream* s, id<MTLBuffer> from, uint64_t from_off, id<MTLBuf
       r.seconds += std::max(0.0, cb.GPUEndTime - cb.GPUStartTime);
     }];
     commit(s);
+    log_dispatch(s, name.c_str());
   }
 }
 
@@ -986,6 +1153,25 @@ cpu::sizer sizer(larch_stream* vs) {
 
 void writable(const view& v) { need(!v.b->readonly, "an output is a read-only wrapped buffer"); }
 
+// The plane format (planes_abi.h) of a planes dtype (larch.h's LARCH_PL_*: planes_abi.h's tile-local planes of the
+// GGUF format's bytes), or PL_FORMATS for any other dtype.
+uint32_t pl_planes_of(larch_dtype t) {
+  switch (t) {
+    case LARCH_PL_Q3_K: return PL_Q3K;
+    case LARCH_PL_Q4_K: return PL_Q4K;
+    case LARCH_PL_Q5_K: return PL_Q5K;
+    case LARCH_PL_Q6_K: return PL_Q6K;
+    case LARCH_PL_Q8_0: return PL_Q80;
+    default: return PL_FORMATS;
+  }
+}
+
+// Refuses planes weights: only mmvq_id, fused_moe_gate_up and fused_moe_down read them (moe_planes), and the
+// per-dtype kernel tables run to LARCH_NVFP4.
+void native_weights(const view& w, const char* op) {
+  if (pl_planes_of(w.dtype) != PL_FORMATS) throw unsupported(std::string(op) + ": planes weights (experts only)");
+}
+
 struct arg {  // a kernel buffer argument: bytes [off, off + len) of buf, which the kernel writes unless ro
   id<MTLBuffer> buf;
   uint64_t off;
@@ -1066,8 +1252,18 @@ void encode(mtl_stream* s, id<MTLComputePipelineState> pso, std::initializer_lis
           r.calls += 1;
           r.seconds += std::max(0.0, cb.GPUEndTime - cb.GPUStartTime);
         }];
+        commit(s);
+        if (f.profile_log) {
+          std::string name;
+          {
+            std::lock_guard<std::mutex> g(profile_lock);
+            name = pipeline_names()[key];
+          }
+          log_dispatch(s, name.c_str());
+        }
+      } else {
+        commit(s);
       }
-      commit(s);
     } else if (f.commit && s->in_cb >= (s->committed_early ? commit_every : first_commit)) {
       commit(s);
       s->committed_early = true;
@@ -1136,6 +1332,7 @@ larch_status embed(larch_stream* vs, const larch_tensor* table, const larch_tens
   return run("embed", [&] {
     const auto checked = cpu::check_embed(sizer(vs), table, ids_i32, out_f32);
     const view t = checked.table, ids = checked.ids, o = checked.out;
+    native_weights(t, "embed");
     writable(o);
     const int64_t per_thread = cpu::is_quant(t.dtype) ? 32 : 1;
     each(static_cast<mtl_stream*>(vs), ks(vs).embed[t.dtype], {input(t), input(ids), at(o)},
@@ -1285,6 +1482,17 @@ larch_status attn_full(larch_stream* vs, const larch_tensor* q, const larch_tens
   });
 }
 
+// vv_mmvq1_* at x's rows (w's format has one), each row on its own: a threadgroup a row of each column group, or
+// under LARCH_METAL_ROW_SHARE from 2 rows, vv_mmvq1r_*'s simdgroups each run their columns for every row.
+static void mmvq1_each_row(mtl_stream* s, const view& w, const view& x, const view& b, const view& o) {
+  const mm_args a{x.rs, w.rs, o.rs, b.rs, u32(x.rows), u32(w.rows), u32(w.cols), b.b ? 1u : 0u,
+                  o.dtype == LARCH_F32 ? 1u : 0u, 1.0f, 0.0f, 0};
+  const int64_t cols = MMVQ1_SG * MMVQ1_NR, col_groups = (w.rows + cols - 1) / cols;
+  const id<MTLComputePipelineState> rows = x.rows >= 2 ? s->dev->k.mmvq1r[w.dtype] : nil;
+  groups(s, rows ? rows : s->dev->k.mmvq1[w.dtype], {input(w), input(x), input_or(b, at(w)), at(o)}, a,
+         rows ? col_groups : col_groups * x.rows, 32 * MMVQ1_SG);
+}
+
 // mmvq's dispatch on checked views.
 void mmvq_rows(larch_stream* vs, const view& w, const view& x, const view& b, const view& o) {
   const mm_args a{x.rs, w.rs, o.rs, b.rs, u32(x.rows), u32(w.rows), u32(w.cols), b.b ? 1u : 0u,
@@ -1301,9 +1509,7 @@ void mmvq_rows(larch_stream* vs, const view& w, const view& x, const view& b, co
     return;
   }
   if (x.rows == 1 && ks(vs).mmvq1[w.dtype]) {  // m1 decode 24.6 to 26.0 tok/s (M5, 10 Oct)
-    const int64_t cols = MMVQ1_SG * MMVQ1_NR;
-    groups(stream, ks(vs).mmvq1[w.dtype], {input(w), input(x), input_or(b, at(w)), at(o)}, a, (w.rows + cols - 1) / cols,
-           32 * MMVQ1_SG);
+    mmvq1_each_row(stream, w, x, b, o);
     return;
   }
   // The K-quants from 3 rows (Q3_K from 2): the few-row MMA kernel beat the others at every m1 shape and row count
@@ -1340,6 +1546,7 @@ larch_status mmvq(larch_stream* vs, const larch_tensor* w_quant, const larch_ten
                    const larch_tensor* bias_or_null, const larch_tensor* out) {
   return run("mmvq", [&] {
     const auto checked = cpu::check_mmvq(sizer(vs), w_quant, x_f16, bias_or_null, out);
+    native_weights(checked.b_t, "mmvq");
     writable(checked.c);
     static_cast<mtl_stream*>(vs)->check = false;
     mmvq_rows(vs, checked.b_t, checked.a, checked.bias, checked.c);
@@ -1351,20 +1558,31 @@ larch_status mmvq(larch_stream* vs, const larch_tensor* w_quant, const larch_ten
 // check steps), which keeps guessed output exact within that mode. A format or shape the tile does not take (Q4_0,
 // Q5_0, k not a multiple of ST_UNIT, a Q4_K or Q5_K w or any x off 16-byte alignment) runs one-row mmvq row by row,
 // which is row-independent too. UNSUPPORTED without the tile (no Apple GPU family 10), so the engine drops drafters.
+// With LARCH_METAL_VERIFY_ONE_ROW=1 every row takes one-row mmvq, the kernel a drafter-off decode's row takes: the
+// formats with vv_mmvq1_* all rows in one call, the others a call a row. Then no tile is needed.
 larch_status mmvq_verify(larch_stream* vs, const larch_tensor* w_quant, const larch_tensor* x_f16,
                           const larch_tensor* bias_or_null, const larch_tensor* out) {
   return run("mmvq_verify", [&] {
     const auto checked = cpu::check_mmvq_verify(sizer(vs), w_quant, x_f16, bias_or_null, out);
     const view w = checked.b_t, x = checked.a, o = checked.c, b = checked.bias;
+    native_weights(w, "mmvq_verify");
     writable(o);
-    // Every family-10 device builds every format's tile; Q4_K stands for them.
-    if (!ks(vs).mmvq_st[0][LARCH_Q4_K]) throw unsupported("no staged tile (Apple GPU family 10 and the tensor API)");
     auto* s = static_cast<mtl_stream*>(vs);
+    const bool one_row = s->dev->fed.verify_one_row;
+    // Every family-10 device builds every format's tile; Q4_K stands for them.
+    if (!one_row && !ks(vs).mmvq_st[0][LARCH_Q4_K])
+      throw unsupported("no staged tile (Apple GPU family 10 and the tensor API)");
     s->check = true;
     if (!x.rows) return;
+    // Q8_0's vv_mmvq1_q8_0 (llama.cpp's layout, from dev) runs one row a call, not mmvq1_each_row's grid: its rows
+    // take the loop below, each on mmvq_rows' one-row Q8_0 route, so each row's bits are a one-row decode's.
+    if (one_row && ks(vs).mmvq1[w.dtype] && w.dtype != LARCH_Q8_0) {
+      mmvq1_each_row(s, w, x, b, o);
+      return;
+    }
     const id<MTLComputePipelineState> tile = ks(vs).mmvq_st[x.rows > 16 ? 2 : x.rows > 8][w.dtype];
     const bool wide_loads = w.dtype == LARCH_Q4_K || w.dtype == LARCH_Q5_K;  // uint4 loads of each block
-    if (!tile || w.cols % ST_UNIT || (wide_loads && w.off % 16) || x.off % 16) {
+    if (one_row || !tile || w.cols % ST_UNIT || (wide_loads && w.off % 16) || x.off % 16) {
       for (int64_t r = 0; r < x.rows; ++r) {
         view xr = x, orow = o;
         xr.rows = orow.rows = 1;
@@ -1453,6 +1671,199 @@ static void pair_hist(mtl_stream* s, const arg& ids, uint64_t rs, uint32_t rows,
   commit(s);
 }
 
+// The stream's moe_scratch, grown to at least `bytes` (work queued with the old one keeps it alive).
+id<MTLBuffer> moe_scratch(mtl_stream* s, uint64_t bytes) {
+  if (s->moe_scratch.length < bytes) {
+    if (bytes > s->dev->dev.maxBufferLength) throw std::bad_alloc();  // the validation layer aborts past it
+    s->moe_scratch = [s->dev->dev newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+    if (!s->moe_scratch) throw std::bad_alloc();
+  }
+  return s->moe_scratch;
+}
+
+// The plane format (planes_abi.h) of a dtype the staged passes decode, or PL_FORMATS.
+uint32_t pl_format_of(larch_dtype t) {
+  switch (t) {
+    case LARCH_Q3_K: return PL_Q3K;
+    case LARCH_Q4_K: return PL_Q4K;
+    case LARCH_Q5_K: return PL_Q5K;
+    case LARCH_Q6_K: return PL_Q6K;
+    case LARCH_Q8_0: return PL_Q80;
+    default: return PL_FORMATS;
+  }
+}
+
+// Whether LARCH_METAL_MOE_STAGED_ROWS's passes take mmvq_id's call of w (no bias) on x and ids into o: its rows (up
+// to 32, an engine check step's call), a format they decode, k whole gathers of 256 inputs, n whole down tiles of
+// 64 columns, at most PL_GROUP_MAX_PAIRS routes and 512 experts, and the layouts they address: dense ids, x rows on
+// 16 bytes (dense per slot), o's routes dense unless weighted, and Q4_K and Q5_K on 16 bytes (their blocks load 16
+// bytes at a time).
+bool staged_fits(const mtl_stream* s, const view& w, const view& x, const view& ids, const view& o, bool weighted) {
+  const uint32_t from = s->dev->fed.moe_staged_rows;
+  const int64_t slots = ids.cols, n = o.shape[o.ndim - 1], k = w.cols;
+  const uint64_t elem = o.dtype == LARCH_F32 ? 4 : 2;
+  const bool wide = w.dtype == LARCH_Q4_K || w.dtype == LARCH_Q5_K;
+  return from && x.rows >= int64_t(from) && x.rows <= 32 && pl_format_of(w.dtype) != PL_FORMATS && k % 256 == 0 &&
+         n % 64 == 0 && x.rows * slots <= int64_t(PL_GROUP_MAX_PAIRS) && w.rows / n <= MOE_ROUTE_MAX &&
+         ids.rs == uint64_t(slots) * 4 && x.off % 16 == 0 && x.rs % 16 == 0 &&
+         (x.ndim == 2 || x.rs == uint64_t(slots * k) * 2) && (weighted || o.rs == uint64_t(slots * n) * elem) &&
+         !(wide && w.off % 16);
+}
+
+// The staged planes passes' tile for a call of `rows` rows and `pairs` routes over `experts`, as Splash's selectMoe
+// picks its expert tiles: 9 to 16 rows (a check step's) take 16-row tiles, an expert taking at most a route a row, so
+// each expert's routes are one tile and its weights read once (8-row tiles read them again for each further 8); at
+// most a route an expert, 8; routes averaging the device's wide-tile routes an expert or more (pl_wide_routes: an M5
+// Pro's long prompt chunks), 64; else 32. LARCH_METAL_PL_TILE_ROWS forces a size; one whose passes did not build takes
+// the next smaller. The index i of kernels::pl_st_gu, tiles of 8 << i rows.
+int pl_tile(const mtl_stream* s, int64_t rows, int64_t pairs, int64_t experts) {
+  const mtl_device* d = s->dev;
+  const int64_t wide = d->pl_wide_routes;
+  const uint32_t want = d->fed.pl_tile_rows             ? d->fed.pl_tile_rows
+                        : rows > 8 && rows <= 16          ? 16u
+                        : pairs <= experts                ? 8u
+                        : wide && pairs >= wide * experts ? 64u
+                                                          : 32u;
+  int i = want == 64 ? 3 : want == 32 ? 2 : want == 16 ? 1 : 0;
+  while (i > 0 && !d->k.pl_st_gu[i]) --i;
+  return i;
+}
+
+// LARCH_METAL_MOE_STAGED_ROWS's passes on a call staged_fits takes, u up's weights for fused_moe_gate_up's activation
+// (else null): vv_pl_moe_group cuts each expert's (row, slot) routes into tiles of up to 8 (planes weights: pl_tile's
+// rows), vv_pl_moe_gather copies the tiles' x rows into grouped order (tile rows past the last, of which a last tile's
+// matmul reads up to tile rows - 1), then the gate/up pass stores each route's activation, or the down pass its sums,
+// at the route's row of o (f16 or f32 as o is). The passes' grids hold pl_max_tiles tiles, not `pairs`, so a prompt
+// chunk's passes launch no thousands of empty threadgroups. Weighted
+// (wt), the down pass's f32 sums go to scratch [pairs, n] and vv_moe_reduce adds them by weight in ascending slot
+// order (a: mmvq_id's arguments), as ROW_SHARE's weighted route does.
+// One K partition: the 2-partition passes asked 33,792 bytes of threadgroup memory on the M5 (limit 32,768), and
+// Splash measured them 0-8% apart (gguf-moe partitions). Planes weights (moe_planes) take the planes passes, args'
+// plane1 and meta pl_layout's tile-relative offsets; GGUF rows the native passes, plane1 their row bytes.
+void moe_staged(mtl_stream* s, const view& w, const view* u, const view& x, const view& ids, const view& wt,
+                const view& o, const id_args& a) {
+  writable(o);
+  const kernels& kk = s->dev->k;
+  const bool weighted = wt.b != nullptr;
+  const int64_t slots = ids.cols, n = o.shape[o.ndim - 1], k = w.cols, pairs = x.rows * slots, experts = w.rows / n;
+  const bool planes = pl_planes_of(w.dtype) != PL_FORMATS;
+  const int tile = planes ? pl_tile(s, x.rows, pairs, experts) : 0;
+  const uint32_t tile_rows = 8u << tile, max_tiles = pl_max_tiles(u32(pairs), u32(experts), tile_rows);
+  const uint64_t tiles = uint64_t(pairs) * sizeof(pl_moe_tile), routes = (uint64_t(pairs) * 4 + 15) / 16 * 16,
+                 grouped = (uint64_t(pairs) + tile_rows) * uint64_t(k) * 2,
+                 sums = weighted ? uint64_t(pairs * n) * 4 : 0;
+  id<MTLBuffer> scratch = moe_scratch(s, tiles + routes + grouped + sums);
+  const arg tl{scratch, 0, tiles}, rt{scratch, tiles, routes}, xg{scratch, tiles + routes, grouped},
+      part{scratch, tiles + routes + grouped, sums};
+  groups(s, kk.moe_st_group, {input(ids), tl, rt}, pl_group_args{u32(pairs), u32(experts), tile_rows, 2}, 1, 256);
+  pl_moe_args p = {};
+  p.x_rs = x.ndim == 3 ? uint64_t(k) * 2 : x.rs;  // x per slot: route r slots + j is x's row r slots + j
+  p.k = u32(k);
+  p.slots = x.ndim == 3 ? 1u : u32(slots);
+  p.tiles = max_tiles;
+  groups(s, kk.moe_st_gather, {input(x), input(tl), input(rt), xg}, p, max_tiles, 256, k / 256);
+  p.out_rs = uint64_t(n) * ((weighted || o.dtype == LARCH_F32) ? 4 : 2);
+  p.n = u32(n);
+  p.fmt = planes ? pl_planes_of(w.dtype) : pl_format_of(w.dtype);
+  p.slots = u32(slots);
+  p.weighted = (!weighted && o.dtype == LARCH_F16) ? 2u : 0u;  // the down pass's f16 store
+  p.plane1 = w.rs;  // the GGUF rows' bytes (planes_abi.h's native note)
+  if (planes) {
+    const pl_offsets l = pl_layout(p.fmt, uint64_t(w.rows), uint64_t(k));
+    p.plane1 = l.plane1, p.meta = l.meta;
+  }
+  if (u) {
+    p.up_plane1 = u->rs;
+    if (planes) {
+      const pl_offsets l = pl_layout(p.fmt, uint64_t(u->rows), uint64_t(k));
+      p.up_plane1 = l.plane1, p.up_meta = l.meta;
+    }
+    groups(s, planes ? kk.pl_st_gu[tile] : kk.moe_st_gu,
+           {input(xg), input(w), input(*u), input(tl), input(rt), at(o)}, p, n / 32, 64, max_tiles);
+    return;
+  }
+  groups(s, planes ? kk.pl_st_down[tile] : kk.moe_st_down,
+         {input(xg), input(w), input(tl), input(rt), weighted ? part : at(o)}, p, n / 64, 64, max_tiles);
+  if (weighted) each(s, kk.moe_reduce, {input(part), input(wt), at(o)}, a, n, x.rows);
+}
+
+// `rows` rows of v from row r0 (its first dimension's).
+view rows_of(const view& v, int64_t r0, int64_t rows) {
+  view r = v;
+  r.off += uint64_t(r0) * v.rs;
+  r.rows = r.shape[0] = rows;
+  return r;
+}
+
+// LARCH_METAL_EXPERT_PLANES: mmvq_id's call (u null, no bias) or fused_moe_gate_up's (u up's weights, the same planes
+// dtype) on planes weights, which no other kernel reads, so a call the passes cannot take is UNSUPPORTED (the loader
+// converts only experts of k whole 256-input gathers, n whole 64-row tiles and at most 512 experts). Calls of 1 or 2
+// rows take the column passes (vv_pl_moe_gu_r2_k1, vv_pl_moe_down_r2_k1: each expert's routes in tiles of 2 that read
+// its weights once, then vv_moe_reduce when weighted), the planes path metal_perf pl-id timed there (7 Dec, M5, q36
+// shapes: ~150 us a layer at 1 row and 1.3-1.5x today's at 2, against ~87 us on today's per-pair GGUF kernels); a
+// down pass reads x a route a row, so mmvq_id on one x row a row of several slots takes the staged passes, whose
+// tiles of at most 2 routes run that column tile too. 3 rows or more take the staged passes (moe_staged) as Splash
+// runs its check rows and prompt chunks, on pl_tile's tiles, in calls of at most PL_GROUP_MAX_PAIRS routes, the
+// grouping's cap (a q36 chunk of 1024 rows in one). On 8-row tiles in calls of 1024 routes, q36's prompt steps ran
+// 16-21% slower than on the GGUF kernels (M5), each expert's weights read once per 8 of a call's routes
+// (LARCH_METAL_PL_TILE_ROWS=8 keeps those tiles, in the larger calls). ponytail: Splash's int8 prefill passes are not
+// ported; port them if a prompt step still loses to the GGUF kernels.
+void moe_planes(mtl_stream* s, const view& w, const view* u, const view& x, const view& ids, const view& wt,
+                const view& o, const id_args& a) {
+  const kernels& kk = s->dev->k;
+  if (!kk.pl_st_gu[0])
+    throw unsupported("planes weights need LARCH_METAL_EXPERT_PLANES=1, macOS 26.4, Apple GPU family 10 and the "
+                      "tensor API");
+  writable(o);
+  const bool weighted = wt.b != nullptr;
+  const int64_t slots = ids.cols, n = o.shape[o.ndim - 1], k = w.cols;
+  const uint64_t elem = o.dtype == LARCH_F32 ? 4 : 2;
+  const uint32_t fmt = pl_planes_of(w.dtype);
+  // staged_fits' layouts, and the planes' 16-byte parts from a 16-byte w.
+  if (n <= 0 || k % 256 || n % 64 || w.rows % n || w.rows / n > MOE_ROUTE_MAX || slots > int64_t(PL_GROUP_MAX_PAIRS) ||
+      ids.rs != uint64_t(slots) * 4 || x.off % 16 || x.rs % 16 || (x.ndim == 3 && x.rs != uint64_t(slots * k) * 2) ||
+      (!weighted && o.rs != uint64_t(slots * n) * elem) || w.off % 16 ||
+      (u && (u->dtype != w.dtype || u->rows != w.rows || u->off % 16)))
+    throw unsupported("planes experts: a shape or layout the planes passes do not take");
+  if (!x.rows) return;
+  if (x.rows <= 2 && x.rows * slots <= int64_t(PL_GROUP_MAX_PAIRS) && (u || x.ndim == 3 || slots == 1)) {
+    const int64_t pairs = x.rows * slots;
+    const uint64_t tiles = uint64_t(pairs) * sizeof(pl_moe_tile), routes = (uint64_t(pairs) * 4 + 15) / 16 * 16,
+                   sums = weighted ? uint64_t(pairs * n) * 4 : 0;
+    id<MTLBuffer> scratch = moe_scratch(s, tiles + routes + sums);
+    const arg tl{scratch, 0, tiles}, rt{scratch, tiles, routes}, part{scratch, tiles + routes, sums};
+    groups(s, kk.moe_st_group, {input(ids), tl, rt}, pl_group_args{u32(pairs), u32(w.rows / n), 2, 2}, 1, 256);
+    pl_moe_args p = {};
+    p.x_rs = x.ndim == 3 ? uint64_t(k) * 2 : x.rs;  // the gate/up pass reads row route / slots, the down pass route
+    p.out_rs = uint64_t(n) * ((weighted || o.dtype == LARCH_F32) ? 4 : 2);
+    p.n = u32(n);
+    p.k = u32(k);
+    p.fmt = fmt;
+    p.slots = x.ndim == 3 ? 1u : u32(slots);
+    p.tiles = u32(pairs);
+    p.weighted = (!weighted && o.dtype == LARCH_F16) ? 2u : 0u;  // the down pass's f16 store
+    const pl_offsets lw = pl_layout(fmt, uint64_t(w.rows), uint64_t(k));
+    p.plane1 = lw.plane1, p.meta = lw.meta;
+    if (u) {
+      const pl_offsets lu = pl_layout(fmt, uint64_t(u->rows), uint64_t(k));
+      p.up_plane1 = lu.plane1, p.up_meta = lu.meta;
+      groups(s, kk.pl_gu, {input(x), input(w), input(*u), input(tl), input(rt), at(o)}, p, n / 32, 64, pairs);
+      return;
+    }
+    groups(s, kk.pl_down, {input(x), input(w), input(tl), input(rt), weighted ? part : at(o)}, p, n / 64, 64, pairs);
+    if (weighted) each(s, kk.moe_reduce, {input(part), input(wt), at(o)}, a, n, x.rows);
+    return;
+  }
+  const int64_t per = int64_t(PL_GROUP_MAX_PAIRS) / slots;
+  for (int64_t r0 = 0; r0 < x.rows; r0 += per) {
+    const int64_t r = std::min(per, x.rows - r0);
+    id_args ar = a;
+    ar.rows = u32(r);
+    moe_staged(s, w, u, rows_of(x, r0, r), rows_of(ids, r0, r), weighted ? rows_of(wt, r0, r) : wt,
+               rows_of(o, r0, r), ar);
+  }
+}
+
 // mmvq_id_mixed's places for mmvq_id's kernels (id_run): w spans w_hot's rows through w_cold's, ids are
 // vv_moe_remap's (ids_rs apart), split and cold are id_args'. experts (the table's) picks the kernels as mmvq_id
 // picks them on one tensor of that many experts; places (hot slots plus cold ones) sizes the grouped kernels' lists.
@@ -1482,9 +1893,22 @@ static void id_run(larch_stream* vs, const cpu::mmvq_id_checked& c, const id_mix
                   o.dtype == LARCH_F32 ? 1u : 0u, weighted ? 1u : 0u, u32(places), u32(x.rows),
                   m ? m->cold : 0, m ? m->split : 0u, 0u};
   mtl_stream* s = static_cast<mtl_stream*>(vs);
+  if (pl_planes_of(w.dtype) != PL_FORMATS) {  // LARCH_METAL_EXPERT_PLANES
+    // ponytail: planes on the expert store (a planes load is whole-resident, and dispatch refuses mmvq_id_mixed on
+    // planes); give moe_planes the store's places (expert_at) if planes and the store must meet.
+    if (m) throw unsupported("mmvq_id_mixed: planes weights on the expert store");
+    if (b.b) throw unsupported("mmvq_id: planes weights with a bias");
+    moe_planes(s, w, nullptr, x, ids, wt, o, a);
+    return;
+  }
+  // The staged passes address mmvq_id's one tensor; mmvq_id_mixed's store tables keep the routes below.
+  if (!m && !b.b && staged_fits(s, w, x, ids, o, weighted)) {  // LARCH_METAL_MOE_STAGED_ROWS
+    moe_staged(s, w, nullptr, x, ids, wt, o, a);
+    return;
+  }
   // ponytail: grouped only up to k = 1024 MOE_GROUP_T (qwen3moe's 2048); raise MOE_GROUP_T when a model's k does.
-  // Drafter mode runs per pair at any row count, 1-row decode included, so a row's bits never depend on the rows
-  // beside it (the engine's check steps send up to 32 rows a call).
+  // Drafter mode runs per pair at any other row count, 1-row decode included, so a row's bits never depend on the
+  // rows beside it (the engine's check steps send up to 32 rows a call).
   // The tiles walk k in steps (any width). Q3_K and Q6_K blocks of 64 pairs an expert take the 64 x 32 tile, and
   // without it fall to the simdgroup tile or mmvq_id_grouped below, so they count only with one of those two.
   const bool tall_fmt = w.dtype == LARCH_Q3_K || w.dtype == LARCH_Q6_K;
@@ -1497,6 +1921,29 @@ static void id_run(larch_stream* vs, const cpu::mmvq_id_checked& c, const id_mix
                     std::to_string(w.cols) + ", " + std::to_string(x.rows) + " rows");
     id<MTLComputePipelineState> narrow = w.cols < 1024 ? ks(vs).mmvq_id1n[w.dtype] : nil;
     const int64_t cols = MMVQ1_SG * (narrow ? MMVQ1N_C : MMVQ1_NR);
+    // LARCH_METAL_ROW_SHARE: the kernel just below with the pairs of an expert in one threadgroup, grid row = pair.
+    // Weighted, each pair's f32 sums (with the bias, as the weighted kernel's v) go to scratch [pairs, n], and
+    // vv_moe_reduce adds them by weight in ascending slot order from 0, the weighted kernel's sum. Mixed, the pairs
+    // share by place (vv_moe_remap's ids), which expert_at reads as the per-pair kernel does.
+    if (id<MTLComputePipelineState> share =
+            x.rows < 2 ? nil : narrow ? ks(vs).mmvq_id1ns[w.dtype] : ks(vs).mmvq_id1s[w.dtype]) {
+      if (!weighted) {
+        groups(s, share, {wa, input(x), ida, input_or(b, at(w)), input_or(wt, at(w)), at(o)}, a,
+               (n + cols - 1) / cols, 32 * MMVQ1_SG, pairs);
+        return;
+      }
+      const uint64_t bytes = (uint64_t(pairs * n) * 4 + 15) / 16 * 16;
+      const arg part{moe_scratch(s, bytes), 0, bytes};
+      id_args ap = a;
+      ap.out_rs = uint64_t(slots * n) * 4;
+      ap.out_slot_rs = uint64_t(n) * 4;
+      ap.out_f32 = 1;
+      ap.weighted = 0;
+      groups(s, share, {wa, input(x), ida, input_or(b, at(w)), input(wt), part}, ap, (n + cols - 1) / cols,
+             32 * MMVQ1_SG, pairs);
+      each(s, ks(vs).moe_reduce, {input(part), input(wt), at(o)}, a, n, x.rows);
+      return;
+    }
     if (id<MTLComputePipelineState> one = narrow ? narrow : ks(vs).mmvq_id1[w.dtype])
       groups(s, one, {wa, input(x), ida, input_or(b, at(w)), input_or(wt, at(w)), at(o)}, a, (n + cols - 1) / cols,
              32 * MMVQ1_SG, weighted ? x.rows : pairs);
@@ -1525,11 +1972,7 @@ static void id_run(larch_stream* vs, const cpu::mmvq_id_checked& c, const id_mix
   const uint64_t lists = (uint64_t(places + 1 + pairs_max) * 4 + 15) / 16 * 16;
   const uint64_t parts = weighted ? (uint64_t(pairs_max * n) * 4 + 15) / 16 * 16 : 0;
   const uint64_t bytes = lists + parts + (gathered ? uint64_t(pairs_max * kp) * 2 : 0);
-  if (s->moe_scratch.length < bytes) {  // work queued with the old one keeps it alive
-    if (bytes > s->dev->dev.maxBufferLength) throw std::bad_alloc();  // the validation layer aborts past it
-    s->moe_scratch = [s->dev->dev newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
-    if (!s->moe_scratch) throw std::bad_alloc();
-  }
+  moe_scratch(s, bytes);
   const arg lst{s->moe_scratch, 0, lists}, part{s->moe_scratch, lists, parts}, xsort{s->moe_scratch, lists + parts};
   for (int64_t r0 = 0; r0 < x.rows; r0 += block) {
     const int64_t r = std::min(block, x.rows - r0);
@@ -1788,6 +2231,7 @@ larch_status dequant(larch_stream* vs, const larch_tensor* w_quant, const larch_
   return run("dequant", [&] {
     const auto checked = cpu::check_dequant(sizer(vs), w_quant, out_f16);
     const view w = checked.w, o = checked.out;
+    native_weights(w, "dequant");
     writable(o);
     const arg wa = at(w), oa = at(o);
     auto* s = static_cast<mtl_stream*>(vs);
@@ -1972,7 +2416,7 @@ gdn_args gdn_arguments(const cpu::gdn_checked& c, const larch_gdn_state* state, 
              slots = c.slots, lens = c.lens, snaps = c.snaps;
   return {in.rs, out.rs, w.rs, al.rs, be.rs, dt.rs, av.rs, slots.rs, lens.rs, snaps.rs, st.rs, u32(slots.rows),
           u32(in.cols), state->kernel, state->k_heads, state->v_heads, state->head_dim, snaps.b ? 1u : 0u, eps,
-          1.0f / sqrtf(float(state->head_dim))};
+          1.0f / sqrtf(float(state->head_dim)), 0, 0, 0};
 }
 
 larch_status gdn_conv(larch_stream* vs, const larch_tensor* x, const larch_tensor* w, const larch_gdn_state* state,
@@ -2009,8 +2453,21 @@ larch_status gdn(larch_stream* vs, const larch_tensor* qkv, const larch_tensor* 
     // ponytail: by the call's average rows a sequence, so a prefill batched with many decodes walks rows one
     // simdgroup a row; split the call by sequence length when mixed batches show gdn in a profile.
     const bool few = in.rows <= GDN_WIDE_ROWS * slots.rows, wide = few && s->dev->fed.gdn_wide;
-    id<MTLComputePipelineState> chunk =
-        few || (state->head_dim != 64 && state->head_dim != 128) ? nil : ks(vs).gdn_chunk[state->head_dim / 128];
+    const bool hd64_128 = state->head_dim == 64 || state->head_dim == 128;
+    // Check steps: vv_gdn_few, a threadgroup a v head (split GDN_FEW_SPLIT ways) and sequence; a sequence of other
+    // lengths in the same call takes its rows in chunks. One row a sequence keeps vv_gdn1, faster there.
+    if (id<MTLComputePipelineState> few_rows =
+            in.rows > slots.rows && in.rows <= GDN_FEW_MAX * slots.rows && hd64_128
+                ? ks(vs).gdn_few[state->head_dim / 128]
+                : nil) {
+      encode(s, few_rows,
+             {input(in), input(al), input(be), input(dt), input(av), at(st), input(slots), input(lens),
+              input_or(snaps, at(lens)), at(o)},
+             gdn_arguments(c, state, eps), MTLSizeMake(GDN_FEW_SPLIT, state->v_heads, NSUInteger(slots.rows)),
+             MTLSizeMake(32, GDN_FEW_SG, 1), false);
+      return;
+    }
+    id<MTLComputePipelineState> chunk = few || !hd64_128 ? nil : ks(vs).gdn_chunk[state->head_dim / 128];
     const uint32_t rows_per_group = (chunk ? 8 : wide ? 1 : GDN_ROWS) * GDN_SG;
     encode(s, chunk ? chunk : wide ? ks(vs).gdn1 : ks(vs).gdn,
            {input(in), input(al), input(be), input(dt), input(av), at(st), input(slots), input(lens),
@@ -2018,6 +2475,87 @@ larch_status gdn(larch_stream* vs, const larch_tensor* qkv, const larch_tensor* 
            gdn_arguments(c, state, eps),
            MTLSizeMake((state->head_dim + rows_per_group - 1) / rows_per_group, state->v_heads, NSUInteger(slots.rows)),
            MTLSizeMake(32, GDN_SG, 1), false);
+  });
+}
+
+// The tree entries' parents and keeps in their kernels' arguments (keeps optional: none keeps no row).
+gdn_args tree_arguments(gdn_args args, const cpu::gdn_tree_checked& t) {
+  const view par = t.parents, keeps = t.keeps;
+  args.parents_rs = par.rs;
+  args.keeps_rs = keeps.rs;
+  args.has_keeps = keeps.b ? 1u : 0u;
+  return args;
+}
+
+// vv_gdn_conv_tree: gdn_conv's threads, each walking its sequence's tree.
+larch_status gdn_conv_tree(larch_stream* vs, const larch_tensor* x, const larch_tensor* w, const larch_gdn_state* state,
+                            const larch_tensor* slots_i32, const larch_tensor* q_lens_i32,
+                            const larch_tensor* parents_i32, const larch_tensor* keeps_i32_or_null,
+                            const larch_tensor* out) {
+  return run("gdn_conv_tree", [&] {
+    const cpu::gdn_checked c = cpu::check_gdn_conv(sizer(vs), x, w, state, slots_i32, q_lens_i32, nullptr, out);
+    const cpu::gdn_tree_checked t = cpu::check_gdn_tree(sizer(vs), c, parents_i32, keeps_i32_or_null);
+    const view xv = c.in, wv = c.w, o = c.out, st = c.state, slots = c.slots, lens = c.lens, par = t.parents,
+               keeps = t.keeps;
+    writable(o);
+    writable(st);
+    if (state->kernel > GDN_MAX_TAPS)
+      throw unsupported("gdn_conv_tree: a conv kernel wider than " + std::to_string(GDN_MAX_TAPS));
+    each(static_cast<mtl_stream*>(vs), ks(vs).gdn_conv_tree,
+         {input(xv), input(wv), at(st), input(slots), input(lens), input_or(keeps, at(lens)), at(o), input(par)},
+         tree_arguments(gdn_arguments(c, state, 0.0f), t), xv.cols, slots.rows);
+  });
+}
+
+// One simdgroup a state row (vv_gdn1's layout, R = 1), whatever the rows: a branch's rows alone (at most 32 a sequence,
+// larch.h's tree mask) run on vv_gdn1, and a row's math is vv_gdn's at every R; the slot's state kept beside the live
+// one (m0) fits at one row.
+larch_status gdn_tree(larch_stream* vs, const larch_tensor* qkv, const larch_tensor* alpha, const larch_tensor* beta,
+                       const larch_tensor* dt_bias, const larch_tensor* a_log, float eps, const larch_gdn_state* state,
+                       const larch_tensor* slots_i32, const larch_tensor* q_lens_i32, const larch_tensor* parents_i32,
+                       const larch_tensor* keeps_i32_or_null, const larch_tensor* out) {
+  return run("gdn_tree", [&] {
+    const cpu::gdn_checked c = cpu::check_gdn(sizer(vs), qkv, alpha, beta, dt_bias, a_log, eps, state, slots_i32,
+                                              q_lens_i32, nullptr, out);
+    const cpu::gdn_tree_checked t = cpu::check_gdn_tree(sizer(vs), c, parents_i32, keeps_i32_or_null);
+    const view in = c.in, al = c.alpha, be = c.beta, dt = c.dt_bias, av = c.a, o = c.out, st = c.state,
+               slots = c.slots, lens = c.lens, par = t.parents, keeps = t.keeps;
+    writable(o);
+    writable(st);
+    if (state->head_dim % 32 || state->head_dim > GDN_MAX_HD)
+      throw unsupported("gdn_tree: head_dim not a multiple of 32 up to 256");
+    encode(static_cast<mtl_stream*>(vs), ks(vs).gdn_tree,
+           {input(in), input(al), input(be), input(dt), input(av), at(st), input(slots), input(lens),
+            input_or(keeps, at(lens)), at(o), input(par)},
+           tree_arguments(gdn_arguments(c, state, eps), t),
+           MTLSizeMake((state->head_dim + GDN_SG - 1) / GDN_SG, state->v_heads, NSUInteger(slots.rows)),
+           MTLSizeMake(32, GDN_SG, 1), false);
+  });
+}
+
+// Every layer's K and V of each slot pair in one dispatch: z is the layer and K or V.
+larch_status kv_copy(larch_stream* vs, const larch_tensor* from_i32, const larch_tensor* to_i32,
+                      const larch_kv_pool* pool) {
+  return run("kv_copy", [&] {
+    const cpu::kv_copy_checked checked = cpu::check_kv_copy(sizer(vs), from_i32, to_i32, pool);
+    const view from = checked.from, to = checked.to;
+    // Layers 0 and 1 (or 0 twice) give the layer stride; the checks above already took the pool's geometry.
+    larch_kv_pool first = *pool, second = *pool;
+    first.layer = 0;
+    second.layer = pool->n_layers > 1 ? 1 : 0;
+    const cpu::kv_copy_checked l0 = cpu::check_kv_copy(sizer(vs), from_i32, to_i32, &first),
+                               l1 = cpu::check_kv_copy(sizer(vs), from_i32, to_i32, &second);
+    const view pk = l0.pool_k, pv = l0.pool_v, pk1 = l1.pool_k, pv1 = l1.pool_v;
+    need(!pk.b->readonly && !pv.b->readonly, "the pool is a read-only wrapped buffer");
+    need(pk1.off - pk.off == pv1.off - pv.off, "K and V layers a different size apart");
+    const kv_copy_args args{from.rs, to.rs, pk.rs, pk1.off - pk.off, u32(pk.rows)};
+    // Every layer's bytes, so the barrier tracker orders this against the attention that reads any of them (at()
+    // spans one layer).
+    const uint64_t span = args.layer_bytes * (pool->n_layers - 1) + uint64_t(pk.rows) * pk.rs;
+    const arg k = at(pk), v = at(pv);
+    each(static_cast<mtl_stream*>(vs), ks(vs).kv_copy,
+         {input(from), input(to), {k.buf, k.off, span}, {v.buf, v.off, span}}, args, int64_t(pk.rs), from.rows,
+         int64_t(pool->n_layers) * 2);
   });
 }
 
@@ -2045,6 +2583,22 @@ larch_status fused_moe_gate_up(larch_stream* vs, const larch_tensor* gate_w, con
     if (g.rows > UINT32_MAX || g.cols > UINT32_MAX || pairs > int64_t(UINT32_MAX))
       throw unsupported("fused_moe_gate_up: a dimension or rows x slots of 2^32 or more");
     mtl_stream* s = static_cast<mtl_stream*>(vs);
+    // Planes gate and up (LARCH_METAL_EXPERT_PLANES) take the planes passes; with one of them planes, the sequence
+    // runs.
+    const bool planes_g = pl_planes_of(g.dtype) != PL_FORMATS, planes_u = pl_planes_of(u.dtype) != PL_FORMATS;
+    if (planes_g && planes_u && g.dtype == u.dtype) {
+      moe_planes(s, g, &u, x, ids, view(), o, id_args{});
+      return;
+    }
+    if (planes_g || planes_u) throw unsupported("fused_moe_gate_up: one of gate and up in planes");
+    // Where mmvq_id takes LARCH_METAL_MOE_STAGED_ROWS's passes for gate and up, so does this (their sums, then
+    // silu_mul's expression: the sequence's bytes); where it takes them for one or in two formats, the sequence runs.
+    const bool staged_g = staged_fits(s, g, x, ids, o, false), staged_u = staged_fits(s, u, x, ids, o, false);
+    if (staged_g && staged_u && g.dtype == u.dtype) {
+      moe_staged(s, g, &u, x, ids, view(), o, id_args{});
+      return;
+    }
+    if (staged_g || staged_u) throw unsupported("fused_moe_gate_up: the sequence takes the staged passes");
     // mmvq_id's per-pair test, so the fused call takes the kernel the sequence would.
     const bool per_pair = s->check || pairs < MOE_GROUP_PAIRS * experts || experts > MOE_ROUTE_MAX ||
                           g.cols > 1024 * MOE_GROUP_T;
@@ -2129,10 +2683,10 @@ larch_status fused_attn_in(larch_stream* vs, const larch_tensor* q_in, const lar
 
 // Both attention ops use the same Metal views of the shared checker's result.
 struct attn_view {
-  view q, out, table, k, v, start, lens;
+  view q, out, table, k, v, start, lens, mask;
 
   attn_view(const cpu::attn_checked& a)
-      : q(a.q), out(a.out), table(a.table), k(a.k), v(a.v), start(a.start), lens(a.lens) {}
+      : q(a.q), out(a.out), table(a.table), k(a.k), v(a.v), start(a.start), lens(a.lens), mask(a.mask) {}
 };
 
 // The attention kernels' simdgroups per row: each kv head's q heads in groups of ATTN_GROUP (ops.metal head_group).
@@ -2148,7 +2702,8 @@ void attend(larch_stream* vs, const attn_view& a, const larch_kv_pool* pool, uin
   // ponytail: each lane holds 2 chunks of 4 dims per head; add chunks if a model with head_dim > 256 lands.
   if (pool->head_dim > ATTN_MAX_HEAD_DIM) throw unsupported("head_dim > 256");
   const attn_args args{a.q.rs, a.out.rs, a.table.rs, a.lens.rs, a.start.rs, u32(a.q.shape[1]), pool->n_kv_heads,
-                       pool->head_dim, pool->block_tokens, u32(a.table.rows), prefill, 1, 0, scale, u32(a.q.rows)};
+                       pool->head_dim, pool->block_tokens, u32(a.table.rows), prefill, 1, 0, scale, u32(a.q.rows), 0,
+                       0, 0};
   const std::initializer_list<arg> bufs = {input(a.q),     input(a.k),    input(a.v),
                                            input(a.table), input(a.lens), input_or(a.start, at(a.lens)),
                                            at(a.out)};
@@ -2198,8 +2753,9 @@ uint32_t automatic_attn_splits(const mtl_stream* stream, const attn_view& a, con
   return u32(std::clamp(desired, int64_t(1), std::min<int64_t>(ATTN_MAX_SPLITS, a.table.cols)));
 }
 
-// Grows the stream's split-K scratch to every (row, q head, split)'s partial_stride floats.
-void split_scratch(mtl_stream* stream, const attn_view& a, uint32_t split_count, uint32_t partial_stride) {
+// Grows the stream's split-K scratch to every (row, q head, split)'s partial_stride floats (attention's: max, sum and
+// head_dim accumulators), and returns it.
+id<MTLBuffer> split_scratch(mtl_stream* stream, const attn_view& a, uint32_t split_count, uint32_t partial_stride) {
   const int64_t partials = cpu::mul(cpu::mul(a.q.rows, a.q.shape[1]), int64_t(split_count));
   const uint64_t bytes = uint64_t(cpu::mul(cpu::mul(partials, int64_t(partial_stride)), int64_t(sizeof(float))));
   if (bytes > stream->dev->dev.maxBufferLength) throw std::bad_alloc();
@@ -2207,14 +2763,19 @@ void split_scratch(mtl_stream* stream, const attn_view& a, uint32_t split_count,
     stream->attn_scratch = [stream->dev->dev newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
     if (!stream->attn_scratch) throw std::bad_alloc();
   }
+  return stream->attn_scratch;
 }
 
-// Split-K decode, or with span 1 larch_attn's causal spans on decode's kernels (vv_attn_split's prefill rows).
+// Split-K decode, or with span 1 larch_attn's causal spans on decode's kernels (vv_attn_split's prefill rows). With a
+// mask (span 1), vv_attn_split_tree at every split count: at one split its share and the reduce's weight of exactly 1
+// give vv_attn's bytes, so a tree row is still decode's.
 void attend_split_k(larch_stream* vs, const attn_view& a, const larch_kv_pool* pool, uint32_t splits, float scale,
                     uint32_t span = 0) {
   const auto* stream = static_cast<const mtl_stream*>(vs);
+  const bool tree = a.mask.b != nullptr;
+  if (tree && !a.q.rows) return;
   const uint32_t split_count = !a.q.rows ? 1 : splits ? splits : automatic_attn_splits(stream, a, pool);
-  if (split_count == 1) {
+  if (split_count == 1 && !tree) {
     attend(vs, a, pool, span, scale, false);
     return;
   }
@@ -2228,12 +2789,51 @@ void attend_split_k(larch_stream* vs, const attn_view& a, const larch_kv_pool* p
   split_scratch(mutable_stream, a, split_count, partial_stride);
   const attn_args args{a.q.rs, a.out.rs, a.table.rs, a.lens.rs, a.start.rs, u32(a.q.shape[1]), pool->n_kv_heads,
                        pool->head_dim, pool->block_tokens, u32(a.table.rows), span, split_count, partial_stride, scale,
-                       u32(a.q.rows)};
-  groups(mutable_stream, ks(vs).attn_split,
-         {query, key, value, table, lengths, starts, {mutable_stream->attn_scratch, 0}}, args,
-         cpu::mul(head_groups(a, pool), int64_t(split_count)), 32, a.q.rows);
+                       u32(a.q.rows), tree ? a.mask.rs : 0, 0, 0};
+  groups(mutable_stream, tree ? ks(vs).attn_split_tree : ks(vs).attn_split,
+         {query, key, value, table, lengths, starts, {mutable_stream->attn_scratch, 0}, tree ? input(a.mask) : lengths},
+         args, cpu::mul(head_groups(a, pool), int64_t(split_count)), 32, a.q.rows);
   groups(mutable_stream, ks(vs).attn_split_reduce, {input(arg{mutable_stream->attn_scratch, 0}), output}, args, a.q.shape[1], 32,
          a.q.rows);
+}
+
+// larch_attn at splits 0 or with a window on vv_attn_span: a span's rows and a kv head's q heads in one tile, so each
+// pool block's K and V are read once for all of them (larch.h lets rows differ from decode by rounding there), then
+// vv_attn_split_reduce. False where it cannot run, and the caller keeps vv_attn_split: no tensor API or
+// LARCH_METAL_SPAN_ATTN=0, head_dim not a multiple of 8, blocks other than ATTN_FLASH_BLOCK slots, pool offsets not
+// 16-byte aligned (MPP reads K and V in place, as flash prefill), or past ATTN_SPAN_MAX_ROWS rows without a window.
+bool attend_span(larch_stream* vs, const attn_view& a, const larch_kv_pool* pool, uint32_t window, float scale) {
+  if (pool->head_dim > ATTN_MAX_HEAD_DIM || pool->head_dim % 8 || pool->block_tokens != ATTN_FLASH_BLOCK ||
+      a.k.off % 16 || a.v.off % 16 || (!window && a.q.rows > ATTN_SPAN_MAX_ROWS))
+    return false;
+  const int wide = pool->head_dim <= 64 ? 0 : pool->head_dim <= 128 ? 1 : 2;
+  const id<MTLComputePipelineState> span = ks(vs).attn_span[wide];
+  if (!span) return false;
+  writable(a.out);
+  if (!a.q.rows) return true;
+  auto* stream = static_cast<mtl_stream*>(vs);
+  const int64_t rt = (wide == 2 ? ATTN_FLASH_ROWS256 : ATTN_FLASH_ROWS) / ATTN_GROUP;  // span rows a tile
+  const int64_t units = head_groups(a, pool), tiles = (a.q.rows + rt - 1) / rt;
+  uint32_t splits = stream->dev->fed.span_splits;
+  if (!splits) {
+    // From shapes only: lengths and starts are device data.
+    const int64_t want = int64_t(core_count(stream, span)) * ATTN_SPAN_TGS;
+    const int64_t most = std::clamp<int64_t>(a.table.cols / ATTN_SPAN_BLOCKS, 1, ATTN_MAX_SPLITS);
+    splits = u32(std::clamp<int64_t>((want + units * tiles - 1) / (units * tiles), 1, most));
+  }
+  const id<MTLBuffer> partials = split_scratch(stream, a, splits, pool->head_dim + 2);
+  const bool masked = a.mask.b != nullptr;
+  const attn_args args{a.q.rs, a.out.rs, a.table.rs, a.lens.rs, a.start.rs, u32(a.q.shape[1]), pool->n_kv_heads,
+                       pool->head_dim, pool->block_tokens, u32(a.table.rows), 1, splits, pool->head_dim + 2, scale,
+                       u32(a.q.rows), masked ? a.mask.rs : 0, window, masked ? 1u : 0u};
+  const arg lengths = input(a.lens);
+  // Tiles of each sequence's rows in order: at most one partial tile per sequence.
+  groups(stream, span,
+         {input(a.q), input(a.k), input(a.v), input(a.table), lengths, input(a.start), {partials, 0},
+          masked ? input(a.mask) : lengths},
+         args, cpu::mul(units, int64_t(splits)), ATTN_FLASH_SG * 32, tiles + a.table.rows);
+  groups(stream, ks(vs).attn_split_reduce, {input(arg{partials, 0}), at(a.out)}, args, a.q.shape[1], 32, a.q.rows);
+  return true;
 }
 
 larch_status attn_decode(larch_stream* vs, const larch_tensor* q, const larch_kv_pool* pool,
@@ -2255,11 +2855,12 @@ larch_status attn_prefill(larch_stream* vs, const larch_tensor* q, const larch_k
   });
 }
 
-// larch.h's general entry, causal spans only (a check step's): each row runs as attn_decode's row of seq_len start + j
-// + 1 at the same split count, kernels and split bounds, so it is bit-identical to attn_decode at the same nonzero
-// splits (the verify contract). A mask, sinks or a window answer UNSUPPORTED, after every check.
-// ponytail: no draft-tree mask, attention sinks or sliding window (the engine checks chains, no Metal model has
-// either); add 50e0010's position map if a tree drafter lands.
+// larch.h's general entry for a check step's spans. At nonzero splits without a window, each row runs as attn_decode's
+// row over the positions it keeps (start + j + 1 of them for a chain, the context and its mask bits for a tree) at the
+// same split count, kernels and split bounds, so it is bit-identical to attn_decode (the verify contract). At splits 0
+// (fast checks, the drafter) or with a window, a span's rows share K and V reads on vv_attn_span where it runs; a
+// window without it, or sinks, answer UNSUPPORTED, after every check.
+// ponytail: no attention sinks (no Metal model has them).
 larch_status attn(larch_stream* vs, const larch_tensor* q, const larch_kv_pool* pool,
                    const larch_tensor* block_table_i32, const larch_tensor* q_start_pos_i32,
                    const larch_tensor* q_lens_i32, const larch_tensor* mask_or_null,
@@ -2268,7 +2869,9 @@ larch_status attn(larch_stream* vs, const larch_tensor* q, const larch_kv_pool* 
   return run("attn", [&] {
     const attn_view a = cpu::check_attn(sizer(vs), q, pool, block_table_i32, q_start_pos_i32, q_lens_i32,
                                         mask_or_null, sinks_or_null, out);
-    if (mask_or_null || sinks_or_null || window) throw unsupported("a mask, attention sinks or a sliding window");
+    if (sinks_or_null) throw unsupported("attention sinks");
+    if ((!splits || window) && attend_span(vs, a, pool, window, scale)) return;
+    if (window) throw unsupported("a sliding window without vv_attn_span");
     attend_split_k(vs, a, pool, std::min(splits, 16u), scale, 1);  // attn_decode's split count
   });
 }
@@ -2420,7 +3023,8 @@ larch_status qsa_attn(larch_stream* vs, const larch_tensor* q, const larch_tenso
         sel{s->qsa_scratch, score_bytes + pick_bytes + part_bytes, sel_bytes};
     const arg lens_arg = input(lv), start_arg = input_or(sv, lens_arg);
     const attn_args walk{qv.rs, ov.rs, tv.rs, lv.rs, sv.rs, u32(qv.shape[1]), pool->n_kv_heads, pool->head_dim,
-                         pool->block_tokens, u32(tv.rows), sv.b ? 1u : 0u, splits, partial_stride, scale, u32(qv.rows)};
+                         pool->block_tokens, u32(tv.rows), sv.b ? 1u : 0u, splits, partial_stride, scale, u32(qv.rows),
+                         0, 0, 0};
     for (int64_t r0 = 0; r0 < qv.rows; r0 += chunk) {
       const int64_t n = std::min(chunk, qv.rows - r0);
       const qsa_args args{iqv.rs, pv.rs, tv.rs, sv.rs, lv.rs, u32(tv.rows), u32(iqv.shape[1]), u32(iqv.shape[2]),
@@ -2440,7 +3044,7 @@ larch_status qsa_attn(larch_stream* vs, const larch_tensor* q, const larch_tenso
       groups(s, ks(vs).attn_split_reduce, {input(partial), at(ov)}, walk, qv.shape[1], 32, qv.rows);
     if (flash) {  // as attend's NAX prefill at head_dim 256: 32-row tiles, a q head a threadgroup row
       const attn_args a{qv.rs, ov.rs, tv.rs, lv.rs, sv.rs, u32(qv.shape[1]), pool->n_kv_heads, pool->head_dim,
-                        pool->block_tokens, u32(tv.rows), 1, 1, 0, scale, u32(qv.rows)};
+                        pool->block_tokens, u32(tv.rows), 1, 1, 0, scale, u32(qv.rows), 0, 0, 0};
       const int64_t tiles = (qv.rows + 31) / 32 + tv.rows;
       groups(s, nax, {input(qv), input(kv), input(vv), input(tv), lens_arg, start_arg, at(ov), input(sel)},
              qsa_nax_args{a, uint64_t(sel_words) * 4, block, top_blocks}, tiles, 256, qv.shape[1]);
@@ -2527,7 +3131,8 @@ larch_status qsa_attn_located(larch_stream* vs, const larch_tensor* q, const lar
     const arg partial{s->qsa_scratch, 0, part_bytes};
     const arg lens_arg = input(lv), start_arg = input_or(sv, lens_arg);
     const attn_args walk{qv.rs, ov.rs, tv.rs, lv.rs, sv.rs, u32(qv.shape[1]), pool->n_kv_heads, pool->head_dim,
-                         pool->block_tokens, u32(tv.rows), sv.b ? 1u : 0u, splits, partial_stride, scale, u32(qv.rows)};
+                         pool->block_tokens, u32(tv.rows), sv.b ? 1u : 0u, splits, partial_stride, scale, u32(qv.rows),
+                         0, 0, 0};
     const int64_t pass = 32768;  // rows a dispatch: under Metal's 65,535 threadgroups along y
     for (int64_t r0 = 0; r0 < qv.rows; r0 += pass)
       groups(s, ks(vs).qsa_located,
@@ -2759,7 +3364,7 @@ larch_status attn_rel(larch_stream* vs, const larch_tensor* q, const larch_kv_po
     split_scratch(stream, a, split_count, stride);
     const attn_args at_args{a.q.rs, a.out.rs, a.table.rs, a.lens.rs, a.start.rs, u32(a.q.shape[1]), pool->n_kv_heads,
                             pool->head_dim, pool->block_tokens, u32(a.table.rows), 1, split_count, stride, scale,
-                            u32(a.q.rows)};
+                            u32(a.q.rows), 0, 0, 0};
     const attn_rel_args args{at_args,
                              mv.rs,
                              rq.rs,
@@ -2830,8 +3435,10 @@ static const vv_ops table = {
     .qk_norm = qk_norm,
     .sample_prep = sample_prep,
     // ponytail: no Q2_K or IQ kernels; add them to the per-dtype kernels when a mixed-expert or Unsloth UD file must
-    // run on Metal.
-    .no_weights = 1u << LARCH_Q2_K | 1u << LARCH_IQ4_NL | 1u << LARCH_IQ4_XS | 1u << LARCH_IQ3_S,
+    // run on Metal. Planes dtypes reach only mmvq_id, fused_moe_gate_up and fused_moe_down (moe_planes; UNSUPPORTED
+    // without LARCH_METAL_EXPERT_PLANES's passes); dispatch refuses them for every other op (native_weights checks again).
+    .no_weights = 1u << LARCH_Q2_K | VV_PLANES | 1u << LARCH_IQ4_NL | 1u << LARCH_IQ4_XS | 1u << LARCH_IQ3_S,
+    .expert_weights = VV_PLANES,
     .buffer_alloc_link = buffer_alloc_link,
     .mmvq_verify = mmvq_verify,
     .mmvq_id = mmvq_id,
@@ -2872,6 +3479,9 @@ static const vv_ops table = {
     .qsa_attn = qsa_attn,
     .qsa_select = qsa_select,
     .qsa_attn_located = qsa_attn_located,
+    .gdn_conv_tree = gdn_conv_tree,
+    .gdn_tree = gdn_tree,
+    .kv_copy = kv_copy,
 };
 
 const vv_ops* vv_metal_ops() { return &table; }
