@@ -1605,6 +1605,10 @@ static void gdn() {
       {2, 4, 32, 4, 8, {5, 0, 9}, {3, 1, 7}, {}, 1},  // padded rows
       {16, 32, 128, 4, 2, {1}, {1}, {}},                 // Qwen3.5-35B-A3B's layer at decode
       {16, 32, 128, 4, 2, {40}, {0}, {}},                // and at a prefill chunk
+      // A check step's few rows a sequence (Metal's vv_gdn_few) at head_dim 128: a sequence past one chunk of the
+      // kernel's rows, an empty one, and snapshots at a first row, in a later chunk and mid-sequence.
+      {2, 4, 128, 4, 6, {20, 0, 3}, {1, 3, 0}, {2, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 4,
+                                                -1, -1, -1, 5, -1}},
       {1, 2, 256, 8, 4, {1, 5}, {2, 0}, {}},             // the limits: head_dim 256 and 8 taps
       {2, 4, 96, 4, 4, {5}, {1}, {}},                    // head_dim 96: 3 of a lane's 8 register columns
   };
