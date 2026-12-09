@@ -60,12 +60,15 @@ $key=[Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($env:LARCH_ENV_KEY)
 $raw=$key.GetValue('Path','','DoNotExpandEnvironmentNames')
 if($raw -cne $env:LARCH_OLD_PATH){$key.Dispose();throw 'User PATH changed concurrently; retry setup'}
 $key.SetValue('Path',$env:LARCH_NEW_PATH,[Microsoft.Win32.RegistryValueKind]::ExpandString)
-if($env:LARCH_TEST_ROOTS -ne '1'){
-[Environment]::SetEnvironmentVariable($env:LARCH_BROADCAST,'1','User')
-[Environment]::SetEnvironmentVariable($env:LARCH_BROADCAST,$null,'User')
-}
 $key.Flush()
 $key.Dispose()"#;
+/// Broadcasts WM_SETTINGCHANGE "Environment", on which Explorer reloads the user PATH for the programs
+/// it starts. SMTO_ABORTIFHUNG skips hung windows: `SetEnvironmentVariable`'s own broadcast waits a
+/// second on each, and a suspended Settings app alone made that take over 7 seconds.
+const NOTIFY: &str = r#"$ErrorActionPreference='Stop'
+Add-Type -Namespace LarchSetup -Name Native -MemberDefinition '[DllImport("user32.dll",CharSet=CharSet.Unicode,SetLastError=true)] public static extern System.IntPtr SendMessageTimeout(System.IntPtr hWnd,uint msg,System.UIntPtr wParam,string lParam,uint flags,uint timeout,out System.UIntPtr result);'
+$result=[UIntPtr]::Zero
+if([LarchSetup.Native]::SendMessageTimeout([IntPtr]0xffff,0x1A,[UIntPtr]::Zero,'Environment',2,1000,[ref]$result) -eq [IntPtr]::Zero){throw ('settings broadcast failed with error '+[Runtime.InteropServices.Marshal]::GetLastWin32Error())}"#;
 const SHORTCUT: &str = r#"$ErrorActionPreference='Stop'
 $shell=New-Object -ComObject WScript.Shell
 if($env:LARCH_MODE -eq 'present'){
@@ -144,7 +147,7 @@ impl Effects {
         let entry = self.entry(v)?;
         Ok(raw.split(';').any(|s| s.eq_ignore_ascii_case(&entry)))
     }
-    pub(super) fn windows_path(&self, v: &Value, add: bool) -> Result<()> {
+    pub(super) fn windows_path(&mut self, v: &Value, add: bool) -> Result<()> {
         let key = self.env_key();
         let old = self.ps(READ_PATH, &[("LARCH_ENV_KEY", key.clone().into())])?;
         let entry = self.entry(v)?;
@@ -154,31 +157,27 @@ impl Effects {
             path_remove(&old, &[entry])
         };
         if new != old {
-            let broadcast = if self.roots.registry_prefix.is_some() {
-                "LARCH_SETUP_TEST_BROADCAST"
-            } else {
-                "LARCH_SETUP_BROADCAST"
-            };
             self.ps(
                 WRITE_PATH,
                 &[
                     ("LARCH_ENV_KEY", key.into()),
                     ("LARCH_OLD_PATH", old.into()),
                     ("LARCH_NEW_PATH", new.into()),
-                    ("LARCH_BROADCAST", broadcast.into()),
-                    (
-                        "LARCH_TEST_ROOTS",
-                        if self.roots.registry_prefix.is_some() {
-                            "1"
-                        } else {
-                            "0"
-                        }
-                        .into(),
-                    ),
                 ],
             )?;
+            self.notify_path();
         }
         Ok(())
+    }
+    /// Tells running programs the user PATH changed. The registry value is already written and is
+    /// what new sign-ins read, so a failed broadcast is a warning: it must not fail or roll back setup.
+    fn notify_path(&mut self) {
+        if self.roots.registry_prefix.is_some() {
+            return;
+        }
+        if let Err(error) = self.ps(NOTIFY, &[]) {
+            self.warn(format!("PATH was updated, but open programs were not told ({error}); if larch is not found in a new terminal, sign out and back in"));
+        }
     }
     pub(super) fn windows_path_snapshot(&self) -> Result<String> {
         self.ps(READ_PATH, &[("LARCH_ENV_KEY", self.env_key().into())])
@@ -199,18 +198,9 @@ impl Effects {
                 ("LARCH_ENV_KEY", self.env_key().into()),
                 ("LARCH_OLD_PATH", current.into()),
                 ("LARCH_NEW_PATH", next.into()),
-                ("LARCH_BROADCAST", "LARCH_SETUP_BROADCAST".into()),
-                (
-                    "LARCH_TEST_ROOTS",
-                    if self.roots.registry_prefix.is_some() {
-                        "1"
-                    } else {
-                        "0"
-                    }
-                    .into(),
-                ),
             ],
         )?;
+        self.notify_path();
         Ok(())
     }
     fn shortcut_vars(&self, v: &Value, mode: &str) -> Result<Vec<(&'static str, OsString)>> {
@@ -394,10 +384,12 @@ mod tests {
                 ("LARCH_ENV_KEY", e.env_key().into()),
                 ("LARCH_OLD_PATH", "".into()),
                 ("LARCH_NEW_PATH", initial.into()),
-                ("LARCH_TEST_ROOTS", "1".into()),
             ],
         )
         .unwrap();
+        // Test roots skip the broadcast in apply and remove; it only notifies windows, so run it
+        // here once to check the script compiles, calls user32 and finishes within the timeout.
+        e.ps(NOTIFY, &[]).unwrap();
         for name in ["cli", "setup"] {
             let v = serde_json::json!({"root":install,"name":name}).to_string();
             e.apply("path", &v).unwrap();
