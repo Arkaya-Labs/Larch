@@ -117,7 +117,8 @@ if(LARCH_BUILD_TESTS)
     "$<TARGET_FILE:metal_perf>" st --device 0 --format all --n 80 --k 2048 --iterations 1)
   set_tests_properties(metal_staged PROPERTIES SKIP_RETURN_CODE 77)
   # Splash's column tile on its weight planes (metal_perf pl): 5 rows in tiles of 2 and 4 (a ragged last tile), split
-  # 1 and 4 ways along K, each row within 1e-2 of larch_mmvq and byte-equal to vv_pl_col_r1 on that row alone.
+  # 1 and 4 ways along K, each row within 1e-2 of larch_mmvq and byte-equal to vv_pl_col_r1 on that row alone. Every
+  # metal_perf test exits 77 without a Metal device (a hosted runner).
   foreach(fmt q3_k q4_k q5_k q6_k q8_0)
     foreach(case "2;1" "4;4")
       list(GET case 0 tile)
@@ -125,6 +126,7 @@ if(LARCH_BUILD_TESTS)
       add_test(NAME metal_planes_${fmt}_t${tile}_s${splits} COMMAND "${CMAKE_COMMAND}" -E env "MTL_DEBUG_LAYER=1"
         "MTL_SHADER_VALIDATION=1" "$<TARGET_FILE:metal_perf>" pl --device 0 --format ${fmt} --rows 5 --n 128
         --k 2048 --iterations 1 --tile ${tile} --splits ${splits})
+      set_tests_properties(metal_planes_${fmt}_t${tile}_s${splits} PROPERTIES SKIP_RETURN_CODE 77)
     endforeach()
   endforeach()
   # Splash's expert column path (metal_perf pl-id): 5 rows of 3 routes over 4 experts (so tiles share an expert and
@@ -138,6 +140,7 @@ if(LARCH_BUILD_TESTS)
       "MTL_DEBUG_LAYER=1" "MTL_SHADER_VALIDATION=1" "$<TARGET_FILE:metal_perf>" pl-id --device 0 --gate ${gate}
       --down ${down} --experts 4 --rows 5 --slots 3 --n 256 --k 512 --iterations 1 --tile ${tile}
       --partitions ${parts})
+    set_tests_properties(metal_planes_moe_${gate}_${down}_t${tile}_p${parts} PROPERTIES SKIP_RETURN_CODE 77)
   endforeach()
   # Splash's staged expert passes (metal_perf pl-id --path planes|native) on --pool 0 routes: 4 experts of 3 or 4
   # routes (a ragged staged tile each) and 48 of 3 or 2 (staged tiles and column tiles). 77 before macOS 26.4.

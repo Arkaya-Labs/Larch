@@ -175,7 +175,10 @@ struct session {
   explicit session(uint64_t ordinal) {
     int32_t count = 0;
     check(larch_device_count(&count), nullptr, "larch_device_count");
-    if (count <= 0) fail("no Metal device with Metal 4 and unified memory is available");
+    if (count <= 0) {  // 77, ctest's skip, as every GPU test without one (a hosted runner's virtual GPU)
+      std::printf("skipped: no Metal device with Metal 4 and unified memory is available\n");
+      std::exit(77);
+    }
     if (ordinal >= uint64_t(count)) fail("Metal device " + std::to_string(ordinal) + " is unavailable");
     check(larch_device_open(static_cast<int32_t>(ordinal), &device), nullptr, "larch_device_open");
     check(larch_stream_create(device, &stream), device, "larch_stream_create");
