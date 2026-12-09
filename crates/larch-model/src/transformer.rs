@@ -28,13 +28,20 @@ use crate::{
     Arch, EmbedRun, Model, ModelConfig, MoeCfg, RouterDeltas, StateBatch, StepBatch, Taps,
 };
 
+#[path = "qsa_pages.rs"]
+mod qsa_pages;
 #[path = "qwen35.rs"]
 mod qwen35;
 #[path = "qwen35_mtp.rs"]
 mod qwen35_mtp;
 #[path = "qwen4.rs"]
 mod qwen4;
+#[path = "store.rs"]
+mod store;
+
+pub use qsa_pages::{PageStats, QsaPages};
 pub use qwen35_mtp::{MTP_GUESSES, MtpCache, MtpDrafter};
+pub use store::StoreStats;
 
 /// CUDA step-row ceiling for Q4_K/Q6_K in models at least 3584 wide; otherwise 16.
 // ponytail: CUDA R=32 from cold Q4_K/Q6_K layer totals on sm_120 (11 Oct 2026);
@@ -58,7 +65,9 @@ const ID_ROWS: i64 = 3;
 const METAL_ID_ROWS: i64 = 32;
 /// The staging chunk of the weight upload.
 const CHUNK: u64 = 64 << 20;
-/// Rows from which CUDA's mmvq_id may group its pairs by expert, which the fused MoE entries do not reproduce.
+/// Rows from which CUDA's mmvq_id may group its pairs by expert, which the fused MoE entries do not reproduce, and
+/// from which a routed projection on an activation-INT8 device takes [`ops::mmvq_id_i8`] ([`Experts::i8`]); check
+/// steps' slices ([`ID_ROWS`]) stay under it.
 const FUSED_ID_ROWS: i64 = 33;
 
 /// The fused entries on by default (`LARCH_FUSED` unset): each at least 1.3x its op sequence at one row in
@@ -134,13 +143,20 @@ fn quant_gemm_device(backend: Backend, arch_code: u32, profiled: bool) -> bool {
     backend == Backend::Cuda && (arch_code == 120 || profiled)
 }
 
-/// The fused entries on by default with `LARCH_FUSED` unset: [`FUSED`] where they were measured, Metal's [`METAL_FUSED`].
-// ponytail: sm_120 only, like quant_gemm_device: on sm_86/89 the H2 decoder refuses fused_moe_in and the shared
-// fused_moe_down, so those MoE steps would run fallback placements no GPU run has covered. Add 86 and 89 when the
-// 3050 and 4060 pass the fused ctest, `larch parity --mode all` and a fused-on vs off bench there.
+/// The CUDA archs where the fused entries' defaults ([`FUSED`]) apply with `LARCH_FUSED` unset.
+// ponytail: measured on sm_120 (5070 Ti, 15 and 28 Nov 2026). sm_86 and sm_89 by judgment, 28 Nov 2026, not run: the
+// same 32-lane kernels, and llama.cpp b12723 fuses its own MoE gate/up mmvq on every CUDA arch (ggml-cuda.cu's
+// ggml_cuda_should_fuse_mul_mat has no arch check). There the H2 decoder makes the entries with an mmvq projection
+// inside refuse at one row (Transformer::refuse_h2_fused): those run as their ops, gate_up and attn_in stay fused.
+// Drop an arch if the fused ctest or `larch parity --mode all` fails on the 3050 or 4060, or LARCH_FUSED=0 is faster
+// there in a W4@1 or W4@4 A-B (LARCH_FUSED=0 is the rollback with no rebuild).
+const FUSED_DEFAULT_ARCHES: [u32; 3] = [86, 89, 120];
+
+/// The fused entries on by default with `LARCH_FUSED` unset: [`FUSED`] on [`FUSED_DEFAULT_ARCHES`], Metal's
+/// [`METAL_FUSED`].
 fn fused_defaults(backend: Backend, arch_code: u32) -> Fused {
     match backend {
-        Backend::Cuda if arch_code == 120 => FUSED,
+        Backend::Cuda if FUSED_DEFAULT_ARCHES.contains(&arch_code) => FUSED,
         // LARCH_METAL_FUSED_MOE=1: Metal's fused_moe_gate_up and fused_moe_down (the sequence's bytes, fewer
         // dispatches), opt-in until a bench on the Mac shows the gain.
         Backend::Metal => Fused {
@@ -450,6 +466,14 @@ pub struct ExpertPlan {
     /// Dynamic residency: host memory keeps every expert of a split layer, and hot host experts
     /// move into cold device slots between steps (see [`Transformer::load_cached`]).
     pub dynamic: bool,
+    /// The SSD expert store, in place of host memory: a split layer keeps its resident experts in
+    /// slots of the device's store buffer, and a step reads each expert it picks that is not there
+    /// from the model file into the slot of a cold one (`store.rs`). Its output is the whole
+    /// layer's, bit for bit, where the device's `mmvq_id_mixed` gives `mmvq_id`'s bytes (larch.h:
+    /// the CPU reference, CUDA and Metal); a device without the call refuses the load. A store layer keeps
+    /// at least the routed count of experts. Leaves `dynamic` unused, and refuses a mixed-layer file
+    /// as the expert cache does.
+    pub store: bool,
 }
 
 /// A split MoE layer: gate, up and down of its resident experts in slots of [`ExpertCache::dev`]
@@ -1110,6 +1134,10 @@ pub struct Transformer {
     fused_on: Fused,
     /// [`Transformer::refuse_fused`]: every fused entry answers UNSUPPORTED without running.
     refuse_fused: bool,
+    /// [`Transformer::refuse_h2_fused`]: the entries CUDA's H2 route refuses answer UNSUPPORTED.
+    refuse_h2: bool,
+    /// The SSD expert store ([`ExpertPlan::store`]), whose buffer [`store::STORE_BASE`] offsets index.
+    store: Option<store::Store>,
 }
 
 /// Apple silicon's 16 KiB pages; a multiple of every smaller page, which wrap_host checks.
@@ -1260,42 +1288,56 @@ fn untag(tag: u64) -> (usize, i64, bool) {
     (layer as usize, i64::from(tag as u32), tag >> 63 != 0)
 }
 
-/// A routed projection's experts: one stacked tensor (`[experts * N, k]`), or a mixed layer's hot and
-/// cold slot tensors and its expert table ([`ops::mmvq_id_mixed`]).
+/// A routed projection's experts: one stacked tensor (`[experts * N, k]`), or a mixed layer's hot
+/// slot tensor beside its cold one and its expert table ([`ops::mmvq_id_mixed`]).
 #[derive(Clone, Copy)]
-enum Experts<'a> {
-    One(Tensor<'a>),
-    Mixed {
-        hot: Tensor<'a>,
-        cold: Tensor<'a>,
-        table: Tensor<'a>,
-    },
+struct Experts<'a> {
+    hot: Tensor<'a>,
+    cold: Option<(Tensor<'a>, Tensor<'a>)>,
+    /// Calls of [`FUSED_ID_ROWS`] rows or more (prompt chunks) take [`ops::mmvq_id_i8`] first: the
+    /// device's activation INT8 ([`Transformer::quant_i8`]).
+    i8: bool,
 }
 
 impl<'a> Experts<'a> {
+    /// One stacked tensor, on the exact path at any row count.
+    fn one(w: Tensor<'a>) -> Self {
+        Experts {
+            hot: w,
+            cold: None,
+            i8: false,
+        }
+    }
+
     /// A layer's gate, up and down experts `w` as tensors `t` places them, a mixed layer's beside
-    /// its `cold` ones and the expert `table` on the same device.
+    /// its `cold` ones and the expert `table` on the same device; `i8` as [`Experts::i8`].
     fn of(
         w: [W; 3],
         cold: Option<Cold>,
         table: Option<&'a Buffer>,
+        i8: bool,
         t: impl Fn(W) -> Result<Tensor<'a>, KError>,
     ) -> Result<[Experts<'a>; 3], KError> {
         let one = |i: usize| -> Result<Experts<'a>, KError> {
-            let Some(c) = cold else {
-                return Ok(Experts::One(t(w[i])?));
+            let cold = match cold {
+                None => None,
+                Some(c) => {
+                    let table = table.ok_or(KError::InvalidArg)?;
+                    let table = Tensor::new(table, 0, DType::I32, &[table.bytes() as i64 / 4])?;
+                    Some((t([c.gate, c.up, c.down][i])?, table))
+                }
             };
-            let table = table.ok_or(KError::InvalidArg)?;
-            Ok(Experts::Mixed {
+            Ok(Experts {
                 hot: t(w[i])?,
-                cold: t([c.gate, c.up, c.down][i])?,
-                table: Tensor::new(table, 0, DType::I32, &[table.bytes() as i64 / 4])?,
+                cold,
+                i8,
             })
         };
         Ok([one(0)?, one(1)?, one(2)?])
     }
 
-    /// `ops::mmvq_id` (no bias), or `ops::mmvq_id_mixed` of a mixed layer.
+    /// `ops::mmvq_id` (no bias), or `ops::mmvq_id_mixed` of a mixed layer; first `ops::mmvq_id_i8`
+    /// where [`Experts::i8`] takes the rows, unless the device refuses it.
     fn mmvq_id(
         &self,
         s: &Stream,
@@ -1304,11 +1346,16 @@ impl<'a> Experts<'a> {
         weights: Option<&Tensor>,
         out: &Tensor,
     ) -> Result<(), KError> {
-        match self {
-            Experts::One(w) => ops::mmvq_id(s, w, x, ids, None, weights, out),
-            Experts::Mixed { hot, cold, table } => {
-                ops::mmvq_id_mixed(s, hot, cold, table, x, ids, weights, out)
+        let cold = self.cold.as_ref().map(|(c, t)| (c, t));
+        if self.i8 && x.shape()[0] >= FUSED_ID_ROWS {
+            match ops::mmvq_id_i8(s, &self.hot, cold, x, ids, weights, out) {
+                Err(KError::Unsupported) => {}
+                r => return r,
             }
+        }
+        match cold {
+            None => ops::mmvq_id(s, &self.hot, x, ids, None, weights, out),
+            Some((c, t)) => ops::mmvq_id_mixed(s, &self.hot, c, t, x, ids, weights, out),
         }
     }
 }
@@ -1361,9 +1408,15 @@ fn host_routed(
     // Decode shapes: past a few rows the pairs group by expert, which the fused entry leaves to the
     // sequence through scratch of its own (routed_act reuses the host experts').
     let fused = match (&gate, &up, check) {
-        (Experts::One(g), Experts::One(u), 0) if h.shape()[0] <= FUSED_HOST_ROWS => {
-            ops::fused_moe_gate_up(s, g, u, h, ids, &act)
-        }
+        (
+            Experts {
+                hot: g, cold: None, ..
+            },
+            Experts {
+                hot: u, cold: None, ..
+            },
+            0,
+        ) if h.shape()[0] <= FUSED_HOST_ROWS => ops::fused_moe_gate_up(s, g, u, h, ids, &act),
         _ => Err(KError::Unsupported),
     };
     let act = match fused {
@@ -1450,8 +1503,8 @@ fn adapt<'a>(
     let x = Tensor::new(act, 0, DType::F16, &[rows, k, ef])?;
     let t = Tensor::new(t, 0, DType::F16, &[rows, k, r])?;
     let y = Tensor::new(y, 0, DType::F16, &[rows, d])?;
-    mmvq_id(s, check, &Experts::One(a), &x, ids, None, &t)?;
-    mmvq_id(s, check, &Experts::One(b), &t, ids, Some(weights), &y)?;
+    mmvq_id(s, check, &Experts::one(a), &x, ids, None, &t)?;
+    mmvq_id(s, check, &Experts::one(b), &t, ids, Some(weights), &y)?;
     Ok(y)
 }
 
@@ -1776,6 +1829,18 @@ impl Transformer {
                 .collect::<Result<_, _>>()?,
             _ => Vec::new(),
         };
+        // The SSD expert store takes the plan's split layers: their experts leave the weights as a
+        // split layer's do, into the store buffer and the file, not host memory.
+        let (splits, stored) = match (plan.is_some_and(|p| p.store), moe) {
+            (true, Some(m)) => {
+                let layout = store::Layout::plan(&g, &splits, m, d)?;
+                (
+                    Vec::new(),
+                    splits.iter().any(Option::is_some).then_some(layout),
+                )
+            }
+            _ => (splits, None),
+        };
         // The MTP block's experts leave the device first: a whole-layer load with any host layer
         // keeps them in host memory (one CPU section a drafter step).
         let off_device = |i: u32| {
@@ -1916,7 +1981,14 @@ impl Transformer {
         let host_gaps = host
             .iter()
             .map(|&(o, b)| (g.data_offset + o, g.data_offset + o + b));
-        let gaps: Vec<(u64, u64)> = gap.into_iter().chain(table).chain(host_gaps).collect();
+        // The store layers' experts, by file offset: the wraps go around them as around host layers'.
+        let store_spans = stored
+            .as_ref()
+            .zip(moe)
+            .map_or_else(Vec::new, |(l, m)| l.spans(m.experts));
+        let gaps: Vec<(u64, u64)> = (gap.into_iter().chain(table).chain(host_gaps))
+            .chain(store_spans.iter().copied())
+            .collect();
         let mut file_map = None;
         // A split model's parts are not one map: its load uploads.
         let mapped = match f.get_ref().file().map(Mmap::map) {
@@ -1944,6 +2016,7 @@ impl Transformer {
             .filter(|_| host_embed)
             .map(|t| (t.offset, t.bytes));
         let mut gone = host.clone();
+        gone.extend((store_spans.iter()).map(|&(a, b)| (a - g.data_offset, b - a)));
         if mapped.is_none() {
             gone.extend(side_only(&g, &cfg).map(|t| (t.offset, t.bytes)));
             gone.extend(embd);
@@ -1974,7 +2047,7 @@ impl Transformer {
             if gone.iter().any(|&(o, b)| t.offset < o + b && o < end) {
                 return Err(LoadError::BadGguf(code::TENSOR, g.data_offset + t.offset));
             }
-            // A mapped load's gone bytes are only host experts, in the gaps between its wraps.
+            // A mapped load's gone bytes are only host and store experts, in the gaps between its wraps.
             match file_mapped {
                 true => Ok(t.offset),
                 false => Ok(t.offset - sum_before(&gone, t.offset)),
@@ -2233,14 +2306,24 @@ impl Transformer {
                                 })
                             }
                         };
+                        // A store layer's experts in the store buffer, as the layout checked them.
+                        let views = stored.as_ref().and_then(|l| l.views(i as usize, m.experts));
+                        let [gate, up, down] = match views {
+                            Some(v) => v,
+                            None => [
+                                need(&n("ffn_gate_exps.weight"), &[he, ef, d])?,
+                                need(&n("ffn_up_exps.weight"), &[he, ef, d])?,
+                                need(&n("ffn_down_exps.weight"), &[he, d, ef])?,
+                            ],
+                        };
                         Ffn::Moe {
                             router: side(&n("ffn_gate_inp.weight"), &[e, d])?,
                             raw: (cfg.arch == Arch::Qwen3Moe)
                                 .then(|| raw(&n("ffn_gate_inp.weight"), &[e, d]))
                                 .transpose()?,
-                            gate: need(&n("ffn_gate_exps.weight"), &[he, ef, d])?,
-                            up: need(&n("ffn_up_exps.weight"), &[he, ef, d])?,
-                            down: need(&n("ffn_down_exps.weight"), &[he, d, ef])?,
+                            gate,
+                            up,
+                            down,
                             host: off_device(i),
                             shared,
                             cold: cold
@@ -2732,6 +2815,13 @@ impl Transformer {
                 Ok(Some(b))
             })
             .collect::<Result<Vec<_>, LoadError>>()?;
+        // The store layers' kept experts, read from the file into their slots.
+        let store = match (stored, moe) {
+            (Some(layout), Some(m)) => {
+                Some(store::Store::fill(layout, path, m, r as u64, s, alloc)?)
+            }
+            _ => None,
+        };
         let buf = |t: DType, cols: i64| alloc(t.bytes((r * cols) as u64));
         let largest = (layers.iter().chain(mtp.as_ref().map(|m| &m.layer)))
             .flat_map(Layer::linears)
@@ -2822,6 +2912,8 @@ impl Transformer {
             fused: larch_kernels::routes().fused,
             fused_on: fused_defaults(device_backend, props.arch_code),
             refuse_fused: false,
+            refuse_h2: false,
+            store,
         };
         t.refuse_unsupported(dev, s)?;
         Ok(t)
@@ -2835,6 +2927,32 @@ impl Transformer {
     fn refuse_unsupported(&self, dev: &Device, s: &Stream) -> Result<(), LoadError> {
         if let Some(q4) = &self.q4 {
             q4.refuse_unsupported(dev, s)?;
+        }
+        // A store's prompt steps take mmvq_id_mixed at each of its experts' dtypes: one row on zeros
+        // each, the table at 512, x at 1024, the id at 1536, the output at 2048.
+        for dtype in self
+            .store
+            .as_ref()
+            .map_or_else(Vec::new, store::Store::dtypes)
+        {
+            let ran = (|| {
+                let b = Buffer::alloc(dev, 4096)?;
+                s.upload(&b, 0, &[0u8; 4096])?;
+                let w = Tensor::new(&b, 0, dtype, &[1, 256])?;
+                let table = Tensor::new(&b, 512, DType::I32, &[1])?;
+                let x = Tensor::new(&b, 1024, DType::F16, &[1, 256])?;
+                let ids = Tensor::new(&b, 1536, DType::I32, &[1, 1])?;
+                let out = Tensor::new(&b, 2048, DType::F16, &[1, 1, 1])?;
+                ops::mmvq_id_mixed(s, &w, &w, &table, &x, &ids, None, &out)?;
+                s.sync()
+            })();
+            match ran {
+                Err(KError::Unsupported) => {
+                    let ty = gguf::ggml_type(dtype).unwrap_or(0);
+                    return Err(LoadError::UnsupportedQuant(ty));
+                }
+                r => r.map_err(backend)?,
+            }
         }
         let layers: Vec<&Layer> = self
             .layers
@@ -2908,9 +3026,22 @@ impl Transformer {
         self.refuse_fused = refuse;
     }
 
-    /// A fused entry's `call`, or UNSUPPORTED without it under [`Transformer::refuse_fused`].
-    fn fused_call(&self, call: impl FnOnce() -> Result<(), KError>) -> Result<(), KError> {
-        if self.refuse_fused {
+    /// Makes the fused entries that sm_86/89's H2 route refuses at one row (those with an mmvq projection inside:
+    /// `fused_proj_add`, `fused_moe_in`, `fused_gdn_in`, `fused_moe_down` with a shared expert) answer UNSUPPORTED,
+    /// the others run: the mix a fused-on step takes there.
+    #[doc(hidden)]
+    pub fn refuse_h2_fused(&mut self, refuse: bool) {
+        self.refuse_h2 = refuse;
+    }
+
+    /// A fused entry's `call`, or UNSUPPORTED without it under [`Transformer::refuse_fused`], or under
+    /// [`Transformer::refuse_h2_fused`] where the entry has an mmvq projection inside (`h2`).
+    fn fused_call(
+        &self,
+        h2: bool,
+        call: impl FnOnce() -> Result<(), KError>,
+    ) -> Result<(), KError> {
+        if self.refuse_fused || (h2 && self.refuse_h2) {
             Err(KError::Unsupported)
         } else {
             call()
@@ -2959,18 +3090,22 @@ impl Transformer {
                     ..expert
                 }
                 .t(&slot)?;
-                let w = match (cold, cold_at, table) {
-                    (None, _, _) => Experts::One(hot),
-                    (Some(c), Some(at), Some(table)) => Experts::Mixed {
-                        hot,
-                        cold: W {
+                let cold = match (cold, cold_at, table) {
+                    (None, _, _) => None,
+                    (Some(c), Some(at), Some(table)) => Some((
+                        W {
                             off: at,
                             ..[c.gate, c.up, c.down][i]
                         }
                         .t(&slot)?,
-                        table: Tensor::new(table, 0, DType::I32, &[table.bytes() as i64 / 4])?,
-                    },
+                        Tensor::new(table, 0, DType::I32, &[table.bytes() as i64 / 4])?,
+                    )),
                     _ => return Err(KError::InvalidArg),
+                };
+                let w = Experts {
+                    hot,
+                    cold,
+                    i8: self.quant_i8,
                 };
                 match i {
                     0 => mmvq_id(s, 0, &w, h, ids, None, &g)?,
@@ -3183,7 +3318,7 @@ impl Transformer {
             return Ok(false);
         }
         let w = self.t(w)?;
-        match self.fused_call(|| ops::fused_proj_add(s, &w, input, gate, x)) {
+        match self.fused_call(true, || ops::fused_proj_add(s, &w, input, gate, x)) {
             Err(KError::Unsupported) => Ok(false),
             r => r.map(|()| true),
         }
@@ -3227,8 +3362,14 @@ impl Transformer {
         if !host {
             let sc = [&self.sc.gate, &self.sc.up, &self.sc.act];
             let table = self.cold_tables.get(layer).and_then(Option::as_ref);
-            let experts = Experts::of(experts, cold, table, |w| self.t(w))?;
-            routed(s, self.check_rows(), experts, sc, m, h, &ids, &weights, out)?;
+            match self.store_fits(layer, rows) {
+                true => {
+                    let ex = Experts::of(experts, cold, table, self.quant_i8, |w| self.t(w))?;
+                    let on = self.store_ids(s, layer, h, &ids)?;
+                    routed(s, self.check_rows(), ex, sc, m, h, &on, &weights, out)?;
+                }
+                false => self.store_mixed(s, layer, m, h, &ids, &weights, out)?,
+            }
             if let Some(ad) = ad {
                 let act = [sc[2], sc[0], sc[1]];
                 let y = adapt(s, self.check_rows(), ad, act, m, &ids, &weights, rows, d)?;
@@ -3296,7 +3437,7 @@ impl Transformer {
         s.cut(host_tag(layer, rows, self.check.get()))
     }
 
-    /// [`moe_ffn`](Self::moe_ffn)'s rows of a split layer that run through [`Experts::Mixed`] (hot
+    /// [`moe_ffn`](Self::moe_ffn)'s rows of a split layer that run through mixed [`Experts`] (hot
     /// experts in the device slots, cold ones read in place from host memory), into `out`: every row
     /// of a check step, else the decode rows that lead the step, and the prompt rows of an eager
     /// step with at least [`Placement::stream_rows`] of them, in a call of their own so the decode
@@ -3342,10 +3483,10 @@ impl Transformer {
         let at = DType::I32.bytes((layer as i64 * e) as u64);
         let table = Tensor::new(tables, at, DType::I32, &[e])?;
         let mixed = |i: usize| -> Result<Experts, KError> {
-            Ok(Experts::Mixed {
+            Ok(Experts {
                 hot: sp.dev[i].t(dev)?,
-                cold: sp.host[i].t(view)?,
-                table,
+                cold: Some((sp.host[i].t(view)?, table)),
+                i8: self.quant_i8,
             })
         };
         let sc = [&self.sc.gate, &self.sc.up, &self.sc.act];
@@ -3450,7 +3591,9 @@ impl Transformer {
         let out = [&logits, &ids, &weights];
         let eps = self.cfg.rms_eps;
         let xn = norm.as_ref().map(|(x, w)| (*x, w));
-        match self.fused_call(|| ops::fused_moe_in(s, xn, eps, h, &router_t, out, five)) {
+        match self.fused_call(true, || {
+            ops::fused_moe_in(s, xn, eps, h, &router_t, out, five)
+        }) {
             Err(KError::Unsupported) => {
                 if let Some((x, w)) = &norm {
                     ops::rmsnorm(s, x, w, eps, h)?;
@@ -3544,6 +3687,7 @@ impl Transformer {
                 (ids, weights, sh)
             }
         };
+        let ids = self.store_ids(s, layer, h, &ids)?;
         let act = self.fused_act(s, [experts[0], experts[1]], h, &ids)?;
         let down = self.t(experts[2])?;
         let sd = sh.as_ref().map(|(w, a, g)| (self.t(*w), a, g));
@@ -3552,13 +3696,15 @@ impl Transformer {
             None => None,
         };
         let three = sd.as_ref().map(|(w, a, g)| [w, *a, *g]);
-        match self.fused_call(|| ops::fused_moe_down(s, &down, &act, &ids, &weights, three, x)) {
+        match self.fused_call(three.is_some(), || {
+            ops::fused_moe_down(s, &down, &act, &ids, &weights, three, x)
+        }) {
             Err(KError::Unsupported) => {
                 if let Some(sh) = &sh {
                     self.shared_down_add(s, sh, x)?;
                 }
                 let t = Tensor::new(&self.sc.gate, 0, DType::F16, &[rows, d])?;
-                mmvq_id(s, 0, &Experts::One(down), &act, &ids, Some(&weights), &t)?;
+                mmvq_id(s, 0, &Experts::one(down), &act, &ids, Some(&weights), &t)?;
                 ops::add(s, x, &t, x)
             }
             r => r,
@@ -3578,10 +3724,12 @@ impl Transformer {
         let (rows, k, ef) = (h.shape()[0], i64::from(m.used), i64::from(m.ffn));
         let (gate, up) = (self.t(gate)?, self.t(up)?);
         let act = Tensor::new(&self.sc.act, 0, DType::F16, &[rows, k, ef])?;
-        match self.fused_call(|| ops::fused_moe_gate_up(s, &gate, &up, h, ids, &act)) {
+        match self.fused_call(false, || {
+            ops::fused_moe_gate_up(s, &gate, &up, h, ids, &act)
+        }) {
             Err(KError::Unsupported) => {
                 let sc = [&self.sc.gate, &self.sc.up, &self.sc.act];
-                let experts = [&Experts::One(gate), &Experts::One(up)];
+                let experts = [&Experts::one(gate), &Experts::one(up)];
                 routed_act(s, 0, experts, sc, m, h, ids)?;
             }
             r => r?,
@@ -3604,8 +3752,8 @@ impl Transformer {
     }
 
     /// Whether layer `layer`'s MoE block at `rows` rows takes [`Transformer::fused_moe`]: a resident layer, no
-    /// adapters or router deltas, every projection on mmvq, and room for the shared expert's activation in t (and
-    /// for its refused down's output in gate).
+    /// adapters or router deltas, every projection on mmvq, room for the shared expert's activation in t (and
+    /// for its refused down's output in gate), and a store layer's picks in its slots.
     fn moe_fusable(
         &self,
         layer: usize,
@@ -3623,6 +3771,7 @@ impl Transformer {
             && shared_ok
             && self.adapters.get(layer).is_none_or(Option::is_none)
             && self.router_deltas.get(layer).is_none_or(Option::is_none)
+            && self.store_fits(layer, rows)
     }
 
     /// The host experts of `layer` in a step of `rows` rows, the section between moe_route and the
@@ -3714,7 +3863,7 @@ impl Transformer {
         let xo = Tensor::new(&x.out, 0, DType::F16, &[live, d])?;
         let sc = [&x.gate, &x.up, &x.act];
         let table = self.cold_tables.get(layer).and_then(Option::as_ref);
-        let experts = Experts::of([gate, up, down], cold, table, |w| w.t(&x.weights))?;
+        let experts = Experts::of([gate, up, down], cold, table, false, |w| w.t(&x.weights))?;
         host_routed(&x.s, host_rows, experts, sc, m, &xh, &xi, &xw, &xo)?;
         let act = [&x.act, &x.gate, &x.up];
         let y = ad
@@ -3760,8 +3909,9 @@ impl Transformer {
     /// part (mmvq_id over the layer's slots, the ids remapped and the host experts' weights 0)
     /// joins the residual x here when a host part follows; the host's part (one row per (row,
     /// slot), its f32 outputs summed per row in slot order and rounded to f16 once) is then the
-    /// output, the scratch t. A row's bytes depend on the residency only: a part that has none of
-    /// its experts adds an exact 0, and the host part runs per pair at any batch ([`HOST_ROWS`]).
+    /// output, the scratch t. Qwen 4, whose residual is not x, sums both into the output. A row's
+    /// bytes depend on the residency only: a part that has none of its experts adds an exact 0, and
+    /// the host part runs per pair at any batch ([`HOST_ROWS`]).
     /// `count` is [`host_experts`](Self::host_experts)'.
     // ponytail: Metal's mmvq_id groups from 4 pairs per slot of the compact table, so its device
     // part can round otherwise than the row alone (and a check step's 3-row slices stop holding
@@ -3881,7 +4031,7 @@ impl Transformer {
             let hd = h.rows(if all { from } else { 0 }, nd)?;
             let od = out.rows(0, nd)?;
             let id_rows = if check { self.id_rows } else { 0 };
-            let experts = [Experts::One(g?), Experts::One(u?), Experts::One(dn?)];
+            let experts = [Experts::one(g?), Experts::one(u?), Experts::one(dn?)];
             routed(s, id_rows, experts, sc, m, &hd, &ids, &weights, &od)?;
             if !all {
                 // Back to their rows; a row without a resident expert gets an exact 0.
@@ -3898,7 +4048,9 @@ impl Transformer {
                 c.no_host += 1;
                 return Ok(());
             }
-            ops::add(s, &resid, &out, &resid)?;
+            if self.q4.is_none() {
+                ops::add(s, &resid, &out, &resid)?;
+            }
         }
         let nm = miss.len() as i64;
         x.s.upload(&x.h, 0, &gather(&mut miss.iter().map(|m| m.0)))?;
@@ -3919,12 +4071,21 @@ impl Transformer {
                 xw.rows(at, n)?,
                 xo.rows(at, n)?,
             );
-            let experts = [Experts::One(g), Experts::One(u), Experts::One(dn)];
+            let experts = [Experts::one(g), Experts::one(u), Experts::one(dn)];
             host_routed(&x.s, host_rows, experts, sc, m, &xh, &xi, &xw, &xo)?;
         }
         let mut y = vec![0f32; miss.len() * d as usize];
         x.s.download(&x.out, 0, &mut y)?;
         let mut sum = vec![0f32; live as usize * d as usize];
+        // Qwen 4's residual is its streams, which only the block's post adds to: x is not read, so the
+        // device's part goes out with the host's.
+        if self.q4.is_some() && !on.is_empty() {
+            let mut part = vec![0u16; sum.len()];
+            s.download(out.buffer(), out.offset(), &mut part)?;
+            for (a, &p) in sum.iter_mut().zip(&part) {
+                *a = qwen4::f16_to_f32(p);
+            }
+        }
         for (&(r, ..), y) in miss.iter().zip(y.chunks_exact(d as usize)) {
             for (a, b) in sum[r * d as usize..].iter_mut().zip(y) {
                 *a += b;
@@ -3987,6 +4148,10 @@ impl Transformer {
     fn t(&self, w: W) -> Result<Tensor<'_>, KError> {
         if w.side {
             return w.t(self.side.as_ref().ok_or(KError::InvalidArg)?);
+        }
+        if let Some(off) = w.off.checked_sub(store::STORE_BASE) {
+            let st = self.store.as_ref().ok_or(KError::InvalidArg)?;
+            return W { off, ..w }.t(st.buf());
         }
         match self.hi.iter().rev().find(|(_, at)| w.off >= *at) {
             Some((b, at)) => W {
@@ -4322,8 +4487,21 @@ impl Model for Transformer {
         Ok(true)
     }
 
+    fn step_status(&self) -> Result<(), KError> {
+        self.store_status()?;
+        // A history page the answering thread could not read left its route's slot unfilled.
+        let pages = self
+            .q4
+            .as_ref()
+            .and_then(|q| q.qsa.as_ref()?.pages.as_ref());
+        pages.map_or(Ok(()), qsa_pages::Pages::status)
+    }
+
     fn run_host(&self, s: &Stream, tag: u64, live: u32) -> Result<(), KError> {
         let (layer, rows, check) = untag(tag);
+        if self.store_replay(s, layer, rows, i64::from(live))? {
+            return Ok(());
+        }
         // On an all-split load no layer waits on the route log, so a replay's routes skew nothing.
         let count = self.split_cache().is_some() && self.route_log.is_none();
         self.host_experts(s, layer, rows, 0, i64::from(live), check, count)
@@ -4451,6 +4629,76 @@ impl Model for Transformer {
             Some(_) => self.host_rows_q4(s, rows),
             None => Ok(()),
         }
+    }
+
+    fn page_spec(&self, block_tokens: u32) -> Option<crate::PageSpec> {
+        let pages = self
+            .q4
+            .as_ref()
+            .and_then(|q| q.qsa.as_ref()?.pages.as_ref());
+        let row = DType::F16.bytes(u64::from(self.cfg.n_kv_heads) * u64::from(self.cfg.head_dim));
+        pages.and_then(|p| p.spec(block_tokens, row))
+    }
+
+    fn sync_pages(
+        &mut self,
+        s: &Stream,
+        pool: &KvPool,
+        step: &crate::PageStep,
+    ) -> Result<bool, KError> {
+        let pages = self
+            .q4
+            .as_mut()
+            .and_then(|q| q.qsa.as_mut()?.pages.as_mut());
+        match pages {
+            Some(p) => p.sync(s, pool, step),
+            None if step.outs.is_empty() && step.cache.is_empty() && step.plane.is_empty() => {
+                Ok(true)
+            }
+            None => Err(KError::Unsupported),
+        }
+    }
+}
+
+impl Transformer {
+    /// [`Model::page_spec`] of the model in `g` before it loads, for a load's plan: None where its
+    /// history pages cannot leave the pool.
+    pub fn page_spec_of(
+        g: &Gguf,
+        c: &ModelConfig,
+        block_tokens: u32,
+    ) -> Result<Option<crate::PageSpec>, LoadError> {
+        qwen4::page_spec_of(g, c, block_tokens)
+    }
+
+    /// Qwen 4's history pages on the SSD from now on, in place of what `LARCH_QSA_PAGES` set at load
+    /// (`None` turns them off), before a scheduler asks for [`Model::page_spec`]: a store that holds
+    /// pages drops them, and its page file. Any other model ignores it.
+    pub fn set_qsa_pages(&mut self, pages: Option<QsaPages>) {
+        if let Some(sp) = self.q4.as_mut().and_then(|q| q.qsa.as_mut()) {
+            sp.set_pages(pages);
+        }
+    }
+
+    /// Empties the history pages' file, so every later read of a page comes back short: a test's
+    /// stand-in for an SSD that fails a read. Debug builds only.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn empty_qsa_page_file(&self) -> std::io::Result<()> {
+        let pages = self
+            .q4
+            .as_ref()
+            .and_then(|q| q.qsa.as_ref()?.pages.as_ref());
+        pages.map_or(Ok(()), qsa_pages::Pages::empty_file)
+    }
+
+    /// The history pages' fetch-step counts since they started; `None` while they are off.
+    pub fn qsa_page_stats(&self) -> Option<PageStats> {
+        let pages = self
+            .q4
+            .as_ref()
+            .and_then(|q| q.qsa.as_ref()?.pages.as_ref());
+        pages.and_then(qsa_pages::Pages::stats)
     }
 }
 
@@ -4660,7 +4908,7 @@ impl Transformer {
             let n = norms.as_ref().map(|[a, b]| [a, b]);
             let qi = pairs.as_ref().unwrap_or(q);
             let pool = (kv, layer);
-            match self.fused_call(|| {
+            match self.fused_call(false, || {
                 ops::fused_attn_in(
                     s,
                     qi,
@@ -5211,6 +5459,69 @@ mod tests {
     use crate::{Arch, tiny};
     use larch_kernels::CPU;
 
+    /// INT8 experts run calls of [`FUSED_ID_ROWS`] rows or more (prompt chunks) as `mmvq_id_i8` and
+    /// shorter ones (decode, a check step's slices) as `mmvq_id`, bit for bit; other experts run
+    /// `mmvq_id` at any row count.
+    #[test]
+    fn int8_experts_take_prompt_rows_only() {
+        let dev = Device::open(CPU).unwrap();
+        let s = Stream::new(&dev).unwrap();
+        let (e, n, k, slots) = (4i64, 8i64, 64i64, 2i64);
+        let buf = |bytes: &[u8]| {
+            let b = Buffer::alloc(&dev, bytes.len() as u64).unwrap();
+            s.upload(&b, 0, bytes).unwrap();
+            b
+        };
+        let vals: Vec<f32> = (0..e * n * k)
+            .map(|i| (i * 37 % 101 - 50) as f32 / 25.0)
+            .collect();
+        let mut q = vec![0u8; (e * n * k / 32 * 34) as usize];
+        q8_0(&vals, &mut q);
+        let wb = buf(&q);
+        let w = Tensor::new(&wb, 0, DType::Q8_0, &[e * n, k]).unwrap();
+        let rows = 40i64;
+        let xs: Vec<u8> = (0..rows * k)
+            .flat_map(|i| f16_bits((i * 53 % 97 - 48) as f32 / 7.0).to_le_bytes())
+            .collect();
+        let ids: Vec<u8> = (0..rows * slots)
+            .flat_map(|i| ((i * 3 + i / slots) as i32 % e as i32).to_le_bytes())
+            .collect();
+        let (xb, ib) = (buf(&xs), buf(&ids));
+        let ob = Buffer::alloc(&dev, (rows * slots * n * 2) as u64).unwrap();
+        let run = |r: i64, f: &dyn Fn(&Tensor, &Tensor, &Tensor) -> Result<(), KError>| {
+            let x = Tensor::new(&xb, 0, DType::F16, &[r, k]).unwrap();
+            let i = Tensor::new(&ib, 0, DType::I32, &[r, slots]).unwrap();
+            let o = Tensor::new(&ob, 0, DType::F16, &[r, slots, n]).unwrap();
+            f(&x, &i, &o).unwrap();
+            let mut got = vec![0u8; (r * slots * n * 2) as usize];
+            s.download(&ob, 0, &mut got).unwrap();
+            got
+        };
+        let [plain, int8] = [false, true].map(|i8| Experts {
+            i8,
+            ..Experts::one(w)
+        });
+        for r in [FUSED_ID_ROWS - 1, FUSED_ID_ROWS, rows] {
+            let id = run(r, &|x, i, o| ops::mmvq_id(&s, &w, x, i, None, None, o));
+            let id8 = run(r, &|x, i, o| ops::mmvq_id_i8(&s, &w, None, x, i, None, o));
+            assert_ne!(
+                id, id8,
+                "the policies agree at {r} rows: the test cannot tell them apart"
+            );
+            let want = if r < FUSED_ID_ROWS { &id } else { &id8 };
+            assert_eq!(
+                &run(r, &|x, i, o| int8.mmvq_id(&s, x, i, None, o)),
+                want,
+                "{r} rows"
+            );
+            assert_eq!(
+                run(r, &|x, i, o| plain.mmvq_id(&s, x, i, None, o)),
+                id,
+                "{r} rows"
+            );
+        }
+    }
+
     /// Two logical CPUs stay with the engine's thread and the GPU driver's; never fewer than one.
     #[test]
     fn host_experts_leave_two_cpus_to_the_engine_and_the_driver() {
@@ -5244,6 +5555,7 @@ mod tests {
             let plan = ExpertPlan {
                 resident,
                 dynamic: false,
+                store: false,
             };
             let mut m = Transformer::load_cached(&path, &dev, &s, 3, &plan).unwrap();
             let h = Histogram::uniform(0, tiny::LAYERS, tiny::EXPERTS);
@@ -5389,6 +5701,21 @@ mod tests {
             shape,
             ndim: 2,
             side: false,
+        }
+    }
+
+    /// The fused entries default on for CUDA's sm_86, sm_89 and sm_120 only; HIP and the CPU take none.
+    #[test]
+    fn fused_defaults_take_sm86_sm89_sm120() {
+        for arch in [75, 80, 86, 87, 89, 90, 100, 120, 121] {
+            assert_eq!(
+                fused_defaults(Backend::Cuda, arch).moe,
+                [86, 89, 120].contains(&arch),
+                "sm_{arch}"
+            );
+        }
+        for backend in [Backend::Cpu, Backend::Hip] {
+            assert!(!fused_defaults(backend, 120).moe, "{backend:?}");
         }
     }
 
@@ -6832,6 +7159,7 @@ mod tests {
         let plan = ExpertPlan {
             resident: vec![vec![0, 1], vec![3]],
             dynamic: false,
+            store: false,
         };
         let mut m = Transformer::load_chunked(
             &path,
@@ -7011,6 +7339,7 @@ mod tests {
         let plan = ExpertPlan {
             resident: vec![vec![0, 1], vec![3]],
             dynamic: false,
+            store: false,
         };
         let m = Transformer::load_cached(&path, &dev, &s, 8, &plan).unwrap();
         std::fs::remove_file(&path).unwrap();
@@ -7049,6 +7378,7 @@ mod tests {
             let plan = ExpertPlan {
                 resident,
                 dynamic: false,
+                store: false,
             };
             let mut m = Transformer::load_cached(&path, &dev, &s, 8, &plan).unwrap();
             let h = Histogram::uniform(0, tiny::LAYERS, tiny::EXPERTS);
@@ -7089,6 +7419,7 @@ mod tests {
         let plan = ExpertPlan {
             resident: vec![vec![0, 1], vec![3]],
             dynamic: false,
+            store: false,
         };
         let split = Transformer::load_cached(&path, &dev, &s, 8, &plan).unwrap();
         std::fs::remove_file(&path).unwrap();

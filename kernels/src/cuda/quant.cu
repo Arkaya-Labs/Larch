@@ -1747,6 +1747,32 @@ struct moe_tiles {
   bool cold;
 };
 
+// Tile t of a grouped call, M pairs a tile: its expert e, e's slot in this launch's tensor, and its pairs (`rows`
+// of them from `pair`, past M in an expert's last tile, where the rest are padding). False where t is past the
+// call's tiles (the grid is their upper bound) or is the other launch's (hot or cold).
+template <int M>
+__device__ __forceinline__ bool moe_tile(const moe_tiles& g, int t, int& e, int64_t& slot, int64_t& rows,
+                                         const int32_t*& pair) {
+  if (t >= g.tile[g.experts]) return false;
+  int hi = g.experts - 1;  // e: the last expert whose tiles start at or before t, so a nonempty one
+  e = 0;
+  while (e < hi) {
+    const int mid = (e + hi + 1) / 2;
+    if (g.tile[mid] <= t) e = mid;
+    else hi = mid - 1;
+  }
+  slot = e;
+  if (g.table) {
+    const int32_t s = g.table[e];
+    if ((s < 0) != g.cold) return false;
+    slot = s < 0 ? -1 - int64_t(s) : s;
+  }
+  const int64_t first = int64_t(t - g.tile[e]) * M;
+  rows = g.count[e] - first;
+  pair = g.pairs + g.start[e] + first;
+  return true;
+}
+
 // A shared tile holds rounded weights, never a full dequantized matrix. Padding avoids shared-memory
 // bank conflicts in the tensor-core loads; the existing decoder preserves dequant + GEMM rounding.
 // Id (the grouped mmvq_id): a block's M rows are one tile of an expert's pairs (g), w that expert's n rows of w.
@@ -1768,23 +1794,8 @@ __global__ void quant_gemm_k(const uint8_t* __restrict__ w, int64_t w_ld, int64_
   int e = 0;
   const int32_t* pair = nullptr;
   if constexpr (Id) {
-    const int t = int(m0 / M);
-    if (t >= g.tile[g.experts]) return;  // past the tiles of this call: the grid is their upper bound
-    int hi = g.experts - 1;  // e: the last expert whose tiles start at or before t, so a nonempty one
-    while (e < hi) {
-      const int mid = (e + hi + 1) / 2;
-      if (g.tile[mid] <= t) e = mid;
-      else hi = mid - 1;
-    }
-    int64_t slot = e;
-    if (g.table) {
-      const int32_t s = g.table[e];
-      if ((s < 0) != g.cold) return;  // the other launch's tile
-      slot = s < 0 ? -1 - int64_t(s) : s;
-    }
-    const int64_t first = int64_t(t - g.tile[e]) * M;
-    rows = g.count[e] - first;
-    pair = g.pairs + g.start[e] + first;
+    int64_t slot = 0;
+    if (!moe_tile<M>(g, int(m0 / M), e, slot, rows, pair)) return;
     w += slot * n * w_ld;
   }
   const int64_t k_begin = Split ? int64_t(blockIdx.y) * k_chunk : 0;
@@ -1941,40 +1952,41 @@ static bool quant_gemm_split(const stream& s, const view& w, const view& x, cons
 
 static void quant_gemm_panels(const stream& s, const view& w, const view& x, const view& b, const view& o);
 
-// Resource discovery and any opt-in happen at stream creation, never inside graph capture.
-template<int T, int J, bool StreamK = false> static cudaError_t quant_i8_tile_init(stream& s, int& optin_limit) {
+// Resource discovery and any opt-in happen at stream creation, never inside graph capture. resident: the blocks of
+// 256 threads with `dynamic` shared bytes an SM holds of kernel, 0 where it would use local memory or exceed the
+// opt-in shared limit.
+template <class K> static cudaError_t quant_i8_fits(stream& s, K kernel, int dynamic, int& optin_limit, int& resident) {
+  resident = 0;
   cudaFuncAttributes attributes{};
-  cudaError_t e;
-  if constexpr (StreamK) e = cudaFuncGetAttributes(&attributes, mmq_streamk::gemm<T, J>);
-  else e = cudaFuncGetAttributes(&attributes, mmq_q4::gemm<T, J>);
+  cudaError_t e = cudaFuncGetAttributes(&attributes, kernel);
   if (e != cudaSuccess) return e;
   // Advertise only kernels that can launch this block without compiled local-memory traffic.
   if (attributes.maxThreadsPerBlock < 256 || attributes.localSizeBytes != 0) return cudaSuccess;
-  constexpr int dynamic = mmq_q4::shared_bytes<J>;
   if (size_t(dynamic) + attributes.sharedSizeBytes > size_t(s.shared_mem_per_block)) {
     if (optin_limit < 0) {
       e = cudaDeviceGetAttribute(&optin_limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, s.ordinal);
       if (e != cudaSuccess) return e;
     }
     if (size_t(dynamic) + attributes.sharedSizeBytes > size_t(optin_limit)) return cudaSuccess;
-    if constexpr (StreamK)
-      e = cudaFuncSetAttribute(mmq_streamk::gemm<T, J>, cudaFuncAttributeMaxDynamicSharedMemorySize, dynamic);
-    else e = cudaFuncSetAttribute(mmq_q4::gemm<T, J>, cudaFuncAttributeMaxDynamicSharedMemorySize, dynamic);
+    e = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, dynamic);
     if (e != cudaSuccess) return e;
   }
-  int resident = 0;
-  if constexpr (StreamK)
-    e = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&resident, mmq_streamk::gemm<T, J>, 256, dynamic);
-  else e = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&resident, mmq_q4::gemm<T, J>, 256, dynamic);
-  if (e != cudaSuccess) return e;
   // Shared-memory opt-in alone does not prove that the register/block footprint fits.
-  if (resident < 1) return cudaSuccess;
+  return cudaOccupancyMaxActiveBlocksPerMultiprocessor(&resident, kernel, 256, dynamic);
+}
+template<int T, int J, bool StreamK = false> static cudaError_t quant_i8_tile_init(stream& s, int& optin_limit) {
+  int resident = 0;
+  cudaError_t e;
+  if constexpr (StreamK) e = quant_i8_fits(s, mmq_streamk::gemm<T, J>, mmq_q4::shared_bytes<J>, optin_limit, resident);
+  else e = quant_i8_fits(s, mmq_q4::gemm<T, J>, mmq_q4::shared_bytes<J>, optin_limit, resident);
+  if (e != cudaSuccess || resident < 1) return e;
   uint32_t& tiles = s.quant_i8_tiles[T - LARCH_Q4_K];
   tiles |= uint32_t(1) << (J / 8 - 1 + (StreamK ? 16 : 0));
   if constexpr (StreamK)
     if (resident >= 2) tiles |= uint32_t(1) << (J / 8 - 1 + 20);
   return cudaSuccess;
 }
+template <int T> static cudaError_t quant_i8_id_init(stream& s, int& optin_limit);
 template<int T> static cudaError_t quant_i8_format_init(stream& s, int& optin_limit) {
   cudaError_t e = quant_i8_tile_init<T, 8>(s, optin_limit);
   if (!e) e = quant_i8_tile_init<T, 16>(s, optin_limit);
@@ -1984,12 +1996,14 @@ template<int T> static cudaError_t quant_i8_format_init(stream& s, int& optin_li
   if (!e) e = quant_i8_tile_init<T, 128>(s, optin_limit);
   if (!e) e = quant_i8_tile_init<T, 8, true>(s, optin_limit);
   if (!e) e = quant_i8_tile_init<T, 16, true>(s, optin_limit);
+  if (!e) e = quant_i8_id_init<T>(s, optin_limit);
   return e;
 }
 // The INT8 route is opt-in, so its probe never fails a stream: any error means no INT8 tiles, is
 // cleared, and callers keep their fallback. CUDA only, like the rest of this section.
 void quant_i8_init(stream& s) {
   for (uint32_t& tiles : s.quant_i8_tiles) tiles = 0;
+  s.quant_i8_id = 0;
   if (s.image_arch < 800) return;
   int optin_limit = -1;
   cudaError_t e = cudaError_t(vv_fault_quant_i8_probe);
@@ -1999,8 +2013,10 @@ void quant_i8_init(stream& s) {
   if (!e) e = quant_i8_format_init<LARCH_Q5_K>(s, optin_limit);
   if (!e) e = quant_i8_format_init<LARCH_Q4_0>(s, optin_limit);
   if (!e) e = quant_i8_format_init<LARCH_Q5_0>(s, optin_limit);
+  if (!e) e = quant_i8_id_init<LARCH_Q3_K>(s, optin_limit);  // the grouped tile only (mmvq_id_i8)
   if (e) {
     for (uint32_t& tiles : s.quant_i8_tiles) tiles = 0;
+    s.quant_i8_id = 0;
     (void)cudaGetLastError();
   }
 }
@@ -2292,6 +2308,139 @@ static bool mmvq_id_grouped(const stream& s, const view& w, const view& wc, cons
              o.ld);
   }
   return true;
+}
+
+// mmvq_id_i8's tile: block (t, n0) runs tile t of an expert's pairs (moe_tiles, MOE_TILE a tile, so a pair's sums
+// never depend on how many pairs share its expert) on 128 of its weight rows through mmq_q4's J16 tile, as the
+// grouped quant_gemm_k does on its f16 tiles. x: the call's rows packed by mmq_q4::pack (x_rows of them), pair p
+// reading packed row p / slots + (p % slots) slot_rows (slot_rows 0 for gate and up, whose slots share a row) and
+// writing row p / slots of out, at slot p % slots (out_slot apart). w: this launch's tensor, the hot or cold experts.
+template <int T>
+__global__ void VV_I8_ID_BOUNDS(T)
+    gemm_id(const uint8_t* w, int64_t w_ld, int64_t n, int64_t k, const uint32_t* x, int64_t x_rows,
+            int64_t slot_rows, bool aligned4, void* out, int64_t out_ld, bool f32, int64_t n_tiles, moe_tiles g) {
+  constexpr int J = MOE_TILE;
+  extern __shared__ __align__(16) uint32_t memory[];
+  const int lane = int(threadIdx.x) % 32, warp = int(threadIdx.x) / 32;
+  const int64_t n0 = int64_t(blockIdx.x) % n_tiles * mmq_q4::weight_rows;
+  int e = 0;
+  int64_t slot = 0, live = 0;
+  const int32_t* pair = nullptr;
+  if (!moe_tile<J>(g, int(blockIdx.x / n_tiles), e, slot, live, pair)) return;  // uniform over the block
+  float acc[J / 8][4] = {};
+  const mmq_q4::gather rows{pair, g.slots, int(live < J ? live : J), slot_rows};
+  mmq_q4::accumulate_segment<T, J, true>(w + slot * n * w_ld, w_ld, n, x, x_rows, aligned4, n0, 0, 0, k, memory, acc,
+                                         rows);
+#pragma unroll
+  for (int j = 0; j < J; j += 8)
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+      const int64_t row = n0 + warp * 16 + lane / 4 + l / 2 * 8;
+      const int i = j + lane % 4 * 2 + l % 2;
+      if (row < n && i < live) {
+        const int64_t at = pair[i] / g.slots * out_ld + pair[i] % g.slots * g.out_slot + row;
+        if (f32) static_cast<float*>(out)[at] = acc[j / 8][l];
+        else static_cast<__half*>(out)[at] = __float2half_rn(acc[j / 8][l]);
+      }
+    }
+}
+
+template <int T> static cudaError_t quant_i8_id_init(stream& s, int& optin_limit) {
+  int resident = 0;
+  const cudaError_t e = quant_i8_fits(s, gemm_id<T>, mmq_q4::shared_bytes<MOE_TILE>, optin_limit, resident);
+  if (e == cudaSuccess && resident >= 1) s.quant_i8_id |= uint32_t(1) << T;
+  return e;
+}
+
+// mmvq_id_i8 at T: mmvq_id_grouped's pairs and tiles, x packed once (mmq_q4::pack), then gemm_id over the hot
+// experts' tiles and, mixed, the cold ones' from wc; weighted, the pairs' f32 results to moe_combine_k in blocks of
+// rows within MOE_PARTIAL_BYTES. No host sync and no allocation but the scratch, so a graph may capture it. Shapes
+// past the grid or the 32 MiB packing budget answer UNSUPPORTED before anything is enqueued.
+template <int T>
+static void mmvq_id_i8_issue(const stream& s, const view& w, const view& wc, const view& table, const view& x,
+                             const view& ids, const view& wt, const view& o) {
+  const int64_t slots = ids.cols, n = o.shape[o.ndim - 1], k = w.cols,
+                experts = table.p ? table.rows : w.rows / n;
+  const bool weighted = wt.p != nullptr, per_slot = x.ndim == 3;
+  // Packed rows: x's rows, or for the down slot j's rows at j x.rows (slot_rows).
+  const int64_t x_rows = x.rows * (per_slot ? slots : 1), slot_rows = per_slot ? x.rows : 0;
+  const int64_t block = weighted ? std::clamp<int64_t>(int64_t(MOE_PARTIAL_BYTES / uint64_t(4 * slots * n)), 1, x.rows)
+                                 : x.rows;
+  const int64_t pairs = block * slots, tiles = (pairs + MOE_TILE - 1) / MOE_TILE + std::min(experts, pairs),
+                n_tiles = (n + mmq_q4::weight_rows - 1) / mmq_q4::weight_rows;
+  const uint64_t packed_bytes = uint64_t(x_rows) * uint64_t(k / 128) * mmq_q4::activation_stride * 4;
+  if (n_tiles * tiles > INT_MAX || x.rows * (k / 128) > INT_MAX || packed_bytes > uint64_t(32) << 20)
+    throw failure{LARCH_ERR_UNSUPPORTED, "INT8 grouped expert grid or packing budget"};
+  const uint64_t lists = (uint64_t(3 * experts + 1 + pairs) * 4 + 15) / 16 * 16,
+                 partial = weighted ? (uint64_t(pairs * n) * 4 + 15) / 16 * 16 : 0;
+  const scratch mem(lists + partial + packed_bytes, s);
+  int32_t *const count = static_cast<int32_t*>(mem.p), *const start = count + experts, *const tile = start + experts,
+                *const list = tile + experts + 1;
+  const moe_tiles g{count, start, tile, list, int(experts), int(slots), 0, n, table.as<int32_t>(), false};
+  float* const y = reinterpret_cast<float*>(static_cast<uint8_t*>(mem.p) + lists);
+  auto* const packed = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(mem.p) + lists + partial);
+  for (int64_t j = 0; j < (per_slot ? slots : 1); ++j)
+    mmq_q4::pack<<<unsigned(x.rows * (k / 128)), 128, 0, s.s>>>(x.as<__half>() + j * k, x.ld, x.rows, x_rows, k,
+                                                                 packed + j * x.rows * mmq_q4::activation_stride);
+  const int per_block = ID_THREADS / s.warp;
+  const unsigned expert_blocks = unsigned((experts + per_block - 1) / per_block);
+  const bool f32 = o.dtype == LARCH_F32;
+  const auto aligned4 = [](const view& v) { return (uintptr_t(v.p) | uint64_t(v.row_bytes)) % 4 == 0; };
+  for (int64_t r0 = 0; r0 < x.rows; r0 += block) {
+    const int64_t rows = std::min(block, x.rows - r0);
+    const int p = int(rows * slots);
+    const int32_t* id = ids.as<int32_t>() + r0 * ids.ld;
+    launch(moe_count_k, expert_blocks, ID_THREADS, s.s, id, ids.ld, int(slots), p, int(experts), count);
+    launch(moe_place_k, expert_blocks, ID_THREADS, s.s, id, ids.ld, int(slots), p, int(experts), count, start, tile,
+           list);
+    // The block's packed rows start at row r0 of x (of each slot's): every K128 chunk shifts alike.
+    const uint32_t* xb = packed + r0 * mmq_q4::activation_stride;
+    uint8_t* const dst = o.p + r0 * o.ld * (f32 ? 4 : 2);
+    void* const out = weighted ? static_cast<void*>(y) : dst;
+    const int64_t out_ld = weighted ? slots * n : o.ld;
+    gemm_id<T><<<unsigned(n_tiles * tiles), 256, mmq_q4::shared_bytes<MOE_TILE>, s.s>>>(
+        w.p, w.row_bytes, n, k, xb, x_rows, slot_rows, aligned4(w), out, out_ld, weighted || f32, n_tiles, g);
+    if (table.p) {
+      moe_tiles gc = g;
+      gc.cold = true;
+      gemm_id<T><<<unsigned(n_tiles * tiles), 256, mmq_q4::shared_bytes<MOE_TILE>, s.s>>>(
+          wc.p, wc.row_bytes, n, k, xb, x_rows, slot_rows, aligned4(wc), out, out_ld, weighted || f32, n_tiles, gc);
+    }
+    ck(cudaGetLastError(), "mmvq_id_i8 launch");
+    if (!weighted) continue;
+    const dim3 grid = rows_grid(rows, n, 256);
+    const float* const wr = wt.as<float>() + r0 * wt.ld;
+    if (f32)
+      launch(moe_combine_k<float>, grid, 256, s.s, y, n, int(slots), wr, wt.ld, reinterpret_cast<float*>(dst), o.ld);
+    else
+      launch(moe_combine_k<__half>, grid, 256, s.s, y, n, int(slots), wr, wt.ld, reinterpret_cast<__half*>(dst), o.ld);
+  }
+}
+
+larch_status mmvq_id_i8(larch_stream* vs, const larch_tensor* w_hot, const larch_tensor* w_cold_or_null,
+                         const larch_tensor* table_or_null, const larch_tensor* x_f16, const larch_tensor* ids_i32,
+                         const larch_tensor* weights_or_null, const larch_tensor* out) {
+  return run("mmvq_id_i8", vs, [&](const stream& s) {
+    const cpu::mmvq_id_mixed_checked c = cpu::check_mmvq_id_i8(sizer(s), w_hot, w_cold_or_null, table_or_null, x_f16,
+                                                               ids_i32, weights_or_null, out);
+    const view w = c.id.w, wc = c.cold, table = c.table, x = c.id.x, ids = c.id.ids, wt = c.id.weights,
+               o = c.id.out;
+    aligned({w, wc, table, x, ids, wt, o});
+    // Refuse before the empty-row return, so the answer does not depend on the row count.
+    if (!(s.quant_i8_id >> w.dtype & 1) || w.cols % 128 || !c.id.ids.cols)
+      throw failure{LARCH_ERR_UNSUPPORTED, "INT8 grouped expert dtype, k or slots"};
+    if (!x.rows) return;
+    switch (w.dtype) {
+      case LARCH_Q4_K: return mmvq_id_i8_issue<LARCH_Q4_K>(s, w, wc, table, x, ids, wt, o);
+      case LARCH_Q5_K: return mmvq_id_i8_issue<LARCH_Q5_K>(s, w, wc, table, x, ids, wt, o);
+      case LARCH_Q6_K: return mmvq_id_i8_issue<LARCH_Q6_K>(s, w, wc, table, x, ids, wt, o);
+      case LARCH_Q8_0: return mmvq_id_i8_issue<LARCH_Q8_0>(s, w, wc, table, x, ids, wt, o);
+      case LARCH_Q4_0: return mmvq_id_i8_issue<LARCH_Q4_0>(s, w, wc, table, x, ids, wt, o);
+      case LARCH_Q5_0: return mmvq_id_i8_issue<LARCH_Q5_0>(s, w, wc, table, x, ids, wt, o);
+      case LARCH_Q3_K: return mmvq_id_i8_issue<LARCH_Q3_K>(s, w, wc, table, x, ids, wt, o);
+      default: throw failure{LARCH_ERR_UNSUPPORTED, "INT8 grouped expert dtype"};
+    }
+  });
 }
 #endif
 

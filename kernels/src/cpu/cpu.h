@@ -86,7 +86,7 @@ void to_f32(larch_dtype t, const uint8_t* src, int64_t n, float* dst);
 // quantize_row_q8_0_ref) or fp8_e4m3.
 void kv_from_f32(larch_dtype t, const float* src, int64_t n, uint8_t* dst);
 // Group g (32 weights) of a quant row as quant_gemm_i8 reads it: weight j is s[j / 16] q[j] - m, with GGML's own
-// scales (Q6_K: one per 16 weights) and minimum (0 for the symmetric formats).
+// scales (Q6_K and Q3_K: one per 16 weights) and minimum (0 for the symmetric formats).
 void i8_group(larch_dtype t, const uint8_t* row, int64_t g, int8_t* q, float* s, float* m);
 larch_status quant_gemm_i8(larch_stream*, const larch_tensor*, const larch_tensor*,
                             const larch_tensor*, const larch_tensor*);
@@ -170,6 +170,20 @@ struct mmvq_id_mixed_checked {
 mmvq_id_mixed_checked check_mmvq_id_mixed(const sizer&, const larch_tensor* w_hot, const larch_tensor* w_cold,
                                           const larch_tensor* table, const larch_tensor* x, const larch_tensor* ids,
                                           const larch_tensor* weights, const larch_tensor* out);
+// moe_store_route: ids and out i32 [rows, used], dense rows; table i32 [experts]; live in [1, rows]; the link's
+// header, picks and copies inside link (off a multiple of 8, live x used <= max_picks); value's low 8 bits 0; spin > 0.
+// link, staging and slots are the stream's buffers; their sizes are returned.
+struct moe_store_route_checked {
+  meta ids, table, out;
+  uint64_t link_bytes = 0, staging_bytes = 0, slots_bytes = 0;
+};
+moe_store_route_checked check_moe_store_route(const sizer&, const larch_store_route* r, const larch_tensor* ids,
+                                              uint32_t live, const larch_tensor* table, const larch_tensor* out);
+// mmvq_id_i8: mmvq_id's checks without a bias, or with w_cold and table (both or neither) mmvq_id_mixed's; every
+// expert tensor of one dtype with an INT8 policy (any quant but Q2_K and NVFP4).
+mmvq_id_mixed_checked check_mmvq_id_i8(const sizer&, const larch_tensor* w_hot, const larch_tensor* w_cold_or_null,
+                                       const larch_tensor* table_or_null, const larch_tensor* x, const larch_tensor* ids,
+                                       const larch_tensor* weights, const larch_tensor* out);
 // dequant (out is f16 of w's shape).
 struct dequant_checked {
   meta w, out;
@@ -193,6 +207,8 @@ attn_full_checked check_attn_full(const sizer&, const larch_tensor* q, const lar
                                   uint32_t seg_len, const larch_tensor* out);
 // gelu (a = x, no b).
 elementwise_checked check_gelu(const sizer&, const larch_tensor* x, const larch_tensor* out);
+// to_f16 (a = x f32, no b).
+elementwise_checked check_to_f16(const sizer&, const larch_tensor* x, const larch_tensor* out);
 // draft_conv; stage is 0 or 1.
 struct draft_conv_checked {
   meta x, dyn, base, out;
@@ -448,6 +464,24 @@ qsa_attn_checked check_qsa_attn(const sizer&, const larch_tensor* q, const larch
                                 const larch_tensor* block_table, const larch_tensor* q_start_pos,
                                 const larch_tensor* lens, uint32_t block, uint32_t top_blocks,
                                 const larch_tensor* out);
+// qsa_select: the index query, the plane head's pooled keys (its k), the plane's block table, start (null in the
+// decode form), lens and the picks.
+struct qsa_select_checked {
+  meta iq, keys, table, start, lens, picks;
+};
+qsa_select_checked check_qsa_select(const sizer&, const larch_tensor* iq, const larch_kv_pool* plane, uint32_t head,
+                                    const larch_tensor* plane_table, const larch_tensor* q_start_pos,
+                                    const larch_tensor* lens, uint32_t block, uint32_t top_blocks,
+                                    const larch_tensor* picks);
+// qsa_attn_located: attn_checked's (start null in the decode form) plus the located slots.
+struct qsa_located_checked {
+  attn_checked attn;
+  meta located;
+};
+qsa_located_checked check_qsa_attn_located(const sizer&, const larch_tensor* q, const larch_kv_pool* pool,
+                                           const larch_tensor* located, const larch_tensor* block_table,
+                                           const larch_tensor* q_start_pos, const larch_tensor* lens, uint32_t block,
+                                           uint32_t top_blocks, const larch_tensor* out);
 // One layer of pool buffer b as [slots, n_kv_heads * head_dim] of the pool's dtype (ops.cpp).
 meta pool_layer(const sizer& bytes, const larch_kv_pool* p, const larch_buffer* b, const char* what);
 // The checks all three attention ops share (ops.cpp).

@@ -30,7 +30,7 @@ use larch_records::LoadError;
 
 use crate::gguf::{self, Gguf, Value, code};
 use crate::transformer::{PAGE, wrap_map};
-use crate::{Arch, Model, ModelConfig, RopeCfg, StateBatch, StepBatch, Taps};
+use crate::{Arch, EmbedRun, Model, ModelConfig, RopeCfg, StateBatch, StepBatch, Taps};
 
 /// llama.cpp's limit on cache slots (`LLAMA_MAX_LAYERS`), which bounds the visits.
 const MAX_VISITS: u32 = 512;
@@ -984,7 +984,12 @@ impl Inkling {
         Ok(())
     }
 
-    /// mmvq_id in slices of [`MMVQ_ROWS`] rows.
+    /// mmvq_id over every row at once, so a backend can group a prefill's pairs by expert and read each expert once
+    /// (Metal's tensor tile from 4 pairs an expert: NVFP4 gate-up [2,304, 2,304] at 512 rows 46.6 -> 4.1 ms). A
+    /// grouped step rounds its rows otherwise than their decode, as the 35B's do: so does a decode row that shares a
+    /// step with another chat's prefill chunk. What keeps a draft check's rows per pair is the backend's check mode
+    /// (Metal's after mmvq_verify), not their count: Inkling's check steps must turn it on when it gains a drafter.
+    /// The CPU reference runs per pair at any count.
     fn experts(
         &self,
         s: &Stream,
@@ -994,22 +999,7 @@ impl Inkling {
         weights: Option<&Tensor>,
         out: &Tensor,
     ) -> Result<(), KError> {
-        let wt = self.wt(w)?;
-        let rows = x.shape()[0];
-        for at in (0..rows).step_by(MMVQ_ROWS as usize) {
-            let n = (rows - at).min(MMVQ_ROWS);
-            let wr = weights.map(|w| w.rows(at, n)).transpose()?;
-            ops::mmvq_id(
-                s,
-                &wt,
-                &x.rows(at, n)?,
-                &ids.rows(at, n)?,
-                None,
-                wr.as_ref(),
-                &out.rows(at, n)?,
-            )?;
-        }
-        Ok(())
+        ops::mmvq_id(s, &self.wt(w)?, x, ids, None, weights, out)
     }
 
     /// The controller of one input: `x` and its message through the layer's rank projections, into
@@ -1389,7 +1379,8 @@ impl Inkling {
         Ok(region * per + n)
     }
 
-    /// The forward pass (llama.cpp's `inkling2_loop` graph), logits for `b.logits_rows`.
+    /// The forward pass (llama.cpp's `inkling2_loop` graph), logits for `b.logits_rows`; the rows
+    /// `embeds` names take an image's rows in place of their tokens'.
     fn pass(
         &self,
         s: &Stream,
@@ -1397,6 +1388,7 @@ impl Inkling {
         st: &StateBatch,
         kv: &KvPool,
         logits: &Tensor,
+        embeds: &[EmbedRun],
     ) -> Result<(), KError> {
         let ink = &self.ink;
         let rows = i64::from(b.decode_rows + b.prefill_rows);
@@ -1422,6 +1414,17 @@ impl Inkling {
             ink.rms_eps,
             &self.slot(cur, rows)?,
         )?;
+        // Image rows replace their rows after the norm: llama.cpp skips it for embedding input
+        // (inkling2.cpp's build_inp: "do not normalize raw embeddings").
+        for e in embeds {
+            let n = e.table.shape()[0];
+            ops::embed(
+                s,
+                &e.table,
+                &e.ids,
+                &self.slot(cur, rows)?.rows(i64::from(e.row), n)?,
+            )?;
+        }
         let (start, end) = (ink.loop_start, ink.loop_end);
         let (mut v, mut region) = (0u32, 0usize);
         let mut visit = |layer, pass, blocks: &mut Vec<usize>, cur: &mut usize, bank, region| {
@@ -1657,7 +1660,25 @@ impl Model for Inkling {
         if taps.is_some() {
             return Err(KError::Unsupported);
         }
-        self.pass(s, b, st, kv, logits)
+        self.pass(s, b, st, kv, logits, &[])
+    }
+
+    /// [`Model::forward_state`] with image rows: the state is required, as there.
+    fn forward_embeds(
+        &mut self,
+        s: &Stream,
+        b: &StepBatch,
+        state: Option<&StateBatch>,
+        kv: &KvPool,
+        logits: &Tensor,
+        taps: Option<&Taps>,
+        embeds: &[EmbedRun],
+    ) -> Result<(), KError> {
+        if taps.is_some() {
+            return Err(KError::Unsupported);
+        }
+        let st = state.ok_or(KError::InvalidArg)?;
+        self.pass(s, b, st, kv, logits, embeds)
     }
 
     fn state_slots(&self) -> u32 {

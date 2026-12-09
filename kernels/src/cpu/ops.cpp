@@ -3,11 +3,14 @@
 // with INVALID_ARG before it writes. Values in device memory (ids, slots, block tables, lengths) are
 // checked too, as a debugging aid only: on a GPU they are undefined behaviour.
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <numbers>
 #include <numeric>
 #include <optional>
+#include <thread>
 #include <vector>
 
 #include "cpu/cpu.h"
@@ -432,6 +435,30 @@ mmvq_id_mixed_checked check_mmvq_id_mixed(const sizer& bytes, const larch_tensor
   return m;
 }
 
+moe_store_route_checked check_moe_store_route(const sizer& bytes, const larch_store_route* r, const larch_tensor* ids,
+                                              uint32_t live, const larch_tensor* table, const larch_tensor* out) {
+  need(r != nullptr, "the route arguments are null");
+  moe_store_route_checked m;
+  m.link_bytes = bytes(r->link, "link");
+  m.staging_bytes = bytes(r->staging, "staging");
+  m.slots_bytes = bytes(r->slots, "slots");
+  m.ids = check_tensor(bytes, ids, "ids");
+  m.table = check_tensor(bytes, table, "table");
+  m.out = check_tensor(bytes, out, "out");
+  need(is(m.ids, LARCH_I32, 2) && m.ids.rows > 0 && m.ids.ld == m.ids.cols, "ids must be dense i32 [rows, used]");
+  need(is(m.out, LARCH_I32, 2) && m.out.rows == m.ids.rows && m.out.cols == m.ids.cols && m.out.ld == m.out.cols,
+       "out must be dense i32 of ids' shape");
+  need(is(m.table, LARCH_I32, 1) && m.table.rows > 0, "table must be i32 [experts]");
+  need(live >= 1 && int64_t(live) <= m.ids.rows, "live must be in [1, rows]");
+  need(int64_t(live) * m.ids.cols <= int64_t(r->max_picks), "live x used must be at most max_picks");
+  need(r->off % 8 == 0, "the link's offset must be a multiple of 8");
+  const uint64_t end = LARCH_STORE_COPIES_AT(r->max_picks) + uint64_t(r->max_copies) * sizeof(larch_store_copy);
+  need(r->off <= m.link_bytes && end <= m.link_bytes - r->off, "the link's header, picks and copies must fit link");
+  need(r->value % 256 == 0, "value's low 8 bits must be 0");
+  need(r->spin > 0, "spin must be positive");
+  return m;
+}
+
 // out from each (row, slot)'s expert ids[r, j] in [0, experts), whose row col `row(e, col, wr)` decodes into wr (and
 // whose bias, if any, it returns): y[r, j] = that row's GEMV of x's row r (or row (r, j)); out is y, or the weights' sum
 // of it over j ascending, rounded once. mmvq_id's sum, and mmvq_id_mixed's, which so match bit for bit. Each (r, col)
@@ -480,6 +507,70 @@ larch_status mmvq_id(larch_stream*, const larch_tensor* w_quant, const larch_ten
   });
 }
 
+// The store route on the calling thread: it asks through the link's words, as atomics, and waits (yielding) for a
+// host thread's answer, so a host thread other than the caller must answer.
+larch_status moe_store_route(larch_stream*, const larch_store_route* r, const larch_tensor* ids_i32, uint32_t live,
+                             const larch_tensor* table_i32, const larch_tensor* out_i32) {
+  return run("moe_store_route", [&] {
+    const moe_store_route_checked c = check_moe_store_route(buffer_bytes, r, ids_i32, live, table_i32, out_i32);
+    const view ids = c.ids, table = c.table, out = c.out;
+    uint8_t* const link = r->link->host + r->off;
+    // Header word i, and the device's own writes to the picks, as atomics: the host reads them concurrently.
+    const auto word = [&](size_t i) { return std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(link + 4 * i)); };
+    const auto entry = [&](int64_t e) {
+      return int32_t(
+          std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(table.row(e))).load(std::memory_order_relaxed));
+    };
+    const auto fail = [&](uint32_t why) {
+      uint32_t none = 0;
+      word(2).compare_exchange_strong(none, why, std::memory_order_acq_rel);
+    };
+    const int64_t used = ids.cols, n = int64_t(live) * used, all = ids.rows * used, experts = table.rows;
+    for (int64_t i = 0; i < n; ++i)
+      word(8 + size_t(i)).store(uint32_t(ids.i32(i / used, i % used)), std::memory_order_relaxed);
+    word(5).store(uint32_t(n), std::memory_order_relaxed);
+    // The rounds, until one maps every live pick or fails; each exit ends the call.
+    [&] {
+      for (uint32_t round = 0;; ++round) {
+        bool missing = false;
+        for (int64_t i = 0; i < all; ++i) {
+          const int32_t e = ids.i32(i / used, i % used);
+          int32_t slot = 0;
+          if (i < n && e >= 0 && e < experts) {
+            slot = entry(e);
+            if (slot < 0) missing = true, slot = 0;
+          }
+          out.set_i32(i / used, i % used, slot);
+        }
+        if (!missing) return;
+        if (round > 255) return fail(LARCH_STORE_UNANSWERED);
+        if (word(2).load(std::memory_order_acquire)) return;  // an earlier failure stands
+        const uint32_t ask = r->value + round;
+        word(0).store(ask, std::memory_order_release);
+        uint32_t polls = 0;
+        while (word(1).load(std::memory_order_acquire) != ask) {
+          if (++polls >= r->spin) return fail(LARCH_STORE_TIMEOUT);
+          std::this_thread::yield();
+        }
+        if (word(2).load(std::memory_order_acquire)) return;  // the host failed
+        const uint32_t copies = word(3).load(std::memory_order_relaxed);
+        if (copies > r->max_copies) return fail(LARCH_STORE_BAD_COPY);
+        std::vector<larch_store_copy> list(copies);
+        if (copies) std::memcpy(list.data(), link + LARCH_STORE_COPIES_AT(r->max_picks), copies * sizeof list[0]);
+        for (const larch_store_copy& k : list) {
+          const bool whole = k.src % 16 == 0 && k.dst % 16 == 0 && k.bytes % 16 == 0;
+          if (!whole || k.src > c.staging_bytes || k.bytes > c.staging_bytes - k.src || k.dst > c.slots_bytes ||
+              k.bytes > c.slots_bytes - k.dst)
+            return fail(LARCH_STORE_BAD_COPY);
+        }
+        for (const larch_store_copy& k : list)
+          if (k.bytes) std::memcpy(r->slots->host + k.dst, r->staging->host + k.src, size_t(k.bytes));
+      }
+    }();
+    word(4).store(r->value, std::memory_order_release);  // routed: the call is over
+  });
+}
+
 // mmvq_id's sums, each expert's rows read from the tensor and slot its table entry names.
 larch_status mmvq_id_mixed(larch_stream*, const larch_tensor* w_hot, const larch_tensor* w_cold,
                             const larch_tensor* table_i32, const larch_tensor* x_f16, const larch_tensor* ids_i32,
@@ -500,6 +591,78 @@ larch_status mmvq_id_mixed(larch_stream*, const larch_tensor* w_hot, const larch
   });
 }
 
+// One group of 32 activations under the explicit activation-INT8 contract: scale max |v| / 127 (0 for a zero group),
+// nearest-even codes and the original sum; a nonfinite group has NaN scale and sum and zero codes.
+struct i8_activation {
+  float d;
+  double sum;
+  int8_t q[32];
+};
+static i8_activation i8_quantize(const float* v) {
+  i8_activation a;
+  float amax = 0.0f;
+  bool finite = true;
+  a.sum = 0.0;
+  for (int j = 0; j < 32; ++j) {
+    finite = finite && std::isfinite(v[j]);
+    amax = std::max(amax, std::abs(v[j]));
+    a.sum += v[j];
+  }
+  if (!finite) {
+    a.d = std::numeric_limits<float>::quiet_NaN();
+    a.sum = std::numeric_limits<double>::quiet_NaN();
+    std::fill(std::begin(a.q), std::end(a.q), int8_t(0));
+    return a;
+  }
+  a.d = amax / 127.0f;
+  for (int j = 0; j < 32; ++j) {
+    // Round ties to even explicitly; nearbyint depends on the caller's ambient rounding mode.
+    const double scaled = amax == 0.0f ? 0.0 : double(v[j] * (127.0f / amax));
+    const double magnitude = std::abs(scaled), lower = std::floor(magnitude);
+    const double fraction = magnitude - lower;
+    int q = int(lower) + int(fraction > 0.5 || (fraction == 0.5 && int(lower) % 2 != 0));
+    if (scaled < 0) q = -q;
+    a.q[j] = int8_t(std::clamp(q, -127, 127));
+  }
+  return a;
+}
+
+// Row r's activation groups of x, from element `at` of the row (k of them).
+static std::vector<i8_activation> i8_row(const view& x, int64_t r, int64_t at, int64_t k) {
+  std::vector<i8_activation> groups(size_t(k / 32));
+  float v[32];
+  for (int64_t g = 0; g < k / 32; ++g) {
+    for (int j = 0; j < 32; ++j) v[j] = x.get(r, at + g * 32 + j);
+    groups[size_t(g)] = i8_quantize(v);
+  }
+  return groups;
+}
+
+// A weight row's codes, scales and minima (i8_group's) for every group of k.
+struct i8_weights {
+  std::vector<int8_t> codes;
+  std::vector<float> scales, mins;
+  i8_weights(larch_dtype t, const uint8_t* row, int64_t k) : codes(size_t(k)), scales(size_t(k / 16)), mins(size_t(k / 32)) {
+    for (int64_t g = 0; g < k / 32; ++g)
+      i8_group(t, row, g, &codes[size_t(g * 32)], &scales[size_t(g * 2)], &mins[size_t(g)]);
+  }
+  // The row's product with activation groups a: integer dots per 16 weights times the scales, less the minima times
+  // the original sums, summed in double.
+  double dot(const i8_activation* a) const {
+    double sum = 0.0;
+    for (size_t g = 0; g < mins.size(); ++g) {
+      int d[2] = {};
+      for (int j = 0; j < 32; ++j) d[j / 16] += int(codes[g * 32 + size_t(j)]) * int(a[g].q[j]);
+      sum += double(scales[g * 2]) * a[g].d * d[0] + double(scales[g * 2 + 1]) * a[g].d * d[1] -
+             double(mins[g]) * a[g].sum;
+    }
+    return sum;
+  }
+};
+
+// The dtypes with an INT8 policy (i8_group's).
+static bool i8_policy(larch_dtype t) { return is_quant(t) && t != LARCH_Q2_K && t != LARCH_NVFP4; }
+
 // Independent scalar oracle for the explicit activation-INT8 contract. Integer dots are bounded
 // per 32 values; double sums isolate CUDA's f32 accumulation error from activation approximation.
 larch_status quant_gemm_i8(larch_stream*, const larch_tensor* w_quant, const larch_tensor* x_f16,
@@ -510,59 +673,81 @@ larch_status quant_gemm_i8(larch_stream*, const larch_tensor* w_quant, const lar
     // Refuse before the empty-row return, so the answer does not depend on the row count.
     need(w.dtype != LARCH_Q3_K && w.dtype != LARCH_Q2_K && w.dtype != LARCH_NVFP4, "no int8 policy for this dtype");
     if (!x.rows) return;
-    const int64_t groups = w.cols / 32;
-    struct activation {
-      float d;
-      double sum;
-      int8_t q[32];
-    };
-    std::vector<activation> packed(size_t(x.rows * groups));
-    for (int64_t r = 0; r < x.rows; ++r)
-      for (int64_t g = 0; g < groups; ++g) {
-        activation& a = packed[size_t(r * groups + g)];
-        float amax = 0.0f;
-        bool finite = true;
-        a.sum = 0.0;
-        for (int j = 0; j < 32; ++j) {
-          const float v = x.get(r, g * 32 + j);
-          finite = finite && std::isfinite(v);
-          amax = std::max(amax, std::abs(v));
-          a.sum += v;
-        }
-        if (!finite) {
-          a.d = std::numeric_limits<float>::quiet_NaN();
-          a.sum = std::numeric_limits<double>::quiet_NaN();
-          std::fill(std::begin(a.q), std::end(a.q), int8_t(0));
-          continue;
-        }
-        a.d = amax / 127.0f;
-        for (int j = 0; j < 32; ++j) {
-          const float v = x.get(r, g * 32 + j);
-          // Round ties to even explicitly; nearbyint depends on the caller's ambient rounding mode.
-          const double scaled = amax == 0.0f ? 0.0 : double(v * (127.0f / amax));
-          const double magnitude = std::abs(scaled), lower = std::floor(magnitude);
-          const double fraction = magnitude - lower;
-          int q = int(lower) + int(fraction > 0.5 || (fraction == 0.5 && int(lower) % 2 != 0));
-          if (scaled < 0) q = -q;
-          a.q[j] = int8_t(std::clamp(q, -127, 127));
-        }
-      }
-    std::vector<int8_t> codes(static_cast<size_t>(groups * 32));
-    std::vector<float> scales(static_cast<size_t>(groups * 2)), mins(static_cast<size_t>(groups));
+    std::vector<std::vector<i8_activation>> packed;
+    for (int64_t r = 0; r < x.rows; ++r) packed.push_back(i8_row(x, r, 0, w.cols));
     for (int64_t col = 0; col < w.rows; ++col) {
-      for (int64_t g = 0; g < groups; ++g)
-        i8_group(w.dtype, w.row(col), g, &codes[size_t(g * 32)], &scales[size_t(g * 2)], &mins[size_t(g)]);
+      const i8_weights row(w.dtype, w.row(col), w.cols);
       for (int64_t r = 0; r < x.rows; ++r) {
-        double sum = 0.0;
-        for (int64_t g = 0; g < groups; ++g) {
-          const activation& a = packed[size_t(r * groups + g)];
-          int dot[2] = {};
-          for (int j = 0; j < 32; ++j) dot[j / 16] += int(codes[size_t(g * 32 + j)]) * int(a.q[j]);
-          sum += double(scales[size_t(g * 2)]) * a.d * dot[0] + double(scales[size_t(g * 2 + 1)]) * a.d * dot[1] -
-                 double(mins[size_t(g)]) * a.sum;
-        }
+        double sum = row.dot(packed[size_t(r)].data());
         if (b.buf) sum += b.get(col, 0);
         o.set(r, col, float(sum));
+      }
+    }
+  });
+}
+
+mmvq_id_mixed_checked check_mmvq_id_i8(const sizer& bytes, const larch_tensor* w_hot, const larch_tensor* w_cold_or_null,
+                                       const larch_tensor* table_or_null, const larch_tensor* x_f16,
+                                       const larch_tensor* ids_i32, const larch_tensor* weights_or_null,
+                                       const larch_tensor* out) {
+  need(!w_cold_or_null == !table_or_null, "w_cold and table must both be given or both NULL");
+  mmvq_id_mixed_checked m;
+  if (w_cold_or_null)
+    m = check_mmvq_id_mixed(bytes, w_hot, w_cold_or_null, table_or_null, x_f16, ids_i32, weights_or_null, out);
+  else
+    m.id = check_mmvq_id(bytes, w_hot, x_f16, ids_i32, nullptr, weights_or_null, out);
+  need(i8_policy(m.id.w.dtype) && (!w_cold_or_null || m.cold.dtype == m.id.w.dtype),
+       "expert weights must share one dtype with an int8 policy");
+  return m;
+}
+
+// mmvq_id's pairs under quant_gemm_i8's oracle: y[r, j] = the INT8 product of x's row r (or row (r, j)) by expert
+// ids[r, j]'s row, from the hot tensor or the slot its table entry names; out is y, or the weights' sum of it over j
+// ascending, in double, rounded once. Every id and table slot is checked before anything is written.
+larch_status mmvq_id_i8(larch_stream*, const larch_tensor* w_hot, const larch_tensor* w_cold_or_null,
+                         const larch_tensor* table_or_null, const larch_tensor* x_f16, const larch_tensor* ids_i32,
+                         const larch_tensor* weights_or_null, const larch_tensor* out) {
+  return run("mmvq_id_i8", [&] {
+    const mmvq_id_mixed_checked c = check_mmvq_id_i8(buffer_bytes, w_hot, w_cold_or_null, table_or_null, x_f16,
+                                                     ids_i32, weights_or_null, out);
+    const view hot = c.id.w, cold = c.cold, table = c.table, x = c.id.x, ids = c.id.ids, wt = c.id.weights,
+               o = c.id.out;
+    const int64_t slots = ids.cols, n = o.shape[o.ndim - 1], k = hot.cols, xs = x.ndim == 3 ? slots : 1;
+    const int64_t experts = table.buf ? table.rows : hot.rows / n;
+    // Expert e's rows: (tensor, first row).
+    const auto rows_of = [&](int32_t e) {
+      if (!table.buf) return std::pair<const view*, int64_t>(&hot, e * n);
+      const int32_t s = table.i32(e, 0);
+      const view& w = s >= 0 ? hot : cold;
+      const int64_t slot = s >= 0 ? s : -1 - int64_t(s);
+      need(slot < w.rows / n, "table slot out of range");
+      return std::pair<const view*, int64_t>(&w, slot * n);
+    };
+    for (int64_t r = 0; r < x.rows; ++r)
+      for (int64_t j = 0; j < slots; ++j) {
+        need(ids.i32(r, j) >= 0 && ids.i32(r, j) < experts, "expert id out of range");
+        rows_of(ids.i32(r, j));
+      }
+    std::vector<std::vector<i8_activation>> packed;
+    for (int64_t r = 0; r < x.rows; ++r)
+      for (int64_t j = 0; j < xs; ++j) packed.push_back(i8_row(x, r, j * k, k));
+    // Column col of each chosen expert, decoded once.
+    std::vector<std::optional<i8_weights>> column(static_cast<size_t>(experts));
+    for (int64_t col = 0; col < n; ++col) {
+      for (auto& slot : column) slot.reset();
+      for (int64_t r = 0; r < x.rows; ++r) {
+        double sum = 0.0;
+        for (int64_t j = 0; j < slots; ++j) {
+          const int32_t e = ids.i32(r, j);
+          if (!column[size_t(e)]) {
+            const auto [w, first] = rows_of(e);
+            column[size_t(e)].emplace(w->dtype, w->row(first + col), k);
+          }
+          const double y = column[size_t(e)]->dot(packed[size_t(r * xs + (xs > 1 ? j : 0))].data());
+          if (wt.buf) sum += double(wt.get(r, j)) * y;
+          else o.set(r, j * n + col, float(y));
+        }
+        if (wt.buf) o.set(r, col, float(sum));
       }
     }
   });
@@ -671,6 +856,36 @@ larch_status gelu(larch_stream*, const larch_tensor* x, const larch_tensor* out)
       for (int64_t c = 0; c < xv.cols; ++c) {
         const float v = xv.get(r, c);
         o.set(r, c, 0.5f * v * (1.0f + tanhf(GELU_K * v * (1.0f + GELU_A * v * v))));
+      }
+  });
+}
+
+elementwise_checked check_to_f16(const sizer& bytes, const larch_tensor* x, const larch_tensor* out) {
+  const elementwise_checked a{check_tensor(bytes, x, "x"), {}, check_tensor(bytes, out, "out")};
+  need(is(a.a, LARCH_F32, 2) && is(a.out, LARCH_F16, 2) && same_shape(a.a, a.out),
+       "x must be f32 and out f16 [rows, d]");
+  return a;
+}
+
+// out = x rounded to f16.
+larch_status to_f16(larch_stream*, const larch_tensor* x, const larch_tensor* out) {
+  return run("to_f16", [&] {
+    const elementwise_checked a = check_to_f16(buffer_bytes, x, out);
+    const view xv = a.a, o = a.out;
+    for (int64_t r = 0; r < xv.rows; ++r)
+      for (int64_t c = 0; c < xv.cols; ++c) o.set(r, c, xv.get(r, c));
+  });
+}
+
+// ggml_gelu_erf in f32, as ggml's CPU backend computes it; out may be x.
+larch_status gelu_erf(larch_stream*, const larch_tensor* x, const larch_tensor* out) {
+  return run("gelu_erf", [&] {
+    const elementwise_checked a = check_gelu(buffer_bytes, x, out);
+    const view xv = a.a, o = a.out;
+    for (int64_t r = 0; r < xv.rows; ++r)
+      for (int64_t c = 0; c < xv.cols; ++c) {
+        const float v = xv.get(r, c);
+        o.set(r, c, 0.5f * v * (1.0f + erff(v * 0.70710678118654752440f)));
       }
   });
 }

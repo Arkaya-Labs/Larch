@@ -8,7 +8,7 @@
 //! fail before this, in the loader, with the same error.
 
 use larch_kernels::{Backend, DType, DeviceProps, KError};
-use larch_model::{Arch, DraftShape, ModelConfig, MoeCfg, MtpDrafter};
+use larch_model::{Arch, DraftShape, ModelConfig, MoeCfg, MtpDrafter, PageSpec};
 use larch_records::LoadError;
 
 use crate::sched::BLOCK_TOKENS;
@@ -149,6 +149,23 @@ fn kv_block_bytes(c: &ModelConfig, kv: DType) -> u64 {
     2 * u64::from(c.kv_layers) * kv.bytes(values)
 }
 
+/// Bytes the SSD page store keeps outside the KV pool where a load's history pages may leave it
+/// (`paging`, [`crate::engine::pages_on`]): as much as a pool of all of `free` beside a whole
+/// `max_context` of pages on the SSD would ask ([`PageSpec::outside`]), so the plan reserves it
+/// beside the pool as it does the serving scratch.
+pub(crate) fn page_store_bytes(
+    paging: Option<PageSpec>,
+    c: &ModelConfig,
+    kv: DType,
+    free: u64,
+    max_context: u32,
+) -> u64 {
+    paging.map_or(0, |p| {
+        let pool = u32::try_from(free / kv_block_bytes(c, kv).max(1)).unwrap_or(u32::MAX);
+        p.outside(pool, max_context.div_ceil(BLOCK_TOKENS as u32))
+    })
+}
+
 /// Memory left to the OS and other apps: a fifth of a unified device's, less for any MoE on a
 /// unified GPU, whose experts take the same RAM on the CPU as on the GPU: at 15 % a 30B MoE at 3 bits
 /// runs all 48 layers on a 24 GB M5 with the KV pool it had with 3 on the CPU (measured 25 Oct 2026).
@@ -219,12 +236,13 @@ pub(crate) fn seat_blocks(window: u32) -> u32 {
 }
 
 /// The context the KV floor prices for `slots` state slots of a model planned down to `floor`:
-/// `max_context`, or on Metal for a hybrid's slots past the floor, [`seat_blocks`] of `window`
-/// each.
+/// `pool_context` (what the pool keeps of one `max_context` sequence, all of it unless its history
+/// may go to the SSD), or on Metal for a hybrid's slots past the floor, [`seat_blocks`] of
+/// `window` each.
 pub(crate) fn seat_context(
     before: &DeviceProps,
     hybrid: bool,
-    max_context: u32,
+    pool_context: u32,
     window: u32,
     slots: u32,
     floor: u32,
@@ -232,9 +250,9 @@ pub(crate) fn seat_context(
     match before.backend == Backend::Metal && hybrid && slots > floor {
         true => {
             let seat = seat_blocks(window).saturating_mul(BLOCK_TOKENS as u32);
-            max_context.max(slots.saturating_mul(seat))
+            pool_context.max(slots.saturating_mul(seat))
         }
-        false => max_context,
+        false => pool_context,
     }
 }
 
@@ -993,23 +1011,37 @@ pub(crate) fn fit(
 ) -> Result<FitPlan, LoadError> {
     let (ctx, f, s) = (max_context, kv_pool_fraction, scratch_bytes);
     let (held, w) = (arena_held, stream_want);
+    let seats = (max_seqs, max_seqs);
     fit_seats(
-        before, free, c, ctx, f, s, max_seqs, max_seqs, graphs, held, mapped, w, checks, kv,
+        before,
+        free,
+        c,
+        (ctx, ctx),
+        f,
+        s,
+        seats,
+        graphs,
+        held,
+        mapped,
+        w,
+        checks,
+        kv,
     )
 }
 
 /// [`fit`] with decode graphs for `graph_seats` seats beside the KV pool's `max_seqs`: the gate's
 /// floor ([`crate::engine`]'s `gated_plan`) plans one seat's capture where all of them do not fit.
+/// `pool_context` is the context the pool must hold whole, `max_context` or less where a long
+/// sequence's history pages may go to the SSD ([`crate::engine`]'s `pool_context`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fit_seats(
     before: &DeviceProps,
     free: u64,
     c: &ModelConfig,
-    max_context: u32,
+    (max_context, pool_context): (u32, u32),
     kv_pool_fraction: f32,
     scratch_bytes: u64,
-    max_seqs: u32,
-    graph_seats: u32,
+    (max_seqs, graph_seats): (u32, u32),
     graphs: bool,
     arena_held: bool,
     mapped: bool,
@@ -1017,19 +1049,20 @@ pub(crate) fn fit_seats(
     checks: u32,
     kv: DType,
 ) -> Result<FitPlan, LoadError> {
-    if max_context == 0 {
+    if max_context == 0 || pool_context == 0 {
         return Err(LoadError::Backend(KError::InvalidArg.code()));
     }
     let headroom = headroom(before, c, mapped);
     let block = kv_block_bytes(c, kv);
     let per_ctx = u64::from(max_context).div_ceil(BLOCK_TOKENS as u64);
-    // Preserve one full context and headroom before admitting optional graphs. A discrete hybrid's
-    // peaks for its other seats come after the graphs, before the streaming pool: on the 5070 Ti,
-    // eager decode ran Qwen 4's 4-chat step in 29.1 ms against 16.1 (W4@8 122 against 203 tok/s,
-    // free memory 150 MB lower at this fit than after the weights), while a pool short of the
-    // peaks lost W4@4 11.6 % ([`SEAT_PEAK_BLOCKS`]).
-    let one_seat = pool_min(before, c, max_context, kv_pool_fraction, 1, kv);
-    let pool_min = pool_min(before, c, max_context, kv_pool_fraction, max_seqs, kv);
+    let per_pool = u64::from(pool_context.min(max_context)).div_ceil(BLOCK_TOKENS as u64);
+    // Preserve one full context (what the pool keeps of one) and headroom before admitting optional
+    // graphs. A discrete hybrid's peaks for its other seats come after the graphs, before the
+    // streaming pool: on the 5070 Ti, eager decode ran Qwen 4's 4-chat step in 29.1 ms against 16.1
+    // (W4@8 122 against 203 tok/s, free memory 150 MB lower at this fit than after the weights),
+    // while a pool short of the peaks lost W4@4 11.6 % ([`SEAT_PEAK_BLOCKS`]).
+    let one_seat = pool_min(before, c, pool_context, kv_pool_fraction, 1, kv);
+    let pool_min = pool_min(before, c, pool_context, kv_pool_fraction, max_seqs, kv);
     // When decode_graphs is on at load; switching it on live reserves them from what is then free.
     // Buckets past the startup seats run eager if max_batch_seqs rises live.
     // ponytail: graph slots sized at load; graph_bucket_max knob if users raise max_batch_seqs live
@@ -1064,7 +1097,7 @@ pub(crate) fn fit_seats(
     if before.backend == Backend::Cpu {
         blocks = blocks.min(per_ctx * u64::from(max_seqs));
     }
-    if blocks < per_ctx {
+    if blocks < per_pool {
         return Err(LoadError::DoesNotFit {
             need: model_bytes + fixed + pool_min,
             have: before.vram_free,
@@ -1079,7 +1112,8 @@ pub(crate) fn fit_seats(
         headroom_bytes: headroom,
         kv_block_bytes: block,
         kv_blocks: blocks as u32,
-        max_seqs_fit: (blocks / per_ctx) as u32,
+        // One sequence of `max_context` at least: the pool holds it whole, or pages its history.
+        max_seqs_fit: (blocks / per_ctx).max(1) as u32,
         graph_floor: floor && graph_bytes != 0,
     })
 }
@@ -1451,6 +1485,84 @@ mod tests {
                 "{flags}"
             );
         }
+    }
+
+    /// A load whose history pages may go to the SSD keeps in its pool only what one sequence of
+    /// its window holds there (its first and newest pages, a step's rows, the page store), so a
+    /// window past the pool fits, for one sequence, where the pool holds that much and not less.
+    #[test]
+    fn a_paged_window_fits_past_its_pool() {
+        use crate::engine::{pages_on, pool_context};
+        use larch_model::PageSpec;
+        // m18's: 129 first pages, 13 KV layers a block, 2 x top 512 x 10 sparse layers of cache,
+        // 3 index groups, 4 positions a pooled key; outside the pool its page store's 57 MiB of
+        // buffers (two 16 MiB stagings' worth, a 21.8 MiB page-out window), 496 bytes a page and
+        // 12,376 a plane block (`Pages::spec` at a 1 KiB row).
+        let spec = PageSpec {
+            first_pages: 129,
+            last_pages: 64,
+            cells_per_block: 13,
+            cache_cells: 10_240,
+            plane_groups: 3,
+            ghosts_per_cell: 4,
+            outside_bytes: 59_858_659,
+            outside_page_bytes: 496,
+            outside_plane_bytes: 12_376,
+        };
+        assert_eq!(pages_on(Some(spec), Backend::Cuda, DType::F16, false), None);
+        assert_eq!(
+            pages_on(Some(spec), Backend::Metal, DType::Q8_0, false),
+            None
+        );
+        assert_eq!(pages_on(Some(spec), Backend::Metal, DType::F16, true), None);
+        let on = pages_on(Some(spec), Backend::Metal, DType::F16, false);
+        assert_eq!(on, Some(spec));
+        assert_eq!(pool_context(None, 262_144, 512), 262_144);
+        // 16,384 pages: a cache of 16,384 cells (1,261 blocks) and 4,096 x 3 pooled keys (946).
+        let pool = pool_context(on, 262_144, 512);
+        assert_eq!(pool, (129 + 64 + 33 + 1_261 + 946) * 16);
+        assert_eq!(pool_context(on, 8192, 512), 8192);
+        let c = m8b();
+        // The page store beside the pool: as much as a pool of all of free (4,096 of the 8B's 2 MiB
+        // blocks in 8 GiB) and 16,384 ghosts ask, none where pages stay in the pool.
+        let store = super::page_store_bytes(on, &c, DType::F16, 8 << 30, 262_144);
+        assert_eq!(store, spec.outside(4_096, 16_384));
+        assert_eq!(store, 59_858_659 + (4_096 + 16_384) * 496 + 946 * 12_376);
+        assert_eq!(
+            super::page_store_bytes(None, &c, DType::F16, 8 << 30, 262_144),
+            0
+        );
+        let before = card(Backend::Metal, 8 << 30, DeviceProps::CAP_UNIFIED);
+        let need = super::serving_need(&before, &c, pool, 0.85, 1 << 20, false, 1, DType::F16);
+        let at = |free, contexts| {
+            super::fit_seats(
+                &before,
+                free,
+                &c,
+                contexts,
+                0.85,
+                1 << 20,
+                (1, 1),
+                false,
+                true,
+                false,
+                0,
+                0,
+                DType::F16,
+            )
+        };
+        let p = at(need, (131_072, pool)).unwrap();
+        assert!(p.kv_blocks < 131_072 / 16 && p.max_seqs_fit == 1, "{p:?}");
+        let short = at(need - 1, (131_072, pool));
+        assert!(
+            matches!(short, Err(LoadError::DoesNotFit { .. })),
+            "{short:?}"
+        );
+        let whole = at(need, (131_072, 131_072));
+        assert!(
+            matches!(whole, Err(LoadError::DoesNotFit { .. })),
+            "{whole:?}"
+        );
     }
 
     /// A hybrid's KV block holds only its attention layers: a quarter of the layers, a quarter of

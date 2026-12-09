@@ -321,6 +321,164 @@ static test captured(test c) {
   return c;
 }
 
+// mmvq_id_i8 (ABI 7) as mmvq_id_case draws it, without a bias: x per slot exactly when weighted (the down projection),
+// unless per_slot says otherwise.
+static test id_i8(larch_dtype q, int64_t experts, int64_t rows, int64_t slots, int64_t n, int64_t k, bool weighted,
+                  larch_dtype ot, bool padded = false, std::shared_ptr<const bytes> w = nullptr, int per_slot = -1) {
+  mmvq_id_case(q, experts, rows, slots, n, k, per_slot < 0 ? weighted : per_slot == 1, weighted, false, ot, padded,
+               std::move(w));
+  test c = tests.back();
+  tests.pop_back();
+  c.name = "mmvq_id_i8" + c.name.substr(std::strlen("mmvq_id"));
+  c.run = [weighted](larch_stream* s, const larch_tensor* t) {
+    return larch_mmvq_id_i8(s, &t[0], nullptr, nullptr, &t[1], &t[2], weighted ? &t[3] : nullptr, &t[3 + weighted]);
+  };
+  return c;
+}
+
+// mmvq_id_i8 over a split layer: `cold` of the experts in their own tensor, of the hot ones' dtype (as a split layer
+// reads its host experts in place), every expert drawn from `full` (null: the case's own).
+static test id_i8_mixed(larch_dtype q, int64_t experts, const std::vector<int32_t>& cold, int64_t rows, int64_t slots,
+                        int64_t n, int64_t k, bool weighted, larch_dtype ot) {
+  const std::string name = std::string("mmvq_id_i8 mixed ") + DTYPE[q] + " (" + std::to_string(cold.size()) + " of " +
+                           std::to_string(experts) + " cold) x [" + std::to_string(n) + ", " + std::to_string(k) +
+                           "], " + std::to_string(rows) + " rows of " + std::to_string(slots) +
+                           (weighted ? ", x per slot, weighted" : "") + " -> " + DTYPE[ot];
+  rng g = seeded(name);
+  const bytes full = quant(q, experts * n, k, g);
+  const mixed_layer m = split_layer(q, full, full, experts, n, k, cold, q);
+  std::uniform_int_distribution<int32_t> pick(0, int32_t(experts - 1));
+  std::vector<int32_t> ids(size_t(rows * slots));
+  for (int32_t& e : ids) e = pick(g);
+  const std::vector<int64_t> xs = weighted ? std::vector<int64_t>{rows, slots, k} : std::vector<int64_t>{rows, k};
+  std::vector<arg> args = {in(q, {m.n_hot * n, k}, m.hot), in(q, {m.n_cold * n, k}, m.cold),
+                           in(LARCH_I32, {experts}, m.table),
+                           in(LARCH_F16, xs, halves(size_t(rows * (weighted ? slots : 1) * k), g)),
+                           in(LARCH_I32, {rows, slots}, raw(ids))};
+  if (weighted) args.push_back(in(LARCH_F32, {rows, slots}, floats(size_t(rows * slots), g, 0, 1)));
+  const std::vector<int64_t> os = weighted ? std::vector<int64_t>{rows, n} : std::vector<int64_t>{rows, slots, n};
+  args.push_back(out("mmvq_id", ot, os));
+  // The same experts as one stacked tensor, for the bytes check.
+  args.push_back(in(q, {experts * n, k}, full));
+  return {name, args, [weighted](larch_stream* s, const larch_tensor* t) {
+            return larch_mmvq_id_i8(s, &t[0], &t[1], &t[2], &t[3], &t[4], weighted ? &t[5] : nullptr,
+                                     &t[5 + weighted]);
+          }};
+}
+
+// The output's data (argument i, past its guard) after a run.
+static bytes output_of(const std::vector<bytes>& after, const test& c, size_t i) {
+  const auto at = after[i].begin() + ptrdiff_t(lead(i, c.args[i]));
+  return bytes(at, at + ptrdiff_t(c.args[i].data->size()));
+}
+
+// mmvq_id_i8 on the device against the CPU oracle, then larch.h's promises on the device alone: a split layer's pairs
+// give the bytes of one tensor holding every expert, and a pair's bytes do not depend on the batch around it.
+static int mmvq_id_i8_checks(const side& ref, const side& dut, int& count) {
+  int wrong = 0;
+  const auto run = [&](const test& c) {
+    wrong += check(ref, dut, c);
+    ++count;
+  };
+  for (const larch_dtype q : {LARCH_Q4_K, LARCH_Q5_K, LARCH_Q6_K, LARCH_Q8_0, LARCH_Q4_0, LARCH_Q5_0, LARCH_Q3_K}) {
+    const int64_t k = block_of(q) == 256 ? 768 : 896;
+    for (const int64_t rows : {1, 33, 40, 130}) {  // 130 rows of 2 on 4 experts: several tiles an expert
+      run(id_i8(q, 4, rows, 2, 67, k, false, LARCH_F16));
+      run(id_i8(q, 4, rows, 3, 33, k, true, LARCH_F32));
+    }
+    run(id_i8(q, 8, 40, 3, 67, k, false, LARCH_F32, true));
+    run(id_i8(q, 8, 40, 3, 33, k, true, LARCH_F16, true));
+    run(id_i8(q, 8, 40, 3, 131, k, false, LARCH_F16, false, nullptr, 1));  // x per slot, unweighted; a ragged N tile
+    run(id_i8_mixed(q, 8, {1, 4, 6}, 40, 3, 67, k, false, LARCH_F16));
+    run(id_i8_mixed(q, 8, {0, 7}, 40, 3, 33, k, true, LARCH_F32));
+  }
+  // The hybrid MoE target's experts at a prefill chunk: 256 of [512, 2048] (gate, up; Q3_K) and [2048, 512] (down;
+  // Q4_K), 8 used, and the gate at pp 512; a third of them cold.
+  {
+    rng wg = seeded("mmvq_id_i8 hybrid experts");
+    const auto up = std::make_shared<const bytes>(quant(LARCH_Q3_K, 256 * 512, 2048, wg));
+    const auto down = std::make_shared<const bytes>(quant(LARCH_Q4_K, 256 * 2048, 512, wg));
+    for (const int64_t rows : {64, 512}) run(id_i8(LARCH_Q3_K, 256, rows, 8, 512, 2048, false, LARCH_F16, false, up));
+    run(id_i8(LARCH_Q4_K, 256, 64, 8, 2048, 512, true, LARCH_F32, false, down));
+    std::vector<int32_t> third;
+    for (int32_t e = 2; e < 256; e += 3) third.push_back(e);
+    run(id_i8_mixed(LARCH_Q3_K, 256, third, 64, 8, 512, 2048, false, LARCH_F16));
+    run(id_i8_mixed(LARCH_Q4_K, 256, third, 64, 8, 2048, 512, true, LARCH_F16));
+  }
+  // A weighted call past MOE_PARTIAL_BYTES' 64 rows a block (8 slots of 8192): three blocks of rows.
+  run(id_i8(LARCH_Q8_0, 4, 150, 8, 8192, 128, true, LARCH_F32));
+  // Captured: count, place, pack and tiles replay from a graph.
+  run(captured(id_i8(LARCH_Q3_K, 8, 40, 3, 67, 768, false, LARCH_F16)));
+  run(captured(id_i8_mixed(LARCH_Q4_K, 8, {1, 4, 6}, 40, 3, 33, 768, true, LARCH_F32)));
+  // Invalid on every backend: a Q2_K expert (no INT8 policy), cold experts of another dtype, a cold tensor without
+  // its table.
+  for (int invalid_case = 0; invalid_case < 3; ++invalid_case) {
+    test c = invalid_case ? id_i8_mixed(LARCH_Q4_K, 8, {1, 4, 6}, 40, 3, 67, 768, false, LARCH_F16)
+                          : id_i8(LARCH_Q2_K, 4, 40, 2, 67, 768, false, LARCH_F16);
+    c.name += " invalid " + std::to_string(invalid_case);
+    c.want = LARCH_ERR_INVALID_ARG;
+    for (arg& a : c.args) a.out = false;
+    if (invalid_case == 1) c.args[1].t = LARCH_Q4_0;  // Q4_K's bytes a row at k 768: only the dtype differs
+    if (invalid_case == 2)
+      c.run = [](larch_stream* s, const larch_tensor* t) {
+        return larch_mmvq_id_i8(s, &t[0], &t[1], nullptr, &t[3], &t[4], nullptr, &t[5]);
+      };
+    run(c);
+  }
+  // The 32 MiB packing budget is the device's: it refuses before touching a buffer; the CPU oracle computes the shape.
+  {
+    test c = id_i8(LARCH_Q8_0, 1, 12000, 1, 1, 2048, false, LARCH_F16);
+    c.name += " packing budget rejection";
+    std::vector<bytes> after;
+    const int cpu = run_on(ref, c, after), status = run_on(dut, c, after);
+    bool good = cpu == LARCH_OK && status == LARCH_ERR_UNSUPPORTED;
+    for (size_t i = 0; status != LARCH_OK && i < after.size(); ++i) good = good && after[i] == image(i, c.args[i]);
+    if (!good) {
+      std::fprintf(stderr, "%s: CPU %d, device %d (or a buffer changed)\n", c.name.c_str(), cpu, status);
+      ++wrong;
+    }
+    ++count;
+  }
+  // Split vs stacked: every pair's bytes, hot or cold, as one tensor gives them (weighted rows mix both).
+  for (const larch_dtype q : {LARCH_Q3_K, LARCH_Q4_K, LARCH_Q8_0})
+    for (const bool weighted : {false, true}) {
+      const test mixed = id_i8_mixed(q, 8, {1, 4, 6}, 40, 3, 33, block_of(q) == 256 ? 768 : 896, weighted, LARCH_F32);
+      test whole = mixed;
+      const size_t o = 5 + weighted;
+      whole.run = [weighted, o](larch_stream* s, const larch_tensor* t) {
+        return larch_mmvq_id_i8(s, &t[o + 1], nullptr, nullptr, &t[3], &t[4], weighted ? &t[5] : nullptr, &t[o]);
+      };
+      std::vector<bytes> a, b;
+      if (run_on(dut, mixed, a) != LARCH_OK || run_on(dut, whole, b) != LARCH_OK ||
+          output_of(a, mixed, o) != output_of(b, whole, o)) {
+        std::fprintf(stderr, "%s: split differs from stacked (or failed): %s\n", mixed.name.c_str(),
+                     larch_last_error(dut.dev));
+        ++wrong;
+      }
+      ++count;
+    }
+  // A batch's first 40 rows give the bytes of those 40 rows alone (the pairs' tiles differ between the two).
+  {
+    const test big = id_i8(LARCH_Q3_K, 8, 80, 3, 67, 768, false, LARCH_F32);
+    test small = big;
+    small.name += ", first 40 rows";
+    small.args[1].shape[0] = small.args[2].shape[0] = small.args[3].shape[0] = 40;
+    for (size_t i = 1; i < 4; ++i) {
+      const bytes& d = *big.args[i].data;
+      small.args[i].data = std::make_shared<const bytes>(d.begin(), d.begin() + ptrdiff_t(d.size() / 2));
+    }
+    std::vector<bytes> a, b;
+    const bool ran = run_on(dut, big, a) == LARCH_OK && run_on(dut, small, b) == LARCH_OK;
+    const bytes all = ran ? output_of(a, big, 3) : bytes(), part = ran ? output_of(b, small, 3) : bytes();
+    if (!ran || part.size() * 2 != all.size() || !std::equal(part.begin(), part.end(), all.begin())) {
+      std::fprintf(stderr, "%s: rows differ from the same rows in a larger batch\n", small.name.c_str());
+      ++wrong;
+    }
+    ++count;
+  }
+  return wrong;
+}
+
 int main(int argc, char** argv) {
   int32_t gpus = 0, ordinal = 0;
   if (larch_device_count(&gpus) != LARCH_OK || !pick(gpus, &ordinal)) return 1;
@@ -399,6 +557,39 @@ int main(int argc, char** argv) {
           return 1;
         }
       }
+    }
+  }
+  // mmvq_id_i8's oracle reads every format it takes as dequant does: one-hot x rows give each weight back (times the
+  // code 127 and the group scale 1 / 127, one float off 1), against dequant's f16 within its rounding.
+  for (const larch_dtype q : {LARCH_Q4_K, LARCH_Q5_K, LARCH_Q6_K, LARCH_Q8_0, LARCH_Q4_0, LARCH_Q5_0, LARCH_Q3_K}) {
+    constexpr int64_t n = 2, k = 512;
+    const std::string name = std::string("mmvq_id_i8 one-hot rows ") + DTYPE[q];
+    rng g = seeded(name);
+    const bytes w = quant(q, n, k, g);
+    bytes eye(size_t(k * k) * 2, 0);
+    for (int64_t r = 0; r < k; ++r) {
+      const uint16_t one = 0x3c00;
+      std::memcpy(&eye[size_t(r * k + r) * 2], &one, 2);
+    }
+    const test id{name,
+                  {in(q, {n, k}, w), in(LARCH_F16, {k, k}, eye),
+                   in(LARCH_I32, {k, 1}, raw(std::vector<int32_t>(size_t(k), 0))), out("mmvq_id", LARCH_F32, {k, 1, n})},
+                  [](larch_stream* s, const larch_tensor* t) {
+                    return larch_mmvq_id_i8(s, &t[0], nullptr, nullptr, &t[1], &t[2], nullptr, &t[3]);
+                  }};
+    const test dq{name + " dequant", {in(q, {n, k}, w), out("dequant", LARCH_F16, {n, k})},
+                  [](larch_stream* s, const larch_tensor* t) { return larch_dequant(s, &t[0], &t[1]); }};
+    std::vector<bytes> a, b;
+    bool good = run_on(ref, id, a) == LARCH_OK && run_on(ref, dq, b) == LARCH_OK;
+    for (int64_t r = 0; good && r < k; ++r)
+      for (int64_t c = 0; good && c < n; ++c) {
+        const double got = elem(a[3].data() + lead(3, id.args[3]) + size_t(r * n + c) * 4, LARCH_F32);
+        const double want = elem(b[1].data() + lead(1, dq.args[1]) + size_t(c * k + r) * 2, LARCH_F16);
+        good = std::fabs(got - want) <= 1e-3 * std::fabs(want) + 1e-6;
+      }
+    if (!good) {
+      std::fprintf(stderr, "%s: the oracle does not read back dequant's weights\n", name.c_str());
+      return 1;
     }
   }
   // Unsupported backends retain their existing projection path; this test exercises CUDA's new path.
@@ -794,6 +985,7 @@ int main(int argc, char** argv) {
     wrong += check(ref, dut, c);
     ++count;
   }
+  wrong += mmvq_id_i8_checks(ref, dut, count);
   larch_stream_destroy(ref.s);
   larch_stream_destroy(dut.s);
   larch_device_close(ref.dev);

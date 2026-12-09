@@ -87,3 +87,14 @@ with open("prompts-chatml.jsonl", "a", encoding="utf-8") as out:
     for f, q, a in QA:
         p = "<|im_start|>user\n<__media__>\n" + q + "<|im_end|>\n<|im_start|>assistant\n" + a + "<|im_end|>"
         out.write(json.dumps({"prompt": p, "images": [f]}, ensure_ascii=False) + "\n")
+
+# prompts-inkling.jsonl, the m16 gate (Inkling 2 Mini): prompts-chatml.jsonl's 110 conversations as chat
+# messages, which llama-logits renders with the GGUF's own template, so llama.cpp's chat code gives each
+# image a message block of its own (inkling_split_media), as larch's does. Images unchanged.
+import re
+with open("prompts-chatml.jsonl", encoding="utf-8") as src, open("prompts-inkling.jsonl", "w", encoding="utf-8") as out:
+    for line in src:
+        j = json.loads(line)
+        turns = re.findall(r"<\|im_start\|>(\w+)\n(.*?)<\|im_end\|>", j["prompt"], re.S)
+        out.write(json.dumps({"messages": [{"role": r, "content": c} for r, c in turns], "images": j["images"]},
+                             ensure_ascii=False) + "\n")

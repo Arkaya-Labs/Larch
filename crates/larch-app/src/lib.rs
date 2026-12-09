@@ -38,6 +38,7 @@ use larch::{
 use larch_model::{
     ModelConfig,
     gguf::{self, Gguf, ModelFile, TensorInfo, Value},
+    projector::ProjectorConfig,
 };
 use larch_records::{
     Authority, HealthState, KnobReply, KnobRequest, REGISTRY, Read, ReadFrom, Record, RevertTarget,
@@ -3611,12 +3612,11 @@ fn read_image(file: &Path) -> Result<Vec<u8>, String> {
 /// The vision projector beside the model at `model`: the `mmproj*.gguf` in its folder that
 /// [`pick_projector`] pairs with it, or the folder's one projector beside its one model when that
 /// projector's name names no model (`mmproj-model-f16.gguf`, as some repos ship it). Only a projector
-/// larch reads by its header (InternVL's or Qwen3-VL's), and only where the backend has the vision
-/// ops (not Metal).
+/// larch reads by its header (InternVL's, Qwen3-VL's or Inkling 2's); on a Mac only Inkling 2's, the
+/// one whose image gate has run on Metal (InternVL's and Qwen's encoders have not been checked there).
+// ponytail: Metal has every op InternVL's and Qwen's encoders use; widen this once their image gates
+// (vision.rs's and qwen_vision.rs's) pass on a Mac.
 fn mmproj_beside(model: &Path) -> Option<PathBuf> {
-    if cfg!(target_os = "macos") {
-        return None;
-    }
     let base = model.file_name()?.to_str()?;
     let (projectors, models) = ggufs_beside(model);
     let names = || projectors.iter().filter_map(|p| p.file_name()?.to_str());
@@ -3630,7 +3630,11 @@ fn mmproj_beside(model: &Path) -> Option<PathBuf> {
     let path = projectors
         .iter()
         .find(|p| p.file_name() == Some(name.as_ref()))?;
-    vision_projector(path).then(|| path.clone())
+    let here =
+        |c: ProjectorConfig| !cfg!(target_os = "macos") || matches!(c, ProjectorConfig::Inkling(_));
+    vision_projector(path)
+        .filter(|&c| here(c))
+        .map(|_| path.clone())
 }
 
 /// The projectors that may go with the model at `model`: those in its folder, then, for a model in
@@ -3753,20 +3757,17 @@ pub(crate) fn pick_projector<'a>(
         .or_else(|| usable.first().copied().filter(|_| any))
 }
 
-/// Whether the GGUF at `path` is a projector with keys larch can use, by its header.
-fn vision_projector(path: &Path) -> bool {
-    let read = || {
-        let file = File::open(path).ok()?;
-        let len = file.metadata().ok()?.len();
-        Some(reads_images(&Gguf::read(BufReader::new(file), len).ok()?))
-    };
-    read().unwrap_or(false)
+/// The geometry of the projector at `path`, by its header, when it has keys larch can use.
+fn vision_projector(path: &Path) -> Option<ProjectorConfig> {
+    let file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    ProjectorConfig::from_gguf(&Gguf::read(BufReader::new(file), len).ok()?).ok()
 }
 
-/// Whether the GGUF header `g` is a vision projector larch loads (InternVL's or Qwen3-VL's, which
-/// Qwen 3.5's mmproj is).
+/// Whether the GGUF header `g` is a vision projector larch loads (InternVL's, Qwen3-VL's, which
+/// Qwen 3.5's mmproj is, or Inkling 2's).
 pub(crate) fn reads_images(g: &Gguf) -> bool {
-    larch_model::projector::ProjectorConfig::from_gguf(g).is_ok()
+    ProjectorConfig::from_gguf(g).is_ok()
 }
 
 /// The header parses as a model larch runs and the file holds its first layer: an MTP draft file
@@ -4444,6 +4445,28 @@ mod tests {
         if !cfg!(target_os = "macos") {
             assert_eq!(paired, Some(dir.join("mmproj-F16.gguf")));
         }
+    }
+
+    /// Inkling 2's projector reads images by its header and pairs by unsloth's generic name, on a
+    /// Mac too: its image gate has run on Metal.
+    #[test]
+    fn inkling_projector_pairs_on_every_platform() {
+        use larch_model::tiny::Projector;
+        assert!(reads_images(
+            &Gguf::parse(&Projector::inkling(32, 1).gguf()).unwrap()
+        ));
+        let dir = std::env::temp_dir().join(format!("larch-inkling-pair-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let model = dir.join("Inkling-2-Mini-UD-Q4_K_M.gguf");
+        fs::write(&model, b"GGUF").unwrap();
+        fs::write(
+            dir.join("mmproj-F16.gguf"),
+            Projector::inkling(32, 1).gguf(),
+        )
+        .unwrap();
+        let paired = mmproj_beside(&model);
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(paired, Some(dir.join("mmproj-F16.gguf")));
     }
 
     #[test]

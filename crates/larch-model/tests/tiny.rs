@@ -858,6 +858,7 @@ fn a_host_embedding_computes_what_the_device_one_does() {
     let split = ExpertPlan {
         resident: vec![vec![0, 1], vec![3]],
         dynamic: false,
+        store: false,
     };
     for plan in [None, Some(&split)] {
         let run = |host: bool, prime: bool| {
@@ -1788,6 +1789,7 @@ fn plan(resident: &[&[u32]], dynamic: bool) -> ExpertPlan {
     ExpertPlan {
         resident: resident.iter().map(|r| r.to_vec()).collect(),
         dynamic,
+        store: false,
     }
 }
 

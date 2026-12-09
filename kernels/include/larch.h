@@ -17,7 +17,7 @@
  * stream returns, or larch_event_sync on an event recorded on it after the download, and holds the
  * data once that returns LARCH_OK (a backend may finish earlier, never later).
  *
- * ABI 3 to 7 add entries a backend may lack: it then answers a call LARCH_ERR_UNSUPPORTED, after the
+ * ABI 3 to 10 add entries a backend may lack: it then answers a call LARCH_ERR_UNSUPPORTED, after the
  * same argument checks as every backend (so a malformed call is still INVALID_ARG). The CPU devices
  * have them all. */
 #ifndef LARCH_H
@@ -29,7 +29,7 @@
 extern "C" {
 #endif
 
-#define LARCH_ABI_VERSION 7
+#define LARCH_ABI_VERSION 10
 
 typedef enum {
   LARCH_OK = 0,
@@ -210,6 +210,11 @@ larch_status larch_buffer_wrap_host(larch_device*, void* host, uint64_t bytes, l
  * it as a tensor buffer, as they take their own; a GPU's ops refuse it, and its copies run through
  * larch_upload and larch_download from *host. */
 larch_status larch_buffer_alloc_host(larch_device*, uint64_t bytes, larch_buffer** out, void** host);
+/* ABI 9: link memory, `bytes` that the device's ops and the host's threads both read and write while ops run, at
+ * *host until larch_buffer_free (larch_moe_store_route's link, table and staging). Metal: shared storage, which its
+ * ops reach under the system scope where an op's contract says so; CPU devices: their own memory, as
+ * larch_buffer_alloc_host's. Others: UNSUPPORTED. */
+larch_status larch_buffer_alloc_link(larch_device*, uint64_t bytes, larch_buffer** out, void** host);
 void larch_buffer_free(larch_buffer*);
 larch_status larch_upload(larch_stream*, larch_buffer*, uint64_t off, const void* src, uint64_t bytes);
 larch_status larch_download(larch_stream*, const larch_buffer*, uint64_t off, void* dst, uint64_t bytes);
@@ -321,14 +326,61 @@ larch_status larch_mmvq_id(larch_stream*, const larch_tensor* w_quant, const lar
  * experts' w_hot ([hot * N, k]) and the cold ones' w_cold ([cold * N, k]), each in mmvq's dtypes. table_i32: i32
  * [experts]; expert e is slot s = table[e] of w_hot (rows s N to s N + N - 1) when s >= 0, else slot -1 - s of w_cold.
  * x_f16, ids_i32 (each in [0, experts)), weights_or_null and out as larch_mmvq_id's, without a bias. Table values,
- * as ids, are not checked. A (row, slot) pair reads only its expert's rows. On CUDA and the CPU reference its result
- * is larch_mmvq_id's on one tensor holding every expert's rows at its dtype, bit for bit, so a layer's hot experts
- * give the bytes they gave in the whole tensor. A GPU backend may lack it and answer a valid call UNSUPPORTED; CUDA
- * takes cold experts at w_hot's dtype or Q2_K. */
+ * as ids, are not checked. A (row, slot) pair reads only its expert's rows. On CUDA, Metal and the CPU reference its
+ * result is larch_mmvq_id's on one tensor holding every expert's rows (table's experts) at its dtype, bit for bit, so
+ * a layer's hot experts give the bytes they gave in the whole tensor. A GPU backend may lack it and answer a valid
+ * call UNSUPPORTED; CUDA takes cold experts at w_hot's dtype or Q2_K, Metal only a w_cold in w_hot's buffer, at its
+ * dtype and row stride, no earlier than w_hot (an expert store's slots and its temporary area). */
 larch_status larch_mmvq_id_mixed(larch_stream*, const larch_tensor* w_hot, const larch_tensor* w_cold,
                                    const larch_tensor* table_i32, const larch_tensor* x_f16,
                                    const larch_tensor* ids_i32, const larch_tensor* weights_or_null,
                                    const larch_tensor* out);
+/* ABI 9: a store layer's link (larch_moe_store_route), in link memory at larch_store_route.off: this header, then
+ * the picks (i32 [max_picks]), then the copies (larch_store_copy [max_copies]) from LARCH_STORE_COPIES_AT(max_picks)
+ * bytes on. Both sides read and write the header's words as atomics: the device's writes of a call reach the host
+ * no later than its ask or routed, and the host's writes reach the device no later than its answer. */
+typedef struct {
+  uint32_t ask;     /* the device: value + round, when it asks */
+  uint32_t answer;  /* the host: the ask it answered */
+  uint32_t status;  /* the device: 0, or its first failure (LARCH_STORE_*); the host may set HOST_FAILED */
+  uint32_t copies;  /* the host, with an answer: the copies to run */
+  uint32_t routed;  /* the device: value, as the call ends (every call): no ask, copy or failure of it follows */
+  uint32_t picks;   /* the device, before its first ask: live x used */
+  uint32_t pad[2];
+} larch_store_link;
+/* Staging bytes [src, src + bytes) to slot bytes [dst, dst + bytes); each a multiple of 16. */
+typedef struct {
+  uint64_t src, dst, bytes;
+} larch_store_copy;
+#define LARCH_STORE_COPIES_AT(max_picks) (((32u + 4u * (uint64_t)(max_picks)) + 7u) / 8u * 8u)
+#define LARCH_STORE_TIMEOUT 1u     /* no answer within the call's spin */
+#define LARCH_STORE_UNANSWERED 2u  /* round 255 answered, and a pick still has no slot */
+#define LARCH_STORE_BAD_COPY 3u    /* a copy outside staging or slots, not whole 16-byte units, or past max_copies */
+#define LARCH_STORE_HOST_FAILED 4u /* set by the host with an answer: it could not stage the experts */
+typedef struct {
+  larch_buffer* link;    /* link memory: the layer's header, picks and copies from off */
+  larch_buffer* staging; /* link memory the host stages expert bytes in */
+  larch_buffer* slots;   /* the store buffer, which the copies write */
+  uint64_t off;          /* a multiple of 8 */
+  uint32_t max_picks, max_copies;
+  uint32_t value;        /* this call's: its low 8 bits 0, and not the layer's last call's */
+  uint32_t spin;         /* > 0: polls of answer per ask before LARCH_STORE_TIMEOUT */
+} larch_store_route;
+/* ABI 9: the expert store's route of one store layer through its slot table, which asks the host only when the
+ * table lacks a picked expert. ids_i32: i32 [rows, used]; table_i32: i32 [experts] in link memory, expert e's slot
+ * (>= 0) or < 0 for one not in memory; out_i32: i32 [rows, used]; live in [1, rows], live x used <= max_picks. The
+ * device writes the live rows' picks and live x used to the link, then maps each live pick e through the table into
+ * out; rows from live on get 0. While a live pick's entry is < 0, it asks: ask = value
+ * + round (round 0, 1, ...), waits until answer equals ask (at most `spin` polls, else status TIMEOUT), runs the
+ * answer's copies in order (none, and status BAD_COPY, if any is out of bounds) and maps again. A pick with no slot
+ * once round 255 is answered (status UNANSWERED), after a failure, or out of [0, experts), gets slot 0, so out stays
+ * in range while the step's output is wrong; status keeps the first failure until the host clears it. Last, it writes
+ * value to routed: a host that reads it there knows the call is over. The device
+ * reads the table, the copies and the staged bytes as the host last wrote them before its answer: the host changes
+ * a layer's table and stages bytes only between that layer's ask and answer. A backend may lack it and answer a
+ * valid call UNSUPPORTED (CUDA; Metal where its compiler refuses the kernel). */
+larch_status larch_moe_store_route(larch_stream*, const larch_store_route* r, const larch_tensor* ids_i32,
+                                     uint32_t live, const larch_tensor* table_i32, const larch_tensor* out_i32);
 /* Tiled quantized matrix multiply: out = x_f16 * w_quant^T + bias, for any positive row count.
  * Shapes and output dtypes match mmvq. Weights are rounded to f16 within tiles, matching dequant
  * followed by gemm, with f32 accumulation. Returns UNSUPPORTED when the backend or shape has no
@@ -354,6 +406,18 @@ larch_status larch_quant_gemm_i8(larch_stream*, const larch_tensor* w_quant, con
  * writing output; callers retain their existing projection route. CPU quant_gemm_i8 is its reference. */
 larch_status larch_quant_gemm_i8_split(larch_stream*, const larch_tensor* w_quant, const larch_tensor* x_f16,
                                          const larch_tensor* bias_or_null, const larch_tensor* out);
+/* ABI 10: larch_mmvq_id (w_cold_or_null and table_or_null NULL) or larch_mmvq_id_mixed (both given) without a bias,
+ * under larch_quant_gemm_i8's policy instead: each (row, slot) pair's y[r, j] is larch_quant_gemm_i8 of its x row by
+ * its expert's rows, and with weights_f32 out[r] is the f32 sum over j ascending of weights[r, j] y[r, j], rounded
+ * once. Every expert tensor is of one dtype with an INT8 policy: quant_gemm_i8's, and Q3_K (a scale per 16 weights,
+ * as Q6_K). A pair's result depends only on its x row, expert and the backend, never on the other pairs, so it is
+ * the same in any batch; it differs from larch_mmvq_id's. For prompt-length batches (prefill): CPU is the
+ * reference, and a backend may lack the entry, a dtype or a shape and answer a valid call UNSUPPORTED before it
+ * writes anything; the caller then runs larch_mmvq_id or larch_mmvq_id_mixed. */
+larch_status larch_mmvq_id_i8(larch_stream*, const larch_tensor* w_hot, const larch_tensor* w_cold_or_null,
+                                const larch_tensor* table_or_null, const larch_tensor* x_f16,
+                                const larch_tensor* ids_i32, const larch_tensor* weights_or_null,
+                                const larch_tensor* out);
 /* out_f16 = w_quant dequantized, the scratch gemm reads. w_quant: [n, k], any quant dtype.
  * out_f16: f16 [n, k]. */
 larch_status larch_dequant(larch_stream*, const larch_tensor* w_quant, const larch_tensor* out_f16);
@@ -375,6 +439,14 @@ larch_status larch_sigmoid_mul(larch_stream*, const larch_tensor* x, const larch
  * activation. x, out: f16 [rows, d]; out may be x itself (same buffer, offset and strides), no other
  * overlap. A GPU backend may lack it and answer a valid call UNSUPPORTED. */
 larch_status larch_gelu(larch_stream*, const larch_tensor* x, const larch_tensor* out);
+/* ABI 8: out = 0.5 x (1 + erf(x / sqrt(2))) in f32, ggml_gelu_erf: the exact GELU, Inkling 2's ViT and
+ * projector activation. x, out as larch_gelu's; out may be x itself, no other overlap. A GPU backend may
+ * lack it and answer a valid call UNSUPPORTED. */
+larch_status larch_gelu_erf(larch_stream*, const larch_tensor* x, const larch_tensor* out);
+/* ABI 8: out = x rounded to f16 (to nearest, ties to even): an f32 residual into a linear layer with no norm
+ * between (Inkling 2's ViT output into its merger). x_f32: f32 [rows, d]. out: f16 [rows, d]. A GPU backend
+ * may lack it and answer a valid call UNSUPPORTED. */
+larch_status larch_to_f16(larch_stream*, const larch_tensor* x_f32, const larch_tensor* out);
 /* The residual update out = a_f32 + b_f16, no broadcast. a_f32: f32 [rows, d], the residual stream.
  * b_f16: f16 [rows, d]. out: f32 [rows, d]; out may be a_f32 itself (same buffer, offset and
  * strides), no other overlap. */
@@ -679,6 +751,37 @@ larch_status larch_qsa_attn(larch_stream*, const larch_tensor* q, const larch_te
                               const larch_kv_pool* index, uint32_t head, const larch_tensor* block_table_i32,
                               const larch_tensor* q_start_pos_or_null, const larch_tensor* lens_i32, uint32_t block,
                               uint32_t top_blocks, float scale, const larch_tensor* out);
+
+/* larch_qsa_attn in two steps, so a sequence's K and V pages need not all be in the pool: larch_qsa_select picks the
+ * blocks, the caller puts each picked block's positions anywhere in the pool, and larch_qsa_attn_located attends to
+ * them there. Rows, lens and q_start_pos_or_null are larch_qsa_attn's; a row at p has nb = (p + 1) / block complete
+ * blocks.
+ *
+ * The index plane: a larch_kv_pool of f16 whose position b of a sequence, through plane_table_i32 (i32 [seqs, max
+ * plane blocks], larch_kv_pool's slot rule), holds the pooled key of block b in k of head `head` (v is not read). It
+ * holds only the pooled keys, so it can stay whole while the sequence's pages do not; larch_qsa_write fills it (raw =
+ * the pooled keys, block 1, a row's plane slot where its position ends a block, else -1).
+ *
+ * larch_qsa_select: picks_i32 (i32 [rows, top_blocks]) row r = 0 .. nb - 1 when nb <= top_blocks, else the
+ * top_blocks blocks b < nb of highest score, ties to the lower b, in ascending order; then -1 to the row's end. A
+ * padding row (decode form, len 0) is all -1. score(b) is larch_qsa_attn's, over block b's key in the plane: so with
+ * the same keys, the picks are the blocks larch_qsa_attn attends to. iq: as larch_qsa_attn's, its index head_dim the
+ * plane's.
+ *
+ * larch_qsa_attn_located: row r attends to the positions at slots located[r, i] .. located[r, i] + block - 1 for each
+ * i in order while located[r, i] >= 0, then to positions nb block .. p through the block table, as larch_qsa_attn
+ * sums its positions in order: the same result as larch_qsa_attn where located[r] holds, in order, the slots now
+ * holding the blocks it picks. located_i32: i32 [rows, top_blocks]; per row exactly min(nb, top_blocks) entries >= 0,
+ * first, each a multiple of block below the pool's n_blocks * block_tokens; the rest -1. The pool is f16, its
+ * block_tokens a multiple of block. A padding row (decode form, len 0) has no entry >= 0 and gives zeros. */
+larch_status larch_qsa_select(larch_stream*, const larch_tensor* iq, const larch_kv_pool* plane, uint32_t head,
+                                const larch_tensor* plane_table_i32, const larch_tensor* q_start_pos_or_null,
+                                const larch_tensor* lens_i32, uint32_t block, uint32_t top_blocks,
+                                const larch_tensor* picks_i32);
+larch_status larch_qsa_attn_located(larch_stream*, const larch_tensor* q, const larch_kv_pool* pool,
+                                      const larch_tensor* located_i32, const larch_tensor* block_table_i32,
+                                      const larch_tensor* q_start_pos_or_null, const larch_tensor* lens_i32,
+                                      uint32_t block, uint32_t top_blocks, float scale, const larch_tensor* out);
 
 /* ABI 7: Inkling 2 (inkling2_loop, llama.cpp's src/models/inkling2.cpp and inkling2-loop.cpp). The CPU devices have
  * them all; a GPU backend may lack any and answer a valid call UNSUPPORTED. Each states its f32 steps in ggml's order,

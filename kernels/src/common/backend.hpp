@@ -103,6 +103,7 @@ struct vv_ops {
   uint32_t no_weights = 1u << LARCH_Q3_K | 1u << LARCH_Q2_K | 1u << LARCH_NVFP4;
   larch_status (*device_set_threads)(larch_device*, uint32_t threads) = nullptr;
   larch_status (*buffer_alloc_host)(larch_device*, uint64_t bytes, larch_buffer** out, void** host) = nullptr;
+  larch_status (*buffer_alloc_link)(larch_device*, uint64_t bytes, larch_buffer** out, void** host) = nullptr;
   larch_status (*event_sync)(const larch_event*) = nullptr;
   // Waits for this table's own events only; dispatch.cpp waits on the host for another table's.
   larch_status (*stream_wait)(larch_stream*, const larch_event*) = nullptr;
@@ -116,6 +117,9 @@ struct vv_ops {
                                  const larch_tensor* table_i32, const larch_tensor* x_f16,
                                  const larch_tensor* ids_i32, const larch_tensor* weights_or_null,
                                  const larch_tensor* out) = nullptr;
+  // ABI 9.
+  larch_status (*moe_store_route)(larch_stream*, const larch_store_route* r, const larch_tensor* ids_i32,
+                                   uint32_t live, const larch_tensor* table_i32, const larch_tensor* out_i32) = nullptr;
   larch_status (*sigmoid_mul)(larch_stream*, const larch_tensor* x, const larch_tensor* gate,
                                const larch_tensor* out) = nullptr;
   larch_status (*attn)(larch_stream*, const larch_tensor* q, const larch_kv_pool* pool,
@@ -161,6 +165,8 @@ struct vv_ops {
   larch_status (*layernorm)(larch_stream*, const larch_tensor* x, const larch_tensor* w,
                              const larch_tensor* b_or_null, float eps, const larch_tensor* out) = nullptr;
   larch_status (*gelu)(larch_stream*, const larch_tensor* x, const larch_tensor* out) = nullptr;
+  larch_status (*gelu_erf)(larch_stream*, const larch_tensor* x, const larch_tensor* out) = nullptr;
+  larch_status (*to_f16)(larch_stream*, const larch_tensor* x_f32, const larch_tensor* out) = nullptr;
   larch_status (*attn_full)(larch_stream*, const larch_tensor* q, const larch_tensor* k, const larch_tensor* v,
                              uint32_t seg_len, float scale, const larch_tensor* out) = nullptr;
   larch_status (*rope_multi)(larch_stream*, const larch_tensor* qk, const larch_tensor* pos_i32,
@@ -241,6 +247,19 @@ struct vv_ops {
                             const larch_kv_pool* index, uint32_t head, const larch_tensor* block_table,
                             const larch_tensor* q_start_pos, const larch_tensor* lens, uint32_t block,
                             uint32_t top_blocks, float scale, const larch_tensor* out) = nullptr;
+  larch_status (*qsa_select)(larch_stream*, const larch_tensor* iq, const larch_kv_pool* plane, uint32_t head,
+                              const larch_tensor* plane_table, const larch_tensor* q_start_pos,
+                              const larch_tensor* lens, uint32_t block, uint32_t top_blocks,
+                              const larch_tensor* picks) = nullptr;
+  larch_status (*qsa_attn_located)(larch_stream*, const larch_tensor* q, const larch_kv_pool* pool,
+                                    const larch_tensor* located, const larch_tensor* block_table,
+                                    const larch_tensor* q_start_pos, const larch_tensor* lens, uint32_t block,
+                                    uint32_t top_blocks, float scale, const larch_tensor* out) = nullptr;
+  // ABI 10.
+  larch_status (*mmvq_id_i8)(larch_stream*, const larch_tensor* w_hot, const larch_tensor* w_cold_or_null,
+                              const larch_tensor* table_or_null, const larch_tensor* x_f16,
+                              const larch_tensor* ids_i32, const larch_tensor* weights_or_null,
+                              const larch_tensor* out) = nullptr;
 };
 
 // The debug op's entry (dispatch.cpp): INVALID_ARG for a null handle or while the stream captures,

@@ -97,9 +97,19 @@ struct mm_args {
 
 /// mmvq_id: row r's slot j multiplies x's row r (x_slot_rs 0) or (r, j) by row ids[r, j] * n + column of w.
 /// Weighted, out's row r is the slots' sum by wt[r, j]; else out's (r, j) is that slot's product.
+/// mmvq_id_mixed sets split and cold: expert ids from split on have their rows cold bytes past w (expert_at);
+/// both 0 (mmvq_id) place every expert e at row e * n.
 struct id_args {
   u64 x_rs, x_slot_rs, w_rs, ids_rs, wt_rs, out_rs, out_slot_rs, bias_rs;
   u32 n, k, slots, has_bias, out_f32, weighted, experts, rows;
+  u64 cold;
+  u32 split, pad;
+};
+
+/// vv_moe_remap: mmvq_id_mixed's ids through its table, as mmvq_id's kernels take them (expert_at).
+struct remap_args {
+  u64 ids_rs, table_rs;
+  u32 slots, split;
 };
 
 /// mmvq_id grouped by expert (a prefill): from MOE_GROUP_PAIRS (row, slot) pairs per expert, each simdgroup
@@ -294,9 +304,12 @@ struct qsa_kv_args {
   float eps;
 };
 
-/// qsa_attn's block picks (vv_qsa_score, vv_qsa_select): the index query [rows, ih, ihd] and pooled keys (pooled_rs
-/// apart); the block table and either spans (has_start) or decode lengths. Rows [row0, row0 + the grid's) of a pass;
-/// scores max_nb a row and top picked blocks a row in scratch.
+/// qsa_attn's and qsa_select's block picks (vv_qsa_score, vv_qsa_select): the index query [rows, ih, ihd] and pooled
+/// keys (pooled_rs apart); the block table and either spans (has_start) or decode lengths. Rows [row0, row0 + the
+/// grid's) of a pass; scores max_nb a row in scratch. Block b's key is at position b key_mul + key_add of the table
+/// (qsa_attn: the block's last position in the pool; qsa_select: plane position b). A pass row tg's top picks go to
+/// row pick_row0 + tg of picked, picks_stride ints apart; with fill, every pick of a row as larch_qsa_select says
+/// (a dense row's blocks, then -1), else only a sparse row's.
 #define QSA_THREADS 256
 #define QSA_MAX_IQ 2048  // index heads x index head_dim
 struct qsa_args {
@@ -305,6 +318,7 @@ struct qsa_args {
   u32 sel_words;  // with has_sel, vv_qsa_select also sets a sparse row's picked blocks as bits, sel_words words a row
   u32 has_sel;
   float iscale;  // each index head's score weight, 1/sqrt(ihd) (llama.cpp's lightning indexer head weights)
+  u32 key_mul, key_add, pick_row0, picks_stride, fill;
 };
 /// vv_qsa_split (ops.metal): attention's split-K args (prefill: spans), then the picks: positions a block, top picked
 /// blocks a row from row row0 of the pass. A row of n positions takes min(a.splits, max(16, n / QSA_SPLIT_POS))
@@ -314,6 +328,11 @@ struct qsa_args {
 struct qsa_split_args {
   attn_args a;
   u32 block, top, row0;
+};
+/// vv_qsa_located (ops.metal): vv_qsa_split's args, and the located rows' stride in ints.
+struct qsa_located_args {
+  qsa_split_args split;
+  u32 loc_stride;
 };
 /// vv_qsa_paged_nax256 (attn_full_nax.metal): attn_paged_nax's args, then its mask's: each q row's picked blocks in
 /// sel_rs bytes of bits (vv_qsa_select's), the pooled block and the top blocks a sparse row keeps.

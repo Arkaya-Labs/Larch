@@ -266,6 +266,37 @@ larch_status qsa_pool(larch_stream*, const larch_kv_pool* index, uint32_t head, 
   });
 }
 
+// The blocks larch_qsa_attn picks for the index query row `row` among nb > top complete blocks, block b's pooled key
+// read by key(b, out): ascending, into order. llama.cpp's lightning indexer with every head weight 1/sqrt(head_dim):
+// each head's term is weighted before it is added, so near ties round as there. qsa_attn and qsa_select both pick
+// here, so their picks are the same blocks.
+template <class Key>
+static void pick_blocks(const view& iqv, int64_t row, int64_t nb, uint32_t top, const Key& key,
+                        std::vector<int64_t>& order) {
+  const int64_t ih = iqv.shape[1], hd = iqv.shape[2];
+  std::vector<float> qrow(static_cast<size_t>(iqv.cols)), krow(static_cast<size_t>(hd));
+  std::vector<double> score(static_cast<size_t>(nb), 0.0);
+  const float w = 1.0f / std::sqrt(float(hd));
+  iqv.row_f32(row, qrow.data());
+  for (int64_t b = 0; b < nb; ++b) {
+    key(b, krow.data());
+    float s = 0;
+    for (int64_t h = 0; h < ih; ++h) {
+      double dot = 0;
+      for (int64_t i = 0; i < hd; ++i) dot += double(qrow[size_t(h * hd + i)]) * krow[size_t(i)];
+      s += std::max(0.0f, float(dot)) * w;
+    }
+    score[size_t(b)] = s;
+  }
+  order.resize(size_t(nb));
+  std::iota(order.begin(), order.end(), 0);
+  std::partial_sort(order.begin(), order.begin() + top, order.end(), [&](int64_t x, int64_t y) {
+    return score[size_t(x)] != score[size_t(y)] ? score[size_t(x)] > score[size_t(y)] : x < y;
+  });
+  order.resize(top);
+  std::sort(order.begin(), order.end());
+}
+
 qsa_attn_checked check_qsa_attn(const sizer& bytes, const larch_tensor* q, const larch_tensor* iq,
                                 const larch_kv_pool* pool, const larch_kv_pool* index, uint32_t head,
                                 const larch_tensor* block_table, const larch_tensor* q_start_pos,
@@ -305,13 +336,8 @@ larch_status qsa_attn(larch_stream*, const larch_tensor* q, const larch_tensor* 
     const qsa_attn_checked c = check_qsa_attn(buffer_bytes, q, iq, pool, index, head, block_table, q_start_pos,
                                               lens, block, top_blocks, out);
     const view iqv = c.iq, pooled = c.pooled, start = c.attn.start, ln = c.attn.lens;
-    const int64_t ih = iqv.shape[1], hd = iqv.shape[2], bt = pool->block_tokens, nbk = pool->n_blocks;
-    std::vector<float> qrow(static_cast<size_t>(iqv.cols)), krow(static_cast<size_t>(hd));
-    std::vector<double> score;
+    const int64_t bt = pool->block_tokens, nbk = pool->n_blocks;
     std::vector<int64_t> order, slots;
-    // llama.cpp's lightning indexer with every head weight 1/sqrt(head_dim): each head's term is weighted before it
-    // is added, so near ties round as there.
-    const float w = 1.0f / std::sqrt(float(hd));
     // Row `row` of sequence `seq` at position p.
     const auto one = [&](int64_t row, int64_t seq, int64_t p) {
       slots.clear();
@@ -319,25 +345,9 @@ larch_status qsa_attn(larch_stream*, const larch_tensor* q, const larch_tensor* 
       if (nb <= int64_t(top_blocks)) {
         for (int64_t t = 0; t <= p; ++t) slots.push_back(pool_slot(c.attn.table, bt, nbk, seq, t));
       } else {
-        iqv.row_f32(row, qrow.data());
-        score.assign(size_t(nb), 0.0);
-        for (int64_t b = 0; b < nb; ++b) {
-          pooled.row_f32(pool_slot(c.attn.table, bt, nbk, seq, b * block + block - 1), krow.data());
-          float s = 0;
-          for (int64_t h = 0; h < ih; ++h) {
-            double dot = 0;
-            for (int64_t i = 0; i < hd; ++i) dot += double(qrow[size_t(h * hd + i)]) * krow[size_t(i)];
-            s += std::max(0.0f, float(dot)) * w;
-          }
-          score[size_t(b)] = s;
-        }
-        order.resize(size_t(nb));
-        std::iota(order.begin(), order.end(), 0);
-        std::partial_sort(order.begin(), order.begin() + top_blocks, order.end(), [&](int64_t x, int64_t y) {
-          return score[size_t(x)] != score[size_t(y)] ? score[size_t(x)] > score[size_t(y)] : x < y;
-        });
-        order.resize(top_blocks);
-        std::sort(order.begin(), order.end());
+        pick_blocks(iqv, row, nb, top_blocks, [&](int64_t b, float* key) {
+          pooled.row_f32(pool_slot(c.attn.table, bt, nbk, seq, b * block + block - 1), key);
+        }, order);
         for (const int64_t b : order)
           for (int64_t t = b * block; t < (b + 1) * block; ++t)
             slots.push_back(pool_slot(c.attn.table, bt, nbk, seq, t));
@@ -365,6 +375,155 @@ larch_status qsa_attn(larch_stream*, const larch_tensor* q, const larch_tensor* 
     need(total == c.attn.q.rows, "q rows must equal the sum of q_lens");
     for (int64_t s = 0, row = 0; s < start.rows; ++s)
       for (int64_t j = 0; j < ln.i32(s); ++j, ++row) one(row, s, start.i32(s) + j);
+  });
+}
+
+// The rows of a select or located call: each row's sequence and position, or -1 for a decode padding row (len 0).
+// The same checks of start and lens as qsa_attn's.
+struct row_at {
+  int64_t seq, p;
+};
+static std::vector<row_at> rows_at(const view& start, const view& lens, int64_t rows) {
+  std::vector<row_at> at;
+  at.reserve(size_t(rows));
+  if (!start.buf) {
+    for (int64_t r = 0; r < rows; ++r) {
+      need(lens.i32(r) >= 0, "negative seq_len");
+      at.push_back({r, int64_t(lens.i32(r)) - 1});
+    }
+    return at;
+  }
+  int64_t total = 0;
+  for (int64_t s = 0; s < start.rows; ++s) {
+    need(start.i32(s) >= 0 && lens.i32(s) >= 0, "negative q_start_pos or q_len");
+    total += lens.i32(s);
+  }
+  need(total == rows, "q rows must equal the sum of q_lens");
+  for (int64_t s = 0; s < start.rows; ++s)
+    for (int64_t j = 0; j < lens.i32(s); ++j) at.push_back({s, int64_t(start.i32(s)) + j});
+  return at;
+}
+
+qsa_select_checked check_qsa_select(const sizer& bytes, const larch_tensor* iq, const larch_kv_pool* plane,
+                                    uint32_t head, const larch_tensor* plane_table, const larch_tensor* q_start_pos,
+                                    const larch_tensor* lens, uint32_t block, uint32_t top_blocks,
+                                    const larch_tensor* picks) {
+  need(plane != nullptr, "plane is null");
+  qsa_select_checked a;
+  a.keys = index_head(bytes, plane, plane->k, head, "plane k");
+  index_head(bytes, plane, plane->v, head, "plane v");  // never an absent pool buffer, as every op's pool
+  a.iq = check_tensor(bytes, iq, "iq");
+  need(is(a.iq, LARCH_F16, 3) && a.iq.shape[2] == plane->head_dim,
+       "iq must be f16 [rows, index heads, the plane's head_dim]");
+  a.table = check_tensor(bytes, plane_table, "plane_table");
+  need(is(a.table, LARCH_I32, 2), "plane_table must be i32 [seqs, max plane blocks]");
+  need(block > 0 && top_blocks > 0, "block and top_blocks must be > 0");
+  a.lens = check_tensor(bytes, lens, "lens");
+  need(is(a.lens, LARCH_I32, 1), "lens must be i32");
+  a.picks = check_tensor(bytes, picks, "picks");
+  need(is(a.picks, LARCH_I32, 2) && a.picks.rows == a.iq.rows && a.picks.shape[1] == int64_t(top_blocks),
+       "picks must be i32 [rows, top_blocks]");
+  if (q_start_pos) {
+    a.start = check_tensor(bytes, q_start_pos, "q_start_pos");
+    need(is(a.start, LARCH_I32, 1) && a.start.rows == a.table.rows && a.lens.rows == a.table.rows,
+         "q_start_pos and q_lens must be i32 [seqs]");
+    need(a.table.rows || !a.iq.rows, "q rows must equal the sum of q_lens");
+  } else {
+    need(a.table.rows == a.iq.rows && a.lens.rows == a.iq.rows, "one plane table row and seq_len per row");
+  }
+  return a;
+}
+
+larch_status qsa_select(larch_stream*, const larch_tensor* iq, const larch_kv_pool* plane, uint32_t head,
+                         const larch_tensor* plane_table, const larch_tensor* q_start_pos, const larch_tensor* lens,
+                         uint32_t block, uint32_t top_blocks, const larch_tensor* picks) {
+  return run("qsa_select", [&] {
+    const qsa_select_checked c =
+        check_qsa_select(buffer_bytes, iq, plane, head, plane_table, q_start_pos, lens, block, top_blocks, picks);
+    const view iqv = c.iq, keys = c.keys, out = c.picks;
+    const int64_t pbt = plane->block_tokens, pnb = plane->n_blocks, top = int64_t(top_blocks);
+    const std::vector<row_at> at = rows_at(c.start, c.lens, iqv.rows);
+    // Every key slot first, so a malformed plane table leaves picks as they were.
+    for (const row_at& a : at)
+      for (int64_t b = 0; b < (a.p + 1) / int64_t(block); ++b) pool_slot(c.table, pbt, pnb, a.seq, b);
+    std::vector<int64_t> order;
+    for (int64_t r = 0; r < iqv.rows; ++r) {
+      const int64_t nb = (at[size_t(r)].p + 1) / int64_t(block), seq = at[size_t(r)].seq;
+      order.clear();
+      if (nb <= top) {
+        for (int64_t b = 0; b < nb; ++b) order.push_back(b);
+      } else {
+        pick_blocks(iqv, r, nb, top_blocks, [&](int64_t b, float* key) {
+          keys.row_f32(pool_slot(c.table, pbt, pnb, seq, b), key);
+        }, order);
+      }
+      for (int64_t i = 0; i < top; ++i)
+        out.set_i32(r, i, i < int64_t(order.size()) ? int32_t(order[size_t(i)]) : -1);
+    }
+  });
+}
+
+qsa_located_checked check_qsa_attn_located(const sizer& bytes, const larch_tensor* q, const larch_kv_pool* pool,
+                                           const larch_tensor* located, const larch_tensor* block_table,
+                                           const larch_tensor* q_start_pos, const larch_tensor* lens, uint32_t block,
+                                           uint32_t top_blocks, const larch_tensor* out) {
+  qsa_located_checked a;
+  a.attn = check_attn_layer(bytes, q, pool, block_table, out);
+  need(pool->dtype == LARCH_F16, "the pool must be f16");
+  need(block > 0 && top_blocks > 0 && pool->block_tokens % block == 0,
+       "block and top_blocks must be > 0 and block divide the pool's block_tokens");
+  a.located = check_tensor(bytes, located, "located");
+  need(is(a.located, LARCH_I32, 2) && a.located.rows == a.attn.q.rows &&
+           a.located.shape[1] == int64_t(top_blocks),
+       "located must be i32 [rows, top_blocks]");
+  a.attn.lens = check_tensor(bytes, lens, "lens");
+  need(is(a.attn.lens, LARCH_I32, 1), "lens must be i32");
+  if (q_start_pos) {
+    a.attn.start = check_tensor(bytes, q_start_pos, "q_start_pos");
+    need(is(a.attn.start, LARCH_I32, 1) && a.attn.start.rows == a.attn.table.rows &&
+             a.attn.lens.rows == a.attn.table.rows,
+         "q_start_pos and q_lens must be i32 [seqs]");
+    need(a.attn.table.rows || !a.attn.q.rows, "q rows must equal the sum of q_lens");
+  } else {
+    need(a.attn.table.rows == a.attn.q.rows && a.attn.lens.rows == a.attn.q.rows,
+         "one block table row and seq_len per q row");
+  }
+  return a;
+}
+
+larch_status qsa_attn_located(larch_stream*, const larch_tensor* q, const larch_kv_pool* pool,
+                               const larch_tensor* located, const larch_tensor* block_table,
+                               const larch_tensor* q_start_pos, const larch_tensor* lens, uint32_t block,
+                               uint32_t top_blocks, float scale, const larch_tensor* out) {
+  return run("qsa_attn_located", [&] {
+    const qsa_located_checked c = check_qsa_attn_located(buffer_bytes, q, pool, located, block_table, q_start_pos,
+                                                         lens, block, top_blocks, out);
+    const view loc = c.located;
+    const int64_t bt = pool->block_tokens, nbk = pool->n_blocks, n = int64_t(block), top = int64_t(top_blocks);
+    const int64_t rows = c.attn.q.rows;
+    const std::vector<row_at> at = rows_at(c.attn.start, c.attn.lens, rows);
+    // Every row's entries and tail slots first, so a malformed one leaves out as it was.
+    for (int64_t r = 0; r < rows; ++r) {
+      const int64_t p = at[size_t(r)].p, nb = (p + 1) / n, want = p < 0 ? 0 : std::min(nb, top);
+      for (int64_t i = 0; i < top; ++i) {
+        const int64_t s = loc.i32(r, i);
+        if (i >= want) {
+          need(s == -1, "located: an entry past the row's blocks must be -1");
+          continue;
+        }
+        need(s >= 0 && s % n == 0 && s + n <= nbk * bt, "located: a slot out of range or not at a block's start");
+      }
+      for (int64_t t = nb * n; t <= p; ++t) pool_slot(c.attn.table, bt, nbk, at[size_t(r)].seq, t);
+    }
+    std::vector<int64_t> slots;
+    for (int64_t r = 0; r < rows; ++r) {
+      const int64_t p = at[size_t(r)].p, nb = (p + 1) / n, want = p < 0 ? 0 : std::min(nb, top);
+      slots.clear();
+      for (int64_t i = 0; i < want; ++i)
+        for (int64_t j = 0; j < n; ++j) slots.push_back(int64_t(loc.i32(r, i)) + j);
+      for (int64_t t = nb * n; t <= p; ++t) slots.push_back(pool_slot(c.attn.table, bt, nbk, at[size_t(r)].seq, t));
+      attend_slots(c.attn, pool, scale, r, slots);  // no slots (a padding row): zeros
+    }
   });
 }
 

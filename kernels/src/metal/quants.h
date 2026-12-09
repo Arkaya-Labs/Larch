@@ -188,6 +188,13 @@ static void deq32(bytes_in row, uint c, thread float* y) {
   F(row + c / (QK / 32) * BYTES, int(c % (QK / 32)), y);
 }
 
+// Expert e's first row's byte offset from w: row e n, or, from a.split on (mmvq_id_mixed's cold experts), row
+// (e - split) n of the rows a.cold bytes past w. Each expert's rows are whole rows of one tensor, so a pair reads
+// its expert's bytes wherever they lie.
+static inline u64 expert_at(constant id_args& a, uint e) {
+  return e < a.split ? u64(e) * a.n * a.w_rs : a.cold + u64(e - a.split) * a.n * a.w_rs;
+}
+
 // Expert e's w rows n0 .. n0 + TN - 1, elements k0 .. k0 + MOE_MM_K - 1, decoded to f16 (gemm_q's rounding) into
 // ws4, rows L halves apart; columns past n and elements past k stage zeros. The w tile of both mmvq_id_mm kernels.
 template <int QK, int BYTES, deq_fn F, int TN, int L>
@@ -195,6 +202,7 @@ static void stage_expert_w(bytes_in w, constant id_args& a, uint e, uint n0, uin
                            threadgroup half4* ws4) {
   constexpr int KC = MOE_MM_K, NT = MOE_MM_SG * 32, SUB = KC / 32;
   const uint blocks = a.k / 32;
+  bytes_in we = w + expert_at(a, e);
   // Q6_K lane by element, so a simdgroup's byte loads are one block's adjacent bytes: M5, 512 rows, 2048 x 768,
   // 6.18 -> 5.43 ms. Q3_K and Q4_K lost that way (6.46 -> 6.92, 2.86 -> 7.52 ms) and decode by sub-block.
   if (BYTES == 210) {
@@ -202,7 +210,7 @@ static void stage_expert_w(bytes_in w, constant id_args& a, uint e, uint n0, uin
       const uint r = i / KC, kk = k0 + i % KC;
       float v = 0;
       if (n0 + r < a.n && kk < a.k)
-        v = deq1_q6_k(w + u64(e * a.n + n0 + r) * a.w_rs + kk / 256 * BYTES, int(kk / 32 % 8), int(kk % 32));
+        v = deq1_q6_k(we + u64(n0 + r) * a.w_rs + kk / 256 * BYTES, int(kk / 32 % 8), int(kk % 32));
       ((threadgroup half*)ws4)[r * L + i % KC] = half(v);
     }
   } else if (BYTES == 110) {
@@ -211,7 +219,7 @@ static void stage_expert_w(bytes_in w, constant id_args& a, uint e, uint n0, uin
       const uint r = i / (SUB * 2), hs = k0 / 16 + i % (SUB * 2), c = hs / 2;
       float y[16] = {};
       if (n0 + r < a.n && c < blocks)
-        deq16_q3_k(w + u64(e * a.n + n0 + r) * a.w_rs + c / 8 * BYTES, int(c % 8), int(hs % 2), y);
+        deq16_q3_k(we + u64(n0 + r) * a.w_rs + c / 8 * BYTES, int(c % 8), int(hs % 2), y);
       threadgroup half4* o = ws4 + (r * L + i % (SUB * 2) * 16) / 4;
 #pragma unroll
       for (int j = 0; j < 4; ++j) o[j] = half4(y[4 * j], y[4 * j + 1], y[4 * j + 2], y[4 * j + 3]);
@@ -220,7 +228,7 @@ static void stage_expert_w(bytes_in w, constant id_args& a, uint e, uint n0, uin
     for (uint i = tid; i < uint(TN * SUB); i += NT) {
       const uint r = i / SUB, c = k0 / 32 + i % SUB;
       float y[32] = {};
-      if (n0 + r < a.n && c < blocks) deq32<QK, BYTES, F>(w + u64(e * a.n + n0 + r) * a.w_rs, c, y);
+      if (n0 + r < a.n && c < blocks) deq32<QK, BYTES, F>(we + u64(n0 + r) * a.w_rs, c, y);
       threadgroup half4* o = ws4 + (r * L + i % SUB * 32) / 4;
 #pragma unroll
       for (int j = 0; j < 8; ++j) o[j] = half4(y[4 * j], y[4 * j + 1], y[4 * j + 2], y[4 * j + 3]);

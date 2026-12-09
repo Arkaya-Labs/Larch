@@ -465,6 +465,27 @@ impl ModelFile {
         Ok(())
     }
 
+    /// Fills `buf` from byte `at` of the joined file without a cursor, so threads may read the same
+    /// `ModelFile` at once. The bytes lie in one part, as a tensor's do; `UnexpectedEof` otherwise.
+    pub fn read_exact_at_shared(&self, at: u64, buf: &mut [u8]) -> io::Result<()> {
+        let end = at.checked_add(buf.len() as u64);
+        let p = (self.parts.iter())
+            .find(|p| p.start <= at && end.is_some_and(|e| e <= p.end()))
+            .ok_or(io::ErrorKind::UnexpectedEof)?;
+        read_exact_at(&p.file, p.data + (at - p.start), buf)
+    }
+
+    /// Reads of every part skip the page cache from now on, where the platform can (macOS's
+    /// `F_NOCACHE`; elsewhere nothing changes): for a reader of bytes it keeps in memory of its own.
+    /// The setting holds for this `ModelFile`'s open files, which no other `ModelFile` shares.
+    pub fn skip_page_cache(&self) -> io::Result<()> {
+        #[cfg(target_os = "macos")]
+        for p in &self.parts {
+            larch_sys::no_page_cache(&p.file)?;
+        }
+        Ok(())
+    }
+
     /// Reads into `buf` from byte `at` of the joined file, up to the end of the part (or the zeros
     /// before the next) that holds it; 0 at the end.
     fn read_at(&self, at: u64, buf: &mut [u8]) -> io::Result<usize> {
@@ -526,7 +547,7 @@ pub fn read_rows(file: &File, at: u64, row: u64, ids: &[u64], out: &mut [u8]) ->
 const ROW_READERS: usize = 32;
 
 /// Fills `buf` from byte `at` of `file` without moving a cursor another reader shares.
-fn read_exact_at(file: &File, at: u64, buf: &mut [u8]) -> io::Result<()> {
+pub(crate) fn read_exact_at(file: &File, at: u64, buf: &mut [u8]) -> io::Result<()> {
     #[cfg(unix)]
     {
         std::os::unix::fs::FileExt::read_exact_at(file, buf, at)
@@ -538,6 +559,30 @@ fn read_exact_at(file: &File, at: u64, buf: &mut [u8]) -> io::Result<()> {
             match std::os::windows::fs::FileExt::seek_read(file, buf, at)? {
                 0 => return Err(io::ErrorKind::UnexpectedEof.into()),
                 n => (at, buf) = (at + n as u64, &mut buf[n..]),
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (file, at, buf);
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// Writes all of `buf` at byte `at` of `file` without moving a cursor another thread shares.
+pub(crate) fn write_all_at(file: &File, at: u64, buf: &[u8]) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::FileExt::write_all_at(file, buf, at)
+    }
+    #[cfg(windows)]
+    {
+        let (mut at, mut buf) = (at, buf);
+        while !buf.is_empty() {
+            match std::os::windows::fs::FileExt::seek_write(file, buf, at)? {
+                0 => return Err(io::ErrorKind::WriteZero.into()),
+                n => (at, buf) = (at + n as u64, &buf[n..]),
             }
         }
         Ok(())

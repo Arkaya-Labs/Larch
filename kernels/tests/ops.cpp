@@ -10,6 +10,8 @@
 // parameter per invalid case.
 #define _CRT_SECURE_NO_WARNINGS  // std::getenv on MSVC
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -20,6 +22,7 @@
 #include <numeric>
 #include <random>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -71,6 +74,8 @@ static const struct {
     {"sigmoid_mul", LARCH_F16, {2e-3, 1e-5, 0}},      // one f32 sigmoid, then f16
     {"layernorm", LARCH_F16, {2e-3, 1e-5, 0}},        // f32 statistics in any order, then f16 (as rmsnorm)
     {"gelu", LARCH_F16, {2e-3, 1e-5, 0}},             // one f32 tanh, then f16
+    {"gelu_erf", LARCH_F16, {2e-3, 1e-5, 0}},         // one f32 erf (Metal's within 1.5e-7), then f16
+    {"to_f16", LARCH_F16, {0, 0, 0}},                 // one rounding to nearest even
     {"attn_full", LARCH_F16, {2e-3, 5e-4, 0}},        // f32 softmax and sums, as attn_decode
     {"gdn_conv", LARCH_F16, {2e-3, 1e-4, 0}},         // an f32 sum where the reference sums in double, silu, f16
     {"gdn_conv state", LARCH_F16, {0, 0, 0}},         // the last inputs, copied
@@ -1574,6 +1579,41 @@ static void gelu() {
   invalid("gelu, out [rows, d + 1]", {in(LARCH_F16, {2, 8}, halves(16, g)), poison(LARCH_F16, {2, 9})}, run);
 }
 
+// gelu_erf: gelu's cases, at Inkling 2's ViT widths (4,096 its MLP and projector, 1,024 a row).
+static void gelu_erf() {
+  const auto run = [](larch_stream* s, const larch_tensor* t) { return larch_gelu_erf(s, &t[0], &t[1]); };
+  for (const auto& [rows, d] : {std::pair<int64_t, int64_t>{1, 4096}, {1025, 4096}, {257, 1024}, {33, 7}, {0, 8}}) {
+    const std::string name = "gelu_erf [" + std::to_string(rows) + ", " + std::to_string(d) + "]";
+    rng g = seeded(name);
+    add_test({name, {in(LARCH_F16, {rows, d}, halves(size_t(rows * d), g, 3)), out("gelu_erf", LARCH_F16, {rows, d})},
+              run});
+  }
+  rng g = seeded("gelu_erf in place");
+  add_test({"gelu_erf [5, 64], out == x", {out("gelu_erf", LARCH_F16, {5, 64}, halves(320, g, 3))},
+            [](larch_stream* s, const larch_tensor* t) { return larch_gelu_erf(s, &t[0], &t[0]); }});
+  std::vector<arg> args = {in(LARCH_F16, {7, 64}, halves(448, g, 3)), out("gelu_erf", LARCH_F16, {7, 64})};
+  for (arg& a : args) pad_rows(a, a.out ? 3 : 1);
+  add_test({"gelu_erf [7, 64], padded rows", args, run});
+  invalid("gelu_erf, out [rows, d + 1]", {in(LARCH_F16, {2, 8}, halves(16, g)), poison(LARCH_F16, {2, 9})}, run);
+}
+
+// to_f16 at Inkling 2's ViT shapes (6,401 rows: a 1,600-row image's patches and its CLS row; 1,024 wide).
+static void to_f16() {
+  const auto run = [](larch_stream* s, const larch_tensor* t) { return larch_to_f16(s, &t[0], &t[1]); };
+  for (const auto& [rows, d] : {std::pair<int64_t, int64_t>{1, 1024}, {6401, 1024}, {33, 7}, {0, 8}}) {
+    const std::string name = "to_f16 [" + std::to_string(rows) + ", " + std::to_string(d) + "]";
+    rng g = seeded(name);
+    add_test({name, {in(LARCH_F32, {rows, d}, floats(size_t(rows * d), g, -3, 3)), out("to_f16", LARCH_F16, {rows, d})},
+              run});
+  }
+  rng g = seeded("to_f16 padded");
+  std::vector<arg> args = {in(LARCH_F32, {7, 64}, floats(448, g, -3, 3)), out("to_f16", LARCH_F16, {7, 64})};
+  for (arg& a : args) pad_rows(a, a.out ? 3 : 1);
+  add_test({"to_f16 [7, 64], padded rows", args, run});
+  invalid("to_f16, out [rows, d + 1]", {in(LARCH_F32, {2, 8}, floats(16, g, -1, 1)), poison(LARCH_F16, {2, 9})}, run);
+  invalid("to_f16, x f16", {in(LARCH_F16, {2, 8}, halves(16, g)), poison(LARCH_F16, {2, 8})}, run);
+}
+
 // A Gated DeltaNet layer group: n_slots slots in layer 1 of 2, sequences of q_lens rows in slots `live`, and
 // snaps[r] >= 0 leaving the state of row r in that slot. pad: elements after each row of every tensor (3 x pad for
 // the output).
@@ -2047,6 +2087,405 @@ static int mixed_wrapped(const side& x) {
   return wrong;
 }
 
+// The SSD expert store's prompt step (larch-model store.rs): mmvq_id_mixed with the hot experts in slots of one buffer,
+// in no order, and the cold ones in a temporary area of the same buffer past a gap, at the hot ones' dtype, one spare
+// cold slot unused, gives mmvq_id's bytes on one tensor holding every expert, for every row. 16 experts, 12 kept, 8
+// slots a row: at 1 and 4 rows (Metal's per-pair kernels), 40 (grouped: its NAX tile where it has one), 80 (the
+// 32 x 64 tile) and 160 (the 64 x 32 tile at Q3_K and Q6_K). Run on the CPU reference, CUDA and Metal (larch.h).
+static int mixed_store(const side& x) {
+  int wrong = 0;
+  const int64_t experts = 16, kept = 12, spare = 1, n = 64, k = 512, slots = 8;
+  for (const larch_dtype q : {LARCH_Q3_K, LARCH_Q4_K, LARCH_Q5_K, LARCH_Q6_K, LARCH_Q8_0})
+    for (const int64_t rows : {1, 4, 40, 80, 160})
+      for (const bool weighted : {false, true}) {
+        const std::string name = std::string("mixed store ") + DTYPE[q] + ", " + std::to_string(rows) + " rows" +
+                                 (weighted ? ", weighted" : "");
+        rng g = seeded(name);
+        const bytes full = quant(q, experts * n, k, g);
+        const size_t eb = size_t(nbytes(q, {n, k}));
+        // Experts in a random order: the first `kept` to hot slots 0.., the rest to cold slots 0.. (table: -1 - slot).
+        std::vector<int32_t> order(static_cast<size_t>(experts)), table(static_cast<size_t>(experts));
+        for (int32_t e = 0; e < experts; ++e) order[size_t(e)] = e;
+        std::shuffle(order.begin(), order.end(), g);
+        bytes hot, cold;
+        for (int64_t i = 0; i < experts; ++i) {
+          const int32_t e = order[size_t(i)];
+          bytes& to = i < kept ? hot : cold;
+          table[size_t(e)] = i < kept ? int32_t(i) : -1 - int32_t(i - kept);
+          to.insert(to.end(), full.begin() + ptrdiff_t(size_t(e) * eb), full.begin() + ptrdiff_t(size_t(e + 1) * eb));
+        }
+        const bytes unused = quant(q, spare * n, k, g);
+        cold.insert(cold.end(), unused.begin(), unused.end());
+        std::vector<int32_t> ids(size_t(rows * slots));
+        for (int32_t& e : ids) e = int32_t(g() % uint32_t(experts));
+        const larch_dtype ot = weighted ? LARCH_F32 : LARCH_F16;
+        const bytes xb = halves(size_t(rows * (weighted ? slots : 1) * k), g), ib = raw(ids), tb = raw(table),
+                    wb = floats(size_t(rows * slots), g, 0, 1), gap(512, 0x5A);
+        const std::vector<int64_t> os = weighted ? std::vector<int64_t>{rows, n} : std::vector<int64_t>{rows, slots, n};
+        const uint64_t ob = nbytes(ot, os);
+        // One buffer: the whole tensor, the hot slots, a gap, the cold slots, table, x, ids, weights, then the two
+        // outputs, each 256-byte aligned.
+        const std::vector<const bytes*> parts = {&full, &hot, &gap, &cold, &tb, &xb, &ib, &wb};
+        std::vector<uint64_t> off;
+        uint64_t end = 0;
+        for (const bytes* b : parts) off.push_back(end), end += (b->size() + 255) / 256 * 256;
+        const uint64_t o1 = end, o2 = end + (ob + 255) / 256 * 256;
+        larch_buffer* d = nullptr;
+        bool ok = larch_buffer_alloc(x.dev, o2 + ob, &d) == LARCH_OK;
+        for (size_t i = 0; i < parts.size() && ok; ++i)
+          ok = larch_upload(x.s, d, off[i], parts[i]->data(), parts[i]->size()) == LARCH_OK;
+        const auto t = [d](uint64_t o, larch_dtype dt, std::vector<int64_t> shape) {
+          larch_tensor r = {d, o, dt, uint32_t(shape.size()), {}, {}};
+          for (int64_t i = int64_t(shape.size()) - 1, stride = 1; i >= 0; --i) {
+            r.shape[i] = shape[size_t(i)];
+            r.stride[i] = stride;
+            stride *= i + 1 == int64_t(shape.size()) ? shape[size_t(i)] / block_of(dt) : shape[size_t(i)];
+          }
+          return r;
+        };
+        const larch_tensor wf = t(off[0], q, {experts * n, k}), wh = t(off[1], q, {kept * n, k}),
+                           wc = t(off[3], q, {(experts - kept + spare) * n, k}), tt = t(off[4], LARCH_I32, {experts}),
+                           xt = t(off[5], LARCH_F16,
+                                  weighted ? std::vector<int64_t>{rows, slots, k} : std::vector<int64_t>{rows, k}),
+                           it = t(off[6], LARCH_I32, {rows, slots}), wt = t(off[7], LARCH_F32, {rows, slots});
+        const larch_tensor out1 = t(o1, ot, os), out2 = t(o2, ot, os);
+        larch_status mixed = LARCH_OK, whole = LARCH_OK;
+        bytes got(ob), want(ob);
+        if (ok) {
+          whole = larch_mmvq_id(x.s, &wf, &xt, &it, nullptr, weighted ? &wt : nullptr, &out2);
+          mixed = larch_mmvq_id_mixed(x.s, &wh, &wc, &tt, &xt, &it, weighted ? &wt : nullptr, &out1);
+          ok = larch_download(x.s, d, o1, got.data(), ob) == LARCH_OK &&
+               larch_download(x.s, d, o2, want.data(), ob) == LARCH_OK && larch_stream_sync(x.s) == LARCH_OK;
+        }
+        if (ok && whole == LARCH_ERR_UNSUPPORTED) {  // a device without this dtype's expert kernels
+          std::printf("%s: mmvq_id unsupported on this device: NOT RUN\n", name.c_str());
+        } else if (!ok || mixed != LARCH_OK || whole != LARCH_OK) {
+          std::fprintf(stderr, "%s: mixed %d, whole %d, setup %s: %s\n", name.c_str(), int(mixed), int(whole),
+                       ok ? "ok" : "failed", larch_last_error(x.dev));
+          ++wrong;
+        } else if (got != want) {
+          std::fprintf(stderr, "%s: differs from mmvq_id on one tensor\n", name.c_str());
+          ++wrong;
+        } else if (got == bytes(ob)) {
+          std::fprintf(stderr, "%s: all zeros\n", name.c_str());
+          ++wrong;
+        }
+        larch_buffer_free(d);
+      }
+  return wrong;
+}
+
+// The expert store's route on the device (larch-model store.rs): 16 experts of N = 64 rows, 12 slots, 4 picks a row.
+// A host thread answers the device's asks as the store does: for each missing pick, the slot of an expert the call
+// does not pick, its bytes staged (2 experts at most per answer, so a call with more misses takes several rounds) and
+// copied by the device, the table updated. Over 48 calls of 1 to 3 rows (some with a padding row) the experts run by
+// mmvq_id on the slots, through the route's slots, give mmvq_id's bytes on the whole tensor, and a call whose experts
+// are all in memory never asks. Then the failures: no answer within the spin (TIMEOUT), and the host's
+// (HOST_FAILED), each leaving every slot in range. On Metal this checks that a running kernel and the host see each
+// other's writes and that bytes the host stages during a call reach the dispatches after it.
+static int store_route(const side& x, bool must) {
+  int wrong = 0;
+  const int64_t experts = 16, kept = 12, n = 64, k = 512, used = 4, max_rows = 3;
+  const uint32_t max_picks = uint32_t(max_rows * used), max_copies = 4, staged = 2;
+  for (const larch_dtype q : {LARCH_Q4_K, LARCH_Q3_K}) {
+    const std::string name = std::string("store route ") + DTYPE[q];
+    rng g = seeded(name);
+    const bytes full = quant(q, experts * n, k, g);
+    const uint64_t eb = nbytes(q, {n, k});
+    // Device memory: the whole tensor, the slots (room for the whole layer's view), x, ids, the route's slots and
+    // the two outputs, each 256-byte aligned. Link memory: the link, the table and the staging.
+    const uint64_t o_slots = (full.size() + 255) / 256 * 256, o_x = o_slots + uint64_t(experts) * eb,
+                   o_ids = o_x + 4096, o_route = o_ids + 256, o_y1 = o_route + 256, o_y2 = o_y1 + 4096,
+                   dev_bytes = o_y2 + 4096;
+    const uint64_t link_bytes = LARCH_STORE_COPIES_AT(max_picks) + max_copies * sizeof(larch_store_copy),
+                   o_table = (link_bytes + 255) / 256 * 256, link_all = o_table + 256;
+    larch_buffer *d = nullptr, *link = nullptr, *staging = nullptr;
+    void *lh = nullptr, *sh = nullptr;
+    const larch_status la = larch_buffer_alloc_link(x.dev, link_all, &link, &lh);
+    if (la == LARCH_ERR_UNSUPPORTED && !must) {
+      std::printf("%s: no link memory on this device: NOT RUN\n", name.c_str());
+      return wrong;
+    }
+    bool ok = la == LARCH_OK && larch_buffer_alloc_link(x.dev, staged * eb, &staging, &sh) == LARCH_OK &&
+              larch_buffer_alloc(x.dev, dev_bytes, &d) == LARCH_OK;
+    uint8_t* const lb = static_cast<uint8_t*>(lh);
+    const auto word = [lb](size_t i) { return std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(lb + 4 * i)); };
+    const auto entry = [lb, o_table](int64_t e) {
+      return std::atomic_ref<int32_t>(*reinterpret_cast<int32_t*>(lb + o_table + 4 * uint64_t(e)));
+    };
+    std::vector<int32_t> held(static_cast<size_t>(kept)), slot_of(static_cast<size_t>(experts), -1);
+    if (ok) {
+      std::memset(lb, 0, size_t(link_all));
+      for (int64_t j = 0; j < kept; ++j) held[size_t(j)] = int32_t(j), slot_of[size_t(j)] = int32_t(j);
+      for (int64_t e = 0; e < experts; ++e) entry(e).store(slot_of[size_t(e)]);
+      ok = larch_upload(x.s, d, 0, full.data(), full.size()) == LARCH_OK &&
+           larch_upload(x.s, d, o_slots, full.data(), size_t(kept * eb)) == LARCH_OK;
+    }
+    // The host: answers each ask not yet answered (failing every one while `fail` is set), as the store's answering
+    // thread does.
+    std::atomic<bool> stop{false}, fail{false};
+    std::atomic<uint32_t> asks{0};
+    std::thread host([&] {
+      uint32_t turn = 0;
+      while (!stop.load(std::memory_order_acquire)) {
+        const uint32_t ask = word(0).load(std::memory_order_acquire);
+        if (ask == word(1).load(std::memory_order_relaxed)) {
+          std::this_thread::yield();
+          continue;
+        }
+        asks.fetch_add(1);
+        if (fail.load()) {
+          word(2).store(LARCH_STORE_HOST_FAILED, std::memory_order_relaxed);
+          word(1).store(ask, std::memory_order_release);
+          continue;
+        }
+        const uint32_t np = word(5).load(std::memory_order_relaxed);
+        std::vector<bool> picked(static_cast<size_t>(experts), false);
+        for (uint32_t i = 0; i < np && i < max_picks; ++i) {
+          const uint32_t e = word(8 + i).load(std::memory_order_relaxed);
+          if (e < uint32_t(experts)) picked[e] = true;
+        }
+        std::vector<larch_store_copy> copies;
+        for (int64_t e = 0; e < experts && copies.size() < staged; ++e) {
+          if (!picked[size_t(e)] || slot_of[size_t(e)] >= 0) continue;
+          int32_t j = -1;  // the next slot, round robin, whose expert the call does not pick
+          for (int64_t tries = 0; tries < kept && j < 0; ++tries, turn = (turn + 1) % uint32_t(kept))
+            if (!picked[size_t(held[turn])]) j = int32_t(turn);
+          if (j < 0) break;
+          const int32_t old = held[size_t(j)];
+          entry(old).store(-1, std::memory_order_relaxed);
+          slot_of[size_t(old)] = -1;
+          std::memcpy(static_cast<uint8_t*>(sh) + copies.size() * eb, full.data() + size_t(e) * eb, size_t(eb));
+          copies.push_back({copies.size() * eb, o_slots + uint64_t(j) * eb, eb});
+          held[size_t(j)] = int32_t(e), slot_of[size_t(e)] = j;
+          entry(e).store(j, std::memory_order_relaxed);
+        }
+        std::memcpy(lb + LARCH_STORE_COPIES_AT(max_picks), copies.data(), copies.size() * sizeof copies[0]);
+        word(3).store(uint32_t(copies.size()), std::memory_order_relaxed);
+        word(1).store(ask, std::memory_order_release);
+      }
+    });
+    const auto tensor = [](larch_buffer* b, uint64_t o, larch_dtype dt, std::vector<int64_t> shape) {
+      larch_tensor r = {b, o, dt, uint32_t(shape.size()), {}, {}};
+      for (int64_t i = int64_t(shape.size()) - 1, stride = 1; i >= 0; --i) {
+        r.shape[i] = shape[size_t(i)];
+        r.stride[i] = stride;
+        stride *= i + 1 == int64_t(shape.size()) ? shape[size_t(i)] / block_of(dt) : shape[size_t(i)];
+      }
+      return r;
+    };
+    larch_store_route r{link, staging, d, 0, max_picks, max_copies, 0, 1u << 30};
+    const larch_tensor wf = tensor(d, 0, q, {experts * n, k}), ws = tensor(d, o_slots, q, {experts * n, k}),
+                       table = tensor(link, o_table, LARCH_I32, {experts});
+    // One call of `rows` rows (`live` of them live) on `picks`: its status, the route's status word, whether it asked,
+    // and whether the slots' outputs match the whole tensor's on the live rows.
+    uint32_t call = 0;
+    const auto run = [&](int64_t rows, uint32_t live, const std::vector<int32_t>& picks, uint32_t spin, bool* asked,
+                         bool* same, std::vector<int32_t>* route) {
+      r.value = ++call << 8;
+      r.spin = spin;
+      const larch_tensor xt = tensor(d, o_x, LARCH_F16, {rows, k}), it = tensor(d, o_ids, LARCH_I32, {rows, used}),
+                         rt = tensor(d, o_route, LARCH_I32, {rows, used}), y1 = tensor(d, o_y1, LARCH_F16, {rows, used, n}),
+                         y2 = tensor(d, o_y2, LARCH_F16, {rows, used, n});
+      const bytes xb = halves(size_t(rows * k), g), ib = raw(picks);
+      const uint32_t before = asks.load();
+      larch_status st = larch_upload(x.s, d, o_x, xb.data(), xb.size());
+      if (st == LARCH_OK) st = larch_upload(x.s, d, o_ids, ib.data(), ib.size());
+      if (st == LARCH_OK) st = larch_moe_store_route(x.s, &r, &it, live, &table, &rt);
+      if (st != LARCH_OK) return st;
+      if ((st = larch_mmvq_id(x.s, &ws, &xt, &rt, nullptr, nullptr, &y1)) != LARCH_OK) return st;
+      if ((st = larch_mmvq_id(x.s, &wf, &xt, &it, nullptr, nullptr, &y2)) != LARCH_OK) return st;
+      const uint64_t yb = uint64_t(live) * used * n * 2;
+      bytes a(yb), b(yb);
+      route->assign(size_t(rows * used), 0);
+      if ((st = larch_download(x.s, d, o_y1, a.data(), yb)) != LARCH_OK ||
+          (st = larch_download(x.s, d, o_y2, b.data(), yb)) != LARCH_OK ||
+          (st = larch_download(x.s, d, o_route, route->data(), route->size() * 4)) != LARCH_OK ||
+          (st = larch_stream_sync(x.s)) != LARCH_OK)
+        return st;
+      *asked = asks.load() != before;
+      // routed: the call's value, written as it ended.
+      *same = a == b && a != bytes(yb) && word(4).load(std::memory_order_acquire) == r.value;
+      return LARCH_OK;
+    };
+    const auto in_range = [&](const std::vector<int32_t>& route) {
+      return std::all_of(route.begin(), route.end(), [&](int32_t j) { return j >= 0 && j < kept; });
+    };
+    for (int i = 0; i < 48 && ok && !wrong; ++i) {
+      const int64_t rows = 1 + i % max_rows;
+      const uint32_t live = uint32_t(i % 5 == 4 && rows > 1 ? rows - 1 : rows);
+      std::vector<int32_t> picks(size_t(rows * used));
+      for (int64_t row = 0; row < rows; ++row) {  // distinct experts within a row, as a route picks them
+        std::vector<int32_t> all(static_cast<size_t>(experts));
+        std::iota(all.begin(), all.end(), 0);
+        std::shuffle(all.begin(), all.end(), g);
+        std::copy(all.begin(), all.begin() + used, picks.begin() + row * used);
+      }
+      bool asked = false, same = false;
+      std::vector<int32_t> route;
+      const larch_status st = run(rows, live, picks, 1u << 30, &asked, &same, &route);
+      if (st == LARCH_ERR_UNSUPPORTED && !must) {
+        std::printf("%s: unsupported on this device: NOT RUN\n", name.c_str());
+        break;
+      }
+      if (st != LARCH_OK || word(2).load() != 0 || !same || !in_range(route)) {
+        std::fprintf(stderr, "%s: call %d (%lld rows, %u live): status %d, route status %u, %s: %s\n", name.c_str(), i,
+                     (long long)rows, live, int(st), word(2).load(), same ? "same" : "differs",
+                     larch_last_error(x.dev));
+        ++wrong;
+      }
+      // The same picks again: every expert is in memory now, so the call must not ask.
+      if (!wrong && run(rows, live, picks, 1u << 30, &asked, &same, &route) == LARCH_OK && (asked || !same)) {
+        std::fprintf(stderr, "%s: call %d again: %s, %s\n", name.c_str(), i, asked ? "asked" : "did not ask",
+                     same ? "same" : "differs");
+        ++wrong;
+      }
+    }
+    // Failures: missing experts with no answer in a short spin, then with the host failing each ask.
+    for (const bool host_fails : {false, true}) {
+      if (!ok || wrong) break;
+      std::vector<int32_t> picks;
+      for (int64_t e = 0; e < experts && int64_t(picks.size()) < used; ++e)
+        if (slot_of[size_t(e)] < 0) picks.push_back(int32_t(e));
+      fail.store(host_fails);
+      if (!host_fails) stop.store(true), host.join();  // nobody answers
+      bool asked = false, same = false;
+      std::vector<int32_t> route;
+      const larch_status st = run(1, 1, picks, host_fails ? 1u << 30 : 1000, &asked, &same, &route);
+      const uint32_t want = host_fails ? LARCH_STORE_HOST_FAILED : LARCH_STORE_TIMEOUT;
+      if (st != LARCH_OK || word(2).load() != want || !in_range(route)) {
+        std::fprintf(stderr, "%s, %s: status %d, route status %u (want %u)\n", name.c_str(),
+                     host_fails ? "host failed" : "no answer", int(st), word(2).load(), want);
+        ++wrong;
+      }
+      word(2).store(0);
+      if (!host_fails) {  // a new host for the next case, past the ask that went unanswered
+        stop.store(false);
+        const uint32_t unanswered = word(0).load(std::memory_order_acquire);
+        host = std::thread([&, unanswered] {
+          uint32_t last = unanswered;
+          while (!stop.load(std::memory_order_acquire)) {
+            const uint32_t ask = word(0).load(std::memory_order_acquire);
+            if (ask == last) {
+              std::this_thread::yield();
+              continue;
+            }
+            last = ask;
+            asks.fetch_add(1);
+            word(2).store(LARCH_STORE_HOST_FAILED, std::memory_order_relaxed);
+            word(1).store(ask, std::memory_order_release);
+          }
+        });
+      }
+    }
+    if (!ok) {
+      std::fprintf(stderr, "%s: setup failed: %s\n", name.c_str(), larch_last_error(x.dev));
+      ++wrong;
+    }
+    stop.store(true);
+    if (host.joinable()) host.join();
+    larch_stream_sync(x.s);
+    for (larch_buffer* b : {d, link, staging})
+      if (b) larch_buffer_free(b);
+  }
+  return wrong;
+}
+
+// Two store route calls that share a link run in stream order as their host sees them: Qwen 4's history pages route a
+// layer's K and then its V (larch-model qsa_pages.rs), and the host answers the V call with the copies it staged for
+// the K call, so the V call must not ask before the K call ends. Here the host holds call A's answer for 20 ms, and
+// call B (next on the stream, its bound bytes disjoint from A's: its own slots buffer, ids and outputs in a third)
+// must not ask before that answer. Metal's concurrent encoder once ran the two side by side.
+static int store_route_order(const side& x, bool must) {
+  const std::string name = "store route order";
+  const uint32_t max_picks = 1, max_copies = 1, experts = 4, value_a = 1u << 8, value_b = 2u << 8;
+  const uint64_t header = (LARCH_STORE_COPIES_AT(max_picks) + max_copies * sizeof(larch_store_copy) + 255) / 256 * 256;
+  // Link memory: A's header, B's header, A's table, B's table.
+  const uint64_t o_b = header, o_ta = 2 * header, o_tb = o_ta + 256, link_all = o_tb + 256;
+  // d: the ids and both outputs; each call writes its own slots buffer, so the two share no written bytes outside
+  // the link.
+  larch_buffer *link = nullptr, *staging = nullptr, *d = nullptr, *slots_a = nullptr, *slots_b = nullptr;
+  void *lh = nullptr, *sh = nullptr;
+  const larch_status la = larch_buffer_alloc_link(x.dev, link_all, &link, &lh);
+  if (la == LARCH_ERR_UNSUPPORTED && !must) {
+    std::printf("%s: no link memory on this device: NOT RUN\n", name.c_str());
+    return 0;
+  }
+  int wrong = 0;
+  bool ok = la == LARCH_OK && larch_buffer_alloc_link(x.dev, 256, &staging, &sh) == LARCH_OK &&
+            larch_buffer_alloc(x.dev, 1024, &d) == LARCH_OK && larch_buffer_alloc(x.dev, 256, &slots_a) == LARCH_OK &&
+            larch_buffer_alloc(x.dev, 256, &slots_b) == LARCH_OK;
+  uint8_t* const lb = static_cast<uint8_t*>(lh);
+  const auto word = [lb](uint64_t at, uint64_t i) {
+    return std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(lb + at + 4 * i));
+  };
+  if (ok) {
+    std::memset(lb, 0, size_t(link_all));
+    for (const uint64_t t : {o_ta, o_tb})  // every expert in slot 0 but expert 1, which is not in memory
+      word(t, 1).store(uint32_t(-1));
+  }
+  // The host: puts expert 1 in slot 2 (no copies) for each ask; A's answer 20 ms after its ask.
+  std::atomic<bool> stop{false};
+  std::atomic<int> b_first{-1};  // at B's first ask: 1 when A had its answer, else 0
+  std::thread host([&] {
+    using clock = std::chrono::steady_clock;
+    clock::time_point a_asked{};
+    bool a_waits = false, a_answered = false;
+    const auto answer = [&](uint64_t h, uint64_t table, uint32_t ask) {
+      word(table, 1).store(2, std::memory_order_relaxed);
+      word(h, 3).store(0, std::memory_order_relaxed);
+      word(h, 1).store(ask, std::memory_order_release);
+    };
+    while (!stop.load(std::memory_order_acquire)) {
+      const uint32_t ask_b = word(o_b, 0).load(std::memory_order_acquire);
+      if (ask_b != word(o_b, 1).load(std::memory_order_relaxed)) {
+        if (b_first.load() < 0) b_first.store(a_answered ? 1 : 0);
+        answer(o_b, o_tb, ask_b);
+      }
+      const uint32_t ask_a = word(0, 0).load(std::memory_order_acquire);
+      if (ask_a != word(0, 1).load(std::memory_order_relaxed)) {
+        if (!a_waits) a_asked = clock::now(), a_waits = true;
+        if (clock::now() - a_asked >= std::chrono::milliseconds(20)) {
+          answer(0, o_ta, ask_a);
+          a_waits = false, a_answered = true;
+        }
+      }
+      std::this_thread::yield();
+    }
+  });
+  const auto i32 = [](larch_buffer* b, uint64_t o, int64_t n) {
+    return larch_tensor{b, o, LARCH_I32, 2, {1, n}, {n, 1}};
+  };
+  const larch_tensor ids = i32(d, 0, 1), out_a = i32(d, 256, 1), out_b = i32(d, 512, 1);
+  const larch_tensor table_a = {link, o_ta, LARCH_I32, 1, {experts}, {1}},
+                     table_b = {link, o_tb, LARCH_I32, 1, {experts}, {1}};
+  larch_store_route a{link, staging, slots_a, 0, max_picks, max_copies, value_a, 1u << 30};
+  larch_store_route b = a;
+  b.slots = slots_b, b.off = o_b, b.value = value_b;
+  const int32_t pick = 1;
+  int32_t got_a = -1, got_b = -1;
+  larch_status st = ok ? larch_upload(x.s, d, 0, &pick, 4) : LARCH_ERR_INVALID_ARG;
+  if (st == LARCH_OK) st = larch_moe_store_route(x.s, &a, &ids, 1, &table_a, &out_a);
+  if (st == LARCH_OK) st = larch_moe_store_route(x.s, &b, &ids, 1, &table_b, &out_b);
+  if (st == LARCH_OK) st = larch_download(x.s, d, 256, &got_a, 4);
+  if (st == LARCH_OK) st = larch_download(x.s, d, 512, &got_b, 4);
+  if (st == LARCH_OK) st = larch_stream_sync(x.s);
+  stop.store(true);
+  host.join();
+  if (st == LARCH_ERR_UNSUPPORTED && !must) {
+    std::printf("%s: unsupported on this device: NOT RUN\n", name.c_str());
+  } else if (st != LARCH_OK || b_first.load() != 1 || got_a != 2 || got_b != 2 || word(0, 2).load() != 0 ||
+             word(o_b, 2).load() != 0 || word(0, 4).load() != value_a || word(o_b, 4).load() != value_b) {
+    std::fprintf(stderr, "%s: status %d, B asked %s, routes %d %d, route statuses %u %u: %s\n", name.c_str(), int(st),
+                 b_first.load() == 1 ? "after A's answer" : b_first.load() == 0 ? "BEFORE A's answer" : "never",
+                 got_a, got_b, word(0, 2).load(), word(o_b, 2).load(), st == LARCH_OK ? "" : larch_last_error(x.dev));
+    ++wrong;
+  }
+  for (larch_buffer* buf : {d, slots_a, slots_b, link, staging})
+    if (buf) larch_buffer_free(buf);
+  return wrong;
+}
+
 // Each (row, slot) pair of mmvq_id below MOE_GROUPED_ROWS (decode and check steps) gives the bytes of its row alone:
 // a pair's sum depends only on its own x row and expert, so a check step keeps decode's bytes (exact speculation). At
 // m13's gate (n 64 of k 2048, out per slot) and down (k 512, weighted over the slots in ascending order) shapes, an odd
@@ -2180,6 +2619,12 @@ int main() {
   moe_route();
   layernorm();
   gelu();
+  if (props.backend == LARCH_BACKEND_METAL || props.backend == LARCH_BACKEND_CPU) {  // CUDA and HIP have no entry yet
+    gelu_erf();
+    to_f16();
+  } else {
+    std::printf("ops: gelu_erf and to_f16 not on this backend (%s): NOT RUN\n", props.name);
+  }
   attn_full();
   sigmoid_mul();
   draft_conv();
@@ -2214,11 +2659,20 @@ int main() {
   }
   int wrong = 0;
   for (const test& c : tests) wrong += check(ref, dut, c);
-  wrong += mixed_bytes(ref);
+  wrong += mixed_bytes(ref) + mixed_store(ref) + store_route(ref, true);
+  // The store route on the device: Metal must run it, CUDA lacks it, and the fast CPU device runs the reference's.
+  wrong += store_route(dut, props.backend == LARCH_BACKEND_METAL || props.backend == LARCH_BACKEND_CPU);
+  wrong += store_route_order(ref, true);
+  wrong += store_route_order(dut, props.backend == LARCH_BACKEND_METAL || props.backend == LARCH_BACKEND_CPU);
   if (props.backend == LARCH_BACKEND_CUDA)
     wrong += mixed_bytes(dut) + mixed_wrapped(dut) + pairs_alone(dut);
   else
     std::printf("ops: mixed bytes against mmvq_id not run on this device (%s): NOT RUN\n", props.name);
+  // The expert store's layout: the fast CPU device's mmvq_id has its own sums, so it runs on the reference only.
+  if (props.backend == LARCH_BACKEND_CUDA || props.backend == LARCH_BACKEND_METAL)
+    wrong += mixed_store(dut);
+  else
+    std::printf("ops: mixed store against mmvq_id not run on this device (%s): NOT RUN\n", props.name);
   // Row equality is CUDA's (and wave32 HIP's) gemm_rows_k promise and the CPU's; wave64 HIP stays on hipBLAS. Metal
   // has its own promise, its GEMV up to the same 8 rows, not run here.
   if (props.backend == LARCH_BACKEND_CPU ||
