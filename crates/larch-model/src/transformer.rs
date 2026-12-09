@@ -1593,7 +1593,9 @@ impl Transformer {
     /// f16 KV, on the hybrid MoE target on a 24 GB M5); unless the head reuses the table.
     pub fn embeds_on_host(props: &DeviceProps, c: &ModelConfig, moe: bool) -> bool {
         let cuda = props.backend == Backend::Cuda && props.flags & DeviceProps::CAP_UNIFIED == 0;
-        moe && !c.tie_embeddings && (cuda || props.backend == Backend::Metal)
+        // A planes load (LARCH_METAL_EXPERT_PLANES=1) must be whole-resident, so it keeps the table on the device.
+        let planes = std::env::var("LARCH_METAL_EXPERT_PLANES").is_ok_and(|v| v == "1");
+        moe && !c.tie_embeddings && (cuda || (props.backend == Backend::Metal && !planes))
     }
 
     /// What the streaming pool asks of a load of `g` with host layers ([`Model::stream_pool_want`]):
