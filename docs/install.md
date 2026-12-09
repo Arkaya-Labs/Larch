@@ -3,7 +3,9 @@
 This page installs Larch from a release, keeps it up to date and removes it. To build it yourself,
 see [Building from source](build.md).
 
-Larch 0.1.2 is for Apple silicon Macs, Windows 11 PCs and 64-bit x86 Linux.
+Larch 0.1.2 is for Apple silicon Macs and Windows 11 PCs. The Linux installer comes in the next
+release; until then, the Linux command below says so and stops without changing anything, and you can
+[build Larch from source](build.md).
 
 ## Before you start
 
@@ -46,6 +48,8 @@ curl -fsSL https://github.com/Arkaya-Labs/Larch/releases/latest/download/install
 ```
 
 ### Linux
+
+From the release after 0.1.2:
 
 ```sh
 curl -fsSL https://github.com/Arkaya-Labs/Larch/releases/latest/download/install.sh | bash
@@ -101,7 +105,7 @@ Releases built after the repository became public also carry GitHub build proven
 of the workflow, commit and run that built each file. With the [GitHub CLI](https://cli.github.com):
 
 ```sh
-gh attestation verify larch-setup-x86_64-unknown-linux-gnu --repo Arkaya-Labs/Larch
+gh attestation verify larch-setup-aarch64-apple-darwin --repo Arkaya-Labs/Larch
 ```
 
 It shows where a file was built; the minisign signature above is what the installer trusts.

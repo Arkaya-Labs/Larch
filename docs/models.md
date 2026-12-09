@@ -13,6 +13,7 @@ covers which ones load, where to get them and their licences.
 | `qwen3moe` | Qwen 3 mixture-of-experts, for example Qwen3 30B-A3B |
 | `qwen35` | Qwen 3.5 |
 | `qwen35moe` | Qwen 3.5 mixture-of-experts, for example Qwen3.5 35B-A3B |
+| `qwen4exp` | Qwen 4, for example Qwen4 35B-A3B |
 | `inkling2_loop` | Inkling 2 Mini, on a Mac (Metal) or the CPU; not on NVIDIA or AMD GPUs yet |
 
 Any other architecture is refused when the file loads, with a message naming it. Gemma, Phi,

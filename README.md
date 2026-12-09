@@ -61,7 +61,7 @@ and a local API in about ten minutes.
 | AMD Radeon, Windows and Linux | Preview. Tested on two GPUs only, not in the installer yet |
 | Any 64-bit CPU | Works, slowly. Used as the reference for correctness tests |
 
-Models: Llama 3.x, Mistral, Qwen 2.5, Qwen 3 and Qwen 3.5, dense and mixture-of-experts, as GGUF
+Models: Llama 3.x, Mistral, Qwen 2.5, Qwen 3, Qwen 3.5 and Qwen 4, dense and mixture-of-experts, as GGUF
 files. The full list, and which sizes fit which cards, is in [Hardware](docs/hardware.md) and
 [Models](docs/models.md).
 
@@ -75,9 +75,10 @@ Qwen 3.5 35B-A3B, a mixture-of-experts model larger than the card, it served 32 
 system memory.
 
 It was slower in other cases. With one chat it was even with llama.cpp, and its p99 time to first
-token was 33 to 35 % higher at 1 chat and 17 to 19 % higher at 8. In llama.cpp's fixed
-pp512/tg128 benchmark it was 10 to 16 % slower at 8 and 16 sequences. On multi-turn chats at 4 and 8 it
-was 6 to 11 % behind vLLM, which ran AWQ weights rather than the same GGUF.
+token was 33 to 35 % higher at 1 chat, 17 to 19 % higher at 8 and 7 % higher at 16 on Llama 3.1 8B.
+In llama.cpp's fixed pp512/tg128 benchmark it was 10 to 16 % slower at 8 and 16 sequences. On
+multi-turn chats at 4 and 8 it was 6 to 11 % behind vLLM, which ran AWQ weights rather than the same
+GGUF.
 
 The 8B and 7B numbers are from 25 November 2026 (Larch `488cd91`, llama.cpp b12723, Ollama 0.40.18,
 vLLM 0.34.0), in [bench/results/fresh-sweep-2026-11-25.md](bench/results/fresh-sweep-2026-11-25.md).
