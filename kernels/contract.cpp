@@ -78,10 +78,15 @@ static larch_gdn_state gdn_now;
 static bool on_gpu = false;
 // CUDA has Q2_K's embed, dequant and mmvq_id calls (larch.h), so it may not refuse those.
 static bool on_cuda = false;
+// A call with a planes weight: its UNSUPPORTED is the contract's own answer (larch.h), never a lacking entry's, so the
+// lacking wrappers below pass it through and the planes pass reads what the op answered.
+static bool planes_call = false;
 static larch_status lacking_weights(larch_status got, bool may_lack) {
-  return on_gpu && may_lack && got == LARCH_ERR_UNSUPPORTED ? LARCH_OK : got;
+  return on_gpu && !planes_call && may_lack && got == LARCH_ERR_UNSUPPORTED ? LARCH_OK : got;
 }
-static larch_status lacking(larch_status got) { return on_gpu && got == LARCH_ERR_UNSUPPORTED ? LARCH_OK : got; }
+static larch_status lacking(larch_status got) {
+  return on_gpu && !planes_call && got == LARCH_ERR_UNSUPPORTED ? LARCH_OK : got;
+}
 // lacking, on an f16 pool only: an 8-bit pool's UNSUPPORTED on a GPU is the contract's own answer.
 static larch_status lacking_on(const larch_tensor* pool_arg, larch_status got) {
   return pool_arg && pool_arg->dtype == LARCH_F16 ? lacking(got) : got;
@@ -980,7 +985,9 @@ static int check(larch_device* dev, larch_stream* s, const op& o, bool dtypes) {
                                                                 : LARCH_OK;
     // A GPU backend without Q3_K kernels refuses a valid Q3_K call as it does a lacking entry (vv_ops::no_weights), and
     // one without a Q2_K kernel for the op a valid Q2_K call.
+    planes_call = planes;
     const larch_status got = lacking_weights(o.run(s, p.data()), allowed && may_lack && !planes);
+    planes_call = false;
     if (got != want && ++wrong <= 5)
       std::fprintf(stderr, "%s(%s): got %d, want %d (%s)\n", o.name.c_str(), combo.c_str(), got, want,
                    got == LARCH_OK ? "accepted" : larch_last_error(dev));
