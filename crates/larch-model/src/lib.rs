@@ -440,8 +440,7 @@ pub trait Model: Send {
     /// After a step's last [`Model::end_check`] or [`Model::end_tree_check`]: runs any state work
     /// they queued (a hybrid's batched replays, `LARCH_GDN_BATCH_REPLAY=1`), so none waits for a
     /// step that is captured, which cannot run it. Every call that reads or writes state settles
-    /// first anyway; nothing for a model that queues none. A hybrid's late folds
-    /// (`LARCH_LATE_FOLD=1`, on backends without captures) stay queued for its next step.
+    /// first anyway; nothing for a model that queues none.
     fn settle_checks(&mut self, _s: &Stream) -> Result<(), KError> {
         Ok(())
     }

@@ -93,14 +93,6 @@ fn batch_replays() -> bool {
     std::env::var("LARCH_GDN_BATCH_REPLAY").is_ok_and(|v| v == "1")
 }
 
-/// Whether a folding load runs its checks' folds late, in the next step's Gated DeltaNet layers as Splash does
-/// (`LARCH_LATE_FOLD=1`; unset or anything else, at the step's end): see `States::late`.
-// ponytail: off until a Mac A/B at 8 guessing chats (G10b) shows the check step faster with it; then on where the
-// backend has the fold ops (larch.h ABI 14: the CPU and Metal devices).
-pub(crate) fn late_folds() -> bool {
-    std::env::var("LARCH_LATE_FOLD").is_ok_and(|v| v == "1")
-}
-
 /// The fused entries on by default (`LARCH_FUSED` unset): each at least 1.3x its op sequence at one row in
 /// kernels/tests/fused_bench.cu (CUDA graph replays, the hybrid MoE target's shapes), and those replacing a gemm only
 /// once all-mode 30-prompt parity shows no drift from the unfused path (mean KL against it under 0.002). moe_in gives
@@ -1188,8 +1180,6 @@ pub struct Transformer {
     /// A hybrid's unfolded checks queue their replays for one pass a step ([`batch_replays`];
     /// [`Transformer::set_batch_replays`]).
     batch_replays: bool,
-    /// A folding hybrid runs its folds in the next step ([`late_folds`]; [`Transformer::set_late_folds`]).
-    late_folds: bool,
     /// Rows a check step's mmvq_id takes at a time on this device ([`ID_ROWS`], [`METAL_ID_ROWS`]).
     id_rows: i64,
     /// A check step's own kernels ran once on this backend ([`Transformer::probe_check`]).
@@ -3074,7 +3064,6 @@ impl Transformer {
             exact_checks: crate::exact_checks(props.backend),
             fold_checks: check_fold(props.backend),
             batch_replays: batch_replays(),
-            late_folds: late_folds(),
             id_rows: match props.backend {
                 Backend::Metal => METAL_ID_ROWS,
                 _ => ID_ROWS,
@@ -4603,7 +4592,7 @@ impl Model for Transformer {
 
     fn begin_check(&mut self, s: &Stream, slot: u32, rows: u32) -> Result<(), KError> {
         // The last step's queued replays free spares this check may take.
-        self.settle_step(s)?;
+        self.settle(s)?;
         self.check_begin(slot, rows)
     }
 
@@ -4617,7 +4606,7 @@ impl Model for Transformer {
 
     fn begin_tree_check(&mut self, s: &Stream, slot: u32, parents: &[i32]) -> Result<(), KError> {
         let rows = u32::try_from(parents.len()).map_err(|_| KError::InvalidArg)?;
-        self.settle_step(s)?;
+        self.settle(s)?;
         self.tree_check_begin(slot, rows, parents.to_vec())
     }
 
@@ -4626,7 +4615,7 @@ impl Model for Transformer {
     }
 
     fn settle_checks(&mut self, s: &Stream) -> Result<(), KError> {
-        self.settle_step(s)
+        self.settle(s)
     }
 
     fn route_table(&mut self, s: &Stream, slots: &[i32], lens: &[i32]) -> Result<(), KError> {

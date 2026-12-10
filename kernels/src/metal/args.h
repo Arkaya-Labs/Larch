@@ -366,11 +366,6 @@ struct gdn_args {
   u64 parents_rs, keeps_rs;  // the tree kernels' parents (i32 [rows]) and keeps (i32 [seqs]) strides
   u32 has_keeps;
   u32 tree;  // a gdn_tree call on vv_gdn_few: its snaps binding is keeps, and parents are bound
-  // A fold entry's (larch.h ABI 14) pending tensors' row strides: conv's pending_x and pending_out, gdn's pending_qkv
-  // (in), alpha and beta; then pending_lens and pending_rows. pending: the entry's call (its pending buffers are
-  // bound); pending_n: pending_rows' length; pending_p: the pending tensors' rows.
-  u64 pending_in_rs, pending_out_rs, pending_alpha_rs, pending_beta_rs, pending_lens_rs, pending_rows_rs;
-  u32 pending, pending_n, pending_p;
 };
 
 /// kv_copy: byte j of slot from[i] to slot to[i] at layer z / 2 of K (z even) or V; slots past `slots` copy nothing.

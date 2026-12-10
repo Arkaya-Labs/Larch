@@ -691,41 +691,6 @@ larch_status larch_gdn_tree(larch_stream* s, const larch_tensor* qkv, const larc
              keeps_i32_or_null, out);
 }
 
-larch_status larch_gdn_conv_tree_fold(larch_stream* s, const larch_tensor* x, const larch_tensor* w,
-                                        const larch_gdn_state* state, const larch_tensor* slots_i32,
-                                        const larch_tensor* q_lens_i32, const larch_tensor* parents_i32,
-                                        const larch_tensor* keeps_i32_or_null, const larch_tensor* pending_x,
-                                        const larch_tensor* pending_lens_i32, const larch_tensor* pending_rows_i32,
-                                        const larch_tensor* pending_out, const larch_tensor* out) {
-  if (s && !s->ops->gdn_conv_tree_fold)
-    return unsupported("gdn_conv_tree_fold", s, NO_OP, [&](const cpu::sizer& b) {
-      const cpu::gdn_checked c = cpu::check_gdn_conv(b, x, w, state, slots_i32, q_lens_i32, nullptr, out);
-      cpu::check_gdn_tree(b, c, parents_i32, keeps_i32_or_null);
-      cpu::check_gdn_conv_fold(b, c, pending_x, pending_lens_i32, pending_rows_i32, pending_out);
-    });
-  VV_FORWARD(s, gdn_conv_tree_fold, s, x, w, state, slots_i32, q_lens_i32, parents_i32, keeps_i32_or_null, pending_x,
-             pending_lens_i32, pending_rows_i32, pending_out, out);
-}
-
-larch_status larch_gdn_tree_fold(larch_stream* s, const larch_tensor* qkv, const larch_tensor* alpha,
-                                   const larch_tensor* beta, const larch_tensor* dt_bias, const larch_tensor* a,
-                                   float eps, const larch_gdn_state* state, const larch_tensor* slots_i32,
-                                   const larch_tensor* q_lens_i32, const larch_tensor* parents_i32,
-                                   const larch_tensor* keeps_i32_or_null, const larch_tensor* pending_qkv,
-                                   const larch_tensor* pending_alpha, const larch_tensor* pending_beta,
-                                   const larch_tensor* pending_lens_i32, const larch_tensor* pending_rows_i32,
-                                   const larch_tensor* out) {
-  if (s && !s->ops->gdn_tree_fold)
-    return unsupported("gdn_tree_fold", s, NO_OP, [&](const cpu::sizer& b) {
-      const cpu::gdn_checked c =
-          cpu::check_gdn(b, qkv, alpha, beta, dt_bias, a, eps, state, slots_i32, q_lens_i32, nullptr, out);
-      cpu::check_gdn_tree(b, c, parents_i32, keeps_i32_or_null);
-      cpu::check_gdn_fold(b, c, pending_qkv, pending_alpha, pending_beta, pending_lens_i32, pending_rows_i32);
-    });
-  VV_FORWARD(s, gdn_tree_fold, s, qkv, alpha, beta, dt_bias, a, eps, state, slots_i32, q_lens_i32, parents_i32,
-             keeps_i32_or_null, pending_qkv, pending_alpha, pending_beta, pending_lens_i32, pending_rows_i32, out);
-}
-
 larch_status larch_kv_copy(larch_stream* s, const larch_tensor* from_i32, const larch_tensor* to_i32,
                              const larch_kv_pool* pool) {
   if (s && (!s->ops->kv_copy || no_pages(s, pool)))
