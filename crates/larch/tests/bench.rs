@@ -1351,12 +1351,16 @@ fn openai_streams_token_ids_and_refuses_what_the_hash_does_not_name() {
         assert_eq!(r["gen_tokens"], turn.max_tokens);
         assert_eq!(r["cached_tokens"], 0);
         assert_eq!(r["http_chunks"], turn.max_tokens);
-        // t_first is the first event, empty text and all, 100 ms before the rest.
-        let (e2e, ttft) = (
-            r["e2e_ms"].as_f64().unwrap(),
-            r["ttft_ms"].as_f64().unwrap(),
+        // t_first is the first event with text, after the empty first event and the 100 ms
+        // before the rest (LARCH_BENCH_TTFT_TEXT=0 would time the empty event).
+        let ttft = r["ttft_ms"].as_f64().unwrap();
+        assert!(ttft >= 90.0, "{r}");
+        // The empty first event itself is kept, on time: 100 ms before the text.
+        let (first, event) = (
+            r["t_first_ms"].as_f64().unwrap(),
+            r["t_first_event_ms"].as_f64().unwrap(),
         );
-        assert!(e2e - ttft >= 60.0, "{r}");
+        assert!(first - event >= 60.0, "{r}");
     }
 
     for (sse, why) in [

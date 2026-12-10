@@ -37,7 +37,8 @@ manifests equal the targets); rendered lengths add each template's overhead and 
   with `add_special` and `parse_special` (llama-server's chat path), every turn, never incrementally.
 - **Prompt hash:** `prompt_sha256` = sha256 of the prompt token IDs as consecutive little-endian int32.
 - **Sampling:** greedy, end-of-generation tokens excluded (llama-server's `ignore_eos`), exactly `max_tokens` sampled.
-- **Clients:** N closed-loop clients take conversations in file order and run each one's turns back to back; a client
+- **Clients:** N closed-loop clients take conversations in file order (with reuse, N at most the file's
+  conversations: larch bench refuses more unless `LARCH_BENCH_CORPUS_GUARD=0`) and run each one's turns back to back; a client
   submits its next turn the moment the previous answer is done.
 - **Reuse (W1-W3 only):** llama-server's slot cache. One slot per client; a request takes the free slot whose tokens
   cover the largest fraction of its prompt (> 0.10, first best wins), else the least recently used; it keeps the
@@ -57,11 +58,12 @@ run:   workload {file, sha256, conversations}, concurrency, cache_prompt,
        summary {requests, failures, prompt_tokens, cached_tokens, evaluated_tokens, gen_tokens, wall_s, agg_tok_s,
                 ttft_ms, tpot_ms, e2e_ms: {p50, p99, mean, max} | null},
        requests [{client, conv, turn, slot, prompt_tokens, cached_tokens, evaluated_tokens, prompt_sha256, max_tokens,
-                  gen_tokens, t_submit_ms, t_first_ms, t_done_ms, ttft_ms, tpot_ms, e2e_ms, error}]
+                  gen_tokens, t_submit_ms, t_first_ms, [t_first_event_ms], t_done_ms, ttft_ms, tpot_ms, e2e_ms, error}]
 fixed: fixed [{pp, tg, pl, n_kv, t_pp, speed_pp, t_tg, speed_tg, t, speed}]   (one per shape per run)
 ```
 
-TTFT = first - submit; TPOT = (done - first) / (generated - 1); e2e = done - submit; percentiles are nearest-rank over
+TTFT = first - submit, where an OpenAI stream's first is its first event with text (an empty first event, as a
+server may send before any token, is `t_first_event_ms`; `LARCH_BENCH_TTFT_TEXT=0` times it instead); TPOT = (done - first) / (generated - 1); e2e = done - submit; percentiles are nearest-rank over
 the successful requests; `agg_tok_s` = generated tokens / (last done - first submit). `fixed` feeds pp + tg tokens per
 sequence in `llama-batched-bench`'s phases (every prompt, then npl-token decode steps), so all three speeds
 compare with its own.
