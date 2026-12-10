@@ -904,6 +904,130 @@ pub fn gdn_tree(
     })
 }
 
+/// [`gdn_conv_tree`] with a late fold (`larch_gdn_conv_tree_fold`, ABI 15): before its rows, each
+/// sequence s runs its pending rows, the previous step's rows it kept, which its slot does not hold
+/// yet: `pending_lens[s]` (i32 `[seqs]`) of them at rows `pending_rows` (i32 `[sum of pending_lens]`, in
+/// order, each named once) of `pending_x` (f16 `[P, channels]`), as a chain from the slot's state, their
+/// outputs into the same rows of `pending_out`; the slot then holds the state they leave, as
+/// [`gdn_conv_tree`] over them alone keeping the last would, bit for bit, and the rows start from it.
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_conv_tree_fold(
+    s: &Stream,
+    x: &Tensor,
+    w: &Tensor,
+    state: &GdnState,
+    layer: u32,
+    slots: &Tensor,
+    q_lens: &Tensor,
+    parents: &Tensor,
+    keeps: Option<&Tensor>,
+    pending_x: &Tensor,
+    pending_lens: &Tensor,
+    pending_rows: &Tensor,
+    pending_out: &Tensor,
+    out: &Tensor,
+) -> Result<(), KError> {
+    let (x, w, st) = (on(s, x)?, on(s, w)?, state.raw(s, layer)?);
+    let (sl, ql, pa, k, o) = (
+        on(s, slots)?,
+        on(s, q_lens)?,
+        on(s, parents)?,
+        on_opt(s, keeps)?,
+        written(s, out)?,
+    );
+    let (px, pl, pr, po) = (
+        on(s, pending_x)?,
+        on(s, pending_lens)?,
+        on(s, pending_rows)?,
+        written(s, pending_out)?,
+    );
+    // SAFETY: see the module docs; the state buffers hold every layer (GdnState::raw).
+    check(unsafe {
+        sys::larch_gdn_conv_tree_fold(
+            s.raw,
+            &x,
+            &w,
+            &st,
+            &sl,
+            &ql,
+            &pa,
+            ptr(&k),
+            &px,
+            &pl,
+            &pr,
+            &po,
+            &o,
+        )
+    })
+}
+
+/// [`gdn_tree`] with a late fold (`larch_gdn_tree_fold`, ABI 15): before its rows, each sequence runs
+/// its pending rows (`pending_lens` and `pending_rows` as [`gdn_conv_tree_fold`]'s) of `pending_qkv`
+/// (f16 `[P, channels]`, that call's `pending_out`), `pending_alpha` and `pending_beta` (f32 `[P,
+/// v_heads]`) as a chain from its slot, without outputs; the slot then holds the state they leave, as
+/// [`gdn_tree`] over them alone keeping the last would, bit for bit, and the rows start from it.
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_tree_fold(
+    s: &Stream,
+    qkv: &Tensor,
+    alpha: &Tensor,
+    beta: &Tensor,
+    dt_bias: &Tensor,
+    a: &Tensor,
+    eps: f32,
+    state: &GdnState,
+    layer: u32,
+    slots: &Tensor,
+    q_lens: &Tensor,
+    parents: &Tensor,
+    keeps: Option<&Tensor>,
+    pending_qkv: &Tensor,
+    pending_alpha: &Tensor,
+    pending_beta: &Tensor,
+    pending_lens: &Tensor,
+    pending_rows: &Tensor,
+    out: &Tensor,
+) -> Result<(), KError> {
+    let (q, al, be) = (on(s, qkv)?, on(s, alpha)?, on(s, beta)?);
+    let (dt, a, st) = (on(s, dt_bias)?, on(s, a)?, state.raw(s, layer)?);
+    let (sl, ql, pa, k, o) = (
+        on(s, slots)?,
+        on(s, q_lens)?,
+        on(s, parents)?,
+        on_opt(s, keeps)?,
+        written(s, out)?,
+    );
+    let (pq, pal, pbe) = (
+        on(s, pending_qkv)?,
+        on(s, pending_alpha)?,
+        on(s, pending_beta)?,
+    );
+    let (pl, pr) = (on(s, pending_lens)?, on(s, pending_rows)?);
+    // SAFETY: see the module docs; the state buffers hold every layer (GdnState::raw).
+    check(unsafe {
+        sys::larch_gdn_tree_fold(
+            s.raw,
+            &q,
+            &al,
+            &be,
+            &dt,
+            &a,
+            eps,
+            &st,
+            &sl,
+            &ql,
+            &pa,
+            ptr(&k),
+            &pq,
+            &pal,
+            &pbe,
+            &pl,
+            &pr,
+            &o,
+        )
+    })
+}
+
 /// [`silu_mul`] on f32 tensors.
 pub fn silu_mul_f32(s: &Stream, gate: &Tensor, up: &Tensor, out: &Tensor) -> Result<(), KError> {
     let (g, u, o) = (on(s, gate)?, on(s, up)?, written(s, out)?);

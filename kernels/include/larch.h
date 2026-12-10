@@ -17,7 +17,7 @@
  * stream returns, or larch_event_sync on an event recorded on it after the download, and holds the
  * data once that returns LARCH_OK (a backend may finish earlier, never later).
  *
- * ABI 3 to 14 add entries a backend may lack: it then answers a call LARCH_ERR_UNSUPPORTED, after the
+ * ABI 3 to 15 add entries a backend may lack: it then answers a call LARCH_ERR_UNSUPPORTED, after the
  * same argument checks as every backend (so a malformed call is still INVALID_ARG). The CPU devices
  * have them all. */
 #ifndef LARCH_H
@@ -29,7 +29,7 @@
 extern "C" {
 #endif
 
-#define LARCH_ABI_VERSION 14
+#define LARCH_ABI_VERSION 15
 
 typedef enum {
   LARCH_OK = 0,
@@ -658,6 +658,34 @@ larch_status larch_gdn_tree(larch_stream*, const larch_tensor* qkv, const larch_
                               const larch_gdn_state* state, const larch_tensor* slots_i32,
                               const larch_tensor* q_lens_i32, const larch_tensor* parents_i32,
                               const larch_tensor* keeps_i32_or_null, const larch_tensor* out);
+/* ABI 15, the tree ops with a late fold (Splash's tape and fold): a folding check's rows write no state, and the
+ * sequence's next step folds the rows it kept into its slot before its own rows, so the step reads and writes the state
+ * once instead of a fold's pass reading and writing it again. Each takes its tree op's arguments, under its checks,
+ * then the rows each sequence kept that its slot does not hold yet: pending_lens_i32 (i32 [seqs], each >= 0) of them
+ * for sequence s, at rows pending_rows_i32[o + i] of the pending tensors for i < pending_lens_i32[s], o the earlier
+ * sequences' sum (i32 [sum of pending_lens], each row in range and named once in the call), in that order a chain from
+ * the slot's state. Sequence s's slot first takes the state after its pending rows, bit for bit what the tree op over
+ * those rows alone as a chain, keeping its last, leaves there; the call's rows then follow that state as the tree op's
+ * rows follow the slot's, with keeps_i32_or_null as there, so a keep of -1 leaves the slot that state. A sequence of no
+ * pending rows is the tree op's; one of no rows takes its pending rows alone. gdn_conv_tree_fold: pending_x is f16 [P,
+ * channels], the pending rows' conv inputs; pending_out (f16 [P, channels], no overlap with another tensor) gets each
+ * pending row's conv output at its row, the tree op's over that chain; its other rows are not written. gdn_tree_fold:
+ * pending_qkv (f16 [P, channels], gdn_conv_tree_fold's pending_out), pending_alpha and pending_beta (f32 [P, v_heads])
+ * are the pending rows' inputs; their outputs are not written. */
+larch_status larch_gdn_conv_tree_fold(larch_stream*, const larch_tensor* x, const larch_tensor* w,
+                                        const larch_gdn_state* state, const larch_tensor* slots_i32,
+                                        const larch_tensor* q_lens_i32, const larch_tensor* parents_i32,
+                                        const larch_tensor* keeps_i32_or_null, const larch_tensor* pending_x,
+                                        const larch_tensor* pending_lens_i32, const larch_tensor* pending_rows_i32,
+                                        const larch_tensor* pending_out, const larch_tensor* out);
+larch_status larch_gdn_tree_fold(larch_stream*, const larch_tensor* qkv, const larch_tensor* alpha,
+                                   const larch_tensor* beta, const larch_tensor* dt_bias, const larch_tensor* a,
+                                   float eps, const larch_gdn_state* state, const larch_tensor* slots_i32,
+                                   const larch_tensor* q_lens_i32, const larch_tensor* parents_i32,
+                                   const larch_tensor* keeps_i32_or_null, const larch_tensor* pending_qkv,
+                                   const larch_tensor* pending_alpha, const larch_tensor* pending_beta,
+                                   const larch_tensor* pending_lens_i32, const larch_tensor* pending_rows_i32,
+                                   const larch_tensor* out);
 
 /* Fused layer entries (ABI 4): each is a sequence of the ops above in one call, for one- and few-row decode.
  * Each takes exactly the arguments of its sequence's ops, under their checks, and gives the bytes of that

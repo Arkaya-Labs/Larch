@@ -1839,6 +1839,118 @@ fn batched_folds_match_one_at_a_time() {
     }
 }
 
+/// Late folds ([`Transformer::set_late_folds`], on unless `LARCH_LATE_FOLD=0`) leave what a fold at each check's
+/// end leaves: two folding checks a step beside a decode row over two check steps, whose second step
+/// holds both checks again (their folds run first in its layers), one of them as a decode row, or
+/// only one (the other's fold runs before the step), then a decode step (the last folds run before
+/// it), give the same logits at every step and the same state bytes in every slot, bit for bit.
+#[test]
+fn late_folds_match_folds_at_the_end() {
+    let path = model_file(Arch::Qwen35Moe, "late-folds");
+    let dev = Device::open(CPU).unwrap();
+    let [at_end, late] = [false, true].map(|late| late_folds_run(&mut late_run(&path, &dev, late)));
+    std::fs::remove_file(&path).unwrap();
+    late_folds_agree(&at_end, &late, "CPU");
+}
+
+/// [`late_folds_match_folds_at_the_end`] on a real hybrid GGUF and device (a Mac's Metal is device 0),
+/// one load at a time, folding where the device would not by default:
+///   LARCH_CHECK_GGUF=<model.gguf> cargo test --release -p larch-model --test qwen35 -- --ignored --nocapture late_folds_on
+#[test]
+#[ignore = "needs a hybrid GGUF: LARCH_CHECK_GGUF, LARCH_CHECK_DEVICE (default 0)"]
+fn late_folds_on_a_device() {
+    let path = PathBuf::from(std::env::var("LARCH_CHECK_GGUF").unwrap());
+    let dev = check_device();
+    let [at_end, late] = [false, true].map(|late| late_folds_run(&mut late_run(&path, &dev, late)));
+    late_folds_agree(&at_end, &late, &path.display().to_string());
+}
+
+/// A run of 3 slots whose checks fold, late where `late`.
+fn late_run(path: &Path, dev: &Device, late: bool) -> Run {
+    let mut run = Run::new(path, dev, 3);
+    run.model.set_check_fold(true);
+    run.model.set_late_folds(late);
+    run.model
+        .alloc_checks(&run.s, Transformer::CHECK_SLOTS)
+        .unwrap();
+    assert!(run.model.tree_checks(), "the device's checks fold");
+    run
+}
+
+/// The cases of [`late_folds_match_folds_at_the_end`] on `run`: each case's logits and slots' state
+/// bytes, with what it is.
+type LateCase = (String, Vec<Vec<f32>>, Vec<Vec<u8>>);
+
+fn late_folds_run(run: &mut Run) -> Vec<LateCase> {
+    let (pa, pb, pc) = (tokens(10, 51), tokens(7, 52), tokens(8, 53));
+    let (ga, gb) = (tokens(8, 54), tokens(10, 55));
+    let kept = [(2, 3, 3, 2), (1, 3, 2, 4), (4, 1, 1, 5), (4, 5, 4, 5)];
+    // B's part of the second step: a check, a decode row, or none.
+    let cases = [0, 1, 2].iter().cycle().zip(&kept);
+    cases
+        .map(|(b2, &(ka1, kb1, ka2, kb2))| {
+            let what =
+                format!("A keeps {ka1} then {ka2}, B {kb1} then {kb2} (B's second step {b2})");
+            for slot in 0..3 {
+                run.model.reset_state(&run.s, slot).unwrap();
+            }
+            run.sequence(0, &pa, 10);
+            run.sequence(1, &pb, 7);
+            run.sequence(2, &pc[..5], 5);
+            let (mut a, mut b) = (10, 7);
+            let mut logits = Vec::new();
+            for (i, (ka, kb)) in [(ka1, kb1), (ka2, kb2)].into_iter().enumerate() {
+                let (ga, gb) = (&ga[4 * i..4 * i + 4], &gb[5 * i..5 * i + 5]);
+                let checks_b = i == 0 || *b2 == 0;
+                run.model.begin_check(&run.s, 0, 4).unwrap();
+                if checks_b {
+                    run.model.begin_check(&run.s, 1, 5).unwrap();
+                }
+                run.check = true;
+                let c = 5 + i;
+                let mut parts = vec![Part::prefill(0, a, ga), Part::decode(2, c as i32, pc[c])];
+                match (checks_b, b2) {
+                    (true, _) => parts.push(Part::prefill(1, b, gb)),
+                    (false, 1) => parts.push(Part::decode(1, b, gb[0])),
+                    _ => {}
+                }
+                logits.extend(run.step(&parts));
+                run.check = false;
+                run.model.end_check(&run.s, 0, ka).unwrap();
+                a += ka as i32;
+                if checks_b {
+                    run.model.end_check(&run.s, 1, kb).unwrap();
+                    b += kb as i32;
+                } else if *b2 == 1 {
+                    b += 1;
+                }
+                run.model.settle_checks(&run.s).unwrap();
+            }
+            logits.extend(run.step(&[
+                Part::decode(2, 7, pc[7]),
+                Part::decode(0, a, pa[0]),
+                Part::decode(1, b, pb[0]),
+            ]));
+            let states: Vec<Vec<u8>> = (0..3)
+                .map(|slot| run.model.state_bytes(&run.s, slot).unwrap())
+                .collect();
+            (what, logits, states)
+        })
+        .collect()
+}
+
+/// Each case of `late` gives `at_end`'s logits and state bytes, bit for bit.
+fn late_folds_agree(at_end: &[LateCase], late: &[LateCase], what: &str) {
+    assert_eq!(at_end.len(), late.len());
+    for ((case, x, xs), (_, y, ys)) in at_end.iter().zip(late) {
+        let what = format!("{what}: {case}");
+        same(x, y, &what);
+        for (slot, (x, y)) in xs.iter().zip(ys).enumerate() {
+            assert!(x == y, "{what}: slot {slot}'s state differs");
+        }
+    }
+}
+
 /// [`two_checks_match_alone`] on a real hybrid GGUF and device (a Mac's Metal is device 0):
 ///   LARCH_CHECK_GGUF=<model.gguf> cargo test --release -p larch-model --test qwen35 -- --ignored --nocapture two_checks_on
 #[test]
@@ -2909,9 +3021,10 @@ fn hybrid_bytes_counts_what_the_load_takes() {
     // Layer 0's f32 alpha (its beta is quantized) and both layers' shared-expert gates.
     let side = 2 * GDN_V_HEADS * D + 2 * 2 * D;
     let dq = 2 * D * ((2 * qd).max(ch) - qd.max(D));
-    // The 3 slots; the route of a step's slots, snapshots, parents and kept rows.
+    // The 3 slots; the route of a step's slots, snapshots, parents and kept rows, and a late fold's
+    // pending counts and rows.
     let slots = 3;
-    let route = 4 * 4 * rows;
+    let route = 6 * 4 * rows;
     let one = bytes(Arch::Qwen35Moe, &[], 3).unwrap();
     assert_eq!(one, scratch + slots * slot + side + dq + route);
     let two = bytes(Arch::Qwen35Moe, &[("full_attention_interval", 3)], 3).unwrap();
@@ -2928,14 +3041,20 @@ fn hybrid_bytes_counts_what_the_load_takes() {
     // The spares, at most CHECK_SLOTS, and the record of a step's layer inputs: 96 rows of the
     // one recurrent layer's f16 conv input and f32 alpha and beta (to 256 bytes), then the
     // replay's four i32 tables of 96.
-    let record = (2 * 96 * ch + 2 * 4 * 96 * GDN_V_HEADS).next_multiple_of(256) + 4 * 4 * 96;
+    let record_of = |rows: u64| {
+        (2 * rows * ch + 2 * 4 * rows * GDN_V_HEADS).next_multiple_of(256) + 4 * 4 * rows
+    };
+    let record = record_of(96);
     assert_eq!(spares(Arch::Qwen35Moe, 4), 4 * slot + record);
     let most = u64::from(Transformer::CHECK_SLOTS);
     assert_eq!(spares(Arch::Qwen35Moe, 9), most * slot + record);
     assert_eq!(spares(Arch::Qwen35Moe, 0), 0);
     assert_eq!(spares(Arch::Qwen3Moe, 4), 0);
-    // A folding load's checks take no spare: the record alone.
-    assert_eq!(folded(Arch::Qwen35Moe, 4), record);
+    // A folding load's checks take no spare: the record alone, in two halves of 96 rows where its
+    // folds run late (unless LARCH_LATE_FOLD=0).
+    let late = !std::env::var("LARCH_LATE_FOLD").is_ok_and(|v| v == "0");
+    let halves = if late { 2 } else { 1 };
+    assert_eq!(folded(Arch::Qwen35Moe, 4), record_of(halves * 96));
     assert_eq!(folded(Arch::Qwen35Moe, 0), 0);
     assert_eq!(folded(Arch::Qwen3Moe, 4), 0);
     let huge = [

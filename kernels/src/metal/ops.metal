@@ -2335,6 +2335,21 @@ static int gdn_keep(bytes_in keeps, constant gdn_args& a, uint s) {
   return a.has_keeps ? at<int>(keeps, a.keeps_rs, s) : -1;
 }
 
+// Sequence s's pending rows of a fold entry (larch.h ABI 15): (where its first is in pending_rows, how many), both
+// within the table, so a bad count folds fewer rows; none for any other call.
+static uint2 gdn_pending(bytes_in plens, constant gdn_args& a, uint s) {
+  if (!a.pending || a.pending_p == 0) return uint2(0, 0);
+  uint o = 0;
+  for (uint i = 0; i < s; ++i) o += uint(max(at<int>(plens, a.pending_lens_rs, i), 0));
+  o = min(o, a.pending_n);
+  return uint2(o, min(uint(max(at<int>(plens, a.pending_lens_rs, s), 0)), a.pending_n - o));
+}
+
+// Pending row i of a sequence whose first is at o in pending_rows: its row of the pending tensors, within them.
+static uint gdn_pending_row(bytes_in prows, constant gdn_args& a, uint o, uint i) {
+  return uint(clamp(at<int>(prows, a.pending_rows_rs, o + i), 0, int(a.pending_p) - 1));
+}
+
 /// gdn_conv, step 1 of Gated DeltaNet: thread (channel c, sequence s) walks the sequence's rows in order with
 /// the channel's last taps - 1 inputs in registers (the slot's conv state first): out = silu(w[c] . window).
 /// Snapshots and the live slot get the window as of their row, f16 as the state stores it (x is f16, so exact).
@@ -2427,18 +2442,37 @@ kernel void vv_gdn_conv_live(bytes_in x [[buffer(0)]], device uchar* st [[buffer
 /// gdn_conv_tree (larch.h ABI 11): vv_gdn_conv over a tree of rows. h holds the window after row `held`; a row whose
 /// parent is not `held` first rebuilds its parent's window from the slot's (h0) along that branch, so each row's out
 /// is vv_gdn_conv's on its branch alone. Only the kept row (keeps) writes the slot: the window after its branch.
+/// A fold entry (gdn_conv_tree_fold, ABI 15) first walks the sequence's pending rows as a chain from the slot's window,
+/// their outputs into pout, and writes the slot the window they leave, which the rows then start from.
 kernel void vv_gdn_conv_tree(bytes_in x [[buffer(0)]], bytes_in w [[buffer(1)]], device uchar* st [[buffer(2)]],
                              bytes_in slots [[buffer(3)]], bytes_in lens [[buffer(4)]], bytes_in keeps [[buffer(5)]],
                              device uchar* out [[buffer(6)]], bytes_in parents [[buffer(7)]],
-                             constant gdn_args& a [[buffer(8)]], uint2 g [[thread_position_in_grid]]) {
+                             bytes_in px [[buffer(8)]], device uchar* pout [[buffer(9)]], bytes_in plens [[buffer(10)]],
+                             bytes_in prows [[buffer(11)]], constant gdn_args& a [[buffer(12)]],
+                             uint2 g [[thread_position_in_grid]]) {
   const uint c = g.x, s = g.y, hist = a.taps - 1, ch = a.channels;
   const uint r0 = gdn_first_row(lens, a, s), len = uint(max(at<int>(lens, a.lens_rs, s), 0));
   const int keep = gdn_keep(keeps, a, s);
   device half* live = (device half*)(st + u64(uint(at<int>(slots, a.slots_rs, s))) * a.state_rs);
   device const float* wc = (device const float*)(w + u64(c) * a.w_rs);
   float h0[GDN_MAX_TAPS - 1], h[GDN_MAX_TAPS - 1], wk[GDN_MAX_TAPS];
-  for (uint i = 0; i < hist; ++i) h[i] = h0[i] = float(live[i * ch + c]);
+  for (uint i = 0; i < hist; ++i) h[i] = float(live[i * ch + c]);
   for (uint i = 0; i < a.taps; ++i) wk[i] = wc[i];
+  const uint2 pend = gdn_pending(plens, a, s);
+  for (uint i = 0; i < pend.y; ++i) {
+    const uint r = gdn_pending_row(prows, a, pend.x, i);
+    const float in = float(((device const half*)(px + u64(r) * a.pending_in_rs))[c]);
+    float sum = 0;
+    for (uint k = 0; k < hist; ++k) sum += wk[k] * h[k];
+    sum += wk[hist] * in;
+    ((device half*)(pout + u64(r) * a.pending_out_rs))[c] = half(sum / (1.0f + exp(-sum)));
+    for (uint k = 0; k + 1 < hist; ++k) h[k] = h[k + 1];
+    h[hist - 1] = in;
+  }
+  // The slot was read into h above and only this thread touches channel c of it.
+  if (pend.y)
+    for (uint i = 0; i < hist; ++i) live[i * ch + c] = half(h[i]);
+  for (uint i = 0; i < hist; ++i) h0[i] = h[i];
   int held = -1;
   for (uint t = 0; t < len; ++t) {
     const int p = gdn_parent(parents, a, r0, t);
@@ -2504,6 +2538,40 @@ inline void gdn_step(thread float (&m)[R][GDN_MAX_HD / 32], bytes_in qkv, bytes_
       mq += m[j][e] * q[e];
     }
     o[j] = simd_sum(mq) * a.scale;
+  }
+}
+
+// gdn_step's update of M alone (no output) for pending row r of a fold entry (ABI 15), its inputs at the pending
+// tensors' strides: the same arithmetic, so a pending row leaves M as gdn_step leaves it.
+template <uint R>
+inline void gdn_fold_step(thread float (&m)[R][GDN_MAX_HD / 32], bytes_in qkv, bytes_in alpha, bytes_in beta,
+                          constant gdn_args& a, uint r, uint h, uint kq, uint j0, float dt, float av, uint lane) {
+  constexpr uint E = GDN_MAX_HD / 32;
+  const uint hd = a.hd, ne = hd / 32;
+  device const half* row = (device const half*)(qkv + u64(r) * a.pending_in_rs);
+  float k[E], kk = 0;
+#pragma unroll
+  for (uint e = 0; e < E; ++e) {
+    k[e] = e < ne ? float(row[(a.k_heads + kq) * hd + 32 * e + lane]) : 0.0f;
+    kk += k[e] * k[e];
+  }
+  const float ki = 1.0f / sqrt(simd_sum(kk) + a.eps);
+#pragma unroll
+  for (uint e = 0; e < E; ++e) k[e] *= ki;
+  const float x = at<float>(alpha + u64(r) * a.pending_alpha_rs, 4, h) + dt;
+  const float gate = exp((x > 20.0f ? x : log(1.0f + exp(x))) * av);
+  const float b = 1.0f / (1.0f + exp(-at<float>(beta + u64(r) * a.pending_beta_rs, 4, h)));
+#pragma unroll
+  for (uint j = 0; j < R; ++j) {
+    float mk = 0;
+#pragma unroll
+    for (uint e = 0; e < E; ++e) {
+      m[j][e] *= gate;
+      mk += m[j][e] * k[e];
+    }
+    const float d = (float(row[(2 * a.k_heads + h) * hd + j0 + j]) - simd_sum(mk)) * b;
+#pragma unroll
+    for (uint e = 0; e < E; ++e) m[j][e] += d * k[e];
   }
 }
 
@@ -2573,15 +2641,24 @@ kernel void vv_gdn(bytes_in qkv [[buffer(0)]], bytes_in alpha [[buffer(1)]], byt
 /// R = 1 (vv_gdn1, which a decode or check step of a branch's length runs). M holds the state after row `held`; a row
 /// whose parent is `held` (a chain, and each tree's likeliest path) takes one step, any other first redoes its
 /// parent's branch from the slot's state (kept in m0), so every row's out is vv_gdn's on its branch alone, bit for
-/// bit. Only the kept row (`keep`) writes the slot's row `live`: the state after its branch.
+/// bit. Only the kept row (`keep`) writes the slot's row `live`: the state after its branch. A fold entry's pending
+/// rows (`pend`: where in prows, how many) first take gdn_fold_step from the slot's state, which the slot then holds
+/// and the rows start from.
 inline void gdn_tree_row(bytes_in qkv, bytes_in alpha, bytes_in beta, bytes_in parents, device float* live,
                          device uchar* out, constant gdn_args& a, uint r0, uint len, int keep, uint h, uint kq,
-                         uint j0, float dt, float av, uint lane) {
+                         uint j0, float dt, float av, uint lane, bytes_in pqkv, bytes_in palpha, bytes_in pbeta,
+                         bytes_in prows, uint2 pend) {
   constexpr uint E = GDN_MAX_HD / 32;
   const uint ne = a.hd / 32;
   float m0[1][E], m[1][E];
 #pragma unroll
-  for (uint e = 0; e < E; ++e) m[0][e] = m0[0][e] = e < ne ? live[32 * e + lane] : 0.0f;
+  for (uint e = 0; e < E; ++e) m[0][e] = e < ne ? live[32 * e + lane] : 0.0f;
+  for (uint i = 0; i < pend.y; ++i)
+    gdn_fold_step<1>(m, pqkv, palpha, pbeta, a, gdn_pending_row(prows, a, pend.x, i), h, kq, j0, dt, av, lane);
+  // The slot's rows were read into m above and only this simdgroup touches them.
+  if (pend.y) gdn_store<1>(m, live, a, lane);
+#pragma unroll
+  for (uint e = 0; e < E; ++e) m0[0][e] = m[0][e];
   int held = -1;
   for (uint t = 0; t < len; ++t) {
     const int p = gdn_parent(parents, a, r0, t);
@@ -2601,20 +2678,24 @@ inline void gdn_tree_row(bytes_in qkv, bytes_in alpha, bytes_in beta, bytes_in p
   }
 }
 
-/// gdn_tree (larch.h ABI 11): vv_gdn's simdgroups at R = 1, a simdgroup a state row, each on gdn_tree_row.
+/// gdn_tree (larch.h ABI 11) and gdn_tree_fold (ABI 15): vv_gdn's simdgroups at R = 1, a simdgroup a state row, each
+/// on gdn_tree_row.
 kernel void vv_gdn_tree(bytes_in qkv [[buffer(0)]], bytes_in alpha [[buffer(1)]], bytes_in beta [[buffer(2)]],
                         bytes_in dt_bias [[buffer(3)]], bytes_in a_log [[buffer(4)]], device uchar* st [[buffer(5)]],
                         bytes_in slots [[buffer(6)]], bytes_in lens [[buffer(7)]], bytes_in keeps [[buffer(8)]],
-                        device uchar* out [[buffer(9)]], bytes_in parents [[buffer(10)]],
-                        constant gdn_args& a [[buffer(11)]], uint3 tg [[threadgroup_position_in_grid]],
-                        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+                        device uchar* out [[buffer(9)]], bytes_in parents [[buffer(10)]], bytes_in pqkv [[buffer(11)]],
+                        bytes_in palpha [[buffer(12)]], bytes_in pbeta [[buffer(13)]], bytes_in plens [[buffer(14)]],
+                        bytes_in prows [[buffer(15)]], constant gdn_args& a [[buffer(16)]],
+                        uint3 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]]) {
   const uint h = tg.y, s = tg.z, hd = a.hd, kq = h % a.k_heads, j0 = tg.x * GDN_SG + sg;
   if (j0 >= hd) return;
   const uint r0 = gdn_first_row(lens, a, s), len = uint(max(at<int>(lens, a.lens_rs, s), 0));
   const u64 head = (u64(h) * hd + j0) * hd;
   device float* live = (device float*)(st + u64(uint(at<int>(slots, a.slots_rs, s))) * a.state_rs) + head;
   const float dt = at<float>(dt_bias, a.dt_rs, h), av = at<float>(a_log, a.a_rs, h);
-  gdn_tree_row(qkv, alpha, beta, parents, live, out, a, r0, len, gdn_keep(keeps, a, s), h, kq, j0, dt, av, lane);
+  gdn_tree_row(qkv, alpha, beta, parents, live, out, a, r0, len, gdn_keep(keeps, a, s), h, kq, j0, dt, av, lane, pqkv,
+               palpha, pbeta, prows, gdn_pending(plens, a, s));
 }
 
 /// gdn for steps of a few rows a sequence (check steps): Splash's verify_gdn_fused structure (runtime/metal/kernels/
@@ -2629,35 +2710,79 @@ kernel void vv_gdn_tree(bytes_in qkv [[buffer(0)]], bytes_in alpha [[buffer(1)]]
 /// A tree call (gdn_tree, a.tree: snaps is keeps, parents bound) runs a chain of up to a chunk's rows this way, the
 /// slot written only at its kept row (gdn_tree's contract: a folding check's rows write nothing); a sequence of
 /// other parents or more rows walks gdn_tree_row, a simdgroup a state row at a time. Either way vv_gdn1's bits.
-template <uint HD>
+/// PC > 0 (vv_gdn_few_fold, gdn_tree_fold of ABI 15, a tree call): the prologue also stages up to PC of the sequence's
+/// pending rows (their k and v as read, 1 / |k|, decay and b), which each simdgroup folds into its rows of M as it
+/// loads them, gdn_fold_step's arithmetic, before storing them as the slot's state and scanning the chunk's rows
+/// from there; a sequence of more pending rows, or of none and no rows, walks gdn_tree_row. A separate pipeline, so
+/// check steps without pending rows keep vv_gdn_few's threadgroup memory.
+template <uint HD, uint PC>
 kernel void vv_gdn_few(bytes_in qkv [[buffer(0)]], bytes_in alpha [[buffer(1)]], bytes_in beta [[buffer(2)]],
                        bytes_in dt_bias [[buffer(3)]], bytes_in a_log [[buffer(4)]], device uchar* st [[buffer(5)]],
                        bytes_in slots [[buffer(6)]], bytes_in lens [[buffer(7)]], bytes_in snaps [[buffer(8)]],
-                       device uchar* out [[buffer(9)]], bytes_in parents [[buffer(10)]],
-                       constant gdn_args& a [[buffer(11)]], uint3 tg [[threadgroup_position_in_grid]],
-                       uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+                       device uchar* out [[buffer(9)]], bytes_in parents [[buffer(10)]], bytes_in pqkv [[buffer(11)]],
+                       bytes_in palpha [[buffer(12)]], bytes_in pbeta [[buffer(13)]], bytes_in plens [[buffer(14)]],
+                       bytes_in prows [[buffer(15)]], constant gdn_args& a [[buffer(16)]],
+                       uint3 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]]) {
   constexpr uint E = HD / 32, C = GDN_FEW_ROWS, F = 2, ROWS = HD / GDN_FEW_SPLIT, BATCHES = ROWS / (GDN_FEW_SG * F);
+  constexpr uint PS = PC > 0 ? PC : 1;  // the pending arrays' rows (one unused row without pending rows)
   static_assert(BATCHES > 0 && BATCHES * GDN_FEW_SG * F * GDN_FEW_SPLIT == HD, "whole row pairs a simdgroup");
-  static_assert(C % GDN_FEW_SG == 0, "whole prologue rows a simdgroup");
-  // 3 C HD halves and 5 C words: 6,304 bytes at HD 128 and C 8 (shader validation counts it twice against 32 KB).
+  static_assert(C % GDN_FEW_SG == 0 && (PC == 0 || PS % GDN_FEW_SG == 0), "whole prologue rows a simdgroup");
+  // 3 C HD halves and 5 C words: 6,304 bytes at HD 128 and C 8 (shader validation counts it twice against 32 KB);
+  // with PC 8 also 2 PC HD halves and 3 PC words, 10,496 bytes.
   threadgroup half tq[C][HD], tk[C][HD], tv[C][HD];
   threadgroup float tqi[C], tki[C], tgate[C], tb[C];
   threadgroup int tsnap[C];
+  threadgroup half pk[PS][HD], pv[PS][HD];
+  threadgroup float pki[PS], pgate[PS], pb[PS];
   const uint h = tg.y, s = tg.z, kq = h % a.k_heads, jt = tg.x * ROWS;
   const uint r0 = gdn_first_row(lens, a, s), len = uint(max(at<int>(lens, a.lens_rs, s), 0));
-  if (len == 0) return;  // the whole threadgroup, before any barrier
+  const uint2 pend = PC > 0 ? gdn_pending(plens, a, s) : uint2(0, 0);
+  if (len == 0 && pend.y == 0) return;  // the whole threadgroup, before any barrier
   const u64 head = (u64(h) * HD + jt) * HD;  // floats from a slot's start to row jt of h's matrix
   device float* live = (device float*)(st + u64(uint(at<int>(slots, a.slots_rs, s))) * a.state_rs) + head;
   const float dt = at<float>(dt_bias, a.dt_rs, h), av = at<float>(a_log, a.a_rs, h);
-  // A tree call's kept row, and whether the sequence is a chain of one chunk (the same for the whole threadgroup).
+  // A tree call's kept row, and whether the sequence is a chain of one chunk with its pending rows staged in one go
+  // (the same for the whole threadgroup).
   const int keep = a.tree ? gdn_keep(snaps, a, s) : -1;
-  bool chain = len <= C;
+  bool chain = len <= C && len > 0 && pend.y <= PC;
   for (uint t = 0; a.tree && chain && t < len; ++t) chain = gdn_parent(parents, a, r0, t) == int(t) - 1;
   if (a.tree && !chain) {  // before any barrier, as the whole threadgroup takes it
     for (uint j = sg; j < ROWS; j += GDN_FEW_SG)
       gdn_tree_row(qkv, alpha, beta, parents, live + u64(j) * HD, out, a, r0, len, keep, h, kq, jt + j, dt, av,
-                   lane);
+                   lane, pqkv, palpha, pbeta, prows, pend);
     return;
+  }
+  // The pending rows' prologue: row t on simdgroup t % GDN_FEW_SG, a simdgroup past them computing the last again and
+  // writing none of it (as the chunks' prologue below). Its barrier is the first chunk's.
+  for (uint p = 0; PC > 0 && pend.y > 0 && p < PS / GDN_FEW_SG; ++p) {
+    const uint t = p * GDN_FEW_SG + sg, r = gdn_pending_row(prows, a, pend.x, min(t, pend.y - 1));
+    device const half* row = (device const half*)(pqkv + u64(r) * a.pending_in_rs);
+    half kh[E], vh[E];
+    float kk = 0;
+#pragma unroll
+    for (uint e = 0; e < E; ++e) {
+      kh[e] = row[(a.k_heads + kq) * HD + 32 * e + lane];
+      vh[e] = row[(2 * a.k_heads + h) * HD + 32 * e + lane];
+      const float k = float(kh[e]);
+      kk += k * k;
+    }
+    const float ki = 1.0f / sqrt(simd_sum(kk) + a.eps);
+    const float x = at<float>(palpha + u64(r) * a.pending_alpha_rs, 4, h) + dt;
+    const float gate = exp((x > 20.0f ? x : log(1.0f + exp(x))) * av);
+    const float b = 1.0f / (1.0f + exp(-at<float>(pbeta + u64(r) * a.pending_beta_rs, 4, h)));
+    if (t < pend.y) {
+#pragma unroll
+      for (uint e = 0; e < E; ++e) {
+        pk[t][32 * e + lane] = kh[e];
+        pv[t][32 * e + lane] = vh[e];
+      }
+      if (lane == 0) {
+        pki[t] = ki;
+        pgate[t] = gate;
+        pb[t] = b;
+      }
+    }
   }
   for (uint c0 = 0; c0 < len; c0 += C) {
     const uint n = min(C, len - c0);
@@ -2712,6 +2837,40 @@ kernel void vv_gdn_few(bytes_in qkv [[buffer(0)]], bytes_in alpha [[buffer(1)]],
         for (uint j = 0; j < F; ++j)
 #pragma unroll
           for (uint e = 0; e < E; ++e) nx[j][e] = live[(j1 + j) * HD + 32 * e + lane];
+      }
+      // The pending rows (before the first chunk: a fold's sequence has no other), gdn_fold_step's arithmetic on these
+      // rows of M, which the slot then holds.
+      const uint folds = PC > 0 && c0 == 0 ? pend.y : 0;
+      for (uint t = 0; t < folds; ++t) {
+        float k[E];
+        const float ki = pki[t], gate = pgate[t], b = pb[t];
+#pragma unroll
+        for (uint e = 0; e < E; ++e) k[e] = float(pk[t][32 * e + lane]);
+#pragma unroll
+        for (uint e = 0; e < E; ++e) k[e] *= ki;
+        float mk[F];
+#pragma unroll
+        for (uint j = 0; j < F; ++j) {
+          mk[j] = 0;
+#pragma unroll
+          for (uint e = 0; e < E; ++e) {
+            m[j][e] *= gate;
+            mk[j] += m[j][e] * k[e];
+          }
+          mk[j] = simd_sum(mk[j]);
+        }
+#pragma unroll
+        for (uint j = 0; j < F; ++j) {
+          const float d = (float(pv[t][jt + j0 + j]) - mk[j]) * b;
+#pragma unroll
+          for (uint e = 0; e < E; ++e) m[j][e] += d * k[e];
+        }
+      }
+      if (folds > 0) {
+#pragma unroll
+        for (uint j = 0; j < F; ++j)
+#pragma unroll
+          for (uint e = 0; e < E; ++e) live[(j0 + j) * HD + 32 * e + lane] = m[j][e];
       }
       for (uint t = 0; t < n; ++t) {
         // gdn_step's arithmetic, its q and k from the prologue's halves and norms.
@@ -3144,8 +3303,11 @@ template [[host_name("vv_gdn1")]] kernel decltype(vv_gdn<1>) vv_gdn<1>;
 template [[host_name("vv_gdn_chunk64")]] kernel decltype(vv_gdn_chunk<64>) vv_gdn_chunk<64>;
 template [[host_name("vv_gdn_chunk128")]] kernel decltype(vv_gdn_chunk<128>) vv_gdn_chunk<128>;
 template [[host_name("vv_gdn_scan128")]] kernel decltype(vv_gdn_scan<128>) vv_gdn_scan<128>;
-template [[host_name("vv_gdn_few64")]] kernel decltype(vv_gdn_few<64>) vv_gdn_few<64>;
-template [[host_name("vv_gdn_few128")]] kernel decltype(vv_gdn_few<128>) vv_gdn_few<128>;
+template [[host_name("vv_gdn_few64")]] kernel decltype(vv_gdn_few<64, 0>) vv_gdn_few<64, 0>;
+template [[host_name("vv_gdn_few128")]] kernel decltype(vv_gdn_few<128, 0>) vv_gdn_few<128, 0>;
+template [[host_name("vv_gdn_few_fold64")]] kernel decltype(vv_gdn_few<64, GDN_FEW_ROWS>) vv_gdn_few<64, GDN_FEW_ROWS>;
+template [[host_name("vv_gdn_few_fold128")]] kernel decltype(vv_gdn_few<128, GDN_FEW_ROWS>)
+    vv_gdn_few<128, GDN_FEW_ROWS>;
 
 // out = a + b, out may be a. rs0 a, rs1 b, rs2 out.
 kernel void vv_add(bytes_in a_ [[buffer(0)]], bytes_in b [[buffer(1)]], device uchar* out [[buffer(2)]],

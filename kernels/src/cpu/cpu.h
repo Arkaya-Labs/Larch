@@ -347,6 +347,18 @@ struct gdn_tree_checked {
 };
 gdn_tree_checked check_gdn_tree(const sizer&, const gdn_checked& op, const larch_tensor* parents,
                                 const larch_tensor* keeps);
+// gdn_conv_tree_fold and gdn_tree_fold: their tree op's checks, then the pending rows: lens (i32 [seqs]) and rows
+// (i32 [n]), and the pending tensors of P rows each: x (conv: its inputs; gdn: the conv's outputs) and conv's out, or
+// gdn's alpha and beta, as the op's own tensors but for their rows.
+struct gdn_fold_checked {
+  meta lens, rows, x, out, alpha, beta;
+};
+gdn_fold_checked check_gdn_conv_fold(const sizer&, const gdn_checked& op, const larch_tensor* pending_x,
+                                     const larch_tensor* pending_lens, const larch_tensor* pending_rows,
+                                     const larch_tensor* pending_out);
+gdn_fold_checked check_gdn_fold(const sizer&, const gdn_checked& op, const larch_tensor* pending_qkv,
+                                const larch_tensor* pending_alpha, const larch_tensor* pending_beta,
+                                const larch_tensor* pending_lens, const larch_tensor* pending_rows);
 
 // The fused entries (fused.cpp): each runs its sequence's own checks, in sequence order, plus the ones
 // that tie the steps together. x is a residual stream updated in place.

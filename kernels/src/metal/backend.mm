@@ -137,6 +137,7 @@ struct kernels {
   id<MTLComputePipelineState> qsa_paged_nax;
   id<MTLComputePipelineState> gdn_chunk[2];  // head_dim 64 and 128; nil when LARCH_METAL_GDN_CHUNK=0
   id<MTLComputePipelineState> gdn_few[2];    // head_dim 64 and 128; nil when LARCH_METAL_GDN_FEW=0
+  id<MTLComputePipelineState> gdn_few_fold[2];  // vv_gdn_few_fold64/128 (gdn_tree_fold); nil as gdn_few
   id<MTLComputePipelineState> gdn_scan;  // vv_gdn_scan128 under LARCH_METAL_GDN_SCAN; nil at 0
 };
 // How a device's streams feed the GPU, read from the environment at device_open, which rejects a value other
@@ -1004,8 +1005,10 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
     for (int wide = 0; wide < 2 && fed.gdn_chunk; ++wide)
       k.gdn_chunk[wide] = opt("vv_gdn_chunk" + std::to_string(64 << wide), 32 * GDN_SG);
     if (fed.gdn_scan) k.gdn_scan = opt("vv_gdn_scan128", 32 * GDN_SCAN_SG);  // nil keeps vv_gdn_chunk
-    for (int wide = 0; wide < 2 && fed.gdn_few; ++wide)  // nil keeps vv_gdn1
+    for (int wide = 0; wide < 2 && fed.gdn_few; ++wide) {  // nil keeps vv_gdn1 (vv_gdn_tree for a fold entry)
       k.gdn_few[wide] = opt("vv_gdn_few" + std::to_string(64 << wide), 32 * GDN_FEW_SG);
+      k.gdn_few_fold[wide] = opt("vv_gdn_few_fold" + std::to_string(64 << wide), 32 * GDN_FEW_SG);
+    }
     for (int wide = 0; wide < 3 && tensor_capable && !tensor_off; ++wide) {  // nil keeps vv_attn
       k.attn_flash[wide] = opt("vv_attn_flash" + std::to_string(64 << wide), ATTN_FLASH_SG * 32);
       k.attn_flash_q8[wide] = opt("vv_attn_flash" + std::to_string(64 << wide) + "_q8", ATTN_FLASH_SG * 32);
@@ -2975,7 +2978,7 @@ gdn_args gdn_arguments(const cpu::gdn_checked& c, const larch_gdn_state* state, 
              slots = c.slots, lens = c.lens, snaps = c.snaps;
   return {in.rs, out.rs, w.rs, al.rs, be.rs, dt.rs, av.rs, slots.rs, lens.rs, snaps.rs, st.rs, u32(slots.rows),
           u32(in.cols), state->kernel, state->k_heads, state->v_heads, state->head_dim, snaps.b ? 1u : 0u, eps,
-          1.0f / sqrtf(float(state->head_dim)), 0, 0, 0, 0};
+          1.0f / sqrtf(float(state->head_dim)), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
 }
 
 larch_status gdn_conv(larch_stream* vs, const larch_tensor* x, const larch_tensor* w, const larch_gdn_state* state,
@@ -3030,7 +3033,8 @@ larch_status gdn(larch_stream* vs, const larch_tensor* qkv, const larch_tensor* 
                 : nil) {
       encode(s, few_rows,
              {input(in), input(al), input(be), input(dt), input(av), at(st), input(slots), input(lens),
-              input_or(snaps, at(lens)), at(o), input(lens)},  // no parents: lens stands in, unread
+              input_or(snaps, at(lens)), at(o), input(lens), input(lens), input(lens), input(lens), input(lens),
+              input(lens)},  // no parents or pending rows: lens stands in, unread
              gdn_arguments(c, state, eps), MTLSizeMake(GDN_FEW_SPLIT, state->v_heads, NSUInteger(slots.rows)),
              MTLSizeMake(32, GDN_FEW_SG, 1), false);
       return;
@@ -3080,8 +3084,50 @@ larch_status gdn_conv_tree(larch_stream* vs, const larch_tensor* x, const larch_
     if (state->kernel > GDN_MAX_TAPS)
       throw unsupported("gdn_conv_tree: a conv kernel wider than " + std::to_string(GDN_MAX_TAPS));
     each(static_cast<mtl_stream*>(vs), ks(vs).gdn_conv_tree,
-         {input(xv), input(wv), at(st), input(slots), input(lens), input_or(keeps, at(lens)), at(o), input(par)},
+         {input(xv), input(wv), at(st), input(slots), input(lens), input_or(keeps, at(lens)), at(o), input(par),
+          input(lens), input(lens), input(lens), input(lens)},  // no pending rows: lens stands in, unread
          tree_arguments(gdn_arguments(c, state, 0.0f), t), xv.cols, slots.rows);
+  });
+}
+
+// The fold entries' pending tensors in their kernels' arguments (ABI 15).
+gdn_args fold_arguments(gdn_args args, const cpu::gdn_fold_checked& p) {
+  const view x = p.x, out = p.out, al = p.alpha, be = p.beta, lens = p.lens, rows = p.rows;
+  args.pending_in_rs = x.rs;
+  args.pending_out_rs = out.rs;
+  args.pending_alpha_rs = al.rs;
+  args.pending_beta_rs = be.rs;
+  args.pending_lens_rs = lens.rs;
+  args.pending_rows_rs = rows.rs;
+  args.pending = 1;
+  args.pending_n = u32(rows.rows);
+  args.pending_p = u32(x.rows);
+  return args;
+}
+
+// vv_gdn_conv_tree with its pending buffers bound: each thread first walks its sequence's pending rows.
+larch_status gdn_conv_tree_fold(larch_stream* vs, const larch_tensor* x, const larch_tensor* w,
+                                 const larch_gdn_state* state, const larch_tensor* slots_i32,
+                                 const larch_tensor* q_lens_i32, const larch_tensor* parents_i32,
+                                 const larch_tensor* keeps_i32_or_null, const larch_tensor* pending_x,
+                                 const larch_tensor* pending_lens_i32, const larch_tensor* pending_rows_i32,
+                                 const larch_tensor* pending_out, const larch_tensor* out) {
+  return run("gdn_conv_tree_fold", [&] {
+    const cpu::gdn_checked c = cpu::check_gdn_conv(sizer(vs), x, w, state, slots_i32, q_lens_i32, nullptr, out);
+    const cpu::gdn_tree_checked t = cpu::check_gdn_tree(sizer(vs), c, parents_i32, keeps_i32_or_null);
+    const cpu::gdn_fold_checked p =
+        cpu::check_gdn_conv_fold(sizer(vs), c, pending_x, pending_lens_i32, pending_rows_i32, pending_out);
+    const view xv = c.in, wv = c.w, o = c.out, st = c.state, slots = c.slots, lens = c.lens, par = t.parents,
+               keeps = t.keeps, px = p.x, po = p.out, plens = p.lens, prows = p.rows;
+    writable(o);
+    writable(st);
+    writable(po);
+    if (state->kernel > GDN_MAX_TAPS)
+      throw unsupported("gdn_conv_tree_fold: a conv kernel wider than " + std::to_string(GDN_MAX_TAPS));
+    each(static_cast<mtl_stream*>(vs), ks(vs).gdn_conv_tree,
+         {input(xv), input(wv), at(st), input(slots), input(lens), input_or(keeps, at(lens)), at(o), input(par),
+          input(px), at(po), input(plens), input(prows)},
+         fold_arguments(tree_arguments(gdn_arguments(c, state, 0.0f), t), p), xv.cols, slots.rows);
   });
 }
 
@@ -3113,7 +3159,8 @@ larch_status gdn_tree(larch_stream* vs, const larch_tensor* qkv, const larch_ten
                 : nil) {
       encode(static_cast<mtl_stream*>(vs), few_rows,
              {input(in), input(al), input(be), input(dt), input(av), at(st), input(slots), input(lens),
-              input_or(keeps, at(lens)), at(o), input(par)},
+              input_or(keeps, at(lens)), at(o), input(par), input(lens), input(lens), input(lens), input(lens),
+              input(lens)},  // no pending rows: lens stands in, unread
              tree_arguments(gdn_arguments(c, state, eps), t),
              MTLSizeMake(GDN_FEW_SPLIT, state->v_heads, NSUInteger(slots.rows)), MTLSizeMake(32, GDN_FEW_SG, 1),
              false);
@@ -3121,9 +3168,56 @@ larch_status gdn_tree(larch_stream* vs, const larch_tensor* qkv, const larch_ten
     }
     encode(static_cast<mtl_stream*>(vs), ks(vs).gdn_tree,
            {input(in), input(al), input(be), input(dt), input(av), at(st), input(slots), input(lens),
-            input_or(keeps, at(lens)), at(o), input(par)},
+            input_or(keeps, at(lens)), at(o), input(par), input(lens), input(lens), input(lens), input(lens),
+            input(lens)},  // no pending rows: lens stands in, unread
            tree_arguments(gdn_arguments(c, state, eps), t),
            MTLSizeMake((state->head_dim + GDN_SG - 1) / GDN_SG, state->v_heads, NSUInteger(slots.rows)),
+           MTLSizeMake(32, GDN_SG, 1), false);
+  });
+}
+
+// gdn_tree's kernels with the pending buffers bound: a check step's chains of up to a chunk, each with up to a chunk
+// of pending rows, on vv_gdn_few_fold, which stages the pending rows beside the chunk's; the rest on gdn_tree_row,
+// which folds a simdgroup's state row first. vv_gdn1's bits either way.
+larch_status gdn_tree_fold(larch_stream* vs, const larch_tensor* qkv, const larch_tensor* alpha,
+                            const larch_tensor* beta, const larch_tensor* dt_bias, const larch_tensor* a_log, float eps,
+                            const larch_gdn_state* state, const larch_tensor* slots_i32,
+                            const larch_tensor* q_lens_i32, const larch_tensor* parents_i32,
+                            const larch_tensor* keeps_i32_or_null, const larch_tensor* pending_qkv,
+                            const larch_tensor* pending_alpha, const larch_tensor* pending_beta,
+                            const larch_tensor* pending_lens_i32, const larch_tensor* pending_rows_i32,
+                            const larch_tensor* out) {
+  return run("gdn_tree_fold", [&] {
+    const cpu::gdn_checked c = cpu::check_gdn(sizer(vs), qkv, alpha, beta, dt_bias, a_log, eps, state, slots_i32,
+                                              q_lens_i32, nullptr, out);
+    const cpu::gdn_tree_checked t = cpu::check_gdn_tree(sizer(vs), c, parents_i32, keeps_i32_or_null);
+    const cpu::gdn_fold_checked p = cpu::check_gdn_fold(sizer(vs), c, pending_qkv, pending_alpha, pending_beta,
+                                                        pending_lens_i32, pending_rows_i32);
+    const view in = c.in, al = c.alpha, be = c.beta, dt = c.dt_bias, av = c.a, o = c.out, st = c.state,
+               slots = c.slots, lens = c.lens, par = t.parents, keeps = t.keeps, pq = p.x, pa = p.alpha, pb = p.beta,
+               plens = p.lens, prows = p.rows;
+    writable(o);
+    writable(st);
+    if (state->head_dim % 32 || state->head_dim > GDN_MAX_HD)
+      throw unsupported("gdn_tree_fold: head_dim not a multiple of 32 up to 256");
+    const bool hd64_128 = state->head_dim == 64 || state->head_dim == 128;
+    const gdn_args args = fold_arguments(tree_arguments(gdn_arguments(c, state, eps), t), p);
+    if (id<MTLComputePipelineState> few_rows =
+            in.rows > slots.rows && in.rows <= GDN_FEW_ROWS * slots.rows && hd64_128
+                ? ks(vs).gdn_few_fold[state->head_dim / 128]
+                : nil) {
+      encode(static_cast<mtl_stream*>(vs), few_rows,
+             {input(in), input(al), input(be), input(dt), input(av), at(st), input(slots), input(lens),
+              input_or(keeps, at(lens)), at(o), input(par), input(pq), input(pa), input(pb), input(plens),
+              input(prows)},
+             args, MTLSizeMake(GDN_FEW_SPLIT, state->v_heads, NSUInteger(slots.rows)), MTLSizeMake(32, GDN_FEW_SG, 1),
+             false);
+      return;
+    }
+    encode(static_cast<mtl_stream*>(vs), ks(vs).gdn_tree,
+           {input(in), input(al), input(be), input(dt), input(av), at(st), input(slots), input(lens),
+            input_or(keeps, at(lens)), at(o), input(par), input(pq), input(pa), input(pb), input(plens), input(prows)},
+           args, MTLSizeMake((state->head_dim + GDN_SG - 1) / GDN_SG, state->v_heads, NSUInteger(slots.rows)),
            MTLSizeMake(32, GDN_SG, 1), false);
   });
 }
@@ -4513,6 +4607,8 @@ static const vv_ops table = {
     .gdn_conv_tree = gdn_conv_tree,
     .gdn_tree = gdn_tree,
     .kv_copy = kv_copy,
+    .gdn_conv_tree_fold = gdn_conv_tree_fold,
+    .gdn_tree_fold = gdn_tree_fold,
 };
 
 const vv_ops* vv_metal_ops() { return &table; }
