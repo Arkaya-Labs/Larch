@@ -9,8 +9,8 @@ name: backend-builds
 # `scope` job's list), or when it has the `ci:kernels` label. Adding that label starts them through
 # backend-builds-label.yml, so adding any other label never starts a run here whose skipped jobs
 # would hide this commit's results. A PR build skips the Rust tests, which ci.yml runs on the CPU
-# reference. Every push to dev that changes more than docs, every manual run and every release runs
-# everything, the tests included.
+# reference. Every push to dev that changes more than docs and every manual run runs everything, the
+# tests included. A release only builds: it relies on the push to dev having tested the same commit.
 on:
   pull_request:
     branches: [dev]
@@ -88,8 +88,8 @@ jobs:
     concurrency:
       group: backend-builds-cuda-windows-${{ github.ref }}${{ inputs.release && '-release' || '' }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' && !inputs.release }}
-    # A release runs the tests (~65 min) and then builds the fat-binary archives (over 55 min) on a
-    # hosted runner without the caches; 0.1.1's run hit a 120-minute limit in the archive build.
+    # A push to dev runs the tests (~90 min) and the build; a release builds the fat-binary archives
+    # (about 100 min) on a hosted runner without the caches. 0.1.1's run hit a 120-minute limit.
     timeout-minutes: 300
     env:
       LARCH_BACKEND: CUDA
@@ -165,9 +165,11 @@ jobs:
         run: cmake -S kernels -B build/cuda -G Ninja -DLARCH_BACKEND=CUDA -DCMAKE_BUILD_TYPE=RelWithDebInfo
       # Tests first: the workspace build unifies features (cuprum turns on larch-records/schema)
       # and relinks release\larch*, so the build after it leaves the -p binaries that ship.
-      # Not on a PR: ci.yml runs the same tests on the CPU reference there.
+      # Not on a PR: ci.yml runs the same tests on the CPU reference there. Not in a release either:
+      # the push to dev already ran them on this commit, and release.yml's draft job refuses a tag
+      # whose dev CI is not green.
       - name: test on the CPU reference (no GPU on the runner)
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && !inputs.release
         run: cargo test --release --workspace
       # A release builds the canonical archives instead (last steps); release.yml's audit runs these
       # checks on them.
@@ -286,9 +288,11 @@ jobs:
           curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       # Tests first, as on Windows: the build after them leaves the -p binaries that ship.
-      # Not on a PR: ci.yml runs the same tests on the CPU reference there.
+      # Not on a PR: ci.yml runs the same tests on the CPU reference there. Not in a release either:
+      # the push to dev already ran them on this commit, and release.yml's draft job refuses a tag
+      # whose dev CI is not green.
       - name: test on the CPU reference (no GPU on the runner)
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && !inputs.release
         run: cargo test --release --workspace
       # A release builds the canonical archives instead (below); release.yml's audit runs these
       # checks on them.

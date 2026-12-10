@@ -288,6 +288,9 @@ def build(args):
         if "apple" in target:
             env["MACOSX_DEPLOYMENT_TARGET"] = "26.0"
         env["CARGO_TARGET_DIR"] = str(Path(os.environ.get("CARGO_TARGET_DIR", ROOT.parent / ("target-release-" + flavour + "-" + target))).resolve())
+        # The CLI and the desktop app are two workspaces, so larch-sys builds twice; one kernel
+        # folder lets the second build reuse the first one's compiled kernels.
+        env["LARCH_KERNELS_BUILD_DIR"] = str(Path(env["CARGO_TARGET_DIR"]) / ("kernels-" + target))
         if "linux" in target:
             origin = "$ORIGIN"
             if flavour == "cuda":
@@ -424,6 +427,70 @@ def release_by_tag(tag, token):
         if found or len(releases) < 100:
             return found[0] if found else None
         page += 1
+
+
+# The push-to-dev workflows that test a release's commit, which release.yml builds without testing
+# again: the Rust tests on three platforms and the CPU kernel tests (ci), the Metal build and its
+# tests (macos), and the CUDA and HIP builds with their release-mode tests (backend-builds).
+DEV_CI = ("ci.yml", "macos.yml", "backend-builds.yml")
+# Paths a push to dev that changes nothing else does not run macos.yml or backend-builds.yml for:
+# their paths-ignore lists, the same docs ci.yml's scope step skips on a PR.
+DOCS_ONLY = re.compile(r"^([^/]+\.md|docs/.*|LICENSE|NOTICE|\.github/(ISSUE_TEMPLATE/.*|PULL_REQUEST_TEMPLATE\.md))$")
+
+
+class Pending(ValueError):
+    """A dev CI run of the tagged commit has not finished yet."""
+
+
+def dev_ci(version, token, call=None):
+    """Refuse a release whose tagged commit is not on dev or was not tested green there.
+
+    Each workflow in DEV_CI must have a successful push run on dev for the tag's commit. A workflow a
+    docs-only push skipped instead needs a successful run on an earlier dev commit from which only
+    docs changed. Returns one line per workflow saying which run vouches for it."""
+    call = call or api
+    tag = "v" + version
+    sha = call("commits/" + tag, token)["sha"]
+    if call(f"compare/{sha}...dev", token)["status"] not in ("ahead", "identical"):
+        raise ValueError(f"{tag} ({sha[:12]}) is not on dev: tag a commit of dev")
+    lines = []
+    for workflow in DEV_CI:
+        runs = call(f"actions/workflows/{workflow}/runs?branch=dev&event=push&head_sha={sha}&per_page=20", token)["workflow_runs"]
+        if runs:
+            run = max(runs, key=lambda r: r["run_number"])
+            if run["status"] != "completed":
+                raise Pending(f"{workflow} is still running on {sha[:12]} ({run['html_url']}): when it is green, "
+                              f"run release.yml again with tag={tag} from=draft")
+            if run["conclusion"] != "success":
+                raise ValueError(f"{workflow} is {run['conclusion']} on {sha[:12]} ({run['html_url']}): fix dev and tag again")
+            lines.append(f"{workflow}: {run['html_url']}")
+            continue
+        # No run on this commit: its push changed only docs. Find the newest green run on an
+        # ancestor from which only docs changed.
+        for run in call(f"actions/workflows/{workflow}/runs?branch=dev&event=push&status=success&per_page=30", token)["workflow_runs"]:
+            diff = call(f"compare/{run['head_sha']}...{sha}", token)
+            if diff["status"] in ("ahead", "identical") and len(diff.get("files", [])) < 300 and \
+                    all(DOCS_ONLY.match(f["filename"]) and DOCS_ONLY.match(f.get("previous_filename", f["filename"])) for f in diff.get("files", [])):
+                lines.append(f"{workflow}: {run['html_url']} (only docs changed since {run['head_sha'][:12]})")
+                break
+        else:
+            raise ValueError(f"{workflow} has no green push run on dev for {sha[:12]}: run it on dev or wait for it, "
+                             f"then run release.yml again with tag={tag} from=draft")
+    return lines
+
+
+def wait_dev_ci(version, token, minutes, call=None, sleep=time.sleep):
+    """dev_ci, waiting up to `minutes` for runs of the tagged commit that are still going: a tag pushed
+    right after its merge reaches the draft before the slowest dev build is done."""
+    deadline = time.monotonic() + minutes * 60
+    while True:
+        try:
+            return dev_ci(version, token, call)
+        except Pending as pending:
+            if time.monotonic() >= deadline:
+                raise
+            print(str(pending).split(":")[0] + "; checking again in 2 minutes", flush=True)
+            sleep(120)
 
 
 def upload(release, path, token):
@@ -808,6 +875,7 @@ def main():
     parser.add_argument("--open-draft", action="store_true")
     parser.add_argument("--stage", type=Path, nargs="+")
     parser.add_argument("--unstage", action="store_true")
+    parser.add_argument("--dev-ci", type=int, metavar="MINUTES", help="refuse unless dev CI passed on the tag's commit, waiting this long for runs still going")
     args = parser.parse_args()
     if not valid_version(args.version) or not re.fullmatch(r"[A-Za-z0-9_-]+", args.channel):
         parser.error("invalid version or channel")
@@ -819,6 +887,9 @@ def main():
         build(args)
     elif args.runtimes:
         runtimes(args)
+    elif args.dev_ci is not None:
+        for line in wait_dev_ci(args.version, os.environ["RELEASES_WRITE"], args.dev_ci):
+            print(line)
     elif args.open_draft:
         open_draft(args.version, os.environ["RELEASES_WRITE"], fresh=True)
     elif args.stage:

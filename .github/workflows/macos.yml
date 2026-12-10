@@ -5,7 +5,9 @@ name: macos
 # release (RELEASING.md). On a PR, ci.yml's macOS job runs the Rust tests (CPU backend), so this
 # job builds and lints the Metal backend and runs the kernel tests only when kernels/ changes; a
 # push to dev runs everything here. A PR or push that changes only docs (the list ci.yml's scope
-# step uses) runs nothing here: this is not a required check.
+# step uses) runs nothing here: this is not a required check. A release (release.yml) runs only the
+# package job without its tests: the push to dev already ran them on the same commit, and the
+# release's draft job refuses a tag whose dev CI is not green.
 on:
   pull_request:
     branches: [dev]
@@ -46,6 +48,7 @@ permissions:
 jobs:
   # Architecture 14: build Metal + test on the CPU reference. The GPU contract (15) runs by hand.
   check:
+    if: ${{ !inputs.release }}
     # Xcode 26: the kernels build with -std=metal4.0 (kernels/metal.cmake).
     runs-on: macos-26
     # A release has its own group and is never cancelled, and never cancels a PR or manual run.
@@ -123,8 +126,9 @@ jobs:
     runs-on: macos-26
     needs: check
     # Under workflow_call, github.event_name and github.workflow are the caller's: a dispatched
-    # caller passing release: false packages nothing.
-    if: inputs.release || (github.event_name == 'workflow_dispatch' && github.workflow == 'macos')
+    # caller passing release: false packages nothing. A release skips `check`, so this job runs
+    # when check succeeded or was skipped.
+    if: ${{ !failure() && !cancelled() && (inputs.release || (github.event_name == 'workflow_dispatch' && github.workflow == 'macos')) }}
     concurrency:
       group: macos-package-${{ github.ref }}${{ inputs.release && '-release' || '' }}
       cancel-in-progress: ${{ !inputs.release }}
@@ -147,8 +151,10 @@ jobs:
         run: xcrun -sdk macosx metal --version || xcodebuild -downloadComponent MetalToolchain
       - run: rustup toolchain install  # the channel in rust-toolchain.toml
       # Tests first: the workspace build unifies features and relinks release/larch*, so the
-      # build after it leaves the -p binaries that ship.
+      # build after it leaves the -p binaries that ship. A release builds its archives in their own
+      # target folder and does not test (see the top of this file).
       - run: cargo test --locked --release --workspace
+        if: ${{ !inputs.release }}
       - run: cargo build --locked --release -p larch -p larch-agent
         if: ${{ !inputs.release }}
       # Loose files, as the Windows and Linux packages hold; no ._* AppleDouble files.

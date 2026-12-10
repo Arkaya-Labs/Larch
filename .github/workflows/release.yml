@@ -15,7 +15,9 @@ on:
         default: build
 # Every job runs on a GitHub-hosted runner and hands files on as assets of this repository's
 # draft release, written with the workflow's own token: a job that stages needs contents: write.
-# GPU tests and parity are release gates run by hand (RELEASING.md), not here.
+# GPU tests and parity are release gates run by hand (RELEASING.md), not here. Nor are the tests:
+# the push to dev ran ci, macos and backend-builds on the tagged commit, and the draft job refuses
+# the release unless those runs are green, so the builds below only build.
 permissions:
   contents: read
 concurrency:
@@ -302,6 +304,8 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      # The dev CI gate reads the workflow runs of the tagged commit.
+      actions: read
       # The build provenance step below signs with this run's OIDC identity and stores the result.
       id-token: write
       attestations: write
@@ -310,6 +314,15 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/release-tools
+      # Last, so the builds overlap with the dev CI of a tag pushed right after its merge; a dev run
+      # still going is waited for (a dev backend-builds run takes about 3 hours). If the wait runs out,
+      # the error names the command that resumes from this job.
+      - name: Require green dev CI on the tagged commit
+        timeout-minutes: 200
+        env:
+          RELEASES_WRITE: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: python scripts/release-manifest.py --version "$VERSION" --dev-ci 180
       - name: Fetch the staged files from the draft release
         shell: bash
         env:
