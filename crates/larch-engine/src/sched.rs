@@ -3444,12 +3444,15 @@ impl Scheduler {
 
     /// Whether a cut save may be a row snapshot ([`Self::snapshots`]): a slot can hold it, the
     /// kept one, a free one past the `own` a start takes, or a parked state's that moves to host
-    /// memory. At 16 conversations on 4 seats (SP3b, 10 Dec) every slot was running or parked, so a
-    /// test of free slots alone never let one run.
+    /// memory, where one state fits [`Self::spill_bytes`] at all ([`Self::spill_room`]). At 16
+    /// conversations on 4 seats (SP3b, 10 Dec) every slot was running or parked, so a test of
+    /// free slots alone never let one run.
     fn cut_room(&self, own: usize) -> bool {
         self.cut_slot.is_some()
             || self.free_slots.len() > own
-            || (self.state_size > 0 && self.parked.values().any(|p| p.state.is_some()))
+            || (self.state_size > 0
+                && self.state_size <= self.spill_bytes
+                && self.parked.values().any(|p| p.state.is_some()))
     }
 
     /// The slot of the newest running snapshot, for a start that finds every other slot a running
