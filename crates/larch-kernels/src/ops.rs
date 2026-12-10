@@ -493,6 +493,32 @@ pub fn fused_moe_gate_up(
     check(unsafe { sys::larch_fused_moe_gate_up(s.raw, &g, &u, &x, &i, &o) })
 }
 
+/// [`fused_moe_gate_up`], then the shared expert's activation of the same `x` into `shared` = (gate, up,
+/// activation f16 `[rows, shared ffn]`): [`mmvq`] of its gate and of its up, then [`silu_mul`], in one call
+/// (`larch_fused_moe_gate_up_shared`, ABI 16). The backend may compute the shared expert's sums in the routed
+/// experts' pass, so not [`mmvq`]'s bytes (fast checks). `Unsupported` where the backend lacks it or the shapes;
+/// the caller then runs [`fused_moe_gate_up`] and the shared expert's ops.
+pub fn fused_moe_gate_up_shared(
+    s: &Stream,
+    gate: &Tensor,
+    up: &Tensor,
+    x: &Tensor,
+    ids: &Tensor,
+    out: &Tensor,
+    [sg, su, sa]: [&Tensor; 3],
+) -> Result<(), KError> {
+    let (g, u, x, i, o) = (
+        on(s, gate)?,
+        on(s, up)?,
+        on(s, x)?,
+        on(s, ids)?,
+        written(s, out)?,
+    );
+    let (sg, su, sa) = (on(s, sg)?, on(s, su)?, written(s, sa)?);
+    // SAFETY: see the module docs.
+    check(unsafe { sys::larch_fused_moe_gate_up_shared(s.raw, &g, &u, &x, &i, &o, &sg, &su, &sa) })
+}
+
 /// The shared expert's down projection of `shared` = (weight, activation, f16 `[rows, 1]` gate), when given, gated
 /// and added to the f32 residual `x`, then the routed experts' weighted down projection of `act` added to it, in
 /// one call (`larch_fused_moe_down`): [`mmvq`], [`sigmoid_mul`] and [`add`], then [`mmvq_id`] and [`add`]. Without
@@ -528,8 +554,44 @@ pub fn fused_moe_in(
     eps: f32,
     h: &Tensor,
     router: &Tensor,
-    [logits, ids, weights]: [&Tensor; 3],
+    out: [&Tensor; 3],
     shared: Option<[&Tensor; 5]>,
+) -> Result<(), KError> {
+    let shared = shared.map(|[g, u, a, gi, go]| [Some(g), Some(u), Some(a), Some(gi), Some(go)]);
+    moe_in(s, norm, eps, h, router, out, shared)
+}
+
+/// [`fused_moe_in`] with the shared expert's gate input alone, `shared_gate` = (gate input, gate): ABI 16, its gate
+/// and up then running in [`fused_moe_gate_up_shared`].
+pub fn fused_moe_in_gate_input(
+    s: &Stream,
+    norm: Option<(&Tensor, &Tensor)>,
+    eps: f32,
+    h: &Tensor,
+    router: &Tensor,
+    out: [&Tensor; 3],
+    [gi, go]: [&Tensor; 2],
+) -> Result<(), KError> {
+    moe_in(
+        s,
+        norm,
+        eps,
+        h,
+        router,
+        out,
+        Some([None, None, None, Some(gi), Some(go)]),
+    )
+}
+
+/// `larch_fused_moe_in` with each shared argument given or null.
+fn moe_in(
+    s: &Stream,
+    norm: Option<(&Tensor, &Tensor)>,
+    eps: f32,
+    h: &Tensor,
+    router: &Tensor,
+    [logits, ids, weights]: [&Tensor; 3],
+    shared: Option<[Option<&Tensor>; 5]>,
 ) -> Result<(), KError> {
     let xn = norm
         .map(|(x, n)| Ok::<_, KError>([on(s, x)?, on(s, n)?]))
@@ -544,18 +606,18 @@ pub fn fused_moe_in(
         written(s, ids)?,
         written(s, weights)?,
     );
+    let read = |t: Option<&Tensor>| t.map(|t| on(s, t)).transpose();
+    let write = |t: Option<&Tensor>| t.map(|t| written(s, t)).transpose();
     let sh = shared
         .map(|[g, u, a, gi, go]| {
-            Ok::<_, KError>([
-                on(s, g)?,
-                on(s, u)?,
-                written(s, a)?,
-                on(s, gi)?,
-                written(s, go)?,
-            ])
+            Ok::<_, KError>([read(g)?, read(u)?, write(a)?, read(gi)?, write(go)?])
         })
         .transpose()?;
-    let p = |k: usize| sh.as_ref().map_or(std::ptr::null(), |t| &t[k] as *const _);
+    let p = |k: usize| {
+        sh.as_ref()
+            .and_then(|t| t[k].as_ref())
+            .map_or(std::ptr::null(), |t| t as *const _)
+    };
     let q = |k: usize| xn.as_ref().map_or(std::ptr::null(), |t| &t[k] as *const _);
     // SAFETY: see the module docs.
     check(unsafe {

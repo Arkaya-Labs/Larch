@@ -393,6 +393,13 @@ static const std::vector<op> OPS = with_bad_pools({
      [](larch_stream* s, const larch_tensor* const* t) {
        return lacking(larch_fused_moe_gate_up(s, t[0], t[1], t[2], t[3], t[4]));
      }},
+    // ABI 16: with a shared expert of 2 on the same x.
+    {"fused_moe_gate_up_shared",
+     {{{4, 256}, QUANT}, {{4, 256}, QUANT}, {{1, 256}, F16}, {{1, 2}, I32, 1}, {{1, 2, 2}, F16}, {{2, 256}, QUANT},
+      {{2, 256}, QUANT}, {{1, 2}, F16}},
+     [](larch_stream* s, const larch_tensor* const* t) {
+       return lacking(larch_fused_moe_gate_up_shared(s, t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]));
+     }},
     // Without the shared expert, x may be f16 (ABI 6): written, not added.
     {"fused_moe_down", {{{4, 256}, QUANT}, {{1, 2, 256}, F16}, {{1, 2}, I32, 1}, {{1, 2}, F32}, {{1, 2}, F32 | F16}},
      [](larch_stream* s, const larch_tensor* const* t) {
@@ -431,6 +438,14 @@ static const std::vector<op> OPS = with_bad_pools({
      [](larch_stream* s, const larch_tensor* const* t) {
        return lacking(larch_fused_moe_in(s, t[0], t[1], 1e-6f, t[2], t[3], t[4], t[5], t[6], t[7], t[8], t[9],
                                           t[10], t[11]));
+     }},
+    // ABI 16: the shared expert's gate input alone.
+    {"fused_moe_in, shared gate input alone",
+     {{{1, 256}, F32}, {{256}, F32}, {{1, 256}, F16}, {{2, 256}, F16}, {{1, 2}, F32}, {{1, 1}, I32}, {{1, 1}, F32},
+      {{1, 256}, F16}, {{1, 1}, F16}},
+     [](larch_stream* s, const larch_tensor* const* t) {
+       return lacking(larch_fused_moe_in(s, t[0], t[1], 1e-6f, t[2], t[3], t[4], t[5], t[6], nullptr, nullptr,
+                                          nullptr, t[7], t[8]));
      }},
     // x [1, 256]: channels 2, z 2, 1 v head; alpha and beta quantized or f16.
     {"fused_gdn_in",

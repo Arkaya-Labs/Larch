@@ -368,6 +368,18 @@ struct fused_gate_up_checked {
 fused_gate_up_checked check_fused_moe_gate_up(const sizer&, const larch_tensor* gate_w, const larch_tensor* up_w,
                                               const larch_tensor* x, const larch_tensor* ids,
                                               const larch_tensor* out);
+// ABI 16's larch_fused_moe_gate_up_shared: the routed pass's checks, then the shared expert's gate and up (mmvq of x
+// into shared_act's shape).
+struct fused_gate_up_shared_checked {
+  fused_gate_up_checked routed;
+  matmul_checked shared_gate, shared_up;
+};
+fused_gate_up_shared_checked check_fused_moe_gate_up_shared(const sizer&, const larch_tensor* gate_w,
+                                                            const larch_tensor* up_w, const larch_tensor* x,
+                                                            const larch_tensor* ids, const larch_tensor* out,
+                                                            const larch_tensor* shared_gate_w,
+                                                            const larch_tensor* shared_up_w,
+                                                            const larch_tensor* shared_act);
 // shared.b_t is null without a shared expert; the down and shared steps are checked against x as their out.
 struct fused_down_checked {
   matmul_checked shared;
@@ -452,6 +464,9 @@ larch_status fused_gdn(larch_stream*, const larch_tensor*, const larch_tensor*, 
                         const larch_tensor*, const larch_tensor*, const larch_tensor*, const larch_tensor*);
 larch_status fused_moe_gate_up(larch_stream*, const larch_tensor*, const larch_tensor*, const larch_tensor*,
                                 const larch_tensor*, const larch_tensor*);
+larch_status fused_moe_gate_up_shared(larch_stream*, const larch_tensor*, const larch_tensor*, const larch_tensor*,
+                                       const larch_tensor*, const larch_tensor*, const larch_tensor*,
+                                       const larch_tensor*, const larch_tensor*);
 larch_status fused_moe_down(larch_stream*, const larch_tensor*, const larch_tensor*, const larch_tensor*,
                              const larch_tensor*, const larch_tensor*, const larch_tensor*, const larch_tensor*,
                              const larch_tensor*);

@@ -442,30 +442,46 @@ kernel void vv_pl_moe_gather(device const uchar *x [[buffer(0)]], device const p
 // grouped rows. Output: vv_silu_mul's expression of the f16 gate and up sums, each route's at its route's row (out_rs
 // apart), so out is [rows, slots, n] as larch_fused_moe_gate_up's, and with args.keep the same half at its grouped row
 // of kept (n halves a row), the down pass's grouped input. Tiles of 0 rows store nothing.
-// Tiles of up to Rows routes. Grid (n / 32, tiles), 64 Partitions threads. Bindings: grouped x (k halves a row, Rows -
-// 1 rows past the last readable), gate weights, up weights, tiles, grouped routes, out, kept, args. vv_pl_moe_st_gu_k* (8
+// Tiles of up to Rows routes. Grid (n / 32, tiles + sh_tiles), 64 Partitions threads. Bindings: grouped x (k halves a
+// row, Rows - 1 rows past the last readable), gate weights, up weights, tiles, grouped routes, out, kept, then the
+// shared expert's four (below), args. vv_pl_moe_st_gu_k* (8
 // rows) and vv_pl_moe_st_gu_m<Rows>_k*: the weights in planes; vv_nat_moe_st_gu_k* (8 rows): the GGUF rows,
-// args.plane1 and up_plane1 their row bytes.
+// args.plane1 and up_plane1 their row bytes. args.sh_tiles more tiles (planes only) run the shared expert on the
+// shared x (binding 7) by its gate and up (8, 9) into the shared out (10), args at 11: pl_moe_args' sh_* note.
 template <template <class> class Col, ushort Rows, ushort Partitions>
 kernel void vv_pl_moe_st_gu(device half *x [[buffer(0)]], device const uchar *gw [[buffer(1)]],
                             device const uchar *uw [[buffer(2)]], device const pl_moe_tile *tiles [[buffer(3)]],
                             device const uint *routes [[buffer(4)]], device uchar *out [[buffer(5)]],
-                            device half *kept [[buffer(6)]], constant pl_moe_args &p [[buffer(7)]],
+                            device half *kept [[buffer(6)]], device half *sx [[buffer(7)]],
+                            device const uchar *sgw [[buffer(8)]], device const uchar *suw [[buffer(9)]],
+                            device uchar *sout [[buffer(10)]], constant pl_moe_args &p [[buffer(11)]],
                             uint2 group [[threadgroup_position_in_grid]],
                             uint simd_group [[simdgroup_index_in_threadgroup]],
                             uint lane [[thread_index_in_simdgroup]]) {
   threadgroup half stage[2 * Partitions * PL_ST_STAGE(Rows)];
   threadgroup half gate[Rows][PL_ST_COLS];
-  if (group.y >= p.tiles) return;
-  const pl_moe_tile tile = tiles[group.y];
+  if (group.y >= p.tiles + p.sh_tiles) return;
+  const bool sh = group.y >= p.tiles;  // a shared expert tile: its rows of sx, in place
+  pl_moe_tile tile;
+  if (sh) {
+    const uint at = (group.y - p.tiles) * Rows;
+    tile = pl_moe_tile{0u, at, min(uint(Rows), p.sh_rows - at), 0u};
+  } else {
+    tile = tiles[group.y];
+  }
   if (tile.rows == 0) return;
   const uint up = simd_group % 2, partition = simd_group / 2, K = p.k, groups = K / 32;
   const uint first = pl_partition_first(groups, partition, Partitions),
              last = pl_partition_first(groups, partition + 1, Partitions);
   const uint origin = group.x * PL_ST_COLS;
-  pl_st_sums<Col, Rows>(p.fmt, tile, x + ulong(tile.first) * K, K, up ? uw : gw, up ? p.up_plane1 : p.plane1,
-                        up ? p.up_meta : p.meta, p.n, origin, first, last,
-                        stage + simd_group * PL_ST_STAGE(Rows), lane);
+  if (sh)
+    pl_st_sums<Col, Rows>(p.sh_fmt, tile, sx + ulong(tile.first) * K, K, up ? suw : sgw,
+                          up ? p.sh_up_plane1 : p.sh_plane1, up ? p.sh_up_meta : p.sh_meta, p.n, origin, first, last,
+                          stage + simd_group * PL_ST_STAGE(Rows), lane);
+  else
+    pl_st_sums<Col, Rows>(p.fmt, tile, x + ulong(tile.first) * K, K, up ? uw : gw, up ? p.up_plane1 : p.plane1,
+                          up ? p.up_meta : p.meta, p.n, origin, first, last,
+                          stage + simd_group * PL_ST_STAGE(Rows), lane);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (partition == 0 && !up)
     for (uint r = 0; r < tile.rows; ++r) gate[r][lane] = half(pl_st_total<Rows, Partitions>(stage, 0, r, lane));
@@ -473,8 +489,12 @@ kernel void vv_pl_moe_st_gu(device half *x [[buffer(0)]], device const uchar *gw
   if (partition != 0 || !up) return;
   for (uint r = 0; r < tile.rows; ++r) {
     const float g = float(gate[r][lane]), u = float(half(pl_st_total<Rows, Partitions>(stage, 1, r, lane)));
-    device half *o = (device half *)(out + ulong(routes[tile.first + r]) * p.out_rs);
     const half v = half(g / (1.0f + exp(-g)) * u);
+    if (sh) {
+      ((device half *)(sout + ulong(tile.first + r) * p.sh_out_rs))[origin + lane] = v;
+      continue;
+    }
+    device half *o = (device half *)(out + ulong(routes[tile.first + r]) * p.out_rs);
     o[origin + lane] = v;
     if (p.keep) kept[ulong(tile.first + r) * p.n + origin + lane] = v;
   }
@@ -483,31 +503,49 @@ kernel void vv_pl_moe_st_gu(device half *x [[buffer(0)]], device const uchar *gw
 // The down pass (moe_expert_gguf_down): threadgroup (x, y) computes 64 columns of tile y, two simdgroups of 32
 // columns (and their K partitions) over the tile's grouped activation rows. Output: each route's unweighted f32 sums
 // at its route's row (out_rs apart), which vv_moe_reduce adds by weight in slot order. Tiles of 0 rows store nothing.
-// Tiles of up to Rows routes. Grid (n / 64, tiles), 64 Partitions threads. Bindings: grouped x (k halves a row, Rows -
-// 1 rows past the last readable), weights, tiles, grouped routes, out, args. vv_pl_moe_st_down_k* (8 rows) and
+// Tiles of up to Rows routes. Grid (n / 64, tiles + sh_tiles), 64 Partitions threads. Bindings: grouped x (k halves a
+// row, Rows - 1 rows past the last readable), weights, tiles, grouped routes, out, the shared expert's two (below),
+// args. vv_pl_moe_st_down_k* (8 rows) and
 // vv_pl_moe_st_down_m<Rows>_k*: the weights in planes; vv_nat_moe_st_down_k* (8 rows): the GGUF rows, args.plane1
-// their row bytes.
+// their row bytes. args.sh_tiles more tiles (planes only) run the shared expert's down on the shared x (binding 5) by
+// its weights (6), f32 sums into out from args.sh_out_at, args at 7: pl_moe_args' sh_* note.
 template <template <class> class Col, ushort Rows, ushort Partitions>
 kernel void vv_pl_moe_st_down(device half *x [[buffer(0)]], device const uchar *w [[buffer(1)]],
                               device const pl_moe_tile *tiles [[buffer(2)]], device const uint *routes [[buffer(3)]],
-                              device uchar *out [[buffer(4)]], constant pl_moe_args &p [[buffer(5)]],
+                              device uchar *out [[buffer(4)]], device half *sx [[buffer(5)]],
+                              device const uchar *sw [[buffer(6)]], constant pl_moe_args &p [[buffer(7)]],
                               uint2 group [[threadgroup_position_in_grid]],
                               uint simd_group [[simdgroup_index_in_threadgroup]],
                               uint lane [[thread_index_in_simdgroup]]) {
   threadgroup half stage[2 * Partitions * PL_ST_STAGE(Rows)];
-  if (group.y >= p.tiles) return;
-  const pl_moe_tile tile = tiles[group.y];
+  if (group.y >= p.tiles + p.sh_tiles) return;
+  const bool sh = group.y >= p.tiles;  // a shared expert tile: its rows of sx, in place
+  pl_moe_tile tile;
+  if (sh) {
+    const uint at = (group.y - p.tiles) * Rows;
+    tile = pl_moe_tile{0u, at, min(uint(Rows), p.sh_rows - at), 0u};
+  } else {
+    tile = tiles[group.y];
+  }
   if (tile.rows == 0) return;
   const uint half_index = simd_group % 2, partition = simd_group / 2, K = p.k, groups = K / 32;
   const uint first = pl_partition_first(groups, partition, Partitions),
              last = pl_partition_first(groups, partition + 1, Partitions);
   const uint origin = group.x * 2 * PL_ST_COLS + half_index * PL_ST_COLS;
-  pl_st_sums<Col, Rows>(p.fmt, tile, x + ulong(tile.first) * K, K, w, p.plane1, p.meta, p.n, origin, first, last,
-                        stage + simd_group * PL_ST_STAGE(Rows), lane);
+  if (sh)
+    pl_st_sums<Col, Rows>(p.sh_fmt, tile, sx + ulong(tile.first) * K, K, sw, p.sh_plane1, p.sh_meta, p.n, origin,
+                          first, last, stage + simd_group * PL_ST_STAGE(Rows), lane);
+  else
+    pl_st_sums<Col, Rows>(p.fmt, tile, x + ulong(tile.first) * K, K, w, p.plane1, p.meta, p.n, origin, first, last,
+                          stage + simd_group * PL_ST_STAGE(Rows), lane);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (partition != 0) return;
   for (uint r = 0; r < tile.rows; ++r) {
     const float v = pl_st_total<Rows, Partitions>(stage, half_index, r, lane);
+    if (sh) {
+      ((device float *)(out + p.sh_out_at + ulong(tile.first + r) * p.n * 4))[origin + lane] = v;
+      continue;
+    }
     device uchar *o = out + ulong(routes[tile.first + r]) * p.out_rs;
     if (p.weighted == 2) ((device half *)o)[origin + lane] = half(v);
     else ((device float *)o)[origin + lane] = v;

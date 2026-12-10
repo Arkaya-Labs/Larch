@@ -129,6 +129,13 @@ struct pl_moe_args {
   // gate/up only: 1 also stores each route's activation at its grouped row of the kept binding (n halves a row), the
   // rows the down pass reads where it skips its own gather (backend.mm's LARCH_METAL_MOE_KEEP); 0 stores none there.
   pl_u32 keep, keep_pad;
+  // LARCH_METAL_MOE_SHARED (backend.mm): sh_tiles more tiles past the routed grid's `tiles` run the shared expert, a
+  // tile its Rows rows from row (tile - tiles) Rows of sh_rows rows of the shared x binding (k halves a row, read in
+  // place), on its weights in planes of format sh_fmt (n rows: sh_plane1, sh_meta and, gate/up, sh_up_plane1 and
+  // sh_up_meta their pl_layout offsets). gate/up: its activation to the shared out binding, sh_out_rs bytes a row;
+  // down: its f32 sums to out from byte sh_out_at, n floats a row. 0 tiles: none (every other binding unread).
+  pl_u32 sh_tiles, sh_rows, sh_fmt, sh_pad;
+  pl_u64 sh_plane1, sh_meta, sh_up_plane1, sh_up_meta, sh_out_rs, sh_out_at;
 };
 
 // The native-GGUF expert passes (planes_staged.metal vv_nat_moe_*) take pl_moe_args with plane1 = the gate (or down)

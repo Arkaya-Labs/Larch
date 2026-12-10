@@ -25,6 +25,7 @@ struct moe_tail_args {
 };
 /// vv_moe_down_tail_reduce (LARCH_METAL_MOE_TAIL_REDUCE): moe_tail_args' tail with the routed sum vv_moe_reduce's
 /// sum of the down pass's f32 sums (f32 [rows * slots, n]) by wt (f32 [rows, slots], wt_rs apart), rounded to f16.
+/// shared: 0 none, 1 the shared expert's f16 output (sh), 2 its f32 sums (sh, LARCH_METAL_MOE_SHARED).
 struct moe_tail_reduce_args {
   u64 x_rs, sh_rs, gate_rs, wt_rs;
   u32 shared, n, slots, pad;

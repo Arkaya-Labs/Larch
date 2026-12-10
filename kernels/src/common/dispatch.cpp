@@ -582,6 +582,20 @@ larch_status larch_fused_moe_gate_up(larch_stream* s, const larch_tensor* gate_w
   VV_FORWARD(s, fused_moe_gate_up, s, gate_w, up_w, x_f16, ids_i32, out);
 }
 
+larch_status larch_fused_moe_gate_up_shared(larch_stream* s, const larch_tensor* gate_w, const larch_tensor* up_w,
+                                              const larch_tensor* x_f16, const larch_tensor* ids_i32,
+                                              const larch_tensor* out, const larch_tensor* shared_gate_w,
+                                              const larch_tensor* shared_up_w, const larch_tensor* shared_act_f16) {
+  if (const char* why =
+          lacks(s, s && s->ops->fused_moe_gate_up_shared, {shared_gate_w, shared_up_w}, nullptr, {gate_w, up_w}))
+    return unsupported("fused_moe_gate_up_shared", s, why, [&](const cpu::sizer& b) {
+      cpu::check_fused_moe_gate_up_shared(b, gate_w, up_w, x_f16, ids_i32, out, shared_gate_w, shared_up_w,
+                                          shared_act_f16);
+    });
+  VV_FORWARD(s, fused_moe_gate_up_shared, s, gate_w, up_w, x_f16, ids_i32, out, shared_gate_w, shared_up_w,
+             shared_act_f16);
+}
+
 larch_status larch_fused_moe_down(larch_stream* s, const larch_tensor* down_w, const larch_tensor* act_f16,
                                     const larch_tensor* ids_i32, const larch_tensor* weights_f32,
                                     const larch_tensor* shared_w_or_null, const larch_tensor* shared_act_or_null,

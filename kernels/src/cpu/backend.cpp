@@ -424,6 +424,7 @@ static constexpr vv_ops table = {
     .attn_full = cpu::attn_full,
     .rope_multi = cpu::rope_multi,
     .fused_moe_gate_up = cpu::fused_moe_gate_up,
+    .fused_moe_gate_up_shared = cpu::fused_moe_gate_up_shared,
     .fused_moe_down = cpu::fused_moe_down,
     .fused_moe_in = cpu::fused_moe_in,
     .fused_gdn_in = cpu::fused_gdn_in,

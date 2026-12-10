@@ -132,6 +132,10 @@ struct Fused {
     /// `moe` from `FUSED_ID_ROWS` rows (prompt steps) on Apple10 Metal, the shared expert as its ops beside it, so
     /// a prompt chunk's routed experts group once for gate, up and down and their down adds in the tail.
     moe_prompt: bool,
+    /// A check step's shared expert inside the routed experts' passes (larch.h ABI 16:
+    /// `fused_moe_gate_up_shared`, with `fused_moe_in` taking its gate input alone), on Metal
+    /// ([`Transformer::moe_shared_inside`]).
+    moe_shared: bool,
 }
 const FUSED: Fused = Fused {
     moe: true,
@@ -142,6 +146,7 @@ const FUSED: Fused = Fused {
     gdn: false,
     moe_wide: false,
     moe_prompt: false,
+    moe_shared: false,
 };
 /// Metal's fused entries on by default: attn_in, proj_add, gdn, moe_in and gdn_in, each the sequence's bytes
 /// (kernels/tests/fused.cpp) in fewer dispatches (attn_in drops the gated split's two selector gemms; proj_add the
@@ -169,6 +174,7 @@ const NO_FUSED: Fused = Fused {
     gdn: false,
     moe_wide: false,
     moe_prompt: false,
+    moe_shared: false,
 };
 
 /// What the MoE block's inputs leave for its experts: the route's ids and weights, and the shared expert's down
@@ -238,6 +244,9 @@ fn fused_defaults(backend: Backend, arch_code: u32) -> Fused {
             // layer (q36 ~216-row steps: 290 a step, 15.8 ms, M5 10 Dec); fused, 2, with KEEP and TAIL_REDUCE.
             // LARCH_METAL_FUSED_MOE_PROMPT=0 keeps the sequence there.
             moe_prompt: !std::env::var("LARCH_METAL_FUSED_MOE_PROMPT").is_ok_and(|v| v == "0"),
+            // A check step's shared expert as more tiles of the routed passes (Splash's moe.metal): 2 dispatches
+            // fewer a MoE layer. LARCH_METAL_MOE_SHARED=0 (the backend's switch too) keeps its own ops.
+            moe_shared: !std::env::var("LARCH_METAL_MOE_SHARED").is_ok_and(|v| v == "0"),
             ..METAL_FUSED
         },
         _ => NO_FUSED,
@@ -3814,7 +3823,9 @@ impl Transformer {
 
     /// The MoE block's inputs through `fused_moe_in`: the norm of the residual `x` into `h` where `norm` = (x, its
     /// weight), else `h` as it is (Qwen 4's mix made it), the route, and the shared expert's activation (in t) and
-    /// gate ([`Transformer::shared_in`]) with its down weight; refused, the same through their ops.
+    /// gate ([`Transformer::shared_in`]) with its down weight; refused, the same through their ops. `inside`
+    /// ([`Transformer::moe_shared_inside`]): the shared expert's gate input alone, its activation left to
+    /// [`Transformer::fused_moe`].
     #[allow(clippy::too_many_arguments)]
     fn fused_moe_in(
         &self,
@@ -3825,6 +3836,7 @@ impl Transformer {
         router: W,
         host: bool,
         shared: Option<qwen35::Shared>,
+        inside: bool,
     ) -> Result<MoeIn<'_>, KError> {
         let rows = h.shape()[0];
         let [logits, ids, weights] = self.route_tensors(s, layer, host, rows)?;
@@ -3842,20 +3854,30 @@ impl Transformer {
             .transpose()?;
         let five = sh
             .as_ref()
+            .filter(|_| !inside)
             .map(|(_, act, sg, [g, u, i])| [g, u, act, i, sg]);
+        let two = sh
+            .as_ref()
+            .filter(|_| inside)
+            .map(|(_, _, sg, [_, _, i])| [i, sg]);
         let out = [&logits, &ids, &weights];
         let eps = self.cfg.rms_eps;
         let xn = norm.as_ref().map(|(x, w)| (*x, w));
-        match self.fused_call(true, || {
-            ops::fused_moe_in(s, xn, eps, h, &router_t, out, five)
+        match self.fused_call(true, || match two {
+            Some(two) => ops::fused_moe_in_gate_input(s, xn, eps, h, &router_t, out, two),
+            None => ops::fused_moe_in(s, xn, eps, h, &router_t, out, five),
         }) {
             Err(KError::Unsupported) => {
                 if let Some((x, w)) = &norm {
                     ops::rmsnorm(s, x, w, eps, h)?;
                 }
                 self.route(s, layer, router, host, h)?;
-                if let Some((sh, ..)) = &sh {
-                    self.shared_in(s, sh, h)?;
+                match &sh {
+                    Some((sh, _, sg, _)) if inside => self.linear(s, sh.gate_inp, None, h, sg)?,
+                    Some((sh, ..)) => {
+                        self.shared_in(s, sh, h)?;
+                    }
+                    None => {}
                 }
             }
             r => r?,
@@ -3920,7 +3942,8 @@ impl Transformer {
     /// `fused_moe_gate_up` and `fused_moe_down`.
     /// A fused call the backend refuses runs as its ops, whose scratch (gate, up, act and t) this path shares:
     /// the shared expert's activation waits in t, so a refused down writes gate. `None` where the block
-    /// cannot take this path ([`Transformer::moe_fusable`]).
+    /// cannot take this path ([`Transformer::moe_fusable`]). `inside`: `made` by `fused_moe_in` without the shared
+    /// expert's activation, which `fused_moe_gate_up_shared` makes beside the routed one.
     #[allow(clippy::too_many_arguments)]
     fn fused_moe(
         &self,
@@ -3932,6 +3955,7 @@ impl Transformer {
         h: &Tensor,
         x: &Tensor,
         made: Option<MoeIn>,
+        inside: bool,
     ) -> Result<(), KError> {
         let (rows, d) = (h.shape()[0], h.shape()[1]);
         let (ids, weights, sh) = match made {
@@ -3943,7 +3967,12 @@ impl Transformer {
             }
         };
         let ids = self.store_ids(s, layer, h, &ids)?;
-        let act = self.fused_act(s, [experts[0], experts[1]], h, &ids)?;
+        let act = match (shared.as_ref(), sh.as_ref()) {
+            (Some(shr), Some((_, sa, _))) if inside => {
+                self.fused_act_shared(s, [experts[0], experts[1]], shr, h, &ids, sa)?
+            }
+            _ => self.fused_act(s, [experts[0], experts[1]], h, &ids)?,
+        };
         let down = self.t(experts[2])?;
         let sd = sh.as_ref().map(|(w, a, g)| (self.t(*w), a, g));
         let sd = match sd {
@@ -3995,6 +4024,50 @@ impl Transformer {
             r => r?,
         }
         Ok(act)
+    }
+
+    /// [`Transformer::fused_act`] with the shared expert's activation of `h` into `shared_act` in the same call
+    /// (`fused_moe_gate_up_shared`); refused, its ops ([`Transformer::shared_act_in`]) then [`Transformer::fused_act`].
+    fn fused_act_shared(
+        &self,
+        s: &Stream,
+        [gate, up]: [W; 2],
+        sh: &qwen35::Shared,
+        h: &Tensor,
+        ids: &Tensor,
+        shared_act: &Tensor,
+    ) -> Result<Tensor<'_>, KError> {
+        let m = self.moe.ok_or(KError::InvalidArg)?;
+        let (rows, k, ef) = (h.shape()[0], i64::from(m.used), i64::from(m.ffn));
+        let act = Tensor::new(&self.sc.act, 0, DType::F16, &[rows, k, ef])?;
+        let (g, u) = (self.t(gate)?, self.t(up)?);
+        let (sg, su) = (self.t(sh.gate)?, self.t(sh.up)?);
+        match self.fused_call(true, || {
+            ops::fused_moe_gate_up_shared(s, &g, &u, h, ids, &act, [&sg, &su, shared_act])
+        }) {
+            Err(KError::Unsupported) => {
+                self.shared_act_in(s, sh, h)?;
+                self.fused_act(s, [gate, up], h, ids)
+            }
+            r => r.map(|()| act),
+        }
+    }
+
+    /// Whether a MoE block at `rows` rows runs its shared expert inside the routed experts' passes
+    /// ([`Fused::moe_shared`]): from 3 rows (the staged passes) to mmvq's rows, where `fused_moe_in` and the fused
+    /// path both run. The backend may still refuse (shapes, LARCH_METAL_MOE_SHARED=0): its ops then run.
+    fn moe_shared_inside(
+        &self,
+        layer: usize,
+        host: bool,
+        shared: Option<&qwen35::Shared>,
+        rows: i64,
+    ) -> bool {
+        shared.is_some()
+            && self.fused_on.moe_shared
+            && (3..=MMVQ_SLICE_ROWS).contains(&rows)
+            && self.moe_in_fusable(layer, shared, rows)
+            && self.moe_fusable(layer, host, shared, rows)
     }
 
     /// The shared expert's down projection of its activation (in t) through the scratch gate, times its gate, added
@@ -5109,7 +5182,17 @@ impl Transformer {
                 shared,
                 ..
             } if self.moe_in_fusable(i, shared.as_ref(), rows) => {
-                Some(self.fused_moe_in(s, i, Some((&x, l.ffn_norm)), h, router, host, shared)?)
+                let inside = self.moe_shared_inside(i, host, shared.as_ref(), rows);
+                Some(self.fused_moe_in(
+                    s,
+                    i,
+                    Some((&x, l.ffn_norm)),
+                    h,
+                    router,
+                    host,
+                    shared,
+                    inside,
+                )?)
             }
             _ => {
                 ops::rmsnorm(s, &x, &w(l.ffn_norm)?, eps, h)?;
@@ -5133,7 +5216,9 @@ impl Transformer {
                 cold: None,
                 ..
             } if self.moe_fusable(i, host, shared.as_ref(), rows) => {
-                return self.fused_moe(s, i, router, [gate, up, down], shared, h, &x, made);
+                let inside =
+                    made.is_some() && self.moe_shared_inside(i, host, shared.as_ref(), rows);
+                return self.fused_moe(s, i, router, [gate, up, down], shared, h, &x, made, inside);
             }
             Ffn::Moe {
                 router,
@@ -6159,6 +6244,10 @@ mod tests {
         }
         for backend in [Backend::Cpu, Backend::Hip, Backend::Cuda] {
             assert!(!fused_defaults(backend, 120).moe_prompt, "{backend:?}");
+            assert!(!fused_defaults(backend, 120).moe_shared, "{backend:?}");
+        }
+        if std::env::var_os("LARCH_METAL_MOE_SHARED").is_none() {
+            assert!(fused_defaults(Backend::Metal, planes::APPLE10).moe_shared);
         }
         if std::env::var_os("LARCH_METAL_FUSED_MOE_WIDE").is_none() {
             assert!(fused_defaults(Backend::Metal, planes::APPLE10).moe_wide);

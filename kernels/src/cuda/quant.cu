@@ -3202,6 +3202,9 @@ larch_status fused_moe_in(larch_stream* vs, const larch_tensor* x_f32, const lar
       ps.p[2] = make_proj(s, su, int(x.rows), act);
       ps.p[3] = make_proj(s, gi, int(x.rows), go);
       ps.count = 4;
+    } else if (gi.p) {  // ABI 16: the shared expert's gate input alone
+      ps.p[1] = make_proj(s, gi, int(x.rows), go);
+      ps.count = 2;
     }
     norm_proj(s, x, nw, eps, h, ps);
     if (ids.cols)

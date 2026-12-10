@@ -305,6 +305,13 @@ struct kernels {
 //   weights mmvq runs on the matrix tile, run in one vv_pl_mxs dispatch (mmvq_mx_join, under LARCH_METAL_MX_JOIN),
 //   each segment as its own mmvq runs it, so the same bytes: one dispatch fewer a MoE layer (40 a q36 check step).
 //   0 runs each as its mmvq.
+// LARCH_METAL_MOE_SHARED (default 1): the shared expert inside the staged expert passes (Splash's moe.metal), at 3 rows
+//   or more in one call's routes on planes weights of the expert's shape: fused_moe_gate_up_shared (larch.h ABI 16)
+//   runs its gate and up as more tiles of the routed gate/up pass, on the block's input in place, and fused_moe_down
+//   (under LARCH_METAL_MOE_TAIL_REDUCE) its down as more tiles of the routed down pass, the tail reading their f32
+//   sums rounded to f16. 2 dispatches fewer a MoE layer than LARCH_METAL_SHARED_JOIN's (silu_mul and the down's mmvq,
+//   80 a q36 check step) and its 2 projections on the expert tiles. Not mmvq's bytes (the staged tile's sums, fast
+//   checks, as larch.h allows). 0: fused_moe_gate_up_shared answers UNSUPPORTED and fused_moe_down runs mmvq.
 struct feed {
   bool concurrent = true, commit = true, profile = false, simd_kernels = true, moe_prefetch = true, gdn_wide = true,
        moe_narrow = true, gdn_chunk = true, gdn_few = true, attn_nax = true, attn_nax_hm = false, moe_nax = true,
@@ -312,7 +319,7 @@ struct feed {
        dense_splash = true, fused_proj_add = true, fused_gdn = true, fused_moe_in = true, fused_gdn_in = true,
        quant_gemm = true, prefill_tile = false, gdn_scan = true, lazy_reads = true, gdn_conv_rows = false,
        dense_planes = true, sp_top16 = true, span_wide = true, mx_pad = true, gemv_mx = true, mx_join = true,
-       moe_keep = true, norm_staged = true, moe_tail_reduce = true, shared_join = true;
+       moe_keep = true, norm_staged = true, moe_tail_reduce = true, shared_join = true, moe_shared = true;
   uint32_t moe_staged_rows = 0, span_splits = 0, pl_tile_rows = 0, span_split_blocks = ATTN_SPAN_SPLIT_BLOCKS;
 };
 static constexpr uint32_t first_commit = 32, commit_every = 128;
@@ -456,7 +463,8 @@ static larch_status read_feed(feed* f) {
                                  std::pair{"LARCH_METAL_MOE_KEEP", &f->moe_keep},
                                  std::pair{"LARCH_METAL_NORM_STAGED", &f->norm_staged},
                                  std::pair{"LARCH_METAL_MOE_TAIL_REDUCE", &f->moe_tail_reduce},
-                                 std::pair{"LARCH_METAL_SHARED_JOIN", &f->shared_join}}) {
+                                 std::pair{"LARCH_METAL_SHARED_JOIN", &f->shared_join},
+                                 std::pair{"LARCH_METAL_MOE_SHARED", &f->moe_shared}}) {
     const char* c = std::getenv(name);
     if (c && std::strcmp(c, "0") && std::strcmp(c, "1"))
       return vv_fail(LARCH_ERR_INVALID_ARG, std::string(name) + " must be 0 or 1");
@@ -2193,8 +2201,35 @@ int pl_tile(const mtl_stream* s, int64_t rows, int64_t pairs, int64_t experts) {
 // One K partition: the 2-partition passes asked 33,792 bytes of threadgroup memory on the M5 (limit 32,768), and
 // Splash measured them 0-8% apart (gguf-moe partitions). Planes weights (moe_planes) take the planes passes, args'
 // plane1 and meta pl_layout's tile-relative offsets; GGUF rows the native passes, plane1 their row bytes.
+// LARCH_METAL_MOE_SHARED: the shared expert's tiles in a staged pass (pl_moe_args' sh_* note), past the routed ones: x
+// its input rows, read in place (f16 [rows, k], k halves a row, sh_room's rows readable past the last); w its gate
+// (gate/up) or down weights and up its up, planes of one format, n rows of k; o its activation (gate/up: f16 [rows,
+// n]). The down pass's f32 sums of its rows follow the routed ones in the sums the caller takes (sums_out).
+struct sh_pass {
+  view x, w, up, o;
+};
+
+// Whether sh's x holds the rows a staged pass's last shared tile reads past its live rows (64, the widest tile's).
+static bool sh_room(const view& x) {
+  return x.off + uint64_t(x.rows + 63) * x.rs + uint64_t(x.cols) * 2 <= x.b->bytes;
+}
+
+// Whether a staged pass of the routed planes weights rw (n rows an expert, of k) over x's rows, `slots` routes a row,
+// takes the shared expert's weights w (and up, gate/up) on x in its own tiles (sh_pass): under LARCH_METAL_MOE_SHARED,
+// at 3 rows or more in one call's routes, w planes of n rows of k (up of w's format and shape), x f16 of k halves a
+// row with sh_room, 16-byte aligned. Else its callers run the shared expert as its ops.
+static bool sh_takes(const mtl_stream* s, const view& w, const view* up, const view& x, const view& rw, int64_t n,
+                     int64_t slots) {
+  const int64_t k = rw.cols;
+  return s->dev->fed.moe_shared && s->dev->k.pl_st_gu[0] && pl_planes_of(rw.dtype) != PL_FORMATS &&
+         pl_planes_of(w.dtype) != PL_FORMATS && w.rows == n && w.cols == k && w.off % 16 == 0 &&
+         (!up || (up->dtype == w.dtype && up->rows == w.rows && up->cols == k && up->off % 16 == 0)) &&
+         x.dtype == LARCH_F16 && x.ndim == 2 && x.cols == k && x.rs == uint64_t(k) * 2 && x.off % 16 == 0 &&
+         x.rows >= 3 && x.rows * slots <= int64_t(PL_GROUP_MAX_PAIRS) && sh_room(x);
+}
+
 void moe_staged(mtl_stream* s, const view& w, const view* u, const view& x, const view& ids, const view& wt,
-                const view& o, const id_args& a, arg* sums_out = nullptr) {
+                const view& o, const id_args& a, arg* sums_out = nullptr, const sh_pass* sh = nullptr) {
   writable(o);
   const kernels& kk = s->dev->k;
   const bool weighted = wt.b != nullptr;
@@ -2202,9 +2237,11 @@ void moe_staged(mtl_stream* s, const view& w, const view* u, const view& x, cons
   const bool planes = pl_planes_of(w.dtype) != PL_FORMATS;
   const int tile = planes ? pl_tile(s, x.rows, pairs, experts) : 0;
   const uint32_t tile_rows = 8u << tile, max_tiles = pl_max_tiles(u32(pairs), u32(experts), tile_rows);
+  const int64_t sh_rows = sh ? sh->x.rows : 0;  // LARCH_METAL_MOE_SHARED: the shared expert's rows, after the routes
+  const uint32_t sh_tiles = u32((sh_rows + tile_rows - 1) / tile_rows);
   const uint64_t tiles = uint64_t(pairs) * sizeof(pl_moe_tile), routes = (uint64_t(pairs) * 4 + 15) / 16 * 16,
                  grouped = (uint64_t(pairs) + tile_rows) * uint64_t(k) * 2,
-                 sums = weighted ? uint64_t(pairs * n) * 4 : 0;
+                 sums = weighted ? uint64_t((pairs + sh_rows) * n) * 4 : 0;
   // LARCH_METAL_MOE_KEEP: a down pass over an activation a gate/up pass kept (x is that pass's out, [rows, slots, k]
   // from the same ids, its tiles), whose grouping and grouped rows moe_keep already holds.
   auto& kept = s->kept.chunks;
@@ -2272,6 +2309,20 @@ void moe_staged(mtl_stream* s, const view& w, const view* u, const view& x, cons
     const pl_offsets l = pl_layout(p.fmt, uint64_t(w.rows), uint64_t(k));
     p.plane1 = l.plane1, p.meta = l.meta;
   }
+  if (sh) {  // planes only (the callers' test)
+    p.sh_tiles = sh_tiles;
+    p.sh_rows = u32(sh_rows);
+    p.sh_fmt = pl_planes_of(sh->w.dtype);
+    const pl_offsets l = pl_layout(p.sh_fmt, uint64_t(sh->w.rows), uint64_t(k));
+    p.sh_plane1 = l.plane1, p.sh_meta = l.meta;
+    if (u) {
+      const pl_offsets lu = pl_layout(p.sh_fmt, uint64_t(sh->up.rows), uint64_t(k));
+      p.sh_up_plane1 = lu.plane1, p.sh_up_meta = lu.meta;
+      p.sh_out_rs = sh->o.rs;
+    } else {
+      p.sh_out_at = uint64_t(pairs * n) * 4;
+    }
+  }
   if (u) {
     p.up_plane1 = u->rs;
     if (planes) {
@@ -2280,8 +2331,11 @@ void moe_staged(mtl_stream* s, const view& w, const view* u, const view& x, cons
     }
     const arg ka = keep ? arg{s->moe_keep, base + tiles + routes, kept_act} : at(o);  // unkept: o, never stored to
     p.keep = keep ? 1u : 0u;
+    // Without shared tiles their four bindings repeat ones the pass already has, unread.
     groups(s, planes ? kk.pl_st_gu[tile] : kk.moe_st_gu,
-           {input(xg), input(w), input(*u), input(tl), input(rt), at(o), ka}, p, n / 32, 64, max_tiles);
+           {input(xg), input(w), input(*u), input(tl), input(rt), at(o), ka, sh ? input(sh->x) : input(xg),
+            sh ? input(sh->w) : input(w), sh ? input(sh->up) : input(*u), sh ? at(sh->o) : ka},
+           p, n / 32, 64, max_tiles + sh_tiles);
     if (keep) {
       mtl_stream::kept_route c;
       c.planes = planes;
@@ -2303,7 +2357,9 @@ void moe_staged(mtl_stream* s, const view& w, const view* u, const view& x, cons
     return;
   }
   groups(s, planes ? kk.pl_st_down[tile] : kk.moe_st_down,
-         {input(xg), input(w), input(tl), input(rt), weighted ? part : at(o)}, p, n / 64, 64, max_tiles);
+         {input(xg), input(w), input(tl), input(rt), weighted ? part : at(o), sh ? input(sh->x) : input(xg),
+          sh ? input(sh->w) : input(w)},
+         p, n / 64, 64, max_tiles + sh_tiles);
   if (weighted && sums_out) {  // the caller adds them by weight itself (fused_moe_down's tail)
     *sums_out = part;
     return;
@@ -2333,7 +2389,7 @@ view rows_of(const view& v, int64_t r0, int64_t rows) {
 // (LARCH_METAL_PL_TILE_ROWS=8 keeps those tiles, in the larger calls). ponytail: Splash's int8 prefill passes are not
 // ported; port them if a prompt step still loses to the GGUF kernels.
 void moe_planes(mtl_stream* s, const view& w, const view* u, const view& x, const view& ids, const view& wt,
-                const view& o, const id_args& a) {
+                const view& o, const id_args& a, const sh_pass* sh = nullptr) {
   const kernels& kk = s->dev->k;
   if (!kk.pl_st_gu[0])
     throw unsupported("planes weights need LARCH_METAL_EXPERT_PLANES=1, macOS 26.4, Apple GPU family 10 and the "
@@ -2383,8 +2439,9 @@ void moe_planes(mtl_stream* s, const view& w, const view* u, const view& x, cons
     const int64_t r = std::min(per, x.rows - r0);
     id_args ar = a;
     ar.rows = u32(r);
+    // sh: one call (fused_moe_gate_up_shared's test: 3 rows or more, one call's routes).
     moe_staged(s, w, u, rows_of(x, r0, r), rows_of(ids, r0, r), weighted ? rows_of(wt, r0, r) : wt,
-               rows_of(o, r0, r), ar);
+               rows_of(o, r0, r), ar, nullptr, sh);
   }
 }
 
@@ -3316,12 +3373,40 @@ larch_status fused_moe_gate_up(larch_stream* vs, const larch_tensor* gate_w, con
   });
 }
 
+// ABI 16 under LARCH_METAL_MOE_SHARED: fused_moe_gate_up's planes passes (moe_planes) with the shared expert's gate and
+// up as more tiles of the staged gate/up pass, read on x in place, its activation stored as the routes' (sh_takes:
+// 3 rows or more, one call's routes). Elsewhere, and at 0, UNSUPPORTED before anything is written: the caller runs
+// fused_moe_gate_up and the shared expert's ops.
+larch_status fused_moe_gate_up_shared(larch_stream* vs, const larch_tensor* gate_w, const larch_tensor* up_w,
+                                      const larch_tensor* x_f16, const larch_tensor* ids_i32, const larch_tensor* out,
+                                      const larch_tensor* shared_gate_w, const larch_tensor* shared_up_w,
+                                      const larch_tensor* shared_act) {
+  return run("fused_moe_gate_up_shared", [&] {
+    const auto c = cpu::check_fused_moe_gate_up_shared(sizer(vs), gate_w, up_w, x_f16, ids_i32, out, shared_gate_w,
+                                                       shared_up_w, shared_act);
+    const view g = c.routed.gate.w, u = c.routed.up.w, x = c.routed.gate.x, ids = c.routed.gate.ids,
+               o = c.routed.gate.out, sg = c.shared_gate.b_t, su = c.shared_up.b_t, act = c.shared_gate.c;
+    auto* s = static_cast<mtl_stream*>(vs);
+    const int64_t n = o.shape[o.ndim - 1];
+    if (pl_planes_of(g.dtype) == PL_FORMATS || g.dtype != u.dtype || g.rows > UINT32_MAX || g.cols > UINT32_MAX ||
+        !sh_takes(s, sg, &su, x, g, n, ids.cols))
+      throw unsupported("fused_moe_gate_up_shared: not planes experts and a shared expert the staged pass takes "
+                        "(LARCH_METAL_MOE_SHARED, 3 rows or more, the expert's shape)");
+    at(act);
+    writable(act);
+    const sh_pass p{x, sg, su, act};
+    moe_planes(s, g, &u, x, ids, view(), o, id_args{}, &p);
+  });
+}
+
 // LARCH_METAL_MOE_TAIL_REDUCE: where mmvq_id's call c (weighted, on planes experts) takes the staged passes (moe_planes
 // from 3 rows), runs them as moe_planes does, in calls of at most PL_GROUP_MAX_PAIRS routes, each without vv_moe_reduce
 // and followed by fused_moe_down's tail on its rows (vv_moe_down_tail_reduce: the shared expert's gated output in sh,
 // f16 [rows, d] at sh_off of s->fuse, by gate when `shared`, then the weighted sums), onto x: true. False, having
-// encoded nothing, where it does not (mmvq_id and vv_moe_down_tail run).
-bool staged_down_tail(mtl_stream* s, const cpu::mmvq_id_checked& c, const view& x, const view& gate, bool shared) {
+// encoded nothing, where it does not (mmvq_id and vv_moe_down_tail run). With sh (LARCH_METAL_MOE_SHARED: one call,
+// `shared`), the shared expert's down runs in the pass's own tiles and the tail reads its f32 sums, not s->fuse.
+bool staged_down_tail(mtl_stream* s, const cpu::mmvq_id_checked& c, const view& x, const view& gate, bool shared,
+                      const sh_pass* sh = nullptr) {
   const view w = c.w, a = c.x, ids = c.ids, wt = c.weights, o = c.out;
   const kernels& kk = s->dev->k;
   const int64_t slots = ids.cols, n = o.shape[o.ndim - 1], k = w.cols;
@@ -3334,16 +3419,19 @@ bool staged_down_tail(mtl_stream* s, const cpu::mmvq_id_checked& c, const view& 
       w.rows > UINT32_MAX || k > UINT32_MAX)
     return false;
   const int64_t per = int64_t(PL_GROUP_MAX_PAIRS) / slots, d = x.cols;
+  if (sh && a.rows > per) return false;
   for (int64_t r0 = 0; r0 < a.rows; r0 += per) {
     const int64_t r = std::min(per, a.rows - r0);
     const view xr = rows_of(x, r0, r), wr = rows_of(wt, r0, r);
     arg sums{};
-    moe_staged(s, w, nullptr, rows_of(a, r0, r), rows_of(ids, r0, r), wr, rows_of(o, r0, r), id_args{}, &sums);
-    const arg sa{s->fuse.buf, uint64_t(r0 * d) * 2, uint64_t(r * d) * 2};
+    moe_staged(s, w, nullptr, rows_of(a, r0, r), rows_of(ids, r0, r), wr, rows_of(o, r0, r), id_args{}, &sums, sh);
+    // The shared expert's output: its f32 sums past the routes' (sh), else mmvq's f16 rows in s->fuse.
+    const arg sa = sh ? arg{sums.buf, sums.off + uint64_t(r * slots * d) * 4, uint64_t(r * d) * 4}
+                      : arg{s->fuse.buf, uint64_t(r0 * d) * 2, uint64_t(r * d) * 2};
     each(s, kk.moe_down_tail_reduce,
          {at(xr), input(sa), shared ? input(rows_of(gate, r0, r)) : input(sa), input(sums), input(wr)},
-         moe_tail_reduce_args{xr.rs, uint64_t(d) * 2, shared ? gate.rs : 0, wr.rs, shared ? 1u : 0u, u32(d),
-                              u32(slots), 0},
+         moe_tail_reduce_args{xr.rs, uint64_t(d) * (sh ? 4 : 2), shared ? gate.rs : 0, wr.rs,
+                              sh ? 2u : shared ? 1u : 0u, u32(d), u32(slots), 0},
          d, r);
   }
   return true;
@@ -3370,9 +3458,20 @@ larch_status fused_moe_down(larch_stream* vs, const larch_tensor* down_w, const 
   if (!rows) return st;
   const uint64_t one = uint64_t(rows * d) * 2;
   const larch_tensor sh{&s->fuse, 0, LARCH_F16, 2, {rows, d}, {d, 1}}, t{&s->fuse, one, LARCH_F16, 2, {rows, d}, {d, 1}};
+  bool tailed = false;
+  // LARCH_METAL_MOE_SHARED: the shared expert's down in the routed pass's tiles, its sums read by the tail.
+  if (shared_w && s->dev->fed.moe_shared) {
+    st = run("fused_moe_down", [&] {
+      const view sw = c.shared.b_t, sa = c.shared.a, dout = c.down.out;
+      if (sh_takes(s, sw, nullptr, sa, view(c.down.w), dout.shape[dout.ndim - 1], view(c.down.ids).cols)) {
+        const sh_pass p{sa, sw, view(), view()};
+        tailed = staged_down_tail(s, c.down, view(c.x), view(c.shared_gate), true, &p);
+      }
+    });
+    if (st || tailed) return st;
+  }
   if (shared_w && (st = mmvq(vs, shared_w, shared_act, nullptr, &sh))) return st;
   // LARCH_METAL_MOE_TAIL_REDUCE: the routed down's f32 sums go straight to the tail, a call at a time.
-  bool tailed = false;
   st = run("fused_moe_down", [&] {
     tailed = staged_down_tail(s, c.down, view(c.x), shared_w ? view(c.shared_gate) : view(), shared_w != nullptr);
   });
@@ -3528,13 +3627,15 @@ larch_status fused_moe_in(larch_stream* vs, const larch_tensor* x, const larch_t
     writable(view(c.route.ids));
     writable(view(c.route.weights));
     if (lg.cols > MOE_ROUTE_MAX) throw unsupported("fused_moe_in: more than 512 experts (moe_route)");
+    if (gate_inp) {  // ABI 16: it may come without the shared gate and up (fused_moe_gate_up_shared runs them)
+      for (const view& v : {view(c.gate_inp.b_t), view(c.gate_inp.c)}) at(v);
+      writable(view(c.gate_inp.c));
+    }
     if (shared_gate_w) {
-      const view g = c.shared_gate.b_t, u = c.shared_up.b_t, act = c.shared_gate.c, gi = c.gate_inp.b_t,
-                 sg = c.gate_inp.c;
+      const view g = c.shared_gate.b_t, u = c.shared_up.b_t, act = c.shared_gate.c;
       // A planes shared gate and up (dense planes) never join vv_proj (proj_takes): they run as their mmvq.
-      for (const view& v : {g, u, act, gi, sg}) at(v);
+      for (const view& v : {g, u, act}) at(v);
       writable(act);
-      writable(sg);
       sf = act.cols;
       joint = g.dtype != LARCH_F16 && g.dtype == u.dtype && proj_takes(s, hv, g, rows);
     }
@@ -3542,9 +3643,9 @@ larch_status fused_moe_in(larch_stream* vs, const larch_tensor* x, const larch_t
     // Both gemms are f16 (check_gemm); they join together or not at all (under LARCH_METAL_GEMV_MX the tile takes
     // each by its shape), and the shared gate and up only with them.
     const bool gemms = proj_takes(s, hv, view(c.router.b_t), rows) &&
-                       (!shared_gate_w || proj_takes(s, hv, view(c.gate_inp.b_t), rows));
+                       (!gate_inp || proj_takes(s, hv, view(c.gate_inp.b_t), rows));
     if (gemms) parts.push_back({c.router.b_t, lg, view()});
-    if (gemms && shared_gate_w) parts.push_back({c.gate_inp.b_t, c.gate_inp.c, view()});
+    if (gemms && gate_inp) parts.push_back({c.gate_inp.b_t, c.gate_inp.c, view()});
     if (gemms && joint) parts.push_back({c.shared_gate.b_t, c.shared_gate.c, c.shared_up.b_t});
     if (parts.size() < 2) throw unsupported("fused_moe_in: fewer than two projections to join (no shared expert, or "
                                             "more rows than vv_proj takes)");
@@ -4579,6 +4680,7 @@ static const vv_ops table = {
     .attn_full = attn_full,
     .rope_multi = rope_multi,
     .fused_moe_gate_up = fused_moe_gate_up,
+    .fused_moe_gate_up_shared = fused_moe_gate_up_shared,
     .fused_moe_down = fused_moe_down,
     .fused_moe_in = fused_moe_in,
     .fused_gdn_in = fused_gdn_in,

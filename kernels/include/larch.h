@@ -17,7 +17,7 @@
  * stream returns, or larch_event_sync on an event recorded on it after the download, and holds the
  * data once that returns LARCH_OK (a backend may finish earlier, never later).
  *
- * ABI 3 to 15 add entries a backend may lack: it then answers a call LARCH_ERR_UNSUPPORTED, after the
+ * ABI 3 to 16 add entries a backend may lack: it then answers a call LARCH_ERR_UNSUPPORTED, after the
  * same argument checks as every backend (so a malformed call is still INVALID_ARG). The CPU devices
  * have them all. */
 #ifndef LARCH_H
@@ -29,7 +29,7 @@
 extern "C" {
 #endif
 
-#define LARCH_ABI_VERSION 15
+#define LARCH_ABI_VERSION 16
 
 typedef enum {
   LARCH_OK = 0,
@@ -701,12 +701,24 @@ larch_status larch_gdn_tree_fold(larch_stream*, const larch_tensor* qkv, const l
 larch_status larch_fused_moe_gate_up(larch_stream*, const larch_tensor* gate_w, const larch_tensor* up_w,
                                        const larch_tensor* x_f16, const larch_tensor* ids_i32,
                                        const larch_tensor* out);
+/* ABI 16: larch_fused_moe_gate_up, then the shared expert's activation of the same x: larch_mmvq(shared_gate_w,
+ * x_f16, NULL, g), larch_mmvq(shared_up_w, x_f16, NULL, u) and larch_silu_mul(g, u, shared_act_f16) (f16 [rows,
+ * shared ffn]). Unlike the other fused entries, a backend may compute the shared expert's gate and up sums in the
+ * routed experts' pass (Splash's shared expert inside its expert pass): f16 g and u then come from those sums, in
+ * that pass's order, not mmvq's bytes (fast checks; an exact check runs the sequence). A GPU backend may answer
+ * UNSUPPORTED; the caller then runs larch_fused_moe_gate_up and the three ops, or larch_fused_moe_in with them. */
+larch_status larch_fused_moe_gate_up_shared(larch_stream*, const larch_tensor* gate_w, const larch_tensor* up_w,
+                                              const larch_tensor* x_f16, const larch_tensor* ids_i32,
+                                              const larch_tensor* out, const larch_tensor* shared_gate_w,
+                                              const larch_tensor* shared_up_w, const larch_tensor* shared_act_f16);
 /* The down projections into the f32 residual x_f32 [rows, d], in place. With shared_w (all three shared
  * arguments or none): larch_mmvq(shared_w, shared_act_f16, NULL, t), larch_sigmoid_mul(t, shared_gate_f16,
  * t) (shared_gate_f16: f16 [rows, 1]) and larch_add(x, t, x); then larch_mmvq_id(down_w, act_f16, ids_i32,
  * NULL, weights_f32, t) and larch_add(x, t, x), t f16 [rows, d]. ABI 6: without the shared arguments, x_f32 may
  * be f16 [rows, d]; it is then written, not added: larch_mmvq_id(down_w, act_f16, ids_i32, NULL, weights_f32, x),
- * the routed output a hyper-connected model posts to its streams (larch_hc_post). */
+ * the routed output a hyper-connected model posts to its streams (larch_hc_post). ABI 16: as in
+ * larch_fused_moe_gate_up_shared, a backend may compute the shared expert's down sums in the routed experts' pass
+ * (then rounded to f16 as t holds them): not mmvq's bytes (fast checks). */
 larch_status larch_fused_moe_down(larch_stream*, const larch_tensor* down_w, const larch_tensor* act_f16,
                                     const larch_tensor* ids_i32, const larch_tensor* weights_f32,
                                     const larch_tensor* shared_w_or_null, const larch_tensor* shared_act_or_null,
@@ -717,7 +729,9 @@ larch_status larch_fused_moe_down(larch_stream*, const larch_tensor* down_w, con
  * larch_silu_mul(g, u, shared_act_f16) and the shared expert's gate input larch_gemm(h, gate_inp_f16, NULL,
  * shared_gate_f16, 1, 0) (gate_inp_f16: f16 [1, d]; shared_gate_f16: f16 [rows, 1]). Both gemms are replaced.
  * ABI 6: x_f32 and norm_w may both be NULL: h_f16 is then the block's input, read and not written, and no norm
- * runs (a hyper-connected model's larch_hc_mix makes the input). */
+ * runs (a hyper-connected model's larch_hc_mix makes the input). ABI 16: gate_inp and shared_gate may come without
+ * the other three (all NULL): the shared expert's gate input alone, its gate and up then running in
+ * larch_fused_moe_gate_up_shared. */
 larch_status larch_fused_moe_in(larch_stream*, const larch_tensor* x_f32, const larch_tensor* norm_w, float eps,
                                   const larch_tensor* h_f16, const larch_tensor* router_f16,
                                   const larch_tensor* logits_f32, const larch_tensor* ids_i32,

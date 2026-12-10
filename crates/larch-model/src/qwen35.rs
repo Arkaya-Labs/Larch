@@ -2241,6 +2241,19 @@ impl Transformer {
         sh: &Shared,
         h: &Tensor,
     ) -> Result<(W, Tensor<'_>, Tensor<'_>), KError> {
+        let (act, sg) = self.shared_act_in(s, sh, h)?;
+        self.linear(s, sh.gate_inp, None, h, &sg)?;
+        Ok((sh.down, act, sg))
+    }
+
+    /// [`Transformer::shared_in`] without the gate input: the shared expert's gate and up of `h` and their silu_mul
+    /// into t, which also returns where its gate goes.
+    pub(super) fn shared_act_in(
+        &self,
+        s: &Stream,
+        sh: &Shared,
+        h: &Tensor,
+    ) -> Result<(Tensor<'_>, Tensor<'_>), KError> {
         let shape = [h.shape()[0], sh.gate.shape[0]];
         let g = Tensor::new(&self.sc.gate, 0, DType::F16, &shape)?;
         let u = Tensor::new(&self.sc.up, 0, DType::F16, &shape)?;
@@ -2248,8 +2261,7 @@ impl Transformer {
         self.linear(s, sh.gate, None, h, &g)?;
         self.linear(s, sh.up, None, h, &u)?;
         ops::silu_mul(s, &g, &u, &act)?;
-        self.linear(s, sh.gate_inp, None, h, &sg)?;
-        Ok((sh.down, act, sg))
+        Ok((act, sg))
     }
 
     /// Where [`Transformer::shared_in`] leaves the shared expert's activation (t) and gate for `rows` rows.

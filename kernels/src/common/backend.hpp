@@ -183,6 +183,11 @@ struct vv_ops {
   larch_status (*fused_moe_gate_up)(larch_stream*, const larch_tensor* gate_w, const larch_tensor* up_w,
                                      const larch_tensor* x_f16, const larch_tensor* ids_i32,
                                      const larch_tensor* out) = nullptr;
+  larch_status (*fused_moe_gate_up_shared)(larch_stream*, const larch_tensor* gate_w, const larch_tensor* up_w,
+                                            const larch_tensor* x_f16, const larch_tensor* ids_i32,
+                                            const larch_tensor* out, const larch_tensor* shared_gate_w,
+                                            const larch_tensor* shared_up_w,
+                                            const larch_tensor* shared_act_f16) = nullptr;  // ABI 16
   larch_status (*fused_moe_down)(larch_stream*, const larch_tensor* down_w, const larch_tensor* act_f16,
                                   const larch_tensor* ids_i32, const larch_tensor* weights_f32,
                                   const larch_tensor* shared_w, const larch_tensor* shared_act,

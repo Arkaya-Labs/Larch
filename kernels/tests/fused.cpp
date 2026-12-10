@@ -291,6 +291,59 @@ static void moe_in(int shared, int64_t rows) {
   release();
 }
 
+// Entry 3 with the shared expert's gate input alone (ABI 16): rmsnorm, the router's gemm, moe_route and the gate
+// input's gemm.
+static void moe_in_gate_input(int64_t rows) {
+  const std::string name = "moe_in shared gate input alone rows " + std::to_string(rows);
+  const larch_tensor x = random(LARCH_F32, {rows, D}), nw = random(LARCH_F32, {D});
+  const larch_tensor router = random(LARCH_F16, {EXPERTS, D}), gi = random(LARCH_F16, {1, D});
+  const auto outs = [&] {
+    return std::vector<larch_tensor>{tensor(LARCH_F16, {rows, D}), tensor(LARCH_F32, {rows, EXPERTS}),
+                                      tensor(LARCH_I32, {rows, SLOTS}), tensor(LARCH_F32, {rows, SLOTS}),
+                                      tensor(LARCH_F16, {rows, 1})};
+  };
+  const std::vector<larch_tensor> want = outs(), got = outs();
+  larch_status us = larch_rmsnorm(st, &x, &nw, 1e-6f, &want[0]);
+  if (us == LARCH_OK) us = larch_gemm(st, &want[0], &router, nullptr, &want[1], 1, 0);
+  if (us == LARCH_OK) us = larch_moe_route(st, &want[1], 0, &want[2], &want[3]);
+  if (us == LARCH_OK) us = larch_gemm(st, &want[0], &gi, nullptr, &want[4], 1, 0);
+  const larch_status f = larch_fused_moe_in(st, &x, &nw, 1e-6f, &got[0], &router, &got[1], &got[2], &got[3], nullptr,
+                                            nullptr, nullptr, &gi, &got[4]);
+  const auto all = [&](const std::vector<larch_tensor>& t) { return concat({&t[0], &t[1], &t[2], &t[3], &t[4]}); };
+  judge(name, f, us, all(want), all(got), rows > 8);  // the router's gemm
+  release();
+}
+
+// ABI 16: entry 1, then the shared expert's gate and up of the same x and their silu_mul. A GPU may refuse it (larch.h)
+// or, on planes weights, compute the shared sums in the routed pass (planes_moe.cpp covers that within a bound); here,
+// on GGUF weights, a run must give the sequence's bytes.
+static void moe_gate_up_shared(larch_dtype t, larch_dtype shared, int64_t rows) {
+  const std::string name =
+      std::string("moe_gate_up_shared ") + DTYPE[t] + " shared " + DTYPE[shared] + " rows " + std::to_string(rows);
+  const larch_tensor gw = random(t, {EXPERTS * EF, D}), uw = random(t, {EXPERTS * EF, D});
+  const larch_tensor sgw = random(shared, {SF, D}), suw = random(shared, {SF, D});
+  const larch_tensor x = random(LARCH_F16, {rows, D}), id = ids(rows, SLOTS, EXPERTS);
+  const larch_tensor want = tensor(LARCH_F16, {rows, SLOTS, EF}), got = tensor(LARCH_F16, {rows, SLOTS, EF});
+  const larch_tensor want_s = tensor(LARCH_F16, {rows, SF}), got_s = tensor(LARCH_F16, {rows, SF});
+  const larch_tensor g = tensor(LARCH_F16, {rows, SF}), u = tensor(LARCH_F16, {rows, SF});
+  larch_status us = larch_fused_moe_gate_up(st, &gw, &uw, &x, &id, &want);
+  if (us == LARCH_ERR_UNSUPPORTED) {  // the routed pass's own sequence
+    const larch_tensor gs = tensor(LARCH_F16, {rows, SLOTS, EF}), ups = tensor(LARCH_F16, {rows, SLOTS, EF});
+    us = larch_mmvq_id(st, &gw, &x, &id, nullptr, nullptr, &gs);
+    if (us == LARCH_OK) us = larch_mmvq_id(st, &uw, &x, &id, nullptr, nullptr, &ups);
+    const larch_tensor g2 = {gs.buf, 0, LARCH_F16, 2, {rows * SLOTS, EF}, {EF, 1}},
+                        u2 = {ups.buf, 0, LARCH_F16, 2, {rows * SLOTS, EF}, {EF, 1}},
+                        w2 = {want.buf, 0, LARCH_F16, 2, {rows * SLOTS, EF}, {EF, 1}};
+    if (us == LARCH_OK) us = larch_silu_mul(st, &g2, &u2, &w2);
+  }
+  if (us == LARCH_OK) us = larch_mmvq(st, &sgw, &x, nullptr, &g);
+  if (us == LARCH_OK) us = larch_mmvq(st, &suw, &x, nullptr, &u);
+  if (us == LARCH_OK) us = larch_silu_mul(st, &g, &u, &want_s);
+  const larch_status f = larch_fused_moe_gate_up_shared(st, &gw, &uw, &x, &id, &got, &sgw, &suw, &got_s);
+  judge(name, f, us, concat({&want, &want_s}), concat({&got, &got_s}), true);
+  release();
+}
+
 // Entry 3 without its norm (ABI 6: x and norm_w NULL): h is the input, read and not written, then the router's gemm,
 // moe_route and (shared: a dtype) the shared expert's inputs, as the normed form runs them.
 static void moe_in_unnormed(int shared, int64_t rows) {
@@ -642,6 +695,9 @@ int main() {
       gdn(hd, r, true);
     }
   for (const int64_t r : ROWS) {
+    moe_in_gate_input(r);
+    if (r <= 16)
+      for (const larch_dtype t : QUANTS) moe_gate_up_shared(t, t, r);
     moe_in(-1, r);
     moe_in_unnormed(-1, r);
     for (const larch_dtype s : QUANTS) {

@@ -2012,8 +2012,9 @@ void run_pl_id(const arguments& parsed) {
     const MTLSize grid = MTLSizeMake(NSUInteger(n / 32), b.count, 1);
     if (staged)
       pl_encode(e, gu_pipe,
-                {{xg_buf, 0}, {g_buf, 0}, {u_buf, 0}, {b.tiles, 0}, {b.routes, 0}, {act, 0}, {act, 0}}, &a, sizeof a,
-                grid, NSUInteger(64 * partitions));
+                {{xg_buf, 0}, {g_buf, 0}, {u_buf, 0}, {b.tiles, 0}, {b.routes, 0}, {act, 0}, {act, 0}, {xg_buf, 0},
+                 {g_buf, 0}, {u_buf, 0}, {act, 0}},  // a.sh_tiles 0: no shared expert tiles, those four unread
+                &a, sizeof a, grid, NSUInteger(64 * partitions));
     else
       pl_encode(e, gu_pipe, {{x_buf, 0}, {g_buf, 0}, {u_buf, 0}, {b.tiles, 0}, {b.routes, 0}, {act, 0}}, &a,
                 sizeof a, grid, NSUInteger(64 * partitions));
@@ -2053,8 +2054,13 @@ void run_pl_id(const arguments& parsed) {
     d.weighted = 0;  // f32 sums
     d.plane1 = d_plane1;
     d.meta = d_meta;
-    pl_encode(e, down_pipe, {{staged ? ag_buf : act, 0}, {d_buf, 0}, {b.tiles, 0}, {b.routes, 0}, {part_buf, 0}}, &d,
-              sizeof d, MTLSizeMake(NSUInteger(k / 64), b.count, 1), NSUInteger(64 * partitions));
+    if (staged)  // d.sh_tiles 0: the shared expert's two bindings unread
+      pl_encode(e, down_pipe,
+                {{ag_buf, 0}, {d_buf, 0}, {b.tiles, 0}, {b.routes, 0}, {part_buf, 0}, {ag_buf, 0}, {d_buf, 0}}, &d,
+                sizeof d, MTLSizeMake(NSUInteger(k / 64), b.count, 1), NSUInteger(64 * partitions));
+    else
+      pl_encode(e, down_pipe, {{act, 0}, {d_buf, 0}, {b.tiles, 0}, {b.routes, 0}, {part_buf, 0}}, &d, sizeof d,
+                MTLSizeMake(NSUInteger(k / 64), b.count, 1), NSUInteger(64 * partitions));
     id_args r = {};
     r.wt_rs = slots * 4;
     r.out_rs = k * 4;

@@ -2292,7 +2292,9 @@ kernel void vv_moe_down_tail(device uchar* x [[buffer(0)]], bytes_in sh [[buffer
 /// fused_moe_down's tail with vv_moe_reduce folded in (LARCH_METAL_MOE_TAIL_REDUCE): thread (column, row) adds the
 /// shared expert's gated output as vv_moe_down_tail does, then the routed sum vv_moe_reduce would have stored in t:
 /// the slots' f32 sums yp by their weights in ascending slot order, rounded to f16. The same arithmetic in the same
-/// order as vv_moe_reduce then vv_moe_down_tail, so their bits, in one dispatch and without t.
+/// order as vv_moe_reduce then vv_moe_down_tail, so their bits, in one dispatch and without t. shared 2
+/// (LARCH_METAL_MOE_SHARED): the shared expert's output is the down pass's f32 sums of its tiles, rounded to f16 as
+/// mmvq's t would hold them.
 kernel void vv_moe_down_tail_reduce(device uchar* x [[buffer(0)]], bytes_in sh [[buffer(1)]],
                                     bytes_in gate [[buffer(2)]], bytes_in yp [[buffer(3)]], bytes_in wt [[buffer(4)]],
                                     constant moe_tail_reduce_args& a [[buffer(5)]],
@@ -2300,7 +2302,8 @@ kernel void vv_moe_down_tail_reduce(device uchar* x [[buffer(0)]], bytes_in sh [
   device float* xr = (device float*)(x + g.y * a.x_rs);
   float v = xr[g.x];
   if (a.shared) {
-    const float s = ((device const half*)(sh + g.y * a.sh_rs))[g.x];
+    const float s = a.shared == 2 ? float(half(((device const float*)(sh + g.y * a.sh_rs))[g.x]))
+                                  : float(((device const half*)(sh + g.y * a.sh_rs))[g.x]);
     const float z = *(device const half*)(gate + g.y * a.gate_rs);
     v = v + float(half(s * (1.0f / (1.0f + exp(-z)))));
   }

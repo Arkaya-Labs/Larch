@@ -8,6 +8,7 @@
 // fused_moe_gate_up that answers UNSUPPORTED (it runs per pair only) is replaced by its sequence, mmvq_id of gate and
 // up and silu_mul, which larch.h defines it as. From 8 rows (600: two kept chunks), fused_moe_down straight after
 // fused_moe_gate_up (LARCH_METAL_MOE_KEEP's reuse of the grouped activation) against the same down gathering its own.
+// At 8 and 16 rows, a Q8_0 shared expert inside the staged passes (LARCH_METAL_MOE_SHARED, ABI 16) against its ops.
 // GPU 0 (LARCH_TEST_DEVICE) must be Metal; 77 (ctest's skip) elsewhere, and where the device answers UNSUPPORTED for
 // planes on a GPU older than Apple GPU family 10 or before macOS 26.4.
 #include <cmath>
@@ -252,6 +253,78 @@ int main() {
         report("moe keep: kept rows give the gathered bits " + at, same(kept, again), 0);
         report("moe keep: a copy onto the activation drops them " + at, same(copied, got[3][1]), 0);
         for (larch_buffer* b : {ka, k1, k2, k3}) larch_buffer_free(b);
+      }
+      // LARCH_METAL_MOE_SHARED (larch.h ABI 16): a Q8_0 shared expert (q36's) inside the staged passes at check rows.
+      // The routed activation keeps fused_moe_gate_up's bytes; the shared activation and the down's output hold the
+      // sequence's on GGUF weights within the fused bound. x and the shared activation have 64 rows of room past
+      // their live ones (sh_room), as the model's scratch does; without it the backend runs the shared expert's ops.
+      if (rows >= 3 && rows <= 16) {
+        const bytes sgn = quant(LARCH_Q8_0, ffn, d, g), sun = quant(LARCH_Q8_0, ffn, d, g),
+                    sdn = quant(LARCH_Q8_0, d, ffn, g);
+        bytes sgp(sgn.size()), sup(sun.size()), sdp(sdn.size());
+        OK(larch_planes_repack(LARCH_Q8_0, sgn.data(), sgp.data(), uint64_t(ffn), uint64_t(d)));
+        OK(larch_planes_repack(LARCH_Q8_0, sun.data(), sup.data(), uint64_t(ffn), uint64_t(d)));
+        OK(larch_planes_repack(LARCH_Q8_0, sdn.data(), sdp.data(), uint64_t(d), uint64_t(ffn)));
+        larch_buffer* sb[6] = {upload(sgn.data(), sgn.size()), upload(sun.data(), sun.size()),
+                               upload(sdn.data(), sdn.size()), upload(sgp.data(), sgp.size()),
+                               upload(sup.data(), sup.size()), upload(sdp.data(), sdp.size())};
+        const auto dense = [&](larch_buffer* b, larch_dtype t, int64_t n, int64_t k) {
+          return larch_tensor{b, 0, t, 2, {n, k}, {k / 32, 1}};
+        };
+        const larch_tensor sg[2] = {dense(sb[0], LARCH_Q8_0, ffn, d), dense(sb[3], LARCH_PL_Q8_0, ffn, d)},
+                           su[2] = {dense(sb[1], LARCH_Q8_0, ffn, d), dense(sb[4], LARCH_PL_Q8_0, ffn, d)},
+                           sd[2] = {dense(sb[2], LARCH_Q8_0, d, ffn), dense(sb[5], LARCH_PL_Q8_0, d, ffn)};
+        bytes xr(size_t((rows + 64) * d) * 2, 0);
+        std::memcpy(xr.data(), x.data(), x.size());
+        const bytes gate_in = halves(size_t(rows), g, -1);
+        larch_buffer *xpb = upload(xr.data(), xr.size()), *gib = upload(gate_in.data(), gate_in.size());
+        const larch_tensor xp{xpb, 0, LARCH_F16, 2, {rows, d}, {d, 1}}, gt{gib, 0, LARCH_F16, 2, {rows, 1}, {1, 1}};
+        std::vector<float> res[3][2];  // [routed act, shared act, down output][sequence on GGUF, ABI 16 on planes]
+        for (int p = 0; p < 2; ++p) {
+          larch_buffer *ra = zeros(per_slot * 2), *sa = zeros(size_t((rows + 64) * ffn) * 2), *y = zeros(per_row * 4);
+          const larch_tensor r3{ra, 0, LARCH_F16, 3, {rows, slots, ffn}, {slots * ffn, ffn, 1}},
+              s2{sa, 0, LARCH_F16, 2, {rows, ffn}, {ffn, 1}}, y2{y, 0, LARCH_F32, 2, {rows, d}, {d, 1}};
+          if (p == 0) {  // the sequence: routed as above, the shared expert's ops
+            larch_buffer *gb = zeros(size_t(rows * ffn) * 2), *ub = zeros(size_t(rows * ffn) * 2);
+            const larch_tensor g2{gb, 0, LARCH_F16, 2, {rows, ffn}, {ffn, 1}},
+                u2{ub, 0, LARCH_F16, 2, {rows, ffn}, {ffn, 1}};
+            OK(larch_mmvq(st, &sg[0], &xp, nullptr, &g2));
+            OK(larch_mmvq(st, &su[0], &xp, nullptr, &u2));
+            OK(larch_silu_mul(st, &g2, &u2, &s2));
+            OK(larch_stream_sync(st));
+            larch_buffer_free(gb);
+            larch_buffer_free(ub);
+            res[0][0] = got[2][1];
+            OK(larch_fused_moe_gate_up(st, &gate[1], &upw[1], &xp, &it, &r3));
+            OK(larch_fused_moe_down(st, &down[0], &r3, &it, &wt, &sd[0], &s2, &gt, &y2));
+          } else {
+            const larch_status f =
+                larch_fused_moe_gate_up_shared(st, &gate[1], &upw[1], &xp, &it, &r3, &sg[1], &su[1], &s2);
+            if (f == LARCH_ERR_UNSUPPORTED) {
+              report("moe shared: fused_moe_gate_up_shared runs (LARCH_METAL_MOE_SHARED) " + at,
+                     std::getenv("LARCH_METAL_MOE_SHARED") != nullptr, 0);
+              for (larch_buffer* b : {ra, sa, y}) larch_buffer_free(b);
+              break;
+            }
+            OK(f);
+            res[0][1] = download(ra, LARCH_F16, per_slot);
+            OK(larch_fused_moe_down(st, &down[1], &r3, &it, &wt, &sd[1], &s2, &gt, &y2));
+          }
+          res[1][p] = download(sa, LARCH_F16, size_t(rows * ffn));
+          res[2][p] = download(y, LARCH_F32, per_row);
+          for (larch_buffer* b : {ra, sa, y}) larch_buffer_free(b);
+        }
+        if (!res[0][1].empty()) {
+          report("moe shared: routed activation keeps its bytes " + at,
+                 std::memcmp(res[0][0].data(), res[0][1].data(), res[0][0].size() * sizeof(float)) == 0, 0);
+          double rel = max_rel(res[1][1], res[1][0]);
+          report("moe shared: shared activation " + at, rel <= 1e-2, rel);
+          rel = max_rel(res[2][1], res[2][0]);
+          report("moe shared: down with the shared expert " + at, rel <= 1e-2, rel);
+        }
+        for (larch_buffer* b : sb) larch_buffer_free(b);
+        larch_buffer_free(xpb);
+        larch_buffer_free(gib);
       }
       // LARCH_PREFILL_FUSED_GU (larch-model's planes_act): a prompt chunk's planes gate and up take
       // fused_moe_gate_up in place of its sequence, mmvq_id of gate and of up and silu_mul, so at prompt rows the
