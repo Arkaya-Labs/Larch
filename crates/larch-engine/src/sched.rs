@@ -3904,14 +3904,17 @@ impl Scheduler {
 
     /// Appends the first `k` of [`Self::draft`] to decoding request `id`'s tokens as its check
     /// (none, for `why`, at 0), and returns k: 0 when the guesses' blocks would leave fewer free
-    /// blocks than the running sequences may need, as guessing never reclaims or preempts.
+    /// blocks than the running sequences may need and [`Self::room_for_guesses`] cannot make
+    /// that room. Guesses that fit the blocks the sequence holds need no room.
     fn take(&mut self, id: u64, k: usize, why: Unguessed, a: f64, plan: &mut StepPlan) -> usize {
-        let r = self.reqs.get_mut(&id).expect("request");
+        let r = &self.reqs[&id];
         let (mut k, mut why) = (k, why);
         let need = blocks_for(r.seq.n_kv + 1 + k).saturating_sub(r.seq.blocks.len());
-        if k > 0 && need + self.running.len() > self.blocks.free.len() {
+        let want = need + self.running.len();
+        if k > 0 && need > 0 && want > self.blocks.free.len() && !self.room_for_guesses(want) {
             (k, why) = (0, Unguessed::Blocks);
         }
+        let r = self.reqs.get_mut(&id).expect("request");
         self.tot.guess_k[k] += 1;
         if k == 0 {
             self.tot.unguessed[why as usize] += 1;
@@ -3944,6 +3947,31 @@ impl Scheduler {
             (None, false) => chained(&r.conf, r.hits.calibration(), k),
         } - 1.0;
         k
+    }
+
+    /// Frees blocks until `want` are free for a check's guesses, from what nobody running reads:
+    /// the prefix cache's idle entries first, then parked conversations' KV moved to disk
+    /// ([`Self::spill_kv`]), never a live row's, a pin's or a parked conversation dropped. False,
+    /// with whatever it freed kept free, when those cannot make the room.
+    ///
+    /// Decode rows and starts reclaim exactly what they need, so with more conversations than
+    /// seats the pool stays full of parked KV and the free list near empty: before this, a check
+    /// found no room on most steps (S8, 10 Dec 2026, q36, 16 conversations at 4 seats on the 24 GB
+    /// M5: 13,123 refused rows, 4,252 plain decode steps against 1,321 checks, 4,004 of them after
+    /// a draft pass whose guesses then went unchecked). Spilled KV loads back on its next turn,
+    /// as a start's reclaim leaves it.
+    fn room_for_guesses(&mut self, want: usize) -> bool {
+        let excluded = HashSet::new();
+        while self.blocks.free.len() < want {
+            if self.prefix.evict(&mut self.blocks, &excluded) {
+                continue;
+            }
+            match self.next_evicted(|p| !p.blocks.is_empty()) {
+                Some(session) if self.spill_kv(session) => {}
+                _ => return false,
+            }
+        }
+        true
     }
 
     /// Plans the guesses of every decode row [`Self::decode_rows`] plans next, of `class` (None:
@@ -9057,6 +9085,47 @@ mod tests {
             "32 guesses refused: off for a while"
         );
         assert_eq!(s.checkable, Some(true));
+    }
+
+    /// A pool full of a parked conversation's KV still checks guesses: their blocks come from
+    /// that KV moved to disk, as a start's would, where before every guess was refused for want
+    /// of free blocks. Guesses inside the blocks a sequence holds need none.
+    #[test]
+    fn guesses_take_their_blocks_from_parked_kv() {
+        let mut s = Scheduler::new(16);
+        (s.guess_max, s.drafter) = (4, Box::new(GuessOne));
+        s.costs = Costs::fixed(|_, _| 1.0);
+        s.checkable = Some(true);
+        (s.kv_block_bytes, s.kv_spill_bytes) = (64, 64 * 64);
+        let limits = lim(Policy::DecodeFirst, 2, 512, 1.0);
+        let mut t = 0;
+        // A conversation parks 13 of the 16 blocks.
+        let (r, _rx2, _) = req(2, vec![5; 200], 1, 7);
+        s.admit(r);
+        run_all(&mut s, &limits, &[90], &mut t);
+        assert_eq!(s.parked_blocks(), 13);
+        // Request 1 (the one GuessOne drafts for) takes 2 of the 3 left: none free past one
+        // a running sequence.
+        let (r, _rx1, _) = req(1, vec![5; 31], 64, 0);
+        s.admit(r);
+        let mut checked = 0;
+        for _ in 0..24 {
+            t += 1;
+            let plan = s.schedule(&limits, t);
+            checked += usize::from(plan.guessed > 0);
+            // As the engine's `move_kv`: the spilled KV into a file before the step runs.
+            for (session, blocks) in std::mem::take(&mut s.kv_out) {
+                let file = tempfile::tempfile().unwrap();
+                file.set_len((blocks.len() * s.kv_block_bytes) as u64)
+                    .unwrap();
+                s.kv_spilled(session, Some(file));
+            }
+            s.complete(&plan, [token(1)], t);
+            s.check();
+        }
+        assert_eq!(s.tot.unguessed[Unguessed::Blocks as usize], 0);
+        assert!(checked > 0, "{:?}", s.tot.unguessed);
+        assert!(s.parked[&7].kv.is_some(), "the parked KV moved to disk");
     }
 
     /// A prompt's one-token remainder is a decode row, never a check: a check keeps no prompt
