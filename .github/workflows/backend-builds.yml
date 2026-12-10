@@ -38,6 +38,17 @@ on:
       version:
         type: string
         default: ''
+      # Which GPU flavours a release builds: those rules.json's flavours table declares. A flavour
+      # built but not declared has no audit report, so the release's draft refuses it.
+      cuda_windows:
+        type: boolean
+        default: true
+      cuda_linux:
+        type: boolean
+        default: true
+      hip_linux:
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -79,7 +90,7 @@ jobs:
 
   cuda-windows:
     needs: scope
-    if: needs.scope.outputs.run == 'true'
+    if: needs.scope.outputs.run == 'true' && (!inputs.release || inputs.cuda_windows)
     runs-on: windows-2025
     # The workflow token stages a release's archives on the draft release in this repository.
     permissions:
@@ -244,7 +255,7 @@ jobs:
 
   cuda-linux:
     needs: scope
-    if: needs.scope.outputs.run == 'true'
+    if: needs.scope.outputs.run == 'true' && (!inputs.release || inputs.cuda_linux)
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -356,7 +367,7 @@ jobs:
   # free disk, so the job frees space first and runs it with docker instead of `container:`.
   hip-linux:
     needs: scope
-    if: needs.scope.outputs.run == 'true'
+    if: needs.scope.outputs.run == 'true' && (!inputs.release || inputs.hip_linux)
     runs-on: ubuntu-24.04
     permissions:
       contents: write
