@@ -3147,7 +3147,10 @@ kernel void vv_gdn_chunk(bytes_in qkv [[buffer(0)]], bytes_in alpha [[buffer(1)]
 /// reads q and k head h % k_heads), the norms and gates computed here (Splash stages them in its prepare kernel), q and
 /// k staged as f16 with their norms beside them (f32 stages would exceed the 16 KB shader validation allows), and
 /// snapshots. Only the order of the sums differs from vv_gdn.
-template <uint HD>
+/// Prefetch (vv_gdn_scan128p, LARCH_METAL_GDN_SCAN_PREFETCH): the next block's fetch only loads, as Splash's does, and
+/// its norms and gates are computed when it is staged, after the current block's rows, so its loads arrive while those
+/// rows run. Else (vv_gdn_scan128) the fetch computes them at once and waits for the loads before the block's rows.
+template <uint HD, bool Prefetch>
 kernel void vv_gdn_scan(bytes_in qkv [[buffer(0)]], bytes_in alpha [[buffer(1)]], bytes_in beta [[buffer(2)]],
                         bytes_in dt_bias [[buffer(3)]], bytes_in a_log [[buffer(4)]], device uchar* st [[buffer(5)]],
                         bytes_in slots [[buffer(6)]], bytes_in lens [[buffer(7)]], bytes_in snaps [[buffer(8)]],
@@ -3175,10 +3178,31 @@ kernel void vv_gdn_scan(bytes_in qkv [[buffer(0)]], bytes_in alpha [[buffer(1)]]
   const float dt = at<float>(dt_bias, a.dt_rs, h), av = at<float>(a_log, a.a_rs, h);
   // The next block's registers: thread tid's 8 q and 8 k of block row (n NT + tid) 8 / HD for n = 0, 1 and their
   // squares summed over the row's 16 threads; the first simdgroup's 8 v (block row tid 8 / R); thread tid < B's
-  // decay, b and snapshot slot. Rows past the sequence keep what they held and are never read.
+  // decay, b and snapshot slot (as loaded, alpha + dt_bias and beta, until gates() runs). Rows past the sequence keep
+  // what they held and are never read.
   half4 qf[2][2] = {}, kf[2][2] = {}, vf[2] = {};
   float qn[2] = {}, kn[2] = {}, gf = 0, bf = 0;
   int sf = -1;
+  const auto norms = [&](uint n) __attribute__((always_inline)) {
+    float qq = 0, kk = 0;
+#pragma unroll
+    for (uint x = 0; x < 2; ++x) {
+      const float4 q = float4(qf[n][x]), k = float4(kf[n][x]);
+      qq += dot(q, q);
+      kk += dot(k, k);
+    }
+#pragma unroll
+    for (uint o = 1; o < 16; o <<= 1) {  // the row's 16 threads: aligned lanes of one simdgroup
+      qq += simd_shuffle_xor(qq, ushort(o));
+      kk += simd_shuffle_xor(kk, ushort(o));
+    }
+    qn[n] = qq;
+    kn[n] = kk;
+  };
+  const auto gates = [&]() __attribute__((always_inline)) {
+    gf = exp((gf > 20.0f ? gf : log(1.0f + exp(gf))) * av);
+    bf = 1.0f / (1.0f + exp(-bf));
+  };
   auto fetch = [&](uint start) {
 #pragma unroll
     for (uint n = 0; n < 2; ++n) {
@@ -3191,20 +3215,7 @@ kernel void vv_gdn_scan(bytes_in qkv [[buffer(0)]], bytes_in alpha [[buffer(1)]]
           kf[n][x] = half4(*(device const packed_half4*)(row + (a.k_heads + kq) * HD + 4 * x));
         }
       }
-      float qq = 0, kk = 0;
-#pragma unroll
-      for (uint x = 0; x < 2; ++x) {
-        const float4 q = float4(qf[n][x]), k = float4(kf[n][x]);
-        qq += dot(q, q);
-        kk += dot(k, k);
-      }
-#pragma unroll
-      for (uint o = 1; o < 16; o <<= 1) {  // the row's 16 threads: aligned lanes of one simdgroup
-        qq += simd_shuffle_xor(qq, ushort(o));
-        kk += simd_shuffle_xor(kk, ushort(o));
-      }
-      qn[n] = qq;
-      kn[n] = kk;
+      if constexpr (!Prefetch) norms(n);
     }
     if (tid < 32) {
       const uint e = tid * 8, i = start + e / R;
@@ -3217,13 +3228,18 @@ kernel void vv_gdn_scan(bytes_in qkv [[buffer(0)]], bytes_in alpha [[buffer(1)]]
     }
     if (tid < B && start + tid < len) {
       const uint r = r0 + start + tid;
-      const float x = at<float>(alpha + u64(r) * a.alpha_rs, 4, h) + dt;
-      gf = exp((x > 20.0f ? x : log(1.0f + exp(x))) * av);
-      bf = 1.0f / (1.0f + exp(-at<float>(beta + u64(r) * a.beta_rs, 4, h)));
+      gf = at<float>(alpha + u64(r) * a.alpha_rs, 4, h) + dt;
+      bf = at<float>(beta + u64(r) * a.beta_rs, 4, h);
       sf = a.has_snaps ? at<int>(snaps, a.snaps_rs, r) : -1;
+      if constexpr (!Prefetch) gates();
     }
   };
   auto stage = [&]() {
+    if constexpr (Prefetch) {  // the loads have had the block's rows to arrive
+      norms(0);
+      norms(1);
+      if (tid < B) gates();
+    }
 #pragma unroll
     for (uint n = 0; n < 2; ++n) {
       const uint e = (n * NT + tid) * 8;
@@ -3305,7 +3321,8 @@ template [[host_name("vv_gdn")]] kernel decltype(vv_gdn<GDN_ROWS>) vv_gdn<GDN_RO
 template [[host_name("vv_gdn1")]] kernel decltype(vv_gdn<1>) vv_gdn<1>;
 template [[host_name("vv_gdn_chunk64")]] kernel decltype(vv_gdn_chunk<64>) vv_gdn_chunk<64>;
 template [[host_name("vv_gdn_chunk128")]] kernel decltype(vv_gdn_chunk<128>) vv_gdn_chunk<128>;
-template [[host_name("vv_gdn_scan128")]] kernel decltype(vv_gdn_scan<128>) vv_gdn_scan<128>;
+template [[host_name("vv_gdn_scan128")]] kernel decltype(vv_gdn_scan<128, false>) vv_gdn_scan<128, false>;
+template [[host_name("vv_gdn_scan128p")]] kernel decltype(vv_gdn_scan<128, true>) vv_gdn_scan<128, true>;
 template [[host_name("vv_gdn_few64")]] kernel decltype(vv_gdn_few<64, 0>) vv_gdn_few<64, 0>;
 template [[host_name("vv_gdn_few128")]] kernel decltype(vv_gdn_few<128, 0>) vv_gdn_few<128, 0>;
 template [[host_name("vv_gdn_few_fold64")]] kernel decltype(vv_gdn_few<64, GDN_FEW_ROWS>) vv_gdn_few<64, GDN_FEW_ROWS>;
