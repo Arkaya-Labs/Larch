@@ -13793,6 +13793,47 @@ mod tests {
             );
         }
 
+        /// Two sessions taking turns on two state slots, every slot running or parked: a cut save
+        /// still runs as a row snapshot, into a parked state's slot moved to host memory once and
+        /// kept for the next, so the turns take fewer steps, reuse the same history and answer the
+        /// same tokens.
+        #[test]
+        fn a_cut_save_row_snapshot_runs_with_every_slot_parked() {
+            let turn = |session: u64, prompt: Vec<u32>| Request {
+                session,
+                keep_kv: true,
+                history_end: prompt.len() as u32 - 3,
+                ..Request::new(prompt, 4)
+            };
+            let run = |in_step: bool| {
+                let (mut e, h) =
+                    engine(Arch::Qwen35, 0, Box::<SuffixDrafter>::default(), 64, false);
+                e.sched.set_state_slots(2);
+                e.sched.row_snapshots = in_step;
+                let mut prompts: [Vec<u32>; 2] = [(1..=40).collect(), (2..=41).collect()];
+                let (mut ids, mut cached) = (Vec::new(), Vec::new());
+                let start = e.step;
+                for k in 0..4u32 {
+                    for (i, prompt) in prompts.iter_mut().enumerate() {
+                        let req = turn(9 + i as u64, prompt.clone());
+                        let got = drive(&mut e, &[h.submit(req).unwrap()]).remove(0);
+                        cached.push(got.usage.cached_tokens);
+                        ids.push(got.ids);
+                        let new: Vec<u32> =
+                            (0..20).map(|j| 50 + (j + 7 * k + i as u32) % 30).collect();
+                        *prompt = [&prompt[..prompt.len() - 3], &new[..]].concat();
+                    }
+                }
+                (ids, cached, e.step - start)
+            };
+            let (cut_ids, cut_cached, cut_steps) = run(false);
+            let (row_ids, row_cached, row_steps) = run(true);
+            assert_eq!(row_ids, cut_ids);
+            assert_eq!(row_cached, cut_cached);
+            // Every turn one prompt step fewer (with free slots alone only the first: 39 of 40).
+            assert_eq!(row_steps + 8, cut_steps);
+        }
+
         /// A pinned document past the ring answers as cold while pinned, and after its release
         /// and another document through the freed blocks and slots.
         #[test]

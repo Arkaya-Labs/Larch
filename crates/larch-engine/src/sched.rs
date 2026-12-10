@@ -1271,6 +1271,11 @@ pub(crate) struct Scheduler {
     /// State slots a step's row snapshots of cut saves held ([`StepPlan::row_cuts`]), free again
     /// once [`Self::cut_saves`] are copied out ([`Self::release_scratch`]).
     scratch_slots: Vec<u32>,
+    /// A state slot kept for the next cut save's row snapshot once one has held it
+    /// ([`Self::release_scratch`]), so a step of a load whose slots are all running or parked
+    /// moves a parked state to host memory once, not every turn. A start short of a slot takes it
+    /// back before any parked sequence goes whole ([`Self::take_slot`]).
+    cut_slot: Option<u32>,
     /// (new mark block, the mark block before it): the old checkpoint goes once the new one is
     /// saved, so a partial export never finds neither.
     pub(crate) retire: Vec<(u32, u32)>,
@@ -1486,6 +1491,7 @@ impl Scheduler {
             saves: Vec::new(),
             cut_saves: Vec::new(),
             scratch_slots: Vec::new(),
+            cut_slot: None,
             retire: Vec::new(),
             pin_mark: PIN_MARK,
             gave_way: Vec::new(),
@@ -1572,6 +1578,7 @@ impl Scheduler {
         assert!(self.is_idle(), "state slots change with drained requests");
         self.state_slots = n;
         self.free_slots = (0..n).rev().collect();
+        self.cut_slot = None;
         self.checkable = None;
         self.costs = Costs::default();
         self.accept = Hits::default();
@@ -3347,7 +3354,7 @@ impl Scheduler {
                 .map(|&(id, start, _)| (id, start))
                 .collect();
             for (id, start) in through {
-                let slot = match self.free_slots.pop() {
+                let slot = match self.cut_slot.take().or_else(|| self.free_slots.pop()) {
                     Some(slot) => Some(slot),
                     None => self.spill_parked_slot(plan),
                 };
@@ -3403,6 +3410,9 @@ impl Scheduler {
         if let Some(slot) = self.spill_parked_slot(plan) {
             return Some(slot);
         }
+        if let Some(slot) = self.cut_slot.take() {
+            return Some(slot);
+        }
         let session = self.next_evicted(|p| p.state.is_some())?;
         self.drop_parked(session, &mut plan.n_reclaimed)
     }
@@ -3425,8 +3435,21 @@ impl Scheduler {
     /// Frees the slots this step's cut saves held ([`Self::scratch_slots`]), once the engine has
     /// copied [`Self::cut_saves`] out.
     pub(crate) fn release_scratch(&mut self) {
-        let held = std::mem::take(&mut self.scratch_slots);
+        let mut held = std::mem::take(&mut self.scratch_slots);
+        if self.cut_slot.is_none() {
+            self.cut_slot = held.pop();
+        }
         self.free_slots.extend(held);
+    }
+
+    /// Whether a cut save may be a row snapshot ([`Self::snapshots`]): a slot can hold it, the
+    /// kept one, a free one past the `own` a start takes, or a parked state's that moves to host
+    /// memory. At 16 conversations on 4 seats (SP3b, 10 Dec) every slot was running or parked, so a
+    /// test of free slots alone never let one run.
+    fn cut_room(&self, own: usize) -> bool {
+        self.cut_slot.is_some()
+            || self.free_slots.len() > own
+            || (self.state_size > 0 && self.parked.values().any(|p| p.state.is_some()))
     }
 
     /// The slot of the newest running snapshot, for a start that finds every other slot a running
@@ -4459,11 +4482,7 @@ impl Scheduler {
                 } else {
                     usize::MAX
                 })
-                .min(self.reqs[&id].to_snapshot(
-                    n_kv,
-                    self.row_snapshots,
-                    !self.free_slots.is_empty(),
-                ));
+                .min(self.reqs[&id].to_snapshot(n_kv, self.row_snapshots, self.cut_room(0)));
             // Another request shares (or is about to join) the step: it waits for one tile, not
             // an image. Zero: this one's image waits for the next step.
             let len = self.image_chunk(id, n_kv, len);
@@ -4833,7 +4852,7 @@ impl Scheduler {
             Some(p) if !global && session_reuse > 0 && p.state.is_some() => 0,
             _ => 1,
         };
-        let row_cut = self.row_snapshots && self.free_slots.len() > own;
+        let row_cut = self.row_snapshots && self.cut_room(own);
         let cut_by = if r.parks_as() == 0 || (cut_save && !row_cut) {
             save_by
         } else {
@@ -5425,6 +5444,7 @@ impl Scheduler {
         self.running.clear();
         self.waiting.clear();
         let parked: HashSet<u32> = self.parked.values().filter_map(|p| p.state).collect();
+        self.cut_slot = None;
         self.free_slots = (0..self.state_slots)
             .rev()
             .filter(|s| !parked.contains(s))
@@ -5588,6 +5608,8 @@ mod tests {
             // Each running request holds a state slot of its own, and only while it runs; a slot is
             // free, a running request's, its snapshot's or a parked sequence's, never two of them.
             let mut slots: Vec<u32> = self.free_slots.clone();
+            slots.extend(self.cut_slot);
+            slots.extend(self.scratch_slots.iter().copied());
             for r in self.reqs.values() {
                 let running = self.running.contains(&r.id);
                 assert_eq!(r.state_slot.is_some(), running && self.state_slots > 0);
