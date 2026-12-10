@@ -300,6 +300,10 @@ struct kernels {
 //   planes passes (3 rows or more) leaves the down pass's f32 sums to its tail, vv_moe_down_tail_reduce, which adds
 //   them by weight as vv_moe_reduce does, rounds to f16 as t holds them, and adds as vv_moe_down_tail does: one
 //   dispatch fewer a MoE layer (40 a q36 check step) and no t. 0 keeps vv_moe_reduce into t, then the tail.
+// LARCH_METAL_SHARED_JOIN (default 1): fused_moe_in's shared gate and up at 3 to 16 rows (a check step), planes
+//   weights mmvq runs on the matrix tile, run in one vv_pl_mxs dispatch (mmvq_mx_join, under LARCH_METAL_MX_JOIN),
+//   each segment as its own mmvq runs it, so the same bytes: one dispatch fewer a MoE layer (40 a q36 check step).
+//   0 runs each as its mmvq.
 struct feed {
   bool concurrent = true, commit = true, profile = false, simd_kernels = true, moe_prefetch = true, gdn_wide = true,
        moe_narrow = true, gdn_chunk = true, gdn_few = true, attn_nax = true, attn_nax_hm = false, moe_nax = true,
@@ -307,7 +311,7 @@ struct feed {
        dense_splash = true, fused_proj_add = true, fused_gdn = true, fused_moe_in = true, fused_gdn_in = true,
        quant_gemm = true, prefill_tile = false, gdn_scan = true, lazy_reads = true, gdn_conv_rows = false,
        dense_planes = true, sp_top16 = true, span_wide = true, mx_pad = true, gemv_mx = true, mx_join = true,
-       moe_keep = true, norm_staged = true, moe_tail_reduce = true;
+       moe_keep = true, norm_staged = true, moe_tail_reduce = true, shared_join = true;
   uint32_t moe_staged_rows = 0, span_splits = 0, pl_tile_rows = 0, span_split_blocks = ATTN_SPAN_SPLIT_BLOCKS;
 };
 static constexpr uint32_t first_commit = 32, commit_every = 128;
@@ -450,7 +454,8 @@ static larch_status read_feed(feed* f) {
                                  std::pair{"LARCH_METAL_MX_JOIN", &f->mx_join},
                                  std::pair{"LARCH_METAL_MOE_KEEP", &f->moe_keep},
                                  std::pair{"LARCH_METAL_NORM_STAGED", &f->norm_staged},
-                                 std::pair{"LARCH_METAL_MOE_TAIL_REDUCE", &f->moe_tail_reduce}}) {
+                                 std::pair{"LARCH_METAL_MOE_TAIL_REDUCE", &f->moe_tail_reduce},
+                                 std::pair{"LARCH_METAL_SHARED_JOIN", &f->shared_join}}) {
     const char* c = std::getenv(name);
     if (c && std::strcmp(c, "0") && std::strcmp(c, "1"))
       return vv_fail(LARCH_ERR_INVALID_ARG, std::string(name) + " must be 0 or 1");
@@ -2179,9 +2184,9 @@ int pl_tile(const mtl_stream* s, int64_t rows, int64_t pairs, int64_t experts) {
 // chunk's passes launch no thousands of empty threadgroups. Weighted
 // (wt), the down pass's f32 sums go to scratch [pairs, n] and vv_moe_reduce adds them by weight in ascending slot
 // order (a: mmvq_id's arguments), as ROW_SHARE's weighted route does; with sums_out, the reduce is left to the caller
-// and *sums_out is those sums (LARCH_METAL_MOE_TAIL_REDUCE). LARCH_METAL_MOE_KEEP: a gate/up pass (each chunk of a prompt step too)
-// groups into the stream's moe_keep and stores its activation there in grouped order too; a down pass over exactly
-// that activation (s->kept) skips its grouping and gather and reads them.
+// and *sums_out is those sums (LARCH_METAL_MOE_TAIL_REDUCE). LARCH_METAL_MOE_KEEP: a gate/up pass (each chunk of a
+// prompt step's too) groups into the stream's moe_keep and stores its activation there in grouped order too; a down
+// pass over exactly that activation (a chunk of s->kept) skips its grouping and gather and reads them.
 // One K partition: the 2-partition passes asked 33,792 bytes of threadgroup memory on the M5 (limit 32,768), and
 // Splash measured them 0-8% apart (gguf-moe partitions). Planes weights (moe_planes) take the planes passes, args'
 // plane1 and meta pl_layout's tile-relative offsets; GGUF rows the native passes, plane1 their row bytes.
@@ -3393,10 +3398,13 @@ void proj(mtl_stream* s, const view& x, const std::vector<proj_part>& parts) {
   groups(s, pso, {xa, w[0], w[1], w[2], w[3], up, o[0], o[1], o[2], o[3]}, a, first, NSUInteger(32 * sg));
 }
 
+static bool mmvq_mx_join(mtl_stream* s, const view& x, const proj_part* parts, size_t count);
+
 // rmsnorm, then one vv_proj for the router's and the shared gate input's gemms and, at 1 row on a Q3_K to Q6_K shared
 // gate and up of one format, the shared expert's gate, up and silu_mul (fused_moe_gate_up's arithmetic on mmvq's
 // one-row sums), then moe_route: 3 dispatches of 7 at a decode row. At 2 to 16 rows the shared gate, up and silu_mul
-// run as their ops (mmvq leaves its one-row kernel there): 6 of 7. Every output is its op's bytes; the two gemms the
+// run as their ops (mmvq leaves its one-row kernel there): 6 of 7, or 5 where LARCH_METAL_SHARED_JOIN runs the gate and
+// up in one vv_pl_mxs dispatch. Every output is its op's bytes; the two gemms the
 // entry replaces are gemm's own columns (vv_gemv_mx's, else vv_gemv's: proj_takes). Fewer than two projections to join
 // (no shared expert, more than 16 rows, an f16 weight gemm would not run on the tile vv_proj has) and
 // LARCH_METAL_FUSED_MOE_IN=0 answer UNSUPPORTED before anything is written, as does any refusal of the ops it runs.
@@ -3457,7 +3465,17 @@ larch_status fused_moe_in(larch_stream* vs, const larch_tensor* x, const larch_t
   if (st || (st = moe_route(vs, logits, 0.0f, ids, weights)) || !shared_gate_w || joint) return st;
   const larch_tensor g{&s->fuse, 0, LARCH_F16, 2, {rows, sf}, {sf, 1}},
       u{&s->fuse, uint64_t(rows * sf) * 2, LARCH_F16, 2, {rows, sf}, {sf, 1}};
-  if ((st = mmvq(vs, shared_gate_w, h, nullptr, &g)) || (st = mmvq(vs, shared_up_w, h, nullptr, &u))) return st;
+  // LARCH_METAL_SHARED_JOIN: the shared gate and up in one vv_pl_mxs dispatch where the matrix tile runs both.
+  bool joined = false;
+  st = run("fused_moe_in", [&] {
+    if (!s->dev->fed.shared_join) return;
+    const proj_part pp[2] = {{c.shared_gate.b_t, view(cpu::check_tensor(sizer(vs), &g, "g")), view()},
+                             {c.shared_up.b_t, view(cpu::check_tensor(sizer(vs), &u, "u")), view()}};
+    joined = mmvq_mx_join(s, view(c.norm.out), pp, 2);
+  });
+  if (st) return st;
+  if (!joined && ((st = mmvq(vs, shared_gate_w, h, nullptr, &g)) || (st = mmvq(vs, shared_up_w, h, nullptr, &u))))
+    return st;
   return silu_mul(vs, &g, &u, shared_act);
 }
 
