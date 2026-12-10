@@ -79,6 +79,9 @@ const PING: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 /// 27 Nov 2026); past it the context only takes memory no layer needs. `--set max_context=8192`
 /// keeps the old plan.
 const SERVE_CONTEXT: u32 = 32_768;
+
+/// `max_batch_seqs` serve runs with a drafter beside the model and no `--set max_batch_seqs`.
+const SERVE_DRAFTER_SEATS: u32 = 4;
 /// `/v1/completions`' `max_tokens` when unset, as OpenAI and vLLM have it.
 const COMPLETION_TOKENS: u32 = 16;
 /// How far back `/api/status`'s throughput reaches, in buckets of [`BUCKET_MS`].
@@ -207,6 +210,22 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
     // way moves there too, and goes on where it stopped. On a 24 GB Mac four agents' KV past the
     // pool is about 1 GB; one 1M-token chat on the 35B is about 20 GB.
     crate::set_kv_spill(&mut load, larch_fetch::data_dir().ok().as_deref());
+    // A DFlash drafter beside the model guesses for as many chats as memory allows
+    // (`crate::set_drafter_beside`). With it serve runs four seats unless `--set max_batch_seqs`
+    // says otherwise: every chat seated guesses with the drafter, and on the 24 GB M5 (q36, 10 Dec)
+    // four seats ran 4 chats at 125-131 tok/s, 8 chats at 117.6 and 16 conversations at
+    // 118.8-121.7, where the default 16 gave 4 chats 8 state slots and 2 draft seats (99.7-101.6
+    // against 110.7-110.9 at four seats, 9 Dec). LARCH_SERVE_SEATS=0 keeps the knob's default.
+    // ponytail: four is the 24 GB measurement; size the seats from the drafter's plan once a
+    // 64 GB Mac shows eight seats beat four there.
+    if let Some(drafter) = crate::set_drafter_beside(&mut load) {
+        writeln!(err, "larch: drafter {}", drafter.display())?;
+        let seats_set = (load.knob_overrides.iter()).any(|(k, _)| *k == knob_id::MAX_BATCH_SEQS);
+        if !seats_set && !env::var("LARCH_SERVE_SEATS").is_ok_and(|v| v == "0") {
+            load.knob_overrides
+                .push((knob_id::MAX_BATCH_SEQS, f64::from(SERVE_DRAFTER_SEATS)));
+        }
+    }
     // An agent waits on its whole next turn, so a new prompt runs at once beside the others'
     // replies rather than in paced pieces: on a 24 GB Mac four agents' first-token p50 fell from
     // 9.3 s to 3.5 s and the replay's wall time by 11 % (29 Nov 2026). LARCH_DECODE_SHARE still

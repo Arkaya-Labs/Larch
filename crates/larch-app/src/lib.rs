@@ -1181,6 +1181,9 @@ impl App {
         // disk instead of losing it, and its next turn goes on from there.
         larch::set_kv_spill(&mut opts, Some(self.inner.data.as_path()));
         window(&mut opts, self.inner.max_context, self.inner.coding_on());
+        // A DFlash drafter beside the model guesses for the chats memory allows; the load plans
+        // it and goes without it where it would cost a chat (LARCH_DRAFTER_BESIDE=0: none).
+        larch::set_drafter_beside(&mut opts);
         // A vision projector beside the model loads with it (the engine makes room for a few
         // images); one that will not (a backend without the vision ops, a device without the room)
         // leaves the model to load alone, as it did before projectors were looked for, and the app
