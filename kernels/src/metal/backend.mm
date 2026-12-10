@@ -345,19 +345,28 @@ struct mtl_stream : larch_stream {
   id<MTLBuffer> sp_parts;      // sample_prep's partials (vv_sp_part), grown on demand; nil before
   id<MTLBuffer> moe_scratch;   // grouped mmvq_id's pair lists and weighted partials, grown on demand; nil before
   id<MTLBuffer> moe_ids;       // mmvq_id_mixed's remapped ids (vv_moe_remap), grown on demand; nil before
-  // LARCH_METAL_MOE_KEEP: the last staged gate/up pass's tiles, grouped routes and grouped activation (moe_staged's
-  // layout of its scratch), grown on demand by that pass; nil before.
+  // LARCH_METAL_MOE_KEEP: where staged gate/up passes keep their tiles, grouped routes and grouped activation
+  // (moe_staged's layout of its scratch), from kept.used on; a pass that does not fit takes a new, larger buffer
+  // (the chunks kept in the old one hold it). nil before.
   id<MTLBuffer> moe_keep;
-  // What moe_keep holds, while `valid`: the activation that gate/up pass wrote (act_buf from act_off, f16 [rows,
-  // slots, n], rows rs apart) from ids (ids_buf from ids_off, ids_rs apart) over `experts`, on `tile` (pl_tile's
-  // index, planes or not). encode and blit clear it when anything writes those bytes, a sync when the host may.
+  // One staged gate/up call's kept chunk: the activation it wrote (act_buf from act_off, f16 [rows, slots, n], rows rs
+  // apart) from ids (ids_buf from ids_off, ids_rs apart) over `experts`, on `tile` (pl_tile's index, planes or not);
+  // its tiles at `base` of buf, routes after them, the grouped activation at act_at.
   struct kept_route {
-    bool valid = false, planes = false;
+    bool planes = false;
     const void *act_buf = nullptr, *ids_buf = nullptr;
     uint64_t act_off = 0, act_end = 0, act_rs = 0, ids_off = 0, ids_end = 0, ids_rs = 0;
     int64_t rows = 0, slots = 0, n = 0, experts = 0;
     int tile = 0;
-    uint64_t act_at = 0;  // the grouped activation's offset in moe_keep (its tiles at 0, routes after them)
+    id<MTLBuffer> buf;
+    uint64_t base = 0, act_at = 0;
+  };
+  // The chunks of the last fused_moe_gate_up (one a staged call: a prompt chunk past PL_GROUP_MAX_PAIRS routes takes
+  // several, contiguous), each for the down pass over it. encode and blit drop them all when anything writes those
+  // activations or ids, a sync when the host may; any other staged call drops them too.
+  struct kept_routes {
+    std::vector<kept_route> chunks;
+    uint64_t used = 0;  // bytes of moe_keep the chunks take
   } kept;
   id<MTLBuffer> qsa_scratch;   // qsa_attn's scores, picked blocks and split partials, grown on demand; nil before
   mtl_buffer fuse{};  // fused_moe_down's two f16 [rows, d] outputs, grown on demand; buf nil before
@@ -1230,7 +1239,7 @@ static larch_status stream_create(larch_device* vd, larch_stream** out) {
 static larch_status stream_sync(larch_stream* vs) {
   auto* s = static_cast<mtl_stream*>(vs);
   larch_status st = LARCH_OK;
-  s->kept.valid = false;  // past a sync the host may write any shared buffer
+  s->kept.chunks.clear();  // past a sync the host may write any shared buffer
   @autoreleasepool {
     flush(s);
     for (id<MTLCommandBuffer> cb in s->pending) {
@@ -1269,7 +1278,7 @@ static larch_status stage(mtl_stream* s, uint64_t n, uint64_t* at) {
 }
 
 static void blit(mtl_stream* s, id<MTLBuffer> from, uint64_t from_off, id<MTLBuffer> to, uint64_t to_off, uint64_t n) {
-  s->kept.valid = false;  // a copy may land on the kept activation or ids
+  s->kept.chunks.clear();  // a copy may land on the kept activations or ids
   if (touches_lazy(s, from, false) || touches_lazy(s, to, true)) settle(s);
   end_compute(s);
   id<MTLBlitCommandEncoder> e = [current(s) blitCommandEncoder];
@@ -1493,14 +1502,17 @@ void encode(mtl_stream* s, id<MTLComputePipelineState> pso, std::initializer_lis
       settle(s);
       break;
     }
-  if (s->kept.valid)  // a dispatch that writes the kept activation or ids ends what moe_keep stands for
+  // A dispatch that writes a kept activation or its ids ends what moe_keep stands for.
+  for (size_t i = 0; i < s->kept.chunks.size(); ++i)
     for (const arg& b : bufs) {
       if (b.ro) continue;
       const void* p = (__bridge const void*)b.buf;
       const uint64_t lo = b.off, hi = b.len > UINT64_MAX - b.off ? UINT64_MAX : b.off + b.len;
-      const auto& k = s->kept;
-      if ((p == k.act_buf && lo < k.act_end && k.act_off < hi) || (p == k.ids_buf && lo < k.ids_end && k.ids_off < hi))
-        s->kept.valid = false;
+      const auto& k = s->kept.chunks[i];
+      if ((p == k.act_buf && lo < k.act_end && k.act_off < hi) || (p == k.ids_buf && lo < k.ids_end && k.ids_off < hi)) {
+        s->kept.chunks.clear();
+        break;
+      }
     }
   const feed& f = s->dev->fed;
   @autoreleasepool {
@@ -2167,7 +2179,7 @@ int pl_tile(const mtl_stream* s, int64_t rows, int64_t pairs, int64_t experts) {
 // chunk's passes launch no thousands of empty threadgroups. Weighted
 // (wt), the down pass's f32 sums go to scratch [pairs, n] and vv_moe_reduce adds them by weight in ascending slot
 // order (a: mmvq_id's arguments), as ROW_SHARE's weighted route does; with sums_out, the reduce is left to the caller
-// and *sums_out is those sums (LARCH_METAL_MOE_TAIL_REDUCE). LARCH_METAL_MOE_KEEP: a gate/up pass of up to 32 rows
+// and *sums_out is those sums (LARCH_METAL_MOE_TAIL_REDUCE). LARCH_METAL_MOE_KEEP: a gate/up pass (each chunk of a prompt step too)
 // groups into the stream's moe_keep and stores its activation there in grouped order too; a down pass over exactly
 // that activation (s->kept) skips its grouping and gather and reads them.
 // One K partition: the 2-partition passes asked 33,792 bytes of threadgroup memory on the M5 (limit 32,768), and
@@ -2185,28 +2197,51 @@ void moe_staged(mtl_stream* s, const view& w, const view* u, const view& x, cons
   const uint64_t tiles = uint64_t(pairs) * sizeof(pl_moe_tile), routes = (uint64_t(pairs) * 4 + 15) / 16 * 16,
                  grouped = (uint64_t(pairs) + tile_rows) * uint64_t(k) * 2,
                  sums = weighted ? uint64_t(pairs * n) * 4 : 0;
-  // LARCH_METAL_MOE_KEEP: a down pass over the activation the last gate/up pass kept (x is that pass's out, [rows,
-  // slots, k] from the same ids, its tiles), whose grouping and grouped rows moe_keep already holds.
-  mtl_stream::kept_route& kp = s->kept;
-  const bool reuse = !u && kp.valid && s->moe_keep && x.ndim == 3 && (__bridge const void*)x.b->buf == kp.act_buf &&
-                     x.off == kp.act_off && x.rs == kp.act_rs && x.rows == kp.rows && slots == kp.slots &&
-                     k == kp.n && experts == kp.experts && tile == kp.tile && planes == kp.planes &&
-                     (__bridge const void*)ids.b->buf == kp.ids_buf && ids.off == kp.ids_off && ids.rs == kp.ids_rs;
-  kp.valid = false;  // whatever runs now, the kept tiles serve at most this pass
+  // LARCH_METAL_MOE_KEEP: a down pass over an activation a gate/up pass kept (x is that pass's out, [rows, slots, k]
+  // from the same ids, its tiles), whose grouping and grouped rows moe_keep already holds.
+  auto& kept = s->kept.chunks;
+  const auto same = [&](const mtl_stream::kept_route& c) {
+    return x.ndim == 3 && (__bridge const void*)x.b->buf == c.act_buf && x.off == c.act_off && x.rs == c.act_rs &&
+           x.rows == c.rows && slots == c.slots && k == c.n && experts == c.experts && tile == c.tile &&
+           planes == c.planes && (__bridge const void*)ids.b->buf == c.ids_buf && ids.off == c.ids_off &&
+           ids.rs == c.ids_rs;
+  };
+  mtl_stream::kept_route kr;
+  bool reuse = false;
+  if (!u)
+    for (size_t i = 0; i < kept.size() && !reuse; ++i)
+      if (same(kept[i])) {
+        kr = kept[i];
+        kept.erase(kept.begin() + ptrdiff_t(i));
+        reuse = true;
+      }
   // A gate/up pass keeps its activation for the down pass that follows (fused_moe_gate_up's out: route order, dense).
-  const bool keep = u && s->dev->fed.moe_keep && o.dtype == LARCH_F16 && o.ndim == 3 && x.rows <= 32 &&
+  const bool keep = u && s->dev->fed.moe_keep && o.dtype == LARCH_F16 && o.ndim == 3 &&
                     o.rs == uint64_t(slots * n) * 2 && n % 256 == 0;
-  const uint64_t kept_act = keep ? (uint64_t(pairs) + tile_rows) * uint64_t(n) * 2 : 0;
-  if (keep && s->moe_keep.length < tiles + routes + kept_act) {
+  // Any staged call but a kept chunk's down drops the others, unless it is the next chunk of the same gate/up call
+  // (its activation and ids start where the last kept chunk's end).
+  const bool next = keep && !kept.empty() && kept.back().act_buf == (__bridge const void*)o.b->buf &&
+                    kept.back().act_end == o.off && kept.back().ids_buf == (__bridge const void*)ids.b->buf &&
+                    kept.back().ids_end == ids.off;
+  if (!reuse && !next) {
+    kept.clear();
+    s->kept.used = 0;
+  }
+  const uint64_t kept_act = keep ? (uint64_t(pairs) + tile_rows) * uint64_t(n) * 2 : 0,
+                 kept_bytes = (tiles + routes + kept_act + 255) / 256 * 256;
+  if (keep && (!s->moe_keep || s->moe_keep.length < s->kept.used + kept_bytes)) {
+    const uint64_t len = std::max<uint64_t>(2 * (s->kept.used + kept_bytes), s->moe_keep.length);
     @autoreleasepool {
-      s->moe_keep = [s->dev->dev newBufferWithLength:tiles + routes + kept_act options:MTLResourceStorageModePrivate];
+      s->moe_keep = [s->dev->dev newBufferWithLength:len options:MTLResourceStorageModePrivate];
     }
     if (!s->moe_keep) throw std::bad_alloc();
+    s->kept.used = 0;  // the chunks kept so far hold the old buffer
   }
+  const uint64_t base = keep ? s->kept.used : reuse ? kr.base : 0;
   id<MTLBuffer> scratch = moe_scratch(s, tiles + routes + (reuse ? 0 : grouped) + sums);
-  id<MTLBuffer> plan = (keep || reuse) ? s->moe_keep : scratch;  // where the tiles and routes live, the same layout
-  const arg tl{plan, 0, tiles}, rt{plan, tiles, routes},
-      xg = reuse ? arg{s->moe_keep, kp.act_at, grouped} : arg{scratch, tiles + routes, grouped},
+  id<MTLBuffer> plan = keep ? s->moe_keep : reuse ? kr.buf : scratch;  // the tiles and routes, the same layout
+  const arg tl{plan, base, tiles}, rt{plan, base + tiles, routes},
+      xg = reuse ? arg{kr.buf, kr.act_at, grouped} : arg{scratch, tiles + routes, grouped},
       part{scratch, tiles + routes + (reuse ? 0 : grouped), sums};
   pl_moe_args p = {};
   if (!reuse) {
@@ -2235,24 +2270,27 @@ void moe_staged(mtl_stream* s, const view& w, const view* u, const view& x, cons
       const pl_offsets l = pl_layout(p.fmt, uint64_t(u->rows), uint64_t(k));
       p.up_plane1 = l.plane1, p.up_meta = l.meta;
     }
-    const arg ka = keep ? arg{s->moe_keep, tiles + routes, kept_act} : at(o);  // unkept: o again, never stored to
+    const arg ka = keep ? arg{s->moe_keep, base + tiles + routes, kept_act} : at(o);  // unkept: o, never stored to
     p.keep = keep ? 1u : 0u;
     groups(s, planes ? kk.pl_st_gu[tile] : kk.moe_st_gu,
            {input(xg), input(w), input(*u), input(tl), input(rt), at(o), ka}, p, n / 32, 64, max_tiles);
     if (keep) {
-      const view& iv = ids;
-      kp.valid = true;
-      kp.planes = planes;
-      kp.act_buf = (__bridge const void*)o.b->buf;
-      kp.act_off = o.off;
-      kp.act_end = o.off + uint64_t(o.rows) * o.rs;
-      kp.act_rs = o.rs;
-      kp.ids_buf = (__bridge const void*)iv.b->buf;
-      kp.ids_off = iv.off;
-      kp.ids_end = iv.off + uint64_t(iv.rows) * iv.rs;
-      kp.ids_rs = iv.rs;
-      kp.rows = x.rows, kp.slots = slots, kp.n = n, kp.experts = experts, kp.tile = tile;
-      kp.act_at = tiles + routes;
+      mtl_stream::kept_route c;
+      c.planes = planes;
+      c.act_buf = (__bridge const void*)o.b->buf;
+      c.act_off = o.off;
+      c.act_end = o.off + uint64_t(o.rows) * o.rs;
+      c.act_rs = o.rs;
+      c.ids_buf = (__bridge const void*)ids.b->buf;
+      c.ids_off = ids.off;
+      c.ids_end = ids.off + uint64_t(ids.rows) * ids.rs;
+      c.ids_rs = ids.rs;
+      c.rows = x.rows, c.slots = slots, c.n = n, c.experts = experts, c.tile = tile;
+      c.buf = s->moe_keep;
+      c.base = base;
+      c.act_at = base + tiles + routes;
+      kept.push_back(c);
+      s->kept.used = base + kept_bytes;
     }
     return;
   }
@@ -3179,22 +3217,36 @@ larch_status fused_moe_gate_up(larch_stream* vs, const larch_tensor* gate_w, con
   });
 }
 
-// LARCH_METAL_MOE_TAIL_REDUCE: where mmvq_id's call c (weighted, on planes experts) takes the staged passes in one
-// call (moe_planes from 3 rows, at most PL_GROUP_MAX_PAIRS routes), runs them without vv_moe_reduce and sets *sums to
-// the down pass's f32 sums [rows * slots, n]: true. False, having encoded nothing, where it does not (mmvq_id runs).
-bool staged_down_sums(mtl_stream* s, const cpu::mmvq_id_checked& c, arg* sums) {
-  const view w = c.w, x = c.x, ids = c.ids, wt = c.weights, o = c.out;
+// LARCH_METAL_MOE_TAIL_REDUCE: where mmvq_id's call c (weighted, on planes experts) takes the staged passes (moe_planes
+// from 3 rows), runs them as moe_planes does, in calls of at most PL_GROUP_MAX_PAIRS routes, each without vv_moe_reduce
+// and followed by fused_moe_down's tail on its rows (vv_moe_down_tail_reduce: the shared expert's gated output in sh,
+// f16 [rows, d] at sh_off of s->fuse, by gate when `shared`, then the weighted sums), onto x: true. False, having
+// encoded nothing, where it does not (mmvq_id and vv_moe_down_tail run).
+bool staged_down_tail(mtl_stream* s, const cpu::mmvq_id_checked& c, const view& x, const view& gate, bool shared) {
+  const view w = c.w, a = c.x, ids = c.ids, wt = c.weights, o = c.out;
   const kernels& kk = s->dev->k;
   const int64_t slots = ids.cols, n = o.shape[o.ndim - 1], k = w.cols;
   if (!s->dev->fed.moe_tail_reduce || !kk.moe_down_tail_reduce || !kk.pl_st_gu[0] || !wt.b || c.bias.buf ||
-      pl_planes_of(w.dtype) == PL_FORMATS || x.rows < 3 || x.rows * slots > int64_t(PL_GROUP_MAX_PAIRS))
+      pl_planes_of(w.dtype) == PL_FORMATS || a.rows < 3 || slots > int64_t(PL_GROUP_MAX_PAIRS))
     return false;
-  // moe_planes' own layout test, so the passes run as its staged call would.
+  // moe_planes' own layout test, so the passes run as its staged calls would.
   if (n <= 0 || k % 256 || n % 64 || w.rows % n || w.rows / n > MOE_ROUTE_MAX || ids.rs != uint64_t(slots) * 4 ||
-      x.off % 16 || x.rs % 16 || (x.ndim == 3 && x.rs != uint64_t(slots * k) * 2) || w.off % 16 ||
+      a.off % 16 || a.rs % 16 || (a.ndim == 3 && a.rs != uint64_t(slots * k) * 2) || w.off % 16 ||
       w.rows > UINT32_MAX || k > UINT32_MAX)
     return false;
-  moe_staged(s, w, nullptr, x, ids, wt, o, id_args{}, sums);
+  const int64_t per = int64_t(PL_GROUP_MAX_PAIRS) / slots, d = x.cols;
+  for (int64_t r0 = 0; r0 < a.rows; r0 += per) {
+    const int64_t r = std::min(per, a.rows - r0);
+    const view xr = rows_of(x, r0, r), wr = rows_of(wt, r0, r);
+    arg sums{};
+    moe_staged(s, w, nullptr, rows_of(a, r0, r), rows_of(ids, r0, r), wr, rows_of(o, r0, r), id_args{}, &sums);
+    const arg sa{s->fuse.buf, uint64_t(r0 * d) * 2, uint64_t(r * d) * 2};
+    each(s, kk.moe_down_tail_reduce,
+         {at(xr), input(sa), shared ? input(rows_of(gate, r0, r)) : input(sa), input(sums), input(wr)},
+         moe_tail_reduce_args{xr.rs, uint64_t(d) * 2, shared ? gate.rs : 0, wr.rs, shared ? 1u : 0u, u32(d),
+                              u32(slots), 0},
+         d, r);
+  }
   return true;
 }
 
@@ -3220,21 +3272,12 @@ larch_status fused_moe_down(larch_stream* vs, const larch_tensor* down_w, const 
   const uint64_t one = uint64_t(rows * d) * 2;
   const larch_tensor sh{&s->fuse, 0, LARCH_F16, 2, {rows, d}, {d, 1}}, t{&s->fuse, one, LARCH_F16, 2, {rows, d}, {d, 1}};
   if (shared_w && (st = mmvq(vs, shared_w, shared_act, nullptr, &sh))) return st;
-  // LARCH_METAL_MOE_TAIL_REDUCE: the routed down's f32 sums, unweighted, for the tail to add (staged_down_sums).
-  arg sums{};
-  bool summed = false;
-  st = run("fused_moe_down", [&] { summed = staged_down_sums(s, c.down, &sums); });
-  if (st) return st;
-  if (summed)
-    return run("fused_moe_down", [&] {
-      const view xv = c.x, wv = c.down.weights;
-      const arg sa{s->fuse.buf, 0, one};
-      each(s, ks(vs).moe_down_tail_reduce,
-           {at(xv), input(sa), shared_w ? input(view(c.shared_gate)) : input(sa), input(sums), input(wv)},
-           moe_tail_reduce_args{xv.rs, uint64_t(d) * 2, shared_w ? uint64_t(c.shared_gate.row_bytes) : 0, wv.rs,
-                                shared_w ? 1u : 0u, u32(d), u32(c.down.ids.cols), 0},
-           d, rows);
-    });
+  // LARCH_METAL_MOE_TAIL_REDUCE: the routed down's f32 sums go straight to the tail, a call at a time.
+  bool tailed = false;
+  st = run("fused_moe_down", [&] {
+    tailed = staged_down_tail(s, c.down, view(c.x), shared_w ? view(c.shared_gate) : view(), shared_w != nullptr);
+  });
+  if (st || tailed) return st;
   if ((st = mmvq_id(vs, down_w, act, ids, nullptr, weights, &t))) return st;
   return run("fused_moe_down", [&] {
     const view xv = c.x;

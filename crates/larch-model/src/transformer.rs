@@ -120,6 +120,9 @@ struct Fused {
     /// `moe` past [`MMVQ_SLICE_ROWS`] rows to `FUSED_ID_ROWS - 1` where the matrix tile takes them
     /// ([`metal_matrix_rows`]), a shared expert then running as its ops ([`Transformer::moe_fusable`]).
     moe_wide: bool,
+    /// `moe` from `FUSED_ID_ROWS` rows (prompt steps) on Apple10 Metal, the shared expert as its ops beside it, so
+    /// a prompt chunk's routed experts group once for gate, up and down and their down adds in the tail.
+    moe_prompt: bool,
 }
 const FUSED: Fused = Fused {
     moe: true,
@@ -129,6 +132,7 @@ const FUSED: Fused = Fused {
     attn_in: true,
     gdn: false,
     moe_wide: false,
+    moe_prompt: false,
 };
 /// Metal's fused entries on by default: attn_in, proj_add, gdn, moe_in and gdn_in, each the sequence's bytes
 /// (kernels/tests/fused.cpp) in fewer dispatches (attn_in drops the gated split's two selector gemms; proj_add the
@@ -155,6 +159,7 @@ const NO_FUSED: Fused = Fused {
     attn_in: false,
     gdn: false,
     moe_wide: false,
+    moe_prompt: false,
 };
 
 /// What the MoE block's inputs leave for its experts: the route's ids and weights, and the shared expert's down
@@ -220,6 +225,10 @@ fn fused_defaults(backend: Backend, arch_code: u32) -> Fused {
         Backend::Metal => Fused {
             moe: !std::env::var("LARCH_METAL_FUSED_MOE").is_ok_and(|v| v == "0"),
             moe_wide: !std::env::var("LARCH_METAL_FUSED_MOE_WIDE").is_ok_and(|v| v == "0"),
+            // Prompt steps (33 rows up) too: their routed experts ran 7 grouping, gather and reduce dispatches a
+            // layer (q36 ~216-row steps: 290 a step, 15.8 ms, M5 10 Dec); fused, 2, with KEEP and TAIL_REDUCE.
+            // LARCH_METAL_FUSED_MOE_PROMPT=0 keeps the sequence there.
+            moe_prompt: !std::env::var("LARCH_METAL_FUSED_MOE_PROMPT").is_ok_and(|v| v == "0"),
             ..METAL_FUSED
         },
         _ => NO_FUSED,
@@ -3990,11 +3999,18 @@ impl Transformer {
         ops::add(s, x, &y, x)
     }
 
-    /// Whether a MoE block at `rows` rows takes [`Fused::moe_wide`]: past mmvq's rows, on the matrix tile's.
+    /// Whether a MoE block at `rows` rows takes the fused entries past mmvq's rows, its shared expert beside them:
+    /// [`Fused::moe_wide`] to `FUSED_ID_ROWS - 1` on the matrix tile's rows, [`Fused::moe_prompt`] from there on
+    /// Apple10 Metal.
     fn moe_wide(&self, rows: i64) -> bool {
-        self.fused_on.moe_wide
-            && rows > MMVQ_SLICE_ROWS
-            && metal_matrix_rows(self.backend, self.arch_code, rows)
+        let apple10 = self.backend == Backend::Metal && self.arch_code >= planes::APPLE10;
+        match rows {
+            ..=MMVQ_SLICE_ROWS => false,
+            r if r < FUSED_ID_ROWS => {
+                self.fused_on.moe_wide && metal_matrix_rows(self.backend, self.arch_code, r)
+            }
+            _ => self.fused_on.moe_prompt && apple10,
+        }
     }
 
     /// Whether layer `layer`'s MoE block at `rows` rows takes [`Transformer::fused_moe`]: a resident layer, no
@@ -4021,7 +4037,7 @@ impl Transformer {
         self.fusing_moe(self.fused_on.moe)
             && !host
             && !self.check.get()
-            && rows < FUSED_ID_ROWS
+            && (rows < FUSED_ID_ROWS || self.moe_wide(rows))
             && self.gate_holds_d()
             && shared_ok
             && self.adapters.get(layer).is_none_or(Option::is_none)
@@ -6129,8 +6145,14 @@ mod tests {
         for backend in [Backend::Cpu, Backend::Hip] {
             assert!(!fused_defaults(backend, 120).moe_wide, "{backend:?}");
         }
+        for backend in [Backend::Cpu, Backend::Hip, Backend::Cuda] {
+            assert!(!fused_defaults(backend, 120).moe_prompt, "{backend:?}");
+        }
         if std::env::var_os("LARCH_METAL_FUSED_MOE_WIDE").is_none() {
             assert!(fused_defaults(Backend::Metal, planes::APPLE10).moe_wide);
+        }
+        if std::env::var_os("LARCH_METAL_FUSED_MOE_PROMPT").is_none() {
+            assert!(fused_defaults(Backend::Metal, planes::APPLE10).moe_prompt);
         }
     }
 

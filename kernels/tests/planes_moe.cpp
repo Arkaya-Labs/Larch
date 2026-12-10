@@ -1,15 +1,15 @@
 // Routed experts on planes dtypes (LARCH_PL_*, LARCH_METAL_EXPERT_PLANES=1) against the same ops on the GGUF rows they
-// were repacked from (larch_planes_repack of random valid blocks), on one device: mmvq_id of gate (one x row a row,
-// out per slot, f16) and the weighted down (x per slot, f32), fused_moe_gate_up and fused_moe_down (no shared expert,
-// into a zero f32 residual), for Q3_K, Q4_K, Q5_K, Q6_K and Q8_0 at 1, 2, 8, 16 and 200 rows of 8 slots over 16
-// experts (200 rows: more routes than one grouping takes). Tolerances: mmvq_id's from ops.cpp (the ones ctest
-// ops_moe_staged holds the staged passes to); the fused activation and down output within 1e-2 of the reference's
-// peak, as metal_perf pl-id holds the staged passes (an f16 inf or nan on both sides counts as equal). A native
+// were repacked from (larch_planes_repack of random valid blocks), on one device: mmvq_id of gate (one x row a row, out
+// per slot, f16) and the weighted down (x per slot, f32), fused_moe_gate_up and fused_moe_down (no shared expert, into
+// a zero f32 residual), for Q3_K, Q4_K, Q5_K, Q6_K and Q8_0 at 1, 2, 8, 16, 200 and 600 rows of 8 slots over 16 experts
+// (600 rows: more routes than one grouping takes, so two calls). Tolerances: mmvq_id's from ops.cpp (the ones ctest
+// ops_moe_staged holds the staged passes to); the fused activation and down output within 1e-2 of the reference's peak,
+// as metal_perf pl-id holds the staged passes (an f16 inf or nan on both sides counts as equal). A native
 // fused_moe_gate_up that answers UNSUPPORTED (it runs per pair only) is replaced by its sequence, mmvq_id of gate and
-// up and silu_mul, which larch.h defines it as. At 8 and 16 rows, fused_moe_down straight after fused_moe_gate_up
-// (LARCH_METAL_MOE_KEEP's reuse of the grouped activation) against the same down gathering its own. GPU 0 (LARCH_TEST_DEVICE) must be Metal; 77 (ctest's skip)
-// elsewhere, and where the device answers UNSUPPORTED for planes on a GPU older than Apple GPU family 10 or before
-// macOS 26.4.
+// up and silu_mul, which larch.h defines it as. From 8 rows (600: two kept chunks), fused_moe_down straight after
+// fused_moe_gate_up (LARCH_METAL_MOE_KEEP's reuse of the grouped activation) against the same down gathering its own.
+// GPU 0 (LARCH_TEST_DEVICE) must be Metal; 77 (ctest's skip) elsewhere, and where the device answers UNSUPPORTED for
+// planes on a GPU older than Apple GPU family 10 or before macOS 26.4.
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -160,7 +160,7 @@ int main() {
     const larch_tensor gate[2] = {weights(gnb, q, ffn, d), weights(gpb, pl, ffn, d)},
                        upw[2] = {weights(unb, q, ffn, d), weights(upb, pl, ffn, d)},
                        down[2] = {weights(dnb, q, d, ffn), weights(dpb, pl, d, ffn)};
-    for (const int64_t rows : {1, 2, 8, 16, 200}) {
+    for (const int64_t rows : {1, 2, 8, 16, 200, 600}) {
       const std::string at = name + " " + std::to_string(rows) + " rows";
       // Each row's 8 distinct experts of 16, so rows share experts as check rows do.
       std::vector<int32_t> ids(size_t(rows * slots));
@@ -232,7 +232,7 @@ int main() {
       // LARCH_METAL_MOE_KEEP: the down pass straight after fused_moe_gate_up of the same ids reads the grouped rows
       // that pass kept; a second down, with nothing kept, groups and gathers again: the same bits. A copy onto the
       // activation between them drops what was kept: the down then gives the copied activation's output (got[3]).
-      if (rows >= 3 && rows <= 32) {
+      if (rows >= 3) {
         larch_buffer *ka = zeros(per_slot * 2), *k1 = zeros(per_row * 4), *k2 = zeros(per_row * 4),
                      *k3 = zeros(per_row * 4);
         const larch_tensor a3{ka, 0, LARCH_F16, 3, {rows, slots, ffn}, {slots * ffn, ffn, 1}},
