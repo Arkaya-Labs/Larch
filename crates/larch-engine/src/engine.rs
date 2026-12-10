@@ -660,6 +660,9 @@ pub(crate) struct Engine {
     /// The one buffer a checkpoint in a file passes through, saved or loaded
     /// ([`Engine::save_checkpoints`]): a state's bytes once one has been, else empty.
     stage: Vec<u8>,
+    /// Host state buffers a load into a slot left with no other owner, for the next cut save or
+    /// state spill to fill instead of a new zeroed allocation ([`state_buffer`]).
+    spare_states: Vec<Vec<u8>>,
 }
 
 /// Steps in a row whose queue waited on memory ([`Engine::watch_pressure`]): from `since` (ns),
@@ -1414,6 +1417,38 @@ fn file_id(path: &std::path::Path) -> Option<u64> {
         h.update(&sample);
     }
     Some(u64::from_le_bytes(h.finalize()[..8].try_into().expect("8")))
+}
+
+/// Spare host state buffers the engine keeps for reuse ([`state_buffer`]): 2 of q36's 66 MB, which
+/// no fit counts (a step saves about one cut and spills about one state).
+const SPARE_STATES: usize = 2;
+
+/// Whether cut saves and state spills reuse the host buffers loads left ([`state_buffer`]);
+/// `LARCH_STATE_REUSE=0` allocates a new zeroed one each time, as before: measuring only. At 16
+/// conversations of q36 on the 24 GB M5 (S8, 10 Dec 2026), 127 cut saves spent 3.0 s finding
+/// their 66 MB buffers, about 24 ms each.
+// ponytail: drop the switch once the Mac A/B settles it.
+fn state_reuse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARCH_STATE_REUSE").map_or(true, |v| v != "0"))
+}
+
+/// A host buffer of `n` bytes for a state save to fill whole: a spare one of that size where
+/// [`state_reuse`] keeps any (its old bytes stay until the save writes over them), else a new
+/// zeroed one ([`host_bytes`]); None where the host cannot give it.
+fn state_buffer(spare: &mut Vec<Vec<u8>>, n: usize) -> Option<Vec<u8>> {
+    match spare.iter().rposition(|b| b.len() == n) {
+        Some(i) if state_reuse() => Some(spare.swap_remove(i)),
+        _ => host_bytes(n),
+    }
+}
+
+/// Keeps `state`, a host state buffer nothing else holds, for [`state_buffer`], up to
+/// [`SPARE_STATES`] of them.
+fn spare_state(spare: &mut Vec<Vec<u8>>, state: Vec<u8>) {
+    if state_reuse() && spare.len() < SPARE_STATES {
+        spare.push(state);
+    }
 }
 
 /// A zeroed buffer of `n` bytes, or None where the host cannot give it (a carry drops instead).
@@ -2813,6 +2848,7 @@ impl Engine {
             carry_parked: true,
             carry_started: false,
             stage: Vec::new(),
+            spare_states: Vec::new(),
             started: Vec::new(),
             opts,
         };
@@ -4072,7 +4108,7 @@ impl Engine {
         let model = &self.loaded.as_ref().expect("loaded engine").model;
         for (slot, id, n) in std::mem::take(&mut self.sched.cut_saves) {
             let t0 = Instant::now();
-            let Some(mut state) = host_bytes(model.state_size()) else {
+            let Some(mut state) = state_buffer(&mut self.spare_states, model.state_size()) else {
                 continue;
             };
             let t1 = Instant::now();
@@ -5418,12 +5454,14 @@ impl Engine {
         phase_mark("prep:spills");
         for (slot, session) in std::mem::take(&mut plan.spills) {
             let t0 = Instant::now();
-            let copy = host_bytes(loaded.model.state_size()).map(|mut state| {
-                let t1 = Instant::now();
-                let saved = (loaded.model.save_state(&self.s, slot, &mut state)).map(|()| state);
-                save_mark("spill", t0, t1);
-                saved
-            });
+            let copy =
+                state_buffer(&mut self.spare_states, loaded.model.state_size()).map(|mut state| {
+                    let t1 = Instant::now();
+                    let saved =
+                        (loaded.model.save_state(&self.s, slot, &mut state)).map(|()| state);
+                    save_mark("spill", t0, t1);
+                    saved
+                });
             match copy {
                 Some(Ok(state)) => self.sched.spilled(session, Some(state)),
                 None => self.sched.spilled(session, None),
@@ -5522,6 +5560,14 @@ impl Engine {
             }
             if verify_time_on() && matches!(state, Checkpoint::File(..)) {
                 eprintln!("larch_state_load,file,{}", t0.elapsed().as_micros());
+            }
+        }
+        // A loaded state that only this plan held (a parked one from host memory) is a spare.
+        for (_, state) in std::mem::take(&mut plan.loads) {
+            if let Checkpoint::Ram(state) = state
+                && let Ok(state) = Arc::try_unwrap(state)
+            {
+                spare_state(&mut self.spare_states, state);
             }
         }
         // Each request that was to start at one starts again from what the cache still holds.
@@ -7560,6 +7606,32 @@ mod tests {
         assert!(weights_mapped(Metal, None, true));
         assert!(weights_mapped(Cuda, Some(0), false));
         assert!(!weights_mapped(Cuda, Some(1), false));
+    }
+
+    /// A state save takes a spare buffer of its size before a new one, and the spares stay at
+    /// most [`SPARE_STATES`].
+    #[test]
+    fn state_saves_reuse_spare_buffers() {
+        use crate::engine::{SPARE_STATES, spare_state, state_buffer};
+        let mut spare = Vec::new();
+        for i in 0..6u8 {
+            spare_state(&mut spare, vec![i; 8]);
+        }
+        assert_eq!(spare.len(), SPARE_STATES);
+        let reused = state_buffer(&mut spare, 8).unwrap();
+        let last = (SPARE_STATES - 1) as u8;
+        assert_eq!(
+            reused,
+            vec![last; 8],
+            "the last spare kept, not a new zeroed buffer"
+        );
+        assert_eq!(spare.len(), SPARE_STATES - 1);
+        assert_eq!(state_buffer(&mut spare, 16).unwrap(), vec![0u8; 16]);
+        assert_eq!(
+            spare.len(),
+            SPARE_STATES - 1,
+            "no spare of another size taken"
+        );
     }
 
     /// A layer copy goes span by span over the blocks sorted by id: consecutive ids join whatever
