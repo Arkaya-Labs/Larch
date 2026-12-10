@@ -567,6 +567,14 @@ fn state_link() -> bool {
     *ON.get_or_init(|| std::env::var("LARCH_STATE_LINK").is_ok_and(|v| v == "1"))
 }
 
+/// LARCH_REPLAY_STATE_ONLY=0: a check's replay on Metal runs `fused_gdn` whole, its gated norm written to a
+/// scratch nobody reads, as before, for A/B timing; by default it runs the entry's conv and delta rule only, one
+/// dispatch fewer a Gated DeltaNet layer a replay (30 on the 35B), the same state bytes.
+fn replay_state_only() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARCH_REPLAY_STATE_ONLY").map_or(true, |v| v != "0"))
+}
+
 impl States {
     pub fn slots(&self) -> u32 {
         self.slots
@@ -1405,7 +1413,7 @@ impl Transformer {
             if let Mixer::Gdn(l) = &layer.mixer {
                 let [qkv, alpha, beta] = rec.rows(hy, l.layer, from, n)?;
                 let ins = [&qkv, &alpha, &beta];
-                self.gdn_core(s, l, &gs, ins, &z, route, &conv, &o, &gated)?;
+                self.gdn_core(s, l, &gs, ins, &z, route, &conv, &o, &gated, true)?;
             }
         }
         self.ple_replay(s, from, n, route)
@@ -1635,7 +1643,7 @@ impl Transformer {
             None => (&b.slots, lens, None, None),
         };
         let ins = [&qkv, &alpha, &beta];
-        if self.gdn_core(s, l, &gs, ins, &z, route, &conv, &o, &gated)? {
+        if self.gdn_core(s, l, &gs, ins, &z, route, &conv, &o, &gated, false)? {
             return self.gdn_out(s, l, &gated, out, resid);
         }
         // llama.cpp's build_norm_gated: RMS norm per v head, times silu(z); Qwen 4's sigmoid(z).
@@ -1771,7 +1779,9 @@ impl Transformer {
     /// `route` routes it: the conv output into `conv`, then through `fused_gdn` with the gated
     /// norm by `z` the layer's gated output into `gated` (true), else the delta rule's into `o`.
     /// A folding route takes the tree ops (no fused entry has them). A step and a check's replay
-    /// take the same ops, so their states agree.
+    /// take the same ops, so their states agree. A replay (`state_only`, its outputs dropped) on
+    /// Metal skips `fused_gdn`'s gated norm: Metal's entry is `gdn_conv` and `gdn` then that norm's
+    /// own dispatch, so the two ops alone write the state's bytes ([`replay_state_only`]).
     #[allow(clippy::too_many_arguments)]
     fn gdn_core(
         &self,
@@ -1784,6 +1794,7 @@ impl Transformer {
         conv: &Tensor,
         o: &Tensor,
         gated: &Tensor,
+        state_only: bool,
     ) -> Result<bool, KError> {
         let eps = self.cfg.rms_eps;
         let w = |w: W| self.t(w);
@@ -1799,7 +1810,9 @@ impl Transformer {
             )?;
             return Ok(false);
         }
-        if self.fusing(self.fused_on.gdn) {
+        let skip_norm =
+            state_only && replay_state_only() && s.device().props()?.backend == Backend::Metal;
+        if !skip_norm && self.fusing(self.fused_on.gdn) {
             let (state, nw) = ((gs, l.layer), w(l.norm)?);
             let r = self.fused_call(false, || {
                 let ab = [alpha, beta, &dt, &a];
