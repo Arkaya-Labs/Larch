@@ -827,8 +827,8 @@ impl Transformer {
         Ok(())
     }
 
-    /// Whether [`Model::alloc_checks`] folds a hybrid's checks where it can (`LARCH_CHECK_FOLD`; unset, on
-    /// except on Metal); off, they snapshot into spares as on a backend without the tree ops.
+    /// Whether [`Model::alloc_checks`] folds a hybrid's checks where it can (on unless
+    /// `LARCH_CHECK_FOLD=0`); off, they snapshot into spares as on a backend without the tree ops.
     /// From the next `alloc_checks`.
     pub fn set_check_fold(&mut self, on: bool) {
         self.fold_checks = on;

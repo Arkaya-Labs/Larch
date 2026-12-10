@@ -523,7 +523,7 @@ fn by_confidence() -> bool {
 /// target's picks follow. A sampled sequence then draws every token by keyed noise
 /// ([`crate::sample::keyed`]), so its picks are the same whatever was guessed. Not with the guess
 /// pool (LARCH_GUESS_POOL=1), whose drafts are chains. A hybrid model checks trees only where its
-/// checks fold, which on Metal also takes LARCH_CHECK_FOLD=1.
+/// checks fold (not under LARCH_CHECK_FOLD=0).
 // ponytail: opt-in until a Mac bench of tree against chain checks; then the default.
 fn tree_checks() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

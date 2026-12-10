@@ -71,19 +71,23 @@ const CHUNK: u64 = 64 << 20;
 /// steps' slices ([`ID_ROWS`]) stay under it.
 const FUSED_ID_ROWS: i64 = 33;
 
-/// Whether a hybrid's checks fold on `backend` where it has the tree ops (`LARCH_CHECK_FOLD`: `1` on, `0` off).
-/// Unset: on, but off on Metal, where folding reruns each check's kept rows through the GDN layers at check end and
-/// that pass is untimed; Metal's draft trees need it on.
-// ponytail: on everywhere once a Mac A/B of fold against spares at 1/4/8 guessing chats shows no loss.
-fn check_fold(backend: Backend) -> bool {
-    std::env::var("LARCH_CHECK_FOLD").map_or(backend != Backend::Metal, |v| v != "0")
+/// Whether a hybrid's checks fold where the backend has the tree ops (on unless `LARCH_CHECK_FOLD=0`, where they
+/// snapshot into spare states and replay their kept rows at check end). On Metal too since 10 Dec: Metal was off
+/// because its fold ran at check end, untimed, and the late fold ([`late_folds`]) now runs it inside the next step's
+/// Gated DeltaNet layers. The Mac measurements of multi-chat guessing folded (the bench sets LARCH_CHECK_FOLD=1),
+/// while a plain serve did not: on the M5 (q36, its drafter beside it, 16 conversations) the plain serve priced most
+/// guesses out and ran 16% below the bench's setup (which also sets the context and the guessing chats).
+// ponytail: the 10 Dec Mac A/B of fold against spares (plain serve at 1, 4 and 8 chats and 16 conversations) decides
+// whether this stays; =0 is the old Metal path.
+fn check_fold() -> bool {
+    !std::env::var("LARCH_CHECK_FOLD").is_ok_and(|v| v == "0")
 }
 
 /// Whether a guessing load's checks on `backend` fold, so a hybrid without Qwen 4's n-gram conv takes no
 /// spare state ([`Transformer::check_bytes`]): [`check_fold`] and the backend has the tree ops (the CPU and
 /// Metal devices; `alloc_checks` probes them). The fit prices a load's spares by it before the load.
 pub fn checks_fold(backend: Backend) -> bool {
-    check_fold(backend) && matches!(backend, Backend::Cpu | Backend::Metal)
+    check_fold() && matches!(backend, Backend::Cpu | Backend::Metal)
 }
 
 /// Whether a hybrid's unfolded checks queue their replays for one batched pass a step
@@ -3155,7 +3159,7 @@ impl Transformer {
             arch_code: props.arch_code,
             check: std::cell::Cell::new(false),
             exact_checks: crate::exact_checks(props.backend),
-            fold_checks: check_fold(props.backend),
+            fold_checks: check_fold(),
             batch_replays: batch_replays(),
             late_folds: late_folds(),
             id_rows: match props.backend {
