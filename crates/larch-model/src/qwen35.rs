@@ -381,6 +381,11 @@ pub(super) struct States {
     half: u32,
     /// A late-folding step's pending rows in all ([`Transformer::fold_route`]); None for any other.
     pending: Option<i64>,
+    /// The folds [`Transformer::late_route`] gave the step as its pending rows, until its first
+    /// Gated DeltaNet layer runs them: a step that fails before then leaves them here, and the next
+    /// settle or routed step puts them back first in `folds` ([`States::untake`]), so no kept row
+    /// is lost.
+    taken: std::cell::RefCell<Vec<Fold>>,
 }
 
 /// A folding check's kept branch, to run again from the record ([`Transformer::fold_rows`]): its
@@ -628,6 +633,17 @@ fn replay_state_only() -> bool {
 }
 
 impl States {
+    /// Puts [`States::taken`] back first in `folds`: the step they were taken for failed before its
+    /// layers ran them.
+    fn untake(&self) {
+        let taken = self.taken.take();
+        if !taken.is_empty() {
+            let mut folds = self.folds.borrow_mut();
+            let later = std::mem::replace(&mut *folds, taken);
+            folds.extend(later);
+        }
+    }
+
     pub fn slots(&self) -> u32 {
         self.slots
     }
@@ -941,6 +957,7 @@ impl Transformer {
             late: false,
             half: 0,
             pending: None,
+            taken: Default::default(),
         };
         self.states = Some(st);
         for slot in 0..slots {
@@ -1301,6 +1318,7 @@ impl Transformer {
         let Some(st) = &self.states else {
             return Ok(());
         };
+        st.untake();
         if st.queued.borrow().is_empty() && st.folds.borrow().is_empty() {
             return Ok(());
         }
@@ -1556,6 +1574,10 @@ impl Transformer {
     /// Nothing otherwise. Under a capture of a guessing load nothing runs here (a capture cannot
     /// download): the layers read the table, which [`Model::route_table`] writes before each replay.
     pub(super) fn route_state(&mut self, s: &Stream, b: &StateBatch) -> Result<(), KError> {
+        // A step that failed before its layers ran its folds left them taken.
+        if let Some(st) = &self.states {
+            st.untake();
+        }
         // Before the step's first op, which may write the record the queued replays read; a
         // late-folding step writes the record's other half, and routes its folds below.
         let late = self.states.as_ref().is_some_and(|st| st.late);
@@ -1662,6 +1684,9 @@ impl Transformer {
         let Some(st) = &mut self.states else {
             return Err(KError::Unsupported);
         };
+        // Taken until the step's first Gated DeltaNet layer runs them (States::taken); none
+        // unless the step folds.
+        *st.taken.get_mut() = pending.clone();
         if st.fold && row_snaps.is_empty() {
             return Self::fold_route(s, st, &slots, lens, cap, force, pending);
         }
@@ -1901,6 +1926,10 @@ impl Transformer {
         };
         let ins = [&qkv, &alpha, &beta];
         let pend = pending.as_ref();
+        if pend.is_some() {
+            // This layer's fold ops run them from here: a failure past this point is the pass's.
+            st.taken.borrow_mut().clear();
+        }
         if self.gdn_core(s, l, &gs, ins, &z, route, pend, &conv, &o, &gated, false)? {
             return self.gdn_out(s, l, &gated, out, resid);
         }

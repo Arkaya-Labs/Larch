@@ -1791,6 +1791,12 @@ fn batched_folds_match_one_at_a_time() {
         let mut run = Run::new(&path, &dev, 3);
         assert!(run.model.tree_checks(), "the CPU's checks fold");
         run.model.set_batch_replays(batch);
+        // Folds at the step's end, so the two arms compare batched folds with one at a time
+        // (late folds have their own test).
+        run.model.set_late_folds(false);
+        run.model
+            .alloc_checks(&run.s, Transformer::CHECK_SLOTS)
+            .unwrap();
         run
     });
     std::fs::remove_file(&path).unwrap();
@@ -1863,6 +1869,37 @@ fn late_folds_on_a_device() {
     let dev = check_device();
     let [at_end, late] = [false, true].map(|late| late_folds_run(&mut late_run(&path, &dev, late)));
     late_folds_agree(&at_end, &late, &path.display().to_string());
+}
+
+/// A late-folding step that fails after its routing took a check's fold (here at its embedding, an
+/// out-of-range token) leaves the fold queued: the slot's state still takes the kept rows, the bytes a
+/// run without the failed step leaves.
+#[test]
+fn a_failed_step_keeps_its_late_folds() {
+    let path = model_file(Arch::Qwen35Moe, "late-fold-fail");
+    let dev = Device::open(CPU).unwrap();
+    let (prompt, guess) = (tokens(10, 61), tokens(4, 62));
+    let [kept, failed] = [false, true].map(|fail| {
+        let mut run = late_run(&path, &dev, true);
+        run.sequence(0, &prompt, 10);
+        run.model.begin_check(&run.s, 0, 4).unwrap();
+        run.check = true;
+        run.step(&[Part::prefill(0, 10, &guess)]);
+        run.check = false;
+        run.model.end_check(&run.s, 0, 3).unwrap();
+        run.model.settle_checks(&run.s).unwrap();
+        if fail {
+            // The next check of slot 0 routes the fold as its pending rows, then fails.
+            run.model.begin_check(&run.s, 0, 4).unwrap();
+            run.check = true;
+            let r = run.step_with(&[Part::prefill(0, 13, &[i32::MAX; 4])], true);
+            run.check = false;
+            assert!(r.is_err(), "an out-of-range token fails the step");
+        }
+        run.model.state_bytes(&run.s, 0).unwrap()
+    });
+    std::fs::remove_file(&path).unwrap();
+    assert!(kept == failed, "the failed step lost slot 0's fold");
 }
 
 /// A run of 3 slots whose checks fold, late where `late`.

@@ -95,7 +95,7 @@ fn batch_replays() -> bool {
 
 /// Whether a folding load runs its checks' folds late, in the next step's Gated DeltaNet layers as Splash does
 /// (on unless `LARCH_LATE_FOLD=0`, which folds at the step's end), where the backend has the fold ops (larch.h ABI
-/// 14: the CPU and Metal devices): see `States::late`. Measured on the M5 with q36 and the drafter, back to back:
+/// 15: the CPU and Metal devices): see `States::late`. Measured on the M5 with q36 and the drafter, back to back:
 /// +1.9% tok/s at 4 chats (a 4-chat check step 2.2 ms shorter) and +1.0% at 16 conversations with prompt reuse
 /// unchanged, though its second record half takes the room of 139 KV blocks.
 pub(crate) fn late_folds() -> bool {
