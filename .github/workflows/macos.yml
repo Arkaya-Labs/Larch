@@ -177,21 +177,26 @@ jobs:
       # From the unpacked archive, so the check is on what ships. The signatures are the linker's
       # ad-hoc ones: no Developer ID or notarization, so a browser download is quarantined. The
       # hosted Mac has no GPU, so opening a Metal device is a release gate run by hand.
+      # No pipes: under pipefail a reader that stops early (tar at the archive's end marker, grep -q
+      # at its first match) can kill the writer with SIGPIPE and fail the step. 0.1.3's run failed
+      # once on "zstd: /*stdout*\: Broken pipe".
       - name: verify ad-hoc signatures, Metal linking and start, from the archive
-        shell: bash  # -o pipefail, for the zstd pipe
+        shell: bash
         env:
           RELEASE: ${{ inputs.release }}
           VERSION: ${{ inputs.version }}
         run: |
           d=$(mktemp -d)
           if [ "$RELEASE" = true ]; then
-            zstd -dc "dist/cli-aarch64-apple-darwin-metal-$VERSION.tar.zst" | tar -C "$d" -x
+            zstd -dq "dist/cli-aarch64-apple-darwin-metal-$VERSION.tar.zst" -o "$d.tar"
+            tar -C "$d" -xf "$d.tar"
           else
             tar -C "$d" -xzf dist/larch-macos-arm64-metal.tar.gz
           fi
           for b in "$d/larch" "$d/larch-agent"; do
             codesign -v "$b"
-            otool -L "$b" | grep -q /Metal.framework/ || { echo "::error::$b does not link Metal.framework"; exit 1; }
+            libs=$(otool -L "$b")
+            grep -q /Metal.framework/ <<<"$libs" || { echo "::error::$b does not link Metal.framework"; exit 1; }
             "$b" --version
           done
       # Artifact storage is billed; a check build's upload may fail.
