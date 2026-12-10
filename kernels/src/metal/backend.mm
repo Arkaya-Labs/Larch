@@ -74,6 +74,8 @@ struct kernels {
   // three in planes.metal. All or none: nil with the switch at 0 or where larch_mpp does not load (before macOS 26.4,
   // without Apple GPU family 10 and the tensor API), and then every dense planes call is UNSUPPORTED.
   id<MTLComputePipelineState> pl_mx[MX_GROUP_ROWS / MX_ROWS][DTYPES], pl_pf[DTYPES], pl_dequant[DTYPES], pl_col[2];
+  // pl_pf holds the whole-fragment prefill tiles (LARCH_METAL_PF_WHOLE, vv_pl_pfw_*): PF_SG_ROWS rows or more
+  bool pl_pf_whole = false;
   // LARCH_METAL_MX_JOIN's tile (vv_pl_mxs_*, planes_staged.metal), [padded][f0][f1] by mxs_format, f0 <= f1: nil with
   // the switch at 0, where the dense planes kernels are nil, and [1] where pl_mxp is
   id<MTLComputePipelineState> pl_mxs[2][MXS_FORMATS][MXS_FORMATS];
@@ -276,6 +278,12 @@ struct kernels {
 //   which read x as Splash's matrix_sums does, through tensors of static extents with no bounds to check; the rows past
 //   the live ones are read but never stored. 0 keeps the kernels that bound each fragment to its live rows, for A/B
 //   timing. A check step's dense projections run 12 live rows of 16 at 4 chats.
+// LARCH_METAL_PF_WHOLE (default 1): a deferred dequant's gemm of a dense planes dtype at PF_SG_ROWS rows or more runs
+//   the whole-fragment prefill tile (vv_pl_pfw_*), whose x and stage are tensors of static extents as Splash's
+//   gguf_staged_steps reads them; a simdgroup short of PF_SG_ROWS rows re-reads the PF_SG_ROWS rows that end at m and
+//   stores its own. Fewer rows run the dequant and the gemm on its f16 copy. q36 prompt steps (M5, 10 Dec, profiled,
+//   live-row tile): the dense tiles took 343 ms of a 1,024-token prompt against Splash's 187.5. 0 keeps the live-row
+//   tile (vv_pl_pf_*) at any row count, for A/B timing.
 // LARCH_METAL_GEMV_MX (default 1): gemm of an f16 weight of up to GEMV_MX_WIDE_N columns at 1 to GEMV_MX_ROWS rows,
 //   k a multiple of 8, runs Splash's float tile (vv_gemv_mx, args.h), and fused_moe_in's and fused_gdn_in's vv_proj
 //   its projections on the same tile (vv_proj_mx), so each keeps its op's bytes; an f16 projection the tile does not
@@ -319,7 +327,8 @@ struct feed {
        dense_splash = true, fused_proj_add = true, fused_gdn = true, fused_moe_in = true, fused_gdn_in = true,
        quant_gemm = true, prefill_tile = false, gdn_scan = true, lazy_reads = true, gdn_conv_rows = false,
        dense_planes = true, sp_top16 = true, span_wide = true, mx_pad = true, gemv_mx = true, mx_join = true,
-       moe_keep = true, norm_staged = true, moe_tail_reduce = true, shared_join = true, moe_shared = true;
+       moe_keep = true, norm_staged = true, moe_tail_reduce = true, shared_join = true, moe_shared = true,
+       pf_whole = true;
   uint32_t moe_staged_rows = 0, span_splits = 0, pl_tile_rows = 0, span_split_blocks = ATTN_SPAN_SPLIT_BLOCKS;
 };
 static constexpr uint32_t first_commit = 32, commit_every = 128;
@@ -464,7 +473,8 @@ static larch_status read_feed(feed* f) {
                                  std::pair{"LARCH_METAL_NORM_STAGED", &f->norm_staged},
                                  std::pair{"LARCH_METAL_MOE_TAIL_REDUCE", &f->moe_tail_reduce},
                                  std::pair{"LARCH_METAL_SHARED_JOIN", &f->shared_join},
-                                 std::pair{"LARCH_METAL_MOE_SHARED", &f->moe_shared}}) {
+                                 std::pair{"LARCH_METAL_MOE_SHARED", &f->moe_shared},
+                                 std::pair{"LARCH_METAL_PF_WHOLE", &f->pf_whole}}) {
     const char* c = std::getenv(name);
     if (c && std::strcmp(c, "0") && std::strcmp(c, "1"))
       return vv_fail(LARCH_ERR_INVALID_ARG, std::string(name) + " must be 0 or 1");
@@ -934,8 +944,9 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
               k.pl_mx[f][t] = opt("vv_pl_mx" + r, 32 * MX_SG);
               if (fed.mx_pad && k.pl_mx[f][t]) k.pl_mxp[f][t] = opt("vv_pl_mxp" + r, 32 * MX_SG);
             }
-            k.pl_pf[t] = opt(std::string("vv_pl_pf_") + dtype_name[t], 32 * PF_SG);
+            k.pl_pf[t] = opt(std::string(fed.pf_whole ? "vv_pl_pfw_" : "vv_pl_pf_") + dtype_name[t], 32 * PF_SG);
           }
+        k.pl_pf_whole = fed.pf_whole;
         if (from && fed.dense_planes && fed.mx_join)
           for (int i = 0; i < MXS_FORMATS; ++i)
             for (int j = i; j < MXS_FORMATS; ++j) {
@@ -2895,7 +2906,8 @@ larch_status gemm(larch_stream* vs, const larch_tensor* a_f16, const larch_tenso
                        !touches_lazy(stream, bias.buf, false) && !touches_lazy(stream, cc.buf, true);
     // A dense planes dtype's (LARCH_METAL_DENSE_PLANES) gemm runs Splash's prefill tile on the planes (vv_pl_pf; its
     // dequant checked the shapes), and nothing else of the per-dtype tables, which stop at LARCH_NVFP4: without the
-    // tile (no tensor API, an unaligned a) its dequant runs and the gemm reads the f16 copy below.
+    // tile (no tensor API, an unaligned a, or under PF_SG_ROWS rows on the whole tile) its dequant runs and the gemm
+    // reads the f16 copy below.
     const bool planes = alone && pl_planes_of(l->dtype) != PL_FORMATS;
     const bool q = alone && tensor && l->cols % GEMM_Q_K == 0;
     const bool qs = alone && !planes && !stream->dev->tensor_gemm && a.rows > GEMV_M;
@@ -2903,8 +2915,10 @@ larch_status gemm(larch_stream* vs, const larch_tensor* a_f16, const larch_tenso
     // find 16-byte aligned rows.
     const bool wide_loads = q && (l->dtype == LARCH_Q4_K || l->dtype == LARCH_Q5_K);
     const id<MTLComputePipelineState> pf =
-        planes ? (q && l->cols % PF_K == 0 && aa.off % 16 == 0 && a.rs % 16 == 0 ? ks(vs).pl_pf[pl_native_of(l->dtype)]
-                                                                                : nil)
+        planes ? (q && l->cols % PF_K == 0 && aa.off % 16 == 0 && a.rs % 16 == 0 &&
+                          (!ks(vs).pl_pf_whole || a.rows >= PF_SG_ROWS)
+                      ? ks(vs).pl_pf[pl_native_of(l->dtype)]
+                      : nil)
         : q && !(wide_loads && (l->w_off % 16 || l->w_rs % 16)) ? ks(vs).gemm_pf[l->dtype]
                                                                  : nil;
     const id<MTLComputePipelineState> fused = pf       ? pf

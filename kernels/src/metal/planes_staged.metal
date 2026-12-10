@@ -949,10 +949,10 @@ PL_MXS(q8_0, FmtQ80, q8_0, FmtQ80)
 // Ported from Splash (https://github.com/incoai/splash at 26e237f, Apache-2.0, splash/LICENSE):
 // runtime/metal/kernels/shared/gguf_linear.metal gguf_prefill_sums and common/gguf_staged_tile.h gguf_staged_steps at
 // GGUF_PREFILL_SIMDGROUPS 4, GGUF_PREFILL_SIMDGROUP_ROWS 32, GGUF_TILE_COLUMNS 64 and GGUF_PREFILL_STEP 64 (args.h's
-// PF_*), the lockstep walk. Changed (splash/VENDORED): f16 activations read in place through a tensor of the
-// simdgroup's live rows; one format a kernel; c = alpha x . w^T + beta c + bias stored as f16 or f32 (vv_gemm_q's
-// job, which mm_args describes) where Splash stores bf16 through its epilogues; the planes' regions at Larch's
-// tile-local offsets.
+// PF_*), the lockstep walk. Changed (splash/VENDORED): f16 activations read in place, through a tensor of the
+// PF_SG_ROWS rows that end at m at most (vv_pl_pfw_*) or of the simdgroup's live rows (vv_pl_pf_*); one format a
+// kernel; c = alpha x . w^T + beta c + bias stored as f16 or f32 (vv_gemm_q's job, which mm_args describes) where
+// Splash stores bf16 through its epilogues; the planes' regions at Larch's tile-local offsets.
 
 /// c = alpha x . w^T + beta c + bias for a planes w [n, k] (n a multiple of 64, k of PF_K): grid as vv_gemm_pf's (row
 /// tiles of PF_M on x when m_fast, else column tiles of PF_N), PF_SG simdgroups a threadgroup. A threadgroup owns PF_M
@@ -964,7 +964,14 @@ PL_MXS(q8_0, FmtQ80, q8_0, FmtQ80)
 /// after the barrier, while the step's matmul runs. A simdgroup whose rows all lie past m stages and meets every
 /// barrier but runs no matmul. A weight's f16 value is larch_dequant's; only the order of the k sums differs from
 /// dequant + gemm.
-template <class F>
+/// Whole (vv_pl_pfw_*, LARCH_METAL_PF_WHOLE): x and the stage are tensors of static extents, a simdgroup's PF_SG_ROWS
+/// rows by PF_K inputs and the stage's PF_K by PF_N, so MPP checks no bounds, as Splash's gguf_staged_steps reads them
+/// (static slices; reading live rows alone was among the forms Splash measured 10-39% slower for its matrix tile, and
+/// LARCH_METAL_MX_PAD's padded matrix tile gained 3.1% at 4 chats). A simdgroup with fewer rows left than PF_SG_ROWS
+/// (the call's last) reads the PF_SG_ROWS rows that end at m instead, every one in bounds (the host takes the tile
+/// from PF_SG_ROWS rows on), and stores only its own, from m0: the simdgroup before it stores the rows before them.
+/// Else x is read through a tensor of the simdgroup's live rows, which MPP bounds.
+template <class F, bool Whole>
 kernel void vv_pl_pf(device half *a [[buffer(0)]], device const uchar *w [[buffer(1)]],
                      device const uchar *bias [[buffer(2)]], device uchar *c [[buffer(3)]],
                      constant mm_args &p [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
@@ -973,17 +980,27 @@ kernel void vv_pl_pf(device half *a [[buffer(0)]], device const uchar *w [[buffe
   static_assert(PF_N * GPS == PF_SG * 32, "a thread stages one group of one column a step");
   static_assert(PF_N == PL_TILE_ROWS, "a threadgroup's columns are one plane tile");
   threadgroup half stage[2 * PF_N * KS];
-  typedef tensor<threadgroup half, dextents<int, 2>, tensor_inline> stage_t;
-  typedef tensor<device half, dextents<int, 2>, tensor_inline> x_t;
+  typedef typename conditional<Whole, extents<int, int(KS), int(PF_N)>, dextents<int, 2>>::type stage_e;
+  typedef typename conditional<Whole, extents<int, int(KS), int(PF_SG_ROWS)>, dextents<int, 2>>::type x_e;
+  typedef tensor<threadgroup half, stage_e, tensor_inline> stage_t;
+  typedef tensor<device half, x_e, tensor_inline> x_t;
   constexpr auto descriptor = matmul2d_descriptor(PF_SG_ROWS, PF_N, KS, false, true, false,
                                                    matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<descriptor, execution_simdgroups<1>> op;
-  stage_t b0(stage, dextents<int, 2>(int(KS), int(PF_N)), array<int, 2>({1, int(KS)}));
-  stage_t b1(stage + PF_N * KS, dextents<int, 2>(int(KS), int(PF_N)), array<int, 2>({1, int(KS)}));
+  const auto stage_at = [&](threadgroup half *at) __attribute__((always_inline)) {
+    if constexpr (Whole)
+      return stage_t(at, stage_e(), array<int, 2>({1, int(KS)}));
+    else
+      return stage_t(at, stage_e(int(KS), int(PF_N)), array<int, 2>({1, int(KS)}));
+  };
+  stage_t b0 = stage_at(stage), b1 = stage_at(stage + PF_N * KS);
   const uint m0 = (p.m_fast ? tg.x : tg.y) * PF_M + sg * PF_SG_ROWS, n0 = (p.m_fast ? tg.y : tg.x) * PF_N;
   const bool owns = m0 < p.m;  // uniform per simdgroup
-  const int x_ld = int(p.a_rs / 2), rows = owns ? int(p.m - m0) : 0;
-  device half *x = a + (owns ? ulong(m0) * ulong(x_ld) : 0);
+  // The first row this simdgroup reads: m0, or (Whole) the first of the PF_SG_ROWS rows that end at m.
+  const uint base = Whole && owns ? min(m0, p.m - uint(PF_SG_ROWS)) : m0;
+  const int x_ld = int(p.a_rs / 2);
+  [[maybe_unused]] const int rows = owns ? int(p.m - m0) : 0;  // live rows, the extent of x (not Whole)
+  device half *x = a + (owns ? ulong(base) * ulong(x_ld) : 0);
   auto acc = op.template get_destination_cooperative_tensor<x_t, stage_t, float>();
 #pragma unroll
   for (ushort i = 0; i < acc.get_capacity(); ++i)
@@ -1013,11 +1030,19 @@ kernel void vv_pl_pf(device half *a [[buffer(0)]], device const uchar *w [[buffe
         hdr = F::loadMeta(tm + ulong(next / F::MetaGroups) * PL_TILE_ROWS * F::MetaBytes);
     }
     if (owns) {
-      x_t xt(x + s * KS, dextents<int, 2>(int(KS), rows), array<int, 2>({1, x_ld}));
-      if (s & 1)
-        op.run(xt, b1, acc);
-      else
-        op.run(xt, b0, acc);
+      if constexpr (Whole) {
+        x_t xt(x + s * KS, x_e(), array<int, 2>({1, x_ld}));
+        if (s & 1)
+          op.run(xt, b1, acc);
+        else
+          op.run(xt, b0, acc);
+      } else {
+        x_t xt(x + s * KS, x_e(int(KS), rows), array<int, 2>({1, x_ld}));
+        if (s & 1)
+          op.run(xt, b1, acc);
+        else
+          op.run(xt, b0, acc);
+      }
     }
   }
   if (!owns) return;
@@ -1025,16 +1050,18 @@ kernel void vv_pl_pf(device half *a [[buffer(0)]], device const uchar *w [[buffe
   for (ushort i = 0; i < acc.get_capacity(); ++i) {
     if (!acc.is_valid_element(i)) continue;
     const auto index = acc.get_multidimensional_index(i);
-    const uint r = uint(index[1]), cn = n0 + uint(index[0]);
-    if (r >= uint(rows) || cn >= p.n) continue;
+    const uint r = base + uint(index[1]), cn = n0 + uint(index[0]);  // r: the row of c
+    if (r < m0 || r >= p.m || cn >= p.n) continue;
     float v = p.alpha * acc[i];
-    device uchar *row = c + ulong(m0 + r) * p.c_rs;
+    device uchar *row = c + ulong(r) * p.c_rs;
     if (p.beta != 0.0f) v += p.beta * (p.c_f32 ? ((device float *)row)[cn] : float(((device half *)row)[cn]));
-    pl_mx_store(c, p, bias, m0 + r, cn, v);
+    pl_mx_store(c, p, bias, r, cn, v);
   }
 }
 
-#define PL_PF(fmt, F) template [[host_name("vv_pl_pf_" #fmt)]] kernel decltype(vv_pl_pf<pl::F>) vv_pl_pf<pl::F>;
+#define PL_PF(fmt, F)                                                                                  \
+  template [[host_name("vv_pl_pf_" #fmt)]] kernel decltype(vv_pl_pf<pl::F, false>) vv_pl_pf<pl::F, false>; \
+  template [[host_name("vv_pl_pfw_" #fmt)]] kernel decltype(vv_pl_pf<pl::F, true>) vv_pl_pf<pl::F, true>;
 PL_PF(q3_k, FmtQ3K)
 PL_PF(q4_k, FmtQ4K)
 PL_PF(q5_k, FmtQ5K)
