@@ -244,10 +244,12 @@ fn fused_defaults(backend: Backend, arch_code: u32) -> Fused {
         Backend::Metal => Fused {
             moe: !std::env::var("LARCH_METAL_FUSED_MOE").is_ok_and(|v| v == "0"),
             moe_wide: !std::env::var("LARCH_METAL_FUSED_MOE_WIDE").is_ok_and(|v| v == "0"),
-            // Prompt steps (33 rows up) too: their routed experts ran 7 grouping, gather and reduce dispatches a
-            // layer (q36 ~216-row steps: 290 a step, 15.8 ms, M5 10 Dec); fused, 2, with KEEP and TAIL_REDUCE.
-            // LARCH_METAL_FUSED_MOE_PROMPT=0 keeps the sequence there.
-            moe_prompt: !std::env::var("LARCH_METAL_FUSED_MOE_PROMPT").is_ok_and(|v| v == "0"),
+            // Prompt steps (33 rows up) keep the sequence by default. Fused there, a q36 prompt step ran 54
+            // fewer dispatches but 1.6% more GPU time a prompt token (1.006 against 0.990 ms: its down pass and
+            // tail reduce cost more than the grouping, gather and silu_mul they replace; profiled 4-chat prompt
+            // steps, M5, 10 Dec), and 16 conversations ran 1.0% slower. LARCH_METAL_FUSED_MOE_PROMPT=1 runs it:
+            // measure it again after a change to the fused down pass or tail at prompt rows.
+            moe_prompt: std::env::var("LARCH_METAL_FUSED_MOE_PROMPT").is_ok_and(|v| v == "1"),
             // A check step's shared expert as more tiles of the routed passes (Splash's moe.metal): 2 dispatches
             // fewer a MoE layer. LARCH_METAL_MOE_SHARED=0 (the backend's switch too) keeps its own ops.
             moe_shared: !std::env::var("LARCH_METAL_MOE_SHARED").is_ok_and(|v| v == "0"),
@@ -6257,7 +6259,7 @@ mod tests {
             assert!(fused_defaults(Backend::Metal, planes::APPLE10).moe_wide);
         }
         if std::env::var_os("LARCH_METAL_FUSED_MOE_PROMPT").is_none() {
-            assert!(fused_defaults(Backend::Metal, planes::APPLE10).moe_prompt);
+            assert!(!fused_defaults(Backend::Metal, planes::APPLE10).moe_prompt);
         }
     }
 
