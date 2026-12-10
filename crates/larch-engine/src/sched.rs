@@ -273,6 +273,24 @@ pub(crate) struct KvLoad {
     pub(crate) file: std::fs::File,
 }
 
+/// Pools' worth of block-table references parked sequences may hold between them
+/// ([`PARK_REFS_PER_BLOCK`]); `LARCH_PARK_UNIQUE=0` gives 1, the old bound, which counted a block
+/// shared by many parked sequences once for each and so spilled or dropped them while their
+/// physical KV fit (10 Dec 2026 audit; measuring only).
+// ponytail: drop the switch once the 8/16-conversation A/B settles it.
+fn park_refs_per_block() -> usize {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    match *ON.get_or_init(|| std::env::var("LARCH_PARK_UNIQUE").map_or(true, |v| v != "0")) {
+        true => PARK_REFS_PER_BLOCK,
+        false => 1,
+    }
+}
+
+/// The parked block-table references allowed per pool block. A reference costs a block id and its
+/// 16 tokens of history on the host (68 bytes), so 8 per block of a 1,276-block pool is about
+/// 0.7 MB, while each pool block holds 320 KB of KV on q36.
+const PARK_REFS_PER_BLOCK: usize = 8;
+
 /// `LARCH_PREFIX_DIAGNOSTICS=1`: log each parked sequence that goes whole, each state spill the
 /// host budget weighs, and each request's span (`larch_request_span`).
 fn diagnostics() -> bool {
@@ -1278,6 +1296,8 @@ pub(crate) struct Scheduler {
     pub(crate) kv_spill_bytes: usize,
     /// Where they go ([`crate::EngineOptions::kv_spill_dir`]).
     pub(crate) kv_spill_dir: Option<std::path::PathBuf>,
+    /// Pools' worth of block-table references parked sequences may hold ([`park_refs_per_block`]).
+    pub(crate) park_refs: usize,
     /// (session, blocks) whose KV the engine copies out before anything else in the step, then
     /// reports with [`Self::kv_spilled`]. The blocks are already free here.
     pub(crate) kv_out: Vec<(u64, Vec<u32>)>,
@@ -1464,6 +1484,7 @@ impl Scheduler {
             kv_block_bytes: 0,
             kv_spill_bytes: 0,
             kv_spill_dir: None,
+            park_refs: park_refs_per_block(),
             kv_out: Vec::new(),
             kv_in: Vec::new(),
             free_slots: Vec::new(),
@@ -5157,13 +5178,17 @@ impl Scheduler {
             }
             if self.prefix.capacity() > 0 {
                 // Sharing removes the old implicit bound on parked CPU token histories. Bound
-                // their block-table references separately from unique physical KV occupancy:
-                // at most one pool's worth of references and therefore <= pool * 16 tokens.
+                // their block-table references separately from unique physical KV occupancy,
+                // which the pool itself bounds and demand reclaim manages: at most
+                // [`park_refs_per_block`] pools' worth of references (68 bytes of host metadata
+                // each), so a prefix shared by many parked conversations no longer spills or
+                // drops whole conversations while their physical KV fits.
                 let mut held: usize = (self.parked.values())
                     .map(|p| self.blocks.in_pool(&p.blocks))
                     .sum();
                 let mine = self.blocks.in_pool(&r.seq.blocks);
-                while held + mine > self.blocks.total() {
+                let limit = self.blocks.total().saturating_mul(self.park_refs);
+                while held + mine > limit {
                     let session = (self.next_evicted(|p| !p.blocks.is_empty()))
                         .expect("one sequence fits the pool");
                     // Its KV out of the pool holds no reference: kept, not dropped.
@@ -5378,8 +5403,8 @@ mod tests {
                 (self.parked.values())
                     .map(|p| self.blocks.in_pool(&p.blocks))
                     .sum::<usize>()
-                    <= self.blocks.total(),
-                "parked host metadata must remain pool bounded"
+                    <= self.blocks.total() * self.park_refs,
+                "parked host metadata must remain bounded"
             );
             assert!(self.used_tokens() <= self.blocks.used() * BLOCK_TOKENS);
             let mut physical_tokens = vec![0usize; self.blocks.total()];
@@ -6428,15 +6453,25 @@ mod tests {
         s.configure_prefix_cache(8);
         let limits = lim(Policy::DecodeFirst, 4, 512, 0.95);
         let mut t = 0;
-        for id in 1..=40 {
+        let bound = s.blocks.total() * s.park_refs;
+        for id in 1..=80 {
             let (r, _, _) = req(id, (0..64).collect(), 1, id);
             s.admit(r);
             run_all(&mut s, &limits, &[90], &mut t);
             let refs: usize = s.parked.values().map(|p| p.blocks.len()).sum();
             assert!(
-                refs <= s.blocks.total(),
-                "parked host metadata exceeds pool-sized reference budget: {refs}"
+                refs <= bound,
+                "parked host metadata exceeds its reference budget: {refs}"
             );
+            if id == 40 {
+                // 160 references to the same 4 physical blocks: all of them stay parked, where
+                // counting each reference against the pool kept only 8.
+                assert_eq!(
+                    s.n_parked(),
+                    40,
+                    "a shared prefix forced parked sequences out"
+                );
+            }
             s.check();
         }
         assert_eq!(
@@ -6444,9 +6479,9 @@ mod tests {
             4,
             "physical occupancy still counts shared blocks once"
         );
-        assert_eq!(s.n_parked(), 8);
+        assert_eq!(s.n_parked(), bound / 4);
         assert_eq!(s.parked_tokens(1), 0);
-        assert_eq!(s.parked_tokens(40), 64);
+        assert_eq!(s.parked_tokens(80), 64);
     }
 
     #[test]
@@ -8299,6 +8334,8 @@ mod tests {
         s.configure_prefix_cache(8);
         let limits = lim(Policy::DecodeFirst, 4, 512, 0.95);
         let mut t = 0;
+        // One pool's worth of parked references: the tenth shared park goes past it.
+        s.park_refs = 1;
         for id in 1..=10 {
             let (r, _, _) = req(id, (0..64).collect(), 1, id);
             s.admit(r);
@@ -10124,6 +10161,8 @@ mod tests {
         let mut s = Scheduler::new(384);
         s.configure_prefix_cache(256);
         (s.kv_block_bytes, s.kv_spill_bytes) = (1, usize::MAX);
+        // One pool's worth of parked references, so parking the agents' shared history spills.
+        s.park_refs = 1;
         let mut t = 0;
         for c in 1..=4u32 {
             agent_turn(&mut s, u64::from(10 + c), c, &history(c, 1));
