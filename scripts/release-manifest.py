@@ -494,14 +494,28 @@ def wait_dev_ci(version, token, minutes, call=None, sleep=time.sleep):
 
 
 def upload(release, path, token):
-    """Replace one draft asset while streaming its bytes."""
+    """Replace one draft asset while streaming its bytes. A 5xx or a dropped connection retries the
+    whole upload, after removing what the failed try may have left: one lost request must not cost
+    the build that made the file."""
     import urllib.parse
-    for asset in release.get("assets", []):
-        if asset["name"] == path.name:
-            api("releases/assets/" + str(asset["id"]), token, method="DELETE")
-    url = release["upload_url"].split("{")[0] + "?name=" + urllib.parse.quote(path.name, safe="")
-    with path.open("rb") as stream, request(url, token=token, data=stream, size=path.stat().st_size, method="POST", content_type="application/octet-stream") as response:
-        return json.load(response)
+    for wait in (5, 20, 60, None):
+        try:
+            for asset in release.get("assets", []):
+                if asset["name"] == path.name:
+                    try:
+                        api("releases/assets/" + str(asset["id"]), token, method="DELETE")
+                    except urllib.error.HTTPError as error:
+                        if error.code != 404:  # already gone: what the delete wanted
+                            raise
+            url = release["upload_url"].split("{")[0] + "?name=" + urllib.parse.quote(path.name, safe="")
+            with path.open("rb") as stream, request(url, token=token, data=stream, size=path.stat().st_size, method="POST", content_type="application/octet-stream") as response:
+                return json.load(response)
+        except (urllib.error.URLError, http.client.HTTPException, ConnectionError, TimeoutError) as error:
+            if wait is None or isinstance(error, urllib.error.HTTPError) and error.code < 500:
+                raise
+            time.sleep(wait)
+            # The failed try may have left a partial asset of this name: list the assets again.
+            release = release_by_tag(release["tag_name"], token) or release
 
 
 def download(asset, path, token):

@@ -17,8 +17,13 @@ runs:
             exit 1
           }
         fi
+    # No auto-update: it can take minutes and pull a new formula set mid-release. The runner image
+    # pins Homebrew's state, as it pins the Linux and Windows tools.
     - if: runner.os == 'macOS'
       shell: bash
+      env:
+        HOMEBREW_NO_AUTO_UPDATE: "1"
+        HOMEBREW_NO_INSTALL_CLEANUP: "1"
       run: brew install cmake ninja zstd python@3.12
     # `python` is the image's own Python 3.11+ (tomllib): on Windows the py launcher's, on macOS
     # Homebrew's 3.12 from above.

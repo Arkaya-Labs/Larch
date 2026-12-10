@@ -1,8 +1,14 @@
 """Tests for scripts/release-manifest.py's dev CI gate: python3 -m unittest scripts/test_release_manifest.py -v"""
 
+import contextlib
 import importlib.util
+import io
+import json
 import pathlib
+import tempfile
 import unittest
+import urllib.error
+from unittest import mock
 
 HERE = pathlib.Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("release_manifest", HERE / "release-manifest.py")
@@ -114,6 +120,47 @@ class DevCiTest(unittest.TestCase):
         runs["ci.yml"] = [run(2, status="queued", conclusion=None)]
         with self.assertRaises(rm.Pending):
             rm.wait_dev_ci("1.2.3", "t", 0, FakeApi(runs=runs), lambda s: self.fail("slept"))
+
+
+class UploadTest(unittest.TestCase):
+    """upload() retries a 5xx, removing the partial asset the failed try left."""
+
+    def test_a_server_error_retries_after_removing_the_partial_asset(self):
+        release = {"tag_name": "v1.2.3", "upload_url": "https://uploads.example/assets{?name}", "assets": []}
+        posts, deletes = [], []
+
+        def request(url, **kwargs):
+            posts.append(url)
+            if len(posts) == 1:
+                raise urllib.error.HTTPError(url, 502, "bad gateway", {}, None)
+            return contextlib.nullcontext(io.BytesIO(json.dumps({"name": "a.tar.zst"}).encode()))
+
+        def api(path, token, body=None, method=None):
+            deletes.append(path)
+            if path.endswith("/9"):  # removed by someone else meanwhile
+                raise urllib.error.HTTPError(path, 404, "not found", {}, None)
+
+        partial = dict(release, assets=[{"name": "a.tar.zst", "id": 8}, {"name": "a.tar.zst", "id": 9}])
+        with tempfile.TemporaryDirectory() as temp:
+            path = pathlib.Path(temp) / "a.tar.zst"
+            path.write_bytes(b"x")
+            with mock.patch.object(rm, "request", request), mock.patch.object(rm, "api", api), \
+                    mock.patch.object(rm, "release_by_tag", lambda tag, token: partial), mock.patch.object(rm.time, "sleep"):
+                self.assertEqual(rm.upload(release, path, "t"), {"name": "a.tar.zst"})
+        self.assertEqual((len(posts), deletes), (2, ["releases/assets/8", "releases/assets/9"]))
+
+    def test_a_client_error_is_not_retried(self):
+        release = {"tag_name": "v1.2.3", "upload_url": "https://uploads.example/assets{?name}", "assets": []}
+
+        def request(url, **kwargs):
+            raise urllib.error.HTTPError(url, 422, "unprocessable", {}, None)
+        with tempfile.TemporaryDirectory() as temp:
+            path = pathlib.Path(temp) / "a.tar.zst"
+            path.write_bytes(b"x")
+            with mock.patch.object(rm, "request", request), mock.patch.object(rm.time, "sleep") as sleep:
+                with self.assertRaises(urllib.error.HTTPError):
+                    rm.upload(release, path, "t")
+            sleep.assert_not_called()
 
 
 if __name__ == "__main__":
