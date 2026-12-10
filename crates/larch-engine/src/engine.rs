@@ -233,6 +233,21 @@ fn prices_checks(plan: &StepPlan, captured: bool) -> bool {
     !captured && (plan.prefill.is_empty() || plan.guessed > 0)
 }
 
+/// LARCH_PRICE_HOST (default 1; 0: the device's time alone, as before): a step that prices checks
+/// also records its host's part ([`crate::guess::Costs::record_host`]), the step's time from its
+/// planning to its end less the device's time and the draft model's passes (priced on their own),
+/// and every bucket's price adds it. The engine waits for each step, so a step's wall is the
+/// device's time plus this part, which the step's rows barely move: on the device's time alone a
+/// guess row looked dearer against a step than the wall pays for it. On 10 Dec (M5, q36, 16
+/// conversations, SP1's phase split) planning outside the draft, preparation and reading results
+/// took about 8 ms a step, beside a check step's ~58 ms of execution.
+// ponytail: one mean for every bucket; give the buckets their own if a run shows the host's part
+// growing with the step's rows.
+fn price_host() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARCH_PRICE_HOST").map_or(true, |v| v != "0"))
+}
+
 /// The decode graph a pure decode step of `rows` replays: on CUDA exactly 9 to 32 rows, else the
 /// next power of two (on sm_120, 15 Oct 2026, padding beat eager decode by 34 % at 12 rows and 4 %
 /// at 24, so 33 to 63 rows pad to 64).
@@ -5639,8 +5654,9 @@ impl Engine {
         );
         // A plain decode step or a check step (which feeds no prompt) prices the next checks; a
         // backend without GPU timing gives the step's own time.
+        let priced = before.is_some() && prices_checks(&plan, captured);
         if let Some(before) = before
-            && prices_checks(&plan, captured)
+            && priced
         {
             let ns = gpu_ns.unwrap_or_else(|| self.sh.now().saturating_sub(before));
             // A check's draft forward ran during scheduling, outside `before` and `gpu_ns`: the
@@ -5735,6 +5751,11 @@ impl Engine {
         self.flush_spans();
         let dur = self.sh.now().saturating_sub(start);
         self.sh.watch.complete(self.sh.now(), Some(dur));
+        // The host's part of a priced step, where the device timed it (price_host).
+        if let Some(gpu) = gpu_ns.filter(|_| priced && price_host()) {
+            let host = dur.saturating_sub(gpu.saturating_add(plan.draft_ns));
+            self.sched.costs.record_host(host);
+        }
         if let Some(tier) = self.sample_tier(self.step) {
             let sample = self.sample_record(&plan, dur, gpu_ns, kv_tokens, replayed, captured);
             self.push(tier, &sample);

@@ -1176,6 +1176,12 @@ pub(crate) struct Costs {
     /// The draft model's passes before a step, by the sequences it drafted for: (mean ns,
     /// samples). Only [`Costs::buy`] prices them; [`Costs::pick`]'s check buckets hold them.
     d: [(f64, u32); BUCKETS],
+    /// The host's part of a step that prices checks (LARCH_PRICE_HOST, the engine's
+    /// `price_host`): its planning, preparation and reading of results, outside the device's time
+    /// and the draft model's passes (mean ns, samples). [`Costs::get`] adds it to every bucket, so
+    /// a step's price is its share of the wall, which the host's part takes whatever the step's
+    /// rows.
+    host: (f64, u32),
     /// Tests' fixed tables ignore the CPU's real step times.
     #[cfg(test)]
     frozen: bool,
@@ -1211,6 +1217,25 @@ impl Costs {
         let (mean, n) = &mut self.d[bucket(seqs)];
         *n = n.saturating_add(1);
         *mean += (ns as f64 - *mean) * (1.0 / f64::from(*n)).max(COST_WEIGHT);
+    }
+
+    /// Records the host's part of a step that prices checks, `ns` ([`Costs::host`]).
+    pub(crate) fn record_host(&mut self, ns: u64) {
+        #[cfg(test)]
+        if self.frozen {
+            return;
+        }
+        let (mean, n) = &mut self.host;
+        *n = n.saturating_add(1);
+        *mean += (ns as f64 - *mean) * (1.0 / f64::from(*n)).max(COST_WEIGHT);
+    }
+
+    /// The host's part of a step ([`Costs::host`]) once measured, else 0.
+    fn host_ns(&self) -> f64 {
+        match self.host.1 >= MIN_SAMPLES {
+            true => self.host.0,
+            false => 0.0,
+        }
     }
 
     /// The draft model's passes for `seqs` sequences: their bucket's measured ns, else the
@@ -1318,9 +1343,10 @@ impl Costs {
         k
     }
 
+    /// A bucket's measured ns with the host's part ([`Costs::host`]); None while unmeasured.
     fn get(&self, decode: usize, guessed: usize) -> Option<f64> {
         let (mean, n) = self.t[bucket(decode)][bucket(guessed)];
-        (n >= MIN_SAMPLES).then_some(mean)
+        (n >= MIN_SAMPLES).then(|| mean + self.host_ns())
     }
 
     /// [`Costs::get`], else for an unmeasured bucket between two measured ones of the same decode
@@ -1338,7 +1364,7 @@ impl Costs {
         let hi = (g + 1..BUCKETS).find(|&b| row[b].1 >= MIN_SAMPLES)?;
         let (x0, x1) = (top(lo), top(hi));
         let f = (guessed as f64 - x0) / (x1 - x0);
-        Some(row[lo].0 + (row[hi].0 - row[lo].0) * f)
+        Some(row[lo].0 + (row[hi].0 - row[lo].0) * f + self.host_ns())
     }
 
     /// The guesses, up to `max`, for one sequence of a step of `decode` decoding sequences beside
@@ -1747,5 +1773,25 @@ mod tests {
         c.t[bucket(1)][bucket(2)] = (40e6, MIN_SAMPLES);
         assert_eq!(c.estimate(1, 2), Some(40e6));
         assert_eq!(c.estimate(1, 9), None);
+    }
+
+    /// The host's part of a step prices every bucket once measured: a step that also waits 10 ms
+    /// on the host makes a guess row's 4 ms a smaller share of the wall, so a check of 4 pays
+    /// where only 2 did on the device's time alone.
+    #[test]
+    fn the_host_part_prices_every_step() {
+        let mut c = Costs::fixed(|_, g| 20e6 + 4e6 * g as f64);
+        assert_eq!(c.pick(1, 0, 0.0, 0.7, 8, false), 2);
+        c.host = (10e6, MIN_SAMPLES);
+        assert_eq!(c.pick(1, 0, 0.0, 0.7, 8, false), 4);
+        assert_eq!(c.estimate(1, 3), Some(46e6));
+        // Recorded as the buckets are; nothing until MIN_SAMPLES steps.
+        let mut c = Costs::default();
+        for _ in 1..MIN_SAMPLES {
+            c.record_host(10_000_000);
+        }
+        assert_eq!(c.host_ns(), 0.0);
+        c.record_host(10_000_000);
+        assert_eq!(c.host_ns(), 10e6);
     }
 }
