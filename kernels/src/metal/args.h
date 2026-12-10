@@ -23,13 +23,24 @@ struct moe_tail_args {
   u64 x_rs, sh_rs, gate_rs, t_rs;
   u32 shared;
 };
+/// vv_moe_down_tail_reduce (LARCH_METAL_MOE_TAIL_REDUCE): moe_tail_args' tail with the routed sum vv_moe_reduce's
+/// sum of the down pass's f32 sums (f32 [rows * slots, n]) by wt (f32 [rows, slots], wt_rs apart), rounded to f16.
+struct moe_tail_reduce_args {
+  u64 x_rs, sh_rs, gate_rs, wt_rs;
+  u32 shared, n, slots, pad;
+};
 
 /// rmsnorm and qk_norm: `heads` groups of n elements per row, each normalised on its own.
 struct rms_args {
   u64 x_rs, w_rs, out_rs;
-  u32 n, heads;
+  u32 n, heads;  // vv_rmsnorm_staged*: heads holds the reduction's threads (vv_rmsnorm's group), not heads
   float eps;
 };
+/// The widest row vv_rmsnorm_staged* holds in threadgroup memory (f32: 16 KB).
+#define RMS_STAGED_MAX 4096
+/// The most rows a call runs on vv_rmsnorm_staged* (Splash's SPLASH_STAGED_NORM_ROWS: past 64, vv_rmsnorm's smaller
+/// groups overlap and match it).
+#define RMS_STAGED_ROWS 64
 
 /// vv_gdn_norm_gate (fused_gdn): heads of n a row of o (x_rs) normed by w, gated by z (z_rs) in place.
 struct gate_norm_args {

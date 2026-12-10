@@ -1971,6 +1971,44 @@ kernel void rmsnorm(bytes_in x [[buffer(0)]], bytes_in w [[buffer(1)]], device u
 template [[host_name("vv_rmsnorm")]] kernel decltype(rmsnorm<half>) rmsnorm<half>;
 template [[host_name("vv_rmsnorm_f32")]] kernel decltype(rmsnorm<float>) rmsnorm<float>;
 
+// rmsnorm_staged (LARCH_METAL_NORM_STAGED): vv_rmsnorm with the row read from device memory once, as Splash's
+// norm_rms_staged (runtime/metal/kernels/shared/normalization.metal, Apache-2.0, incoai/splash): the group copies row r
+// into threadgroup memory a float4 a thread, the first a.heads threads (vv_rmsnorm's whole group) sum its squares in
+// vv_rmsnorm's order and reduce them as it does, and every thread scales its own vectors from the stage. vv_rmsnorm
+// reads the row twice (once to sum, once to scale), which Splash measured 1.3-2.6x slower on chains of dependent
+// 2048-wide norms of few rows. The same sums in the same order and the same store expression: vv_rmsnorm's bits.
+// a.n a multiple of 4 up to RMS_STAGED_MAX, x 16-byte aligned (rows and offset), a.heads a multiple of 32 up to the
+// group's threads.
+template <typename T>
+kernel void rmsnorm_staged(bytes_in x [[buffer(0)]], bytes_in w [[buffer(1)]], device uchar* out [[buffer(2)]],
+                           constant rms_args& a [[buffer(3)]], uint r [[threadgroup_position_in_grid]],
+                           uint tid [[thread_index_in_threadgroup]], uint nt [[threads_per_threadgroup]],
+                           uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float4 stage[RMS_STAGED_MAX / 4];
+  threadgroup float part[32];
+  const uint vectors = a.n / 4, red = a.heads;
+  device const float4* xr = (device const float4*)(x + r * a.x_rs);
+  for (uint i = tid; i < vectors; i += nt) stage[i] = xr[i];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  threadgroup const float* xs = (threadgroup const float*)stage;
+  float ss = 0;
+  if (tid < red)
+    for (uint i = tid; i < a.n; i += red) ss += xs[i] * xs[i];
+  ss = simd_sum(ss);
+  if (lane == 0 && sg < red / 32) part[sg] = ss;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  ss = 0;
+  for (uint i = 0; i < red / 32; ++i) ss += part[i];
+  const float scale = 1.0f / precise::sqrt(ss / float(a.n) + a.eps);
+  device T* o = (device T*)(out + r * a.out_rs);
+  for (uint i = tid; i < vectors; i += nt) {
+    const float4 v = stage[i];
+    for (uint j = 0; j < 4; ++j) o[4 * i + j] = T(v[j] * scale * at<float>(w, a.w_rs, 4 * i + j));
+  }
+}
+template [[host_name("vv_rmsnorm_staged")]] kernel decltype(rmsnorm_staged<half>) rmsnorm_staged<half>;
+template [[host_name("vv_rmsnorm_staged_f32")]] kernel decltype(rmsnorm_staged<float>) rmsnorm_staged<float>;
+
 // qk_norm in place, as vv_rmsnorm a head: simdgroup s of threadgroup g takes head (g % per_row) * simdgroups + s of
 // row g / per_row. A simdgroup a head needs no barrier; a prefill threadgroup keeps up to 8 in flight (a threadgroup a
 // head took 1.7 ms a call at 2048 MoE prefill rows on the M5), decode's one.
@@ -2249,6 +2287,27 @@ kernel void vv_moe_down_tail(device uchar* x [[buffer(0)]], bytes_in sh [[buffer
     v = v + float(half(s * (1.0f / (1.0f + exp(-z)))));
   }
   xr[g.x] = v + float(((device const half*)(t + g.y * a.t_rs))[g.x]);
+}
+
+/// fused_moe_down's tail with vv_moe_reduce folded in (LARCH_METAL_MOE_TAIL_REDUCE): thread (column, row) adds the
+/// shared expert's gated output as vv_moe_down_tail does, then the routed sum vv_moe_reduce would have stored in t:
+/// the slots' f32 sums yp by their weights in ascending slot order, rounded to f16. The same arithmetic in the same
+/// order as vv_moe_reduce then vv_moe_down_tail, so their bits, in one dispatch and without t.
+kernel void vv_moe_down_tail_reduce(device uchar* x [[buffer(0)]], bytes_in sh [[buffer(1)]],
+                                    bytes_in gate [[buffer(2)]], bytes_in yp [[buffer(3)]], bytes_in wt [[buffer(4)]],
+                                    constant moe_tail_reduce_args& a [[buffer(5)]],
+                                    uint2 g [[thread_position_in_grid]]) {
+  device float* xr = (device float*)(x + g.y * a.x_rs);
+  float v = xr[g.x];
+  if (a.shared) {
+    const float s = ((device const half*)(sh + g.y * a.sh_rs))[g.x];
+    const float z = *(device const half*)(gate + g.y * a.gate_rs);
+    v = v + float(half(s * (1.0f / (1.0f + exp(-z)))));
+  }
+  float sum = 0;
+  for (uint j = 0; j < a.slots; ++j)
+    sum += at<float>(wt + g.y * a.wt_rs, 4, j) * ((device const float*)yp)[u64(g.y * a.slots + j) * a.n + g.x];
+  xr[g.x] = v + float(half(sum));
 }
 
 // The first row of sequence s: the q_lens before it.

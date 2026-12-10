@@ -6,7 +6,8 @@
 // ops_moe_staged holds the staged passes to); the fused activation and down output within 1e-2 of the reference's
 // peak, as metal_perf pl-id holds the staged passes (an f16 inf or nan on both sides counts as equal). A native
 // fused_moe_gate_up that answers UNSUPPORTED (it runs per pair only) is replaced by its sequence, mmvq_id of gate and
-// up and silu_mul, which larch.h defines it as. GPU 0 (LARCH_TEST_DEVICE) must be Metal; 77 (ctest's skip)
+// up and silu_mul, which larch.h defines it as. At 8 and 16 rows, fused_moe_down straight after fused_moe_gate_up
+// (LARCH_METAL_MOE_KEEP's reuse of the grouped activation) against the same down gathering its own. GPU 0 (LARCH_TEST_DEVICE) must be Metal; 77 (ctest's skip)
 // elsewhere, and where the device answers UNSUPPORTED for planes on a GPU older than Apple GPU family 10 or before
 // macOS 26.4.
 #include <cmath>
@@ -228,6 +229,30 @@ int main() {
       report("fused_moe_gate_up " + at, rel <= 1e-2, rel);
       rel = max_rel(got[3][1], got[3][0]);
       report("fused_moe_down " + at, rel <= 1e-2, rel);
+      // LARCH_METAL_MOE_KEEP: the down pass straight after fused_moe_gate_up of the same ids reads the grouped rows
+      // that pass kept; a second down, with nothing kept, groups and gathers again: the same bits. A copy onto the
+      // activation between them drops what was kept: the down then gives the copied activation's output (got[3]).
+      if (rows >= 3 && rows <= 32) {
+        larch_buffer *ka = zeros(per_slot * 2), *k1 = zeros(per_row * 4), *k2 = zeros(per_row * 4),
+                     *k3 = zeros(per_row * 4);
+        const larch_tensor a3{ka, 0, LARCH_F16, 3, {rows, slots, ffn}, {slots * ffn, ffn, 1}},
+            y1{k1, 0, LARCH_F32, 2, {rows, d}, {d, 1}}, y2{k2, 0, LARCH_F32, 2, {rows, d}, {d, 1}},
+            y3{k3, 0, LARCH_F32, 2, {rows, d}, {d, 1}};
+        OK(larch_fused_moe_gate_up(st, &gate[1], &upw[1], &xt, &it, &a3));
+        OK(larch_fused_moe_down(st, &down[1], &a3, &it, &wt, nullptr, nullptr, nullptr, &y1));  // kept rows
+        OK(larch_fused_moe_down(st, &down[1], &a3, &it, &wt, nullptr, nullptr, nullptr, &y2));  // gathered again
+        OK(larch_fused_moe_gate_up(st, &gate[1], &upw[1], &xt, &it, &a3));
+        OK(larch_upload(st, ka, 0, act.data(), act.size()));  // at3's activation over the kept one
+        OK(larch_fused_moe_down(st, &down[1], &a3, &it, &wt, nullptr, nullptr, nullptr, &y3));
+        const std::vector<float> kept = download(k1, LARCH_F32, per_row), again = download(k2, LARCH_F32, per_row),
+                                 copied = download(k3, LARCH_F32, per_row);
+        const auto same = [](const std::vector<float>& a, const std::vector<float>& b) {
+          return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+        };
+        report("moe keep: kept rows give the gathered bits " + at, same(kept, again), 0);
+        report("moe keep: a copy onto the activation drops them " + at, same(copied, got[3][1]), 0);
+        for (larch_buffer* b : {ka, k1, k2, k3}) larch_buffer_free(b);
+      }
       for (larch_buffer* b : {xb, ab, ib, wb}) larch_buffer_free(b);
     }
     for (larch_buffer* b : {gnb, unb, dnb, gpb, upb, dpb}) larch_buffer_free(b);

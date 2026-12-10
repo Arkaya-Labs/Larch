@@ -126,6 +126,9 @@ struct pl_moe_args {
   pl_u32 n, k, fmt, slots, tiles, weighted;
   pl_u64 plane1, meta;            // pl_layout's in-tile offsets of the [experts * n, k] tensor
   pl_u64 up_plane1, up_meta;      // the up tensor's (gate/up only)
+  // gate/up only: 1 also stores each route's activation at its grouped row of the kept binding (n halves a row), the
+  // rows the down pass reads where it skips its own gather (backend.mm's LARCH_METAL_MOE_KEEP); 0 stores none there.
+  pl_u32 keep, keep_pad;
 };
 
 // The native-GGUF expert passes (planes_staged.metal vv_nat_moe_*) take pl_moe_args with plane1 = the gate (or down)

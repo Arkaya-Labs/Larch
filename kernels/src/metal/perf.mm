@@ -2008,9 +2008,15 @@ void run_pl_id(const arguments& parsed) {
     a.meta = g_meta;
     a.up_plane1 = g_plane1;
     a.up_meta = g_meta;
-    // The staged pass reads the grouped x rows.
-    pl_encode(e, gu_pipe, {{staged ? xg_buf : x_buf, 0}, {g_buf, 0}, {u_buf, 0}, {b.tiles, 0}, {b.routes, 0}, {act, 0}},
-              &a, sizeof a, MTLSizeMake(NSUInteger(n / 32), b.count, 1), NSUInteger(64 * partitions));
+    // The staged pass reads the grouped x rows and binds its kept rows after out (a.keep 0: none stored).
+    const MTLSize grid = MTLSizeMake(NSUInteger(n / 32), b.count, 1);
+    if (staged)
+      pl_encode(e, gu_pipe,
+                {{xg_buf, 0}, {g_buf, 0}, {u_buf, 0}, {b.tiles, 0}, {b.routes, 0}, {act, 0}, {act, 0}}, &a, sizeof a,
+                grid, NSUInteger(64 * partitions));
+    else
+      pl_encode(e, gu_pipe, {{x_buf, 0}, {g_buf, 0}, {u_buf, 0}, {b.tiles, 0}, {b.routes, 0}, {act, 0}}, &a,
+                sizeof a, grid, NSUInteger(64 * partitions));
   };
   const auto layer = [&](id<MTLComputeCommandEncoder> e, const plan_buffers& b, uint64_t r0, uint64_t r1,
                          id<MTLBuffer> act, id<MTLBuffer> out) {

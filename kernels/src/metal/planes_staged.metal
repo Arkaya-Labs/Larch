@@ -440,16 +440,17 @@ kernel void vv_pl_moe_gather(device const uchar *x [[buffer(0)]], device const p
 // The gate and up passes in one (moe_expert_gguf_gate_up): threadgroup (x, y) runs a gate simdgroup and an up
 // simdgroup on the same 32 columns of tile y (and their K partitions), each through its own stage over the tile's
 // grouped rows. Output: vv_silu_mul's expression of the f16 gate and up sums, each route's at its route's row (out_rs
-// apart), so out is [rows, slots, n] as larch_fused_moe_gate_up's. Tiles of 0 rows store nothing.
+// apart), so out is [rows, slots, n] as larch_fused_moe_gate_up's, and with args.keep the same half at its grouped row
+// of kept (n halves a row), the down pass's grouped input. Tiles of 0 rows store nothing.
 // Tiles of up to Rows routes. Grid (n / 32, tiles), 64 Partitions threads. Bindings: grouped x (k halves a row, Rows -
-// 1 rows past the last readable), gate weights, up weights, tiles, grouped routes, out, args. vv_pl_moe_st_gu_k* (8
+// 1 rows past the last readable), gate weights, up weights, tiles, grouped routes, out, kept, args. vv_pl_moe_st_gu_k* (8
 // rows) and vv_pl_moe_st_gu_m<Rows>_k*: the weights in planes; vv_nat_moe_st_gu_k* (8 rows): the GGUF rows,
 // args.plane1 and up_plane1 their row bytes.
 template <template <class> class Col, ushort Rows, ushort Partitions>
 kernel void vv_pl_moe_st_gu(device half *x [[buffer(0)]], device const uchar *gw [[buffer(1)]],
                             device const uchar *uw [[buffer(2)]], device const pl_moe_tile *tiles [[buffer(3)]],
                             device const uint *routes [[buffer(4)]], device uchar *out [[buffer(5)]],
-                            constant pl_moe_args &p [[buffer(6)]],
+                            device half *kept [[buffer(6)]], constant pl_moe_args &p [[buffer(7)]],
                             uint2 group [[threadgroup_position_in_grid]],
                             uint simd_group [[simdgroup_index_in_threadgroup]],
                             uint lane [[thread_index_in_simdgroup]]) {
@@ -473,7 +474,9 @@ kernel void vv_pl_moe_st_gu(device half *x [[buffer(0)]], device const uchar *gw
   for (uint r = 0; r < tile.rows; ++r) {
     const float g = float(gate[r][lane]), u = float(half(pl_st_total<Rows, Partitions>(stage, 1, r, lane)));
     device half *o = (device half *)(out + ulong(routes[tile.first + r]) * p.out_rs);
-    o[origin + lane] = half(g / (1.0f + exp(-g)) * u);
+    const half v = half(g / (1.0f + exp(-g)) * u);
+    o[origin + lane] = v;
+    if (p.keep) kept[ulong(tile.first + r) * p.n + origin + lane] = v;
   }
 }
 
