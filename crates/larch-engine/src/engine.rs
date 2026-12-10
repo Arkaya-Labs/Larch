@@ -2858,6 +2858,8 @@ impl Engine {
         }
         e.sched.set_state_slots(state_slots);
         e.sched.state_size = (e.loaded.as_ref()).map_or(0, |l| l.model.state_size());
+        e.sched.row_snapshots = (e.loaded.as_ref())
+            .is_some_and(|l| l.model.row_snapshots() && crate::sched::snapshot_in_step());
         if let Some(l) = e.loaded.as_ref() {
             let (layers, block) = kv_layout(l.model.config(), l.kv_dtype);
             e.sched.kv_block_bytes = 2 * layers * block;
@@ -4571,6 +4573,8 @@ impl Engine {
             start_pool(&mut self.sched, &loaded, &self.s);
             self.sched.set_state_slots(loaded.model.state_slots());
             self.sched.state_size = loaded.model.state_size();
+            self.sched.row_snapshots =
+                loaded.model.row_snapshots() && crate::sched::snapshot_in_step();
             let (layers, block) = kv_layout(loaded.model.config(), loaded.kv_dtype);
             self.sched.kv_block_bytes = 2 * layers * block;
             self.sched.kv_spill_bytes = self.opts.kv_spill_bytes;
@@ -5580,6 +5584,9 @@ impl Engine {
         let model = &mut self.loaded.as_mut().expect("loaded engine").model;
         for &(from, to) in &plan.copies {
             model.copy_state(&self.s, from, to)?;
+        }
+        for &(_, slot, row, into) in &plan.row_snaps {
+            model.snapshot_row(slot, row, into)?;
         }
         let before = (self.sched.guess_max > 0).then(|| self.sh.now());
         let as_check = self.decodes_as_check(&plan);
@@ -13664,6 +13671,45 @@ mod tests {
                 prompt = [&prompt[..prompt.len() - 3], &new[..]].concat();
             }
             assert_eq!(cached, [0, 302, 304]);
+        }
+
+        /// A hybrid session's turn takes its history-end snapshot inside its prompt's step (a row
+        /// snapshot), one step a turn fewer than with the chunk cut there and a copy, and the
+        /// later turns, which go on from that snapshot, answer the same from the same history.
+        #[test]
+        fn a_history_end_row_snapshot_saves_a_step_and_answers_the_same() {
+            let turn = |prompt: Vec<u32>| Request {
+                session: 9,
+                keep_kv: true,
+                history_end: prompt.len() as u32 - 3,
+                ..Request::new(prompt, 4)
+            };
+            let run = |in_step: bool| {
+                let (mut e, h) =
+                    engine(Arch::Qwen35, 0, Box::<SuffixDrafter>::default(), 64, false);
+                assert!(e.sched.row_snapshots, "the CPU hybrid snapshots rows");
+                e.sched.row_snapshots = in_step;
+                let mut prompt: Vec<u32> = (1..=40).collect();
+                let (mut outs, mut cached) = (Vec::new(), Vec::new());
+                let start = e.step;
+                for new in [[5, 6, 5, 6, 5], [8, 9, 8, 9, 8], [4, 3, 4, 3, 4]] {
+                    let got = drive(&mut e, &[h.submit(turn(prompt.clone())).unwrap()]).remove(0);
+                    cached.push(got.usage.cached_tokens);
+                    outs.push((got.ids, got.logprobs));
+                    prompt = [&prompt[..prompt.len() - 3], &new[..]].concat();
+                }
+                (outs, cached, e.step - start)
+            };
+            let (cut, cut_cached, cut_steps) = run(false);
+            let (row, row_cached, row_steps) = run(true);
+            assert_eq!(row_cached, cut_cached);
+            assert!(row_cached[1] > 0 && row_cached[2] > 0, "{row_cached:?}");
+            assert_eq!(row_steps + 3, cut_steps, "one prompt step a turn fewer");
+            // The first turn reads its prompt in one chunk where the cut run reads two, which
+            // round apart in f32: the same tokens. The later turns go on from the snapshot either
+            // way, so the two snapshots are the same state: the same answers to the bit.
+            assert_eq!(row[0].0, cut[0].0);
+            assert_eq!(row[1..], cut[1..]);
         }
 
         /// A pinned document past the ring answers as cold while pinned, and after its release

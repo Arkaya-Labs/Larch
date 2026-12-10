@@ -349,6 +349,9 @@ pub(super) struct States {
     /// The folds a folding [`Transformer::check_end_path`] queued (`LARCH_GDN_BATCH_REPLAY`), which
     /// [`Transformer::settle`] runs with them ([`Transformer::fold_batches`]).
     folds: std::cell::RefCell<Vec<Fold>>,
+    /// The next step's row snapshots ([`Transformer::snapshot_row`]): (live slot, row of its
+    /// chunk, slot), each leaving the state as of that row in that slot too.
+    row_snaps: Vec<(u32, u32, u32)>,
 }
 
 /// A folding check's kept branch, to run again from the record ([`Transformer::fold_rows`]): its
@@ -839,6 +842,7 @@ impl Transformer {
             folding: false,
             queued: Default::default(),
             folds: Default::default(),
+            row_snaps: Vec::new(),
         };
         self.states = Some(st);
         for slot in 0..slots {
@@ -1419,6 +1423,29 @@ impl Transformer {
         self.ple_replay(s, from, n, route)
     }
 
+    /// Whether [`Transformer::snapshot_row`] can take a row snapshot inside a step: recurrent state
+    /// without Qwen 4's n-gram conv, whose state no snapshot table covers.
+    pub(super) fn row_snapshots(&self) -> bool {
+        self.states.as_ref().is_some_and(|st| st.ple.is_none())
+    }
+
+    /// Before the next step: live `slot`'s sequence also leaves its state as of row `row` of its
+    /// chunk in `into`, a slot of its own outside that step (the snapshot table every Gated
+    /// DeltaNet op takes, as a check's first row or a moved slot's return home does). The step
+    /// refuses it (`InvalidArg`) where `slot` does not run, its chunk is shorter, `into` runs or
+    /// lives in a spare, or a check is begun.
+    pub(super) fn snapshot_row(&mut self, slot: u32, row: u32, into: u32) -> Result<(), KError> {
+        if !self.row_snapshots() {
+            return Err(KError::Unsupported);
+        }
+        let st = self.states.as_mut().expect("states");
+        if slot == into || slot >= st.slots || into >= st.slots {
+            return Err(KError::InvalidArg);
+        }
+        st.row_snaps.push((slot, row, into));
+        Ok(())
+    }
+
     /// Routes a step's Gated DeltaNet layers while a check is begun or a slot lives in a spare:
     /// reads the step's slots and lengths back (one sync), then [`Transformer::route_rows`].
     /// Nothing otherwise. Under a capture of a guessing load nothing runs here (a capture cannot
@@ -1431,6 +1458,10 @@ impl Transformer {
         };
         (st.step, st.folding) = (None, false);
         if s.capturing() {
+            // A capture's table is written before each replay, from no request's rows.
+            if !std::mem::take(&mut st.row_snaps).is_empty() {
+                return Err(KError::InvalidArg);
+            }
             // A folding check's capture takes the tree ops, which read the tables
             // Model::route_table writes before each replay.
             if st.fold {
@@ -1442,7 +1473,7 @@ impl Transformer {
             return Ok(());
         }
         let moved = st.map.iter().enumerate().any(|(l, &p)| p as usize != l);
-        if st.checks.is_empty() && !moved {
+        if st.checks.is_empty() && !moved && st.row_snaps.is_empty() {
             return Ok(());
         }
         let n = b.slots.shape()[0];
@@ -1491,7 +1522,21 @@ impl Transformer {
         if !valid {
             return Err(KError::InvalidArg);
         }
-        if st.fold {
+        // Row snapshots name a sequence of this step, a row of its chunk and a slot that lives
+        // home, outside the step's own slots; none in a step that checks.
+        let row_snaps = std::mem::take(&mut st.row_snaps);
+        let snap_ok = |&(slot, row, into): &(u32, u32, u32)| {
+            let at = slots.iter().position(|&s| s == slot as i32);
+            at.is_some_and(|i| (row as i64) < i64::from(lens[i]))
+                && into < st.slots
+                && st.map[into as usize] == into
+                && !slots.contains(&(into as i32))
+                && st.checks.is_empty()
+        };
+        if !row_snaps.iter().all(snap_ok) {
+            return Err(KError::InvalidArg);
+        }
+        if st.fold && row_snaps.is_empty() {
             return Self::fold_route(s, st, &slots, lens, cap, force);
         }
         let mut snaps = vec![-1i32; rows as usize];
@@ -1499,6 +1544,10 @@ impl Transformer {
         for (slot, &len) in slots.iter_mut().zip(lens) {
             let (l, len) = (*slot as u32, len as usize);
             let p = st.map[l as usize];
+            for &(_, row, into) in row_snaps.iter().filter(|r| r.0 == l) {
+                snaps[first + row as usize] = into as i32;
+                snapped = true;
+            }
             match st.checks.iter_mut().find(|c| c.slot == l) {
                 Some(c) => {
                     if c.rows > 1 {
@@ -2070,6 +2119,33 @@ mod tests {
         assert!(!m.states.as_ref().unwrap().folding);
         assert_eq!(table(&m, &s, 2, 3), [-1, 0, -1]);
         assert_eq!(table(&m, &s, 3, 2), [1, 0]);
+    }
+
+    /// A row snapshot writes its slot into the snapshot table at its sequence's row, on a folding
+    /// load too (whose plain steps route nothing else), once; one that names a slot of the step,
+    /// a row past its chunk, a sequence not in it, or comes beside a begun check is refused.
+    #[test]
+    fn a_row_snapshot_routes_its_row() {
+        for fold in [false, true] {
+            let (_dev, s, mut m) = fixture_folding(if fold { "rs-fold" } else { "rs" }, fold);
+            assert!(m.row_snapshots());
+            m.snapshot_row(1, 2, 3).unwrap();
+            m.route_rows(&s, vec![0, 1], &[1, 5], false).unwrap();
+            let st = m.states.as_ref().unwrap();
+            assert_eq!((st.step, st.folding), (Some(true), false), "{fold}");
+            assert!(st.row_snaps.is_empty());
+            assert_eq!(table(&m, &s, 1, 6), [-1, -1, -1, 3, -1, -1], "{fold}");
+            for (slot, row, into) in [(1, 5, 3), (2, 0, 3), (1, 0, 0)] {
+                m.snapshot_row(slot, row, into).unwrap();
+                let r = m.route_rows(&s, vec![0, 1], &[1, 5], false);
+                assert_eq!(r, Err(KError::InvalidArg), "{fold} {slot} {row} {into}");
+            }
+            assert_eq!(m.snapshot_row(1, 0, 1), Err(KError::InvalidArg));
+            m.check_begin(0, 1).unwrap();
+            m.snapshot_row(1, 0, 3).unwrap();
+            let r = m.route_rows(&s, vec![0, 1], &[1, 5], false);
+            assert_eq!(r, Err(KError::InvalidArg), "beside a check");
+        }
     }
 
     /// What a routing left: the map, the spares free, a begun check's `ran`, the step's routing

@@ -4649,6 +4649,14 @@ impl Model for Transformer {
         self.copy_slot(s, from, to)
     }
 
+    fn row_snapshots(&self) -> bool {
+        Transformer::row_snapshots(self)
+    }
+
+    fn snapshot_row(&mut self, slot: u32, row: u32, into: u32) -> Result<(), KError> {
+        Transformer::snapshot_row(self, slot, row, into)
+    }
+
     fn state_size(&self) -> usize {
         Transformer::state_size(self)
     }

@@ -451,6 +451,15 @@ fn forced_guesses() -> usize {
     })
 }
 
+/// Whether a model that can ([`larch_model::Model::row_snapshots`]) takes a turn's history-end
+/// snapshot inside its prompt's step ([`Scheduler::row_snapshots`]): on unless
+/// LARCH_SNAPSHOT_IN_STEP=0, which cuts the chunk at the history end as before. At 16
+/// conversations on the 24 GB M5 (S8, 10 Dec) 128 turns ran 257 prompt steps, the second of each
+/// only the generation prompt's few rows, a step in which no other chat guesses.
+pub(crate) fn snapshot_in_step() -> bool {
+    !std::env::var("LARCH_SNAPSHOT_IN_STEP").is_ok_and(|v| v == "0")
+}
+
 /// The guess pool, on unless LARCH_GUESS_POOL=0: a step plans every decode row's guesses as one
 /// pool ([`Scheduler::pool`]): which sequences draft at all, a draft model's passes priced with the
 /// rows they make possible, then the drafted guesses best chance first across sequences (Splash's
@@ -735,12 +744,14 @@ pub(crate) struct Req {
 impl Req {
     /// Tokens from position `from` to its snapshot or its next checkpoint, which a chunk does not
     /// cross; all when none is ahead.
-    fn to_snapshot(&self, from: usize) -> usize {
+    /// Where `in_step` ([`Scheduler::row_snapshots`]), the history end takes a row snapshot inside
+    /// the chunk instead of ending it.
+    fn to_snapshot(&self, from: usize, in_step: bool) -> usize {
         to_stop(
             [
                 self.save_at,
                 self.cut_by(),
-                self.history_end,
+                if in_step { 0 } else { self.history_end },
                 next_mark(self.pin_mark, from),
             ],
             from,
@@ -1057,6 +1068,10 @@ pub(crate) struct StepPlan {
     /// (from, to) state slots the engine copies before the step: rows that start at their
     /// snapshot, into the slot the sequence parks with.
     pub(crate) copies: Vec<(u32, u32)>,
+    /// (request, live state slot, row of its chunk, slot) row snapshots the model takes inside the
+    /// step ([`larch_model::Model::snapshot_row`]): a chunk that runs through its history end
+    /// leaves the state there in the slot the sequence parks with ([`Scheduler::row_snapshots`]).
+    pub(crate) row_snaps: Vec<(u64, u32, u32, u32)>,
     /// Guessed rows the step checks, beyond one row a checked sequence; prefill chunks get the
     /// rest of the token budget and the logits rows.
     pub(crate) guessed: usize,
@@ -1106,6 +1121,7 @@ impl StepPlan {
     fn unplan(&mut self, id: u64) {
         self.decode.retain(|&d| d != id);
         self.prefill.retain(|p| p.0 != id);
+        self.row_snaps.retain(|r| r.0 != id);
     }
 }
 
@@ -1364,6 +1380,11 @@ pub(crate) struct Scheduler {
     pub(crate) costs: Costs,
     /// LARCH_GUESS_POOL=1 ([`guess_pool`]): each step's checks are planned as one pool.
     pub(crate) pool_guesses: bool,
+    /// The model snapshots a row inside a step ([`larch_model::Model::row_snapshots`]) and
+    /// LARCH_SNAPSHOT_IN_STEP is not 0 ([`snapshot_in_step`]): a turn's prompt runs through its
+    /// history end in one chunk, the state there taken by a row snapshot, rather than a chunk cut
+    /// there and a copy before the next step's generation-prompt rows. Set at load.
+    pub(crate) row_snapshots: bool,
     /// The checks [`Self::pool`] planned for this step's decode rows.
     pooled: HashMap<u64, Pooled>,
     /// Steps planned that could check, which set the exploring ones.
@@ -1512,6 +1533,7 @@ impl Scheduler {
             check_spares: None,
             costs: Costs::default(),
             pool_guesses: guess_pool(),
+            row_snapshots: false,
             pooled: HashMap::new(),
             may_check: 0,
             #[cfg(test)]
@@ -3271,8 +3293,31 @@ impl Scheduler {
     }
 
     /// Plans a copy of the state of each row that starts at its snapshot into a slot of its own,
-    /// which its sequence parks with; a row that finds no slot parks the state at its turn's end.
+    /// which its sequence parks with; with [`Self::row_snapshots`], a row snapshot of each chunk
+    /// that runs through it. A row that finds no slot parks the state at its turn's end.
     fn snapshots(&mut self, plan: &mut StepPlan) {
+        if self.row_snapshots {
+            let through: Vec<(u64, usize)> = (plan.prefill.iter())
+                .filter(|&&(id, start, len)| {
+                    let r = &self.reqs[&id];
+                    r.history_end > start && r.history_end <= start + len && r.snap.is_none()
+                })
+                .map(|&(id, start, _)| (id, start))
+                .collect();
+            for (id, start) in through {
+                let slot = self.take_slot(plan);
+                let r = self.reqs.get_mut(&id).expect("request");
+                match slot {
+                    Some(slot) => {
+                        r.snap = Some(slot);
+                        let live = r.state_slot.expect("a running sequence");
+                        let row = (r.history_end - start - 1) as u32;
+                        plan.row_snaps.push((id, live, row, slot));
+                    }
+                    None => r.history_end = 0,
+                }
+            }
+        }
         let starts = plan.decode.iter().map(|&id| (id, self.reqs[&id].seq.n_kv));
         let due: Vec<u64> = starts
             .chain(plan.prefill.iter().map(|&(id, start, _)| (id, start)))
@@ -4346,7 +4391,7 @@ impl Scheduler {
                 } else {
                     usize::MAX
                 })
-                .min(self.reqs[&id].to_snapshot(n_kv));
+                .min(self.reqs[&id].to_snapshot(n_kv, self.row_snapshots));
             // Another request shares (or is about to join) the step: it waits for one tile, not
             // an image. Zero: this one's image waits for the next step.
             let len = self.image_chunk(id, n_kv, len);
@@ -4719,7 +4764,12 @@ impl Scheduler {
             [
                 save_at,
                 cut_by,
-                if cut_save { 0 } else { r.history_end },
+                // With row snapshots the history end is a row of the chunk, not its end.
+                if cut_save || self.row_snapshots {
+                    0
+                } else {
+                    r.history_end
+                },
                 next_mark(marks, reuse),
             ],
             reuse,

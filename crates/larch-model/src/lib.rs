@@ -328,6 +328,20 @@ pub trait Model: Send {
         Err(KError::Unsupported)
     }
 
+    /// Whether [`Model::snapshot_row`] takes snapshots inside a step.
+    fn row_snapshots(&self) -> bool {
+        false
+    }
+
+    /// Before the next forward pass: the sequence on recurrent-state `slot` also leaves its state
+    /// as of row `row` of its chunk (0-based) in `into`, a slot outside that step, as a
+    /// [`Model::copy_state`] before a step starting after that row would. Not in a step with a
+    /// check, nor a captured one (that forward fails with `InvalidArg`). A model without
+    /// [`Model::row_snapshots`] refuses with `Unsupported`.
+    fn snapshot_row(&mut self, _slot: u32, _row: u32, _into: u32) -> Result<(), KError> {
+        Err(KError::Unsupported)
+    }
+
     /// Copies slot `from` into slot `to`: `to` then runs on from where `from` stands.
     fn copy_state(&mut self, _s: &Stream, _from: u32, _to: u32) -> Result<(), KError> {
         Err(KError::Unsupported)
