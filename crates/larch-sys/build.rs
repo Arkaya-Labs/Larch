@@ -2,7 +2,8 @@
 // Env: LARCH_BACKEND = AUTO (default) | CUDA | HIP | METAL | CPU,
 // LARCH_CUDA = AUTO | ON | OFF (old alias, used only when LARCH_BACKEND is unset),
 // LARCH_CUDA_ARCH (e.g. 120 for fast local builds; the default list is in kernels/CMakeLists.txt),
-// LARCH_HIP_ARCH (e.g. gfx1100; same), LARCH_CMAKE_GENERATOR (e.g. Ninja).
+// LARCH_HIP_ARCH (e.g. gfx1100; same), LARCH_CMAKE_GENERATOR (e.g. Ninja),
+// LARCH_KERNELS_BUILD_DIR (a fixed CMake build and install folder; see kernels()).
 
 // Without the `kernels` feature nothing is built: the crate is OS glue only.
 #![cfg_attr(not(feature = "kernels"), allow(dead_code, unused_imports))]
@@ -48,6 +49,7 @@ fn kernels() {
         "LARCH_CUDA_ARCH",
         "LARCH_HIP_ARCH",
         "LARCH_CMAKE_GENERATOR",
+        "LARCH_KERNELS_BUILD_DIR",
         "CUDACXX",
         "CUDAHOSTCXX",
         "CUDA_PATH",
@@ -119,6 +121,13 @@ fn kernels() {
                     .define("CMAKE_CXX_COMPILER", format!("{bin}/clang++.exe"));
             }
         }
+    }
+    // A release builds the CLI workspace and then the desktop app's own workspace. Each resolves
+    // larch-sys to its own hash and OUT_DIR, so without this the kernels compiled twice: about 50
+    // minutes each for the fat CUDA binary. With one fixed folder the second build's CMake finds
+    // the objects up to date. Two builds must not share the folder at the same time.
+    if let Some(dir) = env::var_os("LARCH_KERNELS_BUILD_DIR") {
+        cfg.out_dir(dir);
     }
     let dst = cfg.build();
 
