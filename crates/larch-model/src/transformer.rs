@@ -1456,8 +1456,62 @@ fn routed(
     weights: &Tensor,
     out: &Tensor,
 ) -> Result<(), KError> {
-    let act = routed_act(s, check, [&gate, &up], [gb, ub, ab], m, h, ids)?;
+    let act = match planes_act(s, check, [&gate, &up], ab, m, h, ids)? {
+        Some(act) => act,
+        None => routed_act(s, check, [&gate, &up], [gb, ub, ab], m, h, ids)?,
+    };
     mmvq_id(s, check, &down, &act, ids, Some(weights), out)
+}
+
+/// LARCH_PREFILL_FUSED_GU (default 1, 0: [`routed_act`]'s sequence): a prompt chunk's gate and up on planes
+/// experts ([`planes::is_planes`], Metal's whole-resident load), [`FUSED_ID_ROWS`] rows or more outside a check,
+/// as one `fused_moe_gate_up` into `ab`. Metal runs it as one staged pass over one grouping of the routes
+/// (vv_pl_moe_st_gu), where the sequence runs a grouping, a gather and a pass each for gate and up, then
+/// silu_mul: both take the staged passes on the same tiles at these rows, so the same sums, the same f16
+/// roundings and silu_mul's expression, the sequence's bytes. On 10 Dec (M5, q36) prompt steps ran gate and up
+/// as those two passes, ~2.5 expert passes and groupings a layer. None where it does not apply or the device
+/// refuses it, which it does before writing anything (larch.h's fused entries).
+fn planes_act<'a>(
+    s: &Stream,
+    check: i64,
+    [gate, up]: [&Experts; 2],
+    ab: &'a Buffer,
+    m: MoeCfg,
+    h: &Tensor,
+    ids: &Tensor,
+) -> Result<Option<Tensor<'a>>, KError> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| !std::env::var("LARCH_PREFILL_FUSED_GU").is_ok_and(|v| v == "0"));
+    let (g, u) = match (gate, up) {
+        (
+            Experts {
+                hot: g,
+                cold: None,
+                i8: false,
+            },
+            Experts {
+                hot: u,
+                cold: None,
+                i8: false,
+            },
+        ) => (g, u),
+        _ => return Ok(None),
+    };
+    let rows = h.shape()[0];
+    if !on
+        || check != 0
+        || rows < FUSED_ID_ROWS
+        || !planes::is_planes(g.dtype())
+        || g.dtype() != u.dtype()
+    {
+        return Ok(None);
+    }
+    let act = Tensor::new(ab, 0, DType::F16, &[rows, ids.shape()[1], i64::from(m.ffn)])?;
+    match ops::fused_moe_gate_up(s, g, u, h, ids, &act) {
+        Ok(()) => Ok(Some(act)),
+        Err(KError::Unsupported) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// The most rows [`host_routed`] runs as one fused gate and up: a decode step's, up to the hybrid's

@@ -253,6 +253,25 @@ int main() {
         report("moe keep: a copy onto the activation drops them " + at, same(copied, got[3][1]), 0);
         for (larch_buffer* b : {ka, k1, k2, k3}) larch_buffer_free(b);
       }
+      // LARCH_PREFILL_FUSED_GU (larch-model's planes_act): a prompt chunk's planes gate and up take
+      // fused_moe_gate_up in place of its sequence, mmvq_id of gate and of up and silu_mul, so at prompt rows the
+      // fused call must give the sequence's bytes.
+      if (rows >= 33) {
+        larch_buffer *gb = zeros(per_slot * 2), *ub = zeros(per_slot * 2), *sb = zeros(per_slot * 2);
+        const larch_tensor g3{gb, 0, LARCH_F16, 3, {rows, slots, ffn}, {slots * ffn, ffn, 1}},
+            u3{ub, 0, LARCH_F16, 3, {rows, slots, ffn}, {slots * ffn, ffn, 1}},
+            g2{gb, 0, LARCH_F16, 2, {rows * slots, ffn}, {ffn, 1}}, u2{ub, 0, LARCH_F16, 2, {rows * slots, ffn}, {ffn, 1}},
+            s2{sb, 0, LARCH_F16, 2, {rows * slots, ffn}, {ffn, 1}};
+        OK(larch_mmvq_id(st, &gate[1], &xt, &it, nullptr, nullptr, &g3));
+        OK(larch_mmvq_id(st, &upw[1], &xt, &it, nullptr, nullptr, &u3));
+        OK(larch_silu_mul(st, &g2, &u2, &s2));
+        OK(larch_stream_sync(st));
+        const std::vector<float> seq = download(sb, LARCH_F16, per_slot);
+        const bool same = seq.size() == got[2][1].size() &&
+                          std::memcmp(seq.data(), got[2][1].data(), seq.size() * sizeof(float)) == 0;
+        report("fused_moe_gate_up gives its sequence's bytes on planes " + at, same, 0);
+        for (larch_buffer* b : {gb, ub, sb}) larch_buffer_free(b);
+      }
       for (larch_buffer* b : {xb, ab, ib, wb}) larch_buffer_free(b);
     }
     for (larch_buffer* b : {gnb, unb, dnb, gpb, upb, dpb}) larch_buffer_free(b);
