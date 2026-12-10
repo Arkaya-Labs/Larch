@@ -27,7 +27,7 @@ pub mod vision;
 
 pub use chat::{ChatTemplate, Message, ToolCall, ToolMessage};
 pub use config::{Arch, ModelConfig, MoeCfg, RopeCfg};
-pub use dflash::{Ask, DflashDrafter, DraftCache, DraftShape, DraftTree, Proposal};
+pub use dflash::{Ask, DflashDrafter, DraftCache, DraftContext, DraftShape, DraftTree, Proposal};
 pub use experts::Histogram;
 pub use fake::FakeModel;
 pub use inkling::{Inkling, InklingCfg};

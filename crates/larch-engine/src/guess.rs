@@ -7,7 +7,8 @@ use std::collections::HashMap;
 use larch_kernels::{Buffer, DType, Device, KError, Stream, Tensor};
 use larch_model::odds::{Acceptance, Label, POSITIONS, RowOdds};
 use larch_model::{
-    Ask, DflashDrafter, DraftCache, MTP_GUESSES, Model, MtpCache, MtpDrafter, Taps, Transformer,
+    Ask, DflashDrafter, DraftCache, DraftContext, MTP_GUESSES, Model, MtpCache, MtpDrafter, Taps,
+    Transformer,
 };
 
 use crate::MAX_GUESSES;
@@ -186,6 +187,46 @@ pub(crate) struct Draft {
     /// starts with a free or parked seat's (a prefix-cache hit of a session-less chat's next
     /// turn) takes that seat over ([`Draft::sync`]).
     held: Vec<Vec<u32>>,
+    /// The draft contexts of sessions whose parked seat another chat took, by session: the
+    /// session's next turn puts its context back into a seat ([`Draft::sync`]) instead of guessing
+    /// without the drafter until it ends. A ring drafter's only ([`DraftCache::save`]).
+    saved: HashMap<u64, Saved>,
+    /// The host bytes `saved` may hold, its oldest dropped past them ([`draft_swap_bytes`]); 0
+    /// keeps none.
+    pub(crate) swap_bytes: u64,
+    /// Contexts saved so far: `saved`'s order.
+    saves: u64,
+}
+
+/// A session's draft context off its seat ([`Draft::saved`]): its cache's positions and context
+/// rows, the tokens at those positions, and its place in the order of saves.
+struct Saved {
+    ctx: DraftContext,
+    held: Vec<u32>,
+    at: u64,
+}
+
+/// Saves after which a context no turn took back counts as its session's last ([`Draft::evict`]):
+/// four times the most seats, so a session of a load cycling through 32 conversations still finds
+/// its own.
+const STALE_SAVES: u64 = 4 * DRAFT_SEATS as u64;
+
+/// LARCH_DRAFT_SWAP_MIB: the MiB of host memory a load's drafter keeps of the draft contexts of
+/// sessions whose parked seat another chat took ([`Draft::saved`]); 0 keeps none, so such a
+/// session's later turns guess with the scheduler's drafter, as before. Default 384: the twelve
+/// parked sessions of 16 conversations on four seats, at 25 MiB a context (a d-2048 drafter's
+/// 2,048-position window and its context rows past it, [`larch_model::DraftShape::context_bytes`]).
+/// With every session's turn able to take a seat, at 16 conversations each turn after the first
+/// guesses with its drafter, not only the 4 sessions that last took a free seat.
+// ponytail: host memory, not files; move them to the KV spill files if swap shows on a small Mac.
+pub(crate) fn draft_swap_bytes() -> u64 {
+    static MIB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let mib = *MIB.get_or_init(|| {
+        (std::env::var("LARCH_DRAFT_SWAP_MIB").ok())
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(384)
+    });
+    mib << 20
 }
 
 /// One request's committed rows of a step, for [`Draft::observe`]: batch rows `rows`, from
@@ -254,6 +295,9 @@ impl Draft {
             },
             seats: vec![Seat::Free; seats],
             held: vec![Vec::new(); seats],
+            saved: HashMap::new(),
+            swap_bytes: draft_swap_bytes(),
+            saves: 0,
         })
     }
 
@@ -271,6 +315,9 @@ impl Draft {
             kind: Kind::Mtp { d, caches },
             seats: vec![Seat::Free; seats],
             held: vec![Vec::new(); seats],
+            saved: HashMap::new(),
+            swap_bytes: 0,
+            saves: 0,
         })
     }
 
@@ -336,47 +383,66 @@ impl Draft {
     }
 
     /// Request `id`'s seat, its cache cut back to `start`, the first position its step feeds; a
-    /// new seat at position 0, its session's parked one, or a free or parked seat holding the
-    /// request's first `start` tokens (`seq`, its tokens), else none.
-    fn sync(&mut self, id: u64, session: u64, start: u32, seq: &[u32]) -> Option<usize> {
-        let at = self.seat(id).or_else(|| {
-            let parked = (session != 0)
-                .then(|| {
-                    (self.seats.iter())
-                        .position(|s| matches!(*s, Seat::Parked { session: p, .. } if p == session))
-                })
-                .flatten();
-            let free = || {
-                let oldest = (self.seats.iter().enumerate())
-                    .filter_map(|(i, s)| match *s {
-                        Seat::Parked { at, .. } => Some((at, i)),
-                        _ => None,
-                    })
-                    .min();
-                (self.seats.iter().position(|s| *s == Seat::Free)).or(oldest.map(|o| o.1))
-            };
-            // A parked turn's positions are this session's prompt as far as the KV it reuses.
-            // ponytail: not checked token by token; a session whose history was edited just
-            // guesses worse (a guess never changes output).
-            // A session-less chat's next turn reuses its prompt's KV from the prefix cache, so
-            // it starts past 0 with no session: the seat whose tokens it continues takes it.
-            let prefix = &seq[..(start as usize).min(seq.len())];
-            let same = || {
-                (start > 0)
+    /// new seat at position 0, its session's parked one, a free or parked seat holding the
+    /// request's first `start` tokens (`seq`, its tokens), or its session's saved context put back
+    /// into a free or parked seat ([`Self::swap_in`]), else none. A seat parked by another session
+    /// that it takes keeps that session's context first ([`Self::evict`]).
+    fn sync(
+        &mut self,
+        s: &Stream,
+        id: u64,
+        session: u64,
+        start: u32,
+        seq: &[u32],
+    ) -> Result<Option<usize>, KError> {
+        let at = match self.seat(id) {
+            Some(i) => i,
+            None => {
+                let parked = (session != 0)
                     .then(|| {
-                        (0..self.seats.len()).find(|&i| {
-                            !matches!(self.seats[i], Seat::Live { .. })
-                                && self.held[i].starts_with(prefix)
-                        })
+                        (self.seats.iter()).position(
+                            |s| matches!(*s, Seat::Parked { session: p, .. } if p == session),
+                        )
                     })
-                    .flatten()
-            };
-            let i = parked
-                .or_else(same)
-                .or_else(|| (start == 0).then(free).flatten())?;
-            self.seats[i] = Seat::Live { id, session };
-            Some(i)
-        })?;
+                    .flatten();
+                // A parked turn's positions are this session's prompt as far as the KV it reuses.
+                // ponytail: not checked token by token; a session whose history was edited just
+                // guesses worse (a guess never changes output).
+                // A session-less chat's next turn reuses its prompt's KV from the prefix cache, so
+                // it starts past 0 with no session: the seat whose tokens it continues takes it.
+                let prefix = &seq[..(start as usize).min(seq.len())];
+                let same = || {
+                    (start > 0)
+                        .then(|| {
+                            (0..self.seats.len()).find(|&i| {
+                                !matches!(self.seats[i], Seat::Live { .. })
+                                    && self.held[i].starts_with(prefix)
+                            })
+                        })
+                        .flatten()
+                };
+                let taken = parked
+                    .or_else(same)
+                    .or_else(|| (start == 0).then(|| self.free()).flatten());
+                let i = match taken {
+                    Some(i) => {
+                        if !matches!(self.seats[i], Seat::Parked { session: p, .. } if p == session)
+                        {
+                            self.evict(s, i)?;
+                        }
+                        // A saved context of the session is older than the seat it takes.
+                        self.saved.remove(&session);
+                        i
+                    }
+                    None => match self.swap_in(s, session, prefix)? {
+                        Some(i) => i,
+                        None => return Ok(None),
+                    },
+                };
+                self.seats[i] = Seat::Live { id, session };
+                i
+            }
+        };
         // A cut a ring cannot keep empties it, so the check follows the cut.
         match &mut self.kind {
             Kind::Dflash { caches, .. } => caches[at].truncate(start),
@@ -386,9 +452,93 @@ impl Draft {
         self.held[at].truncate(len as usize);
         if len < start {
             self.seats[at] = Seat::Free;
-            return None;
+            return Ok(None);
         }
-        Some(at)
+        Ok(Some(at))
+    }
+
+    /// A free seat, else the one parked longest.
+    fn free(&self) -> Option<usize> {
+        let oldest = (self.seats.iter().enumerate())
+            .filter_map(|(i, s)| match *s {
+                Seat::Parked { at, .. } => Some((at, i)),
+                _ => None,
+            })
+            .min();
+        (self.seats.iter().position(|s| *s == Seat::Free)).or(oldest.map(|o| o.1))
+    }
+
+    /// Keeps the context of the session parked in seat `i`, which another chat is taking, in
+    /// [`Self::saved`]: its next turn puts it back ([`Self::swap_in`]). Past [`Self::swap_bytes`]
+    /// the contexts no turn took back within [`STALE_SAVES`] saves go first (their sessions ended),
+    /// and then this one is not kept: dropping the oldest instead would drop, of chats taking turns
+    /// in a cycle longer than the budget holds, each context just before its turn. Nothing for a
+    /// free or live seat or a drafter without a ring.
+    fn evict(&mut self, s: &Stream, i: usize) -> Result<(), KError> {
+        let (Seat::Parked { session, .. }, Kind::Dflash { caches, .. }) =
+            (self.seats[i], &self.kind)
+        else {
+            return Ok(());
+        };
+        let bytes = caches[i].context_bytes();
+        let used = |saved: &HashMap<u64, Saved>| saved.values().map(|v| v.ctx.bytes()).sum::<u64>();
+        if used(&self.saved) + bytes > self.swap_bytes {
+            let now = self.saves;
+            self.saved.retain(|_, v| v.at + STALE_SAVES >= now);
+        }
+        if bytes == 0 || used(&self.saved) + bytes > self.swap_bytes {
+            return Ok(());
+        }
+        let t0 = std::time::Instant::now();
+        let Some(ctx) = caches[i].save(s)? else {
+            return Ok(());
+        };
+        self.saves += 1;
+        let held = self.held[i].clone();
+        let at = self.saves;
+        self.saved.insert(session, Saved { ctx, held, at });
+        if crate::engine::verify_time_on() {
+            eprintln!("larch_draft_swap,out,{},{bytes}", t0.elapsed().as_micros());
+        }
+        Ok(())
+    }
+
+    /// Session `session`'s saved context ([`Self::evict`]) put back into a free seat or the one
+    /// parked longest (whose session's context [`Self::evict`] keeps), where it holds the turn's
+    /// first tokens `prefix`; its K and V rebuild at the seat's next observe
+    /// ([`DraftCache::restore`]). None without one, or with every seat live (it stays saved).
+    fn swap_in(
+        &mut self,
+        s: &Stream,
+        session: u64,
+        prefix: &[u32],
+    ) -> Result<Option<usize>, KError> {
+        if session == 0 {
+            return Ok(None);
+        }
+        let Some(saved) = self.saved.remove(&session) else {
+            return Ok(None);
+        };
+        // A history edited before where the turn starts: its context no longer leads to it.
+        if !saved.held.starts_with(prefix) {
+            return Ok(None);
+        }
+        let Some(i) = self.free() else {
+            self.saved.insert(session, saved);
+            return Ok(None);
+        };
+        let t0 = std::time::Instant::now();
+        self.evict(s, i)?;
+        let Kind::Dflash { caches, .. } = &mut self.kind else {
+            return Ok(None);
+        };
+        caches[i].restore(s, &saved.ctx)?;
+        self.held[i] = saved.held;
+        if crate::engine::verify_time_on() {
+            let bytes = saved.ctx.bytes();
+            eprintln!("larch_draft_swap,in,{},{bytes}", t0.elapsed().as_micros());
+        }
+        Ok(Some(i))
     }
 
     /// Feeds each request of `fed` its committed rows of the step whose taps [`Self::taps`]
@@ -417,7 +567,7 @@ impl Draft {
                 self.feed(s, model, n, &seated)?;
                 seated.clear();
             }
-            let Some(i) = self.sync(f.id, f.session, f.start as u32, f.seq) else {
+            let Some(i) = self.sync(s, f.id, f.session, f.start as u32, f.seq)? else {
                 continue;
             };
             let first = f.rows.first().copied().unwrap_or(0);
@@ -480,6 +630,8 @@ impl Draft {
             if !gone(id) {
                 continue;
             }
+            // Its park is newer than a context of it saved before this turn took a seat.
+            self.saved.remove(&session);
             for s in &mut self.seats {
                 if matches!(*s, Seat::Parked { session: p, .. } if p == session && p != 0) {
                     *s = Seat::Free;

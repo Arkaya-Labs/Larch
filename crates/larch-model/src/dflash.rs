@@ -175,6 +175,67 @@ impl DraftCache {
             }
         };
     }
+
+    /// The host bytes [`Self::save`] takes from it: its context ring's, 0 without a ring.
+    pub fn context_bytes(&self) -> u64 {
+        self.ctx.as_ref().map_or(0, Buffer::bytes)
+    }
+
+    /// Its positions and its context rows off the device, for [`Self::restore`] into this or
+    /// another cache of the same drafter while its seat serves another chat: None without a ring
+    /// (whose K and V no context rows rebuild) or with no position observed.
+    pub fn save(&self, s: &Stream) -> Result<Option<DraftContext>, KError> {
+        let Some(ctx) = self.ctx.as_ref().filter(|_| self.len > 0) else {
+            return Ok(None);
+        };
+        let mut rows = vec![0f32; (ctx.bytes() / 4) as usize];
+        s.download(ctx, 0, &mut rows)?;
+        Ok(Some(DraftContext {
+            len: self.len,
+            rows,
+        }))
+    }
+
+    /// Takes over `saved`'s positions: its context rows into this cache's ring, and the K and V of
+    /// every position the K and V ring holds rebuilt from them by the next observe
+    /// ([`DflashDrafter::observe_caches`]), so a cut back after it (a next turn's) keeps or loses
+    /// what it would have in the cache `saved` came from. `InvalidArg` without a ring of the same
+    /// size.
+    pub fn restore(&mut self, s: &Stream, saved: &DraftContext) -> Result<(), KError> {
+        let ctx = self.ctx.as_ref().ok_or(KError::InvalidArg)?;
+        if ctx.bytes() != saved.bytes() {
+            return Err(KError::InvalidArg);
+        }
+        s.upload(ctx, 0, &saved.rows)?;
+        self.len = saved.len;
+        let lost = saved.len.saturating_sub(self.pages * PAGE)..saved.len;
+        self.rebuild = (!lost.is_empty()).then_some(lost);
+        Ok(())
+    }
+}
+
+/// A ring [`DraftCache`]'s context while no seat holds it ([`DraftCache::save`]): the positions
+/// it had observed and its f32 context ring, 4 bytes a model dimension a context slot.
+pub struct DraftContext {
+    len: u32,
+    rows: Vec<f32>,
+}
+
+impl DraftContext {
+    /// The positions it holds.
+    pub fn len(&self) -> u32 {
+        self.len
+    }
+
+    /// No position: never true of a saved context.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Its host bytes.
+    pub fn bytes(&self) -> u64 {
+        4 * self.rows.len() as u64
+    }
 }
 
 /// Positions a ring's context rows keep past its K and V ring: how far back a chat's next turn may

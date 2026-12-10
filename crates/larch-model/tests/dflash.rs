@@ -188,6 +188,97 @@ fn a_ring_cut_past_its_reach_rebuilds_the_window() {
     assert_eq!(c.len(), 0);
 }
 
+/// A ring's context saved off its seat and restored into a cache that held another chat's
+/// positions proposes as the cache it came from did, before and after a cut back (a next turn's),
+/// past the window and the ring's reach alike; a cache with nothing observed has nothing to save.
+#[test]
+fn a_saved_ring_comes_back_in_another_cache() {
+    let dev = Device::open(CPU).unwrap();
+    let s = Stream::new(&dev).unwrap();
+    let drafter =
+        DflashDrafter::load(&Path::new(DATA).join("dflash2-tiny.gguf"), &dev, &s).unwrap();
+    let bytes = std::fs::read(Path::new(DATA).join("dflash2-case.gguf")).unwrap();
+    let g = Gguf::parse(&bytes).unwrap();
+    let load = |name: &str| {
+        let t = g.tensor(name).unwrap();
+        let at = (g.data_offset + t.offset) as usize;
+        let b = Buffer::alloc(&dev, t.bytes).unwrap();
+        s.upload(&b, 0, &bytes[at..at + t.bytes as usize]).unwrap();
+        (b, larch_model::gguf::dtype(t.ggml_type).unwrap(), t.shape())
+    };
+    let ((tb, tdt, ts), (eb, edt, es), (hb, hdt, hs)) = (
+        load("taps.0"),
+        load("token_embd.weight"),
+        load("output.weight"),
+    );
+    let taps = Tensor::new(&tb, 0, tdt, &ts).unwrap();
+    let (embed, head) = (
+        Tensor::new(&eb, 0, edt, &es).unwrap(),
+        Tensor::new(&hb, 0, hdt, &hs).unwrap(),
+    );
+    let n = (ts[0] / drafter.target_layers().len() as i64) as u32;
+    let feed = |c: &mut larch_model::DraftCache, times: u32| {
+        for _ in 0..times {
+            drafter.observe(&s, c, &taps, 0..n).unwrap();
+        }
+    };
+    // Another chat's context: the taps' rows shifted by one, so its K and V at a position differ.
+    let feed_other = |c: &mut larch_model::DraftCache, times: u32| {
+        for _ in 0..times {
+            drafter.observe(&s, c, &taps, 1..n).unwrap();
+        }
+    };
+    let logits = |c: &larch_model::DraftCache| {
+        drafter.propose(&s, c, &embed, &head, 1, &[], 3).unwrap();
+        drafter.last_logits(&s, 3).unwrap()
+    };
+    let empty = drafter.cache(&dev, &s, 1024).unwrap();
+    assert!(empty.save(&s).unwrap().is_none());
+    // Within the K and V ring (96 positions), and wrapped past it.
+    for rounds in [64u32.div_ceil(n), 200u32.div_ceil(n)] {
+        let mut a = drafter.cache(&dev, &s, 1024).unwrap();
+        feed(&mut a, rounds);
+        let len = a.len();
+        let saved = a.save(&s).unwrap().expect("a ring with positions");
+        assert_eq!(saved.len(), len);
+        let want = logits(&a);
+        // The same cut on the cache it came from: within the ring's reach (44) and past it.
+        let cuts: Vec<_> = [10, 50]
+            .map(|cut| {
+                let mut c = drafter.cache(&dev, &s, 1024).unwrap();
+                feed(&mut c, rounds);
+                c.truncate(len - cut);
+                drafter.observe(&s, &mut c, &taps, 0..0).unwrap();
+                (cut, logits(&c))
+            })
+            .into();
+        let restored = |other: u32| {
+            let mut b = drafter.cache(&dev, &s, 1024).unwrap();
+            feed_other(&mut b, other);
+            assert_ne!(
+                logits(&b),
+                want,
+                "another chat's context proposes differently"
+            );
+            b.restore(&s, &saved).unwrap();
+            assert_eq!(b.len(), len);
+            b
+        };
+        // Over another chat's longer and shorter context.
+        for other in [rounds + 5, 1] {
+            let mut b = restored(other);
+            drafter.observe(&s, &mut b, &taps, 0..0).unwrap();
+            assert_eq!(logits(&b), want, "{rounds} rounds over {other}");
+            for (cut, want) in &cuts {
+                let mut b = restored(other);
+                b.truncate(len - cut);
+                drafter.observe(&s, &mut b, &taps, 0..0).unwrap();
+                assert_eq!(&logits(&b), want, "{rounds} rounds over {other}, cut {cut}");
+            }
+        }
+    }
+}
+
 /// A mask token past the vocabulary is refused at load, whatever its width: `propose` feeds it to
 /// `embed`, which does not check ids on the device.
 #[test]

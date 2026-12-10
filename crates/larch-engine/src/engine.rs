@@ -15324,6 +15324,81 @@ mod tests {
             assert!(stats.rounds > 0, "{stats:?}");
         }
 
+        /// A session whose parked seat another session's first turn took gets its draft context
+        /// back for its next turn: saved when the seat went, put back into the seat then parked by
+        /// the other session (which keeps its own), and the turn decodes the same tokens as
+        /// without guesses. With no host bytes for saved contexts the turn has no seat, as before.
+        #[test]
+        fn dflash_swaps_a_session_back_into_a_seat_another_took() {
+            for arch in [Arch::Llama, Arch::Qwen35Moe] {
+                swaps_a_session_back(arch);
+            }
+        }
+
+        fn swaps_a_session_back(arch: Arch) {
+            let reqs = prompts(5);
+            let outs = |dflash: bool, swap: bool| {
+                let (mut e, h) = engine_chats(
+                    CPU,
+                    1,
+                    arch,
+                    0,
+                    Box::new(PromptLookup),
+                    64,
+                    false,
+                    dflash.then_some(Drafted::Dflash2(0)),
+                )
+                .unwrap();
+                if let Some(draft) = e.loaded.as_mut().unwrap().draft.as_mut() {
+                    assert_eq!(draft.seats(), 1);
+                    if !swap {
+                        draft.swap_bytes = 0;
+                    }
+                }
+                let mut first = reqs[0].clone();
+                (first.session, first.keep_kv) = (7, true);
+                let a = drive(&mut e, &[h.submit(first.clone()).unwrap()]).remove(0);
+                let mut other = reqs[1].clone();
+                (other.session, other.keep_kv) = (8, true);
+                let b = drive(&mut e, &[h.submit(other).unwrap()]).remove(0);
+                let mut next = first.clone();
+                next.prompt.extend(&a.ids);
+                next.prompt.extend([3, 4, 5]);
+                let hc = h.submit(next).unwrap();
+                if dflash {
+                    let draft = e.loaded.as_ref().unwrap().draft.as_ref().unwrap();
+                    assert_eq!(
+                        draft.parked(),
+                        [8],
+                        "{arch:?}: the other session took the seat"
+                    );
+                    // The first step feeds the turn past its reused KV, onto its saved context.
+                    assert!(e.turn().unwrap());
+                    let draft = e.loaded.as_ref().unwrap().draft.as_ref().unwrap();
+                    let live = draft.live();
+                    match swap {
+                        true => {
+                            assert!(
+                                live.len() == 1 && live[0].1 as usize > reqs[0].prompt.len(),
+                                "{arch:?} {live:?}"
+                            );
+                            assert!(draft.parked().is_empty(), "{arch:?}");
+                            no_drift(&e);
+                        }
+                        false => assert!(live.is_empty(), "{arch:?} {live:?}"),
+                    }
+                }
+                let c = drive(&mut e, &[hc]).remove(0);
+                (vec![a, b, c], h.guess_stats())
+            };
+            let (plain, _) = outs(false, false);
+            let (unswapped, _) = outs(true, false);
+            let (swapped, stats) = outs(true, true);
+            same(&unswapped, &plain);
+            same(&swapped, &plain);
+            assert!(stats.rounds > 0, "{arch:?} {stats:?}");
+        }
+
         /// A session-less chat's next turn, whose prompt reuses its KV from the prefix cache, takes
         /// over the free seat holding its first tokens instead of guessing without its drafter,
         /// and decodes the same tokens as without guesses.
