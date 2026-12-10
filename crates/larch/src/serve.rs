@@ -1650,7 +1650,19 @@ fn completions(
         hide_thinking: false,
         ..GenParams::default()
     };
-    let stream = server.larch.generate(Prompt::Tokens(tokens), p)?;
+    // A client that resends the whole conversation as one raw prompt (a bench's chats, a
+    // completion agent) gets a kept conversation as a chat does: its next prompt repeats this one
+    // and goes on past it, so the history is the whole prompt. Through the prefix cache alone, 16
+    // such conversations of q36 on the 24 GB M5 (1276 KV blocks) reused 12% of their prompts,
+    // against Splash's 75% on the same requests (10 Dec 2026): evicted chains are gone, where a
+    // parked conversation's KV moves to the disk quota.
+    let history = u32::try_from(tokens.len()).unwrap_or(0);
+    let prompt = Rendered {
+        tokens,
+        history,
+        images: Vec::new(),
+    };
+    let stream = server.generate(prompt, p, false)?;
     let id = server.id("cmpl-", stream.request_id());
     let (model, created) = (&server.name, server.started);
     let choice = |text: &str, finish: Option<Finish>| {
@@ -3195,6 +3207,32 @@ mod tests {
             chunks.last().unwrap()["choices"][0]["finish_reason"],
             "tool_calls"
         );
+    }
+
+    /// A client that resends its conversation as one raw prompt goes on in the conversation it
+    /// started, as a chat does, so its KV parks (and may move to disk) instead of living only in
+    /// the prefix cache; a prompt that repeats none starts another.
+    #[test]
+    fn raw_prompts_keep_their_conversation() {
+        let f = Fixture::new(None, Duration::ZERO);
+        let started = || (f.server.convs.lock().unwrap()).started;
+        let before = started();
+        f.say("a b");
+        let first = json!({"prompt": [5, 6, 7, 8], "max_tokens": 2});
+        assert_eq!(f.post("/v1/completions", &first).0, 200);
+        assert_eq!(started(), before + 1);
+        f.say("c");
+        let next = json!({"prompt": [5, 6, 7, 8, 9, 10, 11], "max_tokens": 1});
+        assert_eq!(f.post("/v1/completions", &next).0, 200);
+        assert_eq!(
+            started(),
+            before + 1,
+            "the longer prompt goes on in the same conversation"
+        );
+        f.say("d");
+        let other = json!({"prompt": [12, 13, 14], "max_tokens": 1});
+        assert_eq!(f.post("/v1/completions", &other).0, 200);
+        assert_eq!(started(), before + 2);
     }
 
     #[test]
