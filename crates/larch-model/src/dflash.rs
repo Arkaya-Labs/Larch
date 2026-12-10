@@ -2157,7 +2157,8 @@ impl DflashDrafter {
             }
         }
         // The mask rows only, ask after ask: the anchor's row predicts nothing new. The head's
-        // first `nv` rows only ([`draft_vocab`]), one run of asks of the same `nv` at a time.
+        // first `nv` rows only ([`draft_vocab`]), one run of asks of the same `nv` at a time: under
+        // [`draft_narrow`] every ask takes the widest `nv` of them, so all asks are one run.
         let ns: Vec<i64> = asks.iter().map(|a| i64::from(a.n)).collect();
         let n: i64 = ns.iter().sum();
         let mut at = 0;
@@ -2168,9 +2169,12 @@ impl DflashDrafter {
             guess_at.push(at);
             at += m;
         }
-        let nvs: Vec<i64> = (asks.iter())
+        let mut nvs: Vec<i64> = (asks.iter())
             .map(|a| draft_vocab(self.sh.vocab, a.anchor, a.before))
             .collect();
+        if let (true, Some(&widest)) = (draft_narrow(), nvs.iter().max()) {
+            nvs.fill(widest);
+        }
         let p = SampleParams {
             temperature: 0.0,
             top_k: v2.map_or(1, |(v, _)| v.top_k as u32),
@@ -2253,13 +2257,18 @@ impl DflashDrafter {
 const QWEN35_VOCAB: i64 = 248_320;
 const QWEN35_DRAFT_VOCAB: i64 = 148_288;
 const QWEN35_SPECIALS: i64 = 248_000;
+/// The narrower tier a round tries first: every Latin-script and code token of the subset lies
+/// below it, and 95,724 to 148,274 are CJK alone, so English, code and tool calls never leave it.
+/// Splash 1.8.0's `kQwenNarrowDraftVocabulary`, 35% fewer head rows than [`QWEN35_DRAFT_VOCAB`].
+const QWEN35_NARROW_VOCAB: i64 = 95_744;
 
 /// How many of the head's first rows a round scores (the rest of the vocabulary is never guessed,
 /// and a guess its check would keep past them misses): LARCH_DRAFT_VOCAB=N gives the first N always.
-/// Otherwise, for a Qwen 3.5 or 3.6 vocabulary, the first [`QWEN35_DRAFT_VOCAB`] while `anchor` and
-/// the last 63 tokens `before` it each lie below it or among the specials, as Splash keeps its subset
-/// (Splash: French text, a tenth of whose tokens lie past it, kept 0.2% fewer tokens a round through
-/// this window than over the whole vocabulary), else the whole vocabulary.
+/// Otherwise, for a Qwen 3.5 or 3.6 vocabulary, the narrowest tier, [`QWEN35_NARROW_VOCAB`] (unless
+/// [`draft_narrow`] is off) then [`QWEN35_DRAFT_VOCAB`], that `anchor` and the last 63 tokens
+/// `before` it each lie below or among the specials, as Splash keeps its subsets (Splash: French
+/// text, a tenth of whose tokens lie past the wider one, kept 0.2% fewer tokens a round through this
+/// window than over the whole vocabulary), else the whole vocabulary.
 // ponytail: one prefix view, so unlike Splash's subset head the specials are not scored and a turn's
 // end or `</think>` is never guessed; score their 320 rows too if a bench shows it costs kept tokens.
 fn draft_vocab(vocab: i64, anchor: u32, before: &[u32]) -> i64 {
@@ -2268,12 +2277,30 @@ fn draft_vocab(vocab: i64, anchor: u32, before: &[u32]) -> i64 {
     if let Some(n) = *n {
         return n.clamp(64, vocab);
     }
-    let inside = |&t: &u32| !(QWEN35_DRAFT_VOCAB..QWEN35_SPECIALS).contains(&i64::from(t));
-    let window = &before[before.len().saturating_sub(63)..];
-    match vocab == QWEN35_VOCAB && inside(&anchor) && window.iter().all(inside) {
-        true => QWEN35_DRAFT_VOCAB,
-        false => vocab,
+    if vocab != QWEN35_VOCAB {
+        return vocab;
     }
+    let window = &before[before.len().saturating_sub(63)..];
+    let tiers: &[i64] = match draft_narrow() {
+        true => &[QWEN35_NARROW_VOCAB, QWEN35_DRAFT_VOCAB],
+        false => &[QWEN35_DRAFT_VOCAB],
+    };
+    let holds = |tier: i64, t: u32| !(tier..QWEN35_SPECIALS).contains(&i64::from(t));
+    let fits = |tier: i64| holds(tier, anchor) && window.iter().all(|&t| holds(tier, t));
+    tiers
+        .iter()
+        .copied()
+        .find(|&tier| fits(tier))
+        .unwrap_or(vocab)
+}
+
+/// LARCH_DRAFT_NARROW=0 turns off Splash 1.8.0's draft vocabulary design: the narrower tier
+/// [`QWEN35_NARROW_VOCAB`] in [`draft_vocab`], and one head pass a round at the widest tier any of
+/// its asks needs (Splash's `DFlashDraft::step` picks one vocabulary for a step's lanes), so the
+/// head's rows are read once rather than once for each run of asks of the same tier.
+fn draft_narrow() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARCH_DRAFT_NARROW").map_or(true, |v| v != "0"))
 }
 
 /// LARCH_DRAFT_ROWS=n (2 up to the trained block): a DFlash2 draft runs the first n rows of its
@@ -2708,24 +2735,43 @@ mod tests {
 
     use super::*;
 
-    /// The subset holds while the anchor and the 63 tokens before it lie below it or among the
-    /// specials; one token between, in that window, gives the whole vocabulary back.
+    /// The narrower tier holds while the anchor and the 63 tokens before it lie below it or among
+    /// the specials; one token between, in that window, gives the wider tier back, and one past the
+    /// wider tier the whole vocabulary.
     #[test]
     fn the_draft_vocabulary_follows_the_window() {
-        if std::env::var_os("LARCH_DRAFT_VOCAB").is_some() {
+        if std::env::var_os("LARCH_DRAFT_VOCAB").is_some()
+            || std::env::var_os("LARCH_DRAFT_NARROW").is_some()
+        {
             return;
         }
-        let (v, sub) = (QWEN35_VOCAB, QWEN35_DRAFT_VOCAB);
-        let (past, special) = (sub as u32, QWEN35_SPECIALS as u32 + 46);
+        let (v, sub, narrow) = (QWEN35_VOCAB, QWEN35_DRAFT_VOCAB, QWEN35_NARROW_VOCAB);
+        let (past, cjk, special) = (sub as u32, narrow as u32, QWEN35_SPECIALS as u32 + 46);
         let mut text = vec![past; 1];
         text.extend([7u32; 63]);
-        assert_eq!(draft_vocab(v, 9, &text), sub, "past the window");
-        assert_eq!(draft_vocab(v, 9, &text[..0]), sub, "nothing before");
+        assert_eq!(draft_vocab(v, 9, &text), narrow, "past the window");
+        assert_eq!(draft_vocab(v, 9, &text[..0]), narrow, "nothing before");
+        assert_eq!(
+            draft_vocab(v, cjk - 1, &text),
+            narrow,
+            "the narrower tier's last"
+        );
+        assert_eq!(
+            draft_vocab(v, cjk, &text),
+            sub,
+            "the anchor in the wider tier"
+        );
         assert_eq!(draft_vocab(v, past, &text), v, "the anchor");
+        text[1] = cjk;
+        assert_eq!(
+            draft_vocab(v, 9, &text),
+            sub,
+            "the window's first in the wider tier"
+        );
         text[1] = past;
         assert_eq!(draft_vocab(v, 9, &text), v, "the window's first");
         text[1] = special;
-        assert_eq!(draft_vocab(v, special, &text), sub, "specials");
+        assert_eq!(draft_vocab(v, special, &text), narrow, "specials");
         assert_eq!(draft_vocab(1000, 9, &text[1..]), 1000, "another vocabulary");
     }
 
