@@ -164,9 +164,11 @@ if(LARCH_BUILD_TESTS)
   endforeach()
   # ops on the plain 64 x 32 Q3_K expert tile, which the default's register-prefetch tile replaces.
   add_test(NAME ops_moe_plain_tile COMMAND "${CMAKE_COMMAND}" -E env "LARCH_METAL_MOE_PREFETCH=0" "$<TARGET_FILE:ops>")
-  # ops on the prompt GDN scan that computes a block's norms and gates as it fetches (LARCH_METAL_GDN_SCAN_PREFETCH=0).
-  add_test(NAME ops_gdn_plain_scan COMMAND "${CMAKE_COMMAND}" -E env "LARCH_METAL_GDN_SCAN_PREFETCH=0"
-    "$<TARGET_FILE:ops>")
+  # ops on the prompt GDN kernels that wait on each load: the scan that computes a block's norms and gates as it
+  # fetches (LARCH_METAL_GDN_SCAN_PREFETCH=0) and the conv walk that loads a row at a time
+  # (LARCH_METAL_GDN_CONV_PREFETCH=0).
+  add_test(NAME ops_gdn_plain_prefill COMMAND "${CMAKE_COMMAND}" -E env "LARCH_METAL_GDN_SCAN_PREFETCH=0"
+    "LARCH_METAL_GDN_CONV_PREFETCH=0" "$<TARGET_FILE:ops>")
   # ops with Splash's staged expert passes from 2 rows (LARCH_METAL_MOE_STAGED_ROWS, default 0): mmvq_id's 7-row
   # qwen3moe cases (Q4_K gate/up, k 2048; Q6_K weighted down, k 768) and 8-row hybrid cases (Q3_K and Q4_K, down at
   # k 512: 2 K partitions) against the CPU reference. Before macOS 26.4 or Apple GPU family 10 today's kernels run them.

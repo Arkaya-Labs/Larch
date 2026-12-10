@@ -2356,6 +2356,10 @@ static uint gdn_pending_row(bytes_in prows, constant gdn_args& a, uint o, uint i
 /// gdn_conv, step 1 of Gated DeltaNet: thread (channel c, sequence s) walks the sequence's rows in order with
 /// the channel's last taps - 1 inputs in registers (the slot's conv state first): out = silu(w[c] . window).
 /// Snapshots and the live slot get the window as of their row, f16 as the state stores it (x is f16, so exact).
+/// The walk loads Ahead rows' inputs and snapshot slots before their sums (vv_gdn_conv16 under
+/// LARCH_METAL_GDN_CONV_PREFETCH, else vv_gdn_conv a row at a time), so it waits on its loads once every Ahead rows
+/// rather than every row; the same sums in the same order.
+template <uint Ahead>
 kernel void vv_gdn_conv(bytes_in x [[buffer(0)]], bytes_in w [[buffer(1)]], device uchar* st [[buffer(2)]],
                         bytes_in slots [[buffer(3)]], bytes_in lens [[buffer(4)]], bytes_in snaps [[buffer(5)]],
                         device uchar* out [[buffer(6)]], constant gdn_args& a [[buffer(7)]],
@@ -2367,25 +2371,40 @@ kernel void vv_gdn_conv(bytes_in x [[buffer(0)]], bytes_in w [[buffer(1)]], devi
   float h[GDN_MAX_TAPS - 1], wk[GDN_MAX_TAPS];
   for (uint i = 0; i < hist; ++i) h[i] = float(live[i * ch + c]);
   for (uint i = 0; i < a.taps; ++i) wk[i] = wc[i];
-  for (uint t = 0; t < len; ++t) {
-    const uint r = r0 + t;
-    const float in = float(((device const half*)(x + u64(r) * a.in_rs))[c]);
-    float sum = 0;
-    for (uint i = 0; i < hist; ++i) sum += wk[i] * h[i];
-    sum += wk[hist] * in;
-    ((device half*)(out + u64(r) * a.out_rs))[c] = half(sum / (1.0f + exp(-sum)));
-    for (uint i = 0; i + 1 < hist; ++i) h[i] = h[i + 1];
-    h[hist - 1] = in;
-    if (a.has_snaps) {
-      const int snap = at<int>(snaps, a.snaps_rs, r);
-      if (snap >= 0) {
-        device half* d = (device half*)(st + u64(uint(snap)) * a.state_rs);
-        for (uint i = 0; i < hist; ++i) d[i * ch + c] = half(h[i]);
+  for (uint t0 = 0; t0 < len; t0 += Ahead) {
+    float in[Ahead];
+    int snap[Ahead];
+#pragma unroll
+    for (uint u = 0; u < Ahead; ++u) {
+      const uint r = r0 + t0 + u;
+      in[u] = 0;
+      snap[u] = -1;
+      if (t0 + u < len) {
+        in[u] = float(((device const half*)(x + u64(r) * a.in_rs))[c]);
+        if (a.has_snaps) snap[u] = at<int>(snaps, a.snaps_rs, r);
+      }
+    }
+#pragma unroll
+    for (uint u = 0; u < Ahead; ++u) {
+      if (t0 + u < len) {
+        const uint r = r0 + t0 + u;
+        float sum = 0;
+        for (uint i = 0; i < hist; ++i) sum += wk[i] * h[i];
+        sum += wk[hist] * in[u];
+        ((device half*)(out + u64(r) * a.out_rs))[c] = half(sum / (1.0f + exp(-sum)));
+        for (uint i = 0; i + 1 < hist; ++i) h[i] = h[i + 1];
+        h[hist - 1] = in[u];
+        if (snap[u] >= 0) {
+          device half* d = (device half*)(st + u64(uint(snap[u])) * a.state_rs);
+          for (uint i = 0; i < hist; ++i) d[i * ch + c] = half(h[i]);
+        }
       }
     }
   }
   for (uint i = 0; i < hist; ++i) live[i * ch + c] = half(h[i]);
 }
+template [[host_name("vv_gdn_conv")]] kernel decltype(vv_gdn_conv<1>) vv_gdn_conv<1>;
+template [[host_name("vv_gdn_conv16")]] kernel decltype(vv_gdn_conv<16>) vv_gdn_conv<16>;
 
 // Input t of a sequence's conv from its first row r0 (gdn_conv's in[c][t + kernel - 1]): row r0 + t of x from t = 0,
 // else row kernel - 1 + t of the slot's conv state (t >= 1 - kernel).

@@ -181,6 +181,11 @@ struct kernels {
 //   average) a thread a channel and row (vv_gdn_conv_rows, then vv_gdn_conv_live for the live slots) instead of
 //   vv_gdn_conv's walk of every row a thread a channel. The same sums. q36 on the M5 (9 Dec, back to back): pp1024
 //   1.2-1.4% faster in each of 3 pairs, but 4 chats 0.8% slower in both pairs (119.2 against 120.2 tok/s), so off.
+// LARCH_METAL_GDN_CONV_PREFETCH (default 1): vv_gdn_conv's walk loads 16 rows' inputs and snapshot slots before their
+//   sums (vv_gdn_conv16), so it waits on its loads once every 16 rows rather than every row; the same sums, one
+//   dispatch as before. 0 keeps the row-at-a-time walk (vv_gdn_conv), for A/B timing. q36 1,024-token prompt (M5,
+//   10 Dec, profiled, before): vv_gdn_conv 29.6 ms, about 1 ms a layer, against Splash's 12.6 for its whole prepare
+//   and gate kernels.
 // LARCH_METAL_GDN_FEW (default 1): gdn steps of more than one and up to GDN_FEW_MAX rows a sequence on average
 //   (check steps) at head_dim 64 or 128 take vv_gdn_few (Splash's verify_gdn_fused layout: each row's norms and
 //   gates staged once a v head, state rows in registers), vv_gdn1's bits; 0 keeps vv_gdn1 (LARCH_METAL_GDN_WIDE's
@@ -333,7 +338,7 @@ struct feed {
        quant_gemm = true, prefill_tile = false, gdn_scan = true, lazy_reads = true, gdn_conv_rows = false,
        dense_planes = true, sp_top16 = true, span_wide = true, mx_pad = true, gemv_mx = true, mx_join = true,
        moe_keep = true, norm_staged = true, moe_tail_reduce = true, shared_join = true, moe_shared = true,
-       pf_whole = true, gdn_scan_prefetch = true;
+       pf_whole = true, gdn_scan_prefetch = true, gdn_conv_prefetch = true;
   uint32_t moe_staged_rows = 0, span_splits = 0, pl_tile_rows = 0, span_split_blocks = ATTN_SPAN_SPLIT_BLOCKS;
 };
 static constexpr uint32_t first_commit = 32, commit_every = 128;
@@ -480,7 +485,8 @@ static larch_status read_feed(feed* f) {
                                  std::pair{"LARCH_METAL_SHARED_JOIN", &f->shared_join},
                                  std::pair{"LARCH_METAL_MOE_SHARED", &f->moe_shared},
                                  std::pair{"LARCH_METAL_PF_WHOLE", &f->pf_whole},
-                                 std::pair{"LARCH_METAL_GDN_SCAN_PREFETCH", &f->gdn_scan_prefetch}}) {
+                                 std::pair{"LARCH_METAL_GDN_SCAN_PREFETCH", &f->gdn_scan_prefetch},
+                                 std::pair{"LARCH_METAL_GDN_CONV_PREFETCH", &f->gdn_conv_prefetch}}) {
     const char* c = std::getenv(name);
     if (c && std::strcmp(c, "0") && std::strcmp(c, "1"))
       return vv_fail(LARCH_ERR_INVALID_ARG, std::string(name) + " must be 0 or 1");
@@ -1017,7 +1023,8 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
       for (int i = 0; i < 4; ++i) k.pl_st_gu[i] = k.pl_st_down[i] = nil;
       k.pl_gu = k.pl_down = nil;
     }
-    k.gdn_conv = pipe("vv_gdn_conv", 256);
+    if (fed.gdn_conv_prefetch) k.gdn_conv = opt("vv_gdn_conv16", 256);  // nil keeps vv_gdn_conv
+    if (!k.gdn_conv) k.gdn_conv = pipe("vv_gdn_conv", 256);
     if (fed.gdn_conv_rows) {  // both or neither: nil keeps vv_gdn_conv
       k.gdn_conv_rows = opt("vv_gdn_conv_rows", 256);
       k.gdn_conv_live = opt("vv_gdn_conv_live", 256);
