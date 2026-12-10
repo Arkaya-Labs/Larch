@@ -1988,7 +1988,22 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                         true => (1..=top.draft_seats).rev().collect(),
                         false => vec![top.draft_seats],
                     };
-                    let plan = |k| Ok::<_, LoadError>(chats(at(k)?));
+                    // LARCH_FIT_DIAGNOSTICS: what each count's plan leaves the chats, beside
+                    // `larch_drafter_auto`'s line for the plan taken.
+                    let plan = |k| {
+                        let got = chats(at(k)?);
+                        if diagnostics {
+                            let w = got.unwrap_or_default();
+                            eprintln!(
+                                "larch_drafter_try,seats={k},fits={},host_layers={},state_slots={},kv_blocks={}",
+                                u8::from(got.is_some()),
+                                w.host_layers,
+                                w.state_slots,
+                                w.kv_blocks
+                            );
+                        }
+                        Ok::<_, LoadError>(got)
+                    };
                     fit::plan_guessing(counts, switch, without, target, plan)?
                 }
                 None => (fit::Guessing::Plain, None),
