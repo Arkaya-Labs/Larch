@@ -290,7 +290,8 @@ static void gemm_tile_paths() {
     same(name, out, 1e-4, 1e-4);
   }
   // vv_gemv (up to GEMV_M rows) and vv_gemv16 (to GEMV_WIDE_M): a 32-column and a 1-column matrix, k past the
-  // 4-wide loads (2051, 97 tails), a and b_t only 2-byte aligned; a q36 router's shape at a check's 12 rows.
+  // 4-wide loads (2051, 97 tails), a and b_t only 2-byte aligned; at k 4096 and a q36 router's shape at a check's 12
+  // rows, vv_gemv_mx's packed loads on those 2-byte aligned rows (LARCH_METAL_GEMV_MX).
   for (const shape c : {shape{1, 32, 2051}, shape{8, 1, 97}, shape{3, 130, 4096}, shape{9, 32, 2051},
                         shape{16, 1, 97}, shape{12, 256, 2048}}) {
     const both a = up(make(LARCH_F16, {c.m, c.k}, 3), 258);
@@ -303,26 +304,58 @@ static void gemm_tile_paths() {
   }
 }
 
-// vv_gemv16's rows (GEMV_M + 1 to GEMV_WIDE_M) on Metal: each row's bytes are the ones that row gets alone, on
-// vv_gemv, as vv_gemv's rows are at up to GEMV_M (args.h GEMV_WIDE_M).
-static void gemv16_rows_alone() {
-  constexpr int64_t m = 13, n = 33, k = 2051;
-  const both a = up(make(LARCH_F16, {m, k}, 3), 256);
-  const both bt = up(make(LARCH_F16, {n, k}, 5), 512);
-  const host out = make(LARCH_F32, {m, n}, 7);  // both outputs start as the same bytes, padding included
-  const both all = up(out, 1024), one = up(out, 1024);
-  larch_stream* s = sides[1].s;
-  CHECK(larch_gemm(s, &a.t[1], &bt.t[1], nullptr, &all.t[1], 1.0f, 0.0f) == LARCH_OK, "gemv16 rows: %s",
-        larch_last_error(sides[1].dev));
-  for (int64_t r = 0; r < m; ++r) {
-    larch_tensor ar = a.t[1], orow = one.t[1];
-    ar.shape[0] = orow.shape[0] = 1;
-    ar.offset += uint64_t(r * ar.stride[0]) * 2;
-    orow.offset += uint64_t(r * orow.stride[0]) * 4;
-    CHECK(larch_gemm(s, &ar, &bt.t[1], nullptr, &orow, 1.0f, 0.0f) == LARCH_OK, "gemv16 row %lld: %s", (long long)r,
-          larch_last_error(sides[1].dev));
+// vv_gemv_mx (LARCH_METAL_GEMV_MX, args.h GEMV_MX_*), Splash's float tile, at k a multiple of 8, against the CPU
+// reference: 1, 4, 12 and 16 rows at a q36 router's [256, 2048] and a shared-expert gate's 1
+// column, gated-delta alpha's 32 columns; past 16 rows (24, 40, 64) up to GEMV_MX_WIDE_N columns, with a ragged
+// last 8-column tile (33, 257) and k not a multiple of 64 (a K part's last step partial: 1000, 520). f32 and f16 c,
+// beta and bias.
+static void gemv_mx_paths() {
+  struct shape {
+    int64_t m, n, k;
+  };
+  for (const shape c : {shape{1, 257, 2048}, shape{4, 32, 2048}, shape{12, 256, 2048}, shape{12, 1, 2048},
+                        shape{16, 33, 1000}, shape{24, 256, 2048}, shape{40, 1024, 520}, shape{64, 33, 4096}}) {
+    for (const larch_dtype out_type : {LARCH_F32, LARCH_F16}) {
+      const both a = up(make(LARCH_F16, {c.m, c.k}, 8), 256);
+      const both bt = up(make(LARCH_F16, {c.n, c.k}, 16), 512);
+      const both bias = up(make(LARCH_F32, {c.n}, 2), 768);
+      const both out = up(make(out_type, {c.m, c.n}, 7), 1024);
+      const std::string name = "gemv mx " + std::to_string(c.m) + "x" + std::to_string(c.n) + "x" +
+                               std::to_string(c.k) + (out_type == LARCH_F16 ? " f16" : " f32");
+      run(name, [&](int i) { return larch_gemm(sides[i].s, &a.t[i], &bt.t[i], &bias.t[i], &out.t[i], 0.75f, -0.25f); });
+      same(name, out, out_type == LARCH_F16 ? 2e-3 : 1e-4, 1e-4);
+    }
   }
-  CHECK(down(1, all) == down(1, one), "gemv16 rows: a row of 13 differs from that row alone");
+}
+
+// Each row's bytes on Metal are the ones that row gets alone: vv_gemv16's rows (GEMV_M + 1 to GEMV_WIDE_M) as vv_gemv's
+// (args.h GEMV_WIDE_M), at a k off the float tile's runs; and vv_gemv_mx's at 13 and 40 rows (two row tiles) as at one
+// (args.h GEMV_MX_*), where LARCH_METAL_GEMV_MX takes them, on rows 16-byte aligned and not (k 2056).
+static void gemv16_rows_alone() {
+  struct shape {
+    int64_t m, n, k, pad;
+  };
+  for (const shape c :
+       {shape{13, 33, 2051, 3}, shape{13, 33, 2048, 8}, shape{40, 33, 2048, 8}, shape{13, 33, 2056, 1}}) {
+    const both a = up(make(LARCH_F16, {c.m, c.k}, c.pad), 256);
+    const both bt = up(make(LARCH_F16, {c.n, c.k}, 5 + 3 * (c.pad % 8 == 0)), 512);  // 8 elements: aligned rows
+    const host out = make(LARCH_F32, {c.m, c.n}, 7);  // both outputs start as the same bytes, padding included
+    const both all = up(out, 1024), one = up(out, 1024);
+    const std::string name = "gemv rows alone " + std::to_string(c.m) + "x" + std::to_string(c.n) + "x" +
+                             std::to_string(c.k);
+    larch_stream* s = sides[1].s;
+    CHECK(larch_gemm(s, &a.t[1], &bt.t[1], nullptr, &all.t[1], 1.0f, 0.0f) == LARCH_OK, "%s: %s", name.c_str(),
+          larch_last_error(sides[1].dev));
+    for (int64_t r = 0; r < c.m; ++r) {
+      larch_tensor ar = a.t[1], orow = one.t[1];
+      ar.shape[0] = orow.shape[0] = 1;
+      ar.offset += uint64_t(r * ar.stride[0]) * 2;
+      orow.offset += uint64_t(r * orow.stride[0]) * 4;
+      CHECK(larch_gemm(s, &ar, &bt.t[1], nullptr, &orow, 1.0f, 0.0f) == LARCH_OK, "%s, row %lld: %s", name.c_str(),
+            (long long)r, larch_last_error(sides[1].dev));
+    }
+    CHECK(down(1, all) == down(1, one), "%s: a row differs from that row alone", name.c_str());
+  }
 }
 
 static void gemm_tensor_fallbacks() {
@@ -1596,6 +1629,7 @@ static void run_compare() {
   gemm_deep();
   gemm_tile_paths();
   gemv16_rows_alone();
+  gemv_mx_paths();
   deferred_dequant();
   mmvq_rows();
   mmvq_matrix();

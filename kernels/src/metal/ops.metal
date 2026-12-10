@@ -1361,11 +1361,11 @@ static void mmvq1_k_sum(uint bytes, bytes_in w, u64 rs, uint n0, uint n, uint k,
     mmvq1_q6_k_sum(w, rs, n0, n, k, x, lane, sum);
 }
 
-/// fused_moe_in's and fused_gdn_in's projections of x in one dispatch (args.h proj_args): each segment's
-/// threadgroups run vv_gemv's column code (kind 0) or vv_mmvq1_*'s (a K-quant, 1 row), and a gu segment both of a
-/// gate and its up, then vv_silu_mul's expression (silu_gu), so every output holds the bytes of the op it stands for.
-/// Weights bind at 1 to PROJ_SEGS, the gu segment's up after them, the outputs after that. M: the most rows, as the
-/// vv_gemv it stands for (vv_proj GEMV_M, vv_proj16 GEMV_WIDE_M).
+/// fused_moe_in's and fused_gdn_in's projections of x in one dispatch (args.h proj_args; vv_proj_mx below where gemm
+/// runs vv_gemv_mx): each segment's threadgroups run vv_gemv's column code (kind 0) or vv_mmvq1_*'s (a K-quant, 1
+/// row), and a gu segment both of a gate and its up, then vv_silu_mul's expression (silu_gu), so every output holds
+/// the bytes of the op it stands for. Weights bind at 1 to PROJ_SEGS, the gu segment's up after them, the outputs
+/// after that. M: the most rows, as the vv_gemv it stands for (vv_proj GEMV_M, vv_proj16 GEMV_WIDE_M).
 template <uint M>
 kernel void proj_rows(bytes_in x [[buffer(0)]], bytes_in w0 [[buffer(1)]], bytes_in w1 [[buffer(2)]],
                       bytes_in w2 [[buffer(3)]], bytes_in w3 [[buffer(4)]], bytes_in up [[buffer(5)]],
@@ -1405,6 +1405,131 @@ kernel void proj_rows(bytes_in x [[buffer(0)]], bytes_in w0 [[buffer(1)]], bytes
 }
 template [[host_name("vv_proj")]] kernel decltype(proj_rows<GEMV_M>) proj_rows<GEMV_M>;
 template [[host_name("vv_proj16")]] kernel decltype(proj_rows<GEMV_WIDE_M>) proj_rows<GEMV_WIDE_M>;
+
+// Eight consecutive f16 values of a row from run `run` (16 bytes, packed: larch.h promises rows only 2-byte
+// alignment), or zeros outside it.
+struct mx8 {
+  half4 lo, hi;
+};
+inline mx8 mx_run(bytes_in row, uint run, bool inside) {
+  device const packed_half4* q = (device const packed_half4*)row + 2 * run;
+  return inside ? mx8{half4(q[0]), half4(q[1])} : mx8{half4(0.0h), half4(0.0h)};
+}
+inline float mx_at(mx8 v, uint i) { return float(i < 4 ? v.lo[i] : v.hi[i - 4]); }
+
+/// vv_gemv_mx's tile (args.h GEMV_MX_*), Splash's gguf_float::project for an f16 weight b_t and f16 rows a: threadgroup
+/// (tile, y) computes columns [8 tile, 8 tile + 8) of c's rows [GEMV_MX_TILE y, + GEMV_MX_TILE). K runs in steps of 64
+/// inputs, simdgroup sg taking part sg of the steps for every 8-row fragment; simdgroup f then adds fragment f's parts
+/// in order, so a row's result depends neither on the grid nor on the rows beside it. MMA j of the step from input k
+/// multiplies inputs k + 8 i + j over its index i: lane (fm, fn) loads b_t's columns fn, fn + 1 at [k + 8 fm, + 8) as
+/// B and a's row fm at [k + 8 fn, + 16) as A, and holds c's [row fm][column fn, fn + 1]. The weights load a step
+/// ahead; even and odd MMAs sum apart (Splash: half each chain of fp32 sums at no cost). k is a multiple of 8 (the
+/// backend's gemv_mx_takes); columns past n read column n - 1 and store nothing. Then vv_gemm's alpha / beta / bias
+/// epilogue, as gemv_column has it.
+static void gemv_mx_tile(bytes_in a, bytes_in b, bytes_in bias, device uchar* c, constant mm_args& p, uint tile,
+                         uint y, uint sg, ushort lane, threadgroup float2* parts) {
+  const ushort fm = mma_fm(lane), fn = mma_fn(lane);
+  const uint K = p.k, runs = K / 8, column = tile * 8 + fn, row0 = y * GEMV_MX_TILE;
+  const uint live = min(uint(GEMV_MX_TILE), p.m - row0);
+  const uint steps = (runs + 7) / 8, first = sg * steps / GEMV_MX_SG, last = (sg + 1) * steps / GEMV_MX_SG;
+  bytes_in w0 = b + u64(min(column, p.n - 1)) * p.b_rs, w1 = b + u64(min(column + 1, p.n - 1)) * p.b_rs;
+  float2 acc[GEMV_MX_FRAGS][2];
+#pragma clang loop unroll(full)
+  for (uint f = 0; f < GEMV_MX_FRAGS; ++f) acc[f][0] = acc[f][1] = float2(0.0f);
+  mx8 next0 = {half4(0.0h), half4(0.0h)}, next1 = next0;
+  if (first < last) {
+    const uint run = first * 8 + fm;
+    next0 = mx_run(w0, run, run < runs);
+    next1 = mx_run(w1, run, run < runs);
+  }
+  for (uint step = first; step < last; ++step) {
+    const mx8 b0 = next0, b1 = next1;
+    if (step + 1 < last) {
+      const uint run = (step + 1) * 8 + fm;
+      next0 = mx_run(w0, run, run < runs);
+      next1 = mx_run(w1, run, run < runs);
+    }
+    const uint run = step * 8 + fn;
+    // Fragments past the live rows are skipped with continue, not ended with break: Splash found a break leave the
+    // later fragments' MMAs under an exit the compiler cannot prove uniform (one simdgroup's sums came out wrong under
+    // shader validation).
+#pragma clang loop unroll(full)
+    for (uint f = 0; f < GEMV_MX_FRAGS; ++f) {
+      if (f * 8 >= live) continue;
+      const uint row = f * 8 + fm;
+      bytes_in x = a + u64(row0 + min(row, live - 1)) * p.a_rs;
+      const mx8 a0 = mx_run(x, run, row < live && run < runs), a1 = mx_run(x, run + 1, row < live && run + 1 < runs);
+#pragma clang loop unroll(full)
+      for (uint j = 0; j < 8; ++j)
+        mma_acc<float>(acc[f][j % 2], float2(mx_at(a0, j), mx_at(a1, j)), float2(mx_at(b0, j), mx_at(b1, j)));
+    }
+  }
+#pragma clang loop unroll(full)
+  for (uint f = 0; f < GEMV_MX_FRAGS; ++f) parts[(sg * GEMV_MX_FRAGS + f) * 32 + lane] = acc[f][0] + acc[f][1];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint f = sg, row = f * 8 + fm;
+  if (f >= GEMV_MX_FRAGS || row >= live) return;
+  float2 s = float2(0.0f);
+  for (uint part = 0; part < GEMV_MX_SG; ++part) s += parts[(part * GEMV_MX_FRAGS + f) * 32 + lane];
+  const uint r = row0 + row;
+  for (uint e = 0; e < 2; ++e) {
+    const uint n = column + e;
+    if (n >= p.n) break;
+    device uchar* out = c + r * p.c_rs;
+    float v = p.alpha * s[e];
+    if (p.beta != 0.0f) v += p.beta * (p.c_f32 ? ((device float*)out)[n] : float(((device half*)out)[n]));
+    store_c(c, p, bias, r, n, v);
+  }
+}
+
+/// gemm on Splash's float tile (args.h GEMV_MX_*). Grid (ceil(n / 8), ceil(m / GEMV_MX_TILE)), 32 GEMV_MX_SG threads.
+kernel void vv_gemv_mx(bytes_in a [[buffer(0)]], bytes_in b [[buffer(1)]], bytes_in bias [[buffer(2)]],
+                       device uchar* c [[buffer(3)]], constant mm_args& p [[buffer(4)]],
+                       uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                       ushort lane [[thread_index_in_simdgroup]]) {
+  threadgroup float2 parts[GEMV_MX_SG * GEMV_MX_FRAGS * 32];
+  gemv_mx_tile(a, b, bias, c, p, tg.x, tg.y, sg, lane, parts);
+}
+
+/// proj_rows on Splash's float tile, to GEMV_WIDE_M rows (args.h proj_args): kind 0 as vv_gemv_mx, 8 columns a
+/// threadgroup; a K-quant at 1 row as vv_mmvq1_*, GEMV_MX_SG simdgroups of MMVQ1_NR columns each (a simdgroup's
+/// columns are its own, so the bits are proj_rows'); a gu segment as proj_rows'. Same bindings as proj_rows.
+kernel void vv_proj_mx(bytes_in x [[buffer(0)]], bytes_in w0 [[buffer(1)]], bytes_in w1 [[buffer(2)]],
+                       bytes_in w2 [[buffer(3)]], bytes_in w3 [[buffer(4)]], bytes_in up [[buffer(5)]],
+                       device uchar* o0 [[buffer(6)]], device uchar* o1 [[buffer(7)]], device uchar* o2 [[buffer(8)]],
+                       device uchar* o3 [[buffer(9)]], constant proj_args& a [[buffer(10)]],
+                       uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                       ushort lane [[thread_index_in_simdgroup]]) {
+  threadgroup float2 parts[GEMV_MX_SG * GEMV_MX_FRAGS * 32];
+  uint s = 0;
+  while (s + 1 < a.segs && tg >= a.seg[s + 1].first) ++s;
+  constant proj_seg& g = a.seg[s];
+  bytes_in w = s == 0 ? w0 : s == 1 ? w1 : s == 2 ? w2 : w3;
+  device uchar* o = s == 0 ? o0 : s == 1 ? o1 : s == 2 ? o2 : o3;
+  const uint t = tg - g.first;
+  if (g.kind == 0) {  // uniform over the threadgroup, so its barrier is too
+    gemv_mx_tile(x, w, x, o, g.p, t, 0, sg, lane, parts);
+    return;
+  }
+  const uint n0 = (t * GEMV_MX_SG + sg) * MMVQ1_NR;
+  if (n0 >= g.p.n) return;  // the whole simdgroup
+  float sum[MMVQ1_NR] = {};
+  mmvq1_k_sum(g.kind, w, g.p.b_rs, n0, g.p.n, g.p.k, x, lane, sum);
+  if (!g.gu) {
+    for (short c = 0; c < MMVQ1_NR; ++c) {
+      const float v = simd_sum(sum[c]);
+      if (!lane && n0 + c < g.p.n) store_c(o, g.p, x, 0, n0 + c, v);
+    }
+    return;
+  }
+  float gv[MMVQ1_NR], uv[MMVQ1_NR] = {};
+  for (short c = 0; c < MMVQ1_NR; ++c) gv[c] = simd_sum(sum[c]);
+  mmvq1_k_sum(g.kind, up, g.up_rs, n0, g.p.n, g.p.k, x, lane, uv);
+  for (short c = 0; c < MMVQ1_NR; ++c) {
+    const float v = simd_sum(uv[c]);
+    if (!lane && n0 + c < g.p.n) ((device half*)o)[n0 + c] = half(silu_gu(gv[c], v));
+  }
+}
 
 /// gemm through the Metal 4 tensor API (MPP matmul2d): a TM x TN tile of c per SG simdgroups (args.h's
 /// GEMM_TENSOR_* sizes), f32 accumulate,

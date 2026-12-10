@@ -107,6 +107,7 @@ struct kernels {
       sp_top16,                      // LARCH_METAL_SP_TOP16's first sample_prep pass; nil keeps vv_sp_part
       proj,  // vv_proj: fused_moe_in's and fused_gdn_in's projections of one x in one dispatch
       gemv16, proj16,  // vv_gemv and vv_proj to GEMV_WIDE_M rows; nil: vv_gemm, and the entries refuse past GEMV_M
+      gemv_mx, proj_mx,  // LARCH_METAL_GEMV_MX's (args.h GEMV_MX_*); nil, both or neither: vv_gemv's and vv_proj's
       attn_in_q8;
   // Qwen 4 (qwen4.metal)
   id<MTLComputePipelineState> hc_norm, silu, hc_mix, hc_post, ple_gate, qsa_write, qsa_pool, qsa_score, qsa_select,
@@ -260,13 +261,18 @@ struct kernels {
 //   which read x as Splash's matrix_sums does, through tensors of static extents with no bounds to check; the rows past
 //   the live ones are read but never stored. 0 keeps the kernels that bound each fragment to its live rows, for A/B
 //   timing. A check step's dense projections run 12 live rows of 16 at 4 chats.
+// LARCH_METAL_GEMV_MX (default 1): gemm of an f16 weight of up to GEMV_MX_WIDE_N columns at 1 to GEMV_MX_ROWS rows,
+//   k a multiple of 8, runs Splash's float tile (vv_gemv_mx, args.h), and fused_moe_in's and fused_gdn_in's vv_proj
+//   its projections on the same tile (vv_proj_mx), so each keeps its op's bytes; an f16 projection the tile does not
+//   take (wider, k off its runs) no longer joins vv_proj. Every row's sum is the same at any row count on the tile, as
+//   vv_gemv's were to 16 rows. 0 keeps vv_gemv, vv_gemv16 and the tensor tiles past 16 rows, for A/B timing.
 struct feed {
   bool concurrent = true, commit = true, profile = false, simd_kernels = true, moe_prefetch = true, gdn_wide = true,
        moe_narrow = true, gdn_chunk = true, gdn_few = true, attn_nax = true, attn_nax_hm = false, moe_nax = true,
        verify_one_row = false, row_share = false, expert_planes = true, profile_log = false, span_attn = true,
        dense_splash = true, fused_proj_add = true, fused_gdn = true, fused_moe_in = true, fused_gdn_in = true,
        quant_gemm = true, prefill_tile = false, gdn_scan = true, lazy_reads = true, gdn_conv_rows = false,
-       dense_planes = true, sp_top16 = true, span_wide = true, mx_pad = true;
+       dense_planes = true, sp_top16 = true, span_wide = true, mx_pad = true, gemv_mx = true;
   uint32_t moe_staged_rows = 0, span_splits = 0, pl_tile_rows = 0, span_split_blocks = ATTN_SPAN_SPLIT_BLOCKS;
 };
 static constexpr uint32_t first_commit = 32, commit_every = 128;
@@ -381,7 +387,8 @@ static larch_status read_feed(feed* f) {
                                  std::pair{"LARCH_METAL_DENSE_PLANES", &f->dense_planes},
                                  std::pair{"LARCH_METAL_SP_TOP16", &f->sp_top16},
                                  std::pair{"LARCH_METAL_SPAN_WIDE", &f->span_wide},
-                                 std::pair{"LARCH_METAL_MX_PAD", &f->mx_pad}}) {
+                                 std::pair{"LARCH_METAL_MX_PAD", &f->mx_pad},
+                                 std::pair{"LARCH_METAL_GEMV_MX", &f->gemv_mx}}) {
     const char* c = std::getenv(name);
     if (c && std::strcmp(c, "0") && std::strcmp(c, "1"))
       return vv_fail(LARCH_ERR_INVALID_ARG, std::string(name) + " must be 0 or 1");
@@ -725,6 +732,11 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
     k.proj = opt("vv_proj", 32 * GEMV_SG);  // nil: fused_moe_in and fused_gdn_in answer UNSUPPORTED
     k.gemv16 = opt("vv_gemv16", 32 * GEMV_SG);
     k.proj16 = opt("vv_proj16", 32 * GEMV_SG);
+    if (fed.gemv_mx) {
+      k.gemv_mx = opt("vv_gemv_mx", 32 * GEMV_MX_SG);
+      k.proj_mx = opt("vv_proj_mx", 32 * GEMV_MX_SG);
+      if (!k.gemv_mx || !k.proj_mx) k.gemv_mx = k.proj_mx = nil;  // both or neither: vv_proj gives gemm's bytes
+    }
     k.gemm_f32 = pipe("vv_gemm_f32", 128);
     k.gemv_f32 = pipe("vv_gemv_f32", 32 * GEMV_SG);
     k.gemv_f32_narrow = pipe("vv_gemv_f32_narrow", 32);
@@ -1534,6 +1546,14 @@ bool tensor_gemm_eligible(const mtl_stream* stream, const view& a, const view& b
            uint64_t(v.rows) * (v.rs / sizeof(uint16_t)) <= max_int;
   };
   return stream->dev->tensor_gemm && a.rows > 16 && a.cols <= int64_t(max_int) && fits(a) && fits(bt);
+}
+
+// Whether gemm of a by the f16 weight bt runs vv_gemv_mx (LARCH_METAL_GEMV_MX, args.h GEMV_MX_*), by shape alone, so
+// a row's bytes never depend on where it sits: 1 to GEMV_MX_ROWS rows, up to GEMV_MX_WIDE_N columns (the narrow
+// weights the tile was measured on; it re-reads a for every 8 columns), k a multiple of 8 (whole runs). vv_proj takes
+// an f16 projection on the same test (proj_takes), so the fused entries keep gemm's bytes.
+bool gemv_mx_takes(const mtl_stream* s, const view& a, const view& bt) {
+  return s->dev->k.gemv_mx && a.rows >= 1 && a.rows <= GEMV_MX_ROWS && bt.rows <= GEMV_MX_WIDE_N && a.cols % 8 == 0;
 }
 
 // A norm's threadgroup: whole simdgroups, at most 256 threads, no more than n needs.
@@ -2661,7 +2681,13 @@ larch_status gemm(larch_stream* vs, const larch_tensor* a_f16, const larch_tenso
       stream->lazy = std::move(keep);
       return;
     }
-    // vv_gemv to GEMV_M rows, vv_gemv16 to GEMV_WIDE_M (args.h): every row's sum the same as at one row.
+    // Splash's float tile (LARCH_METAL_GEMV_MX), else vv_gemv to GEMV_M rows and vv_gemv16 to GEMV_WIDE_M (args.h):
+    // every row's sum the same as at one row on either.
+    if (a.rows > 0 && gemv_mx_takes(stream, a, bt)) {
+      groups(stream, ks(vs).gemv_mx, {aa, bb, bias, cc}, p, (bt.rows + 7) / 8, 32 * GEMV_MX_SG,
+             (a.rows + GEMV_MX_TILE - 1) / GEMV_MX_TILE);
+      return;
+    }
     const id<MTLComputePipelineState> gemv =
         a.rows <= GEMV_M ? ks(vs).gemv : a.rows <= GEMV_WIDE_M ? ks(vs).gemv16 : nil;
     if (a.rows > 0 && gemv) {  // 0 rows keeps the empty-grid gemm below: no dispatch
@@ -3109,10 +3135,12 @@ struct proj_part {
   view w, o, up;
 };
 
-// Whether vv_proj gives w's product at rows rows the bytes of the op the sequence runs: an f16 w where gemm takes
-// vv_gemv (to GEMV_M rows) or, where s has vv_proj16, vv_gemv16 (to GEMV_WIDE_M), a Q3_K to Q6_K w at 1 row (mmvq's
-// vv_mmvq1_*; from 2 rows mmvq picks other kernels).
-bool proj_takes(const mtl_stream* s, const view& w, int64_t rows) {
+// Whether vv_proj gives w's product of x (rows rows) the bytes of the op the sequence runs: an f16 w where gemm takes
+// vv_gemv_mx (LARCH_METAL_GEMV_MX: vv_proj_mx runs every segment, to GEMV_WIDE_M rows) or, without it, vv_gemv (to
+// GEMV_M rows) or, where s has vv_proj16, vv_gemv16 (to GEMV_WIDE_M); a Q3_K to Q6_K w at 1 row (mmvq's vv_mmvq1_*;
+// from 2 rows mmvq picks other kernels).
+bool proj_takes(const mtl_stream* s, const view& x, const view& w, int64_t rows) {
+  if (w.dtype == LARCH_F16 && s->dev->k.proj_mx) return rows <= GEMV_WIDE_M && gemv_mx_takes(s, x, w);
   if (w.dtype == LARCH_F16) return rows <= (s->dev->k.proj16 && s->dev->k.gemv16 ? GEMV_WIDE_M : GEMV_M);
   return rows == 1 && (w.dtype == LARCH_Q3_K || w.dtype == LARCH_Q4_K || w.dtype == LARCH_Q5_K || w.dtype == LARCH_Q6_K);
 }
@@ -3124,6 +3152,9 @@ void proj(mtl_stream* s, const view& x, const std::vector<proj_part>& parts) {
   const arg xa = input(x);
   arg w[PROJ_SEGS] = {xa, xa, xa, xa}, o[PROJ_SEGS] = {xa, xa, xa, xa}, up = xa;  // unused bindings read x
   int64_t first = 0;
+  // vv_proj_mx: kind 0 on vv_gemv_mx's 8-column tiles, a K-quant on GEMV_MX_SG simdgroups a threadgroup.
+  const bool mx = s->dev->k.proj_mx;
+  const int64_t sg = mx ? GEMV_MX_SG : GEMV_SG;
   for (size_t i = 0; i < parts.size(); ++i) {
     const view &wv = parts[i].w, &ov = parts[i].o, &uv = parts[i].up;
     proj_seg& g = a.seg[i];
@@ -3136,17 +3167,18 @@ void proj(mtl_stream* s, const view& x, const std::vector<proj_part>& parts) {
     w[i] = input(wv);
     o[i] = at(ov);
     if (uv.b) up = input(uv);
-    first += g.kind ? (wv.rows + GEMV_SG * MMVQ1_NR - 1) / (GEMV_SG * MMVQ1_NR) : wv.rows;
+    first += !g.kind ? (mx ? (wv.rows + 7) / 8 : wv.rows) : (wv.rows + sg * MMVQ1_NR - 1) / (sg * MMVQ1_NR);
   }
-  const id<MTLComputePipelineState> pso = x.rows > GEMV_M ? s->dev->k.proj16 : s->dev->k.proj;
-  groups(s, pso, {xa, w[0], w[1], w[2], w[3], up, o[0], o[1], o[2], o[3]}, a, first, 32 * GEMV_SG);
+  const id<MTLComputePipelineState> pso = mx ? s->dev->k.proj_mx : x.rows > GEMV_M ? s->dev->k.proj16 : s->dev->k.proj;
+  groups(s, pso, {xa, w[0], w[1], w[2], w[3], up, o[0], o[1], o[2], o[3]}, a, first, NSUInteger(32 * sg));
 }
 
 // rmsnorm, then one vv_proj for the router's and the shared gate input's gemms and, at 1 row on a Q3_K to Q6_K shared
 // gate and up of one format, the shared expert's gate, up and silu_mul (fused_moe_gate_up's arithmetic on mmvq's
 // one-row sums), then moe_route: 3 dispatches of 7 at a decode row. At 2 to 16 rows the shared gate, up and silu_mul
 // run as their ops (mmvq leaves its one-row kernel there): 6 of 7. Every output is its op's bytes; the two gemms the
-// entry replaces are vv_gemv's columns. Fewer than two projections to join (no shared expert, more than 16 rows) and
+// entry replaces are gemm's own columns (vv_gemv_mx's, else vv_gemv's: proj_takes). Fewer than two projections to join
+// (no shared expert, more than 16 rows, an f16 weight gemm would not run on the tile vv_proj has) and
 // LARCH_METAL_FUSED_MOE_IN=0 answer UNSUPPORTED before anything is written, as does any refusal of the ops it runs.
 larch_status fused_moe_in(larch_stream* vs, const larch_tensor* x, const larch_tensor* norm_w, float eps,
                           const larch_tensor* h, const larch_tensor* router, const larch_tensor* logits,
@@ -3182,14 +3214,16 @@ larch_status fused_moe_in(larch_stream* vs, const larch_tensor* x, const larch_t
       writable(act);
       writable(sg);
       sf = act.cols;
-      joint = g.dtype != LARCH_F16 && g.dtype == u.dtype && proj_takes(s, g, rows);
+      joint = g.dtype != LARCH_F16 && g.dtype == u.dtype && proj_takes(s, hv, g, rows);
     }
     if (!rows) return;
-    // Both gemms are f16 (check_gemm), so they join together or not at all; the shared gate and up only with them.
-    if (proj_takes(s, view(c.router.b_t), rows)) parts.push_back({c.router.b_t, lg, view()});
-    if (shared_gate_w && proj_takes(s, view(c.gate_inp.b_t), rows))
-      parts.push_back({c.gate_inp.b_t, c.gate_inp.c, view()});
-    if (joint) parts.push_back({c.shared_gate.b_t, c.shared_gate.c, c.shared_up.b_t});
+    // Both gemms are f16 (check_gemm); they join together or not at all (under LARCH_METAL_GEMV_MX the tile takes
+    // each by its shape), and the shared gate and up only with them.
+    const bool gemms = proj_takes(s, hv, view(c.router.b_t), rows) &&
+                       (!shared_gate_w || proj_takes(s, hv, view(c.gate_inp.b_t), rows));
+    if (gemms) parts.push_back({c.router.b_t, lg, view()});
+    if (gemms && shared_gate_w) parts.push_back({c.gate_inp.b_t, c.gate_inp.c, view()});
+    if (gemms && joint) parts.push_back({c.shared_gate.b_t, c.shared_gate.c, c.shared_up.b_t});
     if (parts.size() < 2) throw unsupported("fused_moe_in: fewer than two projections to join (no shared expert, or "
                                             "more rows than vv_proj takes)");
     if (shared_gate_w && !joint) grow_fuse(s, uint64_t(rows * sf) * 4);  // the shared gate and up, f16 [rows, sf] each
@@ -3236,7 +3270,7 @@ larch_status fused_gdn_in(larch_stream* vs, const larch_tensor* x, const larch_t
       at(o);
       writable(o);
       quant |= w.dtype != LARCH_F16;
-      if ((joined[i] = proj_takes(s, w, rows))) parts.push_back({w, o, view()});
+      if ((joined[i] = proj_takes(s, hv, w, rows))) parts.push_back({w, o, view()});
     }
     if (!rows) return;
     if (parts.size() < 2) throw unsupported("fused_gdn_in: fewer than two projections to join");

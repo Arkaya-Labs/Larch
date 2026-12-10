@@ -243,6 +243,19 @@ static inline u32 mx_splits(u32 n, u32 k, u32 bits16, u32 cores) {
 /// check step (20.6 ms of a 4 x 10-row step, M5, G4b 8 Dec), where 8 rows took 1.0 ms on vv_proj. Each row's sum is
 /// vv_gemv's whatever the rows beside it.
 #define GEMV_WIDE_M 16
+/// vv_gemv_mx and vv_proj_mx (backend.mm LARCH_METAL_GEMV_MX): Splash's float tile (its
+/// kernels/shared/gguf_float.metal) for an f16 weight of up to GEMV_MX_WIDE_N columns (a router, a shared-expert gate,
+/// gated-delta alpha and beta) at 1 to GEMV_MX_ROWS rows of a, in vv_gemv's and vv_gemv16's place and, past
+/// GEMV_WIDE_M rows, the tensor tiles'. A threadgroup of GEMV_MX_SG simdgroups computes 8 columns of c by
+/// GEMV_MX_TILE rows on 8x8 f32 MMAs, each simdgroup one K part, so each row's sum is the same whatever the rows beside
+/// it. Past GEMV_WIDE_M rows the tensor tiles left those weights on 1 to 4 threadgroups; at 12 rows vv_gemv16 took
+/// ~25 us a q36 router (1.36 ms of a 4 x 12-row check step with alpha and beta) and Splash's tile ~12.6 (0.71 ms), M5,
+/// S180 10 Dec.
+#define GEMV_MX_SG 8
+#define GEMV_MX_FRAGS 4
+#define GEMV_MX_TILE (8 * GEMV_MX_FRAGS)
+#define GEMV_MX_ROWS 64
+#define GEMV_MX_WIDE_N 1024
 /// gemm_ex (f32) to GEMV_F32_M rows: vv_gemv_f32, one simdgroup a column (vv_gemv_f32_narrow) at k <= GEMV_NARROW_K,
 /// whose k / 4 lanes fill one simdgroup at most. The 32 x 32 tiles left Inkling's [16, 4,608] x [64, 4,608]^T on 2
 /// threadgroups: 298 us, against 4.7 us at 1 row (M5 Pro, 28 Nov).
@@ -256,7 +269,8 @@ static inline u32 mx_splits(u32 n, u32 k, u32 bits16, u32 cores) {
 /// weight at 1 row, MMVQ1_NR columns a simdgroup as vv_mmvq1_* (each simdgroup's columns are its own, so GEMV_SG of
 /// them a threadgroup leave its bits alone). gu (a K-quant at 1 row): the weight is a gate, the binding after the
 /// last weight is its up (up_rs bytes a row), and out gets vv_silu_mul of the two products, each rounded to f16 as
-/// mmvq stores it. p is the op's own mm_args.
+/// mmvq stores it. p is the op's own mm_args. vv_proj_mx (to GEMV_WIDE_M rows) runs kind 0 on vv_gemv_mx's tile, 8
+/// columns a threadgroup of GEMV_MX_SG simdgroups, and a K-quant on GEMV_MX_SG simdgroups of MMVQ1_NR columns.
 #define PROJ_SEGS 4
 struct proj_seg {
   mm_args p;
