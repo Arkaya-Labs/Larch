@@ -343,6 +343,14 @@ impl DraftShape {
         self.block
     }
 
+    /// Whether it drafts for a target of config `c`: the same width and vocabulary, and target
+    /// layers it has.
+    pub fn fits(&self, c: &crate::ModelConfig) -> bool {
+        self.d == i64::from(c.d_model)
+            && self.vocab == i64::from(c.vocab)
+            && (self.target_layers.iter()).all(|&l| u32::from(l) < c.n_layers)
+    }
+
     /// The target layers whose residuals it observes.
     pub fn target_layers(&self) -> &[u16] {
         &self.target_layers
@@ -1031,13 +1039,7 @@ impl DflashDrafter {
     /// Whether it drafts for a target of config `c`: the same width and vocabulary, and target
     /// layers it has.
     pub fn fits(&self, c: &crate::ModelConfig) -> bool {
-        self.sh.d == i64::from(c.d_model)
-            && self.sh.vocab == i64::from(c.vocab)
-            && self
-                .sh
-                .target_layers
-                .iter()
-                .all(|&l| u32::from(l) < c.n_layers)
+        self.sh.fits(c)
     }
 
     /// Rows of a full block: the anchor and `block - 1` guesses.

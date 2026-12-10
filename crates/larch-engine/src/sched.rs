@@ -451,13 +451,15 @@ fn forced_guesses() -> usize {
     })
 }
 
-/// LARCH_GUESS_POOL=1: a step plans every decode row's guesses as one pool ([`Scheduler::pool`]):
-/// which sequences draft at all, a draft model's passes priced with the rows they make possible,
-/// then the drafted guesses best chance first across sequences. Unset: each row's check is sized
-/// in seat order ([`Scheduler::guess`]), the draft's time inside the check steps' measured cost.
+/// The guess pool, on unless LARCH_GUESS_POOL=0: a step plans every decode row's guesses as one
+/// pool ([`Scheduler::pool`]): which sequences draft at all, a draft model's passes priced with the
+/// rows they make possible, then the drafted guesses best chance first across sequences (Splash's
+/// VerifyBudget). Every multi-chat drafter measurement since 9 Dec ran with it (24 GB M5, q36,
+/// 4/8/16 chats). At 0 each row's check is sized in seat order ([`Scheduler::guess`]), the draft's
+/// time inside the check steps' measured cost, and draft trees may run.
 pub(crate) fn guess_pool() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARCH_GUESS_POOL").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| !std::env::var("LARCH_GUESS_POOL").is_ok_and(|v| v == "0"))
 }
 
 /// A decode row's check as [`Scheduler::pool`] planned it.
@@ -4242,7 +4244,7 @@ impl Scheduler {
     /// Lets checks be draft trees where LARCH_DRAFT_TREE asks for them, the guess pool is off and
     /// the loaded model `takes` them. Sampled requests then draw by keyed noise.
     pub(crate) fn allow_trees(&mut self, takes: bool) {
-        self.trees = tree_checks() && !guess_pool() && takes;
+        self.trees = tree_checks() && !self.pool_guesses && takes;
     }
 
     /// A model refused request `id`'s check: it runs as the decode row it would have been, and the
@@ -9262,6 +9264,8 @@ mod tests {
         // Blocks to spare: the guard on free blocks never takes a sequence's turn here.
         let mut s = Scheduler::new(256);
         (s.guess_max, s.drafter) = (4, Box::new(GuessAll));
+        // The per-sequence check sizing this test was written for (LARCH_GUESS_POOL=0).
+        s.pool_guesses = false;
         s.costs = Costs::fixed(ns);
         let _rx: Vec<_> = (1..=8)
             .map(|id| {
@@ -9532,6 +9536,8 @@ mod tests {
     fn a_priced_out_chain_counts_what_it_would_have_kept() {
         let mut s = Scheduler::new(256);
         (s.guess_max, s.drafter, s.audit_price) = (4, Box::new(GuessRight), true);
+        // The per-sequence check sizing this test was written for (LARCH_GUESS_POOL=0).
+        s.pool_guesses = false;
         s.costs = Costs::fixed(|d, g| 1.0 + 0.25 * (d + g) as f64);
         let limits = lim(Policy::DecodeFirst, 8, 64, 0.95);
         let (r, _rx, _) = req(1, vec![5; 3], 6, 0);
@@ -9655,6 +9661,8 @@ mod tests {
         for (share, alone) in [(1.0, true), (0.5, false)] {
             let mut s = Scheduler::new(256);
             (s.guess_max, s.drafter, s.board) = (4, Box::new(Host(vec![1; 4], share)), true);
+            // The per-sequence check sizing this test was written for (LARCH_GUESS_POOL=0).
+            s.pool_guesses = false;
             s.costs = Costs::fixed(|d, g| 1.0 + 0.25 * d as f64 + 0.05 * g as f64);
             let limits = lim(Policy::DecodeFirst, 8, 64, 0.95);
             let (r, _rx, _) = req(1, vec![5; 3], 100, 0);
@@ -9715,6 +9723,8 @@ mod tests {
     fn a_host_draft_grafts_onto_the_draft_tree() {
         let mut s = Scheduler::new(256);
         (s.guess_max, s.trees, s.board) = (6, true, true);
+        // The per-sequence check sizing this test was written for (LARCH_GUESS_POOL=0).
+        s.pool_guesses = false;
         s.drafter = Box::new(Host(vec![1, 9, 9, 9], 0.5));
         s.costs = Costs::fixed(|d, g| 1.0 + 0.25 * d as f64 + 0.01 * g as f64);
         let limits = lim(Policy::DecodeFirst, 8, 64, 0.95);

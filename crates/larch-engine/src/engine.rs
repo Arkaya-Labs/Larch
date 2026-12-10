@@ -12261,6 +12261,9 @@ mod tests {
             }
             let (mut e, h) = init?;
             e.sched.drafter = drafter;
+            // Each sequence's check sized on its own (LARCH_GUESS_POOL=0), the path these tests
+            // were written for; a test of the guess pool turns it on.
+            e.sched.pool_guesses = false;
             // Checks as cheap as a decode row, as the CPU's real step times would not be: every
             // check takes all the guesses its sequence may, as before measured draft lengths.
             e.sched.costs = Costs::fixed(|_, _| 1.0);
