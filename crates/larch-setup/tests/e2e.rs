@@ -557,7 +557,8 @@ fn a_second_setup_process_exits_busy_while_the_first_fetches() {
     let log = fs::read(f.root.join("setup.log")).unwrap();
     let second = f.run(&["update", "--yes"]);
     assert!(!second.status.success());
-    assert!(String::from_utf8_lossy(&second.stderr).contains("another larch-setup is running"));
+    let err = String::from_utf8_lossy(&second.stderr);
+    assert!(err.contains("another larch-setup is running"), "{err}");
     assert_eq!(fs::read(f.root.join("receipt.json")).unwrap(), receipt);
     assert_eq!(fs::read(f.root.join("setup.log")).unwrap(), log);
     drop(server_files);

@@ -511,10 +511,17 @@ fn three_questions_cite_only_real_quotes_from_the_right_urls() {
             ferry.url(FERRY)
         )
     );
-    // One note a run in today's daily notes.
+    // One note a run in the daily notes. A run that crosses 00:00 UTC writes into the next day's
+    // file, so read every day's file, not only the first.
     let daily = tmp.path().join("data/agent/memory/daily");
-    let note = fs::read_dir(daily).unwrap().next().unwrap().unwrap().path();
-    let note = fs::read_to_string(note).unwrap();
+    let mut days: Vec<_> = (fs::read_dir(daily).unwrap())
+        .map(|e| e.unwrap().path())
+        .collect();
+    days.sort();
+    let note: String = days
+        .iter()
+        .map(|p| fs::read_to_string(p).unwrap())
+        .collect();
     assert_eq!(note.lines().count(), 3, "{note}");
     assert!(note.contains("web-answer"), "{note}");
 }

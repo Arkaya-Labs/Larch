@@ -195,7 +195,11 @@ fn acquire(root: &Path, wait: bool) -> Result<Transaction> {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
             Err(Error::Busy) => {
-                let holders = effects::holders(root, Os::current()?)?;
+                // The lock is already held, so this run is refused either way: the process list only
+                // names who holds it. On Windows that list comes from PowerShell, which can take past
+                // its 10 s limit on a loaded machine; a failed list must not turn "another setup is
+                // running" into a PowerShell error (seen on a slow CI runner in 0.1.3's release).
+                let holders = effects::holders(root, Os::current()?).unwrap_or_default();
                 if holders.is_empty() || holders.iter().any(|h| h.name.starts_with("larch-setup")) {
                     return Err(Error::Busy);
                 }
