@@ -20,7 +20,7 @@ OLD_SHA = "b" * 40
 
 
 def run(number, sha=TAG_SHA, status="completed", conclusion="success"):
-    return {"run_number": number, "head_sha": sha, "status": status, "conclusion": conclusion,
+    return {"id": 100 + number, "run_number": number, "head_sha": sha, "status": status, "conclusion": conclusion,
             "html_url": f"https://github.com/x/actions/runs/{number}"}
 
 
@@ -68,7 +68,7 @@ class DevCiTest(unittest.TestCase):
         runs["ci.yml"] = [run(5, conclusion="failure"), run(6)]
         rm.dev_ci("1.2.3", "t", FakeApi(runs=runs))
         runs["ci.yml"] = [run(7, conclusion="cancelled"), run(6)]
-        with self.assertRaisesRegex(ValueError, "ci.yml is cancelled"):
+        with self.assertRaisesRegex(ValueError, "ci.yml was cancelled .*gh run rerun 107"):
             rm.dev_ci("1.2.3", "t", FakeApi(runs=runs))
 
     def test_a_running_workflow_names_the_resume_command(self):

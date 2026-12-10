@@ -61,7 +61,10 @@ Use `X.Y.Z` for the version. Run the local steps from a checkout of the tagged c
    repository with an unsigned `manifest.json`. If a stage fails after a fix on `dev`, re-run from that
    stage with the workflow's `from` input instead of re-tagging. If dev CI was still running when the
    wait ran out, run `gh workflow run release.yml -f tag=vX.Y.Z -f from=draft` once it is green; if it
-   failed, fix `dev` and tag a new commit.
+   failed, fix `dev` and tag a new commit. Read a failed job's error before pressing "Re-run failed
+   jobs": a re-run only helps a runner or network failure. A refusal from the draft job (a dev CI
+   gate, an undeclared or missing archive) repeats on every re-run and needs a fix on `dev` and then
+   `from=draft`.
 3. **Sign the candidate.**
 
    ```sh

@@ -221,7 +221,9 @@ def pack(source, dest):
             for path in sorted(source.rglob("*")):
                 if not path.is_dir() or path.is_symlink():
                     archive.add(path, arcname=path.relative_to(source).as_posix(), recursive=False)
-        run("zstd", "-q", "-f", "-19", "--long=27", tar, "-o", dest)
+        # -T0: one worker per core. zstd's output does not depend on the worker count (checked: the same
+        # bytes at -T1, -T4 and -T0, at less than half the time on 4 cores).
+        run("zstd", "-q", "-f", "-19", "--long=27", "-T0", tar, "-o", dest)
     inventory(dest)
 
 
@@ -461,6 +463,9 @@ def dev_ci(version, token, call=None):
             if run["status"] != "completed":
                 raise Pending(f"{workflow} is still running on {sha[:12]} ({run['html_url']}): when it is green, "
                               f"run release.yml again with tag={tag} from=draft")
+            if run["conclusion"] == "cancelled":
+                raise ValueError(f"{workflow} was cancelled on {sha[:12]} ({run['html_url']}): re-run it "
+                                 f"(gh run rerun {run['id']}), then when it is green run release.yml again with tag={tag} from=draft")
             if run["conclusion"] != "success":
                 raise ValueError(f"{workflow} is {run['conclusion']} on {sha[:12]} ({run['html_url']}): fix dev and tag again")
             lines.append(f"{workflow}: {run['html_url']}")
