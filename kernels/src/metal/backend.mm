@@ -1223,7 +1223,7 @@ static larch_status stream_create(larch_device* vd, larch_stream** out) {
   if (!q) return vv_fail(LARCH_ERR_DRIVER, "newCommandQueue failed");
   if (d->resident) [q addResidencySet:d->resident];
   *out = new mtl_stream{{vv_metal_ops()}, q, nil, nil, [NSMutableArray new], nil, 0, d, nil, nil, nil, nil, nil, nil,
-                        nil, {}, nil, nil, nil, {}, {}, 0, false};
+                        nil, {}, nil, {}, nil, nil, nil, {}, {}, 0, false};
   return LARCH_OK;
 }
 
@@ -3186,7 +3186,7 @@ bool staged_down_sums(mtl_stream* s, const cpu::mmvq_id_checked& c, arg* sums) {
   const view w = c.w, x = c.x, ids = c.ids, wt = c.weights, o = c.out;
   const kernels& kk = s->dev->k;
   const int64_t slots = ids.cols, n = o.shape[o.ndim - 1], k = w.cols;
-  if (!s->dev->fed.moe_tail_reduce || !kk.moe_down_tail_reduce || !kk.pl_st_gu[0] || !wt.b || c.bias.b ||
+  if (!s->dev->fed.moe_tail_reduce || !kk.moe_down_tail_reduce || !kk.pl_st_gu[0] || !wt.b || c.bias.buf ||
       pl_planes_of(w.dtype) == PL_FORMATS || x.rows < 3 || x.rows * slots > int64_t(PL_GROUP_MAX_PAIRS))
     return false;
   // moe_planes' own layout test, so the passes run as its staged call would.
