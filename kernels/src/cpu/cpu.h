@@ -209,12 +209,13 @@ attn_full_checked check_attn_full(const sizer&, const larch_tensor* q, const lar
 elementwise_checked check_gelu(const sizer&, const larch_tensor* x, const larch_tensor* out);
 // to_f16 (a = x f32, no b).
 elementwise_checked check_to_f16(const sizer&, const larch_tensor* x, const larch_tensor* out);
-// draft_conv; stage is 0 or 1.
+// draft_conv; stage is 0 or 1, block 0 (one block) or dividing the rows.
 struct draft_conv_checked {
   meta x, dyn, base, out;
 };
 draft_conv_checked check_draft_conv(const sizer&, const larch_tensor* x, const larch_tensor* dyn,
-                                    const larch_tensor* base, uint32_t stage, const larch_tensor* out);
+                                    const larch_tensor* base, uint32_t stage, uint32_t block,
+                                    const larch_tensor* out);
 // ggml_gelu's tanh form, 0.5 x (1 + tanh(GELU_K (x + GELU_A x^3))): ggml's SQRT_2_OVER_PI and
 // GELU_COEF_A, for the reference and the CUDA kernel alike.
 inline constexpr float GELU_K = 0.79788456080286535587989211986876f, GELU_A = 0.044715f;

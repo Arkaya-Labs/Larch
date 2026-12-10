@@ -211,8 +211,10 @@ struct vv_ops {
                                  float eps, const larch_tensor* pos_i32, const larch_rope_params* p,
                                  const larch_tensor* slots_i32, const larch_kv_pool* pool, const larch_tensor* q,
                                  const larch_tensor* gate) = nullptr;
+  // block: larch_draft_conv_blocks' block_rows, 0 for larch_draft_conv's one block.
   larch_status (*draft_conv)(larch_stream*, const larch_tensor* x, const larch_tensor* dyn,
-                              const larch_tensor* base, uint32_t stage, const larch_tensor* out) = nullptr;
+                              const larch_tensor* base, uint32_t stage, uint32_t block,
+                              const larch_tensor* out) = nullptr;
   // ABI 7, Inkling 2: null answers UNSUPPORTED after the shared checks, as above.
   larch_status (*short_conv)(larch_stream*, const larch_tensor* x, const larch_tensor* w, const larch_tensor* dyn,
                               const larch_tensor* residual, const larch_conv_state* state, uint32_t offset,

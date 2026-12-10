@@ -703,8 +703,21 @@ larch_status larch_draft_conv(larch_stream* s, const larch_tensor* x_f16, const 
                                 const larch_tensor* base_f32, uint32_t stage, const larch_tensor* out) {
   if (s && !s->ops->draft_conv)
     return unsupported("draft_conv", s, NO_OP,
-                       [&](const cpu::sizer& b) { cpu::check_draft_conv(b, x_f16, dyn_f32, base_f32, stage, out); });
-  VV_FORWARD(s, draft_conv, s, x_f16, dyn_f32, base_f32, stage, out);
+                       [&](const cpu::sizer& b) { cpu::check_draft_conv(b, x_f16, dyn_f32, base_f32, stage, 0, out); });
+  VV_FORWARD(s, draft_conv, s, x_f16, dyn_f32, base_f32, stage, 0, out);
+}
+
+larch_status larch_draft_conv_blocks(larch_stream* s, const larch_tensor* x_f16, const larch_tensor* dyn_f32,
+                                       const larch_tensor* base_f32, uint32_t stage, uint32_t block_rows,
+                                       const larch_tensor* out) {
+  // The backends take block 0 as larch_draft_conv's one block: this entry asks a positive one first.
+  const auto check = [&](const cpu::sizer& b) {
+    cpu::need(block_rows > 0, "block_rows must be positive");
+    cpu::check_draft_conv(b, x_f16, dyn_f32, base_f32, stage, block_rows, out);
+  };
+  if (s && !s->ops->draft_conv) return unsupported("draft_conv_blocks", s, NO_OP, check);
+  if (!block_rows) return vv_fail(LARCH_ERR_INVALID_ARG, "larch_draft_conv_blocks: block_rows must be positive");
+  VV_FORWARD(s, draft_conv, s, x_f16, dyn_f32, base_f32, stage, block_rows, out);
 }
 
 larch_status larch_short_conv(larch_stream* s, const larch_tensor* x_f16, const larch_tensor* w_f32,

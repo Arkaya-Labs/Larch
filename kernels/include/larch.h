@@ -17,7 +17,7 @@
  * stream returns, or larch_event_sync on an event recorded on it after the download, and holds the
  * data once that returns LARCH_OK (a backend may finish earlier, never later).
  *
- * ABI 3 to 13 add entries a backend may lack: it then answers a call LARCH_ERR_UNSUPPORTED, after the
+ * ABI 3 to 14 add entries a backend may lack: it then answers a call LARCH_ERR_UNSUPPORTED, after the
  * same argument checks as every backend (so a malformed call is still INVALID_ARG). The CPU devices
  * have them all. */
 #ifndef LARCH_H
@@ -29,7 +29,7 @@
 extern "C" {
 #endif
 
-#define LARCH_ABI_VERSION 13
+#define LARCH_ABI_VERSION 14
 
 typedef enum {
   LARCH_OK = 0,
@@ -743,6 +743,13 @@ larch_status larch_fused_attn_in(larch_stream*, const larch_tensor* q_in_f16, co
  * groups dividing d. base: f32 [4, d]. out: f16 or f32 [rows, d]. A GPU backend may answer UNSUPPORTED. */
 larch_status larch_draft_conv(larch_stream*, const larch_tensor* x_f16, const larch_tensor* dyn_f32,
                                 const larch_tensor* base_f32, uint32_t stage, const larch_tensor* out);
+/* ABI 14: larch_draft_conv over consecutive blocks of block_rows rows each (several drafts' blocks in one call):
+ * the same sum, but row r adds the x[r - 1] term only where r % block_rows > 0, so each block's first row sees no
+ * row before, as each block's own larch_draft_conv call. block_rows > 0, dividing rows. A GPU backend may answer
+ * UNSUPPORTED. */
+larch_status larch_draft_conv_blocks(larch_stream*, const larch_tensor* x_f16, const larch_tensor* dyn_f32,
+                                       const larch_tensor* base_f32, uint32_t stage, uint32_t block_rows,
+                                       const larch_tensor* out);
 
 /* ABI 6: Qwen 4 (llama.cpp's qwen4exp). A hyper-connected model keeps hc residual streams a row, f32 [rows, hc, d]
  * seen as [rows, hc d], and mixes them into each block's input and back from its output. A GPU backend may lack

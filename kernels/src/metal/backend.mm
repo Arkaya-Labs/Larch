@@ -2913,15 +2913,15 @@ larch_status sigmoid_mul(larch_stream* vs, const larch_tensor* x, const larch_te
 }
 
 larch_status draft_conv(larch_stream* vs, const larch_tensor* x, const larch_tensor* dyn, const larch_tensor* base,
-                         uint32_t stage, const larch_tensor* out) {
+                         uint32_t stage, uint32_t block, const larch_tensor* out) {
   return run("draft_conv", [&] {
-    const auto checked = cpu::check_draft_conv(sizer(vs), x, dyn, base, stage, out);
+    const auto checked = cpu::check_draft_conv(sizer(vs), x, dyn, base, stage, block, out);
     const view xv = checked.x, dv = checked.dyn, bv = checked.base, o = checked.out;
     writable(o);
     const u32 groups = u32(dv.shape[2]);
     each(static_cast<mtl_stream*>(vs), ks(vs).draft_conv, {input(xv), input(dv), input(bv), at(o)},
          draft_conv_args{xv.rs, dv.rs, bv.rs, o.rs, u32(xv.cols), u32(xv.cols) / groups, groups, 2 * stage,
-                         o.dtype == LARCH_F32 ? 1u : 0u},
+                         o.dtype == LARCH_F32 ? 1u : 0u, block},
          xv.cols, xv.rows);
   });
 }

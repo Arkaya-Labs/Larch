@@ -1442,6 +1442,22 @@ static void draft_conv() {
   add_test({"draft_conv [8, 64], stage 1, padded rows", padded, run(1)});
   invalid("draft_conv, stage 2", args(g, 2, 64, 4, LARCH_F16), run(2));
   invalid("draft_conv, groups not dividing d", args(g, 2, 64, 3, LARCH_F16), run(0));
+  // ABI 14: four drafts' blocks of 8 in one call, each block's first row on its own, both stages.
+  const auto blocks = [](uint32_t stage, uint32_t block) {
+    return [stage, block](larch_stream* s, const larch_tensor* t) {
+      return larch_draft_conv_blocks(s, &t[0], &t[1], &t[2], stage, block, &t[3]);
+    };
+  };
+  for (const uint32_t stage : {0u, 1u}) {
+    const std::string name = "draft_conv_blocks [32, 2048], blocks of 8, stage " + std::to_string(stage);
+    rng gb = seeded(name);
+    add_test({name, args(gb, 32, 2048, 128, stage ? LARCH_F32 : LARCH_F16), blocks(stage, 8)});
+  }
+  std::vector<arg> padded_blocks = args(g, 16, 64, 4, LARCH_F32);
+  for (arg& a : padded_blocks) pad_rows(a, a.out ? 3 : 1);
+  add_test({"draft_conv_blocks [16, 64], blocks of 8, stage 1, padded rows", padded_blocks, blocks(1, 8)});
+  invalid("draft_conv_blocks, rows not whole blocks", args(g, 12, 64, 4, LARCH_F16), blocks(0, 8));
+  invalid("draft_conv_blocks, block 0", args(g, 8, 64, 4, LARCH_F16), blocks(0, 0));
 }
 
 static void layernorm() {

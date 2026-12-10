@@ -285,7 +285,7 @@ larch_status silu_mul_backward(larch_stream*, const larch_tensor*, const larch_t
 larch_status softmax(larch_stream*, const larch_tensor*, float, uint32_t, const larch_tensor*);
 larch_status softmax_backward(larch_stream*, const larch_tensor*, const larch_tensor*, float, const larch_tensor*);
 larch_status draft_conv(larch_stream*, const larch_tensor*, const larch_tensor*, const larch_tensor*, uint32_t,
-                         const larch_tensor*);
+                         uint32_t, const larch_tensor*);
 // qwen4.cpp
 larch_status hc_norm(larch_stream*, const larch_tensor*, const larch_tensor*, float, const larch_tensor*);
 larch_status silu(larch_stream*, const larch_tensor*, const larch_tensor*);

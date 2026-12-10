@@ -3155,7 +3155,8 @@ kernel void vv_add(bytes_in a_ [[buffer(0)]], bytes_in b [[buffer(1)]], device u
 }
 
 /// draft_conv, DFlash2's dynamic conv (larch.h): thread (channel c, block row r), in the reference's f32 order; an
-/// f32 out (the residual) is added into, an f16 one written.
+/// f32 out (the residual) is added into, an f16 one written. With a.block (draft_conv_blocks) each block's first row
+/// sees no row before.
 kernel void vv_draft_conv(bytes_in x [[buffer(0)]], bytes_in dyn [[buffer(1)]], bytes_in base [[buffer(2)]],
                           device uchar* out [[buffer(3)]], constant draft_conv_args& a [[buffer(4)]],
                           uint2 g [[thread_position_in_grid]]) {
@@ -3165,7 +3166,7 @@ kernel void vv_draft_conv(bytes_in x [[buffer(0)]], bytes_in dyn [[buffer(1)]], 
   device const float* b1 = (device const float*)(base + u64(a.t0 + 1) * a.base_rs);
   float v = a.f32_out ? ((device const float*)(out + u64(r) * a.out_rs))[c] : 0.0f;
   v += float(((device const half*)(x + u64(r) * a.x_rs))[c]) * (b0[c] + dr[a.t0 * a.groups + k]);
-  if (r > 0) v += float(((device const half*)(x + u64(r - 1) * a.x_rs))[c]) * (b1[c] + dr[(a.t0 + 1) * a.groups + k]);
+  if (a.block ? r % a.block > 0 : r > 0) v += float(((device const half*)(x + u64(r - 1) * a.x_rs))[c]) * (b1[c] + dr[(a.t0 + 1) * a.groups + k]);
   if (a.f32_out)
     ((device float*)(out + u64(r) * a.out_rs))[c] = v;
   else

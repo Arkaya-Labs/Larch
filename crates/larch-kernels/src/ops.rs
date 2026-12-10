@@ -1031,6 +1031,22 @@ pub fn draft_conv(
     check(unsafe { sys::larch_draft_conv(s.raw, &x, &d, &b, stage, &o) })
 }
 
+/// [`draft_conv`] over consecutive blocks of `block_rows` rows each (several drafts' blocks in one call): each
+/// block's first row sees no row before, as its own `draft_conv` call (larch.h ABI 14). `block_rows` divides `n`.
+pub fn draft_conv_blocks(
+    s: &Stream,
+    x: &Tensor,
+    dyn_w: &Tensor,
+    base: &Tensor,
+    stage: u32,
+    block_rows: u32,
+    out: &Tensor,
+) -> Result<(), KError> {
+    let (x, d, b, o) = (on(s, x)?, on(s, dyn_w)?, on(s, base)?, written(s, out)?);
+    // SAFETY: see the module docs.
+    check(unsafe { sys::larch_draft_conv_blocks(s.raw, &x, &d, &b, stage, block_rows, &o) })
+}
+
 /// Stores `k` and `v` `[n, n_kv_heads, head_dim]` at `slots[n]` of `layer`; slot -1 skips a row.
 pub fn kv_write(
     s: &Stream,

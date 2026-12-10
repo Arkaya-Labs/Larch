@@ -414,10 +414,11 @@ struct kv_copy_args {
   u32 slots;
 };
 
-/// draft_conv: the row strides, d, its channels per group and the groups, the stage's first tap row and an f32 out.
+/// draft_conv: the row strides, d, its channels per group and the groups, the stage's first tap row, an f32 out and
+/// the rows a block (draft_conv_blocks; 0: the rows are one block).
 struct draft_conv_args {
   u64 x_rs, dyn_rs, base_rs, out_rs;
-  u32 d, group, groups, t0, f32_out;
+  u32 d, group, groups, t0, f32_out, block;
 };
 
 /// sample_prep: the strides of logits, penalty ids and the three outputs, and the partials a row (vv_sp_part's

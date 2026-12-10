@@ -849,6 +849,8 @@ pub struct DflashDrafter {
     rows_attend: AtomicBool,
     /// The backend refused `fused_attn_in` (LARCH_DRAFT_ATTN_IN): the five ops run from then on.
     attn_in_refused: AtomicBool,
+    /// The backend refused `draft_conv_blocks`: each ask's conv stages take their own calls.
+    conv_blocks_refused: AtomicBool,
 }
 
 /// Rows of `blocks` blocks' activations, one block at least.
@@ -1016,6 +1018,7 @@ impl DflashDrafter {
             cap,
             rows_attend: AtomicBool::new(false),
             attn_in_refused: AtomicBool::new(false),
+            conv_blocks_refused: AtomicBool::new(false),
         })
     }
 
@@ -1757,6 +1760,19 @@ impl DflashDrafter {
             rows: i64,
         }
         let held = hold(asks.iter().map(|a| a.cache));
+        // One call writes every ask's block K and V, so no cache twice (their slots would meet).
+        let first = asks[0].cache;
+        let mut bases: Vec<u32> = asks.iter().map(|a| a.cache.base).collect();
+        bases.sort_unstable();
+        bases.dedup();
+        let together = span.is_some()
+            && asks.len() > 1
+            && bases.len() == asks.len()
+            && draft_attend_together()
+            && held.len() == 1;
+        // Asks that attend together read the store's grouped window table only: an ask's own
+        // span table would be uploaded and never read (LARCH_DRAFT_WINDOW_ONCE=0 uploads it).
+        let own_windows = !together || !draft_window_once();
         let mut each = Vec::with_capacity(asks.len());
         for (k, (a, &start)) in asks.iter().zip(&starts).enumerate() {
             let (c, n, k) = (a.cache, rows_of(a), k as i64);
@@ -1768,7 +1784,10 @@ impl DflashDrafter {
                 None => None,
                 Some(_) => Some(Span {
                     table: Tensor::new(&c.table, 0, DType::I32, &[1, i64::from(c.pages)])?,
-                    window_table: window(1)?,
+                    window_table: match own_windows {
+                        true => window(1)?,
+                        false => None,
+                    },
                     at: span_at.rows(k, 1)?,
                     window_at: span_window_at.rows(k, 1)?,
                     rows: span_rows.rows(k, 1)?,
@@ -1804,16 +1823,6 @@ impl DflashDrafter {
             span_rows: Tensor<'p>,
             mask: Tensor<'p>,
         }
-        // One call writes every ask's block K and V, so no cache twice (their slots would meet).
-        let first = asks[0].cache;
-        let mut bases: Vec<u32> = asks.iter().map(|a| a.cache.base).collect();
-        bases.sort_unstable();
-        bases.dedup();
-        let together = span.is_some()
-            && asks.len() > 1
-            && bases.len() == asks.len()
-            && draft_attend_together()
-            && held.len() == 1;
         let mut groups = Vec::new();
         if together {
             let (store, pages, n) = (&*held[0].1, first.pages, asks.len() as i64);
@@ -2105,7 +2114,24 @@ impl DflashDrafter {
             Some((v, _)) => {
                 let dynw = Tensor::new(&sc.dynw, 0, DType::F32, &[rows, 4, d / v.group])?;
                 // A conv stage over each ask's block on its own: its first row sees no row before.
+                // Every ask's block is the trained block ([`Self::rows_of`]), so one call takes them
+                // all in blocks of that many rows, until the backend refuses it
+                // (LARCH_DRAFT_CONV_TOGETHER=0: a call an ask).
+                let block = self.sh.block;
                 let conv = |base: &Tensor, stage, out: &Tensor| -> Result<(), KError> {
+                    let whole = each.iter().all(|p| p.rows == i64::from(block));
+                    if each.len() > 1
+                        && whole
+                        && draft_conv_together()
+                        && !self.conv_blocks_refused.load(Ordering::Relaxed)
+                    {
+                        match ops::draft_conv_blocks(s, &t, &dynw, base, stage, block, out) {
+                            Err(KError::Unsupported) => {
+                                self.conv_blocks_refused.store(true, Ordering::Relaxed)
+                            }
+                            r => return r,
+                        }
+                    }
                     for p in &each {
                         let (at, n) = (p.start, p.rows);
                         let (x, dynw, out) = (t.rows(at, n)?, dynw.rows(at, n)?, out.rows(at, n)?);
@@ -2329,6 +2355,21 @@ const SPAN_ROWS: i64 = 64;
 fn draft_attend_together() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARCH_DRAFT_ATTEND_TOGETHER").map_or(true, |v| v != "0"))
+}
+
+/// LARCH_DRAFT_CONV_TOGETHER=0: a DFlash2 pass runs each conv stage in a `draft_conv` call an ask, as before, for
+/// A/B timing; by default one `draft_conv_blocks` call takes every ask's block (4 calls a layer instead of 4 an ask).
+fn draft_conv_together() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARCH_DRAFT_CONV_TOGETHER").map_or(true, |v| v != "0"))
+}
+
+/// LARCH_DRAFT_WINDOW_ONCE=0: a pass whose asks attend together also uploads each ask's own sliding-window
+/// span table, which only an ask attending alone reads, as before, for A/B timing; by default it uploads the
+/// store's grouped table only.
+fn draft_window_once() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARCH_DRAFT_WINDOW_ONCE").map_or(true, |v| v != "0"))
 }
 
 /// LARCH_DRAFT_OBSERVE_TOGETHER=0: [`DflashDrafter::observe_caches`] runs each cache's rows in passes of their
