@@ -744,13 +744,20 @@ pub(crate) struct Req {
 impl Req {
     /// Tokens from position `from` to its snapshot or its next checkpoint, which a chunk does not
     /// cross; all when none is ahead.
-    /// Where `in_step` ([`Scheduler::row_snapshots`]), the history end takes a row snapshot inside
-    /// the chunk instead of ending it.
-    fn to_snapshot(&self, from: usize, in_step: bool) -> usize {
+    /// Where `in_step` ([`Scheduler::row_snapshots`]), the history end, and a kept turn's own cut
+    /// save ([`Req::cut_save`]) where `cut_in_step` (a state slot is free to hold it), take a row
+    /// snapshot inside the chunk instead of ending it.
+    fn to_snapshot(&self, from: usize, in_step: bool, cut_in_step: bool) -> usize {
+        // A kept turn's own cut save is a row of the chunk too, where a slot is free for it.
+        let cut_by = if in_step && cut_in_step && self.parks_as() != 0 {
+            0
+        } else {
+            self.cut_by()
+        };
         to_stop(
             [
                 self.save_at,
-                self.cut_by(),
+                cut_by,
                 if in_step { 0 } else { self.history_end },
                 next_mark(self.pin_mark, from),
             ],
@@ -1072,6 +1079,9 @@ pub(crate) struct StepPlan {
     /// step ([`larch_model::Model::snapshot_row`]): a chunk that runs through its history end
     /// leaves the state there in the slot the sequence parks with ([`Scheduler::row_snapshots`]).
     pub(crate) row_snaps: Vec<(u64, u32, u32, u32)>,
+    /// (request, slot, tokens) of `row_snaps` that are a kept turn's own cut save
+    /// ([`Req::cut_save`]): after the step the slot's state goes to [`Scheduler::cut_saves`].
+    pub(crate) row_cuts: Vec<(u64, u32, usize)>,
     /// Guessed rows the step checks, beyond one row a checked sequence; prefill chunks get the
     /// rest of the token budget and the logits rows.
     pub(crate) guessed: usize,
@@ -1122,6 +1132,7 @@ impl StepPlan {
         self.decode.retain(|&d| d != id);
         self.prefill.retain(|p| p.0 != id);
         self.row_snaps.retain(|r| r.0 != id);
+        self.row_cuts.retain(|r| r.0 != id);
     }
 }
 
@@ -1257,6 +1268,9 @@ pub(crate) struct Scheduler {
     /// (slot, request, tokens): states a [`Req::cut_save`] turn's step ended on at its own
     /// checkpoint, for the engine to copy to host memory ([`Self::keep_cut`]) before the next.
     pub(crate) cut_saves: Vec<(u32, u64, usize)>,
+    /// State slots a step's row snapshots of cut saves held ([`StepPlan::row_cuts`]), free again
+    /// once [`Self::cut_saves`] are copied out ([`Self::release_scratch`]).
+    scratch_slots: Vec<u32>,
     /// (new mark block, the mark block before it): the old checkpoint goes once the new one is
     /// saved, so a partial export never finds neither.
     pub(crate) retire: Vec<(u32, u32)>,
@@ -1471,6 +1485,7 @@ impl Scheduler {
             prefix: PrefixCache::default(),
             saves: Vec::new(),
             cut_saves: Vec::new(),
+            scratch_slots: Vec::new(),
             retire: Vec::new(),
             pin_mark: PIN_MARK,
             gave_way: Vec::new(),
@@ -3318,6 +3333,41 @@ impl Scheduler {
                 }
             }
         }
+        if self.row_snapshots {
+            // A kept turn's own cut save inside the chunk (its chunk ran past it only where a slot
+            // was free at planning): into a slot held for this step only, a free one, else a
+            // parked state's that moves to host memory (never a dropped one). Without either (a
+            // later start took the free slot) the checkpoint is missed and its next turn reads
+            // that history again.
+            let through: Vec<(u64, usize)> = (plan.prefill.iter())
+                .filter(|&&(id, start, len)| {
+                    let r = &self.reqs[&id];
+                    r.cut_save && r.save_by > start && r.save_by < start + len
+                })
+                .map(|&(id, start, _)| (id, start))
+                .collect();
+            for (id, start) in through {
+                let slot = match self.free_slots.pop() {
+                    Some(slot) => Some(slot),
+                    None => self.spill_parked_slot(plan),
+                };
+                let r = &self.reqs[&id];
+                if diagnostics() {
+                    eprintln!(
+                        "larch_cut_row,{},{},{}",
+                        r.session,
+                        r.save_by,
+                        slot.is_some()
+                    );
+                }
+                let Some(slot) = slot else { continue };
+                let live = r.state_slot.expect("a running sequence");
+                plan.row_snaps
+                    .push((id, live, (r.save_by - start - 1) as u32, slot));
+                plan.row_cuts.push((id, slot, r.save_by));
+                self.scratch_slots.push(slot);
+            }
+        }
         let starts = plan.decode.iter().map(|&id| (id, self.reqs[&id].seq.n_kv));
         let due: Vec<u64> = starts
             .chain(plan.prefill.iter().map(|&(id, start, _)| (id, start)))
@@ -3350,6 +3400,17 @@ impl Scheduler {
         if let Some(slot) = self.free_slots.pop() {
             return Some(slot);
         }
+        if let Some(slot) = self.spill_parked_slot(plan) {
+            return Some(slot);
+        }
+        let session = self.next_evicted(|p| p.state.is_some())?;
+        self.drop_parked(session, &mut plan.n_reclaimed)
+    }
+
+    /// A parked sequence's state slot, in eviction order, its state moved to host memory before
+    /// the step ([`StepPlan::spills`]) where [`Self::state_size`] is set and [`Self::spill_bytes`]
+    /// has room; None otherwise.
+    fn spill_parked_slot(&mut self, plan: &mut StepPlan) -> Option<u32> {
         let session = self.next_evicted(|p| p.state.is_some())?;
         if self.state_size > 0 && self.spill_room(&mut plan.n_reclaimed) {
             let p = self.parked.get_mut(&session).expect("parked");
@@ -3358,7 +3419,14 @@ impl Scheduler {
             plan.spills.push((slot, session));
             return Some(slot);
         }
-        self.drop_parked(session, &mut plan.n_reclaimed)
+        None
+    }
+
+    /// Frees the slots this step's cut saves held ([`Self::scratch_slots`]), once the engine has
+    /// copied [`Self::cut_saves`] out.
+    pub(crate) fn release_scratch(&mut self) {
+        let held = std::mem::take(&mut self.scratch_slots);
+        self.free_slots.extend(held);
     }
 
     /// The slot of the newest running snapshot, for a start that finds every other slot a running
@@ -4391,7 +4459,11 @@ impl Scheduler {
                 } else {
                     usize::MAX
                 })
-                .min(self.reqs[&id].to_snapshot(n_kv, self.row_snapshots));
+                .min(self.reqs[&id].to_snapshot(
+                    n_kv,
+                    self.row_snapshots,
+                    !self.free_slots.is_empty(),
+                ));
             // Another request shares (or is about to join) the step: it waits for one tile, not
             // an image. Zero: this one's image waits for the next step.
             let len = self.image_chunk(id, n_kv, len);
@@ -4753,7 +4825,16 @@ impl Scheduler {
             && by_end > reuse
             && self.free_slots.len() < 2 + pending;
         let save_by = if cut_save { by_end } else { save_by };
-        let cut_by = if r.parks_as() == 0 || cut_save {
+        // With row snapshots a cut save is a row of the chunk too ([`Self::snapshots`]).
+        // Only where a slot is free to hold it: else (one seat, every slot a session's) the chunk
+        // still ends there, so the checkpoint is never missed.
+        // Its start takes a free slot of its own unless it goes on in its parked state's.
+        let own = match parked {
+            Some(p) if !global && session_reuse > 0 && p.state.is_some() => 0,
+            _ => 1,
+        };
+        let row_cut = self.row_snapshots && self.free_slots.len() > own;
+        let cut_by = if r.parks_as() == 0 || (cut_save && !row_cut) {
             save_by
         } else {
             0
@@ -4937,6 +5018,10 @@ impl Scheduler {
         now: u64,
     ) {
         let sampled: Vec<_> = sampled.into_iter().collect();
+        // Cut saves taken by a row snapshot, for the engine to copy out with the others.
+        for &(id, slot, n) in &plan.row_cuts {
+            self.cut_saves.push((slot, id, n));
+        }
         // The board's free labels: every host draft of the step, checked or not, by what the step
         // committed of its request.
         let ids = plan.decode.iter().chain(plan.prefill.iter().map(|p| &p.0));

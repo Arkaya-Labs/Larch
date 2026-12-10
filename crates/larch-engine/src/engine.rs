@@ -4136,6 +4136,8 @@ impl Engine {
             }
             save_mark("cut", t0, t1);
         }
+        // The slots row snapshots of cut saves held for the step, copied out above.
+        self.sched.release_scratch();
         // In files, the checkpoints hold no host memory of their own: 2 GiB of them in host
         // memory, which no fit counts, swapped on the 24 GB M5 at 8 chats, and each one's new
         // buffer took 25-115 ms to find (G8/G9, 9 Dec).
@@ -13731,6 +13733,64 @@ mod tests {
             // way, so the two snapshots are the same state: the same answers to the bit.
             assert_eq!(row[0].0, cut[0].0);
             assert_eq!(row[1..], cut[1..]);
+        }
+
+        /// A turn short of a state slot for its snapshot saves its own checkpoint at the last block
+        /// before its history end (a cut save): as a row snapshot into a slot held for the step,
+        /// one step a turn fewer than with the chunk cut there, and the turns that go on from that
+        /// checkpoint answer the same from the same history.
+        #[test]
+        fn a_cut_save_row_snapshot_saves_a_step_and_answers_the_same() {
+            let turn = |prompt: Vec<u32>| Request {
+                session: 9,
+                keep_kv: true,
+                history_end: prompt.len() as u32 - 3,
+                ..Request::new(prompt, 4)
+            };
+            let run = |in_step: bool, slots: u32| {
+                let (mut e, h) =
+                    engine(Arch::Qwen35, 0, Box::<SuffixDrafter>::default(), 64, false);
+                // Two slots: a start leaves one free, short of a snapshot's margin (`cut_save`).
+                e.sched.set_state_slots(slots);
+                e.sched.row_snapshots = in_step;
+                let mut prompt: Vec<u32> = (1..=40).collect();
+                let (mut outs, mut cached) = (Vec::new(), Vec::new());
+                let start = e.step;
+                for k in 0..3u32 {
+                    let got = drive(&mut e, &[h.submit(turn(prompt.clone())).unwrap()]).remove(0);
+                    cached.push(got.usage.cached_tokens);
+                    outs.push((got.ids, got.logprobs));
+                    let new: Vec<u32> = (0..20).map(|i| 50 + (i + 7 * k) % 30).collect();
+                    prompt = [&prompt[..prompt.len() - 3], &new[..]].concat();
+                }
+                (outs, cached, e.step - start)
+            };
+            let (cut, cut_cached, cut_steps) = run(false, 2);
+            let (row, row_cached, row_steps) = run(true, 2);
+            assert_eq!(row_cached, cut_cached);
+            assert_eq!(
+                cut_cached,
+                [0, 37, 48],
+                "a snapshot, then a cut save at a block"
+            );
+            assert_eq!(row_steps + 3, cut_steps, "one prompt step a turn fewer");
+            // The same tokens. Each turn's prompt rows run in other chunk shapes here (one chunk,
+            // not two), so their KV rounds apart in f32 and the logprobs differ in the fourth
+            // digit; the row snapshot's state itself is the cut's to the bit (the test above).
+            for (r, c) in row.iter().zip(&cut) {
+                assert_eq!(r.0, c.0);
+                for (a, b) in r.1.iter().zip(&c.1) {
+                    assert!((a - b).abs() < 1e-2, "{r:?} {c:?}");
+                }
+            }
+            // One slot, the turn's own: no slot holds a row snapshot, so the chunk is cut as before
+            // and no checkpoint is missed.
+            let (one, one_cached, one_steps) = run(true, 1);
+            let (one_cut, one_cut_cached, one_cut_steps) = run(false, 1);
+            assert_eq!(
+                (one, one_cached, one_steps),
+                (one_cut, one_cut_cached, one_cut_steps)
+            );
         }
 
         /// A pinned document past the ring answers as cold while pinned, and after its release
