@@ -117,6 +117,9 @@ struct Fused {
     attn_in: bool,
     /// `fused_gdn`: the conv, delta rule, per-head norm and gate of a Gated DeltaNet layer.
     gdn: bool,
+    /// `moe` past [`MMVQ_SLICE_ROWS`] rows to `FUSED_ID_ROWS - 1` where the matrix tile takes them
+    /// ([`metal_matrix_rows`]), a shared expert then running as its ops ([`Transformer::moe_fusable`]).
+    moe_wide: bool,
 }
 const FUSED: Fused = Fused {
     moe: true,
@@ -125,6 +128,7 @@ const FUSED: Fused = Fused {
     proj_add: false,
     attn_in: true,
     gdn: false,
+    moe_wide: false,
 };
 /// Metal's fused entries on by default: attn_in, proj_add, gdn, moe_in and gdn_in, each the sequence's bytes
 /// (kernels/tests/fused.cpp) in fewer dispatches (attn_in drops the gated split's two selector gemms; proj_add the
@@ -150,6 +154,7 @@ const NO_FUSED: Fused = Fused {
     proj_add: false,
     attn_in: false,
     gdn: false,
+    moe_wide: false,
 };
 
 /// What the MoE block's inputs leave for its experts: the route's ids and weights, and the shared expert's down
@@ -207,9 +212,14 @@ fn fused_defaults(backend: Backend, arch_code: u32) -> Fused {
     match backend {
         Backend::Cuda if FUSED_DEFAULT_ARCHES.contains(&arch_code) => FUSED,
         // Metal's fused_moe_gate_up and fused_moe_down (the sequence's bytes, 4 dispatches fewer a MoE block at
-        // decode); LARCH_METAL_FUSED_MOE=0 runs the op sequence, for an A/B on the Mac.
+        // decode); LARCH_METAL_FUSED_MOE=0 runs the op sequence, for an A/B on the Mac. From 17 rows (a check step
+        // past 16 rows, 4 chats of 5 rows) the routed experts take them too: 12 dispatches of their sequence (gate's
+        // and up's grouping, gather and pass each, silu_mul, the down's grouping, gather, pass and reduce, the add)
+        // become 8 (6 where the down reuses the gate/up's grouping, LARCH_METAL_MOE_KEEP). LARCH_METAL_FUSED_MOE_WIDE=0
+        // keeps the sequence there.
         Backend::Metal => Fused {
             moe: !std::env::var("LARCH_METAL_FUSED_MOE").is_ok_and(|v| v == "0"),
+            moe_wide: !std::env::var("LARCH_METAL_FUSED_MOE_WIDE").is_ok_and(|v| v == "0"),
             ..METAL_FUSED
         },
         _ => NO_FUSED,
@@ -3865,12 +3875,17 @@ impl Transformer {
             Some((w, a, g)) => Some((w?, a, g)),
             None => None,
         };
-        let three = sd.as_ref().map(|(w, a, g)| [w, *a, *g]);
+        // Past mmvq's rows the shared expert's down runs as its ops first, the order the refused path adds in.
+        let wide = sh.is_some() && self.moe_wide(rows);
+        if let (true, Some(sh)) = (wide, &sh) {
+            self.shared_down_add(s, sh, x)?;
+        }
+        let three = sd.as_ref().filter(|_| !wide).map(|(w, a, g)| [w, *a, *g]);
         match self.fused_call(three.is_some(), || {
             ops::fused_moe_down(s, &down, &act, &ids, &weights, three, x)
         }) {
             Err(KError::Unsupported) => {
-                if let Some(sh) = &sh {
+                if let Some(sh) = sh.as_ref().filter(|_| !wide) {
                     self.shared_down_add(s, sh, x)?;
                 }
                 let t = Tensor::new(&self.sc.gate, 0, DType::F16, &[rows, d])?;
@@ -3921,9 +3936,17 @@ impl Transformer {
         ops::add(s, x, &y, x)
     }
 
+    /// Whether a MoE block at `rows` rows takes [`Fused::moe_wide`]: past mmvq's rows, on the matrix tile's.
+    fn moe_wide(&self, rows: i64) -> bool {
+        self.fused_on.moe_wide
+            && rows > MMVQ_SLICE_ROWS
+            && metal_matrix_rows(self.backend, self.arch_code, rows)
+    }
+
     /// Whether layer `layer`'s MoE block at `rows` rows takes [`Transformer::fused_moe`]: a resident layer, no
     /// adapters or router deltas, every projection on mmvq, room for the shared expert's activation in t (and
-    /// for its refused down's output in gate), and a store layer's picks in its slots.
+    /// for its refused down's output in gate), and a store layer's picks in its slots. Past mmvq's rows
+    /// ([`Transformer::moe_wide`]) the shared expert's projections take their own routes instead.
     fn moe_fusable(
         &self,
         layer: usize,
@@ -3931,8 +3954,16 @@ impl Transformer {
         shared: Option<&qwen35::Shared>,
         rows: i64,
     ) -> bool {
-        let shared_ok =
-            shared.is_none_or(|sh| self.shared_fits(sh, rows) && self.takes_mmvq(sh.down, rows));
+        let shared_ok = match self.moe_wide(rows) {
+            // fused_moe_down's shared mmvq takes 16 rows (larch.h): the shared expert runs as its ops beside it.
+            true => {
+                let d = i64::from(self.cfg.d_model);
+                self.gate_holds_d() && shared.is_none_or(|sh| sh.gate.shape[0] <= 2 * d)
+            }
+            false => {
+                shared.is_none_or(|sh| self.shared_fits(sh, rows) && self.takes_mmvq(sh.down, rows))
+            }
+        };
         self.fusing_moe(self.fused_on.moe)
             && !host
             && !self.check.get()
@@ -6023,6 +6054,21 @@ mod tests {
         }
         for backend in [Backend::Cpu, Backend::Hip] {
             assert!(!fused_defaults(backend, 120).moe, "{backend:?}");
+        }
+    }
+
+    /// The routed experts past 16 rows take the fused entries on Metal only: every other backend keeps the
+    /// sequence there (CUDA's fused entries run per pair, and its shared expert's mmvq stops at 16 rows).
+    #[test]
+    fn fused_moe_wide_is_metal_only() {
+        for arch in [75, 86, 89, 120] {
+            assert!(!fused_defaults(Backend::Cuda, arch).moe_wide, "sm_{arch}");
+        }
+        for backend in [Backend::Cpu, Backend::Hip] {
+            assert!(!fused_defaults(backend, 120).moe_wide, "{backend:?}");
+        }
+        if std::env::var_os("LARCH_METAL_FUSED_MOE_WIDE").is_none() {
+            assert!(fused_defaults(Backend::Metal, planes::APPLE10).moe_wide);
         }
     }
 
