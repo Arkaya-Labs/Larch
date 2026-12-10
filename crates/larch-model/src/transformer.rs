@@ -79,6 +79,28 @@ fn check_fold(backend: Backend) -> bool {
     std::env::var("LARCH_CHECK_FOLD").map_or(backend != Backend::Metal, |v| v != "0")
 }
 
+/// Whether a guessing load's checks on `backend` fold, so a hybrid without Qwen 4's n-gram conv takes no
+/// spare state ([`Transformer::check_bytes`]): [`check_fold`] and the backend has the tree ops (the CPU and
+/// Metal devices; `alloc_checks` probes them). The fit prices a load's spares by it before the load.
+pub fn checks_fold(backend: Backend) -> bool {
+    check_fold(backend) && matches!(backend, Backend::Cpu | Backend::Metal)
+}
+
+/// Whether a hybrid's unfolded checks queue their replays for one batched pass a step
+/// (`LARCH_GDN_BATCH_REPLAY=1`; unset or anything else, each `end_check` replays its own at once).
+// ponytail: off until a Mac A/B at 1/4/8 guessing chats shows the batched pass no slower; then on.
+fn batch_replays() -> bool {
+    std::env::var("LARCH_GDN_BATCH_REPLAY").is_ok_and(|v| v == "1")
+}
+
+/// Whether a folding load runs its checks' folds late, in the next step's Gated DeltaNet layers as Splash does
+/// (`LARCH_LATE_FOLD=1`; unset or anything else, at the step's end): see `States::late`.
+// ponytail: off until a Mac A/B at 8 guessing chats (G10b) shows the check step faster with it; then on where the
+// backend has the fold ops (larch.h ABI 14: the CPU and Metal devices).
+pub(crate) fn late_folds() -> bool {
+    std::env::var("LARCH_LATE_FOLD").is_ok_and(|v| v == "1")
+}
+
 /// The fused entries on by default (`LARCH_FUSED` unset): each at least 1.3x its op sequence at one row in
 /// kernels/tests/fused_bench.cu (CUDA graph replays, the hybrid MoE target's shapes), and those replacing a gemm only
 /// once all-mode 30-prompt parity shows no drift from the unfused path (mean KL against it under 0.002). moe_in gives
@@ -112,11 +134,21 @@ const FUSED: Fused = Fused {
     attn_in: true,
     gdn: false,
 };
-/// Metal's fused entries on by default: attn_in alone. It gives the sequence's bytes (kernels/tests/fused.cpp) and
-/// drops the gated split's two selector gemms. Metal also runs moe (opt-in, [`fused_defaults`]); the others answer
-/// UNSUPPORTED.
+/// Metal's fused entries on by default: attn_in, proj_add, gdn, moe_in and gdn_in, each the sequence's bytes
+/// (kernels/tests/fused.cpp) in fewer dispatches (attn_in drops the gated split's two selector gemms; proj_add the
+/// residual add, at 1 and 2 rows; gdn one of its four kernels; moe_in 4 of its 7 at a decode row, joining the router,
+/// the shared gate input and the shared gate, up and silu_mul in one kernel; gdn_in 3 of its 5, the four
+/// in-projections in one kernel), and moe ([`fused_defaults`]). The backend's own switches
+/// (LARCH_METAL_FUSED_PROJ_ADD=0, LARCH_METAL_FUSED_GDN=0, LARCH_METAL_FUSED_MOE_IN=0, LARCH_METAL_FUSED_GDN_IN=0)
+/// or `LARCH_FUSED=0` give the op sequences back, for an A/B on one build.
+// ponytail: proj_add, gdn, moe_in and gdn_in on by dispatch count alone (q36 decode, 1,103 dispatches a step against
+// Splash's 506); turn any off here if a Mac A/B at 1 and 4 chats shows it slower.
 const METAL_FUSED: Fused = Fused {
+    moe_in: true,
+    gdn_in: true,
     attn_in: true,
+    proj_add: true,
+    gdn: true,
     ..NO_FUSED
 };
 const NO_FUSED: Fused = Fused {
@@ -152,6 +184,22 @@ fn quant_gemm_device(backend: Backend, arch_code: u32, profiled: bool) -> bool {
     backend == Backend::Cuda && (arch_code == 120 || profiled)
 }
 
+/// The most rows a step's dense projection sends to Metal's quant_gemm, Splash's matrix tile (backend.mm
+/// `LARCH_METAL_QUANT_GEMM`), which Splash's selection runs every dense plan of a decode step of 3 to 128 rows on
+/// (eight chats' checks).
+const METAL_MATRIX_ROWS: i64 = 128;
+
+/// Whether a dense projection of `rows` rows tries Metal's quant_gemm first: past mmvq's [`MMVQ_SLICE_ROWS`], up to
+/// [`METAL_MATRIX_ROWS`], on Apple GPU family 10 (the tile's MPP kernels; older GPUs would refuse every call). There,
+/// dequant + gemm ran gemm_q_small: about 40 ms a q36 check step at 18 rows (M5, G4b, 8 Dec). A refusal (no tile for
+/// the format or the OS, `LARCH_METAL_QUANT_GEMM=0`) keeps dequant + gemm.
+pub(crate) fn metal_matrix_rows(backend: Backend, arch_code: u32, rows: i64) -> bool {
+    backend == Backend::Metal
+        && arch_code >= planes::APPLE10
+        && rows > MMVQ_SLICE_ROWS
+        && rows <= METAL_MATRIX_ROWS
+}
+
 /// The CUDA archs where the fused entries' defaults ([`FUSED`]) apply with `LARCH_FUSED` unset.
 // ponytail: measured on sm_120 (5070 Ti, 15 and 28 Nov 2026). sm_86 and sm_89 by judgment, 28 Nov 2026, not run: the
 // same 32-lane kernels, and llama.cpp b12723 fuses its own MoE gate/up mmvq on every CUDA arch (ggml-cuda.cu's
@@ -166,10 +214,10 @@ const FUSED_DEFAULT_ARCHES: [u32; 3] = [86, 89, 120];
 fn fused_defaults(backend: Backend, arch_code: u32) -> Fused {
     match backend {
         Backend::Cuda if FUSED_DEFAULT_ARCHES.contains(&arch_code) => FUSED,
-        // LARCH_METAL_FUSED_MOE=1: Metal's fused_moe_gate_up and fused_moe_down (the sequence's bytes, fewer
-        // dispatches), opt-in until a bench on the Mac shows the gain.
+        // Metal's fused_moe_gate_up and fused_moe_down (the sequence's bytes, 4 dispatches fewer a MoE block at
+        // decode); LARCH_METAL_FUSED_MOE=0 runs the op sequence, for an A/B on the Mac.
         Backend::Metal => Fused {
-            moe: std::env::var("LARCH_METAL_FUSED_MOE").is_ok_and(|v| v == "1"),
+            moe: !std::env::var("LARCH_METAL_FUSED_MOE").is_ok_and(|v| v == "0"),
             ..METAL_FUSED
         },
         _ => NO_FUSED,
@@ -1137,6 +1185,11 @@ pub struct Transformer {
     /// A hybrid's checks fold where the backend can ([`check_fold`];
     /// [`Transformer::set_check_fold`]).
     fold_checks: bool,
+    /// A hybrid's unfolded checks queue their replays for one pass a step ([`batch_replays`];
+    /// [`Transformer::set_batch_replays`]).
+    batch_replays: bool,
+    /// A folding hybrid runs its folds in the next step ([`late_folds`]; [`Transformer::set_late_folds`]).
+    late_folds: bool,
     /// Rows a check step's mmvq_id takes at a time on this device ([`ID_ROWS`], [`METAL_ID_ROWS`]).
     id_rows: i64,
     /// A check step's own kernels ran once on this backend ([`Transformer::probe_check`]).
@@ -1994,15 +2047,26 @@ impl Transformer {
             .max()
             .map_or(len, |e| e.min(len));
         // Routed experts the upload rewrites into planes for Metal's planes expert kernels
-        // ([`planes::wanted`]: on by default for qwen35moe on Apple GPU family 10): a whole-resident load only (no host experts,
-        // expert tables, SSD expert store, host embedding or mixed layer), so each is one span of `gpu`, and never with
-        // exact checks, whose rows the planes kernels do not keep apart; there, and on a device
-        // without the planes kernels, the load stays native. The same bytes as the map plus one
-        // staging chunk; only tensors the upload copies whole.
-        let planes_spans: Vec<planes::Span> = match planes::wanted(&props, cfg.arch) {
+        // ([`planes::wanted`]: on by default for qwen35moe on Apple GPU family 10), and with them dense projections for
+        // its dense planes kernels ([`planes::dense_wanted`], unless LARCH_METAL_DENSE_PLANES=0): a whole-resident
+        // load only (no host experts, expert tables, SSD expert store, host embedding or mixed layer), so each is one
+        // span of `gpu`, and never with exact checks, whose rows the planes kernels do not keep apart; there, and on
+        // a device without the planes kernels, the load stays native. The same bytes as the map plus one staging
+        // chunk; only tensors the upload copies whole.
+        let want_experts = planes::wanted(&props, cfg.arch);
+        let want_dense = planes::dense_wanted(&props, cfg.arch);
+        let native = |why: &str| {
+            if want_experts {
+                planes::native(why);
+            }
+            if want_dense {
+                planes::dense_native(why);
+            }
+        };
+        let planes_spans: Vec<planes::Span> = match want_experts {
             false => Vec::new(),
             true if device_backend != Backend::Metal => {
-                planes::native("not_metal");
+                native("not_metal");
                 Vec::new()
             }
             // ponytail: planes and the SSD expert store do not meet: a store layer's experts leave the
@@ -2014,24 +2078,33 @@ impl Transformer {
                 && !host_embed
                 && cold.iter().all(Option::is_none)) =>
             {
-                planes::native("not_whole_resident");
+                native("not_whole_resident");
                 Vec::new()
             }
             true if crate::exact_checks(device_backend) => {
-                planes::native("exact_checks");
+                native("exact_checks");
                 Vec::new()
             }
             true if !planes::runs(dev, s).map_err(backend)? => {
-                planes::native("unsupported");
+                native("unsupported");
                 Vec::new()
             }
-            true => (g.tensors.iter())
-                .filter(|t| t.offset + t.bytes <= end.saturating_sub(g.data_offset))
-                .filter_map(|t| {
-                    let native = gguf::dtype(t.ggml_type).ok()?;
-                    planes::span(&t.name, native, &t.dims, t.offset, t.bytes)
-                })
-                .collect(),
+            true => {
+                let dense = want_dense && planes::dense_runs(dev, s).map_err(backend)?;
+                if want_dense && !dense {
+                    planes::dense_native("unsupported");
+                }
+                (g.tensors.iter())
+                    .filter(|t| t.offset + t.bytes <= end.saturating_sub(g.data_offset))
+                    .filter_map(|t| {
+                        let native = gguf::dtype(t.ggml_type).ok()?;
+                        let (name, dims, off, bytes) = (&t.name, &t.dims, t.offset, t.bytes);
+                        (planes::span(name, native, dims, off, bytes)).or_else(|| {
+                            dense.then(|| planes::dense_span(name, native, dims, off, bytes))?
+                        })
+                    })
+                    .collect()
+            }
         };
         // A host embedding's table, by file offset: a mapped load wraps around it and gathers each
         // step's rows from the map, so the GPU's working set leaves it out as llama.cpp's does.
@@ -3000,6 +3073,8 @@ impl Transformer {
             check: std::cell::Cell::new(false),
             exact_checks: crate::exact_checks(props.backend),
             fold_checks: check_fold(props.backend),
+            batch_replays: batch_replays(),
+            late_folds: late_folds(),
             id_rows: match props.backend {
                 Backend::Metal => METAL_ID_ROWS,
                 _ => ID_ROWS,
@@ -3345,8 +3420,9 @@ impl Transformer {
             .then(|| quant_i8_route(w, rows, units, self.arch_code, card))
             .flatten();
         let profiled = card.contains(&Route::QuantGemm);
-        let quant_gemm = quant_gemm_device(self.backend, self.arch_code, profiled)
-            && use_quant_gemm(w, rows, units);
+        let quant_gemm = (quant_gemm_device(self.backend, self.arch_code, profiled)
+            && use_quant_gemm(w, rows, units))
+            || metal_matrix_rows(self.backend, self.arch_code, rows);
         (i8, quant_gemm)
     }
 
@@ -4525,7 +4601,9 @@ impl Model for Transformer {
         st.map(qwen35::States::spares_free)
     }
 
-    fn begin_check(&mut self, _s: &Stream, slot: u32, rows: u32) -> Result<(), KError> {
+    fn begin_check(&mut self, s: &Stream, slot: u32, rows: u32) -> Result<(), KError> {
+        // The last step's queued replays free spares this check may take.
+        self.settle_step(s)?;
         self.check_begin(slot, rows)
     }
 
@@ -4537,13 +4615,18 @@ impl Model for Transformer {
         self.states.as_ref().is_some_and(qwen35::States::folds)
     }
 
-    fn begin_tree_check(&mut self, _s: &Stream, slot: u32, parents: &[i32]) -> Result<(), KError> {
+    fn begin_tree_check(&mut self, s: &Stream, slot: u32, parents: &[i32]) -> Result<(), KError> {
         let rows = u32::try_from(parents.len()).map_err(|_| KError::InvalidArg)?;
+        self.settle_step(s)?;
         self.tree_check_begin(slot, rows, parents.to_vec())
     }
 
     fn end_tree_check(&mut self, s: &Stream, slot: u32, path: &[u32]) -> Result<(), KError> {
         self.check_end_path(s, slot, path)
+    }
+
+    fn settle_checks(&mut self, s: &Stream) -> Result<(), KError> {
+        self.settle_step(s)
     }
 
     fn route_table(&mut self, s: &Stream, slots: &[i32], lens: &[i32]) -> Result<(), KError> {
@@ -6163,6 +6246,32 @@ mod tests {
     /// Every measured sm_120 point of m1, m5 and m8 (70 SMs): the rows each projection routes and
     /// the measured rows it leaves on mmvq or dequant + gemm; and the model shapes never measured
     /// stay off the direct path at any row.
+    /// Metal's matrix tile takes a step's dense projections past mmvq's 16 rows to 128, on Apple GPU family 10 only;
+    /// no other backend, and mmvq's own rows keep mmvq (and the fused entries' routes).
+    #[test]
+    fn metal_matrix_rows_take_17_to_128_rows_on_apple10() {
+        for rows in [17, 18, 33, 64, 65, 100, 128] {
+            assert!(
+                metal_matrix_rows(Backend::Metal, planes::APPLE10, rows),
+                "{rows}"
+            );
+        }
+        for rows in [1, 2, 8, 16, 129, 512] {
+            assert!(
+                !metal_matrix_rows(Backend::Metal, planes::APPLE10, rows),
+                "{rows}"
+            );
+        }
+        for (backend, arch) in [
+            (Backend::Metal, 1009),
+            (Backend::Cuda, 120),
+            (Backend::Cpu, 0),
+            (Backend::Hip, 1100),
+        ] {
+            assert!(!metal_matrix_rows(backend, arch, 32), "{backend:?} {arch}");
+        }
+    }
+
     #[test]
     fn direct_quant_routes_follow_measured_sm120_points() {
         for backend in [Backend::Cuda, Backend::Cpu, Backend::Metal, Backend::Hip] {

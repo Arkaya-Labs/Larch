@@ -173,6 +173,10 @@ if(LARCH_BUILD_TESTS)
   add_test(NAME metal_planes_moe_ops COMMAND "${CMAKE_COMMAND}" -E env "LARCH_METAL_EXPERT_PLANES=1" "MTL_DEBUG_LAYER=1"
     "MTL_SHADER_VALIDATION=1" "$<TARGET_FILE:planes_moe>")
   set_tests_properties(metal_planes_moe_ops PROPERTIES SKIP_RETURN_CODE 77)
+  # planes_dense (LARCH_METAL_DENSE_PLANES's dense projections against the CPU reference) under the same layers.
+  add_test(NAME metal_planes_dense_ops COMMAND "${CMAKE_COMMAND}" -E env "LARCH_METAL_DENSE_PLANES=1" "MTL_DEBUG_LAYER=1"
+    "MTL_SHADER_VALIDATION=1" "$<TARGET_FILE:planes_dense>")
+  set_tests_properties(metal_planes_dense_ops PROPERTIES SKIP_RETURN_CODE 77)
   # planes_moe on LARCH_METAL_PL_TILE_ROWS's forced tiles: 8 rows at every call (the rule before) and 64 (an M5 Pro's
   # long prompt chunks', which the rule picks nowhere else). Its default run takes 32-row tiles at 8 and 200 rows (16
   # experts) and 16 at 16 rows.
@@ -181,6 +185,13 @@ if(LARCH_BUILD_TESTS)
       "LARCH_METAL_PL_TILE_ROWS=${tile_rows}" "$<TARGET_FILE:planes_moe>")
     set_tests_properties(metal_planes_moe_tile${tile_rows} PROPERTIES SKIP_RETURN_CODE 77)
   endforeach()
+  # ops on Splash's prefill tile (LARCH_METAL_PREFILL_TILE, off by default) under shader validation.
+  add_test(NAME ops_splash_prefill COMMAND "${CMAKE_COMMAND}" -E env "LARCH_METAL_PREFILL_TILE=1"
+    "MTL_SHADER_VALIDATION=1" "$<TARGET_FILE:ops>")
+  # ops on vv_gdn_chunk (LARCH_METAL_GDN_SCAN=0; Splash's scan runs by default) and the row-parallel conv
+  # (LARCH_METAL_GDN_CONV_ROWS=1, off by default), under shader validation.
+  add_test(NAME ops_gdn_chunk COMMAND "${CMAKE_COMMAND}" -E env "LARCH_METAL_GDN_SCAN=0" "LARCH_METAL_GDN_CONV_ROWS=1"
+    "MTL_SHADER_VALIDATION=1" "$<TARGET_FILE:ops>")
 
   # Separate directory scopes deliberately retain the existing exact test name, so CI's Metal exclusion
   # continues to cover all four GPU comparisons while each forced process receives its real environment.
@@ -193,5 +204,16 @@ if(LARCH_BUILD_TESTS)
   unset(LARCH_METAL_SIMD_KERNELS_TEST_VALUE)
   set(LARCH_METAL_TENSOR_TEST_VALUE 1)
   add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/src/metal" "${CMAKE_CURRENT_BINARY_DIR}/metal-compare-tensor")
+  # The deferred dequant's gemm on Splash's prefill tile.
+  set(LARCH_METAL_SPLASH_PREFILL_TEST_VALUE 1)
+  add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/src/metal" "${CMAKE_CURRENT_BINARY_DIR}/metal-compare-splash-prefill")
+  unset(LARCH_METAL_SPLASH_PREFILL_TEST_VALUE)
+  # gdn's prefill cases on vv_gdn_chunk (LARCH_METAL_GDN_SCAN=0) and gdn_conv's on the row-parallel kernels
+  # (LARCH_METAL_GDN_CONV_ROWS=1); the other directories run the defaults, Splash's scan and vv_gdn_conv.
+  set(LARCH_METAL_GDN_SCAN_TEST_VALUE 0)
+  set(LARCH_METAL_GDN_CONV_ROWS_TEST_VALUE 1)
+  add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/src/metal" "${CMAKE_CURRENT_BINARY_DIR}/metal-compare-gdn-chunk")
+  unset(LARCH_METAL_GDN_CONV_ROWS_TEST_VALUE)
+  unset(LARCH_METAL_GDN_SCAN_TEST_VALUE)
   unset(LARCH_METAL_TENSOR_TEST_VALUE)
 endif()

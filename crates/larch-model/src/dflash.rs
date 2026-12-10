@@ -28,13 +28,14 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use larch_kernels::{Buffer, DType, Device, KError, KvPool, SampleParams, Stream, Tensor, ops};
 use larch_records::LoadError;
 
 use crate::gguf::{self, Gguf, Value, code};
 use crate::odds::{Acceptance, RowOdds, logit};
-use crate::transformer::{backend, fit_err, flat};
+use crate::transformer::{backend, fit_err, flat, metal_matrix_rows};
 use crate::vision::f16_value;
 
 /// Rows per op: mmvq's limit, and the longest block.
@@ -53,6 +54,7 @@ struct W {
     ndim: usize,
 }
 
+#[derive(Clone)]
 struct Layer {
     attn_norm: W,
     wq: W,
@@ -67,13 +69,58 @@ struct Layer {
     down: W,
     /// Causal over [`DraftShape`]'s window, else the whole context and block.
     sliding: bool,
+    /// LARCH_DRAFT_FUSE's views over weights a load lays out back to back
+    /// ([`DflashDrafter::fuse_layout`]): q, k and v as one `[qd + 2 kvd, d]` projection, k and v as
+    /// one `[2 kvd, d]` (the context's), gate and up as one `[2 ffn, d]`, as Splash fuses its draft's
+    /// QKV, context K/V and gate/up projections. None in the file's own layout.
+    qkv: Option<W>,
+    kv: Option<W>,
+    gate_up: Option<W>,
+}
+
+/// The K and V pages of one or more draft caches ([`DflashDrafter::caches`]), cache i's `pages`
+/// from page `i * pages`, so one larch_attn call can read every cache's block (a pool a call), as
+/// Splash's draft attention takes every lane in one dispatch; and room for such a call's tables.
+struct DraftStore {
+    k: Buffer,
+    v: Buffer,
+    /// All its caches' pages.
+    pages: u32,
+    /// i32 `[caches, cache pages]`: a pass's span tables, one row an ask (its cache's pages).
+    spans: Buffer,
+    /// i32 `[caches, window pages]`: a pass's sliding layers' span tables, one row an ask.
+    windows: Buffer,
+}
+
+/// A pass's caches' stores, each locked once: caches of one store share its lock, and a pass
+/// holds it while it builds and runs its calls. The lock only lets the caches share the store's
+/// buffers and still move to the engine's thread (a [`Buffer`] is Send, not Sync); one thread
+/// drafts, so nothing waits on it.
+type Held<'a> = Vec<(&'a Arc<Mutex<DraftStore>>, MutexGuard<'a, DraftStore>)>;
+
+/// [`Held`] for `caches`, whose stores no other [`Held`] of this thread holds.
+fn hold<'a>(caches: impl IntoIterator<Item = &'a DraftCache>) -> Held<'a> {
+    let mut held: Held<'a> = Vec::new();
+    for c in caches {
+        if !held.iter().any(|(st, _)| Arc::ptr_eq(st, &c.store)) {
+            // A pass that panicked left at most K/V rows past its caches' lengths, which the
+            // next observe overwrites.
+            held.push((
+                &c.store,
+                c.store.lock().unwrap_or_else(PoisonError::into_inner),
+            ));
+        }
+    }
+    held
 }
 
 /// One sequence's draft context: K and V of every observed position in every draft layer.
 pub struct DraftCache {
-    k: Buffer,
-    v: Buffer,
-    /// i32 `[ROWS, pages]`: page i is block i, in one row per block row (attn_decode's table).
+    store: Arc<Mutex<DraftStore>>,
+    /// Its first page in the store.
+    base: u32,
+    /// i32 `[ROWS, pages]`: page i is the store's page `base + i`, in one row per block row
+    /// (attn_decode's table).
     table: Buffer,
     pages: u32,
     len: u32,
@@ -173,6 +220,7 @@ struct Scratch {
 
 /// A drafter GGUF's layout and weights' places, checked against its header: what a load's plan
 /// counts before it loads ([`DraftShape::read`]).
+#[derive(Clone)]
 pub struct DraftShape {
     d: i64,
     heads: i64,
@@ -199,6 +247,7 @@ pub struct DraftShape {
 }
 
 /// What a DFlash2 draft adds to a DFlash one.
+#[derive(Clone)]
 struct V2Shape {
     /// Each layer's attention and FFN conv: its base taps (f32 `[4 * d]`: stage, tap, channel)
     /// and dynamic projection (`[4 * d / group, d]`).
@@ -402,6 +451,9 @@ fn open(path: &Path) -> Result<(BufReader<File>, DraftShape), LoadError> {
                 up: find(&n("ffn_up.weight"), &[ffn, d])?,
                 down: find(&n("ffn_down.weight"), &[d, ffn])?,
                 sliding: windows.get(i as usize).is_some_and(|&w| w > 0),
+                qkv: None,
+                kv: None,
+                gate_up: None,
             })
         })
         .collect::<Result<Vec<_>, LoadError>>()?;
@@ -521,6 +573,170 @@ fn window_pages(window: u32) -> u32 {
     (window + PAGE - 1).div_ceil(PAGE) + 1
 }
 
+/// Where LARCH_DRAFT_FUSE starts a run of weights on the device: the matrix tile's 16-byte loads.
+const FUSE_ALIGN: u64 = 32;
+
+/// Each weight's (file place relative to the data, device place, bytes) in a fused layout.
+type Moves = Vec<(u64, u64, u64)>;
+
+/// Moves `w` to `*at` (first aligned to [`FUSE_ALIGN`] where `align`), recording its (file place,
+/// device place, bytes) in `moves`; None past u64.
+fn place(w: &mut W, align: bool, at: &mut u64, moves: &mut Moves) -> Option<()> {
+    let n =
+        (w.shape[..w.ndim].iter()).try_fold(1u64, |n, &d| n.checked_mul(u64::try_from(d).ok()?))?;
+    let bytes = w.dtype.checked_bytes(n)?;
+    if align {
+        *at = at.checked_next_multiple_of(FUSE_ALIGN)?;
+    }
+    moves.push((w.off, *at, bytes));
+    w.off = *at;
+    *at = at.checked_add(bytes)?;
+    Some(())
+}
+
+/// LARCH_DRAFT_FUSE: `sh` with its weights laid out again on the device so that each layer's q, k
+/// and v projections lie back to back (one `[qd + 2 kvd, d]` projection, and k and v one `[2 kvd,
+/// d]`), and its gate and up (one `[2 ffn, d]`), as Splash's draft keeps a fused QKV, its context's
+/// K/V rows of it, and a gate/up pair; with the moves of each weight (file place relative to the
+/// data, device place, bytes). None where a layout would not fit the bytes the plan counted
+/// (`data`): the file's own layout runs. Every weight the device holds moves once, so the device
+/// bytes are the file's at most.
+fn fuse_layout(sh: &DraftShape) -> Option<(DraftShape, Moves)> {
+    let mut sh = sh.clone();
+    let (d, ffn, qd, kvd) = (
+        sh.d,
+        sh.ffn,
+        sh.heads * sh.head_dim,
+        sh.kv_heads * sh.head_dim,
+    );
+    let (mut at, mut moves) = (0u64, Vec::new());
+    for l in &mut sh.layers {
+        let qkv = l.wq.dtype == l.wk.dtype && l.wk.dtype == l.wv.dtype;
+        place(&mut l.wq, true, &mut at, &mut moves)?;
+        place(&mut l.wk, !qkv, &mut at, &mut moves)?;
+        place(&mut l.wv, !qkv, &mut at, &mut moves)?;
+        let gate_up = l.gate.dtype == l.up.dtype;
+        place(&mut l.gate, true, &mut at, &mut moves)?;
+        place(&mut l.up, !gate_up, &mut at, &mut moves)?;
+        let fused = |w: &W, rows: i64| W {
+            off: w.off,
+            dtype: w.dtype,
+            shape: [rows, d],
+            ndim: 2,
+        };
+        l.qkv = qkv.then(|| fused(&l.wq, qd + 2 * kvd));
+        l.kv = qkv.then(|| fused(&l.wk, 2 * kvd));
+        l.gate_up = gate_up.then(|| fused(&l.gate, 2 * ffn));
+        for w in [
+            &mut l.attn_norm,
+            &mut l.wo,
+            &mut l.q_norm,
+            &mut l.k_norm,
+            &mut l.ffn_norm,
+            &mut l.down,
+        ] {
+            place(w, true, &mut at, &mut moves)?;
+        }
+    }
+    for w in [&mut sh.fc, &mut sh.hidden_norm, &mut sh.out_norm] {
+        place(w, true, &mut at, &mut moves)?;
+    }
+    if let Some(v) = &mut sh.v2 {
+        for [(b0, p0), (b1, p1)] in &mut v.convs {
+            for w in [b0, p0, b1, p1] {
+                place(w, true, &mut at, &mut moves)?;
+            }
+        }
+        place(&mut v.selector, true, &mut at, &mut moves)?;
+        if let Some(m) = &mut v.mask {
+            place(m, true, &mut at, &mut moves)?;
+        }
+    }
+    // Every move reads inside the device's part of the file.
+    let inside =
+        |&(from, _, bytes): &(u64, u64, u64)| from.checked_add(bytes).is_some_and(|e| e <= sh.data);
+    (at <= sh.data && moves.iter().all(inside)).then_some((sh, moves))
+}
+
+/// `sh` (a [`fuse_layout`]'s) with the projections the dense planes kernels take as planes
+/// (LARCH_DRAFT_PLANES), and their spans by device place for the upload to repack: each layer's
+/// q, k, v, output, gate, up and down, `fc`, and DFlash2's dynamic-conv projections and selector,
+/// where a matrix of a format with planes, its rows whole 64-row tiles and its inputs whole
+/// 256s (as [`crate::planes::converts_dense`] takes the target's). A fused group (q, k and v, and
+/// gate and up) converts all or none, as its views read one dtype. Every projection the passes
+/// read goes through `mm` or `mmvq`, both of which take planes. None past u64.
+fn to_planes(sh: &DraftShape) -> Option<(DraftShape, Vec<crate::planes::Span>)> {
+    use crate::planes::{Span, TILE_ROWS, planes};
+    let takes = |w: &W| {
+        w.ndim == 2
+            && planes(w.dtype).is_some()
+            && w.shape[0] > 0
+            && (w.shape[0] as u64).is_multiple_of(TILE_ROWS)
+            && (w.shape[1] as u64).is_multiple_of(256)
+    };
+    let convert = |w: &mut W, spans: &mut Vec<Span>| -> Option<()> {
+        let (rows, k) = (
+            u64::try_from(w.shape[0]).ok()?,
+            u64::try_from(w.shape[1]).ok()?,
+        );
+        let tile = w.dtype.checked_bytes(k)?.checked_mul(TILE_ROWS)?;
+        let bytes = tile.checked_mul(rows / TILE_ROWS)?;
+        spans.push(Span {
+            off: w.off,
+            bytes,
+            tile,
+            native: w.dtype,
+            k,
+        });
+        w.dtype = planes(w.dtype)?;
+        Some(())
+    };
+    let (mut sh, mut spans) = (sh.clone(), Vec::new());
+    for l in &mut sh.layers {
+        if l.qkv.is_none() || [l.wq, l.wk, l.wv].iter().all(takes) {
+            for w in [&mut l.wq, &mut l.wk, &mut l.wv] {
+                if takes(w) {
+                    convert(w, &mut spans)?;
+                }
+            }
+        }
+        if l.gate_up.is_none() || [l.gate, l.up].iter().all(takes) {
+            for w in [&mut l.gate, &mut l.up] {
+                if takes(w) {
+                    convert(w, &mut spans)?;
+                }
+            }
+        }
+        for w in [&mut l.wo, &mut l.down] {
+            if takes(w) {
+                convert(w, &mut spans)?;
+            }
+        }
+        let (q, k, g) = (l.wq.dtype, l.wk.dtype, l.gate.dtype);
+        for (view, dtype) in [(&mut l.qkv, q), (&mut l.kv, k), (&mut l.gate_up, g)] {
+            if let Some(v) = view {
+                v.dtype = dtype;
+            }
+        }
+    }
+    if takes(&sh.fc) {
+        convert(&mut sh.fc, &mut spans)?;
+    }
+    if let Some(v) = &mut sh.v2 {
+        for [(_, a), (_, f)] in &mut v.convs {
+            for w in [a, f] {
+                if takes(w) {
+                    convert(w, &mut spans)?;
+                }
+            }
+        }
+        if takes(&v.selector) {
+            convert(&mut v.selector, &mut spans)?;
+        }
+    }
+    Some((sh, spans))
+}
+
 impl Scratch {
     /// Each buffer's bytes, in field order.
     fn sizes(sh: &DraftShape, rows: i64) -> [u64; 21] {
@@ -528,22 +744,26 @@ impl Scratch {
         let (qd, kvd) = (sh.heads * sh.head_dim, sh.kv_heads * sh.head_dim);
         let buf = |t: DType, cols: i64| t.bytes((rows * cols) as u64);
         let (f16, f32) = (DType::F16, DType::F32);
+        let rank = sh.v2.as_ref().map_or(0, |v| v.rank);
         [
             buf(f32, d),
             buf(f16, d),
-            buf(f16, qd),
+            // q, or LARCH_DRAFT_FUSE's q, k and v (and the context's k and v) side by side.
+            buf(f16, qd + 2 * kvd),
             buf(f16, kvd),
             buf(f16, kvd),
             buf(f16, qd),
             buf(f16, d),
-            buf(f16, ffn),
+            // gate, or LARCH_DRAFT_FUSE's gate and up side by side.
+            buf(f16, 2 * ffn),
             buf(f16, ffn),
             buf(f16, ffn),
             buf(f32, taps * d),
             buf(f16, taps * d),
             buf(f32, d),
             buf(f32, sh.vocab),
-            buf(f32, 129),
+            // sample_prep's values, ids and LSE, then LARCH_DRAFT_ONE_SYNC's selector rows.
+            buf(f32, 129 + rank),
             buf(DType::I32, taps + 8),
             f32.bytes((taps * d) as u64),
             buf(DType::I32, i64::from(window_pages(sh.window))),
@@ -566,6 +786,8 @@ pub struct DflashDrafter {
     /// The backend refused a block's `larch_attn` span (a window or a mask): its rows attend as
     /// decode rows from then on.
     rows_attend: AtomicBool,
+    /// The backend refused `fused_attn_in` (LARCH_DRAFT_ATTN_IN): the five ops run from then on.
+    attn_in_refused: AtomicBool,
 }
 
 /// Rows of `blocks` blocks' activations, one block at least.
@@ -601,7 +823,7 @@ impl DflashDrafter {
         s: &Stream,
         blocks: u32,
     ) -> Result<DflashDrafter, LoadError> {
-        let (mut f, sh) = open(path)?;
+        let (mut f, mut sh) = open(path)?;
         let cap = rows_for(blocks);
         let data = sh.data;
 
@@ -609,13 +831,54 @@ impl DflashDrafter {
         // load time or its second copy in host memory shows.
         let alloc = |b: u64| Buffer::alloc(dev, b.max(1)).map_err(|e| fit_err(dev, b, e));
         let weights = alloc(data)?;
-        f.seek(SeekFrom::Start(sh.data_offset))
-            .map_err(|_| LoadError::Io)?;
-        let mut staging = vec![0u8; CHUNK.min(data as usize)];
-        for at in (0..data).step_by(CHUNK) {
-            let c = &mut staging[..CHUNK.min((data - at) as usize)];
-            f.read_exact(c).map_err(|_| LoadError::Io)?;
-            s.upload(&weights, at, c).map_err(backend)?;
+        let fused = match draft_fuse() {
+            true => fuse_layout(&sh),
+            false => None,
+        };
+        match fused {
+            // Each weight from its place in the file to its place in the fused layout, a planes
+            // projection's (LARCH_DRAFT_PLANES) rewritten on the way.
+            Some((laid, mut moves)) => {
+                sh = laid;
+                let mut spans = Vec::new();
+                let props = dev.props().map_err(backend)?;
+                // Metal on Apple GPU family 10 only, as the target's planes: no other backend has the kernels.
+                if draft_planes()
+                    && props.backend == larch_kernels::Backend::Metal
+                    && props.arch_code >= crate::planes::APPLE10
+                    && !crate::exact_checks(props.backend)
+                    && crate::planes::dense_runs(dev, s).map_err(backend)?
+                    && let Some((planes, at)) = to_planes(&sh)
+                {
+                    (sh, spans) = (planes, at);
+                }
+                moves.sort_unstable_by_key(|m| m.0);
+                let most = moves.iter().map(|m| m.2).max().unwrap_or(0);
+                let mut staging = vec![0u8; most as usize];
+                for (from, to, bytes) in moves {
+                    let c = &mut staging[..bytes as usize];
+                    f.seek(SeekFrom::Start(sh.data_offset + from))
+                        .and_then(|_| f.read_exact(c))
+                        .map_err(|_| LoadError::Io)?;
+                    if let Some(p) = spans.iter().find(|p| p.off == to) {
+                        if p.bytes != bytes {
+                            return Err(LoadError::BadGguf(code::TENSOR, sh.data_offset + from));
+                        }
+                        crate::planes::repack_threads(p, c).map_err(backend)?;
+                    }
+                    s.upload(&weights, to, c).map_err(backend)?;
+                }
+            }
+            None => {
+                f.seek(SeekFrom::Start(sh.data_offset))
+                    .map_err(|_| LoadError::Io)?;
+                let mut staging = vec![0u8; CHUNK.min(data as usize)];
+                for at in (0..data).step_by(CHUNK) {
+                    let c = &mut staging[..CHUNK.min((data - at) as usize)];
+                    f.read_exact(c).map_err(|_| LoadError::Io)?;
+                    s.upload(&weights, at, c).map_err(backend)?;
+                }
+            }
         }
 
         let [
@@ -691,6 +954,7 @@ impl DflashDrafter {
             v2,
             cap,
             rows_attend: AtomicBool::new(false),
+            attn_in_refused: AtomicBool::new(false),
         })
     }
 
@@ -735,52 +999,91 @@ impl DflashDrafter {
         s: &Stream,
         max_positions: u32,
     ) -> Result<DraftCache, KError> {
+        let mut one = self.caches(dev, s, max_positions, 1)?;
+        one.pop().ok_or(KError::InvalidArg)
+    }
+
+    /// `n` empty caches for up to `max_positions` observed positions each, their pages in one store,
+    /// so a pass that drafts several of them attends over all their blocks in one call a layer (as
+    /// the same bytes in `n` caches of their own; `InvalidArg` for none).
+    pub fn caches(
+        &self,
+        dev: &Device,
+        s: &Stream,
+        max_positions: u32,
+        n: u32,
+    ) -> Result<Vec<DraftCache>, KError> {
         max_positions
             .checked_add(self.sh.block)
             .ok_or(KError::InvalidArg)?;
+        if n == 0 {
+            return Err(KError::InvalidArg);
+        }
         let (pages, ring) = (self.sh.cache_pages(max_positions), self.sh.ring());
-        let bytes = self.sh.cache_bytes_per_position() / 2 * u64::from(pages * PAGE);
-        let ctx_slots = if ring { self.sh.ctx_slots() } else { 0 };
-        let ctx = match ring {
-            true => Some(Buffer::alloc(dev, self.sh.context_bytes())?),
-            false => None,
-        };
-        let table = Buffer::alloc(dev, 4 * ROWS as u64 * u64::from(pages))?;
-        let ids: Vec<i32> = (0..ROWS).flat_map(|_| 0..pages as i32).collect();
-        s.upload(&table, 0, &ids)?;
-        Ok(DraftCache {
+        let all = pages.checked_mul(n).ok_or(KError::InvalidArg)?;
+        let bytes = self.sh.cache_bytes_per_position() / 2 * u64::from(all) * u64::from(PAGE);
+        let cols = window_pages(self.sh.window).min(pages);
+        let store = Arc::new(Mutex::new(DraftStore {
             k: Buffer::alloc(dev, bytes)?,
             v: Buffer::alloc(dev, bytes)?,
-            table,
-            pages,
-            len: 0,
-            ring,
-            // What a ring keeps past its window and the block a propose writes after it.
-            max_cut: match ring {
-                true => (pages * PAGE).saturating_sub(self.sh.window + 2 * self.sh.block + PAGE),
-                false => u32::MAX,
-            },
-            ctx,
-            ctx_slots,
-            rebuild: None,
-        })
+            pages: all,
+            spans: Buffer::alloc(dev, 4 * u64::from(n) * u64::from(pages))?,
+            windows: Buffer::alloc(dev, 4 * u64::from(n) * u64::from(cols.max(1)))?,
+        }));
+        let ctx_slots = if ring { self.sh.ctx_slots() } else { 0 };
+        (0..n)
+            .map(|i| {
+                let base = i * pages;
+                let ctx = match ring {
+                    true => Some(Buffer::alloc(dev, self.sh.context_bytes())?),
+                    false => None,
+                };
+                let table = Buffer::alloc(dev, 4 * ROWS as u64 * u64::from(pages))?;
+                let ids: Vec<i32> = (0..ROWS)
+                    .flat_map(|_| (base..base + pages).map(|p| p as i32))
+                    .collect();
+                s.upload(&table, 0, &ids)?;
+                Ok(DraftCache {
+                    store: store.clone(),
+                    base,
+                    table,
+                    pages,
+                    len: 0,
+                    ring,
+                    // What a ring keeps past its window and the block a propose writes after it.
+                    max_cut: match ring {
+                        true => {
+                            (pages * PAGE).saturating_sub(self.sh.window + 2 * self.sh.block + PAGE)
+                        }
+                        false => u32::MAX,
+                    },
+                    ctx,
+                    ctx_slots,
+                    rebuild: None,
+                })
+            })
+            .collect()
     }
 
     fn t(&self, w: W) -> Result<Tensor<'_>, KError> {
         Tensor::new(&self.weights, w.off, w.dtype, &w.shape[..w.ndim])
     }
 
-    fn pool<'a>(&self, c: &'a DraftCache) -> KvPool<'a> {
-        KvPool {
-            k: &c.k,
-            v: &c.v,
-            n_blocks: c.pages,
+    /// `c`'s K/V pool: its store, which `held` holds (`InvalidArg` if not).
+    fn pool<'a>(&self, held: &'a Held<'_>, c: &DraftCache) -> Result<KvPool<'a>, KError> {
+        let (_, st) = (held.iter())
+            .find(|(st, _)| Arc::ptr_eq(st, &c.store))
+            .ok_or(KError::InvalidArg)?;
+        Ok(KvPool {
+            k: &st.k,
+            v: &st.v,
+            n_blocks: st.pages,
             block_tokens: PAGE,
             n_layers: self.sh.layers.len() as u32,
             n_kv_heads: self.sh.kv_heads as u32,
             head_dim: self.sh.head_dim as u32,
             dtype: DType::F16,
-        }
+        })
     }
 
     fn rope(&self) -> ops::RopeParams<'static> {
@@ -842,7 +1145,8 @@ impl DflashDrafter {
         for &(c, at, rows) in parts {
             let slots = c.pages * PAGE;
             let p = at..at + rows as u32;
-            v.extend(p.map(|p| if c.ring { p % slots } else { p } as i32));
+            let base = c.base * PAGE;
+            v.extend(p.map(|p| (base + if c.ring { p % slots } else { p }) as i32));
         }
         for &(_, _, rows) in parts {
             let all = ((1u64 << rows as u32) - 1) as i32;
@@ -879,6 +1183,19 @@ impl DflashDrafter {
         self.window_page(at + 1)
     }
 
+    /// Row `r` (from 1) of a sliding layer's block table for a block from `c.len()`: the store's
+    /// pages from its [`Self::window_page`], as many as the window or the cache holds.
+    fn window_ids(&self, c: &DraftCache, r: u32) -> Vec<i32> {
+        let cols = window_pages(self.sh.window).min(c.pages);
+        let first = self.window_page(c.len + r);
+        (first..first + cols)
+            .map(|p| match c.ring {
+                true => (c.base + p % c.pages) as i32,
+                false => (c.base + p.min(c.pages - 1)) as i32,
+            })
+            .collect()
+    }
+
     /// A sliding layer's block table for a block of `rows` rows from `c.len()`: row r from its
     /// [`Self::window_page`], as wide as the window or the cache; in the scratch from row `at`.
     fn window_table(
@@ -890,13 +1207,7 @@ impl DflashDrafter {
     ) -> Result<Tensor<'_>, KError> {
         let cols = window_pages(self.sh.window).min(c.pages);
         let table: Vec<i32> = (1..=rows as u32)
-            .flat_map(|r| {
-                let first = self.window_page(c.len + r);
-                (first..first + cols).map(|p| match c.ring {
-                    true => (p % c.pages) as i32,
-                    false => p.min(c.pages - 1) as i32,
-                })
-            })
+            .flat_map(|r| self.window_ids(c, r))
             .collect();
         let off = 4 * (at * i64::from(window_pages(self.sh.window))) as u64;
         s.upload(&self.sc.window_table, off, &table)?;
@@ -934,30 +1245,89 @@ impl DflashDrafter {
         taps: &Tensor,
         rows: &[u32],
     ) -> Result<(), KError> {
+        self.observe_caches(s, std::slice::from_mut(c), taps, &[(0, rows)])
+    }
+
+    /// [`DflashDrafter::observe_rows`] of several caches from one step's taps: each `(i, rows)` of
+    /// `parts` feeds `caches[i]` (at most once) its tap rows `rows`, in order. Their rows run together,
+    /// up to `ROWS` a pass, so fc and each layer's K/V projection read their weights once for every
+    /// cache's rows of a pass, not once a cache (Splash projects all its lanes' context rows at once).
+    /// `InvalidArg`, before anything runs, for a cache named twice or past `caches`, a row past the
+    /// taps or a cache that cannot hold its rows.
+    pub fn observe_caches(
+        &self,
+        s: &Stream,
+        caches: &mut [DraftCache],
+        taps: &Tensor,
+        parts: &[(usize, &[u32])],
+    ) -> Result<(), KError> {
+        let k = self.sh.target_layers.len() as i64;
+        let n = taps.shape()[0] / k;
+        if taps.dtype() != DType::F32 || taps.shape() != [n * k, self.sh.d] {
+            return Err(KError::InvalidArg);
+        }
+        let mut named = vec![false; caches.len()];
+        for &(i, rows) in parts {
+            let c = caches.get(i).ok_or(KError::InvalidArg)?;
+            let take = u32::try_from(rows.len()).map_err(|_| KError::InvalidArg)?;
+            let fits = rows.iter().all(|&r| i64::from(r) < n)
+                && (c.ring || c.len + take + self.sh.block <= c.pages * PAGE);
+            if std::mem::replace(&mut named[i], true) || !fits {
+                return Err(KError::InvalidArg);
+            }
+        }
+        match draft_observe_together() {
+            true => self.observe_parts(s, caches, taps, parts),
+            false => (parts.iter()).try_for_each(|&p| self.observe_parts(s, caches, taps, &[p])),
+        }
+    }
+
+    /// [`DflashDrafter::observe_caches`] of `parts`, which it checked.
+    fn observe_parts(
+        &self,
+        s: &Stream,
+        caches: &mut [DraftCache],
+        taps: &Tensor,
+        parts: &[(usize, &[u32])],
+    ) -> Result<(), KError> {
         let k = self.sh.target_layers.len() as i64;
         let (d, eps) = (self.sh.d, self.sh.eps);
         let n = taps.shape()[0] / k;
-        let take = rows.len() as u32;
-        let fits = taps.dtype() == DType::F32
-            && taps.shape() == [n * k, d]
-            && rows.iter().all(|&r| i64::from(r) < n)
-            && (c.ring || c.len + take + self.sh.block <= c.pages * PAGE);
-        if !fits {
-            return Err(KError::InvalidArg);
+        for &(i, _) in parts {
+            self.rebuild(s, &mut caches[i])?;
         }
-        self.rebuild(s, c)?;
-        let (sc, pool, rope) = (&self.sc, self.pool(c), self.rope());
+        let (sc, rope) = (&self.sc, self.rope());
+        // Every part's rows in order, as (part, its row's index among the part's rows).
+        let all: Vec<(usize, u32)> = (parts.iter().enumerate())
+            .flat_map(|(p, &(_, rows))| (0..rows.len() as u32).map(move |r| (p, r)))
+            .collect();
         // ponytail: 16-row mmvq slices re-read fc, k and v (~130 MB on an 8B drafter) per slice of a
         // prefill chunk; dequant + gemm when a long prompt's prefill profile shows it.
-        for a in (0..i64::from(take)).step_by(ROWS as usize) {
-            let m = (i64::from(take) - a).min(ROWS);
-            // Row r, block j of the gather: tap j of row rows[a + r], so `cat` is [m, taps * d].
-            let ids: Vec<i32> = (0..m)
-                .flat_map(|r| {
-                    (0..k).map(move |j| (j * n + i64::from(rows[(a + r) as usize])) as i32)
+        for pass in all.chunks(ROWS as usize) {
+            let m = pass.len() as i64;
+            // The pass's runs of one part's rows: (part, the run's first row among the part's, rows).
+            let mut runs: Vec<(usize, u32, i64)> = Vec::new();
+            for &(p, r) in pass {
+                match runs.last_mut() {
+                    Some(run) if run.0 == p => run.2 += 1,
+                    _ => runs.push((p, r, 1)),
+                }
+            }
+            // Row r, block j of the gather: tap j of the pass's row r, so `cat` is [m, taps * d].
+            let ids: Vec<i32> = (pass.iter())
+                .flat_map(|&(p, r)| {
+                    let row = i64::from(parts[p].1[r as usize]);
+                    (0..k).map(move |j| (j * n + row) as i32)
                 })
                 .collect();
-            let [pos, _, _, slots, ..] = self.aux(s, &ids, &[(c, c.len + a as u32, m)])?;
+            let cs = &*caches;
+            let at: Vec<(&DraftCache, u32, i64)> = (runs.iter())
+                .map(|&(p, r, len)| {
+                    let c = &cs[parts[p].0];
+                    (c, c.len + r, len)
+                })
+                .collect();
+            let [pos, _, _, slots, ..] = self.aux(s, &ids, &at)?;
             let gather = Tensor::new(&sc.aux, 0, DType::I32, &[m * k])?;
             let cat = Tensor::new(&sc.cat, 0, DType::F32, &[m * k, d])?;
             ops::embed(s, taps, &gather, &cat)?;
@@ -968,19 +1338,29 @@ impl DflashDrafter {
             ops::rmsnorm(s, &cat.reshape(&[m, k * d])?, &ones, eps, &cat16)?;
             let ctx = Tensor::new(&sc.ctx, 0, DType::F32, &[m, d])?;
             ops::mmvq(s, &self.t(self.sh.fc)?, &cat16, None, &ctx)?;
-            self.keep_ctx(s, c, c.len + a as u32, &ctx)?;
-            self.context_kv(s, &pool, &rope, &ctx, &pos, &slots)?;
+            let held = hold(at.iter().map(|&(c, ..)| c));
+            let mut writes = Vec::with_capacity(at.len());
+            let mut row = 0;
+            for &(c, from, len) in &at {
+                self.keep_ctx(s, c, from, &ctx.rows(row, len)?)?;
+                writes.push((self.pool(&held, c)?, row, len));
+                row += len;
+            }
+            self.context_kv(s, &writes, &rope, &ctx, &pos, &slots)?;
         }
-        c.len += take;
+        for &(i, rows) in parts {
+            caches[i].len += rows.len() as u32;
+        }
         Ok(())
     }
 
     /// Every draft layer's K and V of the context rows `ctx` (f32 `[m, d]`, fc's output) at
-    /// positions `pos`, into the cache's `slots`.
+    /// positions `pos`, into its caches' `slots`: each `(pool, at, rows)` of `writes` takes `rows`
+    /// rows from row `at`.
     fn context_kv(
         &self,
         s: &Stream,
-        pool: &KvPool,
+        writes: &[(KvPool, i64, i64)],
         rope: &ops::RopeParams,
         ctx: &Tensor,
         pos: &Tensor,
@@ -990,14 +1370,34 @@ impl DflashDrafter {
         let m = ctx.shape()[0];
         let hc = Tensor::new(&sc.h, 0, DType::F16, &[m, d])?;
         ops::rmsnorm(s, ctx, &self.t(self.sh.hidden_norm)?, eps, &hc)?;
-        let kk = Tensor::new(&sc.k, 0, DType::F16, &[m, self.sh.kv_heads, hd])?;
-        let vv = Tensor::new(&sc.v, 0, DType::F16, &[m, self.sh.kv_heads, hd])?;
+        let nkv = self.sh.kv_heads;
+        let kk = Tensor::new(&sc.k, 0, DType::F16, &[m, nkv, hd])?;
+        let vv = Tensor::new(&sc.v, 0, DType::F16, &[m, nkv, hd])?;
+        // LARCH_DRAFT_FUSE's k and v: views of one projection's rows, side by side (Splash's
+        // context K/V rows of its fused QKV).
+        let kv = Tensor::new(&sc.q, 0, DType::F16, &[m, 2 * nkv * hd])?;
+        let (fk, fv) = (
+            kv.cols(0, nkv * hd)?.heads(nkv)?,
+            kv.cols(nkv * hd, nkv * hd)?.heads(nkv)?,
+        );
         for (i, l) in self.sh.layers.iter().enumerate() {
-            ops::mmvq(s, &self.t(l.wk)?, &hc, None, &flat(&kk)?)?;
-            ops::mmvq(s, &self.t(l.wv)?, &hc, None, &flat(&vv)?)?;
-            ops::qk_norm(s, &kk, &self.t(l.k_norm)?, eps)?;
-            ops::rope(s, &kk, pos, rope)?;
-            ops::kv_write(s, &kk, &vv, slots, pool, i as u32)?;
+            let (kk, vv) = match l.kv {
+                Some(wkv) => {
+                    ops::mmvq(s, &self.t(wkv)?, &hc, None, &kv)?;
+                    (&fk, &fv)
+                }
+                None => {
+                    ops::mmvq(s, &self.t(l.wk)?, &hc, None, &flat(&kk)?)?;
+                    ops::mmvq(s, &self.t(l.wv)?, &hc, None, &flat(&vv)?)?;
+                    (&kk, &vv)
+                }
+            };
+            ops::qk_norm(s, kk, &self.t(l.k_norm)?, eps)?;
+            ops::rope(s, kk, pos, rope)?;
+            for (pool, at, rows) in writes {
+                let (k, v) = (kk.rows(*at, *rows)?, vv.rows(*at, *rows)?);
+                ops::kv_write(s, &k, &v, &slots.rows(*at, *rows)?, pool, i as u32)?;
+            }
         }
         Ok(())
     }
@@ -1036,8 +1436,8 @@ impl DflashDrafter {
         let Some(ring) = &c.ctx else {
             return Ok(());
         };
-        let d = self.sh.d;
-        let (pool, rope) = (self.pool(c), self.rope());
+        let (d, held) = (self.sh.d, hold([&*c]));
+        let (pool, rope) = (self.pool(&held, c)?, self.rope());
         let table = Tensor::new(ring, 0, DType::F32, &[i64::from(c.ctx_slots), d])?;
         for p in lost.clone().step_by(ROWS as usize) {
             let m = i64::from((lost.end - p).min(ROWS as u32));
@@ -1048,7 +1448,7 @@ impl DflashDrafter {
             let gather = Tensor::new(&self.sc.aux, 0, DType::I32, &[m])?;
             let ctx = Tensor::new(&self.sc.ctx, 0, DType::F32, &[m, d])?;
             ops::embed(s, &table, &gather, &ctx)?;
-            self.context_kv(s, &pool, &rope, &ctx, &pos, &slots)?;
+            self.context_kv(s, &[(pool, 0, m)], &rope, &ctx, &pos, &slots)?;
         }
         Ok(())
     }
@@ -1295,6 +1695,7 @@ impl DflashDrafter {
             start: i64,
             rows: i64,
         }
+        let held = hold(asks.iter().map(|a| a.cache));
         let mut each = Vec::with_capacity(asks.len());
         for (k, (a, &start)) in asks.iter().zip(&starts).enumerate() {
             let (c, n, k) = (a.cache, rows_of(a), k as i64);
@@ -1314,7 +1715,7 @@ impl DflashDrafter {
                 }),
             };
             each.push(Part {
-                pool: self.pool(c),
+                pool: self.pool(&held, c)?,
                 table: Tensor::new(&c.table, 0, DType::I32, &[n, i64::from(c.pages)])?,
                 window_table: match span {
                     None => window(n)?,
@@ -1328,10 +1729,90 @@ impl DflashDrafter {
                 rows: n,
             });
         }
+        // Where every ask's cache is in one store ([`DflashDrafter::caches`]), their blocks attend
+        // in one larch_attn call a layer for each run of asks of up to SPAN_ROWS rows, as Splash's
+        // draft attention takes every lane in one dispatch, and their norms, rope and K/V writes in
+        // one call; else (caches of their own, LARCH_DRAFT_ATTEND_TOGETHER=0) a call an ask.
+        struct Group<'p> {
+            at: i64,
+            rows: i64,
+            table: Tensor<'p>,
+            window_table: Option<Tensor<'p>>,
+            span_at: Tensor<'p>,
+            window_at: Tensor<'p>,
+            span_rows: Tensor<'p>,
+            mask: Tensor<'p>,
+        }
+        // One call writes every ask's block K and V, so no cache twice (their slots would meet).
+        let first = asks[0].cache;
+        let mut bases: Vec<u32> = asks.iter().map(|a| a.cache.base).collect();
+        bases.sort_unstable();
+        bases.dedup();
+        let together = span.is_some()
+            && asks.len() > 1
+            && bases.len() == asks.len()
+            && draft_attend_together()
+            && held.len() == 1;
+        let mut groups = Vec::new();
+        if together {
+            let (store, pages, n) = (&*held[0].1, first.pages, asks.len() as i64);
+            let ids: Vec<i32> = (asks.iter())
+                .flat_map(|a| (a.cache.base..a.cache.base + pages).map(|p| p as i32))
+                .collect();
+            s.upload(&store.spans, 0, &ids)?;
+            let table = Tensor::new(&store.spans, 0, DType::I32, &[n, i64::from(pages)])?;
+            let windows = match self.sh.window {
+                0 => None,
+                w => {
+                    let cols = window_pages(w).min(pages);
+                    let ids: Vec<i32> = asks
+                        .iter()
+                        .flat_map(|a| self.window_ids(a.cache, 1))
+                        .collect();
+                    s.upload(&store.windows, 0, &ids)?;
+                    Some(Tensor::new(
+                        &store.windows,
+                        0,
+                        DType::I32,
+                        &[n, i64::from(cols)],
+                    )?)
+                }
+            };
+            let mut k0 = 0;
+            while k0 < asks.len() {
+                let (mut k1, mut m) = (k0, 0);
+                while k1 < asks.len() && (k1 == k0 || m + rows_of(&asks[k1]) <= SPAN_ROWS) {
+                    m += rows_of(&asks[k1]);
+                    k1 += 1;
+                }
+                let (at, (k, len)) = (starts[k0], (k0 as i64, (k1 - k0) as i64));
+                groups.push(Group {
+                    at,
+                    rows: m,
+                    table: table.rows(k, len)?,
+                    window_table: match &windows {
+                        Some(w) => Some(w.rows(k, len)?),
+                        None => None,
+                    },
+                    span_at: span_at.rows(k, len)?,
+                    window_at: span_window_at.rows(k, len)?,
+                    span_rows: span_rows.rows(k, len)?,
+                    mask: masks.rows(at, m)?,
+                });
+                k0 = k1;
+            }
+        }
+        let shared = self.pool(&held, first)?;
         let bidir = self.sh.v2.is_some();
         let x = Tensor::new(&sc.x, 0, DType::F32, &[rows, d])?;
         let h = Tensor::new(&sc.h, 0, DType::F16, &[rows, d])?;
         let t = Tensor::new(&sc.t, 0, DType::F16, &[rows, d])?;
+        let (qd, kvd) = (nh * hd, nkv * hd);
+        // LARCH_DRAFT_FUSE's q, k and v: views of one projection's rows, side by side.
+        let qkv = Tensor::new(&sc.q, 0, DType::F16, &[rows, qd + 2 * kvd])?;
+        let fq = qkv.cols(0, qd)?.heads(nh)?;
+        let fk = qkv.cols(qd, kvd)?.heads(nkv)?;
+        let fv = qkv.cols(qd + kvd, kvd)?.heads(nkv)?;
         let q = Tensor::new(&sc.q, 0, DType::F16, &[rows, nh, hd])?;
         let k = Tensor::new(&sc.k, 0, DType::F16, &[rows, nkv, hd])?;
         let v = Tensor::new(&sc.v, 0, DType::F16, &[rows, nkv, hd])?;
@@ -1339,20 +1820,36 @@ impl DflashDrafter {
         let ffn = self.sh.layers[0].gate.shape[0];
         let g = Tensor::new(&sc.gate, 0, DType::F16, &[rows, ffn])?;
         let u = Tensor::new(&sc.up, 0, DType::F16, &[rows, ffn])?;
+        // LARCH_DRAFT_FUSE's gate and up: views of one projection's rows, side by side.
+        let gu = Tensor::new(&sc.gate, 0, DType::F16, &[rows, 2 * ffn])?;
+        let (fg, fu) = (gu.cols(0, ffn)?, gu.cols(ffn, ffn)?);
         let act = Tensor::new(&sc.act, 0, DType::F16, &[rows, ffn])?;
         let scale = 1.0 / (hd as f32).sqrt();
         let w = |w: W| self.t(w);
         // LARCH_DRAFT_TILE=1: the block's projections on the check's GEMV (Metal's staged tile reads
         // each weight once for all rows), not decode's. Each reads its weights once for the rows it
         // takes (16, the check's 32), so more asks' rows run in runs of that many.
+        let props = s.device().props()?;
         let mm = |w: &Tensor, x: &Tensor, out: &Tensor| -> Result<(), KError> {
             let (n, most) = (x.shape()[0], if draft_tile() { 2 * ROWS } else { ROWS });
+            // Past ROWS rows, all of them in one quant_gemm call (Metal's matrix tile, on
+            // which Splash's draft runs its 8 rows a lane), so each weight and the head are read once a pass, not
+            // once every ROWS rows: three seats' 21 to 24 rows read them twice (G6c's 8-chat profile: 4.15 ms of
+            // Q4_K layers and 4.13 ms of Q6_K head a pass). A refusal (no tile for the format or the GPU) runs
+            // the runs of ROWS below, as do one-call passes of ROWS or fewer.
+            if draft_matrix() && metal_matrix_rows(props.backend, props.arch_code, n) {
+                match ops::quant_gemm(s, w, x, None, out) {
+                    Err(KError::Unsupported) => {}
+                    r => return r,
+                }
+            }
             for at in (0..n).step_by(most as usize) {
                 let (x, out) = (
                     x.rows(at, most.min(n - at))?,
                     out.rows(at, most.min(n - at))?,
                 );
-                match draft_tile() {
+                // mmvq_verify reads GGUF rows only: a planes head (LARCH_METAL_DENSE_PLANES) takes mmvq.
+                match draft_tile() && !crate::planes::is_planes(w.dtype()) {
                     true => ops::mmvq_verify(s, w, &x, None, &out)?,
                     false => ops::mmvq(s, w, &x, None, &out)?,
                 }
@@ -1361,18 +1858,123 @@ impl DflashDrafter {
         };
         // Layer i's attention and FFN of `h` into `t`.
         let attend = |i: usize, l: &Layer| -> Result<(), KError> {
-            mm(&w(l.wq)?, &h, &flat(&q)?)?;
-            mm(&w(l.wk)?, &h, &flat(&k)?)?;
-            mm(&w(l.wv)?, &h, &flat(&v)?)?;
-            ops::qk_norm(s, &q, &w(l.q_norm)?, eps)?;
-            ops::qk_norm(s, &k, &w(l.k_norm)?, eps)?;
-            ops::rope(s, &q, &pos, &rope)?;
-            ops::rope(s, &k, &pos, &rope)?;
+            let (q, k, v) = match l.qkv {
+                Some(wqkv) => {
+                    mm(&w(wqkv)?, &h, &qkv)?;
+                    (&fq, &fk, &fv)
+                }
+                None => {
+                    mm(&w(l.wq)?, &h, &flat(&q)?)?;
+                    mm(&w(l.wk)?, &h, &flat(&k)?)?;
+                    mm(&w(l.wv)?, &h, &flat(&v)?)?;
+                    (&q, &k, &v)
+                }
+            };
+            let (qn, kn) = (w(l.q_norm)?, w(l.k_norm)?);
+            // Each ask's norms, rope and K/V write in one call (Splash's draft_attention_qkv)
+            // until the backend refuses it.
+            let mut fused = draft_attn_in() && !self.attn_in_refused.load(Ordering::Relaxed);
+            if let (Some(refused), false) = (span, groups.is_empty()) {
+                if fused {
+                    let call = ops::fused_attn_in(
+                        s,
+                        q,
+                        [k, v],
+                        Some([&qn, &kn]),
+                        eps,
+                        &pos,
+                        &rope,
+                        &slots,
+                        (&shared, i as u32),
+                        q,
+                        None,
+                    );
+                    match call {
+                        Err(KError::Unsupported) => {
+                            self.attn_in_refused.store(true, Ordering::Relaxed);
+                            fused = false;
+                        }
+                        r => r?,
+                    }
+                }
+                if !fused {
+                    ops::qk_norm(s, q, &qn, eps)?;
+                    ops::qk_norm(s, k, &kn, eps)?;
+                    ops::rope(s, q, &pos, &rope)?;
+                    ops::rope(s, k, &pos, &rope)?;
+                    ops::kv_write(s, k, v, &slots, &shared, i as u32)?;
+                }
+                for g in &groups {
+                    let (q, out) = (q.rows(g.at, g.rows)?, attn.rows(g.at, g.rows)?);
+                    let (table, start, window) = match (&g.window_table, l.sliding) {
+                        (Some(wt), true) => (wt, &g.window_at, self.sh.window),
+                        _ => (&g.table, &g.span_at, 0),
+                    };
+                    let mask = (bidir || !l.sliding).then_some(&g.mask);
+                    let call = ops::attn(
+                        s,
+                        &q,
+                        &shared,
+                        i as u32,
+                        table,
+                        start,
+                        &g.span_rows,
+                        mask,
+                        window,
+                        0,
+                        scale,
+                        &out,
+                    );
+                    if matches!(call, Err(KError::Unsupported)) {
+                        refused.set(true);
+                    }
+                    call?;
+                }
+                return mm(&w(l.wo)?, &flat(&attn)?, &t);
+            }
+            if fused {
+                for (j, p) in each.iter().enumerate() {
+                    let (at, n) = (p.start, p.rows);
+                    let qr = q.rows(at, n)?;
+                    let call = ops::fused_attn_in(
+                        s,
+                        &qr,
+                        [&k.rows(at, n)?, &v.rows(at, n)?],
+                        Some([&qn, &kn]),
+                        eps,
+                        &pos.rows(at, n)?,
+                        &rope,
+                        &p.slots,
+                        (&p.pool, i as u32),
+                        &qr,
+                        None,
+                    );
+                    match call {
+                        // Refused at the first ask, before any q is normed in place: the five ops
+                        // take every ask.
+                        Err(KError::Unsupported) if j == 0 => {
+                            self.attn_in_refused.store(true, Ordering::Relaxed);
+                            fused = false;
+                            break;
+                        }
+                        r => r?,
+                    }
+                }
+            }
+            if !fused {
+                ops::qk_norm(s, q, &qn, eps)?;
+                ops::qk_norm(s, k, &kn, eps)?;
+                ops::rope(s, q, &pos, &rope)?;
+                ops::rope(s, k, &pos, &rope)?;
+            }
             for p in &each {
                 let (at, n) = (p.start, p.rows);
-                // The block's K and V sit past the context, where the next observe overwrites them.
-                let (k, v) = (k.rows(at, n)?, v.rows(at, n)?);
-                ops::kv_write(s, &k, &v, &p.slots, &p.pool, i as u32)?;
+                if !fused {
+                    // The block's K and V sit past the context, where the next observe
+                    // overwrites them.
+                    let (k, v) = (k.rows(at, n)?, v.rows(at, n)?);
+                    ops::kv_write(s, &k, &v, &p.slots, &p.pool, i as u32)?;
+                }
                 let (q, out) = (q.rows(at, n)?, attn.rows(at, n)?);
                 if let (Some(sp), Some(refused)) = (&p.span, span) {
                     // A sliding layer from its first row's window page, each row keeping its own
@@ -1403,9 +2005,17 @@ impl DflashDrafter {
             mm(&w(l.wo)?, &flat(&attn)?, &t)
         };
         let feed = |l: &Layer| -> Result<(), KError> {
-            mm(&w(l.gate)?, &h, &g)?;
-            mm(&w(l.up)?, &h, &u)?;
-            ops::silu_mul(s, &g, &u, &act)?;
+            match l.gate_up {
+                Some(wgu) => {
+                    mm(&w(wgu)?, &h, &gu)?;
+                    ops::silu_mul(s, &fg, &fu, &act)?;
+                }
+                None => {
+                    mm(&w(l.gate)?, &h, &g)?;
+                    mm(&w(l.up)?, &h, &u)?;
+                    ops::silu_mul(s, &g, &u, &act)?;
+                }
+            }
             mm(&w(l.down)?, &act, &t)
         };
 
@@ -1494,22 +2104,31 @@ impl DflashDrafter {
             ops::sample_prep(s, &logits, &vec![p; m as usize], None, &vals, &top, &lse)?;
             i = j;
         }
+        // LARCH_DRAFT_ONE_SYNC: the selector's rows right after sample_prep's in `top`.
+        let one_sync = draft_one_sync();
+        let rank = v2.map_or(0, |(v, _)| v.rank);
         if let Some((v, _)) = v2 {
-            let sel = Tensor::new(&sc.sel, 0, DType::F32, &[n, v.rank])?;
+            let sel = match one_sync {
+                true => Tensor::new(&sc.top, 4 * 129 * n as u64, DType::F32, &[n, v.rank])?,
+                false => Tensor::new(&sc.sel, 0, DType::F32, &[n, v.rank])?,
+            };
             mm(&w(v.selector)?, &h.rows(0, n)?, &sel)?;
         }
-        // sample_prep's values, ids and LSE lie back to back: one download, one sync.
+        // sample_prep's values, ids and LSE lie back to back (and the selector's rows after them
+        // under LARCH_DRAFT_ONE_SYNC): one download, one sync.
         let g = n as usize;
-        let mut raw = vec![0i32; 129 * g];
+        let after = if one_sync { g * rank as usize } else { 0 };
+        let mut raw = vec![0i32; 129 * g + after];
         s.download(&sc.top, 0, &mut raw)?;
         let f32s =
             |b: &[i32]| -> Vec<f32> { b.iter().map(|&b| f32::from_bits(b as u32)).collect() };
         let (vals, ids, lse) = (
             f32s(&raw[..64 * g]),
             &raw[64 * g..128 * g],
-            f32s(&raw[128 * g..]),
+            f32s(&raw[128 * g..129 * g]),
         );
         let sel = match v2 {
+            Some(_) if one_sync => f32s(&raw[129 * g..]),
             Some((v, _)) => {
                 let mut sel = vec![0f32; (n * v.rank) as usize];
                 s.download(&sc.sel, 0, &mut sel)?;
@@ -1517,7 +2136,7 @@ impl DflashDrafter {
             }
             None => Vec::new(),
         };
-        let rank = v2.map_or(0, |(v, _)| v.rank as usize);
+        let rank = rank as usize;
         let out = (guess_at.iter().zip(&ns))
             .map(|(&from, &m)| {
                 let (from, m) = (from as usize, m as usize);
@@ -1599,9 +2218,72 @@ fn span_attend() -> bool {
     *ON.get_or_init(|| !std::env::var("LARCH_DRAFT_SPAN").is_ok_and(|v| v == "0"))
 }
 
+/// LARCH_DRAFT_FUSE=0: the drafter's weights keep the file's layout, and its q, k and v, its
+/// context's k and v, and its gate and up run as projections of their own; by default a load lays
+/// each group back to back ([`fuse_layout`]) and each runs as one projection, Splash's fused QKV
+/// and gate/up (one weight read a group, one dispatch where three or two ran).
+fn draft_fuse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARCH_DRAFT_FUSE").is_ok_and(|v| v == "0"))
+}
+
+/// LARCH_DRAFT_PLANES=0: the drafter's projections stay the file's GGUF blocks. By default, under
+/// the fused layout ([`draft_fuse`]) on a device whose dense planes kernels run
+/// ([`crate::planes::dense_runs`]: Metal unless LARCH_METAL_DENSE_PLANES=0) and without exact
+/// checks, they load as planes ([`to_planes`]), as Splash keeps its draft's projections
+/// (DraftCheckpoint.hpp: af4g64 planes), so a pass reads them on the planes tiles the target's
+/// dense projections take.
+fn draft_planes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARCH_DRAFT_PLANES").is_ok_and(|v| v == "0"))
+}
+
+/// LARCH_DRAFT_ATTN_IN=0: a block's q and k norms, rope and K/V write run as five ops a layer
+/// (qk_norm twice, rope twice, kv_write); by default `fused_attn_in` takes them in one call a
+/// layer and ask, Splash's `draft_attention_qkv`, and a backend that refuses it keeps the five.
+fn draft_attn_in() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARCH_DRAFT_ATTN_IN").is_ok_and(|v| v == "0"))
+}
+
+/// LARCH_DRAFT_ONE_SYNC=0: a DFlash2 pass downloads its candidates and its selector rows apart
+/// (two waits on the stream); by default the selector rows land after the candidates in one
+/// buffer and one download takes both.
+fn draft_one_sync() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARCH_DRAFT_ONE_SYNC").is_ok_and(|v| v == "0"))
+}
+
 fn draft_tile() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARCH_DRAFT_TILE").is_ok_and(|v| v == "1"))
+}
+
+/// The most rows a pass's one larch_attn call takes without a window: Metal's span kernel takes up to 64
+/// (args.h ATTN_SPAN_MAX_ROWS) and runs larger calls a row at a time.
+const SPAN_ROWS: i64 = 64;
+
+/// LARCH_DRAFT_ATTEND_TOGETHER=0: a pass's asks attend in a larch_attn call each, as before, for A/B timing; by
+/// default asks whose caches share a store attend in one call per run of up to [`SPAN_ROWS`] rows.
+fn draft_attend_together() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARCH_DRAFT_ATTEND_TOGETHER").map_or(true, |v| v != "0"))
+}
+
+/// LARCH_DRAFT_OBSERVE_TOGETHER=0: [`DflashDrafter::observe_caches`] runs each cache's rows in passes of their
+/// own (each projection reads its weights once a cache), for A/B timing; by default every cache's rows share passes.
+fn draft_observe_together() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARCH_DRAFT_OBSERVE_TOGETHER").map_or(true, |v| v != "0"))
+}
+
+/// A pass's projections and head of more than [`ROWS`] rows in one quant_gemm call each where the target's would
+/// take it ([`metal_matrix_rows`]: Metal's matrix tile); LARCH_DRAFT_MATRIX=0 keeps runs of ROWS. On the 24 GB M5
+/// at 8 chats it took the draft pass from 13.2-13.5 to 10.6 ms at 3 seats x 8 rows, with as many guesses kept (G8,
+/// 9 Dec).
+fn draft_matrix() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARCH_DRAFT_MATRIX").map_or(true, |v| v != "0"))
 }
 
 /// Row `id` of a Q8_0 `[vocab, rank]` codebook.
@@ -1830,6 +2512,87 @@ fn tree(
 
 #[cfg(test)]
 mod tests {
+    /// LARCH_DRAFT_FUSE's layout of both fixtures: every layer's q, k and v, and gate and up, back
+    /// to back where the fused views say, every weight moved once and inside the file's device
+    /// bytes, no two overlapping.
+    #[test]
+    fn a_fused_layout_keeps_every_weight() {
+        let data = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data");
+        for name in ["dflash-tiny.gguf", "dflash2-tiny.gguf"] {
+            let sh = super::DraftShape::read(&std::path::Path::new(data).join(name)).unwrap();
+            let (laid, mut moves) = super::fuse_layout(&sh).expect(name);
+            for l in &laid.layers {
+                let end = |w: &super::W| w.off + w.dtype.bytes((w.shape[0] * w.shape[1]) as u64);
+                let (qkv, kv, gu) = (l.qkv.unwrap(), l.kv.unwrap(), l.gate_up.unwrap());
+                assert_eq!((qkv.off, end(&l.wq)), (l.wq.off, l.wk.off), "{name}");
+                assert_eq!(
+                    (kv.off, end(&l.wk), end(&qkv)),
+                    (l.wk.off, l.wv.off, end(&l.wv))
+                );
+                assert_eq!(
+                    (gu.off, end(&l.gate), end(&gu)),
+                    (l.gate.off, l.up.off, end(&l.up))
+                );
+            }
+            let mut from: Vec<_> = moves.iter().map(|m| m.0).collect();
+            from.sort_unstable();
+            from.dedup();
+            assert_eq!(from.len(), moves.len(), "{name}: a weight moved twice");
+            moves.sort_unstable_by_key(|m| m.1);
+            assert!(
+                moves.windows(2).all(|m| m[0].1 + m[0].2 <= m[1].1),
+                "{name}"
+            );
+            assert!(moves.iter().all(|m| m.1 + m.2 <= sh.data), "{name}");
+        }
+    }
+
+    /// LARCH_DRAFT_PLANES converts the projections the dense planes kernels take and nothing else
+    /// (the fixture's 64- and 128-input rows take none), a fused group all or none: each span at
+    /// its weight's device place and of its bytes, the fused views' dtypes their members'.
+    #[test]
+    fn planes_convert_whole_tiles_a_fused_group_whole() {
+        use larch_kernels::DType;
+        let data = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data");
+        let sh = super::DraftShape::read(&std::path::Path::new(data).join("dflash2-tiny.gguf"));
+        let (mut sh, _) = super::fuse_layout(&sh.unwrap()).unwrap();
+        assert!(super::to_planes(&sh).unwrap().1.is_empty());
+        let l = &mut sh.layers[0];
+        let ws = [
+            &mut l.wq,
+            &mut l.wk,
+            &mut l.wv,
+            &mut l.wo,
+            &mut l.gate,
+            &mut l.up,
+            &mut l.down,
+        ];
+        // up's 96 rows are not whole tiles, so neither gate nor up converts.
+        for (w, rows) in ws.into_iter().zip([128, 64, 64, 64, 128, 96, 64]) {
+            w.shape = [rows, 256];
+        }
+        let (planes, spans) = super::to_planes(&sh).unwrap();
+        let (l, pl, q8) = (&planes.layers[0], DType::PlQ8_0, DType::Q8_0);
+        let dtypes = [l.wq, l.wk, l.wv, l.wo, l.down].map(|w| w.dtype);
+        assert_eq!(dtypes, [pl; 5]);
+        assert_eq!([l.gate.dtype, l.up.dtype], [q8; 2]);
+        let views = [l.qkv, l.kv, l.gate_up].map(|v| v.map(|w| w.dtype));
+        assert_eq!(views, [Some(pl), Some(pl), Some(q8)]);
+        assert!((planes.layers[1..].iter()).all(|l| l.wq.dtype == q8 && l.down.dtype == q8));
+        let row = q8.bytes(256);
+        let want = [
+            (l.wq, 128),
+            (l.wk, 64),
+            (l.wv, 64),
+            (l.wo, 64),
+            (l.down, 64),
+        ];
+        let want: Vec<_> = want.iter().map(|&(w, rows)| (w.off, rows * row)).collect();
+        let got: Vec<_> = spans.iter().map(|s| (s.off, s.bytes)).collect();
+        assert_eq!(got, want);
+        assert!((spans.iter()).all(|s| s.native == q8 && s.k == 256 && s.tile == 64 * row));
+    }
+
     /// LARCH_DRAFT_ROWS cuts a DFlash2 block to its first rows, never past the trained block or
     /// under the anchor and one guess; a DFlash (v1) block keeps its rows.
     #[test]

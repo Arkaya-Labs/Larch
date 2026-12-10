@@ -36,7 +36,8 @@ use crate::fit::{
     mixed_reserve, mtp_bytes, serving_scratch,
 };
 use crate::guard::{Guard, Target};
-use crate::guess::{Draft, DraftStep, draft_blocks, drafted};
+use crate::guess::{Draft, DraftStep, Fed, draft_blocks, drafted};
+use crate::prefix::Checkpoint;
 use crate::sample::{CANDIDATES, Row, check, keyed, top};
 use crate::sched::{
     BLOCK_TOKENS, Denied, Limits, Logit, PinnedChain, Policy, Sampled, Scheduler, Seq, StepPlan,
@@ -156,17 +157,45 @@ pub(crate) fn verify_time_on() -> bool {
     *ON.get_or_init(|| std::env::var("LARCH_VERIFY_TIME").is_ok_and(|v| v == "1"))
 }
 
+/// LARCH_VERIFY_DRAIN=1 (with LARCH_VERIFY_TIME=1, measuring only): before planning, a step waits for the work the
+/// step before left queued on the stream (its draft caches' updates, its checks' folds and replays, its KV moves),
+/// marked as a `drain` phase. Without it the draft model's pass, whose download is the first wait after them, holds
+/// their time in `draft_us` and in the draft prices ([`crate::guess::Costs::record_draft`]). The wait moves the
+/// draft's encoding after that work, so a run with it is a little slower: compare it only with runs that set it.
+fn verify_drain() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        verify_time_on() && std::env::var("LARCH_VERIFY_DRAIN").is_ok_and(|v| v == "1")
+    })
+}
+
 /// LARCH_VERIFY_TIME=1: marks where each phase of a step begins (`larch_phase,<phase>,<us>` on stderr, us since
 /// the first mark): `sched` (planning, the draft model's passes within it), `prep` (KV moves, state copies and
 /// loads, check starts), `exec` (the step's kernels: the `larch_verify_time` line's wall) and `post` (reading the
-/// step's results and the engine loop up to the next mark). The next `sched`, or `idle` (waiting for a request),
-/// ends the step. So a step's wall time adds up by phase, and with LARCH_METAL_PROFILE_LOG=1 each `larch_disp`
-/// line falls in the phase that ran it.
+/// step's results and the engine loop up to the next mark), then with [`verify_drain`] `drain` (waiting for the
+/// post's queued work). The next `sched`, or `idle` (waiting for a request), ends the step. So a step's wall time
+/// adds up by phase, and with LARCH_METAL_PROFILE_LOG=1 each `larch_disp` line falls in the phase that ran it.
+/// Parts of `prep` and `post` mark as `<phase>:<part>` (`prep:spills`, `post:save`, ...), and each state save
+/// adds a `larch_state_save` line ([`save_mark`]).
 fn phase_mark(phase: &str) {
     static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     if verify_time_on() {
         let us = EPOCH.get_or_init(Instant::now).elapsed().as_micros();
         eprintln!("larch_phase,{phase},{us}");
+    }
+}
+
+/// With LARCH_VERIFY_TIME=1, one state save's time (`what`: cut, checkpoint or spill): finding
+/// host memory for it from `t0`, then reading the slot from `t1` (its first wait holds the work
+/// still queued on the stream).
+fn save_mark(what: &str, t0: Instant, t1: Instant) {
+    if verify_time_on() {
+        let (alloc, read) = (t1 - t0, t1.elapsed());
+        eprintln!(
+            "larch_state_save,{what},{},{}",
+            alloc.as_micros(),
+            read.as_micros()
+        );
     }
 }
 
@@ -628,6 +657,9 @@ pub(crate) struct Engine {
     carry_started: bool,
     /// The started requests that reload takes across, between its copy and its load.
     started: Vec<Started>,
+    /// The one buffer a checkpoint in a file passes through, saved or loaded
+    /// ([`Engine::save_checkpoints`]): a state's bytes once one has been, else empty.
+    stage: Vec<u8>,
 }
 
 /// Steps in a row whose queue waited on memory ([`Engine::watch_pressure`]): from `since` (ns),
@@ -973,7 +1005,7 @@ struct Started {
 /// What a carried pinned chain brings back besides its blocks ([`Scheduler::carry_pinned`]).
 struct CarriedPin {
     namespace: u64,
-    checkpoint: Option<Arc<Vec<u8>>>,
+    checkpoint: Option<Checkpoint>,
     /// The pin went to unnamed files instead of `Carry::kv` ([`Engine::spill_pin`]): its pin file
     /// and its state sidecar, which the OS deletes when they close, even after a crash.
     disk: Option<(std::fs::File, std::fs::File)>,
@@ -2765,6 +2797,7 @@ impl Engine {
             drafter_switch: DrafterSwitch::default(),
             carry_parked: true,
             carry_started: false,
+            stage: Vec::new(),
             started: Vec::new(),
             opts,
         };
@@ -3222,7 +3255,11 @@ impl Engine {
                 let (blocks, checkpoint) = self.sched.pin_chain(ns, &tokens);
                 let count = blocks.len() * BLOCK_TOKENS;
                 let state = match checkpoint {
-                    Some(a) if state => (*a).clone(),
+                    // A file that cannot be read back is a checkpoint gone, as an eviction is.
+                    Some(c) if state => c.to_vec().map_err(|_| {
+                        self.sched.prefix.forget(&c);
+                        changed()
+                    })?,
                     _ => Vec::new(),
                 };
                 let ids = tokens.get(from..count).unwrap_or_default().to_vec();
@@ -3337,7 +3374,7 @@ impl Engine {
                 if !carried {
                     self.sched.prefix.pin(id, namespace, tokens.clone());
                 }
-                let checkpoint = (key.state > 0).then_some(state);
+                let checkpoint = (key.state > 0).then(|| state.into());
                 let got = (self
                     .sched
                     .publish_pin(id, namespace, &tokens, blocks, checkpoint))
@@ -4011,30 +4048,79 @@ impl Engine {
     }
 
     /// Saves the states the step ended on at a checkpoint ([`Scheduler::saves`], and the turns' own
-    /// [`Scheduler::cut_saves`]) to host memory,
-    /// before the next step moves them. One the budget or the host has no room for, or the model
-    /// cannot copy, is not saved; only a device error fails the step.
+    /// [`Scheduler::cut_saves`]) to host memory, or each checkpoint to a file of its own where the
+    /// engine may write to disk ([`EngineOptions::kv_spill_bytes`]), through [`Engine::stage`],
+    /// before the next step moves them. One the budget or the host has no room for, that the
+    /// disk does not take, or that the model cannot copy, is not saved; only a device error fails
+    /// the step.
     fn save_checkpoints(&mut self) -> Result<(), KError> {
         let model = &self.loaded.as_ref().expect("loaded engine").model;
         for (slot, id, n) in std::mem::take(&mut self.sched.cut_saves) {
+            let t0 = Instant::now();
             let Some(mut state) = host_bytes(model.state_size()) else {
                 continue;
             };
+            let t1 = Instant::now();
             match model.save_state(&self.s, slot, &mut state) {
                 Ok(()) => self.sched.keep_cut(id, n, state),
                 Err(KError::Unsupported | KError::InvalidArg) => {}
                 Err(e) => return Err(e),
             }
+            save_mark("cut", t0, t1);
         }
+        // In files, the checkpoints hold no host memory of their own: 2 GiB of them in host
+        // memory, which no fit counts, swapped on the 24 GB M5 at 8 chats, and each one's new
+        // buffer took 25-115 ms to find (G8/G9, 9 Dec).
+        let n = model.state_size();
+        let disk = self.sched.kv_spill_bytes > 0 && crate::prefix::checkpoint_files();
         for (slot, block) in std::mem::take(&mut self.sched.saves) {
-            let Some(mut state) = self.sched.prefix.reserve(model.state_size()) else {
+            let t0 = Instant::now();
+            if disk {
+                let prefix = &mut self.sched.prefix;
+                if !prefix.wants_checkpoint(block) || !prefix.fits(n) {
+                    continue;
+                }
+                if (self
+                    .stage
+                    .try_reserve_exact(n.saturating_sub(self.stage.len())))
+                .is_err()
+                {
+                    continue;
+                }
+                self.stage.resize(n, 0);
+                let t1 = Instant::now();
+                match model.save_state(&self.s, slot, &mut self.stage) {
+                    Ok(()) => {}
+                    Err(KError::Unsupported | KError::InvalidArg) => continue,
+                    Err(e) => return Err(e),
+                }
+                save_mark("checkpoint_file", t0, t1);
+                let t2 = Instant::now();
+                let file = (unnamed_file(self.opts.kv_spill_dir.as_deref()))
+                    .and_then(|mut f| f.write_all(&self.stage).map(|()| f));
+                match file {
+                    Ok(file) => self.sched.prefix.keep_file(block, file, n),
+                    Err(e) => {
+                        static SAID: AtomicBool = AtomicBool::new(false);
+                        if !SAID.swap(true, Ordering::Relaxed) {
+                            eprintln!("larch: a checkpoint could not be written to disk ({e})");
+                        }
+                    }
+                }
+                // Its "read" is the write: the bytes into the file (the OS's page cache).
+                save_mark("checkpoint_write", t2, t2);
+                continue;
+            }
+            let Some(mut state) = self.sched.prefix.reserve(n) else {
                 continue;
             };
+            let t1 = Instant::now();
             match model.save_state(&self.s, slot, &mut state) {
                 Ok(()) => self.sched.prefix.keep(block, state),
                 Err(KError::Unsupported | KError::InvalidArg) => {}
                 Err(e) => return Err(e),
             }
+            save_mark("checkpoint", t0, t1);
         }
         // A pin read's last mark goes once its next one is saved.
         for (new, old) in std::mem::take(&mut self.sched.retire) {
@@ -4203,11 +4289,12 @@ impl Engine {
                     pin_cold(c.session, "another model, layout or past max_context");
                     continue;
                 }
-                let state =
-                    (pin.checkpoint).map(|a| Arc::try_unwrap(a).unwrap_or_else(|a| (*a).clone()));
-                let blocks =
-                    self.sched
-                        .carry_in_pin(c.session, pin.namespace, &c.seq.tokens, state);
+                let blocks = (self.sched).carry_in_pin(
+                    c.session,
+                    pin.namespace,
+                    &c.seq.tokens,
+                    pin.checkpoint,
+                );
                 if blocks.len() < n {
                     pin_cold(c.session, ("no room", blocks.len(), n));
                 }
@@ -5244,6 +5331,10 @@ impl Engine {
             self.sh.watch.begin(self.sh.now());
         }
         self.ab_boundary();
+        if verify_drain() {
+            phase_mark("drain");
+            self.s.sync()?;
+        }
         phase_mark("sched");
         let start = self.sh.now();
         // What the unit cache holds, for the plan's image rules (`Scheduler::image_chunk`).
@@ -5304,13 +5395,19 @@ impl Engine {
             plan.cap_blocked = self.sched.cap_blocked(&lim);
         }
         // Before anything in the step writes a block.
+        phase_mark("prep:move_kv");
         self.move_kv(Some(&mut plan))?;
         let loaded = self.loaded.as_mut().expect("loaded engine");
         // Before anything in the step writes a slot: the parked states whose slots it took go to
         // host memory. One the host has no room for, or the model cannot copy, goes whole.
+        phase_mark("prep:spills");
         for (slot, session) in std::mem::take(&mut plan.spills) {
+            let t0 = Instant::now();
             let copy = host_bytes(loaded.model.state_size()).map(|mut state| {
-                (loaded.model.save_state(&self.s, slot, &mut state)).map(|()| state)
+                let t1 = Instant::now();
+                let saved = (loaded.model.save_state(&self.s, slot, &mut state)).map(|()| state);
+                save_mark("spill", t0, t1);
+                saved
             });
             match copy {
                 Some(Ok(state)) => self.sched.spilled(session, Some(state)),
@@ -5328,6 +5425,7 @@ impl Engine {
                 Some(Err(e)) => return Err(e),
             }
         }
+        phase_mark("prep:slots");
         // A rewound slot that sits this step out (parked, freed or waiting) goes home, so a spare
         // holds only a sequence that steps (and goes home unless it checks again) or a snapshot.
         if loaded.model.state_slots() > 0 && self.opts.guessing() {
@@ -5395,10 +5493,30 @@ impl Engine {
         self.sh.host.lock().unwrap_or_else(|e| e.into_inner()).step = self.step;
         // Before the step: each load and copy is a state where its row starts, a checkpoint's
         // or its snapshot.
+        phase_mark("prep:loads");
         let model = &mut self.loaded.as_mut().expect("loaded engine").model;
+        let mut unread = Vec::new();
         for (slot, state) in &plan.loads {
-            model.load_state(&self.s, *slot, state)?;
+            let t0 = Instant::now();
+            match state.read(&mut self.stage) {
+                Ok(bytes) => model.load_state(&self.s, *slot, bytes)?,
+                Err(e) => {
+                    eprintln!("larch: a checkpoint could not be read back from disk ({e})");
+                    unread.push((*slot, state.clone()));
+                }
+            }
+            if verify_time_on() && matches!(state, Checkpoint::File(..)) {
+                eprintln!("larch_state_load,file,{}", t0.elapsed().as_micros());
+            }
         }
+        // Each request that was to start at one starts again from what the cache still holds.
+        for (slot, state) in unread {
+            self.sched.checkpoint_load_failed(slot, &state, &mut plan);
+        }
+        if plan.is_empty() {
+            return Ok(());
+        }
+        let model = &mut self.loaded.as_mut().expect("loaded engine").model;
         for &(from, to) in &plan.copies {
             model.copy_state(&self.s, from, to)?;
         }
@@ -5472,7 +5590,9 @@ impl Engine {
         if self.sched.tapping() {
             self.publish_taps();
         }
+        phase_mark("post:observe");
         self.observe_drafts(&plan)?;
+        phase_mark("post:checks");
         self.move_tree_kv(&plan)?;
         let loaded = self.loaded.as_mut().expect("loaded engine");
         for (id, slot) in checks {
@@ -5483,6 +5603,14 @@ impl Engine {
                 false => loaded.model.end_tree_check(&self.s, slot, &r.path[..fed])?,
             }
         }
+        // The rewinds' queued work as one pass, before anything (a capture too) touches the state.
+        loaded.model.settle_checks(&self.s)?;
+        // Measuring: the work queued above (draft caches, folds) ends here, not in a save's first wait.
+        if verify_drain() {
+            phase_mark("post:drain");
+            self.s.sync()?;
+        }
+        phase_mark("post:complete");
         self.sched.complete(
             &plan,
             self.loaded
@@ -5493,10 +5621,13 @@ impl Engine {
                 .drain(..),
             self.sh.now(),
         );
+        phase_mark("post:save");
         self.save_checkpoints()?;
         // Turns that parked here may have moved older KV out (finish's bound on parked blocks):
         // copied now, before anything between steps (a pin's upload) takes the freed blocks.
+        phase_mark("post:move_kv");
         self.move_kv(None)?;
+        phase_mark("post:tail");
         let now = self.sh.now();
         if let Some(d) = &mut self.loaded.as_mut().expect("loaded engine").draft {
             d.finished(|id| self.sched.req(id).is_none(), now);
@@ -5658,6 +5789,7 @@ impl Engine {
         );
         let n = st.tap_rows;
         let mut row = 0u32;
+        let mut fed = Vec::new();
         for (id, start, len) in chunks {
             let first = row;
             row += len as u32;
@@ -5675,20 +5807,16 @@ impl Engine {
                 true => (first..first + kept).collect(),
                 false => r.path[..kept as usize].iter().map(|&t| first + t).collect(),
             };
-            let (session, untapped) = (r.parks_as(), !st.drafted);
-            draft.observe(
-                &self.s,
-                &*loaded.model,
+            fed.push(Fed {
                 id,
-                session,
+                session: r.parks_as(),
                 start,
-                n,
-                &rows,
-                &r.seq.tokens,
-                untapped,
-            )?;
+                rows,
+                seq: &r.seq.tokens,
+                untapped: !st.drafted,
+            });
         }
-        Ok(())
+        draft.observe(&self.s, &*loaded.model, n, &fed)
     }
 
     /// Hands each tapped request its rows from the step's download, at the step boundary: they
@@ -13208,11 +13336,13 @@ mod tests {
 
         /// The hybrid tiny model running `turns` one after another, with checkpoints in a budget
         /// of `budget(state bytes)` or with no prefix cache (`None`, today's behaviour), in prompt
-        /// chunks of at most `chunk` tokens: each turn's output.
+        /// chunks of at most `chunk` tokens: each turn's output. With `disk` the engine may write
+        /// to disk, so the checkpoints go to files.
         fn hybrid_turns(
             budget: Option<fn(usize) -> usize>,
             chunk: usize,
             turns: &[Turn],
+            disk: bool,
         ) -> Vec<Out> {
             let prefix = if budget.is_some() { 64 } else { 0 };
             let (mut e, h) = engine(
@@ -13223,15 +13353,23 @@ mod tests {
                 false,
             );
             e.cfg.values[knob_id::PREFILL_CHUNK_TOKENS as usize] = chunk as f64;
+            let state = e.loaded.as_ref().unwrap().model.state_size();
             if let Some(budget) = budget {
-                let state = e.loaded.as_ref().unwrap().model.state_size();
                 e.sched.prefix.state_budget = budget(state);
             }
+            if disk {
+                e.sched.kv_spill_bytes = 1 << 30;
+            }
             let mut outs = Vec::new();
+            let mut files = 0;
             for turn in turns {
                 let r = turn(&outs);
                 outs.extend(drive(&mut e, &[h.submit(r).unwrap()]));
+                files = files.max(e.sched.prefix.files());
             }
+            // Each checkpoint the budget holds, there.
+            let holds = budget.is_some_and(|b| b(state) >= state);
+            assert_eq!(files > 0, disk && holds, "checkpoints in files");
             outs
         }
 
@@ -13275,8 +13413,8 @@ mod tests {
                     assert!(!logprobs || a.logprobs == b.logprobs, "{a:?} {b:?}");
                 }
             };
-            let off = hybrid_turns(None, 512, &turns);
-            let off16 = hybrid_turns(None, 16, &turns);
+            let off = hybrid_turns(None, 512, &turns, false);
+            let off16 = hybrid_turns(None, 16, &turns, false);
             let cached =
                 |outs: &[Out]| -> Vec<u32> { outs.iter().map(|o| o.usage.cached_tokens).collect() };
             // Without them only the parked session reuses: 49 prompt tokens and 4 fed answers.
@@ -13289,12 +13427,15 @@ mod tests {
                 (one, [0, 53, 0, 48, 0, 32, 32], [0, 53, 48, 48, 0, 0, 0]),
                 (none, [0, 53, 0, 0, 0, 0, 0], [0, 53, 0, 0, 0, 0, 0]),
             ] {
-                let on = hybrid_turns(Some(budget), 512, &turns);
-                assert_eq!(cached(&on), want);
-                same(&on, &off, false);
-                let on16 = hybrid_turns(Some(budget), 16, &turns);
-                assert_eq!(cached(&on16), want16);
-                same(&on16, &off16, true);
+                // In host memory and in files alike.
+                for disk in [false, true] {
+                    let on = hybrid_turns(Some(budget), 512, &turns, disk);
+                    assert_eq!(cached(&on), want, "disk {disk}");
+                    same(&on, &off, false);
+                    let on16 = hybrid_turns(Some(budget), 16, &turns, disk);
+                    assert_eq!(cached(&on16), want16, "disk {disk}");
+                    same(&on16, &off16, true);
+                }
             }
         }
 

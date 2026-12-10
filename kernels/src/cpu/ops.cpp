@@ -1192,6 +1192,12 @@ struct attn {
       k.row_f32(slots[p], ks.data() + p * kc);
       v.row_f32(slots[p], vs.data() + p * kc);
     }
+    // A q8_0 page's value is read as llama.cpp's Metal and CUDA attention reads it (larch.h larch_kv_pool):
+    // int8 times the f16 scale, rounded to f16, so a GPU may decode pages to f16 and run its f16 kernels.
+    if (k.dtype == LARCH_Q8_0) {
+      for (float& x : ks) x = f16_to_f32(f32_to_f16(x));
+      for (float& x : vs) x = f16_to_f32(f32_to_f16(x));
+    }
     // The query row once, as q.get gives each value: get is out of line, and the dot reads each value n times.
     qs.resize(size_t(q.cols));
     q.row_f32(row, qs.data());

@@ -188,6 +188,20 @@ pub(crate) struct Draft {
     held: Vec<Vec<u32>>,
 }
 
+/// One request's committed rows of a step, for [`Draft::observe`]: batch rows `rows`, from
+/// position `start`, of its tokens `seq` (the MTP block reads them). A draft tree's kept branch
+/// skips rows: row `rows[0] + t` holds the token at `start + t`, and the branch's rows go to the
+/// positions from `start` on. `untapped`: the step ran without the drafter's taps, so the request
+/// loses its seat.
+pub(crate) struct Fed<'a> {
+    pub(crate) id: u64,
+    pub(crate) session: u64,
+    pub(crate) start: usize,
+    pub(crate) rows: Vec<u32>,
+    pub(crate) seq: &'a [u32],
+    pub(crate) untapped: bool,
+}
+
 /// MTP guesses a check tries when no cap is asked: llama.cpp's `--draft-max` default.
 const MTP_DEFAULT_GUESSES: u32 = 3;
 
@@ -221,9 +235,11 @@ impl Draft {
         max_context: u32,
         seats: usize,
     ) -> Result<Draft, KError> {
-        let caches = (0..seats)
-            .map(|_| d.cache(dev, s, max_context))
-            .collect::<Result<_, _>>()?;
+        // One store for every seat's cache, so a pass attends over all its asks' blocks at once.
+        let caches = match seats {
+            0 => Vec::new(),
+            n => d.caches(dev, s, max_context, n as u32)?,
+        };
         let k = d.target_layers().len();
         let taps = Buffer::alloc(dev, 4 * (k * rows * d_model as usize) as u64)?;
         let iota = Buffer::alloc(dev, 4 * rows as u64)?;
@@ -375,39 +391,56 @@ impl Draft {
         Some(at)
     }
 
-    /// Feeds request `id`'s committed rows of the step whose taps [`Self::taps`] described for
-    /// `n` rows: batch rows `rows`, from position `start`, of its tokens `seq` (the MTP block reads
-    /// them). A draft tree's kept branch skips rows: row `rows[0] + t` holds the token at
-    /// `start + t`, and the branch's rows go to the positions from `start` on. `untapped`: the
-    /// step ran without the drafter's taps, so the request loses its seat.
-    #[allow(clippy::too_many_arguments)]
+    /// Feeds each request of `fed` its committed rows of the step whose taps [`Self::taps`]
+    /// described for `n` rows (see [`Fed`]). A DFlash drafter takes every seat's rows in one pass
+    /// ([`DflashDrafter::observe_caches`]), so its projections read their weights once for all the
+    /// step's requests, not once a request.
     pub(crate) fn observe(
         &mut self,
         s: &Stream,
         model: &dyn Model,
-        id: u64,
-        session: u64,
-        start: usize,
         n: usize,
-        rows: &[u32],
-        seq: &[u32],
-        untapped: bool,
+        fed: &[Fed<'_>],
     ) -> Result<(), KError> {
-        if untapped {
-            if let Some(i) = self.seat(id) {
-                self.seats[i] = Seat::Free;
-                self.held[i].clear();
+        // Each request's seat, its rows and their tokens, in order; a seat a second time (one
+        // request's rows twice in a step) runs the seats before it first.
+        let mut seated: Vec<(usize, &[u32], Vec<u32>)> = Vec::with_capacity(fed.len());
+        for f in fed {
+            if f.untapped {
+                if let Some(i) = self.seat(f.id) {
+                    self.seats[i] = Seat::Free;
+                    self.held[i].clear();
+                }
+                continue;
             }
+            if seated.iter().any(|&(i, ..)| Some(i) == self.seat(f.id)) {
+                self.feed(s, model, n, &seated)?;
+                seated.clear();
+            }
+            let Some(i) = self.sync(f.id, f.session, f.start as u32, f.seq) else {
+                continue;
+            };
+            let first = f.rows.first().copied().unwrap_or(0);
+            let tokens: Vec<u32> = (f.rows.iter())
+                .map(|&r| f.seq[f.start + (r - first) as usize])
+                .collect();
+            self.held[i].extend_from_slice(&tokens);
+            seated.push((i, &f.rows, tokens));
+        }
+        self.feed(s, model, n, &seated)
+    }
+
+    /// Runs [`Self::observe`]'s seats: each `(seat, rows, tokens)` into its seat's cache.
+    fn feed(
+        &mut self,
+        s: &Stream,
+        model: &dyn Model,
+        n: usize,
+        seated: &[(usize, &[u32], Vec<u32>)],
+    ) -> Result<(), KError> {
+        if seated.is_empty() {
             return Ok(());
         }
-        let Some(i) = self.sync(id, session, start as u32, seq) else {
-            return Ok(());
-        };
-        let first = rows.first().copied().unwrap_or(0);
-        let tokens: Vec<u32> = (rows.iter())
-            .map(|&r| seq[start + (r - first) as usize])
-            .collect();
-        self.held[i].extend_from_slice(&tokens);
         match &mut self.kind {
             Kind::Dflash {
                 d,
@@ -418,17 +451,21 @@ impl Draft {
             } => {
                 let k = d.target_layers().len() as i64;
                 let taps = Tensor::new(taps, 0, DType::F32, &[k * n as i64, *d_model])?;
-                d.observe_rows(s, &mut caches[i], &taps, rows)
+                let parts: Vec<(usize, &[u32])> = seated.iter().map(|(i, r, _)| (*i, *r)).collect();
+                d.observe_caches(s, caches, &taps, &parts)
             }
             Kind::Mtp { d, caches } => {
                 let t = model.transformer().ok_or(KError::InvalidArg)?;
-                // The MTP block checks chains: its rows are consecutive.
-                let first = rows.first().copied().unwrap_or(0);
-                let range = first..first + rows.len() as u32;
-                if !range.clone().eq(rows.iter().copied()) {
-                    return Err(KError::InvalidArg);
+                for (i, rows, tokens) in seated {
+                    // The MTP block checks chains: its rows are consecutive.
+                    let first = rows.first().copied().unwrap_or(0);
+                    let range = first..first + rows.len() as u32;
+                    if !range.clone().eq(rows.iter().copied()) {
+                        return Err(KError::InvalidArg);
+                    }
+                    d.observe(t, s, &mut caches[*i], n, range, tokens)?;
                 }
-                d.observe(t, s, &mut caches[i], n, range, &tokens)
+                Ok(())
             }
         }
     }

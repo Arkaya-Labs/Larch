@@ -285,8 +285,9 @@ fn a_q4_k_drafter_proposes() {
 
 /// One pass for several sequences gives each the guesses and chances it gets alone, bit for bit on
 /// the CPU, which computes each row on its own: DFlash and DFlash2 (its window's ring, its convs
-/// and selector), caches of different lengths, anchors and guess counts. Past the rows its load
-/// made room for, a pass is refused.
+/// and selector), caches of different lengths, anchors and guess counts, caches in one store (one
+/// attention call for every ask) and of their own. Past the rows its load made room for, a pass is
+/// refused.
 #[test]
 fn a_batched_proposal_is_each_ones_own() {
     let dev = Device::open(CPU).unwrap();
@@ -313,19 +314,21 @@ fn a_batched_proposal_is_each_ones_own() {
         let embed = Tensor::new(&eb, 0, edt, &es).unwrap();
         let head = Tensor::new(&hb, 0, hdt, &hs).unwrap();
         let rows = (ts[0] / one.target_layers().len() as i64) as u32;
-        // Three sequences fed the taps 1, 2 and 5 times, on each drafter.
-        let caches = |d: &DflashDrafter| -> Vec<larch_model::DraftCache> {
-            [1, 2, 5]
-                .map(|times| {
-                    let mut c = d.cache(&dev, &s, 256).unwrap();
-                    for _ in 0..times {
-                        d.observe(&s, &mut c, &taps, 0..rows).unwrap();
-                    }
-                    c
-                })
-                .into()
+        // Three sequences fed the taps 1, 2 and 5 times, on each drafter: caches of their own on
+        // the one-block load, one store of three (one attention call for all) on the larger.
+        let caches = |d: &DflashDrafter, store: bool| -> Vec<larch_model::DraftCache> {
+            let mut cs = match store {
+                true => d.caches(&dev, &s, 256, 3).unwrap(),
+                false => (0..3).map(|_| d.cache(&dev, &s, 256).unwrap()).collect(),
+            };
+            for (c, times) in cs.iter_mut().zip([1, 2, 5]) {
+                for _ in 0..times {
+                    d.observe(&s, c, &taps, 0..rows).unwrap();
+                }
+            }
+            cs
         };
-        let (alone, together) = (caches(&one), caches(&many));
+        let (alone, together) = (caches(&one, false), caches(&many, true));
         let block = one.block();
         let wants = [(1, block - 1), (5, 3), (9, 2)];
         let ask = |c, (anchor, n): (u32, u32)| larch_model::Ask {
@@ -366,6 +369,73 @@ fn a_batched_proposal_is_each_ones_own() {
                 .unwrap()
                 .is_empty()
         );
+    }
+}
+
+/// Several caches observed in one pass ([`DflashDrafter::observe_caches`]) each end as observing
+/// it alone leaves it, bit for bit on the CPU: consecutive and skipping rows, caches of different
+/// lengths, and passes whose 16 rows mix caches. A cache named twice is refused before any runs.
+#[test]
+fn caches_observed_together_match_each_alone() {
+    let dev = Device::open(CPU).unwrap();
+    let s = Stream::new(&dev).unwrap();
+    for name in ["dflash", "dflash2"] {
+        let path = Path::new(DATA).join(format!("{name}-tiny.gguf"));
+        let d = DflashDrafter::load(&path, &dev, &s).unwrap();
+        let bytes = std::fs::read(Path::new(DATA).join(format!("{name}-case.gguf"))).unwrap();
+        let g = Gguf::parse(&bytes).unwrap();
+        let load = |name: &str| {
+            let t = g.tensor(name).unwrap();
+            let at = (g.data_offset + t.offset) as usize;
+            let b = Buffer::alloc(&dev, t.bytes).unwrap();
+            s.upload(&b, 0, &bytes[at..at + t.bytes as usize]).unwrap();
+            (b, larch_model::gguf::dtype(t.ggml_type).unwrap(), t.shape())
+        };
+        let ((tb, tdt, ts), (eb, edt, es), (hb, hdt, hs)) = (
+            load("taps.0"),
+            load("token_embd.weight"),
+            load("output.weight"),
+        );
+        let taps = Tensor::new(&tb, 0, tdt, &ts).unwrap();
+        let embed = Tensor::new(&eb, 0, edt, &es).unwrap();
+        let head = Tensor::new(&hb, 0, hdt, &hs).unwrap();
+        let rows = (ts[0] / d.target_layers().len() as i64) as u32;
+        // Each cache's history first (1, 2 and 3 feeds of every row), then one step's rows.
+        let fresh = || -> Vec<larch_model::DraftCache> {
+            [1, 2, 3]
+                .map(|times| {
+                    let mut c = d.cache(&dev, &s, 256).unwrap();
+                    for _ in 0..times {
+                        d.observe(&s, &mut c, &taps, 0..rows).unwrap();
+                    }
+                    c
+                })
+                .into()
+        };
+        let all: Vec<u32> = (0..rows).collect();
+        let skip: Vec<u32> = (0..rows).rev().step_by(2).collect();
+        let step: [&[u32]; 3] = [&all, &skip, &all[..rows.min(3) as usize]];
+        let mut alone = fresh();
+        for (c, r) in alone.iter_mut().zip(step) {
+            d.observe_rows(&s, c, &taps, r).unwrap();
+        }
+        let mut together = fresh();
+        let parts: Vec<(usize, &[u32])> = vec![(2, step[2]), (0, step[0]), (1, step[1])];
+        d.observe_caches(&s, &mut together, &taps, &parts).unwrap();
+        for (i, (a, t)) in alone.iter().zip(&together).enumerate() {
+            assert_eq!(a.len(), t.len(), "{name} cache {i}");
+            let want = d.propose(&s, a, &embed, &head, 1, &[], 3).unwrap();
+            let got = d.propose(&s, t, &embed, &head, 1, &[], 3).unwrap();
+            assert_eq!(got, want, "{name} cache {i}");
+        }
+        let lens: Vec<u32> = together.iter().map(|c| c.len()).collect();
+        let twice: Vec<(usize, &[u32])> = vec![(0, &all[..1]), (0, &all[..1])];
+        assert!(d.observe_caches(&s, &mut together, &taps, &twice).is_err());
+        assert!(
+            d.observe_caches(&s, &mut together, &taps, &[(3, &all[..1])])
+                .is_err()
+        );
+        assert_eq!(together.iter().map(|c| c.len()).collect::<Vec<_>>(), lens);
     }
 }
 

@@ -12,7 +12,7 @@
 use super::*;
 use crate::StateBatch;
 use crate::gguf::Value;
-use larch_kernels::GdnState;
+use larch_kernels::{GdnState, Link};
 
 /// A loader lookup: a tensor by name and shape.
 type Find<'a> = &'a dyn Fn(&str, &[i64]) -> Result<W, LoadError>;
@@ -29,15 +29,31 @@ type Route<'a> = (
     Option<(&'a Tensor<'a>, &'a Tensor<'a>)>,
 );
 
-/// A routed step's tensors of [`Route`] but its row counts, which the batch holds.
+/// A routed step's tensors of [`Route`] but its row counts, which the batch holds, and a late-folding
+/// step's pending lengths and rows ([`States::pending`]).
 type StepRoute<'a> = Result<
     Option<(
         Tensor<'a>,
         Option<Tensor<'a>>,
         Option<(Tensor<'a>, Tensor<'a>)>,
+        Option<(Tensor<'a>, Tensor<'a>)>,
     )>,
     KError,
 >;
+
+/// A late-folding step's pending rows for one Gated DeltaNet layer ([`States::late`]): each sequence's
+/// count (`lens`, i32 `[seqs]`) and rows (`rows`, i32, into the tensors below, sequence by sequence) of the
+/// branches the last step's checks kept, that layer's record of them (`x` the conv input, `alpha` and
+/// `beta`, `[P, ..]` from the record's half this step does not write), and scratch for their conv
+/// outputs (`out`, f16 `[P, channels]`), which the delta rule then reads.
+struct Pending<'a> {
+    lens: &'a Tensor<'a>,
+    rows: &'a Tensor<'a>,
+    x: Tensor<'a>,
+    alpha: Tensor<'a>,
+    beta: Tensor<'a>,
+    out: Tensor<'a>,
+}
 
 /// Where the recurrent layers are, their geometry and the shared expert's width.
 #[derive(Clone, Debug, PartialEq)]
@@ -312,6 +328,9 @@ impl Scratch {
 pub(super) struct States {
     conv: Buffer,
     ssm: Buffer,
+    /// The host's side of `conv` and `ssm` where they are link memory ([`state_buffers`]): a
+    /// slot's state is copied out after one sync, not one download (a sync on Metal) a layer.
+    links: Option<[Link; 2]>,
     /// Qwen 4's n-gram conv state, [`Transformer::ple_slot_bytes`] a slot.
     ple: Option<Buffer>,
     slots: u32,
@@ -327,7 +346,8 @@ pub(super) struct States {
     /// `max_rows`), and a folding step's row parents (`[rows]` at `2 * max_rows`) and kept rows
     /// (`[seqs]` at `3 * max_rows`), which the Gated DeltaNet layers read in place of the batch's. A
     /// guessing load's capture always reads them, and [`Model::route_table`] writes them before
-    /// every replay.
+    /// every replay. A late-folding step's pending rows ([`States::pending`]) follow: each
+    /// sequence's count (`[seqs]` at `4 * max_rows`) and their rows (at `5 * max_rows`).
     route: Buffer,
     /// This step's routing ([`Transformer::route_state`]): Some(snapshots taken) when routed.
     step: Option<bool>,
@@ -339,6 +359,53 @@ pub(super) struct States {
     /// This routed step folds: the route holds each row's parent and each sequence's kept row,
     /// and the layers take the tree ops.
     folding: bool,
+    /// The replays [`Transformer::check_end`] queued (`LARCH_GDN_BATCH_REPLAY`), which
+    /// [`Transformer::settle`] runs together before anything reads or writes a slot's state or
+    /// the record. A cell, so a read of a slot's state behind `&self` settles them too.
+    queued: std::cell::RefCell<Vec<Rerun>>,
+    /// The folds a folding [`Transformer::check_end_path`] queued (`LARCH_GDN_BATCH_REPLAY`, or
+    /// late), which [`Transformer::settle`] runs with them ([`Transformer::fold_batches`]).
+    folds: std::cell::RefCell<Vec<Fold>>,
+    /// Folds run late, as Splash's do ([`Transformer::set_late_folds`]; folding only): a check's
+    /// kept branch stays queued past the step, and the next step's Gated DeltaNet layers run it
+    /// first for each of its sequences that the step checks again, in the same tree ops
+    /// (`larch_gdn_conv_tree_fold`, `larch_gdn_tree_fold`), so its state is read and written once.
+    /// Other folds run in a pass before the step, as they do otherwise. The record then holds two
+    /// halves of `REPLAY_ROWS` rows, which steps write in turn (`half`), so the rows a fold reads
+    /// outlive the next step's own.
+    late: bool,
+    /// The record's half this step writes (0 or 1; always 0 unless late).
+    half: u32,
+    /// A late-folding step's pending rows in all ([`Transformer::fold_route`]); None for any other.
+    pending: Option<i64>,
+}
+
+/// A folding check's kept branch, to run again from the record ([`Transformer::fold_rows`]): its
+/// recorded rows from row `from` of the step, as `parents` (one a row, up to the branch's last) links
+/// them, on physical slot `at`, keeping the state after row `keep`.
+#[derive(Clone, Debug, PartialEq)]
+struct Fold {
+    at: u32,
+    from: u32,
+    parents: Vec<i32>,
+    keep: u32,
+}
+
+/// The rows of `f`'s kept branch in order, from its first row to `keep`, as `parents` links them.
+/// `InvalidArg` for a row past `parents` or a parent at or after its row.
+fn kept_branch(f: &Fold) -> Result<Vec<i32>, KError> {
+    let mut rows = Vec::new();
+    let mut t = i32::try_from(f.keep).map_err(|_| KError::InvalidArg)?;
+    while t >= 0 {
+        let p = *f.parents.get(t as usize).ok_or(KError::InvalidArg)?;
+        if p >= t {
+            return Err(KError::InvalidArg);
+        }
+        rows.push(t);
+        t = p;
+    }
+    rows.reverse();
+    Ok(rows)
 }
 
 /// A begun check: `rows` rows of sequence slot `slot`, from row `row0` of its step. Its first row
@@ -364,6 +431,76 @@ impl Check {
     }
 }
 
+/// A check's kept rows past its first, to run again from the record ([`Transformer::check_end`]):
+/// rows `from..from + n` on physical slot `at`, the last row's state snapshotted into `into`.
+/// `into` is Some exactly when `at` is the spare the check snapshotted its first row into, which
+/// `check_end` frees: no state after the rerun is read from it. Else the sequence lives on in `at`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Rerun {
+    at: u32,
+    into: Option<u32>,
+    from: u32,
+    n: u32,
+}
+
+/// One rerun of record rows `from..from + snaps.len()` ([`Transformer::replay_rows`]): sequences of
+/// `lens` rows on physical `slots`, each row's snapshot slot in `snaps` (-1 for none).
+#[derive(Debug, PartialEq)]
+struct Batch {
+    from: u32,
+    slots: Vec<i32>,
+    lens: Vec<i32>,
+    snaps: Vec<i32>,
+}
+
+/// `reruns` (one step's, each on its own slots) in few [`Batch`]es: in row order, a rerun joins the
+/// batch before it when that batch's last rerun snapshots its kept row elsewhere (`into`), whose
+/// sequence then runs on over the rows between them (the other checks' rows and other sequences')
+/// into its freed spare alone, as long as that sequence stays within a check's rows
+/// ([`Transformer::CHECK_ROWS`]: adjacent checks, the engine's check step), so it costs no more than
+/// its check did. One that lives on where it runs ends its batch. Each batch names every slot once,
+/// as the Gated DeltaNet ops ask.
+// ponytail: a rerun that lives on where it runs (its check ran in a spare and kept rows) ends its
+// batch, as the gap after it would cost a spare's whole state each layer; route it into its freed
+// spare instead if a Mac profile shows such split batches.
+fn batches(mut reruns: Vec<Rerun>) -> Vec<Batch> {
+    reruns.sort_unstable_by_key(|r| r.from);
+    let mut out: Vec<Batch> = Vec::new();
+    let mut open = false;
+    for r in reruns {
+        let joins = out.last_mut().filter(|b| {
+            let end = u64::from(b.from) + b.snaps.len() as u64;
+            let last = b.lens.last().map_or(0, |&l| l as u64);
+            let run_on = (u64::from(r.from) + last).checked_sub(end);
+            open && run_on.is_some_and(|n| n >= last && n <= u64::from(Transformer::CHECK_ROWS))
+        });
+        let b = match joins {
+            Some(b) => {
+                let gap = r.from - b.from - b.snaps.len() as u32;
+                *b.lens.last_mut().expect("a joined batch has a sequence") += gap as i32;
+                b.snaps.extend(std::iter::repeat_n(-1, gap as usize));
+                b
+            }
+            None => {
+                out.push(Batch {
+                    from: r.from,
+                    slots: Vec::new(),
+                    lens: Vec::new(),
+                    snaps: Vec::new(),
+                });
+                out.last_mut().expect("just pushed")
+            }
+        };
+        b.slots.push(r.at as i32);
+        b.lens.push(r.n as i32);
+        b.snaps
+            .extend(std::iter::repeat_n(-1, r.n.saturating_sub(1) as usize));
+        b.snaps.push(r.into.map_or(-1, |p| p as i32));
+        open = r.into.is_some();
+    }
+    out
+}
+
 /// The most rows of a step [`Replay`] records: a check step's checks and one row for every other
 /// sequence ([`Transformer::check_begin`] refuses a check past it). 96: [`Transformer::CHECK_SLOTS`]
 /// checks of [`Transformer::CHECK_ROWS`] rows and 32 other sequences; each row costs the record a
@@ -374,42 +511,45 @@ const REPLAY_ROWS: i64 = 96;
 /// A guessing load's record of each Gated DeltaNet layer's inputs in its last step of up to
 /// `REPLAY_ROWS` rows (the conv input `[rows, channels]` f16, then alpha and beta `[rows, v_heads]`
 /// f32), which the layers write in place of the scratch, so recording costs no op; then four i32
-/// tables of `REPLAY_ROWS`, indexed by a check's rows: each replay's physical slot and row count
-/// (at the check's first row), its snapshot table or, folding, its rows' parents, and its kept row
-/// (at the check's first row). [`Transformer::check_end`] replays a check's kept rows from it.
+/// tables of the record's rows, indexed by them: each replay's physical slots and row counts (at its
+/// first row), its snapshot table or, folding, its rows' parents, and its kept row (at its first
+/// row). [`Transformer::check_end`] replays a check's kept rows from it. A late-folding load
+/// ([`States::late`]) records its steps into two halves of `REPLAY_ROWS` rows in turn, so a step's
+/// layers read the rows the last step kept (its folds) from the half the step does not write.
 struct Replay {
     buf: Buffer,
+    /// Its rows: `REPLAY_ROWS`, or twice that for a late-folding load.
+    rows: i64,
 }
 
 impl Replay {
-    fn layer_bytes(h: &Hybrid) -> u64 {
+    fn layer_bytes(h: &Hybrid, rows: i64) -> u64 {
         let (ch, vh) = (h.channels(), i64::from(h.v_heads));
-        let b = DType::F16.bytes((REPLAY_ROWS * ch) as u64)
-            + 2 * DType::F32.bytes((REPLAY_ROWS * vh) as u64);
+        let b = DType::F16.bytes((rows * ch) as u64) + 2 * DType::F32.bytes((rows * vh) as u64);
         b.next_multiple_of(256)
     }
 
     /// Where the i32 tables start, past every layer's inputs.
-    fn args_at(h: &Hybrid) -> u64 {
-        Self::layer_bytes(h) * u64::from(h.gdn_layers())
+    fn args_at(h: &Hybrid, rows: i64) -> u64 {
+        Self::layer_bytes(h, rows) * u64::from(h.gdn_layers())
     }
 
-    /// The device bytes of a load's record.
-    fn bytes(h: &Hybrid) -> u64 {
-        Self::args_at(h) + DType::I32.bytes(4 * REPLAY_ROWS as u64)
+    /// The device bytes of a load's record of `rows` rows.
+    fn bytes(h: &Hybrid, rows: i64) -> u64 {
+        Self::args_at(h, rows) + DType::I32.bytes(4 * rows as u64)
     }
 
-    /// Where Qwen 4's n-gram conv inputs (`[REPLAY_ROWS, hc d]` f16) start, past the tables.
-    fn ple_at(h: &Hybrid) -> u64 {
-        Self::bytes(h).next_multiple_of(256)
+    /// Where Qwen 4's n-gram conv inputs (`[rows, hc d]` f16) start, past the tables.
+    fn ple_at(h: &Hybrid, rows: i64) -> u64 {
+        Self::bytes(h, rows).next_multiple_of(256)
     }
 
     /// Layer `layer`'s conv input, alpha and beta at rows `from..from + n` of the record.
     fn rows(&self, h: &Hybrid, layer: u32, from: i64, n: i64) -> Result<[Tensor<'_>; 3], KError> {
         let (ch, vh) = (h.channels(), i64::from(h.v_heads));
-        let base = u64::from(layer) * Self::layer_bytes(h);
-        let alpha = base + DType::F16.bytes((REPLAY_ROWS * ch) as u64);
-        let beta = alpha + DType::F32.bytes((REPLAY_ROWS * vh) as u64);
+        let base = u64::from(layer) * Self::layer_bytes(h, self.rows);
+        let alpha = base + DType::F16.bytes((self.rows * ch) as u64);
+        let beta = alpha + DType::F32.bytes((self.rows * vh) as u64);
         let row = |at: u64| at + DType::F32.bytes((from * vh) as u64);
         let qkv = base + DType::F16.bytes((from * ch) as u64);
         Ok([
@@ -420,8 +560,8 @@ impl Replay {
     }
 
     /// Byte `i` of the i32 tables.
-    fn arg(h: &Hybrid, i: i64) -> u64 {
-        Self::args_at(h) + DType::I32.bytes(i as u64)
+    fn arg(&self, h: &Hybrid, i: i64) -> u64 {
+        Self::args_at(h, self.rows) + DType::I32.bytes(i as u64)
     }
 }
 
@@ -437,6 +577,43 @@ fn gdn_state<'a>(h: &Hybrid, st: &'a States) -> GdnState<'a> {
         v_heads: h.v_heads,
         head_dim: h.head_dim,
     }
+}
+
+/// `conv` and `ssm` bytes of state buffers: link memory with `LARCH_STATE_LINK=1` where the
+/// backend has it (Metal, the CPU devices), which [`Transformer::read_state`] and
+/// [`Transformer::copy_slot`] read in place after one sync; device memory otherwise.
+fn state_buffers(
+    dev: &Device,
+    conv: u64,
+    ssm: u64,
+) -> Result<([Buffer; 2], Option<[Link; 2]>), KError> {
+    if state_link() {
+        match Buffer::alloc_link(dev, conv.max(1)) {
+            Ok((c, cl)) => {
+                let (s, sl) = Buffer::alloc_link(dev, ssm.max(1))?;
+                return Ok(([c, s], Some([cl, sl])));
+            }
+            Err(KError::Unsupported) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((
+        [
+            Buffer::alloc(dev, conv.max(1))?,
+            Buffer::alloc(dev, ssm.max(1))?,
+        ],
+        None,
+    ))
+}
+
+/// `LARCH_STATE_LINK=1`: the recurrent state lives in link memory ([`state_buffers`]), so a state
+/// save (a prompt's checkpoint, a parked turn's spill) waits on the device once, not once a layer
+/// (61 waits a slot on the 35B).
+// ponytail: off until a Mac A/B shows the prompt steps' saves faster with the check steps' GDN time
+// unchanged; then on where the backend has link memory.
+fn state_link() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARCH_STATE_LINK").is_ok_and(|v| v == "1"))
 }
 
 impl States {
@@ -488,7 +665,14 @@ impl Transformer {
 
     /// The device bytes [`Model::alloc_checks`] adds to a load of `g` for `spares` spares (at most
     /// [`Transformer::CHECK_SLOTS`]) and its check steps' record; 0 for any other arch or no spare.
-    pub fn check_bytes(g: &Gguf, c: &ModelConfig, spares: u32) -> Result<u64, LoadError> {
+    /// Where the load's checks `fold` ([`crate::checks_fold`]) a model without Qwen 4's n-gram conv
+    /// takes no spare, only the record (8 spares are ~563 MB on the 35B hybrid MoE).
+    pub fn check_bytes(
+        g: &Gguf,
+        c: &ModelConfig,
+        spares: u32,
+        fold: bool,
+    ) -> Result<u64, LoadError> {
         let Some(h) = Hybrid::from_gguf(g, c)? else {
             return Ok(0);
         };
@@ -500,8 +684,12 @@ impl Transformer {
         // Qwen 4's n-gram conv: its spares' history, and its inputs in the record past the layers'.
         let ple = qwen4::Qwen4::check_bytes(g, c, spares, REPLAY_ROWS as u64)?;
         let record = match ple {
-            0 => Replay::bytes(&h),
-            _ => Replay::ple_at(&h),
+            // Late folds record their steps in two halves (`LARCH_LATE_FOLD=1`, where the backend
+            // has the fold ops: counted either way).
+            0 if fold && super::late_folds() => return Ok(Replay::bytes(&h, 2 * REPLAY_ROWS)),
+            0 if fold => return Ok(Replay::bytes(&h, REPLAY_ROWS)),
+            0 => Replay::bytes(&h, REPLAY_ROWS),
+            _ => Replay::ple_at(&h, REPLAY_ROWS),
         };
         Ok((conv + ssm)
             .saturating_mul(u64::from(h.gdn_layers()))
@@ -529,7 +717,7 @@ impl Transformer {
         let state = (conv + ssm)
             .saturating_mul(u64::from(h.gdn_layers()))
             .saturating_mul(u64::from(slots));
-        let route = DType::I32.bytes(4 * u64::from(rows));
+        let route = DType::I32.bytes(6 * u64::from(rows));
         let scratch: u64 = Scratch::sizes(&h, c, i64::from(rows)).iter().sum();
         // As the loader's `proj` and `side` take them.
         // Float (and Qwen 4's bf16) matrices, which the loader copies to f16.
@@ -583,7 +771,7 @@ impl Transformer {
     /// State for `slots` sequences, zeroed, with no check spares ([`Model::alloc_checks`]); replaces
     /// any earlier state. `DoesNotFit` past the device.
     pub fn alloc_state(&mut self, s: &Stream, slots: u32) -> Result<(), LoadError> {
-        self.alloc_slots(s, slots, 0, false)
+        self.alloc_slots(s, slots, 0, 0)
     }
 
     /// [`Model::alloc_checks`]: the state again, zeroed, with its checks' record and `spares`
@@ -599,9 +787,15 @@ impl Transformer {
             && self.fold_checks
             && self.ple_wide().is_none()
             && self.probe_fold(s).is_ok();
-        self.alloc_slots(s, slots, if fold { 0 } else { spares }, spares > 0)?;
+        let late = fold && self.late_folds && self.probe_late(s).is_ok();
+        let record = match (spares > 0, late) {
+            (false, _) => 0,
+            (true, false) => REPLAY_ROWS,
+            (true, true) => 2 * REPLAY_ROWS,
+        };
+        self.alloc_slots(s, slots, if fold { 0 } else { spares }, record)?;
         if let Some(st) = &mut self.states {
-            st.fold = fold;
+            (st.fold, st.late) = (fold, late);
         }
         Ok(())
     }
@@ -611,6 +805,20 @@ impl Transformer {
     /// From the next `alloc_checks`.
     pub fn set_check_fold(&mut self, on: bool) {
         self.fold_checks = on;
+    }
+
+    /// Whether a check's [`Model::end_check`] queues its replay (unfolded) or fold (folding), for one
+    /// pass over all the step's at the next [`Transformer::settle`] (`LARCH_GDN_BATCH_REPLAY=1`), else
+    /// runs it at once. From the next `end_check`; work already queued still runs at the next settle.
+    pub fn set_batch_replays(&mut self, on: bool) {
+        self.batch_replays = on;
+    }
+
+    /// Whether [`Model::alloc_checks`] runs a folding load's folds late, in the next step's Gated
+    /// DeltaNet layers where it checks the same sequence ([`States::late`]; `LARCH_LATE_FOLD=1`), where
+    /// the backend has the fold ops. From the next `alloc_checks`.
+    pub fn set_late_folds(&mut self, on: bool) {
+        self.late_folds = on;
     }
 
     /// The tree ops on no rows, which write nothing: `Unsupported` from a backend without them.
@@ -638,12 +846,41 @@ impl Transformer {
         )
     }
 
+    /// The fold ops on no rows, which write nothing: `Unsupported` from a backend without them.
+    fn probe_late(&self, s: &Stream) -> Result<(), KError> {
+        let gdn = self.layers.iter().find_map(|l| match &l.mixer {
+            Mixer::Gdn(g) => Some(g),
+            Mixer::Attn(_) => None,
+        });
+        let (Some(st), Some(l)) = (&self.states, gdn) else {
+            return Err(KError::Unsupported);
+        };
+        let (hy, sc) = self.hybrid()?;
+        let (ch, vh) = (hy.channels(), i64::from(hy.v_heads));
+        let none = Tensor::new(&st.route, 0, DType::I32, &[0])?;
+        let x = Tensor::new(&sc.qkv, 0, DType::F16, &[0, ch])?;
+        let conv = Tensor::new(&sc.conv, 0, DType::F16, &[0, ch])?;
+        let ab = Tensor::new(&sc.ab, 0, DType::F32, &[0, vh])?;
+        let o = Tensor::new(&sc.o, 0, DType::F16, &[0, hy.v_dim()])?;
+        let (gs, eps) = (gdn_state(hy, st), self.cfg.rms_eps);
+        let (dt, a, cw) = (self.t(l.dt)?, self.t(l.a)?, self.t(l.conv)?);
+        let (layer, n) = (l.layer, &none);
+        ops::gdn_conv_tree_fold(
+            s, &x, &cw, &gs, layer, n, n, n, None, &x, n, n, &conv, &conv,
+        )?;
+        ops::gdn_tree_fold(
+            s, &conv, &ab, &ab, &dt, &a, eps, &gs, layer, n, n, n, None, &conv, &ab, &ab, n, n, &o,
+        )
+    }
+
+    /// The state for `slots` sequences and `spares` spares, zeroed, with a record of `record` rows
+    /// (none for 0).
     fn alloc_slots(
         &mut self,
         s: &Stream,
         slots: u32,
         spares: u32,
-        record: bool,
+        record: i64,
     ) -> Result<(), LoadError> {
         let Some(h) = &self.hybrid else {
             return Err(LoadError::UnsupportedArch);
@@ -656,22 +893,26 @@ impl Transformer {
         let alloc = |b: u64| Buffer::alloc(dev, b.max(1)).map_err(|e| fit_err(dev, b, e));
         // Qwen 4's record holds its n-gram conv inputs past the layers'.
         let record_bytes = match self.ple_wide() {
-            Some(wide) => Replay::ple_at(h) + DType::F16.bytes((REPLAY_ROWS * wide) as u64),
-            None => Replay::bytes(h),
+            Some(wide) => Replay::ple_at(h, record) + DType::F16.bytes((record * wide) as u64),
+            None => Replay::bytes(h, record),
         };
         let replay = match record {
-            false => None,
-            true => Some(Replay {
+            0 => None,
+            rows => Some(Replay {
                 buf: alloc(record_bytes)?,
+                rows,
             }),
         };
         let ple = match self.ple_slot_bytes() {
             0 => None,
             c => Some(alloc(c * u64::from(phys))?),
         };
+        let ([conv_buf, ssm_buf], links) =
+            state_buffers(dev, conv * n, ssm * n).map_err(|e| fit_err(dev, (conv + ssm) * n, e))?;
         let st = States {
-            conv: alloc(conv * n)?,
-            ssm: alloc(ssm * n)?,
+            conv: conv_buf,
+            ssm: ssm_buf,
+            links,
             ple,
             slots,
             phys,
@@ -679,10 +920,15 @@ impl Transformer {
             free: (slots..phys).collect(),
             checks: Vec::new(),
             replay,
-            route: alloc(DType::I32.bytes(4 * self.max_rows as u64))?,
+            route: alloc(DType::I32.bytes(6 * self.max_rows as u64))?,
             step: None,
             fold: false,
             folding: false,
+            queued: Default::default(),
+            folds: Default::default(),
+            late: false,
+            half: 0,
+            pending: None,
         };
         self.states = Some(st);
         for slot in 0..slots {
@@ -697,6 +943,7 @@ impl Transformer {
     // ponytail: old and new buffers coexist (no data lost on an OOM), so a grow needs room for the
     // whole new state; download, free and upload when a 5th chat waits beside room for one slot.
     pub(super) fn grow_slots(&mut self, s: &Stream, want: u32, room: u64) -> Result<u32, KError> {
+        self.settle(s)?;
         let pc = self.ple_slot_bytes();
         let (Some(h), Some(st)) = (&self.hybrid, &mut self.states) else {
             return Err(KError::InvalidArg);
@@ -715,10 +962,11 @@ impl Transformer {
         let (old, grow) = (st.slots, slots - st.slots);
         let phys = st.phys + grow;
         let dev = s.device();
-        let new = [
-            Buffer::alloc(dev, (conv * layers * u64::from(phys)).max(1))?,
-            Buffer::alloc(dev, (ssm * layers * u64::from(phys)).max(1))?,
-        ];
+        let (new, new_links) = state_buffers(
+            dev,
+            conv * layers * u64::from(phys),
+            ssm * layers * u64::from(phys),
+        )?;
         let new_ple = match &st.ple {
             Some(_) => Some(Buffer::alloc(dev, (pc * u64::from(phys)).max(1))?),
             None => None,
@@ -746,6 +994,7 @@ impl Transformer {
         }
         let [conv_buf, ssm_buf] = new;
         st.ple = new_ple;
+        st.links = new_links;
         let moved = |p: u32| if p < old { p } else { p + grow };
         (st.conv, st.ssm, st.slots, st.phys) = (conv_buf, ssm_buf, slots, phys);
         st.map = (st.map.iter().map(|&p| moved(p)))
@@ -760,6 +1009,7 @@ impl Transformer {
 
     /// Zeroes `slot` in every layer: the state before position 0.
     pub(super) fn zero_slot(&mut self, s: &Stream, slot: u32) -> Result<(), KError> {
+        self.settle(s)?;
         let pc = self.ple_slot_bytes();
         let (Some(h), Some(st)) = (&self.hybrid, &mut self.states) else {
             return Err(KError::InvalidArg);
@@ -787,6 +1037,7 @@ impl Transformer {
     // ponytail: through the host (the ABI has no device copy); 64 MB a slot on the 35B. Add a copy
     // op when a profile shows it beside the prefill it saves.
     pub fn copy_slot(&mut self, s: &Stream, from: u32, to: u32) -> Result<(), KError> {
+        self.settle(s)?;
         let pc = self.ple_slot_bytes();
         let (Some(h), Some(st)) = (&self.hybrid, &mut self.states) else {
             return Err(KError::InvalidArg);
@@ -801,11 +1052,19 @@ impl Transformer {
         st.release(to);
         let (conv, ssm) = h.slot_bytes();
         let mut host = vec![0u8; conv.max(ssm).max(pc) as usize];
+        // Link memory: `src` as the queued work leaves it, read in place; the uploads below write
+        // only `to`.
+        if st.links.is_some() {
+            s.sync()?;
+        }
         for layer in 0..u64::from(h.gdn_layers()) {
             let at = |slot: u32| layer * u64::from(st.phys) + u64::from(slot);
-            for (buf, n) in [(&st.conv, conv), (&st.ssm, ssm)] {
+            for (i, (buf, n)) in [(&st.conv, conv), (&st.ssm, ssm)].into_iter().enumerate() {
                 let host = &mut host[..n as usize];
-                s.download(buf, at(src) * n, host)?;
+                match &st.links {
+                    Some(links) => links[i].read(at(src) * n, host)?,
+                    None => s.download(buf, at(src) * n, host)?,
+                }
                 s.upload(buf, at(to) * n, host)?;
             }
         }
@@ -835,6 +1094,7 @@ impl Transformer {
 
     /// [`Self::state_bytes`] into `out`, which must be [`Self::state_size`] bytes, else `InvalidArg`.
     pub fn read_state(&self, s: &Stream, slot: u32, out: &mut [u8]) -> Result<(), KError> {
+        self.settle(s)?;
         let (Some(h), Some(st)) = (&self.hybrid, &self.states) else {
             return Err(KError::InvalidArg);
         };
@@ -848,11 +1108,23 @@ impl Transformer {
         if let Some(c) = &st.ple {
             s.download(c, p * pc as u64, tail)?;
         }
+        // Link memory: one wait for the queued work, then every layer read in place.
+        if st.links.is_some() {
+            s.sync()?;
+        }
         for (layer, o) in out.chunks_exact_mut((conv + ssm) as usize).enumerate() {
             let at = layer as u64 * u64::from(st.phys) + p;
             let (c, r) = o.split_at_mut(conv as usize);
-            s.download(&st.conv, at * conv, c)?;
-            s.download(&st.ssm, at * ssm, r)?;
+            match &st.links {
+                Some([cl, sl]) => {
+                    cl.read(at * conv, c)?;
+                    sl.read(at * ssm, r)?;
+                }
+                None => {
+                    s.download(&st.conv, at * conv, c)?;
+                    s.download(&st.ssm, at * ssm, r)?;
+                }
+            }
         }
         Ok(())
     }
@@ -860,6 +1132,7 @@ impl Transformer {
     /// Writes [`Self::state_bytes`]' bytes into `slot`, after the queued work: a reload carries a
     /// parked sequence's state across. `InvalidArg` for a slot out of range or bytes of another size.
     pub fn set_state_bytes(&mut self, s: &Stream, slot: u32, bytes: &[u8]) -> Result<(), KError> {
+        self.settle(s)?;
         let pc = self.ple_slot_bytes();
         let (Some(h), Some(st)) = (&self.hybrid, &mut self.states) else {
             return Err(KError::InvalidArg);
@@ -951,6 +1224,8 @@ impl Transformer {
     /// more replays its kept rows past the first there and snapshots the last into its own slot,
     /// where it lives on. One that checked in a spare has its first row in its own slot, where it
     /// replays and lives again, unless it kept every row (then it stays). The other spares free.
+    /// With [`Transformer::set_batch_replays`] the replay queues for [`Transformer::settle`], which
+    /// runs the step's together; the map and spares move here either way.
     /// `InvalidArg` for `kept` out of range or no check on `slot`, and for a check whose step did
     /// not run, which it drops.
     pub(super) fn check_end(&mut self, s: &Stream, slot: u32, kept: u32) -> Result<(), KError> {
@@ -991,9 +1266,47 @@ impl Transformer {
                 (kept > 1).then_some((slot, None))
             }
         };
-        match replay {
-            Some((at, into)) => self.replay_rows(s, at, into, c.row0 + 1, kept - 1),
-            None => Ok(()),
+        let Some((at, into)) = replay else {
+            return Ok(());
+        };
+        let (from, n) = (c.row0 + 1, kept - 1);
+        let r = Rerun { at, into, from, n };
+        // Batched, the step's other checks' replays join this one at the next settle.
+        if self.batch_replays {
+            st.queued.get_mut().push(r);
+            return Ok(());
+        }
+        self.replay_rows(s, vec![r])
+    }
+
+    /// Runs the replays [`Transformer::check_end`] queued (`LARCH_GDN_BATCH_REPLAY`) in the fewest
+    /// passes ([`Transformer::replay_rows`]): before anything reads or writes a slot's state or the
+    /// record (the next step's routing, a graph's route table, a check's begin, a slot's copy,
+    /// reset, read, write or growth), and after the engine's last `end_check` of a step
+    /// ([`Model::settle_checks`]). `InvalidArg` under a capture with replays queued, which would
+    /// run them again at every launch of the graph.
+    pub(super) fn settle(&self, s: &Stream) -> Result<(), KError> {
+        let Some(st) = &self.states else {
+            return Ok(());
+        };
+        if st.queued.borrow().is_empty() && st.folds.borrow().is_empty() {
+            return Ok(());
+        }
+        if s.capturing() {
+            return Err(KError::InvalidArg);
+        }
+        let (queued, folds) = (st.queued.take(), st.folds.take());
+        self.replay_rows(s, queued)?;
+        self.fold_batches(s, folds)
+    }
+
+    /// [`Transformer::settle`] between a step's checks and the next step's routing (a check's begin,
+    /// [`Model::settle_checks`]), which touch no slot's state: a late-folding load's folds stay
+    /// queued for [`Transformer::route_rows`], which runs them in or before the next step.
+    pub(super) fn settle_step(&self, s: &Stream) -> Result<(), KError> {
+        match &self.states {
+            Some(st) if st.late && st.queued.borrow().is_empty() => Ok(()),
+            _ => self.settle(s),
         }
     }
 
@@ -1035,7 +1348,83 @@ impl Transformer {
             return Ok(());
         }
         let parents: Vec<i32> = (0..=last).map(|t| c.parent(t)).collect();
+        // Batched or late, the step's other checks' folds join this one at the next settle, or the
+        // next step runs it.
+        if self.batch_replays || st.late {
+            let fold = Fold {
+                at: slot,
+                from: c.row0,
+                parents,
+                keep: last,
+            };
+            st.folds.get_mut().push(fold);
+            return Ok(());
+        }
         self.fold_rows(s, slot, c.row0, &parents, last)
+    }
+
+    /// Runs `folds` (a step's, queued by [`Transformer::check_end_path`]) from the record through every
+    /// Gated DeltaNet layer's tree ops in few passes, each fold's sequence keeping its branch's last row,
+    /// as [`Transformer::fold_rows`] does one at a time. A pass names each of its folds' slots once on its
+    /// rows, in row order; the rows between one fold and the next (other sequences' rows, a check's rows
+    /// past its kept branch) run on as the earlier fold's sequence, a chain after its kept row, so they
+    /// change no state, while that sequence stays within a check's rows ([`Transformer::CHECK_ROWS`], a
+    /// chunk of Metal's few-row GDN kernel); past it the next fold starts a pass. Outputs are dropped.
+    /// `InvalidArg` for a fold of no rows, past the record or over another's rows.
+    fn fold_batches(&self, s: &Stream, mut folds: Vec<Fold>) -> Result<(), KError> {
+        if folds.is_empty() {
+            return Ok(());
+        }
+        let (hy, _) = self.hybrid()?;
+        let st = self.states.as_ref().ok_or(KError::InvalidArg)?;
+        let rec = st.replay.as_ref().ok_or(KError::InvalidArg)?;
+        folds.sort_unstable_by_key(|f| f.from);
+        let end = |f: &Fold| i64::from(f.from) + f.parents.len() as i64;
+        let apart = folds.windows(2).all(|w| end(&w[0]) <= i64::from(w[1].from));
+        if !apart
+            || folds
+                .iter()
+                .any(|f| f.parents.is_empty() || end(f) > rec.rows)
+        {
+            return Err(KError::InvalidArg);
+        }
+        let i32s = |i: i64, len: i64| Tensor::new(&rec.buf, rec.arg(hy, i), DType::I32, &[len]);
+        let mut next = folds.iter().peekable();
+        while let Some(first) = next.next() {
+            let from = i64::from(first.from);
+            let (mut slots, mut lens, mut keeps, mut parents) = (vec![], vec![], vec![], vec![]);
+            let mut f = first;
+            loop {
+                slots.push(f.at as i32);
+                keeps.push(f.keep as i32);
+                parents.extend_from_slice(&f.parents);
+                let len = f.parents.len() as i64;
+                let gap = next.peek().map(|g| i64::from(g.from) - end(f));
+                match gap.filter(|&g| len + g <= i64::from(Transformer::CHECK_ROWS)) {
+                    Some(g) => {
+                        parents.extend((len..len + g).map(|t| t as i32 - 1));
+                        lens.push((len + g) as i32);
+                        f = next.next().expect("peeked");
+                    }
+                    None => {
+                        lens.push(len as i32);
+                        break;
+                    }
+                }
+            }
+            let (n, seqs) = (parents.len() as i64, slots.len() as i64);
+            s.upload(&rec.buf, rec.arg(hy, from), &slots)?;
+            s.upload(&rec.buf, rec.arg(hy, rec.rows + from), &lens)?;
+            s.upload(&rec.buf, rec.arg(hy, 2 * rec.rows + from), &parents)?;
+            s.upload(&rec.buf, rec.arg(hy, 3 * rec.rows + from), &keeps)?;
+            let tree = (
+                &i32s(2 * rec.rows + from, n)?,
+                &i32s(3 * rec.rows + from, seqs)?,
+            );
+            let (slots, lens) = (&i32s(from, seqs)?, &i32s(rec.rows + from, seqs)?);
+            self.rerun(s, from, n, (slots, lens, None, Some(tree)))?;
+        }
+        Ok(())
     }
 
     /// Runs the last step's recorded rows `from..from + parents.len()` (a check's tree, as
@@ -1053,60 +1442,56 @@ impl Transformer {
         let st = self.states.as_ref().ok_or(KError::InvalidArg)?;
         let rec = st.replay.as_ref().ok_or(KError::InvalidArg)?;
         let (from, n) = (i64::from(from), parents.len() as i64);
-        if n == 0 || from + n > REPLAY_ROWS {
+        if n == 0 || from + n > rec.rows {
             return Err(KError::InvalidArg);
         }
-        let i32s = |i: i64, len: i64| Tensor::new(&rec.buf, Replay::arg(hy, i), DType::I32, &[len]);
-        s.upload(&rec.buf, Replay::arg(hy, from), &[at as i32])?;
-        s.upload(&rec.buf, Replay::arg(hy, REPLAY_ROWS + from), &[n as i32])?;
-        s.upload(&rec.buf, Replay::arg(hy, 2 * REPLAY_ROWS + from), parents)?;
-        s.upload(
-            &rec.buf,
-            Replay::arg(hy, 3 * REPLAY_ROWS + from),
-            &[keep as i32],
-        )?;
+        let i32s = |i: i64, len: i64| Tensor::new(&rec.buf, rec.arg(hy, i), DType::I32, &[len]);
+        s.upload(&rec.buf, rec.arg(hy, from), &[at as i32])?;
+        s.upload(&rec.buf, rec.arg(hy, rec.rows + from), &[n as i32])?;
+        s.upload(&rec.buf, rec.arg(hy, 2 * rec.rows + from), parents)?;
+        s.upload(&rec.buf, rec.arg(hy, 3 * rec.rows + from), &[keep as i32])?;
         let tree = (
-            &i32s(2 * REPLAY_ROWS + from, n)?,
-            &i32s(3 * REPLAY_ROWS + from, 1)?,
+            &i32s(2 * rec.rows + from, n)?,
+            &i32s(3 * rec.rows + from, 1)?,
         );
-        let (slots, lens) = (&i32s(from, 1)?, &i32s(REPLAY_ROWS + from, 1)?);
+        let (slots, lens) = (&i32s(from, 1)?, &i32s(rec.rows + from, 1)?);
         self.rerun(s, from, n, (slots, lens, None, Some(tree)))
     }
 
-    /// Runs the last step's recorded rows `from..from + n` through every Gated DeltaNet layer's
-    /// conv and delta rule on physical slot `at`, the last row's state snapshotted into `into`:
-    /// a check's kept rows past its first, onto its first row's state. Their outputs are dropped.
-    fn replay_rows(
-        &self,
-        s: &Stream,
-        at: u32,
-        into: Option<u32>,
-        from: u32,
-        n: u32,
-    ) -> Result<(), KError> {
+    /// Runs `reruns` (a step's checks' kept rows past their first, each onto its first row's state)
+    /// from the record through every Gated DeltaNet layer's conv and delta rule, in [`batches`]: one
+    /// conv and one delta rule a layer for a batch of any number of checks. Their outputs are
+    /// dropped. `InvalidArg` for a rerun of no rows, past the record or over another's rows.
+    fn replay_rows(&self, s: &Stream, mut reruns: Vec<Rerun>) -> Result<(), KError> {
         let (hy, _) = self.hybrid()?;
         let st = self.states.as_ref().ok_or(KError::InvalidArg)?;
         let rec = st.replay.as_ref().ok_or(KError::InvalidArg)?;
-        let (from, n) = (i64::from(from), i64::from(n));
-        let i32s = |i: i64, len: i64| Tensor::new(&rec.buf, Replay::arg(hy, i), DType::I32, &[len]);
-        s.upload(&rec.buf, Replay::arg(hy, from), &[at as i32])?;
-        s.upload(&rec.buf, Replay::arg(hy, REPLAY_ROWS + from), &[n as i32])?;
-        let snaps = match into {
-            Some(p) => {
-                let mut table = vec![-1i32; n as usize];
-                table[n as usize - 1] = p as i32;
-                s.upload(&rec.buf, Replay::arg(hy, 2 * REPLAY_ROWS + from), &table)?;
-                Some(i32s(2 * REPLAY_ROWS + from, n)?)
-            }
-            None => None,
-        };
-        let route = (
-            &i32s(from, 1)?,
-            &i32s(REPLAY_ROWS + from, 1)?,
-            snaps.as_ref(),
-            None,
-        );
-        self.rerun(s, from, n, route)
+        reruns.sort_unstable_by_key(|r| r.from);
+        let end = |r: &Rerun| i64::from(r.from) + i64::from(r.n);
+        let apart = reruns
+            .windows(2)
+            .all(|w| end(&w[0]) <= i64::from(w[1].from));
+        if !apart || reruns.iter().any(|r| r.n == 0 || end(r) > rec.rows) {
+            return Err(KError::InvalidArg);
+        }
+        let i32s = |i: i64, len: i64| Tensor::new(&rec.buf, rec.arg(hy, i), DType::I32, &[len]);
+        // Each batch's tables at its first row: batches hold rows apart, so their tables are apart.
+        for b in batches(reruns) {
+            let (from, seqs) = (i64::from(b.from), b.slots.len() as i64);
+            let n = b.snaps.len() as i64;
+            s.upload(&rec.buf, rec.arg(hy, from), &b.slots)?;
+            s.upload(&rec.buf, rec.arg(hy, rec.rows + from), &b.lens)?;
+            let snaps = match b.snaps.iter().any(|&p| p >= 0) {
+                true => {
+                    s.upload(&rec.buf, rec.arg(hy, 2 * rec.rows + from), &b.snaps)?;
+                    Some(i32s(2 * rec.rows + from, n)?)
+                }
+                false => None,
+            };
+            let (slots, lens) = (&i32s(from, seqs)?, &i32s(rec.rows + from, seqs)?);
+            self.rerun(s, from, n, (slots, lens, snaps.as_ref(), None))?;
+        }
+        Ok(())
     }
 
     /// The last step's recorded rows `from..from + n` through every Gated DeltaNet layer's conv
@@ -1125,7 +1510,7 @@ impl Transformer {
             if let Mixer::Gdn(l) = &layer.mixer {
                 let [qkv, alpha, beta] = rec.rows(hy, l.layer, from, n)?;
                 let ins = [&qkv, &alpha, &beta];
-                self.gdn_core(s, l, &gs, ins, &z, route, &conv, &o, &gated)?;
+                self.gdn_core(s, l, &gs, ins, &z, route, None, &conv, &o, &gated)?;
             }
         }
         self.ple_replay(s, from, n, route)
@@ -1136,10 +1521,19 @@ impl Transformer {
     /// Nothing otherwise. Under a capture of a guessing load nothing runs here (a capture cannot
     /// download): the layers read the table, which [`Model::route_table`] writes before each replay.
     pub(super) fn route_state(&mut self, s: &Stream, b: &StateBatch) -> Result<(), KError> {
+        // Before the step's first op, which may write the record the queued replays read; a
+        // late-folding step writes the record's other half, and routes its folds below.
+        let late = self.states.as_ref().is_some_and(|st| st.late);
+        if !late || s.capturing() {
+            self.settle(s)?;
+        }
         let Some(st) = &mut self.states else {
             return Ok(());
         };
-        (st.step, st.folding) = (None, false);
+        (st.step, st.folding, st.pending) = (None, false, None);
+        if late {
+            st.half ^= 1;
+        }
         if s.capturing() {
             // A folding check's capture takes the tree ops, which read the tables
             // Model::route_table writes before each replay.
@@ -1153,7 +1547,8 @@ impl Transformer {
         }
         let moved = st.map.iter().enumerate().any(|(l, &p)| p as usize != l);
         if st.checks.is_empty() && !moved {
-            return Ok(());
+            // Nothing to route: the folds run before the step.
+            return self.settle(s);
         }
         let n = b.slots.shape()[0];
         if b.slots.shape() != [n] || b.q_lens.shape() != [n] {
@@ -1179,8 +1574,14 @@ impl Transformer {
         lens: &[i32],
         force: bool,
     ) -> Result<(), KError> {
+        // Before a graph's launch ([`Model::route_table`]), as before an eager step; a late-folding
+        // load's eager step routes its folds below, once the step is known to route.
+        let late = !force && self.states.as_ref().is_some_and(|st| st.late);
+        if !late {
+            self.settle(s)?;
+        }
         let cap = self.max_rows;
-        let Some(st) = &mut self.states else {
+        let Some(st) = &self.states else {
             return Err(KError::Unsupported);
         };
         if slots.len() != lens.len() || slots.len() as i64 > cap {
@@ -1199,8 +1600,16 @@ impl Transformer {
         if !valid {
             return Err(KError::InvalidArg);
         }
+        // A late-folding check step runs the folds of the sequences it checks again itself.
+        let pending = match late {
+            true => self.late_route(s, &slots, rows)?,
+            false => Vec::new(),
+        };
+        let Some(st) = &mut self.states else {
+            return Err(KError::Unsupported);
+        };
         if st.fold {
-            return Self::fold_route(s, st, &slots, lens, cap, force);
+            return Self::fold_route(s, st, &slots, lens, cap, force, pending);
         }
         let mut snaps = vec![-1i32; rows as usize];
         let (mut first, mut snapped) = (0, false);
@@ -1235,9 +1644,43 @@ impl Transformer {
         Ok(())
     }
 
+    /// A late-folding load's queued folds before a routed step of `slots` (`rows` rows): those of
+    /// the sequences it checks again, which its Gated DeltaNet layers run first
+    /// ([`Transformer::fold_route`]); the others run now, before the step writes the record. A step
+    /// that cannot take any (none of its checks has more than one row, it has more rows than a
+    /// record's half, or it is captured) runs them all now.
+    fn late_route(&self, s: &Stream, slots: &[i32], rows: i64) -> Result<Vec<Fold>, KError> {
+        let st = self.states.as_ref().ok_or(KError::Unsupported)?;
+        self.replay_rows(s, st.queued.take())?;
+        let takes = st.fold
+            && !s.capturing()
+            && rows <= REPLAY_ROWS
+            && st.checks.iter().any(|c| c.rows > 1);
+        // The last step's half of the record, which this step reads its folds' rows from.
+        let other = i64::from(1 - st.half) * REPLAY_ROWS;
+        let end = other + REPLAY_ROWS.min(self.max_rows);
+        let mut seen = Vec::new();
+        let (taken, rest): (Vec<Fold>, Vec<Fold>) = st.folds.take().into_iter().partition(|f| {
+            let from = i64::from(f.from);
+            let take = takes
+                && from >= other
+                && from + f.parents.len() as i64 <= end
+                && slots.contains(&(f.at as i32))
+                && !seen.contains(&f.at);
+            if take {
+                seen.push(f.at);
+            }
+            take
+        });
+        self.fold_batches(s, rest)?;
+        Ok(taken)
+    }
+
     /// [`Transformer::route_rows`] of a folding load, whose slots all live home: a step with a
     /// check of more than one row folds, its route holding each row's parent and each sequence's
-    /// kept row. Others route as they are.
+    /// kept row. Others route as they are. A late-folding step's `pending` folds (one a sequence at
+    /// most, [`Transformer::late_route`]) add each sequence's count of pending rows and their rows in
+    /// the record's other half, its kept branch in order ([`States::pending`]).
     fn fold_route(
         s: &Stream,
         st: &mut States,
@@ -1245,14 +1688,20 @@ impl Transformer {
         lens: &[i32],
         cap: i64,
         force: bool,
+        mut pending: Vec<Fold>,
     ) -> Result<(), KError> {
         let folding = st.checks.iter().any(|c| c.rows > 1);
+        // The record's half this step writes and the one its pending rows are in (both 0 unless late).
+        let base = i64::from(st.half) * REPLAY_ROWS;
+        let other = if st.late { REPLAY_ROWS - base } else { 0 };
         let (mut parents, mut keeps) = (Vec::new(), Vec::with_capacity(slots.len()));
+        let (mut plens, mut prows) = (Vec::with_capacity(slots.len()), Vec::new());
         for (&slot, &len) in slots.iter().zip(lens) {
             let check = st.checks.iter_mut().find(|c| c.slot == slot as u32);
             let kept = match check {
                 Some(c) => {
-                    c.row0 = parents.len() as u32;
+                    c.row0 = u32::try_from(base + parents.len() as i64)
+                        .map_err(|_| KError::InvalidArg)?;
                     c.ran = true;
                     parents.extend((0..c.rows).map(|t| c.parent(t)));
                     if c.rows > 1 { -1 } else { len - 1 }
@@ -1263,6 +1712,21 @@ impl Transformer {
                 }
             };
             keeps.push(kept);
+            let n = match pending.iter().position(|f| f.at == slot as u32) {
+                Some(i) => {
+                    let f = pending.swap_remove(i);
+                    let first = i64::from(f.from) - other;
+                    let rows = kept_branch(&f)?;
+                    prows.extend(rows.iter().map(|&t| (first + i64::from(t)) as i32));
+                    rows.len() as i32
+                }
+                None => 0,
+            };
+            plens.push(n);
+        }
+        // Every pending fold is a sequence's of this step (late_route).
+        if !pending.is_empty() || (!prows.is_empty() && !folding) {
+            return Err(KError::InvalidArg);
         }
         let at = |i: u64| DType::I32.bytes(i * cap as u64);
         s.upload(&st.route, 0, slots)?;
@@ -1270,7 +1734,12 @@ impl Transformer {
             s.upload(&st.route, at(2), &parents)?;
             s.upload(&st.route, at(3), &keeps)?;
         }
-        (st.step, st.folding) = (Some(false), folding);
+        let pend = (!prows.is_empty()).then_some(prows.len() as i64);
+        if pend.is_some() {
+            s.upload(&st.route, at(4), &plens)?;
+            s.upload(&st.route, at(5), &prows)?;
+        }
+        (st.step, st.folding, st.pending) = (Some(false), folding, pend);
         Ok(())
     }
 
@@ -1302,9 +1771,11 @@ impl Transformer {
         let z = Tensor::new(&sc.z, 0, DType::F16, &[rows, vd])?;
         let o = Tensor::new(&sc.o, 0, DType::F16, &[rows, vh, hd])?;
         let gated = Tensor::new(&sc.gated, 0, DType::F16, &[rows, vd])?;
-        // A guessing load's layer inputs land in its record, for a check's rewind to replay.
+        // A guessing load's layer inputs land in its record, for a check's rewind to replay: in the
+        // half this step writes (late folds, [`States::late`]).
+        let base = i64::from(st.half) * REPLAY_ROWS;
         let [qkv, alpha, beta] = match &st.replay {
-            Some(rec) if rows <= REPLAY_ROWS => rec.rows(hy, l.layer, 0, rows)?,
+            Some(rec) if rows <= REPLAY_ROWS => rec.rows(hy, l.layer, base, rows)?,
             _ => {
                 let alpha = Tensor::new(&sc.ab, 0, DType::F32, &[rows, vh])?;
                 let beta_at = alpha.row_bytes() * rows as u64;
@@ -1347,11 +1818,32 @@ impl Transformer {
         let lens = &b.q_lens;
         let routed = self.state_route(st, b, rows)?;
         let route = match &routed {
-            Some((sl, sn, tree)) => (sl, lens, sn.as_ref(), tree.as_ref().map(|(p, k)| (p, k))),
+            Some((sl, sn, tree, _)) => (sl, lens, sn.as_ref(), tree.as_ref().map(|(p, k)| (p, k))),
             None => (&b.slots, lens, None, None),
         };
+        // A late-folding step's pending rows: the last step's, in the record's other half; their conv
+        // outputs in the scratch's conv input, which a step on the record leaves unused.
+        let pending = match (&routed, &st.replay) {
+            (Some((.., Some((lens, prows)))), Some(rec)) if rows <= REPLAY_ROWS => {
+                let p = REPLAY_ROWS.min(self.max_rows);
+                let [x, alpha, beta] = rec.rows(hy, l.layer, REPLAY_ROWS - base, p)?;
+                let out = Tensor::new(&sc.qkv, 0, DType::F16, &[p, ch])?;
+                let rows = prows;
+                Some(Pending {
+                    lens,
+                    rows,
+                    x,
+                    alpha,
+                    beta,
+                    out,
+                })
+            }
+            (Some((.., Some(_))), _) => return Err(KError::InvalidArg),
+            _ => None,
+        };
         let ins = [&qkv, &alpha, &beta];
-        if self.gdn_core(s, l, &gs, ins, &z, route, &conv, &o, &gated)? {
+        let pend = pending.as_ref();
+        if self.gdn_core(s, l, &gs, ins, &z, route, pend, &conv, &o, &gated)? {
             return self.gdn_out(s, l, &gated, out, resid);
         }
         // llama.cpp's build_norm_gated: RMS norm per v head, times silu(z); Qwen 4's sigmoid(z).
@@ -1378,7 +1870,11 @@ impl Transformer {
             true => Some((i32s(2, rows)?, i32s(3, seqs)?)),
             false => None,
         };
-        Ok(Some((i32s(0, seqs)?, snaps, tree)))
+        let pending = match st.pending {
+            Some(n) => Some((i32s(4, seqs)?, i32s(5, n)?)),
+            None => None,
+        };
+        Ok(Some((i32s(0, seqs)?, snaps, tree, pending)))
     }
 
     /// Qwen 4's n-gram conv state a slot in bytes, f16 `[kernel - 1, hc d]`; 0 for any other model.
@@ -1407,10 +1903,10 @@ impl Transformer {
         let (Some(rec), Some(hy)) = (&st.replay, &self.hybrid) else {
             return Ok(None);
         };
-        if from + n > REPLAY_ROWS {
+        if from + n > rec.rows {
             return Ok(None);
         }
-        let at = Replay::ple_at(hy) + DType::F16.bytes((from * wide) as u64);
+        let at = Replay::ple_at(hy, rec.rows) + DType::F16.bytes((from * wide) as u64);
         Tensor::new(&rec.buf, at, DType::F16, &[n, wide]).map(Some)
     }
 
@@ -1445,8 +1941,8 @@ impl Transformer {
         };
         let routed = self.state_route(st, b, x.shape()[0])?;
         let (slots, snaps) = match &routed {
-            Some((_, _, Some(_))) => return Err(KError::Unsupported),
-            Some((sl, sn, None)) => (sl, sn.as_ref()),
+            Some((_, _, Some(_), _)) => return Err(KError::Unsupported),
+            Some((sl, sn, None, _)) => (sl, sn.as_ref()),
             None => (&b.slots, None),
         };
         ops::gdn_conv(s, x, w, &gs, 0, slots, &b.q_lens, snaps, out)
@@ -1486,7 +1982,8 @@ impl Transformer {
     /// Layer `l`'s conv and delta rule over `[qkv, alpha, beta]`, its state as `gs` holds it and
     /// `route` routes it: the conv output into `conv`, then through `fused_gdn` with the gated
     /// norm by `z` the layer's gated output into `gated` (true), else the delta rule's into `o`.
-    /// A folding route takes the tree ops (no fused entry has them). A step and a check's replay
+    /// A folding route takes the tree ops (no fused entry has them), and with `pending` rows (a
+    /// late-folding step's) their fold entries, which run them first. A step and a check's replay
     /// take the same ops, so their states agree.
     #[allow(clippy::too_many_arguments)]
     fn gdn_core(
@@ -1497,6 +1994,7 @@ impl Transformer {
         [qkv, alpha, beta]: [&Tensor; 3],
         z: &Tensor,
         (slots, lens, snaps, tree): Route,
+        pending: Option<&Pending>,
         conv: &Tensor,
         o: &Tensor,
         gated: &Tensor,
@@ -1509,11 +2007,27 @@ impl Transformer {
             if snaps.is_some() {
                 return Err(KError::InvalidArg);
             }
+            if let Some(p) = pending {
+                // The last step's kept branches first, each from its slot's state, in the same ops.
+                let (pl, pr) = (p.lens, p.rows);
+                ops::gdn_conv_tree_fold(
+                    s, qkv, &cw, gs, layer, slots, lens, parents, keeps, &p.x, pl, pr, &p.out, conv,
+                )?;
+                ops::gdn_tree_fold(
+                    s, conv, alpha, beta, &dt, &a, eps, gs, layer, slots, lens, parents, keeps,
+                    &p.out, &p.alpha, &p.beta, pl, pr, o,
+                )?;
+                return Ok(false);
+            }
             ops::gdn_conv_tree(s, qkv, &cw, gs, layer, slots, lens, parents, keeps, conv)?;
             ops::gdn_tree(
                 s, conv, alpha, beta, &dt, &a, eps, gs, layer, slots, lens, parents, keeps, o,
             )?;
             return Ok(false);
+        }
+        if pending.is_some() {
+            // Pending rows come only with a folding step's tree ops (fold_route).
+            return Err(KError::InvalidArg);
         }
         if self.fusing(self.fused_on.gdn) {
             let (state, nw) = ((gs, l.layer), w(l.norm)?);
@@ -1908,6 +2422,129 @@ mod tests {
         m.check_end(&s, 0, 3).unwrap();
         let (.., snaps) = route(&mut m, &s, &[0], &[3], true);
         assert_eq!(snaps, [-1, -1, -1]);
+    }
+
+    /// A step's replays batch in row order: one after a rerun whose kept row snapshots into its
+    /// home slot joins it, that rerun's sequence running on over the rows between them into its
+    /// freed spare; one after a rerun that lives on where it runs starts a new batch.
+    #[test]
+    fn replays_batch_behind_a_freed_spare() {
+        let r = |at, into, from, n| Rerun { at, into, from, n };
+        // Kept rows of checks at rows 4, 12 and 20; the second ran in a spare and replays home.
+        let got = batches(vec![
+            r(1, None, 13, 1),
+            r(5, Some(0), 5, 2),
+            r(6, Some(2), 21, 2),
+        ]);
+        let first = Batch {
+            from: 5,
+            slots: vec![5, 1],
+            lens: vec![8, 1],
+            snaps: vec![-1, 0, -1, -1, -1, -1, -1, -1, -1],
+        };
+        let second = Batch {
+            from: 21,
+            slots: vec![6],
+            lens: vec![2],
+            snaps: vec![-1, 2],
+        };
+        assert_eq!(got, [first, second]);
+        // A sequence runs on over a check's rows at most: past them, the next rerun starts a batch.
+        let apart = batches(vec![r(5, Some(0), 5, 2), r(6, Some(2), 14, 2)]);
+        assert_eq!(apart.iter().map(|b| b.from).collect::<Vec<_>>(), [5, 14]);
+        let joined = batches(vec![r(5, Some(0), 5, 2), r(6, Some(2), 13, 2)]);
+        assert_eq!((joined.len(), &joined[0].lens[..]), (1, &[8, 2][..]));
+        // Batched, two checks' end queues their replays, which the next routing runs.
+        let (_dev, s, mut m) = fixture("batched");
+        m.set_batch_replays(true);
+        m.check_begin(0, 3).unwrap();
+        m.check_begin(1, 4).unwrap();
+        route(&mut m, &s, &[0, 1], &[3, 4], true);
+        m.check_end(&s, 0, 2).unwrap();
+        m.check_end(&s, 1, 3).unwrap();
+        let queued = |m: &Transformer| m.states.as_ref().unwrap().queued.borrow().len();
+        assert_eq!(queued(&m), 2);
+        route(&mut m, &s, &[0, 1], &[1, 1], true);
+        assert_eq!(queued(&m), 0);
+    }
+
+    /// Batched, a folding load's check ends queue their folds, which the next routing runs.
+    #[test]
+    fn folds_queue_until_the_next_routing() {
+        let (_dev, s, mut m) = fixture_folding("batched-folds", true);
+        m.set_batch_replays(true);
+        m.check_begin(0, 3).unwrap();
+        m.check_begin(1, 4).unwrap();
+        route(&mut m, &s, &[0, 1], &[3, 4], true);
+        m.check_end(&s, 0, 2).unwrap();
+        m.check_end(&s, 1, 3).unwrap();
+        let folds = |m: &Transformer| m.states.as_ref().unwrap().folds.borrow().len();
+        assert_eq!(folds(&m), 2);
+        route(&mut m, &s, &[0, 1], &[1, 1], true);
+        assert_eq!(folds(&m), 0);
+    }
+
+    /// Late, a folding load's check ends queue their folds past the step's end; the next routed
+    /// check step takes those of the sequences it holds as pending rows (each sequence's count, then
+    /// its kept branch's rows in the record's other half, in order) and runs the rest before it. A step
+    /// without a check of more than one row takes none.
+    #[test]
+    fn late_folds_route_as_pending_rows() {
+        let (_dev, s, mut m) = fixture_folding("late-folds", true);
+        m.set_late_folds(true);
+        m.alloc_check_slots(&s, Transformer::CHECK_SLOTS).unwrap();
+        let st = m.states.as_ref().unwrap();
+        assert!(st.late);
+        assert_eq!(st.replay.as_ref().unwrap().rows, 2 * REPLAY_ROWS);
+        let folds = |m: &Transformer| m.states.as_ref().unwrap().folds.borrow().len();
+        let pending = |m: &Transformer| m.states.as_ref().unwrap().pending;
+        // A step's checks, in half 0; then the next step writes half 1.
+        let ends = |m: &mut Transformer, half: u32| {
+            m.check_begin(0, 3).unwrap();
+            m.tree_check_begin(1, 4, vec![-1, 0, 0, 2]).unwrap();
+            m.states.as_mut().unwrap().half = half;
+            route(m, &s, &[0, 1], &[3, 4], false);
+            m.check_end(&s, 0, 2).unwrap();
+            m.check_end_path(&s, 1, &[0, 2, 3]).unwrap();
+            m.settle_step(&s).unwrap();
+            assert_eq!(folds(m), 2, "late folds stay queued past the step");
+            m.states.as_mut().unwrap().half = 1 - half;
+        };
+        ends(&mut m, 0);
+        m.check_begin(0, 2).unwrap();
+        route(&mut m, &s, &[2, 0, 1], &[1, 2, 1], false);
+        assert_eq!((folds(&m), pending(&m)), (0, Some(5)));
+        assert_eq!(table(&m, &s, 4, 3), [0, 2, 3]);
+        assert_eq!(table(&m, &s, 5, 5), [0, 1, 3, 5, 6]);
+        let st = m.states.as_ref().unwrap();
+        assert_eq!(st.checks[0].row0 as i64, REPLAY_ROWS + 1);
+        m.check_end(&s, 0, 2).unwrap();
+        m.settle(&s).unwrap();
+        assert_eq!(folds(&m), 0);
+        // Now from half 1: slot 1 sits the next step out, so its fold runs before the step.
+        ends(&mut m, 1);
+        m.check_begin(0, 2).unwrap();
+        route(&mut m, &s, &[0, 2], &[2, 1], false);
+        assert_eq!((folds(&m), pending(&m)), (0, Some(2)));
+        assert_eq!(table(&m, &s, 4, 2), [2, 0]);
+        assert_eq!(
+            table(&m, &s, 5, 2),
+            [0, 1],
+            "rows from the other half's first"
+        );
+        m.check_end(&s, 0, 1).unwrap();
+        m.settle(&s).unwrap();
+        // A step of one-row checks and decodes takes none.
+        ends(&mut m, 0);
+        m.check_begin(0, 1).unwrap();
+        route(&mut m, &s, &[0, 1], &[1, 1], false);
+        assert_eq!((folds(&m), pending(&m)), (0, None));
+        m.check_end(&s, 0, 1).unwrap();
+        // A graph's route table settles them all first, as without late folds.
+        ends(&mut m, 1);
+        m.check_begin(0, 2).unwrap();
+        route(&mut m, &s, &[0, 1], &[2, 1], true);
+        assert_eq!((folds(&m), pending(&m)), (0, None));
     }
 
     /// What the eager step refuses, a replay refuses before anything moves.

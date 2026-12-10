@@ -1171,6 +1171,12 @@ static void sample_prep() {
       {"small candidates, masked logits", 32000, {{1, 1, 1, 0}, {1, 3, 1, 0}}, false, false, true},
       {"small candidates, vocab tail", 3, {{1, 1, 1, 0}, {1, 3, 1, 0}}, false, true, false},
       {"small candidates, 65 rows", 1000, std::vector<larch_sample_params>(65, {1, 3, 1, 0}), false, false, false},
+      // At top_k 1 to 16 Metal takes vv_sp_top16: the drafter's 4 chats of 7 rows over Qwen's draft head (2 shards a
+      // row, 5 chunks of vectors each), and ties across shards whose rows and shards start off 16-byte alignment.
+      {"sixteen candidates, the drafter's rows", 148288, std::vector<larch_sample_params>(28, {0, 16, 1, 0}), false,
+       false, false},
+      {"sixteen candidates, ties, unaligned rows", 100001, {{1, 16, 1, 0}, {1, 15, 1, 0}, {1, 1, 1, 0}}, false, true,
+       false},
       {"vocab 100, ties",
        100,
        {{1, 1, 1, 0},

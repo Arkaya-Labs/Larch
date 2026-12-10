@@ -22,7 +22,7 @@ use crate::guess::{
     tree_labels, tree_order,
 };
 use crate::lifecycle::Completion;
-use crate::prefix::PrefixCache;
+use crate::prefix::{Checkpoint, PrefixCache};
 use crate::suffix::SuffixDrafter;
 use crate::{Class, EngineEvent, MAX_GUESSES, Request, SampledToken, SamplingParams};
 use larch_model::odds::{Odds, RowOdds};
@@ -332,7 +332,7 @@ pub(crate) struct PinnedChain {
     /// Its blocks in the old pool.
     pub(crate) blocks: Vec<u32>,
     /// The recurrent state after `tokens`, on a hybrid.
-    pub(crate) checkpoint: Option<Arc<Vec<u8>>>,
+    pub(crate) checkpoint: Option<Checkpoint>,
 }
 
 /// A session's turn record for S03 and S04: on its sequence, then in `Scheduler::gone` once the
@@ -1041,8 +1041,8 @@ pub(crate) struct StepPlan {
     /// rest of the token budget and the logits rows.
     pub(crate) guessed: usize,
     /// (slot, checkpoint) the engine loads before the step, before the copies: rows that start
-    /// where a checkpoint holds their state.
-    pub(crate) loads: Vec<(u32, Arc<Vec<u8>>)>,
+    /// where a checkpoint holds their state, or a parked state in host memory.
+    pub(crate) loads: Vec<(u32, Checkpoint)>,
     /// (slot, session) whose state the engine copies to host memory before anything else in the
     /// step ([`Scheduler::spilled`]): a parked sequence's slot a start or a snapshot took.
     pub(crate) spills: Vec<(u32, u64)>,
@@ -1829,7 +1829,7 @@ impl Scheduler {
         &mut self,
         namespace: u64,
         tokens: &[u32],
-    ) -> (Vec<u32>, Option<Arc<Vec<u8>>>) {
+    ) -> (Vec<u32>, Option<Checkpoint>) {
         // Adapter version 0 only: router deltas, which make another version, are off; revisit when
         // a chat can run them beside a pinned document.
         let mut blocks = self.prefix.chain((namespace, 0), tokens);
@@ -1904,7 +1904,7 @@ impl Scheduler {
         namespace: u64,
         tokens: &[u32],
         mut blocks: Vec<u32>,
-        checkpoint: Option<Vec<u8>>,
+        checkpoint: Option<Checkpoint>,
     ) -> Vec<u32> {
         let n = blocks.len();
         let ns = (namespace, 0);
@@ -1918,7 +1918,7 @@ impl Scheduler {
         if let (Some(state), Some(&last)) = (checkpoint, blocks.last())
             && blocks.len() == n
         {
-            self.prefix.keep(last, state);
+            self.prefix.keep_checkpoint(last, state);
         }
         if self.state_slots > 0
             && !blocks
@@ -1940,7 +1940,7 @@ impl Scheduler {
         id: u64,
         namespace: u64,
         tokens: &[u32],
-        checkpoint: Option<Vec<u8>>,
+        checkpoint: Option<Checkpoint>,
     ) -> Vec<u32> {
         match self.alloc_pin(tokens.len() / BLOCK_TOKENS) {
             Some(blocks) => self.publish_pin(id, namespace, tokens, blocks, checkpoint),
@@ -3013,6 +3013,27 @@ impl Scheduler {
         } else if self.parked.get(&session).is_some_and(holds) {
             let slot = self.drop_parked(session, &mut plan.n_reclaimed);
             self.free_slots.extend(slot);
+        }
+    }
+
+    /// The checkpoint `state` the plan loads into `slot` could not be read back from its file:
+    /// every entry drops it, and the request starting there leaves the plan to start again from
+    /// what the cache still holds (an earlier checkpoint, or its whole history), as a parked KV
+    /// load that failed does ([`Self::kv_load_failed`]).
+    pub(crate) fn checkpoint_load_failed(
+        &mut self,
+        slot: u32,
+        state: &Checkpoint,
+        plan: &mut StepPlan,
+    ) {
+        self.prefix.forget(state);
+        let starts = |r: &Req| r.state_slot == Some(slot);
+        if let Some(id) = (self.running.iter().copied()).find(|id| starts(&self.reqs[id])) {
+            plan.unplan(id);
+            self.preempt(id, plan, false);
+            let r = self.reqs.get_mut(&id).expect("request");
+            self.reused_prompt_tokens -= r.cached as u64;
+            (r.cached, r.recredit) = (0, true);
         }
     }
 
@@ -4385,7 +4406,7 @@ impl Scheduler {
                 let r = self.reqs.get_mut(&id).expect("request");
                 r.state_slot = Some(slot);
                 if let Some(state) = host {
-                    plan.loads.push((slot, Arc::new(state)));
+                    plan.loads.push((slot, state.into()));
                 } else if held.is_none() && start > 0 {
                     // A start past 0 with no parked state starts at a checkpoint.
                     let block = r.seq.blocks[start / BLOCK_TOKENS - 1];
@@ -5846,7 +5867,7 @@ mod tests {
         // A second save of one block keeps the first.
         let first = s.prefix.checkpoint(chain[3]).unwrap();
         s.prefix.keep(chain[3], vec![1; 10]);
-        assert!(Arc::ptr_eq(&first, &s.prefix.checkpoint(chain[3]).unwrap()));
+        assert!(first.same(&s.prefix.checkpoint(chain[3]).unwrap()));
         // The leaf's eviction takes its checkpoint; an invalidation takes them all.
         assert!(s.prefix.evict(&mut s.blocks, &HashSet::new()));
         assert!(s.prefix.checkpoint(chain[3]).is_none());
@@ -6583,6 +6604,8 @@ mod tests {
         static REFUSED_PAGES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// Sessions whose next KV write to disk fails, as [`step`] replays the engine.
         static FAILED_WRITES: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// The next plan's checkpoint files that fail to read back (`Checkpoint::read`).
+        static UNREADABLE_CHECKPOINTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     /// One step, with `tokens` as what the model samples; checks every per-step invariant.
@@ -6725,7 +6748,19 @@ mod tests {
             let bytes = fed.iter().flat_map(|t| t.to_le_bytes()).collect();
             s.spilled(session, Some(bytes));
         }
+        // The engine's read of a checkpoint's file failing, after the spills, as its loads run.
+        let unread: Vec<_> = (plan.loads.iter())
+            .filter(|(_, c)| UNREADABLE_CHECKPOINTS.get() && matches!(c, Checkpoint::File(..)))
+            .cloned()
+            .collect();
+        for (slot, state) in &unread {
+            UNREADABLE_CHECKPOINTS.set(false);
+            s.checkpoint_load_failed(*slot, state, &mut plan);
+        }
+        plan.loads
+            .retain(|(slot, _)| !unread.iter().any(|u| u.0 == *slot));
         for (slot, state) in &plan.loads {
+            let state = state.to_vec().unwrap();
             let fed = state
                 .chunks_exact(4)
                 .map(|b| u32::from_le_bytes(b.try_into().unwrap()));
@@ -6796,7 +6831,14 @@ mod tests {
                 .iter()
                 .flat_map(|t| t.to_le_bytes())
                 .collect();
-            if let Some(mut state) = s.prefix.reserve(fed.len()) {
+            // As the engine saves them: to files where it may write to disk.
+            if s.kv_spill_bytes > 0 {
+                if s.prefix.wants_checkpoint(block) && s.prefix.fits(fed.len()) {
+                    let mut file = tempfile::tempfile().unwrap();
+                    std::io::Write::write_all(&mut file, &fed).unwrap();
+                    s.prefix.keep_file(block, file, fed.len());
+                }
+            } else if let Some(mut state) = s.prefix.reserve(fed.len()) {
                 state.copy_from_slice(&fed);
                 s.prefix.keep(block, state);
             }
@@ -7790,7 +7832,7 @@ mod tests {
             // The pool passes no block as pinned, so only `capacity` bounds the cache.
             s.prefix.turn_blocks = 64;
             s.prefix.pin(1, 0, doc.clone());
-            let got = s.carry_in_pin(1, 0, &doc, hybrid.then(|| vec![7; 4]));
+            let got = s.carry_in_pin(1, 0, &doc, hybrid.then(|| vec![7; 4].into()));
             assert_eq!(got.len(), kept, "hybrid {hybrid}, capacity {capacity}");
             assert_eq!(s.prefix.chain((0, 0), &doc).len(), kept);
             assert_eq!(s.prefix.checkpointed(&got) > 0, hybrid && kept > 0);
@@ -7868,7 +7910,7 @@ mod tests {
         s.prefix.pin(1, 0, a_doc.clone());
         s.prefix.pin(2, 0, b_doc.clone());
         let blocks = s.alloc_pin(4).unwrap();
-        s.publish_pin(2, 0, &b_doc, blocks, Some(vec![2; 4]));
+        s.publish_pin(2, 0, &b_doc, blocks, Some(vec![2; 4].into()));
         let chain = s.prefix.chain((0, 0), &b_doc);
         assert_eq!(chain.len(), 4);
         // A ends on block 1, B's old mark; the new mark is block 3.
@@ -9931,6 +9973,52 @@ mod tests {
                 "pool {pool}"
             );
         }
+    }
+
+    /// Where the engine may write to disk, checkpoints go to files; one whose file cannot be read
+    /// back leaves the cache, and the request that was to start there starts again without it, its
+    /// state as fed (the shadow checks every row's).
+    #[test]
+    fn an_unreadable_checkpoint_file_starts_again_without_it() {
+        let mut s = Scheduler::new(128);
+        s.set_state_slots(2);
+        s.configure_prefix_cache(24);
+        (s.kv_block_bytes, s.kv_spill_bytes) = (1, usize::MAX);
+        let limits = lim(Policy::DecodeFirst, 2, 512, 0.95);
+        let mut t = 0;
+        let prompt: Vec<u32> = (0..64).chain([1]).collect();
+        let (r, _, _) = req(1, prompt.clone(), 1, 0);
+        s.admit(r);
+        run_all(&mut s, &limits, &[90], &mut t);
+        let chain = s.prefix.lookup((0, 0), &prompt);
+        let saved = chain
+            .iter()
+            .filter(|&&b| s.prefix.has_checkpoint(b))
+            .count();
+        assert!(saved > 0, "a checkpoint");
+        for &b in &chain {
+            let c = s.prefix.checkpoint(b);
+            assert!(
+                c.is_none_or(|c| matches!(c, Checkpoint::File(..))),
+                "in a file"
+            );
+        }
+        // The same prompt starts at the last one, read back as saved.
+        let (r, rx, _) = req(2, prompt.clone(), 1, 0);
+        s.admit(r);
+        run_all(&mut s, &limits, &[90], &mut t);
+        let reused = cached(&rx);
+        assert!(reused > 0, "it started at a checkpoint");
+        // Again, but the file fails to read: back to the queue once, and nothing reused there.
+        UNREADABLE_CHECKPOINTS.set(true);
+        let preempted = s.tot.preemptions;
+        let (r, rx, _) = req(3, prompt.clone(), 1, 0);
+        s.admit(r);
+        run_all(&mut s, &limits, &[90], &mut t);
+        assert!(!UNREADABLE_CHECKPOINTS.get(), "the load ran");
+        assert_eq!(s.tot.preemptions, preempted + 1);
+        assert!(cached(&rx) < reused, "it did not start at the unread one");
+        s.check();
     }
 
     /// A restore queued for the engine still holds its file on disk, so it counts against the

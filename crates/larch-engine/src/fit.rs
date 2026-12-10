@@ -166,6 +166,20 @@ pub(crate) fn page_store_bytes(
     })
 }
 
+/// What the fit prices a block at on `backend`: its pages ([`kv_block_bytes`]), and on Metal with
+/// Q8_0 pages one layer of its K and V in f16 too, since a prefill there decodes the blocks it reads
+/// into one f16 layer for the f16 prompt kernel (backend.mm `kv16_scratch`, grown to the pool's
+/// blocks).
+fn kv_block_charge(backend: Backend, c: &ModelConfig, kv: DType) -> u64 {
+    let values = BLOCK_TOKENS as u64 * u64::from(c.n_kv_heads) * u64::from(c.head_dim);
+    let decoded = if backend == Backend::Metal && kv == DType::Q8_0 {
+        2 * DType::F16.bytes(values)
+    } else {
+        0
+    };
+    kv_block_bytes(c, kv) + decoded
+}
+
 /// Memory left to the OS and other apps: a fifth of a unified device's, less for any MoE on a
 /// unified GPU, whose experts take the same RAM on the CPU as on the GPU: at 15 % a 30B MoE at 3 bits
 /// runs all 48 layers on a 24 GB M5 with the KV pool it had with 3 on the CPU (measured 25 Oct 2026).
@@ -291,7 +305,7 @@ fn pool_min(
     } else {
         0
     };
-    let full = blocks.max(floor) * kv_block_bytes(c, kv);
+    let full = blocks.max(floor) * kv_block_charge(before.backend, c, kv);
     let mut pool_min = (full as f64 / f64::from(kv_pool_fraction)).ceil() as u64;
     pool_min += u64::from(((pool_min as f64 * f64::from(kv_pool_fraction)) as u64) < full);
     pool_min
@@ -1098,7 +1112,8 @@ pub(crate) fn fit_seats(
     let model_bytes = before.vram_free.saturating_sub(free);
     let fixed = headroom + scratch_bytes + graph_bytes + graph_arena_bytes + stream_pool_bytes;
     let usable = (free.saturating_sub(fixed) as f64 * f64::from(kv_pool_fraction)) as u64;
-    let mut blocks = (usable / block).min(u64::from(u32::MAX));
+    let charge = kv_block_charge(before.backend, c, kv);
+    let mut blocks = (usable / charge).min(u64::from(u32::MAX));
     if before.backend == Backend::Cpu {
         blocks = blocks.min(per_ctx * u64::from(max_seqs));
     }
@@ -2641,9 +2656,10 @@ mod tests {
         assert_eq!(u64::from(p.kv_blocks), expected);
     }
 
-    /// Q8_0 pages price a block at 34 bytes a 32 values: the 8B row's 128 KiB a token of f16 is 68 KiB,
-    /// so the same free memory holds 32 / 17 as many blocks, and a fraction 17 / 32 of the f16 one
-    /// holds the same blocks in 17 / 32 of the bytes (an A/B at a fixed block count).
+    /// Q8_0 pages are 34 bytes a 32 values: the 8B row's 128 KiB a token of f16 is 68 KiB. On Metal
+    /// the fit also charges one f16 layer a block (the prefill's decoded layer), so the same free
+    /// memory holds f16 / charge as many blocks, and that fraction of the f16 pool's share holds the
+    /// same blocks (an A/B at a fixed block count).
     #[test]
     fn q8_0_pages_price_a_block_by_their_bytes() {
         let c = m8b();
@@ -2672,11 +2688,14 @@ mod tests {
             )
             .unwrap()
         };
+        // Metal also charges each block one layer of f16 K and V, its prefill's decoded layer.
+        let charge = super::kv_block_charge(Backend::Metal, &c, DType::Q8_0);
+        assert_eq!(charge, q8 + f16 / u64::from(c.kv_layers));
         let (a, b) = (plan(DType::F16, 0.85), plan(DType::Q8_0, 0.85));
         assert_eq!(b.kv_block_bytes, q8);
-        assert!(u64::from(b.kv_blocks) * 17 / 32 <= u64::from(a.kv_blocks) + 1);
-        assert!(u64::from(b.kv_blocks) * 17 / 32 + 1 >= u64::from(a.kv_blocks));
-        let same = plan(DType::Q8_0, 0.85 * 17.0 / 32.0);
+        assert!(u64::from(b.kv_blocks) * charge / f16 <= u64::from(a.kv_blocks) + 1);
+        assert!(u64::from(b.kv_blocks) * charge / f16 + 1 >= u64::from(a.kv_blocks));
+        let same = plan(DType::Q8_0, 0.85 * charge as f32 / f16 as f32);
         assert!(
             same.kv_blocks.abs_diff(a.kv_blocks) <= 1,
             "{} vs {}",

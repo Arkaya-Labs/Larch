@@ -35,7 +35,7 @@ pub use tokcheck::{TokcheckError, tokcheck};
 pub use tokenizer::{Detokenizer, INKLING_TAGS, Tokenizer};
 pub use transformer::{
     ExpertPlan, MMVQ_MAX_ROWS, MTP_GUESSES, MtpCache, MtpDrafter, PREFILL_STREAM_ROWS, PageStats,
-    Placement, QsaPages, RouteCase, StoreStats, Transformer,
+    Placement, QsaPages, RouteCase, StoreStats, Transformer, checks_fold,
 };
 
 use larch_kernels::{Backend, DType, KError, KvPool, Stream, Tensor};
@@ -435,6 +435,15 @@ pub trait Model: Send {
             true => self.end_check(s, slot, kept),
             false => Err(KError::InvalidArg),
         }
+    }
+
+    /// After a step's last [`Model::end_check`] or [`Model::end_tree_check`]: runs any state work
+    /// they queued (a hybrid's batched replays, `LARCH_GDN_BATCH_REPLAY=1`), so none waits for a
+    /// step that is captured, which cannot run it. Every call that reads or writes state settles
+    /// first anyway; nothing for a model that queues none. A hybrid's late folds
+    /// (`LARCH_LATE_FOLD=1`, on backends without captures) stay queued for its next step.
+    fn settle_checks(&mut self, _s: &Stream) -> Result<(), KError> {
+        Ok(())
     }
 
     /// Before a graph replay of a guessing load, with the step's slots and rows per sequence: routes

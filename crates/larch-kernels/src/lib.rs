@@ -223,7 +223,8 @@ pub enum DType {
     /// GGML's NVFP4 (type 40): 64 E2M1 weights and four E4M3 scales in 36 bytes; the CPU devices only.
     Nvfp4,
     /// Splash's planes of Q4_K, Q5_K, Q6_K, Q3_K and Q8_0 in 64-row tiles ([`planes_repack`]): the same block
-    /// elements and bytes as their GGUF format. Weights only; no backend has kernels for them yet.
+    /// elements and bytes as their GGUF format. Weights only: Metal's expert calls read them, and its dense
+    /// projection calls do too where `larch.h` says so; other ops and backends answer `Unsupported`.
     PlQ4K,
     PlQ5K,
     PlQ6K,

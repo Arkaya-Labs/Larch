@@ -1051,6 +1051,52 @@ fn a_copied_slot_runs_on_as_its_source() {
     }
 }
 
+/// A slot's state reads the same before and after a copy, the copy reads as its source and a written
+/// state reads back, on the CPU reference and on a Metal GPU where there is one. Each device prints
+/// its reads' digests, which match between runs with and without `LARCH_STATE_LINK=1` (link
+/// memory read in place against a download a layer).
+#[test]
+fn a_state_reads_as_written() {
+    let metal = Device::open(0)
+        .ok()
+        .filter(|d| d.props().unwrap().backend == larch_kernels::Backend::Metal);
+    for dev in [Some(Device::open(CPU).unwrap()), metal]
+        .into_iter()
+        .flatten()
+    {
+        let path = model_file(Arch::Qwen35Moe, "q35-state-reads");
+        let mut run = Run::new(&path, &dev, 2);
+        std::fs::remove_file(&path).unwrap();
+        let t = tokens(16, 4);
+        // Both slots hold t[..10]'s KV; slot 1's state is zeroed, then copied from slot 0's.
+        run.sequence(0, &t[..10], 10);
+        run.sequence(1, &t[..10], 10);
+        run.model.reset_state(&run.s, 1).unwrap();
+        let state = |run: &Run, slot| run.model.state_bytes(&run.s, slot).unwrap();
+        let a = state(&run, 0);
+        assert!(a.iter().any(|&b| b != 0), "a run state is not all zero");
+        run.model.copy_slot(&run.s, 0, 1).unwrap();
+        assert!(state(&run, 1) == a, "the copy reads as its source");
+        assert!(state(&run, 0) == a, "the copy leaves its source");
+        run.step(&[Part::prefill(1, 10, &t[10..])]);
+        let b = state(&run, 1);
+        assert!(b != a, "a step moves the state");
+        run.model.set_state_bytes(&run.s, 0, &b).unwrap();
+        assert!(state(&run, 0) == b, "a written state reads back");
+        let digest = |v: &[u8]| {
+            (v.iter()).fold(0xcbf2_9ce4_8422_2325_u64, |h, &x| {
+                (h ^ u64::from(x)).wrapping_mul(0x0100_0000_01b3)
+            })
+        };
+        let backend = dev.props().unwrap().backend;
+        println!(
+            "{backend:?} state digests {:016x} {:016x}",
+            digest(&a),
+            digest(&b)
+        );
+    }
+}
+
 /// Growing the state between steps keeps every slot as it stood, a rewound one living in a spare
 /// too: the steps after it match a run that never grew, bit for bit. The new slots read zero; a
 /// grow stops at the room and is refused while a check is begun.
@@ -1648,6 +1694,260 @@ fn two_checks_in_one_step_match_alone() {
             run = run.unfolded();
         }
         two_checks_match_alone(&mut run, &what);
+    }
+}
+
+/// Batched replays ([`Transformer::set_batch_replays`], `LARCH_GDN_BATCH_REPLAY=1`) leave what one
+/// replay a check leaves: two unfolded checks in a step beside a decode row, kept to different
+/// counts over two check steps (so a check kept to one row checks again from its spare, then
+/// replays home), give the same logits at every step and the same state bytes in every slot, bit
+/// for bit, Qwen 4's n-gram conv included.
+#[test]
+fn batched_replays_match_one_at_a_time() {
+    let (pa, pb, pc) = (tokens(10, 31), tokens(7, 32), tokens(8, 33));
+    let (ga, gb) = (tokens(8, 34), tokens(10, 35));
+    // (A's kept, B's kept) at the first check step, then at the second; A checks 4 rows a step,
+    // B 5.
+    let kept = [
+        (2, 3, 3, 2),
+        (1, 3, 2, 4),
+        (3, 1, 4, 2),
+        (1, 1, 3, 3),
+        (4, 5, 4, 5),
+        (2, 5, 1, 2),
+    ];
+    for arch in [Arch::Qwen35Moe, Arch::Qwen4] {
+        let path = model_file(arch, &format!("batched-replays-{arch:?}"));
+        let dev = Device::open(CPU).unwrap();
+        let mut runs = [false, true].map(|batch| {
+            let mut run = Run::new(&path, &dev, 3).unfolded();
+            run.model.set_batch_replays(batch);
+            run
+        });
+        std::fs::remove_file(&path).unwrap();
+        for &(ka1, kb1, ka2, kb2) in &kept {
+            let what = format!("{arch:?}: A keeps {ka1} then {ka2}, B {kb1} then {kb2}");
+            let [one, batched] = runs.each_mut().map(|run| {
+                for slot in 0..3 {
+                    run.model.reset_state(&run.s, slot).unwrap();
+                }
+                run.sequence(0, &pa, 10);
+                run.sequence(1, &pb, 7);
+                run.sequence(2, &pc[..5], 5);
+                let (mut a, mut b) = (10, 7);
+                let mut logits = Vec::new();
+                for (i, (ka, kb)) in [(ka1, kb1), (ka2, kb2)].into_iter().enumerate() {
+                    let (ga, gb) = (&ga[4 * i..4 * i + 4], &gb[5 * i..5 * i + 5]);
+                    run.model.begin_check(&run.s, 0, 4).unwrap();
+                    run.model.begin_check(&run.s, 1, 5).unwrap();
+                    run.check = true;
+                    let c = 5 + i;
+                    logits.extend(run.step(&[
+                        Part::decode(2, c as i32, pc[c]),
+                        Part::prefill(0, a, ga),
+                        Part::prefill(1, b, gb),
+                    ]));
+                    run.check = false;
+                    run.model.end_check(&run.s, 0, ka).unwrap();
+                    run.model.end_check(&run.s, 1, kb).unwrap();
+                    (a, b) = (a + ka as i32, b + kb as i32);
+                }
+                logits.extend(run.step(&[
+                    Part::decode(2, 7, pc[7]),
+                    Part::decode(0, a, pa[0]),
+                    Part::decode(1, b, pb[0]),
+                ]));
+                let states: Vec<Vec<u8>> = (0..3)
+                    .map(|slot| run.model.state_bytes(&run.s, slot).unwrap())
+                    .collect();
+                (logits, states)
+            });
+            same(&one.0, &batched.0, &what);
+            for (slot, (x, y)) in one.1.iter().zip(&batched.1).enumerate() {
+                assert!(x == y, "{what}: slot {slot}'s state differs");
+            }
+        }
+    }
+}
+
+/// Batched folds ([`Transformer::set_batch_replays`] on a folding load) leave what one fold a check
+/// leaves: two folding checks in a step beside a decode row, kept to different counts over two check
+/// steps (rows between them and past a kept branch run on in the batch), give the same logits at
+/// every step and the same state bytes in every slot, bit for bit.
+#[test]
+fn batched_folds_match_one_at_a_time() {
+    let (pa, pb, pc) = (tokens(10, 41), tokens(7, 42), tokens(8, 43));
+    let (ga, gb) = (tokens(8, 44), tokens(10, 45));
+    let kept = [
+        (2, 3, 3, 2),
+        (1, 3, 2, 4),
+        (4, 1, 1, 5),
+        (1, 1, 3, 3),
+        (4, 5, 4, 5),
+    ];
+    let path = model_file(Arch::Qwen35Moe, "batched-folds");
+    let dev = Device::open(CPU).unwrap();
+    let mut runs = [false, true].map(|batch| {
+        let mut run = Run::new(&path, &dev, 3);
+        assert!(run.model.tree_checks(), "the CPU's checks fold");
+        run.model.set_batch_replays(batch);
+        run
+    });
+    std::fs::remove_file(&path).unwrap();
+    for &(ka1, kb1, ka2, kb2) in &kept {
+        let what = format!("A keeps {ka1} then {ka2}, B {kb1} then {kb2}");
+        let [one, batched] = runs.each_mut().map(|run| {
+            for slot in 0..3 {
+                run.model.reset_state(&run.s, slot).unwrap();
+            }
+            run.sequence(0, &pa, 10);
+            run.sequence(1, &pb, 7);
+            run.sequence(2, &pc[..5], 5);
+            let (mut a, mut b) = (10, 7);
+            let mut logits = Vec::new();
+            for (i, (ka, kb)) in [(ka1, kb1), (ka2, kb2)].into_iter().enumerate() {
+                let (ga, gb) = (&ga[4 * i..4 * i + 4], &gb[5 * i..5 * i + 5]);
+                run.model.begin_check(&run.s, 0, 4).unwrap();
+                run.model.begin_check(&run.s, 1, 5).unwrap();
+                run.check = true;
+                let c = 5 + i;
+                // A, the decode row, then B: B's fold runs on from A's over the row between them.
+                logits.extend(run.step(&[
+                    Part::prefill(0, a, ga),
+                    Part::decode(2, c as i32, pc[c]),
+                    Part::prefill(1, b, gb),
+                ]));
+                run.check = false;
+                run.model.end_check(&run.s, 0, ka).unwrap();
+                run.model.end_check(&run.s, 1, kb).unwrap();
+                (a, b) = (a + ka as i32, b + kb as i32);
+            }
+            logits.extend(run.step(&[
+                Part::decode(2, 7, pc[7]),
+                Part::decode(0, a, pa[0]),
+                Part::decode(1, b, pb[0]),
+            ]));
+            let states: Vec<Vec<u8>> = (0..3)
+                .map(|slot| run.model.state_bytes(&run.s, slot).unwrap())
+                .collect();
+            (logits, states)
+        });
+        same(&one.0, &batched.0, &what);
+        for (slot, (x, y)) in one.1.iter().zip(&batched.1).enumerate() {
+            assert!(x == y, "{what}: slot {slot}'s state differs");
+        }
+    }
+}
+
+/// Late folds ([`Transformer::set_late_folds`], `LARCH_LATE_FOLD=1`) leave what a fold at each check's
+/// end leaves: two folding checks a step beside a decode row over two check steps, whose second step
+/// holds both checks again (their folds run first in its layers), one of them as a decode row, or
+/// only one (the other's fold runs before the step), then a decode step (the last folds run before
+/// it), give the same logits at every step and the same state bytes in every slot, bit for bit.
+#[test]
+fn late_folds_match_folds_at_the_end() {
+    let path = model_file(Arch::Qwen35Moe, "late-folds");
+    let dev = Device::open(CPU).unwrap();
+    let [at_end, late] = [false, true].map(|late| late_folds_run(&mut late_run(&path, &dev, late)));
+    std::fs::remove_file(&path).unwrap();
+    late_folds_agree(&at_end, &late, "CPU");
+}
+
+/// [`late_folds_match_folds_at_the_end`] on a real hybrid GGUF and device (a Mac's Metal is device 0),
+/// one load at a time, folding where the device would not by default:
+///   LARCH_CHECK_GGUF=<model.gguf> cargo test --release -p larch-model --test qwen35 -- --ignored --nocapture late_folds_on
+#[test]
+#[ignore = "needs a hybrid GGUF: LARCH_CHECK_GGUF, LARCH_CHECK_DEVICE (default 0)"]
+fn late_folds_on_a_device() {
+    let path = PathBuf::from(std::env::var("LARCH_CHECK_GGUF").unwrap());
+    let dev = check_device();
+    let [at_end, late] = [false, true].map(|late| late_folds_run(&mut late_run(&path, &dev, late)));
+    late_folds_agree(&at_end, &late, &path.display().to_string());
+}
+
+/// A run of 3 slots whose checks fold, late where `late`.
+fn late_run(path: &Path, dev: &Device, late: bool) -> Run {
+    let mut run = Run::new(path, dev, 3);
+    run.model.set_check_fold(true);
+    run.model.set_late_folds(late);
+    run.model
+        .alloc_checks(&run.s, Transformer::CHECK_SLOTS)
+        .unwrap();
+    assert!(run.model.tree_checks(), "the device's checks fold");
+    run
+}
+
+/// The cases of [`late_folds_match_folds_at_the_end`] on `run`: each case's logits and slots' state
+/// bytes, with what it is.
+type LateCase = (String, Vec<Vec<f32>>, Vec<Vec<u8>>);
+
+fn late_folds_run(run: &mut Run) -> Vec<LateCase> {
+    let (pa, pb, pc) = (tokens(10, 51), tokens(7, 52), tokens(8, 53));
+    let (ga, gb) = (tokens(8, 54), tokens(10, 55));
+    let kept = [(2, 3, 3, 2), (1, 3, 2, 4), (4, 1, 1, 5), (4, 5, 4, 5)];
+    // B's part of the second step: a check, a decode row, or none.
+    let cases = [0, 1, 2].iter().cycle().zip(&kept);
+    cases
+        .map(|(b2, &(ka1, kb1, ka2, kb2))| {
+            let what =
+                format!("A keeps {ka1} then {ka2}, B {kb1} then {kb2} (B's second step {b2})");
+            for slot in 0..3 {
+                run.model.reset_state(&run.s, slot).unwrap();
+            }
+            run.sequence(0, &pa, 10);
+            run.sequence(1, &pb, 7);
+            run.sequence(2, &pc[..5], 5);
+            let (mut a, mut b) = (10, 7);
+            let mut logits = Vec::new();
+            for (i, (ka, kb)) in [(ka1, kb1), (ka2, kb2)].into_iter().enumerate() {
+                let (ga, gb) = (&ga[4 * i..4 * i + 4], &gb[5 * i..5 * i + 5]);
+                let checks_b = i == 0 || *b2 == 0;
+                run.model.begin_check(&run.s, 0, 4).unwrap();
+                if checks_b {
+                    run.model.begin_check(&run.s, 1, 5).unwrap();
+                }
+                run.check = true;
+                let c = 5 + i;
+                let mut parts = vec![Part::prefill(0, a, ga), Part::decode(2, c as i32, pc[c])];
+                match (checks_b, b2) {
+                    (true, _) => parts.push(Part::prefill(1, b, gb)),
+                    (false, 1) => parts.push(Part::decode(1, b, gb[0])),
+                    _ => {}
+                }
+                logits.extend(run.step(&parts));
+                run.check = false;
+                run.model.end_check(&run.s, 0, ka).unwrap();
+                a += ka as i32;
+                if checks_b {
+                    run.model.end_check(&run.s, 1, kb).unwrap();
+                    b += kb as i32;
+                } else if *b2 == 1 {
+                    b += 1;
+                }
+                run.model.settle_checks(&run.s).unwrap();
+            }
+            logits.extend(run.step(&[
+                Part::decode(2, 7, pc[7]),
+                Part::decode(0, a, pa[0]),
+                Part::decode(1, b, pb[0]),
+            ]));
+            let states: Vec<Vec<u8>> = (0..3)
+                .map(|slot| run.model.state_bytes(&run.s, slot).unwrap())
+                .collect();
+            (what, logits, states)
+        })
+        .collect()
+}
+
+/// Each case of `late` gives `at_end`'s logits and state bytes, bit for bit.
+fn late_folds_agree(at_end: &[LateCase], late: &[LateCase], what: &str) {
+    assert_eq!(at_end.len(), late.len());
+    for ((case, x, xs), (_, y, ys)) in at_end.iter().zip(late) {
+        let what = format!("{what}: {case}");
+        same(x, y, &what);
+        for (slot, (x, y)) in xs.iter().zip(ys).enumerate() {
+            assert!(x == y, "{what}: slot {slot}'s state differs");
+        }
     }
 }
 
@@ -2721,9 +3021,10 @@ fn hybrid_bytes_counts_what_the_load_takes() {
     // Layer 0's f32 alpha (its beta is quantized) and both layers' shared-expert gates.
     let side = 2 * GDN_V_HEADS * D + 2 * 2 * D;
     let dq = 2 * D * ((2 * qd).max(ch) - qd.max(D));
-    // The 3 slots; the route of a step's slots, snapshots, parents and kept rows.
+    // The 3 slots; the route of a step's slots, snapshots, parents and kept rows, and a late fold's
+    // pending counts and rows.
     let slots = 3;
-    let route = 4 * 4 * rows;
+    let route = 6 * 4 * rows;
     let one = bytes(Arch::Qwen35Moe, &[], 3).unwrap();
     assert_eq!(one, scratch + slots * slot + side + dq + route);
     let two = bytes(Arch::Qwen35Moe, &[("full_attention_interval", 3)], 3).unwrap();
@@ -2731,7 +3032,11 @@ fn hybrid_bytes_counts_what_the_load_takes() {
     assert_eq!(bytes(Arch::Qwen3Moe, &[], 3).unwrap(), 0);
     let spares = |arch, n| {
         let (g, c) = header(arch, &[]);
-        Transformer::check_bytes(&g, &c, n).unwrap()
+        Transformer::check_bytes(&g, &c, n, false).unwrap()
+    };
+    let folded = |arch, n| {
+        let (g, c) = header(arch, &[]);
+        Transformer::check_bytes(&g, &c, n, true).unwrap()
     };
     // The spares, at most CHECK_SLOTS, and the record of a step's layer inputs: 96 rows of the
     // one recurrent layer's f16 conv input and f32 alpha and beta (to 256 bytes), then the
@@ -2742,6 +3047,10 @@ fn hybrid_bytes_counts_what_the_load_takes() {
     assert_eq!(spares(Arch::Qwen35Moe, 9), most * slot + record);
     assert_eq!(spares(Arch::Qwen35Moe, 0), 0);
     assert_eq!(spares(Arch::Qwen3Moe, 4), 0);
+    // A folding load's checks take no spare: the record alone.
+    assert_eq!(folded(Arch::Qwen35Moe, 4), record);
+    assert_eq!(folded(Arch::Qwen35Moe, 0), 0);
+    assert_eq!(folded(Arch::Qwen3Moe, 4), 0);
     let huge = [
         ("ssm.group_count", 1),
         ("ssm.time_step_rank", 1),

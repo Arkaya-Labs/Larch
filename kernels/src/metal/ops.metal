@@ -26,11 +26,15 @@ kernel void vv_perf_copy(device const uchar* source [[buffer(0)]], device uchar*
   for (uint byte = 0; byte < tail; ++byte) destination[offset + byte] = source[offset + byte];
 }
 
-// Element (r, n) of a matmul's c: bias[n] added when there is one, then stored as c's f32 or f16.
+// Element (r, n) of a matmul's c: bias[n] added when there is one, then stored as c's f32 or f16. c_f32 2
+// (fused_proj_add's mmvq): c is the f32 residual, and the product rounded to f16, as mmvq stores it, is added onto
+// it as vv_add adds it.
 void store_c(device uchar* c, constant mm_args& p, bytes_in bias, uint r, uint n, float v) {
   if (p.has_bias) v += at<float>(bias, p.bias_rs, n);
   device uchar* row = c + r * p.c_rs;
-  if (p.c_f32)
+  if (p.c_f32 == 2)
+    ((device float*)row)[n] = ((device const float*)row)[n] + float(half(v));
+  else if (p.c_f32)
     ((device float*)row)[n] = v;
   else
     ((device half*)row)[n] = half(v);
@@ -1295,13 +1299,12 @@ kernel void gemm(bytes_in a [[buffer(0)]], bytes_in b [[buffer(1)]], bytes_in bi
 /// a decode: qwen3moe's router [1, 2048] x [128, 2048]^T took 102 us there (M5), ~4 us of weight reads.
 /// T is a and b's element type, M the most rows, SG the simdgroups a column: half, GEMV_M, GEMV_SG (vv_gemv); float,
 /// GEMV_F32_M and GEMV_SG, or 1 at k <= 128 (vv_gemv_f32, vv_gemv_f32_narrow: gemm_ex's router and controllers).
+/// gemv's column n, by a threadgroup of SG simdgroups; part holds M x SG floats of its threadgroup's (vv_proj runs it
+/// too, so a column's bits are vv_gemv's wherever it runs).
 template <typename T, uint M, uint SG>
-kernel void gemv(bytes_in a [[buffer(0)]], bytes_in b [[buffer(1)]], bytes_in bias [[buffer(2)]],
-                 device uchar* c [[buffer(3)]], constant mm_args& p [[buffer(4)]],
-                 uint n [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                 uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+static void gemv_column(bytes_in a, bytes_in b, bytes_in bias, device uchar* c, constant mm_args& p, uint n, uint tid,
+                        uint sg, uint lane, threadgroup float* part) {
   typedef packed_vec<T, 4> P4;
-  threadgroup float part[M][SG];
   device const T* br = (device const T*)(b + n * p.b_rs);
   float acc[M] = {};
   // 4 elements a step, packed: larch.h promises only element alignment. The tail past k / 4 * 4 one at a time.
@@ -1316,24 +1319,92 @@ kernel void gemv(bytes_in a [[buffer(0)]], bytes_in b [[buffer(1)]], bytes_in bi
   }
   for (uint r = 0; r < M && r < p.m; ++r) {
     const float s = simd_sum(acc[r]);
-    if (!lane) part[r][sg] = s;
+    if (!lane) part[r * SG + sg] = s;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint r = tid; r < p.m; r += 32 * SG) {
     float s = 0;
-    for (uint g = 0; g < SG; ++g) s += part[r][g];
+    for (uint g = 0; g < SG; ++g) s += part[r * SG + g];
     device uchar* row = c + r * p.c_rs;
     float v = p.alpha * s;
     if (p.beta != 0.0f) v += p.beta * (p.c_f32 ? ((device float*)row)[n] : float(((device half*)row)[n]));
     store_c(c, p, bias, r, n, v);
   }
 }
+template <typename T, uint M, uint SG>
+kernel void gemv(bytes_in a [[buffer(0)]], bytes_in b [[buffer(1)]], bytes_in bias [[buffer(2)]],
+                 device uchar* c [[buffer(3)]], constant mm_args& p [[buffer(4)]],
+                 uint n [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                 uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float part[M * SG];
+  gemv_column<T, M, SG>(a, b, bias, c, p, n, tid, sg, lane, part);
+}
 template [[host_name("vv_gemm")]] kernel decltype(gemm<half>) gemm<half>;
 template [[host_name("vv_gemm_f32")]] kernel decltype(gemm<float>) gemm<float>;
 typedef decltype(gemv<half, GEMV_M, GEMV_SG>) gemv_t;
 template [[host_name("vv_gemv")]] kernel gemv_t gemv<half, GEMV_M, GEMV_SG>;
+template [[host_name("vv_gemv16")]] kernel gemv_t gemv<half, GEMV_WIDE_M, GEMV_SG>;
 template [[host_name("vv_gemv_f32")]] kernel gemv_t gemv<float, GEMV_F32_M, GEMV_SG>;
 template [[host_name("vv_gemv_f32_narrow")]] kernel gemv_t gemv<float, GEMV_F32_M, 1>;
+
+// This lane's part of mmvq1's sums for the K-quant of BYTES bytes a block (110, 144, 176 or 210), as vv_mmvq1_* takes
+// them.
+static void mmvq1_k_sum(uint bytes, bytes_in w, u64 rs, uint n0, uint n, uint k, bytes_in x, ushort lane,
+                        thread float* sum) {
+  if (bytes == 110)
+    mmvq1_q3_k_sum(w, rs, n0, n, k, x, lane, sum);
+  else if (bytes == 144)
+    mmvq1_q4_k_sum(w, rs, n0, n, k, x, lane, sum);
+  else if (bytes == 176)
+    mmvq1_q5_k_sum(w, rs, n0, n, k, x, lane, sum);
+  else
+    mmvq1_q6_k_sum(w, rs, n0, n, k, x, lane, sum);
+}
+
+/// fused_moe_in's and fused_gdn_in's projections of x in one dispatch (args.h proj_args): each segment's
+/// threadgroups run vv_gemv's column code (kind 0) or vv_mmvq1_*'s (a K-quant, 1 row), and a gu segment both of a
+/// gate and its up, then vv_silu_mul's expression (silu_gu), so every output holds the bytes of the op it stands for.
+/// Weights bind at 1 to PROJ_SEGS, the gu segment's up after them, the outputs after that. M: the most rows, as the
+/// vv_gemv it stands for (vv_proj GEMV_M, vv_proj16 GEMV_WIDE_M).
+template <uint M>
+kernel void proj_rows(bytes_in x [[buffer(0)]], bytes_in w0 [[buffer(1)]], bytes_in w1 [[buffer(2)]],
+                      bytes_in w2 [[buffer(3)]], bytes_in w3 [[buffer(4)]], bytes_in up [[buffer(5)]],
+                      device uchar* o0 [[buffer(6)]], device uchar* o1 [[buffer(7)]], device uchar* o2 [[buffer(8)]],
+                      device uchar* o3 [[buffer(9)]], constant proj_args& a [[buffer(10)]],
+                      uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float part[M * GEMV_SG];
+  uint s = 0;
+  while (s + 1 < a.segs && tg >= a.seg[s + 1].first) ++s;
+  constant proj_seg& g = a.seg[s];
+  bytes_in w = s == 0 ? w0 : s == 1 ? w1 : s == 2 ? w2 : w3;
+  device uchar* o = s == 0 ? o0 : s == 1 ? o1 : s == 2 ? o2 : o3;
+  const uint t = tg - g.first;
+  if (g.kind == 0) {  // uniform over the threadgroup, so its barrier is too
+    gemv_column<half, M, GEMV_SG>(x, w, x, o, g.p, t, tid, sg, lane, part);
+    return;
+  }
+  const uint n0 = (t * GEMV_SG + sg) * MMVQ1_NR;
+  if (n0 >= g.p.n) return;  // the whole simdgroup
+  float sum[MMVQ1_NR] = {};
+  mmvq1_k_sum(g.kind, w, g.p.b_rs, n0, g.p.n, g.p.k, x, ushort(lane), sum);
+  if (!g.gu) {
+    for (short c = 0; c < MMVQ1_NR; ++c) {
+      const float v = simd_sum(sum[c]);
+      if (!lane && n0 + c < g.p.n) store_c(o, g.p, x, 0, n0 + c, v);
+    }
+    return;
+  }
+  float gv[MMVQ1_NR], uv[MMVQ1_NR] = {};
+  for (short c = 0; c < MMVQ1_NR; ++c) gv[c] = simd_sum(sum[c]);
+  mmvq1_k_sum(g.kind, up, g.up_rs, n0, g.p.n, g.p.k, x, ushort(lane), uv);
+  for (short c = 0; c < MMVQ1_NR; ++c) {
+    const float v = simd_sum(uv[c]);
+    if (!lane && n0 + c < g.p.n) ((device half*)o)[n0 + c] = half(silu_gu(gv[c], v));
+  }
+}
+template [[host_name("vv_proj")]] kernel decltype(proj_rows<GEMV_M>) proj_rows<GEMV_M>;
+template [[host_name("vv_proj16")]] kernel decltype(proj_rows<GEMV_WIDE_M>) proj_rows<GEMV_WIDE_M>;
 
 /// gemm through the Metal 4 tensor API (MPP matmul2d): a TM x TN tile of c per SG simdgroups (args.h's
 /// GEMM_TENSOR_* sizes), f32 accumulate,
@@ -1790,6 +1861,27 @@ kernel void vv_qk_norm(device uchar* qk [[buffer(0)]], bytes_in w [[buffer(1)]],
   for (uint i = lane; i < a.n; i += 32) x[i] = half(float(x[i]) * scale * at<float>(w, a.w_rs, i));
 }
 
+// fused_gdn's tail on the delta rule's output o, in place in out (f16 [rows, heads n]): vv_qk_norm's arithmetic a
+// head, rounded to half as it stores it, then vv_silu_mul's with z as the gate, so the bytes are the sequence's
+// (qk_norm of o, silu_mul(z, o, out)). Each lane reads its elements of the head for the sum before any is written.
+kernel void vv_gdn_norm_gate(device uchar* o [[buffer(0)]], bytes_in w [[buffer(1)]], bytes_in z [[buffer(2)]],
+                             constant gate_norm_args& a [[buffer(3)]], uint g [[threadgroup_position_in_grid]],
+                             ushort sg [[simdgroup_index_in_threadgroup]], ushort nsg [[simdgroups_per_threadgroup]],
+                             ushort lane [[thread_index_in_simdgroup]]) {
+  const uint per_row = (a.heads + nsg - 1) / nsg, hh = g % per_row * nsg + sg, r = g / per_row;
+  if (hh >= a.heads) return;  // the whole simdgroup
+  device half* x = (device half*)(o + r * a.x_rs) + hh * a.n;
+  device const half* zr = (device const half*)(z + r * a.z_rs) + hh * a.n;
+  float ss = 0;
+  for (uint i = lane; i < a.n; i += 32) ss += float(x[i]) * float(x[i]);
+  const float scale = 1.0f / precise::sqrt(simd_sum(ss) / float(a.n) + a.eps);
+  for (uint i = lane; i < a.n; i += 32) {
+    const float u = half(float(x[i]) * scale * at<float>(w, a.w_rs, i));
+    const float gate = zr[i];
+    x[i] = half(gate / (1.0f + exp(-gate)) * u);
+  }
+}
+
 // ggml_rope_ext in place: thread (pair i, head, row), with the CPU reference's f32 order (iterated theta).
 kernel void vv_rope(device uchar* qk [[buffer(0)]], bytes_in pos [[buffer(1)]], bytes_in ff [[buffer(2)]],
                     constant rope_args& a [[buffer(3)]], uint3 g [[thread_position_in_grid]]) {
@@ -1811,17 +1903,36 @@ kernel void vv_rope(device uchar* qk [[buffer(0)]], bytes_in pos [[buffer(1)]], 
   x[p1] = half(x0 * s + x1 * c);
 }
 
+// One 32-value block of an f16 row into a q8_0 page block, as the CPU reference's kv_from_f32 (ggml's
+// quantize_row_q8_0_ref): amax by its NaN-keeping compare, d = amax / 127 to f16, q = round(x / d) with id = 1 / d
+// unrounded, NaN to 0. precise:: keeps the two divides correctly rounded, so the page is the reference's bit for bit.
+// x is device or threadgroup memory (vv_attn_in quantizes its roped k rows from threadgroup memory).
+template <typename P>
+static void q8_block(P x, device uchar* b) {
+  float amax = 0.0f;
+  for (uint j = 0; j < 32; ++j) amax = amax > fabs(float(x[j])) ? amax : fabs(float(x[j]));
+  const float d = precise::divide(amax, 127.0f), id = d != 0.0f ? precise::divide(1.0f, d) : 0.0f;
+  *(device half*)b = half(d);
+  for (uint j = 0; j < 32; ++j) {
+    const float q = round(float(x[j]) * id);
+    b[2 + j] = uchar(char(isnan(q) ? 0.0f : q));
+  }
+}
+
 // fused_attn_in: simdgroup s of threadgroup g takes head (g % per_row) * simdgroups + s of row g / per_row, counting
 // q's heads then k's. A q head: its half of q_in (the other half to gate), vv_qk_norm, vv_rope, to q. A k head, where
 // the row's slot is not negative: the same from k (left as it was) to the pool, and v's head to the pool. Each step
 // is its own kernel's arithmetic, rounded to half where that kernel stores, so the result is the sequence's bytes.
-kernel void vv_attn_in(bytes_in q_in [[buffer(0)]], device uchar* q [[buffer(1)]], device uchar* gate [[buffer(2)]],
-                       bytes_in k [[buffer(3)]], bytes_in v [[buffer(4)]], bytes_in slots [[buffer(5)]],
-                       bytes_in pos [[buffer(6)]], bytes_in ff [[buffer(7)]], bytes_in qn [[buffer(8)]],
-                       bytes_in kn [[buffer(9)]], device half* kp [[buffer(10)]], device half* vp [[buffer(11)]],
-                       constant attn_in_args& a [[buffer(12)]], uint g [[threadgroup_position_in_grid]],
-                       ushort sg [[simdgroup_index_in_threadgroup]], ushort nsg [[simdgroups_per_threadgroup]],
-                       ushort lane [[thread_index_in_simdgroup]]) {
+// vv_attn_in writes f16 pages; vv_attn_in_q8 q8_0 ones, as vv_kv_write_q8: a k head's roped row stays in x, rounded
+// to half as vv_rope stores it, and lane j < head_dim / 32 quantizes block j of it and of v's head.
+template <bool Q8>
+kernel void attn_in(bytes_in q_in [[buffer(0)]], device uchar* q [[buffer(1)]], device uchar* gate [[buffer(2)]],
+                    bytes_in k [[buffer(3)]], bytes_in v [[buffer(4)]], bytes_in slots [[buffer(5)]],
+                    bytes_in pos [[buffer(6)]], bytes_in ff [[buffer(7)]], bytes_in qn [[buffer(8)]],
+                    bytes_in kn [[buffer(9)]], device uchar* kp [[buffer(10)]], device uchar* vp [[buffer(11)]],
+                    constant attn_in_args& a [[buffer(12)]], uint g [[threadgroup_position_in_grid]],
+                    ushort sg [[simdgroup_index_in_threadgroup]], ushort nsg [[simdgroups_per_threadgroup]],
+                    ushort lane [[thread_index_in_simdgroup]]) {
   threadgroup half heads[8 * ATTN_IN_HD];
   const uint total = a.heads + a.kv_heads, per_row = (total + nsg - 1) / nsg, r = g / per_row,
              hh = g % per_row * nsg + sg, n = a.hd;
@@ -1849,7 +1960,10 @@ kernel void vv_attn_in(bytes_in q_in [[buffer(0)]], device uchar* q [[buffer(1)]
     for (uint i = lane; i < n; i += 32) x[i] = half(float(x[i]) * scale * at<float>(w, w_rs, i));
   }
   simdgroup_barrier(mem_flags::mem_threadgroup);  // every lane's x, before rope pairs them across lanes
-  device half* o = is_q ? (device half*)(q + r * a.q_rs) + hh * n : kp + u64(slot) * a.kv_heads * n + kh * n;
+  // On q8_0 pages a k head's rope writes back into x: each pair is one lane's, read before it is written.
+  const bool in_x = Q8 && !is_q;
+  device half* o = is_q ? (device half*)(q + r * a.q_rs) + hh * n
+                        : (device half*)kp + u64(slot) * a.kv_heads * n + kh * n;
   const constant rope_args& p = a.rope;
   for (uint i = lane; i < p.n_dims / 2; i += 32) {
     float theta = float(at<int>(pos, p.pos_rs, r));
@@ -1864,16 +1978,36 @@ kernel void vv_attn_in(bytes_in q_in [[buffer(0)]], device uchar* q [[buffer(1)]
     const float c = precise::cos(t) * p.mscale, s = precise::sin(t) * p.mscale;
     const uint p0 = p.neox ? i : 2 * i, p1 = p.neox ? i + p.n_dims / 2 : p0 + 1;
     const float x0 = x[p0], x1 = x[p1];
-    o[p0] = half(x0 * c - x1 * s);
-    o[p1] = half(x0 * s + x1 * c);
+    const half y0 = half(x0 * c - x1 * s), y1 = half(x0 * s + x1 * c);
+    if (in_x) {
+      x[p0] = y0;
+      x[p1] = y1;
+    } else {
+      o[p0] = y0;
+      o[p1] = y1;
+    }
   }
-  for (uint i = p.n_dims + lane; i < n; i += 32) o[i] = x[i];  // past rope's dims
-  if (!is_q) {
-    device const half* vr = (device const half*)(v + r * a.v_rs) + kh * n;
-    device half* vo = vp + u64(slot) * a.kv_heads * n + kh * n;
+  if (!in_x)
+    for (uint i = p.n_dims + lane; i < n; i += 32) o[i] = x[i];  // past rope's dims
+  if (is_q) return;
+  device const half* vr = (device const half*)(v + r * a.v_rs) + kh * n;
+  if (Q8) {
+    simdgroup_barrier(mem_flags::mem_threadgroup);  // every lane's roped x, before one lane reads 32 of them
+    // A slot row of q8_0 pages is kv_heads * head_dim / 32 blocks of 34 bytes (vv_kv_write_q8).
+    const uint blocks = n / 32;
+    if (lane < blocks) {
+      const u64 b = (u64(slot) * a.kv_heads * blocks + kh * blocks + lane) * 34;
+      q8_block((threadgroup const half*)x + 32 * lane, kp + b);
+      q8_block(vr + 32 * lane, vp + b);
+    }
+  } else {
+    device half* vo = (device half*)vp + u64(slot) * a.kv_heads * n + kh * n;
     for (uint i = lane; i < n; i += 32) vo[i] = vr[i];
   }
 }
+
+template [[host_name("vv_attn_in")]] kernel decltype(attn_in<false>) attn_in<false>;
+template [[host_name("vv_attn_in_q8")]] kernel decltype(attn_in<true>) attn_in<true>;
 
 // layernorm: threadgroup r normalises row r as vv_rmsnorm, around its mean: out = (x - mean) / sqrt(var + eps) * w
 // + b, the mean and var each a sum of its own pass (the reference's order of ggml_norm).
@@ -2017,6 +2151,21 @@ static int gdn_keep(bytes_in keeps, constant gdn_args& a, uint s) {
   return a.has_keeps ? at<int>(keeps, a.keeps_rs, s) : -1;
 }
 
+// Sequence s's pending rows of a fold entry (larch.h ABI 14): (where its first is in pending_rows, how many), both
+// within the table, so a bad count folds fewer rows; none for any other call.
+static uint2 gdn_pending(bytes_in plens, constant gdn_args& a, uint s) {
+  if (!a.pending || a.pending_p == 0) return uint2(0, 0);
+  uint o = 0;
+  for (uint i = 0; i < s; ++i) o += uint(max(at<int>(plens, a.pending_lens_rs, i), 0));
+  o = min(o, a.pending_n);
+  return uint2(o, min(uint(max(at<int>(plens, a.pending_lens_rs, s), 0)), a.pending_n - o));
+}
+
+// Pending row i of a sequence whose first is at o in pending_rows: its row of the pending tensors, within them.
+static uint gdn_pending_row(bytes_in prows, constant gdn_args& a, uint o, uint i) {
+  return uint(clamp(at<int>(prows, a.pending_rows_rs, o + i), 0, int(a.pending_p) - 1));
+}
+
 /// gdn_conv, step 1 of Gated DeltaNet: thread (channel c, sequence s) walks the sequence's rows in order with
 /// the channel's last taps - 1 inputs in registers (the slot's conv state first): out = silu(w[c] . window).
 /// Snapshots and the live slot get the window as of their row, f16 as the state stores it (x is f16, so exact).
@@ -2051,21 +2200,95 @@ kernel void vv_gdn_conv(bytes_in x [[buffer(0)]], bytes_in w [[buffer(1)]], devi
   for (uint i = 0; i < hist; ++i) live[i * ch + c] = half(h[i]);
 }
 
+// Input t of a sequence's conv from its first row r0 (gdn_conv's in[c][t + kernel - 1]): row r0 + t of x from t = 0,
+// else row kernel - 1 + t of the slot's conv state (t >= 1 - kernel).
+static float gdn_conv_in(bytes_in x, device const half* live, constant gdn_args& a, uint r0, int t, uint c) {
+  return t >= 0 ? float(((device const half*)(x + u64(r0 + uint(t)) * a.in_rs))[c])
+                : float(live[uint(int(a.taps) - 1 + t) * a.channels + c]);
+}
+
+/// gdn_conv's prompt rows (over GDN_WIDE_ROWS rows a sequence on average): thread (channel c, row r) sums row r's
+/// window alone, the same sum in vv_gdn_conv's order, and writes a snapshot row's window into its slot; the live slots
+/// take vv_gdn_conv_live after every row has read them. vv_gdn_conv's walk keeps one thread a channel and sequence
+/// through every row: a 1024-row q36 prompt's 8192 channels took ~1 ms a layer (M5, each dispatch timed alone).
+kernel void vv_gdn_conv_rows(bytes_in x [[buffer(0)]], bytes_in w [[buffer(1)]], device uchar* st [[buffer(2)]],
+                             bytes_in slots [[buffer(3)]], bytes_in lens [[buffer(4)]], bytes_in snaps [[buffer(5)]],
+                             device uchar* out [[buffer(6)]], constant gdn_args& a [[buffer(7)]],
+                             uint2 g [[thread_position_in_grid]]) {
+  const uint c = g.x, r = g.y, hist = a.taps - 1;
+  uint s = 0, r0 = 0;
+  for (; s < a.seqs; ++s) {
+    const uint len = uint(max(at<int>(lens, a.lens_rs, s), 0));
+    if (r < r0 + len) break;
+    r0 += len;
+  }
+  if (s == a.seqs) return;
+  const int t = int(r - r0);
+  device const half* live = (device const half*)(st + u64(uint(at<int>(slots, a.slots_rs, s))) * a.state_rs);
+  device const float* wc = (device const float*)(w + u64(c) * a.w_rs);
+  float sum = 0;
+  for (uint i = 0; i < hist; ++i) sum += wc[i] * gdn_conv_in(x, live, a, r0, t - int(hist) + int(i), c);
+  sum += wc[hist] * gdn_conv_in(x, live, a, r0, t, c);
+  ((device half*)(out + u64(r) * a.out_rs))[c] = half(sum / (1.0f + exp(-sum)));
+  if (a.has_snaps) {
+    const int snap = at<int>(snaps, a.snaps_rs, r);
+    if (snap >= 0) {
+      device half* d = (device half*)(st + u64(uint(snap)) * a.state_rs);
+      for (uint i = 0; i < hist; ++i)
+        d[i * a.channels + c] = half(gdn_conv_in(x, live, a, r0, t + 1 - int(hist) + int(i), c));
+    }
+  }
+}
+
+/// vv_gdn_conv_rows' live slots: thread (channel c, sequence s) writes the window after the sequence's last row, its
+/// last kernel - 1 inputs (from the slot itself for a sequence shorter than that, all read before any write).
+kernel void vv_gdn_conv_live(bytes_in x [[buffer(0)]], device uchar* st [[buffer(1)]], bytes_in slots [[buffer(2)]],
+                             bytes_in lens [[buffer(3)]], constant gdn_args& a [[buffer(4)]],
+                             uint2 g [[thread_position_in_grid]]) {
+  const uint c = g.x, s = g.y, hist = a.taps - 1;
+  if (s >= a.seqs) return;
+  const uint r0 = gdn_first_row(lens, a, s);
+  const int len = max(at<int>(lens, a.lens_rs, s), 0);
+  device half* live = (device half*)(st + u64(uint(at<int>(slots, a.slots_rs, s))) * a.state_rs);
+  float h[GDN_MAX_TAPS - 1];
+  for (uint i = 0; i < hist; ++i) h[i] = gdn_conv_in(x, live, a, r0, len - int(hist) + int(i), c);
+  for (uint i = 0; i < hist; ++i) live[i * a.channels + c] = half(h[i]);
+}
+
 /// gdn_conv_tree (larch.h ABI 11): vv_gdn_conv over a tree of rows. h holds the window after row `held`; a row whose
 /// parent is not `held` first rebuilds its parent's window from the slot's (h0) along that branch, so each row's out
 /// is vv_gdn_conv's on its branch alone. Only the kept row (keeps) writes the slot: the window after its branch.
+/// A fold entry (gdn_conv_tree_fold, ABI 14) first walks the sequence's pending rows as a chain from the slot's window,
+/// their outputs into pout, and writes the slot the window they leave, which the rows then start from.
 kernel void vv_gdn_conv_tree(bytes_in x [[buffer(0)]], bytes_in w [[buffer(1)]], device uchar* st [[buffer(2)]],
                              bytes_in slots [[buffer(3)]], bytes_in lens [[buffer(4)]], bytes_in keeps [[buffer(5)]],
                              device uchar* out [[buffer(6)]], bytes_in parents [[buffer(7)]],
-                             constant gdn_args& a [[buffer(8)]], uint2 g [[thread_position_in_grid]]) {
+                             bytes_in px [[buffer(8)]], device uchar* pout [[buffer(9)]], bytes_in plens [[buffer(10)]],
+                             bytes_in prows [[buffer(11)]], constant gdn_args& a [[buffer(12)]],
+                             uint2 g [[thread_position_in_grid]]) {
   const uint c = g.x, s = g.y, hist = a.taps - 1, ch = a.channels;
   const uint r0 = gdn_first_row(lens, a, s), len = uint(max(at<int>(lens, a.lens_rs, s), 0));
   const int keep = gdn_keep(keeps, a, s);
   device half* live = (device half*)(st + u64(uint(at<int>(slots, a.slots_rs, s))) * a.state_rs);
   device const float* wc = (device const float*)(w + u64(c) * a.w_rs);
   float h0[GDN_MAX_TAPS - 1], h[GDN_MAX_TAPS - 1], wk[GDN_MAX_TAPS];
-  for (uint i = 0; i < hist; ++i) h[i] = h0[i] = float(live[i * ch + c]);
+  for (uint i = 0; i < hist; ++i) h[i] = float(live[i * ch + c]);
   for (uint i = 0; i < a.taps; ++i) wk[i] = wc[i];
+  const uint2 pend = gdn_pending(plens, a, s);
+  for (uint i = 0; i < pend.y; ++i) {
+    const uint r = gdn_pending_row(prows, a, pend.x, i);
+    const float in = float(((device const half*)(px + u64(r) * a.pending_in_rs))[c]);
+    float sum = 0;
+    for (uint k = 0; k < hist; ++k) sum += wk[k] * h[k];
+    sum += wk[hist] * in;
+    ((device half*)(pout + u64(r) * a.pending_out_rs))[c] = half(sum / (1.0f + exp(-sum)));
+    for (uint k = 0; k + 1 < hist; ++k) h[k] = h[k + 1];
+    h[hist - 1] = in;
+  }
+  // The slot was read into h above and only this thread touches channel c of it.
+  if (pend.y)
+    for (uint i = 0; i < hist; ++i) live[i * ch + c] = half(h[i]);
+  for (uint i = 0; i < hist; ++i) h0[i] = h[i];
   int held = -1;
   for (uint t = 0; t < len; ++t) {
     const int p = gdn_parent(parents, a, r0, t);
@@ -2134,6 +2357,40 @@ inline void gdn_step(thread float (&m)[R][GDN_MAX_HD / 32], bytes_in qkv, bytes_
   }
 }
 
+// gdn_step's update of M alone (no output) for pending row r of a fold entry (ABI 14), its inputs at the pending
+// tensors' strides: the same arithmetic, so a pending row leaves M as gdn_step leaves it.
+template <uint R>
+inline void gdn_fold_step(thread float (&m)[R][GDN_MAX_HD / 32], bytes_in qkv, bytes_in alpha, bytes_in beta,
+                          constant gdn_args& a, uint r, uint h, uint kq, uint j0, float dt, float av, uint lane) {
+  constexpr uint E = GDN_MAX_HD / 32;
+  const uint hd = a.hd, ne = hd / 32;
+  device const half* row = (device const half*)(qkv + u64(r) * a.pending_in_rs);
+  float k[E], kk = 0;
+#pragma unroll
+  for (uint e = 0; e < E; ++e) {
+    k[e] = e < ne ? float(row[(a.k_heads + kq) * hd + 32 * e + lane]) : 0.0f;
+    kk += k[e] * k[e];
+  }
+  const float ki = 1.0f / sqrt(simd_sum(kk) + a.eps);
+#pragma unroll
+  for (uint e = 0; e < E; ++e) k[e] *= ki;
+  const float x = at<float>(alpha + u64(r) * a.pending_alpha_rs, 4, h) + dt;
+  const float gate = exp((x > 20.0f ? x : log(1.0f + exp(x))) * av);
+  const float b = 1.0f / (1.0f + exp(-at<float>(beta + u64(r) * a.pending_beta_rs, 4, h)));
+#pragma unroll
+  for (uint j = 0; j < R; ++j) {
+    float mk = 0;
+#pragma unroll
+    for (uint e = 0; e < E; ++e) {
+      m[j][e] *= gate;
+      mk += m[j][e] * k[e];
+    }
+    const float d = (float(row[(2 * a.k_heads + h) * hd + j0 + j]) - simd_sum(mk)) * b;
+#pragma unroll
+    for (uint e = 0; e < E; ++e) m[j][e] += d * k[e];
+  }
+}
+
 // Row r's out from gdn_step's o (lanes below R).
 template <uint R>
 inline void gdn_out(thread const float (&o)[R], device uchar* out, constant gdn_args& a, uint r, uint h, uint j0,
@@ -2196,28 +2453,28 @@ kernel void vv_gdn(bytes_in qkv [[buffer(0)]], bytes_in alpha [[buffer(1)]], byt
   gdn_store<R>(m, live, a, lane);
 }
 
-/// gdn_tree (larch.h ABI 11): vv_gdn's simdgroups and step at R = 1 (vv_gdn1, which a decode or check step of a
-/// branch's length runs) over a tree of rows. M holds the state after row `held`; a row whose parent is `held` (a
-/// chain, and each tree's likeliest path) takes one step, any other first redoes its parent's branch from the slot's
-/// state (kept in m0), so every row's out is vv_gdn's on its branch alone, bit for bit. Only the kept row (keeps)
-/// writes the slot: the state after its branch.
-kernel void vv_gdn_tree(bytes_in qkv [[buffer(0)]], bytes_in alpha [[buffer(1)]], bytes_in beta [[buffer(2)]],
-                        bytes_in dt_bias [[buffer(3)]], bytes_in a_log [[buffer(4)]], device uchar* st [[buffer(5)]],
-                        bytes_in slots [[buffer(6)]], bytes_in lens [[buffer(7)]], bytes_in keeps [[buffer(8)]],
-                        device uchar* out [[buffer(9)]], bytes_in parents [[buffer(10)]],
-                        constant gdn_args& a [[buffer(11)]], uint3 tg [[threadgroup_position_in_grid]],
-                        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+/// gdn_tree's walk of state row j0 of v head h over sequence s's tree of rows (rows r0 .. r0 + len): vv_gdn's step at
+/// R = 1 (vv_gdn1, which a decode or check step of a branch's length runs). M holds the state after row `held`; a row
+/// whose parent is `held` (a chain, and each tree's likeliest path) takes one step, any other first redoes its
+/// parent's branch from the slot's state (kept in m0), so every row's out is vv_gdn's on its branch alone, bit for
+/// bit. Only the kept row (`keep`) writes the slot's row `live`: the state after its branch. A fold entry's pending
+/// rows (`pend`: where in prows, how many) first take gdn_fold_step from the slot's state, which the slot then holds
+/// and the rows start from.
+inline void gdn_tree_row(bytes_in qkv, bytes_in alpha, bytes_in beta, bytes_in parents, device float* live,
+                         device uchar* out, constant gdn_args& a, uint r0, uint len, int keep, uint h, uint kq,
+                         uint j0, float dt, float av, uint lane, bytes_in pqkv, bytes_in palpha, bytes_in pbeta,
+                         bytes_in prows, uint2 pend) {
   constexpr uint E = GDN_MAX_HD / 32;
-  const uint h = tg.y, s = tg.z, hd = a.hd, ne = hd / 32, kq = h % a.k_heads, j0 = tg.x * GDN_SG + sg;
-  if (j0 >= hd) return;
-  const uint r0 = gdn_first_row(lens, a, s), len = uint(max(at<int>(lens, a.lens_rs, s), 0));
-  const int keep = gdn_keep(keeps, a, s);
-  const u64 head = (u64(h) * hd + j0) * hd;
-  device float* live = (device float*)(st + u64(uint(at<int>(slots, a.slots_rs, s))) * a.state_rs) + head;
+  const uint ne = a.hd / 32;
   float m0[1][E], m[1][E];
 #pragma unroll
-  for (uint e = 0; e < E; ++e) m[0][e] = m0[0][e] = e < ne ? live[32 * e + lane] : 0.0f;
-  const float dt = at<float>(dt_bias, a.dt_rs, h), av = at<float>(a_log, a.a_rs, h);
+  for (uint e = 0; e < E; ++e) m[0][e] = e < ne ? live[32 * e + lane] : 0.0f;
+  for (uint i = 0; i < pend.y; ++i)
+    gdn_fold_step<1>(m, pqkv, palpha, pbeta, a, gdn_pending_row(prows, a, pend.x, i), h, kq, j0, dt, av, lane);
+  // The slot's rows were read into m above and only this simdgroup touches them.
+  if (pend.y) gdn_store<1>(m, live, a, lane);
+#pragma unroll
+  for (uint e = 0; e < E; ++e) m0[0][e] = m[0][e];
   int held = -1;
   for (uint t = 0; t < len; ++t) {
     const int p = gdn_parent(parents, a, r0, t);
@@ -2237,6 +2494,26 @@ kernel void vv_gdn_tree(bytes_in qkv [[buffer(0)]], bytes_in alpha [[buffer(1)]]
   }
 }
 
+/// gdn_tree (larch.h ABI 11) and gdn_tree_fold (ABI 14): vv_gdn's simdgroups at R = 1, a simdgroup a state row, each
+/// on gdn_tree_row.
+kernel void vv_gdn_tree(bytes_in qkv [[buffer(0)]], bytes_in alpha [[buffer(1)]], bytes_in beta [[buffer(2)]],
+                        bytes_in dt_bias [[buffer(3)]], bytes_in a_log [[buffer(4)]], device uchar* st [[buffer(5)]],
+                        bytes_in slots [[buffer(6)]], bytes_in lens [[buffer(7)]], bytes_in keeps [[buffer(8)]],
+                        device uchar* out [[buffer(9)]], bytes_in parents [[buffer(10)]], bytes_in pqkv [[buffer(11)]],
+                        bytes_in palpha [[buffer(12)]], bytes_in pbeta [[buffer(13)]], bytes_in plens [[buffer(14)]],
+                        bytes_in prows [[buffer(15)]], constant gdn_args& a [[buffer(16)]],
+                        uint3 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]]) {
+  const uint h = tg.y, s = tg.z, hd = a.hd, kq = h % a.k_heads, j0 = tg.x * GDN_SG + sg;
+  if (j0 >= hd) return;
+  const uint r0 = gdn_first_row(lens, a, s), len = uint(max(at<int>(lens, a.lens_rs, s), 0));
+  const u64 head = (u64(h) * hd + j0) * hd;
+  device float* live = (device float*)(st + u64(uint(at<int>(slots, a.slots_rs, s))) * a.state_rs) + head;
+  const float dt = at<float>(dt_bias, a.dt_rs, h), av = at<float>(a_log, a.a_rs, h);
+  gdn_tree_row(qkv, alpha, beta, parents, live, out, a, r0, len, gdn_keep(keeps, a, s), h, kq, j0, dt, av, lane, pqkv,
+               palpha, pbeta, prows, gdn_pending(plens, a, s));
+}
+
 /// gdn for steps of a few rows a sequence (check steps): Splash's verify_gdn_fused structure (runtime/metal/kernels/
 /// decode/gdn.metal, without its tape and fold) on vv_gdn's math. Threadgroup (split x, v head h, sequence s) of
 /// GDN_FEW_SG simdgroups, holding HD / GDN_FEW_SPLIT rows of h's matrix M from jt. Per chunk of up to GDN_FEW_ROWS of
@@ -2246,26 +2523,83 @@ kernel void vv_gdn_tree(bytes_in qkv [[buffer(0)]], bytes_in alpha [[buffer(1)]]
 /// rows, loading its next two rows before storing these. A row's math is gdn_step's op for op (q and k scaled as
 /// read, the same sums), so the outputs, snapshots and state are vv_gdn1's bits. A sequence of more rows than a
 /// chunk takes its chunks in turn, its state through the live slot between them; one of none leaves the slot as is.
-template <uint HD>
+/// A tree call (gdn_tree, a.tree: snaps is keeps, parents bound) runs a chain of up to a chunk's rows this way, the
+/// slot written only at its kept row (gdn_tree's contract: a folding check's rows write nothing); a sequence of
+/// other parents or more rows walks gdn_tree_row, a simdgroup a state row at a time. Either way vv_gdn1's bits.
+/// PC > 0 (vv_gdn_few_fold, gdn_tree_fold of ABI 14, a tree call): the prologue also stages up to PC of the sequence's
+/// pending rows (their k and v as read, 1 / |k|, decay and b), which each simdgroup folds into its rows of M as it
+/// loads them, gdn_fold_step's arithmetic, before storing them as the slot's state and scanning the chunk's rows
+/// from there; a sequence of more pending rows, or of none and no rows, walks gdn_tree_row. A separate pipeline, so
+/// check steps without pending rows keep vv_gdn_few's threadgroup memory.
+template <uint HD, uint PC>
 kernel void vv_gdn_few(bytes_in qkv [[buffer(0)]], bytes_in alpha [[buffer(1)]], bytes_in beta [[buffer(2)]],
                        bytes_in dt_bias [[buffer(3)]], bytes_in a_log [[buffer(4)]], device uchar* st [[buffer(5)]],
                        bytes_in slots [[buffer(6)]], bytes_in lens [[buffer(7)]], bytes_in snaps [[buffer(8)]],
-                       device uchar* out [[buffer(9)]], constant gdn_args& a [[buffer(10)]],
+                       device uchar* out [[buffer(9)]], bytes_in parents [[buffer(10)]], bytes_in pqkv [[buffer(11)]],
+                       bytes_in palpha [[buffer(12)]], bytes_in pbeta [[buffer(13)]], bytes_in plens [[buffer(14)]],
+                       bytes_in prows [[buffer(15)]], constant gdn_args& a [[buffer(16)]],
                        uint3 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                        uint lane [[thread_index_in_simdgroup]]) {
   constexpr uint E = HD / 32, C = GDN_FEW_ROWS, F = 2, ROWS = HD / GDN_FEW_SPLIT, BATCHES = ROWS / (GDN_FEW_SG * F);
+  constexpr uint PS = PC > 0 ? PC : 1;  // the pending arrays' rows (one unused row without pending rows)
   static_assert(BATCHES > 0 && BATCHES * GDN_FEW_SG * F * GDN_FEW_SPLIT == HD, "whole row pairs a simdgroup");
-  static_assert(C % GDN_FEW_SG == 0, "whole prologue rows a simdgroup");
-  // 3 C HD halves and 5 C words: 6,304 bytes at HD 128 and C 8 (shader validation counts it twice against 32 KB).
+  static_assert(C % GDN_FEW_SG == 0 && (PC == 0 || PS % GDN_FEW_SG == 0), "whole prologue rows a simdgroup");
+  // 3 C HD halves and 5 C words: 6,304 bytes at HD 128 and C 8 (shader validation counts it twice against 32 KB);
+  // with PC 8 also 2 PC HD halves and 3 PC words, 10,496 bytes.
   threadgroup half tq[C][HD], tk[C][HD], tv[C][HD];
   threadgroup float tqi[C], tki[C], tgate[C], tb[C];
   threadgroup int tsnap[C];
+  threadgroup half pk[PS][HD], pv[PS][HD];
+  threadgroup float pki[PS], pgate[PS], pb[PS];
   const uint h = tg.y, s = tg.z, kq = h % a.k_heads, jt = tg.x * ROWS;
   const uint r0 = gdn_first_row(lens, a, s), len = uint(max(at<int>(lens, a.lens_rs, s), 0));
-  if (len == 0) return;  // the whole threadgroup, before any barrier
+  const uint2 pend = PC > 0 ? gdn_pending(plens, a, s) : uint2(0, 0);
+  if (len == 0 && pend.y == 0) return;  // the whole threadgroup, before any barrier
   const u64 head = (u64(h) * HD + jt) * HD;  // floats from a slot's start to row jt of h's matrix
   device float* live = (device float*)(st + u64(uint(at<int>(slots, a.slots_rs, s))) * a.state_rs) + head;
   const float dt = at<float>(dt_bias, a.dt_rs, h), av = at<float>(a_log, a.a_rs, h);
+  // A tree call's kept row, and whether the sequence is a chain of one chunk with its pending rows staged in one go
+  // (the same for the whole threadgroup).
+  const int keep = a.tree ? gdn_keep(snaps, a, s) : -1;
+  bool chain = len <= C && len > 0 && pend.y <= PC;
+  for (uint t = 0; a.tree && chain && t < len; ++t) chain = gdn_parent(parents, a, r0, t) == int(t) - 1;
+  if (a.tree && !chain) {  // before any barrier, as the whole threadgroup takes it
+    for (uint j = sg; j < ROWS; j += GDN_FEW_SG)
+      gdn_tree_row(qkv, alpha, beta, parents, live + u64(j) * HD, out, a, r0, len, keep, h, kq, jt + j, dt, av,
+                   lane, pqkv, palpha, pbeta, prows, pend);
+    return;
+  }
+  // The pending rows' prologue: row t on simdgroup t % GDN_FEW_SG, a simdgroup past them computing the last again and
+  // writing none of it (as the chunks' prologue below). Its barrier is the first chunk's.
+  for (uint p = 0; PC > 0 && pend.y > 0 && p < PS / GDN_FEW_SG; ++p) {
+    const uint t = p * GDN_FEW_SG + sg, r = gdn_pending_row(prows, a, pend.x, min(t, pend.y - 1));
+    device const half* row = (device const half*)(pqkv + u64(r) * a.pending_in_rs);
+    half kh[E], vh[E];
+    float kk = 0;
+#pragma unroll
+    for (uint e = 0; e < E; ++e) {
+      kh[e] = row[(a.k_heads + kq) * HD + 32 * e + lane];
+      vh[e] = row[(2 * a.k_heads + h) * HD + 32 * e + lane];
+      const float k = float(kh[e]);
+      kk += k * k;
+    }
+    const float ki = 1.0f / sqrt(simd_sum(kk) + a.eps);
+    const float x = at<float>(palpha + u64(r) * a.pending_alpha_rs, 4, h) + dt;
+    const float gate = exp((x > 20.0f ? x : log(1.0f + exp(x))) * av);
+    const float b = 1.0f / (1.0f + exp(-at<float>(pbeta + u64(r) * a.pending_beta_rs, 4, h)));
+    if (t < pend.y) {
+#pragma unroll
+      for (uint e = 0; e < E; ++e) {
+        pk[t][32 * e + lane] = kh[e];
+        pv[t][32 * e + lane] = vh[e];
+      }
+      if (lane == 0) {
+        pki[t] = ki;
+        pgate[t] = gate;
+        pb[t] = b;
+      }
+    }
+  }
   for (uint c0 = 0; c0 < len; c0 += C) {
     const uint n = min(C, len - c0);
     // The prologue: row t of the chunk on simdgroup t % GDN_FEW_SG. A simdgroup past the chunk's rows computes its
@@ -2320,6 +2654,40 @@ kernel void vv_gdn_few(bytes_in qkv [[buffer(0)]], bytes_in alpha [[buffer(1)]],
 #pragma unroll
           for (uint e = 0; e < E; ++e) nx[j][e] = live[(j1 + j) * HD + 32 * e + lane];
       }
+      // The pending rows (before the first chunk: a fold's sequence has no other), gdn_fold_step's arithmetic on these
+      // rows of M, which the slot then holds.
+      const uint folds = PC > 0 && c0 == 0 ? pend.y : 0;
+      for (uint t = 0; t < folds; ++t) {
+        float k[E];
+        const float ki = pki[t], gate = pgate[t], b = pb[t];
+#pragma unroll
+        for (uint e = 0; e < E; ++e) k[e] = float(pk[t][32 * e + lane]);
+#pragma unroll
+        for (uint e = 0; e < E; ++e) k[e] *= ki;
+        float mk[F];
+#pragma unroll
+        for (uint j = 0; j < F; ++j) {
+          mk[j] = 0;
+#pragma unroll
+          for (uint e = 0; e < E; ++e) {
+            m[j][e] *= gate;
+            mk[j] += m[j][e] * k[e];
+          }
+          mk[j] = simd_sum(mk[j]);
+        }
+#pragma unroll
+        for (uint j = 0; j < F; ++j) {
+          const float d = (float(pv[t][jt + j0 + j]) - mk[j]) * b;
+#pragma unroll
+          for (uint e = 0; e < E; ++e) m[j][e] += d * k[e];
+        }
+      }
+      if (folds > 0) {
+#pragma unroll
+        for (uint j = 0; j < F; ++j)
+#pragma unroll
+          for (uint e = 0; e < E; ++e) live[(j0 + j) * HD + 32 * e + lane] = m[j][e];
+      }
       for (uint t = 0; t < n; ++t) {
         // gdn_step's arithmetic, its q and k from the prologue's halves and norms.
         float q[E], k[E];
@@ -2354,9 +2722,10 @@ kernel void vv_gdn_few(bytes_in qkv [[buffer(0)]], bytes_in alpha [[buffer(1)]],
           o[j] = simd_sum(mq) * a.scale;
         }
         gdn_out<F>(o, out, a, r0 + c0 + t, h, jt + j0, lane);
-        const int snap = tsnap[t];
-        if (snap >= 0) {
-          device float* dst = (device float*)(st + u64(uint(snap)) * a.state_rs) + head;
+        // A tree call's kept row writes the live slot (one chunk: nothing later reads it back); a snapshot its slot.
+        const int snap = a.tree ? (int(c0 + t) == keep ? -2 : -1) : tsnap[t];
+        if (snap != -1) {
+          device float* dst = snap == -2 ? live : (device float*)(st + u64(uint(snap)) * a.state_rs) + head;
 #pragma unroll
           for (uint j = 0; j < F; ++j)
 #pragma unroll
@@ -2367,7 +2736,7 @@ kernel void vv_gdn_few(bytes_in qkv [[buffer(0)]], bytes_in alpha [[buffer(1)]],
       for (uint j = 0; j < F; ++j)
 #pragma unroll
         for (uint e = 0; e < E; ++e) {
-          live[(j0 + j) * HD + 32 * e + lane] = m[j][e];
+          if (!a.tree) live[(j0 + j) * HD + 32 * e + lane] = m[j][e];
           m[j][e] = nx[j][e];
         }
     }
@@ -2579,12 +2948,182 @@ kernel void vv_gdn_chunk(bytes_in qkv [[buffer(0)]], bytes_in alpha [[buffer(1)]
 }
 #undef GDN_AT
 
+/// gdn for prefill on Splash's scan (runtime/metal/kernels/prefill/gdn.metal gdn_scan_prefill_phase at
+/// SPLASH_GDN_SCAN_STATE_ROWS 16, SPLASH_GDN_SCAN_THREADS 128 and GdnScanBlock 16) under LARCH_METAL_GDN_SCAN, at
+/// head_dim 128. Threadgroup (row group x, v head h, sequence s) of GDN_SCAN_SG simdgroups carries GDN_SCAN_ROWS rows
+/// of h's matrix M in registers through all of the sequence's rows, a row at a time: vv_gdn's recurrence (M = e^g M,
+/// m = M k, M += k (v - m) b, out = scale M q, with q and k l2-normalised). A lane holds 16 columns of one row of M,
+/// so 8 lanes share a row and each dot product ends in 3 shuffles. Blocks of GDN_SCAN_BLOCK rows' q and k (f16, as
+/// read), their norms, the group's v, the decays, b and the snapshot slots are staged in threadgroup memory while the
+/// next block's are loaded into registers, so the chain of rows reads only threadgroup memory. A snapshot row stores
+/// the group's rows of M after it, into its slot. Changed from Splash: larch's qkv rows and tiled heads (v head h
+/// reads q and k head h % k_heads), the norms and gates computed here (Splash stages them in its prepare kernel), q and
+/// k staged as f16 with their norms beside them (f32 stages would exceed the 16 KB shader validation allows), and
+/// snapshots. Only the order of the sums differs from vv_gdn.
+template <uint HD>
+kernel void vv_gdn_scan(bytes_in qkv [[buffer(0)]], bytes_in alpha [[buffer(1)]], bytes_in beta [[buffer(2)]],
+                        bytes_in dt_bias [[buffer(3)]], bytes_in a_log [[buffer(4)]], device uchar* st [[buffer(5)]],
+                        bytes_in slots [[buffer(6)]], bytes_in lens [[buffer(7)]], bytes_in snaps [[buffer(8)]],
+                        device uchar* out [[buffer(9)]], constant gdn_args& a [[buffer(10)]],
+                        uint3 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]]) {
+  constexpr uint B = GDN_SCAN_BLOCK, R = GDN_SCAN_ROWS, NT = GDN_SCAN_SG * 32, W = 16, LR = HD / W;
+  static_assert(R == GDN_SCAN_SG * (32 / LR), "the simdgroups cover the threadgroup's rows of M");
+  static_assert(B * HD == NT * 16 && HD % 16 == 0, "each thread loads 2 x 8 of a block's q and k, 16 threads a row");
+  static_assert(B * R == 32 * 8, "the first simdgroup loads the block's v, 8 a thread");
+  threadgroup half4 tq4[B * HD / 4], tk4[B * HD / 4];  // 8 KB at head_dim 128
+  threadgroup float tv[B * R], tqi[B], tki[B], tgate[B], tb[B];
+  threadgroup int tsnap[B];
+  const uint h = tg.y, s = tg.z, kq = h % a.k_heads, tid = sg * 32 + lane;
+  const uint r0 = gdn_first_row(lens, a, s), len = uint(max(at<int>(lens, a.lens_rs, s), 0));
+  if (len == 0) return;  // the whole threadgroup, before any barrier
+  // This lane's row jl of the group's (row j of M) and its columns col .. col + W - 1.
+  const uint jl = sg * (32 / LR) + lane / LR, j = tg.x * R + jl, col = lane % LR * W;
+  const u64 m_at = (u64(h) * HD + j) * HD + col;  // floats from a slot's start
+  device float4* live = (device float4*)((device float*)(st + u64(uint(at<int>(slots, a.slots_rs, s))) * a.state_rs) +
+                                         m_at);
+  float4 m[W / 4];
+#pragma unroll
+  for (uint c = 0; c < W / 4; ++c) m[c] = live[c];
+  const float dt = at<float>(dt_bias, a.dt_rs, h), av = at<float>(a_log, a.a_rs, h);
+  // The next block's registers: thread tid's 8 q and 8 k of block row (n NT + tid) 8 / HD for n = 0, 1 and their
+  // squares summed over the row's 16 threads; the first simdgroup's 8 v (block row tid 8 / R); thread tid < B's
+  // decay, b and snapshot slot. Rows past the sequence keep what they held and are never read.
+  half4 qf[2][2] = {}, kf[2][2] = {}, vf[2] = {};
+  float qn[2] = {}, kn[2] = {}, gf = 0, bf = 0;
+  int sf = -1;
+  auto fetch = [&](uint start) {
+#pragma unroll
+    for (uint n = 0; n < 2; ++n) {
+      const uint e = (n * NT + tid) * 8, i = start + e / HD;
+      if (i < len) {
+        device const half* row = (device const half*)(qkv + u64(r0 + i) * a.in_rs) + e % HD;
+#pragma unroll
+        for (uint x = 0; x < 2; ++x) {
+          qf[n][x] = half4(*(device const packed_half4*)(row + kq * HD + 4 * x));
+          kf[n][x] = half4(*(device const packed_half4*)(row + (a.k_heads + kq) * HD + 4 * x));
+        }
+      }
+      float qq = 0, kk = 0;
+#pragma unroll
+      for (uint x = 0; x < 2; ++x) {
+        const float4 q = float4(qf[n][x]), k = float4(kf[n][x]);
+        qq += dot(q, q);
+        kk += dot(k, k);
+      }
+#pragma unroll
+      for (uint o = 1; o < 16; o <<= 1) {  // the row's 16 threads: aligned lanes of one simdgroup
+        qq += simd_shuffle_xor(qq, ushort(o));
+        kk += simd_shuffle_xor(kk, ushort(o));
+      }
+      qn[n] = qq;
+      kn[n] = kk;
+    }
+    if (tid < 32) {
+      const uint e = tid * 8, i = start + e / R;
+      if (i < len) {
+        device const half* row = (device const half*)(qkv + u64(r0 + i) * a.in_rs) + (2 * a.k_heads + h) * HD +
+                                 tg.x * R + e % R;
+#pragma unroll
+        for (uint x = 0; x < 2; ++x) vf[x] = half4(*(device const packed_half4*)(row + 4 * x));
+      }
+    }
+    if (tid < B && start + tid < len) {
+      const uint r = r0 + start + tid;
+      const float x = at<float>(alpha + u64(r) * a.alpha_rs, 4, h) + dt;
+      gf = exp((x > 20.0f ? x : log(1.0f + exp(x))) * av);
+      bf = 1.0f / (1.0f + exp(-at<float>(beta + u64(r) * a.beta_rs, 4, h)));
+      sf = a.has_snaps ? at<int>(snaps, a.snaps_rs, r) : -1;
+    }
+  };
+  auto stage = [&]() {
+#pragma unroll
+    for (uint n = 0; n < 2; ++n) {
+      const uint e = (n * NT + tid) * 8;
+#pragma unroll
+      for (uint x = 0; x < 2; ++x) {
+        tq4[e / 4 + x] = qf[n][x];
+        tk4[e / 4 + x] = kf[n][x];
+      }
+      if (tid % 16 == 0) {
+        tqi[e / HD] = 1.0f / sqrt(qn[n] + a.eps);
+        tki[e / HD] = 1.0f / sqrt(kn[n] + a.eps);
+      }
+    }
+    if (tid < 32) {
+#pragma unroll
+      for (uint x = 0; x < 2; ++x)
+#pragma unroll
+        for (uint y = 0; y < 4; ++y) tv[tid * 8 + 4 * x + y] = float(vf[x][y]);
+    }
+    if (tid < B) {
+      tgate[tid] = gf;
+      tb[tid] = bf;
+      tsnap[tid] = sf;
+    }
+  };
+  fetch(0);
+  stage();
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint start = 0; start < len; start += B) {
+    const bool more = start + B < len;
+    if (more) fetch(start + B);
+    const uint count = min(B, len - start);
+    for (uint t = 0; t < count; ++t) {
+      const float gate = tgate[t], b = tb[t], qi = tqi[t], ki = tki[t];
+      float4 q[W / 4], k[W / 4];
+#pragma unroll
+      for (uint c = 0; c < W / 4; ++c) {
+        q[c] = float4(tq4[(t * HD + col) / 4 + c]) * qi;
+        k[c] = float4(tk4[(t * HD + col) / 4 + c]) * ki;
+      }
+      float4 p = 0.0f;
+#pragma unroll
+      for (uint c = 0; c < W / 4; ++c) {
+        m[c] *= gate;
+        p = fma(m[c], k[c], p);
+      }
+      float mk = (p.x + p.y) + (p.z + p.w);
+#pragma unroll
+      for (uint o = 1; o < LR; o <<= 1) mk += simd_shuffle_xor(mk, ushort(o));
+      const float d = (tv[t * R + jl] - mk) * b;
+      p = 0.0f;
+#pragma unroll
+      for (uint c = 0; c < W / 4; ++c) {
+        m[c] = fma(k[c], d, m[c]);
+        p = fma(m[c], q[c], p);
+      }
+      float o = (p.x + p.y) + (p.z + p.w);
+#pragma unroll
+      for (uint x = 1; x < LR; x <<= 1) o += simd_shuffle_xor(o, ushort(x));
+      if (lane % LR == 0) ((device half*)(out + u64(r0 + start + t) * a.out_rs))[h * HD + j] = half(o * a.scale);
+      const int snap = tsnap[t];
+      if (snap >= 0) {
+        device float4* d4 = (device float4*)((device float*)(st + u64(uint(snap)) * a.state_rs) + m_at);
+#pragma unroll
+        for (uint c = 0; c < W / 4; ++c) d4[c] = m[c];
+      }
+    }
+    if (more) {  // every row of the block read before the next block's stage overwrites it
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      stage();
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+#pragma unroll
+  for (uint c = 0; c < W / 4; ++c) live[c] = m[c];
+}
+
 template [[host_name("vv_gdn")]] kernel decltype(vv_gdn<GDN_ROWS>) vv_gdn<GDN_ROWS>;
 template [[host_name("vv_gdn1")]] kernel decltype(vv_gdn<1>) vv_gdn<1>;
 template [[host_name("vv_gdn_chunk64")]] kernel decltype(vv_gdn_chunk<64>) vv_gdn_chunk<64>;
 template [[host_name("vv_gdn_chunk128")]] kernel decltype(vv_gdn_chunk<128>) vv_gdn_chunk<128>;
-template [[host_name("vv_gdn_few64")]] kernel decltype(vv_gdn_few<64>) vv_gdn_few<64>;
-template [[host_name("vv_gdn_few128")]] kernel decltype(vv_gdn_few<128>) vv_gdn_few<128>;
+template [[host_name("vv_gdn_scan128")]] kernel decltype(vv_gdn_scan<128>) vv_gdn_scan<128>;
+template [[host_name("vv_gdn_few64")]] kernel decltype(vv_gdn_few<64, 0>) vv_gdn_few<64, 0>;
+template [[host_name("vv_gdn_few128")]] kernel decltype(vv_gdn_few<128, 0>) vv_gdn_few<128, 0>;
+template [[host_name("vv_gdn_few_fold64")]] kernel decltype(vv_gdn_few<64, GDN_FEW_ROWS>) vv_gdn_few<64, GDN_FEW_ROWS>;
+template [[host_name("vv_gdn_few_fold128")]] kernel decltype(vv_gdn_few<128, GDN_FEW_ROWS>)
+    vv_gdn_few<128, GDN_FEW_ROWS>;
 
 // out = a + b, out may be a. rs0 a, rs1 b, rs2 out.
 kernel void vv_add(bytes_in a_ [[buffer(0)]], bytes_in b [[buffer(1)]], device uchar* out [[buffer(2)]],
@@ -2645,6 +3184,91 @@ kernel void vv_kv_copy(bytes_in from [[buffer(0)]], bytes_in to [[buffer(1)]], d
   p[u64(t) * a.row_bytes + g.x] = p[u64(f) * a.row_bytes + g.x];
 }
 
+// vv_kv_write into q8_0 pages (larch.h): thread (c, r) quantizes block c of row r's k and v into slot slots[r]; a
+// negative slot skips the row. A slot row is cols / 32 blocks of 34 bytes. rs0 k, rs1 v, rs2 slots.
+kernel void vv_kv_write_q8(bytes_in k [[buffer(0)]], bytes_in v [[buffer(1)]], bytes_in slots [[buffer(2)]],
+                           device uchar* kp [[buffer(3)]], device uchar* vp [[buffer(4)]],
+                           constant ew_args& a [[buffer(5)]], uint2 g [[thread_position_in_grid]]) {
+  const int s = at<int>(slots, a.rs2, g.y);
+  if (s < 0) return;
+  const u64 b = (u64(s) * (a.cols / 32) + g.x) * 34;
+  q8_block((device const half*)(k + g.y * a.rs0) + 32 * g.x, kp + b);
+  q8_block((device const half*)(v + g.y * a.rs1) + 32 * g.x, vp + b);
+}
+
+// q8_0 pages to f16 pages for a prefill (llama.cpp's CUDA flash attention does the same before its f16 kernels):
+// threadgroup (j, s) decodes block table[s][j] of the layer's K and V pages, as kv_pages<true> reads them, into the
+// same block of the f16 pool k16 / v16 ([slot][kv_head][head_dim], one layer), so the f16 prefill kernel then runs on
+// it with the same block table. Only blocks below the sequence's last position: start[s] + lens[s]. A block two
+// sequences share decodes twice, to the same bytes. Each thread takes 32-value q8_0 blocks.
+kernel void vv_kv_decode_q8(bytes_in kp [[buffer(0)]], bytes_in vp [[buffer(1)]], bytes_in bt [[buffer(2)]],
+                            bytes_in lens [[buffer(3)]], bytes_in start [[buffer(4)]], device half* k16 [[buffer(5)]],
+                            device half* v16 [[buffer(6)]], constant attn_args& a [[buffer(7)]],
+                            uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                            uint2 nt [[threads_per_threadgroup]]) {
+  const uint s = tg.y, j = tg.x;
+  const int len = at<int>(lens, a.lens_rs, s);
+  if (len <= 0 || u64(j) * a.block_tokens >= u64(at<int>(start, a.start_rs, s)) + u64(len)) return;
+  const u64 row = u64(a.kv_heads) * a.hd, base = u64(uint(((device const int*)(bt + s * a.bt_rs))[j])) * a.block_tokens * row;
+  for (u64 i = tid; i < a.block_tokens * row / 32; i += nt.x) {
+    const u64 v0 = base + 32 * i;
+    const bytes_in kb = kp + v0 / 32 * 34, vb = vp + v0 / 32 * 34;
+    const float ks = h16(kb), vs = h16(vb);
+    for (uint c = 0; c < 32; ++c) {
+      k16[v0 + c] = half(float(char(kb[2 + c])) * ks);
+      v16[v0 + c] = half(float(char(vb[2 + c])) * vs);
+    }
+  }
+}
+
+// How attention reads a pool layer's pages (larch.h larch_kv_pool): kv_pages<false> f16, kv_pages<true> q8_0, whose
+// slot row is (kv_heads * hd) / 32 blocks of an f16 scale and 32 int8 (hd a multiple of 32, which the host checks).
+// load4 is 4 values from dim d (a multiple of 4) of kv head kvh at slot; q8_0's are q * d rounded to f16, as the
+// reference decodes them. Decode reads the pages in place; a NAX prefill decodes the blocks it reads first
+// (vv_kv_decode_q8).
+template <bool Q8>
+struct kv_pages;
+template <>
+struct kv_pages<false> {
+  static float4 load4(bytes_in p, u64 slot, uint kvh, uint d, constant attn_args& a) {
+    device const half* r = (device const half*)p + (slot * a.kv_heads + kvh) * a.hd;
+    return float4(half4(*(device const packed_half4*)(r + d)));  // packed: larch.h promises 2-byte alignment only
+  }
+  static float load1(bytes_in p, u64 slot, uint kvh, uint d, constant attn_args& a) {
+    return float(((device const half*)p)[(slot * a.kv_heads + kvh) * a.hd + d]);
+  }
+};
+template <>
+struct kv_pages<true> {
+  static bytes_in block(bytes_in p, u64 slot, uint kvh, uint d, constant attn_args& a) {
+    return p + ((slot * a.kv_heads + kvh) * a.hd + d) / 32 * 34;
+  }
+  // A value is the int8 times its f16 scale (exact in f32), rounded to f16: how larch.h reads q8_0 pages, as
+  // llama.cpp's attention kernels do, so a decoded page is an f16 page.
+  static float4 load4(bytes_in p, u64 slot, uint kvh, uint d, constant attn_args& a) {
+    const bytes_in b = block(p, slot, kvh, d, a);
+    return float4(half4(float4(char4(*(device const packed_char4*)(b + 2 + d % 32))) * h16(b)));
+  }
+  // Dims d .. d + 7 (d a multiple of 8, so one block's): one scale read for both halves.
+  static void load8(bytes_in p, u64 slot, uint kvh, uint d, constant attn_args& a, thread float4& lo,
+                    thread float4& hi) {
+    const bytes_in b = block(p, slot, kvh, d, a);
+    const float sc = h16(b);
+    lo = float4(half4(float4(char4(*(device const packed_char4*)(b + 2 + d % 32))) * sc));
+    hi = float4(half4(float4(char4(*(device const packed_char4*)(b + 6 + d % 32))) * sc));
+  }
+};
+// attn_flash_sg's staging type: f16 pages stage as they are; decoded q8_0 values stage in f32, exactly the
+// reference's decoded keys and values (an int8 times an f16 scale is exact in f32, not in f16).
+template <bool Q8>
+struct flash_stage {
+  typedef half T;
+};
+template <>
+struct flash_stage<true> {
+  typedef float T;
+};
+
 // Lane l's accumulator slot i (0..7) holds dim acc_dim(i, l) of its head: 2 chunks of 128 dims, 4
 // contiguous dims per lane, so a position's v row is one 4-wide load per lane.
 inline uint acc_dim(uint i, uint lane) { return 128 * (i / 4) + 4 * lane + i % 4; }
@@ -2679,10 +3303,12 @@ struct tree_positions {
 // ponytail: always ATTN_GROUP heads (unused ones have q = 0): multi-head attention scores 4x and 3 or 7 q
 // heads per kv head waste a quarter; give the group width a pipeline each when such a model's decode
 // profile shows attention.
-template <typename Positions = same_positions>
-void attend_range(device const half* kp, device const half* vp, device const int* table, constant attn_args& a,
-                  uint kvh, uint lane, threadgroup const half* qs, uint first, uint last, thread float* mx,
-                  thread float* sum, thread float* acc, Positions pos = Positions()) {
+// Q8 reads q8_0 pages (kv_pages): each key block's 32 products sum before its scale multiplies them, which moves the
+// score only by f32 rounding against the reference's decoded keys.
+template <bool Q8, typename Positions = same_positions>
+void attend_range(bytes_in kp, bytes_in vp, device const int* table, constant attn_args& a, uint kvh, uint lane,
+                  threadgroup const half* qs, uint first, uint last, thread float* mx, thread float* sum,
+                  thread float* acc, Positions pos = Positions()) {
   for (uint p0 = first; p0 < last; p0 += 32) {
     const uint n = min(32u, last - p0);
     uint p = 0;
@@ -2693,26 +3319,48 @@ void attend_range(device const half* kp, device const half* vp, device const int
     if (lane < n) {
       p = pos(p0 + lane);
       block = pos.block_of(p, table, a.block_tokens);
-      device const half* kr =
-          kp + ((u64(uint(block)) * a.block_tokens + pos.off(p, a.block_tokens)) * a.kv_heads + kvh) * a.hd;
+      const u64 slot = u64(uint(block)) * a.block_tokens + pos.off(p, a.block_tokens);
       float dot[ATTN_GROUP] = {};
-      uint d = 0;
-#pragma unroll 4
-      for (; d + 4 <= a.hd; d += 4) {  // packed: larch.h promises the pool 2-byte alignment only
-        const float4 k = float4(half4(*(device const packed_half4*)(kr + d)));
+      if (Q8) {
+        for (uint d0 = 0; d0 < a.hd; d0 += 32) {
+          const bytes_in kb = kv_pages<true>::block(kp, slot, kvh, d0, a);
+          const float scale = h16(kb);
+          float part[ATTN_GROUP] = {};
 #pragma unroll
-        for (uint g = 0; g < ATTN_GROUP; ++g) {
-          const float4 q = float4(*(threadgroup const half4*)(qs + ATTN_MAX_HEAD_DIM * g + d));
-          dot[g] += q.x * k.x;
-          dot[g] += q.y * k.y;
-          dot[g] += q.z * k.z;
-          dot[g] += q.w * k.w;
+          for (uint d = 0; d < 32; d += 4) {  // each key value as kv_pages<true> reads it: rounded to f16
+            const float4 k = float4(half4(float4(char4(*(device const packed_char4*)(kb + 2 + d))) * scale));
+#pragma unroll
+            for (uint g = 0; g < ATTN_GROUP; ++g) {
+              const float4 q = float4(*(threadgroup const half4*)(qs + ATTN_MAX_HEAD_DIM * g + d0 + d));
+              part[g] += q.x * k.x;
+              part[g] += q.y * k.y;
+              part[g] += q.z * k.z;
+              part[g] += q.w * k.w;
+            }
+          }
+#pragma unroll
+          for (uint g = 0; g < ATTN_GROUP; ++g) dot[g] += part[g];
         }
-      }
-      for (; d < a.hd; ++d) {
-        const float k = float(kr[d]);
+      } else {
+        device const half* kr = (device const half*)kp + (slot * a.kv_heads + kvh) * a.hd;
+        uint d = 0;
+#pragma unroll 4
+        for (; d + 4 <= a.hd; d += 4) {  // packed: larch.h promises the pool 2-byte alignment only
+          const float4 k = float4(half4(*(device const packed_half4*)(kr + d)));
 #pragma unroll
-        for (uint g = 0; g < ATTN_GROUP; ++g) dot[g] += float(qs[ATTN_MAX_HEAD_DIM * g + d]) * k;
+          for (uint g = 0; g < ATTN_GROUP; ++g) {
+            const float4 q = float4(*(threadgroup const half4*)(qs + ATTN_MAX_HEAD_DIM * g + d));
+            dot[g] += q.x * k.x;
+            dot[g] += q.y * k.y;
+            dot[g] += q.z * k.z;
+            dot[g] += q.w * k.w;
+          }
+        }
+        for (; d < a.hd; ++d) {
+          const float k = float(kr[d]);
+#pragma unroll
+          for (uint g = 0; g < ATTN_GROUP; ++g) dot[g] += float(qs[ATTN_MAX_HEAD_DIM * g + d]) * k;
+        }
       }
 #pragma unroll
       for (uint g = 0; g < ATTN_GROUP; ++g) s[g] = dot[g] * a.scale;
@@ -2734,12 +3382,11 @@ void attend_range(device const half* kp, device const half* vp, device const int
       for (uint g = 0; g < ATTN_GROUP; ++g) ej[g] = simd_shuffle(e[g], ushort(j));
       const u64 slot = u64(uint(simd_shuffle(block, ushort(j)))) * a.block_tokens +
                        pos.off(pos.of(p, p0, ushort(j)), a.block_tokens);
-      device const half* vr = vp + (slot * a.kv_heads + kvh) * a.hd;
 #pragma unroll
       for (uint c = 0; c < 2; ++c) {
         const uint d = acc_dim(4 * c, lane);
         if (d + 4 <= a.hd) {
-          const float4 v = float4(half4(*(device const packed_half4*)(vr + d)));
+          const float4 v = kv_pages<Q8>::load4(vp, slot, kvh, d, a);
 #pragma unroll
           for (uint g = 0; g < ATTN_GROUP; ++g) {
             acc[8 * g + 4 * c] += ej[g] * v.x;
@@ -2747,11 +3394,11 @@ void attend_range(device const half* kp, device const half* vp, device const int
             acc[8 * g + 4 * c + 2] += ej[g] * v.z;
             acc[8 * g + 4 * c + 3] += ej[g] * v.w;
           }
-        } else {
+        } else if (!Q8) {  // q8_0's head_dim is a multiple of 32: no tail
 #pragma unroll
           for (uint t = 0; t < 4; ++t) {
             if (d + t >= a.hd) break;
-            const float v = float(vr[d + t]);
+            const float v = kv_pages<false>::load1(vp, slot, kvh, d + t, a);
 #pragma unroll
             for (uint g = 0; g < ATTN_GROUP; ++g) acc[8 * g + 4 * c + t] += ej[g] * v;
           }
@@ -2787,11 +3434,12 @@ device float* share(device float* partial, constant attn_args& a, uint r, uint h
 }
 
 // Attention, one-split decode and the prefill attn_flash does not take (backend.mm attend): one simdgroup per
-// (head group, row).
-kernel void vv_attn(bytes_in q [[buffer(0)]], device const half* kp [[buffer(1)]], device const half* vp [[buffer(2)]],
-                    bytes_in bt [[buffer(3)]], bytes_in lens [[buffer(4)]], bytes_in start [[buffer(5)]],
-                    device uchar* out [[buffer(6)]], constant attn_args& a [[buffer(7)]],
-                    uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+// (head group, row). vv_attn reads f16 pages, vv_attn_q8 q8_0 ones.
+template <bool Q8>
+kernel void attn_one(bytes_in q [[buffer(0)]], bytes_in kp [[buffer(1)]], bytes_in vp [[buffer(2)]],
+                     bytes_in bt [[buffer(3)]], bytes_in lens [[buffer(4)]], bytes_in start [[buffer(5)]],
+                     device uchar* out [[buffer(6)]], constant attn_args& a [[buffer(7)]],
+                     uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
   const head_group h(a, tg.x);
   const uint r = tg.y;
   uint s = r;
@@ -2807,8 +3455,8 @@ kernel void vv_attn(bytes_in q [[buffer(0)]], device const half* kp [[buffer(1)]
   float acc[8 * ATTN_GROUP] = {}, mx[ATTN_GROUP], sum[ATTN_GROUP] = {};
   for (uint g = 0; g < ATTN_GROUP; ++g) mx[g] = -INFINITY;
   load_q(q, a, r, h.h0, h.ng, lane, (threadgroup half*)qs);
-  attend_range(kp, vp, (device const int*)(bt + s * a.bt_rs), a, h.kvh, lane, (threadgroup const half*)qs, 0,
-               uint(max(n, 0)), mx, sum, acc);
+  attend_range<Q8>(kp, vp, (device const int*)(bt + s * a.bt_rs), a, h.kvh, lane, (threadgroup const half*)qs, 0,
+                   uint(max(n, 0)), mx, sum, acc);
 #pragma unroll
   for (uint g = 0; g < ATTN_GROUP; ++g) {
     if (g >= h.ng) break;
@@ -2818,6 +3466,9 @@ kernel void vv_attn(bytes_in q [[buffer(0)]], device const half* kp [[buffer(1)]
       if (const uint d = acc_dim(i, lane); d < a.hd) o[d] = half(n > 0 ? acc[8 * g + i] / sum[g] : 0.0f);
   }
 }
+
+template [[host_name("vv_attn")]] kernel decltype(attn_one<false>) attn_one<false>;
+template [[host_name("vv_attn_q8")]] kernel decltype(attn_one<true>) attn_one<true>;
 
 // Prefill attention, flash style (FA2), on the tensor API. Threadgroup (tile, q head) takes ATTN_FLASH_ROWS
 // consecutive q rows of one sequence (staged once as f16) and walks the positions they see one pool block
@@ -2945,6 +3596,140 @@ template [[host_name("vv_attn_flash64")]] kernel decltype(attn_flash<64>) attn_f
 template [[host_name("vv_attn_flash128")]] kernel decltype(attn_flash<128>) attn_flash<128>;
 template [[host_name("vv_attn_flash256")]] kernel decltype(attn_flash<256>) attn_flash<256>;
 
+// attn_flash over q8_0 pages (the tensor API, M5): the same tiles, grid and online softmax, with each pool block
+// staged in threadgroup memory, since a q8_0 page is no f16 tensor. A decoded value is an f16 (kv_pages<true>), so K
+// stages as it is read and S = Q K^T is one matmul a block, then V takes K's place. The NAX GPUs take
+// vv_kv_decode_q8 and vv_attn_paged_nax instead (backend.mm attend); this kernel is the rest of the tensor path.
+template <int DK>
+kernel void attn_flash_q8(bytes_in q [[buffer(0)]], bytes_in kp [[buffer(1)]], bytes_in vp [[buffer(2)]],
+                          bytes_in bt [[buffer(3)]], bytes_in lens [[buffer(4)]], bytes_in start [[buffer(5)]],
+                          device uchar* out [[buffer(6)]], constant attn_args& a [[buffer(7)]],
+                          uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+  constexpr uint BR = DK > 128 ? ATTN_FLASH_ROWS256 : ATTN_FLASH_ROWS, BT = ATTN_FLASH_BLOCK, LQ = DK + 8;
+  constexpr uint LS = BT + 1, LP = BT + 8, NT = ATTN_FLASH_SG * 32, TPR = NT / BR, CPT = BT / TPR;
+  static_assert(NT % BR == 0 && BT % TPR == 0 && TPR <= 32 && DK % 32 == 0, "attn_flash's tiles, whole blocks");
+  uint t = tg.x, s = 0, first = 0, len = 0;
+  for (; s < a.seqs; ++s, first += len, t -= (len + BR - 1) / BR) {
+    len = uint(max(at<int>(lens, a.lens_rs, s), 0));
+    if (t < (len + BR - 1) / BR) break;
+  }
+  if (s == a.seqs || first + t * BR >= a.q_rows) return;  // the whole threadgroup
+  const uint j0 = t * BR, rows = min(min(BR, len - j0), a.q_rows - first - j0);
+  const uint h = tg.y, kvh = h / (a.heads / a.kv_heads);
+  const uint pos0 = uint(at<int>(start, a.start_rs, s)) + j0, end = pos0 + rows;  // the tile sees [0, end)
+  device const int* table = (device const int*)(bt + s * a.bt_rs);
+
+  threadgroup half4 qs4[BR * LQ / 4];
+  threadgroup half* qs = (threadgroup half*)qs4;
+  threadgroup half4 cs4[BT * LQ / 4];  // a block's decoded keys, then its decoded V
+  threadgroup half* cs = (threadgroup half*)cs4;
+  threadgroup float ss[BR * LS], rescale[BR];
+  threadgroup half ps[BR * LP];
+  threadgroup uint moved[2];
+  if (tid == 0) moved[0] = moved[1] = 0;
+  for (uint i = tid; i < BR * DK / 4; i += NT) {  // zero past the tile's rows and head_dim
+    const uint r = i / (DK / 4), d = i % (DK / 4) * 4;
+    qs4[r * LQ / 4 + d / 4] = r < rows && d < a.hd
+        ? half4(*(device const packed_half4*)((device const half*)(q + u64(first + j0 + r) * a.q_rs) + h * a.hd + d))
+        : half4(0);
+  }
+
+  using tg_t = tensor<threadgroup half, dextents<int, 2>, tensor_inline>;
+  constexpr auto qk_desc = matmul2d_descriptor(BR, BT, static_cast<int>(dynamic_extent), false, true, false,
+                                               matmul2d_descriptor::mode::multiply_accumulate);
+  constexpr auto pv_desc = matmul2d_descriptor(BR, DK, static_cast<int>(dynamic_extent), false, false, false,
+                                               matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<qk_desc, execution_simdgroups<ATTN_FLASH_SG>> qk;
+  matmul2d<pv_desc, execution_simdgroups<ATTN_FLASH_SG>> pv;
+  const tg_t qt(qs, dextents<int, 2>(int(a.hd), int(BR)), array<int, 2>({1, int(LQ)}));
+  auto o = pv.template get_destination_cooperative_tensor<tg_t, tg_t, float>();
+#pragma unroll
+  for (uint16_t i = 0; i < o.get_capacity(); ++i)
+    if (o.is_valid_element(i)) o[i] = 0.0f;
+  const uint r = tid / TPR, part = tid % TPR, pos = pos0 + r;
+  const bool live = r < rows;
+  float m = -INFINITY, l = 0;
+
+  for (uint p0 = 0, step = 0; p0 < end; p0 += BT, ++step) {
+    const uint n = min(BT, end - p0);
+    const u64 slot0 = u64(uint(table[p0 / BT])) * BT;
+    threadgroup_barrier(mem_flags::mem_threadgroup);  // Q staged, or every simdgroup done with the last block's V
+    for (uint i = tid; i < BT * DK / 8; i += NT) {    // 8 dims an item, within one block
+      const uint j = i / (DK / 8), d = i % (DK / 8) * 8;
+      float4 k0 = float4(0), k1 = float4(0);
+      if (j < n && d < a.hd) kv_pages<true>::load8(kp, slot0 + j, kvh, d, a, k0, k1);
+      cs4[(j * LQ + d) / 4] = half4(k0);  // exact: load8's values are f16
+      cs4[(j * LQ + d) / 4 + 1] = half4(k1);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    auto sc = qk.template get_destination_cooperative_tensor<tg_t, tg_t, float>();
+#pragma unroll
+    for (uint16_t i = 0; i < sc.get_capacity(); ++i)
+      if (sc.is_valid_element(i)) sc[i] = 0.0f;
+    const tg_t kt(cs, dextents<int, 2>(int(a.hd), int(n)), array<int, 2>({1, int(LQ)}));
+    qk.run(qt, kt, sc);
+#pragma unroll
+    for (uint16_t i = 0; i < sc.get_capacity(); ++i)
+      if (sc.is_valid_element(i)) {
+        const auto at_i = sc.get_multidimensional_index(i);
+        ss[at_i[1] * LS + at_i[0]] = sc[i];
+      }
+    threadgroup_barrier(mem_flags::mem_threadgroup);  // S stored, and every simdgroup done with K
+    if (tid == 0) moved[(step + 1) % 2] = 0;
+    for (uint i = tid; i < BT * DK / 8; i += NT) {  // V takes K's place, decoded
+      const uint j = i / (DK / 8), d = i % (DK / 8) * 8;
+      float4 v0 = float4(0), v1 = float4(0);
+      if (j < n && d < a.hd) kv_pages<true>::load8(vp, slot0 + j, kvh, d, a, v0, v1);
+      cs4[(j * LQ + d) / 4] = half4(v0);
+      cs4[(j * LQ + d) / 4 + 1] = half4(v1);
+    }
+    float x[CPT], mx = -INFINITY;
+#pragma unroll
+    for (uint c = 0; c < CPT; ++c) {  // columns past n are past end, so past every row's position
+      const uint col = CPT * part + c;
+      x[c] = !live ? 0.0f : p0 + col <= pos ? ss[r * LS + col] * a.scale : -INFINITY;
+      mx = max(mx, x[c]);
+    }
+    for (ushort o_ = 1; o_ < TPR; o_ *= 2) mx = max(mx, simd_shuffle_xor(mx, o_));
+    const float mn = max(m, mx), corr = exp(m - mn);
+    float sum = 0;
+#pragma unroll
+    for (uint c = 0; c < CPT; ++c) {
+      const float e = exp(x[c] - mn);
+      sum += e;
+      ps[r * LP + CPT * part + c] = half(e);
+    }
+    for (ushort o_ = 1; o_ < TPR; o_ *= 2) sum += simd_shuffle_xor(sum, o_);
+    l = l * corr + sum;
+    m = mn;
+    if (part == 0) rescale[r] = corr;
+    if (corr != 1.0f) moved[step % 2] = 1;
+    threadgroup_barrier(mem_flags::mem_threadgroup);  // P, rescale and V staged
+    if (moved[step % 2]) {
+#pragma unroll
+      for (uint16_t i = 0; i < o.get_capacity(); ++i)
+        if (o.is_valid_element(i)) o[i] *= rescale[o.get_multidimensional_index(i)[1]];
+    }
+    const tg_t pt(ps, dextents<int, 2>(int(n), int(BR)), array<int, 2>({1, int(LP)}));
+    const tg_t vt(cs, dextents<int, 2>(int(a.hd), int(n)), array<int, 2>({1, int(LQ)}));
+    pv.run(pt, vt, o);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);  // every thread's last read of rescale is done before l
+  if (part == 0) rescale[r] = l;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+  for (uint16_t i = 0; i < o.get_capacity(); ++i) {
+    if (!o.is_valid_element(i)) continue;
+    const auto at_i = o.get_multidimensional_index(i);
+    const uint row = uint(at_i[1]), d = uint(at_i[0]);
+    if (row < rows && d < a.hd)
+      ((device half*)(out + u64(first + j0 + row) * a.out_rs))[h * a.hd + d] = half(o[i] / rescale[row]);
+  }
+}
+template [[host_name("vv_attn_flash64_q8")]] kernel decltype(attn_flash_q8<64>) attn_flash_q8<64>;
+template [[host_name("vv_attn_flash128_q8")]] kernel decltype(attn_flash_q8<128>) attn_flash_q8<128>;
+template [[host_name("vv_attn_flash256_q8")]] kernel decltype(attn_flash_q8<256>) attn_flash_q8<256>;
+
 // Span attention, split-K on the tensor API: larch_attn at splits 0 or with a window (backend.mm attend_span), where
 // rows need not match decode bit for bit (larch.h). Threadgroup (unit x split, tile): tile counts the sequences' tiles
 // of RT = BR / ATTN_GROUP span rows in order (the host launches an upper bound, and the tiles past the last return at
@@ -2957,18 +3742,25 @@ template [[host_name("vv_attn_flash256")]] kernel decltype(attn_flash<256>) attn
 // vv_attn_split's partials (max, sum, unnormalised accumulators) for vv_attn_split_reduce. A block where a row sees
 // no position leaves its state alone, so a row that sees nothing in a split leaves sum 0, which the reduce skips;
 // a seen position's -Inf score is the softmax's, as decode's.
-template <int DK>
+// A step takes up to RB blocks whose table entries follow each other (a draft cache's table is 0, 1, 2, ..., so its
+// pages are one strided run), TW = RB * ATTN_FLASH_BLOCK positions, as Splash's draft attention takes 128 a step
+// (draft_attention_split_phase): one score tile, softmax and P V product for all of them. S stays within 16 KB of
+// threadgroup memory beside Q (shader validation doubles it, against 32 KB): each row's P overwrites the first half
+// of its S row once the row's threads (lanes of one simdgroup) have read it, the step's rescale beside it, and S's
+// columns rotate by TPR a row (thread part reads columns part, part + TPR, ...) so a simdgroup's reads mostly hit
+// distinct banks.
+template <int DK, uint RB>
 kernel void attn_span(bytes_in q [[buffer(0)]], device half* kp [[buffer(1)]], device half* vp [[buffer(2)]],
                       bytes_in bt [[buffer(3)]], bytes_in lens [[buffer(4)]], bytes_in start [[buffer(5)]],
                       device float* partial [[buffer(6)]], bytes_in mask [[buffer(7)]],
                       constant attn_args& a [[buffer(8)]], uint2 tg [[threadgroup_position_in_grid]],
                       uint2 tgs [[threadgroups_per_grid]], uint tid [[thread_index_in_threadgroup]]) {
-  // Q rows LQ halves apart, S rows LS floats, P rows LP halves; TPR threads share a softmax row.
+  // Q rows LQ halves apart, S rows LS floats (P rows 2 LS halves); TPR threads share a softmax row.
   constexpr uint BR = DK > 128 ? ATTN_FLASH_ROWS256 : ATTN_FLASH_ROWS, G = ATTN_GROUP, RT = BR / G;
-  constexpr uint BT = ATTN_FLASH_BLOCK, LQ = DK + 8, LS = BT + 1, LP = BT + 8, NT = ATTN_FLASH_SG * 32;
-  constexpr uint TPR = NT / BR, CPT = BT / TPR;
-  static_assert(BR % G == 0 && NT % BR == 0 && BT % TPR == 0 && TPR <= 32,
-                "whole span rows a tile; a softmax row's threads are lanes of one simdgroup");
+  constexpr uint BT = ATTN_FLASH_BLOCK, TW = RB * BT, LQ = DK, LS = TW, NT = ATTN_FLASH_SG * 32;
+  constexpr uint TPR = NT / BR, CPT = TW / TPR;
+  static_assert(BR % G == 0 && NT % BR == 0 && TW % TPR == 0 && TPR <= 32 && CPT >= 2,
+                "whole span rows a tile; a softmax row's threads are lanes of one simdgroup; P and the rescale fit S");
   const uint units = tgs.x / a.splits, split = tg.x / units;
   const head_group h(a, tg.x % units);
   uint t = tg.y, s = 0, first = 0, len = 0;
@@ -2984,10 +3776,13 @@ kernel void attn_span(bytes_in q [[buffer(0)]], device half* kp [[buffer(1)]], d
   const uint lo = a.window && p_start + j0 + 1 > a.window ? p_start + j0 + 1 - a.window : 0;
   const uint hi = p_start + (a.masked ? len : j0 + rows);
   const uint b0 = lo / BT, blocks = (hi + BT - 1) / BT - b0;
-  const uint sb = b0 + uint(u64(blocks) * split / a.splits), se = b0 + uint(u64(blocks) * (split + 1) / a.splits);
+  // The splits that take at least a.split_blocks of the tile's blocks each share them; the rest stay empty.
+  const uint used = a.split_blocks ? clamp(blocks / a.split_blocks, 1u, a.splits) : a.splits;
+  const uint sb = split < used ? b0 + uint(u64(blocks) * split / used) : b0,
+             se = split < used ? b0 + uint(u64(blocks) * (split + 1) / used) : b0;
   device const int* table = (device const int*)(bt + s * a.bt_rs);
 
-  // Thread (r, part) runs the softmax of fused row r, columns CPT part ..; a dead row (past the tile's rows or the
+  // Thread (r, part) runs the softmax of fused row r, columns part + TPR c; a dead row (past the tile's rows or the
   // unit's heads) sees nothing and is never written.
   const uint r = tid / TPR, part = tid % TPR, j = r / G, g = r % G;
   const bool live = j < rows && g < h.ng;
@@ -3002,8 +3797,8 @@ kernel void attn_span(bytes_in q [[buffer(0)]], device half* kp [[buffer(1)]], d
 
   threadgroup half4 qs4[BR * LQ / 4];
   threadgroup half* qs = (threadgroup half*)qs4;
-  threadgroup float ss[BR * LS], rescale[BR];
-  threadgroup half ps[BR * LP];
+  threadgroup float ss[BR * LS];
+  threadgroup half* ps = (threadgroup half*)ss;  // row r's P: halves 2 LS r .., over the first half of its S row
   for (uint i = tid; i < BR * DK / 4; i += NT) {  // zero past the tile's rows, the unit's heads and head_dim
     const uint f = i / (DK / 4), d = i % (DK / 4) * 4, fj = f / G, fg = f % G;
     qs4[f * LQ / 4 + d / 4] = fj < rows && fg < h.ng && d < a.hd
@@ -3014,7 +3809,7 @@ kernel void attn_span(bytes_in q [[buffer(0)]], device half* kp [[buffer(1)]], d
 
   using dev_t = tensor<device half, dextents<int, 2>, tensor_inline>;
   using tg_t = tensor<threadgroup half, dextents<int, 2>, tensor_inline>;
-  constexpr auto qk_desc = matmul2d_descriptor(BR, BT, static_cast<int>(dynamic_extent), false, true, false,
+  constexpr auto qk_desc = matmul2d_descriptor(BR, TW, static_cast<int>(dynamic_extent), false, true, false,
                                                matmul2d_descriptor::mode::multiply_accumulate);
   constexpr auto pv_desc = matmul2d_descriptor(BR, DK, static_cast<int>(dynamic_extent), false, false, false,
                                                matmul2d_descriptor::mode::multiply_accumulate);
@@ -3027,33 +3822,42 @@ kernel void attn_span(bytes_in q [[buffer(0)]], device half* kp [[buffer(1)]], d
   for (uint16_t i = 0; i < o.get_capacity(); ++i)
     if (o.is_valid_element(i)) o[i] = 0.0f;
   float m = -INFINITY, l = 0;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint rot = TPR * r % TW;  // row r's S columns start rot floats into its row
+  threadgroup_barrier(mem_flags::mem_threadgroup);  // Q staged
 
-  for (uint b = sb; b < se; ++b) {
-    const uint p0 = b * BT, n = min(BT, hi - p0);
-    const u64 block = (u64(uint(table[b])) * BT * a.kv_heads + h.kvh) * a.hd;
+  for (uint b = sb; b < se;) {
+    // This step's blocks: up to RB whose pages follow table[b]'s in the pool, so one strided K (and V) view holds
+    // their n positions.
+    uint nb = 1;
+    while (nb < RB && b + nb < se && table[b + nb] == table[b] + int(nb)) ++nb;
+    const uint p0 = b * BT, n = min(nb * BT, hi - p0);
+    b += nb;
+    const u64 block = (u64(uint(table[p0 / BT])) * BT * a.kv_heads + h.kvh) * a.hd;
     const dev_t kt(kp + block, dextents<int, 2>(int(a.hd), int(n)), array<int, 2>({1, slot_rs}));
     auto sc = qk.template get_destination_cooperative_tensor<tg_t, dev_t, float>();
 #pragma unroll
     for (uint16_t i = 0; i < sc.get_capacity(); ++i)
       if (sc.is_valid_element(i)) sc[i] = 0.0f;
     qk.run(qt, kt, sc);
+    threadgroup_barrier(mem_flags::mem_threadgroup);  // the last step's P V has read its P and rescale
 #pragma unroll
     for (uint16_t i = 0; i < sc.get_capacity(); ++i)
       if (sc.is_valid_element(i)) {
         const auto at_i = sc.get_multidimensional_index(i);
-        ss[at_i[1] * LS + at_i[0]] = sc[i];
+        const uint row = uint(at_i[1]), col = uint(at_i[0]);
+        ss[row * LS + (col + TPR * row) % TW] = sc[i];
       }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float x[CPT], mx = -INFINITY;
-    uint any = 0;  // the row sees a position of this block
+    uint any = 0;  // the row sees a position of this step
 #pragma unroll
     for (uint c = 0; c < CPT; ++c) {
       // i: the span row at pp, whose mask bit decides; causal rows see up to their own position, j0 + j in the span.
-      const uint col = CPT * part + c, pp = p0 + col, i = pp - p_start;
-      const bool seen = live && pp < hi && pp >= row_lo &&
+      const uint col = part + TPR * c, pp = p0 + col, i = pp - p_start;
+      const bool seen = live && col < n && pp >= row_lo &&
                         (pp < p_start || (a.masked ? i < 32 && (bits >> i & 1) : pp <= pos));
-      x[c] = seen ? ss[r * LS + col] * a.scale : -INFINITY;
+      const uint at_s = col + rot;
+      x[c] = seen ? ss[r * LS + (at_s < TW ? at_s : at_s - TW)] * a.scale : -INFINITY;
       any |= uint(seen);
       mx = max(mx, x[c]);
     }
@@ -3062,22 +3866,23 @@ kernel void attn_span(bytes_in q [[buffer(0)]], device half* kp [[buffer(1)]], d
       any |= simd_shuffle_xor(any, o_);
     }
     const float mn = any ? max(m, mx) : m, corr = any ? exp(m - mn) : 1.0f;
+    simdgroup_barrier(mem_flags::mem_threadgroup);  // the row's threads have read its S before P overwrites it
     float sum = 0;
 #pragma unroll
     for (uint c = 0; c < CPT; ++c) {
       const float e = any ? exp(x[c] - mn) : 0.0f;
       sum += e;
-      ps[r * LP + CPT * part + c] = half(e);
+      ps[r * 2 * LS + part + TPR * c] = half(e);
     }
     for (ushort o_ = 1; o_ < TPR; o_ *= 2) sum += simd_shuffle_xor(sum, o_);
     l = l * corr + sum;
     m = mn;
-    if (part == 0) rescale[r] = corr;
+    if (part == 0) ss[r * LS + TW / 2] = corr;  // the float past the row's P
     threadgroup_barrier(mem_flags::mem_threadgroup);
 #pragma unroll
     for (uint16_t i = 0; i < o.get_capacity(); ++i)
-      if (o.is_valid_element(i)) o[i] *= rescale[o.get_multidimensional_index(i)[1]];
-    const tg_t pt(ps, dextents<int, 2>(int(n), int(BR)), array<int, 2>({1, int(LP)}));
+      if (o.is_valid_element(i)) o[i] *= ss[uint(o.get_multidimensional_index(i)[1]) * LS + TW / 2];
+    const tg_t pt(ps, dextents<int, 2>(int(n), int(BR)), array<int, 2>({1, int(2 * LS)}));
     const dev_t vt(vp + block, dextents<int, 2>(int(a.hd), int(n)), array<int, 2>({1, slot_rs}));
     pv.run(pt, vt, o);
   }
@@ -3093,9 +3898,13 @@ kernel void attn_span(bytes_in q [[buffer(0)]], device half* kp [[buffer(1)]], d
     if (rj < rows && rg < h.ng && d < a.hd) share(partial, a, first + j0 + rj, h.h0 + rg, split)[2 + d] = o[i];
   }
 }
-template [[host_name("vv_attn_span64")]] kernel decltype(attn_span<64>) attn_span<64>;
-template [[host_name("vv_attn_span128")]] kernel decltype(attn_span<128>) attn_span<128>;
-template [[host_name("vv_attn_span256")]] kernel decltype(attn_span<256>) attn_span<256>;
+// _n: a block a step (LARCH_METAL_SPAN_WIDE=0), for A/B timing.
+template [[host_name("vv_attn_span64")]] kernel decltype(attn_span<64, ATTN_SPAN_RUN>) attn_span<64, ATTN_SPAN_RUN>;
+template [[host_name("vv_attn_span128")]] kernel decltype(attn_span<128, ATTN_SPAN_RUN>) attn_span<128, ATTN_SPAN_RUN>;
+template [[host_name("vv_attn_span256")]] kernel decltype(attn_span<256, ATTN_SPAN_RUN>) attn_span<256, ATTN_SPAN_RUN>;
+template [[host_name("vv_attn_span64_n")]] kernel decltype(attn_span<64, 1>) attn_span<64, 1>;
+template [[host_name("vv_attn_span128_n")]] kernel decltype(attn_span<128, 1>) attn_span<128, 1>;
+template [[host_name("vv_attn_span256_n")]] kernel decltype(attn_span<256, 1>) attn_span<256, 1>;
 
 // Prefill attention, flash style, on simdgroup matrices: attn_flash for the GPUs without the tensor API (M1 to M4,
 // or LARCH_METAL_TENSOR=0), where vv_attn re-reads every earlier K and V row for each q row. Same tiles and grid:
@@ -3106,8 +3915,10 @@ template [[host_name("vv_attn_span256")]] kernel decltype(attn_span<256>) attn_s
 // + P V. P is rounded to f16 for its multiply, as attn_flash does. Our CUDA attn_prefill_tc_k's shape. At DK 256
 // (Qwen 3.5's full attention) K and V take turns in one block's space and Q's tile loads in two halves, which
 // keeps the threadgroup memory near 16 KB.
-template <int DK>
-kernel void attn_flash_sg(bytes_in q [[buffer(0)]], device const half* kp [[buffer(1)]], device const half* vp [[buffer(2)]],
+// With Q8 it reads q8_0 pages: Q, K and V stage in f32 (flash_stage), so S and P V meet the decoded values (f16, as
+// kv_pages<true> reads them) without a further rounding; threadgroup memory stays under 23 KB at each DK.
+template <int DK, bool Q8>
+kernel void attn_flash_sg(bytes_in q [[buffer(0)]], bytes_in kp [[buffer(1)]], bytes_in vp [[buffer(2)]],
                           bytes_in bt [[buffer(3)]], bytes_in lens [[buffer(4)]], bytes_in start [[buffer(5)]],
                           device uchar* out [[buffer(6)]], constant attn_args& a [[buffer(7)]],
                           uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
@@ -3128,8 +3939,10 @@ kernel void attn_flash_sg(bytes_in q [[buffer(0)]], device const half* kp [[buff
   const uint pos0 = uint(at<int>(start, a.start_rs, s)) + j0, end = pos0 + rows;  // the tile sees [0, end)
   device const int* table = (device const int*)(bt + s * a.bt_rs);
 
-  threadgroup half4 kv4[KVN * L / 4];  // a block's K slots then (not SPLIT) its V slots; Q's tile before the first
-  threadgroup half* kvs = (threadgroup half*)kv4;
+  typedef typename flash_stage<Q8>::T T;
+  typedef vec<T, 4> T4;
+  threadgroup T4 kv4[KVN * L / 4];  // a block's K slots then (not SPLIT) its V slots; Q's tile before the first
+  threadgroup T* kvs = (threadgroup T*)kv4;
   threadgroup float sb[ATTN_FLASH_SG * 8 * LS];  // a simdgroup's 8 rows of S, then of O on the way out
   threadgroup half pb[ATTN_FLASH_SG * 8 * LP];   // a simdgroup's 8 rows of P
   threadgroup float db[ATTN_FLASH_SG * 64];      // a simdgroup's diag(corr), then diag(1 / l)
@@ -3137,7 +3950,7 @@ kernel void attn_flash_sg(bytes_in q [[buffer(0)]], device const half* kp [[buff
   threadgroup half* ps = pb + sg * 8 * LP;
   threadgroup float* dg = db + sg * 64;
   static_assert(QR <= KVN, "a pass of Q's tile fits the K and V space");
-  simdgroup_half8x8 qm[D8];
+  simdgroup_matrix<T, 8, 8> qm[D8];
   simdgroup_float8x8 om[D8];
   for (uint pass = 0; pass < QPASS; ++pass) {
     if (pass) threadgroup_barrier(mem_flags::mem_threadgroup);  // the last pass's simdgroups loaded their rows
@@ -3146,7 +3959,7 @@ kernel void attn_flash_sg(bytes_in q [[buffer(0)]], device const half* kp [[buff
       half4 v = half4(0);
       if (r < rows && d < a.hd)
         v = half4(*(device const packed_half4*)((device const half*)(q + u64(first + j0 + r) * a.q_rs) + h * a.hd + d));
-      kv4[(rp * L + d) / 4] = v;
+      kv4[(rp * L + d) / 4] = T4(v);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg / (ATTN_FLASH_SG / QPASS) == pass)
@@ -3162,22 +3975,39 @@ kernel void attn_flash_sg(bytes_in q [[buffer(0)]], device const half* kp [[buff
   float m = -INFINITY, l = 0;
   for (uint p0 = 0; p0 < end; p0 += BT) {
     const uint n = min(BT, end - p0);
-    const u64 block = (u64(uint(table[p0 / BT])) * BT * a.kv_heads + kvh) * a.hd;
+    const u64 slot0 = u64(uint(table[p0 / BT])) * BT, block = (slot0 * a.kv_heads + kvh) * a.hd;
     threadgroup_barrier(mem_flags::mem_threadgroup);  // Q loaded, or every simdgroup done with the last block
-    for (uint i = tid; i < BT * DK / 4; i += NT) {
-      const uint j = i / (DK / 4), d = i % (DK / 4) * 4;
-      half4 k = half4(0), v = half4(0);
-      if (j < n && d < a.hd) {
-        k = half4(*(device const packed_half4*)(kp + block + u64(j) * slot_rs + d));
-        if (!SPLIT) v = half4(*(device const packed_half4*)(vp + block + u64(j) * slot_rs + d));
+    if (Q8) {  // 8 dims an item, within one block (head_dim is whole blocks): one scale read each
+      for (uint i = tid; i < BT * DK / 8; i += NT) {
+        const uint j = i / (DK / 8), d = i % (DK / 8) * 8;
+        float4 k0 = float4(0), k1 = float4(0), v0 = float4(0), v1 = float4(0);
+        if (j < n && d < a.hd) {
+          kv_pages<true>::load8(kp, slot0 + j, kvh, d, a, k0, k1);
+          if (!SPLIT) kv_pages<true>::load8(vp, slot0 + j, kvh, d, a, v0, v1);
+        }
+        kv4[(j * L + d) / 4] = T4(k0);
+        kv4[(j * L + d) / 4 + 1] = T4(k1);
+        if (!SPLIT) {
+          kv4[((BT + j) * L + d) / 4] = T4(v0);
+          kv4[((BT + j) * L + d) / 4 + 1] = T4(v1);
+        }
       }
-      kv4[(j * L + d) / 4] = k;
-      if (!SPLIT) kv4[((BT + j) * L + d) / 4] = v;
+    } else {
+      for (uint i = tid; i < BT * DK / 4; i += NT) {
+        const uint j = i / (DK / 4), d = i % (DK / 4) * 4;
+        half4 k = half4(0), v = half4(0);
+        if (j < n && d < a.hd) {
+          k = half4(*(device const packed_half4*)((device const half*)kp + block + u64(j) * slot_rs + d));
+          if (!SPLIT) v = half4(*(device const packed_half4*)((device const half*)vp + block + u64(j) * slot_rs + d));
+        }
+        kv4[(j * L + d) / 4] = T4(k);
+        if (!SPLIT) kv4[((BT + j) * L + d) / 4] = T4(v);
+      }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     simdgroup_float8x8 s0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f), s1 = s0;
     for (uint d = 0; d < D8; ++d) {
-      simdgroup_half8x8 k0, k1;
+      simdgroup_matrix<T, 8, 8> k0, k1;
       simdgroup_load(k0, kvs + 8 * d, L, ulong2(0, 0), true);  // K^T: rows d, columns slots 0-7
       simdgroup_load(k1, kvs + 8 * L + 8 * d, L, ulong2(0, 0), true);
       simdgroup_multiply_accumulate(s0, qm[d], k0, s0);
@@ -3214,20 +4044,31 @@ kernel void attn_flash_sg(bytes_in q [[buffer(0)]], device const half* kp [[buff
     }
     if (SPLIT) {  // every simdgroup's S is done with K: V takes its place
       threadgroup_barrier(mem_flags::mem_threadgroup);
-      for (uint i = tid; i < BT * DK / 4; i += NT) {
-        const uint j = i / (DK / 4), d = i % (DK / 4) * 4;
-        half4 v = half4(0);
-        if (j < n && d < a.hd) v = half4(*(device const packed_half4*)(vp + block + u64(j) * slot_rs + d));
-        kv4[(j * L + d) / 4] = v;
+      if (Q8) {
+        for (uint i = tid; i < BT * DK / 8; i += NT) {
+          const uint j = i / (DK / 8), d = i % (DK / 8) * 8;
+          float4 v0 = float4(0), v1 = float4(0);
+          if (j < n && d < a.hd) kv_pages<true>::load8(vp, slot0 + j, kvh, d, a, v0, v1);
+          kv4[(j * L + d) / 4] = T4(v0);
+          kv4[(j * L + d) / 4 + 1] = T4(v1);
+        }
+      } else {
+        for (uint i = tid; i < BT * DK / 4; i += NT) {
+          const uint j = i / (DK / 4), d = i % (DK / 4) * 4;
+          half4 v = half4(0);
+          if (j < n && d < a.hd)
+            v = half4(*(device const packed_half4*)((device const half*)vp + block + u64(j) * slot_rs + d));
+          kv4[(j * L + d) / 4] = T4(v);
+        }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    threadgroup const half* vs = kvs + (SPLIT ? 0 : BT * L);
+    threadgroup const T* vs = kvs + (SPLIT ? 0 : BT * L);
     simdgroup_half8x8 pm0, pm1;
     simdgroup_load(pm0, ps, LP);
     simdgroup_load(pm1, ps + 8, LP);
     for (uint d = 0; d < D8; ++d) {
-      simdgroup_half8x8 v0, v1;
+      simdgroup_matrix<T, 8, 8> v0, v1;
       simdgroup_load(v0, vs + 8 * d, L);
       simdgroup_load(v1, vs + 8 * L + 8 * d, L);
       simdgroup_multiply_accumulate(om[d], pm0, v0, om[d]);
@@ -3250,9 +4091,12 @@ kernel void attn_flash_sg(bytes_in q [[buffer(0)]], device const half* kp [[buff
     simdgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
-template [[host_name("vv_attn_flash_sg64")]] kernel decltype(attn_flash_sg<64>) attn_flash_sg<64>;
-template [[host_name("vv_attn_flash_sg128")]] kernel decltype(attn_flash_sg<128>) attn_flash_sg<128>;
-template [[host_name("vv_attn_flash_sg256")]] kernel decltype(attn_flash_sg<256>) attn_flash_sg<256>;
+template [[host_name("vv_attn_flash_sg64")]] kernel decltype(attn_flash_sg<64, false>) attn_flash_sg<64, false>;
+template [[host_name("vv_attn_flash_sg128")]] kernel decltype(attn_flash_sg<128, false>) attn_flash_sg<128, false>;
+template [[host_name("vv_attn_flash_sg256")]] kernel decltype(attn_flash_sg<256, false>) attn_flash_sg<256, false>;
+template [[host_name("vv_attn_flash_sg64_q8")]] kernel decltype(attn_flash_sg<64, true>) attn_flash_sg<64, true>;
+template [[host_name("vv_attn_flash_sg128_q8")]] kernel decltype(attn_flash_sg<128, true>) attn_flash_sg<128, true>;
+template [[host_name("vv_attn_flash_sg256_q8")]] kernel decltype(attn_flash_sg<256, true>) attn_flash_sg<256, true>;
 
 // Split-K decode, 1 of 2: simdgroup (split, head group, row) writes each head's share. With a.prefill, a causal span of
 // larch_attn (a check step's rows): row r is row j of sequence s, attending to start[s] + j + 1 positions, as vv_attn's
@@ -3260,10 +4104,11 @@ template [[host_name("vv_attn_flash_sg256")]] kernel decltype(attn_flash_sg<256>
 // TREE (vv_attn_split_tree): row r keeps the context before start[s] and the span rows its mask bits (i32 [rows]) name,
 // walked in order as decode's row over those positions; bits past the span are dropped, so a bad mask reads no slot
 // outside it. vv_attn_split binds any buffer at mask and reads none.
-template <bool TREE>
-kernel void attn_split(bytes_in q [[buffer(0)]], device const half* kp [[buffer(1)]],
-                       device const half* vp [[buffer(2)]], bytes_in bt [[buffer(3)]], bytes_in lens [[buffer(4)]],
-                       bytes_in start [[buffer(5)]], device float* partial [[buffer(6)]], bytes_in mask [[buffer(7)]],
+// vv_attn_split and vv_attn_split_tree read f16 pages, vv_attn_split_q8 and vv_attn_split_tree_q8 q8_0 ones.
+template <bool Q8, bool TREE>
+kernel void attn_split(bytes_in q [[buffer(0)]], bytes_in kp [[buffer(1)]], bytes_in vp [[buffer(2)]],
+                       bytes_in bt [[buffer(3)]], bytes_in lens [[buffer(4)]], bytes_in start [[buffer(5)]],
+                       device float* partial [[buffer(6)]], bytes_in mask [[buffer(7)]],
                        constant attn_args& a [[buffer(8)]], uint2 tg [[threadgroup_position_in_grid]],
                        uint2 tgs [[threadgroups_per_grid]], uint lane [[thread_index_in_simdgroup]]) {
   // Split-major order: the live splits' threadgroups come first and contiguous, as at 16 splits. Head-group-major
@@ -3295,11 +4140,11 @@ kernel void attn_split(bytes_in q [[buffer(0)]], device const half* kp [[buffer(
   for (uint g = 0; g < ATTN_GROUP; ++g) mx[g] = -INFINITY;
   load_q(q, a, r, h.h0, h.ng, lane, (threadgroup half*)qs);
   if (TREE)
-    attend_range(kp, vp, (device const int*)(bt + s * a.bt_rs), a, h.kvh, lane, (threadgroup const half*)qs, first,
-                 last, mx, sum, acc, tree_positions{ts, bits});
+    attend_range<Q8>(kp, vp, (device const int*)(bt + s * a.bt_rs), a, h.kvh, lane, (threadgroup const half*)qs,
+                     first, last, mx, sum, acc, tree_positions{ts, bits});
   else
-    attend_range(kp, vp, (device const int*)(bt + s * a.bt_rs), a, h.kvh, lane, (threadgroup const half*)qs, first,
-                 last, mx, sum, acc);
+    attend_range<Q8>(kp, vp, (device const int*)(bt + s * a.bt_rs), a, h.kvh, lane, (threadgroup const half*)qs,
+                     first, last, mx, sum, acc);
 #pragma unroll
   for (uint g = 0; g < ATTN_GROUP; ++g) {
     if (g >= h.ng) break;
@@ -3314,8 +4159,10 @@ kernel void attn_split(bytes_in q [[buffer(0)]], device const half* kp [[buffer(
   }
 }
 
-template [[host_name("vv_attn_split")]] kernel decltype(attn_split<false>) attn_split<false>;
-template [[host_name("vv_attn_split_tree")]] kernel decltype(attn_split<true>) attn_split<true>;
+template [[host_name("vv_attn_split")]] kernel decltype(attn_split<false, false>) attn_split<false, false>;
+template [[host_name("vv_attn_split_tree")]] kernel decltype(attn_split<false, true>) attn_split<false, true>;
+template [[host_name("vv_attn_split_q8")]] kernel decltype(attn_split<true, false>) attn_split<true, false>;
+template [[host_name("vv_attn_split_tree_q8")]] kernel decltype(attn_split<true, true>) attn_split<true, true>;
 
 // Split-K decode, 2 of 2: merges a (q head, row)'s splits, skipping empty ones (sum 0). Lane l weighs splits l and
 // l + 32 once (splits <= ATTN_MAX_SPLITS, which the host keeps); each output dim then sums the live splits'
@@ -3440,8 +4287,8 @@ void qsa_walk(bytes_in q, device const half* kp, device const half* vp, bytes_in
   for (uint g = 0; g < ATTN_GROUP; ++g) mx[g] = -INFINITY;
   load_q(q, a, r, h.h0, h.ng, lane, (threadgroup half*)qs);
   const auto pos = rows.make(tg.y, r, qa.block, qa.top, nb);
-  attend_range(kp, vp, (device const int*)(bt + s * a.bt_rs), a, h.kvh, lane, (threadgroup const half*)qs, first, end,
-               mx, sum, acc, pos);
+  attend_range<false>((bytes_in)kp, (bytes_in)vp, (device const int*)(bt + s * a.bt_rs), a, h.kvh, lane,
+                      (threadgroup const half*)qs, first, end, mx, sum, acc, pos);
 #pragma unroll
   for (uint g = 0; g < ATTN_GROUP; ++g) {
     if (g >= h.ng) break;
@@ -3597,9 +4444,9 @@ kernel void vv_sp_part(bytes_in lg [[buffer(0)]], device const sample_row* rows 
                        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
   threadgroup float xs[SP_CHUNK], pv[32];
   threadgroup ushort xi[SP_CHUNK];  // the chunk's ids
-  const uint v0 = tg.x * SP_CHUNK, n = min(uint(SP_CHUNK), a.vocab - v0), parts = (a.vocab + SP_CHUNK - 1) / SP_CHUNK;
+  const uint v0 = tg.x * SP_CHUNK, n = min(uint(SP_CHUNK), a.vocab - v0);  // a.parts = vocab / SP_CHUNK, rounded up
   device const float* l = (device const float*)(lg + u64(tg.y) * a.lg_rs) + v0;
-  device float* out = part + (u64(tg.y) * parts + tg.x) * SP_PART;
+  device float* out = part + (u64(tg.y) * a.parts + tg.x) * SP_PART;
   float mx = -INFINITY;
   for (uint i = tid; i < SP_CHUNK; i += SP_THREADS) {
     const float x = i < n ? l[i] : -INFINITY;
@@ -3641,6 +4488,126 @@ kernel void vv_sp_part(bytes_in lg [[buffer(0)]], device const sample_row* rows 
   }
 }
 
+// sample_prep's first pass at k <= SP16_K on every row, in vv_sp_part's place (Splash's draft_select_top16_sharded,
+// sampling.metal): threadgroup (s, r) takes shard s of a.parts of row r, the same partial as vv_sp_part's chunk.
+// Each thread streams its share in 4-float vectors, SP16_VECTORS at a time kept in registers, folds them into its
+// running max and sum of exp, and keeps a sorted top SP16_K in registers. Each simdgroup bounds a chunk by the
+// SP16_K-th largest of its threads' maxima, 32 shuffles a thread and no barrier: at least SP16_K of the shard's
+// entries are that large, so nothing below it, nor below an earlier chunk's bound, is in the shard's top SP16_K, and
+// the exact sorted insert only runs for the few survivors. k pop rounds then rank the group's best heads. (value
+// desc, id asc) is a total order, so the partial is the same whatever the thread split; its sum's order is not.
+// An empty slot is (-inf, -1), which the merge never takes; a real -inf entry beats it, as in the CPU reference.
+static void sp16_insert(thread float (&v)[SP16_K], thread int (&id)[SP16_K], float x, int i) {
+#pragma clang loop unroll(full)
+  for (uint s = SP16_K - 1; s > 0; --s) {  // static indices keep the list in registers
+    const bool here = before(x, i, v[s], id[s]), above = before(x, i, v[s - 1], id[s - 1]);
+    v[s] = here ? (above ? v[s - 1] : x) : v[s];
+    id[s] = here ? (above ? id[s - 1] : i) : id[s];
+  }
+  const bool top = before(x, i, v[0], id[0]);
+  v[0] = top ? x : v[0];
+  id[0] = top ? i : id[0];
+}
+
+kernel void vv_sp_top16(bytes_in lg [[buffer(0)]], device const sample_row* rows [[buffer(1)]],
+                        device float* part [[buffer(2)]], constant sample_args& a [[buffer(3)]],
+                        uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  constexpr uint chunk = SP16_THREADS * SP16_VECTORS, nsg = SP16_THREADS / 32;
+  static_assert(SP16_K <= 32 && SP16_K <= 64, "a simdgroup's bound ranks SP16_K of its 32 lanes");
+  threadgroup float pv[32], rv[2][nsg];  // rv, ri: the pop rounds' simdgroup bests, in two alternating slots
+  threadgroup int ri[2][nsg];
+  const uint size = (a.vocab + a.parts - 1) / a.parts, begin = min(tg.x * size, a.vocab);
+  const uint end = min(begin + size, a.vocab), vectors = (end - begin) / 4, tail = begin + 4 * vectors;
+  device const float* l = (device const float*)(lg + u64(tg.y) * a.lg_rs);
+  device const packed_float4* lv = (device const packed_float4*)(l + begin);  // 4-byte aligned is enough
+  device float* out = part + (u64(tg.y) * a.parts + tg.x) * SP_PART;
+  float v[SP16_K];
+  int id[SP16_K];
+  for (uint i = 0; i < SP16_K; ++i) {
+    v[i] = -INFINITY;
+    id[i] = -1;
+  }
+  float mx = -INFINITY, sum = 0;  // sum of exp(x - mx) over what this thread has read
+  if (tid < end - tail) {         // the shard's last 1 to 3 entries
+    const float x = l[tail + tid];
+    mx = x;
+    sum = x == -INFINITY ? 0 : 1;
+    sp16_insert(v, id, x, int(tail + tid));
+  }
+  float bound = -INFINITY;
+  for (uint c = 0; c < vectors; c += chunk) {
+    float4 x[SP16_VECTORS];
+    float best = -INFINITY;
+    for (uint j = 0; j < SP16_VECTORS; ++j) {
+      const uint at = c + tid + j * SP16_THREADS;
+      x[j] = at < vectors ? float4(lv[at]) : float4(-INFINITY);
+      best = max(best, max(max(x[j].x, x[j].y), max(x[j].z, x[j].w)));
+    }
+    // A chunk of -inf only adds 0, not NaN.
+    if (const float m = max(mx, best); m != -INFINITY) {
+      float s = 0;
+      for (uint j = 0; j < SP16_VECTORS; ++j) s += dot(exp(x[j] - m), float4(1));
+      sum = sum * exp(mx - m) + s;
+      mx = m;
+    }
+    // The simdgroup's SP16_K-th largest thread maximum: the least of the maxima that fewer than SP16_K of its
+    // others exceed (-inf, no bound, while fewer than SP16_K of its threads hold an entry).
+    uint above = 0;
+    for (ushort o = 0; o < 32; ++o) above += simd_shuffle(best, o) > best ? 1u : 0u;
+    bound = max(bound, simd_min(above < SP16_K ? best : INFINITY));
+    for (uint j = 0; j < SP16_VECTORS; ++j) {
+      const uint at = c + tid + j * SP16_THREADS;
+      if (at >= vectors) continue;
+      const int t = int(begin + 4 * at);
+      for (uint e = 0; e < 4; ++e)
+        if (x[j][e] >= bound && before(x[j][e], t + int(e), v[SP16_K - 1], id[SP16_K - 1]))
+          sp16_insert(v, id, x[j][e], t + int(e));
+    }
+  }
+  const float gm = tg_max(mx, pv, sg, lane, nsg);
+  const float gs = tg_sum(mx == -INFINITY ? 0 : sum * exp(mx - gm), pv, sg, lane, nsg);
+  if (tid == 0) {
+    out[0] = gm;
+    out[1] = gs;
+  }
+  // k rounds take the group's best head; the simdgroup bests alternate between two slots, so one barrier a round.
+  device int* oi = (device int*)(out + 2 + 64);
+  const sample_row p = rows[tg.y];
+  const uint k = min(min(p.top_k ? p.top_k : 64u, a.vocab), uint(SP16_K));
+  for (uint rank = 0; rank < k; ++rank) {
+    float bv = v[0];
+    int bi = id[0];
+    simd_best(bv, bi);  // the head's own value: +0.0 and -0.0 keep their bits
+    const uint slot = rank & 1;
+    if (lane == 0) {
+      rv[slot][sg] = bv;
+      ri[slot][sg] = bi;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    bv = rv[slot][0];
+    bi = ri[slot][0];
+    for (uint o = 1; o < nsg; ++o)
+      if (before(rv[slot][o], ri[slot][o], bv, bi)) {
+        bv = rv[slot][o];
+        bi = ri[slot][o];
+      }
+    if (tid == 0) {
+      out[2 + rank] = bv;
+      oi[rank] = bi;
+    }
+    if (bi >= 0 && id[0] == bi) {  // ids are unique: only the head's thread pops
+#pragma clang loop unroll(full)
+      for (uint s = 0; s + 1 < SP16_K; ++s) {
+        v[s] = v[s + 1];
+        id[s] = id[s + 1];
+      }
+      v[SP16_K - 1] = -INFINITY;
+      id[SP16_K - 1] = -1;
+    }
+  }
+}
+
 // 2 of 2: one threadgroup per row merges the row's partials. The log-sum-exp rescales each part's sum to the row's
 // max; a row of -inf only stays NaN, as in the CPU reference. Simdgroup s merges parts 32 s to 32 s + 31, and
 // simdgroup 0 merges those lists.
@@ -3651,7 +4618,7 @@ kernel void vv_sp_merge(device const float* part [[buffer(0)]], device const sam
                         uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
   threadgroup float pv[32], tv[SP_MERGE_THREADS / 32 * 64];
   threadgroup int ti[SP_MERGE_THREADS / 32 * 64];
-  const uint parts = (a.vocab + SP_CHUNK - 1) / SP_CHUNK, nsg = nt / 32;  // nt <= SP_MERGE_THREADS
+  const uint parts = a.parts, nsg = nt / 32;  // nt <= SP_MERGE_THREADS
   device const float* pr = part + u64(r) * parts * SP_PART;
   float mx = -INFINITY;
   for (uint i = tid; i < parts; i += nt) mx = max(mx, pr[i * SP_PART]);

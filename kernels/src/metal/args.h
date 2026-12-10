@@ -31,6 +31,13 @@ struct rms_args {
   float eps;
 };
 
+/// vv_gdn_norm_gate (fused_gdn): heads of n a row of o (x_rs) normed by w, gated by z (z_rs) in place.
+struct gate_norm_args {
+  u64 x_rs, w_rs, z_rs;
+  u32 n, heads;
+  float eps;
+};
+
 /// rope: the host-side constants of ggml's rope_yarn.
 struct rope_args {
   u64 rs, pos_rs, ff_rs;
@@ -157,6 +164,15 @@ struct route_args {
 #define ST_MIN_PART 512
 #define ST_MAX_SPLITS 8
 
+/// Splash's prefill tile (vv_gemm_pf_<fmt>, staged.metal; Splash's GGUF_PREFILL_SIMDGROUPS,
+/// GGUF_PREFILL_SIMDGROUP_ROWS, GGUF_TILE_COLUMNS and GGUF_PREFILL_STEP): PF_SG simdgroups of PF_SG_ROWS rows
+/// each share one f16 stage of PF_N columns, PF_K inputs a step, under LARCH_METAL_PREFILL_TILE.
+#define PF_SG 4
+#define PF_SG_ROWS 32
+#define PF_M (PF_SG * PF_SG_ROWS)
+#define PF_N 64
+#define PF_K 64
+
 /// The staged tile's arguments: mm (a = x, b = w, c = out; alpha 1, beta 0, m_fast unused), the K split's parts
 /// (st_splits), and spread 1 to start each column tile's walk at its own unit (0: every tile from its part's first).
 struct st_args {
@@ -176,6 +192,38 @@ static inline u32 st_splits(u32 n, u32 k, u32 cores) {
   return (units + per - 1) / per;
 }
 
+/// The matrix tile (vv_nat_mx16_<fmt>, planes_staged.metal; Splash's GgufMatrix, linear_gguf_matrix.metal): mmvq at 3
+/// to MX_ROWS rows, LARCH_METAL_DENSE_SPLASH's route. A threadgroup of MX_SG simdgroups owns MX_COLS columns of w
+/// over one K partition; simdgroup s takes every MX_SG-th 32-input group from the partition's s-th, decodes its lane's
+/// chunk of each group straight from the GGUF blocks into registers and runs matmul2d(MX_ROWS, MX_COLS, 16) on them
+/// (no stage, no barrier in the K walk); the simdgroups' sums fold in simdgroup order. st_args carry its arguments
+/// (spread unused) and a split reuses the staged tile's parts and per-32-column counters.
+#define MX_COLS 32
+#define MX_SG 8
+#define MX_ROWS 16
+/// The matrix tile's rows past one fragment (Splash's matrixRowGroups, its _m16 to _m64 pipelines): a call of up to
+/// MX_GROUP_ROWS rows is one row group of ceil(rows / MX_ROWS) fragments (vv_nat_mx16_* to vv_nat_mx64_*), whose
+/// sums all run on the weights a group's lanes decode once; a call of MX_GROUP_ROWS + 1 to MX_MAX_ROWS rows (a check
+/// step of five to eight chats) is two groups of half its rows each, which read the weights once each. quant_gemm takes
+/// it to MX_MAX_ROWS; mmvq to MX_ROWS (larch.h's 16).
+#define MX_GROUP_ROWS 64
+#define MX_MAX_ROWS 128
+/// Splash's matrix split law (KernelSelection.cpp's matrixSplits, KernelCalibration.hpp's kMatrixLaw): K partitions
+/// double while the grid's threadgroups keep under about 600 ns of the GPU's DRAM rate in flight, each partition holds
+/// at least MX_MIN_HALF inputs a half, and they take whole groups, at most MX_MAX_SPLITS. A threadgroup keeps 64 x
+/// bits16 bytes in flight (bits16: a format's sixteenths of a bit a weight); Splash reads the DRAM rate from its
+/// device table, here MX_FLIGHT_PER_CORE a GPU core: 600 ns of the M5 family's ~15.3 GB/s a core (153 GB/s on 10
+/// cores, 307 on 20, 614 on 40). Revisit on a family whose rate a core differs.
+#define MX_FLIGHT_PER_CORE 9216
+#define MX_MIN_HALF 512
+#define MX_MAX_SPLITS 8
+static inline u32 mx_splits(u32 n, u32 k, u32 bits16, u32 cores) {
+  const u64 grid = (n + MX_COLS - 1) / MX_COLS, flight = 64 * u64(bits16), need = u64(MX_FLIGHT_PER_CORE) * cores;
+  u32 s = 1;
+  while (s < MX_MAX_SPLITS && grid * s * flight < need && k / (2 * s) >= MX_MIN_HALF && (k / 32) % (2 * s) == 0) s *= 2;
+  return s;
+}
+
 /// The simdgroup-matrix kernels for GPUs without the tensor API (M1 to M4, or LARCH_METAL_TENSOR=0): gemm on a
 /// deferred dequant (vv_gemm_qs) and the grouped expert mm (vv_mmvq_id_mm_sg) take a GEMM_QS_M x GEMM_QS_N tile
 /// of c (rows of a or an expert's pairs, by rows of w) on GEMM_QS_SG simdgroups, k GEMM_QS_K at a time: thread t
@@ -189,11 +237,36 @@ static inline u32 st_splits(u32 n, u32 k, u32 cores) {
 /// narrow matrix (a gated-delta ssm_alpha or ssm_beta, 32 columns; a shared-expert gate, 1) still fills the GPU.
 #define GEMV_M 8
 #define GEMV_SG 4
+/// gemm from GEMV_M + 1 to GEMV_WIDE_M rows: vv_gemv16, vv_gemv's code with room for 16 rows (vv_proj16 likewise),
+/// so a check step's routers, shared-expert gates and gated-delta alpha and beta keep vv_gemv's columns. vv_gemm's
+/// 32 x 32 tiles left those narrow matrices on 1 to 8 threadgroups: ~170 us a call at 9 to 16 rows, 140 calls a q36
+/// check step (20.6 ms of a 4 x 10-row step, M5, G4b 8 Dec), where 8 rows took 1.0 ms on vv_proj. Each row's sum is
+/// vv_gemv's whatever the rows beside it.
+#define GEMV_WIDE_M 16
 /// gemm_ex (f32) to GEMV_F32_M rows: vv_gemv_f32, one simdgroup a column (vv_gemv_f32_narrow) at k <= GEMV_NARROW_K,
 /// whose k / 4 lanes fill one simdgroup at most. The 32 x 32 tiles left Inkling's [16, 4,608] x [64, 4,608]^T on 2
 /// threadgroups: 298 us, against 4.7 us at 1 row (M5 Pro, 28 Nov).
 #define GEMV_F32_M 16
 #define GEMV_NARROW_K 128
+
+/// vv_proj (fused_moe_in, fused_gdn_in): up to PROJ_SEGS projections of one x in one dispatch, threadgroups of
+/// GEMV_SG simdgroups. Segment s takes threadgroups first .. the next segment's first - 1, each as the op it stands
+/// for would run it, so its bits are that op's: kind 0 an f16 weight, one column a threadgroup as vv_gemv (up to
+/// GEMV_M rows; vv_proj16 as vv_gemv16, up to GEMV_WIDE_M); kind 110, 144, 176 or 210 a Q3_K, Q4_K, Q5_K or Q6_K
+/// weight at 1 row, MMVQ1_NR columns a simdgroup as vv_mmvq1_* (each simdgroup's columns are its own, so GEMV_SG of
+/// them a threadgroup leave its bits alone). gu (a K-quant at 1 row): the weight is a gate, the binding after the
+/// last weight is its up (up_rs bytes a row), and out gets vv_silu_mul of the two products, each rounded to f16 as
+/// mmvq stores it. p is the op's own mm_args.
+#define PROJ_SEGS 4
+struct proj_seg {
+  mm_args p;
+  u64 up_rs;
+  u32 kind, first, gu, pad;
+};
+struct proj_args {
+  proj_seg seg[PROJ_SEGS];
+  u32 segs, pad;
+};
 
 /// mmvq at 1 row (Q4_K, Q6_K): MMVQ1_SG simdgroups per threadgroup, MMVQ1_NR columns each, as llama.cpp's
 /// mul_mv for these formats.
@@ -227,17 +300,28 @@ static inline u32 st_splits(u32 n, u32 k, u32 cores) {
 #define ATTN_FLASH_ROWS256 16
 #define ATTN_FLASH_SG 4
 #define ATTN_FLASH_BLOCK 16
+#define ATTN_FEW_ROWS 16  // attn_prefill calls of at most this many rows take split-K (backend.mm)
 
 /// Span attention (vv_attn_span, larch_attn at splits 0 or with a window): a threadgroup fuses ATTN_FLASH_ROWS
 /// (ATTN_FLASH_ROWS256 past head_dim 128) rows as span rows x the ATTN_GROUP q heads of a kv head, so each pool
 /// block's K and V are read once for all of them. Without a window it takes calls of up to ATTN_SPAN_MAX_ROWS q rows
 /// (check and draft spans; the rest keep vv_attn_split). The automatic split count aims at ATTN_SPAN_TGS threadgroups
-/// a GPU core and at least ATTN_SPAN_BLOCKS blocks a split of the table's width.
-// ponytail: both counts are first guesses from Splash's draft grid (8 query groups x 16 splits of 128 keys);
-// LARCH_METAL_SPAN_SPLITS sweeps the split count on the Mac, then set them from that table.
+/// a GPU core and at least ATTN_SPAN_BLOCKS blocks a split of the table's width; on the device a tile then keeps
+/// only the splits that hold ATTN_SPAN_SPLIT_BLOCKS blocks of its own positions each (lengths are device data), and
+/// the rest stay empty. Measured (M5, q36, 4 chats, ~1.7k-token contexts, 9 Dec): the automatic ~20 splits of a draft
+/// ask (5 blocks each) cost 2.98 ms a check step of span and reduce in the draft and 2.64 in the check; 8 splits
+/// (~13 blocks each) 2.53 and 2.53; 4 splits 2.87 and 2.53.
+// ponytail: ATTN_SPAN_TGS and ATTN_SPAN_BLOCKS are first guesses from Splash's draft grid (8 query groups x 16 splits
+// of 128 keys); LARCH_METAL_SPAN_SPLITS sweeps the split count on the Mac, LARCH_METAL_SPAN_SPLIT_BLOCKS the blocks a
+// split.
 #define ATTN_SPAN_MAX_ROWS 64
 #define ATTN_SPAN_TGS 16
 #define ATTN_SPAN_BLOCKS 4
+#define ATTN_SPAN_SPLIT_BLOCKS 12
+/// vv_attn_span's most blocks a step (LARCH_METAL_SPAN_WIDE): where the table's pages follow each other, as a draft
+/// cache's do, a step scores ATTN_SPAN_RUN blocks' positions at once (Splash's draft attention: 128 a step). 3 keeps
+/// Q and S (BR x 48 f32) at 14 KB, under the 16 KB that shader validation doubles to its 32 KB limit; 4 would fill it.
+#define ATTN_SPAN_RUN 3
 
 /// Attention's tensor strides and geometry; split-K decode also uses splits and partial_stride, and flash
 /// prefill bounds its rows by q_rows.
@@ -249,6 +333,7 @@ struct attn_args {
   u64 mask_rs;  // vv_attn_split_tree's mask (i32 [rows]) row stride
   u32 window;   // vv_attn_span: larch_attn's window (0: none)
   u32 masked;   // vv_attn_span: 1 when the mask buffer holds larch_attn's mask, else rows are causal
+  u32 split_blocks;  // vv_attn_span: the fewest blocks of a tile's positions a split takes (0: every split takes some)
 };
 
 /// gdn_conv and gdn (Gated DeltaNet): the strides, the layer's state slots (state_rs bytes apart) and geometry.
@@ -268,12 +353,24 @@ struct attn_args {
 #define GDN_FEW_ROWS 8
 #define GDN_FEW_SPLIT 1
 #define GDN_FEW_MAX 16
+/// vv_gdn_scan (Splash's prefill scan, SPLASH_GDN_SCAN_STATE_ROWS, SPLASH_GDN_SCAN_THREADS / 32 and GdnScanBlock):
+/// GDN_SCAN_ROWS rows of a v head's matrix a threadgroup of GDN_SCAN_SG simdgroups, GDN_SCAN_BLOCK rows staged at a
+/// time, at head_dim 128 under LARCH_METAL_GDN_SCAN.
+#define GDN_SCAN_ROWS 16
+#define GDN_SCAN_SG 4
+#define GDN_SCAN_BLOCK 16
 struct gdn_args {
   u64 in_rs, out_rs, w_rs, alpha_rs, beta_rs, dt_rs, a_rs, slots_rs, lens_rs, snaps_rs, state_rs;
   u32 seqs, channels, taps, k_heads, v_heads, hd, has_snaps;
   float eps, scale;
   u64 parents_rs, keeps_rs;  // the tree kernels' parents (i32 [rows]) and keeps (i32 [seqs]) strides
   u32 has_keeps;
+  u32 tree;  // a gdn_tree call on vv_gdn_few: its snaps binding is keeps, and parents are bound
+  // A fold entry's (larch.h ABI 14) pending tensors' row strides: conv's pending_x and pending_out, gdn's pending_qkv
+  // (in), alpha and beta; then pending_lens and pending_rows. pending: the entry's call (its pending buffers are
+  // bound); pending_n: pending_rows' length; pending_p: the pending tensors' rows.
+  u64 pending_in_rs, pending_out_rs, pending_alpha_rs, pending_beta_rs, pending_lens_rs, pending_rows_rs;
+  u32 pending, pending_n, pending_p;
 };
 
 /// kv_copy: byte j of slot from[i] to slot to[i] at layer z / 2 of K (z even) or V; slots past `slots` copy nothing.
@@ -288,10 +385,11 @@ struct draft_conv_args {
   u32 d, group, groups, t0, f32_out;
 };
 
-/// sample_prep: the strides of logits, penalty ids and the three outputs.
+/// sample_prep: the strides of logits, penalty ids and the three outputs, and the partials a row (vv_sp_part's
+/// chunks or vv_sp_top16's shards) that vv_sp_merge merges.
 struct sample_args {
   u64 lg_rs, pen_rs, vals_rs, ids_rs, lse_rs;
-  u32 vocab;
+  u32 vocab, parts;
 };
 
 /// sample_prep: vv_sp_part sorts SP_CHUNK logits of a row per threadgroup of SP_THREADS into a partial of SP_PART
@@ -303,6 +401,16 @@ struct sample_args {
 #define SP_PART 130
 #define SP_THREADS 128
 #define SP_MERGE_THREADS 512
+/// sample_prep at k <= SP16_K on every row (the drafter's candidates): vv_sp_top16 (Splash's
+/// draft_select_top16_sharded, sampling.metal) takes the place of vv_sp_part over a row's power of two of shards,
+/// 2 to SP16_MOST_SHARDS (Splash's DraftSelector::shards: nearest in ratio to the rows' share of the threadgroups
+/// that stay resident, SP16_RESIDENT_PER_FOUR_CORES every four GPU cores, Splash's Apple10 calibration), each on
+/// SP16_THREADS threads that stream SP16_VECTORS 4-float vectors at a time into registers.
+#define SP16_K 16
+#define SP16_THREADS 256
+#define SP16_VECTORS 16
+#define SP16_MOST_SHARDS 32
+#define SP16_RESIDENT_PER_FOUR_CORES 6
 
 /// larch_sample_params, field for field (backend.mm asserts the layout).
 struct sample_row {

@@ -710,9 +710,10 @@ pub struct EngineOptions {
     pub context_floor: Option<u32>,
     pub kv_pool_fraction: f32,
     /// The KV pool's pages: `DType::F16` (the default), or `DType::Q8_0`, 8 bits a value and an f16
-    /// scale a 32 (larch.h `larch_kv_pool`), 17 / 32 of the bytes. Only the CPU device has Q8_0
-    /// pages; a backend without them (Metal, CUDA and HIP), or a model whose head_dim is not a
-    /// multiple of 32, loads F16 (`engine::kv_dtype`).
+    /// scale a 32 (larch.h `larch_kv_pool`), 17 / 32 of the bytes, so the same pool holds about 1.9x
+    /// the tokens. A backend without Q8_0 pages (CUDA and HIP today), or a model whose head_dim is
+    /// not a multiple of 32, loads F16 (`engine::kv_dtype`). LARCH_KV_DTYPE (`f16` or `q8_0`)
+    /// initializes it.
     pub kv_dtype: DType,
     /// The most bytes of parked conversations' KV that may move out of the pool to unnamed files
     /// (the OS's page cache, then disk) instead of being dropped when the pool needs their blocks;
@@ -924,7 +925,10 @@ impl EngineOptions {
             max_context: 8192,
             context_floor: None,
             kv_pool_fraction: 0.85,
-            kv_dtype: DType::F16,
+            kv_dtype: match std::env::var("LARCH_KV_DTYPE").as_deref() {
+                Ok("q8_0") => DType::Q8_0,
+                _ => DType::F16,
+            },
             kv_spill_bytes: 0,
             kv_spill_dir: None,
             decode_share: None,
@@ -1574,9 +1578,14 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
     // What `Loaded::load` takes after this loader, which the plan must leave room for, and the
     // check-step graph slots beside the decode buckets.
     let checks = engine::check_spares(opts, drafter.as_ref().map(larch_model::DraftShape::block));
+    // Where the load's checks fold (`larch_model::checks_fold`, known once the loader sees the
+    // device), a hybrid takes their record and no spare: both prices, [unfolded, folded].
     let spares_of = |n, chats| match engine::state_spares(n, chats) {
-        0 => Ok(0),
-        n => Transformer::check_bytes(&header, &c, n),
+        0 => Ok([0, 0]),
+        n => Ok::<_, LoadError>([
+            Transformer::check_bytes(&header, &c, n, false)?,
+            Transformer::check_bytes(&header, &c, n, true)?,
+        ]),
     };
     // Their bytes at each count of draft seats a plan may take: a spare for each guessing chat
     // where the load picks them, else for the hand-set count.
@@ -1640,11 +1649,16 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
         let cap = seqs.load(Ordering::Relaxed);
         // What a load of `rows` rows and `draft_seats` draft caches plans with; without
         // `drafting`, an automatic drafter's plan without it.
+        let folds = usize::from(larch_model::checks_fold(before.backend));
         let terms = |rows: u32, draft_seats: usize, drafting: bool| {
             let seats = draft_seats.min(guess::DRAFT_SEATS);
             let (drafter, mtp_weights, (checks, spares)) = match plain_checks {
-                Some(plain) if !drafting => (None, None, plain),
-                _ => (drafter.as_ref(), mtp_weights, (checks, spares[seats])),
+                Some((n, bytes)) if !drafting => (None, None, (n, bytes[folds])),
+                _ => (
+                    drafter.as_ref(),
+                    mtp_weights,
+                    (checks, spares[seats][folds]),
+                ),
             };
             let guess = (drafter, mtp_weights, checks, spares);
             let t = row_terms(
@@ -2721,9 +2735,10 @@ impl DocTerms {
             ..opts.clone()
         };
         let checks = engine::check_spares(&plain, None);
+        // Priced unfolded: the documents plan sees no device ([`larch_model::checks_fold`]).
         let spares = match engine::state_spares(checks, plain.guess_seqs()) {
             0 => 0,
-            n => Transformer::check_bytes(&header, &c, n)?,
+            n => Transformer::check_bytes(&header, &c, n, false)?,
         };
         Ok(Self {
             header,

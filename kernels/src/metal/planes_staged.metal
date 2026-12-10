@@ -29,6 +29,7 @@
 #pragma clang fp reassociate(off)
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 
+#include "args.h"
 #include "planes_formats.h"
 
 using namespace mpp::tensor_ops;
@@ -111,7 +112,9 @@ struct PlaneColumn {
 // payload p; qkey(j) and hkey(j) name the part inside the block, equal for groups that read the same bytes, so a walk
 // loads a part once for all the groups that share it (NativeColumn::load). loadMeta(b) gives the block's scale fields
 // as the plane format's Meta (so F::coef gives the planes' scales); codes(w, i, j) the 4 codes of elements 4i..4i+3 of
-// group j, one a byte. Q4_K and Q5_K read 16 bytes at once (rows 16-byte aligned: blocks of 144 and 176 bytes);
+// group j, one a byte; chunk(b, j, c) reads only the words codes(w, c, j) and codes(w, c + 4, j) take, straight from
+// block b, and gives them as (x, y) (the matrix tile's lane, which needs one chunk of each of its columns' groups).
+// Q4_K and Q5_K read 16 bytes at once (rows 16-byte aligned: blocks of 144 and 176 bytes);
 // Q3_K, Q6_K and Q8_0 blocks (110, 210, 34 bytes) are 2-byte aligned, read a halfword at a time.
 inline uint pl_nat_u32(device const uchar *p) {
   device const ushort *h = (device const ushort *)p;
@@ -138,6 +141,10 @@ struct pl_nat<pl::FmtQ4K> {
   static void loadH(device const uchar *, ushort, thread Payload &) {}
   static uint4 loadMeta(device const uchar *b) { return *((device const uint4 *)b); }
   static uint codes(Payload w, ushort i, ushort j) { return (w.q[i >> 2][i & 3] >> (4 * (j & 1))) & 0x0F0F0F0Fu; }
+  static uint2 chunk(device const uchar *b, ushort j, ushort c) {
+    device const uint *q = (device const uint *)(b + 16 + 32 * (j >> 1)) + c;
+    return (uint2(q[0], q[4]) >> uint(4 * (j & 1))) & 0x0F0F0F0Fu;
+  }
 };
 // Q5_K: Q4_K's header, qh (bit j of byte e: element e's fifth bit; H shared by the block's 8 groups), qs from 48 as
 // Q4_K's.
@@ -161,6 +168,11 @@ struct pl_nat<pl::FmtQ5K> {
   static uint codes(Payload w, ushort i, ushort j) {
     return ((w.q[i >> 2][i & 3] >> (4 * (j & 1))) & 0x0F0F0F0Fu) | (((w.h[i >> 2][i & 3] >> j) & 0x01010101u) << 4);
   }
+  static uint2 chunk(device const uchar *b, ushort j, ushort c) {
+    device const uint *q = (device const uint *)(b + 48 + 32 * (j >> 1)) + c, *h = (device const uint *)(b + 16) + c;
+    return ((uint2(q[0], q[4]) >> uint(4 * (j & 1))) & 0x0F0F0F0Fu) |
+           (((uint2(h[0], h[4]) >> uint(j)) & 0x01010101u) << 4);
+  }
 };
 // Q6_K: ql, qh, 16 int8 scales, d; group j = 4 n + u: nibble u >> 1 of ql bytes 64 n + 32 (u & 1) .. (Q shared by
 // groups j and j + 2), bit pair u of qh bytes 128 + 32 n .. (H shared by 4 groups).
@@ -183,6 +195,11 @@ struct pl_nat<pl::FmtQ6K> {
   static uint codes(Payload w, ushort i, ushort j) {
     return ((w.q[i] >> (4 * ((j >> 1) & 1))) & 0x0F0F0F0Fu) | (((w.h[i] >> (2 * (j & 3))) & 0x03030303u) << 4);
   }
+  static uint2 chunk(device const uchar *b, ushort j, ushort c) {
+    device const uchar *q = b + 64 * (j >> 2) + 32 * (j & 1) + 4 * c, *h = b + 128 + 32 * (j >> 2) + 4 * c;
+    const uint2 ql = uint2(pl_nat_u32(q), pl_nat_u32(q + 16)), qh = uint2(pl_nat_u32(h), pl_nat_u32(h + 16));
+    return ((ql >> uint(4 * ((j >> 1) & 1))) & 0x0F0F0F0Fu) | (((qh >> uint(2 * (j & 3))) & 0x03030303u) << 4);
+  }
 };
 // Q3_K: hmask (bit j of byte e: element e's high bit, set for +4; H shared by the block's 8 groups), qs, 12 scale
 // bytes, d; group j = 4 n + u: bit pair u of qs bytes 32 + 32 n .. (Q shared by 4 groups).
@@ -201,6 +218,11 @@ struct pl_nat<pl::FmtQ3K> {
   static uint codes(Payload w, ushort i, ushort j) {
     return ((w.q[i] >> (2 * (j & 3))) & 0x03030303u) | (((w.h[i] >> j) & 0x01010101u) << 2);
   }
+  static uint2 chunk(device const uchar *b, ushort j, ushort c) {
+    device const uchar *q = b + 32 + 32 * (j >> 2) + 4 * c, *h = b + 4 * c;
+    const uint2 ql = uint2(pl_nat_u32(q), pl_nat_u32(q + 16)), qh = uint2(pl_nat_u32(h), pl_nat_u32(h + 16));
+    return ((ql >> uint(2 * (j & 3))) & 0x03030303u) | (((qh >> uint(j)) & 0x01010101u) << 2);
+  }
 };
 // Q8_0: d, 32 int8 values; one group a block.
 template <>
@@ -213,6 +235,9 @@ struct pl_nat<pl::FmtQ80> {
   static void loadH(device const uchar *, ushort, thread Payload &) {}
   static ushort loadMeta(device const uchar *b) { return *((device const ushort *)b); }
   static uint codes(Payload w, ushort i, ushort) { return w.q[i]; }
+  static uint2 chunk(device const uchar *b, ushort, ushort c) {
+    return uint2(pl_nat_u32(b + 2 + 4 * c), pl_nat_u32(b + 18 + 4 * c));
+  }
 };
 
 // The GGUF rows of a [N, k] tensor at w, row_bytes apart (pl_moe_args' plane1 / up_plane1 for these passes; meta
@@ -577,3 +602,317 @@ kernel void vv_pl_moe_group(device const int *ids [[buffer(0)]], device pl_moe_t
     }
   }
 }
+
+// ---- the matrix tile: dense mmvq at 3 to 16 rows and quant_gemm to MX_MAX_ROWS (LARCH_METAL_DENSE_SPLASH) ----
+// Ported from Splash (https://github.com/incoai/splash, Apache-2.0, splash/LICENSE): runtime/metal/kernels/common/
+// gguf_matrix_tile.h (matrix_coord, matrix_sums) and decode/linear_gguf_matrix.metal (gguf_matrix_a_m16 to _m64's fold
+// and split reduce, row groups on the grid's z). Changed (splash/VENDORED): two column sources, the GGUF blocks read in
+// place (vv_nat_mx*: pl_nat::chunk, NativeColumn::value, the f16 value larch_dequant gives) and the planes as Splash
+// reads them (vv_pl_mx*, the dense planes dtypes: Splash's loadChunk on Larch's tile-local layout); f16
+// activations, read through a tensor of each fragment's live rows (MPP bounds the rows past them) where Splash pads its
+// input to 16 rows; one format a kernel instead of fused_formats;
+// a ragged last column tile (decoding column n - 1 again for the columns past n, storing none of them); the
+// destination read through get_multidimensional_index instead of Splash's fixed layout; bias and f16 or f32 out as
+// ops.metal's store_c; the split's arrival word kept in the fold's threadgroup memory once the fold has read it, so the
+// threadgroup holds 16 KB (shader validation counts it twice against 32 KB); a fragment with no live rows (a last row
+// group's past m) runs no matmul2d, where Splash multiplies its padding rows; device memory in the arrival's barriers.
+
+// This lane's place in matmul2d(16, 32, 16)'s simdgroup layouts (Splash's matrix_coord, Metal 4 MPP from macOS 26.4,
+// half and int8 alike): right operand element 4 j + i is column y + 8 j, input x + i of the 16-input step. So in a
+// 32-input group the lane's elements of the first step are chunk x / 4's lo (elements 4c..4c+3 of the group) and of
+// the second step its hi (16 + 4c..), for its four columns y, y + 8, y + 16 and y + 24.
+inline ushort2 pl_mx_coord(ushort lane) {
+  return ushort2(((lane >> 3) & 1) * 8 + (lane & 1) * 4, ((lane >> 4) & 1) * 4 + ((lane >> 1) & 3));
+}
+
+// The matrix tile's column sources: at(w, p, column) places a lane on its four columns column + 8 j (j = 0..3) of w,
+// chunk(j, g, c, lo, hi) decodes chunk c of group g of column j: lo its elements 4c..4c+3, hi 16+4c..16+4c+3, each the
+// f16 value larch_dequant gives.
+// The GGUF rows read in place (row r at w + r b_rs), NativeColumn's values. A column past n decodes column n - 1 (a
+// ragged last column tile), which the tile never stores.
+template <class F>
+struct MxNative {
+  device const uchar *rows[4];
+  void at(device const uchar *w, constant mm_args &p, uint column) thread {
+#pragma unroll
+    for (ushort j = 0; j < 4; ++j) rows[j] = w + ulong(min(column + 8u * j, p.n - 1)) * p.b_rs;
+  }
+  void chunk(ushort j, uint g, ushort c, thread half4 &lo, thread half4 &hi) thread {
+    typedef NativeColumn<F> C;
+    device const uchar *b = rows[j] + ulong(g / C::Groups) * C::Bytes;
+    const ushort u = ushort(g % C::Groups);
+    const uint2 q = pl_nat<F>::chunk(b, u, c);
+    const pl::QuantCoef k = F::coef(pl_nat<F>::loadMeta(b), u);
+    lo = C::value(q.x, k.s.x, k.m.x);
+    hi = C::value(q.y, k.s.y, k.m.y);
+  }
+};
+// Splash's planes (planes_abi.h) of the [n, k] tensor at w, as Splash's matrix_sums reads them: one address a region
+// for the lane's first column, column j's entries 8 j plane rows on, which lie in its 64-row tile (column a multiple
+// of 32 plus at most 7; n a multiple of 64, so every column is live). The tile's region offsets are pl_layout's,
+// which k and the format fix.
+template <class F>
+struct MxPlanes {
+  device const uchar *c0, *c1, *cm;
+  void at(device const uchar *w, constant mm_args &p, uint column) thread {
+    const ulong groups = p.k / 32, units = groups / F::MetaGroups;
+    const ulong plane1 = PL_TILE_ROWS * groups * F::P0, meta = plane1 + PL_TILE_ROWS * groups * F::P1;
+    device const uchar *tile = w + ulong(column / PL_TILE_ROWS) * (meta + PL_TILE_ROWS * units * F::MetaBytes);
+    const ulong row = column % PL_TILE_ROWS;
+    c0 = tile + row * F::P0;
+    c1 = tile + plane1 + row * F::P1;
+    cm = tile + meta + row * F::MetaBytes;
+  }
+  void chunk(ushort j, uint g, ushort c, thread half4 &lo, thread half4 &hi) thread {
+    const ulong at = ulong(g) * PL_TILE_ROWS + 8u * j;
+    const typename F::Chunk q = F::loadChunk(c0 + at * F::P0, c1 + at * F::P1, c);
+    const typename F::Meta m = F::loadMeta(cm + (ulong(g / F::MetaGroups) * PL_TILE_ROWS + 8u * j) * F::MetaBytes);
+    pl::dequant_chunk<F>(q, F::coef(m, ushort(g % F::MetaGroups)), lo, hi);
+  }
+};
+
+// Element (r, n) of out: bias[n] added when there is one, then stored as f32 or f16 (ops.metal's store_c).
+inline void pl_mx_store(device uchar *out, constant mm_args &p, device const uchar *bias, uint r, uint n, float v) {
+  if (p.has_bias) v += *(device const float *)(bias + ulong(n) * p.bias_rs);
+  device uchar *row = out + ulong(r) * p.c_rs;
+  if (p.c_f32) ((device float *)row)[n] = v;
+  else ((device half *)row)[n] = half(v);
+}
+
+// Splash's split_arrive_last on a threadgroup word: true in every thread of the last of `splits` partitions to
+// arrive at `counter`, after each thread's device-scope fence. The first barrier also ends every read of the fold's
+// memory that `arrival` reuses. Its barriers hold device memory too, as the staged tile's st_last: with threadgroup
+// memory alone, metal_compare's split_repeat under shader validation on an M5 (9 Dec) found 3 of 1,050 calls of
+// quant_gemm q3_k 512 x 2048 at 33 rows (2 splits, 3 fragments) differing from the first run, and 0 of 3,000 with
+// them (plain runs: 0 either way).
+inline bool pl_mx_last(device atomic_uint *counter, uint splits, uint tid, threadgroup uint *arrival) {
+  atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+  if (tid == 0) *arrival = atomic_fetch_add_explicit(counter, 1u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+  if (*arrival != splits - 1) return false;
+  atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+  return true;
+}
+
+/// mmvq and quant_gemm on the matrix tile: out[r, n] = x[r, :] . w[n, :] + bias[n] for the rows of x. Grid (ceil(n /
+/// MX_COLS), splits, row groups), MX_SG simdgroups a threadgroup (args.h). Threadgroup (t, p, z) owns columns MX_COLS t
+/// .. + MX_COLS - 1 over partition p of k's 32-input groups for row group z: Fragments fragments of MX_ROWS rows from
+/// row MX_ROWS Fragments z, each fragment's sums run on the weights its lanes decoded once for all of them (Splash's
+/// matrix_sums, its _m16 to _m64 pipelines). Split, each partition stores its f32 sums to parts [splits, m, n] and the
+/// last to arrive (counters[z * tiles + t], zero between calls) adds them in partition order. A row's sum depends on
+/// its own x and the shape alone, never on the other rows. Src reads w (MxNative or MxPlanes).
+template <class Src, ushort Fragments>
+kernel void vv_mx(device const uchar *w [[buffer(0)]], device half *x [[buffer(1)]],
+                  device const uchar *bias [[buffer(2)]], device uchar *out [[buffer(3)]],
+                  device coherent(device) float *parts [[buffer(4)]], device atomic_uint *counters [[buffer(5)]],
+                  constant st_args &a [[buffer(6)]], uint3 tg [[threadgroup_position_in_grid]],
+                  ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+  threadgroup float fold[MX_SG][MX_ROWS][MX_COLS];
+  constexpr uint group_rows = Fragments * MX_ROWS;
+  const uint m = a.mm.m, n = a.mm.n, groups = a.mm.k / 32, splits = a.splits, split = tg.y;
+  const uint tid = uint(sg) * 32 + lane, column0 = tg.x * MX_COLS, row0 = tg.z * group_rows;
+  const uint live = min(m - row0, group_rows);
+  const uint begin = split * groups / splits, end = (split + 1) * groups / splits;
+  const int x_ld = int(a.mm.a_rs / 2);
+  typedef tensor<device half, dextents<int, 2>, tensor_inline> x_t;
+  constexpr auto descriptor =
+      matmul2d_descriptor(MX_ROWS, MX_COLS, 16, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<descriptor, execution_simdgroups<1>> op;
+  auto first = op.template get_right_input_cooperative_tensor<half, half, float>();
+  auto second = op.template get_right_input_cooperative_tensor<half, half, float>();
+  // A cooperative tensor is no array element: the fragments' sums are four tensors, those past Fragments unused.
+  auto s0 = op.template get_destination_cooperative_tensor<x_t, decltype(first), float>();
+  [[maybe_unused]] auto s1 = op.template get_destination_cooperative_tensor<x_t, decltype(first), float>();
+  [[maybe_unused]] auto s2 = op.template get_destination_cooperative_tensor<x_t, decltype(first), float>();
+  [[maybe_unused]] auto s3 = op.template get_destination_cooperative_tensor<x_t, decltype(first), float>();
+  // Fragment f's live rows (0 for a last row group's fragments past m: uniform over the threadgroup).
+  const auto rows_of = [&](uint f) { return live > f * MX_ROWS ? min(live - f * MX_ROWS, uint(MX_ROWS)) : 0u; };
+  const auto each = [&](auto fn) __attribute__((always_inline)) {
+    fn(0u, s0);
+    if constexpr (Fragments > 1) fn(1u, s1);
+    if constexpr (Fragments > 2) fn(2u, s2);
+    if constexpr (Fragments > 3) fn(3u, s3);
+  };
+  each([&](uint, thread auto &sums) __attribute__((always_inline)) {
+#pragma unroll
+    for (ushort i = 0; i < sums.get_capacity(); ++i)
+      if (sums.is_valid_element(i)) sums[i] = 0.0f;
+  });
+  const ushort2 coord = pl_mx_coord(lane);
+  const ushort chunk = coord.x / 4;
+  Src src;
+  src.at(w, a.mm, column0 + coord.y);
+  for (uint g = begin + sg; g < end; g += MX_SG) {
+#pragma unroll
+    for (ushort j = 0; j < 4; ++j) {
+      half4 lo, hi;
+      src.chunk(j, g, chunk, lo, hi);
+#pragma unroll
+      for (ushort i = 0; i < 4; ++i) {
+        first[4 * j + i] = lo[i];
+        second[4 * j + i] = hi[i];
+      }
+    }
+    each([&](uint f, thread auto &sums) __attribute__((always_inline)) {
+      const uint r = rows_of(f);
+      if (!r) return;
+      device half *xf = x + ulong(row0 + f * MX_ROWS) * uint(x_ld) + g * 32;
+      x_t x0(xf, dextents<int, 2>(16, int(r)), array<int, 2>({1, x_ld}));
+      x_t x1(xf + 16, dextents<int, 2>(16, int(r)), array<int, 2>({1, x_ld}));
+      op.run(x0, first, sums);
+      op.run(x1, second, sums);
+    });
+  }
+  // Fragment by fragment, the simdgroups' sums meet in threadgroup memory; each thread folds two outputs of each in
+  // simdgroup order.
+  constexpr uint outputs = MX_ROWS * MX_COLS / (MX_SG * 32);
+  each([&](uint f, thread auto &sums) __attribute__((always_inline)) {
+    const uint r0 = row0 + f * MX_ROWS, live_f = rows_of(f);
+    threadgroup_barrier(mem_flags::mem_threadgroup);  // the last fragment's reads of fold are done
+#pragma unroll
+    for (ushort i = 0; i < sums.get_capacity(); ++i) {
+      if (!sums.is_valid_element(i)) continue;
+      const auto index = sums.get_multidimensional_index(i);
+      fold[sg][index[1]][index[0]] = sums[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+    for (uint o = 0; o < outputs; ++o) {
+      const uint e = tid + o * MX_SG * 32, r = e / MX_COLS, c = e % MX_COLS, cn = column0 + c;
+      float total = 0.0f;
+      for (uint s = 0; s < MX_SG; ++s) total += fold[s][r][c];
+      if (r >= live_f || cn >= n) continue;
+      if (splits > 1) parts[(ulong(split) * m + r0 + r) * n + cn] = total;
+      else pl_mx_store(out, a.mm, bias, r0 + r, cn, total);
+    }
+  });
+  if (splits == 1) return;
+  device atomic_uint *counter = counters + tg.z * ((n + MX_COLS - 1) / MX_COLS) + tg.x;
+  if (!pl_mx_last(counter, splits, tid, (threadgroup uint *)&fold[0][0][0])) return;
+#pragma unroll
+  for (uint f = 0; f < Fragments; ++f) {
+    const uint r0 = row0 + f * MX_ROWS, live_f = rows_of(f);
+#pragma unroll
+    for (uint o = 0; o < outputs; ++o) {
+      const uint e = tid + o * MX_SG * 32, r = e / MX_COLS, c = e % MX_COLS, cn = column0 + c;
+      if (r >= live_f || cn >= n) continue;
+      float total = 0.0f;
+      // RACE TEST X4 (not for merge): its own partition read back from parts too, no thread-private sums.
+      for (uint p = 0; p < splits; ++p) total += parts[(ulong(p) * m + r0 + r) * n + cn];
+      pl_mx_store(out, a.mm, bias, r0 + r, cn, total);
+    }
+  }
+  if (tid == 0) atomic_store_explicit(counter, 0u, memory_order_relaxed);
+}
+
+#define PL_MX(fmt, F, R, Fr)                                                                                     \
+  template [[host_name("vv_nat_mx" #R "_" #fmt)]] kernel decltype(vv_mx<MxNative<pl::F>, Fr>)                    \
+      vv_mx<MxNative<pl::F>, Fr>;                                                                                  \
+  template [[host_name("vv_pl_mx" #R "_" #fmt)]] kernel decltype(vv_mx<MxPlanes<pl::F>, Fr>)                     \
+      vv_mx<MxPlanes<pl::F>, Fr>;
+#define PL_MX_ROWS(fmt, F) PL_MX(fmt, F, 16, 1) PL_MX(fmt, F, 32, 2) PL_MX(fmt, F, 48, 3) PL_MX(fmt, F, 64, 4)
+PL_MX_ROWS(q3_k, FmtQ3K)
+PL_MX_ROWS(q4_k, FmtQ4K)
+PL_MX_ROWS(q5_k, FmtQ5K)
+PL_MX_ROWS(q6_k, FmtQ6K)
+PL_MX_ROWS(q8_0, FmtQ80)
+#undef PL_MX_ROWS
+#undef PL_MX
+
+// ---- the prefill tile on the planes: a deferred dequant's gemm of a planes dtype (backend.mm gemm) ----
+// Ported from Splash (https://github.com/incoai/splash at 26e237f, Apache-2.0, splash/LICENSE):
+// runtime/metal/kernels/shared/gguf_linear.metal gguf_prefill_sums and common/gguf_staged_tile.h gguf_staged_steps at
+// GGUF_PREFILL_SIMDGROUPS 4, GGUF_PREFILL_SIMDGROUP_ROWS 32, GGUF_TILE_COLUMNS 64 and GGUF_PREFILL_STEP 64 (args.h's
+// PF_*), the lockstep walk. Changed (splash/VENDORED): f16 activations read in place through a tensor of the
+// simdgroup's live rows; one format a kernel; c = alpha x . w^T + beta c + bias stored as f16 or f32 (vv_gemm_q's
+// job, which mm_args describes) where Splash stores bf16 through its epilogues; the planes' regions at Larch's
+// tile-local offsets.
+
+/// c = alpha x . w^T + beta c + bias for a planes w [n, k] (n a multiple of 64, k of PF_K): grid as vv_gemm_pf's (row
+/// tiles of PF_M on x when m_fast, else column tiles of PF_N), PF_SG simdgroups a threadgroup. A threadgroup owns PF_M
+/// rows by one plane tile's PF_N columns of c. A step of PF_K inputs, thread t stages group t / PF_N of the step of
+/// column t % PF_N, all 32 inputs at once (F::load, then dequant32 as Splash's), so the threadgroup's loads of each
+/// plane region are one contiguous run of the tile's 64 entries a group; the threadgroup meets at one barrier a step
+/// (the other stage's last reader ran its matmul before this step's staging) and each simdgroup runs its PF_SG_ROWS-row
+/// matmul2d on the stage. Each thread loads the next step's payload, and its meta unit where it enters a new one,
+/// after the barrier, while the step's matmul runs. A simdgroup whose rows all lie past m stages and meets every
+/// barrier but runs no matmul. A weight's f16 value is larch_dequant's; only the order of the k sums differs from
+/// dequant + gemm.
+template <class F>
+kernel void vv_pl_pf(device half *a [[buffer(0)]], device const uchar *w [[buffer(1)]],
+                     device const uchar *bias [[buffer(2)]], device uchar *c [[buffer(3)]],
+                     constant mm_args &p [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+                     ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+  constexpr uint KS = PF_K, GPS = KS / 32;
+  static_assert(PF_N * GPS == PF_SG * 32, "a thread stages one group of one column a step");
+  static_assert(PF_N == PL_TILE_ROWS, "a threadgroup's columns are one plane tile");
+  threadgroup half stage[2 * PF_N * KS];
+  typedef tensor<threadgroup half, dextents<int, 2>, tensor_inline> stage_t;
+  typedef tensor<device half, dextents<int, 2>, tensor_inline> x_t;
+  constexpr auto descriptor = matmul2d_descriptor(PF_SG_ROWS, PF_N, KS, false, true, false,
+                                                   matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<descriptor, execution_simdgroups<1>> op;
+  stage_t b0(stage, dextents<int, 2>(int(KS), int(PF_N)), array<int, 2>({1, int(KS)}));
+  stage_t b1(stage + PF_N * KS, dextents<int, 2>(int(KS), int(PF_N)), array<int, 2>({1, int(KS)}));
+  const uint m0 = (p.m_fast ? tg.x : tg.y) * PF_M + sg * PF_SG_ROWS, n0 = (p.m_fast ? tg.y : tg.x) * PF_N;
+  const bool owns = m0 < p.m;  // uniform per simdgroup
+  const int x_ld = int(p.a_rs / 2), rows = owns ? int(p.m - m0) : 0;
+  device half *x = a + (owns ? ulong(m0) * ulong(x_ld) : 0);
+  auto acc = op.template get_destination_cooperative_tensor<x_t, stage_t, float>();
+#pragma unroll
+  for (ushort i = 0; i < acc.get_capacity(); ++i)
+    if (acc.is_valid_element(i)) acc[i] = 0.0f;
+  const uint tid = uint(sg) * 32 + lane, col = tid % PF_N, gi = tid / PF_N, steps = p.k / KS;
+  const ulong groups = p.k / 32, units = groups / F::MetaGroups;
+  const ulong plane1 = PL_TILE_ROWS * groups * F::P0, meta = plane1 + PL_TILE_ROWS * groups * F::P1;
+  device const uchar *tile = w + ulong(n0 / PL_TILE_ROWS) * (meta + PL_TILE_ROWS * units * F::MetaBytes);
+  device const uchar *t0 = tile + col * F::P0, *t1 = tile + plane1 + col * F::P1;
+  device const uchar *tm = tile + meta + col * F::MetaBytes;
+  // The payload of the group this thread stages next, and that group's meta unit.
+  typename F::Payload packed = F::load(t0 + ulong(gi) * PL_TILE_ROWS * F::P0, t1 + ulong(gi) * PL_TILE_ROWS * F::P1);
+  typename F::Meta hdr = F::loadMeta(tm + ulong(gi / F::MetaGroups) * PL_TILE_ROWS * F::MetaBytes);
+  for (uint s = 0; s < steps; ++s) {
+    const uint g = s * GPS + gi;
+    threadgroup half *st = stage + (s & 1) * (PF_N * KS) + col * KS + gi * 32;
+    pl::dequant32_chunks<F>(packed, hdr, ushort(g % F::MetaGroups),
+                            [&](ushort q, half4 lo, half4 hi) __attribute__((always_inline)) {
+                              *((threadgroup half4 *)(st + 4 * q)) = lo;
+                              *((threadgroup half4 *)(st + 16 + 4 * q)) = hi;
+                            });
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (s + 1 < steps) {
+      const uint next = g + GPS;
+      packed = F::load(t0 + ulong(next) * PL_TILE_ROWS * F::P0, t1 + ulong(next) * PL_TILE_ROWS * F::P1);
+      if (next / F::MetaGroups != g / F::MetaGroups)
+        hdr = F::loadMeta(tm + ulong(next / F::MetaGroups) * PL_TILE_ROWS * F::MetaBytes);
+    }
+    if (owns) {
+      x_t xt(x + s * KS, dextents<int, 2>(int(KS), rows), array<int, 2>({1, x_ld}));
+      if (s & 1)
+        op.run(xt, b1, acc);
+      else
+        op.run(xt, b0, acc);
+    }
+  }
+  if (!owns) return;
+#pragma unroll
+  for (ushort i = 0; i < acc.get_capacity(); ++i) {
+    if (!acc.is_valid_element(i)) continue;
+    const auto index = acc.get_multidimensional_index(i);
+    const uint r = uint(index[1]), cn = n0 + uint(index[0]);
+    if (r >= uint(rows) || cn >= p.n) continue;
+    float v = p.alpha * acc[i];
+    device uchar *row = c + ulong(m0 + r) * p.c_rs;
+    if (p.beta != 0.0f) v += p.beta * (p.c_f32 ? ((device float *)row)[cn] : float(((device half *)row)[cn]));
+    pl_mx_store(c, p, bias, m0 + r, cn, v);
+  }
+}
+
+#define PL_PF(fmt, F) template [[host_name("vv_pl_pf_" #fmt)]] kernel decltype(vv_pl_pf<pl::F>) vv_pl_pf<pl::F>;
+PL_PF(q3_k, FmtQ3K)
+PL_PF(q4_k, FmtQ4K)
+PL_PF(q5_k, FmtQ5K)
+PL_PF(q6_k, FmtQ6K)
+PL_PF(q8_0, FmtQ80)
+#undef PL_PF

@@ -52,7 +52,7 @@ void usage() {
   std::puts("usage:");
   std::puts("  metal_perf copy --device ORDINAL --bytes BYTES --iterations COUNT");
   std::puts("  metal_perf mmvq --device ORDINAL --format FORMAT --rows ROWS --n COLS --k WIDTH --iterations COUNT "
-            "[--copies C] [--verify 0|1]");
+            "[--copies C] [--verify 0|1] [--matrix 0|1]");
   std::puts("  metal_perf st --device ORDINAL --format FORMAT|all --n COLS --k WIDTH --iterations COUNT");
   std::puts("  metal_perf dequant --device ORDINAL --format FORMAT --n ROWS --k WIDTH --iterations COUNT");
   std::puts("  metal_perf mmvq-id --device ORDINAL --format FORMAT --experts COUNT --rows ROWS --slots USED --n COLS "
@@ -71,16 +71,17 @@ void usage() {
   std::puts("  metal_perf add --device ORDINAL --d WIDTH --iterations COUNT");
   std::puts("  metal_perf linear --device ORDINAL --format FORMAT --m ROWS --n COLS --k WIDTH --iterations COUNT");
   std::puts("  metal_perf attn-decode --device ORDINAL --rows ROWS --seq-len TOKENS --heads HEADS --kv-heads HEADS "
-            "--head-dim DIM --splits 0..16 --scale SCALE --iterations COUNT");
+            "--head-dim DIM --splits 0..16 --scale SCALE --iterations COUNT [--kv f16|q8_0]");
   std::puts("  metal_perf attn-rel-decode (attn-decode's options) --window 0|TOKENS");
   std::puts("  metal_perf depth-mix --device ORDINAL --rows ROWS --states N --queries Q --d WIDTH --iterations COUNT");
   std::puts("  metal_perf short-conv --device ORDINAL --rows ROWS --seqs SEQUENCES --c CHANNELS --iterations COUNT");
   std::puts("  metal_perf elementwise --device ORDINAL --op softcap|loop-gate|situ-mul|clip-norm --rows ROWS "
             "--d WIDTH --iterations COUNT");
   std::puts("  metal_perf attn-prefill --device ORDINAL --rows CHUNK --seq-len TOKENS --heads HEADS --kv-heads HEADS "
-            "--head-dim DIM --scale SCALE --iterations COUNT");
+            "--head-dim DIM --scale SCALE --iterations COUNT [--kv f16|q8_0]");
   std::puts("  metal_perf sample --device ORDINAL --rows ROWS --vocab IDS --top-k 0..64 --iterations COUNT");
-  std::puts("formats: q3_k q4_k q5_k q6_k q8_0 q4_0 q5_0");
+  std::puts("formats: q3_k q4_k q5_k q6_k q8_0 q4_0 q5_0, and for mmvq, dequant and linear pl_q3_k pl_q4_k pl_q5_k "
+            "pl_q6_k pl_q8_0 (LARCH_METAL_DENSE_PLANES=1)");
   std::puts("All shape and timing inputs are required. Run timing commands under flock ~/src/gpu.lock.");
 }
 
@@ -133,6 +134,18 @@ uint64_t bounded(const arguments& parsed, const char* name, uint64_t minimum, ui
     fail(std::string(name) + " must be in [" + std::to_string(minimum) + ", " + std::to_string(maximum) + "]");
   return value;
 }
+
+// --kv, the pool's page dtype: f16 (the default) or q8_0, whose head_dim must be a multiple of 32.
+larch_dtype parse_kv(const arguments& parsed, uint64_t head_dim) {
+  const auto found = parsed.values.find("--kv");
+  if (found == parsed.values.end() || found->second == "f16") return LARCH_F16;
+  if (found->second != "q8_0") fail("--kv must be f16 or q8_0");
+  if (head_dim % 32) fail("--kv q8_0 needs --head-dim a multiple of 32");
+  return LARCH_Q8_0;
+}
+
+// Bytes of `elements` pool values of dtype kv.
+uint64_t kv_bytes(larch_dtype kv, uint64_t elements) { return kv == LARCH_Q8_0 ? elements / 32 * 34 : elements * 2; }
 
 float parse_scale(const arguments& parsed) {
   const std::string& text = required(parsed, "--scale");
@@ -267,7 +280,14 @@ quant_format format(const std::string& name) {
   if (name == "q4_0") return {LARCH_Q4_0, 32, 18};
   if (name == "q5_0") return {LARCH_Q5_0, 32, 22};
   if (name == "nvfp4") return {LARCH_NVFP4, 64, 36};
-  fail("--format must be one of: q3_k q4_k q5_k q6_k q8_0 q4_0 q5_0 nvfp4");
+  // Splash's planes of the same blocks (LARCH_PL_*): mmvq, dequant and linear time the dense planes kernels
+  // (LARCH_METAL_DENSE_PLANES=1) on a zero image, which is the same bytes in either layout.
+  if (name == "pl_q3_k") return {LARCH_PL_Q3_K, 256, 110};
+  if (name == "pl_q4_k") return {LARCH_PL_Q4_K, 256, 144};
+  if (name == "pl_q5_k") return {LARCH_PL_Q5_K, 256, 176};
+  if (name == "pl_q6_k") return {LARCH_PL_Q6_K, 256, 210};
+  if (name == "pl_q8_0") return {LARCH_PL_Q8_0, 32, 34};
+  fail("--format must be one of: q3_k q4_k q5_k q6_k q8_0 q4_0 q5_0 nvfp4 pl_q3_k pl_q4_k pl_q5_k pl_q6_k pl_q8_0");
 }
 
 double bytes_per_ns(uint64_t bytes, uint64_t elapsed_ns) {
@@ -455,14 +475,18 @@ void run_dequant(const arguments& parsed) {
 }
 
 void run_mmvq(const arguments& parsed) {
-  require_only(parsed, {"--device", "--format", "--rows", "--n", "--k", "--iterations", "--copies", "--verify"});
+  require_only(parsed,
+               {"--device", "--format", "--rows", "--n", "--k", "--iterations", "--copies", "--verify", "--matrix"});
   const uint64_t ordinal = bounded(parsed, "--device", 0, std::numeric_limits<int32_t>::max());
   const quant_format quant = format(required(parsed, "--format"));
   // --verify 1 times larch_mmvq_verify (an exact check step's GEMV; its route follows LARCH_METAL_VERIFY_ONE_ROW)
   // in place of larch_mmvq, up to its 32 rows.
   const bool verify = parsed.values.count("--verify") && bounded(parsed, "--verify", 0, 1);
-  const auto op = verify ? larch_mmvq_verify : larch_mmvq;
-  const uint64_t rows = bounded(parsed, "--rows", 1, verify ? 32 : 16);
+  // --matrix 1 times larch_quant_gemm (a step's 17 to 128 dense rows, Splash's matrix tile) up to 128 rows.
+  const bool matrix = !verify && parsed.values.count("--matrix") && bounded(parsed, "--matrix", 0, 1);
+  const auto op = verify ? larch_mmvq_verify : matrix ? larch_quant_gemm : larch_mmvq;
+  const char* name = verify ? "mmvq_verify" : matrix ? "quant_gemm" : "mmvq";
+  const uint64_t rows = bounded(parsed, "--rows", 1, verify ? 32 : matrix ? 128 : 16);
   // --copies C (default 1): C weight copies, iteration i reading copy i % C, so with C x the weight past the
   // system cache each call reads from memory, as a model step's once-per-step weights do.
   const uint64_t copies = parsed.values.count("--copies") ? bounded(parsed, "--copies", 1, 4096) : 1;
@@ -494,13 +518,13 @@ void run_mmvq(const arguments& parsed) {
   const uint64_t elapsed_ns = gpu_elapsed(run, [&] {
     for (uint64_t iteration = 0; iteration < iterations; ++iteration) {
       weight.offset = (iteration % copies) * weight_bytes;
-      check(op(run.stream, &weight, &activation, nullptr, &output), run.device, verify ? "larch_mmvq_verify" : "larch_mmvq");
+      check(op(run.stream, &weight, &activation, nullptr, &output), run.device, name);
     }
   });
   const uint64_t logical_weight_bytes = product(weight_bytes, iterations, "mmvq logical weight bytes");
   std::printf("mode=%s device=%llu format=%s rows=%llu n=%llu k=%llu iterations=%llu gpu_ns=%llu "
               "weight_bytes=%llu logical_weight_gbps=%.6f\n",
-              verify ? "mmvq_verify" : "mmvq", static_cast<unsigned long long>(ordinal),
+              name, static_cast<unsigned long long>(ordinal),
               required(parsed, "--format").c_str(),
               static_cast<unsigned long long>(rows), static_cast<unsigned long long>(n), static_cast<unsigned long long>(k),
               static_cast<unsigned long long>(iterations), static_cast<unsigned long long>(elapsed_ns),
@@ -1407,14 +1431,14 @@ void run_linear(const arguments& parsed) {
 void run_attention(const arguments& parsed, bool rel) {
   if (rel)
     require_only(parsed, {"--device", "--rows", "--seq-len", "--heads", "--kv-heads", "--head-dim", "--splits",
-                          "--scale", "--iterations", "--window"});
+                          "--scale", "--iterations", "--window", "--kv"});
   else
     require_only(parsed, {"--device", "--rows", "--seq-len", "--heads", "--kv-heads", "--head-dim", "--splits",
-                          "--scale", "--iterations"});
+                          "--scale", "--iterations", "--kv"});
   const uint64_t window = rel ? bounded(parsed, "--window", 0, 8192) : 0;
   const uint64_t ordinal = bounded(parsed, "--device", 0, std::numeric_limits<int32_t>::max());
   const uint64_t rows = bounded(parsed, "--rows", 1, 16);
-  const uint64_t sequence_length = bounded(parsed, "--seq-len", 1, 8192);
+  const uint64_t sequence_length = bounded(parsed, "--seq-len", 1, 131072);
   const uint64_t heads = bounded(parsed, "--heads", 1, 128);
   const uint64_t kv_heads = bounded(parsed, "--kv-heads", 1, heads);
   const uint64_t head_dim = bounded(parsed, "--head-dim", 1, 256);
@@ -1422,6 +1446,7 @@ void run_attention(const arguments& parsed, bool rel) {
   const float scale = parse_scale(parsed);
   const uint64_t iterations = bounded(parsed, "--iterations", 1, kMaxIterations);
   if (heads % kv_heads) fail("--heads must be divisible by --kv-heads");
+  const larch_dtype kv = parse_kv(parsed, head_dim);
 
   constexpr uint64_t block_tokens = 16;
   const uint64_t blocks = (sequence_length + block_tokens - 1) / block_tokens;
@@ -1430,7 +1455,7 @@ void run_attention(const arguments& parsed, bool rel) {
   const uint64_t pool_elements =
       product(product(product(rows, blocks, "attention pool blocks") * block_tokens, kv_heads, "attention pool slots"),
               head_dim, "attention pool elements");
-  const uint64_t pool_bytes = product(pool_elements, 2, "attention pool bytes");
+  const uint64_t pool_bytes = kv == LARCH_Q8_0 ? kv_bytes(kv, pool_elements) : product(pool_elements, 2, "attention pool bytes");
   const uint64_t table_elements = product(rows, blocks, "attention block table elements");
   const uint64_t table_bytes = product(table_elements, sizeof(int32_t), "attention block table bytes");
   const uint64_t lens_bytes = product(rows, sizeof(int32_t), "attention sequence length bytes");
@@ -1465,7 +1490,7 @@ void run_attention(const arguments& parsed, bool rel) {
                                             {dimension(blocks, "attention blocks"), 1});
   const larch_tensor seq_lens = tensor(lens_buffer, LARCH_I32, 1, {dimension(rows, "--rows")}, {1});
   const larch_kv_pool pool = {key_buffer, value_buffer, static_cast<uint32_t>(rows * blocks), static_cast<uint32_t>(block_tokens),
-                               1, static_cast<uint32_t>(kv_heads), static_cast<uint32_t>(head_dim), LARCH_F16, 0};
+                               1, static_cast<uint32_t>(kv_heads), static_cast<uint32_t>(head_dim), kv, 0};
   constexpr int64_t n_rel = 32, extent = 1024;
   const int64_t r = dimension(rows, "--rows"), h = dimension(heads, "--heads");
   const uint64_t rel_bytes = uint64_t(r * h * n_rel * 2 + extent * n_rel * 4 + r * h * 4);
@@ -1494,10 +1519,10 @@ void run_attention(const arguments& parsed, bool rel) {
   const uint64_t logical_kv_bytes = product(kv_bytes_per_iteration, iterations, "attention logical key/value bytes");
   const uint64_t decoded_rows = product(rows, iterations, "attention decoded rows");
   const double rows_per_second = static_cast<double>(decoded_rows) * 1e9 / static_cast<double>(elapsed_ns);
-  std::printf("mode=%s device=%llu rows=%llu seq_len=%llu heads=%llu kv_heads=%llu head_dim=%llu splits=%llu "
+  std::printf("mode=%s kv=%s device=%llu rows=%llu seq_len=%llu heads=%llu kv_heads=%llu head_dim=%llu splits=%llu "
               "iterations=%llu gpu_ns=%llu logical_kv_gbps=%.6f decoded_rows_per_s=%.6f\n",
-              rel ? "attn-rel-decode" : "attn-decode", static_cast<unsigned long long>(ordinal),
-              static_cast<unsigned long long>(rows),
+              rel ? "attn-rel-decode" : "attn-decode", kv == LARCH_Q8_0 ? "q8_0" : "f16",
+              static_cast<unsigned long long>(ordinal), static_cast<unsigned long long>(rows),
               static_cast<unsigned long long>(sequence_length), static_cast<unsigned long long>(heads),
               static_cast<unsigned long long>(kv_heads), static_cast<unsigned long long>(head_dim),
               static_cast<unsigned long long>(splits), static_cast<unsigned long long>(iterations),
@@ -1508,9 +1533,9 @@ void run_attention(const arguments& parsed, bool rel) {
 // seq_len - rows + j), the shape a chunked prompt's attention has.
 void run_attention_prefill(const arguments& parsed) {
   require_only(parsed, {"--device", "--rows", "--seq-len", "--heads", "--kv-heads", "--head-dim", "--scale",
-                        "--iterations"});
+                        "--iterations", "--kv"});
   const uint64_t ordinal = bounded(parsed, "--device", 0, std::numeric_limits<int32_t>::max());
-  const uint64_t sequence_length = bounded(parsed, "--seq-len", 1, 8192);
+  const uint64_t sequence_length = bounded(parsed, "--seq-len", 1, 131072);
   const uint64_t rows = bounded(parsed, "--rows", 1, sequence_length);
   const uint64_t heads = bounded(parsed, "--heads", 1, 128);
   const uint64_t kv_heads = bounded(parsed, "--kv-heads", 1, heads);
@@ -1518,9 +1543,10 @@ void run_attention_prefill(const arguments& parsed) {
   const float scale = parse_scale(parsed);
   const uint64_t iterations = bounded(parsed, "--iterations", 1, kMaxIterations);
   if (heads % kv_heads) fail("--heads must be divisible by --kv-heads");
+  const larch_dtype kv = parse_kv(parsed, head_dim);
   constexpr uint64_t block_tokens = 16;
   const uint64_t blocks = (sequence_length + block_tokens - 1) / block_tokens;
-  const uint64_t q_bytes = rows * heads * head_dim * 2, pool_bytes = blocks * block_tokens * kv_heads * head_dim * 2;
+  const uint64_t q_bytes = rows * heads * head_dim * 2, pool_bytes = kv_bytes(kv, blocks * block_tokens * kv_heads * head_dim);
   session run(ordinal);
   larch_buffer* q_buffer = run.allocate(q_bytes, "prefill q");
   larch_buffer* out_buffer = run.allocate(q_bytes, "prefill output");
@@ -1545,7 +1571,7 @@ void run_attention_prefill(const arguments& parsed) {
   larch_tensor start = tensor(meta_buffer, LARCH_I32, 1, {1}, {1}), lengths = start;
   lengths.offset = sizeof(int32_t);
   const larch_kv_pool pool = {key_buffer, value_buffer, static_cast<uint32_t>(blocks), static_cast<uint32_t>(block_tokens),
-                               1, static_cast<uint32_t>(kv_heads), static_cast<uint32_t>(head_dim), LARCH_F16, 0};
+                               1, static_cast<uint32_t>(kv_heads), static_cast<uint32_t>(head_dim), kv, 0};
   check(larch_attn_prefill(run.stream, &q, &pool, &block_table, &start, &lengths, scale, &out), run.device,
         "attn-prefill warmup");
   run.sync("attn-prefill warmup");
@@ -1554,9 +1580,9 @@ void run_attention_prefill(const arguments& parsed) {
       check(larch_attn_prefill(run.stream, &q, &pool, &block_table, &start, &lengths, scale, &out), run.device,
             "larch_attn_prefill");
   });
-  std::printf("mode=attn-prefill device=%llu rows=%llu seq_len=%llu heads=%llu kv_heads=%llu head_dim=%llu "
+  std::printf("mode=attn-prefill kv=%s device=%llu rows=%llu seq_len=%llu heads=%llu kv_heads=%llu head_dim=%llu "
               "iterations=%llu gpu_ns=%llu\n",
-              static_cast<unsigned long long>(ordinal), static_cast<unsigned long long>(rows),
+              kv == LARCH_Q8_0 ? "q8_0" : "f16", static_cast<unsigned long long>(ordinal), static_cast<unsigned long long>(rows),
               static_cast<unsigned long long>(sequence_length), static_cast<unsigned long long>(heads),
               static_cast<unsigned long long>(kv_heads), static_cast<unsigned long long>(head_dim),
               static_cast<unsigned long long>(iterations), static_cast<unsigned long long>(elapsed_ns));

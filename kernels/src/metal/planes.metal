@@ -15,6 +15,7 @@
 // builds instead of Splash's MoE scratch.
 // Keep the source order of float operations (a row's sum is the same at every row count): before the includes.
 #pragma clang fp reassociate(off)
+#include "args.h"
 #include "planes_formats.h"
 
 // ---- the dense column tile (linear_gguf_column.metal) ----
@@ -85,6 +86,41 @@ PL_COL(2)
 PL_COL(4)
 PL_COL(8)
 #undef PL_COL
+
+// ---- dequant of a dense planes dtype (backend.mm dequant, LARCH_METAL_DENSE_PLANES) ----
+
+// Thread (r, g) writes group g of row r of the [rows, k] planes tensor at w (its first tile) as f16 at out + r rs1,
+// each value larch_dequant's (dequant32_chunks, as the tiles stage it). Rows run along the grid's x, so a simdgroup's
+// loads of a group are one run of each region's entries. a.cols: k. Grid (rows, k / 32).
+template <class F>
+kernel void vv_pl_dequant(device const uchar *w [[buffer(0)]], device uchar *out [[buffer(1)]],
+                          constant ew_args &a [[buffer(2)]], uint2 t [[thread_position_in_grid]]) {
+  const uint r = t.x, g = t.y;
+  const ulong groups = a.cols / 32, units = groups / F::MetaGroups;
+  const ulong plane1 = PL_TILE_ROWS * groups * F::P0, meta = plane1 + PL_TILE_ROWS * groups * F::P1;
+  device const uchar *tile = w + ulong(r / PL_TILE_ROWS) * (meta + PL_TILE_ROWS * units * F::MetaBytes);
+  const ulong at = ulong(g) * PL_TILE_ROWS + r % PL_TILE_ROWS;
+  const typename F::Payload packed = F::load(tile + at * F::P0, tile + plane1 + at * F::P1);
+  const typename F::Meta hdr =
+      F::loadMeta(tile + meta + (ulong(g / F::MetaGroups) * PL_TILE_ROWS + r % PL_TILE_ROWS) * F::MetaBytes);
+  // Halves one at a time: out is only 2-byte aligned (larch.h).
+  device half *o = (device half *)(out + ulong(r) * a.rs1) + ulong(g) * 32;
+  pl::dequant32_chunks<F>(packed, hdr, ushort(g % F::MetaGroups), [&](ushort c, half4 lo, half4 hi) {
+#pragma unroll
+    for (ushort e = 0; e < 4; ++e) {
+      o[4 * c + e] = lo[e];
+      o[16 + 4 * c + e] = hi[e];
+    }
+  });
+}
+#define PL_DEQUANT(fmt, F) \
+  template [[host_name("vv_pl_dequant_" #fmt)]] kernel decltype(vv_pl_dequant<pl::F>) vv_pl_dequant<pl::F>;
+PL_DEQUANT(q3_k, FmtQ3K)
+PL_DEQUANT(q4_k, FmtQ4K)
+PL_DEQUANT(q5_k, FmtQ5K)
+PL_DEQUANT(q6_k, FmtQ6K)
+PL_DEQUANT(q8_0, FmtQ80)
+#undef PL_DEQUANT
 
 // ---- the expert passes' column path (moe_gguf.metal, moe_gguf_expert_tile.h) ----
 

@@ -908,6 +908,13 @@ static void check_spans(side& cpu, side& dut) {
         const bool graph = seqs > 1;
         // The reference ignores splits, and so does a CPU device under test.
         const bytes ref = run(cpu, causal(hd, group, start, lens, 0, false), q, k, v, table, width, rows);
+        // At splits 0 over pages that follow each other, as a draft cache's, Metal's span kernel reads several a step.
+        std::vector<int32_t> runs(table.size(), -1);
+        for (int s = 0; s < seqs; ++s)
+          std::iota(runs.begin() + s * (width + 1), runs.begin() + s * (width + 1) + width, s);
+        compare(run(cpu, causal(hd, group, start, lens, 0, false), q, k, v, runs, width, rows),
+                run(dut, causal(hd, group, start, lens, 0, false), q, k, v, runs, width, rows),
+                {hd, kv, group, lens, start, 0});
         for (uint32_t splits : {1u, 4u, 16u, 0u}) {
           if (props.backend == LARCH_BACKEND_CPU && splits != 1) break;
           const bytes got = run(dut, causal(hd, group, start, lens, splits, graph), q, k, v, table, width, rows);
@@ -1005,14 +1012,18 @@ static void check_span_windows(side& cpu, side& dut) {
             rng g(uint32_t(131 * hd + 17 * group + 7 * span + window));
             const bytes q = halves(size_t(rows * row_width), g), k = halves(size_t(blocks * 16 * 2 * kv * hd), g),
                         v = halves(k.size() / 2, g);
-            std::vector<int32_t> table(size_t(seqs * (width + 1)), -1);
+            std::vector<int32_t> table(size_t(seqs * (width + 1)), -1), runs = table;
             for (int s = 0; s < seqs; ++s) {
               std::vector<int32_t> permutation(static_cast<size_t>(blocks));
               std::iota(permutation.begin(), permutation.end(), 0);
               std::shuffle(permutation.begin(), permutation.end(), g);
               std::copy_n(permutation.begin(), width, table.begin() + s * (width + 1));
+              // Pages that follow each other, as a draft cache's: Metal's span kernel reads several a step.
+              std::iota(runs.begin() + s * (width + 1), runs.begin() + s * (width + 1) + width, s);
             }
-            for (const uint32_t splits : {0u, 4u}) {
+            for (const auto& [splits, pages] : {std::pair{0u, &table}, std::pair{4u, &table}, std::pair{0u, &runs},
+                                                std::pair{4u, &runs}}) {
+              const std::vector<int32_t>& table_for = *pages;
               shape c{hd, kv, group, lens, start, splits};
               c.q_pad = 0;
               c.span = true;
@@ -1021,16 +1032,16 @@ static void check_span_windows(side& cpu, side& dut) {
                 for (const int32_t n : lens) c.tree.insert(c.tree.end(), size_t(n), int32_t((1u << n) - 1));
               shape reference = c;
               reference.splits = 0;
-              const bytes want = run(cpu, reference, q, k, v, table, width, rows);
+              const bytes want = run(cpu, reference, q, k, v, table_for, width, rows);
               larch_status st = LARCH_OK;
               c.status = &st;
-              const bytes got = run(dut, c, q, k, v, table, width, rows);
+              const bytes got = run(dut, c, q, k, v, table_for, width, rows);
               if (st == LARCH_OK) {
                 compare(want, got, c);
               } else if (st != LARCH_ERR_UNSUPPORTED || (must && props.backend == LARCH_BACKEND_METAL) ||
                          (!window && props.backend != LARCH_BACKEND_CUDA && props.backend != LARCH_BACKEND_HIP)) {
-                std::fprintf(stderr, "attention: span hd%d gqa%d window %u mask %d splits %u returned %d\n", hd, group,
-                             window, int(all), splits, int(st));
+                std::fprintf(stderr, "attention: span hd%d gqa%d window %u mask %d splits %u pages %s returned %d\n", hd,
+                             group, window, int(all), splits, pages == &runs ? "in runs" : "shuffled", int(st));
                 std::exit(1);
               }
             }
