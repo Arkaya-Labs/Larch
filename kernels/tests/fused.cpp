@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -528,6 +529,7 @@ int main() {
     return 1;
   }
   gpu = ordinal >= 0;
+  bool cuda = false;
   if (gpu) {
     larch_device_props props{};
     if (larch_device_props_get(dev, &props) != LARCH_OK) {
@@ -536,26 +538,44 @@ int main() {
     }
     any_refusal = props.backend != LARCH_BACKEND_CUDA || props.arch_code == 86 || props.arch_code == 89;
     metal = props.backend == LARCH_BACKEND_METAL;
+    cuda = props.backend == LARCH_BACKEND_CUDA;
   }
-  for (const larch_dtype t : QUANTS)
+  // A GPU backend may lack a quant's kernels (vv_ops::no_weights: Metal has no IQ quants) and refuse its valid calls
+  // UNSUPPORTED, the fused entries' sequences included; those dtypes are not run, as in ops.cpp. CUDA has them all,
+  // so a refusal there is a failure.
+  std::vector<larch_dtype> quants, quants32;
+  for (const bool wide : {true, false})
+    for (const larch_dtype t : wide ? std::vector<larch_dtype>(std::begin(QUANTS), std::end(QUANTS))
+                                    : std::vector<larch_dtype>(std::begin(QUANTS32), std::end(QUANTS32))) {
+      if (gpu && lacks_kernels(dev, st, t)) {
+        if (cuda) {
+          std::fprintf(stderr, "fused: CUDA refused a valid %s mmvq\n", DTYPE[t]);
+          return 1;
+        }
+        if (wide) std::printf("fused: no %s on this device: NOT RUN\n", DTYPE[t]);
+        continue;
+      }
+      (wide ? quants : quants32).push_back(t);
+    }
+  for (const larch_dtype t : quants)
     for (const int64_t r : ROWS) moe_gate_up(t, t, r);
   for (const int64_t r : {int64_t(1), int64_t(3)}) moe_gate_up(LARCH_Q3_K, LARCH_Q4_K, r);
   for (const int64_t r : {int64_t(1), int64_t(3)}) moe_gate_up_padded(r);
-  for (const larch_dtype t : QUANTS)
+  for (const larch_dtype t : quants)
     for (const int64_t r : ROWS) {
       moe_down(t, -1, r);
-      for (const larch_dtype s : QUANTS) moe_down(t, s, r);
+      for (const larch_dtype s : quants) moe_down(t, s, r);
       moe_down_written(t, r);
     }
-  for (const larch_dtype t : QUANTS)
+  for (const larch_dtype t : quants)
     for (const int64_t r : ROWS) {
       gdn_in(t, LARCH_F16, r);
       gdn_in(t, t, r);
     }
   // Quant-only gdn_in takes no gemm, so every row count up to 16 runs, through mmvq's per-row routes and splits.
-  for (const larch_dtype t : QUANTS)
+  for (const larch_dtype t : quants)
     for (int64_t r = 9; r < 16; ++r) gdn_in(t, t, r);
-  for (const larch_dtype t : QUANTS)
+  for (const larch_dtype t : quants)
     for (const int64_t r : ROWS)
       for (const int gate : {0, 1, 2}) proj_add(t, gate, r);
   for (const int64_t r : ROWS)
@@ -572,14 +592,14 @@ int main() {
   for (const int64_t r : ROWS) {
     moe_in(-1, r);
     moe_in_unnormed(-1, r);
-    for (const larch_dtype s : QUANTS) {
+    for (const larch_dtype s : quants) {
       moe_in(s, r);
       moe_in_unnormed(s, r);
     }
   }
   // Edge shapes: k = 288 (a whole number of 32-weight blocks, not of 256) with 64 experts and top-8 routing ...
   D = 288, EF = 96, SF = 96, EXPERTS = 64, SLOTS = 8;
-  for (const larch_dtype t : QUANTS32)
+  for (const larch_dtype t : quants32)
     for (const int64_t r : {int64_t(1), int64_t(3), int64_t(8)}) {
       moe_gate_up(t, t, r);
       moe_down(t, -1, r);
@@ -591,10 +611,10 @@ int main() {
     }
   // ... an odd N: 255 expert columns for gate and up, 255 output rows for proj_add ...
   D = 512, EF = 255, SF = 256, EXPERTS = 8, SLOTS = 4;
-  for (const larch_dtype t : QUANTS)
+  for (const larch_dtype t : quants)
     for (const int64_t r : {int64_t(1), int64_t(3)}) moe_gate_up(t, t, r);
   D = 255, EF = 256;
-  for (const larch_dtype t : QUANTS)
+  for (const larch_dtype t : quants)
     for (const int64_t r : {int64_t(1), int64_t(3)}) proj_add(t, 1, r);
   // ... and head dims that are not powers of two.
   for (const int64_t hd : {80, 96})
