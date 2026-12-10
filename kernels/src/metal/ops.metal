@@ -1485,7 +1485,7 @@ static void gemv_mx_tile(bytes_in a, bytes_in b, bytes_in bias, device uchar* c,
 /// gemm on Splash's float tile (args.h GEMV_MX_*). Grid (ceil(n / 8), ceil(m / GEMV_MX_TILE)), 32 GEMV_MX_SG threads.
 kernel void vv_gemv_mx(bytes_in a [[buffer(0)]], bytes_in b [[buffer(1)]], bytes_in bias [[buffer(2)]],
                        device uchar* c [[buffer(3)]], constant mm_args& p [[buffer(4)]],
-                       uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                       uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
                        ushort lane [[thread_index_in_simdgroup]]) {
   threadgroup float2 parts[GEMV_MX_SG * GEMV_MX_FRAGS * 32];
   gemv_mx_tile(a, b, bias, c, p, tg.x, tg.y, sg, lane, parts);
@@ -1498,7 +1498,7 @@ kernel void vv_proj_mx(bytes_in x [[buffer(0)]], bytes_in w0 [[buffer(1)]], byte
                        bytes_in w2 [[buffer(3)]], bytes_in w3 [[buffer(4)]], bytes_in up [[buffer(5)]],
                        device uchar* o0 [[buffer(6)]], device uchar* o1 [[buffer(7)]], device uchar* o2 [[buffer(8)]],
                        device uchar* o3 [[buffer(9)]], constant proj_args& a [[buffer(10)]],
-                       uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                       uint tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
                        ushort lane [[thread_index_in_simdgroup]]) {
   threadgroup float2 parts[GEMV_MX_SG * GEMV_MX_FRAGS * 32];
   uint s = 0;
