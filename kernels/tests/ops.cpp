@@ -1656,6 +1656,13 @@ struct gdn_case {
   }
 };
 
+// The snapshot slots of a call of `rows` rows: -1 but at each (row, slot) of `at`.
+static std::vector<int32_t> snaps_at(int64_t rows, std::initializer_list<std::pair<int64_t, int32_t>> at) {
+  std::vector<int32_t> snaps(size_t(rows), -1);
+  for (const auto& [row, slot] : at) snaps[size_t(row)] = slot;
+  return snaps;
+}
+
 static void gdn() {
   const gdn_case cases[] = {
       {2, 4, 32, 4, 8, {1}, {5}, {}},                    // a decode row
@@ -1667,6 +1674,11 @@ static void gdn() {
       {2, 4, 32, 4, 8, {5, 0, 9}, {3, 1, 7}, {}, 1},  // padded rows
       {16, 32, 128, 4, 2, {1}, {1}, {}},                 // Qwen3.5-35B-A3B's layer at decode
       {16, 32, 128, 4, 2, {40}, {0}, {}},                // and at a prefill chunk
+      // A turn's prompt chunk leaving its history end's state in a slot (LARCH_SNAPSHOT_IN_STEP): the 35B's layer past
+      // the few-row kernels (Metal's vv_gdn_scan128, or vv_gdn_chunk128 under LARCH_METAL_GDN_SCAN=0), snapshots at
+      // the end of a 16-row scan block, inside the next and in the last, then two sequences, one at its last row.
+      {16, 32, 128, 4, 4, {40}, {0}, snaps_at(40, {{15, 1}, {17, 2}, {35, 3}})},
+      {16, 32, 128, 4, 4, {33, 40}, {0, 1}, snaps_at(73, {{20, 2}, {72, 3}})},
       // A check step's few rows a sequence (Metal's vv_gdn_few) at head_dim 128: a sequence past one chunk of the
       // kernel's rows, an empty one, and snapshots at a first row, in a later chunk and mid-sequence.
       {2, 4, 128, 4, 6, {20, 0, 3}, {1, 3, 0}, {2, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 4,
