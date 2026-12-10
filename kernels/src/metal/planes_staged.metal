@@ -798,7 +798,8 @@ kernel void vv_mx(device const uchar *w [[buffer(0)]], device half *x [[buffer(1
       const uint e = tid + o * MX_SG * 32, r = e / MX_COLS, c = e % MX_COLS, cn = column0 + c;
       if (r >= live_f || cn >= n) continue;
       float total = 0.0f;
-      // RACE TEST X4 (not for merge): its own partition read back from parts too, no thread-private sums.
+      // Every partition's sums, this one's included, read back from parts in partition order: no thread-private
+      // copy of its own (Splash's split_sum keeps one), the form the split_repeat runs passed.
       for (uint p = 0; p < splits; ++p) total += parts[(ulong(p) * m + r0 + r) * n + cn];
       pl_mx_store(out, a.mm, bias, r0 + r, cn, total);
     }
