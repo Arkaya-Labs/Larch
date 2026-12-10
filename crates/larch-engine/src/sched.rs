@@ -2053,7 +2053,8 @@ impl Scheduler {
 
     /// Explicit startup retention budget, bounded physically and on the CPU.
     pub(crate) fn configure_prefix_cache(&mut self, capacity: usize) {
-        self.prefix.configure(&mut self.blocks, capacity);
+        self.prefix
+            .configure(&mut self.blocks, capacity, self.kv_spill_bytes);
     }
 
     pub(crate) fn invalidate_prefix_cache(&mut self) {

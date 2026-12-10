@@ -13,22 +13,34 @@ use crate::sched::{BLOCK_TOKENS, Blocks, Namespace};
 /// with fixed-size keys/values, <= 8192 entries each; no full prompts or unbounded owner lists.
 const MAX_ENTRIES: usize = 8192;
 
-/// Bytes the checkpoints may hold, in host memory or in their files, least recently used evicted
-/// first.
+/// Bytes the checkpoints may hold in host memory, least recently used evicted first.
 // ponytail: fixed 2 GiB (about 32 checkpoints of the hybrid MoE target), the figure a reload's
-// carry holds; size it from free host memory (or, in files, from the disk) if a bench shows
-// checkpoints evicted under it.
+// carry holds; size it from free host memory if a bench shows checkpoints evicted under it.
 const CHECKPOINT_BYTES: usize = 2 << 30;
 
-/// [`CHECKPOINT_BYTES`], or `LARCH_CHECKPOINT_MIB` MiB where that is set to a number: measuring
-/// only, for the 8-chat runs on the 24 GB M5 that swap beside 2 GiB of checkpoints (G8, 9 Dec).
-fn checkpoint_bytes() -> usize {
-    static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *BYTES.get_or_init(|| {
-        (std::env::var("LARCH_CHECKPOINT_MIB").ok())
-            .and_then(|v| v.parse::<usize>().ok())
-            .map_or(CHECKPOINT_BYTES, |mib| mib.saturating_mul(1 << 20))
-    })
+/// Bytes the checkpoints may hold where they go to files ([`Checkpoint::File`]), at most the
+/// engine's disk quota ([`crate::EngineOptions::kv_spill_bytes`]). At 16 conversations on the 24 GB
+/// M5 (q36, SSD expert store, 10 Dec 2026), 2 GiB kept 41% of the prompt tokens and 8 GiB 76%
+/// (Splash: 75%), 69.2 against 84.8 tok/s; the files took up to 8 GB of disk while they lived.
+// ponytail: fixed 8 GiB; size it from the workload if a bench shows checkpoints evicted under it.
+const FILE_CHECKPOINT_BYTES: usize = 8 << 30;
+
+/// The checkpoints' budget: [`FILE_CHECKPOINT_BYTES`] within the disk quota `spill` where they go
+/// to files (never under [`CHECKPOINT_BYTES`]), else [`CHECKPOINT_BYTES`]; or `LARCH_CHECKPOINT_MIB`
+/// MiB where that is set to a number (measuring only).
+fn checkpoint_bytes(spill: usize) -> usize {
+    let asked = (std::env::var("LARCH_CHECKPOINT_MIB").ok())
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|mib| mib.saturating_mul(1 << 20));
+    asked.unwrap_or_else(|| budget_for(spill, checkpoint_files()))
+}
+
+/// [`checkpoint_bytes`] without the environment: `files` where checkpoints may go to files.
+fn budget_for(spill: usize, files: bool) -> usize {
+    match files && spill > 0 {
+        true => FILE_CHECKPOINT_BYTES.min(spill).max(CHECKPOINT_BYTES),
+        false => CHECKPOINT_BYTES,
+    }
 }
 
 /// A checkpoint's bytes: in host memory, or in an unnamed file of their own where the engine may
@@ -149,7 +161,9 @@ pub(crate) struct PrefixCache {
 }
 
 impl PrefixCache {
-    pub(crate) fn configure(&mut self, blocks: &mut Blocks, capacity: usize) {
+    /// `spill`: the engine's disk quota ([`crate::EngineOptions::kv_spill_bytes`]), which sizes
+    /// the checkpoints' budget where they go to files.
+    pub(crate) fn configure(&mut self, blocks: &mut Blocks, capacity: usize, spill: usize) {
         self.clear(blocks);
         self.index = HashMap::new();
         self.entries = HashMap::new();
@@ -160,7 +174,7 @@ impl PrefixCache {
         // 34k, short of its checkpoints, so a second question read all of it again (m13: 102 s,
         // against 2.7 s for a 24k document, 6 Dec).
         self.capacity = capacity.min(blocks.total()).min(MAX_ENTRIES);
-        self.state_budget = checkpoint_bytes();
+        self.state_budget = checkpoint_bytes(spill);
         self.turn_blocks = TURN_BLOCKS;
     }
 
@@ -720,5 +734,21 @@ impl PrefixCache {
             );
             parent = Some(block);
         }
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::{CHECKPOINT_BYTES, FILE_CHECKPOINT_BYTES, budget_for};
+
+    /// Checkpoints in files get 8 GiB within the disk quota, never under the host-memory 2 GiB;
+    /// in host memory, or with no quota (no files), they keep 2 GiB.
+    #[test]
+    fn file_checkpoints_get_the_larger_budget_within_the_quota() {
+        assert_eq!(budget_for(32 << 30, true), FILE_CHECKPOINT_BYTES);
+        assert_eq!(budget_for(5 << 30, true), 5 << 30);
+        assert_eq!(budget_for(1 << 30, true), CHECKPOINT_BYTES);
+        assert_eq!(budget_for(32 << 30, false), CHECKPOINT_BYTES);
+        assert_eq!(budget_for(0, true), CHECKPOINT_BYTES);
     }
 }
