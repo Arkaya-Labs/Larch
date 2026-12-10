@@ -56,6 +56,9 @@ struct kernels {
   // - 1]: mmvq at 3 to 16 rows and quant_gemm to MX_MAX_ROWS, Q3_K to Q8_0 on macOS 26.4 and Apple GPU family 10; nil
   // elsewhere or with the switch at 0
   id<MTLComputePipelineState> mmvq_mx[MX_GROUP_ROWS / MX_ROWS][DTYPES];
+  // The same tiles on padded x (LARCH_METAL_MX_PAD: vv_nat_mxp*, vv_pl_mxp*), [fragments - 1]; nil with the switch at
+  // 0 or where the unpadded one is nil
+  id<MTLComputePipelineState> mmvq_mxp[MX_GROUP_ROWS / MX_ROWS][DTYPES], pl_mxp[MX_GROUP_ROWS / MX_ROWS][DTYPES];
   // LARCH_METAL_DENSE_PLANES's kernels for the dense planes dtypes (LARCH_PL_*), by the GGUF format each holds
   // (pl_native_of): Splash's matrix tile [fragments - 1] (vv_pl_mx16 to vv_pl_mx64) and prefill tile (vv_pl_pf), both
   // in larch_mpp, dequant (vv_pl_dequant), and the column tile at 1 and 2 rows (vv_pl_col_r1, _r2, every format), all
@@ -252,13 +255,18 @@ struct kernels {
 //   dense weights native. q36 4 chats (M5, 9 Dec, back to back): 114.4 against 111.6 tok/s; 1 chat even. Not
 //   row-invariant across the column and matrix tiles (fast checks): exact checks keep them native, as
 //   LARCH_METAL_EXPERT_PLANES's experts.
+// LARCH_METAL_MX_PAD (default 1): a matrix tile call (vv_nat_mx*, vv_pl_mx*) whose x buffer holds every row of each
+//   fragment it runs (16 a fragment, past the call's live rows) takes the padded kernels (vv_nat_mxp*, vv_pl_mxp*),
+//   which read x as Splash's matrix_sums does, through tensors of static extents with no bounds to check; the rows past
+//   the live ones are read but never stored. 0 keeps the kernels that bound each fragment to its live rows, for A/B
+//   timing. A check step's dense projections run 12 live rows of 16 at 4 chats.
 struct feed {
   bool concurrent = true, commit = true, profile = false, simd_kernels = true, moe_prefetch = true, gdn_wide = true,
        moe_narrow = true, gdn_chunk = true, gdn_few = true, attn_nax = true, attn_nax_hm = false, moe_nax = true,
        verify_one_row = false, row_share = false, expert_planes = true, profile_log = false, span_attn = true,
        dense_splash = true, fused_proj_add = true, fused_gdn = true, fused_moe_in = true, fused_gdn_in = true,
        quant_gemm = true, prefill_tile = false, gdn_scan = true, lazy_reads = true, gdn_conv_rows = false,
-       dense_planes = true, sp_top16 = true, span_wide = true;
+       dense_planes = true, sp_top16 = true, span_wide = true, mx_pad = true;
   uint32_t moe_staged_rows = 0, span_splits = 0, pl_tile_rows = 0, span_split_blocks = ATTN_SPAN_SPLIT_BLOCKS;
 };
 static constexpr uint32_t first_commit = 32, commit_every = 128;
@@ -372,7 +380,8 @@ static larch_status read_feed(feed* f) {
                                  std::pair{"LARCH_METAL_GDN_CONV_ROWS", &f->gdn_conv_rows},
                                  std::pair{"LARCH_METAL_DENSE_PLANES", &f->dense_planes},
                                  std::pair{"LARCH_METAL_SP_TOP16", &f->sp_top16},
-                                 std::pair{"LARCH_METAL_SPAN_WIDE", &f->span_wide}}) {
+                                 std::pair{"LARCH_METAL_SPAN_WIDE", &f->span_wide},
+                                 std::pair{"LARCH_METAL_MX_PAD", &f->mx_pad}}) {
     const char* c = std::getenv(name);
     if (c && std::strcmp(c, "0") && std::strcmp(c, "1"))
       return vv_fail(LARCH_ERR_INVALID_ARG, std::string(name) + " must be 0 or 1");
@@ -820,12 +829,18 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
         from = [dev newLibraryWithData:mpp error:nil];
         if (from && fed.dense_splash)  // nil keeps mmvq's other kernels for that format, and quant_gemm refuses it
           for (const larch_dtype t : {LARCH_Q3_K, LARCH_Q4_K, LARCH_Q5_K, LARCH_Q6_K, LARCH_Q8_0})
-            for (int f = 0; f < MX_GROUP_ROWS / MX_ROWS; ++f)
-              k.mmvq_mx[f][t] = opt("vv_nat_mx" + std::to_string(MX_ROWS * (f + 1)) + "_" + dtype_name[t], 32 * MX_SG);
+            for (int f = 0; f < MX_GROUP_ROWS / MX_ROWS; ++f) {
+              const std::string r = std::to_string(MX_ROWS * (f + 1)) + "_" + dtype_name[t];
+              k.mmvq_mx[f][t] = opt("vv_nat_mx" + r, 32 * MX_SG);
+              if (fed.mx_pad && k.mmvq_mx[f][t]) k.mmvq_mxp[f][t] = opt("vv_nat_mxp" + r, 32 * MX_SG);
+            }
         if (from && fed.dense_planes)
           for (const larch_dtype t : {LARCH_Q3_K, LARCH_Q4_K, LARCH_Q5_K, LARCH_Q6_K, LARCH_Q8_0}) {
-            for (int f = 0; f < MX_GROUP_ROWS / MX_ROWS; ++f)
-              k.pl_mx[f][t] = opt("vv_pl_mx" + std::to_string(MX_ROWS * (f + 1)) + "_" + dtype_name[t], 32 * MX_SG);
+            for (int f = 0; f < MX_GROUP_ROWS / MX_ROWS; ++f) {
+              const std::string r = std::to_string(MX_ROWS * (f + 1)) + "_" + dtype_name[t];
+              k.pl_mx[f][t] = opt("vv_pl_mx" + r, 32 * MX_SG);
+              if (fed.mx_pad && k.pl_mx[f][t]) k.pl_mxp[f][t] = opt("vv_pl_mxp" + r, 32 * MX_SG);
+            }
             k.pl_pf[t] = opt(std::string("vv_pl_pf_") + dtype_name[t], 32 * PF_SG);
           }
         if (from && (fed.moe_staged_rows || fed.expert_planes)) {
@@ -869,6 +884,8 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
     }
     if (!dense_planes) {  // all or none
       for (auto& row : k.pl_mx)
+        for (auto& p : row) p = nil;
+      for (auto& row : k.pl_mxp)
         for (auto& p : row) p = nil;
       for (const larch_dtype t : {LARCH_Q3_K, LARCH_Q4_K, LARCH_Q5_K, LARCH_Q6_K, LARCH_Q8_0})
         k.pl_pf[t] = k.pl_dequant[t] = nil;
@@ -1723,6 +1740,13 @@ static bool mmvq_mx(mtl_stream* s, const view& w, const view& x, const view& b, 
   const id<MTLComputePipelineState> tile = planes ? s->dev->k.pl_mx[fragments - 1][pl_native_of(w.dtype)]
                                                   : s->dev->k.mmvq_mx[fragments - 1][w.dtype];
   if (!tile) return false;
+  // LARCH_METAL_MX_PAD: the padded kernels read every row of each row group's fragments (row group z from row z
+  // fragments MX_ROWS), past x's live rows, so the bytes x's buffer was made with must hold them all (not its length,
+  // which whole pages round up: a call whose x ends its buffer keeps the bounded kernels, as their tests have it).
+  const id<MTLComputePipelineState> padded = planes ? s->dev->k.pl_mxp[fragments - 1][pl_native_of(w.dtype)]
+                                                    : s->dev->k.mmvq_mxp[fragments - 1][w.dtype];
+  const uint64_t read_rows = uint64_t(row_groups * fragments * MX_ROWS);
+  const bool pad = padded && x.off + (read_rows - 1) * x.rs + uint64_t(w.cols) * 2 <= x.b->bytes;
   const cpu::type_info q = cpu::info(w.dtype);
   const uint32_t n = u32(w.rows), k = u32(w.cols), bits16 = uint32_t(q.bytes * 128 / q.block);
   const uint32_t splits = mx_splits(n, k, bits16, core_count(s, tile));
@@ -1732,8 +1756,8 @@ static bool mmvq_mx(mtl_stream* s, const view& w, const view& x, const view& b, 
                   splits,
                   0};
   const auto [parts, counters] = split_scratch(s, w, splits, x.rows, n, tiles * uint64_t(row_groups));
-  groups(s, tile, {input(w), input(x), input_or(b, input(arg{w.b->buf, 0})), at(o), parts, counters}, a,
-         int64_t(tiles), 32 * MX_SG, splits, row_groups);
+  groups(s, pad ? padded : tile, {input(w), input(x), input_or(b, input(arg{w.b->buf, 0})), at(o), parts, counters},
+         a, int64_t(tiles), 32 * MX_SG, splits, row_groups);
   return true;
 }
 

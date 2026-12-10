@@ -1,6 +1,7 @@
 // Dense projections on planes dtypes (LARCH_PL_*, LARCH_METAL_DENSE_PLANES=1) on GPU 0 against the CPU reference on the
 // GGUF rows they were repacked from (larch_planes_repack of random valid blocks): mmvq at 1, 2, 3, 8 and 16 rows (the
-// column tile at 1 and 2, the matrix tile past them) with f16 out, and f32 out with a bias; quant_gemm at 3, 17, 33 and
+// column tile at 1 and 2, the matrix tile past them) with f16 out, and f32 out with a bias, the matrix tile's again
+// on x in a buffer of 16 rows whose rows past the live ones hold NaN (its padded kernels); quant_gemm at 3, 17, 33 and
 // 128 rows (the matrix tile), f16 and f32 out; dequant read back (vv_pl_dequant); and dequant + gemm (a deferred
 // dequant's gemm, the prefill tile) at 17, 130 and 300 rows with alpha, beta and a bias, f16 and f32 out; a chain
 // of two dequants into one scratch, each with its gemm, the second w smaller (scratch and both outputs); for Q3_K,
@@ -217,6 +218,18 @@ int main() {
                                const larch_tensor& c) { return larch_mmvq(d.s, &w, &x, b, &c); };
           both("mmvq " + name + " " + std::to_string(rows) + (f32 ? " rows, f32 + bias" : " rows, f16"), in, rows,
                n, k, ot, wnb, wpb, q, mmvq, mmvq, f32 ? 1e-3 : 2e-3, 1e-3);
+          // Again with x's rows in a buffer of 16 whose rows past them hold f16 NaN (0x7e00): the matrix tile's
+          // padded kernels (LARCH_METAL_MX_PAD) read all 16, and no live row's sum may take any of them.
+          if (rows < 3) continue;
+          inputs padded = in;
+          padded.x.resize(size_t(16 * k) * 2);
+          for (size_t at = size_t(rows * k) * 2; at < padded.x.size(); at += 2) {
+            padded.x[at] = 0x00;
+            padded.x[at + 1] = 0x7e;
+          }
+          both("mmvq " + name + " " + std::to_string(rows) + (f32 ? " rows, f32 + bias" : " rows, f16") +
+                   ", padded x",
+               padded, rows, n, k, ot, wnb, wpb, q, mmvq, mmvq, f32 ? 1e-3 : 2e-3, 1e-3);
         }
 
       // quant_gemm against the CPU's dequant + gemm.

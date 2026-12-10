@@ -604,7 +604,9 @@ static void mmvq_rows() {
 // and Apple GPU family 10, else today's kernels run these): every format it takes, Q8_0 beside mmvq_rows' K-quants, a
 // ragged last column tile (n 67), at k 256 (a group a simdgroup) and k 2048, which args.h's mx_splits splits along K
 // at n 67 (the last partition's reduce). x's rows are 16 bytes longer than dense: the tile takes 16-byte rows only
-// (with 5 elements, as before 9 Dec, every case here ran mmvq's other kernels).
+// (with 5 elements, as before 9 Dec, every case here ran mmvq's other kernels). Each case runs again on an x of `rows`
+// rows in a buffer of 16 (LARCH_METAL_MX_PAD's padded kernels, which read all 16) whose rows past them hold f16 NaN:
+// no live row's sum may take any of them.
 static void mmvq_matrix() {
   constexpr int64_t n = 67;
   const std::pair<larch_dtype, const char*> formats[] = {
@@ -622,6 +624,19 @@ static void mmvq_matrix() {
           return larch_mmvq(sides[i].s, &w.t[i], &x.t[i], rows == 3 ? nullptr : &bias.t[i], &out.t[i]);
         });
         same(name, out, out_type == LARCH_F16 ? 2e-3 : 1e-3, 1e-3);
+        host padded = make(LARCH_F16, {16, k}, 8);
+        std::memcpy(padded.data.data(), x.h.data.data(), x.h.data.size());
+        for (size_t at = x.h.data.size(); at + 1 < padded.data.size(); at += 2) {
+          padded.data[at] = 0x00;  // f16 NaN, 0x7e00
+          padded.data[at + 1] = 0x7e;
+        }
+        both xp = up(padded);
+        for (larch_tensor& t : xp.t) t.shape[0] = rows;
+        const both outp = up(make(out_type, {rows, n}, 7));
+        run(name + ", padded x", [&](int i) {
+          return larch_mmvq(sides[i].s, &w.t[i], &xp.t[i], rows == 3 ? nullptr : &bias.t[i], &outp.t[i]);
+        });
+        same(name + ", padded x", outp, out_type == LARCH_F16 ? 2e-3 : 1e-3, 1e-3);
       }
     }
   }

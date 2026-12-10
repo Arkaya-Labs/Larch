@@ -702,7 +702,12 @@ inline bool pl_mx_last(device atomic_uint *counter, uint splits, uint tid, threa
 /// matrix_sums, its _m16 to _m64 pipelines). Split, each partition stores its f32 sums to parts [splits, m, n] and the
 /// last to arrive (counters[z * tiles + t], zero between calls) adds them in partition order. A row's sum depends on
 /// its own x and the shape alone, never on the other rows. Src reads w (MxNative or MxPlanes).
-template <class Src, ushort Fragments>
+/// Padded (vv_*_mxp*, LARCH_METAL_MX_PAD): x's buffer holds every row of each fragment with live rows (MX_ROWS of
+/// them), so its 16-input steps are tensors of static extents with no bounds to check, as Splash's matrix_sums reads
+/// them (it pads its input to whole fragments; reading live rows alone was among the forms it measured 10-39% slower,
+/// gguf_matrix_tile.h). The rows past the live ones are whatever the buffer holds there: their sums, never stored,
+/// meet no live row's. Else x is read through a tensor of each fragment's live rows, which MPP bounds.
+template <class Src, ushort Fragments, bool Padded>
 kernel void vv_mx(device const uchar *w [[buffer(0)]], device half *x [[buffer(1)]],
                   device const uchar *bias [[buffer(2)]], device uchar *out [[buffer(3)]],
                   device coherent(device) float *parts [[buffer(4)]], device atomic_uint *counters [[buffer(5)]],
@@ -715,7 +720,9 @@ kernel void vv_mx(device const uchar *w [[buffer(0)]], device half *x [[buffer(1
   const uint live = min(m - row0, group_rows);
   const uint begin = split * groups / splits, end = (split + 1) * groups / splits;
   const int x_ld = int(a.mm.a_rs / 2);
-  typedef tensor<device half, dextents<int, 2>, tensor_inline> x_t;
+  typedef tensor<device half, typename conditional<Padded, extents<int, 16, MX_ROWS>, dextents<int, 2>>::type,
+                 tensor_inline>
+      x_t;
   constexpr auto descriptor =
       matmul2d_descriptor(MX_ROWS, MX_COLS, 16, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<descriptor, execution_simdgroups<1>> op;
@@ -758,10 +765,17 @@ kernel void vv_mx(device const uchar *w [[buffer(0)]], device half *x [[buffer(1
       const uint r = rows_of(f);
       if (!r) return;
       device half *xf = x + ulong(row0 + f * MX_ROWS) * uint(x_ld) + g * 32;
-      x_t x0(xf, dextents<int, 2>(16, int(r)), array<int, 2>({1, x_ld}));
-      x_t x1(xf + 16, dextents<int, 2>(16, int(r)), array<int, 2>({1, x_ld}));
-      op.run(x0, first, sums);
-      op.run(x1, second, sums);
+      if constexpr (Padded) {
+        x_t x0(xf, extents<int, 16, MX_ROWS>(), array<int, 2>({1, x_ld}));
+        x_t x1(xf + 16, extents<int, 16, MX_ROWS>(), array<int, 2>({1, x_ld}));
+        op.run(x0, first, sums);
+        op.run(x1, second, sums);
+      } else {
+        x_t x0(xf, dextents<int, 2>(16, int(r)), array<int, 2>({1, x_ld}));
+        x_t x1(xf + 16, dextents<int, 2>(16, int(r)), array<int, 2>({1, x_ld}));
+        op.run(x0, first, sums);
+        op.run(x1, second, sums);
+      }
     });
   }
   // Fragment by fragment, the simdgroups' sums meet in threadgroup memory; each thread folds two outputs of each in
@@ -808,10 +822,14 @@ kernel void vv_mx(device const uchar *w [[buffer(0)]], device half *x [[buffer(1
 }
 
 #define PL_MX(fmt, F, R, Fr)                                                                                     \
-  template [[host_name("vv_nat_mx" #R "_" #fmt)]] kernel decltype(vv_mx<MxNative<pl::F>, Fr>)                    \
-      vv_mx<MxNative<pl::F>, Fr>;                                                                                  \
-  template [[host_name("vv_pl_mx" #R "_" #fmt)]] kernel decltype(vv_mx<MxPlanes<pl::F>, Fr>)                     \
-      vv_mx<MxPlanes<pl::F>, Fr>;
+  template [[host_name("vv_nat_mx" #R "_" #fmt)]] kernel decltype(vv_mx<MxNative<pl::F>, Fr, false>)             \
+      vv_mx<MxNative<pl::F>, Fr, false>;                                                                           \
+  template [[host_name("vv_pl_mx" #R "_" #fmt)]] kernel decltype(vv_mx<MxPlanes<pl::F>, Fr, false>)              \
+      vv_mx<MxPlanes<pl::F>, Fr, false>;                                                                           \
+  template [[host_name("vv_nat_mxp" #R "_" #fmt)]] kernel decltype(vv_mx<MxNative<pl::F>, Fr, true>)             \
+      vv_mx<MxNative<pl::F>, Fr, true>;                                                                            \
+  template [[host_name("vv_pl_mxp" #R "_" #fmt)]] kernel decltype(vv_mx<MxPlanes<pl::F>, Fr, true>)              \
+      vv_mx<MxPlanes<pl::F>, Fr, true>;
 #define PL_MX_ROWS(fmt, F) PL_MX(fmt, F, 16, 1) PL_MX(fmt, F, 32, 2) PL_MX(fmt, F, 48, 3) PL_MX(fmt, F, 64, 4)
 PL_MX_ROWS(q3_k, FmtQ3K)
 PL_MX_ROWS(q4_k, FmtQ4K)
