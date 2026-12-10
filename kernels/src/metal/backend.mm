@@ -38,6 +38,15 @@ extern "C" const std::size_t larch_mpp_metallib_len;
 // Per-dtype tables run to LARCH_NVFP4; Q2_K's slot stays nil and the IQ quants have none (no_weights refuses them
 // first).
 constexpr int DTYPES = LARCH_NVFP4 + 1;
+// The matrix tile's GGUF formats in LARCH_METAL_MX_JOIN's pipeline order (planes_staged.metal's PL_MXS).
+constexpr int MXS_FORMATS = 5;
+static const larch_dtype mxs_formats[MXS_FORMATS] = {LARCH_Q3_K, LARCH_Q4_K, LARCH_Q5_K, LARCH_Q6_K, LARCH_Q8_0};
+// t's index in mxs_formats, -1 for a format the tile does not run.
+static int mxs_format(larch_dtype t) {
+  for (int i = 0; i < MXS_FORMATS; ++i)
+    if (mxs_formats[i] == t) return i;
+  return -1;
+}
 
 struct kernels {
   id<MTLComputePipelineState> embed[DTYPES], dequant[DTYPES], mmvq[DTYPES];
@@ -65,6 +74,9 @@ struct kernels {
   // three in planes.metal. All or none: nil with the switch at 0 or where larch_mpp does not load (before macOS 26.4,
   // without Apple GPU family 10 and the tensor API), and then every dense planes call is UNSUPPORTED.
   id<MTLComputePipelineState> pl_mx[MX_GROUP_ROWS / MX_ROWS][DTYPES], pl_pf[DTYPES], pl_dequant[DTYPES], pl_col[2];
+  // LARCH_METAL_MX_JOIN's tile (vv_pl_mxs_*, planes_staged.metal), [padded][f0][f1] by mxs_format, f0 <= f1: nil with
+  // the switch at 0, where the dense planes kernels are nil, and [1] where pl_mxp is
+  id<MTLComputePipelineState> pl_mxs[2][MXS_FORMATS][MXS_FORMATS];
   id<MTLComputePipelineState> gemm_q[2][2][DTYPES];  // [rows > GEMM_Q_M_SMALL][k <= n]; nil: none
   // Splash's prefill tile (staged.metal) under LARCH_METAL_PREFILL_TILE: Q3_K to Q8_0 with the tensor API, nil
   // elsewhere and by default
@@ -266,13 +278,17 @@ struct kernels {
 //   its projections on the same tile (vv_proj_mx), so each keeps its op's bytes; an f16 projection the tile does not
 //   take (wider, k off its runs) no longer joins vv_proj. Every row's sum is the same at any row count on the tile, as
 //   vv_gemv's were to 16 rows. 0 keeps vv_gemv, vv_gemv16 and the tensor tiles past 16 rows, for A/B timing.
+// LARCH_METAL_MX_JOIN (default 1): fused_gdn_in's projections on planes weights that mmvq runs on the matrix tile (3
+//   to 16 rows: a Gated DeltaNet layer's qkv and z in a check step) run in one dispatch (vv_pl_mxs_*, Splash's
+//   gguf_matrix_fused), each segment as its own call runs it, so each keeps its mmvq's bytes: 3 dispatches of 5 a
+//   layer with f16 alpha and beta, where they took 4. 0 runs each as its mmvq, for A/B timing.
 struct feed {
   bool concurrent = true, commit = true, profile = false, simd_kernels = true, moe_prefetch = true, gdn_wide = true,
        moe_narrow = true, gdn_chunk = true, gdn_few = true, attn_nax = true, attn_nax_hm = false, moe_nax = true,
        verify_one_row = false, row_share = false, expert_planes = true, profile_log = false, span_attn = true,
        dense_splash = true, fused_proj_add = true, fused_gdn = true, fused_moe_in = true, fused_gdn_in = true,
        quant_gemm = true, prefill_tile = false, gdn_scan = true, lazy_reads = true, gdn_conv_rows = false,
-       dense_planes = true, sp_top16 = true, span_wide = true, mx_pad = true, gemv_mx = true;
+       dense_planes = true, sp_top16 = true, span_wide = true, mx_pad = true, gemv_mx = true, mx_join = true;
   uint32_t moe_staged_rows = 0, span_splits = 0, pl_tile_rows = 0, span_split_blocks = ATTN_SPAN_SPLIT_BLOCKS;
 };
 static constexpr uint32_t first_commit = 32, commit_every = 128;
@@ -388,7 +404,8 @@ static larch_status read_feed(feed* f) {
                                  std::pair{"LARCH_METAL_SP_TOP16", &f->sp_top16},
                                  std::pair{"LARCH_METAL_SPAN_WIDE", &f->span_wide},
                                  std::pair{"LARCH_METAL_MX_PAD", &f->mx_pad},
-                                 std::pair{"LARCH_METAL_GEMV_MX", &f->gemv_mx}}) {
+                                 std::pair{"LARCH_METAL_GEMV_MX", &f->gemv_mx},
+                                 std::pair{"LARCH_METAL_MX_JOIN", &f->mx_join}}) {
     const char* c = std::getenv(name);
     if (c && std::strcmp(c, "0") && std::strcmp(c, "1"))
       return vv_fail(LARCH_ERR_INVALID_ARG, std::string(name) + " must be 0 or 1");
@@ -855,6 +872,13 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
             }
             k.pl_pf[t] = opt(std::string("vv_pl_pf_") + dtype_name[t], 32 * PF_SG);
           }
+        if (from && fed.dense_planes && fed.mx_join)
+          for (int i = 0; i < MXS_FORMATS; ++i)
+            for (int j = i; j < MXS_FORMATS; ++j) {
+              const std::string pair = std::string(dtype_name[mxs_formats[i]]) + "_" + dtype_name[mxs_formats[j]];
+              k.pl_mxs[0][i][j] = opt("vv_pl_mxs_" + pair, 32 * MX_SG);
+              if (fed.mx_pad && k.pl_mxs[0][i][j]) k.pl_mxs[1][i][j] = opt("vv_pl_mxsp_" + pair, 32 * MX_SG);
+            }
         if (from && (fed.moe_staged_rows || fed.expert_planes)) {
           k.moe_st_group = opt("vv_pl_moe_group", 256);  // any whole simdgroups up to 1024
           k.moe_st_gather = opt("vv_pl_moe_gather", 256);
@@ -899,6 +923,9 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
         for (auto& p : row) p = nil;
       for (auto& row : k.pl_mxp)
         for (auto& p : row) p = nil;
+      for (auto& pad : k.pl_mxs)
+        for (auto& row : pad)
+          for (auto& p : row) p = nil;
       for (const larch_dtype t : {LARCH_Q3_K, LARCH_Q4_K, LARCH_Q5_K, LARCH_Q6_K, LARCH_Q8_0})
         k.pl_pf[t] = k.pl_dequant[t] = nil;
       k.pl_col[0] = k.pl_col[1] = nil;
@@ -1718,12 +1745,13 @@ larch_status attn_full(larch_stream* vs, const larch_tensor* q, const larch_tens
 // counters (a column tile's, the matrix tile's a column tile's of each row group; zero between calls), grown on
 // demand. Unsplit, both bind the unused binding: the weight buffer from offset 0, read-only so it costs no barrier.
 // Offset 0, because validation wants typed buffer offsets aligned and w's may be 2-aligned.
-static std::pair<arg, arg> split_scratch(mtl_stream* s, const view& w, uint32_t splits, int64_t rows, uint64_t n,
-                                         uint64_t tiles) {
+// split_scratch_bytes: part_bytes of parts and counter_bytes of counters, as split_scratch sizes them for one call
+// (LARCH_METAL_MX_JOIN's dispatch: its segments' together); none (both the unused binding) where part_bytes is 0.
+static std::pair<arg, arg> split_scratch_bytes(mtl_stream* s, const view& w, uint64_t part_bytes,
+                                               uint64_t counter_bytes) {
   const arg unused = input(arg{w.b->buf, 0});
-  if (splits <= 1) return {unused, unused};
+  if (!part_bytes) return {unused, unused};
   // Work queued with an old buffer keeps it alive.
-  const uint64_t part_bytes = uint64_t(splits) * uint64_t(rows) * n * 4, counter_bytes = tiles * 4;
   if (part_bytes > s->dev->dev.maxBufferLength) throw std::bad_alloc();
   if (s->st_parts.length < part_bytes) {
     s->st_parts = [s->dev->dev newBufferWithLength:part_bytes options:MTLResourceStorageModePrivate];
@@ -1738,6 +1766,11 @@ static std::pair<arg, arg> split_scratch(mtl_stream* s, const view& w, uint32_t 
   // ponytail: one counter set a stream, so split calls run one after another; a ring of sets if a check
   // step's profile shows the barriers.
   return {arg{s->st_parts, 0, part_bytes}, arg{s->st_counters, 0, counter_bytes}};
+}
+static std::pair<arg, arg> split_scratch(mtl_stream* s, const view& w, uint32_t splits, int64_t rows, uint64_t n,
+                                         uint64_t tiles) {
+  if (splits <= 1) return split_scratch_bytes(s, w, 0, 0);
+  return split_scratch_bytes(s, w, uint64_t(splits) * uint64_t(rows) * n * 4, tiles * 4);
 }
 
 // LARCH_METAL_DENSE_SPLASH's matrix tile (vv_nat_mx16_* to vv_nat_mx64_*) at from to MX_MAX_ROWS rows, as Splash's
@@ -3241,11 +3274,75 @@ larch_status fused_moe_in(larch_stream* vs, const larch_tensor* x, const larch_t
   return silu_mul(vs, &g, &u, shared_act);
 }
 
+// LARCH_METAL_MX_JOIN: count (2 to MXS_SEGS) projections of x, each a planes w that mmvq runs on the matrix tile at
+// x's rows (pl_mmvq's mmvq_mx from 3 rows to MX_ROWS: one fragment), in one vv_pl_mxs dispatch; each segment as its
+// own call runs it (its format's tile, its K split on that tile's core count, the padded or bounded x mmvq_mx would
+// pick), so each output holds that call's bytes. False before anything is encoded where any projection would leave
+// that tile or fail its call (pl_dense_takes' and mmvq_mx's limits, a gu part), the projections hold more than two
+// formats, or a kernel is nil: the caller runs each as its mmvq.
+static bool mmvq_mx_join(mtl_stream* s, const view& x, const proj_part* parts, size_t count) {
+  const kernels& kk = s->dev->k;
+  if (!s->dev->fed.mx_join || count < 2 || count > MXS_SEGS || x.rows < 3 || x.rows > MX_ROWS || x.off % 16 ||
+      x.rs % 16)
+    return false;
+  int fmt[MXS_SEGS] = {}, lo = MXS_FORMATS, hi = -1;
+  for (size_t i = 0; i < count; ++i) {
+    const view &w = parts[i].w, &o = parts[i].o;
+    const larch_dtype native = pl_planes_of(w.dtype) != PL_FORMATS ? pl_native_of(w.dtype) : LARCH_F32;
+    fmt[i] = mxs_format(native);
+    if (fmt[i] < 0 || parts[i].up.b || w.cols != x.cols || w.rows % PL_TILE_ROWS || w.cols % 256 || w.off % 16 ||
+        w.cols < 32 * MX_SG || !kk.pl_col[0] || !kk.pl_mx[0][native] || (o.dtype != LARCH_F16 && o.dtype != LARCH_F32))
+      return false;
+    lo = std::min(lo, fmt[i]);
+    hi = std::max(hi, fmt[i]);
+  }
+  for (size_t i = 0; i < count; ++i)
+    if (fmt[i] != lo && fmt[i] != hi) return false;  // a third format
+  // mmvq_mx's padded x: every call here reads one fragment of MX_ROWS rows of the same x.
+  const bool room = x.off + uint64_t(MX_ROWS - 1) * x.rs + uint64_t(x.cols) * 2 <= x.b->bytes;
+  size_t padded = 0;
+  for (size_t i = 0; i < count; ++i) padded += kk.pl_mxp[0][mxs_formats[fmt[i]]] != nil;
+  if (room && padded && padded != count) return false;  // some calls would read padded x, some bounded
+  const bool pad = room && padded;
+  const id<MTLComputePipelineState> pso = kk.pl_mxs[pad ? 1 : 0][lo][hi];
+  if (!pso) return false;
+  mxs_args a{};
+  uint64_t first = 0, part_floats = 0, counter_words = 0;
+  uint32_t most = 1;
+  for (size_t i = 0; i < count; ++i) {
+    const view &w = parts[i].w, &o = parts[i].o;
+    const cpu::type_info q = cpu::info(w.dtype);
+    const uint32_t n = u32(w.rows), k = u32(w.cols), bits16 = uint32_t(q.bytes * 128 / q.block);
+    const uint32_t splits = mx_splits(n, k, bits16, core_count(s, kk.pl_mx[0][mxs_formats[fmt[i]]]));
+    const uint64_t tiles = (n + MX_COLS - 1) / MX_COLS;
+    mxs_seg& g = a.seg[i];
+    const uint32_t c_f32 = o.dtype == LARCH_F32 ? 1u : 0u;
+    g.a = st_args{{x.rs, w.rs, o.rs, 0, u32(x.rows), n, k, 0u, c_f32, 1.0f, 0.0f, 0}, splits, 0};
+    g.first = u32(first);
+    g.fmt = fmt[i] == lo ? 0u : 1u;
+    g.parts_at = u32(part_floats);
+    g.counters_at = u32(counter_words);
+    first += tiles;
+    if (splits > 1) part_floats += uint64_t(splits) * uint64_t(x.rows) * n, counter_words += tiles;
+    most = std::max(most, splits);
+  }
+  a.segs = u32(count);
+  if (part_floats > UINT32_MAX) return false;
+  const arg xa = input(x);
+  arg ws[MXS_SEGS] = {xa, xa, xa, xa}, os[MXS_SEGS] = {xa, xa, xa, xa};  // unused bindings read x
+  for (size_t i = 0; i < count; ++i) ws[i] = input(parts[i].w), os[i] = at(parts[i].o);
+  const auto [ps, cs] = split_scratch_bytes(s, parts[0].w, part_floats * 4, counter_words * 4);
+  groups(s, pso, {ws[0], ws[1], ws[2], ws[3], xa, os[0], os[1], os[2], os[3], ps, cs}, a, int64_t(first), 32 * MX_SG,
+         most);
+  return true;
+}
+
 // rmsnorm, then one vv_proj for the projections it gives the op's bytes (proj_takes: f16 alpha and beta to 16 rows, the
 // K-quants at 1 row), and the others (Q8_0, Q4_0, Q5_0 or NVFP4 weights, quants past 1 row) as their mmvq: 2
 // dispatches of 5 a Gated DeltaNet layer at a decode row on K-quant qkv and z with f16 or K-quant alpha and beta, 4 of
-// 5 at 2 to 16 rows with f16 alpha and beta. Fewer than two projections to join and LARCH_METAL_FUSED_GDN_IN=0 answer
-// UNSUPPORTED before anything is written, as does any refusal of the ops it runs.
+// 5 at 2 to 16 rows with f16 alpha and beta. Under LARCH_METAL_MX_JOIN those mmvq on planes weights at 3 to 16 rows
+// (a check step's qkv and z) run in one dispatch (mmvq_mx_join): 3 of 5. Fewer than two projections to join and
+// LARCH_METAL_FUSED_GDN_IN=0 answer UNSUPPORTED before anything is written, as does any refusal of the ops it runs.
 larch_status fused_gdn_in(larch_stream* vs, const larch_tensor* x, const larch_tensor* norm_w, float eps,
                           const larch_tensor* h, const larch_tensor* qkv_w, const larch_tensor* z_w,
                           const larch_tensor* alpha_w, const larch_tensor* beta_w, const larch_tensor* qkv,
@@ -3280,6 +3377,16 @@ larch_status fused_gdn_in(larch_stream* vs, const larch_tensor* x, const larch_t
   st = run("fused_gdn_in", [&] {
     if (quant) s->check = false;  // mmvq's drafter-mode mark, as the sequence's mmvq leaves it
     proj(s, view(c.norm.out), parts);
+    // LARCH_METAL_MX_JOIN: the planes projections vv_proj left, in one more dispatch where the matrix tile runs them.
+    std::vector<proj_part> rest;
+    std::vector<int> which;  // rest's projections
+    for (int i = 0; i < 4; ++i)
+      if (!joined[i] && pl_planes_of(c.proj[i].b_t.dtype) != PL_FORMATS) {
+        rest.push_back({c.proj[i].b_t, c.proj[i].c, view()});
+        which.push_back(i);
+      }
+    if (mmvq_mx_join(s, view(c.norm.out), rest.data(), rest.size()))
+      for (const int i : which) joined[i] = true;
   });
   const larch_tensor* ws[4] = {qkv_w, z_w, alpha_w, beta_w};
   const larch_tensor* os[4] = {qkv, z, alpha, beta};

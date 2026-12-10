@@ -1,7 +1,8 @@
 // The fused entries (larch.h, ABI 4) against the sequence of ops each stands for, on the same device: the outputs
 // must be the same bytes, over rows 1, 2, 3, 4, 8, 16 and 32 (16 where the sequence holds an mmvq) and every weight
-// dtype the sequence's ops take. LARCH_TEST_DEVICE picks the device as in ops.cpp: unset, GPU 0 when there is one,
-// else the CPU reference; -2 is the CPU device. A GPU may answer a fused call UNSUPPORTED (larch.h) only where it
+// dtype the sequence's ops take; gdn_in again with qkv and z on planes weights (Splash's layout for the non-expert
+// weights) where the device runs them. LARCH_TEST_DEVICE picks the device as in ops.cpp: unset, GPU 0 when there is
+// one, else the CPU reference; -2 is the CPU device. A GPU may answer a fused call UNSUPPORTED (larch.h) only where it
 // cannot reproduce the sequence's bytes, so a refusal is counted and printed for a case the caller marks `may_refuse`
 // (CUDA's by-design refusals: gate and up of different dtypes or strides, more than 8 rows where a gemm is replaced,
 // an IQ quant as a dense projection: shared expert, gdn_in, proj_add)
@@ -340,17 +341,42 @@ static void moe_in_unnormed(int shared, int64_t rows) {
   release();
 }
 
+// The planes dtype of GGUF format q (larch_planes_repack's layouts: Q3_K to Q6_K and Q8_0).
+static larch_dtype planes_of(larch_dtype q) {
+  switch (q) {
+    case LARCH_Q3_K: return LARCH_PL_Q3_K;
+    case LARCH_Q4_K: return LARCH_PL_Q4_K;
+    case LARCH_Q5_K: return LARCH_PL_Q5_K;
+    case LARCH_Q6_K: return LARCH_PL_Q6_K;
+    default: return LARCH_PL_Q8_0;
+  }
+}
+// A [rows, k] tensor of random valid q blocks repacked to q's planes dtype.
+static larch_tensor random_planes(larch_dtype q, int64_t rows, int64_t k) {
+  const bytes b = quant(q, rows, k, g);
+  bytes p(b.size());
+  if (larch_planes_repack(q, b.data(), p.data(), uint64_t(rows), uint64_t(k)) != LARCH_OK) {
+    std::fprintf(stderr, "larch_planes_repack of %s [%lld, %lld] failed\n", DTYPE[q], (long long)rows, (long long)k);
+    std::exit(1);
+  }
+  return tensor(planes_of(q), {rows, k}, p.data());
+}
+
 // Entry 4: rmsnorm, then qkv and z by mmvq and alpha and beta by mmvq (wq: alpha's dtype, beta's too unless f16) or
 // gemm (f16). wz: z's dtype where it differs from qkv's (a backend that joins the projections in one kernel runs
-// each in its own format).
-static void gdn_in(larch_dtype wq, larch_dtype wa, int64_t rows, int wz_or_same = -1) {
+// each in its own format). planes: qkv and z on their formats' planes dtypes and alpha and beta f16 (wa) (Metal's
+// dense planes kernels: mmvq's matrix tile from 3 rows, which LARCH_METAL_MX_JOIN runs for both in one dispatch);
+// Metal may not refuse these.
+static void gdn_in(larch_dtype wq, larch_dtype wa, int64_t rows, int wz_or_same = -1, bool planes = false) {
   const larch_dtype wzt = wz_or_same < 0 ? wq : larch_dtype(wz_or_same);
-  const std::string name = std::string("gdn_in ") + DTYPE[wq] + (wzt != wq ? std::string(", z ") + DTYPE[wzt] : "") +
-                           "/" + DTYPE[wa] + " rows " + std::to_string(rows);
+  const std::string name = std::string(planes ? "gdn_in planes " : "gdn_in ") + DTYPE[wq] +
+                           (wzt != wq ? std::string(", z ") + DTYPE[wzt] : "") + "/" + DTYPE[wa] + " rows " +
+                           std::to_string(rows) + " k " + std::to_string(D);
   constexpr int64_t CH = 768, VD = 256, VH = 8;
   const larch_tensor x = random(LARCH_F32, {rows, D}), nw = random(LARCH_F32, {D});
-  const larch_tensor wqkv = random(wq, {CH, D}), wz = random(wzt, {VD, D}), wal = random(wa, {VH, D}),
-                      wbe = random(wa == LARCH_F16 ? wq : wa, {VH, D});
+  const larch_tensor wqkv = planes ? random_planes(wq, CH, D) : random(wq, {CH, D}),
+                     wz = planes ? random_planes(wzt, VD, D) : random(wzt, {VD, D}), wal = random(wa, {VH, D}),
+                     wbe = random(wa == LARCH_F16 && !planes ? wq : wa, {VH, D});
   const auto outs = [&] {
     return std::vector<larch_tensor>{tensor(LARCH_F16, {rows, D}), tensor(LARCH_F16, {rows, CH}),
                                       tensor(LARCH_F16, {rows, VD}), tensor(LARCH_F32, {rows, VH}),
@@ -372,6 +398,8 @@ static void gdn_in(larch_dtype wq, larch_dtype wa, int64_t rows, int wz_or_same 
     us = ws[i]->dtype == LARCH_F16 ? larch_gemm(st, &want[0], ws[i], nullptr, &want[1 + i], 1, 0)
                                     : larch_mmvq(st, ws[i], &want[0], nullptr, &want[1 + i]);
   const larch_status f = fused();
+  CHECK(!planes || !metal || f == LARCH_OK, "%s: Metal must run planes qkv and z, not refuse them (%d)", name.c_str(),
+        int(f));
   judge(name, f, us, concat({&want[0], &want[1], &want[2], &want[3], &want[4]}),
         concat({&got[0], &got[1], &got[2], &got[3], &got[4]}),
         (wa == LARCH_F16 && rows > 8) || iq(wq) || iq(wa));  // alpha's gemm
@@ -574,6 +602,28 @@ int main() {
     gdn_in(LARCH_Q3_K, LARCH_F16, r, LARCH_Q4_K);
     gdn_in(LARCH_Q6_K, LARCH_Q5_K, r, LARCH_Q4_K);
     gdn_in(LARCH_Q4_K, LARCH_F16, r, LARCH_Q8_0);
+  }
+  // qkv and z on planes weights with f16 alpha and beta (a q36 check step's Gated DeltaNet layer: Q5_K qkv, Q3_K z),
+  // where the device runs an mmvq of them: one format, two in either order, at k 512 (no K split) and 2048 (on a
+  // 10-core M5, z's 8 column tiles split K and qkv's 24 do not).
+  {
+    const larch_tensor w = random_planes(LARCH_Q4_K, 64, 256), x = random(LARCH_F16, {3, 256}),
+                       o = tensor(LARCH_F16, {3, 64});
+    const larch_status probe = larch_mmvq(st, &w, &x, nullptr, &o);
+    release();
+    if (probe != LARCH_OK) {
+      std::printf("gdn_in planes: skipped, an mmvq of planes weights answers %d\n", int(probe));
+    } else {
+      for (const int64_t k : {int64_t(512), int64_t(2048)}) {
+        D = k;
+        for (const int64_t r : {1, 2, 3, 8, 12, 16}) {
+          gdn_in(LARCH_Q5_K, LARCH_F16, r, LARCH_Q3_K, true);
+          gdn_in(LARCH_Q6_K, LARCH_F16, r, LARCH_Q8_0, true);
+          gdn_in(LARCH_Q4_K, LARCH_F16, r, -1, true);
+        }
+      }
+      D = 512;
+    }
   }
   for (const larch_dtype t : QUANTS)
     for (const int64_t r : ROWS)

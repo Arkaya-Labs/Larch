@@ -707,13 +707,12 @@ inline bool pl_mx_last(device atomic_uint *counter, uint splits, uint tid, threa
 /// them (it pads its input to whole fragments; reading live rows alone was among the forms it measured 10-39% slower,
 /// gguf_matrix_tile.h). The rows past the live ones are whatever the buffer holds there: their sums, never stored,
 /// meet no live row's. Else x is read through a tensor of each fragment's live rows, which MPP bounds.
+/// mx_tile is threadgroup tg's work, vv_mx's and each segment's of vv_pl_mxs (fold: the threadgroup's
+/// [MX_SG][MX_ROWS][MX_COLS] floats).
 template <class Src, ushort Fragments, bool Padded>
-kernel void vv_mx(device const uchar *w [[buffer(0)]], device half *x [[buffer(1)]],
-                  device const uchar *bias [[buffer(2)]], device uchar *out [[buffer(3)]],
-                  device coherent(device) float *parts [[buffer(4)]], device atomic_uint *counters [[buffer(5)]],
-                  constant st_args &a [[buffer(6)]], uint3 tg [[threadgroup_position_in_grid]],
-                  ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
-  threadgroup float fold[MX_SG][MX_ROWS][MX_COLS];
+inline void mx_tile(device const uchar *w, device half *x, device const uchar *bias, device uchar *out,
+                    device coherent(device) float *parts, device atomic_uint *counters, constant st_args &a, uint3 tg,
+                    ushort sg, ushort lane, threadgroup float (*fold)[MX_ROWS][MX_COLS]) {
   constexpr uint group_rows = Fragments * MX_ROWS;
   const uint m = a.mm.m, n = a.mm.n, groups = a.mm.k / 32, splits = a.splits, split = tg.y;
   const uint tid = uint(sg) * 32 + lane, column0 = tg.x * MX_COLS, row0 = tg.z * group_rows;
@@ -821,6 +820,48 @@ kernel void vv_mx(device const uchar *w [[buffer(0)]], device half *x [[buffer(1
   if (tid == 0) atomic_store_explicit(counter, 0u, memory_order_relaxed);
 }
 
+template <class Src, ushort Fragments, bool Padded>
+kernel void vv_mx(device const uchar *w [[buffer(0)]], device half *x [[buffer(1)]],
+                  device const uchar *bias [[buffer(2)]], device uchar *out [[buffer(3)]],
+                  device coherent(device) float *parts [[buffer(4)]], device atomic_uint *counters [[buffer(5)]],
+                  constant st_args &a [[buffer(6)]], uint3 tg [[threadgroup_position_in_grid]],
+                  ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+  threadgroup float fold[MX_SG][MX_ROWS][MX_COLS];
+  mx_tile<Src, Fragments, Padded>(w, x, bias, out, parts, counters, a, tg, sg, lane, fold);
+}
+
+/// LARCH_METAL_MX_JOIN: up to MXS_SEGS projections of one x of at most MX_ROWS rows on planes weights in one
+/// dispatch (args.h mxs_args), as Splash's gguf_matrix_fused runs a layer's input projections. The threadgroups cover
+/// the segments' column tiles in order; each runs its segment's vv_pl_mx16 or vv_pl_mxp16 work (mx_tile, one
+/// fragment) on that segment's weight, format, output, K split and split scratch, so every output holds the bytes of
+/// its own matrix tile call. F0 and F1: the segments' formats (fmt 0 and 1; the same where they share one), so the
+/// compiler builds, and allocates registers for, these two decodes alone (Splash's fused_formats). Grid (the
+/// segments' column tiles, the most K partitions of any segment); a threadgroup past its segment's partitions ends at
+/// once, uniform over the threadgroup. Bindings: the segments' weights (0-3), x (4), their outputs (5-8; unused ones
+/// any buffer), parts and counters (any buffer where no segment splits), mxs_args.
+template <class F0, class F1, bool Padded>
+kernel void vv_pl_mxs(device const uchar *w0 [[buffer(0)]], device const uchar *w1 [[buffer(1)]],
+                      device const uchar *w2 [[buffer(2)]], device const uchar *w3 [[buffer(3)]],
+                      device half *x [[buffer(4)]], device uchar *o0 [[buffer(5)]], device uchar *o1 [[buffer(6)]],
+                      device uchar *o2 [[buffer(7)]], device uchar *o3 [[buffer(8)]],
+                      device coherent(device) float *parts [[buffer(9)]], device atomic_uint *counters [[buffer(10)]],
+                      constant mxs_args &a [[buffer(11)]], uint3 tg [[threadgroup_position_in_grid]],
+                      ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+  threadgroup float fold[MX_SG][MX_ROWS][MX_COLS];
+  uint s = 0;
+  while (s + 1 < a.segs && tg.x >= a.seg[s + 1].first) ++s;
+  constant mxs_seg &g = a.seg[s];
+  if (tg.y >= g.a.splits) return;
+  device const uchar *w = s == 0 ? w0 : s == 1 ? w1 : s == 2 ? w2 : w3;
+  device uchar *o = s == 0 ? o0 : s == 1 ? o1 : s == 2 ? o2 : o3;
+  const uint3 t = uint3(tg.x - g.first, tg.y, 0u);
+  device coherent(device) float *p = parts + g.parts_at;
+  device atomic_uint *c = counters + g.counters_at;
+  device const uchar *none = (device const uchar *)x;  // no bias: has_bias 0
+  if (g.fmt == 0) mx_tile<MxPlanes<F0>, 1, Padded>(w, x, none, o, p, c, g.a, t, sg, lane, fold);
+  else mx_tile<MxPlanes<F1>, 1, Padded>(w, x, none, o, p, c, g.a, t, sg, lane, fold);
+}
+
 #define PL_MX(fmt, F, R, Fr)                                                                                     \
   template [[host_name("vv_nat_mx" #R "_" #fmt)]] kernel decltype(vv_mx<MxNative<pl::F>, Fr, false>)             \
       vv_mx<MxNative<pl::F>, Fr, false>;                                                                           \
@@ -838,6 +879,30 @@ PL_MX_ROWS(q6_k, FmtQ6K)
 PL_MX_ROWS(q8_0, FmtQ80)
 #undef PL_MX_ROWS
 #undef PL_MX
+
+// vv_pl_mxs_<f0>_<f1> and vv_pl_mxsp_<f0>_<f1> (padded x) for each pair of the tile's formats, f0 no later than f1 in
+// the order below (backend.mm's mxs_format): the dispatch's segments hold one or two of them.
+#define PL_MXS(f0, F0, f1, F1)                                                                                 \
+  template [[host_name("vv_pl_mxs_" #f0 "_" #f1)]] kernel decltype(vv_pl_mxs<pl::F0, pl::F1, false>)          \
+      vv_pl_mxs<pl::F0, pl::F1, false>;                                                                        \
+  template [[host_name("vv_pl_mxsp_" #f0 "_" #f1)]] kernel decltype(vv_pl_mxs<pl::F0, pl::F1, true>)          \
+      vv_pl_mxs<pl::F0, pl::F1, true>;
+PL_MXS(q3_k, FmtQ3K, q3_k, FmtQ3K)
+PL_MXS(q3_k, FmtQ3K, q4_k, FmtQ4K)
+PL_MXS(q3_k, FmtQ3K, q5_k, FmtQ5K)
+PL_MXS(q3_k, FmtQ3K, q6_k, FmtQ6K)
+PL_MXS(q3_k, FmtQ3K, q8_0, FmtQ80)
+PL_MXS(q4_k, FmtQ4K, q4_k, FmtQ4K)
+PL_MXS(q4_k, FmtQ4K, q5_k, FmtQ5K)
+PL_MXS(q4_k, FmtQ4K, q6_k, FmtQ6K)
+PL_MXS(q4_k, FmtQ4K, q8_0, FmtQ80)
+PL_MXS(q5_k, FmtQ5K, q5_k, FmtQ5K)
+PL_MXS(q5_k, FmtQ5K, q6_k, FmtQ6K)
+PL_MXS(q5_k, FmtQ5K, q8_0, FmtQ80)
+PL_MXS(q6_k, FmtQ6K, q6_k, FmtQ6K)
+PL_MXS(q6_k, FmtQ6K, q8_0, FmtQ80)
+PL_MXS(q8_0, FmtQ80, q8_0, FmtQ80)
+#undef PL_MXS
 
 // ---- the prefill tile on the planes: a deferred dequant's gemm of a planes dtype (backend.mm gemm) ----
 // Ported from Splash (https://github.com/incoai/splash at 26e237f, Apache-2.0, splash/LICENSE):

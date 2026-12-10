@@ -224,6 +224,21 @@ static inline u32 mx_splits(u32 n, u32 k, u32 bits16, u32 cores) {
   return s;
 }
 
+/// LARCH_METAL_MX_JOIN's dispatch (planes_staged.metal vv_pl_mxs*): up to MXS_SEGS projections of one x on the matrix
+/// tile, as Splash's gguf_matrix_fused runs a layer's input projections. Segment s: a, its own matrix tile call's
+/// arguments (its K split included); first, its first column tile among the dispatch's; fmt, its format (0: the
+/// kernel's first, 1: its second); parts_at and counters_at, where its split partials (floats into the parts binding)
+/// and counters (words into the counters binding) start.
+#define MXS_SEGS 4
+struct mxs_seg {
+  st_args a;
+  u32 first, fmt, parts_at, counters_at;
+};
+struct mxs_args {
+  mxs_seg seg[MXS_SEGS];
+  u32 segs;
+};
+
 /// The simdgroup-matrix kernels for GPUs without the tensor API (M1 to M4, or LARCH_METAL_TENSOR=0): gemm on a
 /// deferred dequant (vv_gemm_qs) and the grouped expert mm (vv_mmvq_id_mm_sg) take a GEMM_QS_M x GEMM_QS_N tile
 /// of c (rows of a or an expert's pairs, by rows of w) on GEMM_QS_SG simdgroups, k GEMM_QS_K at a time: thread t
