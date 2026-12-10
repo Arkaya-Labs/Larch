@@ -1651,12 +1651,14 @@ fn completions(
         ..GenParams::default()
     };
     // A client that resends the whole conversation as one raw prompt (a bench's chats, a
-    // completion agent) gets a kept conversation as a chat does: its next prompt repeats this one
-    // and goes on past it, so the history is the whole prompt. Through the prefix cache alone, 16
-    // such conversations of q36 on the 24 GB M5 (1276 KV blocks) reused 12% of their prompts,
-    // against Splash's 75% on the same requests (10 Dec 2026): evicted chains are gone, where a
-    // parked conversation's KV moves to the disk quota.
-    let history = u32::try_from(tokens.len()).unwrap_or(0);
+    // completion agent) gets a kept conversation as a chat does: its next prompt repeats this
+    // one's chat history, the prompt without the template's generation prompt where it ends with
+    // one, else the whole prompt. Through the prefix cache alone, 16 such conversations of q36 on
+    // the 24 GB M5 (1276 KV blocks) reused 12% of their prompts, against Splash's 75% on the same
+    // requests (10 Dec 2026): evicted chains are gone, where a parked conversation's KV moves to
+    // the disk quota. With the whole prompt as history, the next turn, which renders the answer
+    // where the generation prompt was, matched no kept conversation (S8, 10 Dec).
+    let history = server.larch.runtime.history_end(&tokens);
     let prompt = Rendered {
         tokens,
         history,
@@ -3233,6 +3235,41 @@ mod tests {
         let other = json!({"prompt": [12, 13, 14], "max_tokens": 1});
         assert_eq!(f.post("/v1/completions", &other).0, 200);
         assert_eq!(started(), before + 2);
+        // A rendered chat whose next turn renders the answer where the generation prompt was,
+        // differently from it (as Qwen's template does with its think block).
+        let rt = &f.server.larch.runtime;
+        let user = [ToolMessage {
+            role: "user".into(),
+            content: "hi there".into(),
+            ..ToolMessage::default()
+        }];
+        let first = rt.encode_messages(&user, &[], None).unwrap();
+        let end = rt.history_end(&first) as usize;
+        assert!(end > 0 && end < first.len());
+        f.say("e");
+        assert_eq!(
+            f.post(
+                "/v1/completions",
+                &json!({"prompt": first, "max_tokens": 1})
+            )
+            .0,
+            200
+        );
+        assert_eq!(started(), before + 3);
+        let mut next = first[..end].to_vec();
+        next.extend([20, 21, 22, 23]);
+        assert!(!next.starts_with(&first));
+        f.say("f");
+        assert_eq!(
+            f.post("/v1/completions", &json!({"prompt": next, "max_tokens": 1}))
+                .0,
+            200
+        );
+        assert_eq!(
+            started(),
+            before + 3,
+            "the next turn goes on in the rendered chat's conversation"
+        );
     }
 
     #[test]
