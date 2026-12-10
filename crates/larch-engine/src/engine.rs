@@ -1141,6 +1141,21 @@ const SPAN_BYTES: usize = 16 << 20;
 // host memory costs about as much as the sync it saves.
 const SPAN_GAP_BYTES: usize = 256 << 10;
 
+/// Four times [`SPAN_GAP_BYTES`] (1 MiB), or `LARCH_KV_SPAN_GAP_KIB` KiB where that is set to a
+/// number. At 16 conversations of q36 on the 24 GB M5 (S8, 10 Dec 2026) a parked chat's KV copy
+/// out took about 62 ms for 136 blocks of 16 KiB a layer's K or V, about 6 ms a layer: far more
+/// than the 20 us a sync the 256 KiB gap was sized by, so fewer, wider downloads should win
+/// (measuring: `LARCH_KV_SPAN_GAP_KIB=256` is the old gap).
+// ponytail: settle the default from the Mac A/B and drop the variable.
+fn span_gap_bytes() -> usize {
+    static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *GAP.get_or_init(|| {
+        (std::env::var("LARCH_KV_SPAN_GAP_KIB").ok())
+            .and_then(|v| v.parse::<usize>().ok())
+            .map_or(4 * SPAN_GAP_BYTES, |kib| kib.saturating_mul(1 << 10))
+    })
+}
+
 /// A host buffer of at least `len` bytes for a layer copy's staging, kept between spans (zeroed
 /// only as it grows), or `Oom`.
 fn staging(buf: &mut Vec<u8>, len: usize) -> Result<&mut [u8], KError> {
@@ -1170,7 +1185,7 @@ fn layer_download(
         return Err(KError::InvalidArg);
     }
     let block = block_bytes(blocks, out.len())?;
-    let reach = 1 + SPAN_GAP_BYTES / block.max(1);
+    let reach = 1 + span_gap_bytes() / block.max(1);
     let cap = (SPAN_BYTES / block.max(1)).max(1);
     let (order, spans) = block_spans(blocks, to_u32(reach), to_u32(cap));
     let (mut k, mut v) = (Vec::<u8>::new(), Vec::<u8>::new());
