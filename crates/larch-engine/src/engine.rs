@@ -223,6 +223,24 @@ fn save_mark(what: &str, t0: Instant, t1: Instant) {
     }
 }
 
+/// LARCH_STATE_TOUCH_TIME=1 (measuring only, with LARCH_VERIFY_TIME=1): before a cut save's or a
+/// spill's read, one byte of each 16 KiB page of its host buffer is written, and the time that
+/// took printed (`larch_state_touch,<what>,<us>`, within the save's alloc part): what faulting
+/// the buffer's pages in costs (a reused buffer's may have been compressed or swapped out),
+/// apart from the read's wait and copy.
+fn touch_mark(what: &str, buf: &mut [u8]) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var("LARCH_STATE_TOUCH_TIME").is_ok_and(|v| v == "1"));
+    if !on || !verify_time_on() {
+        return;
+    }
+    let t = Instant::now();
+    for b in buf.iter_mut().step_by(16 << 10) {
+        *b = 0;
+    }
+    eprintln!("larch_state_touch,{what},{}", t.elapsed().as_micros());
+}
+
 fn verify_time(plan: &StepPlan, check: bool, wall_ns: u64, gpu_ns: Option<u64>, kv: u64) {
     static PLAIN1: AtomicU64 = AtomicU64::new(0);
     if !verify_time_on() || !(plan.prefill.is_empty() || plan.guessed > 0) {
@@ -4363,6 +4381,7 @@ impl Engine {
             let Some(mut state) = state_buffer(&mut self.spare_states, model.state_size()) else {
                 continue;
             };
+            touch_mark("cut", &mut state);
             let t1 = Instant::now();
             match model.save_state(&self.s, slot, &mut state) {
                 Ok(()) => self.sched.keep_cut(id, n, state),
@@ -5712,6 +5731,7 @@ impl Engine {
             let t0 = Instant::now();
             let copy =
                 state_buffer(&mut self.spare_states, loaded.model.state_size()).map(|mut state| {
+                    touch_mark("spill", &mut state);
                     let t1 = Instant::now();
                     let saved =
                         (loaded.model.save_state(&self.s, slot, &mut state)).map(|()| state);
