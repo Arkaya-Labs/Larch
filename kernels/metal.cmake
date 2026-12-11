@@ -55,25 +55,36 @@ set(mpp_target ${CMAKE_OSX_DEPLOYMENT_TARGET})
 if(mpp_target VERSION_LESS 26.4)
   set(mpp_target 26.4)
 endif()
+# planes_staged.metal's math mode: safe, as every kernel's, unless an A/B build sets relaxed or fast (Splash compiles
+# its expert passes and prompt tiles without the flag, in the compiler's default mode). Its kernels compare no -inf and
+# test no NaN, but only safe has passed the op tables and the llama.cpp parity check.
+set(LARCH_METAL_MPP_MATH safe CACHE STRING "planes_staged.metal's -fmetal-math-mode: safe, relaxed or fast")
+set_property(CACHE LARCH_METAL_MPP_MATH PROPERTY STRINGS safe relaxed fast)
+if(NOT LARCH_METAL_MPP_MATH MATCHES "^(safe|relaxed|fast)$")
+  message(FATAL_ERROR "LARCH_METAL_MPP_MATH must be safe, relaxed or fast, not ${LARCH_METAL_MPP_MATH}")
+endif()
 file(GLOB_RECURSE METAL_HDR CONFIGURE_DEPENDS ${CMAKE_CURRENT_LIST_DIR}/src/metal/*.h)  # with the vendored mlx/
 set(metal_dir "${CMAKE_CURRENT_BINARY_DIR}/metal")
 set(air_files "")
 foreach(src IN LISTS METAL_SRC METAL_NAX_SRC METAL_MPP_SRC)
   get_filename_component(name "${src}" NAME_WE)
   set(target ${CMAKE_OSX_DEPLOYMENT_TARGET})
+  set(math safe)
   if(src STREQUAL METAL_NAX_SRC)
     set(target ${nax_target})
   elseif(src STREQUAL METAL_MPP_SRC)
     set(target ${mpp_target})
+    set(math ${LARCH_METAL_MPP_MATH})
   endif()
   set(air "${metal_dir}/${name}.air")
   add_custom_command(OUTPUT "${air}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${metal_dir}"
     # safe math: the kernels compare and exp -inf (attention, top-k), which fast math assumes away.
-    # ponytail: safe for every kernel. relaxed keeps -inf, but its x / repeat_penalty is 1 ulp off where the
-    # op table wants bitwise; measure relaxed (with precise::divide there) for mmvq and gemm in the perf loop.
+    # ponytail: safe for every kernel but an A/B build's planes_staged.metal (LARCH_METAL_MPP_MATH). relaxed keeps
+    # -inf, but its x / repeat_penalty is 1 ulp off where the op table wants bitwise; measure relaxed (with
+    # precise::divide there) for mmvq and gemm in the perf loop.
     COMMAND xcrun -sdk macosx metal -O3 -std=metal4.0 -mtargetos=macos${target} -Wall -Werror
-            -fmetal-math-mode=safe -I "${CMAKE_CURRENT_LIST_DIR}/src/metal" -c "${src}" -o "${air}"
+            -fmetal-math-mode=${math} -I "${CMAKE_CURRENT_LIST_DIR}/src/metal" -c "${src}" -o "${air}"
     DEPENDS "${src}" ${METAL_HDR} VERBATIM)
   if(NOT src STREQUAL METAL_NAX_SRC AND NOT src STREQUAL METAL_MPP_SRC)
     list(APPEND air_files "${air}")
