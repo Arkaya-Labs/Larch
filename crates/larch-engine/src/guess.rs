@@ -222,7 +222,8 @@ const STALE_SAVES: u64 = 4 * DRAFT_SEATS as u64;
 /// sessions whose parked seat another chat took ([`Draft::saved`]); 0 keeps none, so such a
 /// session's later turns guess with the scheduler's drafter, as before. Default 384: the twelve
 /// parked sessions of 16 conversations on four seats, at 25 MiB a context (a d-2048 drafter's
-/// 2,048-position window and its context rows past it, [`larch_model::DraftShape::context_bytes`]).
+/// 2,048-position window and its context rows past it, [`larch_model::DraftShape::context_bytes`];
+/// 12.5 MiB with LARCH_DRAFT_RING_F16=1, so the same MiB keep twice the sessions).
 /// With every session's turn able to take a seat, at 16 conversations each turn after the first
 /// guesses with its drafter, not only the 4 sessions that last took a free seat.
 // ponytail: host memory, not files; move them to the KV spill files if swap shows on a small Mac.

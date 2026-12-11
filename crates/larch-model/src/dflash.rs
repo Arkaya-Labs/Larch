@@ -130,9 +130,13 @@ pub struct DraftCache {
     max_cut: u32,
     /// A ring's f32 `[ctx_slots, d]` ring of each position's context row (fc's output), position p
     /// in row p % ctx_slots: a cut back past `max_cut`, a chat's next turn past the last turn's
-    /// answer, rebuilds the window's K and V from them instead of forgetting every position.
+    /// answer, rebuilds the window's K and V from them instead of forgetting every position. With
+    /// `ring16`, f16 `[ctx_slots, d]`: each row as the K and V projections read it (fc's output
+    /// through `hidden_norm`).
     ctx: Option<Buffer>,
     ctx_slots: u32,
+    /// `ctx` holds the normed f16 rows ([`DflashDrafter::set_ring_f16`]).
+    ring16: bool,
     /// The positions whose K and V the next observe rebuilds from `ctx`.
     rebuild: Option<Range<u32>>,
 }
@@ -243,8 +247,8 @@ impl DraftCache {
 }
 
 /// A ring [`DraftCache`]'s context while no seat holds it ([`DraftCache::save`],
-/// [`DraftCache::save_into`]): the positions it had observed and its f32 context ring, 4 bytes a
-/// model dimension a context slot, on the host or the device.
+/// [`DraftCache::save_into`]): the positions it had observed and its context ring's bytes (4 a
+/// model dimension a context slot, or 2 for a ring of normed f16 rows), on the host or the device.
 pub struct DraftContext {
     len: u32,
     rows: Rows,
@@ -286,7 +290,8 @@ impl DraftContext {
 }
 
 /// Positions a ring's context rows keep past its K and V ring: how far back a chat's next turn may
-/// cut it (the last turn's answer) and keep guessing with its context. 8 KiB a position at d 2048.
+/// cut it (the last turn's answer) and keep guessing with its context. 8 KiB a position at d 2048
+/// (4 KiB in a ring of normed f16 rows: [`DflashDrafter::set_ring_f16`]).
 // ponytail: a longer answer drops the context as before; raise it if long answers' next turns
 // show in a bench.
 const CTX_EXTRA: u32 = 1024;
@@ -408,11 +413,18 @@ impl DraftShape {
         4 * self.layers.len() as u64 * (self.kv_heads * self.head_dim) as u64
     }
 
-    /// A ring [`DraftCache`]'s context rows beside its K and V ([`CTX_EXTRA`]): f32 rows of the
-    /// window, its blocks and the cut a next turn may make; 0 without a ring.
+    /// A ring [`DraftCache`]'s context rows beside its K and V ([`CTX_EXTRA`]): rows of the
+    /// window, its blocks and the cut a next turn may make, f32 or with [`ring_f16`] f16, as a
+    /// load's caches hold them; 0 without a ring.
     pub fn context_bytes(&self) -> u64 {
+        self.context_bytes_for(ring_f16())
+    }
+
+    /// [`Self::context_bytes`] of a ring of f16 rows (`f16`) or of f32 ones.
+    pub fn context_bytes_for(&self, f16: bool) -> u64 {
+        let width = if f16 { 2 } else { 4 };
         match self.ring() {
-            true => 4 * self.d as u64 * u64::from(self.ctx_slots()),
+            true => width * self.d as u64 * u64::from(self.ctx_slots()),
             false => 0,
         }
     }
@@ -906,6 +918,8 @@ pub struct DflashDrafter {
     attn_in_refused: AtomicBool,
     /// The backend refused `draft_conv_blocks`: each ask's conv stages take their own calls.
     conv_blocks_refused: AtomicBool,
+    /// The caches it makes keep normed f16 context rows ([`Self::set_ring_f16`]).
+    ring16: bool,
 }
 
 /// Rows of `blocks` blocks' activations, one block at least.
@@ -1074,7 +1088,17 @@ impl DflashDrafter {
             rows_attend: AtomicBool::new(false),
             attn_in_refused: AtomicBool::new(false),
             conv_blocks_refused: AtomicBool::new(false),
+            ring16: ring_f16(),
         })
+    }
+
+    /// Whether the ring caches it makes from now on ([`Self::caches`]) keep each position's
+    /// context row as the K and V projections read it, f16 through `hidden_norm`, rather than fc's
+    /// f32 output: half the bytes a seat and a parked session's context, and a rebuild that projects
+    /// those rows again with no norm, the K and V the live pass wrote. A load takes [`ring_f16`];
+    /// caches made before keep their own rows.
+    pub fn set_ring_f16(&mut self, on: bool) {
+        self.ring16 = on;
     }
 
     /// The target layers whose output residuals [`DflashDrafter::observe`] takes, in its order: the
@@ -1148,7 +1172,7 @@ impl DflashDrafter {
             .map(|i| {
                 let base = i * pages;
                 let ctx = match ring {
-                    true => Some(Buffer::alloc(dev, self.sh.context_bytes())?),
+                    true => Some(Buffer::alloc(dev, self.sh.context_bytes_for(self.ring16))?),
                     false => None,
                 };
                 let table = Buffer::alloc(dev, 4 * ROWS as u64 * u64::from(pages))?;
@@ -1172,6 +1196,7 @@ impl DflashDrafter {
                     },
                     ctx,
                     ctx_slots,
+                    ring16: self.ring16,
                     rebuild: None,
                 })
             })
@@ -1451,6 +1476,7 @@ impl DflashDrafter {
             ops::rmsnorm(s, &cat.reshape(&[m, k * d])?, &ones, eps, &cat16)?;
             let ctx = Tensor::new(&sc.ctx, 0, DType::F32, &[m, d])?;
             ops::mmvq(s, &self.t(self.sh.fc)?, &cat16, None, &ctx)?;
+            let hc = self.normed(s, &ctx)?;
             let held = hold(at.iter().map(|&(c, ..)| c));
             let mut writes = Vec::with_capacity(at.len());
             let mut row = 0;
@@ -1459,7 +1485,7 @@ impl DflashDrafter {
                 writes.push((self.pool(&held, c)?, row, len));
                 row += len;
             }
-            self.context_kv(s, &writes, &rope, &ctx, &pos, &slots)?;
+            self.context_kv(s, &writes, &rope, &hc, &pos, &slots)?;
         }
         for &(i, rows) in parts {
             caches[i].len += rows.len() as u32;
@@ -1467,22 +1493,28 @@ impl DflashDrafter {
         Ok(())
     }
 
-    /// Every draft layer's K and V of the context rows `ctx` (f32 `[m, d]`, fc's output) at
-    /// positions `pos`, into its caches' `slots`: each `(pool, at, rows)` of `writes` takes `rows`
-    /// rows from row `at`.
+    /// The context rows `ctx` (f32 `[m, d]`, fc's output) as the K and V projections read them:
+    /// f16 through `hidden_norm`, in the activations' `h`.
+    fn normed(&self, s: &Stream, ctx: &Tensor) -> Result<Tensor<'_>, KError> {
+        let hc = Tensor::new(&self.sc.h, 0, DType::F16, &[ctx.shape()[0], self.sh.d])?;
+        ops::rmsnorm(s, ctx, &self.t(self.sh.hidden_norm)?, self.sh.eps, &hc)?;
+        Ok(hc)
+    }
+
+    /// Every draft layer's K and V of the normed context rows `hc` (f16 `[m, d]`:
+    /// [`Self::normed`]) at positions `pos`, into its caches' `slots`: each `(pool, at, rows)` of
+    /// `writes` takes `rows` rows from row `at`.
     fn context_kv(
         &self,
         s: &Stream,
         writes: &[(KvPool, i64, i64)],
         rope: &ops::RopeParams,
-        ctx: &Tensor,
+        hc: &Tensor,
         pos: &Tensor,
         slots: &Tensor,
     ) -> Result<(), KError> {
-        let (sc, d, hd, eps) = (&self.sc, self.sh.d, self.sh.head_dim, self.sh.eps);
-        let m = ctx.shape()[0];
-        let hc = Tensor::new(&sc.h, 0, DType::F16, &[m, d])?;
-        ops::rmsnorm(s, ctx, &self.t(self.sh.hidden_norm)?, eps, &hc)?;
+        let (sc, hd, eps) = (&self.sc, self.sh.head_dim, self.sh.eps);
+        let m = hc.shape()[0];
         let nkv = self.sh.kv_heads;
         let kk = Tensor::new(&sc.k, 0, DType::F16, &[m, nkv, hd])?;
         let vv = Tensor::new(&sc.v, 0, DType::F16, &[m, nkv, hd])?;
@@ -1496,12 +1528,12 @@ impl DflashDrafter {
         for (i, l) in self.sh.layers.iter().enumerate() {
             let (kk, vv) = match l.kv {
                 Some(wkv) => {
-                    ops::mmvq(s, &self.t(wkv)?, &hc, None, &kv)?;
+                    ops::mmvq(s, &self.t(wkv)?, hc, None, &kv)?;
                     (&fk, &fv)
                 }
                 None => {
-                    ops::mmvq(s, &self.t(l.wk)?, &hc, None, &flat(&kk)?)?;
-                    ops::mmvq(s, &self.t(l.wv)?, &hc, None, &flat(&vv)?)?;
+                    ops::mmvq(s, &self.t(l.wk)?, hc, None, &flat(&kk)?)?;
+                    ops::mmvq(s, &self.t(l.wv)?, hc, None, &flat(&vv)?)?;
                     (&kk, &vv)
                 }
             };
@@ -1516,7 +1548,8 @@ impl DflashDrafter {
     }
 
     /// A ring cache's context rows `ctx` (f32 `[m, d]`) of positions from `at`, into its context
-    /// ring, in at most two runs where it wraps.
+    /// ring, in at most two runs where it wraps: as they are, or in a ring of normed rows
+    /// (`ring16`) through `hidden_norm` as [`Self::normed`] gives them, row by row the same sums.
     fn keep_ctx(&self, s: &Stream, c: &DraftCache, at: u32, ctx: &Tensor) -> Result<(), KError> {
         let Some(ring) = &c.ctx else {
             return Ok(());
@@ -1527,14 +1560,24 @@ impl DflashDrafter {
             let slot = (at + done) % c.ctx_slots;
             let run = (m - done).min(c.ctx_slots - slot);
             let from = ctx.rows(i64::from(done), i64::from(run))?;
-            let ids = Tensor::new(&self.sc.iota, 0, DType::I32, &[i64::from(run)])?;
-            let out = Tensor::new(
-                ring,
-                4 * d as u64 * u64::from(slot),
-                DType::F32,
-                &[i64::from(run), d],
-            )?;
-            ops::embed(s, &from, &ids, &out)?;
+            if c.ring16 {
+                let out = Tensor::new(
+                    ring,
+                    2 * d as u64 * u64::from(slot),
+                    DType::F16,
+                    &[i64::from(run), d],
+                )?;
+                ops::rmsnorm(s, &from, &self.t(self.sh.hidden_norm)?, self.sh.eps, &out)?;
+            } else {
+                let ids = Tensor::new(&self.sc.iota, 0, DType::I32, &[i64::from(run)])?;
+                let out = Tensor::new(
+                    ring,
+                    4 * d as u64 * u64::from(slot),
+                    DType::F32,
+                    &[i64::from(run), d],
+                )?;
+                ops::embed(s, &from, &ids, &out)?;
+            }
             done += run;
         }
         Ok(())
@@ -1551,6 +1594,26 @@ impl DflashDrafter {
         };
         let (d, held) = (self.sh.d, hold([&*c]));
         let (pool, rope) = (self.pool(&held, c)?, self.rope());
+        if c.ring16 {
+            // The ring's rows are the projections' input as the live pass normed them: each run of
+            // them that does not wrap is projected where it lies.
+            let mut p = lost.start;
+            while p < lost.end {
+                let slot = p % c.ctx_slots;
+                let m = (lost.end - p).min(ROWS as u32).min(c.ctx_slots - slot);
+                let ids: Vec<i32> = (slot..slot + m).map(|r| r as i32).collect();
+                let [pos, _, _, slots, ..] = self.aux(s, &ids, &[(c, p, i64::from(m))])?;
+                let hc = Tensor::new(
+                    ring,
+                    2 * d as u64 * u64::from(slot),
+                    DType::F16,
+                    &[i64::from(m), d],
+                )?;
+                self.context_kv(s, &[(pool, 0, i64::from(m))], &rope, &hc, &pos, &slots)?;
+                p += m;
+            }
+            return Ok(());
+        }
         let table = Tensor::new(ring, 0, DType::F32, &[i64::from(c.ctx_slots), d])?;
         for p in lost.clone().step_by(ROWS as usize) {
             let m = i64::from((lost.end - p).min(ROWS as u32));
@@ -1561,7 +1624,8 @@ impl DflashDrafter {
             let gather = Tensor::new(&self.sc.aux, 0, DType::I32, &[m])?;
             let ctx = Tensor::new(&self.sc.ctx, 0, DType::F32, &[m, d])?;
             ops::embed(s, &table, &gather, &ctx)?;
-            self.context_kv(s, &[(pool, 0, m)], &rope, &ctx, &pos, &slots)?;
+            let hc = self.normed(s, &ctx)?;
+            self.context_kv(s, &[(pool, 0, m)], &rope, &hc, &pos, &slots)?;
         }
         Ok(())
     }
@@ -2350,6 +2414,18 @@ fn draft_vocab(vocab: i64, anchor: u32, before: &[u32]) -> i64 {
 fn draft_narrow() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARCH_DRAFT_NARROW").map_or(true, |v| v != "0"))
+}
+
+/// LARCH_DRAFT_RING_F16=1: a ring cache keeps each position's context row as its K and V
+/// projections read it (f16, fc's output through `hidden_norm`) instead of fc's f32 output
+/// ([`DflashDrafter::set_ring_f16`]). The rebuilt K and V are the ones the live pass wrote, and a
+/// ring takes half the bytes: on q36's drafter (d 2048, 3,136 context slots) 12.8 MB a seat in place
+/// of 25.7, and as much less for each parked session's context. Off by default until a Mac run
+/// measures what the freed memory buys (a 16-conversation load prices the rings of 6 seats in
+/// 154 MB, against a KV pool of 267 MB).
+pub fn ring_f16() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARCH_DRAFT_RING_F16").is_ok_and(|v| v == "1"))
 }
 
 /// LARCH_DRAFT_ROWS=n (2 up to the trained block): a DFlash2 draft runs the first n rows of its

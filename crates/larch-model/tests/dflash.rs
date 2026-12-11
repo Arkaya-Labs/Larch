@@ -131,13 +131,21 @@ fn rounds(name: &str, positions: u32) -> (DflashDrafter, larch_model::DraftCache
 
 /// A ring cut back past its K and V ring's own reach (a chat's next turn past the last turn's
 /// answer) rebuilds the window from its context rows: the next proposal's logits are the ones it
-/// had at that length before the cut.
+/// had at that length before the cut, with fc's f32 rows in the ring or the normed f16 ones.
 #[test]
 fn a_ring_cut_past_its_reach_rebuilds_the_window() {
+    for ring16 in [false, true] {
+        ring_cut_past_its_reach(ring16);
+    }
+}
+
+fn ring_cut_past_its_reach(ring16: bool) {
     let dev = Device::open(CPU).unwrap();
     let s = Stream::new(&dev).unwrap();
-    let drafter =
+    let mut drafter =
         DflashDrafter::load(&Path::new(DATA).join("dflash2-tiny.gguf"), &dev, &s).unwrap();
+    drafter.set_ring_f16(ring16);
+    let drafter = drafter;
     let bytes = std::fs::read(Path::new(DATA).join("dflash2-case.gguf")).unwrap();
     let g = Gguf::parse(&bytes).unwrap();
     let load = |name: &str| {
@@ -179,7 +187,7 @@ fn a_ring_cut_past_its_reach_rebuilds_the_window() {
         b.truncate(base * n);
         assert_eq!(b.len(), base * n, "the cut of {cut} keeps its positions");
         drafter.observe(&s, &mut b, &taps, 0..0).unwrap();
-        assert_eq!(logits(&b), want, "cut {cut}");
+        assert_eq!(logits(&b), want, "cut {cut}, f16 ring {ring16}");
     }
     // Past the context rows too, it forgets every position, as before.
     let mut c = drafter.cache(&dev, &s, 1024).unwrap();
@@ -191,12 +199,21 @@ fn a_ring_cut_past_its_reach_rebuilds_the_window() {
 /// A ring's context saved off its seat and restored into a cache that held another chat's
 /// positions proposes as the cache it came from did, before and after a cut back (a next turn's),
 /// past the window and the ring's reach alike; a cache with nothing observed has nothing to save.
+/// The same with the normed f16 rows in the ring, in half the bytes.
 #[test]
 fn a_saved_ring_comes_back_in_another_cache() {
+    for ring16 in [false, true] {
+        saved_ring_comes_back(ring16);
+    }
+}
+
+fn saved_ring_comes_back(ring16: bool) {
     let dev = Device::open(CPU).unwrap();
     let s = Stream::new(&dev).unwrap();
-    let drafter =
+    let mut drafter =
         DflashDrafter::load(&Path::new(DATA).join("dflash2-tiny.gguf"), &dev, &s).unwrap();
+    drafter.set_ring_f16(ring16);
+    let drafter = drafter;
     let bytes = std::fs::read(Path::new(DATA).join("dflash2-case.gguf")).unwrap();
     let g = Gguf::parse(&bytes).unwrap();
     let load = |name: &str| {
@@ -233,6 +250,12 @@ fn a_saved_ring_comes_back_in_another_cache() {
         drafter.last_logits(&s, 3).unwrap()
     };
     let empty = drafter.cache(&dev, &s, 1024).unwrap();
+    let shape = drafter.shape();
+    assert_eq!(empty.context_bytes(), shape.context_bytes_for(ring16));
+    assert_eq!(
+        2 * shape.context_bytes_for(true),
+        shape.context_bytes_for(false)
+    );
     assert!(empty.save(&s).unwrap().is_none());
     let into = Buffer::alloc(&dev, empty.context_bytes().max(4)).unwrap();
     assert!(empty.save_into(&s, into).unwrap().is_err());
@@ -287,7 +310,11 @@ fn a_saved_ring_comes_back_in_another_cache() {
         {
             let mut b = restored(other, device);
             drafter.observe(&s, &mut b, &taps, 0..0).unwrap();
-            assert_eq!(logits(&b), want, "{rounds} rounds over {other} ({device})");
+            assert_eq!(
+                logits(&b),
+                want,
+                "{rounds} rounds over {other} ({device}), f16 ring {ring16}"
+            );
             for (cut, want) in &cuts {
                 let mut b = restored(other, device);
                 b.truncate(len - cut);
@@ -295,7 +322,7 @@ fn a_saved_ring_comes_back_in_another_cache() {
                 assert_eq!(
                     &logits(&b),
                     want,
-                    "{rounds} rounds over {other} ({device}), cut {cut}"
+                    "{rounds} rounds over {other} ({device}), cut {cut}, f16 ring {ring16}"
                 );
             }
         }
