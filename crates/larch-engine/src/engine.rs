@@ -265,7 +265,25 @@ fn load_touch(bytes: &[u8]) -> Option<Duration> {
 
 fn verify_time(plan: &StepPlan, check: bool, wall_ns: u64, gpu_ns: Option<u64>, kv: u64) {
     static PLAIN1: AtomicU64 = AtomicU64::new(0);
-    if !verify_time_on() || !(plan.prefill.is_empty() || plan.guessed > 0) {
+    if !verify_time_on() {
+        return;
+    }
+    // A check step that feeds prompt chunks has its own line: its time is mostly the prompt's.
+    if plan.guessed > 0 && plan.prompts > 0 {
+        let (_, fed, tokens) = plan.counts();
+        eprintln!(
+            "larch_mixed_time,rows={},checks={},guessed={},prompts={fed},prompt_rows={tokens},wall_us={},gpu_us={},drafts={},draft_us={}",
+            plan.decode.len() + plan.prefill.iter().map(|p| p.2).sum::<usize>(),
+            plan.checks().len(),
+            plan.guessed,
+            wall_ns / 1000,
+            gpu_ns.map_or(-1, |n| (n / 1000) as i64),
+            plan.drafts,
+            plan.draft_ns / 1000
+        );
+        return;
+    }
+    if !(plan.prefill.is_empty() || plan.guessed > 0) {
         return;
     }
     let rows = plan.decode.len() + plan.prefill.iter().map(|p| p.2).sum::<usize>();
@@ -291,10 +309,11 @@ fn verify_time(plan: &StepPlan, check: bool, wall_ns: u64, gpu_ns: Option<u64>, 
     );
 }
 
-/// Whether a step's time prices the next checks: a plain decode step or a check step (which
-/// feeds no prompt), but not a graph capture, whose time is the capture's.
+/// Whether a step's time prices the next checks: a plain decode step or a check step that feeds no
+/// prompt (one with prompt chunks, [`StepPlan::prompts`], is mostly the prompt's time), but not a
+/// graph capture, whose time is the capture's.
 fn prices_checks(plan: &StepPlan, captured: bool) -> bool {
-    !captured && (plan.prefill.is_empty() || plan.guessed > 0)
+    !captured && (plan.prefill.is_empty() || (plan.guessed > 0 && plan.prompts == 0))
 }
 
 /// LARCH_PRICE_HOST (default 1; 0: the device's time alone, as before): a step that prices checks
@@ -744,6 +763,12 @@ pub(crate) struct Engine {
     spare_states: Vec<Vec<u8>>,
     /// Zeroed host state buffers a thread allocates ahead of the saves ([`state_prealloc`]).
     prealloc: Prealloc,
+    /// Checks may share a prompt's step ([`crate::sched::guess_in_prompt`], `LARCH_GUESS_IN_PROMPT=1`)
+    /// on a model that takes such steps.
+    mix: bool,
+    /// The model refused a check step with prompt chunks (`Unsupported`): no step mixes them again,
+    /// while checks go on as before.
+    mixed_refused: bool,
     /// Link buffers a parked sequence's KV leaves the pool through ([`kv_stage`]), for the next
     /// spill, and the way the writing threads hand them back.
     kv_stages: KvStages,
@@ -3185,6 +3210,8 @@ impl Engine {
             stage: Vec::new(),
             spare_states: Vec::new(),
             prealloc: Prealloc::default(),
+            mix: crate::sched::guess_in_prompt(),
+            mixed_refused: false,
             kv_stages: KvStages::default(),
             started: Vec::new(),
             opts,
@@ -5809,6 +5836,7 @@ impl Engine {
             loaded.draft = None;
         }
         self.sched.check_spares = loaded.model.check_spares_free().map(|n| n as usize);
+        self.sched.guess_in_prompt = self.mix && !self.mixed_refused && loaded.model.mixed_checks();
         let mut plan = match &loaded.draft {
             Some(draft) => {
                 let mut d = DraftStep {
@@ -6000,8 +6028,11 @@ impl Engine {
         let wall = Instant::now();
         let ran = match self.execute(&plan) {
             // A backend without the check kernels: the model refused the step before any op, so
-            // each check runs as its decode row and no step guesses again.
+            // each check runs as its decode row and no step guesses again. A check step with prompt
+            // chunks refused only stops such steps.
             Err(KError::Unsupported) if plan.guessed > 0 || as_check => {
+                let mixed = plan.prompts > 0;
+                let checkable = self.sched.checkable;
                 let loaded = self.loaded.as_mut().expect("loaded engine");
                 for (_, slot) in checks.drain(..) {
                     // A check whose step did not run is dropped (InvalidArg); one that ran in
@@ -6019,9 +6050,13 @@ impl Engine {
                 }
                 // A backend without the tree entries checks chains from now on; one without
                 // checks at all never guesses again.
-                match treed {
-                    true => self.sched.trees = false,
-                    false => self.sched.checkable = Some(false),
+                match (mixed, treed) {
+                    (true, _) => {
+                        self.mixed_refused = true;
+                        self.sched.checkable = checkable;
+                    }
+                    (false, true) => self.sched.trees = false,
+                    (false, false) => self.sched.checkable = Some(false),
                 }
                 self.sched.logits(&plan, &mut loaded.staging.rows);
                 self.execute(&plan)
@@ -6041,7 +6076,7 @@ impl Engine {
             gpu_ns,
             kv_tokens,
         );
-        // A plain decode step or a check step (which feeds no prompt) prices the next checks; a
+        // A plain decode step or a check step feeding no prompt prices the next checks; a
         // backend without GPU timing gives the step's own time.
         let priced = before.is_some() && prices_checks(&plan, captured);
         if let Some(before) = before
@@ -6439,9 +6474,10 @@ impl Engine {
         // ponytail: deltas and adapters run eager (their buffers are the version's, with no host
         // sync); capture them with the version in the graph key when a fully resident MoE shows the
         // eager cost (a host-expert layer refuses them too: the target MoE on 16 GB measured no gap).
-        // A check step's chunks are all checks (the scheduler keeps prompts out of it), which the
-        // model computes as decode rows at decode's `splits`. It captures at its exact shape on the
-        // second hit; per-chunk lengths and row values are data the replay reads.
+        // A check step's chunks are all checks (the scheduler keeps prompts out of it unless
+        // LARCH_GUESS_IN_PROMPT=1, whose mixed steps run eager), which the model computes as decode
+        // rows at decode's `splits`. It captures at its exact shape on the second hit; per-chunk
+        // lengths and row values are data the replay reads.
         // A drafter taps every row of every step but one that taps activations, whose sequences
         // then lose their draft context (see `Draft::observe`). Its taps land in fixed buffers
         // whatever it taps, so a pure decode step captures them; its graphs get their own keys.
@@ -6479,6 +6515,7 @@ impl Engine {
             || self.sched.version != 0
             || (*drafted && backend != Backend::Cuda)
             || images
+            || plan.prompts > 0
         {
             None
         } else if plan.guessed > 0 {
@@ -6790,9 +6827,10 @@ impl Engine {
         }
         if treed {
             // Each check row's mask: its parent's and its own bit (a chain's parent the row before).
+            // Prompt chunks after the checks attend causally: their rows' masks stay 0, unread.
             let masks = &mut packed[tree_at..];
             let mut m = 0;
-            for &(id, _, len) in &plan.prefill {
+            for &(id, _, len) in plan.checks() {
                 let tree = &req(id).tree;
                 for t in 0..len {
                     let parent = match t {
@@ -6879,6 +6917,10 @@ impl Engine {
             logits_rows: t(7)?,
             attn_splits: splits,
             check: as_check,
+            prompt_chunks: plan.prompts as u32,
+            prompt_rows: (plan.prefill[plan.prefill.len() - plan.prompts..].iter())
+                .map(|p| p.2 as u32)
+                .sum(),
             tree_mask: match treed {
                 true => Some(Tensor::new(
                     &loaded.input,
@@ -6888,8 +6930,6 @@ impl Engine {
                 )?),
                 false => None,
             },
-            prompt_chunks: 0,
-            prompt_rows: 0,
         };
         let mc = loaded.model.config();
         let (vocab, d_model) = (mc.vocab, mc.d_model as usize);
@@ -14808,6 +14848,68 @@ mod tests {
                 let (out, stats) = run(Arch::Llama, true, 8, Box::new(PromptLookup), &reqs);
                 same(&out, &plain);
                 assert!(unchecked(stats), "{stats:?}");
+            }
+        }
+
+        /// With checks beside prompts ([`crate::sched::guess_in_prompt`], LARCH_GUESS_IN_PROMPT=1) the
+        /// running chats of a folding recurrent model keep checking while a later request's prompt
+        /// goes in chunks, in the same steps (the chunks after the checks), and every output is that
+        /// of each request alone, bit for bit: exact checks compute each row as a one-row decode, the
+        /// prompt's rows in such a step too, which the CPU's prompt kernels equal. (A plain decode row
+        /// beside a prompt's chunk takes the chunk's kernels, so without the switch the chats' outputs
+        /// shift with when the prompt arrives.) Without the switch no step mixes.
+        #[test]
+        fn checks_beside_a_prompt_keep_output() {
+            for seed in 0..3 {
+                let mut reqs = prompts(seed);
+                reqs.truncate(1);
+                let mut z = seed + 100;
+                let late: Vec<u32> = (0..200)
+                    .map(|_| {
+                        z = mix(z);
+                        (z % u64::from(tiny::VOCAB)) as u32
+                    })
+                    .collect();
+                reqs.push(Request::new(late, 12));
+                // The chats, then the late prompt after `turns` steps (None: each request alone).
+                let go =
+                    |guesses: u32, d: Box<dyn Drafter + Send>, mixed: bool, turns: Option<u32>| {
+                        let (mut e, h) = engine(Arch::Qwen35, guesses, d, 0, false);
+                        e.mix = mixed;
+                        e.cfg.values[knob_id::PREFILL_CHUNK_TOKENS as usize] = 48.0;
+                        let submit = |r: &Request| h.submit(r.clone()).unwrap();
+                        let outs = match turns {
+                            Some(n) => {
+                                let mut hs = vec![submit(&reqs[0])];
+                                for _ in 0..n {
+                                    assert!(e.turn().unwrap());
+                                }
+                                hs.push(submit(&reqs[1]));
+                                drive(&mut e, &hs)
+                            }
+                            // One at a time, the late prompt a row a step: each of its rows then takes the
+                            // one-row kernels, as a mixed step's exact rows do.
+                            None => {
+                                let mut outs = drive(&mut e, &[submit(&reqs[0])]);
+                                e.cfg.values[knob_id::PREFILL_CHUNK_TOKENS as usize] = 1.0;
+                                outs.extend(drive(&mut e, &[submit(&reqs[1])]));
+                                outs
+                            }
+                        };
+                        (outs, h.guess_stats(), e.sched.mixed_steps)
+                    };
+                let (alone, _, _) = go(0, Box::new(PromptLookup), false, None);
+                let refs = refs(&reqs, &alone);
+                let (out, stats, steps) =
+                    go(8, Box::new(Oracle(refs.clone(), seed)), true, Some(4));
+                for (i, (o, a)) in out.iter().zip(&alone).enumerate() {
+                    let at = o.logprobs.iter().zip(&a.logprobs).position(|(x, y)| x != y);
+                    assert!(o == a, "seed {seed}: request {i} differs at {at:?}");
+                }
+                assert!(stats.kept > 0, "seed {seed}: {stats:?}");
+                assert!(steps > 0, "seed {seed}: no step mixed");
+                let (_, _, steps) = go(8, Box::new(Oracle(refs, seed)), false, Some(4));
+                assert_eq!(steps, 0, "seed {seed}: off, a step mixed");
             }
         }
 

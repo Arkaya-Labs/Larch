@@ -573,6 +573,17 @@ fn guess_while_waiting() -> bool {
     *ON.get_or_init(|| std::env::var("LARCH_GUESS_WHILE_WAITING").is_ok_and(|v| v == "1"))
 }
 
+/// LARCH_GUESS_IN_PROMPT=1 ([`Scheduler::guess_in_prompt`]): while a prompt has rows to feed, the
+/// running chats still check their guesses, in the prompt's step ([`StepPlan::prompts`]), on a
+/// model that takes such steps ([`larch_model::Model::mixed_checks`]). Without it every step that
+/// feeds a prompt decodes its chats plainly: at 16 conversations (M5, q36, 11 Dec, DM1's best
+/// arm) 243 prompt steps of about 292 ms each checked no guess. Off by default until a Mac A/B at 16
+/// conversations (estimate +4-5% best, -1% worst).
+pub(crate) fn guess_in_prompt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARCH_GUESS_IN_PROMPT").is_ok_and(|v| v == "1"))
+}
+
 /// The state slots a hybrid load holds past its seats for cut saves' row snapshots: one with
 /// [`cut_room_parked`], else none. With a slot for each seat and every seat taken, a start takes
 /// the one parked state's slot that just freed and [`Scheduler::cut_room`] finds none left (16
@@ -1218,6 +1229,9 @@ pub(crate) struct StepPlan {
     /// Guessed rows the step checks, beyond one row a checked sequence; prefill chunks get the
     /// rest of the token budget and the logits rows.
     pub(crate) guessed: usize,
+    /// With guesses ([`Self::guessed`]), the prompt chunks the step feeds after its checks, the last
+    /// entries of `prefill` ([`Scheduler::guess_in_prompt`]); 0 for any other step.
+    pub(crate) prompts: usize,
     /// (slot, checkpoint) the engine loads before the step, before the copies: rows that start
     /// where a checkpoint holds their state, or a parked state in host memory.
     pub(crate) loads: Vec<(u32, Checkpoint)>,
@@ -1247,9 +1261,19 @@ impl StepPlan {
     pub(crate) fn counts(&self) -> (u32, u32, u32) {
         let (nd, np) = (self.decode.len() as u32, self.prefill.len() as u32);
         if self.guessed > 0 {
-            return (nd + np, 0, 0);
+            let fed = &self.prefill[self.prefill.len() - self.prompts..];
+            let tokens = fed.iter().map(|p| p.2 as u32).sum();
+            return (nd + np - fed.len() as u32, fed.len() as u32, tokens);
         }
         (nd, np, self.prefill.iter().map(|p| p.2 as u32).sum())
+    }
+
+    /// The step's check chunks: with guesses, `prefill` before its prompt chunks; else none.
+    pub(crate) fn checks(&self) -> &[(u64, usize, usize)] {
+        match self.guessed > 0 {
+            true => &self.prefill[..self.prefill.len() - self.prompts],
+            false => &[],
+        }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -1415,6 +1439,9 @@ pub(crate) struct Scheduler {
     /// leaves ([`Self::stalled_head`]) (LARCH_GUESS_WHILE_WAITING=1, [`guess_while_waiting`]);
     /// else it counts every queued request on a free seat, as before.
     pub(crate) guess_while_waiting: bool,
+    /// The running chats check beside a prompt's chunk ([`guess_in_prompt`] and a model that takes
+    /// such steps): the engine sets it before each schedule. Else a prompt keeps every step plain.
+    pub(crate) guess_in_prompt: bool,
     /// The queued request whose start last found no blocks ([`Self::starts`]: its KV could not
     /// come back into the pool, or its first chunk did not fit), and [`Self::left`] then.
     start_stall: Option<(u64, u64)>,
@@ -1559,6 +1586,9 @@ pub(crate) struct Scheduler {
     /// The most sequences one planned step checked.
     #[cfg(test)]
     pub(crate) most_checks: usize,
+    /// The planned steps that checked beside prompt chunks ([`StepPlan::prompts`]).
+    #[cfg(test)]
+    pub(crate) mixed_steps: usize,
     /// When the last step that ran a prompt chunk beside decode rows was planned, and the share
     /// of its time those rows then run alone.
     chunk_at: Option<(u64, f64)>,
@@ -1639,6 +1669,7 @@ impl Scheduler {
             cut_claims: 0,
             cut_room_parked: cut_room_parked(),
             guess_while_waiting: guess_while_waiting(),
+            guess_in_prompt: false,
             start_stall: None,
             left: 0,
             retire: Vec::new(),
@@ -1710,6 +1741,8 @@ impl Scheduler {
             shadow: HashMap::new(),
             #[cfg(test)]
             most_checks: 0,
+            #[cfg(test)]
+            mixed_steps: 0,
             version: 0,
             hold: false,
         }
@@ -3472,8 +3505,12 @@ impl Scheduler {
             }
             self.room(&mut plan, lim, 0);
             self.decode(&mut plan, d);
-            let chat = (plan.decode.iter()).any(|id| self.reqs[id].class == Class::Foreground);
-            if plan.decode.is_empty() {
+            // A chat that checks decodes too ([`Self::guess_in_prompt`]).
+            let decoding = plan.decode.iter().chain(plan.checks().iter().map(|p| &p.0));
+            let chat = decoding
+                .clone()
+                .any(|id| self.reqs[id].class == Class::Foreground);
+            if decoding.count() == 0 {
                 self.prefill(lim, &mut plan, now);
             } else if self.decode_share > 0.0 {
                 if now >= self.prefill_due {
@@ -3495,7 +3532,9 @@ impl Scheduler {
                 }
                 self.prefill(lim, &mut plan, now);
             }
-            if !plan.decode.is_empty() && !plan.prefill.is_empty() && plan.guessed == 0 {
+            let fed = plan.prefill.iter().filter(|p| self.reqs[&p.0].guesses == 0);
+            let fed = fed.count() > 0;
+            if (!plan.decode.is_empty() || plan.guessed > 0) && fed {
                 let paced = (plan.prefill.iter()).any(|p| self.reqs[&p.0].reads_pin);
                 let share = if self.decode_share > 0.0 {
                     self.decode_share
@@ -3509,6 +3548,7 @@ impl Scheduler {
                 }
             }
         }
+        self.order_checks(&mut plan);
         self.snapshots(&mut plan);
         // With pages on the SSD the pool holds a sequence's first and newest pages, and paging out
         // gives every other one: a prompt running alone that still finds no block for its next chunk
@@ -3877,14 +3917,15 @@ impl Scheduler {
     /// The guessed rows a step may check: none for a model that refused a check, while a
     /// teacher-forced run observes (its rows take the spare logits rows), or while a prompt has
     /// rows to feed (`used` tokens planned, a chunk to continue, a request that could start:
-    /// [`Self::prompts`]): a check step holds only decode rows and checks, which the model
-    /// computes as decode rows (`StepBatch::check`), so prompts never wait on guesses. Else the
-    /// room left up to [`Self::check_rows`] beside one row a decoding sequence, within the logits
-    /// rows past one a seat; [`Self::decode_rows`] checks at most [`Self::guess_chats`] sequences
-    /// in it.
+    /// [`Self::prompts`]) unless [`Self::guess_in_prompt`]: a check step holds only decode rows and
+    /// checks, which the model computes as decode rows (`StepBatch::check`), so prompts never wait
+    /// on guesses. Else the room left up to [`Self::check_rows`] beside one row a decoding
+    /// sequence, within the logits rows past one a seat; [`Self::decode_rows`] checks at most
+    /// [`Self::guess_chats`] sequences in it. With [`Self::guess_in_prompt`] the prompt's chunks
+    /// follow the checks in the step ([`Self::prefill`] plans them in what the checks leave).
     fn guess_room(&self, lim: &Limits, used: usize, decoding: usize) -> usize {
         // A drafter reads its own pool through the block table, which holds no page on the SSD.
-        if self.prompts(lim, used)
+        if (!self.guess_in_prompt && self.prompts(lim, used))
             || self.guess_max == 0
             || self.pages_live()
             || self.checkable == Some(false)
@@ -4662,6 +4703,10 @@ impl Scheduler {
     pub(crate) fn uncheck(&mut self, plan: &mut StepPlan, id: u64) {
         let r = self.reqs.get_mut(&id).expect("request");
         plan.guessed -= r.guesses;
+        if plan.guessed == 0 {
+            // No check is left beside the prompt chunks: a plain prompt step.
+            plan.prompts = 0;
+        }
         r.hits.refused(r.guesses as u32, 0);
         r.unguess();
         for b in r.seq.blocks.drain(blocks_for(r.seq.n_kv + 1)..) {
@@ -4679,23 +4724,50 @@ impl Scheduler {
         self.checkable.get_or_insert(false);
     }
 
+    /// With guesses, puts the step's check chunks before its prompt chunks (prefill first plans the
+    /// prompts first), each group in its order, and counts the prompt chunks ([`StepPlan::prompts`]):
+    /// the model routes a check step's prompt chunks after its checks ([`Self::guess_in_prompt`]).
+    fn order_checks(&mut self, plan: &mut StepPlan) {
+        plan.prompts = 0;
+        if plan.guessed == 0 {
+            return;
+        }
+        plan.prefill.sort_by_key(|p| self.reqs[&p.0].guesses == 0);
+        plan.prompts = (plan.prefill.iter())
+            .filter(|p| self.reqs[&p.0].guesses == 0)
+            .count();
+        #[cfg(test)]
+        {
+            self.mixed_steps += usize::from(plan.prompts > 0);
+        }
+    }
+
     /// Continues chunked prompts, then starts waiting requests, oldest first, within the token budget.
     /// A chunk short of blocks waits, and nothing behind it jumps the queue; if nothing else would
     /// run, running sequences newer than it are preempted so the oldest prompt goes on. With a
     /// background request admitted, the foreground chunks and starts go first, then the background
     /// ones; a foreground start that waits holds back the background starts, not their chunks.
     fn prefill(&mut self, lim: &Limits, plan: &mut StepPlan, now: u64) {
-        // A check step feeds no prompt (see `guess_room`, which plans none while one waits).
-        if plan.guessed > 0 {
+        // A check step feeds no prompt (see `guess_room`, which plans none while one waits), unless
+        // [`Self::guess_in_prompt`]: its chunks then take what the checks leave of the budget.
+        if plan.guessed > 0 && !self.guess_in_prompt {
             return;
         }
+        // Checks beside the chunks ([`Self::guess_in_prompt`]) take their rows past one a chat from
+        // it, so the step's rows stay within what a step of plain decode rows and chunks reaches.
         let mut budget = lim.prefill_chunk_tokens;
         if lim.policy == Policy::Balanced {
-            budget = budget.saturating_sub(plan.decode.len());
+            let checked: usize = plan.checks().iter().map(|p| p.2).sum();
+            budget = budget.saturating_sub(plan.decode.len() + checked);
+        } else {
+            budget = budget.saturating_sub(plan.guessed);
         }
         // Every seat has at most one logits row unless observed; an observed chunk of `len` has up
-        // to `len`, so its extra rows come out of what `logit_rows` holds beyond one a seat.
-        let mut extra = lim.logit_rows.saturating_sub(lim.max_batch_seqs);
+        // to `len`, so its extra rows come out of what `logit_rows` holds beyond one a seat, as a
+        // check's guessed rows do.
+        let mut extra = lim
+            .logit_rows
+            .saturating_sub(lim.max_batch_seqs + plan.guessed);
         if self.background == 0 {
             if self.chunks(plan, None, (&mut budget, &mut extra)) {
                 self.starts(lim, plan, now, None, (&mut budget, &mut extra));
@@ -9724,6 +9796,60 @@ mod tests {
             (plan.guessed, plan.prefill.as_slice()),
             (0, &[(2, 0, 20)][..])
         );
+    }
+
+    /// With [`Scheduler::guess_in_prompt`] a running chat checks beside a later prompt's chunk, its
+    /// check first and the chunk after it ([`StepPlan::prompts`]), the chunk taking the check's
+    /// guessed rows from its budget, so the step's rows stay within a plain step's (decode first:
+    /// one a chat beside a full chunk; balanced: the chunk's budget in all). Prefill first plans
+    /// the chunk first, and the check still goes before it. Without the switch the chat decodes
+    /// plainly beside the chunk, as before.
+    #[test]
+    fn checks_go_before_a_prompts_chunk() {
+        for (policy, on) in [
+            (Policy::DecodeFirst, false),
+            (Policy::DecodeFirst, true),
+            (Policy::Balanced, true),
+            (Policy::PrefillFirst, true),
+        ] {
+            let what = format!("{policy:?} {on}");
+            let (mut s, _, _rx) = guessing(64, &[(1, 3)]);
+            let limits = lim(policy, 8, 64, 0.95);
+            s.guess_in_prompt = on;
+            for t in 1..3 {
+                let plan = s.schedule(&limits, t);
+                s.complete(&plan, [token(1)], t);
+            }
+            // Prefill first plans the chunk before the checks: a short prompt leaves them room.
+            let n = if policy == Policy::PrefillFirst {
+                30
+            } else {
+                100
+            };
+            let (r, _rx2, _) = req(2, vec![6; n], 1000, 0);
+            s.admit(r);
+            let plan = s.schedule(&limits, 3);
+            let rows = plan.decode.len() + plan.prefill.iter().map(|p| p.2).sum::<usize>();
+            if !on {
+                assert_eq!((plan.guessed, plan.prompts), (0, 0), "{what}");
+                assert_eq!(plan.decode, [1], "{what}");
+                assert_eq!(plan.prefill, [(2, 0, 64)], "{what}");
+                continue;
+            }
+            assert_eq!((plan.guessed, plan.prompts), (4, 1), "{what}");
+            assert_eq!(plan.checks(), [(1, 4, 5)], "{what}");
+            let chunk = match policy {
+                Policy::DecodeFirst => 60,
+                Policy::Balanced => 59,
+                _ => 30,
+            };
+            assert_eq!(plan.prefill[1], (2, 0, chunk), "{what}");
+            assert!(
+                rows <= 64 + usize::from(policy == Policy::DecodeFirst),
+                "{what}: {rows}"
+            );
+            assert_eq!(plan.counts(), (1, 1, chunk as u32), "{what}");
+        }
     }
 
     /// A check beside a decode row is no prompt chunk, so it arms no pacing wait.
