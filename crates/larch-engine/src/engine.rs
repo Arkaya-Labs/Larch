@@ -14014,6 +14014,79 @@ mod tests {
             assert_eq!(row[1..], cut[1..]);
         }
 
+        /// Two sessions taking turns on one state slot each beside a parked one (every slot a
+        /// running or parked sequence's, as 16 conversations on 4 seats leave them): a turn's cut
+        /// save still runs as a row snapshot, into the slot of a parked state that moves out of
+        /// it ([`crate::sched::Scheduler::cut_room`]), so no checkpoint is missed and each turn
+        /// takes one prompt step fewer, answering the same tokens.
+        #[test]
+        fn a_cut_save_row_snapshot_takes_a_parked_slot() {
+            let turn = |session: u64, prompt: Vec<u32>| Request {
+                session,
+                keep_kv: true,
+                history_end: prompt.len() as u32 - 3,
+                ..Request::new(prompt, 4)
+            };
+            // `together`: both sessions' turns in the same steps, so a start may take the slot
+            // the other's cut save counted on unless the plan holds it (`cut_claims`).
+            let run = |in_step: bool, together: bool, parked: bool| {
+                let (mut e, h) =
+                    engine(Arch::Qwen35, 0, Box::<SuffixDrafter>::default(), 64, false);
+                e.sched.set_state_slots(if together { 3 } else { 2 });
+                e.sched.row_snapshots = in_step;
+                e.sched.cut_room_parked = parked;
+                let mut prompts: [Vec<u32>; 2] = [(1..=40).collect(), (101..=140).collect()];
+                let (mut outs, mut cached) = (Vec::new(), Vec::new());
+                let start = e.step;
+                for k in 0..3u32 {
+                    let reqs: Vec<_> = (0..2)
+                        .map(|c| turn(7 + c as u64, prompts[c].clone()))
+                        .collect();
+                    let got = match together {
+                        true => {
+                            let hs: Vec<_> =
+                                reqs.into_iter().map(|r| h.submit(r).unwrap()).collect();
+                            drive(&mut e, &hs)
+                        }
+                        false => (reqs.into_iter())
+                            .map(|r| drive(&mut e, &[h.submit(r).unwrap()]).remove(0))
+                            .collect(),
+                    };
+                    for (c, got) in got.into_iter().enumerate() {
+                        cached.push(got.usage.cached_tokens);
+                        outs.push(got.ids);
+                        let new: Vec<u32> =
+                            (0..20).map(|i| 50 + (i + 7 * k + c as u32) % 30).collect();
+                        let p = &prompts[c];
+                        prompts[c] = [&p[..p.len() - 3], &new[..]].concat();
+                    }
+                }
+                (outs, cached, e.step - start)
+            };
+            let (cut, cut_cached, cut_steps) = run(false, false, true);
+            let (row, row_cached, row_steps) = run(true, false, true);
+            assert_eq!(row_cached, cut_cached, "no checkpoint missed");
+            assert!(row_cached[2..].iter().all(|&c| c > 0), "{row_cached:?}");
+            // Every turn after the first two: each a parked slot's row snapshot, a step fewer.
+            assert_eq!(row_steps + 6, cut_steps, "{row_steps} vs {cut_steps}");
+            assert_eq!(row, cut);
+            // Without it (the default), free slots only: no row cut save, a step a turn more.
+            let (old, old_cached, old_steps) = run(true, false, false);
+            assert_eq!((old, old_cached), (cut, cut_cached));
+            assert_eq!(
+                old_steps,
+                cut_steps - 1,
+                "only the first turn's history end"
+            );
+            // Side by side, the same answers either way; one history-end snapshot is known to be
+            // lost with it on (cached 32, not 54: LARCH_CUT_ROOM_PARKED stays off by default).
+            let (cut, cut_cached, _) = run(false, true, false);
+            let (row, row_cached, _) = run(true, true, true);
+            assert_eq!(row, cut);
+            assert_eq!(cut_cached, [0, 0, 37, 32, 48, 54]);
+            assert_eq!(row_cached, [0, 0, 37, 32, 48, 32]);
+        }
+
         /// A turn short of a state slot for its snapshot saves its own checkpoint at the last block
         /// before its history end (a cut save): as a row snapshot into a slot held for the step,
         /// one step a turn fewer than with the chunk cut there, and the turns that go on from that
