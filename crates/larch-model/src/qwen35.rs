@@ -333,6 +333,11 @@ pub(super) struct States {
     links: Option<[Link; 2]>,
     /// Qwen 4's n-gram conv state, [`Transformer::ple_slot_bytes`] a slot.
     ple: Option<Buffer>,
+    /// One slot's state in link memory, laid out as [`Transformer::state_bytes`] gives it, made at
+    /// the first [`Transformer::read_state`] that copies on the device ([`state_device_copy`]):
+    /// the slot's layers are copied into it in stream order and read after one wait, not one
+    /// download (a wait on Metal) a layer.
+    stage: std::cell::RefCell<Option<(Buffer, Link)>>,
     slots: u32,
     phys: u32,
     map: Vec<u32>,
@@ -622,6 +627,16 @@ fn state_buffers(
 fn state_link() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARCH_STATE_LINK").is_ok_and(|v| v == "1"))
+}
+
+/// LARCH_STATE_DEVICE_COPY=0: a state slot's copy into another ([`Transformer::copy_slot`]) goes
+/// through the host, a download and an upload a layer, and a read of one
+/// ([`Transformer::read_state`]) downloads each layer, as before. By default the copy runs on the
+/// device (`larch_buffer_copy`) with no wait, and the read copies every layer into one link buffer
+/// on the device and waits once. A backend without the copy falls back to the old way.
+fn state_device_copy() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARCH_STATE_DEVICE_COPY").map_or(true, |v| v != "0"))
 }
 
 /// LARCH_REPLAY_STATE_ONLY=0: a check's replay on Metal runs `fused_gdn` whole, its gated norm written to a
@@ -941,6 +956,7 @@ impl Transformer {
             ssm: ssm_buf,
             links,
             ple,
+            stage: Default::default(),
             slots,
             phys,
             map: (0..slots).collect(),
@@ -1062,9 +1078,8 @@ impl Transformer {
 
     /// Copies `from` into `to` in every layer, after the queued work: `to` then runs on from where
     /// `from` stands. The state an engine keeps for a sequence's next turn; onto itself, it moves
-    /// a slot that lives in a spare home and frees the spare.
-    // ponytail: through the host (the ABI has no device copy); 64 MB a slot on the 35B. Add a copy
-    // op when a profile shows it beside the prefill it saves.
+    /// a slot that lives in a spare home and frees the spare. On the device in stream order, no
+    /// wait ([`state_device_copy`]); else through the host.
     pub fn copy_slot(&mut self, s: &Stream, from: u32, to: u32) -> Result<(), KError> {
         self.settle(s)?;
         let pc = self.ple_slot_bytes();
@@ -1080,6 +1095,25 @@ impl Transformer {
         }
         st.release(to);
         let (conv, ssm) = h.slot_bytes();
+        if state_device_copy() {
+            let mut copies = Vec::with_capacity(2 * h.gdn_layers() as usize + 1);
+            for layer in 0..u64::from(h.gdn_layers()) {
+                let at = |slot: u32| layer * u64::from(st.phys) + u64::from(slot);
+                copies.push((&st.conv, at(src) * conv, at(to) * conv, conv));
+                copies.push((&st.ssm, at(src) * ssm, at(to) * ssm, ssm));
+            }
+            if let Some(c) = &st.ple {
+                copies.push((c, u64::from(src) * pc, u64::from(to) * pc, pc));
+            }
+            match copies
+                .iter()
+                .try_for_each(|&(b, from, to, n)| s.copy(b, from, b, to, n))
+            {
+                // The backend has no copy: nothing was copied yet, so the host way below does all.
+                Err(KError::Unsupported) => {}
+                r => return r,
+            }
+        }
         let mut host = vec![0u8; conv.max(ssm).max(pc) as usize];
         // Link memory: `src` as the queued work leaves it, read in place; the uploads below write
         // only `to`.
@@ -1133,6 +1167,9 @@ impl Transformer {
             return Err(KError::InvalidArg);
         }
         let pc = self.ple_slot_bytes() as usize;
+        if st.links.is_none() && state_device_copy() && self.read_staged(s, p, out)? {
+            return Ok(());
+        }
         let (out, tail) = out.split_at_mut(out.len() - pc);
         if let Some(c) = &st.ple {
             s.download(c, p * pc as u64, tail)?;
@@ -1156,6 +1193,46 @@ impl Transformer {
             }
         }
         Ok(())
+    }
+
+    /// [`Self::read_state`] of physical slot `p` through [`States::stage`]: every layer copied
+    /// into it on the device, then one wait. False, reading nothing, where the backend has no copy
+    /// or no link memory; the caller reads it the old way.
+    fn read_staged(&self, s: &Stream, p: u64, out: &mut [u8]) -> Result<bool, KError> {
+        let (Some(h), Some(st)) = (&self.hybrid, &self.states) else {
+            return Err(KError::InvalidArg);
+        };
+        let mut stage = st.stage.borrow_mut();
+        if stage.is_none() {
+            match Buffer::alloc_link(s.device(), out.len() as u64) {
+                Ok(made) => *stage = Some(made),
+                Err(KError::Unsupported) => return Ok(false),
+                Err(e) => return Err(e),
+            }
+        }
+        let (buf, link) = stage.as_ref().expect("made above");
+        let (conv, ssm) = h.slot_bytes();
+        let pc = self.ple_slot_bytes();
+        let mut copies = Vec::with_capacity(2 * h.gdn_layers() as usize + 1);
+        for layer in 0..u64::from(h.gdn_layers()) {
+            let at = layer * u64::from(st.phys) + p;
+            let o = layer * (conv + ssm);
+            copies.push((&st.conv, at * conv, o, conv));
+            copies.push((&st.ssm, at * ssm, o + conv, ssm));
+        }
+        if let Some(c) = &st.ple {
+            copies.push((c, p * pc, out.len() as u64 - pc, pc));
+        }
+        match copies
+            .iter()
+            .try_for_each(|&(b, from, to, n)| s.copy(b, from, buf, to, n))
+        {
+            Err(KError::Unsupported) => return Ok(false),
+            r => r?,
+        }
+        s.sync()?;
+        link.read(0, out)?;
+        Ok(true)
     }
 
     /// Writes [`Self::state_bytes`]' bytes into `slot`, after the queued work: a reload carries a

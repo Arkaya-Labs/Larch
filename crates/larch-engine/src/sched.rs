@@ -207,7 +207,7 @@ pub(crate) struct Seq {
     pub(crate) host: Option<Vec<u8>>,
     /// That state on disk instead, once host memory had no room for it ([`Scheduler::spill_room`]);
     /// its next turn reads it back ([`Scheduler::unspill_state`]).
-    pub(crate) disk: Option<std::fs::File>,
+    pub(crate) disk: Option<StateFile>,
     /// Its last turn ended in tool calls ([`Scheduler::awaits_tools`]): it is back in seconds.
     awaits_tools: bool,
     /// Its KV moved out of the pool instead of going ([`Scheduler::spill_kv`]): `blocks` is
@@ -225,7 +225,103 @@ pub(crate) struct Seq {
 #[derive(Debug)]
 pub(crate) enum Held {
     Ram(Arc<Vec<u8>>),
-    Disk(std::fs::File),
+    Disk(StateFile),
+}
+
+/// A recurrent state in an unnamed file ([`to_file`]), written and read back on threads of its own
+/// ([`state_files_async`]), so a 64 MB state's write or read does not hold up the engine thread's
+/// step plan: the scheduler reads ahead the states of the requests that start soon
+/// ([`Scheduler::prefetch_states`]) and waits only for a read not yet done.
+#[derive(Debug)]
+pub(crate) enum StateFile {
+    /// Written.
+    Done(std::fs::File),
+    /// Being written, or read ahead: the file once written, with its bytes once read.
+    Busy(std::thread::JoinHandle<std::io::Result<(std::fs::File, Option<Vec<u8>>)>>),
+    /// Its read ahead found no thread to run on; reading it back fails.
+    Lost,
+}
+
+impl StateFile {
+    /// `bytes` in a new unnamed file in `dir`: written on a thread of its own where
+    /// [`state_files_async`], else now (None where it cannot be written). A write that fails on
+    /// its thread fails the read back ([`Self::take`]), which drops the state, as a file that
+    /// cannot be read does.
+    fn write(dir: Option<&std::path::Path>, bytes: Vec<u8>) -> Option<Self> {
+        if !state_files_async() {
+            return to_file(dir, &bytes).map(Self::Done);
+        }
+        let dir = dir.map(std::path::Path::to_path_buf);
+        let job = std::thread::Builder::new()
+            .name("larch-state-write".into())
+            .spawn(move || {
+                use std::io::Write;
+                let mut file = unnamed_file(dir.as_deref())?;
+                file.write_all(&bytes)?;
+                Ok((file, None))
+            })
+            .ok()?;
+        Some(Self::Busy(job))
+    }
+
+    /// Reads the bytes back on a thread of its own, after the write where that is still going, for
+    /// [`Self::take`]. Unchanged once a read is under way, or where [`state_files_async`] is off.
+    /// Where no thread starts, the state is lost: its read back fails, as an unreadable file's.
+    fn prefetch(self) -> Self {
+        if !state_files_async() || self.prefetched() {
+            return self;
+        }
+        let read = move || {
+            let (mut file, bytes) = match self {
+                Self::Done(file) => (file, None),
+                Self::Busy(job) => job
+                    .join()
+                    .map_err(|_| std::io::Error::other("a state file's thread panicked"))??,
+                Self::Lost => return Err(std::io::Error::other("a state file was lost")),
+            };
+            let bytes = match bytes {
+                Some(b) => b,
+                None => from_file(&mut file)?,
+            };
+            Ok((file, Some(bytes)))
+        };
+        match std::thread::Builder::new()
+            .name("larch-state-read".into())
+            .spawn(read)
+        {
+            Ok(job) => Self::Busy(job),
+            Err(_) => Self::Lost,
+        }
+    }
+
+    /// Being written, or read ahead already: [`Self::take`] waits for no more than what is left.
+    /// A read ahead of a write still going ([`Self::prefetch`]) joins it.
+    fn prefetched(&self) -> bool {
+        matches!(self, Self::Busy(_) | Self::Lost)
+    }
+
+    /// The bytes written: the read ahead's, else read now.
+    fn take(self) -> std::io::Result<Vec<u8>> {
+        let (mut file, bytes) = match self {
+            Self::Done(file) => (file, None),
+            Self::Busy(job) => job
+                .join()
+                .map_err(|_| std::io::Error::other("a state file's thread panicked"))??,
+            Self::Lost => return Err(std::io::Error::other("a state file was lost")),
+        };
+        match bytes {
+            Some(bytes) => Ok(bytes),
+            None => from_file(&mut file),
+        }
+    }
+}
+
+/// LARCH_STATE_FILES_ASYNC=0: a parked state's or checkpoint's file is written and read back on the
+/// engine thread while it plans a step, as before. By default threads of their own write it and
+/// read it ahead ([`StateFile`]).
+fn state_files_async() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARCH_STATE_FILES_ASYNC").map_or(true, |v| v != "0"))
 }
 
 /// A new unnamed file in `dir`, or in the temp folder when None ([`crate::EngineOptions::kv_spill_dir`]).
@@ -244,10 +340,11 @@ fn to_file(dir: Option<&std::path::Path>, bytes: &[u8]) -> Option<std::fs::File>
     Some(file)
 }
 
-/// What [`to_file`] wrote.
+/// What [`to_file`] wrote, into a buffer of the file's length (not grown as it reads).
 fn from_file(file: &mut std::fs::File) -> std::io::Result<Vec<u8>> {
     use std::io::{Read, Seek};
-    let mut bytes = Vec::new();
+    let len = file.metadata().map_or(0, |m| m.len() as usize);
+    let mut bytes = Vec::with_capacity(len);
     file.rewind()?;
     file.read_to_end(&mut bytes)?;
     Ok(bytes)
@@ -2612,11 +2709,12 @@ impl Scheduler {
             return false;
         }
         let p = self.parked.get_mut(&session).expect("parked");
-        let host = p.host.as_ref().expect("a state in host memory");
-        let Some(file) = to_file(self.kv_spill_dir.as_deref(), host) else {
+        let host = p.host.take().expect("a state in host memory");
+        let kept = (!state_files_async()).then(|| host.clone());
+        let Some(file) = StateFile::write(self.kv_spill_dir.as_deref(), host) else {
+            p.host = kept;
             return false;
         };
-        p.host = None;
         p.disk = Some(file);
         if diagnostics() {
             eprintln!("larch_state_disk,out,{session}");
@@ -2632,10 +2730,13 @@ impl Scheduler {
         let Some(p) = self.parked.get_mut(&session) else {
             return;
         };
-        let Some(mut file) = p.disk.take() else {
+        let Some(file) = p.disk.take() else {
             return;
         };
-        match from_file(&mut file) {
+        if diagnostics() {
+            eprintln!("larch_state_disk,read,{session},{}", file.prefetched());
+        }
+        match file.take() {
             Ok(state) => p.host = Some(state),
             Err(_) => {
                 eprintln!(
@@ -2647,6 +2748,31 @@ impl Scheduler {
         }
         if diagnostics() {
             eprintln!("larch_state_disk,in,{session}");
+        }
+    }
+
+    /// Reads ahead, on threads of their own ([`StateFile::prefetch`]), the parked states on disk of
+    /// the first `n` waiting requests' sessions, and the checkpoint a request's prompt resumes at
+    /// ([`Self::resume_at_cut`]), so their starts wait for no file.
+    fn prefetch_states(&mut self, n: usize) {
+        if !state_files_async() {
+            return;
+        }
+        for id in self.waiting.iter().take(n) {
+            let r = &self.reqs[id];
+            let Some(p) = self.parked.get_mut(&r.session) else {
+                continue;
+            };
+            p.disk = p.disk.take().map(StateFile::prefetch);
+            let lcp = (p.tokens.iter().zip(&r.seq.tokens))
+                .take_while(|(a, b)| a == b)
+                .count();
+            if lcp < p.n_kv && matches!(p.cut, Some((_, Held::Disk(_)))) {
+                let Some((at, Held::Disk(file))) = p.cut.take() else {
+                    unreachable!("matched above")
+                };
+                p.cut = Some((at, Held::Disk(file.prefetch())));
+            }
         }
     }
 
@@ -2742,7 +2868,7 @@ impl Scheduler {
         let p = self.parked.get_mut(&session).expect("parked");
         let state = match p.cut.take().expect("cut").1 {
             Held::Ram(state) => Arc::unwrap_or_clone(state),
-            Held::Disk(mut file) => match from_file(&mut file) {
+            Held::Disk(file) => match file.take() {
                 Ok(state) => state,
                 // Its parked state at the end still stands; only this way back is lost.
                 Err(_) => {
@@ -2804,7 +2930,8 @@ impl Scheduler {
         let held = match room {
             true => Some(Held::Ram(state)),
             false if self.disk_held().saturating_add(state.len()) <= self.kv_spill_bytes => {
-                to_file(self.kv_spill_dir.as_deref(), &state).map(Held::Disk)
+                StateFile::write(self.kv_spill_dir.as_deref(), Arc::unwrap_or_clone(state))
+                    .map(Held::Disk)
             }
             false => None,
         };
@@ -4509,6 +4636,7 @@ impl Scheduler {
         class: Option<Class>,
         (budget, extra): (&mut usize, &mut usize),
     ) -> bool {
+        self.prefetch_states(lim.max_batch_seqs);
         while *budget > 0 && self.running.len() < lim.max_batch_seqs {
             let reqs = &self.reqs;
             let Some(at) = self.waiting.iter().position(|id| {
@@ -10469,5 +10597,28 @@ mod tests {
             [32, 16, 32]
         );
         s.check();
+    }
+
+    /// A state file gives back the bytes written, read ahead or not, once or twice read ahead, a
+    /// read ahead started while the write still runs included.
+    #[test]
+    fn a_state_file_reads_back_what_it_wrote() {
+        let bytes: Vec<u8> = (0..(3 << 20) + 7)
+            .map(|i: u32| (i * 31 % 251) as u8)
+            .collect();
+        let plain = StateFile::write(None, bytes.clone()).expect("written");
+        assert_eq!(plain.take().unwrap(), bytes);
+        let ahead = StateFile::write(None, bytes.clone())
+            .expect("written")
+            .prefetch();
+        assert_eq!(ahead.prefetched(), state_files_async());
+        assert_eq!(ahead.prefetch().take().unwrap(), bytes);
+        let mut done = StateFile::write(None, bytes.clone()).expect("written");
+        if let StateFile::Busy(job) = done {
+            done = StateFile::Done(job.join().unwrap().unwrap().0);
+        }
+        assert!(!done.prefetched() || !state_files_async());
+        assert_eq!(done.prefetch().take().unwrap(), bytes);
+        assert!(StateFile::Lost.take().is_err());
     }
 }
