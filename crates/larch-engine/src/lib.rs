@@ -1970,11 +1970,13 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
             };
             let without = chats(terms(top.rows, top.draft_seats as usize, false)?);
             let ctx = max_context.min(c.ctx_train);
-            let full = cap
-                .max(1)
-                .saturating_mul(ctx.div_ceil(sched::BLOCK_TOKENS as u32));
+            let one = ctx.div_ceil(sched::BLOCK_TOKENS as u32);
+            let full = cap.max(1).saturating_mul(one);
             let target = match without {
-                Some(w) => fit::drafter_kv_floor(full, w.kv_blocks, fit::drafter_kv_half()),
+                Some(w) => {
+                    let (half, context) = (fit::drafter_kv_half(), fit::drafter_kv_context());
+                    fit::drafter_kv_floor(full, one, w.kv_blocks, half, context)
+                }
                 None => full,
             };
             // One switch at a time: the seat switch already serves a CUDA hybrid with host

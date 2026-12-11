@@ -537,26 +537,38 @@ pub(crate) fn costs_no_chat(with: Chats, without: Chats, target: u32) -> bool {
 }
 
 /// The KV blocks an automatic drafter must leave the chats ([`costs_no_chat`]'s `target`): every
-/// seat's full context (`full`), or, unless LARCH_DRAFTER_KV_HALF=0, no more than half of the
-/// plain plan's pool (`plain`, rounded up), whichever is fewer. Since multi-chat checks (PR 81) a
-/// drafter's seats pay for their KV: on the 24 GB M5 (q36, f16 KV, 4 seats, store off) the drafter
-/// at 4 seats left 1,276 blocks and still ran 4 chats at 125-131 tok/s against 88 without it, 8
-/// chats at 117.6 and 16 conversations at 118.8-121.7 (10 Dec), where a pool that must hold every
-/// seat's full serve context (tens of thousands of tokens each) never let it load past one chat.
-/// Host layers and state slots still may not pay for it (a host layer costs about the drafter's
-/// gain; 8 chats on one slot ran 40.4 against 77.2 tok/s).
-// ponytail: half is one measured point (24 GB, 35B MoE). Revisit with a 16 GB or 64 GB Mac run, or
-// when the guess-block reclaim's spills show up as a cost at 16 conversations.
-pub(crate) fn drafter_kv_floor(full: u32, plain: u32, lend_half: bool) -> u32 {
-    match lend_half {
-        true => full.min(plain.div_ceil(2)),
-        false => full,
+/// seat's full context (`full`), or, unless LARCH_DRAFTER_KV_HALF=0 (`half`), the fewest of that,
+/// half of the plain plan's pool (`plain`, rounded up) and, unless LARCH_DRAFTER_KV_CONTEXT=0
+/// (`context`), one seat's full context (`one`), which any chat can still take whole. Since
+/// multi-chat checks (PR 81) a drafter's seats pay for their KV: on the 24 GB M5 (q36, f16 KV, 4
+/// seats, store off) the drafter at 4 seats left 1,276 blocks and still ran 4 chats at 125-131
+/// tok/s against 88 without it, 8 chats at 117.6 and 16 conversations at 118.8-121.7 (10 Dec),
+/// where a pool that must hold every seat's full serve context (tens of thousands of tokens each)
+/// never let it load past one chat. Half the pool alone kept seats for a few blocks: on the same
+/// M5 with q8_0 KV pages (serve's 32,768-token plan, 10 Dec) 4 seats left 2,498 of the plain
+/// plan's 5,174 blocks and 1 seat 2,620, and half (2,587) took 1 seat where one context is 2,048
+/// blocks; plain serve's 2 seats ran 16 conversations at 117.6 tok/s against the bench's 4 at
+/// 135.4 (SP3c). Host layers and state slots still may not pay for it (a host layer costs about
+/// the drafter's gain; 8 chats on one slot ran 40.4 against 77.2 tok/s).
+// ponytail: half and one context are measured on one Mac (24 GB, 35B MoE). Revisit with a 16 GB
+// or 64 GB Mac run, or when the guess-block reclaim's spills show up as a cost at 16 conversations.
+pub(crate) fn drafter_kv_floor(full: u32, one: u32, plain: u32, half: bool, context: bool) -> u32 {
+    match (half, context) {
+        (true, true) => full.min(plain.div_ceil(2)).min(one),
+        (true, false) => full.min(plain.div_ceil(2)),
+        (false, _) => full,
     }
 }
 
 /// Whether LARCH_DRAFTER_KV_HALF leaves [`drafter_kv_floor`] at half the plain pool (unset or not 0).
 pub(crate) fn drafter_kv_half() -> bool {
     !std::env::var("LARCH_DRAFTER_KV_HALF").is_ok_and(|v| v == "0")
+}
+
+/// Whether LARCH_DRAFTER_KV_CONTEXT leaves [`drafter_kv_floor`] at one seat's full context where
+/// that is fewer blocks than half the plain pool (unset or not 0).
+pub(crate) fn drafter_kv_context() -> bool {
+    !std::env::var("LARCH_DRAFTER_KV_CONTEXT").is_ok_and(|v| v == "0")
 }
 
 /// What a load does with its drafter ([`plan_guessing`]).
@@ -1464,18 +1476,17 @@ mod tests {
         let plain = chats(0, 4, 2400);
         // 4 seats of a 32,768-token serve context: 2,048 blocks each.
         let full = 4 * 2048;
-        assert_eq!(drafter_kv_floor(full, plain.kv_blocks, false), full);
-        assert_eq!(drafter_kv_floor(full, plain.kv_blocks, true), 1200);
-        assert_eq!(
-            drafter_kv_floor(1000, plain.kv_blocks, true),
-            1000,
-            "a small target"
-        );
-        assert_eq!(drafter_kv_floor(full, 2401, true), 1201, "rounded up");
+        let floor = |full, plain, half| drafter_kv_floor(full, 2048, plain, half, false);
+        assert_eq!(floor(full, plain.kv_blocks, false), full);
+        assert_eq!(floor(full, plain.kv_blocks, true), 1200);
+        assert_eq!(floor(1000, plain.kv_blocks, true), 1000, "a small target");
+        assert_eq!(floor(full, 2401, true), 1201, "rounded up");
+        // One context more than half the pool leaves it at half.
+        assert_eq!(drafter_kv_floor(full, 2048, 2400, true, true), 1200);
         // Each guessing chat takes 280 blocks.
         let plan = |k: u32| Ok::<_, ()>(Some(chats(0, 4, 2400 - 280 * k)));
         let pick = |half| {
-            let target = drafter_kv_floor(full, plain.kv_blocks, half);
+            let target = floor(full, plain.kv_blocks, half);
             plan_guessing((1..=4).rev(), true, plain, target, plan)
                 .unwrap()
                 .0
@@ -1484,11 +1495,58 @@ mod tests {
         assert_eq!(pick(true), Guessing::Keeps(4));
         // Still no host layer nor state slot for it.
         let slots = |k: u32| Ok::<_, ()>(Some(chats(0, 4 - k.min(1), 2000)));
-        let target = drafter_kv_floor(full, plain.kv_blocks, true);
+        let target = floor(full, plain.kv_blocks, true);
         let one = plan_guessing((1..=4).rev(), true, plain, target, slots)
             .unwrap()
             .0;
         assert_eq!(one, Guessing::Switchable);
+    }
+
+    /// A pool past two contexts lends the drafter down to one context: q8_0 KV pages on the 24 GB
+    /// M5 (q36, serve's 32,768-token plan, 10 Dec) left 2,498 of 5,174 blocks at 4 seats, none fit
+    /// at 3, 2,176 at 2 (the larger prompt chunk) and 2,620 at 1. Half the pool kept 1 seat; one
+    /// context (2,048 blocks) keeps 4, and LARCH_DRAFTER_KV_CONTEXT=0 the half.
+    #[test]
+    fn a_drafter_may_take_the_pool_down_to_one_context() {
+        use super::{Guessing, drafter_kv_floor, plan_guessing};
+        let plain = chats(0, 4, 5174);
+        let (one, full) = (2048, 4 * 2048);
+        let tried = |k: u32| {
+            Ok::<_, ()>(match k {
+                4 => Some(chats(0, 4, 2498)),
+                3 => None,
+                2 => Some(chats(0, 4, 2176)),
+                _ => Some(chats(0, 4, 2620)),
+            })
+        };
+        let pick = |context| {
+            let target = drafter_kv_floor(full, one, plain.kv_blocks, true, context);
+            plan_guessing((1..=4).rev(), true, plain, target, tried)
+                .unwrap()
+                .0
+        };
+        assert_eq!(
+            drafter_kv_floor(full, one, plain.kv_blocks, true, true),
+            2048
+        );
+        assert_eq!(
+            drafter_kv_floor(full, one, plain.kv_blocks, true, false),
+            2587
+        );
+        assert_eq!(
+            drafter_kv_floor(full, one, plain.kv_blocks, false, true),
+            full
+        );
+        assert_eq!(pick(true), Guessing::Keeps(4));
+        assert_eq!(pick(false), Guessing::Keeps(1));
+        // Short of one context, fewer seats; none past it at all, the switch.
+        let short = |k: u32| Ok::<_, ()>(Some(chats(0, 4, 2600 - 300 * k)));
+        let target = drafter_kv_floor(full, one, plain.kv_blocks, true, true);
+        let got = plan_guessing((1..=4).rev(), true, plain, target, short);
+        assert_eq!(got.unwrap().0, Guessing::Keeps(1));
+        let none = |k: u32| Ok::<_, ()>(Some(chats(0, 4, 2000 - k)));
+        let got = plan_guessing((1..=4).rev(), true, plain, target, none);
+        assert_eq!(got.unwrap().0, Guessing::Switchable);
     }
 
     /// The most guessing chats that cost no chat, from four down; else one that fits at no more
