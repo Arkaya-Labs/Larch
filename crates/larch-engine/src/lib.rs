@@ -1648,6 +1648,12 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
         let before = device_props(dev).map_err(|e| LoadError::Backend(e.code()))?;
         // The pool's pages as `Loaded::load` picks them after this loader, so the plan prices them.
         let kv = engine::kv_dtype(s, kv_want, &c).map_err(|e| LoadError::Backend(e.code()))?;
+        // The drafter's pages follow the target's where LARCH_DRAFT_KV_Q8 asks (`guess::draft_kv`),
+        // as `Loaded::load` makes them.
+        let drafter = drafter.clone().map(|mut d| {
+            d.set_kv_dtype(guess::draft_kv(kv));
+            d
+        });
         // The effective max_context and fraction, as the fit after the load sees them.
         let (max_context, fraction) = *budget.lock().expect("load budget");
         // What the pool keeps of one sequence of `max_context`, as `Loaded::load`'s fit counts it.

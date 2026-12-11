@@ -2359,7 +2359,9 @@ impl Loaded {
         // The drafter's weights count as the model's: in what the load took.
         let drafter = match &opts.drafter {
             Some(path) if !opts.mtp() => {
-                let d = DflashDrafter::load_for(path, dev, s, draft_blocks(draft_seats))?;
+                let mut d = DflashDrafter::load_for(path, dev, s, draft_blocks(draft_seats))?;
+                // Its pages as the loader's plan priced them, after the same probe.
+                d.set_kv_dtype(crate::guess::draft_kv(kv));
                 let lends = partial
                     .model
                     .as_ref()

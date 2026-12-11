@@ -218,6 +218,22 @@ struct Saved {
 /// its own.
 const STALE_SAVES: u64 = 4 * DRAFT_SEATS as u64;
 
+/// LARCH_DRAFT_KV_Q8=1: a DFlash drafter's caches keep K and V in q8_0 pages where the target's
+/// pool does (`target`, which [`crate::engine::kv_dtype`] probed: a Mac's serve and app by
+/// default), else f16 as before. On q36's drafter (6 layers, 8 KV heads of 128) a seat's
+/// 2,112-position ring takes 27.6 MB in place of 51.9, so 8 seats free 195 MB for the KV pool,
+/// which held 496 blocks beside them at 16 conversations (11 Dec). The draft attends over the
+/// pages as the target's attention does over q8_0 ones; only its guesses can change, never what a
+/// check keeps. Off by default until a Mac run measures its kept tokens and the seats it buys.
+pub(crate) fn draft_kv(target: DType) -> DType {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var("LARCH_DRAFT_KV_Q8").is_ok_and(|v| v == "1"));
+    match target {
+        DType::Q8_0 if on => DType::Q8_0,
+        _ => DType::F16,
+    }
+}
+
 /// LARCH_DRAFT_SWAP_MIB: the MiB of host memory a load's drafter keeps of the draft contexts of
 /// sessions whose parked seat another chat took ([`Draft::saved`]); 0 keeps none, so such a
 /// session's later turns guess with the scheduler's drafter, as before. Default 384: the twelve

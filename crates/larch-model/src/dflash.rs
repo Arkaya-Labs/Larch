@@ -84,6 +84,8 @@ struct Layer {
 struct DraftStore {
     k: Buffer,
     v: Buffer,
+    /// The pages' dtype ([`DraftShape::kv_dtype`]).
+    dtype: DType,
     /// All its caches' pages.
     pages: u32,
     /// i32 `[caches, cache pages]`: a pass's span tables, one row an ask (its cache's pages).
@@ -357,6 +359,8 @@ pub struct DraftShape {
     data_offset: u64,
     data: u64,
     v2: Option<V2Shape>,
+    /// Its caches' K and V pages: f16, or q8_0 ([`DraftShape::set_kv_dtype`]).
+    kv: DType,
 }
 
 /// What a DFlash2 draft adds to a DFlash one.
@@ -408,9 +412,29 @@ impl DraftShape {
         &self.target_layers
     }
 
-    /// [`DraftCache`] bytes per position: K and V of every layer, f16.
+    /// [`DraftCache`] bytes per position: K and V of every layer, in its pages' dtype
+    /// ([`Self::kv_dtype`]).
     pub fn cache_bytes_per_position(&self) -> u64 {
-        4 * self.layers.len() as u64 * (self.kv_heads * self.head_dim) as u64
+        let row = (self.kv_heads * self.head_dim) as u64;
+        2 * self.layers.len() as u64 * self.kv.bytes(row)
+    }
+
+    /// Its caches' K and V pages' dtype: f16 unless [`Self::set_kv_dtype`] made it q8_0.
+    pub fn kv_dtype(&self) -> DType {
+        self.kv
+    }
+
+    /// Its caches' K and V pages from now on, as a load's plan prices them and
+    /// [`DflashDrafter::set_kv_dtype`] makes them: q8_0 where `kv` is q8_0 and a head is whole
+    /// q8_0 blocks, else f16. The draft attends over its pages as the target's attention does over
+    /// q8_0 ones (each 32 values of a row one f16 scale), and its kernels write them as the
+    /// target's `kv_write` does, so only the guesses can change, never what the checks keep.
+    pub fn set_kv_dtype(&mut self, kv: DType) {
+        let whole = DType::Q8_0.checked_bytes(self.head_dim as u64).is_some();
+        self.kv = match kv {
+            DType::Q8_0 if whole => DType::Q8_0,
+            _ => DType::F16,
+        };
     }
 
     /// A ring [`DraftCache`]'s context rows beside its K and V ([`CTX_EXTRA`]): rows of the
@@ -621,6 +645,7 @@ fn open(path: &Path) -> Result<(BufReader<File>, DraftShape), LoadError> {
         data_offset: g.data_offset,
         data,
         v2,
+        kv: DType::F16,
     };
     Ok((f, sh))
 }
@@ -1101,6 +1126,13 @@ impl DflashDrafter {
         self.ring16 = on;
     }
 
+    /// The K and V pages of the caches it makes from now on ([`DraftShape::set_kv_dtype`]):
+    /// q8_0 takes 136 bytes a head row of 128 in place of f16's 256. Caches made before keep
+    /// their own pages.
+    pub fn set_kv_dtype(&mut self, kv: DType) {
+        self.sh.set_kv_dtype(kv);
+    }
+
     /// The target layers whose output residuals [`DflashDrafter::observe`] takes, in its order: the
     /// engine's [`crate::Taps::layers`].
     pub fn target_layers(&self) -> &[u16] {
@@ -1163,6 +1195,7 @@ impl DflashDrafter {
         let store = Arc::new(Mutex::new(DraftStore {
             k: Buffer::alloc(dev, bytes)?,
             v: Buffer::alloc(dev, bytes)?,
+            dtype: self.sh.kv,
             pages: all,
             spans: Buffer::alloc(dev, 4 * u64::from(n) * u64::from(pages))?,
             windows: Buffer::alloc(dev, 4 * u64::from(n) * u64::from(cols.max(1)))?,
@@ -1220,7 +1253,7 @@ impl DflashDrafter {
             n_layers: self.sh.layers.len() as u32,
             n_kv_heads: self.sh.kv_heads as u32,
             head_dim: self.sh.head_dim as u32,
-            dtype: DType::F16,
+            dtype: st.dtype,
         })
     }
 

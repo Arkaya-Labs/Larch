@@ -131,20 +131,37 @@ fn rounds(name: &str, positions: u32) -> (DflashDrafter, larch_model::DraftCache
 
 /// A ring cut back past its K and V ring's own reach (a chat's next turn past the last turn's
 /// answer) rebuilds the window from its context rows: the next proposal's logits are the ones it
-/// had at that length before the cut, with fc's f32 rows in the ring or the normed f16 ones.
+/// had at that length before the cut, with fc's f32 rows in the ring or the normed f16 ones, on
+/// f16 or q8_0 K and V pages. The normed f16 rows propose what the f32 ones do, bit for bit.
 #[test]
 fn a_ring_cut_past_its_reach_rebuilds_the_window() {
-    for ring16 in [false, true] {
-        ring_cut_past_its_reach(ring16);
+    for kv in [DType::F16, DType::Q8_0] {
+        let f32_rows = ring_cut_past_its_reach(false, kv);
+        let f16_rows = ring_cut_past_its_reach(true, kv);
+        assert_eq!(f16_rows, f32_rows, "{kv:?} pages: the f16 ring's proposal");
     }
 }
 
-fn ring_cut_past_its_reach(ring16: bool) {
+/// The logits the uncut cache proposes.
+fn ring_cut_past_its_reach(ring16: bool, kv: DType) -> Vec<f32> {
     let dev = Device::open(CPU).unwrap();
     let s = Stream::new(&dev).unwrap();
     let mut drafter =
         DflashDrafter::load(&Path::new(DATA).join("dflash2-tiny.gguf"), &dev, &s).unwrap();
     drafter.set_ring_f16(ring16);
+    drafter.set_kv_dtype(kv);
+    assert_eq!(drafter.shape().kv_dtype(), kv);
+    // q8_0 pages: 34 bytes for each 32 values in place of 64.
+    let mut f16 = drafter.shape().clone();
+    f16.set_kv_dtype(DType::F16);
+    let (per, f16_per) = (
+        drafter.shape().cache_bytes_per_position(),
+        f16.cache_bytes_per_position(),
+    );
+    match kv {
+        DType::Q8_0 => assert_eq!(per * 64, f16_per * 34),
+        _ => assert_eq!(per, f16_per),
+    }
     let drafter = drafter;
     let bytes = std::fs::read(Path::new(DATA).join("dflash2-case.gguf")).unwrap();
     let g = Gguf::parse(&bytes).unwrap();
@@ -187,32 +204,40 @@ fn ring_cut_past_its_reach(ring16: bool) {
         b.truncate(base * n);
         assert_eq!(b.len(), base * n, "the cut of {cut} keeps its positions");
         drafter.observe(&s, &mut b, &taps, 0..0).unwrap();
-        assert_eq!(logits(&b), want, "cut {cut}, f16 ring {ring16}");
+        assert_eq!(
+            logits(&b),
+            want,
+            "cut {cut}, f16 ring {ring16}, {kv:?} pages"
+        );
     }
     // Past the context rows too, it forgets every position, as before.
     let mut c = drafter.cache(&dev, &s, 1024).unwrap();
     feed(&mut c, base + 2000u32.div_ceil(n));
     c.truncate(base * n);
     assert_eq!(c.len(), 0);
+    want
 }
 
 /// A ring's context saved off its seat and restored into a cache that held another chat's
 /// positions proposes as the cache it came from did, before and after a cut back (a next turn's),
 /// past the window and the ring's reach alike; a cache with nothing observed has nothing to save.
-/// The same with the normed f16 rows in the ring, in half the bytes.
+/// The same with the normed f16 rows in the ring, in half the bytes, and on q8_0 K and V pages.
 #[test]
 fn a_saved_ring_comes_back_in_another_cache() {
-    for ring16 in [false, true] {
-        saved_ring_comes_back(ring16);
+    for kv in [DType::F16, DType::Q8_0] {
+        for ring16 in [false, true] {
+            saved_ring_comes_back(ring16, kv);
+        }
     }
 }
 
-fn saved_ring_comes_back(ring16: bool) {
+fn saved_ring_comes_back(ring16: bool, kv: DType) {
     let dev = Device::open(CPU).unwrap();
     let s = Stream::new(&dev).unwrap();
     let mut drafter =
         DflashDrafter::load(&Path::new(DATA).join("dflash2-tiny.gguf"), &dev, &s).unwrap();
     drafter.set_ring_f16(ring16);
+    drafter.set_kv_dtype(kv);
     let drafter = drafter;
     let bytes = std::fs::read(Path::new(DATA).join("dflash2-case.gguf")).unwrap();
     let g = Gguf::parse(&bytes).unwrap();
@@ -313,7 +338,7 @@ fn saved_ring_comes_back(ring16: bool) {
             assert_eq!(
                 logits(&b),
                 want,
-                "{rounds} rounds over {other} ({device}), f16 ring {ring16}"
+                "{rounds} rounds over {other} ({device}), f16 ring {ring16}, {kv:?} pages"
             );
             for (cut, want) in &cuts {
                 let mut b = restored(other, device);
@@ -322,7 +347,7 @@ fn saved_ring_comes_back(ring16: bool) {
                 assert_eq!(
                     &logits(&b),
                     want,
-                    "{rounds} rounds over {other} ({device}), cut {cut}, f16 ring {ring16}"
+                    "{rounds} rounds over {other} ({device}), cut {cut}, f16 ring {ring16}, {kv:?}"
                 );
             }
         }
