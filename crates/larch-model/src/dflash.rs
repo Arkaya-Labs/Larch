@@ -2501,12 +2501,20 @@ fn draft_vocab(vocab: i64, anchor: u32, before: &[u32]) -> i64 {
 /// block it was loaded for (at least [`ROWS`] in all, the rows observe and a ring's rebuild take a
 /// pass), not [`ROWS`] a block. A pass still holds every ask of the load's blocks, so the drafts
 /// are the same; on q36's DFlash2 (blocks of 8) a seat's activations take 9.6 MB in place of 19.1,
-/// most of it f32 logits rows (248,320 values each) that no ask filled. Off by default until a
-/// Mac run measures what the freed memory buys.
+/// most of it f32 logits rows (248,320 values each) that no ask filled. On by default on a Mac
+/// ([`MAC`]; LARCH_DRAFT_SCRATCH_BLOCK=0 turns it off): at 16 conversations on 8 seats (24 GB M5,
+/// q36, 11 Dec, SE2) it ran 149.34 tok/s against 148.20. Elsewhere off until a run there measures
+/// it.
 fn scratch_block() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARCH_DRAFT_SCRATCH_BLOCK").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var("LARCH_DRAFT_SCRATCH_BLOCK").map_or(MAC, |v| v != "0"))
 }
+
+/// Whether the drafter's switches measured on the 24 GB M5 default on: on a Mac, where each ran at
+/// 16 conversations (q36, 11 Dec: [`scratch_block`], [`asked_rows`], [`ring_f16`],
+/// [`observe_wide`]). Each takes =0 to turn it off, and =1 to turn it on elsewhere.
+// ponytail: a Mac build is a Metal build; key these to the backend if a Mac ever runs another one.
+const MAC: bool = cfg!(target_os = "macos");
 
 /// The rows an ask of `n` guesses runs in a pass ([`DflashDrafter::rows_of`]): a DFlash2 ask
 /// (`v2`) its whole `block` unless `asked` ([`asked_rows`]), any other its anchor and `n` guesses.
@@ -2522,11 +2530,14 @@ fn ask_rows(block: u32, n: u32, v2: bool, asked: bool) -> i64 {
 /// (with LARCH_DRAFTER_GUESSES=4, 5 rows an ask of q36's 8-row blocks). The block's rows see each
 /// other, so a short ask's guesses can differ from the whole block's (on the tests' random tiny
 /// drafter, all three of a 3-guess round's do); its check keeps or drops them, and the output never
-/// changes. The trained block (Splash's draft always runs it) stays the default until a Mac A/B
-/// weighs the kept guesses against the time saved.
+/// changes. On by default on a Mac ([`MAC`]; LARCH_DRAFT_ASKED_ROWS=0 runs the trained block, as
+/// Splash's draft always does): at 16 conversations on 8 seats with 4 guesses (24 GB M5, q36,
+/// 11 Dec, AS1) it ran 161.45 tok/s against 155.78 (adjusted), ahead in both halves, its drafter
+/// 12.1 ms a check step against 13.3 to 14.0. Elsewhere the trained block stays until a run there
+/// weighs it.
 fn asked_rows() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARCH_DRAFT_ASKED_ROWS").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var("LARCH_DRAFT_ASKED_ROWS").map_or(MAC, |v| v != "0"))
 }
 
 /// LARCH_DRAFT_NARROW=0 turns off Splash 1.8.0's draft vocabulary design: the narrower tier
@@ -2542,12 +2553,13 @@ fn draft_narrow() -> bool {
 /// projections read it (f16, fc's output through `hidden_norm`) instead of fc's f32 output
 /// ([`DflashDrafter::set_ring_f16`]). The rebuilt K and V are the ones the live pass wrote, and a
 /// ring takes half the bytes: on q36's drafter (d 2048, 3,136 context slots) 12.8 MB a seat in place
-/// of 25.7, and as much less for each parked session's context. Off by default until a Mac run
-/// measures what the freed memory buys (a 16-conversation load prices the rings of 6 seats in
-/// 154 MB, against a KV pool of 267 MB).
+/// of 25.7, and as much less for each parked session's context. On by default on a Mac ([`MAC`];
+/// LARCH_DRAFT_RING_F16=0 keeps f32 rows): with it and 8-bit draft KV, 8 seats at 16
+/// conversations kept 1,418 KV blocks on the 24 GB M5 and ran 154.36 tok/s against 6 seats without
+/// either (146.64; q36, 11 Dec, DM1). Elsewhere off until a run there measures it.
 pub fn ring_f16() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARCH_DRAFT_RING_F16").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var("LARCH_DRAFT_RING_F16").map_or(MAC, |v| v != "0"))
 }
 
 /// LARCH_DRAFT_ROWS=n (2 up to the trained block): a DFlash2 draft runs the first n rows of its
@@ -2657,11 +2669,13 @@ fn draft_observe_together() -> bool {
 /// (128 at 8 seats, 64 under [`scratch_block`]), not [`ROWS`] ([`DflashDrafter::set_observe_wide`]).
 /// A swap-in rebuilds up to 2,112 positions' K and V on q36's drafter (106-109 a 16-conversation run
 /// at 8 seats, DM1), 132 passes of 16 rows that each read every layer's K and V weights and queue
-/// about 25 small ops; a prompt step's ~210 observed rows take 14 more. Off until a Mac A/B weighs
-/// the tile's rounding of the drafter's context (guesses only) against the passes saved.
+/// about 25 small ops; a prompt step's ~210 observed rows take 14 more. On by default on a Mac
+/// ([`MAC`]; LARCH_DRAFT_OBSERVE_WIDE=0 runs passes of [`ROWS`]): alone it was a wash at 16
+/// conversations on 8 seats (24 GB M5, q36, 11 Dec, OW1: +1.1% and -1.9% by half), and every
+/// faster setting measured after it kept it. Elsewhere off until a run there weighs it.
 fn observe_wide() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARCH_DRAFT_OBSERVE_WIDE").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var("LARCH_DRAFT_OBSERVE_WIDE").map_or(MAC, |v| v != "0"))
 }
 
 /// A pass's projections and head of more than [`ROWS`] rows in one quant_gemm call each where the target's would

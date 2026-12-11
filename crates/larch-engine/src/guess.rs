@@ -224,10 +224,15 @@ const STALE_SAVES: u64 = 4 * DRAFT_SEATS as u64;
 /// 2,112-position ring takes 27.6 MB in place of 51.9, so 8 seats free 195 MB for the KV pool,
 /// which held 496 blocks beside them at 16 conversations (11 Dec). The draft attends over the
 /// pages as the target's attention does over q8_0 ones; only its guesses can change, never what a
-/// check keeps. Off by default until a Mac run measures its kept tokens and the seats it buys.
+/// check keeps. On by default on a Mac ([`crate::MAC`]; LARCH_DRAFT_KV_Q8=0 keeps f16): on the
+/// 24 GB M5 (q36, 11 Dec, DM1) its checks kept as many guesses a row (0.5494 against 0.5486 at 6
+/// seats) for 1.1 to 1.5 ms more drafter time a check step, and with f16 rings 8 seats at 16
+/// conversations kept 1,418 KV blocks and ran 154.36 tok/s against 6 seats without either (146.64).
+/// Elsewhere off until a run there measures it.
 pub(crate) fn draft_kv(target: DType) -> DType {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let on = *ON.get_or_init(|| std::env::var("LARCH_DRAFT_KV_Q8").is_ok_and(|v| v == "1"));
+    let on =
+        *ON.get_or_init(|| std::env::var("LARCH_DRAFT_KV_Q8").map_or(crate::MAC, |v| v != "0"));
     match target {
         DType::Q8_0 if on => DType::Q8_0,
         _ => DType::F16,

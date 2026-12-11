@@ -269,11 +269,14 @@ fn load_touch(bytes: &[u8]) -> Option<Duration> {
 /// of the first waiting requests ([`Scheduler::warm_states`]); before a step, those it loads
 /// ([`StepPlan::loads`]) while the engine thread moves KV and spills states, the loads waiting
 /// for the rest. DG1 (M5, q36, 16 conversations, 11 Dec): 107 loads from host memory a run each
-/// first waited 55.6 ms on page faults (p90 256 ms) for a 4.4 ms copy. Off by default until a
-/// Mac A/B measures it.
+/// first waited 55.6 ms on page faults (p90 256 ms) for a 4.4 ms copy. On by default on a Mac
+/// ([`crate::MAC`]; LARCH_STATE_WARM=0 turns it off): with LARCH_FILES_NO_CACHE a load's wait fell
+/// to 1.5 ms and the run went from 153.77 tok/s to 158.77 (adjusted), ahead in both halves (RW1,
+/// 11 Dec).
+/// Elsewhere off until a run there measures it.
 fn state_warm() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARCH_STATE_WARM").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var("LARCH_STATE_WARM").map_or(crate::MAC, |v| v != "0"))
 }
 
 /// The waiting requests whose parked states [`state_warm`] reads while a step runs, and the most
@@ -1988,10 +1991,14 @@ pub(crate) fn host_bytes(n: usize) -> Option<Vec<u8>> {
 /// 66 MB buffer on the engine thread. A load hands back about one buffer a prompt step and the
 /// step's cut save takes it first, so the next step's spill allocated its own: 17.3 ms a spill,
 /// 119 a 16-conversation run at 8 seats on the 24 GB M5 (DM1, 2.1 s). The spares and the buffers
-/// asked for stay within [`SPARE_STATES`], as before. Off until a Mac A/B.
+/// asked for stay within [`SPARE_STATES`], as before. On by default on a Mac ([`crate::MAC`];
+/// LARCH_STATE_PREALLOC=0 turns it off): a spill's allocation fell from 17-25 ms to none and a cut
+/// save's read from about 45 ms to 23, and the run went from 153.34 tok/s to 157.00 (adjusted) with
+/// it and LARCH_DRAFT_OBSERVE_WIDE, ahead in both halves (OW1, 11 Dec). Elsewhere off until a run
+/// there measures it.
 fn state_prealloc() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARCH_STATE_PREALLOC").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var("LARCH_STATE_PREALLOC").map_or(crate::MAC, |v| v != "0"))
 }
 
 /// How long a save waits for a buffer [`Prealloc`]'s thread is still allocating before it

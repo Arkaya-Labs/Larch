@@ -837,6 +837,11 @@ pub const DRAFTER_GUESSES: u32 = 7;
 /// runs through the one-row decode's mmvq kernels.
 pub const MAX_GUESSES: u32 = 15;
 
+/// Whether the engine's switches measured on the 24 GB M5 default on: on a Mac, where each ran at
+/// 16 conversations (q36, 11 Dec). Each takes =0 to turn it off, and =1 to turn it on elsewhere.
+// ponytail: a Mac build is a Metal build; key these to the backend if a Mac ever serves another.
+pub(crate) const MAC: bool = cfg!(target_os = "macos");
+
 /// Speculative decoding's counters since start: check rounds (one per checked sequence a step),
 /// the guesses they tried and those kept. Each round also emits one token of the model's own.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

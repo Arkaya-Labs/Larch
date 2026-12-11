@@ -334,12 +334,14 @@ fn state_files_async() -> bool {
 /// with the parked states in host memory, which macOS compresses instead: at 16 conversations on
 /// the M5 (q36, 11 Dec, SE2 and DG1) a load of a parked state from host memory first waited
 /// 55.6 ms on page faults (p90 256 ms) for a 4.4 ms copy, with 2.9 to 3.9 million compressions a
-/// run. Reads of these files then always come from the SSD. Off by default until a Mac A/B at 16
-/// conversations measures it; elsewhere it changes nothing.
+/// run. Reads of these files then always come from the SSD. On by default (LARCH_FILES_NO_CACHE=0
+/// keeps them cached): with LARCH_STATE_WARM it ran 158.77 tok/s against 153.77 (adjusted) at 16
+/// conversations on 8 seats, ahead in both halves (M5, q36, RW1, 11 Dec). Elsewhere it changes
+/// nothing.
 #[cfg(target_os = "macos")]
 fn files_no_cache() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARCH_FILES_NO_CACHE").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var("LARCH_FILES_NO_CACHE").map_or(true, |v| v != "0"))
 }
 
 /// A new unnamed file in `dir`, or in the temp folder when None ([`crate::EngineOptions::kv_spill_dir`]),
@@ -595,21 +597,27 @@ fn cut_room_parked() -> bool {
 /// running set or the queue ([`Scheduler::stalled_head`]). Without it, one that waits for blocks
 /// makes every step a plain decode step until it starts. At 16 conversations on 8 seats (24 GB M5,
 /// q8_0 KV, 11 Dec) 22,335 decode rows went unguessed for a prompt: 304 check steps against 7,385
-/// plain ones. Off by default until a Mac A/B at 4, 6 and 8 seats.
+/// plain ones. On by default on a Mac ([`crate::MAC`]; LARCH_GUESS_WHILE_WAITING=0 turns it off):
+/// alone a wash at 6 seats (DM1), it is in every faster setting measured at 7 and 8 seats since.
+/// Elsewhere off until a run there measures it.
 fn guess_while_waiting() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARCH_GUESS_WHILE_WAITING").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var("LARCH_GUESS_WHILE_WAITING").map_or(crate::MAC, |v| v != "0"))
 }
 
 /// LARCH_GUESS_IN_PROMPT=1 ([`Scheduler::guess_in_prompt`]): while a prompt has rows to feed, the
 /// running chats still check their guesses, in the prompt's step ([`StepPlan::prompts`]), on a
 /// model that takes such steps ([`larch_model::Model::mixed_checks`]). Without it every step that
 /// feeds a prompt decodes its chats plainly: at 16 conversations (M5, q36, 11 Dec, DM1's best
-/// arm) 243 prompt steps of about 292 ms each checked no guess. Off by default until a Mac A/B at 16
-/// conversations (estimate +4-5% best, -1% worst).
+/// arm) 243 prompt steps of about 292 ms each checked no guess. On by default on a Mac
+/// ([`crate::MAC`]; LARCH_GUESS_IN_PROMPT=0 turns it off): at 16 conversations on 8 seats (24 GB
+/// M5, q36, 11 Dec) it ran 2.1% faster with 4 guesses a check (YR1) and 0.3% with 3 (FV1: 162.30
+/// tok/s against 161.87), and a mixed step moved a prompt's rows 0.68 to 1.22 times as far as a
+/// plain step shared with another prompt does (the model's `a_mixed_step_on_a_device` holds it to
+/// 1.5 times). Elsewhere off until a run there measures it.
 pub(crate) fn guess_in_prompt() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARCH_GUESS_IN_PROMPT").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var("LARCH_GUESS_IN_PROMPT").map_or(crate::MAC, |v| v != "0"))
 }
 
 /// The state slots a hybrid load holds past its seats for cut saves' row snapshots: one with
