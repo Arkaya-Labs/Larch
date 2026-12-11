@@ -678,6 +678,156 @@ pub(crate) struct Engine {
     /// Host state buffers a load into a slot left with no other owner, for the next cut save or
     /// state spill to fill instead of a new zeroed allocation ([`state_buffer`]).
     spare_states: Vec<Vec<u8>>,
+    /// Link buffers a parked sequence's KV leaves the pool through ([`kv_stage`]), for the next
+    /// spill, and the way the writing threads hand them back.
+    kv_stages: KvStages,
+}
+
+/// The link buffers of [`kv_stage`]'s spills: those free, and the channel the writing threads give
+/// them back on.
+struct KvStages {
+    free: Vec<KvStage>,
+    back: (
+        std::sync::mpsc::Sender<KvStage>,
+        std::sync::mpsc::Receiver<KvStage>,
+    ),
+}
+
+/// A [`kv_stage`] link buffer: the device's side and the host's.
+type KvStage = (Buffer, larch_kernels::Link);
+
+impl Default for KvStages {
+    fn default() -> Self {
+        Self {
+            free: Vec::new(),
+            back: channel(),
+        }
+    }
+}
+
+/// Link buffers [`KvStages`] keeps free between spills.
+const KV_STAGES_KEPT: usize = 2;
+
+/// LARCH_KV_SPILL_ASYNC=0: a parked sequence's KV leaves the pool for its file on the engine
+/// thread, a download a span a layer and the write, before the step, as before. By default
+/// ([`kv_stage`]) the device copies it into link memory, the engine waits once for every spill of
+/// the step, and a thread of its own lays it out and writes the file.
+fn kv_spill_async() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARCH_KV_SPILL_ASYNC").map_or(true, |v| v != "0"))
+}
+
+/// A spill [`kv_stage`] copied into link memory: `stage`'s layers, each its spans' K runs then
+/// V runs in `spans`' order, of `blocks`.
+struct StagedKv {
+    stage: KvStage,
+    blocks: Vec<u32>,
+    order: Vec<usize>,
+    spans: Vec<Range<usize>>,
+    layers: usize,
+    block: usize,
+}
+
+/// Copies `blocks` of every one of the pool's `layers` into a link buffer (a free one of `stages`,
+/// else a new one) on the device, in stream order, with no wait: one copy of K and one of V a run
+/// of consecutive ids a layer. None where the backend has no link memory or no device copy, for
+/// [`kv_to_file`] instead.
+fn kv_stage(
+    s: &larch_kernels::Stream,
+    (k_pool, v_pool): (&Buffer, &Buffer),
+    (n_blocks, layers, block): (u64, usize, usize),
+    blocks: &[u32],
+    stages: &mut KvStages,
+) -> Result<Option<StagedKv>, KError> {
+    if blocks.iter().any(|&b| u64::from(b) >= n_blocks) {
+        return Err(KError::InvalidArg);
+    }
+    let (order, spans) = block_spans(blocks, 1, u32::MAX);
+    let per: usize = (spans.iter())
+        .map(|span| 2 * span_ids(blocks, &order[span.clone()]).1 * block)
+        .sum();
+    let need = (per * layers) as u64;
+    let at = stages.free.iter().position(|(b, _)| b.bytes() >= need);
+    let stage = match at {
+        Some(i) => stages.free.swap_remove(i),
+        None => match Buffer::alloc_link(s.device(), need.max(1)) {
+            Ok(made) => made,
+            Err(KError::Unsupported | KError::Oom) => return Ok(None),
+            Err(e) => return Err(e),
+        },
+    };
+    let mut off = 0u64;
+    for layer in 0..layers as u64 {
+        for span in &spans {
+            let (first, ids) = span_ids(blocks, &order[span.clone()]);
+            let at = (layer * n_blocks + u64::from(first)) * block as u64;
+            let n = (ids * block) as u64;
+            for pool in [k_pool, v_pool] {
+                match s.copy(pool, at, &stage.0, off, n) {
+                    Ok(()) => off += n,
+                    // No device copy: the first copy fails, so nothing was staged.
+                    Err(KError::Unsupported) => {
+                        stages.free.push(stage);
+                        return Ok(None);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+    }
+    Ok(Some(StagedKv {
+        stage,
+        blocks: blocks.to_vec(),
+        order,
+        spans,
+        layers,
+        block,
+    }))
+}
+
+impl StagedKv {
+    /// Lays the staged KV out as [`kv_to_file`] does (each layer's blocks in order, each block's K
+    /// then its V) into `file`, once the device wrote the stage; then hands the stage back on
+    /// `back`.
+    fn write(
+        self,
+        file: std::fs::File,
+        back: std::sync::mpsc::Sender<KvStage>,
+    ) -> std::io::Result<()> {
+        let Self {
+            stage,
+            blocks,
+            order,
+            spans,
+            layers,
+            block,
+        } = self;
+        let wrote = (|| {
+            let mut w = std::io::BufWriter::new(file);
+            let mut buf = vec![0u8; 2 * blocks.len() * block];
+            let mut off = 0usize;
+            for _ in 0..layers {
+                for span in &spans {
+                    let span = &order[span.clone()];
+                    let (first, ids) = span_ids(&blocks, span);
+                    let (k, v) = (off, off + ids * block);
+                    for &i in span {
+                        let from = (blocks[i] - first) as usize * block;
+                        let pair = &mut buf[2 * i * block..2 * (i + 1) * block];
+                        let (pk, pv) = pair.split_at_mut(block);
+                        (stage.1.read((k + from) as u64, pk))
+                            .and_then(|()| stage.1.read((v + from) as u64, pv))
+                            .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
+                    }
+                    off += 2 * ids * block;
+                }
+                w.write_all(&buf)?;
+            }
+            w.flush()
+        })();
+        let _ = back.send(stage);
+        wrote
+    }
 }
 
 /// Steps in a row whose queue waited on memory ([`Engine::watch_pressure`]): from `since` (ns),
@@ -2864,6 +3014,7 @@ impl Engine {
             carry_started: false,
             stage: Vec::new(),
             spare_states: Vec::new(),
+            kv_stages: KvStages::default(),
             started: Vec::new(),
             opts,
         };
@@ -4006,7 +4157,55 @@ impl Engine {
         let (layers, block) = kv_layout(loaded.model.config(), loaded.kv_dtype);
         let shape = (self.sched.blocks.total() as u64, layers, block);
         let diag = std::env::var("LARCH_PREFIX_DIAGNOSTICS").is_ok_and(|v| v == "1");
-        for (session, blocks) in std::mem::take(&mut self.sched.kv_out) {
+        // Stages the writing threads gave back, for this step's spills.
+        while let Ok(stage) = self.kv_stages.back.1.try_recv() {
+            if self.kv_stages.free.len() < KV_STAGES_KEPT {
+                self.kv_stages.free.push(stage);
+            }
+        }
+        let mut out = std::mem::take(&mut self.sched.kv_out);
+        let mut staged = Vec::new();
+        if kv_spill_async() && !out.is_empty() {
+            let t0 = Instant::now();
+            let mut sync = Vec::new();
+            for (session, blocks) in out {
+                let kv = (&loaded.k, &loaded.v);
+                match kv_stage(&self.s, kv, shape, &blocks, &mut self.kv_stages)? {
+                    Some(st) => staged.push((session, st)),
+                    None => sync.push((session, blocks)),
+                }
+            }
+            out = sync;
+            // One wait for every staged spill, before the step writes their blocks again.
+            if !staged.is_empty() {
+                self.s.sync()?;
+            }
+            if diag && !staged.is_empty() {
+                let ms = t0.elapsed().as_secs_f64() * 1e3;
+                eprintln!("larch_kv_spill,staged,{},{ms:.1}", staged.len());
+            }
+        }
+        for (session, st) in staged {
+            let dir = self.opts.kv_spill_dir.as_deref();
+            let file = unnamed_file(dir).and_then(|f| Ok((f.try_clone()?, f)));
+            let back = self.kv_stages.back.0.clone();
+            let job = file.and_then(|(mine, theirs)| {
+                let job = std::thread::Builder::new()
+                    .name("larch-kv-write".into())
+                    .spawn(move || st.write(theirs, back))?;
+                Ok((mine, job))
+            });
+            match job {
+                Ok((file, job)) => self.sched.kv_spilled_writing(session, file, job),
+                Err(e) => {
+                    eprintln!(
+                        "larch: a parked conversation's KV could not move to disk ({e}); it goes whole"
+                    );
+                    self.sched.kv_spilled(session, None);
+                }
+            }
+        }
+        for (session, blocks) in out {
             let (t0, mut took) = (Instant::now(), [Duration::ZERO; 2]);
             let dir = self.opts.kv_spill_dir.as_deref();
             let file = kv_to_file(
@@ -7560,11 +7759,12 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use super::spill_budget;
+    use super::{KvStages, kv_stage, kv_to_file, spill_budget};
     use crate::fit::fit;
     use larch_kernels::{CPU, DType, KError, KvPool, Stream, Tensor};
     use larch_model::{Arch, FakeModel, Model, ModelConfig, StepBatch, Transformer, tiny};
     use larch_records::{Backend, EngineError, HealthState, LoadError, RejectReason, knob_id};
+    use std::time::Duration;
 
     use super::{
         Capture, Dims, EffectiveConfig, Engine, FitPlan, GRAPH_BYTES, GraphKey, Loaded, Partial,
@@ -7730,6 +7930,53 @@ mod tests {
         );
         let past = layer_download(&s, (&k, &v), n_blocks, 1, &[39, 40], &mut back[..4 * block]);
         assert!(matches!(past, Err(KError::InvalidArg)));
+    }
+
+    /// A spill staged on the device and written on a thread ([`kv_stage`]) writes the same file
+    /// as [`kv_to_file`], blocks in any order and named twice included, and hands its stage back.
+    #[test]
+    fn a_staged_kv_spill_writes_what_kv_to_file_does() {
+        let dev = larch_kernels::Device::open(CPU).unwrap();
+        let s = Stream::new(&dev).unwrap();
+        let (block, n_blocks, layers) = (8usize, 40u64, 3usize);
+        let size = layers as u64 * n_blocks * block as u64;
+        let pool = || larch_kernels::Buffer::alloc(&dev, size).unwrap();
+        let (k, v) = (pool(), pool());
+        let fill = |m: u64| (0..size).map(|i| (i * m % 251) as u8).collect::<Vec<_>>();
+        s.upload(&k, 0, &fill(3)).unwrap();
+        s.upload(&v, 0, &fill(7)).unwrap();
+        let mut stages = KvStages::default();
+        for blocks in [
+            vec![30u32, 29, 28, 20, 18, 16, 3, 39, 0],
+            vec![7, 7, 8],
+            vec![12],
+        ] {
+            let shape = (n_blocks, layers, block);
+            let mut took = [Duration::ZERO; 2];
+            let mut want = kv_to_file(&s, (&k, &v), shape, &blocks, None, &mut took)
+                .unwrap()
+                .unwrap();
+            let st = kv_stage(&s, (&k, &v), shape, &blocks, &mut stages)
+                .unwrap()
+                .expect("the CPU device has link memory and copies");
+            s.sync().unwrap();
+            let file = tempfile::tempfile().unwrap();
+            let mut got = file.try_clone().unwrap();
+            st.write(file, stages.back.0.clone()).unwrap();
+            let read = |f: &mut std::fs::File| {
+                use std::io::{Read, Seek};
+                let mut b = Vec::new();
+                f.rewind().unwrap();
+                f.read_to_end(&mut b).unwrap();
+                b
+            };
+            assert_eq!(read(&mut got), read(&mut want), "{blocks:?}");
+            stages
+                .free
+                .push(stages.back.1.try_recv().expect("the stage comes back"));
+        }
+        let ghost = kv_stage(&s, (&k, &v), (n_blocks, layers, block), &[40], &mut stages);
+        assert!(matches!(ghost, Err(KError::InvalidArg)));
     }
 
     /// An encode slice is as many layers as the measured time fits in the step budget, at least one.

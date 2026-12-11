@@ -357,6 +357,9 @@ fn from_file(file: &mut std::fs::File) -> std::io::Result<Vec<u8>> {
 pub(crate) struct KvSpill {
     pub(crate) blocks: usize,
     pub(crate) file: Option<std::fs::File>,
+    /// The thread still writing `file` ([`Scheduler::kv_spilled_writing`]): its load back waits
+    /// for it, and one that failed goes as an unreadable file does.
+    pub(crate) writing: Option<std::thread::JoinHandle<std::io::Result<()>>>,
 }
 
 /// A spilled sequence's KV the engine loads back before the step ([`Scheduler::kv_in`]): `file`'s
@@ -2811,6 +2814,7 @@ impl Scheduler {
         p.kv = Some(KvSpill {
             blocks: n,
             file: None,
+            writing: None,
         });
         for &b in &blocks {
             self.blocks.release(b);
@@ -2940,6 +2944,20 @@ impl Scheduler {
         }
     }
 
+    /// [`Self::kv_spilled`] for a copy a thread of the engine's still writes into `file`
+    /// (`writing`): the load back joins it first ([`Self::unspill_kv`]).
+    pub(crate) fn kv_spilled_writing(
+        &mut self,
+        session: u64,
+        file: std::fs::File,
+        writing: std::thread::JoinHandle<std::io::Result<()>>,
+    ) {
+        self.kv_spilled(session, Some(file));
+        if let Some(k) = (self.parked.get_mut(&session)).and_then(|p| p.kv.as_mut()) {
+            k.writing = Some(writing);
+        }
+    }
+
     /// Loads request `id`'s parked KV back into the pool before it starts, where it went out
     /// ([`Self::spill_kv`]): the blocks the prefix cache still holds for its tokens are shared
     /// again, fresh blocks take the rest and [`Self::kv_in`] names them for the engine to fill;
@@ -2955,14 +2973,27 @@ impl Scheduler {
         let Some(spill) = &p.kv else {
             return true;
         };
-        let Some(file) = &spill.file else {
+        if spill.file.is_none() {
             return false;
+        }
+        // A write still going on the engine's thread: the file is whole once it ends.
+        let written = match (self.parked.get_mut(&session))
+            .and_then(|p| p.kv.as_mut())
+            .and_then(|k| k.writing.take())
+        {
+            Some(job) => job
+                .join()
+                .unwrap_or_else(|_| Err(std::io::Error::other("panicked"))),
+            None => Ok(()),
         };
+        let p = &self.parked[&session];
+        let spill = p.kv.as_ref().expect("spilled");
+        let file = spill.file.as_ref().expect("copied out");
         // A file short of its blocks (truncated, unreadable) is not loaded back: the conversation
         // goes whole and its turn reads its history again, as a reclaim would leave it. The read
         // before the step then never meets a short file, which would fail every chat's step.
         let bytes = spill.blocks.saturating_mul(self.kv_block_bytes) as u64;
-        if file.metadata().map(|m| m.len()).ok() != Some(bytes) {
+        if written.is_err() || file.metadata().map(|m| m.len()).ok() != Some(bytes) {
             eprintln!(
                 "larch: a parked conversation's KV file is short or unreadable; its history is read again"
             );
