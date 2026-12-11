@@ -162,6 +162,20 @@ if(LARCH_BUILD_TESTS)
       endforeach()
     endforeach()
   endforeach()
+  # The staged gate/up reading x's rows in place (LARCH_METAL_MOE_IN_PLACE, metal_perf pl-id --in-place 1), its
+  # activation byte-equal to the gathered pass's: 5 rows on 8-row tiles over 4 experts (staged tiles of 3 and 4
+  # routes), 12 rows on the m16 passes over 16 experts (staged tiles of 6) and over 48 (column tiles of 2).
+  foreach(shape "4;5;3;8" "16;12;8;16" "48;12;8;16")
+    list(GET shape 0 experts)
+    list(GET shape 1 rows)
+    list(GET shape 2 slots)
+    list(GET shape 3 tile)
+    set(name metal_planes_moe_in_place_e${experts}_r${rows})
+    add_test(NAME ${name} COMMAND "${CMAKE_COMMAND}" -E env "MTL_DEBUG_LAYER=1" "MTL_SHADER_VALIDATION=1"
+      "$<TARGET_FILE:metal_perf>" pl-id --device 0 --path planes --gate q3_k --down q4_k --experts ${experts} --rows
+      ${rows} --slots ${slots} --pool 0 --n 256 --k 512 --iterations 1 --tile ${tile} --in-place 1)
+    set_tests_properties(${name} PROPERTIES SKIP_RETURN_CODE 77)
+  endforeach()
   # ops on the plain 64 x 32 Q3_K expert tile, which the default's register-prefetch tile replaces.
   add_test(NAME ops_moe_plain_tile COMMAND "${CMAKE_COMMAND}" -E env "LARCH_METAL_MOE_PREFETCH=0" "$<TARGET_FILE:ops>")
   # ops with Splash's staged expert passes from 2 rows (LARCH_METAL_MOE_STAGED_ROWS, default 0): mmvq_id's 7-row

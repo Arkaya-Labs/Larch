@@ -381,12 +381,14 @@ inline void pl_live_rows(uint rows, Run run) {
 
 // A simdgroup's sums of its 32 columns (origin + lane) over the tile's live rows and its K partition [first, last) of
 // groups, parked as fp32 [row][column] in its own stage (PL_ST_STAGE(Rows) halves): the column tile for a column-tile
-// tile (reading the tile's grouped rows), else the staged tile on the matmul of its live rows (pl_live_rows), which
-// reads up to Rows - 1 grouped rows past them. Col: the weights' source; w, plane1, meta as Col::at takes them.
-template <template <class> class Col, ushort Rows>
-inline void pl_st_sums(uint fmt, const pl_moe_tile tile, device half *x, uint input_size, device const uchar *w,
-                       ulong plane1, ulong meta, uint expert_rows, uint origin, uint first, uint last,
-                       threadgroup half *my, uint lane) {
+// tile (live row r read at row_at(r), parked at row r), else the staged tile on the matmul of `rows` rows of x
+// (pl_live_rows), each parked at its row of x, which reads up to Rows - 1 rows of x past them. x and rows: the tile's
+// grouped rows and its live rows, or a step's input rows in place and their count (the gate/up pass's p.in_place).
+// Col: the weights' source; w, plane1, meta as Col::at takes them.
+template <template <class> class Col, ushort Rows, class RowAt>
+inline void pl_st_sums(uint fmt, const pl_moe_tile tile, device half *x, uint rows, RowAt row_at, uint input_size,
+                       device const uchar *w, ulong plane1, ulong meta, uint expert_rows, uint origin, uint first,
+                       uint last, threadgroup half *my, uint lane) {
   threadgroup float *parked = reinterpret_cast<threadgroup float *>(my);
   pl::format_switch(fmt, [&](auto f) {
     typedef decltype(f) F;
@@ -394,13 +396,12 @@ inline void pl_st_sums(uint fmt, const pl_moe_tile tile, device half *x, uint in
     col.at(w, plane1, meta, input_size, tile.expert * expert_rows + origin + lane);
     if (tile.column) {
       float sums[2];
-      pl_column_dot<2>([&](uint r) { return (device const half *)(x + ulong(r) * input_size); }, tile.rows, col,
-                       first, last, sums);
+      pl_column_dot<2>(row_at, tile.rows, col, first, last, sums);
       for (uint r = 0; r < tile.rows; ++r) parked[r * PL_ST_COLS + lane] = sums[r];
       return;
     }
-    pl_live_rows<Rows>(tile.rows, [&](auto rows) {
-      constexpr ushort R = decltype(rows)::value;
+    pl_live_rows<Rows>(rows, [&](auto live) {
+      constexpr ushort R = decltype(live)::value;
       auto acc = pl_st_accumulator<R>(x, input_size, my);
       pl_zero(acc);
       pl_st_accumulate<R>(x, input_size, col, my, lane, first, last, acc);
@@ -443,7 +444,8 @@ kernel void vv_pl_moe_gather(device const uchar *x [[buffer(0)]], device const p
 // apart), so out is [rows, slots, n] as larch_fused_moe_gate_up's, and with args.keep the same half at its grouped row
 // of kept (n halves a row), the down pass's grouped input. Tiles of 0 rows store nothing.
 // Tiles of up to Rows routes. Grid (n / 32, tiles + sh_tiles), 64 Partitions threads. Bindings: grouped x (k halves a
-// row, Rows - 1 rows past the last readable), gate weights, up weights, tiles, grouped routes, out, kept, then the
+// row, Rows - 1 rows past the last readable; with args.in_place the step's rows in place, readable to the tile's
+// matmul rows), gate weights, up weights, tiles, grouped routes, out, kept, then the
 // shared expert's four (below), args. vv_pl_moe_st_gu_k* (8
 // rows) and vv_pl_moe_st_gu_m<Rows>_k*: the weights in planes; vv_nat_moe_st_gu_k* (8 rows): the GGUF rows,
 // args.plane1 and up_plane1 their row bytes. args.sh_tiles more tiles (planes only) run the shared expert on the
@@ -474,21 +476,32 @@ kernel void vv_pl_moe_st_gu(device half *x [[buffer(0)]], device const uchar *gw
   const uint first = pl_partition_first(groups, partition, Partitions),
              last = pl_partition_first(groups, partition + 1, Partitions);
   const uint origin = group.x * PL_ST_COLS;
+  // A routed tile's input: its grouped rows from x's row tile.first, or with p.in_place the step's rows in place (x
+  // its first), whose matmul runs all of them, live row r at the row of its route (routes[tile.first + r] / slots),
+  // its sums parked at that row; a column tile reads its live rows alone either way, parked at r.
+  const bool in_place = p.in_place != 0 && !sh;
+  device half *xt = sh ? sx + ulong(tile.first) * K : in_place ? x : x + ulong(tile.first) * K;
+  const auto row_of = [&](uint r) -> uint { return in_place ? routes[tile.first + r] / p.slots : r; };
+  const auto row_at = [&](uint r) { return (device const half *)(xt + ulong(row_of(r)) * K); };
+  const auto parked_row = [&](uint r) -> uint { return in_place && !tile.column ? row_of(r) : r; };
+  const uint rows = in_place ? p.in_place : tile.rows;
   if (sh)
-    pl_st_sums<Col, Rows>(p.sh_fmt, tile, sx + ulong(tile.first) * K, K, up ? suw : sgw,
-                          up ? p.sh_up_plane1 : p.sh_plane1, up ? p.sh_up_meta : p.sh_meta, p.n, origin, first, last,
+    pl_st_sums<Col, Rows>(p.sh_fmt, tile, xt, rows, row_at, K, up ? suw : sgw, up ? p.sh_up_plane1 : p.sh_plane1,
+                          up ? p.sh_up_meta : p.sh_meta, p.n, origin, first, last,
                           stage + simd_group * PL_ST_STAGE(Rows), lane);
   else
-    pl_st_sums<Col, Rows>(p.fmt, tile, x + ulong(tile.first) * K, K, up ? uw : gw, up ? p.up_plane1 : p.plane1,
+    pl_st_sums<Col, Rows>(p.fmt, tile, xt, rows, row_at, K, up ? uw : gw, up ? p.up_plane1 : p.plane1,
                           up ? p.up_meta : p.meta, p.n, origin, first, last,
                           stage + simd_group * PL_ST_STAGE(Rows), lane);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (partition == 0 && !up)
-    for (uint r = 0; r < tile.rows; ++r) gate[r][lane] = half(pl_st_total<Rows, Partitions>(stage, 0, r, lane));
+    for (uint r = 0; r < tile.rows; ++r)
+      gate[r][lane] = half(pl_st_total<Rows, Partitions>(stage, 0, parked_row(r), lane));
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (partition != 0 || !up) return;
   for (uint r = 0; r < tile.rows; ++r) {
-    const float g = float(gate[r][lane]), u = float(half(pl_st_total<Rows, Partitions>(stage, 1, r, lane)));
+    const float g = float(gate[r][lane]),
+                u = float(half(pl_st_total<Rows, Partitions>(stage, 1, parked_row(r), lane)));
     const half v = half(g / (1.0f + exp(-g)) * u);
     if (sh) {
       ((device half *)(sout + ulong(tile.first + r) * p.sh_out_rs))[origin + lane] = v;
@@ -532,11 +545,13 @@ kernel void vv_pl_moe_st_down(device half *x [[buffer(0)]], device const uchar *
   const uint first = pl_partition_first(groups, partition, Partitions),
              last = pl_partition_first(groups, partition + 1, Partitions);
   const uint origin = group.x * 2 * PL_ST_COLS + half_index * PL_ST_COLS;
+  device half *xt = (sh ? sx : x) + ulong(tile.first) * K;  // the tile's grouped rows (or shared rows in place)
+  const auto row_at = [&](uint r) { return (device const half *)(xt + ulong(r) * K); };
   if (sh)
-    pl_st_sums<Col, Rows>(p.sh_fmt, tile, sx + ulong(tile.first) * K, K, sw, p.sh_plane1, p.sh_meta, p.n, origin,
-                          first, last, stage + simd_group * PL_ST_STAGE(Rows), lane);
+    pl_st_sums<Col, Rows>(p.sh_fmt, tile, xt, tile.rows, row_at, K, sw, p.sh_plane1, p.sh_meta, p.n, origin, first,
+                          last, stage + simd_group * PL_ST_STAGE(Rows), lane);
   else
-    pl_st_sums<Col, Rows>(p.fmt, tile, x + ulong(tile.first) * K, K, w, p.plane1, p.meta, p.n, origin, first, last,
+    pl_st_sums<Col, Rows>(p.fmt, tile, xt, tile.rows, row_at, K, w, p.plane1, p.meta, p.n, origin, first, last,
                           stage + simd_group * PL_ST_STAGE(Rows), lane);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (partition != 0) return;

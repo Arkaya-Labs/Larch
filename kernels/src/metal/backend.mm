@@ -326,6 +326,12 @@ struct kernels {
 //   sums rounded to f16. 2 dispatches fewer a MoE layer than LARCH_METAL_SHARED_JOIN's (silu_mul and the down's mmvq,
 //   80 a q36 check step) and its 2 projections on the expert tiles. Not mmvq's bytes (the staged tile's sums, fast
 //   checks, as larch.h allows). 0: fused_moe_gate_up_shared answers UNSUPPORTED and fused_moe_down runs mmvq.
+// LARCH_METAL_MOE_IN_PLACE (default 0): a staged gate/up pass of at most 16 rows and at most its tile's rows (a check
+//   step's 9 to 16 on 16-row tiles, 3 to 8 on 8-row tiles) reads its rows of x in place, as Splash's narrow steps do
+//   (moe_gguf.metal, MOE_NARROW_ROWS): no vv_pl_moe_gather (40 dispatches fewer a q36 check step), each routed staged
+//   tile's matmul running all of the step's rows (8 or 16) and keeping its routes' (pl_moe_args::in_place). A row's
+//   sums are the same bits on the 8- and 16-row matmuls (pl_live_rows) and x's rows are the bytes the gather copies, so
+//   the same output bits. 1 for A/B timing until measured.
 struct feed {
   bool concurrent = true, commit = true, profile = false, simd_kernels = true, moe_prefetch = true, gdn_wide = true,
        moe_narrow = true, gdn_chunk = true, gdn_few = true, attn_nax = true, attn_nax_hm = false, moe_nax = true,
@@ -334,7 +340,7 @@ struct feed {
        quant_gemm = true, prefill_tile = false, gdn_scan = true, lazy_reads = true, gdn_conv_rows = false,
        dense_planes = true, sp_top16 = true, span_wide = true, mx_pad = true, gemv_mx = true, mx_join = true,
        moe_keep = true, norm_staged = true, moe_tail_reduce = true, shared_join = true, moe_shared = true,
-       pf_whole = true, span_q8 = true;
+       pf_whole = true, span_q8 = true, moe_in_place = false;
   uint32_t moe_staged_rows = 0, span_splits = 0, pl_tile_rows = 0, span_split_blocks = ATTN_SPAN_SPLIT_BLOCKS;
 };
 static constexpr uint32_t first_commit = 32, commit_every = 128;
@@ -481,7 +487,8 @@ static larch_status read_feed(feed* f) {
                                  std::pair{"LARCH_METAL_SHARED_JOIN", &f->shared_join},
                                  std::pair{"LARCH_METAL_MOE_SHARED", &f->moe_shared},
                                  std::pair{"LARCH_METAL_PF_WHOLE", &f->pf_whole},
-                                 std::pair{"LARCH_METAL_SPAN_Q8", &f->span_q8}}) {
+                                 std::pair{"LARCH_METAL_SPAN_Q8", &f->span_q8},
+                                 std::pair{"LARCH_METAL_MOE_IN_PLACE", &f->moe_in_place}}) {
     const char* c = std::getenv(name);
     if (c && std::strcmp(c, "0") && std::strcmp(c, "1"))
       return vv_fail(LARCH_ERR_INVALID_ARG, std::string(name) + " must be 0 or 1");
@@ -2273,6 +2280,14 @@ void moe_staged(mtl_stream* s, const view& w, const view* u, const view& x, cons
   const bool planes = pl_planes_of(w.dtype) != PL_FORMATS;
   const int tile = planes ? pl_tile(s, x.rows, pairs, experts) : 0;
   const uint32_t tile_rows = 8u << tile, max_tiles = pl_max_tiles(u32(pairs), u32(experts), tile_rows);
+  // LARCH_METAL_MOE_IN_PLACE: a planes gate/up pass of at most 16 rows and at most its tiles' rows reads x's rows in
+  // place (pl_moe_args::in_place) and skips the gather; each staged tile's matmul of `matmul` rows (pl_live_rows' 8 or
+  // 16 for x's rows) holds every row of x and reads x up to that row, which x's buffer must hold (rows past x's give
+  // sums no route keeps).
+  const uint64_t matmul = x.rows <= 8 ? 8 : 16;
+  const bool in_place = u && planes && s->dev->fed.moe_in_place && x.ndim == 2 && x.dtype == LARCH_F16 &&
+                        x.rows <= 16 && x.rows <= int64_t(tile_rows) && x.rs == uint64_t(k) * 2 &&
+                        x.off + matmul * x.rs <= x.b->bytes;
   const int64_t sh_rows = sh ? sh->x.rows : 0;  // LARCH_METAL_MOE_SHARED: the shared expert's rows, after the routes
   const uint32_t sh_tiles = u32((sh_rows + tile_rows - 1) / tile_rows);
   const uint64_t tiles = uint64_t(pairs) * sizeof(pl_moe_tile), routes = (uint64_t(pairs) * 4 + 15) / 16 * 16,
@@ -2331,7 +2346,7 @@ void moe_staged(mtl_stream* s, const view& w, const view* u, const view& x, cons
     p.k = u32(k);
     p.slots = x.ndim == 3 ? 1u : u32(slots);
     p.tiles = max_tiles;
-    groups(s, kk.moe_st_gather, {input(x), input(tl), input(rt), xg}, p, max_tiles, 256, k / 256);
+    if (!in_place) groups(s, kk.moe_st_gather, {input(x), input(tl), input(rt), xg}, p, max_tiles, 256, k / 256);
   }
   p.k = u32(k);
   p.tiles = max_tiles;
@@ -2367,9 +2382,11 @@ void moe_staged(mtl_stream* s, const view& w, const view* u, const view& x, cons
     }
     const arg ka = keep ? arg{s->moe_keep, base + tiles + routes, kept_act} : at(o);  // unkept: o, never stored to
     p.keep = keep ? 1u : 0u;
+    p.in_place = in_place ? u32(x.rows) : 0u;
+    const arg xs = in_place ? input(x) : input(xg);  // the routed tiles' rows: x in place, or the gathered rows
     // Without shared tiles their four bindings repeat ones the pass already has, unread.
     groups(s, planes ? kk.pl_st_gu[tile] : kk.moe_st_gu,
-           {input(xg), input(w), input(*u), input(tl), input(rt), at(o), ka, sh ? input(sh->x) : input(xg),
+           {xs, input(w), input(*u), input(tl), input(rt), at(o), ka, sh ? input(sh->x) : xs,
             sh ? input(sh->w) : input(w), sh ? input(sh->up) : input(*u), sh ? at(sh->o) : ka},
            p, n / 32, 64, max_tiles + sh_tiles);
     if (keep) {

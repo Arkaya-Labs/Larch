@@ -128,7 +128,11 @@ struct pl_moe_args {
   pl_u64 up_plane1, up_meta;      // the up tensor's (gate/up only)
   // gate/up only: 1 also stores each route's activation at its grouped row of the kept binding (n halves a row), the
   // rows the down pass reads where it skips its own gather (backend.mm's LARCH_METAL_MOE_KEEP); 0 stores none there.
-  pl_u32 keep, keep_pad;
+  // in_place (staged passes, gate/up only): 0 reads each routed tile's grouped rows (x the gathered rows); else the
+  // step's input rows in place, this many of them (at most the pass's tile rows), x their first (k halves a row),
+  // readable up to the tile's matmul rows (8 or 16) past it, as Splash's narrow steps read them
+  // (backend.mm's LARCH_METAL_MOE_IN_PLACE).
+  pl_u32 keep, in_place;
   // LARCH_METAL_MOE_SHARED (backend.mm): sh_tiles more tiles past the routed grid's `tiles` run the shared expert, a
   // tile its Rows rows from row (tile - tiles) Rows of sh_rows rows of the shared x binding (k halves a row, read in
   // place), on its weights in planes of format sh_fmt (n rows: sh_plane1, sh_meta and, gate/up, sh_up_plane1 and
