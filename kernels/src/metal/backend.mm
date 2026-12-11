@@ -1365,6 +1365,21 @@ static larch_status download(larch_stream* vs, const larch_buffer* vb, uint64_t 
   return LARCH_OK;
 }
 
+// ABI 17: a blit in stream order, like every op; the host does not wait (dispatch.cpp checked the ranges).
+static larch_status buffer_copy(larch_stream* vs, const larch_buffer* vsrc, uint64_t src_off, larch_buffer* vdst,
+                                uint64_t dst_off, uint64_t bytes) {
+  auto* s = static_cast<mtl_stream*>(vs);
+  const mtl_buffer* src = as_mtl(vsrc);
+  const mtl_buffer* dst = as_mtl(vdst);
+  if (!src || !dst || dst->readonly)
+    return vv_fail(LARCH_ERR_INVALID_ARG, "buffer_copy: not Metal buffers, or a read-only wrapped target");
+  if (!bytes) return LARCH_OK;
+  @autoreleasepool {
+    blit(s, src->buf, src_off, dst->buf, dst_off, bytes);
+  }
+  return LARCH_OK;
+}
+
 // Commits the stream's open command buffer and opens the next one (see mtl_event).
 static larch_status event_record(larch_stream* vs, larch_event** out) {
   auto* s = static_cast<mtl_stream*>(vs);
@@ -4725,6 +4740,7 @@ static const vv_ops table = {
     .kv_copy = kv_copy,
     .gdn_conv_tree_fold = gdn_conv_tree_fold,
     .gdn_tree_fold = gdn_tree_fold,
+    .buffer_copy = buffer_copy,
 };
 
 const vv_ops* vv_metal_ops() { return &table; }

@@ -425,6 +425,21 @@ static larch_status download(larch_stream* vs, const larch_buffer* vb, uint64_t 
   return LARCH_OK;
 }
 
+// ABI 17: device to device in stream order; a graph capture records it as a memcpy node (dispatch.cpp checked the
+// ranges).
+static larch_status buffer_copy(larch_stream* vs, const larch_buffer* vsrc, uint64_t src_off, larch_buffer* vdst,
+                                uint64_t dst_off, uint64_t bytes) {
+  auto* s = static_cast<stream*>(vs);
+  const buffer* src = in_range(s, vsrc, src_off, nullptr, 0);
+  const buffer* dst = in_range(s, vdst, dst_off, nullptr, 0);
+  if (!src || !dst) return vv_fail(LARCH_ERR_INVALID_ARG, "buffer_copy: not this device's buffers");
+  if (!bytes) return LARCH_OK;
+  if (cudaError_t e = cudaSetDevice(s->ordinal)) return fail(e, "cudaSetDevice");
+  if (cudaError_t e = cudaMemcpyAsync(dst->ptr + dst_off, src->ptr + src_off, bytes, cudaMemcpyDeviceToDevice, s->s))
+    return fail(e, "buffer_copy");
+  return LARCH_OK;
+}
+
 // Frees what a stream holds, whichever parts exist (stream_create's failure paths, stream_destroy).
 static void release(stream* s) {
   if (s->blas) cublasDestroy(s->blas);
@@ -715,6 +730,7 @@ static const vv_ops table = {
 #if !defined(__HIP_PLATFORM_AMD__)
     .mmvq_id_i8 = cuda::mmvq_id_i8,
 #endif
+    .buffer_copy = cuda::buffer_copy,
 };
 
 const vv_ops* vv_cuda_ops() { return &table; }

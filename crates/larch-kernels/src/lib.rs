@@ -1280,6 +1280,39 @@ impl Stream {
         let synced = self.sync();
         copied.and(synced) // the download's own error wins
     }
+
+    /// Copies bytes `src_off..src_off + bytes` of `src` into `dst` at `dst_off` on the device, in stream
+    /// order (larch.h ABI 17): the host does not wait, work queued before it is what `src` holds, and
+    /// work queued after it reads the copy. `InvalidArg` for a range past its buffer, overlapping ranges
+    /// of one buffer, a read-only `dst` or a buffer of another device; `Unsupported` where the backend
+    /// lacks the entry.
+    pub fn copy(
+        &self,
+        src: &Buffer,
+        src_off: u64,
+        dst: &Buffer,
+        dst_off: u64,
+        bytes: u64,
+    ) -> Result<(), KError> {
+        if dst.inner.readonly || !src.in_range(src_off, bytes) || !dst.in_range(dst_off, bytes) {
+            return Err(KError::InvalidArg);
+        }
+        self.uses(src)?;
+        self.uses(dst)?;
+        // SAFETY: both ranges lie inside their live buffers, which are on this stream's device; the
+        // backend keeps a buffer's memory until its device's queued work is done (RawBuffer's drop),
+        // and larch_buffer_copy refuses overlapping ranges of one buffer itself.
+        check(unsafe {
+            sys::larch_buffer_copy(
+                self.raw,
+                src.inner.raw,
+                src_off,
+                dst.inner.raw,
+                dst_off,
+                bytes,
+            )
+        })
+    }
 }
 
 impl Drop for Stream {

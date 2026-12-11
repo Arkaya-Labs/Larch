@@ -189,6 +189,22 @@ larch_status larch_download(larch_stream* s, const larch_buffer* b, uint64_t off
   VV_FORWARD(s, download, s, b, off, dst, bytes);
 }
 
+larch_status larch_buffer_copy(larch_stream* s, const larch_buffer* src, uint64_t src_off, larch_buffer* dst,
+                               uint64_t dst_off, uint64_t bytes) try {
+  if (!s || !src || !dst) return vv_fail(LARCH_ERR_INVALID_ARG, "larch_buffer_copy: null handle");
+  const auto inside = [](const larch_buffer* b, uint64_t off, uint64_t n) { return off <= b->bytes && n <= b->bytes - off; };
+  if (!inside(src, src_off, bytes) || !inside(dst, dst_off, bytes))
+    return vv_fail(LARCH_ERR_INVALID_ARG, "larch_buffer_copy: a range lies outside its buffer");
+  if (src == dst && bytes && src_off < dst_off + bytes && dst_off < src_off + bytes)
+    return vv_fail(LARCH_ERR_INVALID_ARG, "larch_buffer_copy: overlapping ranges of one buffer");
+  if (!s->ops->buffer_copy) return vv_fail(LARCH_ERR_UNSUPPORTED, "larch_buffer_copy: not on this backend");
+  return s->ops->buffer_copy(s, src, src_off, dst, dst_off, bytes);
+} catch (const std::bad_alloc&) {
+  return oom();
+} catch (...) {
+  return escaped();
+}
+
 larch_status larch_stream_create(larch_device* d, larch_stream** out) { VV_FORWARD(d, stream_create, d, out); }
 
 larch_status larch_stream_sync(larch_stream* s) { VV_FORWARD(s, stream_sync, s); }

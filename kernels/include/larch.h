@@ -17,7 +17,7 @@
  * stream returns, or larch_event_sync on an event recorded on it after the download, and holds the
  * data once that returns LARCH_OK (a backend may finish earlier, never later).
  *
- * ABI 3 to 16 add entries a backend may lack: it then answers a call LARCH_ERR_UNSUPPORTED, after the
+ * ABI 3 to 17 add entries a backend may lack: it then answers a call LARCH_ERR_UNSUPPORTED, after the
  * same argument checks as every backend (so a malformed call is still INVALID_ARG). The CPU devices
  * have them all. */
 #ifndef LARCH_H
@@ -29,7 +29,7 @@
 extern "C" {
 #endif
 
-#define LARCH_ABI_VERSION 16
+#define LARCH_ABI_VERSION 17
 
 typedef enum {
   LARCH_OK = 0,
@@ -236,6 +236,13 @@ larch_status larch_buffer_alloc_link(larch_device*, uint64_t bytes, larch_buffer
 void larch_buffer_free(larch_buffer*);
 larch_status larch_upload(larch_stream*, larch_buffer*, uint64_t off, const void* src, uint64_t bytes);
 larch_status larch_download(larch_stream*, const larch_buffer*, uint64_t off, void* dst, uint64_t bytes);
+/* ABI 17: copies `bytes` of src from src_off into dst at dst_off on the device, in stream order like any op: it
+ * reads src as the work queued before it leaves it, and the work queued after it reads dst as copied. The host does
+ * not wait. Both buffers belong to the stream's backend (a CPU device: any CPU device's buffers, host buffers
+ * included); both ranges lie inside their buffers; one buffer's ranges must not overlap; dst is not a read-only
+ * wrap. INVALID_ARG otherwise. A backend that cannot record a copy in a graph capture answers UNSUPPORTED there. */
+larch_status larch_buffer_copy(larch_stream*, const larch_buffer* src, uint64_t src_off, larch_buffer* dst,
+                               uint64_t dst_off, uint64_t bytes);
 larch_status larch_stream_create(larch_device*, larch_stream** out);
 larch_status larch_stream_sync(larch_stream*); /* returns DEVICE_LOST / TIMEOUT on fault */
 void larch_stream_destroy(larch_stream*);
