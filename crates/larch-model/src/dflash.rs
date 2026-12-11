@@ -486,7 +486,10 @@ impl DraftShape {
     /// Device bytes of [`DflashDrafter::load_for`] `blocks`: the weights and activations for
     /// that many blocks' rows.
     pub fn load_bytes_for(&self, blocks: u32) -> u64 {
-        self.data + Scratch::sizes(self, rows_for(blocks)).iter().sum::<u64>()
+        self.data
+            + Scratch::sizes(self, rows_for(self.block, blocks))
+                .iter()
+                .sum::<u64>()
     }
 }
 
@@ -934,7 +937,7 @@ pub struct DflashDrafter {
     sh: DraftShape,
     sc: Scratch,
     v2: Option<V2Host>,
-    /// Rows its activations hold: [`ROWS`] a block it was loaded for.
+    /// Rows its activations hold for the blocks it was loaded for ([`rows_for`]).
     cap: i64,
     /// The backend refused a block's `larch_attn` span (a window or a mask): its rows attend as
     /// decode rows from then on.
@@ -947,9 +950,19 @@ pub struct DflashDrafter {
     ring16: bool,
 }
 
-/// Rows of `blocks` blocks' activations, one block at least.
-fn rows_for(blocks: u32) -> i64 {
-    ROWS * i64::from(blocks.max(1))
+/// Rows of `blocks` blocks' activations, one block at least: [`ROWS`] a block, or under
+/// [`scratch_block`] the drafter's own `block` rows a block, at least [`ROWS`].
+fn rows_for(block: u32, blocks: u32) -> i64 {
+    held_rows(block, blocks, scratch_block())
+}
+
+/// [`rows_for`], with [`scratch_block`] as `own`.
+fn held_rows(block: u32, blocks: u32, own: bool) -> i64 {
+    let blocks = i64::from(blocks.max(1));
+    match own {
+        true => (i64::from(block) * blocks).max(ROWS),
+        false => ROWS * blocks,
+    }
 }
 
 /// A proposal's guesses and the drafter's chance of each.
@@ -973,7 +986,8 @@ impl DflashDrafter {
 
     /// [`DflashDrafter::load`] with activations for `blocks` blocks of [`ROWS`] rows, so one
     /// [`DflashDrafter::propose_many`] drafts for at least that many sequences (more when the
-    /// drafter's block is shorter than [`ROWS`]).
+    /// drafter's block is shorter than [`ROWS`]); under [`scratch_block`], blocks of the drafter's
+    /// own rows (at least [`ROWS`] in all), so one pass drafts for that many.
     pub fn load_for(
         path: &Path,
         dev: &Device,
@@ -981,7 +995,7 @@ impl DflashDrafter {
         blocks: u32,
     ) -> Result<DflashDrafter, LoadError> {
         let (mut f, mut sh) = open(path)?;
-        let cap = rows_for(blocks);
+        let cap = rows_for(sh.block, blocks);
         let data = sh.data;
 
         // ponytail: uploaded, not wrapped as the target is on Metal; wrap it if the drafter's
@@ -2440,6 +2454,17 @@ fn draft_vocab(vocab: i64, anchor: u32, before: &[u32]) -> i64 {
         .unwrap_or(vocab)
 }
 
+/// LARCH_DRAFT_SCRATCH_BLOCK=1: a load's activations hold the drafter's own block's rows for each
+/// block it was loaded for (at least [`ROWS`] in all, the rows observe and a ring's rebuild take a
+/// pass), not [`ROWS`] a block. A pass still holds every ask of the load's blocks, so the drafts
+/// are the same; on q36's DFlash2 (blocks of 8) a seat's activations take 9.6 MB in place of 19.1,
+/// most of it f32 logits rows (248,320 values each) that no ask filled. Off by default until a
+/// Mac run measures what the freed memory buys.
+fn scratch_block() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARCH_DRAFT_SCRATCH_BLOCK").is_ok_and(|v| v == "1"))
+}
+
 /// LARCH_DRAFT_NARROW=0 turns off Splash 1.8.0's draft vocabulary design: the narrower tier
 /// [`QWEN35_NARROW_VOCAB`] in [`draft_vocab`], and one head pass a round at the widest tier any of
 /// its asks needs (Splash's `DFlashDraft::step` picks one vocabulary for a step's lanes), so the
@@ -2889,6 +2914,18 @@ mod tests {
         assert_eq!(cut_rows(16, true, Some(1)), 2);
         assert_eq!(cut_rows(16, true, None), 16);
         assert_eq!(cut_rows(16, false, Some(8)), 16);
+    }
+
+    /// LARCH_DRAFT_SCRATCH_BLOCK holds a block's own rows for each block, never fewer than ROWS
+    /// (observe's and a ring rebuild's pass); unset, ROWS a block as before.
+    #[test]
+    fn scratch_rows_follow_the_block_under_the_switch() {
+        assert_eq!(held_rows(8, 6, false), 6 * ROWS);
+        assert_eq!(held_rows(8, 6, true), 48);
+        assert_eq!(held_rows(8, 1, true), ROWS);
+        assert_eq!(held_rows(8, 0, true), ROWS);
+        assert_eq!(held_rows(16, 3, true), 3 * ROWS);
+        assert_eq!(held_rows(4, 3, true), ROWS);
     }
 
     use super::*;
