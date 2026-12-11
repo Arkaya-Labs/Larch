@@ -141,10 +141,11 @@ fn rounds(name: &str, positions: u32) -> (DflashDrafter, larch_model::DraftCache
     (drafter, cache)
 }
 
-/// LARCH_DRAFT_ASKED_ROWS=1, read as the drafter reads it: a DFlash2 ask runs its anchor and the
-/// guesses it asks for, not its whole block.
+/// LARCH_DRAFT_ASKED_ROWS, read as the drafter reads it: a DFlash2 ask runs its anchor and the
+/// guesses it asks for, not its whole block. On by default on a Mac, off elsewhere; =0 turns it
+/// off, any other value on.
 fn asked_rows() -> bool {
-    std::env::var("LARCH_DRAFT_ASKED_ROWS").is_ok_and(|v| v == "1")
+    std::env::var("LARCH_DRAFT_ASKED_ROWS").map_or(cfg!(target_os = "macos"), |v| v != "0")
 }
 
 /// A ring cut back past its K and V ring's own reach (a chat's next turn past the last turn's
