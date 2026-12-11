@@ -192,33 +192,68 @@ impl DraftCache {
         s.download(ctx, 0, &mut rows)?;
         Ok(Some(DraftContext {
             len: self.len,
-            rows,
+            rows: Rows::Host(rows),
+        }))
+    }
+
+    /// [`Self::save`] on the device: its context rows copied into `into` (a ring's bytes, from a
+    /// free [`DraftContext::into_ring`] or a new allocation) in stream order, with no wait for the
+    /// device, so [`Self::restore`] takes them back by reference. `into` back unused where
+    /// [`Self::save`] would give None or its bytes are not the ring's. The cache keeps its own
+    /// rows: a chat continuing its tokens still reads them.
+    pub fn save_into(
+        &self,
+        s: &Stream,
+        into: Buffer,
+    ) -> Result<Result<DraftContext, Buffer>, KError> {
+        let ctx = match self.ctx.as_ref() {
+            Some(c) if self.len > 0 && c.bytes() == into.bytes() => c,
+            _ => return Ok(Err(into)),
+        };
+        s.copy(ctx, 0, &into, 0, ctx.bytes())?;
+        Ok(Ok(DraftContext {
+            len: self.len,
+            rows: Rows::Device(into),
         }))
     }
 
     /// Takes over `saved`'s positions: its context rows into this cache's ring, and the K and V of
     /// every position the K and V ring holds rebuilt from them by the next observe
     /// ([`DflashDrafter::observe_caches`]), so a cut back after it (a next turn's) keeps or loses
-    /// what it would have in the cache `saved` came from. `InvalidArg` without a ring of the same
-    /// size.
-    pub fn restore(&mut self, s: &Stream, saved: &DraftContext) -> Result<(), KError> {
-        let ctx = self.ctx.as_ref().ok_or(KError::InvalidArg)?;
+    /// what it would have in the cache `saved` came from. A device save ([`Self::save_into`])
+    /// becomes this cache's ring, with no copy, and its old ring comes back for the next
+    /// [`Self::save_into`]. `InvalidArg` without a ring of the same size.
+    pub fn restore(&mut self, s: &Stream, saved: DraftContext) -> Result<Option<Buffer>, KError> {
+        let ctx = self.ctx.as_mut().ok_or(KError::InvalidArg)?;
         if ctx.bytes() != saved.bytes() {
             return Err(KError::InvalidArg);
         }
-        s.upload(ctx, 0, &saved.rows)?;
+        let freed = match saved.rows {
+            Rows::Host(rows) => {
+                s.upload(ctx, 0, &rows)?;
+                None
+            }
+            Rows::Device(rows) => Some(std::mem::replace(ctx, rows)),
+        };
         self.len = saved.len;
         let lost = saved.len.saturating_sub(self.pages * PAGE)..saved.len;
         self.rebuild = (!lost.is_empty()).then_some(lost);
-        Ok(())
+        Ok(freed)
     }
 }
 
-/// A ring [`DraftCache`]'s context while no seat holds it ([`DraftCache::save`]): the positions
-/// it had observed and its f32 context ring, 4 bytes a model dimension a context slot.
+/// A ring [`DraftCache`]'s context while no seat holds it ([`DraftCache::save`],
+/// [`DraftCache::save_into`]): the positions it had observed and its f32 context ring, 4 bytes a
+/// model dimension a context slot, on the host or the device.
 pub struct DraftContext {
     len: u32,
-    rows: Vec<f32>,
+    rows: Rows,
+}
+
+/// Where a [`DraftContext`]'s rows are.
+enum Rows {
+    Host(Vec<f32>),
+    Device(Buffer),
 }
 
 impl DraftContext {
@@ -232,9 +267,21 @@ impl DraftContext {
         self.len == 0
     }
 
-    /// Its host bytes.
+    /// Its bytes, on the host or the device.
     pub fn bytes(&self) -> u64 {
-        4 * self.rows.len() as u64
+        match &self.rows {
+            Rows::Host(rows) => 4 * rows.len() as u64,
+            Rows::Device(b) => b.bytes(),
+        }
+    }
+
+    /// Its device buffer, for another [`DraftCache::save_into`], once no seat will take it back:
+    /// None for a host save.
+    pub fn into_ring(self) -> Option<Buffer> {
+        match self.rows {
+            Rows::Host(_) => None,
+            Rows::Device(b) => Some(b),
+        }
     }
 }
 

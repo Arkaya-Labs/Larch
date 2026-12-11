@@ -15544,7 +15544,9 @@ mod tests {
         /// A session whose parked seat another session's first turn took gets its draft context
         /// back for its next turn: saved when the seat went, put back into the seat then parked by
         /// the other session (which keeps its own), and the turn decodes the same tokens as
-        /// without guesses. With no host bytes for saved contexts the turn has no seat, as before.
+        /// without guesses. With no host bytes for saved contexts the turn has no seat, as before. A
+        /// context kept on the device ([`crate::guess::draft_swap_device`]) makes the same guesses
+        /// as one copied to the host.
         #[test]
         fn dflash_swaps_a_session_back_into_a_seat_another_took() {
             for arch in [Arch::Llama, Arch::Qwen35Moe] {
@@ -15554,7 +15556,7 @@ mod tests {
 
         fn swaps_a_session_back(arch: Arch) {
             let reqs = prompts(5);
-            let outs = |dflash: bool, swap: bool| {
+            let outs = |dflash: bool, swap: bool, device: bool| {
                 let (mut e, h) = engine_chats(
                     CPU,
                     1,
@@ -15571,6 +15573,7 @@ mod tests {
                     if !swap {
                         draft.swap_bytes = 0;
                     }
+                    draft.device_swap = device;
                 }
                 let mut first = reqs[0].clone();
                 (first.session, first.keep_kv) = (7, true);
@@ -15608,12 +15611,20 @@ mod tests {
                 let c = drive(&mut e, &[hc]).remove(0);
                 (vec![a, b, c], h.guess_stats())
             };
-            let (plain, _) = outs(false, false);
-            let (unswapped, _) = outs(true, false);
-            let (swapped, stats) = outs(true, true);
+            let (plain, _) = outs(false, false, false);
+            let (unswapped, _) = outs(true, false, false);
+            let (swapped, stats) = outs(true, true, false);
+            let (by_ref, by_ref_stats) = outs(true, true, true);
             same(&unswapped, &plain);
             same(&swapped, &plain);
+            same(&by_ref, &plain);
             assert!(stats.rounds > 0, "{arch:?} {stats:?}");
+            // A context kept on the device guesses as the host copy does.
+            assert_eq!(
+                format!("{by_ref_stats:?}"),
+                format!("{stats:?}"),
+                "{arch:?}"
+            );
         }
 
         /// A session-less chat's next turn, whose prompt reuses its KV from the prefix cache, takes

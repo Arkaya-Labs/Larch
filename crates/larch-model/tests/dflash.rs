@@ -234,13 +234,17 @@ fn a_saved_ring_comes_back_in_another_cache() {
     };
     let empty = drafter.cache(&dev, &s, 1024).unwrap();
     assert!(empty.save(&s).unwrap().is_none());
+    let into = Buffer::alloc(&dev, empty.context_bytes().max(4)).unwrap();
+    assert!(empty.save_into(&s, into).unwrap().is_err());
     // Within the K and V ring (96 positions), and wrapped past it.
     for rounds in [64u32.div_ceil(n), 200u32.div_ceil(n)] {
         let mut a = drafter.cache(&dev, &s, 1024).unwrap();
         feed(&mut a, rounds);
         let len = a.len();
-        let saved = a.save(&s).unwrap().expect("a ring with positions");
-        assert_eq!(saved.len(), len);
+        assert_eq!(
+            a.save(&s).unwrap().expect("a ring with positions").len(),
+            len
+        );
         let want = logits(&a);
         // The same cut on the cache it came from: within the ring's reach (44) and past it.
         let cuts: Vec<_> = [10, 50]
@@ -252,7 +256,18 @@ fn a_saved_ring_comes_back_in_another_cache() {
                 (cut, logits(&c))
             })
             .into();
-        let restored = |other: u32| {
+        // A host save, or a device one ([`DraftCache::save_into`]) that a restore takes by
+        // reference, handing back the ring it replaced.
+        let save = |device: bool| match device {
+            false => a.save(&s).unwrap().expect("a ring with positions"),
+            true => {
+                let into = Buffer::alloc(&dev, a.context_bytes()).unwrap();
+                let saved = a.save_into(&s, into).unwrap().ok().expect("a ring");
+                assert_eq!(saved.bytes(), a.context_bytes());
+                saved
+            }
+        };
+        let restored = |other: u32, device: bool| {
             let mut b = drafter.cache(&dev, &s, 1024).unwrap();
             feed_other(&mut b, other);
             assert_ne!(
@@ -260,22 +275,33 @@ fn a_saved_ring_comes_back_in_another_cache() {
                 want,
                 "another chat's context proposes differently"
             );
-            b.restore(&s, &saved).unwrap();
+            let freed = b.restore(&s, save(device)).unwrap();
+            assert_eq!(freed.is_some(), device);
             assert_eq!(b.len(), len);
             b
         };
         // Over another chat's longer and shorter context.
-        for other in [rounds + 5, 1] {
-            let mut b = restored(other);
+        for (other, device) in [rounds + 5, 1]
+            .into_iter()
+            .flat_map(|o| [(o, false), (o, true)])
+        {
+            let mut b = restored(other, device);
             drafter.observe(&s, &mut b, &taps, 0..0).unwrap();
-            assert_eq!(logits(&b), want, "{rounds} rounds over {other}");
+            assert_eq!(logits(&b), want, "{rounds} rounds over {other} ({device})");
             for (cut, want) in &cuts {
-                let mut b = restored(other);
+                let mut b = restored(other, device);
                 b.truncate(len - cut);
                 drafter.observe(&s, &mut b, &taps, 0..0).unwrap();
-                assert_eq!(&logits(&b), want, "{rounds} rounds over {other}, cut {cut}");
+                assert_eq!(
+                    &logits(&b),
+                    want,
+                    "{rounds} rounds over {other} ({device}), cut {cut}"
+                );
             }
         }
+        // A cache with no ring, or a buffer not a ring's bytes, gives the buffer back.
+        let wrong = Buffer::alloc(&dev, a.context_bytes() + 4).unwrap();
+        assert!(a.save_into(&s, wrong).unwrap().is_err());
     }
 }
 

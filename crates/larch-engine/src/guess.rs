@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use larch_kernels::{Buffer, DType, Device, KError, Stream, Tensor};
+use larch_kernels::{Buffer, DType, Device, DeviceProps, KError, Stream, Tensor};
 use larch_model::odds::{Acceptance, Label, POSITIONS, RowOdds};
 use larch_model::{
     Ask, DflashDrafter, DraftCache, DraftContext, MTP_GUESSES, Model, MtpCache, MtpDrafter, Taps,
@@ -194,6 +194,13 @@ pub(crate) struct Draft {
     /// The host bytes `saved` may hold, its oldest dropped past them ([`draft_swap_bytes`]); 0
     /// keeps none.
     pub(crate) swap_bytes: u64,
+    /// `saved` keeps contexts on the device ([`DraftCache::save_into`]): a seat's context leaves by
+    /// a device copy and comes back by reference, with no wait for the device on the engine thread
+    /// ([`draft_swap_device`]). Else on the host, through a download and an upload.
+    pub(crate) device_swap: bool,
+    /// Device rings no saved context holds, for the next [`Self::evict`]: a ring a restore put
+    /// out of its seat, or a dropped context's, kept while they and `saved` fit `swap_bytes`.
+    rings: Vec<Buffer>,
     /// Contexts saved so far: `saved`'s order.
     saves: u64,
 }
@@ -219,6 +226,18 @@ const STALE_SAVES: u64 = 4 * DRAFT_SEATS as u64;
 /// With every session's turn able to take a seat, at 16 conversations each turn after the first
 /// guesses with its drafter, not only the 4 sessions that last took a free seat.
 // ponytail: host memory, not files; move them to the KV spill files if swap shows on a small Mac.
+/// LARCH_DRAFT_SWAP_DEVICE: saved draft contexts ([`Draft::saved`]) stay on the device where its
+/// memory is the host's (unified memory, or the CPU reference), within the same
+/// [`draft_swap_bytes`]; `0` keeps them on the host, as before. A discrete GPU keeps them on the
+/// host: its memory fit does not count them.
+pub(crate) fn draft_swap_device(dev: &Device) -> Result<bool, KError> {
+    if std::env::var("LARCH_DRAFT_SWAP_DEVICE").is_ok_and(|v| v == "0") {
+        return Ok(false);
+    }
+    let p = dev.props()?;
+    Ok(p.backend == larch_kernels::Backend::Cpu || p.flags & DeviceProps::CAP_UNIFIED != 0)
+}
+
 pub(crate) fn draft_swap_bytes() -> u64 {
     static MIB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let mib = *MIB.get_or_init(|| {
@@ -297,6 +316,8 @@ impl Draft {
             held: vec![Vec::new(); seats],
             saved: HashMap::new(),
             swap_bytes: draft_swap_bytes(),
+            device_swap: draft_swap_device(dev)?,
+            rings: Vec::new(),
             saves: 0,
         })
     }
@@ -317,6 +338,8 @@ impl Draft {
             held: vec![Vec::new(); seats],
             saved: HashMap::new(),
             swap_bytes: 0,
+            device_swap: false,
+            rings: Vec::new(),
             saves: 0,
         })
     }
@@ -431,7 +454,10 @@ impl Draft {
                             self.evict(s, i)?;
                         }
                         // A saved context of the session is older than the seat it takes.
-                        self.saved.remove(&session);
+                        let ring = self.saved.remove(&session).and_then(|v| v.ctx.into_ring());
+                        if let Some(ring) = ring {
+                            Self::recycle(&mut self.rings, &self.saved, self.swap_bytes, ring);
+                        }
                         i
                     }
                     None => match self.swap_in(s, session, prefix)? {
@@ -484,13 +510,37 @@ impl Draft {
         let used = |saved: &HashMap<u64, Saved>| saved.values().map(|v| v.ctx.bytes()).sum::<u64>();
         if used(&self.saved) + bytes > self.swap_bytes {
             let now = self.saves;
-            self.saved.retain(|_, v| v.at + STALE_SAVES >= now);
+            let stale: Vec<u64> = (self.saved.iter())
+                .filter(|(_, v)| v.at + STALE_SAVES < now)
+                .map(|(k, _)| *k)
+                .collect();
+            for k in stale {
+                if let Some(ring) = self.saved.remove(&k).and_then(|v| v.ctx.into_ring()) {
+                    Self::recycle(&mut self.rings, &self.saved, self.swap_bytes, ring);
+                }
+            }
         }
         if bytes == 0 || used(&self.saved) + bytes > self.swap_bytes {
             return Ok(());
         }
         let t0 = std::time::Instant::now();
-        let Some(ctx) = caches[i].save(s)? else {
+        let ctx = match self.device_swap {
+            true => {
+                let ring = match self.rings.pop() {
+                    Some(r) => r,
+                    None => Buffer::alloc(s.device(), bytes)?,
+                };
+                match caches[i].save_into(s, ring)? {
+                    Ok(ctx) => Some(ctx),
+                    Err(ring) => {
+                        self.rings.push(ring);
+                        None
+                    }
+                }
+            }
+            false => caches[i].save(s)?,
+        };
+        let Some(ctx) = ctx else {
             return Ok(());
         };
         self.saves += 1;
@@ -521,6 +571,9 @@ impl Draft {
         };
         // A history edited before where the turn starts: its context no longer leads to it.
         if !saved.held.starts_with(prefix) {
+            if let Some(ring) = saved.ctx.into_ring() {
+                Self::recycle(&mut self.rings, &self.saved, self.swap_bytes, ring);
+            }
             return Ok(None);
         }
         let Some(i) = self.free() else {
@@ -532,13 +585,32 @@ impl Draft {
         let Kind::Dflash { caches, .. } = &mut self.kind else {
             return Ok(None);
         };
-        caches[i].restore(s, &saved.ctx)?;
+        let bytes = saved.ctx.bytes();
+        if let Some(ring) = caches[i].restore(s, saved.ctx)? {
+            Self::recycle(&mut self.rings, &self.saved, self.swap_bytes, ring);
+        }
         self.held[i] = saved.held;
         if crate::engine::verify_time_on() {
-            let bytes = saved.ctx.bytes();
             eprintln!("larch_draft_swap,in,{},{bytes}", t0.elapsed().as_micros());
         }
         Ok(Some(i))
+    }
+
+    /// A device ring no saved context holds (a dropped context's, or one a restore put out of its
+    /// seat): kept for the next [`Self::evict`] while it, `rings` and `saved` fit `swap_bytes`,
+    /// else freed.
+    fn recycle(
+        rings: &mut Vec<Buffer>,
+        saved: &HashMap<u64, Saved>,
+        swap_bytes: u64,
+        ring: Buffer,
+    ) {
+        let held = (saved.values().map(|v| v.ctx.bytes()))
+            .chain(rings.iter().map(Buffer::bytes))
+            .sum::<u64>();
+        if held + ring.bytes() <= swap_bytes {
+            rings.push(ring);
+        }
     }
 
     /// Feeds each request of `fed` its committed rows of the step whose taps [`Self::taps`]
