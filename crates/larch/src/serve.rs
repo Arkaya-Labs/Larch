@@ -210,6 +210,10 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
     // way moves there too, and goes on where it stopped. On a 24 GB Mac four agents' KV past the
     // pool is about 1 GB; one 1M-token chat on the 35B is about 20 GB.
     crate::set_kv_spill(&mut load, larch_fetch::data_dir().ok().as_deref());
+    // On a Mac the pool's pages are 8-bit (`crate::set_kv_dtype`): the same memory holds about 1.9x
+    // the tokens, so the drafter below seats 4 chats where 16-bit pages seated 2 (+9.7% at 16
+    // conversations and +16.6% at 4 chats on the 24 GB M5, 10 Dec). LARCH_KV_DTYPE=f16 keeps 16-bit.
+    crate::set_kv_dtype(&mut load);
     // A DFlash drafter beside the model guesses for as many chats as memory allows
     // (`crate::set_drafter_beside`). With it serve runs four seats unless `--set max_batch_seqs`
     // says otherwise: every chat seated guesses with the drafter, and on the 24 GB M5 (q36, 10 Dec)

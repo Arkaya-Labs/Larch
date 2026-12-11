@@ -73,6 +73,28 @@ fn spill_bytes(set: Option<std::ffi::OsString>, budget: impl FnOnce() -> usize) 
         })
 }
 
+/// Serve's and the app's KV pages on a Mac: q8_0 (8 bits a value and an f16 scale a 32, larch.h
+/// `larch_kv_pool`) where LARCH_KV_DTYPE does not choose (`f16` keeps 16-bit pages). The same
+/// memory holds about 1.9x the tokens, so a drafter seats more chats beside the context: on the
+/// 24 GB M5 (q36, 10 Dec) serve's plan kept 4 draft seats beside a 48,128-token context where f16
+/// kept 2 beside 38,912, and ran 16 conversations at 129.0 tok/s against 117.6 and 4 chats at
+/// 133.2 against 114.3, with llama.cpp parity, recall and replies as f16's. The engine loads f16
+/// pages where the backend or the model has none ([`LoadOptions::kv_dtype`]). Other systems keep
+/// f16: no other backend's q8_0 pages are measured.
+pub fn set_kv_dtype(opts: &mut LoadOptions) {
+    opts.kv_dtype = kv_dtype(std::env::var_os("LARCH_KV_DTYPE").is_some(), opts.kv_dtype);
+}
+
+/// The pages [`set_kv_dtype`] picks: `chosen` (LoadOptions::new's reading of LARCH_KV_DTYPE) where
+/// the variable is `set`, else q8_0 on a Mac.
+fn kv_dtype(set: bool, chosen: larch_kernels::DType) -> larch_kernels::DType {
+    if set || !cfg!(target_os = "macos") {
+        chosen
+    } else {
+        larch_kernels::DType::Q8_0
+    }
+}
+
 /// Where `opts` names no drafter (`drafter`, `drafter_auto`, LARCH_DRAFTER, LARCH_DRAFTER_AUTO), a
 /// DFlash drafter GGUF beside the model becomes its automatic drafter ([`LoadOptions::drafter_auto`]),
 /// so the load keeps it at the guessing chats memory allows (`larch_drafter_auto`) and loads
@@ -129,7 +151,7 @@ fn spill_budget(free: u64) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{drafter_beside, spill_budget, spill_bytes};
+    use super::{drafter_beside, kv_dtype, spill_budget, spill_bytes};
 
     /// A DFlash drafter beside the model is found by name and header, one sharing more of the
     /// model's name first; another GGUF, a drafter of another width or a file without "draft" or
@@ -167,6 +189,21 @@ mod tests {
         for off in ["off", "false", "0B", ""] {
             assert_eq!(set(off), 0, "{off}");
         }
+    }
+
+    /// LARCH_KV_DTYPE chooses where it is set; unset, serve and the app take q8_0 pages on a Mac
+    /// and keep the engine's f16 elsewhere.
+    #[test]
+    fn serve_takes_q8_0_kv_pages_on_a_mac() {
+        use larch_kernels::DType;
+        assert_eq!(kv_dtype(true, DType::F16), DType::F16);
+        assert_eq!(kv_dtype(true, DType::Q8_0), DType::Q8_0);
+        let unset = if cfg!(target_os = "macos") {
+            DType::Q8_0
+        } else {
+            DType::F16
+        };
+        assert_eq!(kv_dtype(false, DType::F16), unset);
     }
 
     #[test]
