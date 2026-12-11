@@ -1803,12 +1803,10 @@ impl DflashDrafter {
     }
 
     /// An ask's rows in a pass: DFlash2 runs its whole block (its rows see each other and its
-    /// convs the row before), DFlash the anchor and the guesses asked.
+    /// convs the row before), or under [`asked_rows`] its anchor and the guesses asked as DFlash
+    /// runs ([`ask_rows`]).
     fn rows_of(&self, a: &Ask) -> i64 {
-        match self.sh.v2 {
-            Some(_) => i64::from(self.sh.block),
-            None => i64::from(a.n) + 1,
-        }
+        ask_rows(self.sh.block, a.n, self.sh.v2.is_some(), asked_rows())
     }
 
     /// One pass of [`DflashDrafter::scores`]: refused past the rows it has room for. Its blocks'
@@ -2274,17 +2272,18 @@ impl DflashDrafter {
             Some((v, _)) => {
                 let dynw = Tensor::new(&sc.dynw, 0, DType::F32, &[rows, 4, d / v.group])?;
                 // A conv stage over each ask's block on its own: its first row sees no row before.
-                // Every ask's block is the trained block ([`Self::rows_of`]), so one call takes them
-                // all in blocks of that many rows, until the backend refuses it
-                // (LARCH_DRAFT_CONV_TOGETHER=0: a call an ask).
-                let block = self.sh.block;
+                // Where every ask runs as many rows ([`Self::rows_of`]: the trained block, or under
+                // [`asked_rows`] asks of as many guesses), one call takes them all in blocks of that
+                // many rows, until the backend refuses it (LARCH_DRAFT_CONV_TOGETHER=0: a call an ask).
+                let block = each[0].rows;
                 let conv = |base: &Tensor, stage, out: &Tensor| -> Result<(), KError> {
-                    let whole = each.iter().all(|p| p.rows == i64::from(block));
+                    let whole = each.iter().all(|p| p.rows == block);
                     if each.len() > 1
                         && whole
                         && draft_conv_together()
                         && !self.conv_blocks_refused.load(Ordering::Relaxed)
                     {
+                        let block = u32::try_from(block).map_err(|_| KError::InvalidArg)?;
                         match ops::draft_conv_blocks(s, &t, &dynw, base, stage, block, out) {
                             Err(KError::Unsupported) => {
                                 self.conv_blocks_refused.store(true, Ordering::Relaxed)
@@ -2463,6 +2462,27 @@ fn draft_vocab(vocab: i64, anchor: u32, before: &[u32]) -> i64 {
 fn scratch_block() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARCH_DRAFT_SCRATCH_BLOCK").is_ok_and(|v| v == "1"))
+}
+
+/// The rows an ask of `n` guesses runs in a pass ([`DflashDrafter::rows_of`]): a DFlash2 ask
+/// (`v2`) its whole `block` unless `asked` ([`asked_rows`]), any other its anchor and `n` guesses.
+fn ask_rows(block: u32, n: u32, v2: bool, asked: bool) -> i64 {
+    match v2 && !asked {
+        true => i64::from(block),
+        false => i64::from(n) + 1,
+    }
+}
+
+/// LARCH_DRAFT_ASKED_ROWS=1: a DFlash2 pass runs each ask's anchor and the guesses it asks for
+/// ([`Ask::n`]), not its whole block, so asks of fewer guesses run fewer rows through every layer
+/// (with LARCH_DRAFTER_GUESSES=4, 5 rows an ask of q36's 8-row blocks). The block's rows see each
+/// other, so a short ask's guesses can differ from the whole block's (on the tests' random tiny
+/// drafter, all three of a 3-guess round's do); its check keeps or drops them, and the output never
+/// changes. The trained block (Splash's draft always runs it) stays the default until a Mac A/B
+/// weighs the kept guesses against the time saved.
+fn asked_rows() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARCH_DRAFT_ASKED_ROWS").is_ok_and(|v| v == "1"))
 }
 
 /// LARCH_DRAFT_NARROW=0 turns off Splash 1.8.0's draft vocabulary design: the narrower tier
@@ -2926,6 +2946,19 @@ mod tests {
         assert_eq!(held_rows(8, 0, true), ROWS);
         assert_eq!(held_rows(16, 3, true), 3 * ROWS);
         assert_eq!(held_rows(4, 3, true), ROWS);
+    }
+
+    /// A DFlash2 ask runs its whole block, or under LARCH_DRAFT_ASKED_ROWS its anchor and the
+    /// guesses asked, which a whole block's ask of block - 1 guesses equals; a DFlash ask runs its
+    /// anchor and guesses either way.
+    #[test]
+    fn a_dflash2_ask_runs_its_guesses_rows_under_the_switch() {
+        assert_eq!(ask_rows(8, 4, true, false), 8);
+        assert_eq!(ask_rows(8, 4, true, true), 5);
+        assert_eq!(ask_rows(8, 7, true, true), 8);
+        assert_eq!(ask_rows(8, 1, true, true), 2);
+        assert_eq!(ask_rows(16, 3, false, false), 4);
+        assert_eq!(ask_rows(16, 3, false, true), 4);
     }
 
     use super::*;

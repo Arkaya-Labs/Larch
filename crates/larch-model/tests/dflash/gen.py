@@ -4,7 +4,9 @@
 tests/data/dflash-case.gguf with a target embedding and head (Q8_0), the target taps of three
 rounds and the logits the NumPy reference below gives for them; and the same for a DFlash2
 checkpoint (dflash2-tiny.gguf, dflash2-case.gguf), whose case also holds each round's guesses and
-the selector's margin at each; and dflash2-q4k.gguf, a DFlash2 checkpoint of 256-wide rows
+the selector's margin at each, and for a round that asks fewer guesses than its block holds, the
+logits, guesses and margins of a block of its anchor and those guesses only (short.N, short_guesses.N,
+short_margins.N; LARCH_DRAFT_ASKED_ROWS=1); and dflash2-q4k.gguf, a DFlash2 checkpoint of 256-wide rows
 converted with --quant q4_k, which tests/dflash.rs loads and proposes with (no reference).
 
     python3 crates/larch-model/tests/dflash/gen.py
@@ -308,6 +310,7 @@ def fixtures(rng, CFG, ROUNDS, name):
         hidden = np.concatenate(list(taps[:, r["first"] : r["end"]].astype(np.float64)), -1)
         rows = CFG["dflash_config"]["block_size"] - 1 if CFG is CFG2 else r["guesses"]
         block = np.array([r["anchor"]] + [CFG["dflash_config"]["mask_token_id"]] * rows)
+        before = [[kc, vc] for kc, vc in ref.cache]
         logits, hn = ref(block, hidden)
         logits, hn = logits[: r["guesses"]], hn[: r["guesses"]]
         if CFG is CFG2:
@@ -316,6 +319,19 @@ def fixtures(rng, CFG, ROUNDS, name):
                 (f"guesses.{i}", [len(ids)], conv.GGML_F32, lambda v=ids: np.array(v, np.float32).tobytes()),
                 (f"margins.{i}", [len(ids)], conv.GGML_F32, lambda v=margins: np.array(v, np.float32).tobytes()),
             ]
+            # LARCH_DRAFT_ASKED_ROWS=1: the anchor and the guesses asked only, from the same cache.
+            if r["guesses"] < rows:
+                after, ref.cache = ref.cache, before
+                short, shn = ref(block[: r["guesses"] + 1], hidden)
+                ref.cache = after
+                sids, smargins = select(w, CFG, r["anchor"], short, shn, r["guesses"])
+                tensors += [
+                    (f"short.{i}", list(short.shape), conv.GGML_F32, lambda lg=short: lg.astype(np.float32).tobytes()),
+                    (f"short_guesses.{i}", [len(sids)], conv.GGML_F32,
+                     lambda v=sids: np.array(v, np.float32).tobytes()),
+                    (f"short_margins.{i}", [len(sids)], conv.GGML_F32,
+                     lambda v=smargins: np.array(v, np.float32).tobytes()),
+                ]
         for key in ("first", "end", "anchor", "guesses"):
             kv[f"case.{i}.{key}"] = r[key]
         kv[f"case.{i}.truncate"] = 0xFFFFFFFF if r["truncate"] is None else r["truncate"]

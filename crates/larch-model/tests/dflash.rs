@@ -93,7 +93,14 @@ fn rounds(name: &str, positions: u32) -> (DflashDrafter, larch_model::DraftCache
             "{name} round {i}: {conf:?}"
         );
         let got = drafter.last_logits(&s, n).unwrap();
-        let want = f32s(&format!("logits.{i}")).unwrap();
+        // Under LARCH_DRAFT_ASKED_ROWS=1 a DFlash2 round of fewer guesses than its block holds
+        // runs its anchor and guesses only: the reference's block of those rows (gen.py).
+        let short = asked_rows() && g.tensor(&format!("short.{i}")).is_some();
+        let (logits, guesses, margins) = match short {
+            true => ("short", "short_guesses", "short_margins"),
+            false => ("logits", "guesses", "margins"),
+        };
+        let want = f32s(&format!("{logits}.{i}")).unwrap();
         // f16 activations against f64: 0.5 % of the logits' spread, and the guess wherever the
         // reference's top two are further apart than that.
         let spread = want.iter().fold(0f32, |m, v| m.max(v.abs()));
@@ -106,7 +113,10 @@ fn rounds(name: &str, positions: u32) -> (DflashDrafter, larch_model::DraftCache
             worst <= tol,
             "{name} round {i}: logits off by {worst}, spread {spread}"
         );
-        match (f32s(&format!("guesses.{i}")), f32s(&format!("margins.{i}"))) {
+        match (
+            f32s(&format!("{guesses}.{i}")),
+            f32s(&format!("{margins}.{i}")),
+        ) {
             // The selector: each guess follows the one before, so only up to the first near tie.
             (Some(guesses), Some(margins)) => {
                 let sure = margins.iter().take_while(|&&m| m > 2.0 * tol).count();
@@ -124,9 +134,17 @@ fn rounds(name: &str, positions: u32) -> (DflashDrafter, larch_model::DraftCache
                 }
             }
         }
-        println!("{name} round {i}: worst {worst:.4} of spread {spread:.2}, guesses {ids:?}");
+        println!(
+            "{name} round {i} ({logits}): worst {worst:.4} of spread {spread:.2}, guesses {ids:?}"
+        );
     }
     (drafter, cache)
+}
+
+/// LARCH_DRAFT_ASKED_ROWS=1, read as the drafter reads it: a DFlash2 ask runs its anchor and the
+/// guesses it asks for, not its whole block.
+fn asked_rows() -> bool {
+    std::env::var("LARCH_DRAFT_ASKED_ROWS").is_ok_and(|v| v == "1")
 }
 
 /// A ring cut back past its K and V ring's own reach (a chat's next turn past the last turn's
@@ -525,6 +543,16 @@ fn a_batched_proposal_is_each_ones_own() {
         let asks_alone: Vec<_> = (alone.iter().zip(wants)).map(|(c, w)| ask(c, w)).collect();
         let passes = one.propose_many(&s, &embed, &head, &asks_alone).unwrap();
         assert_eq!(passes, want, "{name}");
+        // Asks of the same count, fewer guesses than a block holds: under LARCH_DRAFT_ASKED_ROWS a
+        // DFlash2 pass's conv takes their 4-row blocks in one call, as each ask's alone.
+        let each: Vec<_> = (alone.iter().zip([1, 5, 9]))
+            .map(|(c, anchor)| one.propose(&s, c, &embed, &head, anchor, &[], 3).unwrap())
+            .collect();
+        let short: Vec<_> = (together.iter().zip([1, 5, 9]))
+            .map(|(c, anchor)| ask(c, (anchor, 3)))
+            .collect();
+        let got = many.propose_many(&s, &embed, &head, &short);
+        assert_eq!(got.unwrap(), each, "{name}");
         let (full, own) = (
             ask(&together[2], (1, block - 1)),
             ask(&alone[2], (1, block - 1)),
