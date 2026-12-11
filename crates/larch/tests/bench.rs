@@ -261,6 +261,9 @@ fn summary_uses_nearest_rank_and_counts_failures_apart() {
     assert_eq!(s["ttft_ms"]["mean"], 20.0);
     assert_eq!(s["tpot_ms"]["p50"], 10.0);
     assert_eq!(s["tpot_ms"]["max"], 20.0);
+    // Streaming 30 + 30 + 60 ms and waiting 10 + 20 + 30 ms over the 100 ms run.
+    assert!((s["streaming"].as_f64().unwrap() - 1.2).abs() < 1e-9);
+    assert!((s["before_first"].as_f64().unwrap() - 0.6).abs() < 1e-9);
     // A failed request carries no latencies, as in the driver.
     let failed = serde_json::to_value(&reqs[3]).unwrap();
     assert!(failed["ttft_ms"].is_null() && failed["evaluated_tokens"].is_null());

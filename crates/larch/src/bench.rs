@@ -556,6 +556,16 @@ pub fn summary(reqs: &[Req]) -> Value {
         "tpot_ms": of(|r| r.tpot_ms),
         "e2e_ms": of(|r| r.e2e_ms),
     });
+    // Little's law: the requests in each phase at once, on average over the run. With about the
+    // same tok/s, an engine that streams more requests at once streams each slower (tpot), and
+    // one that holds more waiting answers each later (ttft): these show which trade a run made.
+    if wall_s > 0.0 {
+        let busy = |f: fn(&Req) -> Option<f64>| {
+            ok.iter().filter_map(|r| f(r)).sum::<f64>() / (wall_s * 1000.0)
+        };
+        s["streaming"] = json!(busy(|r| r.t_first_ms.map(|f| r.t_done_ms - f)));
+        s["before_first"] = json!(busy(|r| r.ttft_ms));
+    }
     if !ok.is_empty() && ok.iter().all(|r| r.token_gaps_ms.is_some()) {
         s["token_gap_ms"] = stats(
             ok.iter()
