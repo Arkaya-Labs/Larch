@@ -2176,6 +2176,8 @@ fn a_mixed_step_on_a_device() {
         // Each check step's rows: C, A's, B's, then the chunk's; then the last step's 4.
         let checks = 1 + ra + rb;
         let mut parts: [PartDiffs; 3] = Default::default();
+        // The chunk rows again, by check step, for the report only (as the control prints them).
+        let mut steps: [PartDiffs; 2] = Default::default();
         for (i, (want, got)) in split.0.iter().zip(&mixed.0).enumerate() {
             let at = i % (checks + len);
             let part = match i >= 2 * (checks + len) {
@@ -2188,11 +2190,18 @@ fn a_mixed_step_on_a_device() {
                 "{what}: row {i} not finite"
             );
             parts[part].add(i, want, got);
+            if part == 1 {
+                steps[i / (checks + len)].add(i, want, got);
+            }
             if exact && part == 0 && want != got {
                 failed.push(format!("{what}: exact check row {i} differs"));
             }
         }
         let names = ["check rows", "chunk rows", "last step"];
+        let by_step = ["step 1's chunk rows", "step 2's chunk rows"];
+        for (name, p) in by_step.iter().zip(&steps) {
+            println!("{what}: {name}: {}", p.line());
+        }
         for (name, p) in names.iter().zip(&parts) {
             println!("{what}: {name}: {}", p.line());
             if diag {
@@ -2229,12 +2238,14 @@ fn a_mixed_step_on_a_device() {
     );
 }
 
-/// What a step's row count alone does to a prompt's rows on a real GGUF and device: a chunk of a prompt (slot 3,
-/// after 6 rows of it) in a plain prompt step of its own rows, against the same chunk after 10 rows of another
-/// sequence's prompt (slot 0, from its start) in one prompt step, no checks, for chunks of 100 and 150 rows, then
-/// a decode row of the prompt. The control for [`a_mixed_step_on_a_device`]'s chunk rows. A measurement: it
-/// prints [`a_mixed_step_on_a_device`]'s per-part lines (chunk rows, the decode row after) and whether slot 3's
-/// state is the same, and asserts only finite logits; LARCH_MIXED_DIAG=1 also prints every row:
+/// What a step's row count alone does to a prompt's rows on a real GGUF and device: two chunks of a prompt (slot
+/// 3, after 6 rows of it), each in a plain prompt step of its own rows, against the same chunks each after 10 rows
+/// of another sequence's prompt (slot 0, from its start) in one prompt step, no checks, for chunks of 100 and 150
+/// rows, then a decode row of the prompt. The control for [`a_mixed_step_on_a_device`]'s chunk rows, step by step:
+/// the second step starts from the state the first left, as the mixed test's second check step does. A
+/// measurement: it prints each step's chunk rows and the decode row after as [`a_mixed_step_on_a_device`]'s
+/// per-part lines, and whether slot 3's state is the same, and asserts only finite logits; LARCH_MIXED_DIAG=1
+/// also prints every row:
 ///   LARCH_CHECK_GGUF=<model.gguf> cargo test --release -p larch-model --test qwen35 -- --ignored --nocapture prompt_rows_beside
 #[test]
 #[ignore = "needs a hybrid GGUF: LARCH_CHECK_GGUF, LARCH_CHECK_DEVICE (default 0); LARCH_MIXED_DIAG=1 prints every row"]
@@ -2243,33 +2254,45 @@ fn prompt_rows_beside_another_prompt_on_a_device() {
     let dev = check_device();
     let diag = std::env::var("LARCH_MIXED_DIAG").is_ok_and(|v| v == "1");
     let mut run = mixed_run(&path, &dev);
-    let (pp, other) = (tokens(320, 74), tokens(10, 71));
+    // The other prompt's 10 rows a step.
+    let (pp, other, o) = (tokens(320, 74), tokens(20, 71), 10);
     for len in [100, 150] {
-        let what = format!("{}: a {len}-row chunk", path.display());
+        let what = format!("{}: {len}-row chunks", path.display());
         let [alone, beside] = [false, true].map(|beside| {
             for slot in [0, 3] {
                 run.model.reset_state(&run.s, slot).unwrap();
             }
             run.sequence(3, &pp[..6], 6);
-            let chunk = Part::prefill(3, 6, &pp[6..6 + len]);
-            let mut logits = match beside {
-                true => run
-                    .step(&[Part::prefill(0, 0, &other), chunk])
-                    .split_off(other.len()),
-                false => run.step(&[chunk]),
-            };
-            logits.extend(run.step(&[Part::decode(3, 6 + len as i32, pp[0])]));
+            let mut logits = Vec::new();
+            for step in 0..2 {
+                let at = 6 + step * len;
+                let chunk = Part::prefill(3, at as i32, &pp[at..at + len]);
+                logits.extend(match beside {
+                    true => {
+                        let rows = &other[o * step..o * (step + 1)];
+                        let first = Part::prefill(0, (o * step) as i32, rows);
+                        run.step(&[first, chunk]).split_off(o)
+                    }
+                    false => run.step(&[chunk]),
+                });
+            }
+            logits.extend(run.step(&[Part::decode(3, (6 + 2 * len) as i32, pp[0])]));
             (logits, run.model.state_bytes(&run.s, 3).unwrap())
         });
-        let mut parts: [PartDiffs; 2] = Default::default();
+        let mut parts: [PartDiffs; 3] = Default::default();
         for (i, (want, got)) in alone.0.iter().zip(&beside.0).enumerate() {
             assert!(
                 got.iter().all(|x| x.is_finite()),
                 "{what}: row {i} not finite"
             );
-            parts[usize::from(i == len)].add(i, want, got);
+            parts[(i / len).min(2)].add(i, want, got);
         }
-        for (name, p) in ["chunk rows", "decode row after"].iter().zip(&parts) {
+        let names = [
+            "step 1's chunk rows",
+            "step 2's chunk rows",
+            "decode row after",
+        ];
+        for (name, p) in names.iter().zip(&parts) {
             println!("{what}: {name}: {}", p.line());
             if diag {
                 for &(i, rel, diff, scale, top, gap) in &p.rows {
