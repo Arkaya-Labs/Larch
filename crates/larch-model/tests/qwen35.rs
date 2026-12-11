@@ -1892,6 +1892,113 @@ fn late_folds_on_a_device() {
     late_folds_agree(&at_end, &late, &path.display().to_string());
 }
 
+/// A mixed-step case: late folds, the chunk's rows, a row snapshot of the chunk, A's and B's check rows,
+/// A's and B's kept at each step.
+type MixedCase = (
+    bool,
+    usize,
+    Option<u32>,
+    (usize, usize),
+    (u32, u32, u32, u32),
+);
+
+/// One arm of a [`MixedCase`] on `run` (5 slots, 192 rows, folding checks): two folding checks (A in
+/// slot 0, B in slot 1) beside a decode row (C, slot 2) over two check steps, each `mixed` with a chunk
+/// of a prompt (P, slot 3) after the checks, or else followed by that chunk: as one prompt step when
+/// `whole`, else its rows one decode step each; then a decode step of all four. Returns every row's
+/// logits (per check step: C, A's rows, B's rows, the chunk's rows; then the last step's 4) and the
+/// state bytes of the 5 slots (slot 4 takes the row snapshot).
+fn mixed_arm(
+    run: &mut Run,
+    case: MixedCase,
+    mixed: bool,
+    whole: bool,
+) -> (Vec<Vec<f32>>, Vec<Vec<u8>>) {
+    let (late, len, snap, (ra, rb), (ka1, kb1, ka2, kb2)) = case;
+    let (pa, pb, pc, pp) = (
+        tokens(10, 71),
+        tokens(7, 72),
+        tokens(8, 73),
+        tokens(320, 74),
+    );
+    let (ga, gb) = (tokens(8, 75), tokens(10, 76));
+    run.model.set_late_folds(late);
+    for slot in 0..5 {
+        run.model.reset_state(&run.s, slot).unwrap();
+    }
+    run.sequence(0, &pa, 10);
+    run.sequence(1, &pb, 7);
+    run.sequence(2, &pc[..5], 5);
+    run.sequence(3, &pp[..6], 6);
+    let (mut a, mut b, mut p) = (10, 7, 6);
+    let mut logits = Vec::new();
+    for (i, (ka, kb)) in [(ka1, kb1), (ka2, kb2)].into_iter().enumerate() {
+        let (ga, gb) = (&ga[4 * i..4 * i + ra], &gb[5 * i..5 * i + rb]);
+        let chunk = || Part::prefill(3, p as i32, &pp[p..p + len]);
+        run.model.begin_check(&run.s, 0, ra as u32).unwrap();
+        run.model.begin_check(&run.s, 1, rb as u32).unwrap();
+        let c = 5 + i;
+        let mut parts = vec![
+            Part::decode(2, c as i32, pc[c]),
+            Part::prefill(0, a, ga),
+            Part::prefill(1, b, gb),
+        ];
+        run.check = true;
+        if mixed {
+            if let Some(row) = snap {
+                run.model.snapshot_row(3, row, 4).unwrap();
+            }
+            parts.push(chunk());
+            run.prompts = 1;
+            logits.extend(run.step(&parts));
+            run.prompts = 0;
+        } else {
+            logits.extend(run.step(&parts));
+        }
+        run.check = false;
+        run.model.end_check(&run.s, 0, ka).unwrap();
+        run.model.end_check(&run.s, 1, kb).unwrap();
+        run.model.settle_checks(&run.s).unwrap();
+        if !mixed && whole {
+            if let Some(row) = snap {
+                run.model.snapshot_row(3, row, 4).unwrap();
+            }
+            logits.extend(run.step(&[chunk()]));
+        } else if !mixed {
+            // The chunk's rows one decode step each, row-invariant on the CPU as the exact checks' kernels
+            // are; a snapshot of a row is a copy of the state after it.
+            for (t, &tok) in pp[p..p + len].iter().enumerate() {
+                logits.extend(run.step(&[Part::decode(3, p as i32 + t as i32, tok)]));
+                if snap == Some(t as u32) {
+                    run.model.copy_state(&run.s, 3, 4).unwrap();
+                }
+            }
+        }
+        (a, b, p) = (a + ka as i32, b + kb as i32, p + len);
+    }
+    logits.extend(run.step(&[
+        Part::decode(2, 7, pc[7]),
+        Part::decode(0, a, pa[0]),
+        Part::decode(1, b, pb[0]),
+        Part::decode(3, p as i32, pp[0]),
+    ]));
+    let states = (0..5)
+        .map(|slot| run.model.state_bytes(&run.s, slot).unwrap())
+        .collect();
+    (logits, states)
+}
+
+/// A 5-slot, 192-row run of `path` on `dev` whose checks fold.
+fn mixed_run(path: &Path, dev: &Device) -> Run {
+    let mut run = Run::wide(path, dev, 5, 192);
+    run.model.set_check_fold(true);
+    run.model
+        .alloc_checks(&run.s, Transformer::CHECK_SLOTS)
+        .unwrap();
+    assert!(run.model.mixed_checks(), "the load takes mixed steps");
+    run
+}
+
 /// A check step that feeds a prompt chunk after its checks ([`StepBatch::prompt_chunks`],
 /// `LARCH_GUESS_IN_PROMPT=1`) leaves what its checks in one step and the chunk in the next leave: two
 /// folding checks beside a decode row, then a prompt's chunk, over two such steps (the second takes the
@@ -1903,16 +2010,8 @@ fn late_folds_on_a_device() {
 fn a_mixed_step_matches_its_checks_then_its_prompt() {
     let path = model_file(Arch::Qwen35Moe, "mixed-steps");
     let dev = Device::open(CPU).unwrap();
-    let (pa, pb, pc, pp) = (
-        tokens(10, 71),
-        tokens(7, 72),
-        tokens(8, 73),
-        tokens(320, 74),
-    );
-    let (ga, gb) = (tokens(8, 75), tokens(10, 76));
-    // (late folds, the chunk's rows, a row snapshot of the chunk, A's and B's check rows, A's and B's kept at
-    // each step); checks of one row alone do not fold.
-    let cases = [
+    // Checks of one row alone do not fold.
+    let cases: [MixedCase; 8] = [
         (true, 20, None, (4, 5), (2, 3, 3, 2)),
         (true, 100, Some(13), (4, 5), (4, 1, 1, 5)),
         (false, 100, None, (4, 5), (1, 5, 4, 4)),
@@ -1922,85 +2021,98 @@ fn a_mixed_step_matches_its_checks_then_its_prompt() {
         (true, 120, Some(3), (1, 1), (1, 1, 1, 1)),
         (true, 40, None, (4, 1), (3, 1, 4, 1)),
     ];
-    for (late, len, snap, (ra, rb), (ka1, kb1, ka2, kb2)) in cases {
-        let what = format!(
-            "late {late}, {len} rows, snapshot {snap:?}, {ra} and {rb} rows, kept {ka1} {kb1} {ka2} {kb2}"
-        );
-        let [split, mixed] = [false, true].map(|mixed| {
-            let mut run = Run::wide(&path, &dev, 5, 192);
-            run.model.set_check_fold(true);
-            run.model.set_late_folds(late);
-            run.model
-                .alloc_checks(&run.s, Transformer::CHECK_SLOTS)
-                .unwrap();
-            assert!(
-                run.model.mixed_checks(),
-                "{what}: the CPU takes mixed steps"
-            );
-            run.sequence(0, &pa, 10);
-            run.sequence(1, &pb, 7);
-            run.sequence(2, &pc[..5], 5);
-            run.sequence(3, &pp[..6], 6);
-            let (mut a, mut b, mut p) = (10, 7, 6);
-            let mut logits = Vec::new();
-            for (i, (ka, kb)) in [(ka1, kb1), (ka2, kb2)].into_iter().enumerate() {
-                let (ga, gb) = (&ga[4 * i..4 * i + ra], &gb[5 * i..5 * i + rb]);
-                let chunk = Part::prefill(3, p as i32, &pp[p..p + len]);
-                run.model.begin_check(&run.s, 0, ra as u32).unwrap();
-                run.model.begin_check(&run.s, 1, rb as u32).unwrap();
-                let c = 5 + i;
-                let mut parts = vec![
-                    Part::decode(2, c as i32, pc[c]),
-                    Part::prefill(0, a, ga),
-                    Part::prefill(1, b, gb),
-                ];
-                run.check = true;
-                if mixed {
-                    if let Some(row) = snap {
-                        run.model.snapshot_row(3, row, 4).unwrap();
-                    }
-                    parts.push(chunk);
-                    run.prompts = 1;
-                    logits.extend(run.step(&parts));
-                    run.prompts = 0;
-                    run.check = false;
-                    run.model.end_check(&run.s, 0, ka).unwrap();
-                    run.model.end_check(&run.s, 1, kb).unwrap();
-                    run.model.settle_checks(&run.s).unwrap();
-                } else {
-                    logits.extend(run.step(&parts));
-                    run.check = false;
-                    run.model.end_check(&run.s, 0, ka).unwrap();
-                    run.model.end_check(&run.s, 1, kb).unwrap();
-                    run.model.settle_checks(&run.s).unwrap();
-                    // The chunk's rows one decode step each, row-invariant on the CPU as the exact checks' kernels
-                    // are; a snapshot of a row is a copy of the state after it.
-                    for (t, &tok) in chunk.tokens.iter().enumerate() {
-                        logits.extend(run.step(&[Part::decode(3, p as i32 + t as i32, tok)]));
-                        if snap == Some(t as u32) {
-                            run.model.copy_state(&run.s, 3, 4).unwrap();
-                        }
-                    }
-                }
-                (a, b, p) = (a + ka as i32, b + kb as i32, p + len);
-            }
-            logits.extend(run.step(&[
-                Part::decode(2, 7, pc[7]),
-                Part::decode(0, a, pa[0]),
-                Part::decode(1, b, pb[0]),
-                Part::decode(3, p as i32, pp[0]),
-            ]));
-            let states: Vec<Vec<u8>> = (0..5)
-                .map(|slot| run.model.state_bytes(&run.s, slot).unwrap())
-                .collect();
-            (logits, states)
-        });
+    for case in cases {
+        let what = format!("{case:?}");
+        let [split, mixed] =
+            [false, true].map(|mixed| mixed_arm(&mut mixed_run(&path, &dev), case, mixed, false));
         same(&split.0, &mixed.0, &what);
         for (slot, (x, y)) in split.1.iter().zip(&mixed.1).enumerate() {
             assert!(x == y, "{what}: slot {slot}'s state differs");
         }
     }
     std::fs::remove_file(&path).unwrap();
+}
+
+/// [`a_mixed_step_matches_its_checks_then_its_prompt`] on a real hybrid GGUF and device (a Mac's Metal is
+/// device 0), one load, against the same check step followed by the chunk as its own prompt step (so the
+/// chunk's rows take a prompt step's kernels in both arms where checks are not exact). A device kernel may
+/// compute a row by the step's row count, and a mixed step has more rows than either step it replaces, so
+/// this is a measurement with two asserts: every row's logits within 2% of the row's largest logit (the
+/// bound the drafter and learn references hold a device's logits to: the same sums in another order),
+/// and the same top token at every check row and the chunk's last row, unless the reference's top two
+/// are closer than the row's largest difference. Under exact checks (LARCH_EXACT_CHECKS=1 on Metal) the
+/// check rows are row-invariant, so they must match bit for bit. Prints, per part (check rows, chunk
+/// rows, the last decode step), the largest logit difference, and whether each slot's state is the same:
+///   LARCH_CHECK_GGUF=<model.gguf> cargo test --release -p larch-model --test qwen35 -- --ignored --nocapture a_mixed_step_on
+#[test]
+#[ignore = "needs a hybrid GGUF: LARCH_CHECK_GGUF, LARCH_CHECK_DEVICE (default 0)"]
+fn a_mixed_step_on_a_device() {
+    let path = PathBuf::from(std::env::var("LARCH_CHECK_GGUF").unwrap());
+    let dev = check_device();
+    let exact = larch_model::exact_checks(dev.props().unwrap().backend);
+    let mut run = mixed_run(&path, &dev);
+    let cases: [MixedCase; 3] = [
+        (true, 100, None, (4, 5), (2, 3, 3, 2)),
+        (true, 150, Some(13), (4, 5), (4, 1, 1, 5)),
+        (false, 100, None, (4, 5), (1, 5, 4, 4)),
+    ];
+    let argmax = |l: &[f32]| (0..l.len()).fold(0, |a, i| if l[i] > l[a] { i } else { a });
+    for case in cases {
+        let what = format!("{}: {case:?}", path.display());
+        let (_, len, _, (ra, rb), _) = case;
+        let split = mixed_arm(&mut run, case, false, true);
+        let mixed = mixed_arm(&mut run, case, true, false);
+        assert_eq!(split.0.len(), mixed.0.len(), "{what}");
+        // Each check step's rows: C, A's, B's, then the chunk's; then the last step's 4.
+        let checks = 1 + ra + rb;
+        let mut worst = [0f32; 3];
+        for (i, (want, got)) in split.0.iter().zip(&mixed.0).enumerate() {
+            let at = i % (checks + len);
+            let (part, row) = match i >= 2 * (checks + len) {
+                true => (2, "last step"),
+                false if at < checks => (0, "check"),
+                false => (1, "chunk"),
+            };
+            assert!(
+                got.iter().all(|x| x.is_finite()),
+                "{what}: row {i} not finite"
+            );
+            let diff = want
+                .iter()
+                .zip(got)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0f32, f32::max);
+            worst[part] = worst[part].max(diff);
+            let scale = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+            assert!(
+                diff <= 0.02 * scale,
+                "{what}: {row} row {i} off by {diff} against {scale}"
+            );
+            if exact && part == 0 {
+                assert!(want == got, "{what}: exact check row {i} differs");
+            }
+            if part == 0 || (part == 1 && at == checks + len - 1) {
+                let (wt, gt) = (argmax(want), argmax(got));
+                let gap = want[wt]
+                    - want
+                        .iter()
+                        .enumerate()
+                        .filter(|&(j, _)| j != wt)
+                        .map(|(_, &x)| x)
+                        .fold(f32::MIN, f32::max);
+                assert!(
+                    wt == gt || gap < diff,
+                    "{what}: {row} row {i} top {gt}, the reference's {wt} (top-two gap {gap}, largest difference {diff})"
+                );
+            }
+        }
+        let same: Vec<bool> = split.1.iter().zip(&mixed.1).map(|(x, y)| x == y).collect();
+        println!(
+            "{what}: exact checks {exact}; largest logit difference: check rows {:e}, chunk rows {:e}, last step {:e}; \
+             slots 0-4 state the same: {same:?}",
+            worst[0], worst[1], worst[2]
+        );
+    }
 }
 
 /// A check step's prompt chunks need a load that takes them (a folding load's; `Unsupported` from one
