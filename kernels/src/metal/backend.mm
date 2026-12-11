@@ -140,7 +140,7 @@ struct kernels {
   id<MTLComputePipelineState> gdn_chunk[2];  // head_dim 64 and 128; nil when LARCH_METAL_GDN_CHUNK=0
   id<MTLComputePipelineState> gdn_few[2];    // head_dim 64 and 128; nil when LARCH_METAL_GDN_FEW=0
   id<MTLComputePipelineState> gdn_few_fold[2];  // vv_gdn_few_fold64/128 (gdn_tree_fold); nil as gdn_few
-  id<MTLComputePipelineState> gdn_scan;  // vv_gdn_scan128(p) under LARCH_METAL_GDN_SCAN; nil at 0
+  id<MTLComputePipelineState> gdn_scan;  // vv_gdn_scan128 under LARCH_METAL_GDN_SCAN; nil at 0
 };
 // How a device's streams feed the GPU, read from the environment at device_open, which rejects a value other
 // than 0 or 1 (0 to 16 for LARCH_METAL_MOE_STAGED_ROWS):
@@ -170,22 +170,12 @@ struct kernels {
 //   scan (GDN_SCAN_ROWS rows of a v head's matrix a threadgroup in registers through the whole sequence, rows staged
 //   GDN_SCAN_BLOCK at a time with the next block's loads in flight) instead of vv_gdn_chunk; 0 keeps vv_gdn_chunk.
 //   q36 pp1024 (M5, 9 Dec, back to back): 0.813 / 0.818 s against 0.882 / 0.885 s; llama.cpp parity passes.
-// LARCH_METAL_GDN_SCAN_PREFETCH (default 1): vv_gdn_scan's fetch of the next block only loads, as Splash's does, and
-//   the block's q and k norms and gates are computed when it is staged (vv_gdn_scan128p), so the loads arrive while
-//   the current block's rows run; 0 keeps vv_gdn_scan128, whose fetch computes them at once and waits for its loads,
-//   for A/B timing. q36 1,024-token prompt (M5, 10 Dec, profiled, before): vv_gdn_scan128 80.7 ms against Splash's
-//   prefill_gdn_scan_vh32 56.0, which stages the norms and gates its prepare kernel computed.
 // LARCH_METAL_LAZY_READS (default 1): a dispatch or copy that only reads a deferred dequant's w leaves the dequant
 //   deferred (touches_lazy); 0 runs it first, as before, for A/B timing.
 // LARCH_METAL_GDN_CONV_ROWS (default 0): 1 runs gdn_conv's prompt steps (over GDN_WIDE_ROWS rows a sequence on
 //   average) a thread a channel and row (vv_gdn_conv_rows, then vv_gdn_conv_live for the live slots) instead of
 //   vv_gdn_conv's walk of every row a thread a channel. The same sums. q36 on the M5 (9 Dec, back to back): pp1024
 //   1.2-1.4% faster in each of 3 pairs, but 4 chats 0.8% slower in both pairs (119.2 against 120.2 tok/s), so off.
-// LARCH_METAL_GDN_CONV_PREFETCH (default 1): vv_gdn_conv's walk loads 16 rows' inputs and snapshot slots before their
-//   sums (vv_gdn_conv16), so it waits on its loads once every 16 rows rather than every row; the same sums, one
-//   dispatch as before. 0 keeps the row-at-a-time walk (vv_gdn_conv), for A/B timing. q36 1,024-token prompt (M5,
-//   10 Dec, profiled, before): vv_gdn_conv 29.6 ms, about 1 ms a layer, against Splash's 12.6 for its whole prepare
-//   and gate kernels.
 // LARCH_METAL_GDN_FEW (default 1): gdn steps of more than one and up to GDN_FEW_MAX rows a sequence on average
 //   (check steps) at head_dim 64 or 128 take vv_gdn_few (Splash's verify_gdn_fused layout: each row's norms and
 //   gates staged once a v head, state rows in registers), vv_gdn1's bits; 0 keeps vv_gdn1 (LARCH_METAL_GDN_WIDE's
@@ -338,7 +328,7 @@ struct feed {
        quant_gemm = true, prefill_tile = false, gdn_scan = true, lazy_reads = true, gdn_conv_rows = false,
        dense_planes = true, sp_top16 = true, span_wide = true, mx_pad = true, gemv_mx = true, mx_join = true,
        moe_keep = true, norm_staged = true, moe_tail_reduce = true, shared_join = true, moe_shared = true,
-       pf_whole = true, gdn_scan_prefetch = true, gdn_conv_prefetch = true;
+       pf_whole = true;
   uint32_t moe_staged_rows = 0, span_splits = 0, pl_tile_rows = 0, span_split_blocks = ATTN_SPAN_SPLIT_BLOCKS;
 };
 static constexpr uint32_t first_commit = 32, commit_every = 128;
@@ -484,9 +474,7 @@ static larch_status read_feed(feed* f) {
                                  std::pair{"LARCH_METAL_MOE_TAIL_REDUCE", &f->moe_tail_reduce},
                                  std::pair{"LARCH_METAL_SHARED_JOIN", &f->shared_join},
                                  std::pair{"LARCH_METAL_MOE_SHARED", &f->moe_shared},
-                                 std::pair{"LARCH_METAL_PF_WHOLE", &f->pf_whole},
-                                 std::pair{"LARCH_METAL_GDN_SCAN_PREFETCH", &f->gdn_scan_prefetch},
-                                 std::pair{"LARCH_METAL_GDN_CONV_PREFETCH", &f->gdn_conv_prefetch}}) {
+                                 std::pair{"LARCH_METAL_PF_WHOLE", &f->pf_whole}}) {
     const char* c = std::getenv(name);
     if (c && std::strcmp(c, "0") && std::strcmp(c, "1"))
       return vv_fail(LARCH_ERR_INVALID_ARG, std::string(name) + " must be 0 or 1");
@@ -1023,8 +1011,7 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
       for (int i = 0; i < 4; ++i) k.pl_st_gu[i] = k.pl_st_down[i] = nil;
       k.pl_gu = k.pl_down = nil;
     }
-    if (fed.gdn_conv_prefetch) k.gdn_conv = opt("vv_gdn_conv16", 256);  // nil keeps vv_gdn_conv
-    if (!k.gdn_conv) k.gdn_conv = pipe("vv_gdn_conv", 256);
+    k.gdn_conv = pipe("vv_gdn_conv", 256);
     if (fed.gdn_conv_rows) {  // both or neither: nil keeps vv_gdn_conv
       k.gdn_conv_rows = opt("vv_gdn_conv_rows", 256);
       k.gdn_conv_live = opt("vv_gdn_conv_live", 256);
@@ -1036,8 +1023,7 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
     k.gdn_tree = pipe("vv_gdn_tree", 32 * GDN_SG);
     for (int wide = 0; wide < 2 && fed.gdn_chunk; ++wide)
       k.gdn_chunk[wide] = opt("vv_gdn_chunk" + std::to_string(64 << wide), 32 * GDN_SG);
-    if (fed.gdn_scan)  // nil keeps vv_gdn_chunk
-      k.gdn_scan = opt(fed.gdn_scan_prefetch ? "vv_gdn_scan128p" : "vv_gdn_scan128", 32 * GDN_SCAN_SG);
+    if (fed.gdn_scan) k.gdn_scan = opt("vv_gdn_scan128", 32 * GDN_SCAN_SG);  // nil keeps vv_gdn_chunk
     for (int wide = 0; wide < 2 && fed.gdn_few; ++wide) {  // nil keeps vv_gdn1 (vv_gdn_tree for a fold entry)
       k.gdn_few[wide] = opt("vv_gdn_few" + std::to_string(64 << wide), 32 * GDN_FEW_SG);
       k.gdn_few_fold[wide] = opt("vv_gdn_few_fold" + std::to_string(64 << wide), 32 * GDN_FEW_SG);
