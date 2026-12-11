@@ -9,6 +9,9 @@
 //! when the device runs the two in turn, up to 2.0 when each runs beside the other as fast as alone.
 //! Each output's bytes must be the same alone and together.
 //!   cargo test --release -p larch-kernels --test overlap -- --ignored --nocapture
+//! `LARCH_OVERLAP_SHARED=1` puts both outputs in one buffer, the gemm's first, as a prompt step and a
+//! check step would share the KV pool and the state slots: where a device orders two streams' work by
+//! the buffers they write, the two run in turn there whatever they do apart.
 //! `LARCH_OVERLAP_DEVICE` picks the device (default 0, a Mac's Metal; -1 is the CPU reference, at
 //! small shapes, which checks only that the probe runs).
 
@@ -133,12 +136,20 @@ fn median(mut v: Vec<f64>) -> f64 {
     v[v.len() / 2]
 }
 
+/// Where an output lies: its buffer, its offset and its bytes.
+type At<'a> = (&'a Buffer, u64, u64);
+
+/// An f16 tensor of `shape` at `at`.
+fn f16_at<'a>((b, at, _): At<'a>, shape: &[i64]) -> Tensor<'a> {
+    Tensor::new(b, at, F16, shape).unwrap()
+}
+
 /// The outputs' bytes after a round, for the alone/together comparison.
-fn outputs(s: &Stream, bufs: (&Buffer, &Buffer)) -> (Vec<u8>, Vec<u8>) {
-    let mut c = vec![0u8; bufs.0.bytes() as usize];
-    let mut o = vec![0u8; bufs.1.bytes() as usize];
-    s.download(bufs.0, 0, &mut c).unwrap();
-    s.download(bufs.1, 0, &mut o).unwrap();
+fn outputs(s: &Stream, (c_at, o_at): (At, At)) -> (Vec<u8>, Vec<u8>) {
+    let mut c = vec![0u8; c_at.2 as usize];
+    let mut o = vec![0u8; o_at.2 as usize];
+    s.download(c_at.0, c_at.1, &mut c).unwrap();
+    s.download(o_at.0, o_at.1, &mut o).unwrap();
     (c, o)
 }
 
@@ -173,23 +184,34 @@ fn two_streams_overlap_on_a_device() {
     let mut bits = Bits(0x9e37_79b9);
     let x = up(&dev, &s1, &bits.halves(sh.m * sh.k));
     let w16 = up(&dev, &s1, &bits.halves(sh.n * sh.k));
-    let c = Buffer::alloc(&dev, (sh.m * sh.n * 2) as u64).unwrap();
     let v = up(&dev, &s1, &bits.halves(sh.rows * sh.k));
     let pool: Vec<Buffer> = (0..sh.pool)
         .map(|_| up(&dev, &s1, &q4k(&mut bits, sh.cols, sh.k)))
         .collect();
-    let o = Buffer::alloc(&dev, (sh.rows * sh.cols * 2) as u64).unwrap();
+    let shared = std::env::var("LARCH_OVERLAP_SHARED").is_ok_and(|v| v == "1");
+    let (c_len, o_len) = ((sh.m * sh.n * 2) as u64, (sh.rows * sh.cols * 2) as u64);
+    let outs: Vec<Buffer> = match shared {
+        true => vec![Buffer::alloc(&dev, c_len + o_len).unwrap()],
+        false => vec![
+            Buffer::alloc(&dev, c_len).unwrap(),
+            Buffer::alloc(&dev, o_len).unwrap(),
+        ],
+    };
+    let ats: (At, At) = match shared {
+        true => ((&outs[0], 0, c_len), (&outs[0], c_len, o_len)),
+        false => ((&outs[0], 0, c_len), (&outs[1], 0, o_len)),
+    };
     s1.sync().unwrap();
-    let t = |b, shape: &[i64]| Tensor::new(b, 0, F16, shape).unwrap();
+    let t = f16_at;
     let work = Work {
-        x: t(&x, &[sh.m as i64, sh.k as i64]),
-        w16: t(&w16, &[sh.n as i64, sh.k as i64]),
-        c: t(&c, &[sh.m as i64, sh.n as i64]),
-        v: t(&v, &[sh.rows as i64, sh.k as i64]),
+        x: t((&x, 0, 0), &[sh.m as i64, sh.k as i64]),
+        w16: t((&w16, 0, 0), &[sh.n as i64, sh.k as i64]),
+        c: t(ats.0, &[sh.m as i64, sh.n as i64]),
+        v: t((&v, 0, 0), &[sh.rows as i64, sh.k as i64]),
         pool: (pool.iter())
             .map(|b| Tensor::new(b, 0, Q4K, &[sh.cols as i64, sh.k as i64]).unwrap())
             .collect(),
-        o: t(&o, &[sh.rows as i64, sh.cols as i64]),
+        o: t(ats.1, &[sh.rows as i64, sh.cols as i64]),
     };
     let streams = (&s1, &s2);
     // Warm both up, then size each side to about 200 ms alone (the CPU's to one call a part).
@@ -208,18 +230,18 @@ fn two_streams_overlap_on_a_device() {
     };
     println!(
         "larch_overlap_shape,gemm {}x{}x{} {a} calls ({one_a:.3} ms each),gemv {} rows x {}x{} Q4_K, \
-         {} weights, {b} calls ({one_b:.3} ms each)",
+         {} weights, {b} calls ({one_b:.3} ms each),outputs in one buffer {shared}",
         sh.m, sh.k, sh.n, sh.rows, sh.cols, sh.k, sh.pool
     );
     let alone = round(&work, streams, (a, 0), chunks);
-    let a_bytes = outputs(&s1, (&c, &o)).0;
+    let a_bytes = outputs(&s1, ats).0;
     let alone_b = round(&work, streams, (0, b), chunks);
-    let b_bytes = outputs(&s2, (&c, &o)).1;
+    let b_bytes = outputs(&s2, ats).1;
     let (mut ta, mut tb, mut tab) = (vec![alone], vec![alone_b], Vec::new());
     for r in 0..5 {
         let together = || {
             let ms = round(&work, streams, (a, b), chunks);
-            let (cb, ob) = outputs(&s1, (&c, &o));
+            let (cb, ob) = outputs(&s1, ats);
             assert!(cb == a_bytes, "the gemm's bytes changed beside the GEMV");
             assert!(ob == b_bytes, "the GEMV's bytes changed beside the gemm");
             ms
