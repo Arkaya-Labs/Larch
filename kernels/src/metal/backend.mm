@@ -103,12 +103,14 @@ struct kernels {
   id<MTLComputePipelineState> attn_flash[3];                 // head_dim up to 64, 128 and 256
   // vv_attn_span at head_dim up to 64, 128 and 256; nil without the tensor API or with LARCH_METAL_SPAN_ATTN=0
   id<MTLComputePipelineState> attn_span[3];
+  // vv_attn_span*_q8 (q8_0 pages, staged) at the same head dims; also nil with LARCH_METAL_SPAN_Q8=0
+  id<MTLComputePipelineState> attn_span_q8[3];
   // The simdgroup-matrix kernels for GPUs without the tensor API; nil when LARCH_METAL_SIMD_KERNELS=0.
   id<MTLComputePipelineState> gemm_qs[DTYPES], mmvq_id_mm_sg[DTYPES];
   id<MTLComputePipelineState> attn_flash_sg[3];  // head_dim up to 64, 128 and 256
   // The q8_0 pages' kernels (larch.h larch_kv_pool): kv_write and the attention readers, which take them in place.
   // Flash prefill takes attn_flash_q8 where attn_flash runs (the tensor API), else attn_flash_sg_q8; nil as they are.
-  // vv_attn_span reads f16 pages only: q8_0 pages keep vv_attn_split(_tree)_q8 there (attend_span).
+  // q8_0 pages take vv_attn_span*_q8 where vv_attn_span runs (attend_span), else vv_attn_split(_tree)_q8.
   id<MTLComputePipelineState> kv_write_q8, kv_decode_q8, attn_q8, attn_split_q8, attn_split_tree_q8, attn_flash_q8[3],
       attn_flash_sg_q8[3];
   id<MTLComputePipelineState> gemm, gemv, gemm_tensor, gemm_tensor_deep, rmsnorm, qk_norm, rope, silu_mul, add, kv_write,
@@ -232,6 +234,10 @@ struct kernels {
 //   follow each other (a draft cache's always do) in one score tile, softmax and P V product, as Splash's draft
 //   attention takes 128 positions a step; 0 keeps a block (16 positions) a step (vv_attn_span*_n), for A/B timing.
 //   q36's drafter at 4 chats spent 2.80 ms a check step in vv_attn_span128 against Splash's 1.39 (M5, 9 Dec).
+// LARCH_METAL_SPAN_Q8 (default 1): where vv_attn_span runs, q8_0 pages take vv_attn_span*_q8, which stages each pool
+//   block's K and V as f16 in threadgroup memory (as attn_flash_q8) and so reads it once for a span's rows and heads;
+//   0 keeps vv_attn_split(_tree)_q8, a row at a time, and refuses windows on q8_0 pages, for A/B timing. At 16
+//   conversations q8_0 KV ran 3.2% under f16 with the row kernel (M5, 10 Dec).
 // LARCH_METAL_DENSE_SPLASH (default 1): mmvq (the dense projections, a check step's among them) at 3 to 16 rows on
 //   Q3_K, Q4_K, Q5_K, Q6_K or Q8_0 weights at least 256 wide takes Splash's matrix tile (vv_nat_mx16_*, macOS 26.4 and
 //   Apple GPU family 10; Splash's GgufMatrix, which its selection runs on Apple10 for every dense GGUF plan of 3 to 64
@@ -328,7 +334,7 @@ struct feed {
        quant_gemm = true, prefill_tile = false, gdn_scan = true, lazy_reads = true, gdn_conv_rows = false,
        dense_planes = true, sp_top16 = true, span_wide = true, mx_pad = true, gemv_mx = true, mx_join = true,
        moe_keep = true, norm_staged = true, moe_tail_reduce = true, shared_join = true, moe_shared = true,
-       pf_whole = true;
+       pf_whole = true, span_q8 = true;
   uint32_t moe_staged_rows = 0, span_splits = 0, pl_tile_rows = 0, span_split_blocks = ATTN_SPAN_SPLIT_BLOCKS;
 };
 static constexpr uint32_t first_commit = 32, commit_every = 128;
@@ -474,7 +480,8 @@ static larch_status read_feed(feed* f) {
                                  std::pair{"LARCH_METAL_MOE_TAIL_REDUCE", &f->moe_tail_reduce},
                                  std::pair{"LARCH_METAL_SHARED_JOIN", &f->shared_join},
                                  std::pair{"LARCH_METAL_MOE_SHARED", &f->moe_shared},
-                                 std::pair{"LARCH_METAL_PF_WHOLE", &f->pf_whole}}) {
+                                 std::pair{"LARCH_METAL_PF_WHOLE", &f->pf_whole},
+                                 std::pair{"LARCH_METAL_SPAN_Q8", &f->span_q8}}) {
     const char* c = std::getenv(name);
     if (c && std::strcmp(c, "0") && std::strcmp(c, "1"))
       return vv_fail(LARCH_ERR_INVALID_ARG, std::string(name) + " must be 0 or 1");
@@ -1032,9 +1039,12 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
       k.attn_flash[wide] = opt("vv_attn_flash" + std::to_string(64 << wide), ATTN_FLASH_SG * 32);
       k.attn_flash_q8[wide] = opt("vv_attn_flash" + std::to_string(64 << wide) + "_q8", ATTN_FLASH_SG * 32);
     }
-    for (int wide = 0; wide < 3 && tensor_capable && !tensor_off && fed.span_attn; ++wide)  // nil keeps vv_attn_split
+    for (int wide = 0; wide < 3 && tensor_capable && !tensor_off && fed.span_attn; ++wide) {  // nil: vv_attn_split
       k.attn_span[wide] =
           opt("vv_attn_span" + std::to_string(64 << wide) + (fed.span_wide ? "" : "_n"), ATTN_FLASH_SG * 32);
+      if (fed.span_q8)  // nil keeps vv_attn_split_q8 for q8_0 pages
+        k.attn_span_q8[wide] = opt("vv_attn_span" + std::to_string(64 << wide) + "_q8", ATTN_FLASH_SG * 32);
+    }
     for (int wide = 0; wide < 3 && fed.simd_kernels; ++wide) {  // nil keeps vv_attn
       k.attn_flash_sg[wide] = opt("vv_attn_flash_sg" + std::to_string(64 << wide), ATTN_FLASH_SG * 32);
       k.attn_flash_sg_q8[wide] = opt("vv_attn_flash_sg" + std::to_string(64 << wide) + "_q8", ATTN_FLASH_SG * 32);
@@ -4007,20 +4017,18 @@ void attend_split_k(larch_stream* vs, const attn_view& a, const larch_kv_pool* p
 
 // larch_attn at splits 0 or with a window on vv_attn_span: a span's rows and a kv head's q heads in one tile, so each
 // pool block's K and V are read once for all of them (larch.h lets rows differ from decode by rounding there), then
-// vv_attn_split_reduce. False where it cannot run, and the caller keeps vv_attn_split: no tensor API or
-// LARCH_METAL_SPAN_ATTN=0, head_dim not a multiple of 8, blocks other than ATTN_FLASH_BLOCK slots, pool offsets not
-// 16-byte aligned (MPP reads K and V in place, as flash prefill), q8_0 pages (MPP reads f16 values; those keep
-// vv_attn_split(_tree)_q8), or past ATTN_SPAN_MAX_ROWS rows without a window.
-// ponytail: no q8_0 span kernel; a window on q8_0 pages answers UNSUPPORTED (no Metal model with q8_0 pages has one).
-// Add a q8_0 vv_attn_span (decode a block to f16 in threadgroup memory, as attn_flash_sg's q8_0 staging) if a
-// check step's profile on q8_0 pages shows attention.
+// vv_attn_split_reduce. q8_0 pages take vv_attn_span*_q8, which stages each block as f16 (LARCH_METAL_SPAN_Q8). False
+// where it cannot run, and the caller keeps vv_attn_split(_q8): no tensor API, LARCH_METAL_SPAN_ATTN=0 (or for q8_0
+// pages LARCH_METAL_SPAN_Q8=0), head_dim not a multiple of 8, blocks other than ATTN_FLASH_BLOCK slots, f16 pool
+// offsets not 16-byte aligned (MPP reads f16 K and V in place, as flash prefill; the q8_0 kernel stages them), or
+// past ATTN_SPAN_MAX_ROWS rows without a window.
 bool attend_span(larch_stream* vs, const attn_view& a, const larch_kv_pool* pool, uint32_t window, float scale) {
-  if (pool->dtype == LARCH_Q8_0 || pool->head_dim > ATTN_MAX_HEAD_DIM || pool->head_dim % 8 ||
-      pool->block_tokens != ATTN_FLASH_BLOCK || a.k.off % 16 || a.v.off % 16 ||
-      (!window && a.q.rows > ATTN_SPAN_MAX_ROWS))
+  const bool q8 = pool->dtype == LARCH_Q8_0;  // the dispatch's kv_dtypes admit f16 and q8_0 only
+  if (pool->head_dim > ATTN_MAX_HEAD_DIM || pool->head_dim % 8 || pool->block_tokens != ATTN_FLASH_BLOCK ||
+      (!q8 && (a.k.off % 16 || a.v.off % 16)) || (!window && a.q.rows > ATTN_SPAN_MAX_ROWS))
     return false;
   const int wide = pool->head_dim <= 64 ? 0 : pool->head_dim <= 128 ? 1 : 2;
-  const id<MTLComputePipelineState> span = ks(vs).attn_span[wide];
+  const id<MTLComputePipelineState> span = q8 ? ks(vs).attn_span_q8[wide] : ks(vs).attn_span[wide];
   if (!span) return false;
   writable(a.out);
   if (!a.q.rows) return true;

@@ -4094,6 +4094,201 @@ template [[host_name("vv_attn_span64_n")]] kernel decltype(attn_span<64, 1>) att
 template [[host_name("vv_attn_span128_n")]] kernel decltype(attn_span<128, 1>) attn_span<128, 1>;
 template [[host_name("vv_attn_span256_n")]] kernel decltype(attn_span<256, 1>) attn_span<256, 1>;
 
+// attn_span over q8_0 pages (LARCH_METAL_SPAN_Q8): the same grid, tiles, splits, causal rows, masks, windows, softmax
+// and partials, with each pool block staged in threadgroup memory as attn_flash_q8 stages it, since a q8_0 page is
+// no f16 tensor: K decoded (an f16, kv_pages<true>), S = Q K^T on it, then V decoded in K's place for O += P V. So a
+// span's rows and heads read each block once, where vv_attn_split_q8 reads it once a row. Splash's int8 pages hold one
+// scale a token and kv head, which its scores and P take, so its products read int8 in place; a q8_0 scale is per 32
+// dims and cannot leave the dot product. A block a step, as attn_flash_q8; the stage holds KH dims of the block's K a
+// pass (S accumulates over DK / KH passes) and VR of its V rows a pass (O over BT / VR passes), so Q, S and the stage
+// stay within the 16 KB of static threadgroup memory shader validation allows (it counts it twice against 32 KB):
+// 13.3 KB at DK 256 (two passes each), 14.3 KB at 128 and 8.3 KB at 64 (one each).
+template <int DK>
+kernel void attn_span_q8(bytes_in q [[buffer(0)]], bytes_in kp [[buffer(1)]], bytes_in vp [[buffer(2)]],
+                         bytes_in bt [[buffer(3)]], bytes_in lens [[buffer(4)]], bytes_in start [[buffer(5)]],
+                         device float* partial [[buffer(6)]], bytes_in mask [[buffer(7)]],
+                         constant attn_args& a [[buffer(8)]], uint2 tg [[threadgroup_position_in_grid]],
+                         uint2 tgs [[threadgroups_per_grid]], uint tid [[thread_index_in_threadgroup]]) {
+  // Q rows LQ halves apart, S rows LS floats (P rows 2 LS halves), a K pass's rows LK halves and a V pass's LV; TPR
+  // threads share a softmax row.
+  constexpr uint BR = DK > 128 ? ATTN_FLASH_ROWS256 : ATTN_FLASH_ROWS, G = ATTN_GROUP, RT = BR / G;
+  constexpr uint BT = ATTN_FLASH_BLOCK, TW = BT, LQ = DK, LS = TW, NT = ATTN_FLASH_SG * 32;
+  constexpr uint KH = DK > 128 ? 128 : DK, VR = DK > 128 ? BT / 2 : BT, LK = KH + 8, LV = DK + 8;
+  constexpr uint TPR = NT / BR, CPT = TW / TPR, STAGE = BT * LK > VR * LV ? BT * LK : VR * LV;
+  static_assert(BR % G == 0 && NT % BR == 0 && TW % TPR == 0 && TPR <= 32 && CPT >= 2 && DK % 32 == 0 &&
+                    DK % KH == 0 && BT % VR == 0 && KH % 8 == 0,
+                "whole span rows a tile; a softmax row's threads are lanes of one simdgroup; P and the rescale fit "
+                "S; whole q8_0 blocks and whole passes");
+  static_assert(2 * (BR * LQ + STAGE) + 4 * BR * LS <= 16384, "Q, S and the stage within 16 KB");
+  const uint units = tgs.x / a.splits, split = tg.x / units;
+  const head_group h(a, tg.x % units);
+  uint t = tg.y, s = 0, first = 0, len = 0;
+  for (; s < a.seqs; ++s, first += len, t -= (len + RT - 1) / RT) {
+    len = uint(max(at<int>(lens, a.lens_rs, s), 0));
+    if (t < (len + RT - 1) / RT) break;
+  }
+  // Past the last tile, or past q's rows: lens that sum past them are a caller bug the host cannot see.
+  if (s == a.seqs || first + t * RT >= a.q_rows) return;  // the whole threadgroup
+  const uint j0 = t * RT, rows = min(min(RT, len - j0), a.q_rows - first - j0);
+  const uint p_start = uint(at<int>(start, a.start_rs, s));
+  // The tile sees [lo, hi): from its first row's window start to its last row's position (causal) or the span's end.
+  const uint lo = a.window && p_start + j0 + 1 > a.window ? p_start + j0 + 1 - a.window : 0;
+  const uint hi = p_start + (a.masked ? len : j0 + rows);
+  const uint b0 = lo / BT, blocks = (hi + BT - 1) / BT - b0;
+  // The splits that take at least a.split_blocks of the tile's blocks each share them; the rest stay empty.
+  const uint used = a.split_blocks ? clamp(blocks / a.split_blocks, 1u, a.splits) : a.splits;
+  const uint sb = split < used ? b0 + uint(u64(blocks) * split / used) : b0,
+             se = split < used ? b0 + uint(u64(blocks) * (split + 1) / used) : b0;
+  device const int* table = (device const int*)(bt + s * a.bt_rs);
+
+  // Thread (r, part) runs the softmax of fused row r, columns part + TPR c; a dead row (past the tile's rows or the
+  // unit's heads) sees nothing and is never written.
+  const uint r = tid / TPR, part = tid % TPR, j = r / G, g = r % G;
+  const bool live = j < rows && g < h.ng;
+  const uint pos = p_start + j0 + j, row_lo = a.window && pos + 1 > a.window ? pos + 1 - a.window : 0;
+  const uint bits = live && a.masked
+      ? uint(at<int>(mask, a.mask_rs, first + j0 + j)) & (len >= 32 ? ~0u : (1u << len) - 1) : 0u;
+  device float* dst = share(partial, a, first + j0 + j, h.h0 + g, split);
+  if (sb == se) {  // the same for the whole threadgroup: an empty share is sum 0
+    if (live && part == 0) dst[1] = 0.0f;
+    return;
+  }
+
+  threadgroup half4 qs4[BR * LQ / 4];
+  threadgroup half* qs = (threadgroup half*)qs4;
+  threadgroup float ss[BR * LS];
+  threadgroup half* ps = (threadgroup half*)ss;  // row r's P: halves 2 LS r .., over the first half of its S row
+  threadgroup half4 cs4[STAGE / 4];              // a pass of the block's decoded K, then of its decoded V
+  threadgroup half* cs = (threadgroup half*)cs4;
+  for (uint i = tid; i < BR * DK / 4; i += NT) {  // zero past the tile's rows, the unit's heads and head_dim
+    const uint f = i / (DK / 4), d = i % (DK / 4) * 4, fj = f / G, fg = f % G;
+    qs4[f * LQ / 4 + d / 4] = fj < rows && fg < h.ng && d < a.hd
+        ? half4(*(device const packed_half4*)((device const half*)(q + u64(first + j0 + fj) * a.q_rs) +
+                                              (h.h0 + fg) * a.hd + d))
+        : half4(0);
+  }
+
+  using tg_t = tensor<threadgroup half, dextents<int, 2>, tensor_inline>;
+  constexpr auto qk_desc = matmul2d_descriptor(BR, TW, static_cast<int>(dynamic_extent), false, true, false,
+                                               matmul2d_descriptor::mode::multiply_accumulate);
+  constexpr auto pv_desc = matmul2d_descriptor(BR, DK, static_cast<int>(dynamic_extent), false, false, false,
+                                               matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<qk_desc, execution_simdgroups<ATTN_FLASH_SG>> qk;
+  matmul2d<pv_desc, execution_simdgroups<ATTN_FLASH_SG>> pv;
+  auto o = pv.template get_destination_cooperative_tensor<tg_t, tg_t, float>();
+#pragma unroll
+  for (uint16_t i = 0; i < o.get_capacity(); ++i)
+    if (o.is_valid_element(i)) o[i] = 0.0f;
+  float m = -INFINITY, l = 0;
+  const uint rot = TPR * r % TW;  // row r's S columns start rot floats into its row
+
+  for (uint b = sb; b < se; ++b) {
+    const uint p0 = b * BT, n = min(BT, hi - p0);
+    const u64 slot0 = u64(uint(table[b])) * BT;
+    auto sc = qk.template get_destination_cooperative_tensor<tg_t, tg_t, float>();
+#pragma unroll
+    for (uint16_t i = 0; i < sc.get_capacity(); ++i)
+      if (sc.is_valid_element(i)) sc[i] = 0.0f;
+    // S = Q K^T over head_dim in passes of KH dims (DK > 128: two; past head_dim, a pass's K and Q are zeros).
+    for (uint d0 = 0; d0 < DK; d0 += KH) {
+      // Q staged, or every simdgroup done with the stage: the last block's P V, or this block's last K pass.
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint i = tid; i < BT * KH / 8; i += NT) {  // 8 dims an item, within one q8_0 block
+        const uint jj = i / (KH / 8), dd = i % (KH / 8) * 8, d = d0 + dd;
+        float4 k0 = float4(0), k1 = float4(0);
+        if (jj < n && d < a.hd) kv_pages<true>::load8(kp, slot0 + jj, h.kvh, d, a, k0, k1);
+        cs4[(jj * LK + dd) / 4] = half4(k0);  // exact: load8's values are f16
+        cs4[(jj * LK + dd) / 4 + 1] = half4(k1);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      const tg_t qt(qs + d0, dextents<int, 2>(int(KH), int(BR)), array<int, 2>({1, int(LQ)}));
+      const tg_t kt(cs, dextents<int, 2>(int(KH), int(n)), array<int, 2>({1, int(LK)}));
+      qk.run(qt, kt, sc);
+    }
+#pragma unroll
+    for (uint16_t i = 0; i < sc.get_capacity(); ++i)
+      if (sc.is_valid_element(i)) {
+        const auto at_i = sc.get_multidimensional_index(i);
+        const uint row = uint(at_i[1]), col = uint(at_i[0]);
+        ss[row * LS + (col + TPR * row) % TW] = sc[i];
+      }
+    threadgroup_barrier(mem_flags::mem_threadgroup);  // S stored, and every simdgroup done with K
+    for (uint i = tid; i < VR * DK / 8; i += NT) {    // V's first VR rows take K's place, decoded
+      const uint jj = i / (DK / 8), d = i % (DK / 8) * 8;
+      float4 v0 = float4(0), v1 = float4(0);
+      if (jj < n && d < a.hd) kv_pages<true>::load8(vp, slot0 + jj, h.kvh, d, a, v0, v1);
+      cs4[(jj * LV + d) / 4] = half4(v0);
+      cs4[(jj * LV + d) / 4 + 1] = half4(v1);
+    }
+    float x[CPT], mx = -INFINITY;
+    uint any = 0;  // the row sees a position of this block
+#pragma unroll
+    for (uint c = 0; c < CPT; ++c) {
+      // i: the span row at pp, whose mask bit decides; causal rows see up to their own position, j0 + j in the span.
+      const uint col = part + TPR * c, pp = p0 + col, i = pp - p_start;
+      const bool seen = live && col < n && pp >= row_lo &&
+                        (pp < p_start || (a.masked ? i < 32 && (bits >> i & 1) : pp <= pos));
+      const uint at_s = col + rot;
+      x[c] = seen ? ss[r * LS + (at_s < TW ? at_s : at_s - TW)] * a.scale : -INFINITY;
+      any |= uint(seen);
+      mx = max(mx, x[c]);
+    }
+    for (ushort o_ = 1; o_ < TPR; o_ *= 2) {
+      mx = max(mx, simd_shuffle_xor(mx, o_));
+      any |= simd_shuffle_xor(any, o_);
+    }
+    const float mn = any ? max(m, mx) : m, corr = any ? exp(m - mn) : 1.0f;
+    simdgroup_barrier(mem_flags::mem_threadgroup);  // the row's threads have read its S before P overwrites it
+    float sum = 0;
+#pragma unroll
+    for (uint c = 0; c < CPT; ++c) {
+      const float e = any ? exp(x[c] - mn) : 0.0f;
+      sum += e;
+      ps[r * 2 * LS + part + TPR * c] = half(e);
+    }
+    for (ushort o_ = 1; o_ < TPR; o_ *= 2) sum += simd_shuffle_xor(sum, o_);
+    l = l * corr + sum;
+    m = mn;
+    if (part == 0) ss[r * LS + TW / 2] = corr;  // the float past the row's P
+    threadgroup_barrier(mem_flags::mem_threadgroup);  // P, the rescale and V's first rows staged
+#pragma unroll
+    for (uint16_t i = 0; i < o.get_capacity(); ++i)
+      if (o.is_valid_element(i)) o[i] *= ss[uint(o.get_multidimensional_index(i)[1]) * LS + TW / 2];
+    // O += P V in passes of VR rows (DK > 128: two; a block's last pass may be short or, past n, absent).
+    for (uint v0 = 0; v0 < n; v0 += VR) {
+      if (v0) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);  // every simdgroup done with the last pass's rows
+        for (uint i = tid; i < VR * DK / 8; i += NT) {
+          const uint jj = i / (DK / 8), d = i % (DK / 8) * 8;
+          float4 w0 = float4(0), w1 = float4(0);
+          if (v0 + jj < n && d < a.hd) kv_pages<true>::load8(vp, slot0 + v0 + jj, h.kvh, d, a, w0, w1);
+          cs4[(jj * LV + d) / 4] = half4(w0);
+          cs4[(jj * LV + d) / 4 + 1] = half4(w1);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+      }
+      const uint nv = min(VR, n - v0);
+      const tg_t pt(ps + v0, dextents<int, 2>(int(nv), int(BR)), array<int, 2>({1, int(2 * LS)}));
+      const tg_t vt(cs, dextents<int, 2>(int(a.hd), int(nv)), array<int, 2>({1, int(LV)}));
+      pv.run(pt, vt, o);
+    }
+  }
+  if (live && part == 0) {
+    dst[0] = m;
+    dst[1] = l;
+  }
+#pragma unroll
+  for (uint16_t i = 0; i < o.get_capacity(); ++i) {
+    if (!o.is_valid_element(i)) continue;
+    const auto at_i = o.get_multidimensional_index(i);
+    const uint row = uint(at_i[1]), d = uint(at_i[0]), rj = row / G, rg = row % G;
+    if (rj < rows && rg < h.ng && d < a.hd) share(partial, a, first + j0 + rj, h.h0 + rg, split)[2 + d] = o[i];
+  }
+}
+template [[host_name("vv_attn_span64_q8")]] kernel decltype(attn_span_q8<64>) attn_span_q8<64>;
+template [[host_name("vv_attn_span128_q8")]] kernel decltype(attn_span_q8<128>) attn_span_q8<128>;
+template [[host_name("vv_attn_span256_q8")]] kernel decltype(attn_span_q8<256>) attn_span_q8<256>;
+
 // Prefill attention, flash style, on simdgroup matrices: attn_flash for the GPUs without the tensor API (M1 to M4,
 // or LARCH_METAL_TENSOR=0), where vv_attn re-reads every earlier K and V row for each q row. Same tiles and grid:
 // threadgroup (tile, q head) takes ATTN_FLASH_ROWS q rows of one sequence. Simdgroup g owns rows 8 g .. 8 g + 7 and
