@@ -81,7 +81,7 @@ const PING: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 const SERVE_CONTEXT: u32 = 32_768;
 
 /// `max_batch_seqs` serve runs with a drafter beside the model and no `--set max_batch_seqs`.
-const SERVE_DRAFTER_SEATS: u32 = 4;
+const SERVE_DRAFTER_SEATS: u32 = 8;
 /// `/v1/completions`' `max_tokens` when unset, as OpenAI and vLLM have it.
 const COMPLETION_TOKENS: u32 = 16;
 /// How far back `/api/status`'s throughput reaches, in buckets of [`BUCKET_MS`].
@@ -135,7 +135,7 @@ pub struct Options {
     pub thinking: Option<String>,
     /// Chats answered at once (`max_batch_seqs`). Fewer stream each chat's tokens faster while the
     /// rest wait longer for their first token; more finish more in total. With a drafter the
-    /// default is 4; a hybrid model (Qwen 3.5/3.6) answers at most 8 at once.
+    /// default is 8; a hybrid model (Qwen 3.5/3.6) answers at most 8 at once.
     /// `--set max_batch_seqs` wins over it.
     // `--help` prints this text as written: keep the default's number in step with
     // SERVE_DRAFTER_SEATS.
@@ -234,13 +234,18 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
     // conversations and +16.6% at 4 chats on the 24 GB M5, 10 Dec). LARCH_KV_DTYPE=f16 keeps 16-bit.
     crate::set_kv_dtype(&mut load);
     // A DFlash drafter beside the model guesses for as many chats as memory allows
-    // (`crate::set_drafter_beside`). With it serve runs four seats unless `--set max_batch_seqs`
-    // says otherwise: every chat seated guesses with the drafter, and on the 24 GB M5 (q36, 10 Dec)
-    // four seats ran 4 chats at 125-131 tok/s, 8 chats at 117.6 and 16 conversations at
-    // 118.8-121.7, where the default 16 gave 4 chats 8 state slots and 2 draft seats (99.7-101.6
-    // against 110.7-110.9 at four seats, 9 Dec). LARCH_SERVE_SEATS=0 keeps the knob's default.
-    // ponytail: four is the 24 GB measurement; size the seats from the drafter's plan once a
-    // 64 GB Mac shows eight seats beat four there.
+    // (`crate::set_drafter_beside`). With it serve answers eight chats at once unless `--seats` or
+    // `--set max_batch_seqs` says otherwise, and the drafter's plan keeps the draft seats that fit
+    // beside them (4 on the 24 GB M5 with q36, as with four seats). There, plain serve at 16
+    // conversations (11 Dec, back to back 8 4 8) ran 155.2 and 156.9 tok/s at eight seats against
+    // 146.6 at four (+6.5%): first token after 10.9 s against 17.7, each turn done in 20.6 s
+    // against 23.0, but 39-41 ms between tokens against 25. One chat ran 80.4 tok/s at eight
+    // seats against 79.1 at four. `--seats` serves a chat that wants its tokens faster. Without a
+    // seat count the knob's default 16 gave 4 chats 8 state slots and 2 draft seats (9 Dec:
+    // 99.7-101.6 tok/s against 110.7-110.9 at four seats). LARCH_SERVE_SEATS=0 keeps the knob's
+    // default.
+    // ponytail: eight is one 24 GB Mac's measurement (q36, 16 conversations); revisit when a 16 GB
+    // or 64 GB Mac shows another count winning there.
     let drafter = crate::set_drafter_beside(&mut load);
     if let Some(drafter) = &drafter {
         writeln!(err, "larch: drafter {}", drafter.display())?;

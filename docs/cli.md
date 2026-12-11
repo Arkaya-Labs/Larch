@@ -76,7 +76,7 @@ larch serve -m <dir>/m4.gguf
 | `--name <name>` | The model name `/v1/models` shows. The default is the file name without `.gguf` |
 | `--tool-format <f>` | `qwen3`, `llama3` or `mistral`, for a model whose GGUF names the wrong one (Mistral GGUFs say `llama`) |
 | `--tool-grammar` | Constrain tool calls to their schema, as the agent does |
-| `--seats <n>` | Chats answered at once. Fewer stream each chat faster while the others wait longer to start; more finish more in total. The default with a drafter is 4; a Qwen 3.5/3.6 model answers at most 8 at once |
+| `--seats <n>` | Chats answered at once. Fewer stream each chat faster while the others wait longer to start; more finish more in total. The default with a drafter is 8; with 16 chats `--seats 4` streams each chat about 1.6 times faster for about 6% less in total; a Qwen 3.5/3.6 model answers at most 8 at once |
 | `--set <knob>=<value>` | Knob value at startup. You can repeat it |
 | `--device <n>`, `--cpu` | As for `chat` |
 
