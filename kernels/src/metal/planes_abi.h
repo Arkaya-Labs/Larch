@@ -138,7 +138,9 @@ struct pl_moe_args {
   // place), on its weights in planes of format sh_fmt (n rows: sh_plane1, sh_meta and, gate/up, sh_up_plane1 and
   // sh_up_meta their pl_layout offsets). gate/up: its activation to the shared out binding, sh_out_rs bytes a row;
   // down: its f32 sums to out from byte sh_out_at, n floats a row. 0 tiles: none (every other binding unread).
-  pl_u32 sh_tiles, sh_rows, sh_fmt, sh_pad;
+  // sh_first (LARCH_METAL_MOE_EXACT_GRID): the shared tiles come first, grid rows [0, sh_tiles), and routed tile t at
+  // row sh_tiles + t, so a grid that ends at the routed tiles' count (pl_moe_grids) still holds them; 0: past `tiles`.
+  pl_u32 sh_tiles, sh_rows, sh_fmt, sh_first;
   pl_u64 sh_plane1, sh_meta, sh_up_plane1, sh_up_meta, sh_out_rs, sh_out_at;
 };
 
@@ -150,8 +152,20 @@ struct pl_moe_args {
 // routes in ascending route order, cut into tiles of at most tile_rows (2, 8, 16, 32 or 64), experts ascending; a
 // tile's `column` is 1 where its expert has at most column_rows (2) routes in all. Tiles past the last get rows = 0
 // (every pass skips them), so a pass's grid can hold `pairs` tiles, or pl_max_tiles, without reading a count back.
+// grids (LARCH_METAL_MOE_EXACT_GRID): 1 also writes pl_moe_grids past the `pairs` tiles, the passes' grids over the
+// live tiles alone, from gather_parts (the x gather's k / 256), pass_columns (this call's pass: n / 32 gate/up, n / 64
+// down), down_columns (a kept down pass's, the gate/up call's k / 64) and sh_tiles (the shared tiles, which come
+// first: pl_moe_args::sh_first); 0 writes none (the tiles' buffer then holds `pairs` of them).
 struct pl_group_args {
   pl_u32 pairs, experts, tile_rows, column_rows;
+  pl_u32 grids, gather_parts, pass_columns, down_columns, sh_tiles, pad0, pad1, pad2;
+};
+// What vv_pl_moe_group writes past the tiles with pl_group_args::grids: each a MTLDispatchThreadgroupsIndirectArguments
+// (x, y, z) of `count` live tiles, which an indirect dispatch launches as Splash's MoeTileCount grids launch its live
+// tiles alone (pl_max_tiles' grid holds empty ones past them): gather (count, gather_parts, 1), pass (pass_columns,
+// sh_tiles + count, 1), down (down_columns, sh_tiles + count, 1); count_word's x the count. 16 bytes each.
+struct pl_moe_grids {
+  pl_u32 gather[4], pass[4], down[4], count_word[4];
 };
 // One threadgroup groups them, holding each route's expert in 16 bits (8 KB): half a 1024-row prompt chunk of 8
 // experts a row in one call, so each expert's weights are read once per tile of the call's routes, not once per 128

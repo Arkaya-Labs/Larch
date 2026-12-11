@@ -463,13 +463,14 @@ kernel void vv_pl_moe_st_gu(device half *x [[buffer(0)]], device const uchar *gw
   threadgroup half stage[2 * Partitions * PL_ST_STAGE(Rows)];
   threadgroup half gate[Rows][PL_ST_COLS];
   if (group.y >= p.tiles + p.sh_tiles) return;
-  const bool sh = group.y >= p.tiles;  // a shared expert tile: its rows of sx, in place
+  // A shared expert tile (its rows of sx, in place): grid rows [0, sh_tiles) with p.sh_first, else past `tiles`.
+  const bool sh = p.sh_first ? group.y < p.sh_tiles : group.y >= p.tiles;
   pl_moe_tile tile;
   if (sh) {
-    const uint at = (group.y - p.tiles) * Rows;
+    const uint at = (p.sh_first ? group.y : group.y - p.tiles) * Rows;
     tile = pl_moe_tile{0u, at, min(uint(Rows), p.sh_rows - at), 0u};
   } else {
-    tile = tiles[group.y];
+    tile = tiles[p.sh_first ? group.y - p.sh_tiles : group.y];
   }
   if (tile.rows == 0) return;
   const uint up = simd_group % 2, partition = simd_group / 2, K = p.k, groups = K / 32;
@@ -532,13 +533,14 @@ kernel void vv_pl_moe_st_down(device half *x [[buffer(0)]], device const uchar *
                               uint lane [[thread_index_in_simdgroup]]) {
   threadgroup half stage[2 * Partitions * PL_ST_STAGE(Rows)];
   if (group.y >= p.tiles + p.sh_tiles) return;
-  const bool sh = group.y >= p.tiles;  // a shared expert tile: its rows of sx, in place
+  // A shared expert tile (its rows of sx, in place): grid rows [0, sh_tiles) with p.sh_first, else past `tiles`.
+  const bool sh = p.sh_first ? group.y < p.sh_tiles : group.y >= p.tiles;
   pl_moe_tile tile;
   if (sh) {
-    const uint at = (group.y - p.tiles) * Rows;
+    const uint at = (p.sh_first ? group.y : group.y - p.tiles) * Rows;
     tile = pl_moe_tile{0u, at, min(uint(Rows), p.sh_rows - at), 0u};
   } else {
-    tile = tiles[group.y];
+    tile = tiles[p.sh_first ? group.y - p.sh_tiles : group.y];
   }
   if (tile.rows == 0) return;
   const uint half_index = simd_group % 2, partition = simd_group / 2, K = p.k, groups = K / 32;
@@ -598,9 +600,9 @@ PL_ST_WIDE(64, 1)
 // every route's expert in route order (16 bits each, 8 a threadgroup word that all threads read at once: pairs / 8
 // reads a thread, where a scan of the lower routes a route took O(pairs^2) for a prefill chunk's thousands). One
 // threadgroup of a multiple of 32 threads, at most 1024 (backend.mm: 256; perf.mm: the routes rounded up to a power of
-// two, 32 to 1024). Bindings: ids (i32 [pairs], each in [0, experts)), tiles (`pairs` of them), grouped routes
-// (`pairs`), args. pairs <= PL_GROUP_MAX_PAIRS, experts <= 512, tile_rows >= 1. Threadgroup memory: 12,544 bytes
-// at PL_GROUP_MAX_PAIRS 4096.
+// two, 32 to 1024). Bindings: ids (i32 [pairs], each in [0, experts)), tiles (`pairs` of them, then pl_moe_grids
+// with args.grids), grouped routes (`pairs`), args. pairs <= PL_GROUP_MAX_PAIRS, experts <= 512, tile_rows >= 1.
+// Threadgroup memory: 12,544 bytes at PL_GROUP_MAX_PAIRS 4096.
 kernel void vv_pl_moe_group(device const int *ids [[buffer(0)]], device pl_moe_tile *tiles [[buffer(1)]],
                             device uint *routes [[buffer(2)]], constant pl_group_args &p [[buffer(3)]],
                             uint t [[thread_index_in_threadgroup]], uint threads [[threads_per_threadgroup]],
@@ -637,6 +639,14 @@ kernel void vv_pl_moe_group(device const int *ids [[buffer(0)]], device pl_moe_t
   for (uint s = 0; s < threads / 32; ++s) {
     if (s < simd_group) before += totals[s];
     tile_count += totals[s].y;
+  }
+  if (p.grids && t == 0) {  // the passes' grids over the live tiles alone (pl_moe_grids), past the `pairs` tiles
+    device pl_moe_grids *g = reinterpret_cast<device pl_moe_grids *>(tiles + pairs);
+    const uint live = p.sh_tiles + tile_count;
+    g->gather[0] = tile_count, g->gather[1] = p.gather_parts, g->gather[2] = 1u, g->gather[3] = 0u;
+    g->pass[0] = p.pass_columns, g->pass[1] = live, g->pass[2] = 1u, g->pass[3] = 0u;
+    g->down[0] = p.down_columns, g->down[1] = live, g->down[2] = 1u, g->down[3] = 0u;
+    g->count_word[0] = tile_count, g->count_word[1] = 0u, g->count_word[2] = 0u, g->count_word[3] = 0u;
   }
   uint row_at = before.x, tile_at = before.y;
   for (uint e = e0; e < e1; ++e) {
@@ -1062,7 +1072,7 @@ kernel void vv_pl_pf(device half *a [[buffer(0)]], device const uchar *w [[buffe
   }
   if (!owns) return;
   // The common call (alpha 1, beta 0, no bias, f16 c) stores each sum as it is, the general store's bits (1 * v is v),
-  // without its tests of each element: metal_perf linear 4.3-6.1% faster on q36's prompt shapes (DK2, M5, 10 Dec).
+  // without its tests of each element: metal_perf linear about 4-6% faster on q36's prompt shapes (DK2, M5, 10 Dec).
   if (p.alpha == 1.0f && p.beta == 0.0f && !p.has_bias && !p.c_f32) {
 #pragma unroll
     for (ushort i = 0; i < acc.get_capacity(); ++i) {

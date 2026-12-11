@@ -189,6 +189,19 @@ if(LARCH_BUILD_TESTS)
       ${rows} --slots ${slots} --pool 0 --n 256 --k 512 --iterations 1 --tile ${tile} --in-place 1)
     set_tests_properties(${name} PROPERTIES SKIP_RETURN_CODE 77)
   endforeach()
+  # The staged passes on grids of their live tiles alone (metal_perf pl-id --exact 1, LARCH_METAL_MOE_EXACT_GRID's
+  # launch), against the same references: staged tiles of 3 and 4 routes over 4 experts (at most 4 tiles of a 15-tile
+  # grid), and 48 experts' staged and column tiles at 16 rows (about 48 of a 128-tile grid).
+  foreach(shape "4;5;3" "48;16;8")
+    list(GET shape 0 experts)
+    list(GET shape 1 rows)
+    list(GET shape 2 slots)
+    set(name metal_planes_moe_exact_e${experts})
+    add_test(NAME ${name} COMMAND "${CMAKE_COMMAND}" -E env "MTL_DEBUG_LAYER=1" "MTL_SHADER_VALIDATION=1"
+      "$<TARGET_FILE:metal_perf>" pl-id --device 0 --path planes --gate q3_k --down q4_k --experts ${experts} --rows
+      ${rows} --slots ${slots} --pool 0 --n 256 --k 512 --iterations 1 --exact 1)
+    set_tests_properties(${name} PROPERTIES SKIP_RETURN_CODE 77)
+  endforeach()
   # ops on the plain 64 x 32 Q3_K expert tile, which the default's register-prefetch tile replaces.
   add_test(NAME ops_moe_plain_tile COMMAND "${CMAKE_COMMAND}" -E env "LARCH_METAL_MOE_PREFETCH=0" "$<TARGET_FILE:ops>")
   # ops with Splash's staged expert passes from 2 rows (LARCH_METAL_MOE_STAGED_ROWS, default 0): mmvq_id's 7-row
@@ -215,6 +228,17 @@ if(LARCH_BUILD_TESTS)
     add_test(NAME metal_planes_moe_tile${tile_rows} COMMAND "${CMAKE_COMMAND}" -E env "LARCH_METAL_EXPERT_PLANES=1"
       "LARCH_METAL_PL_TILE_ROWS=${tile_rows}" "$<TARGET_FILE:planes_moe>")
     set_tests_properties(metal_planes_moe_tile${tile_rows} PROPERTIES SKIP_RETURN_CODE 77)
+  endforeach()
+  # planes_moe with the staged passes launched from the grids their grouping writes (LARCH_METAL_MOE_EXACT_GRID:
+  # indirect dispatches over the live tiles, the shared expert's tiles first), alone and with the in-place gate/up
+  # (LARCH_METAL_MOE_IN_PLACE), under the API and shader validation layers, which fault an out-of-bounds read.
+  foreach(mode "exact;0" "exact_in_place;1")
+    list(GET mode 0 tag)
+    list(GET mode 1 in_place)
+    add_test(NAME metal_planes_moe_ops_${tag} COMMAND "${CMAKE_COMMAND}" -E env "LARCH_METAL_EXPERT_PLANES=1"
+      "LARCH_METAL_MOE_EXACT_GRID=1" "LARCH_METAL_MOE_IN_PLACE=${in_place}" "MTL_DEBUG_LAYER=1"
+      "MTL_SHADER_VALIDATION=1" "$<TARGET_FILE:planes_moe>")
+    set_tests_properties(metal_planes_moe_ops_${tag} PROPERTIES SKIP_RETURN_CODE 77)
   endforeach()
   # ops on Splash's prefill tile (LARCH_METAL_PREFILL_TILE, off by default) under shader validation.
   add_test(NAME ops_splash_prefill COMMAND "${CMAKE_COMMAND}" -E env "LARCH_METAL_PREFILL_TILE=1"

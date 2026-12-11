@@ -332,6 +332,12 @@ struct kernels {
 //   tile's matmul running all of the step's rows (8 or 16) and keeping its routes' (pl_moe_args::in_place). A row's
 //   sums are the same bits on the 8- and 16-row matmuls (pl_live_rows) and x's rows are the bytes the gather copies, so
 //   the same output bits. 1 for A/B timing until measured.
+// LARCH_METAL_MOE_EXACT_GRID (default 0): the staged planes passes launch their live tiles alone, as Splash's MoE
+//   passes do (MoeTileCount: indirect dispatches of its grouping's grids). vv_pl_moe_group writes each pass's grid
+//   over the tiles it cut (pl_moe_grids) and the gather, gate/up and down passes dispatch from them, so no threadgroup
+//   starts on a tile past the last: a 12-row check step's passes launch pl_max_tiles' 96 tiles a layer for about 50
+//   to 80 live ones, and more of them empty where the rows share experts. The shared expert's tiles then come first
+//   (pl_moe_args::sh_first). The same tiles and sums, so the same output bits. 1 for A/B timing until measured.
 struct feed {
   bool concurrent = true, commit = true, profile = false, simd_kernels = true, moe_prefetch = true, gdn_wide = true,
        moe_narrow = true, gdn_chunk = true, gdn_few = true, attn_nax = true, attn_nax_hm = false, moe_nax = true,
@@ -340,7 +346,7 @@ struct feed {
        quant_gemm = true, prefill_tile = false, gdn_scan = true, lazy_reads = true, gdn_conv_rows = false,
        dense_planes = true, sp_top16 = true, span_wide = true, mx_pad = true, gemv_mx = true, mx_join = true,
        moe_keep = true, norm_staged = true, moe_tail_reduce = true, shared_join = true, moe_shared = true,
-       pf_whole = true, span_q8 = true, moe_in_place = false;
+       pf_whole = true, span_q8 = true, moe_in_place = false, moe_exact_grid = false;
   uint32_t moe_staged_rows = 0, span_splits = 0, pl_tile_rows = 0, span_split_blocks = ATTN_SPAN_SPLIT_BLOCKS;
 };
 static constexpr uint32_t first_commit = 32, commit_every = 128;
@@ -393,6 +399,9 @@ struct mtl_stream : larch_stream {
     int tile = 0;
     id<MTLBuffer> buf;
     uint64_t base = 0, act_at = 0;
+    // LARCH_METAL_MOE_EXACT_GRID: whether the plan holds pl_moe_grids, and its down grid's columns and shared tiles.
+    bool grids = false;
+    uint32_t down_columns = 0, sh_tiles = 0;
   };
   // The chunks of the last fused_moe_gate_up (one a staged call: a prompt chunk past PL_GROUP_MAX_PAIRS routes takes
   // several, contiguous), each for the down pass over it. encode and blit drop them all when anything writes those
@@ -488,7 +497,8 @@ static larch_status read_feed(feed* f) {
                                  std::pair{"LARCH_METAL_MOE_SHARED", &f->moe_shared},
                                  std::pair{"LARCH_METAL_PF_WHOLE", &f->pf_whole},
                                  std::pair{"LARCH_METAL_SPAN_Q8", &f->span_q8},
-                                 std::pair{"LARCH_METAL_MOE_IN_PLACE", &f->moe_in_place}}) {
+                                 std::pair{"LARCH_METAL_MOE_IN_PLACE", &f->moe_in_place},
+                                 std::pair{"LARCH_METAL_MOE_EXACT_GRID", &f->moe_exact_grid}}) {
     const char* c = std::getenv(name);
     if (c && std::strcmp(c, "0") && std::strcmp(c, "1"))
       return vv_fail(LARCH_ERR_INVALID_ARG, std::string(name) + " must be 0 or 1");
@@ -1551,16 +1561,19 @@ arg input(const view& v) { return input(at(v)); }
 arg input_or(const view& v, const arg& unused) { return input(at_or(v, unused)); }
 
 // Encodes one dispatch of pso: bufs at indices 0.., args after them. grid counts threads (per_thread) or
-// threadgroups of tg threads. An empty grid encodes nothing.
+// threadgroups of tg threads. An empty grid encodes nothing. indirect: the grid is instead the
+// MTLDispatchThreadgroupsIndirectArguments at those bytes (threadgroups), which an earlier dispatch may write, so the
+// dispatch reads them as one of its inputs.
 template <class A>
 void encode(mtl_stream* s, id<MTLComputePipelineState> pso, std::initializer_list<arg> bufs, const A& args,
-            MTLSize grid, MTLSize tg, bool per_thread) {
+            MTLSize grid, MTLSize tg, bool per_thread, const arg* indirect = nullptr) {
   if (!grid.width || !grid.height || !grid.depth) return;
   for (const arg& b : bufs)
     if (touches_lazy(s, b.buf, !b.ro)) {
       settle(s);
       break;
     }
+  if (indirect && touches_lazy(s, indirect->buf, false)) settle(s);
   // A dispatch that writes a kept activation or its ids ends what moe_keep stands for.
   for (size_t i = 0; i < s->kept.chunks.size(); ++i)
     for (const arg& b : bufs) {
@@ -1586,7 +1599,7 @@ void encode(mtl_stream* s, id<MTLComputePipelineState> pso, std::initializer_lis
       // ponytail: linear scan of the window; index it by buffer if it passes ~256 entries in a profile.
       const size_t before = s->since_barrier.size();
       bool hazard = false;
-      for (const arg& b : bufs) {
+      const auto note = [&](const arg& b) {
         const mtl_stream::range m{(__bridge const void*)b.buf, b.off,
                                   b.len > UINT64_MAX - b.off ? UINT64_MAX : b.off + b.len, !b.ro};
         for (size_t i = 0; i < before && !hazard; ++i) {
@@ -1594,7 +1607,9 @@ void encode(mtl_stream* s, id<MTLComputePipelineState> pso, std::initializer_lis
           hazard = r.buf == m.buf && r.lo < m.hi && m.lo < r.hi && (r.write || m.write);
         }
         s->since_barrier.push_back(m);
-      }
+      };
+      for (const arg& b : bufs) note(b);
+      if (indirect) note(input(*indirect));
       if (hazard) {
         [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
         s->since_barrier.erase(s->since_barrier.begin(), s->since_barrier.begin() + ptrdiff_t(before));
@@ -1604,7 +1619,11 @@ void encode(mtl_stream* s, id<MTLComputePipelineState> pso, std::initializer_lis
     NSUInteger i = 0;
     for (const arg& b : bufs) [e setBuffer:b.buf offset:b.off atIndex:i++];
     [e setBytes:&args length:sizeof args atIndex:i];
-    if (per_thread)
+    if (indirect)
+      [e dispatchThreadgroupsWithIndirectBuffer:indirect->buf
+                           indirectBufferOffset:indirect->off
+                          threadsPerThreadgroup:tg];
+    else if (per_thread)
       [e dispatchThreads:grid threadsPerThreadgroup:tg];
     else
       [e dispatchThreadgroups:grid threadsPerThreadgroup:tg];
@@ -1653,6 +1672,13 @@ void groups(mtl_stream* s, id<MTLComputePipelineState> pso, std::initializer_lis
             int64_t n_groups, NSUInteger threads, int64_t y = 1, int64_t z = 1) {
   encode(s, pso, bufs, args, MTLSizeMake(NSUInteger(n_groups), NSUInteger(y), NSUInteger(z)),
          MTLSizeMake(threads, 1, 1), false);
+}
+// As many threadgroups of `threads` threads as the MTLDispatchThreadgroupsIndirectArguments at grid (16 bytes, 4-byte
+// aligned) hold, which an earlier dispatch in the stream writes (vv_pl_moe_group's pl_moe_grids).
+template <class A>
+void groups_indirect(mtl_stream* s, id<MTLComputePipelineState> pso, std::initializer_list<arg> bufs, const A& args,
+                     const arg& grid, NSUInteger threads) {
+  encode(s, pso, bufs, args, MTLSizeMake(1, 1, 1), MTLSizeMake(threads, 1, 1), false, &grid);
 }
 
 }  // namespace
@@ -2271,6 +2297,14 @@ static bool sh_takes(const mtl_stream* s, const view& w, const view* up, const v
          x.rows >= 3 && x.rows * slots <= int64_t(PL_GROUP_MAX_PAIRS) && sh_room(x);
 }
 
+// vv_pl_moe_group's arguments for `pairs` routes over `experts` in tiles of tile_rows, a column tile where an expert
+// has at most 2 routes, writing no grids (LARCH_METAL_MOE_EXACT_GRID's pl_group_args::grids).
+pl_group_args pl_grouping(uint32_t pairs, uint32_t experts, uint32_t tile_rows) {
+  pl_group_args g = {};
+  g.pairs = pairs, g.experts = experts, g.tile_rows = tile_rows, g.column_rows = 2;
+  return g;
+}
+
 void moe_staged(mtl_stream* s, const view& w, const view* u, const view& x, const view& ids, const view& wt,
                 const view& o, const id_args& a, arg* sums_out = nullptr, const sh_pass* sh = nullptr) {
   writable(o);
@@ -2290,7 +2324,10 @@ void moe_staged(mtl_stream* s, const view& w, const view* u, const view& x, cons
                         x.off + matmul * x.rs <= x.b->bytes;
   const int64_t sh_rows = sh ? sh->x.rows : 0;  // LARCH_METAL_MOE_SHARED: the shared expert's rows, after the routes
   const uint32_t sh_tiles = u32((sh_rows + tile_rows - 1) / tile_rows);
-  const uint64_t tiles = uint64_t(pairs) * sizeof(pl_moe_tile), routes = (uint64_t(pairs) * 4 + 15) / 16 * 16,
+  // LARCH_METAL_MOE_EXACT_GRID: the planes passes launch from the pl_moe_grids the grouping writes past its tiles.
+  const bool exact = planes && s->dev->fed.moe_exact_grid;
+  const uint64_t tiles = uint64_t(pairs) * sizeof(pl_moe_tile) + (exact ? sizeof(pl_moe_grids) : 0),
+                 routes = (uint64_t(pairs) * 4 + 15) / 16 * 16,
                  grouped = (uint64_t(pairs) + tile_rows) * uint64_t(k) * 2,
                  sums = weighted ? uint64_t((pairs + sh_rows) * n) * 4 : 0;
   // LARCH_METAL_MOE_KEEP: a down pass over an activation a gate/up pass kept (x is that pass's out, [rows, slots, k]
@@ -2339,14 +2376,30 @@ void moe_staged(mtl_stream* s, const view& w, const view* u, const view& x, cons
   const arg tl{plan, base, tiles}, rt{plan, base + tiles, routes},
       xg = reuse ? arg{kr.buf, kr.act_at, grouped} : arg{scratch, tiles + routes, grouped},
       part{scratch, tiles + routes + (reuse ? 0 : grouped), sums};
+  // A grid of the plan's pl_moe_grids (exact), past its `pairs` tiles: field, pl_moe_grids' offset of the entry.
+  const auto grid = [&](uint64_t field) {
+    return input(arg{plan, base + uint64_t(pairs) * sizeof(pl_moe_tile) + field, 16});
+  };
   pl_moe_args p = {};
   if (!reuse) {
-    groups(s, kk.moe_st_group, {input(ids), tl, rt}, pl_group_args{u32(pairs), u32(experts), tile_rows, 2}, 1, 256);
+    pl_group_args ga = pl_grouping(u32(pairs), u32(experts), tile_rows);
+    if (exact) {
+      ga.grids = 1;
+      ga.gather_parts = u32(k / 256);
+      ga.pass_columns = u32(u ? n / 32 : n / 64);
+      ga.down_columns = u32(k / 64);  // the kept down pass's: this gate/up call's k is that pass's n
+      ga.sh_tiles = sh_tiles;
+    }
+    groups(s, kk.moe_st_group, {input(ids), tl, rt}, ga, 1, 256);
     p.x_rs = x.ndim == 3 ? uint64_t(k) * 2 : x.rs;  // x per slot: route r slots + j is x's row r slots + j
     p.k = u32(k);
     p.slots = x.ndim == 3 ? 1u : u32(slots);
     p.tiles = max_tiles;
-    if (!in_place) groups(s, kk.moe_st_gather, {input(x), input(tl), input(rt), xg}, p, max_tiles, 256, k / 256);
+    if (!in_place && exact)
+      groups_indirect(s, kk.moe_st_gather, {input(x), input(tl), input(rt), xg}, p,
+                      grid(offsetof(pl_moe_grids, gather)), 256);
+    else if (!in_place)
+      groups(s, kk.moe_st_gather, {input(x), input(tl), input(rt), xg}, p, max_tiles, 256, k / 256);
   }
   p.k = u32(k);
   p.tiles = max_tiles;
@@ -2360,6 +2413,14 @@ void moe_staged(mtl_stream* s, const view& w, const view* u, const view& x, cons
     const pl_offsets l = pl_layout(p.fmt, uint64_t(w.rows), uint64_t(k));
     p.plane1 = l.plane1, p.meta = l.meta;
   }
+  p.sh_first = exact ? 1u : 0u;  // the shared tiles before the routed ones, which the live grids end at
+  // A pass of `columns` threadgroups a tile: over the live tiles from the plan's grid entry `live` where there is one
+  // (exact), else over pl_max_tiles' grid.
+  const auto pass = [&](id<MTLComputePipelineState> pso, std::initializer_list<arg> bufs, const arg* live,
+                        int64_t columns) {
+    if (live) groups_indirect(s, pso, bufs, p, *live, 64);
+    else groups(s, pso, bufs, p, columns, 64, max_tiles + sh_tiles);
+  };
   if (sh) {  // planes only (the callers' test)
     p.sh_tiles = sh_tiles;
     p.sh_rows = u32(sh_rows);
@@ -2385,10 +2446,11 @@ void moe_staged(mtl_stream* s, const view& w, const view* u, const view& x, cons
     p.in_place = in_place ? u32(x.rows) : 0u;
     const arg xs = in_place ? input(x) : input(xg);  // the routed tiles' rows: x in place, or the gathered rows
     // Without shared tiles their four bindings repeat ones the pass already has, unread.
-    groups(s, planes ? kk.pl_st_gu[tile] : kk.moe_st_gu,
-           {xs, input(w), input(*u), input(tl), input(rt), at(o), ka, sh ? input(sh->x) : xs,
-            sh ? input(sh->w) : input(w), sh ? input(sh->up) : input(*u), sh ? at(sh->o) : ka},
-           p, n / 32, 64, max_tiles + sh_tiles);
+    const arg gu_grid = grid(offsetof(pl_moe_grids, pass));
+    pass(planes ? kk.pl_st_gu[tile] : kk.moe_st_gu,
+         {xs, input(w), input(*u), input(tl), input(rt), at(o), ka, sh ? input(sh->x) : xs,
+          sh ? input(sh->w) : input(w), sh ? input(sh->up) : input(*u), sh ? at(sh->o) : ka},
+         exact ? &gu_grid : nullptr, n / 32);
     if (keep) {
       mtl_stream::kept_route c;
       c.planes = planes;
@@ -2404,15 +2466,22 @@ void moe_staged(mtl_stream* s, const view& w, const view* u, const view& x, cons
       c.buf = s->moe_keep;
       c.base = base;
       c.act_at = base + tiles + routes;
+      c.grids = exact;
+      c.down_columns = u32(k / 64);
+      c.sh_tiles = sh_tiles;
       kept.push_back(c);
       s->kept.used = base + kept_bytes;
     }
     return;
   }
-  groups(s, planes ? kk.pl_st_down[tile] : kk.moe_st_down,
-         {input(xg), input(w), input(tl), input(rt), weighted ? part : at(o), sh ? input(sh->x) : input(xg),
-          sh ? input(sh->w) : input(w)},
-         p, n / 64, 64, max_tiles + sh_tiles);
+  // The down pass's grid: its own grouping's pass entry, or a kept gate/up plan's down entry where that holds this
+  // pass's columns and shared tiles (else pl_max_tiles' grid, on which sh_first places the shared tiles alike).
+  const bool down_live = exact && (!reuse || (kr.grids && kr.down_columns == u32(n / 64) && kr.sh_tiles == sh_tiles));
+  const arg down_grid = grid(reuse ? offsetof(pl_moe_grids, down) : offsetof(pl_moe_grids, pass));
+  pass(planes ? kk.pl_st_down[tile] : kk.moe_st_down,
+       {input(xg), input(w), input(tl), input(rt), weighted ? part : at(o), sh ? input(sh->x) : input(xg),
+        sh ? input(sh->w) : input(w)},
+       down_live ? &down_grid : nullptr, n / 64);
   if (weighted && sums_out) {  // the caller adds them by weight itself (fused_moe_down's tail)
     *sums_out = part;
     return;
@@ -2465,7 +2534,7 @@ void moe_planes(mtl_stream* s, const view& w, const view* u, const view& x, cons
                    sums = weighted ? uint64_t(pairs * n) * 4 : 0;
     id<MTLBuffer> scratch = moe_scratch(s, tiles + routes + sums);
     const arg tl{scratch, 0, tiles}, rt{scratch, tiles, routes}, part{scratch, tiles + routes, sums};
-    groups(s, kk.moe_st_group, {input(ids), tl, rt}, pl_group_args{u32(pairs), u32(w.rows / n), 2, 2}, 1, 256);
+    groups(s, kk.moe_st_group, {input(ids), tl, rt}, pl_grouping(u32(pairs), u32(w.rows / n), 2), 1, 256);
     pl_moe_args p = {};
     p.x_rs = x.ndim == 3 ? uint64_t(k) * 2 : x.rs;  // the gate/up pass reads row route / slots, the down pass route
     p.out_rs = uint64_t(n) * ((weighted || o.dtype == LARCH_F32) ? 4 : 2);
