@@ -326,12 +326,38 @@ fn state_files_async() -> bool {
     *ON.get_or_init(|| std::env::var("LARCH_STATE_FILES_ASYNC").map_or(true, |v| v != "0"))
 }
 
-/// A new unnamed file in `dir`, or in the temp folder when None ([`crate::EngineOptions::kv_spill_dir`]).
+/// LARCH_FILES_NO_CACHE=1 (macOS): the engine's own files ([`unnamed_file`]: parked states and
+/// KV out of host memory or the pool, checkpoint files, pin exports) skip the page cache
+/// ([`larch_sys::no_page_cache`]), as the SSD expert store's reads do. Cached, their pages compete
+/// with the parked states in host memory, which macOS compresses instead: at 16 conversations on
+/// the M5 (q36, 11 Dec, SE2 and DG1) a load of a parked state from host memory first waited
+/// 55.6 ms on page faults (p90 256 ms) for a 4.4 ms copy, with 2.9 to 3.9 million compressions a
+/// run. Reads of these files then always come from the SSD. Off by default until a Mac A/B at 16
+/// conversations measures it; elsewhere it changes nothing.
+#[cfg(target_os = "macos")]
+fn files_no_cache() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARCH_FILES_NO_CACHE").is_ok_and(|v| v == "1"))
+}
+
+/// A new unnamed file in `dir`, or in the temp folder when None ([`crate::EngineOptions::kv_spill_dir`]),
+/// outside the page cache with LARCH_FILES_NO_CACHE=1 on macOS (`files_no_cache`). A file the flag
+/// cannot be set on is used as it is.
 pub(crate) fn unnamed_file(dir: Option<&std::path::Path>) -> std::io::Result<std::fs::File> {
-    match dir {
+    let file = match dir {
         Some(dir) => tempfile::tempfile_in(dir),
         None => tempfile::tempfile(),
+    }?;
+    #[cfg(target_os = "macos")]
+    if files_no_cache()
+        && let Err(e) = larch_sys::no_page_cache(&file)
+    {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!("larch: the engine's files go through the page cache ({e})");
+        }
     }
+    Ok(file)
 }
 
 /// `bytes` in a new unnamed file in `dir` ([`unnamed_file`]); None where it cannot be written.
