@@ -6,7 +6,9 @@ use std::io::{Read, Seek, Write};
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{RecvTimeoutError, SyncSender, TryRecvError, channel, sync_channel};
+use std::sync::mpsc::{
+    Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError, channel, sync_channel,
+};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -720,6 +722,8 @@ pub(crate) struct Engine {
     /// Host state buffers a load into a slot left with no other owner, for the next cut save or
     /// state spill to fill instead of a new zeroed allocation ([`state_buffer`]).
     spare_states: Vec<Vec<u8>>,
+    /// Zeroed host state buffers a thread allocates ahead of the saves ([`state_prealloc`]).
+    prealloc: Prealloc,
     /// Link buffers a parked sequence's KV leaves the pool through ([`kv_stage`]), for the next
     /// spill, and the way the writing threads hand them back.
     kv_stages: KvStages,
@@ -1667,6 +1671,98 @@ pub(crate) fn host_bytes(n: usize) -> Option<Vec<u8>> {
     v.try_reserve_exact(n).ok()?;
     v.resize(n, 0);
     Some(v)
+}
+
+/// LARCH_STATE_PREALLOC=1: a thread of its own allocates the zeroed host state buffers that cut
+/// saves and spills take ([`Prealloc`]), so a save finds a spare rather than paging in a new
+/// 66 MB buffer on the engine thread. A load hands back about one buffer a prompt step and the
+/// step's cut save takes it first, so the next step's spill allocated its own: 17.3 ms a spill,
+/// 119 a 16-conversation run at 8 seats on the 24 GB M5 (DM1, 2.1 s). The spares and the buffers
+/// asked for stay within [`SPARE_STATES`], as before. Off until a Mac A/B.
+fn state_prealloc() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARCH_STATE_PREALLOC").is_ok_and(|v| v == "1"))
+}
+
+/// How long a save waits for a buffer [`Prealloc`]'s thread is still allocating before it
+/// allocates its own: about four times DM1's 17.3 ms a 66 MB buffer.
+const PREALLOC_WAIT: Duration = Duration::from_millis(70);
+
+/// A buffer [`Prealloc`]'s thread allocated ([`host_bytes`]).
+type HostBuffer = Option<Vec<u8>>;
+
+/// Zeroed host state buffers a thread of its own allocates ahead of the saves that take them
+/// ([`state_prealloc`]): asked for after each step ([`Prealloc::ask`]), and moved into the spares
+/// before a save looks for one ([`Prealloc::fill`]).
+#[derive(Default)]
+struct Prealloc {
+    /// The sizes asked of the thread, and what it gives back (None where the host had no room);
+    /// None until the first ask.
+    thread: Option<(Sender<usize>, Receiver<HostBuffer>)>,
+    /// Buffers asked for and not yet back.
+    pending: usize,
+}
+
+impl Prealloc {
+    /// Moves the buffers the thread finished into `spare` ([`spare_state`]). With `wait`, while
+    /// `spare` is empty and one is still being allocated, waits for it up to [`PREALLOC_WAIT`]:
+    /// no longer than allocating one here would take.
+    fn fill(&mut self, spare: &mut Vec<Vec<u8>>, wait: bool) {
+        let Some((_, got)) = &self.thread else {
+            return;
+        };
+        while self.pending > 0 {
+            let back = match got.try_recv() {
+                Ok(b) => b,
+                Err(TryRecvError::Empty) if wait && spare.is_empty() => {
+                    match got.recv_timeout(PREALLOC_WAIT) {
+                        Ok(b) => b,
+                        Err(_) => return,
+                    }
+                }
+                Err(_) => return,
+            };
+            self.pending -= 1;
+            if let Some(b) = back {
+                spare_state(spare, b);
+            }
+        }
+    }
+
+    /// Asks the thread (started at the first ask) for buffers of `n` bytes until they and
+    /// `spare` make [`SPARE_STATES`]; none for a model without states.
+    fn ask(&mut self, spare: &[Vec<u8>], n: usize) {
+        let want = SPARE_STATES.saturating_sub(spare.len() + self.pending);
+        if n == 0 || want == 0 || !state_reuse() {
+            return;
+        }
+        if self.thread.is_none() {
+            let (ask, asked) = channel::<usize>();
+            let (give, got) = channel();
+            let spawned = std::thread::Builder::new()
+                .name("larch-state-alloc".into())
+                .spawn(move || {
+                    for n in asked {
+                        if give.send(host_bytes(n)).is_err() {
+                            return;
+                        }
+                    }
+                });
+            if spawned.is_err() {
+                return;
+            }
+            self.thread = Some((ask, got));
+        }
+        let Some((ask, _)) = &self.thread else {
+            return;
+        };
+        for _ in 0..want {
+            if ask.send(n).is_err() {
+                return;
+            }
+            self.pending += 1;
+        }
+    }
 }
 
 /// Copies `blocks` of every one of the pool's `layers` (`block` bytes a layer's K or V block) into
@@ -3068,6 +3164,7 @@ impl Engine {
             carry_started: false,
             stage: Vec::new(),
             spare_states: Vec::new(),
+            prealloc: Prealloc::default(),
             kv_stages: KvStages::default(),
             started: Vec::new(),
             opts,
@@ -4378,6 +4475,9 @@ impl Engine {
         let model = &self.loaded.as_ref().expect("loaded engine").model;
         for (slot, id, n) in std::mem::take(&mut self.sched.cut_saves) {
             let t0 = Instant::now();
+            if state_prealloc() {
+                self.prealloc.fill(&mut self.spare_states, true);
+            }
             let Some(mut state) = state_buffer(&mut self.spare_states, model.state_size()) else {
                 continue;
             };
@@ -5729,6 +5829,9 @@ impl Engine {
         phase_mark("prep:spills");
         for (slot, session) in std::mem::take(&mut plan.spills) {
             let t0 = Instant::now();
+            if state_prealloc() {
+                self.prealloc.fill(&mut self.spare_states, true);
+            }
             let copy =
                 state_buffer(&mut self.spare_states, loaded.model.state_size()).map(|mut state| {
                     touch_mark("spill", &mut state);
@@ -5970,8 +6073,14 @@ impl Engine {
         self.move_kv(None)?;
         phase_mark("post:tail");
         let now = self.sh.now();
-        if let Some(d) = &mut self.loaded.as_mut().expect("loaded engine").draft {
+        let loaded = self.loaded.as_mut().expect("loaded engine");
+        if let Some(d) = &mut loaded.draft {
             d.finished(|id| self.sched.req(id).is_none(), now);
+        }
+        // The next step's saves' buffers, allocated while it runs.
+        if state_prealloc() {
+            self.prealloc.fill(&mut self.spare_states, false);
+            (self.prealloc).ask(&self.spare_states, loaded.model.state_size());
         }
         let t = &self.sched.tot;
         if plan.guess_room > 0 {
@@ -7925,6 +8034,41 @@ mod tests {
             spare.len(),
             SPARE_STATES - 1,
             "no spare of another size taken"
+        );
+    }
+
+    /// [`Prealloc`]'s thread allocates zeroed buffers of the asked size until they and the spares
+    /// make [`SPARE_STATES`]; a save takes them as spares, and the next asks only refill what the
+    /// saves took.
+    #[test]
+    fn preallocated_state_buffers_refill_the_spares() {
+        use crate::engine::{Prealloc, SPARE_STATES, state_buffer};
+        use std::time::Instant;
+        let (mut p, mut spare) = (Prealloc::default(), Vec::new());
+        p.fill(&mut spare, true);
+        assert!(spare.is_empty(), "nothing asked, nothing given");
+        p.ask(&spare, 0);
+        assert_eq!(p.pending, 0, "a model without states asks none");
+        p.ask(&spare, 8);
+        assert_eq!(p.pending, SPARE_STATES);
+        p.ask(&spare, 8);
+        assert_eq!(p.pending, SPARE_STATES, "asked once until they come back");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while p.pending > 0 && Instant::now() < deadline {
+            p.fill(&mut spare, true);
+        }
+        assert_eq!((p.pending, spare.len()), (0, SPARE_STATES));
+        let taken = state_buffer(&mut spare, 8).unwrap();
+        assert_eq!(taken, vec![0u8; 8], "a zeroed buffer of the asked size");
+        p.ask(&spare, 8);
+        assert_eq!(p.pending, 1, "only the one taken is asked again");
+        // A save that finds no spare waits for the one in flight; one that finds one does not.
+        spare.clear();
+        p.fill(&mut spare, true);
+        assert_eq!(
+            (p.pending, spare.len()),
+            (0, 1),
+            "a save waits for the one in flight"
         );
     }
 
