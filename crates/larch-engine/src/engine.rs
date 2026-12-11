@@ -229,11 +229,9 @@ fn save_mark(what: &str, t0: Instant, t1: Instant) {
 /// spill's read, one byte of each 16 KiB page of its host buffer is written, and the time that
 /// took printed (`larch_state_touch,<what>,<us>`, within the save's alloc part): what faulting
 /// the buffer's pages in costs (a reused buffer's may have been compressed or swapped out),
-/// apart from the read's wait and copy.
+/// apart from the read's wait and copy. Loads: [`load_touch`].
 fn touch_mark(what: &str, buf: &mut [u8]) {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let on = *ON.get_or_init(|| std::env::var("LARCH_STATE_TOUCH_TIME").is_ok_and(|v| v == "1"));
-    if !on || !verify_time_on() {
+    if !state_touch_time() {
         return;
     }
     let t = Instant::now();
@@ -241,6 +239,28 @@ fn touch_mark(what: &str, buf: &mut [u8]) {
         *b = 0;
     }
     eprintln!("larch_state_touch,{what},{}", t.elapsed().as_micros());
+}
+
+/// LARCH_STATE_TOUCH_TIME=1 with LARCH_VERIFY_TIME=1.
+fn state_touch_time() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var("LARCH_STATE_TOUCH_TIME").is_ok_and(|v| v == "1"));
+    on && verify_time_on()
+}
+
+/// [`touch_mark`]'s load side: before a parked state's load from host memory, one byte of each
+/// 16 KiB page of it is read, and the time that took is returned for the load's line
+/// (`larch_state_load,ram,<touch us>,<load us>`): faulting its pages back in (a parked buffer may
+/// have been compressed or swapped out while it waited) apart from the copy into its slot. None
+/// without the probe.
+fn load_touch(bytes: &[u8]) -> Option<Duration> {
+    if !state_touch_time() {
+        return None;
+    }
+    let t = Instant::now();
+    let x = bytes.iter().step_by(16 << 10).fold(0u8, |a, &b| a ^ b);
+    std::hint::black_box(x);
+    Some(t.elapsed())
 }
 
 fn verify_time(plan: &StepPlan, check: bool, wall_ns: u64, gpu_ns: Option<u64>, kv: u64) {
@@ -5931,7 +5951,16 @@ impl Engine {
         for (slot, state) in &plan.loads {
             let t0 = Instant::now();
             match state.read(&mut self.stage) {
-                Ok(bytes) => model.load_state(&self.s, *slot, bytes)?,
+                Ok(bytes) => {
+                    let ram = matches!(state, Checkpoint::Ram(..));
+                    let touch = ram.then(|| load_touch(bytes)).flatten();
+                    let t1 = Instant::now();
+                    model.load_state(&self.s, *slot, bytes)?;
+                    if let Some(touch) = touch {
+                        let load = t1.elapsed().as_micros();
+                        eprintln!("larch_state_load,ram,{},{load}", touch.as_micros());
+                    }
+                }
                 Err(e) => {
                     eprintln!("larch: a checkpoint could not be read back from disk ({e})");
                     unread.push((*slot, state.clone()));
