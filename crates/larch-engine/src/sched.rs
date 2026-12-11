@@ -562,12 +562,12 @@ fn cut_room_parked() -> bool {
     *ON.get_or_init(|| std::env::var("LARCH_CUT_ROOM_PARKED").is_ok_and(|v| v == "1"))
 }
 
-/// LARCH_GUESS_WHILE_WAITING=1 ([`Scheduler::guess_while_waiting`]): a queued request on a free seat
-/// keeps the running chats from checking only where it could start on this step
-/// ([`Scheduler::head_may_start`]). Without it, one that waits for blocks makes every step a plain
-/// decode step until it starts. At 16 conversations on 8 seats (24 GB M5, q8_0 KV, 11 Dec) 22,335
-/// decode rows went unguessed for a prompt: 304 check steps against 7,385 plain ones. Off by
-/// default until a Mac A/B at 4, 6 and 8 seats.
+/// LARCH_GUESS_WHILE_WAITING=1 ([`Scheduler::guess_while_waiting`]): a queued request whose start
+/// found no blocks keeps the running chats from checking again only once a request has left the
+/// running set or the queue ([`Scheduler::stalled_head`]). Without it, one that waits for blocks
+/// makes every step a plain decode step until it starts. At 16 conversations on 8 seats (24 GB M5,
+/// q8_0 KV, 11 Dec) 22,335 decode rows went unguessed for a prompt: 304 check steps against 7,385
+/// plain ones. Off by default until a Mac A/B at 4, 6 and 8 seats.
 fn guess_while_waiting() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARCH_GUESS_WHILE_WAITING").is_ok_and(|v| v == "1"))
@@ -1411,10 +1411,16 @@ pub(crate) struct Scheduler {
     /// [`Self::cut_room`] counts parked states' slots and this plan's claims
     /// (LARCH_CUT_ROOM_PARKED=1, [`cut_room_parked`]); else only free slots, as before.
     pub(crate) cut_room_parked: bool,
-    /// [`Self::prompts`] counts a queued request on a free seat only where it could start
-    /// ([`Self::head_may_start`]) (LARCH_GUESS_WHILE_WAITING=1, [`guess_while_waiting`]); else
-    /// any, as before.
+    /// [`Self::prompts`] leaves out a queued request whose start found no blocks until a request
+    /// leaves ([`Self::stalled_head`]) (LARCH_GUESS_WHILE_WAITING=1, [`guess_while_waiting`]);
+    /// else it counts every queued request on a free seat, as before.
     pub(crate) guess_while_waiting: bool,
+    /// The queued request whose start last found no blocks ([`Self::starts`]: its KV could not
+    /// come back into the pool, or its first chunk did not fit), and [`Self::left`] then.
+    start_stall: Option<(u64, u64)>,
+    /// Requests that left the running set or the queue (finished, parked, preempted, cancelled):
+    /// what frees the blocks a stalled start waits for.
+    left: u64,
     /// (new mark block, the mark block before it): the old checkpoint goes once the new one is
     /// saved, so a partial export never finds neither.
     pub(crate) retire: Vec<(u32, u32)>,
@@ -1633,6 +1639,8 @@ impl Scheduler {
             cut_claims: 0,
             cut_room_parked: cut_room_parked(),
             guess_while_waiting: guess_while_waiting(),
+            start_stall: None,
+            left: 0,
             retire: Vec::new(),
             pin_mark: PIN_MARK,
             gave_way: Vec::new(),
@@ -2512,6 +2520,7 @@ impl Scheduler {
             .chain(preempted.map(|&id| (id, false)))
             .collect();
         self.running.clear();
+        self.start_stall = None;
         self.waiting.retain(|id| reqs[id].version.is_none());
         let mut out = Vec::with_capacity(ids.len());
         for (id, running) in ids {
@@ -3337,6 +3346,7 @@ impl Scheduler {
         r.snapshot(self.arm, false);
         self.running.retain(|&x| x != id);
         self.waiting.push_front(id);
+        self.left += 1;
         self.tot.preemptions += 1;
         plan.n_preempted += 1;
     }
@@ -3900,48 +3910,29 @@ impl Scheduler {
     }
 
     /// A prompt keeps the step from checking: `used` prompt tokens planned, a request that could
-    /// start (with [`Self::guess_while_waiting`], one whose first chunk fits now:
-    /// [`Self::head_may_start`]), or a chunk to continue.
+    /// start (with [`Self::guess_while_waiting`], not one whose start found no blocks while no
+    /// request has left since: [`Self::stalled_head`]), or a chunk to continue.
     fn prompts(&self, lim: &Limits, used: usize) -> bool {
         used > 0
             || (!self.waiting.is_empty()
                 && self.running.len() < lim.max_batch_seqs
-                && (!self.guess_while_waiting || self.head_may_start(lim)))
+                && !self.stalled_head())
             || self.running.iter().any(|id| {
                 let r = &self.reqs[id];
                 r.seq.pending() > 1 || (r.seq.pending() == 1 && !r.activations.is_empty())
             })
     }
 
-    /// Whether a request [`Self::starts`] would try first, the queue's first of each class, could
-    /// start on this step: its first chunk fits ([`Self::fit`], which changes nothing; pins going
-    /// cold count where it reads none, as [`Self::start`] has them give way), an image waits only
-    /// for its tile, or its parked state comes back from host memory on the next step. A head short
-    /// of blocks (the live-block watermark, the pool) starts only once a running sequence frees
-    /// some, so until then the running ones may check.
-    fn head_may_start(&self, lim: &Limits) -> bool {
-        let candidate = |class: Class| {
-            self.waiting.iter().copied().find(|id| {
-                let r = &self.reqs[id];
-                (self.background == 0 || r.class == class)
-                    && !(self.hold && r.version.is_none())
-                    && self.piece(*id) > 0
-            })
-        };
-        let heads = match self.background {
-            0 => [candidate(Class::Foreground), None],
-            _ => [candidate(Class::Foreground), candidate(Class::Background)],
-        };
-        heads.into_iter().flatten().any(|id| {
-            let r = &self.reqs[&id];
-            let loading = (self.parked.get(&r.session))
-                .is_some_and(|p| p.host.as_ref().is_some_and(Vec::is_empty));
-            loading
-                || match self.fit(id, lim.prefill_chunk_tokens, lim) {
-                    Ok(_) | Err(None) => true,
-                    Err(Some(pins)) => pins && !r.reads_pin,
-                }
-        })
+    /// With [`Self::guess_while_waiting`], whether the start [`Self::starts`] would try first is
+    /// the one that last found no blocks ([`Self::start_stall`]) and no request has left the
+    /// running set or the queue since ([`Self::left`]): its blocks come only from a sequence that
+    /// leaves, so until one does the running ones may check. A request that leaves (a turn's end
+    /// is the usual one) makes it try again, beside a plain decode step as before.
+    fn stalled_head(&self) -> bool {
+        self.guess_while_waiting
+            && self
+                .start_stall
+                .is_some_and(|(id, left)| left == self.left && self.waiting.contains(&id))
     }
 
     /// Sets the plan's [`Self::guess_room`] beside `used` prompt tokens, and what sizes its checks.
@@ -4836,6 +4827,7 @@ impl Scheduler {
             self.resume_at_cut(id);
             self.unspill_state(id, &mut plan.n_reclaimed);
             if !self.unspill_kv(id, &mut plan.n_reclaimed) {
+                self.start_stall = Some((id, self.left));
                 return false;
             }
             // An activations request waits for a tap seat, and nothing behind it jumps the queue.
@@ -4861,10 +4853,14 @@ impl Scheduler {
             let (start, len) = match self.start(id, most, lim, &mut plan.n_reclaimed) {
                 Ok(fit) => fit,
                 Err(denied) => {
+                    if denied == Denied::Kv {
+                        self.start_stall = Some((id, self.left));
+                    }
                     plan.denied.get_or_insert(denied);
                     return false;
                 }
             };
+            self.start_stall = None;
             if observe {
                 *extra -= len - 1;
             }
@@ -5585,6 +5581,7 @@ impl Scheduler {
         }
         self.running.retain(|&x| x != id);
         self.waiting.retain(|&x| x != id);
+        self.left += 1;
         if end.is_err() || cancelled {
             self.prefix.cancel(id, &mut self.blocks);
         } else if (r.session == 0 || r.shares_prefix)
@@ -5731,6 +5728,7 @@ impl Scheduler {
         }
         self.running.clear();
         self.waiting.clear();
+        self.start_stall = None;
         let parked: HashSet<u32> = self.parked.values().filter_map(|p| p.state).collect();
         self.free_slots = (0..self.state_slots)
             .rev()
@@ -9661,10 +9659,10 @@ mod tests {
         );
     }
 
-    /// A queued request whose first chunk finds no blocks keeps the running chat from checking,
-    /// unless [`Scheduler::guess_while_waiting`] (LARCH_GUESS_WHILE_WAITING=1): then the chat checks
-    /// while it waits. Either way it starts once blocks free, and a request that fits keeps the
-    /// step from checking as before.
+    /// A queued request whose start finds no blocks keeps the running chat from checking, unless
+    /// [`Scheduler::guess_while_waiting`] (LARCH_GUESS_WHILE_WAITING=1): then, after the step that
+    /// tried it, the chat checks while it waits. Either way it starts once a request leaves and
+    /// frees its blocks, and a request that fits keeps the step from checking as before.
     #[test]
     fn a_request_short_of_blocks_leaves_the_running_chat_its_checks() {
         for on in [false, true] {
@@ -9684,20 +9682,31 @@ mod tests {
             // 20 tokens need 2 blocks: 1 is free, and the watermark leaves 7.
             let (r, _rx2, _) = req(2, vec![6; 20], 1000, 0);
             s.admit(r);
-            let plan = s.schedule(&limits, 3);
-            // A check runs as its sequence's chunk of guessed rows; request 2 waits either way.
-            assert!(
-                plan.prefill.iter().all(|p| p.0 == 1),
-                "{on}: {:?}",
-                plan.prefill
+            // The step that tries it decodes plainly; the next ones check where the switch is on.
+            for t in 3..6 {
+                let plan = s.schedule(&limits, t);
+                // A check runs as its sequence's chunk of guessed rows; request 2 waits either way.
+                assert!(
+                    plan.prefill.iter().all(|p| p.0 == 1),
+                    "{on} {t}: {:?}",
+                    plan.prefill
+                );
+                assert_eq!(s.waiting, [2]);
+                assert_eq!(
+                    plan.guessed > 0,
+                    on && t > 3,
+                    "{on} {t}: {:?}",
+                    s.tot.unguessed
+                );
+                s.complete(&plan, [token(1)], t);
+            }
+            assert_eq!(
+                s.tot.unguessed[Unguessed::Prompt as usize],
+                if on { 1 } else { 3 }
             );
-            assert_eq!(s.waiting, [2]);
-            assert_eq!(plan.guessed > 0, on, "{on}: {:?}", s.tot.unguessed);
-            assert_eq!(s.tot.unguessed[Unguessed::Prompt as usize] > 0, !on);
-            s.complete(&plan, [token(1)], 3);
             // The chat ends: its blocks free, and the waiting request starts.
             cancel.store(true, Ordering::Relaxed);
-            let plan = s.schedule(&limits, 4);
+            let plan = s.schedule(&limits, 6);
             assert_eq!(plan.prefill, [(2, 0, 20)], "{on}");
         }
         // A request that fits keeps the step from checking with the switch on too.
