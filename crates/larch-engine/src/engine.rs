@@ -2,7 +2,7 @@
 //! at the step boundary), plan, run the step with one host sync, sample, stream, record.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{Read, Seek, Write};
+use std::io::{Seek, Write};
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -2125,20 +2125,34 @@ fn kv_to_file(
 fn kv_from_file(
     s: &larch_kernels::Stream,
     pools: (&Buffer, &Buffer),
-    (n_blocks, layers, block): (u64, usize, usize),
+    shape: (u64, usize, usize),
     load: &mut crate::sched::KvLoad,
     took: &mut [Duration; 2],
 ) -> Result<bool, KError> {
+    kv_from_file_on(s, pools, shape, load, took, kv_read_threads())
+}
+
+/// [`kv_from_file`] reading up to `threads` layers at once ([`kv_read_group`]).
+fn kv_from_file_on(
+    s: &larch_kernels::Stream,
+    pools: (&Buffer, &Buffer),
+    (n_blocks, layers, block): (u64, usize, usize),
+    load: &mut crate::sched::KvLoad,
+    took: &mut [Duration; 2],
+    threads: usize,
+) -> Result<bool, KError> {
     let (per, from) = (2 * load.total * block, 2 * load.skip * block);
-    let Some(mut buf) = host_bytes(2 * load.blocks.len() * block) else {
+    let len = 2 * load.blocks.len() * block;
+    let group = kv_read_group(len, layers, threads);
+    let Some(mut buf) = host_bytes(group * len) else {
         eprintln!("larch: no host memory to read parked KV back; its history is read again");
         return Ok(false);
     };
-    for layer in 0..layers {
-        let at = (layer * per + from) as u64;
+    for first in (0..layers).step_by(group) {
+        let n = group.min(layers - first);
         let t = Instant::now();
-        let read = (load.file.seek(std::io::SeekFrom::Start(at)))
-            .and_then(|_| load.file.read_exact(&mut buf));
+        let at = |l: usize| ((first + l) * per + from) as u64;
+        let read = read_ranges(&load.file, &mut buf[..n * len], len, at);
         took[0] += t.elapsed();
         if let Err(e) = read {
             eprintln!(
@@ -2147,10 +2161,95 @@ fn kv_from_file(
             return Ok(false);
         }
         let t = Instant::now();
-        layer_upload(s, pools, n_blocks, layer as u64, &load.blocks, &buf)?;
+        for (l, bytes) in buf[..n * len].chunks(len.max(1)).enumerate() {
+            layer_upload(s, pools, n_blocks, (first + l) as u64, &load.blocks, bytes)?;
+        }
         took[1] += t.elapsed();
     }
     Ok(true)
+}
+
+/// The layers [`kv_from_file`] reads at once: LARCH_KV_READ_THREADS (default 1, one after another as before;
+/// at most [`KV_READ_THREADS_MAX`]). A spilled sequence's file holds one range a layer, about 2 MB for q36's
+/// mean spill (117 blocks at q8_0); with the page cache off (LARCH_FILES_NO_CACHE=1) ten such reads one after
+/// another took 18.9 ms of the engine thread a load, about 1 GB/s (OV1d, 24 GB M5, 16 conversations, 75 loads a
+/// run). Off by default until a Mac A/B times the loads (`larch_kv_spill,in` under LARCH_PREFIX_DIAGNOSTICS=1);
+/// only Unix reads at an offset without the file's cursor, so elsewhere it stays 1.
+fn kv_read_threads() -> usize {
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THREADS.get_or_init(|| {
+        let asked = std::env::var("LARCH_KV_READ_THREADS").ok();
+        let asked = asked.and_then(|v| v.parse::<usize>().ok()).unwrap_or(1);
+        match cfg!(unix) {
+            true => asked.clamp(1, KV_READ_THREADS_MAX),
+            false => 1,
+        }
+    })
+}
+
+/// How many of `layers` ranges of `len` bytes to read at once on `threads`: within [`KV_READ_BYTES`] of host
+/// memory, at least one.
+fn kv_read_group(len: usize, layers: usize, threads: usize) -> usize {
+    (KV_READ_BYTES / len.max(1))
+        .clamp(1, threads.max(1))
+        .min(layers.max(1))
+}
+
+/// The most layers [`kv_from_file`] reads at once.
+const KV_READ_THREADS_MAX: usize = 8;
+
+/// The host memory [`kv_from_file`] stages more than one layer in: a layer past it is read alone, as
+/// before (m13's 120 MB layer at 61,440 tokens).
+const KV_READ_BYTES: usize = 32 << 20;
+
+/// Reads `buf` from `file` in ranges of `len` bytes, range `l` from `at(l)`, each on a thread of its own when
+/// there are more than one. A thread that cannot start fails the read, as an I/O error does.
+fn read_ranges(
+    file: &std::fs::File,
+    buf: &mut [u8],
+    len: usize,
+    at: impl Fn(usize) -> u64 + Sync,
+) -> std::io::Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    if buf.len() <= len {
+        return read_at(file, buf, at(0));
+    }
+    std::thread::scope(|sc| {
+        let mut jobs = Vec::new();
+        for (l, range) in buf.chunks_mut(len).enumerate() {
+            let at = &at;
+            let job = std::thread::Builder::new()
+                .name("larch-kv-read".into())
+                .spawn_scoped(sc, move || read_at(file, range, at(l)));
+            match job {
+                Ok(job) => jobs.push(job),
+                // The caller then sends the sequence to read its history again, as for any
+                // failed read.
+                Err(e) => return Err(e),
+            }
+        }
+        jobs.into_iter().try_for_each(|job| {
+            job.join()
+                .unwrap_or_else(|_| Err(std::io::Error::other("a KV read thread panicked")))
+        })
+    })
+}
+
+/// Reads all of `buf` from `file` at `at`: without the file's cursor on Unix (so ranges read at once on
+/// threads of their own); elsewhere through it.
+fn read_at(file: &std::fs::File, buf: &mut [u8], at: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::FileExt::read_exact_at(file, buf, at)
+    }
+    #[cfg(not(unix))]
+    {
+        let mut file = file;
+        file.seek(std::io::SeekFrom::Start(at))?;
+        std::io::Read::read_exact(&mut file, buf)
+    }
 }
 
 /// What `l`'s parked bytes are tied to ([`CarryKey`]); None for a model not loaded from a file.
@@ -8342,7 +8441,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use super::{KvStages, kv_stage, kv_to_file, spill_budget};
+    use super::{KvStages, kv_from_file_on, kv_read_group, kv_stage, kv_to_file, spill_budget};
     use crate::fit::fit;
     use larch_kernels::{CPU, DType, KError, KvPool, Stream, Tensor};
     use larch_model::{Arch, FakeModel, Model, ModelConfig, StepBatch, Transformer, tiny};
@@ -8623,6 +8722,95 @@ mod tests {
         }
         let ghost = kv_stage(&s, (&k, &v), (n_blocks, layers, block), &[40], &mut stages);
         assert!(matches!(ghost, Err(KError::InvalidArg)));
+    }
+
+    /// Parked KV read back on several threads at once (LARCH_KV_READ_THREADS) lands the same bytes in the same
+    /// blocks as one layer after another, whole or from a cut, and a layer past KV_READ_BYTES reads alone.
+    #[test]
+    fn parked_kv_reads_back_the_same_on_several_threads() {
+        let dev = larch_kernels::Device::open(CPU).unwrap();
+        let s = Stream::new(&dev).unwrap();
+        let (block, n_blocks, layers) = (8usize, 40u64, 5usize);
+        let shape = (n_blocks, layers, block);
+        let size = layers as u64 * n_blocks * block as u64;
+        let pool = || larch_kernels::Buffer::alloc(&dev, size).unwrap();
+        let (k, v) = (pool(), pool());
+        let fill = |m: u64| (0..size).map(|i| (i * m % 251) as u8).collect::<Vec<_>>();
+        s.upload(&k, 0, &fill(3)).unwrap();
+        s.upload(&v, 0, &fill(7)).unwrap();
+        let bytes = |b: &larch_kernels::Buffer| {
+            let mut out = vec![0u8; size as usize];
+            s.download(b, 0, &mut out).unwrap();
+            out
+        };
+        let spilled = vec![30u32, 29, 28, 20, 18, 16, 3, 39, 0];
+        let mut took = [Duration::ZERO; 2];
+        let file = kv_to_file(&s, (&k, &v), shape, &spilled, None, &mut took)
+            .unwrap()
+            .unwrap();
+        // (where the load starts in the file, the blocks it lands in)
+        for (skip, into) in [
+            (0, vec![1u32, 2, 5, 6, 7, 9, 10, 11, 33]),
+            (4, vec![21, 22, 23, 4, 8]),
+        ] {
+            let landed: Vec<_> = [1, 2, 3, 5, 8]
+                .into_iter()
+                .map(|threads| {
+                    let (k2, v2) = (pool(), pool());
+                    s.upload(&k2, 0, &vec![0u8; size as usize]).unwrap();
+                    s.upload(&v2, 0, &vec![0u8; size as usize]).unwrap();
+                    let mut load = crate::sched::KvLoad {
+                        session: 1,
+                        blocks: into.clone(),
+                        skip,
+                        total: spilled.len(),
+                        file: file.try_clone().unwrap(),
+                    };
+                    let ok = kv_from_file_on(&s, (&k2, &v2), shape, &mut load, &mut took, threads);
+                    assert!(ok.unwrap(), "skip {skip}, {threads} threads");
+                    (bytes(&k2), bytes(&v2))
+                })
+                .collect();
+            assert!(landed.windows(2).all(|w| w[0] == w[1]), "skip {skip}");
+            // Each landed block holds its spilled block's bytes in every layer.
+            let (src_k, src_v) = (bytes(&k), bytes(&v));
+            for (i, &to) in into.iter().enumerate() {
+                let from = spilled[skip + i];
+                for layer in 0..layers as u64 {
+                    let at = |b: u32| ((layer * n_blocks + u64::from(b)) * block as u64) as usize;
+                    let (a, b) = (at(from), at(to));
+                    assert_eq!(
+                        src_k[a..a + block],
+                        landed[0].0[b..b + block],
+                        "K {from} -> {to}"
+                    );
+                    assert_eq!(
+                        src_v[a..a + block],
+                        landed[0].1[b..b + block],
+                        "V {from} -> {to}"
+                    );
+                }
+            }
+        }
+        // A file shorter than the load fails it, on any number of threads.
+        for threads in [1, 4] {
+            let mut load = crate::sched::KvLoad {
+                session: 1,
+                blocks: vec![1, 2],
+                skip: 8,
+                total: spilled.len(),
+                file: file.try_clone().unwrap(),
+            };
+            let (k2, v2) = (pool(), pool());
+            let ok = kv_from_file_on(&s, (&k2, &v2), shape, &mut load, &mut took, threads);
+            assert!(!ok.unwrap(), "{threads} threads");
+        }
+        assert_eq!(kv_read_group(2 << 20, 10, 4), 4);
+        assert_eq!(kv_read_group(2 << 20, 3, 8), 3);
+        assert_eq!(kv_read_group(20 << 20, 10, 4), 1);
+        assert_eq!(kv_read_group(120 << 20, 10, 8), 1);
+        assert_eq!(kv_read_group(0, 10, 4), 4);
+        assert_eq!(kv_read_group(1 << 20, 10, 0), 1);
     }
 
     /// An encode slice is as many layers as the measured time fits in the step budget, at least one.
