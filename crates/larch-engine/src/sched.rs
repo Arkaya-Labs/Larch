@@ -1836,7 +1836,9 @@ impl Scheduler {
         self.state_slots = n;
         self.free_slots = (0..n).rev().collect();
         self.checkable = None;
-        self.costs = Costs::default();
+        // A load sets its slots after the scheduler is built: the measurements start over, the
+        // pricing it was built with (LARCH_COST_SLOPE) stays.
+        self.costs = Costs::sloped(self.costs.slope);
         self.accept = Hits::default();
     }
 
@@ -10114,6 +10116,19 @@ mod tests {
                 "{chats} {taper_to}: {tried:?}"
             );
             assert!(tried.contains(&most), "{chats} {taper_to}: {tried:?}");
+        }
+    }
+
+    /// A load sets its state slots after the scheduler is built ([`Scheduler::set_state_slots`]):
+    /// the step costs start over and keep the pricing the scheduler was built with
+    /// (LARCH_COST_SLOPE).
+    #[test]
+    fn state_slots_keep_the_cost_pricing() {
+        for slope in [false, true] {
+            let mut s = Scheduler::new(64);
+            s.costs = Costs::sloped(slope);
+            s.set_state_slots(4);
+            assert_eq!(s.costs.slope, slope);
         }
     }
 

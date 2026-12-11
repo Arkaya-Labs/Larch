@@ -1260,7 +1260,8 @@ pub(crate) fn chained(conf: &[f32], scale: f64, k: usize) -> f64 {
 /// added inside a bucket costs what the neighbouring buckets say a row costs. With flat buckets a
 /// row inside 17-32 or past 32 looks free, so the pool fills each bucket to its top: at 16
 /// conversations on the 24 GB M5, 7 guesses (up to 56 rows at 8 chats) lost 3.2% to 4 and 4 lost
-/// 1.5% to 3 (SE2, GU1, 11 Dec), which is what a free row would buy. Unset: flat buckets.
+/// 1.5% to 3 (SE2, GU1, 11 Dec), though tokens kept a row barely moved (0.542 at 4, 0.536 at 7,
+/// SE2): whether free rows cost that is the Mac A/B's to show. Unset: flat buckets.
 // ponytail: off until a Mac A/B at 1, 4 and 16 chats with LARCH_DRAFTER_GUESSES unset (7).
 pub(crate) fn cost_slope() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
