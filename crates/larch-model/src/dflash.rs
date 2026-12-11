@@ -35,7 +35,7 @@ use larch_records::LoadError;
 
 use crate::gguf::{self, Gguf, Value, code};
 use crate::odds::{Acceptance, RowOdds, logit};
-use crate::transformer::{backend, fit_err, flat, metal_matrix_rows};
+use crate::transformer::{METAL_MATRIX_ROWS, backend, fit_err, flat, metal_matrix_rows};
 use crate::vision::f16_value;
 
 /// Rows per op: mmvq's limit, and the longest block.
@@ -948,6 +948,8 @@ pub struct DflashDrafter {
     conv_blocks_refused: AtomicBool,
     /// The caches it makes keep normed f16 context rows ([`Self::set_ring_f16`]).
     ring16: bool,
+    /// Observe and a ring's rebuild take passes of its activations' rows ([`Self::set_observe_wide`]).
+    wide: bool,
 }
 
 /// Rows of `blocks` blocks' activations, one block at least: [`ROWS`] a block, or under
@@ -1128,6 +1130,7 @@ impl DflashDrafter {
             attn_in_refused: AtomicBool::new(false),
             conv_blocks_refused: AtomicBool::new(false),
             ring16: ring_f16(),
+            wide: observe_wide(),
         })
     }
 
@@ -1138,6 +1141,46 @@ impl DflashDrafter {
     /// caches made before keep their own rows.
     pub fn set_ring_f16(&mut self, on: bool) {
         self.ring16 = on;
+    }
+
+    /// Whether [`Self::observe_caches`] and a ring's rebuild ([`DraftCache::restore`],
+    /// [`DraftCache::truncate`]) run in passes of its activations' rows, up to the matrix tile's 128
+    /// ([`Self::pass_rows`]), rather than [`ROWS`], each projection of a pass in one quant_gemm call
+    /// where the draft pass's would take it. The same rows reach the same caches: on the CPU bit for
+    /// bit, on Metal through the tile's sums rather than mmvq's. A load takes [`observe_wide`].
+    pub fn set_observe_wide(&mut self, on: bool) {
+        self.wide = on;
+    }
+
+    /// The rows an observe or rebuild pass takes: [`ROWS`], or under [`Self::set_observe_wide`] the
+    /// activations' rows up to [`METAL_MATRIX_ROWS`].
+    fn pass_rows(&self) -> i64 {
+        match self.wide {
+            true => self.cap.min(METAL_MATRIX_ROWS),
+            false => ROWS,
+        }
+    }
+
+    /// A context projection (fc, or a layer's K and V) of `x`'s rows into `out`: one mmvq call up
+    /// to [`ROWS`] rows; past them (a [`Self::set_observe_wide`] pass) one quant_gemm call where the
+    /// draft pass's would take it ([`draft_matrix`], [`metal_matrix_rows`]), else mmvq runs of ROWS.
+    fn ctx_mm(&self, s: &Stream, w: &Tensor, x: &Tensor, out: &Tensor) -> Result<(), KError> {
+        let n = x.shape()[0];
+        if n <= ROWS {
+            return ops::mmvq(s, w, x, None, out);
+        }
+        let props = s.device().props()?;
+        if draft_matrix() && metal_matrix_rows(props.backend, props.arch_code, n) {
+            match ops::quant_gemm(s, w, x, None, out) {
+                Err(KError::Unsupported) => {}
+                r => return r,
+            }
+        }
+        for at in (0..n).step_by(ROWS as usize) {
+            let m = ROWS.min(n - at);
+            ops::mmvq(s, w, &x.rows(at, m)?, None, &out.rows(at, m)?)?;
+        }
+        Ok(())
     }
 
     /// The K and V pages of the caches it makes from now on ([`DraftShape::set_kv_dtype`]):
@@ -1334,7 +1377,8 @@ impl DflashDrafter {
             v.extend(p.map(|p| (base + if c.ring { p % slots } else { p }) as i32));
         }
         for &(_, _, rows) in parts {
-            let all = ((1u64 << rows as u32) - 1) as i32;
+            // A block's rows (at most ROWS) as bits; a wide observe's longer runs read no mask.
+            let all = ((1u64 << rows.min(32) as u32) - 1) as i32;
             v.extend(std::iter::repeat_n(all, rows as usize));
         }
         v.extend(parts.iter().map(|&(_, at, _)| at as i32));
@@ -1435,7 +1479,7 @@ impl DflashDrafter {
 
     /// [`DflashDrafter::observe_rows`] of several caches from one step's taps: each `(i, rows)` of
     /// `parts` feeds `caches[i]` (at most once) its tap rows `rows`, in order. Their rows run together,
-    /// up to `ROWS` a pass, so fc and each layer's K/V projection read their weights once for every
+    /// up to `ROWS` a pass ([`Self::pass_rows`]), so fc and each layer's K/V projection read their weights once for every
     /// cache's rows of a pass, not once a cache (Splash projects all its lanes' context rows at once).
     /// `InvalidArg`, before anything runs, for a cache named twice or past `caches`, a row past the
     /// taps or a cache that cannot hold its rows.
@@ -1486,9 +1530,9 @@ impl DflashDrafter {
         let all: Vec<(usize, u32)> = (parts.iter().enumerate())
             .flat_map(|(p, &(_, rows))| (0..rows.len() as u32).map(move |r| (p, r)))
             .collect();
-        // ponytail: 16-row mmvq slices re-read fc, k and v (~130 MB on an 8B drafter) per slice of a
-        // prefill chunk; dequant + gemm when a long prompt's prefill profile shows it.
-        for pass in all.chunks(ROWS as usize) {
+        // Passes of ROWS re-read fc, k and v (~130 MB on an 8B drafter) every 16 rows of a prefill
+        // chunk; wide ones ([`Self::set_observe_wide`]) every 128 (the activations' rows at 8 seats).
+        for pass in all.chunks(self.pass_rows() as usize) {
             let m = pass.len() as i64;
             // The pass's runs of one part's rows: (part, the run's first row among the part's, rows).
             let mut runs: Vec<(usize, u32, i64)> = Vec::new();
@@ -1522,7 +1566,7 @@ impl DflashDrafter {
             let ones = Tensor::new(&sc.ones, 0, DType::F32, &[k * d])?;
             ops::rmsnorm(s, &cat.reshape(&[m, k * d])?, &ones, eps, &cat16)?;
             let ctx = Tensor::new(&sc.ctx, 0, DType::F32, &[m, d])?;
-            ops::mmvq(s, &self.t(self.sh.fc)?, &cat16, None, &ctx)?;
+            self.ctx_mm(s, &self.t(self.sh.fc)?, &cat16, &ctx)?;
             let hc = self.normed(s, &ctx)?;
             let held = hold(at.iter().map(|&(c, ..)| c));
             let mut writes = Vec::with_capacity(at.len());
@@ -1575,12 +1619,12 @@ impl DflashDrafter {
         for (i, l) in self.sh.layers.iter().enumerate() {
             let (kk, vv) = match l.kv {
                 Some(wkv) => {
-                    ops::mmvq(s, &self.t(wkv)?, hc, None, &kv)?;
+                    self.ctx_mm(s, &self.t(wkv)?, hc, &kv)?;
                     (&fk, &fv)
                 }
                 None => {
-                    ops::mmvq(s, &self.t(l.wk)?, hc, None, &flat(&kk)?)?;
-                    ops::mmvq(s, &self.t(l.wv)?, hc, None, &flat(&vv)?)?;
+                    self.ctx_mm(s, &self.t(l.wk)?, hc, &flat(&kk)?)?;
+                    self.ctx_mm(s, &self.t(l.wv)?, hc, &flat(&vv)?)?;
                     (&kk, &vv)
                 }
             };
@@ -1640,14 +1684,14 @@ impl DflashDrafter {
             return Ok(());
         };
         let (d, held) = (self.sh.d, hold([&*c]));
-        let (pool, rope) = (self.pool(&held, c)?, self.rope());
+        let (pool, rope, pass) = (self.pool(&held, c)?, self.rope(), self.pass_rows());
         if c.ring16 {
             // The ring's rows are the projections' input as the live pass normed them: each run of
             // them that does not wrap is projected where it lies.
             let mut p = lost.start;
             while p < lost.end {
                 let slot = p % c.ctx_slots;
-                let m = (lost.end - p).min(ROWS as u32).min(c.ctx_slots - slot);
+                let m = (lost.end - p).min(pass as u32).min(c.ctx_slots - slot);
                 let ids: Vec<i32> = (slot..slot + m).map(|r| r as i32).collect();
                 let [pos, _, _, slots, ..] = self.aux(s, &ids, &[(c, p, i64::from(m))])?;
                 let hc = Tensor::new(
@@ -1662,8 +1706,8 @@ impl DflashDrafter {
             return Ok(());
         }
         let table = Tensor::new(ring, 0, DType::F32, &[i64::from(c.ctx_slots), d])?;
-        for p in lost.clone().step_by(ROWS as usize) {
-            let m = i64::from((lost.end - p).min(ROWS as u32));
+        for p in lost.clone().step_by(pass as usize) {
+            let m = i64::from((lost.end - p).min(pass as u32));
             let ids: Vec<i32> = (0..m as u32)
                 .map(|r| ((p + r) % c.ctx_slots) as i32)
                 .collect();
@@ -2607,6 +2651,17 @@ fn draft_window_once() -> bool {
 fn draft_observe_together() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARCH_DRAFT_OBSERVE_TOGETHER").map_or(true, |v| v != "0"))
+}
+
+/// LARCH_DRAFT_OBSERVE_WIDE=1: observe and a ring's rebuild run in passes of the activations' rows
+/// (128 at 8 seats, 64 under [`scratch_block`]), not [`ROWS`] ([`DflashDrafter::set_observe_wide`]).
+/// A swap-in rebuilds up to 2,112 positions' K and V on q36's drafter (106-109 a 16-conversation run
+/// at 8 seats, DM1), 132 passes of 16 rows that each read every layer's K and V weights and queue
+/// about 25 small ops; a prompt step's ~210 observed rows take 14 more. Off until a Mac A/B weighs
+/// the tile's rounding of the drafter's context (guesses only) against the passes saved.
+fn observe_wide() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARCH_DRAFT_OBSERVE_WIDE").is_ok_and(|v| v == "1"))
 }
 
 /// A pass's projections and head of more than [`ROWS`] rows in one quant_gemm call each where the target's would

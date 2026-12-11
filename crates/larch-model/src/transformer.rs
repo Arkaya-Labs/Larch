@@ -208,7 +208,7 @@ fn quant_gemm_device(backend: Backend, arch_code: u32, profiled: bool) -> bool {
 /// The most rows a step's dense projection sends to Metal's quant_gemm, Splash's matrix tile (backend.mm
 /// `LARCH_METAL_QUANT_GEMM`), which Splash's selection runs every dense plan of a decode step of 3 to 128 rows on
 /// (eight chats' checks).
-const METAL_MATRIX_ROWS: i64 = 128;
+pub(crate) const METAL_MATRIX_ROWS: i64 = 128;
 
 /// Whether a dense projection of `rows` rows tries Metal's quant_gemm first: past mmvq's [`MMVQ_SLICE_ROWS`], up to
 /// [`METAL_MATRIX_ROWS`], on Apple GPU family 10 (the tile's MPP kernels; older GPUs would refuse every call). There,

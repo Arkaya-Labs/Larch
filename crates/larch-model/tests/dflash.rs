@@ -150,22 +150,42 @@ fn asked_rows() -> bool {
 /// A ring cut back past its K and V ring's own reach (a chat's next turn past the last turn's
 /// answer) rebuilds the window from its context rows: the next proposal's logits are the ones it
 /// had at that length before the cut, with fc's f32 rows in the ring or the normed f16 ones, on
-/// f16 or q8_0 K and V pages. The normed f16 rows propose what the f32 ones do, bit for bit.
+/// f16 or q8_0 K and V pages. The normed f16 rows propose what the f32 ones do, bit for bit, and so
+/// do a drafter's wide passes ([`DflashDrafter::set_observe_wide`]: 128 rows a pass, not 16).
 #[test]
 fn a_ring_cut_past_its_reach_rebuilds_the_window() {
     for kv in [DType::F16, DType::Q8_0] {
-        let f32_rows = ring_cut_past_its_reach(false, kv);
-        let f16_rows = ring_cut_past_its_reach(true, kv);
+        let f32_rows = ring_cut_past_its_reach(false, kv, false);
+        let f16_rows = ring_cut_past_its_reach(true, kv, false);
         assert_eq!(f16_rows, f32_rows, "{kv:?} pages: the f16 ring's proposal");
+        for ring16 in [false, true] {
+            let wide = ring_cut_past_its_reach(ring16, kv, true);
+            assert_eq!(
+                wide, f32_rows,
+                "{kv:?} pages, f16 ring {ring16}: wide passes"
+            );
+        }
     }
 }
 
+/// A drafter of the tiny DFlash2 fixture: its activations for one block, observing in passes of
+/// ROWS, or for 8 blocks (128 rows) observing in wide passes.
+fn tiny_dflash2(dev: &Device, s: &Stream, wide: bool) -> DflashDrafter {
+    let path = Path::new(DATA).join("dflash2-tiny.gguf");
+    let mut d = match wide {
+        true => DflashDrafter::load_for(&path, dev, s, 8),
+        false => DflashDrafter::load(&path, dev, s),
+    }
+    .unwrap();
+    d.set_observe_wide(wide);
+    d
+}
+
 /// The logits the uncut cache proposes.
-fn ring_cut_past_its_reach(ring16: bool, kv: DType) -> Vec<f32> {
+fn ring_cut_past_its_reach(ring16: bool, kv: DType, wide: bool) -> Vec<f32> {
     let dev = Device::open(CPU).unwrap();
     let s = Stream::new(&dev).unwrap();
-    let mut drafter =
-        DflashDrafter::load(&Path::new(DATA).join("dflash2-tiny.gguf"), &dev, &s).unwrap();
+    let mut drafter = tiny_dflash2(&dev, &s, wide);
     drafter.set_ring_f16(ring16);
     drafter.set_kv_dtype(kv);
     assert_eq!(drafter.shape().kv_dtype(), kv);
@@ -225,7 +245,7 @@ fn ring_cut_past_its_reach(ring16: bool, kv: DType) -> Vec<f32> {
         assert_eq!(
             logits(&b),
             want,
-            "cut {cut}, f16 ring {ring16}, {kv:?} pages"
+            "cut {cut}, f16 ring {ring16}, {kv:?} pages, wide {wide}"
         );
     }
     // Past the context rows too, it forgets every position, as before.
@@ -239,21 +259,23 @@ fn ring_cut_past_its_reach(ring16: bool, kv: DType) -> Vec<f32> {
 /// A ring's context saved off its seat and restored into a cache that held another chat's
 /// positions proposes as the cache it came from did, before and after a cut back (a next turn's),
 /// past the window and the ring's reach alike; a cache with nothing observed has nothing to save.
-/// The same with the normed f16 rows in the ring, in half the bytes, and on q8_0 K and V pages.
+/// The same with the normed f16 rows in the ring, in half the bytes, on q8_0 K and V pages, and
+/// with a restore's whole K and V ring rebuilt in one wide pass ([`DflashDrafter::set_observe_wide`]).
 #[test]
 fn a_saved_ring_comes_back_in_another_cache() {
     for kv in [DType::F16, DType::Q8_0] {
         for ring16 in [false, true] {
-            saved_ring_comes_back(ring16, kv);
+            for wide in [false, true] {
+                saved_ring_comes_back(ring16, kv, wide);
+            }
         }
     }
 }
 
-fn saved_ring_comes_back(ring16: bool, kv: DType) {
+fn saved_ring_comes_back(ring16: bool, kv: DType, wide: bool) {
     let dev = Device::open(CPU).unwrap();
     let s = Stream::new(&dev).unwrap();
-    let mut drafter =
-        DflashDrafter::load(&Path::new(DATA).join("dflash2-tiny.gguf"), &dev, &s).unwrap();
+    let mut drafter = tiny_dflash2(&dev, &s, wide);
     drafter.set_ring_f16(ring16);
     drafter.set_kv_dtype(kv);
     let drafter = drafter;
@@ -356,7 +378,7 @@ fn saved_ring_comes_back(ring16: bool, kv: DType) {
             assert_eq!(
                 logits(&b),
                 want,
-                "{rounds} rounds over {other} ({device}), f16 ring {ring16}, {kv:?} pages"
+                "{rounds} rounds over {other} ({device}), f16 ring {ring16}, {kv:?} pages, wide {wide}"
             );
             for (cut, want) in &cuts {
                 let mut b = restored(other, device);
@@ -365,7 +387,7 @@ fn saved_ring_comes_back(ring16: bool, kv: DType) {
                 assert_eq!(
                     &logits(&b),
                     want,
-                    "{rounds} rounds over {other} ({device}), cut {cut}, f16 ring {ring16}, {kv:?}"
+                    "{rounds} rounds over {other} ({device}), cut {cut}, f16 ring {ring16}, {kv:?}, wide {wide}"
                 );
             }
         }
@@ -571,14 +593,20 @@ fn a_batched_proposal_is_each_ones_own() {
 
 /// Several caches observed in one pass ([`DflashDrafter::observe_caches`]) each end as observing
 /// it alone leaves it, bit for bit on the CPU: consecutive and skipping rows, caches of different
-/// lengths, and passes whose 16 rows mix caches. A cache named twice is refused before any runs.
+/// lengths, and passes whose 16 rows mix caches, or a drafter's wide passes of all their rows
+/// ([`DflashDrafter::set_observe_wide`]). A cache named twice is refused before any runs.
 #[test]
 fn caches_observed_together_match_each_alone() {
     let dev = Device::open(CPU).unwrap();
     let s = Stream::new(&dev).unwrap();
     for name in ["dflash", "dflash2"] {
         let path = Path::new(DATA).join(format!("{name}-tiny.gguf"));
-        let d = DflashDrafter::load(&path, &dev, &s).unwrap();
+        let mut d = DflashDrafter::load(&path, &dev, &s).unwrap();
+        d.set_observe_wide(false);
+        let d = d;
+        let mut w = DflashDrafter::load_for(&path, &dev, &s, 8).unwrap();
+        w.set_observe_wide(true);
+        let w = w;
         let bytes = std::fs::read(Path::new(DATA).join(format!("{name}-case.gguf"))).unwrap();
         let g = Gguf::parse(&bytes).unwrap();
         let load = |name: &str| {
@@ -598,7 +626,7 @@ fn caches_observed_together_match_each_alone() {
         let head = Tensor::new(&hb, 0, hdt, &hs).unwrap();
         let rows = (ts[0] / d.target_layers().len() as i64) as u32;
         // Each cache's history first (1, 2 and 3 feeds of every row), then one step's rows.
-        let fresh = || -> Vec<larch_model::DraftCache> {
+        let fresh_of = |d: &DflashDrafter| -> Vec<larch_model::DraftCache> {
             [1, 2, 3]
                 .map(|times| {
                     let mut c = d.cache(&dev, &s, 256).unwrap();
@@ -609,6 +637,7 @@ fn caches_observed_together_match_each_alone() {
                 })
                 .into()
         };
+        let fresh = || fresh_of(&d);
         let all: Vec<u32> = (0..rows).collect();
         let skip: Vec<u32> = (0..rows).rev().step_by(2).collect();
         let step: [&[u32]; 3] = [&all, &skip, &all[..rows.min(3) as usize]];
@@ -619,11 +648,18 @@ fn caches_observed_together_match_each_alone() {
         let mut together = fresh();
         let parts: Vec<(usize, &[u32])> = vec![(2, step[2]), (0, step[0]), (1, step[1])];
         d.observe_caches(&s, &mut together, &taps, &parts).unwrap();
-        for (i, (a, t)) in alone.iter().zip(&together).enumerate() {
+        // The wide drafter's history and step: every step row in one pass.
+        let mut wide = fresh_of(&w);
+        assert!(parts.iter().map(|p| p.1.len()).sum::<usize>() > 16);
+        w.observe_caches(&s, &mut wide, &taps, &parts).unwrap();
+        for (i, ((a, t), x)) in alone.iter().zip(&together).zip(&wide).enumerate() {
             assert_eq!(a.len(), t.len(), "{name} cache {i}");
+            assert_eq!(a.len(), x.len(), "{name} cache {i}, wide");
             let want = d.propose(&s, a, &embed, &head, 1, &[], 3).unwrap();
             let got = d.propose(&s, t, &embed, &head, 1, &[], 3).unwrap();
             assert_eq!(got, want, "{name} cache {i}");
+            let got = w.propose(&s, x, &embed, &head, 1, &[], 3).unwrap();
+            assert_eq!(got, want, "{name} cache {i}, wide");
         }
         let lens: Vec<u32> = together.iter().map(|c| c.len()).collect();
         let twice: Vec<(usize, &[u32])> = vec![(0, &all[..1]), (0, &all[..1])];
