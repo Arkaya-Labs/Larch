@@ -71,6 +71,8 @@ struct Run {
     slots: u32,
     /// The steps' [`StepBatch::check`] and `attn_splits`.
     check: bool,
+    /// The step's last prefill parts that are prompt chunks beside its checks ([`StepBatch::prompt_chunks`]).
+    prompts: usize,
     splits: u32,
     /// Each row's four M-RoPE positions from its position, when the steps pass `[rows, 4]`.
     planes: Option<fn(i32) -> [i32; 4]>,
@@ -116,8 +118,20 @@ impl Run {
         Run::on(s, model, dev, slots)
     }
 
+    /// A model of `rows` rows a step (past [`ROWS`]) on one device, as [`Run::new`].
+    fn wide(path: &Path, dev: &Device, slots: u32, rows: u32) -> Run {
+        let s = Stream::new(dev).unwrap();
+        let model = Transformer::load_placed(path, dev, &s, rows, Placement::default()).unwrap();
+        Run::on_rows(s, model, dev, slots, rows)
+    }
+
     /// The loaded `model`'s state, KV pool and inputs.
-    fn on(s: Stream, mut model: Transformer, dev: &Device, slots: u32) -> Run {
+    fn on(s: Stream, model: Transformer, dev: &Device, slots: u32) -> Run {
+        Run::on_rows(s, model, dev, slots, ROWS)
+    }
+
+    /// [`Run::on`] with inputs for a model of `rows` rows a step.
+    fn on_rows(s: Stream, mut model: Transformer, dev: &Device, slots: u32, rows: u32) -> Run {
         if model.config().arch.hybrid() {
             model.alloc_state(&s, slots).unwrap();
             model.alloc_checks(&s, Transformer::CHECK_SLOTS).unwrap();
@@ -128,8 +142,9 @@ impl Run {
             u64::from(c.n_layers * c.n_kv_heads * c.head_dim) * (u64::from(slots) * CTX as u64),
         );
         let blocks = (CTX / BLOCK) as usize * slots as usize;
-        let input = Buffer::alloc(dev, ((12 * ROWS as usize + blocks + 8) * 4) as u64).unwrap();
-        let out = Buffer::alloc(dev, u64::from(ROWS * c.vocab) * 4).unwrap();
+        let rows = rows as usize;
+        let input = Buffer::alloc(dev, ((12 * rows + blocks + 8) * 4) as u64).unwrap();
+        let out = Buffer::alloc(dev, (rows * c.vocab as usize * 4) as u64).unwrap();
         Run {
             k: Buffer::alloc(dev, kv).unwrap(),
             v: Buffer::alloc(dev, kv).unwrap(),
@@ -139,6 +154,7 @@ impl Run {
             out,
             slots,
             check: false,
+            prompts: 0,
             splits: 0,
             planes: None,
             shift: 0,
@@ -355,6 +371,11 @@ impl Run {
             attn_splits: self.splits,
             check: self.check,
             tree_mask: self.tree.as_ref().map(|_| t[10]),
+            prompt_chunks: self.prompts as u32,
+            prompt_rows: pre[pre.len() - self.prompts..]
+                .iter()
+                .map(|p| p.tokens.len() as u32)
+                .sum(),
         };
         let batch_state = StateBatch {
             slots: t[8],
@@ -1869,6 +1890,189 @@ fn late_folds_on_a_device() {
     let dev = check_device();
     let [at_end, late] = [false, true].map(|late| late_folds_run(&mut late_run(&path, &dev, late)));
     late_folds_agree(&at_end, &late, &path.display().to_string());
+}
+
+/// A check step that feeds a prompt chunk after its checks ([`StepBatch::prompt_chunks`],
+/// `LARCH_GUESS_IN_PROMPT=1`) leaves what its checks in one step and the chunk in the next leave: two
+/// folding checks beside a decode row, then a prompt's chunk, over two such steps (the second takes the
+/// first's late folds where it has the record's rows), then a decode step of all four, give the same
+/// logits at every row and the same state bytes in every slot, bit for bit, with late folds or folds at
+/// the end, chunks within and past the record's 96 rows (whose checks' part alone is recorded), and a
+/// row snapshot (a cut save) in the chunk.
+#[test]
+fn a_mixed_step_matches_its_checks_then_its_prompt() {
+    let path = model_file(Arch::Qwen35Moe, "mixed-steps");
+    let dev = Device::open(CPU).unwrap();
+    let (pa, pb, pc, pp) = (
+        tokens(10, 71),
+        tokens(7, 72),
+        tokens(8, 73),
+        tokens(320, 74),
+    );
+    let (ga, gb) = (tokens(8, 75), tokens(10, 76));
+    // (late folds, the chunk's rows, a row snapshot of the chunk, A's and B's check rows, A's and B's kept at
+    // each step); checks of one row alone do not fold.
+    let cases = [
+        (true, 20, None, (4, 5), (2, 3, 3, 2)),
+        (true, 100, Some(13), (4, 5), (4, 1, 1, 5)),
+        (false, 100, None, (4, 5), (1, 5, 4, 4)),
+        (false, 30, Some(29), (4, 5), (3, 3, 2, 1)),
+        (true, 150, Some(0), (4, 5), (4, 5, 4, 5)),
+        (true, 60, Some(7), (4, 5), (1, 1, 2, 3)),
+        (true, 120, Some(3), (1, 1), (1, 1, 1, 1)),
+        (true, 40, None, (4, 1), (3, 1, 4, 1)),
+    ];
+    for (late, len, snap, (ra, rb), (ka1, kb1, ka2, kb2)) in cases {
+        let what = format!(
+            "late {late}, {len} rows, snapshot {snap:?}, {ra} and {rb} rows, kept {ka1} {kb1} {ka2} {kb2}"
+        );
+        let [split, mixed] = [false, true].map(|mixed| {
+            let mut run = Run::wide(&path, &dev, 5, 192);
+            run.model.set_check_fold(true);
+            run.model.set_late_folds(late);
+            run.model
+                .alloc_checks(&run.s, Transformer::CHECK_SLOTS)
+                .unwrap();
+            assert!(
+                run.model.mixed_checks(),
+                "{what}: the CPU takes mixed steps"
+            );
+            run.sequence(0, &pa, 10);
+            run.sequence(1, &pb, 7);
+            run.sequence(2, &pc[..5], 5);
+            run.sequence(3, &pp[..6], 6);
+            let (mut a, mut b, mut p) = (10, 7, 6);
+            let mut logits = Vec::new();
+            for (i, (ka, kb)) in [(ka1, kb1), (ka2, kb2)].into_iter().enumerate() {
+                let (ga, gb) = (&ga[4 * i..4 * i + ra], &gb[5 * i..5 * i + rb]);
+                let chunk = Part::prefill(3, p as i32, &pp[p..p + len]);
+                run.model.begin_check(&run.s, 0, ra as u32).unwrap();
+                run.model.begin_check(&run.s, 1, rb as u32).unwrap();
+                let c = 5 + i;
+                let mut parts = vec![
+                    Part::decode(2, c as i32, pc[c]),
+                    Part::prefill(0, a, ga),
+                    Part::prefill(1, b, gb),
+                ];
+                run.check = true;
+                if mixed {
+                    if let Some(row) = snap {
+                        run.model.snapshot_row(3, row, 4).unwrap();
+                    }
+                    parts.push(chunk);
+                    run.prompts = 1;
+                    logits.extend(run.step(&parts));
+                    run.prompts = 0;
+                    run.check = false;
+                    run.model.end_check(&run.s, 0, ka).unwrap();
+                    run.model.end_check(&run.s, 1, kb).unwrap();
+                    run.model.settle_checks(&run.s).unwrap();
+                } else {
+                    logits.extend(run.step(&parts));
+                    run.check = false;
+                    run.model.end_check(&run.s, 0, ka).unwrap();
+                    run.model.end_check(&run.s, 1, kb).unwrap();
+                    run.model.settle_checks(&run.s).unwrap();
+                    // The chunk's rows one decode step each, row-invariant on the CPU as the exact checks' kernels
+                    // are; a snapshot of a row is a copy of the state after it.
+                    for (t, &tok) in chunk.tokens.iter().enumerate() {
+                        logits.extend(run.step(&[Part::decode(3, p as i32 + t as i32, tok)]));
+                        if snap == Some(t as u32) {
+                            run.model.copy_state(&run.s, 3, 4).unwrap();
+                        }
+                    }
+                }
+                (a, b, p) = (a + ka as i32, b + kb as i32, p + len);
+            }
+            logits.extend(run.step(&[
+                Part::decode(2, 7, pc[7]),
+                Part::decode(0, a, pa[0]),
+                Part::decode(1, b, pb[0]),
+                Part::decode(3, p as i32, pp[0]),
+            ]));
+            let states: Vec<Vec<u8>> = (0..5)
+                .map(|slot| run.model.state_bytes(&run.s, slot).unwrap())
+                .collect();
+            (logits, states)
+        });
+        same(&split.0, &mixed.0, &what);
+        for (slot, (x, y)) in split.1.iter().zip(&mixed.1).enumerate() {
+            assert!(x == y, "{what}: slot {slot}'s state differs");
+        }
+    }
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// A check step's prompt chunks need a load that takes them (a folding load's; `Unsupported` from one
+/// whose checks snapshot into spares) and come after its checks, none of them a check and none past its
+/// rows (`InvalidArg`), and a row snapshot in such a step names a prompt chunk's row; each refusal moves
+/// no state.
+#[test]
+fn a_mixed_step_refuses_what_it_cannot_route() {
+    let path = model_file(Arch::Qwen35Moe, "mixed-refused");
+    let dev = Device::open(CPU).unwrap();
+    let (pa, pp, g) = (tokens(10, 81), tokens(40, 82), tokens(4, 83));
+    for on in [false, true] {
+        let mut run = Run::new(&path, &dev, 3);
+        if !on {
+            run = run.unfolded();
+        }
+        assert_eq!(run.model.mixed_checks(), on);
+        run.sequence(0, &pa, 10);
+        run.sequence(1, &pp[..6], 6);
+        let before: Vec<Vec<u8>> = (0..3)
+            .map(|slot| run.model.state_bytes(&run.s, slot).unwrap())
+            .collect();
+        run.check = true;
+        // (the refusal, the step's prompt chunks, its parts, a row snapshot before it)
+        type Try = (KError, usize, Vec<Part>, Option<(u32, u32, u32)>);
+        let mut tries: Vec<Try> = vec![
+            // The check among the prompt chunks.
+            (
+                KError::InvalidArg,
+                1,
+                vec![Part::prefill(1, 6, &pp[6..20]), Part::prefill(0, 10, &g)],
+                None,
+            ),
+            // Every chunk a prompt chunk.
+            (
+                KError::InvalidArg,
+                2,
+                vec![Part::prefill(0, 10, &g), Part::prefill(1, 6, &pp[6..20])],
+                None,
+            ),
+            // A row snapshot of the check.
+            (
+                KError::InvalidArg,
+                1,
+                vec![Part::prefill(0, 10, &g), Part::prefill(1, 6, &pp[6..20])],
+                Some((0, 1, 2)),
+            ),
+        ];
+        if !on {
+            // Off, a step the load would route is refused as such; the layout's own checks come first.
+            tries.retain(|t| t.1 == 2);
+            let fine = vec![Part::prefill(0, 10, &g), Part::prefill(1, 6, &pp[6..20])];
+            tries.push((KError::Unsupported, 1, fine, None));
+        }
+        for (i, (want, prompts, parts, snap)) in tries.into_iter().enumerate() {
+            run.model.begin_check(&run.s, 0, 4).unwrap();
+            if let Some((slot, row, into)) = snap {
+                run.model.snapshot_row(slot, row, into).unwrap();
+            }
+            run.prompts = prompts;
+            let r = run.step_with(&parts, true);
+            run.prompts = 0;
+            assert_eq!(r.err(), Some(want), "{on} {i}");
+            assert_eq!(run.model.end_check(&run.s, 0, 1), Err(KError::InvalidArg));
+        }
+        run.check = false;
+        for (slot, b) in before.iter().enumerate() {
+            let now = run.model.state_bytes(&run.s, slot as u32).unwrap();
+            assert!(&now == b, "{on}: slot {slot} moved");
+        }
+    }
+    std::fs::remove_file(&path).unwrap();
 }
 
 /// A late-folding step that fails after its routing took a check's fold (here at its embedding, an

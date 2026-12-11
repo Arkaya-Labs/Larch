@@ -391,6 +391,12 @@ pub(super) struct States {
     /// settle or routed step puts them back first in `folds` ([`States::untake`]), so no kept row
     /// is lost.
     taken: std::cell::RefCell<Vec<Fold>>,
+    /// Check steps may feed prompt chunks after their checks ([`Model::mixed_checks`]): a folding load's.
+    mixed: bool,
+    /// A routed check step's prompt chunks ([`StepBatch::prompt_chunks`]): its sequences and rows before
+    /// them, the checks' part, which the layers record and route as a check step's; the chunks after
+    /// it take a prompt step's ops. None for any other step.
+    split: Option<(usize, i64)>,
 }
 
 /// A folding check's kept branch, to run again from the record ([`Transformer::fold_rows`]): its
@@ -576,6 +582,19 @@ impl Replay {
     fn arg(&self, h: &Hybrid, i: i64) -> u64 {
         Self::args_at(h, self.rows) + DType::I32.bytes(i as u64)
     }
+}
+
+/// Rows `from..from + n` of each of `ts`.
+fn row_views<'t, const N: usize>(
+    ts: [&Tensor<'t>; N],
+    from: i64,
+    n: i64,
+) -> Result<[Tensor<'t>; N], KError> {
+    let mut out = [None; N];
+    for (o, t) in out.iter_mut().zip(ts) {
+        *o = Some(t.rows(from, n)?);
+    }
+    Ok(out.map(|t| t.expect("every view set")))
 }
 
 /// The state buffers of `st` as the Gated DeltaNet ops of `h` take them.
@@ -837,7 +856,7 @@ impl Transformer {
         };
         self.alloc_slots(s, slots, if fold { 0 } else { spares }, record)?;
         if let Some(st) = &mut self.states {
-            (st.fold, st.late) = (fold, late);
+            (st.fold, st.late, st.mixed) = (fold, late, fold);
         }
         Ok(())
     }
@@ -861,6 +880,12 @@ impl Transformer {
     /// the backend has the fold ops. From the next `alloc_checks`.
     pub fn set_late_folds(&mut self, on: bool) {
         self.late_folds = on;
+    }
+
+    /// [`Model::mixed_checks`]: a folding load's check steps may feed prompt chunks after their
+    /// checks; the engine plans them only with `LARCH_GUESS_IN_PROMPT=1`.
+    pub(super) fn mixed_check_steps(&self) -> bool {
+        self.states.as_ref().is_some_and(|st| st.mixed)
     }
 
     /// The tree ops on no rows, which write nothing: `Unsupported` from a backend without them.
@@ -974,6 +999,8 @@ impl Transformer {
             half: 0,
             pending: None,
             taken: Default::default(),
+            mixed: false,
+            split: None,
         };
         self.states = Some(st);
         for slot in 0..slots {
@@ -1650,7 +1677,13 @@ impl Transformer {
     /// reads the step's slots and lengths back (one sync), then [`Transformer::route_rows`].
     /// Nothing otherwise. Under a capture of a guessing load nothing runs here (a capture cannot
     /// download): the layers read the table, which [`Model::route_table`] writes before each replay.
-    pub(super) fn route_state(&mut self, s: &Stream, b: &StateBatch) -> Result<(), KError> {
+    /// A check step's last `prompts` sequences are prompt chunks ([`StepBatch::prompt_chunks`]).
+    pub(super) fn route_state(
+        &mut self,
+        s: &Stream,
+        b: &StateBatch,
+        prompts: u32,
+    ) -> Result<(), KError> {
         // A step that failed before its layers ran its folds left them taken.
         if let Some(st) = &self.states {
             st.untake();
@@ -1664,13 +1697,13 @@ impl Transformer {
         let Some(st) = &mut self.states else {
             return Ok(());
         };
-        (st.step, st.folding, st.pending) = (None, false, None);
+        (st.step, st.folding, st.pending, st.split) = (None, false, None, None);
         if late {
             st.half ^= 1;
         }
         if s.capturing() {
             // A capture's table is written before each replay, from no request's rows.
-            if !std::mem::take(&mut st.row_snaps).is_empty() {
+            if !std::mem::take(&mut st.row_snaps).is_empty() || prompts > 0 {
                 return Err(KError::InvalidArg);
             }
             // A folding check's capture takes the tree ops, which read the tables
@@ -1684,7 +1717,7 @@ impl Transformer {
             return Ok(());
         }
         let moved = st.map.iter().enumerate().any(|(l, &p)| p as usize != l);
-        if st.checks.is_empty() && !moved && st.row_snaps.is_empty() {
+        if st.checks.is_empty() && !moved && st.row_snaps.is_empty() && prompts == 0 {
             // Nothing to route: the folds run before the step.
             return self.settle(s);
         }
@@ -1695,7 +1728,7 @@ impl Transformer {
         let (mut slots, mut lens) = (vec![0i32; n as usize], vec![0i32; n as usize]);
         s.download(b.slots.buffer(), b.slots.offset(), &mut slots)?;
         s.download(b.q_lens.buffer(), b.q_lens.offset(), &mut lens)?;
-        self.route_rows(s, slots, &lens, false)
+        self.route_rows(s, slots, &lens, false, prompts as usize)
     }
 
     /// Writes each sequence's physical slot, each check's first-row snapshot and, for a moved slot
@@ -1704,13 +1737,16 @@ impl Transformer {
     /// reads them whatever the step is, and a step before it may have left some. Folding
     /// ([`States::fold`]), a step with a check of more than one row writes each row's parent and
     /// each sequence's kept row instead (none for such a check, the last for the others), as
-    /// `force` does for any step.
+    /// `force` does for any step. A check step's last `prompts` sequences are prompt chunks
+    /// ([`StepBatch::prompt_chunks`], a load with [`States::mixed`]): no check among them, and only the
+    /// rows before them (the checks' part) need the record.
     pub(super) fn route_rows(
         &mut self,
         s: &Stream,
         mut slots: Vec<i32>,
         lens: &[i32],
         force: bool,
+        prompts: usize,
     ) -> Result<(), KError> {
         // Before a graph's launch ([`Model::route_table`]), as before an eager step; a late-folding
         // load's eager step routes its folds below, once the step is known to route.
@@ -1726,20 +1762,25 @@ impl Transformer {
             return Err(KError::InvalidArg);
         }
         let rows: i64 = lens.iter().map(|&l| i64::from(l)).sum();
+        // The checks' part: every sequence before the prompt chunks.
+        let seqs = slots.len().checked_sub(prompts).ok_or(KError::InvalidArg)?;
+        let checked: i64 = lens[..seqs].iter().map(|&l| i64::from(l)).sum();
         let ours = |c: &Check| {
             let at = slots.iter().position(|&s| s == c.slot as i32);
-            !c.ran && at.is_some_and(|i| lens[i] == c.rows as i32)
+            !c.ran && at.is_some_and(|i| i < seqs && lens[i] == c.rows as i32)
         };
+        let mixed = prompts == 0 || (st.mixed && !force && seqs > 0 && !st.checks.is_empty());
         let valid = slots.iter().all(|&s| s >= 0 && (s as u32) < st.slots)
             && lens.iter().all(|&l| l >= 0)
             && rows <= cap
+            && mixed
             && st.checks.iter().all(ours)
-            && (rows <= REPLAY_ROWS || st.checks.iter().all(|c| c.rows == 1));
+            && (checked <= REPLAY_ROWS || st.checks.iter().all(|c| c.rows == 1));
         if !valid {
             return Err(KError::InvalidArg);
         }
         // Row snapshots name a sequence of this step, a row of its chunk and a slot that lives
-        // home, outside the step's own slots; none in a step that checks.
+        // home, outside the step's own slots; in a step that checks, only a prompt chunk's.
         let row_snaps = std::mem::take(&mut st.row_snaps);
         let snap_ok = |&(slot, row, into): &(u32, u32, u32)| {
             let at = slots.iter().position(|&s| s == slot as i32);
@@ -1747,13 +1788,13 @@ impl Transformer {
                 && into < st.slots
                 && st.map[into as usize] == into
                 && !slots.contains(&(into as i32))
-                && st.checks.is_empty()
+                && (st.checks.is_empty() || at.is_some_and(|i| i >= seqs))
         };
         if !row_snaps.iter().all(snap_ok) {
             return Err(KError::InvalidArg);
         }
         // A late-folding check step runs the folds of the sequences it checks again itself; a step
-        // with row snapshots has no check, so it takes none (late_route) and routes unfolded.
+        // with row snapshots and no check takes none (late_route) and routes unfolded.
         let pending = match late {
             true => self.late_route(s, &slots, rows)?,
             false => Vec::new(),
@@ -1764,8 +1805,10 @@ impl Transformer {
         // Taken until the step's first Gated DeltaNet layer runs them (States::taken); none
         // unless the step folds.
         *st.taken.get_mut() = pending.clone();
-        if st.fold && row_snaps.is_empty() {
-            return Self::fold_route(s, st, &slots, lens, cap, force, pending);
+        st.split = (prompts > 0).then_some((seqs, checked));
+        if st.fold && (row_snaps.is_empty() || !st.checks.is_empty()) {
+            let route = (slots.as_slice(), lens, cap, force);
+            return Self::fold_route(s, st, route, &row_snaps, pending);
         }
         let mut snaps = vec![-1i32; rows as usize];
         let (mut first, mut snapped) = (0, false);
@@ -1840,14 +1883,13 @@ impl Transformer {
     /// check of more than one row folds, its route holding each row's parent and each sequence's
     /// kept row. Others route as they are. A late-folding step's `pending` folds (one a sequence at
     /// most, [`Transformer::late_route`]) add each sequence's count of pending rows and their rows in
-    /// the record's other half, its kept branch in order ([`States::pending`]).
+    /// the record's other half, its kept branch in order ([`States::pending`]). A check step's prompt
+    /// chunks take its `row_snaps` (route_rows checked they are theirs) into the snapshot table.
     fn fold_route(
         s: &Stream,
         st: &mut States,
-        slots: &[i32],
-        lens: &[i32],
-        cap: i64,
-        force: bool,
+        (slots, lens, cap, force): (&[i32], &[i32], i64, bool),
+        row_snaps: &[(u32, u32, u32)],
         mut pending: Vec<Fold>,
     ) -> Result<(), KError> {
         let folding = st.checks.iter().any(|c| c.rows > 1);
@@ -1899,7 +1941,19 @@ impl Transformer {
             s.upload(&st.route, at(4), &plens)?;
             s.upload(&st.route, at(5), &prows)?;
         }
-        (st.step, st.folding, st.pending) = (Some(false), folding, pend);
+        let snapped = !row_snaps.is_empty();
+        if snapped {
+            let mut snaps = vec![-1i32; parents.len()];
+            let mut first = 0usize;
+            for (&slot, &len) in slots.iter().zip(lens) {
+                for &(_, row, into) in row_snaps.iter().filter(|r| r.0 as i32 == slot) {
+                    snaps[first + row as usize] = into as i32;
+                }
+                first += len as usize;
+            }
+            s.upload(&st.route, at(1), &snaps)?;
+        }
+        (st.step, st.folding, st.pending) = (Some(snapped), folding, pend);
         Ok(())
     }
 
@@ -1974,6 +2028,26 @@ impl Transformer {
                 self.linear(s, w, None, h, o)?;
             }
         }
+        // A check step with prompt chunks past the record's rows records its checks' part alone, from
+        // the scratch its projections wrote: the check rows lead, so their record rows are their step
+        // rows and a check's `row0` holds.
+        // A part of more rows than the record has only checks of one row, which replay nothing.
+        let record = st
+            .split
+            .filter(|&(_, c)| rows > REPLAY_ROWS && c <= REPLAY_ROWS);
+        if let (Some(rec), Some((_, checked))) = (&st.replay, record) {
+            let to = rec.rows(hy, l.layer, base, checked)?;
+            for (from, to) in [&qkv, &alpha, &beta].into_iter().zip(&to) {
+                let bytes = from.row_bytes() * checked as u64;
+                s.copy(
+                    from.buffer(),
+                    from.offset(),
+                    to.buffer(),
+                    to.offset(),
+                    bytes,
+                )?;
+            }
+        }
         let gs = gdn_state(hy, st);
         let lens = &b.q_lens;
         let routed = self.state_route(st, b, rows)?;
@@ -2007,16 +2081,82 @@ impl Transformer {
             // This layer's fold ops run them from here: a failure past this point is the pass's.
             st.taken.borrow_mut().clear();
         }
-        if self.gdn_core(s, l, &gs, ins, &z, route, pend, &conv, &o, &gated, false)? {
+        // A folding check step's prompt chunks ([`States::split`]) run after its checks' tree ops, through a
+        // prompt step's ops on their rows, with their row snapshots.
+        let split = st.split.filter(|&(_, c)| c < rows && route.3.is_some());
+        let normed = match split {
+            None => self.gdn_core(s, l, &gs, ins, &z, route, pend, &conv, &o, &gated, false)?,
+            Some((seqs, checked)) => {
+                let (n, ps) = (rows - checked, route.0.shape()[0] - seqs as i64);
+                let all = [&qkv, &alpha, &beta, &z, &conv, &o, &gated];
+                let [cq, ca, cb, cz, cc, co, cg] = row_views(all, 0, checked)?;
+                let (cs, cl) = (route.0.rows(0, seqs as i64)?, route.1.rows(0, seqs as i64)?);
+                let (parents, keeps) = route.3.ok_or(KError::InvalidArg)?;
+                let tree = (&parents.rows(0, checked)?, &keeps.rows(0, seqs as i64)?);
+                let pend = match pend {
+                    Some(p) => Some(Pending {
+                        lens: &p.lens.rows(0, seqs as i64)?,
+                        ..*p
+                    }),
+                    None => None,
+                };
+                let check = (&cs, &cl, None, Some(tree));
+                let ins = [&cq, &ca, &cb];
+                let normed = self.gdn_core(
+                    s,
+                    l,
+                    &gs,
+                    ins,
+                    &cz,
+                    check,
+                    pend.as_ref(),
+                    &cc,
+                    &co,
+                    &cg,
+                    false,
+                )?;
+                if normed {
+                    // The tree ops never fuse the gated norm.
+                    return Err(KError::InvalidArg);
+                }
+                let [pq, pa, pb, pz, pc, po, pg] = row_views(all, checked, n)?;
+                let (sl, ln) = (
+                    route.0.rows(seqs as i64, ps)?,
+                    route.1.rows(seqs as i64, ps)?,
+                );
+                let snaps = route.2.map(|t| t.rows(checked, n)).transpose()?;
+                let prompt = (&sl, &ln, snaps.as_ref(), None);
+                let ins = [&pq, &pa, &pb];
+                if self.gdn_core(s, l, &gs, ins, &pz, prompt, None, &pc, &po, &pg, false)? {
+                    // The prompt chunks' gated norm is done: the checks' rows take theirs alone.
+                    self.gated_norm(s, l, &co, &cz, &cg)?;
+                    return self.gdn_out(s, l, &gated, out, resid);
+                }
+                false
+            }
+        };
+        if normed {
             return self.gdn_out(s, l, &gated, out, resid);
         }
-        // llama.cpp's build_norm_gated: RMS norm per v head, times silu(z); Qwen 4's sigmoid(z).
-        ops::qk_norm(s, &o, &self.t(l.norm)?, eps)?;
-        match self.cfg.arch {
-            Arch::Qwen4 => ops::sigmoid_mul(s, &flat(&o)?, &z, &gated)?,
-            _ => ops::silu_mul(s, &z, &flat(&o)?, &gated)?,
-        }
+        self.gated_norm(s, l, &o, &z, &gated)?;
         self.gdn_out(s, l, &gated, out, resid)
+    }
+
+    /// llama.cpp's build_norm_gated of the delta rule's output `o` into `gated`: RMS norm per v head, times
+    /// silu(z); Qwen 4's sigmoid(z).
+    fn gated_norm(
+        &self,
+        s: &Stream,
+        l: &Gdn,
+        o: &Tensor,
+        z: &Tensor,
+        gated: &Tensor,
+    ) -> Result<(), KError> {
+        ops::qk_norm(s, o, &self.t(l.norm)?, self.cfg.rms_eps)?;
+        match self.cfg.arch {
+            Arch::Qwen4 => ops::sigmoid_mul(s, &flat(o)?, z, gated),
+            _ => ops::silu_mul(s, z, &flat(o)?, gated),
+        }
     }
 
     /// The step's routed physical slots and snapshot table, and a folding step's parents and kept
@@ -2446,7 +2586,8 @@ mod tests {
         let (_dev, s, mut m) = fixture_folding("fold-route", true);
         m.tree_check_begin(0, 4, vec![-1, 0, 0, 1]).unwrap();
         m.check_begin(2, 1).unwrap();
-        m.route_rows(&s, vec![1, 0, 2], &[1, 4, 1], false).unwrap();
+        m.route_rows(&s, vec![1, 0, 2], &[1, 4, 1], false, 0)
+            .unwrap();
         let st = m.states.as_ref().unwrap();
         assert_eq!((st.step, st.folding), (Some(false), true));
         assert_eq!(table(&m, &s, 0, 3), [1, 0, 2]);
@@ -2464,7 +2605,7 @@ mod tests {
         }
         m.check_end_path(&s, 0, &[0, 1, 3]).unwrap();
         assert!(m.states.as_ref().unwrap().checks.is_empty());
-        m.route_rows(&s, vec![0, 1], &[2, 1], true).unwrap();
+        m.route_rows(&s, vec![0, 1], &[2, 1], true, 0).unwrap();
         assert!(!m.states.as_ref().unwrap().folding);
         assert_eq!(table(&m, &s, 2, 3), [-1, 0, -1]);
         assert_eq!(table(&m, &s, 3, 2), [1, 0]);
@@ -2479,20 +2620,20 @@ mod tests {
             let (_dev, s, mut m) = fixture_folding(if fold { "rs-fold" } else { "rs" }, fold);
             assert!(m.row_snapshots());
             m.snapshot_row(1, 2, 3).unwrap();
-            m.route_rows(&s, vec![0, 1], &[1, 5], false).unwrap();
+            m.route_rows(&s, vec![0, 1], &[1, 5], false, 0).unwrap();
             let st = m.states.as_ref().unwrap();
             assert_eq!((st.step, st.folding), (Some(true), false), "{fold}");
             assert!(st.row_snaps.is_empty());
             assert_eq!(table(&m, &s, 1, 6), [-1, -1, -1, 3, -1, -1], "{fold}");
             for (slot, row, into) in [(1, 5, 3), (2, 0, 3), (1, 0, 0)] {
                 m.snapshot_row(slot, row, into).unwrap();
-                let r = m.route_rows(&s, vec![0, 1], &[1, 5], false);
+                let r = m.route_rows(&s, vec![0, 1], &[1, 5], false, 0);
                 assert_eq!(r, Err(KError::InvalidArg), "{fold} {slot} {row} {into}");
             }
             assert_eq!(m.snapshot_row(1, 0, 1), Err(KError::InvalidArg));
             m.check_begin(0, 1).unwrap();
             m.snapshot_row(1, 0, 3).unwrap();
-            let r = m.route_rows(&s, vec![0, 1], &[1, 5], false);
+            let r = m.route_rows(&s, vec![0, 1], &[1, 5], false, 0);
             assert_eq!(r, Err(KError::InvalidArg), "beside a check");
         }
     }
@@ -2509,7 +2650,7 @@ mod tests {
     );
 
     fn route(m: &mut Transformer, s: &Stream, slots: &[i32], lens: &[i32], force: bool) -> Routed {
-        m.route_rows(s, slots.to_vec(), lens, force).unwrap();
+        m.route_rows(s, slots.to_vec(), lens, force, 0).unwrap();
         let st = m.states.as_ref().unwrap();
         let (mut table, mut snaps) = (
             vec![0i32; slots.len()],
@@ -2526,7 +2667,7 @@ mod tests {
     /// spare that holds it.
     fn rewind(m: &mut Transformer, s: &Stream, slot: u32, rows: u32) {
         m.check_begin(slot, rows).unwrap();
-        m.route_rows(s, vec![slot as i32], &[rows as i32], true)
+        m.route_rows(s, vec![slot as i32], &[rows as i32], true, 0)
             .unwrap();
         m.check_end(s, slot, 1).unwrap();
     }
@@ -2769,12 +2910,15 @@ mod tests {
     fn route_rows_refuses_what_route_state_does() {
         let (m_dev, s, mut m) = fixture("route-bad");
         let bad = KError::InvalidArg;
-        assert_eq!(m.route_rows(&s, vec![0], &[1, 1], true), Err(bad));
-        assert_eq!(m.route_rows(&s, vec![SLOTS as i32], &[1], true), Err(bad));
-        assert_eq!(m.route_rows(&s, vec![0], &[-1], true), Err(bad));
+        assert_eq!(m.route_rows(&s, vec![0], &[1, 1], true, 0), Err(bad));
+        assert_eq!(
+            m.route_rows(&s, vec![SLOTS as i32], &[1], true, 0),
+            Err(bad)
+        );
+        assert_eq!(m.route_rows(&s, vec![0], &[-1], true, 0), Err(bad));
         m.check_begin(0, 3).unwrap();
         assert_eq!(
-            m.route_rows(&s, vec![0], &[2], true),
+            m.route_rows(&s, vec![0], &[2], true, 0),
             Err(bad),
             "not the check's rows"
         );

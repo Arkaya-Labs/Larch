@@ -417,6 +417,8 @@ impl MtpDrafter {
             attn_splits: 0,
             check: false,
             tree_mask: None,
+            prompt_chunks: 0,
+            prompt_rows: 0,
         };
         let (d, hc) = (self.d, self.w / self.d);
         let cat = Tensor::new(&self.cat, 0, DType::F16, &[k * hc, 2 * d])?;
@@ -492,6 +494,8 @@ impl MtpDrafter {
                 attn_splits: 0,
                 check: false,
                 tree_mask: None,
+                prompt_chunks: 0,
+                prompt_rows: 0,
             };
             t.nextn_block(s, &b, &pool, &cat, &iota, i as u64)?;
             t.nextn_head(s, &logits, &iota)?;

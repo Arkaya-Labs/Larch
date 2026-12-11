@@ -4804,6 +4804,10 @@ impl Model for Transformer {
         self.states.as_ref().is_some_and(qwen35::States::folds)
     }
 
+    fn mixed_checks(&self) -> bool {
+        self.mixed_check_steps()
+    }
+
     fn begin_tree_check(&mut self, s: &Stream, slot: u32, parents: &[i32]) -> Result<(), KError> {
         let rows = u32::try_from(parents.len()).map_err(|_| KError::InvalidArg)?;
         self.settle_step(s)?;
@@ -4819,7 +4823,7 @@ impl Model for Transformer {
     }
 
     fn route_table(&mut self, s: &Stream, slots: &[i32], lens: &[i32]) -> Result<(), KError> {
-        self.route_rows(s, slots.to_vec(), lens, true)
+        self.route_rows(s, slots.to_vec(), lens, true, 0)
     }
 
     fn forward_state(
@@ -5372,37 +5376,48 @@ impl Transformer {
                     &ar,
                 )?;
             }
-            if np > 0 && (b.check || b.tree_mask.is_some()) {
+            // A check step's prompt chunks ([`StepBatch::prompt_chunks`]) attend as a prompt step's,
+            // after its checks' spans.
+            let chunks = b.prefill_q_len.shape()[0];
+            let (pc, pr) = (i64::from(b.prompt_chunks), i64::from(b.prompt_rows));
+            let (cc, cr) = (chunks - pc, np - pr);
+            if cr > 0 && (b.check || b.tree_mask.is_some()) {
                 // Causal or tree spans: with exact checks at decode's splits, each row as
                 // attn_decode of that row alone over its branch; else at splits 0, where a backend
                 // may read a span's K and V once for all its rows.
-                let table = b.block_table.rows(nd, b.prefill_q_len.shape()[0])?;
-                let (qr, ar) = (q.rows(nd, np)?, attn.rows(nd, np)?);
+                let table = b.block_table.rows(nd, cc)?;
+                let (qr, ar) = (q.rows(nd, cr)?, attn.rows(nd, cr)?);
+                let mask = b.tree_mask.map(|m| m.rows(0, cr)).transpose()?;
                 ops::attn(
                     s,
                     &qr,
                     kv,
                     layer,
                     &table,
-                    &b.prefill_q_start,
-                    &b.prefill_q_len,
-                    b.tree_mask.as_ref(),
+                    &b.prefill_q_start.rows(0, cc)?,
+                    &b.prefill_q_len.rows(0, cc)?,
+                    mask.as_ref(),
                     0,
                     self.span_splits(b),
                     *scale,
                     &ar,
                 )?;
-            } else if np > 0 {
-                let table = b.block_table.rows(nd, b.prefill_q_len.shape()[0])?;
-                let (qr, ar) = (q.rows(nd, np)?, attn.rows(nd, np)?);
+            }
+            let prompt = match b.check || b.tree_mask.is_some() {
+                true => (pr > 0).then_some((cc, nd + cr, pc, pr)),
+                false => (np > 0).then_some((0, nd, chunks, np)),
+            };
+            if let Some((first, row, n, rows)) = prompt {
+                let table = b.block_table.rows(nd + first, n)?;
+                let (qr, ar) = (q.rows(row, rows)?, attn.rows(row, rows)?);
                 ops::attn_prefill(
                     s,
                     &qr,
                     kv,
                     layer,
                     &table,
-                    &b.prefill_q_start,
-                    &b.prefill_q_len,
+                    &b.prefill_q_start.rows(first, n)?,
+                    &b.prefill_q_len.rows(first, n)?,
                     *scale,
                     &ar,
                 )?;
@@ -5451,23 +5466,27 @@ impl Transformer {
             Mixer::Attn(a) => Some(a.kv_layer),
             Mixer::Gdn(_) => None,
         });
-        if let Some(layer) = attn.filter(|_| np > 0) {
+        // The check chunks only: a step's prompt chunks take the prompt kernels.
+        let cc = b.prefill_q_len.shape()[0] - i64::from(b.prompt_chunks);
+        let cr = np - i64::from(b.prompt_rows);
+        if let Some(layer) = attn.filter(|_| cr > 0) {
             let q = Tensor::new(&self.sc.q, 0, DType::F16, &qs)?;
             let out = Tensor::new(&self.sc.attn, 0, DType::F16, &qs)?;
-            let table = b.block_table.rows(nd, b.prefill_q_len.shape()[0])?;
+            let table = b.block_table.rows(nd, cc)?;
+            let mask = b.tree_mask.map(|m| m.rows(0, cr)).transpose()?;
             ops::attn(
                 s,
-                &q.rows(nd, np)?,
+                &q.rows(nd, cr)?,
                 kv,
                 layer,
                 &table,
-                &b.prefill_q_start,
-                &b.prefill_q_len,
-                b.tree_mask.as_ref(),
+                &b.prefill_q_start.rows(0, cc)?,
+                &b.prefill_q_len.rows(0, cc)?,
+                mask.as_ref(),
                 0,
                 self.span_splits(b),
                 1.0,
-                &out.rows(nd, np)?,
+                &out.rows(nd, cr)?,
             )?;
         }
         let h = Tensor::new(&self.sc.h, 0, DType::F16, &[1, c.d_model as i64])?;
@@ -5711,6 +5730,22 @@ impl Transformer {
         if taps.is_some_and(|t| !t.layers.is_empty()) && self.q4.is_some() {
             return Err(KError::Unsupported);
         }
+        // A check step's prompt chunks follow at least one check chunk, on a model that takes them, eagerly.
+        if b.prompt_chunks > 0 || b.prompt_rows > 0 {
+            let chunks = i64::from(b.prompt_chunks);
+            let ok = b.check
+                && b.prompt_chunks > 0
+                && chunks < b.prefill_q_len.shape()[0]
+                && i64::from(b.prompt_rows) >= chunks
+                && i64::from(b.prompt_rows) < np
+                && !s.capturing();
+            if !ok {
+                return Err(KError::InvalidArg);
+            }
+            if !self.mixed_check_steps() {
+                return Err(KError::Unsupported);
+            }
+        }
         let taps = taps.map(|t| t.blocks(c).map(|out| (t, out))).transpose()?;
         self.check.set(b.check && self.exact_checks);
         // A capture would keep the probe's ops; second-hit admission runs it eagerly first.
@@ -5736,8 +5771,8 @@ impl Transformer {
         {
             p.borrow_mut().begin(s, i64::from(b.prefill_rows))?;
         }
-        if let Some(b) = state {
-            self.route_state(s, b)?;
+        if let Some(st) = state {
+            self.route_state(s, st, b.prompt_chunks)?;
         }
         let c = &self.cfg;
         let (d, eps) = (c.d_model as i64, c.rms_eps);
@@ -7343,6 +7378,8 @@ mod tests {
             attn_splits: 0,
             check: false,
             tree_mask: None,
+            prompt_chunks: 0,
+            prompt_rows: 0,
         };
         let kv_bytes = u64::from(tiny::LAYERS) * 4 * 16 * tiny::KV_HEADS * tiny::HEAD_DIM * 2;
         let (k, v) = (
@@ -7401,6 +7438,8 @@ mod tests {
             attn_splits: 0,
             check: false,
             tree_mask: None,
+            prompt_chunks: 0,
+            prompt_rows: 0,
         };
         let n = ints[7].0.len();
         let out = Buffer::alloc(dev, (n * tiny::VOCAB as usize * 4) as u64)?;

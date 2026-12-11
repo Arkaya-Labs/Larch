@@ -187,6 +187,8 @@ impl Run {
             attn_splits: 0,
             check: false,
             tree_mask: None,
+            prompt_chunks: 0,
+            prompt_rows: 0,
         };
         let state = StateBatch {
             slots: t[8],

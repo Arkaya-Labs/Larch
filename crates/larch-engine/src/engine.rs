@@ -6888,6 +6888,8 @@ impl Engine {
                 )?),
                 false => None,
             },
+            prompt_chunks: 0,
+            prompt_rows: 0,
         };
         let mc = loaded.model.config();
         let (vocab, d_model) = (mc.vocab, mc.d_model as usize);

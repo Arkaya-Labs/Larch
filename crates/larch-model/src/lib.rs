@@ -109,6 +109,13 @@ pub struct StepBatch<'a> {
     /// tree is at most 32 rows, and a recurrent model takes one only as a tree check
     /// ([`Model::begin_tree_check`]).
     pub tree_mask: Option<Tensor<'a>>,
+    /// A check step ([`StepBatch::check`]) that also feeds prompts: its last `prompt_chunks` prefill
+    /// chunks, its last `prompt_rows` rows, are prompt chunks after its check chunks. They attend and
+    /// recur as a prompt step's chunks do, while every other op runs once over all the step's rows, so
+    /// a prompt's chunk and the running chats' checks share one read of the weights. Only a model with
+    /// [`Model::mixed_checks`] takes one (else `Unsupported`); 0 and 0 for every other step.
+    pub prompt_chunks: u32,
+    pub prompt_rows: u32,
 }
 
 /// The recurrent layers' view of one step (Qwen 3.5's Gated DeltaNet), whose state lives in slots
@@ -440,6 +447,12 @@ pub trait Model: Send {
 
     /// Whether [`Model::begin_tree_check`] takes draft trees, not chains alone.
     fn tree_checks(&self) -> bool {
+        false
+    }
+
+    /// Whether a check step may also feed prompt chunks after its checks
+    /// ([`StepBatch::prompt_chunks`]); false for a model that refuses them.
+    fn mixed_checks(&self) -> bool {
         false
     }
 
