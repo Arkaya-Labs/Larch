@@ -1255,17 +1255,19 @@ pub(crate) fn chained(conf: &[f32], scale: f64, k: usize) -> f64 {
         .sum::<f64>()
 }
 
-/// LARCH_COST_SLOPE=1: a step's guessed rows are priced along the line through each measured
+/// LARCH_COST_SLOPE: a step's guessed rows are priced along the line through each measured
 /// bucket's mean rows and mean time ([`Costs::estimate`]), not at their bucket's mean, so a row
-/// added inside a bucket costs what the neighbouring buckets say a row costs. With flat buckets a
-/// row inside 17-32 or past 32 looks free, so the pool fills each bucket to its top: at 16
-/// conversations on the 24 GB M5, 7 guesses (up to 56 rows at 8 chats) lost 3.2% to 4 and 4 lost
-/// 1.5% to 3 (SE2, GU1, 11 Dec), though tokens kept a row barely moved (0.542 at 4, 0.536 at 7,
-/// SE2): whether free rows cost that is the Mac A/B's to show. Unset: flat buckets.
-// ponytail: off until a Mac A/B at 1, 4 and 16 chats with LARCH_DRAFTER_GUESSES unset (7).
+/// added inside a bucket costs what the neighbouring buckets say a row costs, and a row past the
+/// last measured bucket what its last segment's slope says. On by default on a Mac
+/// (LARCH_COST_SLOPE=0 prices flat buckets): at 16 conversations on 8 seats with 7 guesses (24 GB
+/// M5, q36, 11 Dec, NX2) it ran 171.01 tok/s against 166.00 (+3.0%, ahead in both halves), its
+/// checks 23.2 to 23.7 rows against 21.6 to 22.0 at the same tokens kept a row (0.63 to 0.65), so
+/// about 1,220 check steps a run against 1,256. At 1 chat it ran 79.69 against 79.61 with flat
+/// buckets, both at 7 guesses, where a cap of 3 guesses ran 74.10. Elsewhere flat buckets stay
+/// until a run there weighs it.
 pub(crate) fn cost_slope() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARCH_COST_SLOPE").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var("LARCH_COST_SLOPE").map_or(crate::MAC, |v| v != "0"))
 }
 
 /// Measured step time by (decode rows, guessed rows) bucket, an exponential average over the
