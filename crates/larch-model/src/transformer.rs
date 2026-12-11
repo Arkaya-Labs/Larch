@@ -4772,6 +4772,10 @@ impl Model for Transformer {
         self.read_state(s, slot, out)
     }
 
+    fn queue_state(&self, s: &Stream, slot: u32, into: &Buffer) -> Result<(), KError> {
+        Transformer::queue_state(self, s, slot, into)
+    }
+
     fn load_state(&mut self, s: &Stream, slot: u32, bytes: &[u8]) -> Result<(), KError> {
         self.set_state_bytes(s, slot, bytes)
     }

@@ -3059,10 +3059,14 @@ impl Scheduler {
     /// At 8 agents there, the spill budget alone (a quarter of the memory free at load) kept 63 of
     /// 82, and 15 of the 19 left out read their history again.
     pub(crate) fn keep_cut(&mut self, id: u64, n: usize, state: Vec<u8>) {
+        // A copy queued a step before (LARCH_STATE_ASYNC_SAVE=1) finds its request gone, or
+        // holding no KV that far (a preempt): it goes.
         let Some(r) = self.reqs.get(&id) else {
             return;
         };
-        let block = r.seq.blocks[n / BLOCK_TOKENS - 1];
+        let Some(&block) = r.seq.blocks.get(n / BLOCK_TOKENS - 1) else {
+            return;
+        };
         let hosts: usize = (self.parked.values().filter_map(|p| p.host.as_ref()))
             .map(|h| h.len().max(self.state_size))
             .sum();

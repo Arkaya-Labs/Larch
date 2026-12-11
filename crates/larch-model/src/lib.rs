@@ -38,7 +38,7 @@ pub use transformer::{
     Placement, QsaPages, RouteCase, StoreStats, Transformer, checks_fold,
 };
 
-use larch_kernels::{Backend, DType, KError, KvPool, Stream, Tensor};
+use larch_kernels::{Backend, Buffer, DType, KError, KvPool, Stream, Tensor};
 
 /// Whether a check step on `backend` computes every row bit-identically to a one-row decode
 /// ([`StepBatch::check`]), so a guessing load's output is its output without guesses. Off on Metal,
@@ -377,6 +377,17 @@ pub trait Model: Send {
     /// Writes `slot`'s state into `out` ([`Model::state_size`] bytes, else `InvalidArg`), for a
     /// reload to write back with [`Model::load_state`].
     fn save_state(&self, _s: &Stream, _slot: u32, _out: &mut [u8]) -> Result<(), KError> {
+        Err(KError::Unsupported)
+    }
+
+    /// [`Model::save_state`] without its wait: queues copies of `slot`'s state into bytes
+    /// `0..state_size` of `into`, link memory ([`Buffer::alloc_link`]), in stream order, and
+    /// returns. The bytes are there once the work queued so far is done, for the caller to read on
+    /// the link's host side; work queued after the copies may change the slot meanwhile.
+    /// `Unsupported` where the model or the backend copies no state on the device (the caller
+    /// saves it with [`Model::save_state`]); `InvalidArg` as [`Model::save_state`]'s, or for
+    /// `into` short of [`Model::state_size`] bytes.
+    fn queue_state(&self, _s: &Stream, _slot: u32, _into: &Buffer) -> Result<(), KError> {
         Err(KError::Unsupported)
     }
 

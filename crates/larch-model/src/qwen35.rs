@@ -1226,7 +1226,7 @@ impl Transformer {
     /// into it on the device, then one wait. False, reading nothing, where the backend has no copy
     /// or no link memory; the caller reads it the old way.
     fn read_staged(&self, s: &Stream, p: u64, out: &mut [u8]) -> Result<bool, KError> {
-        let (Some(h), Some(st)) = (&self.hybrid, &self.states) else {
+        let Some(st) = &self.states else {
             return Err(KError::InvalidArg);
         };
         let mut stage = st.stage.borrow_mut();
@@ -1238,6 +1238,22 @@ impl Transformer {
             }
         }
         let (buf, link) = stage.as_ref().expect("made above");
+        match self.copy_out(s, p, buf, out.len() as u64) {
+            Err(KError::Unsupported) => return Ok(false),
+            r => r?,
+        }
+        s.sync()?;
+        link.read(0, out)?;
+        Ok(true)
+    }
+
+    /// Physical slot `p`'s state copied into `buf` from byte 0 on the device, in stream order, as
+    /// [`Self::read_state`] lays it out: each GDN layer's conv then ssm bytes, then the
+    /// per-layer-embedding state, `n` bytes in all ([`Self::state_size`]).
+    fn copy_out(&self, s: &Stream, p: u64, buf: &Buffer, n: u64) -> Result<(), KError> {
+        let (Some(h), Some(st)) = (&self.hybrid, &self.states) else {
+            return Err(KError::InvalidArg);
+        };
         let (conv, ssm) = h.slot_bytes();
         let pc = self.ple_slot_bytes();
         let mut copies = Vec::with_capacity(2 * h.gdn_layers() as usize + 1);
@@ -1248,18 +1264,30 @@ impl Transformer {
             copies.push((&st.ssm, at * ssm, o + conv, ssm));
         }
         if let Some(c) = &st.ple {
-            copies.push((c, p * pc, out.len() as u64 - pc, pc));
+            copies.push((c, p * pc, n - pc, pc));
         }
-        match copies
-            .iter()
-            .try_for_each(|&(b, from, to, n)| s.copy(b, from, buf, to, n))
-        {
-            Err(KError::Unsupported) => return Ok(false),
-            r => r?,
+        (copies.iter()).try_for_each(|&(b, from, to, n)| s.copy(b, from, buf, to, n))
+    }
+
+    /// [`Model::queue_state`]: [`Self::read_state`]'s device copies of `slot` into `into`, without
+    /// its wait or its read. `Unsupported` where the read copies nothing on the device
+    /// (LARCH_STATE_DEVICE_COPY=0, states in link memory with LARCH_STATE_LINK=1, a backend
+    /// without the copy); `InvalidArg` for no recurrent state, a slot out of range or `into` short
+    /// of [`Self::state_size`] bytes.
+    pub fn queue_state(&self, s: &Stream, slot: u32, into: &Buffer) -> Result<(), KError> {
+        self.settle(s)?;
+        let (Some(_), Some(st)) = (&self.hybrid, &self.states) else {
+            return Err(KError::InvalidArg);
+        };
+        let p = u64::from(*st.map.get(slot as usize).ok_or(KError::InvalidArg)?);
+        let n = self.state_size() as u64;
+        if into.bytes() < n {
+            return Err(KError::InvalidArg);
         }
-        s.sync()?;
-        link.read(0, out)?;
-        Ok(true)
+        if st.links.is_some() || !state_device_copy() {
+            return Err(KError::Unsupported);
+        }
+        self.copy_out(s, p, into, n)
     }
 
     /// Writes [`Self::state_bytes`]' bytes into `slot`, after the queued work: a reload carries a

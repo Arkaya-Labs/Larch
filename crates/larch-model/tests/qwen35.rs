@@ -1118,6 +1118,58 @@ fn a_state_reads_as_written() {
     }
 }
 
+/// A state queued into link memory ([`Model::queue_state`]) reads, once the stream syncs, as the
+/// saved one did when it was queued, though a step queued after it moved the slot, and as bytes
+/// written into a slot by uploads; a buffer short of the state or a slot out of range is refused.
+/// On the CPU reference and a Metal GPU where there is one.
+#[test]
+fn a_queued_state_reads_as_it_stood() {
+    let metal = Device::open(0)
+        .ok()
+        .filter(|d| d.props().unwrap().backend == larch_kernels::Backend::Metal);
+    for dev in [Some(Device::open(CPU).unwrap()), metal]
+        .into_iter()
+        .flatten()
+    {
+        let path = model_file(Arch::Qwen35Moe, "q35-state-queued");
+        let mut run = Run::new(&path, &dev, 2);
+        std::fs::remove_file(&path).unwrap();
+        let t = tokens(16, 4);
+        run.sequence(0, &t[..10], 10);
+        let n = run.model.state_size();
+        let saved = run.model.state_bytes(&run.s, 0).unwrap();
+        assert!(saved.iter().any(|&b| b != 0), "a run state is not all zero");
+        let (buf, link) = Buffer::alloc_link(&dev, n as u64).unwrap();
+        Model::queue_state(&run.model, &run.s, 0, &buf).unwrap();
+        // Queued after the copies: the slot moves on, the copies hold it as it stood.
+        run.step(&[Part::prefill(0, 10, &t[10..])]);
+        run.s.sync().unwrap();
+        let mut got = vec![0u8; n];
+        link.read(0, &mut got).unwrap();
+        assert!(got == saved, "the queued copy holds the state as queued");
+        assert!(
+            run.model.state_bytes(&run.s, 0).unwrap() != saved,
+            "the step moved the slot"
+        );
+        // Against bytes written another way (an upload a layer): every byte lands where it goes.
+        let written: Vec<u8> = (0..n).map(|i| (i % 251) as u8).collect();
+        run.model.set_state_bytes(&run.s, 1, &written).unwrap();
+        Model::queue_state(&run.model, &run.s, 1, &buf).unwrap();
+        run.s.sync().unwrap();
+        link.read(0, &mut got).unwrap();
+        assert!(got == written, "the queued copy holds the bytes written");
+        let (short, _) = Buffer::alloc_link(&dev, n as u64 - 1).unwrap();
+        assert_eq!(
+            run.model.queue_state(&run.s, 0, &short),
+            Err(KError::InvalidArg)
+        );
+        assert_eq!(
+            run.model.queue_state(&run.s, 2, &buf),
+            Err(KError::InvalidArg)
+        );
+    }
+}
+
 /// Growing the state between steps keeps every slot as it stood, a rewound one living in a spare
 /// too: the steps after it match a run that never grew, bit for bit. The new slots read zero; a
 /// grow stops at the room and is refused while a check is begun.

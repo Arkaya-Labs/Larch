@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use larch_kernels::{
-    Backend as KBackend, Buffer, DType, Device, DeviceProps, Event, Graph, KError, KvPool,
+    Backend as KBackend, Buffer, DType, Device, DeviceProps, Event, Graph, KError, KvPool, Link,
     SampleParams, Stream, Tensor, ops,
 };
 use larch_model::card::Route;
@@ -340,6 +340,187 @@ fn ram_states(loads: &[(u32, Checkpoint)]) -> Vec<Arc<Vec<u8>>> {
             Checkpoint::File(..) => None,
         })
         .collect()
+}
+
+/// LARCH_STATE_ASYNC_SAVE=1: a cut save's or a spill's state copy no longer waits on the engine
+/// thread. It is queued on the device ([`Model::queue_state`]) into the one link buffer of
+/// [`Saves`], read into its host buffer while the next step's kernels run (in
+/// [`Engine::execute`], before its download waits) and handed to the scheduler at that step's
+/// post ([`Engine::finish_saves`]): a spill in its own step, a cut save in the next. A second
+/// save before then lands the first at once, and a checkpoint's save, which waits, goes through
+/// the same buffer, so the model never makes its own staging link beside it. A waiting save first
+/// waits for the GPU work queued ahead of it (the drafter's observe passes, ~8 ms a prompt step),
+/// then copies 64.4 MB (q36) on the engine thread with the GPU idle: spills ~11 ms each, cut saves
+/// ~23 ms (OW1 Z, M5, 16 conversations, 11 Dec). Off by default until a Mac A/B measures it.
+fn state_async_save() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARCH_STATE_ASYNC_SAVE").is_ok_and(|v| v == "1"))
+}
+
+/// Where a state [`Saves`] copies goes once it is on the host.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SaveTo {
+    /// Request, tokens: a turn's own checkpoint ([`Scheduler::keep_cut`]).
+    Cut(u64, usize),
+    /// Session: a parked state whose slot a start took ([`Scheduler::spilled`]).
+    Spill(u64),
+}
+
+/// The state copies [`state_async_save`] queues: one link buffer, the copy in it, and the states
+/// landed on the host for the scheduler.
+#[derive(Default)]
+struct Saves {
+    /// [`state_async_save`], read when the engine is made (a test sets it).
+    on: bool,
+    link: Option<(Buffer, Link)>,
+    /// The copy in the link: the events around its copies (a wait on the pair waits for the
+    /// command buffers that hold them), its host buffer and where it goes.
+    queued: Option<(Event, Event, Vec<u8>, SaveTo)>,
+    landed: Vec<(SaveTo, Vec<u8>)>,
+    /// The model or the backend copies no state on the device: every save waits, as before.
+    off: bool,
+    /// Cut saves and spills queued so far.
+    queues: (usize, usize),
+}
+
+impl Saves {
+    /// The link for a state of `n` bytes, made here (again for another size); None where the
+    /// backend has no link memory (from then on [`Saves::off`]) or the device none to give now.
+    /// The copy in flight must have landed: a new link drops the old one.
+    fn link(&mut self, s: &Stream, n: usize) -> Result<Option<&(Buffer, Link)>, KError> {
+        if self
+            .link
+            .as_ref()
+            .is_none_or(|(b, _)| b.bytes() != n as u64)
+        {
+            self.link = None;
+            match Buffer::alloc_link(s.device(), n as u64) {
+                Ok(made) => self.link = Some(made),
+                Err(KError::Unsupported) => self.off = true,
+                Err(KError::Oom) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(self.link.as_ref())
+    }
+
+    /// Reads the copy in flight into its host buffer once the command buffers that hold it are
+    /// done, for [`Engine::finish_saves`]: at once inside a step, whose kernels follow it;
+    /// elsewhere after the work queued ahead of it.
+    fn land(&mut self) -> Result<(), KError> {
+        let Some((begin, end, mut state, to)) = self.queued.take() else {
+            return Ok(());
+        };
+        let t0 = Instant::now();
+        begin.elapsed_ns(&end)?;
+        let t1 = Instant::now();
+        let (_, link) = self.link.as_ref().expect("a queued copy's link");
+        link.read(0, &mut state)?;
+        land_mark(to, t0, t1);
+        self.landed.push((to, state));
+        Ok(())
+    }
+
+    /// Queues `slot`'s state into the link for `state`, which goes `to` once landed; the copy in
+    /// flight lands first. Gives `state` back where nothing was queued: [`Saves::off`], no link,
+    /// or a refusal (`InvalidArg`) the waiting save then meets the same way.
+    fn queue(
+        &mut self,
+        model: &dyn Model,
+        s: &Stream,
+        slot: u32,
+        state: Vec<u8>,
+        to: SaveTo,
+    ) -> Result<Option<Vec<u8>>, KError> {
+        if self.off {
+            return Ok(Some(state));
+        }
+        self.land()?;
+        let Some((buf, _)) = self.link(s, state.len())? else {
+            return Ok(Some(state));
+        };
+        let begin = Event::record(s)?;
+        match model.queue_state(s, slot, buf) {
+            Ok(()) => {}
+            Err(KError::Unsupported) => {
+                (self.off, self.link) = (true, None);
+                return Ok(Some(state));
+            }
+            Err(KError::InvalidArg) => return Ok(Some(state)),
+            Err(e) => return Err(e),
+        }
+        let end = Event::record(s)?;
+        match to {
+            SaveTo::Cut(..) => self.queues.0 += 1,
+            SaveTo::Spill(_) => self.queues.1 += 1,
+        }
+        self.queued = Some((begin, end, state, to));
+        Ok(None)
+    }
+
+    /// [`Model::save_state`] through the link, waiting; the copy in flight lands first. False,
+    /// with nothing read, where [`Saves::queue`] would give the state back; `InvalidArg` as the
+    /// model's.
+    fn read_now(
+        &mut self,
+        model: &dyn Model,
+        s: &Stream,
+        slot: u32,
+        out: &mut [u8],
+    ) -> Result<bool, KError> {
+        if self.off {
+            return Ok(false);
+        }
+        self.land()?;
+        let Some((buf, _)) = self.link(s, out.len())? else {
+            return Ok(false);
+        };
+        match model.queue_state(s, slot, buf) {
+            Ok(()) => {}
+            Err(KError::Unsupported) => {
+                (self.off, self.link) = (true, None);
+                return Ok(false);
+            }
+            Err(e) => return Err(e),
+        }
+        s.sync()?;
+        let (_, link) = self.link.as_ref().expect("queued into above");
+        link.read(0, out)?;
+        Ok(true)
+    }
+}
+
+/// A state save that waits ([`Model::save_state`]); with [`Saves::on`] through the queued saves'
+/// link ([`Saves::read_now`]), so the model never makes its own staging link beside it.
+fn save_waiting(
+    saves: &mut Saves,
+    model: &dyn Model,
+    s: &Stream,
+    slot: u32,
+    out: &mut [u8],
+) -> Result<(), KError> {
+    if saves.on && saves.read_now(model, s, slot, out)? {
+        return Ok(());
+    }
+    model.save_state(s, slot, out)
+}
+
+/// With LARCH_VERIFY_TIME=1, a queued save's landing ([`Saves::land`]): its wait for the copies
+/// from `t0` (none inside a step), then its read into the host buffer from `t1`
+/// (`larch_state_land,<cut|spill>,<wait us>,<read us>`).
+fn land_mark(to: SaveTo, t0: Instant, t1: Instant) {
+    if verify_time_on() {
+        let what = match to {
+            SaveTo::Cut(..) => "cut",
+            SaveTo::Spill(_) => "spill",
+        };
+        let (wait, read) = (t1 - t0, t1.elapsed());
+        eprintln!(
+            "larch_state_land,{what},{},{}",
+            wait.as_micros(),
+            read.as_micros()
+        );
+    }
 }
 
 fn verify_time(plan: &StepPlan, check: bool, wall_ns: u64, gpu_ns: Option<u64>, kv: u64) {
@@ -845,6 +1026,8 @@ pub(crate) struct Engine {
     /// The thread reading parked states' pages in ahead of their loads ([`state_warm`]): the
     /// step's own loads' during its prep, the next starts' while it runs.
     warm: Option<Warm>,
+    /// State saves queued on the device, landing while the next step runs ([`state_async_save`]).
+    saves: Saves,
     /// Checks may share a prompt's step ([`crate::sched::guess_in_prompt`], `LARCH_GUESS_IN_PROMPT=1`)
     /// on a model that takes such steps.
     mix: bool,
@@ -3293,6 +3476,10 @@ impl Engine {
             spare_states: Vec::new(),
             prealloc: Prealloc::default(),
             warm: None,
+            saves: Saves {
+                on: state_async_save(),
+                ..Saves::default()
+            },
             mix: crate::sched::guess_in_prompt(),
             mixed_refused: false,
             kv_stages: KvStages::default(),
@@ -3475,6 +3662,7 @@ impl Engine {
             && self.drafter_switch.hold_by.is_none()
         {
             self.settle_pages()?;
+            self.finish_saves()?;
             self.sh.watch.idle();
             phase_mark("idle");
             let message = self
@@ -3522,20 +3710,27 @@ impl Engine {
         if self.failed() {
             return Ok(false);
         }
+        // A save the last step queued lands before anything but a step runs.
         if self.swap.is_some() {
+            self.finish_saves()?;
             self.swap()?;
         }
         if self.job.is_some() {
+            self.finish_saves()?;
             self.run_job();
         }
         self.watch_restore();
         let resume = if self.switch_ready() {
+            self.finish_saves()?;
             self.switch_seats()
         } else if self.drafter_ready() {
+            self.finish_saves()?;
             self.switch_drafter()
         } else if self.restore_ready() {
+            self.finish_saves()?;
             self.restore_now()
         } else if self.reload.is_some() && self.sched.is_idle() {
+            self.finish_saves()?;
             // Loading has the same unbounded host/device setup as startup, not a step deadline.
             self.sh.watch.idle();
             self.rebuild()
@@ -4595,6 +4790,21 @@ impl Engine {
         self.sync_pages(None)
     }
 
+    /// Lands the copy [`Saves`] has in flight and hands every landed state to the scheduler, as a
+    /// waiting save does at once: at each step's post (its kernels landed the copies queued ahead
+    /// of them) and before anything but a step runs (a swap, a job, a seat or drafter switch, a
+    /// restore, a reload or the idle wait), which may change what a state goes to.
+    fn finish_saves(&mut self) -> Result<(), KError> {
+        self.saves.land()?;
+        for (to, state) in std::mem::take(&mut self.saves.landed) {
+            match to {
+                SaveTo::Cut(id, n) => self.sched.keep_cut(id, n, state),
+                SaveTo::Spill(session) => self.sched.spilled(session, Some(state)),
+            }
+        }
+        Ok(())
+    }
+
     /// Saves the states the step ended on at a checkpoint ([`Scheduler::saves`], and the turns' own
     /// [`Scheduler::cut_saves`]) to host memory, or each checkpoint to a file of its own where the
     /// engine may write to disk ([`EngineOptions::kv_spill_bytes`]), through [`Engine::stage`],
@@ -4613,6 +4823,15 @@ impl Engine {
             };
             touch_mark("cut", &mut state);
             let t1 = Instant::now();
+            if self.saves.on {
+                match (self.saves).queue(&**model, &self.s, slot, state, SaveTo::Cut(id, n))? {
+                    None => {
+                        save_mark("cut_queued", t0, t1);
+                        continue;
+                    }
+                    Some(back) => state = back,
+                }
+            }
             match model.save_state(&self.s, slot, &mut state) {
                 Ok(()) => self.sched.keep_cut(id, n, state),
                 Err(KError::Unsupported | KError::InvalidArg) => {}
@@ -4643,7 +4862,7 @@ impl Engine {
                 }
                 self.stage.resize(n, 0);
                 let t1 = Instant::now();
-                match model.save_state(&self.s, slot, &mut self.stage) {
+                match save_waiting(&mut self.saves, &**model, &self.s, slot, &mut self.stage) {
                     Ok(()) => {}
                     Err(KError::Unsupported | KError::InvalidArg) => continue,
                     Err(e) => return Err(e),
@@ -4669,7 +4888,7 @@ impl Engine {
                 continue;
             };
             let t1 = Instant::now();
-            match model.save_state(&self.s, slot, &mut state) {
+            match save_waiting(&mut self.saves, &**model, &self.s, slot, &mut state) {
                 Ok(()) => self.sched.prefix.keep(block, state),
                 Err(KError::Unsupported | KError::InvalidArg) => {}
                 Err(e) => return Err(e),
@@ -5976,13 +6195,25 @@ impl Engine {
                 state_buffer(&mut self.spare_states, loaded.model.state_size()).map(|mut state| {
                     touch_mark("spill", &mut state);
                     let t1 = Instant::now();
+                    if self.saves.on {
+                        let to = SaveTo::Spill(session);
+                        match (self.saves).queue(&*loaded.model, &self.s, slot, state, to)? {
+                            None => {
+                                save_mark("spill_queued", t0, t1);
+                                return Ok(None);
+                            }
+                            Some(back) => state = back,
+                        }
+                    }
                     let saved =
-                        (loaded.model.save_state(&self.s, slot, &mut state)).map(|()| state);
+                        (loaded.model.save_state(&self.s, slot, &mut state)).map(|()| Some(state));
                     save_mark("spill", t0, t1);
                     saved
                 });
             match copy {
-                Some(Ok(state)) => self.sched.spilled(session, Some(state)),
+                Some(Ok(Some(state))) => self.sched.spilled(session, Some(state)),
+                // Queued: the scheduler has it once it lands ([`Engine::finish_saves`]).
+                Some(Ok(None)) => {}
                 None => self.sched.spilled(session, None),
                 Some(Err(e @ (KError::Unsupported | KError::InvalidArg))) => {
                     // Every model with state slots should save them: a missing save is a gap.
@@ -6234,6 +6465,8 @@ impl Engine {
             self.sh.now(),
         );
         phase_mark("post:save");
+        // The saves queued before the step's kernels landed while they ran.
+        self.finish_saves()?;
         self.save_checkpoints()?;
         // Turns that parked here may have moved older KV out (finish's bound on parked blocks):
         // copied now, before anything between steps (a pin's upload) takes the freed blocks.
@@ -7347,6 +7580,8 @@ impl Engine {
             k += len;
         }
         let after = Event::record(&self.s)?;
+        // The state copies queued before the step ran ahead of its kernels: read while they run.
+        self.saves.land()?;
         out.resize(candidates + scored + tap_len, 0);
         download(&self.s, &loaded.samp, out)?;
         loaded.model.step_status()?;
@@ -14577,6 +14812,110 @@ mod tests {
                 (one, one_cached, one_steps),
                 (one_cut, one_cut_cached, one_cut_steps)
             );
+        }
+
+        /// [`Saves`] (LARCH_STATE_ASYNC_SAVE=1) queues a slot's state into its one link and lands
+        /// it as a waiting save reads it, where it goes: a second queue lands the first, a slot
+        /// the model refuses gives the host buffer back with nothing queued, and a waiting save
+        /// through the link reads the same bytes.
+        #[test]
+        fn a_queued_save_lands_as_the_waiting_one_reads() {
+            use crate::engine::{SaveTo, Saves};
+            let (mut e, h) = engine(Arch::Qwen35, 0, Box::<SuffixDrafter>::default(), 64, false);
+            let turn = Request {
+                session: 9,
+                keep_kv: true,
+                ..Request::new((1..=40).collect(), 4)
+            };
+            drive(&mut e, &[h.submit(turn).unwrap()]);
+            let model = &*e.loaded.as_ref().expect("loaded engine").model;
+            let n = model.state_size();
+            let saved = |slot| {
+                let mut b = vec![0u8; n];
+                model.save_state(&e.s, slot, &mut b).unwrap();
+                b
+            };
+            let (slot, want) = (0..model.state_slots())
+                .map(|slot| (slot, saved(slot)))
+                .find(|(_, b)| b.iter().any(|&x| x != 0))
+                .expect("the parked turn's state in a slot");
+            let mut saves = Saves::default();
+            let queue =
+                |saves: &mut Saves, slot, to| saves.queue(model, &e.s, slot, vec![0; n], to);
+            assert_eq!(queue(&mut saves, slot, SaveTo::Spill(9)).unwrap(), None);
+            assert!(saves.landed.is_empty(), "queued, not landed");
+            assert_eq!(queue(&mut saves, slot, SaveTo::Cut(3, 16)).unwrap(), None);
+            assert_eq!(saves.landed.len(), 1, "the second queue landed the first");
+            saves.land().unwrap();
+            saves.land().unwrap();
+            let landed: Vec<_> = saves.landed.drain(..).collect();
+            let to: Vec<_> = landed.iter().map(|l| l.0).collect();
+            assert_eq!(to, [SaveTo::Spill(9), SaveTo::Cut(3, 16)]);
+            assert!(
+                landed.iter().all(|l| l.1 == want),
+                "each lands the slot's state"
+            );
+            let back = queue(&mut saves, u32::MAX, SaveTo::Spill(9)).unwrap();
+            assert_eq!(back.map(|b| b.len()), Some(n), "refused: the buffer back");
+            assert!(saves.queued.is_none() && !saves.off);
+            let mut out = vec![0u8; n];
+            assert!(saves.read_now(model, &e.s, slot, &mut out).unwrap());
+            assert!(out == want, "the waiting save through the link");
+        }
+
+        /// Saves queued on the device ([`Saves::on`], LARCH_STATE_ASYNC_SAVE=1) answer as waiting
+        /// ones: three sessions on two seats over three turns, so starts spill the parked states
+        /// of the slots they take and turns save their own checkpoints (cut saves) that the next
+        /// turns resume from, give the same tokens, logprobs and cached tokens either way, with
+        /// chunks cut at the checkpoints (two slots) or row snapshots (a scratch slot).
+        #[test]
+        fn queued_saves_answer_as_waiting_ones() {
+            let turn = |session: u64, prompt: Vec<u32>| Request {
+                session,
+                keep_kv: true,
+                history_end: prompt.len() as u32 - 3,
+                ..Request::new(prompt, 4)
+            };
+            let run = |queued: bool, slots: u32, in_step: bool| {
+                let (mut e, h) =
+                    engine(Arch::Qwen35, 0, Box::<SuffixDrafter>::default(), 64, false);
+                e.cfg.values[knob_id::MAX_BATCH_SEQS as usize] = 2.0;
+                e.sched.set_state_slots(slots);
+                e.sched.row_snapshots = in_step;
+                e.sched.cut_room_parked = in_step;
+                e.saves.on = queued;
+                let mut prompts: Vec<Vec<u32>> = (0..3u32)
+                    .map(|c| (1 + 60 * c..=40 + 60 * c).collect())
+                    .collect();
+                let mut outs = Vec::new();
+                for k in 0..3u32 {
+                    let hs: Vec<_> = (0..3)
+                        .map(|c| h.submit(turn(7 + c as u64, prompts[c].clone())).unwrap())
+                        .collect();
+                    for (c, got) in drive(&mut e, &hs).into_iter().enumerate() {
+                        outs.push((got.ids, got.logprobs, got.usage.cached_tokens));
+                        let new: Vec<u32> =
+                            (0..20).map(|i| 50 + (i + 7 * k + c as u32) % 30).collect();
+                        let p = &prompts[c];
+                        prompts[c] = [&p[..p.len() - 3], &new[..]].concat();
+                    }
+                }
+                (outs, e.saves.queues)
+            };
+            for (slots, in_step) in [(2, false), (3, true)] {
+                let (waiting, none) = run(false, slots, in_step);
+                let (queued, (cuts, spills)) = run(true, slots, in_step);
+                assert_eq!(none, (0, 0), "a waiting run queues nothing");
+                assert!(
+                    cuts > 0 && spills > 0,
+                    "{slots} slots: {cuts} cuts, {spills} spills"
+                );
+                assert!(waiting[3..].iter().all(|o| o.2 > 0), "later turns resume");
+                assert!(
+                    queued == waiting,
+                    "{slots} slots: {queued:?} vs {waiting:?}"
+                );
+            }
         }
 
         /// A pinned document past the ring answers as cold while pinned, and after its release
