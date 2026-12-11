@@ -1061,6 +1061,19 @@ kernel void vv_pl_pf(device half *a [[buffer(0)]], device const uchar *w [[buffe
     }
   }
   if (!owns) return;
+  // The common call (alpha 1, beta 0, no bias, f16 c) stores each sum as it is, the general store's bits (1 * v is v),
+  // without its tests of each element: metal_perf linear 4.3-6.1% faster on q36's prompt shapes (DK2, M5, 10 Dec).
+  if (p.alpha == 1.0f && p.beta == 0.0f && !p.has_bias && !p.c_f32) {
+#pragma unroll
+    for (ushort i = 0; i < acc.get_capacity(); ++i) {
+      if (!acc.is_valid_element(i)) continue;
+      const auto index = acc.get_multidimensional_index(i);
+      const uint r = base + uint(index[1]), cn = n0 + uint(index[0]);  // r: the row of c
+      if (r < m0 || r >= p.m || cn >= p.n) continue;
+      ((device half *)(c + ulong(r) * p.c_rs))[cn] = half(acc[i]);
+    }
+    return;
+  }
 #pragma unroll
   for (ushort i = 0; i < acc.get_capacity(); ++i) {
     if (!acc.is_valid_element(i)) continue;
