@@ -1768,7 +1768,7 @@ impl Scheduler {
             accept: Hits::default(),
             checkable: None,
             check_spares: None,
-            costs: Costs::default(),
+            costs: Costs::sloped(crate::guess::cost_slope()),
             pool_guesses: guess_pool(),
             row_snapshots: false,
             pooled: HashMap::new(),

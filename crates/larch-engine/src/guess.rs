@@ -1255,6 +1255,18 @@ pub(crate) fn chained(conf: &[f32], scale: f64, k: usize) -> f64 {
         .sum::<f64>()
 }
 
+/// LARCH_COST_SLOPE=1: a step's guessed rows are priced along the line through each measured
+/// bucket's mean rows and mean time ([`Costs::estimate`]), not at their bucket's mean, so a row
+/// added inside a bucket costs what the neighbouring buckets say a row costs. With flat buckets a
+/// row inside 17-32 or past 32 looks free, so the pool fills each bucket to its top: at 16
+/// conversations on the 24 GB M5, 7 guesses (up to 56 rows at 8 chats) lost 3.2% to 4 and 4 lost
+/// 1.5% to 3 (SE2, GU1, 11 Dec), which is what a free row would buy. Unset: flat buckets.
+// ponytail: off until a Mac A/B at 1, 4 and 16 chats with LARCH_DRAFTER_GUESSES unset (7).
+pub(crate) fn cost_slope() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARCH_COST_SLOPE").is_ok_and(|v| v == "1"))
+}
+
 /// Measured step time by (decode rows, guessed rows) bucket, an exponential average over the
 /// steps that run anyway: plain decode steps fill 0 guessed rows, check steps the rest. The 0
 /// column prices a plain step of this load as it runs, which on a guessing hybrid is eager at the
@@ -1267,6 +1279,11 @@ pub(crate) fn chained(conf: &[f32], scale: f64, k: usize) -> f64 {
 pub(crate) struct Costs {
     /// (mean ns, samples).
     t: [[(f64, u32); BUCKETS]; BUCKETS],
+    /// The mean guessed rows of each bucket's samples, averaged as [`Costs::t`]'s ns: where on
+    /// the rows axis its time was measured ([`Costs::slope`]).
+    g: [[f64; BUCKETS]; BUCKETS],
+    /// Prices guessed rows along the measured buckets' line ([`cost_slope`]).
+    pub(crate) slope: bool,
     /// The draft model's passes before a step, by the sequences it drafted for: (mean ns,
     /// samples). Only [`Costs::buy`] prices them; [`Costs::pick`]'s check buckets hold them.
     d: [(f64, u32); BUCKETS],
@@ -1282,6 +1299,14 @@ pub(crate) struct Costs {
 }
 
 impl Costs {
+    /// No measurement yet, pricing rows along the line where `slope` ([`cost_slope`]).
+    pub(crate) fn sloped(slope: bool) -> Costs {
+        Costs {
+            slope,
+            ..Costs::default()
+        }
+    }
+
     /// Records a step of `decode` decode rows (checked sequences included) and `guessed` guessed
     /// rows that took `ns`; 0 is no measurement.
     pub(crate) fn record(&mut self, decode: usize, guessed: usize, ns: u64) {
@@ -1292,10 +1317,13 @@ impl Costs {
         if ns == 0 {
             return;
         }
-        let (mean, n) = &mut self.t[bucket(decode)][bucket(guessed)];
+        let (b, c) = (bucket(decode), bucket(guessed));
+        let (mean, n) = &mut self.t[b][c];
         *n = n.saturating_add(1);
         // The first samples average evenly, so the first one does not linger.
-        *mean += (ns as f64 - *mean) * (1.0 / f64::from(*n)).max(COST_WEIGHT);
+        let w = (1.0 / f64::from(*n)).max(COST_WEIGHT);
+        *mean += (ns as f64 - *mean) * w;
+        self.g[b][c] += (guessed as f64 - self.g[b][c]) * w;
     }
 
     /// Records the draft model's passes for `seqs` sequences before a step, which took `ns`; 0
@@ -1404,7 +1432,13 @@ impl Costs {
                 .find(|&n| self.get(decode, guessed + n).is_none())
         {
             n
-        } else if let Some(ns) = self.get(decode, guessed) {
+        } else if let Some(ns) = self.get(decode, guessed).and_then(|ns| {
+            if self.slope {
+                self.estimate(decode, guessed)
+            } else {
+                Some(ns)
+            }
+        }) {
             let plain = self.get(decode, 0);
             let mut tokens = decode as f64 + gain;
             let (mut best, mut checking) = ((0, tokens / ns), 0);
@@ -1448,6 +1482,9 @@ impl Costs {
     // A bucket stands at its top row count (0, 1, 2, 4, 8, 16, 32, 64), as `fixed` prices it: a check
     // at the drafter's cap sits at or near its bucket's top (7 guesses read as 8).
     fn estimate(&self, decode: usize, guessed: usize) -> Option<f64> {
+        if self.slope {
+            return self.along(decode, guessed);
+        }
         if let Some(ns) = self.get(decode, guessed) {
             return Some(ns);
         }
@@ -1459,6 +1496,35 @@ impl Costs {
         let (x0, x1) = (top(lo), top(hi));
         let f = (guessed as f64 - x0) / (x1 - x0);
         Some(row[lo].0 + (row[hi].0 - row[lo].0) * f + self.host_ns())
+    }
+
+    /// [`Costs::estimate`] under [`Costs::slope`]: the ns at `guessed` rows on the line through the
+    /// measured buckets of `decode`'s row, each at its samples' mean rows ([`Costs::g`]); past
+    /// the last, its last segment's slope (never falling), and below the first, the first's ns.
+    /// None while no bucket of the row is measured.
+    fn along(&self, decode: usize, guessed: usize) -> Option<f64> {
+        let b = bucket(decode);
+        let pts: Vec<(f64, f64)> = (0..BUCKETS)
+            .filter(|&c| self.t[b][c].1 >= MIN_SAMPLES)
+            .map(|c| (self.g[b][c], self.t[b][c].0))
+            .collect();
+        let x = guessed as f64;
+        let ns = match pts.as_slice() {
+            [] => return None,
+            [(_, y)] => *y,
+            [(x0, y0), ..] if x <= *x0 => *y0,
+            _ => {
+                // The segment that holds x, else the last one, extended.
+                let i = (1..pts.len())
+                    .find(|&i| x <= pts[i].0)
+                    .unwrap_or(pts.len() - 1);
+                let ((x0, y0), (x1, y1)) = (pts[i - 1], pts[i]);
+                let slope = if x1 > x0 { (y1 - y0) / (x1 - x0) } else { 0.0 };
+                let slope = if x > x1 { slope.max(0.0) } else { slope };
+                y0 + slope * (x - x0)
+            }
+        };
+        Some(ns + self.host_ns())
     }
 
     /// The guesses, up to `max`, for one sequence of a step of `decode` decoding sequences beside
@@ -1539,6 +1605,7 @@ impl Costs {
         for (d, row) in c.t.iter_mut().enumerate() {
             for (g, cell) in row.iter_mut().enumerate() {
                 *cell = (ns(top(d), top(g)), MIN_SAMPLES);
+                c.g[d][g] = top(g) as f64;
             }
         }
         c
@@ -1837,6 +1904,60 @@ mod tests {
             c.record_draft(4, 5);
         }
         assert_eq!((c.draft_ns(4), c.draft_ns(8)), (5.0, 10.0));
+    }
+
+    /// 8 chats' measured steps: plain 50, 20 guessed rows 60 and 40 rows 80 (ns).
+    fn eight_chats_measured(slope: bool) -> Costs {
+        let mut c = Costs {
+            slope,
+            ..Costs::default()
+        };
+        for _ in 0..MIN_SAMPLES {
+            c.record(8, 0, 50);
+            c.record(8, 20, 60);
+            c.record(8, 40, 80);
+        }
+        c
+    }
+
+    /// Under [`Costs::slope`] a step's rows are priced on the line through the buckets' mean rows:
+    /// between two measured buckets by their segment, past the last by its slope; flat buckets
+    /// price every row count in a bucket alike.
+    #[test]
+    fn sloped_costs_price_rows_inside_a_bucket() {
+        let (flat, slope) = (eight_chats_measured(false), eight_chats_measured(true));
+        assert_eq!(flat.estimate(8, 24), Some(60.0));
+        assert_eq!(flat.estimate(8, 56), Some(80.0));
+        assert_eq!(slope.estimate(8, 20), Some(60.0));
+        assert_eq!(slope.estimate(8, 24), Some(64.0));
+        assert_eq!(slope.estimate(8, 56), Some(96.0));
+        assert_eq!(slope.estimate(8, 10), Some(55.0));
+        assert_eq!(slope.estimate(8, 0), Some(50.0));
+        // Unmeasured decode rows stay unpriced.
+        assert_eq!(slope.estimate(2, 4), None);
+    }
+
+    /// With flat buckets the pool fills a bucket to its top, as its rows look free there; priced
+    /// along the line it stops where a row's chance stops paying for its time.
+    #[test]
+    fn sloped_costs_buy_fewer_rows_at_eight_chats() {
+        let rows = Budget {
+            rows: 56,
+            seqs: 8,
+            drafts: false,
+        };
+        let buy = |c: &Costs| -> usize {
+            let k = c.buy(8, 0, 0.0, &mut chains(&[0.6; 8], 7), 8, rows, false);
+            k.iter().sum()
+        };
+        let (flat, slope) = (
+            buy(&eight_chats_measured(false)),
+            buy(&eight_chats_measured(true)),
+        );
+        // Flat: the 17-32 bucket's top, every row in it at 20 rows' price.
+        assert_eq!(flat, 32);
+        // Sloped: 20 rows, 16.54 tokens in 60 ns, where 32 give 18.44 in 72.
+        assert_eq!(slope, 20);
     }
 
     /// Beside another decoding sequence, checks stretch a step at most [`STEP_CAP`] times a plain
