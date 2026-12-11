@@ -2423,12 +2423,43 @@ const GRAPH_DEFAULT_ARCHES: [u32; 3] = [86, 89, 120];
 const GROW_RETRY_STEPS: u64 = 256;
 
 /// The most recurrent state slots a hybrid model gets for `seats` seats, on every device; the load
-/// gives as many as fit up to it, a live grow adds more up to it.
+/// gives as many as fit up to it, a live grow adds more up to it. The cap is [`HYBRID_SLOTS`], or
+/// LARCH_HYBRID_SLOTS=<n> (1 to [`HYBRID_SLOTS_MAX`]) to measure more seats than that: at most 8 of
+/// them guess in a step ([`crate::guess::DRAFT_SEATS`], [`larch_model::Transformer::CHECK_SLOTS`]),
+/// and the rest decode a row a step beside the checks.
 // ponytail: 8 is the agent's widest fan-out, also on a 24/32 GB card with no host layers, which is
-// held to 8 seats. Size it from the fit when a bench on such a card shows the ceiling.
+// held to 8 seats. Size it from the fit when a bench on such a card shows the ceiling: on the 24 GB
+// M5, 8 seats beat 6 by 5.3% at 16 conversations (DM1), past 8 is unmeasured.
 pub(crate) fn hybrid_slots(seats: u32) -> u32 {
-    seats.min(8)
+    #[cfg(test)]
+    if let Some(cap) = FAKE_HYBRID_SLOTS.get() {
+        return seats.min(cap);
+    }
+    static CAP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let asked = || std::env::var("LARCH_HYBRID_SLOTS").ok();
+    seats.min(*CAP.get_or_init(|| hybrid_slots_cap(asked().as_deref())))
 }
+
+#[cfg(test)]
+thread_local! {
+    /// Stands a cap in for LARCH_HYBRID_SLOTS's (read once a process).
+    static FAKE_HYBRID_SLOTS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// [`hybrid_slots`]' cap for LARCH_HYBRID_SLOTS's value `asked`: [`HYBRID_SLOTS`] unless it names a
+/// count, held to 1 to [`HYBRID_SLOTS_MAX`].
+fn hybrid_slots_cap(asked: Option<&str>) -> u32 {
+    asked
+        .and_then(|v| v.parse::<u32>().ok())
+        .map_or(HYBRID_SLOTS, |n| n.clamp(1, HYBRID_SLOTS_MAX))
+}
+
+/// [`hybrid_slots`]' cap unless LARCH_HYBRID_SLOTS moves it.
+const HYBRID_SLOTS: u32 = 8;
+
+/// The most LARCH_HYBRID_SLOTS takes: a step's GDN record holds 8 checks of up to 8 rows and 32
+/// other rows ([`larch_model::Transformer::CHECK_SLOTS`]), so 40 seats (8 checking, 32 decoding).
+const HYBRID_SLOTS_MAX: u32 = 40;
 
 /// Whether a hand-set `max_batch_seqs` (`want` slots, [`hybrid_slots`]) re-plans a load of a
 /// hybrid (`slots` state slots) whose slots cost host layers (`in_ram`, [`slots_cost_layers`]),
@@ -12416,6 +12447,19 @@ mod tests {
         }
     }
 
+    /// LARCH_HYBRID_SLOTS moves [`super::hybrid_slots`]' cap of 8, held to 1 to 40; a value that
+    /// names no count keeps 8.
+    #[test]
+    fn the_hybrid_slot_cap_takes_a_count() {
+        use super::hybrid_slots_cap as cap;
+        assert_eq!(cap(None), 8);
+        assert_eq!(cap(Some("12")), 12);
+        assert_eq!(cap(Some("16")), 16);
+        assert_eq!(cap(Some("0")), 1);
+        assert_eq!(cap(Some("100")), 40);
+        assert_eq!(cap(Some("twelve")), 8);
+    }
+
     /// A plain load (LARCH_EXPERT_CACHE unset) of a hybrid MoE on CUDA splits from a profile shipped
     /// for its model, matched by its routers: one recorded on another of its files (another
     /// quantization, another length) too, one for other routers is another model's. A histogram
@@ -12847,11 +12891,28 @@ mod tests {
         assert_eq!((n, loaded.model.state_slots()), (2, 8));
     }
 
-    /// A hybrid's real loader gives `max_batch_seqs` 16 only 8 state slots on any device; the
+    /// A hybrid's real loader gives `max_batch_seqs` 16 only 8 state slots on any device
+    /// ([`super::hybrid_slots`]; LARCH_HYBRID_SLOTS moves the cap, and the test follows it); the
     /// requests past the slots wait for a seat and all finish, none refused.
     #[test]
     fn a_hybrid_serves_sixteen_seats_on_eight_state_slots() {
-        let path = std::env::temp_dir().join(format!("larch-eight-{}.gguf", std::process::id()));
+        serves_past_its_state_slots("eight");
+    }
+
+    /// [`a_hybrid_serves_sixteen_seats_on_eight_state_slots`] with the cap at 12
+    /// (LARCH_HYBRID_SLOTS=12): 12 state slots, 12 sequences at once, the rest waiting.
+    #[test]
+    fn a_hybrid_serves_twelve_state_slots_where_the_cap_moves() {
+        super::FAKE_HYBRID_SLOTS.set(Some(12));
+        assert_eq!(super::hybrid_slots(16), 12);
+        serves_past_its_state_slots("twelve");
+        super::FAKE_HYBRID_SLOTS.set(None);
+    }
+
+    /// A tiny hybrid at `max_batch_seqs` 16 holds [`super::hybrid_slots`]' slots, runs at most that
+    /// many requests at once, queues 4 more and finishes them all.
+    fn serves_past_its_state_slots(name: &str) {
+        let path = std::env::temp_dir().join(format!("larch-{name}-{}.gguf", std::process::id()));
         std::fs::write(&path, tiny::gguf(Arch::Qwen35, 3)).unwrap();
         let mut opts = EngineOptions::new(path.clone(), CPU);
         opts.max_context = 512;
@@ -12859,9 +12920,10 @@ mod tests {
         let (load, weights) = crate::model_loader(&opts).unwrap();
         let (mut e, h) = Engine::init(opts, load, weights).unwrap();
         std::fs::remove_file(&path).unwrap();
-        assert_eq!(e.loaded.as_ref().unwrap().model.state_slots(), 8);
-        assert_eq!(e.limits().max_batch_seqs, 8);
-        let n = 12u32;
+        let slots = super::hybrid_slots(16);
+        assert_eq!(e.loaded.as_ref().unwrap().model.state_slots(), slots);
+        assert_eq!(e.limits().max_batch_seqs, slots as usize);
+        let n = slots + 4;
         let hs: Vec<_> = (0..n)
             .map(|i| h.submit(Request::new(vec![i + 1; 3], 4)).unwrap())
             .collect();
@@ -12869,8 +12931,8 @@ mod tests {
         let (mut open, mut queued) = (hs.len(), false);
         while open > 0 {
             assert!(e.turn().unwrap());
-            assert!(e.sched.n_running() <= 8);
-            queued |= e.sched.n_running() == 8 && e.sched.n_waiting() > 0;
+            assert!(e.sched.n_running() <= slots as usize);
+            queued |= e.sched.n_running() == slots as usize && e.sched.n_waiting() > 0;
             open -= drain(&hs, &mut out);
         }
         assert!(queued, "requests past the slots waited");
