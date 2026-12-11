@@ -203,8 +203,10 @@ pub(crate) struct Seq {
     /// A parked sequence's recurrent state slot, holding the state after `tokens[..n_kv]`.
     pub(crate) state: Option<u32>,
     /// That state in host memory instead, once [`Scheduler::take_slot`] took its slot; empty
-    /// while the step that took it has yet to copy it ([`StepPlan::spills`]).
-    pub(crate) host: Option<Vec<u8>>,
+    /// while the step that took it has yet to copy it ([`StepPlan::spills`]). Shared: a turn that
+    /// resumes at its checkpoint holds the one the prefix cache may hold too, with no copy, and
+    /// the engine's LARCH_STATE_WARM=1 lends it to a thread a while ([`Scheduler::warm_states`]).
+    pub(crate) host: Option<Arc<Vec<u8>>>,
     /// That state on disk instead, once host memory had no room for it ([`Scheduler::spill_room`]);
     /// its next turn reads it back ([`Scheduler::unspill_state`]).
     pub(crate) disk: Option<StateFile>,
@@ -2058,7 +2060,7 @@ impl Scheduler {
         // nothing to carry.
         let sessions: Vec<u64> = (self.parked.iter())
             .filter(|(_, p)| p.namespace.1 == 0 && p.generation == self.generation)
-            .filter(|(_, p)| !p.host.as_ref().is_some_and(Vec::is_empty))
+            .filter(|(_, p)| !p.host.as_ref().is_some_and(|h| h.is_empty()))
             // KV out of the pool stays for reset_pool to drop: the carry copies blocks.
             .filter(|(_, p)| p.kv.is_none() && self.blocks.in_pool(&p.blocks) == p.blocks.len())
             .map(|(&session, _)| session)
@@ -2734,13 +2736,13 @@ impl Scheduler {
     /// sequence that [`StepPlan::spills`] listed.
     pub(crate) fn spilled(&mut self, session: u64, state: Option<Vec<u8>>) {
         // Only the copy the step planned: a park since then holds its own state.
-        let Some(p) =
-            (self.parked.get_mut(&session)).filter(|p| p.host.as_ref().is_some_and(Vec::is_empty))
+        let Some(p) = (self.parked.get_mut(&session))
+            .filter(|p| p.host.as_ref().is_some_and(|h| h.is_empty()))
         else {
             return;
         };
         match state {
-            Some(state) => p.host = Some(state),
+            Some(state) => p.host = Some(Arc::new(state)),
             None => {
                 let slot = self.drop_parked(session, &mut 0);
                 self.free_slots.extend(slot);
@@ -2830,7 +2832,7 @@ impl Scheduler {
         let file = match state_files_async() {
             true => StateFile::write(
                 self.kv_spill_dir.as_deref(),
-                p.host.take().expect("a state"),
+                Arc::unwrap_or_clone(p.host.take().expect("a state")),
             ),
             false => to_file(
                 self.kv_spill_dir.as_deref(),
@@ -2864,7 +2866,7 @@ impl Scheduler {
             eprintln!("larch_state_disk,read,{session},{}", file.prefetched());
         }
         match file.take() {
-            Ok(state) => p.host = Some(state),
+            Ok(state) => p.host = Some(Arc::new(state)),
             Err(_) => {
                 eprintln!(
                     "larch: a parked state could not be read back from disk; its history is read again"
@@ -2905,6 +2907,35 @@ impl Scheduler {
                 p.cut = Some((at, Held::Disk(file.prefetch())));
             }
         }
+    }
+
+    /// The parked states in host memory that the first `n` waiting requests' starts load, shared
+    /// ([`Seq::host`], or the checkpoint a turn resumes at, [`Self::resume_at_cut`], as
+    /// [`Self::prefetch_states`] picks them), at most `most`: for a thread to read their pages
+    /// back in while they wait (the engine's LARCH_STATE_WARM=1).
+    pub(crate) fn warm_states(&self, n: usize, most: usize) -> Vec<Arc<Vec<u8>>> {
+        let mut states = Vec::new();
+        for id in self.waiting.iter().take(n) {
+            let Some(r) = self.reqs.get(id) else {
+                continue;
+            };
+            let Some(p) = self.parked.get(&r.session) else {
+                continue;
+            };
+            let lcp = (p.tokens.iter().zip(&r.seq.tokens))
+                .take_while(|(a, b)| a == b)
+                .count();
+            let state = match (lcp < p.n_kv, &p.cut) {
+                (true, Some((_, Held::Ram(cut)))) => Some(cut),
+                (true, _) => None,
+                (false, _) => p.host.as_ref().filter(|h| !h.is_empty()),
+            };
+            states.extend(state.cloned());
+            if states.len() >= most {
+                break;
+            }
+        }
+        states
     }
 
     /// Parked KV out of the pool now, in blocks.
@@ -2999,9 +3030,9 @@ impl Scheduler {
         }
         let p = self.parked.get_mut(&session).expect("parked");
         let state = match p.cut.take().expect("cut").1 {
-            Held::Ram(state) => Arc::unwrap_or_clone(state),
+            Held::Ram(state) => state,
             Held::Disk(file) => match file.take() {
-                Ok(state) => state,
+                Ok(state) => Arc::new(state),
                 // Its parked state at the end still stands; only this way back is lost.
                 Err(_) => {
                     eprintln!("larch: a checkpoint could not be read back from disk");
@@ -3762,7 +3793,7 @@ impl Scheduler {
         if self.state_size > 0 && self.spill_room(&mut plan.n_reclaimed) {
             let p = self.parked.get_mut(&session).expect("parked");
             let slot = p.state.take().expect("a slot");
-            p.host = Some(Vec::new());
+            p.host = Some(Arc::new(Vec::new()));
             plan.spills.push((slot, session));
             return Some(slot);
         }
@@ -4915,7 +4946,7 @@ impl Scheduler {
             // A parked state this step copies to host memory loads on the next one.
             let session = self.reqs[&id].session;
             if (self.parked.get(&session))
-                .is_some_and(|p| p.host.as_ref().is_some_and(Vec::is_empty))
+                .is_some_and(|p| p.host.as_ref().is_some_and(|h| h.is_empty()))
             {
                 return false;
             }
@@ -4976,7 +5007,7 @@ impl Scheduler {
                 let r = self.reqs.get_mut(&id).expect("request");
                 r.state_slot = Some(slot);
                 if let Some(state) = host {
-                    plan.loads.push((slot, state.into()));
+                    plan.loads.push((slot, Checkpoint::Ram(state)));
                 } else if held.is_none() && start > 0 {
                     // A start past 0 with no parked state starts at a checkpoint.
                     let block = r.seq.blocks[start / BLOCK_TOKENS - 1];
@@ -10949,6 +10980,49 @@ mod tests {
             "it waits for the copy"
         );
         run_all(&mut s, &limits, &[90], &mut t);
+        assert_eq!(cached(&rx), 64);
+        s.check();
+    }
+
+    /// The parked states [`Scheduler::warm_states`] names for a thread to read ahead (the
+    /// engine's LARCH_STATE_WARM=1) are the ones the next starts load: a waiting turn's own state
+    /// in host memory, shared, not a copy; none for a turn whose state is still in its slot, or
+    /// for a waiting request with nothing parked.
+    #[test]
+    fn the_states_read_ahead_are_those_the_starts_load() {
+        let mut s = Scheduler::new(256);
+        s.set_state_slots(2);
+        s.state_size = 1;
+        let limits = lim(Policy::DecodeFirst, 2, 512, 0.99);
+        let mut t = 0;
+        let a = conversation(1, 64);
+        for (id, prompt) in [(1, a.clone()), (3, conversation(3, 64))] {
+            let (r, _rx, _) = req(id, prompt, 1, id);
+            s.admit(r);
+            run_all(&mut s, &limits, &[90], &mut t);
+        }
+        let (r, _b, _) = req(2, conversation(2, 40), 1, 2);
+        s.admit(r);
+        assert!(s.warm_states(4, 2).is_empty(), "nothing parked");
+        let mut next = a.clone();
+        next.extend(conversation(11, 20));
+        let rx = agent_turn(&mut s, 4, 1, &next);
+        assert!(s.warm_states(4, 2).is_empty(), "a state in its slot");
+        let plan = step(&mut s, &limits, &[90], &mut t);
+        assert_eq!(plan.spills.iter().map(|s| s.1).collect::<Vec<_>>(), [1]);
+        // Its state is in host memory now, and its turn waits.
+        let ahead = s.warm_states(4, 2);
+        assert_eq!(ahead.len(), 1, "the waiting turn's state");
+        let mut loaded = None;
+        while !s.is_idle() {
+            let plan = step(&mut s, &limits, &[90], &mut t);
+            for (_, state) in &plan.loads {
+                if let Checkpoint::Ram(state) = state {
+                    loaded.get_or_insert(Arc::ptr_eq(state, &ahead[0]));
+                }
+            }
+        }
+        assert_eq!(loaded, Some(true), "its start loads the state read ahead");
         assert_eq!(cached(&rx), 64);
         s.check();
     }

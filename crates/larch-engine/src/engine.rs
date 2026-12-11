@@ -263,6 +263,85 @@ fn load_touch(bytes: &[u8]) -> Option<Duration> {
     Some(t.elapsed())
 }
 
+/// LARCH_STATE_WARM=1: a thread of its own ([`Warm`]) reads one byte of each 16 KiB page of the
+/// parked states in host memory that the next steps load, so the pages macOS compressed (or
+/// swapped out) while a state waited come back off the engine thread: while a step runs, those
+/// of the first waiting requests ([`Scheduler::warm_states`]); before a step, those it loads
+/// ([`StepPlan::loads`]) while the engine thread moves KV and spills states, the loads waiting
+/// for the rest. DG1 (M5, q36, 16 conversations, 11 Dec): 107 loads from host memory a run each
+/// first waited 55.6 ms on page faults (p90 256 ms) for a 4.4 ms copy. Off by default until a
+/// Mac A/B measures it.
+fn state_warm() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARCH_STATE_WARM").is_ok_and(|v| v == "1"))
+}
+
+/// The waiting requests whose parked states [`state_warm`] reads while a step runs, and the most
+/// states it reads (64 MB each on q36): the next starts' at 16 conversations.
+const WARM_AHEAD: (usize, usize) = (4, 2);
+
+/// A thread reading one byte of each 16 KiB page of some host states ([`state_warm`]) until it
+/// read them all or [`Warm::stop`] asks it to stop. It holds them (shared) only until it ends,
+/// which [`Warm::stop`] and [`Warm::wait`] wait for, so a load, move or spare that follows finds
+/// no other owner (a dropped `Warm` leaves its thread to end alone).
+struct Warm {
+    stop: Arc<AtomicBool>,
+    job: std::thread::JoinHandle<usize>,
+}
+
+impl Warm {
+    /// Starts reading `states`; None where there are none or no thread starts.
+    fn start(states: Vec<Arc<Vec<u8>>>) -> Option<Self> {
+        if states.is_empty() {
+            return None;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let quit = stop.clone();
+        let job = std::thread::Builder::new()
+            .name("larch-state-warm".into())
+            .spawn(move || touch_pages(&states, &quit))
+            .ok()?;
+        Some(Self { stop, job })
+    }
+
+    /// Stops the thread at its next page and waits for it: the pages it read stay read. Returns
+    /// the pages it read.
+    fn stop(self) -> usize {
+        self.stop.store(true, Ordering::Relaxed);
+        self.wait()
+    }
+
+    /// Waits for the thread to read every page; returns the pages it read.
+    fn wait(self) -> usize {
+        self.job.join().unwrap_or(0)
+    }
+}
+
+/// Reads one byte of each 16 KiB page of each of `states` until `stop`; returns the pages read.
+fn touch_pages(states: &[Arc<Vec<u8>>], stop: &AtomicBool) -> usize {
+    let mut pages = 0;
+    for state in states {
+        for page in state.chunks(16 << 10) {
+            if stop.load(Ordering::Relaxed) {
+                return pages;
+            }
+            std::hint::black_box(page[0]);
+            pages += 1;
+        }
+    }
+    pages
+}
+
+/// The states of `loads` in host memory, shared, for [`Warm`].
+fn ram_states(loads: &[(u32, Checkpoint)]) -> Vec<Arc<Vec<u8>>> {
+    (loads.iter())
+        .filter_map(|(_, state)| match state {
+            Checkpoint::Ram(state) => Some(state.clone()),
+            Checkpoint::File(..) => None,
+        })
+        .collect()
+}
+
 fn verify_time(plan: &StepPlan, check: bool, wall_ns: u64, gpu_ns: Option<u64>, kv: u64) {
     static PLAIN1: AtomicU64 = AtomicU64::new(0);
     if !verify_time_on() {
@@ -763,6 +842,9 @@ pub(crate) struct Engine {
     spare_states: Vec<Vec<u8>>,
     /// Zeroed host state buffers a thread allocates ahead of the saves ([`state_prealloc`]).
     prealloc: Prealloc,
+    /// The thread reading parked states' pages in ahead of their loads ([`state_warm`]): the
+    /// step's own loads' during its prep, the next starts' while it runs.
+    warm: Option<Warm>,
     /// Checks may share a prompt's step ([`crate::sched::guess_in_prompt`], `LARCH_GUESS_IN_PROMPT=1`)
     /// on a model that takes such steps.
     mix: bool,
@@ -3210,6 +3292,7 @@ impl Engine {
             stage: Vec::new(),
             spare_states: Vec::new(),
             prealloc: Prealloc::default(),
+            warm: None,
             mix: crate::sched::guess_in_prompt(),
             mixed_refused: false,
             kv_stages: KvStages::default(),
@@ -5795,6 +5878,10 @@ impl Engine {
     }
 
     fn step(&mut self) -> Result<(), KError> {
+        // The states read while the last step ran: no longer, before anything moves or loads one.
+        if let Some(warm) = self.warm.take() {
+            warm.stop();
+        }
         if self.failed() {
             return Ok(());
         }
@@ -5855,6 +5942,11 @@ impl Engine {
             None => self.sched.schedule_with(&lim, start, None),
         };
         phase_mark("prep");
+        // This step's loads from host memory, read while the engine thread moves KV and spills
+        // states below; the loads wait for the rest.
+        if state_warm() {
+            self.warm = Warm::start(ram_states(&plan.loads));
+        }
         self.watch_pressure(&plan, start);
         // The plan's reclaims reach the ring before anything below can fail, so no span ever names
         // a ReclaimEvent that was not written.
@@ -5974,6 +6066,13 @@ impl Engine {
         // Before the step: each load and copy is a state where its row starts, a checkpoint's
         // or its snapshot.
         phase_mark("prep:loads");
+        if let Some(warm) = self.warm.take() {
+            let t = Instant::now();
+            let pages = warm.wait();
+            if state_touch_time() {
+                eprintln!("larch_state_warm,{pages},{}", t.elapsed().as_micros());
+            }
+        }
         let model = &mut self.loaded.as_mut().expect("loaded engine").model;
         let mut unread = Vec::new();
         for (slot, state) in &plan.loads {
@@ -6024,6 +6123,11 @@ impl Engine {
         let as_check = self.decodes_as_check(&plan);
         let treed =
             (plan.prefill.iter()).any(|p| self.sched.req(p.0).is_some_and(|r| !r.tree.is_empty()));
+        // The next starts' states, read while this step runs.
+        if state_warm() {
+            let (n, most) = WARM_AHEAD;
+            self.warm = Warm::start(self.sched.warm_states(n, most));
+        }
         phase_mark("exec");
         let wall = Instant::now();
         let ran = match self.execute(&plan) {
@@ -8106,6 +8210,34 @@ mod tests {
             SPARE_STATES - 1,
             "no spare of another size taken"
         );
+    }
+
+    /// [`Warm`] reads one byte of each 16 KiB page of its states and then lets them go, so a
+    /// load, move or spare after [`Warm::wait`] or [`Warm::stop`] finds no other owner; a stop
+    /// asked before a page reads no more; no state, no thread.
+    #[test]
+    fn a_warm_thread_reads_every_page_and_lets_go() {
+        use crate::engine::{Warm, ram_states, touch_pages};
+        use crate::prefix::Checkpoint;
+        use std::sync::atomic::AtomicBool;
+        let (a, b) = (Arc::new(vec![1u8; 100_000]), Arc::new(vec![2u8; 16 << 10]));
+        let warm = Warm::start(vec![a.clone(), b.clone()]).expect("a thread");
+        assert_eq!(warm.wait(), 7 + 1);
+        assert_eq!((Arc::strong_count(&a), Arc::strong_count(&b)), (1, 1));
+        assert_eq!(
+            touch_pages(std::slice::from_ref(&a), &AtomicBool::new(true)),
+            0
+        );
+        let warm = Warm::start(vec![a.clone(), b.clone()]).expect("a thread");
+        assert!(warm.stop() <= 8);
+        assert_eq!((Arc::strong_count(&a), Arc::strong_count(&b)), (1, 1));
+        assert!(Warm::start(Vec::new()).is_none());
+        let loads = [
+            (0, Checkpoint::Ram(a.clone())),
+            (1, Checkpoint::Ram(b.clone())),
+        ];
+        let states = ram_states(&loads);
+        assert!(Arc::ptr_eq(&states[0], &a) && Arc::ptr_eq(&states[1], &b));
     }
 
     /// [`Prealloc`]'s thread allocates zeroed buffers of the asked size until they and the spares
