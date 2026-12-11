@@ -583,6 +583,41 @@ fn forced_guesses() -> usize {
     })
 }
 
+/// LARCH_GUESS_TAPER=<n>: a check's most guesses falls from the load's (LARCH_DRAFTER_GUESSES)
+/// to `n` as more chats decode ([`taper`]). Unset or 0: every step keeps the load's. At 16
+/// conversations on the 24 GB M5 3 guesses beat 4 and 7 (SE2, GU1, 11 Dec) at 8 decoding chats,
+/// while at 1 chat the 7-guess load ran 8.5% faster than the 3-guess one (PERF, 11 Dec): a cap
+/// that follows the chats may keep both.
+// ponytail: off until a Mac A/B at 1, 4 and 16 chats.
+fn guess_taper() -> usize {
+    static K: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *K.get_or_init(|| {
+        std::env::var("LARCH_GUESS_TAPER")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    })
+}
+
+/// The chats decoding at which [`taper`] keeps the load's cap, and from which it gives `many`.
+const TAPER_FEW: usize = 2;
+const TAPER_MANY: usize = 6;
+
+/// The most guesses a check tries while `decoding` chats decode: `full` (the load's) at
+/// [`TAPER_FEW`] chats or fewer, `many` at [`TAPER_MANY`] or more, the straight line between them
+/// rounded to the nearest; `full` where `many` is 0 or not below it.
+pub(crate) fn taper(full: usize, many: usize, decoding: usize) -> usize {
+    if many == 0 || many >= full || decoding <= TAPER_FEW {
+        return full;
+    }
+    if decoding >= TAPER_MANY {
+        return many;
+    }
+    let (span, past) = (TAPER_MANY - TAPER_FEW, decoding - TAPER_FEW);
+    // full - (full - many) * past / span, rounded half up.
+    full - ((full - many) * past * 2 + span) / (span * 2)
+}
+
 /// LARCH_CUT_ROOM_PARKED=1 ([`Scheduler::cut_room`]): off by default until a Mac A/B at 16
 /// conversations shows it keeps every checkpoint (evaluated prompt tokens) and gains. Known: two
 /// turns starting side by side on 3 slots can lose one history-end snapshot
@@ -1583,6 +1618,9 @@ pub(crate) struct Scheduler {
     pub(crate) tree_min: usize,
     /// The most guesses a sequence's check step tries; 0 turns guessing off.
     pub(crate) guess_max: usize,
+    /// The most guesses a check tries once [`TAPER_MANY`] chats decode ([`taper`]); 0 keeps
+    /// [`Self::guess_max`] at every count. LARCH_GUESS_TAPER initializes it.
+    pub(crate) guess_taper: usize,
     /// The most sequences a step checks (the load's guessing chats, [`crate::EngineOptions::guess_chats`]),
     /// however many decode: the rest decode a row each, and the measured cost sizes each check.
     pub(crate) guess_chats: usize,
@@ -1763,6 +1801,7 @@ impl Scheduler {
             #[cfg(test)]
             tree_min: 0,
             guess_max: 0,
+            guess_taper: guess_taper(),
             guess_chats: CHECK_ROWS,
             fast_checks: false,
             accept: Hits::default(),
@@ -4278,7 +4317,8 @@ impl Scheduler {
     fn barred(&mut self, id: u64, room: usize, plan: &StepPlan) -> Result<usize, Unguessed> {
         let r = self.reqs.get_mut(&id).expect("request");
         let left = r.max_tokens.saturating_sub(r.generated + 1) as usize;
-        let max = self.guess_max.min(room).min(left);
+        let cap = taper(self.guess_max, self.guess_taper, plan.decoding);
+        let max = cap.min(room).min(left);
         if room == 0 {
             Err(match plan.guess_room {
                 0 => plan.unroomed,
@@ -10031,6 +10071,49 @@ mod tests {
             assert_eq!(plan.prefill.len(), chats, "{chats}");
             assert_eq!(plan.decode.len(), 3 - chats, "{chats}");
             assert!(plan.guessed > 0, "{chats}");
+        }
+    }
+
+    /// [`taper`]: the load's cap at two chats or fewer, `many` from six, the rounded line between,
+    /// and the load's cap wherever `many` would not lower it.
+    #[test]
+    fn the_guess_cap_tapers_with_the_chats_decoding() {
+        let caps: Vec<usize> = (0..=9).map(|n| taper(7, 3, n)).collect();
+        assert_eq!(caps, [7, 7, 7, 6, 5, 4, 3, 3, 3, 3]);
+        assert_eq!(
+            (1..=9).map(|n| taper(4, 2, n)).collect::<Vec<_>>(),
+            [4, 4, 3, 3, 2, 2, 2, 2, 2]
+        );
+        for n in 0..=9 {
+            assert_eq!(taper(7, 0, n), 7, "off");
+            assert_eq!(taper(3, 3, n), 3, "not below");
+            assert_eq!(taper(3, 5, n), 3, "never above the load's");
+        }
+    }
+
+    /// With [`Scheduler::guess_taper`] a check tries the load's guesses while few chats decode and
+    /// the tapered cap while many do; unset, every check tries the load's.
+    #[test]
+    fn a_check_tries_the_tapered_cap() {
+        for (chats, taper_to, most) in [(1, 3, 7), (2, 3, 7), (4, 3, 5), (6, 3, 3), (6, 0, 7)] {
+            let prompts: Vec<(u64, usize)> = (1..=chats).map(|id| (id, 3)).collect();
+            let (mut s, limits, _rx) = guessing(256, &prompts);
+            (s.guess_max, s.guess_taper, s.drafter) = (7, taper_to, Box::new(GuessRight));
+            s.pool_guesses = false;
+            s.guess_chats = 8;
+            let plan = s.schedule(&limits, 1);
+            complete_right(&mut s, &plan, 1);
+            let plan = s.schedule(&limits, 2);
+            assert_eq!(plan.decoding, chats as usize, "{chats}");
+            let tried: Vec<usize> = (plan.prefill.iter())
+                .map(|p| s.reqs[&p.0].guesses)
+                .collect();
+            assert!(!tried.is_empty(), "{chats} {taper_to}: no check");
+            assert!(
+                tried.iter().all(|&g| g <= most),
+                "{chats} {taper_to}: {tried:?}"
+            );
+            assert!(tried.contains(&most), "{chats} {taper_to}: {tried:?}");
         }
     }
 
