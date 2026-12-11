@@ -133,9 +133,28 @@ pub struct Options {
     /// `chat_template_kwargs.enable_thinking` or Ollama's `think`, or with Anthropic's `thinking`.
     #[arg(long, value_parser = ["on", "off"])]
     pub thinking: Option<String>,
+    /// Chats answered at once (`max_batch_seqs`). Fewer stream each chat's tokens faster while the
+    /// rest wait longer for their first token; more finish more in total. With a drafter the
+    /// default is 4; a hybrid model (Qwen 3.5/3.6) answers at most 8 at once.
+    /// `--set max_batch_seqs` wins over it.
+    // `--help` prints this text as written: keep the default's number in step with
+    // SERVE_DRAFTER_SEATS.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=64))]
+    pub seats: Option<u32>,
     /// Startup knob assignment, repeatable.
     #[arg(long = "set")]
     pub set: Vec<String>,
+}
+
+/// The `max_batch_seqs` serve sets, None where it leaves the knob to `--set` or its default:
+/// `--set max_batch_seqs` (`set`) wins, then `--seats` (`asked`), then with a drafter (`drafter`)
+/// [`SERVE_DRAFTER_SEATS`] unless LARCH_SERVE_SEATS=0 (`env_off`).
+fn serve_seats(asked: Option<u32>, set: bool, drafter: bool, env_off: bool) -> Option<u32> {
+    match (set, asked) {
+        (true, _) => None,
+        (false, Some(n)) => Some(n),
+        (false, None) => (drafter && !env_off).then_some(SERVE_DRAFTER_SEATS),
+    }
 }
 
 /// Loads the model, then serves until the process is stopped.
@@ -222,13 +241,15 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
     // against 110.7-110.9 at four seats, 9 Dec). LARCH_SERVE_SEATS=0 keeps the knob's default.
     // ponytail: four is the 24 GB measurement; size the seats from the drafter's plan once a
     // 64 GB Mac shows eight seats beat four there.
-    if let Some(drafter) = crate::set_drafter_beside(&mut load) {
+    let drafter = crate::set_drafter_beside(&mut load);
+    if let Some(drafter) = &drafter {
         writeln!(err, "larch: drafter {}", drafter.display())?;
-        let seats_set = (load.knob_overrides.iter()).any(|(k, _)| *k == knob_id::MAX_BATCH_SEQS);
-        if !seats_set && !env::var("LARCH_SERVE_SEATS").is_ok_and(|v| v == "0") {
-            load.knob_overrides
-                .push((knob_id::MAX_BATCH_SEQS, f64::from(SERVE_DRAFTER_SEATS)));
-        }
+    }
+    let seats_set = (load.knob_overrides.iter()).any(|(k, _)| *k == knob_id::MAX_BATCH_SEQS);
+    let env_off = env::var("LARCH_SERVE_SEATS").is_ok_and(|v| v == "0");
+    if let Some(n) = serve_seats(opts.seats, seats_set, drafter.is_some(), env_off) {
+        load.knob_overrides
+            .push((knob_id::MAX_BATCH_SEQS, f64::from(n)));
     }
     // An agent waits on its whole next turn, so a new prompt runs at once beside the others'
     // replies rather than in paced pieces: on a 24 GB Mac four agents' first-token p50 fell from
@@ -2890,6 +2911,29 @@ fn event(out: &mut impl Write, v: &Value) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// `--set max_batch_seqs` wins, then `--seats`, then the drafter's default unless
+    /// LARCH_SERVE_SEATS=0; without a drafter serve leaves the knob alone.
+    #[test]
+    fn seats_come_from_the_set_then_the_flag_then_the_drafter() {
+        use super::{SERVE_DRAFTER_SEATS, serve_seats};
+        let d = Some(SERVE_DRAFTER_SEATS);
+        for (asked, set, drafter, env_off, want) in [
+            (None, false, true, false, d),
+            (None, false, true, true, None),
+            (None, false, false, false, None),
+            (Some(4), false, true, false, Some(4)),
+            (Some(4), false, false, true, Some(4)),
+            (Some(4), true, true, false, None),
+            (None, true, true, false, None),
+        ] {
+            assert_eq!(
+                serve_seats(asked, set, drafter, env_off),
+                want,
+                "{asked:?} {set} {drafter} {env_off}"
+            );
+        }
+    }
+
     use std::{
         net::Shutdown,
         sync::{
