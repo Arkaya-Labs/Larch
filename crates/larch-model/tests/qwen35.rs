@@ -2117,6 +2117,11 @@ impl PartDiffs {
             .collect()
     }
 
+    /// The largest rel, 0 for no rows.
+    fn max(&self) -> f32 {
+        self.rows.iter().fold(0f32, |m, r| m.max(r.1))
+    }
+
     /// max and p90 of rel, rows within 2%, rows over it, top-token agreement.
     fn line(&self) -> String {
         let mut rel: Vec<f32> = self.rows.iter().map(|r| r.1).collect();
@@ -2137,21 +2142,89 @@ impl PartDiffs {
             rel.len()
         )
     }
+
+    /// Prints [`Self::line`] for the part `name` of `what`, and with `diag` every row.
+    fn print(&self, what: &str, name: &str, diag: bool) {
+        println!("{what}: {name}: {}", self.line());
+        if diag {
+            for &(i, rel, diff, scale, top, gap) in &self.rows {
+                println!(
+                    "  {name} row {i}: rel {rel:.5} ({diff:.4} of {scale:.3}), top the same {top}, top-two gap {gap:.4}"
+                );
+            }
+        }
+    }
 }
 
-/// [`a_mixed_step_matches_its_checks_then_its_prompt`] on a real hybrid GGUF and device (a Mac's Metal is
-/// device 0), one load, against the same check step followed by the chunk as its own prompt step (so the
-/// chunk's rows take a prompt step's kernels in both arms where checks are not exact). A device kernel may
-/// compute a row by the step's rows (see [`prompt_rows_beside_another_prompt_on_a_device`] for what that
-/// alone does), and a mixed step has more rows than either step it replaces, so this asserts within
-/// bounds: every row's logits within 2% of the row's largest logit (the bound the drafter and learn
-/// references hold a device's logits to: the same sums in another order), and the same top token at
-/// every check row and the chunk's last row, unless the reference's top two are closer than the row's
-/// largest difference. Under exact checks (LARCH_EXACT_CHECKS=1 on Metal) the check rows are
-/// row-invariant, so they must match bit for bit. It prints, per part (check rows, chunk rows, the last
-/// decode step), max and p90 of each row's largest difference over its largest logit, the rows over 2%
-/// and top-token agreement, and whether each slot's state is the same, for every case before it asserts;
-/// LARCH_MIXED_DIAG=1 also prints every row:
+/// How far a mixed step may move a prompt's rows on a device ([`a_mixed_step_on_a_device`]), as a multiple of the
+/// largest move ordinary batching makes at the same place ([`beside_another_prompt`]); the bound is never under
+/// 2%. On q36 (M5, 11 Dec) a mixed step's largest move was 0.68 to 1.22 times ordinary batching's, step by step,
+/// over chunks of 100 and 150 rows.
+const MIXED_OVER_PLAIN: f32 = 1.5;
+
+/// The parts [`beside_another_prompt`] measures, in its order.
+const BESIDE_PARTS: [&str; 3] = [
+    "step 1's chunk rows",
+    "step 2's chunk rows",
+    "decode row after",
+];
+
+/// What ordinary batching does to a prompt's rows on `run`'s device: two chunks of `len` rows of a prompt (slot 3,
+/// after 6 rows of it, the chunks [`mixed_arm`] feeds), each in a plain prompt step of its own rows, against the
+/// same chunks each after 10 rows of another sequence's prompt (slot 0, from its start) in one prompt step, no
+/// checks, then a decode row of the prompt. The second step starts from the state the first left, as a mixed
+/// arm's second check step does. Returns the rows' differences by [`BESIDE_PARTS`] and whether slot 3's state is
+/// the same; asserts finite logits.
+fn beside_another_prompt(run: &mut Run, len: usize) -> ([PartDiffs; 3], bool) {
+    // The other prompt's 10 rows a step.
+    let (pp, other, o) = (tokens(320, 74), tokens(20, 71), 10);
+    let [alone, beside] = [false, true].map(|beside| {
+        for slot in [0, 3] {
+            run.model.reset_state(&run.s, slot).unwrap();
+        }
+        run.sequence(3, &pp[..6], 6);
+        let mut logits = Vec::new();
+        for step in 0..2 {
+            let at = 6 + step * len;
+            let chunk = Part::prefill(3, at as i32, &pp[at..at + len]);
+            logits.extend(match beside {
+                true => {
+                    let rows = &other[o * step..o * (step + 1)];
+                    let first = Part::prefill(0, (o * step) as i32, rows);
+                    run.step(&[first, chunk]).split_off(o)
+                }
+                false => run.step(&[chunk]),
+            });
+        }
+        logits.extend(run.step(&[Part::decode(3, (6 + 2 * len) as i32, pp[0])]));
+        (logits, run.model.state_bytes(&run.s, 3).unwrap())
+    });
+    let mut parts: [PartDiffs; 3] = Default::default();
+    for (i, (want, got)) in alone.0.iter().zip(&beside.0).enumerate() {
+        assert!(
+            got.iter().all(|x| x.is_finite()),
+            "{len}-row chunks beside another prompt: row {i} not finite"
+        );
+        parts[(i / len).min(2)].add(i, want, got);
+    }
+    (parts, alone.1 == beside.1)
+}
+
+/// [`a_mixed_step_matches_its_checks_then_its_prompt`] on a real hybrid GGUF and device (a Mac's Metal is device 0),
+/// one load, against the same check step followed by the chunk as its own prompt step (so the chunk's rows take a
+/// prompt step's kernels in both arms where checks are not exact). A device kernel may compute a row by the step's
+/// rows, and a mixed step has more rows than either step it replaces, so this asserts within bounds. Every check
+/// row's logits are within 2% of the row's largest logit (the bound the drafter and learn references hold a
+/// device's logits to: the same sums in another order). The chunk's rows of each step, and the prompt's row in the
+/// last decode step, move no more than [`MIXED_OVER_PLAIN`] times as far as ordinary batching moves the same rows
+/// ([`beside_another_prompt`]: the same chunks beside another prompt's rows, measured on the same load), and never
+/// past 2% where that moves them less; the last step's other rows hold 2%. Every check row and the chunk's last
+/// row keep the top token, unless the reference's top two are closer than the row's largest difference. Under
+/// exact checks (LARCH_EXACT_CHECKS=1 on Metal) the check rows are row-invariant, so they must match bit for bit.
+/// It prints, per part (check rows, each step's chunk rows, the last decode step) and for ordinary batching's,
+/// max and p90 of each row's largest difference over its largest logit, the rows over 2% and top-token agreement,
+/// and whether each slot's state is the same, for every case before it asserts; LARCH_MIXED_DIAG=1 also prints
+/// every row:
 ///   LARCH_CHECK_GGUF=<model.gguf> cargo test --release -p larch-model --test qwen35 -- --ignored --nocapture a_mixed_step_on
 #[test]
 #[ignore = "needs a hybrid GGUF: LARCH_CHECK_GGUF, LARCH_CHECK_DEVICE (default 0); LARCH_MIXED_DIAG=1 prints every row"]
@@ -2172,12 +2245,14 @@ fn a_mixed_step_on_a_device() {
         let (_, len, _, (ra, rb), _) = case;
         let split = mixed_arm(&mut run, case, false, true);
         let mixed = mixed_arm(&mut run, case, true, false);
+        let (plain, _) = beside_another_prompt(&mut run, len);
         assert_eq!(split.0.len(), mixed.0.len(), "{what}");
-        // Each check step's rows: C, A's, B's, then the chunk's; then the last step's 4.
+        // Each check step's rows: C, A's, B's, then the chunk's; then the last step's 4 (C, A, B, the prompt).
         let checks = 1 + ra + rb;
         let mut parts: [PartDiffs; 3] = Default::default();
-        // The chunk rows again, by check step, for the report only (as the control prints them).
+        // The chunk rows by check step, and the last step's prompt row apart from its other rows.
         let mut steps: [PartDiffs; 2] = Default::default();
+        let mut last: [PartDiffs; 2] = Default::default();
         for (i, (want, got)) in split.0.iter().zip(&mixed.0).enumerate() {
             let at = i % (checks + len);
             let part = match i >= 2 * (checks + len) {
@@ -2190,38 +2265,41 @@ fn a_mixed_step_on_a_device() {
                 "{what}: row {i} not finite"
             );
             parts[part].add(i, want, got);
-            if part == 1 {
-                steps[i / (checks + len)].add(i, want, got);
+            match part {
+                1 => steps[i / (checks + len)].add(i, want, got),
+                2 => last[usize::from(i + 1 == split.0.len())].add(i, want, got),
+                _ => {}
             }
             if exact && part == 0 && want != got {
                 failed.push(format!("{what}: exact check row {i} differs"));
             }
         }
-        let names = ["check rows", "chunk rows", "last step"];
-        let by_step = ["step 1's chunk rows", "step 2's chunk rows"];
-        for (name, p) in by_step.iter().zip(&steps) {
-            println!("{what}: {name}: {}", p.line());
+        for (name, p) in BESIDE_PARTS.iter().zip(&plain) {
+            p.print(&what, &format!("ordinary batching, {name}"), false);
         }
-        for (name, p) in names.iter().zip(&parts) {
-            println!("{what}: {name}: {}", p.line());
-            if diag {
-                for &(i, rel, diff, scale, top, gap) in &p.rows {
-                    println!(
-                        "  {name} row {i}: rel {rel:.5} ({diff:.4} of {scale:.3}), top the same {top}, top-two gap {gap:.4}"
-                    );
-                }
-            }
+        parts[1].print(&what, "chunk rows", false);
+        parts[2].print(&what, "last step", false);
+        let beyond = |p: &PartDiffs| (MIXED_OVER_PLAIN * p.max()).max(0.02);
+        let bounded = [
+            ("check rows", &parts[0], 0.02),
+            ("step 1's chunk rows", &steps[0], beyond(&plain[0])),
+            ("step 2's chunk rows", &steps[1], beyond(&plain[1])),
+            ("last step's C, A and B", &last[0], 0.02),
+            ("last step's prompt row", &last[1], beyond(&plain[2])),
+        ];
+        for (name, p, bound) in bounded {
+            p.print(&what, &format!("{name} (bound {bound:.4})"), diag);
             for &(i, rel, diff, scale, _, _) in &p.rows {
-                if rel > 0.02 {
+                if rel > bound {
                     failed.push(format!(
-                        "{what}: {name} row {i} off by {diff} against {scale}"
+                        "{what}: {name} row {i} off by {diff} against {scale} (bound {bound:.4})"
                     ));
                 }
             }
         }
         // The top token of every check row and of each chunk's last row (rows checks + len - 1 of each step).
-        let last = |i: usize| i % (checks + len) == checks + len - 1;
-        let tops = (parts[0].rows.iter()).chain(parts[1].rows.iter().filter(|r| last(r.0)));
+        let ends = |i: usize| i % (checks + len) == checks + len - 1;
+        let tops = (parts[0].rows.iter()).chain(parts[1].rows.iter().filter(|r| ends(r.0)));
         for &(i, _, diff, _, top, gap) in tops {
             if !top && gap >= diff {
                 failed.push(format!("{what}: row {i}'s top token differs (top-two gap {gap}, largest difference {diff})"));
@@ -2238,11 +2316,8 @@ fn a_mixed_step_on_a_device() {
     );
 }
 
-/// What a step's row count alone does to a prompt's rows on a real GGUF and device: two chunks of a prompt (slot
-/// 3, after 6 rows of it), each in a plain prompt step of its own rows, against the same chunks each after 10 rows
-/// of another sequence's prompt (slot 0, from its start) in one prompt step, no checks, for chunks of 100 and 150
-/// rows, then a decode row of the prompt. The control for [`a_mixed_step_on_a_device`]'s chunk rows, step by step:
-/// the second step starts from the state the first left, as the mixed test's second check step does. A
+/// [`beside_another_prompt`] on a real GGUF and device for chunks of 100 and 150 rows: what a step's row count
+/// alone does to a prompt's rows, the reference [`a_mixed_step_on_a_device`] holds its chunk rows to. A
 /// measurement: it prints each step's chunk rows and the decode row after as [`a_mixed_step_on_a_device`]'s
 /// per-part lines, and whether slot 3's state is the same, and asserts only finite logits; LARCH_MIXED_DIAG=1
 /// also prints every row:
@@ -2254,55 +2329,13 @@ fn prompt_rows_beside_another_prompt_on_a_device() {
     let dev = check_device();
     let diag = std::env::var("LARCH_MIXED_DIAG").is_ok_and(|v| v == "1");
     let mut run = mixed_run(&path, &dev);
-    // The other prompt's 10 rows a step.
-    let (pp, other, o) = (tokens(320, 74), tokens(20, 71), 10);
     for len in [100, 150] {
         let what = format!("{}: {len}-row chunks", path.display());
-        let [alone, beside] = [false, true].map(|beside| {
-            for slot in [0, 3] {
-                run.model.reset_state(&run.s, slot).unwrap();
-            }
-            run.sequence(3, &pp[..6], 6);
-            let mut logits = Vec::new();
-            for step in 0..2 {
-                let at = 6 + step * len;
-                let chunk = Part::prefill(3, at as i32, &pp[at..at + len]);
-                logits.extend(match beside {
-                    true => {
-                        let rows = &other[o * step..o * (step + 1)];
-                        let first = Part::prefill(0, (o * step) as i32, rows);
-                        run.step(&[first, chunk]).split_off(o)
-                    }
-                    false => run.step(&[chunk]),
-                });
-            }
-            logits.extend(run.step(&[Part::decode(3, (6 + 2 * len) as i32, pp[0])]));
-            (logits, run.model.state_bytes(&run.s, 3).unwrap())
-        });
-        let mut parts: [PartDiffs; 3] = Default::default();
-        for (i, (want, got)) in alone.0.iter().zip(&beside.0).enumerate() {
-            assert!(
-                got.iter().all(|x| x.is_finite()),
-                "{what}: row {i} not finite"
-            );
-            parts[(i / len).min(2)].add(i, want, got);
+        let (parts, same) = beside_another_prompt(&mut run, len);
+        for (name, p) in BESIDE_PARTS.iter().zip(&parts) {
+            p.print(&what, name, diag);
         }
-        let names = [
-            "step 1's chunk rows",
-            "step 2's chunk rows",
-            "decode row after",
-        ];
-        for (name, p) in names.iter().zip(&parts) {
-            println!("{what}: {name}: {}", p.line());
-            if diag {
-                for &(i, rel, diff, scale, top, gap) in &p.rows {
-                    println!(
-                        "  {name} row {i}: rel {rel:.5} ({diff:.4} of {scale:.3}), top the same {top}, top-two gap {gap:.4}"
-                    );
-                }
-            }
-        }
-        println!("{what}: slot 3's state the same: {}", alone.1 == beside.1);
+        println!("{what}: slot 3's state the same: {same}");
     }
 }
 
