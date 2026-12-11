@@ -55,6 +55,21 @@ pub fn exact_checks(backend: Backend) -> bool {
         .unwrap_or(backend != Backend::Metal)
 }
 
+/// Whether a check step's rows on `backend` attend at decode's split count
+/// ([`StepBatch::attn_splits`]), so a guessing load must hold that count while checks can run:
+/// with [`exact_checks`], or with `LARCH_CHECK_SPAN=0`, a measuring switch that keeps decode's
+/// splits without them. Otherwise a check's rows attend as spans at splits 0, where a backend may
+/// read a span's K and V once for all its rows (Metal's vv_attn_span).
+pub fn checks_take_decode_splits(backend: Backend) -> bool {
+    exact_checks(backend) || !check_spans_shared()
+}
+
+/// `LARCH_CHECK_SPAN` unset or not `0`: checks without [`exact_checks`] attend as spans.
+fn check_spans_shared() -> bool {
+    static SHARED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SHARED.get_or_init(|| !std::env::var("LARCH_CHECK_SPAN").is_ok_and(|v| v == "0"))
+}
+
 /// One step's inputs, built by the executor; every tensor is i32 on the model's device. Rows are the
 /// decode rows (one per decoding sequence) followed by the prefill rows (each prefilling sequence's
 /// chunk, in sequence order).

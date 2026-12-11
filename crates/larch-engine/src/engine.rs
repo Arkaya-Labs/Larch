@@ -52,8 +52,32 @@ use crate::{
 use crate::{PinInfo, PinOp, PinReply};
 use sha2::{Digest, Sha256};
 
-/// `attn_splits` of every step while checks can run and the knob leaves it to the backend.
+/// `attn_splits` of every step while checks can run at decode's split count and the knob leaves it
+/// to the backend ([`decode_splits`]).
 const GUESS_SPLITS: u32 = 16;
+
+/// A step's `attn_splits`: the ATTN_DECODE_SPLITS knob's `knob` where set; else GUESS_SPLITS while
+/// a guessing load may still check (`guessing`) and its check rows attend at decode's split count
+/// (`pinned`), so a check row splits as its decode row would; else 0, the backend's own pick from the
+/// step's rows and table width.
+fn decode_splits(knob: u32, guessing: bool, pinned: bool) -> u32 {
+    match knob {
+        0 if guessing && pinned => GUESS_SPLITS,
+        splits => splits,
+    }
+}
+
+/// LARCH_FAST_CHECK_SPLITS=0: a guessing load on Metal's fast checks pins decode's split count at
+/// GUESS_SPLITS, as before; a measuring switch. By default its decode rows keep the backend's pick,
+/// since those checks attend as spans at splits 0 and need no pin: at 16 splits a decode row of
+/// q36 at 20,000 positions runs as 64 simdgroups (4 groups of its 16 q heads x 16) walking 1,250
+/// positions each, where the pick takes up to 64 splits for a few rows. Pinned, 2 chats' plain
+/// steps at ~20,000 positions took 32.4 ms of GPU time on q8_0 KV and 28.6 on f16, although q8_0
+/// reads about half the bytes (M5, 10 Dec).
+fn fast_check_splits() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARCH_FAST_CHECK_SPLITS").is_ok_and(|v| v == "0"))
+}
 
 /// The most guesses a check of a load with `opts` tries: `drafted` (the drafter's, see
 /// [`crate::guess::drafted`]), else `guesses`, at most `most` ([`check_most`]).
@@ -5999,15 +6023,23 @@ impl Engine {
         decodes_as_check(exact, self.sched.guess_max, self.sched.checkable, plan)
     }
 
-    /// The next step's `attn_splits`. Checks are exact only at the decode rows' own nonzero splits.
-    /// The Metal backend's pick depends on the step's rows and table width, which a check changes,
-    /// so guessing pins the pick while checks can run: 16 is what it takes for up to 10 decode rows
-    /// on an M5 past 256 tokens. After a refused check decode is plain again.
+    /// The next step's `attn_splits` ([`decode_splits`]). Checks are exact only at the decode rows'
+    /// own nonzero splits. The Metal backend's pick depends on the step's rows and table width,
+    /// which a check changes, so guessing pins the pick while checks can run at it: 16 is what it
+    /// takes for up to 10 decode rows on an M5 past 256 tokens. After a refused check decode is
+    /// plain again.
     fn attn_splits(&self) -> u32 {
-        match self.value(knob_id::ATTN_DECODE_SPLITS) as u32 {
-            0 if self.sched.guess_max > 0 && self.sched.checkable != Some(false) => GUESS_SPLITS,
-            splits => splits,
-        }
+        let guessing = self.sched.guess_max > 0 && self.sched.checkable != Some(false);
+        let knob = self.value(knob_id::ATTN_DECODE_SPLITS) as u32;
+        decode_splits(knob, guessing, self.checks_take_decode_splits())
+    }
+
+    /// Whether this load's check rows attend at decode's split count, so guessing pins it: every
+    /// backend but Metal ([`larch_model::checks_take_decode_splits`]; their checks are exact), and
+    /// Metal with exact checks, `LARCH_CHECK_SPAN=0` or `LARCH_FAST_CHECK_SPLITS=0`.
+    fn checks_take_decode_splits(&self) -> bool {
+        let metal = (self.loaded.as_ref()).is_some_and(|l| l.info.caps.backend == Backend::Metal);
+        !metal || larch_model::checks_take_decode_splits(KBackend::Metal) || !fast_check_splits()
     }
 
     /// After a step of draft trees: each check's kept rows past the first to the positions after
@@ -15949,6 +15981,22 @@ mod tests {
                 let more = model.begin_check(&e.s, 0, rows + 1);
                 assert_eq!(more, Err(KError::Unsupported), "{guesses}");
             }
+        }
+
+        /// Guessing pins decode's splits only while its checks can run at them: Metal's fast checks
+        /// attend as spans at splits 0, so there decode keeps the backend's pick, as without
+        /// guesses; the knob, where set, wins either way. The CPU's checks are exact.
+        #[test]
+        fn fast_checks_leave_decode_splits_to_the_backend() {
+            use crate::engine::{GUESS_SPLITS, decode_splits};
+            assert_eq!(decode_splits(0, true, true), GUESS_SPLITS);
+            assert_eq!(decode_splits(0, true, false), 0);
+            assert_eq!(decode_splits(0, false, true), 0);
+            assert_eq!(decode_splits(3, true, true), 3);
+            assert_eq!(decode_splits(3, true, false), 3);
+            let (e, _h) = engine(Arch::Llama, 8, Box::new(PromptLookup), 0, true);
+            assert!(e.checks_take_decode_splits());
+            assert_eq!(e.attn_splits(), GUESS_SPLITS);
         }
 
         /// Guessing pins the attention splits only while checks can run: once a check was refused,
