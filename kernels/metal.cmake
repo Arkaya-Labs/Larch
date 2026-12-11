@@ -164,8 +164,10 @@ if(LARCH_BUILD_TESTS)
   endforeach()
   # The staged gate/up reading x's rows in place (LARCH_METAL_MOE_IN_PLACE, metal_perf pl-id --in-place 1), its
   # activation byte-equal to the gathered pass's: 5 rows on 8-row tiles over 4 experts (staged tiles of 3 and 4
-  # routes), 12 rows on the m16 passes over 16 experts (staged tiles of 6) and over 48 (column tiles of 2).
-  foreach(shape "4;5;3;8" "16;12;8;16" "48;12;8;16")
+  # routes), 12 rows on the m16 passes over 32 experts (staged tiles of 3) and over 48 (column tiles of 2). Each shape
+  # averages fewer than MOE_GROUP_PAIRS (4) routes an expert, where pl-id's reference, today's fused_moe_gate_up, runs
+  # (at 4 or more it refuses the call: "not one per-pair format").
+  foreach(shape "4;5;3;8" "32;12;8;16" "48;12;8;16")
     list(GET shape 0 experts)
     list(GET shape 1 rows)
     list(GET shape 2 slots)
