@@ -2075,7 +2075,9 @@ void run_pl_id(const arguments& parsed) {
   const auto layer = [&](id<MTLComputeCommandEncoder> e, const plan_buffers& b, uint64_t r0, uint64_t r1,
                          id<MTLBuffer> act, id<MTLBuffer> out) {
     if (staged) {  // the plan, then the tiles' x rows grouped (none in place)
-      const pl_group_args ga = {uint32_t(pairs), uint32_t(experts), uint32_t(tile), 2};
+      // As backend.mm's pl_grouping: no grids (zeroed), so the field list may grow.
+      pl_group_args ga = {};
+      ga.pairs = uint32_t(pairs), ga.experts = uint32_t(experts), ga.tile_rows = uint32_t(tile), ga.column_rows = 2;
       pl_encode(e, group_pipe, {{ids_buf, 0}, {tiles_buf, 0}, {routes_buf, 0}}, &ga, sizeof ga, MTLSizeMake(1, 1, 1),
                 group_threads);
     }
