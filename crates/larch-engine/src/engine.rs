@@ -959,6 +959,9 @@ struct Loaded {
     /// The state slots a planned load paid host layers for (`Weights::asked`); None when the
     /// loader did not plan (a custom loader, forced host layers).
     seats_planned: Option<u32>,
+    /// The state slots past the seats that the load holds for cut saves' row snapshots
+    /// ([`crate::sched::cut_scratch_slots`]): the scheduler's, never a seat's ([`Self::seat_slots`]).
+    scratch_slots: u32,
     /// The vision projector, when the engine loaded one.
     vision: Option<VisionRt>,
     /// The GGUF's identity at this load ([`file_id`]), which a reload's carry compares; None for
@@ -2235,6 +2238,11 @@ fn startup_config(
 }
 
 impl Loaded {
+    /// The state slots that seat chats: all but the cut saves' scratch ones ([`Self::scratch_slots`]).
+    fn seat_slots(&self) -> u32 {
+        self.model.state_slots().saturating_sub(self.scratch_slots)
+    }
+
     fn load(
         opts: &mut EngineOptions,
         cfg: &mut EffectiveConfig,
@@ -2793,9 +2801,11 @@ impl Loaded {
         let seats_planned = (weights.as_ref())
             .filter(|_| opts.cpu_expert_layers.is_none())
             .map(|w| w.asked.load(Ordering::Relaxed));
+        let scratch_slots = planned.map_or(0, |l| l.scratch_slots);
         let free_before = before_vision.saturating_sub(vision_bytes);
         Ok(Self {
             seats_planned,
+            scratch_slots,
             guess_chats,
             switchable: switchable.0,
             plain_slots: switchable.1,
@@ -5326,7 +5336,7 @@ impl Engine {
         let waiting = self.sched.unstarted();
         let l = self.loaded.as_ref().expect("loaded engine");
         let kv = plan.denied == Some(Denied::Kv);
-        let seats = plan.denied == Some(Denied::Seats) && l.model.state_slots() < l.plain_slots;
+        let seats = plan.denied == Some(Denied::Seats) && l.seat_slots() < l.plain_slots;
         let preempted = plan.preempted_for_blocks;
         let demand = l.draft.is_some()
             && self.sched.demand_blocks() > l.info.deployment.kv_pool_blocks as usize;
@@ -5599,7 +5609,7 @@ impl Engine {
     fn limits(&self) -> Limits {
         let loaded = self.loaded.as_ref().expect("loaded engine");
         // Past the state slots, requests wait until a slot frees or `grow_seats` adds one.
-        let seats = match loaded.model.state_slots() {
+        let seats = match loaded.seat_slots() {
             0 => usize::MAX,
             n => n as usize,
         };
@@ -14085,6 +14095,61 @@ mod tests {
             assert_eq!(row, cut);
             assert_eq!(cut_cached, [0, 0, 37, 32, 48, 54]);
             assert_eq!(row_cached, [0, 0, 37, 32, 48, 32]);
+        }
+
+        /// Three sessions on two seats, a slot each and every seat taken: a start takes the slot
+        /// its finished neighbour parked in, so a cut save finds no slot for its row snapshot and
+        /// the chunk ends at its checkpoint, a step a turn (16 conversations on 4 seats, M5, 10
+        /// Dec: 3 row cuts tried in 129 turns, none ran). A state slot past the seats
+        /// ([`crate::sched::cut_scratch_slots`]) gives it one: a step a turn fewer, every
+        /// checkpoint kept, the same answers.
+        #[test]
+        fn a_scratch_slot_past_the_seats_lets_cut_saves_take_row_snapshots() {
+            let turn = |session: u64, prompt: Vec<u32>| Request {
+                session,
+                keep_kv: true,
+                history_end: prompt.len() as u32 - 3,
+                ..Request::new(prompt, 4)
+            };
+            let run = |in_step: bool, slots: u32, parked: bool| {
+                let (mut e, h) =
+                    engine(Arch::Qwen35, 0, Box::<SuffixDrafter>::default(), 64, false);
+                e.cfg.values[knob_id::MAX_BATCH_SEQS as usize] = 2.0;
+                e.sched.set_state_slots(slots);
+                e.sched.row_snapshots = in_step;
+                e.sched.cut_room_parked = parked;
+                let mut prompts: Vec<Vec<u32>> = (0..3u32)
+                    .map(|c| (1 + 60 * c..=40 + 60 * c).collect())
+                    .collect();
+                let (mut outs, mut cached) = (Vec::new(), Vec::new());
+                let start = e.step;
+                for k in 0..3u32 {
+                    let hs: Vec<_> = (0..3)
+                        .map(|c| h.submit(turn(7 + c as u64, prompts[c].clone())).unwrap())
+                        .collect();
+                    for (c, got) in drive(&mut e, &hs).into_iter().enumerate() {
+                        cached.push(got.usage.cached_tokens);
+                        outs.push(got.ids);
+                        let new: Vec<u32> =
+                            (0..20).map(|i| 50 + (i + 7 * k + c as u32) % 30).collect();
+                        let p = &prompts[c];
+                        prompts[c] = [&p[..p.len() - 3], &new[..]].concat();
+                    }
+                }
+                (outs, cached, e.step - start)
+            };
+            // The chunk cut at every checkpoint (LARCH_SNAPSHOT_IN_STEP=0): the reference.
+            let (cut, cut_cached, cut_steps) = run(false, 2, false);
+            // A slot a seat, as at 16 conversations: no step saved without the switch, one with it.
+            let (old, _, old_steps) = run(true, 2, false);
+            let (seats, _, seats_steps) = run(true, 2, true);
+            assert_eq!((old_steps, seats_steps + 1), (cut_steps, cut_steps));
+            // The scratch slot: every turn after the first three a step fewer, nothing missed.
+            let (row, row_cached, row_steps) = run(true, 3, true);
+            assert_eq!(row_cached, cut_cached, "no checkpoint missed");
+            assert!(row_cached[3..].iter().all(|&c| c > 0), "{row_cached:?}");
+            assert_eq!(row_steps + 6, cut_steps, "{row_steps} vs {cut_steps}");
+            assert_eq!((&old, &seats, &row), (&cut, &cut, &cut));
         }
 
         /// A turn short of a state slot for its snapshot saves its own checkpoint at the last block

@@ -562,6 +562,17 @@ fn cut_room_parked() -> bool {
     *ON.get_or_init(|| std::env::var("LARCH_CUT_ROOM_PARKED").is_ok_and(|v| v == "1"))
 }
 
+/// The state slots a hybrid load holds past its seats for cut saves' row snapshots: one with
+/// [`cut_room_parked`], else none. With a slot for each seat and every seat taken, a start takes
+/// the one parked state's slot that just freed and [`Scheduler::cut_room`] finds none left (16
+/// conversations on 4 seats, M5, 10 Dec: 3 row cuts tried in 129 turns, none ran). The load prices
+/// it beside the seats' state (`row_terms`, the ledger's `scratch_slots`) and never seats a chat in
+/// it (`Loaded::seat_slots`), so it costs the KV pool its bytes (64.4 MB on q36), or a seat where
+/// memory is short; a live grow (`Engine::grow_seats`) counts it as held.
+pub(crate) fn cut_scratch_slots() -> u32 {
+    u32::from(cut_room_parked())
+}
+
 /// Whether a model that can ([`larch_model::Model::row_snapshots`]) takes a turn's history-end
 /// snapshot inside its prompt's step ([`Scheduler::row_snapshots`]): on unless
 /// LARCH_SNAPSHOT_IN_STEP=0, which cuts the chunk at the history end as before. At 16

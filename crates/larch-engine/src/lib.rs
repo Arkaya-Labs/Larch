@@ -1080,6 +1080,9 @@ pub(crate) struct Ledger {
     pub(crate) rows: u32,
     /// The draft caches the load planned for, which `Loaded::load` then allocates.
     pub(crate) draft_seats: u32,
+    /// The state slots the load holds past its seats for cut saves' row snapshots
+    /// ([`sched::cut_scratch_slots`]), which never seat a chat.
+    pub(crate) scratch_slots: u32,
     /// An automatic drafter's plan, and whether the load kept it.
     pub(crate) auto: Option<AutoPlan>,
 }
@@ -1856,9 +1859,12 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
             };
             loop {
                 if c.arch.hybrid() {
-                    m.alloc_state(s, slots).map_err(|e| (e, 0))?;
-                    ledger.lock().expect("load ledger").hybrid =
-                        t.hybrid_base + u64::from(slots) * t.slot_bytes;
+                    // The seats' slots and the cut saves' scratch one, priced in `hybrid_base`.
+                    let scratch = sched::cut_scratch_slots();
+                    m.alloc_state(s, slots + scratch).map_err(|e| (e, 0))?;
+                    let mut l = ledger.lock().expect("load ledger");
+                    l.hybrid = t.hybrid_base + u64::from(slots) * t.slot_bytes;
+                    l.scratch_slots = scratch;
                 }
                 let free = device_props(dev)
                     .map_err(|e| (LoadError::Backend(e.code()), 0))?
@@ -2379,7 +2385,8 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
         match (&loaded, &mut a.with) {
             (Ok(m), Some(with)) => {
                 with.host_layers = host.load(Ordering::Relaxed);
-                with.state_slots = m.state_slots();
+                // The seats' slots, as the plan without the drafter counts them.
+                with.state_slots = m.state_slots().saturating_sub(l.scratch_slots);
             }
             (Ok(_), None) => {}
             (Err(LoadError::DoesNotFit { .. }), _) => {}
@@ -2696,9 +2703,11 @@ fn row_terms(
             mtp_weights.unwrap_or(0)
         );
     }
-    // A hybrid's own scratch, and the recurrent state each slot adds to it.
+    // A hybrid's own scratch, and the recurrent state each slot adds to it. A cut save's scratch
+    // slot past the seats ([`sched::cut_scratch_slots`]) is the hybrid's own, not a seat's.
     let hybrid_base = Transformer::hybrid_bytes(header, c, rows, 0)?;
     let slot_bytes = Transformer::hybrid_bytes(header, c, rows, 1)? - hybrid_base;
+    let hybrid_base = hybrid_base + u64::from(sched::cut_scratch_slots()) * slot_bytes;
     let activation = fit::activation_bytes(c, moe, rows);
     Ok(RowTerms {
         rows,
