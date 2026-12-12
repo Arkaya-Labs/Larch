@@ -694,6 +694,7 @@ int main() {
       gdn(hd, r, false);
       gdn(hd, r, true);
     }
+  gdn(128, 40, true);  // a prompt step (over 32 rows a sequence): Metal's prompt-step conv and scan
   for (const int64_t r : ROWS) {
     moe_in_gate_input(r);
     if (r <= 16)

@@ -400,6 +400,9 @@ struct attn_args {
 #define GDN_SCAN_ROWS 16
 #define GDN_SCAN_SG 4
 #define GDN_SCAN_BLOCK 16
+/// vv_gdn_conv_blocks (LARCH_METAL_GDN_CONV_BLOCKS): a thread a channel and GDN_CONV_BLOCK rows of a sequence, at
+/// least GDN_MAX_TAPS - 1 so that a sequence's first block holds every row whose window reaches into the slot.
+#define GDN_CONV_BLOCK 16
 struct gdn_args {
   u64 in_rs, out_rs, w_rs, alpha_rs, beta_rs, dt_rs, a_rs, slots_rs, lens_rs, snaps_rs, state_rs;
   u32 seqs, channels, taps, k_heads, v_heads, hd, has_snaps;

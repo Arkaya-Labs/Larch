@@ -1679,6 +1679,10 @@ static void gdn() {
       // the end of a 16-row scan block, inside the next and in the last, then two sequences, one at its last row.
       {16, 32, 128, 4, 4, {40}, {0}, snaps_at(40, {{15, 1}, {17, 2}, {35, 3}})},
       {16, 32, 128, 4, 4, {33, 40}, {0, 1}, snaps_at(73, {{20, 2}, {72, 3}})},
+      // A prompt call (over 32 rows a sequence on average) with an empty sequence and one shorter than the conv's
+      // history, snapshots at a first and second row (windows of slot and new inputs) and at a short sequence's last.
+      {16, 32, 128, 4, 6, {100, 0, 2}, {0, 1, 2}, snaps_at(102, {{0, 3}, {1, 4}, {101, 5}})},
+      {1, 2, 64, 8, 4, {40}, {1}, snaps_at(40, {{0, 2}, {20, 3}})},  // and at 8 taps (not 4: Metal's generic conv)
       // A check step's few rows a sequence (Metal's vv_gdn_few) at head_dim 128: a sequence past one chunk of the
       // kernel's rows, an empty one, and snapshots at a first row, in a later chunk and mid-sequence.
       {2, 4, 128, 4, 6, {20, 0, 3}, {1, 3, 0}, {2, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 4,
