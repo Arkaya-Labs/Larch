@@ -238,6 +238,11 @@ if(LARCH_BUILD_TESTS)
   add_test(NAME planes_moe_group_pairs COMMAND planes_moe)
   set_tests_properties(planes_moe_group_pairs PROPERTIES
                        ENVIRONMENT "LARCH_METAL_EXPERT_PLANES=1;LARCH_METAL_MOE_GROUP_PAIRS=8192" SKIP_RETURN_CODE 77)
+  # and with Splash's route placement (LARCH_METAL_MOE_GROUP_SCATTER: atomic cursors, no order within an expert).
+  add_test(NAME planes_moe_group_scatter COMMAND planes_moe)
+  set_tests_properties(planes_moe_group_scatter PROPERTIES ENVIRONMENT
+                       "LARCH_METAL_EXPERT_PLANES=1;LARCH_METAL_MOE_GROUP_PAIRS=8192;LARCH_METAL_MOE_GROUP_SCATTER=1"
+                       SKIP_RETURN_CODE 77)
   # planes_dense: dense projections on planes dtypes (LARCH_METAL_DENSE_PLANES) against the CPU reference on the GGUF
   # rows, on a Metal GPU 0 with the dense planes kernels (macOS 26.4, Apple GPU family 10); skips (77) elsewhere.
   set_tests_properties(planes_dense PROPERTIES ENVIRONMENT LARCH_METAL_DENSE_PLANES=1 SKIP_RETURN_CODE 77)
