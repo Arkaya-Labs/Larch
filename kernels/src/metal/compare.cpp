@@ -1249,10 +1249,10 @@ static void wide_heads() {
   CHECK(down(1, out) == before, "rejected wide attention wrote to output");
 }
 
-// gdn's prefill kernels (over GDN_WIDE_ROWS rows a sequence): vv_gdn_scan at head_dim 128 (LARCH_METAL_GDN_SCAN) or
-// vv_gdn_chunk there at LARCH_METAL_GDN_SCAN=0 (metal-compare-gdn-chunk), vv_gdn_chunk at head_dim 64 (full and ragged
-// 8-row chunks, chunks cut short at snapshot rows, an empty sequence), and vv_gdn's GDN_ROWS rows a simdgroup at the
-// other head_dims.
+// gdn's prefill kernels (over GDN_WIDE_ROWS rows a sequence): vv_gdn_scan at head_dim 128 (LARCH_METAL_GDN_SCAN, as
+// vv_gdn_scan2_128 by default, LARCH_METAL_GDN_SCAN_V2) or vv_gdn_chunk there at LARCH_METAL_GDN_SCAN=0
+// (metal-compare-gdn-chunk), vv_gdn_chunk at head_dim 64 (full and ragged 8-row chunks, chunks cut short at snapshot
+// rows, an empty sequence), and vv_gdn's GDN_ROWS rows a simdgroup at the other head_dims.
 // Tolerances are ops.cpp's gdn rows.
 static void gdn_chunks() {
   struct gcase {
@@ -1302,14 +1302,16 @@ static void gdn_chunks() {
   }
 }
 
-// gdn_conv at prompt rows (over GDN_WIDE_ROWS rows a sequence on average): vv_gdn_conv's walk, or vv_gdn_conv_rows
-// then vv_gdn_conv_live under LARCH_METAL_GDN_CONV_ROWS (metal-compare-gdn-chunk). A sequence shorter than the window
-// and an empty one beside long ones; snapshots at a sequence's first rows (windows partly its slot's state), inside
-// it and at its last row. The output and every slot of the conv state.
+// gdn_conv at prompt rows (over GDN_WIDE_ROWS rows a sequence on average): vv_gdn_conv_blocks by default
+// (LARCH_METAL_GDN_CONV_BLOCKS), or vv_gdn_conv_rows then vv_gdn_conv_live under LARCH_METAL_GDN_CONV_ROWS
+// (metal-compare-gdn-chunk). A sequence shorter than the window and an empty one beside long ones; snapshots at a
+// sequence's first rows (windows partly its slot's state), inside it and at its last row. The output and every slot
+// of the conv state.
 static void gdn_conv_prompt() {
   const std::vector<int32_t> lens = {70, 0, 2, 130}, live = {2, 0, 4, 1};
   constexpr int64_t rows = 202, hd = 128, ch = 3 * hd, slots = 8, seqs = 4, taps = 4;
-  CHECK(rows > GDN_WIDE_ROWS * seqs, "gdn_conv prompt case of %lld rows takes the walk", (long long)rows);
+  CHECK(rows > GDN_WIDE_ROWS * seqs, "gdn_conv prompt case of %lld rows takes the prompt-step kernels",
+        (long long)rows);
   std::vector<int32_t> snap(size_t(rows), -1);
   snap[0] = 3, snap[1] = 7, snap[69] = 5, snap[70] = 6;  // sequence 0's rows 0, 1 and last; sequence 2's row 0
   const both x = up(make(LARCH_F16, {rows, ch})), w = up(make(LARCH_F32, {ch, taps}, 0, 0.5f)),

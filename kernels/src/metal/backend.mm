@@ -181,16 +181,19 @@ struct kernels {
 //   average) a thread a channel and row (vv_gdn_conv_rows, then vv_gdn_conv_live for the live slots) instead of
 //   vv_gdn_conv's walk of every row a thread a channel. The same sums. q36 on the M5 (9 Dec, back to back): pp1024
 //   1.2-1.4% faster in each of 3 pairs, but 4 chats 0.8% slower in both pairs (119.2 against 120.2 tok/s), so off.
-// LARCH_METAL_GDN_CONV_BLOCKS (default 0): 1 runs gdn_conv's prompt steps (as LARCH_METAL_GDN_CONV_ROWS's, which it
-//   takes precedence over) a thread a channel and GDN_CONV_BLOCK rows of a sequence (vv_gdn_conv_blocks, Splash's
+// LARCH_METAL_GDN_CONV_BLOCKS (default 1): gdn_conv's prompt steps (as LARCH_METAL_GDN_CONV_ROWS's, which it takes
+//   precedence over) run a thread a channel and GDN_CONV_BLOCK rows of a sequence (vv_gdn_conv_blocks, Splash's
 //   prefill_gdn_prepare spread of the conv over the prompt's rows), the live slots in the same dispatch. The same sums.
-//   q36 pp1024 on the M5 (12 Dec, LARCH_METAL_PROFILE): 268 us a layer against vv_gdn_conv's ~1010 us and
-//   vv_gdn_conv_rows + vv_gdn_conv_live's 684 + 844 us.
-// LARCH_METAL_GDN_SCAN_V2 (default 0): 1 runs LARCH_METAL_GDN_SCAN's prefill steps on vv_gdn_scan2_128: the norms and
+//   0 keeps vv_gdn_conv (or LARCH_METAL_GDN_CONV_ROWS's kernels). q36 pp1024 on the M5 (12 Dec, LARCH_METAL_PROFILE):
+//   268 us a layer against vv_gdn_conv's ~1010 us and vv_gdn_conv_rows + vv_gdn_conv_live's 684 + 844 us.
+// LARCH_METAL_GDN_SCAN_V2 (default 1): LARCH_METAL_GDN_SCAN's prefill steps run on vv_gdn_scan2_128: the norms and
 //   gates computed after a block's rows instead of on its loads, and folded into each row's scalars instead of
-//   scaling q and k every row. f32 reordering of vv_gdn_scan128's sums. q36 pp1024 on the M5 (12 Dec,
-//   LARCH_METAL_PROFILE): 2149 us a layer against 2700. Both switches, back to back (old new new old old new): 0.742
-//   0.704 0.706 0.749 0.751 0.714 s; llama.cpp parity (prefill) passes.
+//   scaling q and k every row. f32 reordering of vv_gdn_scan128's sums; 0 keeps vv_gdn_scan128. q36 pp1024 on the M5
+//   (12 Dec, LARCH_METAL_PROFILE): 2149 us a layer against 2700. Both switches, back to back (old new new old old
+//   new): 0.742 0.704 0.706 0.749 0.751 0.714 s; llama.cpp parity (prefill and chunked) passes. On by default since
+//   q36 serve (M5 24 GB, 12 Dec, 4 interleaved runs an arm, both against neither) ran 151.4 against 147.3 tok/s at 8
+//   chats (+2.8%) and 148.5 against 146.4 at 4 (+1.5%), every run with them above every run without, and 158.9
+//   against 158.6 at 16 conversations (level); prompt steps 2.3-5.5% shorter, check steps unchanged.
 // LARCH_METAL_GDN_FEW (default 1): gdn steps of more than one and up to GDN_FEW_MAX rows a sequence on average
 //   (check steps) at head_dim 64 or 128 take vv_gdn_few (Splash's verify_gdn_fused layout: each row's norms and
 //   gates staged once a v head, state rows in registers), vv_gdn1's bits; 0 keeps vv_gdn1 (LARCH_METAL_GDN_WIDE's
@@ -357,7 +360,7 @@ struct feed {
        verify_one_row = false, row_share = false, expert_planes = true, profile_log = false, span_attn = true,
        dense_splash = true, fused_proj_add = true, fused_gdn = true, fused_moe_in = true, fused_gdn_in = true,
        quant_gemm = true, prefill_tile = false, gdn_scan = true, lazy_reads = true, gdn_conv_rows = false,
-       gdn_conv_blocks = false, gdn_scan_v2 = false,
+       gdn_conv_blocks = true, gdn_scan_v2 = true,
        dense_planes = true, sp_top16 = true, span_wide = true, mx_pad = true, gemv_mx = true, mx_join = true,
        moe_keep = true, norm_staged = true, moe_tail_reduce = true, shared_join = true, moe_shared = true,
        pf_whole = true, span_q8 = true, moe_in_place = false, moe_exact_grid = false;

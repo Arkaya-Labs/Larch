@@ -244,9 +244,10 @@ if(LARCH_BUILD_TESTS)
   add_test(NAME ops_splash_prefill COMMAND "${CMAKE_COMMAND}" -E env "LARCH_METAL_PREFILL_TILE=1"
     "MTL_SHADER_VALIDATION=1" "$<TARGET_FILE:ops>")
   # ops on vv_gdn_chunk (LARCH_METAL_GDN_SCAN=0; Splash's scan runs by default) and the row-parallel conv
-  # (LARCH_METAL_GDN_CONV_ROWS=1, off by default), under shader validation.
+  # (LARCH_METAL_GDN_CONV_ROWS=1, off by default, with LARCH_METAL_GDN_CONV_BLOCKS=0, which would take precedence),
+  # under shader validation.
   add_test(NAME ops_gdn_chunk COMMAND "${CMAKE_COMMAND}" -E env "LARCH_METAL_GDN_SCAN=0" "LARCH_METAL_GDN_CONV_ROWS=1"
-    "MTL_SHADER_VALIDATION=1" "$<TARGET_FILE:ops>")
+    "LARCH_METAL_GDN_CONV_BLOCKS=0" "MTL_SHADER_VALIDATION=1" "$<TARGET_FILE:ops>")
 
   # Separate directory scopes deliberately retain the existing exact test name, so CI's Metal exclusion
   # continues to cover all four GPU comparisons while each forced process receives its real environment.
@@ -264,10 +265,13 @@ if(LARCH_BUILD_TESTS)
   add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/src/metal" "${CMAKE_CURRENT_BINARY_DIR}/metal-compare-splash-prefill")
   unset(LARCH_METAL_SPLASH_PREFILL_TEST_VALUE)
   # gdn's prefill cases on vv_gdn_chunk (LARCH_METAL_GDN_SCAN=0) and gdn_conv's on the row-parallel kernels
-  # (LARCH_METAL_GDN_CONV_ROWS=1); the other directories run the defaults, Splash's scan and vv_gdn_conv.
+  # (LARCH_METAL_GDN_CONV_ROWS=1, LARCH_METAL_GDN_CONV_BLOCKS=0); the other directories run the defaults, Splash's
+  # scan as vv_gdn_scan2_128 and vv_gdn_conv_blocks.
   set(LARCH_METAL_GDN_SCAN_TEST_VALUE 0)
   set(LARCH_METAL_GDN_CONV_ROWS_TEST_VALUE 1)
+  set(LARCH_METAL_GDN_CONV_BLOCKS_TEST_VALUE 0)
   add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/src/metal" "${CMAKE_CURRENT_BINARY_DIR}/metal-compare-gdn-chunk")
+  unset(LARCH_METAL_GDN_CONV_BLOCKS_TEST_VALUE)
   unset(LARCH_METAL_GDN_CONV_ROWS_TEST_VALUE)
   unset(LARCH_METAL_GDN_SCAN_TEST_VALUE)
   unset(LARCH_METAL_TENSOR_TEST_VALUE)
