@@ -169,10 +169,18 @@ pub(crate) fn page_store_bytes(
 /// What the fit prices a block at on `backend`: its pages ([`kv_block_bytes`]), and on Metal with
 /// Q8_0 pages one layer of its K and V in f16 too, since a prefill there decodes the blocks it reads
 /// into one f16 layer for the f16 prompt kernel (backend.mm `kv16_scratch`, grown to the pool's
-/// blocks).
+/// blocks), unless `LARCH_METAL_ATTN_NAX_Q8=1` has that kernel read the Q8_0 pages in place
+/// ([`kv_block_charge_with`]).
 fn kv_block_charge(backend: Backend, c: &ModelConfig, kv: DType) -> u64 {
+    let in_place = std::env::var("LARCH_METAL_ATTN_NAX_Q8").is_ok_and(|v| v == "1");
+    kv_block_charge_with(backend, c, kv, in_place)
+}
+
+/// [`kv_block_charge`] with the switch given: `in_place` (backend.mm's LARCH_METAL_ATTN_NAX_Q8) keeps
+/// no decoded f16 layer, so a block costs its pages alone.
+fn kv_block_charge_with(backend: Backend, c: &ModelConfig, kv: DType, in_place: bool) -> u64 {
     let values = BLOCK_TOKENS as u64 * u64::from(c.n_kv_heads) * u64::from(c.head_dim);
-    let decoded = if backend == Backend::Metal && kv == DType::Q8_0 {
+    let decoded = if backend == Backend::Metal && kv == DType::Q8_0 && !in_place {
         2 * DType::F16.bytes(values)
     } else {
         0
@@ -2834,8 +2842,13 @@ mod tests {
             .unwrap()
         };
         // Metal also charges each block one layer of f16 K and V, its prefill's decoded layer.
-        let charge = super::kv_block_charge(Backend::Metal, &c, DType::Q8_0);
+        let charge = super::kv_block_charge_with(Backend::Metal, &c, DType::Q8_0, false);
         assert_eq!(charge, q8 + f16 / u64::from(c.kv_layers));
+        // Reading the Q8_0 pages in place (LARCH_METAL_ATTN_NAX_Q8=1) keeps no f16 layer.
+        assert_eq!(
+            super::kv_block_charge_with(Backend::Metal, &c, DType::Q8_0, true),
+            q8
+        );
         let (a, b) = (plan(DType::F16, 0.85), plan(DType::Q8_0, 0.85));
         assert_eq!(b.kv_block_bytes, q8);
         assert!(u64::from(b.kv_blocks) * charge / f16 <= u64::from(a.kv_blocks) + 1);

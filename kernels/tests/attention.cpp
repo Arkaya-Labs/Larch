@@ -1121,6 +1121,53 @@ static void check_spans_q8(side& cpu, side& dut) {
         }
 }
 
+// q8_0 pages on larch_attn_prefill: prompt chunks of 32 rows and more (Metal's NAX prefill takes q8_0 from 32 rows:
+// by default vv_kv_decode_q8 then vv_attn_paged_nax, under LARCH_METAL_ATTN_NAX_Q8=1, ctest attention_nax_q8,
+// vv_attn_paged_nax*_q8 reading the pages in place), from position 0, past a page boundary mid-block and past 4k,
+// one and three sequences, head dims 64, 128 and 256, GQA 1, 4 and 8, on shuffled pages, within the f16 tolerance of
+// the CPU reference (which decodes a q8_0 value as the GPU kernels do). A backend without q8_0 prefill answers
+// UNSUPPORTED, writing nothing; Metal and the CPU must answer.
+static void check_prefill_q8(side& cpu, side& dut) {
+  larch_device_props props{};
+  require(larch_device_props_get(dut.d, &props), dut.d);
+  const int kv = 2;
+  const std::vector<std::pair<std::vector<int32_t>, std::vector<int32_t>>> chunks = {
+      {{0}, {32}}, {{7}, {45}}, {{511}, {64}}, {{4000}, {33}}, {{0, 600, 3000}, {40, 32, 70}}};
+  for (int hd : {64, 128, 256})
+    for (int group : {1, 4, 8})
+      for (const auto& [start, lens] : chunks) {
+        const int seqs = int(start.size()), heads = kv * group, row_width = heads * hd;
+        int span = 0;
+        for (int s = 0; s < seqs; ++s) span = std::max(span, start[size_t(s)] + lens[size_t(s)]);
+        const int width = (span + 15) / 16 + 1, blocks = width + 3;
+        const int rows = std::accumulate(lens.begin(), lens.end(), 0);
+        rng g(uint32_t(151 * hd + 23 * group + 11 * span));
+        const size_t values = size_t(blocks) * 16 * 2 * kv * hd;  // run's pool: 2 layers of 16-slot blocks
+        const bytes q = halves(size_t(rows * row_width), g), k = q8_pages(values, g), v = q8_pages(values, g);
+        std::vector<int32_t> table(size_t(seqs * (width + 1)), -1);
+        for (int s = 0; s < seqs; ++s) {
+          std::vector<int32_t> permutation(static_cast<size_t>(blocks));
+          std::iota(permutation.begin(), permutation.end(), 0);
+          std::shuffle(permutation.begin(), permutation.end(), g);
+          std::copy_n(permutation.begin(), width, table.begin() + s * (width + 1));
+        }
+        shape c{hd, kv, group, lens, start, 0};
+        c.q_pad = 0;
+        c.q8 = true;
+        const bytes want = run(cpu, c, q, k, v, table, width, rows);
+        larch_status st = LARCH_OK;
+        c.status = &st;
+        const bytes got = run(dut, c, q, k, v, table, width, rows);
+        if (st == LARCH_OK) {
+          compare(want, got, c);
+        } else if (st != LARCH_ERR_UNSUPPORTED || props.backend == LARCH_BACKEND_CPU ||
+                   props.backend == LARCH_BACKEND_METAL) {
+          std::fprintf(stderr, "attention: q8_0 prefill hd%d gqa%d seqs %d returned %d\n", hd, group, seqs, int(st));
+          std::exit(1);
+        }
+      }
+}
+
 // The default route of the tensor-core prefill (common/arch.h, the function ops.cu calls): both kernels are correct, so
 // only this table catches an inverted arch test or crowding inequality. CPU-only: it runs on every backend and registration.
 static void check_route() {
@@ -1339,6 +1386,7 @@ int main(int argc, char** argv) {
   check_spans(cpu, dut);
   check_span_windows(cpu, dut);
   check_spans_q8(cpu, dut);
+  check_prefill_q8(cpu, dut);
   std::puts("attention CPU oracle grid passed");
   return 0;
 }

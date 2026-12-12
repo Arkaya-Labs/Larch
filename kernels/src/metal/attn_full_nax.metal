@@ -36,8 +36,33 @@ instantiate_kernel("vv_attn_full_nax64", attention_nax, half, 64, 32, 64, 64, 4,
 // its own position.
 #define NAX_XCHG 512  // the score exchange's floats a simdgroup: its 16 x 32 scores, 8 a lane
 
-template <int BD, int WM, int WN, bool HM, bool QSA>
-METAL_FUNC void paged_nax(const device uchar* q, const device half* kp, const device half* vp, const device uchar* bt,
+// q8_0 pages read in place (Q8, vv_attn_paged_nax*_q8): a 16 x 16 fragment of K or V whose row r (a slot, r < lim)
+// starts at value v0 + r * ld of the layer's pages, each of this thread's values decoded as vv_kv_decode_q8 decodes
+// it (q * d rounded to f16), so the tiles meet the same f16 values the decoded layer would give them, with no f16
+// copy of the pool. A thread's 4 values (BaseNAXFrag's 2 rows x 4 columns) sit in one 32-value q8_0 block, since
+// v0, ld and the column are multiples of 4: one f16 scale and one packed_char4 a row.
+template <typename Frag>
+METAL_FUNC void q8_frag(thread Frag& dst, const device uchar* pages, u64 v0, int ld, short lim) {
+  const short2 sc = BaseNAXFrag::get_coord();
+  STEEL_PRAGMA_UNROLL
+  for (short i = 0; i < BaseNAXFrag::kElemRows; i++) {
+    const short r = sc.y + i * BaseNAXFrag::kElemRowsJump;
+    if (r < lim) {
+      const u64 v = v0 + u64(r) * u64(ld) + u64(sc.x);
+      const device uchar* b = pages + v / 32 * 34;
+      const float d = float(*(const device half*)b);
+      const packed_char4 c = *(const device packed_char4*)(b + 2 + v % 32);
+      STEEL_PRAGMA_UNROLL
+      for (short j = 0; j < BaseNAXFrag::kElemCols; j++) dst[i * BaseNAXFrag::kElemCols + j] = half(float(c[j]) * d);
+    } else {
+      STEEL_PRAGMA_UNROLL
+      for (short j = 0; j < BaseNAXFrag::kElemCols; j++) dst[i * BaseNAXFrag::kElemCols + j] = half(0);
+    }
+  }
+}
+
+template <int BD, int WM, int WN, bool HM, bool QSA, bool Q8 = false>
+METAL_FUNC void paged_nax(const device uchar* q, const device uchar* kp, const device uchar* vp, const device uchar* bt,
                           const device uchar* lens, const device uchar* start, device uchar* out,
                           constant attn_args& a, const device uint* sel, u64 sel_rs, uint block, uint top,
                           threadgroup float* xchg, uint simd_lane_id, uint simd_group_id, uint3 tg) {
@@ -97,16 +122,19 @@ METAL_FUNC void paged_nax(const device uchar* q, const device half* kp, const de
   const int kb_lim = (kend + BK - 1) / BK, kb_min_causal = pos0 / BK;
   for (int kb = 0; kb < kb_lim; kb++) {
     // The step's two pool blocks and their live slots; a block wholly past kend is never read (0 rows).
+    // Q8: kvo is the block's first value (of this d group) in the layer's q8_0 pages.
     const device half* kblk[TK];
     const device half* vblk[TK];
+    u64 kvo[TK];
     short nk[TK];
     STEEL_PRAGMA_UNROLL
     for (short ik = 0; ik < TK; ik++) {
       const int c0 = kb * BK + ik * kU;
       nk[ik] = short(clamp(kend - c0, 0, int(kU)));
       const u64 base = nk[ik] > 0 ? (u64(uint(table[c0 / kU])) * kU * a.kv_heads + kvh) * a.hd : 0;
-      kblk[ik] = kp + base + d_group * BDh;
-      vblk[ik] = vp + base + d_group * BDh;
+      kvo[ik] = base + d_group * BDh;
+      kblk[ik] = (const device half*)kp + kvo[ik];
+      vblk[ik] = (const device half*)vp + kvo[ik];
     }
 
     stile_t Stile;
@@ -118,7 +146,9 @@ METAL_FUNC void paged_nax(const device uchar* q, const device half* kp, const de
         NAXTile<half, 2, 1> Ktile;
         STEEL_PRAGMA_UNROLL
         for (short i = 0; i < 2; i++) {
-          if (nk[ik + i] == kU)
+          if constexpr (Q8)
+            q8_frag(Ktile.frag_at(i, 0), kp, kvo[ik + i] + id * kU, kv_ld, nk[ik + i]);
+          else if (nk[ik + i] == kU)
             frag_t::load(Ktile.frag_at(i, 0), kblk[ik + i] + id * kU, kv_ld, Int<1>{});
           else
             frag_t::load_rows(Ktile.frag_at(i, 0), kblk[ik + i] + id * kU, kv_ld, Int<1>{}, nk[ik + i]);
@@ -196,7 +226,10 @@ METAL_FUNC void paged_nax(const device uchar* q, const device half* kp, const de
       STEEL_PRAGMA_UNROLL
       for (short ik = 0; ik < TK; ik++) {
         NAXTile<half, 1, 2> Vtile;
-        if (nk[ik] == kU)
+        if constexpr (Q8) {
+          q8_frag(Vtile.frag_at(0, 0), vp, kvo[ik] + id * kU, kv_ld, nk[ik]);
+          q8_frag(Vtile.frag_at(0, 1), vp, kvo[ik] + (id + 1) * kU, kv_ld, nk[ik]);
+        } else if (nk[ik] == kU)
           Vtile.load(vblk[ik] + id * kU, kv_ld);
         else
           Vtile.load_rows(vblk[ik] + id * kU, kv_ld, nk[ik]);
@@ -216,16 +249,16 @@ METAL_FUNC void paged_nax(const device uchar* q, const device half* kp, const de
   else
     Otile.store(O, o_ld);
 }
-template <int BD, int WM, int WN, bool HM>
+template <int BD, int WM, int WN, bool HM, bool Q8>
 [[kernel, max_total_threads_per_threadgroup(WM * WN * 32)]] void attn_paged_nax(
-    const device uchar* q [[buffer(0)]], const device half* kp [[buffer(1)]], const device half* vp [[buffer(2)]],
+    const device uchar* q [[buffer(0)]], const device uchar* kp [[buffer(1)]], const device uchar* vp [[buffer(2)]],
     const device uchar* bt [[buffer(3)]], const device uchar* lens [[buffer(4)]],
     const device uchar* start [[buffer(5)]], device uchar* out [[buffer(6)]], constant attn_args& a [[buffer(7)]],
     uint simd_lane_id [[thread_index_in_simdgroup]], uint simd_group_id [[simdgroup_index_in_threadgroup]],
     uint3 tg [[threadgroup_position_in_grid]]) {
   threadgroup float xchg[WN > 1 ? WM * WN * NAX_XCHG : 1];
-  paged_nax<BD, WM, WN, HM, false>(q, kp, vp, bt, lens, start, out, a, nullptr, 0, 1, 0, xchg, simd_lane_id,
-                                   simd_group_id, tg);
+  paged_nax<BD, WM, WN, HM, false, Q8>(q, kp, vp, bt, lens, start, out, a, nullptr, 0, 1, 0, xchg, simd_lane_id,
+                                       simd_group_id, tg);
 }
 
 // larch_qsa_attn's prefill rows (backend.mm qsa_attn): attn_paged_nax's tiles with QSA's mask, sel after out and the
@@ -238,8 +271,8 @@ template <int BD, int WM, int WN>
     constant qsa_nax_args& m [[buffer(8)]], uint simd_lane_id [[thread_index_in_simdgroup]],
     uint simd_group_id [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {
   threadgroup float xchg[WN > 1 ? WM * WN * NAX_XCHG : 1];
-  paged_nax<BD, WM, WN, false, true>(q, kp, vp, bt, lens, start, out, m.a, sel, m.sel_rs, m.block, m.top, xchg,
-                                     simd_lane_id, simd_group_id, tg);
+  paged_nax<BD, WM, WN, false, true>(q, (const device uchar*)kp, (const device uchar*)vp, bt, lens, start, out, m.a,
+                                     sel, m.sel_rs, m.block, m.top, xchg, simd_lane_id, simd_group_id, tg);
 }
 
 // head_dim 64 and 128 without a split, 256 split in 4 (MLX's wide-head shape): 64 q rows, 4 simdgroups at 64 and
@@ -247,14 +280,21 @@ template <int BD, int WM, int WN>
 // grid so x is the q head: the threadgroups that run together then read every kv head's half of the same pool slots,
 // for A/B timing at long contexts (1.5x MLX at 32K positions with x the tile, M5, 27 Nov). QSA at head_dim 256 only
 // (Qwen 4's), x the tile.
-#define PAGED_NAX(name, bd, wm, wn, hm)                                                     \
-  template [[host_name(name)]] kernel decltype(attn_paged_nax<bd, wm, wn, hm>) attn_paged_nax<bd, wm, wn, hm>;
-PAGED_NAX("vv_attn_paged_nax64", 64, 4, 1, false)
-PAGED_NAX("vv_attn_paged_nax128", 128, 4, 1, false)
-PAGED_NAX("vv_attn_paged_nax256", 256, 2, 4, false)
-PAGED_NAX("vv_attn_paged_nax64_hm", 64, 4, 1, true)
-PAGED_NAX("vv_attn_paged_nax128_hm", 128, 4, 1, true)
-PAGED_NAX("vv_attn_paged_nax256_hm", 256, 2, 4, true)
+#define PAGED_NAX(name, bd, wm, wn, hm, q8)                                                     \
+  template [[host_name(name)]] kernel decltype(attn_paged_nax<bd, wm, wn, hm, q8>) attn_paged_nax<bd, wm, wn, hm, q8>;
+PAGED_NAX("vv_attn_paged_nax64", 64, 4, 1, false, false)
+PAGED_NAX("vv_attn_paged_nax128", 128, 4, 1, false, false)
+PAGED_NAX("vv_attn_paged_nax256", 256, 2, 4, false, false)
+PAGED_NAX("vv_attn_paged_nax64_hm", 64, 4, 1, true, false)
+PAGED_NAX("vv_attn_paged_nax128_hm", 128, 4, 1, true, false)
+PAGED_NAX("vv_attn_paged_nax256_hm", 256, 2, 4, true, false)
+// q8_0 pages in place (LARCH_METAL_ATTN_NAX_Q8): the same tiles, each K and V fragment decoded as it loads.
+PAGED_NAX("vv_attn_paged_nax64_q8", 64, 4, 1, false, true)
+PAGED_NAX("vv_attn_paged_nax128_q8", 128, 4, 1, false, true)
+PAGED_NAX("vv_attn_paged_nax256_q8", 256, 2, 4, false, true)
+PAGED_NAX("vv_attn_paged_nax64_hm_q8", 64, 4, 1, true, true)
+PAGED_NAX("vv_attn_paged_nax128_hm_q8", 128, 4, 1, true, true)
+PAGED_NAX("vv_attn_paged_nax256_hm_q8", 256, 2, 4, true, true)
 template [[host_name("vv_qsa_paged_nax256")]] kernel decltype(qsa_paged_nax<256, 2, 4>) qsa_paged_nax<256, 2, 4>;
 #pragma clang diagnostic pop
 
