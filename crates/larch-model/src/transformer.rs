@@ -140,6 +140,9 @@ struct Fused {
     /// `fused_moe_gate_up_shared`, with `fused_moe_in` taking its gate input alone), on Metal
     /// ([`Transformer::moe_shared_inside`]).
     moe_shared: bool,
+    /// `fused_gdn_tree_fold` (larch.h ABI 18): a folding check step's delta rule with its gated norm, on Metal one
+    /// dispatch a Gated DeltaNet layer where it was two (Qwen 3.5's silu gate only).
+    gdn_tree: bool,
 }
 const FUSED: Fused = Fused {
     moe: true,
@@ -151,6 +154,7 @@ const FUSED: Fused = Fused {
     moe_wide: false,
     moe_prompt: false,
     moe_shared: false,
+    gdn_tree: false,
 };
 /// Metal's fused entries on by default: attn_in, proj_add, gdn, moe_in and gdn_in, each the sequence's bytes
 /// (kernels/tests/fused.cpp) in fewer dispatches (attn_in drops the gated split's two selector gemms; proj_add the
@@ -179,6 +183,7 @@ const NO_FUSED: Fused = Fused {
     moe_wide: false,
     moe_prompt: false,
     moe_shared: false,
+    gdn_tree: false,
 };
 
 /// What the MoE block's inputs leave for its experts: the route's ids and weights, and the shared expert's down
@@ -253,6 +258,9 @@ fn fused_defaults(backend: Backend, arch_code: u32) -> Fused {
             // A check step's shared expert as more tiles of the routed passes (Splash's moe.metal): 2 dispatches
             // fewer a MoE layer. LARCH_METAL_MOE_SHARED=0 (the backend's switch too) keeps its own ops.
             moe_shared: !std::env::var("LARCH_METAL_MOE_SHARED").is_ok_and(|v| v == "0"),
+            // A folding check step's delta rule and gated norm in one kernel a layer (vv_gdn_few_fold_ng): 30 fewer
+            // dispatches a q36 check step, unmeasured, so off until a Mac A/B; LARCH_FUSED_GDN_TREE=1 runs it.
+            gdn_tree: std::env::var("LARCH_FUSED_GDN_TREE").is_ok_and(|v| v == "1"),
             ..METAL_FUSED
         },
         _ => NO_FUSED,

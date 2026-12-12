@@ -2143,10 +2143,8 @@ impl Transformer {
                     &cg,
                     false,
                 )?;
-                if normed {
-                    // The tree ops never fuse the gated norm.
-                    return Err(KError::InvalidArg);
-                }
+                // The checks' rows may come back normed (fused_gdn_tree_fold): then only the prompt chunks'
+                // rows still need theirs.
                 let [pq, pa, pb, pz, pc, po, pg] = row_views(all, checked, n)?;
                 let (sl, ln) = (
                     route.0.rows(seqs as i64, ps)?,
@@ -2155,12 +2153,21 @@ impl Transformer {
                 let snaps = route.2.map(|t| t.rows(checked, n)).transpose()?;
                 let prompt = (&sl, &ln, snaps.as_ref(), None);
                 let ins = [&pq, &pa, &pb];
-                if self.gdn_core(s, l, &gs, ins, &pz, prompt, None, &pc, &po, &pg, false)? {
-                    // The prompt chunks' gated norm is done: the checks' rows take theirs alone.
-                    self.gated_norm(s, l, &co, &cz, &cg)?;
-                    return self.gdn_out(s, l, &gated, out, resid);
+                let prompt_normed =
+                    self.gdn_core(s, l, &gs, ins, &pz, prompt, None, &pc, &po, &pg, false)?;
+                match (normed, prompt_normed) {
+                    (true, true) => true,
+                    // One part's gated norm is done: the other's rows take theirs alone.
+                    (false, true) => {
+                        self.gated_norm(s, l, &co, &cz, &cg)?;
+                        true
+                    }
+                    (true, false) => {
+                        self.gated_norm(s, l, &po, &pz, &pg)?;
+                        true
+                    }
+                    (false, false) => false,
                 }
-                false
             }
         };
         if normed {
@@ -2314,8 +2321,9 @@ impl Transformer {
     /// Layer `l`'s conv and delta rule over `[qkv, alpha, beta]`, its state as `gs` holds it and
     /// `route` routes it: the conv output into `conv`, then through `fused_gdn` with the gated
     /// norm by `z` the layer's gated output into `gated` (true), else the delta rule's into `o`.
-    /// A folding route takes the tree ops (no fused entry has them), and with `pending` rows (a
-    /// late-folding step's) their fold entries, which run them first. A step and a check's replay
+    /// A folding route takes the tree ops, and with `pending` rows (a late-folding step's) their
+    /// fold entries, which run them first; those, under `LARCH_FUSED_GDN_TREE=1` (`Fused::gdn_tree`), through
+    /// `fused_gdn_tree_fold` with the gated norm (true), the only tree entry with it. A step and a check's replay
     /// take the same ops, so their states agree. A replay (`state_only`, its outputs dropped) on
     /// Metal skips `fused_gdn`'s gated norm: Metal's entry is `gdn_conv` and `gdn` then that norm's
     /// own dispatch, so the two ops alone write the state's bytes ([`replay_state_only`]).
@@ -2348,6 +2356,32 @@ impl Transformer {
                 ops::gdn_conv_tree_fold(
                     s, qkv, &cw, gs, layer, slots, lens, parents, keeps, &p.x, pl, pr, &p.out, conv,
                 )?;
+                // With the gated norm in the same call (LARCH_FUSED_GDN_TREE=1): it writes no state, so a
+                // replay keeps the ops.
+                if !state_only && self.fusing(self.fused_on.gdn_tree) {
+                    let nw = w(l.norm)?;
+                    let r = self.fused_call(false, || {
+                        let pend = [&p.out, &p.alpha, &p.beta, pl, pr];
+                        ops::fused_gdn_tree_fold(
+                            s,
+                            conv,
+                            [alpha, beta, &dt, &a],
+                            eps,
+                            (gs, layer),
+                            slots,
+                            lens,
+                            parents,
+                            keeps,
+                            pend,
+                            [&nw, z],
+                            gated,
+                        )
+                    });
+                    match r {
+                        Err(KError::Unsupported) => {}
+                        r => return r.map(|()| true),
+                    }
+                }
                 ops::gdn_tree_fold(
                     s, conv, alpha, beta, &dt, &a, eps, gs, layer, slots, lens, parents, keeps,
                     &p.out, &p.alpha, &p.beta, pl, pr, o,

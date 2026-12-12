@@ -166,6 +166,23 @@ fused_gdn_checked check_fused_gdn(const sizer& bytes, const larch_tensor* qkv, c
   return c;
 }
 
+fused_gdn_tree_fold_checked check_fused_gdn_tree_fold(
+    const sizer& bytes, const larch_tensor* qkv, const larch_tensor* alpha, const larch_tensor* beta,
+    const larch_tensor* dt_bias, const larch_tensor* a, float eps, const larch_gdn_state* state,
+    const larch_tensor* slots, const larch_tensor* q_lens, const larch_tensor* parents, const larch_tensor* keeps,
+    const larch_tensor* pending_qkv, const larch_tensor* pending_alpha, const larch_tensor* pending_beta,
+    const larch_tensor* pending_lens, const larch_tensor* pending_rows, const larch_tensor* norm_w,
+    const larch_tensor* z, const larch_tensor* out) {
+  fused_gdn_tree_fold_checked c;
+  c.gdn = check_gdn(bytes, qkv, alpha, beta, dt_bias, a, eps, state, slots, q_lens, nullptr, out);
+  c.tree = check_gdn_tree(bytes, c.gdn, parents, keeps);
+  c.fold = check_gdn_fold(bytes, c.gdn, pending_qkv, pending_alpha, pending_beta, pending_lens, pending_rows);
+  c.norm_w = check_tensor(bytes, norm_w, "norm_w");
+  need(is(c.norm_w, LARCH_F32, 1) && c.norm_w.rows == state->head_dim, "norm_w must be f32 [head_dim]");
+  c.z = check_silu_mul(bytes, z, out, out);
+  return c;
+}
+
 // Host memory of n bytes the stream's own ops take as one of their buffers.
 struct temp : larch_buffer {
   std::unique_ptr<uint8_t[]> mem;
@@ -256,6 +273,29 @@ larch_status fused_gdn(larch_stream* s, const larch_tensor* qkv, const larch_ten
   const larch_tensor o2 = o.at(LARCH_F16, {rows, vh * hd}), o3 = o.at(LARCH_F16, {rows, vh, hd});
   VV_STEP(s->ops->gdn_conv(s, qkv, conv_w, state, slots, q_lens, snaps, conv));
   VV_STEP(s->ops->gdn(s, conv, alpha, beta, dt_bias, a, eps, state, slots, q_lens, snaps, &o2));
+  VV_STEP(s->ops->qk_norm(s, &o3, norm_w, eps));
+  return s->ops->silu_mul(s, z, &o2, out);
+}
+
+larch_status fused_gdn_tree_fold(larch_stream* s, const larch_tensor* qkv, const larch_tensor* alpha,
+                                  const larch_tensor* beta, const larch_tensor* dt_bias, const larch_tensor* a,
+                                  float eps, const larch_gdn_state* state, const larch_tensor* slots,
+                                  const larch_tensor* q_lens, const larch_tensor* parents, const larch_tensor* keeps,
+                                  const larch_tensor* pending_qkv, const larch_tensor* pending_alpha,
+                                  const larch_tensor* pending_beta, const larch_tensor* pending_lens,
+                                  const larch_tensor* pending_rows, const larch_tensor* norm_w,
+                                  const larch_tensor* z, const larch_tensor* out) {
+  fused_gdn_tree_fold_checked c;
+  VV_STEP(run("fused_gdn_tree_fold", [&] {
+    c = check_fused_gdn_tree_fold(buffer_bytes, qkv, alpha, beta, dt_bias, a, eps, state, slots, q_lens, parents,
+                                  keeps, pending_qkv, pending_alpha, pending_beta, pending_lens, pending_rows, norm_w,
+                                  z, out);
+  }));
+  const int64_t rows = c.z.out.rows, vh = state->v_heads, hd = state->head_dim;
+  temp o(s, uint64_t(rows * vh * hd) * 2);
+  const larch_tensor o2 = o.at(LARCH_F16, {rows, vh * hd}), o3 = o.at(LARCH_F16, {rows, vh, hd});
+  VV_STEP(s->ops->gdn_tree_fold(s, qkv, alpha, beta, dt_bias, a, eps, state, slots, q_lens, parents, keeps,
+                                pending_qkv, pending_alpha, pending_beta, pending_lens, pending_rows, &o2));
   VV_STEP(s->ops->qk_norm(s, &o3, norm_w, eps));
   return s->ops->silu_mul(s, z, &o2, out);
 }

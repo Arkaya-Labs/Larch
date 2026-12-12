@@ -462,6 +462,29 @@ larch_status fused_gdn(larch_stream*, const larch_tensor*, const larch_tensor*, 
                         const larch_tensor*, const larch_tensor*, const larch_tensor*, float,
                         const larch_gdn_state*, const larch_tensor*, const larch_tensor*, const larch_tensor*,
                         const larch_tensor*, const larch_tensor*, const larch_tensor*, const larch_tensor*);
+// fused_gdn_tree_fold (ABI 18): gdn_tree_fold's checks on out, then norm_w and z as fused_gdn's.
+struct fused_gdn_tree_fold_checked {
+  gdn_checked gdn;
+  gdn_tree_checked tree;
+  gdn_fold_checked fold;
+  meta norm_w;
+  elementwise_checked z;
+};
+fused_gdn_tree_fold_checked check_fused_gdn_tree_fold(
+    const sizer&, const larch_tensor* qkv, const larch_tensor* alpha, const larch_tensor* beta,
+    const larch_tensor* dt_bias, const larch_tensor* a, float eps, const larch_gdn_state* state,
+    const larch_tensor* slots, const larch_tensor* q_lens, const larch_tensor* parents, const larch_tensor* keeps,
+    const larch_tensor* pending_qkv, const larch_tensor* pending_alpha, const larch_tensor* pending_beta,
+    const larch_tensor* pending_lens, const larch_tensor* pending_rows, const larch_tensor* norm_w,
+    const larch_tensor* z, const larch_tensor* out);
+larch_status fused_gdn_tree_fold(larch_stream*, const larch_tensor* qkv, const larch_tensor* alpha,
+                                  const larch_tensor* beta, const larch_tensor* dt_bias, const larch_tensor* a,
+                                  float eps, const larch_gdn_state* state, const larch_tensor* slots,
+                                  const larch_tensor* q_lens, const larch_tensor* parents, const larch_tensor* keeps,
+                                  const larch_tensor* pending_qkv, const larch_tensor* pending_alpha,
+                                  const larch_tensor* pending_beta, const larch_tensor* pending_lens,
+                                  const larch_tensor* pending_rows, const larch_tensor* norm_w,
+                                  const larch_tensor* z, const larch_tensor* out);
 larch_status fused_moe_gate_up(larch_stream*, const larch_tensor*, const larch_tensor*, const larch_tensor*,
                                 const larch_tensor*, const larch_tensor*);
 larch_status fused_moe_gate_up_shared(larch_stream*, const larch_tensor*, const larch_tensor*, const larch_tensor*,

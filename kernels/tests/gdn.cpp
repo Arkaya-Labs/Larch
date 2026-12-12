@@ -492,7 +492,8 @@ static void tree_is_its_branches(int64_t KH, int64_t VH, int64_t HD) {
 // (a chain a sequence, keeping its last) and then over the rows, the pending rows' conv outputs at their rows of
 // pending_out and its other rows untouched. Calls that take each Metal path: chains of up to a chunk beside a fold
 // alone (no rows) and a sequence of no pending rows; more pending rows than a chunk beside a draft tree; one row a
-// sequence. Then the checks the fold entries add.
+// sequence. And larch_fused_gdn_tree_fold (ABI 18) gives the fold entry's call followed by qk_norm and silu_mul by z,
+// bit for bit, with the same states. Then the checks the fold entries add.
 static void fold_is_its_tree_calls(int64_t KH, int64_t VH, int64_t HD) {
   constexpr int64_t P = 12, R = 8;  // the earlier step's rows, and the most rows of a call
   const int64_t CH = (2 * KH + VH) * HD, CONV = (KERN - 1) * CH, SSM = VH * HD * HD;
@@ -511,6 +512,8 @@ static void fold_is_its_tree_calls(int64_t KH, int64_t VH, int64_t HD) {
   const larch_tensor wt = f32({CH, KERN}, w), dtt = f32({VH}, dt), aa = f32({VH}, a);
   const larch_tensor pxt = tensor(LARCH_F16, {P, CH}, px.data(), px.size()), pat = f32({P, VH}, pa),
                      pbt = f32({P, VH}, pb);
+  const bytes zh = halves(size_t(R * VH * HD), g);
+  const larch_tensor nwt = f32({HD}, uniform(size_t(HD), 0.5f, 1.5f));
   struct seq {
     int32_t slot;
     std::vector<int32_t> pending, parents;
@@ -523,7 +526,9 @@ static void fold_is_its_tree_calls(int64_t KH, int64_t VH, int64_t HD) {
     return std::vector<float>(v.begin(), v.begin() + n);
   };
   // The sequences' rows (rows 0.. of the inputs above, in order) through one call of each tree entry from state s.
-  const auto rows = [&](larch_gdn_state& s, const std::vector<seq>& seqs, const larch_tensor* pending) {
+  // fused: the fold call through larch_fused_gdn_tree_fold (out gated by z, normed by nwt).
+  const auto rows = [&](larch_gdn_state& s, const std::vector<seq>& seqs, const larch_tensor* pending,
+                        bool fused = false) {
     std::vector<int32_t> slots, lens, parents, keeps, plens, prows;
     for (const seq& q : seqs) {
       slots.push_back(q.slot);
@@ -542,7 +547,12 @@ static void fold_is_its_tree_calls(int64_t KH, int64_t VH, int64_t HD) {
                        prt = i32({int64_t(prows.size())}, prows);
     const larch_tensor co = tensor(LARCH_F16, {n, CH}, nullptr, size_t(n * CH * 2)),
                        out = tensor(LARCH_F16, {n, VH * HD}, nullptr, size_t(n * VH * HD * 2));
-    if (pending) {
+    if (pending && fused) {
+      const larch_tensor zt = tensor(LARCH_F16, {n, VH * HD}, zh.data(), size_t(n * VH * HD * 2));
+      OK(larch_gdn_conv_tree_fold(st, &xt, &wt, &s, &sl, &ln, &pt, &kt, &pxt, &plt, &prt, pending, &co));
+      OK(larch_fused_gdn_tree_fold(st, &qt, &at, &bt, &dtt, &aa, 1e-6f, &s, &sl, &ln, &pt, &kt, pending, &pat, &pbt,
+                                   &plt, &prt, &nwt, &zt, &out));
+    } else if (pending) {
       OK(larch_gdn_conv_tree_fold(st, &xt, &wt, &s, &sl, &ln, &pt, &kt, &pxt, &plt, &prt, pending, &co));
       OK(larch_gdn_tree_fold(st, &qt, &at, &bt, &dtt, &aa, 1e-6f, &s, &sl, &ln, &pt, &kt, pending, &pat, &pbt, &plt,
                              &prt, &out));
@@ -553,10 +563,10 @@ static void fold_is_its_tree_calls(int64_t KH, int64_t VH, int64_t HD) {
     return std::pair{fetch(co.buf, size_t(n * CH * 2)), fetch(out.buf, size_t(n * VH * HD * 2))};
   };
   // The fold entries' call.
-  const auto late = [&](const std::vector<seq>& seqs) {
+  const auto late = [&](const std::vector<seq>& seqs, bool fused = false) {
     larch_gdn_state s = state(c0, m0);
     const larch_tensor po = tensor(LARCH_F16, {P, CH}, po0.data(), po0.size());
-    const auto [conv_out, out] = rows(s, seqs, &po);
+    const auto [conv_out, out] = rows(s, seqs, &po, fused);
     return result{fetch(po.buf, po0.size()), conv_out, out, fetch(s.conv, c0.size()), fetch(s.ssm, m0.size() * 4)};
   };
   // The tree entries over each sequence's pending rows alone, then over the rows.
@@ -607,6 +617,18 @@ static void fold_is_its_tree_calls(int64_t KH, int64_t VH, int64_t HD) {
     CHECK(l.pending_out == t.pending_out);
     CHECK(l.conv_out == t.conv_out && l.out == t.out);
     CHECK(l.conv == t.conv && l.ssm == t.ssm);
+    // The fused entry: the same states and conv rows, and out as qk_norm then silu_mul make of the fold's out.
+    const result f = late(c, true);
+    const int64_t n = int64_t(l.out.size()) / (VH * HD * 2);
+    const larch_tensor o2 = tensor(LARCH_F16, {n, VH * HD}, l.out.data(), l.out.size()),
+                       zt = tensor(LARCH_F16, {n, VH * HD}, zh.data(), size_t(n * VH * HD * 2)),
+                       want = tensor(LARCH_F16, {n, VH * HD}, nullptr, l.out.size());
+    const larch_tensor o3 = {o2.buf, 0, LARCH_F16, 3, {n, VH, HD}, {VH * HD, HD, 1}};
+    OK(larch_qk_norm(st, &o3, &nwt, 1e-6f));
+    OK(larch_silu_mul(st, &zt, &o2, &want));
+    CHECK(f.out == fetch(want.buf, l.out.size()));
+    CHECK(f.pending_out == l.pending_out && f.conv_out == l.conv_out);
+    CHECK(f.conv == l.conv && f.ssm == l.ssm);
   }
 
   // Pending tensors of the wrong dtype, rank or length (every device), and in device values (the reference): a
@@ -622,6 +644,19 @@ static void fold_is_its_tree_calls(int64_t KH, int64_t VH, int64_t HD) {
   OK(larch_gdn_conv_tree_fold(st, &xt, &wt, &s, &sl, &ln, &pt, nullptr, &pxt, &plt, &prt, &po, &co));
   OK(larch_gdn_tree_fold(st, &co, &at, &bt, &dtt, &aa, 1e-6f, &s, &sl, &ln, &pt, nullptr, &po, &pat, &pbt, &plt, &prt,
                          &out));
+  // The fused entry's own arguments: norm_w not f32 [head_dim], z not f16 out's shape, either NULL.
+  {
+    const larch_tensor z2 = tensor(LARCH_F16, {2, VH * HD}, zh.data(), size_t(2 * VH * HD * 2)),
+                       z1 = tensor(LARCH_F16, {1, VH * HD}, zh.data(), size_t(VH * HD * 2)),
+                       zf = f32({2, VH * HD}, std::vector<float>(size_t(2 * VH * HD))),
+                       nw1 = f32({HD + 1}, std::vector<float>(size_t(HD + 1), 1.0f));
+    for (const larch_tensor* w : {&nw1, &z2, static_cast<const larch_tensor*>(nullptr)})
+      BAD(larch_fused_gdn_tree_fold(st, &co, &at, &bt, &dtt, &aa, 1e-6f, &s, &sl, &ln, &pt, nullptr, &po, &pat, &pbt,
+                                    &plt, &prt, w, &z2, &out));
+    for (const larch_tensor* z : {&z1, &zf, static_cast<const larch_tensor*>(nullptr)})
+      BAD(larch_fused_gdn_tree_fold(st, &co, &at, &bt, &dtt, &aa, 1e-6f, &s, &sl, &ln, &pt, nullptr, &po, &pat, &pbt,
+                                    &plt, &prt, &nwt, z, &out));
+  }
   const auto bad = [&](const larch_tensor& plens, const larch_tensor& prows, const larch_tensor& pin,
                        const larch_tensor& pout, const larch_tensor& palpha) {
     BAD(larch_gdn_conv_tree_fold(st, &xt, &wt, &s, &sl, &ln, &pt, nullptr, &pin, &plens, &prows, &pout, &co));

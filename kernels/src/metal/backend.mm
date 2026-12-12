@@ -143,6 +143,8 @@ struct kernels {
   id<MTLComputePipelineState> gdn_chunk[2];  // head_dim 64 and 128; nil when LARCH_METAL_GDN_CHUNK=0
   id<MTLComputePipelineState> gdn_few[2];    // head_dim 64 and 128; nil when LARCH_METAL_GDN_FEW=0
   id<MTLComputePipelineState> gdn_few_fold[2];  // vv_gdn_few_fold64/128 (gdn_tree_fold); nil as gdn_few
+  // vv_gdn_few_fold_ng64/128 (fused_gdn_tree_fold, gdn_few_fold with the gated norm after); nil as gdn_few
+  id<MTLComputePipelineState> gdn_few_fold_ng[2];
   id<MTLComputePipelineState> gdn_scan;  // vv_gdn_scan128 under LARCH_METAL_GDN_SCAN; nil at 0
 };
 // How a device's streams feed the GPU, read from the environment at device_open, which rejects a value other
@@ -1072,6 +1074,7 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
     for (int wide = 0; wide < 2 && fed.gdn_few; ++wide) {  // nil keeps vv_gdn1 (vv_gdn_tree for a fold entry)
       k.gdn_few[wide] = opt("vv_gdn_few" + std::to_string(64 << wide), 32 * GDN_FEW_SG);
       k.gdn_few_fold[wide] = opt("vv_gdn_few_fold" + std::to_string(64 << wide), 32 * GDN_FEW_SG);
+      k.gdn_few_fold_ng[wide] = opt("vv_gdn_few_fold_ng" + std::to_string(64 << wide), 32 * GDN_FEW_SG);
     }
     for (int wide = 0; wide < 3 && tensor_capable && !tensor_off; ++wide) {  // nil keeps vv_attn
       k.attn_flash[wide] = opt("vv_attn_flash" + std::to_string(64 << wide), ATTN_FLASH_SG * 32);
@@ -3243,7 +3246,7 @@ larch_status gdn(larch_stream* vs, const larch_tensor* qkv, const larch_tensor* 
       encode(s, few_rows,
              {input(in), input(al), input(be), input(dt), input(av), at(st), input(slots), input(lens),
               input_or(snaps, at(lens)), at(o), input(lens), input(lens), input(lens), input(lens), input(lens),
-              input(lens)},  // no parents or pending rows: lens stands in, unread
+              input(lens), input(lens), input(lens)},  // no parents, pending rows or gated norm: lens stands in, unread
              gdn_arguments(c, state, eps), MTLSizeMake(GDN_FEW_SPLIT, state->v_heads, NSUInteger(slots.rows)),
              MTLSizeMake(32, GDN_FEW_SG, 1), false);
       return;
@@ -3369,7 +3372,7 @@ larch_status gdn_tree(larch_stream* vs, const larch_tensor* qkv, const larch_ten
       encode(static_cast<mtl_stream*>(vs), few_rows,
              {input(in), input(al), input(be), input(dt), input(av), at(st), input(slots), input(lens),
               input_or(keeps, at(lens)), at(o), input(par), input(lens), input(lens), input(lens), input(lens),
-              input(lens)},  // no pending rows: lens stands in, unread
+              input(lens), input(lens), input(lens)},  // no pending rows or gated norm: lens stands in, unread
              tree_arguments(gdn_arguments(c, state, eps), t),
              MTLSizeMake(GDN_FEW_SPLIT, state->v_heads, NSUInteger(slots.rows)), MTLSizeMake(32, GDN_FEW_SG, 1),
              false);
@@ -3418,7 +3421,7 @@ larch_status gdn_tree_fold(larch_stream* vs, const larch_tensor* qkv, const larc
       encode(static_cast<mtl_stream*>(vs), few_rows,
              {input(in), input(al), input(be), input(dt), input(av), at(st), input(slots), input(lens),
               input_or(keeps, at(lens)), at(o), input(par), input(pq), input(pa), input(pb), input(plens),
-              input(prows)},
+              input(prows), input(lens), input(lens)},  // no gated norm: lens stands in, unread
              args, MTLSizeMake(GDN_FEW_SPLIT, state->v_heads, NSUInteger(slots.rows)), MTLSizeMake(32, GDN_FEW_SG, 1),
              false);
       return;
@@ -3428,6 +3431,67 @@ larch_status gdn_tree_fold(larch_stream* vs, const larch_tensor* qkv, const larc
             input_or(keeps, at(lens)), at(o), input(par), input(pq), input(pa), input(pb), input(plens), input(prows)},
            args, MTLSizeMake((state->head_dim + GDN_SG - 1) / GDN_SG, state->v_heads, NSUInteger(slots.rows)),
            MTLSizeMake(32, GDN_SG, 1), false);
+  });
+}
+
+// gdn_tree_fold then fused_gdn's tail (larch.h ABI 18): where gdn_tree_fold takes vv_gdn_few_fold, its NG instance
+// runs the per-head qk_norm and silu_mul by z on each sequence's rows after them in the same threadgroup (one dispatch
+// a layer instead of two); otherwise gdn_tree_fold and then vv_gdn_norm_gate, as fused_gdn. vv_gdn_norm_gate's
+// arithmetic either way, so the bytes of gdn_tree_fold, qk_norm and silu_mul.
+larch_status fused_gdn_tree_fold(larch_stream* vs, const larch_tensor* qkv, const larch_tensor* alpha,
+                                  const larch_tensor* beta, const larch_tensor* dt_bias, const larch_tensor* a_log,
+                                  float eps, const larch_gdn_state* state, const larch_tensor* slots_i32,
+                                  const larch_tensor* q_lens_i32, const larch_tensor* parents_i32,
+                                  const larch_tensor* keeps_i32_or_null, const larch_tensor* pending_qkv,
+                                  const larch_tensor* pending_alpha, const larch_tensor* pending_beta,
+                                  const larch_tensor* pending_lens_i32, const larch_tensor* pending_rows_i32,
+                                  const larch_tensor* norm_w, const larch_tensor* z, const larch_tensor* out) {
+  auto* s = static_cast<mtl_stream*>(vs);
+  bool done = false;
+  larch_status st = run("fused_gdn_tree_fold", [&] {
+    const cpu::fused_gdn_tree_fold_checked f = cpu::check_fused_gdn_tree_fold(
+        sizer(vs), qkv, alpha, beta, dt_bias, a_log, eps, state, slots_i32, q_lens_i32, parents_i32,
+        keeps_i32_or_null, pending_qkv, pending_alpha, pending_beta, pending_lens_i32, pending_rows_i32, norm_w, z,
+        out);
+    if (!s->dev->fed.fused_gdn) throw unsupported("fused_gdn_tree_fold: LARCH_METAL_FUSED_GDN=0");
+    if (state->head_dim % 32 || state->head_dim > GDN_MAX_HD)
+      throw unsupported("fused_gdn_tree_fold: head_dim not a multiple of 32 up to 256");
+    const cpu::gdn_checked& c = f.gdn;
+    const view in = c.in, al = c.alpha, be = c.beta, dt = c.dt_bias, av = c.a, o = c.out, stv = c.state,
+               slots = c.slots, lens = c.lens, par = f.tree.parents, keeps = f.tree.keeps, pq = f.fold.x,
+               pa = f.fold.alpha, pb = f.fold.beta, plens = f.fold.lens, prows = f.fold.rows, wv = view(f.norm_w),
+               zv = f.z.a;
+    const bool hd64_128 = state->head_dim == 64 || state->head_dim == 128;
+    id<MTLComputePipelineState> ng = in.rows > slots.rows && in.rows <= GDN_FEW_ROWS * slots.rows && hd64_128
+                                         ? ks(vs).gdn_few_fold_ng[state->head_dim / 128]
+                                         : nil;
+    if (!ng) return;
+    writable(o);
+    writable(stv);
+    gdn_args args = fold_arguments(tree_arguments(gdn_arguments(c, state, eps), f.tree), f.fold);
+    args.norm_rs = wv.rs;
+    args.z_rs = zv.rs;
+    encode(s, ng,
+           {input(in), input(al), input(be), input(dt), input(av), at(stv), input(slots), input(lens),
+            input_or(keeps, at(lens)), at(o), input(par), input(pq), input(pa), input(pb), input(plens), input(prows),
+            input(wv), input(zv)},
+           args, MTLSizeMake(GDN_FEW_SPLIT, state->v_heads, NSUInteger(slots.rows)), MTLSizeMake(32, GDN_FEW_SG, 1),
+           false);
+    done = true;
+  });
+  if (st || done) return st;
+  if ((st = gdn_tree_fold(vs, qkv, alpha, beta, dt_bias, a_log, eps, state, slots_i32, q_lens_i32, parents_i32,
+                          keeps_i32_or_null, pending_qkv, pending_alpha, pending_beta, pending_lens_i32,
+                          pending_rows_i32, out)))
+    return st;
+  return run("fused_gdn_tree_fold", [&] {
+    const auto c = cpu::check_silu_mul(sizer(vs), z, out, out);
+    const auto n = cpu::check_tensor(sizer(vs), norm_w, "norm_w");
+    const view o = c.out, zv = c.a, wv = view(n);
+    const int64_t heads = state->v_heads, hd = state->head_dim, per = o.rows < 16 ? 1 : std::min<int64_t>(heads, 8);
+    groups(s, ks(vs).gdn_norm_gate, {at(o), input(wv), input(zv)},
+           gate_norm_args{o.rs, wv.rs, zv.rs, u32(hd), u32(heads), eps}, o.rows * ((heads + per - 1) / per),
+           NSUInteger(per * 32));
   });
 }
 
@@ -4862,6 +4926,7 @@ static const vv_ops table = {
     .gdn_conv_tree_fold = gdn_conv_tree_fold,
     .gdn_tree_fold = gdn_tree_fold,
     .buffer_copy = buffer_copy,
+    .fused_gdn_tree_fold = fused_gdn_tree_fold,
 };
 
 const vv_ops* vv_metal_ops() { return &table; }

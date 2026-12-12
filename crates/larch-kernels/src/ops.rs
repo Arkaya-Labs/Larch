@@ -1090,6 +1090,73 @@ pub fn gdn_tree_fold(
     })
 }
 
+/// [`gdn_tree_fold`] then the gated norm in one call (`larch_fused_gdn_tree_fold`, ABI 18): [`qk_norm`] of
+/// each v head of its output by `norm` and [`silu_mul`] by `z` into `out`, as [`fused_gdn`] ends, bit for bit.
+/// `[alpha, beta, dt_bias, a]` and `[pending_qkv, pending_alpha, pending_beta, pending_lens, pending_rows]` as
+/// [`gdn_tree_fold`] takes them. `Unsupported` where the backend lacks it.
+#[allow(clippy::too_many_arguments)]
+pub fn fused_gdn_tree_fold(
+    s: &Stream,
+    qkv: &Tensor,
+    [alpha, beta, dt_bias, a]: [&Tensor; 4],
+    eps: f32,
+    (state, layer): (&GdnState, u32),
+    slots: &Tensor,
+    q_lens: &Tensor,
+    parents: &Tensor,
+    keeps: Option<&Tensor>,
+    [
+        pending_qkv,
+        pending_alpha,
+        pending_beta,
+        pending_lens,
+        pending_rows,
+    ]: [&Tensor; 5],
+    [norm, z]: [&Tensor; 2],
+    out: &Tensor,
+) -> Result<(), KError> {
+    let (q, al, be) = (on(s, qkv)?, on(s, alpha)?, on(s, beta)?);
+    let (dt, a, st) = (on(s, dt_bias)?, on(s, a)?, state.raw(s, layer)?);
+    let (sl, ql, pa, k) = (
+        on(s, slots)?,
+        on(s, q_lens)?,
+        on(s, parents)?,
+        on_opt(s, keeps)?,
+    );
+    let (pq, pal, pbe) = (
+        on(s, pending_qkv)?,
+        on(s, pending_alpha)?,
+        on(s, pending_beta)?,
+    );
+    let (pl, pr) = (on(s, pending_lens)?, on(s, pending_rows)?);
+    let (n, z, o) = (on(s, norm)?, on(s, z)?, written(s, out)?);
+    // SAFETY: see the module docs; the state buffers hold every layer (GdnState::raw).
+    check(unsafe {
+        sys::larch_fused_gdn_tree_fold(
+            s.raw,
+            &q,
+            &al,
+            &be,
+            &dt,
+            &a,
+            eps,
+            &st,
+            &sl,
+            &ql,
+            &pa,
+            ptr(&k),
+            &pq,
+            &pal,
+            &pbe,
+            &pl,
+            &pr,
+            &n,
+            &z,
+            &o,
+        )
+    })
+}
+
 /// [`silu_mul`] on f32 tensors.
 pub fn silu_mul_f32(s: &Stream, gate: &Tensor, up: &Tensor, out: &Tensor) -> Result<(), KError> {
     let (g, u, o) = (on(s, gate)?, on(s, up)?, written(s, out)?);
