@@ -3189,7 +3189,7 @@ gdn_args gdn_arguments(const cpu::gdn_checked& c, const larch_gdn_state* state, 
              slots = c.slots, lens = c.lens, snaps = c.snaps;
   return {in.rs, out.rs, w.rs, al.rs, be.rs, dt.rs, av.rs, slots.rs, lens.rs, snaps.rs, st.rs, u32(slots.rows),
           u32(in.cols), state->kernel, state->k_heads, state->v_heads, state->head_dim, snaps.b ? 1u : 0u, eps,
-          1.0f / sqrtf(float(state->head_dim)), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+          1.0f / sqrtf(float(state->head_dim)), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
 }
 
 larch_status gdn_conv(larch_stream* vs, const larch_tensor* x, const larch_tensor* w, const larch_gdn_state* state,
