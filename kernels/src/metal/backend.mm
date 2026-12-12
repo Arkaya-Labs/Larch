@@ -355,18 +355,23 @@ struct kernels {
 //   starts on a tile past the last: a 12-row check step's passes launch pl_max_tiles' 96 tiles a layer for about 50
 //   to 80 live ones, and more of them empty where the rows share experts. The shared expert's tiles then come first
 //   (pl_moe_args::sh_first). The same tiles and sums, so the same output bits. 1 for A/B timing until measured.
-// LARCH_METAL_MOE_GROUP_PAIRS (default 4096 = PL_GROUP_MAX_PAIRS; 4096 to 65536, a multiple of 4096): the most routes
-//   one staged planes expert call groups, so a prompt chunk of rows x slots routes runs in calls of this / slots rows,
-//   each reading every expert it routes to once per tile. 4096 cuts a 2,048-row q36 chunk (8 slots) into 4 calls of
-//   512 rows; 16384 takes it in one, as Splash's and MLX's prompt passes do. vv_pl_moe_group then scans its routes in
-//   blocks of 4096. Scratch grows with it (q36 at 2,048 rows in one call: ~67 MB gathered rows, ~134 MB f32 down sums,
-//   against ~17 and ~34 MB at 4096). A row's sums are its own at any tile, so only the tile size pl_tile picks for the
-//   larger call can move bits. Off (4096) until a Mac prompt profile and A/B measure it.
-// LARCH_METAL_MOE_GROUP_SCATTER (default 0): the staged calls' vv_pl_moe_group places its routes as Splash's
+// LARCH_METAL_MOE_GROUP_PAIRS (default 8192; 4096 to 65536, a multiple of 4096 = PL_GROUP_MAX_PAIRS): the most
+//   routes one staged planes expert call groups, so a prompt chunk of rows x slots routes runs in calls of this / slots
+//   rows, each reading every expert it routes to once per tile. 8192 takes a q36 serve chunk beside decoding chats (512
+//   rows plus check rows, 4,152 routes) and a 1,024-row chunk in one call, and a lone 2,048-row chunk in 2 calls of
+//   1,024; 4096 (PL_GROUP_MAX_PAIRS, the earlier default) cut those into 2, 2 and 4; 16384 takes 2,048 rows in one, as
+//   Splash's and MLX's prompt passes do. vv_pl_moe_group scans its routes in blocks of 4096. Scratch grows with it (q36
+//   at 1,024 rows in one call: ~34 MB gathered rows, ~67 MB f32 down sums, inside the ~139 MB fit.rs's
+//   grouped_scratch charges at 2,048 rows; ~200 MB at 16384, which fit does not charge). A row's sums are its own at
+//   any tile, so only the tile size pl_tile picks for the larger call can move bits. Measured (M5, q36, 12 Dec, Mac job
+//   GE1, 1,024-row chunks): pp1024 0.753 / 0.748 s per 1,024 tokens at 4096 against 0.711 / 0.708 at 8192 and 0.708 /
+//   0.697 at 16384 (two halves); parity unchanged to the last digit.
+// LARCH_METAL_MOE_GROUP_SCATTER (default 1): the staged calls' vv_pl_moe_group places its routes as Splash's
 //   moe_group_routes_phase does (pl_group_args::scatter: each thread its own routes, by atomic cursors) instead of
-//   every thread scanning every route for its experts' (pairs / 8 threadgroup reads a thread): q36 pp1024 (DK3, M5,
-//   11 Dec) spent 9.07 ms in 80 groupings, 113 us each, against Splash's 0.62 ms in 40. Routes within an expert then
-//   come in no fixed order; each row's sums are its own in any tile, so the outputs keep their bits. 0 until measured.
+//   every thread scanning every route for its experts' (0, pairs / 8 threadgroup reads a thread): q36 pp1024 (DK3, M5,
+//   11 Dec) spent 9.07 ms in 80 groupings, 113 us each, against Splash's 0.62 ms in 40; GE1 (12 Dec) 19.9 -> 2.3 ms
+//   of grouping a warm-up and prompt, pp1024 a further 2-5 ms per 1,024 tokens. Routes within an expert then come in
+//   no fixed order; each row's sums are its own in any tile, so the outputs keep their bits (parity unchanged).
 struct feed {
   bool concurrent = true, commit = true, profile = false, simd_kernels = true, moe_prefetch = true, gdn_wide = true,
        moe_narrow = true, gdn_chunk = true, gdn_few = true, attn_nax = true, attn_nax_hm = false, moe_nax = true,
@@ -376,9 +381,9 @@ struct feed {
        gdn_conv_blocks = true, gdn_scan_v2 = true,
        dense_planes = true, sp_top16 = true, span_wide = true, mx_pad = true, gemv_mx = true, mx_join = true,
        moe_keep = true, norm_staged = true, moe_tail_reduce = true, shared_join = true, moe_shared = true,
-       pf_whole = true, span_q8 = true, moe_in_place = false, moe_exact_grid = false, moe_group_scatter = false;
+       pf_whole = true, span_q8 = true, moe_in_place = false, moe_exact_grid = false, moe_group_scatter = true;
   uint32_t moe_staged_rows = 0, span_splits = 0, pl_tile_rows = 0, span_split_blocks = ATTN_SPAN_SPLIT_BLOCKS;
-  uint32_t moe_group_pairs = PL_GROUP_MAX_PAIRS;  // LARCH_METAL_MOE_GROUP_PAIRS
+  uint32_t moe_group_pairs = 2 * PL_GROUP_MAX_PAIRS;  // LARCH_METAL_MOE_GROUP_PAIRS
 };
 static constexpr uint32_t first_commit = 32, commit_every = 128;
 struct mtl_device : larch_device {
@@ -2610,8 +2615,8 @@ view rows_of(const view& v, int64_t r0, int64_t rows) {
 // shapes: ~150 us a layer at 1 row and 1.3-1.5x today's at 2, against ~87 us on today's per-pair GGUF kernels); a down
 // pass reads x a route a row, so mmvq_id on one x row a row of several slots takes the staged passes, whose tiles of at
 // most 2 routes run that column tile too. 3 rows or more take the staged passes (moe_staged) as Splash runs its check
-// rows and prompt chunks, on pl_tile's tiles, in calls of at most LARCH_METAL_MOE_GROUP_PAIRS routes (default 4096: a
-// q36 chunk of 2,048 rows in 4 calls of 512, each reading the experts it routes to again). On 8-row tiles in calls of
+// rows and prompt chunks, on pl_tile's tiles, in calls of at most LARCH_METAL_MOE_GROUP_PAIRS routes (default 8192: a
+// q36 chunk of 2,048 rows in 2 calls of 1,024, each reading the experts it routes to again). On 8-row tiles in calls of
 // 1024 routes, q36's prompt steps ran 16-21% slower than on the GGUF kernels (M5), each expert's weights read once per
 // 8 of a call's routes (LARCH_METAL_PL_TILE_ROWS=8 keeps those tiles, in the larger calls). ponytail: Splash's int8
 // prefill passes are not ported; port them if a prompt step still loses to the GGUF kernels.

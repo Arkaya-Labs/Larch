@@ -231,17 +231,18 @@ if(LARCH_BUILD_TESTS)
   # LARCH_METAL_MOE_STAGED_ROWS, fast checks) is not row-invariant, so every verify run turns it off.
   set_tests_properties(verify PROPERTIES ENVIRONMENT LARCH_METAL_MOE_STAGED_ROWS=0 SKIP_RETURN_CODE 77)
   # planes_moe: experts on planes dtypes (LARCH_METAL_EXPERT_PLANES) against the GGUF rows, on a Metal GPU 0 with the
-  # planes passes (macOS 26.4, Apple GPU family 10); skips (77) elsewhere.
+  # planes passes (macOS 26.4, Apple GPU family 10); skips (77) elsewhere. By default its 600 rows of 8 slots (4,800
+  # routes) group in one call (LARCH_METAL_MOE_GROUP_PAIRS 8192) by Splash's route placement (_SCATTER 1).
   set_tests_properties(planes_moe PROPERTIES ENVIRONMENT LARCH_METAL_EXPERT_PLANES=1 SKIP_RETURN_CODE 77)
-  # and with larger grouping calls (LARCH_METAL_MOE_GROUP_PAIRS): 600 rows of 8 slots (4,800 routes) in one call, whose
-  # vv_pl_moe_group scans its routes in two blocks.
-  add_test(NAME planes_moe_group_pairs COMMAND planes_moe)
-  set_tests_properties(planes_moe_group_pairs PROPERTIES
-                       ENVIRONMENT "LARCH_METAL_EXPERT_PLANES=1;LARCH_METAL_MOE_GROUP_PAIRS=8192" SKIP_RETURN_CODE 77)
-  # and with Splash's route placement (LARCH_METAL_MOE_GROUP_SCATTER: atomic cursors, no order within an expert).
-  add_test(NAME planes_moe_group_scatter COMMAND planes_moe)
-  set_tests_properties(planes_moe_group_scatter PROPERTIES ENVIRONMENT
-                       "LARCH_METAL_EXPERT_PLANES=1;LARCH_METAL_MOE_GROUP_PAIRS=8192;LARCH_METAL_MOE_GROUP_SCATTER=1"
+  # and with the in-order scan (LARCH_METAL_MOE_GROUP_SCATTER=0), whose vv_pl_moe_group scans those routes in two
+  # blocks of 4096.
+  add_test(NAME planes_moe_group_scan COMMAND planes_moe)
+  set_tests_properties(planes_moe_group_scan PROPERTIES
+                       ENVIRONMENT "LARCH_METAL_EXPERT_PLANES=1;LARCH_METAL_MOE_GROUP_SCATTER=0" SKIP_RETURN_CODE 77)
+  # and with the earlier grouping (calls of at most 4096 routes, in-order scan): 4,800 routes in two calls.
+  add_test(NAME planes_moe_group_v1 COMMAND planes_moe)
+  set_tests_properties(planes_moe_group_v1 PROPERTIES ENVIRONMENT
+                       "LARCH_METAL_EXPERT_PLANES=1;LARCH_METAL_MOE_GROUP_PAIRS=4096;LARCH_METAL_MOE_GROUP_SCATTER=0"
                        SKIP_RETURN_CODE 77)
   # planes_dense: dense projections on planes dtypes (LARCH_METAL_DENSE_PLANES) against the CPU reference on the GGUF
   # rows, on a Metal GPU 0 with the dense planes kernels (macOS 26.4, Apple GPU family 10); skips (77) elsewhere.

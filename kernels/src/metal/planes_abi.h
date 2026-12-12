@@ -171,9 +171,9 @@ struct pl_moe_grids {
   pl_u32 gather[4], pass[4], down[4], count_word[4];
 };
 // One threadgroup groups them, holding a block of this many routes' experts in 16 bits (8 KB): 512 rows of 8 experts
-// a row. It is also the default most routes a call (backend.mm's LARCH_METAL_MOE_GROUP_PAIRS, which takes larger
-// calls in blocks of this), keeping the grouping's threadgroup memory at 12,544 bytes (8192 asked 20,736, past 32 KB if
-// validation doubles it as it did the 2-partition pass) and the call's scratch at ~50 MB on q36.
+// a row, keeping the grouping's threadgroup memory at 12,544 bytes (8192 asked 20,736, past 32 KB if validation
+// doubles it as it did the 2-partition pass). backend.mm's LARCH_METAL_MOE_GROUP_PAIRS (default twice this) takes
+// larger calls in blocks of this; at this many a call's scratch is ~50 MB on q36.
 #define PL_GROUP_MAX_PAIRS 4096u
 
 // The most tiles vv_pl_moe_group can cut `pairs` routes over `experts` into at tile_rows: each expert with routes
