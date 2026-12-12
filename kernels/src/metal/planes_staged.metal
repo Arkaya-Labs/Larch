@@ -598,11 +598,15 @@ PL_ST_WIDE(64, 1)
 // first grouped row and tile come from a simdgroup prefix of the threads' (routes, tiles) and the simdgroups' totals;
 // writes their tiles, and the empty tiles past the last of its stride; then places its experts' routes, scanning
 // every route's expert in route order (16 bits each, 8 a threadgroup word that all threads read at once: pairs / 8
-// reads a thread, where a scan of the lower routes a route took O(pairs^2) for a prefill chunk's thousands). One
-// threadgroup of a multiple of 32 threads, at most 1024 (backend.mm: 256; perf.mm: the routes rounded up to a power of
-// two, 32 to 1024). Bindings: ids (i32 [pairs], each in [0, experts)), tiles (`pairs` of them, then pl_moe_grids
-// with args.grids), grouped routes (`pairs`), args. pairs <= PL_GROUP_MAX_PAIRS, experts <= 512, tile_rows >= 1.
-// Threadgroup memory: 12,544 bytes at PL_GROUP_MAX_PAIRS 4096.
+// reads a thread, where a scan of the lower routes a route took O(pairs^2) for a prefill chunk's thousands). Past
+// PL_GROUP_MAX_PAIRS routes (LARCH_METAL_MOE_GROUP_PAIRS) the counts come from device memory and the scan runs in
+// blocks of PL_GROUP_MAX_PAIRS routes, each copied into threadgroup memory between two barriers: Splash's
+// moe_group_routes_phase reads its routes from device memory twice too (count, then place), so its grouping has no
+// cap; this keeps ascending route order within an expert, so a call's tiles and routes are the ones the routes'
+// blocks would give in one threadgroup of unbounded memory. One threadgroup of a multiple of 32 threads, at most 1024
+// (backend.mm: 256; perf.mm: the routes rounded up to a power of two, 32 to 1024). Bindings: ids (i32 [pairs], each
+// in [0, experts)), tiles (`pairs` of them, then pl_moe_grids with args.grids), grouped routes (`pairs`), args.
+// experts <= 512, tile_rows >= 1. Threadgroup memory: 12,544 bytes (PL_GROUP_MAX_PAIRS 4096), at any pairs.
 kernel void vv_pl_moe_group(device const int *ids [[buffer(0)]], device pl_moe_tile *tiles [[buffer(1)]],
                             device uint *routes [[buffer(2)]], constant pl_group_args &p [[buffer(3)]],
                             uint t [[thread_index_in_threadgroup]], uint threads [[threads_per_threadgroup]],
@@ -613,16 +617,18 @@ kernel void vv_pl_moe_group(device const int *ids [[buffer(0)]], device pl_moe_t
   threadgroup uint firsts[512];  // expert e's next grouped row, which only its thread touches after the prefix
   threadgroup uint2 totals[32];  // a simdgroup's (routes, tiles)
   threadgroup ushort *expert16 = reinterpret_cast<threadgroup ushort *>(expert_of);
-  const uint pairs = p.pairs, experts = p.experts, rows = p.tile_rows, words = (pairs + 7) / 8;
+  const uint pairs = p.pairs, experts = p.experts, rows = p.tile_rows, block = PL_GROUP_MAX_PAIRS;
+  // The first block's routes (all of them up to PL_GROUP_MAX_PAIRS) in expert16, padded to whole words.
+  const uint words = (min(pairs, block) + 7) / 8;
   for (uint e = t; e < experts; e += threads) atomic_store_explicit(&counts[e], 0u, memory_order_relaxed);
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint r = t; r < words * 8; r += threads) {
+  for (uint r = t; r < max(words * 8, pairs); r += threads) {
     if (r >= pairs) {
       expert16[r] = 0xFFFF;
       continue;
     }
     const int e = ids[r];
-    expert16[r] = ushort(e);
+    if (r < block) expert16[r] = ushort(e);
     atomic_fetch_add_explicit(&counts[e], 1u, memory_order_relaxed);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -658,13 +664,22 @@ kernel void vv_pl_moe_group(device const int *ids [[buffer(0)]], device pl_moe_t
     row_at += count;
   }
   for (uint i = tile_count + t; i < pairs; i += threads) tiles[i] = pl_moe_tile{0u, 0u, 0u, 0u};
-  if (e0 >= e1) return;
-  for (uint i = 0; i < words; ++i) {
-    const uint4 word = expert_of[i];
+  // One block (pairs <= PL_GROUP_MAX_PAIRS) has no barrier after this, so a thread without experts may leave.
+  if (e0 >= e1 && pairs <= block) return;
+  for (uint first = 0; first < pairs; first += block) {
+    const uint n = min(block, pairs - first), w = (n + 7) / 8;
+    if (first) {  // the next block's routes, once every thread has scanned the last
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint r = t; r < w * 8; r += threads) expert16[r] = r < n ? ushort(ids[first + r]) : ushort(0xFFFF);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint i = 0; i < w; ++i) {
+      const uint4 word = expert_of[i];
 #pragma unroll
-    for (uint j = 0; j < 8; ++j) {
-      const uint e = (word[j / 2] >> (16 * (j % 2))) & 0xFFFFu;
-      if (e - e0 < e1 - e0) routes[firsts[e]++] = i * 8 + j;
+      for (uint j = 0; j < 8; ++j) {
+        const uint e = (word[j / 2] >> (16 * (j % 2))) & 0xFFFFu;
+        if (e - e0 < e1 - e0) routes[firsts[e]++] = first + i * 8 + j;
+      }
     }
   }
 }

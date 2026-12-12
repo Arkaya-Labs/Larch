@@ -2,15 +2,16 @@
 // were repacked from (larch_planes_repack of random valid blocks), on one device: mmvq_id of gate (one x row a row, out
 // per slot, f16) and the weighted down (x per slot, f32), fused_moe_gate_up and fused_moe_down (no shared expert, into
 // a zero f32 residual), for Q3_K, Q4_K, Q5_K, Q6_K and Q8_0 at 1, 2, 8, 16, 200 and 600 rows of 8 slots over 16 experts
-// (600 rows: more routes than one grouping takes, so two calls). Tolerances: mmvq_id's from ops.cpp (the ones ctest
-// ops_moe_staged holds the staged passes to); the fused activation and down output within 1e-2 of the reference's peak,
-// as metal_perf pl-id holds the staged passes (an f16 inf or nan on both sides counts as equal). A native
+// (600 rows: more routes than one grouping takes by default, so two calls; under LARCH_METAL_MOE_GROUP_PAIRS=8192,
+// ctest planes_moe_group_pairs, one call whose grouping scans two blocks). Tolerances: mmvq_id's from ops.cpp (the ones
+// ctest ops_moe_staged holds the staged passes to); the fused activation and down output within 1e-2 of the reference's
+// peak, as metal_perf pl-id holds the staged passes (an f16 inf or nan on both sides counts as equal). A native
 // fused_moe_gate_up that answers UNSUPPORTED (it runs per pair only) is replaced by its sequence, mmvq_id of gate and
 // up and silu_mul, which larch.h defines it as. From 8 rows (600: two kept chunks), fused_moe_down straight after
 // fused_moe_gate_up (LARCH_METAL_MOE_KEEP's reuse of the grouped activation) against the same down gathering its own.
-// At 8 and 16 rows, a Q8_0 shared expert inside the staged passes (LARCH_METAL_MOE_SHARED, ABI 16) against its ops.
-// GPU 0 (LARCH_TEST_DEVICE) must be Metal; 77 (ctest's skip) elsewhere, and where the device answers UNSUPPORTED for
-// planes on a GPU older than Apple GPU family 10 or before macOS 26.4.
+// At 8 and 16 rows, a Q8_0 shared expert inside the staged passes (LARCH_METAL_MOE_SHARED, ABI 16) against its ops. GPU
+// 0 (LARCH_TEST_DEVICE) must be Metal; 77 (ctest's skip) elsewhere, and where the device answers UNSUPPORTED for planes
+// on a GPU older than Apple GPU family 10 or before macOS 26.4.
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
