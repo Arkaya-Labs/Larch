@@ -1302,8 +1302,9 @@ static void gdn_chunks() {
   }
 }
 
-// gdn_conv at prompt rows (over GDN_WIDE_ROWS rows a sequence on average): vv_gdn_conv's walk, or vv_gdn_conv_rows
-// then vv_gdn_conv_live under LARCH_METAL_GDN_CONV_ROWS (metal-compare-gdn-chunk). A sequence shorter than the window
+// gdn_conv at prompt rows (over GDN_WIDE_ROWS rows a sequence on average): vv_gdn_conv's walk, vv_gdn_conv_rows
+// then vv_gdn_conv_live under LARCH_METAL_GDN_CONV_ROWS (metal-compare-gdn-chunk), or vv_gdn_conv_par under
+// LARCH_METAL_GDN_CONV_PAR (metal-compare-gdn-conv-par). A sequence shorter than the window
 // and an empty one beside long ones; snapshots at a sequence's first rows (windows partly its slot's state), inside
 // it and at its last row. The output and every slot of the conv state.
 static void gdn_conv_prompt() {

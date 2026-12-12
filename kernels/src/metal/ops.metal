@@ -2442,6 +2442,78 @@ kernel void vv_gdn_conv_live(bytes_in x [[buffer(0)]], device uchar* st [[buffer
   for (uint i = 0; i < hist; ++i) live[i * a.channels + c] = half(h[i]);
 }
 
+/// gdn_conv's prompt rows under LARCH_METAL_GDN_CONV_PAR (over GDN_WIDE_ROWS rows a sequence on average), in one
+/// dispatch: thread (channels 4 c .. 4 c + 3, row r). A row at or past the sequence's taps - 1 sums its window from x
+/// alone (and writes its snapshot window, x's rows too); the sequence's first thread walks rows 0 to taps - 2 (all of
+/// them in a shorter sequence) as vv_gdn_conv does, from the slot's state, then writes the live slot: it is the only
+/// thread that reads the slot, so no second pass (vv_gdn_conv_rows needs vv_gdn_conv_live). Splash's prefill prepare
+/// runs its conv token-parallel the same way (prefill/gdn.metal gdn_prepare_prefill_phase). vv_gdn_conv's sums in its
+/// order, 4 channels at a time.
+kernel void vv_gdn_conv_par(bytes_in x [[buffer(0)]], bytes_in w [[buffer(1)]], device uchar* st [[buffer(2)]],
+                            bytes_in slots [[buffer(3)]], bytes_in lens [[buffer(4)]], bytes_in snaps [[buffer(5)]],
+                            device uchar* out [[buffer(6)]], constant gdn_args& a [[buffer(7)]],
+                            uint2 g [[thread_position_in_grid]]) {
+  const uint c = g.x * 4, r = g.y, hist = a.taps - 1, ch = a.channels, first = max(hist, 1u);
+  if (c >= ch) return;
+  uint s = 0, r0 = 0, len = 0;
+  for (; s < a.seqs; ++s) {
+    len = uint(max(at<int>(lens, a.lens_rs, s), 0));
+    if (r < r0 + len) break;
+    r0 += len;
+  }
+  if (s == a.seqs) return;
+  const uint t = r - r0;
+  if (t != 0 && t < first) return;  // the sequence's first thread walks these rows
+  float4 wk[GDN_MAX_TAPS];
+  for (uint i = 0; i < a.taps; ++i)
+    for (uint j = 0; j < 4; ++j) wk[i][j] = ((device const float*)(w + u64(c + j) * a.w_rs))[i];
+  auto xin = [&](uint row) {
+    return float4(half4(*(device const packed_half4*)((device const half*)(x + u64(row) * a.in_rs) + c)));
+  };
+  auto put = [&](uint row, float4 sum) {
+    *(device packed_half4*)((device half*)(out + u64(row) * a.out_rs) + c) = half4(sum / (1.0f + exp(-sum)));
+  };
+  if (t == 0) {
+    device half* live = (device half*)(st + u64(uint(at<int>(slots, a.slots_rs, s))) * a.state_rs);
+    float4 h[GDN_MAX_TAPS - 1];
+    for (uint i = 0; i < hist; ++i) h[i] = float4(half4(*(device const packed_half4*)(live + i * ch + c)));
+    const uint walk = min(len, first);
+    for (uint u = 0; u < walk; ++u) {
+      const float4 in = xin(r0 + u);
+      float4 sum = 0;
+      for (uint i = 0; i < hist; ++i) sum += wk[i] * h[i];
+      sum += wk[hist] * in;
+      put(r0 + u, sum);
+      for (uint i = 0; i + 1 < hist; ++i) h[i] = h[i + 1];
+      if (hist) h[hist - 1] = in;
+      if (a.has_snaps) {
+        const int snap = at<int>(snaps, a.snaps_rs, r0 + u);
+        if (snap >= 0) {
+          device half* d = (device half*)(st + u64(uint(snap)) * a.state_rs);
+          for (uint i = 0; i < hist; ++i) *(device packed_half4*)(d + i * ch + c) = half4(h[i]);
+        }
+      }
+    }
+    // The window after the sequence's last row: x's last taps - 1 rows once the walk stopped short of it.
+    if (len > walk)
+      for (uint i = 0; i < hist; ++i) h[i] = xin(r0 + len - hist + i);
+    for (uint i = 0; i < hist; ++i) *(device packed_half4*)(live + i * ch + c) = half4(h[i]);
+    return;
+  }
+  float4 sum = 0;
+  for (uint i = 0; i < hist; ++i) sum += wk[i] * xin(r - hist + i);
+  sum += wk[hist] * xin(r);
+  put(r, sum);
+  if (a.has_snaps) {
+    const int snap = at<int>(snaps, a.snaps_rs, r);
+    if (snap >= 0) {
+      device half* d = (device half*)(st + u64(uint(snap)) * a.state_rs);
+      for (uint i = 0; i < hist; ++i)
+        *(device packed_half4*)(d + i * ch + c) = half4(xin(r + 1 - hist + i));
+    }
+  }
+}
+
 /// gdn_conv_tree (larch.h ABI 11): vv_gdn_conv over a tree of rows. h holds the window after row `held`; a row whose
 /// parent is not `held` first rebuilds its parent's window from the slot's (h0) along that branch, so each row's out
 /// is vv_gdn_conv's on its branch alone. Only the kept row (keeps) writes the slot: the window after its branch.

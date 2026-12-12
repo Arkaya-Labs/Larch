@@ -253,6 +253,9 @@ if(LARCH_BUILD_TESTS)
     add_test(NAME ops_gdn_scan_stage${stage} COMMAND "${CMAKE_COMMAND}" -E env "LARCH_METAL_GDN_SCAN_STAGE=${stage}"
       "MTL_SHADER_VALIDATION=1" "$<TARGET_FILE:ops>")
   endforeach()
+  # ops on the one-dispatch prompt conv (LARCH_METAL_GDN_CONV_PAR, off by default) under shader validation.
+  add_test(NAME ops_gdn_conv_par COMMAND "${CMAKE_COMMAND}" -E env "LARCH_METAL_GDN_CONV_PAR=1"
+    "MTL_SHADER_VALIDATION=1" "$<TARGET_FILE:ops>")
 
   # Separate directory scopes deliberately retain the existing exact test name, so CI's Metal exclusion
   # continues to cover all four GPU comparisons while each forced process receives its real environment.
@@ -282,5 +285,9 @@ if(LARCH_BUILD_TESTS)
     add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/src/metal" "${CMAKE_CURRENT_BINARY_DIR}/metal-compare-gdn-scan-stage${stage}")
   endforeach()
   unset(LARCH_METAL_GDN_SCAN_STAGE_TEST_VALUE)
+  # gdn_conv's prompt case on the one-dispatch conv (LARCH_METAL_GDN_CONV_PAR=1).
+  set(LARCH_METAL_GDN_CONV_PAR_TEST_VALUE 1)
+  add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/src/metal" "${CMAKE_CURRENT_BINARY_DIR}/metal-compare-gdn-conv-par")
+  unset(LARCH_METAL_GDN_CONV_PAR_TEST_VALUE)
   unset(LARCH_METAL_TENSOR_TEST_VALUE)
 endif()

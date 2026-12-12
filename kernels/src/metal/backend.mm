@@ -121,6 +121,7 @@ struct kernels {
       rope_multi, draft_conv, attn_in, moe_down_tail, gdn_norm_gate,
       moe_down_tail_reduce,  // LARCH_METAL_MOE_TAIL_REDUCE's; nil keeps vv_moe_reduce then vv_moe_down_tail
       gdn_conv_rows, gdn_conv_live,  // LARCH_METAL_GDN_CONV_ROWS's prompt-step conv; nil keeps vv_gdn_conv
+      gdn_conv_par,                  // LARCH_METAL_GDN_CONV_PAR's prompt-step conv; nil keeps the others
       sp_top16,                      // LARCH_METAL_SP_TOP16's first sample_prep pass; nil keeps vv_sp_part
       proj,  // vv_proj: fused_moe_in's and fused_gdn_in's projections of one x in one dispatch
       gemv16, proj16,  // vv_gemv and vv_proj to GEMV_WIDE_M rows; nil: vv_gemm, and the entries refuse past GEMV_M
@@ -183,6 +184,11 @@ struct kernels {
 //   average) a thread a channel and row (vv_gdn_conv_rows, then vv_gdn_conv_live for the live slots) instead of
 //   vv_gdn_conv's walk of every row a thread a channel. The same sums. q36 on the M5 (9 Dec, back to back): pp1024
 //   1.2-1.4% faster in each of 3 pairs, but 4 chats 0.8% slower in both pairs (119.2 against 120.2 tok/s), so off.
+// LARCH_METAL_GDN_CONV_PAR (default 0): 1 runs gdn_conv's prompt steps (over GDN_WIDE_ROWS rows a sequence on
+//   average, channels a multiple of 4) in one dispatch, a thread 4 channels and a row (vv_gdn_conv_par): rows past
+//   the first kernel - 1 sum their windows from x alone, and each sequence's first thread walks those first rows from
+//   the slot and then writes the slot, so no vv_gdn_conv_live pass (which CONV_ROWS needs, 52 ms of its 96 ms
+//   profiled at pp1024, 9 Dec). vv_gdn_conv's sums in its order. Ahead of LARCH_METAL_GDN_CONV_ROWS when both are 1.
 // LARCH_METAL_GDN_FEW (default 1): gdn steps of more than one and up to GDN_FEW_MAX rows a sequence on average
 //   (check steps) at head_dim 64 or 128 take vv_gdn_few (Splash's verify_gdn_fused layout: each row's norms and
 //   gates staged once a v head, state rows in registers), vv_gdn1's bits; 0 keeps vv_gdn1 (LARCH_METAL_GDN_WIDE's
@@ -351,7 +357,7 @@ struct feed {
        quant_gemm = true, prefill_tile = false, gdn_scan = true, lazy_reads = true, gdn_conv_rows = false,
        dense_planes = true, sp_top16 = true, span_wide = true, mx_pad = true, gemv_mx = true, mx_join = true,
        moe_keep = true, norm_staged = true, moe_tail_reduce = true, shared_join = true, moe_shared = true,
-       pf_whole = true, span_q8 = true, moe_in_place = false, moe_exact_grid = false;
+       pf_whole = true, span_q8 = true, moe_in_place = false, moe_exact_grid = false, gdn_conv_par = false;
   uint32_t moe_staged_rows = 0, span_splits = 0, pl_tile_rows = 0, span_split_blocks = ATTN_SPAN_SPLIT_BLOCKS,
            gdn_scan_stage = 0;
 };
@@ -490,6 +496,7 @@ static larch_status read_feed(feed* f) {
                                  std::pair{"LARCH_METAL_GDN_SCAN", &f->gdn_scan},
                                  std::pair{"LARCH_METAL_LAZY_READS", &f->lazy_reads},
                                  std::pair{"LARCH_METAL_GDN_CONV_ROWS", &f->gdn_conv_rows},
+                                 std::pair{"LARCH_METAL_GDN_CONV_PAR", &f->gdn_conv_par},
                                  std::pair{"LARCH_METAL_DENSE_PLANES", &f->dense_planes},
                                  std::pair{"LARCH_METAL_SP_TOP16", &f->sp_top16},
                                  std::pair{"LARCH_METAL_SPAN_WIDE", &f->span_wide},
@@ -1047,6 +1054,7 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
       k.pl_gu = k.pl_down = nil;
     }
     k.gdn_conv = pipe("vv_gdn_conv", 256);
+    if (fed.gdn_conv_par) k.gdn_conv_par = opt("vv_gdn_conv_par", 256);  // nil keeps the others
     if (fed.gdn_conv_rows) {  // both or neither: nil keeps vv_gdn_conv
       k.gdn_conv_rows = opt("vv_gdn_conv_rows", 256);
       k.gdn_conv_live = opt("vv_gdn_conv_live", 256);
@@ -3189,6 +3197,12 @@ larch_status gdn_conv(larch_stream* vs, const larch_tensor* x, const larch_tenso
       throw unsupported("gdn_conv: a conv kernel wider than " + std::to_string(GDN_MAX_TAPS));
     auto* s = static_cast<mtl_stream*>(vs);
     const gdn_args a = gdn_arguments(c, state, 0.0f);
+    if (ks(vs).gdn_conv_par && xv.rows > GDN_WIDE_ROWS * slots.rows && xv.cols % 4 == 0) {
+      each(s, ks(vs).gdn_conv_par,
+           {input(xv), input(wv), at(st), input(slots), input(lens), input_or(snaps, at(lens)), at(o)}, a, xv.cols / 4,
+           xv.rows);
+      return;
+    }
     if (ks(vs).gdn_conv_rows && xv.rows > GDN_WIDE_ROWS * slots.rows) {
       each(s, ks(vs).gdn_conv_rows,
            {input(xv), input(wv), at(st), input(slots), input(lens), input_or(snaps, at(lens)), at(o)}, a, xv.cols,
