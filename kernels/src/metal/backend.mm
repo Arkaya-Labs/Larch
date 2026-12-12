@@ -190,10 +190,11 @@ struct kernels {
 //   gates computed after a block's rows instead of on its loads, and folded into each row's scalars instead of
 //   scaling q and k every row. f32 reordering of vv_gdn_scan128's sums; 0 keeps vv_gdn_scan128. q36 pp1024 on the M5
 //   (12 Dec, LARCH_METAL_PROFILE): 2149 us a layer against 2700. Both switches, back to back (old new new old old
-//   new): 0.742 0.704 0.706 0.749 0.751 0.714 s; llama.cpp parity (prefill and chunked) passes. On by default since
-//   q36 serve (M5 24 GB, 12 Dec, 4 interleaved runs an arm, both against neither) ran 151.4 against 147.3 tok/s at 8
-//   chats (+2.8%) and 148.5 against 146.4 at 4 (+1.5%), every run with them above every run without, and 158.9
-//   against 158.6 at 16 conversations (level); prompt steps 2.3-5.5% shorter, check steps unchanged.
+//   new): 0.742 0.704 0.706 0.749 0.751 0.714 s; llama.cpp parity (prefill and chunked) passes. On by default: in two
+//   q36 serve A/Bs (M5 24 GB, 12 Dec, both switches against neither, 6 interleaved runs an arm in all) prompt steps
+//   were 1.4-5.5% shorter at every load and check steps unchanged, and tok/s rose 1.2% at 16 conversations (157.6 to
+//   159.6), 1.3% at 8 chats (148.8 to 150.8) and 1.7% at 4 (146.2 to 148.6). Serve tok/s also follows the guesses kept
+//   a check, which swing more than that between runs of one setting.
 // LARCH_METAL_GDN_FEW (default 1): gdn steps of more than one and up to GDN_FEW_MAX rows a sequence on average
 //   (check steps) at head_dim 64 or 128 take vv_gdn_few (Splash's verify_gdn_fused layout: each row's norms and
 //   gates staged once a v head, state rows in registers), vv_gdn1's bits; 0 keeps vv_gdn1 (LARCH_METAL_GDN_WIDE's
