@@ -166,6 +166,20 @@ pub(crate) fn page_store_bytes(
     })
 }
 
+/// What the fit prices a block at on `backend`: its pages ([`kv_block_bytes`]), and on Metal with
+/// Q8_0 pages one layer of its K and V in f16 too, since a prefill there decodes the blocks it reads
+/// into one f16 layer for the f16 prompt kernel (backend.mm `kv16_scratch`, grown to the pool's
+/// blocks).
+fn kv_block_charge(backend: Backend, c: &ModelConfig, kv: DType) -> u64 {
+    let values = BLOCK_TOKENS as u64 * u64::from(c.n_kv_heads) * u64::from(c.head_dim);
+    let decoded = if backend == Backend::Metal && kv == DType::Q8_0 {
+        2 * DType::F16.bytes(values)
+    } else {
+        0
+    };
+    kv_block_bytes(c, kv) + decoded
+}
+
 /// Memory left to the OS and other apps: a fifth of a unified device's, less for any MoE on a
 /// unified GPU, whose experts take the same RAM on the CPU as on the GPU: at 15 % a 30B MoE at 3 bits
 /// runs all 48 layers on a 24 GB M5 with the KV pool it had with 3 on the CPU (measured 25 Oct 2026).
@@ -291,7 +305,7 @@ fn pool_min(
     } else {
         0
     };
-    let full = blocks.max(floor) * kv_block_bytes(c, kv);
+    let full = blocks.max(floor) * kv_block_charge(before.backend, c, kv);
     let mut pool_min = (full as f64 / f64::from(kv_pool_fraction)).ceil() as u64;
     pool_min += u64::from(((pool_min as f64 * f64::from(kv_pool_fraction)) as u64) < full);
     pool_min
@@ -473,18 +487,25 @@ pub(crate) fn draft_fits(
     std::iter::once((rows, seats)).chain(fewer.filter(move |&t| t != (rows, seats)))
 }
 
-/// The (rows, draft seats) attempts of [`draft_fits`], those whose plan keeps the most state slots
-/// (`slots` of each, 0 where it moves a host layer) first, in their own order on a tie. A chat that
-/// waits for a slot costs more than a smaller prompt chunk or fewer draft seats (24 GB M5, 27 Nov:
-/// the hybrid MoE target's drafter load took the 2048-row chunk and 1 state slot, and 8 chats ran
-/// at 40.4 tok/s against 77.2 on the 8 slots of the load without it).
+/// The (rows, draft seats) attempts of [`draft_fits`], those whose plan runs the most chats that
+/// guess first (state slots that have a draft seat: the fewer of `slots` and the seats, `slots` 0
+/// where it moves a host layer), then those that keep the most state slots, in their own order on
+/// a tie. A chat that waits for a slot costs more than a smaller prompt chunk or fewer draft seats
+/// (24 GB M5, 27 Nov: the hybrid MoE target's drafter load took the 2048-row chunk and 1 state
+/// slot, and 8 chats ran at 40.4 tok/s against 77.2 on the 8 slots of the load without it); a
+/// running chat without a seat costs more than a slot past the seated ones (24 GB M5, 9 Dec, G13:
+/// 4 chats on 8 slots and 2 seats ran 99.7-101.6 tok/s, on 4 slots and 4 seats 110.7-110.9).
+/// LARCH_FIT_SEATED_FIRST=0 ranks by state slots alone, as before.
 pub(crate) fn most_slots_first<E>(
     tries: impl Iterator<Item = (u32, u32)>,
     mut slots: impl FnMut(u32, u32) -> Result<u32, E>,
 ) -> Result<Vec<(u32, u32)>, E> {
+    let seated_first = !std::env::var("LARCH_FIT_SEATED_FIRST").is_ok_and(|v| v == "0");
     let mut ranked = Vec::new();
     for (rows, seats) in tries {
-        ranked.push((std::cmp::Reverse(slots(rows, seats)?), rows, seats));
+        let n = slots(rows, seats)?;
+        let seated = if seated_first { n.min(seats) } else { 0 };
+        ranked.push((std::cmp::Reverse((seated, n)), rows, seats));
     }
     // Stable: a tie keeps draft_fits' order.
     ranked.sort_by_key(|r| r.0);
@@ -513,6 +534,41 @@ pub(crate) fn costs_no_chat(with: Chats, without: Chats, target: u32) -> bool {
     with.host_layers <= without.host_layers
         && with.state_slots >= without.state_slots
         && with.kv_blocks >= without.kv_blocks.min(target)
+}
+
+/// The KV blocks an automatic drafter must leave the chats ([`costs_no_chat`]'s `target`): every
+/// seat's full context (`full`), or, unless LARCH_DRAFTER_KV_HALF=0 (`half`), the fewest of that,
+/// half of the plain plan's pool (`plain`, rounded up) and, unless LARCH_DRAFTER_KV_CONTEXT=0
+/// (`context`), one seat's full context (`one`), which any chat can still take whole. Since
+/// multi-chat checks (PR 81) a drafter's seats pay for their KV: on the 24 GB M5 (q36, f16 KV, 4
+/// seats, store off) the drafter at 4 seats left 1,276 blocks and still ran 4 chats at 125-131
+/// tok/s against 88 without it, 8 chats at 117.6 and 16 conversations at 118.8-121.7 (10 Dec),
+/// where a pool that must hold every seat's full serve context (tens of thousands of tokens each)
+/// never let it load past one chat. Half the pool alone kept seats for a few blocks: on the same
+/// M5 with q8_0 KV pages (serve's 32,768-token plan, 10 Dec) 4 seats left 2,498 of the plain
+/// plan's 5,174 blocks and 1 seat 2,620, and half (2,587) took 1 seat where one context is 2,048
+/// blocks; plain serve's 2 seats ran 16 conversations at 117.6 tok/s against the bench's 4 at
+/// 135.4 (SP3c). Host layers and state slots still may not pay for it (a host layer costs about
+/// the drafter's gain; 8 chats on one slot ran 40.4 against 77.2 tok/s).
+// ponytail: half and one context are measured on one Mac (24 GB, 35B MoE). Revisit with a 16 GB
+// or 64 GB Mac run, or when the guess-block reclaim's spills show up as a cost at 16 conversations.
+pub(crate) fn drafter_kv_floor(full: u32, one: u32, plain: u32, half: bool, context: bool) -> u32 {
+    match (half, context) {
+        (true, true) => full.min(plain.div_ceil(2)).min(one),
+        (true, false) => full.min(plain.div_ceil(2)),
+        (false, _) => full,
+    }
+}
+
+/// Whether LARCH_DRAFTER_KV_HALF leaves [`drafter_kv_floor`] at half the plain pool (unset or not 0).
+pub(crate) fn drafter_kv_half() -> bool {
+    !std::env::var("LARCH_DRAFTER_KV_HALF").is_ok_and(|v| v == "0")
+}
+
+/// Whether LARCH_DRAFTER_KV_CONTEXT leaves [`drafter_kv_floor`] at one seat's full context where
+/// that is fewer blocks than half the plain pool (unset or not 0).
+pub(crate) fn drafter_kv_context() -> bool {
+    !std::env::var("LARCH_DRAFTER_KV_CONTEXT").is_ok_and(|v| v == "0")
 }
 
 /// What a load does with its drafter ([`plan_guessing`]).
@@ -1098,7 +1154,8 @@ pub(crate) fn fit_seats(
     let model_bytes = before.vram_free.saturating_sub(free);
     let fixed = headroom + scratch_bytes + graph_bytes + graph_arena_bytes + stream_pool_bytes;
     let usable = (free.saturating_sub(fixed) as f64 * f64::from(kv_pool_fraction)) as u64;
-    let mut blocks = (usable / block).min(u64::from(u32::MAX));
+    let charge = kv_block_charge(before.backend, c, kv);
+    let mut blocks = (usable / charge).min(u64::from(u32::MAX));
     if before.backend == Backend::Cpu {
         blocks = blocks.min(per_ctx * u64::from(max_seqs));
     }
@@ -1345,6 +1402,28 @@ mod tests {
         assert_eq!(refused, Err("refused"));
     }
 
+    /// Where more state slots leave chats without a draft seat, the attempt that seats more of
+    /// its running chats goes first (G13: 4 slots and 4 seats beat 8 slots and 2 seats at 4 chats);
+    /// on equal seated chats, more slots still win.
+    #[test]
+    fn a_drafter_seats_its_running_chats_before_more_slots() {
+        let (big, small) = (64 + 2048, 64 + 1024);
+        let slots = |t: (u32, u32)| match t {
+            (r, 4) if r == big => 4,
+            (_, 4) => 4,
+            (_, 3) => 5,
+            (_, 2) => 8,
+            _ => 8,
+        };
+        let ranked = super::most_slots_first(draft_fits(true, big, Some(small), 4), |r, s| {
+            Ok::<_, ()>(slots((r, s)))
+        });
+        assert_eq!(
+            ranked.unwrap(),
+            [(big, 4), (small, 4), (small, 3), (small, 2), (small, 1)]
+        );
+    }
+
     fn chats(host_layers: u32, state_slots: u32, kv_blocks: u32) -> super::Chats {
         super::Chats {
             host_layers,
@@ -1387,6 +1466,87 @@ mod tests {
             !costs_no_chat(chats(0, 8, 899), short, target),
             "one block of it"
         );
+    }
+
+    /// With half the plain pool lent, a drafter whose seats leave half the plain plan's blocks
+    /// keeps its four guessing chats where the full-context target allowed one switchable chat.
+    #[test]
+    fn a_drafter_may_take_half_the_plain_pool() {
+        use super::{Guessing, drafter_kv_floor, plan_guessing};
+        let plain = chats(0, 4, 2400);
+        // 4 seats of a 32,768-token serve context: 2,048 blocks each.
+        let full = 4 * 2048;
+        let floor = |full, plain, half| drafter_kv_floor(full, 2048, plain, half, false);
+        assert_eq!(floor(full, plain.kv_blocks, false), full);
+        assert_eq!(floor(full, plain.kv_blocks, true), 1200);
+        assert_eq!(floor(1000, plain.kv_blocks, true), 1000, "a small target");
+        assert_eq!(floor(full, 2401, true), 1201, "rounded up");
+        // One context more than half the pool leaves it at half.
+        assert_eq!(drafter_kv_floor(full, 2048, 2400, true, true), 1200);
+        // Each guessing chat takes 280 blocks.
+        let plan = |k: u32| Ok::<_, ()>(Some(chats(0, 4, 2400 - 280 * k)));
+        let pick = |half| {
+            let target = floor(full, plain.kv_blocks, half);
+            plan_guessing((1..=4).rev(), true, plain, target, plan)
+                .unwrap()
+                .0
+        };
+        assert_eq!(pick(false), Guessing::Switchable);
+        assert_eq!(pick(true), Guessing::Keeps(4));
+        // Still no host layer nor state slot for it.
+        let slots = |k: u32| Ok::<_, ()>(Some(chats(0, 4 - k.min(1), 2000)));
+        let target = floor(full, plain.kv_blocks, true);
+        let one = plan_guessing((1..=4).rev(), true, plain, target, slots)
+            .unwrap()
+            .0;
+        assert_eq!(one, Guessing::Switchable);
+    }
+
+    /// A pool past two contexts lends the drafter down to one context: q8_0 KV pages on the 24 GB
+    /// M5 (q36, serve's 32,768-token plan, 10 Dec) left 2,498 of 5,174 blocks at 4 seats, none fit
+    /// at 3, 2,176 at 2 (the larger prompt chunk) and 2,620 at 1. Half the pool kept 1 seat; one
+    /// context (2,048 blocks) keeps 4, and LARCH_DRAFTER_KV_CONTEXT=0 the half.
+    #[test]
+    fn a_drafter_may_take_the_pool_down_to_one_context() {
+        use super::{Guessing, drafter_kv_floor, plan_guessing};
+        let plain = chats(0, 4, 5174);
+        let (one, full) = (2048, 4 * 2048);
+        let tried = |k: u32| {
+            Ok::<_, ()>(match k {
+                4 => Some(chats(0, 4, 2498)),
+                3 => None,
+                2 => Some(chats(0, 4, 2176)),
+                _ => Some(chats(0, 4, 2620)),
+            })
+        };
+        let pick = |context| {
+            let target = drafter_kv_floor(full, one, plain.kv_blocks, true, context);
+            plan_guessing((1..=4).rev(), true, plain, target, tried)
+                .unwrap()
+                .0
+        };
+        assert_eq!(
+            drafter_kv_floor(full, one, plain.kv_blocks, true, true),
+            2048
+        );
+        assert_eq!(
+            drafter_kv_floor(full, one, plain.kv_blocks, true, false),
+            2587
+        );
+        assert_eq!(
+            drafter_kv_floor(full, one, plain.kv_blocks, false, true),
+            full
+        );
+        assert_eq!(pick(true), Guessing::Keeps(4));
+        assert_eq!(pick(false), Guessing::Keeps(1));
+        // Short of one context, fewer seats; none past it at all, the switch.
+        let short = |k: u32| Ok::<_, ()>(Some(chats(0, 4, 2600 - 300 * k)));
+        let target = drafter_kv_floor(full, one, plain.kv_blocks, true, true);
+        let got = plan_guessing((1..=4).rev(), true, plain, target, short);
+        assert_eq!(got.unwrap().0, Guessing::Keeps(1));
+        let none = |k: u32| Ok::<_, ()>(Some(chats(0, 4, 2000 - k)));
+        let got = plan_guessing((1..=4).rev(), true, plain, target, none);
+        assert_eq!(got.unwrap().0, Guessing::Switchable);
     }
 
     /// The most guessing chats that cost no chat, from four down; else one that fits at no more
@@ -2641,9 +2801,10 @@ mod tests {
         assert_eq!(u64::from(p.kv_blocks), expected);
     }
 
-    /// Q8_0 pages price a block at 34 bytes a 32 values: the 8B row's 128 KiB a token of f16 is 68 KiB,
-    /// so the same free memory holds 32 / 17 as many blocks, and a fraction 17 / 32 of the f16 one
-    /// holds the same blocks in 17 / 32 of the bytes (an A/B at a fixed block count).
+    /// Q8_0 pages are 34 bytes a 32 values: the 8B row's 128 KiB a token of f16 is 68 KiB. On Metal
+    /// the fit also charges one f16 layer a block (the prefill's decoded layer), so the same free
+    /// memory holds f16 / charge as many blocks, and that fraction of the f16 pool's share holds the
+    /// same blocks (an A/B at a fixed block count).
     #[test]
     fn q8_0_pages_price_a_block_by_their_bytes() {
         let c = m8b();
@@ -2672,11 +2833,14 @@ mod tests {
             )
             .unwrap()
         };
+        // Metal also charges each block one layer of f16 K and V, its prefill's decoded layer.
+        let charge = super::kv_block_charge(Backend::Metal, &c, DType::Q8_0);
+        assert_eq!(charge, q8 + f16 / u64::from(c.kv_layers));
         let (a, b) = (plan(DType::F16, 0.85), plan(DType::Q8_0, 0.85));
         assert_eq!(b.kv_block_bytes, q8);
-        assert!(u64::from(b.kv_blocks) * 17 / 32 <= u64::from(a.kv_blocks) + 1);
-        assert!(u64::from(b.kv_blocks) * 17 / 32 + 1 >= u64::from(a.kv_blocks));
-        let same = plan(DType::Q8_0, 0.85 * 17.0 / 32.0);
+        assert!(u64::from(b.kv_blocks) * charge / f16 <= u64::from(a.kv_blocks) + 1);
+        assert!(u64::from(b.kv_blocks) * charge / f16 + 1 >= u64::from(a.kv_blocks));
+        let same = plan(DType::Q8_0, 0.85 * charge as f32 / f16 as f32);
         assert!(
             same.kv_blocks.abs_diff(a.kv_blocks) <= 1,
             "{} vs {}",

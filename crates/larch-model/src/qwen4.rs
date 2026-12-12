@@ -1170,7 +1170,7 @@ impl Transformer {
         };
         let rows = h.shape()[0];
         let made = match self.moe_in_fusable(i, shared.as_ref(), rows) {
-            true => Some(self.fused_moe_in(s, i, None, h, router, host, shared)?),
+            true => Some(self.fused_moe_in(s, i, None, h, router, host, shared, false)?),
             false => None,
         };
         let route = match made {

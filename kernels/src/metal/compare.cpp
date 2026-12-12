@@ -289,9 +289,11 @@ static void gemm_tile_paths() {
     run(name, [&](int i) { return larch_gemm(sides[i].s, &a.t[i], &bt.t[i], &bias.t[i], &out.t[i], 0.75f, -0.25f); });
     same(name, out, 1e-4, 1e-4);
   }
-  // vv_gemv (up to GEMV_M rows): a 32-column and a 1-column matrix, k past the 4-wide loads (2051, 97 tails),
-  // a and b_t only 2-byte aligned.
-  for (const shape c : {shape{1, 32, 2051}, shape{8, 1, 97}, shape{3, 130, 4096}}) {
+  // vv_gemv (up to GEMV_M rows) and vv_gemv16 (to GEMV_WIDE_M): a 32-column and a 1-column matrix, k past the
+  // 4-wide loads (2051, 97 tails), a and b_t only 2-byte aligned; at k 4096 and a q36 router's shape at a check's 12
+  // rows, vv_gemv_mx's packed loads on those 2-byte aligned rows (LARCH_METAL_GEMV_MX).
+  for (const shape c : {shape{1, 32, 2051}, shape{8, 1, 97}, shape{3, 130, 4096}, shape{9, 32, 2051},
+                        shape{16, 1, 97}, shape{12, 256, 2048}}) {
     const both a = up(make(LARCH_F16, {c.m, c.k}, 3), 258);
     const both bt = up(make(LARCH_F16, {c.n, c.k}, 5), 514);
     const both bias = up(make(LARCH_F32, {c.n}, 2), 768);
@@ -299,6 +301,60 @@ static void gemm_tile_paths() {
     const std::string name = "gemv " + std::to_string(c.m) + "x" + std::to_string(c.n) + "x" + std::to_string(c.k);
     run(name, [&](int i) { return larch_gemm(sides[i].s, &a.t[i], &bt.t[i], &bias.t[i], &out.t[i], 0.75f, -0.25f); });
     same(name, out, 1e-4, 1e-4);
+  }
+}
+
+// vv_gemv_mx (LARCH_METAL_GEMV_MX, args.h GEMV_MX_*), Splash's float tile, at k a multiple of 8, against the CPU
+// reference: 1, 4, 12 and 16 rows at a q36 router's [256, 2048] and a shared-expert gate's 1
+// column, gated-delta alpha's 32 columns; past 16 rows (24, 40, 64) up to GEMV_MX_WIDE_N columns, with a ragged
+// last 8-column tile (33, 257) and k not a multiple of 64 (a K part's last step partial: 1000, 520). f32 and f16 c,
+// beta and bias.
+static void gemv_mx_paths() {
+  struct shape {
+    int64_t m, n, k;
+  };
+  for (const shape c : {shape{1, 257, 2048}, shape{4, 32, 2048}, shape{12, 256, 2048}, shape{12, 1, 2048},
+                        shape{16, 33, 1000}, shape{24, 256, 2048}, shape{40, 1024, 520}, shape{64, 33, 4096}}) {
+    for (const larch_dtype out_type : {LARCH_F32, LARCH_F16}) {
+      const both a = up(make(LARCH_F16, {c.m, c.k}, 8), 256);
+      const both bt = up(make(LARCH_F16, {c.n, c.k}, 16), 512);
+      const both bias = up(make(LARCH_F32, {c.n}, 2), 768);
+      const both out = up(make(out_type, {c.m, c.n}, 7), 1024);
+      const std::string name = "gemv mx " + std::to_string(c.m) + "x" + std::to_string(c.n) + "x" +
+                               std::to_string(c.k) + (out_type == LARCH_F16 ? " f16" : " f32");
+      run(name, [&](int i) { return larch_gemm(sides[i].s, &a.t[i], &bt.t[i], &bias.t[i], &out.t[i], 0.75f, -0.25f); });
+      same(name, out, out_type == LARCH_F16 ? 2e-3 : 1e-4, 1e-4);
+    }
+  }
+}
+
+// Each row's bytes on Metal are the ones that row gets alone: vv_gemv16's rows (GEMV_M + 1 to GEMV_WIDE_M) as vv_gemv's
+// (args.h GEMV_WIDE_M), at a k off the float tile's runs; and vv_gemv_mx's at 13 and 40 rows (two row tiles) as at one
+// (args.h GEMV_MX_*), where LARCH_METAL_GEMV_MX takes them, on rows 16-byte aligned and not (k 2056).
+static void gemv16_rows_alone() {
+  struct shape {
+    int64_t m, n, k, pad;
+  };
+  for (const shape c :
+       {shape{13, 33, 2051, 3}, shape{13, 33, 2048, 8}, shape{40, 33, 2048, 8}, shape{13, 33, 2056, 1}}) {
+    const both a = up(make(LARCH_F16, {c.m, c.k}, c.pad), 256);
+    const both bt = up(make(LARCH_F16, {c.n, c.k}, 5 + 3 * (c.pad % 8 == 0)), 512);  // 8 elements: aligned rows
+    const host out = make(LARCH_F32, {c.m, c.n}, 7);  // both outputs start as the same bytes, padding included
+    const both all = up(out, 1024), one = up(out, 1024);
+    const std::string name = "gemv rows alone " + std::to_string(c.m) + "x" + std::to_string(c.n) + "x" +
+                             std::to_string(c.k);
+    larch_stream* s = sides[1].s;
+    CHECK(larch_gemm(s, &a.t[1], &bt.t[1], nullptr, &all.t[1], 1.0f, 0.0f) == LARCH_OK, "%s: %s", name.c_str(),
+          larch_last_error(sides[1].dev));
+    for (int64_t r = 0; r < c.m; ++r) {
+      larch_tensor ar = a.t[1], orow = one.t[1];
+      ar.shape[0] = orow.shape[0] = 1;
+      ar.offset += uint64_t(r * ar.stride[0]) * 2;
+      orow.offset += uint64_t(r * orow.stride[0]) * 4;
+      CHECK(larch_gemm(s, &ar, &bt.t[1], nullptr, &orow, 1.0f, 0.0f) == LARCH_OK, "%s, row %lld: %s", name.c_str(),
+            (long long)r, larch_last_error(sides[1].dev));
+    }
+    CHECK(down(1, all) == down(1, one), "%s: a row differs from that row alone", name.c_str());
   }
 }
 
@@ -337,9 +393,9 @@ static void gemm_tensor_fallbacks() {
 // without tensor GEMM. A k that is no multiple of GEMM_Q_K (tensor path only) and a gemm on part of the scratch
 // take the plain path. Its output is right wherever anything else
 // sees it: a download after the gemm, another op reading it, a write into its buffer, a write to w before the
-// gemm, a dequant that covers it, one that covers its first rows, one that ends inside a row, one with gaps, one
-// that reads it, one that writes over its w, the gemm reading it as a too, the gemm writing over w, another
-// stream after a sync.
+// gemm, an op reading w before the gemm, a dequant that covers it, one that covers its first rows, one that ends
+// inside a row, one with gaps, one that reads it, one that writes over its w, the gemm reading it as a too, the
+// gemm writing over w, another stream after a sync.
 static void deferred_dequant() {
   const auto dequant_gemm = [](const both& w, const larch_tensor* dq, const both& a, const both* bias, const both& c) {
     return [&w, dq, &a, bias, &c](int i) {
@@ -497,6 +553,20 @@ static void deferred_dequant() {
     same("deferred dequant, then one writing over its w", dq, 1e-3, 1e-6);
     same("deferred dequant, then one writing over its w: the new one", over, 1e-3, 1e-6);
   }
+  {  // an mmvq reading its w (a writable buffer, as an uploaded load's weights) leaves it deferred: its gemm still
+     // reads w in place, and the scratch is still right when a download runs it
+    constexpr int64_t m = 20;
+    const both w = up(w1.h), dq = up(make(LARCH_F16, {n, k})), c = up(make(LARCH_F16, {m, n}));
+    const both a = up(make(LARCH_F16, {m, k})), x = up(make(LARCH_F16, {1, k})), y = up(make(LARCH_F32, {1, n}));
+    run("deferred dequant, then an mmvq reads its w, then its gemm", [&](int i) {
+      larch_status st = larch_dequant(sides[i].s, &w.t[i], &dq.t[i]);
+      if (!st) st = larch_mmvq(sides[i].s, &w.t[i], &x.t[i], nullptr, &y.t[i]);
+      return st ? st : larch_gemm(sides[i].s, &a.t[i], &dq.t[i], nullptr, &c.t[i], 1, 0);
+    });
+    same("deferred dequant, then an mmvq reads its w, then its gemm", c, 2e-3, 1e-4);
+    same("deferred dequant, then an mmvq reads its w", y, 1e-3, 1e-3);
+    same("deferred dequant, then an mmvq reads its w, then the scratch", dq, 1e-3, 1e-6);
+  }
   {
     const both dq = up(make(LARCH_F16, {n, k}));
     run("deferred dequant, sync", [&](int i) {
@@ -558,6 +628,155 @@ static void mmvq_rows() {
           return larch_mmvq(sides[i].s, &w.t[i], &x.t[i], with_bias ? &bias.t[i] : nullptr, &out.t[i]);
         });
         same(name, out, out_type == LARCH_F16 ? 2e-3 : 1e-3, 1e-3);
+      }
+    }
+  }
+}
+
+// LARCH_METAL_DENSE_SPLASH's matrix tile (vv_nat_mx16_*, mmvq at 3 to 16 rows from k 256; its default on macOS 26.4
+// and Apple GPU family 10, else today's kernels run these): every format it takes, Q8_0 beside mmvq_rows' K-quants, a
+// ragged last column tile (n 67), at k 256 (a group a simdgroup) and k 2048, which args.h's mx_splits splits along K
+// at n 67 (the last partition's reduce). x's rows are 16 bytes longer than dense: the tile takes 16-byte rows only
+// (with 5 elements, as before 9 Dec, every case here ran mmvq's other kernels). Each case runs again on an x of `rows`
+// rows in a buffer of 16 (LARCH_METAL_MX_PAD's padded kernels, which read all 16) whose rows past them hold f16 NaN:
+// no live row's sum may take any of them.
+static void mmvq_matrix() {
+  constexpr int64_t n = 67;
+  const std::pair<larch_dtype, const char*> formats[] = {
+      {LARCH_Q3_K, "q3_k"}, {LARCH_Q4_K, "q4_k"}, {LARCH_Q5_K, "q5_k"}, {LARCH_Q6_K, "q6_k"}, {LARCH_Q8_0, "q8_0"}};
+  for (const int64_t k : {256, 2048}) {
+    for (const auto& [q, format] : formats) {
+      const both w = up(make(q, {n, k}, 2)), bias = up(make(LARCH_F32, {n}, 3));
+      for (const int64_t rows : {3, 8, 16}) {
+        const both x = up(make(LARCH_F16, {rows, k}, 8));
+        const larch_dtype out_type = rows == 8 ? LARCH_F32 : LARCH_F16;
+        const both out = up(make(out_type, {rows, n}, 7));
+        const std::string name = "mmvq matrix " + std::string(format) + " k " + std::to_string(k) + ", " +
+                                 std::to_string(rows) + " rows" + (rows == 3 ? "" : " bias");
+        run(name, [&](int i) {
+          return larch_mmvq(sides[i].s, &w.t[i], &x.t[i], rows == 3 ? nullptr : &bias.t[i], &out.t[i]);
+        });
+        same(name, out, out_type == LARCH_F16 ? 2e-3 : 1e-3, 1e-3);
+        host padded = make(LARCH_F16, {16, k}, 8);
+        std::memcpy(padded.data.data(), x.h.data.data(), x.h.data.size());
+        for (size_t at = x.h.data.size(); at + 1 < padded.data.size(); at += 2) {
+          padded.data[at] = 0x00;  // f16 NaN, 0x7e00
+          padded.data[at + 1] = 0x7e;
+        }
+        both xp = up(padded);
+        for (larch_tensor& t : xp.t) t.shape[0] = rows;
+        const both outp = up(make(out_type, {rows, n}, 7));
+        run(name + ", padded x", [&](int i) {
+          return larch_mmvq(sides[i].s, &w.t[i], &xp.t[i], rows == 3 ? nullptr : &bias.t[i], &outp.t[i]);
+        });
+        same(name + ", padded x", outp, out_type == LARCH_F16 ? 2e-3 : 1e-3, 1e-3);
+      }
+    }
+  }
+}
+
+// quant_gemm on Metal: the matrix tile (args.h MX_GROUP_ROWS) against the CPU's dequant + gemm (larch.h: quant_gemm
+// matches dequant followed by gemm; the CPU has no quant_gemm), every format the tile takes. One row group of 1 to 4
+// fragments (1, 17, 33 and 64 rows), two groups (65 rows, whose second group's last fragment holds no row; 100; 128), a
+// ragged last column tile split along K (n 67, k 2048) and n 288 unsplit (k 256), x's rows 16 bytes longer than dense.
+// 129 rows: UNSUPPORTED, out untouched. A GPU without the tile (before Apple family 10 or macOS 26.4, or
+// LARCH_METAL_TENSOR=0) answers UNSUPPORTED to the first call: those cases print a skip line.
+static void quant_gemm_matrix() {
+  const std::pair<larch_dtype, const char*> formats[] = {
+      {LARCH_Q3_K, "q3_k"}, {LARCH_Q4_K, "q4_k"}, {LARCH_Q5_K, "q5_k"}, {LARCH_Q6_K, "q6_k"}, {LARCH_Q8_0, "q8_0"}};
+  {
+    const both w = up(make(LARCH_Q4_K, {288, 256})), x = up(make(LARCH_F16, {129, 256}, 8));
+    const both out = up(make(LARCH_F16, {129, 288}, 7));
+    const larch_status st = larch_quant_gemm(sides[1].s, &w.t[1], &x.t[1], nullptr, &out.t[1]);
+    CHECK(st == LARCH_ERR_UNSUPPORTED && down(1, out) == out.h.data, "quant_gemm, 129 rows: Metal %d", st);
+    larch_tensor x128 = x.t[1], o128 = out.t[1];
+    x128.shape[0] = o128.shape[0] = 128;
+    if (larch_quant_gemm(sides[1].s, &w.t[1], &x128, nullptr, &o128) == LARCH_ERR_UNSUPPORTED) {
+      std::printf("skip quant_gemm matrix: %s\n", larch_last_error(sides[1].dev));
+      return;
+    }
+  }
+  for (const auto& [n, k] : {std::pair<int64_t, int64_t>{67, 2048}, std::pair<int64_t, int64_t>{288, 256}}) {
+    for (const auto& [q, format] : formats) {
+      const both w = up(make(q, {n, k}, 2)), bias = up(make(LARCH_F32, {n}, 3));
+      const both dq = up(make(LARCH_F16, {n, k}));  // the CPU's dequant of w
+      for (const int64_t rows : {1, 17, 33, 64, 65, 100, 128}) {
+        const both x = up(make(LARCH_F16, {rows, k}, 8));
+        const larch_dtype out_type = rows == 33 || rows == 100 ? LARCH_F32 : LARCH_F16;
+        const both out = up(make(out_type, {rows, n}, 7));
+        const bool with_bias = rows != 17;
+        const std::string name = "quant_gemm matrix " + std::string(format) + " " + std::to_string(n) + "x" +
+                                 std::to_string(k) + ", " + std::to_string(rows) + " rows" + (with_bias ? " bias" : "");
+        run(name, [&](int i) {
+          const larch_tensor* b = with_bias ? &bias.t[i] : nullptr;
+          if (i) return larch_quant_gemm(sides[1].s, &w.t[1], &x.t[1], b, &out.t[1]);
+          const larch_status st = larch_dequant(sides[0].s, &w.t[0], &dq.t[0]);
+          return st != LARCH_OK ? st : larch_gemm(sides[0].s, &x.t[0], &dq.t[0], b, &out.t[0], 1.0f, 0.0f);
+        });
+        same(name, out, out_type == LARCH_F16 ? 2e-3 : 1e-3, 1e-3);
+      }
+    }
+  }
+}
+
+// The matrix and staged tiles' K splits add their parts in partition order, so a call's bits never change from run to
+// run: split shapes (n 67, a ragged last column tile, and n 512, both at k 2048) on quant_gemm's matrix tile at every
+// fragment count (16 to 100 rows: one fragment; 17 and 34 rows, whose last fragment holds one or two rows; 33 and 48;
+// two row groups) and mmvq_verify's staged tile, and n 4096 unsplit (one K partition on 10 to 48 cores) at 33 rows as
+// a control, each LARCH_COMPARE_REPEAT times (default 8), every run's out bitwise the first's. A failing case names its
+// first differing run's count of differing elements and the first one's row and column. Under shader validation on an
+// M5 (9 Dec), 3 of 1,050 runs of quant_gemm q3_k 512 x 2048 at 33 rows differed from the first; a stress run sets
+// LARCH_COMPARE_REPEAT to 1000. An entry the GPU lacks (no tile) prints a skip line.
+static void split_repeat() {
+  const char* const asked = std::getenv("LARCH_COMPARE_REPEAT");
+  const int repeat = asked ? std::max(2, std::atoi(asked)) : 8;
+  const std::pair<larch_dtype, const char*> formats[] = {{LARCH_Q3_K, "q3_k"}, {LARCH_Q4_K, "q4_k"}};
+  struct shape {
+    const char* entry;
+    decltype(&larch_quant_gemm) call;
+    int64_t n;
+    std::vector<int64_t> rows;
+  };
+  const shape shapes[] = {{"quant_gemm", &larch_quant_gemm, 67, {16, 17, 33, 34, 48, 100}},
+                          {"quant_gemm", &larch_quant_gemm, 512, {16, 17, 33, 34, 48, 100}},
+                          {"quant_gemm", &larch_quant_gemm, 4096, {33}},
+                          {"mmvq_verify", &larch_mmvq_verify, 67, {8, 16, 32}},
+                          {"mmvq_verify", &larch_mmvq_verify, 512, {8, 16, 32}}};
+  std::string skipped;
+  for (const auto& [entry, call, n, row_counts] : shapes) {
+    for (const auto& [q, format] : formats) {
+      if (skipped == entry) break;
+      const both w = up(make(q, {n, 2048}, 2)), bias = up(make(LARCH_F32, {n}, 3));
+      for (const int64_t rows : row_counts) {
+        const both x = up(make(LARCH_F16, {rows, 2048}, 8)), out = up(make(LARCH_F32, {rows, n}, 7));
+        const std::string name = std::string(entry) + " repeat " + format + " " + std::to_string(n) + "x2048, " +
+                                 std::to_string(rows) + " rows, " + std::to_string(repeat) + " runs";
+        std::vector<uint8_t> first;
+        int differ_runs = 0, first_bad = 0;
+        size_t bad = 0, bad_at = 0;
+        for (int r = 0; r < repeat; ++r) {
+          const larch_status st = call(sides[1].s, &w.t[1], &x.t[1], &bias.t[1], &out.t[1]);
+          if (st == LARCH_ERR_UNSUPPORTED && r == 0) {
+            std::printf("skip %s repeat: %s\n", entry, larch_last_error(sides[1].dev));
+            skipped = entry;
+            break;
+          }
+          CHECK(st == LARCH_OK, "%s: run %d status %d (%s)", name.c_str(), r, st, larch_last_error(sides[1].dev));
+          if (st != LARCH_OK) break;
+          std::vector<uint8_t> got = down(1, out);
+          if (r == 0) {
+            first = std::move(got);
+          } else if (got != first && !differ_runs++) {
+            first_bad = r;
+            for (size_t i = 0; i < got.size() / 4; ++i)
+              if (std::memcmp(&got[4 * i], &first[4 * i], 4) && !bad++) bad_at = i;
+          }
+        }
+        if (skipped == entry) break;
+        const size_t ld = size_t(n) + 7;
+        CHECK(!differ_runs, "%s: %d runs differ from the first; run %d: %zu elements, first at row %zu column %zu",
+              name.c_str(), differ_runs, first_bad, bad, bad_at / ld, bad_at % ld);
+        if (!differ_runs) std::printf("ok   %s\n", name.c_str());
       }
     }
   }
@@ -785,6 +1004,226 @@ static void attn_prefill_flash() {
         "attn_prefill with q_lens past q's rows writes past out");
 }
 
+// q8_0 pages (larch.h larch_kv_pool): a pool of n_blocks blocks of 16 slots over 2 layers, used at layer 1, of
+// random blocks (each an f16 scale and 32 random int8), the same bytes on both sides.
+static pool2 make_pool_q8(uint32_t n_blocks, uint32_t kv_heads, uint32_t hd) {
+  const int64_t n = 2 * int64_t(n_blocks) * 16 * kv_heads * hd;
+  pool2 pl{up(make(LARCH_Q8_0, {n / 32, 32}), 0), up(make(LARCH_Q8_0, {n / 32, 32}), 0), {}};
+  for (int i = 0; i < 2; ++i) pl.p[i] = {pl.k.t[i].buf, pl.v.t[i].buf, n_blocks, 16, 2, kv_heads, hd, LARCH_Q8_0, 1};
+  return pl;
+}
+
+// A q8_0 pool on both sides holds the same bytes: kv_write rounds as the reference does, bit for bit.
+static void same_pages(const std::string& what, const both& pages) {
+  const std::vector<uint8_t> c = down(0, pages), g = down(1, pages);
+  size_t bad = 0, first = 0;
+  for (size_t i = 0; i < c.size(); ++i)
+    if (c[i] != g[i] && !bad++) first = i;
+  CHECK(!bad, "%s: %zu bytes differ, first [%zu] cpu %u metal %u", what.c_str(), bad, first, unsigned(bad ? c[first] : 0),
+        unsigned(bad ? g[first] : 0));
+  if (!bad) std::printf("ok   %s\n", what.c_str());
+}
+
+// Rows `lens.size()` of a decode over pool, row r's table `tables[r]` (padded with -1 to the widest), at splits.
+static void decode_q8(const std::string& name, const pool2& pool, int64_t heads,
+                      const std::vector<std::vector<int32_t>>& tables, const std::vector<int32_t>& lens,
+                      uint32_t splits) {
+  const uint32_t hd = pool.p[0].head_dim;
+  const int64_t rows = int64_t(lens.size());
+  size_t width = 1;
+  for (const auto& t : tables) width = std::max(width, t.size());
+  std::vector<int32_t> flat;
+  for (const auto& t : tables) {
+    flat.insert(flat.end(), t.begin(), t.end());
+    flat.insert(flat.end(), width - t.size(), -1);
+  }
+  const both q = up(make(LARCH_F16, {rows, heads, hd}, 3)), out = up(make(LARCH_F16, {rows, heads, hd}, 5));
+  const both tb = up(ints({rows, int64_t(width)}, flat, 2)), ln = up(ints({rows}, lens, 3));
+  run(name, [&](int i) {
+    return larch_attn_decode(sides[i].s, &q.t[i], &pool.p[i], &tb.t[i], &ln.t[i], splits,
+                               1.0f / std::sqrt(float(hd)), &out.t[i]);
+  });
+  same(name, out, 2e-3, 5e-4);
+}
+
+// The q8_0 pages' kernels against the reference, under the f16 pages' tolerances (ops.cpp TOLERANCES): kv_write bit
+// for bit; decode at the block edges 15-17 and 31-33, every split path, head_dim 64, 128 and 256 (Qwen3's and Qwen
+// 3.5's full attention), long rows, and two rows forking one prefix's blocks; prefill flash in tiles over cached
+// prefixes, one chunk against the same rows in two; larch_attn's check rows bit for bit against decode; and a
+// kv_write then decode chain with no sync between.
+static void kv_q8() {
+  // kv_write: 37 rows at shuffled slots, every fifth skipped, an all-zero row (scale 0), layer 1 and 0.
+  struct geo {
+    uint32_t kv_heads, hd;
+  };
+  for (const geo g : {geo{2, 64}, geo{8, 128}, geo{2, 256}}) {
+    constexpr uint32_t blocks = 4;
+    const pool2 pool = make_pool_q8(blocks, g.kv_heads, g.hd);
+    std::vector<int32_t> slots(blocks * 16);
+    std::iota(slots.begin(), slots.end(), 0);
+    std::shuffle(slots.begin(), slots.end(), rng);
+    slots.resize(37);
+    for (size_t r = 3; r < slots.size(); r += 5) slots[r] = -1;
+    host k = make(LARCH_F16, {37, g.kv_heads, g.hd}, 0, 2), v = make(LARCH_F16, {37, g.kv_heads, g.hd}, 0, 2);
+    std::fill_n(k.data.begin(), size_t(g.kv_heads * g.hd * 2), uint8_t(0));
+    const both kb = up(k), vb = up(v), sl = up(ints({37}, slots, 1));
+    for (const uint32_t layer : {1u, 0u})
+      run("kv_write q8_0", [&](int i) {
+        larch_kv_pool p = pool.p[i];
+        p.layer = layer;
+        return larch_kv_write(sides[i].s, &kb.t[i], &vb.t[i], &sl.t[i], &p);
+      });
+    const std::string name = "kv_write q8_0, 37 rows of " + std::to_string(g.kv_heads) + " x " + std::to_string(g.hd);
+    same_pages(name + ": k pages", pool.k);
+    same_pages(name + ": v pages", pool.v);
+  }
+
+  // Decode: GQA 4 over 2 kv heads of 128 (Qwen3 8B's ratio), lengths at the block edges, every split path.
+  {
+    const pool2 pool = make_pool_q8(12, 2, 128);
+    const std::vector<int32_t> lens{15, 16, 17, 31, 32, 33, 0};
+    std::vector<std::vector<int32_t>> tables;
+    for (size_t r = 0; r < lens.size(); ++r) tables.push_back({int32_t(r), int32_t((r + 5) % 12), int32_t((r + 9) % 12)});
+    for (const uint32_t splits : {0u, 1u, 2u, 3u, 16u})
+      decode_q8("attn_decode q8_0 8 heads over 2 x 128, lengths 15-17 and 31-33, splits " + std::to_string(splits),
+                pool, 8, tables, lens, splits);
+    // Two chats forking one prefix: blocks 0-1 shared, each its own third block.
+    decode_q8("attn_decode q8_0, two rows forking one 32-token prefix", pool, 8, {{0, 1, 7}, {0, 1, 8}}, {45, 40}, 0);
+  }
+  for (const uint32_t hd : {64u, 256u}) {
+    const pool2 pool = make_pool_q8(3, 1, hd);
+    for (const uint32_t splits : {0u, 1u, 2u})
+      decode_q8("attn_decode q8_0 4 heads over 1 x " + std::to_string(hd) + ", 45 positions, splits " +
+                    std::to_string(splits),
+                pool, 4, {{1, 2, 0}}, {45}, splits);
+  }
+  {  // The 35B's full attention at length: 16 q heads over 2 kv heads of 256, 8200 positions (64 splits) and 300.
+    constexpr int32_t n = 520;
+    const pool2 pool = make_pool_q8(n, 2, 256);
+    std::vector<int32_t> a(n), b(n);
+    for (int32_t i = 0; i < n; ++i) a[size_t(i)] = (i * 7 + 3) % n, b[size_t(i)] = n - 1 - i;
+    decode_q8("attn_decode q8_0 16 q / 2 kv heads of 256, 8200 and 300 positions, automatic splits", pool, 16, {a, b},
+              {8200, 300}, 0);
+  }
+
+  // Prefill: tiles across sequences, cached prefixes, mid-block starts, an empty chunk, GQA 7.
+  struct shape {
+    uint32_t kv_heads, hd;
+    int64_t heads;
+    std::vector<std::pair<int32_t, int32_t>> chunks;
+  };
+  constexpr uint32_t blocks = 16;
+  const shape shapes[] = {
+      {2, 64, 14, {{0, 70}, {37, 45}, {5, 0}, {130, 33}}},
+      {2, 128, 8, {{0, 70}, {37, 45}, {5, 0}, {130, 33}}},
+      {1, 96, 4, {{3, 40}}},
+      {2, 256, 16, {{0, 40}, {15, 33}}},
+  };
+  for (const shape& c : shapes) {
+    std::vector<int32_t> start, len, table;
+    int64_t rows = 0, width = 0;
+    std::string name = "attn_prefill q8_0 " + std::to_string(c.heads) + " heads over " + std::to_string(c.kv_heads) +
+                       " x " + std::to_string(c.hd) + ", chunks";
+    for (const auto& [st, n] : c.chunks) {
+      start.push_back(st);
+      len.push_back(n);
+      rows += n;
+      width = std::max<int64_t>(width, (st + n + 15) / 16);
+      name += " " + std::to_string(st) + "+" + std::to_string(n);
+    }
+    for (size_t seq = 0; seq < c.chunks.size(); ++seq) {
+      std::vector<int32_t> ids(blocks);
+      std::iota(ids.begin(), ids.end(), 0);
+      std::shuffle(ids.begin(), ids.end(), rng);
+      table.insert(table.end(), ids.begin(), ids.begin() + width);
+    }
+    const int64_t seqs = int64_t(c.chunks.size());
+    const pool2 pool = make_pool_q8(blocks, c.kv_heads, c.hd);
+    const both q = up(make(LARCH_F16, {rows, c.heads, c.hd}, 8)), out = up(make(LARCH_F16, {rows, c.heads, c.hd}, 8));
+    const both tb = up(ints({seqs, width}, table)), st = up(ints({seqs}, start)), ln = up(ints({seqs}, len));
+    run(name, [&](int i) {
+      return larch_attn_prefill(sides[i].s, &q.t[i], &pool.p[i], &tb.t[i], &st.t[i], &ln.t[i],
+                                 1.0f / std::sqrt(float(c.hd)), &out.t[i]);
+    });
+    same(name, out, 2e-3, 5e-4);
+  }
+
+  // One chunk of 70 rows on the reference against the same rows as 40 then 30 on Metal: a chunked prompt reads the
+  // pages as one read would.
+  {
+    const pool2 pool = make_pool_q8(blocks, 2, 128);
+    const both q = up(make(LARCH_F16, {70, 8, 128})), out = up(make(LARCH_F16, {70, 8, 128}));
+    const both tb = up(ints({1, 5}, {9, 2, 14, 0, 6}));
+    const both st = up(ints({1}, {0})), ln = up(ints({1}, {70})), st2 = up(ints({2}, {0, 40})),
+               ln2 = up(ints({2}, {40, 30}));
+    CHECK(larch_attn_prefill(sides[0].s, &q.t[0], &pool.p[0], &tb.t[0], &st.t[0], &ln.t[0], 0.0883883f, &out.t[0]) ==
+              LARCH_OK,
+          "attn_prefill q8_0 one chunk on the CPU");
+    for (int part = 0; part < 2; ++part) {
+      larch_tensor qp = q.t[1], op = out.t[1], sp = st2.t[1], lp = ln2.t[1];
+      const int64_t first = part ? 40 : 0;
+      qp.offset += uint64_t(first * qp.stride[0] * 2), qp.shape[0] = part ? 30 : 40;
+      op.offset += uint64_t(first * op.stride[0] * 2), op.shape[0] = qp.shape[0];
+      sp.offset += uint64_t(part * 4), sp.shape[0] = 1, lp.offset += uint64_t(part * 4), lp.shape[0] = 1;
+      CHECK(larch_attn_prefill(sides[1].s, &qp, &pool.p[1], &tb.t[1], &sp, &lp, 0.0883883f, &op) == LARCH_OK,
+            "attn_prefill q8_0 chunk %d on Metal", part);
+    }
+    same("attn_prefill q8_0: one 70-row chunk against 40 then 30", out, 2e-3, 5e-4);
+  }
+
+  // larch_attn's causal check rows (speculative decoding) are decode's rows bit for bit at the same splits, here at a
+  // prefix hit: 4 rows after 29 cached positions against decodes of lengths 30-33.
+  {
+    const pool2 pool = make_pool_q8(4, 2, 128);
+    const both q = up(make(LARCH_F16, {4, 8, 128})), span = up(make(LARCH_F16, {4, 8, 128}));
+    const both one = up(make(LARCH_F16, {1, 8, 128}));
+    const both tb = up(ints({1, 3}, {3, 1, 2})), st = up(ints({1}, {29})), ln = up(ints({1}, {4}));
+    const float scale = 0.0883883f;
+    for (const uint32_t splits : {1u, 16u}) {
+      CHECK(larch_attn(sides[1].s, &q.t[1], &pool.p[1], &tb.t[1], &st.t[1], &ln.t[1], nullptr, nullptr, 0, splits,
+                       scale, &span.t[1]) == LARCH_OK,
+            "attn q8_0 check rows");
+      const std::vector<uint8_t> rows = down(1, span);
+      bool equal = true;
+      for (int32_t j = 0; j < 4; ++j) {
+        larch_tensor qj = q.t[1];
+        qj.offset += uint64_t(j * qj.stride[0] * 2), qj.shape[0] = 1;
+        const both len = up(ints({1}, {30 + j}));
+        CHECK(larch_attn_decode(sides[1].s, &qj, &pool.p[1], &tb.t[1], &len.t[1], splits, scale, &one.t[1]) == LARCH_OK,
+              "attn_decode q8_0 row %d", j);
+        const std::vector<uint8_t> alone = down(1, one);
+        equal = equal && std::equal(alone.begin(), alone.end(), rows.begin() + j * int64_t(alone.size()));
+      }
+      CHECK(equal, "attn q8_0 check rows differ from decode at splits %u", splits);
+      if (equal) std::printf("ok   attn q8_0 check rows equal decode, splits %u\n", splits);
+    }
+  }
+
+  // kv_write then decode, no sync between: what a decode step does to a layer.
+  {
+    const pool2 pool = make_pool_q8(4, 2, 128);
+    const both k = up(make(LARCH_F16, {2, 2, 128})), v = up(make(LARCH_F16, {2, 2, 128}));
+    const both slots = up(ints({2}, {20, 47})), q = up(make(LARCH_F16, {2, 8, 128})), out = up(make(LARCH_F16, {2, 8, 128}));
+    const both tb = up(ints({2, 3}, {0, 1, -1, 3, 2, 0})), ln = up(ints({2}, {21, 33}));
+    run("kv_write then attn_decode q8_0", [&](int i) {
+      const larch_status s = larch_kv_write(sides[i].s, &k.t[i], &v.t[i], &slots.t[i], &pool.p[i]);
+      return s != LARCH_OK ? s
+                           : larch_attn_decode(sides[i].s, &q.t[i], &pool.p[i], &tb.t[i], &ln.t[i], 0, 0.0883883f,
+                                                 &out.t[i]);
+    });
+    same_pages("kv_write then attn_decode q8_0: k pages", pool.k);
+    same("kv_write then attn_decode q8_0", out, 2e-3, 5e-4);
+  }
+
+  // fp8_e4m3 pages stay the reference's: Metal refuses them.
+  const pool2 pool = make_pool_q8(1, 1, 32);
+  larch_kv_pool fp8 = pool.p[1];
+  fp8.dtype = LARCH_FP8_E4M3;
+  const both k = up(make(LARCH_F16, {1, 1, 32})), sl = up(ints({1}, {0}));
+  CHECK(larch_kv_write(sides[1].s, &k.t[1], &k.t[1], &sl.t[1], &fp8) == LARCH_ERR_UNSUPPORTED,
+        "kv_write into fp8_e4m3 pages on Metal: want UNSUPPORTED");
+}
+
 // Mandatory metadata errors take priority over Metal's head-dimension limit; rejected calls write nothing.
 static void wide_heads() {
   const pool2 pl = make_pool(1, 1, 512);
@@ -810,9 +1249,11 @@ static void wide_heads() {
   CHECK(down(1, out) == before, "rejected wide attention wrote to output");
 }
 
-// gdn's prefill kernels (over GDN_WIDE_ROWS rows a sequence): vv_gdn_chunk at head_dim 128 and 64 (full and ragged
-// 8-row chunks, chunks cut short at snapshot rows, an empty sequence), and vv_gdn's GDN_ROWS rows a simdgroup at
-// the other head_dims. Tolerances are ops.cpp's gdn rows.
+// gdn's prefill kernels (over GDN_WIDE_ROWS rows a sequence): vv_gdn_scan at head_dim 128 (LARCH_METAL_GDN_SCAN) or
+// vv_gdn_chunk there at LARCH_METAL_GDN_SCAN=0 (metal-compare-gdn-chunk), vv_gdn_chunk at head_dim 64 (full and ragged
+// 8-row chunks, chunks cut short at snapshot rows, an empty sequence), and vv_gdn's GDN_ROWS rows a simdgroup at the
+// other head_dims.
+// Tolerances are ops.cpp's gdn rows.
 static void gdn_chunks() {
   struct gcase {
     uint32_t k_heads, v_heads, hd;
@@ -824,7 +1265,9 @@ static void gdn_chunks() {
                          {2, 4, 96, {40}, {0}, {5, 1}},
                          {1, 2, 256, {40}, {1}, {}},
                          {1, 2, 64, {45}, {0}, {14, 1, 44, 2}, true},
-                         {2, 4, 128, {40}, {1}, {24, 3}, true}};
+                         {2, 4, 128, {40}, {1}, {24, 3}, true},
+                         // vv_gdn_scan's blocks: sequences past one and several blocks of rows beside an empty one
+                         {2, 4, 128, {70, 0, 130}, {2, 0, 1}, {15, 3, 150, 4}}};
   for (const gcase& c : cases) {
     const int64_t rows = std::accumulate(c.lens.begin(), c.lens.end(), int64_t(0)), vh = c.v_heads, hd = c.hd;
     const int64_t ch = (2 * int64_t(c.k_heads) + vh) * hd, slots = 5, seqs = int64_t(c.lens.size());
@@ -857,6 +1300,29 @@ static void gdn_chunks() {
     same(name, out, 2e-3, 2e-4);
     same(name + " state", ssm, 1e-3, 1e-5);
   }
+}
+
+// gdn_conv at prompt rows (over GDN_WIDE_ROWS rows a sequence on average): vv_gdn_conv's walk, or vv_gdn_conv_rows
+// then vv_gdn_conv_live under LARCH_METAL_GDN_CONV_ROWS (metal-compare-gdn-chunk). A sequence shorter than the window
+// and an empty one beside long ones; snapshots at a sequence's first rows (windows partly its slot's state), inside
+// it and at its last row. The output and every slot of the conv state.
+static void gdn_conv_prompt() {
+  const std::vector<int32_t> lens = {70, 0, 2, 130}, live = {2, 0, 4, 1};
+  constexpr int64_t rows = 202, hd = 128, ch = 3 * hd, slots = 8, seqs = 4, taps = 4;
+  CHECK(rows > GDN_WIDE_ROWS * seqs, "gdn_conv prompt case of %lld rows takes the walk", (long long)rows);
+  std::vector<int32_t> snap(size_t(rows), -1);
+  snap[0] = 3, snap[1] = 7, snap[69] = 5, snap[70] = 6;  // sequence 0's rows 0, 1 and last; sequence 2's row 0
+  const both x = up(make(LARCH_F16, {rows, ch})), w = up(make(LARCH_F32, {ch, taps}, 0, 0.5f)),
+             ln = up(ints({seqs}, lens)), lv = up(ints({seqs}, live)), sn = up(ints({rows}, snap)),
+             out = up(make(LARCH_F16, {rows, ch})), conv = up(make(LARCH_F16, {slots * (taps - 1), ch}), 0),
+             ssm = up(make(LARCH_F32, {slots * hd, hd}, 0, 0.1f), 0);
+  const std::string name = "gdn_conv prompt, 202 rows in 4 sequences";
+  run(name, [&](int i) {
+    const larch_gdn_state st{conv.t[i].buf, ssm.t[i].buf, uint32_t(slots), 1, 0, uint32_t(taps), 1, 1, uint32_t(hd)};
+    return larch_gdn_conv(sides[i].s, &x.t[i], &w.t[i], &st, &lv.t[i], &ln.t[i], &sn.t[i], &out.t[i]);
+  });
+  same(name, out, 2e-3, 2e-4);
+  same(name + " state", conv, 0, 0);
 }
 
 // The barrier tracker across ops (backend.mm encode), which every other case syncs between: a dropped read-after-
@@ -1162,15 +1628,22 @@ static void run_compare() {
   gemm_rows_first();
   gemm_deep();
   gemm_tile_paths();
+  gemv16_rows_alone();
+  gemv_mx_paths();
   deferred_dequant();
   mmvq_rows();
+  mmvq_matrix();
+  quant_gemm_matrix();
+  split_repeat();
   mmvq_tiles();
   mmvq_shared_x();
   mmvq_zero_rows();
   attn_decode_splits();
   attn_prefill_flash();
+  kv_q8();
   wide_heads();
   gdn_chunks();
+  gdn_conv_prompt();
   feed_chain();
   sample_parts();
   sample_bad_data();

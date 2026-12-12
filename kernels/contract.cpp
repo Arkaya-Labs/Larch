@@ -81,6 +81,7 @@ static bool on_gpu = false;
 // CUDA has Q2_K's embed, dequant and mmvq_id calls and the IQ quants' embed, dequant and mmvq (larch.h), so it may
 // not refuse those.
 static bool on_cuda = false;
+static bool on_metal = false;  // Metal has q8_0 pages (not fp8_e4m3)
 // A call with a planes weight: its UNSUPPORTED is the contract's own answer (larch.h), never a lacking entry's, so the
 // lacking wrappers below pass it through and the planes pass reads what the op answered.
 static bool planes_call = false;
@@ -90,9 +91,11 @@ static larch_status lacking_weights(larch_status got, bool may_lack) {
 static larch_status lacking(larch_status got) {
   return on_gpu && !planes_call && got == LARCH_ERR_UNSUPPORTED ? LARCH_OK : got;
 }
-// lacking, on an f16 pool only: an 8-bit pool's UNSUPPORTED on a GPU is the contract's own answer.
+// lacking, on pages the backend has only (f16, and Metal's q8_0): on 8-bit pages it lacks, a GPU's UNSUPPORTED is
+// the contract's own answer.
 static larch_status lacking_on(const larch_tensor* pool_arg, larch_status got) {
-  return pool_arg && pool_arg->dtype == LARCH_F16 ? lacking(got) : got;
+  return pool_arg && (pool_arg->dtype == LARCH_F16 || (on_metal && pool_arg->dtype == LARCH_Q8_0)) ? lacking(got)
+                                                                                                    : got;
 }
 
 // kv_write and the two attentions predate ABI 3: every backend runs them on f16 pages.
@@ -105,10 +108,11 @@ static larch_status attn_decode(larch_stream* s, const larch_tensor* const* t) {
 static larch_status attn_prefill(larch_stream* s, const larch_tensor* const* t) {
   return larch_attn_prefill(s, t[0], pool(t[1]), t[2], t[3], t[4], 0.35f, t[5]);
 }
-// On an 8-bit pool attn must be refused even where it exists (check()), so only its f16 calls may be lacking.
+// On 8-bit pages a backend lacks, attn must be refused even where it exists (check()), so only its calls on pages
+// the backend has (f16, and Metal's q8_0) may be lacking (Metal: a mask or sinks).
 static larch_status attn(larch_stream* s, const larch_tensor* const* t) {
   const larch_status got = larch_attn(s, t[0], pool(t[1]), t[2], t[3], t[4], t[5], t[6], 2, 0, 0.35f, t[7]);
-  return pool_now.dtype == LARCH_F16 ? lacking(got) : got;
+  return pool_now.dtype == LARCH_F16 || (on_metal && pool_now.dtype == LARCH_Q8_0) ? lacking(got) : got;
 }
 static larch_status gdn_conv(larch_stream* s, const larch_tensor* const* t) {
   return lacking(larch_gdn_conv(s, t[0], t[1], &gdn_now, t[2], t[3], t[4], t[5]));
@@ -389,6 +393,13 @@ static const std::vector<op> OPS = with_bad_pools({
      [](larch_stream* s, const larch_tensor* const* t) {
        return lacking(larch_fused_moe_gate_up(s, t[0], t[1], t[2], t[3], t[4]));
      }},
+    // ABI 16: with a shared expert of 2 on the same x.
+    {"fused_moe_gate_up_shared",
+     {{{4, 256}, QUANT}, {{4, 256}, QUANT}, {{1, 256}, F16}, {{1, 2}, I32, 1}, {{1, 2, 2}, F16}, {{2, 256}, QUANT},
+      {{2, 256}, QUANT}, {{1, 2}, F16}},
+     [](larch_stream* s, const larch_tensor* const* t) {
+       return lacking(larch_fused_moe_gate_up_shared(s, t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]));
+     }},
     // Without the shared expert, x may be f16 (ABI 6): written, not added.
     {"fused_moe_down", {{{4, 256}, QUANT}, {{1, 2, 256}, F16}, {{1, 2}, I32, 1}, {{1, 2}, F32}, {{1, 2}, F32 | F16}},
      [](larch_stream* s, const larch_tensor* const* t) {
@@ -427,6 +438,14 @@ static const std::vector<op> OPS = with_bad_pools({
      [](larch_stream* s, const larch_tensor* const* t) {
        return lacking(larch_fused_moe_in(s, t[0], t[1], 1e-6f, t[2], t[3], t[4], t[5], t[6], t[7], t[8], t[9],
                                           t[10], t[11]));
+     }},
+    // ABI 16: the shared expert's gate input alone.
+    {"fused_moe_in, shared gate input alone",
+     {{{1, 256}, F32}, {{256}, F32}, {{1, 256}, F16}, {{2, 256}, F16}, {{1, 2}, F32}, {{1, 1}, I32}, {{1, 1}, F32},
+      {{1, 256}, F16}, {{1, 1}, F16}},
+     [](larch_stream* s, const larch_tensor* const* t) {
+       return lacking(larch_fused_moe_in(s, t[0], t[1], 1e-6f, t[2], t[3], t[4], t[5], t[6], nullptr, nullptr,
+                                          nullptr, t[7], t[8]));
      }},
     // x [1, 256]: channels 2, z 2, 1 v head; alpha and beta quantized or f16.
     {"fused_gdn_in",
@@ -516,6 +535,21 @@ static const std::vector<op> OPS = with_bad_pools({
      }},
     {"draft_conv, stage 2", {{{2, 256}, F16}, {{2, 4, 8}, F32}, {{4, 256}, F32}, {{2, 256}, F16}},
      [](larch_stream* s, const larch_tensor* const* t) { return larch_draft_conv(s, t[0], t[1], t[2], 2, t[3]); },
+     true},
+    // ABI 14: two blocks of 2 rows in one call, then blocks not dividing the rows and a block of 0.
+    {"draft_conv_blocks", {{{4, 256}, F16}, {{4, 4, 8}, F32}, {{4, 256}, F32}, {{4, 256}, F16 | F32}},
+     [](larch_stream* s, const larch_tensor* const* t) {
+       return lacking(larch_draft_conv_blocks(s, t[0], t[1], t[2], 1, 2, t[3]));
+     }},
+    {"draft_conv_blocks, rows not whole blocks", {{{4, 256}, F16}, {{4, 4, 8}, F32}, {{4, 256}, F32}, {{4, 256}, F16}},
+     [](larch_stream* s, const larch_tensor* const* t) {
+       return larch_draft_conv_blocks(s, t[0], t[1], t[2], 0, 3, t[3]);
+     },
+     true},
+    {"draft_conv_blocks, block 0", {{{4, 256}, F16}, {{4, 4, 8}, F32}, {{4, 256}, F32}, {{4, 256}, F16}},
+     [](larch_stream* s, const larch_tensor* const* t) {
+       return larch_draft_conv_blocks(s, t[0], t[1], t[2], 0, 0, t[3]);
+     },
      true},
     // Qwen 4 (ABI 6, a GPU backend may lack them): 2 streams of 128, the index pool on the attention pool's slots
     // (pool_now's 1 kv head of 32 stands for both), blocks of 4.
@@ -968,13 +1002,14 @@ static int check(larch_device* dev, larch_stream* s, const op& o, bool dtypes) {
   std::vector<const larch_tensor*> p(n);
   int wrong = 0;
   const auto call = [&](const std::vector<int>& pick) {
-    bool allowed = true, eight_bit = false, may_lack = false, planes = false;
+    bool allowed = true, unpaged = false, may_lack = false, planes = false;
     std::string combo;
     for (size_t i = 0; i < n; ++i) {
       const bool plane = (PLANES >> pick[i] & 1) && (o.args[i].allowed & QUANT) && o.args[i].free != POOL;
       planes = planes || plane;
       allowed = allowed && (plane || (o.args[i].allowed >> pick[i] & 1));
-      eight_bit = eight_bit || (o.args[i].free == POOL && pick[i] != LARCH_F16);
+      // The 8-bit pages this GPU backend lacks: all of them but Metal's q8_0.
+      unpaged = unpaged || (o.args[i].free == POOL && pick[i] != LARCH_F16 && !(on_metal && pick[i] == LARCH_Q8_0));
       const bool q2_kernel = on_cuda && (o.name.starts_with("embed") || o.name.starts_with("dequant") ||
                                          o.name.starts_with("mmvq_id"));
       may_lack = may_lack || pick[i] == LARCH_Q3_K || pick[i] == LARCH_NVFP4 || (pick[i] == LARCH_Q2_K && !q2_kernel) ||
@@ -983,13 +1018,12 @@ static int check(larch_device* dev, larch_stream* s, const op& o, bool dtypes) {
       p[i] = pick[i] == NUL ? nullptr : &t[i];
       combo += (i ? ", " : "") + std::string(NAMES[pick[i]]);
     }
-    // No GPU backend has 8-bit pages, and every CUDA paged kernel reads its pages as f16: there a valid call on
-    // an 8-bit pool must be refused, never run.
-    // ponytail: GPU pages are f16 only; when a GPU backend gains 8-bit pages (v20-21), check its output against
-    // the CPU reference's here instead.
-    const larch_status want = !allowed                    ? LARCH_ERR_INVALID_ARG
-                              : planes || (on_gpu && eight_bit) ? LARCH_ERR_UNSUPPORTED
-                                                                : LARCH_OK;
+    // A GPU backend refuses a valid call on 8-bit pages it lacks, never runs it: CUDA and HIP read every page as
+    // f16, Metal has q8_0 but not fp8_e4m3. Metal's q8_0 output is checked against the CPU reference's in
+    // metal_compare (kv_q8).
+    const larch_status want = !allowed                         ? LARCH_ERR_INVALID_ARG
+                              : planes || (on_gpu && unpaged) ? LARCH_ERR_UNSUPPORTED
+                                                              : LARCH_OK;
     // A GPU backend without Q3_K kernels refuses a valid Q3_K call as it does a lacking entry (vv_ops::no_weights), one
     // without a Q2_K kernel for the op a valid Q2_K call, and one other than CUDA a valid IQ quant call.
     planes_call = planes;
@@ -1240,6 +1274,7 @@ int main() {
     bool ok = larch_device_open(ordinal, &dev) == LARCH_OK && larch_stream_create(dev, &s) == LARCH_OK;
     larch_device_props props{};
     on_cuda = ok && larch_device_props_get(dev, &props) == LARCH_OK && props.backend == LARCH_BACKEND_CUDA;
+    on_metal = ok && props.backend == LARCH_BACKEND_METAL;
     for (larch_buffer** b : {&pool_k, &pool_v, &gdn_conv_buf, &gdn_ssm_buf})
       ok = ok && larch_buffer_alloc(dev, POOL_BYTES, b) == LARCH_OK;
     // Link memory where the backend has it; else device memory, whose op is UNSUPPORTED after the same checks.

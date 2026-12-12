@@ -1171,6 +1171,12 @@ static void sample_prep() {
       {"small candidates, masked logits", 32000, {{1, 1, 1, 0}, {1, 3, 1, 0}}, false, false, true},
       {"small candidates, vocab tail", 3, {{1, 1, 1, 0}, {1, 3, 1, 0}}, false, true, false},
       {"small candidates, 65 rows", 1000, std::vector<larch_sample_params>(65, {1, 3, 1, 0}), false, false, false},
+      // At top_k 1 to 16 Metal takes vv_sp_top16: the drafter's 4 chats of 7 rows over Qwen's draft head (2 shards a
+      // row, 5 chunks of vectors each), and ties across shards whose rows and shards start off 16-byte alignment.
+      {"sixteen candidates, the drafter's rows", 148288, std::vector<larch_sample_params>(28, {0, 16, 1, 0}), false,
+       false, false},
+      {"sixteen candidates, ties, unaligned rows", 100001, {{1, 16, 1, 0}, {1, 15, 1, 0}, {1, 1, 1, 0}}, false, true,
+       false},
       {"vocab 100, ties",
        100,
        {{1, 1, 1, 0},
@@ -1436,6 +1442,22 @@ static void draft_conv() {
   add_test({"draft_conv [8, 64], stage 1, padded rows", padded, run(1)});
   invalid("draft_conv, stage 2", args(g, 2, 64, 4, LARCH_F16), run(2));
   invalid("draft_conv, groups not dividing d", args(g, 2, 64, 3, LARCH_F16), run(0));
+  // ABI 14: four drafts' blocks of 8 in one call, each block's first row on its own, both stages.
+  const auto blocks = [](uint32_t stage, uint32_t block) {
+    return [stage, block](larch_stream* s, const larch_tensor* t) {
+      return larch_draft_conv_blocks(s, &t[0], &t[1], &t[2], stage, block, &t[3]);
+    };
+  };
+  for (const uint32_t stage : {0u, 1u}) {
+    const std::string name = "draft_conv_blocks [32, 2048], blocks of 8, stage " + std::to_string(stage);
+    rng gb = seeded(name);
+    add_test({name, args(gb, 32, 2048, 128, stage ? LARCH_F32 : LARCH_F16), blocks(stage, 8)});
+  }
+  std::vector<arg> padded_blocks = args(g, 16, 64, 4, LARCH_F32);
+  for (arg& a : padded_blocks) pad_rows(a, a.out ? 3 : 1);
+  add_test({"draft_conv_blocks [16, 64], blocks of 8, stage 1, padded rows", padded_blocks, blocks(1, 8)});
+  invalid("draft_conv_blocks, rows not whole blocks", args(g, 12, 64, 4, LARCH_F16), blocks(0, 8));
+  invalid("draft_conv_blocks, block 0", args(g, 8, 64, 4, LARCH_F16), blocks(0, 0));
 }
 
 static void layernorm() {
@@ -1634,6 +1656,13 @@ struct gdn_case {
   }
 };
 
+// The snapshot slots of a call of `rows` rows: -1 but at each (row, slot) of `at`.
+static std::vector<int32_t> snaps_at(int64_t rows, std::initializer_list<std::pair<int64_t, int32_t>> at) {
+  std::vector<int32_t> snaps(size_t(rows), -1);
+  for (const auto& [row, slot] : at) snaps[size_t(row)] = slot;
+  return snaps;
+}
+
 static void gdn() {
   const gdn_case cases[] = {
       {2, 4, 32, 4, 8, {1}, {5}, {}},                    // a decode row
@@ -1645,6 +1674,11 @@ static void gdn() {
       {2, 4, 32, 4, 8, {5, 0, 9}, {3, 1, 7}, {}, 1},  // padded rows
       {16, 32, 128, 4, 2, {1}, {1}, {}},                 // Qwen3.5-35B-A3B's layer at decode
       {16, 32, 128, 4, 2, {40}, {0}, {}},                // and at a prefill chunk
+      // A turn's prompt chunk leaving its history end's state in a slot (LARCH_SNAPSHOT_IN_STEP): the 35B's layer past
+      // the few-row kernels (Metal's vv_gdn_scan128, or vv_gdn_chunk128 under LARCH_METAL_GDN_SCAN=0), snapshots at
+      // the end of a 16-row scan block, inside the next and in the last, then two sequences, one at its last row.
+      {16, 32, 128, 4, 4, {40}, {0}, snaps_at(40, {{15, 1}, {17, 2}, {35, 3}})},
+      {16, 32, 128, 4, 4, {33, 40}, {0, 1}, snaps_at(73, {{20, 2}, {72, 3}})},
       // A check step's few rows a sequence (Metal's vv_gdn_few) at head_dim 128: a sequence past one chunk of the
       // kernel's rows, an empty one, and snapshots at a first row, in a later chunk and mid-sequence.
       {2, 4, 128, 4, 6, {20, 0, 3}, {1, 3, 0}, {2, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 4,

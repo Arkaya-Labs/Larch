@@ -183,6 +183,11 @@ struct vv_ops {
   larch_status (*fused_moe_gate_up)(larch_stream*, const larch_tensor* gate_w, const larch_tensor* up_w,
                                      const larch_tensor* x_f16, const larch_tensor* ids_i32,
                                      const larch_tensor* out) = nullptr;
+  larch_status (*fused_moe_gate_up_shared)(larch_stream*, const larch_tensor* gate_w, const larch_tensor* up_w,
+                                            const larch_tensor* x_f16, const larch_tensor* ids_i32,
+                                            const larch_tensor* out, const larch_tensor* shared_gate_w,
+                                            const larch_tensor* shared_up_w,
+                                            const larch_tensor* shared_act_f16) = nullptr;  // ABI 16
   larch_status (*fused_moe_down)(larch_stream*, const larch_tensor* down_w, const larch_tensor* act_f16,
                                   const larch_tensor* ids_i32, const larch_tensor* weights_f32,
                                   const larch_tensor* shared_w, const larch_tensor* shared_act,
@@ -211,8 +216,10 @@ struct vv_ops {
                                  float eps, const larch_tensor* pos_i32, const larch_rope_params* p,
                                  const larch_tensor* slots_i32, const larch_kv_pool* pool, const larch_tensor* q,
                                  const larch_tensor* gate) = nullptr;
+  // block: larch_draft_conv_blocks' block_rows, 0 for larch_draft_conv's one block.
   larch_status (*draft_conv)(larch_stream*, const larch_tensor* x, const larch_tensor* dyn,
-                              const larch_tensor* base, uint32_t stage, const larch_tensor* out) = nullptr;
+                              const larch_tensor* base, uint32_t stage, uint32_t block,
+                              const larch_tensor* out) = nullptr;
   // ABI 7, Inkling 2: null answers UNSUPPORTED after the shared checks, as above.
   larch_status (*short_conv)(larch_stream*, const larch_tensor* x, const larch_tensor* w, const larch_tensor* dyn,
                               const larch_tensor* residual, const larch_conv_state* state, uint32_t offset,
@@ -280,6 +287,25 @@ struct vv_ops {
                             const larch_tensor* keeps_i32_or_null, const larch_tensor* out) = nullptr;
   larch_status (*kv_copy)(larch_stream*, const larch_tensor* from_i32, const larch_tensor* to_i32,
                            const larch_kv_pool* pool) = nullptr;
+  // ABI 15: the tree ops with a late fold (larch.h).
+  larch_status (*gdn_conv_tree_fold)(larch_stream*, const larch_tensor* x, const larch_tensor* w,
+                                      const larch_gdn_state* state, const larch_tensor* slots_i32,
+                                      const larch_tensor* q_lens_i32, const larch_tensor* parents_i32,
+                                      const larch_tensor* keeps_i32_or_null, const larch_tensor* pending_x,
+                                      const larch_tensor* pending_lens_i32, const larch_tensor* pending_rows_i32,
+                                      const larch_tensor* pending_out, const larch_tensor* out) = nullptr;
+  larch_status (*gdn_tree_fold)(larch_stream*, const larch_tensor* qkv, const larch_tensor* alpha,
+                                 const larch_tensor* beta, const larch_tensor* dt_bias, const larch_tensor* a,
+                                 float eps, const larch_gdn_state* state, const larch_tensor* slots_i32,
+                                 const larch_tensor* q_lens_i32, const larch_tensor* parents_i32,
+                                 const larch_tensor* keeps_i32_or_null, const larch_tensor* pending_qkv,
+                                 const larch_tensor* pending_alpha, const larch_tensor* pending_beta,
+                                 const larch_tensor* pending_lens_i32, const larch_tensor* pending_rows_i32,
+                                 const larch_tensor* out) = nullptr;
+  // ABI 17: dispatch.cpp has checked both ranges, that neither buffer is null, and that one buffer's ranges do not
+  // overlap; the backend checks the buffers are its own (and dst writable).
+  larch_status (*buffer_copy)(larch_stream*, const larch_buffer* src, uint64_t src_off, larch_buffer* dst,
+                              uint64_t dst_off, uint64_t bytes) = nullptr;
 };
 
 // The debug op's entry (dispatch.cpp): INVALID_ARG for a null handle or while the stream captures,

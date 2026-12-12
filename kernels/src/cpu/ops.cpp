@@ -944,7 +944,8 @@ larch_status add(larch_stream*, const larch_tensor* a_f32, const larch_tensor* b
 }
 
 draft_conv_checked check_draft_conv(const sizer& bytes, const larch_tensor* x, const larch_tensor* dyn,
-                                    const larch_tensor* base, uint32_t stage, const larch_tensor* out) {
+                                    const larch_tensor* base, uint32_t stage, uint32_t block,
+                                    const larch_tensor* out) {
   const draft_conv_checked a{check_tensor(bytes, x, "x"), check_tensor(bytes, dyn, "dyn"),
                              check_tensor(bytes, base, "base"), check_tensor(bytes, out, "out")};
   need(is(a.x, LARCH_F16, 2) && (is(a.out, LARCH_F16, 2) || is(a.out, LARCH_F32, 2)) && same_shape(a.x, a.out),
@@ -953,21 +954,23 @@ draft_conv_checked check_draft_conv(const sizer& bytes, const larch_tensor* x, c
        "dyn must be f32 [rows, 4, groups], groups dividing d");
   need(is(a.base, LARCH_F32, 2) && a.base.rows == 4 && a.base.cols == a.x.cols, "base must be f32 [4, d]");
   need(stage <= 1, "stage must be 0 or 1");
+  need(block == 0 || a.x.rows % block == 0, "block_rows must divide rows");
   return a;
 }
 
-// DFlash2's dynamic conv, in the f32 order larch.h gives (the GPU kernels keep it).
+// DFlash2's dynamic conv, in the f32 order larch.h gives (the GPU kernels keep it); with block, each block of that
+// many rows on its own.
 larch_status draft_conv(larch_stream*, const larch_tensor* x, const larch_tensor* dyn, const larch_tensor* base,
-                         uint32_t stage, const larch_tensor* out) {
+                         uint32_t stage, uint32_t block, const larch_tensor* out) {
   return run("draft_conv", [&] {
-    const draft_conv_checked a = check_draft_conv(buffer_bytes, x, dyn, base, stage, out);
+    const draft_conv_checked a = check_draft_conv(buffer_bytes, x, dyn, base, stage, block, out);
     const view xv = a.x, dv = a.dyn, bv = a.base, o = a.out;
     const int64_t groups = dv.shape[2], group = xv.cols / groups, t0 = 2 * stage, t1 = t0 + 1;
     for (int64_t r = 0; r < xv.rows; ++r)
       for (int64_t c = 0; c < xv.cols; ++c) {
         float v = o.dtype == LARCH_F32 ? o.get(r, c) : 0.0f;
         v += xv.get(r, c) * (bv.get(t0, c) + dv.get(r, t0 * groups + c / group));
-        if (r > 0) v += xv.get(r - 1, c) * (bv.get(t1, c) + dv.get(r, t1 * groups + c / group));
+        if (block ? r % block > 0 : r > 0) v += xv.get(r - 1, c) * (bv.get(t1, c) + dv.get(r, t1 * groups + c / group));
         o.set(r, c, v);
       }
   });
@@ -1191,6 +1194,12 @@ struct attn {
     for (size_t p = 0; p < n; ++p) {
       k.row_f32(slots[p], ks.data() + p * kc);
       v.row_f32(slots[p], vs.data() + p * kc);
+    }
+    // A q8_0 page's value is read as llama.cpp's Metal and CUDA attention reads it (larch.h larch_kv_pool):
+    // int8 times the f16 scale, rounded to f16, so a GPU may decode pages to f16 and run its f16 kernels.
+    if (k.dtype == LARCH_Q8_0) {
+      for (float& x : ks) x = f16_to_f32(f32_to_f16(x));
+      for (float& x : vs) x = f16_to_f32(f32_to_f16(x));
     }
     // The query row once, as q.get gives each value: get is out of line, and the dot reads each value n times.
     qs.resize(size_t(q.cols));

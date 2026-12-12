@@ -17,7 +17,7 @@
  * stream returns, or larch_event_sync on an event recorded on it after the download, and holds the
  * data once that returns LARCH_OK (a backend may finish earlier, never later).
  *
- * ABI 3 to 13 add entries a backend may lack: it then answers a call LARCH_ERR_UNSUPPORTED, after the
+ * ABI 3 to 17 add entries a backend may lack: it then answers a call LARCH_ERR_UNSUPPORTED, after the
  * same argument checks as every backend (so a malformed call is still INVALID_ARG). The CPU devices
  * have them all. */
 #ifndef LARCH_H
@@ -29,7 +29,7 @@
 extern "C" {
 #endif
 
-#define LARCH_ABI_VERSION 13
+#define LARCH_ABI_VERSION 17
 
 typedef enum {
   LARCH_OK = 0,
@@ -68,8 +68,10 @@ typedef enum {
                       answers UNSUPPORTED where it has no kernel for it (every one, for now). */
   /* ABI 12, weights only: Splash's planes of Q4_K, Q5_K, Q6_K, Q3_K and Q8_0 in 64-row tiles, the same block
    * elements and block bytes as their GGUF format, so a tensor is its GGUF rows' size (see larch_planes_repack).
-   * Metal's mmvq_id, fused_moe_gate_up and fused_moe_down read them (LARCH_METAL_EXPERT_PLANES=1); other ops
-   * and backends answer UNSUPPORTED. */
+   * Metal's mmvq_id, fused_moe_gate_up and fused_moe_down read them (LARCH_METAL_EXPERT_PLANES=1), and so do its
+   * mmvq, quant_gemm, dequant (with the gemm of a deferred dequant) and the fused projection calls that run them,
+   * for 2-D weights whose rows are a multiple of 64, columns a multiple of 256 and offset a multiple of 16 bytes
+   * (LARCH_METAL_DENSE_PLANES=1). Other ops and backends answer UNSUPPORTED. */
   LARCH_PL_Q4_K,
   LARCH_PL_Q5_K,
   LARCH_PL_Q6_K,
@@ -131,7 +133,8 @@ typedef struct {
  * block_table[seq][p / block_tokens] * block_tokens + p % block_tokens.
  * dtype: f16; q8_0, with head_dim a multiple of 32 so each slot's row is whole GGML q8_0 blocks; or
  * fp8_e4m3. kv_write rounds into it: q8_0 as ggml's quantize_row_q8_0_ref, fp8 to nearest even,
- * saturating at +-448. A backend without a dtype's pages answers every op on them UNSUPPORTED. */
+ * saturating at +-448. Attention reads a q8_0 value as llama.cpp's kernels do: the int8 times its f16
+ * scale, rounded to f16. A backend without a dtype's pages answers every op on them UNSUPPORTED. */
 typedef struct {
   larch_buffer* k;
   larch_buffer* v;
@@ -233,6 +236,13 @@ larch_status larch_buffer_alloc_link(larch_device*, uint64_t bytes, larch_buffer
 void larch_buffer_free(larch_buffer*);
 larch_status larch_upload(larch_stream*, larch_buffer*, uint64_t off, const void* src, uint64_t bytes);
 larch_status larch_download(larch_stream*, const larch_buffer*, uint64_t off, void* dst, uint64_t bytes);
+/* ABI 17: copies `bytes` of src from src_off into dst at dst_off on the device, in stream order like any op: it
+ * reads src as the work queued before it leaves it, and the work queued after it reads dst as copied. The host does
+ * not wait. Both buffers belong to the stream's backend (a CPU device: any CPU device's buffers, host buffers
+ * included); both ranges lie inside their buffers; one buffer's ranges must not overlap; dst is not a read-only
+ * wrap. INVALID_ARG otherwise. A backend that cannot record a copy in a graph capture answers UNSUPPORTED there. */
+larch_status larch_buffer_copy(larch_stream*, const larch_buffer* src, uint64_t src_off, larch_buffer* dst,
+                               uint64_t dst_off, uint64_t bytes);
 larch_status larch_stream_create(larch_device*, larch_stream** out);
 larch_status larch_stream_sync(larch_stream*); /* returns DEVICE_LOST / TIMEOUT on fault */
 void larch_stream_destroy(larch_stream*);
@@ -655,6 +665,34 @@ larch_status larch_gdn_tree(larch_stream*, const larch_tensor* qkv, const larch_
                               const larch_gdn_state* state, const larch_tensor* slots_i32,
                               const larch_tensor* q_lens_i32, const larch_tensor* parents_i32,
                               const larch_tensor* keeps_i32_or_null, const larch_tensor* out);
+/* ABI 15, the tree ops with a late fold (Splash's tape and fold): a folding check's rows write no state, and the
+ * sequence's next step folds the rows it kept into its slot before its own rows, so the step reads and writes the state
+ * once instead of a fold's pass reading and writing it again. Each takes its tree op's arguments, under its checks,
+ * then the rows each sequence kept that its slot does not hold yet: pending_lens_i32 (i32 [seqs], each >= 0) of them
+ * for sequence s, at rows pending_rows_i32[o + i] of the pending tensors for i < pending_lens_i32[s], o the earlier
+ * sequences' sum (i32 [sum of pending_lens], each row in range and named once in the call), in that order a chain from
+ * the slot's state. Sequence s's slot first takes the state after its pending rows, bit for bit what the tree op over
+ * those rows alone as a chain, keeping its last, leaves there; the call's rows then follow that state as the tree op's
+ * rows follow the slot's, with keeps_i32_or_null as there, so a keep of -1 leaves the slot that state. A sequence of no
+ * pending rows is the tree op's; one of no rows takes its pending rows alone. gdn_conv_tree_fold: pending_x is f16 [P,
+ * channels], the pending rows' conv inputs; pending_out (f16 [P, channels], no overlap with another tensor) gets each
+ * pending row's conv output at its row, the tree op's over that chain; its other rows are not written. gdn_tree_fold:
+ * pending_qkv (f16 [P, channels], gdn_conv_tree_fold's pending_out), pending_alpha and pending_beta (f32 [P, v_heads])
+ * are the pending rows' inputs; their outputs are not written. */
+larch_status larch_gdn_conv_tree_fold(larch_stream*, const larch_tensor* x, const larch_tensor* w,
+                                        const larch_gdn_state* state, const larch_tensor* slots_i32,
+                                        const larch_tensor* q_lens_i32, const larch_tensor* parents_i32,
+                                        const larch_tensor* keeps_i32_or_null, const larch_tensor* pending_x,
+                                        const larch_tensor* pending_lens_i32, const larch_tensor* pending_rows_i32,
+                                        const larch_tensor* pending_out, const larch_tensor* out);
+larch_status larch_gdn_tree_fold(larch_stream*, const larch_tensor* qkv, const larch_tensor* alpha,
+                                   const larch_tensor* beta, const larch_tensor* dt_bias, const larch_tensor* a,
+                                   float eps, const larch_gdn_state* state, const larch_tensor* slots_i32,
+                                   const larch_tensor* q_lens_i32, const larch_tensor* parents_i32,
+                                   const larch_tensor* keeps_i32_or_null, const larch_tensor* pending_qkv,
+                                   const larch_tensor* pending_alpha, const larch_tensor* pending_beta,
+                                   const larch_tensor* pending_lens_i32, const larch_tensor* pending_rows_i32,
+                                   const larch_tensor* out);
 
 /* Fused layer entries (ABI 4): each is a sequence of the ops above in one call, for one- and few-row decode.
  * Each takes exactly the arguments of its sequence's ops, under their checks, and gives the bytes of that
@@ -670,12 +708,24 @@ larch_status larch_gdn_tree(larch_stream*, const larch_tensor* qkv, const larch_
 larch_status larch_fused_moe_gate_up(larch_stream*, const larch_tensor* gate_w, const larch_tensor* up_w,
                                        const larch_tensor* x_f16, const larch_tensor* ids_i32,
                                        const larch_tensor* out);
+/* ABI 16: larch_fused_moe_gate_up, then the shared expert's activation of the same x: larch_mmvq(shared_gate_w,
+ * x_f16, NULL, g), larch_mmvq(shared_up_w, x_f16, NULL, u) and larch_silu_mul(g, u, shared_act_f16) (f16 [rows,
+ * shared ffn]). Unlike the other fused entries, a backend may compute the shared expert's gate and up sums in the
+ * routed experts' pass (Splash's shared expert inside its expert pass): f16 g and u then come from those sums, in
+ * that pass's order, not mmvq's bytes (fast checks; an exact check runs the sequence). A GPU backend may answer
+ * UNSUPPORTED; the caller then runs larch_fused_moe_gate_up and the three ops, or larch_fused_moe_in with them. */
+larch_status larch_fused_moe_gate_up_shared(larch_stream*, const larch_tensor* gate_w, const larch_tensor* up_w,
+                                              const larch_tensor* x_f16, const larch_tensor* ids_i32,
+                                              const larch_tensor* out, const larch_tensor* shared_gate_w,
+                                              const larch_tensor* shared_up_w, const larch_tensor* shared_act_f16);
 /* The down projections into the f32 residual x_f32 [rows, d], in place. With shared_w (all three shared
  * arguments or none): larch_mmvq(shared_w, shared_act_f16, NULL, t), larch_sigmoid_mul(t, shared_gate_f16,
  * t) (shared_gate_f16: f16 [rows, 1]) and larch_add(x, t, x); then larch_mmvq_id(down_w, act_f16, ids_i32,
  * NULL, weights_f32, t) and larch_add(x, t, x), t f16 [rows, d]. ABI 6: without the shared arguments, x_f32 may
  * be f16 [rows, d]; it is then written, not added: larch_mmvq_id(down_w, act_f16, ids_i32, NULL, weights_f32, x),
- * the routed output a hyper-connected model posts to its streams (larch_hc_post). */
+ * the routed output a hyper-connected model posts to its streams (larch_hc_post). ABI 16: as in
+ * larch_fused_moe_gate_up_shared, a backend may compute the shared expert's down sums in the routed experts' pass
+ * (then rounded to f16 as t holds them): not mmvq's bytes (fast checks). */
 larch_status larch_fused_moe_down(larch_stream*, const larch_tensor* down_w, const larch_tensor* act_f16,
                                     const larch_tensor* ids_i32, const larch_tensor* weights_f32,
                                     const larch_tensor* shared_w_or_null, const larch_tensor* shared_act_or_null,
@@ -686,7 +736,9 @@ larch_status larch_fused_moe_down(larch_stream*, const larch_tensor* down_w, con
  * larch_silu_mul(g, u, shared_act_f16) and the shared expert's gate input larch_gemm(h, gate_inp_f16, NULL,
  * shared_gate_f16, 1, 0) (gate_inp_f16: f16 [1, d]; shared_gate_f16: f16 [rows, 1]). Both gemms are replaced.
  * ABI 6: x_f32 and norm_w may both be NULL: h_f16 is then the block's input, read and not written, and no norm
- * runs (a hyper-connected model's larch_hc_mix makes the input). */
+ * runs (a hyper-connected model's larch_hc_mix makes the input). ABI 16: gate_inp and shared_gate may come without
+ * the other three (all NULL): the shared expert's gate input alone, its gate and up then running in
+ * larch_fused_moe_gate_up_shared. */
 larch_status larch_fused_moe_in(larch_stream*, const larch_tensor* x_f32, const larch_tensor* norm_w, float eps,
                                   const larch_tensor* h_f16, const larch_tensor* router_f16,
                                   const larch_tensor* logits_f32, const larch_tensor* ids_i32,
@@ -740,6 +792,13 @@ larch_status larch_fused_attn_in(larch_stream*, const larch_tensor* q_in_f16, co
  * groups dividing d. base: f32 [4, d]. out: f16 or f32 [rows, d]. A GPU backend may answer UNSUPPORTED. */
 larch_status larch_draft_conv(larch_stream*, const larch_tensor* x_f16, const larch_tensor* dyn_f32,
                                 const larch_tensor* base_f32, uint32_t stage, const larch_tensor* out);
+/* ABI 14: larch_draft_conv over consecutive blocks of block_rows rows each (several drafts' blocks in one call):
+ * the same sum, but row r adds the x[r - 1] term only where r % block_rows > 0, so each block's first row sees no
+ * row before, as each block's own larch_draft_conv call. block_rows > 0, dividing rows. A GPU backend may answer
+ * UNSUPPORTED. */
+larch_status larch_draft_conv_blocks(larch_stream*, const larch_tensor* x_f16, const larch_tensor* dyn_f32,
+                                       const larch_tensor* base_f32, uint32_t stage, uint32_t block_rows,
+                                       const larch_tensor* out);
 
 /* ABI 6: Qwen 4 (llama.cpp's qwen4exp). A hyper-connected model keeps hc residual streams a row, f32 [rows, hc, d]
  * seen as [rows, hc d], and mixes them into each block's input and back from its output. A GPU backend may lack

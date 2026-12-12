@@ -79,6 +79,9 @@ const PING: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 /// 27 Nov 2026); past it the context only takes memory no layer needs. `--set max_context=8192`
 /// keeps the old plan.
 const SERVE_CONTEXT: u32 = 32_768;
+
+/// `max_batch_seqs` serve runs with a drafter beside the model and no `--set max_batch_seqs`.
+const SERVE_DRAFTER_SEATS: u32 = 8;
 /// `/v1/completions`' `max_tokens` when unset, as OpenAI and vLLM have it.
 const COMPLETION_TOKENS: u32 = 16;
 /// How far back `/api/status`'s throughput reaches, in buckets of [`BUCKET_MS`].
@@ -130,9 +133,28 @@ pub struct Options {
     /// `chat_template_kwargs.enable_thinking` or Ollama's `think`, or with Anthropic's `thinking`.
     #[arg(long, value_parser = ["on", "off"])]
     pub thinking: Option<String>,
+    /// Chats answered at once (`max_batch_seqs`). Fewer stream each chat's tokens faster while the
+    /// rest wait longer for their first token; more finish more in total. With a drafter the
+    /// default is 8; a hybrid model (Qwen 3.5/3.6) answers at most 8 at once.
+    /// `--set max_batch_seqs` wins over it.
+    // `--help` prints this text as written: keep the default's number in step with
+    // SERVE_DRAFTER_SEATS.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=64))]
+    pub seats: Option<u32>,
     /// Startup knob assignment, repeatable.
     #[arg(long = "set")]
     pub set: Vec<String>,
+}
+
+/// The `max_batch_seqs` serve sets, None where it leaves the knob to `--set` or its default:
+/// `--set max_batch_seqs` (`set`) wins, then `--seats` (`asked`), then with a drafter (`drafter`)
+/// [`SERVE_DRAFTER_SEATS`] unless LARCH_SERVE_SEATS=0 (`env_off`).
+fn serve_seats(asked: Option<u32>, set: bool, drafter: bool, env_off: bool) -> Option<u32> {
+    match (set, asked) {
+        (true, _) => None,
+        (false, Some(n)) => Some(n),
+        (false, None) => (drafter && !env_off).then_some(SERVE_DRAFTER_SEATS),
+    }
 }
 
 /// Loads the model, then serves until the process is stopped.
@@ -207,6 +229,33 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
     // way moves there too, and goes on where it stopped. On a 24 GB Mac four agents' KV past the
     // pool is about 1 GB; one 1M-token chat on the 35B is about 20 GB.
     crate::set_kv_spill(&mut load, larch_fetch::data_dir().ok().as_deref());
+    // On a Mac the pool's pages are 8-bit (`crate::set_kv_dtype`): the same memory holds about 1.9x
+    // the tokens, so the drafter below seats 4 chats where 16-bit pages seated 2 (+9.7% at 16
+    // conversations and +16.6% at 4 chats on the 24 GB M5, 10 Dec). LARCH_KV_DTYPE=f16 keeps 16-bit.
+    crate::set_kv_dtype(&mut load);
+    // A DFlash drafter beside the model guesses for as many chats as memory allows
+    // (`crate::set_drafter_beside`). With it serve answers eight chats at once unless `--seats` or
+    // `--set max_batch_seqs` says otherwise, and the drafter's plan keeps the draft seats that fit
+    // beside them (4 on the 24 GB M5 with q36, as with four seats). There, plain serve at 16
+    // conversations (11 Dec, back to back 8 4 8) ran 155.2 and 156.9 tok/s at eight seats against
+    // 146.6 at four (+6.5%): first token after 10.9 s against 17.7, each turn done in 20.6 s
+    // against 23.0, but 39-41 ms between tokens against 25. One chat ran 80.4 tok/s at eight
+    // seats against 79.1 at four. `--seats` serves a chat that wants its tokens faster. Without a
+    // seat count the knob's default 16 gave 4 chats 8 state slots and 2 draft seats (9 Dec:
+    // 99.7-101.6 tok/s against 110.7-110.9 at four seats). LARCH_SERVE_SEATS=0 keeps the knob's
+    // default.
+    // ponytail: eight is one 24 GB Mac's measurement (q36, 16 conversations); revisit when a 16 GB
+    // or 64 GB Mac shows another count winning there.
+    let drafter = crate::set_drafter_beside(&mut load);
+    if let Some(drafter) = &drafter {
+        writeln!(err, "larch: drafter {}", drafter.display())?;
+    }
+    let seats_set = (load.knob_overrides.iter()).any(|(k, _)| *k == knob_id::MAX_BATCH_SEQS);
+    let env_off = env::var("LARCH_SERVE_SEATS").is_ok_and(|v| v == "0");
+    if let Some(n) = serve_seats(opts.seats, seats_set, drafter.is_some(), env_off) {
+        load.knob_overrides
+            .push((knob_id::MAX_BATCH_SEQS, f64::from(n)));
+    }
     // An agent waits on its whole next turn, so a new prompt runs at once beside the others'
     // replies rather than in paced pieces: on a 24 GB Mac four agents' first-token p50 fell from
     // 9.3 s to 3.5 s and the replay's wall time by 11 % (29 Nov 2026). LARCH_DECODE_SHARE still
@@ -1650,7 +1699,21 @@ fn completions(
         hide_thinking: false,
         ..GenParams::default()
     };
-    let stream = server.larch.generate(Prompt::Tokens(tokens), p)?;
+    // A client that resends the whole conversation as one raw prompt (a bench's chats, a
+    // completion agent) gets a kept conversation as a chat does: its next prompt repeats this
+    // one's chat history, the prompt without the template's generation prompt where it ends with
+    // one, else the whole prompt. Through the prefix cache alone, 16 such conversations of q36 on
+    // the 24 GB M5 (1276 KV blocks) reused 12% of their prompts, against Splash's 75% on the same
+    // requests (10 Dec 2026): evicted chains are gone, where a parked conversation's KV moves to
+    // the disk quota. With the whole prompt as history, the next turn, which renders the answer
+    // where the generation prompt was, matched no kept conversation (S8, 10 Dec).
+    let history = server.larch.runtime.history_end(&tokens);
+    let prompt = Rendered {
+        tokens,
+        history,
+        images: Vec::new(),
+    };
+    let stream = server.generate(prompt, p, false)?;
     let id = server.id("cmpl-", stream.request_id());
     let (model, created) = (&server.name, server.started);
     let choice = |text: &str, finish: Option<Finish>| {
@@ -2853,6 +2916,29 @@ fn event(out: &mut impl Write, v: &Value) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// `--set max_batch_seqs` wins, then `--seats`, then the drafter's default unless
+    /// LARCH_SERVE_SEATS=0; without a drafter serve leaves the knob alone.
+    #[test]
+    fn seats_come_from_the_set_then_the_flag_then_the_drafter() {
+        use super::{SERVE_DRAFTER_SEATS, serve_seats};
+        let d = Some(SERVE_DRAFTER_SEATS);
+        for (asked, set, drafter, env_off, want) in [
+            (None, false, true, false, d),
+            (None, false, true, true, None),
+            (None, false, false, false, None),
+            (Some(4), false, true, false, Some(4)),
+            (Some(4), false, false, true, Some(4)),
+            (Some(4), true, true, false, None),
+            (None, true, true, false, None),
+        ] {
+            assert_eq!(
+                serve_seats(asked, set, drafter, env_off),
+                want,
+                "{asked:?} {set} {drafter} {env_off}"
+            );
+        }
+    }
+
     use std::{
         net::Shutdown,
         sync::{
@@ -3194,6 +3280,67 @@ mod tests {
         assert_eq!(
             chunks.last().unwrap()["choices"][0]["finish_reason"],
             "tool_calls"
+        );
+    }
+
+    /// A client that resends its conversation as one raw prompt goes on in the conversation it
+    /// started, as a chat does, so its KV parks (and may move to disk) instead of living only in
+    /// the prefix cache; a prompt that repeats none starts another.
+    #[test]
+    fn raw_prompts_keep_their_conversation() {
+        let f = Fixture::new(None, Duration::ZERO);
+        let started = || (f.server.convs.lock().unwrap()).started;
+        let before = started();
+        f.say("a b");
+        let first = json!({"prompt": [5, 6, 7, 8], "max_tokens": 2});
+        assert_eq!(f.post("/v1/completions", &first).0, 200);
+        assert_eq!(started(), before + 1);
+        f.say("c");
+        let next = json!({"prompt": [5, 6, 7, 8, 9, 10, 11], "max_tokens": 1});
+        assert_eq!(f.post("/v1/completions", &next).0, 200);
+        assert_eq!(
+            started(),
+            before + 1,
+            "the longer prompt goes on in the same conversation"
+        );
+        f.say("d");
+        let other = json!({"prompt": [12, 13, 14], "max_tokens": 1});
+        assert_eq!(f.post("/v1/completions", &other).0, 200);
+        assert_eq!(started(), before + 2);
+        // A rendered chat whose next turn renders the answer where the generation prompt was,
+        // differently from it (as Qwen's template does with its think block).
+        let rt = &f.server.larch.runtime;
+        let user = [ToolMessage {
+            role: "user".into(),
+            content: "hi there".into(),
+            ..ToolMessage::default()
+        }];
+        let first = rt.encode_messages(&user, &[], None).unwrap();
+        let end = rt.history_end(&first) as usize;
+        assert!(end > 0 && end < first.len());
+        f.say("e");
+        assert_eq!(
+            f.post(
+                "/v1/completions",
+                &json!({"prompt": first, "max_tokens": 1})
+            )
+            .0,
+            200
+        );
+        assert_eq!(started(), before + 3);
+        let mut next = first[..end].to_vec();
+        next.extend([20, 21, 22, 23]);
+        assert!(!next.starts_with(&first));
+        f.say("f");
+        assert_eq!(
+            f.post("/v1/completions", &json!({"prompt": next, "max_tokens": 1}))
+                .0,
+            200
+        );
+        assert_eq!(
+            started(),
+            before + 3,
+            "the next turn goes on in the rendered chat's conversation"
         );
     }
 

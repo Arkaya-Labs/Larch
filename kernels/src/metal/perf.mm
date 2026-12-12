@@ -52,7 +52,7 @@ void usage() {
   std::puts("usage:");
   std::puts("  metal_perf copy --device ORDINAL --bytes BYTES --iterations COUNT");
   std::puts("  metal_perf mmvq --device ORDINAL --format FORMAT --rows ROWS --n COLS --k WIDTH --iterations COUNT "
-            "[--copies C] [--verify 0|1]");
+            "[--copies C] [--verify 0|1] [--matrix 0|1]");
   std::puts("  metal_perf st --device ORDINAL --format FORMAT|all --n COLS --k WIDTH --iterations COUNT");
   std::puts("  metal_perf dequant --device ORDINAL --format FORMAT --n ROWS --k WIDTH --iterations COUNT");
   std::puts("  metal_perf mmvq-id --device ORDINAL --format FORMAT --experts COUNT --rows ROWS --slots USED --n COLS "
@@ -60,8 +60,8 @@ void usage() {
   std::puts("  metal_perf pl --device ORDINAL --format FORMAT --rows ROWS --n COLS --k WIDTH --iterations COUNT "
             "[--copies C] [--tile 1|2|4|8] [--splits S]   (Splash's column tile on its weight planes)");
   std::puts("  metal_perf pl-id --device ORDINAL --gate FORMAT --down FORMAT --experts COUNT --rows ROWS --slots USED "
-            "--n COLS --k WIDTH --iterations COUNT [--pool P] [--tile 2|4|8] [--partitions 1|2] "
-            "[--path column|planes|native]   (Splash's expert passes)");
+            "--n COLS --k WIDTH --iterations COUNT [--pool P] [--tile 2|4|8, staged 8|16] [--partitions 1|2] "
+            "[--path column|planes|native] [--in-place 0|1] [--exact 0|1]   (Splash's expert passes)");
   std::puts("  metal_perf repack-id --device ORDINAL --experts COUNT --rows ROWS --slots USED --n COLS --k WIDTH "
             "--weighted 0|1 --iterations COUNT   (Q3_K, k a multiple of 512: the repacked-expert prototype)");
   std::puts("  metal_perf affine-q3 --device ORDINAL --rows ROWS --n COLS --k WIDTH --iterations COUNT   (Q3_K, k a "
@@ -71,16 +71,17 @@ void usage() {
   std::puts("  metal_perf add --device ORDINAL --d WIDTH --iterations COUNT");
   std::puts("  metal_perf linear --device ORDINAL --format FORMAT --m ROWS --n COLS --k WIDTH --iterations COUNT");
   std::puts("  metal_perf attn-decode --device ORDINAL --rows ROWS --seq-len TOKENS --heads HEADS --kv-heads HEADS "
-            "--head-dim DIM --splits 0..16 --scale SCALE --iterations COUNT");
+            "--head-dim DIM --splits 0..16 --scale SCALE --iterations COUNT [--kv f16|q8_0]");
   std::puts("  metal_perf attn-rel-decode (attn-decode's options) --window 0|TOKENS");
   std::puts("  metal_perf depth-mix --device ORDINAL --rows ROWS --states N --queries Q --d WIDTH --iterations COUNT");
   std::puts("  metal_perf short-conv --device ORDINAL --rows ROWS --seqs SEQUENCES --c CHANNELS --iterations COUNT");
   std::puts("  metal_perf elementwise --device ORDINAL --op softcap|loop-gate|situ-mul|clip-norm --rows ROWS "
             "--d WIDTH --iterations COUNT");
   std::puts("  metal_perf attn-prefill --device ORDINAL --rows CHUNK --seq-len TOKENS --heads HEADS --kv-heads HEADS "
-            "--head-dim DIM --scale SCALE --iterations COUNT");
+            "--head-dim DIM --scale SCALE --iterations COUNT [--kv f16|q8_0]");
   std::puts("  metal_perf sample --device ORDINAL --rows ROWS --vocab IDS --top-k 0..64 --iterations COUNT");
-  std::puts("formats: q3_k q4_k q5_k q6_k q8_0 q4_0 q5_0");
+  std::puts("formats: q3_k q4_k q5_k q6_k q8_0 q4_0 q5_0, and for mmvq, dequant and linear pl_q3_k pl_q4_k pl_q5_k "
+            "pl_q6_k pl_q8_0 (LARCH_METAL_DENSE_PLANES=1)");
   std::puts("All shape and timing inputs are required. Run timing commands under flock ~/src/gpu.lock.");
 }
 
@@ -133,6 +134,18 @@ uint64_t bounded(const arguments& parsed, const char* name, uint64_t minimum, ui
     fail(std::string(name) + " must be in [" + std::to_string(minimum) + ", " + std::to_string(maximum) + "]");
   return value;
 }
+
+// --kv, the pool's page dtype: f16 (the default) or q8_0, whose head_dim must be a multiple of 32.
+larch_dtype parse_kv(const arguments& parsed, uint64_t head_dim) {
+  const auto found = parsed.values.find("--kv");
+  if (found == parsed.values.end() || found->second == "f16") return LARCH_F16;
+  if (found->second != "q8_0") fail("--kv must be f16 or q8_0");
+  if (head_dim % 32) fail("--kv q8_0 needs --head-dim a multiple of 32");
+  return LARCH_Q8_0;
+}
+
+// Bytes of `elements` pool values of dtype kv.
+uint64_t kv_bytes(larch_dtype kv, uint64_t elements) { return kv == LARCH_Q8_0 ? elements / 32 * 34 : elements * 2; }
 
 float parse_scale(const arguments& parsed) {
   const std::string& text = required(parsed, "--scale");
@@ -267,7 +280,14 @@ quant_format format(const std::string& name) {
   if (name == "q4_0") return {LARCH_Q4_0, 32, 18};
   if (name == "q5_0") return {LARCH_Q5_0, 32, 22};
   if (name == "nvfp4") return {LARCH_NVFP4, 64, 36};
-  fail("--format must be one of: q3_k q4_k q5_k q6_k q8_0 q4_0 q5_0 nvfp4");
+  // Splash's planes of the same blocks (LARCH_PL_*): mmvq, dequant and linear time the dense planes kernels
+  // (LARCH_METAL_DENSE_PLANES=1) on a zero image, which is the same bytes in either layout.
+  if (name == "pl_q3_k") return {LARCH_PL_Q3_K, 256, 110};
+  if (name == "pl_q4_k") return {LARCH_PL_Q4_K, 256, 144};
+  if (name == "pl_q5_k") return {LARCH_PL_Q5_K, 256, 176};
+  if (name == "pl_q6_k") return {LARCH_PL_Q6_K, 256, 210};
+  if (name == "pl_q8_0") return {LARCH_PL_Q8_0, 32, 34};
+  fail("--format must be one of: q3_k q4_k q5_k q6_k q8_0 q4_0 q5_0 nvfp4 pl_q3_k pl_q4_k pl_q5_k pl_q6_k pl_q8_0");
 }
 
 double bytes_per_ns(uint64_t bytes, uint64_t elapsed_ns) {
@@ -455,14 +475,18 @@ void run_dequant(const arguments& parsed) {
 }
 
 void run_mmvq(const arguments& parsed) {
-  require_only(parsed, {"--device", "--format", "--rows", "--n", "--k", "--iterations", "--copies", "--verify"});
+  require_only(parsed,
+               {"--device", "--format", "--rows", "--n", "--k", "--iterations", "--copies", "--verify", "--matrix"});
   const uint64_t ordinal = bounded(parsed, "--device", 0, std::numeric_limits<int32_t>::max());
   const quant_format quant = format(required(parsed, "--format"));
   // --verify 1 times larch_mmvq_verify (an exact check step's GEMV; its route follows LARCH_METAL_VERIFY_ONE_ROW)
   // in place of larch_mmvq, up to its 32 rows.
   const bool verify = parsed.values.count("--verify") && bounded(parsed, "--verify", 0, 1);
-  const auto op = verify ? larch_mmvq_verify : larch_mmvq;
-  const uint64_t rows = bounded(parsed, "--rows", 1, verify ? 32 : 16);
+  // --matrix 1 times larch_quant_gemm (a step's 17 to 128 dense rows, Splash's matrix tile) up to 128 rows.
+  const bool matrix = !verify && parsed.values.count("--matrix") && bounded(parsed, "--matrix", 0, 1);
+  const auto op = verify ? larch_mmvq_verify : matrix ? larch_quant_gemm : larch_mmvq;
+  const char* name = verify ? "mmvq_verify" : matrix ? "quant_gemm" : "mmvq";
+  const uint64_t rows = bounded(parsed, "--rows", 1, verify ? 32 : matrix ? 128 : 16);
   // --copies C (default 1): C weight copies, iteration i reading copy i % C, so with C x the weight past the
   // system cache each call reads from memory, as a model step's once-per-step weights do.
   const uint64_t copies = parsed.values.count("--copies") ? bounded(parsed, "--copies", 1, 4096) : 1;
@@ -494,13 +518,13 @@ void run_mmvq(const arguments& parsed) {
   const uint64_t elapsed_ns = gpu_elapsed(run, [&] {
     for (uint64_t iteration = 0; iteration < iterations; ++iteration) {
       weight.offset = (iteration % copies) * weight_bytes;
-      check(op(run.stream, &weight, &activation, nullptr, &output), run.device, verify ? "larch_mmvq_verify" : "larch_mmvq");
+      check(op(run.stream, &weight, &activation, nullptr, &output), run.device, name);
     }
   });
   const uint64_t logical_weight_bytes = product(weight_bytes, iterations, "mmvq logical weight bytes");
   std::printf("mode=%s device=%llu format=%s rows=%llu n=%llu k=%llu iterations=%llu gpu_ns=%llu "
               "weight_bytes=%llu logical_weight_gbps=%.6f\n",
-              verify ? "mmvq_verify" : "mmvq", static_cast<unsigned long long>(ordinal),
+              name, static_cast<unsigned long long>(ordinal),
               required(parsed, "--format").c_str(),
               static_cast<unsigned long long>(rows), static_cast<unsigned long long>(n), static_cast<unsigned long long>(k),
               static_cast<unsigned long long>(iterations), static_cast<unsigned long long>(elapsed_ns),
@@ -1407,14 +1431,14 @@ void run_linear(const arguments& parsed) {
 void run_attention(const arguments& parsed, bool rel) {
   if (rel)
     require_only(parsed, {"--device", "--rows", "--seq-len", "--heads", "--kv-heads", "--head-dim", "--splits",
-                          "--scale", "--iterations", "--window"});
+                          "--scale", "--iterations", "--window", "--kv"});
   else
     require_only(parsed, {"--device", "--rows", "--seq-len", "--heads", "--kv-heads", "--head-dim", "--splits",
-                          "--scale", "--iterations"});
+                          "--scale", "--iterations", "--kv"});
   const uint64_t window = rel ? bounded(parsed, "--window", 0, 8192) : 0;
   const uint64_t ordinal = bounded(parsed, "--device", 0, std::numeric_limits<int32_t>::max());
   const uint64_t rows = bounded(parsed, "--rows", 1, 16);
-  const uint64_t sequence_length = bounded(parsed, "--seq-len", 1, 8192);
+  const uint64_t sequence_length = bounded(parsed, "--seq-len", 1, 131072);
   const uint64_t heads = bounded(parsed, "--heads", 1, 128);
   const uint64_t kv_heads = bounded(parsed, "--kv-heads", 1, heads);
   const uint64_t head_dim = bounded(parsed, "--head-dim", 1, 256);
@@ -1422,6 +1446,7 @@ void run_attention(const arguments& parsed, bool rel) {
   const float scale = parse_scale(parsed);
   const uint64_t iterations = bounded(parsed, "--iterations", 1, kMaxIterations);
   if (heads % kv_heads) fail("--heads must be divisible by --kv-heads");
+  const larch_dtype kv = parse_kv(parsed, head_dim);
 
   constexpr uint64_t block_tokens = 16;
   const uint64_t blocks = (sequence_length + block_tokens - 1) / block_tokens;
@@ -1430,7 +1455,7 @@ void run_attention(const arguments& parsed, bool rel) {
   const uint64_t pool_elements =
       product(product(product(rows, blocks, "attention pool blocks") * block_tokens, kv_heads, "attention pool slots"),
               head_dim, "attention pool elements");
-  const uint64_t pool_bytes = product(pool_elements, 2, "attention pool bytes");
+  const uint64_t pool_bytes = kv == LARCH_Q8_0 ? kv_bytes(kv, pool_elements) : product(pool_elements, 2, "attention pool bytes");
   const uint64_t table_elements = product(rows, blocks, "attention block table elements");
   const uint64_t table_bytes = product(table_elements, sizeof(int32_t), "attention block table bytes");
   const uint64_t lens_bytes = product(rows, sizeof(int32_t), "attention sequence length bytes");
@@ -1465,7 +1490,7 @@ void run_attention(const arguments& parsed, bool rel) {
                                             {dimension(blocks, "attention blocks"), 1});
   const larch_tensor seq_lens = tensor(lens_buffer, LARCH_I32, 1, {dimension(rows, "--rows")}, {1});
   const larch_kv_pool pool = {key_buffer, value_buffer, static_cast<uint32_t>(rows * blocks), static_cast<uint32_t>(block_tokens),
-                               1, static_cast<uint32_t>(kv_heads), static_cast<uint32_t>(head_dim), LARCH_F16, 0};
+                               1, static_cast<uint32_t>(kv_heads), static_cast<uint32_t>(head_dim), kv, 0};
   constexpr int64_t n_rel = 32, extent = 1024;
   const int64_t r = dimension(rows, "--rows"), h = dimension(heads, "--heads");
   const uint64_t rel_bytes = uint64_t(r * h * n_rel * 2 + extent * n_rel * 4 + r * h * 4);
@@ -1494,10 +1519,10 @@ void run_attention(const arguments& parsed, bool rel) {
   const uint64_t logical_kv_bytes = product(kv_bytes_per_iteration, iterations, "attention logical key/value bytes");
   const uint64_t decoded_rows = product(rows, iterations, "attention decoded rows");
   const double rows_per_second = static_cast<double>(decoded_rows) * 1e9 / static_cast<double>(elapsed_ns);
-  std::printf("mode=%s device=%llu rows=%llu seq_len=%llu heads=%llu kv_heads=%llu head_dim=%llu splits=%llu "
+  std::printf("mode=%s kv=%s device=%llu rows=%llu seq_len=%llu heads=%llu kv_heads=%llu head_dim=%llu splits=%llu "
               "iterations=%llu gpu_ns=%llu logical_kv_gbps=%.6f decoded_rows_per_s=%.6f\n",
-              rel ? "attn-rel-decode" : "attn-decode", static_cast<unsigned long long>(ordinal),
-              static_cast<unsigned long long>(rows),
+              rel ? "attn-rel-decode" : "attn-decode", kv == LARCH_Q8_0 ? "q8_0" : "f16",
+              static_cast<unsigned long long>(ordinal), static_cast<unsigned long long>(rows),
               static_cast<unsigned long long>(sequence_length), static_cast<unsigned long long>(heads),
               static_cast<unsigned long long>(kv_heads), static_cast<unsigned long long>(head_dim),
               static_cast<unsigned long long>(splits), static_cast<unsigned long long>(iterations),
@@ -1508,9 +1533,9 @@ void run_attention(const arguments& parsed, bool rel) {
 // seq_len - rows + j), the shape a chunked prompt's attention has.
 void run_attention_prefill(const arguments& parsed) {
   require_only(parsed, {"--device", "--rows", "--seq-len", "--heads", "--kv-heads", "--head-dim", "--scale",
-                        "--iterations"});
+                        "--iterations", "--kv"});
   const uint64_t ordinal = bounded(parsed, "--device", 0, std::numeric_limits<int32_t>::max());
-  const uint64_t sequence_length = bounded(parsed, "--seq-len", 1, 8192);
+  const uint64_t sequence_length = bounded(parsed, "--seq-len", 1, 131072);
   const uint64_t rows = bounded(parsed, "--rows", 1, sequence_length);
   const uint64_t heads = bounded(parsed, "--heads", 1, 128);
   const uint64_t kv_heads = bounded(parsed, "--kv-heads", 1, heads);
@@ -1518,9 +1543,10 @@ void run_attention_prefill(const arguments& parsed) {
   const float scale = parse_scale(parsed);
   const uint64_t iterations = bounded(parsed, "--iterations", 1, kMaxIterations);
   if (heads % kv_heads) fail("--heads must be divisible by --kv-heads");
+  const larch_dtype kv = parse_kv(parsed, head_dim);
   constexpr uint64_t block_tokens = 16;
   const uint64_t blocks = (sequence_length + block_tokens - 1) / block_tokens;
-  const uint64_t q_bytes = rows * heads * head_dim * 2, pool_bytes = blocks * block_tokens * kv_heads * head_dim * 2;
+  const uint64_t q_bytes = rows * heads * head_dim * 2, pool_bytes = kv_bytes(kv, blocks * block_tokens * kv_heads * head_dim);
   session run(ordinal);
   larch_buffer* q_buffer = run.allocate(q_bytes, "prefill q");
   larch_buffer* out_buffer = run.allocate(q_bytes, "prefill output");
@@ -1545,7 +1571,7 @@ void run_attention_prefill(const arguments& parsed) {
   larch_tensor start = tensor(meta_buffer, LARCH_I32, 1, {1}, {1}), lengths = start;
   lengths.offset = sizeof(int32_t);
   const larch_kv_pool pool = {key_buffer, value_buffer, static_cast<uint32_t>(blocks), static_cast<uint32_t>(block_tokens),
-                               1, static_cast<uint32_t>(kv_heads), static_cast<uint32_t>(head_dim), LARCH_F16, 0};
+                               1, static_cast<uint32_t>(kv_heads), static_cast<uint32_t>(head_dim), kv, 0};
   check(larch_attn_prefill(run.stream, &q, &pool, &block_table, &start, &lengths, scale, &out), run.device,
         "attn-prefill warmup");
   run.sync("attn-prefill warmup");
@@ -1554,9 +1580,9 @@ void run_attention_prefill(const arguments& parsed) {
       check(larch_attn_prefill(run.stream, &q, &pool, &block_table, &start, &lengths, scale, &out), run.device,
             "larch_attn_prefill");
   });
-  std::printf("mode=attn-prefill device=%llu rows=%llu seq_len=%llu heads=%llu kv_heads=%llu head_dim=%llu "
+  std::printf("mode=attn-prefill kv=%s device=%llu rows=%llu seq_len=%llu heads=%llu kv_heads=%llu head_dim=%llu "
               "iterations=%llu gpu_ns=%llu\n",
-              static_cast<unsigned long long>(ordinal), static_cast<unsigned long long>(rows),
+              kv == LARCH_Q8_0 ? "q8_0" : "f16", static_cast<unsigned long long>(ordinal), static_cast<unsigned long long>(rows),
               static_cast<unsigned long long>(sequence_length), static_cast<unsigned long long>(heads),
               static_cast<unsigned long long>(kv_heads), static_cast<unsigned long long>(head_dim),
               static_cast<unsigned long long>(iterations), static_cast<unsigned long long>(elapsed_ns));
@@ -1829,12 +1855,19 @@ pl_plan pl_tiles(const std::vector<int32_t>& ids, uint64_t slots, uint64_t r0, u
 // --path planes (native): Splash's staged passes (planes_staged.metal) on the planes (on the GGUF rows as they are)
 // instead of the column path: vv_pl_moe_group plans tiles of 8 routes on the GPU, vv_pl_moe_gather groups their x
 // rows, then the staged gate/up (each route's activation at its route's row), vv_pl_moe_gather again for the
-// activation rows, the staged down (--tile ignored) and vv_moe_reduce. The plan must equal pl_tiles' (a tile column
-// where its expert has at most 2 routes); the staged passes are not row-invariant, so no row-alone check
-// (rows_alone=n/a). Exits 77 (ctest's skip) before macOS 26.4.
+// activation rows, the staged down and vv_moe_reduce, on tiles of --tile routes (8, or 16 on the planes: the m16
+// passes a check step of 9 to 16 rows takes). The plan must equal pl_tiles' (a tile column where its expert has at
+// most 2 routes); the staged passes are not row-invariant, so no row-alone check (rows_alone=n/a). --in-place 1
+// (planes, --rows at most --tile and 16): the gate/up pass reads x's rows in place (pl_moe_args::in_place,
+// LARCH_METAL_MOE_IN_PLACE) without the first gather, its activation checked byte-equal to the gathered pass's
+// (in_place=byte-equal). --exact 1 (staged): the passes' grids hold the plan's live tiles alone, pl_tiles' count
+// (the GPU's plan must equal it: grouping=match), as Splash's passes launch them by an indirect dispatch of its
+// grouping's count, not `pairs` tiles of which those past the last are empty (launched= says which). Prints each
+// staged pass's time alone and the GB/s at which it streams its distinct experts' weights. Exits 77 (ctest's skip)
+// before macOS 26.4.
 void run_pl_id(const arguments& parsed) {
   require_only(parsed, {"--device", "--gate", "--down", "--experts", "--rows", "--slots", "--n", "--k", "--pool",
-                        "--iterations", "--tile", "--partitions", "--path"});
+                        "--iterations", "--tile", "--partitions", "--path", "--in-place", "--exact"});
   const std::string path = parsed.values.count("--path") ? required(parsed, "--path") : std::string("column");
   if (path != "column" && path != "planes" && path != "native") fail("--path must be column, planes or native");
   const bool staged = path != "column", native = path == "native";
@@ -1848,10 +1881,16 @@ void run_pl_id(const arguments& parsed) {
   const uint64_t k = bounded(parsed, "--k", PL_TILE_ROWS, kMaxDimension);
   const uint64_t pool = parsed.values.count("--pool") ? bounded(parsed, "--pool", 0, experts) : 0;
   const uint64_t iterations = bounded(parsed, "--iterations", 1, kMaxIterations);
-  const uint64_t tile = staged ? 8 : (parsed.values.count("--tile") ? bounded(parsed, "--tile", 2, 8) : 2);
+  const uint64_t tile = parsed.values.count("--tile") ? bounded(parsed, "--tile", 2, 16) : staged ? 8 : 2;
   const uint64_t partitions = parsed.values.count("--partitions") ? bounded(parsed, "--partitions", 1, 2) : 1;
+  const bool in_place = parsed.values.count("--in-place") && bounded(parsed, "--in-place", 0, 1) == 1;
+  const bool exact = parsed.values.count("--exact") && bounded(parsed, "--exact", 0, 1) == 1;
   if (partitions != 1 && path != "column") fail("the staged passes run 1 K partition (planes_staged.metal)");
-  if (tile != 2 && tile != 4 && tile != 8) fail("--tile must be 2, 4 or 8");
+  if (!staged && tile != 2 && tile != 4 && tile != 8) fail("--tile must be 2, 4 or 8");
+  if (staged && tile != 8 && (tile != 16 || native)) fail("--tile must be 8 on the staged passes, or 16 on the planes");
+  if (in_place && (path != "planes" || rows > tile || rows > 16))
+    fail("--in-place 1 takes --path planes and --rows at most --tile and 16");
+  if (exact && !staged) fail("--exact 1 takes --path planes or native");
   if (pool && pool < slots) fail("--pool must be 0 or at least --slots");
   if (n % PL_TILE_ROWS || k % PL_TILE_ROWS) fail("--n and --k must be multiples of 64");
   if (k % gq.block_elements || n % dq.block_elements) fail("--k must be whole --gate blocks and --n whole --down blocks");
@@ -1921,7 +1960,8 @@ void run_pl_id(const arguments& parsed) {
   id<MTLCommandQueue> queue = [device newCommandQueue];
   const int lib = staged ? 2 : 0;  // the staged passes are in larch_mpp
   const std::string prefix = native ? "vv_nat_moe_st_" : staged ? "vv_pl_moe_st_" : "vv_pl_moe_";
-  const std::string suffix = (staged ? std::string() : "_r" + std::to_string(tile)) + "_k" + std::to_string(partitions);
+  const std::string suffix = (staged ? std::string(tile == 16 ? "_m16" : "") : "_r" + std::to_string(tile)) + "_k" +
+                             std::to_string(partitions);
   id<MTLComputePipelineState> gu_pipe = metal_pipeline(device, prefix + "gu" + suffix, lib);
   id<MTLComputePipelineState> down_pipe = metal_pipeline(device, prefix + "down" + suffix, lib);
   id<MTLComputePipelineState> group_pipe = staged ? metal_pipeline(device, "vv_pl_moe_group", 2) : nil;
@@ -1940,22 +1980,24 @@ void run_pl_id(const arguments& parsed) {
   const std::vector<uint8_t> dp = native ? dw : planes::repack(dw.data(), dfmt, experts * k, n, d_rs);
   const uint64_t g_plane1 = native ? g_rs : go.plane1, g_meta = native ? 0 : go.meta;
   const uint64_t d_plane1 = native ? d_rs : dof.plane1, d_meta = native ? 0 : dof.meta;
+  // x's rows, then zeros to 16 rows: the in-place gate/up's matmuls read up to 8 or 16 rows of x
+  id<MTLBuffer> x_buf = pl_buffer(device, nullptr, std::max<uint64_t>(rows, 16) * k * 2);
+  std::memcpy(x_buf.contents, x.data(), x.size());
   id<MTLBuffer> g_buf = pl_buffer(device, gp.data(), gp.size()), u_buf = pl_buffer(device, up.data(), up.size()),
-                d_buf = pl_buffer(device, dp.data(), dp.size()), x_buf = pl_buffer(device, x.data(), x.size()),
-                wt_buf = pl_buffer(device, wts.data(), pairs * 4);
+                d_buf = pl_buffer(device, dp.data(), dp.size()), wt_buf = pl_buffer(device, wts.data(), pairs * 4);
   id<MTLBuffer> act_buf = pl_buffer(device, nullptr, pairs * n * 2),
                 part_buf = pl_buffer(device, nullptr, pairs * k * 4),
                 out_buf = pl_buffer(device, nullptr, rows * k * 4);
   id<MTLBuffer> act_alone = pl_buffer(device, nullptr, pairs * n * 2), out_alone = pl_buffer(device, nullptr, rows * k * 4);
-  // The staged passes' plan (`pairs` tiles, those past the last of 0 rows), grouped x and activation rows (8 past the
-  // last for the matmul).
+  // The staged passes' plan (`pairs` tiles, those past the last of 0 rows), grouped x and activation rows (a tile's
+  // rows past the last for the matmul).
   id<MTLBuffer> ids_buf = nil, tiles_buf = nil, routes_buf = nil, xg_buf = nil, ag_buf = nil;
   if (staged) {
     ids_buf = pl_buffer(device, ids.data(), pairs * 4);
     tiles_buf = pl_buffer(device, nullptr, pairs * sizeof(pl_moe_tile));
     routes_buf = pl_buffer(device, nullptr, pairs * 4);
-    xg_buf = pl_buffer(device, nullptr, (pairs + 8) * k * 2);
-    ag_buf = pl_buffer(device, nullptr, (pairs + 8) * n * 2);
+    xg_buf = pl_buffer(device, nullptr, (pairs + tile) * k * 2);
+    ag_buf = pl_buffer(device, nullptr, (pairs + tile) * n * 2);
   }
   // The plan of rows [r0, r1): its tiles and routes in buffers of their own.
   struct plan_buffers {
@@ -1967,9 +2009,12 @@ void run_pl_id(const arguments& parsed) {
                         pl_buffer(device, plan.routes.data(), plan.routes.size() * 4), uint32_t(plan.tiles.size())};
   };
   const pl_plan whole = pl_tiles(ids, slots, 0, rows, tile);
-  const plan_buffers whole_b = staged ? plan_buffers{tiles_buf, routes_buf, uint32_t(pairs)} : buffers_of(whole);
-  // The gate/up pass of a plan into act, then the layer's rest for rows [r0, r1) into out.
-  const auto gate_up = [&](id<MTLComputeCommandEncoder> e, const plan_buffers& b, id<MTLBuffer> act) {
+  // The staged passes launch `pairs` tiles (those past the plan's last empty), or with --exact its live tiles alone.
+  const plan_buffers whole_b =
+      staged ? plan_buffers{tiles_buf, routes_buf, uint32_t(exact ? whole.tiles.size() : pairs)} : buffers_of(whole);
+  // The gate/up pass of a plan into act (staged: on x in place where `place`), then the layer's rest for rows
+  // [r0, r1) into out.
+  const auto gate_up = [&](id<MTLComputeCommandEncoder> e, const plan_buffers& b, id<MTLBuffer> act, bool place) {
     pl_moe_args a = {};
     a.x_rs = k * 2;
     a.out_rs = n * 2;
@@ -1982,34 +2027,32 @@ void run_pl_id(const arguments& parsed) {
     a.meta = g_meta;
     a.up_plane1 = g_plane1;
     a.up_meta = g_meta;
-    // The staged pass reads the grouped x rows.
-    pl_encode(e, gu_pipe, {{staged ? xg_buf : x_buf, 0}, {g_buf, 0}, {u_buf, 0}, {b.tiles, 0}, {b.routes, 0}, {act, 0}},
-              &a, sizeof a, MTLSizeMake(NSUInteger(n / 32), b.count, 1), NSUInteger(64 * partitions));
+    a.in_place = place ? uint32_t(rows) : 0u;
+    id<MTLBuffer> xs = place ? x_buf : xg_buf;
+    // The staged pass reads the grouped x rows (or x in place) and binds its kept rows after out (a.keep 0: none
+    // stored).
+    const MTLSize grid = MTLSizeMake(NSUInteger(n / 32), b.count, 1);
+    if (staged)
+      pl_encode(e, gu_pipe,
+                {{xs, 0}, {g_buf, 0}, {u_buf, 0}, {b.tiles, 0}, {b.routes, 0}, {act, 0}, {act, 0}, {xs, 0},
+                 {g_buf, 0}, {u_buf, 0}, {act, 0}},  // a.sh_tiles 0: no shared expert tiles, those four unread
+                &a, sizeof a, grid, NSUInteger(64 * partitions));
+    else
+      pl_encode(e, gu_pipe, {{x_buf, 0}, {g_buf, 0}, {u_buf, 0}, {b.tiles, 0}, {b.routes, 0}, {act, 0}}, &a,
+                sizeof a, grid, NSUInteger(64 * partitions));
   };
-  const auto layer = [&](id<MTLComputeCommandEncoder> e, const plan_buffers& b, uint64_t r0, uint64_t r1,
-                         id<MTLBuffer> act, id<MTLBuffer> out) {
-    if (staged) {  // the plan, then the tiles' x rows grouped
-      const pl_group_args ga = {uint32_t(pairs), uint32_t(experts), 8, 2};
-      pl_encode(e, group_pipe, {{ids_buf, 0}, {tiles_buf, 0}, {routes_buf, 0}}, &ga, sizeof ga, MTLSizeMake(1, 1, 1),
-                group_threads);
-      pl_moe_args xa = {};
-      xa.x_rs = k * 2;
-      xa.k = uint32_t(k);
-      xa.slots = uint32_t(slots);
-      xa.tiles = uint32_t(pairs);
-      pl_encode(e, gather_pipe, {{x_buf, 0}, {tiles_buf, 0}, {routes_buf, 0}, {xg_buf, 0}}, &xa, sizeof xa,
-                MTLSizeMake(NSUInteger(pairs), NSUInteger(k / 256), 1), 256);
-    }
-    gate_up(e, b, act);
-    if (staged) {  // the activation rows grouped as x's: route p's row is act row p
-      pl_moe_args aa = {};
-      aa.x_rs = n * 2;
-      aa.k = uint32_t(n);
-      aa.slots = 1;
-      aa.tiles = uint32_t(pairs);
-      pl_encode(e, gather_pipe, {{act, 0}, {tiles_buf, 0}, {routes_buf, 0}, {ag_buf, 0}}, &aa, sizeof aa,
-                MTLSizeMake(NSUInteger(pairs), NSUInteger(n / 256), 1), 256);
-    }
+  // The staged gate/up's x rows into grouped order (vv_pl_moe_gather), the plan's tiles and routes in place.
+  const auto gather_x = [&](id<MTLComputeCommandEncoder> e) {
+    pl_moe_args xa = {};
+    xa.x_rs = k * 2;
+    xa.k = uint32_t(k);
+    xa.slots = uint32_t(slots);
+    xa.tiles = whole_b.count;
+    pl_encode(e, gather_pipe, {{x_buf, 0}, {tiles_buf, 0}, {routes_buf, 0}, {xg_buf, 0}}, &xa, sizeof xa,
+              MTLSizeMake(NSUInteger(whole_b.count), NSUInteger(k / 256), 1), 256);
+  };
+  // The down pass of a plan into part_buf's f32 sums: on the grouped activation rows (staged) or act.
+  const auto down_pass = [&](id<MTLComputeCommandEncoder> e, const plan_buffers& b, id<MTLBuffer> act) {
     pl_moe_args d = {};
     d.x_rs = n * 2;
     d.out_rs = k * 4;
@@ -2021,8 +2064,35 @@ void run_pl_id(const arguments& parsed) {
     d.weighted = 0;  // f32 sums
     d.plane1 = d_plane1;
     d.meta = d_meta;
-    pl_encode(e, down_pipe, {{staged ? ag_buf : act, 0}, {d_buf, 0}, {b.tiles, 0}, {b.routes, 0}, {part_buf, 0}}, &d,
-              sizeof d, MTLSizeMake(NSUInteger(k / 64), b.count, 1), NSUInteger(64 * partitions));
+    if (staged)  // d.sh_tiles 0: the shared expert's two bindings unread
+      pl_encode(e, down_pipe,
+                {{ag_buf, 0}, {d_buf, 0}, {b.tiles, 0}, {b.routes, 0}, {part_buf, 0}, {ag_buf, 0}, {d_buf, 0}}, &d,
+                sizeof d, MTLSizeMake(NSUInteger(k / 64), b.count, 1), NSUInteger(64 * partitions));
+    else
+      pl_encode(e, down_pipe, {{act, 0}, {d_buf, 0}, {b.tiles, 0}, {b.routes, 0}, {part_buf, 0}}, &d, sizeof d,
+                MTLSizeMake(NSUInteger(k / 64), b.count, 1), NSUInteger(64 * partitions));
+  };
+  const auto layer = [&](id<MTLComputeCommandEncoder> e, const plan_buffers& b, uint64_t r0, uint64_t r1,
+                         id<MTLBuffer> act, id<MTLBuffer> out) {
+    if (staged) {  // the plan, then the tiles' x rows grouped (none in place)
+      // As backend.mm's pl_grouping: no grids (zeroed), so the field list may grow.
+      pl_group_args ga = {};
+      ga.pairs = uint32_t(pairs), ga.experts = uint32_t(experts), ga.tile_rows = uint32_t(tile), ga.column_rows = 2;
+      pl_encode(e, group_pipe, {{ids_buf, 0}, {tiles_buf, 0}, {routes_buf, 0}}, &ga, sizeof ga, MTLSizeMake(1, 1, 1),
+                group_threads);
+    }
+    if (staged && !in_place) gather_x(e);
+    gate_up(e, b, act, in_place);
+    if (staged) {  // the activation rows grouped as x's: route p's row is act row p
+      pl_moe_args aa = {};
+      aa.x_rs = n * 2;
+      aa.k = uint32_t(n);
+      aa.slots = 1;
+      aa.tiles = b.count;
+      pl_encode(e, gather_pipe, {{act, 0}, {tiles_buf, 0}, {routes_buf, 0}, {ag_buf, 0}}, &aa, sizeof aa,
+                MTLSizeMake(NSUInteger(b.count), NSUInteger(n / 256), 1), 256);
+    }
+    down_pass(e, b, act);
     id_args r = {};
     r.wt_rs = slots * 4;
     r.out_rs = k * 4;
@@ -2061,6 +2131,15 @@ void run_pl_id(const arguments& parsed) {
                 t[i].column == column;
     }
   }
+  // In place: the gathered rows' gate/up (on the plan the check left) must give the in-place activation's bytes.
+  bool place_same = true;
+  if (in_place) {
+    pl_run(queue, 1, [&](id<MTLComputeCommandEncoder> e, uint64_t) {
+      gather_x(e);
+      gate_up(e, whole_b, act_alone, false);
+    }, "pl-id gathered gate/up");
+    place_same = std::memcmp(act_buf.contents, act_alone.contents, size_t(pairs * n * 2)) == 0;
+  }
   // The activation (in route order) against today's; today's down on it against Splash's down.
   const auto* act_routed = static_cast<const uint16_t*>(act_buf.contents);
   std::vector<float> act_mine(static_cast<size_t>(pairs * n)), act_today(static_cast<size_t>(pairs * n));
@@ -2079,28 +2158,35 @@ void run_pl_id(const arguments& parsed) {
     layer(e, whole_b, 0, rows, act_buf, out_buf);
   }, "pl-id timing");
   const double pl_gu_ns = pl_run(queue, iterations, [&](id<MTLComputeCommandEncoder> e, uint64_t) {
-    gate_up(e, whole_b, act_buf);
+    gate_up(e, whole_b, act_buf, in_place);
   }, "pl-id gate/up timing");
+  const double pl_down_ns = pl_run(queue, iterations, [&](id<MTLComputeCommandEncoder> e, uint64_t) {
+    down_pass(e, whole_b, act_buf);
+  }, "pl-id down timing");
   const double it = double(iterations);
-  const bool ok = act_rel <= 1e-2 && out_rel <= 1e-2 && same && grouped;
+  // The distinct experts' weights each pass streams, over its time alone (bytes per ns = GB/s).
+  const double gu_bytes = double(whole.experts) * 2.0 * double(n) * double(k / gq.block_elements * gq.block_bytes),
+               down_bytes = double(whole.experts) * double(k) * double(n / dq.block_elements * dq.block_bytes);
+  const bool ok = act_rel <= 1e-2 && out_rel <= 1e-2 && same && grouped && place_same;
   std::printf("mode=pl-id path=%s gate=%s down=%s experts=%llu rows=%llu slots=%llu n=%llu k=%llu pool=%llu "
-              "distinct=%llu tiles=%u tile=%llu partitions=%llu iterations=%llu pl_us=%.3f pl_gu_us=%.3f larch_us=%.3f "
-              "larch_gu_us=%.3f larch_down_us=%.3f pl_vs_larch=%.3f act_rel=%.3g out_rel=%.3g rows_alone=%s "
-              "grouping=%s %s\n",
+              "distinct=%llu tiles=%u launched=%u tile=%llu partitions=%llu in_place=%s iterations=%llu pl_us=%.3f "
+              "pl_gu_us=%.3f pl_down_us=%.3f gu_gbs=%.1f down_gbs=%.1f larch_us=%.3f larch_gu_us=%.3f "
+              "larch_down_us=%.3f pl_vs_larch=%.3f act_rel=%.3g out_rel=%.3g rows_alone=%s grouping=%s %s\n",
               path.c_str(), required(parsed, "--gate").c_str(), required(parsed, "--down").c_str(),
               static_cast<unsigned long long>(experts), static_cast<unsigned long long>(rows),
               static_cast<unsigned long long>(slots), static_cast<unsigned long long>(n),
               static_cast<unsigned long long>(k), static_cast<unsigned long long>(pool),
-              static_cast<unsigned long long>(whole.experts), uint32_t(whole.tiles.size()),
-              static_cast<unsigned long long>(tile),
-              static_cast<unsigned long long>(partitions), static_cast<unsigned long long>(iterations),
-              pl_ns / 1e3 / it, pl_gu_ns / 1e3 / it, double(gu_ns + down_ns) / 1e3 / it, double(gu_ns) / 1e3 / it,
+              static_cast<unsigned long long>(whole.experts), uint32_t(whole.tiles.size()), whole_b.count,
+              static_cast<unsigned long long>(tile), static_cast<unsigned long long>(partitions),
+              !in_place ? "0" : place_same ? "byte-equal" : "DIFFER", static_cast<unsigned long long>(iterations),
+              pl_ns / 1e3 / it, pl_gu_ns / 1e3 / it, pl_down_ns / 1e3 / it, gu_bytes * it / pl_gu_ns,
+              down_bytes * it / pl_down_ns, double(gu_ns + down_ns) / 1e3 / it, double(gu_ns) / 1e3 / it,
               double(down_ns) / 1e3 / it, pl_ns / double(gu_ns + down_ns), act_rel, out_rel,
               staged ? "n/a" : same ? "byte-equal" : "DIFFER", !staged ? "n/a" : grouped ? "match" : "DIFFER",
               ok ? "pass" : "FAIL");
   if (!ok)
     fail("pl-id: an output differs from today's by more than 1e-2 of the peak, or from the row alone, or the staged "
-         "plan from pl_tiles'");
+         "plan from pl_tiles', or the in-place gate/up from the gathered one");
 }
 
 }  // namespace

@@ -4,10 +4,11 @@
 
 use std::collections::HashMap;
 
-use larch_kernels::{Buffer, DType, Device, KError, Stream, Tensor};
+use larch_kernels::{Buffer, DType, Device, DeviceProps, KError, Stream, Tensor};
 use larch_model::odds::{Acceptance, Label, POSITIONS, RowOdds};
 use larch_model::{
-    Ask, DflashDrafter, DraftCache, MTP_GUESSES, Model, MtpCache, MtpDrafter, Taps, Transformer,
+    Ask, DflashDrafter, DraftCache, DraftContext, MTP_GUESSES, Model, MtpCache, MtpDrafter, Taps,
+    Transformer,
 };
 
 use crate::MAX_GUESSES;
@@ -186,6 +187,101 @@ pub(crate) struct Draft {
     /// starts with a free or parked seat's (a prefix-cache hit of a session-less chat's next
     /// turn) takes that seat over ([`Draft::sync`]).
     held: Vec<Vec<u32>>,
+    /// The draft contexts of sessions whose parked seat another chat took, by session: the
+    /// session's next turn puts its context back into a seat ([`Draft::sync`]) instead of guessing
+    /// without the drafter until it ends. A ring drafter's only ([`DraftCache::save`]).
+    saved: HashMap<u64, Saved>,
+    /// The host bytes `saved` may hold, its oldest dropped past them ([`draft_swap_bytes`]); 0
+    /// keeps none.
+    pub(crate) swap_bytes: u64,
+    /// `saved` keeps contexts on the device ([`DraftCache::save_into`]): a seat's context leaves by
+    /// a device copy and comes back by reference, with no wait for the device on the engine thread
+    /// ([`draft_swap_device`]). Else on the host, through a download and an upload.
+    pub(crate) device_swap: bool,
+    /// Device rings no saved context holds, for the next [`Self::evict`]: a ring a restore put
+    /// out of its seat, or a dropped context's, kept while they and `saved` fit `swap_bytes`.
+    rings: Vec<Buffer>,
+    /// Contexts saved so far: `saved`'s order.
+    saves: u64,
+}
+
+/// A session's draft context off its seat ([`Draft::saved`]): its cache's positions and context
+/// rows, the tokens at those positions, and its place in the order of saves.
+struct Saved {
+    ctx: DraftContext,
+    held: Vec<u32>,
+    at: u64,
+}
+
+/// Saves after which a context no turn took back counts as its session's last ([`Draft::evict`]):
+/// four times the most seats, so a session of a load cycling through 32 conversations still finds
+/// its own.
+const STALE_SAVES: u64 = 4 * DRAFT_SEATS as u64;
+
+/// LARCH_DRAFT_KV_Q8=1: a DFlash drafter's caches keep K and V in q8_0 pages where the target's
+/// pool does (`target`, which [`crate::engine::kv_dtype`] probed: a Mac's serve and app by
+/// default), else f16 as before. On q36's drafter (6 layers, 8 KV heads of 128) a seat's
+/// 2,112-position ring takes 27.6 MB in place of 51.9, so 8 seats free 195 MB for the KV pool,
+/// which held 496 blocks beside them at 16 conversations (11 Dec). The draft attends over the
+/// pages as the target's attention does over q8_0 ones; only its guesses can change, never what a
+/// check keeps. On by default on a Mac ([`crate::MAC`]; LARCH_DRAFT_KV_Q8=0 keeps f16): on the
+/// 24 GB M5 (q36, 11 Dec, DM1) its checks kept as many guesses a row (0.5494 against 0.5486 at 6
+/// seats) for 1.1 to 1.5 ms more drafter time a check step, and with f16 rings 8 seats at 16
+/// conversations kept 1,418 KV blocks and ran 154.36 tok/s against 6 seats without either (146.64).
+/// Elsewhere off until a run there measures it.
+pub(crate) fn draft_kv(target: DType) -> DType {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on =
+        *ON.get_or_init(|| std::env::var("LARCH_DRAFT_KV_Q8").map_or(crate::MAC, |v| v != "0"));
+    match target {
+        DType::Q8_0 if on => DType::Q8_0,
+        _ => DType::F16,
+    }
+}
+
+/// LARCH_DRAFT_SWAP_MIB: the MiB of host memory a load's drafter keeps of the draft contexts of
+/// sessions whose parked seat another chat took ([`Draft::saved`]); 0 keeps none, so such a
+/// session's later turns guess with the scheduler's drafter, as before. Default 384: the twelve
+/// parked sessions of 16 conversations on four seats, at 25 MiB a context (a d-2048 drafter's
+/// 2,048-position window and its context rows past it, [`larch_model::DraftShape::context_bytes`];
+/// 12.5 MiB with LARCH_DRAFT_RING_F16=1, so the same MiB keep twice the sessions).
+/// With every session's turn able to take a seat, at 16 conversations each turn after the first
+/// guesses with its drafter, not only the 4 sessions that last took a free seat.
+// ponytail: host memory, not files; move them to the KV spill files if swap shows on a small Mac.
+/// LARCH_DRAFT_SWAP_DEVICE: saved draft contexts ([`Draft::saved`]) stay on the device where its
+/// memory is the host's (unified memory, or the CPU reference), within the same
+/// [`draft_swap_bytes`]; `0` keeps them on the host, as before. A discrete GPU keeps them on the
+/// host: its memory fit does not count them.
+pub(crate) fn draft_swap_device(dev: &Device) -> Result<bool, KError> {
+    if std::env::var("LARCH_DRAFT_SWAP_DEVICE").is_ok_and(|v| v == "0") {
+        return Ok(false);
+    }
+    let p = dev.props()?;
+    Ok(p.backend == larch_kernels::Backend::Cpu || p.flags & DeviceProps::CAP_UNIFIED != 0)
+}
+
+pub(crate) fn draft_swap_bytes() -> u64 {
+    static MIB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let mib = *MIB.get_or_init(|| {
+        (std::env::var("LARCH_DRAFT_SWAP_MIB").ok())
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(384)
+    });
+    mib << 20
+}
+
+/// One request's committed rows of a step, for [`Draft::observe`]: batch rows `rows`, from
+/// position `start`, of its tokens `seq` (the MTP block reads them). A draft tree's kept branch
+/// skips rows: row `rows[0] + t` holds the token at `start + t`, and the branch's rows go to the
+/// positions from `start` on. `untapped`: the step ran without the drafter's taps, so the request
+/// loses its seat.
+pub(crate) struct Fed<'a> {
+    pub(crate) id: u64,
+    pub(crate) session: u64,
+    pub(crate) start: usize,
+    pub(crate) rows: Vec<u32>,
+    pub(crate) seq: &'a [u32],
+    pub(crate) untapped: bool,
 }
 
 /// MTP guesses a check tries when no cap is asked: llama.cpp's `--draft-max` default.
@@ -221,9 +317,11 @@ impl Draft {
         max_context: u32,
         seats: usize,
     ) -> Result<Draft, KError> {
-        let caches = (0..seats)
-            .map(|_| d.cache(dev, s, max_context))
-            .collect::<Result<_, _>>()?;
+        // One store for every seat's cache, so a pass attends over all its asks' blocks at once.
+        let caches = match seats {
+            0 => Vec::new(),
+            n => d.caches(dev, s, max_context, n as u32)?,
+        };
         let k = d.target_layers().len();
         let taps = Buffer::alloc(dev, 4 * (k * rows * d_model as usize) as u64)?;
         let iota = Buffer::alloc(dev, 4 * rows as u64)?;
@@ -238,6 +336,11 @@ impl Draft {
             },
             seats: vec![Seat::Free; seats],
             held: vec![Vec::new(); seats],
+            saved: HashMap::new(),
+            swap_bytes: draft_swap_bytes(),
+            device_swap: draft_swap_device(dev)?,
+            rings: Vec::new(),
+            saves: 0,
         })
     }
 
@@ -255,6 +358,11 @@ impl Draft {
             kind: Kind::Mtp { d, caches },
             seats: vec![Seat::Free; seats],
             held: vec![Vec::new(); seats],
+            saved: HashMap::new(),
+            swap_bytes: 0,
+            device_swap: false,
+            rings: Vec::new(),
+            saves: 0,
         })
     }
 
@@ -320,47 +428,69 @@ impl Draft {
     }
 
     /// Request `id`'s seat, its cache cut back to `start`, the first position its step feeds; a
-    /// new seat at position 0, its session's parked one, or a free or parked seat holding the
-    /// request's first `start` tokens (`seq`, its tokens), else none.
-    fn sync(&mut self, id: u64, session: u64, start: u32, seq: &[u32]) -> Option<usize> {
-        let at = self.seat(id).or_else(|| {
-            let parked = (session != 0)
-                .then(|| {
-                    (self.seats.iter())
-                        .position(|s| matches!(*s, Seat::Parked { session: p, .. } if p == session))
-                })
-                .flatten();
-            let free = || {
-                let oldest = (self.seats.iter().enumerate())
-                    .filter_map(|(i, s)| match *s {
-                        Seat::Parked { at, .. } => Some((at, i)),
-                        _ => None,
-                    })
-                    .min();
-                (self.seats.iter().position(|s| *s == Seat::Free)).or(oldest.map(|o| o.1))
-            };
-            // A parked turn's positions are this session's prompt as far as the KV it reuses.
-            // ponytail: not checked token by token; a session whose history was edited just
-            // guesses worse (a guess never changes output).
-            // A session-less chat's next turn reuses its prompt's KV from the prefix cache, so
-            // it starts past 0 with no session: the seat whose tokens it continues takes it.
-            let prefix = &seq[..(start as usize).min(seq.len())];
-            let same = || {
-                (start > 0)
+    /// new seat at position 0, its session's parked one, a free or parked seat holding the
+    /// request's first `start` tokens (`seq`, its tokens), or its session's saved context put back
+    /// into a free or parked seat ([`Self::swap_in`]), else none. A seat parked by another session
+    /// that it takes keeps that session's context first ([`Self::evict`]).
+    fn sync(
+        &mut self,
+        s: &Stream,
+        id: u64,
+        session: u64,
+        start: u32,
+        seq: &[u32],
+    ) -> Result<Option<usize>, KError> {
+        let at = match self.seat(id) {
+            Some(i) => i,
+            None => {
+                let parked = (session != 0)
                     .then(|| {
-                        (0..self.seats.len()).find(|&i| {
-                            !matches!(self.seats[i], Seat::Live { .. })
-                                && self.held[i].starts_with(prefix)
-                        })
+                        (self.seats.iter()).position(
+                            |s| matches!(*s, Seat::Parked { session: p, .. } if p == session),
+                        )
                     })
-                    .flatten()
-            };
-            let i = parked
-                .or_else(same)
-                .or_else(|| (start == 0).then(free).flatten())?;
-            self.seats[i] = Seat::Live { id, session };
-            Some(i)
-        })?;
+                    .flatten();
+                // A parked turn's positions are this session's prompt as far as the KV it reuses.
+                // ponytail: not checked token by token; a session whose history was edited just
+                // guesses worse (a guess never changes output).
+                // A session-less chat's next turn reuses its prompt's KV from the prefix cache, so
+                // it starts past 0 with no session: the seat whose tokens it continues takes it.
+                let prefix = &seq[..(start as usize).min(seq.len())];
+                let same = || {
+                    (start > 0)
+                        .then(|| {
+                            (0..self.seats.len()).find(|&i| {
+                                !matches!(self.seats[i], Seat::Live { .. })
+                                    && self.held[i].starts_with(prefix)
+                            })
+                        })
+                        .flatten()
+                };
+                let taken = parked
+                    .or_else(same)
+                    .or_else(|| (start == 0).then(|| self.free()).flatten());
+                let i = match taken {
+                    Some(i) => {
+                        if !matches!(self.seats[i], Seat::Parked { session: p, .. } if p == session)
+                        {
+                            self.evict(s, i)?;
+                        }
+                        // A saved context of the session is older than the seat it takes.
+                        let ring = self.saved.remove(&session).and_then(|v| v.ctx.into_ring());
+                        if let Some(ring) = ring {
+                            Self::recycle(&mut self.rings, &self.saved, self.swap_bytes, ring);
+                        }
+                        i
+                    }
+                    None => match self.swap_in(s, session, prefix)? {
+                        Some(i) => i,
+                        None => return Ok(None),
+                    },
+                };
+                self.seats[i] = Seat::Live { id, session };
+                i
+            }
+        };
         // A cut a ring cannot keep empties it, so the check follows the cut.
         match &mut self.kind {
             Kind::Dflash { caches, .. } => caches[at].truncate(start),
@@ -370,44 +500,191 @@ impl Draft {
         self.held[at].truncate(len as usize);
         if len < start {
             self.seats[at] = Seat::Free;
-            return None;
+            return Ok(None);
         }
-        Some(at)
+        Ok(Some(at))
     }
 
-    /// Feeds request `id`'s committed rows of the step whose taps [`Self::taps`] described for
-    /// `n` rows: batch rows `rows`, from position `start`, of its tokens `seq` (the MTP block reads
-    /// them). A draft tree's kept branch skips rows: row `rows[0] + t` holds the token at
-    /// `start + t`, and the branch's rows go to the positions from `start` on. `untapped`: the
-    /// step ran without the drafter's taps, so the request loses its seat.
-    #[allow(clippy::too_many_arguments)]
+    /// A free seat, else the one parked longest.
+    fn free(&self) -> Option<usize> {
+        let oldest = (self.seats.iter().enumerate())
+            .filter_map(|(i, s)| match *s {
+                Seat::Parked { at, .. } => Some((at, i)),
+                _ => None,
+            })
+            .min();
+        (self.seats.iter().position(|s| *s == Seat::Free)).or(oldest.map(|o| o.1))
+    }
+
+    /// Keeps the context of the session parked in seat `i`, which another chat is taking, in
+    /// [`Self::saved`]: its next turn puts it back ([`Self::swap_in`]). Past [`Self::swap_bytes`]
+    /// the contexts no turn took back within [`STALE_SAVES`] saves go first (their sessions ended),
+    /// and then this one is not kept: dropping the oldest instead would drop, of chats taking turns
+    /// in a cycle longer than the budget holds, each context just before its turn. Nothing for a
+    /// free or live seat or a drafter without a ring.
+    fn evict(&mut self, s: &Stream, i: usize) -> Result<(), KError> {
+        let (Seat::Parked { session, .. }, Kind::Dflash { caches, .. }) =
+            (self.seats[i], &self.kind)
+        else {
+            return Ok(());
+        };
+        let bytes = caches[i].context_bytes();
+        let used = |saved: &HashMap<u64, Saved>| saved.values().map(|v| v.ctx.bytes()).sum::<u64>();
+        if used(&self.saved) + bytes > self.swap_bytes {
+            let now = self.saves;
+            let stale: Vec<u64> = (self.saved.iter())
+                .filter(|(_, v)| v.at + STALE_SAVES < now)
+                .map(|(k, _)| *k)
+                .collect();
+            for k in stale {
+                if let Some(ring) = self.saved.remove(&k).and_then(|v| v.ctx.into_ring()) {
+                    Self::recycle(&mut self.rings, &self.saved, self.swap_bytes, ring);
+                }
+            }
+        }
+        if bytes == 0 || used(&self.saved) + bytes > self.swap_bytes {
+            return Ok(());
+        }
+        let t0 = std::time::Instant::now();
+        let ctx = match self.device_swap {
+            true => {
+                let ring = match self.rings.pop() {
+                    Some(r) => r,
+                    None => Buffer::alloc(s.device(), bytes)?,
+                };
+                match caches[i].save_into(s, ring)? {
+                    Ok(ctx) => Some(ctx),
+                    Err(ring) => {
+                        self.rings.push(ring);
+                        None
+                    }
+                }
+            }
+            false => caches[i].save(s)?,
+        };
+        let Some(ctx) = ctx else {
+            return Ok(());
+        };
+        self.saves += 1;
+        let held = self.held[i].clone();
+        let at = self.saves;
+        self.saved.insert(session, Saved { ctx, held, at });
+        if crate::engine::verify_time_on() {
+            eprintln!("larch_draft_swap,out,{},{bytes}", t0.elapsed().as_micros());
+        }
+        Ok(())
+    }
+
+    /// Session `session`'s saved context ([`Self::evict`]) put back into a free seat or the one
+    /// parked longest (whose session's context [`Self::evict`] keeps), where it holds the turn's
+    /// first tokens `prefix`; its K and V rebuild at the seat's next observe
+    /// ([`DraftCache::restore`]). None without one, or with every seat live (it stays saved).
+    fn swap_in(
+        &mut self,
+        s: &Stream,
+        session: u64,
+        prefix: &[u32],
+    ) -> Result<Option<usize>, KError> {
+        if session == 0 {
+            return Ok(None);
+        }
+        let Some(saved) = self.saved.remove(&session) else {
+            return Ok(None);
+        };
+        // A history edited before where the turn starts: its context no longer leads to it.
+        if !saved.held.starts_with(prefix) {
+            if let Some(ring) = saved.ctx.into_ring() {
+                Self::recycle(&mut self.rings, &self.saved, self.swap_bytes, ring);
+            }
+            return Ok(None);
+        }
+        let Some(i) = self.free() else {
+            self.saved.insert(session, saved);
+            return Ok(None);
+        };
+        let t0 = std::time::Instant::now();
+        self.evict(s, i)?;
+        let Kind::Dflash { caches, .. } = &mut self.kind else {
+            return Ok(None);
+        };
+        let bytes = saved.ctx.bytes();
+        if let Some(ring) = caches[i].restore(s, saved.ctx)? {
+            Self::recycle(&mut self.rings, &self.saved, self.swap_bytes, ring);
+        }
+        self.held[i] = saved.held;
+        if crate::engine::verify_time_on() {
+            eprintln!("larch_draft_swap,in,{},{bytes}", t0.elapsed().as_micros());
+        }
+        Ok(Some(i))
+    }
+
+    /// A device ring no saved context holds (a dropped context's, or one a restore put out of its
+    /// seat): kept for the next [`Self::evict`] while it, `rings` and `saved` fit `swap_bytes`,
+    /// else freed.
+    fn recycle(
+        rings: &mut Vec<Buffer>,
+        saved: &HashMap<u64, Saved>,
+        swap_bytes: u64,
+        ring: Buffer,
+    ) {
+        let held = (saved.values().map(|v| v.ctx.bytes()))
+            .chain(rings.iter().map(Buffer::bytes))
+            .sum::<u64>();
+        if held + ring.bytes() <= swap_bytes {
+            rings.push(ring);
+        }
+    }
+
+    /// Feeds each request of `fed` its committed rows of the step whose taps [`Self::taps`]
+    /// described for `n` rows (see [`Fed`]). A DFlash drafter takes every seat's rows in one pass
+    /// ([`DflashDrafter::observe_caches`]), so its projections read their weights once for all the
+    /// step's requests, not once a request.
     pub(crate) fn observe(
         &mut self,
         s: &Stream,
         model: &dyn Model,
-        id: u64,
-        session: u64,
-        start: usize,
         n: usize,
-        rows: &[u32],
-        seq: &[u32],
-        untapped: bool,
+        fed: &[Fed<'_>],
     ) -> Result<(), KError> {
-        if untapped {
-            if let Some(i) = self.seat(id) {
-                self.seats[i] = Seat::Free;
-                self.held[i].clear();
+        // Each request's seat, its rows and their tokens, in order; a seat a second time (one
+        // request's rows twice in a step) runs the seats before it first.
+        let mut seated: Vec<(usize, &[u32], Vec<u32>)> = Vec::with_capacity(fed.len());
+        for f in fed {
+            if f.untapped {
+                if let Some(i) = self.seat(f.id) {
+                    self.seats[i] = Seat::Free;
+                    self.held[i].clear();
+                }
+                continue;
             }
+            if seated.iter().any(|&(i, ..)| Some(i) == self.seat(f.id)) {
+                self.feed(s, model, n, &seated)?;
+                seated.clear();
+            }
+            let Some(i) = self.sync(s, f.id, f.session, f.start as u32, f.seq)? else {
+                continue;
+            };
+            let first = f.rows.first().copied().unwrap_or(0);
+            let tokens: Vec<u32> = (f.rows.iter())
+                .map(|&r| f.seq[f.start + (r - first) as usize])
+                .collect();
+            self.held[i].extend_from_slice(&tokens);
+            seated.push((i, &f.rows, tokens));
+        }
+        self.feed(s, model, n, &seated)
+    }
+
+    /// Runs [`Self::observe`]'s seats: each `(seat, rows, tokens)` into its seat's cache.
+    fn feed(
+        &mut self,
+        s: &Stream,
+        model: &dyn Model,
+        n: usize,
+        seated: &[(usize, &[u32], Vec<u32>)],
+    ) -> Result<(), KError> {
+        if seated.is_empty() {
             return Ok(());
         }
-        let Some(i) = self.sync(id, session, start as u32, seq) else {
-            return Ok(());
-        };
-        let first = rows.first().copied().unwrap_or(0);
-        let tokens: Vec<u32> = (rows.iter())
-            .map(|&r| seq[start + (r - first) as usize])
-            .collect();
-        self.held[i].extend_from_slice(&tokens);
         match &mut self.kind {
             Kind::Dflash {
                 d,
@@ -418,17 +695,21 @@ impl Draft {
             } => {
                 let k = d.target_layers().len() as i64;
                 let taps = Tensor::new(taps, 0, DType::F32, &[k * n as i64, *d_model])?;
-                d.observe_rows(s, &mut caches[i], &taps, rows)
+                let parts: Vec<(usize, &[u32])> = seated.iter().map(|(i, r, _)| (*i, *r)).collect();
+                d.observe_caches(s, caches, &taps, &parts)
             }
             Kind::Mtp { d, caches } => {
                 let t = model.transformer().ok_or(KError::InvalidArg)?;
-                // The MTP block checks chains: its rows are consecutive.
-                let first = rows.first().copied().unwrap_or(0);
-                let range = first..first + rows.len() as u32;
-                if !range.clone().eq(rows.iter().copied()) {
-                    return Err(KError::InvalidArg);
+                for (i, rows, tokens) in seated {
+                    // The MTP block checks chains: its rows are consecutive.
+                    let first = rows.first().copied().unwrap_or(0);
+                    let range = first..first + rows.len() as u32;
+                    if !range.clone().eq(rows.iter().copied()) {
+                        return Err(KError::InvalidArg);
+                    }
+                    d.observe(t, s, &mut caches[*i], n, range, tokens)?;
                 }
-                d.observe(t, s, &mut caches[i], n, range, &tokens)
+                Ok(())
             }
         }
     }
@@ -443,6 +724,8 @@ impl Draft {
             if !gone(id) {
                 continue;
             }
+            // Its park is newer than a context of it saved before this turn took a seat.
+            self.saved.remove(&session);
             for s in &mut self.seats {
                 if matches!(*s, Seat::Parked { session: p, .. } if p == session && p != 0) {
                     *s = Seat::Free;
@@ -972,6 +1255,21 @@ pub(crate) fn chained(conf: &[f32], scale: f64, k: usize) -> f64 {
         .sum::<f64>()
 }
 
+/// LARCH_COST_SLOPE: a step's guessed rows are priced along the line through each measured
+/// bucket's mean rows and mean time ([`Costs::estimate`]), not at their bucket's mean, so a row
+/// added inside a bucket costs what the neighbouring buckets say a row costs, and a row past the
+/// last measured bucket what its last segment's slope says. On by default on a Mac
+/// (LARCH_COST_SLOPE=0 prices flat buckets): at 16 conversations on 8 seats with 7 guesses (24 GB
+/// M5, q36, 11 Dec, NX2) it ran 171.01 tok/s against 166.00 (+3.0%, ahead in both halves), its
+/// checks 23.2 to 23.7 rows against 21.6 to 22.0 at the same tokens kept a row (0.63 to 0.65), so
+/// about 1,220 check steps a run against 1,256. At 1 chat it ran 79.69 against 79.61 with flat
+/// buckets, both at 7 guesses, where a cap of 3 guesses ran 74.10. Elsewhere flat buckets stay
+/// until a run there weighs it.
+pub(crate) fn cost_slope() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARCH_COST_SLOPE").map_or(crate::MAC, |v| v != "0"))
+}
+
 /// Measured step time by (decode rows, guessed rows) bucket, an exponential average over the
 /// steps that run anyway: plain decode steps fill 0 guessed rows, check steps the rest. The 0
 /// column prices a plain step of this load as it runs, which on a guessing hybrid is eager at the
@@ -984,15 +1282,34 @@ pub(crate) fn chained(conf: &[f32], scale: f64, k: usize) -> f64 {
 pub(crate) struct Costs {
     /// (mean ns, samples).
     t: [[(f64, u32); BUCKETS]; BUCKETS],
+    /// The mean guessed rows of each bucket's samples, averaged as [`Costs::t`]'s ns: where on
+    /// the rows axis its time was measured ([`Costs::slope`]).
+    g: [[f64; BUCKETS]; BUCKETS],
+    /// Prices guessed rows along the measured buckets' line ([`cost_slope`]).
+    pub(crate) slope: bool,
     /// The draft model's passes before a step, by the sequences it drafted for: (mean ns,
     /// samples). Only [`Costs::buy`] prices them; [`Costs::pick`]'s check buckets hold them.
     d: [(f64, u32); BUCKETS],
+    /// The host's part of a step that prices checks (LARCH_PRICE_HOST, the engine's
+    /// `price_host`): its planning, preparation and reading of results, outside the device's time
+    /// and the draft model's passes (mean ns, samples). [`Costs::get`] adds it to every bucket, so
+    /// a step's price is its share of the wall, which the host's part takes whatever the step's
+    /// rows.
+    host: (f64, u32),
     /// Tests' fixed tables ignore the CPU's real step times.
     #[cfg(test)]
     frozen: bool,
 }
 
 impl Costs {
+    /// No measurement yet, pricing rows along the line where `slope` ([`cost_slope`]).
+    pub(crate) fn sloped(slope: bool) -> Costs {
+        Costs {
+            slope,
+            ..Costs::default()
+        }
+    }
+
     /// Records a step of `decode` decode rows (checked sequences included) and `guessed` guessed
     /// rows that took `ns`; 0 is no measurement.
     pub(crate) fn record(&mut self, decode: usize, guessed: usize, ns: u64) {
@@ -1003,10 +1320,13 @@ impl Costs {
         if ns == 0 {
             return;
         }
-        let (mean, n) = &mut self.t[bucket(decode)][bucket(guessed)];
+        let (b, c) = (bucket(decode), bucket(guessed));
+        let (mean, n) = &mut self.t[b][c];
         *n = n.saturating_add(1);
         // The first samples average evenly, so the first one does not linger.
-        *mean += (ns as f64 - *mean) * (1.0 / f64::from(*n)).max(COST_WEIGHT);
+        let w = (1.0 / f64::from(*n)).max(COST_WEIGHT);
+        *mean += (ns as f64 - *mean) * w;
+        self.g[b][c] += (guessed as f64 - self.g[b][c]) * w;
     }
 
     /// Records the draft model's passes for `seqs` sequences before a step, which took `ns`; 0
@@ -1022,6 +1342,25 @@ impl Costs {
         let (mean, n) = &mut self.d[bucket(seqs)];
         *n = n.saturating_add(1);
         *mean += (ns as f64 - *mean) * (1.0 / f64::from(*n)).max(COST_WEIGHT);
+    }
+
+    /// Records the host's part of a step that prices checks, `ns` ([`Costs::host`]).
+    pub(crate) fn record_host(&mut self, ns: u64) {
+        #[cfg(test)]
+        if self.frozen {
+            return;
+        }
+        let (mean, n) = &mut self.host;
+        *n = n.saturating_add(1);
+        *mean += (ns as f64 - *mean) * (1.0 / f64::from(*n)).max(COST_WEIGHT);
+    }
+
+    /// The host's part of a step ([`Costs::host`]) once measured, else 0.
+    fn host_ns(&self) -> f64 {
+        match self.host.1 >= MIN_SAMPLES {
+            true => self.host.0,
+            false => 0.0,
+        }
     }
 
     /// The draft model's passes for `seqs` sequences: their bucket's measured ns, else the
@@ -1096,7 +1435,13 @@ impl Costs {
                 .find(|&n| self.get(decode, guessed + n).is_none())
         {
             n
-        } else if let Some(ns) = self.get(decode, guessed) {
+        } else if let Some(ns) = self.get(decode, guessed).and_then(|ns| {
+            if self.slope {
+                self.estimate(decode, guessed)
+            } else {
+                Some(ns)
+            }
+        }) {
             let plain = self.get(decode, 0);
             let mut tokens = decode as f64 + gain;
             let (mut best, mut checking) = ((0, tokens / ns), 0);
@@ -1129,9 +1474,10 @@ impl Costs {
         k
     }
 
+    /// A bucket's measured ns with the host's part ([`Costs::host`]); None while unmeasured.
     fn get(&self, decode: usize, guessed: usize) -> Option<f64> {
         let (mean, n) = self.t[bucket(decode)][bucket(guessed)];
-        (n >= MIN_SAMPLES).then_some(mean)
+        (n >= MIN_SAMPLES).then(|| mean + self.host_ns())
     }
 
     /// [`Costs::get`], else for an unmeasured bucket between two measured ones of the same decode
@@ -1139,6 +1485,9 @@ impl Costs {
     // A bucket stands at its top row count (0, 1, 2, 4, 8, 16, 32, 64), as `fixed` prices it: a check
     // at the drafter's cap sits at or near its bucket's top (7 guesses read as 8).
     fn estimate(&self, decode: usize, guessed: usize) -> Option<f64> {
+        if self.slope {
+            return self.along(decode, guessed);
+        }
         if let Some(ns) = self.get(decode, guessed) {
             return Some(ns);
         }
@@ -1149,7 +1498,36 @@ impl Costs {
         let hi = (g + 1..BUCKETS).find(|&b| row[b].1 >= MIN_SAMPLES)?;
         let (x0, x1) = (top(lo), top(hi));
         let f = (guessed as f64 - x0) / (x1 - x0);
-        Some(row[lo].0 + (row[hi].0 - row[lo].0) * f)
+        Some(row[lo].0 + (row[hi].0 - row[lo].0) * f + self.host_ns())
+    }
+
+    /// [`Costs::estimate`] under [`Costs::slope`]: the ns at `guessed` rows on the line through the
+    /// measured buckets of `decode`'s row, each at its samples' mean rows ([`Costs::g`]); past
+    /// the last, its last segment's slope (never falling), and below the first, the first's ns.
+    /// None while no bucket of the row is measured.
+    fn along(&self, decode: usize, guessed: usize) -> Option<f64> {
+        let b = bucket(decode);
+        let pts: Vec<(f64, f64)> = (0..BUCKETS)
+            .filter(|&c| self.t[b][c].1 >= MIN_SAMPLES)
+            .map(|c| (self.g[b][c], self.t[b][c].0))
+            .collect();
+        let x = guessed as f64;
+        let ns = match pts.as_slice() {
+            [] => return None,
+            [(_, y)] => *y,
+            [(x0, y0), ..] if x <= *x0 => *y0,
+            _ => {
+                // The segment that holds x, else the last one, extended.
+                let i = (1..pts.len())
+                    .find(|&i| x <= pts[i].0)
+                    .unwrap_or(pts.len() - 1);
+                let ((x0, y0), (x1, y1)) = (pts[i - 1], pts[i]);
+                let slope = if x1 > x0 { (y1 - y0) / (x1 - x0) } else { 0.0 };
+                let slope = if x > x1 { slope.max(0.0) } else { slope };
+                y0 + slope * (x - x0)
+            }
+        };
+        Some(ns + self.host_ns())
     }
 
     /// The guesses, up to `max`, for one sequence of a step of `decode` decoding sequences beside
@@ -1230,6 +1608,7 @@ impl Costs {
         for (d, row) in c.t.iter_mut().enumerate() {
             for (g, cell) in row.iter_mut().enumerate() {
                 *cell = (ns(top(d), top(g)), MIN_SAMPLES);
+                c.g[d][g] = top(g) as f64;
             }
         }
         c
@@ -1530,6 +1909,60 @@ mod tests {
         assert_eq!((c.draft_ns(4), c.draft_ns(8)), (5.0, 10.0));
     }
 
+    /// 8 chats' measured steps: plain 50, 20 guessed rows 60 and 40 rows 80 (ns).
+    fn eight_chats_measured(slope: bool) -> Costs {
+        let mut c = Costs {
+            slope,
+            ..Costs::default()
+        };
+        for _ in 0..MIN_SAMPLES {
+            c.record(8, 0, 50);
+            c.record(8, 20, 60);
+            c.record(8, 40, 80);
+        }
+        c
+    }
+
+    /// Under [`Costs::slope`] a step's rows are priced on the line through the buckets' mean rows:
+    /// between two measured buckets by their segment, past the last by its slope; flat buckets
+    /// price every row count in a bucket alike.
+    #[test]
+    fn sloped_costs_price_rows_inside_a_bucket() {
+        let (flat, slope) = (eight_chats_measured(false), eight_chats_measured(true));
+        assert_eq!(flat.estimate(8, 24), Some(60.0));
+        assert_eq!(flat.estimate(8, 56), Some(80.0));
+        assert_eq!(slope.estimate(8, 20), Some(60.0));
+        assert_eq!(slope.estimate(8, 24), Some(64.0));
+        assert_eq!(slope.estimate(8, 56), Some(96.0));
+        assert_eq!(slope.estimate(8, 10), Some(55.0));
+        assert_eq!(slope.estimate(8, 0), Some(50.0));
+        // Unmeasured decode rows stay unpriced.
+        assert_eq!(slope.estimate(2, 4), None);
+    }
+
+    /// With flat buckets the pool fills a bucket to its top, as its rows look free there; priced
+    /// along the line it stops where a row's chance stops paying for its time.
+    #[test]
+    fn sloped_costs_buy_fewer_rows_at_eight_chats() {
+        let rows = Budget {
+            rows: 56,
+            seqs: 8,
+            drafts: false,
+        };
+        let buy = |c: &Costs| -> usize {
+            let k = c.buy(8, 0, 0.0, &mut chains(&[0.6; 8], 7), 8, rows, false);
+            k.iter().sum()
+        };
+        let (flat, slope) = (
+            buy(&eight_chats_measured(false)),
+            buy(&eight_chats_measured(true)),
+        );
+        // Flat: the 17-32 bucket's top, every row in it at 20 rows' price.
+        assert_eq!(flat, 32);
+        // Sloped: 20 rows, 16.54 tokens in 60 ns, where 32 give 18.44 in 72.
+        assert_eq!(slope, 20);
+    }
+
     /// Beside another decoding sequence, checks stretch a step at most [`STEP_CAP`] times a plain
     /// one; alone, the sequence's own pick stands.
     #[test]
@@ -1558,5 +1991,25 @@ mod tests {
         c.t[bucket(1)][bucket(2)] = (40e6, MIN_SAMPLES);
         assert_eq!(c.estimate(1, 2), Some(40e6));
         assert_eq!(c.estimate(1, 9), None);
+    }
+
+    /// The host's part of a step prices every bucket once measured: a step that also waits 10 ms
+    /// on the host makes a guess row's 4 ms a smaller share of the wall, so a check of 4 pays
+    /// where only 2 did on the device's time alone.
+    #[test]
+    fn the_host_part_prices_every_step() {
+        let mut c = Costs::fixed(|_, g| 20e6 + 4e6 * g as f64);
+        assert_eq!(c.pick(1, 0, 0.0, 0.7, 8, false), 2);
+        c.host = (10e6, MIN_SAMPLES);
+        assert_eq!(c.pick(1, 0, 0.0, 0.7, 8, false), 4);
+        assert_eq!(c.estimate(1, 3), Some(46e6));
+        // Recorded as the buckets are; nothing until MIN_SAMPLES steps.
+        let mut c = Costs::default();
+        for _ in 1..MIN_SAMPLES {
+            c.record_host(10_000_000);
+        }
+        assert_eq!(c.host_ns(), 0.0);
+        c.record_host(10_000_000);
+        assert_eq!(c.host_ns(), 10e6);
     }
 }

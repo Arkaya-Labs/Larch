@@ -258,7 +258,7 @@ larch_status softmax(larch_stream*, const larch_tensor*, float, uint32_t, const 
 larch_status softmax_backward(larch_stream*, const larch_tensor*, const larch_tensor*, float, const larch_tensor*);
 larch_status add(larch_stream*, const larch_tensor*, const larch_tensor*, const larch_tensor*);
 larch_status draft_conv(larch_stream*, const larch_tensor*, const larch_tensor*, const larch_tensor*, uint32_t,
-                         const larch_tensor*);
+                         uint32_t, const larch_tensor*);
 larch_status kv_write(larch_stream*, const larch_tensor*, const larch_tensor*, const larch_tensor*,
                        const larch_kv_pool*);
 larch_status qk_norm(larch_stream*, const larch_tensor*, const larch_tensor*, float);

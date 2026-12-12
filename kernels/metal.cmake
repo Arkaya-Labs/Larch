@@ -55,25 +55,36 @@ set(mpp_target ${CMAKE_OSX_DEPLOYMENT_TARGET})
 if(mpp_target VERSION_LESS 26.4)
   set(mpp_target 26.4)
 endif()
+# planes_staged.metal's math mode: safe, as every kernel's, unless an A/B build sets relaxed or fast (Splash compiles
+# its expert passes and prompt tiles without the flag, in the compiler's default mode). Its kernels compare no -inf and
+# test no NaN, but only safe has passed the op tables and the llama.cpp parity check.
+set(LARCH_METAL_MPP_MATH safe CACHE STRING "planes_staged.metal's -fmetal-math-mode: safe, relaxed or fast")
+set_property(CACHE LARCH_METAL_MPP_MATH PROPERTY STRINGS safe relaxed fast)
+if(NOT LARCH_METAL_MPP_MATH MATCHES "^(safe|relaxed|fast)$")
+  message(FATAL_ERROR "LARCH_METAL_MPP_MATH must be safe, relaxed or fast, not ${LARCH_METAL_MPP_MATH}")
+endif()
 file(GLOB_RECURSE METAL_HDR CONFIGURE_DEPENDS ${CMAKE_CURRENT_LIST_DIR}/src/metal/*.h)  # with the vendored mlx/
 set(metal_dir "${CMAKE_CURRENT_BINARY_DIR}/metal")
 set(air_files "")
 foreach(src IN LISTS METAL_SRC METAL_NAX_SRC METAL_MPP_SRC)
   get_filename_component(name "${src}" NAME_WE)
   set(target ${CMAKE_OSX_DEPLOYMENT_TARGET})
+  set(math safe)
   if(src STREQUAL METAL_NAX_SRC)
     set(target ${nax_target})
   elseif(src STREQUAL METAL_MPP_SRC)
     set(target ${mpp_target})
+    set(math ${LARCH_METAL_MPP_MATH})
   endif()
   set(air "${metal_dir}/${name}.air")
   add_custom_command(OUTPUT "${air}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${metal_dir}"
     # safe math: the kernels compare and exp -inf (attention, top-k), which fast math assumes away.
-    # ponytail: safe for every kernel. relaxed keeps -inf, but its x / repeat_penalty is 1 ulp off where the
-    # op table wants bitwise; measure relaxed (with precise::divide there) for mmvq and gemm in the perf loop.
+    # ponytail: safe for every kernel but an A/B build's planes_staged.metal (LARCH_METAL_MPP_MATH). relaxed keeps
+    # -inf, but its x / repeat_penalty is 1 ulp off where the op table wants bitwise; measure relaxed (with
+    # precise::divide there) for mmvq and gemm in the perf loop.
     COMMAND xcrun -sdk macosx metal -O3 -std=metal4.0 -mtargetos=macos${target} -Wall -Werror
-            -fmetal-math-mode=safe -I "${CMAKE_CURRENT_LIST_DIR}/src/metal" -c "${src}" -o "${air}"
+            -fmetal-math-mode=${math} -I "${CMAKE_CURRENT_LIST_DIR}/src/metal" -c "${src}" -o "${air}"
     DEPENDS "${src}" ${METAL_HDR} VERBATIM)
   if(NOT src STREQUAL METAL_NAX_SRC AND NOT src STREQUAL METAL_MPP_SRC)
     list(APPEND air_files "${air}")
@@ -162,6 +173,35 @@ if(LARCH_BUILD_TESTS)
       endforeach()
     endforeach()
   endforeach()
+  # The staged gate/up reading x's rows in place (LARCH_METAL_MOE_IN_PLACE, metal_perf pl-id --in-place 1), its
+  # activation byte-equal to the gathered pass's: 5 rows on 8-row tiles over 4 experts (staged tiles of 3 and 4
+  # routes), 12 rows on the m16 passes over 32 experts (staged tiles of 3) and over 48 (column tiles of 2). Each shape
+  # averages fewer than MOE_GROUP_PAIRS (4) routes an expert, where pl-id's reference, today's fused_moe_gate_up, runs
+  # (at 4 or more it refuses the call: "not one per-pair format").
+  foreach(shape "4;5;3;8" "32;12;8;16" "48;12;8;16")
+    list(GET shape 0 experts)
+    list(GET shape 1 rows)
+    list(GET shape 2 slots)
+    list(GET shape 3 tile)
+    set(name metal_planes_moe_in_place_e${experts}_r${rows})
+    add_test(NAME ${name} COMMAND "${CMAKE_COMMAND}" -E env "MTL_DEBUG_LAYER=1" "MTL_SHADER_VALIDATION=1"
+      "$<TARGET_FILE:metal_perf>" pl-id --device 0 --path planes --gate q3_k --down q4_k --experts ${experts} --rows
+      ${rows} --slots ${slots} --pool 0 --n 256 --k 512 --iterations 1 --tile ${tile} --in-place 1)
+    set_tests_properties(${name} PROPERTIES SKIP_RETURN_CODE 77)
+  endforeach()
+  # The staged passes on grids of their live tiles alone (metal_perf pl-id --exact 1, LARCH_METAL_MOE_EXACT_GRID's
+  # launch), against the same references: staged tiles of 3 and 4 routes over 4 experts (at most 4 tiles of a 15-tile
+  # grid), and 48 experts' staged and column tiles at 16 rows (about 48 of a 128-tile grid).
+  foreach(shape "4;5;3" "48;16;8")
+    list(GET shape 0 experts)
+    list(GET shape 1 rows)
+    list(GET shape 2 slots)
+    set(name metal_planes_moe_exact_e${experts})
+    add_test(NAME ${name} COMMAND "${CMAKE_COMMAND}" -E env "MTL_DEBUG_LAYER=1" "MTL_SHADER_VALIDATION=1"
+      "$<TARGET_FILE:metal_perf>" pl-id --device 0 --path planes --gate q3_k --down q4_k --experts ${experts} --rows
+      ${rows} --slots ${slots} --pool 0 --n 256 --k 512 --iterations 1 --exact 1)
+    set_tests_properties(${name} PROPERTIES SKIP_RETURN_CODE 77)
+  endforeach()
   # ops on the plain 64 x 32 Q3_K expert tile, which the default's register-prefetch tile replaces.
   add_test(NAME ops_moe_plain_tile COMMAND "${CMAKE_COMMAND}" -E env "LARCH_METAL_MOE_PREFETCH=0" "$<TARGET_FILE:ops>")
   # ops with Splash's staged expert passes from 2 rows (LARCH_METAL_MOE_STAGED_ROWS, default 0): mmvq_id's 7-row
@@ -173,6 +213,14 @@ if(LARCH_BUILD_TESTS)
   add_test(NAME metal_planes_moe_ops COMMAND "${CMAKE_COMMAND}" -E env "LARCH_METAL_EXPERT_PLANES=1" "MTL_DEBUG_LAYER=1"
     "MTL_SHADER_VALIDATION=1" "$<TARGET_FILE:planes_moe>")
   set_tests_properties(metal_planes_moe_ops PROPERTIES SKIP_RETURN_CODE 77)
+  # planes_dense (LARCH_METAL_DENSE_PLANES's dense projections against the CPU reference) under the same layers.
+  add_test(NAME metal_planes_dense_ops COMMAND "${CMAKE_COMMAND}" -E env "LARCH_METAL_DENSE_PLANES=1" "MTL_DEBUG_LAYER=1"
+    "MTL_SHADER_VALIDATION=1" "$<TARGET_FILE:planes_dense>")
+  set_tests_properties(metal_planes_dense_ops PROPERTIES SKIP_RETURN_CODE 77)
+  # planes_dense on the live-row prefill tile (LARCH_METAL_PF_WHOLE=0, the A/B path), which also takes 17 rows.
+  add_test(NAME metal_planes_dense_live COMMAND "${CMAKE_COMMAND}" -E env "LARCH_METAL_DENSE_PLANES=1"
+    "LARCH_METAL_PF_WHOLE=0" "MTL_DEBUG_LAYER=1" "MTL_SHADER_VALIDATION=1" "$<TARGET_FILE:planes_dense>")
+  set_tests_properties(metal_planes_dense_live PROPERTIES SKIP_RETURN_CODE 77)
   # planes_moe on LARCH_METAL_PL_TILE_ROWS's forced tiles: 8 rows at every call (the rule before) and 64 (an M5 Pro's
   # long prompt chunks', which the rule picks nowhere else). Its default run takes 32-row tiles at 8 and 200 rows (16
   # experts) and 16 at 16 rows.
@@ -181,6 +229,24 @@ if(LARCH_BUILD_TESTS)
       "LARCH_METAL_PL_TILE_ROWS=${tile_rows}" "$<TARGET_FILE:planes_moe>")
     set_tests_properties(metal_planes_moe_tile${tile_rows} PROPERTIES SKIP_RETURN_CODE 77)
   endforeach()
+  # planes_moe with the staged passes launched from the grids their grouping writes (LARCH_METAL_MOE_EXACT_GRID:
+  # indirect dispatches over the live tiles, the shared expert's tiles first), alone and with the in-place gate/up
+  # (LARCH_METAL_MOE_IN_PLACE), under the API and shader validation layers, which fault an out-of-bounds read.
+  foreach(mode "exact;0" "exact_in_place;1")
+    list(GET mode 0 tag)
+    list(GET mode 1 in_place)
+    add_test(NAME metal_planes_moe_ops_${tag} COMMAND "${CMAKE_COMMAND}" -E env "LARCH_METAL_EXPERT_PLANES=1"
+      "LARCH_METAL_MOE_EXACT_GRID=1" "LARCH_METAL_MOE_IN_PLACE=${in_place}" "MTL_DEBUG_LAYER=1"
+      "MTL_SHADER_VALIDATION=1" "$<TARGET_FILE:planes_moe>")
+    set_tests_properties(metal_planes_moe_ops_${tag} PROPERTIES SKIP_RETURN_CODE 77)
+  endforeach()
+  # ops on Splash's prefill tile (LARCH_METAL_PREFILL_TILE, off by default) under shader validation.
+  add_test(NAME ops_splash_prefill COMMAND "${CMAKE_COMMAND}" -E env "LARCH_METAL_PREFILL_TILE=1"
+    "MTL_SHADER_VALIDATION=1" "$<TARGET_FILE:ops>")
+  # ops on vv_gdn_chunk (LARCH_METAL_GDN_SCAN=0; Splash's scan runs by default) and the row-parallel conv
+  # (LARCH_METAL_GDN_CONV_ROWS=1, off by default), under shader validation.
+  add_test(NAME ops_gdn_chunk COMMAND "${CMAKE_COMMAND}" -E env "LARCH_METAL_GDN_SCAN=0" "LARCH_METAL_GDN_CONV_ROWS=1"
+    "MTL_SHADER_VALIDATION=1" "$<TARGET_FILE:ops>")
 
   # Separate directory scopes deliberately retain the existing exact test name, so CI's Metal exclusion
   # continues to cover all four GPU comparisons while each forced process receives its real environment.
@@ -193,5 +259,16 @@ if(LARCH_BUILD_TESTS)
   unset(LARCH_METAL_SIMD_KERNELS_TEST_VALUE)
   set(LARCH_METAL_TENSOR_TEST_VALUE 1)
   add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/src/metal" "${CMAKE_CURRENT_BINARY_DIR}/metal-compare-tensor")
+  # The deferred dequant's gemm on Splash's prefill tile.
+  set(LARCH_METAL_SPLASH_PREFILL_TEST_VALUE 1)
+  add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/src/metal" "${CMAKE_CURRENT_BINARY_DIR}/metal-compare-splash-prefill")
+  unset(LARCH_METAL_SPLASH_PREFILL_TEST_VALUE)
+  # gdn's prefill cases on vv_gdn_chunk (LARCH_METAL_GDN_SCAN=0) and gdn_conv's on the row-parallel kernels
+  # (LARCH_METAL_GDN_CONV_ROWS=1); the other directories run the defaults, Splash's scan and vv_gdn_conv.
+  set(LARCH_METAL_GDN_SCAN_TEST_VALUE 0)
+  set(LARCH_METAL_GDN_CONV_ROWS_TEST_VALUE 1)
+  add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/src/metal" "${CMAKE_CURRENT_BINARY_DIR}/metal-compare-gdn-chunk")
+  unset(LARCH_METAL_GDN_CONV_ROWS_TEST_VALUE)
+  unset(LARCH_METAL_GDN_SCAN_TEST_VALUE)
   unset(LARCH_METAL_TENSOR_TEST_VALUE)
 endif()

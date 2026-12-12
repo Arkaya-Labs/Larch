@@ -175,6 +175,15 @@ static larch_status download(larch_stream*, const larch_buffer* b, uint64_t off,
   return LARCH_OK;
 }
 
+// ABI 17: the reference runs every op on return, so the copy is a memcpy (dispatch.cpp checked the ranges). Any
+// buffer with CPU memory is ours, host buffers included, as for every CPU op.
+static larch_status buffer_copy(larch_stream*, const larch_buffer* src, uint64_t src_off, larch_buffer* dst,
+                                uint64_t dst_off, uint64_t bytes) {
+  if (!ours(src) || !ours(dst)) return vv_fail(LARCH_ERR_INVALID_ARG, "buffer_copy: not CPU buffers");
+  if (bytes) std::memcpy(dst->host + dst_off, src->host + src_off, size_t(bytes));
+  return LARCH_OK;
+}
+
 // Its device, for the threads the fast CPU backend's ops may use.
 struct stream : larch_stream {
   const device* dev;
@@ -285,7 +294,7 @@ larch_status silu_mul_backward(larch_stream*, const larch_tensor*, const larch_t
 larch_status softmax(larch_stream*, const larch_tensor*, float, uint32_t, const larch_tensor*);
 larch_status softmax_backward(larch_stream*, const larch_tensor*, const larch_tensor*, float, const larch_tensor*);
 larch_status draft_conv(larch_stream*, const larch_tensor*, const larch_tensor*, const larch_tensor*, uint32_t,
-                         const larch_tensor*);
+                         uint32_t, const larch_tensor*);
 // qwen4.cpp
 larch_status hc_norm(larch_stream*, const larch_tensor*, const larch_tensor*, float, const larch_tensor*);
 larch_status silu(larch_stream*, const larch_tensor*, const larch_tensor*);
@@ -342,6 +351,15 @@ larch_status gdn_conv_tree(larch_stream*, const larch_tensor*, const larch_tenso
 larch_status gdn_tree(larch_stream*, const larch_tensor*, const larch_tensor*, const larch_tensor*,
                        const larch_tensor*, const larch_tensor*, float, const larch_gdn_state*, const larch_tensor*,
                        const larch_tensor*, const larch_tensor*, const larch_tensor*, const larch_tensor*);
+larch_status gdn_conv_tree_fold(larch_stream*, const larch_tensor*, const larch_tensor*, const larch_gdn_state*,
+                                 const larch_tensor*, const larch_tensor*, const larch_tensor*, const larch_tensor*,
+                                 const larch_tensor*, const larch_tensor*, const larch_tensor*, const larch_tensor*,
+                                 const larch_tensor*);
+larch_status gdn_tree_fold(larch_stream*, const larch_tensor*, const larch_tensor*, const larch_tensor*,
+                            const larch_tensor*, const larch_tensor*, float, const larch_gdn_state*,
+                            const larch_tensor*, const larch_tensor*, const larch_tensor*, const larch_tensor*,
+                            const larch_tensor*, const larch_tensor*, const larch_tensor*, const larch_tensor*,
+                            const larch_tensor*, const larch_tensor*);
 // ops.cpp
 larch_status kv_copy(larch_stream*, const larch_tensor*, const larch_tensor*, const larch_kv_pool*);
 
@@ -415,6 +433,7 @@ static constexpr vv_ops table = {
     .attn_full = cpu::attn_full,
     .rope_multi = cpu::rope_multi,
     .fused_moe_gate_up = cpu::fused_moe_gate_up,
+    .fused_moe_gate_up_shared = cpu::fused_moe_gate_up_shared,
     .fused_moe_down = cpu::fused_moe_down,
     .fused_moe_in = cpu::fused_moe_in,
     .fused_gdn_in = cpu::fused_gdn_in,
@@ -444,6 +463,9 @@ static constexpr vv_ops table = {
     .gdn_conv_tree = cpu::gdn_conv_tree,
     .gdn_tree = cpu::gdn_tree,
     .kv_copy = cpu::kv_copy,
+    .gdn_conv_tree_fold = cpu::gdn_conv_tree_fold,
+    .gdn_tree_fold = cpu::gdn_tree_fold,
+    .buffer_copy = cpu::buffer_copy,
 };
 // A table of its own, so handles know their device and the fast CPU backend (lane c1) can replace these
 // slots without touching the reference's.

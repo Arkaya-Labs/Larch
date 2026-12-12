@@ -330,6 +330,81 @@ kernel void mmvq_st(bytes_in w [[buffer(0)]], device half* x [[buffer(1)]], byte
   if (lane == 0) atomic_store_explicit(counters + tg.x, 0u, memory_order_relaxed);
 }
 
+/// Splash's prefill tile (gguf_linear.metal gguf_prefill_sums and gguf_staged_tile.h gguf_staged_steps at
+/// GGUF_PREFILL_SIMDGROUPS 4, GGUF_PREFILL_SIMDGROUP_ROWS 32, GGUF_TILE_COLUMNS 64, GGUF_PREFILL_STEP 64) as the gemm
+/// of a deferred dequant, vv_gemm_q's job, under LARCH_METAL_PREFILL_TILE: c = alpha x . w^T + beta c + bias, as
+/// vv_gemm_q. A threadgroup owns PF_M rows by PF_N columns of c. Every thread stages its share of w's PF_N columns,
+/// PF_K inputs a step, into one of two f16 stages, the threadgroup meets at one barrier a step, and each simdgroup
+/// runs its own PF_SG_ROWS-row matmul2d on the stage with x read in place. Each thread holds the next unit's quant
+/// bytes in registers while the unit is staged and multiplied (st_walk's prefetch). A simdgroup whose rows all lie
+/// past m stages and meets every barrier but runs no matmul, so a chunk costs its rows rounded up to PF_SG_ROWS.
+/// Thread t decodes item t % 4 of columns t / 4 and t / 4 + 32 (a ragged tile decodes column n - 1 for those past
+/// n, and stores none of them). w's weights stage with vv_gemm_q's rounding; only the order of the k sums differs.
+template <class F>
+kernel void gemm_pf(device half* a [[buffer(0)]], bytes_in w [[buffer(1)]], bytes_in bias [[buffer(2)]],
+                    device uchar* c [[buffer(3)]], constant mm_args& p [[buffer(4)]],
+                    uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                    ushort lane [[thread_index_in_simdgroup]]) {
+  constexpr int KS = PF_K, S = ST_UNIT / KS, G = KS / 32, NT = PF_SG * 32, T = PF_N * 4 / NT;
+  static_assert(PF_N * 4 == T * NT && PF_N / T == 32, "thread t: item t % 4 of columns t / 4 + 32 i");
+  threadgroup half stage[2 * PF_N * KS];
+  constexpr auto descriptor = matmul2d_descriptor(PF_SG_ROWS, PF_N, KS, false, true, false,
+                                                   matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<descriptor, execution_simdgroups<1>> op;
+  st_tg_t w0(stage, dextents<int, 2>(KS, PF_N), array<int, 2>({1, KS}));
+  st_tg_t w1(stage + PF_N * KS, dextents<int, 2>(KS, PF_N), array<int, 2>({1, KS}));
+  const uint m0 = (p.m_fast ? tg.x : tg.y) * PF_M + sg * PF_SG_ROWS, n0 = (p.m_fast ? tg.y : tg.x) * PF_N;
+  const bool owns = m0 < p.m;  // uniform per simdgroup
+  const int x_ld = int(p.a_rs / sizeof(half)), rows = owns ? int(p.m - m0) : 0;
+  device half* x = a + (owns ? ulong(m0) * ulong(x_ld) : 0);
+  auto acc = op.template get_destination_cooperative_tensor<st_dev_t, st_tg_t, float>();
+#pragma unroll
+  for (uint16_t i = 0; i < acc.get_capacity(); ++i)
+    if (acc.is_valid_element(i)) acc[i] = 0.0f;
+  const uint tid = uint(sg) * 32 + lane, j = tid % 4, units = p.k / ST_UNIT;
+  bytes_in rows_w[T];
+  typename F::item v[T];
+#pragma unroll
+  for (int t = 0; t < T; ++t) {
+    rows_w[t] = w + ulong(min(n0 + tid / 4 + 32 * t, p.n - 1)) * p.b_rs;
+    v[t] = F::load(rows_w[t], 0, j);
+  }
+  uint step = 0;
+  for (uint u = 0; u < units; ++u) {
+#pragma unroll
+    for (int s = 0; s < S; ++s, ++step) {
+      const uint buf = step & 1;
+      threadgroup half* st = stage + buf * (PF_N * KS);
+#pragma unroll
+      for (int t = 0; t < T; ++t) {
+#pragma unroll
+        for (int g = 0; g < G; ++g)
+          F::stage(v[t], u, j, uint(s * G + g), (threadgroup half4*)(st + (tid / 4 + 32 * t) * KS + g * 32 + 8 * j));
+      }
+      // One barrier a step: the other stage's last reader ran its matmul before this step's staging.
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (s == S - 1 && u + 1 < units) {
+#pragma unroll
+        for (int t = 0; t < T; ++t) v[t] = F::load(rows_w[t], u + 1, j);
+      }
+      if (owns) {
+        st_dev_t xt(x + u * ST_UNIT + uint(s * KS), dextents<int, 2>(KS, rows), array<int, 2>({1, x_ld}));
+        if (buf)
+          op.run(xt, w1, acc);
+        else
+          op.run(xt, w0, acc);
+      }
+    }
+  }
+  if (!owns) return;
+  st_each(acc, uint(rows), p.n, n0, [&](uint r, uint col, uint16_t i) {
+    float val = p.alpha * acc[i];
+    device uchar* row = c + ulong(m0 + r) * p.c_rs;
+    if (p.beta != 0.0f) val += p.beta * (p.c_f32 ? ((device float*)row)[col] : float(((device half*)row)[col]));
+    st_store(c, p, bias, m0 + r, col, val);
+  });
+}
+
 typedef decltype(mmvq_st<st_q8_0, 64, 1>) mmvq_st_t;
 #define ST(fmt, ks)                                                                                    \
   template [[host_name("vv_mmvq_st" #ks "_m8_" #fmt)]] kernel mmvq_st_t mmvq_st<st_##fmt, ks, 1>;   \
@@ -342,3 +417,11 @@ ST_FORMAT(q4_k)
 ST_FORMAT(q5_k)
 ST_FORMAT(q6_k)
 ST_FORMAT(q8_0)
+
+// The prefill tile: Q3_K to Q8_0, KS PF_K a step.
+#define PF(fmt) template [[host_name("vv_gemm_pf_" #fmt)]] kernel decltype(gemm_pf<st_##fmt>) gemm_pf<st_##fmt>;
+PF(q3_k)
+PF(q4_k)
+PF(q5_k)
+PF(q6_k)
+PF(q8_0)

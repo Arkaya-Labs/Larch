@@ -979,3 +979,23 @@ fn qsa_in_two_steps() {
     let odd = up(&dev, &s, &[3i32]);
     assert_eq!(call(&t(&odd, I32, &[1, 1])).err(), Some(KError::InvalidArg));
 }
+
+/// Stream::copy (larch.h ABI 17): bytes land at the target in stream order, a later upload over the
+/// source leaves the copy, and bad ranges, overlap and a read-only target are refused before the call.
+#[test]
+fn copy_moves_bytes_in_stream_order() {
+    let (dev, s) = cpu();
+    let a = up(&dev, &s, &(0u8..=255).collect::<Vec<u8>>());
+    let b = Buffer::alloc(&dev, 256).unwrap();
+    s.copy(&a, 16, &b, 0, 64).unwrap();
+    s.upload(&a, 16, &[0u8; 64]).unwrap();
+    s.copy(&a, 128, &a, 192, 32).unwrap();
+    let (mut got_b, mut got_a) = (vec![0u8; 64], vec![0u8; 32]);
+    s.download(&b, 0, &mut got_b).unwrap();
+    s.download(&a, 192, &mut got_a).unwrap();
+    assert_eq!(got_b, (16u8..80).collect::<Vec<u8>>());
+    assert_eq!(got_a, (128u8..160).collect::<Vec<u8>>());
+    assert!(matches!(s.copy(&a, 250, &b, 0, 8), Err(KError::InvalidArg)));
+    assert!(matches!(s.copy(&a, 0, &b, 250, 8), Err(KError::InvalidArg)));
+    assert!(matches!(s.copy(&a, 0, &a, 8, 16), Err(KError::InvalidArg)));
+}

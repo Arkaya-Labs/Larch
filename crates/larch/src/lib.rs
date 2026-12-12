@@ -73,6 +73,76 @@ fn spill_bytes(set: Option<std::ffi::OsString>, budget: impl FnOnce() -> usize) 
         })
 }
 
+/// Serve's and the app's KV pages on a Mac: q8_0 (8 bits a value and an f16 scale a 32, larch.h
+/// `larch_kv_pool`) where LARCH_KV_DTYPE does not choose (`f16` keeps 16-bit pages). The same
+/// memory holds about 1.9x the tokens, so a drafter seats more chats beside the context: on the
+/// 24 GB M5 (q36, 10 Dec) serve's plan kept 4 draft seats beside a 48,128-token context where f16
+/// kept 2 beside 38,912, and ran 16 conversations at 129.0 tok/s against 117.6 and 4 chats at
+/// 133.2 against 114.3, with llama.cpp parity, recall and replies as f16's. The engine loads f16
+/// pages where the backend or the model has none ([`LoadOptions::kv_dtype`]). Other systems keep
+/// f16: no other backend's q8_0 pages are measured.
+pub fn set_kv_dtype(opts: &mut LoadOptions) {
+    opts.kv_dtype = kv_dtype(std::env::var_os("LARCH_KV_DTYPE").is_some(), opts.kv_dtype);
+}
+
+/// The pages [`set_kv_dtype`] picks: `chosen` (LoadOptions::new's reading of LARCH_KV_DTYPE) where
+/// the variable is `set`, else q8_0 on a Mac.
+fn kv_dtype(set: bool, chosen: larch_kernels::DType) -> larch_kernels::DType {
+    if set || !cfg!(target_os = "macos") {
+        chosen
+    } else {
+        larch_kernels::DType::Q8_0
+    }
+}
+
+/// Where `opts` names no drafter (`drafter`, `drafter_auto`, LARCH_DRAFTER, LARCH_DRAFTER_AUTO), a
+/// DFlash drafter GGUF beside the model becomes its automatic drafter ([`LoadOptions::drafter_auto`]),
+/// so the load keeps it at the guessing chats memory allows (`larch_drafter_auto`) and loads
+/// without it where it would cost a host layer or a state slot. A candidate's file name holds
+/// "draft" or "dflash" (any case), its header is a DFlash drafter's, and it fits the model's width,
+/// vocabulary and layers; of several, the one sharing the longest name prefix with the model, then
+/// the first by name. LARCH_DRAFTER_BESIDE=0 looks for none. The drafter found, if any.
+pub fn set_drafter_beside(opts: &mut LoadOptions) -> Option<std::path::PathBuf> {
+    if opts.drafter.is_some()
+        || opts.drafter_auto.is_some()
+        || std::env::var("LARCH_DRAFTER_BESIDE").is_ok_and(|v| v == "0")
+    {
+        return None;
+    }
+    let found = drafter_beside(&opts.model)?;
+    opts.drafter_auto = Some(found.clone());
+    Some(found)
+}
+
+/// The drafter [`set_drafter_beside`] picks for the model at `model`, None where none fits.
+fn drafter_beside(model: &std::path::Path) -> Option<std::path::PathBuf> {
+    use larch_model::{DraftShape, ModelConfig, gguf::Gguf};
+    let file = std::fs::File::open(model).ok()?;
+    let len = file.metadata().ok()?.len();
+    let config =
+        ModelConfig::from_gguf(&Gguf::read(std::io::BufReader::new(file), len).ok()?).ok()?;
+    let name = |p: &std::path::Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase());
+    let stem = name(model)?;
+    let mut found: Vec<_> = std::fs::read_dir(model.parent()?)
+        .ok()?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.as_path() != model)
+        .filter_map(|p| Some((name(&p)?, p)))
+        .filter(|(n, _)| n.ends_with(".gguf") && (n.contains("draft") || n.contains("dflash")))
+        .filter(|(_, p)| DraftShape::read(p).is_ok_and(|d| d.fits(&config)))
+        .map(|(n, p)| {
+            let shared = n
+                .bytes()
+                .zip(stem.bytes())
+                .take_while(|(a, b)| a == b)
+                .count();
+            (std::cmp::Reverse(shared), n, p)
+        })
+        .collect();
+    found.sort();
+    found.into_iter().next().map(|(_, _, p)| p)
+}
+
 /// The budget [`set_kv_spill`] gives for `free` bytes free.
 fn spill_budget(free: u64) -> usize {
     let budget = (free.saturating_sub(10 << 30) / 4).min(32 << 30);
@@ -81,7 +151,34 @@ fn spill_budget(free: u64) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{spill_budget, spill_bytes};
+    use super::{drafter_beside, kv_dtype, spill_budget, spill_bytes};
+
+    /// A DFlash drafter beside the model is found by name and header, one sharing more of the
+    /// model's name first; another GGUF, a drafter of another width or a file without "draft" or
+    /// "dflash" in its name is not.
+    #[test]
+    fn a_drafter_beside_the_model_is_found() {
+        use larch_model::{Arch, tiny};
+        let dir = std::env::temp_dir().join(format!("larch-drafter-beside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let model = dir.join("q-model.gguf");
+        std::fs::write(&model, tiny::gguf(Arch::Qwen35, 3)).unwrap();
+        assert_eq!(drafter_beside(&model), None, "nothing beside it");
+        std::fs::write(dir.join("other-model.gguf"), tiny::gguf(Arch::Qwen35, 4)).unwrap();
+        std::fs::write(dir.join("not-a-drafter.gguf"), tiny::gguf(Arch::Qwen35, 5)).unwrap();
+        std::fs::write(dir.join("unnamed.gguf"), tiny::dflash_gguf(7)).unwrap();
+        assert_eq!(drafter_beside(&model), None, "no named drafter");
+        std::fs::write(dir.join("a-dflash.gguf"), tiny::dflash_gguf(7)).unwrap();
+        assert_eq!(drafter_beside(&model), Some(dir.join("a-dflash.gguf")));
+        std::fs::write(dir.join("q-model-DFlash.gguf"), tiny::dflash_gguf(8)).unwrap();
+        assert_eq!(
+            drafter_beside(&model),
+            Some(dir.join("q-model-DFlash.gguf")),
+            "longest prefix"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// The off switch fails closed: a value that is not a number turns spilling off.
     #[test]
@@ -92,6 +189,21 @@ mod tests {
         for off in ["off", "false", "0B", ""] {
             assert_eq!(set(off), 0, "{off}");
         }
+    }
+
+    /// LARCH_KV_DTYPE chooses where it is set; unset, serve and the app take q8_0 pages on a Mac
+    /// and keep the engine's f16 elsewhere.
+    #[test]
+    fn serve_takes_q8_0_kv_pages_on_a_mac() {
+        use larch_kernels::DType;
+        assert_eq!(kv_dtype(true, DType::F16), DType::F16);
+        assert_eq!(kv_dtype(true, DType::Q8_0), DType::Q8_0);
+        let unset = if cfg!(target_os = "macos") {
+            DType::Q8_0
+        } else {
+            DType::F16
+        };
+        assert_eq!(kv_dtype(false, DType::F16), unset);
     }
 
     #[test]

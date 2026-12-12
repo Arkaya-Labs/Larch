@@ -1,7 +1,8 @@
 // The fused entries (larch.h, ABI 4) against the sequence of ops each stands for, on the same device: the outputs
 // must be the same bytes, over rows 1, 2, 3, 4, 8, 16 and 32 (16 where the sequence holds an mmvq) and every weight
-// dtype the sequence's ops take. LARCH_TEST_DEVICE picks the device as in ops.cpp: unset, GPU 0 when there is one,
-// else the CPU reference; -2 is the CPU device. A GPU may answer a fused call UNSUPPORTED (larch.h) only where it
+// dtype the sequence's ops take; gdn_in again with qkv and z on planes weights (Splash's layout for the non-expert
+// weights) where the device runs them. LARCH_TEST_DEVICE picks the device as in ops.cpp: unset, GPU 0 when there is
+// one, else the CPU reference; -2 is the CPU device. A GPU may answer a fused call UNSUPPORTED (larch.h) only where it
 // cannot reproduce the sequence's bytes, so a refusal is counted and printed for a case the caller marks `may_refuse`
 // (CUDA's by-design refusals: gate and up of different dtypes or strides, more than 8 rows where a gemm is replaced,
 // an IQ quant as a dense projection: shared expert, gdn_in, proj_add)
@@ -290,6 +291,59 @@ static void moe_in(int shared, int64_t rows) {
   release();
 }
 
+// Entry 3 with the shared expert's gate input alone (ABI 16): rmsnorm, the router's gemm, moe_route and the gate
+// input's gemm.
+static void moe_in_gate_input(int64_t rows) {
+  const std::string name = "moe_in shared gate input alone rows " + std::to_string(rows);
+  const larch_tensor x = random(LARCH_F32, {rows, D}), nw = random(LARCH_F32, {D});
+  const larch_tensor router = random(LARCH_F16, {EXPERTS, D}), gi = random(LARCH_F16, {1, D});
+  const auto outs = [&] {
+    return std::vector<larch_tensor>{tensor(LARCH_F16, {rows, D}), tensor(LARCH_F32, {rows, EXPERTS}),
+                                      tensor(LARCH_I32, {rows, SLOTS}), tensor(LARCH_F32, {rows, SLOTS}),
+                                      tensor(LARCH_F16, {rows, 1})};
+  };
+  const std::vector<larch_tensor> want = outs(), got = outs();
+  larch_status us = larch_rmsnorm(st, &x, &nw, 1e-6f, &want[0]);
+  if (us == LARCH_OK) us = larch_gemm(st, &want[0], &router, nullptr, &want[1], 1, 0);
+  if (us == LARCH_OK) us = larch_moe_route(st, &want[1], 0, &want[2], &want[3]);
+  if (us == LARCH_OK) us = larch_gemm(st, &want[0], &gi, nullptr, &want[4], 1, 0);
+  const larch_status f = larch_fused_moe_in(st, &x, &nw, 1e-6f, &got[0], &router, &got[1], &got[2], &got[3], nullptr,
+                                            nullptr, nullptr, &gi, &got[4]);
+  const auto all = [&](const std::vector<larch_tensor>& t) { return concat({&t[0], &t[1], &t[2], &t[3], &t[4]}); };
+  judge(name, f, us, all(want), all(got), rows > 8);  // the router's gemm
+  release();
+}
+
+// ABI 16: entry 1, then the shared expert's gate and up of the same x and their silu_mul. A GPU may refuse it (larch.h)
+// or, on planes weights, compute the shared sums in the routed pass (planes_moe.cpp covers that within a bound); here,
+// on GGUF weights, a run must give the sequence's bytes.
+static void moe_gate_up_shared(larch_dtype t, larch_dtype shared, int64_t rows) {
+  const std::string name =
+      std::string("moe_gate_up_shared ") + DTYPE[t] + " shared " + DTYPE[shared] + " rows " + std::to_string(rows);
+  const larch_tensor gw = random(t, {EXPERTS * EF, D}), uw = random(t, {EXPERTS * EF, D});
+  const larch_tensor sgw = random(shared, {SF, D}), suw = random(shared, {SF, D});
+  const larch_tensor x = random(LARCH_F16, {rows, D}), id = ids(rows, SLOTS, EXPERTS);
+  const larch_tensor want = tensor(LARCH_F16, {rows, SLOTS, EF}), got = tensor(LARCH_F16, {rows, SLOTS, EF});
+  const larch_tensor want_s = tensor(LARCH_F16, {rows, SF}), got_s = tensor(LARCH_F16, {rows, SF});
+  const larch_tensor g = tensor(LARCH_F16, {rows, SF}), u = tensor(LARCH_F16, {rows, SF});
+  larch_status us = larch_fused_moe_gate_up(st, &gw, &uw, &x, &id, &want);
+  if (us == LARCH_ERR_UNSUPPORTED) {  // the routed pass's own sequence
+    const larch_tensor gs = tensor(LARCH_F16, {rows, SLOTS, EF}), ups = tensor(LARCH_F16, {rows, SLOTS, EF});
+    us = larch_mmvq_id(st, &gw, &x, &id, nullptr, nullptr, &gs);
+    if (us == LARCH_OK) us = larch_mmvq_id(st, &uw, &x, &id, nullptr, nullptr, &ups);
+    const larch_tensor g2 = {gs.buf, 0, LARCH_F16, 2, {rows * SLOTS, EF}, {EF, 1}},
+                        u2 = {ups.buf, 0, LARCH_F16, 2, {rows * SLOTS, EF}, {EF, 1}},
+                        w2 = {want.buf, 0, LARCH_F16, 2, {rows * SLOTS, EF}, {EF, 1}};
+    if (us == LARCH_OK) us = larch_silu_mul(st, &g2, &u2, &w2);
+  }
+  if (us == LARCH_OK) us = larch_mmvq(st, &sgw, &x, nullptr, &g);
+  if (us == LARCH_OK) us = larch_mmvq(st, &suw, &x, nullptr, &u);
+  if (us == LARCH_OK) us = larch_silu_mul(st, &g, &u, &want_s);
+  const larch_status f = larch_fused_moe_gate_up_shared(st, &gw, &uw, &x, &id, &got, &sgw, &suw, &got_s);
+  judge(name, f, us, concat({&want, &want_s}), concat({&got, &got_s}), true);
+  release();
+}
+
 // Entry 3 without its norm (ABI 6: x and norm_w NULL): h is the input, read and not written, then the router's gemm,
 // moe_route and (shared: a dtype) the shared expert's inputs, as the normed form runs them.
 static void moe_in_unnormed(int shared, int64_t rows) {
@@ -340,14 +394,42 @@ static void moe_in_unnormed(int shared, int64_t rows) {
   release();
 }
 
+// The planes dtype of GGUF format q (larch_planes_repack's layouts: Q3_K to Q6_K and Q8_0).
+static larch_dtype planes_of(larch_dtype q) {
+  switch (q) {
+    case LARCH_Q3_K: return LARCH_PL_Q3_K;
+    case LARCH_Q4_K: return LARCH_PL_Q4_K;
+    case LARCH_Q5_K: return LARCH_PL_Q5_K;
+    case LARCH_Q6_K: return LARCH_PL_Q6_K;
+    default: return LARCH_PL_Q8_0;
+  }
+}
+// A [rows, k] tensor of random valid q blocks repacked to q's planes dtype.
+static larch_tensor random_planes(larch_dtype q, int64_t rows, int64_t k) {
+  const bytes b = quant(q, rows, k, g);
+  bytes p(b.size());
+  if (larch_planes_repack(q, b.data(), p.data(), uint64_t(rows), uint64_t(k)) != LARCH_OK) {
+    std::fprintf(stderr, "larch_planes_repack of %s [%lld, %lld] failed\n", DTYPE[q], (long long)rows, (long long)k);
+    std::exit(1);
+  }
+  return tensor(planes_of(q), {rows, k}, p.data());
+}
+
 // Entry 4: rmsnorm, then qkv and z by mmvq and alpha and beta by mmvq (wq: alpha's dtype, beta's too unless f16) or
-// gemm (f16).
-static void gdn_in(larch_dtype wq, larch_dtype wa, int64_t rows) {
-  const std::string name = std::string("gdn_in ") + DTYPE[wq] + "/" + DTYPE[wa] + " rows " + std::to_string(rows);
+// gemm (f16). wz: z's dtype where it differs from qkv's (a backend that joins the projections in one kernel runs
+// each in its own format). planes: qkv and z on their formats' planes dtypes and alpha and beta f16 (wa) (Metal's
+// dense planes kernels: mmvq's matrix tile from 3 rows, which LARCH_METAL_MX_JOIN runs for both in one dispatch);
+// Metal may not refuse these.
+static void gdn_in(larch_dtype wq, larch_dtype wa, int64_t rows, int wz_or_same = -1, bool planes = false) {
+  const larch_dtype wzt = wz_or_same < 0 ? wq : larch_dtype(wz_or_same);
+  const std::string name = std::string(planes ? "gdn_in planes " : "gdn_in ") + DTYPE[wq] +
+                           (wzt != wq ? std::string(", z ") + DTYPE[wzt] : "") + "/" + DTYPE[wa] + " rows " +
+                           std::to_string(rows) + " k " + std::to_string(D);
   constexpr int64_t CH = 768, VD = 256, VH = 8;
   const larch_tensor x = random(LARCH_F32, {rows, D}), nw = random(LARCH_F32, {D});
-  const larch_tensor wqkv = random(wq, {CH, D}), wz = random(wq, {VD, D}), wal = random(wa, {VH, D}),
-                      wbe = random(wa == LARCH_F16 ? wq : wa, {VH, D});
+  const larch_tensor wqkv = planes ? random_planes(wq, CH, D) : random(wq, {CH, D}),
+                     wz = planes ? random_planes(wzt, VD, D) : random(wzt, {VD, D}), wal = random(wa, {VH, D}),
+                     wbe = random(wa == LARCH_F16 && !planes ? wq : wa, {VH, D});
   const auto outs = [&] {
     return std::vector<larch_tensor>{tensor(LARCH_F16, {rows, D}), tensor(LARCH_F16, {rows, CH}),
                                       tensor(LARCH_F16, {rows, VD}), tensor(LARCH_F32, {rows, VH}),
@@ -369,6 +451,8 @@ static void gdn_in(larch_dtype wq, larch_dtype wa, int64_t rows) {
     us = ws[i]->dtype == LARCH_F16 ? larch_gemm(st, &want[0], ws[i], nullptr, &want[1 + i], 1, 0)
                                     : larch_mmvq(st, ws[i], &want[0], nullptr, &want[1 + i]);
   const larch_status f = fused();
+  CHECK(!planes || !metal || f == LARCH_OK, "%s: Metal must run planes qkv and z, not refuse them (%d)", name.c_str(),
+        int(f));
   judge(name, f, us, concat({&want[0], &want[1], &want[2], &want[3], &want[4]}),
         concat({&got[0], &got[1], &got[2], &got[3], &got[4]}),
         (wa == LARCH_F16 && rows > 8) || iq(wq) || iq(wa));  // alpha's gemm
@@ -398,10 +482,12 @@ static void proj_add(larch_dtype t, int gate, int64_t rows) {
 }
 
 // Entry 7: (gated: the 0/1 selector gemms,) qk_norm of q and k (norm), rope of both and kv_write; partial neox or full
-// normal rope; row 1 is bucket padding (slot -1) when there are two rows or more.
-static void attn_in(bool gated, bool norm, bool neox, int64_t hd, int64_t rows) {
+// normal rope; row 1 is bucket padding (slot -1) when there are two rows or more. kv is the pool's pages, f16 or q8_0
+// (a backend without q8_0 pages answers the sequence's kv_write UNSUPPORTED, and the case is skipped).
+static void attn_in(bool gated, bool norm, bool neox, int64_t hd, int64_t rows, larch_dtype kv = LARCH_F16) {
   const std::string name = std::string("attn_in") + (gated ? " gated" : "") + (norm ? " normed" : "") +
-                           (neox ? " neox" : " normal") + " hd " + std::to_string(hd) + " rows " + std::to_string(rows);
+                           (neox ? " neox" : " normal") + " hd " + std::to_string(hd) + " rows " + std::to_string(rows) +
+                           (kv == LARCH_F16 ? "" : std::string(" ") + DTYPE[kv] + " pages");
   constexpr int64_t H = 4, KVH = 2, BLOCKS = 4, BT = 16;
   const larch_tensor q_in = random(LARCH_F16, {rows, H, gated ? 2 * hd : hd}), k = random(LARCH_F16, {rows, KVH, hd});
   const larch_tensor v = random(LARCH_F16, {rows, KVH, hd}), qn = random(LARCH_F32, {hd}), kn = random(LARCH_F32, {hd});
@@ -411,10 +497,14 @@ static void attn_in(bool gated, bool norm, bool neox, int64_t hd, int64_t rows) 
     slots[size_t(r)] = r == 1 ? -1 : int32_t(r * 2 + 1) % int32_t(BLOCKS * BT);
   }
   const larch_tensor pt = tensor(LARCH_I32, {rows}, pos.data()), sl = tensor(LARCH_I32, {rows}, slots.data());
-  const auto pool_buf = [&] { return tensor(LARCH_F16, {2 * BLOCKS * BT, KVH, hd}, halves(size_t(2 * BLOCKS * BT * KVH * hd), g).data()); };
+  const auto pool_buf = [&] {
+    return kv == LARCH_F16
+               ? tensor(LARCH_F16, {2 * BLOCKS * BT, KVH, hd}, halves(size_t(2 * BLOCKS * BT * KVH * hd), g).data())
+               : random(kv, {2 * BLOCKS * BT, KVH * hd});  // a slot row of whole q8_0 blocks
+  };
   const larch_tensor pk = pool_buf(), pv = pool_buf(), wk = copy(pk), wv = copy(pv);
-  const larch_kv_pool got_pool = {pk.buf, pv.buf, BLOCKS, BT, 2, KVH, uint32_t(hd), LARCH_F16, 1},
-                       want_pool = {wk.buf, wv.buf, BLOCKS, BT, 2, KVH, uint32_t(hd), LARCH_F16, 1};
+  const larch_kv_pool got_pool = {pk.buf, pv.buf, BLOCKS, BT, 2, KVH, uint32_t(hd), kv, 1},
+                       want_pool = {wk.buf, wv.buf, BLOCKS, BT, 2, KVH, uint32_t(hd), kv, 1};
   larch_rope_params p = {};
   p.n_dims = uint32_t(neox ? hd / 4 : hd);
   p.neox = neox;
@@ -445,6 +535,11 @@ static void attn_in(bool gated, bool norm, bool neox, int64_t hd, int64_t rows) 
   if (us == LARCH_OK) us = larch_rope(st, &wq, &pt, &p);
   if (us == LARCH_OK) us = larch_rope(st, &wkc, &pt, &p);
   if (us == LARCH_OK) us = larch_kv_write(st, &wkc, &v, &sl, &want_pool);
+  if (kv != LARCH_F16 && us == LARCH_ERR_UNSUPPORTED) {
+    std::printf("no %s pages: %s\n", DTYPE[kv], name.c_str());
+    release();
+    return;
+  }
   // got
   const larch_tensor gq = gated ? tensor(LARCH_F16, {rows, H, hd}) : copy(q_in), gg = tensor(LARCH_F16, {rows, H, hd});
   const larch_tensor* qi = gated ? &q_in : &gq;
@@ -555,6 +650,34 @@ int main() {
   // Quant-only gdn_in takes no gemm, so every row count up to 16 runs, through mmvq's per-row routes and splits.
   for (const larch_dtype t : QUANTS)
     for (int64_t r = 9; r < 16; ++r) gdn_in(t, t, r);
+  // Projections of different formats in one call: z beside qkv, and alpha and beta in a third.
+  for (const int64_t r : {int64_t(1), int64_t(2)}) {
+    gdn_in(LARCH_Q3_K, LARCH_F16, r, LARCH_Q4_K);
+    gdn_in(LARCH_Q6_K, LARCH_Q5_K, r, LARCH_Q4_K);
+    gdn_in(LARCH_Q4_K, LARCH_F16, r, LARCH_Q8_0);
+  }
+  // qkv and z on planes weights with f16 alpha and beta (a q36 check step's Gated DeltaNet layer: Q5_K qkv, Q3_K z),
+  // where the device runs an mmvq of them: one format, two in either order, at k 512 (no K split) and 2048 (on a
+  // 10-core M5, z's 8 column tiles split K and qkv's 24 do not).
+  {
+    const larch_tensor w = random_planes(LARCH_Q4_K, 64, 256), x = random(LARCH_F16, {3, 256}),
+                       o = tensor(LARCH_F16, {3, 64});
+    const larch_status probe = larch_mmvq(st, &w, &x, nullptr, &o);
+    release();
+    if (probe != LARCH_OK) {
+      std::printf("gdn_in planes: skipped, an mmvq of planes weights answers %d\n", int(probe));
+    } else {
+      for (const int64_t k : {int64_t(512), int64_t(2048)}) {
+        D = k;
+        for (const int64_t r : {1, 2, 3, 8, 12, 16}) {
+          gdn_in(LARCH_Q5_K, LARCH_F16, r, LARCH_Q3_K, true);
+          gdn_in(LARCH_Q6_K, LARCH_F16, r, LARCH_Q8_0, true);
+          gdn_in(LARCH_Q4_K, LARCH_F16, r, -1, true);
+        }
+      }
+      D = 512;
+    }
+  }
   for (const larch_dtype t : QUANTS)
     for (const int64_t r : ROWS)
       for (const int gate : {0, 1, 2}) proj_add(t, gate, r);
@@ -563,6 +686,8 @@ int main() {
       for (const bool norm : {false, true}) {
         attn_in(gated, norm, true, 256, r);
         attn_in(gated, norm, false, 64, r);
+        attn_in(gated, norm, true, 256, r, LARCH_Q8_0);
+        attn_in(gated, norm, false, 64, r, LARCH_Q8_0);
       }
   for (const int64_t hd : {32, 64, 128})
     for (const int64_t r : ROWS) {
@@ -570,6 +695,9 @@ int main() {
       gdn(hd, r, true);
     }
   for (const int64_t r : ROWS) {
+    moe_in_gate_input(r);
+    if (r <= 16)
+      for (const larch_dtype t : QUANTS) moe_gate_up_shared(t, t, r);
     moe_in(-1, r);
     moe_in_unnormed(-1, r);
     for (const larch_dtype s : QUANTS) {
@@ -602,6 +730,7 @@ int main() {
       for (const bool gated : {false, true}) {
         attn_in(gated, true, true, hd, r);
         attn_in(gated, true, false, hd, r);
+        if (hd % 32 == 0) attn_in(gated, true, true, hd, r, LARCH_Q8_0);  // q8_0 pages: whole 32-value blocks
       }
   larch_stream_destroy(st);
   larch_device_close(dev);

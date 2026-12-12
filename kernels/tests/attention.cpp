@@ -104,6 +104,7 @@ struct shape {
   // larch_attn over causal spans, start holding each sequence's first position; a graph replays again at
   // replay_start and replay_lens. Mask, window and sinks are there for a GPU backend's refusal.
   bool span = false;
+  bool q8 = false;    // q8_0 pages: k and v hold q8_0 blocks (32 values in 34 bytes), not f16
   bool mask = false;  // the causal chain as a mask: row j keeps bits 0..j
   std::vector<int32_t> tree;  // else a draft tree's mask a row (its ancestors' bits and its own), when not empty
   uint32_t window = 0;
@@ -129,8 +130,9 @@ static bytes run(side& x, const shape& c, const bytes& q, const bytes& k, const 
   tensor lt(x, LARCH_I32, {int64_t(c.lens.size())}, raw(c.lens));
   tensor st(x, LARCH_I32, {int64_t(c.start.size())}, raw(c.start));
   tensor ot(x, LARCH_F16, {rows, heads, c.hd}, bytes(size_t(rows * (row_width + 3) * 2), 0xff), 3);
-  const larch_kv_pool pool{kt.t.buf, vt.t.buf, uint32_t(k.size() / 2 / (32 * c.kv * c.hd)), 16, 2,
-                            uint32_t(c.kv), uint32_t(c.hd), LARCH_F16, 1};
+  const size_t values = c.q8 ? k.size() / 34 * 32 : k.size() / 2;  // 2 layers of 16-slot blocks either way
+  const larch_kv_pool pool{kt.t.buf, vt.t.buf, uint32_t(values / (32 * c.kv * c.hd)), 16, 2,
+                            uint32_t(c.kv), uint32_t(c.hd), c.q8 ? LARCH_Q8_0 : LARCH_F16, 1};
   const float scale = 1.0f / std::sqrt(float(c.hd));
   std::optional<tensor> mt, sk;
   if (!c.tree.empty()) {
@@ -908,6 +910,13 @@ static void check_spans(side& cpu, side& dut) {
         const bool graph = seqs > 1;
         // The reference ignores splits, and so does a CPU device under test.
         const bytes ref = run(cpu, causal(hd, group, start, lens, 0, false), q, k, v, table, width, rows);
+        // At splits 0 over pages that follow each other, as a draft cache's, Metal's span kernel reads several a step.
+        std::vector<int32_t> runs(table.size(), -1);
+        for (int s = 0; s < seqs; ++s)
+          std::iota(runs.begin() + s * (width + 1), runs.begin() + s * (width + 1) + width, s);
+        compare(run(cpu, causal(hd, group, start, lens, 0, false), q, k, v, runs, width, rows),
+                run(dut, causal(hd, group, start, lens, 0, false), q, k, v, runs, width, rows),
+                {hd, kv, group, lens, start, 0});
         for (uint32_t splits : {1u, 4u, 16u, 0u}) {
           if (props.backend == LARCH_BACKEND_CPU && splits != 1) break;
           const bytes got = run(dut, causal(hd, group, start, lens, splits, graph), q, k, v, table, width, rows);
@@ -1005,14 +1014,18 @@ static void check_span_windows(side& cpu, side& dut) {
             rng g(uint32_t(131 * hd + 17 * group + 7 * span + window));
             const bytes q = halves(size_t(rows * row_width), g), k = halves(size_t(blocks * 16 * 2 * kv * hd), g),
                         v = halves(k.size() / 2, g);
-            std::vector<int32_t> table(size_t(seqs * (width + 1)), -1);
+            std::vector<int32_t> table(size_t(seqs * (width + 1)), -1), runs = table;
             for (int s = 0; s < seqs; ++s) {
               std::vector<int32_t> permutation(static_cast<size_t>(blocks));
               std::iota(permutation.begin(), permutation.end(), 0);
               std::shuffle(permutation.begin(), permutation.end(), g);
               std::copy_n(permutation.begin(), width, table.begin() + s * (width + 1));
+              // Pages that follow each other, as a draft cache's: Metal's span kernel reads several a step.
+              std::iota(runs.begin() + s * (width + 1), runs.begin() + s * (width + 1) + width, s);
             }
-            for (const uint32_t splits : {0u, 4u}) {
+            for (const auto& [splits, pages] : {std::pair{0u, &table}, std::pair{4u, &table}, std::pair{0u, &runs},
+                                                std::pair{4u, &runs}}) {
+              const std::vector<int32_t>& table_for = *pages;
               shape c{hd, kv, group, lens, start, splits};
               c.q_pad = 0;
               c.span = true;
@@ -1021,20 +1034,91 @@ static void check_span_windows(side& cpu, side& dut) {
                 for (const int32_t n : lens) c.tree.insert(c.tree.end(), size_t(n), int32_t((1u << n) - 1));
               shape reference = c;
               reference.splits = 0;
-              const bytes want = run(cpu, reference, q, k, v, table, width, rows);
+              const bytes want = run(cpu, reference, q, k, v, table_for, width, rows);
               larch_status st = LARCH_OK;
               c.status = &st;
-              const bytes got = run(dut, c, q, k, v, table, width, rows);
+              const bytes got = run(dut, c, q, k, v, table_for, width, rows);
               if (st == LARCH_OK) {
                 compare(want, got, c);
               } else if (st != LARCH_ERR_UNSUPPORTED || (must && props.backend == LARCH_BACKEND_METAL) ||
                          (!window && props.backend != LARCH_BACKEND_CUDA && props.backend != LARCH_BACKEND_HIP)) {
-                std::fprintf(stderr, "attention: span hd%d gqa%d window %u mask %d splits %u returned %d\n", hd, group,
-                             window, int(all), splits, int(st));
+                std::fprintf(stderr, "attention: span hd%d gqa%d window %u mask %d splits %u pages %s returned %d\n", hd,
+                             group, window, int(all), splits, pages == &runs ? "in runs" : "shuffled", int(st));
                 std::exit(1);
               }
             }
           }
+}
+
+// q8_0 pages of `values` values (whole blocks): codes over all of int8 under positive f16 scales of 2^-10 to 2^-6, so
+// a decoded value is under 2 in magnitude, as halves' are; every 7th block's scale is zero.
+static bytes q8_pages(size_t values, rng& g) {
+  bytes b(values / 32 * 34);
+  for (size_t i = 0; i < b.size(); i += 34) {
+    const uint16_t scale = i / 34 % 7 == 3 ? 0 : uint16_t((5 + g() % 4) << 10 | (g() & 0x3ff));
+    std::memcpy(&b[i], &scale, 2);
+    for (size_t j = 2; j < 34; ++j) b[i + j] = uint8_t(g());
+  }
+  return b;
+}
+
+// q8_0 pages on larch_attn's span path (splits 0: fast checks, the drafter), causal, under a whole-span mask and in a
+// window: spans of 1-16 rows at page and split boundaries and past 4k, head dims 64, 128 and 256 (whole q8_0 blocks),
+// GQA 1, 4 and 8, one and three sequences, on shuffled pages and on pages that follow each other, within the f16
+// tolerance of the CPU reference, which decodes a q8_0 value as the GPU kernels do (the int8 times its f16 scale,
+// rounded to f16). Metal runs them on vv_attn_span*_q8 where the tensor API is, else causal and masked spans on
+// vv_attn_split(_tree)_q8 and a window answers UNSUPPORTED (LARCH_TEST_SPAN=1 makes that a failure, for the Mac job
+// that must run the span kernel); a backend without q8_0 pages, masks or windows answers UNSUPPORTED, writing nothing.
+static void check_spans_q8(side& cpu, side& dut) {
+  larch_device_props props{};
+  require(larch_device_props_get(dut.d, &props), dut.d);
+  const char* required = std::getenv("LARCH_TEST_SPAN");
+  const bool must = required && std::strcmp(required, "1") == 0;
+  const int kv = 2;
+  const std::vector<std::pair<std::vector<int32_t>, std::vector<int32_t>>> spans = {
+      {{0}, {8}}, {{15}, {1}}, {{511}, {16}}, {{4000}, {5}}, {{17, 600, 3000}, {8, 3, 16}}};
+  for (int hd : {64, 128, 256})
+    for (int group : {1, 4, 8})
+      for (const auto& [start, lens] : spans)
+        for (const auto& [window, all] : {std::pair{0u, false}, std::pair{0u, true}, std::pair{20u, false}}) {
+          const int seqs = int(start.size()), heads = kv * group, row_width = heads * hd;
+          int span = 0;
+          for (int s = 0; s < seqs; ++s) span = std::max(span, start[size_t(s)] + lens[size_t(s)]);
+          const int width = (span + 15) / 16 + 1, blocks = width + 3;
+          const int rows = std::accumulate(lens.begin(), lens.end(), 0);
+          rng g(uint32_t(149 * hd + 19 * group + 7 * span + window + uint32_t(all)));
+          const size_t values = size_t(blocks) * 16 * 2 * kv * hd;  // run's pool: 2 layers of 16-slot blocks
+          const bytes q = halves(size_t(rows * row_width), g), k = q8_pages(values, g), v = q8_pages(values, g);
+          std::vector<int32_t> table(size_t(seqs * (width + 1)), -1), runs = table;
+          for (int s = 0; s < seqs; ++s) {
+            std::vector<int32_t> permutation(static_cast<size_t>(blocks));
+            std::iota(permutation.begin(), permutation.end(), 0);
+            std::shuffle(permutation.begin(), permutation.end(), g);
+            std::copy_n(permutation.begin(), width, table.begin() + s * (width + 1));
+            std::iota(runs.begin() + s * (width + 1), runs.begin() + s * (width + 1) + width, s);
+          }
+          for (const std::vector<int32_t>* pages : {&table, &runs}) {
+            shape c{hd, kv, group, lens, start, 0};
+            c.q_pad = 0;
+            c.span = true;
+            c.q8 = true;
+            c.window = window;
+            if (all)
+              for (const int32_t n : lens) c.tree.insert(c.tree.end(), size_t(n), int32_t((1u << n) - 1));
+            const bytes want = run(cpu, c, q, k, v, *pages, width, rows);
+            larch_status st = LARCH_OK;
+            c.status = &st;
+            const bytes got = run(dut, c, q, k, v, *pages, width, rows);
+            if (st == LARCH_OK) {
+              compare(want, got, c);
+            } else if (st != LARCH_ERR_UNSUPPORTED || props.backend == LARCH_BACKEND_CPU ||
+                       (props.backend == LARCH_BACKEND_METAL && (must || !window))) {
+              std::fprintf(stderr, "attention: q8_0 span hd%d gqa%d window %u mask %d pages %s returned %d\n", hd,
+                           group, window, int(all), pages == &runs ? "in runs" : "shuffled", int(st));
+              std::exit(1);
+            }
+          }
+        }
 }
 
 // The default route of the tensor-core prefill (common/arch.h, the function ops.cu calls): both kernels are correct, so
@@ -1254,6 +1338,7 @@ int main(int argc, char** argv) {
   check_capture_exhaustion(cpu, dut, 16, 8);
   check_spans(cpu, dut);
   check_span_windows(cpu, dut);
+  check_spans_q8(cpu, dut);
   std::puts("attention CPU oracle grid passed");
   return 0;
 }

@@ -738,10 +738,11 @@ larch_status add(larch_stream* vs, const larch_tensor* a_f32, const larch_tensor
 }
 
 // DFlash2's dynamic conv (larch.h) of block row r: t0 is the stage's first tap row of base and dyn, and an f32 out
-// is added into.
+// is added into; with block (larch_draft_conv_blocks), each block's first row sees no row before.
 template <class T>
 __global__ void draft_conv_k(const __half* x, int64_t x_ld, const float* dyn, int64_t dyn_ld, const float* base,
-                             int64_t base_ld, T* out, int64_t o_ld, int64_t d, int64_t groups, int64_t t0) {
+                             int64_t base_ld, T* out, int64_t o_ld, int64_t d, int64_t groups, int64_t t0,
+                             int64_t block) {
   const int64_t r = blockIdx.x, group = d / groups;
   const float* dr = dyn + r * dyn_ld;
   for (int64_t c = blockIdx.y * int64_t(blockDim.x) + threadIdx.x; c < d; c += int64_t(gridDim.y) * blockDim.x) {
@@ -749,16 +750,16 @@ __global__ void draft_conv_k(const __half* x, int64_t x_ld, const float* dyn, in
     float v = 0.0f;
     if constexpr (std::is_same_v<T, float>) v = out[r * o_ld + c];
     v += __half2float(x[r * x_ld + c]) * (base[t0 * base_ld + c] + dr[t0 * groups + g]);
-    if (r > 0)
+    if (block ? r % block > 0 : r > 0)
       v += __half2float(x[(r - 1) * x_ld + c]) * (base[(t0 + 1) * base_ld + c] + dr[(t0 + 1) * groups + g]);
     store(out + r * o_ld + c, v);
   }
 }
 
 larch_status draft_conv(larch_stream* vs, const larch_tensor* x, const larch_tensor* dyn, const larch_tensor* base,
-                         uint32_t stage, const larch_tensor* out) {
+                         uint32_t stage, uint32_t block, const larch_tensor* out) {
   return run("draft_conv", vs, [&](const stream& s) {
-    const cpu::draft_conv_checked c = cpu::check_draft_conv(sizer(s), x, dyn, base, stage, out);
+    const cpu::draft_conv_checked c = cpu::check_draft_conv(sizer(s), x, dyn, base, stage, block, out);
     const view xv = c.x, dv = c.dyn, bv = c.base, o = c.out;
     aligned({xv, dv, bv, o});
     if (!xv.rows) return;
@@ -766,10 +767,10 @@ larch_status draft_conv(larch_stream* vs, const larch_tensor* x, const larch_ten
     const int64_t groups = dv.shape[2], t0 = 2 * int64_t(stage);
     if (o.dtype == LARCH_F32)
       launch(draft_conv_k<float>, grid, 256, s.s, xv.as<__half>(), xv.ld, dv.as<float>(), dv.ld, bv.as<float>(), bv.ld,
-             o.as<float>(), o.ld, xv.cols, groups, t0);
+             o.as<float>(), o.ld, xv.cols, groups, t0, int64_t(block));
     else
       launch(draft_conv_k<__half>, grid, 256, s.s, xv.as<__half>(), xv.ld, dv.as<float>(), dv.ld, bv.as<float>(),
-             bv.ld, o.as<__half>(), o.ld, xv.cols, groups, t0);
+             bv.ld, o.as<__half>(), o.ld, xv.cols, groups, t0, int64_t(block));
   });
 }
 

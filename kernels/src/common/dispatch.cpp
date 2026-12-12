@@ -189,6 +189,22 @@ larch_status larch_download(larch_stream* s, const larch_buffer* b, uint64_t off
   VV_FORWARD(s, download, s, b, off, dst, bytes);
 }
 
+larch_status larch_buffer_copy(larch_stream* s, const larch_buffer* src, uint64_t src_off, larch_buffer* dst,
+                               uint64_t dst_off, uint64_t bytes) try {
+  if (!s || !src || !dst) return vv_fail(LARCH_ERR_INVALID_ARG, "larch_buffer_copy: null handle");
+  const auto inside = [](const larch_buffer* b, uint64_t off, uint64_t n) { return off <= b->bytes && n <= b->bytes - off; };
+  if (!inside(src, src_off, bytes) || !inside(dst, dst_off, bytes))
+    return vv_fail(LARCH_ERR_INVALID_ARG, "larch_buffer_copy: a range lies outside its buffer");
+  if (src == dst && bytes && src_off < dst_off + bytes && dst_off < src_off + bytes)
+    return vv_fail(LARCH_ERR_INVALID_ARG, "larch_buffer_copy: overlapping ranges of one buffer");
+  if (!s->ops->buffer_copy) return vv_fail(LARCH_ERR_UNSUPPORTED, "larch_buffer_copy: not on this backend");
+  return s->ops->buffer_copy(s, src, src_off, dst, dst_off, bytes);
+} catch (const std::bad_alloc&) {
+  return oom();
+} catch (...) {
+  return escaped();
+}
+
 larch_status larch_stream_create(larch_device* d, larch_stream** out) { VV_FORWARD(d, stream_create, d, out); }
 
 larch_status larch_stream_sync(larch_stream* s) { VV_FORWARD(s, stream_sync, s); }
@@ -582,6 +598,20 @@ larch_status larch_fused_moe_gate_up(larch_stream* s, const larch_tensor* gate_w
   VV_FORWARD(s, fused_moe_gate_up, s, gate_w, up_w, x_f16, ids_i32, out);
 }
 
+larch_status larch_fused_moe_gate_up_shared(larch_stream* s, const larch_tensor* gate_w, const larch_tensor* up_w,
+                                              const larch_tensor* x_f16, const larch_tensor* ids_i32,
+                                              const larch_tensor* out, const larch_tensor* shared_gate_w,
+                                              const larch_tensor* shared_up_w, const larch_tensor* shared_act_f16) {
+  if (const char* why =
+          lacks(s, s && s->ops->fused_moe_gate_up_shared, {shared_gate_w, shared_up_w}, nullptr, {gate_w, up_w}))
+    return unsupported("fused_moe_gate_up_shared", s, why, [&](const cpu::sizer& b) {
+      cpu::check_fused_moe_gate_up_shared(b, gate_w, up_w, x_f16, ids_i32, out, shared_gate_w, shared_up_w,
+                                          shared_act_f16);
+    });
+  VV_FORWARD(s, fused_moe_gate_up_shared, s, gate_w, up_w, x_f16, ids_i32, out, shared_gate_w, shared_up_w,
+             shared_act_f16);
+}
+
 larch_status larch_fused_moe_down(larch_stream* s, const larch_tensor* down_w, const larch_tensor* act_f16,
                                     const larch_tensor* ids_i32, const larch_tensor* weights_f32,
                                     const larch_tensor* shared_w_or_null, const larch_tensor* shared_act_or_null,
@@ -691,6 +721,41 @@ larch_status larch_gdn_tree(larch_stream* s, const larch_tensor* qkv, const larc
              keeps_i32_or_null, out);
 }
 
+larch_status larch_gdn_conv_tree_fold(larch_stream* s, const larch_tensor* x, const larch_tensor* w,
+                                        const larch_gdn_state* state, const larch_tensor* slots_i32,
+                                        const larch_tensor* q_lens_i32, const larch_tensor* parents_i32,
+                                        const larch_tensor* keeps_i32_or_null, const larch_tensor* pending_x,
+                                        const larch_tensor* pending_lens_i32, const larch_tensor* pending_rows_i32,
+                                        const larch_tensor* pending_out, const larch_tensor* out) {
+  if (s && !s->ops->gdn_conv_tree_fold)
+    return unsupported("gdn_conv_tree_fold", s, NO_OP, [&](const cpu::sizer& b) {
+      const cpu::gdn_checked c = cpu::check_gdn_conv(b, x, w, state, slots_i32, q_lens_i32, nullptr, out);
+      cpu::check_gdn_tree(b, c, parents_i32, keeps_i32_or_null);
+      cpu::check_gdn_conv_fold(b, c, pending_x, pending_lens_i32, pending_rows_i32, pending_out);
+    });
+  VV_FORWARD(s, gdn_conv_tree_fold, s, x, w, state, slots_i32, q_lens_i32, parents_i32, keeps_i32_or_null, pending_x,
+             pending_lens_i32, pending_rows_i32, pending_out, out);
+}
+
+larch_status larch_gdn_tree_fold(larch_stream* s, const larch_tensor* qkv, const larch_tensor* alpha,
+                                   const larch_tensor* beta, const larch_tensor* dt_bias, const larch_tensor* a,
+                                   float eps, const larch_gdn_state* state, const larch_tensor* slots_i32,
+                                   const larch_tensor* q_lens_i32, const larch_tensor* parents_i32,
+                                   const larch_tensor* keeps_i32_or_null, const larch_tensor* pending_qkv,
+                                   const larch_tensor* pending_alpha, const larch_tensor* pending_beta,
+                                   const larch_tensor* pending_lens_i32, const larch_tensor* pending_rows_i32,
+                                   const larch_tensor* out) {
+  if (s && !s->ops->gdn_tree_fold)
+    return unsupported("gdn_tree_fold", s, NO_OP, [&](const cpu::sizer& b) {
+      const cpu::gdn_checked c =
+          cpu::check_gdn(b, qkv, alpha, beta, dt_bias, a, eps, state, slots_i32, q_lens_i32, nullptr, out);
+      cpu::check_gdn_tree(b, c, parents_i32, keeps_i32_or_null);
+      cpu::check_gdn_fold(b, c, pending_qkv, pending_alpha, pending_beta, pending_lens_i32, pending_rows_i32);
+    });
+  VV_FORWARD(s, gdn_tree_fold, s, qkv, alpha, beta, dt_bias, a, eps, state, slots_i32, q_lens_i32, parents_i32,
+             keeps_i32_or_null, pending_qkv, pending_alpha, pending_beta, pending_lens_i32, pending_rows_i32, out);
+}
+
 larch_status larch_kv_copy(larch_stream* s, const larch_tensor* from_i32, const larch_tensor* to_i32,
                              const larch_kv_pool* pool) {
   if (s && (!s->ops->kv_copy || no_pages(s, pool)))
@@ -703,8 +768,21 @@ larch_status larch_draft_conv(larch_stream* s, const larch_tensor* x_f16, const 
                                 const larch_tensor* base_f32, uint32_t stage, const larch_tensor* out) {
   if (s && !s->ops->draft_conv)
     return unsupported("draft_conv", s, NO_OP,
-                       [&](const cpu::sizer& b) { cpu::check_draft_conv(b, x_f16, dyn_f32, base_f32, stage, out); });
-  VV_FORWARD(s, draft_conv, s, x_f16, dyn_f32, base_f32, stage, out);
+                       [&](const cpu::sizer& b) { cpu::check_draft_conv(b, x_f16, dyn_f32, base_f32, stage, 0, out); });
+  VV_FORWARD(s, draft_conv, s, x_f16, dyn_f32, base_f32, stage, 0, out);
+}
+
+larch_status larch_draft_conv_blocks(larch_stream* s, const larch_tensor* x_f16, const larch_tensor* dyn_f32,
+                                       const larch_tensor* base_f32, uint32_t stage, uint32_t block_rows,
+                                       const larch_tensor* out) {
+  // The backends take block 0 as larch_draft_conv's one block: this entry asks a positive one first.
+  const auto check = [&](const cpu::sizer& b) {
+    cpu::need(block_rows > 0, "block_rows must be positive");
+    cpu::check_draft_conv(b, x_f16, dyn_f32, base_f32, stage, block_rows, out);
+  };
+  if (s && !s->ops->draft_conv) return unsupported("draft_conv_blocks", s, NO_OP, check);
+  if (!block_rows) return vv_fail(LARCH_ERR_INVALID_ARG, "larch_draft_conv_blocks: block_rows must be positive");
+  VV_FORWARD(s, draft_conv, s, x_f16, dyn_f32, base_f32, stage, block_rows, out);
 }
 
 larch_status larch_short_conv(larch_stream* s, const larch_tensor* x_f16, const larch_tensor* w_f32,

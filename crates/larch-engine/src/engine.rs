@@ -2,16 +2,18 @@
 //! at the step boundary), plan, run the step with one host sync, sample, stream, record.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{Read, Seek, Write};
+use std::io::{Seek, Write};
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{RecvTimeoutError, SyncSender, TryRecvError, channel, sync_channel};
+use std::sync::mpsc::{
+    Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError, channel, sync_channel,
+};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use larch_kernels::{
-    Backend as KBackend, Buffer, DType, Device, DeviceProps, Event, Graph, KError, KvPool,
+    Backend as KBackend, Buffer, DType, Device, DeviceProps, Event, Graph, KError, KvPool, Link,
     SampleParams, Stream, Tensor, ops,
 };
 use larch_model::card::Route;
@@ -36,7 +38,8 @@ use crate::fit::{
     mixed_reserve, mtp_bytes, serving_scratch,
 };
 use crate::guard::{Guard, Target};
-use crate::guess::{Draft, DraftStep, draft_blocks, drafted};
+use crate::guess::{Draft, DraftStep, Fed, draft_blocks, drafted};
+use crate::prefix::Checkpoint;
 use crate::sample::{CANDIDATES, Row, check, keyed, top};
 use crate::sched::{
     BLOCK_TOKENS, Denied, Limits, Logit, PinnedChain, Policy, Sampled, Scheduler, Seq, StepPlan,
@@ -51,8 +54,32 @@ use crate::{
 use crate::{PinInfo, PinOp, PinReply};
 use sha2::{Digest, Sha256};
 
-/// `attn_splits` of every step while checks can run and the knob leaves it to the backend.
+/// `attn_splits` of every step while checks can run at decode's split count and the knob leaves it
+/// to the backend ([`decode_splits`]).
 const GUESS_SPLITS: u32 = 16;
+
+/// A step's `attn_splits`: the ATTN_DECODE_SPLITS knob's `knob` where set; else GUESS_SPLITS while
+/// a guessing load may still check (`guessing`) and its check rows attend at decode's split count
+/// (`pinned`), so a check row splits as its decode row would; else 0, the backend's own pick from the
+/// step's rows and table width.
+fn decode_splits(knob: u32, guessing: bool, pinned: bool) -> u32 {
+    match knob {
+        0 if guessing && pinned => GUESS_SPLITS,
+        splits => splits,
+    }
+}
+
+/// LARCH_FAST_CHECK_SPLITS=0: a guessing load on Metal's fast checks pins decode's split count at
+/// GUESS_SPLITS, as before; a measuring switch. By default its decode rows keep the backend's pick,
+/// since those checks attend as spans at splits 0 and need no pin: at 16 splits a decode row of
+/// q36 at 20,000 positions runs as 64 simdgroups (4 groups of its 16 q heads x 16) walking 1,250
+/// positions each, where the pick takes up to 64 splits for a few rows. Pinned, 2 chats' plain
+/// steps at ~20,000 positions took 32.4 ms of GPU time on q8_0 KV and 28.6 on f16, although q8_0
+/// reads about half the bytes (M5, 10 Dec).
+fn fast_check_splits() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARCH_FAST_CHECK_SPLITS").is_ok_and(|v| v == "0"))
+}
 
 /// The most guesses a check of a load with `opts` tries: `drafted` (the drafter's, see
 /// [`crate::guess::drafted`]), else `guesses`, at most `most` ([`check_most`]).
@@ -156,12 +183,26 @@ pub(crate) fn verify_time_on() -> bool {
     *ON.get_or_init(|| std::env::var("LARCH_VERIFY_TIME").is_ok_and(|v| v == "1"))
 }
 
+/// LARCH_VERIFY_DRAIN=1 (with LARCH_VERIFY_TIME=1, measuring only): before planning, a step waits for the work the
+/// step before left queued on the stream (its draft caches' updates, its checks' folds and replays, its KV moves),
+/// marked as a `drain` phase. Without it the draft model's pass, whose download is the first wait after them, holds
+/// their time in `draft_us` and in the draft prices ([`crate::guess::Costs::record_draft`]). The wait moves the
+/// draft's encoding after that work, so a run with it is a little slower: compare it only with runs that set it.
+fn verify_drain() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        verify_time_on() && std::env::var("LARCH_VERIFY_DRAIN").is_ok_and(|v| v == "1")
+    })
+}
+
 /// LARCH_VERIFY_TIME=1: marks where each phase of a step begins (`larch_phase,<phase>,<us>` on stderr, us since
 /// the first mark): `sched` (planning, the draft model's passes within it), `prep` (KV moves, state copies and
 /// loads, check starts), `exec` (the step's kernels: the `larch_verify_time` line's wall) and `post` (reading the
-/// step's results and the engine loop up to the next mark). The next `sched`, or `idle` (waiting for a request),
-/// ends the step. So a step's wall time adds up by phase, and with LARCH_METAL_PROFILE_LOG=1 each `larch_disp`
-/// line falls in the phase that ran it.
+/// step's results and the engine loop up to the next mark), then with [`verify_drain`] `drain` (waiting for the
+/// post's queued work). The next `sched`, or `idle` (waiting for a request), ends the step. So a step's wall time
+/// adds up by phase, and with LARCH_METAL_PROFILE_LOG=1 each `larch_disp` line falls in the phase that ran it.
+/// Parts of `prep` and `post` mark as `<phase>:<part>` (`prep:spills`, `post:save`, ...), and each state save
+/// adds a `larch_state_save` line ([`save_mark`]).
 fn phase_mark(phase: &str) {
     static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     if verify_time_on() {
@@ -170,9 +211,342 @@ fn phase_mark(phase: &str) {
     }
 }
 
+/// With LARCH_VERIFY_TIME=1, one state save's time (`what`: cut, checkpoint or spill): finding
+/// host memory for it from `t0`, then reading the slot from `t1` (its first wait holds the work
+/// still queued on the stream).
+fn save_mark(what: &str, t0: Instant, t1: Instant) {
+    if verify_time_on() {
+        let (alloc, read) = (t1 - t0, t1.elapsed());
+        eprintln!(
+            "larch_state_save,{what},{},{}",
+            alloc.as_micros(),
+            read.as_micros()
+        );
+    }
+}
+
+/// LARCH_STATE_TOUCH_TIME=1 (measuring only, with LARCH_VERIFY_TIME=1): before a cut save's or a
+/// spill's read, one byte of each 16 KiB page of its host buffer is written, and the time that
+/// took printed (`larch_state_touch,<what>,<us>`, within the save's alloc part): what faulting
+/// the buffer's pages in costs (a reused buffer's may have been compressed or swapped out),
+/// apart from the read's wait and copy. Loads: [`load_touch`].
+fn touch_mark(what: &str, buf: &mut [u8]) {
+    if !state_touch_time() {
+        return;
+    }
+    let t = Instant::now();
+    for b in buf.iter_mut().step_by(16 << 10) {
+        *b = 0;
+    }
+    eprintln!("larch_state_touch,{what},{}", t.elapsed().as_micros());
+}
+
+/// LARCH_STATE_TOUCH_TIME=1 with LARCH_VERIFY_TIME=1.
+fn state_touch_time() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var("LARCH_STATE_TOUCH_TIME").is_ok_and(|v| v == "1"));
+    on && verify_time_on()
+}
+
+/// [`touch_mark`]'s load side: before a parked state's load from host memory, one byte of each
+/// 16 KiB page of it is read, and the time that took is returned for the load's line
+/// (`larch_state_load,ram,<touch us>,<load us>`): faulting its pages back in (a parked buffer may
+/// have been compressed or swapped out while it waited) apart from the copy into its slot. None
+/// without the probe.
+fn load_touch(bytes: &[u8]) -> Option<Duration> {
+    if !state_touch_time() {
+        return None;
+    }
+    let t = Instant::now();
+    let x = bytes.iter().step_by(16 << 10).fold(0u8, |a, &b| a ^ b);
+    std::hint::black_box(x);
+    Some(t.elapsed())
+}
+
+/// LARCH_STATE_WARM=1: a thread of its own ([`Warm`]) reads one byte of each 16 KiB page of the
+/// parked states in host memory that the next steps load, so the pages macOS compressed (or
+/// swapped out) while a state waited come back off the engine thread: while a step runs, those
+/// of the first waiting requests ([`Scheduler::warm_states`]); before a step, those it loads
+/// ([`StepPlan::loads`]) while the engine thread moves KV and spills states, the loads waiting
+/// for the rest. DG1 (M5, q36, 16 conversations, 11 Dec): 107 loads from host memory a run each
+/// first waited 55.6 ms on page faults (p90 256 ms) for a 4.4 ms copy. On by default on a Mac
+/// ([`crate::MAC`]; LARCH_STATE_WARM=0 turns it off): with LARCH_FILES_NO_CACHE a load's wait fell
+/// to 1.5 ms and the run went from 153.77 tok/s to 158.77 (adjusted), ahead in both halves (RW1,
+/// 11 Dec).
+/// Elsewhere off until a run there measures it.
+fn state_warm() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARCH_STATE_WARM").map_or(crate::MAC, |v| v != "0"))
+}
+
+/// The waiting requests whose parked states [`state_warm`] reads while a step runs, and the most
+/// states it reads (64 MB each on q36): the next starts' at 16 conversations.
+const WARM_AHEAD: (usize, usize) = (4, 2);
+
+/// A thread reading one byte of each 16 KiB page of some host states ([`state_warm`]) until it
+/// read them all or [`Warm::stop`] asks it to stop. It holds them (shared) only until it ends,
+/// which [`Warm::stop`] and [`Warm::wait`] wait for, so a load, move or spare that follows finds
+/// no other owner (a dropped `Warm` leaves its thread to end alone).
+struct Warm {
+    stop: Arc<AtomicBool>,
+    job: std::thread::JoinHandle<usize>,
+}
+
+impl Warm {
+    /// Starts reading `states`; None where there are none or no thread starts.
+    fn start(states: Vec<Arc<Vec<u8>>>) -> Option<Self> {
+        if states.is_empty() {
+            return None;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let quit = stop.clone();
+        let job = std::thread::Builder::new()
+            .name("larch-state-warm".into())
+            .spawn(move || touch_pages(&states, &quit))
+            .ok()?;
+        Some(Self { stop, job })
+    }
+
+    /// Stops the thread at its next page and waits for it: the pages it read stay read. Returns
+    /// the pages it read.
+    fn stop(self) -> usize {
+        self.stop.store(true, Ordering::Relaxed);
+        self.wait()
+    }
+
+    /// Waits for the thread to read every page; returns the pages it read.
+    fn wait(self) -> usize {
+        self.job.join().unwrap_or(0)
+    }
+}
+
+/// Reads one byte of each 16 KiB page of each of `states` until `stop`; returns the pages read.
+fn touch_pages(states: &[Arc<Vec<u8>>], stop: &AtomicBool) -> usize {
+    let mut pages = 0;
+    for state in states {
+        for page in state.chunks(16 << 10) {
+            if stop.load(Ordering::Relaxed) {
+                return pages;
+            }
+            std::hint::black_box(page[0]);
+            pages += 1;
+        }
+    }
+    pages
+}
+
+/// The states of `loads` in host memory, shared, for [`Warm`].
+fn ram_states(loads: &[(u32, Checkpoint)]) -> Vec<Arc<Vec<u8>>> {
+    (loads.iter())
+        .filter_map(|(_, state)| match state {
+            Checkpoint::Ram(state) => Some(state.clone()),
+            Checkpoint::File(..) => None,
+        })
+        .collect()
+}
+
+/// LARCH_STATE_ASYNC_SAVE=1: a cut save's or a spill's state copy no longer waits on the engine
+/// thread. It is queued on the device ([`Model::queue_state`]) into the one link buffer of
+/// [`Saves`], read into its host buffer while the next step's kernels run (in
+/// [`Engine::execute`], before its download waits) and handed to the scheduler at that step's
+/// post ([`Engine::finish_saves`]): a spill in its own step, a cut save in the next. A second
+/// save before then lands the first at once, and a checkpoint's save, which waits, goes through
+/// the same buffer, so the model never makes its own staging link beside it. A waiting save first
+/// waits for the GPU work queued ahead of it (the drafter's observe passes, ~8 ms a prompt step),
+/// then copies 64.4 MB (q36) on the engine thread with the GPU idle: spills ~11 ms each, cut saves
+/// ~23 ms (OW1 Z, M5, 16 conversations, 11 Dec). Off by default until a Mac A/B measures it.
+fn state_async_save() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARCH_STATE_ASYNC_SAVE").is_ok_and(|v| v == "1"))
+}
+
+/// Where a state [`Saves`] copies goes once it is on the host.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SaveTo {
+    /// Request, tokens: a turn's own checkpoint ([`Scheduler::keep_cut`]).
+    Cut(u64, usize),
+    /// Session: a parked state whose slot a start took ([`Scheduler::spilled`]).
+    Spill(u64),
+}
+
+/// The state copies [`state_async_save`] queues: one link buffer, the copy in it, and the states
+/// landed on the host for the scheduler.
+#[derive(Default)]
+struct Saves {
+    /// [`state_async_save`], read when the engine is made (a test sets it).
+    on: bool,
+    link: Option<(Buffer, Link)>,
+    /// The copy in the link: the events around its copies (a wait on the pair waits for the
+    /// command buffers that hold them), its host buffer and where it goes.
+    queued: Option<(Event, Event, Vec<u8>, SaveTo)>,
+    landed: Vec<(SaveTo, Vec<u8>)>,
+    /// The model or the backend copies no state on the device: every save waits, as before.
+    off: bool,
+    /// Cut saves and spills queued so far.
+    queues: (usize, usize),
+}
+
+impl Saves {
+    /// The link for a state of `n` bytes, made here (again for another size); None where the
+    /// backend has no link memory (from then on [`Saves::off`]) or the device none to give now.
+    /// The copy in flight must have landed: a new link drops the old one.
+    fn link(&mut self, s: &Stream, n: usize) -> Result<Option<&(Buffer, Link)>, KError> {
+        if self
+            .link
+            .as_ref()
+            .is_none_or(|(b, _)| b.bytes() != n as u64)
+        {
+            self.link = None;
+            match Buffer::alloc_link(s.device(), n as u64) {
+                Ok(made) => self.link = Some(made),
+                Err(KError::Unsupported) => self.off = true,
+                Err(KError::Oom) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(self.link.as_ref())
+    }
+
+    /// Reads the copy in flight into its host buffer once the command buffers that hold it are
+    /// done, for [`Engine::finish_saves`]: at once inside a step, whose kernels follow it;
+    /// elsewhere after the work queued ahead of it.
+    fn land(&mut self) -> Result<(), KError> {
+        let Some((begin, end, mut state, to)) = self.queued.take() else {
+            return Ok(());
+        };
+        let t0 = Instant::now();
+        begin.elapsed_ns(&end)?;
+        let t1 = Instant::now();
+        let (_, link) = self.link.as_ref().expect("a queued copy's link");
+        link.read(0, &mut state)?;
+        land_mark(to, t0, t1);
+        self.landed.push((to, state));
+        Ok(())
+    }
+
+    /// Queues `slot`'s state into the link for `state`, which goes `to` once landed; the copy in
+    /// flight lands first. Gives `state` back where nothing was queued: [`Saves::off`], no link,
+    /// or a refusal (`InvalidArg`) the waiting save then meets the same way.
+    fn queue(
+        &mut self,
+        model: &dyn Model,
+        s: &Stream,
+        slot: u32,
+        state: Vec<u8>,
+        to: SaveTo,
+    ) -> Result<Option<Vec<u8>>, KError> {
+        if self.off {
+            return Ok(Some(state));
+        }
+        self.land()?;
+        let Some((buf, _)) = self.link(s, state.len())? else {
+            return Ok(Some(state));
+        };
+        let begin = Event::record(s)?;
+        match model.queue_state(s, slot, buf) {
+            Ok(()) => {}
+            Err(KError::Unsupported) => {
+                (self.off, self.link) = (true, None);
+                return Ok(Some(state));
+            }
+            Err(KError::InvalidArg) => return Ok(Some(state)),
+            Err(e) => return Err(e),
+        }
+        let end = Event::record(s)?;
+        match to {
+            SaveTo::Cut(..) => self.queues.0 += 1,
+            SaveTo::Spill(_) => self.queues.1 += 1,
+        }
+        self.queued = Some((begin, end, state, to));
+        Ok(None)
+    }
+
+    /// [`Model::save_state`] through the link, waiting; the copy in flight lands first. False,
+    /// with nothing read, where [`Saves::queue`] would give the state back; `InvalidArg` as the
+    /// model's.
+    fn read_now(
+        &mut self,
+        model: &dyn Model,
+        s: &Stream,
+        slot: u32,
+        out: &mut [u8],
+    ) -> Result<bool, KError> {
+        if self.off {
+            return Ok(false);
+        }
+        self.land()?;
+        let Some((buf, _)) = self.link(s, out.len())? else {
+            return Ok(false);
+        };
+        match model.queue_state(s, slot, buf) {
+            Ok(()) => {}
+            Err(KError::Unsupported) => {
+                (self.off, self.link) = (true, None);
+                return Ok(false);
+            }
+            Err(e) => return Err(e),
+        }
+        s.sync()?;
+        let (_, link) = self.link.as_ref().expect("queued into above");
+        link.read(0, out)?;
+        Ok(true)
+    }
+}
+
+/// A state save that waits ([`Model::save_state`]); with [`Saves::on`] through the queued saves'
+/// link ([`Saves::read_now`]), so the model never makes its own staging link beside it.
+fn save_waiting(
+    saves: &mut Saves,
+    model: &dyn Model,
+    s: &Stream,
+    slot: u32,
+    out: &mut [u8],
+) -> Result<(), KError> {
+    if saves.on && saves.read_now(model, s, slot, out)? {
+        return Ok(());
+    }
+    model.save_state(s, slot, out)
+}
+
+/// With LARCH_VERIFY_TIME=1, a queued save's landing ([`Saves::land`]): its wait for the copies
+/// from `t0` (none inside a step), then its read into the host buffer from `t1`
+/// (`larch_state_land,<cut|spill>,<wait us>,<read us>`).
+fn land_mark(to: SaveTo, t0: Instant, t1: Instant) {
+    if verify_time_on() {
+        let what = match to {
+            SaveTo::Cut(..) => "cut",
+            SaveTo::Spill(_) => "spill",
+        };
+        let (wait, read) = (t1 - t0, t1.elapsed());
+        eprintln!(
+            "larch_state_land,{what},{},{}",
+            wait.as_micros(),
+            read.as_micros()
+        );
+    }
+}
+
 fn verify_time(plan: &StepPlan, check: bool, wall_ns: u64, gpu_ns: Option<u64>, kv: u64) {
     static PLAIN1: AtomicU64 = AtomicU64::new(0);
-    if !verify_time_on() || !(plan.prefill.is_empty() || plan.guessed > 0) {
+    if !verify_time_on() {
+        return;
+    }
+    // A check step that feeds prompt chunks has its own line: its time is mostly the prompt's.
+    if plan.guessed > 0 && plan.prompts > 0 {
+        let (_, fed, tokens) = plan.counts();
+        eprintln!(
+            "larch_mixed_time,rows={},checks={},guessed={},prompts={fed},prompt_rows={tokens},wall_us={},gpu_us={},drafts={},draft_us={}",
+            plan.decode.len() + plan.prefill.iter().map(|p| p.2).sum::<usize>(),
+            plan.checks().len(),
+            plan.guessed,
+            wall_ns / 1000,
+            gpu_ns.map_or(-1, |n| (n / 1000) as i64),
+            plan.drafts,
+            plan.draft_ns / 1000
+        );
+        return;
+    }
+    if !(plan.prefill.is_empty() || plan.guessed > 0) {
         return;
     }
     let rows = plan.decode.len() + plan.prefill.iter().map(|p| p.2).sum::<usize>();
@@ -198,10 +572,26 @@ fn verify_time(plan: &StepPlan, check: bool, wall_ns: u64, gpu_ns: Option<u64>, 
     );
 }
 
-/// Whether a step's time prices the next checks: a plain decode step or a check step (which
-/// feeds no prompt), but not a graph capture, whose time is the capture's.
+/// Whether a step's time prices the next checks: a plain decode step or a check step that feeds no
+/// prompt (one with prompt chunks, [`StepPlan::prompts`], is mostly the prompt's time), but not a
+/// graph capture, whose time is the capture's.
 fn prices_checks(plan: &StepPlan, captured: bool) -> bool {
-    !captured && (plan.prefill.is_empty() || plan.guessed > 0)
+    !captured && (plan.prefill.is_empty() || (plan.guessed > 0 && plan.prompts == 0))
+}
+
+/// LARCH_PRICE_HOST (default 1; 0: the device's time alone, as before): a step that prices checks
+/// also records its host's part ([`crate::guess::Costs::record_host`]), the step's time from its
+/// planning to its end less the device's time and the draft model's passes (priced on their own),
+/// and every bucket's price adds it. The engine waits for each step, so a step's wall is the
+/// device's time plus this part, which the step's rows barely move: on the device's time alone a
+/// guess row looked dearer against a step than the wall pays for it. On 10 Dec (M5, q36, 16
+/// conversations, SP1's phase split) planning outside the draft, preparation and reading results
+/// took about 8 ms a step, beside a check step's ~58 ms of execution.
+// ponytail: one mean for every bucket; give the buckets their own if a run shows the host's part
+// growing with the step's rows.
+fn price_host() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARCH_PRICE_HOST").map_or(true, |v| v != "0"))
 }
 
 /// The decode graph a pure decode step of `rows` replays: on CUDA exactly 9 to 32 rows, else the
@@ -628,6 +1018,175 @@ pub(crate) struct Engine {
     carry_started: bool,
     /// The started requests that reload takes across, between its copy and its load.
     started: Vec<Started>,
+    /// The one buffer a checkpoint in a file passes through, saved or loaded
+    /// ([`Engine::save_checkpoints`]): a state's bytes once one has been, else empty.
+    stage: Vec<u8>,
+    /// Host state buffers a load into a slot left with no other owner, for the next cut save or
+    /// state spill to fill instead of a new zeroed allocation ([`state_buffer`]).
+    spare_states: Vec<Vec<u8>>,
+    /// Zeroed host state buffers a thread allocates ahead of the saves ([`state_prealloc`]).
+    prealloc: Prealloc,
+    /// The thread reading parked states' pages in ahead of their loads ([`state_warm`]): the
+    /// step's own loads' during its prep, the next starts' while it runs.
+    warm: Option<Warm>,
+    /// State saves queued on the device, landing while the next step runs ([`state_async_save`]).
+    saves: Saves,
+    /// Checks may share a prompt's step ([`crate::sched::guess_in_prompt`], `LARCH_GUESS_IN_PROMPT=1`)
+    /// on a model that takes such steps.
+    mix: bool,
+    /// The model refused a check step with prompt chunks (`Unsupported`): no step mixes them again,
+    /// while checks go on as before.
+    mixed_refused: bool,
+    /// Link buffers a parked sequence's KV leaves the pool through ([`kv_stage`]), for the next
+    /// spill, and the way the writing threads hand them back.
+    kv_stages: KvStages,
+}
+
+/// The link buffers of [`kv_stage`]'s spills: those free, and the channel the writing threads give
+/// them back on.
+struct KvStages {
+    free: Vec<KvStage>,
+    back: (
+        std::sync::mpsc::Sender<KvStage>,
+        std::sync::mpsc::Receiver<KvStage>,
+    ),
+}
+
+/// A [`kv_stage`] link buffer: the device's side and the host's.
+type KvStage = (Buffer, larch_kernels::Link);
+
+impl Default for KvStages {
+    fn default() -> Self {
+        Self {
+            free: Vec::new(),
+            back: channel(),
+        }
+    }
+}
+
+/// Link buffers [`KvStages`] keeps free between spills.
+const KV_STAGES_KEPT: usize = 2;
+
+/// LARCH_KV_SPILL_ASYNC=0: a parked sequence's KV leaves the pool for its file on the engine
+/// thread, a download a span a layer and the write, before the step, as before. By default
+/// ([`kv_stage`]) the device copies it into link memory, the engine waits once for every spill of
+/// the step, and a thread of its own lays it out and writes the file.
+fn kv_spill_async() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARCH_KV_SPILL_ASYNC").map_or(true, |v| v != "0"))
+}
+
+/// A spill [`kv_stage`] copied into link memory: `stage`'s layers, each its spans' K runs then
+/// V runs in `spans`' order, of `blocks`.
+struct StagedKv {
+    stage: KvStage,
+    blocks: Vec<u32>,
+    order: Vec<usize>,
+    spans: Vec<Range<usize>>,
+    layers: usize,
+    block: usize,
+}
+
+/// Copies `blocks` of every one of the pool's `layers` into a link buffer (a free one of `stages`,
+/// else a new one) on the device, in stream order, with no wait: one copy of K and one of V a run
+/// of consecutive ids a layer. None where the backend has no link memory or no device copy, for
+/// [`kv_to_file`] instead.
+fn kv_stage(
+    s: &larch_kernels::Stream,
+    (k_pool, v_pool): (&Buffer, &Buffer),
+    (n_blocks, layers, block): (u64, usize, usize),
+    blocks: &[u32],
+    stages: &mut KvStages,
+) -> Result<Option<StagedKv>, KError> {
+    if blocks.iter().any(|&b| u64::from(b) >= n_blocks) {
+        return Err(KError::InvalidArg);
+    }
+    let (order, spans) = block_spans(blocks, 1, u32::MAX);
+    let per: usize = (spans.iter())
+        .map(|span| 2 * span_ids(blocks, &order[span.clone()]).1 * block)
+        .sum();
+    let need = (per * layers) as u64;
+    let at = stages.free.iter().position(|(b, _)| b.bytes() >= need);
+    let stage = match at {
+        Some(i) => stages.free.swap_remove(i),
+        None => match Buffer::alloc_link(s.device(), need.max(1)) {
+            Ok(made) => made,
+            Err(KError::Unsupported | KError::Oom) => return Ok(None),
+            Err(e) => return Err(e),
+        },
+    };
+    let mut off = 0u64;
+    for layer in 0..layers as u64 {
+        for span in &spans {
+            let (first, ids) = span_ids(blocks, &order[span.clone()]);
+            let at = (layer * n_blocks + u64::from(first)) * block as u64;
+            let n = (ids * block) as u64;
+            for pool in [k_pool, v_pool] {
+                match s.copy(pool, at, &stage.0, off, n) {
+                    Ok(()) => off += n,
+                    // No device copy: the first copy fails, so nothing was staged.
+                    Err(KError::Unsupported) => {
+                        stages.free.push(stage);
+                        return Ok(None);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+    }
+    Ok(Some(StagedKv {
+        stage,
+        blocks: blocks.to_vec(),
+        order,
+        spans,
+        layers,
+        block,
+    }))
+}
+
+impl StagedKv {
+    /// Lays the staged KV out as [`kv_to_file`] does (each layer's blocks in order, each block's K
+    /// then its V) into `file`, once the device wrote the stage; then hands the stage back on
+    /// `back`.
+    fn write(
+        self,
+        file: std::fs::File,
+        back: std::sync::mpsc::Sender<KvStage>,
+    ) -> std::io::Result<()> {
+        let Self {
+            stage,
+            blocks,
+            order,
+            spans,
+            layers,
+            block,
+        } = self;
+        let wrote = (|| {
+            let mut w = std::io::BufWriter::new(file);
+            let mut buf = vec![0u8; 2 * blocks.len() * block];
+            let mut off = 0usize;
+            for _ in 0..layers {
+                for span in &spans {
+                    let span = &order[span.clone()];
+                    let (first, ids) = span_ids(&blocks, span);
+                    let (k, v) = (off, off + ids * block);
+                    for &i in span {
+                        let from = (blocks[i] - first) as usize * block;
+                        let pair = &mut buf[2 * i * block..2 * (i + 1) * block];
+                        let (pk, pv) = pair.split_at_mut(block);
+                        (stage.1.read((k + from) as u64, pk))
+                            .and_then(|()| stage.1.read((v + from) as u64, pv))
+                            .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
+                    }
+                    off += 2 * ids * block;
+                }
+                w.write_all(&buf)?;
+            }
+            w.flush()
+        })();
+        let _ = back.send(stage);
+        wrote
+    }
 }
 
 /// Steps in a row whose queue waited on memory ([`Engine::watch_pressure`]): from `since` (ns),
@@ -735,6 +1294,9 @@ struct Loaded {
     /// The state slots a planned load paid host layers for (`Weights::asked`); None when the
     /// loader did not plan (a custom loader, forced host layers).
     seats_planned: Option<u32>,
+    /// The state slots past the seats that the load holds for cut saves' row snapshots
+    /// ([`crate::sched::cut_scratch_slots`]): the scheduler's, never a seat's ([`Self::seat_slots`]).
+    scratch_slots: u32,
     /// The vision projector, when the engine loaded one.
     vision: Option<VisionRt>,
     /// The GGUF's identity at this load ([`file_id`]), which a reload's carry compares; None for
@@ -973,7 +1535,7 @@ struct Started {
 /// What a carried pinned chain brings back besides its blocks ([`Scheduler::carry_pinned`]).
 struct CarriedPin {
     namespace: u64,
-    checkpoint: Option<Arc<Vec<u8>>>,
+    checkpoint: Option<Checkpoint>,
     /// The pin went to unnamed files instead of `Carry::kv` ([`Engine::spill_pin`]): its pin file
     /// and its state sidecar, which the OS deletes when they close, even after a crash.
     disk: Option<(std::fs::File, std::fs::File)>,
@@ -1109,6 +1671,21 @@ const SPAN_BYTES: usize = 16 << 20;
 // host memory costs about as much as the sync it saves.
 const SPAN_GAP_BYTES: usize = 256 << 10;
 
+/// Four times [`SPAN_GAP_BYTES`] (1 MiB), or `LARCH_KV_SPAN_GAP_KIB` KiB where that is set to a
+/// number. At 16 conversations of q36 on the 24 GB M5 (S8, 10 Dec 2026) a parked chat's KV copy
+/// out took about 62 ms for 136 blocks of 16 KiB a layer's K or V, about 6 ms a layer: far more
+/// than the 20 us a sync the 256 KiB gap was sized by, so fewer, wider downloads should win
+/// (measuring: `LARCH_KV_SPAN_GAP_KIB=256` is the old gap).
+// ponytail: settle the default from the Mac A/B and drop the variable.
+fn span_gap_bytes() -> usize {
+    static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *GAP.get_or_init(|| {
+        (std::env::var("LARCH_KV_SPAN_GAP_KIB").ok())
+            .and_then(|v| v.parse::<usize>().ok())
+            .map_or(4 * SPAN_GAP_BYTES, |kib| kib.saturating_mul(1 << 10))
+    })
+}
+
 /// A host buffer of at least `len` bytes for a layer copy's staging, kept between spans (zeroed
 /// only as it grows), or `Oom`.
 fn staging(buf: &mut Vec<u8>, len: usize) -> Result<&mut [u8], KError> {
@@ -1138,7 +1715,7 @@ fn layer_download(
         return Err(KError::InvalidArg);
     }
     let block = block_bytes(blocks, out.len())?;
-    let reach = 1 + SPAN_GAP_BYTES / block.max(1);
+    let reach = 1 + span_gap_bytes() / block.max(1);
     let cap = (SPAN_BYTES / block.max(1)).max(1);
     let (order, spans) = block_spans(blocks, to_u32(reach), to_u32(cap));
     let (mut k, mut v) = (Vec::<u8>::new(), Vec::<u8>::new());
@@ -1369,12 +1946,140 @@ fn file_id(path: &std::path::Path) -> Option<u64> {
     Some(u64::from_le_bytes(h.finalize()[..8].try_into().expect("8")))
 }
 
+/// Spare host state buffers the engine keeps for reuse ([`state_buffer`]): 2 of q36's 66 MB, which
+/// no fit counts (a step saves about one cut and spills about one state).
+const SPARE_STATES: usize = 2;
+
+/// Whether cut saves and state spills reuse the host buffers loads left ([`state_buffer`]);
+/// `LARCH_STATE_REUSE=0` allocates a new zeroed one each time, as before: measuring only. At 16
+/// conversations of q36 on the 24 GB M5 (S8, 10 Dec 2026), 127 cut saves spent 3.0 s finding
+/// their 66 MB buffers, about 24 ms each.
+// ponytail: drop the switch once the Mac A/B settles it.
+fn state_reuse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARCH_STATE_REUSE").map_or(true, |v| v != "0"))
+}
+
+/// A host buffer of `n` bytes for a state save to fill whole: a spare one of that size where
+/// [`state_reuse`] keeps any (its old bytes stay until the save writes over them), else a new
+/// zeroed one ([`host_bytes`]); None where the host cannot give it.
+fn state_buffer(spare: &mut Vec<Vec<u8>>, n: usize) -> Option<Vec<u8>> {
+    match spare.iter().rposition(|b| b.len() == n) {
+        Some(i) if state_reuse() => Some(spare.swap_remove(i)),
+        _ => host_bytes(n),
+    }
+}
+
+/// Keeps `state`, a host state buffer nothing else holds, for [`state_buffer`], up to
+/// [`SPARE_STATES`] of them.
+fn spare_state(spare: &mut Vec<Vec<u8>>, state: Vec<u8>) {
+    if state_reuse() && spare.len() < SPARE_STATES {
+        spare.push(state);
+    }
+}
+
 /// A zeroed buffer of `n` bytes, or None where the host cannot give it (a carry drops instead).
 pub(crate) fn host_bytes(n: usize) -> Option<Vec<u8>> {
     let mut v = Vec::new();
     v.try_reserve_exact(n).ok()?;
     v.resize(n, 0);
     Some(v)
+}
+
+/// LARCH_STATE_PREALLOC=1: a thread of its own allocates the zeroed host state buffers that cut
+/// saves and spills take ([`Prealloc`]), so a save finds a spare rather than paging in a new
+/// 66 MB buffer on the engine thread. A load hands back about one buffer a prompt step and the
+/// step's cut save takes it first, so the next step's spill allocated its own: 17.3 ms a spill,
+/// 119 a 16-conversation run at 8 seats on the 24 GB M5 (DM1, 2.1 s). The spares and the buffers
+/// asked for stay within [`SPARE_STATES`], as before. On by default on a Mac ([`crate::MAC`];
+/// LARCH_STATE_PREALLOC=0 turns it off): a spill's allocation fell from 17-25 ms to none and a cut
+/// save's read from about 45 ms to 23, and the run went from 153.34 tok/s to 157.00 (adjusted) with
+/// it and LARCH_DRAFT_OBSERVE_WIDE, ahead in both halves (OW1, 11 Dec). Elsewhere off until a run
+/// there measures it.
+fn state_prealloc() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARCH_STATE_PREALLOC").map_or(crate::MAC, |v| v != "0"))
+}
+
+/// How long a save waits for a buffer [`Prealloc`]'s thread is still allocating before it
+/// allocates its own: about four times DM1's 17.3 ms a 66 MB buffer.
+const PREALLOC_WAIT: Duration = Duration::from_millis(70);
+
+/// A buffer [`Prealloc`]'s thread allocated ([`host_bytes`]).
+type HostBuffer = Option<Vec<u8>>;
+
+/// Zeroed host state buffers a thread of its own allocates ahead of the saves that take them
+/// ([`state_prealloc`]): asked for after each step ([`Prealloc::ask`]), and moved into the spares
+/// before a save looks for one ([`Prealloc::fill`]).
+#[derive(Default)]
+struct Prealloc {
+    /// The sizes asked of the thread, and what it gives back (None where the host had no room);
+    /// None until the first ask.
+    thread: Option<(Sender<usize>, Receiver<HostBuffer>)>,
+    /// Buffers asked for and not yet back.
+    pending: usize,
+}
+
+impl Prealloc {
+    /// Moves the buffers the thread finished into `spare` ([`spare_state`]). With `wait`, while
+    /// `spare` is empty and one is still being allocated, waits for it up to [`PREALLOC_WAIT`]:
+    /// no longer than allocating one here would take.
+    fn fill(&mut self, spare: &mut Vec<Vec<u8>>, wait: bool) {
+        let Some((_, got)) = &self.thread else {
+            return;
+        };
+        while self.pending > 0 {
+            let back = match got.try_recv() {
+                Ok(b) => b,
+                Err(TryRecvError::Empty) if wait && spare.is_empty() => {
+                    match got.recv_timeout(PREALLOC_WAIT) {
+                        Ok(b) => b,
+                        Err(_) => return,
+                    }
+                }
+                Err(_) => return,
+            };
+            self.pending -= 1;
+            if let Some(b) = back {
+                spare_state(spare, b);
+            }
+        }
+    }
+
+    /// Asks the thread (started at the first ask) for buffers of `n` bytes until they and
+    /// `spare` make [`SPARE_STATES`]; none for a model without states.
+    fn ask(&mut self, spare: &[Vec<u8>], n: usize) {
+        let want = SPARE_STATES.saturating_sub(spare.len() + self.pending);
+        if n == 0 || want == 0 || !state_reuse() {
+            return;
+        }
+        if self.thread.is_none() {
+            let (ask, asked) = channel::<usize>();
+            let (give, got) = channel();
+            let spawned = std::thread::Builder::new()
+                .name("larch-state-alloc".into())
+                .spawn(move || {
+                    for n in asked {
+                        if give.send(host_bytes(n)).is_err() {
+                            return;
+                        }
+                    }
+                });
+            if spawned.is_err() {
+                return;
+            }
+            self.thread = Some((ask, got));
+        }
+        let Some((ask, _)) = &self.thread else {
+            return;
+        };
+        for _ in 0..want {
+            if ask.send(n).is_err() {
+                return;
+            }
+            self.pending += 1;
+        }
+    }
 }
 
 /// Copies `blocks` of every one of the pool's `layers` (`block` bytes a layer's K or V block) into
@@ -1427,20 +2132,34 @@ fn kv_to_file(
 fn kv_from_file(
     s: &larch_kernels::Stream,
     pools: (&Buffer, &Buffer),
-    (n_blocks, layers, block): (u64, usize, usize),
+    shape: (u64, usize, usize),
     load: &mut crate::sched::KvLoad,
     took: &mut [Duration; 2],
 ) -> Result<bool, KError> {
+    kv_from_file_on(s, pools, shape, load, took, kv_read_threads())
+}
+
+/// [`kv_from_file`] reading up to `threads` layers at once ([`kv_read_group`]).
+fn kv_from_file_on(
+    s: &larch_kernels::Stream,
+    pools: (&Buffer, &Buffer),
+    (n_blocks, layers, block): (u64, usize, usize),
+    load: &mut crate::sched::KvLoad,
+    took: &mut [Duration; 2],
+    threads: usize,
+) -> Result<bool, KError> {
     let (per, from) = (2 * load.total * block, 2 * load.skip * block);
-    let Some(mut buf) = host_bytes(2 * load.blocks.len() * block) else {
+    let len = 2 * load.blocks.len() * block;
+    let group = kv_read_group(len, layers, threads);
+    let Some(mut buf) = host_bytes(group * len) else {
         eprintln!("larch: no host memory to read parked KV back; its history is read again");
         return Ok(false);
     };
-    for layer in 0..layers {
-        let at = (layer * per + from) as u64;
+    for first in (0..layers).step_by(group) {
+        let n = group.min(layers - first);
         let t = Instant::now();
-        let read = (load.file.seek(std::io::SeekFrom::Start(at)))
-            .and_then(|_| load.file.read_exact(&mut buf));
+        let at = |l: usize| ((first + l) * per + from) as u64;
+        let read = read_ranges(&load.file, &mut buf[..n * len], len, at);
         took[0] += t.elapsed();
         if let Err(e) = read {
             eprintln!(
@@ -1449,10 +2168,95 @@ fn kv_from_file(
             return Ok(false);
         }
         let t = Instant::now();
-        layer_upload(s, pools, n_blocks, layer as u64, &load.blocks, &buf)?;
+        for (l, bytes) in buf[..n * len].chunks(len.max(1)).enumerate() {
+            layer_upload(s, pools, n_blocks, (first + l) as u64, &load.blocks, bytes)?;
+        }
         took[1] += t.elapsed();
     }
     Ok(true)
+}
+
+/// The layers [`kv_from_file`] reads at once: LARCH_KV_READ_THREADS (default 1, one after another as before;
+/// at most [`KV_READ_THREADS_MAX`]). A spilled sequence's file holds one range a layer, about 2 MB for q36's
+/// mean spill (117 blocks at q8_0); with the page cache off (LARCH_FILES_NO_CACHE=1) ten such reads one after
+/// another took 18.9 ms of the engine thread a load, about 1 GB/s (OV1d, 24 GB M5, 16 conversations, 75 loads a
+/// run). Off by default until a Mac A/B times the loads (`larch_kv_spill,in` under LARCH_PREFIX_DIAGNOSTICS=1);
+/// only Unix reads at an offset without the file's cursor, so elsewhere it stays 1.
+fn kv_read_threads() -> usize {
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THREADS.get_or_init(|| {
+        let asked = std::env::var("LARCH_KV_READ_THREADS").ok();
+        let asked = asked.and_then(|v| v.parse::<usize>().ok()).unwrap_or(1);
+        match cfg!(unix) {
+            true => asked.clamp(1, KV_READ_THREADS_MAX),
+            false => 1,
+        }
+    })
+}
+
+/// How many of `layers` ranges of `len` bytes to read at once on `threads`: within [`KV_READ_BYTES`] of host
+/// memory, at least one.
+fn kv_read_group(len: usize, layers: usize, threads: usize) -> usize {
+    (KV_READ_BYTES / len.max(1))
+        .clamp(1, threads.max(1))
+        .min(layers.max(1))
+}
+
+/// The most layers [`kv_from_file`] reads at once.
+const KV_READ_THREADS_MAX: usize = 8;
+
+/// The host memory [`kv_from_file`] stages more than one layer in: a layer past it is read alone, as
+/// before (m13's 120 MB layer at 61,440 tokens).
+const KV_READ_BYTES: usize = 32 << 20;
+
+/// Reads `buf` from `file` in ranges of `len` bytes, range `l` from `at(l)`, each on a thread of its own when
+/// there are more than one. A thread that cannot start fails the read, as an I/O error does.
+fn read_ranges(
+    file: &std::fs::File,
+    buf: &mut [u8],
+    len: usize,
+    at: impl Fn(usize) -> u64 + Sync,
+) -> std::io::Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    if buf.len() <= len {
+        return read_at(file, buf, at(0));
+    }
+    std::thread::scope(|sc| {
+        let mut jobs = Vec::new();
+        for (l, range) in buf.chunks_mut(len).enumerate() {
+            let at = &at;
+            let job = std::thread::Builder::new()
+                .name("larch-kv-read".into())
+                .spawn_scoped(sc, move || read_at(file, range, at(l)));
+            match job {
+                Ok(job) => jobs.push(job),
+                // The caller then sends the sequence to read its history again, as for any
+                // failed read.
+                Err(e) => return Err(e),
+            }
+        }
+        jobs.into_iter().try_for_each(|job| {
+            job.join()
+                .unwrap_or_else(|_| Err(std::io::Error::other("a KV read thread panicked")))
+        })
+    })
+}
+
+/// Reads all of `buf` from `file` at `at`: without the file's cursor on Unix (so ranges read at once on
+/// threads of their own); elsewhere through it.
+fn read_at(file: &std::fs::File, buf: &mut [u8], at: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::FileExt::read_exact_at(file, buf, at)
+    }
+    #[cfg(not(unix))]
+    {
+        let mut file = file;
+        file.seek(std::io::SeekFrom::Start(at))?;
+        std::io::Read::read_exact(&mut file, buf)
+    }
 }
 
 /// What `l`'s parked bytes are tied to ([`CarryKey`]); None for a model not loaded from a file.
@@ -1626,12 +2430,43 @@ const GRAPH_DEFAULT_ARCHES: [u32; 3] = [86, 89, 120];
 const GROW_RETRY_STEPS: u64 = 256;
 
 /// The most recurrent state slots a hybrid model gets for `seats` seats, on every device; the load
-/// gives as many as fit up to it, a live grow adds more up to it.
+/// gives as many as fit up to it, a live grow adds more up to it. The cap is [`HYBRID_SLOTS`], or
+/// LARCH_HYBRID_SLOTS=<n> (1 to [`HYBRID_SLOTS_MAX`]) to measure more seats than that: at most 8 of
+/// them guess in a step ([`crate::guess::DRAFT_SEATS`], [`larch_model::Transformer::CHECK_SLOTS`]),
+/// and the rest decode a row a step beside the checks.
 // ponytail: 8 is the agent's widest fan-out, also on a 24/32 GB card with no host layers, which is
-// held to 8 seats. Size it from the fit when a bench on such a card shows the ceiling.
+// held to 8 seats. Size it from the fit when a bench on such a card shows the ceiling: on the 24 GB
+// M5, 8 seats beat 6 by 5.3% at 16 conversations (DM1), past 8 is unmeasured.
 pub(crate) fn hybrid_slots(seats: u32) -> u32 {
-    seats.min(8)
+    #[cfg(test)]
+    if let Some(cap) = FAKE_HYBRID_SLOTS.get() {
+        return seats.min(cap);
+    }
+    static CAP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let asked = || std::env::var("LARCH_HYBRID_SLOTS").ok();
+    seats.min(*CAP.get_or_init(|| hybrid_slots_cap(asked().as_deref())))
 }
+
+#[cfg(test)]
+thread_local! {
+    /// Stands a cap in for LARCH_HYBRID_SLOTS's (read once a process).
+    static FAKE_HYBRID_SLOTS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// [`hybrid_slots`]' cap for LARCH_HYBRID_SLOTS's value `asked`: [`HYBRID_SLOTS`] unless it names a
+/// count, held to 1 to [`HYBRID_SLOTS_MAX`].
+fn hybrid_slots_cap(asked: Option<&str>) -> u32 {
+    asked
+        .and_then(|v| v.parse::<u32>().ok())
+        .map_or(HYBRID_SLOTS, |n| n.clamp(1, HYBRID_SLOTS_MAX))
+}
+
+/// [`hybrid_slots`]' cap unless LARCH_HYBRID_SLOTS moves it.
+const HYBRID_SLOTS: u32 = 8;
+
+/// The most LARCH_HYBRID_SLOTS takes: a step's GDN record holds 8 checks of up to 8 rows and 32
+/// other rows ([`larch_model::Transformer::CHECK_SLOTS`]), so 40 seats (8 checking, 32 decoding).
+const HYBRID_SLOTS_MAX: u32 = 40;
 
 /// Whether a hand-set `max_batch_seqs` (`want` slots, [`hybrid_slots`]) re-plans a load of a
 /// hybrid (`slots` state slots) whose slots cost host layers (`in_ram`, [`slots_cost_layers`]),
@@ -1964,6 +2799,11 @@ fn startup_config(
 }
 
 impl Loaded {
+    /// The state slots that seat chats: all but the cut saves' scratch ones ([`Self::scratch_slots`]).
+    fn seat_slots(&self) -> u32 {
+        self.model.state_slots().saturating_sub(self.scratch_slots)
+    }
+
     fn load(
         opts: &mut EngineOptions,
         cfg: &mut EffectiveConfig,
@@ -2080,7 +2920,9 @@ impl Loaded {
         // The drafter's weights count as the model's: in what the load took.
         let drafter = match &opts.drafter {
             Some(path) if !opts.mtp() => {
-                let d = DflashDrafter::load_for(path, dev, s, draft_blocks(draft_seats))?;
+                let mut d = DflashDrafter::load_for(path, dev, s, draft_blocks(draft_seats))?;
+                // Its pages as the loader's plan priced them, after the same probe.
+                d.set_kv_dtype(crate::guess::draft_kv(kv));
                 let lends = partial
                     .model
                     .as_ref()
@@ -2522,9 +3364,11 @@ impl Loaded {
         let seats_planned = (weights.as_ref())
             .filter(|_| opts.cpu_expert_layers.is_none())
             .map(|w| w.asked.load(Ordering::Relaxed));
+        let scratch_slots = planned.map_or(0, |l| l.scratch_slots);
         let free_before = before_vision.saturating_sub(vision_bytes);
         Ok(Self {
             seats_planned,
+            scratch_slots,
             guess_chats,
             switchable: switchable.0,
             plain_slots: switchable.1,
@@ -2765,6 +3609,17 @@ impl Engine {
             drafter_switch: DrafterSwitch::default(),
             carry_parked: true,
             carry_started: false,
+            stage: Vec::new(),
+            spare_states: Vec::new(),
+            prealloc: Prealloc::default(),
+            warm: None,
+            saves: Saves {
+                on: state_async_save(),
+                ..Saves::default()
+            },
+            mix: crate::sched::guess_in_prompt(),
+            mixed_refused: false,
+            kv_stages: KvStages::default(),
             started: Vec::new(),
             opts,
         };
@@ -2774,6 +3629,8 @@ impl Engine {
         }
         e.sched.set_state_slots(state_slots);
         e.sched.state_size = (e.loaded.as_ref()).map_or(0, |l| l.model.state_size());
+        e.sched.row_snapshots = (e.loaded.as_ref())
+            .is_some_and(|l| l.model.row_snapshots() && crate::sched::snapshot_in_step());
         if let Some(l) = e.loaded.as_ref() {
             let (layers, block) = kv_layout(l.model.config(), l.kv_dtype);
             e.sched.kv_block_bytes = 2 * layers * block;
@@ -2942,6 +3799,7 @@ impl Engine {
             && self.drafter_switch.hold_by.is_none()
         {
             self.settle_pages()?;
+            self.finish_saves()?;
             self.sh.watch.idle();
             phase_mark("idle");
             let message = self
@@ -2989,20 +3847,27 @@ impl Engine {
         if self.failed() {
             return Ok(false);
         }
+        // A save the last step queued lands before anything but a step runs.
         if self.swap.is_some() {
+            self.finish_saves()?;
             self.swap()?;
         }
         if self.job.is_some() {
+            self.finish_saves()?;
             self.run_job();
         }
         self.watch_restore();
         let resume = if self.switch_ready() {
+            self.finish_saves()?;
             self.switch_seats()
         } else if self.drafter_ready() {
+            self.finish_saves()?;
             self.switch_drafter()
         } else if self.restore_ready() {
+            self.finish_saves()?;
             self.restore_now()
         } else if self.reload.is_some() && self.sched.is_idle() {
+            self.finish_saves()?;
             // Loading has the same unbounded host/device setup as startup, not a step deadline.
             self.sh.watch.idle();
             self.rebuild()
@@ -3222,7 +4087,11 @@ impl Engine {
                 let (blocks, checkpoint) = self.sched.pin_chain(ns, &tokens);
                 let count = blocks.len() * BLOCK_TOKENS;
                 let state = match checkpoint {
-                    Some(a) if state => (*a).clone(),
+                    // A file that cannot be read back is a checkpoint gone, as an eviction is.
+                    Some(c) if state => c.to_vec().map_err(|_| {
+                        self.sched.prefix.forget(&c);
+                        changed()
+                    })?,
                     _ => Vec::new(),
                 };
                 let ids = tokens.get(from..count).unwrap_or_default().to_vec();
@@ -3337,7 +4206,7 @@ impl Engine {
                 if !carried {
                     self.sched.prefix.pin(id, namespace, tokens.clone());
                 }
-                let checkpoint = (key.state > 0).then_some(state);
+                let checkpoint = (key.state > 0).then(|| state.into());
                 let got = (self
                     .sched
                     .publish_pin(id, namespace, &tokens, blocks, checkpoint))
@@ -3901,7 +4770,55 @@ impl Engine {
         let (layers, block) = kv_layout(loaded.model.config(), loaded.kv_dtype);
         let shape = (self.sched.blocks.total() as u64, layers, block);
         let diag = std::env::var("LARCH_PREFIX_DIAGNOSTICS").is_ok_and(|v| v == "1");
-        for (session, blocks) in std::mem::take(&mut self.sched.kv_out) {
+        // Stages the writing threads gave back, for this step's spills.
+        while let Ok(stage) = self.kv_stages.back.1.try_recv() {
+            if self.kv_stages.free.len() < KV_STAGES_KEPT {
+                self.kv_stages.free.push(stage);
+            }
+        }
+        let mut out = std::mem::take(&mut self.sched.kv_out);
+        let mut staged = Vec::new();
+        if kv_spill_async() && !out.is_empty() {
+            let t0 = Instant::now();
+            let mut sync = Vec::new();
+            for (session, blocks) in out {
+                let kv = (&loaded.k, &loaded.v);
+                match kv_stage(&self.s, kv, shape, &blocks, &mut self.kv_stages)? {
+                    Some(st) => staged.push((session, st)),
+                    None => sync.push((session, blocks)),
+                }
+            }
+            out = sync;
+            // One wait for every staged spill, before the step writes their blocks again.
+            if !staged.is_empty() {
+                self.s.sync()?;
+            }
+            if diag && !staged.is_empty() {
+                let ms = t0.elapsed().as_secs_f64() * 1e3;
+                eprintln!("larch_kv_spill,staged,{},{ms:.1}", staged.len());
+            }
+        }
+        for (session, st) in staged {
+            let dir = self.opts.kv_spill_dir.as_deref();
+            let file = unnamed_file(dir).and_then(|f| Ok((f.try_clone()?, f)));
+            let back = self.kv_stages.back.0.clone();
+            let job = file.and_then(|(mine, theirs)| {
+                let job = std::thread::Builder::new()
+                    .name("larch-kv-write".into())
+                    .spawn(move || st.write(theirs, back))?;
+                Ok((mine, job))
+            });
+            match job {
+                Ok((file, job)) => self.sched.kv_spilled_writing(session, file, job),
+                Err(e) => {
+                    eprintln!(
+                        "larch: a parked conversation's KV could not move to disk ({e}); it goes whole"
+                    );
+                    self.sched.kv_spilled(session, None);
+                }
+            }
+        }
+        for (session, blocks) in out {
             let (t0, mut took) = (Instant::now(), [Duration::ZERO; 2]);
             let dir = self.opts.kv_spill_dir.as_deref();
             let file = kv_to_file(
@@ -4010,31 +4927,110 @@ impl Engine {
         self.sync_pages(None)
     }
 
+    /// Lands the copy [`Saves`] has in flight and hands every landed state to the scheduler, as a
+    /// waiting save does at once: at each step's post (its kernels landed the copies queued ahead
+    /// of them) and before anything but a step runs (a swap, a job, a seat or drafter switch, a
+    /// restore, a reload or the idle wait), which may change what a state goes to.
+    fn finish_saves(&mut self) -> Result<(), KError> {
+        self.saves.land()?;
+        for (to, state) in std::mem::take(&mut self.saves.landed) {
+            match to {
+                SaveTo::Cut(id, n) => self.sched.keep_cut(id, n, state),
+                SaveTo::Spill(session) => self.sched.spilled(session, Some(state)),
+            }
+        }
+        Ok(())
+    }
+
     /// Saves the states the step ended on at a checkpoint ([`Scheduler::saves`], and the turns' own
-    /// [`Scheduler::cut_saves`]) to host memory,
-    /// before the next step moves them. One the budget or the host has no room for, or the model
-    /// cannot copy, is not saved; only a device error fails the step.
+    /// [`Scheduler::cut_saves`]) to host memory, or each checkpoint to a file of its own where the
+    /// engine may write to disk ([`EngineOptions::kv_spill_bytes`]), through [`Engine::stage`],
+    /// before the next step moves them. One the budget or the host has no room for, that the
+    /// disk does not take, or that the model cannot copy, is not saved; only a device error fails
+    /// the step.
     fn save_checkpoints(&mut self) -> Result<(), KError> {
         let model = &self.loaded.as_ref().expect("loaded engine").model;
         for (slot, id, n) in std::mem::take(&mut self.sched.cut_saves) {
-            let Some(mut state) = host_bytes(model.state_size()) else {
+            let t0 = Instant::now();
+            if state_prealloc() {
+                self.prealloc.fill(&mut self.spare_states, true);
+            }
+            let Some(mut state) = state_buffer(&mut self.spare_states, model.state_size()) else {
                 continue;
             };
+            touch_mark("cut", &mut state);
+            let t1 = Instant::now();
+            if self.saves.on {
+                match (self.saves).queue(&**model, &self.s, slot, state, SaveTo::Cut(id, n))? {
+                    None => {
+                        save_mark("cut_queued", t0, t1);
+                        continue;
+                    }
+                    Some(back) => state = back,
+                }
+            }
             match model.save_state(&self.s, slot, &mut state) {
                 Ok(()) => self.sched.keep_cut(id, n, state),
                 Err(KError::Unsupported | KError::InvalidArg) => {}
                 Err(e) => return Err(e),
             }
+            save_mark("cut", t0, t1);
         }
+        // The slots row snapshots of cut saves held for the step, copied out above.
+        self.sched.release_scratch();
+        // In files, the checkpoints hold no host memory of their own: 2 GiB of them in host
+        // memory, which no fit counts, swapped on the 24 GB M5 at 8 chats, and each one's new
+        // buffer took 25-115 ms to find (G8/G9, 9 Dec).
+        let n = model.state_size();
+        let disk = self.sched.kv_spill_bytes > 0 && crate::prefix::checkpoint_files();
         for (slot, block) in std::mem::take(&mut self.sched.saves) {
-            let Some(mut state) = self.sched.prefix.reserve(model.state_size()) else {
+            let t0 = Instant::now();
+            if disk {
+                let prefix = &mut self.sched.prefix;
+                if !prefix.wants_checkpoint(block) || !prefix.fits(n) {
+                    continue;
+                }
+                if (self
+                    .stage
+                    .try_reserve_exact(n.saturating_sub(self.stage.len())))
+                .is_err()
+                {
+                    continue;
+                }
+                self.stage.resize(n, 0);
+                let t1 = Instant::now();
+                match save_waiting(&mut self.saves, &**model, &self.s, slot, &mut self.stage) {
+                    Ok(()) => {}
+                    Err(KError::Unsupported | KError::InvalidArg) => continue,
+                    Err(e) => return Err(e),
+                }
+                save_mark("checkpoint_file", t0, t1);
+                let t2 = Instant::now();
+                let file = (unnamed_file(self.opts.kv_spill_dir.as_deref()))
+                    .and_then(|mut f| f.write_all(&self.stage).map(|()| f));
+                match file {
+                    Ok(file) => self.sched.prefix.keep_file(block, file, n),
+                    Err(e) => {
+                        static SAID: AtomicBool = AtomicBool::new(false);
+                        if !SAID.swap(true, Ordering::Relaxed) {
+                            eprintln!("larch: a checkpoint could not be written to disk ({e})");
+                        }
+                    }
+                }
+                // Its "read" is the write: the bytes into the file (the OS's page cache).
+                save_mark("checkpoint_write", t2, t2);
+                continue;
+            }
+            let Some(mut state) = self.sched.prefix.reserve(n) else {
                 continue;
             };
-            match model.save_state(&self.s, slot, &mut state) {
+            let t1 = Instant::now();
+            match save_waiting(&mut self.saves, &**model, &self.s, slot, &mut state) {
                 Ok(()) => self.sched.prefix.keep(block, state),
                 Err(KError::Unsupported | KError::InvalidArg) => {}
                 Err(e) => return Err(e),
             }
+            save_mark("checkpoint", t0, t1);
         }
         // A pin read's last mark goes once its next one is saved.
         for (new, old) in std::mem::take(&mut self.sched.retire) {
@@ -4203,11 +5199,12 @@ impl Engine {
                     pin_cold(c.session, "another model, layout or past max_context");
                     continue;
                 }
-                let state =
-                    (pin.checkpoint).map(|a| Arc::try_unwrap(a).unwrap_or_else(|a| (*a).clone()));
-                let blocks =
-                    self.sched
-                        .carry_in_pin(c.session, pin.namespace, &c.seq.tokens, state);
+                let blocks = (self.sched).carry_in_pin(
+                    c.session,
+                    pin.namespace,
+                    &c.seq.tokens,
+                    pin.checkpoint,
+                );
                 if blocks.len() < n {
                     pin_cold(c.session, ("no room", blocks.len(), n));
                 }
@@ -4433,6 +5430,8 @@ impl Engine {
             start_pool(&mut self.sched, &loaded, &self.s);
             self.sched.set_state_slots(loaded.model.state_slots());
             self.sched.state_size = loaded.model.state_size();
+            self.sched.row_snapshots =
+                loaded.model.row_snapshots() && crate::sched::snapshot_in_step();
             let (layers, block) = kv_layout(loaded.model.config(), loaded.kv_dtype);
             self.sched.kv_block_bytes = 2 * layers * block;
             self.sched.kv_spill_bytes = self.opts.kv_spill_bytes;
@@ -4944,7 +5943,7 @@ impl Engine {
         let waiting = self.sched.unstarted();
         let l = self.loaded.as_ref().expect("loaded engine");
         let kv = plan.denied == Some(Denied::Kv);
-        let seats = plan.denied == Some(Denied::Seats) && l.model.state_slots() < l.plain_slots;
+        let seats = plan.denied == Some(Denied::Seats) && l.seat_slots() < l.plain_slots;
         let preempted = plan.preempted_for_blocks;
         let demand = l.draft.is_some()
             && self.sched.demand_blocks() > l.info.deployment.kv_pool_blocks as usize;
@@ -5217,7 +6216,7 @@ impl Engine {
     fn limits(&self) -> Limits {
         let loaded = self.loaded.as_ref().expect("loaded engine");
         // Past the state slots, requests wait until a slot frees or `grow_seats` adds one.
-        let seats = match loaded.model.state_slots() {
+        let seats = match loaded.seat_slots() {
             0 => usize::MAX,
             n => n as usize,
         };
@@ -5235,6 +6234,10 @@ impl Engine {
     }
 
     fn step(&mut self) -> Result<(), KError> {
+        // The states read while the last step ran: no longer, before anything moves or loads one.
+        if let Some(warm) = self.warm.take() {
+            warm.stop();
+        }
         if self.failed() {
             return Ok(());
         }
@@ -5244,6 +6247,10 @@ impl Engine {
             self.sh.watch.begin(self.sh.now());
         }
         self.ab_boundary();
+        if verify_drain() {
+            phase_mark("drain");
+            self.s.sync()?;
+        }
         phase_mark("sched");
         let start = self.sh.now();
         // What the unit cache holds, for the plan's image rules (`Scheduler::image_chunk`).
@@ -5272,6 +6279,7 @@ impl Engine {
             loaded.draft = None;
         }
         self.sched.check_spares = loaded.model.check_spares_free().map(|n| n as usize);
+        self.sched.guess_in_prompt = self.mix && !self.mixed_refused && loaded.model.mixed_checks();
         let mut plan = match &loaded.draft {
             Some(draft) => {
                 let mut d = DraftStep {
@@ -5290,6 +6298,11 @@ impl Engine {
             None => self.sched.schedule_with(&lim, start, None),
         };
         phase_mark("prep");
+        // This step's loads from host memory, read while the engine thread moves KV and spills
+        // states below; the loads wait for the rest.
+        if state_warm() {
+            self.warm = Warm::start(ram_states(&plan.loads));
+        }
         self.watch_pressure(&plan, start);
         // The plan's reclaims reach the ring before anything below can fail, so no span ever names
         // a ReclaimEvent that was not written.
@@ -5304,16 +6317,40 @@ impl Engine {
             plan.cap_blocked = self.sched.cap_blocked(&lim);
         }
         // Before anything in the step writes a block.
+        phase_mark("prep:move_kv");
         self.move_kv(Some(&mut plan))?;
         let loaded = self.loaded.as_mut().expect("loaded engine");
         // Before anything in the step writes a slot: the parked states whose slots it took go to
         // host memory. One the host has no room for, or the model cannot copy, goes whole.
+        phase_mark("prep:spills");
         for (slot, session) in std::mem::take(&mut plan.spills) {
-            let copy = host_bytes(loaded.model.state_size()).map(|mut state| {
-                (loaded.model.save_state(&self.s, slot, &mut state)).map(|()| state)
-            });
+            let t0 = Instant::now();
+            if state_prealloc() {
+                self.prealloc.fill(&mut self.spare_states, true);
+            }
+            let copy =
+                state_buffer(&mut self.spare_states, loaded.model.state_size()).map(|mut state| {
+                    touch_mark("spill", &mut state);
+                    let t1 = Instant::now();
+                    if self.saves.on {
+                        let to = SaveTo::Spill(session);
+                        match (self.saves).queue(&*loaded.model, &self.s, slot, state, to)? {
+                            None => {
+                                save_mark("spill_queued", t0, t1);
+                                return Ok(None);
+                            }
+                            Some(back) => state = back,
+                        }
+                    }
+                    let saved =
+                        (loaded.model.save_state(&self.s, slot, &mut state)).map(|()| Some(state));
+                    save_mark("spill", t0, t1);
+                    saved
+                });
             match copy {
-                Some(Ok(state)) => self.sched.spilled(session, Some(state)),
+                Some(Ok(Some(state))) => self.sched.spilled(session, Some(state)),
+                // Queued: the scheduler has it once it lands ([`Engine::finish_saves`]).
+                Some(Ok(None)) => {}
                 None => self.sched.spilled(session, None),
                 Some(Err(e @ (KError::Unsupported | KError::InvalidArg))) => {
                     // Every model with state slots should save them: a missing save is a gap.
@@ -5328,6 +6365,7 @@ impl Engine {
                 Some(Err(e)) => return Err(e),
             }
         }
+        phase_mark("prep:slots");
         // A rewound slot that sits this step out (parked, freed or waiting) goes home, so a spare
         // holds only a sequence that steps (and goes home unless it checks again) or a snapshot.
         if loaded.model.state_slots() > 0 && self.opts.guessing() {
@@ -5395,23 +6433,78 @@ impl Engine {
         self.sh.host.lock().unwrap_or_else(|e| e.into_inner()).step = self.step;
         // Before the step: each load and copy is a state where its row starts, a checkpoint's
         // or its snapshot.
-        let model = &mut self.loaded.as_mut().expect("loaded engine").model;
-        for (slot, state) in &plan.loads {
-            model.load_state(&self.s, *slot, state)?;
+        phase_mark("prep:loads");
+        if let Some(warm) = self.warm.take() {
+            let t = Instant::now();
+            let pages = warm.wait();
+            if state_touch_time() {
+                eprintln!("larch_state_warm,{pages},{}", t.elapsed().as_micros());
+            }
         }
+        let model = &mut self.loaded.as_mut().expect("loaded engine").model;
+        let mut unread = Vec::new();
+        for (slot, state) in &plan.loads {
+            let t0 = Instant::now();
+            match state.read(&mut self.stage) {
+                Ok(bytes) => {
+                    let ram = matches!(state, Checkpoint::Ram(..));
+                    let touch = ram.then(|| load_touch(bytes)).flatten();
+                    let t1 = Instant::now();
+                    model.load_state(&self.s, *slot, bytes)?;
+                    if let Some(touch) = touch {
+                        let load = t1.elapsed().as_micros();
+                        eprintln!("larch_state_load,ram,{},{load}", touch.as_micros());
+                    }
+                }
+                Err(e) => {
+                    eprintln!("larch: a checkpoint could not be read back from disk ({e})");
+                    unread.push((*slot, state.clone()));
+                }
+            }
+            if verify_time_on() && matches!(state, Checkpoint::File(..)) {
+                eprintln!("larch_state_load,file,{}", t0.elapsed().as_micros());
+            }
+        }
+        // A loaded state that only this plan held (a parked one from host memory) is a spare.
+        for (_, state) in std::mem::take(&mut plan.loads) {
+            if let Checkpoint::Ram(state) = state
+                && let Ok(state) = Arc::try_unwrap(state)
+            {
+                spare_state(&mut self.spare_states, state);
+            }
+        }
+        // Each request that was to start at one starts again from what the cache still holds.
+        for (slot, state) in unread {
+            self.sched.checkpoint_load_failed(slot, &state, &mut plan);
+        }
+        if plan.is_empty() {
+            return Ok(());
+        }
+        let model = &mut self.loaded.as_mut().expect("loaded engine").model;
         for &(from, to) in &plan.copies {
             model.copy_state(&self.s, from, to)?;
+        }
+        for &(_, slot, row, into) in &plan.row_snaps {
+            model.snapshot_row(slot, row, into)?;
         }
         let before = (self.sched.guess_max > 0).then(|| self.sh.now());
         let as_check = self.decodes_as_check(&plan);
         let treed =
             (plan.prefill.iter()).any(|p| self.sched.req(p.0).is_some_and(|r| !r.tree.is_empty()));
+        // The next starts' states, read while this step runs.
+        if state_warm() {
+            let (n, most) = WARM_AHEAD;
+            self.warm = Warm::start(self.sched.warm_states(n, most));
+        }
         phase_mark("exec");
         let wall = Instant::now();
         let ran = match self.execute(&plan) {
             // A backend without the check kernels: the model refused the step before any op, so
-            // each check runs as its decode row and no step guesses again.
+            // each check runs as its decode row and no step guesses again. A check step with prompt
+            // chunks refused only stops such steps.
             Err(KError::Unsupported) if plan.guessed > 0 || as_check => {
+                let mixed = plan.prompts > 0;
+                let checkable = self.sched.checkable;
                 let loaded = self.loaded.as_mut().expect("loaded engine");
                 for (_, slot) in checks.drain(..) {
                     // A check whose step did not run is dropped (InvalidArg); one that ran in
@@ -5429,9 +6522,13 @@ impl Engine {
                 }
                 // A backend without the tree entries checks chains from now on; one without
                 // checks at all never guesses again.
-                match treed {
-                    true => self.sched.trees = false,
-                    false => self.sched.checkable = Some(false),
+                match (mixed, treed) {
+                    (true, _) => {
+                        self.mixed_refused = true;
+                        self.sched.checkable = checkable;
+                    }
+                    (false, true) => self.sched.trees = false,
+                    (false, false) => self.sched.checkable = Some(false),
                 }
                 self.sched.logits(&plan, &mut loaded.staging.rows);
                 self.execute(&plan)
@@ -5451,10 +6548,11 @@ impl Engine {
             gpu_ns,
             kv_tokens,
         );
-        // A plain decode step or a check step (which feeds no prompt) prices the next checks; a
+        // A plain decode step or a check step feeding no prompt prices the next checks; a
         // backend without GPU timing gives the step's own time.
+        let priced = before.is_some() && prices_checks(&plan, captured);
         if let Some(before) = before
-            && prices_checks(&plan, captured)
+            && priced
         {
             let ns = gpu_ns.unwrap_or_else(|| self.sh.now().saturating_sub(before));
             // A check's draft forward ran during scheduling, outside `before` and `gpu_ns`: the
@@ -5472,7 +6570,9 @@ impl Engine {
         if self.sched.tapping() {
             self.publish_taps();
         }
+        phase_mark("post:observe");
         self.observe_drafts(&plan)?;
+        phase_mark("post:checks");
         self.move_tree_kv(&plan)?;
         let loaded = self.loaded.as_mut().expect("loaded engine");
         for (id, slot) in checks {
@@ -5483,6 +6583,14 @@ impl Engine {
                 false => loaded.model.end_tree_check(&self.s, slot, &r.path[..fed])?,
             }
         }
+        // The rewinds' queued work as one pass, before anything (a capture too) touches the state.
+        loaded.model.settle_checks(&self.s)?;
+        // Measuring: the work queued above (draft caches, folds) ends here, not in a save's first wait.
+        if verify_drain() {
+            phase_mark("post:drain");
+            self.s.sync()?;
+        }
+        phase_mark("post:complete");
         self.sched.complete(
             &plan,
             self.loaded
@@ -5493,13 +6601,24 @@ impl Engine {
                 .drain(..),
             self.sh.now(),
         );
+        phase_mark("post:save");
+        // The saves queued before the step's kernels landed while they ran.
+        self.finish_saves()?;
         self.save_checkpoints()?;
         // Turns that parked here may have moved older KV out (finish's bound on parked blocks):
         // copied now, before anything between steps (a pin's upload) takes the freed blocks.
+        phase_mark("post:move_kv");
         self.move_kv(None)?;
+        phase_mark("post:tail");
         let now = self.sh.now();
-        if let Some(d) = &mut self.loaded.as_mut().expect("loaded engine").draft {
+        let loaded = self.loaded.as_mut().expect("loaded engine");
+        if let Some(d) = &mut loaded.draft {
             d.finished(|id| self.sched.req(id).is_none(), now);
+        }
+        // The next step's saves' buffers, allocated while it runs.
+        if state_prealloc() {
+            self.prealloc.fill(&mut self.spare_states, false);
+            (self.prealloc).ask(&self.spare_states, loaded.model.state_size());
         }
         let t = &self.sched.tot;
         if plan.guess_room > 0 {
@@ -5536,6 +6655,11 @@ impl Engine {
         self.flush_spans();
         let dur = self.sh.now().saturating_sub(start);
         self.sh.watch.complete(self.sh.now(), Some(dur));
+        // The host's part of a priced step, where the device timed it (price_host).
+        if let Some(gpu) = gpu_ns.filter(|_| priced && price_host()) {
+            let host = dur.saturating_sub(gpu.saturating_add(plan.draft_ns));
+            self.sched.costs.record_host(host);
+        }
         if let Some(tier) = self.sample_tier(self.step) {
             let sample = self.sample_record(&plan, dur, gpu_ns, kv_tokens, replayed, captured);
             self.push(tier, &sample);
@@ -5578,15 +6702,23 @@ impl Engine {
         decodes_as_check(exact, self.sched.guess_max, self.sched.checkable, plan)
     }
 
-    /// The next step's `attn_splits`. Checks are exact only at the decode rows' own nonzero splits.
-    /// The Metal backend's pick depends on the step's rows and table width, which a check changes,
-    /// so guessing pins the pick while checks can run: 16 is what it takes for up to 10 decode rows
-    /// on an M5 past 256 tokens. After a refused check decode is plain again.
+    /// The next step's `attn_splits` ([`decode_splits`]). Checks are exact only at the decode rows'
+    /// own nonzero splits. The Metal backend's pick depends on the step's rows and table width,
+    /// which a check changes, so guessing pins the pick while checks can run at it: 16 is what it
+    /// takes for up to 10 decode rows on an M5 past 256 tokens. After a refused check decode is
+    /// plain again.
     fn attn_splits(&self) -> u32 {
-        match self.value(knob_id::ATTN_DECODE_SPLITS) as u32 {
-            0 if self.sched.guess_max > 0 && self.sched.checkable != Some(false) => GUESS_SPLITS,
-            splits => splits,
-        }
+        let guessing = self.sched.guess_max > 0 && self.sched.checkable != Some(false);
+        let knob = self.value(knob_id::ATTN_DECODE_SPLITS) as u32;
+        decode_splits(knob, guessing, self.checks_take_decode_splits())
+    }
+
+    /// Whether this load's check rows attend at decode's split count, so guessing pins it: every
+    /// backend but Metal ([`larch_model::checks_take_decode_splits`]; their checks are exact), and
+    /// Metal with exact checks, `LARCH_CHECK_SPAN=0` or `LARCH_FAST_CHECK_SPLITS=0`.
+    fn checks_take_decode_splits(&self) -> bool {
+        let metal = (self.loaded.as_ref()).is_some_and(|l| l.info.caps.backend == Backend::Metal);
+        !metal || larch_model::checks_take_decode_splits(KBackend::Metal) || !fast_check_splits()
     }
 
     /// After a step of draft trees: each check's kept rows past the first to the positions after
@@ -5658,6 +6790,7 @@ impl Engine {
         );
         let n = st.tap_rows;
         let mut row = 0u32;
+        let mut fed = Vec::new();
         for (id, start, len) in chunks {
             let first = row;
             row += len as u32;
@@ -5675,20 +6808,16 @@ impl Engine {
                 true => (first..first + kept).collect(),
                 false => r.path[..kept as usize].iter().map(|&t| first + t).collect(),
             };
-            let (session, untapped) = (r.parks_as(), !st.drafted);
-            draft.observe(
-                &self.s,
-                &*loaded.model,
+            fed.push(Fed {
                 id,
-                session,
+                session: r.parks_as(),
                 start,
-                n,
-                &rows,
-                &r.seq.tokens,
-                untapped,
-            )?;
+                rows,
+                seq: &r.seq.tokens,
+                untapped: !st.drafted,
+            });
         }
-        Ok(())
+        draft.observe(&self.s, &*loaded.model, n, &fed)
     }
 
     /// Hands each tapped request its rows from the step's download, at the step boundary: they
@@ -5819,9 +6948,10 @@ impl Engine {
         // ponytail: deltas and adapters run eager (their buffers are the version's, with no host
         // sync); capture them with the version in the graph key when a fully resident MoE shows the
         // eager cost (a host-expert layer refuses them too: the target MoE on 16 GB measured no gap).
-        // A check step's chunks are all checks (the scheduler keeps prompts out of it), which the
-        // model computes as decode rows at decode's `splits`. It captures at its exact shape on the
-        // second hit; per-chunk lengths and row values are data the replay reads.
+        // A check step's chunks are all checks (the scheduler keeps prompts out of it unless
+        // LARCH_GUESS_IN_PROMPT=1, whose mixed steps run eager), which the model computes as decode
+        // rows at decode's `splits`. It captures at its exact shape on the second hit; per-chunk
+        // lengths and row values are data the replay reads.
         // A drafter taps every row of every step but one that taps activations, whose sequences
         // then lose their draft context (see `Draft::observe`). Its taps land in fixed buffers
         // whatever it taps, so a pure decode step captures them; its graphs get their own keys.
@@ -5859,6 +6989,7 @@ impl Engine {
             || self.sched.version != 0
             || (*drafted && backend != Backend::Cuda)
             || images
+            || plan.prompts > 0
         {
             None
         } else if plan.guessed > 0 {
@@ -6170,9 +7301,10 @@ impl Engine {
         }
         if treed {
             // Each check row's mask: its parent's and its own bit (a chain's parent the row before).
+            // Prompt chunks after the checks attend causally: their rows' masks stay 0, unread.
             let masks = &mut packed[tree_at..];
             let mut m = 0;
-            for &(id, _, len) in &plan.prefill {
+            for &(id, _, len) in plan.checks() {
                 let tree = &req(id).tree;
                 for t in 0..len {
                     let parent = match t {
@@ -6259,6 +7391,10 @@ impl Engine {
             logits_rows: t(7)?,
             attn_splits: splits,
             check: as_check,
+            prompt_chunks: plan.prompts as u32,
+            prompt_rows: (plan.prefill[plan.prefill.len() - plan.prompts..].iter())
+                .map(|p| p.2 as u32)
+                .sum(),
             tree_mask: match treed {
                 true => Some(Tensor::new(
                     &loaded.input,
@@ -6581,6 +7717,8 @@ impl Engine {
             k += len;
         }
         let after = Event::record(&self.s)?;
+        // The state copies queued before the step ran ahead of its kernels: read while they run.
+        self.saves.land()?;
         out.resize(candidates + scored + tap_len, 0);
         download(&self.s, &loaded.samp, out)?;
         loaded.model.step_status()?;
@@ -7341,11 +8479,12 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use super::spill_budget;
+    use super::{KvStages, kv_from_file_on, kv_read_group, kv_stage, kv_to_file, spill_budget};
     use crate::fit::fit;
     use larch_kernels::{CPU, DType, KError, KvPool, Stream, Tensor};
     use larch_model::{Arch, FakeModel, Model, ModelConfig, StepBatch, Transformer, tiny};
     use larch_records::{Backend, EngineError, HealthState, LoadError, RejectReason, knob_id};
+    use std::time::Duration;
 
     use super::{
         Capture, Dims, EffectiveConfig, Engine, FitPlan, GRAPH_BYTES, GraphKey, Loaded, Partial,
@@ -7419,6 +8558,95 @@ mod tests {
         assert!(!weights_mapped(Cuda, Some(1), false));
     }
 
+    /// A state save takes a spare buffer of its size before a new one, and the spares stay at
+    /// most [`SPARE_STATES`].
+    #[test]
+    fn state_saves_reuse_spare_buffers() {
+        use crate::engine::{SPARE_STATES, spare_state, state_buffer};
+        let mut spare = Vec::new();
+        for i in 0..6u8 {
+            spare_state(&mut spare, vec![i; 8]);
+        }
+        assert_eq!(spare.len(), SPARE_STATES);
+        let reused = state_buffer(&mut spare, 8).unwrap();
+        let last = (SPARE_STATES - 1) as u8;
+        assert_eq!(
+            reused,
+            vec![last; 8],
+            "the last spare kept, not a new zeroed buffer"
+        );
+        assert_eq!(spare.len(), SPARE_STATES - 1);
+        assert_eq!(state_buffer(&mut spare, 16).unwrap(), vec![0u8; 16]);
+        assert_eq!(
+            spare.len(),
+            SPARE_STATES - 1,
+            "no spare of another size taken"
+        );
+    }
+
+    /// [`Warm`] reads one byte of each 16 KiB page of its states and then lets them go, so a
+    /// load, move or spare after [`Warm::wait`] or [`Warm::stop`] finds no other owner; a stop
+    /// asked before a page reads no more; no state, no thread.
+    #[test]
+    fn a_warm_thread_reads_every_page_and_lets_go() {
+        use crate::engine::{Warm, ram_states, touch_pages};
+        use crate::prefix::Checkpoint;
+        use std::sync::atomic::AtomicBool;
+        let (a, b) = (Arc::new(vec![1u8; 100_000]), Arc::new(vec![2u8; 16 << 10]));
+        let warm = Warm::start(vec![a.clone(), b.clone()]).expect("a thread");
+        assert_eq!(warm.wait(), 7 + 1);
+        assert_eq!((Arc::strong_count(&a), Arc::strong_count(&b)), (1, 1));
+        assert_eq!(
+            touch_pages(std::slice::from_ref(&a), &AtomicBool::new(true)),
+            0
+        );
+        let warm = Warm::start(vec![a.clone(), b.clone()]).expect("a thread");
+        assert!(warm.stop() <= 8);
+        assert_eq!((Arc::strong_count(&a), Arc::strong_count(&b)), (1, 1));
+        assert!(Warm::start(Vec::new()).is_none());
+        let loads = [
+            (0, Checkpoint::Ram(a.clone())),
+            (1, Checkpoint::Ram(b.clone())),
+        ];
+        let states = ram_states(&loads);
+        assert!(Arc::ptr_eq(&states[0], &a) && Arc::ptr_eq(&states[1], &b));
+    }
+
+    /// [`Prealloc`]'s thread allocates zeroed buffers of the asked size until they and the spares
+    /// make [`SPARE_STATES`]; a save takes them as spares, and the next asks only refill what the
+    /// saves took.
+    #[test]
+    fn preallocated_state_buffers_refill_the_spares() {
+        use crate::engine::{Prealloc, SPARE_STATES, state_buffer};
+        use std::time::Instant;
+        let (mut p, mut spare) = (Prealloc::default(), Vec::new());
+        p.fill(&mut spare, true);
+        assert!(spare.is_empty(), "nothing asked, nothing given");
+        p.ask(&spare, 0);
+        assert_eq!(p.pending, 0, "a model without states asks none");
+        p.ask(&spare, 8);
+        assert_eq!(p.pending, SPARE_STATES);
+        p.ask(&spare, 8);
+        assert_eq!(p.pending, SPARE_STATES, "asked once until they come back");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while p.pending > 0 && Instant::now() < deadline {
+            p.fill(&mut spare, true);
+        }
+        assert_eq!((p.pending, spare.len()), (0, SPARE_STATES));
+        let taken = state_buffer(&mut spare, 8).unwrap();
+        assert_eq!(taken, vec![0u8; 8], "a zeroed buffer of the asked size");
+        p.ask(&spare, 8);
+        assert_eq!(p.pending, 1, "only the one taken is asked again");
+        // A save that finds no spare waits for the one in flight; one that finds one does not.
+        spare.clear();
+        p.fill(&mut spare, true);
+        assert_eq!(
+            (p.pending, spare.len()),
+            (0, 1),
+            "a save waits for the one in flight"
+        );
+    }
+
     /// A layer copy goes span by span over the blocks sorted by id: consecutive ids join whatever
     /// the list's order (a chat's blocks run down, last block first), a read also joins over
     /// short gaps, and a span ends at its cap. A wrap at `u32::MAX` is a gap like any other.
@@ -7485,6 +8713,142 @@ mod tests {
         );
         let past = layer_download(&s, (&k, &v), n_blocks, 1, &[39, 40], &mut back[..4 * block]);
         assert!(matches!(past, Err(KError::InvalidArg)));
+    }
+
+    /// A spill staged on the device and written on a thread ([`kv_stage`]) writes the same file
+    /// as [`kv_to_file`], blocks in any order and named twice included, and hands its stage back.
+    #[test]
+    fn a_staged_kv_spill_writes_what_kv_to_file_does() {
+        let dev = larch_kernels::Device::open(CPU).unwrap();
+        let s = Stream::new(&dev).unwrap();
+        let (block, n_blocks, layers) = (8usize, 40u64, 3usize);
+        let size = layers as u64 * n_blocks * block as u64;
+        let pool = || larch_kernels::Buffer::alloc(&dev, size).unwrap();
+        let (k, v) = (pool(), pool());
+        let fill = |m: u64| (0..size).map(|i| (i * m % 251) as u8).collect::<Vec<_>>();
+        s.upload(&k, 0, &fill(3)).unwrap();
+        s.upload(&v, 0, &fill(7)).unwrap();
+        let mut stages = KvStages::default();
+        for blocks in [
+            vec![30u32, 29, 28, 20, 18, 16, 3, 39, 0],
+            vec![7, 7, 8],
+            vec![12],
+        ] {
+            let shape = (n_blocks, layers, block);
+            let mut took = [Duration::ZERO; 2];
+            let mut want = kv_to_file(&s, (&k, &v), shape, &blocks, None, &mut took)
+                .unwrap()
+                .unwrap();
+            let st = kv_stage(&s, (&k, &v), shape, &blocks, &mut stages)
+                .unwrap()
+                .expect("the CPU device has link memory and copies");
+            s.sync().unwrap();
+            let file = tempfile::tempfile().unwrap();
+            let mut got = file.try_clone().unwrap();
+            st.write(file, stages.back.0.clone()).unwrap();
+            let read = |f: &mut std::fs::File| {
+                use std::io::{Read, Seek};
+                let mut b = Vec::new();
+                f.rewind().unwrap();
+                f.read_to_end(&mut b).unwrap();
+                b
+            };
+            assert_eq!(read(&mut got), read(&mut want), "{blocks:?}");
+            stages
+                .free
+                .push(stages.back.1.try_recv().expect("the stage comes back"));
+        }
+        let ghost = kv_stage(&s, (&k, &v), (n_blocks, layers, block), &[40], &mut stages);
+        assert!(matches!(ghost, Err(KError::InvalidArg)));
+    }
+
+    /// Parked KV read back on several threads at once (LARCH_KV_READ_THREADS) lands the same bytes in the same
+    /// blocks as one layer after another, whole or from a cut, and a layer past KV_READ_BYTES reads alone.
+    #[test]
+    fn parked_kv_reads_back_the_same_on_several_threads() {
+        let dev = larch_kernels::Device::open(CPU).unwrap();
+        let s = Stream::new(&dev).unwrap();
+        let (block, n_blocks, layers) = (8usize, 40u64, 5usize);
+        let shape = (n_blocks, layers, block);
+        let size = layers as u64 * n_blocks * block as u64;
+        let pool = || larch_kernels::Buffer::alloc(&dev, size).unwrap();
+        let (k, v) = (pool(), pool());
+        let fill = |m: u64| (0..size).map(|i| (i * m % 251) as u8).collect::<Vec<_>>();
+        s.upload(&k, 0, &fill(3)).unwrap();
+        s.upload(&v, 0, &fill(7)).unwrap();
+        let bytes = |b: &larch_kernels::Buffer| {
+            let mut out = vec![0u8; size as usize];
+            s.download(b, 0, &mut out).unwrap();
+            out
+        };
+        let spilled = vec![30u32, 29, 28, 20, 18, 16, 3, 39, 0];
+        let mut took = [Duration::ZERO; 2];
+        let file = kv_to_file(&s, (&k, &v), shape, &spilled, None, &mut took)
+            .unwrap()
+            .unwrap();
+        // (where the load starts in the file, the blocks it lands in)
+        for (skip, into) in [
+            (0, vec![1u32, 2, 5, 6, 7, 9, 10, 11, 33]),
+            (4, vec![21, 22, 23, 4, 8]),
+        ] {
+            let landed: Vec<_> = [1, 2, 3, 5, 8]
+                .into_iter()
+                .map(|threads| {
+                    let (k2, v2) = (pool(), pool());
+                    s.upload(&k2, 0, &vec![0u8; size as usize]).unwrap();
+                    s.upload(&v2, 0, &vec![0u8; size as usize]).unwrap();
+                    let mut load = crate::sched::KvLoad {
+                        session: 1,
+                        blocks: into.clone(),
+                        skip,
+                        total: spilled.len(),
+                        file: file.try_clone().unwrap(),
+                    };
+                    let ok = kv_from_file_on(&s, (&k2, &v2), shape, &mut load, &mut took, threads);
+                    assert!(ok.unwrap(), "skip {skip}, {threads} threads");
+                    (bytes(&k2), bytes(&v2))
+                })
+                .collect();
+            assert!(landed.windows(2).all(|w| w[0] == w[1]), "skip {skip}");
+            // Each landed block holds its spilled block's bytes in every layer.
+            let (src_k, src_v) = (bytes(&k), bytes(&v));
+            for (i, &to) in into.iter().enumerate() {
+                let from = spilled[skip + i];
+                for layer in 0..layers as u64 {
+                    let at = |b: u32| ((layer * n_blocks + u64::from(b)) * block as u64) as usize;
+                    let (a, b) = (at(from), at(to));
+                    assert_eq!(
+                        src_k[a..a + block],
+                        landed[0].0[b..b + block],
+                        "K {from} -> {to}"
+                    );
+                    assert_eq!(
+                        src_v[a..a + block],
+                        landed[0].1[b..b + block],
+                        "V {from} -> {to}"
+                    );
+                }
+            }
+        }
+        // A file shorter than the load fails it, on any number of threads.
+        for threads in [1, 4] {
+            let mut load = crate::sched::KvLoad {
+                session: 1,
+                blocks: vec![1, 2],
+                skip: 8,
+                total: spilled.len(),
+                file: file.try_clone().unwrap(),
+            };
+            let (k2, v2) = (pool(), pool());
+            let ok = kv_from_file_on(&s, (&k2, &v2), shape, &mut load, &mut took, threads);
+            assert!(!ok.unwrap(), "{threads} threads");
+        }
+        assert_eq!(kv_read_group(2 << 20, 10, 4), 4);
+        assert_eq!(kv_read_group(2 << 20, 3, 8), 3);
+        assert_eq!(kv_read_group(20 << 20, 10, 4), 1);
+        assert_eq!(kv_read_group(120 << 20, 10, 8), 1);
+        assert_eq!(kv_read_group(0, 10, 4), 4);
+        assert_eq!(kv_read_group(1 << 20, 10, 0), 1);
     }
 
     /// An encode slice is as many layers as the measured time fits in the step budget, at least one.
@@ -11090,6 +12454,19 @@ mod tests {
         }
     }
 
+    /// LARCH_HYBRID_SLOTS moves [`super::hybrid_slots`]' cap of 8, held to 1 to 40; a value that
+    /// names no count keeps 8.
+    #[test]
+    fn the_hybrid_slot_cap_takes_a_count() {
+        use super::hybrid_slots_cap as cap;
+        assert_eq!(cap(None), 8);
+        assert_eq!(cap(Some("12")), 12);
+        assert_eq!(cap(Some("16")), 16);
+        assert_eq!(cap(Some("0")), 1);
+        assert_eq!(cap(Some("100")), 40);
+        assert_eq!(cap(Some("twelve")), 8);
+    }
+
     /// A plain load (LARCH_EXPERT_CACHE unset) of a hybrid MoE on CUDA splits from a profile shipped
     /// for its model, matched by its routers: one recorded on another of its files (another
     /// quantization, another length) too, one for other routers is another model's. A histogram
@@ -11521,11 +12898,28 @@ mod tests {
         assert_eq!((n, loaded.model.state_slots()), (2, 8));
     }
 
-    /// A hybrid's real loader gives `max_batch_seqs` 16 only 8 state slots on any device; the
+    /// A hybrid's real loader gives `max_batch_seqs` 16 only 8 state slots on any device
+    /// ([`super::hybrid_slots`]; LARCH_HYBRID_SLOTS moves the cap, and the test follows it); the
     /// requests past the slots wait for a seat and all finish, none refused.
     #[test]
     fn a_hybrid_serves_sixteen_seats_on_eight_state_slots() {
-        let path = std::env::temp_dir().join(format!("larch-eight-{}.gguf", std::process::id()));
+        serves_past_its_state_slots("eight");
+    }
+
+    /// [`a_hybrid_serves_sixteen_seats_on_eight_state_slots`] with the cap at 12
+    /// (LARCH_HYBRID_SLOTS=12): 12 state slots, 12 sequences at once, the rest waiting.
+    #[test]
+    fn a_hybrid_serves_twelve_state_slots_where_the_cap_moves() {
+        super::FAKE_HYBRID_SLOTS.set(Some(12));
+        assert_eq!(super::hybrid_slots(16), 12);
+        serves_past_its_state_slots("twelve");
+        super::FAKE_HYBRID_SLOTS.set(None);
+    }
+
+    /// A tiny hybrid at `max_batch_seqs` 16 holds [`super::hybrid_slots`]' slots, runs at most that
+    /// many requests at once, queues 4 more and finishes them all.
+    fn serves_past_its_state_slots(name: &str) {
+        let path = std::env::temp_dir().join(format!("larch-{name}-{}.gguf", std::process::id()));
         std::fs::write(&path, tiny::gguf(Arch::Qwen35, 3)).unwrap();
         let mut opts = EngineOptions::new(path.clone(), CPU);
         opts.max_context = 512;
@@ -11533,9 +12927,10 @@ mod tests {
         let (load, weights) = crate::model_loader(&opts).unwrap();
         let (mut e, h) = Engine::init(opts, load, weights).unwrap();
         std::fs::remove_file(&path).unwrap();
-        assert_eq!(e.loaded.as_ref().unwrap().model.state_slots(), 8);
-        assert_eq!(e.limits().max_batch_seqs, 8);
-        let n = 12u32;
+        let slots = super::hybrid_slots(16);
+        assert_eq!(e.loaded.as_ref().unwrap().model.state_slots(), slots);
+        assert_eq!(e.limits().max_batch_seqs, slots as usize);
+        let n = slots + 4;
         let hs: Vec<_> = (0..n)
             .map(|i| h.submit(Request::new(vec![i + 1; 3], 4)).unwrap())
             .collect();
@@ -11543,8 +12938,8 @@ mod tests {
         let (mut open, mut queued) = (hs.len(), false);
         while open > 0 {
             assert!(e.turn().unwrap());
-            assert!(e.sched.n_running() <= 8);
-            queued |= e.sched.n_running() == 8 && e.sched.n_waiting() > 0;
+            assert!(e.sched.n_running() <= slots as usize);
+            queued |= e.sched.n_running() == slots as usize && e.sched.n_waiting() > 0;
             open -= drain(&hs, &mut out);
         }
         assert!(queued, "requests past the slots waited");
@@ -12046,6 +13441,9 @@ mod tests {
             }
             let (mut e, h) = init?;
             e.sched.drafter = drafter;
+            // Each sequence's check sized on its own (LARCH_GUESS_POOL=0), the path these tests
+            // were written for; a test of the guess pool turns it on.
+            e.sched.pool_guesses = false;
             // Checks as cheap as a decode row, as the CPU's real step times would not be: every
             // check takes all the guesses its sequence may, as before measured draft lengths.
             e.sched.costs = Costs::fixed(|_, _| 1.0);
@@ -13208,11 +14606,13 @@ mod tests {
 
         /// The hybrid tiny model running `turns` one after another, with checkpoints in a budget
         /// of `budget(state bytes)` or with no prefix cache (`None`, today's behaviour), in prompt
-        /// chunks of at most `chunk` tokens: each turn's output.
+        /// chunks of at most `chunk` tokens: each turn's output. With `disk` the engine may write
+        /// to disk, so the checkpoints go to files.
         fn hybrid_turns(
             budget: Option<fn(usize) -> usize>,
             chunk: usize,
             turns: &[Turn],
+            disk: bool,
         ) -> Vec<Out> {
             let prefix = if budget.is_some() { 64 } else { 0 };
             let (mut e, h) = engine(
@@ -13223,15 +14623,23 @@ mod tests {
                 false,
             );
             e.cfg.values[knob_id::PREFILL_CHUNK_TOKENS as usize] = chunk as f64;
+            let state = e.loaded.as_ref().unwrap().model.state_size();
             if let Some(budget) = budget {
-                let state = e.loaded.as_ref().unwrap().model.state_size();
                 e.sched.prefix.state_budget = budget(state);
             }
+            if disk {
+                e.sched.kv_spill_bytes = 1 << 30;
+            }
             let mut outs = Vec::new();
+            let mut files = 0;
             for turn in turns {
                 let r = turn(&outs);
                 outs.extend(drive(&mut e, &[h.submit(r).unwrap()]));
+                files = files.max(e.sched.prefix.files());
             }
+            // Each checkpoint the budget holds, there.
+            let holds = budget.is_some_and(|b| b(state) >= state);
+            assert_eq!(files > 0, disk && holds, "checkpoints in files");
             outs
         }
 
@@ -13275,8 +14683,8 @@ mod tests {
                     assert!(!logprobs || a.logprobs == b.logprobs, "{a:?} {b:?}");
                 }
             };
-            let off = hybrid_turns(None, 512, &turns);
-            let off16 = hybrid_turns(None, 16, &turns);
+            let off = hybrid_turns(None, 512, &turns, false);
+            let off16 = hybrid_turns(None, 16, &turns, false);
             let cached =
                 |outs: &[Out]| -> Vec<u32> { outs.iter().map(|o| o.usage.cached_tokens).collect() };
             // Without them only the parked session reuses: 49 prompt tokens and 4 fed answers.
@@ -13289,12 +14697,15 @@ mod tests {
                 (one, [0, 53, 0, 48, 0, 32, 32], [0, 53, 48, 48, 0, 0, 0]),
                 (none, [0, 53, 0, 0, 0, 0, 0], [0, 53, 0, 0, 0, 0, 0]),
             ] {
-                let on = hybrid_turns(Some(budget), 512, &turns);
-                assert_eq!(cached(&on), want);
-                same(&on, &off, false);
-                let on16 = hybrid_turns(Some(budget), 16, &turns);
-                assert_eq!(cached(&on16), want16);
-                same(&on16, &off16, true);
+                // In host memory and in files alike.
+                for disk in [false, true] {
+                    let on = hybrid_turns(Some(budget), 512, &turns, disk);
+                    assert_eq!(cached(&on), want, "disk {disk}");
+                    same(&on, &off, false);
+                    let on16 = hybrid_turns(Some(budget), 16, &turns, disk);
+                    assert_eq!(cached(&on16), want16, "disk {disk}");
+                    same(&on16, &off16, true);
+                }
             }
         }
 
@@ -13433,6 +14844,335 @@ mod tests {
                 prompt = [&prompt[..prompt.len() - 3], &new[..]].concat();
             }
             assert_eq!(cached, [0, 302, 304]);
+        }
+
+        /// A hybrid session's turn takes its history-end snapshot inside its prompt's step (a row
+        /// snapshot), one step a turn fewer than with the chunk cut there and a copy, and the
+        /// later turns, which go on from that snapshot, answer the same from the same history.
+        #[test]
+        fn a_history_end_row_snapshot_saves_a_step_and_answers_the_same() {
+            let turn = |prompt: Vec<u32>| Request {
+                session: 9,
+                keep_kv: true,
+                history_end: prompt.len() as u32 - 3,
+                ..Request::new(prompt, 4)
+            };
+            let run = |in_step: bool| {
+                let (mut e, h) =
+                    engine(Arch::Qwen35, 0, Box::<SuffixDrafter>::default(), 64, false);
+                assert!(e.sched.row_snapshots, "the CPU hybrid snapshots rows");
+                e.sched.row_snapshots = in_step;
+                let mut prompt: Vec<u32> = (1..=40).collect();
+                let (mut outs, mut cached) = (Vec::new(), Vec::new());
+                let start = e.step;
+                for new in [[5, 6, 5, 6, 5], [8, 9, 8, 9, 8], [4, 3, 4, 3, 4]] {
+                    let got = drive(&mut e, &[h.submit(turn(prompt.clone())).unwrap()]).remove(0);
+                    cached.push(got.usage.cached_tokens);
+                    outs.push((got.ids, got.logprobs));
+                    prompt = [&prompt[..prompt.len() - 3], &new[..]].concat();
+                }
+                (outs, cached, e.step - start)
+            };
+            let (cut, cut_cached, cut_steps) = run(false);
+            let (row, row_cached, row_steps) = run(true);
+            assert_eq!(row_cached, cut_cached);
+            assert!(row_cached[1] > 0 && row_cached[2] > 0, "{row_cached:?}");
+            assert_eq!(row_steps + 3, cut_steps, "one prompt step a turn fewer");
+            // The first turn reads its prompt in one chunk where the cut run reads two, which
+            // round apart in f32: the same tokens. The later turns go on from the snapshot either
+            // way, so the two snapshots are the same state: the same answers to the bit.
+            assert_eq!(row[0].0, cut[0].0);
+            assert_eq!(row[1..], cut[1..]);
+        }
+
+        /// Two sessions taking turns on one state slot each beside a parked one (every slot a
+        /// running or parked sequence's, as 16 conversations on 4 seats leave them): a turn's cut
+        /// save still runs as a row snapshot, into the slot of a parked state that moves out of
+        /// it ([`crate::sched::Scheduler::cut_room`]), so no checkpoint is missed and each turn
+        /// takes one prompt step fewer, answering the same tokens.
+        #[test]
+        fn a_cut_save_row_snapshot_takes_a_parked_slot() {
+            let turn = |session: u64, prompt: Vec<u32>| Request {
+                session,
+                keep_kv: true,
+                history_end: prompt.len() as u32 - 3,
+                ..Request::new(prompt, 4)
+            };
+            // `together`: both sessions' turns in the same steps, so a start may take the slot
+            // the other's cut save counted on unless the plan holds it (`cut_claims`).
+            let run = |in_step: bool, together: bool, parked: bool| {
+                let (mut e, h) =
+                    engine(Arch::Qwen35, 0, Box::<SuffixDrafter>::default(), 64, false);
+                e.sched.set_state_slots(if together { 3 } else { 2 });
+                e.sched.row_snapshots = in_step;
+                e.sched.cut_room_parked = parked;
+                let mut prompts: [Vec<u32>; 2] = [(1..=40).collect(), (101..=140).collect()];
+                let (mut outs, mut cached) = (Vec::new(), Vec::new());
+                let start = e.step;
+                for k in 0..3u32 {
+                    let reqs: Vec<_> = (0..2)
+                        .map(|c| turn(7 + c as u64, prompts[c].clone()))
+                        .collect();
+                    let got = match together {
+                        true => {
+                            let hs: Vec<_> =
+                                reqs.into_iter().map(|r| h.submit(r).unwrap()).collect();
+                            drive(&mut e, &hs)
+                        }
+                        false => (reqs.into_iter())
+                            .map(|r| drive(&mut e, &[h.submit(r).unwrap()]).remove(0))
+                            .collect(),
+                    };
+                    for (c, got) in got.into_iter().enumerate() {
+                        cached.push(got.usage.cached_tokens);
+                        outs.push(got.ids);
+                        let new: Vec<u32> =
+                            (0..20).map(|i| 50 + (i + 7 * k + c as u32) % 30).collect();
+                        let p = &prompts[c];
+                        prompts[c] = [&p[..p.len() - 3], &new[..]].concat();
+                    }
+                }
+                (outs, cached, e.step - start)
+            };
+            let (cut, cut_cached, cut_steps) = run(false, false, true);
+            let (row, row_cached, row_steps) = run(true, false, true);
+            assert_eq!(row_cached, cut_cached, "no checkpoint missed");
+            assert!(row_cached[2..].iter().all(|&c| c > 0), "{row_cached:?}");
+            // Every turn after the first two: each a parked slot's row snapshot, a step fewer.
+            assert_eq!(row_steps + 6, cut_steps, "{row_steps} vs {cut_steps}");
+            assert_eq!(row, cut);
+            // Without it (the default), free slots only: no row cut save, a step a turn more.
+            let (old, old_cached, old_steps) = run(true, false, false);
+            assert_eq!((old, old_cached), (cut, cut_cached));
+            assert_eq!(
+                old_steps,
+                cut_steps - 1,
+                "only the first turn's history end"
+            );
+            // Side by side, the same answers either way; one history-end snapshot is known to be
+            // lost with it on (cached 32, not 54: LARCH_CUT_ROOM_PARKED stays off by default).
+            let (cut, cut_cached, _) = run(false, true, false);
+            let (row, row_cached, _) = run(true, true, true);
+            assert_eq!(row, cut);
+            assert_eq!(cut_cached, [0, 0, 37, 32, 48, 54]);
+            assert_eq!(row_cached, [0, 0, 37, 32, 48, 32]);
+        }
+
+        /// Three sessions on two seats, a slot each and every seat taken: a start takes the slot
+        /// its finished neighbour parked in, so a cut save finds no slot for its row snapshot and
+        /// the chunk ends at its checkpoint, a step a turn (16 conversations on 4 seats, M5, 10
+        /// Dec: 3 row cuts tried in 129 turns, none ran). A state slot past the seats
+        /// ([`crate::sched::cut_scratch_slots`]) gives it one: a step a turn fewer, every
+        /// checkpoint kept, the same answers.
+        #[test]
+        fn a_scratch_slot_past_the_seats_lets_cut_saves_take_row_snapshots() {
+            let turn = |session: u64, prompt: Vec<u32>| Request {
+                session,
+                keep_kv: true,
+                history_end: prompt.len() as u32 - 3,
+                ..Request::new(prompt, 4)
+            };
+            let run = |in_step: bool, slots: u32, parked: bool| {
+                let (mut e, h) =
+                    engine(Arch::Qwen35, 0, Box::<SuffixDrafter>::default(), 64, false);
+                e.cfg.values[knob_id::MAX_BATCH_SEQS as usize] = 2.0;
+                e.sched.set_state_slots(slots);
+                e.sched.row_snapshots = in_step;
+                e.sched.cut_room_parked = parked;
+                let mut prompts: Vec<Vec<u32>> = (0..3u32)
+                    .map(|c| (1 + 60 * c..=40 + 60 * c).collect())
+                    .collect();
+                let (mut outs, mut cached) = (Vec::new(), Vec::new());
+                let start = e.step;
+                for k in 0..3u32 {
+                    let hs: Vec<_> = (0..3)
+                        .map(|c| h.submit(turn(7 + c as u64, prompts[c].clone())).unwrap())
+                        .collect();
+                    for (c, got) in drive(&mut e, &hs).into_iter().enumerate() {
+                        cached.push(got.usage.cached_tokens);
+                        outs.push(got.ids);
+                        let new: Vec<u32> =
+                            (0..20).map(|i| 50 + (i + 7 * k + c as u32) % 30).collect();
+                        let p = &prompts[c];
+                        prompts[c] = [&p[..p.len() - 3], &new[..]].concat();
+                    }
+                }
+                (outs, cached, e.step - start)
+            };
+            // The chunk cut at every checkpoint (LARCH_SNAPSHOT_IN_STEP=0): the reference.
+            let (cut, cut_cached, cut_steps) = run(false, 2, false);
+            // A slot a seat, as at 16 conversations: no step saved without the switch, one with it.
+            let (old, _, old_steps) = run(true, 2, false);
+            let (seats, _, seats_steps) = run(true, 2, true);
+            assert_eq!((old_steps, seats_steps + 1), (cut_steps, cut_steps));
+            // The scratch slot: every turn after the first three a step fewer, nothing missed.
+            let (row, row_cached, row_steps) = run(true, 3, true);
+            assert_eq!(row_cached, cut_cached, "no checkpoint missed");
+            assert!(row_cached[3..].iter().all(|&c| c > 0), "{row_cached:?}");
+            assert_eq!(row_steps + 6, cut_steps, "{row_steps} vs {cut_steps}");
+            assert_eq!((&old, &seats, &row), (&cut, &cut, &cut));
+        }
+
+        /// A turn short of a state slot for its snapshot saves its own checkpoint at the last block
+        /// before its history end (a cut save): as a row snapshot into a slot held for the step,
+        /// one step a turn fewer than with the chunk cut there, and the turns that go on from that
+        /// checkpoint answer the same from the same history.
+        #[test]
+        fn a_cut_save_row_snapshot_saves_a_step_and_answers_the_same() {
+            let turn = |prompt: Vec<u32>| Request {
+                session: 9,
+                keep_kv: true,
+                history_end: prompt.len() as u32 - 3,
+                ..Request::new(prompt, 4)
+            };
+            let run = |in_step: bool, slots: u32| {
+                let (mut e, h) =
+                    engine(Arch::Qwen35, 0, Box::<SuffixDrafter>::default(), 64, false);
+                // Two slots: a start leaves one free, short of a snapshot's margin (`cut_save`).
+                e.sched.set_state_slots(slots);
+                e.sched.row_snapshots = in_step;
+                let mut prompt: Vec<u32> = (1..=40).collect();
+                let (mut outs, mut cached) = (Vec::new(), Vec::new());
+                let start = e.step;
+                for k in 0..3u32 {
+                    let got = drive(&mut e, &[h.submit(turn(prompt.clone())).unwrap()]).remove(0);
+                    cached.push(got.usage.cached_tokens);
+                    outs.push((got.ids, got.logprobs));
+                    let new: Vec<u32> = (0..20).map(|i| 50 + (i + 7 * k) % 30).collect();
+                    prompt = [&prompt[..prompt.len() - 3], &new[..]].concat();
+                }
+                (outs, cached, e.step - start)
+            };
+            let (cut, cut_cached, cut_steps) = run(false, 2);
+            let (row, row_cached, row_steps) = run(true, 2);
+            assert_eq!(row_cached, cut_cached);
+            assert_eq!(
+                cut_cached,
+                [0, 37, 48],
+                "a snapshot, then a cut save at a block"
+            );
+            assert_eq!(row_steps + 3, cut_steps, "one prompt step a turn fewer");
+            // The same tokens. Each turn's prompt rows run in other chunk shapes here (one chunk,
+            // not two), so their KV rounds apart in f32 and the logprobs differ in the fourth
+            // digit; the row snapshot's state itself is the cut's to the bit (the test above).
+            for (r, c) in row.iter().zip(&cut) {
+                assert_eq!(r.0, c.0);
+                for (a, b) in r.1.iter().zip(&c.1) {
+                    assert!((a - b).abs() < 1e-2, "{r:?} {c:?}");
+                }
+            }
+            // One slot, the turn's own: no slot holds a row snapshot, so the chunk is cut as before
+            // and no checkpoint is missed.
+            let (one, one_cached, one_steps) = run(true, 1);
+            let (one_cut, one_cut_cached, one_cut_steps) = run(false, 1);
+            assert_eq!(
+                (one, one_cached, one_steps),
+                (one_cut, one_cut_cached, one_cut_steps)
+            );
+        }
+
+        /// [`Saves`] (LARCH_STATE_ASYNC_SAVE=1) queues a slot's state into its one link and lands
+        /// it as a waiting save reads it, where it goes: a second queue lands the first, a slot
+        /// the model refuses gives the host buffer back with nothing queued, and a waiting save
+        /// through the link reads the same bytes.
+        #[test]
+        fn a_queued_save_lands_as_the_waiting_one_reads() {
+            use crate::engine::{SaveTo, Saves};
+            let (mut e, h) = engine(Arch::Qwen35, 0, Box::<SuffixDrafter>::default(), 64, false);
+            let turn = Request {
+                session: 9,
+                keep_kv: true,
+                ..Request::new((1..=40).collect(), 4)
+            };
+            drive(&mut e, &[h.submit(turn).unwrap()]);
+            let model = &*e.loaded.as_ref().expect("loaded engine").model;
+            let n = model.state_size();
+            let saved = |slot| {
+                let mut b = vec![0u8; n];
+                model.save_state(&e.s, slot, &mut b).unwrap();
+                b
+            };
+            let (slot, want) = (0..model.state_slots())
+                .map(|slot| (slot, saved(slot)))
+                .find(|(_, b)| b.iter().any(|&x| x != 0))
+                .expect("the parked turn's state in a slot");
+            let mut saves = Saves::default();
+            let queue =
+                |saves: &mut Saves, slot, to| saves.queue(model, &e.s, slot, vec![0; n], to);
+            assert_eq!(queue(&mut saves, slot, SaveTo::Spill(9)).unwrap(), None);
+            assert!(saves.landed.is_empty(), "queued, not landed");
+            assert_eq!(queue(&mut saves, slot, SaveTo::Cut(3, 16)).unwrap(), None);
+            assert_eq!(saves.landed.len(), 1, "the second queue landed the first");
+            saves.land().unwrap();
+            saves.land().unwrap();
+            let landed: Vec<_> = saves.landed.drain(..).collect();
+            let to: Vec<_> = landed.iter().map(|l| l.0).collect();
+            assert_eq!(to, [SaveTo::Spill(9), SaveTo::Cut(3, 16)]);
+            assert!(
+                landed.iter().all(|l| l.1 == want),
+                "each lands the slot's state"
+            );
+            let back = queue(&mut saves, u32::MAX, SaveTo::Spill(9)).unwrap();
+            assert_eq!(back.map(|b| b.len()), Some(n), "refused: the buffer back");
+            assert!(saves.queued.is_none() && !saves.off);
+            let mut out = vec![0u8; n];
+            assert!(saves.read_now(model, &e.s, slot, &mut out).unwrap());
+            assert!(out == want, "the waiting save through the link");
+        }
+
+        /// Saves queued on the device ([`Saves::on`], LARCH_STATE_ASYNC_SAVE=1) answer as waiting
+        /// ones: three sessions on two seats over three turns, so starts spill the parked states
+        /// of the slots they take and turns save their own checkpoints (cut saves) that the next
+        /// turns resume from, give the same tokens, logprobs and cached tokens either way, with
+        /// chunks cut at the checkpoints (two slots) or row snapshots (a scratch slot).
+        #[test]
+        fn queued_saves_answer_as_waiting_ones() {
+            let turn = |session: u64, prompt: Vec<u32>| Request {
+                session,
+                keep_kv: true,
+                history_end: prompt.len() as u32 - 3,
+                ..Request::new(prompt, 4)
+            };
+            let run = |queued: bool, slots: u32, in_step: bool| {
+                let (mut e, h) =
+                    engine(Arch::Qwen35, 0, Box::<SuffixDrafter>::default(), 64, false);
+                e.cfg.values[knob_id::MAX_BATCH_SEQS as usize] = 2.0;
+                e.sched.set_state_slots(slots);
+                e.sched.row_snapshots = in_step;
+                e.sched.cut_room_parked = in_step;
+                e.saves.on = queued;
+                let mut prompts: Vec<Vec<u32>> = (0..3u32)
+                    .map(|c| (1 + 60 * c..=40 + 60 * c).collect())
+                    .collect();
+                let mut outs = Vec::new();
+                for k in 0..3u32 {
+                    let hs: Vec<_> = (0..3)
+                        .map(|c| h.submit(turn(7 + c as u64, prompts[c].clone())).unwrap())
+                        .collect();
+                    for (c, got) in drive(&mut e, &hs).into_iter().enumerate() {
+                        outs.push((got.ids, got.logprobs, got.usage.cached_tokens));
+                        let new: Vec<u32> =
+                            (0..20).map(|i| 50 + (i + 7 * k + c as u32) % 30).collect();
+                        let p = &prompts[c];
+                        prompts[c] = [&p[..p.len() - 3], &new[..]].concat();
+                    }
+                }
+                (outs, e.saves.queues)
+            };
+            for (slots, in_step) in [(2, false), (3, true)] {
+                let (waiting, none) = run(false, slots, in_step);
+                let (queued, (cuts, spills)) = run(true, slots, in_step);
+                assert_eq!(none, (0, 0), "a waiting run queues nothing");
+                assert!(
+                    cuts > 0 && spills > 0,
+                    "{slots} slots: {cuts} cuts, {spills} spills"
+                );
+                assert!(waiting[3..].iter().all(|o| o.2 > 0), "later turns resume");
+                assert!(
+                    queued == waiting,
+                    "{slots} slots: {queued:?} vs {waiting:?}"
+                );
+            }
         }
 
         /// A pinned document past the ring answers as cold while pinned, and after its release
@@ -13836,6 +15576,68 @@ mod tests {
                 let (out, stats) = run(Arch::Llama, true, 8, Box::new(PromptLookup), &reqs);
                 same(&out, &plain);
                 assert!(unchecked(stats), "{stats:?}");
+            }
+        }
+
+        /// With checks beside prompts ([`crate::sched::guess_in_prompt`], LARCH_GUESS_IN_PROMPT=1) the
+        /// running chats of a folding recurrent model keep checking while a later request's prompt
+        /// goes in chunks, in the same steps (the chunks after the checks), and every output is that
+        /// of each request alone, bit for bit: exact checks compute each row as a one-row decode, the
+        /// prompt's rows in such a step too, which the CPU's prompt kernels equal. (A plain decode row
+        /// beside a prompt's chunk takes the chunk's kernels, so without the switch the chats' outputs
+        /// shift with when the prompt arrives.) Without the switch no step mixes.
+        #[test]
+        fn checks_beside_a_prompt_keep_output() {
+            for seed in 0..3 {
+                let mut reqs = prompts(seed);
+                reqs.truncate(1);
+                let mut z = seed + 100;
+                let late: Vec<u32> = (0..200)
+                    .map(|_| {
+                        z = mix(z);
+                        (z % u64::from(tiny::VOCAB)) as u32
+                    })
+                    .collect();
+                reqs.push(Request::new(late, 12));
+                // The chats, then the late prompt after `turns` steps (None: each request alone).
+                let go =
+                    |guesses: u32, d: Box<dyn Drafter + Send>, mixed: bool, turns: Option<u32>| {
+                        let (mut e, h) = engine(Arch::Qwen35, guesses, d, 0, false);
+                        e.mix = mixed;
+                        e.cfg.values[knob_id::PREFILL_CHUNK_TOKENS as usize] = 48.0;
+                        let submit = |r: &Request| h.submit(r.clone()).unwrap();
+                        let outs = match turns {
+                            Some(n) => {
+                                let mut hs = vec![submit(&reqs[0])];
+                                for _ in 0..n {
+                                    assert!(e.turn().unwrap());
+                                }
+                                hs.push(submit(&reqs[1]));
+                                drive(&mut e, &hs)
+                            }
+                            // One at a time, the late prompt a row a step: each of its rows then takes the
+                            // one-row kernels, as a mixed step's exact rows do.
+                            None => {
+                                let mut outs = drive(&mut e, &[submit(&reqs[0])]);
+                                e.cfg.values[knob_id::PREFILL_CHUNK_TOKENS as usize] = 1.0;
+                                outs.extend(drive(&mut e, &[submit(&reqs[1])]));
+                                outs
+                            }
+                        };
+                        (outs, h.guess_stats(), e.sched.mixed_steps)
+                    };
+                let (alone, _, _) = go(0, Box::new(PromptLookup), false, None);
+                let refs = refs(&reqs, &alone);
+                let (out, stats, steps) =
+                    go(8, Box::new(Oracle(refs.clone(), seed)), true, Some(4));
+                for (i, (o, a)) in out.iter().zip(&alone).enumerate() {
+                    let at = o.logprobs.iter().zip(&a.logprobs).position(|(x, y)| x != y);
+                    assert!(o == a, "seed {seed}: request {i} differs at {at:?}");
+                }
+                assert!(stats.kept > 0, "seed {seed}: {stats:?}");
+                assert!(steps > 0, "seed {seed}: no step mixed");
+                let (_, _, steps) = go(8, Box::new(Oracle(refs, seed)), false, Some(4));
+                assert_eq!(steps, 0, "seed {seed}: off, a step mixed");
             }
         }
 
@@ -15183,6 +16985,92 @@ mod tests {
             assert!(stats.rounds > 0, "{stats:?}");
         }
 
+        /// A session whose parked seat another session's first turn took gets its draft context
+        /// back for its next turn: saved when the seat went, put back into the seat then parked by
+        /// the other session (which keeps its own), and the turn decodes the same tokens as
+        /// without guesses. With no host bytes for saved contexts the turn has no seat, as before. A
+        /// context kept on the device ([`crate::guess::draft_swap_device`]) makes the same guesses
+        /// as one copied to the host.
+        #[test]
+        fn dflash_swaps_a_session_back_into_a_seat_another_took() {
+            for arch in [Arch::Llama, Arch::Qwen35Moe] {
+                swaps_a_session_back(arch);
+            }
+        }
+
+        fn swaps_a_session_back(arch: Arch) {
+            let reqs = prompts(5);
+            let outs = |dflash: bool, swap: bool, device: bool| {
+                let (mut e, h) = engine_chats(
+                    CPU,
+                    1,
+                    arch,
+                    0,
+                    Box::new(PromptLookup),
+                    64,
+                    false,
+                    dflash.then_some(Drafted::Dflash2(0)),
+                )
+                .unwrap();
+                if let Some(draft) = e.loaded.as_mut().unwrap().draft.as_mut() {
+                    assert_eq!(draft.seats(), 1);
+                    if !swap {
+                        draft.swap_bytes = 0;
+                    }
+                    draft.device_swap = device;
+                }
+                let mut first = reqs[0].clone();
+                (first.session, first.keep_kv) = (7, true);
+                let a = drive(&mut e, &[h.submit(first.clone()).unwrap()]).remove(0);
+                let mut other = reqs[1].clone();
+                (other.session, other.keep_kv) = (8, true);
+                let b = drive(&mut e, &[h.submit(other).unwrap()]).remove(0);
+                let mut next = first.clone();
+                next.prompt.extend(&a.ids);
+                next.prompt.extend([3, 4, 5]);
+                let hc = h.submit(next).unwrap();
+                if dflash {
+                    let draft = e.loaded.as_ref().unwrap().draft.as_ref().unwrap();
+                    assert_eq!(
+                        draft.parked(),
+                        [8],
+                        "{arch:?}: the other session took the seat"
+                    );
+                    // The first step feeds the turn past its reused KV, onto its saved context.
+                    assert!(e.turn().unwrap());
+                    let draft = e.loaded.as_ref().unwrap().draft.as_ref().unwrap();
+                    let live = draft.live();
+                    match swap {
+                        true => {
+                            assert!(
+                                live.len() == 1 && live[0].1 as usize > reqs[0].prompt.len(),
+                                "{arch:?} {live:?}"
+                            );
+                            assert!(draft.parked().is_empty(), "{arch:?}");
+                            no_drift(&e);
+                        }
+                        false => assert!(live.is_empty(), "{arch:?} {live:?}"),
+                    }
+                }
+                let c = drive(&mut e, &[hc]).remove(0);
+                (vec![a, b, c], h.guess_stats())
+            };
+            let (plain, _) = outs(false, false, false);
+            let (unswapped, _) = outs(true, false, false);
+            let (swapped, stats) = outs(true, true, false);
+            let (by_ref, by_ref_stats) = outs(true, true, true);
+            same(&unswapped, &plain);
+            same(&swapped, &plain);
+            same(&by_ref, &plain);
+            assert!(stats.rounds > 0, "{arch:?} {stats:?}");
+            // A context kept on the device guesses as the host copy does.
+            assert_eq!(
+                format!("{by_ref_stats:?}"),
+                format!("{stats:?}"),
+                "{arch:?}"
+            );
+        }
+
         /// A session-less chat's next turn, whose prompt reuses its KV from the prefix cache, takes
         /// over the free seat holding its first tokens instead of guessing without its drafter,
         /// and decodes the same tokens as without guesses.
@@ -15258,6 +17146,22 @@ mod tests {
                 let more = model.begin_check(&e.s, 0, rows + 1);
                 assert_eq!(more, Err(KError::Unsupported), "{guesses}");
             }
+        }
+
+        /// Guessing pins decode's splits only while its checks can run at them: Metal's fast checks
+        /// attend as spans at splits 0, so there decode keeps the backend's pick, as without
+        /// guesses; the knob, where set, wins either way. The CPU's checks are exact.
+        #[test]
+        fn fast_checks_leave_decode_splits_to_the_backend() {
+            use crate::engine::{GUESS_SPLITS, decode_splits};
+            assert_eq!(decode_splits(0, true, true), GUESS_SPLITS);
+            assert_eq!(decode_splits(0, true, false), 0);
+            assert_eq!(decode_splits(0, false, true), 0);
+            assert_eq!(decode_splits(3, true, true), 3);
+            assert_eq!(decode_splits(3, true, false), 3);
+            let (e, _h) = engine(Arch::Llama, 8, Box::new(PromptLookup), 0, true);
+            assert!(e.checks_take_decode_splits());
+            assert_eq!(e.attn_splits(), GUESS_SPLITS);
         }
 
         /// Guessing pins the attention splits only while checks can run: once a check was refused,

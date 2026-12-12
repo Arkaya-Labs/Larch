@@ -223,7 +223,8 @@ pub enum DType {
     /// GGML's NVFP4 (type 40): 64 E2M1 weights and four E4M3 scales in 36 bytes; the CPU devices only.
     Nvfp4,
     /// Splash's planes of Q4_K, Q5_K, Q6_K, Q3_K and Q8_0 in 64-row tiles ([`planes_repack`]): the same block
-    /// elements and bytes as their GGUF format. Weights only; no backend has kernels for them yet.
+    /// elements and bytes as their GGUF format. Weights only: Metal's expert calls read them, and its dense
+    /// projection calls do too where `larch.h` says so; other ops and backends answer `Unsupported`.
     PlQ4K,
     PlQ5K,
     PlQ6K,
@@ -1278,6 +1279,39 @@ impl Stream {
         });
         let synced = self.sync();
         copied.and(synced) // the download's own error wins
+    }
+
+    /// Copies bytes `src_off..src_off + bytes` of `src` into `dst` at `dst_off` on the device, in stream
+    /// order (larch.h ABI 17): the host does not wait, work queued before it is what `src` holds, and
+    /// work queued after it reads the copy. `InvalidArg` for a range past its buffer, overlapping ranges
+    /// of one buffer, a read-only `dst` or a buffer of another device; `Unsupported` where the backend
+    /// lacks the entry.
+    pub fn copy(
+        &self,
+        src: &Buffer,
+        src_off: u64,
+        dst: &Buffer,
+        dst_off: u64,
+        bytes: u64,
+    ) -> Result<(), KError> {
+        if dst.inner.readonly || !src.in_range(src_off, bytes) || !dst.in_range(dst_off, bytes) {
+            return Err(KError::InvalidArg);
+        }
+        self.uses(src)?;
+        self.uses(dst)?;
+        // SAFETY: both ranges lie inside their live buffers, which are on this stream's device; the
+        // backend keeps a buffer's memory until its device's queued work is done (RawBuffer's drop),
+        // and larch_buffer_copy refuses overlapping ranges of one buffer itself.
+        check(unsafe {
+            sys::larch_buffer_copy(
+                self.raw,
+                src.inner.raw,
+                src_off,
+                dst.inner.raw,
+                dst_off,
+                bytes,
+            )
+        })
     }
 }
 

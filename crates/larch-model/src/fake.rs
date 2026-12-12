@@ -182,6 +182,8 @@ mod tests {
             attn_splits: 0,
             check: false,
             tree_mask: None,
+            prompt_chunks: 0,
+            prompt_rows: 0,
         };
         let (k, v) = (
             Buffer::alloc(&dev, 4).unwrap(),

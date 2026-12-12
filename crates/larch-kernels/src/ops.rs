@@ -493,6 +493,32 @@ pub fn fused_moe_gate_up(
     check(unsafe { sys::larch_fused_moe_gate_up(s.raw, &g, &u, &x, &i, &o) })
 }
 
+/// [`fused_moe_gate_up`], then the shared expert's activation of the same `x` into `shared` = (gate, up,
+/// activation f16 `[rows, shared ffn]`): [`mmvq`] of its gate and of its up, then [`silu_mul`], in one call
+/// (`larch_fused_moe_gate_up_shared`, ABI 16). The backend may compute the shared expert's sums in the routed
+/// experts' pass, so not [`mmvq`]'s bytes (fast checks). `Unsupported` where the backend lacks it or the shapes;
+/// the caller then runs [`fused_moe_gate_up`] and the shared expert's ops.
+pub fn fused_moe_gate_up_shared(
+    s: &Stream,
+    gate: &Tensor,
+    up: &Tensor,
+    x: &Tensor,
+    ids: &Tensor,
+    out: &Tensor,
+    [sg, su, sa]: [&Tensor; 3],
+) -> Result<(), KError> {
+    let (g, u, x, i, o) = (
+        on(s, gate)?,
+        on(s, up)?,
+        on(s, x)?,
+        on(s, ids)?,
+        written(s, out)?,
+    );
+    let (sg, su, sa) = (on(s, sg)?, on(s, su)?, written(s, sa)?);
+    // SAFETY: see the module docs.
+    check(unsafe { sys::larch_fused_moe_gate_up_shared(s.raw, &g, &u, &x, &i, &o, &sg, &su, &sa) })
+}
+
 /// The shared expert's down projection of `shared` = (weight, activation, f16 `[rows, 1]` gate), when given, gated
 /// and added to the f32 residual `x`, then the routed experts' weighted down projection of `act` added to it, in
 /// one call (`larch_fused_moe_down`): [`mmvq`], [`sigmoid_mul`] and [`add`], then [`mmvq_id`] and [`add`]. Without
@@ -528,8 +554,44 @@ pub fn fused_moe_in(
     eps: f32,
     h: &Tensor,
     router: &Tensor,
-    [logits, ids, weights]: [&Tensor; 3],
+    out: [&Tensor; 3],
     shared: Option<[&Tensor; 5]>,
+) -> Result<(), KError> {
+    let shared = shared.map(|[g, u, a, gi, go]| [Some(g), Some(u), Some(a), Some(gi), Some(go)]);
+    moe_in(s, norm, eps, h, router, out, shared)
+}
+
+/// [`fused_moe_in`] with the shared expert's gate input alone, `shared_gate` = (gate input, gate): ABI 16, its gate
+/// and up then running in [`fused_moe_gate_up_shared`].
+pub fn fused_moe_in_gate_input(
+    s: &Stream,
+    norm: Option<(&Tensor, &Tensor)>,
+    eps: f32,
+    h: &Tensor,
+    router: &Tensor,
+    out: [&Tensor; 3],
+    [gi, go]: [&Tensor; 2],
+) -> Result<(), KError> {
+    moe_in(
+        s,
+        norm,
+        eps,
+        h,
+        router,
+        out,
+        Some([None, None, None, Some(gi), Some(go)]),
+    )
+}
+
+/// `larch_fused_moe_in` with each shared argument given or null.
+fn moe_in(
+    s: &Stream,
+    norm: Option<(&Tensor, &Tensor)>,
+    eps: f32,
+    h: &Tensor,
+    router: &Tensor,
+    [logits, ids, weights]: [&Tensor; 3],
+    shared: Option<[Option<&Tensor>; 5]>,
 ) -> Result<(), KError> {
     let xn = norm
         .map(|(x, n)| Ok::<_, KError>([on(s, x)?, on(s, n)?]))
@@ -544,18 +606,18 @@ pub fn fused_moe_in(
         written(s, ids)?,
         written(s, weights)?,
     );
+    let read = |t: Option<&Tensor>| t.map(|t| on(s, t)).transpose();
+    let write = |t: Option<&Tensor>| t.map(|t| written(s, t)).transpose();
     let sh = shared
         .map(|[g, u, a, gi, go]| {
-            Ok::<_, KError>([
-                on(s, g)?,
-                on(s, u)?,
-                written(s, a)?,
-                on(s, gi)?,
-                written(s, go)?,
-            ])
+            Ok::<_, KError>([read(g)?, read(u)?, write(a)?, read(gi)?, write(go)?])
         })
         .transpose()?;
-    let p = |k: usize| sh.as_ref().map_or(std::ptr::null(), |t| &t[k] as *const _);
+    let p = |k: usize| {
+        sh.as_ref()
+            .and_then(|t| t[k].as_ref())
+            .map_or(std::ptr::null(), |t| t as *const _)
+    };
     let q = |k: usize| xn.as_ref().map_or(std::ptr::null(), |t| &t[k] as *const _);
     // SAFETY: see the module docs.
     check(unsafe {
@@ -904,6 +966,130 @@ pub fn gdn_tree(
     })
 }
 
+/// [`gdn_conv_tree`] with a late fold (`larch_gdn_conv_tree_fold`, ABI 15): before its rows, each
+/// sequence s runs its pending rows, the previous step's rows it kept, which its slot does not hold
+/// yet: `pending_lens[s]` (i32 `[seqs]`) of them at rows `pending_rows` (i32 `[sum of pending_lens]`, in
+/// order, each named once) of `pending_x` (f16 `[P, channels]`), as a chain from the slot's state, their
+/// outputs into the same rows of `pending_out`; the slot then holds the state they leave, as
+/// [`gdn_conv_tree`] over them alone keeping the last would, bit for bit, and the rows start from it.
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_conv_tree_fold(
+    s: &Stream,
+    x: &Tensor,
+    w: &Tensor,
+    state: &GdnState,
+    layer: u32,
+    slots: &Tensor,
+    q_lens: &Tensor,
+    parents: &Tensor,
+    keeps: Option<&Tensor>,
+    pending_x: &Tensor,
+    pending_lens: &Tensor,
+    pending_rows: &Tensor,
+    pending_out: &Tensor,
+    out: &Tensor,
+) -> Result<(), KError> {
+    let (x, w, st) = (on(s, x)?, on(s, w)?, state.raw(s, layer)?);
+    let (sl, ql, pa, k, o) = (
+        on(s, slots)?,
+        on(s, q_lens)?,
+        on(s, parents)?,
+        on_opt(s, keeps)?,
+        written(s, out)?,
+    );
+    let (px, pl, pr, po) = (
+        on(s, pending_x)?,
+        on(s, pending_lens)?,
+        on(s, pending_rows)?,
+        written(s, pending_out)?,
+    );
+    // SAFETY: see the module docs; the state buffers hold every layer (GdnState::raw).
+    check(unsafe {
+        sys::larch_gdn_conv_tree_fold(
+            s.raw,
+            &x,
+            &w,
+            &st,
+            &sl,
+            &ql,
+            &pa,
+            ptr(&k),
+            &px,
+            &pl,
+            &pr,
+            &po,
+            &o,
+        )
+    })
+}
+
+/// [`gdn_tree`] with a late fold (`larch_gdn_tree_fold`, ABI 15): before its rows, each sequence runs
+/// its pending rows (`pending_lens` and `pending_rows` as [`gdn_conv_tree_fold`]'s) of `pending_qkv`
+/// (f16 `[P, channels]`, that call's `pending_out`), `pending_alpha` and `pending_beta` (f32 `[P,
+/// v_heads]`) as a chain from its slot, without outputs; the slot then holds the state they leave, as
+/// [`gdn_tree`] over them alone keeping the last would, bit for bit, and the rows start from it.
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_tree_fold(
+    s: &Stream,
+    qkv: &Tensor,
+    alpha: &Tensor,
+    beta: &Tensor,
+    dt_bias: &Tensor,
+    a: &Tensor,
+    eps: f32,
+    state: &GdnState,
+    layer: u32,
+    slots: &Tensor,
+    q_lens: &Tensor,
+    parents: &Tensor,
+    keeps: Option<&Tensor>,
+    pending_qkv: &Tensor,
+    pending_alpha: &Tensor,
+    pending_beta: &Tensor,
+    pending_lens: &Tensor,
+    pending_rows: &Tensor,
+    out: &Tensor,
+) -> Result<(), KError> {
+    let (q, al, be) = (on(s, qkv)?, on(s, alpha)?, on(s, beta)?);
+    let (dt, a, st) = (on(s, dt_bias)?, on(s, a)?, state.raw(s, layer)?);
+    let (sl, ql, pa, k, o) = (
+        on(s, slots)?,
+        on(s, q_lens)?,
+        on(s, parents)?,
+        on_opt(s, keeps)?,
+        written(s, out)?,
+    );
+    let (pq, pal, pbe) = (
+        on(s, pending_qkv)?,
+        on(s, pending_alpha)?,
+        on(s, pending_beta)?,
+    );
+    let (pl, pr) = (on(s, pending_lens)?, on(s, pending_rows)?);
+    // SAFETY: see the module docs; the state buffers hold every layer (GdnState::raw).
+    check(unsafe {
+        sys::larch_gdn_tree_fold(
+            s.raw,
+            &q,
+            &al,
+            &be,
+            &dt,
+            &a,
+            eps,
+            &st,
+            &sl,
+            &ql,
+            &pa,
+            ptr(&k),
+            &pq,
+            &pal,
+            &pbe,
+            &pl,
+            &pr,
+            &o,
+        )
+    })
+}
+
 /// [`silu_mul`] on f32 tensors.
 pub fn silu_mul_f32(s: &Stream, gate: &Tensor, up: &Tensor, out: &Tensor) -> Result<(), KError> {
     let (g, u, o) = (on(s, gate)?, on(s, up)?, written(s, out)?);
@@ -1029,6 +1215,22 @@ pub fn draft_conv(
     let (x, d, b, o) = (on(s, x)?, on(s, dyn_w)?, on(s, base)?, written(s, out)?);
     // SAFETY: see the module docs.
     check(unsafe { sys::larch_draft_conv(s.raw, &x, &d, &b, stage, &o) })
+}
+
+/// [`draft_conv`] over consecutive blocks of `block_rows` rows each (several drafts' blocks in one call): each
+/// block's first row sees no row before, as its own `draft_conv` call (larch.h ABI 14). `block_rows` divides `n`.
+pub fn draft_conv_blocks(
+    s: &Stream,
+    x: &Tensor,
+    dyn_w: &Tensor,
+    base: &Tensor,
+    stage: u32,
+    block_rows: u32,
+    out: &Tensor,
+) -> Result<(), KError> {
+    let (x, d, b, o) = (on(s, x)?, on(s, dyn_w)?, on(s, base)?, written(s, out)?);
+    // SAFETY: see the module docs.
+    check(unsafe { sys::larch_draft_conv_blocks(s.raw, &x, &d, &b, stage, block_rows, &o) })
 }
 
 /// Stores `k` and `v` `[n, n_kv_heads, head_dim]` at `slots[n]` of `layer`; slot -1 skips a row.

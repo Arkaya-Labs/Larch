@@ -71,12 +71,39 @@ const CHUNK: u64 = 64 << 20;
 /// steps' slices ([`ID_ROWS`]) stay under it.
 const FUSED_ID_ROWS: i64 = 33;
 
-/// Whether a hybrid's checks fold on `backend` where it has the tree ops (`LARCH_CHECK_FOLD`: `1` on, `0` off).
-/// Unset: on, but off on Metal, where folding reruns each check's kept rows through the GDN layers at check end and
-/// that pass is untimed; Metal's draft trees need it on.
-// ponytail: on everywhere once a Mac A/B of fold against spares at 1/4/8 guessing chats shows no loss.
-fn check_fold(backend: Backend) -> bool {
-    std::env::var("LARCH_CHECK_FOLD").map_or(backend != Backend::Metal, |v| v != "0")
+/// Whether a hybrid's checks fold where the backend has the tree ops (on unless `LARCH_CHECK_FOLD=0`, where they
+/// snapshot into spare states and replay their kept rows at check end). On Metal too since 10 Dec: Metal was off
+/// because its fold ran at check end, untimed, and the late fold ([`late_folds`]) now runs it inside the next step's
+/// Gated DeltaNet layers. The Mac measurements of multi-chat guessing folded (the bench sets LARCH_CHECK_FOLD=1),
+/// while a plain serve did not: on the M5 (q36, its drafter beside it, 16 conversations) the plain serve priced most
+/// guesses out and ran 16% below the bench's setup (which also sets the context and the guessing chats).
+// ponytail: the 10 Dec Mac A/B of fold against spares (plain serve at 1, 4 and 8 chats and 16 conversations) decides
+// whether this stays; =0 is the old Metal path.
+fn check_fold() -> bool {
+    !std::env::var("LARCH_CHECK_FOLD").is_ok_and(|v| v == "0")
+}
+
+/// Whether a guessing load's checks on `backend` fold, so a hybrid without Qwen 4's n-gram conv takes no
+/// spare state ([`Transformer::check_bytes`]): [`check_fold`] and the backend has the tree ops (the CPU and
+/// Metal devices; `alloc_checks` probes them). The fit prices a load's spares by it before the load.
+pub fn checks_fold(backend: Backend) -> bool {
+    check_fold() && matches!(backend, Backend::Cpu | Backend::Metal)
+}
+
+/// Whether a hybrid's unfolded checks queue their replays for one batched pass a step
+/// (`LARCH_GDN_BATCH_REPLAY=1`; unset or anything else, each `end_check` replays its own at once).
+// ponytail: off until a Mac A/B at 1/4/8 guessing chats shows the batched pass no slower; then on.
+fn batch_replays() -> bool {
+    std::env::var("LARCH_GDN_BATCH_REPLAY").is_ok_and(|v| v == "1")
+}
+
+/// Whether a folding load runs its checks' folds late, in the next step's Gated DeltaNet layers as Splash does
+/// (on unless `LARCH_LATE_FOLD=0`, which folds at the step's end), where the backend has the fold ops (larch.h ABI
+/// 15: the CPU and Metal devices): see `States::late`. Measured on the M5 with q36 and the drafter, back to back:
+/// +1.9% tok/s at 4 chats (a 4-chat check step 2.2 ms shorter) and +1.0% at 16 conversations with prompt reuse
+/// unchanged, though its second record half takes the room of 139 KV blocks.
+pub(crate) fn late_folds() -> bool {
+    std::env::var("LARCH_LATE_FOLD").map_or(true, |v| v != "0")
 }
 
 /// The fused entries on by default (`LARCH_FUSED` unset): each at least 1.3x its op sequence at one row in
@@ -103,6 +130,16 @@ struct Fused {
     attn_in: bool,
     /// `fused_gdn`: the conv, delta rule, per-head norm and gate of a Gated DeltaNet layer.
     gdn: bool,
+    /// `moe` past [`MMVQ_SLICE_ROWS`] rows to `FUSED_ID_ROWS - 1` where the matrix tile takes them
+    /// ([`metal_matrix_rows`]), a shared expert then running as its ops ([`Transformer::moe_fusable`]).
+    moe_wide: bool,
+    /// `moe` from `FUSED_ID_ROWS` rows (prompt steps) on Apple10 Metal, the shared expert as its ops beside it, so
+    /// a prompt chunk's routed experts group once for gate, up and down and their down adds in the tail.
+    moe_prompt: bool,
+    /// A check step's shared expert inside the routed experts' passes (larch.h ABI 16:
+    /// `fused_moe_gate_up_shared`, with `fused_moe_in` taking its gate input alone), on Metal
+    /// ([`Transformer::moe_shared_inside`]).
+    moe_shared: bool,
 }
 const FUSED: Fused = Fused {
     moe: true,
@@ -111,12 +148,25 @@ const FUSED: Fused = Fused {
     proj_add: false,
     attn_in: true,
     gdn: false,
+    moe_wide: false,
+    moe_prompt: false,
+    moe_shared: false,
 };
-/// Metal's fused entries on by default: attn_in alone. It gives the sequence's bytes (kernels/tests/fused.cpp) and
-/// drops the gated split's two selector gemms. Metal also runs moe (opt-in, [`fused_defaults`]); the others answer
-/// UNSUPPORTED.
+/// Metal's fused entries on by default: attn_in, proj_add, gdn, moe_in and gdn_in, each the sequence's bytes
+/// (kernels/tests/fused.cpp) in fewer dispatches (attn_in drops the gated split's two selector gemms; proj_add the
+/// residual add, at 1 and 2 rows; gdn one of its four kernels; moe_in 4 of its 7 at a decode row, joining the router,
+/// the shared gate input and the shared gate, up and silu_mul in one kernel; gdn_in 3 of its 5, the four
+/// in-projections in one kernel), and moe ([`fused_defaults`]). The backend's own switches
+/// (LARCH_METAL_FUSED_PROJ_ADD=0, LARCH_METAL_FUSED_GDN=0, LARCH_METAL_FUSED_MOE_IN=0, LARCH_METAL_FUSED_GDN_IN=0)
+/// or `LARCH_FUSED=0` give the op sequences back, for an A/B on one build.
+// ponytail: proj_add, gdn, moe_in and gdn_in on by dispatch count alone (q36 decode, 1,103 dispatches a step against
+// Splash's 506); turn any off here if a Mac A/B at 1 and 4 chats shows it slower.
 const METAL_FUSED: Fused = Fused {
+    moe_in: true,
+    gdn_in: true,
     attn_in: true,
+    proj_add: true,
+    gdn: true,
     ..NO_FUSED
 };
 const NO_FUSED: Fused = Fused {
@@ -126,6 +176,9 @@ const NO_FUSED: Fused = Fused {
     proj_add: false,
     attn_in: false,
     gdn: false,
+    moe_wide: false,
+    moe_prompt: false,
+    moe_shared: false,
 };
 
 /// What the MoE block's inputs leave for its experts: the route's ids and weights, and the shared expert's down
@@ -152,6 +205,22 @@ fn quant_gemm_device(backend: Backend, arch_code: u32, profiled: bool) -> bool {
     backend == Backend::Cuda && (arch_code == 120 || profiled)
 }
 
+/// The most rows a step's dense projection sends to Metal's quant_gemm, Splash's matrix tile (backend.mm
+/// `LARCH_METAL_QUANT_GEMM`), which Splash's selection runs every dense plan of a decode step of 3 to 128 rows on
+/// (eight chats' checks).
+pub(crate) const METAL_MATRIX_ROWS: i64 = 128;
+
+/// Whether a dense projection of `rows` rows tries Metal's quant_gemm first: past mmvq's [`MMVQ_SLICE_ROWS`], up to
+/// [`METAL_MATRIX_ROWS`], on Apple GPU family 10 (the tile's MPP kernels; older GPUs would refuse every call). There,
+/// dequant + gemm ran gemm_q_small: about 40 ms a q36 check step at 18 rows (M5, G4b, 8 Dec). A refusal (no tile for
+/// the format or the OS, `LARCH_METAL_QUANT_GEMM=0`) keeps dequant + gemm.
+pub(crate) fn metal_matrix_rows(backend: Backend, arch_code: u32, rows: i64) -> bool {
+    backend == Backend::Metal
+        && arch_code >= planes::APPLE10
+        && rows > MMVQ_SLICE_ROWS
+        && rows <= METAL_MATRIX_ROWS
+}
+
 /// The CUDA archs where the fused entries' defaults ([`FUSED`]) apply with `LARCH_FUSED` unset.
 // ponytail: measured on sm_120 (5070 Ti, 15 and 28 Nov 2026). sm_86 and sm_89 by judgment, 28 Nov 2026, not run: the
 // same 32-lane kernels, and llama.cpp b12723 fuses its own MoE gate/up mmvq on every CUDA arch (ggml-cuda.cu's
@@ -166,10 +235,24 @@ const FUSED_DEFAULT_ARCHES: [u32; 3] = [86, 89, 120];
 fn fused_defaults(backend: Backend, arch_code: u32) -> Fused {
     match backend {
         Backend::Cuda if FUSED_DEFAULT_ARCHES.contains(&arch_code) => FUSED,
-        // LARCH_METAL_FUSED_MOE=1: Metal's fused_moe_gate_up and fused_moe_down (the sequence's bytes, fewer
-        // dispatches), opt-in until a bench on the Mac shows the gain.
+        // Metal's fused_moe_gate_up and fused_moe_down (the sequence's bytes, 4 dispatches fewer a MoE block at
+        // decode); LARCH_METAL_FUSED_MOE=0 runs the op sequence, for an A/B on the Mac. From 17 rows (a check step
+        // past 16 rows, 4 chats of 5 rows) the routed experts take them too: 12 dispatches of their sequence (gate's
+        // and up's grouping, gather and pass each, silu_mul, the down's grouping, gather, pass and reduce, the add)
+        // become 8 (6 where the down reuses the gate/up's grouping, LARCH_METAL_MOE_KEEP). LARCH_METAL_FUSED_MOE_WIDE=0
+        // keeps the sequence there.
         Backend::Metal => Fused {
-            moe: std::env::var("LARCH_METAL_FUSED_MOE").is_ok_and(|v| v == "1"),
+            moe: !std::env::var("LARCH_METAL_FUSED_MOE").is_ok_and(|v| v == "0"),
+            moe_wide: !std::env::var("LARCH_METAL_FUSED_MOE_WIDE").is_ok_and(|v| v == "0"),
+            // Prompt steps (33 rows up) keep the sequence by default. Fused there, a q36 prompt step ran 54
+            // fewer dispatches but 1.6% more GPU time a prompt token (1.006 against 0.990 ms: its down pass and
+            // tail reduce cost more than the grouping, gather and silu_mul they replace; profiled 4-chat prompt
+            // steps, M5, 10 Dec), and 16 conversations ran 1.0% slower. LARCH_METAL_FUSED_MOE_PROMPT=1 runs it:
+            // measure it again after a change to the fused down pass or tail at prompt rows.
+            moe_prompt: std::env::var("LARCH_METAL_FUSED_MOE_PROMPT").is_ok_and(|v| v == "1"),
+            // A check step's shared expert as more tiles of the routed passes (Splash's moe.metal): 2 dispatches
+            // fewer a MoE layer. LARCH_METAL_MOE_SHARED=0 (the backend's switch too) keeps its own ops.
+            moe_shared: !std::env::var("LARCH_METAL_MOE_SHARED").is_ok_and(|v| v == "0"),
             ..METAL_FUSED
         },
         _ => NO_FUSED,
@@ -1137,6 +1220,11 @@ pub struct Transformer {
     /// A hybrid's checks fold where the backend can ([`check_fold`];
     /// [`Transformer::set_check_fold`]).
     fold_checks: bool,
+    /// A hybrid's unfolded checks queue their replays for one pass a step ([`batch_replays`];
+    /// [`Transformer::set_batch_replays`]).
+    batch_replays: bool,
+    /// A folding hybrid runs its folds in the next step ([`late_folds`]; [`Transformer::set_late_folds`]).
+    late_folds: bool,
     /// Rows a check step's mmvq_id takes at a time on this device ([`ID_ROWS`], [`METAL_ID_ROWS`]).
     id_rows: i64,
     /// A check step's own kernels ran once on this backend ([`Transformer::probe_check`]).
@@ -1403,8 +1491,62 @@ fn routed(
     weights: &Tensor,
     out: &Tensor,
 ) -> Result<(), KError> {
-    let act = routed_act(s, check, [&gate, &up], [gb, ub, ab], m, h, ids)?;
+    let act = match planes_act(s, check, [&gate, &up], ab, m, h, ids)? {
+        Some(act) => act,
+        None => routed_act(s, check, [&gate, &up], [gb, ub, ab], m, h, ids)?,
+    };
     mmvq_id(s, check, &down, &act, ids, Some(weights), out)
+}
+
+/// LARCH_PREFILL_FUSED_GU (default 1, 0: [`routed_act`]'s sequence): a prompt chunk's gate and up on planes
+/// experts ([`planes::is_planes`], Metal's whole-resident load), [`FUSED_ID_ROWS`] rows or more outside a check,
+/// as one `fused_moe_gate_up` into `ab`. Metal runs it as one staged pass over one grouping of the routes
+/// (vv_pl_moe_st_gu), where the sequence runs a grouping, a gather and a pass each for gate and up, then
+/// silu_mul: both take the staged passes on the same tiles at these rows, so the same sums, the same f16
+/// roundings and silu_mul's expression, the sequence's bytes. On 10 Dec (M5, q36) prompt steps ran gate and up
+/// as those two passes, ~2.5 expert passes and groupings a layer. None where it does not apply or the device
+/// refuses it, which it does before writing anything (larch.h's fused entries).
+fn planes_act<'a>(
+    s: &Stream,
+    check: i64,
+    [gate, up]: [&Experts; 2],
+    ab: &'a Buffer,
+    m: MoeCfg,
+    h: &Tensor,
+    ids: &Tensor,
+) -> Result<Option<Tensor<'a>>, KError> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| !std::env::var("LARCH_PREFILL_FUSED_GU").is_ok_and(|v| v == "0"));
+    let (g, u) = match (gate, up) {
+        (
+            Experts {
+                hot: g,
+                cold: None,
+                i8: false,
+            },
+            Experts {
+                hot: u,
+                cold: None,
+                i8: false,
+            },
+        ) => (g, u),
+        _ => return Ok(None),
+    };
+    let rows = h.shape()[0];
+    if !on
+        || check != 0
+        || rows < FUSED_ID_ROWS
+        || !planes::is_planes(g.dtype())
+        || g.dtype() != u.dtype()
+    {
+        return Ok(None);
+    }
+    let act = Tensor::new(ab, 0, DType::F16, &[rows, ids.shape()[1], i64::from(m.ffn)])?;
+    match ops::fused_moe_gate_up(s, g, u, h, ids, &act) {
+        Ok(()) => Ok(Some(act)),
+        Err(KError::Unsupported) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// The most rows [`host_routed`] runs as one fused gate and up: a decode step's, up to the hybrid's
@@ -1994,15 +2136,26 @@ impl Transformer {
             .max()
             .map_or(len, |e| e.min(len));
         // Routed experts the upload rewrites into planes for Metal's planes expert kernels
-        // ([`planes::wanted`]: on by default for qwen35moe on Apple GPU family 10): a whole-resident load only (no host experts,
-        // expert tables, SSD expert store, host embedding or mixed layer), so each is one span of `gpu`, and never with
-        // exact checks, whose rows the planes kernels do not keep apart; there, and on a device
-        // without the planes kernels, the load stays native. The same bytes as the map plus one
-        // staging chunk; only tensors the upload copies whole.
-        let planes_spans: Vec<planes::Span> = match planes::wanted(&props, cfg.arch) {
+        // ([`planes::wanted`]: on by default for qwen35moe on Apple GPU family 10), and with them dense projections for
+        // its dense planes kernels ([`planes::dense_wanted`], unless LARCH_METAL_DENSE_PLANES=0): a whole-resident
+        // load only (no host experts, expert tables, SSD expert store, host embedding or mixed layer), so each is one
+        // span of `gpu`, and never with exact checks, whose rows the planes kernels do not keep apart; there, and on
+        // a device without the planes kernels, the load stays native. The same bytes as the map plus one staging
+        // chunk; only tensors the upload copies whole.
+        let want_experts = planes::wanted(&props, cfg.arch);
+        let want_dense = planes::dense_wanted(&props, cfg.arch);
+        let native = |why: &str| {
+            if want_experts {
+                planes::native(why);
+            }
+            if want_dense {
+                planes::dense_native(why);
+            }
+        };
+        let planes_spans: Vec<planes::Span> = match want_experts {
             false => Vec::new(),
             true if device_backend != Backend::Metal => {
-                planes::native("not_metal");
+                native("not_metal");
                 Vec::new()
             }
             // ponytail: planes and the SSD expert store do not meet: a store layer's experts leave the
@@ -2014,24 +2167,33 @@ impl Transformer {
                 && !host_embed
                 && cold.iter().all(Option::is_none)) =>
             {
-                planes::native("not_whole_resident");
+                native("not_whole_resident");
                 Vec::new()
             }
             true if crate::exact_checks(device_backend) => {
-                planes::native("exact_checks");
+                native("exact_checks");
                 Vec::new()
             }
             true if !planes::runs(dev, s).map_err(backend)? => {
-                planes::native("unsupported");
+                native("unsupported");
                 Vec::new()
             }
-            true => (g.tensors.iter())
-                .filter(|t| t.offset + t.bytes <= end.saturating_sub(g.data_offset))
-                .filter_map(|t| {
-                    let native = gguf::dtype(t.ggml_type).ok()?;
-                    planes::span(&t.name, native, &t.dims, t.offset, t.bytes)
-                })
-                .collect(),
+            true => {
+                let dense = want_dense && planes::dense_runs(dev, s).map_err(backend)?;
+                if want_dense && !dense {
+                    planes::dense_native("unsupported");
+                }
+                (g.tensors.iter())
+                    .filter(|t| t.offset + t.bytes <= end.saturating_sub(g.data_offset))
+                    .filter_map(|t| {
+                        let native = gguf::dtype(t.ggml_type).ok()?;
+                        let (name, dims, off, bytes) = (&t.name, &t.dims, t.offset, t.bytes);
+                        (planes::span(name, native, dims, off, bytes)).or_else(|| {
+                            dense.then(|| planes::dense_span(name, native, dims, off, bytes))?
+                        })
+                    })
+                    .collect()
+            }
         };
         // A host embedding's table, by file offset: a mapped load wraps around it and gathers each
         // step's rows from the map, so the GPU's working set leaves it out as llama.cpp's does.
@@ -2999,7 +3161,9 @@ impl Transformer {
             arch_code: props.arch_code,
             check: std::cell::Cell::new(false),
             exact_checks: crate::exact_checks(props.backend),
-            fold_checks: check_fold(props.backend),
+            fold_checks: check_fold(),
+            batch_replays: batch_replays(),
+            late_folds: late_folds(),
             id_rows: match props.backend {
                 Backend::Metal => METAL_ID_ROWS,
                 _ => ID_ROWS,
@@ -3345,8 +3509,9 @@ impl Transformer {
             .then(|| quant_i8_route(w, rows, units, self.arch_code, card))
             .flatten();
         let profiled = card.contains(&Route::QuantGemm);
-        let quant_gemm = quant_gemm_device(self.backend, self.arch_code, profiled)
-            && use_quant_gemm(w, rows, units);
+        let quant_gemm = (quant_gemm_device(self.backend, self.arch_code, profiled)
+            && use_quant_gemm(w, rows, units))
+            || metal_matrix_rows(self.backend, self.arch_code, rows);
         (i8, quant_gemm)
     }
 
@@ -3664,7 +3829,9 @@ impl Transformer {
 
     /// The MoE block's inputs through `fused_moe_in`: the norm of the residual `x` into `h` where `norm` = (x, its
     /// weight), else `h` as it is (Qwen 4's mix made it), the route, and the shared expert's activation (in t) and
-    /// gate ([`Transformer::shared_in`]) with its down weight; refused, the same through their ops.
+    /// gate ([`Transformer::shared_in`]) with its down weight; refused, the same through their ops. `inside`
+    /// ([`Transformer::moe_shared_inside`]): the shared expert's gate input alone, its activation left to
+    /// [`Transformer::fused_moe`].
     #[allow(clippy::too_many_arguments)]
     fn fused_moe_in(
         &self,
@@ -3675,6 +3842,7 @@ impl Transformer {
         router: W,
         host: bool,
         shared: Option<qwen35::Shared>,
+        inside: bool,
     ) -> Result<MoeIn<'_>, KError> {
         let rows = h.shape()[0];
         let [logits, ids, weights] = self.route_tensors(s, layer, host, rows)?;
@@ -3692,20 +3860,30 @@ impl Transformer {
             .transpose()?;
         let five = sh
             .as_ref()
+            .filter(|_| !inside)
             .map(|(_, act, sg, [g, u, i])| [g, u, act, i, sg]);
+        let two = sh
+            .as_ref()
+            .filter(|_| inside)
+            .map(|(_, _, sg, [_, _, i])| [i, sg]);
         let out = [&logits, &ids, &weights];
         let eps = self.cfg.rms_eps;
         let xn = norm.as_ref().map(|(x, w)| (*x, w));
-        match self.fused_call(true, || {
-            ops::fused_moe_in(s, xn, eps, h, &router_t, out, five)
+        match self.fused_call(true, || match two {
+            Some(two) => ops::fused_moe_in_gate_input(s, xn, eps, h, &router_t, out, two),
+            None => ops::fused_moe_in(s, xn, eps, h, &router_t, out, five),
         }) {
             Err(KError::Unsupported) => {
                 if let Some((x, w)) = &norm {
                     ops::rmsnorm(s, x, w, eps, h)?;
                 }
                 self.route(s, layer, router, host, h)?;
-                if let Some((sh, ..)) = &sh {
-                    self.shared_in(s, sh, h)?;
+                match &sh {
+                    Some((sh, _, sg, _)) if inside => self.linear(s, sh.gate_inp, None, h, sg)?,
+                    Some((sh, ..)) => {
+                        self.shared_in(s, sh, h)?;
+                    }
+                    None => {}
                 }
             }
             r => r?,
@@ -3770,7 +3948,8 @@ impl Transformer {
     /// `fused_moe_gate_up` and `fused_moe_down`.
     /// A fused call the backend refuses runs as its ops, whose scratch (gate, up, act and t) this path shares:
     /// the shared expert's activation waits in t, so a refused down writes gate. `None` where the block
-    /// cannot take this path ([`Transformer::moe_fusable`]).
+    /// cannot take this path ([`Transformer::moe_fusable`]). `inside`: `made` by `fused_moe_in` without the shared
+    /// expert's activation, which `fused_moe_gate_up_shared` makes beside the routed one.
     #[allow(clippy::too_many_arguments)]
     fn fused_moe(
         &self,
@@ -3782,6 +3961,7 @@ impl Transformer {
         h: &Tensor,
         x: &Tensor,
         made: Option<MoeIn>,
+        inside: bool,
     ) -> Result<(), KError> {
         let (rows, d) = (h.shape()[0], h.shape()[1]);
         let (ids, weights, sh) = match made {
@@ -3793,19 +3973,29 @@ impl Transformer {
             }
         };
         let ids = self.store_ids(s, layer, h, &ids)?;
-        let act = self.fused_act(s, [experts[0], experts[1]], h, &ids)?;
+        let act = match (shared.as_ref(), sh.as_ref()) {
+            (Some(shr), Some((_, sa, _))) if inside => {
+                self.fused_act_shared(s, [experts[0], experts[1]], shr, h, &ids, sa)?
+            }
+            _ => self.fused_act(s, [experts[0], experts[1]], h, &ids)?,
+        };
         let down = self.t(experts[2])?;
         let sd = sh.as_ref().map(|(w, a, g)| (self.t(*w), a, g));
         let sd = match sd {
             Some((w, a, g)) => Some((w?, a, g)),
             None => None,
         };
-        let three = sd.as_ref().map(|(w, a, g)| [w, *a, *g]);
+        // Past mmvq's rows the shared expert's down runs as its ops first, the order the refused path adds in.
+        let wide = sh.is_some() && self.moe_wide(rows);
+        if let (true, Some(sh)) = (wide, &sh) {
+            self.shared_down_add(s, sh, x)?;
+        }
+        let three = sd.as_ref().filter(|_| !wide).map(|(w, a, g)| [w, *a, *g]);
         match self.fused_call(three.is_some(), || {
             ops::fused_moe_down(s, &down, &act, &ids, &weights, three, x)
         }) {
             Err(KError::Unsupported) => {
-                if let Some(sh) = &sh {
+                if let Some(sh) = sh.as_ref().filter(|_| !wide) {
                     self.shared_down_add(s, sh, x)?;
                 }
                 let t = Tensor::new(&self.sc.gate, 0, DType::F16, &[rows, d])?;
@@ -3842,6 +4032,50 @@ impl Transformer {
         Ok(act)
     }
 
+    /// [`Transformer::fused_act`] with the shared expert's activation of `h` into `shared_act` in the same call
+    /// (`fused_moe_gate_up_shared`); refused, its ops ([`Transformer::shared_act_in`]) then [`Transformer::fused_act`].
+    fn fused_act_shared(
+        &self,
+        s: &Stream,
+        [gate, up]: [W; 2],
+        sh: &qwen35::Shared,
+        h: &Tensor,
+        ids: &Tensor,
+        shared_act: &Tensor,
+    ) -> Result<Tensor<'_>, KError> {
+        let m = self.moe.ok_or(KError::InvalidArg)?;
+        let (rows, k, ef) = (h.shape()[0], i64::from(m.used), i64::from(m.ffn));
+        let act = Tensor::new(&self.sc.act, 0, DType::F16, &[rows, k, ef])?;
+        let (g, u) = (self.t(gate)?, self.t(up)?);
+        let (sg, su) = (self.t(sh.gate)?, self.t(sh.up)?);
+        match self.fused_call(true, || {
+            ops::fused_moe_gate_up_shared(s, &g, &u, h, ids, &act, [&sg, &su, shared_act])
+        }) {
+            Err(KError::Unsupported) => {
+                self.shared_act_in(s, sh, h)?;
+                self.fused_act(s, [gate, up], h, ids)
+            }
+            r => r.map(|()| act),
+        }
+    }
+
+    /// Whether a MoE block at `rows` rows runs its shared expert inside the routed experts' passes
+    /// ([`Fused::moe_shared`]): from 3 rows (the staged passes) to mmvq's rows, where `fused_moe_in` and the fused
+    /// path both run. The backend may still refuse (shapes, LARCH_METAL_MOE_SHARED=0): its ops then run.
+    fn moe_shared_inside(
+        &self,
+        layer: usize,
+        host: bool,
+        shared: Option<&qwen35::Shared>,
+        rows: i64,
+    ) -> bool {
+        shared.is_some()
+            && self.fused_on.moe_shared
+            && (3..=MMVQ_SLICE_ROWS).contains(&rows)
+            && self.moe_in_fusable(layer, shared, rows)
+            && self.moe_fusable(layer, host, shared, rows)
+    }
+
     /// The shared expert's down projection of its activation (in t) through the scratch gate, times its gate, added
     /// onto `x`: [`Transformer::shared_ffn`]'s end and the residual add, on the fused path's placement.
     fn shared_down_add(
@@ -3856,9 +4090,24 @@ impl Transformer {
         ops::add(s, x, &y, x)
     }
 
+    /// Whether a MoE block at `rows` rows takes the fused entries past mmvq's rows, its shared expert beside them:
+    /// [`Fused::moe_wide`] to `FUSED_ID_ROWS - 1` on the matrix tile's rows, [`Fused::moe_prompt`] from there on
+    /// Apple10 Metal.
+    fn moe_wide(&self, rows: i64) -> bool {
+        let apple10 = self.backend == Backend::Metal && self.arch_code >= planes::APPLE10;
+        match rows {
+            ..=MMVQ_SLICE_ROWS => false,
+            r if r < FUSED_ID_ROWS => {
+                self.fused_on.moe_wide && metal_matrix_rows(self.backend, self.arch_code, r)
+            }
+            _ => self.fused_on.moe_prompt && apple10,
+        }
+    }
+
     /// Whether layer `layer`'s MoE block at `rows` rows takes [`Transformer::fused_moe`]: a resident layer, no
     /// adapters or router deltas, every projection on mmvq, room for the shared expert's activation in t (and
-    /// for its refused down's output in gate), and a store layer's picks in its slots.
+    /// for its refused down's output in gate), and a store layer's picks in its slots. Past mmvq's rows
+    /// ([`Transformer::moe_wide`]) the shared expert's projections take their own routes instead.
     fn moe_fusable(
         &self,
         layer: usize,
@@ -3866,12 +4115,20 @@ impl Transformer {
         shared: Option<&qwen35::Shared>,
         rows: i64,
     ) -> bool {
-        let shared_ok =
-            shared.is_none_or(|sh| self.shared_fits(sh, rows) && self.takes_mmvq(sh.down, rows));
+        let shared_ok = match self.moe_wide(rows) {
+            // fused_moe_down's shared mmvq takes 16 rows (larch.h): the shared expert runs as its ops beside it.
+            true => {
+                let d = i64::from(self.cfg.d_model);
+                self.gate_holds_d() && shared.is_none_or(|sh| sh.gate.shape[0] <= 2 * d)
+            }
+            false => {
+                shared.is_none_or(|sh| self.shared_fits(sh, rows) && self.takes_mmvq(sh.down, rows))
+            }
+        };
         self.fusing_moe(self.fused_on.moe)
             && !host
             && !self.check.get()
-            && rows < FUSED_ID_ROWS
+            && (rows < FUSED_ID_ROWS || self.moe_wide(rows))
             && self.gate_holds_d()
             && shared_ok
             && self.adapters.get(layer).is_none_or(Option::is_none)
@@ -4499,12 +4756,24 @@ impl Model for Transformer {
         self.copy_slot(s, from, to)
     }
 
+    fn row_snapshots(&self) -> bool {
+        Transformer::row_snapshots(self)
+    }
+
+    fn snapshot_row(&mut self, slot: u32, row: u32, into: u32) -> Result<(), KError> {
+        Transformer::snapshot_row(self, slot, row, into)
+    }
+
     fn state_size(&self) -> usize {
         Transformer::state_size(self)
     }
 
     fn save_state(&self, s: &Stream, slot: u32, out: &mut [u8]) -> Result<(), KError> {
         self.read_state(s, slot, out)
+    }
+
+    fn queue_state(&self, s: &Stream, slot: u32, into: &Buffer) -> Result<(), KError> {
+        Transformer::queue_state(self, s, slot, into)
     }
 
     fn load_state(&mut self, s: &Stream, slot: u32, bytes: &[u8]) -> Result<(), KError> {
@@ -4525,7 +4794,9 @@ impl Model for Transformer {
         st.map(qwen35::States::spares_free)
     }
 
-    fn begin_check(&mut self, _s: &Stream, slot: u32, rows: u32) -> Result<(), KError> {
+    fn begin_check(&mut self, s: &Stream, slot: u32, rows: u32) -> Result<(), KError> {
+        // The last step's queued replays free spares this check may take.
+        self.settle_step(s)?;
         self.check_begin(slot, rows)
     }
 
@@ -4537,8 +4808,13 @@ impl Model for Transformer {
         self.states.as_ref().is_some_and(qwen35::States::folds)
     }
 
-    fn begin_tree_check(&mut self, _s: &Stream, slot: u32, parents: &[i32]) -> Result<(), KError> {
+    fn mixed_checks(&self) -> bool {
+        self.mixed_check_steps()
+    }
+
+    fn begin_tree_check(&mut self, s: &Stream, slot: u32, parents: &[i32]) -> Result<(), KError> {
         let rows = u32::try_from(parents.len()).map_err(|_| KError::InvalidArg)?;
+        self.settle_step(s)?;
         self.tree_check_begin(slot, rows, parents.to_vec())
     }
 
@@ -4546,8 +4822,12 @@ impl Model for Transformer {
         self.check_end_path(s, slot, path)
     }
 
+    fn settle_checks(&mut self, s: &Stream) -> Result<(), KError> {
+        self.settle_step(s)
+    }
+
     fn route_table(&mut self, s: &Stream, slots: &[i32], lens: &[i32]) -> Result<(), KError> {
-        self.route_rows(s, slots.to_vec(), lens, true)
+        self.route_rows(s, slots.to_vec(), lens, true, 0)
     }
 
     fn forward_state(
@@ -4916,7 +5196,17 @@ impl Transformer {
                 shared,
                 ..
             } if self.moe_in_fusable(i, shared.as_ref(), rows) => {
-                Some(self.fused_moe_in(s, i, Some((&x, l.ffn_norm)), h, router, host, shared)?)
+                let inside = self.moe_shared_inside(i, host, shared.as_ref(), rows);
+                Some(self.fused_moe_in(
+                    s,
+                    i,
+                    Some((&x, l.ffn_norm)),
+                    h,
+                    router,
+                    host,
+                    shared,
+                    inside,
+                )?)
             }
             _ => {
                 ops::rmsnorm(s, &x, &w(l.ffn_norm)?, eps, h)?;
@@ -4940,7 +5230,9 @@ impl Transformer {
                 cold: None,
                 ..
             } if self.moe_fusable(i, host, shared.as_ref(), rows) => {
-                return self.fused_moe(s, i, router, [gate, up, down], shared, h, &x, made);
+                let inside =
+                    made.is_some() && self.moe_shared_inside(i, host, shared.as_ref(), rows);
+                return self.fused_moe(s, i, router, [gate, up, down], shared, h, &x, made, inside);
             }
             Ffn::Moe {
                 router,
@@ -5088,37 +5380,48 @@ impl Transformer {
                     &ar,
                 )?;
             }
-            if np > 0 && (b.check || b.tree_mask.is_some()) {
+            // A check step's prompt chunks ([`StepBatch::prompt_chunks`]) attend as a prompt step's,
+            // after its checks' spans.
+            let chunks = b.prefill_q_len.shape()[0];
+            let (pc, pr) = (i64::from(b.prompt_chunks), i64::from(b.prompt_rows));
+            let (cc, cr) = (chunks - pc, np - pr);
+            if cr > 0 && (b.check || b.tree_mask.is_some()) {
                 // Causal or tree spans: with exact checks at decode's splits, each row as
                 // attn_decode of that row alone over its branch; else at splits 0, where a backend
                 // may read a span's K and V once for all its rows.
-                let table = b.block_table.rows(nd, b.prefill_q_len.shape()[0])?;
-                let (qr, ar) = (q.rows(nd, np)?, attn.rows(nd, np)?);
+                let table = b.block_table.rows(nd, cc)?;
+                let (qr, ar) = (q.rows(nd, cr)?, attn.rows(nd, cr)?);
+                let mask = b.tree_mask.map(|m| m.rows(0, cr)).transpose()?;
                 ops::attn(
                     s,
                     &qr,
                     kv,
                     layer,
                     &table,
-                    &b.prefill_q_start,
-                    &b.prefill_q_len,
-                    b.tree_mask.as_ref(),
+                    &b.prefill_q_start.rows(0, cc)?,
+                    &b.prefill_q_len.rows(0, cc)?,
+                    mask.as_ref(),
                     0,
                     self.span_splits(b),
                     *scale,
                     &ar,
                 )?;
-            } else if np > 0 {
-                let table = b.block_table.rows(nd, b.prefill_q_len.shape()[0])?;
-                let (qr, ar) = (q.rows(nd, np)?, attn.rows(nd, np)?);
+            }
+            let prompt = match b.check || b.tree_mask.is_some() {
+                true => (pr > 0).then_some((cc, nd + cr, pc, pr)),
+                false => (np > 0).then_some((0, nd, chunks, np)),
+            };
+            if let Some((first, row, n, rows)) = prompt {
+                let table = b.block_table.rows(nd + first, n)?;
+                let (qr, ar) = (q.rows(row, rows)?, attn.rows(row, rows)?);
                 ops::attn_prefill(
                     s,
                     &qr,
                     kv,
                     layer,
                     &table,
-                    &b.prefill_q_start,
-                    &b.prefill_q_len,
+                    &b.prefill_q_start.rows(first, n)?,
+                    &b.prefill_q_len.rows(first, n)?,
                     *scale,
                     &ar,
                 )?;
@@ -5140,12 +5443,11 @@ impl Transformer {
     /// one-row decode (larch.h's verify contract); else 0, where a span's rows may share K and V
     /// reads (Metal's vv_attn_span). A row a threadgroup took 1.73 ms more at 8 rows than at 1 in
     /// an M5 check step, Splash's shared reads 0.08 ms (profiled, 8 Dec). LARCH_CHECK_SPAN=0, a
-    /// measuring switch, keeps decode's splits without exact checks (see dflash.rs span_attend).
+    /// measuring switch, keeps decode's splits without exact checks (see dflash.rs span_attend;
+    /// the engine pins decode's splits for a guessing load only where checks take them,
+    /// [`crate::checks_take_decode_splits`]).
     fn span_splits(&self, b: &StepBatch) -> u32 {
-        static SHARED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let shared =
-            *SHARED.get_or_init(|| !std::env::var("LARCH_CHECK_SPAN").is_ok_and(|v| v == "0"));
-        match self.exact_checks || !shared {
+        match self.exact_checks || !crate::check_spans_shared() {
             true => b.attn_splits,
             false => 0,
         }
@@ -5168,23 +5470,27 @@ impl Transformer {
             Mixer::Attn(a) => Some(a.kv_layer),
             Mixer::Gdn(_) => None,
         });
-        if let Some(layer) = attn.filter(|_| np > 0) {
+        // The check chunks only: a step's prompt chunks take the prompt kernels.
+        let cc = b.prefill_q_len.shape()[0] - i64::from(b.prompt_chunks);
+        let cr = np - i64::from(b.prompt_rows);
+        if let Some(layer) = attn.filter(|_| cr > 0) {
             let q = Tensor::new(&self.sc.q, 0, DType::F16, &qs)?;
             let out = Tensor::new(&self.sc.attn, 0, DType::F16, &qs)?;
-            let table = b.block_table.rows(nd, b.prefill_q_len.shape()[0])?;
+            let table = b.block_table.rows(nd, cc)?;
+            let mask = b.tree_mask.map(|m| m.rows(0, cr)).transpose()?;
             ops::attn(
                 s,
-                &q.rows(nd, np)?,
+                &q.rows(nd, cr)?,
                 kv,
                 layer,
                 &table,
-                &b.prefill_q_start,
-                &b.prefill_q_len,
-                b.tree_mask.as_ref(),
+                &b.prefill_q_start.rows(0, cc)?,
+                &b.prefill_q_len.rows(0, cc)?,
+                mask.as_ref(),
                 0,
                 self.span_splits(b),
                 1.0,
-                &out.rows(nd, np)?,
+                &out.rows(nd, cr)?,
             )?;
         }
         let h = Tensor::new(&self.sc.h, 0, DType::F16, &[1, c.d_model as i64])?;
@@ -5428,6 +5734,22 @@ impl Transformer {
         if taps.is_some_and(|t| !t.layers.is_empty()) && self.q4.is_some() {
             return Err(KError::Unsupported);
         }
+        // A check step's prompt chunks follow at least one check chunk, on a model that takes them, eagerly.
+        if b.prompt_chunks > 0 || b.prompt_rows > 0 {
+            let chunks = i64::from(b.prompt_chunks);
+            let ok = b.check
+                && b.prompt_chunks > 0
+                && chunks < b.prefill_q_len.shape()[0]
+                && i64::from(b.prompt_rows) >= chunks
+                && i64::from(b.prompt_rows) < np
+                && !s.capturing();
+            if !ok {
+                return Err(KError::InvalidArg);
+            }
+            if !self.mixed_check_steps() {
+                return Err(KError::Unsupported);
+            }
+        }
         let taps = taps.map(|t| t.blocks(c).map(|out| (t, out))).transpose()?;
         self.check.set(b.check && self.exact_checks);
         // A capture would keep the probe's ops; second-hit admission runs it eagerly first.
@@ -5453,8 +5775,8 @@ impl Transformer {
         {
             p.borrow_mut().begin(s, i64::from(b.prefill_rows))?;
         }
-        if let Some(b) = state {
-            self.route_state(s, b)?;
+        if let Some(st) = state {
+            self.route_state(s, st, b.prompt_chunks)?;
         }
         let c = &self.cfg;
         let (d, eps) = (c.d_model as i64, c.rms_eps);
@@ -5954,6 +6276,31 @@ mod tests {
         }
     }
 
+    /// The routed experts past 16 rows take the fused entries on Metal only: every other backend keeps the
+    /// sequence there (CUDA's fused entries run per pair, and its shared expert's mmvq stops at 16 rows).
+    #[test]
+    fn fused_moe_wide_is_metal_only() {
+        for arch in [75, 86, 89, 120] {
+            assert!(!fused_defaults(Backend::Cuda, arch).moe_wide, "sm_{arch}");
+        }
+        for backend in [Backend::Cpu, Backend::Hip] {
+            assert!(!fused_defaults(backend, 120).moe_wide, "{backend:?}");
+        }
+        for backend in [Backend::Cpu, Backend::Hip, Backend::Cuda] {
+            assert!(!fused_defaults(backend, 120).moe_prompt, "{backend:?}");
+            assert!(!fused_defaults(backend, 120).moe_shared, "{backend:?}");
+        }
+        if std::env::var_os("LARCH_METAL_MOE_SHARED").is_none() {
+            assert!(fused_defaults(Backend::Metal, planes::APPLE10).moe_shared);
+        }
+        if std::env::var_os("LARCH_METAL_FUSED_MOE_WIDE").is_none() {
+            assert!(fused_defaults(Backend::Metal, planes::APPLE10).moe_wide);
+        }
+        if std::env::var_os("LARCH_METAL_FUSED_MOE_PROMPT").is_none() {
+            assert!(!fused_defaults(Backend::Metal, planes::APPLE10).moe_prompt);
+        }
+    }
+
     #[test]
     fn no_profile_keeps_todays_routes_on_sm86_sm89_sm120() {
         for arch in [86, 89, 120] {
@@ -6163,6 +6510,32 @@ mod tests {
     /// Every measured sm_120 point of m1, m5 and m8 (70 SMs): the rows each projection routes and
     /// the measured rows it leaves on mmvq or dequant + gemm; and the model shapes never measured
     /// stay off the direct path at any row.
+    /// Metal's matrix tile takes a step's dense projections past mmvq's 16 rows to 128, on Apple GPU family 10 only;
+    /// no other backend, and mmvq's own rows keep mmvq (and the fused entries' routes).
+    #[test]
+    fn metal_matrix_rows_take_17_to_128_rows_on_apple10() {
+        for rows in [17, 18, 33, 64, 65, 100, 128] {
+            assert!(
+                metal_matrix_rows(Backend::Metal, planes::APPLE10, rows),
+                "{rows}"
+            );
+        }
+        for rows in [1, 2, 8, 16, 129, 512] {
+            assert!(
+                !metal_matrix_rows(Backend::Metal, planes::APPLE10, rows),
+                "{rows}"
+            );
+        }
+        for (backend, arch) in [
+            (Backend::Metal, 1009),
+            (Backend::Cuda, 120),
+            (Backend::Cpu, 0),
+            (Backend::Hip, 1100),
+        ] {
+            assert!(!metal_matrix_rows(backend, arch, 32), "{backend:?} {arch}");
+        }
+    }
+
     #[test]
     fn direct_quant_routes_follow_measured_sm120_points() {
         for backend in [Backend::Cuda, Backend::Cpu, Backend::Metal, Backend::Hip] {
@@ -7009,6 +7382,8 @@ mod tests {
             attn_splits: 0,
             check: false,
             tree_mask: None,
+            prompt_chunks: 0,
+            prompt_rows: 0,
         };
         let kv_bytes = u64::from(tiny::LAYERS) * 4 * 16 * tiny::KV_HEADS * tiny::HEAD_DIM * 2;
         let (k, v) = (
@@ -7067,6 +7442,8 @@ mod tests {
             attn_splits: 0,
             check: false,
             tree_mask: None,
+            prompt_chunks: 0,
+            prompt_rows: 0,
         };
         let n = ints[7].0.len();
         let out = Buffer::alloc(dev, (n * tiny::VOCAB as usize * 4) as u64)?;
