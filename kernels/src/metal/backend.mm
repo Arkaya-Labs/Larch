@@ -100,6 +100,7 @@ struct kernels {
   // none, nil when the switch is off or larch_mpp does not load, and then every planes call is UNSUPPORTED. The staged
   // passes at tiles of 8 << i rows (pl_tile): [0] with the others, [1] to [3] each pair nil where it does not build
   id<MTLComputePipelineState> pl_st_gu[4], pl_st_down[4], pl_gu, pl_down;
+  uint32_t pl_threads;  // pl_gu's and pl_down's threads a threadgroup: 64 a K partition (LARCH_METAL_PL_ROW_SPLITS)
   id<MTLComputePipelineState> attn_flash[3];                 // head_dim up to 64, 128 and 256
   // vv_attn_span at head_dim up to 64, 128 and 256; nil without the tensor API or with LARCH_METAL_SPAN_ATTN=0
   id<MTLComputePipelineState> attn_span[3];
@@ -223,6 +224,12 @@ struct kernels {
 //   8, 16, 32 or 64 at every call of 3 rows or more, for A/B timing; 0 picks them as Splash's selectMoe does
 //   (pl_tile: 16 at 9 to 16 rows, 8 at a route an expert or fewer, 64 on an M5 Pro's long prompt chunks, else 32),
 //   where 8 everywhere was the rule before (prompt chunks then read each expert's weights once per 8 routes).
+// LARCH_METAL_PL_ROW_SPLITS (default 1): the K partitions of LARCH_METAL_EXPERT_PLANES's column passes at 1 and 2
+//   rows (vv_pl_moe_gu_r2_k<n> and vv_pl_moe_down_r2_k<n>), 1, 2, 4 or 8, for A/B timing. Each threadgroup runs 2n
+//   simdgroups that split the dot products' K and add their parts, so a 1-row step launches n times the threads:
+//   at 1, q36's gate/up pass is 128 threadgroups of 64 threads, each lane walking all of K alone, and G1 measured
+//   ~150 us a layer at 1 row against 87 for the GGUF kernels. Past 1 the sums add in another order (not 1's
+//   bits); a pair that does not build keeps 1.
 // LARCH_METAL_SPAN_ATTN (default 1): larch_attn at splits 0 or with a window (check spans under fast checks, the
 //   drafter's block rows) takes vv_attn_span on the tensor API, which reads each pool block's K and V once for a
 //   span's rows and heads instead of once a row; 0 keeps vv_attn_split a row (and refuses windows), for A/B timing.
@@ -347,7 +354,8 @@ struct feed {
        dense_planes = true, sp_top16 = true, span_wide = true, mx_pad = true, gemv_mx = true, mx_join = true,
        moe_keep = true, norm_staged = true, moe_tail_reduce = true, shared_join = true, moe_shared = true,
        pf_whole = true, span_q8 = true, moe_in_place = false, moe_exact_grid = false;
-  uint32_t moe_staged_rows = 0, span_splits = 0, pl_tile_rows = 0, span_split_blocks = ATTN_SPAN_SPLIT_BLOCKS;
+  uint32_t moe_staged_rows = 0, span_splits = 0, pl_tile_rows = 0, span_split_blocks = ATTN_SPAN_SPLIT_BLOCKS,
+           pl_row_splits = 1;
 };
 static constexpr uint32_t first_commit = 32, commit_every = 128;
 struct mtl_device : larch_device {
@@ -517,6 +525,13 @@ static larch_status read_feed(feed* f) {
     if (end == c || *end || (rows != 0 && rows != 8 && rows != 16 && rows != 32 && rows != 64))
       return vv_fail(LARCH_ERR_INVALID_ARG, "LARCH_METAL_PL_TILE_ROWS must be 0, 8, 16, 32 or 64");
     f->pl_tile_rows = uint32_t(rows);
+  }
+  if (const char* c = std::getenv("LARCH_METAL_PL_ROW_SPLITS")) {
+    char* end = nullptr;
+    const long splits = std::strtol(c, &end, 10);
+    if (end == c || *end || (splits != 1 && splits != 2 && splits != 4 && splits != 8))
+      return vv_fail(LARCH_ERR_INVALID_ARG, "LARCH_METAL_PL_ROW_SPLITS must be 1, 2, 4 or 8");
+    f->pl_row_splits = uint32_t(splits);
   }
   if (const char* c = std::getenv("LARCH_METAL_SPAN_SPLITS")) {
     char* end = nullptr;
@@ -1001,8 +1016,16 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
         }
         from = lib;
         if (fed.expert_planes && k.moe_st_group && k.moe_st_gather && k.pl_st_gu[0] && k.pl_st_down[0]) {
-          k.pl_gu = opt("vv_pl_moe_gu_r2_k1", 64);  // planes.metal, in larch.metallib
-          k.pl_down = opt("vv_pl_moe_down_r2_k1", 64);
+          // planes.metal, in larch.metallib: LARCH_METAL_PL_ROW_SPLITS's pair, or 1 partition's where it does not build
+          const std::string ks = "_k" + std::to_string(fed.pl_row_splits);
+          k.pl_threads = 64 * fed.pl_row_splits;
+          k.pl_gu = opt("vv_pl_moe_gu_r2" + ks, k.pl_threads);
+          k.pl_down = opt("vv_pl_moe_down_r2" + ks, k.pl_threads);
+          if (fed.pl_row_splits > 1 && (!k.pl_gu || !k.pl_down)) {
+            k.pl_threads = 64;
+            k.pl_gu = opt("vv_pl_moe_gu_r2_k1", 64);
+            k.pl_down = opt("vv_pl_moe_down_r2_k1", 64);
+          }
         }
         if (fed.dense_planes && k.pl_pf[LARCH_Q4_K]) {  // planes.metal's, beside larch_mpp's
           for (const larch_dtype t : {LARCH_Q3_K, LARCH_Q4_K, LARCH_Q5_K, LARCH_Q6_K, LARCH_Q8_0})
@@ -2500,14 +2523,15 @@ view rows_of(const view& v, int64_t r0, int64_t rows) {
 // LARCH_METAL_EXPERT_PLANES: mmvq_id's call (u null, no bias) or fused_moe_gate_up's (u up's weights, the same planes
 // dtype) on planes weights, which no other kernel reads, so a call the passes cannot take is UNSUPPORTED (the loader
 // converts only experts of k whole 256-input gathers, n whole 64-row tiles and at most 512 experts). Calls of 1 or 2
-// rows take the column passes (vv_pl_moe_gu_r2_k1, vv_pl_moe_down_r2_k1: each expert's routes in tiles of 2 that read
-// its weights once, then vv_moe_reduce when weighted), the planes path metal_perf pl-id timed there (7 Dec, M5, q36
-// shapes: ~150 us a layer at 1 row and 1.3-1.5x today's at 2, against ~87 us on today's per-pair GGUF kernels); a
-// down pass reads x a route a row, so mmvq_id on one x row a row of several slots takes the staged passes, whose
-// tiles of at most 2 routes run that column tile too. 3 rows or more take the staged passes (moe_staged) as Splash
-// runs its check rows and prompt chunks, on pl_tile's tiles, in calls of at most PL_GROUP_MAX_PAIRS routes, the
-// grouping's cap (a q36 chunk of 1024 rows in one). On 8-row tiles in calls of 1024 routes, q36's prompt steps ran
-// 16-21% slower than on the GGUF kernels (M5), each expert's weights read once per 8 of a call's routes
+// rows take the column passes (vv_pl_moe_gu_r2_k<n>, vv_pl_moe_down_r2_k<n> at LARCH_METAL_PL_ROW_SPLITS's n K
+// partitions, 1 by default: each expert's routes in tiles of 2 that read its weights once, then vv_moe_reduce when
+// weighted), the planes path metal_perf pl-id timed there (7 Dec, M5, q36 shapes: ~150 us a layer at 1 row and 1.3-1.5x
+// today's at 2, against ~87 us on today's per-pair GGUF kernels); a down pass reads x a route a row, so mmvq_id on one
+// x row a row of several slots takes the staged passes, whose tiles of at most 2 routes run that column tile too. 3
+// rows or more take the staged passes (moe_staged) as Splash runs its check rows and prompt chunks, on pl_tile's tiles,
+// in calls of at most PL_GROUP_MAX_PAIRS routes, the grouping's cap (512 rows of q36's 8 slots: a 1,024-row chunk takes
+// 2 calls, each reading the experts' weights). On 8-row tiles in calls of 1024 routes, q36's prompt steps ran 16-21%
+// slower than on the GGUF kernels (M5), each expert's weights read once per 8 of a call's routes
 // (LARCH_METAL_PL_TILE_ROWS=8 keeps those tiles, in the larger calls). ponytail: Splash's int8 prefill passes are not
 // ported; port them if a prompt step still loses to the GGUF kernels.
 void moe_planes(mtl_stream* s, const view& w, const view* u, const view& x, const view& ids, const view& wt,
@@ -2549,10 +2573,12 @@ void moe_planes(mtl_stream* s, const view& w, const view* u, const view& x, cons
     if (u) {
       const pl_offsets lu = pl_layout(fmt, uint64_t(u->rows), uint64_t(k));
       p.up_plane1 = lu.plane1, p.up_meta = lu.meta;
-      groups(s, kk.pl_gu, {input(x), input(w), input(*u), input(tl), input(rt), at(o)}, p, n / 32, 64, pairs);
+      groups(s, kk.pl_gu, {input(x), input(w), input(*u), input(tl), input(rt), at(o)}, p, n / 32, kk.pl_threads,
+             pairs);
       return;
     }
-    groups(s, kk.pl_down, {input(x), input(w), input(tl), input(rt), weighted ? part : at(o)}, p, n / 64, 64, pairs);
+    groups(s, kk.pl_down, {input(x), input(w), input(tl), input(rt), weighted ? part : at(o)}, p, n / 64, kk.pl_threads,
+           pairs);
     if (weighted) each(s, kk.moe_reduce, {input(part), input(wt), at(o)}, a, n, x.rows);
     return;
   }

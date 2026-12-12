@@ -234,6 +234,8 @@ kernel void vv_pl_moe_down(device const uchar *x [[buffer(0)]], device const uch
   template [[host_name("vv_pl_moe_down_r" #R "_k" #P)]] kernel decltype(vv_pl_moe_down<R, P>) vv_pl_moe_down<R, P>;
 PL_MOE(2, 1)
 PL_MOE(2, 2)
+PL_MOE(2, 4)
+PL_MOE(2, 8)
 PL_MOE(4, 1)
 PL_MOE(4, 2)
 PL_MOE(8, 1)

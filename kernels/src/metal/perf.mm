@@ -60,7 +60,7 @@ void usage() {
   std::puts("  metal_perf pl --device ORDINAL --format FORMAT --rows ROWS --n COLS --k WIDTH --iterations COUNT "
             "[--copies C] [--tile 1|2|4|8] [--splits S]   (Splash's column tile on its weight planes)");
   std::puts("  metal_perf pl-id --device ORDINAL --gate FORMAT --down FORMAT --experts COUNT --rows ROWS --slots USED "
-            "--n COLS --k WIDTH --iterations COUNT [--pool P] [--tile 2|4|8, staged 8|16] [--partitions 1|2] "
+            "--n COLS --k WIDTH --iterations COUNT [--pool P] [--tile 2|4|8, staged 8|16] [--partitions 1|2|4|8] "
             "[--path column|planes|native] [--in-place 0|1] [--exact 0|1]   (Splash's expert passes)");
   std::puts("  metal_perf repack-id --device ORDINAL --experts COUNT --rows ROWS --slots USED --n COLS --k WIDTH "
             "--weighted 0|1 --iterations COUNT   (Q3_K, k a multiple of 512: the repacked-expert prototype)");
@@ -1849,9 +1849,10 @@ pl_plan pl_tiles(const std::vector<int32_t>& ids, uint64_t slots, uint64_t r0, u
 // vv_moe_reduce) against today's (larch_fused_moe_gate_up, then the weighted larch_mmvq_id), on random --gate (gate
 // and up) and --down weights in planes, --experts experts of --n wide gate/up over --k inputs, --rows rows of --slots
 // routes (--pool as mmvq-id), each expert's routes in tiles of --tile (default 2, Splash's) routes, --partitions K
-// partitions (default 1). Checks: the activation within 1e-2 of today's, the layer's output within 1e-2 of today's
-// down on the same activation, and every row's activation and output byte-equal to that row alone through the same
-// kernels. Then times both paths. Exits 1 when a check fails.
+// partitions (default 1; 4 and 8 at --tile 2, as LARCH_METAL_PL_ROW_SPLITS picks them). Checks: the activation
+// within 1e-2 of today's, the layer's output within 1e-2 of today's down on the same activation, and every row's
+// activation and output byte-equal to that row alone through the same kernels. Then times both paths. Exits 1 when a
+// check fails.
 // --path planes (native): Splash's staged passes (planes_staged.metal) on the planes (on the GGUF rows as they are)
 // instead of the column path: vv_pl_moe_group plans tiles of 8 routes on the GPU, vv_pl_moe_gather groups their x
 // rows, then the staged gate/up (each route's activation at its route's row), vv_pl_moe_gather again for the
@@ -1882,10 +1883,13 @@ void run_pl_id(const arguments& parsed) {
   const uint64_t pool = parsed.values.count("--pool") ? bounded(parsed, "--pool", 0, experts) : 0;
   const uint64_t iterations = bounded(parsed, "--iterations", 1, kMaxIterations);
   const uint64_t tile = parsed.values.count("--tile") ? bounded(parsed, "--tile", 2, 16) : staged ? 8 : 2;
-  const uint64_t partitions = parsed.values.count("--partitions") ? bounded(parsed, "--partitions", 1, 2) : 1;
+  const uint64_t partitions = parsed.values.count("--partitions") ? bounded(parsed, "--partitions", 1, 8) : 1;
   const bool in_place = parsed.values.count("--in-place") && bounded(parsed, "--in-place", 0, 1) == 1;
   const bool exact = parsed.values.count("--exact") && bounded(parsed, "--exact", 0, 1) == 1;
   if (partitions != 1 && path != "column") fail("the staged passes run 1 K partition (planes_staged.metal)");
+  if (partitions != 1 && partitions != 2 && partitions != 4 && partitions != 8)
+    fail("--partitions must be 1, 2, 4 or 8");
+  if (partitions > 2 && tile != 2) fail("--partitions 4 and 8 take --tile 2 (vv_pl_moe_*_r2_k4 and _k8)");
   if (!staged && tile != 2 && tile != 4 && tile != 8) fail("--tile must be 2, 4 or 8");
   if (staged && tile != 8 && (tile != 16 || native)) fail("--tile must be 8 on the staged passes, or 16 on the planes");
   if (in_place && (path != "planes" || rows > tile || rows > 16))

@@ -229,6 +229,13 @@ if(LARCH_BUILD_TESTS)
       "LARCH_METAL_PL_TILE_ROWS=${tile_rows}" "$<TARGET_FILE:planes_moe>")
     set_tests_properties(metal_planes_moe_tile${tile_rows} PROPERTIES SKIP_RETURN_CODE 77)
   endforeach()
+  # planes_moe on LARCH_METAL_PL_ROW_SPLITS's K partitions in the 1 and 2 row column passes (its default run takes 1),
+  # under the API and shader validation layers, which fault an out-of-bounds read.
+  foreach(splits 2 4 8)
+    add_test(NAME metal_planes_moe_splits${splits} COMMAND "${CMAKE_COMMAND}" -E env "LARCH_METAL_EXPERT_PLANES=1"
+      "LARCH_METAL_PL_ROW_SPLITS=${splits}" "MTL_DEBUG_LAYER=1" "MTL_SHADER_VALIDATION=1" "$<TARGET_FILE:planes_moe>")
+    set_tests_properties(metal_planes_moe_splits${splits} PROPERTIES SKIP_RETURN_CODE 77)
+  endforeach()
   # planes_moe with the staged passes launched from the grids their grouping writes (LARCH_METAL_MOE_EXACT_GRID:
   # indirect dispatches over the live tiles, the shared expert's tiles first), alone and with the in-place gate/up
   # (LARCH_METAL_MOE_IN_PLACE), under the API and shader validation layers, which fault an out-of-bounds read.
