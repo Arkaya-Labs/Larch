@@ -251,6 +251,11 @@ if(LARCH_BUILD_TESTS)
   add_test(NAME planes_dense_pf_ep COMMAND planes_dense)
   set_tests_properties(planes_dense_pf_ep PROPERTIES ENVIRONMENT "LARCH_METAL_DENSE_PLANES=1;LARCH_METAL_PF_EPILOGUE=1"
                        SKIP_RETURN_CODE 77)
+  # planes_dense on the whole tile's plain store with no test of each element (LARCH_METAL_PF_TAIL): against the CPU
+  # and byte for byte against the switch at 0.
+  add_test(NAME planes_dense_pf_tail COMMAND planes_dense)
+  set_tests_properties(planes_dense_pf_tail PROPERTIES ENVIRONMENT "LARCH_METAL_DENSE_PLANES=1;LARCH_METAL_PF_TAIL=1"
+                       SKIP_RETURN_CODE 77)
   # wrap_host skips (77) without a CUDA GPU 0 that keeps page-locked host buffers.
   set_tests_properties(wrap_host PROPERTIES SKIP_RETURN_CODE 77)
   # quant.cu routes Q4_K, Q6_K and Q3_K mmvq (one row, routed rows) to half2 on sm_86/89 unless LARCH_DECODE_H2=0;

@@ -188,6 +188,8 @@ struct route_args {
 /// call's plain f16 store, and the sums added onto an f32 c (alpha 1, beta 1, no bias).
 #define PF_EP_PLAIN 1
 #define PF_EP_ADD 2
+/// The plain store with no test of each element, the short simdgroup's rows into a tail (LARCH_METAL_PF_TAIL).
+#define PF_EP_TAIL 3
 
 /// The staged tile's arguments: mm (a = x, b = w, c = out; alpha 1, beta 0, m_fast unused), the K split's parts
 /// (st_splits), and spread 1 to start each column tile's walk at its own unit (0: every tile from its part's first).

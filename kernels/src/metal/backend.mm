@@ -79,6 +79,9 @@ struct kernels {
   // The whole tile's store specializations (LARCH_METAL_PF_EPILOGUE): [0] the plain f16 store (vv_pl_pfwp_*), [1] the
   // add onto f32 c (vv_pl_pfwa_*); nil by default, without the whole tile, or where pl_pf is
   id<MTLComputePipelineState> pl_pf_ep[2][DTYPES];
+  // The whole tile's plain store with no test of each element (LARCH_METAL_PF_TAIL, vv_pl_pfwt_*) and its tail's
+  // copy (vv_pl_pf_tail); nil by default or without the whole tile
+  id<MTLComputePipelineState> pl_pf_tail[DTYPES], pl_pf_tail_copy;
   // LARCH_METAL_MX_JOIN's tile (vv_pl_mxs_*, planes_staged.metal), [padded][f0][f1] by mxs_format, f0 <= f1: nil with
   // the switch at 0, where the dense planes kernels are nil, and [1] where pl_mxp is
   id<MTLComputePipelineState> pl_mxs[2][MXS_FORMATS][MXS_FORMATS];
@@ -316,6 +319,12 @@ struct kernels {
 //   bits. metal_perf linear (M5, 12 Dec, 50 iterations, old new new old): the add tile 2.1% (q5_k 2048x8192), 1.6%
 //   (q3_k 4096x2048) and 7.0% (q8_0 512x2048) less time than the general store at 1,024 rows; the plain tile even
 //   with the general kernel's own branch for that call (q5_k 2733 us both). 1 for A/B timing until a serve A/B.
+// LARCH_METAL_PF_TAIL (default 0): the whole prefill tile's plain calls (alpha 1, beta 0, no bias, f16 c 16-byte
+//   aligned) at any row count run vv_pl_pfwt_*, whose store tests no element: the simdgroup short of rows stores its
+//   PF_SG_ROWS rows into a tail [PF_SG_ROWS, n] f16 (pf_tail), and vv_pl_pf_tail copies its last m % PF_SG_ROWS rows
+//   into c; m a multiple of PF_SG_ROWS needs no copy. The same bits. pf_ab (M5, 12 Dec, copy included): 12-34% less
+//   time on q36's prompt shapes of every planes format at 1,024, 519 and 1,031 rows (q5_k 8192 x 2048: 2,718 ->
+//   2,270, 1,555 -> 1,262, 2,891 -> 2,381 us); q36 pp1024 0.758 / 0.752 -> 0.718 / 0.719 s. 1 for A/B timing.
 // LARCH_METAL_GEMV_MX (default 1): gemm of an f16 weight of up to GEMV_MX_WIDE_N columns at 1 to GEMV_MX_ROWS rows,
 //   k a multiple of 8, runs Splash's float tile (vv_gemv_mx, args.h), and fused_moe_in's and fused_gdn_in's vv_proj
 //   its projections on the same tile (vv_proj_mx), so each keeps its op's bytes; an f16 projection the tile does not
@@ -391,7 +400,7 @@ struct feed {
        dense_planes = true, sp_top16 = true, span_wide = true, mx_pad = true, gemv_mx = true, mx_join = true,
        moe_keep = true, norm_staged = true, moe_tail_reduce = true, shared_join = true, moe_shared = true,
        pf_whole = true, span_q8 = true, moe_in_place = false, moe_exact_grid = false, moe_group_scatter = true,
-       pf_epilogue = false;
+       pf_epilogue = false, pf_tail = false;
   uint32_t moe_staged_rows = 0, span_splits = 0, pl_tile_rows = 0, span_split_blocks = ATTN_SPAN_SPLIT_BLOCKS;
   uint32_t moe_group_pairs = 2 * PL_GROUP_MAX_PAIRS;  // LARCH_METAL_MOE_GROUP_PAIRS
 };
@@ -485,6 +494,7 @@ struct mtl_stream : larch_stream {
   // guessing engine (larch.h's mmvq_verify) and none of a plain one; mmvq_id then runs per pair at any row count
   // (but LARCH_METAL_MOE_STAGED_ROWS').
   bool check = false;
+  id<MTLBuffer> pf_tail = nil;  // LARCH_METAL_PF_TAIL's tail [PF_SG_ROWS, n] f16, grown on demand
 };
 // An event sits between two command buffers: `prev`, the last one committed before it (nil if none),
 // and `next`, the one later work encodes into. The time from a to b runs from the GPU starting a's next
@@ -548,7 +558,8 @@ static larch_status read_feed(feed* f) {
                                  std::pair{"LARCH_METAL_MOE_IN_PLACE", &f->moe_in_place},
                                  std::pair{"LARCH_METAL_MOE_EXACT_GRID", &f->moe_exact_grid},
                                  std::pair{"LARCH_METAL_MOE_GROUP_SCATTER", &f->moe_group_scatter},
-                                 std::pair{"LARCH_METAL_PF_EPILOGUE", &f->pf_epilogue}}) {
+                                 std::pair{"LARCH_METAL_PF_EPILOGUE", &f->pf_epilogue},
+                                 std::pair{"LARCH_METAL_PF_TAIL", &f->pf_tail}}) {
     const char* c = std::getenv(name);
     if (c && std::strcmp(c, "0") && std::strcmp(c, "1"))
       return vv_fail(LARCH_ERR_INVALID_ARG, std::string(name) + " must be 0 or 1");
@@ -1057,7 +1068,12 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
               k.pl_pf_ep[0][t] = opt(std::string("vv_pl_pfwp_") + dtype_name[t], 32 * PF_SG);
               k.pl_pf_ep[1][t] = opt(std::string("vv_pl_pfwa_") + dtype_name[t], 32 * PF_SG);
             }
+            if (fed.pf_whole && fed.pf_tail && k.pl_pf[t])
+              k.pl_pf_tail[t] = opt(std::string("vv_pl_pfwt_") + dtype_name[t], 32 * PF_SG);
           }
+        if (from && fed.dense_planes && fed.pf_whole && fed.pf_tail) k.pl_pf_tail_copy = opt("vv_pl_pf_tail", 256);
+        if (!k.pl_pf_tail_copy)
+          for (auto& t : k.pl_pf_tail) t = nil;
         k.pl_pf_whole = fed.pf_whole;
         if (from && fed.dense_planes && fed.mx_join)
           for (int i = 0; i < MXS_FORMATS; ++i)
@@ -1114,7 +1130,7 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
         for (auto& row : pad)
           for (auto& p : row) p = nil;
       for (const larch_dtype t : {LARCH_Q3_K, LARCH_Q4_K, LARCH_Q5_K, LARCH_Q6_K, LARCH_Q8_0})
-        k.pl_pf[t] = k.pl_dequant[t] = k.pl_pf_ep[0][t] = k.pl_pf_ep[1][t] = nil;
+        k.pl_pf[t] = k.pl_dequant[t] = k.pl_pf_ep[0][t] = k.pl_pf_ep[1][t] = k.pl_pf_tail[t] = nil;
       k.pl_col[0] = k.pl_col[1] = nil;
     }
     if (!k.moe_st_group || !k.moe_st_gather || !k.moe_st_gu || !k.moe_st_down)
@@ -3170,10 +3186,13 @@ larch_status gemm(larch_stream* vs, const larch_tensor* a_f16, const larch_tenso
                                                                                     : -1)
                                          : -1;
     const id<MTLComputePipelineState> pf_ep = planes && ep >= 0 ? ks(vs).pl_pf_ep[ep][pl_native_of(l->dtype)] : nil;
+    // The plain store with no test of each element (LARCH_METAL_PF_TAIL), its short simdgroup's rows through the tail.
+    const id<MTLComputePipelineState> pf_tail =
+        planes && ep == 0 && cc.off % 16 == 0 && cv.rs % 16 == 0 ? ks(vs).pl_pf_tail[pl_native_of(l->dtype)] : nil;
     const id<MTLComputePipelineState> pf =
         planes ? (q && l->cols % PF_K == 0 && aa.off % 16 == 0 && a.rs % 16 == 0 &&
                           (!ks(vs).pl_pf_whole || a.rows >= PF_SG_ROWS)
-                      ? (pf_ep ? pf_ep : ks(vs).pl_pf[pl_native_of(l->dtype)])
+                      ? (pf_tail ? pf_tail : pf_ep ? pf_ep : ks(vs).pl_pf[pl_native_of(l->dtype)])
                       : nil)
         : q && !(wide_loads && (l->w_off % 16 || l->w_rs % 16)) ? ks(vs).gemm_pf[l->dtype]
                                                                  : nil;
@@ -3192,8 +3211,20 @@ larch_status gemm(larch_stream* vs, const larch_tensor* a_f16, const larch_tenso
       pw.b_rs = l->w_rs;
       const arg wq = input(arg{l->w, l->w_off});
       auto keep = std::exchange(stream->lazy, {});  // the kernel reads w, as the dequant will: it stays deferred
-      groups(stream, fused, {aa, wq, bias, cc}, pw, m_fast ? rows : cols,
+      const int64_t short_rows = fused == pf_tail ? a.rows % PF_SG_ROWS : 0;
+      arg tail = bias;  // vv_pl_pfwt_* stores the short simdgroup's rows at its bias binding
+      if (short_rows) {
+        const uint64_t tail_bytes = uint64_t(PF_SG_ROWS) * uint64_t(bt.rows) * 2;
+        if (tail_bytes > stream->dev->dev.maxBufferLength) throw std::bad_alloc();
+        if (stream->pf_tail.length < tail_bytes) {  // work queued with an old buffer keeps it alive
+          stream->pf_tail = [stream->dev->dev newBufferWithLength:tail_bytes options:MTLResourceStorageModePrivate];
+          if (!stream->pf_tail) throw std::bad_alloc();
+        }
+        tail = arg{stream->pf_tail, 0, tail_bytes};
+      }
+      groups(stream, fused, {aa, wq, tail, cc}, pw, m_fast ? rows : cols,
              (pf ? PF_SG : q ? GEMM_Q_SG : GEMM_QS_SG) * 32, m_fast ? cols : rows);
+      if (short_rows) each(stream, ks(vs).pl_pf_tail_copy, {input(tail), cc}, pw, bt.rows / 8, short_rows);
       stream->lazy = std::move(keep);
       return;
     }

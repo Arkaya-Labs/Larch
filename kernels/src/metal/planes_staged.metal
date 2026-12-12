@@ -1025,9 +1025,16 @@ PL_MXS(q8_0, FmtQ80, q8_0, FmtQ80)
 /// Ep (LARCH_METAL_PF_EPILOGUE, whole tiles only): 0 picks the store per call, as above; PF_EP_PLAIN stores the common
 /// call's sums alone (alpha 1, beta 0, no bias, f16 c) and PF_EP_ADD adds them onto an f32 c (alpha 1, beta 1, no
 /// bias: a residual add), each without the other stores' code, the general store's bits (1 * v + 1 * c is v + c).
+/// PF_EP_TAIL (LARCH_METAL_PF_TAIL, whole tiles only): the plain store's call with no test of each element, as
+/// Splash's prefill store (gguf_prefill_sums) has none: the test alone took 16% of the q5_k 1024 x 8192 x 2048 tile's
+/// time (pf_ab, M5, 12 Dec: 2,716 against 2,269 us; 2,541 with the checked loop kept beside an unchecked one, so this
+/// kernel holds one store loop). Every simdgroup that owns rows stores all its PF_SG_ROWS rows (n is a multiple of
+/// PF_N): rows m0 on into c, or, the simdgroup short of rows, the PF_SG_ROWS rows that end at m into `bias`, the tail
+/// [PF_SG_ROWS, n] f16 (a plain call has no bias), whose rows from m0 on vv_pl_pf_tail then copies into c. Each row
+/// of c gets the plain store's bits, once, from the simdgroup that stores it today.
 template <class F, bool Whole, int Ep = 0>
 kernel void vv_pl_pf(device half *a [[buffer(0)]], device const uchar *w [[buffer(1)]],
-                     device const uchar *bias [[buffer(2)]], device uchar *c [[buffer(3)]],
+                     device uchar *bias [[buffer(2)]], device uchar *c [[buffer(3)]],
                      constant mm_args &p [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
                      ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
   constexpr uint KS = PF_K, GPS = KS / 32;
@@ -1100,6 +1107,18 @@ kernel void vv_pl_pf(device half *a [[buffer(0)]], device const uchar *w [[buffe
     }
   }
   if (!owns) return;
+  if constexpr (Ep == PF_EP_TAIL) {
+    const bool whole = base == m0;  // uniform per simdgroup: its rows all lie below m
+    device uchar *out = whole ? c + ulong(m0) * p.c_rs : bias;
+    const ulong out_rs = whole ? p.c_rs : ulong(p.n) * 2;
+#pragma unroll
+    for (ushort i = 0; i < acc.get_capacity(); ++i) {
+      if (!acc.is_valid_element(i)) continue;
+      const auto index = acc.get_multidimensional_index(i);
+      ((device half *)(out + ulong(index[1]) * out_rs))[n0 + uint(index[0])] = half(acc[i]);
+    }
+    return;
+  }
   if constexpr (Ep == PF_EP_ADD) {
 #pragma unroll
     for (ushort i = 0; i < acc.get_capacity(); ++i) {
@@ -1144,10 +1163,22 @@ kernel void vv_pl_pf(device half *a [[buffer(0)]], device const uchar *w [[buffe
   template [[host_name("vv_pl_pfwp_" #fmt)]] kernel decltype(vv_pl_pf<pl::F, true, PF_EP_PLAIN>)               \
       vv_pl_pf<pl::F, true, PF_EP_PLAIN>;                                                                         \
   template [[host_name("vv_pl_pfwa_" #fmt)]] kernel decltype(vv_pl_pf<pl::F, true, PF_EP_ADD>)                 \
-      vv_pl_pf<pl::F, true, PF_EP_ADD>;
+      vv_pl_pf<pl::F, true, PF_EP_ADD>;                                                                          \
+  template [[host_name("vv_pl_pfwt_" #fmt)]] kernel decltype(vv_pl_pf<pl::F, true, PF_EP_TAIL>)                \
+      vv_pl_pf<pl::F, true, PF_EP_TAIL>;
 PL_PF(q3_k, FmtQ3K)
 PL_PF(q4_k, FmtQ4K)
 PL_PF(q5_k, FmtQ5K)
 PL_PF(q6_k, FmtQ6K)
 PL_PF(q8_0, FmtQ80)
 #undef PL_PF
+
+/// The tail's rows from m0 on into c, after vv_pl_pfwt_* (PF_EP_TAIL): thread (x, y) copies halves 8x to 8x + 7 of
+/// c's row m - m % PF_SG_ROWS + y, the tail's row PF_SG_ROWS - m % PF_SG_ROWS + y (the tail holds the PF_SG_ROWS rows
+/// that end at m). Grid n / 8 by m % PF_SG_ROWS.
+kernel void vv_pl_pf_tail(device const uchar *tail [[buffer(0)]], device uchar *c [[buffer(1)]],
+                          constant mm_args &p [[buffer(2)]], uint2 t [[thread_position_in_grid]]) {
+  const uint q = p.m % PF_SG_ROWS;
+  *(device uint4 *)(c + ulong(p.m - q + t.y) * p.c_rs + t.x * 16) =
+      *(device const uint4 *)(tail + ulong(PF_SG_ROWS - q + t.y) * p.n * 2 + t.x * 16);
+}

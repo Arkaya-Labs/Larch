@@ -6,7 +6,9 @@
 // dequant's gemm, the prefill tile) at 17, 32, 33, 130, 160 and 300 rows with alpha, beta and a bias, f16 and f32 out
 // (under LARCH_METAL_PF_WHOLE the whole-fragment tile from 32 rows, its last simdgroup re-reading the 32 rows that end
 // at m at 33, 130 and 300; 17 rows run the dequant and the gemm on its copy), and again at alpha 1 without a bias, beta
-// 0 into f16 and beta 1 onto f32 (LARCH_METAL_PF_EPILOGUE's stores, which ctest's planes_dense_pf_ep runs); a chain
+// 0 into f16 and beta 1 onto f32 (LARCH_METAL_PF_EPILOGUE's stores, which ctest's planes_dense_pf_ep runs); under
+// LARCH_METAL_PF_TAIL=1 (planes_dense_pf_tail) the plain calls again at 32, 33, 63, 64, 130, 300, 519 and 1031 rows,
+// byte-equal to a second GPU device opened with the switch at 0 (today's whole tile); a chain
 // of two dequants into one scratch, each with its gemm, the second w smaller (scratch and both outputs); for Q3_K,
 // Q4_K, Q5_K, Q6_K and Q8_0 weights of [128, 256] and [320, 1536]. Oracles and tolerances are ops.cpp's: mmvq against
 // the CPU's mmvq, quant_gemm and the gemm against the CPU's dequant + gemm (quant_gemm.cpp's oracle, compare.cpp's
@@ -65,7 +67,7 @@ struct side {
   larch_device* dev = nullptr;
   larch_stream* s = nullptr;
 };
-side gpu, cpu;
+side gpu, cpu, base;  // base: GPU 0 again with LARCH_METAL_PF_TAIL at 0, under LARCH_METAL_PF_TAIL=1
 
 // n bytes of p at offset off of a new buffer of off + n bytes (one, for none).
 larch_buffer* upload(const side& d, const void* p, size_t n, uint64_t off = 0) {
@@ -167,6 +169,12 @@ int main() {
   OK(larch_stream_create(gpu.dev, &gpu.s));
   OK(larch_device_open(-1, &cpu.dev));
   OK(larch_stream_create(cpu.dev, &cpu.s));
+  if (const char* t = std::getenv("LARCH_METAL_PF_TAIL"); t && !std::strcmp(t, "1")) {
+    setenv("LARCH_METAL_PF_TAIL", "0", 1);  // read at device open
+    OK(larch_device_open(ordinal, &base.dev));
+    OK(larch_stream_create(base.dev, &base.s));
+    setenv("LARCH_METAL_PF_TAIL", "1", 1);
+  }
 
   const larch_dtype formats[] = {LARCH_Q3_K, LARCH_Q4_K, LARCH_Q5_K, LARCH_Q6_K, LARCH_Q8_0};
   const int64_t shapes[][2] = {{128, 256}, {320, 1536}};
@@ -349,6 +357,32 @@ int main() {
              1e-4);
       }
 
+      // LARCH_METAL_PF_TAIL's plain store against today's (base: the switch at 0), byte for byte, at row counts on and
+      // off the simdgroups' 32 (the tail and its copy), from the same c bytes.
+      if (base.dev)
+        for (const int64_t rows : {32, 33, 63, 64, 130, 300, 519, 1031}) {
+          const bytes x = halves(size_t(rows * k), g, -5), c0 = halves(size_t(rows * n), g, 0);
+          std::vector<uint16_t> got[2];
+          for (int i = 0; i < 2; ++i) {
+            const side& d = i ? gpu : base;
+            larch_buffer *w2 = upload(d, wp.data(), wp.size()), *dq = nullptr, *xb = upload(d, x.data(), x.size()),
+                         *cb = upload(d, c0.data(), c0.size());
+            OK(larch_buffer_alloc(d.dev, uint64_t(n * k) * 2, &dq));
+            const larch_tensor w = mat(w2, pl, n, k), wd = mat(dq, LARCH_F16, n, k), xt = mat(xb, LARCH_F16, rows, k),
+                               ct = mat(cb, LARCH_F16, rows, n);
+            OK(larch_dequant(d.s, &w, &wd));
+            OK(larch_gemm(d.s, &xt, &wd, nullptr, &ct, 1.0f, 0.0f));
+            got[i].resize(size_t(rows * n));
+            OK(larch_download(d.s, cb, 0, got[i].data(), got[i].size() * 2));
+            OK(larch_stream_sync(d.s));
+            for (larch_buffer* b : {w2, dq, xb, cb}) larch_buffer_free(b);
+          }
+          size_t differ = 0;
+          for (size_t i = 0; i < got[0].size(); ++i) differ += got[0][i] != got[1][i];
+          report("tail store " + name + " " + std::to_string(rows) + " rows, bytes of the switch at 0", differ == 0,
+                 double(differ));
+        }
+
       // What the planes kernels do not take answers UNSUPPORTED, before anything is written.
       {
         const bytes x = halves(size_t(k), g, -5), out(size_t(n + k) * 4);
@@ -378,6 +412,10 @@ int main() {
   larch_device_close(cpu.dev);
   larch_stream_destroy(gpu.s);
   larch_device_close(gpu.dev);
+  if (base.dev) {
+    larch_stream_destroy(base.s);
+    larch_device_close(base.dev);
+  }
   std::printf("planes_dense: %s\n", failed ? "FAIL" : "ok");
   return failed ? 1 : 0;
 }
