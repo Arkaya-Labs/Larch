@@ -338,6 +338,13 @@ struct kernels {
 //   starts on a tile past the last: a 12-row check step's passes launch pl_max_tiles' 96 tiles a layer for about 50
 //   to 80 live ones, and more of them empty where the rows share experts. The shared expert's tiles then come first
 //   (pl_moe_args::sh_first). The same tiles and sums, so the same output bits. 1 for A/B timing until measured.
+// LARCH_METAL_MOE_GROUP_PAIRS (default 4096 = PL_GROUP_MAX_PAIRS; 4096 to 65536, a multiple of 4096): the most routes
+//   one staged planes expert call groups, so a prompt chunk of rows x slots routes runs in calls of this / slots rows,
+//   each reading every expert it routes to once per tile. 4096 cuts a 2,048-row q36 chunk (8 slots) into 4 calls of
+//   512 rows; 16384 takes it in one, as Splash's and MLX's prompt passes do. vv_pl_moe_group then scans its routes in
+//   blocks of 4096. Scratch grows with it (q36 at 2,048 rows in one call: ~67 MB gathered rows, ~134 MB f32 down sums,
+//   against ~17 and ~34 MB at 4096). A row's sums are its own at any tile, so only the tile size pl_tile picks for the
+//   larger call can move bits. Off (4096) until a Mac prompt profile and A/B measure it.
 struct feed {
   bool concurrent = true, commit = true, profile = false, simd_kernels = true, moe_prefetch = true, gdn_wide = true,
        moe_narrow = true, gdn_chunk = true, gdn_few = true, attn_nax = true, attn_nax_hm = false, moe_nax = true,
@@ -348,6 +355,7 @@ struct feed {
        moe_keep = true, norm_staged = true, moe_tail_reduce = true, shared_join = true, moe_shared = true,
        pf_whole = true, span_q8 = true, moe_in_place = false, moe_exact_grid = false;
   uint32_t moe_staged_rows = 0, span_splits = 0, pl_tile_rows = 0, span_split_blocks = ATTN_SPAN_SPLIT_BLOCKS;
+  uint32_t moe_group_pairs = PL_GROUP_MAX_PAIRS;  // LARCH_METAL_MOE_GROUP_PAIRS
 };
 static constexpr uint32_t first_commit = 32, commit_every = 128;
 struct mtl_device : larch_device {
@@ -403,9 +411,9 @@ struct mtl_stream : larch_stream {
     bool grids = false;
     uint32_t down_columns = 0, sh_tiles = 0;
   };
-  // The chunks of the last fused_moe_gate_up (one a staged call: a prompt chunk past PL_GROUP_MAX_PAIRS routes takes
-  // several, contiguous), each for the down pass over it. encode and blit drop them all when anything writes those
-  // activations or ids, a sync when the host may; any other staged call drops them too.
+  // The chunks of the last fused_moe_gate_up (one a staged call: a prompt chunk past LARCH_METAL_MOE_GROUP_PAIRS
+  // routes takes several, contiguous), each for the down pass over it. encode and blit drop them all when anything
+  // writes those activations or ids, a sync when the host may; any other staged call drops them too.
   struct kept_routes {
     std::vector<kept_route> chunks;
     uint64_t used = 0;  // bytes of moe_keep the chunks take
@@ -518,6 +526,14 @@ static larch_status read_feed(feed* f) {
       return vv_fail(LARCH_ERR_INVALID_ARG, "LARCH_METAL_PL_TILE_ROWS must be 0, 8, 16, 32 or 64");
     f->pl_tile_rows = uint32_t(rows);
   }
+  if (const char* c = std::getenv("LARCH_METAL_MOE_GROUP_PAIRS")) {
+    char* end = nullptr;
+    const long pairs = std::strtol(c, &end, 10);
+    if (end == c || *end || pairs < long(PL_GROUP_MAX_PAIRS) || pairs > 65536 || pairs % long(PL_GROUP_MAX_PAIRS))
+      return vv_fail(LARCH_ERR_INVALID_ARG,
+                     "LARCH_METAL_MOE_GROUP_PAIRS must be a multiple of 4096 from 4096 to 65536");
+    f->moe_group_pairs = uint32_t(pairs);
+  }
   if (const char* c = std::getenv("LARCH_METAL_SPAN_SPLITS")) {
     char* end = nullptr;
     const long splits = std::strtol(c, &end, 10);
@@ -586,10 +602,36 @@ static void print_pair_hist() {
                  r.pairs ? double(r.distinct) / double(r.pairs) : 0.0);
 }
 
+// LARCH_METAL_PROFILE's staged planes gate/up calls of 3 rows or more, per "fmt n x k, rows" bucket: the steps, the
+// calls they ran in (LARCH_METAL_MOE_GROUP_PAIRS), routes, distinct experts summed over the steps, and the tiles they
+// cut, now and if each step were one call. Each tile reads its expert's gate and up weights once (the down pass over
+// the kept activation runs the same tiles), so tiles are the expert weight reads a step: the reread factor the cap
+// costs a prompt chunk, counted on the real routes.
+struct tile_hist_row {
+  uint64_t steps = 0, calls = 0, pairs = 0, distinct = 0, tiles = 0, tiles_one = 0;
+};
+static std::map<std::string, tile_hist_row>& tile_hist_rows() {
+  static auto* m = new std::map<std::string, tile_hist_row>;
+  return *m;
+}
+static void print_tile_hist() {
+  if (tile_hist_rows().empty()) return;
+  std::fprintf(stderr,
+               "larch metal staged expert tiles (weight reads; summed over steps)\n%-30s %7s %7s %10s %9s %9s %9s "
+               "%7s\n",
+               "shape", "steps", "calls", "routes", "distinct", "tiles", "one-call", "saved");
+  for (const auto& [name, r] : tile_hist_rows())
+    std::fprintf(stderr, "%-30s %7llu %7llu %10llu %9llu %9llu %9llu %6.1f%%\n", name.c_str(),
+                 (unsigned long long)r.steps, (unsigned long long)r.calls, (unsigned long long)r.pairs,
+                 (unsigned long long)r.distinct, (unsigned long long)r.tiles, (unsigned long long)r.tiles_one,
+                 r.tiles ? 100.0 * (1.0 - double(r.tiles_one) / double(r.tiles)) : 0.0);
+}
+
 static void print_profile() {
   std::lock_guard<std::mutex> g(profile_lock);
   print_moe_hist();
   print_pair_hist();
+  print_tile_hist();
   std::vector<std::pair<std::string, profile_row>> rows(profile_rows().begin(), profile_rows().end());
   std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.second.seconds > b.second.seconds; });
   double total = 0;
@@ -2198,6 +2240,36 @@ static void pair_hist(mtl_stream* s, const arg& ids, uint64_t rs, uint32_t rows,
   commit(s);
 }
 
+// LARCH_METAL_PROFILE's tile_hist for a staged gate/up step of `rows` rows (ids i32 [rows, slots], dense) over
+// `experts`, run in calls of `per` rows whose tiles are tile_rows[i] rows: copies the ids to the host and, when the
+// copy completes, adds the tiles each call cut and those one call of all the rows would (one_rows its tile rows).
+// Profiling runs only: it commits a buffer.
+static void tile_hist(mtl_stream* s, const view& ids, int64_t rows, int64_t slots, int64_t experts, int64_t per,
+                      std::vector<uint32_t> tile_rows, uint32_t one_rows, std::string name) {
+  const uint64_t bytes = uint64_t(rows * slots) * 4;
+  id<MTLBuffer> h = [s->dev->dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+  if (!h) return;
+  blit(s, ids.b->buf, ids.off, h, 0, bytes);
+  [current(s) addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+    if (cb.status != MTLCommandBufferStatusCompleted) return;
+    const int32_t* e = static_cast<const int32_t*>(h.contents);
+    std::vector<uint64_t> all(size_t(experts), 0), call(size_t(experts), 0);
+    uint64_t tiles = 0, one = 0, distinct = 0;
+    for (int64_t r0 = 0, i = 0; r0 < rows; r0 += per, ++i) {
+      std::fill(call.begin(), call.end(), 0);
+      for (int64_t p = r0 * slots; p < std::min(rows, r0 + per) * slots; ++p)
+        if (e[p] >= 0 && e[p] < experts) ++call[size_t(e[p])], ++all[size_t(e[p])];
+      for (const uint64_t c : call) tiles += (c + tile_rows[size_t(i)] - 1) / tile_rows[size_t(i)];
+    }
+    for (const uint64_t c : all) one += (c + one_rows - 1) / one_rows, distinct += c ? 1 : 0;
+    std::lock_guard<std::mutex> l(profile_lock);
+    tile_hist_row& row = tile_hist_rows()[name];
+    row.steps += 1, row.calls += tile_rows.size(), row.pairs += uint64_t(rows * slots), row.distinct += distinct;
+    row.tiles += tiles, row.tiles_one += one;
+  }];
+  commit(s);
+}
+
 // The stream's moe_scratch, grown to at least `bytes` (work queued with the old one keeps it alive).
 id<MTLBuffer> moe_scratch(mtl_stream* s, uint64_t bytes) {
   if (s->moe_scratch.length < bytes) {
@@ -2294,7 +2366,7 @@ static bool sh_takes(const mtl_stream* s, const view& w, const view* up, const v
          pl_planes_of(w.dtype) != PL_FORMATS && w.rows == n && w.cols == k && w.off % 16 == 0 &&
          (!up || (up->dtype == w.dtype && up->rows == w.rows && up->cols == k && up->off % 16 == 0)) &&
          x.dtype == LARCH_F16 && x.ndim == 2 && x.cols == k && x.rs == uint64_t(k) * 2 && x.off % 16 == 0 &&
-         x.rows >= 3 && x.rows * slots <= int64_t(PL_GROUP_MAX_PAIRS) && sh_room(x);
+         x.rows >= 3 && x.rows * slots <= int64_t(s->dev->fed.moe_group_pairs) && sh_room(x);
 }
 
 // vv_pl_moe_group's arguments for `pairs` routes over `experts` in tiles of tile_rows, a column tile where an expert
@@ -2502,14 +2574,14 @@ view rows_of(const view& v, int64_t r0, int64_t rows) {
 // converts only experts of k whole 256-input gathers, n whole 64-row tiles and at most 512 experts). Calls of 1 or 2
 // rows take the column passes (vv_pl_moe_gu_r2_k1, vv_pl_moe_down_r2_k1: each expert's routes in tiles of 2 that read
 // its weights once, then vv_moe_reduce when weighted), the planes path metal_perf pl-id timed there (7 Dec, M5, q36
-// shapes: ~150 us a layer at 1 row and 1.3-1.5x today's at 2, against ~87 us on today's per-pair GGUF kernels); a
-// down pass reads x a route a row, so mmvq_id on one x row a row of several slots takes the staged passes, whose
-// tiles of at most 2 routes run that column tile too. 3 rows or more take the staged passes (moe_staged) as Splash
-// runs its check rows and prompt chunks, on pl_tile's tiles, in calls of at most PL_GROUP_MAX_PAIRS routes, the
-// grouping's cap (a q36 chunk of 1024 rows in one). On 8-row tiles in calls of 1024 routes, q36's prompt steps ran
-// 16-21% slower than on the GGUF kernels (M5), each expert's weights read once per 8 of a call's routes
-// (LARCH_METAL_PL_TILE_ROWS=8 keeps those tiles, in the larger calls). ponytail: Splash's int8 prefill passes are not
-// ported; port them if a prompt step still loses to the GGUF kernels.
+// shapes: ~150 us a layer at 1 row and 1.3-1.5x today's at 2, against ~87 us on today's per-pair GGUF kernels); a down
+// pass reads x a route a row, so mmvq_id on one x row a row of several slots takes the staged passes, whose tiles of at
+// most 2 routes run that column tile too. 3 rows or more take the staged passes (moe_staged) as Splash runs its check
+// rows and prompt chunks, on pl_tile's tiles, in calls of at most LARCH_METAL_MOE_GROUP_PAIRS routes (default 4096: a
+// q36 chunk of 2,048 rows in 4 calls of 512, each reading the experts it routes to again). On 8-row tiles in calls of
+// 1024 routes, q36's prompt steps ran 16-21% slower than on the GGUF kernels (M5), each expert's weights read once per
+// 8 of a call's routes (LARCH_METAL_PL_TILE_ROWS=8 keeps those tiles, in the larger calls). ponytail: Splash's int8
+// prefill passes are not ported; port them if a prompt step still loses to the GGUF kernels.
 void moe_planes(mtl_stream* s, const view& w, const view* u, const view& x, const view& ids, const view& wt,
                 const view& o, const id_args& a, const sh_pass* sh = nullptr) {
   const kernels& kk = s->dev->k;
@@ -2556,7 +2628,21 @@ void moe_planes(mtl_stream* s, const view& w, const view* u, const view& x, cons
     if (weighted) each(s, kk.moe_reduce, {input(part), input(wt), at(o)}, a, n, x.rows);
     return;
   }
-  const int64_t per = int64_t(PL_GROUP_MAX_PAIRS) / slots;
+  const int64_t per = int64_t(s->dev->fed.moe_group_pairs) / slots;
+  if (u && s->dev->fed.profile && s->profiled) {  // the reread factor of these calls (tile_hist)
+    const int64_t experts = w.rows / n;
+    std::vector<uint32_t> tr;
+    for (int64_t r0 = 0; r0 < x.rows; r0 += per) {
+      const int64_t r = std::min(per, x.rows - r0);
+      tr.push_back(8u << pl_tile(s, r, r * slots, experts));
+    }
+    const int64_t r = x.rows;
+    const char* bucket = r <= 16 ? "3-16" : r <= 512 ? "17-512" : r <= 1024 ? "513-1024" : r <= 2048 ? "1025-2048"
+                                                                                                     : "2049+";
+    tile_hist(s, ids, r, slots, experts, per, std::move(tr), 8u << pl_tile(s, r, r * slots, experts),
+              "fmt " + std::to_string(fmt) + " " + std::to_string(n) + "x" + std::to_string(k) + ", " + bucket +
+                  " rows");
+  }
   for (int64_t r0 = 0; r0 < x.rows; r0 += per) {
     const int64_t r = std::min(per, x.rows - r0);
     id_args ar = a;
@@ -3525,11 +3611,12 @@ larch_status fused_moe_gate_up_shared(larch_stream* vs, const larch_tensor* gate
 }
 
 // LARCH_METAL_MOE_TAIL_REDUCE: where mmvq_id's call c (weighted, on planes experts) takes the staged passes (moe_planes
-// from 3 rows), runs them as moe_planes does, in calls of at most PL_GROUP_MAX_PAIRS routes, each without vv_moe_reduce
-// and followed by fused_moe_down's tail on its rows (vv_moe_down_tail_reduce: the shared expert's gated output in sh,
-// f16 [rows, d] at sh_off of s->fuse, by gate when `shared`, then the weighted sums), onto x: true. False, having
-// encoded nothing, where it does not (mmvq_id and vv_moe_down_tail run). With sh (LARCH_METAL_MOE_SHARED: one call,
-// `shared`), the shared expert's down runs in the pass's own tiles and the tail reads its f32 sums, not s->fuse.
+// from 3 rows), runs them as moe_planes does, in calls of at most LARCH_METAL_MOE_GROUP_PAIRS routes, each without
+// vv_moe_reduce and followed by fused_moe_down's tail on its rows (vv_moe_down_tail_reduce: the shared expert's gated
+// output in sh, f16 [rows, d] at sh_off of s->fuse, by gate when `shared`, then the weighted sums), onto x: true.
+// False, having encoded nothing, where it does not (mmvq_id and vv_moe_down_tail run). With sh (LARCH_METAL_MOE_SHARED:
+// one call, `shared`), the shared expert's down runs in the pass's own tiles and the tail reads its f32 sums, not
+// s->fuse.
 bool staged_down_tail(mtl_stream* s, const cpu::mmvq_id_checked& c, const view& x, const view& gate, bool shared,
                       const sh_pass* sh = nullptr) {
   const view w = c.w, a = c.x, ids = c.ids, wt = c.weights, o = c.out;
@@ -3543,7 +3630,7 @@ bool staged_down_tail(mtl_stream* s, const cpu::mmvq_id_checked& c, const view& 
       a.off % 16 || a.rs % 16 || (a.ndim == 3 && a.rs != uint64_t(slots * k) * 2) || w.off % 16 ||
       w.rows > UINT32_MAX || k > UINT32_MAX)
     return false;
-  const int64_t per = int64_t(PL_GROUP_MAX_PAIRS) / slots, d = x.cols;
+  const int64_t per = int64_t(s->dev->fed.moe_group_pairs) / slots, d = x.cols;
   if (sh && a.rows > per) return false;
   for (int64_t r0 = 0; r0 < a.rows; r0 += per) {
     const int64_t r = std::min(per, a.rows - r0);
