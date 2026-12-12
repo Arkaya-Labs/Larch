@@ -304,6 +304,14 @@ PAGED_NAX("vv_attn_paged_nax256_q8", 256, 2, 4, false, true)
 PAGED_NAX("vv_attn_paged_nax64_hm_q8", 64, 4, 1, true, true)
 PAGED_NAX("vv_attn_paged_nax128_hm_q8", 128, 4, 1, true, true)
 PAGED_NAX("vv_attn_paged_nax256_hm_q8", 256, 2, 4, true, true)
+// head_dim 256 as MLX 0.33 runs it (sdpa_full_self_attention_nax: bq 64, wm 4, wn 2; LARCH_METAL_ATTN_NAX_BQ64, on by
+// default): 64 q rows in 4 x 2 simdgroups, each d group 128 of head_dim, so a tile reads K and V once for twice the
+// rows and the score exchange adds 2 partials, not 4. The same 32 positions a step; the d groups' partial scores add
+// in another grouping, so bits may move by f32 rounding.
+PAGED_NAX("vv_attn_paged_nax256_bq64", 256, 4, 2, false, false)
+PAGED_NAX("vv_attn_paged_nax256_bq64_hm", 256, 4, 2, true, false)
+PAGED_NAX("vv_attn_paged_nax256_bq64_q8", 256, 4, 2, false, true)
+PAGED_NAX("vv_attn_paged_nax256_bq64_hm_q8", 256, 4, 2, true, true)
 template [[host_name("vv_qsa_paged_nax256")]] kernel decltype(qsa_paged_nax<256, 2, 4>) qsa_paged_nax<256, 2, 4>;
 #pragma clang diagnostic pop
 
