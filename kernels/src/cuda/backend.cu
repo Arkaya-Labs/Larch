@@ -730,7 +730,7 @@ static const vv_ops table = {
 #if !defined(__HIP_PLATFORM_AMD__)
     .mmvq_id_i8 = cuda::mmvq_id_i8,
 #endif
-    .buffer_copy = cuda::buffer_copy,
+    .buffer_copy = buffer_copy,
 };
 
 const vv_ops* vv_cuda_ops() { return &table; }
