@@ -256,6 +256,10 @@ if(LARCH_BUILD_TESTS)
   # default, which decodes them to kv16_scratch first), against the reference (check_prefill_q8), under validation.
   add_test(NAME attention_nax_q8 COMMAND "${CMAKE_COMMAND}" -E env "LARCH_METAL_ATTN_NAX_Q8=1" "MTL_SHADER_VALIDATION=1"
     "$<TARGET_FILE:attention>")
+  # attention with head_dim 256 prefill tiles of 64 rows in 4 x 2 simdgroups (LARCH_METAL_ATTN_NAX_BQ64=1, MLX 0.33's
+  # shape; off by default), f16 pages and q8_0 pages in place, against the reference, under validation.
+  add_test(NAME attention_nax_bq64 COMMAND "${CMAKE_COMMAND}" -E env "LARCH_METAL_ATTN_NAX_BQ64=1"
+    "LARCH_METAL_ATTN_NAX_Q8=1" "MTL_SHADER_VALIDATION=1" "$<TARGET_FILE:attention>")
 
   # Separate directory scopes deliberately retain the existing exact test name, so CI's Metal exclusion
   # continues to cover all four GPU comparisons while each forced process receives its real environment.

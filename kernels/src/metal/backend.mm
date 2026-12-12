@@ -210,6 +210,11 @@ struct kernels {
 //   attention over the paged pool, macOS 26.2 and the tensor API); 0 keeps vv_attn_flash, for A/B timing.
 // LARCH_METAL_ATTN_NAX_HM (default 0): 1 launches vv_attn_paged_nax with the q head as grid x (the _hm kernels),
 //   for A/B timing at long contexts.
+// LARCH_METAL_ATTN_NAX_BQ64 (default 0): head_dim 256 prefill takes vv_attn_paged_nax256_bq64* (MLX 0.33's shape:
+//   64 q rows a tile in 4 x 2 simdgroups) instead of 32 rows in 2 x 4, so each tile's K and V reads serve twice the
+//   rows. MO1 (12 Dec, M5, 512 rows, 16/2 heads): ours level with MLX at 2K keys, 31% slower at 8K, 46% at 32K.
+//   The d groups' partial scores add in another grouping, so bits may move by f32 rounding (attention's tolerance).
+//   Off until a Mac A/B times it at 2K, 8K and 32K keys.
 // LARCH_METAL_ATTN_NAX_Q8 (default 0): a prefill over q8_0 pages takes vv_attn_paged_nax*_q8, which decodes each K
 //   and V fragment as it loads it, instead of vv_kv_decode_q8 decoding the call's blocks into kv16_scratch, an f16
 //   layer of the whole pool, first. The tiles meet the same f16 values, so the output keeps its bits; the stream
@@ -391,7 +396,7 @@ struct feed {
        dense_planes = true, sp_top16 = true, span_wide = true, mx_pad = true, gemv_mx = true, mx_join = true,
        moe_keep = true, norm_staged = true, moe_tail_reduce = true, shared_join = true, moe_shared = true,
        pf_whole = true, span_q8 = true, moe_in_place = false, moe_exact_grid = false, moe_group_scatter = true,
-       attn_nax_q8 = false;
+       attn_nax_q8 = false, attn_nax_bq64 = false;
   uint32_t moe_staged_rows = 0, span_splits = 0, pl_tile_rows = 0, span_split_blocks = ATTN_SPAN_SPLIT_BLOCKS;
   uint32_t moe_group_pairs = 2 * PL_GROUP_MAX_PAIRS;  // LARCH_METAL_MOE_GROUP_PAIRS
 };
@@ -548,7 +553,8 @@ static larch_status read_feed(feed* f) {
                                  std::pair{"LARCH_METAL_MOE_IN_PLACE", &f->moe_in_place},
                                  std::pair{"LARCH_METAL_MOE_EXACT_GRID", &f->moe_exact_grid},
                                  std::pair{"LARCH_METAL_MOE_GROUP_SCATTER", &f->moe_group_scatter},
-                                 std::pair{"LARCH_METAL_ATTN_NAX_Q8", &f->attn_nax_q8}}) {
+                                 std::pair{"LARCH_METAL_ATTN_NAX_Q8", &f->attn_nax_q8},
+                                 std::pair{"LARCH_METAL_ATTN_NAX_BQ64", &f->attn_nax_bq64}}) {
     const char* c = std::getenv(name);
     if (c && std::strcmp(c, "0") && std::strcmp(c, "1"))
       return vv_fail(LARCH_ERR_INVALID_ARG, std::string(name) + " must be 0 or 1");
@@ -1023,7 +1029,8 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
         if (!from) return vv_fail(LARCH_ERR_DRIVER, std::string("larch_nax.metallib: ") + err.localizedDescription.UTF8String);
         k.attn_full_nax = opt("vv_attn_full_nax64", 32 * ATTN_FULL_SG, dense);
         for (int wide = 0; wide < 3 && fed.attn_nax; ++wide) {  // 4, 4 and 2 x 4 simdgroups (attn_full_nax.metal)
-          const std::string name = "vv_attn_paged_nax" + std::to_string(64 << wide) + (fed.attn_nax_hm ? "_hm" : "");
+          const std::string name = "vv_attn_paged_nax" + std::to_string(64 << wide) +
+                                   (wide == 2 && fed.attn_nax_bq64 ? "_bq64" : "") + (fed.attn_nax_hm ? "_hm" : "");
           k.attn_paged_nax[wide] = opt(name, wide == 2 ? 256 : 128);
           if (fed.attn_nax_q8) k.attn_paged_nax_q8[wide] = opt(name + "_q8", wide == 2 ? 256 : 128);
         }
@@ -4173,7 +4180,7 @@ void attend(larch_stream* vs, const attn_view& a, const larch_kv_pool* pool, uin
                                                   input(a.table), input(a.lens), input_or(a.start, at(a.lens)),
                                                   at(a.out)};
       if (q8 && !in_place) nax_bufs = q8_bufs;
-      const int64_t tile = wide == 2 ? 32 : 64;
+      const int64_t tile = wide == 2 && !stream->dev->fed.attn_nax_bq64 ? 32 : 64;  // q rows a tile
       const int64_t tiles = (a.q.rows + tile - 1) / tile + a.table.rows;
       const bool hm = stream->dev->fed.attn_nax_hm;
       groups(stream, nax, nax_bufs, args, hm ? a.q.shape[1] : tiles, wide == 2 ? 256 : 128, hm ? tiles : a.q.shape[1]);

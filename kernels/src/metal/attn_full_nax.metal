@@ -288,6 +288,14 @@ PAGED_NAX("vv_attn_paged_nax256", 256, 2, 4, false, false)
 PAGED_NAX("vv_attn_paged_nax64_hm", 64, 4, 1, true, false)
 PAGED_NAX("vv_attn_paged_nax128_hm", 128, 4, 1, true, false)
 PAGED_NAX("vv_attn_paged_nax256_hm", 256, 2, 4, true, false)
+// head_dim 256 as MLX 0.33 runs it (sdpa_full_self_attention_nax: bq 64, wm 4, wn 2; LARCH_METAL_ATTN_NAX_BQ64):
+// 64 q rows in 4 x 2 simdgroups, each d group 128 of head_dim, so a tile reads K and V once for twice the rows and
+// the score exchange adds 2 partials, not 4. The same 32 positions a step and the same sums a d group, in another
+// split: the scores' f32 adds of the d groups' partials regroup, so bits may move by f32 rounding.
+PAGED_NAX("vv_attn_paged_nax256_bq64", 256, 4, 2, false, false)
+PAGED_NAX("vv_attn_paged_nax256_bq64_hm", 256, 4, 2, true, false)
+PAGED_NAX("vv_attn_paged_nax256_bq64_q8", 256, 4, 2, false, true)
+PAGED_NAX("vv_attn_paged_nax256_bq64_hm_q8", 256, 4, 2, true, true)
 // q8_0 pages in place (LARCH_METAL_ATTN_NAX_Q8): the same tiles, each K and V fragment decoded as it loads.
 PAGED_NAX("vv_attn_paged_nax64_q8", 64, 4, 1, false, true)
 PAGED_NAX("vv_attn_paged_nax128_q8", 128, 4, 1, false, true)
