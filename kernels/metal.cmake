@@ -252,6 +252,9 @@ if(LARCH_BUILD_TESTS)
   # LARCH_METAL_GDN_SCAN_V2=0; vv_gdn_conv_blocks and vv_gdn_scan2_128 run by default), against the reference.
   add_test(NAME ops_gdn_v1 COMMAND "${CMAKE_COMMAND}" -E env "LARCH_METAL_GDN_CONV_BLOCKS=0" "LARCH_METAL_GDN_SCAN_V2=0"
     "$<TARGET_FILE:ops>")
+  # ops on vv_gdn_scan3_128 (LARCH_METAL_GDN_SCAN_V3=1, off by default) under shader validation.
+  add_test(NAME ops_gdn_scan_v3 COMMAND "${CMAKE_COMMAND}" -E env "LARCH_METAL_GDN_SCAN_V3=1" "MTL_SHADER_VALIDATION=1"
+    "$<TARGET_FILE:ops>")
 
   # Separate directory scopes deliberately retain the existing exact test name, so CI's Metal exclusion
   # continues to cover all four GPU comparisons while each forced process receives its real environment.

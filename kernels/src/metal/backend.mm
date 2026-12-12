@@ -195,6 +195,10 @@ struct kernels {
 //   were 1.4-5.5% shorter at every load and check steps unchanged, and tok/s rose 1.2% at 16 conversations (157.6 to
 //   159.6), 1.3% at 8 chats (148.8 to 150.8) and 1.7% at 4 (146.2 to 148.6). Serve tok/s also follows the guesses kept
 //   a check, which swing more than that between runs of one setting.
+// LARCH_METAL_GDN_SCAN_V3 (default 0): LARCH_METAL_GDN_SCAN's prefill steps run on vv_gdn_scan3_128 (taking
+//   precedence over LARCH_METAL_GDN_SCAN_V2): each row's chain after M k's sum takes Splash's two dependent steps where
+//   vv_gdn_scan2_128 took four, its other products moved off the chain. f32 rounding differs from V2; parity decides.
+//   Unmeasured: vv_gdn_scan2_128 2,162 us a q36 layer against Splash's 1,872 (pp1024, M5, 12 Dec).
 // LARCH_METAL_GDN_FEW (default 1): gdn steps of more than one and up to GDN_FEW_MAX rows a sequence on average
 //   (check steps) at head_dim 64 or 128 take vv_gdn_few (Splash's verify_gdn_fused layout: each row's norms and
 //   gates staged once a v head, state rows in registers), vv_gdn1's bits; 0 keeps vv_gdn1 (LARCH_METAL_GDN_WIDE's
@@ -361,7 +365,7 @@ struct feed {
        verify_one_row = false, row_share = false, expert_planes = true, profile_log = false, span_attn = true,
        dense_splash = true, fused_proj_add = true, fused_gdn = true, fused_moe_in = true, fused_gdn_in = true,
        quant_gemm = true, prefill_tile = false, gdn_scan = true, lazy_reads = true, gdn_conv_rows = false,
-       gdn_conv_blocks = true, gdn_scan_v2 = true,
+       gdn_conv_blocks = true, gdn_scan_v2 = true, gdn_scan_v3 = false,
        dense_planes = true, sp_top16 = true, span_wide = true, mx_pad = true, gemv_mx = true, mx_join = true,
        moe_keep = true, norm_staged = true, moe_tail_reduce = true, shared_join = true, moe_shared = true,
        pf_whole = true, span_q8 = true, moe_in_place = false, moe_exact_grid = false;
@@ -504,6 +508,7 @@ static larch_status read_feed(feed* f) {
                                  std::pair{"LARCH_METAL_GDN_CONV_ROWS", &f->gdn_conv_rows},
                                  std::pair{"LARCH_METAL_GDN_CONV_BLOCKS", &f->gdn_conv_blocks},
                                  std::pair{"LARCH_METAL_GDN_SCAN_V2", &f->gdn_scan_v2},
+                                 std::pair{"LARCH_METAL_GDN_SCAN_V3", &f->gdn_scan_v3},
                                  std::pair{"LARCH_METAL_DENSE_PLANES", &f->dense_planes},
                                  std::pair{"LARCH_METAL_SP_TOP16", &f->sp_top16},
                                  std::pair{"LARCH_METAL_SPAN_WIDE", &f->span_wide},
@@ -1073,7 +1078,10 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
       if (!k.gdn_conv_blocks || !k.gdn_conv_blocks4) k.gdn_conv_blocks = k.gdn_conv_blocks4 = nil;
     }
     if (fed.gdn_scan)  // nil keeps vv_gdn_chunk
-      k.gdn_scan = opt(fed.gdn_scan_v2 ? "vv_gdn_scan2_128" : "vv_gdn_scan128", 32 * GDN_SCAN_SG);
+      k.gdn_scan = opt(fed.gdn_scan_v3   ? "vv_gdn_scan3_128"
+                       : fed.gdn_scan_v2 ? "vv_gdn_scan2_128"
+                                         : "vv_gdn_scan128",
+                       32 * GDN_SCAN_SG);
     for (int wide = 0; wide < 2 && fed.gdn_few; ++wide) {  // nil keeps vv_gdn1 (vv_gdn_tree for a fold entry)
       k.gdn_few[wide] = opt("vv_gdn_few" + std::to_string(64 << wide), 32 * GDN_FEW_SG);
       k.gdn_few_fold[wide] = opt("vv_gdn_few_fold" + std::to_string(64 << wide), 32 * GDN_FEW_SG);
