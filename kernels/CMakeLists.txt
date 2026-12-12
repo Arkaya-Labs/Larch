@@ -247,6 +247,10 @@ if(LARCH_BUILD_TESTS)
   # planes_dense: dense projections on planes dtypes (LARCH_METAL_DENSE_PLANES) against the CPU reference on the GGUF
   # rows, on a Metal GPU 0 with the dense planes kernels (macOS 26.4, Apple GPU family 10); skips (77) elsewhere.
   set_tests_properties(planes_dense PROPERTIES ENVIRONMENT LARCH_METAL_DENSE_PLANES=1 SKIP_RETURN_CODE 77)
+  # planes_dense again on the whole prefill tile's store specializations (LARCH_METAL_PF_EPILOGUE).
+  add_test(NAME planes_dense_pf_ep COMMAND planes_dense)
+  set_tests_properties(planes_dense_pf_ep PROPERTIES ENVIRONMENT "LARCH_METAL_DENSE_PLANES=1;LARCH_METAL_PF_EPILOGUE=1"
+                       SKIP_RETURN_CODE 77)
   # wrap_host skips (77) without a CUDA GPU 0 that keeps page-locked host buffers.
   set_tests_properties(wrap_host PROPERTIES SKIP_RETURN_CODE 77)
   # quant.cu routes Q4_K, Q6_K and Q3_K mmvq (one row, routed rows) to half2 on sm_86/89 unless LARCH_DECODE_H2=0;

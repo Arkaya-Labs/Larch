@@ -69,7 +69,8 @@ void usage() {
   std::puts("  metal_perf gemm --device ORDINAL --m ROWS --n COLS --k WIDTH --iterations COUNT");
   std::puts("  metal_perf gemm-f32 --device ORDINAL --m ROWS --n COLS --k WIDTH --iterations COUNT");
   std::puts("  metal_perf add --device ORDINAL --d WIDTH --iterations COUNT");
-  std::puts("  metal_perf linear --device ORDINAL --format FORMAT --m ROWS --n COLS --k WIDTH --iterations COUNT");
+  std::puts("  metal_perf linear --device ORDINAL --format FORMAT --m ROWS --n COLS --k WIDTH --iterations COUNT "
+            "[--add 0|1]   (1: f32 out, beta 1: the product added onto it, a residual add's call)");
   std::puts("  metal_perf attn-decode --device ORDINAL --rows ROWS --seq-len TOKENS --heads HEADS --kv-heads HEADS "
             "--head-dim DIM --splits 0..16 --scale SCALE --iterations COUNT [--kv f16|q8_0]");
   std::puts("  metal_perf attn-rel-decode (attn-decode's options) --window 0|TOKENS");
@@ -1380,9 +1381,11 @@ void run_gemm(const arguments& parsed, bool f32) {
               bytes_per_ns(logical_bytes, elapsed_ns));
 }
 
-// The model's linear layer above mmvq's rows: dequant w into an f16 scratch, then gemm on it.
+// The model's linear layer above mmvq's rows: dequant w into an f16 scratch, then gemm on it; with --add 1, onto an f32
+// c (beta 1), as the model's residual add calls it (LARCH_GEMM_ADD).
 void run_linear(const arguments& parsed) {
-  require_only(parsed, {"--device", "--format", "--m", "--n", "--k", "--iterations"});
+  require_only(parsed, {"--device", "--format", "--m", "--n", "--k", "--iterations", "--add"});
+  const bool add = parsed.values.count("--add") && bounded(parsed, "--add", 0, 1);
   const uint64_t ordinal = bounded(parsed, "--device", 0, std::numeric_limits<int32_t>::max());
   const quant_format quant = format(required(parsed, "--format"));
   const uint64_t m = bounded(parsed, "--m", 1, kMaxDimension);
@@ -1394,7 +1397,7 @@ void run_linear(const arguments& parsed) {
                                    "linear weight bytes");
   const uint64_t dq_bytes = product(product(n, k, "linear scratch elements"), 2, "linear scratch bytes");
   const uint64_t a_bytes = product(product(m, k, "linear x elements"), 2, "linear x bytes");
-  const uint64_t c_bytes = product(product(m, n, "linear out elements"), 2, "linear out bytes");
+  const uint64_t c_bytes = product(product(m, n, "linear out elements"), add ? 4 : 2, "linear out bytes");
   session run(ordinal);
   larch_buffer* w_buffer = run.allocate(w_bytes, "linear weights");
   larch_buffer* dq_buffer = run.allocate(dq_bytes, "linear scratch");
@@ -1402,15 +1405,16 @@ void run_linear(const arguments& parsed) {
   larch_buffer* c_buffer = run.allocate(c_bytes, "linear out");
   run.zero(w_buffer, w_bytes, "linear weight upload");
   run.zero(a_buffer, a_bytes, "linear x upload");
+  if (add) run.zero(c_buffer, c_bytes, "linear out upload");
   run.sync("linear setup");
   const int64_t mi = dimension(m, "--m"), ni = dimension(n, "--n"), ki = dimension(k, "--k");
   const larch_tensor w = tensor(w_buffer, quant.dtype, 2, {ni, ki}, {dimension(k / quant.block_elements, "--k"), 1});
   const larch_tensor dq = tensor(dq_buffer, LARCH_F16, 2, {ni, ki}, {ki, 1});
   const larch_tensor a = tensor(a_buffer, LARCH_F16, 2, {mi, ki}, {ki, 1});
-  const larch_tensor c = tensor(c_buffer, LARCH_F16, 2, {mi, ni}, {ni, 1});
+  const larch_tensor c = tensor(c_buffer, add ? LARCH_F32 : LARCH_F16, 2, {mi, ni}, {ni, 1});
   const auto step = [&] {
     check(larch_dequant(run.stream, &w, &dq), run.device, "larch_dequant");
-    check(larch_gemm(run.stream, &a, &dq, nullptr, &c, 1.0f, 0.0f), run.device, "larch_gemm");
+    check(larch_gemm(run.stream, &a, &dq, nullptr, &c, 1.0f, add ? 1.0f : 0.0f), run.device, "larch_gemm");
   };
   step();
   run.sync("linear warmup");
@@ -1418,11 +1422,11 @@ void run_linear(const arguments& parsed) {
     for (uint64_t iteration = 0; iteration < iterations; ++iteration) step();
   });
   const double flops = 2.0 * double(m) * double(n) * double(k) * double(iterations);
-  std::printf("mode=linear device=%llu format=%s m=%llu n=%llu k=%llu iterations=%llu gpu_ns=%llu "
+  std::printf("mode=linear device=%llu format=%s m=%llu n=%llu k=%llu add=%d iterations=%llu gpu_ns=%llu "
               "logical_tflops=%.6f\n",
               static_cast<unsigned long long>(ordinal), required(parsed, "--format").c_str(),
               static_cast<unsigned long long>(m), static_cast<unsigned long long>(n), static_cast<unsigned long long>(k),
-              static_cast<unsigned long long>(iterations), static_cast<unsigned long long>(elapsed_ns),
+              add ? 1 : 0, static_cast<unsigned long long>(iterations), static_cast<unsigned long long>(elapsed_ns),
               flops / double(elapsed_ns) / 1000.0);
 }
 

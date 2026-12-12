@@ -1022,7 +1022,10 @@ PL_MXS(q8_0, FmtQ80, q8_0, FmtQ80)
 /// (the call's last) reads the PF_SG_ROWS rows that end at m instead, every one in bounds (the host takes the tile
 /// from PF_SG_ROWS rows on), and stores only its own, from m0: the simdgroup before it stores the rows before them.
 /// Else x is read through a tensor of the simdgroup's live rows, which MPP bounds.
-template <class F, bool Whole>
+/// Ep (LARCH_METAL_PF_EPILOGUE, whole tiles only): 0 picks the store per call, as above; PF_EP_PLAIN stores the common
+/// call's sums alone (alpha 1, beta 0, no bias, f16 c) and PF_EP_ADD adds them onto an f32 c (alpha 1, beta 1, no
+/// bias: a residual add), each without the other stores' code, the general store's bits (1 * v + 1 * c is v + c).
+template <class F, bool Whole, int Ep = 0>
 kernel void vv_pl_pf(device half *a [[buffer(0)]], device const uchar *w [[buffer(1)]],
                      device const uchar *bias [[buffer(2)]], device uchar *c [[buffer(3)]],
                      constant mm_args &p [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
@@ -1097,9 +1100,21 @@ kernel void vv_pl_pf(device half *a [[buffer(0)]], device const uchar *w [[buffe
     }
   }
   if (!owns) return;
+  if constexpr (Ep == PF_EP_ADD) {
+#pragma unroll
+    for (ushort i = 0; i < acc.get_capacity(); ++i) {
+      if (!acc.is_valid_element(i)) continue;
+      const auto index = acc.get_multidimensional_index(i);
+      const uint r = base + uint(index[1]), cn = n0 + uint(index[0]);  // r: the row of c
+      if (r < m0 || r >= p.m || cn >= p.n) continue;
+      device float *row = (device float *)(c + ulong(r) * p.c_rs);
+      row[cn] = acc[i] + row[cn];
+    }
+    return;
+  }
   // The common call (alpha 1, beta 0, no bias, f16 c) stores each sum as it is, the general store's bits (1 * v is v),
   // without its tests of each element: metal_perf linear about 4-6% faster on q36's prompt shapes (DK2, M5, 10 Dec).
-  if (p.alpha == 1.0f && p.beta == 0.0f && !p.has_bias && !p.c_f32) {
+  if (Ep == PF_EP_PLAIN || (p.alpha == 1.0f && p.beta == 0.0f && !p.has_bias && !p.c_f32)) {
 #pragma unroll
     for (ushort i = 0; i < acc.get_capacity(); ++i) {
       if (!acc.is_valid_element(i)) continue;
@@ -1125,7 +1140,11 @@ kernel void vv_pl_pf(device half *a [[buffer(0)]], device const uchar *w [[buffe
 
 #define PL_PF(fmt, F)                                                                                  \
   template [[host_name("vv_pl_pf_" #fmt)]] kernel decltype(vv_pl_pf<pl::F, false>) vv_pl_pf<pl::F, false>; \
-  template [[host_name("vv_pl_pfw_" #fmt)]] kernel decltype(vv_pl_pf<pl::F, true>) vv_pl_pf<pl::F, true>;
+  template [[host_name("vv_pl_pfw_" #fmt)]] kernel decltype(vv_pl_pf<pl::F, true>) vv_pl_pf<pl::F, true>;    \
+  template [[host_name("vv_pl_pfwp_" #fmt)]] kernel decltype(vv_pl_pf<pl::F, true, PF_EP_PLAIN>)               \
+      vv_pl_pf<pl::F, true, PF_EP_PLAIN>;                                                                         \
+  template [[host_name("vv_pl_pfwa_" #fmt)]] kernel decltype(vv_pl_pf<pl::F, true, PF_EP_ADD>)                 \
+      vv_pl_pf<pl::F, true, PF_EP_ADD>;
 PL_PF(q3_k, FmtQ3K)
 PL_PF(q4_k, FmtQ4K)
 PL_PF(q5_k, FmtQ5K)

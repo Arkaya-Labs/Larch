@@ -5,7 +5,8 @@
 // 128 rows (the matrix tile), f16 and f32 out; dequant read back (vv_pl_dequant); and dequant + gemm (a deferred
 // dequant's gemm, the prefill tile) at 17, 32, 33, 130, 160 and 300 rows with alpha, beta and a bias, f16 and f32 out
 // (under LARCH_METAL_PF_WHOLE the whole-fragment tile from 32 rows, its last simdgroup re-reading the 32 rows that end
-// at m at 33, 130 and 300; 17 rows run the dequant and the gemm on its copy); a chain
+// at m at 33, 130 and 300; 17 rows run the dequant and the gemm on its copy), and again at alpha 1 without a bias, beta
+// 0 into f16 and beta 1 onto f32 (LARCH_METAL_PF_EPILOGUE's stores, which ctest's planes_dense_pf_ep runs); a chain
 // of two dequants into one scratch, each with its gemm, the second w smaller (scratch and both outputs); for Q3_K,
 // Q4_K, Q5_K, Q6_K and Q8_0 weights of [128, 256] and [320, 1536]. Oracles and tolerances are ops.cpp's: mmvq against
 // the CPU's mmvq, quant_gemm and the gemm against the CPU's dequant + gemm (quant_gemm.cpp's oracle, compare.cpp's
@@ -334,6 +335,17 @@ int main() {
         const bool f32 = ot == LARCH_F32;
         both("dequant + gemm " + name + " " + std::to_string(rows) + (f32 ? " rows, f32" : " rows, f16"), in, rows,
              n, k, ot, wnb, wpb, q, dequant_gemm(0.75f, -0.25f), dequant_gemm(0.75f, -0.25f), f32 ? 1e-4 : 2e-3,
+             1e-4);
+      }
+      // The calls the whole tile's store specializations take (LARCH_METAL_PF_EPILOGUE): alpha 1 and no bias, beta 0
+      // into f16 (a plain projection) and beta 1 onto f32 (a projection added onto the residual).
+      for (const auto& [rows, ot] : {std::pair<int64_t, larch_dtype>{32, LARCH_F16}, {130, LARCH_F16},
+                                     {300, LARCH_F16}, {33, LARCH_F32}, {160, LARCH_F32}, {300, LARCH_F32}}) {
+        const bool f32 = ot == LARCH_F32;
+        const float beta = f32 ? 1.0f : 0.0f;
+        const inputs in{halves(size_t(rows * k), g, -5), {}, outputs(ot, size_t(rows * n))};
+        both("dequant + gemm " + name + " " + std::to_string(rows) + (f32 ? " rows, added onto f32" : " rows, plain"),
+             in, rows, n, k, ot, wnb, wpb, q, dequant_gemm(1.0f, beta), dequant_gemm(1.0f, beta), f32 ? 1e-4 : 2e-3,
              1e-4);
       }
 
