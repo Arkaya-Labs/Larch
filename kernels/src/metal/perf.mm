@@ -1895,9 +1895,10 @@ void run_pl_id(const arguments& parsed) {
   if (n % PL_TILE_ROWS || k % PL_TILE_ROWS) fail("--n and --k must be multiples of 64");
   if (k % gq.block_elements || n % dq.block_elements) fail("--k must be whole --gate blocks and --n whole --down blocks");
   const uint64_t pairs = rows * slots;
-  if (staged && (pairs > PL_GROUP_MAX_PAIRS || k % 256 || n % 256))  // vv_pl_moe_gather: 256 columns a threadgroup
-    fail("--path planes|native takes at most " + std::to_string(PL_GROUP_MAX_PAIRS) +
-         " routes (--rows times --slots) and --n and --k multiples of 256");
+  // vv_pl_moe_gather: 256 columns a threadgroup; vv_pl_moe_group scans past PL_GROUP_MAX_PAIRS routes in blocks, up
+  // to backend.mm's LARCH_METAL_MOE_GROUP_PAIRS bound.
+  if (staged && (pairs > 65536 || k % 256 || n % 256))
+    fail("--path planes|native takes at most 65536 routes (--rows times --slots) and --n and --k multiples of 256");
   bool mpp = false;  // larch_mpp, the staged passes' metallib, is built for macOS 26.4
   if (@available(macOS 26.4, *)) mpp = true;
   if (staged && !mpp) {
