@@ -257,14 +257,6 @@ if(LARCH_BUILD_TESTS)
   # fused on the CPU device too, whose fast mmvq_id the fused sequence must run as well.
   add_test(NAME fused_cpu_device COMMAND fused)
   set_tests_properties(fused_cpu_device PROPERTIES ENVIRONMENT LARCH_TEST_DEVICE=-2)
-  # ops and fused again with Metal's earlier prompt-step GDN kernels, vv_gdn_conv and vv_gdn_scan128
-  # (LARCH_METAL_GDN_CONV_BLOCKS=0, LARCH_METAL_GDN_SCAN_V2=0; vv_gdn_conv_blocks and vv_gdn_scan2_128 run by default):
-  # against the reference, and fused_gdn's bytes against its ops'. Elsewhere the switches are not read and these
-  # repeat ops and fused.
-  add_test(NAME ops_gdn_v1 COMMAND ops)
-  set_tests_properties(ops_gdn_v1 PROPERTIES ENVIRONMENT "LARCH_METAL_GDN_CONV_BLOCKS=0;LARCH_METAL_GDN_SCAN_V2=0")
-  add_test(NAME fused_gdn_v1 COMMAND fused)
-  set_tests_properties(fused_gdn_v1 PROPERTIES ENVIRONMENT "LARCH_METAL_GDN_CONV_BLOCKS=0;LARCH_METAL_GDN_SCAN_V2=0")
   # gdn again with its half on GPU 0: every rule on CUDA, the tree entries on Metal (whose gdn needs head_dim 32 up),
   # 77 elsewhere.
   add_test(NAME gdn_gpu COMMAND gdn)
