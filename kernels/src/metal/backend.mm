@@ -362,6 +362,11 @@ struct kernels {
 //   blocks of 4096. Scratch grows with it (q36 at 2,048 rows in one call: ~67 MB gathered rows, ~134 MB f32 down sums,
 //   against ~17 and ~34 MB at 4096). A row's sums are its own at any tile, so only the tile size pl_tile picks for the
 //   larger call can move bits. Off (4096) until a Mac prompt profile and A/B measure it.
+// LARCH_METAL_MOE_GROUP_SCATTER (default 0): the staged calls' vv_pl_moe_group places its routes as Splash's
+//   moe_group_routes_phase does (pl_group_args::scatter: each thread its own routes, by atomic cursors) instead of
+//   every thread scanning every route for its experts' (pairs / 8 threadgroup reads a thread): q36 pp1024 (DK3, M5,
+//   11 Dec) spent 9.07 ms in 80 groupings, 113 us each, against Splash's 0.62 ms in 40. Routes within an expert then
+//   come in no fixed order; each row's sums are its own in any tile, so the outputs keep their bits. 0 until measured.
 struct feed {
   bool concurrent = true, commit = true, profile = false, simd_kernels = true, moe_prefetch = true, gdn_wide = true,
        moe_narrow = true, gdn_chunk = true, gdn_few = true, attn_nax = true, attn_nax_hm = false, moe_nax = true,
@@ -371,7 +376,7 @@ struct feed {
        gdn_conv_blocks = true, gdn_scan_v2 = true,
        dense_planes = true, sp_top16 = true, span_wide = true, mx_pad = true, gemv_mx = true, mx_join = true,
        moe_keep = true, norm_staged = true, moe_tail_reduce = true, shared_join = true, moe_shared = true,
-       pf_whole = true, span_q8 = true, moe_in_place = false, moe_exact_grid = false;
+       pf_whole = true, span_q8 = true, moe_in_place = false, moe_exact_grid = false, moe_group_scatter = false;
   uint32_t moe_staged_rows = 0, span_splits = 0, pl_tile_rows = 0, span_split_blocks = ATTN_SPAN_SPLIT_BLOCKS;
   uint32_t moe_group_pairs = PL_GROUP_MAX_PAIRS;  // LARCH_METAL_MOE_GROUP_PAIRS
 };
@@ -526,7 +531,8 @@ static larch_status read_feed(feed* f) {
                                  std::pair{"LARCH_METAL_PF_WHOLE", &f->pf_whole},
                                  std::pair{"LARCH_METAL_SPAN_Q8", &f->span_q8},
                                  std::pair{"LARCH_METAL_MOE_IN_PLACE", &f->moe_in_place},
-                                 std::pair{"LARCH_METAL_MOE_EXACT_GRID", &f->moe_exact_grid}}) {
+                                 std::pair{"LARCH_METAL_MOE_EXACT_GRID", &f->moe_exact_grid},
+                                 std::pair{"LARCH_METAL_MOE_GROUP_SCATTER", &f->moe_group_scatter}}) {
     const char* c = std::getenv(name);
     if (c && std::strcmp(c, "0") && std::strcmp(c, "1"))
       return vv_fail(LARCH_ERR_INVALID_ARG, std::string(name) + " must be 0 or 1");
@@ -2481,6 +2487,7 @@ void moe_staged(mtl_stream* s, const view& w, const view* u, const view& x, cons
   pl_moe_args p = {};
   if (!reuse) {
     pl_group_args ga = pl_grouping(u32(pairs), u32(experts), tile_rows);
+    ga.scatter = s->dev->fed.moe_group_scatter ? 1u : 0u;
     if (exact) {
       ga.grids = 1;
       ga.gather_parts = u32(k / 256);

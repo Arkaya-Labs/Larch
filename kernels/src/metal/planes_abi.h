@@ -156,9 +156,12 @@ struct pl_moe_args {
 // live tiles alone, from gather_parts (the x gather's k / 256), pass_columns (this call's pass: n / 32 gate/up, n / 64
 // down), down_columns (a kept down pass's, the gate/up call's k / 64) and sh_tiles (the shared tiles, which come
 // first: pl_moe_args::sh_first); 0 writes none (the tiles' buffer then holds `pairs` of them).
+// scatter (LARCH_METAL_MOE_GROUP_SCATTER): 1 places the routes as Splash's moe_group_routes_phase does, each thread
+// its routes t, t + threads, .. at its expert's next row from a threadgroup atomic cursor, so an expert's routes come
+// in no fixed order; 0 scans every route in order (ascending within an expert).
 struct pl_group_args {
   pl_u32 pairs, experts, tile_rows, column_rows;
-  pl_u32 grids, gather_parts, pass_columns, down_columns, sh_tiles, pad0, pad1, pad2;
+  pl_u32 grids, gather_parts, pass_columns, down_columns, sh_tiles, scatter, pad1, pad2;
 };
 // What vv_pl_moe_group writes past the tiles with pl_group_args::grids: each a MTLDispatchThreadgroupsIndirectArguments
 // (x, y, z) of `count` live tiles, which an indirect dispatch launches as Splash's MoeTileCount grids launch its live

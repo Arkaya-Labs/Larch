@@ -593,20 +593,22 @@ PL_ST_WIDE(32, 1)
 PL_ST_WIDE(64, 1)
 #undef PL_ST_WIDE
 
-// The expert tiles of a step (moe_group_routes), as pl_group_args describes them. Thread t counts routes t,
-// t + threads, .. into their experts; takes experts [t per, t per + per), per = experts / threads rounded up, whose
-// first grouped row and tile come from a simdgroup prefix of the threads' (routes, tiles) and the simdgroups' totals;
-// writes their tiles, and the empty tiles past the last of its stride; then places its experts' routes, scanning
-// every route's expert in route order (16 bits each, 8 a threadgroup word that all threads read at once: pairs / 8
-// reads a thread, where a scan of the lower routes a route took O(pairs^2) for a prefill chunk's thousands). Past
-// PL_GROUP_MAX_PAIRS routes (LARCH_METAL_MOE_GROUP_PAIRS) the counts come from device memory and the scan runs in
-// blocks of PL_GROUP_MAX_PAIRS routes, each copied into threadgroup memory between two barriers: Splash's
-// moe_group_routes_phase reads its routes from device memory twice too (count, then place), so its grouping has no
-// cap; this keeps ascending route order within an expert, so a call's tiles and routes are the ones the routes'
-// blocks would give in one threadgroup of unbounded memory. One threadgroup of a multiple of 32 threads, at most 1024
-// (backend.mm: 256; perf.mm: the routes rounded up to a power of two, 32 to 1024). Bindings: ids (i32 [pairs], each
-// in [0, experts)), tiles (`pairs` of them, then pl_moe_grids with args.grids), grouped routes (`pairs`), args.
-// experts <= 512, tile_rows >= 1. Threadgroup memory: 12,544 bytes (PL_GROUP_MAX_PAIRS 4096), at any pairs.
+// The expert tiles of a step (moe_group_routes), as pl_group_args describes them. Thread t counts routes t, t +
+// threads, .. into their experts; takes experts [t per, t per + per), per = experts / threads rounded up, whose first
+// grouped row and tile come from a simdgroup prefix of the threads' (routes, tiles) and the simdgroups' totals; writes
+// their tiles, and the empty tiles past the last of its stride; then places its experts' routes, scanning every route's
+// expert in route order (16 bits each, 8 a threadgroup word that all threads read at once: pairs / 8 reads a thread,
+// where a scan of the lower routes a route took O(pairs^2) for a prefill chunk's thousands). Past PL_GROUP_MAX_PAIRS
+// routes (LARCH_METAL_MOE_GROUP_PAIRS) the counts come from device memory and the scan runs in blocks of
+// PL_GROUP_MAX_PAIRS routes, each copied into threadgroup memory between two barriers: Splash's moe_group_routes_phase
+// reads its routes from device memory twice too (count, then place), so its grouping has no cap; this keeps ascending
+// route order within an expert, so a call's tiles and routes are the ones the routes' blocks would give in one
+// threadgroup of unbounded memory. With args.scatter, the routes are placed as Splash places them instead: every thread
+// scans only its own routes, each taking its expert's next row from an atomic cursor (no order within an expert; a
+// row's sums are its own in any tile, so the outputs keep their bits). One threadgroup of a multiple of 32 threads, at
+// most 1024 (backend.mm: 256; perf.mm: the routes rounded up to a power of two, 32 to 1024). Bindings: ids (i32
+// [pairs], each in [0, experts)), tiles (`pairs` of them, then pl_moe_grids with args.grids), grouped routes (`pairs`),
+// args. experts <= 512, tile_rows >= 1. Threadgroup memory: 12,544 bytes (PL_GROUP_MAX_PAIRS 4096), at any pairs.
 kernel void vv_pl_moe_group(device const int *ids [[buffer(0)]], device pl_moe_tile *tiles [[buffer(1)]],
                             device uint *routes [[buffer(2)]], constant pl_group_args &p [[buffer(3)]],
                             uint t [[thread_index_in_threadgroup]], uint threads [[threads_per_threadgroup]],
@@ -664,6 +666,15 @@ kernel void vv_pl_moe_group(device const int *ids [[buffer(0)]], device pl_moe_t
     row_at += count;
   }
   for (uint i = tile_count + t; i < pairs; i += threads) tiles[i] = pl_moe_tile{0u, 0u, 0u, 0u};
+  if (p.scatter) {  // Splash's placement: counts become each expert's cursor, once every thread has read its own
+    for (uint e = e0; e < e1; ++e) atomic_store_explicit(&counts[e], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint r = t; r < pairs; r += threads) {
+      const uint e = uint(ids[r]);
+      routes[firsts[e] + atomic_fetch_add_explicit(&counts[e], 1u, memory_order_relaxed)] = r;
+    }
+    return;
+  }
   // One block (pairs <= PL_GROUP_MAX_PAIRS) has no barrier after this, so a thread without experts may leave.
   if (e0 >= e1 && pairs <= block) return;
   for (uint first = 0; first < pairs; first += block) {
