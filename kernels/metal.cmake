@@ -248,6 +248,12 @@ if(LARCH_BUILD_TESTS)
   add_test(NAME ops_gdn_chunk COMMAND "${CMAKE_COMMAND}" -E env "LARCH_METAL_GDN_SCAN=0" "LARCH_METAL_GDN_CONV_ROWS=1"
     "MTL_SHADER_VALIDATION=1" "$<TARGET_FILE:ops>")
 
+  # ops on vv_gdn_scan's late stage (LARCH_METAL_GDN_SCAN_STAGE 1 and 2, off by default) under shader validation.
+  foreach(stage 1 2)
+    add_test(NAME ops_gdn_scan_stage${stage} COMMAND "${CMAKE_COMMAND}" -E env "LARCH_METAL_GDN_SCAN_STAGE=${stage}"
+      "MTL_SHADER_VALIDATION=1" "$<TARGET_FILE:ops>")
+  endforeach()
+
   # Separate directory scopes deliberately retain the existing exact test name, so CI's Metal exclusion
   # continues to cover all four GPU comparisons while each forced process receives its real environment.
   # TENSOR=0 runs the simdgroup-matrix kernels; SIMD_KERNELS=0 too keeps the paths a GPU falls back to when they
@@ -270,5 +276,11 @@ if(LARCH_BUILD_TESTS)
   add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/src/metal" "${CMAKE_CURRENT_BINARY_DIR}/metal-compare-gdn-chunk")
   unset(LARCH_METAL_GDN_CONV_ROWS_TEST_VALUE)
   unset(LARCH_METAL_GDN_SCAN_TEST_VALUE)
+  # gdn's prefill cases on vv_gdn_scan's late stage (LARCH_METAL_GDN_SCAN_STAGE 1, then 2).
+  foreach(stage 1 2)
+    set(LARCH_METAL_GDN_SCAN_STAGE_TEST_VALUE ${stage})
+    add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/src/metal" "${CMAKE_CURRENT_BINARY_DIR}/metal-compare-gdn-scan-stage${stage}")
+  endforeach()
+  unset(LARCH_METAL_GDN_SCAN_STAGE_TEST_VALUE)
   unset(LARCH_METAL_TENSOR_TEST_VALUE)
 endif()

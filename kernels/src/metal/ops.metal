@@ -3147,7 +3147,14 @@ kernel void vv_gdn_chunk(bytes_in qkv [[buffer(0)]], bytes_in alpha [[buffer(1)]
 /// reads q and k head h % k_heads), the norms and gates computed here (Splash stages them in its prepare kernel), q and
 /// k staged as f16 with their norms beside them (f32 stages would exceed the 16 KB shader validation allows), and
 /// snapshots. Only the order of the sums differs from vv_gdn.
-template <uint HD>
+/// STAGE (LARCH_METAL_GDN_SCAN_STAGE): 0 sums the next block's norms and works its gates in fetch, right after
+/// issuing its loads, so each block's chain of rows first waits for those loads, and every row of the chain scales
+/// its k and q by their norms. 1 leaves fetch only loads (Splash's fetch) and does the norms and gates in stage,
+/// after the block's chain, when the loads have long landed; k is staged as f32 already scaled by its norm (the
+/// same product the chain made, so the same bits: 8 KB for k and 4 KB for q, still under 16 KB), and the norm is
+/// taken from the row's first thread, as before. 2 is 1 with q also staged scaled, by its norm and the output scale,
+/// rounded to f16 (Splash stages bf16): one more rounding of q, so not the same bits; llama.cpp parity decides it.
+template <uint HD, uint STAGE>
 kernel void vv_gdn_scan(bytes_in qkv [[buffer(0)]], bytes_in alpha [[buffer(1)]], bytes_in beta [[buffer(2)]],
                         bytes_in dt_bias [[buffer(3)]], bytes_in a_log [[buffer(4)]], device uchar* st [[buffer(5)]],
                         bytes_in slots [[buffer(6)]], bytes_in lens [[buffer(7)]], bytes_in snaps [[buffer(8)]],
@@ -3155,10 +3162,13 @@ kernel void vv_gdn_scan(bytes_in qkv [[buffer(0)]], bytes_in alpha [[buffer(1)]]
                         uint3 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                         uint lane [[thread_index_in_simdgroup]]) {
   constexpr uint B = GDN_SCAN_BLOCK, R = GDN_SCAN_ROWS, NT = GDN_SCAN_SG * 32, W = 16, LR = HD / W;
+  constexpr bool late = STAGE >= 1, q_scaled = STAGE >= 2;
+  static_assert(STAGE <= 2, "LARCH_METAL_GDN_SCAN_STAGE is 0, 1 or 2");
   static_assert(R == GDN_SCAN_SG * (32 / LR), "the simdgroups cover the threadgroup's rows of M");
   static_assert(B * HD == NT * 16 && HD % 16 == 0, "each thread loads 2 x 8 of a block's q and k, 16 threads a row");
   static_assert(B * R == 32 * 8, "the first simdgroup loads the block's v, 8 a thread");
-  threadgroup half4 tq4[B * HD / 4], tk4[B * HD / 4];  // 8 KB at head_dim 128
+  threadgroup half4 tq4[B * HD / 4], tk4[late ? 1 : B * HD / 4];  // 4 + 4 KB at head_dim 128
+  threadgroup float4 tkf[late ? B * HD / 4 : 1];                 // 8 KB at head_dim 128 (STAGE 1, 2)
   threadgroup float tv[B * R], tqi[B], tki[B], tgate[B], tb[B];
   threadgroup int tsnap[B];
   const uint h = tg.y, s = tg.z, kq = h % a.k_heads, tid = sg * 32 + lane;
@@ -3173,12 +3183,35 @@ kernel void vv_gdn_scan(bytes_in qkv [[buffer(0)]], bytes_in alpha [[buffer(1)]]
 #pragma unroll
   for (uint c = 0; c < W / 4; ++c) m[c] = live[c];
   const float dt = at<float>(dt_bias, a.dt_rs, h), av = at<float>(a_log, a.a_rs, h);
-  // The next block's registers: thread tid's 8 q and 8 k of block row (n NT + tid) 8 / HD for n = 0, 1 and their
-  // squares summed over the row's 16 threads; the first simdgroup's 8 v (block row tid 8 / R); thread tid < B's
-  // decay, b and snapshot slot. Rows past the sequence keep what they held and are never read.
+  // The next block's registers: thread tid's 8 q and 8 k of block row (n NT + tid) 8 / HD for n = 0, 1 and (STAGE 0)
+  // their squares summed over the row's 16 threads; the first simdgroup's 8 v (block row tid 8 / R); thread tid < B's
+  // decay and b (STAGE 0; from STAGE 1 the raw alpha and beta they come from) and snapshot slot. Rows past the
+  // sequence keep what they held and are never read.
   half4 qf[2][2] = {}, kf[2][2] = {}, vf[2] = {};
   float qn[2] = {}, kn[2] = {}, gf = 0, bf = 0;
   int sf = -1;
+  // The squares of thread tid's 8 q and 8 k of n, summed over the row's 16 threads (aligned lanes of one simdgroup).
+  auto norms = [&](uint n) {
+    float qq = 0, kk = 0;
+#pragma unroll
+    for (uint x = 0; x < 2; ++x) {
+      const float4 q = float4(qf[n][x]), k = float4(kf[n][x]);
+      qq += dot(q, q);
+      kk += dot(k, k);
+    }
+#pragma unroll
+    for (uint o = 1; o < 16; o <<= 1) {
+      qq += simd_shuffle_xor(qq, ushort(o));
+      kk += simd_shuffle_xor(kk, ushort(o));
+    }
+    qn[n] = qq;
+    kn[n] = kk;
+  };
+  auto gates = [&](float x_alpha, float x_beta) {
+    const float x = x_alpha + dt;
+    gf = exp((x > 20.0f ? x : log(1.0f + exp(x))) * av);
+    bf = 1.0f / (1.0f + exp(-x_beta));
+  };
   auto fetch = [&](uint start) {
 #pragma unroll
     for (uint n = 0; n < 2; ++n) {
@@ -3191,20 +3224,7 @@ kernel void vv_gdn_scan(bytes_in qkv [[buffer(0)]], bytes_in alpha [[buffer(1)]]
           kf[n][x] = half4(*(device const packed_half4*)(row + (a.k_heads + kq) * HD + 4 * x));
         }
       }
-      float qq = 0, kk = 0;
-#pragma unroll
-      for (uint x = 0; x < 2; ++x) {
-        const float4 q = float4(qf[n][x]), k = float4(kf[n][x]);
-        qq += dot(q, q);
-        kk += dot(k, k);
-      }
-#pragma unroll
-      for (uint o = 1; o < 16; o <<= 1) {  // the row's 16 threads: aligned lanes of one simdgroup
-        qq += simd_shuffle_xor(qq, ushort(o));
-        kk += simd_shuffle_xor(kk, ushort(o));
-      }
-      qn[n] = qq;
-      kn[n] = kk;
+      if (!late) norms(n);
     }
     if (tid < 32) {
       const uint e = tid * 8, i = start + e / R;
@@ -3217,9 +3237,13 @@ kernel void vv_gdn_scan(bytes_in qkv [[buffer(0)]], bytes_in alpha [[buffer(1)]]
     }
     if (tid < B && start + tid < len) {
       const uint r = r0 + start + tid;
-      const float x = at<float>(alpha + u64(r) * a.alpha_rs, 4, h) + dt;
-      gf = exp((x > 20.0f ? x : log(1.0f + exp(x))) * av);
-      bf = 1.0f / (1.0f + exp(-at<float>(beta + u64(r) * a.beta_rs, 4, h)));
+      const float xa = at<float>(alpha + u64(r) * a.alpha_rs, 4, h), xb = at<float>(beta + u64(r) * a.beta_rs, 4, h);
+      if (late) {
+        gf = xa;
+        bf = xb;
+      } else {
+        gates(xa, xb);
+      }
       sf = a.has_snaps ? at<int>(snaps, a.snaps_rs, r) : -1;
     }
   };
@@ -3227,14 +3251,27 @@ kernel void vv_gdn_scan(bytes_in qkv [[buffer(0)]], bytes_in alpha [[buffer(1)]]
 #pragma unroll
     for (uint n = 0; n < 2; ++n) {
       const uint e = (n * NT + tid) * 8;
+      float qi = 0, ki = 0;
+      if (late) {
+        norms(n);
+        // The row's norms as its first thread has them (each thread's shuffled sum may differ in the last bit).
+        qi = 1.0f / sqrt(simd_shuffle(qn[n], ushort(lane & ~15u)) + a.eps);
+        ki = 1.0f / sqrt(simd_shuffle(kn[n], ushort(lane & ~15u)) + a.eps);
+      }
 #pragma unroll
       for (uint x = 0; x < 2; ++x) {
-        tq4[e / 4 + x] = qf[n][x];
-        tk4[e / 4 + x] = kf[n][x];
+        if (q_scaled)
+          tq4[e / 4 + x] = half4(float4(qf[n][x]) * qi * a.scale);
+        else
+          tq4[e / 4 + x] = qf[n][x];
+        if (late)
+          tkf[e / 4 + x] = float4(kf[n][x]) * ki;
+        else
+          tk4[e / 4 + x] = kf[n][x];
       }
       if (tid % 16 == 0) {
-        tqi[e / HD] = 1.0f / sqrt(qn[n] + a.eps);
-        tki[e / HD] = 1.0f / sqrt(kn[n] + a.eps);
+        tqi[e / HD] = late ? qi : 1.0f / sqrt(qn[n] + a.eps);
+        tki[e / HD] = late ? ki : 1.0f / sqrt(kn[n] + a.eps);
       }
     }
     if (tid < 32) {
@@ -3244,6 +3281,7 @@ kernel void vv_gdn_scan(bytes_in qkv [[buffer(0)]], bytes_in alpha [[buffer(1)]]
         for (uint y = 0; y < 4; ++y) tv[tid * 8 + 4 * x + y] = float(vf[x][y]);
     }
     if (tid < B) {
+      if (late) gates(gf, bf);  // gf and bf held the raw alpha and beta
       tgate[tid] = gf;
       tb[tid] = bf;
       tsnap[tid] = sf;
@@ -3257,12 +3295,12 @@ kernel void vv_gdn_scan(bytes_in qkv [[buffer(0)]], bytes_in alpha [[buffer(1)]]
     if (more) fetch(start + B);
     const uint count = min(B, len - start);
     for (uint t = 0; t < count; ++t) {
-      const float gate = tgate[t], b = tb[t], qi = tqi[t], ki = tki[t];
+      const float gate = tgate[t], b = tb[t];
       float4 q[W / 4], k[W / 4];
 #pragma unroll
       for (uint c = 0; c < W / 4; ++c) {
-        q[c] = float4(tq4[(t * HD + col) / 4 + c]) * qi;
-        k[c] = float4(tk4[(t * HD + col) / 4 + c]) * ki;
+        q[c] = q_scaled ? float4(tq4[(t * HD + col) / 4 + c]) : float4(tq4[(t * HD + col) / 4 + c]) * tqi[t];
+        k[c] = late ? tkf[(t * HD + col) / 4 + c] : float4(tk4[(t * HD + col) / 4 + c]) * tki[t];
       }
       float4 p = 0.0f;
 #pragma unroll
@@ -3283,7 +3321,8 @@ kernel void vv_gdn_scan(bytes_in qkv [[buffer(0)]], bytes_in alpha [[buffer(1)]]
       float o = (p.x + p.y) + (p.z + p.w);
 #pragma unroll
       for (uint x = 1; x < LR; x <<= 1) o += simd_shuffle_xor(o, ushort(x));
-      if (lane % LR == 0) ((device half*)(out + u64(r0 + start + t) * a.out_rs))[h * HD + j] = half(o * a.scale);
+      if (lane % LR == 0)
+        ((device half*)(out + u64(r0 + start + t) * a.out_rs))[h * HD + j] = half(q_scaled ? o : o * a.scale);
       const int snap = tsnap[t];
       if (snap >= 0) {
         device float4* d4 = (device float4*)((device float*)(st + u64(uint(snap)) * a.state_rs) + m_at);
@@ -3305,7 +3344,9 @@ template [[host_name("vv_gdn")]] kernel decltype(vv_gdn<GDN_ROWS>) vv_gdn<GDN_RO
 template [[host_name("vv_gdn1")]] kernel decltype(vv_gdn<1>) vv_gdn<1>;
 template [[host_name("vv_gdn_chunk64")]] kernel decltype(vv_gdn_chunk<64>) vv_gdn_chunk<64>;
 template [[host_name("vv_gdn_chunk128")]] kernel decltype(vv_gdn_chunk<128>) vv_gdn_chunk<128>;
-template [[host_name("vv_gdn_scan128")]] kernel decltype(vv_gdn_scan<128>) vv_gdn_scan<128>;
+template [[host_name("vv_gdn_scan128")]] kernel decltype(vv_gdn_scan<128, 0>) vv_gdn_scan<128, 0>;
+template [[host_name("vv_gdn_scan128_s1")]] kernel decltype(vv_gdn_scan<128, 1>) vv_gdn_scan<128, 1>;
+template [[host_name("vv_gdn_scan128_s2")]] kernel decltype(vv_gdn_scan<128, 2>) vv_gdn_scan<128, 2>;
 template [[host_name("vv_gdn_few64")]] kernel decltype(vv_gdn_few<64, 0>) vv_gdn_few<64, 0>;
 template [[host_name("vv_gdn_few128")]] kernel decltype(vv_gdn_few<128, 0>) vv_gdn_few<128, 0>;
 template [[host_name("vv_gdn_few_fold64")]] kernel decltype(vv_gdn_few<64, GDN_FEW_ROWS>) vv_gdn_few<64, GDN_FEW_ROWS>;

@@ -145,7 +145,7 @@ struct kernels {
   id<MTLComputePipelineState> gdn_scan;  // vv_gdn_scan128 under LARCH_METAL_GDN_SCAN; nil at 0
 };
 // How a device's streams feed the GPU, read from the environment at device_open, which rejects a value other
-// than 0 or 1 (0 to 16 for LARCH_METAL_MOE_STAGED_ROWS):
+// than 0 or 1 (0 to 16 for LARCH_METAL_MOE_STAGED_ROWS, 0 to 2 for LARCH_METAL_GDN_SCAN_STAGE):
 // LARCH_METAL_CONCURRENT (default 1): dispatches share a concurrent encoder, with a barrier only where one binds
 //   bytes that a dispatch since the last barrier wrote, or writes bytes one read. A serial encoder puts a barrier
 //   between every two, and a decode step of a MoE model is about 1,000 small dispatches.
@@ -172,6 +172,11 @@ struct kernels {
 //   scan (GDN_SCAN_ROWS rows of a v head's matrix a threadgroup in registers through the whole sequence, rows staged
 //   GDN_SCAN_BLOCK at a time with the next block's loads in flight) instead of vv_gdn_chunk; 0 keeps vv_gdn_chunk.
 //   q36 pp1024 (M5, 9 Dec, back to back): 0.813 / 0.818 s against 0.882 / 0.885 s; llama.cpp parity passes.
+// LARCH_METAL_GDN_SCAN_STAGE (default 0; 0, 1 or 2): which vv_gdn_scan (see its STAGE). 0 works each block's norms
+//   and gates right after issuing its loads, so the block's chain of rows waits for them, and scales k and q by their
+//   norms in every row. 1 does that work in stage, after the chain, and stages k scaled in f32: the same bits as 0.
+//   2 also stages q scaled (norm and output scale) in f16: one more rounding of q, llama.cpp parity decides it.
+//   0 until the M5 times them back to back.
 // LARCH_METAL_LAZY_READS (default 1): a dispatch or copy that only reads a deferred dequant's w leaves the dequant
 //   deferred (touches_lazy); 0 runs it first, as before, for A/B timing.
 // LARCH_METAL_GDN_CONV_ROWS (default 0): 1 runs gdn_conv's prompt steps (over GDN_WIDE_ROWS rows a sequence on
@@ -347,7 +352,8 @@ struct feed {
        dense_planes = true, sp_top16 = true, span_wide = true, mx_pad = true, gemv_mx = true, mx_join = true,
        moe_keep = true, norm_staged = true, moe_tail_reduce = true, shared_join = true, moe_shared = true,
        pf_whole = true, span_q8 = true, moe_in_place = false, moe_exact_grid = false;
-  uint32_t moe_staged_rows = 0, span_splits = 0, pl_tile_rows = 0, span_split_blocks = ATTN_SPAN_SPLIT_BLOCKS;
+  uint32_t moe_staged_rows = 0, span_splits = 0, pl_tile_rows = 0, span_split_blocks = ATTN_SPAN_SPLIT_BLOCKS,
+           gdn_scan_stage = 0;
 };
 static constexpr uint32_t first_commit = 32, commit_every = 128;
 struct mtl_device : larch_device {
@@ -524,6 +530,11 @@ static larch_status read_feed(feed* f) {
     if (end == c || *end || splits < 0 || splits > ATTN_MAX_SPLITS)
       return vv_fail(LARCH_ERR_INVALID_ARG, "LARCH_METAL_SPAN_SPLITS must be 0 to " + std::to_string(ATTN_MAX_SPLITS));
     f->span_splits = uint32_t(splits);
+  }
+  if (const char* c = std::getenv("LARCH_METAL_GDN_SCAN_STAGE")) {
+    if (std::strcmp(c, "0") && std::strcmp(c, "1") && std::strcmp(c, "2"))
+      return vv_fail(LARCH_ERR_INVALID_ARG, "LARCH_METAL_GDN_SCAN_STAGE must be 0, 1 or 2");
+    f->gdn_scan_stage = uint32_t(*c - '0');
   }
   if (const char* c = std::getenv("LARCH_METAL_SPAN_SPLIT_BLOCKS")) {
     char* end = nullptr;
@@ -1047,7 +1058,9 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
     k.gdn_tree = pipe("vv_gdn_tree", 32 * GDN_SG);
     for (int wide = 0; wide < 2 && fed.gdn_chunk; ++wide)
       k.gdn_chunk[wide] = opt("vv_gdn_chunk" + std::to_string(64 << wide), 32 * GDN_SG);
-    if (fed.gdn_scan) k.gdn_scan = opt("vv_gdn_scan128", 32 * GDN_SCAN_SG);  // nil keeps vv_gdn_chunk
+    if (fed.gdn_scan)  // nil keeps vv_gdn_chunk
+      k.gdn_scan = opt(fed.gdn_scan_stage ? "vv_gdn_scan128_s" + std::to_string(fed.gdn_scan_stage) : "vv_gdn_scan128",
+                       32 * GDN_SCAN_SG);
     for (int wide = 0; wide < 2 && fed.gdn_few; ++wide) {  // nil keeps vv_gdn1 (vv_gdn_tree for a fold entry)
       k.gdn_few[wide] = opt("vv_gdn_few" + std::to_string(64 << wide), 32 * GDN_FEW_SG);
       k.gdn_few_fold[wide] = opt("vv_gdn_few_fold" + std::to_string(64 << wide), 32 * GDN_FEW_SG);
