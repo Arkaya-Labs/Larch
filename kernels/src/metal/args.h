@@ -415,6 +415,8 @@ struct gdn_args {
   // bound); pending_n: pending_rows' length; pending_p: the pending tensors' rows.
   u64 pending_in_rs, pending_out_rs, pending_alpha_rs, pending_beta_rs, pending_lens_rs, pending_rows_rs;
   u32 pending, pending_n, pending_p;
+  // fused_gdn_tree_fold's gated norm (vv_gdn_few_fold_ng): norm_w's and z's row strides (norm_w is one row).
+  u64 norm_rs, z_rs;
 };
 
 /// kv_copy: byte j of slot from[i] to slot to[i] at layer z / 2 of K (z even) or V; slots past `slots` copy nothing.

@@ -756,6 +756,26 @@ larch_status larch_gdn_tree_fold(larch_stream* s, const larch_tensor* qkv, const
              keeps_i32_or_null, pending_qkv, pending_alpha, pending_beta, pending_lens_i32, pending_rows_i32, out);
 }
 
+larch_status larch_fused_gdn_tree_fold(larch_stream* s, const larch_tensor* qkv_f16, const larch_tensor* alpha_f32,
+                                         const larch_tensor* beta_f32, const larch_tensor* dt_bias,
+                                         const larch_tensor* a, float eps, const larch_gdn_state* state,
+                                         const larch_tensor* slots_i32, const larch_tensor* q_lens_i32,
+                                         const larch_tensor* parents_i32, const larch_tensor* keeps_i32_or_null,
+                                         const larch_tensor* pending_qkv, const larch_tensor* pending_alpha,
+                                         const larch_tensor* pending_beta, const larch_tensor* pending_lens_i32,
+                                         const larch_tensor* pending_rows_i32, const larch_tensor* norm_w,
+                                         const larch_tensor* z_f16, const larch_tensor* out_f16) {
+  if (const char* why = lacks(s, s && s->ops->fused_gdn_tree_fold, {}))
+    return unsupported("fused_gdn_tree_fold", s, why, [&](const cpu::sizer& b) {
+      cpu::check_fused_gdn_tree_fold(b, qkv_f16, alpha_f32, beta_f32, dt_bias, a, eps, state, slots_i32, q_lens_i32,
+                                     parents_i32, keeps_i32_or_null, pending_qkv, pending_alpha, pending_beta,
+                                     pending_lens_i32, pending_rows_i32, norm_w, z_f16, out_f16);
+    });
+  VV_FORWARD(s, fused_gdn_tree_fold, s, qkv_f16, alpha_f32, beta_f32, dt_bias, a, eps, state, slots_i32, q_lens_i32,
+             parents_i32, keeps_i32_or_null, pending_qkv, pending_alpha, pending_beta, pending_lens_i32,
+             pending_rows_i32, norm_w, z_f16, out_f16);
+}
+
 larch_status larch_kv_copy(larch_stream* s, const larch_tensor* from_i32, const larch_tensor* to_i32,
                              const larch_kv_pool* pool) {
   if (s && (!s->ops->kv_copy || no_pages(s, pool)))

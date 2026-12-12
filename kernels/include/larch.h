@@ -17,7 +17,7 @@
  * stream returns, or larch_event_sync on an event recorded on it after the download, and holds the
  * data once that returns LARCH_OK (a backend may finish earlier, never later).
  *
- * ABI 3 to 17 add entries a backend may lack: it then answers a call LARCH_ERR_UNSUPPORTED, after the
+ * ABI 3 to 18 add entries a backend may lack: it then answers a call LARCH_ERR_UNSUPPORTED, after the
  * same argument checks as every backend (so a malformed call is still INVALID_ARG). The CPU devices
  * have them all. */
 #ifndef LARCH_H
@@ -29,7 +29,7 @@
 extern "C" {
 #endif
 
-#define LARCH_ABI_VERSION 17
+#define LARCH_ABI_VERSION 18
 
 typedef enum {
   LARCH_OK = 0,
@@ -771,6 +771,21 @@ larch_status larch_fused_gdn(larch_stream*, const larch_tensor* qkv_f16, const l
                                const larch_tensor* q_lens_i32, const larch_tensor* snap_slots_or_null,
                                const larch_tensor* norm_w, const larch_tensor* z_f16, const larch_tensor* conv_f16,
                                const larch_tensor* out_f16);
+/* ABI 18: a folding check step's Gated DeltaNet rows after their conv: larch_gdn_tree_fold(qkv_f16, alpha_f32,
+ * beta_f32, dt_bias, a, eps, state, slots_i32, q_lens_i32, parents_i32, keeps_i32_or_null, pending_qkv,
+ * pending_alpha, pending_beta, pending_lens_i32, pending_rows_i32, o), then llama.cpp's gated norm as
+ * larch_fused_gdn ends: larch_qk_norm(o as f16 [rows, v_heads, head_dim], norm_w, eps), its per-head reduction as on
+ * an o whose rows are 16-byte aligned, and larch_silu_mul(z_f16, o, out_f16), o f16 [rows, v_heads head_dim]. o is
+ * not written. */
+larch_status larch_fused_gdn_tree_fold(larch_stream*, const larch_tensor* qkv_f16, const larch_tensor* alpha_f32,
+                                         const larch_tensor* beta_f32, const larch_tensor* dt_bias,
+                                         const larch_tensor* a, float eps, const larch_gdn_state* state,
+                                         const larch_tensor* slots_i32, const larch_tensor* q_lens_i32,
+                                         const larch_tensor* parents_i32, const larch_tensor* keeps_i32_or_null,
+                                         const larch_tensor* pending_qkv, const larch_tensor* pending_alpha,
+                                         const larch_tensor* pending_beta, const larch_tensor* pending_lens_i32,
+                                         const larch_tensor* pending_rows_i32, const larch_tensor* norm_w,
+                                         const larch_tensor* z_f16, const larch_tensor* out_f16);
 /* Attention's inputs after its projections. With gate_f16, q_in_f16 holds Qwen 3.5's [q, gate] pair per head (f16
  * [rows, heads, 2 head_dim]) and each half is copied out, into q_f16 and gate_f16 ([rows, heads, head_dim]), as the
  * gemms by 0/1 selector matrices copy them, but for the sign of a zero and a non-finite element (the gemm turns an inf

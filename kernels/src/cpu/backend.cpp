@@ -466,6 +466,7 @@ static constexpr vv_ops table = {
     .gdn_conv_tree_fold = cpu::gdn_conv_tree_fold,
     .gdn_tree_fold = cpu::gdn_tree_fold,
     .buffer_copy = cpu::buffer_copy,
+    .fused_gdn_tree_fold = cpu::fused_gdn_tree_fold,
 };
 // A table of its own, so handles know their device and the fast CPU backend (lane c1) can replace these
 // slots without touching the reference's.

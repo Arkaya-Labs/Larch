@@ -2755,6 +2755,28 @@ kernel void vv_gdn_tree(bytes_in qkv [[buffer(0)]], bytes_in alpha [[buffer(1)]]
                palpha, pbeta, prows, gdn_pending(plens, a, s));
 }
 
+/// fused_gdn_tree_fold's gated norm in vv_gdn_few_fold_ng: once every simdgroup's outputs of head h for the
+/// sequence's rows r0 .. r0 + len are stored (the device barrier, which the whole threadgroup reaches), simdgroup sg
+/// runs vv_gdn_norm_gate's arithmetic on rows sg, sg + GDN_FEW_SG, ... of them, in place: so the bytes of qk_norm then
+/// silu_mul by z, as fused_gdn's tail.
+template <uint HD>
+static void gdn_few_norm_gate(device uchar* out, bytes_in norm_w, bytes_in z, constant gdn_args& a, uint r0, uint len,
+                              uint h, uint sg, uint lane) {
+  threadgroup_barrier(mem_flags::mem_device);
+  for (uint t = sg; t < len; t += GDN_FEW_SG) {
+    device half* x = (device half*)(out + u64(r0 + t) * a.out_rs) + h * HD;
+    device const half* zr = (device const half*)(z + u64(r0 + t) * a.z_rs) + h * HD;
+    float ss = 0;
+    for (uint i = lane; i < HD; i += 32) ss += float(x[i]) * float(x[i]);
+    const float scale = 1.0f / precise::sqrt(simd_sum(ss) / float(HD) + a.eps);
+    for (uint i = lane; i < HD; i += 32) {
+      const float u = half(float(x[i]) * scale * at<float>(norm_w, a.norm_rs, i));
+      const float gate = zr[i];
+      x[i] = half(gate / (1.0f + exp(-gate)) * u);
+    }
+  }
+}
+
 /// gdn for steps of a few rows a sequence (check steps): Splash's verify_gdn_fused structure (runtime/metal/kernels/
 /// decode/gdn.metal, without its tape and fold) on vv_gdn's math. Threadgroup (split x, v head h, sequence s) of
 /// GDN_FEW_SG simdgroups, holding HD / GDN_FEW_SPLIT rows of h's matrix M from jt. Per chunk of up to GDN_FEW_ROWS of
@@ -2772,16 +2794,21 @@ kernel void vv_gdn_tree(bytes_in qkv [[buffer(0)]], bytes_in alpha [[buffer(1)]]
 /// loads them, gdn_fold_step's arithmetic, before storing them as the slot's state and scanning the chunk's rows
 /// from there; a sequence of more pending rows, or of none and no rows, walks gdn_tree_row. A separate pipeline, so
 /// check steps without pending rows keep vv_gdn_few's threadgroup memory.
-template <uint HD, uint PC>
+/// NG (vv_gdn_few_fold_ng, fused_gdn_tree_fold of ABI 18): after the sequence's rows are out, a device barrier and
+/// then vv_gdn_norm_gate's arithmetic on each of them (head h, a simdgroup a row) in place, by norm_w and z: the
+/// threadgroup holds the whole head (GDN_FEW_SPLIT 1), and reading o back covers both the chain and the tree walk.
+/// norm_w and z are unread without NG (the other calls bind stand-ins).
+template <uint HD, uint PC, bool NG>
 kernel void vv_gdn_few(bytes_in qkv [[buffer(0)]], bytes_in alpha [[buffer(1)]], bytes_in beta [[buffer(2)]],
                        bytes_in dt_bias [[buffer(3)]], bytes_in a_log [[buffer(4)]], device uchar* st [[buffer(5)]],
                        bytes_in slots [[buffer(6)]], bytes_in lens [[buffer(7)]], bytes_in snaps [[buffer(8)]],
                        device uchar* out [[buffer(9)]], bytes_in parents [[buffer(10)]], bytes_in pqkv [[buffer(11)]],
                        bytes_in palpha [[buffer(12)]], bytes_in pbeta [[buffer(13)]], bytes_in plens [[buffer(14)]],
-                       bytes_in prows [[buffer(15)]], constant gdn_args& a [[buffer(16)]],
-                       uint3 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
-                       uint lane [[thread_index_in_simdgroup]]) {
+                       bytes_in prows [[buffer(15)]], bytes_in norm_w [[buffer(16)]], bytes_in z [[buffer(17)]],
+                       constant gdn_args& a [[buffer(18)]], uint3 tg [[threadgroup_position_in_grid]],
+                       uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
   constexpr uint E = HD / 32, C = GDN_FEW_ROWS, F = 2, ROWS = HD / GDN_FEW_SPLIT, BATCHES = ROWS / (GDN_FEW_SG * F);
+  static_assert(!NG || GDN_FEW_SPLIT == 1, "the gated norm needs the whole head in one threadgroup");
   constexpr uint PS = PC > 0 ? PC : 1;  // the pending arrays' rows (one unused row without pending rows)
   static_assert(BATCHES > 0 && BATCHES * GDN_FEW_SG * F * GDN_FEW_SPLIT == HD, "whole row pairs a simdgroup");
   static_assert(C % GDN_FEW_SG == 0 && (PC == 0 || PS % GDN_FEW_SG == 0), "whole prologue rows a simdgroup");
@@ -2808,6 +2835,7 @@ kernel void vv_gdn_few(bytes_in qkv [[buffer(0)]], bytes_in alpha [[buffer(1)]],
     for (uint j = sg; j < ROWS; j += GDN_FEW_SG)
       gdn_tree_row(qkv, alpha, beta, parents, live + u64(j) * HD, out, a, r0, len, keep, h, kq, jt + j, dt, av,
                    lane, pqkv, palpha, pbeta, prows, pend);
+    if (NG) gdn_few_norm_gate<HD>(out, norm_w, z, a, r0, len, h, sg, lane);
     return;
   }
   // The pending rows' prologue: row t on simdgroup t % GDN_FEW_SG, a simdgroup past them computing the last again and
@@ -2984,6 +3012,7 @@ kernel void vv_gdn_few(bytes_in qkv [[buffer(0)]], bytes_in alpha [[buffer(1)]],
     // The next chunk's prologue overwrites what this one's scan reads.
     if (c0 + C < len) threadgroup_barrier(mem_flags::mem_threadgroup);
   }
+  if (NG) gdn_few_norm_gate<HD>(out, norm_w, z, a, r0, len, h, sg, lane);
 }
 
 // Element col of chunk row i (sequence row r + i) of qkv, 0 past the chunk's n rows.
@@ -3387,11 +3416,16 @@ template [[host_name("vv_gdn_conv_blocks")]] kernel decltype(vv_gdn_conv_blocks<
 template [[host_name("vv_gdn_conv_blocks4")]] kernel decltype(vv_gdn_conv_blocks<4>) vv_gdn_conv_blocks<4>;
 template [[host_name("vv_gdn_scan128")]] kernel decltype(vv_gdn_scan<128, false>) vv_gdn_scan<128, false>;
 template [[host_name("vv_gdn_scan2_128")]] kernel decltype(vv_gdn_scan<128, true>) vv_gdn_scan<128, true>;
-template [[host_name("vv_gdn_few64")]] kernel decltype(vv_gdn_few<64, 0>) vv_gdn_few<64, 0>;
-template [[host_name("vv_gdn_few128")]] kernel decltype(vv_gdn_few<128, 0>) vv_gdn_few<128, 0>;
-template [[host_name("vv_gdn_few_fold64")]] kernel decltype(vv_gdn_few<64, GDN_FEW_ROWS>) vv_gdn_few<64, GDN_FEW_ROWS>;
-template [[host_name("vv_gdn_few_fold128")]] kernel decltype(vv_gdn_few<128, GDN_FEW_ROWS>)
-    vv_gdn_few<128, GDN_FEW_ROWS>;
+template [[host_name("vv_gdn_few64")]] kernel decltype(vv_gdn_few<64, 0, false>) vv_gdn_few<64, 0, false>;
+template [[host_name("vv_gdn_few128")]] kernel decltype(vv_gdn_few<128, 0, false>) vv_gdn_few<128, 0, false>;
+template [[host_name("vv_gdn_few_fold64")]] kernel decltype(vv_gdn_few<64, GDN_FEW_ROWS, false>)
+    vv_gdn_few<64, GDN_FEW_ROWS, false>;
+template [[host_name("vv_gdn_few_fold128")]] kernel decltype(vv_gdn_few<128, GDN_FEW_ROWS, false>)
+    vv_gdn_few<128, GDN_FEW_ROWS, false>;
+template [[host_name("vv_gdn_few_fold_ng64")]] kernel decltype(vv_gdn_few<64, GDN_FEW_ROWS, true>)
+    vv_gdn_few<64, GDN_FEW_ROWS, true>;
+template [[host_name("vv_gdn_few_fold_ng128")]] kernel decltype(vv_gdn_few<128, GDN_FEW_ROWS, true>)
+    vv_gdn_few<128, GDN_FEW_ROWS, true>;
 
 // out = a + b, out may be a. rs0 a, rs1 b, rs2 out.
 kernel void vv_add(bytes_in a_ [[buffer(0)]], bytes_in b [[buffer(1)]], device uchar* out [[buffer(2)]],

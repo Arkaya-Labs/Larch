@@ -1932,6 +1932,21 @@ fn late_folds_match_folds_at_the_end() {
     late_folds_agree(&at_end, &late, "CPU");
 }
 
+/// The late folds' check steps through `fused_gdn_tree_fold` (larch.h ABI 18, with every fused entry on, as
+/// `LARCH_FUSED=1` runs them): its gated norm in the call gives the ops' logits and state bytes, bit for bit.
+#[test]
+fn late_folds_fused_give_the_ops() {
+    let path = model_file(Arch::Qwen35Moe, "late-folds-fused");
+    let dev = Device::open(CPU).unwrap();
+    let [ops, fused] = [false, true].map(|fused| {
+        let mut run = late_run(&path, &dev, true);
+        run.model.set_fused(Some(fused));
+        late_folds_run(&mut run)
+    });
+    std::fs::remove_file(&path).unwrap();
+    late_folds_agree(&ops, &fused, "CPU, fused");
+}
+
 /// [`late_folds_match_folds_at_the_end`] on a real hybrid GGUF and device (a Mac's Metal is device 0),
 /// one load at a time, folding where the device would not by default:
 ///   LARCH_CHECK_GGUF=<model.gguf> cargo test --release -p larch-model --test qwen35 -- --ignored --nocapture late_folds_on
