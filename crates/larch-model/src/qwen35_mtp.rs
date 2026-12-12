@@ -151,7 +151,7 @@ impl Transformer {
             self.linear(s, m.eh_proj, None, cat, &h)?;
             // f16 to the f32 residual stream: a row gather widens.
             ops::embed(s, &h, &iota.rows(0, rows)?, &x)?;
-            return self.layer(s, self.layers.len(), &m.layer, b, None, kv, &io);
+            return self.layer(s, self.layers.len(), &m.layer, b, None, kv, &io, None);
         };
         // A row a stream: stream j's own norm of its hidden state beside the normed embedding.
         let streams = cat.reshape(&[rows, hc * 2 * d])?;

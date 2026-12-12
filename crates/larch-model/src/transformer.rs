@@ -1177,6 +1177,8 @@ pub struct Transformer {
     stream_rows: u32,
     /// The running step streams its host experts ([`streams_step`]).
     streaming: bool,
+    /// [`last_rows`] at load, or [`Transformer::set_last_rows`]'s.
+    last_rows: bool,
     /// The last pass's decode rows, which lead its rows: a streamed pass keeps them on the CPU path.
     stream_decode: i64,
     /// The running step's prompt rows read a split layer's cold experts in place too
@@ -1368,6 +1370,17 @@ fn used_spans(g: &Gguf, layers: u32) -> Vec<(u64, u64)> {
         .filter(|t| !past(&t.name))
         .map(|t| (g.data_offset + t.offset, g.data_offset + t.offset + t.bytes))
         .collect()
+}
+
+/// LARCH_LAST_ROWS=1: a prompt step's last layer runs its FFN (the MoE block on q36) only on the rows the
+/// head reads ([`StepBatch::logits_rows`]), as Splash's last layer runs only the rows something reads
+/// (its internals.md, about 2% of an 8K prefill of the 35B): the layer's mixer still runs on every row,
+/// so its KV (or recurrent state) and the residual every row leaves are as before, and only rows
+/// nothing reads skip the FFN. A row's FFN is its own, so its bits can move only where the smaller row
+/// count takes other kernels. Off until a Mac prompt A/B and the llama.cpp parity test measure it.
+fn last_rows() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARCH_LAST_ROWS").is_ok_and(|v| v == "1"))
 }
 
 /// LARCH_ROUTE_SHARE=1: every eager step logs its MoE routes and prints how far its rows share
@@ -3140,6 +3153,7 @@ impl Transformer {
             stream: None,
             stream_rows: place.stream_rows,
             streaming: false,
+            last_rows: last_rows(),
             stream_decode: 0,
             mixed_prompt: false,
             tok_embd: host_embd.is_none().then_some(tok_embd),
@@ -3286,6 +3300,12 @@ impl Transformer {
     /// `Some(false)` none, `None` those on by default, `Some(true)` all. For A/B runs in one process.
     pub fn set_fused(&mut self, fused: Option<bool>) {
         self.fused = fused;
+    }
+
+    /// Sets whether a prompt step's last layer runs its FFN on the head's rows alone, in place of
+    /// `LARCH_LAST_ROWS`'s ([`last_rows`]). For A/B runs in one process.
+    pub fn set_last_rows(&mut self, on: bool) {
+        self.last_rows = on;
     }
 
     /// Makes every fused entry answer UNSUPPORTED without calling the backend, so a test reaches each entry's
@@ -5149,6 +5169,9 @@ impl Transformer {
     /// Layer `l` (the `i`-th: its router deltas and adapters) of the step's residual stream in the
     /// scratch's `x`, in place.
     #[allow(clippy::too_many_arguments)]
+    /// One layer over the step's rows; with `kept` (rows the head reads, [`last_rows`]), its FFN
+    /// runs only on those rows, gathered to x's first rows, which hold its output.
+    #[allow(clippy::too_many_arguments)]
     fn layer(
         &self,
         s: &Stream,
@@ -5158,14 +5181,15 @@ impl Transformer {
         state: Option<&StateBatch>,
         kv: &KvPool,
         io: &AttnIo,
+        kept: Option<&Tensor>,
     ) -> Result<(), KError> {
-        let (sc, rows) = (&self.sc, io.q.shape()[0]);
+        let (sc, all) = (&self.sc, io.q.shape()[0]);
         let (d, eps) = (self.cfg.d_model as i64, self.cfg.rms_eps);
-        let x = Tensor::new(&sc.x, 0, DType::F32, &[rows, d])?;
-        let h = Tensor::new(&sc.h, 0, DType::F16, &[rows, d])?;
-        let t = Tensor::new(&sc.t, 0, DType::F16, &[rows, d])?;
+        let x = Tensor::new(&sc.x, 0, DType::F32, &[all, d])?;
+        let h = Tensor::new(&sc.h, 0, DType::F16, &[all, d])?;
+        let t = Tensor::new(&sc.t, 0, DType::F16, &[all, d])?;
         let w = |w: W| self.t(w);
-        let gdn_in = matches!(&l.mixer, Mixer::Gdn(g) if self.gdn_in_fusable(g, rows));
+        let gdn_in = matches!(&l.mixer, Mixer::Gdn(g) if self.gdn_in_fusable(g, all));
         if !gdn_in {
             ops::rmsnorm(s, &x, &w(l.attn_norm)?, eps, &h)?;
         }
@@ -5180,6 +5204,22 @@ impl Transformer {
         if !added {
             ops::add(s, &x, &t, &x)?;
         }
+        // The rows the head reads, gathered (through t, which holds f32 [n, d] at n <= rows / 2, as
+        // the logits gather) to x's first rows, where the FFN runs on them alone; none (a prompt
+        // chunk that does not end its prompt), no FFN.
+        let rows = match kept {
+            Some(k) if k.shape()[0] == 0 => return Ok(()),
+            Some(k) => {
+                let n = k.shape()[0];
+                let xs = Tensor::new(&sc.t, 0, DType::F32, &[n, d])?;
+                ops::embed(s, &x, k, &xs)?;
+                s.copy(&sc.t, 0, &sc.x, 0, DType::F32.bytes((n * d) as u64))?;
+                n
+            }
+            None => all,
+        };
+        let x = x.rows(0, rows)?;
+        let (h, t) = (h.rows(0, rows)?, t.rows(0, rows)?);
         let host_h = match (&l.ffn, &sc.route, self.moe) {
             (Ffn::Moe { host: true, .. }, Some(route), Some(m)) => {
                 let used = i64::from(m.used);
@@ -5813,12 +5853,31 @@ impl Transformer {
             }
             self.hc_widen(s, &x)?;
         }
+        // LARCH_LAST_ROWS: the last layer's FFN on the head's rows alone (none in a step of prompt
+        // chunks that end no prompt), in a plain prompt step whose rows the head reads at most half of
+        // (t holds them as f32), where nothing else reads the last layer's rows: no tap of it or of the
+        // final state, no streamed pass or capture.
+        let n = b.logits_rows.shape()[0];
+        let last = self.layers.len().checked_sub(1);
+        let kept = (self.last_rows
+            && self.q4.is_none()
+            && !b.check
+            && b.tree_mask.is_none()
+            && b.prompt_chunks == 0
+            && 2 * n <= rows
+            && !self.streaming
+            && !s.capturing()
+            && taps.as_ref().is_none_or(|(tp, _)| {
+                !tp.final_state
+                    && last.is_none_or(|l| tp.layers.iter().all(|&t| usize::from(t) != l))
+            }))
+        .then_some(&b.logits_rows);
         for (i, l) in self.layers.iter().enumerate() {
             if self.q4.is_some() {
                 self.hc_layer(s, i, l, b, state, kv, &io)?;
                 continue;
             }
-            self.layer(s, i, l, b, state, kv, &io)?;
+            self.layer(s, i, l, b, state, kv, &io, kept.filter(|_| Some(i) == last))?;
             if let Some((tp, out)) = &taps {
                 for (_, o) in tp.layers.iter().zip(out).filter(|e| usize::from(*e.0) == i) {
                     ops::embed(s, &x, &tp.rows, o)?;
@@ -5842,12 +5901,15 @@ impl Transformer {
             }
         }
 
-        // Gather the logits rows (embed is a row gather), norm them, project.
-        let n = b.logits_rows.shape()[0];
+        // Gather the logits rows (embed is a row gather), norm them, project. Under LARCH_LAST_ROWS
+        // the last layer left them gathered, in x's first rows.
         let xs = Tensor::new(&sc.t, 0, DType::F32, &[n, d])?;
         let hs = h.rows(0, n)?;
         match &self.q4 {
             Some(_) => self.hc_head(s, rows, &b.logits_rows, &hs)?,
+            None if kept.is_some() => {
+                ops::rmsnorm(s, &x.rows(0, n)?, &w(self.out_norm)?, eps, &hs)?
+            }
             None => {
                 ops::embed(s, &x, &b.logits_rows, &xs)?;
                 ops::rmsnorm(s, &xs, &w(self.out_norm)?, eps, &hs)?;

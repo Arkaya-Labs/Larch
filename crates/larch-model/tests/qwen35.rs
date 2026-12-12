@@ -89,6 +89,8 @@ struct Run {
     /// (slot, page) in the block tables as these ids instead: pages moved to the SSD
     /// ([`larch_model::PageStep`]).
     ghosts: HashMap<(i32, i32), i32>,
+    /// The step's [`StepBatch::logits_rows`] and the rows it returns: every row when None.
+    want: Option<Vec<i32>>,
 }
 
 impl Run {
@@ -162,6 +164,7 @@ impl Run {
             tree: None,
             spread: false,
             ghosts: HashMap::new(),
+            want: None,
         }
     }
 
@@ -326,7 +329,10 @@ impl Run {
             })
             .collect();
         let rows = tokens.len() as i64;
-        let all: Vec<i32> = (0..rows as i32).collect();
+        let all: Vec<i32> = self
+            .want
+            .clone()
+            .unwrap_or_else(|| (0..rows as i32).collect());
         let lens: Vec<i32> = dec
             .iter()
             .map(|p| if p.pad { 0 } else { p.start + 1 })
@@ -344,7 +350,7 @@ impl Run {
             (&lens, vec![lens.len() as i64]),
             (&starts, vec![starts.len() as i64]),
             (&q_lens, vec![q_lens.len() as i64]),
-            (&all, vec![rows]),
+            (&all, vec![all.len() as i64]),
             (&slots, vec![n]),
             (&state_lens, vec![n]),
             (&mask, vec![mask.len() as i64]),
@@ -393,7 +399,8 @@ impl Run {
             dtype: DType::F16,
         };
         let vocab = c.vocab as usize;
-        let logits = Tensor::new(&self.out, 0, DType::F32, &[rows, vocab as i64]).unwrap();
+        let read = all.len() as i64;
+        let logits = Tensor::new(&self.out, 0, DType::F32, &[read, vocab as i64]).unwrap();
         // The engine's host steps before each pass, eager or replayed: a host embedding's rows and
         // each row's n-gram context, a padding row's its own token alone.
         self.model.embed_tokens(&self.s, &tokens)?;
@@ -436,7 +443,7 @@ impl Run {
             &pool,
             &logits,
         )?;
-        let mut l = vec![0f32; rows as usize * vocab];
+        let mut l = vec![0f32; read as usize * vocab];
         self.s.download(&self.out, 0, &mut l).unwrap();
         Ok(l.chunks(vocab).map(<[f32]>::to_vec).collect())
     }
@@ -554,6 +561,49 @@ fn fused_entries_give_the_unfused_logits() {
                 &unfused,
                 &format!("{what}, the H2 route's refusals"),
             );
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+/// LARCH_LAST_ROWS ([`Transformer::set_last_rows`]) on the hybrids, on both CPU devices: prompt steps
+/// asking no row (a chunk that ends no prompt) or their chunks' last rows (one prompt alone, then a
+/// chunk beside a decode row) give the logits of the whole steps, and so do the decode
+/// steps after them, which read the KV and recurrent state every row of those steps left. Within 1e-3 of
+/// the largest |logit|: the FFN of fewer rows may take other kernels.
+#[test]
+fn the_last_layer_on_the_head_rows_alone_gives_the_same_logits() {
+    for arch in [Arch::Qwen35Moe, Arch::Qwen35] {
+        let path = model_file(arch, &format!("last-rows-{arch:?}"));
+        for ordinal in [CPU, CPU_COMPUTE] {
+            let dev = Device::open(ordinal).unwrap();
+            let logits = |on: bool| {
+                let mut run = Run::new(&path, &dev, 2);
+                run.model.set_last_rows(on);
+                let (a, b) = (tokens(24, 3), tokens(9, 5));
+                let mut out = Vec::new();
+                run.want = Some(vec![]);
+                out.extend(run.step(&[Part::prefill(0, 0, &a[..6])]));
+                run.want = Some(vec![5]);
+                out.extend(run.step(&[Part::prefill(0, 6, &a[6..12])]));
+                run.want = Some(vec![10]);
+                out.extend(run.step(&[Part::prefill(0, 12, &a[12..23])]));
+                run.want = Some(vec![8, 9]);
+                out.extend(run.step(&[Part::prefill(1, 0, &b), Part::prefill(0, 23, &a[23..])]));
+                run.want = Some(vec![0, 9]);
+                out.extend(run.step(&[Part::decode(0, 24, a[0]), Part::prefill(1, 9, &a[..9])]));
+                run.want = None;
+                out.extend(run.step(&[Part::decode(0, 25, a[1]), Part::decode(1, 18, b[0])]));
+                out
+            };
+            let (whole, kept) = (logits(false), logits(true));
+            let what = format!("{arch:?} on {ordinal}");
+            assert!(whole.iter().flatten().all(|x| x.is_finite()), "{what}");
+            let scale = whole.iter().flatten().fold(1f32, |m, x| m.max(x.abs()));
+            let diff = (whole.iter().flatten().zip(kept.iter().flatten()))
+                .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+            eprintln!("{what}: max |diff| {diff:.2e} of {scale:.2}");
+            assert!(diff <= 1e-3 * scale, "{what}: {diff}");
         }
         std::fs::remove_file(path).unwrap();
     }

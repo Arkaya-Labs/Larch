@@ -780,6 +780,42 @@ fn prefill_decode_and_mixed_steps_agree() {
     }
 }
 
+/// LARCH_LAST_ROWS ([`Transformer::set_last_rows`]): a prompt step whose last layer runs its FFN on the
+/// head's rows alone gives the logits the whole step gives, for a whole prompt asking its last row, a
+/// chunk beside a decode row and a padding row, and two chunks asking their last rows; and the next
+/// step, which reads the KV (and recurrent state) every row of those steps left, agrees too.
+#[test]
+fn the_last_layer_on_the_head_rows_alone_gives_the_same_logits() {
+    let prompt: Vec<i32> = (0..MAX_ROWS as i32)
+        .map(|i| (i * 37 + 11) % tiny::VOCAB as i32)
+        .collect();
+    let b: Vec<i32> = prompt
+        .iter()
+        .map(|t| (t * 7 + 3) % tiny::VOCAB as i32)
+        .collect();
+    let n = prompt.len();
+    for arch in ARCHS {
+        let run = |on: bool| {
+            let mut r = Rig::new(arch);
+            r.model.set_last_rows(on);
+            r.clear_kv();
+            let mut out = r.step(&[], &[(&prompt[..n - 1], 0, &TABLE_A)], &[n as i32 - 2]);
+            let last = Some((prompt[n - 1], n as i32 - 1, &TABLE_A[..]));
+            out.extend(r.step(&[last, None], &[(&b[..7], 0, &TABLE_B)], &[0, 8]));
+            r.clear_kv();
+            out.extend(r.step(
+                &[],
+                &[(&prompt[..7], 0, &TABLE_A), (&b[..9], 0, &TABLE_B)],
+                &[6, 15],
+            ));
+            out.extend(r.step(&[Some((prompt[7], 7, &TABLE_A))], &[], &[0]));
+            out
+        };
+        let (whole, kept) = (run(false), run(true));
+        agree(&format!("{arch:?} last rows"), &whole, &kept);
+    }
+}
+
 /// The logits of one 7-row prefill of `bytes` from a cleared pool.
 fn prefill7(bytes: &[u8], name: &str) -> Vec<f32> {
     prefill7_placed(bytes, name, Placement::default())
