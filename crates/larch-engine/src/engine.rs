@@ -12048,7 +12048,15 @@ mod tests {
         auto: Option<PathBuf>,
     ) -> (Loaded, EffectiveConfig, u32, crate::Ledger) {
         let path = fake_cuda_path(before, forced);
-        std::fs::write(&path, tiny::gguf(Arch::Qwen35Moe, 3)).unwrap();
+        // The model's own MTP block as the automatic drafter needs a model that has one.
+        let mtp = auto
+            .as_deref()
+            .is_some_and(|p| p == std::path::Path::new("mtp"));
+        let model = match mtp {
+            true => tiny::gguf_mtp(Arch::Qwen35Moe, 3),
+            false => tiny::gguf(Arch::Qwen35Moe, 3),
+        };
+        std::fs::write(&path, model).unwrap();
         let mut opts = EngineOptions::new(path.clone(), CPU);
         opts.max_context = tiny::CTX;
         (opts.cpu_expert_layers, opts.drafter_auto) = (forced, auto);
@@ -12375,6 +12383,23 @@ mod tests {
         assert_eq!(n, 0, "a host layer beside the store");
         assert_eq!(a.without.host_layers, 0, "{a:?}");
         assert!(a.with.is_some_and(|w| w.host_layers == 0), "{a:?}");
+    }
+
+    /// The model's own MTP block, the automatic drafter (`LARCH_DRAFTER=mtp` with the guessing
+    /// chats left to the load), plans a store's load as m18's does on the 24 GB M5: at no host layer
+    /// with it and without it, so the load keeps it (MT1's MTP arms never guessed before).
+    #[test]
+    fn an_automatic_mtp_block_plans_the_stores_load() {
+        let (short, mtp) = (short_card(0), Some(PathBuf::from("mtp")));
+        crate::FAKE_STORE.set(Some(Some("0.5")));
+        let (loaded, _, n, l) = fake_cuda_seats(short, |_, _| 1 << 30, None, Some(4), mtp);
+        crate::FAKE_STORE.set(None);
+        drop(loaded);
+        let a = l.auto.expect("planned");
+        assert_eq!(n, 0, "a host layer beside the store");
+        assert_eq!(a.without.host_layers, 0, "{a:?}");
+        assert!(a.with.is_some_and(|w| w.host_layers == 0), "{a:?}");
+        assert!(a.kept, "{a:?}");
     }
 
     /// A plain load that keeps whole layers (no profile; or a split that does not fit, from a
