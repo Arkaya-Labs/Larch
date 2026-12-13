@@ -77,16 +77,17 @@ pub fn runs(dev: &Device, s: &Stream) -> Result<bool, KError> {
 /// qwen35moe load that [`wanted`] rewrites the experts of, the layout Splash reads its dense weights in, unless
 /// `LARCH_METAL_DENSE_PLANES=0`. Measured (9 Dec, M5 24 GB, q36, back to back): 4 chats 114.4 against 111.6 tok/s,
 /// 1 chat even. The load keeps them native where [`dense_runs`] fails, and where it keeps the experts native.
-/// A Qwen 4 load takes them only under `LARCH_METAL_DENSE_PLANES=1`, on Apple GPU family 10, with or without
-/// expert planes (its 24 GB load keeps experts in the SSD store, which planes do not meet): its m18 prompt
-/// profile (QP1, M5, 13 Dec, 8,192 tokens) had dense projections at ~33% of GPU time on the native kernels.
+/// A Qwen 4 load takes them on Apple GPU family 10 unless `LARCH_METAL_DENSE_PLANES=0`, with or without
+/// expert planes (its 24 GB load keeps experts in the SSD store): its m18 prompt profile (QP1, M5, 13 Dec,
+/// 8,192 tokens) had dense projections at ~33% of GPU time on the native kernels, and planes ran pp8192 +3.1%
+/// and 8 chats +2.9% (ahead in both halves), 1-row decode and 1 chat within 1.1% (QP2, back to back).
 // ponytail: other archs stay native until their weights' readers are checked for planes (row views, host reads).
 pub fn dense_wanted(props: &DeviceProps, arch: Arch) -> bool {
     let env = std::env::var("LARCH_METAL_DENSE_PLANES");
     match arch {
         Arch::Qwen35Moe => wanted(props, arch) && !env.is_ok_and(|v| v == "0"),
         Arch::Qwen4 => {
-            env.is_ok_and(|v| v == "1")
+            !env.is_ok_and(|v| v == "0")
                 && props.backend == Backend::Metal
                 && props.arch_code >= APPLE10
         }
