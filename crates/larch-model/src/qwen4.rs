@@ -49,6 +49,84 @@ struct PleTable {
     n: u64,
     bytes: RefCell<Vec<u8>>,
     rows: Buffer,
+    /// Rows read before, kept by [`RowCache`] so a repeated n-gram skips the disk.
+    cache: RefCell<RowCache>,
+}
+
+/// A direct-mapped cache of n-gram table rows: slot `id % slots` holds row `id` (its tag) and its
+/// bytes. Agent prompts repeat tool syntax and shared text, so the same n-grams come back across
+/// steps and chats; a hit costs a copy, a miss a positional read of about 80 us on a 24 GB M5.
+/// The rows are the file's own bytes, so a hit gives the step what a read would.
+// ponytail: direct-mapped, no LRU; revisit if a trace shows hot rows evicting each other.
+struct RowCache {
+    row: usize,
+    tags: Vec<u64>,
+    data: Vec<u8>,
+}
+
+/// The row cache's bytes (rows and tags), as LARCH_PLE_CACHE_MB sets it (0 turns it off).
+const PLE_CACHE_MB: usize = 32;
+
+impl RowCache {
+    fn new(row: usize) -> RowCache {
+        let mb = std::env::var("LARCH_PLE_CACHE_MB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(PLE_CACHE_MB);
+        let slots = (mb << 20) / (row + 8).max(1);
+        RowCache {
+            row,
+            tags: vec![u64::MAX; slots],
+            data: vec![0; slots * row],
+        }
+    }
+
+    fn slot(&self, id: u64) -> Option<usize> {
+        (!self.tags.is_empty()).then(|| (id % self.tags.len() as u64) as usize)
+    }
+
+    /// Row `id`'s bytes, if held.
+    fn get(&self, id: u64) -> Option<&[u8]> {
+        let j = self.slot(id)?;
+        (self.tags[j] == id).then(|| &self.data[j * self.row..(j + 1) * self.row])
+    }
+
+    fn put(&mut self, id: u64, bytes: &[u8]) {
+        if let Some(j) = self.slot(id) {
+            self.tags[j] = id;
+            self.data[j * self.row..(j + 1) * self.row].copy_from_slice(bytes);
+        }
+    }
+}
+
+/// Gathers each of `ids`' `row`-byte rows into `out` (in order): from `cache` where it holds the
+/// row, else read once per distinct id with `read` (ids, out) and kept in the cache.
+fn gather_rows(
+    cache: &mut RowCache,
+    row: usize,
+    ids: &[u64],
+    out: &mut [u8],
+    read: impl FnOnce(&[u64], &mut [u8]) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut miss: Vec<u64> = (ids.iter().copied())
+        .filter(|&id| cache.get(id).is_none())
+        .collect();
+    miss.sort_unstable();
+    miss.dedup();
+    let mut got = vec![0u8; miss.len() * row];
+    if !miss.is_empty() {
+        read(&miss, &mut got)?;
+    }
+    for (&id, dst) in ids.iter().zip(out.chunks_exact_mut(row)) {
+        match miss.binary_search(&id) {
+            Ok(k) => dst.copy_from_slice(&got[k * row..(k + 1) * row]),
+            Err(_) => dst.copy_from_slice(cache.get(id).expect("held, else a miss")),
+        }
+    }
+    for (k, &id) in miss.iter().enumerate() {
+        cache.put(id, &got[k * row..(k + 1) * row]);
+    }
+    Ok(())
 }
 
 /// The n-gram table's layer: its projections, norms (f32 `[hc, d]`), the hash and the table.
@@ -793,6 +871,7 @@ impl Ple {
                 n: dims[0] as u64,
                 bytes: RefCell::new(vec![0; staged as usize]),
                 rows: dalloc(staged)?,
+                cache: RefCell::new(RowCache::new(row as usize)),
             },
             emb: dalloc(DType::F16.bytes((rows * width) as u64))?,
         }))
@@ -890,8 +969,11 @@ impl Transformer {
             if !bytes.is_empty() {
                 // A file read that fails (a drive gone, a file cut short) fails the step, as a map's
                 // fault would have failed the process.
-                gguf::read_rows(&t.file, t.at, t.row, &ids, bytes)
-                    .map_err(|_| KError::InvalidArg)?;
+                let mut cache = t.cache.borrow_mut();
+                gather_rows(&mut cache, t.row as usize, &ids, bytes, |ids, out| {
+                    gguf::read_rows(&t.file, t.at, t.row, ids, out)
+                })
+                .map_err(|_| KError::InvalidArg)?;
                 s.upload(&t.rows, 0, bytes)?;
             }
         }
@@ -1281,5 +1363,55 @@ impl Transformer {
         let kernel = Tensor::new(&q.buf, p.conv, DType::F32, &[wide, i64::from(p.kernel)])?;
         self.ple_conv(s, p, &kernel, gate, xn, state)?;
         ops::add(s, xw, xn, xw)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Rows come back in order from the cache or one read per distinct missing id, and a second
+    /// gather of the same ids reads only what the cache lost.
+    #[test]
+    fn gathered_rows_read_each_missing_row_once() {
+        let row = 3;
+        let file = |id: u64| [id as u8, (id * 7) as u8, 9];
+        let mut cache = RowCache {
+            row,
+            tags: vec![u64::MAX; 4],
+            data: vec![0; 12],
+        };
+        let ids = [5, 2, 5, 9, 2];
+        let want: Vec<u8> = ids.iter().flat_map(|&i| file(i)).collect();
+        let mut reads = Vec::new();
+        let mut out = vec![0; ids.len() * row];
+        for _ in 0..2 {
+            out.fill(0);
+            gather_rows(&mut cache, row, &ids, &mut out, |ids, out| {
+                reads.push(ids.to_vec());
+                for (&i, d) in ids.iter().zip(out.chunks_exact_mut(row)) {
+                    d.copy_from_slice(&file(i));
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(out, want);
+        }
+        // 5 and 9 share slot 1 of 4: 9 wins it, so the second gather reads 5 alone.
+        assert_eq!(reads, vec![vec![2, 5, 9], vec![5]]);
+        // No slots: every distinct id read, every time.
+        let mut off = RowCache {
+            row,
+            tags: vec![],
+            data: vec![],
+        };
+        out.fill(0);
+        gather_rows(&mut off, row, &ids, &mut out, |ids, o| {
+            assert_eq!(ids, [2, 5, 9]);
+            o.copy_from_slice(&[2, 14, 9, 5, 35, 9, 9, 63, 9]);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(out, want);
     }
 }
