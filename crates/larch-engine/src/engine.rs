@@ -2562,14 +2562,15 @@ pub(crate) const MANY_SEATS: u32 = 4;
 const DEMAND_UP_NS: u64 = 1_000_000_000;
 
 /// The chats in flight that the model's own MTP block stays loaded beside ([`Engine::watch_drafter`]):
-/// 2, a chat and an agent's side request, or `LARCH_OWN_BLOCK_CHATS` (at least 1: the switch at the
-/// second chat, as a drafter file's). A drafter file goes at the second.
+/// any number, until memory pressure takes it off, or `LARCH_OWN_BLOCK_CHATS` (at least 1: the
+/// switch at the second chat, as a drafter file's; 2 goes at the third). A drafter file goes at the
+/// second.
 fn own_block_chats() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
         let set = std::env::var("LARCH_OWN_BLOCK_CHATS").ok();
         set.and_then(|v| v.parse::<usize>().ok())
-            .map_or(2, |n| n.max(1))
+            .map_or(usize::MAX, |n| n.max(1))
     })
 }
 
@@ -2609,6 +2610,8 @@ struct DrafterSwitch {
     retry_at: u64,
     /// Since when at most one request ran or waited with the drafter off (ns).
     quiet_since: Option<u64>,
+    /// The chats the model's own MTP block stays beside, in place of [`own_block_chats`] (tests).
+    own_chats: Option<usize>,
 }
 
 /// A demand switch waiting for the started requests: the seats it replaced, and its deadline.
@@ -6097,10 +6100,11 @@ impl Engine {
     ///
     /// A second chat switches a drafter file off at once: on a 24 GB M5 at 4 and 8 chats the
     /// drafter's pool held until the chats outgrew it, 22-34 s in, and cost 9 % and 5 % against no
-    /// drafter (q36). The model's own MTP block stays beside a second chat, as an agent's side
-    /// request (a title, a subagent) would otherwise cost a reload of the model and its way back,
-    /// and goes at a third, as a crowd's plan without it was measured to run (m18, 13 Dec, SD2:
-    /// even with 16 hand-set seats at 16 conversations, 1.5 % behind them at 8 chats).
+    /// drafter (q36). The model's own MTP block stays beside any number of chats until pressure:
+    /// on the same Mac (m18, 13 Dec, FS1) it ran 6.6 % ahead at 4 chats of taking it off at the
+    /// third, which cost a 3 s reload and every guess after it, and level at 8 chats, where
+    /// pressure takes it off; nor does an agent's side request (a title, a subagent) cost a reload
+    /// of the model and its way back.
     fn watch_drafter(&mut self, now: u64) {
         if self.drafter_blocked() {
             if self.drafter_switch.hold_by.take().is_some() {
@@ -6114,8 +6118,13 @@ impl Engine {
         let quiet = self.sched.n_running() + self.sched.n_waiting() <= 1;
         let pressed = (self.pressure).is_some_and(|p| now.saturating_sub(p.since) >= DEMAND_UP_NS);
         let own = l.draft.as_ref().is_some_and(Draft::own_block);
-        let crowded = self.sched.chats_in_flight() > if own { own_block_chats() } else { 1 };
         let d = &mut self.drafter_switch;
+        let beside = if own {
+            d.own_chats.unwrap_or_else(own_block_chats)
+        } else {
+            1
+        };
+        let crowded = self.sched.chats_in_flight() > beside;
         match d.off {
             None if l.switchable && l.draft.is_some() && d.hold_by.is_none() => {
                 if (pressed || crowded) && now >= d.retry_at {
@@ -16051,10 +16060,10 @@ mod tests {
             assert!(e.drafter_switch.hold_by.is_some(), "pressure");
         }
 
-        /// A third chat in flight takes the model's own MTP block off, as a second takes a
-        /// drafter file's.
+        /// By default four chats in flight keep the model's own MTP block: it goes only under
+        /// pressure.
         #[test]
-        fn a_third_chat_takes_the_models_own_mtp_block_off() {
+        fn a_crowd_keeps_the_models_own_mtp_block_until_pressure() {
             let draft = Some(Drafted::Mtp(0));
             let made = engine_chats(
                 CPU,
@@ -16071,6 +16080,42 @@ mod tests {
             std::fs::write(&e.opts.model, tiny::gguf_mtp(Arch::Qwen35Moe, 3)).unwrap();
             plain_reload(&mut e);
             e.auto = true;
+            e.loaded.as_mut().unwrap().switchable = true;
+            let on = |e: &Engine| e.loaded.as_ref().unwrap().draft.is_some();
+            let prompts = [vec![1, 2, 3], vec![6, 7], vec![9, 10, 11], vec![12, 13]];
+            let chats: Vec<_> = (prompts.into_iter())
+                .map(|p| h.submit(Request::new(p, 40)).unwrap())
+                .collect();
+            for _ in 0..4 {
+                assert!(e.turn().unwrap());
+            }
+            assert_eq!(e.sched.chats_in_flight(), 4);
+            assert!(on(&e) && e.drafter_switch.hold_by.is_none(), "four chats");
+            drive(&mut e, &chats);
+            assert!(on(&e) && e.drafter_switch.off.is_none(), "still on");
+        }
+
+        /// With `LARCH_OWN_BLOCK_CHATS=2`, a third chat in flight takes the model's own MTP block
+        /// off, as a second takes a drafter file's.
+        #[test]
+        fn a_third_chat_takes_the_models_own_mtp_block_off_when_it_stays_beside_two() {
+            let draft = Some(Drafted::Mtp(0));
+            let made = engine_chats(
+                CPU,
+                0,
+                Arch::Qwen35Moe,
+                0,
+                Box::new(PromptLookup),
+                0,
+                false,
+                draft,
+            );
+            let (mut e, h) = made.unwrap();
+            // A reload reads the file again (the custom load's went after it).
+            std::fs::write(&e.opts.model, tiny::gguf_mtp(Arch::Qwen35Moe, 3)).unwrap();
+            plain_reload(&mut e);
+            e.auto = true;
+            e.drafter_switch.own_chats = Some(2);
             e.loaded.as_mut().unwrap().switchable = true;
             let on = |e: &Engine| e.loaded.as_ref().unwrap().draft.is_some();
             assert!(on(&e), "the block");
