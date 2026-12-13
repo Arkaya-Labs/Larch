@@ -928,11 +928,11 @@ fn mtp_matches(reference: &Path, top_k: u32) {
     let mut c = dr.cache(&run.model, &run.s).unwrap();
     dr.observe(&run.model, &run.s, &mut c, n, 0..n as u32, &toks)
         .unwrap();
-    let one = dr
+    let (one, _) = dr
         .propose(&run.model, &run.s, &c, anchor, &toks, 1)
         .unwrap();
     let step1 = dr.last_logits(&run.s).unwrap();
-    let two = dr
+    let (two, _) = dr
         .propose(&run.model, &run.s, &c, anchor, &toks, 2)
         .unwrap();
     let step2 = dr.last_logits(&run.s).unwrap();
