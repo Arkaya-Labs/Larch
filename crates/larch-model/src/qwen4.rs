@@ -23,9 +23,11 @@
 //!   one stream or norm it, so they are off.
 
 use super::qsa_pages::Routed;
+use super::store::Reader;
 use super::*;
 use crate::gguf::Value;
 use std::fs::File;
+use std::sync::Arc;
 
 /// A hyper-connection mix's weights: its norm, f32 `[hc, d]` with 1 / hc folded in, at byte `norm` of
 /// [`Qwen4::buf`]; `down` `[rank (+ hc), hc d]`, whose last `hc` rows are the inject where `inject`;
@@ -39,10 +41,12 @@ pub(super) struct Mix {
 }
 
 /// The n-gram table's host side: the table in its part `file` from byte `at`, `row` bytes a row of
-/// `dtype`, never on the device; each step's rows read into `bytes` ([`gguf::read_rows`]) and go to
+/// `dtype`, never on the device; each step's rows read into `bytes` ([`read_table_rows`]) and go to
 /// `rows` on the device, `heads` rows a batch row.
 struct PleTable {
     file: File,
+    /// Positional readers that stay up between steps, for a step's few missing rows.
+    readers: RefCell<Reader>,
     at: u64,
     row: u64,
     dtype: DType,
@@ -106,8 +110,8 @@ fn gather_rows(
     row: usize,
     ids: &[u64],
     out: &mut [u8],
-    read: impl FnOnce(&[u64], &mut [u8]) -> std::io::Result<()>,
-) -> std::io::Result<()> {
+    read: impl FnOnce(&[u64], &mut [u8]) -> Result<(), KError>,
+) -> Result<(), KError> {
     let mut miss: Vec<u64> = (ids.iter().copied())
         .filter(|&id| cache.get(id).is_none())
         .collect();
@@ -127,6 +131,44 @@ fn gather_rows(
         cache.put(id, &got[k * row..(k + 1) * row]);
     }
     Ok(())
+}
+
+/// The most missing rows a step reads on the table's persistent readers ([`PleTable::readers`]),
+/// one read per row in flight: a decode or check step's few, which spent more starting threads than
+/// reading. More, a prompt chunk's, go to [`gguf::read_rows`], whose threads each read a run of rows
+/// without a queue hop per row.
+const PLE_POOL_ROWS: usize = 256;
+
+/// Rows `ids` of the table at byte `at` of `file`, `row` bytes each, into `out` in order: up to
+/// [`PLE_POOL_ROWS`] on `readers` (reading `file`'s bytes), more on [`gguf::read_rows`]. A read
+/// that fails or lies past the file's end fails the call (`InvalidArg`), as a short read would not.
+fn read_table_rows(
+    file: &File,
+    readers: &mut Reader,
+    at: u64,
+    row: u64,
+    ids: &[u64],
+    out: &mut [u8],
+) -> Result<(), KError> {
+    let len = usize::try_from(row).map_err(|_| KError::InvalidArg)?;
+    if len == 0 || out.len() != ids.len() * len {
+        return Err(KError::InvalidArg);
+    }
+    if ids.len() > PLE_POOL_ROWS {
+        return gguf::read_rows(file, at, row, ids, out).map_err(|_| KError::InvalidArg);
+    }
+    let pieces = (ids.iter())
+        .map(|&id| id.checked_mul(row).and_then(|o| o.checked_add(at)))
+        .map(|from| from.map(|from| (from, row)))
+        .collect::<Option<Vec<_>>>()
+        .ok_or(KError::InvalidArg)?;
+    readers.read(&pieces, |i, b| {
+        let dst = (out.get_mut(i * len..(i + 1) * len))
+            .filter(|d| d.len() == b.len())
+            .ok_or(KError::InvalidArg)?;
+        dst.copy_from_slice(b);
+        Ok(())
+    })
 }
 
 /// The n-gram table's layer: its projections, norms (f32 `[hc, d]`), the hash and the table.
@@ -846,6 +888,10 @@ impl Ple {
         // The table's own part of a split model: a tensor lies in one part.
         let (part, at) = (file.part(g.data_offset + t.offset)).ok_or(LoadError::Io)?;
         let part = part.try_clone().map_err(|_| LoadError::Io)?;
+        let pooled = part.try_clone().map_err(|_| LoadError::Io)?;
+        let read = move |at, buf: &mut [u8]| gguf::read_exact_at(&pooled, at, buf);
+        let readers = Reader::new(gguf::ROW_READERS, "larch-ple", Arc::new(read))
+            .map_err(|_| LoadError::Io)?;
         let staged = row * (rows as u64) * n_heads as u64;
         let dalloc = |b: u64| Buffer::alloc(dev, b.max(1)).map_err(|e| fit_err(dev, b, e));
         Ok(Some(Ple {
@@ -865,6 +911,7 @@ impl Ple {
             dim,
             table: PleTable {
                 file: part,
+                readers: RefCell::new(readers),
                 at,
                 row,
                 dtype,
@@ -970,10 +1017,10 @@ impl Transformer {
                 // A file read that fails (a drive gone, a file cut short) fails the step, as a map's
                 // fault would have failed the process.
                 let mut cache = t.cache.borrow_mut();
+                let mut readers = t.readers.borrow_mut();
                 gather_rows(&mut cache, t.row as usize, &ids, bytes, |ids, out| {
-                    gguf::read_rows(&t.file, t.at, t.row, ids, out)
-                })
-                .map_err(|_| KError::InvalidArg)?;
+                    read_table_rows(&t.file, &mut readers, t.at, t.row, ids, out)
+                })?;
                 s.upload(&t.rows, 0, bytes)?;
             }
         }
@@ -1413,5 +1460,42 @@ mod tests {
         })
         .unwrap();
         assert_eq!(out, want);
+    }
+
+    /// The table's rows come back in order on its persistent readers and, past
+    /// [`PLE_POOL_ROWS`], on [`gguf::read_rows`]' threads; a row past the file's end fails the
+    /// read on either path, and the readers answer the next one.
+    #[test]
+    fn table_rows_read_in_order_on_both_paths() {
+        let (at, row, n) = (100u64, 72u64, 4096u64);
+        let file: Vec<u8> = (0..at + row * n).map(|i| (i * 7 + i / 251) as u8).collect();
+        let path = std::env::temp_dir().join(format!("larch-ple-rows-{}", std::process::id()));
+        std::fs::write(&path, &file).unwrap();
+        let f = File::open(&path).unwrap();
+        let g = f.try_clone().unwrap();
+        let read = move |at, buf: &mut [u8]| gguf::read_exact_at(&g, at, buf);
+        let mut readers = Reader::new(4, "larch-ple-test", Arc::new(read)).unwrap();
+        let want = |id: u64| &file[(at + id * row) as usize..(at + (id + 1) * row) as usize];
+        for count in [1, 16, PLE_POOL_ROWS, PLE_POOL_ROWS + 1, 3000] {
+            let ids: Vec<u64> = (0..count as u64).map(|i| (i * 2654435761) % n).collect();
+            let mut out = vec![0u8; count * row as usize];
+            read_table_rows(&f, &mut readers, at, row, &ids, &mut out).unwrap();
+            for (&id, got) in ids.iter().zip(out.chunks_exact(row as usize)) {
+                assert_eq!(got, want(id), "{count} rows, id {id}");
+            }
+        }
+        for count in [20, PLE_POOL_ROWS + 1] {
+            let mut ids = vec![0u64; count];
+            ids[17] = n;
+            let mut out = vec![0u8; count * row as usize];
+            let got = read_table_rows(&f, &mut readers, at, row, &ids, &mut out);
+            assert!(got.is_err(), "past the end, {count} rows");
+        }
+        let mut out = vec![0u8; row as usize];
+        read_table_rows(&f, &mut readers, at, row, &[3], &mut out).unwrap();
+        assert_eq!(out, want(3));
+        let mut short = vec![0u8; 2];
+        assert!(read_table_rows(&f, &mut readers, at, row, &[3], &mut short).is_err());
+        std::fs::remove_file(&path).unwrap();
     }
 }
