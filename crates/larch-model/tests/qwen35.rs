@@ -572,8 +572,9 @@ fn store_plan(resident: &[&[u32]]) -> ExpertPlan {
 /// fused and not: a prompt in chunks (whose picks outnumber the slots: the temporary area), decode
 /// steps (on the slots, a missing expert read from the file over the coldest one), two decode rows
 /// and a decode row beside a chunk, without read-ahead, with it (layer 1's guessed experts read
-/// during layer 0), and with the device check (the route on the device, which asks the answering
-/// thread for a missing expert). Each layer keeps 2 or 3 of its 4 experts. On the optimized CPU
+/// during layer 0, and a long chunk's layer 1 experts in the file), and with the device check (the
+/// route on the device, which asks the answering thread for a missing expert) beside a long
+/// chunk's read-ahead. Each layer keeps 2 or 3 of its 4 experts. On the optimized CPU
 /// device the decode steps are bit for bit too; its prompts are not, since its `mmvq_id_mixed` sums
 /// cold pairs in double (larch.h promises `mmvq_id`'s bytes on the reference and CUDA only).
 #[test]
@@ -586,7 +587,7 @@ fn the_expert_store_runs_as_the_whole_load() {
         {
             let dev = Device::open(ordinal).unwrap();
             let reference = ordinal == CPU;
-            let run = |plan: Option<&ExpertPlan>, ahead: bool, check: bool| {
+            let run = |plan: Option<&ExpertPlan>, ahead: bool, check: bool, chunk: bool| {
                 let s = Stream::new(&dev).unwrap();
                 let mut model = match plan {
                     Some(p) => Transformer::load_cached(&path, &dev, &s, ROWS, p),
@@ -595,6 +596,7 @@ fn the_expert_store_runs_as_the_whole_load() {
                 .unwrap();
                 model.set_fused(Some(fused));
                 model.set_store_ahead(ahead);
+                model.set_store_chunk_ahead(chunk);
                 model.set_store_check(&dev, check).unwrap();
                 let mut r = Run::on(s, model, &dev, 2);
                 let mut got = r.sequence(1, &tokens(8, 2), 0);
@@ -607,21 +609,32 @@ fn the_expert_store_runs_as_the_whole_load() {
                 r.model.step_status().unwrap();
                 (got, r.model.store_stats())
             };
-            let (want, none) = run(None, false, false);
+            let (want, none) = run(None, false, false, false);
             assert_eq!(none, None);
             let kept: [&[&[u32]]; 2] = [&[&[0, 1], &[3, 2]], &[&[2, 0, 1], &[1, 3, 0]]];
-            let modes = [(false, false), (true, false), (false, true)];
-            for (resident, (ahead, check)) in kept.into_iter().flat_map(|r| modes.map(|m| (r, m))) {
-                let (got, stats) = run(Some(&store_plan(resident)), ahead, check);
+            let modes = [
+                (false, false, false),
+                (true, false, true),
+                (false, true, true),
+            ];
+            for (resident, (ahead, check, chunk)) in
+                kept.into_iter().flat_map(|r| modes.map(|m| (r, m)))
+            {
+                let (got, stats) = run(Some(&store_plan(resident)), ahead, check, chunk);
                 let what = format!(
                     "{arch:?} on {ordinal}, fused {fused}, {resident:?} kept, read-ahead {ahead}, \
-                     device check {check}"
+                     device check {check}, long chunks' read-ahead {chunk}"
                 );
                 same(&got, &want, &what);
                 let st = stats.expect("a store");
                 let all = st.misses > 0 && st.hits > 0 && (st.temp_reads > 0 || !reference);
                 assert!(all, "{what}: the steps miss nothing ({st:?})");
                 assert_eq!(st.ahead_reads > 0, ahead, "{what}: {st:?}");
+                // The reference's prompt runs in long chunks (7 rows of 2 picks: 14 of 4 experts),
+                // whose layer 0 reads layer 1's experts in the file ahead, and layer 1 picks some.
+                let long = chunk && reference;
+                assert_eq!(st.chunk_ahead > 0, long, "{what}: {st:?}");
+                assert_eq!(st.chunk_ahead_used > 0, long, "{what}: {st:?}");
                 // The check asks only for missing experts, each ask reading at least one.
                 assert_eq!(st.asks > 0, check, "{what}: {st:?}");
                 assert!(st.asks <= st.reads, "{what}: {st:?}");
