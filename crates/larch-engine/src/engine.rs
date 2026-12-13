@@ -2464,6 +2464,38 @@ fn hybrid_slots_cap(asked: Option<&str>) -> u32 {
 /// [`hybrid_slots`]' cap unless LARCH_HYBRID_SLOTS moves it.
 const HYBRID_SLOTS: u32 = 8;
 
+/// The state slots a live grow aims for ([`Engine::grow_seats`]): `want`, held to the `fed` slots
+/// the pool feeds at a seat's price ([`crate::fit::fed_slots`], [`crate::fit::METAL_SEAT_TOKENS`]
+/// each) unless the requests in flight fit its `total` blocks whole (`whole`: every running and
+/// waiting prompt with its reply to `max_tokens`, and the parked sessions' blocks) and `demand` is
+/// on. The seat price keeps agents' long histories from queueing on the pool; chats that fit it
+/// whole cannot. Qwen 4 (m18) on the 24 GB M5 priced a seat at 16,384 tokens, so its 5,730 blocks
+/// fed 5 state slots: steps decoded at most 5 chats and 3 of 8 chats waited (13 Dec).
+fn grow_target(want: u32, fed: u32, whole: usize, total: usize, demand: bool) -> u32 {
+    match demand && whole <= total {
+        true => want,
+        false => want.min(fed),
+    }
+}
+
+/// Whether [`grow_target`] grows past the fed slots for chats that fit the pool whole:
+/// LARCH_SEAT_DEMAND=0 holds a grow to the seat price alone, as before (read once a process).
+fn seat_demand() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARCH_SEAT_DEMAND").as_deref() != Ok("0"))
+}
+
+/// LARCH_FIT_DIAGNOSTICS=1: one live grow's numbers on stderr (`larch_state_grow,...`): the state
+/// slots before and after it, the slots it aimed for ([`grow_target`]), the slots the pool feeds at
+/// a seat's price, and the blocks the requests in flight come to whole against the pool's.
+fn grow_mark(slots: u32, grown: u32, want: u32, fed: u32, whole: usize, total: usize) {
+    if std::env::var("LARCH_FIT_DIAGNOSTICS").is_ok_and(|v| v == "1") {
+        eprintln!(
+            "larch_state_grow,slots={slots},grown={grown},want={want},fed={fed},whole={whole},total={total}"
+        );
+    }
+}
+
 /// The most LARCH_HYBRID_SLOTS takes: a step's GDN record holds 8 checks of up to 8 rows and 32
 /// other rows ([`larch_model::Transformer::CHECK_SLOTS`]), so 40 seats (8 checking, 32 decoding).
 const HYBRID_SLOTS_MAX: u32 = 40;
@@ -5717,14 +5749,19 @@ impl Engine {
         {
             return Ok(());
         }
-        // Past the slots its pool feeds, a grown slot only queues the chats on KV instead.
+        // Past the slots its pool feeds at a seat's price, a grown slot only queues the chats on KV
+        // instead, unless the chats in flight fit the pool whole ([`grow_target`]).
         let backend = self.s.device().props()?.backend;
-        let want = want.min(crate::fit::fed_slots(
+        let total = self.sched.blocks.total();
+        let fed = crate::fit::fed_slots(
             backend,
-            self.sched.blocks.total() as u64,
+            total as u64,
             self.cfg.values[knob_id::MAX_CONTEXT as usize] as u32,
-        ));
+        );
+        let whole = (self.sched.whole_demand_blocks()).saturating_add(self.sched.parked_blocks());
+        let want = grow_target(want, fed, whole, total, seat_demand());
         if slots >= want {
+            grow_mark(slots, slots, want, fed, whole, total);
             self.grow_at = self.step + GROW_RETRY_STEPS;
             return Ok(());
         }
@@ -5742,6 +5779,7 @@ impl Engine {
             Err(KError::Oom) => slots,
             r => r?,
         };
+        grow_mark(slots, grown, want, fed, whole, total);
         if grown > slots {
             // Captures froze the old state's addresses and slot count.
             loaded.graphs.clear();
@@ -12914,6 +12952,22 @@ mod tests {
         assert_eq!(super::hybrid_slots(16), 12);
         serves_past_its_state_slots("twelve");
         super::FAKE_HYBRID_SLOTS.set(None);
+    }
+
+    /// A live grow passes the slots the pool feeds at a seat's price only while every request in
+    /// flight fits the pool whole, never past what it wants, and with LARCH_SEAT_DEMAND=0 (`demand`
+    /// off) never past the fed slots.
+    #[test]
+    fn a_grow_passes_the_fed_slots_only_where_the_chats_fit_the_pool_whole() {
+        // m18 on the 24 GB M5: 5,730 blocks fed 5 seats; 8 chats in 3,500 blocks take all 8.
+        assert_eq!(super::grow_target(8, 5, 3_500, 5_730, true), 8);
+        assert_eq!(super::grow_target(8, 5, 5_730, 5_730, true), 8);
+        assert_eq!(super::grow_target(8, 5, 5_731, 5_730, true), 5);
+        assert_eq!(super::grow_target(8, 5, usize::MAX, 5_730, true), 5);
+        assert_eq!(super::grow_target(8, 5, 3_500, 5_730, false), 5);
+        // Below the fed slots the cap rules either way.
+        assert_eq!(super::grow_target(4, 5, 9_000, 5_730, true), 4);
+        assert_eq!(super::grow_target(4, 5, 3_500, 5_730, false), 4);
     }
 
     /// A tiny hybrid at `max_batch_seqs` 16 holds [`super::hybrid_slots`]' slots, runs at most that

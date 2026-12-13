@@ -2534,6 +2534,17 @@ impl Scheduler {
             .sum()
     }
 
+    /// [`Self::demand_blocks`] with each reply whole: every running and waiting request's prompt
+    /// and its `max_tokens` of answer, the most of the pool the chats in flight can come to take.
+    pub(crate) fn whole_demand_blocks(&self) -> usize {
+        (self.running.iter().chain(&self.waiting))
+            .map(|id| {
+                let r = &self.reqs[id];
+                blocks_for(r.prompt_len.saturating_add(r.max_tokens as usize))
+            })
+            .fold(0, usize::saturating_add)
+    }
+
     /// The foreground requests running or waiting: the chats a person waits on now, without
     /// background work (a title, a document's read).
     pub(crate) fn chats_in_flight(&self) -> usize {
@@ -6233,6 +6244,32 @@ mod tests {
             kv_preempt_watermark: watermark,
             logit_rows: 64,
         }
+    }
+
+    /// The whole demand counts each request's prompt with its whole reply, running and waiting
+    /// alike, where the demand so far counts what each holds now; a reply of `u32::MAX` tokens
+    /// saturates instead of wrapping.
+    #[test]
+    fn whole_demand_counts_each_reply_to_max_tokens() {
+        let mut s = Scheduler::new(64);
+        let limits = lim(Policy::DecodeFirst, 1, 512, 0.95);
+        let (mut held, mut t) = (Vec::new(), 0);
+        // 40 prompt tokens with 24 to answer: 3 blocks now, 4 whole; one runs, one waits.
+        for id in [1, 2] {
+            let (r, rx, cancel) = req(id, (1..=40).collect(), 24, 0);
+            held.push((rx, cancel));
+            s.admit(r);
+        }
+        step(&mut s, &limits, &[90], &mut t);
+        assert_eq!((s.n_running(), s.n_waiting()), (1, 1));
+        assert_eq!((s.demand_blocks(), s.whole_demand_blocks()), (6, 8));
+        let (r, rx, cancel) = req(3, (1..=40).collect(), u32::MAX, 0);
+        held.push((rx, cancel));
+        s.admit(r);
+        assert!(
+            s.whole_demand_blocks() > 64,
+            "a reply without a bound never fits"
+        );
     }
 
     #[test]
