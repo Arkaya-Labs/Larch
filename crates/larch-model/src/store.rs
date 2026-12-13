@@ -37,7 +37,7 @@ use larch_records::LoadError;
 
 use super::{Experts, Ffn, Transformer, W, backend, host_tag, route_of, routed};
 use crate::gguf::{self, Gguf, ModelFile, code};
-use crate::{Histogram, MoeCfg};
+use crate::{Histogram, MoeCfg, planes};
 
 /// Where the store's expert views start ([`W::off`]): past any file offset, so
 /// [`Transformer::t`] finds the store buffer by the offset alone.
@@ -78,12 +78,13 @@ pub(super) const SPIN_FOR: Duration = Duration::from_secs(1);
 
 /// One projection (gate, up or down) of a store layer: where its slots start in the store buffer,
 /// one expert's bytes and their dtype and matrix shape (`[N, k]`), and expert 0's offset in the
-/// file.
+/// file. `dtype` is the slots' (planes under [`Layout::plan`]'s `to_planes`), `native` the file's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Region {
     at: u64,
     slice: u64,
     dtype: DType,
+    native: DType,
     nk: [i64; 2],
     file: u64,
 }
@@ -115,16 +116,45 @@ pub(super) struct Layout {
     bytes: u64,
 }
 
+/// One projection's experts in the file as the store's reads repack them into planes: the file
+/// bytes [start, end), one expert's bytes, and the tile layout [`planes::repack`] takes.
+#[derive(Clone, Copy, Debug)]
+struct Repack {
+    start: u64,
+    end: u64,
+    slice: u64,
+    span: planes::Span,
+}
+
+/// Repacks a read of `at` into `buf` if it is one of `packs`' experts: every store read is one
+/// whole expert slice ([`file_pieces`]), so a read that only meets a projection's bytes is an
+/// error, never a half-converted slot.
+fn repack_read(packs: &[Repack], at: u64, buf: &mut [u8]) -> std::io::Result<()> {
+    let Some(p) = packs.iter().find(|p| (p.start..p.end).contains(&at)) else {
+        return Ok(());
+    };
+    if !(at - p.start).is_multiple_of(p.slice) || buf.len() as u64 != p.slice {
+        return Err(std::io::Error::other(
+            "expert store read off an expert slice",
+        ));
+    }
+    planes::repack(&p.span, buf).map_err(|e| std::io::Error::other(format!("planes repack: {e:?}")))
+}
+
 impl Layout {
     /// The layout of `resident` (per layer, the experts kept in memory, each once and in range; a
     /// store layer lists fewer than all) over `g`'s expert tensors, checked as the load checks
     /// them: gate and up `[experts, ffn, d]`, down `[experts, d, ffn]`, quantized. A store layer
-    /// keeps at least `used` experts, so a one-row step fits its slots.
+    /// keeps at least `used` experts, so a one-row step fits its slots. With `to_planes`
+    /// (LARCH_STORE_PLANES, Metal only) its slots hold the experts as planes ([`planes::planes`]),
+    /// which the store's reads repack ([`Store::fill`]), if every store projection has a planes
+    /// format and whole 64-row tiles; else they stay native, said once on stderr.
     pub(super) fn plan(
         g: &Gguf,
         resident: &[Option<Vec<u32>>],
         m: MoeCfg,
         d: i64,
+        to_planes: bool,
     ) -> Result<Layout, LoadError> {
         let (e, ef) = (i64::from(m.experts), i64::from(m.ffn));
         let mut at = 0u64;
@@ -158,6 +188,7 @@ impl Layout {
                     at,
                     slice,
                     dtype,
+                    native: dtype,
                     nk: [shapes[p][1], shapes[p][2]],
                     file,
                 });
@@ -168,6 +199,23 @@ impl Layout {
                 regions.map(|r| r.expect("gate, up and down")),
                 r.clone(),
             )));
+        }
+        if to_planes {
+            let tile = planes::TILE_ROWS as i64;
+            let all = (layers.iter().flatten()).all(|(rs, _)| {
+                rs.iter()
+                    .all(|r| planes::planes(r.native).is_some() && r.nk[0] % tile == 0)
+            });
+            match all {
+                true => {
+                    for (rs, _) in layers.iter_mut().flatten() {
+                        for r in rs.iter_mut() {
+                            r.dtype = planes::planes(r.native).expect("checked above");
+                        }
+                    }
+                }
+                false => planes::native("store_format"),
+            }
         }
         let mut temp = [0u64; 3];
         for (p, t) in temp.iter_mut().enumerate() {
@@ -192,6 +240,27 @@ impl Layout {
     pub(super) fn views(&self, i: usize, experts: u32) -> Option<[W; 3]> {
         let (rs, _) = self.layers.get(i)?.as_ref()?;
         Some(rs.map(|r| r.w(r.at, u64::from(experts))))
+    }
+
+    /// The repacks of every store projection whose slots hold planes (none for a native store).
+    fn repacks(&self, experts: u32) -> Vec<Repack> {
+        let e = u64::from(experts);
+        (self.layers.iter().flatten())
+            .flat_map(|(rs, _)| rs.iter())
+            .filter(|r| r.dtype != r.native)
+            .map(|r| Repack {
+                start: r.file,
+                end: r.file + e * r.slice,
+                slice: r.slice,
+                span: planes::Span {
+                    off: r.file,
+                    bytes: e * r.slice,
+                    tile: r.slice / r.nk[0] as u64 * planes::TILE_ROWS,
+                    native: r.native,
+                    k: r.nk[1] as u64,
+                },
+            })
+            .collect()
     }
 
     /// The file bytes (start, end) of every store layer's expert tensors.
@@ -398,7 +467,13 @@ impl Store {
         if let Err(e) = file.skip_page_cache() {
             eprintln!("larch: the expert store's reads go through the page cache ({e})");
         }
-        let read = move |at, buf: &mut [u8]| file.read_exact_at_shared(at, buf);
+        // A planes store repacks each expert as its read lands, on the reader thread, so every
+        // write into the slots, the temporary area and a check's staging holds planes.
+        let packs = layout.repacks(m.experts);
+        let read = move |at, buf: &mut [u8]| {
+            file.read_exact_at_shared(at, buf)?;
+            repack_read(&packs, at, buf)
+        };
         let mut reader =
             Reader::new(READERS, "larch-store", Arc::new(read)).map_err(|_| LoadError::Io)?;
         let layers: Vec<Option<StoreLayer>> = (layout.layers.into_iter())
@@ -1699,10 +1774,43 @@ mod tests {
             at: 0,
             slice: 34,
             dtype: DType::Q8_0,
+            native: DType::Q8_0,
             nk: [1, 32],
             file: 0,
         };
         StoreLayer::new([r; 3], resident, experts)
+    }
+
+    /// A planes store's read of a whole expert lands as `planes::repack` writes it, a read outside
+    /// every repack lands as read, and a read that only meets an expert is refused.
+    #[test]
+    fn reads_repack_whole_experts() {
+        let tile = 64 * 34u64;
+        let span = planes::Span {
+            off: 1000,
+            bytes: 2 * tile,
+            tile,
+            native: DType::Q8_0,
+            k: 32,
+        };
+        let packs = [Repack {
+            start: 1000,
+            end: 1000 + 2 * tile,
+            slice: tile,
+            span,
+        }];
+        let native: Vec<u8> = (0..tile).map(|i| (i * 7 % 251) as u8).collect();
+        let mut want = native.clone();
+        planes::repack(&span, &mut want).unwrap();
+        assert_ne!(want, native);
+        let mut got = native.clone();
+        repack_read(&packs, 1000 + tile, &mut got).unwrap();
+        assert_eq!(got, want);
+        let mut other = native.clone();
+        repack_read(&packs, 1000 + 2 * tile, &mut other).unwrap();
+        assert_eq!(other, native);
+        assert!(repack_read(&packs, 1001, &mut native.clone()).is_err());
+        assert!(repack_read(&packs, 1000, &mut native[..34].to_vec()).is_err());
     }
 
     /// A prompt step may queue a layer's calls before the device runs the first, so an ask of any

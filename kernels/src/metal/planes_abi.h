@@ -142,6 +142,11 @@ struct pl_moe_args {
   // row sh_tiles + t, so a grid that ends at the routed tiles' count (pl_moe_grids) still holds them; 0: past `tiles`.
   pl_u32 sh_tiles, sh_rows, sh_fmt, sh_first;
   pl_u64 sh_plane1, sh_meta, sh_up_plane1, sh_up_meta, sh_out_rs, sh_out_at;
+  // The SSD expert store's mixed places (backend.mm mmvq_id_mixed, LARCH_STORE_PLANES): a routed tile of expert
+  // split or later reads its weights `cold` bytes further into w (pl_cold), where the store's temporary area holds
+  // the cold experts from place split on; cold 0 (every other call) reads every expert at expert * n rows.
+  pl_u64 cold;
+  pl_u32 split, cold_pad;
 };
 
 // The native-GGUF expert passes (planes_staged.metal vv_nat_moe_*) take pl_moe_args with plane1 = the gate (or down)
