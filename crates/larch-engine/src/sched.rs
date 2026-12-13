@@ -18,7 +18,7 @@ use rand_chacha::rand_core::{RngCore, SeedableRng};
 use crate::board::{Board, Proposal, path_tokens};
 use crate::grammar::Live;
 use crate::guess::{
-    Budget, Costs, Drafter, EXPLORE, Hits, PROBE_TOP, Row, chained, cut_tree, expected,
+    Budget, Costs, Drafter, Drafts, EXPLORE, Hits, PROBE_TOP, Row, chained, cut_tree, expected,
     tree_labels, tree_order,
 };
 use crate::lifecycle::Completion;
@@ -1339,7 +1339,8 @@ pub(crate) struct StepPlan {
     probe: Option<u64>,
     /// Time the drafter took, which runs before the step and outside its GPU time.
     pub(crate) draft_ns: u64,
-    /// Sequences the load's draft model drafted for ([`Scheduler::propose`]).
+    /// The load's draft model's passes ([`Scheduler::propose`]): one for each sequence it drafted
+    /// for, or for a chained drafter one for each guess it was asked ([`Drafter::pass_per_guess`]).
     pub(crate) drafts: usize,
 }
 
@@ -4497,7 +4498,9 @@ impl Scheduler {
                     self.draft.clear();
                 }
             }
-            plan.drafts += usize::from(self.draft.is_empty());
+            // A chained drafter runs a pass for each guess asked.
+            let passes = if d.pass_per_guess() { want } else { 1 };
+            plan.drafts += passes * usize::from(self.draft.is_empty());
             // A scoring drafter is asked for all `max`: its confidences trim them after.
             let scored = self.draft.is_empty()
                 && by_confidence()
@@ -4643,6 +4646,11 @@ impl Scheduler {
             return;
         }
         // Before the drafts: the guesses each sequence asks for, none where it should not draft.
+        let drafts = match d.as_deref() {
+            None => Drafts::Spent,
+            Some(d) if d.pass_per_guess() => Drafts::Guess,
+            Some(_) => Drafts::Sequence,
+        };
         let forced = forced_guesses();
         let want = if forced > 0 {
             let (mut rows, mut seqs) = (rows, seqs);
@@ -4663,11 +4671,7 @@ impl Scheduler {
                 });
                 guesses.extend(path);
             }
-            let budget = Budget {
-                rows,
-                seqs,
-                drafts: d.is_some(),
-            };
+            let budget = Budget { rows, seqs, drafts };
             let (n, g) = (plan.decoding, plan.guessed);
             (self.costs).buy(
                 n,
@@ -4699,7 +4703,7 @@ impl Scheduler {
                 let budget = Budget {
                     rows,
                     seqs: 1,
-                    drafts: d.is_some(),
+                    drafts,
                 };
                 let (g, gain) = (plan.guessed, plan.gain);
                 let k = (self.costs).buy(
@@ -4781,7 +4785,7 @@ impl Scheduler {
             let budget = Budget {
                 rows: rows - (guessed - plan.guessed),
                 seqs,
-                drafts: false,
+                drafts: Drafts::Spent,
             };
             let n = plan.decoding;
             let bought = (self.costs).buy(
@@ -10392,6 +10396,54 @@ mod tests {
             assert_eq!(got, (drafts, drafts, 4 * drafts), "{pass}");
             let price = s.tot.unguessed[Unguessed::Price as usize];
             assert_eq!(price, 1 - drafts as u64, "{pass}");
+        }
+    }
+
+    /// Proposes `max` guesses of the token [`token`] samples, one pass a guess as the MTP block's
+    /// chain does, and counts its passes.
+    struct Chain(usize);
+
+    impl Drafter for Chain {
+        fn propose(&mut self, _: u64, _: Namespace, _: &[u32], max: usize, out: &mut Vec<u32>) {
+            self.0 += max;
+            out.extend(std::iter::repeat_n(1, max));
+        }
+
+        fn pass_per_guess(&self) -> bool {
+            true
+        }
+    }
+
+    /// A pooled step prices a chained drafter's check at a pass a guess and a block drafter's at a
+    /// pass a sequence, and counts the passes its draft time records: where a pass costs more than
+    /// a guessed row, the chain checks fewer guesses than the block at the same acceptance, as
+    /// many where its guesses are sure.
+    #[test]
+    fn a_chained_drafters_guesses_each_pay_a_pass() {
+        // A plain step 10, each guessed row 1.5 more, each draft pass 2.
+        let costs = Costs::fixed(|_, g| 10.0 + 1.5 * g as f64).with_drafts(|n| 2.0 * n as f64);
+        for (a, chain, block) in [(0.6, 1, 2), (0.9, 4, 4)] {
+            for chained in [true, false] {
+                let mut s = Scheduler::new(256);
+                (s.guess_max, s.drafter, s.pool_guesses) = (4, Box::new(GuessRight), true);
+                s.costs = costs.clone();
+                let limits = lim(Policy::DecodeFirst, 8, 64, 0.95);
+                let (r, _rx, _) = req(1, vec![5; 3], 100, 0);
+                s.admit(r);
+                let plan = s.schedule(&limits, 1);
+                complete_right(&mut s, &plan, 1);
+                s.reqs.get_mut(&1).unwrap().hits = Hits::from_prior(a);
+                let (mut c, mut b) = (Chain(0), Counted(0));
+                let d: &mut dyn Drafter = if chained { &mut c } else { &mut b };
+                let plan = s.schedule_with(&limits, 2, Some(d));
+                let (k, passes) = match chained {
+                    true => (chain, chain),
+                    false => (block, 1),
+                };
+                let ran = if chained { c.0 } else { b.0 };
+                assert_eq!((plan.guessed, plan.drafts), (k, passes), "{a} {chained}");
+                assert_eq!(ran, if chained { k } else { 1 }, "{a} {chained}");
+            }
         }
     }
 

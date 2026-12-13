@@ -85,6 +85,13 @@ pub trait Drafter {
         false
     }
 
+    /// Whether each guess it proposes takes a pass of its own, one after another (the MTP block's
+    /// chain), so a check's draft costs a pass a guess; false where one pass makes every guess of a
+    /// sequence (a DFlash block) or no draft model runs.
+    fn pass_per_guess(&self) -> bool {
+        false
+    }
+
     /// Request `id`, which may have proposed under `ns`, ended having generated `output`.
     fn ended(&mut self, _id: u64, _ns: Namespace, _output: &[u32]) {}
 }
@@ -916,6 +923,10 @@ impl Drafter for DraftStep<'_> {
         self.guesses(id, tokens, max, out, &mut Vec::new());
     }
 
+    fn pass_per_guess(&self) -> bool {
+        matches!(self.draft.kind, Kind::Mtp { .. })
+    }
+
     fn propose_scored(
         &mut self,
         id: u64,
@@ -1144,9 +1155,24 @@ pub(crate) struct Budget {
     pub(crate) rows: usize,
     /// Sequences that check.
     pub(crate) seqs: usize,
-    /// Whether each sequence that checks pays a pass of the draft model: before the drafts, with
-    /// one loaded; after them their time is spent.
-    pub(crate) drafts: bool,
+    /// What the draft model's passes add to a check's price: before the drafts, with one loaded;
+    /// after them their time is spent.
+    pub(crate) drafts: Drafts,
+}
+
+/// The draft model's passes a check pays for ([`Budget::drafts`], [`Costs::draft_ns`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Drafts {
+    /// None: no draft model, or its passes already ran.
+    Spent,
+    /// A pass for each sequence that checks, whatever its guesses (a DFlash block).
+    Sequence,
+    /// A pass for each guess ([`Drafter::pass_per_guess`], the MTP block's chain): on 13 Dec (24 GB M5,
+    /// m18, 1 chat) the automatic MTP plan priced its sequence's pass at the mean of its recent
+    /// chains of up to 7 guesses, so a one-guess check looked dearer than plain decoding and 552
+    /// of 1,332 decode steps checked none (37.43 tok/s, where hand-set checks of at most 2 guesses
+    /// ran 41.0 and 41.4).
+    Guess,
 }
 
 fn bucket(n: usize) -> usize {
@@ -1288,8 +1314,9 @@ pub(crate) struct Costs {
     g: [[f64; BUCKETS]; BUCKETS],
     /// Prices guessed rows along the measured buckets' line ([`cost_slope`]).
     pub(crate) slope: bool,
-    /// The draft model's passes before a step, by the sequences it drafted for: (mean ns,
-    /// samples). Only [`Costs::buy`] prices them; [`Costs::pick`]'s check buckets hold them.
+    /// The draft model's passes before a step, by their count (a pass for each sequence it
+    /// drafted for, or for each guess of a chained drafter, [`Drafts`]): (mean ns, samples). Only
+    /// [`Costs::buy`] prices them; [`Costs::pick`]'s check buckets hold them.
     d: [(f64, u32); BUCKETS],
     /// The host's part of a step that prices checks (LARCH_PRICE_HOST, the engine's
     /// `price_host`): its planning, preparation and reading of results, outside the device's time
@@ -1330,17 +1357,17 @@ impl Costs {
         self.g[b][c] += (guessed as f64 - self.g[b][c]) * w;
     }
 
-    /// Records the draft model's passes for `seqs` sequences before a step, which took `ns`; 0
-    /// sequences or ns is no measurement.
-    pub(crate) fn record_draft(&mut self, seqs: usize, ns: u64) {
+    /// Records the draft model's `passes` before a step ([`Costs::d`]), which took `ns`; 0
+    /// passes or ns is no measurement.
+    pub(crate) fn record_draft(&mut self, passes: usize, ns: u64) {
         #[cfg(test)]
         if self.frozen {
             return;
         }
-        if seqs == 0 || ns == 0 {
+        if passes == 0 || ns == 0 {
             return;
         }
-        let (mean, n) = &mut self.d[bucket(seqs)];
+        let (mean, n) = &mut self.d[bucket(passes)];
         *n = n.saturating_add(1);
         *mean += (ns as f64 - *mean) * (1.0 / f64::from(*n)).max(COST_WEIGHT);
     }
@@ -1364,14 +1391,14 @@ impl Costs {
         }
     }
 
-    /// The draft model's passes for `seqs` sequences: their bucket's measured ns, else the
-    /// largest measured smaller bucket's scaled to `seqs` (a pass a sequence, as without a
-    /// batched draft), else 0: unmeasured, so the drafts run and measure it.
-    pub(crate) fn draft_ns(&self, seqs: usize) -> f64 {
-        if seqs == 0 {
+    /// The draft model's `passes` ([`Costs::d`]): their bucket's measured ns, else the largest
+    /// measured smaller bucket's scaled to `passes` (as without a batched draft), else 0:
+    /// unmeasured, so the drafts run and measure it.
+    pub(crate) fn draft_ns(&self, passes: usize) -> f64 {
+        if passes == 0 {
             return 0.0;
         }
-        let b = bucket(seqs);
+        let b = bucket(passes);
         if self.d[b].1 >= MIN_SAMPLES {
             return self.d[b].0;
         }
@@ -1379,7 +1406,7 @@ impl Costs {
         (1..b)
             .rev()
             .find(|&x| self.d[x].1 >= MIN_SAMPLES)
-            .map_or(0.0, |x| self.d[x].0 * seqs as f64 / top(x))
+            .map_or(0.0, |x| self.d[x].0 * passes as f64 / top(x))
     }
 
     /// The guessed rows each of `seqs` sequences checks in a step of `decode` decoding sequences
@@ -1387,8 +1414,8 @@ impl Costs {
     /// sequence: one pool for every sequence's `rows`, taken best path chance first (a sequence's
     /// guesses in order, the shallower on a tie), the prefix whose step emits the most expected
     /// tokens per measured ns, the shorter on a tie. Each sequence that checks pays the draft
-    /// model's pass where `budget.drafts` says so ([`Costs::draft_ns`]), so no check is planned
-    /// whose rows are worth less than its drafts. Within `budget`, and beside another decoding
+    /// model's pass, or each guess its own pass, as `budget.drafts` says ([`Costs::draft_ns`]), so
+    /// no check is planned whose rows are worth less than its drafts. Within `budget`, and beside another decoding
     /// sequence within [`STEP_CAP`] times a plain step's time: a check slows every row of its
     /// step. None when the step without them is unmeasured. Exploring, the longest prefix whose
     /// bucket is unmeasured, if any, so every bucket gets measured.
@@ -1456,8 +1483,9 @@ impl Costs {
                     break;
                 }
                 let drafts = match budget.drafts {
-                    true => self.draft_ns(checking),
-                    false => 0.0,
+                    Drafts::Spent => 0.0,
+                    Drafts::Sequence => self.draft_ns(checking),
+                    Drafts::Guess => self.draft_ns(i + 1),
                 };
                 let per_ns = tokens / (ns + drafts);
                 if per_ns > best.1 {
@@ -1582,8 +1610,8 @@ impl Costs {
         best.0
     }
 
-    /// This table with the draft model's passes for n sequences at `ns(n)`, at each bucket's
-    /// largest count (tests).
+    /// This table with the draft model's n passes at `ns(n)`, at each bucket's largest count
+    /// (tests).
     #[cfg(test)]
     pub(crate) fn with_drafts(mut self, ns: impl Fn(usize) -> f64) -> Costs {
         for (b, cell) in self.d.iter_mut().enumerate().skip(1) {
@@ -1839,7 +1867,7 @@ mod tests {
     const ALL: Budget = Budget {
         rows: 16,
         seqs: 16,
-        drafts: false,
+        drafts: Drafts::Spent,
     };
 
     /// One sequence's pool, no draft to price, is [`Costs::pick`]'s check, exploring or not.
@@ -1884,7 +1912,7 @@ mod tests {
     fn a_draft_pays_for_itself() {
         let cuda = Costs::fixed(|d, g| 1.0 + 0.25 * (d + g) as f64);
         let drafts = Budget {
-            drafts: true,
+            drafts: Drafts::Sequence,
             ..ALL
         };
         let buy = |c: &Costs, budget| c.buy(1, 0, 0.0, &mut chains(&[0.95], 8), 1, budget, false);
@@ -1948,7 +1976,7 @@ mod tests {
         let rows = Budget {
             rows: 56,
             seqs: 8,
-            drafts: false,
+            drafts: Drafts::Spent,
         };
         let buy = |c: &Costs| -> usize {
             let k = c.buy(8, 0, 0.0, &mut chains(&[0.6; 8], 7), 8, rows, false);
