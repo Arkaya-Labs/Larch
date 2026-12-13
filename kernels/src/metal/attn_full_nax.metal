@@ -37,23 +37,26 @@ instantiate_kernel("vv_attn_full_nax64", attention_nax, half, 64, 32, 64, 64, 4,
 #define NAX_XCHG 512  // the score exchange's floats a simdgroup: its 16 x 32 scores, 8 a lane
 
 // q8_0 pages read in place (Q8, vv_attn_paged_nax*_q8): a 16 x 16 fragment of K or V whose row r (a slot, r < lim)
-// starts at value v0 + r * ld of the layer's pages, each of this thread's values decoded as vv_kv_decode_q8 decodes
-// it (q * d rounded to f16), so the tiles meet the same f16 values the decoded layer would give them, with no f16
-// copy of the pool. A thread's 4 values (BaseNAXFrag's 2 rows x 4 columns) sit in one 32-value q8_0 block, since
-// v0, ld and the column are multiples of 4: one f16 scale and one packed_char4 a row.
+// starts at value off0 + r * ld of one pool block's pages (blk: the block's first q8_0 block), each of this thread's
+// values decoded as vv_kv_decode_q8 decodes it (q * d rounded to f16), so the tiles meet the same f16 values the
+// decoded layer would give them, with no f16 copy of the pool. A thread's 4 values (BaseNAXFrag's 2 rows x 4
+// columns) sit in one 32-value q8_0 block, since off0, ld and the column are multiples of 4: one f16 scale and one
+// packed_char4 a row. Offsets within a block are 32-bit (a block's values: 16 slots x kv_heads x head_dim), so the
+// loop does no 64-bit multiply.
 template <typename Frag>
-METAL_FUNC void q8_frag(thread Frag& dst, const device uchar* pages, u64 v0, int ld, short lim) {
+METAL_FUNC void q8_frag(thread Frag& dst, const device uchar* blk, uint off0, uint ld, short lim) {
   const short2 sc = BaseNAXFrag::get_coord();
   STEEL_PRAGMA_UNROLL
   for (short i = 0; i < BaseNAXFrag::kElemRows; i++) {
     const short r = sc.y + i * BaseNAXFrag::kElemRowsJump;
     if (r < lim) {
-      const u64 v = v0 + u64(r) * u64(ld) + u64(sc.x);
-      const device uchar* b = pages + v / 32 * 34;
-      const float d = float(*(const device half*)b);
-      const packed_char4 c = *(const device packed_char4*)(b + 2 + v % 32);
+      const uint v = off0 + uint(r) * ld + uint(sc.x);
+      const device uchar* b = blk + (v >> 5) * 34;
+      const half d = *(const device half*)b;
+      const packed_char4 c = *(const device packed_char4*)(b + 2 + (v & 31));
       STEEL_PRAGMA_UNROLL
-      for (short j = 0; j < BaseNAXFrag::kElemCols; j++) dst[i * BaseNAXFrag::kElemCols + j] = half(float(c[j]) * d);
+      for (short j = 0; j < BaseNAXFrag::kElemCols; j++)
+        dst[i * BaseNAXFrag::kElemCols + j] = half(float(c[j]) * float(d));
     } else {
       STEEL_PRAGMA_UNROLL
       for (short j = 0; j < BaseNAXFrag::kElemCols; j++) dst[i * BaseNAXFrag::kElemCols + j] = half(0);
@@ -122,20 +125,25 @@ METAL_FUNC void paged_nax(const device uchar* q, const device uchar* kp, const d
   const int kb_lim = (kend + BK - 1) / BK, kb_min_causal = pos0 / BK;
   for (int kb = 0; kb < kb_lim; kb++) {
     // The step's two pool blocks and their live slots; a block wholly past kend is never read (0 rows).
-    // Q8: kvo is the block's first value (of this d group) in the layer's q8_0 pages.
+    // Q8: qb is the pool block's offset in the layer's q8_0 pages (bytes), qoff this d group's first value in it.
     const device half* kblk[TK];
     const device half* vblk[TK];
-    u64 kvo[TK];
+    u64 qb[TK];
     short nk[TK];
     STEEL_PRAGMA_UNROLL
     for (short ik = 0; ik < TK; ik++) {
       const int c0 = kb * BK + ik * kU;
       nk[ik] = short(clamp(kend - c0, 0, int(kU)));
-      const u64 base = nk[ik] > 0 ? (u64(uint(table[c0 / kU])) * kU * a.kv_heads + kvh) * a.hd : 0;
-      kvo[ik] = base + d_group * BDh;
-      kblk[ik] = (const device half*)kp + kvo[ik];
-      vblk[ik] = (const device half*)vp + kvo[ik];
+      const uint blk = nk[ik] > 0 ? uint(table[c0 / kU]) : 0;
+      if constexpr (Q8) {
+        qb[ik] = u64(blk) * (kU * a.kv_heads * a.hd / 32) * 34;
+      } else {
+        const u64 base = (u64(blk) * kU * a.kv_heads + kvh) * a.hd;
+        kblk[ik] = (const device half*)kp + base + d_group * BDh;
+        vblk[ik] = (const device half*)vp + base + d_group * BDh;
+      }
     }
+    const uint qoff = kvh * a.hd + uint(d_group * BDh);
 
     stile_t Stile;
     Stile.clear();
@@ -147,7 +155,7 @@ METAL_FUNC void paged_nax(const device uchar* q, const device uchar* kp, const d
         STEEL_PRAGMA_UNROLL
         for (short i = 0; i < 2; i++) {
           if constexpr (Q8)
-            q8_frag(Ktile.frag_at(i, 0), kp, kvo[ik + i] + id * kU, kv_ld, nk[ik + i]);
+            q8_frag(Ktile.frag_at(i, 0), kp + qb[ik + i], qoff + uint(id * kU), uint(kv_ld), nk[ik + i]);
           else if (nk[ik + i] == kU)
             frag_t::load(Ktile.frag_at(i, 0), kblk[ik + i] + id * kU, kv_ld, Int<1>{});
           else
@@ -227,8 +235,8 @@ METAL_FUNC void paged_nax(const device uchar* q, const device uchar* kp, const d
       for (short ik = 0; ik < TK; ik++) {
         NAXTile<half, 1, 2> Vtile;
         if constexpr (Q8) {
-          q8_frag(Vtile.frag_at(0, 0), vp, kvo[ik] + id * kU, kv_ld, nk[ik]);
-          q8_frag(Vtile.frag_at(0, 1), vp, kvo[ik] + (id + 1) * kU, kv_ld, nk[ik]);
+          q8_frag(Vtile.frag_at(0, 0), vp + qb[ik], qoff + uint(id * kU), uint(kv_ld), nk[ik]);
+          q8_frag(Vtile.frag_at(0, 1), vp + qb[ik], qoff + uint((id + 1) * kU), uint(kv_ld), nk[ik]);
         } else if (nk[ik] == kU)
           Vtile.load(vblk[ik] + id * kU, kv_ld);
         else
