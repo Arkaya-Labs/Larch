@@ -12314,6 +12314,28 @@ mod tests {
         assert_eq!(slots, 4, "the store's state slots");
     }
 
+    /// An automatic drafter plans a store's load as the store loads it: on the fake card a layer
+    /// short of seating 4 chats with every expert on the device, the store at half the experts
+    /// plans the load with the drafter and without it at no host layer (priced as whole layers,
+    /// they counted host layers the store's load never moves), and the load moves none.
+    #[test]
+    fn an_automatic_drafter_plans_the_stores_load() {
+        let short = short_card(0);
+        let dflash =
+            std::env::temp_dir().join(format!("larch-store-auto-{}.gguf", std::process::id()));
+        std::fs::write(&dflash, tiny::dflash_gguf(7)).unwrap();
+        crate::FAKE_STORE.set(Some(Some("0.5")));
+        let (loaded, _, n, l) =
+            fake_cuda_seats(short, |_, _| 1 << 30, None, Some(4), Some(dflash.clone()));
+        crate::FAKE_STORE.set(None);
+        std::fs::remove_file(&dflash).unwrap();
+        drop(loaded);
+        let a = l.auto.expect("planned");
+        assert_eq!(n, 0, "a host layer beside the store");
+        assert_eq!(a.without.host_layers, 0, "{a:?}");
+        assert!(a.with.is_some_and(|w| w.host_layers == 0), "{a:?}");
+    }
+
     /// A plain load that keeps whole layers (no profile; or a split that does not fit, from a
     /// profile beside the model) records nothing either: no file appears or changes beside the
     /// model, so the next load plans as this one did. Only `=1` and `=2` record whole layers.

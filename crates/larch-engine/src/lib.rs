@@ -1926,24 +1926,48 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
             t.set(was);
             ranked
         };
+        // The SSD expert store's share where the load takes one: asked for, or unset Qwen 4 on
+        // Metal's default ([`store_default`]) where whole layers at the terms in `t` cannot seat
+        // every chat.
+        let store_of = |swing: u64| {
+            store_ask.unwrap_or_else(|| {
+                let seats_all = || layers_for(cap.max(1), swing) == 0;
+                store_default(c.arch, before.backend, seats_all)
+            })
+        };
         // An automatic drafter: the whole-layer plans with it at each count of guessing chats
         // (its first attempt at no host layer, as the load below takes it) and without it,
-        // before any load ([`fit::plan_guessing`]). One that loads without it refuses, and the
-        // plain loader loads (`model_loader`).
+        // before any load ([`fit::plan_guessing`]), or the store's where the load takes the
+        // store. One that loads without it refuses, and the plain loader loads (`model_loader`).
         if plain_checks.is_some() {
             let top = t.get();
             let swing = load_check_need(before.backend, hybrid_moe, false, 0);
+            // Where the load at the terms in `t` takes the store, the expert bytes it leaves in the
+            // file. A store's load moves no layer and leaves those in the file, so its plans count
+            // neither, as its slots do below. Priced as whole layers (every expert on the device)
+            // Qwen 4 (m18) on the 24 GB M5 found a host layer for its MTP block that the store's
+            // load never moves, and never kept it (MT1, 13 Dec).
+            let stored = || match (moe, store_of(swing), forced) {
+                (Some(m), Some(share), None) => {
+                    let resident = store_resident(&routed_layers(&header, &c), m, share, None);
+                    Some(store_split(&header, &resident, m.experts).0)
+                }
+                _ => None,
+            };
             // What `x`'s plan leaves the chats, None where it does not fit; its KV blocks as the
             // fit after the load counts them, with what the load's stream takes besides the plan.
             let chats = |x: RowTerms| {
                 t.set(x);
-                let n = layers_for(floor, swing);
+                let (n, bytes) = match stored() {
+                    Some(left) => (0, x.bytes.saturating_sub(left)),
+                    None => (layers_for(floor, swing), x.bytes),
+                };
                 let slots = if c.arch.hybrid() {
-                    slots_for(n, swing)
+                    slots_with(n, swing, bytes)
                 } else {
                     0
                 };
-                let on_device = x.bytes.saturating_sub(experts[..n as usize].iter().sum());
+                let on_device = bytes.saturating_sub(experts[..n as usize].iter().sum());
                 let taken = on_device + reserve(slots) + load_growth(before.backend);
                 let free = before.vram_free.saturating_sub(taken);
                 let mapped = n == 0 || fit::host_layers_mapped(&before);
@@ -1974,6 +1998,10 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
             let at = |k: u32| {
                 let own = terms(rows, k as usize, true)?;
                 t.set(own);
+                // A store's load takes its own terms: it moves no layer.
+                if stored().is_some() {
+                    return Ok(own);
+                }
                 for (rows, seats) in ranked(swing, k)? {
                     if auto_seats && seats != k {
                         continue;
@@ -2061,14 +2089,9 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
         // the load as a whole-layer load's at no host layer. A hand-set host layer count wins.
         // Unset, Qwen 4 on Metal takes it where whole layers cannot seat every chat
         // ([`store_default`]), and a default store that does not load gives way to the loads below.
-        // ponytail: the plan before the load still prices every expert on the device, so the store
-        // frees memory for the pool and the drafter only after it; price the store's bytes there
-        // when the store becomes the default for a model that does not fit without it.
-        let store = store_ask.unwrap_or_else(|| {
-            let swing = load_check_need(before.backend, hybrid_moe, false, 0);
-            let seats_all = || layers_for(cap.max(1), swing) == 0;
-            store_default(c.arch, before.backend, seats_all)
-        });
+        // ponytail: the startup terms (rows, draft seats) are still priced as whole layers, every
+        // expert on the device; an automatic drafter's plan prices the store's load (`stored`).
+        let store = store_of(load_check_need(before.backend, hybrid_moe, false, 0));
         if let (Some(m), Some(share), None) = (moe, store, forced) {
             let attempt = || -> Result<Box<dyn Model>, LoadError> {
                 // The profile beside the model (or a shipped one), which the store also records
@@ -2077,25 +2100,10 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                     .map(|h| profile(h, router));
                 let counts = base.as_ref().filter(|h| plan_from(Some(h)).is_some());
                 let profiled = counts.is_some();
-                let routed: Vec<bool> = (0..c.n_layers)
-                    .map(|i| (header.tensor(&format!("blk.{i}.ffn_gate_exps.weight"))).is_some())
-                    .collect();
+                let routed = routed_layers(&header, &c);
                 let resident = store_resident(&routed, m, share, counts.map(|h| &h.counts[..]));
                 // The split layers' experts: those the store leaves in the file, and all of them.
-                let e = u64::from(m.experts);
-                let (mut left, mut split) = (0u64, 0u64);
-                for (i, r) in resident
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, r)| r.len() < e as usize)
-                {
-                    for p in ["gate", "up", "down"] {
-                        if let Some(t) = header.tensor(&format!("blk.{i}.ffn_{p}_exps.weight")) {
-                            left += t.bytes / e * (e - r.len() as u64);
-                            split += t.bytes;
-                        }
-                    }
-                }
+                let (left, split) = store_split(&header, &resident, m.experts);
                 let plan = ExpertPlan {
                     resident,
                     dynamic: false,
@@ -2525,6 +2533,30 @@ fn store_resident(routed: &[bool], m: MoeCfg, share: f64, counts: Option<&[u64]>
             order
         })
         .collect()
+}
+
+/// Whether each of the trunk's layers has routed experts: the layers a store may split.
+fn routed_layers(header: &Gguf, c: &ModelConfig) -> Vec<bool> {
+    (0..c.n_layers)
+        .map(|i| (header.tensor(&format!("blk.{i}.ffn_gate_exps.weight"))).is_some())
+        .collect()
+}
+
+/// The routed expert bytes of the layers a store splits, those whose `resident` list keeps fewer
+/// than a layer's `experts`: the ones it leaves in the file, and all of them. Every expert of a
+/// tensor takes the same bytes, so which ones a layer keeps never changes the sums.
+fn store_split(header: &Gguf, resident: &[Vec<u32>], experts: u32) -> (u64, u64) {
+    let e = u64::from(experts);
+    let (mut left, mut split) = (0u64, 0u64);
+    for (i, r) in (resident.iter().enumerate()).filter(|(_, r)| r.len() < e as usize) {
+        for p in ["gate", "up", "down"] {
+            if let Some(t) = header.tensor(&format!("blk.{i}.ffn_{p}_exps.weight")) {
+                left += t.bytes / e * (e - r.len() as u64);
+                split += t.bytes;
+            }
+        }
+    }
+    (left, split)
 }
 
 #[cfg(test)]
