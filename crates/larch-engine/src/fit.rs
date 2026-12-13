@@ -188,6 +188,26 @@ fn kv_block_charge_with(backend: Backend, c: &ModelConfig, kv: DType, in_place: 
     kv_block_bytes(c, kv) + decoded
 }
 
+/// The fixed f16 scratch a Metal prefill over Q8_0 pages decodes a call's blocks into, compacted, under
+/// `LARCH_METAL_KV16_BLOCKS=N` (backend.mm `kv16_compact`): N blocks of one layer's K and V in f16 and
+/// N table entries, made once. 0 without the switch, off Metal or on f16 pages.
+fn kv16_compact_bytes(backend: Backend, c: &ModelConfig, kv: DType) -> u64 {
+    let blocks = std::env::var("LARCH_METAL_KV16_BLOCKS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    kv16_compact_bytes_with(backend, c, kv, blocks)
+}
+
+/// [`kv16_compact_bytes`] with the switch's `blocks` given.
+fn kv16_compact_bytes_with(backend: Backend, c: &ModelConfig, kv: DType, blocks: u64) -> u64 {
+    if backend != Backend::Metal || kv != DType::Q8_0 {
+        return 0;
+    }
+    let values = BLOCK_TOKENS as u64 * u64::from(c.n_kv_heads) * u64::from(c.head_dim);
+    blocks * (2 * DType::F16.bytes(values) + 4)
+}
+
 /// Memory left to the OS and other apps: a fifth of a unified device's, less for any MoE on a
 /// unified GPU, whose experts take the same RAM on the CPU as on the GPU: at 15 % a 30B MoE at 3 bits
 /// runs all 48 layers on a 24 GB M5 with the KV pool it had with 3 on the CPU (measured 25 Oct 2026).
@@ -335,6 +355,7 @@ pub(crate) fn serving_need(
 ) -> u64 {
     headroom(before, c, mapped)
         + scratch
+        + kv16_compact_bytes(before.backend, c, kv)
         + pool_min(
             before,
             c,
@@ -1122,6 +1143,7 @@ pub(crate) fn fit_seats(
         return Err(LoadError::Backend(KError::InvalidArg.code()));
     }
     let headroom = headroom(before, c, mapped);
+    let scratch_bytes = scratch_bytes + kv16_compact_bytes(before.backend, c, kv);
     let block = kv_block_bytes(c, kv);
     let per_ctx = u64::from(max_context).div_ceil(BLOCK_TOKENS as u64);
     let per_pool = u64::from(pool_context.min(max_context)).div_ceil(BLOCK_TOKENS as u64);
@@ -2851,15 +2873,32 @@ mod tests {
             super::kv_block_charge_with(Backend::Metal, &c, DType::Q8_0, true),
             q8
         );
-        // The plans below price blocks as this process's switch does.
+        // LARCH_METAL_KV16_BLOCKS=N charges N blocks of f16 K and V and their table entries once, and
+        // nothing off Metal or on f16 pages.
+        assert_eq!(
+            super::kv16_compact_bytes_with(Backend::Metal, &c, DType::Q8_0, 1024),
+            1024 * (f16 / u64::from(c.kv_layers) + 4)
+        );
+        assert_eq!(
+            super::kv16_compact_bytes_with(Backend::Metal, &c, DType::F16, 1024),
+            0
+        );
+        assert_eq!(
+            super::kv16_compact_bytes_with(Backend::Cuda, &c, DType::Q8_0, 1024),
+            0
+        );
+        // The plans below price blocks as this process's switches do: a compact scratch
+        // (LARCH_METAL_KV16_BLOCKS) leaves the Q8_0 pool its bytes fewer.
         let charge = super::kv_block_charge(Backend::Metal, &c, DType::Q8_0);
+        let kv16 = super::kv16_compact_bytes(Backend::Metal, &c, DType::Q8_0);
         let (a, b) = (plan(DType::F16, 0.85), plan(DType::Q8_0, 0.85));
         assert_eq!(b.kv_block_bytes, q8);
         assert!(u64::from(b.kv_blocks) * charge / f16 <= u64::from(a.kv_blocks) + 1);
-        assert!(u64::from(b.kv_blocks) * charge / f16 + 1 >= u64::from(a.kv_blocks));
+        assert!((u64::from(b.kv_blocks) * charge + kv16) / f16 + 1 >= u64::from(a.kv_blocks));
+        // The same bytes, where no compact scratch takes some of them first.
         let same = plan(DType::Q8_0, 0.85 * charge as f32 / f16 as f32);
         assert!(
-            same.kv_blocks.abs_diff(a.kv_blocks) <= 1,
+            kv16 != 0 || same.kv_blocks.abs_diff(a.kv_blocks) <= 1,
             "{} vs {}",
             same.kv_blocks,
             a.kv_blocks

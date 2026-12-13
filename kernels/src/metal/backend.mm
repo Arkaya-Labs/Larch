@@ -117,6 +117,7 @@ struct kernels {
   // The q8_0 pages' kernels (larch.h larch_kv_pool): kv_write and the attention readers, which take them in place.
   // Flash prefill takes attn_flash_q8 where attn_flash runs (the tensor API), else attn_flash_sg_q8; nil as they are.
   // q8_0 pages take vv_attn_span*_q8 where vv_attn_span runs (attend_span), else vv_attn_split(_tree)_q8.
+  id<MTLComputePipelineState> kv_decode_q8c;  // LARCH_METAL_KV16_BLOCKS: vv_kv_decode_q8 into a compact scratch
   id<MTLComputePipelineState> kv_write_q8, kv_decode_q8, attn_q8, attn_split_q8, attn_split_tree_q8, attn_flash_q8[3],
       attn_flash_sg_q8[3];
   id<MTLComputePipelineState> gemm, gemv, gemm_tensor, gemm_tensor_deep, rmsnorm, qk_norm, rope, silu_mul, add, kv_write,
@@ -227,6 +228,22 @@ struct kernels {
 //   5 guessing chats instead of 4 (kv_blocks 2,685 -> 2,917): 8 chats 150.34 -> 153.32 tok/s (+2.0%), 16
 //   conversations 161.21 -> 165.75 (+2.8%, every run above every run), parity identical to the last digit.
 //   ponytail: decode a fixed chunk of blocks at a time instead, to keep the memory without the inner-loop decode.
+// LARCH_METAL_ATTN_NAX_BQ64 (default 0): head_dim 256 prefill takes vv_attn_paged_nax256_bq64 (MLX 0.33's shape: 64
+//   q rows a tile in 4 x 2 simdgroups, each d group 128 of head_dim), so each tile's K and V reads serve twice the
+//   rows and the score exchange adds 2 partials, not 4; 0 keeps vv_attn_paged_nax256 (32 rows in 2 x 4). Measured
+//   (Mac job AQ1, M5, 12 Dec, metal_perf attn-prefill, 512 rows, 16 q / 2 kv heads, q8_0 pages): 1,813 -> 1,541 us
+//   at 2K keys, 8,407 -> 6,657 at 8K, 37,862 -> 27,844 at 32K (-15, -21, -26%), level with MLX (MO1: 1,829 at 2K,
+//   6,540 at 8K, 26,773 at 32K). The d groups' partial scores add in another grouping, so bits may move by f32
+//   rounding (attention's tolerance). Off while q8_0 pages are read in place: vv_attn_paged_nax256_bq64_q8 ran 2.8-3.1x
+//   the f16 tiles (AQ2, 13 Dec: 4,469 vs 1,619 us at 2K, 89,439 vs 28,466 at 32K); LARCH_METAL_KV16_BLOCKS gives it
+//   f16 pages.
+// LARCH_METAL_KV16_BLOCKS (default 0): N > 0 has a prefill over q8_0 pages whose block table holds at most N blocks
+//   (sequences x columns) decode them, compacted, into a fixed f16 scratch of N blocks (vv_kv_decode_q8c, with its
+//   own table), then run the f16 vv_attn_paged_nax tiles (LARCH_METAL_ATTN_NAX_BQ64's too) on it: the f16 kernel's
+//   speed (AQ2: the in-place q8_0 kernel 1.6-1.7x the f16 tiles, 2.8-3.1x with BQ64) for a fixed N blocks of f16 K
+//   and V instead of one f16 layer of the whole pool (the engine's fit, fit.rs kv_block_charge, reads the same switch
+//   and charges N blocks once). A bigger table takes the in-place kernel (or, under LARCH_METAL_ATTN_NAX_Q8=0, the
+//   whole-pool layer). Bits are the f16 kernel's on the decoded layer, as under LARCH_METAL_ATTN_NAX_Q8=0.
 // LARCH_METAL_VERIFY_ONE_ROW (default 0): 1 runs mmvq_verify (the exact check steps' projections) on the kernels a
 //   one-row decode takes, every row on its own (vv_mmvq1_* at all its rows in one call, the other formats one row a
 //   call), so a checked row gets a drafter-off decode's bits and a one-row step pays no staged-tile cost; 0 keeps
@@ -415,9 +432,10 @@ struct feed {
        moe_keep = true, norm_staged = true, moe_tail_reduce = true, shared_join = true, moe_shared = true,
        pf_whole = true, span_q8 = true, moe_in_place = false, moe_exact_grid = false, moe_group_scatter = true,
        pf_epilogue = false, pf_tail = true,
-       attn_nax_q8 = true;
+       attn_nax_q8 = true, attn_nax_bq64 = false;
   uint32_t moe_staged_rows = 0, span_splits = 0, pl_tile_rows = 0, span_split_blocks = ATTN_SPAN_SPLIT_BLOCKS;
   uint32_t moe_group_pairs = 2 * PL_GROUP_MAX_PAIRS;  // LARCH_METAL_MOE_GROUP_PAIRS
+  uint32_t kv16_blocks = 0;  // LARCH_METAL_KV16_BLOCKS
 };
 static constexpr uint32_t first_commit = 32, commit_every = 128;
 struct mtl_device : larch_device {
@@ -451,6 +469,7 @@ struct mtl_stream : larch_stream {
   id<MTLBuffer> scratch;  // sample_prep's penalised logits, grown on demand; nil before
   id<MTLBuffer> attn_scratch;  // split-K attention's f32 partials, grown on demand; nil before
   id<MTLBuffer> kv16_scratch;  // one layer of q8_0 pages decoded to f16 for NAX prefill, grown on demand; nil before
+  id<MTLBuffer> kv16_compact;  // LARCH_METAL_KV16_BLOCKS: its f16 K, V blocks and compact table, made once; nil before
   id<MTLBuffer> sp_parts;      // sample_prep's partials (vv_sp_part), grown on demand; nil before
   id<MTLBuffer> moe_scratch;   // grouped mmvq_id's pair lists and weighted partials, grown on demand; nil before
   id<MTLBuffer> moe_ids;       // mmvq_id_mixed's remapped ids (vv_moe_remap), grown on demand; nil before
@@ -575,7 +594,8 @@ static larch_status read_feed(feed* f) {
                                  std::pair{"LARCH_METAL_MOE_GROUP_SCATTER", &f->moe_group_scatter},
                                  std::pair{"LARCH_METAL_PF_EPILOGUE", &f->pf_epilogue},
                                  std::pair{"LARCH_METAL_PF_TAIL", &f->pf_tail},
-                                 std::pair{"LARCH_METAL_ATTN_NAX_Q8", &f->attn_nax_q8}}) {
+                                 std::pair{"LARCH_METAL_ATTN_NAX_Q8", &f->attn_nax_q8},
+                                 std::pair{"LARCH_METAL_ATTN_NAX_BQ64", &f->attn_nax_bq64}}) {
     const char* c = std::getenv(name);
     if (c && std::strcmp(c, "0") && std::strcmp(c, "1"))
       return vv_fail(LARCH_ERR_INVALID_ARG, std::string(name) + " must be 0 or 1");
@@ -602,6 +622,13 @@ static larch_status read_feed(feed* f) {
       return vv_fail(LARCH_ERR_INVALID_ARG,
                      "LARCH_METAL_MOE_GROUP_PAIRS must be a multiple of 4096 from 4096 to 65536");
     f->moe_group_pairs = uint32_t(pairs);
+  }
+  if (const char* c = std::getenv("LARCH_METAL_KV16_BLOCKS")) {
+    char* end = nullptr;
+    const long blocks = std::strtol(c, &end, 10);
+    if (end == c || *end || blocks < 0 || blocks > 65536)
+      return vv_fail(LARCH_ERR_INVALID_ARG, "LARCH_METAL_KV16_BLOCKS must be 0 to 65536");
+    f->kv16_blocks = uint32_t(blocks);
   }
   if (const char* c = std::getenv("LARCH_METAL_SPAN_SPLITS")) {
     char* end = nullptr;
@@ -981,6 +1008,7 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
     k.kv_copy = pipe("vv_kv_copy", 256);
     k.kv_write_q8 = pipe("vv_kv_write_q8", 256);
     k.kv_decode_q8 = pipe("vv_kv_decode_q8", 256);
+    k.kv_decode_q8c = pipe("vv_kv_decode_q8c", 256);
     k.sp_copy = pipe("vv_sp_copy", 256);
     k.sp_penalty = pipe("vv_sp_penalty", 256);
     k.attn = pipe("vv_attn", 32);
@@ -1049,8 +1077,9 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
         from = [dev newLibraryWithData:nax error:&err];
         if (!from) return vv_fail(LARCH_ERR_DRIVER, std::string("larch_nax.metallib: ") + err.localizedDescription.UTF8String);
         k.attn_full_nax = opt("vv_attn_full_nax64", 32 * ATTN_FULL_SG, dense);
-        for (int wide = 0; wide < 3 && fed.attn_nax; ++wide) {  // 4, 4 and 2 x 4 simdgroups (attn_full_nax.metal)
-          const std::string name = "vv_attn_paged_nax" + std::to_string(64 << wide) + (fed.attn_nax_hm ? "_hm" : "");
+        for (int wide = 0; wide < 3 && fed.attn_nax; ++wide) {  // 4, 4, 2 x 4 or 4 x 2 simdgroups (attn_full_nax.metal)
+          const std::string name = "vv_attn_paged_nax" + std::to_string(64 << wide) +
+                                   (wide == 2 && fed.attn_nax_bq64 ? "_bq64" : "") + (fed.attn_nax_hm ? "_hm" : "");
           k.attn_paged_nax[wide] = opt(name, wide == 2 ? 256 : 128);
           if (fed.attn_nax_q8) k.attn_paged_nax_q8[wide] = opt(name + "_q8", wide == 2 ? 256 : 128);
         }
@@ -4205,16 +4234,37 @@ void attend(larch_stream* vs, const attn_view& a, const larch_kv_pool* pool, uin
     // The engine's fit charges the f16 layer under LARCH_METAL_ATTN_NAX_Q8=0 (fit.rs kv_block_charge).
     // With LARCH_METAL_ATTN_NAX_Q8 (the default) the q8_0 kernel reads the pages in place instead, and no call decodes
     // a layer (the fit then charges none): without that kernel a q8_0 prefill keeps attn_flash_q8.
+    // With LARCH_METAL_KV16_BLOCKS a call whose table fits that many blocks decodes them compacted into a fixed
+    // scratch (and the fit charges those blocks once), for the f16 tiles' speed.
     constexpr int64_t Q8_NAX_ROWS = 32;
-    const bool in_place = q8 && stream->dev->fed.attn_nax_q8;
+    const uint32_t kv16_blocks = stream->dev->fed.kv16_blocks;
+    const bool compact = q8 && kv16_blocks && a.table.rows * a.table.cols <= int64_t(kv16_blocks);
+    const bool in_place = q8 && !compact && stream->dev->fed.attn_nax_q8;
     if (const id<MTLComputePipelineState> nax = in_place ? k.attn_paged_nax_q8[wide] : k.attn_paged_nax[wide];
         nax && (!q8 || a.q.rows >= Q8_NAX_ROWS) && pool->head_dim == (64u << wide) && !(a.q.rs % 2) &&
         !(a.out.rs % 2)) {
       std::initializer_list<arg> nax_bufs = bufs;
-      arg k16{nil, 0}, v16{nil, 0};
-      if (q8 && !in_place) {
-        const uint64_t half_bytes =
-            uint64_t(pool->n_blocks) * pool->block_tokens * pool->n_kv_heads * pool->head_dim * 2;
+      attn_args nax_args = args;
+      arg k16{nil, 0}, v16{nil, 0}, table = input(a.table);
+      const uint64_t block_half =
+          uint64_t(pool->block_tokens) * pool->n_kv_heads * pool->head_dim * 2;  // one block's f16 K (or V)
+      if (compact) {
+        const uint64_t half_bytes = uint64_t(kv16_blocks) * block_half;
+        if (!stream->kv16_compact) {
+          stream->kv16_compact = [stream->dev->dev newBufferWithLength:2 * half_bytes + uint64_t(kv16_blocks) * 4
+                                                               options:MTLResourceStorageModePrivate];
+          if (!stream->kv16_compact) throw std::bad_alloc();
+        }
+        k16 = {stream->kv16_compact, 0, half_bytes};
+        v16 = {stream->kv16_compact, half_bytes, half_bytes};
+        const arg ct{stream->kv16_compact, 2 * half_bytes, uint64_t(a.table.rows * a.table.cols) * 4};
+        groups(stream, k.kv_decode_q8c,
+               {input(a.k), input(a.v), input(a.table), input(a.lens), input_or(a.start, at(a.lens)), k16, v16, ct},
+               a.table.cols, 256, a.table.rows);
+        table = {ct.buf, ct.off, ct.len, true};
+        nax_args.bt_rs = uint64_t(a.table.cols) * 4;
+      } else if (q8 && !in_place) {
+        const uint64_t half_bytes = uint64_t(pool->n_blocks) * block_half;
         if (stream->kv16_scratch.length < 2 * half_bytes) {  // work queued with the old one keeps it alive
           stream->kv16_scratch = [stream->dev->dev newBufferWithLength:2 * half_bytes
                                                                options:MTLResourceStorageModePrivate];
@@ -4223,17 +4273,18 @@ void attend(larch_stream* vs, const attn_view& a, const larch_kv_pool* pool, uin
         k16 = {stream->kv16_scratch, 0, half_bytes};
         v16 = {stream->kv16_scratch, half_bytes, half_bytes};
         groups(stream, k.kv_decode_q8,
-               {input(a.k), input(a.v), input(a.table), input(a.lens), input_or(a.start, at(a.lens)), k16, v16}, args,
+               {input(a.k), input(a.v), input(a.table), input(a.lens), input_or(a.start, at(a.lens)), k16, v16,
+                input(a.table)},
                a.table.cols, 256, a.table.rows);
       }
-      const std::initializer_list<arg> q8_bufs = {input(a.q),     input(k16),    input(v16),
-                                                  input(a.table), input(a.lens), input_or(a.start, at(a.lens)),
-                                                  at(a.out)};
+      const std::initializer_list<arg> q8_bufs = {input(a.q), input(k16),    input(v16), table,
+                                                  input(a.lens), input_or(a.start, at(a.lens)), at(a.out)};
       if (q8 && !in_place) nax_bufs = q8_bufs;
-      const int64_t tile = wide == 2 ? 32 : 64;
+      const int64_t tile = wide == 2 && !stream->dev->fed.attn_nax_bq64 ? 32 : 64;  // q rows a tile
       const int64_t tiles = (a.q.rows + tile - 1) / tile + a.table.rows;
       const bool hm = stream->dev->fed.attn_nax_hm;
-      groups(stream, nax, nax_bufs, args, hm ? a.q.shape[1] : tiles, wide == 2 ? 256 : 128, hm ? tiles : a.q.shape[1]);
+      groups(stream, nax, nax_bufs, nax_args, hm ? a.q.shape[1] : tiles, wide == 2 ? 256 : 128,
+             hm ? tiles : a.q.shape[1]);
       return;
     }
     const bool tensor_api = flash == k.attn_flash[wide] || flash == k.attn_flash_q8[wide];
