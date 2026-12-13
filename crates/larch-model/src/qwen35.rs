@@ -844,10 +844,7 @@ impl Transformer {
             return Ok(());
         };
         let spares = spares.min(Transformer::CHECK_SLOTS);
-        let fold = spares > 0
-            && self.fold_checks
-            && self.ple_wide().is_none()
-            && self.probe_fold(s).is_ok();
+        let fold = spares > 0 && self.fold_checks && self.probe_fold(s).is_ok();
         let late = fold && self.late_folds && self.probe_late(s).is_ok();
         let record = match (spares > 0, late) {
             (false, _) => 0,
@@ -856,7 +853,9 @@ impl Transformer {
         };
         self.alloc_slots(s, slots, if fold { 0 } else { spares }, record)?;
         if let Some(st) = &mut self.states {
-            (st.fold, st.late, st.mixed) = (fold, late, fold);
+            // Qwen 4's n-gram conv takes no row snapshot (row_snapshots), which a check step's
+            // prompt chunks need: its checks fold, in steps of their own.
+            (st.fold, st.late, st.mixed) = (fold, late, fold && st.ple.is_none());
         }
         Ok(())
     }
@@ -2327,7 +2326,8 @@ impl Transformer {
     }
 
     /// Rows `from..from + n` of a guessing load's record of the n-gram conv's inputs, which a step of
-    /// up to `REPLAY_ROWS` rows writes in place of the scratch; None without a record.
+    /// up to `REPLAY_ROWS` rows writes in place of the scratch (from the half it writes,
+    /// [`Transformer::ple_step_record`]); None without a record.
     pub(super) fn ple_record(&self, from: i64, n: i64) -> Result<Option<Tensor<'_>>, KError> {
         let (Some(wide), Some(st)) = (self.ple_wide(), self.states.as_ref()) else {
             return Ok(None);
@@ -2340,6 +2340,19 @@ impl Transformer {
         }
         let at = Replay::ple_at(hy, rec.rows) + DType::F16.bytes((from * wide) as u64);
         Tensor::new(&rec.buf, at, DType::F16, &[n, wide]).map(Some)
+    }
+
+    /// The record rows a step of `rows` rows writes its n-gram conv inputs to: the half the step
+    /// writes (late folds, [`States::late`]), as the layers' inputs ([`Transformer::gdn`]); None
+    /// without a record or past its half.
+    pub(super) fn ple_step_record(&self, rows: i64) -> Result<Option<Tensor<'_>>, KError> {
+        let Some(st) = self.states.as_ref() else {
+            return Ok(None);
+        };
+        if rows > REPLAY_ROWS {
+            return Ok(None);
+        }
+        self.ple_record(i64::from(st.half) * REPLAY_ROWS, rows)
     }
 
     /// Qwen 4's n-gram conv of `x` (f16 `[rows, hc d]`) by `w` (f32 `[hc d, kernel]`) into `out`, with
@@ -2371,9 +2384,31 @@ impl Transformer {
             v_heads: wide / 2,
             head_dim: 1,
         };
-        let routed = self.state_route(st, b, x.shape()[0])?;
+        let rows = x.shape()[0];
+        let routed = self.state_route(st, b, rows)?;
         let (slots, snaps) = match &routed {
-            Some((_, _, Some(_), _)) => return Err(KError::Unsupported),
+            // A folding step: the tree conv, as the layers' (gdn_core), and with a late-folding
+            // step's pending rows (the last step's, in the record's other half) their fold first.
+            Some((_, Some(_), Some(_), _)) => return Err(KError::InvalidArg),
+            Some((sl, None, Some((parents, keeps)), pending)) => {
+                let keeps = Some(keeps);
+                let Some((plens, prows)) = pending else {
+                    return ops::gdn_conv_tree(s, x, w, &gs, 0, sl, &b.q_lens, parents, keeps, out);
+                };
+                if st.replay.is_none() || rows > REPLAY_ROWS {
+                    return Err(KError::InvalidArg);
+                }
+                let q = self.q4.as_ref().ok_or(KError::InvalidArg)?;
+                let n = REPLAY_ROWS.min(self.max_rows);
+                let other = REPLAY_ROWS - i64::from(st.half) * REPLAY_ROWS;
+                let px = self.ple_record(other, n)?.ok_or(KError::InvalidArg)?;
+                // Their conv outputs are dropped: the streams' gate scratch, which a step on the
+                // record leaves unused until its next mix (its gate is the record's rows).
+                let po = Tensor::new(&q.gate, 0, DType::F16, &[n, x.shape()[1]])?;
+                return ops::gdn_conv_tree_fold(
+                    s, x, w, &gs, 0, sl, &b.q_lens, parents, keeps, &px, plens, prows, &po, out,
+                );
+            }
             Some((sl, sn, None, _)) => (sl, sn.as_ref()),
             None => (&b.slots, None),
         };
@@ -2404,9 +2439,20 @@ impl Transformer {
             v_heads: w32 / 2,
             head_dim: 1,
         };
-        if route.3.is_some() {
-            // Qwen 4's checks never fold (Transformer::alloc_check_slots).
-            return Err(KError::Unsupported);
+        if let Some((parents, keeps)) = route.3 {
+            // A fold ([`Transformer::fold_rows`], fold_batches): the kept branch's tree conv.
+            return ops::gdn_conv_tree(
+                s,
+                &x,
+                &w,
+                &gs,
+                0,
+                route.0,
+                route.1,
+                parents,
+                Some(keeps),
+                &out,
+            );
         }
         ops::gdn_conv(s, &x, &w, &gs, 0, route.0, route.1, route.2, &out)
     }
