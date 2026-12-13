@@ -23,9 +23,10 @@ pub trait Drafter {
     /// namespace `ns`. Appending none means no guess this step.
     fn propose(&mut self, id: u64, ns: Namespace, tokens: &[u32], max: usize, out: &mut Vec<u32>);
 
-    /// For a drafter whose guesses cost the same at any count and that scores them: proposes as
-    /// [`Drafter::propose`] does, with its chance of each guess in `conf`, and returns true. False,
-    /// proposing nothing, for any other drafter.
+    /// For a drafter that scores its guesses: proposes as [`Drafter::propose`] does, with its
+    /// chance of each guess in `conf`, and returns true. False, proposing nothing, for any other
+    /// drafter. The scheduler asks one whose guesses cost the same at any count for all it may
+    /// check, and a chained one ([`Drafter::pass_per_guess`]) for the guesses it would buy.
     fn propose_scored(
         &mut self,
         _id: u64,
@@ -860,7 +861,6 @@ impl DraftStep<'_> {
                 let n = max.min(MTP_GUESSES as usize) as u32;
                 let before = &tokens[..tokens.len() - 1];
                 d.propose(t, self.s, &caches[i], anchor, before, n)
-                    .map(|g| (g, Vec::new()))
             }
         };
         match got {
@@ -936,12 +936,8 @@ impl Drafter for DraftStep<'_> {
         out: &mut Vec<u32>,
         conf: &mut Vec<f32>,
     ) -> bool {
-        // DFlash computes its whole block whatever it is asked; the MTP block's chain grows with it.
-        let dflash = matches!(self.draft.kind, Kind::Dflash { .. });
-        if dflash {
-            self.guesses(id, tokens, max, out, conf);
-        }
-        dflash
+        self.guesses(id, tokens, max, out, conf);
+        true
     }
 
     /// A DFlash drafter's asks of seated requests in one [`DflashDrafter::propose_many`] (as few

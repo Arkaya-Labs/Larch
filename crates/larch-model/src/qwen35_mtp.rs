@@ -15,7 +15,7 @@
 use std::ops::Range;
 
 use super::*;
-use crate::Taps;
+use crate::{Proposal, Taps};
 use larch_kernels::SampleParams;
 
 /// The MTP block's weights: its projection and norms beside its decoder layer.
@@ -451,8 +451,9 @@ impl MtpDrafter {
     }
 
     /// Up to `n` greedy guesses (at most [`MTP_GUESSES`]) for the tokens after `anchor`, the token
-    /// at position `c.len()`, `before` the sequence's tokens before it: each step one row, on the
-    /// device, with one download at the end. Each guess scores the head's first rows that a DFlash
+    /// at position `c.len()`, `before` the sequence's tokens before it, and the block's softmax
+    /// chance of each over the rows it scored: each step one row, on the device, with one download
+    /// at the end. Each guess scores the head's first rows that a DFlash
     /// draft's would ([`crate::dflash::draft_vocab`]: for Qwen 3.5, 3.6 and 4 the Latin-script and
     /// code tokens while the text stays among them), on a head that may score them alone, else the
     /// whole vocabulary: the head's rows are most of a guess's bytes (Qwen 4's q8_0 head, 0.54 GB,
@@ -469,7 +470,7 @@ impl MtpDrafter {
         anchor: u32,
         before: &[u32],
         n: u32,
-    ) -> Result<Vec<u32>, KError> {
+    ) -> Result<Proposal, KError> {
         let nv = crate::dflash::draft_vocab(self.vocab, anchor, before);
         let nv = if t.nextn_head_rows(nv) {
             nv
@@ -488,7 +489,7 @@ impl MtpDrafter {
         anchor: u32,
         nv: i64,
         n: u32,
-    ) -> Result<Vec<u32>, KError> {
+    ) -> Result<Proposal, KError> {
         // sample_prep keeps the top 64 of the scored rows.
         let fits = (1..=MTP_GUESSES).contains(&n)
             && i64::from(anchor) < self.vocab
@@ -553,9 +554,19 @@ impl MtpDrafter {
             let lse = Tensor::new(&self.top, 4 * (128 * g + i) as u64, DType::F32, &[1])?;
             ops::sample_prep(s, &logits, &[p], None, &vals, &ids(i)?, &lse)?;
         }
-        let mut got = vec![0i32; 64 * n as usize];
-        s.download(&self.top, 4 * 64 * g as u64, &mut got)?;
-        Ok(got.chunks(64).map(|r| r[0] as u32).collect())
+        // One download from the top values through the last guess's log-sum-exp: each guess's id,
+        // and its chance from its value and log-sum-exp.
+        let n = n as usize;
+        let mut got = vec![0u32; 128 * g as usize + n];
+        s.download(&self.top, 0, &mut got)?;
+        let (vals, ids) = got.split_at(64 * g as usize);
+        let lse = &ids[64 * g as usize..];
+        Ok((0..n)
+            .map(|i| {
+                let val = f32::from_bits(vals[64 * i]);
+                (ids[64 * i], (val - f32::from_bits(lse[i])).exp())
+            })
+            .unzip())
     }
 
     /// The f32 logits of the last [`MtpDrafter::propose`]'s last guess (tests): `[1, nv]`, the
@@ -810,8 +821,12 @@ mod tests {
         let got = c.k.bytes() + c.v.bytes() + c.h.bytes();
         assert_eq!(got, MtpDrafter::cache_bytes(&t.cfg, 64));
         assert_eq!((dr.w, dr.layers), (tiny::HC as i64 * dr.d, 2));
-        let guesses = dr.propose(&t, &s, &c, 17, &[], 4).unwrap();
-        assert_eq!(guesses.len(), 4);
+        let (guesses, chances) = dr.propose(&t, &s, &c, 17, &[], 4).unwrap();
+        assert_eq!((guesses.len(), chances.len()), (4, 4));
+        assert!(
+            chances.iter().all(|p| (0.0..=1.0).contains(p)),
+            "{chances:?}"
+        );
         assert!(dr.last_logits(&s).unwrap().iter().all(|x| x.is_finite()));
     }
 
@@ -850,17 +865,25 @@ mod tests {
             .collect();
         s.upload(&dr.zero, 0, &hidden).unwrap();
         let argmax = |v: &[f32]| (0..v.len()).max_by(|&i, &j| v[i].total_cmp(&v[j])).unwrap();
-        let whole = dr.propose_over(&t, &s, &c, 17, dr.vocab, 1).unwrap();
+        let (whole, chance) = dr.propose_over(&t, &s, &c, 17, dr.vocab, 1).unwrap();
         let all = dr.last_logits(&s).unwrap();
         assert_eq!(all.len(), dr.vocab as usize);
         assert_eq!(whole, [argmax(&all) as u32], "{arch:?}");
+        // Its chance is the softmax of its logit over the rows scored.
+        let top = all[argmax(&all)];
+        let sum: f64 = all.iter().map(|&l| f64::from(l - top).exp()).sum();
+        assert_eq!(chance.len(), 1);
+        assert!(
+            (f64::from(chance[0]) - 1.0 / sum).abs() < 1e-4,
+            "{arch:?}: {chance:?}"
+        );
         // The whole head's best row, and a prefix that leaves it out.
         let best = argmax(&all) as i64;
         for nv in [best + 1, 64.max(best), dr.vocab - 1] {
             if !(64..dr.vocab).contains(&nv) {
                 continue;
             }
-            let got = dr.propose_over(&t, &s, &c, 17, nv, 1).unwrap();
+            let got = dr.propose_over(&t, &s, &c, 17, nv, 1).unwrap().0;
             let some = dr.last_logits(&s).unwrap();
             assert_eq!(some.len(), nv as usize, "{arch:?}");
             assert_eq!(
@@ -871,7 +894,7 @@ mod tests {
             assert_eq!(got, [argmax(&some) as u32], "{arch:?}: {nv} rows");
         }
         // The drafter's own pick: a vocabulary other than Qwen 3.5's 248,320 scores it whole.
-        let got = dr.propose(&t, &s, &c, 17, &[3, 5], 1).unwrap();
+        let got = dr.propose(&t, &s, &c, 17, &[3, 5], 1).unwrap().0;
         assert_eq!((got, dr.last_logits(&s).unwrap().len()), (whole, all.len()));
         for nv in [0, 63, dr.vocab + 1] {
             assert!(

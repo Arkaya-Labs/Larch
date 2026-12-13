@@ -743,8 +743,8 @@ fn hybrid() -> usize {
     })
 }
 
-/// LARCH_DRAFT_CONF=0: a DFlash drafter's checks are sized by the sequence's acceptance alone, not
-/// by the draft's confidence in each guess.
+/// LARCH_DRAFT_CONF=0: a drafter's checks (a DFlash drafter's or the MTP block's) are sized by the
+/// sequence's acceptance alone, not by the draft's confidence in each guess.
 fn by_confidence() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !std::env::var("LARCH_DRAFT_CONF").is_ok_and(|v| v == "0"))
@@ -4466,7 +4466,7 @@ impl Scheduler {
     }
 
     /// Drafts up to `want` guesses for decoding request `id` into [`Self::draft`] (a scoring
-    /// drafter `max`, with its confidences in [`Self::draft_conf`]) and returns how many lead it
+    /// drafter `max` unless chained, with its confidences in [`Self::draft_conf`]) and returns how many lead it
     /// as text. `d` proposes first, [`Self::drafter`] if it proposes none (DFlash proposes for
     /// every seated sequence, or fails the step). The plan counts the time, and a pass of `d`.
     fn propose(
@@ -4501,14 +4501,16 @@ impl Scheduler {
             // A chained drafter runs a pass for each guess asked.
             let passes = if d.pass_per_guess() { want } else { 1 };
             plan.drafts += passes * usize::from(self.draft.is_empty());
-            // A scoring drafter is asked for all `max`: its confidences trim them after.
+            // A scoring drafter is asked for all `max`, a chained one for `want` (its passes): its
+            // confidences trim them after.
+            let ask = if d.pass_per_guess() { want } else { max };
             let scored = self.draft.is_empty()
                 && by_confidence()
                 && d.propose_scored(
                     id,
                     ns,
                     &r.seq.tokens,
-                    max,
+                    ask,
                     &mut self.draft,
                     &mut self.draft_conf,
                 );
@@ -10444,6 +10446,59 @@ mod tests {
                 assert_eq!((plan.guessed, plan.drafts), (k, passes), "{a} {chained}");
                 assert_eq!(ran, if chained { k } else { 1 }, "{a} {chained}");
             }
+        }
+    }
+
+    /// Proposes as [`Chain`] does with the chances in its list, and counts the guesses it is asked.
+    struct ScoredChain(usize, Vec<f32>);
+
+    impl Drafter for ScoredChain {
+        fn propose(&mut self, _: u64, _: Namespace, _: &[u32], _: usize, _: &mut Vec<u32>) {
+            unreachable!("a scoring drafter is asked to score");
+        }
+
+        fn propose_scored(
+            &mut self,
+            _: u64,
+            _: Namespace,
+            _: &[u32],
+            max: usize,
+            out: &mut Vec<u32>,
+            conf: &mut Vec<f32>,
+        ) -> bool {
+            self.0 += max;
+            out.extend(std::iter::repeat_n(1, max));
+            conf.extend(self.1.iter().take(max));
+            true
+        }
+
+        fn pass_per_guess(&self) -> bool {
+            true
+        }
+    }
+
+    /// A chained drafter that scores its guesses is asked for the guesses the step buys, a pass
+    /// each, not for every guess it may check; its chances then trim the check: sure guesses all
+    /// checked, an unsure one and those after it dropped.
+    #[test]
+    fn a_chained_drafters_chances_trim_its_check() {
+        let costs = Costs::fixed(|_, g| 10.0 + 1.5 * g as f64).with_drafts(|n| 2.0 * n as f64);
+        let (sure, unsure) = ([0.95; 4], [0.95, 0.05, 0.95, 0.95]);
+        for (a, conf, asked, checked) in [(0.6, sure, 1, 1), (0.9, sure, 4, 4), (0.9, unsure, 4, 1)]
+        {
+            let mut s = Scheduler::new(256);
+            (s.guess_max, s.drafter, s.pool_guesses) = (4, Box::new(GuessRight), true);
+            s.costs = costs.clone();
+            let limits = lim(Policy::DecodeFirst, 8, 64, 0.95);
+            let (r, _rx, _) = req(1, vec![5; 3], 100, 0);
+            s.admit(r);
+            let plan = s.schedule(&limits, 1);
+            complete_right(&mut s, &plan, 1);
+            s.reqs.get_mut(&1).unwrap().hits = Hits::from_prior(a);
+            let mut d = ScoredChain(0, conf.to_vec());
+            let plan = s.schedule_with(&limits, 2, Some(&mut d));
+            let got = (d.0, plan.drafts, plan.guessed);
+            assert_eq!(got, (asked, asked, checked), "{a} {conf:?}");
         }
     }
 
