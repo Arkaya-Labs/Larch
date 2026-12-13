@@ -96,12 +96,14 @@ inline void repack_block(const uint8_t* row, const pl_offsets& o, uint32_t r, ui
   constexpr pl_format f = kPlFormats[Fmt];
   const uint8_t* blk = row + uint64_t(b) * f.block_bytes;
   uint8_t* meta = tile + o.meta + uint64_t(pl_in_tile(r, b)) * f.meta_bytes;
-  // Group j of the block (group g = b * meta_groups + j of the row): its plane0 and plane1 entries.
+  // Group j of the block (group g = b * meta_groups + j of the row): its plane0 and plane1 entries. Q4_K and Q8_0
+  // have no plane 1, so their instantiations never use out1 or hi: maybe_unused keeps MSVC's /W4 /WX quiet there.
   const auto out0 = [&](uint32_t j) { return tile + uint64_t(pl_in_tile(r, b * f.meta_groups + j)) * f.plane0_bytes; };
-  const auto out1 = [&](uint32_t j) {
+  [[maybe_unused]] const auto out1 = [&](uint32_t j) {
     return tile + o.plane1 + uint64_t(pl_in_tile(r, b * f.meta_groups + j)) * f.plane1_bytes;
   };
-  uint64_t lo[4], hi[4];
+  uint64_t lo[4];
+  [[maybe_unused]] uint64_t hi[4];
   if constexpr (Fmt == PL_Q4K || Fmt == PL_Q5K) {
     // block_q4_K {d, dmin, scales[12], qs[128]}, block_q5_K {d, dmin, scales[12], qh[32], qs[128]}: group j is the
     // low (j even) or high nibbles of qs[32 (j / 2)..]; Q5_K's fifth bit of element e is bit j of qh[e].
