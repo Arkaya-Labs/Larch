@@ -1106,8 +1106,15 @@ impl Transformer {
     /// Copies `from` into `to` in every layer, after the queued work: `to` then runs on from where
     /// `from` stands. The state an engine keeps for a sequence's next turn; onto itself, it moves
     /// a slot that lives in a spare home and frees the spare. On the device in stream order, no
-    /// wait ([`state_device_copy`]); else through the host.
+    /// wait ([`state_device_copy`]); else through the host. A slot onto itself that already lives
+    /// home moves nothing and runs no queued work: the engine sends every slot that sits a step
+    /// out home before the step, and settling there ran a late-folding load's folds before every
+    /// such step instead of in its next check step ([`Transformer::late_route`]).
     pub fn copy_slot(&mut self, s: &Stream, from: u32, to: u32) -> Result<(), KError> {
+        let home = |st: &States| from < st.slots && st.map[from as usize] == from;
+        if from == to && self.states.as_ref().is_some_and(home) {
+            return Ok(());
+        }
         self.settle(s)?;
         let pc = self.ple_slot_bytes();
         let (Some(h), Some(st)) = (&self.hybrid, &mut self.states) else {
@@ -2931,6 +2938,48 @@ mod tests {
         let (.., step, _, snaps) = route(&mut m, &s, &[0, 1], &[1, 2], false);
         assert_eq!((folds(&m), step, snaps), (0, Some(true), vec![-1, -1, 3]));
         assert!(m.states.as_ref().unwrap().taken.borrow().is_empty());
+    }
+
+    /// Before each step the engine sends every slot that sits it out home (`copy_state` onto
+    /// itself). A folding load's slots all live home, so that moves nothing and leaves a late
+    /// load's folds queued for the next check step; a copy into another slot still runs them first.
+    #[test]
+    fn a_home_slot_onto_itself_keeps_late_folds_queued() {
+        let (_dev, s, mut m) = fixture_folding("late-home", true);
+        m.set_late_folds(true);
+        m.alloc_check_slots(&s, Transformer::CHECK_SLOTS).unwrap();
+        let folds = |m: &Transformer| m.states.as_ref().unwrap().folds.borrow().len();
+        // A check step of slots 0 and 1 in half 0, while slot 2 sits it out.
+        let step = |m: &mut Transformer, half: u32| {
+            m.states.as_mut().unwrap().half = half;
+            m.check_begin(0, 3).unwrap();
+            route(m, &s, &[0, 1], &[3, 1], false);
+            m.check_end(&s, 0, 2).unwrap();
+            m.settle_step(&s).unwrap();
+            assert_eq!(folds(m), 1);
+        };
+        step(&mut m, 0);
+        m.copy_slot(&s, 2, 2).unwrap();
+        assert_eq!(
+            folds(&m),
+            1,
+            "a slot that lives home moves nothing and runs no fold"
+        );
+        // The next check step of slot 0 takes the fold as its pending rows.
+        m.states.as_mut().unwrap().half = 1;
+        m.check_begin(0, 2).unwrap();
+        route(&mut m, &s, &[0, 1], &[2, 1], false);
+        assert_eq!(
+            (folds(&m), m.states.as_ref().unwrap().pending),
+            (0, Some(2))
+        );
+        m.check_end(&s, 0, 1).unwrap();
+        m.settle(&s).unwrap();
+        assert_eq!(folds(&m), 0);
+        // A copy into another slot reads the state its fold writes: the fold runs first.
+        step(&mut m, 0);
+        m.copy_slot(&s, 0, 2).unwrap();
+        assert_eq!(folds(&m), 0);
     }
 
     /// What the eager step refuses, a replay refuses before anything moves.
