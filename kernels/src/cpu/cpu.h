@@ -479,6 +479,21 @@ elementwise_checked check_hc_mix(const sizer&, const larch_tensor* xn, const lar
                                  const larch_tensor* out);
 elementwise_checked check_hc_post(const sizer&, const larch_tensor* x, const larch_tensor* y,
                                   const larch_tensor* inject);
+// hc_post_norm: hc_post's checks for y, then for y2 (post2.b's buf null without it), then hc_norm's.
+struct hc_post_norm_checked {
+  elementwise_checked post, post2;
+  norm_checked norm;
+};
+hc_post_norm_checked check_hc_post_norm(const sizer&, const larch_tensor* x, const larch_tensor* y,
+                                        const larch_tensor* y2_or_null, const larch_tensor* inject,
+                                        const larch_tensor* w, const larch_tensor* out);
+// mmvq_silu: mmvq's checks without a bias, then out f16 and 0 < silu_cols <= its width.
+matmul_checked check_mmvq_silu(const sizer&, const larch_tensor* w, const larch_tensor* x, uint32_t silu_cols,
+                               const larch_tensor* out);
+larch_status hc_post_norm(larch_stream*, const larch_tensor* x, const larch_tensor* y, const larch_tensor* y2_or_null,
+                          const larch_tensor* inject, const larch_tensor* w, float eps, const larch_tensor* out);
+larch_status mmvq_silu(larch_stream*, const larch_tensor* w, const larch_tensor* x, uint32_t silu_cols,
+                       const larch_tensor* out);
 struct ple_gate_checked {
   meta x, key, value, wk, wq, wc, out;
 };

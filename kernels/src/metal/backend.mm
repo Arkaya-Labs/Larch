@@ -136,8 +136,8 @@ struct kernels {
       attn_in_q8,
       rmsnorm_staged, rmsnorm_staged_f32;  // LARCH_METAL_NORM_STAGED; nil keeps vv_rmsnorm and vv_rmsnorm_f32
   // Qwen 4 (qwen4.metal)
-  id<MTLComputePipelineState> hc_norm, silu, hc_mix, hc_post, ple_gate, qsa_write, qsa_pool, qsa_score, qsa_select,
-      qsa_split, qsa_located;
+  id<MTLComputePipelineState> hc_norm, silu, hc_mix, hc_post, hc_post_norm, ple_gate, qsa_write, qsa_pool, qsa_score,
+      qsa_select, qsa_split, qsa_located;
   // Inkling 2's entries (inkling.metal)
   id<MTLComputePipelineState> short_conv, short_conv_rows, short_conv_state, clip_norm, depth_mix, depth_mix_reg, loop_gate, situ_mul, moe_route_sigmoid, attn_rel,
       attn_rel3, attn_rel_reduce, softcap;
@@ -1026,6 +1026,7 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
     k.silu = pipe("vv_silu", 256);  // each, as are hc_mix, hc_post and qsa_write
     k.hc_mix = pipe("vv_hc_mix", 256);
     k.hc_post = pipe("vv_hc_post", 256);
+    k.hc_post_norm = pipe("vv_hc_post_norm", 256);
     k.ple_gate = pipe("vv_ple_gate", 256);
     k.qsa_write = pipe("vv_qsa_write", 256);
     k.qsa_pool = pipe("vv_qsa_pool", 256);
@@ -2103,8 +2104,10 @@ static bool mmvq_mx(mtl_stream* s, const view& w, const view& x, const view& b, 
 
 // vv_mmvq1_* at x's rows (w's format has one), each row on its own: a threadgroup a row of each column group, or
 // under LARCH_METAL_ROW_SHARE from 2 rows, vv_mmvq1r_*'s simdgroups each run their columns for every row.
-static void mmvq1_each_row(mtl_stream* s, const view& w, const view& x, const view& b, const view& o, uint32_t c_f32) {
-  const mm_args a{x.rs, w.rs, o.rs, b.rs, u32(x.rows), u32(w.rows), u32(w.cols), b.b ? 1u : 0u, c_f32, 1.0f, 0.0f, 0};
+static void mmvq1_each_row(mtl_stream* s, const view& w, const view& x, const view& b, const view& o, uint32_t c_f32,
+                           u32 silu_n = 0) {
+  const mm_args a{x.rs, w.rs, o.rs, b.rs, u32(x.rows), u32(w.rows), u32(w.cols), b.b ? 1u : 0u, c_f32, 1.0f, 0.0f, 0,
+                  silu_n};
   const int64_t cols = MMVQ1_SG * MMVQ1_NR, col_groups = (w.rows + cols - 1) / cols;
   const id<MTLComputePipelineState> rows = x.rows >= 2 ? s->dev->k.mmvq1r[w.dtype] : nil;
   groups(s, rows ? rows : s->dev->k.mmvq1[w.dtype], {input(w), input(x), input_or(b, at(w)), at(o)}, a,
@@ -2112,11 +2115,14 @@ static void mmvq1_each_row(mtl_stream* s, const view& w, const view& x, const vi
 }
 
 // mmvq's dispatch on checked views. add (fused_proj_add, at most 2 rows): o is the f32 residual, and each kernel's
-// store_c adds its product rounded to f16 onto it (c_f32 2), vv_add's sum of mmvq's f16 output; the matrix tile
-// (mmvq_mx, 3 rows up) stores elsewhere, so it never takes an add.
-void mmvq_rows(larch_stream* vs, const view& w, const view& x, const view& b, const view& o, bool add = false) {
+// store_c adds its product rounded to f16 onto it (c_f32 2), vv_add's sum of mmvq's f16 output. silu_n (mmvq_silu, at
+// most 2 rows): o's columns below it stored as silu of their f16 value, vv_silu's. The matrix tile (mmvq_mx, 3 rows up)
+// stores elsewhere, so it never takes either.
+void mmvq_rows(larch_stream* vs, const view& w, const view& x, const view& b, const view& o, bool add = false,
+               u32 silu_n = 0) {
   const uint32_t c_f32 = add ? 2u : o.dtype == LARCH_F32 ? 1u : 0u;
-  const mm_args a{x.rs, w.rs, o.rs, b.rs, u32(x.rows), u32(w.rows), u32(w.cols), b.b ? 1u : 0u, c_f32, 1.0f, 0.0f, 0};
+  const mm_args a{x.rs, w.rs, o.rs, b.rs, u32(x.rows), u32(w.rows), u32(w.cols), b.b ? 1u : 0u, c_f32, 1.0f, 0.0f, 0,
+                  silu_n};
   auto* stream = static_cast<mtl_stream*>(vs);
   // Q8_0 at 1 row, Qwen 4's dense layers (356 calls a step in m18): 43 % of m18's 1-chat decode on mmvq's
   // one-column kernel (#48's profile, M5). From k MMVQ1_Q8_SPLIT_K a threadgroup's simdgroups split k for its
@@ -2129,10 +2135,10 @@ void mmvq_rows(larch_stream* vs, const view& w, const view& x, const view& b, co
     return;
   }
   if (x.rows == 1 && ks(vs).mmvq1[w.dtype]) {  // m1 decode 24.6 to 26.0 tok/s (M5, 10 Oct)
-    mmvq1_each_row(stream, w, x, b, o, c_f32);
+    mmvq1_each_row(stream, w, x, b, o, c_f32, silu_n);
     return;
   }
-  if (!add && mmvq_mx(stream, w, x, b, o, 3)) return;  // LARCH_METAL_DENSE_SPLASH from 3 rows; else the kernels below
+  if (!add && !silu_n && mmvq_mx(stream, w, x, b, o, 3)) return;  // LARCH_METAL_DENSE_SPLASH from 3 rows; else the kernels below
   // The K-quants from 3 rows (Q3_K from 2): the few-row MMA kernel beat the others at every m1 shape and row count
   // (M5, 10 Oct: 8 rows of 14336 x 4096 Q4_K 473 to 318 us, llama.cpp 319). At 2 rows the shared-x kernel won
   // for Q4_K, Q5_K and Q6_K (Q5_K 12288 x 2048: 140 vs 168 us), but on Q3_K it took 361 us to the MMA kernel's 138
@@ -2225,6 +2231,23 @@ larch_status quant_gemm(larch_stream* vs, const larch_tensor* w_quant, const lar
     if (!mmvq_mx(s, checked.b_t, checked.a, checked.bias, checked.c, 1))
       throw unsupported("quant_gemm: no matrix tile for this format, row count or alignment");
     s->check = false;  // as the dequant it stands in for
+  });
+}
+
+// mmvq's kernels with silu in store_c for the first silu_cols columns: Splash's low step in its down projection's
+// epilogue, one dispatch for mmvq then silu, so its bytes. UNSUPPORTED where mmvq would not store through store_c, before
+// anything is written: a planes w (its own tiles) and more than 2 rows (the matrix tile from 3), which the caller runs as
+// mmvq then silu.
+// ponytail: the matrix tile's store has no silu; give it one if Qwen 4's 3-16 row plain steps show the mixes' launches.
+larch_status mmvq_silu(larch_stream* vs, const larch_tensor* w_quant, const larch_tensor* x_f16, uint32_t silu_cols,
+                        const larch_tensor* out) {
+  return run("mmvq_silu", [&] {
+    const auto checked = cpu::check_mmvq_silu(sizer(vs), w_quant, x_f16, silu_cols, out);
+    native_weights(checked.b_t, "mmvq_silu");
+    if (checked.a.rows > 2) throw unsupported("mmvq_silu: more than 2 rows (mmvq's matrix tile stores on its own)");
+    writable(checked.c);
+    static_cast<mtl_stream*>(vs)->check = false;
+    mmvq_rows(vs, checked.b_t, checked.a, checked.bias, checked.c, false, silu_cols);
   });
 }
 
@@ -4443,6 +4466,25 @@ larch_status hc_post(larch_stream* vs, const larch_tensor* x, const larch_tensor
   });
 }
 
+// hc_post then hc_norm in one dispatch on hc_norm's grid and threadgroups (qwen4.metal's vv_hc_post_norm).
+larch_status hc_post_norm(larch_stream* vs, const larch_tensor* x, const larch_tensor* y,
+                           const larch_tensor* y2_or_null, const larch_tensor* inject, const larch_tensor* w, float eps,
+                           const larch_tensor* out) {
+  return run("hc_post_norm", [&] {
+    const cpu::hc_post_norm_checked c = cpu::check_hc_post_norm(sizer(vs), x, y, y2_or_null, inject, w, out);
+    const view xv = c.norm.x, yv = c.post.b, inj = c.post.out, wv = c.norm.w, o = c.norm.out;
+    const bool two = y2_or_null != nullptr;
+    const view y2v = two ? view(c.post2.b) : yv;  // bound, unread, without y2
+    writable(xv);
+    writable(o);
+    groups(static_cast<mtl_stream*>(vs), ks(vs).hc_post_norm,
+           {at(xv), input(yv), input(y2v), input(inj), input(wv), at(o)},
+           hc_post_norm_args{xv.rs, yv.rs, y2v.rs, inj.rs, wv.rs, o.rs, u32(wv.cols), two ? 1u : 0u,
+                             inj.dtype == LARCH_F32 ? 1u : 0u, eps},
+           xv.rows, norm_threads(wv.cols), wv.rows);
+  });
+}
+
 larch_status ple_gate(larch_stream* vs, const larch_tensor* x, const larch_tensor* key, const larch_tensor* value,
                        const larch_tensor* wk, const larch_tensor* wq, const larch_tensor* wc, float eps,
                        const larch_tensor* conv_in) {
@@ -5028,6 +5070,8 @@ static const vv_ops table = {
     .silu = silu,
     .hc_mix = hc_mix,
     .hc_post = hc_post,
+    .hc_post_norm = hc_post_norm,
+    .mmvq_silu = mmvq_silu,
     .ple_gate = ple_gate,
     .qsa_write = qsa_write,
     .qsa_pool = qsa_pool,

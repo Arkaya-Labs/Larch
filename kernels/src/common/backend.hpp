@@ -250,6 +250,11 @@ struct vv_ops {
                           const larch_tensor* out) = nullptr;
   larch_status (*hc_post)(larch_stream*, const larch_tensor* x, const larch_tensor* y,
                            const larch_tensor* inject) = nullptr;
+  larch_status (*hc_post_norm)(larch_stream*, const larch_tensor* x, const larch_tensor* y, const larch_tensor* y2,
+                                const larch_tensor* inject, const larch_tensor* w, float eps,
+                                const larch_tensor* out) = nullptr;
+  larch_status (*mmvq_silu)(larch_stream*, const larch_tensor* w, const larch_tensor* x, uint32_t silu_cols,
+                             const larch_tensor* out) = nullptr;
   larch_status (*ple_gate)(larch_stream*, const larch_tensor* x, const larch_tensor* key, const larch_tensor* value,
                             const larch_tensor* wk, const larch_tensor* wq, const larch_tensor* wc, float eps,
                             const larch_tensor* conv_in) = nullptr;

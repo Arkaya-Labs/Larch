@@ -766,6 +766,52 @@ fn the_expert_store_records_its_routing_profile() {
     }
 }
 
+/// Qwen 4's fused mix steps (`LARCH_HC_FUSE`: a block's posts deferred into the next mix's
+/// `larch_hc_post_norm`, silu in the down projection's `larch_mmvq_silu`) give the unfused logits bit for
+/// bit on both CPU devices and on GPU 0 where there is one (Metal's fused kernels): a prefill, decode
+/// steps and a step of two decode rows, with the first layer's experts on the device and in host
+/// memory, with the ABI 4 fused entries on and off, and with every fused call refused (the ops a
+/// backend without the steps runs).
+#[test]
+fn fused_mix_steps_give_the_unfused_logits() {
+    let path = model_file(Arch::Qwen4, "hc-fuse");
+    let gpu = Device::open(0).is_ok().then_some(0);
+    let ordinals = [CPU, CPU_COMPUTE].into_iter().chain(gpu);
+    for (ordinal, host) in ordinals.flat_map(|o| [0, 1].map(|h| (o, h))) {
+        let dev = Device::open(ordinal).unwrap();
+        let place = Placement {
+            cpu_expert_layers: host,
+            ..Placement::default()
+        };
+        let logits = |hc_fuse, fused, refuse| {
+            let s = Stream::new(&dev).unwrap();
+            let mut model = Transformer::load_placed(&path, &dev, &s, ROWS, place).unwrap();
+            model.set_hc_fuse(hc_fuse);
+            model.set_fused(Some(fused));
+            model.refuse_fused(refuse);
+            let mut run = Run::on(s, model, &dev, 2);
+            let toks = tokens(6, 3);
+            let mut out = run.sequence(0, &toks[..3], 3);
+            for (i, &t) in toks[3..5].iter().enumerate() {
+                out.extend(run.step(&[Part::decode(0, 3 + i as i32, t)]));
+            }
+            out.extend(run.step(&[Part::decode(0, 5, toks[5]), Part::decode(1, 0, toks[0])]));
+            out
+        };
+        for fused in [false, true] {
+            let what = format!("on {ordinal}, {host} host layers, fused entries {fused}");
+            let unfused = logits(false, fused, false);
+            same(&logits(true, fused, false), &unfused, &what);
+            same(
+                &logits(true, fused, true),
+                &unfused,
+                &format!("{what}, every fused call refused"),
+            );
+        }
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
 /// On Metal a load with host-expert layers still wraps the file: the host experts sit in the gaps
 /// between the wraps, copied from the map to the CPU device. It computes the logits of the same
 /// layers uploaded, bit for bit (a stream pool from a row count no step reaches makes the load

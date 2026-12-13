@@ -36,6 +36,10 @@ pub struct Routes {
     /// output bit for bit (larch-model's `exact_checks`). `1` forces them on, `0` off; `None` keeps them
     /// everywhere but Metal.
     pub exact_checks: Option<bool>,
+    /// `LARCH_HC_FUSE`: Qwen 4's fused stream-mix steps (`larch_hc_post_norm`, `larch_mmvq_silu`), chosen by
+    /// larch-model at load. `1` takes them; anything else keeps the unfused ops. They give the unfused ops'
+    /// bytes; off by default until a Mac A/B shows their speed.
+    pub hc_fuse: bool,
 }
 
 /// A tri-state switch: `1` forces the route on, `0` off, anything else leaves the measured-arch default.
@@ -62,6 +66,7 @@ pub fn routes() -> Routes {
                 .and_then(|v| v.parse().ok()),
             fused: env("LARCH_FUSED"),
             exact_checks: env("LARCH_EXACT_CHECKS"),
+            hc_fuse: env("LARCH_HC_FUSE") == Some(true),
         }
     })
 }
