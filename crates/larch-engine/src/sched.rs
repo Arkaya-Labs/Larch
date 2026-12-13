@@ -600,6 +600,32 @@ fn forced_guesses() -> usize {
     })
 }
 
+/// LARCH_GUESS_DRAFT_ALWAYS=1 (measuring only): each decoding sequence that may guess drafts at
+/// least one guess a step, its backoff aside, and the guess pool's second buy, on the draft's own
+/// chances, sizes its check, none where they do not pay ([`Scheduler::pool`]). It asks whether the
+/// first buy, on a sequence's acceptance before any draft, leaves steps plain that the draft's
+/// chances would check: at 1 chat on m18 (24 GB M5, 13 Dec, PH2) 16% of decode steps ran plain
+/// with the MTP block and 34% with a drafter file, at about 28 ms for one token.
+// ponytail: a switch until a Mac A/B at 1 chat weighs it; LARCH_GUESS_POOL=0's checks keep their
+// own pick and only lose the backoff.
+fn draft_always() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARCH_GUESS_DRAFT_ALWAYS").is_ok_and(|v| v == "1"))
+}
+
+/// One guess for each sequence `want` (the pool's first buy) left at none, in order, while the
+/// buy's `rows` and checking `seqs` hold one more ([`draft_always`]).
+fn at_least_one(want: &mut [usize], rows: usize, seqs: usize) {
+    let mut rows = rows.saturating_sub(want.iter().sum());
+    let mut seqs = seqs.saturating_sub(want.iter().filter(|&&k| k > 0).count());
+    for k in want.iter_mut().filter(|k| **k == 0) {
+        if rows == 0 || seqs == 0 {
+            break;
+        }
+        (*k, rows, seqs) = (1, rows - 1, seqs - 1);
+    }
+}
+
 /// LARCH_GUESS_TAPER=<n>: a check's most guesses falls from the load's (LARCH_DRAFTER_GUESSES)
 /// to `n` as more chats decode ([`taper`]). Unset or 0: every step keeps the load's. At 16
 /// conversations on the 24 GB M5 3 guesses beat 4 and 7 (SE2, GU1, 11 Dec) at 8 decoding chats,
@@ -4370,7 +4396,7 @@ impl Scheduler {
                 true => Unguessed::Grammar,
                 false => Unguessed::Own,
             })
-        } else if !r.hits.may_guess() && forced_guesses() == 0 {
+        } else if !r.hits.may_guess() && forced_guesses() == 0 && !draft_always() {
             Err(Unguessed::Backoff)
         } else {
             Ok(max)
@@ -4654,7 +4680,7 @@ impl Scheduler {
             Some(_) => Drafts::Sequence,
         };
         let forced = forced_guesses();
-        let want = if forced > 0 {
+        let mut want: Vec<usize> = if forced > 0 {
             let (mut rows, mut seqs) = (rows, seqs);
             (cands.iter())
                 .map(|&(_, max, _)| {
@@ -4685,6 +4711,9 @@ impl Scheduler {
                 plan.explore,
             )
         };
+        if forced == 0 && draft_always() {
+            at_least_one(&mut want, rows, seqs);
+        }
         // The probe, as in `guess`, where the pool left its sequence plain and room for it, and
         // a sure guesser's rows would pay, its draft included.
         let top = plan.decoding.next_power_of_two();
@@ -5975,6 +6004,21 @@ mod tests {
     use crate::Usage;
 
     const STOP: u32 = 7;
+
+    /// LARCH_GUESS_DRAFT_ALWAYS: each sequence the pool's first buy left plain asks one guess, in
+    /// order, while the buy's rows and checking sequences hold one more; one the buy sized keeps it.
+    #[test]
+    fn draft_always_asks_one_guess_within_the_budget() {
+        let mut want = [0, 3, 0, 0];
+        at_least_one(&mut want, 6, 3);
+        assert_eq!(want, [1, 3, 1, 0], "3 rows and 2 sequences left");
+        let mut want = [0, 0];
+        at_least_one(&mut want, 1, 4);
+        assert_eq!(want, [1, 0], "one row left");
+        let mut want = [2, 0];
+        at_least_one(&mut want, 2, 2);
+        assert_eq!(want, [2, 0], "no row left");
+    }
 
     impl Scheduler {
         /// Checks the 9.3 invariants: every block is owned once, and parked sequences are consistent.
