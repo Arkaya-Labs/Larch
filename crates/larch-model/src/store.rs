@@ -64,6 +64,16 @@ const READERS: usize = 8;
 /// `kLongChunkRoutes`.
 const LONG_CHUNK_ROUTES: i64 = 3;
 
+/// Whether a long chunk's `picks` routes likely pick an expert that has `prior` of its layer's
+/// `total` picks in the routing profile: one pick or more expected (`picks * prior / total >= 1`,
+/// about 63% to be picked), so the chunk reads it ahead. The experts a layer keeps in the file are
+/// its coldest: on Qwen 4 (m18) at 8 chats and 16 conversations the step picked 2.7-2.8% of those
+/// read ahead for chunks past [`LONG_CHUNK_ROUTES`] (about 1 GB a second of reads, 13 Dec).
+/// Without a profile (`total` 0) every one is likely.
+fn chunk_likely(picks: u64, prior: u64, total: u64) -> bool {
+    total == 0 || u128::from(picks) * u128::from(prior) >= u128::from(total)
+}
+
 /// How long a device-checked route waits for each answer before it gives up
 /// ([`store_link::TIMEOUT`]), which fails the step and every one after it
 /// ([`Transformer::store_status`]); [`Transformer::set_store_wait`] sets another. The device has no
@@ -1339,13 +1349,14 @@ impl Transformer {
         // A long chunk reads every expert the next store layer keeps in the file ahead, behind
         // this layer's reads, while the device runs this layer's experts and the next layer up to
         // its route.
-        let long = ids.shape()[0] * i64::from(m.used) >= LONG_CHUNK_ROUTES * i64::from(m.experts);
+        let picks = ids.shape()[0] * i64::from(m.used);
+        let long = picks >= LONG_CHUNK_ROUTES * i64::from(m.experts);
         let next = (layer + 1..st.slots.len()).find(|&i| st.slots(i).is_some());
         if st.chunk_ahead
             && long
             && let Some(next) = next
         {
-            state.start_chunk(next)?;
+            state.start_chunk(next, picks as u64)?;
         }
         let stats = &mut state.stats;
         stats.read_ns += t.elapsed().as_nanos() as u64;
@@ -1567,17 +1578,22 @@ impl State {
         }
     }
 
-    /// Starts reading every expert store layer `layer` keeps in the file, for a long chunk's step
-    /// there ([`State::land_chunk`]), behind every read a step needs now. One still in flight is
-    /// dropped first.
-    fn start_chunk(&mut self, layer: usize) -> Result<(), KError> {
+    /// Starts reading the experts store layer `layer` keeps in the file that a long chunk's `picks`
+    /// routes likely pick there ([`chunk_likely`]), for its step there ([`State::land_chunk`]),
+    /// behind every read a step needs now. One still in flight is dropped first.
+    fn start_chunk(&mut self, layer: usize, picks: u64) -> Result<(), KError> {
         self.drop_chunk_ahead()?;
         let l = (self.layers.get(layer))
             .and_then(Option::as_ref)
             .ok_or(KError::InvalidArg)?;
+        let total = l.prior.iter().fold(0u64, |a, &n| a.saturating_add(n));
+        let prior = |x: u32| l.prior.get(x as usize).copied().unwrap_or(0);
         let experts: Vec<u32> = (0..l.slot_of.len() as u32)
-            .filter(|&x| l.slot_of[x as usize] < 0)
+            .filter(|&x| l.slot_of[x as usize] < 0 && chunk_likely(picks, prior(x), total))
             .collect();
+        if experts.is_empty() {
+            return Ok(());
+        }
         let at: Vec<(u32, u32)> = experts.iter().map(|&x| (x, 0)).collect();
         let (pieces, _) = file_pieces(&l.regions, &at, |_, _, _| 0);
         self.stats.chunk_ahead += experts.len() as u64;
@@ -2218,7 +2234,7 @@ mod tests {
         let mut state = st.state();
         // Layer 1 keeps 3 and 2 in memory: the read-ahead reads 0 and 1. Its step picks 1 (read
         // ahead) and 3 (in memory), and 0 is left unpicked.
-        state.start_chunk(1).unwrap();
+        state.start_chunk(1, 4).unwrap();
         let (_, reads) = state.layers[1].as_ref().unwrap().table(&[1, 3, 3, 1]);
         assert_eq!(reads, vec![(1, 0)]);
         assert_eq!(state.land_chunk(&s, &st.buf, 1, &reads).unwrap(), vec![]);
@@ -2229,7 +2245,7 @@ mod tests {
         );
         // One for layer 1, landed at layer 0 (which keeps 0 and 1): nothing lands, both of layer
         // 0's picks in the file are left to read, and place 0 keeps what it held.
-        state.start_chunk(1).unwrap();
+        state.start_chunk(1, 4).unwrap();
         let (_, reads) = state.layers[0].as_ref().unwrap().table(&[2, 3]);
         assert_eq!(reads, vec![(2, 0), (3, 1)]);
         assert_eq!(state.land_chunk(&s, &st.buf, 0, &reads).unwrap(), reads);
@@ -2237,7 +2253,7 @@ mod tests {
         assert!(state.chunk_ahead.is_none());
         assert_eq!(state.stats.chunk_ahead_used, 1);
         // A slot step drops one in flight.
-        state.start_chunk(1).unwrap();
+        state.start_chunk(1, 4).unwrap();
         drop(state);
         let (rows, e) = (1i64, i64::from(tiny::EXPERTS));
         let at = DType::F32.bytes((rows * e) as u64);
@@ -2248,6 +2264,42 @@ mod tests {
         assert!(state.chunk_ahead.is_none());
         assert!(state.reader.early.is_empty());
         assert_eq!(state.stats.chunk_ahead, 6);
+    }
+
+    /// A long chunk reads ahead only the file's experts its picks likely pick by the routing
+    /// profile, all of them without one, and starts nothing where none is likely.
+    #[test]
+    fn a_chunk_reads_ahead_the_experts_its_picks_likely_pick() {
+        assert!(super::chunk_likely(4, 0, 0), "no profile: every expert");
+        assert!(super::chunk_likely(100, 1, 100) && !super::chunk_likely(99, 1, 100));
+        assert!(super::chunk_likely(u64::MAX, u64::MAX, u64::MAX));
+        let path = std::env::temp_dir().join(format!("larch-likely-{}.gguf", std::process::id()));
+        std::fs::write(&path, tiny::gguf(Arch::Qwen3Moe, 3)).unwrap();
+        let dev = Device::open(CPU).unwrap();
+        let s = Stream::new(&dev).unwrap();
+        let plan = ExpertPlan {
+            resident: vec![vec![0, 1], vec![3, 2]],
+            dynamic: false,
+            store: true,
+        };
+        let m = Transformer::load_cached(&path, &dev, &s, 8, &plan).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let st = m.store.as_ref().unwrap();
+        let mut state = st.state();
+        // Layer 1 keeps 0 and 1 in the file; the profile gives 0 1 of 100 picks and 1 99.
+        state.layers[1].as_mut().unwrap().prior = vec![1, 99, 0, 0];
+        let ahead = |state: &mut State, picks| {
+            state.start_chunk(1, picks).unwrap();
+            let experts = state.chunk_ahead.as_ref().map(|a| a.experts.clone());
+            state.drop_chunk_ahead().unwrap();
+            experts
+        };
+        assert_eq!(ahead(&mut state, 4), Some(vec![1]));
+        assert_eq!(ahead(&mut state, 100), Some(vec![0, 1]));
+        assert_eq!(state.stats.chunk_ahead, 3);
+        state.layers[1].as_mut().unwrap().prior = vec![0, 0, 50, 50];
+        assert_eq!(ahead(&mut state, 1 << 20), None, "neither in the profile");
+        assert_eq!(state.stats.chunk_ahead, 3);
     }
 
     /// With read-ahead, a replayed host step reads the next store layer's guessed picks with its
