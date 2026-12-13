@@ -3242,27 +3242,41 @@ impl Transformer {
         if let Some(q4) = &self.q4 {
             q4.refuse_unsupported(dev, s)?;
         }
-        // A store's prompt steps take mmvq_id_mixed at each of its experts' dtypes: one row on zeros
-        // each, the table at 512, x at 1024, the id at 1536, the output at 2048.
+        // A store's prompt steps take mmvq_id_mixed at each of its experts' dtypes, on zeros. Native: one row, the
+        // table at 512, x at 1024, the id at 1536, the output at 2048. Planes (LARCH_STORE_PLANES): the planes passes
+        // take whole 64-row tiles and a cold area past the hot slots, so one tile of hot experts at 0, one of cold at
+        // 17,408 (a Q8_0 tile, every planes format's largest, 16-byte aligned), the table at 34,816, x at 35,328, the
+        // id at 35,840 and the output [1, 1, 64] at 36,352.
         for dtype in self
             .store
             .as_ref()
             .map_or_else(Vec::new, store::Store::dtypes)
         {
+            let tile = planes::is_planes(dtype);
             let ran = (|| {
-                let b = Buffer::alloc(dev, 4096)?;
-                s.upload(&b, 0, &[0u8; 4096])?;
-                let w = Tensor::new(&b, 0, dtype, &[1, 256])?;
-                let table = Tensor::new(&b, 512, DType::I32, &[1])?;
-                let x = Tensor::new(&b, 1024, DType::F16, &[1, 256])?;
-                let ids = Tensor::new(&b, 1536, DType::I32, &[1, 1])?;
-                let out = Tensor::new(&b, 2048, DType::F16, &[1, 1, 1])?;
-                ops::mmvq_id_mixed(s, &w, &w, &table, &x, &ids, None, &out)?;
+                let (n, cold, at) = match tile {
+                    true => (planes::TILE_ROWS as i64, 17_408, 34_816),
+                    false => (1, 0, 512),
+                };
+                let b = Buffer::alloc(dev, at + 2048)?;
+                s.upload(&b, 0, &vec![0u8; (at + 2048) as usize])?;
+                let w = Tensor::new(&b, 0, dtype, &[n, 256])?;
+                let c = Tensor::new(&b, cold, dtype, &[n, 256])?;
+                let table = Tensor::new(&b, at, DType::I32, &[1])?;
+                let x = Tensor::new(&b, at + 512, DType::F16, &[1, 256])?;
+                let ids = Tensor::new(&b, at + 1024, DType::I32, &[1, 1])?;
+                let out = Tensor::new(&b, at + 1536, DType::F16, &[1, 1, n])?;
+                ops::mmvq_id_mixed(s, &w, &c, &table, &x, &ids, None, &out)?;
                 s.sync()
             })();
             match ran {
                 Err(KError::Unsupported) => {
-                    let ty = gguf::ggml_type(dtype).unwrap_or(0);
+                    // A planes dtype names its file's (GGUF) type.
+                    let native = [DType::Q3K, DType::Q4K, DType::Q5K, DType::Q6K, DType::Q8_0]
+                        .into_iter()
+                        .find(|&t| planes::planes(t) == Some(dtype))
+                        .unwrap_or(dtype);
+                    let ty = gguf::ggml_type(native).unwrap_or(0);
                     return Err(LoadError::UnsupportedQuant(ty));
                 }
                 r => r.map_err(backend)?,
