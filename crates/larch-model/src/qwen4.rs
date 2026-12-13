@@ -21,6 +21,14 @@
 //! - Of the fused entries, the MoE block's run, in their hyper-connected forms (`fused_moe_in`
 //!   without its norm, `fused_moe_down` written for the post); the others add into a residual of
 //!   one stream or norm it, so they are off.
+//! - Under `LARCH_HC_FUSE=1` ([`Qwen4::fuse`]), the mixes take Splash's fused steps
+//!   (runtime/model/Qwen4ExpTarget.cpp, kernels/shared/hyper_connection.metal), each the ops' bytes:
+//!   a block's posts wait for the next mix, whose `larch_hc_post_norm` adds them before it norms (a
+//!   layer's shared and routed experts' outputs both, in the unfused order), and the down projection
+//!   applies silu as it stores (`larch_mmvq_silu`), the up projection reading those columns in place.
+//!   A decode layer's mix launches go from 13 to 8. A layer's feed-forward posts still run on their
+//!   own before the n-gram table's layer, which reads the streams, and after the last layer, whose
+//!   streams the head gathers and the taps read ([`Transformer::defers`]).
 
 use super::qsa_pages::Routed;
 use super::store::Reader;
@@ -38,6 +46,14 @@ pub(super) struct Mix {
     pub down: W,
     pub up: W,
     pub inject: bool,
+}
+
+/// A block's output the streams have not taken yet (Splash's deferred combine): `y`, then `y2`, each times
+/// 2 sigmoid(`inject`), which the next mix's `larch_hc_post_norm` adds before it norms.
+struct Post<'a> {
+    y: Tensor<'a>,
+    y2: Option<Tensor<'a>>,
+    inject: Tensor<'a>,
 }
 
 /// The n-gram table's host side: the table in its part `file` from byte `at`, `row` bytes a row of
@@ -249,15 +265,19 @@ pub(super) struct Qwen4 {
     pub qsa: Option<Sparse>,
     /// The rows [`Model::host_rows`] staged for the next pass.
     pub primed: Cell<Option<i64>>,
+    /// `LARCH_HC_FUSE` at load ([`larch_kernels::Routes::hc_fuse`]): the mixes take the fused steps.
+    pub fuse: bool,
     /// The f32 norms and conv kernel.
     pub(super) buf: Buffer,
     /// f32 `[rows, hc d]`: the streams.
     pub(super) xw: Buffer,
     /// f16 `[rows, hc d]` (sized f32: the head's gathered rows pass through it): the normed streams.
     pub(super) xn: Buffer,
-    /// f16 `[rows, hc d]`: the gates.
+    /// f16 `[rows, hc d]`: the gates; under [`Qwen4::fuse`], from a feed-forward block's end to the next
+    /// layer's first mix, the shared expert's output `[rows, d]` waiting for its post.
     pub(super) gate: Buffer,
-    /// f16 `[rows, rank + hc]`: the down projection, then its silu `[rows, rank]` in `lo`.
+    /// f16 `[rows, rank + hc]`: the down projection, then its silu `[rows, rank]` in `lo` (in place under
+    /// [`Qwen4::fuse`] where the fused step runs).
     lo_inj: Buffer,
     lo: Buffer,
     /// i32 `0..max_rows`.
@@ -481,6 +501,7 @@ impl Qwen4 {
             ple,
             qsa,
             primed: Cell::new(None),
+            fuse: larch_kernels::routes().hc_fuse,
             buf,
             xw: alloc(DType::F32.bytes((rows * wide) as u64))?,
             xn: alloc(DType::F32.bytes((rows * wide) as u64))?,
@@ -1164,8 +1185,9 @@ impl Transformer {
     }
 
     /// Mix `m` of the streams `x` (f32 `[n, hc d]`) into `out` (f16 `[n, d]`), through the scratch at
-    /// `xn` and `gate` (f16 `[n, hc d]`); its inject (f16 `[n, hc]`, a view of the scratch) where it has
-    /// one.
+    /// `xn` and `gate` (f16 `[n, hc d]`), after adding `post` to the streams where given; its inject
+    /// (f16 `[n, hc]`, a view of the scratch) where it has one.
+    #[allow(clippy::too_many_arguments)]
     fn hc_mix<'a>(
         &'a self,
         s: &Stream,
@@ -1174,18 +1196,106 @@ impl Transformer {
         xn: &Tensor,
         gate: &Tensor,
         out: &Tensor,
+        post: Option<&Post>,
     ) -> Result<Option<Tensor<'a>>, KError> {
         let q = self.q4()?;
         let (n, d) = (x.shape()[0], i64::from(self.cfg.d_model));
+        let eps = self.cfg.rms_eps;
         let norm = Tensor::new(&q.buf, m.norm, DType::F32, &[q.hc, d])?;
-        ops::hc_norm(s, x, &norm, self.cfg.rms_eps, xn)?;
+        match post {
+            None => ops::hc_norm(s, x, &norm, eps, xn)?,
+            Some(p) => {
+                let (y, y2, inj) = (&p.y, p.y2.as_ref(), &p.inject);
+                match self.fused_call(false, || {
+                    ops::hc_post_norm(s, x, y, y2, inj, &norm, eps, xn)
+                }) {
+                    Err(KError::Unsupported) => {
+                        for y in std::iter::once(y).chain(y2) {
+                            ops::hc_post(s, x, y, inj)?;
+                        }
+                        ops::hc_norm(s, x, &norm, eps, xn)?;
+                    }
+                    r => r?,
+                }
+            }
+        }
         let lo_inj = Tensor::new(&q.lo_inj, 0, DType::F16, &[n, m.down.shape[0]])?;
-        self.linear(s, m.down, None, xn, &lo_inj)?;
-        let lo = Tensor::new(&q.lo, 0, DType::F16, &[n, q.rank])?;
-        ops::silu(s, &lo_inj.cols(0, q.rank)?, &lo)?;
+        // The fused step stands in for `linear`'s mmvq only where both projections take it, so the up
+        // projection reads its columns in place on mmvq too (larch.h's mmvq takes row strides). Not on
+        // planes (LARCH_METAL_DENSE_PLANES), whose tiles read 16-byte aligned rows and have no silu.
+        let native = |w: W| !crate::planes::is_planes(w.dtype);
+        let fused = q.fuse
+            && native(m.down)
+            && native(m.up)
+            && self.takes_mmvq(m.down, n)
+            && self.takes_mmvq(m.up, n);
+        let silu_in_down = fused && {
+            let (w, rank) = (self.t(m.down)?, q.rank as u32);
+            match self.fused_call(true, || ops::mmvq_silu(s, &w, xn, rank, &lo_inj)) {
+                Err(KError::Unsupported) => false,
+                r => r.map(|()| true)?,
+            }
+        };
+        let lo = match silu_in_down {
+            true => lo_inj.cols(0, q.rank)?,
+            false => {
+                self.linear(s, m.down, None, xn, &lo_inj)?;
+                let lo = Tensor::new(&q.lo, 0, DType::F16, &[n, q.rank])?;
+                ops::silu(s, &lo_inj.cols(0, q.rank)?, &lo)?;
+                lo
+            }
+        };
         self.linear(s, m.up, None, &lo, gate)?;
         ops::hc_mix(s, xn, gate, out)?;
         m.inject.then(|| lo_inj.cols(q.rank, q.hc)).transpose()
+    }
+
+    /// Whether layer `i`'s feed-forward block leaves its posts to the next layer's first mix (Splash's
+    /// deferred combine): under [`Qwen4::fuse`], for a trunk layer that is not the last (the head gathers
+    /// the streams' rows and the taps read them) and whose next layer is not the n-gram table's (which
+    /// reads the streams before its mix). The MTP block is past the last trunk layer.
+    fn defers(&self, q: &Qwen4, i: usize) -> bool {
+        q.fuse && i + 1 < self.layers.len() && q.ple.as_ref().is_none_or(|p| p.layer != i + 1)
+    }
+
+    /// The posts layer `i - 1` left to layer `i`'s first mix ([`Transformer::defers`]) for `rows` rows:
+    /// its shared expert's output (in the scratch gate) where it has one, then its block's (in t), by
+    /// its feed-forward mix's inject.
+    fn deferred_post<'a>(
+        &'a self,
+        q: &'a Qwen4,
+        i: usize,
+        rows: i64,
+    ) -> Result<Option<Post<'a>>, KError> {
+        let Some(prev) = i.checked_sub(1).filter(|&p| self.defers(q, p)) else {
+            return Ok(None);
+        };
+        let d = i64::from(self.cfg.d_model);
+        let t = Tensor::new(&self.sc.t, 0, DType::F16, &[rows, d])?;
+        let inject = Tensor::new(&q.lo_inj, 0, DType::F16, &[rows, q.rank + q.hc])?;
+        let inject = inject.cols(q.rank, q.hc)?;
+        Ok(Some(match self.layers[prev].ffn {
+            Ffn::Moe {
+                shared: Some(_), ..
+            } => Post {
+                y: Tensor::new(&q.gate, 0, DType::F16, &[rows, d])?,
+                y2: Some(t),
+                inject,
+            },
+            _ => Post {
+                y: t,
+                y2: None,
+                inject,
+            },
+        }))
+    }
+
+    /// Sets [`Qwen4::fuse`] in place of `LARCH_HC_FUSE`'s, for A/B runs in one process; nothing on
+    /// another model.
+    pub fn set_hc_fuse(&mut self, on: bool) {
+        if let Some(q) = self.q4.as_mut() {
+            q.fuse = on;
+        }
     }
 
     /// The streams of the step's `rows` rows, the scratch's normed streams and gates.
@@ -1237,7 +1347,8 @@ impl Transformer {
             self.ple(s, p, &xw, &xn, &gate, &h, state)?;
         }
         let [attn, ffn] = &q.mixes[i];
-        let inject = self.hc_mix(s, attn, &xw, &xn, &gate, &h)?;
+        let pending = self.deferred_post(q, i, rows)?;
+        let inject = self.hc_mix(s, attn, &xw, &xn, &gate, &h, pending.as_ref())?;
         let inject = inject.ok_or(KError::InvalidArg)?;
         let added = match &l.mixer {
             Mixer::Attn(a) => self.attention(s, b, kv, a, io, &h, &t, &x)?,
@@ -1246,7 +1357,15 @@ impl Transformer {
         if added {
             return Err(KError::InvalidArg);
         }
-        ops::hc_post(s, &xw, &t, &inject)?;
+        // Under fuse the block's post waits for the feed-forward mix, which nothing before it reads.
+        let post = Post {
+            y: t,
+            y2: None,
+            inject,
+        };
+        if !q.fuse {
+            ops::hc_post(s, &xw, &t, &inject)?;
+        }
         let host_h = match (&l.ffn, &sc.route, self.moe) {
             (Ffn::Moe { host: true, .. }, Some(route), Some(m)) => {
                 let used = i64::from(m.used);
@@ -1256,15 +1375,19 @@ impl Transformer {
             _ => None,
         };
         let h = host_h.as_ref().unwrap_or(&h);
-        let inject = self.hc_mix(s, ffn, &xw, &xn, &gate, h)?;
+        let inject = self.hc_mix(s, ffn, &xw, &xn, &gate, h, q.fuse.then_some(&post))?;
         let inject = inject.ok_or(KError::InvalidArg)?;
+        let defers = self.defers(q, i);
         match l.ffn {
             Ffn::Dense { gate, up, down } => {
                 self.dense_ffn(s, gate, up, down, h, &t, None)?;
             }
-            Ffn::Moe { .. } => self.hc_moe(s, i, l.ffn, h, &t, &x, [&xw, &inject])?,
+            Ffn::Moe { .. } => self.hc_moe(s, i, l.ffn, h, &t, &x, [&xw, &inject], defers)?,
         }
-        ops::hc_post(s, &xw, &t, &inject)
+        match defers {
+            true => Ok(()),
+            false => ops::hc_post(s, &xw, &t, &inject),
+        }
     }
 
     /// Layer `i`'s MoE block `ffn` of `h`: the shared expert's output posted to the streams by `post`
@@ -1272,7 +1395,9 @@ impl Transformer {
     /// post. llama.cpp adds the two before the post; the post is linear in them, so each takes its
     /// own. Where they run, the fused entries: `fused_moe_in` without its norm (the mix made `h`),
     /// then `fused_moe_gate_up` and `fused_moe_down` written into `t`. Each gives its ops' bytes, so
-    /// a check, which runs the ops, still matches decode.
+    /// a check, which runs the ops, still matches decode. Where the layer `defers` its posts, the
+    /// shared expert's output waits unposted in the scratch gate instead
+    /// ([`Transformer::deferred_post`]).
     #[allow(clippy::too_many_arguments)]
     fn hc_moe(
         &self,
@@ -1283,6 +1408,7 @@ impl Transformer {
         t: &Tensor,
         x: &Tensor,
         [xw, inject]: [&Tensor; 2],
+        defers: bool,
     ) -> Result<(), KError> {
         let Ffn::Moe {
             router,
@@ -1298,6 +1424,7 @@ impl Transformer {
             return Err(KError::InvalidArg);
         };
         let rows = h.shape()[0];
+        let waiting = Tensor::new(&self.q4()?.gate, 0, DType::F16, &[rows, h.shape()[1]])?;
         let made = match self.moe_in_fusable(i, shared.as_ref(), rows) {
             true => Some(self.fused_moe_in(s, i, None, h, router, host, shared, false)?),
             false => None,
@@ -1307,17 +1434,27 @@ impl Transformer {
                 // The shared expert's down, as `shared_ffn` ends: through the scratch gate, since its
                 // activation waits in t.
                 if let Some((w, act, sg)) = &sh {
-                    let y = Tensor::new(&self.sc.gate, 0, DType::F16, &[rows, h.shape()[1]])?;
+                    let y = match defers {
+                        true => waiting,
+                        false => Tensor::new(&self.sc.gate, 0, DType::F16, &[rows, h.shape()[1]])?,
+                    };
                     self.linear(s, *w, None, act, &y)?;
                     ops::sigmoid_mul(s, &y, sg, &y)?;
-                    ops::hc_post(s, xw, &y, inject)?;
+                    if !defers {
+                        ops::hc_post(s, xw, &y, inject)?;
+                    }
                 }
                 Some((ids, weights))
             }
             None => {
                 if let Some(sh) = shared {
-                    self.shared_ffn(s, &sh, h, t)?;
-                    ops::hc_post(s, xw, t, inject)?;
+                    match defers {
+                        true => self.shared_ffn(s, &sh, h, &waiting)?,
+                        false => {
+                            self.shared_ffn(s, &sh, h, t)?;
+                            ops::hc_post(s, xw, t, inject)?;
+                        }
+                    }
                 }
                 None
             }
@@ -1373,7 +1510,7 @@ impl Transformer {
         ops::embed(s, &xw, ids, &xs)?;
         let xn = Tensor::new(&q.gate, 0, DType::F16, &[n, wide])?;
         let gate = Tensor::new(&q.xn, 0, DType::F16, &[n, wide])?;
-        self.hc_mix(s, head, &xs, &xn, &gate, out)?;
+        self.hc_mix(s, head, &xs, &xn, &gate, out, None)?;
         Ok(())
     }
 

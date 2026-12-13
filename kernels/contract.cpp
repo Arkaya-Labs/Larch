@@ -561,6 +561,25 @@ static const std::vector<op> OPS = with_bad_pools({
      [](larch_stream* s, const larch_tensor* const* t) { return lacking(larch_hc_mix(s, t[0], t[1], t[2])); }},
     {"hc_post", {{{1, 256}, F32}, {{1, 128}, F16}, {{1, 2}, F16 | F32}},
      [](larch_stream* s, const larch_tensor* const* t) { return lacking(larch_hc_post(s, t[0], t[1], t[2])); }},
+    {"hc_post_norm",
+     {{{1, 256}, F32}, {{1, 128}, F16}, {{1, 128}, F16 | OPT}, {{1, 2}, F16 | F32}, {{2, 128}, F32}, {{1, 256}, F16}},
+     [](larch_stream* s, const larch_tensor* const* t) {
+       return lacking(larch_hc_post_norm(s, t[0], t[1], t[2], t[3], t[4], 1e-6f, t[5]));
+     }},
+    {"hc_post_norm, y narrower than w's d",
+     {{{1, 256}, F32}, {{1, 64}, F16}, {{1, 4}, F16}, {{2, 128}, F32}, {{1, 256}, F16}},
+     [](larch_stream* s, const larch_tensor* const* t) {
+       return lacking(larch_hc_post_norm(s, t[0], t[1], nullptr, t[2], t[3], 1e-6f, t[4]));
+     },
+     true},
+    {"mmvq_silu", {{{2, 256}, QUANT}, {{1, 256}, F16}, {{1, 2}, F16}},
+     [](larch_stream* s, const larch_tensor* const* t) { return lacking(larch_mmvq_silu(s, t[0], t[1], 1, t[2])); }},
+    {"mmvq_silu, silu_cols 0", {{{2, 256}, QUANT}, {{1, 256}, F16}, {{1, 2}, F16}},
+     [](larch_stream* s, const larch_tensor* const* t) { return lacking(larch_mmvq_silu(s, t[0], t[1], 0, t[2])); },
+     true},
+    {"mmvq_silu, silu_cols past out", {{{2, 256}, QUANT}, {{1, 256}, F16}, {{1, 2}, F16}},
+     [](larch_stream* s, const larch_tensor* const* t) { return lacking(larch_mmvq_silu(s, t[0], t[1], 3, t[2])); },
+     true},
     {"ple_gate",
      {{{1, 256}, F32}, {{1, 256}, F16}, {{1, 128}, F16}, {{2, 128}, F32}, {{2, 128}, F32}, {{2, 128}, F32},
       {{1, 256}, F16}},

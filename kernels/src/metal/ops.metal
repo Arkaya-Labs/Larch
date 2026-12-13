@@ -28,16 +28,22 @@ kernel void vv_perf_copy(device const uchar* source [[buffer(0)]], device uchar*
 
 // Element (r, n) of a matmul's c: bias[n] added when there is one, then stored as c's f32 or f16. c_f32 2
 // (fused_proj_add's mmvq): c is the f32 residual, and the product rounded to f16, as mmvq stores it, is added onto
-// it as vv_add adds it.
+// it as vv_add adds it. Columns below p.silu_n (mmvq_silu's, f16 out, no bias) store qwen4.metal's vv_silu of the
+// f16 value instead, in its expression: Splash's down projection's low-step epilogue (gguf_epilogue's
+// EpHyperLow), bit for bit mmvq then silu.
 void store_c(device uchar* c, constant mm_args& p, bytes_in bias, uint r, uint n, float v) {
   if (p.has_bias) v += at<float>(bias, p.bias_rs, n);
   device uchar* row = c + r * p.c_rs;
-  if (p.c_f32 == 2)
+  if (p.c_f32 == 2) {
     ((device float*)row)[n] = ((device const float*)row)[n] + float(half(v));
-  else if (p.c_f32)
+  } else if (p.c_f32) {
     ((device float*)row)[n] = v;
-  else
+  } else if (n < p.silu_n) {
+    const float h = float(half(v));
+    ((device half*)row)[n] = half(h / (1.0f + exp(-h)));
+  } else {
     ((device half*)row)[n] = half(v);
+  }
 }
 
 // embed, quant table: thread (c, r) decodes sub-block c of row ids[r]. rs0 table, rs1 ids, rs2 out.

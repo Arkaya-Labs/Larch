@@ -112,6 +112,7 @@ struct mm_args {
   u32 m, n, k, has_bias, c_f32;
   float alpha, beta;
   u32 m_fast;  // gemm: the grid's x walks c's row tiles (else its column tiles); 0 elsewhere
+  u32 silu_n;  // mmvq_silu: c's columns below it take vv_silu's silu of their f16 value (store_c); 0 elsewhere
 };
 
 /// mmvq_id: row r's slot j multiplies x's row r (x_slot_rs 0) or (r, j) by row ids[r, j] * n + column of w.
@@ -476,6 +477,12 @@ struct sample_row {
 struct hc_args {
   u64 x_rs, y_rs, z_rs, out_rs;
   u32 d, hc, inj_f32;
+  float eps;
+};
+/// hc_post_norm: threadgroup (row, stream) of hc_norm's; y2 read only where has_y2.
+struct hc_post_norm_args {
+  u64 x_rs, y_rs, y2_rs, inj_rs, w_rs, out_rs;
+  u32 d, has_y2, inj_f32;
   float eps;
 };
 struct ple_args {

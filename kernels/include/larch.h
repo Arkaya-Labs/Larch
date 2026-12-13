@@ -816,6 +816,18 @@ larch_status larch_hc_mix(larch_stream*, const larch_tensor* xn, const larch_ten
 /* The streams' update, in place: x[r, s] += 2 sigmoid(inject[r, s]) y[r] per stream s, in f32. x: f32 [rows, hc d].
  * y: f16 [rows, d]. inject: f16 or f32 [rows, hc]. */
 larch_status larch_hc_post(larch_stream*, const larch_tensor* x, const larch_tensor* y, const larch_tensor* inject);
+/* Two fused steps of the streams' mix, after Splash's (runtime/metal/kernels/shared/hyper_connection.metal: its mix
+ * norm first adds the block output before it, and its down projection applies the low step's silu as it stores).
+ * Each gives the ops it stands for bit for bit on the same backend, which run in its place where it answers
+ * UNSUPPORTED.
+ * larch_hc_post_norm: larch_hc_post(x, y, inject), then with y2 larch_hc_post(x, y2, inject), then
+ * larch_hc_norm(x, w, eps, out). larch_mmvq_silu: larch_mmvq(w_quant, x_f16, NULL, out), then larch_silu of out's
+ * first silu_cols columns in place, 0 < silu_cols <= out's width. */
+larch_status larch_hc_post_norm(larch_stream*, const larch_tensor* x, const larch_tensor* y,
+                                  const larch_tensor* y2_or_null, const larch_tensor* inject, const larch_tensor* w,
+                                  float eps, const larch_tensor* out);
+larch_status larch_mmvq_silu(larch_stream*, const larch_tensor* w_quant, const larch_tensor* x_f16,
+                               uint32_t silu_cols, const larch_tensor* out);
 /* Qwen 4's n-gram embedding gate on the streams x (f32 [rows, hc d]), in place. Per row r and stream s, in f32:
  * k = rmsnorm(key[r, s]) wk[s] and q = rmsnorm(x[r, s]) wq[s] (eps each), t = sum(k q) / sqrt(d),
  * g = sigmoid(sgn(t) sqrt(max(|t|, 1e-6))) and v = g value[r]; then conv_in[r, s] = rmsnorm(v) wc[s] and

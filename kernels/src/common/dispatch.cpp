@@ -891,6 +891,23 @@ larch_status larch_hc_post(larch_stream* s, const larch_tensor* x, const larch_t
   VV_FORWARD(s, hc_post, s, x, y, inject);
 }
 
+larch_status larch_hc_post_norm(larch_stream* s, const larch_tensor* x, const larch_tensor* y,
+                                  const larch_tensor* y2_or_null, const larch_tensor* inject, const larch_tensor* w,
+                                  float eps, const larch_tensor* out) {
+  if (s && !s->ops->hc_post_norm)
+    return unsupported("hc_post_norm", s, NO_OP,
+                       [&](const cpu::sizer& b) { cpu::check_hc_post_norm(b, x, y, y2_or_null, inject, w, out); });
+  VV_FORWARD(s, hc_post_norm, s, x, y, y2_or_null, inject, w, eps, out);
+}
+
+larch_status larch_mmvq_silu(larch_stream* s, const larch_tensor* w_quant, const larch_tensor* x_f16,
+                               uint32_t silu_cols, const larch_tensor* out) {
+  if (s && (!s->ops->mmvq_silu || no_weights(s, w_quant)))
+    return unsupported("mmvq_silu", s, s->ops->mmvq_silu ? NO_WEIGHTS : NO_OP,
+                       [&](const cpu::sizer& b) { cpu::check_mmvq_silu(b, w_quant, x_f16, silu_cols, out); });
+  VV_FORWARD(s, mmvq_silu, s, w_quant, x_f16, silu_cols, out);
+}
+
 larch_status larch_ple_gate(larch_stream* s, const larch_tensor* x, const larch_tensor* key, const larch_tensor* value,
                               const larch_tensor* wk, const larch_tensor* wq, const larch_tensor* wc, float eps,
                               const larch_tensor* conv_in) {

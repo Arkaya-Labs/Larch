@@ -1595,6 +1595,41 @@ pub fn hc_post(s: &Stream, x: &Tensor, y: &Tensor, inject: &Tensor) -> Result<()
     check(unsafe { sys::larch_hc_post(s.raw, &x, &y, &i) })
 }
 
+/// [`hc_post`] of `y`, then of `y2` where given, then [`hc_norm`] of the streams into `out`, in one call that gives
+/// those ops' bytes (Splash's combining mix norm). `y`'s width is `w`'s `d`. A GPU backend may answer
+/// [`KError::Unsupported`]: run the ops then.
+#[allow(clippy::too_many_arguments)]
+pub fn hc_post_norm(
+    s: &Stream,
+    x: &Tensor,
+    y: &Tensor,
+    y2: Option<&Tensor>,
+    inject: &Tensor,
+    w: &Tensor,
+    eps: f32,
+    out: &Tensor,
+) -> Result<(), KError> {
+    let (x, y, y2, i) = (written(s, x)?, on(s, y)?, on_opt(s, y2)?, on(s, inject)?);
+    let (w, o) = (on(s, w)?, written(s, out)?);
+    // SAFETY: see the module docs.
+    check(unsafe { sys::larch_hc_post_norm(s.raw, &x, &y, ptr(&y2), &i, &w, eps, &o) })
+}
+
+/// [`mmvq`] without a bias, then [`silu`] of `out`'s first `silu_cols` columns in place, in one call that gives
+/// those ops' bytes (Splash's down projection with the low step in its epilogue). `out` f16. A GPU backend may
+/// answer [`KError::Unsupported`]: run the ops then.
+pub fn mmvq_silu(
+    s: &Stream,
+    w: &Tensor,
+    x: &Tensor,
+    silu_cols: u32,
+    out: &Tensor,
+) -> Result<(), KError> {
+    let (w, x, o) = (on(s, w)?, on(s, x)?, written(s, out)?);
+    // SAFETY: see the module docs.
+    check(unsafe { sys::larch_mmvq_silu(s.raw, &w, &x, silu_cols, &o) })
+}
+
 /// Qwen 4's n-gram embedding gate on the streams `x` in place, writing the conv's input `conv_in`
 /// (larch.h `larch_ple_gate`).
 #[allow(clippy::too_many_arguments)]
