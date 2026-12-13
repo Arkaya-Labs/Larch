@@ -2031,11 +2031,18 @@ impl Transformer {
         };
         // The SSD expert store takes the plan's split layers: their experts leave the weights as a
         // split layer's do, into the store buffer and the file, not host memory.
-        // LARCH_STORE_PLANES=1 (Metal, off by default): the store's slots hold its experts as planes, repacked
-        // as each read lands, so prompts and checks read them through the planes passes (mmvq_id_mixed's
-        // hot slots and cold temporary area alike) where a store load otherwise keeps them native.
+        // LARCH_STORE_PLANES (Metal): the store's slots hold its experts as planes, repacked as each read
+        // lands, so prompts and checks read them through the planes passes (mmvq_id_mixed's hot slots and
+        // cold temporary area alike) where a store load otherwise keeps them native. On for Qwen 4 on Metal
+        // unless =0, and for other archs only with =1. m18 on the 24 GB M5 (13 Dec, XP1, dense planes in both
+        // arms, back to back): pp1024 +7.7 %, pp8192 +10.7 %, plain serve +2.6 %, +9.4 % and +18.4 % at 4 and 8
+        // chats and 16 conversations (ahead in both halves of each), parity as native.
         let store_planes = || -> Result<bool, LoadError> {
-            if !std::env::var("LARCH_STORE_PLANES").is_ok_and(|v| v == "1") {
+            let on = match std::env::var("LARCH_STORE_PLANES") {
+                Ok(v) => v == "1",
+                Err(_) => cfg.arch == Arch::Qwen4 && device_backend == Backend::Metal,
+            };
+            if !on {
                 return Ok(false);
             }
             let why = match () {
