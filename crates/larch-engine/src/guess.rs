@@ -768,7 +768,7 @@ impl Draft {
                 }
                 Kind::Mtp { d, caches } => {
                     let t = model.transformer().expect("the model with the block");
-                    d.propose(t, s, &caches[i], 1, 2).unwrap();
+                    d.propose(t, s, &caches[i], 1, &[], 2).unwrap();
                     d.last_logits(s).unwrap()
                 }
             };
@@ -851,7 +851,8 @@ impl DraftStep<'_> {
                     return;
                 };
                 let n = max.min(MTP_GUESSES as usize) as u32;
-                d.propose(t, self.s, &caches[i], anchor, n)
+                let before = &tokens[..tokens.len() - 1];
+                d.propose(t, self.s, &caches[i], anchor, before, n)
                     .map(|g| (g, Vec::new()))
             }
         };
