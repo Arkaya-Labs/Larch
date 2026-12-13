@@ -210,13 +210,17 @@ struct kernels {
 //   attention over the paged pool, macOS 26.2 and the tensor API); 0 keeps vv_attn_flash, for A/B timing.
 // LARCH_METAL_ATTN_NAX_HM (default 0): 1 launches vv_attn_paged_nax with the q head as grid x (the _hm kernels),
 //   for A/B timing at long contexts.
-// LARCH_METAL_ATTN_NAX_Q8 (default 0): a prefill over q8_0 pages takes vv_attn_paged_nax*_q8, which decodes each K
+// LARCH_METAL_ATTN_NAX_Q8 (default 1): a prefill over q8_0 pages takes vv_attn_paged_nax*_q8, which decodes each K
 //   and V fragment as it loads it, instead of vv_kv_decode_q8 decoding the call's blocks into kv16_scratch, an f16
-//   layer of the whole pool, first. The tiles meet the same f16 values, so the output keeps its bits; the stream
+//   layer of the whole pool, first (0). The tiles meet the same f16 values, so the output keeps its bits; the stream
 //   holds no f16 layer, and the engine's fit (fit.rs kv_block_charge, which reads this switch) stops charging each
 //   KV block one layer of f16 K and V (q36: ~32 KB on ~164 KB, ~19% more blocks in the same bytes). Without the
-//   kernel (no NAX) a q8_0 prefill takes attn_flash_q8, which needs no scratch either. Off until a Mac A/B times
-//   prompt attention at 2K, 8K and 32K keys and serve at 8 and 16 chats.
+//   kernel (no NAX) a q8_0 prefill takes attn_flash_q8, which needs no scratch either. Measured (Mac job AQ1, M5,
+//   q36, 12 Dec): the kernel alone is ~2x slower (metal_perf attn-prefill, 512 rows, 16 q / 2 kv heads: 1,813 ->
+//   3,668 us at 2K keys, 37,862 -> 71,326 at 32K), prompt steps 5-7% longer in serve, but plain serve's plan keeps
+//   5 guessing chats instead of 4 (kv_blocks 2,685 -> 2,917): 8 chats 150.34 -> 153.32 tok/s (+2.0%), 16
+//   conversations 161.21 -> 165.75 (+2.8%, every run above every run), parity identical to the last digit.
+//   ponytail: decode a fixed chunk of blocks at a time instead, to keep the memory without the inner-loop decode.
 // LARCH_METAL_VERIFY_ONE_ROW (default 0): 1 runs mmvq_verify (the exact check steps' projections) on the kernels a
 //   one-row decode takes, every row on its own (vv_mmvq1_* at all its rows in one call, the other formats one row a
 //   call), so a checked row gets a drafter-off decode's bits and a one-row step pays no staged-tile cost; 0 keeps
@@ -391,7 +395,7 @@ struct feed {
        dense_planes = true, sp_top16 = true, span_wide = true, mx_pad = true, gemv_mx = true, mx_join = true,
        moe_keep = true, norm_staged = true, moe_tail_reduce = true, shared_join = true, moe_shared = true,
        pf_whole = true, span_q8 = true, moe_in_place = false, moe_exact_grid = false, moe_group_scatter = true,
-       attn_nax_q8 = false;
+       attn_nax_q8 = true;
   uint32_t moe_staged_rows = 0, span_splits = 0, pl_tile_rows = 0, span_split_blocks = ATTN_SPAN_SPLIT_BLOCKS;
   uint32_t moe_group_pairs = 2 * PL_GROUP_MAX_PAIRS;  // LARCH_METAL_MOE_GROUP_PAIRS
 };
@@ -4145,9 +4149,9 @@ void attend(larch_stream* vs, const attn_view& a, const larch_kv_pool* pool, uin
     // blocks the call reads decode to an f16 layer (vv_kv_decode_q8, larch.h's q8_0 read, so bit for bit the f16
     // pages that read gives), and vv_attn_paged_nax runs on it unchanged. attn_flash_q8 staged each block per tile
     // instead: 290 vs 69 ms a call on f16 pages at 1,600 rows over 20k positions (M5, the 35B MoE, 29 Nov).
-    // The engine's fit charges the f16 layer (fit.rs kv_block_bytes).
-    // With LARCH_METAL_ATTN_NAX_Q8 the q8_0 kernel reads the pages in place instead, and no call decodes a layer
-    // (the fit no longer charges one): without that kernel a q8_0 prefill keeps attn_flash_q8.
+    // The engine's fit charges the f16 layer under LARCH_METAL_ATTN_NAX_Q8=0 (fit.rs kv_block_charge).
+    // With LARCH_METAL_ATTN_NAX_Q8 (the default) the q8_0 kernel reads the pages in place instead, and no call decodes
+    // a layer (the fit then charges none): without that kernel a q8_0 prefill keeps attn_flash_q8.
     constexpr int64_t Q8_NAX_ROWS = 32;
     const bool in_place = q8 && stream->dev->fed.attn_nax_q8;
     if (const id<MTLComputePipelineState> nax = in_place ? k.attn_paged_nax_q8[wide] : k.attn_paged_nax[wide];

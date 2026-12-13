@@ -288,7 +288,8 @@ PAGED_NAX("vv_attn_paged_nax256", 256, 2, 4, false, false)
 PAGED_NAX("vv_attn_paged_nax64_hm", 64, 4, 1, true, false)
 PAGED_NAX("vv_attn_paged_nax128_hm", 128, 4, 1, true, false)
 PAGED_NAX("vv_attn_paged_nax256_hm", 256, 2, 4, true, false)
-// q8_0 pages in place (LARCH_METAL_ATTN_NAX_Q8): the same tiles, each K and V fragment decoded as it loads.
+// q8_0 pages in place (LARCH_METAL_ATTN_NAX_Q8, on by default): the same tiles, each K and V fragment decoded as
+// it loads.
 PAGED_NAX("vv_attn_paged_nax64_q8", 64, 4, 1, false, true)
 PAGED_NAX("vv_attn_paged_nax128_q8", 128, 4, 1, false, true)
 PAGED_NAX("vv_attn_paged_nax256_q8", 256, 2, 4, false, true)
