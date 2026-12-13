@@ -455,8 +455,9 @@ impl MtpDrafter {
     /// chance of each over the rows it scored: each step one row, on the device, with one download
     /// at the end. Each guess scores the head's first rows that a DFlash
     /// draft's would ([`crate::dflash::draft_vocab`]: for Qwen 3.5, 3.6 and 4 the Latin-script and
-    /// code tokens while the text stays among them), on a head that may score them alone, else the
-    /// whole vocabulary: the head's rows are most of a guess's bytes (Qwen 4's q8_0 head, 0.54 GB,
+    /// code tokens while the text stays among them; on a Mac that tier's first 32,768 rows,
+    /// [`crate::dflash::mtp_vocab`]), on a head that may score them alone, else the whole
+    /// vocabulary: the head's rows are most of a guess's bytes (Qwen 4's q8_0 head, 0.54 GB,
     /// against its block's ~40 MB), and the check keeps or drops each guess, so the output never
     /// changes. Leaves `c`'s positions as they were (its K and V past them are the next observe's
     /// to overwrite).
@@ -471,7 +472,7 @@ impl MtpDrafter {
         before: &[u32],
         n: u32,
     ) -> Result<Proposal, KError> {
-        let nv = crate::dflash::draft_vocab(self.vocab, anchor, before);
+        let nv = crate::dflash::mtp_vocab(self.vocab, anchor, before);
         let nv = if t.nextn_head_rows(nv) {
             nv
         } else {

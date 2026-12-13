@@ -2464,6 +2464,8 @@ const QWEN35_SPECIALS: i64 = 248_000;
 /// below it, and 95,724 to 148,274 are CJK alone, so English, code and tool calls never leave it.
 /// Splash 1.8.0's `kQwenNarrowDraftVocabulary`, 35% fewer head rows than [`QWEN35_DRAFT_VOCAB`].
 const QWEN35_NARROW_VOCAB: i64 = 95_744;
+/// The MTP block's tier inside the narrow one ([`mtp_vocab`]): the vocabulary's first 32,768 ids.
+const QWEN35_SHORT_VOCAB: i64 = 32_768;
 
 /// How many of the head's first rows a round scores (the rest of the vocabulary is never guessed,
 /// and a guess its check would keep past them misses), here and in the MTP block's guesses
@@ -2476,9 +2478,7 @@ const QWEN35_NARROW_VOCAB: i64 = 95_744;
 // ponytail: one prefix view, so unlike Splash's subset head the specials are not scored and a turn's
 // end or `</think>` is never guessed; score their 320 rows too if a bench shows it costs kept tokens.
 pub(crate) fn draft_vocab(vocab: i64, anchor: u32, before: &[u32]) -> i64 {
-    static N: std::sync::OnceLock<Option<i64>> = std::sync::OnceLock::new();
-    let n = N.get_or_init(|| std::env::var("LARCH_DRAFT_VOCAB").ok()?.parse().ok());
-    if let Some(n) = *n {
+    if let Some(n) = fixed_vocab() {
         return n.clamp(64, vocab);
     }
     if vocab != QWEN35_VOCAB {
@@ -2496,6 +2496,42 @@ pub(crate) fn draft_vocab(vocab: i64, anchor: u32, before: &[u32]) -> i64 {
         .copied()
         .find(|&tier| fits(tier))
         .unwrap_or(vocab)
+}
+
+/// LARCH_DRAFT_VOCAB=N: every draft scores the head's first N rows ([`draft_vocab`]).
+fn fixed_vocab() -> Option<i64> {
+    static N: std::sync::OnceLock<Option<i64>> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("LARCH_DRAFT_VOCAB").ok()?.parse().ok())
+}
+
+/// How many of the head's first rows the MTP block's guesses score ([`crate::MtpDrafter::propose`]):
+/// [`draft_vocab`]'s, but [`QWEN35_SHORT_VOCAB`] where that is the narrow tier and [`mtp_short`] is
+/// on.
+pub(crate) fn mtp_vocab(vocab: i64, anchor: u32, before: &[u32]) -> i64 {
+    short_tier(draft_vocab(vocab, anchor, before), mtp_short())
+}
+
+/// `nv`, or [`QWEN35_SHORT_VOCAB`] where `nv` is the narrow tier and `on`.
+fn short_tier(nv: i64, on: bool) -> i64 {
+    match on && nv == QWEN35_NARROW_VOCAB {
+        true => QWEN35_SHORT_VOCAB,
+        false => nv,
+    }
+}
+
+/// LARCH_MTP_SHORT_VOCAB=0 turns off [`mtp_vocab`]'s short tier, so the MTP block's guesses score
+/// [`draft_vocab`]'s rows. On by default on a Mac ([`MAC`]): on the 24 GB M5 (m18, 1 chat with the
+/// block's guesses, 13 Dec, MP1 PART 1) the first 32,768 rows ran 1.77% more tokens a second than
+/// the narrow tier (+3.12% and +0.47% in its halves), the block's pass 2.3 to 2.6 ms against 3.5 to
+/// 4.0. Off where LARCH_DRAFT_VOCAB fixes the rows, and with LARCH_DRAFT_NARROW=0, which never gives
+/// the narrow tier; elsewhere off until a run there measures it.
+// ponytail: the narrow tier's window test, not one of its own; give the short tier a window if
+// text past 32,768 ids (rarer words, identifiers) shows fewer kept guesses than the narrow tier's.
+fn mtp_short() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        fixed_vocab().is_none() && std::env::var("LARCH_MTP_SHORT_VOCAB").map_or(MAC, |v| v != "0")
+    })
 }
 
 /// LARCH_DRAFT_SCRATCH_BLOCK=1: a load's activations hold the drafter's own block's rows for each
@@ -3071,6 +3107,18 @@ mod tests {
         text[1] = special;
         assert_eq!(draft_vocab(v, special, &text), narrow, "specials");
         assert_eq!(draft_vocab(1000, 9, &text[1..]), 1000, "another vocabulary");
+    }
+
+    /// The MTP block's guesses score the short tier where a draft would score the narrow one and
+    /// the switch is on, and every other tier as a draft would.
+    #[test]
+    fn the_mtp_block_scores_the_short_tier_inside_the_narrow_one() {
+        let (v, sub, narrow) = (QWEN35_VOCAB, QWEN35_DRAFT_VOCAB, QWEN35_NARROW_VOCAB);
+        assert_eq!(short_tier(narrow, true), QWEN35_SHORT_VOCAB, "narrow, on");
+        assert_eq!(short_tier(narrow, false), narrow, "narrow, off");
+        for nv in [sub, v, 1000, QWEN35_SHORT_VOCAB] {
+            assert_eq!(short_tier(nv, true), nv, "{nv}");
+        }
     }
 
     /// A Q8_0 `[vocab, rank]` codebook of scale 1 and `code(row, j)` codes.
