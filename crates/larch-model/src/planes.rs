@@ -142,11 +142,31 @@ pub fn converts_dense(name: &str, dtype: DType, dims: &[u64], views: bool) -> bo
     let split = name.ends_with(".ssm_beta_alpha.weight")
         || (!views && name.ends_with(".attn_qkv_gate.weight"));
     planes(dtype).is_some()
+        && dense_format(dtype)
         && !table
         && !split
         && k.is_multiple_of(256)
         && n > 0
         && n.is_multiple_of(TILE_ROWS)
+}
+
+/// Whether LARCH_METAL_DENSE_PLANES_FORMATS (a comma list of q3_k, q4_k, q5_k, q6_k, q8_0; unset: all) lets
+/// [`converts_dense`] rewrite a dense matrix of `dtype`. On m18's 1-row decode (13 Dec, M5) the planes column tile
+/// read Q6_K matrices much faster than the native kernel and Q8_0 about even, so a load may keep Q8_0 native.
+fn dense_format(dtype: DType) -> bool {
+    static FORMATS: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let name = match dtype {
+        DType::Q3K => "q3_k",
+        DType::Q4K => "q4_k",
+        DType::Q5K => "q5_k",
+        DType::Q6K => "q6_k",
+        DType::Q8_0 => "q8_0",
+        _ => return false,
+    };
+    let formats = FORMATS.get_or_init(|| std::env::var("LARCH_METAL_DENSE_PLANES_FORMATS").ok());
+    formats
+        .as_deref()
+        .is_none_or(|f| f.split(',').any(|x| x.trim().eq_ignore_ascii_case(name)))
 }
 
 /// Whether this tensor is one the switch rewrites: a routed expert tensor
