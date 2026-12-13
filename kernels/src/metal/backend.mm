@@ -1444,7 +1444,7 @@ static larch_status stream_create(larch_device* vd, larch_stream** out) {
   if (!q) return vv_fail(LARCH_ERR_DRIVER, "newCommandQueue failed");
   if (d->resident) [q addResidencySet:d->resident];
   *out = new mtl_stream{{vv_metal_ops()}, q, nil, nil, [NSMutableArray new], nil, 0, d, nil, nil, nil, nil, nil, nil,
-                        nil, {}, nil, {}, nil, nil, nil, {}, {}, 0, false};
+                        nil, nil, {}, nil, {}, nil, nil, nil, {}, {}, 0, false};
   return LARCH_OK;
 }
 
