@@ -2162,8 +2162,45 @@ impl Transformer {
                 planes::dense_native(why);
             }
         };
+        // Qwen 4's row views of a planes matrix are checked to fall on tiles where the loader splits them.
+        let views = cfg.arch == Arch::Qwen4;
+        let dense_spans = |dense: bool| -> Vec<planes::Span> {
+            (g.tensors.iter())
+                .filter(|t| t.offset + t.bytes <= end.saturating_sub(g.data_offset))
+                .filter_map(|t| {
+                    let native = gguf::dtype(t.ggml_type).ok()?;
+                    let (name, dims, off, bytes) = (&t.name, &t.dims, t.offset, t.bytes);
+                    (want_experts
+                        .then(|| planes::span(name, native, dims, off, bytes))
+                        .flatten())
+                    .or_else(|| {
+                        dense.then(|| planes::dense_span(name, native, dims, off, bytes, views))?
+                    })
+                })
+                .collect()
+        };
         let planes_spans: Vec<planes::Span> = match want_experts {
-            false => Vec::new(),
+            // Dense planes alone (Qwen 4 under LARCH_METAL_DENSE_PLANES=1): its experts may be in the SSD store or
+            // expert tables, which the dense projections never are; host layers, a host embedding or a mixed
+            // layer keep the load native, as exact checks and a device without the kernels do.
+            false if !want_dense => Vec::new(),
+            false if device_backend != Backend::Metal => {
+                native("not_metal");
+                Vec::new()
+            }
+            false if !(host.is_empty() && !host_embed && cold.iter().all(Option::is_none)) => {
+                native("not_whole_resident");
+                Vec::new()
+            }
+            false if crate::exact_checks(device_backend) => {
+                native("exact_checks");
+                Vec::new()
+            }
+            false if !planes::dense_runs(dev, s).map_err(backend)? => {
+                native("unsupported");
+                Vec::new()
+            }
+            false => dense_spans(true),
             true if device_backend != Backend::Metal => {
                 native("not_metal");
                 Vec::new()
@@ -2193,16 +2230,7 @@ impl Transformer {
                 if want_dense && !dense {
                     planes::dense_native("unsupported");
                 }
-                (g.tensors.iter())
-                    .filter(|t| t.offset + t.bytes <= end.saturating_sub(g.data_offset))
-                    .filter_map(|t| {
-                        let native = gguf::dtype(t.ggml_type).ok()?;
-                        let (name, dims, off, bytes) = (&t.name, &t.dims, t.offset, t.bytes);
-                        (planes::span(name, native, dims, off, bytes)).or_else(|| {
-                            dense.then(|| planes::dense_span(name, native, dims, off, bytes))?
-                        })
-                    })
-                    .collect()
+                dense_spans(dense)
             }
         };
         // A host embedding's table, by file offset: a mapped load wraps around it and gathers each
@@ -2435,7 +2463,15 @@ impl Transformer {
                 .is_some_and(|t| matches!(t, DType::F32 | DType::F16));
             match float {
                 true => side_rows(name, shape, r0, rows),
-                false => Ok(qwen4::rows_of(need(name, shape)?, r0, rows)),
+                false => {
+                    let w = need(name, shape)?;
+                    // A planes matrix is whole 64-row tiles: a view must start and end on one.
+                    let tile = planes::TILE_ROWS as i64;
+                    if planes::is_planes(w.dtype) && (r0 % tile != 0 || rows % tile != 0) {
+                        return Err(LoadError::BadGguf(code::TENSOR, 0));
+                    }
+                    Ok(qwen4::rows_of(w, r0, rows))
+                }
             }
         };
         // A float matrix `side` has checked, where the GGUF stores it: the trainer reads the router so.
