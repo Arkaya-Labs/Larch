@@ -2093,7 +2093,7 @@ static bool mmvq_mx(mtl_stream* s, const view& w, const view& x, const view& b, 
   const uint32_t splits = mx_splits(n, k, bits16, core_count(s, tile));
   const uint64_t tiles = (n + MX_COLS - 1) / MX_COLS;
   const st_args a{{x.rs, w.rs, o.rs, b.rs, u32(x.rows), n, k, b.b ? 1u : 0u, o.dtype == LARCH_F32 ? 1u : 0u, 1.0f,
-                   0.0f, 0},
+                   0.0f, 0, 0},
                   splits,
                   0};
   const auto [parts, counters] = split_scratch(s, w, splits, x.rows, n, tiles * uint64_t(row_groups));
@@ -2138,7 +2138,8 @@ void mmvq_rows(larch_stream* vs, const view& w, const view& x, const view& b, co
     mmvq1_each_row(stream, w, x, b, o, c_f32, silu_n);
     return;
   }
-  if (!add && !silu_n && mmvq_mx(stream, w, x, b, o, 3)) return;  // LARCH_METAL_DENSE_SPLASH from 3 rows; else the kernels below
+  // LARCH_METAL_DENSE_SPLASH from 3 rows; else the kernels below.
+  if (!add && !silu_n && mmvq_mx(stream, w, x, b, o, 3)) return;
   // The K-quants from 3 rows (Q3_K from 2): the few-row MMA kernel beat the others at every m1 shape and row count
   // (M5, 10 Oct: 8 rows of 14336 x 4096 Q4_K 473 to 318 us, llama.cpp 319). At 2 rows the shared-x kernel won
   // for Q4_K, Q5_K and Q6_K (Q5_K 12288 x 2048: 140 vs 168 us), but on Q3_K it took 361 us to the MMA kernel's 138
@@ -2293,7 +2294,7 @@ larch_status mmvq_verify(larch_stream* vs, const larch_tensor* w_quant, const la
     const uint32_t n = u32(w.rows), k = u32(w.cols), splits = st_splits(n, k, core_count(s, tile));
     const uint64_t tiles = (n + ST_N - 1) / ST_N;
     const st_args a{{x.rs, w.rs, o.rs, b.rs, u32(x.rows), n, k, b.b ? 1u : 0u, o.dtype == LARCH_F32 ? 1u : 0u, 1.0f,
-                     0.0f, 0},
+                     0.0f, 0, 0},
                     splits,
                     1};
     const arg unused = input(arg{w.b->buf, 0});
@@ -3198,7 +3199,7 @@ larch_status gemm(larch_stream* vs, const larch_tensor* a_f16, const larch_tenso
     // 4096 x 4096 5.8 -> 11.3 with rows; 4096 x 14336 3.4 with rows, 3.9 with columns).
     const uint32_t m_fast = a.cols <= bt.rows ? 1u : 0u;
     const mm_args p{a.rs, bt.rs, cv.rs, b.rs, u32(a.rows), u32(bt.rows), u32(a.cols), b.b ? 1u : 0u,
-                    cv.dtype == LARCH_F32 ? 1u : 0u, alpha, beta, m_fast};
+                    cv.dtype == LARCH_F32 ? 1u : 0u, alpha, beta, m_fast, 0};
     auto* stream = static_cast<mtl_stream*>(vs);
     const arg aa = input(a), bb = input(bt), bias = input_or(b, aa), cc = at(cv);
     const bool tensor = tensor_gemm_eligible(stream, a, bt);
@@ -3311,7 +3312,8 @@ larch_status gemm_ex(larch_stream* vs, const larch_tensor* a, const larch_tensor
     const view av = checked.a, bv = checked.b, cv = checked.c;
     writable(cv);
     const uint32_t m_fast = av.cols <= bv.rows ? 1u : 0u;  // as gemm()
-    const mm_args p{av.rs, bv.rs, cv.rs, 0, u32(av.rows), u32(bv.rows), u32(av.cols), 0, 1, alpha, beta, m_fast};
+    const mm_args p{av.rs, bv.rs, cv.rs, 0, u32(av.rows), u32(bv.rows), u32(av.cols), 0, 1, alpha, beta, m_fast,
+                    0};
     auto* stream = static_cast<mtl_stream*>(vs);
     const arg aa = input(av), bb = input(bv), cc = at(cv);
     if (av.rows <= GEMV_F32_M) {
@@ -3927,7 +3929,7 @@ void proj(mtl_stream* s, const view& x, const std::vector<proj_part>& parts) {
     const view &wv = parts[i].w, &ov = parts[i].o, &uv = parts[i].up;
     proj_seg& g = a.seg[i];
     g.p = mm_args{x.rs, wv.rs, ov.rs, 0, u32(x.rows), u32(wv.rows), u32(wv.cols), 0, ov.dtype == LARCH_F32 ? 1u : 0u,
-                  1.0f, 0.0f, 0};
+                  1.0f, 0.0f, 0, 0};
     g.kind = wv.dtype == LARCH_F16 ? 0u : u32(cpu::info(wv.dtype).bytes);  // 110, 144, 176 or 210
     g.first = u32(first);
     g.gu = uv.b ? 1u : 0u;
@@ -4067,7 +4069,7 @@ static bool mmvq_mx_join(mtl_stream* s, const view& x, const proj_part* parts, s
     const uint64_t tiles = (n + MX_COLS - 1) / MX_COLS;
     mxs_seg& g = a.seg[i];
     const uint32_t c_f32 = o.dtype == LARCH_F32 ? 1u : 0u;
-    g.a = st_args{{x.rs, w.rs, o.rs, 0, u32(x.rows), n, k, 0u, c_f32, 1.0f, 0.0f, 0}, splits, 0};
+    g.a = st_args{{x.rs, w.rs, o.rs, 0, u32(x.rows), n, k, 0u, c_f32, 1.0f, 0.0f, 0, 0}, splits, 0};
     g.first = u32(first);
     g.fmt = fmt[i] == lo ? 0u : 1u;
     g.parts_at = u32(part_floats);
