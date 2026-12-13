@@ -2466,15 +2466,16 @@ const QWEN35_SPECIALS: i64 = 248_000;
 const QWEN35_NARROW_VOCAB: i64 = 95_744;
 
 /// How many of the head's first rows a round scores (the rest of the vocabulary is never guessed,
-/// and a guess its check would keep past them misses): LARCH_DRAFT_VOCAB=N gives the first N always.
-/// Otherwise, for a Qwen 3.5 or 3.6 vocabulary, the narrowest tier, [`QWEN35_NARROW_VOCAB`] (unless
+/// and a guess its check would keep past them misses), here and in the MTP block's guesses
+/// ([`crate::MtpDrafter::propose`]): LARCH_DRAFT_VOCAB=N gives the first N always.
+/// Otherwise, for the vocabulary of Qwen 3.5, 3.6 and 4 (Splash's Qwen 4 keeps the same subsets), the narrowest tier, [`QWEN35_NARROW_VOCAB`] (unless
 /// [`draft_narrow`] is off) then [`QWEN35_DRAFT_VOCAB`], that `anchor` and the last 63 tokens
 /// `before` it each lie below or among the specials, as Splash keeps its subsets (Splash: French
 /// text, a tenth of whose tokens lie past the wider one, kept 0.2% fewer tokens a round through this
 /// window than over the whole vocabulary), else the whole vocabulary.
 // ponytail: one prefix view, so unlike Splash's subset head the specials are not scored and a turn's
 // end or `</think>` is never guessed; score their 320 rows too if a bench shows it costs kept tokens.
-fn draft_vocab(vocab: i64, anchor: u32, before: &[u32]) -> i64 {
+pub(crate) fn draft_vocab(vocab: i64, anchor: u32, before: &[u32]) -> i64 {
     static N: std::sync::OnceLock<Option<i64>> = std::sync::OnceLock::new();
     let n = N.get_or_init(|| std::env::var("LARCH_DRAFT_VOCAB").ok()?.parse().ok());
     if let Some(n) = *n {
