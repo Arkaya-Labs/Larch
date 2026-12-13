@@ -223,18 +223,21 @@ impl Transformer {
         if nv == i64::from(self.cfg.vocab) {
             return self.linear(s, self.output, None, &h, logits);
         }
-        if !self.nextn_head_rows() {
+        if !self.nextn_head_rows(nv) {
             return Err(KError::InvalidArg);
         }
         ops::mmvq(s, &self.t(self.output)?.rows(0, nv)?, &h, None, logits)
     }
 
-    /// Whether the MTP block's guesses may score the head's first rows alone, as a DFlash draft
-    /// does ([`crate::dflash::draft_vocab`]): a native head that `linear` runs on mmvq at one row,
-    /// which reads a row view the same way.
-    fn nextn_head_rows(&self) -> bool {
-        let native = !crate::planes::is_planes(self.output.dtype);
-        native && self.takes_mmvq(self.output, 1)
+    /// Whether the MTP block's guesses may score the head's first `nv` rows alone, as a DFlash draft
+    /// does ([`crate::dflash::draft_vocab`]): a head that `linear` runs on mmvq at one row, which
+    /// reads a row view the same way, of whole 64-row tiles on a planes head
+    /// (LARCH_METAL_DENSE_PLANES, whose tiles each hold their own planes; a DFlash draft scores the
+    /// target's planes head the same way).
+    fn nextn_head_rows(&self, nv: i64) -> bool {
+        let planes = crate::planes::is_planes(self.output.dtype);
+        let tiles = !planes || nv % crate::planes::TILE_ROWS as i64 == 0;
+        tiles && self.takes_mmvq(self.output, 1)
     }
 
     /// The block's output hidden state of its one row, f32 `[1, hc d]`: the scratch's `h` (f16, Qwen
@@ -467,9 +470,11 @@ impl MtpDrafter {
         before: &[u32],
         n: u32,
     ) -> Result<Vec<u32>, KError> {
-        let nv = match t.nextn_head_rows() {
-            true => crate::dflash::draft_vocab(self.vocab, anchor, before),
-            false => self.vocab,
+        let nv = crate::dflash::draft_vocab(self.vocab, anchor, before);
+        let nv = if t.nextn_head_rows(nv) {
+            nv
+        } else {
+            self.vocab
         };
         self.propose_over(t, s, c, anchor, nv, n)
     }
@@ -829,8 +834,9 @@ mod tests {
         let s = Stream::new(&dev).unwrap();
         let t = Transformer::load_mtp(&path, &dev, &s, 8, Placement::default()).unwrap();
         std::fs::remove_file(&path).unwrap();
+        // A native head takes any width (only a planes head needs whole 64-row tiles).
         assert!(
-            t.nextn_head_rows(),
+            t.nextn_head_rows(64) && t.nextn_head_rows(65),
             "{arch:?}: a CPU head takes mmvq at one row"
         );
         let dr = MtpDrafter::new(&t, &s, 8, 64).unwrap().unwrap();
