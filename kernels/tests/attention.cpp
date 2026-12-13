@@ -1122,8 +1122,8 @@ static void check_spans_q8(side& cpu, side& dut) {
 }
 
 // q8_0 pages on larch_attn_prefill: prompt chunks of 32 rows and more (Metal's NAX prefill takes q8_0 from 32 rows:
-// by default vv_kv_decode_q8 then vv_attn_paged_nax, under LARCH_METAL_ATTN_NAX_Q8=1, ctest attention_nax_q8,
-// vv_attn_paged_nax*_q8 reading the pages in place), from position 0, past a page boundary mid-block and past 4k,
+// by default vv_attn_paged_nax*_q8 reading the pages in place, under LARCH_METAL_ATTN_NAX_Q8=0, ctest attention_kv16,
+// vv_kv_decode_q8 then vv_attn_paged_nax), from position 0, past a page boundary mid-block and past 4k,
 // one and three sequences, head dims 64, 128 and 256, GQA 1, 4 and 8, on shuffled pages, within the f16 tolerance of
 // the CPU reference (which decodes a q8_0 value as the GPU kernels do). A backend without q8_0 prefill answers
 // UNSUPPORTED, writing nothing; Metal and the CPU must answer.
