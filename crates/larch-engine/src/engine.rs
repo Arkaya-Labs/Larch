@@ -2467,7 +2467,8 @@ const HYBRID_SLOTS: u32 = 8;
 /// The state slots a live grow aims for ([`Engine::grow_seats`]): `want`, held to the `fed` slots
 /// the pool feeds at a seat's price ([`crate::fit::fed_slots`], [`crate::fit::METAL_SEAT_TOKENS`]
 /// each) unless the requests in flight fit its `total` blocks whole (`whole`: every running and
-/// waiting prompt with its reply to `max_tokens`, and the parked sessions' blocks) and `demand` is
+/// waiting prompt with its reply to `max_tokens`, and the parked sessions' blocks, a waiting turn's
+/// own once: [`crate::sched::Scheduler::whole_demand_blocks`]) and `demand` is
 /// on. The seat price keeps agents' long histories from queueing on the pool; chats that fit it
 /// whole cannot. Qwen 4 (m18) on the 24 GB M5 priced a seat at 16,384 tokens, so its 5,730 blocks
 /// fed 5 state slots: steps decoded at most 5 chats and 3 of 8 chats waited (13 Dec).

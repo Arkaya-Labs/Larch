@@ -2535,14 +2535,21 @@ impl Scheduler {
     }
 
     /// [`Self::demand_blocks`] with each reply whole: every running and waiting request's prompt
-    /// and its `max_tokens` of answer, the most of the pool the chats in flight can come to take.
+    /// and its `max_tokens` of answer, the most of the pool the chats in flight can come to take
+    /// beside [`Self::parked_blocks`]. A waiting turn of a parked session takes that session's
+    /// blocks in the pool back when it starts (cut back to what its prompt repeats, the rest
+    /// freed), so it counts only the blocks past them: parked_blocks counts those once.
     pub(crate) fn whole_demand_blocks(&self) -> usize {
-        (self.running.iter().chain(&self.waiting))
-            .map(|id| {
-                let r = &self.reqs[id];
-                blocks_for(r.prompt_len.saturating_add(r.max_tokens as usize))
-            })
-            .fold(0, usize::saturating_add)
+        let own = |r: &Req| match r.session {
+            0 => 0,
+            s => (self.parked.get(&s)).map_or(0, |p| self.blocks.in_pool(&p.blocks)),
+        };
+        let whole = |r: &Req| blocks_for(r.prompt_len.saturating_add(r.max_tokens as usize));
+        let running = self.running.iter().map(|id| whole(&self.reqs[id]));
+        let waiting = (self.waiting.iter())
+            .map(|id| &self.reqs[id])
+            .map(|r| whole(r).saturating_sub(own(r)));
+        running.chain(waiting).fold(0, usize::saturating_add)
     }
 
     /// The foreground requests running or waiting: the chats a person waits on now, without
@@ -6270,6 +6277,30 @@ mod tests {
             s.whole_demand_blocks() > 64,
             "a reply without a bound never fits"
         );
+    }
+
+    /// A waiting turn of a parked session counts only the blocks past the ones its session holds
+    /// in the pool, which the parked blocks already count: the chats in flight take the pool once.
+    #[test]
+    fn whole_demand_leaves_a_waiting_turn_its_parked_blocks() {
+        let mut s = Scheduler::new(64);
+        let limits = lim(Policy::DecodeFirst, 1, 512, 0.95);
+        let mut t = 0;
+        // Session 7's first turn parks 200 tokens and its answer's one: 13 blocks.
+        let (r, _rx7, _) = req(1, vec![5; 200], 1, 7);
+        s.admit(r);
+        run_all(&mut s, &limits, &[90], &mut t);
+        assert_eq!(s.parked_blocks(), 13);
+        // Another chat takes the one seat (40 + 24 tokens: 4 blocks whole); session 7's next turn
+        // (240 + 24: 17 blocks whole) waits, 13 of them its parked ones.
+        let (r, _rx2, _) = req(2, (1..=40).collect(), 24, 0);
+        s.admit(r);
+        step(&mut s, &limits, &[90], &mut t);
+        let (r, _rx3, _) = req(3, vec![5; 240], 24, 7);
+        s.admit(r);
+        assert_eq!((s.n_running(), s.n_waiting()), (1, 1));
+        assert_eq!(s.whole_demand_blocks(), 4 + (17 - 13));
+        assert_eq!(s.parked_blocks(), 13);
     }
 
     #[test]
