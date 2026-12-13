@@ -80,7 +80,7 @@ struct kernels {
   // add onto f32 c (vv_pl_pfwa_*); nil by default, without the whole tile, or where pl_pf is
   id<MTLComputePipelineState> pl_pf_ep[2][DTYPES];
   // The whole tile's plain store with no test of each element (LARCH_METAL_PF_TAIL, vv_pl_pfwt_*) and its tail's
-  // copy (vv_pl_pf_tail); nil by default or without the whole tile
+  // copy (vv_pl_pf_tail); nil with the switch at 0 or without the whole tile
   id<MTLComputePipelineState> pl_pf_tail[DTYPES], pl_pf_tail_copy;
   // LARCH_METAL_MX_JOIN's tile (vv_pl_mxs_*, planes_staged.metal), [padded][f0][f1] by mxs_format, f0 <= f1: nil with
   // the switch at 0, where the dense planes kernels are nil, and [1] where pl_mxp is
@@ -319,12 +319,13 @@ struct kernels {
 //   bits. metal_perf linear (M5, 12 Dec, 50 iterations, old new new old): the add tile 2.1% (q5_k 2048x8192), 1.6%
 //   (q3_k 4096x2048) and 7.0% (q8_0 512x2048) less time than the general store at 1,024 rows; the plain tile even
 //   with the general kernel's own branch for that call (q5_k 2733 us both). 1 for A/B timing until a serve A/B.
-// LARCH_METAL_PF_TAIL (default 0): the whole prefill tile's plain calls (alpha 1, beta 0, no bias, f16 c 16-byte
+// LARCH_METAL_PF_TAIL (default 1): the whole prefill tile's plain calls (alpha 1, beta 0, no bias, f16 c 16-byte
 //   aligned) at any row count run vv_pl_pfwt_*, whose store tests no element: the simdgroup short of rows stores its
 //   PF_SG_ROWS rows into a tail [PF_SG_ROWS, n] f16 (pf_tail), and vv_pl_pf_tail copies its last m % PF_SG_ROWS rows
 //   into c; m a multiple of PF_SG_ROWS needs no copy. The same bits. pf_ab (M5, 12 Dec, copy included): 12-34% less
 //   time on q36's prompt shapes of every planes format at 1,024, 519 and 1,031 rows (q5_k 8192 x 2048: 2,718 ->
-//   2,270, 1,555 -> 1,262, 2,891 -> 2,381 us); q36 pp1024 0.758 / 0.752 -> 0.718 / 0.719 s. 1 for A/B timing.
+//   2,270, 1,555 -> 1,262, 2,891 -> 2,381 us); q36 pp1024 0.758 / 0.752 -> 0.718 / 0.719 s. 0 keeps the tested
+//   store (vv_pl_pfw_*), for A/B timing.
 // LARCH_METAL_GEMV_MX (default 1): gemm of an f16 weight of up to GEMV_MX_WIDE_N columns at 1 to GEMV_MX_ROWS rows,
 //   k a multiple of 8, runs Splash's float tile (vv_gemv_mx, args.h), and fused_moe_in's and fused_gdn_in's vv_proj
 //   its projections on the same tile (vv_proj_mx), so each keeps its op's bytes; an f16 projection the tile does not
@@ -400,7 +401,7 @@ struct feed {
        dense_planes = true, sp_top16 = true, span_wide = true, mx_pad = true, gemv_mx = true, mx_join = true,
        moe_keep = true, norm_staged = true, moe_tail_reduce = true, shared_join = true, moe_shared = true,
        pf_whole = true, span_q8 = true, moe_in_place = false, moe_exact_grid = false, moe_group_scatter = true,
-       pf_epilogue = false, pf_tail = false;
+       pf_epilogue = false, pf_tail = true;
   uint32_t moe_staged_rows = 0, span_splits = 0, pl_tile_rows = 0, span_split_blocks = ATTN_SPAN_SPLIT_BLOCKS;
   uint32_t moe_group_pairs = 2 * PL_GROUP_MAX_PAIRS;  // LARCH_METAL_MOE_GROUP_PAIRS
 };

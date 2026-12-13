@@ -247,14 +247,16 @@ if(LARCH_BUILD_TESTS)
   # planes_dense: dense projections on planes dtypes (LARCH_METAL_DENSE_PLANES) against the CPU reference on the GGUF
   # rows, on a Metal GPU 0 with the dense planes kernels (macOS 26.4, Apple GPU family 10); skips (77) elsewhere.
   set_tests_properties(planes_dense PROPERTIES ENVIRONMENT LARCH_METAL_DENSE_PLANES=1 SKIP_RETURN_CODE 77)
-  # planes_dense again on the whole prefill tile's store specializations (LARCH_METAL_PF_EPILOGUE).
+  # planes_dense again on the whole prefill tile's store specializations (LARCH_METAL_PF_EPILOGUE), with the tail
+  # store off so that the plain calls take vv_pl_pfwp_*.
   add_test(NAME planes_dense_pf_ep COMMAND planes_dense)
-  set_tests_properties(planes_dense_pf_ep PROPERTIES ENVIRONMENT "LARCH_METAL_DENSE_PLANES=1;LARCH_METAL_PF_EPILOGUE=1"
+  set_tests_properties(planes_dense_pf_ep PROPERTIES
+                       ENVIRONMENT "LARCH_METAL_DENSE_PLANES=1;LARCH_METAL_PF_EPILOGUE=1;LARCH_METAL_PF_TAIL=0"
                        SKIP_RETURN_CODE 77)
-  # planes_dense on the whole tile's plain store with no test of each element (LARCH_METAL_PF_TAIL): against the CPU
-  # and byte for byte against the switch at 0.
-  add_test(NAME planes_dense_pf_tail COMMAND planes_dense)
-  set_tests_properties(planes_dense_pf_tail PROPERTIES ENVIRONMENT "LARCH_METAL_DENSE_PLANES=1;LARCH_METAL_PF_TAIL=1"
+  # planes_dense on the whole tile's tested store (LARCH_METAL_PF_TAIL=0, the A/B path) against the CPU; planes_dense
+  # itself runs the default tail store against the CPU and byte for byte against this one.
+  add_test(NAME planes_dense_pf_tail0 COMMAND planes_dense)
+  set_tests_properties(planes_dense_pf_tail0 PROPERTIES ENVIRONMENT "LARCH_METAL_DENSE_PLANES=1;LARCH_METAL_PF_TAIL=0"
                        SKIP_RETURN_CODE 77)
   # wrap_host skips (77) without a CUDA GPU 0 that keeps page-locked host buffers.
   set_tests_properties(wrap_host PROPERTIES SKIP_RETURN_CODE 77)
