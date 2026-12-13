@@ -315,6 +315,11 @@ pub(crate) fn draft_blocks(seats: usize) -> u32 {
 }
 
 impl Draft {
+    /// Whether it is the target model's own MTP block, not a drafter file beside it.
+    pub(crate) fn own_block(&self) -> bool {
+        matches!(self.kind, Kind::Mtp { .. })
+    }
+
     /// `seats` caches and the taps beside DFlash drafter `d` ([`crate::fit::drafter_bytes`]).
     pub(crate) fn dflash(
         d: DflashDrafter,

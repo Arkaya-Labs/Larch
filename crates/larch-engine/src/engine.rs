@@ -6068,13 +6068,18 @@ impl Engine {
     }
 
     /// Starts the drafter switch's hold at `now` (ns) on a switchable load with its drafter on,
-    /// once a second chat is in flight ([`Scheduler::chats_in_flight`]) or memory pressure has
-    /// lasted [`DEMAND_UP_NS`]: new requests wait for the reload, and the started ones for it to
-    /// carry them or for their ends ([`Self::drafter_ready`]). With the drafter off, it times how
-    /// long at most one request runs or waits. A block ends a hold and restarts that clock.
+    /// once a second chat is in flight ([`Scheduler::chats_in_flight`]; a drafter file only) or
+    /// memory pressure has lasted [`DEMAND_UP_NS`]: new requests wait for the reload, and the
+    /// started ones for it to carry them or for their ends ([`Self::drafter_ready`]). With the
+    /// drafter off, it times how long at most one request runs or waits. A block ends a hold and
+    /// restarts that clock.
     ///
-    /// A second chat switches it off at once: on a 24 GB M5 at 4 and 8 chats the drafter's pool
-    /// held until the chats outgrew it, 22-34 s in, and cost 9 % and 5 % against no drafter.
+    /// A second chat switches a drafter file off at once: on a 24 GB M5 at 4 and 8 chats the
+    /// drafter's pool held until the chats outgrew it, 22-34 s in, and cost 9 % and 5 % against no
+    /// drafter (q36). The model's own MTP block stays beside a second chat until pressure: on the
+    /// same Mac at 4 chats (m18, 13 Dec, MT2) the block kept on ran 1.5 % ahead of no block and
+    /// 4.0 % ahead of switching it off at the second chat, and an agent's side requests (a
+    /// title, a subagent) would each cost a reload of the model and its way back.
     fn watch_drafter(&mut self, now: u64) {
         if self.drafter_blocked() {
             if self.drafter_switch.hold_by.take().is_some() {
@@ -6087,7 +6092,8 @@ impl Engine {
         let l = self.loaded.as_ref().expect("loaded engine");
         let quiet = self.sched.n_running() + self.sched.n_waiting() <= 1;
         let pressed = (self.pressure).is_some_and(|p| now.saturating_sub(p.since) >= DEMAND_UP_NS);
-        let crowded = self.sched.chats_in_flight() > 1;
+        let own = l.draft.as_ref().is_some_and(Draft::own_block);
+        let crowded = self.sched.chats_in_flight() > 1 && !own;
         let d = &mut self.drafter_switch;
         match d.off {
             None if l.switchable && l.draft.is_some() && d.hold_by.is_none() => {
@@ -15955,6 +15961,57 @@ mod tests {
             assert!(!on(&e), "a second chat");
             assert_eq!(e.drafter_switch.off, Some((Some(dflash), None)));
             assert_eq!(drive(&mut e, &[chat, note, second])[0].ids, plain[0].ids);
+        }
+
+        /// The model's own MTP block stays on beside a second chat, and a second of pressure
+        /// still takes it off.
+        #[test]
+        fn a_second_chat_keeps_the_models_own_mtp_block() {
+            use crate::engine::{DEMAND_UP_NS, Pressure};
+            let draft = Some(Drafted::Mtp(0));
+            let made = engine_chats(
+                CPU,
+                0,
+                Arch::Qwen35Moe,
+                0,
+                Box::new(PromptLookup),
+                0,
+                false,
+                draft,
+            );
+            let (mut e, h) = made.unwrap();
+            // A reload reads the file again (the custom load's went after it).
+            std::fs::write(&e.opts.model, tiny::gguf_mtp(Arch::Qwen35Moe, 3)).unwrap();
+            plain_reload(&mut e);
+            e.auto = true;
+            e.loaded.as_mut().unwrap().switchable = true;
+            let on = |e: &Engine| e.loaded.as_ref().unwrap().draft.is_some();
+            assert!(on(&e), "the block");
+            let chats: Vec<_> = [vec![1, 2, 3], vec![6, 7]]
+                .into_iter()
+                .map(|p| h.submit(Request::new(p, 40)).unwrap())
+                .collect();
+            for _ in 0..3 {
+                assert!(e.turn().unwrap());
+            }
+            assert_eq!(e.sched.chats_in_flight(), 2);
+            assert!(on(&e) && e.drafter_switch.hold_by.is_none(), "two chats");
+            drive(&mut e, &chats);
+            assert!(
+                on(&e) && e.auto && e.drafter_switch.off.is_none(),
+                "still on"
+            );
+            e.pressure = Some(Pressure {
+                since: 0,
+                steps: 1,
+                kv: 1,
+                seats: 0,
+                preempted: 0,
+                demand: 0,
+                most_waiting: 2,
+            });
+            e.watch_drafter(DEMAND_UP_NS);
+            assert!(e.drafter_switch.hold_by.is_some(), "pressure");
         }
 
         /// On Metal, a crowd's plan without the drafter pays for the knob's state slots, as for
