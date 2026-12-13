@@ -1509,6 +1509,14 @@ struct Partial {
     seats_asked: bool,
     /// The state slots demand asks a plan for when nobody set them ([`Demand`]); 0 is one.
     seats_auto: u32,
+    /// The drafter switch took a Metal load's drafter off for a crowd ([`Engine::switch_drafter`]):
+    /// its plan pays for `max_batch_seqs`' state slots up to the cap, as for hand-set seats, priced
+    /// at one context (they queue on the pool), so the chats that switched it off share the pool
+    /// instead of waiting on slots that grow only into free memory. On the 24 GB M5 at 16
+    /// conversations (m18, its experts in the SSD store, 13 Dec) 16 slots set at load ran 105.2
+    /// and 103.6 tok/s against 92.3 and 92.4 for unasked ones growing live, which stopped at 9 as
+    /// the pool sized at load left no room. Coming back on, the plan pays for demand's seats again.
+    crowd: bool,
 }
 
 /// A parked sequence a same-model reload carries ([`Engine::carry_out`]): K then V of each of its
@@ -2470,9 +2478,10 @@ fn hybrid_slots_cap(asked: Option<&str>, arch: Option<larch_model::Arch>) -> u32
 /// [`hybrid_slots`]' cap unless LARCH_HYBRID_SLOTS moves it.
 const HYBRID_SLOTS: u32 = 8;
 
-/// [`hybrid_slots`]' cap for Qwen 4 unless LARCH_HYBRID_SLOTS moves it: on the 24 GB M5 (m18, its
-/// experts in the SSD store, 13 Dec) 16 seats ran 105.4 and 105.1 tok/s at 16 conversations against
-/// 89.0 and 89.7 at 8 (+17.9% both halves), first token after 1.5 s against 20 s.
+/// [`hybrid_slots`]' cap for Qwen 4 unless LARCH_HYBRID_SLOTS moves it, which hand-set seats and a
+/// crowd's plan ([`Partial::crowd`]) pay for: on the 24 GB M5 (m18, its experts in the SSD store,
+/// 13 Dec) 16 seats ran 105.4 and 105.1 tok/s at 16 conversations against 89.0 and 89.7 at 8
+/// (+17.9% both halves), first token after 1.5 s against 20 s.
 // ponytail: one Mac's 16 conversations; size it from the fit with the rest (`hybrid_slots`).
 const QWEN4_HYBRID_SLOTS: u32 = 16;
 
@@ -2874,13 +2883,14 @@ impl Loaded {
             // requests past the slots wait (`limits`) or grow them live (`grow_seats`).
             w.seqs
                 .store(hybrid_slots(startup_seqs, w.arch), Ordering::Relaxed);
-            let asked = match partial.seats_asked {
+            let hand_set = partial.seats_asked || partial.crowd;
+            let asked = match hand_set {
                 true => startup_seqs,
                 false => partial.seats_auto.max(1),
             };
             w.asked
                 .store(hybrid_slots(asked, w.arch), Ordering::Relaxed);
-            w.asked_auto.store(!partial.seats_asked, Ordering::Relaxed);
+            w.asked_auto.store(!hand_set, Ordering::Relaxed);
             // The fit-gated default reserves too: its gate compares this load's fits with and
             // without graphs, which shows their real KV cost only when the load left them their
             // reserve (else graphs pass the gate on 0 bytes and never capture); `without` gets
@@ -6151,6 +6161,10 @@ impl Engine {
                 self.drafter_switch.off.clone().expect("drafter off");
             self.carry_parked = false;
         }
+        // Going off on Metal, the plan pays for every seat ([`Partial::crowd`]) until it comes back.
+        let crowd = self.partial.crowd;
+        let metal = (self.loaded.as_ref()).is_some_and(|l| l.info.caps.backend == Backend::Metal);
+        self.partial.crowd = off && metal;
         // Going off, the answers under way go across with their KV: 8 chats mid-answer on the M5
         // never all ended within a hold (29 Nov), and recomputing them would hold every chat for
         // their whole contexts' prefill.
@@ -6176,16 +6190,19 @@ impl Engine {
             Some(Ok(Ok(()))) => {
                 self.drafter_switch.off = off.then_some(before);
                 let ms = t.elapsed().as_millis();
-                let guess = self.loaded.as_ref().map_or(0, |l| l.guess_chats);
+                let l = self.loaded.as_ref();
+                let guess = l.map_or(0, |l| l.guess_chats);
+                let slots = l.map_or(0, |l| l.model.state_slots());
                 // The answers under way it carried with their KV, and those it sent to recompute.
                 let lost = (self.sched.tot.preemptions - preempted) as usize;
                 let carried = running.saturating_sub(lost);
                 eprintln!(
-                    "larch_drafter_switch,{way},{ms},guess_chats={guess},carried={carried},recomputed={lost}"
+                    "larch_drafter_switch,{way},{ms},guess_chats={guess},carried={carried},recomputed={lost},state_slots={slots}"
                 );
             }
             r => {
-                // The old plan stands: its drafter options too.
+                // The old plan stands: its drafter options and seats too.
+                self.partial.crowd = crowd;
                 if !off {
                     (self.opts.drafter, self.opts.drafter_auto) = before;
                 }
@@ -15938,6 +15955,50 @@ mod tests {
             assert!(!on(&e), "a second chat");
             assert_eq!(e.drafter_switch.off, Some((Some(dflash), None)));
             assert_eq!(drive(&mut e, &[chat, note, second])[0].ids, plain[0].ids);
+        }
+
+        /// On Metal, a crowd's plan without the drafter pays for the knob's state slots, as for
+        /// hand-set seats; the drafter's again for demand's seats.
+        #[test]
+        fn a_crowd_plans_every_seat_once_the_drafter_goes_off() {
+            let draft = Some(Drafted::Dflash(0));
+            let made = engine_chats(
+                CPU,
+                0,
+                Arch::Qwen35,
+                0,
+                Box::new(PromptLookup),
+                0,
+                false,
+                draft,
+            );
+            let (mut e, h) = made.unwrap();
+            // The reloads read the files again (the custom load's went after it).
+            std::fs::write(&e.opts.model, tiny::gguf(Arch::Qwen35, 3)).unwrap();
+            let dflash = e.opts.drafter.clone().expect("a drafter");
+            std::fs::write(&dflash, tiny::dflash_gguf(7)).unwrap();
+            // Nobody set the seats (as serve leaves Qwen 4's): the plan pays for demand's one.
+            e.partial.seats_asked = false;
+            plain_reload(&mut e);
+            let planned = |e: &Engine| e.loaded.as_ref().unwrap().seats_planned;
+            let on = |e: &Engine| e.loaded.as_ref().unwrap().draft.is_some();
+            assert_eq!((on(&e), planned(&e)), (true, Some(1)), "one chat's plan");
+            e.auto = true;
+            let l = e.loaded.as_mut().unwrap();
+            (l.switchable, l.info.caps.backend) = (true, Backend::Metal);
+            let chat = h.submit(Request::new(vec![1, 2, 3], 40)).unwrap();
+            for _ in 0..3 {
+                assert!(e.turn().unwrap());
+            }
+            // A second chat takes the drafter off: the plan pays for the knob's 8 slots.
+            let second = h.submit(Request::new(vec![6, 7], 2)).unwrap();
+            assert!(e.turn().unwrap());
+            assert!(e.turn().unwrap());
+            assert_eq!((on(&e), planned(&e)), (false, Some(8)), "a crowd's plan");
+            drive(&mut e, &[chat, second]);
+            // Back on, the plan pays for demand's seat again.
+            assert!(e.switch_drafter());
+            assert_eq!((on(&e), planned(&e)), (true, Some(1)), "back on");
         }
 
         #[test]
