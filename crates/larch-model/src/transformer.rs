@@ -106,6 +106,13 @@ pub(crate) fn late_folds() -> bool {
     std::env::var("LARCH_LATE_FOLD").map_or(true, |v| v != "0")
 }
 
+/// Whether a hybrid's live grow ([`Model::grow_state`]) may move the old state through the host when
+/// the new one does not fit beside it, so the room pays only for the slots it adds (on unless
+/// `LARCH_GROW_VIA_HOST=0`, which grows only beside the old state, as before).
+fn grow_via_host() -> bool {
+    std::env::var("LARCH_GROW_VIA_HOST").map_or(true, |v| v != "0")
+}
+
 /// The fused entries on by default (`LARCH_FUSED` unset): each at least 1.3x its op sequence at one row in
 /// kernels/tests/fused_bench.cu (CUDA graph replays, the hybrid MoE target's shapes), and those replacing a gemm only
 /// once all-mode 30-prompt parity shows no drift from the unfused path (mean KL against it under 0.002). moe_in gives
@@ -1225,6 +1232,9 @@ pub struct Transformer {
     batch_replays: bool,
     /// A folding hybrid runs its folds in the next step ([`late_folds`]; [`Transformer::set_late_folds`]).
     late_folds: bool,
+    /// A hybrid's live grow may move its state through the host where the new state does not fit
+    /// beside the old ([`grow_via_host`]; [`Transformer::set_grow_via_host`]).
+    grow_via_host: bool,
     /// Rows a check step's mmvq_id takes at a time on this device ([`ID_ROWS`], [`METAL_ID_ROWS`]).
     id_rows: i64,
     /// A check step's own kernels ran once on this backend ([`Transformer::probe_check`]).
@@ -3164,6 +3174,7 @@ impl Transformer {
             fold_checks: check_fold(),
             batch_replays: batch_replays(),
             late_folds: late_folds(),
+            grow_via_host: grow_via_host(),
             id_rows: match props.backend {
                 Backend::Metal => METAL_ID_ROWS,
                 _ => ID_ROWS,

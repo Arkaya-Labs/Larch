@@ -1172,60 +1172,82 @@ fn a_queued_state_reads_as_it_stood() {
 
 /// Growing the state between steps keeps every slot as it stood, a rewound one living in a spare
 /// too: the steps after it match a run that never grew, bit for bit. The new slots read zero; a
-/// grow stops at the room and is refused while a check is begun.
+/// grow stops at the room and is refused while a check is begun. Beside the old state the room
+/// holds the whole new one; through the host (`via`), only the slots the grow adds.
 #[test]
 fn a_grown_state_runs_on_as_before() {
-    for (arch, name, fold) in [
-        (Arch::Qwen35Moe, "q35-grow", true),
-        (Arch::Qwen35Moe, "q35-grow-spares", false),
-        (Arch::Qwen4, "q4-grow", false),
-    ] {
-        let path = model_file(arch, name);
-        let dev = Device::open(CPU).unwrap();
-        let (mut a, mut b) = (Run::new(&path, &dev, 2), Run::new(&path, &dev, 2));
-        std::fs::remove_file(&path).unwrap();
-        if !fold {
-            (a, b) = (a.unfolded(), b.unfolded());
+    for via in [false, true] {
+        for (arch, name, fold) in [
+            (Arch::Qwen35Moe, "q35-grow", true),
+            (Arch::Qwen35Moe, "q35-grow-spares", false),
+            (Arch::Qwen4, "q4-grow", false),
+        ] {
+            grown_state_runs_on(arch, &format!("{name}-{via}"), fold, via);
         }
-        let (p, g, q) = (tokens(10, 11), tokens(4, 12), tokens(6, 13));
-        for run in [&mut a, &mut b] {
-            run.sequence(0, &p, 10);
-            run.sequence(1, &q[..4], 0);
-            // Slot 0 keeps 1 of 4 rows: it lives in a spare until a step moves it home.
-            check(run, 10, &g, 1, &[]);
-        }
-        let state = |run: &Run, slot| run.model.state_bytes(&run.s, slot).unwrap();
-        let before = [state(&a, 0), state(&a, 1)];
-        let slot = before[0].len() as u64;
-        // A folding load holds no spares.
-        let spares = u64::from(if fold { 0 } else { Transformer::CHECK_SLOTS });
-        // The new buffers hold the spares too: a byte short of a third slot grows nothing, room for
-        // it grows 3 of the 6 asked.
-        let grow = |run: &mut Run, want, room| run.model.grow_state(&run.s, want, room);
-        assert_eq!(grow(&mut a, 6, (spares + 3) * slot - 1), Ok(2));
-        assert_eq!(grow(&mut a, 6, (spares + 3) * slot), Ok(3));
-        assert_eq!(grow(&mut a, 2, u64::MAX), Ok(3));
-        assert_eq!(a.model.state_slots(), 3);
-        assert_eq!([state(&a, 0), state(&a, 1)], before);
-        assert!(state(&a, 2).iter().all(|&x| x == 0));
-        a.model.begin_check(&a.s, 1, 2).unwrap();
-        assert_eq!(grow(&mut a, 4, u64::MAX), Err(KError::InvalidArg));
-        a.model.end_check(&a.s, 1, 1).unwrap_err();
-        let at = 11;
-        for i in 0..2 {
-            let parts = [
-                Part::decode(0, at + i, q[4 + i as usize]),
-                Part::decode(1, 4 + i, q[4 + i as usize]),
-            ];
-            same(&b.step(&parts), &a.step(&parts), "after the grow");
-        }
-        // A check after the grow still finds its spares.
-        same(
-            &check(&mut b, 13, &g[..3], 1, &[]),
-            &check(&mut a, 13, &g[..3], 1, &[]),
-            "a check after the grow",
-        );
     }
+}
+
+fn grown_state_runs_on(arch: Arch, name: &str, fold: bool, via: bool) {
+    let path = model_file(arch, name);
+    let dev = Device::open(CPU).unwrap();
+    let (mut a, mut b) = (Run::new(&path, &dev, 2), Run::new(&path, &dev, 2));
+    std::fs::remove_file(&path).unwrap();
+    if !fold {
+        (a, b) = (a.unfolded(), b.unfolded());
+    }
+    a.model.set_grow_via_host(via);
+    let (p, g, q) = (tokens(10, 11), tokens(4, 12), tokens(6, 13));
+    for run in [&mut a, &mut b] {
+        run.sequence(0, &p, 10);
+        run.sequence(1, &q[..4], 0);
+        // Slot 0 keeps 1 of 4 rows: it lives in a spare until a step moves it home.
+        check(run, 10, &g, 1, &[]);
+    }
+    let state = |run: &Run, slot| run.model.state_bytes(&run.s, slot).unwrap();
+    let before = [state(&a, 0), state(&a, 1)];
+    let slot = before[0].len() as u64;
+    // A folding load holds no spares.
+    let spares = u64::from(if fold { 0 } else { Transformer::CHECK_SLOTS });
+    let grow = |run: &mut Run, want, room| run.model.grow_state(&run.s, want, room);
+    match via {
+        // The new buffers hold the spares too: a byte short of a third slot grows nothing, room
+        // for it grows 3 of the 6 asked.
+        false => {
+            assert_eq!(grow(&mut a, 6, (spares + 3) * slot - 1), Ok(2));
+            assert_eq!(grow(&mut a, 6, (spares + 3) * slot), Ok(3));
+        }
+        // Only the new slots: a byte short of one grows nothing, room for one grows one, though
+        // beside the old state that room holds no new state; then 2 more slots' room past that
+        // grows 2 more of the 6 asked and leaves no spare behind.
+        true => {
+            assert_eq!(grow(&mut a, 6, slot - 1), Ok(2));
+            assert_eq!(grow(&mut a, 3, slot), Ok(3));
+            assert_eq!(grow(&mut a, 6, 2 * slot), Ok(5));
+            assert_eq!(a.model.state_slots(), 5);
+            assert!(state(&a, 3).iter().chain(&state(&a, 4)).all(|&x| x == 0));
+        }
+    }
+    let grown = a.model.state_slots();
+    assert_eq!(grow(&mut a, 2, u64::MAX), Ok(grown));
+    assert_eq!([state(&a, 0), state(&a, 1)], before);
+    assert!(state(&a, 2).iter().all(|&x| x == 0));
+    a.model.begin_check(&a.s, 1, 2).unwrap();
+    assert_eq!(grow(&mut a, grown + 1, u64::MAX), Err(KError::InvalidArg));
+    a.model.end_check(&a.s, 1, 1).unwrap_err();
+    let at = 11;
+    for i in 0..2 {
+        let parts = [
+            Part::decode(0, at + i, q[4 + i as usize]),
+            Part::decode(1, 4 + i, q[4 + i as usize]),
+        ];
+        same(&b.step(&parts), &a.step(&parts), "after the grow");
+    }
+    // A check after the grow still finds its spares.
+    same(
+        &check(&mut b, 13, &g[..3], 1, &[]),
+        &check(&mut a, 13, &g[..3], 1, &[]),
+        "a check after the grow",
+    );
 }
 
 /// Qwen 4's sparse attention refuses a budget that is not whole blocks, as llama.cpp does, rather

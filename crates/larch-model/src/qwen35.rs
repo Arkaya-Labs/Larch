@@ -1009,14 +1009,18 @@ impl Transformer {
         Ok(())
     }
 
-    /// [`Model::grow_state`]: the most sequence slots up to `want` whose new buffers fit `room`
-    /// beside the old ones, every slot's state, snapshot and spare kept; the slots it now holds.
-    /// `InvalidArg` while a check is begun.
-    // ponytail: old and new buffers coexist (no data lost on an OOM), so a grow needs room for the
-    // whole new state; download, free and upload when a 5th chat waits beside room for one slot.
+    /// [`Model::grow_state`]: the most sequence slots up to `want` whose new buffers fit `room`; the
+    /// slots it now holds, every slot's state, snapshot and spare kept. Where `room` holds the whole
+    /// new state, it is made beside the old, which stays until the new is filled. Else, unless
+    /// [`Transformer::set_grow_via_host`] turned it off, the old state waits whole on the host
+    /// while its buffers go back first, so `room` pays only for the slots the grow adds: on the
+    /// 24 GB M5 the KV pool left Qwen 4 (m18) about a slot's room short of a 6th beside its 5, so
+    /// a grow to 8 never came and 8 chats decoded 5 a step (13 Dec). `InvalidArg` while a check is
+    /// begun.
     pub(super) fn grow_slots(&mut self, s: &Stream, want: u32, room: u64) -> Result<u32, KError> {
         self.settle(s)?;
         let pc = self.ple_slot_bytes();
+        let via = self.grow_via_host;
         let (Some(h), Some(st)) = (&self.hybrid, &mut self.states) else {
             return Err(KError::InvalidArg);
         };
@@ -1027,44 +1031,127 @@ impl Transformer {
         let layers = u64::from(h.gdn_layers());
         let spares = st.phys - st.slots;
         let fit = room / ((conv + ssm) * layers + pc).max(1);
-        let slots = u64::from(want).min(fit.saturating_sub(u64::from(spares))) as u32;
+        let beside = u64::from(want).min(fit.saturating_sub(u64::from(spares)));
+        let moved = match via {
+            true => u64::from(want).min(u64::from(st.slots) + fit),
+            false => beside,
+        };
+        let slots = beside.max(moved) as u32;
         if slots <= st.slots {
             return Ok(st.slots);
         }
         let (old, grow) = (st.slots, slots - st.slots);
-        let phys = st.phys + grow;
+        let (was, phys) = (st.phys, st.phys + grow);
         let dev = s.device();
-        let (new, new_links) = state_buffers(
-            dev,
-            conv * layers * u64::from(phys),
-            ssm * layers * u64::from(phys),
-        )?;
-        let new_ple = match &st.ple {
-            Some(_) => Some(Buffer::alloc(dev, (pc * u64::from(phys)).max(1))?),
-            None => None,
+        // Each part's buffer, its bytes a slot and its blocks of slots: conv and ssm one a layer,
+        // Qwen 4's n-gram conv one.
+        let shape = [(conv, layers), (ssm, layers), (pc, 1)];
+        // Through the host: the old parts whole, then 1-byte stand-ins take their buffers' places,
+        // made first so no part goes back while another stays.
+        let held = match u64::from(slots) > beside {
+            true => {
+                let mut held: [Vec<u8>; 3] = Default::default();
+                for (keep, b) in
+                    held.iter_mut()
+                        .zip([Some(&st.conv), Some(&st.ssm), st.ple.as_ref()])
+                {
+                    if let Some(b) = b {
+                        *keep = vec![0u8; b.bytes() as usize];
+                        s.download(b, 0, keep)?;
+                    }
+                }
+                let stand = [
+                    Buffer::alloc(dev, 1)?,
+                    Buffer::alloc(dev, 1)?,
+                    Buffer::alloc(dev, 1)?,
+                ];
+                let [c, m, p] = stand;
+                st.links = None;
+                (st.conv, st.ssm) = (c, m);
+                if st.ple.is_some() {
+                    st.ple = Some(p);
+                }
+                Some(held)
+            }
+            false => None,
         };
-        // Spares move up past the new slots; the sequences' own stay where they are.
-        let mut host = vec![0u8; (conv.max(ssm).max(pc) * u64::from(st.phys)) as usize];
-        let mut parts = vec![
-            (&st.conv, &new[0], conv, layers),
-            (&st.ssm, &new[1], ssm, layers),
-        ];
-        if let (Some(c), Some(nc)) = (&st.ple, &new_ple) {
-            parts.push((c, nc, pc, 1));
-        }
-        for (from, to, n, layers) in parts {
-            for layer in 0..layers {
-                let host = &mut host[..(n * u64::from(st.phys)) as usize];
-                s.download(from, layer * u64::from(st.phys) * n, host)?;
-                let (own, spare) = host.split_at((n * u64::from(old)) as usize);
-                let base = layer * u64::from(phys);
-                s.upload(to, base * n, own)?;
-                if !spare.is_empty() {
-                    s.upload(to, (base + u64::from(slots)) * n, spare)?;
+        // The new state with the old one's slots in place: the sequences' own where they were, the
+        // spares moved up past the new slots.
+        let made = (|| {
+            let (new, new_links) = state_buffers(
+                dev,
+                conv * layers * u64::from(phys),
+                ssm * layers * u64::from(phys),
+            )?;
+            let new_ple = match &st.ple {
+                Some(_) => Some(Buffer::alloc(dev, (pc * u64::from(phys)).max(1))?),
+                None => None,
+            };
+            let mut host = match &held {
+                Some(_) => Vec::new(),
+                None => vec![0u8; (conv.max(ssm).max(pc) * u64::from(was)) as usize],
+            };
+            let from = [Some(&st.conv), Some(&st.ssm), st.ple.as_ref()];
+            let to = [Some(&new[0]), Some(&new[1]), new_ple.as_ref()];
+            for (i, ((from, to), (n, layers))) in from.into_iter().zip(to).zip(shape).enumerate() {
+                let (Some(from), Some(to)) = (from, to) else {
+                    continue;
+                };
+                let size = (n * u64::from(was)) as usize;
+                for layer in 0..layers {
+                    let at = layer as usize * size;
+                    let src = match &held {
+                        Some(held) => &held[i][at..at + size],
+                        None => {
+                            s.download(from, at as u64, &mut host[..size])?;
+                            &host[..size]
+                        }
+                    };
+                    let (own, spare) = src.split_at((n * u64::from(old)) as usize);
+                    let base = layer * u64::from(phys);
+                    s.upload(to, base * n, own)?;
+                    if !spare.is_empty() {
+                        s.upload(to, (base + u64::from(slots)) * n, spare)?;
+                    }
                 }
             }
-        }
-        let [conv_buf, ssm_buf] = new;
+            Ok::<_, KError>((new, new_links, new_ple))
+        })();
+        let ([conv_buf, ssm_buf], new_links, new_ple) = match (made, held) {
+            (Ok(made), _) => made,
+            (Err(e), None) => return Err(e),
+            // The old state goes back as it was; if even that finds no memory, the slots' state
+            // is gone and the model holds none, so no step reads the stand-ins.
+            (Err(e), Some(held)) => {
+                let back = (|| {
+                    let (bufs, links) =
+                        state_buffers(dev, held[0].len() as u64, held[1].len() as u64)?;
+                    let ple = match &st.ple {
+                        Some(_) => Some(Buffer::alloc(dev, (held[2].len() as u64).max(1))?),
+                        None => None,
+                    };
+                    for (b, bytes) in [Some(&bufs[0]), Some(&bufs[1]), ple.as_ref()]
+                        .into_iter()
+                        .zip(&held)
+                    {
+                        if let Some(b) = b {
+                            s.upload(b, 0, bytes)?;
+                        }
+                    }
+                    Ok::<_, KError>((bufs, links, ple))
+                })();
+                match back {
+                    Ok(([c, m], links, ple)) => {
+                        (st.conv, st.ssm, st.links, st.ple) = (c, m, links, ple);
+                        return Err(e);
+                    }
+                    Err(lost) => {
+                        self.states = None;
+                        return Err(lost);
+                    }
+                }
+            }
+        };
         st.ple = new_ple;
         st.links = new_links;
         let moved = |p: u32| if p < old { p } else { p + grow };
@@ -1077,6 +1164,12 @@ impl Transformer {
             self.zero_slot(s, slot)?;
         }
         Ok(slots)
+    }
+
+    /// Whether [`Model::grow_state`] may move the old state through the host when the new one does
+    /// not fit beside it (on unless `LARCH_GROW_VIA_HOST=0`, which grows only beside, as before).
+    pub fn set_grow_via_host(&mut self, on: bool) {
+        self.grow_via_host = on;
     }
 
     /// Zeroes `slot` in every layer: the state before position 0.

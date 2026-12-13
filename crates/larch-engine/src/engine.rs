@@ -2488,11 +2488,12 @@ fn seat_demand() -> bool {
 
 /// LARCH_FIT_DIAGNOSTICS=1: one live grow's numbers on stderr (`larch_state_grow,...`): the state
 /// slots before and after it, the slots it aimed for ([`grow_target`]), the slots the pool feeds at
-/// a seat's price, and the blocks the requests in flight come to whole against the pool's.
-fn grow_mark(slots: u32, grown: u32, want: u32, fed: u32, whole: usize, total: usize) {
+/// a seat's price, the blocks the requests in flight come to whole against the pool's, and the
+/// device bytes the grow had room for (free past the headroom and the graphs' reserve).
+fn grow_mark([slots, grown, want, fed]: [u32; 4], [whole, total]: [usize; 2], room: u64) {
     if std::env::var("LARCH_FIT_DIAGNOSTICS").is_ok_and(|v| v == "1") {
         eprintln!(
-            "larch_state_grow,slots={slots},grown={grown},want={want},fed={fed},whole={whole},total={total}"
+            "larch_state_grow,slots={slots},grown={grown},want={want},fed={fed},whole={whole},total={total},room={room}"
         );
     }
 }
@@ -5761,11 +5762,6 @@ impl Engine {
         );
         let whole = (self.sched.whole_demand_blocks()).saturating_add(self.sched.parked_blocks());
         let want = grow_target(want, fed, whole, total, seat_demand());
-        if slots >= want {
-            grow_mark(slots, slots, want, fed, whole, total);
-            self.grow_at = self.step + GROW_RETRY_STEPS;
-            return Ok(());
-        }
         let used: u64 = (loaded.graphs.values())
             .map(|c| match c {
                 Capture::Graph(.., bytes) => *bytes,
@@ -5776,11 +5772,17 @@ impl Engine {
             + loaded.graph_arena_bytes
             + loaded.graph_bytes.saturating_sub(used);
         let room = self.s.device().props()?.vram_free.saturating_sub(kept);
+        let mark = |grown| grow_mark([slots, grown, want, fed], [whole, total], room);
+        if slots >= want {
+            mark(slots);
+            self.grow_at = self.step + GROW_RETRY_STEPS;
+            return Ok(());
+        }
         let grown = match loaded.model.grow_state(&self.s, want, room) {
             Err(KError::Oom) => slots,
             r => r?,
         };
-        grow_mark(slots, grown, want, fed, whole, total);
+        mark(grown);
         if grown > slots {
             // Captures froze the old state's addresses and slot count.
             loaded.graphs.clear();
