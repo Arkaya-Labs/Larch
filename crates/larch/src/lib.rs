@@ -198,7 +198,7 @@ mod tests {
     /// with none.
     #[test]
     fn a_qwen_4_model_without_a_drafter_beside_it_takes_its_own_block() {
-        use larch_model::{Arch, tiny};
+        use larch_model::{Arch, gguf::Value, tiny};
         let dir = std::env::temp_dir().join(format!("larch-own-block-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -206,8 +206,11 @@ mod tests {
         std::fs::write(&model, tiny::qwen4_with(3, tiny::IDX_BLOCK, true)).unwrap();
         assert_eq!(drafter_beside(&model, true), Some("mtp".into()));
         assert_eq!(drafter_beside(&model, false), None, "no block asked");
+        // A drafter whose two taps both read the tiny model's first layer, one that every target
+        // lets a drafter read.
+        let first = Value::Arr(vec![Value::U32(0), Value::U32(0)]);
         let dflash = dir.join("q4-model-dflash.gguf");
-        std::fs::write(&dflash, tiny::dflash_gguf(7)).unwrap();
+        std::fs::write(&dflash, tiny::dflash_gguf_with(7, "target_layers", first)).unwrap();
         assert_eq!(
             drafter_beside(&model, true),
             Some(dflash.clone()),
