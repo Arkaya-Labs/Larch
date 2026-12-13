@@ -1969,9 +1969,10 @@ mod tests {
         assert_eq!(r.spare.len(), a.len() + b.len());
         r.drop_spare();
         assert!(r.spare.is_empty());
-        let mut got = Vec::new();
-        r.read(&a[..2], |_, d| {
-            got.push(d.to_vec());
+        // Two readers may hand the pieces back in either order.
+        let mut got = vec![Vec::new(); 2];
+        r.read(&a[..2], |i, d| {
+            got[i] = d.to_vec();
             Ok(())
         })
         .unwrap();
