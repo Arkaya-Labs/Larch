@@ -2429,22 +2429,23 @@ const GRAPH_DEFAULT_ARCHES: [u32; 3] = [86, 89, 120];
 // ponytail: fixed; key it to a request finishing if a 5th chat's wait shows in W4@5.
 const GROW_RETRY_STEPS: u64 = 256;
 
-/// The most recurrent state slots a hybrid model gets for `seats` seats, on every device; the load
-/// gives as many as fit up to it, a live grow adds more up to it. The cap is [`HYBRID_SLOTS`], or
-/// LARCH_HYBRID_SLOTS=<n> (1 to [`HYBRID_SLOTS_MAX`]) to measure more seats than that: at most 8 of
-/// them guess in a step ([`crate::guess::DRAFT_SEATS`], [`larch_model::Transformer::CHECK_SLOTS`]),
-/// and the rest decode a row a step beside the checks.
+/// The most recurrent state slots a hybrid model of `arch` gets for `seats` seats, on every device;
+/// the load gives as many as fit up to it, a live grow adds more up to it. The cap is
+/// [`HYBRID_SLOTS`] ([`QWEN4_HYBRID_SLOTS`] for Qwen 4), or LARCH_HYBRID_SLOTS=<n> (1 to
+/// [`HYBRID_SLOTS_MAX`]) to measure another count: at most 8 of them guess in a step
+/// ([`crate::guess::DRAFT_SEATS`], [`larch_model::Transformer::CHECK_SLOTS`]), and the rest decode
+/// a row a step beside the checks.
 // ponytail: 8 is the agent's widest fan-out, also on a 24/32 GB card with no host layers, which is
 // held to 8 seats. Size it from the fit when a bench on such a card shows the ceiling: on the 24 GB
-// M5, 8 seats beat 6 by 5.3% at 16 conversations (DM1), past 8 is unmeasured.
-pub(crate) fn hybrid_slots(seats: u32) -> u32 {
+// M5, 8 seats beat 6 by 5.3% at 16 conversations (DM1, Qwen 3.6), past 8 is unmeasured there.
+pub(crate) fn hybrid_slots(seats: u32, arch: Option<larch_model::Arch>) -> u32 {
     #[cfg(test)]
     if let Some(cap) = FAKE_HYBRID_SLOTS.get() {
         return seats.min(cap);
     }
-    static CAP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let asked = || std::env::var("LARCH_HYBRID_SLOTS").ok();
-    seats.min(*CAP.get_or_init(|| hybrid_slots_cap(asked().as_deref())))
+    static ASKED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let asked = ASKED.get_or_init(|| std::env::var("LARCH_HYBRID_SLOTS").ok());
+    seats.min(hybrid_slots_cap(asked.as_deref(), arch))
 }
 
 #[cfg(test)]
@@ -2453,16 +2454,27 @@ thread_local! {
     static FAKE_HYBRID_SLOTS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
-/// [`hybrid_slots`]' cap for LARCH_HYBRID_SLOTS's value `asked`: [`HYBRID_SLOTS`] unless it names a
-/// count, held to 1 to [`HYBRID_SLOTS_MAX`].
-fn hybrid_slots_cap(asked: Option<&str>) -> u32 {
+/// [`hybrid_slots`]' cap for LARCH_HYBRID_SLOTS's value `asked` on a model of `arch`: the arch's own
+/// ([`HYBRID_SLOTS`], [`QWEN4_HYBRID_SLOTS`] for Qwen 4) unless it names a count, held to 1 to
+/// [`HYBRID_SLOTS_MAX`].
+fn hybrid_slots_cap(asked: Option<&str>, arch: Option<larch_model::Arch>) -> u32 {
+    let own = match arch {
+        Some(larch_model::Arch::Qwen4) => QWEN4_HYBRID_SLOTS,
+        _ => HYBRID_SLOTS,
+    };
     asked
         .and_then(|v| v.parse::<u32>().ok())
-        .map_or(HYBRID_SLOTS, |n| n.clamp(1, HYBRID_SLOTS_MAX))
+        .map_or(own, |n| n.clamp(1, HYBRID_SLOTS_MAX))
 }
 
 /// [`hybrid_slots`]' cap unless LARCH_HYBRID_SLOTS moves it.
 const HYBRID_SLOTS: u32 = 8;
+
+/// [`hybrid_slots`]' cap for Qwen 4 unless LARCH_HYBRID_SLOTS moves it: on the 24 GB M5 (m18, its
+/// experts in the SSD store, 13 Dec) 16 seats ran 105.4 and 105.1 tok/s at 16 conversations against
+/// 89.0 and 89.7 at 8 (+17.9% both halves), first token after 1.5 s against 20 s.
+// ponytail: one Mac's 16 conversations; size it from the fit with the rest (`hybrid_slots`).
+const QWEN4_HYBRID_SLOTS: u32 = 16;
 
 /// The state slots a live grow aims for ([`Engine::grow_seats`]): `want`, held to the `fed` slots
 /// the pool feeds at a seat's price ([`crate::fit::fed_slots`], [`crate::fit::METAL_SEAT_TOKENS`]
@@ -2860,12 +2872,14 @@ impl Loaded {
             // A hybrid's state slot costs 64 MB on the hybrid MoE target; 16 of them keep it off a 24 GB Mac's
             // GPU and cost a 16 GB card more host layers. The loader gives what fits up to this cap;
             // requests past the slots wait (`limits`) or grow them live (`grow_seats`).
-            w.seqs.store(hybrid_slots(startup_seqs), Ordering::Relaxed);
+            w.seqs
+                .store(hybrid_slots(startup_seqs, w.arch), Ordering::Relaxed);
             let asked = match partial.seats_asked {
                 true => startup_seqs,
                 false => partial.seats_auto.max(1),
             };
-            w.asked.store(hybrid_slots(asked), Ordering::Relaxed);
+            w.asked
+                .store(hybrid_slots(asked, w.arch), Ordering::Relaxed);
             w.asked_auto.store(!partial.seats_asked, Ordering::Relaxed);
             // The fit-gated default reserves too: its gate compares this load's fits with and
             // without graphs, which shows their real KV cost only when the load left them their
@@ -5742,7 +5756,8 @@ impl Engine {
     fn grow_seats(&mut self) -> Result<(), KError> {
         let loaded = self.loaded.as_mut().expect("loaded engine");
         let slots = loaded.model.state_slots();
-        let want = hybrid_slots(self.cfg.values[knob_id::MAX_BATCH_SEQS as usize] as u32);
+        let seats = self.cfg.values[knob_id::MAX_BATCH_SEQS as usize] as u32;
+        let want = hybrid_slots(seats, Some(loaded.model.config().arch));
         if slots == 0
             || slots >= want
             || self.sched.n_waiting() == 0
@@ -5797,7 +5812,8 @@ impl Engine {
     /// it asks ([`replan_due`]). A reload drains like [`EngineHandle::reload`]: requests submitted
     /// while it loads are refused NotReady, and parked sessions carry across ([`Self::carry_out`]).
     fn replan_seats(&mut self) {
-        let want = hybrid_slots(self.value(knob_id::MAX_BATCH_SEQS) as u32);
+        let arch = self.loaded.as_ref().map(|l| l.model.config().arch);
+        let want = hybrid_slots(self.value(knob_id::MAX_BATCH_SEQS) as u32, arch);
         if self.replan_due(want) {
             // A person's seats: the reload's own events report it.
             self.queue_replan();
@@ -12542,17 +12558,25 @@ mod tests {
         }
     }
 
-    /// LARCH_HYBRID_SLOTS moves [`super::hybrid_slots`]' cap of 8, held to 1 to 40; a value that
-    /// names no count keeps 8.
+    /// [`super::hybrid_slots`]' cap is 8, 16 for Qwen 4; LARCH_HYBRID_SLOTS moves either, held to
+    /// 1 to 40, and a value that names no count keeps the arch's own.
     #[test]
     fn the_hybrid_slot_cap_takes_a_count() {
         use super::hybrid_slots_cap as cap;
-        assert_eq!(cap(None), 8);
-        assert_eq!(cap(Some("12")), 12);
-        assert_eq!(cap(Some("16")), 16);
-        assert_eq!(cap(Some("0")), 1);
-        assert_eq!(cap(Some("100")), 40);
-        assert_eq!(cap(Some("twelve")), 8);
+        for arch in [
+            None,
+            Some(Arch::Qwen35),
+            Some(Arch::Qwen35Moe),
+            Some(Arch::Qwen4),
+        ] {
+            let own = if arch == Some(Arch::Qwen4) { 16 } else { 8 };
+            assert_eq!(cap(None, arch), own, "{arch:?}");
+            assert_eq!(cap(Some("12"), arch), 12, "{arch:?}");
+            assert_eq!(cap(Some("16"), arch), 16, "{arch:?}");
+            assert_eq!(cap(Some("0"), arch), 1, "{arch:?}");
+            assert_eq!(cap(Some("100"), arch), 40, "{arch:?}");
+            assert_eq!(cap(Some("twelve"), arch), own, "{arch:?}");
+        }
     }
 
     /// A plain load (LARCH_EXPERT_CACHE unset) of a hybrid MoE on CUDA splits from a profile shipped
@@ -12991,7 +13015,17 @@ mod tests {
     /// requests past the slots wait for a seat and all finish, none refused.
     #[test]
     fn a_hybrid_serves_sixteen_seats_on_eight_state_slots() {
-        serves_past_its_state_slots("eight");
+        serves_past_its_state_slots("eight", Arch::Qwen35);
+    }
+
+    /// Qwen 4's real loader gives `max_batch_seqs` 16 all 16 state slots ([`super::hybrid_slots`]'
+    /// cap for it, unless LARCH_HYBRID_SLOTS moves it); 4 more requests wait and all finish.
+    #[test]
+    fn a_qwen_4_serves_sixteen_state_slots() {
+        if std::env::var_os("LARCH_HYBRID_SLOTS").is_none() {
+            assert_eq!(super::hybrid_slots(16, Some(Arch::Qwen4)), 16);
+        }
+        serves_past_its_state_slots("qwen4-sixteen", Arch::Qwen4);
     }
 
     /// [`a_hybrid_serves_sixteen_seats_on_eight_state_slots`] with the cap at 12
@@ -12999,8 +13033,8 @@ mod tests {
     #[test]
     fn a_hybrid_serves_twelve_state_slots_where_the_cap_moves() {
         super::FAKE_HYBRID_SLOTS.set(Some(12));
-        assert_eq!(super::hybrid_slots(16), 12);
-        serves_past_its_state_slots("twelve");
+        assert_eq!(super::hybrid_slots(16, Some(Arch::Qwen35)), 12);
+        serves_past_its_state_slots("twelve", Arch::Qwen35);
         super::FAKE_HYBRID_SLOTS.set(None);
     }
 
@@ -13020,18 +13054,18 @@ mod tests {
         assert_eq!(super::grow_target(4, 5, 3_500, 5_730, false), 4);
     }
 
-    /// A tiny hybrid at `max_batch_seqs` 16 holds [`super::hybrid_slots`]' slots, runs at most that
-    /// many requests at once, queues 4 more and finishes them all.
-    fn serves_past_its_state_slots(name: &str) {
+    /// A tiny hybrid of `arch` at `max_batch_seqs` 16 holds [`super::hybrid_slots`]' slots, runs at
+    /// most that many requests at once, queues 4 more and finishes them all.
+    fn serves_past_its_state_slots(name: &str, arch: Arch) {
         let path = std::env::temp_dir().join(format!("larch-{name}-{}.gguf", std::process::id()));
-        std::fs::write(&path, tiny::gguf(Arch::Qwen35, 3)).unwrap();
+        std::fs::write(&path, tiny::gguf(arch, 3)).unwrap();
         let mut opts = EngineOptions::new(path.clone(), CPU);
         opts.max_context = 512;
         opts.knob_overrides = vec![(knob_id::MAX_BATCH_SEQS, 16.0)];
         let (load, weights) = crate::model_loader(&opts).unwrap();
         let (mut e, h) = Engine::init(opts, load, weights).unwrap();
         std::fs::remove_file(&path).unwrap();
-        let slots = super::hybrid_slots(16);
+        let slots = super::hybrid_slots(16, Some(arch));
         assert_eq!(e.loaded.as_ref().unwrap().model.state_slots(), slots);
         assert_eq!(e.limits().max_batch_seqs, slots as usize);
         let n = slots + 4;

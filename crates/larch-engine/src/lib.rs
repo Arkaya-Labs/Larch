@@ -4402,7 +4402,7 @@ mod tests {
         // most hybrid_slots of it, so every slot count it can have gives slots up to its floor and
         // keeps the layer.
         for seats in 1..crate::engine::MANY_SEATS {
-            let cap = crate::engine::hybrid_slots(seats);
+            let cap = crate::engine::hybrid_slots(seats, None);
             assert!(cap < crate::engine::MANY_SEATS, "max_batch_seqs {seats}");
             for slots in 1..=cap {
                 assert_eq!(

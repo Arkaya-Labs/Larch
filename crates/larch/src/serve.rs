@@ -44,7 +44,9 @@ use anyhow::{Context, Result, anyhow, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use clap::Args;
 use larch_engine::ImageSpan;
-use larch_model::{ToolCall as HistoryCall, ToolMessage, gguf::Gguf, vision::Image};
+use larch_model::{
+    Arch, ModelConfig, ToolCall as HistoryCall, ToolMessage, gguf::Gguf, vision::Image,
+};
 use larch_records::{
     DeviceSample, EngineSample, HealthState, Outcome, ReadFrom, Record, RequestSpan, RingReader,
     knob_id,
@@ -82,6 +84,17 @@ const SERVE_CONTEXT: u32 = 32_768;
 
 /// `max_batch_seqs` serve runs with a drafter beside the model and no `--set max_batch_seqs`.
 const SERVE_DRAFTER_SEATS: u32 = 8;
+
+/// `max_batch_seqs` serve runs a Qwen 4 model with no `--set max_batch_seqs`, whether or not a
+/// drafter is beside it (its own MTP block or a file, which the automatic plan keeps where it costs
+/// no chat, or for one chat): the engine's state slot cap for Qwen 4. On the 24 GB M5 (m18, no
+/// drafter, 13 Dec) 16 seats ran 105.4 and 105.1 tok/s at 16 conversations against 89.0 and 89.7
+/// on the knob's default, which held 8 state slots (+17.9% both halves), and 91.0 and 90.1 at 8
+/// chats against 87.7 and 88.7 (+2.7%); first token at 16 conversations after 1.5 s against 20 s,
+/// 140 ms between tokens against 86.
+// ponytail: one Mac's runs without a drafter file; revisit with a 16 GB or 64 GB Mac's run, or when
+// a drafter file beside Qwen 4 at 16 seats is measured.
+const QWEN4_SERVE_SEATS: u32 = 16;
 /// `/v1/completions`' `max_tokens` when unset, as OpenAI and vLLM have it.
 const COMPLETION_TOKENS: u32 = 16;
 /// How far back `/api/status`'s throughput reaches, in buckets of [`BUCKET_MS`].
@@ -134,11 +147,11 @@ pub struct Options {
     #[arg(long, value_parser = ["on", "off"])]
     pub thinking: Option<String>,
     /// Chats answered at once (`max_batch_seqs`). Fewer stream each chat's tokens faster while the
-    /// rest wait longer for their first token; more finish more in total. With a drafter the
-    /// default is 8; a hybrid model (Qwen 3.5/3.6) answers at most 8 at once.
-    /// `--set max_batch_seqs` wins over it.
-    // `--help` prints this text as written: keep the default's number in step with
-    // SERVE_DRAFTER_SEATS.
+    /// rest wait longer for their first token; more finish more in total. The default is 16 for
+    /// Qwen 4, and 8 for another model with a drafter; Qwen 4 answers at most 16 at once, another
+    /// hybrid model (Qwen 3.5/3.6) at most 8. `--set max_batch_seqs` wins over it.
+    // `--help` prints this text as written: keep the defaults' numbers in step with
+    // SERVE_DRAFTER_SEATS and QWEN4_SERVE_SEATS.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=64))]
     pub seats: Option<u32>,
     /// Startup knob assignment, repeatable.
@@ -147,13 +160,22 @@ pub struct Options {
 }
 
 /// The `max_batch_seqs` serve sets, None where it leaves the knob to `--set` or its default:
-/// `--set max_batch_seqs` (`set`) wins, then `--seats` (`asked`), then with a drafter (`drafter`)
-/// [`SERVE_DRAFTER_SEATS`] unless LARCH_SERVE_SEATS=0 (`env_off`).
-fn serve_seats(asked: Option<u32>, set: bool, drafter: bool, env_off: bool) -> Option<u32> {
+/// `--set max_batch_seqs` (`set`) wins, then `--seats` (`asked`), then unless LARCH_SERVE_SEATS=0
+/// (`env_off`) [`QWEN4_SERVE_SEATS`] for Qwen 4 (`qwen4`), else [`SERVE_DRAFTER_SEATS`] with a
+/// drafter beside the model (`drafter`).
+fn serve_seats(
+    asked: Option<u32>,
+    set: bool,
+    drafter: bool,
+    qwen4: bool,
+    env_off: bool,
+) -> Option<u32> {
     match (set, asked) {
         (true, _) => None,
         (false, Some(n)) => Some(n),
-        (false, None) => (drafter && !env_off).then_some(SERVE_DRAFTER_SEATS),
+        (false, None) if env_off => None,
+        (false, None) if qwen4 => Some(QWEN4_SERVE_SEATS),
+        (false, None) => drafter.then_some(SERVE_DRAFTER_SEATS),
     }
 }
 
@@ -196,6 +218,7 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
     let gguf = Gguf::read(BufReader::new(&file), file.metadata()?.len())?;
     let template = gguf.get("tokenizer.chat_template").and_then(|t| t.as_str());
     let xml = template.is_some_and(toolcall::xml_body);
+    let qwen4 = ModelConfig::from_gguf(&gguf).is_ok_and(|c| c.arch == Arch::Qwen4);
     drop(gguf);
     let mut load = LoadOptions::new(model, device);
     load.mmproj = opts.mmproj;
@@ -242,8 +265,9 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
     // against 23.0, but 39-41 ms between tokens against 25. One chat ran 80.4 tok/s at eight
     // seats against 79.1 at four. `--seats` serves a chat that wants its tokens faster. Without a
     // seat count the knob's default 16 gave 4 chats 8 state slots and 2 draft seats (9 Dec:
-    // 99.7-101.6 tok/s against 110.7-110.9 at four seats). LARCH_SERVE_SEATS=0 keeps the knob's
-    // default.
+    // 99.7-101.6 tok/s against 110.7-110.9 at four seats). Qwen 4 answers 16 at once
+    // (QWEN4_SERVE_SEATS) with or without a drafter: its own MTP block or a drafter file guesses
+    // where the automatic plan keeps it. LARCH_SERVE_SEATS=0 keeps the knob's default.
     // ponytail: eight is one 24 GB Mac's measurement (q36, 16 conversations); revisit when a 16 GB
     // or 64 GB Mac shows another count winning there.
     let drafter = crate::set_drafter_beside(&mut load);
@@ -252,7 +276,7 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
     }
     let seats_set = (load.knob_overrides.iter()).any(|(k, _)| *k == knob_id::MAX_BATCH_SEQS);
     let env_off = env::var("LARCH_SERVE_SEATS").is_ok_and(|v| v == "0");
-    if let Some(n) = serve_seats(opts.seats, seats_set, drafter.is_some(), env_off) {
+    if let Some(n) = serve_seats(opts.seats, seats_set, drafter.is_some(), qwen4, env_off) {
         load.knob_overrides
             .push((knob_id::MAX_BATCH_SEQS, f64::from(n)));
     }
@@ -2916,25 +2940,31 @@ fn event(out: &mut impl Write, v: &Value) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    /// `--set max_batch_seqs` wins, then `--seats`, then the drafter's default unless
-    /// LARCH_SERVE_SEATS=0; without a drafter serve leaves the knob alone.
+    /// `--set max_batch_seqs` wins, then `--seats`, then unless LARCH_SERVE_SEATS=0 Qwen 4's
+    /// default with or without a drafter, else the drafter's; another model without a drafter
+    /// keeps the knob's default.
     #[test]
-    fn seats_come_from_the_set_then_the_flag_then_the_drafter() {
-        use super::{SERVE_DRAFTER_SEATS, serve_seats};
-        let d = Some(SERVE_DRAFTER_SEATS);
-        for (asked, set, drafter, env_off, want) in [
-            (None, false, true, false, d),
-            (None, false, true, true, None),
-            (None, false, false, false, None),
-            (Some(4), false, true, false, Some(4)),
-            (Some(4), false, false, true, Some(4)),
-            (Some(4), true, true, false, None),
-            (None, true, true, false, None),
+    fn seats_come_from_the_set_then_the_flag_then_qwen_4_then_the_drafter() {
+        use super::{QWEN4_SERVE_SEATS, SERVE_DRAFTER_SEATS, serve_seats};
+        let (d, q) = (Some(SERVE_DRAFTER_SEATS), Some(QWEN4_SERVE_SEATS));
+        for (asked, set, drafter, qwen4, env_off, want) in [
+            (None, false, true, false, false, d),
+            (None, false, true, true, false, q),
+            (None, false, false, true, false, q),
+            (None, false, true, false, true, None),
+            (None, false, false, true, true, None),
+            (None, false, false, false, false, None),
+            (Some(4), false, true, false, false, Some(4)),
+            (Some(4), false, false, true, false, Some(4)),
+            (Some(4), false, false, false, true, Some(4)),
+            (Some(4), true, true, false, false, None),
+            (None, true, true, false, false, None),
+            (None, true, false, true, false, None),
         ] {
             assert_eq!(
-                serve_seats(asked, set, drafter, env_off),
+                serve_seats(asked, set, drafter, qwen4, env_off),
                 want,
-                "{asked:?} {set} {drafter} {env_off}"
+                "{asked:?} {set} {drafter} {qwen4} {env_off}"
             );
         }
     }
