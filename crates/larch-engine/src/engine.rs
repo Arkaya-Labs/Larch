@@ -1011,7 +1011,8 @@ pub(crate) struct Engine {
     pressure: Option<Pressure>,
     /// Turns a switchable load's drafter off and back ([`Engine::watch_drafter`]).
     drafter_switch: DrafterSwitch,
-    /// A reload carries parked sessions ([`Engine::carry_out`]); off for the drafter's way back.
+    /// A reload carries parked sessions ([`Engine::carry_out`]); the drafter's way back too, unless
+    /// `LARCH_CARRY_BACK=0` ([`carry_back`]).
     carry_parked: bool,
     /// The next same-model reload carries the started requests mid-answer, as the drafter
     /// switch's way off asks ([`Engine::switch_drafter`]).
@@ -2570,6 +2571,14 @@ fn own_block_chats() -> usize {
         set.and_then(|v| v.parse::<usize>().ok())
             .map_or(2, |n| n.max(1))
     })
+}
+
+/// Whether the drafter's way back carries the parked sessions ([`Engine::switch_drafter`]): on
+/// unless `LARCH_CARRY_BACK=0`, which drops them, so each one's next turn reads its whole history
+/// again and guesses on (the way before, read once a process).
+fn carry_back() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARCH_CARRY_BACK").as_deref() != Ok("0"))
 }
 
 /// At most one chat this long switches many chats back to fast: a switch is a reload, so rare.
@@ -6160,8 +6169,11 @@ impl Engine {
     /// submitted meanwhile wait out the load, then run on the new plan. Going off, the started
     /// requests go across mid-answer and parked sessions keep their KV, where the reload can carry
     /// them (a started one it cannot recomputes its tokens). Coming back, it loads the drafter it took
-    /// off and carries none: a carried session's next turn would start past its drafter cache and
-    /// guess without it to the end, so it reads its history again instead and fills the cache.
+    /// off and carries the parked sessions too ([`carry_back`]): their next turns start past the
+    /// drafter's cache, so they go on without guesses to their ends (as an answer carried mid-way
+    /// does) rather than read their histories again. An agent's chat comes back after every burst of
+    /// its subagents, and its history's prompt read (tens of thousands of tokens) would hold its next
+    /// turn far longer than its guesses save in a turn.
     /// A load that fails before the teardown keeps the old plan and ends switching for the engine,
     /// as a failed demand switch does; one that fails after it faults the engine as a person's
     /// reload does. (Coming back, the loader itself falls back to the plan without the drafter
@@ -6177,7 +6189,7 @@ impl Engine {
         if !off {
             (self.opts.drafter, self.opts.drafter_auto) =
                 self.drafter_switch.off.clone().expect("drafter off");
-            self.carry_parked = false;
+            self.carry_parked = carry_back();
         }
         // Going off on Metal, the plan pays for every seat ([`Partial::crowd`]) until it comes back.
         let crowd = self.partial.crowd;
@@ -15905,7 +15917,8 @@ mod tests {
         /// the queue go and the next waits [`DRAFTER_RETRY_NS`], and otherwise a reload turns the
         /// drafter off at once, carrying the parked session and the answer under way, which ends
         /// as it does without the switch, recomputing nothing. Two minutes of one chat at most
-        /// bring it back, carrying no parked session. Off again with no host memory to copy to, the
+        /// bring it back, carrying the parked session, whose next turn recomputes nothing and
+        /// ends as it does without the switch. Off again with no host memory to copy to, the
         /// answer recomputes its tokens and still ends the same. A load that fails before the
         /// teardown keeps the drafter and ends switching.
         #[test]
@@ -16196,7 +16209,9 @@ mod tests {
             // answer carried, which recomputes nothing and ends as it did without the switch.
             let mut parked = Request::new(vec![1, 2, 3], 2);
             (parked.session, parked.keep_kv) = (7, true);
-            drive(&mut e, &[h.submit(parked).unwrap()]);
+            let answer = drive(&mut e, &[h.submit(parked).unwrap()])
+                .swap_remove(0)
+                .ids;
             assert_eq!(e.sched.n_parked(), 1);
             let t = out + DRAFTER_RETRY_NS;
             at(t);
@@ -16215,7 +16230,8 @@ mod tests {
             assert_eq!(drive(&mut e, &[mid])[0].ids, plain);
             assert_eq!(e.sched.tot.preemptions, preempted);
             assert_eq!(e.sched.tot.recomputed_tokens, recomputed);
-            // At most one chat for two minutes brings it back, carrying no parked session.
+            // At most one chat for two minutes brings it back, carrying the parked session: its
+            // next turn reads none of its history again.
             drive(&mut e, &[h.submit(Request::new(vec![4, 5], 2)).unwrap()]);
             assert_eq!(e.drafter_switch.quiet_since, Some(t));
             at(t + DEMAND_DOWN_NS - 1);
@@ -16226,7 +16242,14 @@ mod tests {
             assert!(e.loaded.as_ref().unwrap().draft.is_some(), "back");
             assert_eq!(e.opts.drafter.as_ref(), Some(&dflash));
             assert!(e.drafter_switch.off.is_none());
-            assert_eq!(e.sched.n_parked(), 0, "none carried back");
+            assert_eq!(e.sched.n_parked(), 1, "carried back");
+            let mut next = Request::new([&[1, 2, 3], &answer[..], &[4]].concat(), 2);
+            (next.session, next.keep_kv) = (7, true);
+            let next = drive(&mut e, &[h.submit(next).unwrap()]).swap_remove(0);
+            // Its prompt and answer but the answer's last token, which no step fed.
+            let kept = 2 + answer.len();
+            assert_eq!(next.usage.cached_tokens as usize, kept, "{:?}", next.usage);
+            assert_eq!(e.sched.tot.recomputed_tokens, recomputed);
             // Off with no host memory to copy to: the answer under way recomputes.
             e.opts.carry_bytes = Some(0);
             e.loaded.as_mut().unwrap().switchable = true;
