@@ -573,6 +573,23 @@ fn guess_off() -> bool {
 /// (at most its room and tokens left, and what the drafters propose) whatever its hit rate and the
 /// measured costs, so a run at fixed chats fills one column of the step-cost table
 /// (`larch_verify_time` lines). Unset or 0: the costs pick.
+/// LARCH_STEP_ROWS_CAP=<n>: a step's decode and checked rows together stay within `n`. With
+/// the SSD expert store at its default share (205 of 256 slots a layer on m18), a step of up to
+/// 25 rows runs on the slots, and one more row sends every store layer through the temporary
+/// area with a wait for the device's routes (store.rs `store_fits`): an A/B switch for whether
+/// 25 rows beat the wider check. Unset: no cap.
+// ponytail: a switch until a Mac A/B at 4 and 8 chats says whether the store's limit should
+// price checks by default (memory review rank 5, 13 Dec).
+fn step_rows_cap() -> usize {
+    static K: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *K.get_or_init(|| {
+        std::env::var("LARCH_STEP_ROWS_CAP")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(usize::MAX)
+    })
+}
+
 fn forced_guesses() -> usize {
     static K: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *K.get_or_init(|| {
@@ -4048,6 +4065,7 @@ impl Scheduler {
             .saturating_sub(decoding)
             .min(lim.logit_rows.saturating_sub(lim.max_batch_seqs))
             .min(lim.prefill_chunk_tokens.saturating_sub(used))
+            .min(step_rows_cap().saturating_sub(decoding))
     }
 
     /// The most rows a step of `decoding` decoding sequences reaches with their checks:
