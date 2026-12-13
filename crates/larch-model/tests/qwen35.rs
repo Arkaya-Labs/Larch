@@ -1470,11 +1470,12 @@ fn check(run: &mut Run, at: i32, guess: &[i32], kept: usize, beside: &[Part]) ->
 /// that move it home. Checks that fold and checks that snapshot into spares alike.
 #[test]
 fn a_check_rewinds_to_its_kept_rows() {
-    // Qwen 4: its n-gram conv rewinds too (it never folds).
+    // Qwen 4: its n-gram conv rewinds too, folding (its tree conv) and into spares.
     for (arch, name, fold) in [
         (Arch::Qwen35Moe, "q35-check", true),
         (Arch::Qwen35Moe, "q35-check-spares", false),
-        (Arch::Qwen4, "q4-check", false),
+        (Arch::Qwen4, "q4-check", true),
+        (Arch::Qwen4, "q4-check-spares", false),
     ] {
         check_rewinds(arch, name, fold);
     }
@@ -1925,11 +1926,18 @@ fn batched_folds_match_one_at_a_time() {
 /// it), give the same logits at every step and the same state bytes in every slot, bit for bit.
 #[test]
 fn late_folds_match_folds_at_the_end() {
-    let path = model_file(Arch::Qwen35Moe, "late-folds");
-    let dev = Device::open(CPU).unwrap();
-    let [at_end, late] = [false, true].map(|late| late_folds_run(&mut late_run(&path, &dev, late)));
-    std::fs::remove_file(&path).unwrap();
-    late_folds_agree(&at_end, &late, "CPU");
+    // Qwen 4 too: its n-gram conv's pending rows fold in the step beside the layers'.
+    for (arch, name) in [
+        (Arch::Qwen35Moe, "late-folds"),
+        (Arch::Qwen4, "late-folds-q4"),
+    ] {
+        let path = model_file(arch, name);
+        let dev = Device::open(CPU).unwrap();
+        let [at_end, late] =
+            [false, true].map(|late| late_folds_run(&mut late_run(&path, &dev, late)));
+        std::fs::remove_file(&path).unwrap();
+        late_folds_agree(&at_end, &late, &format!("{arch:?} on the CPU"));
+    }
 }
 
 /// [`late_folds_match_folds_at_the_end`] on a real hybrid GGUF and device (a Mac's Metal is device 0),

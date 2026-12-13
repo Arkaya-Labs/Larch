@@ -136,7 +136,7 @@ pub(super) struct Qwen4 {
     /// f16 `[rows, hc d]` (sized f32: the head's gathered rows pass through it): the normed streams.
     pub(super) xn: Buffer,
     /// f16 `[rows, hc d]`: the gates.
-    gate: Buffer,
+    pub(super) gate: Buffer,
     /// f16 `[rows, rank + hc]`: the down projection, then its silu `[rows, rank]` in `lo`.
     lo_inj: Buffer,
     lo: Buffer,
@@ -1274,7 +1274,7 @@ impl Transformer {
         let w = |w: W| self.t(w);
         let (wk, wq, wc) = (w(p.norm_key)?, w(p.norm_query)?, w(p.norm_conv)?);
         // A guessing load's conv inputs land in its record, for a check's rewind to replay.
-        let rec = self.ple_record(0, rows)?;
+        let rec = self.ple_step_record(rows)?;
         let gate = rec.as_ref().unwrap_or(gate);
         ops::ple_gate(s, xw, xn, h, &wk, &wq, &wc, self.cfg.rms_eps, gate)?;
         let wide = xw.shape()[1];
