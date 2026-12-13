@@ -3470,24 +3470,42 @@ kernel void vv_kv_write_q8(bytes_in k [[buffer(0)]], bytes_in v [[buffer(1)]], b
 // same block of the f16 pool k16 / v16 ([slot][kv_head][head_dim], one layer), so the f16 prefill kernel then runs on
 // it with the same block table. Only blocks below the sequence's last position: start[s] + lens[s]. A block two
 // sequences share decodes twice, to the same bytes. Each thread takes 32-value q8_0 blocks.
-// COMPACT (vv_kv_decode_q8c, LARCH_METAL_KV16_BLOCKS): block (j, s) goes to f16 block s * cols + j instead, and ct (the
-// call's compact table, cols ints a row) gets that index, so k16 / v16 hold rows * cols blocks, not the whole pool.
-// vv_kv_decode_q8 never writes ct (the host binds the table there).
-template <bool COMPACT>
-kernel void kv_decode_q8(bytes_in kp [[buffer(0)]], bytes_in vp [[buffer(1)]], bytes_in bt [[buffer(2)]],
-                         bytes_in lens [[buffer(3)]], bytes_in start [[buffer(4)]], device half* k16 [[buffer(5)]],
-                         device half* v16 [[buffer(6)]], device int* ct [[buffer(7)]],
-                         constant attn_args& a [[buffer(8)]], uint2 tg [[threadgroup_position_in_grid]],
-                         uint tid [[thread_index_in_threadgroup]], uint2 nt [[threads_per_threadgroup]],
-                         uint2 grid [[threadgroups_per_grid]]) {
+kernel void vv_kv_decode_q8(bytes_in kp [[buffer(0)]], bytes_in vp [[buffer(1)]], bytes_in bt [[buffer(2)]],
+                            bytes_in lens [[buffer(3)]], bytes_in start [[buffer(4)]], device half* k16 [[buffer(5)]],
+                            device half* v16 [[buffer(6)]], constant attn_args& a [[buffer(7)]],
+                            uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                            uint2 nt [[threads_per_threadgroup]]) {
   const uint s = tg.y, j = tg.x;
-  const uint slot = s * grid.x + j;
-  if (COMPACT && tid == 0) ct[slot] = int(slot);
+  const int len = at<int>(lens, a.lens_rs, s);
+  if (len <= 0 || u64(j) * a.block_tokens >= u64(at<int>(start, a.start_rs, s)) + u64(len)) return;
+  const u64 row = u64(a.kv_heads) * a.hd, base = u64(uint(((device const int*)(bt + s * a.bt_rs))[j])) * a.block_tokens * row;
+  for (u64 i = tid; i < a.block_tokens * row / 32; i += nt.x) {
+    const u64 v0 = base + 32 * i;
+    const bytes_in kb = kp + v0 / 32 * 34, vb = vp + v0 / 32 * 34;
+    const float ks = h16(kb), vs = h16(vb);
+    for (uint c = 0; c < 32; ++c) {
+      k16[v0 + c] = half(float(char(kb[2 + c])) * ks);
+      v16[v0 + c] = half(float(char(vb[2 + c])) * vs);
+    }
+  }
+}
+
+// vv_kv_decode_q8 into a compact scratch (LARCH_METAL_KV16_BLOCKS): block (j, s) to f16 block s * w + j, where w is
+// the table's row stride in entries (bt_rs / 4), and ct, a table of the same stride, gets that index, so k16 / v16
+// hold the call's rows * w blocks, not the whole pool.
+kernel void vv_kv_decode_q8c(bytes_in kp [[buffer(0)]], bytes_in vp [[buffer(1)]], bytes_in bt [[buffer(2)]],
+                             bytes_in lens [[buffer(3)]], bytes_in start [[buffer(4)]], device half* k16 [[buffer(5)]],
+                             device half* v16 [[buffer(6)]], device int* ct [[buffer(7)]],
+                             constant attn_args& a [[buffer(8)]], uint2 tg [[threadgroup_position_in_grid]],
+                             uint tid [[thread_index_in_threadgroup]], uint2 nt [[threads_per_threadgroup]]) {
+  const uint s = tg.y, j = tg.x;
+  const uint slot = s * uint(a.bt_rs / 4) + j;
+  if (tid == 0) ct[slot] = int(slot);
   const int len = at<int>(lens, a.lens_rs, s);
   if (len <= 0 || u64(j) * a.block_tokens >= u64(at<int>(start, a.start_rs, s)) + u64(len)) return;
   const u64 row = u64(a.kv_heads) * a.hd;
   const u64 src = u64(uint(((device const int*)(bt + s * a.bt_rs))[j])) * a.block_tokens * row;
-  const u64 dst = COMPACT ? u64(slot) * a.block_tokens * row : src;
+  const u64 dst = u64(slot) * a.block_tokens * row;
   for (u64 i = tid; i < a.block_tokens * row / 32; i += nt.x) {
     const u64 v0 = src + 32 * i, w0 = dst + 32 * i;
     const bytes_in kb = kp + v0 / 32 * 34, vb = vp + v0 / 32 * 34;
@@ -3498,8 +3516,6 @@ kernel void kv_decode_q8(bytes_in kp [[buffer(0)]], bytes_in vp [[buffer(1)]], b
     }
   }
 }
-template [[host_name("vv_kv_decode_q8")]] kernel decltype(kv_decode_q8<false>) kv_decode_q8<false>;
-template [[host_name("vv_kv_decode_q8c")]] kernel decltype(kv_decode_q8<true>) kv_decode_q8<true>;
 
 // How attention reads a pool layer's pages (larch.h larch_kv_pool): kv_pages<false> f16, kv_pages<true> q8_0, whose
 // slot row is (kv_heads * hd) / 32 blocks of an f16 scale and 32 int8 (hd a multiple of 32, which the host checks).

@@ -4239,13 +4239,13 @@ void attend(larch_stream* vs, const attn_view& a, const larch_kv_pool* pool, uin
     // scratch (and the fit charges those blocks once), for the f16 tiles' speed.
     constexpr int64_t Q8_NAX_ROWS = 32;
     const uint32_t kv16_blocks = stream->dev->fed.kv16_blocks;
-    const bool compact = q8 && kv16_blocks && a.table.rows * a.table.cols <= int64_t(kv16_blocks);
+    const int64_t table_blocks = a.table.rows * int64_t(a.table.rs / 4);  // the compact table keeps the stride
+    const bool compact = q8 && kv16_blocks && !(a.table.rs % 4) && table_blocks <= int64_t(kv16_blocks);
     const bool in_place = q8 && !compact && stream->dev->fed.attn_nax_q8;
     if (const id<MTLComputePipelineState> nax = in_place ? k.attn_paged_nax_q8[wide] : k.attn_paged_nax[wide];
         nax && (!q8 || a.q.rows >= Q8_NAX_ROWS) && pool->head_dim == (64u << wide) && !(a.q.rs % 2) &&
         !(a.out.rs % 2)) {
       std::initializer_list<arg> nax_bufs = bufs;
-      attn_args nax_args = args;
       arg k16{nil, 0}, v16{nil, 0}, table = input(a.table);
       const uint64_t block_half =
           uint64_t(pool->block_tokens) * pool->n_kv_heads * pool->head_dim * 2;  // one block's f16 K (or V)
@@ -4258,12 +4258,11 @@ void attend(larch_stream* vs, const attn_view& a, const larch_kv_pool* pool, uin
         }
         k16 = {stream->kv16_compact, 0, half_bytes};
         v16 = {stream->kv16_compact, half_bytes, half_bytes};
-        const arg ct{stream->kv16_compact, 2 * half_bytes, uint64_t(a.table.rows * a.table.cols) * 4};
+        const arg ct{stream->kv16_compact, 2 * half_bytes, uint64_t(table_blocks) * 4};
         groups(stream, k.kv_decode_q8c,
                {input(a.k), input(a.v), input(a.table), input(a.lens), input_or(a.start, at(a.lens)), k16, v16, ct},
                a.table.cols, 256, a.table.rows);
         table = {ct.buf, ct.off, ct.len, true};
-        nax_args.bt_rs = uint64_t(a.table.cols) * 4;
       } else if (q8 && !in_place) {
         const uint64_t half_bytes = uint64_t(pool->n_blocks) * block_half;
         if (stream->kv16_scratch.length < 2 * half_bytes) {  // work queued with the old one keeps it alive
@@ -4274,8 +4273,7 @@ void attend(larch_stream* vs, const attn_view& a, const larch_kv_pool* pool, uin
         k16 = {stream->kv16_scratch, 0, half_bytes};
         v16 = {stream->kv16_scratch, half_bytes, half_bytes};
         groups(stream, k.kv_decode_q8,
-               {input(a.k), input(a.v), input(a.table), input(a.lens), input_or(a.start, at(a.lens)), k16, v16,
-                input(a.table)},
+               {input(a.k), input(a.v), input(a.table), input(a.lens), input_or(a.start, at(a.lens)), k16, v16}, args,
                a.table.cols, 256, a.table.rows);
       }
       const std::initializer_list<arg> q8_bufs = {input(a.q), input(k16),    input(v16), table,
@@ -4284,7 +4282,7 @@ void attend(larch_stream* vs, const attn_view& a, const larch_kv_pool* pool, uin
       const int64_t tile = wide == 2 && !stream->dev->fed.attn_nax_bq64 ? 32 : 64;  // q rows a tile
       const int64_t tiles = (a.q.rows + tile - 1) / tile + a.table.rows;
       const bool hm = stream->dev->fed.attn_nax_hm;
-      groups(stream, nax, nax_bufs, nax_args, hm ? a.q.shape[1] : tiles, wide == 2 ? 256 : 128,
+      groups(stream, nax, nax_bufs, args, hm ? a.q.shape[1] : tiles, wide == 2 ? 256 : 128,
              hm ? tiles : a.q.shape[1]);
       return;
     }
