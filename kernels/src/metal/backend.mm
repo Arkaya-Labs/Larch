@@ -1083,7 +1083,8 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
           k.attn_paged_nax[wide] = opt(name, wide == 2 ? 256 : 128);
           if (fed.attn_nax_q8) k.attn_paged_nax_q8[wide] = opt(name + "_q8", wide == 2 ? 256 : 128);
         }
-        if (fed.attn_nax) k.qsa_paged_nax = opt("vv_qsa_paged_nax256", 256);
+        if (fed.attn_nax)
+          k.qsa_paged_nax = opt(fed.attn_nax_bq64 ? "vv_qsa_paged_nax256_bq64" : "vv_qsa_paged_nax256", 256);
         for (int t : {LARCH_Q3_K, LARCH_Q4_K})
           if (fed.moe_nax) k.mmvq_id_nax[t] = opt(std::string("vv_mmvq_id_nax32_") + dtype_name[t], 128);
         from = lib;
@@ -4613,10 +4614,11 @@ larch_status qsa_attn(larch_stream* vs, const larch_tensor* q, const larch_tenso
     }
     if (!flash && splits > 1)
       groups(s, ks(vs).attn_split_reduce, {input(partial), at(ov)}, walk, qv.shape[1], 32, qv.rows);
-    if (flash) {  // as attend's NAX prefill at head_dim 256: 32-row tiles, a q head a threadgroup row
+    if (flash) {  // as attend's NAX prefill at head_dim 256: 32-row tiles (64 under BQ64), a q head a threadgroup row
       const attn_args a{qv.rs, ov.rs, tv.rs, lv.rs, sv.rs, u32(qv.shape[1]), pool->n_kv_heads, pool->head_dim,
                         pool->block_tokens, u32(tv.rows), 1, 1, 0, scale, u32(qv.rows), 0, 0, 0, 0};
-      const int64_t tiles = (qv.rows + 31) / 32 + tv.rows;
+      const int64_t tile = s->dev->fed.attn_nax_bq64 ? 64 : 32;
+      const int64_t tiles = (qv.rows + tile - 1) / tile + tv.rows;
       groups(s, nax, {input(qv), input(kv), input(vv), input(tv), lens_arg, start_arg, at(ov), input(sel)},
              qsa_nax_args{a, uint64_t(sel_words) * 4, block, top_blocks}, tiles, 256, qv.shape[1]);
     }

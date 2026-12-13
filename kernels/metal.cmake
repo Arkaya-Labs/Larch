@@ -261,6 +261,9 @@ if(LARCH_BUILD_TESTS)
   # shape; off by default), f16 pages and q8_0 pages in place, against the reference, under validation.
   add_test(NAME attention_nax_bq64 COMMAND "${CMAKE_COMMAND}" -E env "LARCH_METAL_ATTN_NAX_BQ64=1"
     "MTL_SHADER_VALIDATION=1" "$<TARGET_FILE:attention>")
+  # qwen4 (QSA prefill on vv_qsa_paged_nax256_bq64, the same 64-row tiles) against the reference, under validation.
+  add_test(NAME qwen4_bq64 COMMAND "${CMAKE_COMMAND}" -E env "LARCH_METAL_ATTN_NAX_BQ64=1" "MTL_SHADER_VALIDATION=1"
+    "$<TARGET_FILE:qwen4>")
   # attention with q8_0 prefill tables of up to 64 blocks decoded into the compact f16 scratch (LARCH_METAL_KV16_BLOCKS;
   # off by default) and bigger ones read in place, then up to 4096 blocks (all of check_prefill_q8's) on the 64-row
   # tiles, against the reference, under shader validation.

@@ -313,6 +313,8 @@ PAGED_NAX("vv_attn_paged_nax256_bq64_hm", 256, 4, 2, true, false)
 PAGED_NAX("vv_attn_paged_nax256_bq64_q8", 256, 4, 2, false, true)
 PAGED_NAX("vv_attn_paged_nax256_bq64_hm_q8", 256, 4, 2, true, true)
 template [[host_name("vv_qsa_paged_nax256")]] kernel decltype(qsa_paged_nax<256, 2, 4>) qsa_paged_nax<256, 2, 4>;
+// QSA on the 64-row tiles in 4 x 2 (LARCH_METAL_ATTN_NAX_BQ64, as attn_paged_nax256_bq64).
+template [[host_name("vv_qsa_paged_nax256_bq64")]] kernel decltype(qsa_paged_nax<256, 4, 2>) qsa_paged_nax<256, 4, 2>;
 #pragma clang diagnostic pop
 
 // Grouped mmvq_id for a prefill on NAX fragments: MLX's affine_gather_qmm_rhs_nax (quantized_nax.h, transpose,
