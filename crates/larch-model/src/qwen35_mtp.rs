@@ -80,6 +80,8 @@ pub struct MtpDrafter {
     table: Buffer,
     pages: u32,
     logits: Buffer,
+    /// The width of the last [`MtpDrafter::propose`]'s logits: the rows of the head it scored.
+    scored: std::cell::Cell<i64>,
     /// sample_prep's top-64 values, ids and LSE, one row a guess.
     top: Buffer,
     /// f32 `[rows, hc d]`: every batch row's final hidden state ([`MtpDrafter::taps`]).
@@ -205,8 +207,9 @@ impl Transformer {
         s.upload(&sp.pos, 0, planes.as_flattened())
     }
 
-    /// The logits `[1, vocab]` of the MTP block's one-row output in `x` (Qwen 4's streams), its head
-    /// norm (mix) left in `h`.
+    /// The logits `[1, nv]` of the MTP block's one-row output in `x` (Qwen 4's streams) over the
+    /// head's first `nv` rows, `logits`' width: the whole vocabulary, or fewer on a head that
+    /// [`Transformer::nextn_head_rows`] lets score them alone. Its head norm (mix) left in `h`.
     fn nextn_head(&self, s: &Stream, logits: &Tensor, iota: &Tensor) -> Result<(), KError> {
         let m = self.mtp.as_ref().ok_or(KError::InvalidArg)?;
         let d = i64::from(self.cfg.d_model);
@@ -216,7 +219,22 @@ impl Transformer {
             Some(mix) => self.hc_head_by(s, mix, 1, &iota.rows(0, 1)?, &h)?,
             None => ops::rmsnorm(s, &x, &self.t(m.head_norm)?, self.cfg.rms_eps, &h)?,
         }
-        self.linear(s, self.output, None, &h, logits)
+        let nv = logits.shape()[1];
+        if nv == i64::from(self.cfg.vocab) {
+            return self.linear(s, self.output, None, &h, logits);
+        }
+        if !self.nextn_head_rows() {
+            return Err(KError::InvalidArg);
+        }
+        ops::mmvq(s, &self.t(self.output)?.rows(0, nv)?, &h, None, logits)
+    }
+
+    /// Whether the MTP block's guesses may score the head's first rows alone, as a DFlash draft
+    /// does ([`crate::dflash::draft_vocab`]): a native head that `linear` runs on mmvq at one row,
+    /// which reads a row view the same way.
+    fn nextn_head_rows(&self) -> bool {
+        let native = !crate::planes::is_planes(self.output.dtype);
+        native && self.takes_mmvq(self.output, 1)
     }
 
     /// The block's output hidden state of its one row, f32 `[1, hc d]`: the scratch's `h` (f16, Qwen
@@ -264,6 +282,7 @@ impl MtpDrafter {
             table: buf(DType::I32, i64::from(pages))?,
             pages,
             logits: buf(DType::F32, vocab)?,
+            scored: std::cell::Cell::new(vocab),
             top: buf(DType::F32, g * 129)?,
             taps: buf(DType::F32, r * hc * d)?,
             rows: r,
@@ -429,9 +448,14 @@ impl MtpDrafter {
     }
 
     /// Up to `n` greedy guesses (at most [`MTP_GUESSES`]) for the tokens after `anchor`, the token
-    /// at position `c.len()`: each step one row, on the device, with one download at the end.
-    /// Leaves `c`'s positions as they were (its K and V past them are the next observe's to
-    /// overwrite).
+    /// at position `c.len()`, `before` the sequence's tokens before it: each step one row, on the
+    /// device, with one download at the end. Each guess scores the head's first rows that a DFlash
+    /// draft's would ([`crate::dflash::draft_vocab`]: for Qwen 3.5, 3.6 and 4 the Latin-script and
+    /// code tokens while the text stays among them), on a head that may score them alone, else the
+    /// whole vocabulary: the head's rows are most of a guess's bytes (Qwen 4's q8_0 head, 0.54 GB,
+    /// against its block's ~40 MB), and the check keeps or drops each guess, so the output never
+    /// changes. Leaves `c`'s positions as they were (its K and V past them are the next observe's
+    /// to overwrite).
     // ponytail: sequences propose one after another, a download each; chain the seats together
     // when a multi-chat profile of the hybrid MoE target shows the device idle between them.
     pub fn propose(
@@ -440,10 +464,30 @@ impl MtpDrafter {
         s: &Stream,
         c: &MtpCache,
         anchor: u32,
+        before: &[u32],
         n: u32,
     ) -> Result<Vec<u32>, KError> {
+        let nv = match t.nextn_head_rows() {
+            true => crate::dflash::draft_vocab(self.vocab, anchor, before),
+            false => self.vocab,
+        };
+        self.propose_over(t, s, c, anchor, nv, n)
+    }
+
+    /// [`MtpDrafter::propose`] scoring the head's first `nv` rows.
+    fn propose_over(
+        &self,
+        t: &Transformer,
+        s: &Stream,
+        c: &MtpCache,
+        anchor: u32,
+        nv: i64,
+        n: u32,
+    ) -> Result<Vec<u32>, KError> {
+        // sample_prep keeps the top 64 of the scored rows.
         let fits = (1..=MTP_GUESSES).contains(&n)
             && i64::from(anchor) < self.vocab
+            && (nv == self.vocab || (64..self.vocab).contains(&nv))
             && c.len + n <= self.pages * PAGE;
         if !fits {
             return Err(KError::InvalidArg);
@@ -459,7 +503,8 @@ impl MtpDrafter {
         let one = Tensor::new(&self.iota, 0, DType::I32, &[1])?;
         let iota = Tensor::new(&self.iota, 0, DType::I32, &[r])?;
         let cat = Tensor::new(&self.cat, 0, DType::F16, &[w / d, 2 * d])?;
-        let logits = Tensor::new(&self.logits, 0, DType::F32, &[1, self.vocab])?;
+        let logits = Tensor::new(&self.logits, 0, DType::F32, &[1, nv])?;
+        self.scored.set(nv);
         let ids = |i: i64| Tensor::new(&self.top, 4 * 64 * (g + i) as u64, DType::I32, &[1, 64]);
         let kept = if c.len == 0 { &self.zero } else { &c.h };
         let pool = self.pool(t, c);
@@ -508,9 +553,10 @@ impl MtpDrafter {
         Ok(got.chunks(64).map(|r| r[0] as u32).collect())
     }
 
-    /// The f32 logits `[1, vocab]` of the last [`MtpDrafter::propose`]'s last guess (tests).
+    /// The f32 logits of the last [`MtpDrafter::propose`]'s last guess (tests): `[1, nv]`, the
+    /// head's rows it scored.
     pub fn last_logits(&self, s: &Stream) -> Result<Vec<f32>, KError> {
-        let mut v = vec![0f32; self.vocab as usize];
+        let mut v = vec![0f32; self.scored.get() as usize];
         s.download(&self.logits, 0, &mut v)?;
         Ok(v)
     }
@@ -601,7 +647,7 @@ mod tests {
         // Position 0 pairs with `zero`: here the fixed hidden state.
         s.upload(&dr.zero, 0, &hidden).unwrap();
         let tok = 17u32;
-        dr.propose(&t, &s, &c, tok, 1).unwrap();
+        dr.propose(&t, &s, &c, tok, &[], 1).unwrap();
         let got = dr.last_logits(&s).unwrap();
 
         let m = t.mtp.as_ref().unwrap();
@@ -720,11 +766,11 @@ mod tests {
         }
         assert_eq!((a.len(), b.len()), (4, 4));
         let (ga, la) = (
-            dr.propose(&t, &s, &a, 23, 2).unwrap(),
+            dr.propose(&t, &s, &a, 23, &[], 2).unwrap(),
             dr.last_logits(&s).unwrap(),
         );
         let (gb, lb) = (
-            dr.propose(&t, &s, &b, 23, 2).unwrap(),
+            dr.propose(&t, &s, &b, 23, &[], 2).unwrap(),
             dr.last_logits(&s).unwrap(),
         );
         assert_eq!(ga, gb, "{arch:?}");
@@ -759,9 +805,74 @@ mod tests {
         let got = c.k.bytes() + c.v.bytes() + c.h.bytes();
         assert_eq!(got, MtpDrafter::cache_bytes(&t.cfg, 64));
         assert_eq!((dr.w, dr.layers), (tiny::HC as i64 * dr.d, 2));
-        let guesses = dr.propose(&t, &s, &c, 17, 4).unwrap();
+        let guesses = dr.propose(&t, &s, &c, 17, &[], 4).unwrap();
         assert_eq!(guesses.len(), 4);
         assert!(dr.last_logits(&s).unwrap().iter().all(|x| x.is_finite()));
+    }
+
+    /// A guess over the head's first rows scores them as the whole head does and picks their best,
+    /// for Qwen 3.5's head and Qwen 4's head mix, and a width the drafter cannot score is refused.
+    #[test]
+    fn a_guess_over_the_head_s_first_rows_is_their_best() {
+        for arch in [Arch::Qwen35Moe, Arch::Qwen4] {
+            first_rows(arch);
+        }
+    }
+
+    fn first_rows(arch: Arch) {
+        let path = std::env::temp_dir().join(format!(
+            "larch-mtp-first-rows-{arch:?}-{}.gguf",
+            std::process::id()
+        ));
+        std::fs::write(&path, tiny::gguf_mtp(arch, 11)).unwrap();
+        let dev = Device::open(CPU).unwrap();
+        let s = Stream::new(&dev).unwrap();
+        let t = Transformer::load_mtp(&path, &dev, &s, 8, Placement::default()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(
+            t.nextn_head_rows(),
+            "{arch:?}: a CPU head takes mmvq at one row"
+        );
+        let dr = MtpDrafter::new(&t, &s, 8, 64).unwrap().unwrap();
+        let c = dr.cache(&t, &s).unwrap();
+        let mut seed = 0x51ed_270bu32;
+        let hidden: Vec<f32> = (0..dr.w)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 8) as f32 / (1 << 24) as f32 * 2.0 - 1.0
+            })
+            .collect();
+        s.upload(&dr.zero, 0, &hidden).unwrap();
+        let argmax = |v: &[f32]| (0..v.len()).max_by(|&i, &j| v[i].total_cmp(&v[j])).unwrap();
+        let whole = dr.propose_over(&t, &s, &c, 17, dr.vocab, 1).unwrap();
+        let all = dr.last_logits(&s).unwrap();
+        assert_eq!(all.len(), dr.vocab as usize);
+        assert_eq!(whole, [argmax(&all) as u32], "{arch:?}");
+        // The whole head's best row, and a prefix that leaves it out.
+        let best = argmax(&all) as i64;
+        for nv in [best + 1, 64.max(best), dr.vocab - 1] {
+            if !(64..dr.vocab).contains(&nv) {
+                continue;
+            }
+            let got = dr.propose_over(&t, &s, &c, 17, nv, 1).unwrap();
+            let some = dr.last_logits(&s).unwrap();
+            assert_eq!(some.len(), nv as usize, "{arch:?}");
+            assert_eq!(
+                some,
+                all[..nv as usize],
+                "{arch:?}: the first {nv} rows score as the whole"
+            );
+            assert_eq!(got, [argmax(&some) as u32], "{arch:?}: {nv} rows");
+        }
+        // The drafter's own pick: a vocabulary other than Qwen 3.5's 248,320 scores it whole.
+        let got = dr.propose(&t, &s, &c, 17, &[3, 5], 1).unwrap();
+        assert_eq!((got, dr.last_logits(&s).unwrap().len()), (whole, all.len()));
+        for nv in [0, 63, dr.vocab + 1] {
+            assert!(
+                dr.propose_over(&t, &s, &c, 17, nv, 1).is_err(),
+                "{arch:?}: {nv}"
+            );
+        }
     }
 
     /// The fit's figure holds the bf16 tensors' raw bytes, which the header's size leaves at 0
@@ -808,7 +919,7 @@ mod tests {
             assert_eq!(host, layers > 0, "{layers}");
             let dr = MtpDrafter::new(&t, &s, 8, 64).unwrap().unwrap();
             let c = dr.cache(&t, &s).unwrap();
-            dr.propose(&t, &s, &c, 9, 2).unwrap();
+            dr.propose(&t, &s, &c, 9, &[], 2).unwrap();
             dr.last_logits(&s).unwrap()
         };
         let (device, first, host) = (logits(0), logits(1), logits(tiny::LAYERS));
@@ -832,7 +943,7 @@ mod tests {
         let logits = |t: &Transformer| {
             let dr = MtpDrafter::new(t, &s, 8, 64).unwrap().unwrap();
             let c = dr.cache(t, &s).unwrap();
-            dr.propose(t, &s, &c, 9, 2).unwrap();
+            dr.propose(t, &s, &c, 9, &[], 2).unwrap();
             dr.last_logits(&s).unwrap()
         };
         let whole = Transformer::load_mtp(&path, &dev, &s, 8, Placement::default()).unwrap();
@@ -866,7 +977,7 @@ mod tests {
         t.record_routes(&s, hist.clone(), start.clone()).unwrap();
         let dr = MtpDrafter::new(&t, &s, 8, 64).unwrap().unwrap();
         let c = dr.cache(&t, &s).unwrap();
-        dr.propose(&t, &s, &c, 9, 2).unwrap();
+        dr.propose(&t, &s, &c, 9, &[], 2).unwrap();
         assert_eq!(t.cache.as_ref().unwrap().borrow().hist.counts, start.counts);
         drop(t);
         std::fs::remove_file(&path).unwrap();
