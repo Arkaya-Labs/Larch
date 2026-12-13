@@ -328,6 +328,54 @@ int main() {
         larch_buffer_free(xpb);
         larch_buffer_free(gib);
       }
+      // LARCH_STORE_PLANES (larch-model's expert store on planes): mmvq_id_mixed on planes, the hot experts in
+      // slots and the cold ones in a temporary area further into the same buffer, gives mmvq_id's output on the
+      // whole planes tensor, for the gate ([ffn, d]) and the weighted down ([d, ffn]) alike. Hot: the odd experts,
+      // in reverse; cold: the even ones, from a temporary area past a gap, as the store places them.
+      {
+        std::vector<int32_t> table(static_cast<size_t>(experts));
+        std::vector<int32_t> hot, cold;
+        for (int32_t e = int32_t(experts) - 1; e >= 0; --e) (e % 2 ? hot : cold).push_back(e);
+        for (size_t j = 0; j < hot.size(); ++j) table[size_t(hot[j])] = int32_t(j);
+        for (size_t j = 0; j < cold.size(); ++j) table[size_t(cold[j])] = -1 - int32_t(j);
+        larch_buffer* tb = upload(table.data(), table.size() * 4);
+        const larch_tensor tt{tb, 0, LARCH_I32, 1, {experts}, {1}};
+        const auto run = [&](const bytes& planes, int64_t n, int64_t k, const larch_tensor& in, bool down_pass,
+                             const std::vector<float>& want, const std::string& what) {
+          const size_t slice = planes.size() / size_t(experts), gap = 4096;
+          const size_t cold_at = ((hot.size() * slice + gap) + 255) / 256 * 256;
+          bytes store(cold_at + cold.size() * slice, 0);
+          for (size_t j = 0; j < hot.size(); ++j)
+            std::memcpy(store.data() + j * slice, planes.data() + size_t(hot[j]) * slice, slice);
+          for (size_t j = 0; j < cold.size(); ++j)
+            std::memcpy(store.data() + cold_at + j * slice, planes.data() + size_t(cold[j]) * slice, slice);
+          larch_buffer* sb = upload(store.data(), store.size());
+          const larch_tensor wh{sb, 0, pl, 2, {int64_t(hot.size()) * n, k}, {k / block_of(q), 1}},
+              wc{sb, cold_at, pl, 2, {int64_t(cold.size()) * n, k}, {k / block_of(q), 1}};
+          const size_t count = size_t(down_pass ? rows * n : rows * slots * n);
+          larch_buffer* ob = zeros(count * 4);
+          const larch_tensor o3{ob, 0, LARCH_F16, 3, {rows, slots, n}, {slots * n, n, 1}},
+              o2{ob, 0, LARCH_F32, 2, {rows, n}, {n, 1}};
+          const larch_status r =
+              larch_mmvq_id_mixed(st, &wh, &wc, &tt, &in, &it, down_pass ? &wt : nullptr, down_pass ? &o2 : &o3);
+          if (r != LARCH_OK) {
+            report("store planes: mmvq_id_mixed runs on planes (" + what + ") " + at, false, double(r));
+          } else {
+            const std::vector<float> out = download(ob, down_pass ? LARCH_F32 : LARCH_F16, count);
+            double worst = 0;
+            const bool ok = within(out, want, down_pass ? 1e-3 : 2e-3, 1e-3, &worst);
+            const bool same = out.size() == want.size() && std::memcmp(out.data(), want.data(), out.size() * 4) == 0;
+            report("store planes: mmvq_id_mixed " + what + " = mmvq_id on planes " + at, ok, worst);
+            std::printf("  store planes %s %s: %s\n", what.c_str(), at.c_str(),
+                        same ? "same bits" : "within bounds, bits differ");
+          }
+          larch_buffer_free(ob);
+          larch_buffer_free(sb);
+        };
+        run(gp, ffn, d, xt, false, got[0][1], "gate");
+        run(dp, d, ffn, at3, true, got[1][1], "weighted down");
+        larch_buffer_free(tb);
+      }
       // LARCH_PREFILL_FUSED_GU (larch-model's planes_act): a prompt chunk's planes gate and up take
       // fused_moe_gate_up in place of its sequence, mmvq_id of gate and of up and silu_mul, so at prompt rows the
       // fused call must give the sequence's bytes.

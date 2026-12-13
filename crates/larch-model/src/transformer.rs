@@ -2031,9 +2031,25 @@ impl Transformer {
         };
         // The SSD expert store takes the plan's split layers: their experts leave the weights as a
         // split layer's do, into the store buffer and the file, not host memory.
+        // LARCH_STORE_PLANES=1 (Metal, off by default): the store's slots hold its experts as planes, repacked
+        // as each read lands, so prompts and checks read them through the planes passes (mmvq_id_mixed's
+        // hot slots and cold temporary area alike) where a store load otherwise keeps them native.
+        let store_planes = || -> Result<bool, LoadError> {
+            if !std::env::var("LARCH_STORE_PLANES").is_ok_and(|v| v == "1") {
+                return Ok(false);
+            }
+            let why = match () {
+                () if device_backend != Backend::Metal => "not_metal",
+                () if crate::exact_checks(device_backend) => "exact_checks",
+                () if !planes::runs(dev, s).map_err(backend)? => "unsupported",
+                () => return Ok(true),
+            };
+            planes::native(why);
+            Ok(false)
+        };
         let (splits, stored) = match (plan.is_some_and(|p| p.store), moe) {
             (true, Some(m)) => {
-                let layout = store::Layout::plan(&g, &splits, m, d)?;
+                let layout = store::Layout::plan(&g, &splits, m, d, store_planes()?)?;
                 (
                     Vec::new(),
                     splits.iter().any(Option::is_some).then_some(layout),

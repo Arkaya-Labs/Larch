@@ -491,7 +491,8 @@ kernel void vv_pl_moe_st_gu(device half *x [[buffer(0)]], device const uchar *gw
                           up ? p.sh_up_meta : p.sh_meta, p.n, origin, first, last,
                           stage + simd_group * PL_ST_STAGE(Rows), lane);
   else
-    pl_st_sums<Col, Rows>(p.fmt, tile, xt, rows, row_at, K, up ? uw : gw, up ? p.up_plane1 : p.plane1,
+    pl_st_sums<Col, Rows>(p.fmt, tile, xt, rows, row_at, K, (up ? uw : gw) + (tile.expert >= p.split ? p.cold : 0),
+                          up ? p.up_plane1 : p.plane1,
                           up ? p.up_meta : p.meta, p.n, origin, first, last,
                           stage + simd_group * PL_ST_STAGE(Rows), lane);
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -553,8 +554,8 @@ kernel void vv_pl_moe_st_down(device half *x [[buffer(0)]], device const uchar *
     pl_st_sums<Col, Rows>(p.sh_fmt, tile, xt, tile.rows, row_at, K, sw, p.sh_plane1, p.sh_meta, p.n, origin, first,
                           last, stage + simd_group * PL_ST_STAGE(Rows), lane);
   else
-    pl_st_sums<Col, Rows>(p.fmt, tile, xt, tile.rows, row_at, K, w, p.plane1, p.meta, p.n, origin, first, last,
-                          stage + simd_group * PL_ST_STAGE(Rows), lane);
+    pl_st_sums<Col, Rows>(p.fmt, tile, xt, tile.rows, row_at, K, w + (tile.expert >= p.split ? p.cold : 0), p.plane1,
+                          p.meta, p.n, origin, first, last, stage + simd_group * PL_ST_STAGE(Rows), lane);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (partition != 0) return;
   for (uint r = 0; r < tile.rows; ++r) {

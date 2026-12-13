@@ -146,7 +146,7 @@ kernel void vv_pl_moe_gu(device const uchar *x [[buffer(0)]], device const uchar
   const uint first = pl_partition_first(groups, partition, Partitions),
              last = pl_partition_first(groups, partition + 1, Partitions);
   const uint column = group.x * 32 + lane, row = tile.expert * p.n + column;
-  device const uchar *w = up ? uw : gw;
+  device const uchar *w = (up ? uw : gw) + (tile.expert >= p.split ? p.cold : 0);  // pl_moe_args' cold places
   const ulong plane1 = up ? p.up_plane1 : p.plane1, meta = up ? p.up_meta : p.meta;
   float sums[Rows];
   pl::format_switch(p.fmt, [&](auto f) {
@@ -205,8 +205,8 @@ kernel void vv_pl_moe_down(device const uchar *x [[buffer(0)]], device const uch
   pl::format_switch(p.fmt, [&](auto f) {
     typedef decltype(f) F;
     pl::column_dot_rows<F, Rows>(
-        [&](uint r) { return (device const half *)(x + ulong(routes[tile.first + r]) * p.x_rs); }, tile.rows, K, w,
-        p.plane1, p.meta, row, first, last, sums);
+        [&](uint r) { return (device const half *)(x + ulong(routes[tile.first + r]) * p.x_rs); }, tile.rows, K,
+        w + (tile.expert >= p.split ? p.cold : 0), p.plane1, p.meta, row, first, last, sums);
   });
   if (Partitions > 1) {
 #pragma unroll

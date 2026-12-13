@@ -2487,6 +2487,17 @@ pl_group_args pl_grouping(uint32_t pairs, uint32_t experts, uint32_t tile_rows) 
   return g;
 }
 
+// mmvq_id_mixed's places on planes (LARCH_STORE_PLANES): a's split and cold (id_args', expert_at's) as the planes
+// passes take them (pl_moe_args' cold): experts from split on read cold - split experts' bytes further into w, so
+// expert e >= split starts cold + (e - split) experts' bytes past w, as expert_at places it. Nothing outside the store.
+void pl_cold(pl_moe_args& p, const id_args& a, const view& w) {
+  if (!a.split) return;
+  const uint64_t expert = uint64_t(a.n) * w.rs, before = uint64_t(a.split) * expert;
+  if (a.cold < before) throw unsupported("mmvq_id_mixed: cold experts before the hot slots' end");
+  p.split = a.split;
+  p.cold = a.cold - before;
+}
+
 void moe_staged(mtl_stream* s, const view& w, const view* u, const view& x, const view& ids, const view& wt,
                 const view& o, const id_args& a, arg* sums_out = nullptr, const sh_pass* sh = nullptr) {
   writable(o);
@@ -2595,6 +2606,7 @@ void moe_staged(mtl_stream* s, const view& w, const view* u, const view& x, cons
   if (planes) {
     const pl_offsets l = pl_layout(p.fmt, uint64_t(w.rows), uint64_t(k));
     p.plane1 = l.plane1, p.meta = l.meta;
+    pl_cold(p, a, w);
   }
   p.sh_first = exact ? 1u : 0u;  // the shared tiles before the routed ones, which the live grids end at
   // A pass of `columns` threadgroups a tile: over the live tiles from the plan's grid entry `live` where there is one
@@ -2729,6 +2741,7 @@ void moe_planes(mtl_stream* s, const view& w, const view* u, const view& x, cons
     p.weighted = (!weighted && o.dtype == LARCH_F16) ? 2u : 0u;  // the down pass's f16 store
     const pl_offsets lw = pl_layout(fmt, uint64_t(w.rows), uint64_t(k));
     p.plane1 = lw.plane1, p.meta = lw.meta;
+    pl_cold(p, a, w);
     if (u) {
       const pl_offsets lu = pl_layout(fmt, uint64_t(u->rows), uint64_t(k));
       p.up_plane1 = lu.plane1, p.up_meta = lu.meta;
@@ -2794,10 +2807,17 @@ static void id_run(larch_stream* vs, const cpu::mmvq_id_checked& c, const id_mix
                   m ? m->cold : 0, m ? m->split : 0u, 0u};
   mtl_stream* s = static_cast<mtl_stream*>(vs);
   if (pl_planes_of(w.dtype) != PL_FORMATS) {  // LARCH_METAL_EXPERT_PLANES
-    // ponytail: planes on the expert store (a planes load is whole-resident, and dispatch refuses mmvq_id_mixed on
-    // planes); give moe_planes the store's places (expert_at) if planes and the store must meet.
-    if (m) throw unsupported("mmvq_id_mixed: planes weights on the expert store");
     if (b.b) throw unsupported("mmvq_id: planes weights with a bias");
+    if (m) {  // the store's mixed places (LARCH_STORE_PLANES): places rows of w, ids the remapped ones, a's cold
+      mtl_buffer idb{};
+      idb.buf = m->ids.buf;
+      idb.bytes = m->ids.off + m->ids.len;
+      view iv = ids, wv = w;
+      iv.b = &idb, iv.off = m->ids.off, iv.rs = m->ids_rs;
+      wv.rows = wv.shape[0] = m->places * n;
+      moe_planes(s, wv, nullptr, x, iv, wt, o, a);
+      return;
+    }
     moe_planes(s, w, nullptr, x, ids, wt, o, a);
     return;
   }
@@ -2929,7 +2949,7 @@ larch_status mmvq_id_mixed(larch_stream* vs, const larch_tensor* w_hot, const la
     const auto c = cpu::check_mmvq_id_mixed(sizer(vs), w_hot, w_cold, table_i32, x_f16, ids_i32, weights_or_null,
                                             out);
     const view w = c.id.w, cold = c.cold, table = c.table, ids = c.id.ids;
-    native_weights(w, "mmvq_id_mixed");  // the store's slots hold GGUF rows; dispatch no longer refuses planes here
+    // The store's slots hold GGUF rows, or planes under LARCH_STORE_PLANES (id_run's moe_planes, at its places).
     const int64_t n = c.id.out.shape[c.id.out.ndim - 1], hot = w.rows / n, slots = ids.cols;
     if (cold.b != w.b || cold.dtype != w.dtype || cold.rs != w.rs || cold.off < w.off)
       throw unsupported("mmvq_id_mixed: w_cold not after w_hot in its buffer at its dtype and row stride");
