@@ -101,7 +101,9 @@ fn kv_dtype(set: bool, chosen: larch_kernels::DType) -> larch_kernels::DType {
 /// without it where it would cost a host layer or a state slot. A candidate's file name holds
 /// "draft" or "dflash" (any case), its header is a DFlash drafter's, and it fits the model's width,
 /// vocabulary and layers; of several, the one sharing the longest name prefix with the model, then
-/// the first by name. LARCH_DRAFTER_BESIDE=0 looks for none. The drafter found, if any.
+/// the first by name. Without one, on a Mac a Qwen 4 model's own multi-token-prediction block is its
+/// automatic drafter (`mtp`, as LARCH_DRAFTER names it). LARCH_DRAFTER_BESIDE=0 looks for none. The
+/// drafter found, if any.
 pub fn set_drafter_beside(opts: &mut LoadOptions) -> Option<std::path::PathBuf> {
     if opts.drafter.is_some()
         || opts.drafter_auto.is_some()
@@ -109,18 +111,26 @@ pub fn set_drafter_beside(opts: &mut LoadOptions) -> Option<std::path::PathBuf> 
     {
         return None;
     }
-    let found = drafter_beside(&opts.model)?;
+    // ponytail: the block is timed on Metal only; other systems take it once it is timed there.
+    let found = drafter_beside(&opts.model, cfg!(target_os = "macos"))?;
     opts.drafter_auto = Some(found.clone());
     Some(found)
 }
 
-/// The drafter [`set_drafter_beside`] picks for the model at `model`, None where none fits.
-fn drafter_beside(model: &std::path::Path) -> Option<std::path::PathBuf> {
-    use larch_model::{DraftShape, ModelConfig, gguf::Gguf};
+/// The drafter [`set_drafter_beside`] picks for the model at `model`, None where none fits; Qwen 4's
+/// own block only where `block`.
+fn drafter_beside(model: &std::path::Path, block: bool) -> Option<std::path::PathBuf> {
+    use larch_model::{Arch, DraftShape, ModelConfig, gguf::Gguf};
     let file = std::fs::File::open(model).ok()?;
     let len = file.metadata().ok()?.len();
-    let config =
-        ModelConfig::from_gguf(&Gguf::read(std::io::BufReader::new(file), len).ok()?).ok()?;
+    let header = Gguf::read(std::io::BufReader::new(file), len).ok()?;
+    let config = ModelConfig::from_gguf(&header).ok()?;
+    // The block past the trunk, as the loader finds it. On m18 (24 GB M5, 13 Dec) the automatic
+    // plan kept it for one chat at 37.4 tok/s against 33.8 without it.
+    // ponytail: Qwen 4's block only, the one timed; another model's block once it is timed.
+    let mtp = format!("blk.{}.nextn.eh_proj.weight", config.n_layers);
+    let own = block && config.arch == Arch::Qwen4 && header.tensor(&mtp).is_some();
+    let own = own.then(|| "mtp".into());
     let name = |p: &std::path::Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase());
     let stem = name(model)?;
     let mut found: Vec<_> = std::fs::read_dir(model.parent()?)
@@ -140,7 +150,7 @@ fn drafter_beside(model: &std::path::Path) -> Option<std::path::PathBuf> {
         })
         .collect();
     found.sort();
-    found.into_iter().next().map(|(_, _, p)| p)
+    found.into_iter().next().map(|(_, _, p)| p).or(own)
 }
 
 /// The budget [`set_kv_spill`] gives for `free` bytes free.
@@ -164,19 +174,50 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let model = dir.join("q-model.gguf");
         std::fs::write(&model, tiny::gguf(Arch::Qwen35, 3)).unwrap();
-        assert_eq!(drafter_beside(&model), None, "nothing beside it");
+        assert_eq!(drafter_beside(&model, true), None, "nothing beside it");
         std::fs::write(dir.join("other-model.gguf"), tiny::gguf(Arch::Qwen35, 4)).unwrap();
         std::fs::write(dir.join("not-a-drafter.gguf"), tiny::gguf(Arch::Qwen35, 5)).unwrap();
         std::fs::write(dir.join("unnamed.gguf"), tiny::dflash_gguf(7)).unwrap();
-        assert_eq!(drafter_beside(&model), None, "no named drafter");
+        assert_eq!(drafter_beside(&model, true), None, "no named drafter");
         std::fs::write(dir.join("a-dflash.gguf"), tiny::dflash_gguf(7)).unwrap();
-        assert_eq!(drafter_beside(&model), Some(dir.join("a-dflash.gguf")));
+        assert_eq!(
+            drafter_beside(&model, true),
+            Some(dir.join("a-dflash.gguf"))
+        );
         std::fs::write(dir.join("q-model-DFlash.gguf"), tiny::dflash_gguf(8)).unwrap();
         assert_eq!(
-            drafter_beside(&model),
+            drafter_beside(&model, true),
             Some(dir.join("q-model-DFlash.gguf")),
             "longest prefix"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// With no DFlash drafter beside it, a Qwen 4 model guesses with its own MTP block (`mtp`) where
+    /// the block is asked; a Qwen 4 file without the block, or a Qwen 3.5 file with one, guesses
+    /// with none.
+    #[test]
+    fn a_qwen_4_model_without_a_drafter_beside_it_takes_its_own_block() {
+        use larch_model::{Arch, tiny};
+        let dir = std::env::temp_dir().join(format!("larch-own-block-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let model = dir.join("q4-model.gguf");
+        std::fs::write(&model, tiny::qwen4_with(3, tiny::IDX_BLOCK, true)).unwrap();
+        assert_eq!(drafter_beside(&model, true), Some("mtp".into()));
+        assert_eq!(drafter_beside(&model, false), None, "no block asked");
+        let dflash = dir.join("q4-model-dflash.gguf");
+        std::fs::write(&dflash, tiny::dflash_gguf(7)).unwrap();
+        assert_eq!(
+            drafter_beside(&model, true),
+            Some(dflash.clone()),
+            "a drafter beside"
+        );
+        std::fs::remove_file(&dflash).unwrap();
+        std::fs::write(&model, tiny::qwen4(3, tiny::IDX_BLOCK)).unwrap();
+        assert_eq!(drafter_beside(&model, true), None, "no block");
+        std::fs::write(&model, tiny::gguf_mtp(Arch::Qwen35Moe, 3)).unwrap();
+        assert_eq!(drafter_beside(&model, true), None, "Qwen 3.5's block");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
