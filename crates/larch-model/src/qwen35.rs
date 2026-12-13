@@ -853,8 +853,9 @@ impl Transformer {
         };
         self.alloc_slots(s, slots, if fold { 0 } else { spares }, record)?;
         if let Some(st) = &mut self.states {
-            // Qwen 4's n-gram conv takes no row snapshot (row_snapshots), which a check step's
-            // prompt chunks need: its checks fold, in steps of their own.
+            // ponytail: Qwen 4's checks fold in steps of their own, as no test runs its n-gram conv in
+            // a check step with prompt chunks. Give it a case in
+            // a_mixed_step_matches_its_checks_then_its_prompt where LARCH_GUESS_IN_PROMPT must run on it.
             (st.fold, st.late, st.mixed) = (fold, late, fold && st.ple.is_none());
         }
         Ok(())
@@ -1777,10 +1778,11 @@ impl Transformer {
         self.ple_replay(s, from, n, route)
     }
 
-    /// Whether [`Transformer::snapshot_row`] can take a row snapshot inside a step: recurrent state
-    /// without Qwen 4's n-gram conv, whose state no snapshot table covers.
+    /// Whether [`Transformer::snapshot_row`] can take a row snapshot inside a step: any recurrent
+    /// state, Qwen 4's too, whose n-gram conv takes the layers' snapshot table
+    /// ([`Transformer::ple_conv`]).
     pub(super) fn row_snapshots(&self) -> bool {
-        self.states.as_ref().is_some_and(|st| st.ple.is_none())
+        self.states.is_some()
     }
 
     /// Before the next step: live `slot`'s sequence also leaves its state as of row `row` of its

@@ -15009,7 +15009,8 @@ mod tests {
 
         /// A hybrid session's turn takes its history-end snapshot inside its prompt's step (a row
         /// snapshot), one step a turn fewer than with the chunk cut there and a copy, and the
-        /// later turns, which go on from that snapshot, answer the same from the same history.
+        /// later turns, which go on from that snapshot, answer the same from the same history:
+        /// Qwen 4 too, whose n-gram conv state the snapshot table covers as the layers' does.
         #[test]
         fn a_history_end_row_snapshot_saves_a_step_and_answers_the_same() {
             let turn = |prompt: Vec<u32>| Request {
@@ -15018,10 +15019,12 @@ mod tests {
                 history_end: prompt.len() as u32 - 3,
                 ..Request::new(prompt, 4)
             };
-            let run = |in_step: bool| {
-                let (mut e, h) =
-                    engine(Arch::Qwen35, 0, Box::<SuffixDrafter>::default(), 64, false);
-                assert!(e.sched.row_snapshots, "the CPU hybrid snapshots rows");
+            let run = |arch: Arch, in_step: bool| {
+                let (mut e, h) = engine(arch, 0, Box::<SuffixDrafter>::default(), 64, false);
+                assert!(
+                    e.sched.row_snapshots,
+                    "{arch:?}: the CPU hybrid snapshots rows"
+                );
                 e.sched.row_snapshots = in_step;
                 let mut prompt: Vec<u32> = (1..=40).collect();
                 let (mut outs, mut cached) = (Vec::new(), Vec::new());
@@ -15034,16 +15037,25 @@ mod tests {
                 }
                 (outs, cached, e.step - start)
             };
-            let (cut, cut_cached, cut_steps) = run(false);
-            let (row, row_cached, row_steps) = run(true);
-            assert_eq!(row_cached, cut_cached);
-            assert!(row_cached[1] > 0 && row_cached[2] > 0, "{row_cached:?}");
-            assert_eq!(row_steps + 3, cut_steps, "one prompt step a turn fewer");
-            // The first turn reads its prompt in one chunk where the cut run reads two, which
-            // round apart in f32: the same tokens. The later turns go on from the snapshot either
-            // way, so the two snapshots are the same state: the same answers to the bit.
-            assert_eq!(row[0].0, cut[0].0);
-            assert_eq!(row[1..], cut[1..]);
+            for arch in [Arch::Qwen35, Arch::Qwen4] {
+                let (cut, cut_cached, cut_steps) = run(arch, false);
+                let (row, row_cached, row_steps) = run(arch, true);
+                assert_eq!(row_cached, cut_cached, "{arch:?}");
+                assert!(
+                    row_cached[1] > 0 && row_cached[2] > 0,
+                    "{arch:?}: {row_cached:?}"
+                );
+                assert_eq!(
+                    row_steps + 3,
+                    cut_steps,
+                    "{arch:?}: one prompt step a turn fewer"
+                );
+                // The first turn reads its prompt in one chunk where the cut run reads two, which
+                // round apart in f32: the same tokens. The later turns go on from the snapshot
+                // either way, so the two snapshots are the same state: the same answers to the bit.
+                assert_eq!(row[0].0, cut[0].0, "{arch:?}");
+                assert_eq!(row[1..], cut[1..], "{arch:?}");
+            }
         }
 
         /// Two sessions taking turns on one state slot each beside a parked one (every slot a
