@@ -24,86 +24,143 @@ inline uint32_t format_of_ggml(uint32_t ggml_type) {
   return PL_FORMATS;
 }
 
-// Word w of the little-endian string of 32 slot values of `bits` bits each (1, 2, 4 or 8).
-inline uint32_t bit_word(const uint8_t* slots, uint32_t bits, uint32_t w) {
-  const uint32_t per = 32 / bits;
-  uint32_t word = 0;
-  for (uint32_t i = 0; i < per; ++i) word |= uint32_t(slots[w * per + i]) << (bits * i);
-  return word;
-}
 inline void store_word(uint8_t* dst, uint32_t word) { std::memcpy(dst, &word, 4); }
-inline void store_bits(const uint8_t* slots, uint32_t bits, uint8_t* dst) {
-  for (uint32_t w = 0; w < bits; ++w) store_word(dst + 4 * w, bit_word(slots, bits, w));
+
+// The repack moves a native block's values a word at a time, not one at a time: the same bits, 3-14x faster on one
+// core (clang -O2, m18's expert shapes: Q3_K 2.3 GB/s against 0.27), which matters where a planes store repacks each
+// expert read before the GPU may go on (LARCH_STORE_PLANES). A group's 32 values come from 32 source bytes, one value
+// field in each; slot_words puts those bytes in slot order (pl_slot: slot 8b + 4a + c holds element 16a + 4b + c, so
+// slot word i holds element quads i / 2 and 4 + i / 2), then a bit transpose of each slot word gives every group that
+// shares the bytes its packed slots at once.
+inline void slot_words(const uint8_t* src, uint64_t s[4]) {
+  uint64_t e[4];
+  std::memcpy(e, src, 32);
+  const uint64_t lo = 0xFFFFFFFFull, hi = ~lo;
+  s[0] = (e[0] & lo) | e[2] << 32;  // slots 0-7: elements 0-3, 16-19
+  s[1] = e[0] >> 32 | (e[2] & hi);  // slots 8-15: elements 4-7, 20-23
+  s[2] = (e[1] & lo) | e[3] << 32;  // slots 16-23: elements 8-11, 24-27
+  s[3] = e[1] >> 32 | (e[3] & hi);  // slots 24-31: elements 12-15, 28-31
 }
-// 4-bit linear codes: word c holds slots 8c..8c+7, pair p at bits 4p (e0) and 16 + 4p (e1).
-inline void store_pairs(const uint8_t* slots, uint8_t* dst) {
-  for (uint32_t c = 0; c < 4; ++c) {
-    uint32_t word = 0;
-    for (uint32_t i = 0; i < 8; ++i) word |= uint32_t(slots[8 * c + i]) << ((i & 1) * 16 + 4 * (i >> 1));
-    store_word(dst + 4 * c, word);
+// x with the bits of the cells whose index has bit i set and bit j (j < i) clear swapped with those of bit i clear and
+// bit j set: `low` marks the latter cells' bits, `d` the distance between the two.
+inline uint64_t delta_swap(uint64_t x, uint64_t low, uint32_t d) {
+  const uint64_t t = ((x >> d) ^ x) & low;
+  return x ^ t ^ (t << d);
+}
+// 1-bit fields: bit j of byte i to bit i of byte j (byte j: the 8 slots' bit j, slot i at bit i).
+inline uint64_t transpose1(uint64_t x) {
+  x = delta_swap(x, 0x00AA00AA00AA00AAull, 7);
+  x = delta_swap(x, 0x0000CCCC0000CCCCull, 14);
+  return delta_swap(x, 0x00000000F0F0F0F0ull, 28);
+}
+// 2-bit fields: field c (bits 2c) of byte i to field i of 16-bit lane c (lane c: the 8 slots' field c).
+inline uint64_t transpose2(uint64_t x) {
+  x = delta_swap(x, 0x00000000F0F0F0F0ull, 28);
+  x = delta_swap(x, 0x0000CCCC0000CCCCull, 14);
+  x = delta_swap(x, 0x00F000F000F000F0ull, 4);
+  return delta_swap(x, 0x0C0C0C0C0C0C0C0Cull, 2);
+}
+// 4-bit fields (nibble c of each byte): the low (c = 0) or high (c = 1) 32 bits are store_pairs' word of the 8 slots'
+// nibble c: slot 2p's at bits 4p, slot 2p + 1's at 16 + 4p.
+inline uint64_t transpose4(uint64_t x) {
+  x = delta_swap(x, 0x00000000F0F0F0F0ull, 28);
+  x = delta_swap(x, 0x0000FF000000FF00ull, 8);
+  return delta_swap(x, 0x00F000F000F000F0ull, 4);
+}
+// The bits of the 32 bytes at src in slot order, each slot word through `transpose`.
+template <uint64_t (*T)(uint64_t)>
+inline void slot_planes(const uint8_t* src, uint64_t s[4]) {
+  slot_words(src, s);
+  for (uint32_t i = 0; i < 4; ++i) s[i] = T(s[i]);
+}
+// A group's 1-bit plane word (field j of transpose1'd slot words h) and 2-bit plane words (field c of transpose2'd l).
+inline void store_bits1(const uint64_t h[4], uint32_t j, uint8_t* dst) {
+  uint32_t word = 0;
+  for (uint32_t i = 0; i < 4; ++i) word |= uint32_t(h[i] >> (8 * j) & 0xFF) << (8 * i);
+  store_word(dst, word);
+}
+inline void store_bits2(const uint64_t l[4], uint32_t c, uint8_t* dst) {
+  for (uint32_t w = 0; w < 2; ++w)
+    store_word(dst + 4 * w, uint32_t(l[2 * w] >> (16 * c) & 0xFFFF) | uint32_t(l[2 * w + 1] >> (16 * c) & 0xFFFF) << 16);
+}
+// A group's 4-bit codes (nibble c of transpose4'd slot words q): word w holds slots 8w..8w+7.
+inline void store_pairs(const uint64_t q[4], uint32_t c, uint8_t* dst) {
+  for (uint32_t w = 0; w < 4; ++w) store_word(dst + 4 * w, uint32_t(q[w] >> (32 * c)));
+}
+
+// Native block b of row r (0..63) of a tile of a tensor in format Fmt (in-tile offsets o), from its native row `row`,
+// into the tile at `tile`: its meta unit and every group of it. Splash reads Q4_K's and Q5_K's codes as words
+// (gguf_repack_k_words); this reads them as bytes, the same slots.
+template <uint32_t Fmt>
+inline void repack_block(const uint8_t* row, const pl_offsets& o, uint32_t r, uint32_t b, uint8_t* tile) {
+  constexpr pl_format f = kPlFormats[Fmt];
+  const uint8_t* blk = row + uint64_t(b) * f.block_bytes;
+  uint8_t* meta = tile + o.meta + uint64_t(pl_in_tile(r, b)) * f.meta_bytes;
+  // Group j of the block (group g = b * meta_groups + j of the row): its plane0 and plane1 entries.
+  const auto out0 = [&](uint32_t j) { return tile + uint64_t(pl_in_tile(r, b * f.meta_groups + j)) * f.plane0_bytes; };
+  const auto out1 = [&](uint32_t j) {
+    return tile + o.plane1 + uint64_t(pl_in_tile(r, b * f.meta_groups + j)) * f.plane1_bytes;
+  };
+  uint64_t lo[4], hi[4];
+  if constexpr (Fmt == PL_Q4K || Fmt == PL_Q5K) {
+    // block_q4_K {d, dmin, scales[12], qs[128]}, block_q5_K {d, dmin, scales[12], qh[32], qs[128]}: group j is the
+    // low (j even) or high nibbles of qs[32 (j / 2)..]; Q5_K's fifth bit of element e is bit j of qh[e].
+    constexpr uint32_t qs_at = Fmt == PL_Q4K ? 16 : 48;
+    if constexpr (Fmt == PL_Q5K) slot_planes<transpose1>(blk + 16, hi);
+    for (uint32_t q = 0; q < 4; ++q) {
+      slot_planes<transpose4>(blk + qs_at + 32 * q, lo);
+      for (uint32_t c = 0; c < 2; ++c) {
+        store_pairs(lo, c, out0(2 * q + c));
+        if constexpr (Fmt == PL_Q5K) store_bits1(hi, 2 * q + c, out1(2 * q + c));
+      }
+    }
+    std::memcpy(meta, blk, 16);
+  } else if constexpr (Fmt == PL_Q6K) {
+    // Group j = 4 hb + quarter: the low nibbles (quarter < 2) or high of ql[64 hb + 32 (quarter & 1)..], and the
+    // 2-bit field quarter of qh[32 hb..].
+    for (uint32_t hb = 0; hb < 2; ++hb) {
+      slot_planes<transpose2>(blk + 128 + 32 * hb, hi);
+      for (uint32_t half = 0; half < 2; ++half) {
+        slot_planes<transpose4>(blk + 64 * hb + 32 * half, lo);
+        for (uint32_t c = 0; c < 2; ++c) {
+          const uint32_t quarter = 2 * c + half;
+          store_pairs(lo, c, out0(4 * hb + quarter));
+          store_bits2(hi, quarter, out1(4 * hb + quarter));
+        }
+      }
+    }
+    std::memcpy(meta, blk + 192, 18);  // scales[16], d
+  } else if constexpr (Fmt == PL_Q3K) {
+    // Group j = 4 hb + jj: the 2-bit field jj of qs[32 hb..] (at 32 in the block), and bit j of hmask[e].
+    slot_planes<transpose1>(blk, hi);
+    for (uint32_t hb = 0; hb < 2; ++hb) {
+      slot_planes<transpose2>(blk + 32 + 32 * hb, lo);
+      for (uint32_t jj = 0; jj < 4; ++jj) {
+        store_bits2(lo, jj, out0(4 * hb + jj));
+        store_bits1(hi, 4 * hb + jj, out1(4 * hb + jj));
+      }
+    }
+    meta[0] = blk[108], meta[1] = blk[109];  // d
+    std::memcpy(meta + 2, blk + 96, 12);
+  } else {
+    static_assert(Fmt == PL_Q80, "planes: no plane layout for this format");
+    slot_words(blk + 2, lo);
+    std::memcpy(out0(0), lo, 32);  // 8-bit codes: slot i is byte i
+    meta[0] = blk[0], meta[1] = blk[1];
   }
 }
 
-// Group g of row r (0..63) of a tile of a tensor of G groups a row in format fmt (in-tile offsets o), from its native
-// row `row`, into the tile at `tile`. Splash reads Q4_K's and Q5_K's codes as words (gguf_repack_k_words); this reads
-// them as bytes, the same slots.
-inline void repack_group(const uint8_t* row, uint32_t fmt, const pl_offsets& o, uint32_t r, uint32_t g,
-                         uint8_t* tile) {
-  const pl_format& f = kPlFormats[fmt];
-  const uint32_t b = g / f.meta_groups, j = g % f.meta_groups;  // native block b holds meta unit b
-  const uint8_t* blk = row + uint64_t(b) * f.block_bytes;
-  uint8_t* out0 = tile + uint64_t(pl_in_tile(r, g)) * f.plane0_bytes;
-  uint8_t* out1 = tile + o.plane1 + uint64_t(pl_in_tile(r, g)) * f.plane1_bytes;
-  uint8_t* meta = tile + o.meta + uint64_t(pl_in_tile(r, b)) * f.meta_bytes;
-  uint8_t lo[32], hi[32];
-  switch (fmt) {
-    case PL_Q4K:
-    case PL_Q5K: {
-      // block_q4_K {d, dmin, scales[12], qs[128]}, block_q5_K {d, dmin, scales[12], qh[32], qs[128]}: group j is
-      // the low (j even) or high nibbles of qs[32 (j / 2)..]; Q5_K's fifth bit of element e is bit j of qh[e].
-      const uint32_t qs_at = fmt == PL_Q4K ? 16 : 48;
-      for (uint32_t e = 0; e < 32; ++e) {
-        lo[pl_slot(e)] = (blk[qs_at + 32 * (j / 2) + e] >> (4 * (j % 2))) & 15;
-        if (fmt == PL_Q5K) hi[pl_slot(e)] = (blk[16 + e] >> j) & 1;
-      }
-      store_pairs(lo, out0);
-      if (fmt == PL_Q5K) store_bits(hi, 1, out1);
-      if (j == 0) std::memcpy(meta, blk, 16);
-      break;
-    }
-    case PL_Q6K: {
-      const uint32_t hb = j / 4, quarter = j % 4;
-      for (uint32_t e = 0; e < 32; ++e) {
-        lo[pl_slot(e)] = (blk[64 * hb + 32 * (quarter & 1) + e] >> (4 * (quarter >> 1))) & 15;
-        hi[pl_slot(e)] = (blk[128 + 32 * hb + e] >> (2 * quarter)) & 3;
-      }
-      store_pairs(lo, out0);
-      store_bits(hi, 2, out1);
-      if (j == 0) std::memcpy(meta, blk + 192, 18);  // scales[16], d
-      break;
-    }
-    case PL_Q3K: {
-      const uint32_t hb = j / 4, jj = j % 4;
-      for (uint32_t e = 0; e < 32; ++e) {
-        lo[pl_slot(e)] = (blk[32 + 32 * hb + e] >> (2 * jj)) & 3;
-        hi[pl_slot(e)] = (blk[e] >> j) & 1;
-      }
-      store_bits(lo, 2, out0);
-      store_bits(hi, 1, out1);
-      if (j == 0) {
-        meta[0] = blk[108], meta[1] = blk[109];  // d
-        std::memcpy(meta + 2, blk + 96, 12);
-      }
-      break;
-    }
-    case PL_Q80: {
-      for (uint32_t e = 0; e < 32; ++e) lo[pl_slot(e)] = blk[2 + e];
-      store_bits(lo, 8, out0);
-      meta[0] = blk[0], meta[1] = blk[1];
-      break;
-    }
-    default:
-      throw std::invalid_argument("planes: no plane layout for this format");
+// repack_into at format Fmt.
+template <uint32_t Fmt>
+inline void repack_tiles(const uint8_t* src, uint8_t* dst, uint64_t rows, uint64_t k) {
+  const pl_offsets o = pl_layout(Fmt, rows, k);
+  const uint64_t row_bytes = o.tile_bytes / PL_TILE_ROWS;
+  const uint32_t blocks = uint32_t(k / kPlFormats[Fmt].block_elements);
+  std::vector<uint8_t> rows_copy(o.tile_bytes);
+  for (uint64_t at = 0; at < o.bytes; at += o.tile_bytes) {
+    std::memcpy(rows_copy.data(), src + at, o.tile_bytes);
+    for (uint32_t r = 0; r < PL_TILE_ROWS; ++r)
+      for (uint32_t b = 0; b < blocks; ++b) repack_block<Fmt>(rows_copy.data() + r * row_bytes, o, r, b, dst + at);
   }
 }
 
@@ -116,14 +173,13 @@ inline bool takes(uint32_t fmt, uint64_t rows, uint64_t k) {
 // [rows, k] native rows at src as planes at dst, the same bytes (pl_layout's), a tile at a time through a copy of
 // its rows, so src == dst repacks in place. Requires takes(fmt, rows, k) and the byte count within uint64_t.
 inline void repack_into(const uint8_t* src, uint8_t* dst, uint32_t fmt, uint64_t rows, uint64_t k) {
-  const pl_offsets o = pl_layout(fmt, rows, k);
-  const uint64_t row_bytes = o.tile_bytes / PL_TILE_ROWS;
-  const uint32_t G = uint32_t(k / 32);
-  std::vector<uint8_t> rows_copy(o.tile_bytes);
-  for (uint64_t at = 0; at < o.bytes; at += o.tile_bytes) {
-    std::memcpy(rows_copy.data(), src + at, o.tile_bytes);
-    for (uint32_t r = 0; r < PL_TILE_ROWS; ++r)
-      for (uint32_t g = 0; g < G; ++g) repack_group(rows_copy.data() + r * row_bytes, fmt, o, r, g, dst + at);
+  switch (fmt) {
+    case PL_Q4K: return repack_tiles<PL_Q4K>(src, dst, rows, k);
+    case PL_Q5K: return repack_tiles<PL_Q5K>(src, dst, rows, k);
+    case PL_Q6K: return repack_tiles<PL_Q6K>(src, dst, rows, k);
+    case PL_Q3K: return repack_tiles<PL_Q3K>(src, dst, rows, k);
+    case PL_Q80: return repack_tiles<PL_Q80>(src, dst, rows, k);
+    default: throw std::invalid_argument("planes: no plane layout for this format");
   }
 }
 
