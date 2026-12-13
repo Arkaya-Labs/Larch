@@ -77,11 +77,21 @@ pub fn runs(dev: &Device, s: &Stream) -> Result<bool, KError> {
 /// qwen35moe load that [`wanted`] rewrites the experts of, the layout Splash reads its dense weights in, unless
 /// `LARCH_METAL_DENSE_PLANES=0`. Measured (9 Dec, M5 24 GB, q36, back to back): 4 chats 114.4 against 111.6 tok/s,
 /// 1 chat even. The load keeps them native where [`dense_runs`] fails, and where it keeps the experts native.
+/// A Qwen 4 load takes them only under `LARCH_METAL_DENSE_PLANES=1`, on Apple GPU family 10, with or without
+/// expert planes (its 24 GB load keeps experts in the SSD store, which planes do not meet): its m18 prompt
+/// profile (QP1, M5, 13 Dec, 8,192 tokens) had dense projections at ~33% of GPU time on the native kernels.
 // ponytail: other archs stay native until their weights' readers are checked for planes (row views, host reads).
 pub fn dense_wanted(props: &DeviceProps, arch: Arch) -> bool {
-    arch == Arch::Qwen35Moe
-        && wanted(props, arch)
-        && !std::env::var("LARCH_METAL_DENSE_PLANES").is_ok_and(|v| v == "0")
+    let env = std::env::var("LARCH_METAL_DENSE_PLANES");
+    match arch {
+        Arch::Qwen35Moe => wanted(props, arch) && !env.is_ok_and(|v| v == "0"),
+        Arch::Qwen4 => {
+            env.is_ok_and(|v| v == "1")
+                && props.backend == Backend::Metal
+                && props.arch_code >= APPLE10
+        }
+        _ => false,
+    }
 }
 
 /// Says once a process, on stderr, why a load that [`dense_wanted`] keeps its dense weights native.
@@ -121,15 +131,16 @@ pub fn dense_runs(dev: &Device, s: &Stream) -> Result<bool, KError> {
 /// Q8_0 with GGML dims `[k, n]` that the dense planes kernels take (`k` whole units of 256 inputs, `n` whole
 /// tiles of 64 rows), but not the token table (`embed` reads GGUF rows; a tied head is the same table), Qwen 4's
 /// n-gram table, or a fused tensor the loader splits into row views (qwen35's `attn_qkv_gate` and
-/// `ssm_beta_alpha`: a view's rows need not start on a tile, beta's and alpha's are 32 each).
-pub fn converts_dense(name: &str, dtype: DType, dims: &[u64]) -> bool {
+/// `ssm_beta_alpha`: a view's rows need not start on a tile, beta's and alpha's are 32 each). `views`: the load
+/// checks each row view of a planes matrix starts and ends on a tile (Qwen 4's, whose `attn_qkv_gate` splits at
+/// 8,192 and 4,096 rows), so `attn_qkv_gate` converts too.
+pub fn converts_dense(name: &str, dtype: DType, dims: &[u64], views: bool) -> bool {
     let &[k, n] = dims else {
         return false;
     };
     let table = ["token_embd.weight", "per_layer_token_embd.weight"].contains(&name);
-    let split = [".attn_qkv_gate.weight", ".ssm_beta_alpha.weight"]
-        .iter()
-        .any(|t| name.ends_with(t));
+    let split = name.ends_with(".ssm_beta_alpha.weight")
+        || (!views && name.ends_with(".attn_qkv_gate.weight"));
     planes(dtype).is_some()
         && !table
         && !split
@@ -182,8 +193,15 @@ pub fn span(name: &str, dtype: DType, dims: &[u64], off: u64, bytes: u64) -> Opt
 }
 
 /// [`span`] for a dense projection [`converts_dense`] takes.
-pub fn dense_span(name: &str, dtype: DType, dims: &[u64], off: u64, bytes: u64) -> Option<Span> {
-    converts_dense(name, dtype, dims).then(|| whole(dtype, dims, off, bytes))?
+pub fn dense_span(
+    name: &str,
+    dtype: DType,
+    dims: &[u64],
+    off: u64,
+    bytes: u64,
+    views: bool,
+) -> Option<Span> {
+    converts_dense(name, dtype, dims, views).then(|| whole(dtype, dims, off, bytes))?
 }
 
 /// The [`Span`] of a matrix (or stacked matrices) of GGML dims `dims` whose bytes are its dims'.
@@ -331,7 +349,7 @@ mod tests {
             ("blk.9.ffn_down_shexp.weight", DType::Q8_0, [512, 2048]),
             ("output.weight", DType::Q4K, [2048, 248_320]),
         ] {
-            assert!(converts_dense(name, t, &dims), "{name}");
+            assert!(converts_dense(name, t, &dims, false), "{name}");
         }
         let q = [2048, 4096];
         for name in [
@@ -340,22 +358,45 @@ mod tests {
             "blk.0.attn_qkv_gate.weight",
             "blk.0.ssm_beta_alpha.weight",
         ] {
-            assert!(!converts_dense(name, DType::Q8_0, &q), "{name}");
+            assert!(!converts_dense(name, DType::Q8_0, &q, false), "{name}");
         }
+        // With views checked at load (Qwen 4), the fused GDN projection converts; beta and alpha (32 rows) never.
+        assert!(converts_dense(
+            "blk.0.attn_qkv_gate.weight",
+            DType::Q6K,
+            &[2048, 12_288],
+            true
+        ));
+        assert!(!converts_dense(
+            "blk.0.ssm_beta_alpha.weight",
+            DType::Q8_0,
+            &q,
+            true
+        ));
         for t in [DType::Q2K, DType::Q4_0, DType::F16, DType::F32] {
-            assert!(!converts_dense("blk.0.attn_q.weight", t, &q), "{t:?}");
+            assert!(
+                !converts_dense("blk.0.attn_q.weight", t, &q, false),
+                "{t:?}"
+            );
         }
         let q4 = DType::Q4K;
-        assert!(!converts_dense("blk.0.ssm_beta.weight", q4, &[2048, 32])); // rows not whole tiles
+        assert!(!converts_dense(
+            "blk.0.ssm_beta.weight",
+            q4,
+            &[2048, 32],
+            false
+        )); // rows not whole tiles
         assert!(!converts_dense(
             "blk.0.attn_q.weight",
             DType::Q8_0,
-            &[2080, 4096]
+            &[2080, 4096],
+            false
         )); // k not whole units
         assert!(!converts_dense(
             "blk.0.ffn_gate_exps.weight",
             q4,
-            &[2048, 512, 256]
+            &[2048, 512, 256],
+            false
         )); // stacked experts
         assert!(!converts("blk.0.attn_q.weight", q4, &q)); // and the expert switch keeps it native
     }
@@ -369,6 +410,7 @@ mod tests {
             &[256, 192],
             64,
             3 * 17408,
+            false,
         );
         let t = t.unwrap();
         assert_eq!(
@@ -381,6 +423,7 @@ mod tests {
             &[256, 192],
             64,
             17408,
+            false,
         );
         assert_eq!(short, None);
         let experts = dense_span(
@@ -389,6 +432,7 @@ mod tests {
             &[256, 64, 3],
             0,
             3 * 17408,
+            false,
         );
         assert_eq!(experts, None);
     }
