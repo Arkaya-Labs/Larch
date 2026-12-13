@@ -427,6 +427,7 @@ impl Store {
                     e => backend(e),
                 })?;
         }
+        reader.drop_spare();
         Ok(Store {
             buf,
             ids,
@@ -1683,6 +1684,13 @@ impl Reader {
         first
     }
 
+    /// Drops the buffers kept for reuse. The load's fill reads a layer's slots in one batch and
+    /// keeps every one of its buffers (hundreds of MiB of host memory on a 24 GB Mac); the steps
+    /// after it read a few experts at a time and keep only the buffers they use.
+    fn drop_spare(&mut self) {
+        self.spare = Vec::new();
+    }
+
     /// [`Reader::start`] then [`Reader::finish`]: `pieces` read now.
     pub(super) fn read(
         &mut self,
@@ -1957,6 +1965,18 @@ mod tests {
         let past = [(bytes.len() as u64 - 8, 64), (0, 8)];
         assert_eq!(r.read(&past, |_, _| Ok(())), Err(KError::InvalidArg));
         assert!(r.early.is_empty());
+        // Every buffer came back for reuse; dropped, the next read makes its own.
+        assert_eq!(r.spare.len(), a.len() + b.len());
+        r.drop_spare();
+        assert!(r.spare.is_empty());
+        let mut got = Vec::new();
+        r.read(&a[..2], |_, d| {
+            got.push(d.to_vec());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(got.concat(), [&bytes[0..64], &bytes[97..161]].concat());
+        assert_eq!(r.spare.len(), 2);
     }
 
     /// With read-ahead, a replayed host step reads the next store layer's guessed picks with its
