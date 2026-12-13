@@ -212,6 +212,10 @@ struct StoreLayer {
     held: Vec<u32>,
     /// Fading picks, per expert.
     score: Vec<u32>,
+    /// Per expert, its picks in the routing profile the load started from (empty without one):
+    /// breaks ties between equal fading counts, so a cold slot goes to the expert the profile
+    /// picks least rather than to the lowest slot.
+    prior: Vec<u64>,
     picks: u32,
     /// Per expert, read ahead and not picked since.
     fresh: Vec<bool>,
@@ -228,6 +232,7 @@ impl StoreLayer {
             slot_of,
             held: resident.to_vec(),
             score: vec![0; experts],
+            prior: Vec::new(),
             picks: 0,
             fresh: vec![false; experts],
         }
@@ -239,9 +244,9 @@ impl StoreLayer {
 
     /// Makes room in the slots for the experts `picks` (each in range) names: one in memory keeps
     /// its slot, and each missing one, in ascending order and the first `most` of them, takes the
-    /// slot of the expert with the fewest fading picks (then the lowest slot) among those the picks
-    /// leave out. The (expert, slot) pairs to read; `None`, with nothing changed, when the picks'
-    /// experts outnumber the slots.
+    /// slot of the expert with the fewest fading picks (then the fewest profile picks, then the
+    /// lowest slot) among those the picks leave out. The (expert, slot) pairs to read; `None`, with
+    /// nothing changed, when the picks' experts outnumber the slots.
     fn place(&mut self, picks: &[i32], most: usize) -> Option<Vec<(u32, u32)>> {
         let want = self.wanted(picks);
         if want.iter().filter(|&&w| w).count() > self.slots() {
@@ -250,7 +255,10 @@ impl StoreLayer {
         let mut free: Vec<u32> = (0..self.slots() as u32)
             .filter(|&j| !want[self.held[j as usize] as usize])
             .collect();
-        free.sort_by_key(|&j| (self.score[self.held[j as usize] as usize], j));
+        free.sort_by_key(|&j| {
+            let x = self.held[j as usize] as usize;
+            (self.score[x], self.prior.get(x).copied().unwrap_or(0), j)
+        });
         let mut free = free.into_iter();
         let mut reads = Vec::new();
         let missing: Vec<usize> = (0..want.len())
@@ -1331,8 +1339,9 @@ impl Transformer {
     /// Keeps the store's routing profile at `path` (the model's [`Histogram::path`]): `h`, the
     /// counts the load started from, plus every pick of the store's steps, written every
     /// [`PROFILE_STEPS`] steps and when the store drops, so the next load keeps the experts this
-    /// one picked most. A load that never steps writes nothing. No-op without a store;
-    /// `InvalidArg` for a histogram of another shape.
+    /// one picked most. A load that never steps writes nothing. `h`'s counts also break ties
+    /// between experts of equal fading counts when a miss takes a slot ([`StoreLayer::place`]).
+    /// No-op without a store; `InvalidArg` for a histogram of another shape.
     pub fn record_store_routes(&mut self, path: PathBuf, h: Histogram) -> Result<(), KError> {
         let (Some(st), Some(m)) = (&mut self.store, self.moe) else {
             return Ok(());
@@ -1341,7 +1350,17 @@ impl Transformer {
         if (h.layers, h.experts, h.counts.len()) != (self.cfg.n_layers, m.experts, n) {
             return Err(KError::InvalidArg);
         }
-        st.state().profile = Some((path, h));
+        let mut state = st.state();
+        // LARCH_STORE_PRIOR=0 keeps the old tie-break (lowest slot), for A/B runs.
+        if std::env::var("LARCH_STORE_PRIOR").as_deref() != Ok("0") {
+            let e = m.experts as usize;
+            for (i, l) in state.layers.iter_mut().enumerate() {
+                if let Some(l) = l {
+                    l.prior = h.counts[i * e..(i + 1) * e].to_vec();
+                }
+            }
+        }
+        state.profile = Some((path, h));
         Ok(())
     }
 }
@@ -1786,6 +1805,21 @@ mod tests {
         l.count(&[5]);
         assert_eq!(l.place(&[2, 3], usize::MAX), Some(vec![(2, 1), (3, 2)]));
         assert_eq!(l.held, vec![0, 2, 3]);
+    }
+
+    /// Between equal fading counts, the profile's least-picked expert loses its slot first; the
+    /// fading count still comes first, and a layer without a profile keeps the lowest-slot rule.
+    #[test]
+    fn the_profile_breaks_ties_between_equal_counts() {
+        let mut l = layer(&[0, 1, 2], 6);
+        l.prior = vec![50, 10, 90, 0, 0, 0];
+        // All three counts are 0: 1 has the fewest profile picks, though slot 0 is lowest.
+        assert_eq!(l.place(&[3], usize::MAX), Some(vec![(3, 1)]));
+        // A fading count beats the profile: 2 (profile 90, no picks) goes before 0 (1 pick).
+        l.count(&[0, 3]);
+        assert_eq!(l.place(&[4], usize::MAX), Some(vec![(4, 2)]));
+        let mut plain = layer(&[0, 1, 2], 6);
+        assert_eq!(plain.place(&[3], usize::MAX), Some(vec![(3, 0)]));
     }
 
     /// A placement of at most `most` experts takes the first missing ones, and the next placement
