@@ -1063,18 +1063,37 @@ fn beside_gpu_threads(logical: usize) -> u32 {
     logical.saturating_sub(2).max(1) as u32
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: an upload on any device keeps its host embedding in the file map, as one on Metal does.
+    static MAP_ROWS_ON_UPLOAD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether an upload keeps a host embedding's table in the file map ([`MapRows`]) as a mapped load
+/// does: on Metal, whose memory is the host's (a planes load uploads its weights), so a whole table
+/// in host memory would take memory the plan counts off the device; not on a discrete device, whose
+/// CPU device gathers a step's rows from the whole table in host memory.
+fn map_rows_on_upload(b: Backend) -> bool {
+    #[cfg(test)]
+    if MAP_ROWS_ON_UPLOAD.get() {
+        return true;
+    }
+    b == Backend::Metal
+}
+
 /// The token embedding in host memory, as llama.cpp keeps it beside a GPU's MoE: the table `w`
 /// (`[vocab, d]` as the GGUF stores it) on the CPU device, which gathers a step's rows into `out`
 /// (f32 `[rows, d]`) by `ids` (i32 `[rows]`), staged in `x` for one upload into the scratch x.
 /// `primed`: the rows [`Model::embed_tokens`] put in x for the next pass, which it then keeps.
-// ponytail: an upload copies the table into host memory (218 MB on the hybrid MoE target); a mapped
-// load gathers each step's rows from the file map instead (`rows`).
+// ponytail: an upload on a discrete device copies the table into host memory (218 MB on the hybrid
+// MoE target); a mapped load, or an upload on Metal, gathers each step's rows from the file map
+// instead (`rows`).
 struct HostEmbed {
     s: Stream,
     w: W,
     /// The whole table, or with `rows` only the step's rows, in row order.
     table: Buffer,
-    /// A mapped load's table, left in the file map ([`MapRows`]).
+    /// A table left in the file map ([`MapRows`]).
     rows: Option<MapRows>,
     ids: Buffer,
     out: Buffer,
@@ -2181,14 +2200,15 @@ impl Transformer {
         };
         let planes_spans: Vec<planes::Span> = match want_experts {
             // Dense planes alone (Qwen 4 under LARCH_METAL_DENSE_PLANES=1): its experts may be in the SSD store or
-            // expert tables, which the dense projections never are; host layers, a host embedding or a mixed
-            // layer keep the load native, as exact checks and a device without the kernels do.
+            // expert tables, which the dense projections never are, and a host embedding stays in the file map
+            // as a mapped load's does (`rows_map` below); host layers or a mixed layer keep the load native, as
+            // exact checks and a device without the kernels do.
             false if !want_dense => Vec::new(),
             false if device_backend != Backend::Metal => {
                 native("not_metal");
                 Vec::new()
             }
-            false if !(host.is_empty() && !host_embed && cold.iter().all(Option::is_none)) => {
+            false if !(host.is_empty() && cold.iter().all(Option::is_none)) => {
                 native("not_whole_resident");
                 Vec::new()
             }
@@ -2707,9 +2727,18 @@ impl Transformer {
         let mut host_at: Vec<(u64, u64, u64)> = Vec::new();
         let mut cache_dev = None;
         let host_bytes: u64 = host.iter().map(|r| r.1).sum();
-        // The CPU device of the host experts and of an uploaded host embedding (a mapped one
-        // gathers its rows from the map on its own).
-        let cpu = match host.is_empty() && (embd.is_none() || file_mapped) {
+        // An upload keeps a host embedding's table in the file map as a mapped load does, where the
+        // device's memory is the host's ([`map_rows_on_upload`]: a planes load on Metal uploads its
+        // weights): the whole table there would hold memory the plan counts off the device.
+        let rows_map = match embd.is_some() && !file_mapped && map_rows_on_upload(device_backend) {
+            true => (f.get_ref().file())
+                .and_then(|f| Mmap::map(f).ok())
+                .filter(|m| m.bytes() == len),
+            false => None,
+        };
+        // The CPU device of the host experts and of an uploaded host embedding's whole table (a
+        // table in the map gathers its rows on its own).
+        let cpu = match host.is_empty() && (embd.is_none() || file_mapped || rows_map.is_some()) {
             true => None,
             false => {
                 let cpu = Device::open(CPU_COMPUTE).map_err(backend)?;
@@ -2771,39 +2800,41 @@ impl Transformer {
                 })
             }
         };
+        // A table left in the file `map` from data offset `off` ([`MapRows`]): `max_rows` rows on the
+        // CPU device and on the GPU (1.9 MB at the hybrid MoE target's 2,112 rows), not the 218 MB table.
+        let map_rows = |map: Mmap, off: u64| -> Result<HostEmbed, LoadError> {
+            let cpu = Device::open(CPU_COMPUTE).map_err(backend)?;
+            let calloc =
+                |bytes: u64| Buffer::alloc(&cpu, bytes.max(1)).map_err(|e| fit_err(&cpu, bytes, e));
+            let row = tok_embd.dtype.bytes(d as u64);
+            let iota = alloc(DType::I32.bytes(r as u64))?;
+            s.upload(&iota, 0, &(0..r as i32).collect::<Vec<_>>())
+                .map_err(backend)?;
+            Ok(HostEmbed {
+                s: Stream::new(&cpu).map_err(backend)?,
+                w: W {
+                    shape: [r, d],
+                    ..tok_embd
+                },
+                table: calloc(row * r as u64)?,
+                rows: Some(MapRows {
+                    map,
+                    at: g.data_offset + off,
+                    row,
+                    bytes: RefCell::new(vec![0; (row * r as u64) as usize]),
+                    table: alloc(row * r as u64)?,
+                    iota,
+                }),
+                ids: calloc(1)?,
+                out: calloc(1)?,
+                x: RefCell::new(Vec::new()),
+                primed: Cell::new(None),
+            })
+        };
         let (weights, hi) = match mapped {
             Some(b) => {
-                // A mapped table ([`MapRows`]): `max_rows` rows on the CPU device and on the GPU
-                // (1.9 MB at the hybrid MoE target's 2,112 rows), not the 218 MB table.
                 if let (Some(map), Some((off, _))) = (file_map.clone(), embd) {
-                    let cpu = Device::open(CPU_COMPUTE).map_err(backend)?;
-                    let calloc = |bytes: u64| {
-                        Buffer::alloc(&cpu, bytes.max(1)).map_err(|e| fit_err(&cpu, bytes, e))
-                    };
-                    let row = tok_embd.dtype.bytes(d as u64);
-                    let iota = alloc(DType::I32.bytes(r as u64))?;
-                    s.upload(&iota, 0, &(0..r as i32).collect::<Vec<_>>())
-                        .map_err(backend)?;
-                    host_embd = Some(HostEmbed {
-                        s: Stream::new(&cpu).map_err(backend)?,
-                        w: W {
-                            shape: [r, d],
-                            ..tok_embd
-                        },
-                        table: calloc(row * r as u64)?,
-                        rows: Some(MapRows {
-                            map,
-                            at: g.data_offset + off,
-                            row,
-                            bytes: RefCell::new(vec![0; (row * r as u64) as usize]),
-                            table: alloc(row * r as u64)?,
-                            iota,
-                        }),
-                        ids: calloc(1)?,
-                        out: calloc(1)?,
-                        x: RefCell::new(Vec::new()),
-                        primed: Cell::new(None),
-                    });
+                    host_embd = Some(map_rows(map, off)?);
                 }
                 // The host experts in file order, where `place_of` puts them, read through the map.
                 if let (Some(he), Some(map)) = (&he, &file_map) {
@@ -2889,20 +2920,20 @@ impl Transformer {
                     }
                     Ok::<(), LoadError>(())
                 };
-                let he_embd = embd
-                    .map(|(_, bytes)| {
-                        Ok::<_, LoadError>(HostEmbed {
-                            s: cstream()?,
-                            w: tok_embd,
-                            table: calloc(bytes)?,
-                            rows: None,
-                            ids: calloc(DType::I32.bytes(r as u64))?,
-                            out: calloc(DType::F32.bytes((r * d) as u64))?,
-                            x: RefCell::new(vec![0f32; (r * d) as usize]),
-                            primed: Cell::new(None),
-                        })
-                    })
-                    .transpose()?;
+                let he_embd = match (embd, rows_map) {
+                    (Some((off, _)), Some(map)) => Some(map_rows(map, off)?),
+                    (Some((_, bytes)), None) => Some(HostEmbed {
+                        s: cstream()?,
+                        w: tok_embd,
+                        table: calloc(bytes)?,
+                        rows: None,
+                        ids: calloc(DType::I32.bytes(r as u64))?,
+                        out: calloc(DType::F32.bytes((r * d) as u64))?,
+                        x: RefCell::new(vec![0f32; (r * d) as usize]),
+                        primed: Cell::new(None),
+                    }),
+                    (None, _) => None,
+                };
                 // The data section in file order, each piece to the end of its buffer.
                 // ponytail: one buffer for every split's slots, which max_buffer refuses and the
                 // load falls back to whole layers (a 24 GB M5 past 14.3 GB of resident experts);
@@ -2932,7 +2963,10 @@ impl Transformer {
                             host_at.push((start, bytes, cpu_at));
                             cpu_at += bytes;
                         }
-                        (None, _, _, Some(e)) if embd == Some((start, bytes)) => {
+                        // A whole host table; one left in the map holds only a step's rows.
+                        (None, _, _, Some(e))
+                            if embd == Some((start, bytes)) && e.rows.is_none() =>
+                        {
                             copy(start, bytes, &e.s, &[(&e.table, 0)], 0)?;
                         }
                         // A side-only float: the side buffer reads it from the file below.
@@ -6950,10 +6984,13 @@ mod tests {
 
     /// The token embedding a step gathers on the host (CPU_COMPUTE, then one upload into x) is the
     /// device's gather of the same rows, byte for byte, and its table is not in the weights buffer;
-    /// a default load keeps the table on the device (on a discrete CUDA device too).
-    fn host_embedding_is_the_device_gather(ordinal: i32) {
+    /// a default load keeps the table on the device (on a discrete CUDA device too). `in_map`: the
+    /// upload keeps the table in the file map, as one on Metal does, so it holds a step's rows only.
+    fn host_embedding_is_the_device_gather(ordinal: i32, in_map: bool) {
         let bytes = tiny::gguf(Arch::Qwen35Moe, 3);
-        let path = std::env::temp_dir().join(format!("larch-embd-{}.gguf", std::process::id()));
+        // Its own file: the tests run at once in one process.
+        let name = format!("larch-embd-{}-{in_map}.gguf", std::process::id());
+        let path = std::env::temp_dir().join(name);
         std::fs::write(&path, &bytes).unwrap();
         let dev = Device::open(ordinal).unwrap();
         let s = Stream::new(&dev).unwrap();
@@ -6972,7 +7009,10 @@ mod tests {
                 false,
             )
         };
-        let (on_host, on_dev) = (load(true).unwrap(), load(false).unwrap());
+        MAP_ROWS_ON_UPLOAD.set(in_map);
+        let on_host = load(true);
+        MAP_ROWS_ON_UPLOAD.set(false);
+        let (on_host, on_dev) = (on_host.unwrap(), load(false).unwrap());
         // A default load keeps the device table, even where the engine's loader would not: a
         // caller that never runs embed_tokens reads its input from it.
         let default = Transformer::load(&path, &dev, &s, 8).unwrap();
@@ -6984,6 +7024,14 @@ mod tests {
             .unwrap()
             .bytes;
         assert_eq!(on_dev.weights.bytes() - on_host.weights.bytes(), table);
+        // The host holds the whole table, or from the map only a step's rows (`max_rows`: 8).
+        let e = on_host.embd.as_ref().expect("a host embedding");
+        assert_eq!(e.rows.is_some(), in_map);
+        let held = match in_map {
+            true => table / tiny::VOCAB as u64 * 8,
+            false => table,
+        };
+        assert_eq!(e.table.bytes(), held);
         assert!(
             on_host.embed_and_head().is_none(),
             "lends a table it does not hold"
@@ -7020,7 +7068,12 @@ mod tests {
 
     #[test]
     fn a_host_embedding_is_the_device_gather_on_cpu() {
-        host_embedding_is_the_device_gather(CPU);
+        host_embedding_is_the_device_gather(CPU, false);
+    }
+
+    #[test]
+    fn a_host_embedding_in_the_map_is_the_device_gather_on_an_upload() {
+        host_embedding_is_the_device_gather(CPU, true);
     }
 
     /// [`host_embedding_is_the_device_gather`] on GPU 0 (discrete CUDA in practice):
@@ -7028,7 +7081,7 @@ mod tests {
     #[test]
     #[ignore = "needs a GPU"]
     fn a_host_embedding_is_the_device_gather_on_a_gpu() {
-        host_embedding_is_the_device_gather(0);
+        host_embedding_is_the_device_gather(0, false);
     }
 
     /// Qwen 4's n-gram table stays out of the weights buffer, and the fit plan prices it so.
