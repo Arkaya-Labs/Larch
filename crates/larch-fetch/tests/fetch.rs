@@ -448,3 +448,69 @@ fn partial_files_never_follow_symlinks_or_modify_hardlinked_user_files() {
         assert_eq!(fs::read_to_string(user).unwrap(), "keep");
     }
 }
+
+/// A busy server (503) or a dropped connection on a range request is tried again after a short
+/// wait, first piece and later pieces alike, instead of ending a model's download.
+#[test]
+fn a_busy_or_dropped_range_is_tried_again() {
+    use std::sync::{Arc, Mutex};
+    let dir = Temp::new();
+    let dest = dir.0.join("model.gguf");
+    // Three 8 MiB pieces.
+    let data: Arc<Vec<u8>> = Arc::new((0..24 << 20).map(|i| (i % 253) as u8).collect());
+    let hash = hex(&Sha256::digest(&*data));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/file", listener.local_addr().unwrap());
+    // The first answer to each of these starts fails once: 503 for 0, a closed connection for 16 MiB.
+    let failed = Arc::new(Mutex::new(Vec::<usize>::new()));
+    let (served, seen) = (data.clone(), failed.clone());
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let (served, seen) = (served.clone(), seen.clone());
+            thread::spawn(move || {
+                let req = request(&stream);
+                let range = req.split("range: bytes=").nth(1).unwrap();
+                let range = range.split("\r\n").next().unwrap();
+                let (a, b) = range.split_once('-').unwrap();
+                let a: usize = a.parse().unwrap();
+                let b: usize = b.parse().map_or(served.len() - 1, |b: usize| b);
+                let first = {
+                    let mut seen = seen.lock().unwrap();
+                    let first = (a == 0 || a == 16 << 20) && !seen.contains(&a);
+                    if first {
+                        seen.push(a);
+                    }
+                    first
+                };
+                match (first, a) {
+                    (true, 0) => write!(stream, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap(),
+                    (true, _) => {}
+                    _ => {
+                        write!(stream, "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {a}-{b}/{}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n", b + 1 - a, served.len()).unwrap();
+                        stream.write_all(&served[a..=b]).unwrap();
+                    }
+                }
+            });
+        }
+    });
+    download(&url, None, &dest, &hash, data.len() as u64, |_, _| true).unwrap();
+    assert!(fs::read(&dest).unwrap() == *data);
+    assert_eq!(failed.lock().unwrap().len(), 2, "both failures were seen");
+}
+
+/// A download larger than the disk's free space is refused before a byte is fetched.
+#[test]
+fn a_download_bigger_than_the_free_space_is_refused_at_once() {
+    let dir = Temp::new();
+    let dest = dir.0.join("model.gguf");
+    let r = download_parallel(
+        &dest,
+        None,
+        u64::MAX / 2,
+        |_, _, _| panic!("nothing is requested"),
+        |_, _| true,
+    );
+    assert!(matches!(r, Err(DownloadError::NoSpace { .. })), "{r:?}");
+    assert!(!part_path(&dest).exists());
+}

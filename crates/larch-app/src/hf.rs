@@ -829,8 +829,13 @@ impl App {
         if self.inner.has(repo, &remote) {
             return Err(format!("{file} is already downloaded."));
         }
+        // A download left part-way in the library (the installer's first model, stopped by a
+        // dropped connection or sleep) resumes there, not from nothing in the cache.
+        let begun = remote
+            .files()
+            .any(|p| larch_fetch::part_path(&dir.join(p.name())).exists());
         let cache = (self.inner.hf_cache())
-            .filter(|_| library.is_none() && remote.files().all(Part::caches));
+            .filter(|_| library.is_none() && !begun && remote.files().all(Part::caches));
         let plan = match cache.map(|c| writable(&c).map(|()| c.clone()).map_err(|e| (c, e))) {
             Some(Ok(cache)) => Plan {
                 library: dir,
@@ -1236,6 +1241,7 @@ impl Inner {
             E::Save(e) => Stop::Failed(format!("cannot save {}: {e}", dest.display())),
             E::Read(e) => Stop::Failed(format!("The download of {what} stopped: {e}. Try again to resume it.")),
             E::Short => Stop::Failed(format!("The download of {what} stopped early. Try again to resume it.")),
+            E::NoSpace { need, free } => Stop::Failed(format!("{what} needs {:.1} GB more of free disk space, and {:.1} GB is free. Free some space and try again to resume.", need as f64 / 1e9, free as f64 / 1e9)),
             E::Range => Stop::Failed(format!("Hugging Face sent the wrong part of {what}.")),
             E::Oversize => Stop::Failed(format!("Hugging Face sent more of {what} than its size; the download was deleted. Try again.")),
             E::Checksum => {

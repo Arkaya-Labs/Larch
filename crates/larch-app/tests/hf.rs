@@ -804,6 +804,36 @@ fn a_download_goes_into_the_hugging_face_cache() {
     assert!(!app.hf_files("org/model").unwrap()[0].downloaded);
 }
 
+/// A download left part-way in Larch's library (the installer's first model, stopped by a dropped
+/// connection) resumes there from where it stopped, not from nothing in the Hugging Face cache.
+#[test]
+fn a_part_left_in_the_library_resumes_there_not_in_the_cache() {
+    let hub = Hub::start();
+    let (app, rx, dir, repo) = cache_app(&hub);
+    let model = bytes(3 << 20, 5);
+    hub.tree(
+        "org/model",
+        json!([entry("model-Q4_K_M.gguf", &model, Some(sha(&model)))]),
+        json!([]),
+    );
+    hub.serve("org/model", "model-Q4_K_M.gguf", file(model.clone()));
+    let library = dir.0.join("models");
+    fs::create_dir_all(&library).unwrap();
+    fs::write(library.join("model-Q4_K_M.gguf.part"), &model[..1 << 20]).unwrap();
+    let id = app
+        .download_model("org/model", "model-Q4_K_M.gguf", None)
+        .unwrap();
+    let d = done(&rx, &id);
+    let path = library.join("model-Q4_K_M.gguf");
+    assert_eq!(d.path, path.to_string_lossy());
+    assert_eq!(fs::read(&path).unwrap(), model);
+    assert_eq!(
+        hub.ranges("/org/model/resolve/main/model-Q4_K_M.gguf"),
+        [Some("bytes=1048576-".to_owned())]
+    );
+    assert!(!repo.join("blobs").exists());
+}
+
 /// A model another tool put in the cache is not downloaded again; a blob already there (a download
 /// stopped before its link) is hashed and only linked; one of the right size but damaged is
 /// fetched again; a link to an older revision's blob is not the file.

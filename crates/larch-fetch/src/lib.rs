@@ -16,7 +16,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 mod models;
@@ -391,6 +391,8 @@ pub enum DownloadError {
     Cancelled,
     /// The verified partial could not be renamed into place.
     Save(io::Error),
+    /// The disk holding the download has `free` bytes, fewer than the `need` still to fetch.
+    NoSpace { need: u64, free: u64 },
 }
 
 impl fmt::Display for DownloadError {
@@ -405,6 +407,12 @@ impl fmt::Display for DownloadError {
             Self::Checksum => f.write_str("download checksum mismatch; partial deleted"),
             Self::Cancelled => f.write_str("download cancelled"),
             Self::Save(e) => write!(f, "cannot save verified download: {e}"),
+            Self::NoSpace { need, free } => write!(
+                f,
+                "not enough disk space: {:.1} GB more is needed and {:.1} GB is free",
+                *need as f64 / 1e9,
+                *free as f64 / 1e9
+            ),
         }
     }
 }
@@ -654,7 +662,16 @@ pub fn download_parallel(
         )
     };
     let present = fs::metadata(part_path(dest)).map_or(0, |m| m.len());
-    if size.saturating_sub(if present > size { 0 } else { present }) < 2 * PIECE {
+    let left = size.saturating_sub(if present > size { 0 } else { present });
+    // Before a byte is fetched: a model's many GB would otherwise fail near the end of a long wait.
+    // A disk whose space cannot be read is not refused.
+    if let Some(free) = (dest.parent()).and_then(|d| fs2::available_space(d).ok())
+        && free < left
+    {
+        return Err(NoSpace { need: left, free });
+    }
+    let _awake = Awake::new();
+    if left < 2 * PIECE {
         return one(&mut progress);
     }
     let (mut file, mut have, mut hash) = open_partial(dest, expected, size)?;
@@ -663,7 +680,22 @@ pub fn download_parallel(
     }
     // The first piece says whether the server serves ranges and fixes the validator the rest send.
     let stored = read_etag(dest)?;
-    let first = request(have, Some(have + PIECE - 1), stored.as_deref()).map_err(Http)?;
+    let mut tries = 1;
+    let first = loop {
+        match request(have, Some(have + PIECE - 1), stored.as_deref()).map_err(Http) {
+            Err(e) if transient(&e) && tries < TRIES => {
+                let until = Instant::now() + back_off(tries);
+                while Instant::now() < until {
+                    if !progress(have, 0) {
+                        return Err(Cancelled);
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                tries += 1;
+            }
+            got => break got?,
+        }
+    };
     if first.status() != 206 {
         drop((first, file));
         return one(&mut progress);
@@ -862,7 +894,65 @@ fn finish(
     Ok(digest)
 }
 
-/// Bytes `start..start + len` of a `size`-byte file, tried three times when the body breaks off.
+/// Tries a range request gets before its failure ends the download: about half a minute of
+/// waiting in all, which outlasts a Wi-Fi reconnect or a busy CDN.
+const TRIES: u32 = 6;
+
+/// The wait before try `n + 1`: 1, 2, 4, 8, then 16 s.
+fn back_off(n: u32) -> Duration {
+    Duration::from_secs(1 << (n - 1).min(4))
+}
+
+/// A failure that trying again can mend: the connection broke, never came up or timed out, or
+/// the server was busy (408, 429, 5xx). One of these among a model's thousands of range requests
+/// used to end the whole download.
+fn transient(e: &DownloadError) -> bool {
+    match e {
+        DownloadError::Read(_) | DownloadError::Short => true,
+        DownloadError::Http(e) => match &**e {
+            ureq::Error::Transport(_) => true,
+            ureq::Error::Status(code, _) => matches!(code, 408 | 429 | 500..=599),
+        },
+        _ => false,
+    }
+}
+
+/// Keeps a Mac out of idle sleep while it lives: a model download outlasts the sleep timer, and
+/// sleep drops its connections. `caffeinate -w` also ends by itself when this process does.
+// ponytail: macOS only; Windows (SetThreadExecutionState) when a Windows download is seen to stop.
+struct Awake(Option<std::process::Child>);
+
+impl Awake {
+    fn new() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            use std::process::{Command, Stdio};
+            Self(
+                Command::new("/usr/bin/caffeinate")
+                    .args(["-i", "-w", &std::process::id().to_string()])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .ok(),
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        Self(None)
+    }
+}
+
+impl Drop for Awake {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.0 {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Bytes `start..start + len` of a `size`-byte file, tried [`TRIES`] times, waiting between tries,
+/// when the request or its body fails in a way trying again can mend.
 fn fetch_piece(
     request: &impl Fn(u64, Option<u64>, Option<&str>) -> Result<ureq::Response, Box<ureq::Error>>,
     start: u64,
@@ -872,13 +962,22 @@ fn fetch_piece(
     halt: &AtomicBool,
     fetched: &AtomicU64,
 ) -> Result<Vec<u8>, DownloadError> {
-    let mut tries = 0;
+    let mut tries = 1;
     loop {
         let got = request(start, Some(start + len - 1), etag)
             .map_err(DownloadError::Http)
             .and_then(|r| read_piece(r, start, len, size, halt, fetched));
         match got {
-            Err(DownloadError::Read(_) | DownloadError::Short) if tries < 2 => tries += 1,
+            Err(e) if transient(&e) && tries < TRIES => {
+                let until = Instant::now() + back_off(tries);
+                while Instant::now() < until {
+                    if halt.load(Ordering::Relaxed) {
+                        return Err(DownloadError::Cancelled);
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                tries += 1;
+            }
             got => return got,
         }
     }
