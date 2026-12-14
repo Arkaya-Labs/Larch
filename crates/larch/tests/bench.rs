@@ -1424,6 +1424,10 @@ fn openai_streams_token_ids_and_refuses_what_the_hash_does_not_name() {
     // the documented command runs against it as it stands, one run per start.
     let (url, server) = fake_openai(7, Sse::Cached, None, "larch");
     opts.url = Some(url);
+    // Told it keeps none, nothing runs: every turn would fail on the prefix it shares.
+    opts.cache_prompt = Some(false);
+    let err = run(&opts).unwrap_err();
+    assert!(err.contains("larch serve keeps prompt prefixes"), "{err}");
     opts.cache_prompt = None;
     opts.concurrency = vec![1, 2];
     let err = run(&opts).unwrap_err();

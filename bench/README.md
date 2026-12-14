@@ -154,8 +154,8 @@ larch bench -m <dir>/<alias>.gguf --engine openai --url http://127.0.0.1:8000 --
   `ignore_eos`, `completion_tokens` equals `max_tokens`; an error event (or llama-server's `error:` line), a non-200
   status, or a stream without usage or `[DONE]` fails it too. `cached_tokens` is
   `prompt_tokens_details.cached_tokens`, null when absent. `cache_prompt` is the server's own: vLLM's `/metrics`
-  (`enable_prefix_caching`), else `--cache-prompt` (refused when `/metrics` says otherwise), else true for
-  `larch serve` (`owned_by: larch`), which keeps prompt prefixes; a cached token under
+  (`enable_prefix_caching`), true for `larch serve` (`owned_by: larch`), which keeps prompt prefixes, else
+  `--cache-prompt` (refused when the server says otherwise); a cached token under
   `cache_prompt: false` fails the turn. `server` {model, root, max_model_len, owned_by, version} is what `/v1/models`
   and `/version` (vLLM) or `/props` (llama-server) say, null where silent; `n_ctx_seq` is its `max_model_len`. No
   `--set` (a server's knobs are its startup flags). Several `--concurrency` values only with `cache_prompt: false`: a
