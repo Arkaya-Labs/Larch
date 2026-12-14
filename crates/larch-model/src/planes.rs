@@ -185,16 +185,14 @@ pub fn converts(name: &str, dtype: DType, dims: &[u64]) -> bool {
                     .iter()
                     .any(|p| rest == format!("ffn_{p}_exps.weight"))
         });
-    let format = matches!(
-        dtype,
-        DType::Q3K | DType::Q4K | DType::Q5K | DType::Q6K | DType::Q8_0
-    );
-    routed
-        && format
-        && k.is_multiple_of(256)
-        && n > 0
-        && n.is_multiple_of(TILE_ROWS)
-        && (1..=MAX_EXPERTS).contains(&experts)
+    routed && takes(dtype, k, n) && (1..=MAX_EXPERTS).contains(&experts)
+}
+
+/// Whether the planes expert kernels take one expert's `[k, n]` matrix of `dtype` (GGML dims) at
+/// every row count: a planes format, `k` whole gathers of 256 inputs and `n` whole tiles of 64 rows.
+/// The rule [`converts`] applies to resident experts and the SSD store's plan to its slots.
+pub fn takes(dtype: DType, k: u64, n: u64) -> bool {
+    planes(dtype).is_some() && k.is_multiple_of(256) && n > 0 && n.is_multiple_of(TILE_ROWS)
 }
 
 /// A tensor the upload rewrites: its data-section bytes `[off, off + bytes)`, whole tiles of `tile`
@@ -358,6 +356,19 @@ mod tests {
         assert!(!converts(gate, DType::Q4K, &[2048, 96, 256])); // an expert not whole 64-row tiles
         assert!(!converts(gate, DType::Q4K, &[2048, 512, 513])); // past the grouping's 512 experts
         assert!(!converts(gate, DType::Q4K, &[2048, 512])); // not stacked experts
+    }
+
+    /// The SSD store's plan takes an expert's slots as planes by the same rule as the resident
+    /// experts: a Q8_0 expert whose `k` is whole Q8_0 blocks but not whole 256-input gathers stays
+    /// native in both, as the planes kernels refuse it.
+    #[test]
+    fn the_store_and_the_resident_experts_take_the_same_shapes() {
+        assert!(takes(DType::Q8_0, 2048, 512));
+        assert!(takes(DType::Q3K, 2048, 512));
+        assert!(!takes(DType::Q8_0, 2080, 512)); // k not whole 256-input gathers
+        assert!(!takes(DType::Q4K, 2048, 96)); // n not whole 64-row tiles
+        assert!(!takes(DType::Q4K, 2048, 0));
+        assert!(!takes(DType::F16, 2048, 512)); // no planes format
     }
 
     #[test]

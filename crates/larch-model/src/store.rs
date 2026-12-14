@@ -164,8 +164,8 @@ impl Layout {
     /// them: gate and up `[experts, ffn, d]`, down `[experts, d, ffn]`, quantized. A store layer
     /// keeps at least `used` experts, so a one-row step fits its slots. With `to_planes`
     /// (LARCH_STORE_PLANES, Metal only) its slots hold the experts as planes ([`planes::planes`]),
-    /// which the store's reads repack ([`Store::fill`]), if every store projection has a planes
-    /// format and whole 64-row tiles; else they stay native, said once on stderr.
+    /// which the store's reads repack ([`Store::fill`]), if the planes kernels take every store
+    /// projection ([`planes::takes`]); else they stay native, said once on stderr.
     pub(super) fn plan(
         g: &Gguf,
         resident: &[Option<Vec<u32>>],
@@ -218,10 +218,10 @@ impl Layout {
             )));
         }
         if to_planes {
-            let tile = planes::TILE_ROWS as i64;
+            // nk is [n, k], both from the checked shapes, so positive.
             let all = (layers.iter().flatten()).all(|(rs, _)| {
                 rs.iter()
-                    .all(|r| planes::planes(r.native).is_some() && r.nk[0] % tile == 0)
+                    .all(|r| planes::takes(r.native, r.nk[1] as u64, r.nk[0] as u64))
             });
             match all {
                 true => {
