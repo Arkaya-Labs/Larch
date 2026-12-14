@@ -915,6 +915,10 @@ pub fn run_with(
                     )
                 }
                 (Some(s), _) | (None, Some(s)) => s,
+                // `larch serve` (its `/v1/models` owner) keeps prompt prefixes: a request goes on
+                // from the kept session of the conversation it repeats, and its prefix cache
+                // shares whole blocks across requests.
+                (None, None) if m["owned_by"] == "larch" => true,
                 (None, None) => bail!(
                     "the server's /metrics does not say whether it caches prompt prefixes: state it with --cache-prompt true|false"
                 ),

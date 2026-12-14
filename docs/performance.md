@@ -54,7 +54,13 @@ OpenAI-compatible server:
 ```sh
 larch bench -m <dir>/m1.gguf --workload batch --concurrency 1,8,16 --json w4.json
 larch bench -m <dir>/m1.gguf --engine ollama --url http://127.0.0.1:11434 --workload batch --concurrency 1,8,16 --json w4-ollama.json
+larch bench -m <dir>/m1.gguf --engine openai --url http://127.0.0.1:8080 --workload batch --concurrency 16 --json w4-serve-16.json
 ```
+
+The last line measures a `larch serve` running on its default port, or any OpenAI-compatible server
+at that address. A server that keeps prompt prefixes, as `larch serve` does, could answer a repeated
+prompt from its cache, so start it fresh for each `--concurrency`. For a server other than
+`larch serve` or vLLM, say whether it keeps them with `--cache-prompt true` or `--cache-prompt false`.
 
 Run each engine more than once and alternate them; one run on a warm GPU after a cold one will
 mislead you. [bench/README.md](../bench/README.md) has the workloads, the rules and the result format,
