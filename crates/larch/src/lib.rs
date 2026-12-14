@@ -133,10 +133,12 @@ fn drafter_beside(model: &std::path::Path, block: bool) -> Option<std::path::Pat
     let own = own.then(|| "mtp".into());
     let name = |p: &std::path::Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase());
     let stem = name(model)?;
-    let mut found: Vec<_> = std::fs::read_dir(model.parent()?)
-        .ok()?
+    // A folder that cannot be listed holds no drafter; the model's own block still serves.
+    let mut found: Vec<_> = std::fs::read_dir(model_folder(model))
+        .into_iter()
+        .flatten()
         .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.as_path() != model)
+        .filter(|p| p.file_name() != model.file_name())
         .filter_map(|p| Some((name(&p)?, p)))
         .filter(|(n, _)| n.ends_with(".gguf") && (n.contains("draft") || n.contains("dflash")))
         .filter(|(_, p)| DraftShape::read(p).is_ok_and(|d| d.fits(&config)))
@@ -153,6 +155,16 @@ fn drafter_beside(model: &std::path::Path, block: bool) -> Option<std::path::Pat
     found.into_iter().next().map(|(_, _, p)| p).or(own)
 }
 
+/// The folder the model at `model` lies in: its parent, or the current folder for a bare file
+/// name (`larch serve m.gguf` run beside the file), whose parent `Path::parent` gives as an empty
+/// path that `read_dir` refuses.
+fn model_folder(model: &std::path::Path) -> &std::path::Path {
+    match model.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => std::path::Path::new("."),
+    }
+}
+
 /// The budget [`set_kv_spill`] gives for `free` bytes free.
 fn spill_budget(free: u64) -> usize {
     let budget = (free.saturating_sub(10 << 30) / 4).min(32 << 30);
@@ -161,7 +173,7 @@ fn spill_budget(free: u64) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{drafter_beside, kv_dtype, spill_budget, spill_bytes};
+    use super::{drafter_beside, kv_dtype, model_folder, spill_budget, spill_bytes};
 
     /// A DFlash drafter beside the model is found by name and header, one sharing more of the
     /// model's name first; another GGUF, a drafter of another width or a file without "draft" or
@@ -219,6 +231,22 @@ mod tests {
         std::fs::write(&model, tiny::gguf_mtp(Arch::Qwen35Moe, 3)).unwrap();
         assert_eq!(drafter_beside(&model, true), None, "Qwen 3.5's block");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A model named without a folder lies in the current one, which `drafter_beside` lists for a
+    /// drafter before it falls back to the model's own block.
+    #[test]
+    fn a_bare_model_name_lies_in_the_current_folder() {
+        use std::path::Path;
+        assert_eq!(model_folder(Path::new("m18.gguf")), Path::new("."));
+        assert_eq!(
+            model_folder(Path::new("models/m18.gguf")),
+            Path::new("models")
+        );
+        assert_eq!(
+            model_folder(Path::new("/models/m18.gguf")),
+            Path::new("/models")
+        );
     }
 
     /// The off switch fails closed: a value that is not a number turns spilling off.
