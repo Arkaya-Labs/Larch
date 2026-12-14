@@ -1208,6 +1208,49 @@ fn inkling_tags_show_as_text() {
     }
 }
 
+/// Qwen's tool-call wrapper shows as text where a Qwen GGUF makes it control tokens, as m18's
+/// does, so a reply's calls reach the parser (llama-server preserves both); the tags still encode
+/// as one token each, and the vocabulary's other control tokens and the same tags in another
+/// architecture's vocabulary stay hidden.
+#[test]
+fn qwen_tool_tags_show_as_text() {
+    for (arch, shown) in [("qwen4exp", true), ("qwen35moe", true), ("llama", false)] {
+        let mut kv = bpe_kv("qwen2");
+        let (mut open, mut close, mut end) = (0, 0, 0);
+        for (k, v) in &mut kv {
+            match (k.as_str(), v) {
+                ("tokenizer.ggml.tokens", Value::Arr(t)) => {
+                    let id = |s: &str| {
+                        t.iter()
+                            .position(|v| matches!(v, Value::Str(x) if x == s))
+                            .unwrap() as u32
+                    };
+                    (open, end, close) = (id("<tool_call>"), id("<|im_end|>"), t.len() as u32);
+                    t.push(Value::Str("</tool_call>".into()));
+                }
+                ("general.architecture", v) => *v = Value::Str(arch.into()),
+                _ => {}
+            }
+        }
+        for (k, v) in &mut kv {
+            if let ("tokenizer.ggml.token_type", Value::Arr(t)) = (k.as_str(), v) {
+                t[open as usize] = Value::I32(3);
+                t.push(Value::I32(3));
+            }
+        }
+        let (_, tok) = tokenizer(&write(&kv, NO_TENSORS));
+        assert_eq!(
+            tok.encode("<tool_call></tool_call>", false),
+            [open, close],
+            "{arch}"
+        );
+        let mut d = Detokenizer::new(Vec::new());
+        let text: String = [open, close, end].map(|id| d.push(&tok, id).0).concat() + &d.finish();
+        let want = if shown { "<tool_call></tool_call>" } else { "" };
+        assert_eq!(text, want, "{arch}");
+    }
+}
+
 /// m18's (Qwen 4) own template, whose assistant turns sit in `{% generation %}` blocks, against
 /// tokdump's renders, written next to the GGUF, outside git:
 ///   tokdump chat <dir>/m18.gguf - tests/data/chat.json "26 Jul 2024" > <dir>/m18.chat.jsonl
