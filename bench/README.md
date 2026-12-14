@@ -148,13 +148,14 @@ larch bench -m <dir>/<alias>.gguf --engine openai --url http://127.0.0.1:8000 --
   (per request and in the summary) = client e2e - its `total_duration`.
 - **OpenAI-compatible:** each turn is one streamed `/v1/completions` of `{model: the first /v1/models id, prompt: the
   hashed token ids, max_tokens, temperature 0, ignore_eos, stream, stream_options.include_usage}`: token ids, so no
-  server template or tokenizer touches the prompt; `--natural-eos` sends `ignore_eos: false` (`larch serve` has no
-  `ignore_eos`, so run it with `--natural-eos`). `t_first` is the first event carrying `choices[0]`, even with empty
+  server template or tokenizer touches the prompt; `--natural-eos` sends `ignore_eos: false`. `t_first` is the first
+  event carrying `choices[0]`, even with empty
   text (servers hold back partial UTF-8). A turn fails unless `usage.prompt_tokens` equals the hashed count and, with
   `ignore_eos`, `completion_tokens` equals `max_tokens`; an error event (or llama-server's `error:` line), a non-200
   status, or a stream without usage or `[DONE]` fails it too. `cached_tokens` is
   `prompt_tokens_details.cached_tokens`, null when absent. `cache_prompt` is the server's own: vLLM's `/metrics`
-  (`enable_prefix_caching`), else `--cache-prompt` (refused when `/metrics` says otherwise); a cached token under
+  (`enable_prefix_caching`), else `--cache-prompt` (refused when `/metrics` says otherwise), else true for
+  `larch serve` (`owned_by: larch`), which keeps prompt prefixes; a cached token under
   `cache_prompt: false` fails the turn. `server` {model, root, max_model_len, owned_by, version} is what `/v1/models`
   and `/version` (vLLM) or `/props` (llama-server) say, null where silent; `n_ctx_seq` is its `max_model_len`. No
   `--set` (a server's knobs are its startup flags). Several `--concurrency` values only with `cache_prompt: false`: a
