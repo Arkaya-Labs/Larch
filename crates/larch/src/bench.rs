@@ -899,7 +899,7 @@ pub fn run_with(
                 version = probe("/props")?["build_info"].clone();
             }
             // vLLM's `vllm:cache_config_info` gauge carries its prefix-cache setting as a label.
-            let said = get(&host, "/metrics")?.and_then(|m| {
+            let metrics = get(&host, "/metrics")?.and_then(|m| {
                 let line = m
                     .lines()
                     .find(|l| l.starts_with("vllm:cache_config_info{"))?;
@@ -908,17 +908,22 @@ pub fn run_with(
                     .find_map(|l| l.strip_prefix("enable_prefix_caching=\""))?;
                 label.split('"').next()?.to_ascii_lowercase().parse().ok()
             });
-            let cache_prompt = match (said, opts.cache_prompt) {
-                (Some(s), Some(o)) if s != o => {
-                    bail!(
-                        "--cache-prompt {o}: the server's /metrics says enable_prefix_caching {s}"
-                    )
-                }
-                (Some(s), _) | (None, Some(s)) => s,
+            let said = match metrics {
+                Some(s) => Some((
+                    s,
+                    format!("the server's /metrics says enable_prefix_caching {s}"),
+                )),
                 // `larch serve` (its `/v1/models` owner) keeps prompt prefixes: a request goes on
                 // from the kept session of the conversation it repeats, and its prefix cache
-                // shares whole blocks across requests.
-                (None, None) if m["owned_by"] == "larch" => true,
+                // shares whole blocks across requests, a template's opening included.
+                None if m["owned_by"] == "larch" => {
+                    Some((true, "larch serve keeps prompt prefixes".to_string()))
+                }
+                None => None,
+            };
+            let cache_prompt = match (said, opts.cache_prompt) {
+                (Some((s, why)), Some(o)) if s != o => bail!("--cache-prompt {o}: {why}"),
+                (Some((s, _)), _) | (None, Some(s)) => s,
                 (None, None) => bail!(
                     "the server's /metrics does not say whether it caches prompt prefixes: state it with --cache-prompt true|false"
                 ),
