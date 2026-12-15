@@ -15,8 +15,8 @@ use larch_kernels::{
 };
 use larch_model::gguf::{Gguf, Value, write};
 use larch_model::{
-    Arch, ChatTemplate, ExpertPlan, Histogram, Message, Model, ModelConfig, MoeCfg, MtpDrafter,
-    PageStep, Placement, QsaPages, StateBatch, StepBatch, Taps, Tokenizer, Transformer,
+    Arch, ChatTemplate, ExpertPlan, Grown, Histogram, Message, Model, ModelConfig, MoeCfg,
+    MtpDrafter, PageStep, Placement, QsaPages, StateBatch, StepBatch, Taps, Tokenizer, Transformer,
     context_rows, tiny,
 };
 use larch_records::LoadError;
@@ -1320,22 +1320,22 @@ fn grown_state_runs_on(arch: Arch, name: &str, fold: bool, via: bool) {
         // The new buffers hold the spares too: a byte short of a third slot grows nothing, room
         // for it grows 3 of the 6 asked.
         false => {
-            assert_eq!(grow(&mut a, 6, (spares + 3) * slot - 1), Ok(2));
-            assert_eq!(grow(&mut a, 6, (spares + 3) * slot), Ok(3));
+            assert_eq!(grow(&mut a, 6, (spares + 3) * slot - 1), Ok(Grown::Kept(2)));
+            assert_eq!(grow(&mut a, 6, (spares + 3) * slot), Ok(Grown::Moved(3)));
         }
         // Only the new slots: a byte short of one grows nothing, room for one grows one, though
         // beside the old state that room holds no new state; then 2 more slots' room past that
         // grows 2 more of the 6 asked and leaves no spare behind.
         true => {
-            assert_eq!(grow(&mut a, 6, slot - 1), Ok(2));
-            assert_eq!(grow(&mut a, 3, slot), Ok(3));
-            assert_eq!(grow(&mut a, 6, 2 * slot), Ok(5));
+            assert_eq!(grow(&mut a, 6, slot - 1), Ok(Grown::Kept(2)));
+            assert_eq!(grow(&mut a, 3, slot), Ok(Grown::Moved(3)));
+            assert_eq!(grow(&mut a, 6, 2 * slot), Ok(Grown::Moved(5)));
             assert_eq!(a.model.state_slots(), 5);
             assert!(state(&a, 3).iter().chain(&state(&a, 4)).all(|&x| x == 0));
         }
     }
     let grown = a.model.state_slots();
-    assert_eq!(grow(&mut a, 2, u64::MAX), Ok(grown));
+    assert_eq!(grow(&mut a, 2, u64::MAX), Ok(Grown::Kept(grown)));
     assert_eq!([state(&a, 0), state(&a, 1)], before);
     assert!(state(&a, 2).iter().all(|&x| x == 0));
     a.model.begin_check(&a.s, 1, 2).unwrap();
@@ -1355,6 +1355,56 @@ fn grown_state_runs_on(arch: Arch, name: &str, fold: bool, via: bool) {
         &check(&mut a, 13, &g[..3], 1, &[]),
         "a check after the grow",
     );
+}
+
+/// A grow through the host whose new state finds no memory puts the old one back in new buffers,
+/// every slot as it stood: the grow says so ([`Grown::Moved`] with the slots it had, so the engine
+/// drops graphs captured on the old buffers), and the steps after it match a run that never grew,
+/// bit for bit. One that cannot put it back either fails and holds no state, so no step reads the
+/// 1-byte stand-ins. Debug builds: the kernels' allocation limit is a debug seam.
+#[cfg(debug_assertions)]
+#[test]
+fn a_grow_with_no_memory_puts_the_state_back_or_fails() {
+    for (arch, name) in [
+        (Arch::Qwen35Moe, "q35-grow-oom"),
+        (Arch::Qwen4, "q4-grow-oom"),
+    ] {
+        let path = model_file(arch, name);
+        let dev = Device::open(CPU).unwrap();
+        let mut runs = [0; 3].map(|_| Run::new(&path, &dev, 2));
+        std::fs::remove_file(&path).unwrap();
+        let (p, q) = (tokens(10, 11), tokens(6, 13));
+        for run in &mut runs {
+            run.model.set_grow_via_host(true);
+            run.sequence(0, &p, 10);
+            run.sequence(1, &q[..4], 0);
+        }
+        let [mut a, mut b, mut lost] = runs;
+        let state = |run: &Run, slot| run.model.state_bytes(&run.s, slot).unwrap();
+        let before = [state(&a, 0), state(&a, 1)];
+        // A slot's bytes in every buffer: each old buffer holds at most 8 slots of one part, every
+        // new one of 100 slots more.
+        let slot = before[0].len() as u64;
+        let grow = |run: &mut Run, most| {
+            larch_kernels::fail_allocs_over(most);
+            let grown = run.model.grow_state(&run.s, 1000, 100 * slot);
+            larch_kernels::fail_allocs_over(None);
+            grown
+        };
+        assert_eq!(grow(&mut a, Some(8 * slot)), Ok(Grown::Moved(2)), "{name}");
+        assert_eq!(a.model.state_slots(), 2);
+        assert_eq!([state(&a, 0), state(&a, 1)], before, "{name}");
+        for i in 0..2 {
+            let parts = [
+                Part::decode(0, 10 + i, q[4 + i as usize]),
+                Part::decode(1, 4 + i, q[4 + i as usize]),
+            ];
+            same(&b.step(&parts), &a.step(&parts), name);
+        }
+        // Only the 1-byte stand-ins find memory: the old state cannot come back.
+        assert_eq!(grow(&mut lost, Some(1)), Err(KError::Oom), "{name}");
+        assert_eq!(lost.model.state_slots(), 0, "{name}");
+    }
 }
 
 /// Qwen 4's sparse attention refuses a budget that is not whole blocks, as llama.cpp does, rather

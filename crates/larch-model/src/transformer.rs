@@ -4905,7 +4905,7 @@ impl Model for Transformer {
         self.set_state_bytes(s, slot, bytes)
     }
 
-    fn grow_state(&mut self, s: &Stream, want: u32, room: u64) -> Result<u32, KError> {
+    fn grow_state(&mut self, s: &Stream, want: u32, room: u64) -> Result<crate::Grown, KError> {
         self.grow_slots(s, want, room)
     }
 

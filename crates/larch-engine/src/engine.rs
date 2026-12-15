@@ -21,8 +21,8 @@ use larch_model::projector::{ImagePixels, Projector, ProjectorConfig};
 use larch_model::qwen_vision::EncodeJob;
 use larch_model::vision::IMAGE_TOKEN;
 use larch_model::{
-    DflashDrafter, EmbedRun, HostRows, IMAGE_CONTEXT, Model, ModelConfig, MtpDrafter, PageSpec,
-    StateBatch, StepBatch, Taps, Transformer,
+    DflashDrafter, EmbedRun, Grown, HostRows, IMAGE_CONTEXT, Model, ModelConfig, MtpDrafter,
+    PageSpec, StateBatch, StepBatch, Taps, Transformer,
 };
 use larch_records::{
     AbArm, AbCommand, AbEnd, AbReply, ActivationClass, ActivationEvent, ActivationResult,
@@ -5864,16 +5864,21 @@ impl Engine {
             return Ok(());
         }
         // A model that cannot grow its state (Inkling 2 has no `grow_state`) keeps its slots, as
-        // one with no room does: the requests past them wait for a slot, and the step goes on.
+        // one with no room does: the requests past them wait for a slot, and the step goes on. One
+        // that lost its state fails the step here, before any reads it.
         let scratch = loaded.scratch_slots;
         let grown = match loaded.model.grow_state(&self.s, want + scratch, room) {
-            Err(KError::Oom | KError::Unsupported) => slots,
+            Err(KError::Unsupported) => Grown::Kept(slots),
             r => r?,
         };
+        if let Grown::Moved(_) = grown {
+            // Captures froze the old state's addresses and slot count; a grow that found no memory
+            // put the state back in new buffers too.
+            loaded.graphs.clear();
+        }
+        let grown = grown.slots();
         mark(grown);
         if grown > slots {
-            // Captures froze the old state's addresses and slot count.
-            loaded.graphs.clear();
             self.sched.grow_state_slots(grown);
         } else {
             self.grow_at = self.step + GROW_RETRY_STEPS;
@@ -13341,6 +13346,71 @@ mod tests {
         assert!(together > 1, "the chats ran one at a time");
         assert_eq!(l.model.state_slots(), l.seat_slots() + 1);
         assert!(out.iter().all(|o| o.len() == 6), "{out:?}");
+    }
+
+    /// A live grow through the host whose new state finds no memory puts the old state back in new
+    /// buffers: the engine drops its captures, which froze the old buffers' addresses (a CUDA
+    /// graph's launch then fails), and the chats answer as they do when the grow finds room. One
+    /// that cannot put the state back fails the step at once, so no step reads a state the model
+    /// no longer holds. Debug builds: the kernels' allocation limit is a debug seam.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_grow_with_no_memory_drops_captures_or_fails_the_step() {
+        // `most`: the largest allocation that finds memory while the engine grows, from a slot's
+        // bytes.
+        let run = |tag: &str, most: Option<fn(u64) -> u64>| {
+            let name = format!("larch-grow-oom-{tag}-{}.gguf", std::process::id());
+            let path = std::env::temp_dir().join(name);
+            std::fs::write(&path, tiny::gguf(Arch::Qwen35, 3)).unwrap();
+            let p = path.clone();
+            let load = Box::new(move |dev: &_, s: &_, rows| {
+                let mut m = Transformer::load(&p, dev, s, rows)?;
+                m.alloc_state(s, 1)?;
+                m.set_grow_via_host(true);
+                Ok(Box::new(m) as Box<dyn Model>)
+            });
+            let mut opts = EngineOptions::new(path.clone(), CPU);
+            opts.max_context = 256;
+            opts.knob_overrides = vec![(knob_id::MAX_BATCH_SEQS, 4.0)];
+            let (mut e, h) = Engine::init(opts, load, None).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            let free = e.s.device().props().unwrap().vram_free;
+            let l = e.loaded.as_mut().unwrap();
+            // Room for one slot: a grow to 2 moves the old state through the host.
+            let slot = l.model.state_size() as u64;
+            l.headroom_bytes = free - slot - l.graph_arena_bytes - l.graph_bytes;
+            l.graphs.insert(decode_key(1, 0), Capture::Seen);
+            let hs: Vec<_> = (0..2u32)
+                .map(|i| h.submit(Request::new(vec![i + 5; 3], 6)).unwrap())
+                .collect();
+            let mut out = vec![Vec::new(); hs.len()];
+            assert!(e.turn().unwrap());
+            assert_eq!((e.sched.n_running(), e.sched.n_waiting()), (1, 1));
+            larch_kernels::fail_allocs_over(most.map(|most| most(slot)));
+            let grew = e.turn();
+            larch_kernels::fail_allocs_over(None);
+            let l = e.loaded.as_ref().unwrap();
+            let state = (grew, l.model.state_slots(), l.graphs.is_empty());
+            let mut open = hs.len() - drain(&hs, &mut out);
+            while open > 0 && state.0.is_ok() {
+                assert!(e.turn().unwrap());
+                open -= drain(&hs, &mut out);
+            }
+            (state, out)
+        };
+        let (grown, want) = run("room", None);
+        assert_eq!(grown, (Ok(true), 2, true), "the grow with room");
+        // Every old buffer is smaller than a slot's whole state; the new state's for 2 slots is not.
+        let (back, out) = run("back", Some(|slot| slot - 1));
+        assert_eq!(back, (Ok(true), 1, true), "the grow put back");
+        assert_eq!(out, want);
+        // Only the 1-byte stand-ins find memory.
+        let (lost, _) = run("lost", Some(|_| 1));
+        assert_eq!(
+            lost,
+            (Err(KError::Oom), 0, false),
+            "the grow that lost the state"
+        );
     }
 
     /// Greedy tokens of 6 hybrid requests on `slots` state slots at `max_batch_seqs` `seats`, and

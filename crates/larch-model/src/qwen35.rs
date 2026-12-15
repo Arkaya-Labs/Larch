@@ -10,8 +10,8 @@
 //!   one-column gate.
 
 use super::*;
-use crate::StateBatch;
 use crate::gguf::Value;
+use crate::{Grown, StateBatch};
 use larch_kernels::{GdnState, Link};
 
 /// A loader lookup: a tensor by name and shape.
@@ -1016,8 +1016,10 @@ impl Transformer {
     /// while its buffers go back first, so `room` pays only for the slots the grow adds: on the
     /// 24 GB M5 the KV pool left Qwen 4 (m18) about a slot's room short of a 6th beside its 5, so
     /// a grow to 8 never came and 8 chats decoded 5 a step (13 Dec). `InvalidArg` while a check is
-    /// begun.
-    pub(super) fn grow_slots(&mut self, s: &Stream, want: u32, room: u64) -> Result<u32, KError> {
+    /// begun. A grow through the host that finds no memory for the new state puts the old one back
+    /// in new buffers ([`Grown::Moved`]); one that cannot even do that has lost every slot's state,
+    /// holds none and fails.
+    pub(super) fn grow_slots(&mut self, s: &Stream, want: u32, room: u64) -> Result<Grown, KError> {
         self.settle(s)?;
         let pc = self.ple_slot_bytes();
         let via = self.grow_via_host;
@@ -1038,7 +1040,7 @@ impl Transformer {
         };
         let slots = beside.max(moved) as u32;
         if slots <= st.slots {
-            return Ok(st.slots);
+            return Ok(Grown::Kept(st.slots));
         }
         let (old, grow) = (st.slots, slots - st.slots);
         let (was, phys) = (st.phys, st.phys + grow);
@@ -1060,12 +1062,15 @@ impl Transformer {
                         s.download(b, 0, keep)?;
                     }
                 }
-                let stand = [
-                    Buffer::alloc(dev, 1)?,
-                    Buffer::alloc(dev, 1)?,
-                    Buffer::alloc(dev, 1)?,
-                ];
-                let [c, m, p] = stand;
+                let stand = (|| {
+                    let one = || Buffer::alloc(dev, 1);
+                    Ok::<_, KError>([one()?, one()?, one()?])
+                })();
+                let [c, m, p] = match stand {
+                    Ok(stand) => stand,
+                    Err(KError::Oom) => return Ok(Grown::Kept(old)),
+                    Err(e) => return Err(e),
+                };
                 st.links = None;
                 (st.conv, st.ssm) = (c, m);
                 if st.ple.is_some() {
@@ -1119,6 +1124,7 @@ impl Transformer {
         })();
         let ([conv_buf, ssm_buf], new_links, new_ple) = match (made, held) {
             (Ok(made), _) => made,
+            (Err(KError::Oom), None) => return Ok(Grown::Kept(old)),
             (Err(e), None) => return Err(e),
             // The old state goes back as it was; if even that finds no memory, the slots' state
             // is gone and the model holds none, so no step reads the stand-ins.
@@ -1143,7 +1149,10 @@ impl Transformer {
                 match back {
                     Ok(([c, m], links, ple)) => {
                         (st.conv, st.ssm, st.links, st.ple) = (c, m, links, ple);
-                        return Err(e);
+                        return match e {
+                            KError::Oom => Ok(Grown::Moved(old)),
+                            e => Err(e),
+                        };
                     }
                     Err(lost) => {
                         self.states = None;
@@ -1163,7 +1172,7 @@ impl Transformer {
         for slot in old..slots {
             self.zero_slot(s, slot)?;
         }
-        Ok(slots)
+        Ok(Grown::Moved(slots))
     }
 
     /// Whether [`Model::grow_state`] may move the old state through the host when the new one does
