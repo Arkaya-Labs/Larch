@@ -754,7 +754,7 @@ fn no_close_tag() -> String {
 /// `text` as a regex that matches it literally: regex_syntax::escape's set.
 // ponytail: a copy of regex_syntax::escape, as this lane's task may not touch the facade's
 // Cargo.toml or the engine's grammar.rs; call it when either links or re-exports it.
-fn escape(text: &str) -> String {
+pub(crate) fn escape(text: &str) -> String {
     text.chars().fold(String::new(), |mut out, c| {
         if r"\.+*?()|[]{}^$#&-~".contains(c) {
             out.push('\\');
