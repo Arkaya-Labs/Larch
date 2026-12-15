@@ -707,9 +707,16 @@ impl Convs {
     fn prune(&mut self) {
         // ponytail: a conversation awaiting its tool results is not told apart here; the engine
         // reclaims its parked KV last. Track it here if a measured agent loses one to the cap.
+        let idle = |c: &Conv| !c.reserved && !c.session.busy();
+        // Raw prompts kept whole still running, and new conversations not yet told apart, go over
+        // the cap for now: they give way once they end, and an idle chat does not go for them.
+        let pending = (self.list.iter())
+            .filter(|c| !idle(c) && (c.whole || c.used == 0))
+            .count();
         while self.list.len() > CONVERSATIONS
             && let Some(old) = (0..self.list.len())
-                .filter(|&i| !self.list[i].reserved && !self.list[i].session.busy())
+                .filter(|&i| idle(&self.list[i]))
+                .filter(|&i| self.list[i].whole || self.list.len() > CONVERSATIONS + pending)
                 .min_by_key(|&i| {
                     let c = &self.list[i];
                     (!c.whole, c.history.len() > SHORT_CONVERSATION, c.used)
@@ -5605,6 +5612,40 @@ mod tests {
             (convs.list.iter()).any(|c| Arc::ptr_eq(&c.session, &chat)),
             "the chat went for a one-shot completion"
         );
+    }
+
+    /// A burst of raw completions at the cap, every one still running: they go over the cap for
+    /// now instead of taking an idle chat's place, and once they end, they give way and the chat
+    /// stays. The chat used to go at their submits, before any of them ended.
+    #[test]
+    fn running_raw_prompts_at_the_cap_leave_an_idle_chat() {
+        let (larch, _) = tiny_model(larch_model::Arch::Llama);
+        let mut convs = Convs::default();
+        let chat = convs.pick(&larch, &[1, 2]);
+        convs.done(&chat, Some((chat.id(), vec![1], false)));
+        let p = GenParams {
+            max_tokens: 64,
+            ..GenParams::default()
+        };
+        let raw = |i: u32| vec![100 + i; 4];
+        let burst: Vec<_> = (0..CONVERSATIONS as u32 + 2)
+            .map(|i| convs.pick(&larch, &raw(i)))
+            .collect();
+        let streams: Vec<_> = (burst.iter().zip(0..))
+            .map(|(s, i)| s.generate_tokens(raw(i), 0, p.clone()).unwrap())
+            .collect();
+        for (session, i) in burst.iter().zip(0..) {
+            convs.done(session, Some((session.id(), raw(i), true)));
+        }
+        let kept = |convs: &Convs| (convs.list.iter()).any(|c| Arc::ptr_eq(&c.session, &chat));
+        assert!(kept(&convs), "the chat went for a running raw completion");
+        assert_eq!(convs.list.len(), CONVERSATIONS + 3, "running turns stay");
+        for stream in streams {
+            stream.for_each(drop);
+        }
+        convs.prune();
+        assert_eq!(convs.list.len(), CONVERSATIONS);
+        assert!(kept(&convs), "the chat went for an ended raw completion");
     }
 
     #[test]
