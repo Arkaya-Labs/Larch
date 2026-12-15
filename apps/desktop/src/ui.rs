@@ -3745,6 +3745,10 @@ pub fn markdown(th: &Theme, sel: &Selection, item: usize, text: &str) -> Div {
             .map(move |(i, b)| -> AnyElement {
                 match b {
                     Block::Heading(l, t) => {
+                        // Drawn bold and plain: its inline marks go ("## 1. **Shop**" showed its
+                        // asterisks), as the inline reader takes them, so `__init__` stays. The
+                        // block keeps the raw title, which the outline matches.
+                        let t: String = logic::spans(&t).into_iter().map(|(s, _)| s).collect();
                         let runs = select::plain(&t, serif_font(), th.ink.into());
                         serif_box(if l <= 2 { 26. } else { 21. })
                             .mt(u(4.))
@@ -4569,10 +4573,11 @@ impl Ecl {
         // The same figures as Home's This computer card: weights in green, chats in gold.
         let total = self.gpu_bytes().filter(|t| *t > 0);
         let last = self.last.as_ref();
-        let chats = last.map_or(0, |s| s.kv_total_bytes);
-        let measured = last.and_then(|s| s.gpu_used_bytes);
-        let weights = logic::resident_weights(last.map_or(0, |s| s.weights_bytes), chats, measured);
-        let used = measured.unwrap_or(weights + chats);
+        let (weights, chats, used) = logic::memory_split(
+            last.map_or(0, |s| s.weights_bytes),
+            last.map_or(0, |s| s.kv_total_bytes),
+            last.and_then(|s| s.gpu_used_bytes),
+        );
         let speed = last
             .filter(|s| s.tok_s > 0.)
             .map(|s| format!("{:.0} tok/s", s.tok_s));
@@ -5561,10 +5566,11 @@ impl Ecl {
         };
         let total = self.gpu_bytes();
         let s = self.last.as_ref();
-        let chats = s.map_or(0, |s| s.kv_total_bytes);
-        let measured = s.and_then(|s| s.gpu_used_bytes);
-        let weights = logic::resident_weights(s.map_or(0, |s| s.weights_bytes), chats, measured);
-        let used = measured.unwrap_or(weights + chats);
+        let (weights, chats, used) = logic::memory_split(
+            s.map_or(0, |s| s.weights_bytes),
+            s.map_or(0, |s| s.kv_total_bytes),
+            s.and_then(|s| s.gpu_used_bytes),
+        );
         card(th)
             .child(eyebrow(th, "This computer"))
             .child(serif(title, 27.).text_color(color))

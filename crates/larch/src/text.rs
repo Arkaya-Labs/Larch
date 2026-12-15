@@ -557,10 +557,19 @@ impl TextStream {
     /// Inkling 2) inside a block and nothing after one; None when the continuation's prompt would
     /// leave no room in the context, so the turn ends at the cut as at any cap.
     fn close(&self, next: &Request) -> Option<Vec<u32>> {
-        let close = match (self.thinking, self.inkling) {
-            (false, _) => Vec::new(),
-            (true, false) => self.runtime.tokenizer.encode(THINKING_CLOSE, false),
-            (true, true) => self.runtime.tokenizer.encode(INKLING_THINKING_CLOSE, false),
+        let tok = &self.runtime.tokenizer;
+        let close = match (self.thinking, self.inkling, &self.frame) {
+            // Cut right after an Inkling message's opener: whether it was to think or answer is
+            // not written yet, and an open header continued without a close let the model open
+            // a thinking message past its budget. It closes as an empty thinking message; a header
+            // that already holds a tool's name goes on as the call it is.
+            (false, true, Frame::Header(ids)) if ids.len() == 1 => tok.encode(
+                &format!("<|content_thinking|>{INKLING_THINKING_CLOSE}"),
+                false,
+            ),
+            (false, ..) => Vec::new(),
+            (true, false, _) => tok.encode(THINKING_CLOSE, false),
+            (true, true, _) => tok.encode(INKLING_THINKING_CLOSE, false),
         };
         let len = next.prompt.len() + self.ids.len() + close.len();
         (self.room(len) > 0).then_some(close)
@@ -1111,6 +1120,44 @@ pub(crate) mod tests {
         let thinking = thinking.unwrap();
         assert!(
             thinking.starts_with("<y>") && !thinking.contains("</think>"),
+            "{thinking:?}"
+        );
+    }
+
+    /// A one-token budget cuts Inkling 2 right after its message opener: the header closes as an
+    /// empty thinking message, so the answer still comes in its own message within the cap.
+    #[test]
+    fn an_inkling_budget_cut_in_the_header_closes_it_as_thinking() {
+        let v = inkling();
+        let close = format!("<|content_thinking|>{INKLING_THINKING_CLOSE}");
+        let tok = &v.runtime.tokenizer;
+        assert!(tok.encode(&close, false).len() <= tok.encode(THINKING_CLOSE, false).len());
+        let mut session = v.session(SessionOptions::default());
+        let p = GenParams {
+            temperature: Some(0.0),
+            hide_thinking: true,
+            thinking_budget: Some(1),
+            max_tokens: 64,
+            ..GenParams::default()
+        };
+        let (mut text, mut done) = (String::new(), None);
+        for event in session.send("q", p).unwrap() {
+            match event {
+                TextEvent::Text { delta, .. } => text.push_str(&delta),
+                TextEvent::Done {
+                    thinking, timings, ..
+                } => done = Some((thinking, timings.thinking_cut)),
+                e => panic!("{e:?}"),
+            }
+        }
+        let (thinking, cut) = done.unwrap();
+        assert!(cut);
+        let call = "<|message_model|>get<|content_invoke_tool_json|>{}<|end_message|>";
+        assert_eq!(text, format!("<a0>{call}"));
+        let thinking = thinking.unwrap_or_default();
+        // The fake vocabulary spells spaces as `▁`.
+        assert!(
+            thinking.contains("Considering") && thinking.ends_with("now."),
             "{thinking:?}"
         );
     }
