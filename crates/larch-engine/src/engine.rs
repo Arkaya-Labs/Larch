@@ -5447,6 +5447,12 @@ impl Engine {
                 cfg.values[knob_id::DECODE_GRAPHS as usize] = self.graphs_before_custom;
             }
             torn_down = true;
+            // A crowd's plan belongs to the model whose drafter the switch took off
+            // ([`Partial::crowd`]), as that switch does (reset once it loads): another model plans
+            // as its cold load would.
+            if !same_model {
+                self.partial.crowd = false;
+            }
             // The pinned chains and their checkpoints are taken first: the checkpoints go before the
             // carry takes host memory, which they would stack on.
             let pins = match same_model && !custom_loader {
@@ -16321,6 +16327,60 @@ mod tests {
             // Back on, the plan pays for demand's seat again.
             assert!(e.switch_drafter());
             assert_eq!((on(&e), planned(&e)), (true, Some(1)), "back on");
+        }
+
+        /// The crowd's plan belongs to the model whose drafter the switch took off: a replacement
+        /// model plans for demand's seat, as its cold load would.
+        #[test]
+        fn a_replacement_model_leaves_the_crowd_plan_behind() {
+            let draft = Some(Drafted::Dflash(0));
+            let made = engine_chats(
+                CPU,
+                0,
+                Arch::Qwen35,
+                0,
+                Box::new(PromptLookup),
+                0,
+                false,
+                draft,
+            );
+            let (mut e, h) = made.unwrap();
+            std::fs::write(&e.opts.model, tiny::gguf(Arch::Qwen35, 3)).unwrap();
+            let dflash = e.opts.drafter.clone().expect("a drafter");
+            std::fs::write(&dflash, tiny::dflash_gguf(7)).unwrap();
+            e.partial.seats_asked = false;
+            plain_reload(&mut e);
+            let planned = |e: &Engine| e.loaded.as_ref().unwrap().seats_planned;
+            let on = |e: &Engine| e.loaded.as_ref().unwrap().draft.is_some();
+            e.auto = true;
+            let l = e.loaded.as_mut().unwrap();
+            (l.switchable, l.info.caps.backend) = (true, Backend::Metal);
+            let chat = h.submit(Request::new(vec![1, 2, 3], 40)).unwrap();
+            for _ in 0..3 {
+                assert!(e.turn().unwrap());
+            }
+            let second = h.submit(Request::new(vec![6, 7], 2)).unwrap();
+            assert!(e.turn().unwrap());
+            assert!(e.turn().unwrap());
+            assert_eq!((on(&e), planned(&e)), (false, Some(8)), "a crowd's plan");
+            drive(&mut e, &[chat, second]);
+            let first = e.opts.model.clone();
+            let other = first.with_extension("other.gguf");
+            std::fs::write(&other, tiny::gguf(Arch::Qwen35, 4)).unwrap();
+            let change = crate::ReloadChange {
+                model: Some(other.clone()),
+                ..crate::ReloadChange::default()
+            };
+            reload_with(&mut e, change);
+            for f in [&first, &other, &dflash] {
+                std::fs::remove_file(f).unwrap();
+            }
+            assert_eq!(e.opts.model, other);
+            assert_eq!(
+                (on(&e), planned(&e)),
+                (false, Some(1)),
+                "another model's plan"
+            );
         }
 
         #[test]
