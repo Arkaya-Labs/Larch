@@ -5981,6 +5981,9 @@ impl Scheduler {
                 }
             }
             self.parked.insert(r.session, std::mem::take(&mut r.seq));
+            // An earlier turn of the session parked in this step lost its sequence to this one:
+            // its cut, copied out after the step, must not land on this turn's history.
+            self.parked_now.retain(|p| p.1 != r.session);
             self.parked_now.push((id, r.session));
         } else {
             free(&mut self.blocks, &mut r.seq);
@@ -6723,6 +6726,74 @@ mod tests {
         s.admit(a);
         run_all(&mut s, &limits, &[90], &mut t);
         assert_eq!(cached(&ra), 32);
+        s.check();
+    }
+
+    /// Two overlapping turns of one session with different prompts, both ending in one step: the
+    /// first saves its cut as a row of its last chunk, and the second, planned after it, parks
+    /// last and keeps the session. The first turn's cut, copied out after the step, used to land
+    /// on the second turn's sequence (and in the prefix cache under its block), so the session's
+    /// next turn resumed from another prompt's state. Now it goes with no turn.
+    #[test]
+    fn overlapping_turns_of_a_session_keep_only_their_own_cut() {
+        let limits = lim(Policy::DecodeFirst, 2, 512, 0.95);
+        let mut s = Scheduler::new(128);
+        s.set_state_slots(3);
+        s.configure_prefix_cache(24);
+        s.row_snapshots = true;
+        s.cut_room_parked = true;
+        let mut t = 0;
+        let turn_of = |session, id, prompt: Vec<u32>, history_end: u32| {
+            let (tx, rx) = channel();
+            let r = Request {
+                stop_tokens: vec![STOP],
+                session,
+                keep_kv: true,
+                history_end,
+                ..Request::new(prompt, 1)
+            };
+            (Req::new(id, r, tx, Arc::new(AtomicBool::new(false)), 1), rx)
+        };
+        let turn = |id, prompt, history_end| turn_of(1, id, prompt, history_end);
+        let ours: Vec<u32> = (100..140).chain([60; 3]).collect();
+        let theirs: Vec<u32> = (300..343).collect();
+        let (a, _ra) = turn(1, ours, 40);
+        let (b, _rb) = turn(2, theirs.clone(), 0);
+        // Another session's turn queued behind them: the first turn's snapshot may find no
+        // slot by its history end, so it saves a cut there.
+        let (w, _rw) = turn_of(9, 4, (500..543).collect(), 40);
+        s.admit(a);
+        s.admit(b);
+        s.admit(w);
+        let plan = step(&mut s, &limits, &[90], &mut t);
+        assert!(
+            plan.row_cuts.iter().any(|c| c.0 == 1),
+            "the first turn's cut is a row of its chunk: {:?} {:?}",
+            plan.row_cuts,
+            plan.prefill
+        );
+        assert!(
+            !s.reqs.contains_key(&1) && !s.reqs.contains_key(&2),
+            "both ended"
+        );
+        let p = &s.parked[&1];
+        assert_eq!(p.tokens[..40], theirs[..40], "the second turn parked last");
+        // The second turn saved no cut of its own, so the session holds none.
+        if let Some((n, held)) = &p.cut {
+            let Held::Ram(state) = held else {
+                panic!("a cut in host memory")
+            };
+            let fed: Vec<u32> = (state.chunks_exact(4))
+                .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+                .collect();
+            panic!("a cut at {n} holding {fed:?} on {:?}", &p.tokens[..*n]);
+        }
+        // The session's next turn carries the parked turn's prompt and more: the shadow checks
+        // any state it loads against its tokens.
+        run_all(&mut s, &limits, &[90], &mut t);
+        let (c, _rc) = turn(3, [&theirs[..], &[70; 20][..]].concat(), 63);
+        s.admit(c);
+        run_all(&mut s, &limits, &[90], &mut t);
         s.check();
     }
 
