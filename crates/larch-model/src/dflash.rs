@@ -400,11 +400,13 @@ impl DraftShape {
     }
 
     /// Whether it drafts for a target of config `c`: the same width and vocabulary, and target
-    /// layers it has.
+    /// layers it has whose residuals the target's pass lends ([`crate::Model::forward_taps`]):
+    /// Qwen 4 taps only its final streams, its MTP block's input, and Inkling 2 none.
     pub fn fits(&self, c: &crate::ModelConfig) -> bool {
         self.d == i64::from(c.d_model)
             && self.vocab == i64::from(c.vocab)
             && (self.target_layers.iter()).all(|&l| u32::from(l) < c.n_layers)
+            && !matches!(c.arch, crate::Arch::Qwen4 | crate::Arch::Inkling2Loop)
     }
 
     /// The target layers whose residuals it observes.

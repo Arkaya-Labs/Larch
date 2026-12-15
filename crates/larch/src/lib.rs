@@ -99,9 +99,10 @@ fn kv_dtype(set: bool, chosen: larch_kernels::DType) -> larch_kernels::DType {
 /// DFlash drafter GGUF beside the model becomes its automatic drafter ([`LoadOptions::drafter_auto`]),
 /// so the load keeps it at the guessing chats memory allows (`larch_drafter_auto`) and loads
 /// without it where it would cost a host layer or a state slot. A candidate's file name holds
-/// "draft" or "dflash" (any case), its header is a DFlash drafter's, and it fits the model's width,
-/// vocabulary and layers; of several, the one sharing the longest name prefix with the model, then
-/// the first by name. Without one, on a Mac a Qwen 4 model's own multi-token-prediction block is its
+/// "draft" or "dflash" (any case), its header is a DFlash drafter's, and it fits the model
+/// ([`larch_model::DraftShape::fits`]: its width, vocabulary and layers, on a model that lends a
+/// drafter those layers' residuals, as Qwen 4 and Inkling 2 do not); of several, the one sharing
+/// the longest name prefix with the model, then the first by name. Without one, on a Mac a Qwen 4 model's own multi-token-prediction block is its
 /// automatic drafter (`mtp`, as LARCH_DRAFTER names it). LARCH_DRAFTER_BESIDE=0 looks for none. The
 /// drafter found, if any.
 pub fn set_drafter_beside(opts: &mut LoadOptions) -> Option<std::path::PathBuf> {
@@ -205,11 +206,11 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// With no DFlash drafter beside it, a Qwen 4 model guesses with its own MTP block (`mtp`) where
-    /// the block is asked; a Qwen 4 file without the block, or a Qwen 3.5 file with one, guesses
-    /// with none.
+    /// A Qwen 4 model guesses with its own MTP block (`mtp`) where the block is asked, a DFlash
+    /// drafter beside it or not: Qwen 4 lends a drafter no layer's residuals, so none fits it. A
+    /// Qwen 4 file without the block, or a Qwen 3.5 file with one, guesses with none.
     #[test]
-    fn a_qwen_4_model_without_a_drafter_beside_it_takes_its_own_block() {
+    fn a_qwen_4_model_guesses_with_its_own_block() {
         use larch_model::{Arch, tiny};
         let dir = std::env::temp_dir().join(format!("larch-own-block-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -222,8 +223,13 @@ mod tests {
         std::fs::write(&dflash, tiny::dflash_gguf(7)).unwrap();
         assert_eq!(
             drafter_beside(&model, true),
-            Some(dflash.clone()),
+            Some("mtp".into()),
             "a drafter beside"
+        );
+        assert_eq!(
+            drafter_beside(&model, false),
+            None,
+            "a drafter, no block asked"
         );
         std::fs::remove_file(&dflash).unwrap();
         std::fs::write(&model, tiny::qwen4(3, tiny::IDX_BLOCK)).unwrap();

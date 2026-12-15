@@ -17972,6 +17972,17 @@ mod tests {
             assert!(matches!(got, Err(LoadError::UnsupportedArch)));
         }
 
+        /// Qwen 4 lends a drafter no layer's residuals (its pass taps only its final streams), so a
+        /// DFlash drafter is refused at load, not at its first prompt.
+        #[test]
+        fn qwen_4_refuses_a_dflash_drafter_at_load() {
+            let load = |d| try_engine(Arch::Qwen4, 0, Box::new(PromptLookup), 0, false, Some(d));
+            for draft in [Drafted::Dflash(0), Drafted::Dflash2(0)] {
+                let got = load(draft).err();
+                assert!(matches!(got, Some(LoadError::UnsupportedArch)), "{got:?}");
+            }
+        }
+
         /// A recurrent model that guesses takes no graph key off CUDA: only the CUDA path replays
         /// its routing as data ([`Model::route_table`]), and this CPU stream has no captures.
         #[test]

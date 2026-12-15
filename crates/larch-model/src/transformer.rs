@@ -5848,7 +5848,7 @@ impl Transformer {
         }
         // The taps' layers, dtypes and shapes are checked before the first op; row values are not.
         // ponytail: Qwen 4 taps only its final streams, the MTP block's input; tap its layers' streams
-        // when a drafter reads them.
+        // when a drafter reads them, and let `DraftShape::fits` take Qwen 4 then.
         if taps.is_some_and(|t| !t.layers.is_empty()) && self.q4.is_some() {
             return Err(KError::Unsupported);
         }

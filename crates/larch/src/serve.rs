@@ -262,8 +262,9 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
     // seats against 79.1 at four. `--seats` serves a chat that wants its tokens faster. Without a
     // seat count the knob's default 16 gave 4 chats 8 state slots and 2 draft seats (9 Dec:
     // 99.7-101.6 tok/s against 110.7-110.9 at four seats). Qwen 4 sets no seat count with or
-    // without a drafter (serve_seats): its own MTP block or a drafter file guesses for one chat
-    // where the automatic plan keeps it, and a second chat switches that off for 16 state slots.
+    // without a drafter (serve_seats): its own MTP block guesses for one chat where the automatic
+    // plan keeps it (no drafter file fits Qwen 4: `larch_model::DraftShape::fits`), and a second
+    // chat switches that off for 16 state slots.
     // LARCH_SERVE_SEATS=0 keeps the knob's default.
     // ponytail: eight is one 24 GB Mac's measurement (q36, 16 conversations); revisit when a 16 GB
     // or 64 GB Mac shows another count winning there.
