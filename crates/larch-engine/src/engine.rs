@@ -5068,7 +5068,10 @@ impl Engine {
             };
             touch_mark("cut", &mut state);
             let t1 = Instant::now();
-            if self.saves.on {
+            // A turn that ended in this step parked here: the next step's complete forgets which
+            // turn parked ([`Scheduler::keep_cut`]) before a queued copy would land, so its cut
+            // is copied now. A running turn is still a request when the copy lands.
+            if self.saves.on && self.sched.req(id).is_some() {
                 match (self.saves).queue(&**model, &self.s, slot, state, SaveTo::Cut(id, n))? {
                     None => {
                         save_mark("cut_queued", t0, t1);
@@ -15652,6 +15655,50 @@ mod tests {
                     "{slots} slots: {queued:?} vs {waiting:?}"
                 );
             }
+        }
+
+        /// A turn that ends in its last prompt step (one token asked) saves its cut as a row of
+        /// that chunk while another session's turn keeps running: with saves queued on the device
+        /// (LARCH_STATE_ASYNC_SAVE=1) the cut still reaches the parked turn, so the session's next
+        /// turn reads as much from cache as with waiting saves. Queued, the copy landed after the
+        /// next step had forgotten which turn parked, and the next turn read its history again.
+        #[test]
+        fn a_last_step_cut_beside_a_running_turn_lands_with_queued_saves() {
+            let turn = |session: u64, prompt: Vec<u32>, max_tokens| Request {
+                session,
+                keep_kv: true,
+                history_end: prompt.len() as u32 - 3,
+                ..Request::new(prompt, max_tokens)
+            };
+            let run = |queued: bool| {
+                let (mut e, h) =
+                    engine(Arch::Qwen35, 0, Box::<SuffixDrafter>::default(), 64, false);
+                e.cfg.values[knob_id::MAX_BATCH_SEQS as usize] = 2.0;
+                e.sched.set_state_slots(3);
+                e.sched.row_snapshots = true;
+                e.sched.cut_room_parked = true;
+                e.saves.on = queued;
+                let first: Vec<u32> = (1..=40).collect();
+                let other: Vec<u32> = (61..=100).collect();
+                let queued_behind: Vec<u32> = (121..=160).collect();
+                // A third session's turn queued behind the two: the first turn's snapshot may
+                // find no slot by its history end, so it saves its own cut there.
+                let hs = [
+                    h.submit(turn(7, first.clone(), 1)).unwrap(),
+                    h.submit(turn(8, other, 12)).unwrap(),
+                    h.submit(turn(9, queued_behind, 4)).unwrap(),
+                ];
+                let mut outs: Vec<_> = (drive(&mut e, &hs).into_iter())
+                    .map(|o| (o.ids, o.usage.cached_tokens))
+                    .collect();
+                let next = [&first[..first.len() - 3], &[50, 51, 52, 53, 54][..]].concat();
+                let again = drive(&mut e, &[h.submit(turn(7, next, 4)).unwrap()]).remove(0);
+                outs.push((again.ids, again.usage.cached_tokens));
+                outs
+            };
+            let waiting = run(false);
+            assert!(waiting[3].1 > 0, "the next turn resumes: {waiting:?}");
+            assert_eq!(run(true), waiting);
         }
 
         /// A pinned document past the ring answers as cold while pinned, and after its release
