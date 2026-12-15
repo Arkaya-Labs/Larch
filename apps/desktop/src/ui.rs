@@ -387,6 +387,20 @@ impl Thread {
         }
     }
 
+    /// What the side panel's "This reply" shows: while a reply is written, the speed now
+    /// (`now_tok_s`, the engine's latest sample); once it ends, its own numbers. `stats` keeps
+    /// the last reply's numbers until the next one ends, so they showed through every later
+    /// reply's whole run and its speed never moved.
+    fn reply_stats(&self, now_tok_s: f64) -> Option<Stats> {
+        match self.live {
+            true => Some(Stats {
+                tok_s: now_tok_s,
+                ..Default::default()
+            }),
+            false => self.stats,
+        }
+    }
+
     /// Where the live reply starts: the item after the user's last message.
     fn reply(&self) -> usize {
         (self.items.iter())
@@ -7396,12 +7410,7 @@ impl Ecl {
         // Beside this panel the chat shows the reply without its sources list, so its blocks are
         // counted the same way.
         let heads = logic::heading_blocks(&logic::without_sources(text), &a.sections);
-        let stats = t.stats.or_else(|| {
-            t.live.then(|| Stats {
-                tok_s: self.last.as_ref().map_or(0., |s| s.tok_s),
-                ..Default::default()
-            })
-        });
+        let stats = t.reply_stats(self.last.as_ref().map_or(0., |s| s.tok_s));
         let mem: Vec<&Fact> = self.facts.iter().take(3).collect();
         let th2 = *th;
         // Sources and sections stay links: a drag across one would open it on release.
@@ -8004,6 +8013,29 @@ type MenuAct = dyn Fn(&mut Ecl, &mut Window, &mut Context<Ecl>);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A chat's next reply shows the speed it is written at, not the last reply's numbers, and its
+    /// own numbers once it ends.
+    #[test]
+    fn a_reply_being_written_shows_the_speed_now() {
+        let mut t = Thread::new("Chat");
+        assert!(t.reply_stats(12.).is_none());
+        t.stats = Some(Stats {
+            tok_s: 40.,
+            ttft_ms: 900.,
+            reused: 0.5,
+        });
+        t.live = true;
+        let now = t
+            .reply_stats(12.)
+            .expect("a reply being written shows its speed");
+        assert_eq!((now.tok_s, now.ttft_ms), (12., 0.));
+        t.live = false;
+        let ended = t
+            .reply_stats(12.)
+            .expect("an ended reply shows its numbers");
+        assert_eq!((ended.tok_s, ended.ttft_ms), (40., 900.));
+    }
 
     /// The tree leads the reply's helpers while any still runs, even once text follows them.
     #[test]
