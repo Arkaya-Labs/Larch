@@ -391,7 +391,8 @@ pub enum DownloadError {
     Cancelled,
     /// The verified partial could not be renamed into place.
     Save(io::Error),
-    /// The disk holding the download has `free` bytes, fewer than the `need` still to fetch.
+    /// The disk holding the download has `free` bytes, fewer than the `need` still to fetch, or
+    /// it filled up while writing.
     NoSpace { need: u64, free: u64 },
 }
 
@@ -409,9 +410,8 @@ impl fmt::Display for DownloadError {
             Self::Save(e) => write!(f, "cannot save verified download: {e}"),
             Self::NoSpace { need, free } => write!(
                 f,
-                "not enough disk space: {:.1} GB more is needed and {:.1} GB is free",
-                *need as f64 / 1e9,
-                *free as f64 / 1e9
+                "not enough disk space: free {} more and try again to resume",
+                shortfall(*need, *free)
             ),
         }
     }
@@ -681,13 +681,43 @@ pub fn download_parallel(
     };
     let present = fs::metadata(part_path(dest)).map_or(0, |m| m.len());
     // Before a byte is fetched: a model's many GB would otherwise fail near the end of a long wait.
-    // A disk whose space cannot be read is not refused.
-    if let Some(free) = (dest.parent()).and_then(|d| fs2::available_space(d).ok())
+    // A disk whose space cannot be read is not refused. A caller downloading several files checks
+    // their sum first; this is the backstop for each.
+    let room = || dest.parent().and_then(free_space);
+    if let Some(free) = room()
         && let Some(need) = space_needed(present, size, free)
     {
         return Err(NoSpace { need, free });
     }
     let left = size.saturating_sub(if present > size { 0 } else { present });
+    // A disk that fills up while writing (another download, or space the check could not see)
+    // says so in the same words, with what was still to fetch.
+    let full = |e: DownloadError| match e {
+        Write(e) if e.kind() == io::ErrorKind::StorageFull => {
+            let have = fs::metadata(part_path(dest)).map_or(0, |m| m.len());
+            NoSpace {
+                need: size.saturating_sub(have),
+                free: room().unwrap_or(0),
+            }
+        }
+        e => e,
+    };
+    download_parallel_in(dest, expected, size, &request, &mut progress, one, left).map_err(full)
+}
+
+/// [`download_parallel`] past its space check: `left` bytes are still to fetch.
+fn download_parallel_in(
+    dest: &Path,
+    expected: Option<&str>,
+    size: u64,
+    request: &(
+         impl Fn(u64, Option<u64>, Option<&str>) -> Result<ureq::Response, Box<ureq::Error>> + Sync
+     ),
+    mut progress: &mut dyn FnMut(u64, u64) -> bool,
+    one: impl Fn(&mut dyn FnMut(u64, u64) -> bool) -> Result<String, DownloadError>,
+    left: u64,
+) -> Result<String, DownloadError> {
+    use DownloadError::*;
     let _awake = Awake::new();
     if left < 2 * PIECE {
         return one(&mut progress);
@@ -940,6 +970,28 @@ fn retrying<T>(
             got => return got,
         }
     }
+}
+
+/// Bytes free for a download into `dir`, or into the nearest folder above it that exists. None
+/// when it cannot be read, and on macOS: APFS's free count there leaves out purgeable space
+/// (local snapshots, cached iCloud files) that Finder counts and macOS frees as the disk fills,
+/// so a check against it would refuse downloads that fit. A full disk there is caught as it fills.
+// ponytail: NSURLVolumeAvailableCapacityForImportantUsageKey would count it, behind an Objective-C
+// call; worth it if Mac users report a full disk caught late.
+pub fn free_space(dir: &Path) -> Option<u64> {
+    if cfg!(target_os = "macos") {
+        return None;
+    }
+    let dir = dir.ancestors().find(|d| d.is_dir())?;
+    fs2::available_space(dir).ok()
+}
+
+/// "N GB": what to free so `need` bytes fit in `free`, at least 0.1 GB.
+fn shortfall(need: u64, free: u64) -> String {
+    format!(
+        "{:.1} GB",
+        (need.saturating_sub(free) as f64 / 1e9).max(0.1)
+    )
 }
 
 /// The bytes a download of `size` lacks room for in `free`, or None when it fits: what is still to
