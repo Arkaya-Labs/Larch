@@ -146,16 +146,6 @@ const NO_MODEL: &str = "Load a model first.";
 /// `NO_MODEL` while one loads: a message sent then was told to load the model just loaded.
 const LOADING: &str = "The model is still loading. Try again once it is ready.";
 const PARKED: &str = "Approve or discard this chat's code packet first.";
-/// Why images cannot go to the loaded model: its projector failed to load (`why`), or it has none
-/// (the agent's own answer to an image on a text-only model).
-fn no_vision(why: Option<&str>) -> String {
-    match why {
-        Some(why) => {
-            format!("This model's vision projector did not load ({why}), so it can't see images.")
-        }
-        None => larch_agent::NO_VISION.into(),
-    }
-}
 /// The window a load asks for. Set in settings.json (`set`), that one, which then stays what it is.
 /// Else the largest the memory holds, up to the model's own (as `larch serve`'s): the weights are
 /// placed for the default context, and the load grows it with what is left. Helpers still run
@@ -444,7 +434,7 @@ struct Loaded {
     prefix_cache: bool,
     /// A vision projector beside the model loaded with it (`mmproj_beside`): chats take images.
     vision: bool,
-    /// Why the projector beside the model did not load, when one is there and did not.
+    /// The message shown when this architecture or projector prevents image uploads.
     vision_error: Option<String>,
     /// Encodes attached images ahead of their turn, with a vision model.
     prepare: Option<Preparer>,
@@ -1094,7 +1084,10 @@ impl App {
     fn model_entry(&self, path: PathBuf) -> Option<ModelEntry> {
         let (file, g) = ModelFile::open(&path).ok()?;
         let size_bytes = file.len();
-        let text = |key: &str| g.get(key).and_then(Value::as_str).map(str::to_owned);
+        let arch = g
+            .get("general.architecture")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         let supported = runnable(&g);
         let fit = match supported
             .then(|| fit_estimate(&LoadOptions::new(path.clone(), self.inner.device)))
@@ -1111,13 +1104,8 @@ impl App {
         };
         let quant = quant_label(&g, &g.tensors);
         Some(ModelEntry {
-            name: text("general.name").unwrap_or_else(|| {
-                path.file_stem()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into()
-            }),
-            arch: text("general.architecture").unwrap_or_default(),
+            name: model_display_name(&g, &path),
+            arch: arch.into(),
             path: path.to_string_lossy().into(),
             quant,
             size_bytes,
@@ -1125,7 +1113,8 @@ impl App {
             fit,
             source: String::new(),
             library: String::new(),
-            vision: mmproj_beside(&path).is_some()
+            vision: architecture_supports_images(arch)
+                && mmproj_beside(&path).is_some()
                 && !(self.inner.projector_errors.lock())
                     .unwrap_or_else(PoisonError::into_inner)
                     .contains_key(path.to_string_lossy().as_ref()),
@@ -1169,7 +1158,7 @@ impl App {
         };
         let emit = &self.inner.emit;
         emit(Event::Health(Health::Loading));
-        let (arch, xml_body) = gguf_tools(Path::new(path));
+        let (arch, xml_body, mut vision_error) = gguf_chat_info(Path::new(path));
         let mut opts = LoadOptions::new(path.into(), self.inner.device);
         // LoadOptions::new has read the variable already, and an unparsable one as 0.
         if !std::env::var("LARCH_PREFIX_CACHE_BLOCKS").is_ok_and(|v| v.parse::<usize>().is_ok()) {
@@ -1186,20 +1175,23 @@ impl App {
         // leaves the model to load alone, as it did before projectors were looked for, and the app
         // says why (`AppState::vision_error`).
         let plain = opts.clone();
-        opts.mmproj = mmproj_beside(Path::new(path));
+        if vision_error.is_none() {
+            opts.mmproj = mmproj_beside(Path::new(path));
+        }
         let with_mmproj = opts.mmproj.is_some();
         let mut loaded = larch_agent::load_fitting(opts, Larch::load).map(|(larch, _)| larch);
-        let mut vision_error = None;
         if with_mmproj && let Err(e) = &loaded {
-            vision_error = Some(e.to_string());
+            vision_error = Some(format!(
+                "This model's vision projector did not load ({e}), so it can't see images."
+            ));
             loaded = larch_agent::load_fitting(plain, Larch::load).map(|(larch, _)| larch);
         }
         {
             let mut failed =
                 (self.inner.projector_errors.lock()).unwrap_or_else(PoisonError::into_inner);
             match &vision_error {
-                Some(e) => failed.insert(path.into(), e.clone()),
-                None => failed.remove(path),
+                Some(e) if with_mmproj => failed.insert(path.into(), e.clone()),
+                _ => failed.remove(path),
             };
         }
         let mut st = self.inner.lock();
@@ -1764,7 +1756,7 @@ impl App {
         let st = self.inner.lock();
         if !st.model.as_ref().is_some_and(|m| m.vision) {
             let why = st.model.as_ref().and_then(|m| m.vision_error.as_deref());
-            return Err(no_vision(why));
+            return Err(why.unwrap_or(larch_agent::NO_VISION).into());
         }
         let (images, taken): (Vec<_>, Vec<_>) = (refs.iter())
             .map(|r| {
@@ -3892,9 +3884,30 @@ fn main_quant<'a>(tensors: impl IntoIterator<Item = &'a TensorInfo>) -> String {
         .map_or_else(String::new, |d| format!("{d:?}"))
 }
 
-/// GGUF `general.architecture`, empty when the header cannot be read (the load then says why), and
-/// whether the chat template asks for the XML tool-call body, as `larch-agent code` reads them.
-fn gguf_tools(path: &Path) -> (String, bool) {
+/// The name shown in the model picker and in messages about the model.
+fn model_display_name(g: &Gguf, path: &Path) -> String {
+    g.get("general.name")
+        .and_then(Value::as_str)
+        .map_or_else(
+            || {
+                path.file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            },
+            str::to_owned,
+        )
+}
+
+/// Qwen 4 has no image projector in Larch. Revisit this once its image encoder and model path
+/// are supported together. Other architectures still require a projector that loads.
+fn architecture_supports_images(arch: &str) -> bool {
+    arch != "qwen4exp"
+}
+
+/// GGUF architecture, XML tool-call format, and any architecture-specific image refusal.
+/// The load reports the error if the header cannot be read.
+fn gguf_chat_info(path: &Path) -> (String, bool, Option<String>) {
     let read = || {
         let file = File::open(path).ok()?;
         let len = file.metadata().ok()?.len();
@@ -3904,6 +3917,12 @@ fn gguf_tools(path: &Path) -> (String, bool) {
         Some((
             arch.to_owned(),
             template.is_some_and(larch::toolcall::xml_body),
+            (!architecture_supports_images(arch)).then(|| {
+                format!(
+                    "{} doesn't support image uploads yet",
+                    model_display_name(&g, path)
+                )
+            }),
         ))
     };
     read().unwrap_or_default()

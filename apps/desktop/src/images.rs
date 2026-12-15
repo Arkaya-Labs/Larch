@@ -36,15 +36,10 @@ pub fn sniff(b: &[u8]) -> Option<ImageFormat> {
 }
 
 /// Why an image of `size` bytes cannot join a message that has `count` already, or None when it
-/// can. `vision` is whether the loaded model reads images; `why`, why its projector did not load.
+/// can. `vision` is whether the loaded model reads images, and `why` is its refusal message.
 pub fn refusal(count: usize, size: usize, vision: bool, why: Option<&str>) -> Option<String> {
     if !vision {
-        return Some(match why {
-            Some(why) => format!(
-                "This model's vision projector did not load ({why}), so it can't see images."
-            ),
-            None => NO_VISION.into(),
-        });
+        return Some(why.unwrap_or(NO_VISION).into());
     }
     if count >= MAX_IMAGES {
         return Some(format!("A message can carry at most {MAX_IMAGES} images."));
@@ -226,9 +221,9 @@ mod tests {
     }
 
     #[test]
-    fn a_projector_that_did_not_load_says_why() {
-        let why = refusal(0, 10, false, Some("out of memory")).unwrap();
-        assert!(why.contains("did not load (out of memory)"), "{why}");
+    fn the_loaded_models_refusal_is_shown_verbatim() {
+        let why = "Tiny Qwen 4 doesn't support image uploads yet";
+        assert_eq!(refusal(0, 10, false, Some(why)).as_deref(), Some(why));
         assert_eq!(refusal(0, 10, false, None).as_deref(), Some(NO_VISION));
     }
 

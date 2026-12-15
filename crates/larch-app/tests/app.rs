@@ -67,8 +67,11 @@ fn tiny_gguf(arch: &str) -> Vec<u8> {
 
 /// [`tiny_gguf`] with its training context set to `ctx`.
 fn tiny_gguf_ctx(arch: &str, ctx: Option<u32>) -> Vec<u8> {
-    let bytes = tiny::gguf(Arch::Llama, 3);
-    let g = Gguf::parse(&bytes).unwrap();
+    with_chat_metadata(&tiny::gguf(Arch::Llama, 3), arch, ctx, None)
+}
+
+fn with_chat_metadata(bytes: &[u8], arch: &str, ctx: Option<u32>, name: Option<&str>) -> Vec<u8> {
+    let g = Gguf::parse(bytes).unwrap();
     let tensors: Vec<_> = g
         .tensors
         .iter()
@@ -81,8 +84,13 @@ fn tiny_gguf_ctx(arch: &str, ctx: Option<u32>) -> Vec<u8> {
     let mut kv: Vec<_> = g.kv.into_iter().collect();
     kv.retain(|(k, _)| k != "general.architecture");
     if let Some(ctx) = ctx {
-        kv.retain(|(k, _)| k != "llama.context_length");
-        kv.push(("llama.context_length".into(), Value::U32(ctx)));
+        let key = format!("{arch}.context_length");
+        kv.retain(|(k, _)| k != &key);
+        kv.push((key, Value::U32(ctx)));
+    }
+    if let Some(name) = name {
+        kv.retain(|(k, _)| k != "general.name");
+        kv.push(("general.name".into(), Value::Str(name.into())));
     }
     let tokens = (0..256).map(|b| Value::Str(format!("<0x{b:02X}>")));
     kv.extend([
@@ -837,7 +845,10 @@ fn a_projector_that_does_not_load_says_why() {
     let state = app.app_state();
     assert!(!state.vision);
     let why = state.vision_error.expect("the reason");
-    assert!(!why.is_empty());
+    assert!(
+        why.starts_with("This model's vision projector did not load ("),
+        "{why}"
+    );
     assert!(!listed(&app));
     let png = fs::read(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../larch-model/tests/data/vision/palette.png"),
@@ -852,7 +863,53 @@ fn a_projector_that_does_not_load_says_why() {
         Some(Intent::Chat),
         &[info.reference],
     );
-    assert!(refused.unwrap_err().contains(&why));
+    assert_eq!(refused.unwrap_err(), why);
+}
+
+#[test]
+fn qwen4_lists_and_loads_without_images_even_with_a_nearby_projector() {
+    let dir = Temp::new();
+    let app = App::new(dir.0.clone(), CPU, |_| {}).unwrap();
+    app.set_model_dirs(Vec::new());
+    let models = dir.0.join("models");
+    let model = models.join("tiny-qwen4.gguf");
+    let bytes = with_chat_metadata(
+        &tiny::gguf(Arch::Qwen4, 3),
+        "qwen4exp",
+        Some(16384),
+        Some("Tiny Qwen 4"),
+    );
+    fs::write(&model, bytes).unwrap();
+    fs::write(
+        models.join("mmproj-F16.gguf"),
+        tiny::Projector::inkling(32, 1).gguf(),
+    )
+    .unwrap();
+
+    let listed = app.list_models().unwrap();
+    assert_eq!(listed[0].name, "Tiny Qwen 4");
+    assert!(!listed[0].vision);
+    app.load_model(model.to_str().unwrap()).unwrap();
+    let state = app.app_state();
+    let message = "Tiny Qwen 4 doesn't support image uploads yet";
+    assert_eq!(state.health, Health::Ready);
+    assert!(!state.vision);
+    assert_eq!(state.vision_error.as_deref(), Some(message));
+
+    let png = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../larch-model/tests/data/vision/palette.png"),
+    )
+    .unwrap();
+    let info = app.image_add(&png).unwrap();
+    let id = app.new_chat(None).unwrap();
+    let refused = app.agent_send(
+        &id,
+        "what is this?",
+        None,
+        Some(Intent::Chat),
+        &[info.reference],
+    );
+    assert_eq!(refused.unwrap_err(), message);
 }
 
 /// A chat with a project folder works in it: the agent's file tools start there and its system
