@@ -1059,10 +1059,11 @@ impl Req {
             && (self.images.iter()).all(|i| (i.at + i.rows) as usize <= self.seq.n_kv)
     }
 
-    /// Whether it may guess: it samples its own tokens (no grammar, scores, teacher forcing or
-    /// taps), more than one.
+    /// Whether it may guess: it samples its own tokens (no scores, teacher forcing or taps, and no
+    /// grammar but a triggered one, which guesses in its free text only: [`Scheduler::barred`]),
+    /// more than one.
     pub(crate) fn may_draft(&self) -> bool {
-        self.grammar.is_none()
+        self.grammar.as_ref().is_none_or(Live::triggered)
             && self.score_ids.is_empty()
             && self.forced.is_empty()
             && !self.observe
@@ -4377,8 +4378,10 @@ impl Scheduler {
     /// The most guesses decoding request `id` may check within `room`, or why it checks none:
     /// past `max_tokens` (a round emits one token more than it guesses), on a prompt's or a
     /// recomputed token (the counters and the prefix publish read a decode row), for a request
-    /// whose rows are its own (grammar, scores, teacher forcing), or while its hit rate keeps it
-    /// off (a step it sits out counts toward its backoff).
+    /// whose rows are its own (grammar, scores, teacher forcing) or whose triggered grammar picks
+    /// its next token (from the trigger to the pattern's end: the pattern's gathered logits are
+    /// one row's), or while its hit rate keeps it off (a step it sits out counts toward its
+    /// backoff).
     fn barred(&mut self, id: u64, room: usize, plan: &StepPlan) -> Result<usize, Unguessed> {
         let r = self.reqs.get_mut(&id).expect("request");
         let left = r.max_tokens.saturating_sub(r.generated + 1) as usize;
@@ -4396,6 +4399,8 @@ impl Scheduler {
                 true => Unguessed::Grammar,
                 false => Unguessed::Own,
             })
+        } else if r.grammar.as_ref().is_some_and(Live::constrained) {
+            Err(Unguessed::Grammar)
         } else if !r.hits.may_guess() && forced_guesses() == 0 && !draft_always() {
             Err(Unguessed::Backoff)
         } else {

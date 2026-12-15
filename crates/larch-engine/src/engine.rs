@@ -7888,8 +7888,9 @@ impl Engine {
                 r.next_obs = l.pos + 1;
             }
             // A check's rows are its sequence's, in order: row j checks guess j, and the first row
-            // that does not keep its guess (or keeps a stop token) emits the sequence's last token
-            // this step. Grammar sequences never guess.
+            // that does not keep its guess (or keeps a stop token, or arms its grammar) emits the
+            // sequence's last token this step. A grammar sequence guesses only in a triggered
+            // grammar's free text (`Req::may_draft`).
             // A tree's check samples the rows its walk reaches: row 0, then the child of each
             // sampled row whose guess it keeps.
             let tree_row = (!r.tree.is_empty()).then(|| l.pos - r.seq.n_kv);
@@ -7948,15 +7949,20 @@ impl Engine {
                     g.advance(t.id, &r.stop_tokens);
                 }
                 let stops = !r.ignore_eos && r.stop_tokens.contains(&t.id);
+                // The token that completes a triggered grammar's trigger arms its pattern, which
+                // picks the next token from logits this step gathered for none of the later
+                // rows: the check keeps no row past this one, as where it misses.
+                let armed = r.grammar.as_ref().is_some_and(|g| g.constrained());
                 if let Some(row) = tree_row {
                     let n_kv = r.seq.n_kv;
                     let child = (row + 1..=r.guesses)
+                        .filter(|_| !armed)
                         .find(|&c| r.tree[c - 1] as usize == row && r.seq.tokens[n_kv + c] == t.id);
                     r.path.extend(child.map(|c| c as u32));
                     if child.is_none() || stops {
                         stopped = Some(l.id);
                     }
-                } else if r.guesses > 0 && (guess != Some(t.id) || stops) {
+                } else if r.guesses > 0 && (guess != Some(t.id) || stops || armed) {
                     stopped = Some(l.id);
                 }
                 sampled.push((l.id, t));
@@ -16885,6 +16891,119 @@ mod tests {
                 let (out, t) = go(dflash2);
                 same(&out, &plain);
                 assert!(t.tree_rounds > 0, "{arch:?}: {t:?}");
+            }
+        }
+
+        /// A triggered grammar, as an agent turn's tool calls (`Mode::Auto`), guesses in its free
+        /// text: a check ends at the token that completes the trigger, the pattern picks every
+        /// token from there to its end, and guesses come back once it re-arms. Greedy and keyed
+        /// sampled, chains (right guesses, and wrong ones), trees, and the model's own MTP block,
+        /// whose context keeps every committed position, the pattern's too: the output is that of
+        /// no guesses, and guesses are kept.
+        #[test]
+        fn a_triggered_grammar_guesses_in_its_free_text() {
+            use crate::grammar::{Compiled, Constraint};
+            /// Its output, guesses kept and check rounds, checks that could be trees from the
+            /// queue on (which keys a sampled request's noise, `Req::keyed`).
+            fn go(
+                (mut e, h): (Engine, EngineHandle),
+                trees: bool,
+                reqs: &[Request],
+            ) -> (Vec<Out>, u64, u64) {
+                (e.sched.trees, e.sched.tree_min) = (trees, 7);
+                let hs: Vec<_> = reqs.iter().map(|r| h.submit(r.clone()).unwrap()).collect();
+                let out = drive(&mut e, &hs);
+                (out, e.sched.tot.guesses_kept, e.sched.tot.guess_rounds)
+            }
+            // Token t reads as letter t mod 26, so any token can be a one-byte trigger.
+            let letter = |t: u32| b'a' + (t % 26) as u8;
+            let vocab: Arc<[Vec<u8>]> = (0..tiny::VOCAB).map(|t| vec![letter(t)]).collect();
+            let pattern = Arc::new(Compiled::new("[a-c]{3}", vocab).unwrap());
+            for (arch, seed) in [(Arch::Llama, 0), (Arch::Qwen35, 2), (Arch::Qwen4, 1)] {
+                for keyed in [false, true] {
+                    let free: Vec<Request> = (prompts(seed).into_iter().take(3).enumerate())
+                        .map(|(i, mut r)| {
+                            r.stop_tokens = vec![tiny::VOCAB - 1];
+                            if keyed {
+                                r.sampling = SamplingParams {
+                                    temperature: 0.7,
+                                    top_p: 0.95,
+                                    top_k: 40,
+                                    repeat_penalty: 1.0,
+                                    seed: Some(i as u64),
+                                };
+                            }
+                            r
+                        })
+                        .collect();
+                    let plain = |reqs: &[Request]| {
+                        let e = engine(arch, 0, Box::new(PromptLookup), 0, false);
+                        go(e, keyed, reqs).0
+                    };
+                    // Each one's trigger: the letters of its free text's fourth and fifth
+                    // tokens, so the pattern runs inside its output, after text to guess.
+                    let reqs: Vec<Request> = (free.iter().zip(plain(&free)))
+                        .map(|(r, o)| {
+                            assert!(o.ids.len() > 7, "{arch:?}: {o:?}");
+                            let t = [letter(o.ids[3]), letter(o.ids[4])];
+                            let grammar = Constraint {
+                                trigger: Some(String::from_utf8(t.to_vec()).unwrap()),
+                                compiled: Arc::clone(&pattern),
+                                replay: Vec::new(),
+                            };
+                            Request {
+                                grammar: Some(grammar),
+                                ..r.clone()
+                            }
+                        })
+                        .collect();
+                    let plain = plain(&reqs);
+                    for (r, o) in reqs.iter().zip(&plain) {
+                        let trigger = r.grammar.as_ref().and_then(|g| g.trigger.as_ref());
+                        let trigger = trigger.unwrap().as_bytes();
+                        let at = (o.ids.windows(2).map(|w| [letter(w[0]), letter(w[1])]))
+                            .position(|w| w == trigger)
+                            .unwrap();
+                        let picked = o.ids.get(at + 2..at + 5).expect("the pattern's tokens");
+                        assert!(
+                            picked.iter().all(|&t| (b'a'..=b'c').contains(&letter(t))),
+                            "{arch:?}: {o:?}"
+                        );
+                    }
+                    let refs = refs(&reqs, &plain);
+                    let drafters: [Box<dyn Drafter + Send>; 2] = [
+                        Box::new(Right(refs.clone())),
+                        Box::new(Oracle(refs.clone(), seed)),
+                    ];
+                    for d in drafters {
+                        let (out, kept, _) = go(engine(arch, 8, d, 0, false), keyed, &reqs);
+                        same(&out, &plain);
+                        assert!(kept > 0, "{arch:?} keyed {keyed}");
+                    }
+                    // Qwen 4's tiny model takes no tree checks: its own MTP block instead.
+                    if !matches!(arch, Arch::Qwen4) {
+                        let trees = engine(arch, 7, Box::new(TreeOracle(refs)), 0, false);
+                        let (out, kept, _) = go(trees, true, &reqs);
+                        same(&out, &plain);
+                        assert!(kept > 0, "{arch:?} keyed {keyed}");
+                        continue;
+                    }
+                    let draft = Some(Drafted::Mtp(4));
+                    let mtp = engine_with(arch, 0, Box::new(PromptLookup), 0, false, draft);
+                    // The tiny block's guesses are seldom right: its checks run.
+                    let (out, _, rounds) = go(mtp, keyed, &reqs);
+                    same(&out, &plain);
+                    assert!(rounds > 0, "{arch:?} keyed {keyed}");
+                    let (mut e, h) = engine_with(arch, 0, Box::new(PromptLookup), 0, false, draft);
+                    let _hs: Vec<_> = reqs.iter().map(|r| h.submit(r.clone()).unwrap()).collect();
+                    loop {
+                        assert!(e.turn().unwrap());
+                        no_drift(&e);
+                        if e.sched.is_idle() {
+                            break;
+                        }
+                    }
+                }
             }
         }
 
