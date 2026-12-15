@@ -10,8 +10,8 @@
 //!   one-column gate.
 
 use super::*;
-use crate::StateBatch;
 use crate::gguf::Value;
+use crate::{Grown, StateBatch};
 use larch_kernels::{GdnState, Link};
 
 /// A loader lookup: a tensor by name and shape.
@@ -726,8 +726,8 @@ impl Transformer {
 
     /// The device bytes [`Model::alloc_checks`] adds to a load of `g` for `spares` spares (at most
     /// [`Transformer::CHECK_SLOTS`]) and its check steps' record; 0 for any other arch or no spare.
-    /// Where the load's checks `fold` ([`crate::checks_fold`]) a model without Qwen 4's n-gram conv
-    /// takes no spare, only the record (8 spares are ~563 MB on the 35B hybrid MoE).
+    /// Where the load's checks `fold` ([`crate::checks_fold`]) it takes no spare, only the record
+    /// (8 spares are ~563 MB on the 35B hybrid MoE; on Qwen 4 (m18) a spare is ~64.5 MB).
     pub fn check_bytes(
         g: &Gguf,
         c: &ModelConfig,
@@ -741,14 +741,24 @@ impl Transformer {
         if spares == 0 {
             return Ok(0);
         }
+        if fold {
+            // The record alone, as `alloc_slots` makes it: two halves where folds run late (unless
+            // `LARCH_LATE_FOLD=0`; where the backend has the fold ops: counted either way), and
+            // Qwen 4's n-gram conv inputs past the layers'.
+            let rows = if super::late_folds() {
+                2 * REPLAY_ROWS
+            } else {
+                REPLAY_ROWS
+            };
+            return Ok(match qwen4::Qwen4::check_bytes(g, c, 0, rows as u64)? {
+                0 => Replay::bytes(&h, rows),
+                inputs => Replay::ple_at(&h, rows).saturating_add(inputs),
+            });
+        }
         let (conv, ssm) = h.slot_bytes();
         // Qwen 4's n-gram conv: its spares' history, and its inputs in the record past the layers'.
         let ple = qwen4::Qwen4::check_bytes(g, c, spares, REPLAY_ROWS as u64)?;
         let record = match ple {
-            // Late folds record their steps in two halves (unless `LARCH_LATE_FOLD=0`; where the
-            // backend has the fold ops: counted either way).
-            0 if fold && super::late_folds() => return Ok(Replay::bytes(&h, 2 * REPLAY_ROWS)),
-            0 if fold => return Ok(Replay::bytes(&h, REPLAY_ROWS)),
             0 => Replay::bytes(&h, REPLAY_ROWS),
             _ => Replay::ple_at(&h, REPLAY_ROWS),
         };
@@ -837,8 +847,8 @@ impl Transformer {
 
     /// [`Model::alloc_checks`]: the state again, zeroed, with its checks' record and `spares`
     /// spares, at most [`Transformer::CHECK_SLOTS`] (none for 0 spares). Where checks fold
-    /// ([`States::fold`]: the backend has the tree ops, the model has no Qwen 4 n-gram conv and
-    /// [`Transformer::set_check_fold`] left folding on) it takes no spare.
+    /// ([`States::fold`]: the backend has the tree ops and [`Transformer::set_check_fold`] left
+    /// folding on) it takes no spare, as [`Transformer::check_bytes`] prices it.
     pub(super) fn alloc_check_slots(&mut self, s: &Stream, spares: u32) -> Result<(), LoadError> {
         let Some(slots) = self.states.as_ref().map(States::slots) else {
             return Ok(());
@@ -1016,8 +1026,10 @@ impl Transformer {
     /// while its buffers go back first, so `room` pays only for the slots the grow adds: on the
     /// 24 GB M5 the KV pool left Qwen 4 (m18) about a slot's room short of a 6th beside its 5, so
     /// a grow to 8 never came and 8 chats decoded 5 a step (13 Dec). `InvalidArg` while a check is
-    /// begun.
-    pub(super) fn grow_slots(&mut self, s: &Stream, want: u32, room: u64) -> Result<u32, KError> {
+    /// begun. A grow through the host that finds no memory for the new state puts the old one back
+    /// in new buffers ([`Grown::Moved`]); one that cannot even do that has lost every slot's state,
+    /// holds none and fails.
+    pub(super) fn grow_slots(&mut self, s: &Stream, want: u32, room: u64) -> Result<Grown, KError> {
         self.settle(s)?;
         let pc = self.ple_slot_bytes();
         let via = self.grow_via_host;
@@ -1038,7 +1050,7 @@ impl Transformer {
         };
         let slots = beside.max(moved) as u32;
         if slots <= st.slots {
-            return Ok(st.slots);
+            return Ok(Grown::Kept(st.slots));
         }
         let (old, grow) = (st.slots, slots - st.slots);
         let (was, phys) = (st.phys, st.phys + grow);
@@ -1060,12 +1072,15 @@ impl Transformer {
                         s.download(b, 0, keep)?;
                     }
                 }
-                let stand = [
-                    Buffer::alloc(dev, 1)?,
-                    Buffer::alloc(dev, 1)?,
-                    Buffer::alloc(dev, 1)?,
-                ];
-                let [c, m, p] = stand;
+                let stand = (|| {
+                    let one = || Buffer::alloc(dev, 1);
+                    Ok::<_, KError>([one()?, one()?, one()?])
+                })();
+                let [c, m, p] = match stand {
+                    Ok(stand) => stand,
+                    Err(KError::Oom) => return Ok(Grown::Kept(old)),
+                    Err(e) => return Err(e),
+                };
                 st.links = None;
                 (st.conv, st.ssm) = (c, m);
                 if st.ple.is_some() {
@@ -1119,6 +1134,7 @@ impl Transformer {
         })();
         let ([conv_buf, ssm_buf], new_links, new_ple) = match (made, held) {
             (Ok(made), _) => made,
+            (Err(KError::Oom), None) => return Ok(Grown::Kept(old)),
             (Err(e), None) => return Err(e),
             // The old state goes back as it was; if even that finds no memory, the slots' state
             // is gone and the model holds none, so no step reads the stand-ins.
@@ -1143,7 +1159,10 @@ impl Transformer {
                 match back {
                     Ok(([c, m], links, ple)) => {
                         (st.conv, st.ssm, st.links, st.ple) = (c, m, links, ple);
-                        return Err(e);
+                        return match e {
+                            KError::Oom => Ok(Grown::Moved(old)),
+                            e => Err(e),
+                        };
                     }
                     Err(lost) => {
                         self.states = None;
@@ -1163,7 +1182,7 @@ impl Transformer {
         for slot in old..slots {
             self.zero_slot(s, slot)?;
         }
-        Ok(slots)
+        Ok(Grown::Moved(slots))
     }
 
     /// Whether [`Model::grow_state`] may move the old state through the host when the new one does
@@ -1923,9 +1942,12 @@ impl Transformer {
             return Err(KError::InvalidArg);
         }
         // A late-folding check step runs the folds of the sequences it checks again itself; a step
-        // with row snapshots and no check takes none (late_route) and routes unfolded.
+        // with row snapshots and no check takes none (late_route) and routes unfolded. Only its
+        // checks' part takes them: a prompt chunk's part reads no pending row, so the fold of a
+        // sequence whose next turn is a chunk here (its last check kept rows) runs before the step,
+        // as it would before a step of its own.
         let pending = match late {
-            true => self.late_route(s, &slots, rows)?,
+            true => self.late_route(s, &slots[..seqs], rows)?,
             false => Vec::new(),
         };
         let Some(st) = &mut self.states else {
@@ -1981,11 +2003,12 @@ impl Transformer {
         Ok(())
     }
 
-    /// A late-folding load's queued folds before a routed step of `slots` (`rows` rows): those of
-    /// the sequences it checks again, which its Gated DeltaNet layers run first
-    /// ([`Transformer::fold_route`]); the others run now, before the step writes the record. A step
-    /// that cannot take any (none of its checks has more than one row, it has more rows than a
-    /// record's half, or it is captured) runs them all now.
+    /// A late-folding load's queued folds before a routed step of `rows` rows whose checks' part
+    /// holds `slots` (a prompt chunk's sequence is not among them): those of the sequences it
+    /// checks again, which its Gated DeltaNet layers run first ([`Transformer::fold_route`]); the
+    /// others run now, before the step writes the record. A step that cannot take any (none of its
+    /// checks has more than one row, it has more rows than a record's half, or it is captured) runs
+    /// them all now.
     fn late_route(&self, s: &Stream, slots: &[i32], rows: i64) -> Result<Vec<Fold>, KError> {
         let st = self.states.as_ref().ok_or(KError::Unsupported)?;
         self.replay_rows(s, st.queued.take())?;

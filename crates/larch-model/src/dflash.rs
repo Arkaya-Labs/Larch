@@ -400,11 +400,13 @@ impl DraftShape {
     }
 
     /// Whether it drafts for a target of config `c`: the same width and vocabulary, and target
-    /// layers it has.
+    /// layers it has whose residuals the target's pass lends ([`crate::Model::forward_taps`]):
+    /// Qwen 4 taps only its final streams, its MTP block's input, and Inkling 2 none.
     pub fn fits(&self, c: &crate::ModelConfig) -> bool {
         self.d == i64::from(c.d_model)
             && self.vocab == i64::from(c.vocab)
             && (self.target_layers.iter()).all(|&l| u32::from(l) < c.n_layers)
+            && !matches!(c.arch, crate::Arch::Qwen4 | crate::Arch::Inkling2Loop)
     }
 
     /// The target layers whose residuals it observes.
@@ -1752,7 +1754,11 @@ impl DflashDrafter {
     /// for): each ask's block after the one before, every layer's weights and the head read once
     /// a pass for all of them. Each block attends to its own cache and its convs see its own rows
     /// only, so an ask's guesses are the ones it gets alone wherever the kernels compute each row
-    /// on its own (the CPU's). Refused as `propose` refuses an ask.
+    /// on its own (the CPU's), with one exception: under [`draft_narrow`] (on by default) the head
+    /// scores every ask over the widest vocabulary tier any of them needs ([`batch_vocabs`]), as
+    /// Splash scores a step's lanes, so an ask beside one that needs a wider tier gets the guesses
+    /// it gets alone over that tier, which may differ in a token past its own tier or in their
+    /// confidence. Refused as `propose` refuses an ask.
     pub fn propose_many(
         &self,
         s: &Stream,
@@ -2372,12 +2378,11 @@ impl DflashDrafter {
             guess_at.push(at);
             at += m;
         }
-        let mut nvs: Vec<i64> = (asks.iter())
-            .map(|a| draft_vocab(self.sh.vocab, a.anchor, a.before))
-            .collect();
-        if let (true, Some(&widest)) = (draft_narrow(), nvs.iter().max()) {
-            nvs.fill(widest);
-        }
+        let nvs = batch_vocabs(
+            asks.iter()
+                .map(|a| draft_vocab(self.sh.vocab, a.anchor, a.before)),
+            draft_narrow(),
+        );
         let p = SampleParams {
             temperature: 0.0,
             top_k: v2.map_or(1, |(v, _)| v.top_k as u32),
@@ -2469,7 +2474,9 @@ const QWEN35_SHORT_VOCAB: i64 = 32_768;
 
 /// How many of the head's first rows a round scores (the rest of the vocabulary is never guessed,
 /// and a guess its check would keep past them misses), here and in the MTP block's guesses
-/// ([`crate::MtpDrafter::propose`]): LARCH_DRAFT_VOCAB=N gives the first N always.
+/// ([`crate::MtpDrafter::propose`]): LARCH_DRAFT_VOCAB=N gives the first N always, rounded up to
+/// whole tiles ([`whole_tiles`]) on every head, native ones too, so 1,000 scores 1,024 rows (a
+/// measuring knob: one width for the projection and the guesses keeps them alike on every head).
 /// Otherwise, for the vocabulary of Qwen 3.5, 3.6 and 4 (Splash's Qwen 4 keeps the same subsets), the narrowest tier, [`QWEN35_NARROW_VOCAB`] (unless
 /// [`draft_narrow`] is off) then [`QWEN35_DRAFT_VOCAB`], that `anchor` and the last 63 tokens
 /// `before` it each lie below or among the specials, as Splash keeps its subsets (Splash: French
@@ -2479,7 +2486,7 @@ const QWEN35_SHORT_VOCAB: i64 = 32_768;
 // end or `</think>` is never guessed; score their 320 rows too if a bench shows it costs kept tokens.
 pub(crate) fn draft_vocab(vocab: i64, anchor: u32, before: &[u32]) -> i64 {
     if let Some(n) = fixed_vocab() {
-        return n.clamp(64, vocab);
+        return whole_tiles(n, vocab);
     }
     if vocab != QWEN35_VOCAB {
         return vocab;
@@ -2498,10 +2505,33 @@ pub(crate) fn draft_vocab(vocab: i64, anchor: u32, before: &[u32]) -> i64 {
         .unwrap_or(vocab)
 }
 
-/// LARCH_DRAFT_VOCAB=N: every draft scores the head's first N rows ([`draft_vocab`]).
+/// LARCH_DRAFT_VOCAB=N: every draft scores the head's first N rows ([`draft_vocab`]), N rounded up
+/// to whole tiles of [`VOCAB_TILE`] rows ([`whole_tiles`]).
 fn fixed_vocab() -> Option<i64> {
     static N: std::sync::OnceLock<Option<i64>> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::env::var("LARCH_DRAFT_VOCAB").ok()?.parse().ok())
+}
+
+/// The rows of a head's tile: a head in planes form ([`crate::Transformer`]'s dense planes) reads
+/// whole tiles of them, and the Metal backend refuses a prefix of rows that ends inside one. Every
+/// tier is whole tiles.
+const VOCAB_TILE: i64 = 64;
+
+/// LARCH_DRAFT_VOCAB's `n` rows of a `vocab`-row head: at least a tile, up to whole tiles (so a
+/// head in planes form scores them and a few rows past them, never a part tile), at most the head.
+fn whole_tiles(n: i64, vocab: i64) -> i64 {
+    let rows = n.clamp(VOCAB_TILE, vocab.max(VOCAB_TILE)).unsigned_abs();
+    (rows.div_ceil(VOCAB_TILE as u64) as i64 * VOCAB_TILE).min(vocab)
+}
+
+/// The head rows each ask of a round scores: its own tier (`own`, [`draft_vocab`]'s), or the widest
+/// any of them needs for all where `narrow` ([`draft_narrow`]), so the head's rows are read once.
+fn batch_vocabs(own: impl Iterator<Item = i64>, narrow: bool) -> Vec<i64> {
+    let mut nvs: Vec<i64> = own.collect();
+    if let (true, Some(&widest)) = (narrow, nvs.iter().max()) {
+        nvs.fill(widest);
+    }
+    nvs
 }
 
 /// How many of the head's first rows the MTP block's guesses score ([`crate::MtpDrafter::propose`]):
@@ -3107,6 +3137,45 @@ mod tests {
         text[1] = special;
         assert_eq!(draft_vocab(v, special, &text), narrow, "specials");
         assert_eq!(draft_vocab(1000, 9, &text[1..]), 1000, "another vocabulary");
+    }
+
+    /// LARCH_DRAFT_VOCAB's rows: whole tiles of 64 at least a tile, at most the head, so a head in
+    /// planes form is never asked for a part tile (Metal refuses one: 1,000 rows failed the draft).
+    /// Every tier is whole tiles already.
+    #[test]
+    fn a_fixed_draft_vocabulary_is_whole_tiles() {
+        let v = QWEN35_VOCAB;
+        assert_eq!(whole_tiles(1000, v), 1024);
+        assert_eq!(whole_tiles(1024, v), 1024);
+        assert_eq!(whole_tiles(1, v), 64);
+        assert_eq!(whole_tiles(-5, v), 64);
+        assert_eq!(whole_tiles(v - 1, v), v);
+        assert_eq!(whole_tiles(v + 9, v), v);
+        assert_eq!(
+            whole_tiles(1000, 1000),
+            1000,
+            "a head shorter than the tiles"
+        );
+        for tier in [
+            QWEN35_VOCAB,
+            QWEN35_DRAFT_VOCAB,
+            QWEN35_NARROW_VOCAB,
+            QWEN35_SHORT_VOCAB,
+        ] {
+            assert_eq!(tier % VOCAB_TILE, 0, "{tier}");
+        }
+    }
+
+    /// Under the narrow design a round scores every ask over the widest tier any of them needs, so
+    /// an ask beside a wider one is scored as it would be alone over that tier; off, each its own.
+    #[test]
+    fn a_round_scores_every_ask_over_the_widest_tier_it_needs() {
+        let (sub, narrow) = (QWEN35_DRAFT_VOCAB, QWEN35_NARROW_VOCAB);
+        let own = [narrow, sub, narrow];
+        assert_eq!(batch_vocabs(own.into_iter(), true), [sub; 3]);
+        assert_eq!(batch_vocabs(own.into_iter(), false), own);
+        assert_eq!(batch_vocabs([narrow; 2].into_iter(), true), [narrow; 2]);
+        assert!(batch_vocabs(std::iter::empty(), true).is_empty());
     }
 
     /// The MTP block's guesses score the short tier where a draft would score the narrow one and

@@ -391,7 +391,39 @@ pub(crate) struct KvSpill {
     pub(crate) file: Option<std::fs::File>,
     /// The thread still writing `file` ([`Scheduler::kv_spilled_writing`]): its load back waits
     /// for it, and one that failed goes as an unreadable file does.
-    pub(crate) writing: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+    pub(crate) writing: Option<Writing>,
+}
+
+/// Copies to disk whose sequence went while a thread still wrote them, with their bytes: the
+/// thread's own handle keeps the file on disk until it ends, so [`Scheduler::disk_held`] counts
+/// them until then, and a released session's bytes are not given out twice.
+type Orphans = Arc<Mutex<Vec<(std::thread::JoinHandle<std::io::Result<()>>, usize)>>>;
+
+/// A thread writing a parked sequence's KV to its file ([`KvSpill::writing`]), of `bytes` bytes;
+/// dropped before it ends (its sequence went), it joins [`Scheduler::orphans`].
+#[derive(Debug)]
+pub(crate) struct Writing {
+    job: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+    bytes: usize,
+    orphans: Orphans,
+}
+
+impl Writing {
+    /// Waits for the write to end: its result, an error where the thread panicked.
+    fn join(mut self) -> std::io::Result<()> {
+        let job = self.job.take().expect("a write not yet joined");
+        job.join()
+            .unwrap_or_else(|_| Err(std::io::Error::other("panicked")))
+    }
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        if let Some(job) = self.job.take().filter(|j| !j.is_finished()) {
+            let mut orphans = self.orphans.lock().unwrap_or_else(|e| e.into_inner());
+            orphans.push((job, self.bytes));
+        }
+    }
 }
 
 /// A spilled sequence's KV the engine loads back before the step ([`Scheduler::kv_in`]): `file`'s
@@ -718,15 +750,16 @@ pub(crate) fn snapshot_in_step() -> bool {
     !std::env::var("LARCH_SNAPSHOT_IN_STEP").is_ok_and(|v| v == "0")
 }
 
-/// The guess pool, on unless LARCH_GUESS_POOL=0: a step plans every decode row's guesses as one
-/// pool ([`Scheduler::pool`]): which sequences draft at all, a draft model's passes priced with the
-/// rows they make possible, then the drafted guesses best chance first across sequences (Splash's
-/// VerifyBudget). Every multi-chat drafter measurement since 9 Dec ran with it (24 GB M5, q36,
-/// 4/8/16 chats). At 0 each row's check is sized in seat order ([`Scheduler::guess`]), the draft's
-/// time inside the check steps' measured cost, and draft trees may run.
+/// The guess pool, on by default on a Mac ([`crate::MAC`]; LARCH_GUESS_POOL=0 turns it off, =1 on
+/// elsewhere): a step plans every decode row's guesses as one pool ([`Scheduler::pool`]): which
+/// sequences draft at all, a draft model's passes priced with the rows they make possible, then the
+/// drafted guesses best chance first across sequences (Splash's VerifyBudget). Every multi-chat
+/// drafter measurement since 9 Dec ran with it (24 GB M5, q36, 4/8/16 chats). Off, each row's
+/// check is sized in seat order ([`Scheduler::guess`]), the draft's time inside the check steps'
+/// measured cost, and draft trees may run.
 pub(crate) fn guess_pool() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var("LARCH_GUESS_POOL").is_ok_and(|v| v == "0"))
+    *ON.get_or_init(|| std::env::var("LARCH_GUESS_POOL").map_or(crate::MAC, |v| v != "0"))
 }
 
 /// A decode row's check as [`Scheduler::pool`] planned it.
@@ -1638,6 +1671,9 @@ pub(crate) struct Scheduler {
     pub(crate) kv_spill_bytes: usize,
     /// Where they go ([`crate::EngineOptions::kv_spill_dir`]).
     pub(crate) kv_spill_dir: Option<std::path::PathBuf>,
+    /// Copies to disk still being written for sequences that went ([`Writing`]), which
+    /// [`Self::disk_held`] counts until their threads end.
+    orphans: Orphans,
     /// Pools' worth of block-table references parked sequences may hold ([`park_refs_per_block`]).
     pub(crate) park_refs: usize,
     /// (session, blocks) whose KV the engine copies out before anything else in the step, then
@@ -1845,6 +1881,7 @@ impl Scheduler {
             kv_block_bytes: 0,
             kv_spill_bytes: 0,
             kv_spill_dir: None,
+            orphans: Orphans::default(),
             park_refs: park_refs_per_block(),
             kv_out: Vec::new(),
             kv_in: Vec::new(),
@@ -2936,7 +2973,14 @@ impl Scheduler {
         true
     }
 
-    /// Parked KV and states on disk now, in bytes, against [`Self::kv_spill_bytes`].
+    /// [`Self::kv_spill_bytes`] less the checkpoints' files' share of it
+    /// ([`crate::prefix::PrefixCache::disk_share`]): the most bytes of parked KV and states on disk,
+    /// so the files of both stay within the quota together.
+    pub(crate) fn disk_quota(&self) -> usize {
+        self.kv_spill_bytes.saturating_sub(self.prefix.disk_share())
+    }
+
+    /// Parked KV and states on disk now, in bytes, against [`Self::disk_quota`].
     fn disk_held(&self) -> usize {
         let cuts = (self.parked.values().map(|p| &p.cut))
             .chain(self.reqs.values().map(|r| &r.seq.cut))
@@ -2949,13 +2993,22 @@ impl Scheduler {
         (self.kv_spilled_blocks().saturating_add(loading))
             .saturating_mul(self.kv_block_bytes)
             .saturating_add(states.saturating_mul(self.state_size))
+            .saturating_add(self.orphan_bytes())
+    }
+
+    /// The bytes of copies to disk still being written for sequences that went
+    /// ([`Self::orphans`]); the ended ones are let go.
+    fn orphan_bytes(&self) -> usize {
+        let mut orphans = self.orphans.lock().unwrap_or_else(|e| e.into_inner());
+        orphans.retain(|(job, _)| !job.is_finished());
+        orphans.iter().map(|o| o.1).sum()
     }
 
     /// Moves `session`'s parked state from host memory to a file, so host memory makes room
     /// without its history going: 64 MB at SSD speed against reading 20k tokens again. False,
     /// changing nothing, where [`Self::kv_spill_bytes`] has no room or the file cannot be written.
     fn state_to_disk(&mut self, session: u64) -> bool {
-        if self.disk_held().saturating_add(self.state_size) > self.kv_spill_bytes {
+        if self.disk_held().saturating_add(self.state_size) > self.disk_quota() {
             return false;
         }
         let p = self.parked.get_mut(&session).expect("parked");
@@ -3094,7 +3147,7 @@ impl Scheduler {
             // Loaded back this step: its blocks hold their KV only once the step's loads ran.
             || self.kv_in.iter().any(|l| l.session == session)
             || self.disk_held().saturating_add(n.saturating_mul(self.kv_block_bytes))
-                > self.kv_spill_bytes
+                > self.disk_quota()
         {
             return false;
         }
@@ -3238,7 +3291,7 @@ impl Scheduler {
         // the agent to read its history again.
         let held = match room {
             true => Some(Held::Ram(state)),
-            false if self.disk_held().saturating_add(state.len()) <= self.kv_spill_bytes => {
+            false if self.disk_held().saturating_add(state.len()) <= self.disk_quota() => {
                 StateFile::write(self.kv_spill_dir.as_deref(), Arc::unwrap_or_clone(state))
                     .map(Held::Disk)
             }
@@ -3262,6 +3315,14 @@ impl Scheduler {
         writing: std::thread::JoinHandle<std::io::Result<()>>,
     ) {
         self.kv_spilled(session, Some(file));
+        let bytes = (self.parked.get(&session).and_then(|p| p.kv.as_ref()))
+            .map_or(0, |k| k.blocks.saturating_mul(self.kv_block_bytes));
+        let writing = Writing {
+            job: Some(writing),
+            bytes,
+            orphans: self.orphans.clone(),
+        };
+        // Where the sequence went (the copy failed it), the write it leaves is an orphan.
         if let Some(k) = (self.parked.get_mut(&session)).and_then(|p| p.kv.as_mut()) {
             k.writing = Some(writing);
         }
@@ -3290,9 +3351,7 @@ impl Scheduler {
             .and_then(|p| p.kv.as_mut())
             .and_then(|k| k.writing.take())
         {
-            Some(job) => job
-                .join()
-                .unwrap_or_else(|_| Err(std::io::Error::other("panicked"))),
+            Some(job) => job.join(),
             None => Ok(()),
         };
         let p = &self.parked[&session];
@@ -3621,7 +3680,7 @@ impl Scheduler {
             || self.parked.contains_key(&session)
             || self.released.contains(&session)
             || self.kv_block_bytes == 0
-            || self.disk_held().saturating_add(bytes) > self.kv_spill_bytes
+            || self.disk_held().saturating_add(bytes) > self.disk_quota()
         {
             return false;
         }
@@ -4657,13 +4716,33 @@ impl Scheduler {
     /// M5: 13,123 refused rows, 4,252 plain decode steps against 1,321 checks, 4,004 of them after
     /// a draft pass whose guesses then went unchecked). Spilled KV loads back on its next turn,
     /// as a start's reclaim leaves it.
+    ///
+    /// Conversations whose next turn waits go last, the turn furthest back in the queue first: in
+    /// a closed loop each conversation queues its next turn as its answer ends, so eviction order
+    /// alone ([`Self::next_evicted`]) moved to disk the KV of the turn that started next, which
+    /// then waited for the write and read the file back.
     fn room_for_guesses(&mut self, want: usize) -> bool {
         let excluded = HashSet::new();
+        // Each session's place in the queue, its first waiting turn's.
+        let mut queued: HashMap<u64, usize> = HashMap::new();
+        for (at, id) in self.waiting.iter().enumerate() {
+            let session = self.reqs[id].session;
+            if session != 0 {
+                queued.entry(session).or_insert(at);
+            }
+        }
         while self.blocks.free.len() < want {
             if self.prefix.evict(&mut self.blocks, &excluded) {
                 continue;
             }
-            match self.next_evicted(|p| !p.blocks.is_empty()) {
+            let next = (self.parked.iter())
+                .filter(|(_, p)| !p.blocks.is_empty())
+                .min_by_key(|&(&session, p)| {
+                    let waits = queued.get(&session).map(|&at| std::cmp::Reverse(at));
+                    (waits, p.awaits_tools, p.last_used, session)
+                })
+                .map(|(&session, _)| session);
+            match next {
                 Some(session) if self.spill_kv(session) => {}
                 _ => return false,
             }
@@ -5953,6 +6032,9 @@ impl Scheduler {
                 }
             }
             self.parked.insert(r.session, std::mem::take(&mut r.seq));
+            // An earlier turn of the session parked in this step lost its sequence to this one:
+            // its cut, copied out after the step, must not land on this turn's history.
+            self.parked_now.retain(|p| p.1 != r.session);
             self.parked_now.push((id, r.session));
         } else {
             free(&mut self.blocks, &mut r.seq);
@@ -6695,6 +6777,74 @@ mod tests {
         s.admit(a);
         run_all(&mut s, &limits, &[90], &mut t);
         assert_eq!(cached(&ra), 32);
+        s.check();
+    }
+
+    /// Two overlapping turns of one session with different prompts, both ending in one step: the
+    /// first saves its cut as a row of its last chunk, and the second, planned after it, parks
+    /// last and keeps the session. The first turn's cut, copied out after the step, used to land
+    /// on the second turn's sequence (and in the prefix cache under its block), so the session's
+    /// next turn resumed from another prompt's state. Now it goes with no turn.
+    #[test]
+    fn overlapping_turns_of_a_session_keep_only_their_own_cut() {
+        let limits = lim(Policy::DecodeFirst, 2, 512, 0.95);
+        let mut s = Scheduler::new(128);
+        s.set_state_slots(3);
+        s.configure_prefix_cache(24);
+        s.row_snapshots = true;
+        s.cut_room_parked = true;
+        let mut t = 0;
+        let turn_of = |session, id, prompt: Vec<u32>, history_end: u32| {
+            let (tx, rx) = channel();
+            let r = Request {
+                stop_tokens: vec![STOP],
+                session,
+                keep_kv: true,
+                history_end,
+                ..Request::new(prompt, 1)
+            };
+            (Req::new(id, r, tx, Arc::new(AtomicBool::new(false)), 1), rx)
+        };
+        let turn = |id, prompt, history_end| turn_of(1, id, prompt, history_end);
+        let ours: Vec<u32> = (100..140).chain([60; 3]).collect();
+        let theirs: Vec<u32> = (300..343).collect();
+        let (a, _ra) = turn(1, ours, 40);
+        let (b, _rb) = turn(2, theirs.clone(), 0);
+        // Another session's turn queued behind them: the first turn's snapshot may find no
+        // slot by its history end, so it saves a cut there.
+        let (w, _rw) = turn_of(9, 4, (500..543).collect(), 40);
+        s.admit(a);
+        s.admit(b);
+        s.admit(w);
+        let plan = step(&mut s, &limits, &[90], &mut t);
+        assert!(
+            plan.row_cuts.iter().any(|c| c.0 == 1),
+            "the first turn's cut is a row of its chunk: {:?} {:?}",
+            plan.row_cuts,
+            plan.prefill
+        );
+        assert!(
+            !s.reqs.contains_key(&1) && !s.reqs.contains_key(&2),
+            "both ended"
+        );
+        let p = &s.parked[&1];
+        assert_eq!(p.tokens[..40], theirs[..40], "the second turn parked last");
+        // The second turn saved no cut of its own, so the session holds none.
+        if let Some((n, held)) = &p.cut {
+            let Held::Ram(state) = held else {
+                panic!("a cut in host memory")
+            };
+            let fed: Vec<u32> = (state.chunks_exact(4))
+                .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+                .collect();
+            panic!("a cut at {n} holding {fed:?} on {:?}", &p.tokens[..*n]);
+        }
+        // The session's next turn carries the parked turn's prompt and more: the shadow checks
+        // any state it loads against its tokens.
+        run_all(&mut s, &limits, &[90], &mut t);
+        let (c, _rc) = turn(3, [&theirs[..], &[70; 20][..]].concat(), 63);
+        s.admit(c);
+        run_all(&mut s, &limits, &[90], &mut t);
         s.check();
     }
 
@@ -7769,8 +7919,8 @@ mod tests {
                 .iter()
                 .flat_map(|t| t.to_le_bytes())
                 .collect();
-            // As the engine saves them: to files where it may write to disk.
-            if s.kv_spill_bytes > 0 {
+            // As the engine saves them: to files where it may write to disk and they go to files.
+            if s.kv_spill_bytes > 0 && crate::prefix::checkpoint_files() {
                 if s.prefix.wants_checkpoint(block) && s.prefix.fits(fed.len()) {
                     let mut file = tempfile::tempfile().unwrap();
                     std::io::Write::write_all(&mut file, &fed).unwrap();
@@ -10039,6 +10189,63 @@ mod tests {
         assert!(s.parked[&7].kv.is_some(), "the parked KV moved to disk");
     }
 
+    /// The KV a check's guesses move to disk comes first from parked conversations with no turn
+    /// waiting, then from those whose next turn waits, the one furthest back in the queue first: a
+    /// check does not move to disk the history of the turn that starts next.
+    #[test]
+    fn guesses_spill_the_kv_whose_turn_waits_longest() {
+        // Which of sessions 7 and 8 (7 parked first) a check moved to disk, with `queued` turns
+        // waiting in that order behind the running request.
+        let spilled = |queued: &[u64]| {
+            let mut s = Scheduler::new(29);
+            (s.guess_max, s.drafter) = (4, Box::new(GuessOne));
+            s.costs = Costs::fixed(|_, _| 1.0);
+            s.checkable = Some(true);
+            (s.kv_block_bytes, s.kv_spill_bytes) = (64, 64 * 64);
+            let limits = lim(Policy::DecodeFirst, 1, 512, 1.0);
+            let (mut t, mut held) = (0, Vec::new());
+            // Two conversations park 13 blocks each.
+            for (id, session) in [(2, 7), (3, 8)] {
+                let (r, rx, _) = req(id, vec![20 + session as u32; 200], 1, session);
+                held.push(rx);
+                s.admit(r);
+                run_all(&mut s, &limits, &[90], &mut t);
+            }
+            assert_eq!(s.parked_blocks(), 26);
+            // Request 1 (the one GuessOne drafts for) takes the one seat; the queued turns wait.
+            let (r, rx, _) = req(1, vec![9; 31], 64, 0);
+            held.push(rx);
+            s.admit(r);
+            for (id, &session) in (4..).zip(queued) {
+                let mut prompt = vec![20 + session as u32; 200];
+                prompt.extend([90, 11, 12]);
+                let (r, rx, _) = req(id, prompt, 8, session);
+                held.push(rx);
+                s.admit(r);
+            }
+            for _ in 0..24 {
+                t += 1;
+                let plan = s.schedule(&limits, t);
+                // As the engine's `move_kv`: the spilled KV into a file before the step runs.
+                for (session, blocks) in std::mem::take(&mut s.kv_out) {
+                    let file = tempfile::tempfile().unwrap();
+                    file.set_len((blocks.len() * s.kv_block_bytes) as u64)
+                        .unwrap();
+                    s.kv_spilled(session, Some(file));
+                }
+                s.complete(&plan, [token(1)], t);
+                s.check();
+                assert_eq!(s.n_waiting(), queued.len(), "the queued turns wait");
+            }
+            assert_eq!(s.tot.unguessed[Unguessed::Blocks as usize], 0);
+            [7, 8].map(|session| s.parked[&session].kv.is_some())
+        };
+        assert_eq!(spilled(&[]), [true, false], "none waits: the first parked");
+        assert_eq!(spilled(&[7]), [false, true], "7's turn waits");
+        assert_eq!(spilled(&[7, 8]), [false, true], "8's turn waits behind 7's");
+        assert_eq!(spilled(&[8, 7]), [true, false], "7's turn waits behind 8's");
+    }
+
     /// A prompt's one-token remainder is a decode row, never a check: a check keeps no prompt
     /// counters and publishes no prefix. The token after it checks.
     #[test]
@@ -11289,6 +11496,7 @@ mod tests {
     /// state as fed (the shadow checks every row's).
     #[test]
     fn an_unreadable_checkpoint_file_starts_again_without_it() {
+        crate::prefix::FAKE_CHECKPOINT_FILES.set(Some(true));
         let mut s = Scheduler::new(128);
         s.set_state_slots(2);
         s.configure_prefix_cache(24);
@@ -11327,6 +11535,69 @@ mod tests {
         assert!(!UNREADABLE_CHECKPOINTS.get(), "the load ran");
         assert_eq!(s.tot.preemptions, preempted + 1);
         assert!(cached(&rx) < reused, "it did not start at the unread one");
+        s.check();
+        crate::prefix::FAKE_CHECKPOINT_FILES.set(None);
+    }
+
+    /// Where checkpoints go to files, they may hold half the disk quota and the parked KV the
+    /// other half: a spill that would take the parked KV past its half stays in the pool, so the
+    /// two together stay within the quota. The KV used to count against the whole quota, and the
+    /// checkpoints' files on top of it.
+    #[test]
+    fn checkpoint_files_and_parked_kv_share_the_disk_quota() {
+        let limits = lim(Policy::DecodeFirst, 2, 2048, 0.99);
+        let mut s = Scheduler::new(512);
+        // Each agent parks 24 blocks of 1 byte (a 384-token conversation): room for one in half
+        // the quota, two in all of it.
+        (s.kv_block_bytes, s.kv_spill_bytes) = (1, 60);
+        crate::prefix::FAKE_CHECKPOINT_FILES.set(Some(true));
+        s.configure_prefix_cache(256);
+        assert_eq!((s.prefix.disk_share(), s.disk_quota()), (30, 30));
+        let mut t = 0;
+        for c in 1..=2u32 {
+            agent_turn(&mut s, u64::from(10 + c), c, &conversation(c, 382));
+            run_all(&mut s, &limits, &[90], &mut t);
+        }
+        assert_eq!(s.parked[&1].blocks.len(), 24);
+        assert!(s.spill_kv(1));
+        assert!(
+            !s.spill_kv(2),
+            "the parked KV went past its half of the quota"
+        );
+        s.check();
+        crate::prefix::FAKE_CHECKPOINT_FILES.set(None);
+    }
+
+    /// A copy to disk still being written when its session is released keeps its file on disk
+    /// until the thread ends: its bytes count against the quota until then, so another spill
+    /// cannot take them while they are still held. They used to go free with the session.
+    #[test]
+    fn a_release_during_a_spill_write_keeps_its_bytes_until_the_write_ends() {
+        let limits = lim(Policy::DecodeFirst, 2, 2048, 0.99);
+        let mut s = Scheduler::new(512);
+        (s.kv_block_bytes, s.kv_spill_bytes) = (1, 30);
+        let mut t = 0;
+        for c in 1..=2u32 {
+            agent_turn(&mut s, u64::from(10 + c), c, &conversation(c, 382));
+            run_all(&mut s, &limits, &[90], &mut t);
+        }
+        assert!(s.spill_kv(1));
+        let (session, _) = s.kv_out.pop().expect("a spill to copy");
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let job = std::thread::spawn(move || {
+            let _ = wait.recv();
+            Ok(())
+        });
+        s.kv_spilled_writing(session, tempfile::tempfile().unwrap(), job);
+        assert_eq!(s.disk_held(), 24);
+        s.release_session(1);
+        assert_eq!(s.disk_held(), 24, "the write still holds its file");
+        assert!(!s.spill_kv(2), "a spill took the bytes still being written");
+        go.send(()).unwrap();
+        while s.disk_held() != 0 {
+            std::thread::yield_now();
+        }
+        assert!(s.spill_kv(2));
         s.check();
     }
 

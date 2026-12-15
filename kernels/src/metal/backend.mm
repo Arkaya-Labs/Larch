@@ -2061,26 +2061,33 @@ static std::pair<arg, arg> split_scratch(mtl_stream* s, const view& w, uint32_t 
   return split_scratch_bytes(s, w, uint64_t(splits) * uint64_t(rows) * n * 4, tiles * 4);
 }
 
-// LARCH_METAL_DENSE_SPLASH's matrix tile (vv_nat_mx16_* to vv_nat_mx64_*) at from to MX_MAX_ROWS rows, as Splash's
-// bf16Projection picks GgufMatrix on Apple10 for a decode plan of more than GGUF_COLUMN_ROWS (2) rows whose k holds a
-// group a simdgroup: mmvq's 3 to 16 rows, quant_gemm's 1 to MX_MAX_ROWS. Its row groups are Splash's matrixRowGroups
-// (args.h MX_GROUP_ROWS), its K split Splash's matrixSplits (args.h's mx_splits). False where it does not take the call
-// (no tile for the format, rows outside [from, MX_MAX_ROWS], k under 256, a Q4_K or Q5_K w or any x off 16-byte
-// alignment), and the caller's kernels run it.
-// On a planes w (LARCH_METAL_DENSE_PLANES) it runs vv_pl_mx*, the same tile on Splash's own layout (pl_dense_takes'
-// shapes).
-static bool mmvq_mx(mtl_stream* s, const view& w, const view& x, const view& b, const view& o, int64_t from) {
+// mmvq_mx's tile for w at x's rows, from `from` rows: nil where it does not take the call (see mmvq_mx).
+static id<MTLComputePipelineState> mx_tile(mtl_stream* s, const view& w, const view& x, int64_t from) {
   const bool planes = pl_planes_of(w.dtype) != PL_FORMATS;
   // uint4 headers, word loads (every plane region: 16-byte aligned in a tile from a 16-byte aligned tensor)
   const bool wide_loads = planes || w.dtype == LARCH_Q4_K || w.dtype == LARCH_Q5_K;
   if (x.rows < from || x.rows > MX_MAX_ROWS || w.cols < 32 * MX_SG || w.cols % 32 || (wide_loads && w.off % 16) ||
       x.off % 16 || x.rs % 16)
-    return false;
+    return nil;
   const int64_t row_groups = x.rows > MX_GROUP_ROWS ? 2 : 1, each = (x.rows + row_groups - 1) / row_groups;
   const int64_t fragments = (each + MX_ROWS - 1) / MX_ROWS;
-  const id<MTLComputePipelineState> tile = planes ? s->dev->k.pl_mx[fragments - 1][pl_native_of(w.dtype)]
-                                                  : s->dev->k.mmvq_mx[fragments - 1][w.dtype];
+  return planes ? s->dev->k.pl_mx[fragments - 1][pl_native_of(w.dtype)] : s->dev->k.mmvq_mx[fragments - 1][w.dtype];
+}
+
+// LARCH_METAL_DENSE_SPLASH's matrix tile (vv_nat_mx16_* to vv_nat_mx64_*) at from to MX_MAX_ROWS rows, as Splash's
+// bf16Projection picks GgufMatrix on Apple10 for a decode plan of more than GGUF_COLUMN_ROWS (2) rows whose k holds a
+// group a simdgroup: mmvq's 3 to 16 rows, quant_gemm's 1 to MX_MAX_ROWS. Its row groups are Splash's matrixRowGroups
+// (args.h MX_GROUP_ROWS), its K split Splash's matrixSplits (args.h's mx_splits). False where it does not take the call
+// (no tile for the format, rows outside [from, MX_MAX_ROWS], k under 256, a Q4_K or Q5_K w or any x off 16-byte
+// alignment: mx_tile answers nil), and the caller's kernels run it.
+// On a planes w (LARCH_METAL_DENSE_PLANES) it runs vv_pl_mx*, the same tile on Splash's own layout (pl_dense_takes'
+// shapes).
+static bool mmvq_mx(mtl_stream* s, const view& w, const view& x, const view& b, const view& o, int64_t from) {
+  const id<MTLComputePipelineState> tile = mx_tile(s, w, x, from);
   if (!tile) return false;
+  const bool planes = pl_planes_of(w.dtype) != PL_FORMATS;
+  const int64_t row_groups = x.rows > MX_GROUP_ROWS ? 2 : 1, each = (x.rows + row_groups - 1) / row_groups;
+  const int64_t fragments = (each + MX_ROWS - 1) / MX_ROWS;
   // LARCH_METAL_MX_PAD: the padded kernels read every row of each row group's fragments (row group z from row z
   // fragments MX_ROWS), past x's live rows, so the bytes x's buffer was made with must hold them all (not its length,
   // which whole pages round up: a call whose x ends its buffer keeps the bounded kernels, as their tests have it).
@@ -2199,6 +2206,13 @@ static void pl_mmvq(mtl_stream* s, const view& w, const view& x, const view& b, 
   if (!x.rows) return;
   if (!b.b && pl_col_rows(s, w, x, o)) return;
   if (!mmvq_mx(s, w, x, b, o, 1)) throw unsupported("mmvq: no planes tile for this row count or alignment");
+}
+
+// Whether pl_mmvq runs a planes w that pl_dense_takes at x's rows without a bias, as it picks: the column tile at 1 and
+// 2 rows of 16-byte aligned x, else the matrix tile. A fused entry that runs such a w as its mmvq after it has written
+// asks first, as larch.h has it refuse a valid call only before it writes anything.
+static bool pl_mmvq_takes(mtl_stream* s, const view& w, const view& x) {
+  return !x.rows || (x.rows <= 2 && x.off % 16 == 0 && x.rs % 16 == 0) || mx_tile(s, w, x, 1) != nil;
 }
 
 larch_status mmvq(larch_stream* vs, const larch_tensor* w_quant, const larch_tensor* x_f16,
@@ -3272,10 +3286,9 @@ larch_status gemm(larch_stream* vs, const larch_tensor* a_f16, const larch_tenso
       mm_args pw = p;
       pw.b_rs = l->w_rs;
       const arg wq = input(arg{l->w, l->w_off});
-      auto keep = std::exchange(stream->lazy, {});  // the kernel reads w, as the dequant will: it stays deferred
       const int64_t short_rows = fused == pf_tail ? a.rows % PF_SG_ROWS : 0;
       arg tail = bias;  // vv_pl_pfwt_* stores the short simdgroup's rows at its bias binding
-      if (short_rows) {
+      if (short_rows) {  // before the deferred dequants leave the stream: a failed allocation keeps them queued
         const uint64_t tail_bytes = uint64_t(PF_SG_ROWS) * uint64_t(bt.rows) * 2;
         if (tail_bytes > stream->dev->dev.maxBufferLength) throw std::bad_alloc();
         if (stream->pf_tail.length < tail_bytes) {  // work queued with an old buffer keeps it alive
@@ -3284,6 +3297,7 @@ larch_status gemm(larch_stream* vs, const larch_tensor* a_f16, const larch_tenso
         }
         tail = arg{stream->pf_tail, 0, tail_bytes};
       }
+      auto keep = std::exchange(stream->lazy, {});  // the kernel reads w, as the dequant will: it stays deferred
       groups(stream, fused, {aa, wq, tail, cc}, pw, m_fast ? rows : cols,
              (pf ? PF_SG : q ? GEMM_Q_SG : GEMM_QS_SG) * 32, m_fast ? cols : rows);
       if (short_rows) each(stream, ks(vs).pl_pf_tail_copy, {input(tail), cc}, pw, bt.rows / 8, short_rows);
@@ -3888,8 +3902,8 @@ larch_status fused_proj_add(larch_stream* vs, const larch_tensor* w_quant, const
 
 // gdn_conv, gdn with out for o, then one vv_gdn_norm_gate for the per-head qk_norm and silu_mul by z in place: the
 // sequence's kernels and arithmetic, so its bytes, in 3 dispatches of 4. The ops' own refusals (a conv wider than
-// GDN_MAX_TAPS, head_dim not a multiple of 32 up to GDN_MAX_HD) and LARCH_METAL_FUSED_GDN=0 answer UNSUPPORTED
-// before anything is written.
+// GDN_MAX_TAPS, head_dim not a multiple of 32 up to GDN_MAX_HD, a tensor off its element size's alignment) and
+// LARCH_METAL_FUSED_GDN=0 answer UNSUPPORTED before anything is written.
 larch_status fused_gdn(larch_stream* vs, const larch_tensor* qkv, const larch_tensor* conv_w, const larch_tensor* alpha,
                        const larch_tensor* beta, const larch_tensor* dt_bias, const larch_tensor* a, float eps,
                        const larch_gdn_state* state, const larch_tensor* slots, const larch_tensor* q_lens,
@@ -3904,6 +3918,18 @@ larch_status fused_gdn(larch_stream* vs, const larch_tensor* qkv, const larch_te
       throw unsupported("fused_gdn: a conv kernel wider than " + std::to_string(GDN_MAX_TAPS));
     if (state->head_dim % 32 || state->head_dim > GDN_MAX_HD)
       throw unsupported("fused_gdn: head_dim not a multiple of 32 up to 256");
+    // Every tensor the three dispatches bind, as they bind it (its alignment, an output's buffer): a refusal comes
+    // here, before gdn_conv and gdn write the state, which the caller's sequence then runs from as it stood.
+    const cpu::gdn_checked cv = cpu::check_gdn_conv(sizer(vs), qkv, conv_w, state, slots, q_lens, snaps, conv);
+    const cpu::gdn_checked d =
+        cpu::check_gdn(sizer(vs), conv, alpha, beta, dt_bias, a, eps, state, slots, q_lens, snaps, out);
+    const auto gate = cpu::check_silu_mul(sizer(vs), z, out, out);
+    const view nw = view(cpu::check_tensor(sizer(vs), norm_w, "norm_w"));
+    for (const view& v : {view(cv.in), view(cv.w), view(cv.state), view(cv.slots), view(cv.lens), view(cv.snaps),
+                          view(cv.out), view(d.alpha), view(d.beta), view(d.dt_bias), view(d.a), view(d.state),
+                          view(d.out), view(gate.a), nw})
+      if (v.b) at(v);
+    for (const view& v : {view(cv.out), view(cv.state), view(d.state), view(d.out)}) writable(v);
   });
   if (st) return st;
   if ((st = gdn_conv(vs, qkv, conv_w, state, slots, q_lens, snaps, conv))) return st;
@@ -4010,6 +4036,15 @@ larch_status fused_moe_in(larch_stream* vs, const larch_tensor* x, const larch_t
       writable(act);
       sf = act.cols;
       joint = g.dtype != LARCH_F16 && g.dtype == u.dtype && proj_takes(s, hv, g, rows);
+      // Not joined, they run as their own mmvq on h once the norm and the route have written: a planes gate or up
+      // that mmvq would refuse (pl_mmvq) refuses the call here, before anything is written.
+      if (!joint && rows)
+        for (const view& w : {g, u})
+          if (pl_planes_of(w.dtype) != PL_FORMATS) {
+            pl_dense_takes(s, w, "fused_moe_in");
+            if (!pl_mmvq_takes(s, w, hv))
+              throw unsupported("fused_moe_in: no planes tile for the shared gate or up at these rows or alignment");
+          }
     }
     if (!rows) return;
     // Both gemms are f16 (check_gemm); they join together or not at all (under LARCH_METAL_GEMV_MX the tile takes
@@ -4139,7 +4174,15 @@ larch_status fused_gdn_in(larch_stream* vs, const larch_tensor* x, const larch_t
       at(o);
       writable(o);
       quant |= w.dtype != LARCH_F16;
-      if ((joined[i] = proj_takes(s, hv, w, rows))) parts.push_back({w, o, view()});
+      if ((joined[i] = proj_takes(s, hv, w, rows))) {
+        parts.push_back({w, o, view()});
+      } else if (rows && pl_planes_of(w.dtype) != PL_FORMATS) {
+        // It runs as its own mmvq on h once the norm has written: one that mmvq would refuse (pl_mmvq) refuses the
+        // call here, before anything is written.
+        pl_dense_takes(s, w, "fused_gdn_in");
+        if (!pl_mmvq_takes(s, w, hv))
+          throw unsupported("fused_gdn_in: no planes tile for a projection at these rows or alignment");
+      }
     }
     if (!rows) return;
     if (parts.size() < 2) throw unsupported("fused_gdn_in: fewer than two projections to join");

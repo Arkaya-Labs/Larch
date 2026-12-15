@@ -582,6 +582,10 @@ impl Buffer {
 
     /// `bytes` of device memory on `dev`.
     pub fn alloc(dev: &Device, bytes: u64) -> Result<Buffer, KError> {
+        #[cfg(any(debug_assertions, feature = "fault-inject"))]
+        if ALLOCS_OVER.get().is_some_and(|most| bytes > most) {
+            return Err(KError::Oom);
+        }
         let mut raw = ptr::null_mut();
         // SAFETY: the device is open and `raw` is a valid out pointer; RawBuffer frees the buffer.
         check(unsafe { sys::larch_buffer_alloc(dev.raw(), bytes, &mut raw) })?;
@@ -1353,6 +1357,19 @@ pub fn fault_device_lost(s: &Stream) -> Result<(), KError> {
     // SAFETY: the stream is live, and the entry is in the kernel library every build links; it checks
     // the handle and the backend's support itself.
     check(unsafe { vv_fault_device_lost(s.raw) })
+}
+
+#[cfg(any(debug_assertions, feature = "fault-inject"))]
+thread_local! {
+    static ALLOCS_OVER: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// Makes every [`Buffer::alloc`] of more than `bytes` on this thread fail `Oom` until called again
+/// with `None`, so a test can run out of device memory at a chosen allocation (a recovery path's
+/// smaller one still succeeds). Debug builds and the `fault-inject` feature only.
+#[cfg(any(debug_assertions, feature = "fault-inject"))]
+pub fn fail_allocs_over(bytes: Option<u64>) {
+    ALLOCS_OVER.set(bytes);
 }
 
 /// A point in a stream, for GPU timing.

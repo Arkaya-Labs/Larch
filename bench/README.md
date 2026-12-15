@@ -53,7 +53,7 @@ manifests equal the targets); rendered lengths add each template's overhead and 
 schema, engine ("llama.cpp" | "larch" | "ollama" | "openai"), driver, mode ("run" | "fixed"), llama_cpp {tag, commit},
 system_info, machine, started_at (UTC), model (<alias>.gguf), date_string, server (openai),
 params {n_ctx, n_ctx_seq, n_seq_max, n_batch, n_ubatch, n_gpu_layers, flash_attn, type_k, type_v, n_threads,
-        n_threads_batch, kv_unified}
+        n_threads_batch, kv_unified, [ttft_on_text] (openai)}
 run:   workload {file, sha256, conversations}, concurrency, cache_prompt,
        summary {requests, failures, prompt_tokens, cached_tokens, evaluated_tokens, gen_tokens, wall_s, agg_tok_s,
                 ttft_ms, tpot_ms, e2e_ms: {p50, p99, mean, max} | null},
@@ -63,10 +63,13 @@ fixed: fixed [{pp, tg, pl, n_kv, t_pp, speed_pp, t_tg, speed_tg, t, speed}]   (o
 ```
 
 TTFT = first - submit, where an OpenAI stream's first is its first event with text (an empty first event, as a
-server may send before any token, is `t_first_event_ms`; `LARCH_BENCH_TTFT_TEXT=0` times it instead); TPOT = (done - first) / (generated - 1); e2e = done - submit; percentiles are nearest-rank over
-the successful requests; `agg_tok_s` = generated tokens / (last done - first submit). `fixed` feeds pp + tg tokens per
-sequence in `llama-batched-bench`'s phases (every prompt, then npl-token decode steps), so all three speeds
-compare with its own.
+server may send before any token, is `t_first_event_ms`; `LARCH_BENCH_TTFT_TEXT=0` times it instead, and
+`params.ttft_on_text` says which a result timed). OpenAI-engine results without `ttft_on_text`, from before 15 Dec
+2026 (the vLLM rows in `bench/results/fresh-sweep-2026-11-25/`), timed the first event, text or not; `baseline.py
+compare` refuses two OpenAI-engine runs that timed different events. TPOT = (done -
+first) / (generated - 1); e2e = done - submit; percentiles are nearest-rank over the successful requests;
+`agg_tok_s` = generated tokens / (last done - first submit). `fixed` feeds pp + tg tokens per sequence in
+`llama-batched-bench`'s phases (every prompt, then npl-token decode steps), so all three speeds compare with its own.
 
 ## Running a machine
 
@@ -148,9 +151,10 @@ larch bench -m <dir>/<alias>.gguf --engine openai --url http://127.0.0.1:8000 --
   (per request and in the summary) = client e2e - its `total_duration`.
 - **OpenAI-compatible:** each turn is one streamed `/v1/completions` of `{model: the first /v1/models id, prompt: the
   hashed token ids, max_tokens, temperature 0, ignore_eos, stream, stream_options.include_usage}`: token ids, so no
-  server template or tokenizer touches the prompt; `--natural-eos` sends `ignore_eos: false`. `t_first` is the first
-  event carrying `choices[0]`, even with empty
-  text (servers hold back partial UTF-8). A turn fails unless `usage.prompt_tokens` equals the hashed count and, with
+  server template or tokenizer touches the prompt; `--natural-eos` sends `ignore_eos: false`. `t_first` is TTFT's first
+  (the first `choices[0]` event with text; with none, or under `LARCH_BENCH_TTFT_TEXT=0`, the first `choices[0]`
+  event), and a request `--cancel-rate` picks hangs up at its first `choices[0]` event, text or not. A turn fails
+  unless `usage.prompt_tokens` equals the hashed count and, with
   `ignore_eos`, `completion_tokens` equals `max_tokens`; an error event (or llama-server's `error:` line), a non-200
   status, or a stream without usage or `[DONE]` fails it too. `cached_tokens` is
   `prompt_tokens_details.cached_tokens`, null when absent. `cache_prompt` is the server's own: vLLM's `/metrics`

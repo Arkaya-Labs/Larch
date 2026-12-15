@@ -15,8 +15,8 @@ use larch_kernels::{
 };
 use larch_model::gguf::{Gguf, Value, write};
 use larch_model::{
-    Arch, ChatTemplate, ExpertPlan, Histogram, Message, Model, ModelConfig, MoeCfg, MtpDrafter,
-    PageStep, Placement, QsaPages, StateBatch, StepBatch, Taps, Tokenizer, Transformer,
+    Arch, ChatTemplate, ExpertPlan, Grown, Histogram, Message, Model, ModelConfig, MoeCfg,
+    MtpDrafter, PageStep, Placement, QsaPages, StateBatch, StepBatch, Taps, Tokenizer, Transformer,
     context_rows, tiny,
 };
 use larch_records::LoadError;
@@ -557,6 +557,50 @@ fn fused_entries_give_the_unfused_logits() {
         }
         std::fs::remove_file(path).unwrap();
     }
+}
+
+/// A mixed layer (`larch repack --cold-fraction`) runs its routed experts as their ops, since no fused entry
+/// reads cold experts, so its shared expert's activation comes with the route: with the shared expert inside the
+/// routed passes where it may ([`Transformer::set_moe_shared`], Metal's default), a step of 3 decode rows over a
+/// qwen35moe file with every layer mixed gives the unfused logits bit for bit on both CPU devices.
+#[test]
+fn a_mixed_layer_makes_its_shared_activation_with_its_route() {
+    let src = model_file(Arch::Qwen35Moe, "mixed-shared-src");
+    let dst = src.with_extension("cold.gguf");
+    let len = std::fs::metadata(&src).unwrap().len();
+    let hist = Histogram::uniform(len, tiny::LAYERS, tiny::EXPERTS);
+    let layers: Vec<u32> = (0..tiny::LAYERS).collect();
+    larch_model::q2k::repack_cold(&src, &dst, &layers, 0.5, &hist).unwrap();
+    for ordinal in [CPU, CPU_COMPUTE] {
+        let dev = Device::open(ordinal).unwrap();
+        let logits = |fused: bool| {
+            let s = Stream::new(&dev).unwrap();
+            let mut model =
+                Transformer::load_placed(&dst, &dev, &s, ROWS, Placement::default()).unwrap();
+            model.set_fused(Some(fused));
+            model.set_moe_shared(fused);
+            let mut run = Run::on(s, model, &dev, 3);
+            let mut out = Vec::new();
+            for slot in 0..3 {
+                out.extend(run.sequence(slot, &tokens(3, slot), 3));
+            }
+            let toks = tokens(2, 9);
+            for (i, &t) in toks.iter().enumerate() {
+                let rows: Vec<_> = (0..3)
+                    .map(|slot| Part::decode(slot, 3 + i as i32, t))
+                    .collect();
+                out.extend(run.step(&rows));
+            }
+            out
+        };
+        same(
+            &logits(true),
+            &logits(false),
+            &format!("mixed layers on {ordinal}"),
+        );
+    }
+    std::fs::remove_file(src).unwrap();
+    std::fs::remove_file(dst).unwrap();
 }
 
 /// A plan for the SSD expert store that keeps `resident` of each layer's experts in memory.
@@ -1276,22 +1320,22 @@ fn grown_state_runs_on(arch: Arch, name: &str, fold: bool, via: bool) {
         // The new buffers hold the spares too: a byte short of a third slot grows nothing, room
         // for it grows 3 of the 6 asked.
         false => {
-            assert_eq!(grow(&mut a, 6, (spares + 3) * slot - 1), Ok(2));
-            assert_eq!(grow(&mut a, 6, (spares + 3) * slot), Ok(3));
+            assert_eq!(grow(&mut a, 6, (spares + 3) * slot - 1), Ok(Grown::Kept(2)));
+            assert_eq!(grow(&mut a, 6, (spares + 3) * slot), Ok(Grown::Moved(3)));
         }
         // Only the new slots: a byte short of one grows nothing, room for one grows one, though
         // beside the old state that room holds no new state; then 2 more slots' room past that
         // grows 2 more of the 6 asked and leaves no spare behind.
         true => {
-            assert_eq!(grow(&mut a, 6, slot - 1), Ok(2));
-            assert_eq!(grow(&mut a, 3, slot), Ok(3));
-            assert_eq!(grow(&mut a, 6, 2 * slot), Ok(5));
+            assert_eq!(grow(&mut a, 6, slot - 1), Ok(Grown::Kept(2)));
+            assert_eq!(grow(&mut a, 3, slot), Ok(Grown::Moved(3)));
+            assert_eq!(grow(&mut a, 6, 2 * slot), Ok(Grown::Moved(5)));
             assert_eq!(a.model.state_slots(), 5);
             assert!(state(&a, 3).iter().chain(&state(&a, 4)).all(|&x| x == 0));
         }
     }
     let grown = a.model.state_slots();
-    assert_eq!(grow(&mut a, 2, u64::MAX), Ok(grown));
+    assert_eq!(grow(&mut a, 2, u64::MAX), Ok(Grown::Kept(grown)));
     assert_eq!([state(&a, 0), state(&a, 1)], before);
     assert!(state(&a, 2).iter().all(|&x| x == 0));
     a.model.begin_check(&a.s, 1, 2).unwrap();
@@ -1311,6 +1355,56 @@ fn grown_state_runs_on(arch: Arch, name: &str, fold: bool, via: bool) {
         &check(&mut a, 13, &g[..3], 1, &[]),
         "a check after the grow",
     );
+}
+
+/// A grow through the host whose new state finds no memory puts the old one back in new buffers,
+/// every slot as it stood: the grow says so ([`Grown::Moved`] with the slots it had, so the engine
+/// drops graphs captured on the old buffers), and the steps after it match a run that never grew,
+/// bit for bit. One that cannot put it back either fails and holds no state, so no step reads the
+/// 1-byte stand-ins. Debug builds: the kernels' allocation limit is a debug seam.
+#[cfg(debug_assertions)]
+#[test]
+fn a_grow_with_no_memory_puts_the_state_back_or_fails() {
+    for (arch, name) in [
+        (Arch::Qwen35Moe, "q35-grow-oom"),
+        (Arch::Qwen4, "q4-grow-oom"),
+    ] {
+        let path = model_file(arch, name);
+        let dev = Device::open(CPU).unwrap();
+        let mut runs = [0; 3].map(|_| Run::new(&path, &dev, 2));
+        std::fs::remove_file(&path).unwrap();
+        let (p, q) = (tokens(10, 11), tokens(6, 13));
+        for run in &mut runs {
+            run.model.set_grow_via_host(true);
+            run.sequence(0, &p, 10);
+            run.sequence(1, &q[..4], 0);
+        }
+        let [mut a, mut b, mut lost] = runs;
+        let state = |run: &Run, slot| run.model.state_bytes(&run.s, slot).unwrap();
+        let before = [state(&a, 0), state(&a, 1)];
+        // A slot's bytes in every buffer: each old buffer holds at most 8 slots of one part, every
+        // new one of 100 slots more.
+        let slot = before[0].len() as u64;
+        let grow = |run: &mut Run, most| {
+            larch_kernels::fail_allocs_over(most);
+            let grown = run.model.grow_state(&run.s, 1000, 100 * slot);
+            larch_kernels::fail_allocs_over(None);
+            grown
+        };
+        assert_eq!(grow(&mut a, Some(8 * slot)), Ok(Grown::Moved(2)), "{name}");
+        assert_eq!(a.model.state_slots(), 2);
+        assert_eq!([state(&a, 0), state(&a, 1)], before, "{name}");
+        for i in 0..2 {
+            let parts = [
+                Part::decode(0, 10 + i, q[4 + i as usize]),
+                Part::decode(1, 4 + i, q[4 + i as usize]),
+            ];
+            same(&b.step(&parts), &a.step(&parts), name);
+        }
+        // Only the 1-byte stand-ins find memory: the old state cannot come back.
+        assert_eq!(grow(&mut lost, Some(1)), Err(KError::Oom), "{name}");
+        assert_eq!(lost.model.state_slots(), 0, "{name}");
+    }
 }
 
 /// Qwen 4's sparse attention refuses a budget that is not whole blocks, as llama.cpp does, rather
@@ -1343,6 +1437,47 @@ fn qwen4_refuses_a_budget_of_part_blocks() {
 /// prompt chunk's, once the cache holds every ghost. The pages are every third pool block, so a
 /// window of pages written together has gaps, and their ghost ids go in another order than they.
 /// On the CPU reference, and on a Metal GPU where there is one.
+/// An upload leaves Qwen 4's n-gram table out of the device buffer. Here the Q8_0 table is
+/// 409 rows of one 34-byte block (13,906 bytes, 2 modulo 4), and the MTP block's f32 weights
+/// follow it: the upload keeps them where their f32 views take them, so the model with its MTP
+/// block loads and reads a prompt to finite logits. Leaving out the table's own bytes put the
+/// next weight at 2 modulo 4, which `Tensor::new` refuses.
+#[test]
+fn qwen4_weights_after_an_odd_n_gram_table_stay_aligned() {
+    let path = std::env::temp_dir().join(format!("larch-q4-odd-{}.gguf", std::process::id()));
+    let rows = [97, 101, 103, 108];
+    std::fs::write(&path, tiny::qwen4_ple(7, 8, true, 32, rows)).unwrap();
+    let dev = Device::open(CPU).unwrap();
+    let s = Stream::new(&dev).unwrap();
+    // A host layer whose experts stream to the device makes the load upload, not wrap the map.
+    let place = Placement {
+        cpu_expert_layers: 1,
+        stream_rows: 64,
+    };
+    let model = Transformer::load_mtp(&path, &dev, &s, ROWS, place);
+    std::fs::remove_file(&path).unwrap();
+    let mut run = Run::on(s, model.expect("the model loads"), &dev, 1);
+    let dr = MtpDrafter::new(&run.model, &run.s, ROWS as usize, CTX as u32)
+        .unwrap()
+        .expect("the MTP block");
+    let toks: Vec<u32> = tokens(40, 3).iter().map(|&t| t as u32).collect();
+    let ids: Vec<i32> = toks.iter().map(|&t| t as i32).collect();
+    let n = toks.len();
+    let taps = dr.taps(n).unwrap();
+    run.step_by(&[Part::prefill(0, 0, &ids)], |m, s, b, st, kv, l| {
+        m.forward_state(s, b, st, kv, l, Some(&taps))
+    })
+    .unwrap();
+    // The MTP block's weights, after the table, in a guess.
+    let mut c = dr.cache(&run.model, &run.s).unwrap();
+    dr.observe(&run.model, &run.s, &mut c, n, 0..n as u32, &toks)
+        .unwrap();
+    dr.propose(&run.model, &run.s, &c, toks[n - 1], &toks, 2)
+        .unwrap();
+    let logits = dr.last_logits(&run.s).unwrap();
+    assert!(!logits.is_empty() && logits.iter().all(|x| x.is_finite()));
+}
+
 #[test]
 fn qwen4_history_pages_give_the_in_memory_logits() {
     let metal = Device::open(0)
@@ -1649,6 +1784,50 @@ fn a_last_row_snapshot_after_a_rejected_guess_holds_its_state() {
         got.extend(run.step(&[Part::decode(0, 15, next[4])]));
         same(&want, &got, name);
         assert_eq!(run.model.check_spares_free(), Some(spares), "{name}");
+    }
+}
+
+/// A copy of a slot onto itself ([`Transformer::copy_slot`]) takes a slot that lives in a spare (a
+/// check that kept only its first row, checks that do not fold) home and frees the spare, its state
+/// as it was; the sequence then runs on as a run that never guessed. Onto itself again, a slot that
+/// lives home moves nothing.
+#[test]
+fn a_copy_onto_itself_takes_a_spare_home() {
+    for (arch, name) in [
+        (Arch::Qwen35Moe, "q35-self-copy"),
+        (Arch::Qwen4, "q4-self-copy"),
+    ] {
+        let path = model_file(arch, name);
+        let dev = Device::open(CPU).unwrap();
+        let mut run = Run::new(&path, &dev, 3).unfolded();
+        std::fs::remove_file(&path).unwrap();
+        let spares = run.model.check_spares_free().expect("checks take spares");
+        let (p, g, next) = (tokens(10, 91), tokens(3, 92), tokens(4, 93));
+        // Slot 1 runs what slot 0 keeps: the prompt, the guess's first row, then the next rows.
+        run.sequence(1, &p, 10);
+        run.step(&[Part::prefill(1, 10, &g[..1])]);
+        let want = run.step(&[Part::prefill(1, 11, &next)]);
+        run.sequence(0, &p, 10);
+        check(&mut run, 10, &g, 1, &[]);
+        assert_eq!(
+            run.model.check_spares_free(),
+            Some(spares - 1),
+            "{name}: slot 0 in a spare"
+        );
+        let state = run.model.state_bytes(&run.s, 0).unwrap();
+        run.model.copy_slot(&run.s, 0, 0).unwrap();
+        assert_eq!(
+            run.model.check_spares_free(),
+            Some(spares),
+            "{name}: slot 0 home"
+        );
+        assert!(
+            run.model.state_bytes(&run.s, 0).unwrap() == state,
+            "{name}: the state moved as it was"
+        );
+        run.model.copy_slot(&run.s, 0, 0).unwrap();
+        assert_eq!(run.model.check_spares_free(), Some(spares), "{name}");
+        same(&want, &run.step(&[Part::prefill(0, 11, &next)]), name);
     }
 }
 
@@ -2113,7 +2292,11 @@ fn mixed_arm(
         tokens(320, 74),
     );
     let (ga, gb) = (tokens(8, 75), tokens(10, 76));
+    // From the next alloc_checks: the checks again, so `late` holds for this arm's run.
     run.model.set_late_folds(late);
+    run.model
+        .alloc_checks(&run.s, Transformer::CHECK_SLOTS)
+        .unwrap();
     for slot in 0..5 {
         run.model.reset_state(&run.s, slot).unwrap();
     }
@@ -2222,6 +2405,61 @@ fn a_mixed_step_matches_its_checks_then_its_prompt() {
         }
     }
     std::fs::remove_file(&path).unwrap();
+}
+
+/// A sequence whose last check left a late fold, its next turn a prompt chunk in the very next
+/// check step (beside another sequence's check), runs that fold before the step, as before a step
+/// of its own: the step's checks' part takes only its checks' folds. Its logits at every row and
+/// every slot's state bytes match the chunk's rows one decode step each after the check step, bit
+/// for bit. With the chunk's fold routed into the checks' part, the CPU's fold refused the step
+/// (InvalidArg); Metal's, which clamps a count past its rows, would fold fewer rows.
+#[test]
+fn a_prompt_chunk_after_its_own_check_runs_its_fold_first() {
+    let path = model_file(Arch::Qwen35Moe, "chunk-after-check");
+    let dev = Device::open(CPU).unwrap();
+    let (pa, pb) = (tokens(10, 81), tokens(7, 82));
+    let (ga, gb, next) = (tokens(8, 83), tokens(5, 84), tokens(12, 85));
+    let [split, mixed] = [false, true].map(|mixed| {
+        let mut run = mixed_run(&path, &dev);
+        run.sequence(0, &pa, 10);
+        run.sequence(1, &pb, 7);
+        // A and B check; B keeps 3 of its 5 rows, its fold queued.
+        run.model.begin_check(&run.s, 0, 4).unwrap();
+        run.model.begin_check(&run.s, 1, 5).unwrap();
+        run.check = true;
+        let mut logits = run.step(&[Part::prefill(0, 10, &ga[..4]), Part::prefill(1, 7, &gb)]);
+        run.check = false;
+        run.model.end_check(&run.s, 0, 2).unwrap();
+        run.model.end_check(&run.s, 1, 3).unwrap();
+        run.model.settle_checks(&run.s).unwrap();
+        // A checks again; B's next turn reads its prompt, in the same step or after it.
+        run.model.begin_check(&run.s, 0, 4).unwrap();
+        run.check = true;
+        let mut parts = vec![Part::prefill(0, 12, &ga[4..])];
+        if mixed {
+            parts.push(Part::prefill(1, 10, &next));
+            run.prompts = 1;
+        }
+        logits.extend(run.step(&parts));
+        (run.check, run.prompts) = (false, 0);
+        run.model.end_check(&run.s, 0, 3).unwrap();
+        run.model.settle_checks(&run.s).unwrap();
+        if !mixed {
+            for (t, &tok) in next.iter().enumerate() {
+                logits.extend(run.step(&[Part::decode(1, 10 + t as i32, tok)]));
+            }
+        }
+        logits.extend(run.step(&[Part::decode(0, 15, pa[0]), Part::decode(1, 22, pb[0])]));
+        let states: Vec<Vec<u8>> = (0..5)
+            .map(|slot| run.model.state_bytes(&run.s, slot).unwrap())
+            .collect();
+        (logits, states)
+    });
+    std::fs::remove_file(&path).unwrap();
+    same(&split.0, &mixed.0, "a chunk after its own check");
+    for (slot, (x, y)) in split.1.iter().zip(&mixed.1).enumerate() {
+        assert!(x == y, "slot {slot}'s state differs");
+    }
 }
 
 /// How far a device's logits for some rows sit from a reference's, per part of a step's rows: each row's largest
@@ -3792,7 +4030,13 @@ fn hybrid_bytes_counts_what_the_load_takes() {
     // Its spares hold whole slots, and its record a step's conv inputs past the layers'.
     assert_eq!(spares(Arch::Qwen4, 4) - spares(Arch::Qwen4, 3), slot);
     let conv_inputs = 2 * 64 * tiny::HC * D;
-    assert!(spares(Arch::Qwen4, 1) - slot >= conv_inputs + 4 * 4 * 64);
+    let record = spares(Arch::Qwen4, 1) - slot;
+    assert!(record >= conv_inputs + 4 * 4 * 64);
+    // Folding, as the hybrid's: no spare, the record alone, in halves where folds run late (each
+    // half the record above: 96 rows of whole 256-byte tiles).
+    assert_eq!(folded(Arch::Qwen4, 4), halves * record);
+    assert_eq!(folded(Arch::Qwen4, 1), folded(Arch::Qwen4, 8));
+    assert_eq!(folded(Arch::Qwen4, 0), 0);
 }
 
 /// Some row of `a` and `b` differs.

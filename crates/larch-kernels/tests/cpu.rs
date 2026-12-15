@@ -998,4 +998,12 @@ fn copy_moves_bytes_in_stream_order() {
     assert!(matches!(s.copy(&a, 250, &b, 0, 8), Err(KError::InvalidArg)));
     assert!(matches!(s.copy(&a, 0, &b, 250, 8), Err(KError::InvalidArg)));
     assert!(matches!(s.copy(&a, 0, &a, 8, 16), Err(KError::InvalidArg)));
+    // A host buffer shared for copies out is read-only: a target refused, a source still.
+    let mut shared = Buffer::alloc_host(&dev, 64).unwrap();
+    let _reader = shared.share_host().unwrap();
+    assert!(matches!(
+        s.copy(&a, 0, &shared, 0, 8),
+        Err(KError::InvalidArg)
+    ));
+    s.copy(&shared, 0, &b, 0, 8).unwrap();
 }

@@ -2206,6 +2206,14 @@ impl Transformer {
         };
         // Qwen 4's row views of a planes matrix are checked to fall on tiles where the loader splits them.
         let views = cfg.arch == Arch::Qwen4;
+        // Its fused `attn_qkv_gate` splits at the conv channels (qkv, then z: `qwen35::Gdn::load`),
+        // and `split` below refuses a view of a planes matrix off a tile: it converts only where
+        // that row is on one, and loads native elsewhere.
+        let split_at = qwen35::Hybrid::from_gguf(&g, &cfg)?.map(|h| h.channels().unsigned_abs());
+        let views_on_tiles = |name: &str| {
+            !name.ends_with(".attn_qkv_gate.weight")
+                || split_at.is_some_and(|row| planes::views_on_tiles(&[row]))
+        };
         let dense_spans = |dense: bool| -> Vec<planes::Span> {
             (g.tensors.iter())
                 .filter(|t| t.offset + t.bytes <= end.saturating_sub(g.data_offset))
@@ -2216,12 +2224,13 @@ impl Transformer {
                         .then(|| planes::span(name, native, dims, off, bytes))
                         .flatten())
                     .or_else(|| {
+                        let views = views && views_on_tiles(name);
                         dense.then(|| planes::dense_span(name, native, dims, off, bytes, views))?
                     })
                 })
                 .collect()
         };
-        let planes_spans: Vec<planes::Span> = match want_experts {
+        let mut planes_spans: Vec<planes::Span> = match want_experts {
             // Dense planes alone (Qwen 4 under LARCH_METAL_DENSE_PLANES=1): its experts may be in the SSD store or
             // expert tables, which the dense projections never are, and a host embedding stays in the file map
             // as a mapped load's does (`rows_map` below); host layers or a mixed layer keep the load native, as
@@ -2322,7 +2331,6 @@ impl Transformer {
             _ => None,
         };
         let file_mapped = mapped.is_some();
-        let expert_planes = !planes_spans.is_empty();
         let base = if file_mapped { g.data_offset } else { 0 };
         // What the weights buffer leaves out, by data-section offset: the host experts and, on an
         // upload, the side-only floats (the side buffer reads them from the file), a host
@@ -2347,9 +2355,15 @@ impl Transformer {
         if let Some(w) = gone.windows(2).find(|w| w[0].0 + w[0].1 > w[1].0) {
             return Err(LoadError::BadGguf(code::TENSOR, g.data_offset + w[1].0));
         }
+        // A planes load uploads, without what is gone, in whole 32-byte units
+        // ([`planes::left_out`]): every tensor keeps its file offset modulo 32, though Qwen 4's
+        // Q8_0 n-gram table need not be whole 32 bytes. A planes weight the file itself places off
+        // Metal's 16 bytes loads native, as one the planes kernels refuse would fail its first step.
+        planes::keep_placed(&mut planes_spans, &gone);
+        let expert_planes = !planes_spans.is_empty();
         // A tensor's offset in its buffer: a host expert's among the host experts, the host
         // embedding's at the start of its table, any other's in the data section without what is
-        // gone. Any other tensor that meets gone bytes (an alias at its start, or inside it, or a
+        // gone (as the upload leaves it out, [`planes::left_out`]). Any other tensor that meets gone bytes (an alias at its start, or inside it, or a
         // read of a side-only float) would sit in none: BadGguf.
         let sum_before = |spans: &[(u64, u64)], off: u64| -> u64 {
             spans.iter().take_while(|r| r.0 < off).map(|r| r.1).sum()
@@ -2368,7 +2382,7 @@ impl Transformer {
             // A mapped load's gone bytes are only host and store experts, in the gaps between its wraps.
             match file_mapped {
                 true => Ok(t.offset),
-                false => Ok(t.offset - sum_before(&gone, t.offset)),
+                false => Ok(t.offset - planes::gone_before(&gone, t.offset)),
             }
         };
 
@@ -2880,7 +2894,7 @@ impl Transformer {
                 }
                 // The device's tensors without what is gone; past maxBufferLength (14.3 GB on a
                 // 24 GB M5) in two buffers split as the wraps are.
-                let dev_len = data_len - gone.iter().map(|r| r.1).sum::<u64>();
+                let dev_len = data_len - gone.iter().map(|r| planes::left_out(r.1)).sum::<u64>();
                 let whole = match dev_len <= max_buffer {
                     true => alloc(dev_len),
                     false => Err(LoadError::DoesNotFit {
@@ -2995,7 +3009,10 @@ impl Transformer {
                         // A side-only float: the side buffer reads it from the file below.
                         _ => {}
                     }
-                    (gpu_at, at) = (gpu_at + start - at, start + bytes);
+                    // The run's bytes past whole 32-byte units stay as padding, so the tensors
+                    // after it keep their file offsets modulo 32 (`place_of`).
+                    let pad = bytes - planes::left_out(bytes);
+                    (gpu_at, at) = (gpu_at + start - at + pad, start + bytes);
                 }
                 copy(at, data_len - at, s, &gpu, gpu_at)?;
                 cache_dev = slots;
@@ -3419,6 +3436,13 @@ impl Transformer {
     #[doc(hidden)]
     pub fn refuse_h2_fused(&mut self, refuse: bool) {
         self.refuse_h2 = refuse;
+    }
+
+    /// Runs the shared expert inside the routed experts' passes where it may, as Metal does by default
+    /// ([`Fused::moe_shared`]), so a test reaches that path on the CPU devices, which run its sequence.
+    #[doc(hidden)]
+    pub fn set_moe_shared(&mut self, on: bool) {
+        self.fused_on.moe_shared = on;
     }
 
     /// A fused entry's `call`, or UNSUPPORTED without it under [`Transformer::refuse_fused`], or under
@@ -4898,7 +4922,7 @@ impl Model for Transformer {
         self.set_state_bytes(s, slot, bytes)
     }
 
-    fn grow_state(&mut self, s: &Stream, want: u32, room: u64) -> Result<u32, KError> {
+    fn grow_state(&mut self, s: &Stream, want: u32, room: u64) -> Result<crate::Grown, KError> {
         self.grow_slots(s, want, room)
     }
 
@@ -5312,9 +5336,13 @@ impl Transformer {
                 router,
                 host,
                 shared,
+                cold,
                 ..
             } if self.moe_in_fusable(i, shared.as_ref(), rows) => {
-                let inside = self.moe_shared_inside(i, host, shared.as_ref(), rows);
+                // A mixed layer's experts take no fused entry (below), so its shared expert's
+                // activation is made here, not left to their passes.
+                let inside =
+                    cold.is_none() && self.moe_shared_inside(i, host, shared.as_ref(), rows);
                 Some(self.fused_moe_in(
                     s,
                     i,
@@ -5848,7 +5876,7 @@ impl Transformer {
         }
         // The taps' layers, dtypes and shapes are checked before the first op; row values are not.
         // ponytail: Qwen 4 taps only its final streams, the MTP block's input; tap its layers' streams
-        // when a drafter reads them.
+        // when a drafter reads them, and let `DraftShape::fits` take Qwen 4 then.
         if taps.is_some_and(|t| !t.layers.is_empty()) && self.q4.is_some() {
             return Err(KError::Unsupported);
         }

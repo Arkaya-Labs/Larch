@@ -290,6 +290,27 @@ pub fn context_rows(seq: &[i32], rows: std::ops::Range<usize>, n: usize) -> Vec<
         .collect()
 }
 
+/// The recurrent state a [`Model::grow_state`] left: the slots it holds, and whether they sit in
+/// the buffers they did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Grown {
+    /// In the buffers it had: whatever recorded their addresses (a captured graph) still reads it.
+    Kept(u32),
+    /// In new buffers, every slot's state kept: a graph captured on the old ones is stale. A grow
+    /// that found no memory once the old buffers had gone back puts the state back so, with the
+    /// slots it had.
+    Moved(u32),
+}
+
+impl Grown {
+    /// The slots the state holds.
+    pub fn slots(self) -> u32 {
+        match self {
+            Grown::Kept(n) | Grown::Moved(n) => n,
+        }
+    }
+}
+
 /// What the engine drives: a config and one forward pass per step.
 pub trait Model: Send {
     fn config(&self) -> &ModelConfig;
@@ -428,8 +449,11 @@ pub trait Model: Send {
     }
 
     /// Between steps: grows the recurrent state to the most slots up to `want` whose buffers fit
-    /// `room` bytes beside the current ones, keeping every slot's state; the slots it now holds.
-    fn grow_state(&mut self, _s: &Stream, _want: u32, _room: u64) -> Result<u32, KError> {
+    /// `room` bytes beside the current ones, keeping every slot's state; what it left ([`Grown`]).
+    /// A grow that finds no memory leaves the slots it had. `Unsupported` where the model cannot
+    /// grow, state unchanged; any other error leaves no state to step on (it could not be put
+    /// back, or the device failed).
+    fn grow_state(&mut self, _s: &Stream, _want: u32, _room: u64) -> Result<Grown, KError> {
         Err(KError::Unsupported)
     }
 

@@ -151,6 +151,46 @@ pub fn converts_dense(name: &str, dtype: DType, dims: &[u64], views: bool) -> bo
         && n.is_multiple_of(TILE_ROWS)
 }
 
+/// Whether row views of a planes matrix that start at `starts` (each ending where the next starts, or
+/// at the matrix's end, whole tiles by [`converts_dense`]) fall on its tiles, as the loader takes them.
+pub fn views_on_tiles(starts: &[u64]) -> bool {
+    starts.iter().all(|s| s.is_multiple_of(TILE_ROWS))
+}
+
+/// The alignment an upload keeps every tensor's file offset to, modulo: the GGUF default
+/// (`general.alignment`), past Metal's 16 bytes for the planes kernels' uint4 loads and the
+/// 4-byte f32 weights `Tensor::new` asks for.
+pub const GONE_ALIGN: u64 = 32;
+
+/// The bytes an upload leaves out of the device buffer for a gone run of `bytes`: whole
+/// [`GONE_ALIGN`] units, the rest kept as padding, so the tensors after it keep their file
+/// offsets modulo [`GONE_ALIGN`]. Leaving out the run's own bytes moved them by any amount: a
+/// Q8_0 table of three 34-byte blocks put a 32-byte aligned f32 weight after it at 2 modulo 4.
+pub fn left_out(bytes: u64) -> u64 {
+    bytes / GONE_ALIGN * GONE_ALIGN
+}
+
+/// The bytes an upload leaves out before data-section offset `off`, for the gone runs `gone`
+/// (sorted `(offset, bytes)`): a tensor at `off` sits at `off - gone_before(gone, off)`.
+pub fn gone_before(gone: &[(u64, u64)], off: u64) -> u64 {
+    (gone.iter().take_while(|r| r.0 < off))
+        .map(|r| left_out(r.1))
+        .sum()
+}
+
+/// Keeps the spans an upload without the data-section bytes `gone` (sorted `(offset, bytes)` runs)
+/// places where Metal's planes kernels read them: 16-byte aligned, for their uint4 loads (backend.mm
+/// `pl_dense_takes` and `moe_planes` refuse a planes weight off it at its first step). The upload
+/// keeps offsets modulo [`GONE_ALIGN`] ([`left_out`]), so only a tensor the file itself places
+/// off 16 bytes, or one that gone bytes run into, loads native instead.
+pub fn keep_placed(spans: &mut Vec<Span>, gone: &[(u64, u64)]) {
+    spans.retain(|p| {
+        let end = p.off.saturating_add(p.bytes.max(1));
+        let crossed = gone.iter().any(|&(o, b)| p.off < o + b && o < end);
+        !crossed && (p.off - gone_before(gone, p.off)).is_multiple_of(16)
+    });
+}
+
 /// Whether LARCH_METAL_DENSE_PLANES_FORMATS (a comma list of q3_k, q4_k, q5_k, q6_k, q8_0; unset: all) lets
 /// [`converts_dense`] rewrite a dense matrix of `dtype`. On m18's 1-row decode (13 Dec, M5) the planes column tile
 /// read Q6_K matrices much faster than the native kernel and Q8_0 about even, so a load may keep Q8_0 native.
@@ -369,6 +409,53 @@ mod tests {
         assert!(!takes(DType::Q4K, 2048, 96)); // n not whole 64-row tiles
         assert!(!takes(DType::Q4K, 2048, 0));
         assert!(!takes(DType::F16, 2048, 512)); // no planes format
+    }
+
+    /// A fused matrix converts only where its row views fall on tiles: Qwen 4's 8,192 + 4,096 rows
+    /// do, 128 rows split 96 + 32 do not (the loader refuses such views of a planes matrix).
+    #[test]
+    fn a_fused_matrix_converts_where_its_views_fall_on_tiles() {
+        assert!(views_on_tiles(&[8192]));
+        assert!(views_on_tiles(&[0, 64, 128]));
+        assert!(!views_on_tiles(&[96]));
+        assert!(!views_on_tiles(&[64, 100]));
+    }
+
+    /// The upload leaves gone bytes out in whole 32-byte units, so a planes weight after a Q8_0
+    /// table of three 34-byte blocks (and 10 more bytes) keeps its file alignment and stays planes;
+    /// one the file places off 16 bytes, or one that gone bytes run into (a crafted file; the load
+    /// then refuses it), loads native.
+    #[test]
+    fn a_planes_weight_keeps_its_alignment_after_the_gone_bytes() {
+        let span = |off| Span {
+            off,
+            bytes: 64,
+            tile: 64,
+            native: DType::Q8_0,
+            k: 256,
+        };
+        let gone = [(0, 34 * 3), (512, 10)];
+        assert_eq!(gone_before(&gone, 256), 96);
+        assert_eq!(gone_before(&gone, 1024), 96);
+        let mut spans = vec![span(256), span(1024), span(2048), span(2056)];
+        keep_placed(&mut spans, &gone);
+        assert_eq!(spans, [span(256), span(1024), span(2048)]);
+        let mut inside = vec![span(32)];
+        keep_placed(&mut inside, &[(0, 16), (16, 64)]);
+        assert_eq!(inside, []);
+    }
+
+    /// Every offset after gone runs of any length keeps its value modulo 32: a 32-byte aligned
+    /// f32 weight after the 102-byte table stays 4-byte aligned in the upload.
+    #[test]
+    fn gone_runs_keep_offsets_modulo_32() {
+        for bytes in [1u64, 16, 31, 32, 33, 102, 1000] {
+            let gone = [(64, bytes)];
+            let next = (64 + bytes).div_ceil(32) * 32;
+            let at = next - gone_before(&gone, next);
+            assert_eq!(at % 32, 0, "{bytes} bytes gone");
+            assert!(at >= 64 && at <= next);
+        }
     }
 
     #[test]
