@@ -1140,8 +1140,9 @@ fn facts_parse_from_a_list_with_text_around_it() {
 
 #[test]
 fn only_the_reply_brackets_alone_is_nothing_found() {
-    // `[]`, blanks around it aside, is the one way to say the excerpt does not help.
-    for nothing in ["[]", " [] ", "\n[]\n"] {
+    // `[]`, blanks around it or a whole json fence aside, is the one way to say the excerpt does
+    // not help: the workers' grammar allows the fence (Qwen 4).
+    for nothing in ["[]", " [] ", "\n[]\n", "```json\n[]\n```"] {
         assert_eq!(
             parse_facts(nothing, Finish::Eos).unwrap(),
             [],
@@ -1157,7 +1158,8 @@ fn only_the_reply_brackets_alone_is_nothing_found() {
         "[",
         "[ ]",
         "[\n]",
-        "```json\n[]\n```",
+        "```json\n[ ]\n```",
+        "```json\n[]",
         "[]\n\nNothing in the excerpt is about the cabin.",
         "[{\"line\": 3, \"claim\": \"x\",}]\n[]",
         "[]\n{\"line\": 3, \"claim\": \"Rent\"}",
@@ -1190,7 +1192,10 @@ fn a_reply_that_is_no_list_of_facts_gets_a_message_for_the_model() {
             "missing field `line`",
         ),
         ("[ ]", "the reply [] alone"),
-        ("```json\n[]\n```", "the reply [] alone, with no fence"),
+        (
+            "Here:\n```json\n[]\n```",
+            "the reply [] alone, with no fence",
+        ),
         ("[]\nNothing here.", "the reply [] alone"),
     ] {
         let e = parse_facts(reply, Finish::Eos).unwrap_err().to_string();
@@ -3028,8 +3033,12 @@ fn a_docs_questions_outcome_is_scored_on_ask_docs_first_line() {
 fn the_facts_grammar_allows_only_lists_parse_facts_reads() {
     let g = facts_grammar();
     let held = |text: &str| larch::api::grammar::matches(&g, text).unwrap();
+    // A list may stand in a json fence: Qwen 4 opens every JSON reply with one, and held to a
+    // bare list it wrote [] for every excerpt, the answer's too (Mac, 14 Dec).
     for list in [
         "[]",
+        "```json\n[]\n```",
+        "```json\n[{\"line\": 12, \"claim\": \"the rent is $1,850\"}]\n```",
         r#"[{"line": 12, "claim": "the rent is $1,850"}]"#,
         // A list over lines, with an escaped quote in a claim.
         r#"[
@@ -3046,6 +3055,8 @@ fn the_facts_grammar_allows_only_lists_parse_facts_reads() {
         r#"[{"claim": "x"}]"#,
         r#"[{"line": 1, "claim": "x", "quote": "y"}]"#,
         r#"Here: [{"line": 1, "claim": "x"}]"#,
+        "```json\n[]",
+        "```\n[]\n```",
     ] {
         assert!(!held(other), "{other}");
     }

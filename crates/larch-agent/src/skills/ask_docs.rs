@@ -8,7 +8,7 @@ use std::{
     fmt, fs, io,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -404,7 +404,7 @@ pub fn parse_facts(text: &str, finish: Finish) -> Result<Vec<Fact>, FactsError> 
 /// non-empty JSON list of `T` that starts at a `[`. `cut` says the reply ended at `max_tokens`,
 /// which is then the error when no list parses.
 pub(crate) fn parse_list<T: DeserializeOwned>(text: &str, cut: bool) -> Result<Vec<T>, FactsError> {
-    if text.trim() == "[]" {
+    if unfenced(text) == Some("[]") {
         return Ok(Vec::new());
     }
     // The failed parse that read furthest: where it stopped, and why.
@@ -438,6 +438,19 @@ pub(crate) fn parse_list<T: DeserializeOwned>(text: &str, cut: bool) -> Result<V
     Err(FactsError::Json(e))
 }
 
+/// The fence `list_grammar` lets a list stand in: a model that opens every JSON reply with one
+/// (Qwen 4), held to `[` or `[]` first, wrote `[]` for every excerpt, the answer's too (Mac, 14 Dec).
+const FENCE: (&str, &str) = ("```json\n", "\n```");
+
+/// `text` trimmed, out of `FENCE` when it stands in one; `None` when the fence is not whole.
+fn unfenced(text: &str) -> Option<&str> {
+    let text = text.trim();
+    match text.strip_prefix(FENCE.0) {
+        Some(rest) => rest.strip_suffix(FENCE.1),
+        None => Some(text),
+    }
+}
+
 /// What a worker may write: `[]` alone, or a list of `{"line", "claim"}` objects, which
 /// `parse_facts` always reads. A small model held to nothing wrote a lone object, `{"line": 12,
 /// ...}`, for most excerpts (the audit log of 28 Oct 2026, 40 of 53 failed replies), and a retry
@@ -452,16 +465,17 @@ pub fn facts_grammar() -> Grammar {
     list_grammar(&fact).expect("the fact's schema has a regex")
 }
 
-/// `[]` alone, or a list of what the JSON schema `item` describes: the grammar `parse_list`
-/// always reads.
+/// `[]` alone, or a list of what the JSON schema `item` describes, either one bare or in a
+/// ```` ```json ```` fence (`FENCE`): the grammar `parse_list` always reads.
 pub(crate) fn list_grammar(item: &Value) -> Result<Grammar, GrammarError> {
     let item = json_schema_regex(item)?;
     // The engine's JSON whitespace (`grammar::WS`), but none in an empty list, which
     // `parse_list` takes only as `[]`.
     let ws = r"(?: |\n {0,16})?";
+    let list = format!(r"\[(?:\]|{ws}{item}(?:{ws},{ws}{item})*{ws}\])");
     Ok(Grammar {
         trigger: None,
-        pattern: format!(r"\[(?:\]|{ws}{item}(?:{ws},{ws}{item})*{ws}\])"),
+        pattern: format!(r"(?:{list}|```json\n{list}\n```)"),
     })
 }
 
@@ -2118,13 +2132,15 @@ impl Skill for AskDocs {
         workers: Workers,
         input: &SkillInput,
     ) -> Result<SkillRun, SkillError> {
-        self.run_until(larch, ctx, workers, input, false, &AtomicBool::default())
+        let stop = AtomicBool::default();
+        self.run_until(larch, ctx, workers, input, false, &mut Vec::new(), &stop)
     }
 }
 
 impl AskDocs {
     /// `run`, which `stop` ends with `EngineError::Cancelled`: no worker group starts once it is
     /// set, and every stream of the workers and of the answer is dropped before its next token.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_until(
         &self,
         larch: &Larch,
@@ -2132,10 +2148,11 @@ impl AskDocs {
         workers: Workers,
         input: &SkillInput,
         all: bool,
+        read: &mut Vec<(PathBuf, u32)>,
         stop: &AtomicBool,
     ) -> Result<SkillRun, SkillError> {
         let mut log = Log::new(ctx, NAME);
-        let gathered = log.step(
+        let mut gathered = log.step(
             "gather",
             || gather_in(ctx, (!all).then_some(input.folder.as_str()), stop),
             |g| {
@@ -2143,6 +2160,18 @@ impl AskDocs {
                        "unlisted": g.unlisted.len(), "head": head(g, &input.folder)})
             },
         )?;
+        // A retry in the same turn reads parts the last call did not: ranked again with other words,
+        // a 319-part tax guide's best 7 were mostly the same 7 (Mac, 14 Dec). The count stays the
+        // documents' own.
+        let parts = gathered.chunks.len();
+        let place = |c: &Chunk| (Path::new(&input.folder).join(&c.file), c.line);
+        let left: Vec<Chunk> = (gathered.chunks.iter())
+            .filter(|c| !read.contains(&place(c)))
+            .cloned()
+            .collect();
+        if !left.is_empty() {
+            gathered.chunks = left;
+        }
         let request = |f: &Facts| answer_request(self.family, &input.question, f, &gathered.texts);
         let source = Source {
             gathered: &gathered,
@@ -2182,15 +2211,12 @@ impl AskDocs {
                 "_None of the {} excerpts shares a word with the question, so none was read._",
                 gathered.chunks.len()
             ));
-        } else if answered == NOT_FOUND && chosen.len() < gathered.chunks.len() {
+        } else if answered == NOT_FOUND && chosen.len() < parts {
             // "Do not answer" is the parts' that were read: the chat may ask again with other
             // words (`run::NOT_IN_PARTS`), and the person knows the rest was not read.
-            notes.push(format!(
-                "_Read {} of {}{PARTS_READ}",
-                chosen.len(),
-                gathered.chunks.len()
-            ));
+            notes.push(format!("_Read {} of {parts}{PARTS_READ}", chosen.len()));
         }
+        read.extend(chosen.iter().map(|&(i, _)| place(&gathered.chunks[i])));
         notes.extend(unread(&gathered));
         let markdown = [answered.clone()]
             .into_iter()
@@ -3062,6 +3088,8 @@ pub(crate) struct DocsTool {
     pub(crate) engine: Option<(Larch, AskDocs, Workers)>,
     /// Ends the run when set (`AskDocs::run_until`): a chat sets it when its turn is dropped.
     pub(crate) stop: Arc<AtomicBool>,
+    /// The parts this turn's earlier calls read, which a retry leaves out (`AskDocs::run_until`).
+    pub(crate) read: Arc<Mutex<Vec<(PathBuf, u32)>>>,
 }
 
 impl crate::tool::Tool for DocsTool {
@@ -3118,7 +3146,8 @@ impl crate::tool::Tool for DocsTool {
             question: question.into(),
             search: search.into(),
         };
-        match skill.run_until(larch, ctx, *workers, &input, all, &self.stop) {
+        let mut read = (self.read.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
+        match skill.run_until(larch, ctx, *workers, &input, all, &mut read, &self.stop) {
             // The folder too, so "which folder did you read?" has an answer (a user's chat named
             // another one).
             Ok(run) => {

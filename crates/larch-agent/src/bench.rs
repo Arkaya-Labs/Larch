@@ -3251,6 +3251,7 @@ fn before(
         ask_docs::TOOL => Box::new(ask_docs::DocsTool {
             engine: Some((larch.clone(), skill, workers)),
             stop,
+            read: Default::default(),
         }),
         name => {
             let found = (builtin.get(name)).filter(|t| t.spec().permission == Permission::Read);

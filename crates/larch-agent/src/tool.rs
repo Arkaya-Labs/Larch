@@ -163,6 +163,24 @@ impl ToolCtx {
         self.resolve_in(path, true, true)
     }
 
+    /// The attached file a relative `path` names: its file name alone, or as the chat's document
+    /// list shows it, after its letter ("A. Pub 590-A.pdf, 62 pages"). Below an attached file
+    /// nothing is, so either name joined onto the first attachment failed: "A. Pub 590-A.pdf" with
+    /// "Not a directory" (Mac, 14 Dec), the bare name as denied.
+    fn attached_file(&self, path: &Path) -> Option<PathBuf> {
+        let name = path.to_str().filter(|_| path.is_relative())?;
+        let unlettered = name.split_once(". ").and_then(|(letter, rest)| {
+            let letter =
+                (1..=2).contains(&letter.len()) && letter.bytes().all(|b| b.is_ascii_uppercase());
+            letter.then_some(rest)
+        });
+        let names = std::iter::once(name).chain(unlettered);
+        names
+            .flat_map(|n| self.allowed.iter().map(move |a| (n, a)))
+            .find(|(n, a)| a.file_name().is_some_and(|f| f == *n) && a.is_file())
+            .map(|(_, a)| a.clone())
+    }
+
     // ponytail: lexical canonicalize check; port the descriptor walk from the orchestrator's writable_root_containment when the terminal tool lands
     fn resolve_in(&self, path: &str, new: bool, deep: bool) -> Result<PathBuf, ToolError> {
         let denied = || ToolError::Denied(path.into());
@@ -180,7 +198,9 @@ impl ToolCtx {
             // The system prompt shows the folder by its path, so a model writes "demo/a.md" (or
             // "demo") for demo's a.md; that is the folder itself unless it holds a "demo" too.
             match root.file_name().map(|name| expanded.strip_prefix(name)) {
-                Some(Ok(rest)) if fs::symlink_metadata(&joined).is_err() => root.join(rest),
+                _ if fs::symlink_metadata(&joined).is_ok() => joined,
+                _ if let Some(file) = self.attached_file(&expanded) => file,
+                Some(Ok(rest)) => root.join(rest),
                 _ => joined,
             }
         } else {
@@ -607,6 +627,7 @@ impl Registry {
         tools.push(Box::new(crate::skills::ask_docs::DocsTool {
             engine: None,
             stop: Default::default(),
+            read: Default::default(),
         }));
         tools.push(Box::new(crate::skills::web_answer::WebTool {
             engine: None,
@@ -916,6 +937,43 @@ mod tests {
         assert_eq!(ctx.resolve(&format!("/{top}/a.txt"), false).unwrap(), real);
         assert!(ctx.resolve("/etc/hostname", false).is_err());
         assert!(ctx.resolve("/larch-not-here/a.txt", true).is_err());
+    }
+
+    /// An attached file is named as the chat's document list shows it ("A. name.pdf") or by its
+    /// name alone, the second attachment too; neither is a path below the first one (Mac, 14 Dec).
+    /// A folder's own file of that name still comes first.
+    #[test]
+    fn an_attached_file_is_found_by_its_listed_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pub_ = tmp.path().join("IRS Publication 590-A (IRAs).pdf");
+        let notes = tmp.path().join("notes.md");
+        let folder = tmp.path().join("taxes");
+        fs::create_dir(&folder).unwrap();
+        for f in [&pub_, &notes, &folder.join("notes.md")] {
+            fs::write(f, "x").unwrap();
+        }
+        let ctx = |allowed: Vec<PathBuf>| ToolCtx {
+            allowed,
+            data_dir: tmp.path().into(),
+            source: String::new(),
+        };
+        let real = |p: &Path| p.canonicalize().unwrap();
+        let files = ctx(vec![pub_.clone(), notes.clone()]);
+        for name in [
+            "A. IRS Publication 590-A (IRAs).pdf",
+            "IRS Publication 590-A (IRAs).pdf",
+            ".",
+        ] {
+            assert_eq!(files.resolve(name, false).unwrap(), real(&pub_), "{name}");
+        }
+        assert_eq!(files.resolve("B. notes.md", false).unwrap(), real(&notes));
+        assert_eq!(files.resolve("notes.md", false).unwrap(), real(&notes));
+        // Not an attachment's name: still refused, and "a. " is no letter.
+        assert!(files.resolve("C. other.pdf", false).is_err());
+        assert!(files.resolve("a. notes.md", false).is_err());
+        let mixed = ctx(vec![folder.clone(), notes]);
+        let inside = real(&folder.join("notes.md"));
+        assert_eq!(mixed.resolve("notes.md", false).unwrap(), inside);
     }
 
     /// A noted registry takes a string note on any tool, and drops one of another type instead
