@@ -1400,10 +1400,24 @@ impl StepPlan {
         self.decode.contains(&id) || self.prefill.iter().any(|p| p.0 == id)
     }
 
-    /// Takes a row back out of the step; the budget it used stays spent.
-    fn unplan(&mut self, id: u64) {
+    /// Takes request `id`'s row back out of the step; the budget it used stays spent. A check
+    /// takes its `guesses` out of [`Self::guessed`], and a prompt chunk fed after the checks takes
+    /// its place out of [`Self::prompts`], so each row left keeps its kind: the engine's batch reads
+    /// the checks, then the last `prompts` entries of `prefill` as prompt chunks.
+    fn unplan(&mut self, id: u64, guesses: usize) {
         self.decode.retain(|&d| d != id);
-        self.prefill.retain(|p| p.0 != id);
+        if let Some(at) = self.prefill.iter().position(|p| p.0 == id) {
+            if guesses > 0 {
+                self.guessed = self.guessed.saturating_sub(guesses);
+                if self.guessed == 0 {
+                    // No check is left beside the prompt chunks: a plain prompt step.
+                    self.prompts = 0;
+                }
+            } else if at >= self.prefill.len() - self.prompts {
+                self.prompts -= 1;
+            }
+            self.prefill.remove(at);
+        }
         self.row_snaps.retain(|r| r.0 != id);
         self.row_cuts.retain(|r| r.0 != id);
     }
@@ -1958,7 +1972,7 @@ impl Scheduler {
         let ghost = |seq: &Seq| seq.blocks.iter().any(|&b| self.blocks.is_ghost(b));
         let holder = (self.reqs.values()).find(|r| ghost(&r.seq)).map(|r| r.id);
         if let Some(id) = holder {
-            plan.unplan(id);
+            self.unplan(plan, id);
             let lost = EngineError::Internal(crate::invalid::PAGE_FILE);
             self.finish(id, Err(lost), now);
         }
@@ -3486,6 +3500,12 @@ impl Scheduler {
         true
     }
 
+    /// [`StepPlan::unplan`] of request `id`'s row with its guesses, read before a preemption or an
+    /// end resets them.
+    fn unplan(&self, plan: &mut StepPlan, id: u64) {
+        plan.unplan(id, self.reqs.get(&id).map_or(0, |r| r.guesses));
+    }
+
     /// The engine could not read back `load` ([`Self::unspill_kv`]), its blocks partly loaded: the
     /// turn running on them, as a prefill chunk or a one-token decode row, leaves `plan` and waits
     /// to read its history again; a parked sequence still holding them (the start waited) goes
@@ -3498,7 +3518,7 @@ impl Scheduler {
         let holder = (self.running.iter().copied()).find(|id| holds(&self.reqs[id].seq));
         if let Some(id) = holder {
             // A prefill chunk or a one-token remainder in the decode rows: either leaves the plan.
-            plan.unplan(id);
+            self.unplan(plan, id);
             self.preempt(id, plan, false);
             // Its usage credits what its next start reuses, not the restore it never had.
             let r = self.reqs.get_mut(&id).expect("request");
@@ -3523,7 +3543,7 @@ impl Scheduler {
         self.prefix.forget(state);
         let starts = |r: &Req| r.state_slot == Some(slot);
         if let Some(id) = (self.running.iter().copied()).find(|id| starts(&self.reqs[id])) {
-            plan.unplan(id);
+            self.unplan(plan, id);
             self.preempt(id, plan, false);
             let r = self.reqs.get_mut(&id).expect("request");
             self.reused_prompt_tokens -= r.cached as u64;
@@ -4074,7 +4094,7 @@ impl Scheduler {
                 // ponytail: a dropped chunk's row loses all its KV even where waiting a step would
                 // have left the block free; reserve for chunks as `start` does if a bench shows
                 // preemption churn under prefill_first.
-                plan.unplan(victim);
+                self.unplan(plan, victim);
                 self.preempt(victim, plan, true);
                 plan.preempted_for_blocks += 1;
                 if victim == id {
@@ -10102,6 +10122,48 @@ mod tests {
             );
             assert_eq!(plan.counts(), (1, 1, chunk as u32), "{what}");
         }
+    }
+
+    /// The engine failing to read back a prompt chunk's restore in a step that also checks another
+    /// chat's guesses ([`Scheduler::kv_load_failed`]; a checkpoint's runs the same way): the chunk
+    /// leaves with its place among the prompt chunks, so the check stays the step's check and no
+    /// prompt chunk is left to feed. The counts used to keep the gone chunk, so the engine's batch
+    /// read the check as a prompt chunk (or a tail from before the start of `prefill`), which the
+    /// model refused and `larch serve` stopped on. The check completes, and the turn waits at the
+    /// front of the queue to start again.
+    #[test]
+    fn a_failed_restore_beside_a_check_keeps_the_check() {
+        let (mut s, limits, _rx) = guessing(64, &[(1, 3)]);
+        s.guess_in_prompt = true;
+        for t in 1..3 {
+            let plan = s.schedule(&limits, t);
+            s.complete(&plan, [token(1)], t);
+        }
+        let (r, _rx2, _) = req(2, vec![6; 100], 1000, 0);
+        s.admit(r);
+        let mut plan = s.schedule(&limits, 3);
+        assert_eq!((plan.guessed, plan.prompts), (4, 1));
+        assert_eq!(plan.checks(), [(1, 4, 5)]);
+        let load = KvLoad {
+            session: 0,
+            blocks: vec![s.reqs[&2].seq.blocks[0]],
+            skip: 0,
+            total: 1,
+            file: tempfile::tempfile().unwrap(),
+        };
+        s.kv_load_failed(&load, &mut plan);
+        assert_eq!((plan.guessed, plan.prompts), (4, 0));
+        assert_eq!(plan.checks(), [(1, 4, 5)]);
+        assert_eq!(plan.counts(), (1, 0, 0));
+        assert_eq!(s.waiting.front(), Some(&2));
+        s.complete(&plan, [token(1)], 3);
+        assert_eq!(s.reqs[&1].seq.n_kv, 5, "the check fed its last token");
+        let plan = s.schedule(&limits, 4);
+        assert!(
+            plan.prefill.iter().any(|p| p.0 == 2),
+            "the turn starts again"
+        );
+        s.check();
     }
 
     /// A check beside a decode row is no prompt chunk, so it arms no pacing wait.
