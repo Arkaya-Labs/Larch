@@ -669,6 +669,41 @@ static void kv_pages() {
   BAD(larch_kv_write(st, &k16, &k16, &s0, &q8_16));
 }
 
+// A q8_0 page reads as larch_kv_pool says, the int8 times its f16 scale rounded to f16 (as llama.cpp's kernels
+// read it), so it holds f16's range less what the scale's rounding adds. Two rows of equal keys, so each weighs
+// 1/2, over values of v in every lane and of 0: v = 65,472 gets scale 515.5 (f16 of v / 127) and reads 127 back as
+// 65,472, so 32,736; at f16's largest value, 65,504, the scale rounds up to 516 and 127 * 516 = 65,532 rounds past
+// f16, to +inf, where f16 pages give 32,752.
+static void kv_q8_0_range() {
+  const larch_tensor keys = f16({2, 1, 32}, h16(64, 0)), q = f16({1, 1, 32}, h16(32, 0x3c00));
+  const larch_tensor slots = i32({2}, {0, 1}), table = i32({1, 1}, {0}), len = i32({1}, {2});
+  const struct {
+    larch_dtype t;
+    uint16_t v, scale;  // v as a half, and its q8_0 block's f16 scale
+    float want;
+  } cases[] = {
+      {LARCH_Q8_0, 0x7bfe, 0x6007, 32736.0f},  // 65,472: scale 515.5, read as 65,472
+      {LARCH_Q8_0, 0x7bff, 0x6008, INFINITY},  // 65,504: scale 516, read as 65,532: +inf
+      {LARCH_F16, 0x7bff, 0, 32752.0f},
+  };
+  for (const auto& c : cases) {
+    h16 vh(64, 0);
+    std::fill_n(vh.begin(), 32, c.v);
+    const larch_tensor values = f16({2, 1, 32}, vh);
+    const larch_tensor pk = tensor(LARCH_F16, {1}, nullptr, 128), pv = tensor(LARCH_F16, {1}, nullptr, 128);
+    const larch_kv_pool pool = {pk.buf, pv.buf, 1, 2, 1, 1, 32, c.t, 0};
+    OK(larch_kv_write(st, &keys, &values, &slots, &pool));
+    if (c.t == LARCH_Q8_0) {
+      const std::vector<uint8_t> blk = read<uint8_t>(pv, 34);
+      CHECK((blk[0] | blk[1] << 8) == c.scale);
+      for (int j = 0; j < 32; ++j) CHECK(blk[size_t(2 + j)] == 127);
+    }
+    const larch_tensor o = out(LARCH_F16, {1, 1, 32});
+    OK(larch_attn_decode(st, &q, &pool, &table, &len, 0, 1.0f, &o));
+    for (const float x : from_h(read<uint16_t>(o, 32))) CHECK(x == c.want);
+  }
+}
+
 // mmvq_id against a naive dot over the decoded experts: 3 experts of N = 4 over k = 64 in q8_0, each slot
 // on its own (x per row, f32 and f16 out) and combined by the weights (x per slot).
 static void experts() {
@@ -1080,6 +1115,7 @@ int main() {
   vit_ops_by_definition();
   sample_prep_order_and_penalty();
   kv_pages();
+  kv_q8_0_range();
   experts();
   attention_window_and_sinks();
   kv_copy_moves_slots();
