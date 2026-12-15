@@ -2405,6 +2405,16 @@ static int store_route(const side& x, bool must) {
       if (st == LARCH_OK) st = larch_moe_store_route(x.s, &r, &it, live, &table, &rt);
       if (st != LARCH_OK) return st;
       if ((st = larch_mmvq_id(x.s, &ws, &xt, &rt, nullptr, nullptr, &y1)) != LARCH_OK) return st;
+      // The whole tensor's padding rows read the expert the route gave them (slot 0's, once the call's asks are
+      // answered), since the staged passes (LARCH_METAL_MOE_STAGED_ROWS) are not row-invariant.
+      if (live < rows) {
+        if ((st = larch_stream_sync(x.s)) != LARCH_OK) return st;
+        word(1).load(std::memory_order_acquire);  // held as of the host's last answer
+        std::vector<int32_t> ref = picks;
+        std::fill(ref.begin() + ptrdiff_t(live) * used, ref.end(), held[0]);
+        const bytes rb = raw(ref);
+        if ((st = larch_upload(x.s, d, o_ids, rb.data(), rb.size())) != LARCH_OK) return st;
+      }
       if ((st = larch_mmvq_id(x.s, &wf, &xt, &it, nullptr, nullptr, &y2)) != LARCH_OK) return st;
       const uint64_t yb = uint64_t(live) * used * n * 2;
       bytes a(yb), b(yb);
