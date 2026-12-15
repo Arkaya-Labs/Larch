@@ -1447,16 +1447,37 @@ fn qwen4_weights_after_an_odd_n_gram_table_stay_aligned() {
     let path = std::env::temp_dir().join(format!("larch-q4-odd-{}.gguf", std::process::id()));
     let rows = [97, 101, 103, 108];
     std::fs::write(&path, tiny::qwen4_ple(7, 8, true, 32, rows)).unwrap();
-    let dev = Device::open(CPU).unwrap();
-    let s = Stream::new(&dev).unwrap();
+    // On a Mac, run with MTL_DEBUG_LAYER=1: Metal's API validation checks every blit.
+    let metal = Device::open(0)
+        .ok()
+        .filter(|d| d.props().unwrap().backend == larch_kernels::Backend::Metal);
+    for dev in [Some(Device::open(CPU).unwrap()), metal]
+        .into_iter()
+        .flatten()
+    {
+        odd_table_on(&path, &dev);
+    }
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// [`qwen4_weights_after_an_odd_n_gram_table_stay_aligned`] on `dev`: the weights upload to 4-byte
+/// offsets only, though the table's bytes end on an odd one, and the MTP block's weights after it
+/// guess finite logits.
+fn odd_table_on(path: &std::path::Path, dev: &Device) {
+    let s = Stream::new(dev).unwrap();
     // A host layer whose experts stream to the device makes the load upload, not wrap the map.
     let place = Placement {
         cpu_expert_layers: 1,
         stream_rows: 64,
     };
-    let model = Transformer::load_mtp(&path, &dev, &s, ROWS, place);
-    std::fs::remove_file(&path).unwrap();
-    let mut run = Run::on(s, model.expect("the model loads"), &dev, 1);
+    let unaligned = larch_model::unaligned_weight_uploads();
+    let model = Transformer::load_mtp(path, dev, &s, ROWS, place);
+    assert_eq!(
+        larch_model::unaligned_weight_uploads(),
+        unaligned,
+        "an upload off 4-byte alignment"
+    );
+    let mut run = Run::on(s, model.expect("the model loads"), dev, 1);
     let dr = MtpDrafter::new(&run.model, &run.s, ROWS as usize, CTX as u32)
         .unwrap()
         .expect("the MTP block");

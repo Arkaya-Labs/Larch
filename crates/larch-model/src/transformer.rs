@@ -1063,6 +1063,19 @@ fn beside_gpu_threads(logical: usize) -> u32 {
     logical.saturating_sub(2).max(1) as u32
 }
 
+thread_local! {
+    /// Weight uploads this thread made whose destination offset is not a multiple of 4: Metal's
+    /// blit on macOS takes only 4-byte multiples ([`unaligned_weight_uploads`]).
+    static UNALIGNED_UPLOADS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// How many weight uploads this thread's loads made to an offset off 4-byte alignment, which a
+/// Metal blit refuses (tests).
+#[doc(hidden)]
+pub fn unaligned_weight_uploads() -> u64 {
+    UNALIGNED_UPLOADS.get()
+}
+
 #[cfg(test)]
 thread_local! {
     /// Tests: an upload on any device keeps its host embedding in the file map, as one on Metal does.
@@ -2951,6 +2964,9 @@ impl Transformer {
                             let hi = (at + c.len() as u64).min(start + b.bytes());
                             if lo < hi {
                                 let piece = &c[(lo - at) as usize..(hi - at) as usize];
+                                if !(lo - start).is_multiple_of(4) {
+                                    UNALIGNED_UPLOADS.set(UNALIGNED_UPLOADS.get() + 1);
+                                }
                                 s.upload(b, lo - start, piece).map_err(backend)?;
                             }
                         }
@@ -3010,9 +3026,11 @@ impl Transformer {
                         _ => {}
                     }
                     // The run's bytes past whole 32-byte units stay as padding, so the tensors
-                    // after it keep their file offsets modulo 32 (`place_of`).
-                    let pad = bytes - planes::left_out(bytes);
-                    (gpu_at, at) = (gpu_at + start - at + pad, start + bytes);
+                    // after it keep their file offsets modulo 32 (`place_of`). The next copy
+                    // starts at that padding, with the run's last bytes in it, so it begins where
+                    // the run began modulo 32 and not past an odd run's end: a Metal blit takes
+                    // only 4-byte offsets and lengths.
+                    (gpu_at, at) = (gpu_at + start - at, start + planes::left_out(bytes));
                 }
                 copy(at, data_len - at, s, &gpu, gpu_at)?;
                 cache_dev = slots;
