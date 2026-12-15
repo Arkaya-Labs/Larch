@@ -1043,14 +1043,18 @@ pub(crate) struct Engine {
     kv_stages: KvStages,
 }
 
-/// The link buffers of [`kv_stage`]'s spills: those free, and the channel the writing threads give
-/// them back on.
+/// The link buffers of [`kv_stage`]'s spills: those free, the channel the writing threads give
+/// them back on, and those the threads hold until they do.
 struct KvStages {
     free: Vec<KvStage>,
     back: (
         std::sync::mpsc::Sender<KvStage>,
         std::sync::mpsc::Receiver<KvStage>,
     ),
+    /// Stages lent to writing threads and not given back yet, and their bytes: link memory a
+    /// thread owns until its file is flushed, which a reload's fit must not count free.
+    lent: usize,
+    lent_bytes: u64,
 }
 
 /// A [`kv_stage`] link buffer: the device's side and the host's.
@@ -1061,34 +1065,86 @@ impl Default for KvStages {
         Self {
             free: Vec::new(),
             back: channel(),
+            lent: 0,
+            lent_bytes: 0,
         }
     }
 }
 
 impl KvStages {
+    /// Counts a stage of `bytes` as a writing thread's until it gives it back ([`Self::take_back`]).
+    fn lend(&mut self, bytes: u64) {
+        self.lent += 1;
+        self.lent_bytes += bytes;
+    }
+
+    /// A stage of `bytes` given back, or gone with a write that never started: no longer lent.
+    fn unlend(&mut self, bytes: u64) {
+        self.lent = self.lent.saturating_sub(1);
+        self.lent_bytes = self.lent_bytes.saturating_sub(bytes);
+    }
+
+    fn returned(&mut self, stage: &KvStage) {
+        self.unlend(stage.0.bytes());
+    }
+
+    /// Whether a spill of `need` bytes may stage in link memory beside the stages writing threads
+    /// hold: one always may, more only within [`KV_STAGES_LENT_BYTES`]; else it goes through
+    /// [`kv_to_file`] on the engine thread, which holds no link memory past its write.
+    fn room(&self, need: u64) -> bool {
+        self.lent == 0 || self.lent_bytes.saturating_add(need) <= KV_STAGES_LENT_BYTES
+    }
+
     /// Takes the stages the writing threads gave back: [`KV_STAGES_KEPT`] stay free for later
     /// spills, the rest leave link memory. Every turn, idle or not, so no stage outlives its
     /// write by more than a turn once spills stop.
     fn take_back(&mut self) {
         while let Ok(stage) = self.back.1.try_recv() {
+            self.returned(&stage);
             if self.free.len() < KV_STAGES_KEPT {
                 self.free.push(stage);
             }
         }
     }
 
-    /// Frees every stage given back, the kept ones too, so a reload's fit counts their memory
-    /// free; a write still running hands its stage back after.
-    fn release(&mut self) {
+    /// Frees every stage, the kept ones too, after waiting for the writing threads to give back
+    /// those they hold, so a reload's fit counts all their memory free. A thread that has not
+    /// given its stage back within `wait` (its disk stalled) is left to free it when it ends.
+    fn release(&mut self, wait: Duration) {
         self.free.clear();
-        while self.back.1.try_recv().is_ok() {}
+        let until = Instant::now() + wait;
+        while self.lent > 0 {
+            let left = until.saturating_duration_since(Instant::now());
+            match self.back.1.recv_timeout(left) {
+                Ok(stage) => self.returned(&stage),
+                Err(_) => {
+                    eprintln!(
+                        "larch: {} spill writes still hold {} MiB of link memory at a reload",
+                        self.lent,
+                        self.lent_bytes >> 20
+                    );
+                    break;
+                }
+            }
+        }
+        while let Ok(stage) = self.back.1.try_recv() {
+            self.returned(&stage);
+        }
     }
 }
 
 /// Link buffers [`KvStages`] keeps free between spills.
-// ponytail: two of any size, as large as the spills they served; a byte ceiling on those kept and
-// in flight once a spill's size shows in memory pressure.
+// ponytail: two of any size, as large as the spills they served.
 const KV_STAGES_KEPT: usize = 2;
+
+/// The link memory spills may hold in stages lent to writing threads ([`KvStages::room`]) before
+/// the next spills write on the engine thread instead; one spill stages whatever its size.
+// ponytail: about two q36 conversations' KV at 16K tokens; tune it once LARCH_PREFIX_DIAGNOSTICS'
+// larch_kv_spill lines show spills going synchronous under load.
+const KV_STAGES_LENT_BYTES: u64 = 1 << 30;
+
+/// How long a reload waits for spill writes to give their link memory back before its fit.
+const KV_STAGES_RELEASE_WAIT: Duration = Duration::from_secs(30);
 
 /// LARCH_KV_SPILL_ASYNC=0: a parked sequence's KV leaves the pool for its file on the engine
 /// thread, a download a span a layer and the write, before the step, as before. By default
@@ -1129,6 +1185,9 @@ fn kv_stage(
         .map(|span| 2 * span_ids(blocks, &order[span.clone()]).1 * block)
         .sum();
     let need = (per * layers) as u64;
+    if !stages.room(need) {
+        return Ok(None);
+    }
     let at = stages.free.iter().position(|(b, _)| b.bytes() >= need);
     let stage = match at {
         Some(i) => stages.free.swap_remove(i),
@@ -4910,12 +4969,19 @@ impl Engine {
             let dir = self.opts.kv_spill_dir.as_deref();
             let file = unnamed_file(dir).and_then(|f| Ok((f.try_clone()?, f)));
             let back = self.kv_stages.back.0.clone();
+            // Lent before the thread runs, so its give-back never comes first.
+            let bytes = st.stage.0.bytes();
+            self.kv_stages.lend(bytes);
             let job = file.and_then(|(mine, theirs)| {
                 let job = std::thread::Builder::new()
                     .name("larch-kv-write".into())
                     .spawn(move || st.write(theirs, back))?;
                 Ok((mine, job))
             });
+            if job.is_err() {
+                // The stage went with the write that never started.
+                self.kv_stages.unlend(bytes);
+            }
             match job {
                 Ok((file, job)) => self.sched.kv_spilled_writing(session, file, job),
                 Err(e) => {
@@ -5500,7 +5566,7 @@ impl Engine {
             self.sched.drafter = Box::<SuffixDrafter>::default();
             self.sh.adapter_version.store(0, Ordering::Release);
             drop(self.loaded.take());
-            self.kv_stages.release();
+            self.kv_stages.release(KV_STAGES_RELEASE_WAIT);
             if self.failed() {
                 // Teardown may outlive the watchdog. Unused captures can own failed resources.
                 std::mem::forget(load);
@@ -17346,26 +17412,55 @@ mod tests {
         #[test]
         fn spill_stages_given_back_leave_link_memory() {
             let (mut e, h) = engine(Arch::Llama, 0, Box::new(PromptLookup), 0, false);
-            let give_back = |e: &Engine, n: usize| {
+            // As a writing thread's: lent, then given back.
+            let give_back = |e: &mut Engine, n: usize| {
                 for _ in 0..n {
                     let stage = larch_kernels::Buffer::alloc_link(e.s.device(), 4096).unwrap();
+                    e.kv_stages.lend(stage.0.bytes());
                     e.kv_stages.back.0.send(stage).unwrap();
                 }
             };
             let returned = |e: &Engine| e.kv_stages.back.1.try_iter().count();
             let kept = crate::engine::KV_STAGES_KEPT;
-            give_back(&e, 4);
+            give_back(&mut e, 4);
             assert!(e.sched.is_idle());
             assert!(e.turn().unwrap());
             assert_eq!((returned(&e), e.kv_stages.free.len()), (0, kept));
-            give_back(&e, 3);
+            give_back(&mut e, 3);
             drive(&mut e, &[h.submit(Request::new(vec![1, 2, 3], 4)).unwrap()]);
             assert_eq!((returned(&e), e.kv_stages.free.len()), (0, kept));
-            give_back(&e, 1);
+            give_back(&mut e, 1);
+            // A write still running holds its stage: the reload waits for it before its fit.
+            let held = larch_kernels::Buffer::alloc_link(e.s.device(), 4096).unwrap();
+            e.kv_stages.lend(held.0.bytes());
+            let back = e.kv_stages.back.0.clone();
+            let writer = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                back.send(held).unwrap();
+            });
             std::fs::write(&e.opts.model, tiny::gguf(Arch::Llama, 3)).unwrap();
             plain_reload(&mut e);
             std::fs::remove_file(&e.opts.model).unwrap();
+            writer.join().unwrap();
             assert_eq!((returned(&e), e.kv_stages.free.len()), (0, 0));
+            assert_eq!((e.kv_stages.lent, e.kv_stages.lent_bytes), (0, 0));
+        }
+
+        /// Stages lent to writing threads bound the next spills' link memory: one spill stages
+        /// whatever its size, more only within [`KV_STAGES_LENT_BYTES`] beside those lent.
+        #[test]
+        fn lent_spill_stages_bound_the_next_ones() {
+            use crate::engine::{KV_STAGES_LENT_BYTES, KvStages};
+            let mut st = KvStages::default();
+            assert!(
+                st.room(4 * KV_STAGES_LENT_BYTES),
+                "the first stages whatever its size"
+            );
+            st.lend(KV_STAGES_LENT_BYTES / 2);
+            assert!(st.room(KV_STAGES_LENT_BYTES / 2));
+            assert!(!st.room(KV_STAGES_LENT_BYTES / 2 + 1));
+            st.unlend(KV_STAGES_LENT_BYTES / 2);
+            assert!(st.room(4 * KV_STAGES_LENT_BYTES));
         }
 
         /// A tree fallback mid-run (a model that refuses a tree clears `sched.trees`): requests
