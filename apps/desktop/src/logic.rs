@@ -73,6 +73,13 @@ pub fn making_left(frac: f64, secs: f64) -> String {
 }
 
 /// `b` bytes as "13.1 GB".
+/// The weights' share of GPU memory: the file's `weights` bytes, or what a measured `used` leaves
+/// after `chats` when that is less. A model larger than the GPU (Qwen 4 35B's 29.7 GB file on a
+/// 24 GB Mac) keeps part of its experts on the SSD, and its file size read "30.7 of 17.8 GB".
+pub fn resident_weights(weights: u64, chats: u64, used: Option<u64>) -> u64 {
+    used.map_or(weights, |u| weights.min(u.saturating_sub(chats)))
+}
+
 pub fn gb(b: u64) -> String {
     format!("{:.1} GB", b as f64 / GIB)
 }
@@ -1311,7 +1318,9 @@ pub fn md_blocks(text: &str) -> Vec<Block> {
             continue;
         }
         if let Some(h) = HEADING.captures(t) {
-            out.push(Block::Heading(h[1].len(), h[2].to_owned()));
+            // A heading is bold already and draws plain: "## 1. **Shop**" showed its asterisks.
+            let title = h[2].replace("**", "").replace("__", "");
+            out.push(Block::Heading(h[1].len(), title));
             i += 1;
             continue;
         }

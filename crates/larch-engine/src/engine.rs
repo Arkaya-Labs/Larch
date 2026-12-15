@@ -2835,9 +2835,11 @@ impl Engine {
                     (MU64::unsupported(), MF32::unsupported())
                 };
                 // CUDA's props trim the memory pool, so without NVML VRAM is read at load only.
+                // Metal's free is the working set less currentAllocatedSize, live per sample: what
+                // a model streaming experts from the SSD really holds, not its file size.
                 let (used, total) =
                     match caps.backend {
-                        Backend::Cuda => self.s.device().props().map_or(
+                        Backend::Cuda | Backend::Metal => self.s.device().props().map_or(
                             (MU64::missing(), MU64::missing()),
                             |p| {
                                 (
