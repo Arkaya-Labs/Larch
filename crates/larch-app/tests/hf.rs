@@ -846,6 +846,35 @@ fn a_part_left_in_the_library_resumes_there_not_in_the_cache() {
     }
 }
 
+/// A model whose parts together outgrow the disk is refused before a byte is fetched, though each
+/// part alone would fit, and the refusal says how much to free.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn a_model_bigger_than_the_disk_is_refused_whole() {
+    let hub = Hub::start();
+    let (app, _rx, dir) = app(&hub);
+    let free = larch_fetch::free_space(&dir.0).unwrap();
+    // Each part 60% of the free space: one fits, both do not.
+    let part = free / 10 * 6;
+    let split = ["m-Q8_0-00001-of-00002.gguf", "m-Q8_0-00002-of-00002.gguf"];
+    let big = |path: &str| {
+        json!({"type": "file", "path": path, "size": 134, "oid": "x",
+            "lfs": {"oid": "0".repeat(64), "size": part, "pointerSize": 134}})
+    };
+    hub.tree(
+        "org/model",
+        json!([big(split[0]), big(split[1])]),
+        json!([]),
+    );
+    let e = app.download_model("org/model", split[0], None).unwrap_err();
+    assert!(e.contains("Free") && e.contains("GB more"), "{e}");
+    assert!(app.list_downloads().unwrap().is_empty());
+    assert!(
+        hub.ranges(&format!("/org/model/resolve/main/{}", split[0]))
+            .is_empty()
+    );
+}
+
 /// A part of a split model already in the library at the right size but with other bytes (another
 /// revision's) is not taken as this listing's: the download says so instead of loading a mix.
 #[test]

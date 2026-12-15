@@ -128,6 +128,33 @@ struct Plan {
     note: Option<String>,
 }
 
+impl Plan {
+    /// Bytes of `p` already at the place this plan downloads it: whole, or in its partial file.
+    fn present(&self, p: &Part) -> u64 {
+        let dest = match (&self.cache, &p.sha256) {
+            (Some(dir), Some(sha)) => dir.join("blobs").join(sha),
+            _ => self.library.join(p.name()),
+        };
+        let len = |path: &Path| fs::metadata(path).map_or(0, |m| m.len());
+        match len(&dest) {
+            whole if whole == p.size => p.size,
+            _ => len(&larch_fetch::part_path(&dest)).min(p.size),
+        }
+    }
+}
+
+/// Why `what` was not downloaded: it needs `need` bytes and its disk has `free`.
+fn no_space(what: &str, need: u64, free: u64) -> String {
+    let gb = |b: u64| b as f64 / 1e9;
+    format!(
+        "{what} needs {:.1} GB of free disk space and this disk has {:.1} GB. Free {:.1} GB more, \
+         then try again.",
+        gb(need),
+        gb(free),
+        gb(need.saturating_sub(free)).max(0.1)
+    )
+}
+
 /// The Hugging Face cache's folder for `repo` (`owner/name`, as [`Hub::list`] checked it).
 fn repo_dir(hub: &Path, repo: &str) -> PathBuf {
     hub.join(format!("models--{}", repo.replace('/', "--")))
@@ -867,6 +894,20 @@ impl App {
         if busy {
             return Err(format!("{file} is already downloading."));
         }
+        // The whole model, beside what the downloads already running still fetch, before a byte:
+        // checked a file at a time, a split model's last part would be refused hours in. Running
+        // downloads count whatever disk they write to.
+        if let Some(free) = larch_fetch::free_space(plan.cache.as_deref().unwrap_or(&plan.library))
+        {
+            let missing: u64 = remote.files().map(|p| p.size - plan.present(p)).sum();
+            let running: u64 = (jobs.iter())
+                .filter(|j| j.info.state == "running")
+                .map(|j| j.info.total_bytes.saturating_sub(j.info.received_bytes))
+                .sum();
+            if missing + running > free {
+                return Err(no_space(file, missing + running, free));
+            }
+        }
         let id = hub.next_id.fetch_add(1, Ordering::Relaxed).to_string();
         let stop = Arc::new(AtomicBool::new(false));
         jobs.push(Job {
@@ -1255,7 +1296,7 @@ impl Inner {
             E::Save(e) => Stop::Failed(format!("cannot save {}: {e}", dest.display())),
             E::Read(e) => Stop::Failed(format!("The download of {what} stopped: {e}. Try again to resume it.")),
             E::Short => Stop::Failed(format!("The download of {what} stopped early. Try again to resume it.")),
-            E::NoSpace { need, free } => Stop::Failed(format!("{what} needs {:.1} GB more of free disk space, and {:.1} GB is free. Free some space and try again to resume.", need as f64 / 1e9, free as f64 / 1e9)),
+            E::NoSpace { need, free } => Stop::Failed(format!("{} What came down so far is kept: the next try resumes it.", no_space(&what, need, free))),
             E::Range => Stop::Failed(format!("Hugging Face sent the wrong part of {what}.")),
             E::Oversize => Stop::Failed(format!("Hugging Face sent more of {what} than its size; the download was deleted. Try again.")),
             E::Checksum => {
