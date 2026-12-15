@@ -745,7 +745,10 @@ fn download_parallel_in(
     // Read on its own thread so Cancel and progress hold for this piece as for the rest.
     let (tx, rx) = mpsc::channel();
     let got = std::thread::scope(|scope| {
-        scope.spawn(|| tx.send(first()));
+        // `move`: the sender goes with the thread, so a reader that panics disconnects the
+        // channel below instead of leaving it waiting for good.
+        let first = &first;
+        scope.spawn(move || tx.send(first()));
         loop {
             match rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(piece) => break piece,
