@@ -589,6 +589,16 @@ impl PrefixCache {
             .count()
     }
 
+    /// Cuts every checkpoint file to nothing, so reading one back fails.
+    #[cfg(test)]
+    pub(crate) fn truncate_files(&self) {
+        for e in self.entries.values() {
+            if let Some((Checkpoint::File(file, _), _)) = &e.state {
+                file.set_len(0).unwrap();
+            }
+        }
+    }
+
     /// The index's and the entries' allocated capacities.
     #[cfg(test)]
     pub(crate) fn heap(&self) -> (usize, usize) {

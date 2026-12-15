@@ -6629,11 +6629,18 @@ impl Engine {
             }
         }
         // Each request that was to start at one starts again from what the cache still holds.
+        let repaired = !unread.is_empty();
         for (slot, state) in unread {
             self.sched.checkpoint_load_failed(slot, &state, &mut plan);
         }
         if plan.is_empty() {
             return Ok(());
+        }
+        // The logits rows follow the plan those requests left: the rows after one move up, and it
+        // samples nothing.
+        if repaired {
+            let loaded = self.loaded.as_mut().expect("loaded engine");
+            self.sched.logits(&plan, &mut loaded.staging.rows);
         }
         let model = &mut self.loaded.as_mut().expect("loaded engine").model;
         for &(from, to) in &plan.copies {
@@ -14993,6 +15000,40 @@ mod tests {
             let holds = budget.is_some_and(|b| b(state) >= state);
             assert_eq!(files > 0, disk && holds, "checkpoints in files");
             outs
+        }
+
+        /// A checkpoint file that fails to read back in a step beside another chat's prompt: the
+        /// chat that was to start at it goes back to the queue and starts again, and the step's
+        /// logits rows follow the plan it left, so the other chat samples its own rows. Each
+        /// answers as it does alone. The rows used to stay the first plan's: the other chat's row
+        /// lay past the batch, and the step failed (InvalidArg).
+        #[test]
+        fn an_unread_checkpoint_leaves_the_prompt_beside_it_its_rows() {
+            let made = || engine(Arch::Qwen35, 0, Box::<SuffixDrafter>::default(), 64, false);
+            let (mut e, h) = made();
+            let state = e.loaded.as_ref().unwrap().model.state_size();
+            e.sched.prefix.state_budget = 8 * state;
+            e.sched.kv_spill_bytes = 1 << 30;
+            // The second chat saves where it leaves the first one's prompt, in a file.
+            for tail in [[50; 9], [60; 9]] {
+                drive(&mut e, &[h.submit(shared(0, &tail)).unwrap()]);
+            }
+            assert!(e.sched.prefix.files() > 0);
+            e.sched.prefix.truncate_files();
+            let other = Request::new((100..108).collect(), 5);
+            let reqs = [shared(0, &[70; 9]), other];
+            let preempted = e.sched.tot.preemptions;
+            let hs: Vec<_> = reqs.iter().map(|r| h.submit(r.clone()).unwrap()).collect();
+            let outs = drive(&mut e, &hs);
+            assert_eq!(
+                e.sched.tot.preemptions,
+                preempted + 1,
+                "the read failed once"
+            );
+            for (r, out) in reqs.into_iter().zip(&outs) {
+                let (mut alone, h) = made();
+                assert_eq!(out.ids, drive(&mut alone, &[h.submit(r).unwrap()])[0].ids);
+            }
         }
 
         /// Turns that reuse a checkpoint: a session's second turn (its parked state), the same
