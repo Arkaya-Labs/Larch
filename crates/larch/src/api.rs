@@ -87,12 +87,19 @@ pub struct GenParams {
     pub stream_thinking: bool,
     /// The chat template's `enable_thinking` on every render of this request; None is the
     /// template's default (on). `Some(false)` renders Qwen3's empty think block after the
-    /// generation prompt, so the model answers at once.
+    /// generation prompt, so the model answers at once; on a template that reads only a
+    /// `reasoning_effort` (Inkling 2) it renders effort "none".
     pub thinking: Option<bool>,
     /// The most tokens a think block may take: the first request stops after this many, and when
     /// it stops inside `<think>` the stream feeds [`THINKING_CLOSE`](crate::text::THINKING_CLOSE)
     /// and continues in the same session with the rest of `max_tokens` (`Timings::thinking_cut`).
-    /// A cap at or above `max_tokens` changes nothing; None is no budget; 0 is refused.
+    /// On Inkling 2 the close is [`INKLING_THINKING_CLOSE`](crate::text::INKLING_THINKING_CLOSE),
+    /// and every thinking message the model opens after the cut is closed the same way as it
+    /// opens; there 0 closes each one as it opens, so a step answers without thinking while its
+    /// prompt keeps the conversation's effort (`thinking: Some(false)` would change the effort
+    /// line near the prompt's top, and the whole chat would be read again).
+    /// A cap at or above `max_tokens` changes nothing; None is no budget; 0 is refused on other
+    /// models.
     pub thinking_budget: Option<u32>,
     /// Token ids to score, at most 256: each token's logprobs `top` holds them with their exact
     /// full-vocabulary logprobs, in this order, in place of the most likely ones, whatever
@@ -441,15 +448,42 @@ impl Runtime {
         // ponytail: on a hybrid model a continuation reruns the thinking from the history end,
         // where the first request parks its state; park the turn's end too if a Qwen 3.5
         // thinking-budget bench shows the rerun.
-        let next = match p.thinking_budget {
-            Some(budget) if budget < request.max_tokens => {
-                let next = request.clone();
+        // Inkling 2 may open any number of thinking messages, so once its budget is spent the
+        // continuation stops at the next one's tag, and the stream closes it at once
+        // (`TextStream::close`), as llama.cpp's budget re-arms on each. An untriggered grammar
+        // holds a text message or a call, never a thinking one, so it needs no stop.
+        let reopen = self
+            .thinking_tag()
+            .filter(|_| p.grammar.as_ref().is_none_or(|g| g.trigger.is_some()));
+        let next = match (p.thinking_budget, reopen) {
+            // Spent from the start: every thinking message closes as it opens.
+            (Some(0), Some(tag)) => {
+                request.stop_tokens.push(tag);
+                Some(request.clone())
+            }
+            (Some(0), None) if self.thinking_tag().is_some() => None,
+            (Some(budget), _) if budget < request.max_tokens => {
+                let mut next = request.clone();
+                next.stop_tokens.extend(reopen);
                 request.max_tokens = budget;
                 Some(next)
             }
             _ => None,
         };
         Ok((self.engine.submit(request)?, next))
+    }
+
+    /// Inkling 2's `<|content_thinking|>` id, which opens a thinking message; None on another
+    /// model.
+    pub(crate) fn thinking_tag(&self) -> Option<u32> {
+        use crate::toolcall::{Family, family_for};
+        if family_for(self.engine.deployment().arch.as_str(), None) != Some(Family::Inkling) {
+            return None;
+        }
+        match self.tokenizer.encode("<|content_thinking|>", false)[..] {
+            [tag] => Some(tag),
+            _ => None,
+        }
     }
 
     /// `g`'s pattern as the reply holds it. Every Inkling 2 reply is a list of messages, each opened

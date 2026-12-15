@@ -32,7 +32,9 @@ pub struct Timings {
     pub cached_tokens: u32,
     /// Whole exchanges the overflow policy removed before submission.
     pub dropped_exchanges: u32,
-    /// The thinking budget cut a think block, and the facade closed it with [`THINKING_CLOSE`].
+    /// The thinking budget cut a think block, and the facade closed it with [`THINKING_CLOSE`]
+    /// ([`INKLING_THINKING_CLOSE`] on Inkling 2, also for a thinking message opened after the
+    /// budget was spent).
     pub thinking_cut: bool,
     /// The prompt tokens of the request a budget stop continued with (`GenParams::thinking_budget`):
     /// the turn's prompt, the ids generated before the stop and, after a cut, the close; all but
@@ -127,6 +129,9 @@ pub struct TextStream {
     block: usize,
     /// The model is Inkling 2, whose messages [`TextStream::framed`] reads.
     inkling: bool,
+    /// Inkling 2's `<|content_thinking|>` id: a request ended on it (a stop once the budget is
+    /// spent, `Runtime::submit`) opened a thinking message, which the stream closes at once.
+    tag: Option<u32>,
     /// An Inkling 2 message's frame ([`TextStream::framed`]).
     frame: Frame,
     /// [`GenParams::stream_thinking`] with `hide_thinking`, and how many of `hidden`'s bytes went
@@ -134,11 +139,12 @@ pub struct TextStream {
     stream_thinking: bool,
     thought: usize,
     budget: Option<u32>,
-    /// The request a budget cut continues: the first one with the caller's max_tokens.
+    /// The request a budget cut continues: the first one with the caller's max_tokens. On
+    /// Inkling 2 each continuation takes its place, so a thinking message opened later is cut too.
     next: Option<Request>,
     /// The ids the first request generated, while `next` waits.
     ids: Vec<u32>,
-    /// The first request's usage and timings, once continued.
+    /// The usage and timings of the requests before the current one, merged, once continued.
     first: Option<(Usage, larch_engine::Timings)>,
     /// The first request's handle once continued, kept so its cancellers still cancel the turn.
     cut_from: Option<RequestHandle>,
@@ -257,6 +263,7 @@ impl TextStream {
         let arch = runtime.engine.deployment().arch;
         let inkling = crate::toolcall::family_for(arch.as_str(), None)
             == Some(crate::toolcall::Family::Inkling);
+        let tag = runtime.thinking_tag();
         Self {
             handle,
             runtime,
@@ -275,6 +282,7 @@ impl TextStream {
             hidden: (opens && p.hide_thinking).then(Vec::new),
             block: 0,
             inkling,
+            tag,
             frame: Frame::None,
             stream_thinking: p.hide_thinking && p.stream_thinking,
             thought: 0,
@@ -500,7 +508,7 @@ impl TextStream {
         usage: Usage,
         timings: larch_engine::Timings,
     ) -> Option<TextEvent> {
-        self.cut = !close.is_empty();
+        self.cut |= !close.is_empty();
         // A call the block began and the cut left open would go on after the close as the
         // answer's first words, its opener in the block: the parser saw text and the user saw the
         // call's tail. Its ids go, so the model writes the call after the close. With
@@ -524,25 +532,44 @@ impl TextStream {
                 return Some(self.text(delta));
             }
         }
-        self.first = Some((usage, timings));
+        self.first = Some(match self.first {
+            Some(first) => merge(first, (usage, timings)),
+            None => (usage, timings),
+        });
         if let Some(g) = &mut next.grammar {
             // The output so far, close included: the pattern resumes where the cut left it.
-            g.replay = self.ids.iter().chain(&close).copied().collect();
+            g.replay.extend(self.ids.iter().chain(&close));
         }
         next.prompt.append(&mut self.ids);
         next.prompt.extend(close);
         let room = self.room(next.prompt.len());
-        // `close` left room, and the budget was below max_tokens: both are at least 1.
+        // `close` left room, and the caller checked max_tokens was above what this request
+        // generated: both are at least 1.
         next.max_tokens = (next.max_tokens.saturating_sub(usage.completion_tokens)).min(room);
+        // Inkling 2's continuation stops at a new thinking message (`Runtime::submit`), which is
+        // cut again from where this one ends.
+        if self.tag.is_some_and(|tag| next.stop_tokens.contains(&tag)) {
+            self.next = Some(next.clone());
+        }
         let handle = match &mut self.turn {
             Some(turn) => turn.resubmit(&self.runtime, next),
             None => self.runtime.engine.submit(next),
         };
         match handle {
-            Ok(handle) => self.cut_from = Some(std::mem::replace(&mut self.handle, handle)),
+            // The first request's handle stays: the caller's cancellers came from it.
+            Ok(handle) => {
+                let before = std::mem::replace(&mut self.handle, handle);
+                self.cut_from.get_or_insert(before);
+            }
             Err(error) => return Some(self.terminal(TextEvent::Error(error))),
         }
         (!delta.is_empty()).then(|| self.text(delta))
+    }
+
+    /// The request ended on Inkling 2's `<|content_thinking|>`, a stop only once the budget is
+    /// spent (`Runtime::submit`): a thinking message opened, to close at once.
+    fn reopened(&self) -> bool {
+        self.thinking && self.tag.is_some() && self.ids.last() == self.tag.as_ref()
     }
 
     /// Where the generated ids' last call opener starts when no closer follows it (`<tool_call>`
@@ -727,10 +754,18 @@ impl TextStream {
                     timings,
                     ..
                 } => {
-                    // Only the budget's own cap continues; a full context or the caller's cap ends.
-                    if finish == Finish::Length
-                        && self.budget == Some(usage.completion_tokens)
+                    // Only the budget's own cap continues (a full context or the caller's cap
+                    // ends), and on Inkling 2 a thinking message opened once the budget was spent.
+                    let cut = match finish {
+                        Finish::Length => {
+                            self.first.is_none() && self.budget == Some(usage.completion_tokens)
+                        }
+                        Finish::Eos => self.reopened(),
+                        _ => false,
+                    };
+                    if cut
                         && let Some(next) = self.next.take()
+                        && next.max_tokens > usage.completion_tokens
                         && let Some(close) = self.close(&next)
                     {
                         match self.resume(next, close, usage, timings) {
@@ -973,8 +1008,7 @@ pub(crate) mod tests {
     /// FakeModel as Inkling 2, answering the cue with a thinking message, a text message and a tool
     /// call, then EOS.
     fn inkling() -> Larch {
-        use larch_model::gguf::{Value, write};
-        let reply = [
+        inkling_with(&[
             ("<|message_model|>", 3),
             ("<|content_thinking|>", 3),
             ("<y>", 4),
@@ -988,16 +1022,22 @@ pub(crate) mod tests {
             ("<|content_invoke_tool_json|>", 3),
             ("{}", 4),
             ("<|end_message|>", 3),
-        ];
+        ])
+    }
+
+    /// An Inkling 2 Larch whose FakeModel answers the cue with `reply`'s tokens (text, GGUF token
+    /// type), then EOS.
+    fn inkling_with(reply: &[(&str, i32)]) -> Larch {
+        use larch_model::gguf::{Value, write};
         // FakeModel walks ids in order (input + 1), so each reply token is its own id, a repeated
-        // tag a second token of the same text.
+        // tag a second token of the same text; text encodes to the first.
         let mut tokens: Vec<_> = (0..256)
             .map(|b| Value::Str(format!("<0x{b:02X}>")))
             .collect();
         let mut types = vec![Value::I32(6); 256];
         tokens.push(Value::Str("<cue>".into()));
         types.push(Value::I32(3));
-        for (text, kind) in reply {
+        for &(text, kind) in reply {
             tokens.push(Value::Str(text.into()));
             types.push(Value::I32(kind));
         }
@@ -1132,6 +1172,86 @@ pub(crate) mod tests {
             thinking.starts_with("<y>") && !thinking.contains("</think>"),
             "{thinking:?}"
         );
+    }
+
+    /// A budget of 0 on Inkling 2 closes each thinking message as it opens: the request stops at
+    /// `<|content_thinking|>` and goes on after the close, so the answer comes without thinking
+    /// while the prompt keeps the conversation's effort.
+    #[test]
+    fn an_inkling_budget_of_0_closes_thinking_as_it_opens() {
+        let v = inkling();
+        let mut session = v.session(SessionOptions::default());
+        let p = GenParams {
+            temperature: Some(0.0),
+            hide_thinking: true,
+            thinking_budget: Some(0),
+            max_tokens: 64,
+            ..GenParams::default()
+        };
+        let (mut text, mut done) = (String::new(), None);
+        for event in session.send("q", p).unwrap() {
+            match event {
+                TextEvent::Text { delta, .. } => text.push_str(&delta),
+                TextEvent::Done {
+                    thinking, timings, ..
+                } => done = Some((thinking, timings.thinking_cut)),
+                e => panic!("{e:?}"),
+            }
+        }
+        let (thinking, cut) = done.unwrap();
+        assert!(cut);
+        let call = "<|message_model|>get<|content_invoke_tool_json|>{}<|end_message|>";
+        assert_eq!(text, format!("<a0>{call}"));
+        let thinking = thinking.unwrap_or_default();
+        assert!(
+            !thinking.contains("<y>") && thinking.ends_with("now."),
+            "{thinking:?}"
+        );
+    }
+
+    /// After a budget cut, a thinking message Inkling 2 opens again is closed as it opens too,
+    /// however often: here the model opens one after every close, so the reply spends its cap on
+    /// closes and never thinks (`<y>`); a continuation without the stop thought on unbudgeted.
+    #[test]
+    fn an_inkling_thinking_message_after_a_cut_is_closed_too() {
+        // The close's tags encode to the first ones here, so after it the walk opens a thinking
+        // message again: `<|message_model|>` (the second), then `<|content_thinking|>`.
+        let v = inkling_with(&[
+            ("<|message_model|>", 3),
+            ("<|end_message|>", 3),
+            ("<|message_model|>", 3),
+            ("<|content_thinking|>", 3),
+            ("<y>", 4),
+            ("<|end_message|>", 3),
+        ]);
+        let mut session = v.session(SessionOptions::default());
+        let p = GenParams {
+            temperature: Some(0.0),
+            hide_thinking: true,
+            thinking_budget: Some(1),
+            max_tokens: 40,
+            ..GenParams::default()
+        };
+        let (mut text, mut done) = (String::new(), None);
+        for event in session.send("q", p).unwrap() {
+            match event {
+                TextEvent::Text { delta, .. } => text.push_str(&delta),
+                TextEvent::Done {
+                    thinking,
+                    timings,
+                    usage,
+                    ..
+                } => done = Some((thinking, timings.thinking_cut, usage)),
+                e => panic!("{e:?}"),
+            }
+        }
+        let (thinking, cut, usage) = done.unwrap();
+        assert!(cut);
+        assert_eq!(text, "");
+        assert!(usage.completion_tokens <= 40, "{usage:?}");
+        let thinking = thinking.unwrap_or_default();
+        assert!(!thinking.contains("<y>"), "{thinking:?}");
+        assert!(thinking.matches("Considering").count() >= 3, "{thinking:?}");
     }
 
     /// A one-token budget cuts Inkling 2 right after its message opener: the header closes as an

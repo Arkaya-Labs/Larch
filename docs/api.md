@@ -100,7 +100,7 @@ error that says why, so you never get an answer that silently ignored your setti
 | `n` | Only `1` |
 | `logprobs` | Refused: not supported yet |
 | `frequency_penalty`, `presence_penalty` | Refused unless `0`. Use the `repeat_penalty_default` knob instead |
-| `reasoning_effort`, `chat_template_kwargs.enable_thinking`, `think` | Turn thinking on or off for a model that thinks. `reasoning_effort: "none"` is off; any other effort is on. Unset, the model thinks as its chat template does by default |
+| `reasoning_effort`, `chat_template_kwargs.enable_thinking`, `think` | Turn thinking on or off for a model that thinks. `reasoning_effort: "none"` is off; any other effort is on. Unset, the model thinks as its chat template does by default. On a model whose template reads only an effort (Inkling 2), off renders effort "none" (level 0), also for `enable_thinking: false`, which llama-server passes to that template unread, so it thinks there at its default 0.9 |
 | `ignore_eos` | Yes, as in llama-server: the answer runs to `max_tokens`. For load tests. Refused with a forced tool call or a JSON answer; under `--tool-grammar`, tool calls under `auto` then run without the call grammar |
 
 A thinking model's reasoning streams as `reasoning_content` deltas, and a non-streamed answer

@@ -1155,6 +1155,27 @@ fn inkling2_thinking_off_is_effort_none() {
     assert_eq!(level(None), "0.9");
 }
 
+/// Effort "none" goes only to a template whose probe render takes it and changes: one that raises
+/// on a level it does not know, or never uses the effort, renders thinking off as before.
+#[test]
+fn an_effort_template_that_refuses_none_renders_thinking_off_as_before() {
+    let (_, tok) = tokenizer(&bpe_vocab("qwen2"));
+    let msgs = [ToolMessage {
+        role: "user".into(),
+        content: "Hi".into(),
+        tool_calls: vec![],
+        tool_call_id: String::new(),
+    }];
+    let raises = "{% if reasoning_effort is defined and reasoning_effort not in ['low', 'high'] %}\
+                  {{ raise_exception('unknown effort') }}{% endif %}{{ messages[0].content }}";
+    let ignores = "{# reasoning_effort is not used #}{{ messages[0].content }}";
+    for src in [raises, ignores] {
+        let t = ChatTemplate::new(src, &tok).unwrap();
+        let off = t.render_tools_thinking(&msgs, &[], true, Some(false));
+        assert_eq!(off.as_deref().ok(), Some("Hi"), "{src}");
+    }
+}
+
 /// `tojson`'s `separators` and `sort_keys`, by keyword and by position (after `ensure_ascii` and
 /// `indent`), as llama.cpp's Jinja takes them: keys in byte order, nested objects too.
 #[test]

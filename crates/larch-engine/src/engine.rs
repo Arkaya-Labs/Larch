@@ -3781,8 +3781,13 @@ impl Engine {
                     (MU64::unsupported(), MF32::unsupported())
                 };
                 // CUDA's props trim the memory pool, so without NVML VRAM is read at load only.
-                // Metal's free is the working set less currentAllocatedSize, live per sample: what
-                // a model streaming experts from the SSD really holds, not its file size.
+                // Metal's free is the working set less currentAllocatedSize: what a model
+                // streaming experts from the SSD really holds, not its file size. It is read when
+                // this sample is pushed, at load and reload only (no NVML sampler runs on Metal),
+                // so memory allocated later, such as state slots `grow_state` adds, shows after
+                // the next reload.
+                // ponytail: push a Metal sample on the engine's tick (one property read) if the
+                // memory card is found stale after a grow.
                 let (used, total) =
                     match caps.backend {
                         Backend::Cuda | Backend::Metal => self.s.device().props().map_or(
