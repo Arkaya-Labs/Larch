@@ -1572,13 +1572,9 @@ struct CarryKey {
 pub(crate) fn kv_dtype(s: &Stream, want: DType, c: &ModelConfig) -> Result<DType, KError> {
     // Qwen 4's sparse attention keeps its index in the pool's pages, which its ops read as F16.
     // ponytail: Q8_0 pages for the attention layers only once a run shows Qwen 4's KV the limit.
-    // Inkling 2's full layers attend through larch_attn_rel, whose Metal kernels read the pages as
-    // F16 (vv_attn_rel): with a Mac's Q8_0 default every token of its answer came out empty.
-    // ponytail: Q8_0 pages for Inkling once attn_rel reads them on Metal and passes its parity.
-    let f16_only = matches!(
-        c.arch,
-        larch_model::Arch::Qwen4 | larch_model::Arch::Inkling2Loop
-    );
+    // Inkling 2's full layers attend through larch_attn_rel, which reads Q8_0 pages on the CPU and
+    // on Metal (vv_attn_rel_q8, vv_attn_rel3_q8); its window layers keep their own F16 rings.
+    let f16_only = matches!(c.arch, larch_model::Arch::Qwen4);
     if want == DType::F16 || f16_only || !c.head_dim.is_multiple_of(32) {
         return Ok(DType::F16);
     }
@@ -8628,11 +8624,11 @@ mod tests {
         assert_eq!(spill_budget(None), crate::sched::SPILL_BYTES);
     }
 
-    /// Q8_0 pages go only to models whose attention reads them: Inkling 2's `attn_rel` reads its
-    /// full layers' pages as F16 on Metal, so an Inkling load keeps F16 where Q8_0 is asked (a Mac's
-    /// default), as Qwen 4's does, while a plain transformer takes Q8_0 where the backend has it.
+    /// Q8_0 pages go only to models whose attention reads them: Qwen 4's sparse attention reads its
+    /// index pages as F16, so a Qwen 4 load keeps F16 where Q8_0 is asked (a Mac's default), while
+    /// Inkling 2 (`attn_rel`) and a plain transformer take Q8_0 where the backend has it.
     #[test]
-    fn an_inkling_load_keeps_f16_kv_pages_where_q8_0_is_asked() {
+    fn q8_0_kv_pages_go_to_the_models_whose_attention_reads_them() {
         let dev = larch_kernels::Device::open(CPU).unwrap();
         let s = Stream::new(&dev).unwrap();
         let config = |file: Vec<u8>| {
@@ -8644,6 +8640,12 @@ mod tests {
         assert!(inkling.head_dim.is_multiple_of(32), "whole Q8_0 blocks");
         assert_eq!(
             super::kv_dtype(&s, DType::Q8_0, &inkling).unwrap(),
+            DType::Q8_0
+        );
+        let qwen4 = config(tiny::gguf(Arch::Qwen4, 3));
+        assert!(qwen4.head_dim.is_multiple_of(32), "whole Q8_0 blocks");
+        assert_eq!(
+            super::kv_dtype(&s, DType::Q8_0, &qwen4).unwrap(),
             DType::F16
         );
         let llama = config(tiny::gguf(Arch::Llama, 3));
