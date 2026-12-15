@@ -582,7 +582,9 @@ fn a_torn_single_stream_resumes_from_its_part() {
     }
 }
 
-/// A download larger than the disk's free space is refused before a byte is fetched.
+/// A download larger than the disk's free space is refused before a byte is fetched. Not on macOS,
+/// where the free count leaves out purgeable space and a full disk is caught as it fills.
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn a_download_bigger_than_the_free_space_is_refused_at_once() {
     let dir = Temp::new();
@@ -596,4 +598,29 @@ fn a_download_bigger_than_the_free_space_is_refused_at_once() {
     );
     assert!(matches!(r, Err(DownloadError::NoSpace { .. })), "{r:?}");
     assert!(!part_path(&dest).exists());
+}
+
+/// A request that panics on the first piece ends the download with that panic, not a wait that
+/// never ends (its reader thread held no sender to drop).
+#[test]
+fn a_panicking_first_request_does_not_hang() {
+    let dir = Temp::new();
+    let dest = dir.0.join("model.gguf");
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let r = std::panic::catch_unwind(|| {
+            download_parallel(
+                &dest,
+                None,
+                32 << 20,
+                |_, _, _| panic!("the request fails"),
+                |_, _| true,
+            )
+        });
+        tx.send(r.is_err()).unwrap();
+    });
+    let panicked = rx
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("the download never ended");
+    assert!(panicked);
 }
