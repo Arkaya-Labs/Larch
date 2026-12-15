@@ -34,7 +34,17 @@ the method and raw data.
 On an Apple M5 MacBook Pro (10-core GPU, 24 GB) with macOS 27.0 (build 26A428), plain `larch serve`
 with no settings ran Qwen 4 35B-A3B at Q3_K_M (`m18` in `bench/models.toml`) over 16 conversations
 at 129.6 tok/s on 13 Dec 2026, 18% more than Splash 1.8.0's best run on the same Mac (109.5 tok/s).
-[PR 81](https://github.com/Arkaya-Labs/Larch/pull/81) has the method and every run.
+Splash leads at fewer chats:
+
+| Chats at once | Larch | Splash 1.8.0 |
+|---|---|---|
+| 1 | 43.5–45.2 tok/s | 50.2–54.2 tok/s |
+| 4 | 78.1 tok/s | 83.6–95.6 tok/s |
+| 8 | 104.5–105.4 tok/s | 92.2–97.7 tok/s |
+| 16 | 129.3–129.8 tok/s | 52.3–109.5 tok/s |
+
+At 1, 4 and 8 chats the two ran the same day but not side by side. The
+[report](../bench/results/m18-splash-2026-12-13.md) has the method and every run.
 
 Your numbers depend on the prompt length, the answer length, the power limit and what else is using
 the GPU. [Performance](performance.md#measure-it-yourself) shows how to run the same tests on

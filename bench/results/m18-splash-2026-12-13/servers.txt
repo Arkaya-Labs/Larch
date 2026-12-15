@@ -1,0 +1,922 @@
+## fr1-c1-L1.json (larch serve stderr)
+larch: loading m18
+larch_guess_bytes,rows=2112,draft_seats=1,check_spares=3,spare_bytes=114034176,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_expert_store_wait,1000,2842403
+larch_expert_store_plan,0.8,2939584512,11926274048,1,0,1
+larch_expert_store_load,0,2138783744,2295399770,13
+larch_expert_store_stats,steps=0,temp_steps=0,hits=0,misses=0,reads=0,temp_reads=0,ahead_reads=0,ahead_used=0,chunk_ahead=0,chunk_ahead_used=0,bytes=0,read_ms=0,step_ms=0,asks=0,ask_ms=0,ask_max_ms=0
+larch: the expert store does not fit (19220317530 > 19063701504 bytes)
+larch_guess_bytes,rows=2112,draft_seats=1,check_spares=3,spare_bytes=114034176,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_guess_bytes,rows=1088,draft_seats=1,check_spares=3,spare_bytes=114034176,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_guess_bytes,rows=2112,draft_seats=1,check_spares=3,spare_bytes=114034176,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_guess_bytes,rows=1088,draft_seats=1,check_spares=3,spare_bytes=114034176,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_context_fit,1048576,free=2353004544,scratch=4677503596,vision=0,need=51537605877,have=19063701504
+larch_context_fit,524288,free=2353004544,scratch=2521500268,vision=0,need=34688293194,have=19063701504
+larch_context_fit,262144,free=2353004544,scratch=1443498604,vision=0,need=26263636853,have=19063701504
+larch_context_fit,131072,free=2353004544,scratch=904497772,vision=0,need=22051308682,have=19063701504
+larch_context_fit,65536,free=2353004544,scratch=634997356,vision=0,need=19945144597,have=19063701504
+larch_context_fit,32768,free=2353004544,scratch=500247148,vision=0,kv_blocks=2430,graph_bytes=0,graphs=false
+larch_context_fit,49152,free=2353004544,scratch=567622252,vision=0,need=19418603576,have=19063701504
+larch_context_fit,40960,free=2353004544,scratch=533934700,vision=0,need=19155333065,have=19063701504
+larch_context_fit,36864,free=2353004544,scratch=517090924,vision=0,kv_blocks=2393,graph_bytes=0,graphs=false
+larch_context_fit,38912,free=2353004544,scratch=525512812,vision=0,need=19089515437,have=19063701504
+larch_context_fit,37888,free=2353004544,scratch=521301868,vision=0,kv_blocks=2383,graph_bytes=0,graphs=false
+larch_fit_ledger,free_before=19063701504,host_layers=7,weights_on_device=14816203264,activation=161812480,routers=41943040,hybrid=1455397248,reserve_scratch=1104748140,reserve_graph_slots=0,reserve_graph_arena=0,graphs_paid=false,fit_scratch=521301868,headroom=762786611,free_after_load=2353004544,model_bytes=16710696960,kv_blocks=2383,kv_block_bytes=425984,graph_quota=0,graph_arena=0
+larch: ready
+serving m18 on http://127.0.0.1:8093/v1 with a 37888-token context (--set max_context changes it)
+
+## fr1-c1-L4.json (larch serve stderr)
+larch: loading m18
+larch_guess_bytes,rows=2112,draft_seats=1,check_spares=3,spare_bytes=114034176,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_expert_store_wait,1000,2901866
+larch_expert_store_plan,0.8,2939584512,11926274048,1,0,1
+larch_expert_store_load,0,2138783744,2295399770,13
+larch_expert_store_stats,steps=0,temp_steps=0,hits=0,misses=0,reads=0,temp_reads=0,ahead_reads=0,ahead_used=0,chunk_ahead=0,chunk_ahead_used=0,bytes=0,read_ms=0,step_ms=0,asks=0,ask_ms=0,ask_max_ms=0
+larch: the expert store does not fit (19220317530 > 19063701504 bytes)
+larch_guess_bytes,rows=2112,draft_seats=1,check_spares=3,spare_bytes=114034176,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_guess_bytes,rows=1088,draft_seats=1,check_spares=3,spare_bytes=114034176,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_guess_bytes,rows=2112,draft_seats=1,check_spares=3,spare_bytes=114034176,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_guess_bytes,rows=1088,draft_seats=1,check_spares=3,spare_bytes=114034176,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_context_fit,1048576,free=2353004544,scratch=4677503596,vision=0,need=51537605877,have=19063701504
+larch_context_fit,524288,free=2353004544,scratch=2521500268,vision=0,need=34688293194,have=19063701504
+larch_context_fit,262144,free=2353004544,scratch=1443498604,vision=0,need=26263636853,have=19063701504
+larch_context_fit,131072,free=2353004544,scratch=904497772,vision=0,need=22051308682,have=19063701504
+larch_context_fit,65536,free=2353004544,scratch=634997356,vision=0,need=19945144597,have=19063701504
+larch_context_fit,32768,free=2353004544,scratch=500247148,vision=0,kv_blocks=2430,graph_bytes=0,graphs=false
+larch_context_fit,49152,free=2353004544,scratch=567622252,vision=0,need=19418603576,have=19063701504
+larch_context_fit,40960,free=2353004544,scratch=533934700,vision=0,need=19155333065,have=19063701504
+larch_context_fit,36864,free=2353004544,scratch=517090924,vision=0,kv_blocks=2393,graph_bytes=0,graphs=false
+larch_context_fit,38912,free=2353004544,scratch=525512812,vision=0,need=19089515437,have=19063701504
+larch_context_fit,37888,free=2353004544,scratch=521301868,vision=0,kv_blocks=2383,graph_bytes=0,graphs=false
+larch_fit_ledger,free_before=19063701504,host_layers=7,weights_on_device=14816203264,activation=161812480,routers=41943040,hybrid=1455397248,reserve_scratch=1104748140,reserve_graph_slots=0,reserve_graph_arena=0,graphs_paid=false,fit_scratch=521301868,headroom=762786611,free_after_load=2353004544,model_bytes=16710696960,kv_blocks=2383,kv_block_bytes=425984,graph_quota=0,graph_arena=0
+larch: ready
+serving m18 on http://127.0.0.1:8093/v1 with a 37888-token context (--set max_context changes it)
+
+## fr1-c1-L5.json (larch serve stderr)
+larch: loading m18
+larch_guess_bytes,rows=2112,draft_seats=1,check_spares=3,spare_bytes=114034176,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_expert_store_wait,1000,3037208
+larch_expert_store_plan,0.8,2939584512,11926274048,1,0,1
+larch_expert_store_load,0,2138783744,2295399770,13
+larch_expert_store_stats,steps=0,temp_steps=0,hits=0,misses=0,reads=0,temp_reads=0,ahead_reads=0,ahead_used=0,chunk_ahead=0,chunk_ahead_used=0,bytes=0,read_ms=0,step_ms=0,asks=0,ask_ms=0,ask_max_ms=0
+larch: the expert store does not fit (19220317530 > 19063701504 bytes)
+larch_guess_bytes,rows=2112,draft_seats=1,check_spares=3,spare_bytes=114034176,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_guess_bytes,rows=1088,draft_seats=1,check_spares=3,spare_bytes=114034176,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_guess_bytes,rows=2112,draft_seats=1,check_spares=3,spare_bytes=114034176,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_guess_bytes,rows=1088,draft_seats=1,check_spares=3,spare_bytes=114034176,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_context_fit,1048576,free=2353004544,scratch=4677503596,vision=0,need=51537605877,have=19063701504
+larch_context_fit,524288,free=2353004544,scratch=2521500268,vision=0,need=34688293194,have=19063701504
+larch_context_fit,262144,free=2353004544,scratch=1443498604,vision=0,need=26263636853,have=19063701504
+larch_context_fit,131072,free=2353004544,scratch=904497772,vision=0,need=22051308682,have=19063701504
+larch_context_fit,65536,free=2353004544,scratch=634997356,vision=0,need=19945144597,have=19063701504
+larch_context_fit,32768,free=2353004544,scratch=500247148,vision=0,kv_blocks=2430,graph_bytes=0,graphs=false
+larch_context_fit,49152,free=2353004544,scratch=567622252,vision=0,need=19418603576,have=19063701504
+larch_context_fit,40960,free=2353004544,scratch=533934700,vision=0,need=19155333065,have=19063701504
+larch_context_fit,36864,free=2353004544,scratch=517090924,vision=0,kv_blocks=2393,graph_bytes=0,graphs=false
+larch_context_fit,38912,free=2353004544,scratch=525512812,vision=0,need=19089515437,have=19063701504
+larch_context_fit,37888,free=2353004544,scratch=521301868,vision=0,kv_blocks=2383,graph_bytes=0,graphs=false
+larch_fit_ledger,free_before=19063701504,host_layers=7,weights_on_device=14816203264,activation=161812480,routers=41943040,hybrid=1455397248,reserve_scratch=1104748140,reserve_graph_slots=0,reserve_graph_arena=0,graphs_paid=false,fit_scratch=521301868,headroom=762786611,free_after_load=2353004544,model_bytes=16710696960,kv_blocks=2383,kv_block_bytes=425984,graph_quota=0,graph_arena=0
+larch: ready
+serving m18 on http://127.0.0.1:8093/v1 with a 37888-token context (--set max_context changes it)
+
+## fr1-c1-L8.json (larch serve stderr)
+larch: loading m18
+larch_guess_bytes,rows=2112,draft_seats=1,check_spares=3,spare_bytes=114034176,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_expert_store_wait,1000,2988707
+larch_expert_store_plan,0.8,2939584512,11926274048,1,0,1
+larch_expert_store_load,0,2138783744,2295399770,13
+larch_expert_store_stats,steps=0,temp_steps=0,hits=0,misses=0,reads=0,temp_reads=0,ahead_reads=0,ahead_used=0,chunk_ahead=0,chunk_ahead_used=0,bytes=0,read_ms=0,step_ms=0,asks=0,ask_ms=0,ask_max_ms=0
+larch: the expert store does not fit (19220317530 > 19063701504 bytes)
+larch_guess_bytes,rows=2112,draft_seats=1,check_spares=3,spare_bytes=114034176,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_guess_bytes,rows=1088,draft_seats=1,check_spares=3,spare_bytes=114034176,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_guess_bytes,rows=2112,draft_seats=1,check_spares=3,spare_bytes=114034176,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_guess_bytes,rows=1088,draft_seats=1,check_spares=3,spare_bytes=114034176,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_context_fit,1048576,free=2353004544,scratch=4677503596,vision=0,need=51537605877,have=19063701504
+larch_context_fit,524288,free=2353004544,scratch=2521500268,vision=0,need=34688293194,have=19063701504
+larch_context_fit,262144,free=2353004544,scratch=1443498604,vision=0,need=26263636853,have=19063701504
+larch_context_fit,131072,free=2353004544,scratch=904497772,vision=0,need=22051308682,have=19063701504
+larch_context_fit,65536,free=2353004544,scratch=634997356,vision=0,need=19945144597,have=19063701504
+larch_context_fit,32768,free=2353004544,scratch=500247148,vision=0,kv_blocks=2430,graph_bytes=0,graphs=false
+larch_context_fit,49152,free=2353004544,scratch=567622252,vision=0,need=19418603576,have=19063701504
+larch_context_fit,40960,free=2353004544,scratch=533934700,vision=0,need=19155333065,have=19063701504
+larch_context_fit,36864,free=2353004544,scratch=517090924,vision=0,kv_blocks=2393,graph_bytes=0,graphs=false
+larch_context_fit,38912,free=2353004544,scratch=525512812,vision=0,need=19089515437,have=19063701504
+larch_context_fit,37888,free=2353004544,scratch=521301868,vision=0,kv_blocks=2383,graph_bytes=0,graphs=false
+larch_fit_ledger,free_before=19063701504,host_layers=7,weights_on_device=14816203264,activation=161812480,routers=41943040,hybrid=1455397248,reserve_scratch=1104748140,reserve_graph_slots=0,reserve_graph_arena=0,graphs_paid=false,fit_scratch=521301868,headroom=762786611,free_after_load=2353004544,model_bytes=16710696960,kv_blocks=2383,kv_block_bytes=425984,graph_quota=0,graph_arena=0
+larch: ready
+serving m18 on http://127.0.0.1:8093/v1 with a 37888-token context (--set max_context changes it)
+
+## fr1-c1-S2.json (Splash stderr (start))
+06:35:53 Weights loaded in 1.31 s.
+06:35:53 Decode cycles verify the rows their cost line's floor passes (--verify-rows auto): greedy and seeded outputs can differ from run to run.
+06:35:53 SSD cache: up to 32.0 GiB of temporary files in <tmp>/ (its automatic quota, while its volume has room beyond the 10.0 GiB it keeps free); KV pages of 352 KiB and states of 19 MiB, a state's write staging through 19 MiB of the memory plan, held while the cache takes writes; --max-cache-disk 0 turns it off.
+06:35:53 Table per_layer_token_embd.weight streams from its file: 10986 MiB stay on the SSD; row cache of 2097152 rows in 199 MiB, the most --ple-memory auto takes: the rows of every id a 128K-token prompt stages; 32 readers.
+06:35:53 Routed experts stream from their files: 7291 slots for 10240 experts (71%) in 10235 MiB, a store of 10680 MiB in 7 chunks, all that --expert-memory auto leaves it beside the floors and the KV kept resident; it gives none back, its floor, 10680 MiB, 100% of its slots, being all of it.
+06:35:53 Long requests keep their KV on the SSD cache: 57329 tokens of context (bound: memory; window 1048576, resident 57329, spilled 4113, disk 1048576); hot block cache 487 MiB (floor 487 MiB); history staging in 2 buffers; SSD room for active KV 32.0 GiB.
+06:35:57 Runtime precision on GPU family 10 with 10 cores: weights original, as their files store them (--weights), KV cache int8 (--kv-format), cached states int8 (--cached-states), activations bf16 (--activations).
+
+## fr1-c1-S3.json (Splash stderr (start))
+06:36:45 Weights loaded in 1.07 s.
+06:36:45 Decode cycles verify the rows their cost line's floor passes (--verify-rows auto): greedy and seeded outputs can differ from run to run.
+06:36:45 SSD cache: up to 32.0 GiB of temporary files in <tmp>/ (its automatic quota, while its volume has room beyond the 10.0 GiB it keeps free); KV pages of 352 KiB and states of 19 MiB, a state's write staging through 19 MiB of the memory plan, held while the cache takes writes; --max-cache-disk 0 turns it off.
+06:36:45 Table per_layer_token_embd.weight streams from its file: 10986 MiB stay on the SSD; row cache of 2097152 rows in 199 MiB, the most --ple-memory auto takes: the rows of every id a 128K-token prompt stages; 32 readers.
+06:36:45 Routed experts stream from their files: 7291 slots for 10240 experts (71%) in 10235 MiB, a store of 10680 MiB in 7 chunks, all that --expert-memory auto leaves it beside the floors and the KV kept resident; it gives none back, its floor, 10680 MiB, 100% of its slots, being all of it.
+06:36:45 Long requests keep their KV on the SSD cache: 57329 tokens of context (bound: memory; window 1048576, resident 57329, spilled 4113, disk 1048576); hot block cache 487 MiB (floor 487 MiB); history staging in 2 buffers; SSD room for active KV 32.0 GiB.
+06:36:48 Runtime precision on GPU family 10 with 10 cores: weights original, as their files store them (--weights), KV cache int8 (--kv-format), cached states int8 (--cached-states), activations bf16 (--activations).
+
+## fr1-c1-S6.json (Splash stderr (start))
+06:43:53 Weights loaded in 1.41 s.
+06:43:53 Decode cycles verify the rows their cost line's floor passes (--verify-rows auto): greedy and seeded outputs can differ from run to run.
+06:43:53 SSD cache: up to 32.0 GiB of temporary files in <tmp>/ (its automatic quota, while its volume has room beyond the 10.0 GiB it keeps free); KV pages of 352 KiB and states of 19 MiB, a state's write staging through 19 MiB of the memory plan, held while the cache takes writes; --max-cache-disk 0 turns it off.
+06:43:53 Table per_layer_token_embd.weight streams from its file: 10986 MiB stay on the SSD; row cache of 2097152 rows in 199 MiB, the most --ple-memory auto takes: the rows of every id a 128K-token prompt stages; 32 readers.
+06:43:53 Routed experts stream from their files: 7291 slots for 10240 experts (71%) in 10235 MiB, a store of 10680 MiB in 7 chunks, all that --expert-memory auto leaves it beside the floors and the KV kept resident; it gives none back, its floor, 10680 MiB, 100% of its slots, being all of it.
+06:43:53 Long requests keep their KV on the SSD cache: 57329 tokens of context (bound: memory; window 1048576, resident 57329, spilled 4113, disk 1048576); hot block cache 487 MiB (floor 487 MiB); history staging in 2 buffers; SSD room for active KV 32.0 GiB.
+06:43:56 Runtime precision on GPU family 10 with 10 cores: weights original, as their files store them (--weights), KV cache int8 (--kv-format), cached states int8 (--cached-states), activations bf16 (--activations).
+
+## fr1-c1-S7.json (Splash stderr (start))
+06:44:46 Weights loaded in 1.09 s.
+06:44:46 Decode cycles verify the rows their cost line's floor passes (--verify-rows auto): greedy and seeded outputs can differ from run to run.
+06:44:46 SSD cache: up to 32.0 GiB of temporary files in <tmp>/ (its automatic quota, while its volume has room beyond the 10.0 GiB it keeps free); KV pages of 352 KiB and states of 19 MiB, a state's write staging through 19 MiB of the memory plan, held while the cache takes writes; --max-cache-disk 0 turns it off.
+06:44:46 Table per_layer_token_embd.weight streams from its file: 10986 MiB stay on the SSD; row cache of 2097152 rows in 199 MiB, the most --ple-memory auto takes: the rows of every id a 128K-token prompt stages; 32 readers.
+06:44:46 Routed experts stream from their files: 7291 slots for 10240 experts (71%) in 10235 MiB, a store of 10680 MiB in 7 chunks, all that --expert-memory auto leaves it beside the floors and the KV kept resident; it gives none back, its floor, 10680 MiB, 100% of its slots, being all of it.
+06:44:46 Long requests keep their KV on the SSD cache: 57329 tokens of context (bound: memory; window 1048576, resident 57329, spilled 4113, disk 1048576); hot block cache 487 MiB (floor 487 MiB); history staging in 2 buffers; SSD room for active KV 32.0 GiB.
+06:44:49 Runtime precision on GPU family 10 with 10 cores: weights original, as their files store them (--weights), KV cache int8 (--kv-format), cached states int8 (--cached-states), activations bf16 (--activations).
+
+## fr1-c16-L1.json (larch serve stderr)
+larch: loading m18
+larch_expert_store_wait,1000,2888007
+larch_expert_store_plan,0.8,2939584512,11926274048,1,0,1
+larch_expert_store_load,0,2971500544,1626655997,16
+larch_context_fit,1048576,free=2971500544,scratch=385313483,vision=0,need=21342751228,have=19063701504
+larch_context_fit,524288,free=2971500544,scratch=337281307,vision=0,need=19316808055,have=19063701504
+larch_context_fit,262144,free=2971500544,scratch=313265219,vision=0,kv_blocks=4227,graph_bytes=0,graphs=false
+larch_context_fit,393216,free=2971500544,scratch=325267075,vision=0,kv_blocks=4200,graph_bytes=0,graphs=false
+larch_context_fit,458752,free=2971500544,scratch=331280379,vision=0,need=19063736404,have=19063701504
+larch_context_fit,425984,free=2971500544,scratch=328267539,vision=0,kv_blocks=4193,graph_bytes=0,graphs=false
+larch_context_fit,442368,free=2971500544,scratch=329780147,vision=0,kv_blocks=4190,graph_bytes=0,graphs=false
+larch_context_fit,450560,free=2971500544,scratch=330524075,vision=0,kv_blocks=4188,graph_bytes=0,graphs=false
+larch_context_fit,454656,free=2971500544,scratch=330902227,vision=0,kv_blocks=4187,graph_bytes=0,graphs=false
+larch_context_fit,456704,free=2971500544,scratch=331085115,vision=0,kv_blocks=4187,graph_bytes=0,graphs=false
+larch_context_fit,457728,free=2971500544,scratch=331182747,vision=0,kv_blocks=4187,graph_bytes=0,graphs=false
+larch_fit_ledger,free_before=19063701504,host_layers=0,weights_on_device=14328058368,activation=161812480,routers=41943040,hybrid=1455397248,reserve_scratch=310986987,reserve_graph_slots=0,reserve_graph_arena=0,graphs_paid=false,fit_scratch=331182747,headroom=762786611,free_after_load=2971500544,model_bytes=16092200960,kv_blocks=4187,kv_block_bytes=425984,graph_quota=0,graph_arena=0
+larch: ready
+serving m18 on http://127.0.0.1:8093/v1 with a 457728-token context (--set max_context changes it)
+
+## fr1-c16-L4.json (larch serve stderr)
+larch: loading m18
+larch_expert_store_wait,1000,3135150
+larch_expert_store_plan,0.8,2939584512,11926274048,1,0,1
+larch_expert_store_load,0,2971500544,1626655997,16
+larch_context_fit,1048576,free=2971500544,scratch=385313483,vision=0,need=21342751228,have=19063701504
+larch_context_fit,524288,free=2971500544,scratch=337281307,vision=0,need=19316808055,have=19063701504
+larch_context_fit,262144,free=2971500544,scratch=313265219,vision=0,kv_blocks=4227,graph_bytes=0,graphs=false
+larch_context_fit,393216,free=2971500544,scratch=325267075,vision=0,kv_blocks=4200,graph_bytes=0,graphs=false
+larch_context_fit,458752,free=2971500544,scratch=331280379,vision=0,need=19063736404,have=19063701504
+larch_context_fit,425984,free=2971500544,scratch=328267539,vision=0,kv_blocks=4193,graph_bytes=0,graphs=false
+larch_context_fit,442368,free=2971500544,scratch=329780147,vision=0,kv_blocks=4190,graph_bytes=0,graphs=false
+larch_context_fit,450560,free=2971500544,scratch=330524075,vision=0,kv_blocks=4188,graph_bytes=0,graphs=false
+larch_context_fit,454656,free=2971500544,scratch=330902227,vision=0,kv_blocks=4187,graph_bytes=0,graphs=false
+larch_context_fit,456704,free=2971500544,scratch=331085115,vision=0,kv_blocks=4187,graph_bytes=0,graphs=false
+larch_context_fit,457728,free=2971500544,scratch=331182747,vision=0,kv_blocks=4187,graph_bytes=0,graphs=false
+larch_fit_ledger,free_before=19063701504,host_layers=0,weights_on_device=14328058368,activation=161812480,routers=41943040,hybrid=1455397248,reserve_scratch=310986987,reserve_graph_slots=0,reserve_graph_arena=0,graphs_paid=false,fit_scratch=331182747,headroom=762786611,free_after_load=2971500544,model_bytes=16092200960,kv_blocks=4187,kv_block_bytes=425984,graph_quota=0,graph_arena=0
+larch: ready
+serving m18 on http://127.0.0.1:8093/v1 with a 457728-token context (--set max_context changes it)
+
+## fr1-c16-S2.json (Splash stderr (start))
+05:57:12 Weights loaded in 0.89 s.
+05:57:12 Decode cycles verify the rows their cost line's floor passes (--verify-rows auto): greedy and seeded outputs can differ from run to run.
+05:57:12 SSD cache: up to 32.0 GiB of temporary files in <tmp>/ (its automatic quota, while its volume has room beyond the 10.0 GiB it keeps free); KV pages of 352 KiB and states of 19 MiB, a state's write staging through 19 MiB of the memory plan, held while the cache takes writes; --max-cache-disk 0 turns it off.
+05:57:12 Table per_layer_token_embd.weight streams from its file: 10986 MiB stay on the SSD; row cache of 2097152 rows in 199 MiB, the most --ple-memory auto takes: the rows of every id a 128K-token prompt stages; 32 readers.
+05:57:12 Routed experts stream from their files: 7291 slots for 10240 experts (71%) in 10235 MiB, a store of 10680 MiB in 7 chunks, all that --expert-memory auto leaves it beside the floors and the KV kept resident; it gives none back, its floor, 10680 MiB, 100% of its slots, being all of it.
+05:57:12 Long requests keep their KV on the SSD cache: 57329 tokens of context (bound: memory; window 1048576, resident 57329, spilled 4113, disk 1048576); hot block cache 487 MiB (floor 487 MiB); history staging in 2 buffers; SSD room for active KV 32.0 GiB.
+05:57:16 Runtime precision on GPU family 10 with 10 cores: weights original, as their files store them (--weights), KV cache int8 (--kv-format), cached states int8 (--cached-states), activations bf16 (--activations).
+05:57:16 Thermal state: fair
+
+## fr1-c16-S3.json (Splash stderr (start))
+06:01:53 Weights loaded in 1.12 s.
+06:01:53 Decode cycles verify the rows their cost line's floor passes (--verify-rows auto): greedy and seeded outputs can differ from run to run.
+06:01:53 SSD cache: up to 32.0 GiB of temporary files in <tmp>/ (its automatic quota, while its volume has room beyond the 10.0 GiB it keeps free); KV pages of 352 KiB and states of 19 MiB, a state's write staging through 19 MiB of the memory plan, held while the cache takes writes; --max-cache-disk 0 turns it off.
+06:01:53 Table per_layer_token_embd.weight streams from its file: 10986 MiB stay on the SSD; row cache of 2097152 rows in 199 MiB, the most --ple-memory auto takes: the rows of every id a 128K-token prompt stages; 32 readers.
+06:01:53 Routed experts stream from their files: 7291 slots for 10240 experts (71%) in 10235 MiB, a store of 10680 MiB in 7 chunks, all that --expert-memory auto leaves it beside the floors and the KV kept resident; it gives none back, its floor, 10680 MiB, 100% of its slots, being all of it.
+06:01:53 Long requests keep their KV on the SSD cache: 57329 tokens of context (bound: memory; window 1048576, resident 57329, spilled 4113, disk 1048576); hot block cache 487 MiB (floor 487 MiB); history staging in 2 buffers; SSD room for active KV 32.0 GiB.
+06:01:56 Runtime precision on GPU family 10 with 10 cores: weights original, as their files store them (--weights), KV cache int8 (--kv-format), cached states int8 (--cached-states), activations bf16 (--activations).
+06:01:56 Thermal state: fair
+
+## fr1-c4-L1.json (larch serve stderr)
+larch: loading m18
+larch_expert_store_wait,1000,2831234
+larch_expert_store_plan,0.8,2939584512,11926274048,1,0,1
+larch_expert_store_load,0,2971500544,1626655997,16
+larch_context_fit,1048576,free=2971500544,scratch=385313483,vision=0,need=21342751228,have=19063701504
+larch_context_fit,524288,free=2971500544,scratch=337281307,vision=0,need=19316808055,have=19063701504
+larch_context_fit,262144,free=2971500544,scratch=313265219,vision=0,kv_blocks=4227,graph_bytes=0,graphs=false
+larch_context_fit,393216,free=2971500544,scratch=325267075,vision=0,kv_blocks=4200,graph_bytes=0,graphs=false
+larch_context_fit,458752,free=2971500544,scratch=331280379,vision=0,need=19063736404,have=19063701504
+larch_context_fit,425984,free=2971500544,scratch=328267539,vision=0,kv_blocks=4193,graph_bytes=0,graphs=false
+larch_context_fit,442368,free=2971500544,scratch=329780147,vision=0,kv_blocks=4190,graph_bytes=0,graphs=false
+larch_context_fit,450560,free=2971500544,scratch=330524075,vision=0,kv_blocks=4188,graph_bytes=0,graphs=false
+larch_context_fit,454656,free=2971500544,scratch=330902227,vision=0,kv_blocks=4187,graph_bytes=0,graphs=false
+larch_context_fit,456704,free=2971500544,scratch=331085115,vision=0,kv_blocks=4187,graph_bytes=0,graphs=false
+larch_context_fit,457728,free=2971500544,scratch=331182747,vision=0,kv_blocks=4187,graph_bytes=0,graphs=false
+larch_fit_ledger,free_before=19063701504,host_layers=0,weights_on_device=14328058368,activation=161812480,routers=41943040,hybrid=1455397248,reserve_scratch=310986987,reserve_graph_slots=0,reserve_graph_arena=0,graphs_paid=false,fit_scratch=331182747,headroom=762786611,free_after_load=2971500544,model_bytes=16092200960,kv_blocks=4187,kv_block_bytes=425984,graph_quota=0,graph_arena=0
+larch: ready
+serving m18 on http://127.0.0.1:8093/v1 with a 457728-token context (--set max_context changes it)
+
+## fr1-c4-L4.json (larch serve stderr)
+larch: loading m18
+larch_expert_store_wait,1000,2812261
+larch_expert_store_plan,0.8,2939584512,11926274048,1,0,1
+larch_expert_store_load,0,2971500544,1626655997,16
+larch_context_fit,1048576,free=2971500544,scratch=385313483,vision=0,need=21342751228,have=19063701504
+larch_context_fit,524288,free=2971500544,scratch=337281307,vision=0,need=19316808055,have=19063701504
+larch_context_fit,262144,free=2971500544,scratch=313265219,vision=0,kv_blocks=4227,graph_bytes=0,graphs=false
+larch_context_fit,393216,free=2971500544,scratch=325267075,vision=0,kv_blocks=4200,graph_bytes=0,graphs=false
+larch_context_fit,458752,free=2971500544,scratch=331280379,vision=0,need=19063736404,have=19063701504
+larch_context_fit,425984,free=2971500544,scratch=328267539,vision=0,kv_blocks=4193,graph_bytes=0,graphs=false
+larch_context_fit,442368,free=2971500544,scratch=329780147,vision=0,kv_blocks=4190,graph_bytes=0,graphs=false
+larch_context_fit,450560,free=2971500544,scratch=330524075,vision=0,kv_blocks=4188,graph_bytes=0,graphs=false
+larch_context_fit,454656,free=2971500544,scratch=330902227,vision=0,kv_blocks=4187,graph_bytes=0,graphs=false
+larch_context_fit,456704,free=2971500544,scratch=331085115,vision=0,kv_blocks=4187,graph_bytes=0,graphs=false
+larch_context_fit,457728,free=2971500544,scratch=331182747,vision=0,kv_blocks=4187,graph_bytes=0,graphs=false
+larch_fit_ledger,free_before=19063701504,host_layers=0,weights_on_device=14328058368,activation=161812480,routers=41943040,hybrid=1455397248,reserve_scratch=310986987,reserve_graph_slots=0,reserve_graph_arena=0,graphs_paid=false,fit_scratch=331182747,headroom=762786611,free_after_load=2971500544,model_bytes=16092200960,kv_blocks=4187,kv_block_bytes=425984,graph_quota=0,graph_arena=0
+larch: ready
+serving m18 on http://127.0.0.1:8093/v1 with a 457728-token context (--set max_context changes it)
+
+## fr1-c4-S2.json (Splash stderr (start))
+06:27:52 Weights loaded in 0.90 s.
+06:27:52 Decode cycles verify the rows their cost line's floor passes (--verify-rows auto): greedy and seeded outputs can differ from run to run.
+06:27:52 SSD cache: up to 32.0 GiB of temporary files in <tmp>/ (its automatic quota, while its volume has room beyond the 10.0 GiB it keeps free); KV pages of 352 KiB and states of 19 MiB, a state's write staging through 19 MiB of the memory plan, held while the cache takes writes; --max-cache-disk 0 turns it off.
+06:27:52 Table per_layer_token_embd.weight streams from its file: 10986 MiB stay on the SSD; row cache of 2097152 rows in 199 MiB, the most --ple-memory auto takes: the rows of every id a 128K-token prompt stages; 32 readers.
+06:27:52 Routed experts stream from their files: 7291 slots for 10240 experts (71%) in 10235 MiB, a store of 10680 MiB in 7 chunks, all that --expert-memory auto leaves it beside the floors and the KV kept resident; it gives none back, its floor, 10680 MiB, 100% of its slots, being all of it.
+06:27:52 Long requests keep their KV on the SSD cache: 57329 tokens of context (bound: memory; window 1048576, resident 57329, spilled 4113, disk 1048576); hot block cache 487 MiB (floor 487 MiB); history staging in 2 buffers; SSD room for active KV 32.0 GiB.
+06:27:55 Runtime precision on GPU family 10 with 10 cores: weights original, as their files store them (--weights), KV cache int8 (--kv-format), cached states int8 (--cached-states), activations bf16 (--activations).
+06:27:55 Thermal state: fair
+
+## fr1-c4-S3.json (Splash stderr (start))
+06:29:30 Weights loaded in 1.03 s.
+06:29:30 Decode cycles verify the rows their cost line's floor passes (--verify-rows auto): greedy and seeded outputs can differ from run to run.
+06:29:30 SSD cache: up to 32.0 GiB of temporary files in <tmp>/ (its automatic quota, while its volume has room beyond the 10.0 GiB it keeps free); KV pages of 352 KiB and states of 19 MiB, a state's write staging through 19 MiB of the memory plan, held while the cache takes writes; --max-cache-disk 0 turns it off.
+06:29:30 Table per_layer_token_embd.weight streams from its file: 10986 MiB stay on the SSD; row cache of 2097152 rows in 199 MiB, the most --ple-memory auto takes: the rows of every id a 128K-token prompt stages; 32 readers.
+06:29:30 Routed experts stream from their files: 7291 slots for 10240 experts (71%) in 10235 MiB, a store of 10680 MiB in 7 chunks, all that --expert-memory auto leaves it beside the floors and the KV kept resident; it gives none back, its floor, 10680 MiB, 100% of its slots, being all of it.
+06:29:30 Long requests keep their KV on the SSD cache: 57329 tokens of context (bound: memory; window 1048576, resident 57329, spilled 4113, disk 1048576); hot block cache 487 MiB (floor 487 MiB); history staging in 2 buffers; SSD room for active KV 32.0 GiB.
+06:29:34 Runtime precision on GPU family 10 with 10 cores: weights original, as their files store them (--weights), KV cache int8 (--kv-format), cached states int8 (--cached-states), activations bf16 (--activations).
+
+## fr1-c8-L1.json (larch serve stderr)
+larch: loading m18
+larch_expert_store_wait,1000,2476276
+larch_expert_store_plan,0.8,2939584512,11926274048,1,0,1
+larch_expert_store_load,0,2971500544,1626655997,16
+larch_context_fit,1048576,free=2971500544,scratch=385313483,vision=0,need=21342751228,have=19063701504
+larch_context_fit,524288,free=2971500544,scratch=337281307,vision=0,need=19316808055,have=19063701504
+larch_context_fit,262144,free=2971500544,scratch=313265219,vision=0,kv_blocks=4227,graph_bytes=0,graphs=false
+larch_context_fit,393216,free=2971500544,scratch=325267075,vision=0,kv_blocks=4200,graph_bytes=0,graphs=false
+larch_context_fit,458752,free=2971500544,scratch=331280379,vision=0,need=19063736404,have=19063701504
+larch_context_fit,425984,free=2971500544,scratch=328267539,vision=0,kv_blocks=4193,graph_bytes=0,graphs=false
+larch_context_fit,442368,free=2971500544,scratch=329780147,vision=0,kv_blocks=4190,graph_bytes=0,graphs=false
+larch_context_fit,450560,free=2971500544,scratch=330524075,vision=0,kv_blocks=4188,graph_bytes=0,graphs=false
+larch_context_fit,454656,free=2971500544,scratch=330902227,vision=0,kv_blocks=4187,graph_bytes=0,graphs=false
+larch_context_fit,456704,free=2971500544,scratch=331085115,vision=0,kv_blocks=4187,graph_bytes=0,graphs=false
+larch_context_fit,457728,free=2971500544,scratch=331182747,vision=0,kv_blocks=4187,graph_bytes=0,graphs=false
+larch_fit_ledger,free_before=19063701504,host_layers=0,weights_on_device=14328058368,activation=161812480,routers=41943040,hybrid=1455397248,reserve_scratch=310986987,reserve_graph_slots=0,reserve_graph_arena=0,graphs_paid=false,fit_scratch=331182747,headroom=762786611,free_after_load=2971500544,model_bytes=16092200960,kv_blocks=4187,kv_block_bytes=425984,graph_quota=0,graph_arena=0
+larch: ready
+serving m18 on http://127.0.0.1:8093/v1 with a 457728-token context (--set max_context changes it)
+
+## fr1-c8-L4.json (larch serve stderr)
+larch: loading m18
+larch_expert_store_wait,1000,2811597
+larch_expert_store_plan,0.8,2939584512,11926274048,1,0,1
+larch_expert_store_load,0,2971500544,1626655997,16
+larch_context_fit,1048576,free=2971500544,scratch=385313483,vision=0,need=21342751228,have=19063701504
+larch_context_fit,524288,free=2971500544,scratch=337281307,vision=0,need=19316808055,have=19063701504
+larch_context_fit,262144,free=2971500544,scratch=313265219,vision=0,kv_blocks=4227,graph_bytes=0,graphs=false
+larch_context_fit,393216,free=2971500544,scratch=325267075,vision=0,kv_blocks=4200,graph_bytes=0,graphs=false
+larch_context_fit,458752,free=2971500544,scratch=331280379,vision=0,need=19063736404,have=19063701504
+larch_context_fit,425984,free=2971500544,scratch=328267539,vision=0,kv_blocks=4193,graph_bytes=0,graphs=false
+larch_context_fit,442368,free=2971500544,scratch=329780147,vision=0,kv_blocks=4190,graph_bytes=0,graphs=false
+larch_context_fit,450560,free=2971500544,scratch=330524075,vision=0,kv_blocks=4188,graph_bytes=0,graphs=false
+larch_context_fit,454656,free=2971500544,scratch=330902227,vision=0,kv_blocks=4187,graph_bytes=0,graphs=false
+larch_context_fit,456704,free=2971500544,scratch=331085115,vision=0,kv_blocks=4187,graph_bytes=0,graphs=false
+larch_context_fit,457728,free=2971500544,scratch=331182747,vision=0,kv_blocks=4187,graph_bytes=0,graphs=false
+larch_fit_ledger,free_before=19063701504,host_layers=0,weights_on_device=14328058368,activation=161812480,routers=41943040,hybrid=1455397248,reserve_scratch=310986987,reserve_graph_slots=0,reserve_graph_arena=0,graphs_paid=false,fit_scratch=331182747,headroom=762786611,free_after_load=2971500544,model_bytes=16092200960,kv_blocks=4187,kv_block_bytes=425984,graph_quota=0,graph_arena=0
+larch: ready
+serving m18 on http://127.0.0.1:8093/v1 with a 457728-token context (--set max_context changes it)
+
+## fr1-c8-S2.json (Splash stderr (start))
+06:17:40 Weights loaded in 0.89 s.
+06:17:40 Decode cycles verify the rows their cost line's floor passes (--verify-rows auto): greedy and seeded outputs can differ from run to run.
+06:17:40 SSD cache: up to 32.0 GiB of temporary files in <tmp>/ (its automatic quota, while its volume has room beyond the 10.0 GiB it keeps free); KV pages of 352 KiB and states of 19 MiB, a state's write staging through 19 MiB of the memory plan, held while the cache takes writes; --max-cache-disk 0 turns it off.
+06:17:40 Table per_layer_token_embd.weight streams from its file: 10986 MiB stay on the SSD; row cache of 2097152 rows in 199 MiB, the most --ple-memory auto takes: the rows of every id a 128K-token prompt stages; 32 readers.
+06:17:40 Routed experts stream from their files: 7291 slots for 10240 experts (71%) in 10235 MiB, a store of 10680 MiB in 7 chunks, all that --expert-memory auto leaves it beside the floors and the KV kept resident; it gives none back, its floor, 10680 MiB, 100% of its slots, being all of it.
+06:17:40 Long requests keep their KV on the SSD cache: 57329 tokens of context (bound: memory; window 1048576, resident 57329, spilled 4113, disk 1048576); hot block cache 487 MiB (floor 487 MiB); history staging in 2 buffers; SSD room for active KV 32.0 GiB.
+06:17:44 Runtime precision on GPU family 10 with 10 cores: weights original, as their files store them (--weights), KV cache int8 (--kv-format), cached states int8 (--cached-states), activations bf16 (--activations).
+
+## fr1-c8-S3.json (Splash stderr (start))
+06:20:21 Weights loaded in 1.06 s.
+06:20:21 Decode cycles verify the rows their cost line's floor passes (--verify-rows auto): greedy and seeded outputs can differ from run to run.
+06:20:21 SSD cache: up to 32.0 GiB of temporary files in <tmp>/ (its automatic quota, while its volume has room beyond the 10.0 GiB it keeps free); KV pages of 352 KiB and states of 19 MiB, a state's write staging through 19 MiB of the memory plan, held while the cache takes writes; --max-cache-disk 0 turns it off.
+06:20:21 Table per_layer_token_embd.weight streams from its file: 10986 MiB stay on the SSD; row cache of 2097152 rows in 199 MiB, the most --ple-memory auto takes: the rows of every id a 128K-token prompt stages; 32 readers.
+06:20:21 Routed experts stream from their files: 7291 slots for 10240 experts (71%) in 10235 MiB, a store of 10680 MiB in 7 chunks, all that --expert-memory auto leaves it beside the floors and the KV kept resident; it gives none back, its floor, 10680 MiB, 100% of its slots, being all of it.
+06:20:21 Long requests keep their KV on the SSD cache: 57329 tokens of context (bound: memory; window 1048576, resident 57329, spilled 4113, disk 1048576); hot block cache 487 MiB (floor 487 MiB); history staging in 2 buffers; SSD room for active KV 32.0 GiB.
+06:20:25 Runtime precision on GPU family 10 with 10 cores: weights original, as their files store them (--weights), KV cache int8 (--kv-format), cached states int8 (--cached-states), activations bf16 (--activations).
+06:20:25 Thermal state: fair
+
+## fs1-c1-D2.json (larch serve stderr)
+larch: drafter mtp
+larch: loading m18
+larch_guess_bytes,rows=2112,draft_seats=8,check_spares=8,spare_bytes=565790208,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_guess_bytes,rows=2112,draft_seats=8,check_spares=8,spare_bytes=565790208,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=8,fits=0,host_layers=0,state_slots=0,kv_blocks=0
+larch_guess_bytes,rows=2112,draft_seats=7,check_spares=8,spare_bytes=501253632,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=7,fits=0,host_layers=0,state_slots=0,kv_blocks=0
+larch_guess_bytes,rows=2112,draft_seats=6,check_spares=8,spare_bytes=436717056,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=6,fits=0,host_layers=0,state_slots=0,kv_blocks=0
+larch_guess_bytes,rows=2112,draft_seats=5,check_spares=8,spare_bytes=372180480,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=5,fits=0,host_layers=0,state_slots=0,kv_blocks=0
+larch_guess_bytes,rows=2112,draft_seats=4,check_spares=8,spare_bytes=307643904,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=4,fits=1,host_layers=0,state_slots=2,kv_blocks=2246
+larch_guess_bytes,rows=2112,draft_seats=3,check_spares=8,spare_bytes=243107328,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=3,fits=1,host_layers=0,state_slots=2,kv_blocks=2689
+larch_guess_bytes,rows=2112,draft_seats=2,check_spares=8,spare_bytes=178570752,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=2,fits=1,host_layers=0,state_slots=3,kv_blocks=2989
+larch_guess_bytes,rows=2112,draft_seats=1,check_spares=8,spare_bytes=114034176,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=1,fits=1,host_layers=0,state_slots=3,kv_blocks=3432
+larch_guess_bytes,rows=2112,draft_seats=1,check_spares=8,spare_bytes=114034176,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_expert_store_wait,1000,2918245
+larch_expert_store_plan,0.8,2939584512,11926274048,1,0,1
+larch_expert_store_load,0,2931687424,2754565688,3
+larch_drafter_auto,kept=1,plan=Switchable,switch=1,host_layers=0/0,state_slots=3/6,kv_blocks=3432/6164,target=2048
+larch_context_fit,1048576,free=2832678912,scratch=4677503596,vision=0,need=51057931509,have=19063701504
+larch_context_fit,524288,free=2832678912,scratch=2521500268,vision=0,need=34208618826,have=19063701504
+larch_context_fit,262144,free=2832678912,scratch=1443498604,vision=0,need=25783962485,have=19063701504
+larch_context_fit,131072,free=2832678912,scratch=904497772,vision=0,need=21571634314,have=19063701504
+larch_context_fit,65536,free=2832678912,scratch=634997356,vision=0,need=19465470229,have=19063701504
+larch_context_fit,32768,free=2832678912,scratch=500247148,vision=0,kv_blocks=3500,graph_bytes=0,graphs=false
+larch_context_fit,49152,free=2832678912,scratch=567622252,vision=0,kv_blocks=3350,graph_bytes=0,graphs=false
+larch_context_fit,57344,free=2832678912,scratch=601309804,vision=0,need=19202199718,have=19063701504
+larch_context_fit,53248,free=2832678912,scratch=584466028,vision=0,need=19070564463,have=19063701504
+larch_context_fit,51200,free=2832678912,scratch=576044140,vision=0,kv_blocks=3331,graph_bytes=0,graphs=false
+larch_context_fit,52224,free=2832678912,scratch=580255084,vision=0,kv_blocks=3322,graph_bytes=0,graphs=false
+larch_fit_ledger,free_before=19063701504,host_layers=0,weights_on_device=14868402688,activation=161812480,routers=41943040,hybrid=616421760,reserve_scratch=1104748140,reserve_graph_slots=0,reserve_graph_arena=0,graphs_paid=false,fit_scratch=580255084,headroom=762786611,free_after_load=2832678912,model_bytes=16231022592,kv_blocks=3322,kv_block_bytes=425984,graph_quota=0,graph_arena=0
+larch_guess_plan,plan=Switchable,checked=Switchable,guess_chats=1,kv_blocks=3322/6054,target=2048
+larch: ready
+serving m18 on http://127.0.0.1:8093/v1 with a 52224-token context (--set max_context changes it)
+
+## fs1-c1-D3.json (larch serve stderr)
+larch: drafter mtp
+larch: loading m18
+larch_guess_bytes,rows=2112,draft_seats=8,check_spares=8,spare_bytes=565790208,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_guess_bytes,rows=2112,draft_seats=8,check_spares=8,spare_bytes=565790208,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=8,fits=0,host_layers=0,state_slots=0,kv_blocks=0
+larch_guess_bytes,rows=2112,draft_seats=7,check_spares=8,spare_bytes=501253632,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=7,fits=0,host_layers=0,state_slots=0,kv_blocks=0
+larch_guess_bytes,rows=2112,draft_seats=6,check_spares=8,spare_bytes=436717056,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=6,fits=0,host_layers=0,state_slots=0,kv_blocks=0
+larch_guess_bytes,rows=2112,draft_seats=5,check_spares=8,spare_bytes=372180480,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=5,fits=0,host_layers=0,state_slots=0,kv_blocks=0
+larch_guess_bytes,rows=2112,draft_seats=4,check_spares=8,spare_bytes=307643904,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=4,fits=1,host_layers=0,state_slots=2,kv_blocks=2246
+larch_guess_bytes,rows=2112,draft_seats=3,check_spares=8,spare_bytes=243107328,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=3,fits=1,host_layers=0,state_slots=2,kv_blocks=2689
+larch_guess_bytes,rows=2112,draft_seats=2,check_spares=8,spare_bytes=178570752,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=2,fits=1,host_layers=0,state_slots=3,kv_blocks=2989
+larch_guess_bytes,rows=2112,draft_seats=1,check_spares=8,spare_bytes=114034176,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=1,fits=1,host_layers=0,state_slots=3,kv_blocks=3432
+larch_guess_bytes,rows=2112,draft_seats=1,check_spares=8,spare_bytes=114034176,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_expert_store_wait,1000,2821564
+larch_expert_store_plan,0.8,2939584512,11926274048,1,0,1
+larch_expert_store_load,0,2931687424,2754565688,3
+larch_drafter_auto,kept=1,plan=Switchable,switch=1,host_layers=0/0,state_slots=3/6,kv_blocks=3432/6164,target=2048
+larch_context_fit,1048576,free=2832678912,scratch=4677503596,vision=0,need=51057931509,have=19063701504
+larch_context_fit,524288,free=2832678912,scratch=2521500268,vision=0,need=34208618826,have=19063701504
+larch_context_fit,262144,free=2832678912,scratch=1443498604,vision=0,need=25783962485,have=19063701504
+larch_context_fit,131072,free=2832678912,scratch=904497772,vision=0,need=21571634314,have=19063701504
+larch_context_fit,65536,free=2832678912,scratch=634997356,vision=0,need=19465470229,have=19063701504
+larch_context_fit,32768,free=2832678912,scratch=500247148,vision=0,kv_blocks=3500,graph_bytes=0,graphs=false
+larch_context_fit,49152,free=2832678912,scratch=567622252,vision=0,kv_blocks=3350,graph_bytes=0,graphs=false
+larch_context_fit,57344,free=2832678912,scratch=601309804,vision=0,need=19202199718,have=19063701504
+larch_context_fit,53248,free=2832678912,scratch=584466028,vision=0,need=19070564463,have=19063701504
+larch_context_fit,51200,free=2832678912,scratch=576044140,vision=0,kv_blocks=3331,graph_bytes=0,graphs=false
+larch_context_fit,52224,free=2832678912,scratch=580255084,vision=0,kv_blocks=3322,graph_bytes=0,graphs=false
+larch_fit_ledger,free_before=19063701504,host_layers=0,weights_on_device=14868402688,activation=161812480,routers=41943040,hybrid=616421760,reserve_scratch=1104748140,reserve_graph_slots=0,reserve_graph_arena=0,graphs_paid=false,fit_scratch=580255084,headroom=762786611,free_after_load=2832678912,model_bytes=16231022592,kv_blocks=3322,kv_block_bytes=425984,graph_quota=0,graph_arena=0
+larch_guess_plan,plan=Switchable,checked=Switchable,guess_chats=1,kv_blocks=3322/6054,target=2048
+larch: ready
+serving m18 on http://127.0.0.1:8093/v1 with a 52224-token context (--set max_context changes it)
+
+## fs1-c1-R01.json (larch serve stderr)
+larch: drafter mtp
+larch: loading m18
+larch_guess_bytes,rows=2112,draft_seats=8,check_spares=8,spare_bytes=565790208,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_guess_bytes,rows=2112,draft_seats=8,check_spares=8,spare_bytes=565790208,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=8,fits=0,host_layers=0,state_slots=0,kv_blocks=0
+larch_guess_bytes,rows=2112,draft_seats=7,check_spares=8,spare_bytes=501253632,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=7,fits=0,host_layers=0,state_slots=0,kv_blocks=0
+larch_guess_bytes,rows=2112,draft_seats=6,check_spares=8,spare_bytes=436717056,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=6,fits=0,host_layers=0,state_slots=0,kv_blocks=0
+larch_guess_bytes,rows=2112,draft_seats=5,check_spares=8,spare_bytes=372180480,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=5,fits=0,host_layers=0,state_slots=0,kv_blocks=0
+larch_guess_bytes,rows=2112,draft_seats=4,check_spares=8,spare_bytes=307643904,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=4,fits=1,host_layers=0,state_slots=2,kv_blocks=2246
+larch_guess_bytes,rows=2112,draft_seats=3,check_spares=8,spare_bytes=243107328,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=3,fits=1,host_layers=0,state_slots=2,kv_blocks=2689
+larch_guess_bytes,rows=2112,draft_seats=2,check_spares=8,spare_bytes=178570752,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=2,fits=1,host_layers=0,state_slots=3,kv_blocks=2989
+larch_guess_bytes,rows=2112,draft_seats=1,check_spares=8,spare_bytes=114034176,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=1,fits=1,host_layers=0,state_slots=3,kv_blocks=3432
+larch_guess_bytes,rows=2112,draft_seats=1,check_spares=8,spare_bytes=114034176,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_expert_store_wait,1000,2918228
+larch_expert_store_plan,0.8,2939584512,11926274048,1,0,1
+larch_expert_store_load,0,2931687424,2754565688,3
+larch_drafter_auto,kept=1,plan=Switchable,switch=1,host_layers=0/0,state_slots=3/6,kv_blocks=3432/6164,target=2048
+larch_context_fit,1048576,free=2832678912,scratch=4677503596,vision=0,need=51057931509,have=19063701504
+larch_context_fit,524288,free=2832678912,scratch=2521500268,vision=0,need=34208618826,have=19063701504
+larch_context_fit,262144,free=2832678912,scratch=1443498604,vision=0,need=25783962485,have=19063701504
+larch_context_fit,131072,free=2832678912,scratch=904497772,vision=0,need=21571634314,have=19063701504
+larch_context_fit,65536,free=2832678912,scratch=634997356,vision=0,need=19465470229,have=19063701504
+larch_context_fit,32768,free=2832678912,scratch=500247148,vision=0,kv_blocks=3500,graph_bytes=0,graphs=false
+larch_context_fit,49152,free=2832678912,scratch=567622252,vision=0,kv_blocks=3350,graph_bytes=0,graphs=false
+larch_context_fit,57344,free=2832678912,scratch=601309804,vision=0,need=19202199718,have=19063701504
+larch_context_fit,53248,free=2832678912,scratch=584466028,vision=0,need=19070564463,have=19063701504
+larch_context_fit,51200,free=2832678912,scratch=576044140,vision=0,kv_blocks=3331,graph_bytes=0,graphs=false
+larch_context_fit,52224,free=2832678912,scratch=580255084,vision=0,kv_blocks=3322,graph_bytes=0,graphs=false
+larch_fit_ledger,free_before=19063701504,host_layers=0,weights_on_device=14868402688,activation=161812480,routers=41943040,hybrid=616421760,reserve_scratch=1104748140,reserve_graph_slots=0,reserve_graph_arena=0,graphs_paid=false,fit_scratch=580255084,headroom=762786611,free_after_load=2832678912,model_bytes=16231022592,kv_blocks=3322,kv_block_bytes=425984,graph_quota=0,graph_arena=0
+larch_guess_plan,plan=Switchable,checked=Switchable,guess_chats=1,kv_blocks=3322/6054,target=2048
+larch: ready
+serving m18 on http://127.0.0.1:8093/v1 with a 52224-token context (--set max_context changes it)
+
+## fs1-c1-R04.json (larch serve stderr)
+larch: drafter mtp
+larch: loading m18
+larch_guess_bytes,rows=2112,draft_seats=8,check_spares=8,spare_bytes=565790208,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_guess_bytes,rows=2112,draft_seats=8,check_spares=8,spare_bytes=565790208,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=8,fits=0,host_layers=0,state_slots=0,kv_blocks=0
+larch_guess_bytes,rows=2112,draft_seats=7,check_spares=8,spare_bytes=501253632,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=7,fits=0,host_layers=0,state_slots=0,kv_blocks=0
+larch_guess_bytes,rows=2112,draft_seats=6,check_spares=8,spare_bytes=436717056,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=6,fits=0,host_layers=0,state_slots=0,kv_blocks=0
+larch_guess_bytes,rows=2112,draft_seats=5,check_spares=8,spare_bytes=372180480,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=5,fits=0,host_layers=0,state_slots=0,kv_blocks=0
+larch_guess_bytes,rows=2112,draft_seats=4,check_spares=8,spare_bytes=307643904,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=4,fits=1,host_layers=0,state_slots=2,kv_blocks=2246
+larch_guess_bytes,rows=2112,draft_seats=3,check_spares=8,spare_bytes=243107328,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=3,fits=1,host_layers=0,state_slots=2,kv_blocks=2689
+larch_guess_bytes,rows=2112,draft_seats=2,check_spares=8,spare_bytes=178570752,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=2,fits=1,host_layers=0,state_slots=3,kv_blocks=2989
+larch_guess_bytes,rows=2112,draft_seats=1,check_spares=8,spare_bytes=114034176,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=1,fits=1,host_layers=0,state_slots=3,kv_blocks=3432
+larch_guess_bytes,rows=2112,draft_seats=1,check_spares=8,spare_bytes=114034176,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_expert_store_wait,1000,2804914
+larch_expert_store_plan,0.8,2939584512,11926274048,1,0,1
+larch_expert_store_load,0,2931687424,2754565688,3
+larch_drafter_auto,kept=1,plan=Switchable,switch=1,host_layers=0/0,state_slots=3/6,kv_blocks=3432/6164,target=2048
+larch_context_fit,1048576,free=2832678912,scratch=4677503596,vision=0,need=51057931509,have=19063701504
+larch_context_fit,524288,free=2832678912,scratch=2521500268,vision=0,need=34208618826,have=19063701504
+larch_context_fit,262144,free=2832678912,scratch=1443498604,vision=0,need=25783962485,have=19063701504
+larch_context_fit,131072,free=2832678912,scratch=904497772,vision=0,need=21571634314,have=19063701504
+larch_context_fit,65536,free=2832678912,scratch=634997356,vision=0,need=19465470229,have=19063701504
+larch_context_fit,32768,free=2832678912,scratch=500247148,vision=0,kv_blocks=3500,graph_bytes=0,graphs=false
+larch_context_fit,49152,free=2832678912,scratch=567622252,vision=0,kv_blocks=3350,graph_bytes=0,graphs=false
+larch_context_fit,57344,free=2832678912,scratch=601309804,vision=0,need=19202199718,have=19063701504
+larch_context_fit,53248,free=2832678912,scratch=584466028,vision=0,need=19070564463,have=19063701504
+larch_context_fit,51200,free=2832678912,scratch=576044140,vision=0,kv_blocks=3331,graph_bytes=0,graphs=false
+larch_context_fit,52224,free=2832678912,scratch=580255084,vision=0,kv_blocks=3322,graph_bytes=0,graphs=false
+larch_fit_ledger,free_before=19063701504,host_layers=0,weights_on_device=14868402688,activation=161812480,routers=41943040,hybrid=616421760,reserve_scratch=1104748140,reserve_graph_slots=0,reserve_graph_arena=0,graphs_paid=false,fit_scratch=580255084,headroom=762786611,free_after_load=2832678912,model_bytes=16231022592,kv_blocks=3322,kv_block_bytes=425984,graph_quota=0,graph_arena=0
+larch_guess_plan,plan=Switchable,checked=Switchable,guess_chats=1,kv_blocks=3322/6054,target=2048
+larch: ready
+serving m18 on http://127.0.0.1:8093/v1 with a 52224-token context (--set max_context changes it)
+
+## fs1-c4-D1.json (larch serve stderr)
+larch: drafter mtp
+larch: loading m18
+larch_guess_bytes,rows=2112,draft_seats=8,check_spares=8,spare_bytes=565790208,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_guess_bytes,rows=2112,draft_seats=8,check_spares=8,spare_bytes=565790208,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=8,fits=0,host_layers=0,state_slots=0,kv_blocks=0
+larch_guess_bytes,rows=2112,draft_seats=7,check_spares=8,spare_bytes=501253632,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=7,fits=0,host_layers=0,state_slots=0,kv_blocks=0
+larch_guess_bytes,rows=2112,draft_seats=6,check_spares=8,spare_bytes=436717056,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=6,fits=0,host_layers=0,state_slots=0,kv_blocks=0
+larch_guess_bytes,rows=2112,draft_seats=5,check_spares=8,spare_bytes=372180480,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=5,fits=0,host_layers=0,state_slots=0,kv_blocks=0
+larch_guess_bytes,rows=2112,draft_seats=4,check_spares=8,spare_bytes=307643904,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=4,fits=1,host_layers=0,state_slots=2,kv_blocks=2246
+larch_guess_bytes,rows=2112,draft_seats=3,check_spares=8,spare_bytes=243107328,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=3,fits=1,host_layers=0,state_slots=2,kv_blocks=2689
+larch_guess_bytes,rows=2112,draft_seats=2,check_spares=8,spare_bytes=178570752,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=2,fits=1,host_layers=0,state_slots=3,kv_blocks=2989
+larch_guess_bytes,rows=2112,draft_seats=1,check_spares=8,spare_bytes=114034176,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=1,fits=1,host_layers=0,state_slots=3,kv_blocks=3432
+larch_guess_bytes,rows=2112,draft_seats=1,check_spares=8,spare_bytes=114034176,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_expert_store_wait,1000,2831474
+larch_expert_store_plan,0.8,2939584512,11926274048,1,0,1
+larch_expert_store_load,0,2931687424,2754565688,3
+larch_drafter_auto,kept=1,plan=Switchable,switch=1,host_layers=0/0,state_slots=3/6,kv_blocks=3432/6164,target=2048
+larch_context_fit,1048576,free=2832678912,scratch=4677503596,vision=0,need=51057931509,have=19063701504
+larch_context_fit,524288,free=2832678912,scratch=2521500268,vision=0,need=34208618826,have=19063701504
+larch_context_fit,262144,free=2832678912,scratch=1443498604,vision=0,need=25783962485,have=19063701504
+larch_context_fit,131072,free=2832678912,scratch=904497772,vision=0,need=21571634314,have=19063701504
+larch_context_fit,65536,free=2832678912,scratch=634997356,vision=0,need=19465470229,have=19063701504
+larch_context_fit,32768,free=2832678912,scratch=500247148,vision=0,kv_blocks=3500,graph_bytes=0,graphs=false
+larch_context_fit,49152,free=2832678912,scratch=567622252,vision=0,kv_blocks=3350,graph_bytes=0,graphs=false
+larch_context_fit,57344,free=2832678912,scratch=601309804,vision=0,need=19202199718,have=19063701504
+larch_context_fit,53248,free=2832678912,scratch=584466028,vision=0,need=19070564463,have=19063701504
+larch_context_fit,51200,free=2832678912,scratch=576044140,vision=0,kv_blocks=3331,graph_bytes=0,graphs=false
+larch_context_fit,52224,free=2832678912,scratch=580255084,vision=0,kv_blocks=3322,graph_bytes=0,graphs=false
+larch_fit_ledger,free_before=19063701504,host_layers=0,weights_on_device=14868402688,activation=161812480,routers=41943040,hybrid=616421760,reserve_scratch=1104748140,reserve_graph_slots=0,reserve_graph_arena=0,graphs_paid=false,fit_scratch=580255084,headroom=762786611,free_after_load=2832678912,model_bytes=16231022592,kv_blocks=3322,kv_block_bytes=425984,graph_quota=0,graph_arena=0
+larch_guess_plan,plan=Switchable,checked=Switchable,guess_chats=1,kv_blocks=3322/6054,target=2048
+larch: ready
+serving m18 on http://127.0.0.1:8093/v1 with a 52224-token context (--set max_context changes it)
+
+## fs1-c4-D4.json (larch serve stderr)
+larch: drafter mtp
+larch: loading m18
+larch_guess_bytes,rows=2112,draft_seats=8,check_spares=8,spare_bytes=565790208,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_guess_bytes,rows=2112,draft_seats=8,check_spares=8,spare_bytes=565790208,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=8,fits=0,host_layers=0,state_slots=0,kv_blocks=0
+larch_guess_bytes,rows=2112,draft_seats=7,check_spares=8,spare_bytes=501253632,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=7,fits=0,host_layers=0,state_slots=0,kv_blocks=0
+larch_guess_bytes,rows=2112,draft_seats=6,check_spares=8,spare_bytes=436717056,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=6,fits=0,host_layers=0,state_slots=0,kv_blocks=0
+larch_guess_bytes,rows=2112,draft_seats=5,check_spares=8,spare_bytes=372180480,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=5,fits=0,host_layers=0,state_slots=0,kv_blocks=0
+larch_guess_bytes,rows=2112,draft_seats=4,check_spares=8,spare_bytes=307643904,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=4,fits=1,host_layers=0,state_slots=2,kv_blocks=2246
+larch_guess_bytes,rows=2112,draft_seats=3,check_spares=8,spare_bytes=243107328,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=3,fits=1,host_layers=0,state_slots=2,kv_blocks=2689
+larch_guess_bytes,rows=2112,draft_seats=2,check_spares=8,spare_bytes=178570752,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=2,fits=1,host_layers=0,state_slots=3,kv_blocks=2989
+larch_guess_bytes,rows=2112,draft_seats=1,check_spares=8,spare_bytes=114034176,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=1,fits=1,host_layers=0,state_slots=3,kv_blocks=3432
+larch_guess_bytes,rows=2112,draft_seats=1,check_spares=8,spare_bytes=114034176,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_expert_store_wait,1000,3119678
+larch_expert_store_plan,0.8,2939584512,11926274048,1,0,1
+larch_expert_store_load,0,2931687424,2754565688,3
+larch_drafter_auto,kept=1,plan=Switchable,switch=1,host_layers=0/0,state_slots=3/6,kv_blocks=3432/6164,target=2048
+larch_context_fit,1048576,free=2832678912,scratch=4677503596,vision=0,need=51057931509,have=19063701504
+larch_context_fit,524288,free=2832678912,scratch=2521500268,vision=0,need=34208618826,have=19063701504
+larch_context_fit,262144,free=2832678912,scratch=1443498604,vision=0,need=25783962485,have=19063701504
+larch_context_fit,131072,free=2832678912,scratch=904497772,vision=0,need=21571634314,have=19063701504
+larch_context_fit,65536,free=2832678912,scratch=634997356,vision=0,need=19465470229,have=19063701504
+larch_context_fit,32768,free=2832678912,scratch=500247148,vision=0,kv_blocks=3500,graph_bytes=0,graphs=false
+larch_context_fit,49152,free=2832678912,scratch=567622252,vision=0,kv_blocks=3350,graph_bytes=0,graphs=false
+larch_context_fit,57344,free=2832678912,scratch=601309804,vision=0,need=19202199718,have=19063701504
+larch_context_fit,53248,free=2832678912,scratch=584466028,vision=0,need=19070564463,have=19063701504
+larch_context_fit,51200,free=2832678912,scratch=576044140,vision=0,kv_blocks=3331,graph_bytes=0,graphs=false
+larch_context_fit,52224,free=2832678912,scratch=580255084,vision=0,kv_blocks=3322,graph_bytes=0,graphs=false
+larch_fit_ledger,free_before=19063701504,host_layers=0,weights_on_device=14868402688,activation=161812480,routers=41943040,hybrid=616421760,reserve_scratch=1104748140,reserve_graph_slots=0,reserve_graph_arena=0,graphs_paid=false,fit_scratch=580255084,headroom=762786611,free_after_load=2832678912,model_bytes=16231022592,kv_blocks=3322,kv_block_bytes=425984,graph_quota=0,graph_arena=0
+larch_guess_plan,plan=Switchable,checked=Switchable,guess_chats=1,kv_blocks=3322/6054,target=2048
+larch: ready
+serving m18 on http://127.0.0.1:8093/v1 with a 52224-token context (--set max_context changes it)
+
+## fs1-c4-K2.json (larch serve stderr)
+larch: drafter mtp
+larch: loading m18
+larch_guess_bytes,rows=2112,draft_seats=8,check_spares=8,spare_bytes=565790208,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_guess_bytes,rows=2112,draft_seats=8,check_spares=8,spare_bytes=565790208,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=8,fits=0,host_layers=0,state_slots=0,kv_blocks=0
+larch_guess_bytes,rows=2112,draft_seats=7,check_spares=8,spare_bytes=501253632,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=7,fits=0,host_layers=0,state_slots=0,kv_blocks=0
+larch_guess_bytes,rows=2112,draft_seats=6,check_spares=8,spare_bytes=436717056,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=6,fits=0,host_layers=0,state_slots=0,kv_blocks=0
+larch_guess_bytes,rows=2112,draft_seats=5,check_spares=8,spare_bytes=372180480,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=5,fits=0,host_layers=0,state_slots=0,kv_blocks=0
+larch_guess_bytes,rows=2112,draft_seats=4,check_spares=8,spare_bytes=307643904,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=4,fits=1,host_layers=0,state_slots=2,kv_blocks=2246
+larch_guess_bytes,rows=2112,draft_seats=3,check_spares=8,spare_bytes=243107328,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=3,fits=1,host_layers=0,state_slots=2,kv_blocks=2689
+larch_guess_bytes,rows=2112,draft_seats=2,check_spares=8,spare_bytes=178570752,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=2,fits=1,host_layers=0,state_slots=3,kv_blocks=2989
+larch_guess_bytes,rows=2112,draft_seats=1,check_spares=8,spare_bytes=114034176,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=1,fits=1,host_layers=0,state_slots=3,kv_blocks=3432
+larch_guess_bytes,rows=2112,draft_seats=1,check_spares=8,spare_bytes=114034176,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_expert_store_wait,1000,3197177
+larch_expert_store_plan,0.8,2939584512,11926274048,1,0,1
+larch_expert_store_load,0,2931687424,2754565688,3
+larch_drafter_auto,kept=1,plan=Switchable,switch=1,host_layers=0/0,state_slots=3/6,kv_blocks=3432/6164,target=2048
+larch_context_fit,1048576,free=2832678912,scratch=4677503596,vision=0,need=51057931509,have=19063701504
+larch_context_fit,524288,free=2832678912,scratch=2521500268,vision=0,need=34208618826,have=19063701504
+larch_context_fit,262144,free=2832678912,scratch=1443498604,vision=0,need=25783962485,have=19063701504
+larch_context_fit,131072,free=2832678912,scratch=904497772,vision=0,need=21571634314,have=19063701504
+larch_context_fit,65536,free=2832678912,scratch=634997356,vision=0,need=19465470229,have=19063701504
+larch_context_fit,32768,free=2832678912,scratch=500247148,vision=0,kv_blocks=3500,graph_bytes=0,graphs=false
+larch_context_fit,49152,free=2832678912,scratch=567622252,vision=0,kv_blocks=3350,graph_bytes=0,graphs=false
+larch_context_fit,57344,free=2832678912,scratch=601309804,vision=0,need=19202199718,have=19063701504
+larch_context_fit,53248,free=2832678912,scratch=584466028,vision=0,need=19070564463,have=19063701504
+larch_context_fit,51200,free=2832678912,scratch=576044140,vision=0,kv_blocks=3331,graph_bytes=0,graphs=false
+larch_context_fit,52224,free=2832678912,scratch=580255084,vision=0,kv_blocks=3322,graph_bytes=0,graphs=false
+larch_fit_ledger,free_before=19063701504,host_layers=0,weights_on_device=14868402688,activation=161812480,routers=41943040,hybrid=616421760,reserve_scratch=1104748140,reserve_graph_slots=0,reserve_graph_arena=0,graphs_paid=false,fit_scratch=580255084,headroom=762786611,free_after_load=2832678912,model_bytes=16231022592,kv_blocks=3322,kv_block_bytes=425984,graph_quota=0,graph_arena=0
+larch_guess_plan,plan=Switchable,checked=Switchable,guess_chats=1,kv_blocks=3322/6054,target=2048
+larch: ready
+serving m18 on http://127.0.0.1:8093/v1 with a 52224-token context (--set max_context changes it)
+
+## fs1-c4-K3.json (larch serve stderr)
+larch: drafter mtp
+larch: loading m18
+larch_guess_bytes,rows=2112,draft_seats=8,check_spares=8,spare_bytes=565790208,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_guess_bytes,rows=2112,draft_seats=8,check_spares=8,spare_bytes=565790208,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=8,fits=0,host_layers=0,state_slots=0,kv_blocks=0
+larch_guess_bytes,rows=2112,draft_seats=7,check_spares=8,spare_bytes=501253632,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=7,fits=0,host_layers=0,state_slots=0,kv_blocks=0
+larch_guess_bytes,rows=2112,draft_seats=6,check_spares=8,spare_bytes=436717056,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=6,fits=0,host_layers=0,state_slots=0,kv_blocks=0
+larch_guess_bytes,rows=2112,draft_seats=5,check_spares=8,spare_bytes=372180480,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=5,fits=0,host_layers=0,state_slots=0,kv_blocks=0
+larch_guess_bytes,rows=2112,draft_seats=4,check_spares=8,spare_bytes=307643904,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=4,fits=1,host_layers=0,state_slots=2,kv_blocks=2246
+larch_guess_bytes,rows=2112,draft_seats=3,check_spares=8,spare_bytes=243107328,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=3,fits=1,host_layers=0,state_slots=2,kv_blocks=2689
+larch_guess_bytes,rows=2112,draft_seats=2,check_spares=8,spare_bytes=178570752,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=2,fits=1,host_layers=0,state_slots=3,kv_blocks=2989
+larch_guess_bytes,rows=2112,draft_seats=1,check_spares=8,spare_bytes=114034176,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=1,fits=1,host_layers=0,state_slots=3,kv_blocks=3432
+larch_guess_bytes,rows=2112,draft_seats=1,check_spares=8,spare_bytes=114034176,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_expert_store_wait,1000,2836953
+larch_expert_store_plan,0.8,2939584512,11926274048,1,0,1
+larch_expert_store_load,0,2931687424,2754565688,3
+larch_drafter_auto,kept=1,plan=Switchable,switch=1,host_layers=0/0,state_slots=3/6,kv_blocks=3432/6164,target=2048
+larch_context_fit,1048576,free=2832678912,scratch=4677503596,vision=0,need=51057931509,have=19063701504
+larch_context_fit,524288,free=2832678912,scratch=2521500268,vision=0,need=34208618826,have=19063701504
+larch_context_fit,262144,free=2832678912,scratch=1443498604,vision=0,need=25783962485,have=19063701504
+larch_context_fit,131072,free=2832678912,scratch=904497772,vision=0,need=21571634314,have=19063701504
+larch_context_fit,65536,free=2832678912,scratch=634997356,vision=0,need=19465470229,have=19063701504
+larch_context_fit,32768,free=2832678912,scratch=500247148,vision=0,kv_blocks=3500,graph_bytes=0,graphs=false
+larch_context_fit,49152,free=2832678912,scratch=567622252,vision=0,kv_blocks=3350,graph_bytes=0,graphs=false
+larch_context_fit,57344,free=2832678912,scratch=601309804,vision=0,need=19202199718,have=19063701504
+larch_context_fit,53248,free=2832678912,scratch=584466028,vision=0,need=19070564463,have=19063701504
+larch_context_fit,51200,free=2832678912,scratch=576044140,vision=0,kv_blocks=3331,graph_bytes=0,graphs=false
+larch_context_fit,52224,free=2832678912,scratch=580255084,vision=0,kv_blocks=3322,graph_bytes=0,graphs=false
+larch_fit_ledger,free_before=19063701504,host_layers=0,weights_on_device=14868402688,activation=161812480,routers=41943040,hybrid=616421760,reserve_scratch=1104748140,reserve_graph_slots=0,reserve_graph_arena=0,graphs_paid=false,fit_scratch=580255084,headroom=762786611,free_after_load=2832678912,model_bytes=16231022592,kv_blocks=3322,kv_block_bytes=425984,graph_quota=0,graph_arena=0
+larch_guess_plan,plan=Switchable,checked=Switchable,guess_chats=1,kv_blocks=3322/6054,target=2048
+larch: ready
+serving m18 on http://127.0.0.1:8093/v1 with a 52224-token context (--set max_context changes it)
+
+## fs1-c8-D1.json (larch serve stderr)
+larch: drafter mtp
+larch: loading m18
+larch_guess_bytes,rows=2112,draft_seats=8,check_spares=8,spare_bytes=565790208,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_guess_bytes,rows=2112,draft_seats=8,check_spares=8,spare_bytes=565790208,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=8,fits=0,host_layers=0,state_slots=0,kv_blocks=0
+larch_guess_bytes,rows=2112,draft_seats=7,check_spares=8,spare_bytes=501253632,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=7,fits=0,host_layers=0,state_slots=0,kv_blocks=0
+larch_guess_bytes,rows=2112,draft_seats=6,check_spares=8,spare_bytes=436717056,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=6,fits=0,host_layers=0,state_slots=0,kv_blocks=0
+larch_guess_bytes,rows=2112,draft_seats=5,check_spares=8,spare_bytes=372180480,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=5,fits=0,host_layers=0,state_slots=0,kv_blocks=0
+larch_guess_bytes,rows=2112,draft_seats=4,check_spares=8,spare_bytes=307643904,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=4,fits=1,host_layers=0,state_slots=2,kv_blocks=2246
+larch_guess_bytes,rows=2112,draft_seats=3,check_spares=8,spare_bytes=243107328,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=3,fits=1,host_layers=0,state_slots=2,kv_blocks=2689
+larch_guess_bytes,rows=2112,draft_seats=2,check_spares=8,spare_bytes=178570752,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=2,fits=1,host_layers=0,state_slots=3,kv_blocks=2989
+larch_guess_bytes,rows=2112,draft_seats=1,check_spares=8,spare_bytes=114034176,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=1,fits=1,host_layers=0,state_slots=3,kv_blocks=3432
+larch_guess_bytes,rows=2112,draft_seats=1,check_spares=8,spare_bytes=114034176,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_expert_store_wait,1000,2943911
+larch_expert_store_plan,0.8,2939584512,11926274048,1,0,1
+larch_expert_store_load,0,2931687424,2754565688,3
+larch_drafter_auto,kept=1,plan=Switchable,switch=1,host_layers=0/0,state_slots=3/6,kv_blocks=3432/6164,target=2048
+larch_context_fit,1048576,free=2832678912,scratch=4677503596,vision=0,need=51057931509,have=19063701504
+larch_context_fit,524288,free=2832678912,scratch=2521500268,vision=0,need=34208618826,have=19063701504
+larch_context_fit,262144,free=2832678912,scratch=1443498604,vision=0,need=25783962485,have=19063701504
+larch_context_fit,131072,free=2832678912,scratch=904497772,vision=0,need=21571634314,have=19063701504
+larch_context_fit,65536,free=2832678912,scratch=634997356,vision=0,need=19465470229,have=19063701504
+larch_context_fit,32768,free=2832678912,scratch=500247148,vision=0,kv_blocks=3500,graph_bytes=0,graphs=false
+larch_context_fit,49152,free=2832678912,scratch=567622252,vision=0,kv_blocks=3350,graph_bytes=0,graphs=false
+larch_context_fit,57344,free=2832678912,scratch=601309804,vision=0,need=19202199718,have=19063701504
+larch_context_fit,53248,free=2832678912,scratch=584466028,vision=0,need=19070564463,have=19063701504
+larch_context_fit,51200,free=2832678912,scratch=576044140,vision=0,kv_blocks=3331,graph_bytes=0,graphs=false
+larch_context_fit,52224,free=2832678912,scratch=580255084,vision=0,kv_blocks=3322,graph_bytes=0,graphs=false
+larch_fit_ledger,free_before=19063701504,host_layers=0,weights_on_device=14868402688,activation=161812480,routers=41943040,hybrid=616421760,reserve_scratch=1104748140,reserve_graph_slots=0,reserve_graph_arena=0,graphs_paid=false,fit_scratch=580255084,headroom=762786611,free_after_load=2832678912,model_bytes=16231022592,kv_blocks=3322,kv_block_bytes=425984,graph_quota=0,graph_arena=0
+larch_guess_plan,plan=Switchable,checked=Switchable,guess_chats=1,kv_blocks=3322/6054,target=2048
+larch: ready
+serving m18 on http://127.0.0.1:8093/v1 with a 52224-token context (--set max_context changes it)
+
+## fs1-c8-D4.json (larch serve stderr)
+larch: drafter mtp
+larch: loading m18
+larch_guess_bytes,rows=2112,draft_seats=8,check_spares=8,spare_bytes=565790208,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_guess_bytes,rows=2112,draft_seats=8,check_spares=8,spare_bytes=565790208,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=8,fits=0,host_layers=0,state_slots=0,kv_blocks=0
+larch_guess_bytes,rows=2112,draft_seats=7,check_spares=8,spare_bytes=501253632,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=7,fits=0,host_layers=0,state_slots=0,kv_blocks=0
+larch_guess_bytes,rows=2112,draft_seats=6,check_spares=8,spare_bytes=436717056,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=6,fits=0,host_layers=0,state_slots=0,kv_blocks=0
+larch_guess_bytes,rows=2112,draft_seats=5,check_spares=8,spare_bytes=372180480,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=5,fits=0,host_layers=0,state_slots=0,kv_blocks=0
+larch_guess_bytes,rows=2112,draft_seats=4,check_spares=8,spare_bytes=307643904,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=4,fits=1,host_layers=0,state_slots=2,kv_blocks=2246
+larch_guess_bytes,rows=2112,draft_seats=3,check_spares=8,spare_bytes=243107328,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=3,fits=1,host_layers=0,state_slots=2,kv_blocks=2689
+larch_guess_bytes,rows=2112,draft_seats=2,check_spares=8,spare_bytes=178570752,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=2,fits=1,host_layers=0,state_slots=3,kv_blocks=2989
+larch_guess_bytes,rows=2112,draft_seats=1,check_spares=8,spare_bytes=114034176,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=1,fits=1,host_layers=0,state_slots=3,kv_blocks=3432
+larch_guess_bytes,rows=2112,draft_seats=1,check_spares=8,spare_bytes=114034176,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_expert_store_wait,1000,2831229
+larch_expert_store_plan,0.8,2939584512,11926274048,1,0,1
+larch_expert_store_load,0,2931687424,2754565688,3
+larch_drafter_auto,kept=1,plan=Switchable,switch=1,host_layers=0/0,state_slots=3/6,kv_blocks=3432/6164,target=2048
+larch_context_fit,1048576,free=2832678912,scratch=4677503596,vision=0,need=51057931509,have=19063701504
+larch_context_fit,524288,free=2832678912,scratch=2521500268,vision=0,need=34208618826,have=19063701504
+larch_context_fit,262144,free=2832678912,scratch=1443498604,vision=0,need=25783962485,have=19063701504
+larch_context_fit,131072,free=2832678912,scratch=904497772,vision=0,need=21571634314,have=19063701504
+larch_context_fit,65536,free=2832678912,scratch=634997356,vision=0,need=19465470229,have=19063701504
+larch_context_fit,32768,free=2832678912,scratch=500247148,vision=0,kv_blocks=3500,graph_bytes=0,graphs=false
+larch_context_fit,49152,free=2832678912,scratch=567622252,vision=0,kv_blocks=3350,graph_bytes=0,graphs=false
+larch_context_fit,57344,free=2832678912,scratch=601309804,vision=0,need=19202199718,have=19063701504
+larch_context_fit,53248,free=2832678912,scratch=584466028,vision=0,need=19070564463,have=19063701504
+larch_context_fit,51200,free=2832678912,scratch=576044140,vision=0,kv_blocks=3331,graph_bytes=0,graphs=false
+larch_context_fit,52224,free=2832678912,scratch=580255084,vision=0,kv_blocks=3322,graph_bytes=0,graphs=false
+larch_fit_ledger,free_before=19063701504,host_layers=0,weights_on_device=14868402688,activation=161812480,routers=41943040,hybrid=616421760,reserve_scratch=1104748140,reserve_graph_slots=0,reserve_graph_arena=0,graphs_paid=false,fit_scratch=580255084,headroom=762786611,free_after_load=2832678912,model_bytes=16231022592,kv_blocks=3322,kv_block_bytes=425984,graph_quota=0,graph_arena=0
+larch_guess_plan,plan=Switchable,checked=Switchable,guess_chats=1,kv_blocks=3322/6054,target=2048
+larch: ready
+serving m18 on http://127.0.0.1:8093/v1 with a 52224-token context (--set max_context changes it)
+
+## fs1-c8-K2.json (larch serve stderr)
+larch: drafter mtp
+larch: loading m18
+larch_guess_bytes,rows=2112,draft_seats=8,check_spares=8,spare_bytes=565790208,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_guess_bytes,rows=2112,draft_seats=8,check_spares=8,spare_bytes=565790208,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=8,fits=0,host_layers=0,state_slots=0,kv_blocks=0
+larch_guess_bytes,rows=2112,draft_seats=7,check_spares=8,spare_bytes=501253632,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=7,fits=0,host_layers=0,state_slots=0,kv_blocks=0
+larch_guess_bytes,rows=2112,draft_seats=6,check_spares=8,spare_bytes=436717056,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=6,fits=0,host_layers=0,state_slots=0,kv_blocks=0
+larch_guess_bytes,rows=2112,draft_seats=5,check_spares=8,spare_bytes=372180480,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=5,fits=0,host_layers=0,state_slots=0,kv_blocks=0
+larch_guess_bytes,rows=2112,draft_seats=4,check_spares=8,spare_bytes=307643904,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=4,fits=1,host_layers=0,state_slots=2,kv_blocks=2246
+larch_guess_bytes,rows=2112,draft_seats=3,check_spares=8,spare_bytes=243107328,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=3,fits=1,host_layers=0,state_slots=2,kv_blocks=2689
+larch_guess_bytes,rows=2112,draft_seats=2,check_spares=8,spare_bytes=178570752,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=2,fits=1,host_layers=0,state_slots=3,kv_blocks=2989
+larch_guess_bytes,rows=2112,draft_seats=1,check_spares=8,spare_bytes=114034176,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=1,fits=1,host_layers=0,state_slots=3,kv_blocks=3432
+larch_guess_bytes,rows=2112,draft_seats=1,check_spares=8,spare_bytes=114034176,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_expert_store_wait,1000,2807778
+larch_expert_store_plan,0.8,2939584512,11926274048,1,0,1
+larch_expert_store_load,0,2931687424,2754565688,3
+larch_drafter_auto,kept=1,plan=Switchable,switch=1,host_layers=0/0,state_slots=3/6,kv_blocks=3432/6164,target=2048
+larch_context_fit,1048576,free=2832678912,scratch=4677503596,vision=0,need=51057931509,have=19063701504
+larch_context_fit,524288,free=2832678912,scratch=2521500268,vision=0,need=34208618826,have=19063701504
+larch_context_fit,262144,free=2832678912,scratch=1443498604,vision=0,need=25783962485,have=19063701504
+larch_context_fit,131072,free=2832678912,scratch=904497772,vision=0,need=21571634314,have=19063701504
+larch_context_fit,65536,free=2832678912,scratch=634997356,vision=0,need=19465470229,have=19063701504
+larch_context_fit,32768,free=2832678912,scratch=500247148,vision=0,kv_blocks=3500,graph_bytes=0,graphs=false
+larch_context_fit,49152,free=2832678912,scratch=567622252,vision=0,kv_blocks=3350,graph_bytes=0,graphs=false
+larch_context_fit,57344,free=2832678912,scratch=601309804,vision=0,need=19202199718,have=19063701504
+larch_context_fit,53248,free=2832678912,scratch=584466028,vision=0,need=19070564463,have=19063701504
+larch_context_fit,51200,free=2832678912,scratch=576044140,vision=0,kv_blocks=3331,graph_bytes=0,graphs=false
+larch_context_fit,52224,free=2832678912,scratch=580255084,vision=0,kv_blocks=3322,graph_bytes=0,graphs=false
+larch_fit_ledger,free_before=19063701504,host_layers=0,weights_on_device=14868402688,activation=161812480,routers=41943040,hybrid=616421760,reserve_scratch=1104748140,reserve_graph_slots=0,reserve_graph_arena=0,graphs_paid=false,fit_scratch=580255084,headroom=762786611,free_after_load=2832678912,model_bytes=16231022592,kv_blocks=3322,kv_block_bytes=425984,graph_quota=0,graph_arena=0
+larch_guess_plan,plan=Switchable,checked=Switchable,guess_chats=1,kv_blocks=3322/6054,target=2048
+larch: ready
+serving m18 on http://127.0.0.1:8093/v1 with a 52224-token context (--set max_context changes it)
+
+## fs1-c8-K3.json (larch serve stderr)
+larch: drafter mtp
+larch: loading m18
+larch_guess_bytes,rows=2112,draft_seats=8,check_spares=8,spare_bytes=565790208,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_guess_bytes,rows=2112,draft_seats=8,check_spares=8,spare_bytes=565790208,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=8,fits=0,host_layers=0,state_slots=0,kv_blocks=0
+larch_guess_bytes,rows=2112,draft_seats=7,check_spares=8,spare_bytes=501253632,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=7,fits=0,host_layers=0,state_slots=0,kv_blocks=0
+larch_guess_bytes,rows=2112,draft_seats=6,check_spares=8,spare_bytes=436717056,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=6,fits=0,host_layers=0,state_slots=0,kv_blocks=0
+larch_guess_bytes,rows=2112,draft_seats=5,check_spares=8,spare_bytes=372180480,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=5,fits=0,host_layers=0,state_slots=0,kv_blocks=0
+larch_guess_bytes,rows=2112,draft_seats=4,check_spares=8,spare_bytes=307643904,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=4,fits=1,host_layers=0,state_slots=2,kv_blocks=2246
+larch_guess_bytes,rows=2112,draft_seats=3,check_spares=8,spare_bytes=243107328,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=3,fits=1,host_layers=0,state_slots=2,kv_blocks=2689
+larch_guess_bytes,rows=2112,draft_seats=2,check_spares=8,spare_bytes=178570752,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=2,fits=1,host_layers=0,state_slots=3,kv_blocks=2989
+larch_guess_bytes,rows=2112,draft_seats=1,check_spares=8,spare_bytes=114034176,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_drafter_try,seats=1,fits=1,host_layers=0,state_slots=3,kv_blocks=3432
+larch_guess_bytes,rows=2112,draft_seats=1,check_spares=8,spare_bytes=114034176,drafter_load=0,drafter_caches=0,cache_positions=0,mtp_weights=490466816
+larch_expert_store_wait,1000,2978694
+larch_expert_store_plan,0.8,2939584512,11926274048,1,0,1
+larch_expert_store_load,0,2931687424,2754565688,3
+larch_drafter_auto,kept=1,plan=Switchable,switch=1,host_layers=0/0,state_slots=3/6,kv_blocks=3432/6164,target=2048
+larch_context_fit,1048576,free=2832678912,scratch=4677503596,vision=0,need=51057931509,have=19063701504
+larch_context_fit,524288,free=2832678912,scratch=2521500268,vision=0,need=34208618826,have=19063701504
+larch_context_fit,262144,free=2832678912,scratch=1443498604,vision=0,need=25783962485,have=19063701504
+larch_context_fit,131072,free=2832678912,scratch=904497772,vision=0,need=21571634314,have=19063701504
+larch_context_fit,65536,free=2832678912,scratch=634997356,vision=0,need=19465470229,have=19063701504
+larch_context_fit,32768,free=2832678912,scratch=500247148,vision=0,kv_blocks=3500,graph_bytes=0,graphs=false
+larch_context_fit,49152,free=2832678912,scratch=567622252,vision=0,kv_blocks=3350,graph_bytes=0,graphs=false
+larch_context_fit,57344,free=2832678912,scratch=601309804,vision=0,need=19202199718,have=19063701504
+larch_context_fit,53248,free=2832678912,scratch=584466028,vision=0,need=19070564463,have=19063701504
+larch_context_fit,51200,free=2832678912,scratch=576044140,vision=0,kv_blocks=3331,graph_bytes=0,graphs=false
+larch_context_fit,52224,free=2832678912,scratch=580255084,vision=0,kv_blocks=3322,graph_bytes=0,graphs=false
+larch_fit_ledger,free_before=19063701504,host_layers=0,weights_on_device=14868402688,activation=161812480,routers=41943040,hybrid=616421760,reserve_scratch=1104748140,reserve_graph_slots=0,reserve_graph_arena=0,graphs_paid=false,fit_scratch=580255084,headroom=762786611,free_after_load=2832678912,model_bytes=16231022592,kv_blocks=3322,kv_block_bytes=425984,graph_quota=0,graph_arena=0
+larch_guess_plan,plan=Switchable,checked=Switchable,guess_chats=1,kv_blocks=3322/6054,target=2048
+larch: ready
+serving m18 on http://127.0.0.1:8093/v1 with a 52224-token context (--set max_context changes it)
+
+## fv3-c16-L1.json (larch serve stderr)
+larch: drafter mtp
+larch: loading m18
+larch_drafter_auto,kept=1,plan=Switchable,switch=1,host_layers=0/0,state_slots=3/6,kv_blocks=3432/6164,target=2048
+larch_guess_plan,plan=Switchable,checked=Switchable,guess_chats=1,kv_blocks=3322/6054,target=2048
+larch: ready
+serving m18 on http://127.0.0.1:8093/v1 with a 52224-token context (--set max_context changes it)
+
+## fv3-c16-L10.json (larch serve stderr)
+larch: drafter mtp
+larch: loading m18
+larch_drafter_auto,kept=1,plan=Switchable,switch=1,host_layers=0/0,state_slots=3/6,kv_blocks=3432/6164,target=2048
+larch_guess_plan,plan=Switchable,checked=Switchable,guess_chats=1,kv_blocks=3322/6054,target=2048
+larch: ready
+serving m18 on http://127.0.0.1:8093/v1 with a 52224-token context (--set max_context changes it)
+
+## fv3-c16-L8.json (larch serve stderr)
+larch: drafter mtp
+larch: loading m18
+larch_drafter_auto,kept=1,plan=Switchable,switch=1,host_layers=0/0,state_slots=3/6,kv_blocks=3432/6164,target=2048
+larch_guess_plan,plan=Switchable,checked=Switchable,guess_chats=1,kv_blocks=3322/6054,target=2048
+larch: ready
+serving m18 on http://127.0.0.1:8093/v1 with a 52224-token context (--set max_context changes it)
+
+## fv3-c16-LD2.json (larch serve stderr)
+larch: drafter mtp
+larch: loading m18
+larch_drafter_auto,kept=1,plan=Switchable,switch=1,host_layers=0/0,state_slots=3/6,kv_blocks=3432/6164,target=2048
+larch_guess_plan,plan=Switchable,checked=Switchable,guess_chats=1,kv_blocks=3322/6054,target=2048
+larch: ready
+serving m18 on http://127.0.0.1:8093/v1 with a 52224-token context (--set max_context changes it)
+
+## fv3-c16-LD5.json (larch serve stderr)
+larch: drafter mtp
+larch: loading m18
+larch_drafter_auto,kept=1,plan=Switchable,switch=1,host_layers=0/0,state_slots=3/6,kv_blocks=3432/6164,target=2048
+larch_guess_plan,plan=Switchable,checked=Switchable,guess_chats=1,kv_blocks=3322/6054,target=2048
+larch: ready
+serving m18 on http://127.0.0.1:8093/v1 with a 52224-token context (--set max_context changes it)
+
+## fv3-c16-S4.json (Splash stderr (start))
+18:35:12 Weights loaded in 1.33 s.
+18:35:12 Decode cycles verify the rows their cost line's floor passes (--verify-rows auto): greedy and seeded outputs can differ from run to run.
+18:35:12 SSD cache: up to 32.0 GiB of temporary files in <tmp>/ (its automatic quota, while its volume has room beyond the 10.0 GiB it keeps free); KV pages of 352 KiB and states of 19 MiB, a state's write staging through 19 MiB of the memory plan, held while the cache takes writes; --max-cache-disk 0 turns it off.
+18:35:12 Table per_layer_token_embd.weight streams from its file: 10986 MiB stay on the SSD; row cache of 2097152 rows in 199 MiB, the most --ple-memory auto takes: the rows of every id a 128K-token prompt stages; 32 readers.
+18:35:12 Routed experts stream from their files: 7291 slots for 10240 experts (71%) in 10235 MiB, a store of 10680 MiB in 7 chunks, all that --expert-memory auto leaves it beside the floors and the KV kept resident; it gives none back, its floor, 10680 MiB, 100% of its slots, being all of it.
+18:35:12 Long requests keep their KV on the SSD cache: 57329 tokens of context (bound: memory; window 1048576, resident 57329, spilled 4113, disk 1048576); hot block cache 487 MiB (floor 487 MiB); history staging in 2 buffers; SSD room for active KV 32.0 GiB.
+18:35:15 Runtime precision on GPU family 10 with 10 cores: weights original, as their files store them (--weights), KV cache int8 (--kv-format), cached states int8 (--cached-states), activations bf16 (--activations).
+18:35:15 Memory: growth paused; waiting=0; suspended=0
+18:35:16 Memory: growth available; resource wait cleared
+
+## fv3-c16-S7.json (Splash stderr (start))
+19:05:04 Weights loaded in 1.29 s.
+19:05:04 Decode cycles verify the rows their cost line's floor passes (--verify-rows auto): greedy and seeded outputs can differ from run to run.
+19:05:04 SSD cache: up to 32.0 GiB of temporary files in <tmp>/ (its automatic quota, while its volume has room beyond the 10.0 GiB it keeps free); KV pages of 352 KiB and states of 19 MiB, a state's write staging through 19 MiB of the memory plan, held while the cache takes writes; --max-cache-disk 0 turns it off.
+19:05:04 Table per_layer_token_embd.weight streams from its file: 10986 MiB stay on the SSD; row cache of 2097152 rows in 199 MiB, the most --ple-memory auto takes: the rows of every id a 128K-token prompt stages; 32 readers.
+19:05:04 Routed experts stream from their files: 7291 slots for 10240 experts (71%) in 10235 MiB, a store of 10680 MiB in 7 chunks, all that --expert-memory auto leaves it beside the floors and the KV kept resident; it gives none back, its floor, 10680 MiB, 100% of its slots, being all of it.
+19:05:04 Long requests keep their KV on the SSD cache: 57329 tokens of context (bound: memory; window 1048576, resident 57329, spilled 4113, disk 1048576); hot block cache 487 MiB (floor 487 MiB); history staging in 2 buffers; SSD room for active KV 32.0 GiB.
+19:05:08 Runtime precision on GPU family 10 with 10 cores: weights original, as their files store them (--weights), KV cache int8 (--kv-format), cached states int8 (--cached-states), activations bf16 (--activations).
+19:05:08 Memory: growth paused; waiting=0; suspended=0
+
+## fv3-c16-S9.json (Splash stderr (start))
+19:18:24 Weights loaded in 1.31 s.
+19:18:24 Decode cycles verify the rows their cost line's floor passes (--verify-rows auto): greedy and seeded outputs can differ from run to run.
+19:18:24 SSD cache: up to 32.0 GiB of temporary files in <tmp>/ (its automatic quota, while its volume has room beyond the 10.0 GiB it keeps free); KV pages of 352 KiB and states of 19 MiB, a state's write staging through 19 MiB of the memory plan, held while the cache takes writes; --max-cache-disk 0 turns it off.
+19:18:24 Table per_layer_token_embd.weight streams from its file: 10986 MiB stay on the SSD; row cache of 2097152 rows in 199 MiB, the most --ple-memory auto takes: the rows of every id a 128K-token prompt stages; 32 readers.
+19:18:24 Routed experts stream from their files: 7291 slots for 10240 experts (71%) in 10235 MiB, a store of 10680 MiB in 7 chunks, all that --expert-memory auto leaves it beside the floors and the KV kept resident; it gives none back, its floor, 10680 MiB, 100% of its slots, being all of it.
+19:18:24 Long requests keep their KV on the SSD cache: 57329 tokens of context (bound: memory; window 1048576, resident 57329, spilled 4113, disk 1048576); hot block cache 487 MiB (floor 487 MiB); history staging in 2 buffers; SSD room for active KV 32.0 GiB.
+19:18:27 Runtime precision on GPU family 10 with 10 cores: weights original, as their files store them (--weights), KV cache int8 (--kv-format), cached states int8 (--cached-states), activations bf16 (--activations).
+
+## fv3-w4-IP1.json (in-process bench stderr: the run printed no start lines; its stderr is empty)
+
+
+## fv3-w4-L1.json (larch serve stderr)
+larch: drafter mtp
+larch: loading m18
+larch_drafter_auto,kept=1,plan=Switchable,switch=1,host_layers=0/0,state_slots=3/6,kv_blocks=3432/6164,target=2048
+larch_guess_plan,plan=Switchable,checked=Switchable,guess_chats=1,kv_blocks=3322/6054,target=2048
+larch: ready
+serving m18 on http://127.0.0.1:8093/v1 with a 52224-token context (--set max_context changes it)
+
+## fv3-w4-L4.json (larch serve stderr)
+larch: drafter mtp
+larch: loading m18
+larch_drafter_auto,kept=1,plan=Switchable,switch=1,host_layers=0/0,state_slots=3/6,kv_blocks=3432/6164,target=2048
+larch_guess_plan,plan=Switchable,checked=Switchable,guess_chats=1,kv_blocks=3322/6054,target=2048
+larch: ready
+serving m18 on http://127.0.0.1:8093/v1 with a 52224-token context (--set max_context changes it)
+
+## fv3-w4-S2.json (Splash stderr (start))
+19:48:33 Weights loaded in 1.37 s.
+19:48:33 Decode cycles verify the rows their cost line's floor passes (--verify-rows auto): greedy and seeded outputs can differ from run to run.
+19:48:33 SSD cache: up to 32.0 GiB of temporary files in <tmp>/ (its automatic quota, while its volume has room beyond the 10.0 GiB it keeps free); KV pages of 352 KiB and states of 19 MiB, a state's write staging through 19 MiB of the memory plan, held while the cache takes writes; --max-cache-disk 0 turns it off.
+19:48:33 Table per_layer_token_embd.weight streams from its file: 10986 MiB stay on the SSD; row cache of 2097152 rows in 199 MiB, the most --ple-memory auto takes: the rows of every id a 128K-token prompt stages; 32 readers.
+19:48:33 Routed experts stream from their files: 7291 slots for 10240 experts (71%) in 10235 MiB, a store of 10680 MiB in 7 chunks, all that --expert-memory auto leaves it beside the floors and the KV kept resident; it gives none back, its floor, 10680 MiB, 100% of its slots, being all of it.
+19:48:33 Long requests keep their KV on the SSD cache: 57329 tokens of context (bound: memory; window 1048576, resident 57329, spilled 4113, disk 1048576); hot block cache 487 MiB (floor 487 MiB); history staging in 2 buffers; SSD room for active KV 32.0 GiB.
+19:48:37 Runtime precision on GPU family 10 with 10 cores: weights original, as their files store them (--weights), KV cache int8 (--kv-format), cached states int8 (--cached-states), activations bf16 (--activations).
+
+## fv3-w4-S3.json (Splash stderr (start))
+20:02:34 Weights loaded in 1.32 s.
+20:02:34 Decode cycles verify the rows their cost line's floor passes (--verify-rows auto): greedy and seeded outputs can differ from run to run.
+20:02:34 SSD cache: up to 32.0 GiB of temporary files in <tmp>/ (its automatic quota, while its volume has room beyond the 10.0 GiB it keeps free); KV pages of 352 KiB and states of 19 MiB, a state's write staging through 19 MiB of the memory plan, held while the cache takes writes; --max-cache-disk 0 turns it off.
+20:02:34 Table per_layer_token_embd.weight streams from its file: 10986 MiB stay on the SSD; row cache of 2097152 rows in 199 MiB, the most --ple-memory auto takes: the rows of every id a 128K-token prompt stages; 32 readers.
+20:02:34 Routed experts stream from their files: 7291 slots for 10240 experts (71%) in 10235 MiB, a store of 10680 MiB in 7 chunks, all that --expert-memory auto leaves it beside the floors and the KV kept resident; it gives none back, its floor, 10680 MiB, 100% of its slots, being all of it.
+20:02:34 Long requests keep their KV on the SSD cache: 57329 tokens of context (bound: memory; window 1048576, resident 57329, spilled 4113, disk 1048576); hot block cache 487 MiB (floor 487 MiB); history staging in 2 buffers; SSD room for active KV 32.0 GiB.
+20:02:37 Runtime precision on GPU family 10 with 10 cores: weights original, as their files store them (--weights), KV cache int8 (--kv-format), cached states int8 (--cached-states), activations bf16 (--activations).
+20:02:37 Memory: growth paused; waiting=0; suspended=0
+20:02:38 Memory: growth available; resource wait cleared
