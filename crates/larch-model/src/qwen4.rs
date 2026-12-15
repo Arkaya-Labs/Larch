@@ -579,8 +579,8 @@ impl Qwen4 {
     }
 
     /// What [`Model::alloc_checks`] adds for `spares` spares beside the layers' own: their n-gram
-    /// conv history and the record of a step's conv inputs (`REPLAY_ROWS` f16 rows); 0 without
-    /// the n-gram table.
+    /// conv history and the record of a step's conv inputs (`rows` f16 rows); 0 without the
+    /// n-gram table.
     pub fn check_bytes(
         g: &Gguf,
         c: &ModelConfig,

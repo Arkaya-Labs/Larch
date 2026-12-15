@@ -3941,7 +3941,13 @@ fn hybrid_bytes_counts_what_the_load_takes() {
     // Its spares hold whole slots, and its record a step's conv inputs past the layers'.
     assert_eq!(spares(Arch::Qwen4, 4) - spares(Arch::Qwen4, 3), slot);
     let conv_inputs = 2 * 64 * tiny::HC * D;
-    assert!(spares(Arch::Qwen4, 1) - slot >= conv_inputs + 4 * 4 * 64);
+    let record = spares(Arch::Qwen4, 1) - slot;
+    assert!(record >= conv_inputs + 4 * 4 * 64);
+    // Folding, as the hybrid's: no spare, the record alone, in halves where folds run late (each
+    // half the record above: 96 rows of whole 256-byte tiles).
+    assert_eq!(folded(Arch::Qwen4, 4), halves * record);
+    assert_eq!(folded(Arch::Qwen4, 1), folded(Arch::Qwen4, 8));
+    assert_eq!(folded(Arch::Qwen4, 0), 0);
 }
 
 /// Some row of `a` and `b` differs.

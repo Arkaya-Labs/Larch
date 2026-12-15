@@ -726,8 +726,8 @@ impl Transformer {
 
     /// The device bytes [`Model::alloc_checks`] adds to a load of `g` for `spares` spares (at most
     /// [`Transformer::CHECK_SLOTS`]) and its check steps' record; 0 for any other arch or no spare.
-    /// Where the load's checks `fold` ([`crate::checks_fold`]) a model without Qwen 4's n-gram conv
-    /// takes no spare, only the record (8 spares are ~563 MB on the 35B hybrid MoE).
+    /// Where the load's checks `fold` ([`crate::checks_fold`]) it takes no spare, only the record
+    /// (8 spares are ~563 MB on the 35B hybrid MoE; on Qwen 4 (m18) a spare is ~64.5 MB).
     pub fn check_bytes(
         g: &Gguf,
         c: &ModelConfig,
@@ -741,14 +741,24 @@ impl Transformer {
         if spares == 0 {
             return Ok(0);
         }
+        if fold {
+            // The record alone, as `alloc_slots` makes it: two halves where folds run late (unless
+            // `LARCH_LATE_FOLD=0`; where the backend has the fold ops: counted either way), and
+            // Qwen 4's n-gram conv inputs past the layers'.
+            let rows = if super::late_folds() {
+                2 * REPLAY_ROWS
+            } else {
+                REPLAY_ROWS
+            };
+            return Ok(match qwen4::Qwen4::check_bytes(g, c, 0, rows as u64)? {
+                0 => Replay::bytes(&h, rows),
+                inputs => Replay::ple_at(&h, rows).saturating_add(inputs),
+            });
+        }
         let (conv, ssm) = h.slot_bytes();
         // Qwen 4's n-gram conv: its spares' history, and its inputs in the record past the layers'.
         let ple = qwen4::Qwen4::check_bytes(g, c, spares, REPLAY_ROWS as u64)?;
         let record = match ple {
-            // Late folds record their steps in two halves (unless `LARCH_LATE_FOLD=0`; where the
-            // backend has the fold ops: counted either way).
-            0 if fold && super::late_folds() => return Ok(Replay::bytes(&h, 2 * REPLAY_ROWS)),
-            0 if fold => return Ok(Replay::bytes(&h, REPLAY_ROWS)),
             0 => Replay::bytes(&h, REPLAY_ROWS),
             _ => Replay::ple_at(&h, REPLAY_ROWS),
         };
@@ -837,8 +847,8 @@ impl Transformer {
 
     /// [`Model::alloc_checks`]: the state again, zeroed, with its checks' record and `spares`
     /// spares, at most [`Transformer::CHECK_SLOTS`] (none for 0 spares). Where checks fold
-    /// ([`States::fold`]: the backend has the tree ops, the model has no Qwen 4 n-gram conv and
-    /// [`Transformer::set_check_fold`] left folding on) it takes no spare.
+    /// ([`States::fold`]: the backend has the tree ops and [`Transformer::set_check_fold`] left
+    /// folding on) it takes no spare, as [`Transformer::check_bytes`] prices it.
     pub(super) fn alloc_check_slots(&mut self, s: &Stream, spares: u32) -> Result<(), LoadError> {
         let Some(slots) = self.states.as_ref().map(States::slots) else {
             return Ok(());
