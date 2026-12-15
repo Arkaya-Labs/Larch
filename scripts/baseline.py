@@ -616,12 +616,30 @@ def step_compare(a):
     bad = compare_problems(a.files, runs)
     if bad:
         die("refused:\n  " + "\n  ".join(bad))
-    print(f"{'':10}{'engine':>12}{'agg tok/s':>11}{'TTFT p50':>10}{'TTFT p99':>10}{'TPOT p50':>10}{'TPOT p99':>10}")
-    for p, d in zip(a.files, runs):
+    for line in compare_table(a.files, runs):
+        print(line)
+
+
+def first_event_ttft(d):
+    """Whether a run's TTFT timed the server's first event, text or not (an OpenAI-engine run without
+    params.ttft_on_text), rather than its first token as the other engines and later OpenAI runs do."""
+    return d["engine"] == "openai" and not ttft_on_text(d)
+
+
+def compare_table(files, runs):
+    """The compare step's table: a run whose TTFT timed the first event, text or not, is marked * with a
+    note, as that is not its first token."""
+    lines = [f"{'':10}{'engine':>12}{'agg tok/s':>11}{'TTFT p50':>10}{'TTFT p99':>10}{'TPOT p50':>10}{'TPOT p99':>10}"]
+    for p, d in zip(files, runs):
         s = d["summary"]
         q = lambda k, p: s[k][p] if s[k] else float("nan")  # noqa: E731
-        print(f"{pathlib.Path(p).stem[:10]:10}{d['engine']:>12}{s['agg_tok_s']:11.2f}{q('ttft_ms', 'p50'):10.1f}"
-              f"{q('ttft_ms', 'p99'):10.1f}{q('tpot_ms', 'p50'):10.2f}{q('tpot_ms', 'p99'):10.2f}")
+        mark = "*" if first_event_ttft(d) else " "
+        lines.append(f"{pathlib.Path(p).stem[:10]:10}{d['engine']:>12}{s['agg_tok_s']:11.2f}"
+                     f"{q('ttft_ms', 'p50'):9.1f}{mark}{q('ttft_ms', 'p99'):9.1f}{mark}"
+                     f"{q('tpot_ms', 'p50'):10.2f}{q('tpot_ms', 'p99'):10.2f}")
+    if any(first_event_ttft(d) for d in runs):
+        lines.append("* TTFT to the server's first event, text or not, not the first token (no params.ttft_on_text)")
+    return lines
 
 
 def ttft_on_text(d):

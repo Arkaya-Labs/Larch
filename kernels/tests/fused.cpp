@@ -1,6 +1,7 @@
 // The fused entries (larch.h, ABI 4) against the sequence of ops each stands for, on the same device: the outputs
 // must be the same bytes, over rows 1, 2, 3, 4, 8, 16 and 32 (16 where the sequence holds an mmvq) and every weight
-// dtype the sequence's ops take; gdn_in again with qkv and z on planes weights (Splash's layout for the non-expert
+// dtype the sequence's ops take that the device has kernels for (Metal has none for the IQ quants, which are not
+// run there); gdn_in again with qkv and z on planes weights (Splash's layout for the non-expert
 // weights) where the device runs them. LARCH_TEST_DEVICE picks the device as in ops.cpp: unset, GPU 0 when there is
 // one, else the CPU reference; -2 is the CPU device. A GPU may answer a fused call UNSUPPORTED (larch.h) only where it
 // cannot reproduce the sequence's bytes, so a refusal is counted and printed for a case the caller marks `may_refuse`
@@ -670,6 +671,7 @@ int main() {
     return 1;
   }
   gpu = ordinal >= 0;
+  bool may_lack = false;  // Metal and HIP: vv_ops::no_weights holds dtypes they have no kernels for
   if (gpu) {
     larch_device_props props{};
     if (larch_device_props_get(dev, &props) != LARCH_OK) {
@@ -678,28 +680,44 @@ int main() {
     }
     any_refusal = props.backend != LARCH_BACKEND_CUDA || props.arch_code == 86 || props.arch_code == 89;
     metal = props.backend == LARCH_BACKEND_METAL;
+    may_lack = metal || props.backend == LARCH_BACKEND_HIP;
   }
-  for (const larch_dtype t : QUANTS)
+  // Metal and HIP may lack kernels for a weight dtype (vv_ops::no_weights; Metal has no IQ quants) and refuse every
+  // call on it UNSUPPORTED, the sequence's ops included, so the cases on such a dtype are dropped and counted as not
+  // run, as in ops.cpp. CUDA and the CPU reference have every format these cases take, so a refusal there fails.
+  std::vector<larch_dtype> quants, quants32;
+  for (const larch_dtype q : QUANTS) {
+    if (!lacks_kernels(dev, st, q)) {
+      quants.push_back(q);
+      if (std::find(std::begin(QUANTS32), std::end(QUANTS32), q) != std::end(QUANTS32)) quants32.push_back(q);
+      continue;
+    }
+    CHECK(may_lack, "fused: %s has no kernels on a backend that must have them", DTYPE[q]);
+    std::printf("fused: no %s kernels on this device: its cases NOT RUN\n", DTYPE[q]);
+  }
+  const bool q3 = std::find(quants.begin(), quants.end(), LARCH_Q3_K) != quants.end();
+  for (const larch_dtype t : quants)
     for (const int64_t r : ROWS) moe_gate_up(t, t, r);
-  for (const int64_t r : {int64_t(1), int64_t(3)}) moe_gate_up(LARCH_Q3_K, LARCH_Q4_K, r);
+  if (q3)
+    for (const int64_t r : {int64_t(1), int64_t(3)}) moe_gate_up(LARCH_Q3_K, LARCH_Q4_K, r);
   for (const int64_t r : {int64_t(1), int64_t(3)}) moe_gate_up_padded(r);
-  for (const larch_dtype t : QUANTS)
+  for (const larch_dtype t : quants)
     for (const int64_t r : ROWS) {
       moe_down(t, -1, r);
-      for (const larch_dtype s : QUANTS) moe_down(t, s, r);
+      for (const larch_dtype s : quants) moe_down(t, s, r);
       moe_down_written(t, r);
     }
-  for (const larch_dtype t : QUANTS)
+  for (const larch_dtype t : quants)
     for (const int64_t r : ROWS) {
       gdn_in(t, LARCH_F16, r);
       gdn_in(t, t, r);
     }
   // Quant-only gdn_in takes no gemm, so every row count up to 16 runs, through mmvq's per-row routes and splits.
-  for (const larch_dtype t : QUANTS)
+  for (const larch_dtype t : quants)
     for (int64_t r = 9; r < 16; ++r) gdn_in(t, t, r);
   // Projections of different formats in one call: z beside qkv, and alpha and beta in a third.
   for (const int64_t r : {int64_t(1), int64_t(2)}) {
-    gdn_in(LARCH_Q3_K, LARCH_F16, r, LARCH_Q4_K);
+    if (q3) gdn_in(LARCH_Q3_K, LARCH_F16, r, LARCH_Q4_K);
     gdn_in(LARCH_Q6_K, LARCH_Q5_K, r, LARCH_Q4_K);
     gdn_in(LARCH_Q4_K, LARCH_F16, r, LARCH_Q8_0);
   }
@@ -717,7 +735,7 @@ int main() {
       for (const int64_t k : {int64_t(512), int64_t(2048)}) {
         D = k;
         for (const int64_t r : {1, 2, 3, 8, 12, 16}) {
-          gdn_in(LARCH_Q5_K, LARCH_F16, r, LARCH_Q3_K, true);
+          if (q3) gdn_in(LARCH_Q5_K, LARCH_F16, r, LARCH_Q3_K, true);
           gdn_in(LARCH_Q6_K, LARCH_F16, r, LARCH_Q8_0, true);
           gdn_in(LARCH_Q4_K, LARCH_F16, r, -1, true);
         }
@@ -733,7 +751,7 @@ int main() {
       }
     }
   }
-  for (const larch_dtype t : QUANTS)
+  for (const larch_dtype t : quants)
     for (const int64_t r : ROWS)
       for (const int gate : {0, 1, 2}) proj_add(t, gate, r);
   for (const int64_t r : ROWS)
@@ -754,17 +772,17 @@ int main() {
   for (const int64_t r : ROWS) {
     moe_in_gate_input(r);
     if (r <= 16)
-      for (const larch_dtype t : QUANTS) moe_gate_up_shared(t, t, r);
+      for (const larch_dtype t : quants) moe_gate_up_shared(t, t, r);
     moe_in(-1, r);
     moe_in_unnormed(-1, r);
-    for (const larch_dtype s : QUANTS) {
+    for (const larch_dtype s : quants) {
       moe_in(s, r);
       moe_in_unnormed(s, r);
     }
   }
   // Edge shapes: k = 288 (a whole number of 32-weight blocks, not of 256) with 64 experts and top-8 routing ...
   D = 288, EF = 96, SF = 96, EXPERTS = 64, SLOTS = 8;
-  for (const larch_dtype t : QUANTS32)
+  for (const larch_dtype t : quants32)
     for (const int64_t r : {int64_t(1), int64_t(3), int64_t(8)}) {
       moe_gate_up(t, t, r);
       moe_down(t, -1, r);
@@ -776,10 +794,10 @@ int main() {
     }
   // ... an odd N: 255 expert columns for gate and up, 255 output rows for proj_add ...
   D = 512, EF = 255, SF = 256, EXPERTS = 8, SLOTS = 4;
-  for (const larch_dtype t : QUANTS)
+  for (const larch_dtype t : quants)
     for (const int64_t r : {int64_t(1), int64_t(3)}) moe_gate_up(t, t, r);
   D = 255, EF = 256;
-  for (const larch_dtype t : QUANTS)
+  for (const larch_dtype t : quants)
     for (const int64_t r : {int64_t(1), int64_t(3)}) proj_add(t, 1, r);
   // ... and head dims that are not powers of two.
   for (const int64_t hd : {80, 96})

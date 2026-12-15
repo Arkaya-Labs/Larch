@@ -477,6 +477,21 @@ class CompareProblems(unittest.TestCase):
         first_event = {**x, "params": {**x["params"], "ttft_on_text": False}}
         self.assertEqual(sb.baseline.compare_problems([str(f), "copy.json"], [x, first_event]), [])
 
+    def test_a_first_event_ttft_is_marked_beside_a_first_token_one(self):
+        # The same committed vLLM W1 result beside a native run: its TTFT timed the first event, so the table
+        # marks it and says so; timed on text, it reads as the native one does.
+        f = sb.baseline.BENCH / "results" / "fresh-sweep-2026-11-25" / "wsl5070-m1-vllm-awq-w1-r1.json"
+        x = json.loads(f.read_text())
+        native = {**x, "engine": "larch"}
+        lines = sb.baseline.compare_table([str(f), "native.json"], [x, native])
+        self.assertIn("*", lines[1], lines)
+        self.assertNotIn("*", lines[2])
+        self.assertIn("not the first token", lines[-1])
+        on_text = {**x, "params": {**x["params"], "ttft_on_text": True}}
+        lines = sb.baseline.compare_table([str(f), "native.json"], [on_text, native])
+        self.assertEqual(len(lines), 3)
+        self.assertFalse(any("*" in line for line in lines), lines)
+
     def test_a_run_is_checked_against_its_machines_row_not_its_own_fields(self):
         x = full("larch", 1.0)
         # Concurrency 3 with these 200 requests would pass a check derived from the file's own fields.

@@ -35,7 +35,7 @@ pub use tokcheck::{TokcheckError, tokcheck};
 pub use tokenizer::{Detokenizer, INKLING_TAGS, Tokenizer};
 pub use transformer::{
     ExpertPlan, MMVQ_MAX_ROWS, MTP_GUESSES, MtpCache, MtpDrafter, PREFILL_STREAM_ROWS, PageStats,
-    Placement, QsaPages, RouteCase, StoreStats, Transformer, checks_fold,
+    Placement, QsaPages, RouteCase, StoreStats, Transformer, checks_fold, unaligned_weight_uploads,
 };
 
 use larch_kernels::{Backend, Buffer, DType, KError, KvPool, Stream, Tensor};

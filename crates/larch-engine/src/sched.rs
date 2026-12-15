@@ -239,9 +239,9 @@ pub(crate) enum StateFile {
     /// Written.
     Done(std::fs::File),
     /// Being written, or read ahead: the file once written, with its bytes once read.
-    Busy(std::thread::JoinHandle<std::io::Result<(std::fs::File, Option<Vec<u8>>)>>),
+    Busy(Job<(std::fs::File, Option<Vec<u8>>)>),
     /// Being read ahead (after its write, where that was still going).
-    Reading(std::thread::JoinHandle<std::io::Result<(std::fs::File, Option<Vec<u8>>)>>),
+    Reading(Job<(std::fs::File, Option<Vec<u8>>)>),
     /// Its read ahead found no thread to run on; reading it back fails.
     Lost,
 }
@@ -250,12 +250,13 @@ impl StateFile {
     /// `bytes` in a new unnamed file in `dir`: written on a thread of its own where
     /// [`state_files_async`], else now (None where it cannot be written). A write that fails on
     /// its thread fails the read back ([`Self::take`]), which drops the state, as a file that
-    /// cannot be read does.
-    fn write(dir: Option<&std::path::Path>, bytes: Vec<u8>) -> Option<Self> {
+    /// cannot be read does. Dropped before its thread ends, the thread joins `orphans`.
+    fn write(dir: Option<&std::path::Path>, bytes: Vec<u8>, orphans: &Orphans) -> Option<Self> {
         if !state_files_async() {
             return to_file(dir, &bytes).map(Self::Done);
         }
         let dir = dir.map(std::path::Path::to_path_buf);
+        let len = bytes.len();
         let job = std::thread::Builder::new()
             .name("larch-state-write".into())
             .spawn(move || {
@@ -265,22 +266,26 @@ impl StateFile {
                 Ok((file, None))
             })
             .ok()?;
-        Some(Self::Busy(job))
+        Some(Self::Busy(Job::new(job, len, orphans)))
     }
 
     /// Reads the bytes back on a thread of its own, after the write where that is still going, for
     /// [`Self::take`]. Unchanged once a read is under way, or where [`state_files_async`] is off.
     /// Where no thread starts, the state is lost: its read back fails, as an unreadable file's.
-    fn prefetch(self) -> Self {
+    /// Dropped before its thread ends, the thread joins `orphans`.
+    fn prefetch(self, orphans: &Orphans) -> Self {
         if !state_files_async() || self.prefetched() {
             return self;
         }
+        let len = match &self {
+            Self::Done(file) => file.metadata().map_or(0, |m| m.len() as usize),
+            Self::Busy(job) | Self::Reading(job) => job.bytes,
+            Self::Lost => 0,
+        };
         let read = move || {
             let (mut file, bytes) = match self {
                 Self::Done(file) => (file, None),
-                Self::Busy(job) | Self::Reading(job) => job
-                    .join()
-                    .map_err(|_| std::io::Error::other("a state file's thread panicked"))??,
+                Self::Busy(job) | Self::Reading(job) => job.join()?,
                 Self::Lost => return Err(std::io::Error::other("a state file was lost")),
             };
             let bytes = match bytes {
@@ -293,7 +298,7 @@ impl StateFile {
             .name("larch-state-read".into())
             .spawn(read)
         {
-            Ok(job) => Self::Reading(job),
+            Ok(job) => Self::Reading(Job::new(job, len, orphans)),
             Err(_) => Self::Lost,
         }
     }
@@ -308,9 +313,7 @@ impl StateFile {
     fn take(self) -> std::io::Result<Vec<u8>> {
         let (mut file, bytes) = match self {
             Self::Done(file) => (file, None),
-            Self::Busy(job) | Self::Reading(job) => job
-                .join()
-                .map_err(|_| std::io::Error::other("a state file's thread panicked"))??,
+            Self::Busy(job) | Self::Reading(job) => job.join()?,
             Self::Lost => return Err(std::io::Error::other("a state file was lost")),
         };
         match bytes {
@@ -387,6 +390,9 @@ fn from_file(file: &mut std::fs::File) -> std::io::Result<Vec<u8>> {
 /// until then).
 #[derive(Debug)]
 pub(crate) struct KvSpill {
+    /// This spill's own id ([`Scheduler::kv_out`]): its copy, file and write are this spill's
+    /// alone, whatever replaces its sequence before the engine copies it.
+    pub(crate) id: u64,
     pub(crate) blocks: usize,
     pub(crate) file: Option<std::fs::File>,
     /// The thread still writing `file` ([`Scheduler::kv_spilled_writing`]): its load back waits
@@ -394,34 +400,60 @@ pub(crate) struct KvSpill {
     pub(crate) writing: Option<Writing>,
 }
 
-/// Copies to disk whose sequence went while a thread still wrote them, with their bytes: the
-/// thread's own handle keeps the file on disk until it ends, so [`Scheduler::disk_held`] counts
-/// them until then, and a released session's bytes are not given out twice.
-type Orphans = Arc<Mutex<Vec<(std::thread::JoinHandle<std::io::Result<()>>, usize)>>>;
+/// Threads with a file on disk whose owner went while they still ran (a parked sequence's KV
+/// spill, a parked state's or checkpoint's write or read ahead), each a check of whether it ended
+/// and its file's bytes: the thread's own handle keeps the file on disk until it ends, so
+/// [`Scheduler::disk_held`] counts them until then, and a released session's bytes are not given
+/// out twice.
+type Orphans = Arc<Mutex<Vec<(Box<dyn Fn() -> bool + Send>, usize)>>>;
 
-/// A thread writing a parked sequence's KV to its file ([`KvSpill::writing`]), of `bytes` bytes;
-/// dropped before it ends (its sequence went), it joins [`Scheduler::orphans`].
-#[derive(Debug)]
-pub(crate) struct Writing {
-    job: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+/// A thread holding a file of `bytes` bytes on disk; dropped before it ends (its owner went), it
+/// joins [`Scheduler::orphans`].
+pub(crate) struct Job<T: Send + 'static> {
+    handle: Option<std::thread::JoinHandle<std::io::Result<T>>>,
     bytes: usize,
     orphans: Orphans,
 }
 
-impl Writing {
-    /// Waits for the write to end: its result, an error where the thread panicked.
-    fn join(mut self) -> std::io::Result<()> {
-        let job = self.job.take().expect("a write not yet joined");
+/// A thread writing a parked sequence's KV to its file ([`KvSpill::writing`]).
+pub(crate) type Writing = Job<()>;
+
+impl<T: Send + 'static> Job<T> {
+    fn new(
+        handle: std::thread::JoinHandle<std::io::Result<T>>,
+        bytes: usize,
+        orphans: &Orphans,
+    ) -> Self {
+        let orphans = orphans.clone();
+        Self {
+            handle: Some(handle),
+            bytes,
+            orphans,
+        }
+    }
+
+    /// Waits for the thread to end: its result, an error where it panicked.
+    fn join(mut self) -> std::io::Result<T> {
+        let job = self.handle.take().expect("a thread not yet joined");
         job.join()
-            .unwrap_or_else(|_| Err(std::io::Error::other("panicked")))
+            .unwrap_or_else(|_| Err(std::io::Error::other("a file's thread panicked")))
     }
 }
 
-impl Drop for Writing {
+impl<T: Send + 'static> std::fmt::Debug for Job<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Job")
+            .field("handle", &self.handle)
+            .field("bytes", &self.bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T: Send + 'static> Drop for Job<T> {
     fn drop(&mut self) {
-        if let Some(job) = self.job.take().filter(|j| !j.is_finished()) {
+        if let Some(job) = self.handle.take().filter(|j| !j.is_finished()) {
             let mut orphans = self.orphans.lock().unwrap_or_else(|e| e.into_inner());
-            orphans.push((job, self.bytes));
+            orphans.push((Box::new(move || job.is_finished()), self.bytes));
         }
     }
 }
@@ -1676,9 +1708,13 @@ pub(crate) struct Scheduler {
     orphans: Orphans,
     /// Pools' worth of block-table references parked sequences may hold ([`park_refs_per_block`]).
     pub(crate) park_refs: usize,
-    /// (session, blocks) whose KV the engine copies out before anything else in the step, then
-    /// reports with [`Self::kv_spilled`]. The blocks are already free here.
+    /// (spill, blocks) whose KV the engine copies out before anything else in the step, then
+    /// reports with [`Self::kv_spilled`]: the spill's id ([`KvSpill::id`]), not its session's, as a
+    /// later turn of the session may replace the sequence and spill again before the copy. The
+    /// blocks are already free here. The engine takes them with [`Self::take_kv_out`].
     pub(crate) kv_out: Vec<(u64, Vec<u32>)>,
+    /// The last [`KvSpill::id`] given out.
+    spills: u64,
     /// Spilled KV the engine loads back after [`Self::kv_out`]'s copies, before the step.
     pub(crate) kv_in: Vec<KvLoad>,
     /// The slots no running request holds.
@@ -1884,6 +1920,7 @@ impl Scheduler {
             orphans: Orphans::default(),
             park_refs: park_refs_per_block(),
             kv_out: Vec::new(),
+            spills: 0,
             kv_in: Vec::new(),
             free_slots: Vec::new(),
             drafter: Box::<SuffixDrafter>::default(),
@@ -3000,7 +3037,7 @@ impl Scheduler {
     /// ([`Self::orphans`]); the ended ones are let go.
     fn orphan_bytes(&self) -> usize {
         let mut orphans = self.orphans.lock().unwrap_or_else(|e| e.into_inner());
-        orphans.retain(|(job, _)| !job.is_finished());
+        orphans.retain(|(ended, _)| !ended());
         orphans.iter().map(|o| o.1).sum()
     }
 
@@ -3016,6 +3053,7 @@ impl Scheduler {
             true => StateFile::write(
                 self.kv_spill_dir.as_deref(),
                 Arc::unwrap_or_clone(p.host.take().expect("a state")),
+                &self.orphans,
             ),
             false => to_file(
                 self.kv_spill_dir.as_deref(),
@@ -3081,13 +3119,13 @@ impl Scheduler {
             // A turn that resumes at its checkpoint reads that, not its parked end state.
             let at_cut = lcp < p.n_kv && p.cut.is_some();
             if !at_cut {
-                p.disk = p.disk.take().map(StateFile::prefetch);
+                p.disk = p.disk.take().map(|f| f.prefetch(&self.orphans));
             }
             if at_cut && matches!(p.cut, Some((_, Held::Disk(_)))) {
                 let Some((at, Held::Disk(file))) = p.cut.take() else {
                     unreachable!("matched above")
                 };
-                p.cut = Some((at, Held::Disk(file.prefetch())));
+                p.cut = Some((at, Held::Disk(file.prefetch(&self.orphans))));
             }
         }
     }
@@ -3151,9 +3189,12 @@ impl Scheduler {
         {
             return false;
         }
+        self.spills += 1;
+        let id = self.spills;
         let p = self.parked.get_mut(&session).expect("parked");
         let blocks = std::mem::take(&mut p.blocks);
         p.kv = Some(KvSpill {
+            id,
             blocks: n,
             file: None,
             writing: None,
@@ -3161,18 +3202,35 @@ impl Scheduler {
         for &b in &blocks {
             self.blocks.release(b);
         }
-        self.kv_out.push((session, blocks));
+        self.kv_out.push((id, blocks));
         true
     }
 
-    /// The engine copied (`Some`) or could not copy (`None`) the KV of `session`'s parked
-    /// sequence that [`Self::kv_out`] listed; one it could not goes as a reclaim would take it.
-    pub(crate) fn kv_spilled(&mut self, session: u64, file: Option<std::fs::File>) {
-        let Some(p) = (self.parked.get_mut(&session))
-            .filter(|p| p.kv.as_ref().is_some_and(|k| k.file.is_none()))
-        else {
+    /// The session whose parked sequence still waits for spill `spill`'s copy: None once that
+    /// sequence went or was replaced (a later turn of the session parked over it).
+    pub(crate) fn spill_session(&self, spill: u64) -> Option<u64> {
+        (self.parked.iter())
+            .find(|(_, p)| (p.kv.as_ref()).is_some_and(|k| k.id == spill && k.file.is_none()))
+            .map(|(&session, _)| session)
+    }
+
+    /// [`Self::kv_out`]'s spills whose sequences still wait for their copies, for the engine to
+    /// copy; those whose sequences went or were replaced since are left out, so no copy of a
+    /// retired sequence's blocks is made, written or counted against the disk quota.
+    pub(crate) fn take_kv_out(&mut self) -> Vec<(u64, Vec<u32>)> {
+        let mut out = std::mem::take(&mut self.kv_out);
+        out.retain(|&(spill, _)| self.spill_session(spill).is_some());
+        out
+    }
+
+    /// The engine copied (`Some`) or could not copy (`None`) spill `spill`'s KV, which
+    /// [`Self::kv_out`] listed; one it could not goes as a reclaim would take it. Nothing changes
+    /// where that spill's sequence went or was replaced: the file goes with it.
+    pub(crate) fn kv_spilled(&mut self, spill: u64, file: Option<std::fs::File>) {
+        let Some(session) = self.spill_session(spill) else {
             return;
         };
+        let p = self.parked.get_mut(&session).expect("parked");
         match file {
             Some(file) => p.kv.as_mut().expect("spilled").file = Some(file),
             None => {
@@ -3292,8 +3350,8 @@ impl Scheduler {
         let held = match room {
             true => Some(Held::Ram(state)),
             false if self.disk_held().saturating_add(state.len()) <= self.disk_quota() => {
-                StateFile::write(self.kv_spill_dir.as_deref(), Arc::unwrap_or_clone(state))
-                    .map(Held::Disk)
+                let dir = self.kv_spill_dir.as_deref();
+                StateFile::write(dir, Arc::unwrap_or_clone(state), &self.orphans).map(Held::Disk)
             }
             false => None,
         };
@@ -3310,20 +3368,25 @@ impl Scheduler {
     /// (`writing`): the load back joins it first ([`Self::unspill_kv`]).
     pub(crate) fn kv_spilled_writing(
         &mut self,
-        session: u64,
+        spill: u64,
         file: std::fs::File,
         writing: std::thread::JoinHandle<std::io::Result<()>>,
     ) {
-        self.kv_spilled(session, Some(file));
-        let bytes = (self.parked.get(&session).and_then(|p| p.kv.as_ref()))
-            .map_or(0, |k| k.blocks.saturating_mul(self.kv_block_bytes));
-        let writing = Writing {
-            job: Some(writing),
-            bytes,
-            orphans: self.orphans.clone(),
+        let session = self.spill_session(spill);
+        self.kv_spilled(spill, Some(file));
+        let ours = |s: &Self| {
+            (session.and_then(|session| s.parked.get(&session)))
+                .and_then(|p| p.kv.as_ref())
+                .filter(|k| k.id == spill)
+                .map(|k| k.blocks)
         };
+        let bytes = ours(self).map_or(0, |b| b.saturating_mul(self.kv_block_bytes));
+        let writing = Writing::new(writing, bytes, &self.orphans);
         // Where the sequence went (the copy failed it), the write it leaves is an orphan.
-        if let Some(k) = (self.parked.get_mut(&session)).and_then(|p| p.kv.as_mut()) {
+        if ours(self).is_some()
+            && let Some(k) =
+                (session.and_then(|s| self.parked.get_mut(&s))).and_then(|p| p.kv.as_mut())
+        {
             k.writing = Some(writing);
         }
     }
@@ -7800,17 +7863,18 @@ mod tests {
             (p.dirty, p.restart) = (false, false);
         }
         // KV out of the pool before anything else; this model tracks no KV bytes.
-        for (session, blocks) in std::mem::take(&mut s.kv_out) {
+        for (spill, blocks) in s.take_kv_out() {
             assert!(!blocks.is_empty(), "an empty spill");
+            let session = s.spill_session(spill).expect("a live spill");
             if FAILED_WRITES.with_borrow(|f| f.contains(&session)) {
                 FAILED_WRITES.with_borrow_mut(|f| f.retain(|&x| x != session));
-                s.kv_spilled(session, None);
+                s.kv_spilled(spill, None);
                 continue;
             }
             let file = tempfile::tempfile().unwrap();
             file.set_len((blocks.len() * s.kv_block_bytes) as u64)
                 .unwrap();
-            s.kv_spilled(session, Some(file));
+            s.kv_spilled(spill, Some(file));
         }
         for load in &s.kv_in {
             assert!(
@@ -10175,11 +10239,11 @@ mod tests {
             let plan = s.schedule(&limits, t);
             checked += usize::from(plan.guessed > 0);
             // As the engine's `move_kv`: the spilled KV into a file before the step runs.
-            for (session, blocks) in std::mem::take(&mut s.kv_out) {
+            for (spill, blocks) in s.take_kv_out() {
                 let file = tempfile::tempfile().unwrap();
                 file.set_len((blocks.len() * s.kv_block_bytes) as u64)
                     .unwrap();
-                s.kv_spilled(session, Some(file));
+                s.kv_spilled(spill, Some(file));
             }
             s.complete(&plan, [token(1)], t);
             s.check();
@@ -10227,11 +10291,11 @@ mod tests {
                 t += 1;
                 let plan = s.schedule(&limits, t);
                 // As the engine's `move_kv`: the spilled KV into a file before the step runs.
-                for (session, blocks) in std::mem::take(&mut s.kv_out) {
+                for (spill, blocks) in s.take_kv_out() {
                     let file = tempfile::tempfile().unwrap();
                     file.set_len((blocks.len() * s.kv_block_bytes) as u64)
                         .unwrap();
-                    s.kv_spilled(session, Some(file));
+                    s.kv_spilled(spill, Some(file));
                 }
                 s.complete(&plan, [token(1)], t);
                 s.check();
@@ -11435,7 +11499,8 @@ mod tests {
             for c in 1..=4u64 {
                 if s.parked.get(&c).is_some_and(|p| p.kv.is_none()) {
                     assert!(s.spill_kv(c));
-                    s.kv_spilled(c, Some(tempfile::tempfile().unwrap()));
+                    let spill = s.kv_out.last().expect("queued").0;
+                    s.kv_spilled(spill, Some(tempfile::tempfile().unwrap()));
                     let file = s.parked[&c].kv.as_ref().unwrap().file.as_ref().unwrap();
                     file.set_len(
                         (s.parked[&c].kv.as_ref().unwrap().blocks * s.kv_block_bytes) as u64,
@@ -11582,13 +11647,13 @@ mod tests {
             run_all(&mut s, &limits, &[90], &mut t);
         }
         assert!(s.spill_kv(1));
-        let (session, _) = s.kv_out.pop().expect("a spill to copy");
+        let (spill, _) = s.kv_out.pop().expect("a spill to copy");
         let (go, wait) = std::sync::mpsc::channel::<()>();
         let job = std::thread::spawn(move || {
             let _ = wait.recv();
             Ok(())
         });
-        s.kv_spilled_writing(session, tempfile::tempfile().unwrap(), job);
+        s.kv_spilled_writing(spill, tempfile::tempfile().unwrap(), job);
         assert_eq!(s.disk_held(), 24);
         s.release_session(1);
         assert_eq!(s.disk_held(), 24, "the write still holds its file");
@@ -11599,6 +11664,127 @@ mod tests {
         }
         assert!(s.spill_kv(2));
         s.check();
+    }
+
+    /// A spill queued for its copy whose sequence a later turn of the session replaces, and
+    /// spills again, before the engine copies: the copy and its file are each spill's own, so the
+    /// replacement's next turn loads its own KV, not the older turn's. Both copies used to name
+    /// the session, so the first file (the older turn's blocks) landed on the replacement, whose
+    /// restore then read the older turn's tail under its own tokens.
+    #[test]
+    fn a_replaced_spill_keeps_its_copy_off_the_replacement() {
+        use std::io::{Read, Seek, Write};
+        let limits = lim(Policy::DecodeFirst, 2, 2048, 0.99);
+        let mut s = Scheduler::new(512);
+        (s.kv_block_bytes, s.kv_spill_bytes) = (1, usize::MAX);
+        let mut t = 0;
+        // The older turn of session 1, and another turn whose sequence stands in for the session's
+        // overlapping later turn (same history, another tail).
+        let shared = conversation(1, 256);
+        let older = [&shared[..], &conversation(7, 126)[..]].concat();
+        let later = [&shared[..], &conversation(8, 126)[..]].concat();
+        agent_turn(&mut s, 11, 1, &older);
+        run_all(&mut s, &limits, &[90], &mut t);
+        agent_turn(&mut s, 12, 2, &later);
+        run_all(&mut s, &limits, &[90], &mut t);
+        assert!(s.spill_kv(1));
+        let first = s.kv_out[0].0;
+        // As a finish replaces the session's parked sequence with the later turn's.
+        let mut gone = s.parked.remove(&1).expect("parked");
+        free(&mut s.blocks, &mut gone);
+        let replacement = s.parked.remove(&2).expect("parked");
+        let tokens = replacement.tokens.clone();
+        s.parked.insert(1, replacement);
+        assert!(s.spill_kv(1));
+        assert_eq!(s.kv_out.len(), 2, "both copies queued");
+        let out = s.take_kv_out();
+        assert!(
+            out.iter().all(|&(spill, _)| spill != first),
+            "the replaced spill is not copied"
+        );
+        // Each copy's file holds its own turn's bytes.
+        let mut wrote = Vec::new();
+        for (spill, blocks) in [(first, vec![0u32; 1])].into_iter().chain(out) {
+            let mut file = tempfile::tempfile().unwrap();
+            let fill = if spill == first { b'A' } else { b'B' };
+            let n = if spill == first { 1 } else { blocks.len() };
+            file.write_all(&vec![fill; n * s.kv_block_bytes]).unwrap();
+            wrote.push(fill);
+            s.kv_spilled(spill, Some(file));
+        }
+        assert_eq!(wrote, [b'A', b'B']);
+        let k = s.parked[&1].kv.as_ref().expect("spilled");
+        let mut got = Vec::new();
+        let mut file = k.file.as_ref().expect("copied").try_clone().unwrap();
+        file.rewind().unwrap();
+        file.read_to_end(&mut got).unwrap();
+        assert!(
+            !got.is_empty() && got.iter().all(|&b| b == b'B'),
+            "the later turn's own KV"
+        );
+        // Its next turn loads that file back.
+        let mut next = tokens.clone();
+        next.extend(conversation(9, 20));
+        let _rx = agent_turn(&mut s, 13, 1, &next);
+        step(&mut s, &limits, &[90], &mut t);
+        run_all(&mut s, &limits, &[90], &mut t);
+        s.check();
+    }
+
+    /// A parked state's or checkpoint's file still being written or read ahead when its owner
+    /// goes (a release, an eviction, a cut replaced) keeps its bytes counted until the thread
+    /// ends, as a KV spill's write does: the thread holds the file on disk until then. They used
+    /// to go free with the owner.
+    #[test]
+    fn a_state_file_thread_keeps_its_bytes_until_it_ends() {
+        let limits = lim(Policy::DecodeFirst, 2, 2048, 0.99);
+        let mut s = Scheduler::new(512);
+        let mut t = 0;
+        for c in 1..=2u32 {
+            agent_turn(&mut s, u64::from(10 + c), c, &conversation(c, 382));
+            run_all(&mut s, &limits, &[90], &mut t);
+        }
+        s.state_size = 7;
+        assert_eq!(s.disk_held(), 0);
+        let mut go = Vec::new();
+        let mut held = |s: &Scheduler| {
+            let (send, wait) = std::sync::mpsc::channel::<()>();
+            go.push(send);
+            let job = std::thread::spawn(move || {
+                let _ = wait.recv();
+                Err(std::io::Error::other("never read"))
+            });
+            StateFile::Busy(Job::new(job, 7, &s.orphans))
+        };
+        let file = held(&s);
+        s.parked.get_mut(&1).expect("parked").disk = Some(file);
+        let file = held(&s);
+        s.parked.get_mut(&2).expect("parked").cut = Some((100, Held::Disk(file)));
+        let file = held(&s);
+        s.parked.get_mut(&2).expect("parked").disk = Some(file);
+        assert_eq!(s.disk_held(), 21);
+        s.release_session(1);
+        assert_eq!(
+            s.disk_held(),
+            21,
+            "a released state's write still holds its file"
+        );
+        s.parked.get_mut(&2).expect("parked").cut = Some((200, Held::Ram(Arc::default())));
+        assert_eq!(
+            s.disk_held(),
+            21,
+            "a replaced cut's write still holds its file"
+        );
+        s.drop_parked(2, &mut 0);
+        assert_eq!(
+            s.disk_held(),
+            21,
+            "an evicted state's write still holds its file"
+        );
+        go.into_iter().for_each(|g| g.send(()).unwrap());
+        while s.disk_held() != 0 {
+            std::thread::yield_now();
+        }
     }
 
     /// A restore queued for the engine still holds its file on disk, so it counts against the
@@ -11849,31 +12035,32 @@ mod tests {
         let bytes: Vec<u8> = (0..(3 << 20) + 7)
             .map(|i: u32| (i * 31 % 251) as u8)
             .collect();
-        let plain = StateFile::write(None, bytes.clone()).expect("written");
+        let orphans = Orphans::default();
+        let plain = StateFile::write(None, bytes.clone(), &orphans).expect("written");
         assert_eq!(plain.take().unwrap(), bytes);
-        let ahead = StateFile::write(None, bytes.clone())
+        let ahead = StateFile::write(None, bytes.clone(), &orphans)
             .expect("written")
-            .prefetch();
+            .prefetch(&orphans);
         assert_eq!(ahead.prefetched(), state_files_async());
-        assert_eq!(ahead.prefetch().take().unwrap(), bytes);
+        assert_eq!(ahead.prefetch(&orphans).take().unwrap(), bytes);
         assert!(
-            !StateFile::write(None, bytes.clone())
+            !StateFile::write(None, bytes.clone(), &orphans)
                 .expect("written")
                 .prefetched()
         );
         // A read ahead of a file still being written reads it on its own thread.
-        if let StateFile::Reading(job) = StateFile::write(None, bytes.clone())
+        if let StateFile::Reading(job) = StateFile::write(None, bytes.clone(), &orphans)
             .expect("written")
-            .prefetch()
+            .prefetch(&orphans)
         {
-            assert_eq!(job.join().unwrap().unwrap().1.as_deref(), Some(&bytes[..]));
+            assert_eq!(job.join().unwrap().1.as_deref(), Some(&bytes[..]));
         }
-        let mut done = StateFile::write(None, bytes.clone()).expect("written");
+        let mut done = StateFile::write(None, bytes.clone(), &orphans).expect("written");
         if let StateFile::Busy(job) = done {
-            done = StateFile::Done(job.join().unwrap().unwrap().0);
+            done = StateFile::Done(job.join().unwrap().0);
         }
         assert!(!done.prefetched() || !state_files_async());
-        assert_eq!(done.prefetch().take().unwrap(), bytes);
+        assert_eq!(done.prefetch(&orphans).take().unwrap(), bytes);
         assert!(StateFile::Lost.take().is_err());
     }
 }

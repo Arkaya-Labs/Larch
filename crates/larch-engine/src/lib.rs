@@ -914,16 +914,20 @@ impl EngineOptions {
         (self.drafter_auto.as_ref()).filter(|&a| self.drafter.as_ref().is_none_or(|d| d == a))
     }
 
+    /// These options for another model: a projector and an automatic drafter belong to the model
+    /// they came with, so another model loads without them. A drafter the user named stays.
+    pub(crate) fn forget_sidecars(&mut self) {
+        if self.auto_drafter().is_some() {
+            self.drafter = None;
+        }
+        (self.mmproj, self.drafter_auto) = (None, None);
+    }
+
     /// These options reloading onto `model`: a drafter named by the old model's own path still
     /// means the model's own block, and that path now names another file.
     pub(crate) fn onto(mut self, model: PathBuf) -> EngineOptions {
-        // A projector and an automatic drafter belong to the model they came with: another model
-        // loads without them.
         if model != self.model {
-            if self.auto_drafter().is_some() {
-                self.drafter = None;
-            }
-            (self.mmproj, self.drafter_auto) = (None, None);
+            self.forget_sidecars();
         }
         if self.mtp() {
             self.drafter = Some(PathBuf::from("mtp"));
