@@ -1520,12 +1520,24 @@ impl<'a> Turn<'a> {
                 self.record(terminal, metrics, dropped)?;
                 self.retry(Next::User(NO_TOOLS_RETRY.into()), &NO_TOOLS_CALL)
             }
-            // A turn on documents is an ordinary answer, streamed as it comes; its notes (a quote
-            // not on its cited page, a number the documents lack) follow it, and the answer
-            // itself is never rewritten.
+            // A turn on documents is an ordinary answer, streamed as it comes; a cut one says so
+            // under it, and the answer itself is never rewritten. Its quote and number checks go
+            // to the audit log, not under the answer (`folio::notes`).
             Checked::Answer if a.pinned.is_some() && a.run.phase == Phase::Chat => {
                 let docs = &a.pinned.as_ref().expect("pinned").0;
                 let notes = folio::notes(&step.text, docs, cut);
+                let checks = folio::check_notes(&step.text, docs);
+                if !checks.is_empty() {
+                    let event = AuditEvent {
+                        kind: EventKind::Step,
+                        step: Some("check".into()),
+                        detail: Some(serde_json::json!({ "checks": checks })),
+                        ..a.audit_event()
+                    };
+                    if let Err(e) = a.audit.append(event) {
+                        (self.events).push_back(AgentEvent::Notice(format!("audit log: {e}")));
+                    }
+                }
                 self.record(terminal, metrics.clone(), dropped)?;
                 self.show(&step.text[step.shown..]);
                 let notes = (!notes.is_empty()).then(|| format!("\n\n{}", notes.join("\n\n")));

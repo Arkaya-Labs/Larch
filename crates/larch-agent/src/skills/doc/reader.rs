@@ -415,8 +415,11 @@ impl Reader {
         let r = self.reply(larch, ctx, s, docs, ask, stop, live, progress)?;
         let start = Instant::now();
         let checked = cite::check(&r.text, docs, &map::labels(docs));
-        let mut notes = checked.notes;
-        notes.extend(cite::numbers(&r.text, docs));
+        // The check's notes go to the audit log only: under the answer they read as part of it
+        // (`folio::notes`).
+        let mut checks = checked.notes;
+        checks.extend(cite::numbers(&r.text, docs));
+        let mut notes = Vec::new();
         if r.text.is_empty() {
             notes.push("The model gave an empty answer.".into());
         } else if r.finish == Finish::Length {
@@ -437,6 +440,7 @@ impl Reader {
             "cited": checked.cited,
             "matched": checked.matched,
             "notes": answered.notes.iter().map(|n| preview(n)).collect::<Vec<_>>(),
+            "checks": checks.iter().map(|n| preview(n)).collect::<Vec<_>>(),
             "not_found": answered.not_found,
         });
         let event = AuditEvent {

@@ -632,14 +632,21 @@ pub fn messages(
 }
 
 /// The notes under an answer to a question on `docs`: that it stopped at the token limit when
-/// `cut`, one for each quote not on the page it cites (`cite::check`), and one for the numbers no
-/// document has (`cite::numbers`). The answer is never rewritten.
-pub fn notes(answer: &str, docs: &[Doc], cut: bool) -> Vec<String> {
-    let mut notes = Vec::new();
-    if cut {
-        notes.push("_The answer stops at the token limit._".into());
+/// `cut`. The answer is never rewritten. The quote and number checks (`check_notes`) are not
+/// shown: under a cited answer they read as part of it, and they flagged numbers from the
+/// question or worked out from dates, and cited quotes as "no page given" (Qwen 4, Mac, 15 Dec).
+pub fn notes(_answer: &str, _docs: &[Doc], cut: bool) -> Vec<String> {
+    match cut {
+        true => vec!["_The answer stops at the token limit._".into()],
+        false => Vec::new(),
     }
-    notes.extend(cite::check(answer, docs, &map::labels(docs)).notes);
+}
+
+/// The quote and number checks on an answer about `docs`, for the audit log: one note for each
+/// quote not on the page it cites (`cite::check`), and one for the numbers no document has
+/// (`cite::numbers`).
+pub fn check_notes(answer: &str, docs: &[Doc]) -> Vec<String> {
+    let mut notes = cite::check(answer, docs, &map::labels(docs)).notes;
     notes.extend(cite::numbers(answer, docs));
     notes
 }

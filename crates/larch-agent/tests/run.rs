@@ -7002,7 +7002,7 @@ fn pinned_docs() -> Vec<larch_agent::folio::Doc> {
 }
 
 #[test]
-fn a_chat_on_documents_is_an_ordinary_turn_after_the_folio_block_with_notes_under_the_answer() {
+fn a_chat_on_documents_is_an_ordinary_turn_after_the_folio_block_with_checks_in_the_log() {
     use larch_agent::folio::{block, system};
     let fake = Fake::new(32768);
     let mut agent = fake.agent();
@@ -7013,21 +7013,22 @@ fn a_chat_on_documents_is_an_ordinary_turn_after_the_folio_block_with_notes_unde
     assert_eq!(agent.system_prompt(), system(&docs, &plain));
     assert!(agent.system_prompt().starts_with(&block(&docs)));
     assert!(agent.system_prompt().contains(&dated()));
-    // The answer is shown as the model wrote it, and a note follows it for the quote that is not
-    // on its page and the number the documents lack: nothing is rewritten.
+    // The answer is shown as the model wrote it, and nothing follows it: the checks on the quote
+    // that is not on its page and the number the documents lack go to the audit log, as under
+    // the answer they read as part of it (Qwen 4, Mac, 15 Dec). Nothing is rewritten.
     let said = "\"Rent is $1,500 a month.\" [p. 1] \"The lease ends 3 March 2027.\" [p. 1] The deposit is 9,999.";
     fake.say(said);
     let got = events(agent.turn("When does the lease end?").unwrap());
     assert_eq!(names(&got).last(), Some(&"done"), "{got:?}");
     let shown = text(&got);
-    assert!(shown.starts_with(said), "{shown}");
+    assert_eq!(shown, said);
+    let checks: Vec<Value> = (audit(&fake).into_iter())
+        .filter(|e| e["step"] == "check")
+        .collect();
+    let checks = serde_json::to_string(&checks).unwrap();
     assert!(
-        shown.contains("_Quote \"Rent is $1,500 a month.\": not found._"),
-        "{shown}"
-    );
-    assert!(
-        shown.contains("Numbers not found anywhere in the text: 1500, 9999."),
-        "{shown}"
+        checks.contains("Rent is $1,500 a month.") && checks.contains("1500, 9999"),
+        "{checks}"
     );
     assert!(
         !shown.contains("lease.md:") && !shown.contains("unchecked"),
