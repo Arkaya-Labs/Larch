@@ -624,6 +624,12 @@ def step_compare(a):
               f"{q('ttft_ms', 'p99'):10.1f}{q('tpot_ms', 'p50'):10.2f}{q('tpot_ms', 'p99'):10.2f}")
 
 
+def ttft_on_text(d):
+    """Whether an OpenAI-engine run's TTFT timed its first event with text (params.ttft_on_text); results
+    from before 15 Dec 2026 have no field and timed the first event, text or not."""
+    return bool(d["params"].get("ttft_on_text", False))
+
+
 def compare_problems(files, runs):
     """Every reason two runs are not like for like; empty when they are. Never exits: the scoreboard asks per pair."""
     bad = []
@@ -666,6 +672,9 @@ def compare_problems(files, runs):
                           ("cache_prompt", lambda d: d["cache_prompt"]), ("n_ctx_seq", lambda d: d["params"]["n_ctx_seq"])):
             if get(x) != get(y):
                 bad.append(f"{what} differs: {get(x)!r} vs {get(y)!r}")
+        if x["engine"] == y["engine"] == "openai" and ttft_on_text(x) != ttft_on_text(y):
+            on = lambda d: "the first event with text" if ttft_on_text(d) else "the first event"  # noqa: E731
+            bad.append(f"TTFT timing differs: {on(x)} vs {on(y)} (params.ttft_on_text)")
         hx = {(r["conv"], r["turn"]): (r["prompt_sha256"], r["max_tokens"]) for r in x["requests"]}
         hy = {(r["conv"], r["turn"]): (r["prompt_sha256"], r["max_tokens"]) for r in y["requests"]}
         diff = sorted(k for k in hx.keys() | hy.keys() if hx.get(k) != hy.get(k))
