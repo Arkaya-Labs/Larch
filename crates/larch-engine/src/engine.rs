@@ -4981,7 +4981,7 @@ impl Engine {
         let (layers, block) = kv_layout(loaded.model.config(), loaded.kv_dtype);
         let shape = (self.sched.blocks.total() as u64, layers, block);
         let diag = std::env::var("LARCH_PREFIX_DIAGNOSTICS").is_ok_and(|v| v == "1");
-        let mut out = std::mem::take(&mut self.sched.kv_out);
+        let mut out = self.sched.take_kv_out();
         let mut staged = Vec::new();
         if kv_spill_async() && !out.is_empty() {
             let t0 = Instant::now();
@@ -4990,11 +4990,11 @@ impl Engine {
             let unlend = |st: &mut KvStages, staged: &[(u64, StagedKv)]| {
                 (staged.iter()).for_each(|(_, kv)| st.unlend(kv.stage.0.bytes()));
             };
-            for (session, blocks) in out {
+            for (spill, blocks) in out {
                 let kv = (&loaded.k, &loaded.v);
                 match kv_stage(&self.s, kv, shape, &blocks, &mut self.kv_stages) {
-                    Ok(Some(st)) => staged.push((session, st)),
-                    Ok(None) => sync.push((session, blocks)),
+                    Ok(Some(st)) => staged.push((spill, st)),
+                    Ok(None) => sync.push((spill, blocks)),
                     Err(e) => {
                         unlend(&mut self.kv_stages, &staged);
                         return Err(e);
@@ -5014,7 +5014,7 @@ impl Engine {
                 eprintln!("larch_kv_spill,staged,{},{ms:.1}", staged.len());
             }
         }
-        for (session, st) in staged {
+        for (spill, st) in staged {
             let dir = self.opts.kv_spill_dir.as_deref();
             let file = unnamed_file(dir).and_then(|f| Ok((f.try_clone()?, f)));
             let back = self.kv_stages.back.0.clone();
@@ -5032,16 +5032,16 @@ impl Engine {
                 self.kv_stages.unlend(bytes);
             }
             match job {
-                Ok((file, job)) => self.sched.kv_spilled_writing(session, file, job),
+                Ok((file, job)) => self.sched.kv_spilled_writing(spill, file, job),
                 Err(e) => {
                     eprintln!(
                         "larch: a parked conversation's KV could not move to disk ({e}); it goes whole"
                     );
-                    self.sched.kv_spilled(session, None);
+                    self.sched.kv_spilled(spill, None);
                 }
             }
         }
-        for (session, blocks) in out {
+        for (spill, blocks) in out {
             let (t0, mut took) = (Instant::now(), [Duration::ZERO; 2]);
             let dir = self.opts.kv_spill_dir.as_deref();
             let file = kv_to_file(
@@ -5057,7 +5057,7 @@ impl Engine {
                 let (all, [down, write]) = (ms(t0.elapsed()), took.map(ms));
                 // The time off the device, then writing.
                 let n = blocks.len();
-                eprintln!("larch_kv_spill,out,{session},{n},{all:.1},{down:.1},{write:.1}");
+                eprintln!("larch_kv_spill,out,{spill},{n},{all:.1},{down:.1},{write:.1}");
             }
             let file = file.inspect_err(|e| {
                 static SAID: AtomicBool = AtomicBool::new(false);
@@ -5067,7 +5067,7 @@ impl Engine {
                     );
                 }
             });
-            self.sched.kv_spilled(session, file.ok());
+            self.sched.kv_spilled(spill, file.ok());
         }
         // After the spills read their blocks (the page store may take them) and before the loads
         // write theirs (they may be pages just moved out).

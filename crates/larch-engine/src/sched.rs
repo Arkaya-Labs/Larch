@@ -390,6 +390,9 @@ fn from_file(file: &mut std::fs::File) -> std::io::Result<Vec<u8>> {
 /// until then).
 #[derive(Debug)]
 pub(crate) struct KvSpill {
+    /// This spill's own id ([`Scheduler::kv_out`]): its copy, file and write are this spill's
+    /// alone, whatever replaces its sequence before the engine copies it.
+    pub(crate) id: u64,
     pub(crate) blocks: usize,
     pub(crate) file: Option<std::fs::File>,
     /// The thread still writing `file` ([`Scheduler::kv_spilled_writing`]): its load back waits
@@ -1705,9 +1708,13 @@ pub(crate) struct Scheduler {
     orphans: Orphans,
     /// Pools' worth of block-table references parked sequences may hold ([`park_refs_per_block`]).
     pub(crate) park_refs: usize,
-    /// (session, blocks) whose KV the engine copies out before anything else in the step, then
-    /// reports with [`Self::kv_spilled`]. The blocks are already free here.
+    /// (spill, blocks) whose KV the engine copies out before anything else in the step, then
+    /// reports with [`Self::kv_spilled`]: the spill's id ([`KvSpill::id`]), not its session's, as a
+    /// later turn of the session may replace the sequence and spill again before the copy. The
+    /// blocks are already free here. The engine takes them with [`Self::take_kv_out`].
     pub(crate) kv_out: Vec<(u64, Vec<u32>)>,
+    /// The last [`KvSpill::id`] given out.
+    spills: u64,
     /// Spilled KV the engine loads back after [`Self::kv_out`]'s copies, before the step.
     pub(crate) kv_in: Vec<KvLoad>,
     /// The slots no running request holds.
@@ -1913,6 +1920,7 @@ impl Scheduler {
             orphans: Orphans::default(),
             park_refs: park_refs_per_block(),
             kv_out: Vec::new(),
+            spills: 0,
             kv_in: Vec::new(),
             free_slots: Vec::new(),
             drafter: Box::<SuffixDrafter>::default(),
@@ -3181,9 +3189,12 @@ impl Scheduler {
         {
             return false;
         }
+        self.spills += 1;
+        let id = self.spills;
         let p = self.parked.get_mut(&session).expect("parked");
         let blocks = std::mem::take(&mut p.blocks);
         p.kv = Some(KvSpill {
+            id,
             blocks: n,
             file: None,
             writing: None,
@@ -3191,18 +3202,35 @@ impl Scheduler {
         for &b in &blocks {
             self.blocks.release(b);
         }
-        self.kv_out.push((session, blocks));
+        self.kv_out.push((id, blocks));
         true
     }
 
-    /// The engine copied (`Some`) or could not copy (`None`) the KV of `session`'s parked
-    /// sequence that [`Self::kv_out`] listed; one it could not goes as a reclaim would take it.
-    pub(crate) fn kv_spilled(&mut self, session: u64, file: Option<std::fs::File>) {
-        let Some(p) = (self.parked.get_mut(&session))
-            .filter(|p| p.kv.as_ref().is_some_and(|k| k.file.is_none()))
-        else {
+    /// The session whose parked sequence still waits for spill `spill`'s copy: None once that
+    /// sequence went or was replaced (a later turn of the session parked over it).
+    pub(crate) fn spill_session(&self, spill: u64) -> Option<u64> {
+        (self.parked.iter())
+            .find(|(_, p)| (p.kv.as_ref()).is_some_and(|k| k.id == spill && k.file.is_none()))
+            .map(|(&session, _)| session)
+    }
+
+    /// [`Self::kv_out`]'s spills whose sequences still wait for their copies, for the engine to
+    /// copy; those whose sequences went or were replaced since are left out, so no copy of a
+    /// retired sequence's blocks is made, written or counted against the disk quota.
+    pub(crate) fn take_kv_out(&mut self) -> Vec<(u64, Vec<u32>)> {
+        let mut out = std::mem::take(&mut self.kv_out);
+        out.retain(|&(spill, _)| self.spill_session(spill).is_some());
+        out
+    }
+
+    /// The engine copied (`Some`) or could not copy (`None`) spill `spill`'s KV, which
+    /// [`Self::kv_out`] listed; one it could not goes as a reclaim would take it. Nothing changes
+    /// where that spill's sequence went or was replaced: the file goes with it.
+    pub(crate) fn kv_spilled(&mut self, spill: u64, file: Option<std::fs::File>) {
+        let Some(session) = self.spill_session(spill) else {
             return;
         };
+        let p = self.parked.get_mut(&session).expect("parked");
         match file {
             Some(file) => p.kv.as_mut().expect("spilled").file = Some(file),
             None => {
@@ -3340,16 +3368,25 @@ impl Scheduler {
     /// (`writing`): the load back joins it first ([`Self::unspill_kv`]).
     pub(crate) fn kv_spilled_writing(
         &mut self,
-        session: u64,
+        spill: u64,
         file: std::fs::File,
         writing: std::thread::JoinHandle<std::io::Result<()>>,
     ) {
-        self.kv_spilled(session, Some(file));
-        let bytes = (self.parked.get(&session).and_then(|p| p.kv.as_ref()))
-            .map_or(0, |k| k.blocks.saturating_mul(self.kv_block_bytes));
+        let session = self.spill_session(spill);
+        self.kv_spilled(spill, Some(file));
+        let ours = |s: &Self| {
+            (session.and_then(|session| s.parked.get(&session)))
+                .and_then(|p| p.kv.as_ref())
+                .filter(|k| k.id == spill)
+                .map(|k| k.blocks)
+        };
+        let bytes = ours(self).map_or(0, |b| b.saturating_mul(self.kv_block_bytes));
         let writing = Writing::new(writing, bytes, &self.orphans);
         // Where the sequence went (the copy failed it), the write it leaves is an orphan.
-        if let Some(k) = (self.parked.get_mut(&session)).and_then(|p| p.kv.as_mut()) {
+        if ours(self).is_some()
+            && let Some(k) =
+                (session.and_then(|s| self.parked.get_mut(&s))).and_then(|p| p.kv.as_mut())
+        {
             k.writing = Some(writing);
         }
     }
@@ -7826,17 +7863,18 @@ mod tests {
             (p.dirty, p.restart) = (false, false);
         }
         // KV out of the pool before anything else; this model tracks no KV bytes.
-        for (session, blocks) in std::mem::take(&mut s.kv_out) {
+        for (spill, blocks) in s.take_kv_out() {
             assert!(!blocks.is_empty(), "an empty spill");
+            let session = s.spill_session(spill).expect("a live spill");
             if FAILED_WRITES.with_borrow(|f| f.contains(&session)) {
                 FAILED_WRITES.with_borrow_mut(|f| f.retain(|&x| x != session));
-                s.kv_spilled(session, None);
+                s.kv_spilled(spill, None);
                 continue;
             }
             let file = tempfile::tempfile().unwrap();
             file.set_len((blocks.len() * s.kv_block_bytes) as u64)
                 .unwrap();
-            s.kv_spilled(session, Some(file));
+            s.kv_spilled(spill, Some(file));
         }
         for load in &s.kv_in {
             assert!(
@@ -10201,11 +10239,11 @@ mod tests {
             let plan = s.schedule(&limits, t);
             checked += usize::from(plan.guessed > 0);
             // As the engine's `move_kv`: the spilled KV into a file before the step runs.
-            for (session, blocks) in std::mem::take(&mut s.kv_out) {
+            for (spill, blocks) in s.take_kv_out() {
                 let file = tempfile::tempfile().unwrap();
                 file.set_len((blocks.len() * s.kv_block_bytes) as u64)
                     .unwrap();
-                s.kv_spilled(session, Some(file));
+                s.kv_spilled(spill, Some(file));
             }
             s.complete(&plan, [token(1)], t);
             s.check();
@@ -10253,11 +10291,11 @@ mod tests {
                 t += 1;
                 let plan = s.schedule(&limits, t);
                 // As the engine's `move_kv`: the spilled KV into a file before the step runs.
-                for (session, blocks) in std::mem::take(&mut s.kv_out) {
+                for (spill, blocks) in s.take_kv_out() {
                     let file = tempfile::tempfile().unwrap();
                     file.set_len((blocks.len() * s.kv_block_bytes) as u64)
                         .unwrap();
-                    s.kv_spilled(session, Some(file));
+                    s.kv_spilled(spill, Some(file));
                 }
                 s.complete(&plan, [token(1)], t);
                 s.check();
@@ -11461,7 +11499,8 @@ mod tests {
             for c in 1..=4u64 {
                 if s.parked.get(&c).is_some_and(|p| p.kv.is_none()) {
                     assert!(s.spill_kv(c));
-                    s.kv_spilled(c, Some(tempfile::tempfile().unwrap()));
+                    let spill = s.kv_out.last().expect("queued").0;
+                    s.kv_spilled(spill, Some(tempfile::tempfile().unwrap()));
                     let file = s.parked[&c].kv.as_ref().unwrap().file.as_ref().unwrap();
                     file.set_len(
                         (s.parked[&c].kv.as_ref().unwrap().blocks * s.kv_block_bytes) as u64,
@@ -11608,13 +11647,13 @@ mod tests {
             run_all(&mut s, &limits, &[90], &mut t);
         }
         assert!(s.spill_kv(1));
-        let (session, _) = s.kv_out.pop().expect("a spill to copy");
+        let (spill, _) = s.kv_out.pop().expect("a spill to copy");
         let (go, wait) = std::sync::mpsc::channel::<()>();
         let job = std::thread::spawn(move || {
             let _ = wait.recv();
             Ok(())
         });
-        s.kv_spilled_writing(session, tempfile::tempfile().unwrap(), job);
+        s.kv_spilled_writing(spill, tempfile::tempfile().unwrap(), job);
         assert_eq!(s.disk_held(), 24);
         s.release_session(1);
         assert_eq!(s.disk_held(), 24, "the write still holds its file");
@@ -11624,6 +11663,71 @@ mod tests {
             std::thread::yield_now();
         }
         assert!(s.spill_kv(2));
+        s.check();
+    }
+
+    /// A spill queued for its copy whose sequence a later turn of the session replaces, and
+    /// spills again, before the engine copies: the copy and its file are each spill's own, so the
+    /// replacement's next turn loads its own KV, not the older turn's. Both copies used to name
+    /// the session, so the first file (the older turn's blocks) landed on the replacement, whose
+    /// restore then read the older turn's tail under its own tokens.
+    #[test]
+    fn a_replaced_spill_keeps_its_copy_off_the_replacement() {
+        use std::io::{Read, Seek, Write};
+        let limits = lim(Policy::DecodeFirst, 2, 2048, 0.99);
+        let mut s = Scheduler::new(512);
+        (s.kv_block_bytes, s.kv_spill_bytes) = (1, usize::MAX);
+        let mut t = 0;
+        // The older turn of session 1, and another turn whose sequence stands in for the session's
+        // overlapping later turn (same history, another tail).
+        let shared = conversation(1, 256);
+        let older = [&shared[..], &conversation(7, 126)[..]].concat();
+        let later = [&shared[..], &conversation(8, 126)[..]].concat();
+        agent_turn(&mut s, 11, 1, &older);
+        run_all(&mut s, &limits, &[90], &mut t);
+        agent_turn(&mut s, 12, 2, &later);
+        run_all(&mut s, &limits, &[90], &mut t);
+        assert!(s.spill_kv(1));
+        let first = s.kv_out[0].0;
+        // As a finish replaces the session's parked sequence with the later turn's.
+        let mut gone = s.parked.remove(&1).expect("parked");
+        free(&mut s.blocks, &mut gone);
+        let replacement = s.parked.remove(&2).expect("parked");
+        let tokens = replacement.tokens.clone();
+        s.parked.insert(1, replacement);
+        assert!(s.spill_kv(1));
+        assert_eq!(s.kv_out.len(), 2, "both copies queued");
+        let out = s.take_kv_out();
+        assert!(
+            out.iter().all(|&(spill, _)| spill != first),
+            "the replaced spill is not copied"
+        );
+        // Each copy's file holds its own turn's bytes.
+        let mut wrote = Vec::new();
+        for (spill, blocks) in [(first, vec![0u32; 1])].into_iter().chain(out) {
+            let mut file = tempfile::tempfile().unwrap();
+            let fill = if spill == first { b'A' } else { b'B' };
+            let n = if spill == first { 1 } else { blocks.len() };
+            file.write_all(&vec![fill; n * s.kv_block_bytes]).unwrap();
+            wrote.push(fill);
+            s.kv_spilled(spill, Some(file));
+        }
+        assert_eq!(wrote, [b'A', b'B']);
+        let k = s.parked[&1].kv.as_ref().expect("spilled");
+        let mut got = Vec::new();
+        let mut file = k.file.as_ref().expect("copied").try_clone().unwrap();
+        file.rewind().unwrap();
+        file.read_to_end(&mut got).unwrap();
+        assert!(
+            !got.is_empty() && got.iter().all(|&b| b == b'B'),
+            "the later turn's own KV"
+        );
+        // Its next turn loads that file back.
+        let mut next = tokens.clone();
+        next.extend(conversation(9, 20));
+        let _rx = agent_turn(&mut s, 13, 1, &next);
+        step(&mut s, &limits, &[90], &mut t);
+        run_all(&mut s, &limits, &[90], &mut t);
         s.check();
     }
 
