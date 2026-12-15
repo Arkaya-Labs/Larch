@@ -5794,7 +5794,7 @@ impl Engine {
     /// A hybrid whose every state slot runs while a request waits grows its state toward
     /// `max_batch_seqs` (at most [`hybrid_slots`]) from what is free beside the headroom, the
     /// capture arena and the graph quota not yet captured; the request waits while there is no
-    /// room, and the next try is [`GROW_RETRY_STEPS`] later.
+    /// room or the model cannot grow, and the next try is [`GROW_RETRY_STEPS`] later.
     fn grow_seats(&mut self) -> Result<(), KError> {
         let loaded = self.loaded.as_mut().expect("loaded engine");
         let slots = loaded.model.state_slots();
@@ -5835,8 +5835,10 @@ impl Engine {
             self.grow_at = self.step + GROW_RETRY_STEPS;
             return Ok(());
         }
+        // A model that cannot grow its state (Inkling 2 has no `grow_state`) keeps its slots, as
+        // one with no room does: the requests past them wait for a slot, and the step goes on.
         let grown = match loaded.model.grow_state(&self.s, want, room) {
-            Err(KError::Oom) => slots,
+            Err(KError::Oom | KError::Unsupported) => slots,
             r => r?,
         };
         mark(grown);
@@ -13201,6 +13203,53 @@ mod tests {
                 assert!(e.turn().unwrap());
                 open -= drain(&hs, &mut out);
             }
+            out
+        };
+        let prompts: Vec<Vec<u32>> = (0..3u32).map(|i| vec![i + 5; i as usize + 3]).collect();
+        let together = run(&prompts);
+        assert!(together.iter().all(|o| o.len() == 6), "{together:?}");
+        for (p, t) in prompts.iter().zip(&together) {
+            assert_eq!(&run(std::slice::from_ref(p))[0], t, "prompt {p:?}");
+        }
+    }
+
+    /// Inkling 2 on fewer state slots than seats, as its load leaves on a Mac with little free
+    /// memory: it cannot grow its state (no `grow_state`), so the requests past its slot wait for
+    /// it, as where no room is left to grow, and the step goes on. A failed grow used to stop the
+    /// engine ("internal error 3": two chats on m16 in `larch serve`, and ask_docs's helpers on the
+    /// documents reload, 14 Dec 2026). Greedy tokens match each request run alone.
+    #[test]
+    fn inkling_past_its_state_slots_waits_for_one() {
+        let run = |prompts: &[Vec<u32>]| {
+            let path = std::env::temp_dir().join(format!(
+                "larch-inkling-wait-{}-{:?}-{}.gguf",
+                prompts.len(),
+                std::thread::current().id(),
+                std::process::id()
+            ));
+            std::fs::write(&path, tiny::inkling_gguf(3)).unwrap();
+            let p = path.clone();
+            let load = Box::new(move |dev: &_, s: &_, rows| {
+                let mut m = larch_model::Inkling::load(&p, dev, s, rows)?;
+                m.alloc_state(s, 1)?;
+                Ok(Box::new(m) as Box<dyn Model>)
+            });
+            let mut opts = EngineOptions::new(path.clone(), CPU);
+            opts.max_context = 256;
+            opts.knob_overrides = vec![(knob_id::MAX_BATCH_SEQS, 4.0)];
+            let (mut e, h) = Engine::init(opts, load, None).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(e.loaded.as_ref().unwrap().model.state_slots(), 1);
+            let hs: Vec<_> = (prompts.iter())
+                .map(|p| h.submit(Request::new(p.clone(), 6)).unwrap())
+                .collect();
+            let mut out = vec![Vec::new(); hs.len()];
+            let mut open = hs.len();
+            while open > 0 {
+                assert!(e.turn().unwrap());
+                open -= drain(&hs, &mut out);
+            }
+            assert_eq!(e.loaded.as_ref().unwrap().model.state_slots(), 1);
             out
         };
         let prompts: Vec<Vec<u32>> = (0..3u32).map(|i| vec![i + 5; i as usize + 3]).collect();
