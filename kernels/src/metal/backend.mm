@@ -4963,6 +4963,8 @@ larch_status attn_rel(larch_stream* vs, const larch_tensor* q, const larch_kv_po
     const view mv = c.mask, rq = c.rel_q, rw = c.rel_w, sk = c.sinks;
     writable(a.out);
     if (pool->head_dim > ATTN_MAX_HEAD_DIM) throw unsupported("head_dim > 256");
+    // vv_attn_rel and vv_attn_rel3 read K and V as f16; the CPU reads every pool dtype.
+    if (pool->dtype != LARCH_F16) throw unsupported("pages other than f16");
     if (rw.cols > ATTN_REL_MAX_NREL)
       throw unsupported("more than " + std::to_string(ATTN_REL_MAX_NREL) + " relative dims");
     if (!a.q.rows) return;
