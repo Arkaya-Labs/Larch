@@ -3421,6 +3421,13 @@ impl Transformer {
         self.refuse_h2 = refuse;
     }
 
+    /// Runs the shared expert inside the routed experts' passes where it may, as Metal does by default
+    /// ([`Fused::moe_shared`]), so a test reaches that path on the CPU devices, which run its sequence.
+    #[doc(hidden)]
+    pub fn set_moe_shared(&mut self, on: bool) {
+        self.fused_on.moe_shared = on;
+    }
+
     /// A fused entry's `call`, or UNSUPPORTED without it under [`Transformer::refuse_fused`], or under
     /// [`Transformer::refuse_h2_fused`] where the entry has an mmvq projection inside (`h2`).
     fn fused_call(
@@ -5312,9 +5319,13 @@ impl Transformer {
                 router,
                 host,
                 shared,
+                cold,
                 ..
             } if self.moe_in_fusable(i, shared.as_ref(), rows) => {
-                let inside = self.moe_shared_inside(i, host, shared.as_ref(), rows);
+                // A mixed layer's experts take no fused entry (below), so its shared expert's
+                // activation is made here, not left to their passes.
+                let inside =
+                    cold.is_none() && self.moe_shared_inside(i, host, shared.as_ref(), rows);
                 Some(self.fused_moe_in(
                     s,
                     i,

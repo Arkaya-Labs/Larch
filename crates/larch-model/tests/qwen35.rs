@@ -559,6 +559,50 @@ fn fused_entries_give_the_unfused_logits() {
     }
 }
 
+/// A mixed layer (`larch repack --cold-fraction`) runs its routed experts as their ops, since no fused entry
+/// reads cold experts, so its shared expert's activation comes with the route: with the shared expert inside the
+/// routed passes where it may ([`Transformer::set_moe_shared`], Metal's default), a step of 3 decode rows over a
+/// qwen35moe file with every layer mixed gives the unfused logits bit for bit on both CPU devices.
+#[test]
+fn a_mixed_layer_makes_its_shared_activation_with_its_route() {
+    let src = model_file(Arch::Qwen35Moe, "mixed-shared-src");
+    let dst = src.with_extension("cold.gguf");
+    let len = std::fs::metadata(&src).unwrap().len();
+    let hist = Histogram::uniform(len, tiny::LAYERS, tiny::EXPERTS);
+    let layers: Vec<u32> = (0..tiny::LAYERS).collect();
+    larch_model::q2k::repack_cold(&src, &dst, &layers, 0.5, &hist).unwrap();
+    for ordinal in [CPU, CPU_COMPUTE] {
+        let dev = Device::open(ordinal).unwrap();
+        let logits = |fused: bool| {
+            let s = Stream::new(&dev).unwrap();
+            let mut model =
+                Transformer::load_placed(&dst, &dev, &s, ROWS, Placement::default()).unwrap();
+            model.set_fused(Some(fused));
+            model.set_moe_shared(fused);
+            let mut run = Run::on(s, model, &dev, 3);
+            let mut out = Vec::new();
+            for slot in 0..3 {
+                out.extend(run.sequence(slot, &tokens(3, slot), 3));
+            }
+            let toks = tokens(2, 9);
+            for (i, &t) in toks.iter().enumerate() {
+                let rows: Vec<_> = (0..3)
+                    .map(|slot| Part::decode(slot, 3 + i as i32, t))
+                    .collect();
+                out.extend(run.step(&rows));
+            }
+            out
+        };
+        same(
+            &logits(true),
+            &logits(false),
+            &format!("mixed layers on {ordinal}"),
+        );
+    }
+    std::fs::remove_file(src).unwrap();
+    std::fs::remove_file(dst).unwrap();
+}
+
 /// A plan for the SSD expert store that keeps `resident` of each layer's experts in memory.
 fn store_plan(resident: &[&[u32]]) -> ExpertPlan {
     ExpertPlan {
