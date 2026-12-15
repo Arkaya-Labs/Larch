@@ -6063,8 +6063,10 @@ impl Engine {
     /// and waiting requests need more KV blocks than its pool holds
     /// ([`Scheduler::demand_blocks`]); or at least two requests that never started wait, and the
     /// first waiting one was refused KV blocks or every seat was taken where the drafter took
-    /// state slots, or a running sequence was preempted for blocks. A stretch ends at the first
-    /// step without it; LARCH_PRESSURE_LOG=1 logs each one (`larch_pressure`).
+    /// state slots, or a running sequence was preempted for blocks; or one waits for the single
+    /// seat the drafter left, where it would wait out the whole answer before it beside the
+    /// plain plan's seats. A stretch ends at the first step without it; LARCH_PRESSURE_LOG=1 logs
+    /// each one (`larch_pressure`).
     ///
     /// The demand counts what the refusals miss: chats that each fit, admitted by evicting the
     /// prefix cache that the others' next turns needed, so every turn reads its history again
@@ -6077,7 +6079,8 @@ impl Engine {
         let preempted = plan.preempted_for_blocks;
         let demand = l.draft.is_some()
             && self.sched.demand_blocks() > l.info.deployment.kv_pool_blocks as usize;
-        if !demand && (waiting < 2 || !(kv || seats || preempted > 0)) {
+        let alone = seats && waiting == 1 && l.seat_slots() == 1;
+        if !demand && !alone && (waiting < 2 || !(kv || seats || preempted > 0)) {
             if let Some(p) = self.pressure.take()
                 && std::env::var("LARCH_PRESSURE_LOG").is_ok_and(|v| v == "1")
             {
@@ -16248,6 +16251,53 @@ mod tests {
             assert!(on(&e) && e.drafter_switch.hold_by.is_none(), "four chats");
             drive(&mut e, &chats);
             assert!(on(&e) && e.drafter_switch.off.is_none(), "still on");
+        }
+
+        /// One chat waiting for the single seat the drafter left is pressure: it would wait out the
+        /// whole answer before it, beside the plain plan's seats. Where the drafter leaves two
+        /// seats or more, or took none, it takes two waiting chats.
+        #[test]
+        fn one_chat_waiting_for_the_drafters_one_seat_is_pressure() {
+            let draft = Some(Drafted::Mtp(0));
+            let made = engine_chats(
+                CPU,
+                0,
+                Arch::Qwen35Moe,
+                0,
+                Box::new(PromptLookup),
+                0,
+                false,
+                draft,
+            );
+            let (mut e, h) = made.unwrap();
+            let first = h.submit(Request::new(vec![1, 2, 3], 40)).unwrap();
+            assert!(e.turn().unwrap());
+            // Held, the next chat waits without a step's plan seating it.
+            e.sched.hold = true;
+            let second = h.submit(Request::new(vec![6, 7], 2)).unwrap();
+            assert!(e.turn().unwrap());
+            e.sched.hold = false;
+            assert_eq!((e.sched.n_running(), e.sched.unstarted()), (1, 1));
+            let mut denied = crate::sched::StepPlan::default();
+            denied.denied = Some(crate::sched::Denied::Seats);
+            let slots = e.loaded.as_ref().unwrap().model.state_slots();
+            assert!(slots >= 3);
+            // (seats the drafter's plan left, the plain plan's slots) -> pressure.
+            for (seats, plain, pressed) in [(1, slots, true), (2, slots, false), (1, 1, false)] {
+                let l = e.loaded.as_mut().unwrap();
+                (l.scratch_slots, l.plain_slots) = (slots - seats, plain);
+                e.pressure = None;
+                e.watch_pressure(&denied, 1);
+                assert_eq!(
+                    e.pressure.is_some(),
+                    pressed,
+                    "{seats} seats, {plain} plain"
+                );
+            }
+            let l = e.loaded.as_mut().unwrap();
+            (l.scratch_slots, l.plain_slots) = (0, 0);
+            e.pressure = None;
+            drive(&mut e, &[first, second]);
         }
 
         /// With `LARCH_OWN_BLOCK_CHATS=2`, a third chat in flight takes the model's own MTP block

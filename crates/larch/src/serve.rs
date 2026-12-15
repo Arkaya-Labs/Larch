@@ -138,9 +138,10 @@ pub struct Options {
     pub thinking: Option<String>,
     /// Chats answered at once (`max_batch_seqs`). Fewer stream each chat's tokens faster while the
     /// rest wait longer for their first token; more finish more in total. The default is 8 for a
-    /// model with a drafter beside it. Qwen 4 sets none: one chat keeps its guessing, and on a Mac
-    /// a second chat turns the guessing off for a plan that answers up to 16 at once. Another
-    /// hybrid model (Qwen 3.5/3.6) answers at most 8. `--set max_batch_seqs` wins over it.
+    /// model with a drafter beside it. Qwen 4 sets none: it keeps guessing as chats join until they
+    /// need the guesser's memory, and on a Mac then turns the guessing off for a plan that answers
+    /// up to 16 at once. Another hybrid model (Qwen 3.5/3.6) answers at most 8. `--set
+    /// max_batch_seqs` wins over it.
     // `--help` prints this text as written: keep the defaults' numbers in step with
     // SERVE_DRAFTER_SEATS and the engine's hybrid slot caps.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=64))]
@@ -153,10 +154,11 @@ pub struct Options {
 /// The `max_batch_seqs` serve sets, None where it leaves the knob to `--set` or its default:
 /// `--set max_batch_seqs` (`set`) wins, then `--seats` (`asked`); else, unless LARCH_SERVE_SEATS=0
 /// (`env_off`), [`SERVE_DRAFTER_SEATS`] with a drafter beside the model (`drafter`) that is not Qwen
-/// 4 (`qwen4`). Qwen 4 keeps the knob's default 16 unasked, with or without a drafter (its own MTP
-/// block or a file): the automatic plan keeps the drafter beside one chat's state where it costs
-/// a chat, and on a Mac a second chat switches it off for a plan that pays for 16 state slots, as
-/// asked seats do (the engine's crowd plan). Asked at load, 16 seats left that plan no room for
+/// 4 (`qwen4`). Qwen 4 keeps the knob's default 16 unasked, with its own MTP block or none (no
+/// drafter file fits it): the automatic plan keeps the block beside one chat's state where it
+/// costs a chat, and on a Mac the engine switches it off once more chats need its memory (KV, or
+/// a chat waiting for the one seat it left) for a plan that pays for 16 state slots, as asked
+/// seats do (the engine's crowd plan). Asked at load, 16 seats left that plan no room for
 /// the MTP block on the 24 GB M5 with m18 (13 Dec: it loaded none), so one chat (one Claude Code
 /// session) lost its guessing to slots it never used.
 fn serve_seats(
@@ -263,8 +265,8 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
     // seat count the knob's default 16 gave 4 chats 8 state slots and 2 draft seats (9 Dec:
     // 99.7-101.6 tok/s against 110.7-110.9 at four seats). Qwen 4 sets no seat count with or
     // without a drafter (serve_seats): its own MTP block guesses for one chat where the automatic
-    // plan keeps it (no drafter file fits Qwen 4: `larch_model::DraftShape::fits`), and a second
-    // chat switches that off for 16 state slots.
+    // plan keeps it (no drafter file fits Qwen 4: `larch_model::DraftShape::fits`), and more chats
+    // needing its memory switch that off for 16 state slots.
     // LARCH_SERVE_SEATS=0 keeps the knob's default.
     // ponytail: eight is one 24 GB Mac's measurement (q36, 16 conversations); revisit when a 16 GB
     // or 64 GB Mac shows another count winning there.
