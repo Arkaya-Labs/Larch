@@ -2345,7 +2345,8 @@ fn gpu_time(elapsed: Result<u64, KError>) -> Result<Option<u64>, KError> {
     }
 }
 
-fn allocate(dev: &Device, bytes: u64) -> Result<Buffer, KError> {
+/// An engine-owned device buffer, counted by the fault injection seam ([`crate::fault`]).
+pub(crate) fn allocate(dev: &Device, bytes: u64) -> Result<Buffer, KError> {
     #[cfg(test)]
     tests::ALLOCATIONS.with(|count| count.set(count.get() + 1));
     #[cfg(any(test, debug_assertions, feature = "fault-inject"))]
@@ -17531,6 +17532,60 @@ mod tests {
                 format!("{stats:?}"),
                 "{arch:?}"
             );
+        }
+
+        /// A chat that takes a parked seat whose session's draft context finds no memory for the
+        /// device ring that would keep it (a tight unified memory: the fit does not count saved
+        /// contexts) goes on: the context is not kept, as past LARCH_DRAFT_SWAP_MIB, every turn
+        /// decodes the same tokens as without guesses, and the session's next turn has no seat.
+        #[test]
+        fn dflash_takes_a_seat_without_memory_to_save_its_context() {
+            for arch in [Arch::Llama, Arch::Qwen35Moe] {
+                let reqs = prompts(5);
+                let outs = |dflash: bool| {
+                    let (mut e, h) = engine_chats(
+                        CPU,
+                        1,
+                        arch,
+                        0,
+                        Box::new(PromptLookup),
+                        64,
+                        false,
+                        dflash.then_some(Drafted::Dflash2(0)),
+                    )
+                    .unwrap();
+                    if let Some(draft) = e.loaded.as_mut().unwrap().draft.as_mut() {
+                        draft.device_swap = true;
+                    }
+                    let mut first = reqs[0].clone();
+                    (first.session, first.keep_kv) = (7, true);
+                    let a = drive(&mut e, &[h.submit(first.clone()).unwrap()]).remove(0);
+                    let mut other = reqs[1].clone();
+                    (other.session, other.keep_kv) = (8, true);
+                    let hb = h.submit(other).unwrap();
+                    // The next engine allocation fails: with a drafter, the ring for session 7's
+                    // context as session 8 takes its seat (and none without one).
+                    crate::fault::tests::set("oom@alloc:1");
+                    let b = drive(&mut e, &[hb]).remove(0);
+                    let fired = !crate::fault::tests::armed();
+                    crate::fault::tests::set("");
+                    assert_eq!(fired, dflash, "{arch:?}");
+                    let mut next = first.clone();
+                    next.prompt.extend(&a.ids);
+                    next.prompt.extend([3, 4, 5]);
+                    let hc = h.submit(next).unwrap();
+                    if dflash {
+                        assert!(e.turn().unwrap());
+                        let draft = e.loaded.as_ref().unwrap().draft.as_ref().unwrap();
+                        assert!(draft.live().is_empty(), "{arch:?} {:?}", draft.live());
+                    }
+                    let c = drive(&mut e, &[hc]).remove(0);
+                    (vec![a, b, c], h.guess_stats())
+                };
+                let ((plain, _), (guessed, stats)) = (outs(false), outs(true));
+                same(&guessed, &plain);
+                assert!(stats.rounds > 0, "{arch:?} {stats:?}");
+            }
         }
 
         /// A session-less chat's next turn, whose prompt reuses its KV from the prefix cache, takes

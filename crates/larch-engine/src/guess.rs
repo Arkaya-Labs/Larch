@@ -563,7 +563,13 @@ impl Draft {
             true => {
                 let ring = match self.rings.pop() {
                     Some(r) => r,
-                    None => Buffer::alloc(s.device(), bytes)?,
+                    None => match crate::engine::allocate(s.device(), bytes) {
+                        Ok(r) => r,
+                        // Keeping it is optional and the fit does not count it: without the
+                        // memory for its ring the context is not kept, as past the budget.
+                        Err(KError::Oom) => return Ok(()),
+                        Err(e) => return Err(e),
+                    },
                 };
                 match caches[i].save_into(s, ring)? {
                     Ok(ctx) => Some(ctx),
