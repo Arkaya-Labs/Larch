@@ -15036,7 +15036,7 @@ mod tests {
         /// The hybrid tiny model running `turns` one after another, with checkpoints in a budget
         /// of `budget(state bytes)` or with no prefix cache (`None`, today's behaviour), in prompt
         /// chunks of at most `chunk` tokens: each turn's output. With `disk` the engine may write
-        /// to disk, so the checkpoints go to files.
+        /// to disk, so the checkpoints go to files (on every OS here, as by default on a Mac).
         fn hybrid_turns(
             budget: Option<fn(usize) -> usize>,
             chunk: usize,
@@ -15044,6 +15044,7 @@ mod tests {
             disk: bool,
         ) -> Vec<Out> {
             let prefix = if budget.is_some() { 64 } else { 0 };
+            crate::prefix::FAKE_CHECKPOINT_FILES.set(Some(true));
             let (mut e, h) = engine(
                 Arch::Qwen35,
                 0,
@@ -15069,6 +15070,7 @@ mod tests {
             // Each checkpoint the budget holds, there.
             let holds = budget.is_some_and(|b| b(state) >= state);
             assert_eq!(files > 0, disk && holds, "checkpoints in files");
+            crate::prefix::FAKE_CHECKPOINT_FILES.set(None);
             outs
         }
 
@@ -15079,6 +15081,7 @@ mod tests {
         /// lay past the batch, and the step failed (InvalidArg).
         #[test]
         fn an_unread_checkpoint_leaves_the_prompt_beside_it_its_rows() {
+            crate::prefix::FAKE_CHECKPOINT_FILES.set(Some(true));
             let made = || engine(Arch::Qwen35, 0, Box::<SuffixDrafter>::default(), 64, false);
             let (mut e, h) = made();
             let state = e.loaded.as_ref().unwrap().model.state_size();
@@ -15104,6 +15107,7 @@ mod tests {
                 let (mut alone, h) = made();
                 assert_eq!(out.ids, drive(&mut alone, &[h.submit(r).unwrap()])[0].ids);
             }
+            crate::prefix::FAKE_CHECKPOINT_FILES.set(None);
         }
 
         /// Turns that reuse a checkpoint: a session's second turn (its parked state), the same

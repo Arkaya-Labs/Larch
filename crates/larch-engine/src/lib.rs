@@ -802,8 +802,8 @@ pub struct EngineOptions {
     /// With a drafter: the most guesses a check tries, 0 for the drafter's block length less one
     /// (a block of 16 guesses 15; a recurrent model's spare state bounds either to 7), or 3 for the
     /// MTP block, llama.cpp's default.
-    /// LARCH_DRAFTER_GUESSES initializes it; default 7 ([`DRAFTER_GUESSES`]), the MTP block's too
-    /// (0 asks for its 3).
+    /// LARCH_DRAFTER_GUESSES initializes it; default [`DRAFTER_GUESSES`] (7 on a Mac), the MTP
+    /// block's too (0 asks for its 3).
     pub drafter_guesses: u32,
     /// The most sequences a step checks guesses for, however many decode: the rest decode one
     /// row a step on the plain decode kernels, and the measured step cost picks each check's
@@ -829,12 +829,12 @@ pub struct EngineOptions {
     pub documents: Option<DocumentsPlan>,
 }
 
-/// [`EngineOptions::drafter_guesses`] where LARCH_DRAFTER_GUESSES is unset: 7, the setting of every
-/// multi-chat drafter measurement since 9 Dec (24 GB M5, q36, 4/8/16 chats, the guess pool picking
-/// each check's guesses from the step cost). It was 4 when each check took its full count: on the
-/// M5 a full block then kept ~2.4 guesses a round and ran at 0.5x, a block of 4 at ~1.1-1.45x.
-/// LARCH_DRAFTER_GUESSES=4 gives the old default.
-pub const DRAFTER_GUESSES: u32 = 7;
+/// [`EngineOptions::drafter_guesses`] where LARCH_DRAFTER_GUESSES is unset: on a Mac ([`MAC`]) 7,
+/// the setting of every multi-chat drafter measurement since 9 Dec (24 GB M5, q36, 4/8/16 chats,
+/// the guess pool picking each check's guesses from the step cost); elsewhere 4, as before, until
+/// a run there measures 7. It was 4 when each check took its full count: on the M5 a full block
+/// then kept ~2.4 guesses a round and ran at 0.5x, a block of 4 at ~1.1-1.45x.
+pub const DRAFTER_GUESSES: u32 = if MAC { 7 } else { 4 };
 
 /// The most guesses one check step tries: with the last token, 16 rows, the most a Metal step
 /// runs through the one-row decode's mmvq kernels.

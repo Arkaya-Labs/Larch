@@ -254,19 +254,20 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
     // the tokens, so the drafter below seats 4 chats where 16-bit pages seated 2 (+9.7% at 16
     // conversations and +16.6% at 4 chats on the 24 GB M5, 10 Dec). LARCH_KV_DTYPE=f16 keeps 16-bit.
     crate::set_kv_dtype(&mut load);
-    // A DFlash drafter beside the model guesses for as many chats as memory allows
-    // (`crate::set_drafter_beside`). With it serve answers eight chats at once unless `--seats` or
-    // `--set max_batch_seqs` says otherwise, and the drafter's plan keeps the draft seats that fit
-    // beside them (4 on the 24 GB M5 with q36, as with four seats). There, plain serve at 16
-    // conversations (11 Dec, back to back 8 4 8) ran 155.2 and 156.9 tok/s at eight seats against
-    // 146.6 at four (+6.5%): first token after 10.9 s against 17.7, each turn done in 20.6 s
-    // against 23.0, but 39-41 ms between tokens against 25. One chat ran 80.4 tok/s at eight
-    // seats against 79.1 at four. `--seats` serves a chat that wants its tokens faster. Without a
-    // seat count the knob's default 16 gave 4 chats 8 state slots and 2 draft seats (9 Dec:
-    // 99.7-101.6 tok/s against 110.7-110.9 at four seats). Qwen 4 sets no seat count with or
-    // without a drafter (serve_seats): its own MTP block guesses for one chat where the automatic
-    // plan keeps it (no drafter file fits Qwen 4: `larch_model::DraftShape::fits`), and more chats
-    // needing its memory switch that off for 16 state slots.
+    // On a Mac (elsewhere with LARCH_DRAFTER_BESIDE=1) a DFlash drafter beside the model guesses
+    // for as many chats as memory allows (`crate::set_drafter_beside`), and with it serve answers
+    // eight chats at once unless `--seats` or `--set max_batch_seqs` says otherwise, and the
+    // drafter's plan keeps the draft seats that fit beside them (4 on the 24 GB M5 with q36, as
+    // with four seats). There, plain serve at 16 conversations (11 Dec, back to back 8 4 8) ran
+    // 155.2 and 156.9 tok/s at eight seats against 146.6 at four (+6.5%): first token after 10.9 s
+    // against 17.7, each turn done in 20.6 s against 23.0, but 39-41 ms between tokens against 25.
+    // One chat ran 80.4 tok/s at eight seats against 79.1 at four. `--seats` serves a chat that
+    // wants its tokens faster. Without a seat count the knob's default 16 gave 4 chats 8 state
+    // slots and 2 draft seats (9 Dec: 99.7-101.6 tok/s against 110.7-110.9 at four seats). Qwen 4
+    // sets no seat count with or without a drafter (serve_seats): its own MTP block guesses for one
+    // chat where the automatic plan keeps it (no drafter file fits Qwen 4:
+    // `larch_model::DraftShape::fits`), and more chats needing its memory switch that off for 16
+    // state slots.
     // LARCH_SERVE_SEATS=0 keeps the knob's default.
     // ponytail: eight is one 24 GB Mac's measurement (q36, 16 conversations); revisit when a 16 GB
     // or 64 GB Mac shows another count winning there.

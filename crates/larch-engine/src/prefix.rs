@@ -106,13 +106,27 @@ impl Checkpoint {
     }
 }
 
-/// Whether checkpoints go to files where the engine may write to disk ([`Checkpoint`]);
-/// `LARCH_CHECKPOINT_FILES=0` keeps them in host memory: measuring only, for the A/B on the 24 GB
-/// M5 (G11, 9 Dec).
-// ponytail: drop the switch once that A/B settles it.
+/// Whether checkpoints go to files where the engine may write to disk ([`Checkpoint`]): on by
+/// default on a Mac ([`crate::MAC`]), whose host memory is the GPU's; elsewhere they stay in host
+/// memory as before unless `LARCH_CHECKPOINT_FILES=1`. `LARCH_CHECKPOINT_FILES=0` keeps them in
+/// host memory on a Mac: measuring only, for the A/B on the 24 GB M5 (G11, 9 Dec).
+// ponytail: drop the switch once that A/B settles it; files elsewhere once a run there measures
+// them.
 pub(crate) fn checkpoint_files() -> bool {
+    #[cfg(test)]
+    if let Some(on) = FAKE_CHECKPOINT_FILES.get() {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARCH_CHECKPOINT_FILES").map_or(true, |v| v != "0"))
+    *ON.get_or_init(|| std::env::var("LARCH_CHECKPOINT_FILES").map_or(crate::MAC, |v| v != "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Stands a value in for [`checkpoint_files`]' (read once a process), so the tests of the
+    /// files run on every OS.
+    pub(crate) static FAKE_CHECKPOINT_FILES: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Blocks of one turn's room ([`crate::TURN_ROOM`] tokens) pinned chains leave the pool.

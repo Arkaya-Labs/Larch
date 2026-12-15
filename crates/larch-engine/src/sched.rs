@@ -718,15 +718,16 @@ pub(crate) fn snapshot_in_step() -> bool {
     !std::env::var("LARCH_SNAPSHOT_IN_STEP").is_ok_and(|v| v == "0")
 }
 
-/// The guess pool, on unless LARCH_GUESS_POOL=0: a step plans every decode row's guesses as one
-/// pool ([`Scheduler::pool`]): which sequences draft at all, a draft model's passes priced with the
-/// rows they make possible, then the drafted guesses best chance first across sequences (Splash's
-/// VerifyBudget). Every multi-chat drafter measurement since 9 Dec ran with it (24 GB M5, q36,
-/// 4/8/16 chats). At 0 each row's check is sized in seat order ([`Scheduler::guess`]), the draft's
-/// time inside the check steps' measured cost, and draft trees may run.
+/// The guess pool, on by default on a Mac ([`crate::MAC`]; LARCH_GUESS_POOL=0 turns it off, =1 on
+/// elsewhere): a step plans every decode row's guesses as one pool ([`Scheduler::pool`]): which
+/// sequences draft at all, a draft model's passes priced with the rows they make possible, then the
+/// drafted guesses best chance first across sequences (Splash's VerifyBudget). Every multi-chat
+/// drafter measurement since 9 Dec ran with it (24 GB M5, q36, 4/8/16 chats). Off, each row's
+/// check is sized in seat order ([`Scheduler::guess`]), the draft's time inside the check steps'
+/// measured cost, and draft trees may run.
 pub(crate) fn guess_pool() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var("LARCH_GUESS_POOL").is_ok_and(|v| v == "0"))
+    *ON.get_or_init(|| std::env::var("LARCH_GUESS_POOL").map_or(crate::MAC, |v| v != "0"))
 }
 
 /// A decode row's check as [`Scheduler::pool`] planned it.
@@ -7796,8 +7797,8 @@ mod tests {
                 .iter()
                 .flat_map(|t| t.to_le_bytes())
                 .collect();
-            // As the engine saves them: to files where it may write to disk.
-            if s.kv_spill_bytes > 0 {
+            // As the engine saves them: to files where it may write to disk and they go to files.
+            if s.kv_spill_bytes > 0 && crate::prefix::checkpoint_files() {
                 if s.prefix.wants_checkpoint(block) && s.prefix.fits(fed.len()) {
                     let mut file = tempfile::tempfile().unwrap();
                     std::io::Write::write_all(&mut file, &fed).unwrap();
@@ -11373,6 +11374,7 @@ mod tests {
     /// state as fed (the shadow checks every row's).
     #[test]
     fn an_unreadable_checkpoint_file_starts_again_without_it() {
+        crate::prefix::FAKE_CHECKPOINT_FILES.set(Some(true));
         let mut s = Scheduler::new(128);
         s.set_state_slots(2);
         s.configure_prefix_cache(24);
@@ -11412,6 +11414,7 @@ mod tests {
         assert_eq!(s.tot.preemptions, preempted + 1);
         assert!(cached(&rx) < reused, "it did not start at the unread one");
         s.check();
+        crate::prefix::FAKE_CHECKPOINT_FILES.set(None);
     }
 
     /// Where checkpoints go to files, they may hold half the disk quota and the parked KV the
@@ -11425,8 +11428,8 @@ mod tests {
         // Each agent parks 24 blocks of 1 byte (a 384-token conversation): room for one in half
         // the quota, two in all of it.
         (s.kv_block_bytes, s.kv_spill_bytes) = (1, 60);
+        crate::prefix::FAKE_CHECKPOINT_FILES.set(Some(true));
         s.configure_prefix_cache(256);
-        assert!(crate::prefix::checkpoint_files());
         assert_eq!((s.prefix.disk_share(), s.disk_quota()), (30, 30));
         let mut t = 0;
         for c in 1..=2u32 {
@@ -11440,6 +11443,7 @@ mod tests {
             "the parked KV went past its half of the quota"
         );
         s.check();
+        crate::prefix::FAKE_CHECKPOINT_FILES.set(None);
     }
 
     /// A restore queued for the engine still holds its file on disk, so it counts against the

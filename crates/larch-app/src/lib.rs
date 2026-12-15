@@ -1184,8 +1184,9 @@ impl App {
         // LARCH_KV_DTYPE=f16 keeps 16-bit).
         larch::set_kv_dtype(&mut opts);
         window(&mut opts, self.inner.max_context, self.inner.coding_on());
-        // A DFlash drafter beside the model guesses for the chats memory allows; the load plans
-        // it and goes without it where it would cost a chat (LARCH_DRAFTER_BESIDE=0: none).
+        // On a Mac a drafter beside the model guesses for the chats memory allows; the load plans
+        // it and goes without it where it would cost a chat (LARCH_DRAFTER_BESIDE: 0 none, 1 off
+        // a Mac too).
         larch::set_drafter_beside(&mut opts);
         // A vision projector beside the model loads with it (the engine makes room for a few
         // images); one that will not (a backend without the vision ops, a device without the room)
