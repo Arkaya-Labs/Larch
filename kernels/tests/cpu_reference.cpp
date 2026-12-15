@@ -669,6 +669,40 @@ static void kv_pages() {
   BAD(larch_kv_write(st, &k16, &k16, &s0, &q8_16));
 }
 
+// larch_draft_conv_blocks as larch.h defines it: one larch_draft_conv call per block of block_rows rows, so each
+// block's first row sees no row before. Four blocks of 8 (d 64, 4 groups), stage 0 into f16 and stage 1 added into an
+// f32 out, byte for byte; one call over all 32 rows, whose blocks' first rows see the row before, differs.
+static void draft_conv_blocks_by_definition() {
+  const int64_t rows = 32, d = 64, groups = 4, block = 8;
+  const larch_tensor x = f16({rows, d}, random_h(size_t(rows * d)));
+  const larch_tensor dyn = f32({rows, 4, groups}, random_f32(size_t(rows * 4 * groups)));
+  const larch_tensor base = f32({4, d}, random_f32(size_t(4 * d)));
+  // Rows [b * block, (b + 1) * block) of t, whose rows are `row` bytes.
+  const auto rows_of = [&](larch_tensor t, int64_t b, uint64_t row) {
+    t.offset += uint64_t(b * block) * row;
+    t.shape[0] = block;
+    return t;
+  };
+  for (const uint32_t stage : {0u, 1u}) {
+    const uint64_t row = uint64_t(d) * (stage ? 4 : 2);
+    // Stage 1 adds into what out holds: the same start in each.
+    const std::vector<float> start = random_f32(size_t(rows * d));
+    const auto made = [&] { return stage ? f32({rows, d}, start) : out(LARCH_F16, {rows, d}); };
+    const larch_tensor whole = made(), each = made(), one = made();
+    OK(larch_draft_conv_blocks(st, &x, &dyn, &base, stage, uint32_t(block), &whole));
+    for (int64_t b = 0; b < rows / block; ++b) {
+      const larch_tensor xb = rows_of(x, b, uint64_t(d) * 2), db = rows_of(dyn, b, uint64_t(4 * groups) * 4);
+      const larch_tensor ob = rows_of(each, b, row);
+      OK(larch_draft_conv(st, &xb, &db, &base, stage, &ob));
+    }
+    OK(larch_draft_conv(st, &x, &dyn, &base, stage, &one));
+    const size_t n = size_t(rows) * row;
+    const std::vector<uint8_t> got = read<uint8_t>(whole, n);
+    CHECK(got == read<uint8_t>(each, n));
+    CHECK(got != read<uint8_t>(one, n));
+  }
+}
+
 // A q8_0 page reads as larch_kv_pool says, the int8 times its f16 scale rounded to f16 (as llama.cpp's kernels
 // read it), so it holds f16's range less what the scale's rounding adds. Two rows of equal keys, so each weighs
 // 1/2, over values of v in every lane and of 0: v = 65,472 gets scale 515.5 (f16 of v / 127) and reads 127 back as
@@ -1116,6 +1150,7 @@ int main() {
   sample_prep_order_and_penalty();
   kv_pages();
   kv_q8_0_range();
+  draft_conv_blocks_by_definition();
   experts();
   attention_window_and_sinks();
   kv_copy_moves_slots();
