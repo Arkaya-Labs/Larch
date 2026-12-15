@@ -447,11 +447,12 @@ pub enum Cut {
 }
 
 /// Where a reply that ended at its token limit was cut, from where its text ends: in the think
-/// block, in a call (after the parser found one), or in text. The parser's error says what is
-/// wrong with a call, not where the reply stopped: two whole calls, or a whole call without a
-/// name, then text, were cut in the text.
-fn cut(text: &str, parsed: &Parsed) -> Cut {
-    if parsed.error == Some(ParseError::UnclosedThinking) {
+/// block (`in_block`: the stream ended inside one, also when the block's calls were read), in a
+/// call (after the parser found one), or in text. The parser's error says what is wrong with a
+/// call, not where the reply stopped: two whole calls, or a whole call without a name, then
+/// text, were cut in the text.
+fn cut(text: &str, parsed: &Parsed, in_block: bool) -> Cut {
+    if in_block || parsed.error == Some(ParseError::UnclosedThinking) {
         return Cut::Think;
     }
     if parsed.call.is_none() && parsed.error.is_none() {
@@ -2549,13 +2550,12 @@ fn read_step(
                 finish,
                 usage,
                 timings,
-                thinking,
                 ..
             } => {
-                let cut_thinking = stream.in_thinking().then(|| thinking.unwrap_or_default());
-                let parsed = run::read(family, &text, cut_thinking.as_deref());
+                let open = stream.open_block();
+                let parsed = run::read(family, &text, open.as_deref());
                 return Ok(Step {
-                    cut: (finish == Finish::Length).then(|| cut(&text, &parsed)),
+                    cut: (finish == Finish::Length).then(|| cut(&text, &parsed, open.is_some())),
                     parsed,
                     usage,
                     timings,
@@ -5848,8 +5848,14 @@ mod tests {
                 parsed.call.is_some() || parsed.error.is_some(),
                 "{text}: {parsed:?}"
             );
-            assert_eq!(cut(&text, &parsed), want, "{text}: {parsed:?}");
+            assert_eq!(cut(&text, &parsed, false), want, "{text}: {parsed:?}");
         }
+        // A reply that ended inside its think block was cut there, also when the block's calls
+        // were read and the parser holds no error.
+        let call = format!("<tool_call>{read}</tool_call>");
+        let parsed = crate::run::read(Some(Family::Qwen3), "", Some(&call));
+        assert_eq!((parsed.call.is_some(), parsed.error.clone()), (true, None));
+        assert_eq!(cut("", &parsed, true), Cut::Think);
     }
 
     #[test]

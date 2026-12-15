@@ -1047,6 +1047,16 @@ re!(
     r"(?:^|\n)[ \t]*(?:(?:<tool_call>|<function-call>|<\|python_tag\|>|\[TOOL_CALLS\])\s*(?:(?:[\[{]|<function=)[\s\S]*)?|<function=[^>\n]+>[\s\S]*)$"
 );
 
+/// A step's reasoning as shown and copied: without the calls it ends with, read as the agent
+/// reads them (`larch_agent::parse::terminal_calls`). The model made those calls inside its
+/// think block and they ran as tool steps, so their markup is no reasoning to read. A call the
+/// reasoning goes on past was only considered, and stays.
+pub fn reasoning_words(text: &str) -> &str {
+    use larch_agent::parse::{Family, terminal_calls};
+    let end = terminal_calls(Family::Qwen3, text).map_or(text.len(), |(at, _)| at);
+    text[..end].trim()
+}
+
 /// A saved reply as words: a reply a retry followed keeps its call's markup, an opener the parser
 /// reads (larch's `toolcall::Family::wrappers`) at a line's start, then a call's JSON, Qwen 3.5's
 /// XML body (`<function=NAME>`) or nothing, or that XML body bare, as the parser also reads it;
@@ -2098,6 +2108,21 @@ mod tests {
                 true
             )
         );
+    }
+
+    #[test]
+    fn reasoning_hides_only_the_calls_it_ends_with() {
+        let call = "<tool_call>\n<function=web_answer>\n<parameter=question>\nUS economy now\n</parameter>\n</function>\n</tool_call>";
+        assert_eq!(
+            reasoning_words(&format!("I should look.\n{call}\n")),
+            "I should look."
+        );
+        assert_eq!(reasoning_words(call), "");
+        // A considered call the reasoning goes on past stays, as does one cut off mid-way.
+        let on = format!("Maybe:\n{call}\nNo, I know this.");
+        assert_eq!(reasoning_words(&on), on);
+        let cut = "Look:\n<tool_call>\n<function=web_answer>";
+        assert_eq!(reasoning_words(cut), cut);
     }
 
     #[test]

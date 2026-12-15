@@ -414,6 +414,47 @@ fn bare_call(text: &str, more: impl Fn(&str) -> bool) -> Option<(&str, Found<'_>
     })
 }
 
+/// The calls `text` ends with, read strictly: from a line that opens with one of `family`'s
+/// wrappers to the end of `text`, nothing but whole calls, each closed by its own tag, with only
+/// whitespace between them. The byte where that line starts, and the calls in order; `None`
+/// when `text` does not end so, or for a format whose wrappers do not close (only Qwen's do).
+/// The first line that qualifies wins, so an opener written inside an argument stays part of
+/// its call. The agent reads a think block the reply ended in with it (a call the model made
+/// there and stopped), and the app hides that same span from the reasoning it shows.
+pub fn terminal_calls(family: Family, text: &str) -> Option<(usize, Vec<ToolCall>)> {
+    if family != Family::Qwen3 {
+        return None;
+    }
+    let wrapped = |mut s: &str| -> Option<Vec<ToolCall>> {
+        let mut calls = Vec::new();
+        loop {
+            s = s.trim_start();
+            if s.is_empty() {
+                return (!calls.is_empty()).then_some(calls);
+            }
+            let (body, close) = (family.wrappers().iter())
+                .find_map(|(open, close)| Some((s.strip_prefix(open)?.trim_start(), *close)))?;
+            let (call, after) = match body.strip_prefix("<function=") {
+                Some(xml) => xml_call(xml).ok()?,
+                None => {
+                    let (value, after) = first_json(body).ok()?;
+                    (to_call(value).ok()?, after)
+                }
+            };
+            calls.push(call);
+            s = after.trim_start().strip_prefix(close)?;
+        }
+    };
+    line_starts(text).find_map(|at| {
+        let line = &text[at..];
+        let starts = line.trim_start_matches([' ', '\t']);
+        (family.wrappers().iter())
+            .any(|(open, _)| starts.starts_with(open))
+            .then(|| wrapped(starts).map(|calls| (at, calls)))
+            .flatten()
+    })
+}
+
 /// The byte where each line of `text` starts, where a bare call may begin.
 pub fn line_starts(text: &str) -> impl Iterator<Item = usize> + '_ {
     std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1))
@@ -888,6 +929,50 @@ mod tests {
         // No parameters, and cut off after </function> (as an unclosed JSON call still reads).
         let p = qwen("<tool_call>\n<function=now>\n</function>");
         assert_eq!((p.call.unwrap().args, p.error), (json!({}), None));
+    }
+
+    #[test]
+    fn terminal_calls_read_only_whole_calls_that_end_the_text() {
+        let calls = |text: &str| terminal_calls(Family::Qwen3, text);
+        let names = |text: &str| {
+            let (at, calls) = calls(text).unwrap();
+            (at, calls.into_iter().map(|c| c.name).collect::<Vec<_>>())
+        };
+        let json = |name: &str| {
+            format!("<tool_call>\n{{\"name\": \"{name}\", \"arguments\": {{}}}}\n</tool_call>")
+        };
+        // After words, on their own line; an XML body too.
+        assert_eq!(
+            names(&format!("Let me look.\n{XML}\n")),
+            (13, vec!["get_weather".into()])
+        );
+        // Consecutive calls are all read, in order.
+        let two = format!("Two.\n{}\n{}", json("a"), json("b"));
+        assert_eq!(names(&two), (5, vec!["a".into(), "b".into()]));
+        // An opener inside a string argument, at a line's start, stays part of its call.
+        let literal = "<tool_call>\n<function=note>\n<parameter=text>\nx\n<tool_call>\n{}\n</tool_call>\n</parameter>\n</function>\n</tool_call>";
+        let (at, found) = calls(literal).unwrap();
+        assert_eq!(
+            (at, found[0].args["text"].as_str()),
+            (0, Some("x\n<tool_call>\n{}\n</tool_call>"))
+        );
+        // A call the text goes on past was being considered; trailing text inside a wrapper,
+        // a call after words on the same line, a broken call and no call are none.
+        assert_eq!(calls(&format!("{}\nOr maybe not.", json("a"))), None);
+        let trailing = "<tool_call>\n{\"name\": \"a\", \"arguments\": {}} and then\n</tool_call>";
+        assert_eq!(calls(trailing), None);
+        let xml_trailing = "<tool_call>\n<function=a>\n</function>\nmore\n</tool_call>";
+        assert_eq!(calls(xml_trailing), None);
+        assert_eq!(calls(&format!("Let me look. {}", json("a"))), None);
+        assert_eq!(
+            calls("<tool_call>\n{\"name\": \"a\", \"arguments\": {\"x\"</tool_call>"),
+            None
+        );
+        assert_eq!(calls("Just words."), None);
+        // A considered call, then words, then the call made: the made one only.
+        let both = format!("{}\nNo, this one.\n{}", json("a"), json("b"));
+        assert_eq!(names(&both).1, vec!["b".to_owned()]);
+        assert_eq!(terminal_calls(Family::Llama3, &json("a")), None);
     }
 
     #[test]

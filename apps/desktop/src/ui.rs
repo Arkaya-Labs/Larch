@@ -5865,9 +5865,8 @@ impl Ecl {
         let message = item
             .and_then(|i| self.threads.get(self.open.as_ref()?)?.items.get(i))
             .and_then(|it| match it {
-                Item::User { text, .. }
-                | Item::Text { text, .. }
-                | Item::Reasoning { text, .. } => Some(text.clone()),
+                Item::User { text, .. } | Item::Text { text, .. } => Some(text.clone()),
+                Item::Reasoning { text, .. } => Some(logic::reasoning_words(text).to_owned()),
                 _ => None,
             });
         // Each row copies its text; a row with none is greyed.
@@ -6309,9 +6308,10 @@ impl Ecl {
                                     .text_color(th.ink3)
                                     // A call the model made inside its thinking runs as a
                                     // tool step; its markup is no reasoning to read.
-                                    .child(
-                                        self.sel.styled((i, 0, 0), logic::reply_words(text.trim())),
-                                    ),
+                                    .child(self.sel.styled(
+                                        (i, 0, 0),
+                                        logic::reasoning_words(text).to_owned(),
+                                    )),
                             )
                         })
                 }
