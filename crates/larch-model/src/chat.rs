@@ -105,7 +105,8 @@ pub struct ChatTemplate {
     /// `date_string` for templates that print today's date (Llama 3.x), `%d %b %Y`.
     pub date: String,
     /// The template sets its thinking by `reasoning_effort` and never reads `enable_thinking`
-    /// (Inkling 2: no effort given is 0.9), so thinking off is `reasoning_effort` "none" there.
+    /// (Inkling 2: no effort given is 0.9), so thinking off is `reasoning_effort` "none" there;
+    /// set only when a probe render takes "none" and changes ([`ChatTemplate::new`]).
     effort: bool,
 }
 
@@ -176,8 +177,7 @@ impl ChatTemplate {
         let days = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() / 86_400);
-        let effort = src.contains("reasoning_effort") && !src.contains("enable_thinking");
-        Ok(ChatTemplate {
+        let mut template = ChatTemplate {
             env,
             bos: text(tok.bos()),
             eos: text(tok.eos()),
@@ -187,8 +187,23 @@ impl ChatTemplate {
             // ponytail: UTC date; llama.cpp uses local time, so renders differ between local and UTC
             // midnight. Upgrade: take the date from the caller when bench's prompt-hash check trips.
             date: date_string(days as i64),
-            effort,
-        })
+            effort: false,
+        };
+        // A template that reads an effort and not `enable_thinking` turns thinking off by effort
+        // "none", if it takes that: one probe render, as llama-server probes a template's effort
+        // levels (a template may raise on a level it does not know), and only when the render
+        // changes, so a template that ignores it renders as before.
+        if src.contains("reasoning_effort") && !src.contains("enable_thinking") {
+            let probe = [Message {
+                role: "user".into(),
+                content: "Hi".into(),
+            }];
+            let on = template.render_at(&probe, true, None);
+            template.effort = true;
+            let off = template.render_at(&probe, true, Some(false));
+            template.effort = matches!((on, off), (Ok(on), Ok(off)) if on != off);
+        }
+        Ok(template)
     }
 
     /// The prompt for `messages`, ending with the assistant header when `add_generation_prompt`. A
@@ -197,6 +212,16 @@ impl ChatTemplate {
         &self,
         messages: &[Message],
         add_generation_prompt: bool,
+    ) -> Result<String, Error> {
+        self.render_at(messages, add_generation_prompt, None)
+    }
+
+    /// [`render`](Self::render) with the template's thinking at `thinking`.
+    fn render_at(
+        &self,
+        messages: &[Message],
+        add_generation_prompt: bool,
+        thinking: Option<bool>,
     ) -> Result<String, Error> {
         let messages = messages
             .iter()
@@ -207,7 +232,7 @@ impl ChatTemplate {
                 tool_calls: None,
             })
             .collect();
-        self.apply(messages, Vec::new(), add_generation_prompt, None)
+        self.apply(messages, Vec::new(), add_generation_prompt, thinking)
     }
 
     /// [`render`](Self::render) with tool calls and results in `messages` and `tools`, each an OpenAI
