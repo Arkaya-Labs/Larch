@@ -2206,6 +2206,14 @@ impl Transformer {
         };
         // Qwen 4's row views of a planes matrix are checked to fall on tiles where the loader splits them.
         let views = cfg.arch == Arch::Qwen4;
+        // Its fused `attn_qkv_gate` splits at the conv channels (qkv, then z: `qwen35::Gdn::load`),
+        // and `split` below refuses a view of a planes matrix off a tile: it converts only where
+        // that row is on one, and loads native elsewhere.
+        let split_at = qwen35::Hybrid::from_gguf(&g, &cfg)?.map(|h| h.channels().unsigned_abs());
+        let views_on_tiles = |name: &str| {
+            !name.ends_with(".attn_qkv_gate.weight")
+                || split_at.is_some_and(|row| planes::views_on_tiles(&[row]))
+        };
         let dense_spans = |dense: bool| -> Vec<planes::Span> {
             (g.tensors.iter())
                 .filter(|t| t.offset + t.bytes <= end.saturating_sub(g.data_offset))
@@ -2216,12 +2224,13 @@ impl Transformer {
                         .then(|| planes::span(name, native, dims, off, bytes))
                         .flatten())
                     .or_else(|| {
+                        let views = views && views_on_tiles(name);
                         dense.then(|| planes::dense_span(name, native, dims, off, bytes, views))?
                     })
                 })
                 .collect()
         };
-        let planes_spans: Vec<planes::Span> = match want_experts {
+        let mut planes_spans: Vec<planes::Span> = match want_experts {
             // Dense planes alone (Qwen 4 under LARCH_METAL_DENSE_PLANES=1): its experts may be in the SSD store or
             // expert tables, which the dense projections never are, and a host embedding stays in the file map
             // as a mapped load's does (`rows_map` below); host layers or a mixed layer keep the load native, as
@@ -2322,7 +2331,6 @@ impl Transformer {
             _ => None,
         };
         let file_mapped = mapped.is_some();
-        let expert_planes = !planes_spans.is_empty();
         let base = if file_mapped { g.data_offset } else { 0 };
         // What the weights buffer leaves out, by data-section offset: the host experts and, on an
         // upload, the side-only floats (the side buffer reads them from the file), a host
@@ -2347,6 +2355,11 @@ impl Transformer {
         if let Some(w) = gone.windows(2).find(|w| w[0].0 + w[0].1 > w[1].0) {
             return Err(LoadError::BadGguf(code::TENSOR, g.data_offset + w[1].0));
         }
+        // A planes load uploads, without what is gone: a weight the bytes gone before it leave off
+        // Metal's 16-byte alignment (Qwen 4's Q8_0 n-gram table need not be whole 16 bytes) loads
+        // native, as one the planes kernels refuse would fail its first step.
+        planes::keep_placed(&mut planes_spans, &gone);
+        let expert_planes = !planes_spans.is_empty();
         // A tensor's offset in its buffer: a host expert's among the host experts, the host
         // embedding's at the start of its table, any other's in the data section without what is
         // gone. Any other tensor that meets gone bytes (an alias at its start, or inside it, or a

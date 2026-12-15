@@ -151,6 +151,25 @@ pub fn converts_dense(name: &str, dtype: DType, dims: &[u64], views: bool) -> bo
         && n.is_multiple_of(TILE_ROWS)
 }
 
+/// Whether row views of a planes matrix that start at `starts` (each ending where the next starts, or
+/// at the matrix's end, whole tiles by [`converts_dense`]) fall on its tiles, as the loader takes them.
+pub fn views_on_tiles(starts: &[u64]) -> bool {
+    starts.iter().all(|s| s.is_multiple_of(TILE_ROWS))
+}
+
+/// Keeps the spans an upload without the data-section bytes `gone` (sorted `(offset, bytes)` runs)
+/// places where Metal's planes kernels read them: 16-byte aligned, for their uint4 loads (backend.mm
+/// `pl_dense_takes` and `moe_planes` refuse a planes weight off it at its first step). A tensor the
+/// bytes gone before it leave off that, or that gone bytes run into, loads native instead.
+pub fn keep_placed(spans: &mut Vec<Span>, gone: &[(u64, u64)]) {
+    spans.retain(|p| {
+        let before: u64 = gone.iter().take_while(|r| r.0 < p.off).map(|r| r.1).sum();
+        p.off
+            .checked_sub(before)
+            .is_some_and(|at| at.is_multiple_of(16))
+    });
+}
+
 /// Whether LARCH_METAL_DENSE_PLANES_FORMATS (a comma list of q3_k, q4_k, q5_k, q6_k, q8_0; unset: all) lets
 /// [`converts_dense`] rewrite a dense matrix of `dtype`. On m18's 1-row decode (13 Dec, M5) the planes column tile
 /// read Q6_K matrices much faster than the native kernel and Q8_0 about even, so a load may keep Q8_0 native.
@@ -369,6 +388,39 @@ mod tests {
         assert!(!takes(DType::Q4K, 2048, 96)); // n not whole 64-row tiles
         assert!(!takes(DType::Q4K, 2048, 0));
         assert!(!takes(DType::F16, 2048, 512)); // no planes format
+    }
+
+    /// A fused matrix converts only where its row views fall on tiles: Qwen 4's 8,192 + 4,096 rows
+    /// do, 128 rows split 96 + 32 do not (the loader refuses such views of a planes matrix).
+    #[test]
+    fn a_fused_matrix_converts_where_its_views_fall_on_tiles() {
+        assert!(views_on_tiles(&[8192]));
+        assert!(views_on_tiles(&[0, 64, 128]));
+        assert!(!views_on_tiles(&[96]));
+        assert!(!views_on_tiles(&[64, 100]));
+    }
+
+    /// A planes weight the upload's gone bytes before it leave off 16-byte alignment loads native (a
+    /// Q8_0 table of 3 34-byte blocks leaves the next 6 bytes off, 10 more bytes put the next back on
+    /// 16), and so does one that gone bytes run into (a crafted file; the load then refuses it).
+    #[test]
+    fn a_planes_weight_off_alignment_after_the_gone_bytes_loads_native() {
+        let span = |off| Span {
+            off,
+            bytes: 64,
+            tile: 64,
+            native: DType::Q8_0,
+            k: 256,
+        };
+        let mut spans = vec![span(256), span(1024), span(2048)];
+        keep_placed(&mut spans, &[(0, 34 * 3), (512, 10)]);
+        assert_eq!(spans, [span(1024), span(2048)]);
+        let mut aligned = vec![span(1024), span(4096)];
+        keep_placed(&mut aligned, &[(0, 16 * 34)]);
+        assert_eq!(aligned, [span(1024), span(4096)]);
+        let mut inside = vec![span(32)];
+        keep_placed(&mut inside, &[(0, 16), (16, 64)]);
+        assert_eq!(inside, []);
     }
 
     #[test]
