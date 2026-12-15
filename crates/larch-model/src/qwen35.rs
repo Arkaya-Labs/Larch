@@ -1932,9 +1932,12 @@ impl Transformer {
             return Err(KError::InvalidArg);
         }
         // A late-folding check step runs the folds of the sequences it checks again itself; a step
-        // with row snapshots and no check takes none (late_route) and routes unfolded.
+        // with row snapshots and no check takes none (late_route) and routes unfolded. Only its
+        // checks' part takes them: a prompt chunk's part reads no pending row, so the fold of a
+        // sequence whose next turn is a chunk here (its last check kept rows) runs before the step,
+        // as it would before a step of its own.
         let pending = match late {
-            true => self.late_route(s, &slots, rows)?,
+            true => self.late_route(s, &slots[..seqs], rows)?,
             false => Vec::new(),
         };
         let Some(st) = &mut self.states else {
@@ -1990,11 +1993,12 @@ impl Transformer {
         Ok(())
     }
 
-    /// A late-folding load's queued folds before a routed step of `slots` (`rows` rows): those of
-    /// the sequences it checks again, which its Gated DeltaNet layers run first
-    /// ([`Transformer::fold_route`]); the others run now, before the step writes the record. A step
-    /// that cannot take any (none of its checks has more than one row, it has more rows than a
-    /// record's half, or it is captured) runs them all now.
+    /// A late-folding load's queued folds before a routed step of `rows` rows whose checks' part
+    /// holds `slots` (a prompt chunk's sequence is not among them): those of the sequences it
+    /// checks again, which its Gated DeltaNet layers run first ([`Transformer::fold_route`]); the
+    /// others run now, before the step writes the record. A step that cannot take any (none of its
+    /// checks has more than one row, it has more rows than a record's half, or it is captured) runs
+    /// them all now.
     fn late_route(&self, s: &Stream, slots: &[i32], rows: i64) -> Result<Vec<Fold>, KError> {
         let st = self.states.as_ref().ok_or(KError::Unsupported)?;
         self.replay_rows(s, st.queued.take())?;

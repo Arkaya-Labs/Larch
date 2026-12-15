@@ -2318,6 +2318,61 @@ fn a_mixed_step_matches_its_checks_then_its_prompt() {
     std::fs::remove_file(&path).unwrap();
 }
 
+/// A sequence whose last check left a late fold, its next turn a prompt chunk in the very next
+/// check step (beside another sequence's check), runs that fold before the step, as before a step
+/// of its own: the step's checks' part takes only its checks' folds. Its logits at every row and
+/// every slot's state bytes match the chunk's rows one decode step each after the check step, bit
+/// for bit. With the chunk's fold routed into the checks' part, the CPU's fold refused the step
+/// (InvalidArg); Metal's, which clamps a count past its rows, would fold fewer rows.
+#[test]
+fn a_prompt_chunk_after_its_own_check_runs_its_fold_first() {
+    let path = model_file(Arch::Qwen35Moe, "chunk-after-check");
+    let dev = Device::open(CPU).unwrap();
+    let (pa, pb) = (tokens(10, 81), tokens(7, 82));
+    let (ga, gb, next) = (tokens(8, 83), tokens(5, 84), tokens(12, 85));
+    let [split, mixed] = [false, true].map(|mixed| {
+        let mut run = mixed_run(&path, &dev);
+        run.sequence(0, &pa, 10);
+        run.sequence(1, &pb, 7);
+        // A and B check; B keeps 3 of its 5 rows, its fold queued.
+        run.model.begin_check(&run.s, 0, 4).unwrap();
+        run.model.begin_check(&run.s, 1, 5).unwrap();
+        run.check = true;
+        let mut logits = run.step(&[Part::prefill(0, 10, &ga[..4]), Part::prefill(1, 7, &gb)]);
+        run.check = false;
+        run.model.end_check(&run.s, 0, 2).unwrap();
+        run.model.end_check(&run.s, 1, 3).unwrap();
+        run.model.settle_checks(&run.s).unwrap();
+        // A checks again; B's next turn reads its prompt, in the same step or after it.
+        run.model.begin_check(&run.s, 0, 4).unwrap();
+        run.check = true;
+        let mut parts = vec![Part::prefill(0, 12, &ga[4..])];
+        if mixed {
+            parts.push(Part::prefill(1, 10, &next));
+            run.prompts = 1;
+        }
+        logits.extend(run.step(&parts));
+        (run.check, run.prompts) = (false, 0);
+        run.model.end_check(&run.s, 0, 3).unwrap();
+        run.model.settle_checks(&run.s).unwrap();
+        if !mixed {
+            for (t, &tok) in next.iter().enumerate() {
+                logits.extend(run.step(&[Part::decode(1, 10 + t as i32, tok)]));
+            }
+        }
+        logits.extend(run.step(&[Part::decode(0, 15, pa[0]), Part::decode(1, 22, pb[0])]));
+        let states: Vec<Vec<u8>> = (0..5)
+            .map(|slot| run.model.state_bytes(&run.s, slot).unwrap())
+            .collect();
+        (logits, states)
+    });
+    std::fs::remove_file(&path).unwrap();
+    same(&split.0, &mixed.0, "a chunk after its own check");
+    for (slot, (x, y)) in split.1.iter().zip(&mixed.1).enumerate() {
+        assert!(x == y, "slot {slot}'s state differs");
+    }
+}
+
 /// How far a device's logits for some rows sit from a reference's, per part of a step's rows: each row's largest
 /// difference over its reference's largest |logit| (`rel`), and whether its top token is the reference's.
 #[derive(Default)]
