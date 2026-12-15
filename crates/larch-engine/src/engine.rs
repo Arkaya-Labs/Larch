@@ -1065,7 +1065,29 @@ impl Default for KvStages {
     }
 }
 
+impl KvStages {
+    /// Takes the stages the writing threads gave back: [`KV_STAGES_KEPT`] stay free for later
+    /// spills, the rest leave link memory. Every turn, idle or not, so no stage outlives its
+    /// write by more than a turn once spills stop.
+    fn take_back(&mut self) {
+        while let Ok(stage) = self.back.1.try_recv() {
+            if self.free.len() < KV_STAGES_KEPT {
+                self.free.push(stage);
+            }
+        }
+    }
+
+    /// Frees every stage given back, the kept ones too, so a reload's fit counts their memory
+    /// free; a write still running hands its stage back after.
+    fn release(&mut self) {
+        self.free.clear();
+        while self.back.1.try_recv().is_ok() {}
+    }
+}
+
 /// Link buffers [`KvStages`] keeps free between spills.
+// ponytail: two of any size, as large as the spills they served; a byte ceiling on those kept and
+// in flight once a spill's size shows in memory pressure.
 const KV_STAGES_KEPT: usize = 2;
 
 /// LARCH_KV_SPILL_ASYNC=0: a parked sequence's KV leaves the pool for its file on the engine
@@ -3891,6 +3913,7 @@ impl Engine {
         {
             self.settle_pages()?;
             self.finish_saves()?;
+            self.kv_stages.take_back();
             self.sh.watch.idle();
             phase_mark("idle");
             let message = self
@@ -4853,6 +4876,8 @@ impl Engine {
     /// blocks that may be ones just freed; before anything else writes a block. Only a device error
     /// fails: a file that cannot be read back sends its sequence to read its history again.
     fn move_kv(&mut self, mut plan: Option<&mut crate::sched::StepPlan>) -> Result<(), KError> {
+        // Stages the writing threads gave back, for this step's spills; with none, freed.
+        self.kv_stages.take_back();
         let paging = self.sched.pages.as_ref().is_some_and(|p| p.dirty);
         if self.sched.kv_out.is_empty() && self.sched.kv_in.is_empty() && !paging {
             return Ok(());
@@ -4861,12 +4886,6 @@ impl Engine {
         let (layers, block) = kv_layout(loaded.model.config(), loaded.kv_dtype);
         let shape = (self.sched.blocks.total() as u64, layers, block);
         let diag = std::env::var("LARCH_PREFIX_DIAGNOSTICS").is_ok_and(|v| v == "1");
-        // Stages the writing threads gave back, for this step's spills.
-        while let Ok(stage) = self.kv_stages.back.1.try_recv() {
-            if self.kv_stages.free.len() < KV_STAGES_KEPT {
-                self.kv_stages.free.push(stage);
-            }
-        }
         let mut out = std::mem::take(&mut self.sched.kv_out);
         let mut staged = Vec::new();
         if kv_spill_async() && !out.is_empty() {
@@ -5474,6 +5493,7 @@ impl Engine {
             self.sched.drafter = Box::<SuffixDrafter>::default();
             self.sh.adapter_version.store(0, Ordering::Release);
             drop(self.loaded.take());
+            self.kv_stages.release();
             if self.failed() {
                 // Teardown may outlive the watchdog. Unused captures can own failed resources.
                 std::mem::forget(load);
@@ -17006,6 +17026,34 @@ mod tests {
                     }
                 }
             }
+        }
+
+        /// The link memory of spill stages the writing threads gave back: at the next turn, idle
+        /// or a step that spills nothing, all but [`KV_STAGES_KEPT`] leave it, and a reload frees
+        /// those too before its fit.
+        #[test]
+        fn spill_stages_given_back_leave_link_memory() {
+            let (mut e, h) = engine(Arch::Llama, 0, Box::new(PromptLookup), 0, false);
+            let give_back = |e: &Engine, n: usize| {
+                for _ in 0..n {
+                    let stage = larch_kernels::Buffer::alloc_link(e.s.device(), 4096).unwrap();
+                    e.kv_stages.back.0.send(stage).unwrap();
+                }
+            };
+            let returned = |e: &Engine| e.kv_stages.back.1.try_iter().count();
+            let kept = crate::engine::KV_STAGES_KEPT;
+            give_back(&e, 4);
+            assert!(e.sched.is_idle());
+            assert!(e.turn().unwrap());
+            assert_eq!((returned(&e), e.kv_stages.free.len()), (0, kept));
+            give_back(&e, 3);
+            drive(&mut e, &[h.submit(Request::new(vec![1, 2, 3], 4)).unwrap()]);
+            assert_eq!((returned(&e), e.kv_stages.free.len()), (0, kept));
+            give_back(&e, 1);
+            std::fs::write(&e.opts.model, tiny::gguf(Arch::Llama, 3)).unwrap();
+            plain_reload(&mut e);
+            std::fs::remove_file(&e.opts.model).unwrap();
+            assert_eq!((returned(&e), e.kv_stages.free.len()), (0, 0));
         }
 
         /// A tree fallback mid-run (a model that refuses a tree clears `sched.trees`): requests
