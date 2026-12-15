@@ -4546,11 +4546,10 @@ impl Ecl {
         // The same figures as Home's This computer card: weights in green, chats in gold.
         let total = self.gpu_bytes().filter(|t| *t > 0);
         let last = self.last.as_ref();
-        let weights = last.map_or(0, |s| s.weights_bytes);
         let chats = last.map_or(0, |s| s.kv_total_bytes);
-        let used = last
-            .and_then(|s| s.gpu_used_bytes)
-            .unwrap_or(weights + chats);
+        let measured = last.and_then(|s| s.gpu_used_bytes);
+        let weights = logic::resident_weights(last.map_or(0, |s| s.weights_bytes), chats, measured);
+        let used = measured.unwrap_or(weights + chats);
         let speed = last
             .filter(|s| s.tok_s > 0.)
             .map(|s| format!("{:.0} tok/s", s.tok_s));
@@ -5539,9 +5538,10 @@ impl Ecl {
         };
         let total = self.gpu_bytes();
         let s = self.last.as_ref();
-        let weights = s.map_or(0, |s| s.weights_bytes);
         let chats = s.map_or(0, |s| s.kv_total_bytes);
-        let used = s.and_then(|s| s.gpu_used_bytes).unwrap_or(weights + chats);
+        let measured = s.and_then(|s| s.gpu_used_bytes);
+        let weights = logic::resident_weights(s.map_or(0, |s| s.weights_bytes), chats, measured);
+        let used = measured.unwrap_or(weights + chats);
         card(th)
             .child(eyebrow(th, "This computer"))
             .child(serif(title, 27.).text_color(color))
