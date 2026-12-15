@@ -2553,7 +2553,7 @@ fn read_step(
                 ..
             } => {
                 let open = stream.open_block();
-                let parsed = run::read(family, &text, open.as_deref());
+                let parsed = run::read(family, &text, open.as_deref(), finish == Finish::Eos);
                 return Ok(Step {
                     cut: (finish == Finish::Length).then(|| cut(&text, &parsed, open.is_some())),
                     parsed,
@@ -5853,7 +5853,7 @@ mod tests {
         // A reply that ended inside its think block was cut there, also when the block's calls
         // were read and the parser holds no error.
         let call = format!("<tool_call>{read}</tool_call>");
-        let parsed = crate::run::read(Some(Family::Qwen3), "", Some(&call));
+        let parsed = crate::run::read(Some(Family::Qwen3), "", Some(&call), true);
         assert_eq!((parsed.call.is_some(), parsed.error.clone()), (true, None));
         assert_eq!(cut("", &parsed, true), Cut::Think);
     }

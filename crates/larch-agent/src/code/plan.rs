@@ -380,7 +380,7 @@ mod tests {
             assert!(matches(&ok), "{ok}");
             assert!(!matches(&said("", r#"[{"path": "a.js"}]"#)), "xml {xml}");
             assert!(!matches("I will write three files."));
-            let reply = run::read(Some(Family::Qwen3), &ok, None);
+            let reply = run::read(Some(Family::Qwen3), &ok, None, true);
             let Checked::Call(call, ..) = run::check(&reply, &registry, &[NAME]) else {
                 panic!("no valid call: {ok}");
             };

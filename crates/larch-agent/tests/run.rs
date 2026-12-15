@@ -991,6 +991,33 @@ fn a_call_that_ends_an_unclosed_think_block_runs() {
     );
 }
 
+/// A block the token cap cut right after a whole call was still being written: the call may have
+/// been a draft, so it does not run, and the step is retried as out of space.
+#[test]
+fn a_call_a_block_was_cut_after_at_the_cap_does_not_run() {
+    let fake = Fake::new(32768);
+    // No budget: the step's cap is the room of the largest call, 1,024 tokens.
+    config(&fake, "tool_grammar = false\nthinking_budget = 0\n");
+    fs::write(fake.files().join("a.txt"), "a\n").unwrap();
+    let opts = AgentOptions {
+        arch: "qwen3".into(),
+        ..fake.opts()
+    };
+    let mut agent = Agent::new(&fake.larch, opts).unwrap();
+    let call = r#"Maybe I could read it:
+<tool_call>{"name": "read_file", "arguments": {"path": "a.txt"}}</tool_call>"#;
+    let call = fake.tokenizer.encode(call, false);
+    let mut ids = vec![fake.token("<think>")];
+    ids.extend(vec![fake.token("x"); 1024 - 1 - call.len()]);
+    ids.extend(call);
+    fake.say_tokens(&ids);
+    fake.say("It holds a.");
+    let got = events(agent.turn("read a.txt").unwrap());
+    assert!(!names(&got).contains(&"call"), "{got:?}");
+    assert_eq!(text(&got), "It holds a.", "{got:?}");
+    assert_eq!(fake.unsaid(), 0);
+}
+
 /// Only the block the reply ended in is read for a call: a call that ends a block that closed
 /// was considered, even when an empty block follows it to the reply's end.
 #[test]
