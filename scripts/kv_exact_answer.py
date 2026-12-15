@@ -9,8 +9,9 @@ alone, so two servers (one per KV format) get the same requests.
 
   python3 scripts/kv_exact_answer.py --url http://127.0.0.1:8080 --tokens 8000 --out f16-8k.json
 
-Start the server with LARCH_KV_DTYPE=q8_0 for the q8_0 arm. Prints a summary line and writes every
-question's result to --out.
+Start each arm's server with LARCH_KV_DTYPE set, f16 or q8_0: unset, `larch serve` on a Mac takes
+q8_0 pages, so an f16 arm needs LARCH_KV_DTYPE=f16. Prints a summary line and writes every question's
+result to --out.
 """
 
 import argparse
