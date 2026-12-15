@@ -3886,17 +3886,15 @@ fn main_quant<'a>(tensors: impl IntoIterator<Item = &'a TensorInfo>) -> String {
 
 /// The name shown in the model picker and in messages about the model.
 fn model_display_name(g: &Gguf, path: &Path) -> String {
-    g.get("general.name")
-        .and_then(Value::as_str)
-        .map_or_else(
-            || {
-                path.file_stem()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned()
-            },
-            str::to_owned,
-        )
+    g.get("general.name").and_then(Value::as_str).map_or_else(
+        || {
+            path.file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        },
+        str::to_owned,
+    )
 }
 
 /// Qwen 4 has no image projector in Larch. Revisit this once its image encoder and model path
