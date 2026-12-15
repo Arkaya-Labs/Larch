@@ -4664,13 +4664,33 @@ impl Scheduler {
     /// M5: 13,123 refused rows, 4,252 plain decode steps against 1,321 checks, 4,004 of them after
     /// a draft pass whose guesses then went unchecked). Spilled KV loads back on its next turn,
     /// as a start's reclaim leaves it.
+    ///
+    /// Conversations whose next turn waits go last, the turn furthest back in the queue first: in
+    /// a closed loop each conversation queues its next turn as its answer ends, so eviction order
+    /// alone ([`Self::next_evicted`]) moved to disk the KV of the turn that started next, which
+    /// then waited for the write and read the file back.
     fn room_for_guesses(&mut self, want: usize) -> bool {
         let excluded = HashSet::new();
+        // Each session's place in the queue, its first waiting turn's.
+        let mut queued: HashMap<u64, usize> = HashMap::new();
+        for (at, id) in self.waiting.iter().enumerate() {
+            let session = self.reqs[id].session;
+            if session != 0 {
+                queued.entry(session).or_insert(at);
+            }
+        }
         while self.blocks.free.len() < want {
             if self.prefix.evict(&mut self.blocks, &excluded) {
                 continue;
             }
-            match self.next_evicted(|p| !p.blocks.is_empty()) {
+            let next = (self.parked.iter())
+                .filter(|(_, p)| !p.blocks.is_empty())
+                .min_by_key(|&(&session, p)| {
+                    let waits = queued.get(&session).map(|&at| std::cmp::Reverse(at));
+                    (waits, p.awaits_tools, p.last_used, session)
+                })
+                .map(|(&session, _)| session);
+            match next {
                 Some(session) if self.spill_kv(session) => {}
                 _ => return false,
             }
@@ -10044,6 +10064,63 @@ mod tests {
         assert_eq!(s.tot.unguessed[Unguessed::Blocks as usize], 0);
         assert!(checked > 0, "{:?}", s.tot.unguessed);
         assert!(s.parked[&7].kv.is_some(), "the parked KV moved to disk");
+    }
+
+    /// The KV a check's guesses move to disk comes first from parked conversations with no turn
+    /// waiting, then from those whose next turn waits, the one furthest back in the queue first: a
+    /// check does not move to disk the history of the turn that starts next.
+    #[test]
+    fn guesses_spill_the_kv_whose_turn_waits_longest() {
+        // Which of sessions 7 and 8 (7 parked first) a check moved to disk, with `queued` turns
+        // waiting in that order behind the running request.
+        let spilled = |queued: &[u64]| {
+            let mut s = Scheduler::new(29);
+            (s.guess_max, s.drafter) = (4, Box::new(GuessOne));
+            s.costs = Costs::fixed(|_, _| 1.0);
+            s.checkable = Some(true);
+            (s.kv_block_bytes, s.kv_spill_bytes) = (64, 64 * 64);
+            let limits = lim(Policy::DecodeFirst, 1, 512, 1.0);
+            let (mut t, mut held) = (0, Vec::new());
+            // Two conversations park 13 blocks each.
+            for (id, session) in [(2, 7), (3, 8)] {
+                let (r, rx, _) = req(id, vec![20 + session as u32; 200], 1, session);
+                held.push(rx);
+                s.admit(r);
+                run_all(&mut s, &limits, &[90], &mut t);
+            }
+            assert_eq!(s.parked_blocks(), 26);
+            // Request 1 (the one GuessOne drafts for) takes the one seat; the queued turns wait.
+            let (r, rx, _) = req(1, vec![9; 31], 64, 0);
+            held.push(rx);
+            s.admit(r);
+            for (id, &session) in (4..).zip(queued) {
+                let mut prompt = vec![20 + session as u32; 200];
+                prompt.extend([90, 11, 12]);
+                let (r, rx, _) = req(id, prompt, 8, session);
+                held.push(rx);
+                s.admit(r);
+            }
+            for _ in 0..24 {
+                t += 1;
+                let plan = s.schedule(&limits, t);
+                // As the engine's `move_kv`: the spilled KV into a file before the step runs.
+                for (session, blocks) in std::mem::take(&mut s.kv_out) {
+                    let file = tempfile::tempfile().unwrap();
+                    file.set_len((blocks.len() * s.kv_block_bytes) as u64)
+                        .unwrap();
+                    s.kv_spilled(session, Some(file));
+                }
+                s.complete(&plan, [token(1)], t);
+                s.check();
+                assert_eq!(s.n_waiting(), queued.len(), "the queued turns wait");
+            }
+            assert_eq!(s.tot.unguessed[Unguessed::Blocks as usize], 0);
+            [7, 8].map(|session| s.parked[&session].kv.is_some())
+        };
+        assert_eq!(spilled(&[]), [true, false], "none waits: the first parked");
+        assert_eq!(spilled(&[7]), [false, true], "7's turn waits");
+        assert_eq!(spilled(&[7, 8]), [false, true], "8's turn waits behind 7's");
+        assert_eq!(spilled(&[8, 7]), [true, false], "7's turn waits behind 8's");
     }
 
     /// A prompt's one-token remainder is a decode row, never a check: a check keeps no prompt
