@@ -5810,19 +5810,22 @@ impl Engine {
         }
     }
 
-    /// A hybrid whose every state slot runs while a request waits grows its state toward
+    /// A hybrid whose every seat's state slot runs while a request waits grows its state toward
     /// `max_batch_seqs` (at most [`hybrid_slots`]) from what is free beside the headroom, the
     /// capture arena and the graph quota not yet captured; the request waits while there is no
-    /// room or the model cannot grow, and the next try is [`GROW_RETRY_STEPS`] later.
+    /// room or the model cannot grow, and the next try is [`GROW_RETRY_STEPS`] later. The cut
+    /// saves' scratch slots seat no chat ([`Loaded::seat_slots`]): the grown state holds them past
+    /// the seats.
     fn grow_seats(&mut self) -> Result<(), KError> {
         let loaded = self.loaded.as_mut().expect("loaded engine");
         let slots = loaded.model.state_slots();
+        let seated = loaded.seat_slots();
         let seats = self.cfg.values[knob_id::MAX_BATCH_SEQS as usize] as u32;
         let want = hybrid_slots(seats, Some(loaded.model.config().arch));
         if slots == 0
-            || slots >= want
+            || seated >= want
             || self.sched.n_waiting() == 0
-            || self.sched.n_running() < slots as usize
+            || self.sched.n_running() < seated as usize
             || self.step < self.grow_at
         {
             return Ok(());
@@ -5849,14 +5852,15 @@ impl Engine {
             + loaded.graph_bytes.saturating_sub(used);
         let room = self.s.device().props()?.vram_free.saturating_sub(kept);
         let mark = |grown| grow_mark([slots, grown, want, fed], [whole, total], room);
-        if slots >= want {
+        if seated >= want {
             mark(slots);
             self.grow_at = self.step + GROW_RETRY_STEPS;
             return Ok(());
         }
         // A model that cannot grow its state (Inkling 2 has no `grow_state`) keeps its slots, as
         // one with no room does: the requests past them wait for a slot, and the step goes on.
-        let grown = match loaded.model.grow_state(&self.s, want, room) {
+        let scratch = loaded.scratch_slots;
+        let grown = match loaded.model.grow_state(&self.s, want + scratch, room) {
             Err(KError::Oom | KError::Unsupported) => slots,
             r => r?,
         };
@@ -13283,6 +13287,44 @@ mod tests {
         for (p, t) in prompts.iter().zip(&together) {
             assert_eq!(&run(std::slice::from_ref(p))[0], t, "prompt {p:?}");
         }
+    }
+
+    /// A hybrid that holds a cut save's scratch slot past its seats (LARCH_CUT_ROOM_PARKED=1)
+    /// grows its state once every seat runs and a request waits, as one without: the scratch slot
+    /// never seats a chat, so the seats gate the grow, and the grown state keeps it past them.
+    #[test]
+    fn a_scratch_slot_leaves_live_seat_growth_on() {
+        let name = format!("larch-scratch-grow-{}.gguf", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, tiny::gguf(Arch::Qwen35, 3)).unwrap();
+        let p = path.clone();
+        let load = Box::new(move |dev: &_, s: &_, rows| {
+            let mut m = Transformer::load(&p, dev, s, rows)?;
+            m.alloc_state(s, 2)?;
+            Ok(Box::new(m) as Box<dyn Model>)
+        });
+        let mut opts = EngineOptions::new(path.clone(), CPU);
+        opts.max_context = 256;
+        opts.knob_overrides = vec![(knob_id::MAX_BATCH_SEQS, 4.0)];
+        let (mut e, h) = Engine::init(opts, load, None).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        // One of the two slots is the cut saves' scratch: one seat.
+        e.loaded.as_mut().unwrap().scratch_slots = 1;
+        assert_eq!(e.limits().max_batch_seqs, 1);
+        let hs: Vec<_> = (0..4u32)
+            .map(|i| h.submit(Request::new(vec![i + 5; 3], 6)).unwrap())
+            .collect();
+        let mut out = vec![Vec::new(); hs.len()];
+        let (mut open, mut together) = (hs.len(), 0);
+        while open > 0 {
+            assert!(e.turn().unwrap());
+            together = together.max(e.sched.n_running());
+            open -= drain(&hs, &mut out);
+        }
+        let l = e.loaded.as_ref().unwrap();
+        assert!(together > 1, "the chats ran one at a time");
+        assert_eq!(l.model.state_slots(), l.seat_slots() + 1);
+        assert!(out.iter().all(|o| o.len() == 6), "{out:?}");
     }
 
     /// Greedy tokens of 6 hybrid requests on `slots` state slots at `max_batch_seqs` `seats`, and
