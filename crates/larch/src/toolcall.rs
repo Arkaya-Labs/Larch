@@ -418,41 +418,52 @@ fn bare_call(text: &str, more: impl Fn(&str) -> bool) -> Option<(&str, Found<'_>
 /// wrappers to the end of `text`, nothing but whole calls, each closed by its own tag, with only
 /// whitespace between them. The byte where that line starts, and the calls in order; `None`
 /// when `text` does not end so, or for a format whose wrappers do not close (only Qwen's do).
-/// The first line that qualifies wins, so an opener written inside an argument stays part of
-/// its call. The agent reads a think block the reply ended in with it (a call the model made
-/// there and stopped), and the app hides that same span from the reasoning it shows.
+/// The openers are read in order, each to its close: one inside a call that closed is part of
+/// that call, and one that never closes (a call cut off, or broken) holds the rest of the text,
+/// so a call quoted in its arguments is never made. The agent reads a think block the model
+/// ended its reply in with it, and the app hides that same span from the reasoning it shows.
 pub fn terminal_calls(family: Family, text: &str) -> Option<(usize, Vec<ToolCall>)> {
     if family != Family::Qwen3 {
         return None;
     }
-    let wrapped = |mut s: &str| -> Option<Vec<ToolCall>> {
-        let mut calls = Vec::new();
-        loop {
-            s = s.trim_start();
-            if s.is_empty() {
-                return (!calls.is_empty()).then_some(calls);
+    // One wrapped call at the start of `s`, and the text after its close tag.
+    let one = |s: &str| -> Option<(ToolCall, usize)> {
+        let (body, close) = (family.wrappers().iter())
+            .find_map(|(open, close)| Some((s.strip_prefix(open)?.trim_start(), *close)))?;
+        let (call, after) = match body.strip_prefix("<function=") {
+            Some(xml) => xml_call(xml).ok()?,
+            None => {
+                let (value, after) = first_json(body).ok()?;
+                (to_call(value).ok()?, after)
             }
-            let (body, close) = (family.wrappers().iter())
-                .find_map(|(open, close)| Some((s.strip_prefix(open)?.trim_start(), *close)))?;
-            let (call, after) = match body.strip_prefix("<function=") {
-                Some(xml) => xml_call(xml).ok()?,
-                None => {
-                    let (value, after) = first_json(body).ok()?;
-                    (to_call(value).ok()?, after)
-                }
-            };
-            calls.push(call);
-            s = after.trim_start().strip_prefix(close)?;
-        }
+        };
+        let rest = after.trim_start().strip_prefix(close)?;
+        Some((call, s.len() - rest.len()))
     };
-    line_starts(text).find_map(|at| {
-        let line = &text[at..];
-        let starts = line.trim_start_matches([' ', '\t']);
-        (family.wrappers().iter())
-            .any(|(open, _)| starts.starts_with(open))
-            .then(|| wrapped(starts).map(|calls| (at, calls)))
-            .flatten()
-    })
+    let mut from = 0;
+    loop {
+        let at = line_starts(&text[from..]).map(|i| from + i).find(|&i| {
+            let line = text[i..].trim_start_matches([' ', '\t']);
+            family
+                .wrappers()
+                .iter()
+                .any(|(open, _)| line.starts_with(open))
+        })?;
+        let start = at + (text[at..].len() - text[at..].trim_start_matches([' ', '\t']).len());
+        let (mut calls, mut end) = (Vec::new(), start);
+        // The calls from this opener on, one after another; words after one end the run.
+        while let Some((call, used)) = one(&text[end..]) {
+            calls.push(call);
+            end += used;
+            end = text.len() - text[end..].trim_start().len();
+        }
+        match (calls.is_empty(), end == text.len()) {
+            (true, _) => return None,
+            (false, true) => return Some((at, calls)),
+            // A call considered, then words: read on after it.
+            (false, false) => from = end,
+        }
+    }
 }
 
 /// The byte where each line of `text` starts, where a bare call may begin.
@@ -973,6 +984,16 @@ mod tests {
         let both = format!("{}\nNo, this one.\n{}", json("a"), json("b"));
         assert_eq!(names(&both).1, vec!["b".to_owned()]);
         assert_eq!(terminal_calls(Family::Llama3, &json("a")), None);
+        // A call cut off whose argument quotes a whole call: the quoted one is never made.
+        let quoting = format!(
+            "<tool_call>\n{{\"name\": \"write_file\", \"arguments\": {{\"text\": \"Example:\n{}",
+            json("read_file")
+        );
+        assert_eq!(calls(&quoting), None);
+        // In the XML body a value ends at its first </parameter>, after </think> as here, so the
+        // outer call reads, with the value up to there; the quoted call is not made on its own.
+        let xml_quoting = "<tool_call>\n<function=write_file>\n<parameter=content>\nExample:\n<tool_call>\n<function=read_file>\n<parameter=path>\na\n</parameter>\n</function>\n</tool_call>";
+        assert_eq!(names(xml_quoting), (0, vec!["write_file".to_owned()]));
     }
 
     #[test]
