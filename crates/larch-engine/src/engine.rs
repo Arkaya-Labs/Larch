@@ -5003,11 +5003,11 @@ impl Engine {
             }
             out = sync;
             // One wait for every staged spill, before the step writes their blocks again.
-            if !staged.is_empty() {
-                if let Err(e) = self.s.sync() {
-                    unlend(&mut self.kv_stages, &staged);
-                    return Err(e);
-                }
+            if !staged.is_empty()
+                && let Err(e) = self.s.sync()
+            {
+                unlend(&mut self.kv_stages, &staged);
+                return Err(e);
             }
             if diag && !staged.is_empty() {
                 let ms = t0.elapsed().as_secs_f64() * 1e3;
