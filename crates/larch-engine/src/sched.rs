@@ -239,9 +239,9 @@ pub(crate) enum StateFile {
     /// Written.
     Done(std::fs::File),
     /// Being written, or read ahead: the file once written, with its bytes once read.
-    Busy(std::thread::JoinHandle<std::io::Result<(std::fs::File, Option<Vec<u8>>)>>),
+    Busy(Job<(std::fs::File, Option<Vec<u8>>)>),
     /// Being read ahead (after its write, where that was still going).
-    Reading(std::thread::JoinHandle<std::io::Result<(std::fs::File, Option<Vec<u8>>)>>),
+    Reading(Job<(std::fs::File, Option<Vec<u8>>)>),
     /// Its read ahead found no thread to run on; reading it back fails.
     Lost,
 }
@@ -250,12 +250,13 @@ impl StateFile {
     /// `bytes` in a new unnamed file in `dir`: written on a thread of its own where
     /// [`state_files_async`], else now (None where it cannot be written). A write that fails on
     /// its thread fails the read back ([`Self::take`]), which drops the state, as a file that
-    /// cannot be read does.
-    fn write(dir: Option<&std::path::Path>, bytes: Vec<u8>) -> Option<Self> {
+    /// cannot be read does. Dropped before its thread ends, the thread joins `orphans`.
+    fn write(dir: Option<&std::path::Path>, bytes: Vec<u8>, orphans: &Orphans) -> Option<Self> {
         if !state_files_async() {
             return to_file(dir, &bytes).map(Self::Done);
         }
         let dir = dir.map(std::path::Path::to_path_buf);
+        let len = bytes.len();
         let job = std::thread::Builder::new()
             .name("larch-state-write".into())
             .spawn(move || {
@@ -265,22 +266,26 @@ impl StateFile {
                 Ok((file, None))
             })
             .ok()?;
-        Some(Self::Busy(job))
+        Some(Self::Busy(Job::new(job, len, orphans)))
     }
 
     /// Reads the bytes back on a thread of its own, after the write where that is still going, for
     /// [`Self::take`]. Unchanged once a read is under way, or where [`state_files_async`] is off.
     /// Where no thread starts, the state is lost: its read back fails, as an unreadable file's.
-    fn prefetch(self) -> Self {
+    /// Dropped before its thread ends, the thread joins `orphans`.
+    fn prefetch(self, orphans: &Orphans) -> Self {
         if !state_files_async() || self.prefetched() {
             return self;
         }
+        let len = match &self {
+            Self::Done(file) => file.metadata().map_or(0, |m| m.len() as usize),
+            Self::Busy(job) | Self::Reading(job) => job.bytes,
+            Self::Lost => 0,
+        };
         let read = move || {
             let (mut file, bytes) = match self {
                 Self::Done(file) => (file, None),
-                Self::Busy(job) | Self::Reading(job) => job
-                    .join()
-                    .map_err(|_| std::io::Error::other("a state file's thread panicked"))??,
+                Self::Busy(job) | Self::Reading(job) => job.join()?,
                 Self::Lost => return Err(std::io::Error::other("a state file was lost")),
             };
             let bytes = match bytes {
@@ -293,7 +298,7 @@ impl StateFile {
             .name("larch-state-read".into())
             .spawn(read)
         {
-            Ok(job) => Self::Reading(job),
+            Ok(job) => Self::Reading(Job::new(job, len, orphans)),
             Err(_) => Self::Lost,
         }
     }
@@ -308,9 +313,7 @@ impl StateFile {
     fn take(self) -> std::io::Result<Vec<u8>> {
         let (mut file, bytes) = match self {
             Self::Done(file) => (file, None),
-            Self::Busy(job) | Self::Reading(job) => job
-                .join()
-                .map_err(|_| std::io::Error::other("a state file's thread panicked"))??,
+            Self::Busy(job) | Self::Reading(job) => job.join()?,
             Self::Lost => return Err(std::io::Error::other("a state file was lost")),
         };
         match bytes {
@@ -394,34 +397,60 @@ pub(crate) struct KvSpill {
     pub(crate) writing: Option<Writing>,
 }
 
-/// Copies to disk whose sequence went while a thread still wrote them, with their bytes: the
-/// thread's own handle keeps the file on disk until it ends, so [`Scheduler::disk_held`] counts
-/// them until then, and a released session's bytes are not given out twice.
-type Orphans = Arc<Mutex<Vec<(std::thread::JoinHandle<std::io::Result<()>>, usize)>>>;
+/// Threads with a file on disk whose owner went while they still ran (a parked sequence's KV
+/// spill, a parked state's or checkpoint's write or read ahead), each a check of whether it ended
+/// and its file's bytes: the thread's own handle keeps the file on disk until it ends, so
+/// [`Scheduler::disk_held`] counts them until then, and a released session's bytes are not given
+/// out twice.
+type Orphans = Arc<Mutex<Vec<(Box<dyn Fn() -> bool + Send>, usize)>>>;
 
-/// A thread writing a parked sequence's KV to its file ([`KvSpill::writing`]), of `bytes` bytes;
-/// dropped before it ends (its sequence went), it joins [`Scheduler::orphans`].
-#[derive(Debug)]
-pub(crate) struct Writing {
-    job: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+/// A thread holding a file of `bytes` bytes on disk; dropped before it ends (its owner went), it
+/// joins [`Scheduler::orphans`].
+pub(crate) struct Job<T: Send + 'static> {
+    handle: Option<std::thread::JoinHandle<std::io::Result<T>>>,
     bytes: usize,
     orphans: Orphans,
 }
 
-impl Writing {
-    /// Waits for the write to end: its result, an error where the thread panicked.
-    fn join(mut self) -> std::io::Result<()> {
-        let job = self.job.take().expect("a write not yet joined");
+/// A thread writing a parked sequence's KV to its file ([`KvSpill::writing`]).
+pub(crate) type Writing = Job<()>;
+
+impl<T: Send + 'static> Job<T> {
+    fn new(
+        handle: std::thread::JoinHandle<std::io::Result<T>>,
+        bytes: usize,
+        orphans: &Orphans,
+    ) -> Self {
+        let orphans = orphans.clone();
+        Self {
+            handle: Some(handle),
+            bytes,
+            orphans,
+        }
+    }
+
+    /// Waits for the thread to end: its result, an error where it panicked.
+    fn join(mut self) -> std::io::Result<T> {
+        let job = self.handle.take().expect("a thread not yet joined");
         job.join()
-            .unwrap_or_else(|_| Err(std::io::Error::other("panicked")))
+            .unwrap_or_else(|_| Err(std::io::Error::other("a file's thread panicked")))
     }
 }
 
-impl Drop for Writing {
+impl<T: Send + 'static> std::fmt::Debug for Job<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Job")
+            .field("handle", &self.handle)
+            .field("bytes", &self.bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T: Send + 'static> Drop for Job<T> {
     fn drop(&mut self) {
-        if let Some(job) = self.job.take().filter(|j| !j.is_finished()) {
+        if let Some(job) = self.handle.take().filter(|j| !j.is_finished()) {
             let mut orphans = self.orphans.lock().unwrap_or_else(|e| e.into_inner());
-            orphans.push((job, self.bytes));
+            orphans.push((Box::new(move || job.is_finished()), self.bytes));
         }
     }
 }
@@ -3000,7 +3029,7 @@ impl Scheduler {
     /// ([`Self::orphans`]); the ended ones are let go.
     fn orphan_bytes(&self) -> usize {
         let mut orphans = self.orphans.lock().unwrap_or_else(|e| e.into_inner());
-        orphans.retain(|(job, _)| !job.is_finished());
+        orphans.retain(|(ended, _)| !ended());
         orphans.iter().map(|o| o.1).sum()
     }
 
@@ -3016,6 +3045,7 @@ impl Scheduler {
             true => StateFile::write(
                 self.kv_spill_dir.as_deref(),
                 Arc::unwrap_or_clone(p.host.take().expect("a state")),
+                &self.orphans,
             ),
             false => to_file(
                 self.kv_spill_dir.as_deref(),
@@ -3081,13 +3111,13 @@ impl Scheduler {
             // A turn that resumes at its checkpoint reads that, not its parked end state.
             let at_cut = lcp < p.n_kv && p.cut.is_some();
             if !at_cut {
-                p.disk = p.disk.take().map(StateFile::prefetch);
+                p.disk = p.disk.take().map(|f| f.prefetch(&self.orphans));
             }
             if at_cut && matches!(p.cut, Some((_, Held::Disk(_)))) {
                 let Some((at, Held::Disk(file))) = p.cut.take() else {
                     unreachable!("matched above")
                 };
-                p.cut = Some((at, Held::Disk(file.prefetch())));
+                p.cut = Some((at, Held::Disk(file.prefetch(&self.orphans))));
             }
         }
     }
@@ -3292,8 +3322,8 @@ impl Scheduler {
         let held = match room {
             true => Some(Held::Ram(state)),
             false if self.disk_held().saturating_add(state.len()) <= self.disk_quota() => {
-                StateFile::write(self.kv_spill_dir.as_deref(), Arc::unwrap_or_clone(state))
-                    .map(Held::Disk)
+                let dir = self.kv_spill_dir.as_deref();
+                StateFile::write(dir, Arc::unwrap_or_clone(state), &self.orphans).map(Held::Disk)
             }
             false => None,
         };
@@ -3317,11 +3347,7 @@ impl Scheduler {
         self.kv_spilled(session, Some(file));
         let bytes = (self.parked.get(&session).and_then(|p| p.kv.as_ref()))
             .map_or(0, |k| k.blocks.saturating_mul(self.kv_block_bytes));
-        let writing = Writing {
-            job: Some(writing),
-            bytes,
-            orphans: self.orphans.clone(),
-        };
+        let writing = Writing::new(writing, bytes, &self.orphans);
         // Where the sequence went (the copy failed it), the write it leaves is an orphan.
         if let Some(k) = (self.parked.get_mut(&session)).and_then(|p| p.kv.as_mut()) {
             k.writing = Some(writing);
@@ -11601,6 +11627,62 @@ mod tests {
         s.check();
     }
 
+    /// A parked state's or checkpoint's file still being written or read ahead when its owner
+    /// goes (a release, an eviction, a cut replaced) keeps its bytes counted until the thread
+    /// ends, as a KV spill's write does: the thread holds the file on disk until then. They used
+    /// to go free with the owner.
+    #[test]
+    fn a_state_file_thread_keeps_its_bytes_until_it_ends() {
+        let limits = lim(Policy::DecodeFirst, 2, 2048, 0.99);
+        let mut s = Scheduler::new(512);
+        let mut t = 0;
+        for c in 1..=2u32 {
+            agent_turn(&mut s, u64::from(10 + c), c, &conversation(c, 382));
+            run_all(&mut s, &limits, &[90], &mut t);
+        }
+        s.state_size = 7;
+        assert_eq!(s.disk_held(), 0);
+        let mut go = Vec::new();
+        let mut held = |s: &Scheduler| {
+            let (send, wait) = std::sync::mpsc::channel::<()>();
+            go.push(send);
+            let job = std::thread::spawn(move || {
+                let _ = wait.recv();
+                Err(std::io::Error::other("never read"))
+            });
+            StateFile::Busy(Job::new(job, 7, &s.orphans))
+        };
+        let file = held(&s);
+        s.parked.get_mut(&1).expect("parked").disk = Some(file);
+        let file = held(&s);
+        s.parked.get_mut(&2).expect("parked").cut = Some((100, Held::Disk(file)));
+        let file = held(&s);
+        s.parked.get_mut(&2).expect("parked").disk = Some(file);
+        assert_eq!(s.disk_held(), 21);
+        s.release_session(1);
+        assert_eq!(
+            s.disk_held(),
+            21,
+            "a released state's write still holds its file"
+        );
+        s.parked.get_mut(&2).expect("parked").cut = Some((200, Held::Ram(Arc::default())));
+        assert_eq!(
+            s.disk_held(),
+            21,
+            "a replaced cut's write still holds its file"
+        );
+        s.drop_parked(2, &mut 0);
+        assert_eq!(
+            s.disk_held(),
+            21,
+            "an evicted state's write still holds its file"
+        );
+        go.into_iter().for_each(|g| g.send(()).unwrap());
+        while s.disk_held() != 0 {
+            std::thread::yield_now();
+        }
+    }
+
     /// A restore queued for the engine still holds its file on disk, so it counts against the
     /// disk budget until the engine reads it back.
     #[test]
@@ -11849,31 +11931,32 @@ mod tests {
         let bytes: Vec<u8> = (0..(3 << 20) + 7)
             .map(|i: u32| (i * 31 % 251) as u8)
             .collect();
-        let plain = StateFile::write(None, bytes.clone()).expect("written");
+        let orphans = Orphans::default();
+        let plain = StateFile::write(None, bytes.clone(), &orphans).expect("written");
         assert_eq!(plain.take().unwrap(), bytes);
-        let ahead = StateFile::write(None, bytes.clone())
+        let ahead = StateFile::write(None, bytes.clone(), &orphans)
             .expect("written")
-            .prefetch();
+            .prefetch(&orphans);
         assert_eq!(ahead.prefetched(), state_files_async());
-        assert_eq!(ahead.prefetch().take().unwrap(), bytes);
+        assert_eq!(ahead.prefetch(&orphans).take().unwrap(), bytes);
         assert!(
-            !StateFile::write(None, bytes.clone())
+            !StateFile::write(None, bytes.clone(), &orphans)
                 .expect("written")
                 .prefetched()
         );
         // A read ahead of a file still being written reads it on its own thread.
-        if let StateFile::Reading(job) = StateFile::write(None, bytes.clone())
+        if let StateFile::Reading(job) = StateFile::write(None, bytes.clone(), &orphans)
             .expect("written")
-            .prefetch()
+            .prefetch(&orphans)
         {
-            assert_eq!(job.join().unwrap().unwrap().1.as_deref(), Some(&bytes[..]));
+            assert_eq!(job.join().unwrap().1.as_deref(), Some(&bytes[..]));
         }
-        let mut done = StateFile::write(None, bytes.clone()).expect("written");
+        let mut done = StateFile::write(None, bytes.clone(), &orphans).expect("written");
         if let StateFile::Busy(job) = done {
-            done = StateFile::Done(job.join().unwrap().unwrap().0);
+            done = StateFile::Done(job.join().unwrap().0);
         }
         assert!(!done.prefetched() || !state_files_async());
-        assert_eq!(done.prefetch().take().unwrap(), bytes);
+        assert_eq!(done.prefetch(&orphans).take().unwrap(), bytes);
         assert!(StateFile::Lost.take().is_err());
     }
 }
