@@ -1746,6 +1746,50 @@ fn a_last_row_snapshot_after_a_rejected_guess_holds_its_state() {
     }
 }
 
+/// A copy of a slot onto itself ([`Transformer::copy_slot`]) takes a slot that lives in a spare (a
+/// check that kept only its first row, checks that do not fold) home and frees the spare, its state
+/// as it was; the sequence then runs on as a run that never guessed. Onto itself again, a slot that
+/// lives home moves nothing.
+#[test]
+fn a_copy_onto_itself_takes_a_spare_home() {
+    for (arch, name) in [
+        (Arch::Qwen35Moe, "q35-self-copy"),
+        (Arch::Qwen4, "q4-self-copy"),
+    ] {
+        let path = model_file(arch, name);
+        let dev = Device::open(CPU).unwrap();
+        let mut run = Run::new(&path, &dev, 3).unfolded();
+        std::fs::remove_file(&path).unwrap();
+        let spares = run.model.check_spares_free().expect("checks take spares");
+        let (p, g, next) = (tokens(10, 91), tokens(3, 92), tokens(4, 93));
+        // Slot 1 runs what slot 0 keeps: the prompt, the guess's first row, then the next rows.
+        run.sequence(1, &p, 10);
+        run.step(&[Part::prefill(1, 10, &g[..1])]);
+        let want = run.step(&[Part::prefill(1, 11, &next)]);
+        run.sequence(0, &p, 10);
+        check(&mut run, 10, &g, 1, &[]);
+        assert_eq!(
+            run.model.check_spares_free(),
+            Some(spares - 1),
+            "{name}: slot 0 in a spare"
+        );
+        let state = run.model.state_bytes(&run.s, 0).unwrap();
+        run.model.copy_slot(&run.s, 0, 0).unwrap();
+        assert_eq!(
+            run.model.check_spares_free(),
+            Some(spares),
+            "{name}: slot 0 home"
+        );
+        assert!(
+            run.model.state_bytes(&run.s, 0).unwrap() == state,
+            "{name}: the state moved as it was"
+        );
+        run.model.copy_slot(&run.s, 0, 0).unwrap();
+        assert_eq!(run.model.check_spares_free(), Some(spares), "{name}");
+        same(&want, &run.step(&[Part::prefill(0, 11, &next)]), name);
+    }
+}
+
 /// A draft tree of 6 rows (rows 1 and 3 children of row 0, 2 and 5 of row 1, 4 of row 3) checked in
 /// one step: each row's logits are its branch's alone, bit for bit, on the hybrid (whose checks
 /// fold) and on an attention model. Kept to any branch, with its KV moved to its positions
@@ -2207,7 +2251,11 @@ fn mixed_arm(
         tokens(320, 74),
     );
     let (ga, gb) = (tokens(8, 75), tokens(10, 76));
+    // From the next alloc_checks: the checks again, so `late` holds for this arm's run.
     run.model.set_late_folds(late);
+    run.model
+        .alloc_checks(&run.s, Transformer::CHECK_SLOTS)
+        .unwrap();
     for slot in 0..5 {
         run.model.reset_state(&run.s, slot).unwrap();
     }
