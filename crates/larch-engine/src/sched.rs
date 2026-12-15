@@ -1554,6 +1554,9 @@ pub(crate) struct Scheduler {
     /// (slot, request, tokens): states a [`Req::cut_save`] turn's step ended on at its own
     /// checkpoint, for the engine to copy to host memory ([`Self::keep_cut`]) before the next.
     pub(crate) cut_saves: Vec<(u32, u64, usize)>,
+    /// (request, session): the requests that ended and parked in the last [`Self::complete`], so
+    /// a cut save of theirs ([`Self::cut_saves`]) goes with the turn it parked ([`Self::keep_cut`]).
+    parked_now: Vec<(u64, u64)>,
     /// State slots a step's row snapshots of cut saves held ([`StepPlan::row_cuts`]), free again
     /// once [`Self::cut_saves`] are copied out ([`Self::release_scratch`]).
     scratch_slots: Vec<u32>,
@@ -1797,6 +1800,7 @@ impl Scheduler {
             prefix: PrefixCache::default(),
             saves: Vec::new(),
             cut_saves: Vec::new(),
+            parked_now: Vec::new(),
             scratch_slots: Vec::new(),
             cut_claims: 0,
             cut_room_parked: cut_room_parked(),
@@ -3184,19 +3188,31 @@ impl Scheduler {
     /// At 8 agents there, the spill budget alone (a quarter of the memory free at load) kept 63 of
     /// 82, and 15 of the 19 left out read their history again.
     pub(crate) fn keep_cut(&mut self, id: u64, n: usize, state: Vec<u8>) {
-        // A copy queued a step before (LARCH_STATE_ASYNC_SAVE=1) finds its request gone, or
+        // A request that ended in the step that took the save (its last prompt chunk sampled a
+        // stop, or the one token asked) parked its turn there: the cut goes with that turn. A
+        // copy queued a step before (LARCH_STATE_ASYNC_SAVE=1) finds its request gone, or
         // holding no KV that far (a preempt): it goes.
-        let Some(r) = self.reqs.get(&id) else {
-            return;
+        let (session, in_park) = match self.reqs.get(&id) {
+            Some(r) => (r.session, false),
+            None => match self.parked_now.iter().find(|p| p.0 == id) {
+                Some(&(_, session)) if self.parked.contains_key(&session) => (session, true),
+                _ => return,
+            },
         };
-        let Some(&block) = r.seq.blocks.get(n / BLOCK_TOKENS - 1) else {
+        let seq = match in_park {
+            true => &self.parked[&session],
+            false => &self.reqs[&id].seq,
+        };
+        let Some(&block) = seq.blocks.get(n / BLOCK_TOKENS - 1) else {
             return;
         };
         let hosts: usize = (self.parked.values().filter_map(|p| p.host.as_ref()))
             .map(|h| h.len().max(self.state_size))
             .sum();
         // Every other cut held, parked or running; its own earlier one goes for this.
-        let others = (self.parked.values().map(|p| &p.cut))
+        let others = (self.parked.iter())
+            .filter(|&(&s, _)| !in_park || s != session)
+            .map(|(_, p)| &p.cut)
             .chain(
                 self.reqs
                     .values()
@@ -3215,7 +3231,7 @@ impl Scheduler {
             self.prefix.keep_shared(block, state.clone());
         }
         if diagnostics() {
-            eprintln!("larch_cut_kept,{},{n},{room}", r.session);
+            eprintln!("larch_cut_kept,{session},{n},{room}");
         }
         // Past host memory's room it goes to disk, within the KV's disk budget, rather than leave
         // the agent to read its history again.
@@ -3228,7 +3244,11 @@ impl Scheduler {
             false => None,
         };
         if let Some(held) = held {
-            self.reqs.get_mut(&id).expect("request").seq.cut = Some((n, held));
+            let seq = match in_park {
+                true => self.parked.get_mut(&session).expect("parked"),
+                false => &mut self.reqs.get_mut(&id).expect("request").seq,
+            };
+            seq.cut = Some((n, held));
         }
     }
 
@@ -5595,6 +5615,7 @@ impl Scheduler {
         now: u64,
     ) {
         let sampled: Vec<_> = sampled.into_iter().collect();
+        self.parked_now.clear();
         // Cut saves taken by a row snapshot, for the engine to copy out with the others.
         for &(id, slot, n) in &plan.row_cuts {
             self.cut_saves.push((slot, id, n));
@@ -5927,6 +5948,7 @@ impl Scheduler {
                 }
             }
             self.parked.insert(r.session, std::mem::take(&mut r.seq));
+            self.parked_now.push((id, r.session));
         } else {
             free(&mut self.blocks, &mut r.seq);
             // A turn that never started took nothing over: its session's record stays as it was.
@@ -6180,8 +6202,10 @@ mod tests {
                 "a waiting request holds KV"
             );
             // Each running request holds a state slot of its own, and only while it runs; a slot is
-            // free, a running request's, its snapshot's or a parked sequence's, never two of them.
+            // free, a running request's, its snapshot's, a parked sequence's or a step's cut save's
+            // until the engine copies it out (`release_scratch`), never two of them.
             let mut slots: Vec<u32> = self.free_slots.clone();
+            slots.extend(&self.scratch_slots);
             for r in self.reqs.values() {
                 let running = self.running.contains(&r.id);
                 assert_eq!(r.state_slot.is_some(), running && self.state_slots > 0);
@@ -6610,6 +6634,62 @@ mod tests {
         assert_eq!(turn(&mut s, &mut t, 1, &[60; 17]), 0);
         // The reply comes back re-rendered: only the history is shared.
         assert_eq!(turn(&mut s, &mut t, 2, &[70; 17]), 32);
+        s.check();
+    }
+
+    /// A kept turn whose cut save is a row of its last prompt chunk, and that ends at the first
+    /// token that chunk samples (a one-token reply, or a stop at once): the checkpoint, copied
+    /// out after the step that ended the turn, goes with the turn it parked, and the session's
+    /// next turn resumes there. Two state slots, one seat and another session's turn waiting:
+    /// the turn saves its own checkpoint, as a row of its chunk (LARCH_CUT_ROOM_PARKED=1 plans
+    /// the cut's slot before the history end's, which then finds none).
+    #[test]
+    fn a_turn_that_ends_in_its_last_prompt_step_keeps_its_cut() {
+        let limits = lim(Policy::DecodeFirst, 1, 512, 0.95);
+        let mut s = Scheduler::new(128);
+        s.set_state_slots(2);
+        s.configure_prefix_cache(24);
+        s.row_snapshots = true;
+        s.cut_room_parked = true;
+        let mut t = 0;
+        let history = |base: u32| -> Vec<u32> { (base..base + 40).collect() };
+        let turn = |session: u64, id, tail: &[u32], max_tokens| {
+            let (tx, rx) = channel();
+            let r = Request {
+                stop_tokens: vec![STOP],
+                session,
+                keep_kv: true,
+                history_end: 40,
+                ..Request::new(
+                    [&history(100 * session as u32)[..], tail].concat(),
+                    max_tokens,
+                )
+            };
+            (Req::new(id, r, tx, Arc::new(AtomicBool::new(false)), 1), rx)
+        };
+        let (a, _ra) = turn(1, 1, &[60; 3], 1);
+        let (b, _rb) = turn(2, 2, &[61; 3], 4);
+        s.admit(a);
+        s.admit(b);
+        let plan = step(&mut s, &limits, &[90], &mut t);
+        assert!(
+            plan.row_cuts.iter().any(|c| c.0 == 1),
+            "the cut is a row of the chunk: {:?} {:?}",
+            plan.row_cuts,
+            plan.prefill
+        );
+        assert!(
+            !s.reqs.contains_key(&1),
+            "the turn ended at its first token"
+        );
+        let cut = s.parked.get(&1).and_then(|p| p.cut.as_ref()).map(|c| c.0);
+        assert_eq!(cut, Some(32), "the cut goes with the parked turn");
+        run_all(&mut s, &limits, &[90], &mut t);
+        // Its next turn, whose prompt carries another reply, reads from the checkpoint on.
+        let (a, ra) = turn(1, 3, &[70; 3], 1);
+        s.admit(a);
+        run_all(&mut s, &limits, &[90], &mut t);
+        assert_eq!(cached(&ra), 32);
         s.check();
     }
 
@@ -7619,11 +7699,12 @@ mod tests {
         let fed: Vec<_> = decode.chain(plan.prefill.iter().copied()).collect();
         for (id, start, len) in fed {
             let r = &s.reqs[&id];
-            // A row stops at its history end, and one that starts there takes its snapshot or
-            // dropped it for want of a slot: else the next turn recomputes the whole chat.
+            // A row stops at its history end (with row snapshots, a row of the chunk takes it),
+            // and one that starts there takes its snapshot or dropped it for want of a slot: else
+            // the next turn recomputes the whole chat.
             let end = r.history_end;
             assert!(
-                !(start < end && end < start + len),
+                s.row_snapshots || !(start < end && end < start + len),
                 "request {id} crosses its history end"
             );
             assert!(
@@ -7638,6 +7719,12 @@ mod tests {
                 assert_eq!(state[..], r.seq.tokens[..start], "request {id}'s state");
                 state.extend(&r.seq.tokens[start..start + len]);
             }
+        }
+        // A row snapshot leaves the state after that row of its sequence's chunk in its slot.
+        for &(id, live, row, into) in &plan.row_snaps {
+            let start = plan.prefill.iter().find(|p| p.0 == id).expect("a chunk").1;
+            let state = s.shadow[&live][..start + row as usize + 1].to_vec();
+            s.shadow.insert(into, state);
         }
         let mut rows = Vec::new();
         s.logits(&plan, &mut rows);
@@ -7671,6 +7758,7 @@ mod tests {
                 .collect();
             s.keep_cut(id, n, fed);
         }
+        s.release_scratch();
         for (slot, block) in std::mem::take(&mut s.saves) {
             let fed: Vec<u8> = s.shadow[&slot]
                 .iter()
