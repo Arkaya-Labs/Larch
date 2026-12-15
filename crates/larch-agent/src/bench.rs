@@ -2549,9 +2549,11 @@ fn read_step(
                 finish,
                 usage,
                 timings,
+                thinking,
                 ..
             } => {
-                let parsed = run::read(family, &text, stream.in_thinking());
+                let cut_thinking = stream.in_thinking().then(|| thinking.unwrap_or_default());
+                let parsed = run::read(family, &text, cut_thinking.as_deref());
                 return Ok(Step {
                     cut: (finish == Finish::Length).then(|| cut(&text, &parsed)),
                     parsed,

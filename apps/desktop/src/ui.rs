@@ -6316,7 +6316,11 @@ impl Ecl {
                                     .text_size(u(13.))
                                     .line_height(u(20.))
                                     .text_color(th.ink3)
-                                    .child(self.sel.styled((i, 0, 0), text.trim().to_owned())),
+                                    // A call the model made inside its thinking runs as a
+                                    // tool step; its markup is no reasoning to read.
+                                    .child(
+                                        self.sel.styled((i, 0, 0), logic::reply_words(text.trim())),
+                                    ),
                             )
                         })
                 }

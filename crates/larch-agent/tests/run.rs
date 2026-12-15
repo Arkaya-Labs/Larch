@@ -960,6 +960,37 @@ fn thinking_is_never_shown_or_saved() {
     assert!(history.iter().all(|m| !m.content.contains("two and two")));
 }
 
+/// A call the model makes inside its think block, ending the reply there without `</think>`,
+/// runs (Larch app, 14 Dec 2026: a web_answer call showed as reasoning and never ran).
+#[test]
+fn a_call_that_ends_an_unclosed_think_block_runs() {
+    let fake = Fake::new(32768);
+    // The scripted replies are not the grammar's (`tool_grammar` has its own tests).
+    config(&fake, "tool_grammar = false\n");
+    fs::write(fake.files().join("a.txt"), "a\n").unwrap();
+    let opts = AgentOptions {
+        arch: "qwen3".into(),
+        ..fake.opts()
+    };
+    let mut agent = Agent::new(&fake.larch, opts).unwrap();
+    fake.say(
+        "<think>I need the file.\n<tool_call>\n<function=read_file>\n<parameter=path>\na.txt\n</parameter>\n</function>\n</tool_call>",
+    );
+    fake.say("It holds a.");
+    let got = events(agent.turn("read a.txt").unwrap());
+    let kinds = names(&got);
+    assert!(kinds.contains(&"call"), "{got:?}");
+    assert_eq!(text(&got), "It holds a.", "{got:?}");
+    assert_eq!(fake.unsaid(), 0);
+    let history = agent.history();
+    assert!(
+        history
+            .iter()
+            .all(|m| !m.content.contains("ran out of space")),
+        "{history:?}"
+    );
+}
+
 /// A think block of `n` tokens, closed.
 fn think(fake: &Fake, n: usize) -> Vec<u32> {
     let mut ids = vec![fake.token("<think>")];

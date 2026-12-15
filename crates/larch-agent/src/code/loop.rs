@@ -787,7 +787,7 @@ impl Code {
         audit: &Audit,
         sink: &mut dyn FnMut(AgentEvent),
     ) -> Result<(Parsed, bool, bool), ToolError> {
-        let reply = run::read(Some(self.family), &answer.text, false);
+        let reply = run::read(Some(self.family), &answer.text, None);
         for call in reply.call.iter().chain(&reply.later) {
             if let Some(note) = call.args["note"].as_str() {
                 sink(AgentEvent::Progress(format!("{}{}", a.label, folded(note))));
