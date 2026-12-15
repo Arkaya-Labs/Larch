@@ -2,12 +2,13 @@
 // definitions in double, then what draft rollback and chunked prefill rely on, bit for bit: a sequence split over
 // calls gives the outputs and state of one call, and a snapshot is the live state after its row. Then the checks the
 // ops add (the ones on device values on the reference only: a GPU never reads them). On CUDA, the same rules at the
-// 35B's layer shape. On Metal, the tree entries alone (each tree row is its branch run alone, bit for bit) and the
-// fold entries (a late fold is the fold, then the rows).
+// 35B's layer shape. On Metal, the tree entries alone (each tree row is its branch run alone, bit for bit), the
+// fold entries (a late fold is the fold, then the rows) and negative snapshot slots on its few-row path.
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <tuple>
 #include <vector>
 
@@ -277,11 +278,12 @@ struct layer {
     s = {buffer(cs.data(), cs.size()), buffer(ms.data(), ms.size() * 4), SLOTS, 2, 1, KERN, uint32_t(kh),
          uint32_t(vh), uint32_t(hd)};
   }
-  // Rows [r0, r0 + n) as one call of each op, with the snapshots that fall in them.
-  void call(int64_t r0, int64_t n) {
+  // Rows [r0, r0 + n) as one call of each op, with the snapshots that fall in them, or the snapshot slots `given`.
+  void call(int64_t r0, int64_t n, const std::vector<int32_t>* given = nullptr) {
     std::vector<int32_t> snaps(size_t(n), -1);
     for (int i = 0; i < 4; ++i)
       if (SNAP_AT[i] >= r0 && SNAP_AT[i] < r0 + n) snaps[size_t(SNAP_AT[i] - r0)] = 1 + i;
+    if (given) snaps = *given;
     const auto rows = [&](larch_tensor t) {
       t.offset += uint64_t(r0 * t.stride[0]) * (t.dtype == LARCH_F16 ? 2 : 4);
       t.shape[0] = n;
@@ -300,12 +302,25 @@ struct layer {
     v.insert(v.end(), mp, mp + ssm * 4);
     return v;
   }
-  bytes outputs() {
-    bytes v = fetch(conv_out.buf, size_t(R * ch * 2)), o = fetch(out.buf, size_t(R * vh * hd * 2));
+  // Both ops' outputs of rows [0, n).
+  bytes outputs(int64_t n = R) {
+    bytes v = fetch(conv_out.buf, size_t(n * ch * 2)), o = fetch(out.buf, size_t(n * vh * hd * 2));
     v.insert(v.end(), o.begin(), o.end());
     return v;
   }
 };
+
+// Every negative snapshot slot is none (larch.h): 4 rows (a check step's; Metal's few-row path at head_dim 64 and 128,
+// where a tree call keeps a row by a sentinel of its own) with slots -2, -3, -1 and INT32_MIN give the outputs and
+// leave every slot as slots of all -1 do.
+static void negative_snaps_are_no_snaps(int64_t kh, int64_t vh, int64_t hd) {
+  layer none(kh, vh, hd), negative(kh, vh, hd);
+  const std::vector<int32_t> minus_one(4, -1), others{-2, -3, -1, std::numeric_limits<int32_t>::min()};
+  none.call(0, 4, &minus_one);
+  negative.call(0, 4, &others);
+  CHECK(negative.outputs(4) == none.outputs(4));
+  for (int32_t i = 0; i < SLOTS; ++i) CHECK(negative.slot(i) == none.slot(i));
+}
 
 // One call, row by row (each snapshot equal to the live state after its row), and a 5-row check span then the
 // rest: the same outputs and state, bit for bit.
@@ -660,6 +675,7 @@ int main() {
   conv();
   delta_rule();
   minus_one_snaps_are_no_snaps();
+  big::negative_snaps_are_no_snaps(2, 4, 64);
   tree_is_its_branches(KH, VH, HD);
   tree_is_its_branches(16, 32, 128);  // the 35B's layer
   fold_is_its_tree_calls(KH, VH, HD);
@@ -683,7 +699,9 @@ int main() {
         tree_is_its_branches(2, 4, 64);
         fold_is_its_tree_calls(16, 32, 128);
         fold_is_its_tree_calls(2, 4, 64);
-        std::printf("gdn: GPU 0 (%s), tree and fold entries\n", props.name);
+        big::negative_snaps_are_no_snaps(16, 32, 128);
+        big::negative_snaps_are_no_snaps(2, 4, 64);
+        std::printf("gdn: GPU 0 (%s), tree and fold entries, negative snapshot slots\n", props.name);
       }
     } else if (!err && gpu && props.backend == LARCH_BACKEND_CUDA) {
       dev = gpu;
@@ -693,6 +711,7 @@ int main() {
         conv();
         delta_rule();
         minus_one_snaps_are_no_snaps();
+        big::negative_snaps_are_no_snaps(16, 32, 128);
         big::rollback_bits(16, 32, 128);
         big::rollback_bits(2, 4, 64);
         big::rollback_bits(2, 4, 256);

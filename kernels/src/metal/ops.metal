@@ -2969,10 +2969,12 @@ kernel void vv_gdn_few(bytes_in qkv [[buffer(0)]], bytes_in alpha [[buffer(1)]],
           o[j] = simd_sum(mq) * a.scale;
         }
         gdn_out<F>(o, out, a, r0 + c0 + t, h, jt + j0, lane);
-        // A tree call's kept row writes the live slot (one chunk: nothing later reads it back); a snapshot its slot.
-        const int snap = a.tree ? (int(c0 + t) == keep ? -2 : -1) : tsnap[t];
-        if (snap != -1) {
-          device float* dst = snap == -2 ? live : (device float*)(st + u64(uint(snap)) * a.state_rs) + head;
+        // A tree call's kept row writes the live slot (one chunk: nothing later reads it back); a snapshot its slot,
+        // and a negative snapshot slot none (larch.h).
+        const bool kept = a.tree && int(c0 + t) == keep;
+        const int snap = a.tree ? -1 : tsnap[t];
+        if (kept || snap >= 0) {
+          device float* dst = kept ? live : (device float*)(st + u64(uint(snap)) * a.state_rs) + head;
 #pragma unroll
           for (uint j = 0; j < F; ++j)
 #pragma unroll
