@@ -2936,7 +2936,14 @@ impl Scheduler {
         true
     }
 
-    /// Parked KV and states on disk now, in bytes, against [`Self::kv_spill_bytes`].
+    /// [`Self::kv_spill_bytes`] less the checkpoints' files' share of it
+    /// ([`crate::prefix::PrefixCache::disk_share`]): the most bytes of parked KV and states on disk,
+    /// so the files of both stay within the quota together.
+    pub(crate) fn disk_quota(&self) -> usize {
+        self.kv_spill_bytes.saturating_sub(self.prefix.disk_share())
+    }
+
+    /// Parked KV and states on disk now, in bytes, against [`Self::disk_quota`].
     fn disk_held(&self) -> usize {
         let cuts = (self.parked.values().map(|p| &p.cut))
             .chain(self.reqs.values().map(|r| &r.seq.cut))
@@ -2955,7 +2962,7 @@ impl Scheduler {
     /// without its history going: 64 MB at SSD speed against reading 20k tokens again. False,
     /// changing nothing, where [`Self::kv_spill_bytes`] has no room or the file cannot be written.
     fn state_to_disk(&mut self, session: u64) -> bool {
-        if self.disk_held().saturating_add(self.state_size) > self.kv_spill_bytes {
+        if self.disk_held().saturating_add(self.state_size) > self.disk_quota() {
             return false;
         }
         let p = self.parked.get_mut(&session).expect("parked");
@@ -3094,7 +3101,7 @@ impl Scheduler {
             // Loaded back this step: its blocks hold their KV only once the step's loads ran.
             || self.kv_in.iter().any(|l| l.session == session)
             || self.disk_held().saturating_add(n.saturating_mul(self.kv_block_bytes))
-                > self.kv_spill_bytes
+                > self.disk_quota()
         {
             return false;
         }
@@ -3238,7 +3245,7 @@ impl Scheduler {
         // the agent to read its history again.
         let held = match room {
             true => Some(Held::Ram(state)),
-            false if self.disk_held().saturating_add(state.len()) <= self.kv_spill_bytes => {
+            false if self.disk_held().saturating_add(state.len()) <= self.disk_quota() => {
                 StateFile::write(self.kv_spill_dir.as_deref(), Arc::unwrap_or_clone(state))
                     .map(Held::Disk)
             }
@@ -3621,7 +3628,7 @@ impl Scheduler {
             || self.parked.contains_key(&session)
             || self.released.contains(&session)
             || self.kv_block_bytes == 0
-            || self.disk_held().saturating_add(bytes) > self.kv_spill_bytes
+            || self.disk_held().saturating_add(bytes) > self.disk_quota()
         {
             return false;
         }
@@ -11327,6 +11334,34 @@ mod tests {
         assert!(!UNREADABLE_CHECKPOINTS.get(), "the load ran");
         assert_eq!(s.tot.preemptions, preempted + 1);
         assert!(cached(&rx) < reused, "it did not start at the unread one");
+        s.check();
+    }
+
+    /// Where checkpoints go to files, they may hold half the disk quota and the parked KV the
+    /// other half: a spill that would take the parked KV past its half stays in the pool, so the
+    /// two together stay within the quota. The KV used to count against the whole quota, and the
+    /// checkpoints' files on top of it.
+    #[test]
+    fn checkpoint_files_and_parked_kv_share_the_disk_quota() {
+        let limits = lim(Policy::DecodeFirst, 2, 2048, 0.99);
+        let mut s = Scheduler::new(512);
+        // Each agent parks 24 blocks of 1 byte (a 384-token conversation): room for one in half
+        // the quota, two in all of it.
+        (s.kv_block_bytes, s.kv_spill_bytes) = (1, 60);
+        s.configure_prefix_cache(256);
+        assert!(crate::prefix::checkpoint_files());
+        assert_eq!((s.prefix.disk_share(), s.disk_quota()), (30, 30));
+        let mut t = 0;
+        for c in 1..=2u32 {
+            agent_turn(&mut s, u64::from(10 + c), c, &conversation(c, 382));
+            run_all(&mut s, &limits, &[90], &mut t);
+        }
+        assert_eq!(s.parked[&1].blocks.len(), 24);
+        assert!(s.spill_kv(1));
+        assert!(
+            !s.spill_kv(2),
+            "the parked KV went past its half of the quota"
+        );
         s.check();
     }
 

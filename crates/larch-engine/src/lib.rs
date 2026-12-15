@@ -718,9 +718,12 @@ pub struct EngineOptions {
     /// The most bytes of parked conversations' KV that may move out of the pool to unnamed files
     /// (the OS's page cache, then disk) instead of being dropped when the pool needs their blocks;
     /// a conversation's next turn loads its KV back instead of computing its history again. A
-    /// running one that has to give way moves there too, and goes on where it stopped. 0 (the
-    /// default) drops them as before. `larch serve` and the app set it from the free disk space:
-    /// agents take turns, so the pool is short of the waiting ones while others run.
+    /// running one that has to give way moves there too, and goes on where it stopped. A hybrid's
+    /// prompt checkpoints go to files of their own there too (`LARCH_CHECKPOINT_FILES=0` keeps them
+    /// in host memory) and take up to half of it, at most 8 GiB; the parked KV and states the
+    /// rest, so together they stay within it. 0 (the default) drops them as before. `larch serve`
+    /// and the app set it from the free disk space: agents take turns, so the pool is short of the
+    /// waiting ones while others run.
     pub kv_spill_bytes: usize,
     /// The folder those unnamed files (and hybrid states past host memory) go in; None: the temp
     /// folder, which is memory on Linux distributions that mount it as tmpfs. `larch serve` and

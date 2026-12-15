@@ -18,16 +18,17 @@ const MAX_ENTRIES: usize = 8192;
 // carry holds; size it from free host memory if a bench shows checkpoints evicted under it.
 const CHECKPOINT_BYTES: usize = 2 << 30;
 
-/// Bytes the checkpoints may hold where they go to files ([`Checkpoint::File`]), at most the
+/// Bytes the checkpoints may hold where they go to files ([`Checkpoint::File`]), at most half the
 /// engine's disk quota ([`crate::EngineOptions::kv_spill_bytes`]). At 16 conversations on the 24 GB
 /// M5 (q36, SSD expert store, 10 Dec 2026), 2 GiB kept 41% of the prompt tokens and 8 GiB 76%
 /// (Splash: 75%), 69.2 against 84.8 tok/s; the files took up to 8 GB of disk while they lived.
 // ponytail: fixed 8 GiB; size it from the workload if a bench shows checkpoints evicted under it.
 const FILE_CHECKPOINT_BYTES: usize = 8 << 30;
 
-/// The checkpoints' budget: [`FILE_CHECKPOINT_BYTES`] within the disk quota `spill` where they go
-/// to files (never under [`CHECKPOINT_BYTES`]), else [`CHECKPOINT_BYTES`]; or `LARCH_CHECKPOINT_MIB`
-/// MiB where that is set to a number (measuring only).
+/// The checkpoints' budget: [`FILE_CHECKPOINT_BYTES`] within half the disk quota `spill` where they
+/// go to files, so they and the parked KV and states the rest holds stay within it together
+/// ([`PrefixCache::disk_share`]), else [`CHECKPOINT_BYTES`]; or `LARCH_CHECKPOINT_MIB` MiB where that
+/// is set to a number (measuring only).
 fn checkpoint_bytes(spill: usize) -> usize {
     let asked = (std::env::var("LARCH_CHECKPOINT_MIB").ok())
         .and_then(|v| v.parse::<usize>().ok())
@@ -38,7 +39,7 @@ fn checkpoint_bytes(spill: usize) -> usize {
 /// [`checkpoint_bytes`] without the environment: `files` where checkpoints may go to files.
 fn budget_for(spill: usize, files: bool) -> usize {
     match files && spill > 0 {
-        true => FILE_CHECKPOINT_BYTES.min(spill).max(CHECKPOINT_BYTES),
+        true => FILE_CHECKPOINT_BYTES.min(spill / 2),
         false => CHECKPOINT_BYTES,
     }
 }
@@ -153,6 +154,8 @@ pub(crate) struct PrefixCache {
     /// Bytes the checkpoints may hold, and hold.
     pub(crate) state_budget: usize,
     state_bytes: usize,
+    /// The bytes of the engine's disk quota the checkpoints' files may hold ([`Self::disk_share`]).
+    disk_share: usize,
     pins: Vec<Pin>,
     /// Entries on a pinned chain. They count against the pool, not against `capacity`.
     pinned: usize,
@@ -175,7 +178,19 @@ impl PrefixCache {
         // against 2.7 s for a 24k document, 6 Dec).
         self.capacity = capacity.min(blocks.total()).min(MAX_ENTRIES);
         self.state_budget = checkpoint_bytes(spill);
+        self.disk_share = match spill > 0 && checkpoint_files() {
+            true => self.state_budget.min(spill),
+            false => 0,
+        };
         self.turn_blocks = TURN_BLOCKS;
+    }
+
+    /// The bytes of the engine's disk quota ([`crate::EngineOptions::kv_spill_bytes`]) the
+    /// checkpoints' files may hold where they go to files (their budget, within it), else 0: the
+    /// parked KV and states keep the rest ([`crate::sched::Scheduler::disk_quota`]), so neither
+    /// takes disk the other counts on.
+    pub(crate) fn disk_share(&self) -> usize {
+        self.disk_share
     }
 
     pub(crate) fn capacity(&self) -> usize {
@@ -751,13 +766,15 @@ impl PrefixCache {
 mod budget_tests {
     use super::{CHECKPOINT_BYTES, FILE_CHECKPOINT_BYTES, budget_for};
 
-    /// Checkpoints in files get 8 GiB within the disk quota, never under the host-memory 2 GiB;
-    /// in host memory, or with no quota (no files), they keep 2 GiB.
+    /// Checkpoints in files get 8 GiB within half the disk quota, under the host-memory 2 GiB
+    /// where half the quota is (the parked KV and states keep the other half); in host memory, or
+    /// with no quota (no files), they keep 2 GiB.
     #[test]
     fn file_checkpoints_get_the_larger_budget_within_the_quota() {
         assert_eq!(budget_for(32 << 30, true), FILE_CHECKPOINT_BYTES);
-        assert_eq!(budget_for(5 << 30, true), 5 << 30);
-        assert_eq!(budget_for(1 << 30, true), CHECKPOINT_BYTES);
+        assert_eq!(budget_for(16 << 30, true), FILE_CHECKPOINT_BYTES);
+        assert_eq!(budget_for(5 << 30, true), 5 << 29);
+        assert_eq!(budget_for(1 << 30, true), 1 << 29);
         assert_eq!(budget_for(32 << 30, false), CHECKPOINT_BYTES);
         assert_eq!(budget_for(0, true), CHECKPOINT_BYTES);
     }

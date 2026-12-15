@@ -419,12 +419,15 @@ pub struct StoreStats {
     /// Experts read ahead into a slot, and those of them the layer's next step picked.
     pub ahead_reads: u64,
     pub ahead_used: u64,
-    /// A long chunk's experts read ahead for the next store layer's temporary area
+    /// A long chunk's experts whose read ahead for the next store layer's temporary area started
     /// ([`LONG_CHUNK_ROUTES`]), and those of them that layer's step picked.
     pub chunk_ahead: u64,
     pub chunk_ahead_used: u64,
-    /// Bytes read from the file.
+    /// Bytes read from the file: reads that a reader took, not those dropped before it did.
     pub bytes: u64,
+    /// Bytes of read-ahead dropped before any reader took them (a long chunk's, once its layer's
+    /// step picked other experts or its chunk stopped before that layer): started, never read.
+    pub ahead_unread_bytes: u64,
     /// The wall time of the steps' waits on reads and of their uploads, in nanoseconds.
     pub read_ns: u64,
     /// The wall time of the whole host steps, in nanoseconds: the route's download (which waits
@@ -436,6 +439,14 @@ pub struct StoreStats {
     pub ask_ns: u64,
     /// The longest answer, in nanoseconds: the margin to the device's wait ([`STORE_WAIT`]).
     pub ask_max_ns: u64,
+}
+
+impl StoreStats {
+    /// Read-ahead of `bytes` dropped before any reader took it: never read from the file.
+    fn unread(&mut self, bytes: u64) {
+        self.bytes = self.bytes.saturating_sub(bytes);
+        self.ahead_unread_bytes += bytes;
+    }
 }
 
 /// The store: its buffer, the ids its slot steps run on, the table of a step through the temporary
@@ -1620,8 +1631,8 @@ fn write_flushes(from: &Receiver<Flush>) {
         if let Some(s) = f.stats {
             eprintln!(
                 "larch_expert_store_stats,steps={},temp_steps={},hits={},misses={},reads={},temp_reads={},\
-                 ahead_reads={},ahead_used={},chunk_ahead={},chunk_ahead_used={},bytes={},read_ms={},\
-                 step_ms={},asks={},ask_ms={},ask_max_ms={}",
+                 ahead_reads={},ahead_used={},chunk_ahead={},chunk_ahead_used={},bytes={},\
+                 ahead_unread_bytes={},read_ms={},step_ms={},asks={},ask_ms={},ask_max_ms={}",
                 s.steps,
                 s.temp_steps,
                 s.hits,
@@ -1633,6 +1644,7 @@ fn write_flushes(from: &Receiver<Flush>) {
                 s.chunk_ahead,
                 s.chunk_ahead_used,
                 s.bytes,
+                s.ahead_unread_bytes,
                 s.read_ns / 1_000_000,
                 s.step_ns / 1_000_000,
                 s.asks,
@@ -1709,12 +1721,13 @@ impl State {
         let mut landed = vec![false; place.len()];
         let temp = self.temp;
         let keep = |i: usize| place[to(i).0].is_some();
-        self.reader.finish_some(a.batch, keep, |i, b| {
+        let unread = self.reader.finish_some(a.batch, keep, |i, b| {
             let (x, p) = to(i);
             let j = place[x].ok_or(KError::InvalidArg)?;
             landed[x] = true;
             s.upload(buf, temp[p] + u64::from(j) * regions[p].slice, b)
         })?;
+        self.stats.unread(unread);
         let rest: Vec<(u32, u32)> = (reads.iter().copied())
             .filter(|&(x, _)| !landed[x as usize])
             .collect();
@@ -1726,10 +1739,11 @@ impl State {
     /// layer it reads for): its reads no reader took yet, and the rest once they are back, so its
     /// buffers come back to the reader.
     fn drop_chunk_ahead(&mut self) -> Result<(), KError> {
-        match self.chunk_ahead.take() {
-            Some(a) => self.reader.finish_some(a.batch, |_| false, |_, _| Ok(())),
-            None => Ok(()),
+        if let Some(a) = self.chunk_ahead.take() {
+            let unread = (self.reader).finish_some(a.batch, |_| false, |_, _| Ok(()))?;
+            self.stats.unread(unread);
         }
+        Ok(())
     }
 }
 
@@ -1869,19 +1883,19 @@ impl Reader {
         b: Batch,
         land: impl FnMut(usize, &[u8]) -> Result<(), KError>,
     ) -> Result<(), KError> {
-        self.finish_some(b, |_| true, land)
+        self.finish_some(b, |_| true, land).map(|_| ())
     }
 
     /// [`Reader::finish`] of the pieces of `b` that `keep` names by index: its read-ahead of the
     /// others that no reader took yet is dropped, and those a reader took are waited out (a failed
-    /// one still fails it) but not landed.
+    /// one still fails it) but not landed. The bytes it dropped unread.
     fn finish_some(
         &mut self,
         b: Batch,
         keep: impl Fn(usize) -> bool,
         mut land: impl FnMut(usize, &[u8]) -> Result<(), KError>,
-    ) -> Result<(), KError> {
-        let mut got = 0;
+    ) -> Result<u64, KError> {
+        let (mut got, mut unread) = (0, 0u64);
         {
             let mut q = (self.queue.0.lock()).unwrap_or_else(PoisonError::into_inner);
             let (mine, rest): (VecDeque<Job>, VecDeque<Job>) =
@@ -1890,7 +1904,10 @@ impl Reader {
             for j in mine.into_iter().rev() {
                 match keep(j.i) {
                     true => q.needed.push_front(j),
-                    false => (got, ()) = (got + 1, self.spare.push(j.buf)),
+                    false => {
+                        (got, unread) = (got + 1, unread + j.buf.len() as u64);
+                        self.spare.push(j.buf);
+                    }
                 }
             }
         }
@@ -1919,7 +1936,7 @@ impl Reader {
                 false => self.early.push(d),
             }
         }
-        first
+        first.map(|()| unread)
     }
 
     /// Drops the buffers kept for reuse. The load's fill reads a layer's slots in one batch and
@@ -2253,7 +2270,8 @@ mod tests {
 
     /// A partial finish drops the queued read-ahead of the pieces it does not keep, waits out the
     /// ones a reader took, and lands only the kept ones: with every reader held on its first
-    /// piece, the queued odd pieces are never read.
+    /// piece, the queued odd pieces are never read, and it says so by their bytes (so the store's
+    /// `bytes` counts only reads that ran).
     #[test]
     fn a_partial_finish_drops_the_queued_reads_it_does_not_keep() {
         let bytes: Arc<Vec<u8>> = Arc::new((0..4096u32).map(|i| (i * 7 % 251) as u8).collect());
@@ -2290,11 +2308,13 @@ mod tests {
             i.is_multiple_of(2)
         };
         let mut got = vec![None; n];
-        r.finish_some(b, keep, |i, d| {
-            got[i] = Some(d.to_vec());
-            Ok(())
-        })
-        .unwrap();
+        let unread = r
+            .finish_some(b, keep, |i, d| {
+                got[i] = Some(d.to_vec());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(unread, 6 * 64, "the queued odd pieces' bytes");
         for (i, &(at, len)) in pieces.iter().enumerate() {
             let at = at as usize;
             let want = i
