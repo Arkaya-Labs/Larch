@@ -67,8 +67,11 @@ fn tiny_gguf(arch: &str) -> Vec<u8> {
 
 /// [`tiny_gguf`] with its training context set to `ctx`.
 fn tiny_gguf_ctx(arch: &str, ctx: Option<u32>) -> Vec<u8> {
-    let bytes = tiny::gguf(Arch::Llama, 3);
-    let g = Gguf::parse(&bytes).unwrap();
+    with_chat_metadata(&tiny::gguf(Arch::Llama, 3), arch, ctx, None)
+}
+
+fn with_chat_metadata(bytes: &[u8], arch: &str, ctx: Option<u32>, name: Option<&str>) -> Vec<u8> {
+    let g = Gguf::parse(bytes).unwrap();
     let tensors: Vec<_> = g
         .tensors
         .iter()
@@ -81,8 +84,13 @@ fn tiny_gguf_ctx(arch: &str, ctx: Option<u32>) -> Vec<u8> {
     let mut kv: Vec<_> = g.kv.into_iter().collect();
     kv.retain(|(k, _)| k != "general.architecture");
     if let Some(ctx) = ctx {
-        kv.retain(|(k, _)| k != "llama.context_length");
-        kv.push(("llama.context_length".into(), Value::U32(ctx)));
+        let key = format!("{arch}.context_length");
+        kv.retain(|(k, _)| k != &key);
+        kv.push((key, Value::U32(ctx)));
+    }
+    if let Some(name) = name {
+        kv.retain(|(k, _)| k != "general.name");
+        kv.push(("general.name".into(), Value::Str(name.into())));
     }
     let tokens = (0..256).map(|b| Value::Str(format!("<0x{b:02X}>")));
     kv.extend([
@@ -767,9 +775,11 @@ fn a_generic_projector_serves_every_quant_of_its_model() {
     let model = tiny::gguf(Arch::Llama, 3);
     fs::write(models.join("InternVL3_5-1B-Q8_0.gguf"), &model).unwrap();
     fs::write(models.join("InternVL3_5-1B-Q4_K_M.gguf"), &model).unwrap();
+    // The projector writes rows of the model's width: one of another width does not pair.
+    let d = tiny::D as u32;
     fs::write(
         models.join("mmproj-F16.gguf"),
-        tiny::Projector::new(64, 5).gguf(),
+        tiny::Projector::new(d, 5).gguf(),
     )
     .unwrap();
     let list = app.list_models().unwrap();
@@ -805,8 +815,9 @@ fn an_image_that_pushes_out_an_older_one_names_it() {
     assert_eq!(last.unwrap().evicted, refs[..1]);
 }
 
-/// A projector beside the model that does not load with it (another model's width): the model loads
-/// alone, the app says why, and the listing stops saying the model reads images.
+/// A projector beside the model that does not load with it (its header names the model's width,
+/// its tensors another's): the model loads alone, the app says so in plain words without the
+/// engine's error, and the listing stops saying the model reads images.
 #[cfg(not(target_os = "macos"))] // READS_IMAGES
 #[test]
 fn a_projector_that_does_not_load_says_why() {
@@ -825,11 +836,14 @@ fn a_projector_that_does_not_load_says_why() {
         v => panic!("embedding length: {v:?}"),
     };
     fs::write(&model, bytes).unwrap();
-    fs::write(
-        models.join("mmproj-tinyvl-f16.gguf"),
-        tiny::Projector::new(d + 8, 5).gguf(),
-    )
-    .unwrap();
+    let mut projector = tiny::Projector::new(d + 8, 5);
+    projector
+        .kv
+        .iter_mut()
+        .find(|e| e.0 == "clip.vision.projection_dim")
+        .unwrap()
+        .1 = Value::U32(d);
+    fs::write(models.join("mmproj-tinyvl-f16.gguf"), projector.gguf()).unwrap();
     let path = model.to_str().unwrap().to_owned();
     let listed = |app: &App| app.list_models().unwrap()[0].vision;
     assert!(listed(&app), "a projector by its header, before any load");
@@ -837,7 +851,13 @@ fn a_projector_that_does_not_load_says_why() {
     let state = app.app_state();
     assert!(!state.vision);
     let why = state.vision_error.expect("the reason");
-    assert!(!why.is_empty());
+    assert!(
+        why.ends_with(
+            " couldn't load its image support, so it can't see images. Text chat still works."
+        ),
+        "{why}"
+    );
+    assert!(!why.contains("GGUF") && !why.contains("error"), "{why}");
     assert!(!listed(&app));
     let png = fs::read(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../larch-model/tests/data/vision/palette.png"),
@@ -852,7 +872,89 @@ fn a_projector_that_does_not_load_says_why() {
         Some(Intent::Chat),
         &[info.reference],
     );
-    assert!(refused.unwrap_err().contains(&why));
+    assert_eq!(refused.unwrap_err(), why);
+}
+
+/// A tiny Qwen 4 named "Tiny Qwen 4" in its own folder, with the projector `projector` makes for the
+/// model's width beside it under unsloth's generic name, which pairs by the folder's one model.
+fn qwen4_beside(projector: impl FnOnce(u32) -> Vec<u8>) -> (Temp, App, PathBuf, u32) {
+    let dir = Temp::new();
+    let app = App::new(dir.0.clone(), CPU, |_| {}).unwrap();
+    app.set_model_dirs(Vec::new());
+    let models = dir.0.join("models");
+    let model = models.join("tiny-qwen4.gguf");
+    let bytes = with_chat_metadata(
+        &tiny::gguf(Arch::Qwen4, 3),
+        "qwen4exp",
+        Some(16384),
+        Some("Tiny Qwen 4"),
+    );
+    let d = match Gguf::parse(&bytes)
+        .unwrap()
+        .kv
+        .get("qwen4exp.embedding_length")
+    {
+        Some(Value::U32(d)) => *d,
+        v => panic!("embedding length: {v:?}"),
+    };
+    fs::write(&model, bytes).unwrap();
+    fs::write(models.join("mmproj-F16.gguf"), projector(d)).unwrap();
+    (dir, app, model, d)
+}
+
+/// Sends the palette with a message in a new chat.
+fn send_palette(app: &App) -> Result<(), String> {
+    let png = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../larch-model/tests/data/vision/palette.png"),
+    )
+    .unwrap();
+    let info = app.image_add(&png).unwrap();
+    let id = app.new_chat(None).unwrap();
+    app.agent_send(
+        &id,
+        "what is this?",
+        None,
+        Some(Intent::Chat),
+        &[info.reference],
+    )
+}
+
+/// Qwen 4 with a Qwen projector of its own width reads images: the engine runs Qwen 4's image rows
+/// (`mrope_images`). A Mac runs no Qwen projector yet, and the app says so by the model's name.
+#[test]
+fn qwen4_reads_images_with_its_own_projector() {
+    let (_dir, app, model, _) = qwen4_beside(|d| tiny::Projector::qwen(d, 5).gguf());
+    let mac = cfg!(target_os = "macos");
+    assert_eq!(app.list_models().unwrap()[0].vision, !mac);
+    app.load_model(model.to_str().unwrap()).unwrap();
+    let state = app.app_state();
+    assert_eq!(state.health, Health::Ready);
+    if mac {
+        let message = "Tiny Qwen 4 doesn't support image uploads on Mac yet.";
+        assert!(!state.vision);
+        assert_eq!(state.vision_error.as_deref(), Some(message));
+        assert_eq!(send_palette(&app).unwrap_err(), message);
+    } else {
+        assert!(state.vision, "{:?}", state.vision_error);
+        assert_eq!(state.vision_error, None);
+        send_palette(&app).unwrap();
+    }
+}
+
+/// Another model's projector left in the folder (Inkling 2's, of another width) does not pair with
+/// Qwen 4 by its generic name: the listing says the model reads no images, it loads for text, and
+/// an image gets the plain no-vision answer, not the engine's width error.
+#[test]
+fn another_models_projector_does_not_pair() {
+    let (_dir, app, model, d) = qwen4_beside(|_| tiny::Projector::inkling(32, 1).gguf());
+    assert_ne!(d, 32, "the projector is another model's width");
+    assert!(!app.list_models().unwrap()[0].vision);
+    app.load_model(model.to_str().unwrap()).unwrap();
+    let state = app.app_state();
+    assert_eq!(state.health, Health::Ready);
+    assert!(!state.vision);
+    assert_eq!(state.vision_error, None);
+    assert_eq!(send_palette(&app).unwrap_err(), larch_agent::NO_VISION);
 }
 
 /// A chat with a project folder works in it: the agent's file tools start there and its system

@@ -718,9 +718,12 @@ pub struct EngineOptions {
     /// The most bytes of parked conversations' KV that may move out of the pool to unnamed files
     /// (the OS's page cache, then disk) instead of being dropped when the pool needs their blocks;
     /// a conversation's next turn loads its KV back instead of computing its history again. A
-    /// running one that has to give way moves there too, and goes on where it stopped. 0 (the
-    /// default) drops them as before. `larch serve` and the app set it from the free disk space:
-    /// agents take turns, so the pool is short of the waiting ones while others run.
+    /// running one that has to give way moves there too, and goes on where it stopped. A hybrid's
+    /// prompt checkpoints go to files of their own there too (`LARCH_CHECKPOINT_FILES=0` keeps them
+    /// in host memory) and take up to half of it, at most 8 GiB; the parked KV and states the
+    /// rest, so together they stay within it. 0 (the default) drops them as before. `larch serve`
+    /// and the app set it from the free disk space: agents take turns, so the pool is short of the
+    /// waiting ones while others run.
     pub kv_spill_bytes: usize,
     /// The folder those unnamed files (and hybrid states past host memory) go in; None: the temp
     /// folder, which is memory on Linux distributions that mount it as tmpfs. `larch serve` and
@@ -799,8 +802,8 @@ pub struct EngineOptions {
     /// With a drafter: the most guesses a check tries, 0 for the drafter's block length less one
     /// (a block of 16 guesses 15; a recurrent model's spare state bounds either to 7), or 3 for the
     /// MTP block, llama.cpp's default.
-    /// LARCH_DRAFTER_GUESSES initializes it; default 7 ([`DRAFTER_GUESSES`]), the MTP block's too
-    /// (0 asks for its 3).
+    /// LARCH_DRAFTER_GUESSES initializes it; default [`DRAFTER_GUESSES`] (7 on a Mac), the MTP
+    /// block's too (0 asks for its 3).
     pub drafter_guesses: u32,
     /// The most sequences a step checks guesses for, however many decode: the rest decode one
     /// row a step on the plain decode kernels, and the measured step cost picks each check's
@@ -826,12 +829,12 @@ pub struct EngineOptions {
     pub documents: Option<DocumentsPlan>,
 }
 
-/// [`EngineOptions::drafter_guesses`] where LARCH_DRAFTER_GUESSES is unset: 7, the setting of every
-/// multi-chat drafter measurement since 9 Dec (24 GB M5, q36, 4/8/16 chats, the guess pool picking
-/// each check's guesses from the step cost). It was 4 when each check took its full count: on the
-/// M5 a full block then kept ~2.4 guesses a round and ran at 0.5x, a block of 4 at ~1.1-1.45x.
-/// LARCH_DRAFTER_GUESSES=4 gives the old default.
-pub const DRAFTER_GUESSES: u32 = 7;
+/// [`EngineOptions::drafter_guesses`] where LARCH_DRAFTER_GUESSES is unset: on a Mac ([`MAC`]) 7,
+/// the setting of every multi-chat drafter measurement since 9 Dec (24 GB M5, q36, 4/8/16 chats,
+/// the guess pool picking each check's guesses from the step cost); elsewhere 4, as before, until
+/// a run there measures 7. It was 4 when each check took its full count: on the M5 a full block
+/// then kept ~2.4 guesses a round and ran at 0.5x, a block of 4 at ~1.1-1.45x.
+pub const DRAFTER_GUESSES: u32 = if MAC { 7 } else { 4 };
 
 /// The most guesses one check step tries: with the last token, 16 rows, the most a Metal step
 /// runs through the one-row decode's mmvq kernels.
@@ -911,16 +914,20 @@ impl EngineOptions {
         (self.drafter_auto.as_ref()).filter(|&a| self.drafter.as_ref().is_none_or(|d| d == a))
     }
 
+    /// These options for another model: a projector and an automatic drafter belong to the model
+    /// they came with, so another model loads without them. A drafter the user named stays.
+    pub(crate) fn forget_sidecars(&mut self) {
+        if self.auto_drafter().is_some() {
+            self.drafter = None;
+        }
+        (self.mmproj, self.drafter_auto) = (None, None);
+    }
+
     /// These options reloading onto `model`: a drafter named by the old model's own path still
     /// means the model's own block, and that path now names another file.
     pub(crate) fn onto(mut self, model: PathBuf) -> EngineOptions {
-        // A projector and an automatic drafter belong to the model they came with: another model
-        // loads without them.
         if model != self.model {
-            if self.auto_drafter().is_some() {
-                self.drafter = None;
-            }
-            (self.mmproj, self.drafter_auto) = (None, None);
+            self.forget_sidecars();
         }
         if self.mtp() {
             self.drafter = Some(PathBuf::from("mtp"));

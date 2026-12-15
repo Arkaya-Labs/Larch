@@ -127,7 +127,8 @@ static larch_status short_conv(larch_stream* s, const larch_tensor* const* t, co
                                uint32_t offset) {
   return lacking(larch_short_conv(s, t[0], t[1], t[2], t[3], st, offset, t[4], t[5], t[6], t[7]));
 }
-// attn_rel on an 8-bit pool must be refused on a GPU even where it exists, as attn.
+// attn_rel on an 8-bit pool: the GPU backends refuse every one (Metal's kernels read f16 pages only, though it has
+// q8_0 pages for the other ops), so its status is checked as it is, where lacking() would pass a refusal.
 static larch_status attn_rel(larch_stream* s, const larch_tensor* const* t) {
   const larch_status got =
       larch_attn_rel(s, t[0], pool(t[1]), t[2], t[3], t[4], t[5], t[6], t[7], t[8], 2, 0, 0.35f, t[9]);
@@ -1027,8 +1028,10 @@ static int check(larch_device* dev, larch_stream* s, const op& o, bool dtypes) {
       const bool plane = (PLANES >> pick[i] & 1) && (o.args[i].allowed & QUANT) && o.args[i].free != POOL;
       planes = planes || plane;
       allowed = allowed && (plane || (o.args[i].allowed >> pick[i] & 1));
-      // The 8-bit pages this GPU backend lacks: all of them but Metal's q8_0.
-      unpaged = unpaged || (o.args[i].free == POOL && pick[i] != LARCH_F16 && !(on_metal && pick[i] == LARCH_Q8_0));
+      // The 8-bit pages this GPU backend lacks: all of them but Metal's q8_0, which Metal's attn_rel lacks too
+      // (Inkling 2's kernels read f16 pages).
+      const bool metal_q8 = on_metal && pick[i] == LARCH_Q8_0 && !o.name.starts_with("attn_rel");
+      unpaged = unpaged || (o.args[i].free == POOL && pick[i] != LARCH_F16 && !metal_q8);
       const bool q2_kernel = on_cuda && (o.name.starts_with("embed") || o.name.starts_with("dequant") ||
                                          o.name.starts_with("mmvq_id"));
       may_lack = may_lack || pick[i] == LARCH_Q3_K || pick[i] == LARCH_NVFP4 || (pick[i] == LARCH_Q2_K && !q2_kernel) ||
@@ -1038,8 +1041,8 @@ static int check(larch_device* dev, larch_stream* s, const op& o, bool dtypes) {
       combo += (i ? ", " : "") + std::string(NAMES[pick[i]]);
     }
     // A GPU backend refuses a valid call on 8-bit pages it lacks, never runs it: CUDA and HIP read every page as
-    // f16, Metal has q8_0 but not fp8_e4m3. Metal's q8_0 output is checked against the CPU reference's in
-    // metal_compare (kv_q8).
+    // f16, Metal has q8_0 (but for attn_rel) and not fp8_e4m3. Metal's q8_0 output is checked against the CPU
+    // reference's in metal_compare (kv_q8).
     const larch_status want = !allowed                         ? LARCH_ERR_INVALID_ARG
                               : planes || (on_gpu && unpaged) ? LARCH_ERR_UNSUPPORTED
                                                               : LARCH_OK;

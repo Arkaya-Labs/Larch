@@ -146,16 +146,6 @@ const NO_MODEL: &str = "Load a model first.";
 /// `NO_MODEL` while one loads: a message sent then was told to load the model just loaded.
 const LOADING: &str = "The model is still loading. Try again once it is ready.";
 const PARKED: &str = "Approve or discard this chat's code packet first.";
-/// Why images cannot go to the loaded model: its projector failed to load (`why`), or it has none
-/// (the agent's own answer to an image on a text-only model).
-fn no_vision(why: Option<&str>) -> String {
-    match why {
-        Some(why) => {
-            format!("This model's vision projector did not load ({why}), so it can't see images.")
-        }
-        None => larch_agent::NO_VISION.into(),
-    }
-}
 /// The window a load asks for. Set in settings.json (`set`), that one, which then stays what it is.
 /// Else the largest the memory holds, up to the model's own (as `larch serve`'s): the weights are
 /// placed for the default context, and the load grows it with what is left. Helpers still run
@@ -444,7 +434,7 @@ struct Loaded {
     prefix_cache: bool,
     /// A vision projector beside the model loaded with it (`mmproj_beside`): chats take images.
     vision: bool,
-    /// Why the projector beside the model did not load, when one is there and did not.
+    /// Why chats take no images: the projector beside the model does not run here, or did not load.
     vision_error: Option<String>,
     /// Encodes attached images ahead of their turn, with a vision model.
     prepare: Option<Preparer>,
@@ -1094,7 +1084,10 @@ impl App {
     fn model_entry(&self, path: PathBuf) -> Option<ModelEntry> {
         let (file, g) = ModelFile::open(&path).ok()?;
         let size_bytes = file.len();
-        let text = |key: &str| g.get(key).and_then(Value::as_str).map(str::to_owned);
+        let arch = g
+            .get("general.architecture")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         let supported = runnable(&g);
         let fit = match supported
             .then(|| fit_estimate(&LoadOptions::new(path.clone(), self.inner.device)))
@@ -1111,13 +1104,8 @@ impl App {
         };
         let quant = quant_label(&g, &g.tensors);
         Some(ModelEntry {
-            name: text("general.name").unwrap_or_else(|| {
-                path.file_stem()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into()
-            }),
-            arch: text("general.architecture").unwrap_or_default(),
+            name: model_display_name(&g, &path),
+            arch: arch.into(),
             path: path.to_string_lossy().into(),
             quant,
             size_bytes,
@@ -1169,7 +1157,7 @@ impl App {
         };
         let emit = &self.inner.emit;
         emit(Event::Health(Health::Loading));
-        let (arch, xml_body) = gguf_tools(Path::new(path));
+        let (arch, xml_body, name) = gguf_chat_info(Path::new(path));
         let mut opts = LoadOptions::new(path.into(), self.inner.device);
         // LoadOptions::new has read the variable already, and an unparsable one as 0.
         if !std::env::var("LARCH_PREFIX_CACHE_BLOCKS").is_ok_and(|v| v.parse::<usize>().is_ok()) {
@@ -1184,28 +1172,41 @@ impl App {
         // LARCH_KV_DTYPE=f16 keeps 16-bit).
         larch::set_kv_dtype(&mut opts);
         window(&mut opts, self.inner.max_context, self.inner.coding_on());
-        // A DFlash drafter beside the model guesses for the chats memory allows; the load plans
-        // it and goes without it where it would cost a chat (LARCH_DRAFTER_BESIDE=0: none).
+        // On a Mac a drafter beside the model guesses for the chats memory allows; the load plans
+        // it and goes without it where it would cost a chat (LARCH_DRAFTER_BESIDE: 0 none, 1 off
+        // a Mac too).
         larch::set_drafter_beside(&mut opts);
         // A vision projector beside the model loads with it (the engine makes room for a few
         // images); one that will not (a backend without the vision ops, a device without the room)
         // leaves the model to load alone, as it did before projectors were looked for, and the app
         // says why (`AppState::vision_error`).
         let plain = opts.clone();
-        opts.mmproj = mmproj_beside(Path::new(path));
+        let beside = projector_beside(Path::new(path));
+        opts.mmproj = beside.clone().filter(|&(_, runs)| runs).map(|(p, _)| p);
         let with_mmproj = opts.mmproj.is_some();
+        // A projector of the model's own that this platform does not run is a gap in larch, not
+        // in the user's files, and the message says so.
+        let mut vision_error = (beside.is_some() && !with_mmproj)
+            .then(|| format!("{name} doesn't support image uploads on Mac yet."));
         let mut loaded = larch_agent::load_fitting(opts, Larch::load).map(|(larch, _)| larch);
-        let mut vision_error = None;
         if with_mmproj && let Err(e) = &loaded {
-            vision_error = Some(e.to_string());
+            // The engine's own reason goes to the log, not to the person attaching an image.
+            let file = Path::new(path).file_name().unwrap_or_default();
+            eprintln!(
+                "the vision projector beside {} did not load: {e}",
+                file.to_string_lossy()
+            );
+            vision_error = Some(format!(
+                "{name} couldn't load its image support, so it can't see images. Text chat still works."
+            ));
             loaded = larch_agent::load_fitting(plain, Larch::load).map(|(larch, _)| larch);
         }
         {
             let mut failed =
                 (self.inner.projector_errors.lock()).unwrap_or_else(PoisonError::into_inner);
             match &vision_error {
-                Some(e) => failed.insert(path.into(), e.clone()),
-                None => failed.remove(path),
+                Some(e) if with_mmproj => failed.insert(path.into(), e.clone()),
+                _ => failed.remove(path),
             };
         }
         let mut st = self.inner.lock();
@@ -1770,7 +1771,7 @@ impl App {
         let st = self.inner.lock();
         if !st.model.as_ref().is_some_and(|m| m.vision) {
             let why = st.model.as_ref().and_then(|m| m.vision_error.as_deref());
-            return Err(no_vision(why));
+            return Err(why.unwrap_or(larch_agent::NO_VISION).into());
         }
         let (images, taken): (Vec<_>, Vec<_>) = (refs.iter())
             .map(|r| {
@@ -3615,14 +3616,25 @@ fn read_image(file: &Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// The vision projector beside the model at `model`: the `mmproj*.gguf` in its folder that
-/// [`pick_projector`] pairs with it, or the folder's one projector beside its one model when that
-/// projector's name names no model (`mmproj-model-f16.gguf`, as some repos ship it). Only a projector
-/// larch reads by its header (InternVL's, Qwen3-VL's or Inkling 2's); on a Mac only Inkling 2's, the
+/// The vision projector beside the model at `model` that loads with it here: [`projector_beside`]'s,
+/// when this platform runs its kind.
+fn mmproj_beside(model: &Path) -> Option<PathBuf> {
+    projector_beside(model)
+        .filter(|&(_, runs)| runs)
+        .map(|(p, _)| p)
+}
+
+/// The vision projector beside the model at `model`, and whether this platform runs its kind: the
+/// `mmproj*.gguf` in its folder that [`pick_projector`] pairs with it, or the folder's one projector
+/// beside its one model when that projector's name names no model (`mmproj-model-f16.gguf`, as some
+/// repos ship it). Only a projector larch reads by its header (InternVL's, Qwen3-VL's or Inkling
+/// 2's) whose rows are the model's width: the engine refuses any other at load (`MISMATCH`), and a
+/// generic name can pair another model's projector left in the folder. A model whose header does
+/// not read here keeps the projector, and its load says why. On a Mac only Inkling 2's runs, the
 /// one whose image gate has run on Metal (InternVL's and Qwen's encoders have not been checked there).
 // ponytail: Metal has every op InternVL's and Qwen's encoders use; widen this once their image gates
 // (vision.rs's and qwen_vision.rs's) pass on a Mac.
-fn mmproj_beside(model: &Path) -> Option<PathBuf> {
+fn projector_beside(model: &Path) -> Option<(PathBuf, bool)> {
     let base = model.file_name()?.to_str()?;
     let (projectors, models) = ggufs_beside(model);
     let names = || projectors.iter().filter_map(|p| p.file_name()?.to_str());
@@ -3636,11 +3648,20 @@ fn mmproj_beside(model: &Path) -> Option<PathBuf> {
     let path = projectors
         .iter()
         .find(|p| p.file_name() == Some(name.as_ref()))?;
-    let here =
-        |c: ProjectorConfig| !cfg!(target_os = "macos") || matches!(c, ProjectorConfig::Inkling(_));
-    vision_projector(path)
-        .filter(|&c| here(c))
-        .map(|_| path.clone())
+    let config = vision_projector(path)?;
+    if model_width(model).is_some_and(|d| d != config.proj_dim()) {
+        return None;
+    }
+    let runs = !cfg!(target_os = "macos") || matches!(config, ProjectorConfig::Inkling(_));
+    Some((path.clone(), runs))
+}
+
+/// The width of the model at `model` (its `d_model`), from its header; None when that does not read.
+fn model_width(model: &Path) -> Option<u32> {
+    let file = File::open(model).ok()?;
+    let len = file.metadata().ok()?.len();
+    let g = Gguf::read(BufReader::new(file), len).ok()?;
+    ModelConfig::from_gguf(&g).ok().map(|c| c.d_model)
 }
 
 /// The projectors that may go with the model at `model`: those in its folder, then, for a model in
@@ -3898,9 +3919,24 @@ fn main_quant<'a>(tensors: impl IntoIterator<Item = &'a TensorInfo>) -> String {
         .map_or_else(String::new, |d| format!("{d:?}"))
 }
 
-/// GGUF `general.architecture`, empty when the header cannot be read (the load then says why), and
-/// whether the chat template asks for the XML tool-call body, as `larch-agent code` reads them.
-fn gguf_tools(path: &Path) -> (String, bool) {
+/// The name shown in the model picker and in messages about the model.
+fn model_display_name(g: &Gguf, path: &Path) -> String {
+    g.get("general.name").and_then(Value::as_str).map_or_else(
+        || {
+            path.file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        },
+        str::to_owned,
+    )
+}
+
+/// GGUF `general.architecture`, whether the chat template asks for the XML tool-call body, as
+/// `larch-agent code` reads them, and the model's display name ([`model_display_name`]). The
+/// architecture is empty when the header cannot be read (the load then says why), and the name is
+/// then the file's stem.
+fn gguf_chat_info(path: &Path) -> (String, bool, String) {
     let read = || {
         let file = File::open(path).ok()?;
         let len = file.metadata().ok()?.len();
@@ -3910,9 +3946,13 @@ fn gguf_tools(path: &Path) -> (String, bool) {
         Some((
             arch.to_owned(),
             template.is_some_and(larch::toolcall::xml_body),
+            model_display_name(&g, path),
         ))
     };
-    read().unwrap_or_default()
+    read().unwrap_or_else(|| {
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        (String::new(), false, stem.into_owned())
+    })
 }
 
 /// The user's home folder, the one the agent's file tools may use.

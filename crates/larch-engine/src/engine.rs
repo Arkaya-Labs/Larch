@@ -21,8 +21,8 @@ use larch_model::projector::{ImagePixels, Projector, ProjectorConfig};
 use larch_model::qwen_vision::EncodeJob;
 use larch_model::vision::IMAGE_TOKEN;
 use larch_model::{
-    DflashDrafter, EmbedRun, HostRows, IMAGE_CONTEXT, Model, ModelConfig, MtpDrafter, PageSpec,
-    StateBatch, StepBatch, Taps, Transformer,
+    DflashDrafter, EmbedRun, Grown, HostRows, IMAGE_CONTEXT, Model, ModelConfig, MtpDrafter,
+    PageSpec, StateBatch, StepBatch, Taps, Transformer,
 };
 use larch_records::{
     AbArm, AbCommand, AbEnd, AbReply, ActivationClass, ActivationEvent, ActivationResult,
@@ -1043,14 +1043,20 @@ pub(crate) struct Engine {
     kv_stages: KvStages,
 }
 
-/// The link buffers of [`kv_stage`]'s spills: those free, and the channel the writing threads give
-/// them back on.
+/// The link buffers of [`kv_stage`]'s spills: those free, the channel the writing threads give
+/// them back on, and those the threads hold until they do.
 struct KvStages {
     free: Vec<KvStage>,
     back: (
         std::sync::mpsc::Sender<KvStage>,
         std::sync::mpsc::Receiver<KvStage>,
     ),
+    /// Stages lent to writing threads and not given back yet, and their bytes: link memory a
+    /// thread owns until its file is flushed, which a reload's fit must not count free.
+    lent: usize,
+    lent_bytes: u64,
+    /// The bytes [`Self::room`] lets stages lent at once hold: [`KV_STAGES_LENT_BYTES`].
+    cap: u64,
 }
 
 /// A [`kv_stage`] link buffer: the device's side and the host's.
@@ -1061,34 +1067,88 @@ impl Default for KvStages {
         Self {
             free: Vec::new(),
             back: channel(),
+            lent: 0,
+            lent_bytes: 0,
+            cap: KV_STAGES_LENT_BYTES,
         }
     }
 }
 
 impl KvStages {
+    /// Counts a stage of `bytes` as a writing thread's until it gives it back ([`Self::take_back`]).
+    fn lend(&mut self, bytes: u64) {
+        self.lent += 1;
+        self.lent_bytes += bytes;
+    }
+
+    /// A stage of `bytes` given back, or gone with a write that never started: no longer lent.
+    fn unlend(&mut self, bytes: u64) {
+        self.lent = self.lent.saturating_sub(1);
+        self.lent_bytes = self.lent_bytes.saturating_sub(bytes);
+    }
+
+    fn returned(&mut self, stage: &KvStage) {
+        self.unlend(stage.0.bytes());
+    }
+
+    /// Whether a stage of `bytes` may be lent beside the stages lent already (to writing threads,
+    /// or staged earlier in this step): one always may, more only within [`Self::cap`]; else its
+    /// spill goes through [`kv_to_file`] on the engine thread, which holds no link memory past its
+    /// write.
+    fn room(&self, bytes: u64) -> bool {
+        self.lent == 0 || self.lent_bytes.saturating_add(bytes) <= self.cap
+    }
+
     /// Takes the stages the writing threads gave back: [`KV_STAGES_KEPT`] stay free for later
     /// spills, the rest leave link memory. Every turn, idle or not, so no stage outlives its
     /// write by more than a turn once spills stop.
     fn take_back(&mut self) {
         while let Ok(stage) = self.back.1.try_recv() {
+            self.returned(&stage);
             if self.free.len() < KV_STAGES_KEPT {
                 self.free.push(stage);
             }
         }
     }
 
-    /// Frees every stage given back, the kept ones too, so a reload's fit counts their memory
-    /// free; a write still running hands its stage back after.
-    fn release(&mut self) {
+    /// Frees every stage, the kept ones too, after waiting for the writing threads to give back
+    /// those they hold, so a reload's fit counts all their memory free. A thread that has not
+    /// given its stage back within `wait` (its disk stalled) is left to free it when it ends.
+    fn release(&mut self, wait: Duration) {
         self.free.clear();
-        while self.back.1.try_recv().is_ok() {}
+        let until = Instant::now() + wait;
+        while self.lent > 0 {
+            let left = until.saturating_duration_since(Instant::now());
+            match self.back.1.recv_timeout(left) {
+                Ok(stage) => self.returned(&stage),
+                Err(_) => {
+                    eprintln!(
+                        "larch: {} spill writes still hold {} MiB of link memory at a reload",
+                        self.lent,
+                        self.lent_bytes >> 20
+                    );
+                    break;
+                }
+            }
+        }
+        while let Ok(stage) = self.back.1.try_recv() {
+            self.returned(&stage);
+        }
     }
 }
 
 /// Link buffers [`KvStages`] keeps free between spills.
-// ponytail: two of any size, as large as the spills they served; a byte ceiling on those kept and
-// in flight once a spill's size shows in memory pressure.
+// ponytail: two of any size, as large as the spills they served.
 const KV_STAGES_KEPT: usize = 2;
+
+/// The link memory spills may hold in stages lent to writing threads ([`KvStages::room`]) before
+/// the next spills write on the engine thread instead; one spill stages whatever its size.
+// ponytail: about two q36 conversations' KV at 16K tokens; tune it once LARCH_PREFIX_DIAGNOSTICS'
+// larch_kv_spill lines show spills going synchronous under load.
+const KV_STAGES_LENT_BYTES: u64 = 1 << 30;
+
+/// How long a reload waits for spill writes to give their link memory back before its fit.
+const KV_STAGES_RELEASE_WAIT: Duration = Duration::from_secs(30);
 
 /// LARCH_KV_SPILL_ASYNC=0: a parked sequence's KV leaves the pool for its file on the engine
 /// thread, a download a span a layer and the write, before the step, as before. By default
@@ -1112,8 +1172,10 @@ struct StagedKv {
 
 /// Copies `blocks` of every one of the pool's `layers` into a link buffer (a free one of `stages`,
 /// else a new one) on the device, in stream order, with no wait: one copy of K and one of V a run
-/// of consecutive ids a layer. None where the backend has no link memory or no device copy, for
-/// [`kv_to_file`] instead.
+/// of consecutive ids a layer. The buffer counts as lent ([`KvStages::lend`]) at its own size,
+/// which a reused one may pass the spill's, as soon as it is taken, so the spills of one step stay
+/// within [`KvStages::room`] together; whoever drops the [`StagedKv`] unlends it. None where the
+/// backend has no link memory or no device copy, or there is no room, for [`kv_to_file`] instead.
 fn kv_stage(
     s: &larch_kernels::Stream,
     (k_pool, v_pool): (&Buffer, &Buffer),
@@ -1129,15 +1191,22 @@ fn kv_stage(
         .map(|span| 2 * span_ids(blocks, &order[span.clone()]).1 * block)
         .sum();
     let need = (per * layers) as u64;
-    let at = stages.free.iter().position(|(b, _)| b.bytes() >= need);
+    // The smallest free stage that holds the spill, if room allows its size; else a new one.
+    let at = (stages.free.iter().enumerate())
+        .filter(|(_, (b, _))| b.bytes() >= need && stages.room(b.bytes()))
+        .min_by_key(|(_, (b, _))| b.bytes())
+        .map(|(i, _)| i);
     let stage = match at {
         Some(i) => stages.free.swap_remove(i),
+        None if !stages.room(need) => return Ok(None),
         None => match Buffer::alloc_link(s.device(), need.max(1)) {
-            Ok(made) => made,
-            Err(KError::Unsupported | KError::Oom) => return Ok(None),
+            Ok(made) if stages.room(made.0.bytes()) => made,
+            Ok(_) | Err(KError::Unsupported | KError::Oom) => return Ok(None),
             Err(e) => return Err(e),
         },
     };
+    let bytes = stage.0.bytes();
+    stages.lend(bytes);
     let mut off = 0u64;
     for layer in 0..layers as u64 {
         for span in &spans {
@@ -1149,10 +1218,14 @@ fn kv_stage(
                     Ok(()) => off += n,
                     // No device copy: the first copy fails, so nothing was staged.
                     Err(KError::Unsupported) => {
+                        stages.unlend(bytes);
                         stages.free.push(stage);
                         return Ok(None);
                     }
-                    Err(e) => return Err(e),
+                    Err(e) => {
+                        stages.unlend(bytes);
+                        return Err(e);
+                    }
                 }
             }
         }
@@ -2490,6 +2563,30 @@ pub(crate) fn hybrid_slots(seats: u32, arch: Option<larch_model::Arch>) -> u32 {
 thread_local! {
     /// Stands a cap in for LARCH_HYBRID_SLOTS's (read once a process).
     static FAKE_HYBRID_SLOTS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The most bytes the files in the engine's spill directory held just after a checkpoint's
+    /// file was written, on Linux, where the open files show (`test_dir_bytes`).
+    static CHECKPOINT_DISK_PEAK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The bytes of the files this process holds open in `opts.kv_spill_dir`, unnamed ones included
+/// (they stay on disk while open): 0 with no directory, or off Linux.
+#[cfg(test)]
+fn test_dir_bytes(opts: &crate::EngineOptions) -> usize {
+    let Some(dir) = opts.kv_spill_dir.as_deref() else {
+        return 0;
+    };
+    let Ok(fds) = std::fs::read_dir("/proc/self/fd") else {
+        return 0;
+    };
+    (fds.flatten())
+        .filter(|fd| std::fs::read_link(fd.path()).is_ok_and(|to| to.starts_with(dir)))
+        .filter_map(|fd| std::fs::metadata(fd.path()).ok())
+        .map(|m| m.len() as usize)
+        .sum()
 }
 
 /// [`hybrid_slots`]' cap for LARCH_HYBRID_SLOTS's value `asked` on a model of `arch`: the arch's own
@@ -4891,49 +4988,67 @@ impl Engine {
         let (layers, block) = kv_layout(loaded.model.config(), loaded.kv_dtype);
         let shape = (self.sched.blocks.total() as u64, layers, block);
         let diag = std::env::var("LARCH_PREFIX_DIAGNOSTICS").is_ok_and(|v| v == "1");
-        let mut out = std::mem::take(&mut self.sched.kv_out);
+        let mut out = self.sched.take_kv_out();
         let mut staged = Vec::new();
         if kv_spill_async() && !out.is_empty() {
             let t0 = Instant::now();
             let mut sync = Vec::new();
-            for (session, blocks) in out {
+            // A device error drops the stages of this step's spills, so they are lent no longer.
+            let unlend = |st: &mut KvStages, staged: &[(u64, StagedKv)]| {
+                (staged.iter()).for_each(|(_, kv)| st.unlend(kv.stage.0.bytes()));
+            };
+            for (spill, blocks) in out {
                 let kv = (&loaded.k, &loaded.v);
-                match kv_stage(&self.s, kv, shape, &blocks, &mut self.kv_stages)? {
-                    Some(st) => staged.push((session, st)),
-                    None => sync.push((session, blocks)),
+                match kv_stage(&self.s, kv, shape, &blocks, &mut self.kv_stages) {
+                    Ok(Some(st)) => staged.push((spill, st)),
+                    Ok(None) => sync.push((spill, blocks)),
+                    Err(e) => {
+                        unlend(&mut self.kv_stages, &staged);
+                        return Err(e);
+                    }
                 }
             }
             out = sync;
             // One wait for every staged spill, before the step writes their blocks again.
-            if !staged.is_empty() {
-                self.s.sync()?;
+            if !staged.is_empty()
+                && let Err(e) = self.s.sync()
+            {
+                unlend(&mut self.kv_stages, &staged);
+                return Err(e);
             }
             if diag && !staged.is_empty() {
                 let ms = t0.elapsed().as_secs_f64() * 1e3;
                 eprintln!("larch_kv_spill,staged,{},{ms:.1}", staged.len());
             }
         }
-        for (session, st) in staged {
+        for (spill, st) in staged {
             let dir = self.opts.kv_spill_dir.as_deref();
             let file = unnamed_file(dir).and_then(|f| Ok((f.try_clone()?, f)));
             let back = self.kv_stages.back.0.clone();
+            // Lent since kv_stage took it, before the thread runs, so its give-back never comes
+            // first.
+            let bytes = st.stage.0.bytes();
             let job = file.and_then(|(mine, theirs)| {
                 let job = std::thread::Builder::new()
                     .name("larch-kv-write".into())
                     .spawn(move || st.write(theirs, back))?;
                 Ok((mine, job))
             });
+            if job.is_err() {
+                // The stage went with the write that never started.
+                self.kv_stages.unlend(bytes);
+            }
             match job {
-                Ok((file, job)) => self.sched.kv_spilled_writing(session, file, job),
+                Ok((file, job)) => self.sched.kv_spilled_writing(spill, file, job),
                 Err(e) => {
                     eprintln!(
                         "larch: a parked conversation's KV could not move to disk ({e}); it goes whole"
                     );
-                    self.sched.kv_spilled(session, None);
+                    self.sched.kv_spilled(spill, None);
                 }
             }
         }
-        for (session, blocks) in out {
+        for (spill, blocks) in out {
             let (t0, mut took) = (Instant::now(), [Duration::ZERO; 2]);
             let dir = self.opts.kv_spill_dir.as_deref();
             let file = kv_to_file(
@@ -4949,7 +5064,7 @@ impl Engine {
                 let (all, [down, write]) = (ms(t0.elapsed()), took.map(ms));
                 // The time off the device, then writing.
                 let n = blocks.len();
-                eprintln!("larch_kv_spill,out,{session},{n},{all:.1},{down:.1},{write:.1}");
+                eprintln!("larch_kv_spill,out,{spill},{n},{all:.1},{down:.1},{write:.1}");
             }
             let file = file.inspect_err(|e| {
                 static SAID: AtomicBool = AtomicBool::new(false);
@@ -4959,7 +5074,7 @@ impl Engine {
                     );
                 }
             });
-            self.sched.kv_spilled(session, file.ok());
+            self.sched.kv_spilled(spill, file.ok());
         }
         // After the spills read their blocks (the page store may take them) and before the loads
         // write theirs (they may be pages just moved out).
@@ -5075,7 +5190,10 @@ impl Engine {
             };
             touch_mark("cut", &mut state);
             let t1 = Instant::now();
-            if self.saves.on {
+            // A turn that ended in this step parked here: the next step's complete forgets which
+            // turn parked ([`Scheduler::keep_cut`]) before a queued copy would land, so its cut
+            // is copied now. A running turn is still a request when the copy lands.
+            if self.saves.on && self.sched.req(id).is_some() {
                 match (self.saves).queue(&**model, &self.s, slot, state, SaveTo::Cut(id, n))? {
                     None => {
                         save_mark("cut_queued", t0, t1);
@@ -5105,6 +5223,9 @@ impl Engine {
                 if !prefix.wants_checkpoint(block) || !prefix.fits(n) {
                     continue;
                 }
+                // Room first: the new file is written beside the old ones, so it goes within the
+                // budget only if they have already given way.
+                prefix.make_room(n);
                 if (self
                     .stage
                     .try_reserve_exact(n.saturating_sub(self.stage.len())))
@@ -5123,6 +5244,8 @@ impl Engine {
                 let t2 = Instant::now();
                 let file = (unnamed_file(self.opts.kv_spill_dir.as_deref()))
                     .and_then(|mut f| f.write_all(&self.stage).map(|()| f));
+                #[cfg(test)]
+                CHECKPOINT_DISK_PEAK.with(|p| p.set(p.get().max(test_dir_bytes(&self.opts))));
                 match file {
                     Ok(file) => self.sched.prefix.keep_file(block, file, n),
                     Err(e) => {
@@ -5405,6 +5528,9 @@ impl Engine {
             };
             let documents = change.documents;
             let same_model = change.model.is_none();
+            // Another model: a new path, or a custom loader's model, which nothing ties to the
+            // file the options name. The crowd's plan and the drafter switch belong to the old one.
+            let replaced = !same_model || load.is_some();
             // The context clients were told (`/v1/models`, `larch launch`), which a seat or drafter
             // switch's reload of a context left to the load should not take from them.
             let told = (same_model
@@ -5416,6 +5542,9 @@ impl Engine {
             .then(|| self.window());
             if let Some(path) = change.model {
                 opts = opts.onto(path);
+            } else if load.is_some() {
+                // A custom loader's model is another model even on the same path.
+                opts.forget_sidecars();
             }
             if let Some(context) = change.max_context {
                 opts.max_context = context;
@@ -5454,6 +5583,12 @@ impl Engine {
                 cfg.values[knob_id::DECODE_GRAPHS as usize] = self.graphs_before_custom;
             }
             torn_down = true;
+            // A crowd's plan belongs to the model whose drafter the switch took off
+            // ([`Partial::crowd`]), as that switch does (reset once it loads): another model plans
+            // as its cold load would.
+            if replaced {
+                self.partial.crowd = false;
+            }
             // The pinned chains and their checkpoints are taken first: the checkpoints go before the
             // carry takes host memory, which they would stack on.
             let pins = match same_model && !custom_loader {
@@ -5498,7 +5633,7 @@ impl Engine {
             self.sched.drafter = Box::<SuffixDrafter>::default();
             self.sh.adapter_version.store(0, Ordering::Release);
             drop(self.loaded.take());
-            self.kv_stages.release();
+            self.kv_stages.release(KV_STAGES_RELEASE_WAIT);
             if self.failed() {
                 // Teardown may outlive the watchdog. Unused captures can own failed resources.
                 std::mem::forget(load);
@@ -5571,7 +5706,7 @@ impl Engine {
             });
             self.opts = opts;
             // A drafter the switch took off belongs to the model it came with.
-            if !same_model {
+            if replaced {
                 self.drafter_switch = DrafterSwitch::default();
             }
             self.sched.pin_mark = self.opts.pin_mark.unwrap_or(crate::sched::PIN_MARK);
@@ -5817,19 +5952,22 @@ impl Engine {
         }
     }
 
-    /// A hybrid whose every state slot runs while a request waits grows its state toward
+    /// A hybrid whose every seat's state slot runs while a request waits grows its state toward
     /// `max_batch_seqs` (at most [`hybrid_slots`]) from what is free beside the headroom, the
     /// capture arena and the graph quota not yet captured; the request waits while there is no
-    /// room or the model cannot grow, and the next try is [`GROW_RETRY_STEPS`] later.
+    /// room or the model cannot grow, and the next try is [`GROW_RETRY_STEPS`] later. The cut
+    /// saves' scratch slots seat no chat ([`Loaded::seat_slots`]): the grown state holds them past
+    /// the seats.
     fn grow_seats(&mut self) -> Result<(), KError> {
         let loaded = self.loaded.as_mut().expect("loaded engine");
         let slots = loaded.model.state_slots();
+        let seated = loaded.seat_slots();
         let seats = self.cfg.values[knob_id::MAX_BATCH_SEQS as usize] as u32;
         let want = hybrid_slots(seats, Some(loaded.model.config().arch));
         if slots == 0
-            || slots >= want
+            || seated >= want
             || self.sched.n_waiting() == 0
-            || self.sched.n_running() < slots as usize
+            || self.sched.n_running() < seated as usize
             || self.step < self.grow_at
         {
             return Ok(());
@@ -5856,21 +5994,27 @@ impl Engine {
             + loaded.graph_bytes.saturating_sub(used);
         let room = self.s.device().props()?.vram_free.saturating_sub(kept);
         let mark = |grown| grow_mark([slots, grown, want, fed], [whole, total], room);
-        if slots >= want {
+        if seated >= want {
             mark(slots);
             self.grow_at = self.step + GROW_RETRY_STEPS;
             return Ok(());
         }
         // A model that cannot grow its state (Inkling 2 has no `grow_state`) keeps its slots, as
-        // one with no room does: the requests past them wait for a slot, and the step goes on.
-        let grown = match loaded.model.grow_state(&self.s, want, room) {
-            Err(KError::Oom | KError::Unsupported) => slots,
+        // one with no room does: the requests past them wait for a slot, and the step goes on. One
+        // that lost its state fails the step here, before any reads it.
+        let scratch = loaded.scratch_slots;
+        let grown = match loaded.model.grow_state(&self.s, want + scratch, room) {
+            Err(KError::Unsupported) => Grown::Kept(slots),
             r => r?,
         };
+        if let Grown::Moved(_) = grown {
+            // Captures froze the old state's addresses and slot count; a grow that found no memory
+            // put the state back in new buffers too.
+            loaded.graphs.clear();
+        }
+        let grown = grown.slots();
         mark(grown);
         if grown > slots {
-            // Captures froze the old state's addresses and slot count.
-            loaded.graphs.clear();
             self.sched.grow_state_slots(grown);
         } else {
             self.grow_at = self.step + GROW_RETRY_STEPS;
@@ -6060,8 +6204,10 @@ impl Engine {
     /// and waiting requests need more KV blocks than its pool holds
     /// ([`Scheduler::demand_blocks`]); or at least two requests that never started wait, and the
     /// first waiting one was refused KV blocks or every seat was taken where the drafter took
-    /// state slots, or a running sequence was preempted for blocks. A stretch ends at the first
-    /// step without it; LARCH_PRESSURE_LOG=1 logs each one (`larch_pressure`).
+    /// state slots, or a running sequence was preempted for blocks; or one waits for the single
+    /// seat the drafter left, where it would wait out the whole answer before it beside the
+    /// plain plan's seats. A stretch ends at the first step without it; LARCH_PRESSURE_LOG=1 logs
+    /// each one (`larch_pressure`).
     ///
     /// The demand counts what the refusals miss: chats that each fit, admitted by evicting the
     /// prefix cache that the others' next turns needed, so every turn reads its history again
@@ -6074,7 +6220,8 @@ impl Engine {
         let preempted = plan.preempted_for_blocks;
         let demand = l.draft.is_some()
             && self.sched.demand_blocks() > l.info.deployment.kv_pool_blocks as usize;
-        if !demand && (waiting < 2 || !(kv || seats || preempted > 0)) {
+        let alone = seats && waiting == 1 && l.seat_slots() == 1;
+        if !demand && !alone && (waiting < 2 || !(kv || seats || preempted > 0)) {
             if let Some(p) = self.pressure.take()
                 && std::env::var("LARCH_PRESSURE_LOG").is_ok_and(|v| v == "1")
             {
@@ -6623,11 +6770,18 @@ impl Engine {
             }
         }
         // Each request that was to start at one starts again from what the cache still holds.
+        let repaired = !unread.is_empty();
         for (slot, state) in unread {
             self.sched.checkpoint_load_failed(slot, &state, &mut plan);
         }
         if plan.is_empty() {
             return Ok(());
+        }
+        // The logits rows follow the plan those requests left: the rows after one move up, and it
+        // samples nothing.
+        if repaired {
+            let loaded = self.loaded.as_mut().expect("loaded engine");
+            self.sched.logits(&plan, &mut loaded.staging.rows);
         }
         let model = &mut self.loaded.as_mut().expect("loaded engine").model;
         for &(from, to) in &plan.copies {
@@ -8934,12 +9088,77 @@ mod tests {
                 b
             };
             assert_eq!(read(&mut got), read(&mut want), "{blocks:?}");
-            stages
-                .free
-                .push(stages.back.1.try_recv().expect("the stage comes back"));
+            let back = stages.back.1.try_recv().expect("the stage comes back");
+            stages.returned(&back);
+            stages.free.push(back);
         }
+        assert_eq!((stages.lent, stages.lent_bytes), (0, 0));
         let ghost = kv_stage(&s, (&k, &v), (n_blocks, layers, block), &[40], &mut stages);
         assert!(matches!(ghost, Err(KError::InvalidArg)));
+    }
+
+    /// The spills of one step stage within the lend cap together, each counted at its stage's own
+    /// size: a reused stage bigger than its spill counts whole, and once the cap is reached the
+    /// rest go to [`kv_to_file`]. They used to be lent only after all of them had staged, so a
+    /// step's batch passed the cap, counted at the spills' sizes.
+    #[test]
+    fn one_steps_spills_stage_within_the_lend_cap_at_their_stages_sizes() {
+        let dev = larch_kernels::Device::open(CPU).unwrap();
+        let s = Stream::new(&dev).unwrap();
+        let (block, n_blocks, layers) = (64usize, 40u64, 2usize);
+        let size = layers as u64 * n_blocks * block as u64;
+        let pool = || larch_kernels::Buffer::alloc(&dev, size).unwrap();
+        let (k, v) = (pool(), pool());
+        let shape = (n_blocks, layers, block);
+        let stage =
+            |st: &mut KvStages, blocks: &[u32]| kv_stage(&s, (&k, &v), shape, blocks, st).unwrap();
+        let link = |bytes: u64| larch_kernels::Buffer::alloc_link(&dev, bytes).unwrap();
+        // A spill of one block: 2 x 64 bytes a layer.
+        let need = (2 * block * layers) as u64;
+        let one = link(need).0.bytes();
+
+        // Several spills, each a new stage: as many as the cap holds, then none.
+        let mut st = KvStages {
+            cap: 3 * one,
+            ..KvStages::default()
+        };
+        let staged: Vec<_> = (0..5u32).map(|b| stage(&mut st, &[b])).collect();
+        let kept = staged.iter().filter(|x| x.is_some()).count();
+        assert_eq!(kept, 3, "the cap holds three stages of one block");
+        assert_eq!((st.lent, st.lent_bytes), (3, 3 * one));
+        assert!(staged[3..].iter().all(Option::is_none));
+
+        // A reused stage bigger than its spill counts at its own size.
+        let big = link(8 * need);
+        let big_bytes = big.0.bytes();
+        let mut st = KvStages {
+            cap: big_bytes + one / 2,
+            ..KvStages::default()
+        };
+        st.free.push(big);
+        let first = stage(&mut st, &[1]).expect("the first stages whatever its size");
+        assert_eq!(first.stage.0.bytes(), big_bytes);
+        assert_eq!(st.lent_bytes, big_bytes);
+        assert!(
+            stage(&mut st, &[2]).is_none(),
+            "no room beside the big stage"
+        );
+        // Dropped without a write: whoever drops it unlends it.
+        st.unlend(first.stage.0.bytes());
+        assert_eq!((st.lent, st.lent_bytes), (0, 0));
+
+        // A free stage that would pass the cap is left for a new one of the spill's size.
+        let mut st = KvStages {
+            cap: 2 * one,
+            ..KvStages::default()
+        };
+        let a = stage(&mut st, &[1]).unwrap();
+        st.free.push(link(8 * need));
+        let b = stage(&mut st, &[2]).expect("a new stage of one block fits");
+        assert_eq!(b.stage.0.bytes(), one);
+        assert_eq!((st.lent, st.lent_bytes), (2, 2 * one));
+        assert_eq!(st.free.len(), 1);
+        drop((a, b));
     }
 
     /// Parked KV read back on several threads at once (LARCH_KV_READ_THREADS) lands the same bytes in the same
@@ -13292,6 +13511,109 @@ mod tests {
         }
     }
 
+    /// A hybrid that holds a cut save's scratch slot past its seats (LARCH_CUT_ROOM_PARKED=1)
+    /// grows its state once every seat runs and a request waits, as one without: the scratch slot
+    /// never seats a chat, so the seats gate the grow, and the grown state keeps it past them.
+    #[test]
+    fn a_scratch_slot_leaves_live_seat_growth_on() {
+        let name = format!("larch-scratch-grow-{}.gguf", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, tiny::gguf(Arch::Qwen35, 3)).unwrap();
+        let p = path.clone();
+        let load = Box::new(move |dev: &_, s: &_, rows| {
+            let mut m = Transformer::load(&p, dev, s, rows)?;
+            m.alloc_state(s, 2)?;
+            Ok(Box::new(m) as Box<dyn Model>)
+        });
+        let mut opts = EngineOptions::new(path.clone(), CPU);
+        opts.max_context = 256;
+        opts.knob_overrides = vec![(knob_id::MAX_BATCH_SEQS, 4.0)];
+        let (mut e, h) = Engine::init(opts, load, None).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        // One of the two slots is the cut saves' scratch: one seat.
+        e.loaded.as_mut().unwrap().scratch_slots = 1;
+        assert_eq!(e.limits().max_batch_seqs, 1);
+        let hs: Vec<_> = (0..4u32)
+            .map(|i| h.submit(Request::new(vec![i + 5; 3], 6)).unwrap())
+            .collect();
+        let mut out = vec![Vec::new(); hs.len()];
+        let (mut open, mut together) = (hs.len(), 0);
+        while open > 0 {
+            assert!(e.turn().unwrap());
+            together = together.max(e.sched.n_running());
+            open -= drain(&hs, &mut out);
+        }
+        let l = e.loaded.as_ref().unwrap();
+        assert!(together > 1, "the chats ran one at a time");
+        assert_eq!(l.model.state_slots(), l.seat_slots() + 1);
+        assert!(out.iter().all(|o| o.len() == 6), "{out:?}");
+    }
+
+    /// A live grow through the host whose new state finds no memory puts the old state back in new
+    /// buffers: the engine drops its captures, which froze the old buffers' addresses (a CUDA
+    /// graph's launch then fails), and the chats answer as they do when the grow finds room. One
+    /// that cannot put the state back fails the step at once, so no step reads a state the model
+    /// no longer holds. Debug builds: the kernels' allocation limit is a debug seam.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_grow_with_no_memory_drops_captures_or_fails_the_step() {
+        // `most`: the largest allocation that finds memory while the engine grows, from a slot's
+        // bytes.
+        let run = |tag: &str, most: Option<fn(u64) -> u64>| {
+            let name = format!("larch-grow-oom-{tag}-{}.gguf", std::process::id());
+            let path = std::env::temp_dir().join(name);
+            std::fs::write(&path, tiny::gguf(Arch::Qwen35, 3)).unwrap();
+            let p = path.clone();
+            let load = Box::new(move |dev: &_, s: &_, rows| {
+                let mut m = Transformer::load(&p, dev, s, rows)?;
+                m.alloc_state(s, 1)?;
+                m.set_grow_via_host(true);
+                Ok(Box::new(m) as Box<dyn Model>)
+            });
+            let mut opts = EngineOptions::new(path.clone(), CPU);
+            opts.max_context = 256;
+            opts.knob_overrides = vec![(knob_id::MAX_BATCH_SEQS, 4.0)];
+            let (mut e, h) = Engine::init(opts, load, None).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            let free = e.s.device().props().unwrap().vram_free;
+            let l = e.loaded.as_mut().unwrap();
+            // Room for one slot: a grow to 2 moves the old state through the host.
+            let slot = l.model.state_size() as u64;
+            l.headroom_bytes = free - slot - l.graph_arena_bytes - l.graph_bytes;
+            l.graphs.insert(decode_key(1, 0), Capture::Seen);
+            let hs: Vec<_> = (0..2u32)
+                .map(|i| h.submit(Request::new(vec![i + 5; 3], 6)).unwrap())
+                .collect();
+            let mut out = vec![Vec::new(); hs.len()];
+            assert!(e.turn().unwrap());
+            assert_eq!((e.sched.n_running(), e.sched.n_waiting()), (1, 1));
+            larch_kernels::fail_allocs_over(most.map(|most| most(slot)));
+            let grew = e.turn();
+            larch_kernels::fail_allocs_over(None);
+            let l = e.loaded.as_ref().unwrap();
+            let state = (grew, l.model.state_slots(), l.graphs.is_empty());
+            let mut open = hs.len() - drain(&hs, &mut out);
+            while open > 0 && state.0.is_ok() {
+                assert!(e.turn().unwrap());
+                open -= drain(&hs, &mut out);
+            }
+            (state, out)
+        };
+        let (grown, want) = run("room", None);
+        assert_eq!(grown, (Ok(true), 2, true), "the grow with room");
+        // Every old buffer is smaller than a slot's whole state; the new state's for 2 slots is not.
+        let (back, out) = run("back", Some(|slot| slot - 1));
+        assert_eq!(back, (Ok(true), 1, true), "the grow put back");
+        assert_eq!(out, want);
+        // Only the 1-byte stand-ins find memory.
+        let (lost, _) = run("lost", Some(|_| 1));
+        assert_eq!(
+            lost,
+            (Err(KError::Oom), 0, false),
+            "the grow that lost the state"
+        );
+    }
+
     /// Greedy tokens of 6 hybrid requests on `slots` state slots at `max_batch_seqs` `seats`, and
     /// the slots the model holds once they finished.
     fn hybrid_on_slots(slots: u32, seats: u32) -> (Vec<Vec<u32>>, u32) {
@@ -14915,7 +15237,7 @@ mod tests {
         /// The hybrid tiny model running `turns` one after another, with checkpoints in a budget
         /// of `budget(state bytes)` or with no prefix cache (`None`, today's behaviour), in prompt
         /// chunks of at most `chunk` tokens: each turn's output. With `disk` the engine may write
-        /// to disk, so the checkpoints go to files.
+        /// to disk, so the checkpoints go to files (on every OS here, as by default on a Mac).
         fn hybrid_turns(
             budget: Option<fn(usize) -> usize>,
             chunk: usize,
@@ -14923,6 +15245,7 @@ mod tests {
             disk: bool,
         ) -> Vec<Out> {
             let prefix = if budget.is_some() { 64 } else { 0 };
+            crate::prefix::FAKE_CHECKPOINT_FILES.set(Some(true));
             let (mut e, h) = engine(
                 Arch::Qwen35,
                 0,
@@ -14948,7 +15271,74 @@ mod tests {
             // Each checkpoint the budget holds, there.
             let holds = budget.is_some_and(|b| b(state) >= state);
             assert_eq!(files > 0, disk && holds, "checkpoints in files");
+            crate::prefix::FAKE_CHECKPOINT_FILES.set(None);
             outs
+        }
+
+        /// A checkpoint file that fails to read back in a step beside another chat's prompt: the
+        /// chat that was to start at it goes back to the queue and starts again, and the step's
+        /// logits rows follow the plan it left, so the other chat samples its own rows. Each
+        /// answers as it does alone. The rows used to stay the first plan's: the other chat's row
+        /// lay past the batch, and the step failed (InvalidArg).
+        #[test]
+        fn an_unread_checkpoint_leaves_the_prompt_beside_it_its_rows() {
+            crate::prefix::FAKE_CHECKPOINT_FILES.set(Some(true));
+            let made = || engine(Arch::Qwen35, 0, Box::<SuffixDrafter>::default(), 64, false);
+            let (mut e, h) = made();
+            let state = e.loaded.as_ref().unwrap().model.state_size();
+            e.sched.prefix.state_budget = 8 * state;
+            e.sched.kv_spill_bytes = 1 << 30;
+            // The second chat saves where it leaves the first one's prompt, in a file.
+            for tail in [[50; 9], [60; 9]] {
+                drive(&mut e, &[h.submit(shared(0, &tail)).unwrap()]);
+            }
+            assert!(e.sched.prefix.files() > 0);
+            e.sched.prefix.truncate_files();
+            let other = Request::new((100..108).collect(), 5);
+            let reqs = [shared(0, &[70; 9]), other];
+            let preempted = e.sched.tot.preemptions;
+            let hs: Vec<_> = reqs.iter().map(|r| h.submit(r.clone()).unwrap()).collect();
+            let outs = drive(&mut e, &hs);
+            assert_eq!(
+                e.sched.tot.preemptions,
+                preempted + 1,
+                "the read failed once"
+            );
+            for (r, out) in reqs.into_iter().zip(&outs) {
+                let (mut alone, h) = made();
+                assert_eq!(out.ids, drive(&mut alone, &[h.submit(r).unwrap()])[0].ids);
+            }
+            crate::prefix::FAKE_CHECKPOINT_FILES.set(None);
+        }
+
+        /// Checkpoints written to real files under a budget of two: the files on disk never hold
+        /// more than the budget, even as a new one replaces the oldest. The new file used to be
+        /// written before the old one gave way, so the files held three for a moment.
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn checkpoint_files_on_disk_stay_within_their_budget() {
+            crate::prefix::FAKE_CHECKPOINT_FILES.set(Some(true));
+            let dir = tempfile::tempdir().unwrap();
+            let (mut e, h) = engine(Arch::Qwen35, 0, Box::<SuffixDrafter>::default(), 64, false);
+            e.opts.kv_spill_dir = Some(dir.path().to_path_buf());
+            let state = e.loaded.as_ref().unwrap().model.state_size();
+            e.sched.prefix.state_budget = 2 * state;
+            e.sched.kv_spill_bytes = 1 << 30;
+            crate::engine::CHECKPOINT_DISK_PEAK.set(0);
+            let mut files = 0;
+            for tail in [[50; 9], [60; 9], [70; 9], [80; 9]] {
+                drive(&mut e, &[h.submit(shared(0, &tail)).unwrap()]);
+                files = files.max(e.sched.prefix.files());
+            }
+            assert_eq!(files, 2, "the budget filled");
+            let peak = crate::engine::CHECKPOINT_DISK_PEAK.get();
+            assert!(peak > 0, "the files were measured");
+            assert!(
+                peak <= 2 * state,
+                "{peak} bytes on disk, budget {}",
+                2 * state
+            );
+            crate::prefix::FAKE_CHECKPOINT_FILES.set(None);
         }
 
         /// Turns that reuse a checkpoint: a session's second turn (its parked state), the same
@@ -15493,6 +15883,50 @@ mod tests {
                     "{slots} slots: {queued:?} vs {waiting:?}"
                 );
             }
+        }
+
+        /// A turn that ends in its last prompt step (one token asked) saves its cut as a row of
+        /// that chunk while another session's turn keeps running: with saves queued on the device
+        /// (LARCH_STATE_ASYNC_SAVE=1) the cut still reaches the parked turn, so the session's next
+        /// turn reads as much from cache as with waiting saves. Queued, the copy landed after the
+        /// next step had forgotten which turn parked, and the next turn read its history again.
+        #[test]
+        fn a_last_step_cut_beside_a_running_turn_lands_with_queued_saves() {
+            let turn = |session: u64, prompt: Vec<u32>, max_tokens| Request {
+                session,
+                keep_kv: true,
+                history_end: prompt.len() as u32 - 3,
+                ..Request::new(prompt, max_tokens)
+            };
+            let run = |queued: bool| {
+                let (mut e, h) =
+                    engine(Arch::Qwen35, 0, Box::<SuffixDrafter>::default(), 64, false);
+                e.cfg.values[knob_id::MAX_BATCH_SEQS as usize] = 2.0;
+                e.sched.set_state_slots(3);
+                e.sched.row_snapshots = true;
+                e.sched.cut_room_parked = true;
+                e.saves.on = queued;
+                let first: Vec<u32> = (1..=40).collect();
+                let other: Vec<u32> = (61..=100).collect();
+                let queued_behind: Vec<u32> = (121..=160).collect();
+                // A third session's turn queued behind the two: the first turn's snapshot may
+                // find no slot by its history end, so it saves its own cut there.
+                let hs = [
+                    h.submit(turn(7, first.clone(), 1)).unwrap(),
+                    h.submit(turn(8, other, 12)).unwrap(),
+                    h.submit(turn(9, queued_behind, 4)).unwrap(),
+                ];
+                let mut outs: Vec<_> = (drive(&mut e, &hs).into_iter())
+                    .map(|o| (o.ids, o.usage.cached_tokens))
+                    .collect();
+                let next = [&first[..first.len() - 3], &[50, 51, 52, 53, 54][..]].concat();
+                let again = drive(&mut e, &[h.submit(turn(7, next, 4)).unwrap()]).remove(0);
+                outs.push((again.ids, again.usage.cached_tokens));
+                outs
+            };
+            let waiting = run(false);
+            assert!(waiting[3].1 > 0, "the next turn resumes: {waiting:?}");
+            assert_eq!(run(true), waiting);
         }
 
         /// A pinned document past the ring answers as cold while pinned, and after its release
@@ -16209,6 +16643,53 @@ mod tests {
             assert!(on(&e) && e.drafter_switch.off.is_none(), "still on");
         }
 
+        /// One chat waiting for the single seat the drafter left is pressure: it would wait out the
+        /// whole answer before it, beside the plain plan's seats. Where the drafter leaves two
+        /// seats or more, or took none, it takes two waiting chats.
+        #[test]
+        fn one_chat_waiting_for_the_drafters_one_seat_is_pressure() {
+            let draft = Some(Drafted::Mtp(0));
+            let made = engine_chats(
+                CPU,
+                0,
+                Arch::Qwen35Moe,
+                0,
+                Box::new(PromptLookup),
+                0,
+                false,
+                draft,
+            );
+            let (mut e, h) = made.unwrap();
+            let first = h.submit(Request::new(vec![1, 2, 3], 40)).unwrap();
+            assert!(e.turn().unwrap());
+            // Held, the next chat waits without a step's plan seating it.
+            e.sched.hold = true;
+            let second = h.submit(Request::new(vec![6, 7], 2)).unwrap();
+            assert!(e.turn().unwrap());
+            e.sched.hold = false;
+            assert_eq!((e.sched.n_running(), e.sched.unstarted()), (1, 1));
+            let mut denied = crate::sched::StepPlan::default();
+            denied.denied = Some(crate::sched::Denied::Seats);
+            let slots = e.loaded.as_ref().unwrap().model.state_slots();
+            assert!(slots >= 3);
+            // (seats the drafter's plan left, the plain plan's slots) -> pressure.
+            for (seats, plain, pressed) in [(1, slots, true), (2, slots, false), (1, 1, false)] {
+                let l = e.loaded.as_mut().unwrap();
+                (l.scratch_slots, l.plain_slots) = (slots - seats, plain);
+                e.pressure = None;
+                e.watch_pressure(&denied, 1);
+                assert_eq!(
+                    e.pressure.is_some(),
+                    pressed,
+                    "{seats} seats, {plain} plain"
+                );
+            }
+            let l = e.loaded.as_mut().unwrap();
+            (l.scratch_slots, l.plain_slots) = (0, 0);
+            e.pressure = None;
+            drive(&mut e, &[first, second]);
+        }
+
         /// With `LARCH_OWN_BLOCK_CHATS=2`, a third chat in flight takes the model's own MTP block
         /// off, as a second takes a drafter file's.
         #[test]
@@ -16286,6 +16767,60 @@ mod tests {
             // Back on, the plan pays for demand's seat again.
             assert!(e.switch_drafter());
             assert_eq!((on(&e), planned(&e)), (true, Some(1)), "back on");
+        }
+
+        /// The crowd's plan belongs to the model whose drafter the switch took off: a replacement
+        /// model plans for demand's seat, as its cold load would.
+        #[test]
+        fn a_replacement_model_leaves_the_crowd_plan_behind() {
+            let draft = Some(Drafted::Dflash(0));
+            let made = engine_chats(
+                CPU,
+                0,
+                Arch::Qwen35,
+                0,
+                Box::new(PromptLookup),
+                0,
+                false,
+                draft,
+            );
+            let (mut e, h) = made.unwrap();
+            std::fs::write(&e.opts.model, tiny::gguf(Arch::Qwen35, 3)).unwrap();
+            let dflash = e.opts.drafter.clone().expect("a drafter");
+            std::fs::write(&dflash, tiny::dflash_gguf(7)).unwrap();
+            e.partial.seats_asked = false;
+            plain_reload(&mut e);
+            let planned = |e: &Engine| e.loaded.as_ref().unwrap().seats_planned;
+            let on = |e: &Engine| e.loaded.as_ref().unwrap().draft.is_some();
+            e.auto = true;
+            let l = e.loaded.as_mut().unwrap();
+            (l.switchable, l.info.caps.backend) = (true, Backend::Metal);
+            let chat = h.submit(Request::new(vec![1, 2, 3], 40)).unwrap();
+            for _ in 0..3 {
+                assert!(e.turn().unwrap());
+            }
+            let second = h.submit(Request::new(vec![6, 7], 2)).unwrap();
+            assert!(e.turn().unwrap());
+            assert!(e.turn().unwrap());
+            assert_eq!((on(&e), planned(&e)), (false, Some(8)), "a crowd's plan");
+            drive(&mut e, &[chat, second]);
+            let first = e.opts.model.clone();
+            let other = first.with_extension("other.gguf");
+            std::fs::write(&other, tiny::gguf(Arch::Qwen35, 4)).unwrap();
+            let change = crate::ReloadChange {
+                model: Some(other.clone()),
+                ..crate::ReloadChange::default()
+            };
+            reload_with(&mut e, change);
+            for f in [&first, &other, &dflash] {
+                std::fs::remove_file(f).unwrap();
+            }
+            assert_eq!(e.opts.model, other);
+            assert_eq!(
+                (on(&e), planned(&e)),
+                (false, Some(1)),
+                "another model's plan"
+            );
         }
 
         #[test]
@@ -16495,6 +17030,112 @@ mod tests {
             assert!(e.loaded.as_ref().unwrap().draft.is_none(), "kept off");
             assert_eq!(e.sched.version, 3);
             assert_eq!(e.sh.adapter_version.load(Ordering::Acquire), 3);
+            std::fs::remove_file(&dflash).unwrap();
+            std::fs::remove_file(&e.opts.model).unwrap();
+        }
+
+        /// A replacement model from a custom loader while the switch has the drafter off for a
+        /// crowd: it is another model, so the switch and the crowd's plan go with the old one, and
+        /// a quiet engine keeps the replacement. The switch used to stay off, and once the engine
+        /// was quiet its way back reloaded the old model's file over the caller's.
+        #[test]
+        fn a_custom_replacement_leaves_the_old_models_switch_behind() {
+            use crate::engine::DEMAND_DOWN_NS;
+            let clock = Arc::new(AtomicU64::new(1));
+            CLOCK.set(Some(clock.clone()));
+            let draft = Some(Drafted::Dflash(0));
+            let made = engine_chats(
+                CPU,
+                0,
+                Arch::Qwen35Moe,
+                0,
+                Box::new(PromptLookup),
+                0,
+                false,
+                draft,
+            );
+            CLOCK.set(None);
+            let (mut e, h) = made.unwrap();
+            let at = |t: u64| clock.store(t, Ordering::Release);
+            std::fs::write(&e.opts.model, tiny::gguf(Arch::Qwen35Moe, 3)).unwrap();
+            let dflash = e.opts.drafter.clone().expect("a drafter");
+            std::fs::write(&dflash, tiny::dflash_gguf(7)).unwrap();
+            plain_reload(&mut e);
+            e.auto = true;
+            // Off for a crowd, as the switch leaves it.
+            e.drafter_switch.off = e.opts.drafter.take().map(|d| (Some(d), None));
+            e.opts.drafter_auto = None;
+            e.loaded.as_mut().unwrap().draft = None;
+            e.partial.crowd = true;
+            let (reply, replaced) = std::sync::mpsc::sync_channel(1);
+            e.reload = Some(crate::engine::PendingReload {
+                change: crate::ReloadChange::default(),
+                load: Some(Box::new(|_, _, _| Ok(Box::new(FakeModel::new(64))))),
+                reply,
+            });
+            assert!(e.rebuild());
+            assert_eq!(replaced.try_recv().unwrap(), Ok(()));
+            assert!(e.drafter_switch.off.is_none(), "the old model's switch");
+            assert!(!e.partial.crowd, "the old model's crowd plan");
+            // Quiet past the time the switch would have come back: the replacement stays.
+            let t = 1_000_000_000;
+            at(t);
+            assert!(e.turn().unwrap());
+            at(t + 2 * DEMAND_DOWN_NS);
+            for _ in 0..3 {
+                assert!(e.turn().unwrap());
+            }
+            assert!(
+                e.graphs_forced_off,
+                "a file reload replaced the custom model"
+            );
+            assert!(e.loaded.as_ref().unwrap().draft.is_none());
+            assert_eq!(h.health().state, HealthState::Ready);
+            std::fs::remove_file(&dflash).unwrap();
+            std::fs::remove_file(&e.opts.model).unwrap();
+        }
+
+        /// A replacement model from a custom loader while the old model's automatic drafter is on
+        /// and a projector is set: they belong to the old model, so the replacement loads without
+        /// them, as one from another path does. They used to stay in the options, and the reload
+        /// tried them on the replacement after the old model had gone.
+        #[test]
+        fn a_custom_replacement_leaves_the_old_models_sidecars_behind() {
+            let draft = Some(Drafted::Dflash(0));
+            let made = engine_chats(
+                CPU,
+                0,
+                Arch::Qwen35Moe,
+                0,
+                Box::new(PromptLookup),
+                0,
+                false,
+                draft,
+            );
+            let (mut e, h) = made.unwrap();
+            std::fs::write(&e.opts.model, tiny::gguf(Arch::Qwen35Moe, 3)).unwrap();
+            let dflash = e.opts.drafter.clone().expect("a drafter");
+            std::fs::write(&dflash, tiny::dflash_gguf(7)).unwrap();
+            plain_reload(&mut e);
+            assert!(
+                e.loaded.as_ref().unwrap().draft.is_some(),
+                "the drafter is on"
+            );
+            // The drafter as the automatic choice, and a projector, both the old model's.
+            e.opts.drafter_auto = Some(dflash.clone());
+            e.opts.mmproj = Some(std::env::temp_dir().join("larch-no-such-projector.gguf"));
+            let (reply, replaced) = std::sync::mpsc::sync_channel(1);
+            e.reload = Some(crate::engine::PendingReload {
+                change: crate::ReloadChange::default(),
+                load: Some(Box::new(|_, _, _| Ok(Box::new(FakeModel::new(64))))),
+                reply,
+            });
+            let resumed = e.rebuild();
+            assert_eq!(replaced.try_recv().unwrap(), Ok(()));
+            assert!(resumed);
+            assert_eq!(h.health().state, HealthState::Ready);
+            assert!(e.opts.mmproj.is_none() && e.opts.drafter_auto.is_none());
+            assert!(e.opts.drafter.is_none() && e.loaded.as_ref().unwrap().draft.is_none());
             std::fs::remove_file(&dflash).unwrap();
             std::fs::remove_file(&e.opts.model).unwrap();
         }
@@ -17039,26 +17680,55 @@ mod tests {
         #[test]
         fn spill_stages_given_back_leave_link_memory() {
             let (mut e, h) = engine(Arch::Llama, 0, Box::new(PromptLookup), 0, false);
-            let give_back = |e: &Engine, n: usize| {
+            // As a writing thread's: lent, then given back.
+            let give_back = |e: &mut Engine, n: usize| {
                 for _ in 0..n {
                     let stage = larch_kernels::Buffer::alloc_link(e.s.device(), 4096).unwrap();
+                    e.kv_stages.lend(stage.0.bytes());
                     e.kv_stages.back.0.send(stage).unwrap();
                 }
             };
             let returned = |e: &Engine| e.kv_stages.back.1.try_iter().count();
             let kept = crate::engine::KV_STAGES_KEPT;
-            give_back(&e, 4);
+            give_back(&mut e, 4);
             assert!(e.sched.is_idle());
             assert!(e.turn().unwrap());
             assert_eq!((returned(&e), e.kv_stages.free.len()), (0, kept));
-            give_back(&e, 3);
+            give_back(&mut e, 3);
             drive(&mut e, &[h.submit(Request::new(vec![1, 2, 3], 4)).unwrap()]);
             assert_eq!((returned(&e), e.kv_stages.free.len()), (0, kept));
-            give_back(&e, 1);
+            give_back(&mut e, 1);
+            // A write still running holds its stage: the reload waits for it before its fit.
+            let held = larch_kernels::Buffer::alloc_link(e.s.device(), 4096).unwrap();
+            e.kv_stages.lend(held.0.bytes());
+            let back = e.kv_stages.back.0.clone();
+            let writer = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                back.send(held).unwrap();
+            });
             std::fs::write(&e.opts.model, tiny::gguf(Arch::Llama, 3)).unwrap();
             plain_reload(&mut e);
             std::fs::remove_file(&e.opts.model).unwrap();
+            writer.join().unwrap();
             assert_eq!((returned(&e), e.kv_stages.free.len()), (0, 0));
+            assert_eq!((e.kv_stages.lent, e.kv_stages.lent_bytes), (0, 0));
+        }
+
+        /// Stages lent to writing threads bound the next spills' link memory: one spill stages
+        /// whatever its size, more only within [`KV_STAGES_LENT_BYTES`] beside those lent.
+        #[test]
+        fn lent_spill_stages_bound_the_next_ones() {
+            use crate::engine::{KV_STAGES_LENT_BYTES, KvStages};
+            let mut st = KvStages::default();
+            assert!(
+                st.room(4 * KV_STAGES_LENT_BYTES),
+                "the first stages whatever its size"
+            );
+            st.lend(KV_STAGES_LENT_BYTES / 2);
+            assert!(st.room(KV_STAGES_LENT_BYTES / 2));
+            assert!(!st.room(KV_STAGES_LENT_BYTES / 2 + 1));
+            st.unlend(KV_STAGES_LENT_BYTES / 2);
+            assert!(st.room(4 * KV_STAGES_LENT_BYTES));
         }
 
         /// A tree fallback mid-run (a model that refuses a tree clears `sched.trees`): requests
@@ -17935,6 +18605,17 @@ mod tests {
             let draft = Some(Drafted::Mtp(0));
             let got = try_engine(Arch::Llama, 0, Box::new(PromptLookup), 0, false, draft);
             assert!(matches!(got, Err(LoadError::UnsupportedArch)));
+        }
+
+        /// Qwen 4 lends a drafter no layer's residuals (its pass taps only its final streams), so a
+        /// DFlash drafter is refused at load, not at its first prompt.
+        #[test]
+        fn qwen_4_refuses_a_dflash_drafter_at_load() {
+            let load = |d| try_engine(Arch::Qwen4, 0, Box::new(PromptLookup), 0, false, Some(d));
+            for draft in [Drafted::Dflash(0), Drafted::Dflash2(0)] {
+                let got = load(draft).err();
+                assert!(matches!(got, Some(LoadError::UnsupportedArch)), "{got:?}");
+            }
         }
 
         /// A recurrent model that guesses takes no graph key off CUDA: only the CUDA path replays

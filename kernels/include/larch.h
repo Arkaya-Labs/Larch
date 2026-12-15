@@ -816,9 +816,9 @@ larch_status larch_hc_mix(larch_stream*, const larch_tensor* xn, const larch_ten
 /* The streams' update, in place: x[r, s] += 2 sigmoid(inject[r, s]) y[r] per stream s, in f32. x: f32 [rows, hc d].
  * y: f16 [rows, d]. inject: f16 or f32 [rows, hc]. */
 larch_status larch_hc_post(larch_stream*, const larch_tensor* x, const larch_tensor* y, const larch_tensor* inject);
-/* Two fused steps of the streams' mix, after Splash's (runtime/metal/kernels/shared/hyper_connection.metal: its mix
- * norm first adds the block output before it, and its down projection applies the low step's silu as it stores).
- * Each gives the ops it stands for bit for bit on the same backend, which run in its place where it answers
+/* ABI 17: two fused steps of the streams' mix, after Splash's (runtime/metal/kernels/shared/hyper_connection.metal:
+ * its mix norm first adds the block output before it, and its down projection applies the low step's silu as it
+ * stores). Each gives the ops it stands for bit for bit on the same backend, which run in its place where it answers
  * UNSUPPORTED.
  * larch_hc_post_norm: larch_hc_post(x, y, inject), then with y2 larch_hc_post(x, y2, inject), then
  * larch_hc_norm(x, w, eps, out). larch_mmvq_silu: larch_mmvq(w_quant, x_f16, NULL, out), then larch_silu of out's

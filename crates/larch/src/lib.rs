@@ -35,8 +35,9 @@ pub fn find_model(name: &std::path::Path) -> anyhow::Result<std::path::PathBuf> 
 /// Lets conversations' KV move to disk when the pool is short of it: its unnamed files go in
 /// `data`'s `spill` folder ([`LoadOptions::kv_spill_dir`]; the temp folder where `data` is None or
 /// the folder cannot be made), and at most a quarter of that disk's free space past 10 GiB, up to
-/// 32 GiB ([`LoadOptions::kv_spill_bytes`]). A full disk keeps room for the user's own files; 32 GiB
-/// holds about 1.6M tokens of a 35B MoE's f16 KV. `LARCH_KV_SPILL_BYTES` sets the bytes instead (0
+/// 32 GiB ([`LoadOptions::kv_spill_bytes`]), a hybrid's prompt checkpoints included (up to half,
+/// at most 8 GiB). A full disk keeps room for the user's own files; the 24 GiB left at the cap
+/// holds about 1.2M tokens of a 35B MoE's f16 KV. `LARCH_KV_SPILL_BYTES` sets the bytes instead (0
 /// turns it off; a value that is not a number warns and turns it off too, since it is the off
 /// switch). The free space is read here, at each load: a write that later finds the disk full
 /// drops that conversation's KV, as with no budget.
@@ -96,25 +97,41 @@ fn kv_dtype(set: bool, chosen: larch_kernels::DType) -> larch_kernels::DType {
 }
 
 /// Where `opts` names no drafter (`drafter`, `drafter_auto`, LARCH_DRAFTER, LARCH_DRAFTER_AUTO), a
-/// DFlash drafter GGUF beside the model becomes its automatic drafter ([`LoadOptions::drafter_auto`]),
-/// so the load keeps it at the guessing chats memory allows (`larch_drafter_auto`) and loads
-/// without it where it would cost a host layer or a state slot. A candidate's file name holds
-/// "draft" or "dflash" (any case), its header is a DFlash drafter's, and it fits the model's width,
-/// vocabulary and layers; of several, the one sharing the longest name prefix with the model, then
-/// the first by name. Without one, on a Mac a Qwen 4 model's own multi-token-prediction block is its
-/// automatic drafter (`mtp`, as LARCH_DRAFTER names it). LARCH_DRAFTER_BESIDE=0 looks for none. The
-/// drafter found, if any.
+/// DFlash drafter GGUF beside the model becomes its automatic drafter
+/// ([`LoadOptions::drafter_auto`]), so the load keeps it at the guessing chats memory allows
+/// (`larch_drafter_auto`) and loads without it where it would cost a host layer or a state slot. A
+/// candidate's file name holds "draft" or "dflash" (any case), its header is a DFlash drafter's,
+/// and it fits the model ([`larch_model::DraftShape::fits`]: its width, vocabulary and layers, on a
+/// model that lends a drafter those layers' residuals, as Qwen 4 and Inkling 2 do not); of several,
+/// the one sharing the longest name prefix with the model, then the first by name. Without one, on
+/// a Mac a Qwen 4 model's own multi-token-prediction block is its automatic drafter (`mtp`, as
+/// LARCH_DRAFTER names it). On a Mac only unless LARCH_DRAFTER_BESIDE says (`1` looks elsewhere
+/// too, `0` nowhere): every run behind it was on a Mac. The drafter found, if any.
 pub fn set_drafter_beside(opts: &mut LoadOptions) -> Option<std::path::PathBuf> {
-    if opts.drafter.is_some()
-        || opts.drafter_auto.is_some()
-        || std::env::var("LARCH_DRAFTER_BESIDE").is_ok_and(|v| v == "0")
-    {
+    let looks = looks_beside(
+        std::env::var("LARCH_DRAFTER_BESIDE").ok().as_deref(),
+        cfg!(target_os = "macos"),
+    );
+    if opts.drafter.is_some() || opts.drafter_auto.is_some() || !looks {
         return None;
     }
     // ponytail: the block is timed on Metal only; other systems take it once it is timed there.
     let found = drafter_beside(&opts.model, cfg!(target_os = "macos"))?;
     opts.drafter_auto = Some(found.clone());
     Some(found)
+}
+
+/// Whether [`set_drafter_beside`] looks beside the model, given LARCH_DRAFTER_BESIDE's value: `0`
+/// never, any other value always, unset on a Mac (`mac`) only.
+// ponytail: the drafter beside the model, its 8 serve seats and the guess pool were measured on one
+// 24 GB Mac; on by default elsewhere once a run there (CUDA: 1/4/8 chats with and without the
+// drafter) measures them.
+fn looks_beside(var: Option<&str>, mac: bool) -> bool {
+    match var {
+        Some("0") => false,
+        Some(_) => true,
+        None => mac,
+    }
 }
 
 /// The drafter [`set_drafter_beside`] picks for the model at `model`, None where none fits; Qwen 4's
@@ -173,7 +190,17 @@ fn spill_budget(free: u64) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{drafter_beside, kv_dtype, model_folder, spill_budget, spill_bytes};
+    use super::{drafter_beside, kv_dtype, looks_beside, model_folder, spill_budget, spill_bytes};
+
+    /// A drafter beside the model is looked for on a Mac unless LARCH_DRAFTER_BESIDE=0, and
+    /// elsewhere where it is set to anything else.
+    #[test]
+    fn the_drafter_beside_the_model_is_looked_for_on_a_mac() {
+        assert!(looks_beside(None, true));
+        assert!(!looks_beside(None, false), "measured on a Mac only");
+        assert!(looks_beside(Some("1"), false));
+        assert!(!looks_beside(Some("0"), true));
+    }
 
     /// A DFlash drafter beside the model is found by name and header, one sharing more of the
     /// model's name first; another GGUF, a drafter of another width or a file without "draft" or
@@ -205,11 +232,11 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// With no DFlash drafter beside it, a Qwen 4 model guesses with its own MTP block (`mtp`) where
-    /// the block is asked; a Qwen 4 file without the block, or a Qwen 3.5 file with one, guesses
-    /// with none.
+    /// A Qwen 4 model guesses with its own MTP block (`mtp`) where the block is asked, a DFlash
+    /// drafter beside it or not: Qwen 4 lends a drafter no layer's residuals, so none fits it. A
+    /// Qwen 4 file without the block, or a Qwen 3.5 file with one, guesses with none.
     #[test]
-    fn a_qwen_4_model_without_a_drafter_beside_it_takes_its_own_block() {
+    fn a_qwen_4_model_guesses_with_its_own_block() {
         use larch_model::{Arch, tiny};
         let dir = std::env::temp_dir().join(format!("larch-own-block-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -222,8 +249,13 @@ mod tests {
         std::fs::write(&dflash, tiny::dflash_gguf(7)).unwrap();
         assert_eq!(
             drafter_beside(&model, true),
-            Some(dflash.clone()),
+            Some("mtp".into()),
             "a drafter beside"
+        );
+        assert_eq!(
+            drafter_beside(&model, false),
+            None,
+            "a drafter, no block asked"
         );
         std::fs::remove_file(&dflash).unwrap();
         std::fs::write(&model, tiny::qwen4(3, tiny::IDX_BLOCK)).unwrap();

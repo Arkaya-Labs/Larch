@@ -464,6 +464,34 @@ class CompareProblems(unittest.TestCase):
         self.assertIn("machine differs: 'wsl5070' vs 'win4060'", bad)
 
 
+    def test_openai_runs_must_time_ttft_alike(self):
+        # A committed vLLM W1 result and a copy that differs only in which first event TTFT timed: no field is the
+        # first event (results before 15 Dec 2026), so the copy timed on text and the two are not like for like.
+        f = sb.baseline.BENCH / "results" / "fresh-sweep-2026-11-25" / "wsl5070-m1-vllm-awq-w1-r1.json"
+        x = json.loads(f.read_text())
+        self.assertNotIn("ttft_on_text", x["params"])
+        self.assertEqual(sb.baseline.compare_problems([str(f), str(f)], [x, x]), [])
+        on_text = {**x, "params": {**x["params"], "ttft_on_text": True}}
+        bad = sb.baseline.compare_problems([str(f), "copy.json"], [x, on_text])
+        self.assertEqual(bad, ["TTFT timing differs: the first event vs the first event with text (params.ttft_on_text)"])
+        first_event = {**x, "params": {**x["params"], "ttft_on_text": False}}
+        self.assertEqual(sb.baseline.compare_problems([str(f), "copy.json"], [x, first_event]), [])
+
+    def test_a_first_event_ttft_is_marked_beside_a_first_token_one(self):
+        # The same committed vLLM W1 result beside a native run: its TTFT timed the first event, so the table
+        # marks it and says so; timed on text, it reads as the native one does.
+        f = sb.baseline.BENCH / "results" / "fresh-sweep-2026-11-25" / "wsl5070-m1-vllm-awq-w1-r1.json"
+        x = json.loads(f.read_text())
+        native = {**x, "engine": "larch"}
+        lines = sb.baseline.compare_table([str(f), "native.json"], [x, native])
+        self.assertIn("*", lines[1], lines)
+        self.assertNotIn("*", lines[2])
+        self.assertIn("not the first token", lines[-1])
+        on_text = {**x, "params": {**x["params"], "ttft_on_text": True}}
+        lines = sb.baseline.compare_table([str(f), "native.json"], [on_text, native])
+        self.assertEqual(len(lines), 3)
+        self.assertFalse(any("*" in line for line in lines), lines)
+
     def test_a_run_is_checked_against_its_machines_row_not_its_own_fields(self):
         x = full("larch", 1.0)
         # Concurrency 3 with these 200 requests would pass a check derived from the file's own fields.
