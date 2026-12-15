@@ -20,7 +20,9 @@ Inside it:
 | `agent/config.toml` | The agent's settings |
 | `agent/memory/` | What the agent remembers about you |
 | `agent/log/` | The agent's audit log, one `.jsonl` file per day |
-| `doc-cache/` | Documents Larch has read, kept for after a restart |
+| `doc-cache/` | Documents Larch has read, kept for after a restart. **Settings > Advanced > Disk use** clears it |
+| `settings.json` | The app's model libraries, "Let tasks use the web", and the context window and Hugging Face address saved in **Settings > Advanced** |
+| `hf-token.json` | The Hugging Face token saved in **Settings > Advanced**, readable by you alone (on Linux and macOS) |
 | `dashboard/` | The Dashboard's sources, the entries it kept from them and its refreshes. See [Dashboard](dashboard.md#where-it-is-kept) |
 
 Chats, memory and logs can hold anything you or the model wrote. Treat them as private and redact
@@ -75,8 +77,8 @@ experiments and benchmarks. Leave them at their defaults.
 | Variable | Used by | Effect |
 |---|---|---|
 | `LARCH_API_KEY` | `larch serve` | Shared key every request must send. Required for a non-loopback `--host` |
-| `HF_TOKEN` | App, model downloads | Hugging Face token, for gated models. Sent only to the Hub, never across a redirect |
-| `LARCH_HF_ENDPOINT` | App, model downloads | A Hugging Face mirror to use instead of `https://huggingface.co` |
+| `HF_TOKEN` | App, model downloads | Hugging Face token, for gated models. Sent only to the Hub, never across a redirect. Used instead of a token saved in **Settings > Advanced** |
+| `LARCH_HF_ENDPOINT` | App, model downloads | A Hugging Face mirror to use instead of `https://huggingface.co`. Used instead of an address saved in **Settings > Advanced** |
 | `LARCH_SETUP_CHANNEL` | `larch-setup` | Release channel: `stable` (default) or `candidate` |
 | `LARCH_PREFIX_CACHE_BLOCKS` | `larch-agent` | Blocks of 16 tokens kept for the prefix cache. `0` turns it off |
 | `LARCH_FIT_DIAGNOSTICS` | Engine | Set to `1` to print how the model was fitted into GPU memory |

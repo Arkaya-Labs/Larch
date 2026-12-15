@@ -12,7 +12,7 @@ memory on your machine, where `larch chat`'s `/status` and the app read it.
 |---|---|---|---|
 | You run the installer, or `larch-setup update` | `github.com`, `raw.githubusercontent.com` | Standard HTTPS requests for release files | Install from source |
 | The installed app checks for updates, at launch and once a day | `raw.githubusercontent.com`, `github.com` | Requests for the signed release list, through Larch Setup | Turn off **Settings > General > Check for updates** |
-| You download a model (app, `larch-setup model get`) | `huggingface.co`, or `LARCH_HF_ENDPOINT` | The model's name. `HF_TOKEN` if you set it | Download GGUF files yourself and pass them with `-m` |
+| You download a model (app, `larch-setup model get`) | `huggingface.co`, or the Hub set by `LARCH_HF_ENDPOINT` or in **Settings > Advanced** | The model's name. `HF_TOKEN`, or the token saved in **Settings > Advanced**, if you set one | Download GGUF files yourself and pass them with `-m` |
 | The agent searches the web (`web_answer`, `research`, **Research** or **Web** in the app) | Your search provider: DuckDuckGo, or Brave, Serper, Tavily or Exa if you added a key | The search query. The provider's key if you added one | Don't use web tools |
 | A task runs a step that uses the web. Tasks may use the web by default | Your search provider and the pages' sites | As above | Turn the web off in the task's settings |
 | The agent reads a web page | The page's site | A normal page request | Don't use web tools |

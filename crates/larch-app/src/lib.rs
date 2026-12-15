@@ -174,10 +174,10 @@ fn window(opts: &mut LoadOptions, set: Option<u32>, coding: bool) {
     }
 }
 
-/// The smallest and largest context window Settings saves ([`App::set_max_context`]): below
-/// 2,048 tokens a chat's own instructions barely fit, and the engine holds any window to the
-/// model's training context anyway.
-const CONTEXT_MIN: u32 = 2048;
+/// The smallest and largest context window Settings saves ([`App::set_max_context`]): the
+/// engine's `max_context` knob range. The engine also holds a window to the model's training
+/// context.
+const CONTEXT_MIN: u32 = 512;
 const CONTEXT_MAX: u32 = 1 << 20;
 
 /// A Hub address Settings saves: https with a host and nothing after its path, or http to this
