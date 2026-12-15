@@ -2474,7 +2474,9 @@ const QWEN35_SHORT_VOCAB: i64 = 32_768;
 
 /// How many of the head's first rows a round scores (the rest of the vocabulary is never guessed,
 /// and a guess its check would keep past them misses), here and in the MTP block's guesses
-/// ([`crate::MtpDrafter::propose`]): LARCH_DRAFT_VOCAB=N gives the first N always.
+/// ([`crate::MtpDrafter::propose`]): LARCH_DRAFT_VOCAB=N gives the first N always, rounded up to
+/// whole tiles ([`whole_tiles`]) on every head, native ones too, so 1,000 scores 1,024 rows (a
+/// measuring knob: one width for the projection and the guesses keeps them alike on every head).
 /// Otherwise, for the vocabulary of Qwen 3.5, 3.6 and 4 (Splash's Qwen 4 keeps the same subsets), the narrowest tier, [`QWEN35_NARROW_VOCAB`] (unless
 /// [`draft_narrow`] is off) then [`QWEN35_DRAFT_VOCAB`], that `anchor` and the last 63 tokens
 /// `before` it each lie below or among the specials, as Splash keeps its subsets (Splash: French

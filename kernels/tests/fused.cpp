@@ -11,6 +11,7 @@
 // its f16 alignment, and gdn_in's z and moe_in's shared gate on planes weights off the 16 bytes their kernels load,
 // may be refused only with every output and the state as they were. No bias: no fused entry takes one.
 #define _CRT_SECURE_NO_WARNINGS  // std::getenv on MSVC
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
@@ -594,11 +595,14 @@ static void gdn(int64_t hd, int64_t rows, bool span, bool z_skew = false) {
   const int64_t conv_slot = (KERN - 1) * ch, ssm_slot = VH * hd * hd;
   const larch_tensor qkv = random(LARCH_F16, {rows, ch});
   larch_tensor z = random(LARCH_F16, {rows, vd});
-  if (z_skew) {  // the same halves, 1 byte into a new buffer
+  if (z_skew) {  // the same halves, 1 byte into a new buffer: uploaded whole from its aligned start, so only the
+                 // view is off alignment and the test holds whatever an unaligned upload does
     const bytes zb = fetch(z);
-    z.buf = buffer(nullptr, zb.size() + 1);
+    bytes padded(zb.size() + 1, 0);
+    std::copy(zb.begin(), zb.end(), padded.begin() + 1);
+    z.buf = buffer(nullptr, padded.size());
     z.offset = 1;
-    larch_upload(st, z.buf, 1, zb.data(), zb.size());
+    larch_upload(st, z.buf, 0, padded.data(), padded.size());
   }
   std::vector<float> cw(size_t(ch * KERN)), al(size_t(rows * VH)), be(size_t(rows * VH)), dt(VH), av(VH), nwv(static_cast<size_t>(hd));
   std::uniform_real_distribution<float> u(-1, 1);
