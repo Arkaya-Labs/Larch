@@ -2620,8 +2620,8 @@ void moe_staged(mtl_stream* s, const view& w, const view* u, const view& x, cons
   if (planes) {
     const pl_offsets l = pl_layout(p.fmt, uint64_t(w.rows), uint64_t(k));
     p.plane1 = l.plane1, p.meta = l.meta;
-    pl_cold(p, a, w);
   }
+  pl_cold(p, a, w);  // mmvq_id_mixed's places, on planes or GGUF rows (the passes' cold offset reads either)
   p.sh_first = exact ? 1u : 0u;  // the shared tiles before the routed ones, which the live grids end at
   // A pass of `columns` threadgroups a tile: over the live tiles from the plan's grid entry `live` where there is one
   // (exact), else over pl_max_tiles' grid.
@@ -2835,9 +2835,25 @@ static void id_run(larch_stream* vs, const cpu::mmvq_id_checked& c, const id_mix
     moe_planes(s, w, nullptr, x, ids, wt, o, a);
     return;
   }
-  // The staged passes address mmvq_id's one tensor; mmvq_id_mixed's store tables keep the routes below.
-  if (!m && !b.b && staged_fits(s, w, x, ids, o, weighted)) {  // LARCH_METAL_MOE_STAGED_ROWS
-    moe_staged(s, w, nullptr, x, ids, wt, o, a);
+  // LARCH_METAL_MOE_STAGED_ROWS: the staged passes where mmvq_id on one tensor of the table's experts takes them, so
+  // mmvq_id_mixed keeps mmvq_id's bytes (larch.h) though the passes are not row-invariant. Mixed, they read the
+  // store's places (vv_moe_remap's ids, a's cold), as the planes branch above does.
+  view sw = w;
+  if (m) sw.rows = sw.shape[0] = m->experts * n;
+  if (!b.b && staged_fits(s, sw, x, ids, o, weighted)) {
+    view si = ids;
+    mtl_buffer sib{};
+    if (m) {
+      if (m->places > MOE_ROUTE_MAX) throw unsupported("mmvq_id_mixed: staged over more than 512 hot and cold slots");
+      // Q4_K and Q5_K blocks load 16 bytes at a time (staged_fits' w.off test), from the cold slots too.
+      if ((w.dtype == LARCH_Q4_K || w.dtype == LARCH_Q5_K) && m->cold % 16)
+        throw unsupported("mmvq_id_mixed: staged cold slots off 16-byte alignment");
+      sib.buf = m->ids.buf;
+      sib.bytes = m->ids.off + m->ids.len;
+      si.b = &sib, si.off = m->ids.off, si.rs = m->ids_rs;
+      sw.rows = sw.shape[0] = m->places * n;
+    }
+    moe_staged(s, sw, nullptr, x, si, wt, o, a);
     return;
   }
   // ponytail: grouped only up to k = 1024 MOE_GROUP_T (qwen3moe's 2048); raise MOE_GROUP_T when a model's k does.
