@@ -28,19 +28,20 @@ const FILE_CHECKPOINT_BYTES: usize = 8 << 30;
 /// The checkpoints' budget: [`FILE_CHECKPOINT_BYTES`] within half the disk quota `spill` where they
 /// go to files, so they and the parked KV and states the rest holds stay within it together
 /// ([`PrefixCache::disk_share`]), else [`CHECKPOINT_BYTES`]; or `LARCH_CHECKPOINT_MIB` MiB where that
-/// is set to a number (measuring only).
+/// is set to a number (measuring only), within the same half where they go to files.
 fn checkpoint_bytes(spill: usize) -> usize {
     let asked = (std::env::var("LARCH_CHECKPOINT_MIB").ok())
         .and_then(|v| v.parse::<usize>().ok())
         .map(|mib| mib.saturating_mul(1 << 20));
-    asked.unwrap_or_else(|| budget_for(spill, checkpoint_files()))
+    budget_for(spill, checkpoint_files(), asked)
 }
 
-/// [`checkpoint_bytes`] without the environment: `files` where checkpoints may go to files.
-fn budget_for(spill: usize, files: bool) -> usize {
+/// [`checkpoint_bytes`] without the environment: `files` where checkpoints may go to files,
+/// `asked` the bytes `LARCH_CHECKPOINT_MIB` asks for.
+fn budget_for(spill: usize, files: bool, asked: Option<usize>) -> usize {
     match files && spill > 0 {
-        true => FILE_CHECKPOINT_BYTES.min(spill / 2),
-        false => CHECKPOINT_BYTES,
+        true => asked.unwrap_or(FILE_CHECKPOINT_BYTES).min(spill / 2),
+        false => asked.unwrap_or(CHECKPOINT_BYTES),
     }
 }
 
@@ -192,8 +193,9 @@ impl PrefixCache {
         // against 2.7 s for a 24k document, 6 Dec).
         self.capacity = capacity.min(blocks.total()).min(MAX_ENTRIES);
         self.state_budget = checkpoint_bytes(spill);
+        // The budget the writes check: within half the quota where they go to files.
         self.disk_share = match spill > 0 && checkpoint_files() {
-            true => self.state_budget.min(spill),
+            true => self.state_budget,
             false => 0,
         };
         self.turn_blocks = TURN_BLOCKS;
@@ -474,8 +476,9 @@ impl PrefixCache {
     }
 
     /// Evicts the least recently used unpinned checkpoints until `n` more bytes fit the budget, or
-    /// none is left.
-    fn make_room(&mut self, n: usize) {
+    /// none is left: before a checkpoint's file is written, so the old files and the new one never
+    /// hold more than the budget together.
+    pub(crate) fn make_room(&mut self, n: usize) {
         while self.state_bytes.saturating_add(n) > self.state_budget {
             let Some((_, e)) = (self.entries.iter_mut())
                 .filter(|(_, e)| e.state.is_some() && !e.pinned)
@@ -785,11 +788,21 @@ mod budget_tests {
     /// with no quota (no files), they keep 2 GiB.
     #[test]
     fn file_checkpoints_get_the_larger_budget_within_the_quota() {
-        assert_eq!(budget_for(32 << 30, true), FILE_CHECKPOINT_BYTES);
-        assert_eq!(budget_for(16 << 30, true), FILE_CHECKPOINT_BYTES);
-        assert_eq!(budget_for(5 << 30, true), 5 << 29);
-        assert_eq!(budget_for(1 << 30, true), 1 << 29);
-        assert_eq!(budget_for(32 << 30, false), CHECKPOINT_BYTES);
-        assert_eq!(budget_for(0, true), CHECKPOINT_BYTES);
+        assert_eq!(budget_for(32 << 30, true, None), FILE_CHECKPOINT_BYTES);
+        assert_eq!(budget_for(16 << 30, true, None), FILE_CHECKPOINT_BYTES);
+        assert_eq!(budget_for(5 << 30, true, None), 5 << 29);
+        assert_eq!(budget_for(1 << 30, true, None), 1 << 29);
+        assert_eq!(budget_for(32 << 30, false, None), CHECKPOINT_BYTES);
+        assert_eq!(budget_for(0, true, None), CHECKPOINT_BYTES);
+    }
+
+    /// `LARCH_CHECKPOINT_MIB` sets the budget, and where the checkpoints go to files it stays
+    /// within the same half of the disk quota, so the parked KV and states keep theirs.
+    #[test]
+    fn an_asked_budget_stays_within_half_the_quota_in_files() {
+        assert_eq!(budget_for(1 << 30, true, Some(16 << 30)), 1 << 29);
+        assert_eq!(budget_for(1 << 30, true, Some(1 << 20)), 1 << 20);
+        assert_eq!(budget_for(1 << 30, false, Some(16 << 30)), 16 << 30);
+        assert_eq!(budget_for(0, true, Some(16 << 30)), 16 << 30);
     }
 }

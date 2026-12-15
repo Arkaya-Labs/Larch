@@ -391,7 +391,39 @@ pub(crate) struct KvSpill {
     pub(crate) file: Option<std::fs::File>,
     /// The thread still writing `file` ([`Scheduler::kv_spilled_writing`]): its load back waits
     /// for it, and one that failed goes as an unreadable file does.
-    pub(crate) writing: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+    pub(crate) writing: Option<Writing>,
+}
+
+/// Copies to disk whose sequence went while a thread still wrote them, with their bytes: the
+/// thread's own handle keeps the file on disk until it ends, so [`Scheduler::disk_held`] counts
+/// them until then, and a released session's bytes are not given out twice.
+type Orphans = Arc<Mutex<Vec<(std::thread::JoinHandle<std::io::Result<()>>, usize)>>>;
+
+/// A thread writing a parked sequence's KV to its file ([`KvSpill::writing`]), of `bytes` bytes;
+/// dropped before it ends (its sequence went), it joins [`Scheduler::orphans`].
+#[derive(Debug)]
+pub(crate) struct Writing {
+    job: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+    bytes: usize,
+    orphans: Orphans,
+}
+
+impl Writing {
+    /// Waits for the write to end: its result, an error where the thread panicked.
+    fn join(mut self) -> std::io::Result<()> {
+        let job = self.job.take().expect("a write not yet joined");
+        job.join()
+            .unwrap_or_else(|_| Err(std::io::Error::other("panicked")))
+    }
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        if let Some(job) = self.job.take().filter(|j| !j.is_finished()) {
+            let mut orphans = self.orphans.lock().unwrap_or_else(|e| e.into_inner());
+            orphans.push((job, self.bytes));
+        }
+    }
 }
 
 /// A spilled sequence's KV the engine loads back before the step ([`Scheduler::kv_in`]): `file`'s
@@ -1639,6 +1671,9 @@ pub(crate) struct Scheduler {
     pub(crate) kv_spill_bytes: usize,
     /// Where they go ([`crate::EngineOptions::kv_spill_dir`]).
     pub(crate) kv_spill_dir: Option<std::path::PathBuf>,
+    /// Copies to disk still being written for sequences that went ([`Writing`]), which
+    /// [`Self::disk_held`] counts until their threads end.
+    orphans: Orphans,
     /// Pools' worth of block-table references parked sequences may hold ([`park_refs_per_block`]).
     pub(crate) park_refs: usize,
     /// (session, blocks) whose KV the engine copies out before anything else in the step, then
@@ -1846,6 +1881,7 @@ impl Scheduler {
             kv_block_bytes: 0,
             kv_spill_bytes: 0,
             kv_spill_dir: None,
+            orphans: Orphans::default(),
             park_refs: park_refs_per_block(),
             kv_out: Vec::new(),
             kv_in: Vec::new(),
@@ -2957,6 +2993,15 @@ impl Scheduler {
         (self.kv_spilled_blocks().saturating_add(loading))
             .saturating_mul(self.kv_block_bytes)
             .saturating_add(states.saturating_mul(self.state_size))
+            .saturating_add(self.orphan_bytes())
+    }
+
+    /// The bytes of copies to disk still being written for sequences that went
+    /// ([`Self::orphans`]); the ended ones are let go.
+    fn orphan_bytes(&self) -> usize {
+        let mut orphans = self.orphans.lock().unwrap_or_else(|e| e.into_inner());
+        orphans.retain(|(job, _)| !job.is_finished());
+        orphans.iter().map(|o| o.1).sum()
     }
 
     /// Moves `session`'s parked state from host memory to a file, so host memory makes room
@@ -3270,6 +3315,14 @@ impl Scheduler {
         writing: std::thread::JoinHandle<std::io::Result<()>>,
     ) {
         self.kv_spilled(session, Some(file));
+        let bytes = (self.parked.get(&session).and_then(|p| p.kv.as_ref()))
+            .map_or(0, |k| k.blocks.saturating_mul(self.kv_block_bytes));
+        let writing = Writing {
+            job: Some(writing),
+            bytes,
+            orphans: self.orphans.clone(),
+        };
+        // Where the sequence went (the copy failed it), the write it leaves is an orphan.
         if let Some(k) = (self.parked.get_mut(&session)).and_then(|p| p.kv.as_mut()) {
             k.writing = Some(writing);
         }
@@ -3298,9 +3351,7 @@ impl Scheduler {
             .and_then(|p| p.kv.as_mut())
             .and_then(|k| k.writing.take())
         {
-            Some(job) => job
-                .join()
-                .unwrap_or_else(|_| Err(std::io::Error::other("panicked"))),
+            Some(job) => job.join(),
             None => Ok(()),
         };
         let p = &self.parked[&session];
@@ -11515,6 +11566,39 @@ mod tests {
         );
         s.check();
         crate::prefix::FAKE_CHECKPOINT_FILES.set(None);
+    }
+
+    /// A copy to disk still being written when its session is released keeps its file on disk
+    /// until the thread ends: its bytes count against the quota until then, so another spill
+    /// cannot take them while they are still held. They used to go free with the session.
+    #[test]
+    fn a_release_during_a_spill_write_keeps_its_bytes_until_the_write_ends() {
+        let limits = lim(Policy::DecodeFirst, 2, 2048, 0.99);
+        let mut s = Scheduler::new(512);
+        (s.kv_block_bytes, s.kv_spill_bytes) = (1, 30);
+        let mut t = 0;
+        for c in 1..=2u32 {
+            agent_turn(&mut s, u64::from(10 + c), c, &conversation(c, 382));
+            run_all(&mut s, &limits, &[90], &mut t);
+        }
+        assert!(s.spill_kv(1));
+        let (session, _) = s.kv_out.pop().expect("a spill to copy");
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let job = std::thread::spawn(move || {
+            let _ = wait.recv();
+            Ok(())
+        });
+        s.kv_spilled_writing(session, tempfile::tempfile().unwrap(), job);
+        assert_eq!(s.disk_held(), 24);
+        s.release_session(1);
+        assert_eq!(s.disk_held(), 24, "the write still holds its file");
+        assert!(!s.spill_kv(2), "a spill took the bytes still being written");
+        go.send(()).unwrap();
+        while s.disk_held() != 0 {
+            std::thread::yield_now();
+        }
+        assert!(s.spill_kv(2));
+        s.check();
     }
 
     /// A restore queued for the engine still holds its file on disk, so it counts against the

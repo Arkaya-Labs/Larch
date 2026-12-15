@@ -2551,6 +2551,30 @@ thread_local! {
     static FAKE_HYBRID_SLOTS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The most bytes the files in the engine's spill directory held just after a checkpoint's
+    /// file was written, on Linux, where the open files show (`test_dir_bytes`).
+    static CHECKPOINT_DISK_PEAK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The bytes of the files this process holds open in `opts.kv_spill_dir`, unnamed ones included
+/// (they stay on disk while open): 0 with no directory, or off Linux.
+#[cfg(test)]
+fn test_dir_bytes(opts: &crate::EngineOptions) -> usize {
+    let Some(dir) = opts.kv_spill_dir.as_deref() else {
+        return 0;
+    };
+    let Ok(fds) = std::fs::read_dir("/proc/self/fd") else {
+        return 0;
+    };
+    (fds.flatten())
+        .filter(|fd| std::fs::read_link(fd.path()).is_ok_and(|to| to.starts_with(dir)))
+        .filter_map(|fd| std::fs::metadata(fd.path()).ok())
+        .map(|m| m.len() as usize)
+        .sum()
+}
+
 /// [`hybrid_slots`]' cap for LARCH_HYBRID_SLOTS's value `asked` on a model of `arch`: the arch's own
 /// ([`HYBRID_SLOTS`], [`QWEN4_HYBRID_SLOTS`] for Qwen 4) unless it names a count, held to 1 to
 /// [`HYBRID_SLOTS_MAX`].
@@ -5167,6 +5191,9 @@ impl Engine {
                 if !prefix.wants_checkpoint(block) || !prefix.fits(n) {
                     continue;
                 }
+                // Room first: the new file is written beside the old ones, so it goes within the
+                // budget only if they have already given way.
+                prefix.make_room(n);
                 if (self
                     .stage
                     .try_reserve_exact(n.saturating_sub(self.stage.len())))
@@ -5185,6 +5212,8 @@ impl Engine {
                 let t2 = Instant::now();
                 let file = (unnamed_file(self.opts.kv_spill_dir.as_deref()))
                     .and_then(|mut f| f.write_all(&self.stage).map(|()| f));
+                #[cfg(test)]
+                CHECKPOINT_DISK_PEAK.with(|p| p.set(p.get().max(test_dir_bytes(&self.opts))));
                 match file {
                     Ok(file) => self.sched.prefix.keep_file(block, file, n),
                     Err(e) => {
@@ -15176,6 +15205,36 @@ mod tests {
                 let (mut alone, h) = made();
                 assert_eq!(out.ids, drive(&mut alone, &[h.submit(r).unwrap()])[0].ids);
             }
+            crate::prefix::FAKE_CHECKPOINT_FILES.set(None);
+        }
+
+        /// Checkpoints written to real files under a budget of two: the files on disk never hold
+        /// more than the budget, even as a new one replaces the oldest. The new file used to be
+        /// written before the old one gave way, so the files held three for a moment.
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn checkpoint_files_on_disk_stay_within_their_budget() {
+            crate::prefix::FAKE_CHECKPOINT_FILES.set(Some(true));
+            let dir = tempfile::tempdir().unwrap();
+            let (mut e, h) = engine(Arch::Qwen35, 0, Box::<SuffixDrafter>::default(), 64, false);
+            e.opts.kv_spill_dir = Some(dir.path().to_path_buf());
+            let state = e.loaded.as_ref().unwrap().model.state_size();
+            e.sched.prefix.state_budget = 2 * state;
+            e.sched.kv_spill_bytes = 1 << 30;
+            crate::engine::CHECKPOINT_DISK_PEAK.set(0);
+            let mut files = 0;
+            for tail in [[50; 9], [60; 9], [70; 9], [80; 9]] {
+                drive(&mut e, &[h.submit(shared(0, &tail)).unwrap()]);
+                files = files.max(e.sched.prefix.files());
+            }
+            assert_eq!(files, 2, "the budget filled");
+            let peak = crate::engine::CHECKPOINT_DISK_PEAK.get();
+            assert!(peak > 0, "the files were measured");
+            assert!(
+                peak <= 2 * state,
+                "{peak} bytes on disk, budget {}",
+                2 * state
+            );
             crate::prefix::FAKE_CHECKPOINT_FILES.set(None);
         }
 
