@@ -182,7 +182,7 @@ const CONTEXT_MAX: u32 = 1 << 20;
 
 /// A Hub address Settings saves: https with a host and nothing after its path, or http to this
 /// computer (a local mirror), so a token is never sent in the clear to another machine.
-fn check_hub(url: &str) -> Result<(), String> {
+fn check_hub(url: &str) -> Result<String, String> {
     let bad = || {
         Err(format!(
             "{url} is not a Hub address: use https://, as https://huggingface.co."
@@ -191,8 +191,7 @@ fn check_hub(url: &str) -> Result<(), String> {
     let Ok(u) = url::Url::parse(url) else {
         return bad();
     };
-    let local = matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
-    let scheme_ok = u.scheme() == "https" || (u.scheme() == "http" && local);
+    let scheme_ok = u.scheme() == "https" || (u.scheme() == "http" && larch_fetch::is_local(&u));
     if !scheme_ok
         || u.host_str().is_none_or(str::is_empty)
         || !u.username().is_empty()
@@ -202,7 +201,9 @@ fn check_hub(url: &str) -> Result<(), String> {
     {
         return bad();
     }
-    Ok(())
+    // The parsed spelling (`http://LOCALHOST` reads `http://localhost`, `http://2130706433`
+    // `http://127.0.0.1`), so what is saved, shown and sent is the address this check passed.
+    Ok(u.as_str().trim_end_matches('/').to_owned())
 }
 
 /// Code mode runs its tests and commands only through the sandbox, which Linux, macOS and Windows
@@ -806,9 +807,7 @@ impl App {
         let max_context = (settings["max_context"].as_u64())
             .and_then(|n| u32::try_from(n).ok())
             .filter(|&n| n > 0);
-        let hf_endpoint = (settings["hf_endpoint"].as_str())
-            .filter(|u| check_hub(u).is_ok())
-            .map(str::to_owned);
+        let hf_endpoint = (settings["hf_endpoint"].as_str()).and_then(|u| check_hub(u).ok());
         let hub = hf::Hub::new(hf_endpoint.as_deref(), &data);
         let mut libraries = vec![data.join("models")];
         for d in settings["libraries"]
@@ -934,22 +933,19 @@ impl App {
     /// Saves the Hugging Face Hub that search and downloads use, and uses it now; `None` goes back
     /// to huggingface.co. `LARCH_HF_ENDPOINT`, when set, still wins.
     pub fn save_hf_endpoint(&self, url: Option<&str>) -> Result<(), String> {
-        let url = url.map(|u| u.trim().trim_end_matches('/'));
-        if let Some(u) = url {
-            check_hub(u)?;
-        }
+        let url = url.map(|u| check_hub(u.trim())).transpose()?;
         let libs = self
             .inner
             .libraries
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let saved = url.map(str::to_owned).filter(|u| u != hf::DEFAULT_HUB);
+        let saved = url.clone().filter(|u| u != hf::DEFAULT_HUB);
         let was = std::mem::replace(&mut *lock(&self.inner.hf_endpoint), saved);
         self.inner.save_settings(&libs).inspect_err(|_| {
             *lock(&self.inner.hf_endpoint) = was;
         })?;
         if std::env::var_os("LARCH_HF_ENDPOINT").is_none() {
-            self.set_hf_endpoint(url.unwrap_or(hf::DEFAULT_HUB));
+            self.set_hf_endpoint(url.as_deref().unwrap_or(hf::DEFAULT_HUB));
         }
         Ok(())
     }
@@ -960,7 +956,8 @@ impl App {
     pub fn clear_kept_documents(&self) -> Result<usize, String> {
         let cache = larch_agent::folio::cache::dir(&self.inner.data);
         match larch_agent::folio::cache::evict(&cache, 0) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(0),
+            // No doc-cache yet: nothing was ever kept. Any other missing file is an error.
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !cache.exists() => Ok(0),
             Err(e) => Err(format!(
                 "cannot delete the kept documents in {}: {e}",
                 cache.display()
@@ -4336,6 +4333,34 @@ mod tests {
             "the last failed load let it go"
         );
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A Hub is saved as `url` reads it, so larch-fetch's "this computer" test (which skips the
+    /// proxy) sees the same host the check let through over plain http.
+    #[test]
+    fn a_hub_is_saved_in_its_parsed_spelling() {
+        for (typed, saved) in [
+            ("HTTP://LOCALHOST:8080", "http://localhost:8080"),
+            ("http://LocalHost:8080/", "http://localhost:8080"),
+            ("http:localhost:8080", "http://localhost:8080"),
+            ("http://2130706433:8080", "http://127.0.0.1:8080"),
+            ("http://0x7f.1:8080", "http://127.0.0.1:8080"),
+            ("http://0177.0.0.1:8080", "http://127.0.0.1:8080"),
+            ("http://[0:0:0:0:0:0:0:1]:8080", "http://[::1]:8080"),
+            ("https://Mirror.Example/hf/", "https://mirror.example/hf"),
+        ] {
+            assert_eq!(check_hub(typed).as_deref(), Ok(saved), "{typed}");
+        }
+        for typed in [
+            "http://localhost.evil.com",
+            "http://mirror.example",
+            "https://u:p@mirror.example",
+            "https://mirror.example/?q=1",
+            "https://mirror.example/#top",
+            "mirror.example",
+        ] {
+            assert!(check_hub(typed).is_err(), "{typed}");
+        }
     }
 
     /// The context window and Hub saved in Settings are kept across a restart; the window waits

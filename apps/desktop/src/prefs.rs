@@ -235,8 +235,6 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
-    /// Settings saved before the side panel could be hidden keep showing it; a hidden one stays
-    /// hidden across a save.
     /// A reset puts the look back and keeps what the person made and what was measured.
     #[test]
     fn a_reset_keeps_the_persons_things() {
@@ -273,6 +271,8 @@ mod tests {
         );
     }
 
+    /// Settings saved before the side panel could be hidden keep showing it; a hidden one stays
+    /// hidden across a save.
     #[test]
     fn the_side_panel_shows_unless_hidden() {
         let old: Prefs = serde_json::from_str(r#"{"advanced":true}"#).unwrap();

@@ -4159,6 +4159,9 @@ impl Ecl {
         if p == Page::Settings && self.stab == STab::Memory {
             self.load_memory(cx);
         }
+        if p == Page::Settings && self.stab == STab::Advanced {
+            self.open_advanced(cx);
+        }
         // A page's first search goes online (the MCP Registry, Hugging Face). The tour only looks
         // around, so while it is on the search waits for the user's own visit or search; Tools
         // still lists the servers set up on this computer.

@@ -65,9 +65,10 @@ room (a quarter of the disk's free space past 10 GiB, at most 32 GiB, in the app
 it does not, or a write fails, that chat's history is read again on its next turn. With code mode on, the context stays at 8,192 tokens, since code mode sizes its
 reviewer and experts by the whole context.
 
-To keep a fixed context, add `"max_context": 8192` (or another number of tokens) to `settings.json`
-in the app's data folder and restart the app. The model then loads with that context, or does not
-load if it does not fit.
+To keep a fixed context, pick one under **Settings › Advanced › Context window** (8K, 16K, 32K or
+a number of tokens you type) and restart the app; **Auto** goes back to sizing it by free memory.
+It is saved as `"max_context"` in `settings.json` in the app's data folder. The model then loads
+with that context, or does not load if it does not fit.
 
 ### Faster on this computer
 

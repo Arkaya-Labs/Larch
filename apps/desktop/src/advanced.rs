@@ -345,8 +345,14 @@ impl Ecl {
             |s, st, cx| {
                 let hub = st.hf_endpoint.clone();
                 s.adv.hub_in.update(cx, |t, cx| t.set_text(&hub, cx));
+                let sends = (st.hf_token.is_some() || st.hf_token_env)
+                    && st.hf_endpoint != "https://huggingface.co";
                 s.st = st;
-                s.say("Hub saved. Search and downloads use it now.");
+                s.say(if sends {
+                    "Hub saved. Search and downloads use it now, and send it your token."
+                } else {
+                    "Hub saved. Search and downloads use it now."
+                });
             },
         );
     }
@@ -355,11 +361,14 @@ impl Ecl {
         self.call(
             cx,
             |c| {
+                // Measured around the clear, not when the tab opened: a chat may have kept or
+                // dropped documents since.
+                let before = c.disk_use().doc_cache;
                 let n = c.clear_kept_documents()?;
-                Ok((n, c.disk_use()))
+                let disk = c.disk_use();
+                Ok((n, before.saturating_sub(disk.doc_cache), disk))
             },
-            |s, (n, disk), _| {
-                let freed = s.adv.disk.as_ref().map_or(0, |d| d.doc_cache);
+            |s, (n, freed, disk), _| {
                 s.adv.disk = Some(disk);
                 s.say(match n {
                     0 => "No kept documents to clear.".to_owned(),
@@ -463,8 +472,8 @@ pub fn page(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
             tokens(n)
         ),
         (0, None) => "As much as memory holds, up to the model's own.".to_owned(),
-        _ => "Every model loads with this window, whatever memory is free. A model's own limit \
-              still caps it."
+        _ => "Every model loads with this window, or does not load if it does not fit in memory. \
+              A model's own limit still caps it."
             .to_owned(),
     };
     let window = stack()
@@ -691,7 +700,7 @@ pub fn page(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
             })
             .child(help(
                 th,
-                "For gated models whose license you accepted on huggingface.co. Kept in the data folder, readable by you alone, and sent only to the Hub below.",
+                "For gated models whose license you accepted on huggingface.co, or your mirror's own token. Kept in the data folder, readable by you alone, and sent only to the Hub below.",
             ))
     };
     let hub = if st.hf_endpoint_env {

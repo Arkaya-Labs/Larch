@@ -150,6 +150,11 @@ enum Stop {
     Failed(String),
 }
 
+/// `HF_TOKEN`, unless it is unset or empty: huggingface_hub takes an empty one as unset too.
+fn env_token() -> Option<String> {
+    std::env::var("HF_TOKEN").ok().filter(|t| !t.is_empty())
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -178,15 +183,13 @@ impl Hub {
 
     /// The token sent to the Hub: `HF_TOKEN` when it is set, else the one saved in Settings.
     fn token(&self) -> Option<String> {
-        std::env::var("HF_TOKEN")
-            .ok()
-            .or_else(|| lock(&self.token).clone())
+        env_token().or_else(|| lock(&self.token).clone())
     }
 
     /// The saved token's hint, and whether `HF_TOKEN` is set instead.
     pub(crate) fn token_state(&self) -> (Option<String>, bool) {
         let hint = lock(&self.token).as_deref().map(token_hint);
-        (hint, std::env::var_os("HF_TOKEN").is_some())
+        (hint, env_token().is_some())
     }
 
     /// The Hub in use, and whether `LARCH_HF_ENDPOINT` chose it.
@@ -657,12 +660,20 @@ fn saved_token(data: &Path) -> Option<String> {
         .filter(|t| check_token(t).is_ok())
 }
 
-/// A Hugging Face access token as the Hub issues them: `hf_` and letters or digits, so nothing
-/// else (a pasted header, a newline) is ever sent as one.
+/// An access token as an Authorization header carries one (RFC 7235's token68): letters, digits
+/// and `-._~+/`, then any `=`, 11 to 253 long. Hugging Face's (`hf_…`) and a mirror's own pass;
+/// nothing else (a pasted header, a space, a newline) is ever sent as one.
 fn check_token(token: &str) -> Result<(), String> {
-    let rest = token.strip_prefix("hf_").unwrap_or_default();
-    if rest.len() < 8 || rest.len() > 250 || !rest.bytes().all(|b| b.is_ascii_alphanumeric()) {
-        return Err("That doesn't look like a Hugging Face token: it starts with hf_.".into());
+    let body = token.trim_end_matches('=');
+    let ok = (11..=253).contains(&token.len())
+        && !body.is_empty()
+        && (body.bytes()).all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b));
+    if !ok {
+        return Err(
+            "That doesn't look like an access token: paste the token alone, as Hugging Face \
+             (hf_…) or your mirror shows it."
+                .into(),
+        );
     }
     Ok(())
 }
@@ -670,7 +681,8 @@ fn check_token(token: &str) -> Result<(), String> {
 /// The end of a token that passed [`check_token`] (ASCII, more than 4 long), enough to tell two
 /// apart in Settings and never enough to use.
 fn token_hint(token: &str) -> String {
-    format!("hf_…{}", &token[token.len().saturating_sub(4)..])
+    let lead = if token.starts_with("hf_") { "hf_" } else { "" };
+    format!("{lead}…{}", &token[token.len().saturating_sub(4)..])
 }
 
 impl App {
@@ -1279,6 +1291,9 @@ impl Inner {
         // It takes no token, and one the CDN refuses (it expired) sends the next range via resolve.
         let direct = Mutex::new(None::<String>);
         let url = self.hub.resolve_url(repo, at, &p.path);
+        // Taken with the URL and token: a Hub changed in Settings mid-download must not send this
+        // part's remaining ranges (and its token) through an agent made for another address.
+        let agent = self.hub.agent();
         let request = |start: u64, end: Option<u64>, etag: Option<&str>| {
             let range = match end {
                 Some(end) => format!("bytes={start}-{end}"),
@@ -1288,7 +1303,6 @@ impl Inner {
             if let Some(etag) = etag {
                 headers.push(("If-Range", etag));
             }
-            let agent = self.hub.agent();
             let cdn = lock(&direct).clone();
             if let Some(cdn) = cdn {
                 match larch_fetch::get(&agent, &cdn, None, &headers) {
@@ -1351,6 +1365,32 @@ impl Inner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A token is one header value: Hugging Face's or a mirror's own, never a header, a space or
+    /// a line break; and it is shown only by its end.
+    #[test]
+    fn a_token_is_one_header_value() {
+        for t in [
+            "hf_abcdefghijklmnopWXYZ",
+            "cmVmdGtuOjAxOjE3MzQ1Njc4OTA6YWJj",
+            "eyJ2ZXIiOiIyIn0.a-b_c~d+e/f==",
+        ] {
+            assert_eq!(check_token(t), Ok(()), "{t}");
+        }
+        for t in [
+            "hf_short",
+            "Bearer hf_abcdefghijkl",
+            "hf_abcdefghij\r\nX: y",
+            "abcdefghij=k",
+            "===========",
+            "hf_abcdéfghijkl",
+        ] {
+            assert!(check_token(t).is_err(), "{t}");
+        }
+        assert!(check_token(&"a".repeat(254)).is_err());
+        assert_eq!(token_hint("hf_abcdefghijklmnopWXYZ"), "hf_…WXYZ");
+        assert_eq!(token_hint("cmVmdGtuOjAxOjE3MzQ1Njc4OTA6YWJj"), "…YWJj");
+    }
 
     #[test]
     fn finished_parts_are_recorded_in_the_model_index() {

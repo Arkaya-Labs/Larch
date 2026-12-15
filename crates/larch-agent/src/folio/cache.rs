@@ -245,12 +245,17 @@ pub fn forget(dir: &Path, hashes: &[String]) -> io::Result<usize> {
 }
 
 /// Deletes the least recently used pins until those left take at most `budget` bytes; returns
-/// how many went.
+/// how many went. A pin that another eviction (a chat's own, over its budget) deletes first is
+/// passed over, not an error: it is gone either way, and the pins after it still go.
 pub fn evict(dir: &Path, budget: u64) -> io::Result<usize> {
+    let gone_already = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
     let mut pins = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        let meta = entry.metadata()?;
+        let meta = match entry.metadata() {
+            Err(e) if gone_already(&e) => continue,
+            meta => meta?,
+        };
         if meta.is_file() && entry.path().extension().is_some_and(|e| e == "pin") {
             pins.push((meta.modified()?, meta.len(), entry.path()));
         }
@@ -264,9 +269,12 @@ pub fn evict(dir: &Path, budget: u64) -> io::Result<usize> {
         }
         let _ = fs::remove_file(path.with_extension("docs"));
         let _ = fs::remove_file(path.with_extension("state"));
-        fs::remove_file(path)?;
+        match fs::remove_file(path) {
+            Ok(()) => gone += 1,
+            Err(e) if gone_already(&e) => {}
+            Err(e) => return Err(e),
+        }
         total -= len;
-        gone += 1;
     }
     Ok(gone)
 }

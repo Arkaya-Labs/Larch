@@ -1,7 +1,9 @@
 //! What the data folder and the model libraries take on disk (Settings › Advanced › Storage).
 //!
-//! Sizes are the files' lengths, read without following links, so a library linked into another
-//! folder, or a model another app keeps, is not counted twice. A file or folder that cannot be read
+//! Sizes are the files' lengths. A folder counted here (a library, the data folder, one of its
+//! kinds) is followed where it is a link, as one moved to a bigger disk often is, and counted once
+//! however many of them lead to it. Links found inside those folders are not followed, so a model
+//! another app keeps is not counted twice. A file or folder that cannot be read
 //! counts as nothing: the figure is for the person deciding what to clear, never for a decision the
 //! app takes.
 
@@ -19,10 +21,10 @@ const WEB: &[&str] = &["agent/web"];
 const LOGS: &[&str] = &["agent/log", "agent/trace", "mcp-logs"];
 const CHATS: &[&str] = &["chat", "agent/memory"];
 
-/// The bytes of every file under `path` (or `path` itself, if it is a file); links are not
-/// followed, and what cannot be read counts as 0.
+/// The bytes of every file under `path` (or `path` itself, if it is a file). `path` is followed if
+/// it is a link; links under it are not. What cannot be read counts as 0.
 pub(crate) fn size(path: &Path) -> u64 {
-    let Ok(meta) = fs::symlink_metadata(path) else {
+    let Ok(meta) = fs::metadata(path) else {
         return 0;
     };
     if !meta.is_dir() {
@@ -36,6 +38,7 @@ pub(crate) fn size(path: &Path) -> u64 {
             continue;
         };
         for entry in entries.flatten() {
+            // The entry's own metadata: a link reads as a link, neither a folder nor a file.
             let Ok(meta) = entry.metadata() else { continue };
             if meta.is_dir() {
                 stack.push(entry.path());
@@ -47,29 +50,56 @@ pub(crate) fn size(path: &Path) -> u64 {
     total
 }
 
-fn sum(data: &Path, dirs: &[&str]) -> u64 {
-    dirs.iter().map(|d| size(&data.join(d))).sum()
+/// The folders counted so far, where they really are, and how much of them lies in the data
+/// folder.
+struct Count {
+    data: Option<PathBuf>,
+    seen: Vec<PathBuf>,
+    in_data: u64,
+}
+
+impl Count {
+    /// The size of `path` if no folder counted before is the same one, else 0; what lies in the
+    /// data folder is also added to `in_data`, so it is not counted again as other.
+    fn add(&mut self, path: &Path) -> u64 {
+        let Ok(real) = fs::canonicalize(path) else {
+            return 0;
+        };
+        if self.seen.contains(&real) {
+            return 0;
+        }
+        let n = size(&real);
+        if self.data.as_ref().is_some_and(|d| real.starts_with(d)) {
+            self.in_data = self.in_data.saturating_add(n);
+        }
+        self.seen.push(real);
+        n
+    }
+
+    fn sum(&mut self, data: &Path, dirs: &[&str]) -> u64 {
+        dirs.iter().map(|d| self.add(&data.join(d))).sum()
+    }
 }
 
 /// `data`'s use by kind, with the libraries' files as models. A library inside the data folder
 /// (`<data>/models`, the first) is counted once, as models.
 pub(crate) fn disk_use(data: &Path, libraries: &[PathBuf]) -> DiskUse {
-    let models = libraries.iter().map(|l| size(l)).sum();
-    let in_data: u64 = (libraries.iter())
-        .filter(|l| l.starts_with(data))
-        .map(|l| size(l))
-        .sum();
+    let mut c = Count {
+        data: fs::canonicalize(data).ok(),
+        seen: Vec::new(),
+        in_data: 0,
+    };
+    let models = libraries.iter().map(|l| c.add(l)).sum();
     let mut use_ = DiskUse {
         models,
-        faster: sum(data, FASTER),
-        doc_cache: sum(data, DOC_CACHE),
-        web: sum(data, WEB),
-        logs: sum(data, LOGS),
-        chats: sum(data, CHATS),
+        faster: c.sum(data, FASTER),
+        doc_cache: c.sum(data, DOC_CACHE),
+        web: c.sum(data, WEB),
+        logs: c.sum(data, LOGS),
+        chats: c.sum(data, CHATS),
         other: 0,
     };
-    let named = in_data + use_.faster + use_.doc_cache + use_.web + use_.logs + use_.chats;
-    use_.other = size(data).saturating_sub(named);
+    use_.other = size(data).saturating_sub(c.in_data);
     use_
 }
 
@@ -126,18 +156,43 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    /// A missing folder is nothing, and a link is not followed into what it names.
+    /// A missing folder is nothing, and a link inside a folder is not followed into what it
+    /// names.
     #[test]
-    fn a_missing_folder_or_a_link_counts_nothing() {
+    fn a_missing_folder_or_a_link_inside_counts_nothing() {
         let dir = scratch("links");
         assert_eq!(size(&dir.join("none")), 0);
         write(&dir.join("real/m.gguf"), 64);
         #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
-            assert_eq!(size(&dir.join("link")), 0);
-        }
+        std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
         assert_eq!(size(&dir), 64);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A library or data folder that is itself a link (moved to a bigger disk) is counted where it
+    /// leads, and a library two paths lead to is counted once.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_folder_is_counted_where_it_leads_once() {
+        use std::os::unix::fs::symlink;
+        let dir = scratch("linked");
+        let (big, real_data, data) = (dir.join("big"), dir.join("real-data"), dir.join("data"));
+        write(&big.join("a.gguf"), 1000);
+        write(&real_data.join("chat/x.jsonl"), 10);
+        write(&real_data.join("desktop.json"), 7);
+        symlink(&real_data, &data).unwrap();
+        symlink(&big, data.join("models")).unwrap();
+        assert_eq!(size(&data.join("models")), 1000);
+        let got = disk_use(&data, &[data.join("models"), big.clone()]);
+        assert_eq!(
+            got,
+            DiskUse {
+                models: 1000,
+                chats: 10,
+                other: 7,
+                ..DiskUse::default()
+            }
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 }
