@@ -1715,6 +1715,9 @@ impl Bench<'_> {
             }
             Target::OpenAi(o) => {
                 params["n_ctx_seq"] = o.server["max_model_len"].clone();
+                // Which first event TTFT timed ([`ttft_on_text`]): results before 15 Dec 2026 have
+                // no such field and timed the first event, text or not.
+                params["ttft_on_text"] = json!(ttft_on_text());
                 ("openai", String::new())
             }
         };

@@ -1352,6 +1352,10 @@ fn openai_streams_token_ids_and_refuses_what_the_hash_does_not_name() {
         json!({"model": "fake", "root": "/w", "max_model_len": 8192, "owned_by": "fake", "version": "9.9"})
     );
     assert_eq!(v["params"]["n_ctx_seq"], 8192);
+    assert_eq!(
+        v["params"]["ttft_on_text"], true,
+        "the TTFT rule the run timed"
+    );
     assert_eq!(v["cache_prompt"], false);
     assert_eq!(v["ignore_eos"], true);
     assert_eq!(v["routes"], Value::Null);

@@ -53,7 +53,7 @@ manifests equal the targets); rendered lengths add each template's overhead and 
 schema, engine ("llama.cpp" | "larch" | "ollama" | "openai"), driver, mode ("run" | "fixed"), llama_cpp {tag, commit},
 system_info, machine, started_at (UTC), model (<alias>.gguf), date_string, server (openai),
 params {n_ctx, n_ctx_seq, n_seq_max, n_batch, n_ubatch, n_gpu_layers, flash_attn, type_k, type_v, n_threads,
-        n_threads_batch, kv_unified}
+        n_threads_batch, kv_unified, [ttft_on_text] (openai)}
 run:   workload {file, sha256, conversations}, concurrency, cache_prompt,
        summary {requests, failures, prompt_tokens, cached_tokens, evaluated_tokens, gen_tokens, wall_s, agg_tok_s,
                 ttft_ms, tpot_ms, e2e_ms: {p50, p99, mean, max} | null},
@@ -63,10 +63,12 @@ fixed: fixed [{pp, tg, pl, n_kv, t_pp, speed_pp, t_tg, speed_tg, t, speed}]   (o
 ```
 
 TTFT = first - submit, where an OpenAI stream's first is its first event with text (an empty first event, as a
-server may send before any token, is `t_first_event_ms`; `LARCH_BENCH_TTFT_TEXT=0` times it instead); TPOT = (done - first) / (generated - 1); e2e = done - submit; percentiles are nearest-rank over
-the successful requests; `agg_tok_s` = generated tokens / (last done - first submit). `fixed` feeds pp + tg tokens per
-sequence in `llama-batched-bench`'s phases (every prompt, then npl-token decode steps), so all three speeds
-compare with its own.
+server may send before any token, is `t_first_event_ms`; `LARCH_BENCH_TTFT_TEXT=0` times it instead, and
+`params.ttft_on_text` says which a result timed). OpenAI-engine results without `ttft_on_text`, from before 15 Dec
+2026 (the vLLM rows in `bench/results/fresh-sweep-2026-11-25/`), timed the first event, text or not. TPOT = (done -
+first) / (generated - 1); e2e = done - submit; percentiles are nearest-rank over the successful requests;
+`agg_tok_s` = generated tokens / (last done - first submit). `fixed` feeds pp + tg tokens per sequence in
+`llama-batched-bench`'s phases (every prompt, then npl-token decode steps), so all three speeds compare with its own.
 
 ## Running a machine
 
