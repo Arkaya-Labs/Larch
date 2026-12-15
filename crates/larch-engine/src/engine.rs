@@ -1566,13 +1566,19 @@ struct CarryKey {
 }
 
 /// The KV pool's page dtype for a load of `c` on `s`'s backend ([`crate::EngineOptions::kv_dtype`]):
-/// `want` where the backend has those pages and `c`'s head_dim is whole Q8_0 blocks, else F16. The
-/// backend answers a probe, a kv_write of one skipped row into a one-slot pool, which one without the
-/// pages refuses with `Unsupported` before it runs (larch.h).
+/// `want` where the backend has those pages, `c`'s head_dim is whole Q8_0 blocks and `c`'s attention
+/// reads them, else F16. The backend answers a probe, a kv_write of one skipped row into a one-slot
+/// pool, which one without the pages refuses with `Unsupported` before it runs (larch.h).
 pub(crate) fn kv_dtype(s: &Stream, want: DType, c: &ModelConfig) -> Result<DType, KError> {
     // Qwen 4's sparse attention keeps its index in the pool's pages, which its ops read as F16.
     // ponytail: Q8_0 pages for the attention layers only once a run shows Qwen 4's KV the limit.
-    let f16_only = c.arch == larch_model::Arch::Qwen4;
+    // Inkling 2's full layers attend through larch_attn_rel, whose Metal kernels read the pages as
+    // F16 (vv_attn_rel): with a Mac's Q8_0 default every token of its answer came out empty.
+    // ponytail: Q8_0 pages for Inkling once attn_rel reads them on Metal and passes its parity.
+    let f16_only = matches!(
+        c.arch,
+        larch_model::Arch::Qwen4 | larch_model::Arch::Inkling2Loop
+    );
     if want == DType::F16 || f16_only || !c.head_dim.is_multiple_of(32) {
         return Ok(DType::F16);
     }
@@ -8620,6 +8626,31 @@ mod tests {
         assert_eq!(spill_budget(Some(4 << 30)), 1 << 30);
         assert_eq!(spill_budget(Some(64 << 30)), crate::sched::SPILL_BYTES);
         assert_eq!(spill_budget(None), crate::sched::SPILL_BYTES);
+    }
+
+    /// Q8_0 pages go only to models whose attention reads them: Inkling 2's `attn_rel` reads its
+    /// full layers' pages as F16 on Metal, so an Inkling load keeps F16 where Q8_0 is asked (a Mac's
+    /// default), as Qwen 4's does, while a plain transformer takes Q8_0 where the backend has it.
+    #[test]
+    fn an_inkling_load_keeps_f16_kv_pages_where_q8_0_is_asked() {
+        let dev = larch_kernels::Device::open(CPU).unwrap();
+        let s = Stream::new(&dev).unwrap();
+        let config = |file: Vec<u8>| {
+            let g = larch_model::gguf::Gguf::parse(&file).unwrap();
+            ModelConfig::from_gguf(&g).unwrap()
+        };
+        let inkling = config(tiny::inkling_gguf(3));
+        assert_eq!(inkling.arch, Arch::Inkling2Loop);
+        assert!(inkling.head_dim.is_multiple_of(32), "whole Q8_0 blocks");
+        assert_eq!(
+            super::kv_dtype(&s, DType::Q8_0, &inkling).unwrap(),
+            DType::F16
+        );
+        let llama = config(tiny::gguf(Arch::Llama, 3));
+        assert_eq!(
+            super::kv_dtype(&s, DType::Q8_0, &llama).unwrap(),
+            DType::Q8_0
+        );
     }
 
     #[test]

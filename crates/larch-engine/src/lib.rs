@@ -711,9 +711,9 @@ pub struct EngineOptions {
     pub kv_pool_fraction: f32,
     /// The KV pool's pages: `DType::F16` (the default), or `DType::Q8_0`, 8 bits a value and an f16
     /// scale a 32 (larch.h `larch_kv_pool`), 17 / 32 of the bytes, so the same pool holds about 1.9x
-    /// the tokens. A backend without Q8_0 pages (CUDA and HIP today), or a model whose head_dim is
-    /// not a multiple of 32, loads F16 (`engine::kv_dtype`). LARCH_KV_DTYPE (`f16` or `q8_0`)
-    /// initializes it.
+    /// the tokens. A backend without Q8_0 pages (CUDA and HIP today), a model whose head_dim is
+    /// not a multiple of 32, or one whose attention reads only F16 pages (Qwen 4, Inkling 2), loads
+    /// F16 (`engine::kv_dtype`). LARCH_KV_DTYPE (`f16` or `q8_0`) initializes it.
     pub kv_dtype: DType,
     /// The most bytes of parked conversations' KV that may move out of the pool to unnamed files
     /// (the OS's page cache, then disk) instead of being dropped when the pool needs their blocks;
