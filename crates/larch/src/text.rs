@@ -123,6 +123,8 @@ pub struct TextStream {
     closed: bool,
     /// The withheld blocks' text, for `Done::thinking`.
     hidden: Option<Vec<u8>>,
+    /// Where in `hidden` the last block opened ([`TextStream::open_block`]).
+    block: usize,
     /// The model is Inkling 2, whose messages [`TextStream::framed`] reads.
     inkling: bool,
     /// An Inkling 2 message's frame ([`TextStream::framed`]).
@@ -271,6 +273,7 @@ impl TextStream {
             thinking: opens,
             closed: false,
             hidden: (opens && p.hide_thinking).then(Vec::new),
+            block: 0,
             inkling,
             frame: Frame::None,
             stream_thinking: p.hide_thinking && p.stream_thinking,
@@ -301,6 +304,13 @@ impl TextStream {
     /// for example at `max_tokens`.
     pub fn in_thinking(&self) -> bool {
         self.thinking && self.hide_thinking
+    }
+
+    /// The withheld block the answer is still inside ([`TextStream::in_thinking`]), the last of
+    /// `Done::thinking`'s: its text, without the blocks that closed before it.
+    pub fn open_block(&self) -> Option<String> {
+        let hidden = self.hidden.as_ref().filter(|_| self.in_thinking())?;
+        Some(String::from_utf8_lossy(&hidden[self.block.min(hidden.len())..]).into_owned())
     }
 
     pub(crate) fn dropped_exchanges(&self) -> u32 {
@@ -349,7 +359,7 @@ impl TextStream {
                 self.thinking = true;
                 self.closed = false;
                 if self.hide_thinking {
-                    self.hidden.get_or_insert_default();
+                    self.block = self.hidden.get_or_insert_default().len();
                 }
                 true
             }
@@ -414,7 +424,7 @@ impl TextStream {
                 self.thinking = true;
                 self.closed = false;
                 if self.hide_thinking {
-                    self.hidden.get_or_insert_default();
+                    self.block = self.hidden.get_or_insert_default().len();
                     return Some(Vec::new());
                 }
                 ids.push(id);

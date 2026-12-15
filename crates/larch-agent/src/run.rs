@@ -1386,7 +1386,7 @@ impl<'a> Turn<'a> {
         let parsed = read(
             a.family.filter(|_| !a.allow().is_empty()),
             &step.text,
-            (step.stream.in_thinking()).then(|| thinking.as_deref().unwrap_or_default()),
+            step.stream.open_block().as_deref(),
         );
         a.run.claimed |= a.run.phase == Phase::Chat && memory::claims_a_save(&parsed.text_before);
         let checked = match check(&parsed, &a.registry, &a.allow()) {
@@ -4359,11 +4359,12 @@ pub(crate) fn shown(text: &str, tools: bool) -> usize {
 }
 
 /// A step's reply split by the parser; plain text when the model was shown no tools. A reply
-/// that ended inside the hidden think block (`cut_thinking`, that block's text) is a parse error,
-/// unless the block ends on a call ([`called_in_thinking`]).
-pub(crate) fn read(family: Option<Family>, text: &str, cut_thinking: Option<&str>) -> Parsed {
-    if let (Some(family), Some(thinking)) = (family, cut_thinking)
-        && let Some(parsed) = called_in_thinking(family, thinking)
+/// that ended inside the hidden think block (`open_block`, that block's text without the blocks
+/// that closed before it) is a parse error, unless the block ends on whole calls
+/// ([`called_in_thinking`]).
+pub(crate) fn read(family: Option<Family>, text: &str, open_block: Option<&str>) -> Parsed {
+    if let (Some(family), Some(block)) = (family, open_block)
+        && let Some(parsed) = called_in_thinking(family, text, block)
     {
         return parsed;
     }
@@ -4374,28 +4375,28 @@ pub(crate) fn read(family: Option<Family>, text: &str, cut_thinking: Option<&str
             ..Parsed::default()
         },
     };
-    if cut_thinking.is_some() {
+    if open_block.is_some() {
         parsed.call = None;
         parsed.error = Some(ParseError::UnclosedThinking);
     }
     parsed
 }
 
-/// A think block the reply ended in, read as a call when it ends on one: the model made the call
-/// there and stopped without `</think>` (Larch app, 14 Dec 2026: "tell me about the economy right
-/// now" showed a `web_answer` call as reasoning and ran nothing). A block that ends in words, or on
-/// a call that does not read, ran out of space. Only the agent reads calls there; `larch serve`
-/// keeps `toolcall::parse`'s rule that a call inside the block is no call.
-fn called_in_thinking(family: Family, thinking: &str) -> Option<Parsed> {
-    let end = thinking.trim_end();
-    let (open, _) =
-        (family.wrappers().iter()).find(|(_, close)| !close.is_empty() && end.ends_with(close))?;
-    let at = end.rfind(open)?;
-    let mut parsed = parse::parse(family, &end[at..], false);
-    let whole = parsed.call.is_some() && parsed.error.is_none() && parsed.text_before.is_empty();
-    whole.then(|| {
-        parsed.thinking = Some(end[..at].trim().into());
-        parsed
+/// The calls a think block the reply ended in ends with (`toolcall::terminal_calls`): the model
+/// made them there and stopped without `</think>` (Larch app, 14 Dec 2026: "tell me about the
+/// economy right now" showed a `web_answer` call as reasoning and ran nothing). The visible
+/// `text` before the block stays the reply's words, as streamed. A block that ends in words, or
+/// on a call that does not read whole, ran out of space. Like `larch serve`'s answer that ends
+/// in its reasoning's calls, but here also with words before the block, which the app showed.
+fn called_in_thinking(family: Family, text: &str, block: &str) -> Option<Parsed> {
+    let (at, mut calls) = parse::terminal_calls(family, block)?;
+    let first = calls.remove(0);
+    Some(Parsed {
+        thinking: Some(block[..at].trim().into()),
+        text_before: text.trim().into(),
+        call: Some(first),
+        later: calls,
+        error: None,
     })
 }
 
@@ -4876,8 +4877,14 @@ mod tests {
         // A call that does not read is no call either.
         let broken = "<tool_call>\n{\"name\": \"read_file\", \"arguments\": {\"path\"</tool_call>";
         assert_eq!(cut(read(qwen, "", Some(broken))), out);
-        // Words before the call in the block stay thinking, never the answer.
+        // A block of words only ran out of space.
         assert_eq!(cut(read(qwen, "", Some("Let me weigh it"))), out);
+        // Words the reply showed before the block stay its words.
+        let p = read(qwen, "Let me check.", Some(xml));
+        assert_eq!((p.text_before.as_str(), p.error), ("Let me check.", None));
+        // Calls one after another are all made, in order.
+        let p = read(qwen, "", Some(&format!("{xml}{xml}")));
+        assert_eq!((p.call.is_some(), p.later.len()), (true, 1));
         // Without tools shown there is no call to make.
         assert_eq!(read(None, "", Some(xml)).call, None);
     }

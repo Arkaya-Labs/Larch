@@ -6,7 +6,9 @@ use std::fmt;
 use jsonschema::error::{TypeKind, ValidationErrorKind};
 use serde_json::Value;
 
-pub use larch::toolcall::{Family, ParseError, Parsed, ToolCall, family_for, parse};
+pub use larch::toolcall::{
+    Family, ParseError, Parsed, ToolCall, family_for, parse, terminal_calls,
+};
 
 use crate::tool::ToolSpec;
 
