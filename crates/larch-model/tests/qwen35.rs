@@ -1437,6 +1437,47 @@ fn qwen4_refuses_a_budget_of_part_blocks() {
 /// prompt chunk's, once the cache holds every ghost. The pages are every third pool block, so a
 /// window of pages written together has gaps, and their ghost ids go in another order than they.
 /// On the CPU reference, and on a Metal GPU where there is one.
+/// An upload leaves Qwen 4's n-gram table out of the device buffer. Here the Q8_0 table is
+/// 409 rows of one 34-byte block (13,906 bytes, 2 modulo 4), and the MTP block's f32 weights
+/// follow it: the upload keeps them where their f32 views take them, so the model with its MTP
+/// block loads and reads a prompt to finite logits. Leaving out the table's own bytes put the
+/// next weight at 2 modulo 4, which `Tensor::new` refuses.
+#[test]
+fn qwen4_weights_after_an_odd_n_gram_table_stay_aligned() {
+    let path = std::env::temp_dir().join(format!("larch-q4-odd-{}.gguf", std::process::id()));
+    let rows = [97, 101, 103, 108];
+    std::fs::write(&path, tiny::qwen4_ple(7, 8, true, 32, rows)).unwrap();
+    let dev = Device::open(CPU).unwrap();
+    let s = Stream::new(&dev).unwrap();
+    // A host layer whose experts stream to the device makes the load upload, not wrap the map.
+    let place = Placement {
+        cpu_expert_layers: 1,
+        stream_rows: 64,
+    };
+    let model = Transformer::load_mtp(&path, &dev, &s, ROWS, place);
+    std::fs::remove_file(&path).unwrap();
+    let mut run = Run::on(s, model.expect("the model loads"), &dev, 1);
+    let dr = MtpDrafter::new(&run.model, &run.s, ROWS as usize, CTX as u32)
+        .unwrap()
+        .expect("the MTP block");
+    let toks: Vec<u32> = tokens(40, 3).iter().map(|&t| t as u32).collect();
+    let ids: Vec<i32> = toks.iter().map(|&t| t as i32).collect();
+    let n = toks.len();
+    let taps = dr.taps(n).unwrap();
+    run.step_by(&[Part::prefill(0, 0, &ids)], |m, s, b, st, kv, l| {
+        m.forward_state(s, b, st, kv, l, Some(&taps))
+    })
+    .unwrap();
+    // The MTP block's weights, after the table, in a guess.
+    let mut c = dr.cache(&run.model, &run.s).unwrap();
+    dr.observe(&run.model, &run.s, &mut c, n, 0..n as u32, &toks)
+        .unwrap();
+    dr.propose(&run.model, &run.s, &c, toks[n - 1], &toks, 2)
+        .unwrap();
+    let logits = dr.last_logits(&run.s).unwrap();
+    assert!(!logits.is_empty() && logits.iter().all(|x| x.is_finite()));
+}
+
 #[test]
 fn qwen4_history_pages_give_the_in_memory_logits() {
     let metal = Device::open(0)

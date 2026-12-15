@@ -2355,14 +2355,15 @@ impl Transformer {
         if let Some(w) = gone.windows(2).find(|w| w[0].0 + w[0].1 > w[1].0) {
             return Err(LoadError::BadGguf(code::TENSOR, g.data_offset + w[1].0));
         }
-        // A planes load uploads, without what is gone: a weight the bytes gone before it leave off
-        // Metal's 16-byte alignment (Qwen 4's Q8_0 n-gram table need not be whole 16 bytes) loads
-        // native, as one the planes kernels refuse would fail its first step.
+        // A planes load uploads, without what is gone, in whole 32-byte units
+        // ([`planes::left_out`]): every tensor keeps its file offset modulo 32, though Qwen 4's
+        // Q8_0 n-gram table need not be whole 32 bytes. A planes weight the file itself places off
+        // Metal's 16 bytes loads native, as one the planes kernels refuse would fail its first step.
         planes::keep_placed(&mut planes_spans, &gone);
         let expert_planes = !planes_spans.is_empty();
         // A tensor's offset in its buffer: a host expert's among the host experts, the host
         // embedding's at the start of its table, any other's in the data section without what is
-        // gone. Any other tensor that meets gone bytes (an alias at its start, or inside it, or a
+        // gone (as the upload leaves it out, [`planes::left_out`]). Any other tensor that meets gone bytes (an alias at its start, or inside it, or a
         // read of a side-only float) would sit in none: BadGguf.
         let sum_before = |spans: &[(u64, u64)], off: u64| -> u64 {
             spans.iter().take_while(|r| r.0 < off).map(|r| r.1).sum()
@@ -2381,7 +2382,7 @@ impl Transformer {
             // A mapped load's gone bytes are only host and store experts, in the gaps between its wraps.
             match file_mapped {
                 true => Ok(t.offset),
-                false => Ok(t.offset - sum_before(&gone, t.offset)),
+                false => Ok(t.offset - planes::gone_before(&gone, t.offset)),
             }
         };
 
@@ -2893,7 +2894,7 @@ impl Transformer {
                 }
                 // The device's tensors without what is gone; past maxBufferLength (14.3 GB on a
                 // 24 GB M5) in two buffers split as the wraps are.
-                let dev_len = data_len - gone.iter().map(|r| r.1).sum::<u64>();
+                let dev_len = data_len - gone.iter().map(|r| planes::left_out(r.1)).sum::<u64>();
                 let whole = match dev_len <= max_buffer {
                     true => alloc(dev_len),
                     false => Err(LoadError::DoesNotFit {
@@ -3008,7 +3009,10 @@ impl Transformer {
                         // A side-only float: the side buffer reads it from the file below.
                         _ => {}
                     }
-                    (gpu_at, at) = (gpu_at + start - at, start + bytes);
+                    // The run's bytes past whole 32-byte units stay as padding, so the tensors
+                    // after it keep their file offsets modulo 32 (`place_of`).
+                    let pad = bytes - planes::left_out(bytes);
+                    (gpu_at, at) = (gpu_at + start - at + pad, start + bytes);
                 }
                 copy(at, data_len - at, s, &gpu, gpu_at)?;
                 cache_dev = slots;

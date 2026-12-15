@@ -188,6 +188,14 @@ pub fn qwen4(seed: u64, top_k: u32) -> Vec<u8> {
 /// routers) between its mixes, `nextn.eh_proj`, `enorm`, `hnorm` (`[hc, d]`) and its head mix
 /// (`hc_head_*`), after the n-gram table. The trunk's tensors are [`qwen4`]'s, byte for byte.
 pub fn qwen4_with(seed: u64, top_k: u32, mtp: bool) -> Vec<u8> {
+    qwen4_ple(seed, top_k, mtp, PLE_DIM, PLE_ROWS)
+}
+
+/// [`qwen4_with`] with an n-gram table of `ple_dim` columns and `head_rows` rows a head. At 32 columns
+/// and an odd number of rows the Q8_0 table is not whole 4 bytes, as Qwen 4's need not be: the
+/// MTP block's f32 weights after it test that an upload that leaves the table out keeps them
+/// aligned.
+pub fn qwen4_ple(seed: u64, top_k: u32, mtp: bool, ple_dim: u64, head_rows: [u64; 4]) -> Vec<u8> {
     let name = "qwen4exp";
     let k = |key: &str| format!("{name}.{key}");
     let u = |v: u64| Value::U32(v as u32);
@@ -197,7 +205,7 @@ pub fn qwen4_with(seed: u64, top_k: u32, mtp: bool) -> Vec<u8> {
         GDN_V_HEADS,
     );
     let heads = (PLE_NGRAM - 1) * PLE_PER_GRAM;
-    let offsets: Vec<u64> = PLE_ROWS
+    let offsets: Vec<u64> = head_rows
         .iter()
         .scan(0, |at, &n| {
             *at += n;
@@ -252,15 +260,15 @@ pub fn qwen4_with(seed: u64, top_k: u32, mtp: bool) -> Vec<u8> {
         (k("ple.conv_kernel"), u(4)),
         (k("ple.eos_token_id"), Value::U32(10)),
         (k("ple.image_token_id"), Value::U32(11)),
-        (k("embedding_length_per_layer_input"), u(PLE_DIM)),
+        (k("embedding_length_per_layer_input"), u(ple_dim)),
         (
             k("ple.layer_multipliers"),
             u64s(&[23703573157769, 20109073645365, 8052911324071]),
         ),
         (k("ple.head_offsets"), u64s(&offsets)),
-        (k("ple.head_vocab_sizes"), u64s(&PLE_ROWS)),
+        (k("ple.head_vocab_sizes"), u64s(&head_rows)),
     ];
-    assert_eq!(heads as usize, PLE_ROWS.len());
+    assert_eq!(heads as usize, head_rows.len());
     if mtp {
         kv.push((k("nextn_predict_layers"), Value::U32(1)));
     }
@@ -286,8 +294,8 @@ pub fn qwen4_with(seed: u64, top_k: u32, mtp: bool) -> Vec<u8> {
             b.f32_matrix(n("ssm_beta_alpha.weight"), 2 * vh, D);
             b.vector(n("ssm_norm.weight"), GDN_HEAD_DIM, 1.0);
             b.matrix(n("ssm_out.weight"), D, vd);
-            b.matrix(n("ple_key.weight"), wide, heads * PLE_DIM);
-            b.matrix(n("ple_value.weight"), D, heads * PLE_DIM);
+            b.matrix(n("ple_key.weight"), wide, heads * ple_dim);
+            b.matrix(n("ple_value.weight"), D, heads * ple_dim);
             for p in ["key", "query", "conv"] {
                 b.vector(n(&format!("ple_norm_{p}.weight")), wide, 1.0);
             }
@@ -315,12 +323,12 @@ pub fn qwen4_with(seed: u64, top_k: u32, mtp: bool) -> Vec<u8> {
     b.f32_matrix("output_hc_up.weight".into(), wide, HC_RANK);
     b.bf16("output_hc_up.weight");
     b.matrix("output.weight".into(), u64::from(VOCAB), D);
-    let rows: u64 = PLE_ROWS.iter().sum();
-    let data = weights(&mut b.rng, DType::Q8_0, rows, PLE_DIM, 1.0);
+    let rows: u64 = head_rows.iter().sum();
+    let data = weights(&mut b.rng, DType::Q8_0, rows, ple_dim, 1.0);
     let ty = ggml_type(DType::Q8_0).expect("a GGML type");
     b.tensors.push((
         "per_layer_token_embd.weight".into(),
-        vec![PLE_DIM, rows],
+        vec![ple_dim, rows],
         ty,
         data,
     ));
