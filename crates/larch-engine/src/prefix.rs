@@ -2,7 +2,7 @@
 //! their own. The key includes the canonical parent, so equal suffix blocks at different positions
 //! or behind different histories cannot match. HashMap equality checks all sixteen token IDs.
 //! On a model with recurrent layers an entry may also hold a checkpoint: the state after its
-//! chain, in host memory, which goes with the entry.
+//! chain, in host memory or in a file of its own ([`Checkpoint`]), which goes with the entry.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -13,10 +13,106 @@ use crate::sched::{BLOCK_TOKENS, Blocks, Namespace};
 /// with fixed-size keys/values, <= 8192 entries each; no full prompts or unbounded owner lists.
 const MAX_ENTRIES: usize = 8192;
 
-/// Host memory the checkpoints may hold, least recently used evicted first.
+/// Bytes the checkpoints may hold in host memory, least recently used evicted first.
 // ponytail: fixed 2 GiB (about 32 checkpoints of the hybrid MoE target), the figure a reload's
 // carry holds; size it from free host memory if a bench shows checkpoints evicted under it.
 const CHECKPOINT_BYTES: usize = 2 << 30;
+
+/// Bytes the checkpoints may hold where they go to files ([`Checkpoint::File`]), at most the
+/// engine's disk quota ([`crate::EngineOptions::kv_spill_bytes`]). At 16 conversations on the 24 GB
+/// M5 (q36, SSD expert store, 10 Dec 2026), 2 GiB kept 41% of the prompt tokens and 8 GiB 76%
+/// (Splash: 75%), 69.2 against 84.8 tok/s; the files took up to 8 GB of disk while they lived.
+// ponytail: fixed 8 GiB; size it from the workload if a bench shows checkpoints evicted under it.
+const FILE_CHECKPOINT_BYTES: usize = 8 << 30;
+
+/// The checkpoints' budget: [`FILE_CHECKPOINT_BYTES`] within the disk quota `spill` where they go
+/// to files (never under [`CHECKPOINT_BYTES`]), else [`CHECKPOINT_BYTES`]; or `LARCH_CHECKPOINT_MIB`
+/// MiB where that is set to a number (measuring only).
+fn checkpoint_bytes(spill: usize) -> usize {
+    let asked = (std::env::var("LARCH_CHECKPOINT_MIB").ok())
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|mib| mib.saturating_mul(1 << 20));
+    asked.unwrap_or_else(|| budget_for(spill, checkpoint_files()))
+}
+
+/// [`checkpoint_bytes`] without the environment: `files` where checkpoints may go to files.
+fn budget_for(spill: usize, files: bool) -> usize {
+    match files && spill > 0 {
+        true => FILE_CHECKPOINT_BYTES.min(spill).max(CHECKPOINT_BYTES),
+        false => CHECKPOINT_BYTES,
+    }
+}
+
+/// A checkpoint's bytes: in host memory, or in an unnamed file of their own where the engine may
+/// write to disk ([`crate::EngineOptions::kv_spill_bytes`]). A file leaves the bytes to the OS's
+/// page cache, which gives them up under memory pressure without swapping: 2 GiB of checkpoints
+/// in host memory, which no fit counts, swapped 2-3 GB on the 24 GB M5 at 8 chats (G8/G9, 9 Dec).
+#[derive(Clone, Debug)]
+pub(crate) enum Checkpoint {
+    Ram(Arc<Vec<u8>>),
+    /// The file and its length; read from its start.
+    File(Arc<std::fs::File>, usize),
+}
+
+impl From<Vec<u8>> for Checkpoint {
+    fn from(state: Vec<u8>) -> Self {
+        Self::Ram(Arc::new(state))
+    }
+}
+
+impl Checkpoint {
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Ram(state) => state.len(),
+            Self::File(_, n) => *n,
+        }
+    }
+
+    /// The bytes: host memory's own, or a file's read into `buf` (sized to them).
+    pub(crate) fn read<'a>(&'a self, buf: &'a mut Vec<u8>) -> std::io::Result<&'a [u8]> {
+        use std::io::{Read, Seek, SeekFrom};
+        match self {
+            Self::Ram(state) => Ok(state),
+            Self::File(file, n) => {
+                buf.resize(*n, 0);
+                let mut f: &std::fs::File = file;
+                f.seek(SeekFrom::Start(0))?;
+                f.read_exact(buf)?;
+                Ok(buf)
+            }
+        }
+    }
+
+    /// A copy of the bytes, for the rare paths that keep them (a reload's carry, a pin's export).
+    pub(crate) fn to_vec(&self) -> std::io::Result<Vec<u8>> {
+        match self {
+            Self::Ram(state) => Ok(state.to_vec()),
+            Self::File(..) => {
+                let mut buf = Vec::new();
+                self.read(&mut buf)?;
+                Ok(buf)
+            }
+        }
+    }
+
+    /// Whether `self` and `other` are the same saved bytes.
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Ram(a), Self::Ram(b)) => Arc::ptr_eq(a, b),
+            (Self::File(a, _), Self::File(b, _)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+/// Whether checkpoints go to files where the engine may write to disk ([`Checkpoint`]);
+/// `LARCH_CHECKPOINT_FILES=0` keeps them in host memory: measuring only, for the A/B on the 24 GB
+/// M5 (G11, 9 Dec).
+// ponytail: drop the switch once that A/B settles it.
+pub(crate) fn checkpoint_files() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARCH_CHECKPOINT_FILES").map_or(true, |v| v != "0"))
+}
 
 /// Blocks of one turn's room ([`crate::TURN_ROOM`] tokens) pinned chains leave the pool.
 pub(crate) const TURN_BLOCKS: usize = crate::TURN_ROOM as usize / BLOCK_TOKENS;
@@ -42,7 +138,7 @@ struct Entry {
     children: usize,
     touched: u64,
     /// The recurrent state after this chain, and when it was last saved or loaded.
-    state: Option<(Arc<Vec<u8>>, u64)>,
+    state: Option<(Checkpoint, u64)>,
     /// On a pinned chain: no eviction takes it, and its checkpoint stays.
     pinned: bool,
 }
@@ -65,7 +161,9 @@ pub(crate) struct PrefixCache {
 }
 
 impl PrefixCache {
-    pub(crate) fn configure(&mut self, blocks: &mut Blocks, capacity: usize) {
+    /// `spill`: the engine's disk quota ([`crate::EngineOptions::kv_spill_bytes`]), which sizes
+    /// the checkpoints' budget where they go to files.
+    pub(crate) fn configure(&mut self, blocks: &mut Blocks, capacity: usize, spill: usize) {
         self.clear(blocks);
         self.index = HashMap::new();
         self.entries = HashMap::new();
@@ -76,7 +174,7 @@ impl PrefixCache {
         // 34k, short of its checkpoints, so a second question read all of it again (m13: 102 s,
         // against 2.7 s for a 24k document, 6 Dec).
         self.capacity = capacity.min(blocks.total()).min(MAX_ENTRIES);
-        self.state_budget = CHECKPOINT_BYTES;
+        self.state_budget = checkpoint_bytes(spill);
         self.turn_blocks = TURN_BLOCKS;
     }
 
@@ -280,7 +378,7 @@ impl PrefixCache {
     }
 
     /// `block`'s checkpoint, now the most recently used.
-    pub(crate) fn checkpoint(&mut self, block: u32) -> Option<Arc<Vec<u8>>> {
+    pub(crate) fn checkpoint(&mut self, block: u32) -> Option<Checkpoint> {
         self.clock += 1;
         let (state, used) = self.entries.get_mut(&block)?.state.as_mut()?;
         *used = self.clock;
@@ -328,21 +426,36 @@ impl PrefixCache {
     pub(crate) fn reserve(&mut self, n: usize) -> Option<Vec<u8>> {
         // Checked before anything is evicted: a pinned chain's bytes are never taken, and an
         // eviction that ends in None would have cost the others their checkpoints for nothing.
+        if !self.fits(n) {
+            return None;
+        }
+        let state = crate::engine::host_bytes(n)?;
+        self.make_room(n);
+        Some(state)
+    }
+
+    /// Whether a checkpoint of `n` bytes fits the budget beside the pinned chains' ones, which
+    /// are never evicted.
+    pub(crate) fn fits(&self, n: usize) -> bool {
         let pinned = (self.entries.values())
             .filter(|e| e.pinned)
             .filter_map(|e| e.state.as_ref().map(|s| s.0.len()))
             .sum::<usize>();
-        if pinned.saturating_add(n) > self.state_budget {
-            return None;
-        }
-        let state = crate::engine::host_bytes(n)?;
+        pinned.saturating_add(n) <= self.state_budget
+    }
+
+    /// Evicts the least recently used unpinned checkpoints until `n` more bytes fit the budget, or
+    /// none is left.
+    fn make_room(&mut self, n: usize) {
         while self.state_bytes.saturating_add(n) > self.state_budget {
-            let (_, e) = (self.entries.iter_mut())
+            let Some((_, e)) = (self.entries.iter_mut())
                 .filter(|(_, e)| e.state.is_some() && !e.pinned)
-                .min_by_key(|(block, e)| (e.state.as_ref().map(|s| s.1), **block))?;
+                .min_by_key(|(block, e)| (e.state.as_ref().map(|s| s.1), **block))
+            else {
+                return;
+            };
             self.state_bytes -= e.state.take().expect("filtered").0.len();
         }
-        Some(state)
     }
 
     /// Keeps `state` as `block`'s checkpoint if the block is still an entry without one and the
@@ -353,6 +466,21 @@ impl PrefixCache {
 
     /// [`Self::keep`] of a state another holder shares (a parked sequence's own checkpoint).
     pub(crate) fn keep_shared(&mut self, block: u32, state: Arc<Vec<u8>>) {
+        self.keep_checkpoint(block, Checkpoint::Ram(state));
+    }
+
+    /// Keeps `n` bytes written to `file` as `block`'s checkpoint, evicting the least recently used
+    /// ones to make room, if the block is still an entry without one and [`Self::fits`] holds;
+    /// else drops it (the file goes with it).
+    pub(crate) fn keep_file(&mut self, block: u32, file: std::fs::File, n: usize) {
+        if self.wants_checkpoint(block) && self.fits(n) {
+            self.make_room(n);
+            self.keep_checkpoint(block, Checkpoint::File(Arc::new(file), n));
+        }
+    }
+
+    /// [`Self::keep`] of a checkpoint in either place (a pin's, carried through a reload).
+    pub(crate) fn keep_checkpoint(&mut self, block: u32, state: Checkpoint) {
         self.clock += 1;
         let room = self.state_bytes.saturating_add(state.len()) <= self.state_budget;
         if let Some(e) = self.entries.get_mut(&block)
@@ -361,6 +489,15 @@ impl PrefixCache {
         {
             self.state_bytes += state.len();
             e.state = Some((state, self.clock));
+        }
+    }
+
+    /// Drops every entry's copy of `state` (a file that could not be read back), keeping their KV.
+    pub(crate) fn forget(&mut self, state: &Checkpoint) {
+        for e in self.entries.values_mut() {
+            if e.state.as_ref().is_some_and(|(s, _)| s.same(state)) {
+                self.state_bytes -= e.state.take().expect("matched").0.len();
+            }
         }
     }
 
@@ -442,6 +579,14 @@ impl PrefixCache {
     #[cfg(test)]
     pub(crate) fn sources(&self) -> impl Iterator<Item = u64> + '_ {
         self.entries.values().map(|e| e.source)
+    }
+
+    /// Checkpoints held in files.
+    #[cfg(test)]
+    pub(crate) fn files(&self) -> usize {
+        (self.entries.values())
+            .filter(|e| matches!(e.state, Some((Checkpoint::File(..), _))))
+            .count()
     }
 
     /// The index's and the entries' allocated capacities.
@@ -589,5 +734,21 @@ impl PrefixCache {
             );
             parent = Some(block);
         }
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::{CHECKPOINT_BYTES, FILE_CHECKPOINT_BYTES, budget_for};
+
+    /// Checkpoints in files get 8 GiB within the disk quota, never under the host-memory 2 GiB;
+    /// in host memory, or with no quota (no files), they keep 2 GiB.
+    #[test]
+    fn file_checkpoints_get_the_larger_budget_within_the_quota() {
+        assert_eq!(budget_for(32 << 30, true), FILE_CHECKPOINT_BYTES);
+        assert_eq!(budget_for(5 << 30, true), 5 << 30);
+        assert_eq!(budget_for(1 << 30, true), CHECKPOINT_BYTES);
+        assert_eq!(budget_for(32 << 30, false), CHECKPOINT_BYTES);
+        assert_eq!(budget_for(0, true), CHECKPOINT_BYTES);
     }
 }

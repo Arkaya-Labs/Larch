@@ -1180,7 +1180,13 @@ impl App {
         // A chat the pool is short of (an idle one, or a helper that gives way) moves its KV to
         // disk instead of losing it, and its next turn goes on from there.
         larch::set_kv_spill(&mut opts, Some(self.inner.data.as_path()));
+        // On a Mac its pages are 8-bit, so the drafter seats more chats (`larch::set_kv_dtype`;
+        // LARCH_KV_DTYPE=f16 keeps 16-bit).
+        larch::set_kv_dtype(&mut opts);
         window(&mut opts, self.inner.max_context, self.inner.coding_on());
+        // A DFlash drafter beside the model guesses for the chats memory allows; the load plans
+        // it and goes without it where it would cost a chat (LARCH_DRAFTER_BESIDE=0: none).
+        larch::set_drafter_beside(&mut opts);
         // A vision projector beside the model loads with it (the engine makes room for a few
         // images); one that will not (a backend without the vision ops, a device without the room)
         // leaves the model to load alone, as it did before projectors were looked for, and the app

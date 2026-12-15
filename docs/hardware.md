@@ -31,6 +31,11 @@ the method and raw data.
 | Apple M5, 24 GB | Llama 3.1 8B | 26.5 tok/s | 191 tok/s over 16 | [Metal performance, 9–10 Oct 2026](../bench/results/mac-m1-metal-perf.md) |
 | RTX 3050 Laptop, 4 GB, 40 W | Llama 3.2 1B | 81 tok/s | 147 tok/s over 4 | [tuned profiles, 13 Nov 2026](../bench/results/tuned-profiles-m0-sm86.md) |
 
+On an Apple M5 MacBook Pro (10-core GPU, 24 GB) with macOS 27.0 (build 26A428), plain `larch serve`
+with no settings ran Qwen 4 35B-A3B at Q3_K_M (`m18` in `bench/models.toml`) over 16 conversations
+at 129.6 tok/s on 13 Dec 2026, 18% more than Splash 1.8.0's best run on the same Mac (109.5 tok/s).
+[PR 81](https://github.com/Arkaya-Labs/Larch/pull/81) has the method and every run.
+
 Your numbers depend on the prompt length, the answer length, the power limit and what else is using
 the GPU. [Performance](performance.md#measure-it-yourself) shows how to run the same tests on
 your machine. Other GPUs and models in the tables on this page run but have no published

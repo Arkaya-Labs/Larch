@@ -1,5 +1,7 @@
 //! Routed-expert tensors rewritten at load into Splash's weight planes (kernels/src/metal/planes_abi.h) for
-//! Metal's planes expert kernels ([`wanted`]: on by default for qwen35moe on Apple GPU family 10). The planes of a
+//! Metal's planes expert kernels ([`wanted`]: on by default for qwen35moe on Apple GPU family 10), and with them the
+//! dense projections for its dense planes kernels ([`dense_wanted`]: on with them unless LARCH_METAL_DENSE_PLANES=0).
+//! The planes of a
 //! 64-row tile hold the tile's GGUF bytes rearranged, so a tensor keeps its size and offset and a load
 //! rewrites it tile by tile on its way to the device (as nq3's load-time repack did, c382523).
 
@@ -14,7 +16,7 @@ pub const TILE_ROWS: u64 = 64;
 const MAX_EXPERTS: u64 = 512;
 
 /// Apple GPU family 10's `MTLGPUFamily` value (an M5's), from which Metal's planes passes may load.
-const APPLE10: u32 = 1010;
+pub(crate) const APPLE10: u32 = 1010;
 
 /// Whether a load of `arch` on a device of `props` rewrites its routed experts into planes:
 /// `LARCH_METAL_EXPERT_PLANES=1` always, any other value never; unset, a qwen35moe load on Apple GPU
@@ -70,6 +72,104 @@ pub fn runs(dev: &Device, s: &Stream) -> Result<bool, KError> {
     }
 }
 
+/// Whether a load of `arch` on a device of `props` also rewrites its dense projections into planes for Metal's
+/// dense planes kernels (backend.mm `LARCH_METAL_DENSE_PLANES`, which builds them under the same switch): a
+/// qwen35moe load that [`wanted`] rewrites the experts of, the layout Splash reads its dense weights in, unless
+/// `LARCH_METAL_DENSE_PLANES=0`. Measured (9 Dec, M5 24 GB, q36, back to back): 4 chats 114.4 against 111.6 tok/s,
+/// 1 chat even. The load keeps them native where [`dense_runs`] fails, and where it keeps the experts native.
+/// A Qwen 4 load takes them on Apple GPU family 10 unless `LARCH_METAL_DENSE_PLANES=0`, with or without
+/// expert planes (its 24 GB load keeps experts in the SSD store): its m18 prompt profile (QP1, M5, 13 Dec,
+/// 8,192 tokens) had dense projections at ~33% of GPU time on the native kernels, and planes ran pp8192 +3.1%
+/// and 8 chats +2.9% (ahead in both halves), 1-row decode and 1 chat within 1.1% (QP2, back to back).
+// ponytail: other archs stay native until their weights' readers are checked for planes (row views, host reads).
+pub fn dense_wanted(props: &DeviceProps, arch: Arch) -> bool {
+    let env = std::env::var("LARCH_METAL_DENSE_PLANES");
+    match arch {
+        Arch::Qwen35Moe => wanted(props, arch) && !env.is_ok_and(|v| v == "0"),
+        Arch::Qwen4 => {
+            !env.is_ok_and(|v| v == "0")
+                && props.backend == Backend::Metal
+                && props.arch_code >= APPLE10
+        }
+        _ => false,
+    }
+}
+
+/// Says once a process, on stderr, why a load that [`dense_wanted`] keeps its dense weights native.
+pub fn dense_native(why: &str) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| eprintln!("larch_dense_planes_native,{why}"));
+}
+
+/// Whether `t` is one of the planes dtypes, which only the planes kernels read (never `mmvq_verify`).
+pub fn is_planes(t: DType) -> bool {
+    matches!(
+        t,
+        DType::PlQ3K | DType::PlQ4K | DType::PlQ5K | DType::PlQ6K | DType::PlQ8_0
+    )
+}
+
+/// Whether `s`'s device runs dense projections on planes: one zero 64-row Q8_0 planes matrix through `mmvq`
+/// at one row. Metal loads its dense planes kernels all or none and answers UNSUPPORTED up front without
+/// them (LARCH_METAL_DENSE_PLANES=0 in the backend, before macOS 26.4, or without Apple GPU family 10
+/// and the tensor API), as does any backend without them; then the load keeps its dense weights native.
+pub fn dense_runs(dev: &Device, s: &Stream) -> Result<bool, KError> {
+    // w [64, 256] at 0, x [1, 256] at 17,408, out [1, 64] at 17,920.
+    let b = Buffer::alloc(dev, 18_048)?;
+    s.upload(&b, 0, &[0u8; 18_048])?;
+    let pl = planes(DType::Q8_0).ok_or(KError::InvalidArg)?;
+    let w = Tensor::new(&b, 0, pl, &[TILE_ROWS as i64, 256])?;
+    let x = Tensor::new(&b, 17_408, DType::F16, &[1, 256])?;
+    let out = Tensor::new(&b, 17_920, DType::F16, &[1, TILE_ROWS as i64])?;
+    match ops::mmvq(s, &w, &x, None, &out).and_then(|()| s.sync()) {
+        Ok(()) => Ok(true),
+        Err(KError::Unsupported) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether this tensor is a dense projection [`dense_wanted`] rewrites: a matrix of Q3_K, Q4_K, Q5_K, Q6_K or
+/// Q8_0 with GGML dims `[k, n]` that the dense planes kernels take (`k` whole units of 256 inputs, `n` whole
+/// tiles of 64 rows), but not the token table (`embed` reads GGUF rows; a tied head is the same table), Qwen 4's
+/// n-gram table, or a fused tensor the loader splits into row views (qwen35's `attn_qkv_gate` and
+/// `ssm_beta_alpha`: a view's rows need not start on a tile, beta's and alpha's are 32 each). `views`: the load
+/// checks each row view of a planes matrix starts and ends on a tile (Qwen 4's, whose `attn_qkv_gate` splits at
+/// 8,192 and 4,096 rows), so `attn_qkv_gate` converts too.
+pub fn converts_dense(name: &str, dtype: DType, dims: &[u64], views: bool) -> bool {
+    let &[k, n] = dims else {
+        return false;
+    };
+    let table = ["token_embd.weight", "per_layer_token_embd.weight"].contains(&name);
+    let split = name.ends_with(".ssm_beta_alpha.weight")
+        || (!views && name.ends_with(".attn_qkv_gate.weight"));
+    planes(dtype).is_some()
+        && dense_format(dtype)
+        && !table
+        && !split
+        && k.is_multiple_of(256)
+        && n > 0
+        && n.is_multiple_of(TILE_ROWS)
+}
+
+/// Whether LARCH_METAL_DENSE_PLANES_FORMATS (a comma list of q3_k, q4_k, q5_k, q6_k, q8_0; unset: all) lets
+/// [`converts_dense`] rewrite a dense matrix of `dtype`. On m18's 1-row decode (13 Dec, M5) the planes column tile
+/// read Q6_K matrices much faster than the native kernel and Q8_0 about even, so a load may keep Q8_0 native.
+fn dense_format(dtype: DType) -> bool {
+    static FORMATS: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let name = match dtype {
+        DType::Q3K => "q3_k",
+        DType::Q4K => "q4_k",
+        DType::Q5K => "q5_k",
+        DType::Q6K => "q6_k",
+        DType::Q8_0 => "q8_0",
+        _ => return false,
+    };
+    let formats = FORMATS.get_or_init(|| std::env::var("LARCH_METAL_DENSE_PLANES_FORMATS").ok());
+    formats
+        .as_deref()
+        .is_none_or(|f| f.split(',').any(|x| x.trim().eq_ignore_ascii_case(name)))
+}
+
 /// Whether this tensor is one the switch rewrites: a routed expert tensor
 /// (`blk.N.ffn_{gate,up,down}_exps.weight`, an MTP block's too) of Q3_K, Q4_K, Q5_K, Q6_K or Q8_0
 /// with GGML dims `[k, n, experts]` that the planes kernels take at every row count: `k` whole
@@ -85,16 +185,14 @@ pub fn converts(name: &str, dtype: DType, dims: &[u64]) -> bool {
                     .iter()
                     .any(|p| rest == format!("ffn_{p}_exps.weight"))
         });
-    let format = matches!(
-        dtype,
-        DType::Q3K | DType::Q4K | DType::Q5K | DType::Q6K | DType::Q8_0
-    );
-    routed
-        && format
-        && k.is_multiple_of(256)
-        && n > 0
-        && n.is_multiple_of(TILE_ROWS)
-        && (1..=MAX_EXPERTS).contains(&experts)
+    routed && takes(dtype, k, n) && (1..=MAX_EXPERTS).contains(&experts)
+}
+
+/// Whether the planes expert kernels take one expert's `[k, n]` matrix of `dtype` (GGML dims) at
+/// every row count: a planes format, `k` whole gathers of 256 inputs and `n` whole tiles of 64 rows.
+/// The rule [`converts`] applies to resident experts and the SSD store's plan to its slots.
+pub fn takes(dtype: DType, k: u64, n: u64) -> bool {
+    planes(dtype).is_some() && k.is_multiple_of(256) && n > 0 && n.is_multiple_of(TILE_ROWS)
 }
 
 /// A tensor the upload rewrites: its data-section bytes `[off, off + bytes)`, whole tiles of `tile`
@@ -110,12 +208,26 @@ pub struct Span {
 
 /// The [`Span`] of a tensor [`converts`] takes whose bytes are its dims' (else `None`: it loads as it is).
 pub fn span(name: &str, dtype: DType, dims: &[u64], off: u64, bytes: u64) -> Option<Span> {
-    if !converts(name, dtype, dims) {
-        return None;
-    }
+    converts(name, dtype, dims).then(|| whole(dtype, dims, off, bytes))?
+}
+
+/// [`span`] for a dense projection [`converts_dense`] takes.
+pub fn dense_span(
+    name: &str,
+    dtype: DType,
+    dims: &[u64],
+    off: u64,
+    bytes: u64,
+    views: bool,
+) -> Option<Span> {
+    converts_dense(name, dtype, dims, views).then(|| whole(dtype, dims, off, bytes))?
+}
+
+/// The [`Span`] of a matrix (or stacked matrices) of GGML dims `dims` whose bytes are its dims'.
+fn whole(dtype: DType, dims: &[u64], off: u64, bytes: u64) -> Option<Span> {
     let row = dtype.checked_bytes(dims[0])?;
     let tile = row.checked_mul(TILE_ROWS)?;
-    let rows = dims[1].checked_mul(dims[2])?;
+    let rows = (dims[1..].iter()).try_fold(1u64, |n, &d| n.checked_mul(d))?;
     (row.checked_mul(rows)? == bytes).then_some(Span {
         off,
         bytes,
@@ -244,6 +356,117 @@ mod tests {
         assert!(!converts(gate, DType::Q4K, &[2048, 96, 256])); // an expert not whole 64-row tiles
         assert!(!converts(gate, DType::Q4K, &[2048, 512, 513])); // past the grouping's 512 experts
         assert!(!converts(gate, DType::Q4K, &[2048, 512])); // not stacked experts
+    }
+
+    /// The SSD store's plan takes an expert's slots as planes by the same rule as the resident
+    /// experts: a Q8_0 expert whose `k` is whole Q8_0 blocks but not whole 256-input gathers stays
+    /// native in both, as the planes kernels refuse it.
+    #[test]
+    fn the_store_and_the_resident_experts_take_the_same_shapes() {
+        assert!(takes(DType::Q8_0, 2048, 512));
+        assert!(takes(DType::Q3K, 2048, 512));
+        assert!(!takes(DType::Q8_0, 2080, 512)); // k not whole 256-input gathers
+        assert!(!takes(DType::Q4K, 2048, 96)); // n not whole 64-row tiles
+        assert!(!takes(DType::Q4K, 2048, 0));
+        assert!(!takes(DType::F16, 2048, 512)); // no planes format
+    }
+
+    #[test]
+    fn converts_dense_projections_but_not_tables_or_split_tensors() {
+        // The hybrid MoE target's attention, Gated DeltaNet, shared expert and head projections (dims row first).
+        for (name, t, dims) in [
+            ("blk.3.attn_q.weight", DType::Q5K, [2048, 8192]),
+            ("blk.0.attn_qkv.weight", DType::Q3K, [2048, 8192]),
+            ("blk.0.ssm_out.weight", DType::Q6K, [4096, 2048]),
+            ("blk.9.ffn_down_shexp.weight", DType::Q8_0, [512, 2048]),
+            ("output.weight", DType::Q4K, [2048, 248_320]),
+        ] {
+            assert!(converts_dense(name, t, &dims, false), "{name}");
+        }
+        let q = [2048, 4096];
+        for name in [
+            "token_embd.weight",
+            "per_layer_token_embd.weight",
+            "blk.0.attn_qkv_gate.weight",
+            "blk.0.ssm_beta_alpha.weight",
+        ] {
+            assert!(!converts_dense(name, DType::Q8_0, &q, false), "{name}");
+        }
+        // With views checked at load (Qwen 4), the fused GDN projection converts; beta and alpha (32 rows) never.
+        assert!(converts_dense(
+            "blk.0.attn_qkv_gate.weight",
+            DType::Q6K,
+            &[2048, 12_288],
+            true
+        ));
+        assert!(!converts_dense(
+            "blk.0.ssm_beta_alpha.weight",
+            DType::Q8_0,
+            &q,
+            true
+        ));
+        for t in [DType::Q2K, DType::Q4_0, DType::F16, DType::F32] {
+            assert!(
+                !converts_dense("blk.0.attn_q.weight", t, &q, false),
+                "{t:?}"
+            );
+        }
+        let q4 = DType::Q4K;
+        assert!(!converts_dense(
+            "blk.0.ssm_beta.weight",
+            q4,
+            &[2048, 32],
+            false
+        )); // rows not whole tiles
+        assert!(!converts_dense(
+            "blk.0.attn_q.weight",
+            DType::Q8_0,
+            &[2080, 4096],
+            false
+        )); // k not whole units
+        assert!(!converts_dense(
+            "blk.0.ffn_gate_exps.weight",
+            q4,
+            &[2048, 512, 256],
+            false
+        )); // stacked experts
+        assert!(!converts("blk.0.attn_q.weight", q4, &q)); // and the expert switch keeps it native
+    }
+
+    #[test]
+    fn a_dense_span_is_its_matrix_whole() {
+        // Q8_0, k 256: 17,408 bytes a tile; 3 tiles.
+        let t = dense_span(
+            "blk.1.attn_output.weight",
+            DType::Q8_0,
+            &[256, 192],
+            64,
+            3 * 17408,
+            false,
+        );
+        let t = t.unwrap();
+        assert_eq!(
+            (t.off, t.tile, t.k, t.native),
+            (64, 17408, 256, DType::Q8_0)
+        );
+        let short = dense_span(
+            "blk.1.attn_output.weight",
+            DType::Q8_0,
+            &[256, 192],
+            64,
+            17408,
+            false,
+        );
+        assert_eq!(short, None);
+        let experts = dense_span(
+            "blk.2.ffn_up_exps.weight",
+            DType::Q8_0,
+            &[256, 64, 3],
+            0,
+            3 * 17408,
+            false,
+        );
+        assert_eq!(experts, None);
     }
 
     #[test]

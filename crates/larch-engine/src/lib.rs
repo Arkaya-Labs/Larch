@@ -710,9 +710,10 @@ pub struct EngineOptions {
     pub context_floor: Option<u32>,
     pub kv_pool_fraction: f32,
     /// The KV pool's pages: `DType::F16` (the default), or `DType::Q8_0`, 8 bits a value and an f16
-    /// scale a 32 (larch.h `larch_kv_pool`), 17 / 32 of the bytes. Only the CPU device has Q8_0
-    /// pages; a backend without them (Metal, CUDA and HIP), or a model whose head_dim is not a
-    /// multiple of 32, loads F16 (`engine::kv_dtype`).
+    /// scale a 32 (larch.h `larch_kv_pool`), 17 / 32 of the bytes, so the same pool holds about 1.9x
+    /// the tokens. A backend without Q8_0 pages (CUDA and HIP today), or a model whose head_dim is
+    /// not a multiple of 32, loads F16 (`engine::kv_dtype`). LARCH_KV_DTYPE (`f16` or `q8_0`)
+    /// initializes it.
     pub kv_dtype: DType,
     /// The most bytes of parked conversations' KV that may move out of the pool to unnamed files
     /// (the OS's page cache, then disk) instead of being dropped when the pool needs their blocks;
@@ -798,8 +799,8 @@ pub struct EngineOptions {
     /// With a drafter: the most guesses a check tries, 0 for the drafter's block length less one
     /// (a block of 16 guesses 15; a recurrent model's spare state bounds either to 7), or 3 for the
     /// MTP block, llama.cpp's default.
-    /// LARCH_DRAFTER_GUESSES initializes it; default 4, the MTP block's too (0 asks for its 3):
-    /// on the M5 a full block kept ~2.4 guesses a round and ran at 0.5x, a block of 4 ran at ~1.1-1.45x.
+    /// LARCH_DRAFTER_GUESSES initializes it; default 7 ([`DRAFTER_GUESSES`]), the MTP block's too
+    /// (0 asks for its 3).
     pub drafter_guesses: u32,
     /// The most sequences a step checks guesses for, however many decode: the rest decode one
     /// row a step on the plain decode kernels, and the measured step cost picks each check's
@@ -825,9 +826,21 @@ pub struct EngineOptions {
     pub documents: Option<DocumentsPlan>,
 }
 
+/// [`EngineOptions::drafter_guesses`] where LARCH_DRAFTER_GUESSES is unset: 7, the setting of every
+/// multi-chat drafter measurement since 9 Dec (24 GB M5, q36, 4/8/16 chats, the guess pool picking
+/// each check's guesses from the step cost). It was 4 when each check took its full count: on the
+/// M5 a full block then kept ~2.4 guesses a round and ran at 0.5x, a block of 4 at ~1.1-1.45x.
+/// LARCH_DRAFTER_GUESSES=4 gives the old default.
+pub const DRAFTER_GUESSES: u32 = 7;
+
 /// The most guesses one check step tries: with the last token, 16 rows, the most a Metal step
 /// runs through the one-row decode's mmvq kernels.
 pub const MAX_GUESSES: u32 = 15;
+
+/// Whether the engine's switches measured on the 24 GB M5 default on: on a Mac, where each ran at
+/// 16 conversations (q36, 11 Dec). Each takes =0 to turn it off, and =1 to turn it on elsewhere.
+// ponytail: a Mac build is a Metal build; key these to the backend if a Mac ever serves another.
+pub(crate) const MAC: bool = cfg!(target_os = "macos");
 
 /// Speculative decoding's counters since start: check rounds (one per checked sequence a step),
 /// the guesses they tried and those kept. Each round also emits one token of the model's own.
@@ -924,7 +937,10 @@ impl EngineOptions {
             max_context: 8192,
             context_floor: None,
             kv_pool_fraction: 0.85,
-            kv_dtype: DType::F16,
+            kv_dtype: match std::env::var("LARCH_KV_DTYPE").as_deref() {
+                Ok("q8_0") => DType::Q8_0,
+                _ => DType::F16,
+            },
             kv_spill_bytes: 0,
             kv_spill_dir: None,
             decode_share: None,
@@ -958,7 +974,7 @@ impl EngineOptions {
             drafter_guesses: std::env::var("LARCH_DRAFTER_GUESSES")
                 .ok()
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(4),
+                .unwrap_or(DRAFTER_GUESSES),
             guess_chats: std::env::var("LARCH_GUESS_CHATS")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -1069,6 +1085,9 @@ pub(crate) struct Ledger {
     pub(crate) rows: u32,
     /// The draft caches the load planned for, which `Loaded::load` then allocates.
     pub(crate) draft_seats: u32,
+    /// The state slots the load holds past its seats for cut saves' row snapshots
+    /// ([`sched::cut_scratch_slots`]), which never seat a chat.
+    pub(crate) scratch_slots: u32,
     /// An automatic drafter's plan, and whether the load kept it.
     pub(crate) auto: Option<AutoPlan>,
 }
@@ -1080,7 +1099,7 @@ pub(crate) struct AutoPlan {
     pub(crate) with: Option<fit::Chats>,
     /// The chats of its plan without it.
     pub(crate) without: fit::Chats,
-    /// The KV blocks every seat's full context takes ([`fit::costs_no_chat`]).
+    /// The KV blocks the drafter must leave the chats ([`fit::drafter_kv_floor`], [`fit::costs_no_chat`]).
     pub(crate) target: u32,
     /// Whether the engine may turn the drafter off ([`fit::Guessing::Switchable`]).
     pub(crate) switch: bool,
@@ -1574,9 +1593,14 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
     // What `Loaded::load` takes after this loader, which the plan must leave room for, and the
     // check-step graph slots beside the decode buckets.
     let checks = engine::check_spares(opts, drafter.as_ref().map(larch_model::DraftShape::block));
+    // Where the load's checks fold (`larch_model::checks_fold`, known once the loader sees the
+    // device), a hybrid takes their record and no spare: both prices, [unfolded, folded].
     let spares_of = |n, chats| match engine::state_spares(n, chats) {
-        0 => Ok(0),
-        n => Transformer::check_bytes(&header, &c, n),
+        0 => Ok([0, 0]),
+        n => Ok::<_, LoadError>([
+            Transformer::check_bytes(&header, &c, n, false)?,
+            Transformer::check_bytes(&header, &c, n, true)?,
+        ]),
     };
     // Their bytes at each count of draft seats a plan may take: a spare for each guessing chat
     // where the load picks them, else for the hand-set count.
@@ -1629,6 +1653,12 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
         let before = device_props(dev).map_err(|e| LoadError::Backend(e.code()))?;
         // The pool's pages as `Loaded::load` picks them after this loader, so the plan prices them.
         let kv = engine::kv_dtype(s, kv_want, &c).map_err(|e| LoadError::Backend(e.code()))?;
+        // The drafter's pages follow the target's where LARCH_DRAFT_KV_Q8 asks (`guess::draft_kv`),
+        // as `Loaded::load` makes them.
+        let drafter = drafter.clone().map(|mut d| {
+            d.set_kv_dtype(guess::draft_kv(kv));
+            d
+        });
         // The effective max_context and fraction, as the fit after the load sees them.
         let (max_context, fraction) = *budget.lock().expect("load budget");
         // What the pool keeps of one sequence of `max_context`, as `Loaded::load`'s fit counts it.
@@ -1640,11 +1670,16 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
         let cap = seqs.load(Ordering::Relaxed);
         // What a load of `rows` rows and `draft_seats` draft caches plans with; without
         // `drafting`, an automatic drafter's plan without it.
+        let folds = usize::from(larch_model::checks_fold(before.backend));
         let terms = |rows: u32, draft_seats: usize, drafting: bool| {
             let seats = draft_seats.min(guess::DRAFT_SEATS);
             let (drafter, mtp_weights, (checks, spares)) = match plain_checks {
-                Some(plain) if !drafting => (None, None, plain),
-                _ => (drafter.as_ref(), mtp_weights, (checks, spares[seats])),
+                Some((n, bytes)) if !drafting => (None, None, (n, bytes[folds])),
+                _ => (
+                    drafter.as_ref(),
+                    mtp_weights,
+                    (checks, spares[seats][folds]),
+                ),
             };
             let guess = (drafter, mtp_weights, checks, spares);
             let t = row_terms(
@@ -1835,9 +1870,12 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
             };
             loop {
                 if c.arch.hybrid() {
-                    m.alloc_state(s, slots).map_err(|e| (e, 0))?;
-                    ledger.lock().expect("load ledger").hybrid =
-                        t.hybrid_base + u64::from(slots) * t.slot_bytes;
+                    // The seats' slots and the cut saves' scratch one, priced in `hybrid_base`.
+                    let scratch = sched::cut_scratch_slots();
+                    m.alloc_state(s, slots + scratch).map_err(|e| (e, 0))?;
+                    let mut l = ledger.lock().expect("load ledger");
+                    l.hybrid = t.hybrid_base + u64::from(slots) * t.slot_bytes;
+                    l.scratch_slots = scratch;
                 }
                 let free = device_props(dev)
                     .map_err(|e| (LoadError::Backend(e.code()), 0))?
@@ -1888,24 +1926,48 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
             t.set(was);
             ranked
         };
+        // The SSD expert store's share where the load takes one: asked for, or unset Qwen 4 on
+        // Metal's default ([`store_default`]) where whole layers at the terms in `t` cannot seat
+        // every chat.
+        let store_of = |swing: u64| {
+            store_ask.unwrap_or_else(|| {
+                let seats_all = || layers_for(cap.max(1), swing) == 0;
+                store_default(c.arch, before.backend, seats_all)
+            })
+        };
         // An automatic drafter: the whole-layer plans with it at each count of guessing chats
         // (its first attempt at no host layer, as the load below takes it) and without it,
-        // before any load ([`fit::plan_guessing`]). One that loads without it refuses, and the
-        // plain loader loads (`model_loader`).
+        // before any load ([`fit::plan_guessing`]), or the store's where the load takes the
+        // store. One that loads without it refuses, and the plain loader loads (`model_loader`).
         if plain_checks.is_some() {
             let top = t.get();
             let swing = load_check_need(before.backend, hybrid_moe, false, 0);
+            // Where the load at the terms in `t` takes the store, the expert bytes it leaves in the
+            // file. A store's load moves no layer and leaves those in the file, so its plans count
+            // neither, as its slots do below. Priced as whole layers (every expert on the device)
+            // Qwen 4 (m18) on the 24 GB M5 found a host layer for its MTP block that the store's
+            // load never moves, and never kept it (MT1, 13 Dec).
+            let stored = || match (moe, store_of(swing), forced) {
+                (Some(m), Some(share), None) => {
+                    let resident = store_resident(&routed_layers(&header, &c), m, share, None);
+                    Some(store_split(&header, &resident, m.experts).0)
+                }
+                _ => None,
+            };
             // What `x`'s plan leaves the chats, None where it does not fit; its KV blocks as the
             // fit after the load counts them, with what the load's stream takes besides the plan.
             let chats = |x: RowTerms| {
                 t.set(x);
-                let n = layers_for(floor, swing);
+                let (n, bytes) = match stored() {
+                    Some(left) => (0, x.bytes.saturating_sub(left)),
+                    None => (layers_for(floor, swing), x.bytes),
+                };
                 let slots = if c.arch.hybrid() {
-                    slots_for(n, swing)
+                    slots_with(n, swing, bytes)
                 } else {
                     0
                 };
-                let on_device = x.bytes.saturating_sub(experts[..n as usize].iter().sum());
+                let on_device = bytes.saturating_sub(experts[..n as usize].iter().sum());
                 let taken = on_device + reserve(slots) + load_growth(before.backend);
                 let free = before.vram_free.saturating_sub(taken);
                 let mapped = n == 0 || fit::host_layers_mapped(&before);
@@ -1936,6 +1998,10 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
             let at = |k: u32| {
                 let own = terms(rows, k as usize, true)?;
                 t.set(own);
+                // A store's load takes its own terms: it moves no layer.
+                if stored().is_some() {
+                    return Ok(own);
+                }
                 for (rows, seats) in ranked(swing, k)? {
                     if auto_seats && seats != k {
                         continue;
@@ -1949,9 +2015,15 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
             };
             let without = chats(terms(top.rows, top.draft_seats as usize, false)?);
             let ctx = max_context.min(c.ctx_train);
-            let target = cap
-                .max(1)
-                .saturating_mul(ctx.div_ceil(sched::BLOCK_TOKENS as u32));
+            let one = ctx.div_ceil(sched::BLOCK_TOKENS as u32);
+            let full = cap.max(1).saturating_mul(one);
+            let target = match without {
+                Some(w) => {
+                    let (half, context) = (fit::drafter_kv_half(), fit::drafter_kv_context());
+                    fit::drafter_kv_floor(full, one, w.kv_blocks, half, context)
+                }
+                None => full,
+            };
             // One switch at a time: the seat switch already serves a CUDA hybrid with host
             // experts, and a hand-set count never switches.
             let cuda = before.backend == larch_kernels::Backend::Cuda;
@@ -1963,7 +2035,22 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                         true => (1..=top.draft_seats).rev().collect(),
                         false => vec![top.draft_seats],
                     };
-                    let plan = |k| Ok::<_, LoadError>(chats(at(k)?));
+                    // LARCH_FIT_DIAGNOSTICS: what each count's plan leaves the chats, beside
+                    // `larch_drafter_auto`'s line for the plan taken.
+                    let plan = |k| {
+                        let got = chats(at(k)?);
+                        if diagnostics {
+                            let w = got.unwrap_or_default();
+                            eprintln!(
+                                "larch_drafter_try,seats={k},fits={},host_layers={},state_slots={},kv_blocks={}",
+                                u8::from(got.is_some()),
+                                w.host_layers,
+                                w.state_slots,
+                                w.kv_blocks
+                            );
+                        }
+                        Ok::<_, LoadError>(got)
+                    };
                     fit::plan_guessing(counts, switch, without, target, plan)?
                 }
                 None => (fit::Guessing::Plain, None),
@@ -2002,14 +2089,9 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
         // the load as a whole-layer load's at no host layer. A hand-set host layer count wins.
         // Unset, Qwen 4 on Metal takes it where whole layers cannot seat every chat
         // ([`store_default`]), and a default store that does not load gives way to the loads below.
-        // ponytail: the plan before the load still prices every expert on the device, so the store
-        // frees memory for the pool and the drafter only after it; price the store's bytes there
-        // when the store becomes the default for a model that does not fit without it.
-        let store = store_ask.unwrap_or_else(|| {
-            let swing = load_check_need(before.backend, hybrid_moe, false, 0);
-            let seats_all = || layers_for(cap.max(1), swing) == 0;
-            store_default(c.arch, before.backend, seats_all)
-        });
+        // ponytail: the startup terms (rows, draft seats) are still priced as whole layers, every
+        // expert on the device; an automatic drafter's plan prices the store's load (`stored`).
+        let store = store_of(load_check_need(before.backend, hybrid_moe, false, 0));
         if let (Some(m), Some(share), None) = (moe, store, forced) {
             let attempt = || -> Result<Box<dyn Model>, LoadError> {
                 // The profile beside the model (or a shipped one), which the store also records
@@ -2018,25 +2100,10 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                     .map(|h| profile(h, router));
                 let counts = base.as_ref().filter(|h| plan_from(Some(h)).is_some());
                 let profiled = counts.is_some();
-                let routed: Vec<bool> = (0..c.n_layers)
-                    .map(|i| (header.tensor(&format!("blk.{i}.ffn_gate_exps.weight"))).is_some())
-                    .collect();
+                let routed = routed_layers(&header, &c);
                 let resident = store_resident(&routed, m, share, counts.map(|h| &h.counts[..]));
                 // The split layers' experts: those the store leaves in the file, and all of them.
-                let e = u64::from(m.experts);
-                let (mut left, mut split) = (0u64, 0u64);
-                for (i, r) in resident
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, r)| r.len() < e as usize)
-                {
-                    for p in ["gate", "up", "down"] {
-                        if let Some(t) = header.tensor(&format!("blk.{i}.ffn_{p}_exps.weight")) {
-                            left += t.bytes / e * (e - r.len() as u64);
-                            split += t.bytes;
-                        }
-                    }
-                }
+                let (left, split) = store_split(&header, &resident, m.experts);
                 let plan = ExpertPlan {
                     resident,
                     dynamic: false,
@@ -2337,7 +2404,8 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
         match (&loaded, &mut a.with) {
             (Ok(m), Some(with)) => {
                 with.host_layers = host.load(Ordering::Relaxed);
-                with.state_slots = m.state_slots();
+                // The seats' slots, as the plan without the drafter counts them.
+                with.state_slots = m.state_slots().saturating_sub(l.scratch_slots);
             }
             (Ok(_), None) => {}
             (Err(LoadError::DoesNotFit { .. }), _) => {}
@@ -2465,6 +2533,30 @@ fn store_resident(routed: &[bool], m: MoeCfg, share: f64, counts: Option<&[u64]>
             order
         })
         .collect()
+}
+
+/// Whether each of the trunk's layers has routed experts: the layers a store may split.
+fn routed_layers(header: &Gguf, c: &ModelConfig) -> Vec<bool> {
+    (0..c.n_layers)
+        .map(|i| (header.tensor(&format!("blk.{i}.ffn_gate_exps.weight"))).is_some())
+        .collect()
+}
+
+/// The routed expert bytes of the layers a store splits, those whose `resident` list keeps fewer
+/// than a layer's `experts`: the ones it leaves in the file, and all of them. Every expert of a
+/// tensor takes the same bytes, so which ones a layer keeps never changes the sums.
+fn store_split(header: &Gguf, resident: &[Vec<u32>], experts: u32) -> (u64, u64) {
+    let e = u64::from(experts);
+    let (mut left, mut split) = (0u64, 0u64);
+    for (i, r) in (resident.iter().enumerate()).filter(|(_, r)| r.len() < e as usize) {
+        for p in ["gate", "up", "down"] {
+            if let Some(t) = header.tensor(&format!("blk.{i}.ffn_{p}_exps.weight")) {
+                left += t.bytes / e * (e - r.len() as u64);
+                split += t.bytes;
+            }
+        }
+    }
+    (left, split)
 }
 
 #[cfg(test)]
@@ -2654,9 +2746,11 @@ fn row_terms(
             mtp_weights.unwrap_or(0)
         );
     }
-    // A hybrid's own scratch, and the recurrent state each slot adds to it.
+    // A hybrid's own scratch, and the recurrent state each slot adds to it. A cut save's scratch
+    // slot past the seats ([`sched::cut_scratch_slots`]) is the hybrid's own, not a seat's.
     let hybrid_base = Transformer::hybrid_bytes(header, c, rows, 0)?;
     let slot_bytes = Transformer::hybrid_bytes(header, c, rows, 1)? - hybrid_base;
+    let hybrid_base = hybrid_base + u64::from(sched::cut_scratch_slots()) * slot_bytes;
     let activation = fit::activation_bytes(c, moe, rows);
     Ok(RowTerms {
         rows,
@@ -2721,9 +2815,10 @@ impl DocTerms {
             ..opts.clone()
         };
         let checks = engine::check_spares(&plain, None);
+        // Priced unfolded: the documents plan sees no device ([`larch_model::checks_fold`]).
         let spares = match engine::state_spares(checks, plain.guess_seqs()) {
             0 => 0,
-            n => Transformer::check_bytes(&header, &c, n)?,
+            n => Transformer::check_bytes(&header, &c, n, false)?,
         };
         Ok(Self {
             header,
@@ -4307,7 +4402,7 @@ mod tests {
         // most hybrid_slots of it, so every slot count it can have gives slots up to its floor and
         // keeps the layer.
         for seats in 1..crate::engine::MANY_SEATS {
-            let cap = crate::engine::hybrid_slots(seats);
+            let cap = crate::engine::hybrid_slots(seats, None);
             assert!(cap < crate::engine::MANY_SEATS, "max_batch_seqs {seats}");
             for slots in 1..=cap {
                 assert_eq!(

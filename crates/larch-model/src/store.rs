@@ -37,7 +37,7 @@ use larch_records::LoadError;
 
 use super::{Experts, Ffn, Transformer, W, backend, host_tag, route_of, routed};
 use crate::gguf::{self, Gguf, ModelFile, code};
-use crate::{Histogram, MoeCfg};
+use crate::{Histogram, MoeCfg, planes};
 
 /// Where the store's expert views start ([`W::off`]): past any file offset, so
 /// [`Transformer::t`] finds the store buffer by the offset alone.
@@ -56,6 +56,23 @@ const FADE_PICKS: u32 = 1024;
 // ponytail: the 29 Nov SSD probe peaked at 4+ reads in flight; 8 covers two experts' gate, up and down
 // at once. Size it from the Mac's per-layer wait.
 const READERS: usize = 8;
+
+/// A step through the temporary area is a long chunk when its rows route at least this many times
+/// as many picks as a layer has experts: routed evenly, that many picks leave about e^-3 (5%) of
+/// the experts unpicked, so the next store layer's step picks nearly every expert it keeps in the
+/// file too, and the step reads them all ahead ([`Transformer::store_mixed`]). Splash's
+/// `kLongChunkRoutes`.
+const LONG_CHUNK_ROUTES: i64 = 3;
+
+/// Whether a long chunk's `picks` routes likely pick an expert that has `prior` of its layer's
+/// `total` picks in the routing profile: one pick or more expected (`picks * prior / total >= 1`,
+/// about 63% to be picked), so the chunk reads it ahead. The experts a layer keeps in the file are
+/// its coldest: on Qwen 4 (m18) at 8 chats and 16 conversations the step picked 2.7-2.8% of those
+/// read ahead for chunks past [`LONG_CHUNK_ROUTES`] (about 1 GB a second of reads, 13 Dec).
+/// Without a profile (`total` 0) every one is likely.
+fn chunk_likely(picks: u64, prior: u64, total: u64) -> bool {
+    total == 0 || u128::from(picks) * u128::from(prior) >= u128::from(total)
+}
 
 /// How long a device-checked route waits for each answer before it gives up
 /// ([`store_link::TIMEOUT`]), which fails the step and every one after it
@@ -78,12 +95,13 @@ pub(super) const SPIN_FOR: Duration = Duration::from_secs(1);
 
 /// One projection (gate, up or down) of a store layer: where its slots start in the store buffer,
 /// one expert's bytes and their dtype and matrix shape (`[N, k]`), and expert 0's offset in the
-/// file.
+/// file. `dtype` is the slots' (planes under [`Layout::plan`]'s `to_planes`), `native` the file's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Region {
     at: u64,
     slice: u64,
     dtype: DType,
+    native: DType,
     nk: [i64; 2],
     file: u64,
 }
@@ -115,16 +133,45 @@ pub(super) struct Layout {
     bytes: u64,
 }
 
+/// One projection's experts in the file as the store's reads repack them into planes: the file
+/// bytes [start, end), one expert's bytes, and the tile layout [`planes::repack`] takes.
+#[derive(Clone, Copy, Debug)]
+struct Repack {
+    start: u64,
+    end: u64,
+    slice: u64,
+    span: planes::Span,
+}
+
+/// Repacks a read of `at` into `buf` if it is one of `packs`' experts: every store read is one
+/// whole expert slice ([`file_pieces`]), so a read that only meets a projection's bytes is an
+/// error, never a half-converted slot.
+fn repack_read(packs: &[Repack], at: u64, buf: &mut [u8]) -> std::io::Result<()> {
+    let Some(p) = packs.iter().find(|p| (p.start..p.end).contains(&at)) else {
+        return Ok(());
+    };
+    if !(at - p.start).is_multiple_of(p.slice) || buf.len() as u64 != p.slice {
+        return Err(std::io::Error::other(
+            "expert store read off an expert slice",
+        ));
+    }
+    planes::repack(&p.span, buf).map_err(|e| std::io::Error::other(format!("planes repack: {e:?}")))
+}
+
 impl Layout {
     /// The layout of `resident` (per layer, the experts kept in memory, each once and in range; a
     /// store layer lists fewer than all) over `g`'s expert tensors, checked as the load checks
     /// them: gate and up `[experts, ffn, d]`, down `[experts, d, ffn]`, quantized. A store layer
-    /// keeps at least `used` experts, so a one-row step fits its slots.
+    /// keeps at least `used` experts, so a one-row step fits its slots. With `to_planes`
+    /// (LARCH_STORE_PLANES, Metal only) its slots hold the experts as planes ([`planes::planes`]),
+    /// which the store's reads repack ([`Store::fill`]), if the planes kernels take every store
+    /// projection ([`planes::takes`]); else they stay native, said once on stderr.
     pub(super) fn plan(
         g: &Gguf,
         resident: &[Option<Vec<u32>>],
         m: MoeCfg,
         d: i64,
+        to_planes: bool,
     ) -> Result<Layout, LoadError> {
         let (e, ef) = (i64::from(m.experts), i64::from(m.ffn));
         let mut at = 0u64;
@@ -158,6 +205,7 @@ impl Layout {
                     at,
                     slice,
                     dtype,
+                    native: dtype,
                     nk: [shapes[p][1], shapes[p][2]],
                     file,
                 });
@@ -168,6 +216,23 @@ impl Layout {
                 regions.map(|r| r.expect("gate, up and down")),
                 r.clone(),
             )));
+        }
+        if to_planes {
+            // nk is [n, k], both from the checked shapes, so positive.
+            let all = (layers.iter().flatten()).all(|(rs, _)| {
+                rs.iter()
+                    .all(|r| planes::takes(r.native, r.nk[1] as u64, r.nk[0] as u64))
+            });
+            match all {
+                true => {
+                    for (rs, _) in layers.iter_mut().flatten() {
+                        for r in rs.iter_mut() {
+                            r.dtype = planes::planes(r.native).expect("checked above");
+                        }
+                    }
+                }
+                false => planes::native("store_format"),
+            }
         }
         let mut temp = [0u64; 3];
         for (p, t) in temp.iter_mut().enumerate() {
@@ -194,6 +259,27 @@ impl Layout {
         Some(rs.map(|r| r.w(r.at, u64::from(experts))))
     }
 
+    /// The repacks of every store projection whose slots hold planes (none for a native store).
+    fn repacks(&self, experts: u32) -> Vec<Repack> {
+        let e = u64::from(experts);
+        (self.layers.iter().flatten())
+            .flat_map(|(rs, _)| rs.iter())
+            .filter(|r| r.dtype != r.native)
+            .map(|r| Repack {
+                start: r.file,
+                end: r.file + e * r.slice,
+                slice: r.slice,
+                span: planes::Span {
+                    off: r.file,
+                    bytes: e * r.slice,
+                    tile: r.slice / r.nk[0] as u64 * planes::TILE_ROWS,
+                    native: r.native,
+                    k: r.nk[1] as u64,
+                },
+            })
+            .collect()
+    }
+
     /// The file bytes (start, end) of every store layer's expert tensors.
     pub(super) fn spans(&self, experts: u32) -> Vec<(u64, u64)> {
         let e = u64::from(experts);
@@ -212,6 +298,10 @@ struct StoreLayer {
     held: Vec<u32>,
     /// Fading picks, per expert.
     score: Vec<u32>,
+    /// Per expert, its picks in the routing profile the load started from (empty without one):
+    /// breaks ties between equal fading counts, so a cold slot goes to the expert the profile
+    /// picks least rather than to the lowest slot.
+    prior: Vec<u64>,
     picks: u32,
     /// Per expert, read ahead and not picked since.
     fresh: Vec<bool>,
@@ -228,6 +318,7 @@ impl StoreLayer {
             slot_of,
             held: resident.to_vec(),
             score: vec![0; experts],
+            prior: Vec::new(),
             picks: 0,
             fresh: vec![false; experts],
         }
@@ -239,9 +330,9 @@ impl StoreLayer {
 
     /// Makes room in the slots for the experts `picks` (each in range) names: one in memory keeps
     /// its slot, and each missing one, in ascending order and the first `most` of them, takes the
-    /// slot of the expert with the fewest fading picks (then the lowest slot) among those the picks
-    /// leave out. The (expert, slot) pairs to read; `None`, with nothing changed, when the picks'
-    /// experts outnumber the slots.
+    /// slot of the expert with the fewest fading picks (then the fewest profile picks, then the
+    /// lowest slot) among those the picks leave out. The (expert, slot) pairs to read; `None`, with
+    /// nothing changed, when the picks' experts outnumber the slots.
     fn place(&mut self, picks: &[i32], most: usize) -> Option<Vec<(u32, u32)>> {
         let want = self.wanted(picks);
         if want.iter().filter(|&&w| w).count() > self.slots() {
@@ -250,7 +341,10 @@ impl StoreLayer {
         let mut free: Vec<u32> = (0..self.slots() as u32)
             .filter(|&j| !want[self.held[j as usize] as usize])
             .collect();
-        free.sort_by_key(|&j| (self.score[self.held[j as usize] as usize], j));
+        free.sort_by_key(|&j| {
+            let x = self.held[j as usize] as usize;
+            (self.score[x], self.prior.get(x).copied().unwrap_or(0), j)
+        });
         let mut free = free.into_iter();
         let mut reads = Vec::new();
         let missing: Vec<usize> = (0..want.len())
@@ -325,6 +419,10 @@ pub struct StoreStats {
     /// Experts read ahead into a slot, and those of them the layer's next step picked.
     pub ahead_reads: u64,
     pub ahead_used: u64,
+    /// A long chunk's experts read ahead for the next store layer's temporary area
+    /// ([`LONG_CHUNK_ROUTES`]), and those of them that layer's step picked.
+    pub chunk_ahead: u64,
+    pub chunk_ahead_used: u64,
     /// Bytes read from the file.
     pub bytes: u64,
     /// The wall time of the steps' waits on reads and of their uploads, in nanoseconds.
@@ -351,6 +449,8 @@ pub(super) struct Store {
     table: Buffer,
     /// Read-ahead ([`Transformer::set_store_ahead`]).
     ahead: bool,
+    /// A long chunk's read-ahead ([`Transformer::set_store_chunk_ahead`]).
+    chunk_ahead: bool,
     /// The device check ([`Transformer::set_store_check`]), whose answering thread shares the state.
     check: Option<Check>,
     /// How long its route waits for an answer ([`STORE_WAIT`]).
@@ -369,6 +469,8 @@ struct State {
     reader: Reader,
     /// Per layer, its read-ahead in flight and where each piece lands.
     pending: Vec<Option<(Batch, Vec<u64>)>>,
+    /// A long chunk's read-ahead in flight, of the next store layer's experts in the file.
+    chunk_ahead: Option<ChunkAhead>,
     stats: StoreStats,
     /// The routing profile it keeps beside the model, if any: the counts the load started from
     /// plus every pick since, and whether picks came since the last write.
@@ -398,7 +500,13 @@ impl Store {
         if let Err(e) = file.skip_page_cache() {
             eprintln!("larch: the expert store's reads go through the page cache ({e})");
         }
-        let read = move |at, buf: &mut [u8]| file.read_exact_at_shared(at, buf);
+        // A planes store repacks each expert as its read lands, on the reader thread, so every
+        // write into the slots, the temporary area and a check's staging holds planes.
+        let packs = layout.repacks(m.experts);
+        let read = move |at, buf: &mut [u8]| {
+            file.read_exact_at_shared(at, buf)?;
+            repack_read(&packs, at, buf)
+        };
         let mut reader =
             Reader::new(READERS, "larch-store", Arc::new(read)).map_err(|_| LoadError::Io)?;
         let layers: Vec<Option<StoreLayer>> = (layout.layers.into_iter())
@@ -419,11 +527,14 @@ impl Store {
                     e => backend(e),
                 })?;
         }
+        reader.drop_spare();
         Ok(Store {
             buf,
             ids,
             table,
             ahead: false,
+            // LARCH_STORE_CHUNK_AHEAD=0 turns a long chunk's read-ahead off, for A/B runs.
+            chunk_ahead: std::env::var("LARCH_STORE_CHUNK_AHEAD").as_deref() != Ok("0"),
             check: None,
             wait: STORE_WAIT,
             experts: m.experts,
@@ -433,6 +544,7 @@ impl Store {
                 .collect(),
             state: Arc::new(Mutex::new(State {
                 pending: (0..layers.len()).map(|_| None).collect(),
+                chunk_ahead: None,
                 layers,
                 temp: layout.temp,
                 temp_slots: layout.temp_slots,
@@ -1012,6 +1124,14 @@ impl Transformer {
         }
     }
 
+    /// Turns a long chunk's read-ahead on or off ([`Transformer::store_mixed`]; on unless
+    /// LARCH_STORE_CHUNK_AHEAD=0); no-op without a store.
+    pub fn set_store_chunk_ahead(&mut self, on: bool) {
+        if let Some(st) = &mut self.store {
+            st.chunk_ahead = on;
+        }
+    }
+
     /// How long the store's device check waits for each answer before it fails the step
     /// ([`STORE_WAIT`] unless set); no-op without a store. Takes effect at the next
     /// [`Transformer::set_store_check`].
@@ -1188,6 +1308,7 @@ impl Transformer {
         let n = (live * k) as usize;
         let mut state = st.state();
         let t = Instant::now();
+        state.drop_chunk_ahead()?;
         state.land(s, &st.buf, layer)?;
         state.note(layer, m.experts, &v[..n]);
         let State {
@@ -1276,10 +1397,19 @@ impl Transformer {
         let t = Instant::now();
         state.land(s, &st.buf, layer)?;
         state.note(layer, m.experts, &v);
+        let (table, reads) = (state.layers.get(layer))
+            .and_then(Option::as_ref)
+            .ok_or(KError::InvalidArg)?
+            .table(picks(&v, m.experts)?);
+        if reads.len() as u64 > state.temp_slots {
+            return Err(KError::InvalidArg);
+        }
+        // The previous store layer's read-ahead lands the experts it read for this one; the step
+        // reads the rest now.
+        let rest = state.land_chunk(s, &st.buf, layer, &reads)?;
         let State {
             layers,
             temp,
-            temp_slots,
             reader,
             stats,
             ..
@@ -1287,22 +1417,32 @@ impl Transformer {
         let l = (layers.get(layer))
             .and_then(Option::as_ref)
             .ok_or(KError::InvalidArg)?;
-        let (table, reads) = l.table(picks(&v, m.experts)?);
-        if reads.len() as u64 > *temp_slots {
-            return Err(KError::InvalidArg);
-        }
-        let (pieces, to) = file_pieces(&l.regions, &reads, |p, r, j| temp[p] + j * r.slice);
+        let (regions, temp, slots) = (l.regions, *temp, l.slots() as u64);
+        let (pieces, to) = file_pieces(&regions, &rest, |p, r, j| temp[p] + j * r.slice);
         reader.read(&pieces, |i, b| s.upload(&st.buf, to[i], b))?;
+        stats.bytes += pieces.iter().map(|p| p.1).sum::<u64>();
+        // A long chunk reads every expert the next store layer keeps in the file ahead, behind
+        // this layer's reads, while the device runs this layer's experts and the next layer up to
+        // its route.
+        let picks = ids.shape()[0] * i64::from(m.used);
+        let long = picks >= LONG_CHUNK_ROUTES * i64::from(m.experts);
+        let next = (layer + 1..st.slots.len()).find(|&i| st.slots(i).is_some());
+        if st.chunk_ahead
+            && long
+            && let Some(next) = next
+        {
+            state.start_chunk(next, picks as u64)?;
+        }
+        let stats = &mut state.stats;
         stats.read_ns += t.elapsed().as_nanos() as u64;
         stats.step_ns += begun.elapsed().as_nanos() as u64;
-        stats.bytes += pieces.iter().map(|p| p.1).sum::<u64>();
         stats.temp_steps += 1;
         stats.temp_reads += reads.len() as u64;
         s.upload(&st.table, 0, &table)?;
         let table = Tensor::new(&st.table, 0, DType::I32, &[i64::from(m.experts)])?;
-        let (slots, cold) = (l.slots() as u64, (reads.len() as u64).max(1));
+        let cold = (reads.len() as u64).max(1);
         let mixed = |p: usize| -> Result<Experts, KError> {
-            let r = &l.regions[p];
+            let r = &regions[p];
             Ok(Experts {
                 hot: self.t(r.w(r.at, slots))?,
                 cold: Some((self.t(r.w(temp[p], cold))?, table)),
@@ -1331,8 +1471,9 @@ impl Transformer {
     /// Keeps the store's routing profile at `path` (the model's [`Histogram::path`]): `h`, the
     /// counts the load started from, plus every pick of the store's steps, written every
     /// [`PROFILE_STEPS`] steps and when the store drops, so the next load keeps the experts this
-    /// one picked most. A load that never steps writes nothing. No-op without a store;
-    /// `InvalidArg` for a histogram of another shape.
+    /// one picked most. A load that never steps writes nothing. `h`'s counts also break ties
+    /// between experts of equal fading counts when a miss takes a slot ([`StoreLayer::place`]).
+    /// No-op without a store; `InvalidArg` for a histogram of another shape.
     pub fn record_store_routes(&mut self, path: PathBuf, h: Histogram) -> Result<(), KError> {
         let (Some(st), Some(m)) = (&mut self.store, self.moe) else {
             return Ok(());
@@ -1341,7 +1482,17 @@ impl Transformer {
         if (h.layers, h.experts, h.counts.len()) != (self.cfg.n_layers, m.experts, n) {
             return Err(KError::InvalidArg);
         }
-        st.state().profile = Some((path, h));
+        let mut state = st.state();
+        // LARCH_STORE_PRIOR=0 keeps the old tie-break (lowest slot), for A/B runs.
+        if std::env::var("LARCH_STORE_PRIOR").as_deref() != Ok("0") {
+            let e = m.experts as usize;
+            for (i, l) in state.layers.iter_mut().enumerate() {
+                if let Some(l) = l {
+                    l.prior = h.counts[i * e..(i + 1) * e].to_vec();
+                }
+            }
+        }
+        state.profile = Some((path, h));
         Ok(())
     }
 }
@@ -1469,8 +1620,8 @@ fn write_flushes(from: &Receiver<Flush>) {
         if let Some(s) = f.stats {
             eprintln!(
                 "larch_expert_store_stats,steps={},temp_steps={},hits={},misses={},reads={},temp_reads={},\
-                 ahead_reads={},ahead_used={},bytes={},read_ms={},step_ms={},asks={},ask_ms={},\
-                 ask_max_ms={}",
+                 ahead_reads={},ahead_used={},chunk_ahead={},chunk_ahead_used={},bytes={},read_ms={},\
+                 step_ms={},asks={},ask_ms={},ask_max_ms={}",
                 s.steps,
                 s.temp_steps,
                 s.hits,
@@ -1479,6 +1630,8 @@ fn write_flushes(from: &Receiver<Flush>) {
                 s.temp_reads,
                 s.ahead_reads,
                 s.ahead_used,
+                s.chunk_ahead,
+                s.chunk_ahead_used,
                 s.bytes,
                 s.read_ns / 1_000_000,
                 s.step_ns / 1_000_000,
@@ -1499,6 +1652,85 @@ impl State {
             None => Ok(()),
         }
     }
+
+    /// Starts reading the experts store layer `layer` keeps in the file that a long chunk's `picks`
+    /// routes likely pick there ([`chunk_likely`]), for its step there ([`State::land_chunk`]),
+    /// behind every read a step needs now. One still in flight is dropped first.
+    fn start_chunk(&mut self, layer: usize, picks: u64) -> Result<(), KError> {
+        self.drop_chunk_ahead()?;
+        let l = (self.layers.get(layer))
+            .and_then(Option::as_ref)
+            .ok_or(KError::InvalidArg)?;
+        let total = l.prior.iter().fold(0u64, |a, &n| a.saturating_add(n));
+        let prior = |x: u32| l.prior.get(x as usize).copied().unwrap_or(0);
+        let experts: Vec<u32> = (0..l.slot_of.len() as u32)
+            .filter(|&x| l.slot_of[x as usize] < 0 && chunk_likely(picks, prior(x), total))
+            .collect();
+        if experts.is_empty() {
+            return Ok(());
+        }
+        let at: Vec<(u32, u32)> = experts.iter().map(|&x| (x, 0)).collect();
+        let (pieces, _) = file_pieces(&l.regions, &at, |_, _, _| 0);
+        self.stats.chunk_ahead += experts.len() as u64;
+        self.stats.bytes += pieces.iter().map(|p| p.1).sum::<u64>();
+        let batch = self.reader.start(&pieces, true);
+        self.chunk_ahead = Some(ChunkAhead {
+            layer,
+            experts,
+            batch,
+        });
+        Ok(())
+    }
+
+    /// Lands a long chunk's read-ahead in flight, if any, into the temporary area of `buf`, by
+    /// `reads`, the (expert, place) pairs of store layer `layer`'s step there: each expert of
+    /// `reads` it read for `layer`, at its place. One for another layer (its chunk stopped before
+    /// that layer) lands nothing. Its reads no reader took yet of experts it does not land are
+    /// dropped. The pairs of `reads` still to read.
+    fn land_chunk(
+        &mut self,
+        s: &Stream,
+        buf: &Buffer,
+        layer: usize,
+        reads: &[(u32, u32)],
+    ) -> Result<Vec<(u32, u32)>, KError> {
+        let l = (self.layers.get(layer))
+            .and_then(Option::as_ref)
+            .ok_or(KError::InvalidArg)?;
+        let (regions, mut place) = (l.regions, vec![None; l.slot_of.len()]);
+        let Some(a) = self.chunk_ahead.take() else {
+            return Ok(reads.to_vec());
+        };
+        if a.layer == layer {
+            reads.iter().for_each(|&(x, j)| place[x as usize] = Some(j));
+        }
+        // Each expert's gate, up and down in turn, as `file_pieces` lists them.
+        let to = |i: usize| (a.experts[i / 3] as usize, i % 3);
+        let mut landed = vec![false; place.len()];
+        let temp = self.temp;
+        let keep = |i: usize| place[to(i).0].is_some();
+        self.reader.finish_some(a.batch, keep, |i, b| {
+            let (x, p) = to(i);
+            let j = place[x].ok_or(KError::InvalidArg)?;
+            landed[x] = true;
+            s.upload(buf, temp[p] + u64::from(j) * regions[p].slice, b)
+        })?;
+        let rest: Vec<(u32, u32)> = (reads.iter().copied())
+            .filter(|&(x, _)| !landed[x as usize])
+            .collect();
+        self.stats.chunk_ahead_used += (reads.len() - rest.len()) as u64;
+        Ok(rest)
+    }
+
+    /// Drops a long chunk's read-ahead in flight that no step lands (its chunk stopped before the
+    /// layer it reads for): its reads no reader took yet, and the rest once they are back, so its
+    /// buffers come back to the reader.
+    fn drop_chunk_ahead(&mut self) -> Result<(), KError> {
+        match self.chunk_ahead.take() {
+            Some(a) => self.reader.finish_some(a.batch, |_| false, |_, _| Ok(())),
+            None => Ok(()),
+        }
+    }
 }
 
 /// A batch of reads the reader started: its id and pieces.
@@ -1506,6 +1738,15 @@ impl State {
 struct Batch {
     id: u64,
     pieces: usize,
+}
+
+/// A long chunk's read-ahead ([`LONG_CHUNK_ROUTES`]): the store layer it reads for, the experts
+/// that layer keeps in the file (each one's gate, up and down, as [`file_pieces`] lists them), and
+/// their reads in flight.
+struct ChunkAhead {
+    layer: usize,
+    experts: Vec<u32>,
+    batch: Batch,
 }
 
 /// Reads of a file on its threads ([`READERS`] for the model file), each into a buffer that comes back
@@ -1626,23 +1867,40 @@ impl Reader {
     fn finish(
         &mut self,
         b: Batch,
+        land: impl FnMut(usize, &[u8]) -> Result<(), KError>,
+    ) -> Result<(), KError> {
+        self.finish_some(b, |_| true, land)
+    }
+
+    /// [`Reader::finish`] of the pieces of `b` that `keep` names by index: its read-ahead of the
+    /// others that no reader took yet is dropped, and those a reader took are waited out (a failed
+    /// one still fails it) but not landed.
+    fn finish_some(
+        &mut self,
+        b: Batch,
+        keep: impl Fn(usize) -> bool,
         mut land: impl FnMut(usize, &[u8]) -> Result<(), KError>,
     ) -> Result<(), KError> {
+        let mut got = 0;
         {
             let mut q = (self.queue.0.lock()).unwrap_or_else(PoisonError::into_inner);
             let (mine, rest): (VecDeque<Job>, VecDeque<Job>) =
                 q.ahead.drain(..).partition(|j| j.batch == b.id);
             q.ahead = rest;
             for j in mine.into_iter().rev() {
-                q.needed.push_front(j);
+                match keep(j.i) {
+                    true => q.needed.push_front(j),
+                    false => (got, ()) = (got + 1, self.spare.push(j.buf)),
+                }
             }
         }
-        let (mut got, mut first) = (0, Ok(()));
+        let mut first = Ok(());
         let mut take = |d: Done, spare: &mut Vec<Vec<u8>>| {
             if first.is_ok() {
-                first = match d.ok {
-                    true => land(d.i, &d.buf),
-                    false => Err(KError::InvalidArg),
+                first = match (d.ok, keep(d.i)) {
+                    (false, _) => Err(KError::InvalidArg),
+                    (true, true) => land(d.i, &d.buf),
+                    (true, false) => Ok(()),
                 };
             }
             spare.push(d.buf);
@@ -1662,6 +1920,13 @@ impl Reader {
             }
         }
         first
+    }
+
+    /// Drops the buffers kept for reuse. The load's fill reads a layer's slots in one batch and
+    /// keeps every one of its buffers (hundreds of MiB of host memory on a 24 GB Mac); the steps
+    /// after it read a few experts at a time and keep only the buffers they use.
+    fn drop_spare(&mut self) {
+        self.spare = Vec::new();
     }
 
     /// [`Reader::start`] then [`Reader::finish`]: `pieces` read now.
@@ -1699,10 +1964,43 @@ mod tests {
             at: 0,
             slice: 34,
             dtype: DType::Q8_0,
+            native: DType::Q8_0,
             nk: [1, 32],
             file: 0,
         };
         StoreLayer::new([r; 3], resident, experts)
+    }
+
+    /// A planes store's read of a whole expert lands as `planes::repack` writes it, a read outside
+    /// every repack lands as read, and a read that only meets an expert is refused.
+    #[test]
+    fn reads_repack_whole_experts() {
+        let tile = 64 * 34u64;
+        let span = planes::Span {
+            off: 1000,
+            bytes: 2 * tile,
+            tile,
+            native: DType::Q8_0,
+            k: 32,
+        };
+        let packs = [Repack {
+            start: 1000,
+            end: 1000 + 2 * tile,
+            slice: tile,
+            span,
+        }];
+        let native: Vec<u8> = (0..tile).map(|i| (i * 7 % 251) as u8).collect();
+        let mut want = native.clone();
+        planes::repack(&span, &mut want).unwrap();
+        assert_ne!(want, native);
+        let mut got = native.clone();
+        repack_read(&packs, 1000 + tile, &mut got).unwrap();
+        assert_eq!(got, want);
+        let mut other = native.clone();
+        repack_read(&packs, 1000 + 2 * tile, &mut other).unwrap();
+        assert_eq!(other, native);
+        assert!(repack_read(&packs, 1001, &mut native.clone()).is_err());
+        assert!(repack_read(&packs, 1000, &mut native[..34].to_vec()).is_err());
     }
 
     /// A prompt step may queue a layer's calls before the device runs the first, so an ask of any
@@ -1786,6 +2084,21 @@ mod tests {
         l.count(&[5]);
         assert_eq!(l.place(&[2, 3], usize::MAX), Some(vec![(2, 1), (3, 2)]));
         assert_eq!(l.held, vec![0, 2, 3]);
+    }
+
+    /// Between equal fading counts, the profile's least-picked expert loses its slot first; the
+    /// fading count still comes first, and a layer without a profile keeps the lowest-slot rule.
+    #[test]
+    fn the_profile_breaks_ties_between_equal_counts() {
+        let mut l = layer(&[0, 1, 2], 6);
+        l.prior = vec![50, 10, 90, 0, 0, 0];
+        // All three counts are 0: 1 has the fewest profile picks, though slot 0 is lowest.
+        assert_eq!(l.place(&[3], usize::MAX), Some(vec![(3, 1)]));
+        // A fading count beats the profile: 2 (profile 90, no picks) goes before 0 (1 pick).
+        l.count(&[0, 3]);
+        assert_eq!(l.place(&[4], usize::MAX), Some(vec![(4, 2)]));
+        let mut plain = layer(&[0, 1, 2], 6);
+        assert_eq!(plain.place(&[3], usize::MAX), Some(vec![(3, 0)]));
     }
 
     /// A placement of at most `most` experts takes the first missing ones, and the next placement
@@ -1923,6 +2236,178 @@ mod tests {
         let past = [(bytes.len() as u64 - 8, 64), (0, 8)];
         assert_eq!(r.read(&past, |_, _| Ok(())), Err(KError::InvalidArg));
         assert!(r.early.is_empty());
+        // Every buffer came back for reuse; dropped, the next read makes its own.
+        assert_eq!(r.spare.len(), a.len() + b.len());
+        r.drop_spare();
+        assert!(r.spare.is_empty());
+        // Two readers may hand the pieces back in either order.
+        let mut got = vec![Vec::new(); 2];
+        r.read(&a[..2], |i, d| {
+            got[i] = d.to_vec();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(got.concat(), [&bytes[0..64], &bytes[97..161]].concat());
+        assert_eq!(r.spare.len(), 2);
+    }
+
+    /// A partial finish drops the queued read-ahead of the pieces it does not keep, waits out the
+    /// ones a reader took, and lands only the kept ones: with every reader held on its first
+    /// piece, the queued odd pieces are never read.
+    #[test]
+    fn a_partial_finish_drops_the_queued_reads_it_does_not_keep() {
+        let bytes: Arc<Vec<u8>> = Arc::new((0..4096u32).map(|i| (i * 7 % 251) as u8).collect());
+        // Whether the readers may go on, and the reads begun so far.
+        let gate = Arc::new((Mutex::new((false, 0usize)), Condvar::new()));
+        let (b2, g2) = (Arc::clone(&bytes), Arc::clone(&gate));
+        let read = move |at: u64, buf: &mut [u8]| {
+            let (lock, cv) = &*g2;
+            let mut g = lock.lock().unwrap();
+            g.1 += 1;
+            cv.notify_all();
+            while !g.0 {
+                g = cv.wait(g).unwrap();
+            }
+            let at = at as usize;
+            buf.copy_from_slice(&b2[at..at + buf.len()]);
+            Ok(())
+        };
+        let mut r = Reader::new(READERS, "larch-store", Arc::new(read)).unwrap();
+        let n = READERS + 12;
+        let pieces: Vec<(u64, u64)> = (0..n as u64).map(|i| (i * 64, 64)).collect();
+        let b = r.start(&pieces, true);
+        let (lock, cv) = &*gate;
+        let mut g = lock.lock().unwrap();
+        while g.1 < READERS {
+            g = cv.wait(g).unwrap();
+        }
+        drop(g);
+        // The readers go on once the finish has its pieces in hand: none of them takes another
+        // before then.
+        let keep = |i: usize| {
+            lock.lock().unwrap().0 = true;
+            cv.notify_all();
+            i.is_multiple_of(2)
+        };
+        let mut got = vec![None; n];
+        r.finish_some(b, keep, |i, d| {
+            got[i] = Some(d.to_vec());
+            Ok(())
+        })
+        .unwrap();
+        for (i, &(at, len)) in pieces.iter().enumerate() {
+            let at = at as usize;
+            let want = i
+                .is_multiple_of(2)
+                .then(|| bytes[at..at + len as usize].to_vec());
+            assert_eq!(got[i], want, "piece {i}");
+        }
+        // The readers' first pieces, then the queued even ones.
+        assert_eq!(lock.lock().unwrap().1, READERS + 6);
+        assert!(r.early.is_empty());
+        assert_eq!(r.spare.len(), n);
+    }
+
+    /// A long chunk's read-ahead lands the experts the next layer's step picked from the file at
+    /// their places in the temporary area, and leaves the step only the rest to read. One for
+    /// another layer (a chunk that stopped before it) lands nothing, and a slot step drops one
+    /// still in flight.
+    #[test]
+    fn a_chunk_read_ahead_lands_the_picked_experts() {
+        let path = std::env::temp_dir().join(format!("larch-chunk-{}.gguf", std::process::id()));
+        std::fs::write(&path, tiny::gguf(Arch::Qwen3Moe, 3)).unwrap();
+        let dev = Device::open(CPU).unwrap();
+        let s = Stream::new(&dev).unwrap();
+        let plan = ExpertPlan {
+            resident: vec![vec![0, 1], vec![3, 2]],
+            dynamic: false,
+            store: true,
+        };
+        let m = Transformer::load_cached(&path, &dev, &s, 8, &plan).unwrap();
+        let file = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let st = m.store.as_ref().unwrap();
+        // Expert `x`'s bytes of layer `layer` at place `j` of the temporary area, and in the file.
+        let placed = |state: &State, layer: usize, x: u64, j: u64| {
+            let l = state.layers[layer].as_ref().unwrap();
+            (0..3).all(|p| {
+                let r = l.regions[p];
+                let mut got = vec![0u8; r.slice as usize];
+                s.download(&st.buf, state.temp[p] + j * r.slice, &mut got)
+                    .unwrap();
+                let at = (r.file + x * r.slice) as usize;
+                got == file[at..at + r.slice as usize]
+            })
+        };
+        let mut state = st.state();
+        // Layer 1 keeps 3 and 2 in memory: the read-ahead reads 0 and 1. Its step picks 1 (read
+        // ahead) and 3 (in memory), and 0 is left unpicked.
+        state.start_chunk(1, 4).unwrap();
+        let (_, reads) = state.layers[1].as_ref().unwrap().table(&[1, 3, 3, 1]);
+        assert_eq!(reads, vec![(1, 0)]);
+        assert_eq!(state.land_chunk(&s, &st.buf, 1, &reads).unwrap(), vec![]);
+        assert!(placed(&state, 1, 1, 0), "layer 1's expert 1 at place 0");
+        assert_eq!(
+            (state.stats.chunk_ahead, state.stats.chunk_ahead_used),
+            (2, 1)
+        );
+        // One for layer 1, landed at layer 0 (which keeps 0 and 1): nothing lands, both of layer
+        // 0's picks in the file are left to read, and place 0 keeps what it held.
+        state.start_chunk(1, 4).unwrap();
+        let (_, reads) = state.layers[0].as_ref().unwrap().table(&[2, 3]);
+        assert_eq!(reads, vec![(2, 0), (3, 1)]);
+        assert_eq!(state.land_chunk(&s, &st.buf, 0, &reads).unwrap(), reads);
+        assert!(placed(&state, 1, 1, 0), "place 0 as it was");
+        assert!(state.chunk_ahead.is_none());
+        assert_eq!(state.stats.chunk_ahead_used, 1);
+        // A slot step drops one in flight.
+        state.start_chunk(1, 4).unwrap();
+        drop(state);
+        let (rows, e) = (1i64, i64::from(tiny::EXPERTS));
+        let at = DType::F32.bytes((rows * e) as u64);
+        s.upload(m.sc.route.as_ref().unwrap(), at, &[0i32, 1])
+            .unwrap();
+        Model::run_host(&m, &s, host_tag(0, rows, false), 1).unwrap();
+        let state = st.state();
+        assert!(state.chunk_ahead.is_none());
+        assert!(state.reader.early.is_empty());
+        assert_eq!(state.stats.chunk_ahead, 6);
+    }
+
+    /// A long chunk reads ahead only the file's experts its picks likely pick by the routing
+    /// profile, all of them without one, and starts nothing where none is likely.
+    #[test]
+    fn a_chunk_reads_ahead_the_experts_its_picks_likely_pick() {
+        assert!(super::chunk_likely(4, 0, 0), "no profile: every expert");
+        assert!(super::chunk_likely(100, 1, 100) && !super::chunk_likely(99, 1, 100));
+        assert!(super::chunk_likely(u64::MAX, u64::MAX, u64::MAX));
+        let path = std::env::temp_dir().join(format!("larch-likely-{}.gguf", std::process::id()));
+        std::fs::write(&path, tiny::gguf(Arch::Qwen3Moe, 3)).unwrap();
+        let dev = Device::open(CPU).unwrap();
+        let s = Stream::new(&dev).unwrap();
+        let plan = ExpertPlan {
+            resident: vec![vec![0, 1], vec![3, 2]],
+            dynamic: false,
+            store: true,
+        };
+        let m = Transformer::load_cached(&path, &dev, &s, 8, &plan).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let st = m.store.as_ref().unwrap();
+        let mut state = st.state();
+        // Layer 1 keeps 0 and 1 in the file; the profile gives 0 1 of 100 picks and 1 99.
+        state.layers[1].as_mut().unwrap().prior = vec![1, 99, 0, 0];
+        let ahead = |state: &mut State, picks| {
+            state.start_chunk(1, picks).unwrap();
+            let experts = state.chunk_ahead.as_ref().map(|a| a.experts.clone());
+            state.drop_chunk_ahead().unwrap();
+            experts
+        };
+        assert_eq!(ahead(&mut state, 4), Some(vec![1]));
+        assert_eq!(ahead(&mut state, 100), Some(vec![0, 1]));
+        assert_eq!(state.stats.chunk_ahead, 3);
+        state.layers[1].as_mut().unwrap().prior = vec![0, 0, 50, 50];
+        assert_eq!(ahead(&mut state, 1 << 20), None, "neither in the profile");
+        assert_eq!(state.stats.chunk_ahead, 3);
     }
 
     /// With read-ahead, a replayed host step reads the next store layer's guessed picks with its

@@ -68,6 +68,34 @@ kernel void vv_hc_post(device uchar* x [[buffer(0)]], bytes_in y [[buffer(1)]], 
   xr[g.x] += float(((device const half*)(y + g.y * a.y_rs))[i]) * (2.0f * sigmoid1(z));
 }
 
+/// hc_post_norm: Splash's combining mix norm (hyper_connection_combine_norm_*) on vv_hc_norm's threadgroups (row r,
+/// stream s): each thread adds y, then y2, by 2 sigmoid(inject[r, s]) to its values of the stream as vv_hc_post does,
+/// stores them and sums their squares, then norms them as vv_hc_norm does. Same threads, sums and expressions as those
+/// kernels, so bit for bit vv_hc_post (twice with y2) then vv_hc_norm. A thread reads back only what it stored.
+kernel void vv_hc_post_norm(device uchar* x [[buffer(0)]], bytes_in y [[buffer(1)]], bytes_in y2 [[buffer(2)]],
+                            bytes_in inj [[buffer(3)]], bytes_in w [[buffer(4)]], device uchar* out [[buffer(5)]],
+                            constant hc_post_norm_args& a [[buffer(6)]], uint2 g [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]], uint2 ntg [[threads_per_threadgroup]],
+                            uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float part[32];
+  const uint r = g.x, s = g.y, nt = ntg.x;
+  device float* xs = (device float*)(x + u64(r) * a.x_rs) + u64(s) * a.d;
+  device const half* yr = (device const half*)(y + u64(r) * a.y_rs);
+  device const half* y2r = (device const half*)(y2 + u64(r) * a.y2_rs);
+  device const float* ws = (device const float*)(w + u64(s) * a.w_rs);
+  device half* o = (device half*)(out + u64(r) * a.out_rs) + u64(s) * a.d;
+  const float z = a.inj_f32 ? ((device const float*)(inj + u64(r) * a.inj_rs))[s]
+                            : float(((device const half*)(inj + u64(r) * a.inj_rs))[s]);
+  float ss = 0;
+  for (uint i = tid; i < a.d; i += nt) {
+    xs[i] += float(yr[i]) * (2.0f * sigmoid1(z));
+    if (a.has_y2) xs[i] += float(y2r[i]) * (2.0f * sigmoid1(z));
+    ss += xs[i] * xs[i];
+  }
+  const float scale = 1.0f / precise::sqrt(tg_sum(ss, part, tid, nt, sg, lane) / float(a.d) + a.eps);
+  for (uint i = tid; i < a.d; i += nt) o[i] = half(xs[i] * scale * ws[i]);
+}
+
 /// ple_gate: threadgroup (row r, stream s) of the n-gram gate. Every thread reads only the x elements it writes, and
 /// reads them all before its writes.
 kernel void vv_ple_gate(device uchar* x [[buffer(0)]], bytes_in key [[buffer(1)]], bytes_in value [[buffer(2)]],

@@ -261,6 +261,9 @@ fn summary_uses_nearest_rank_and_counts_failures_apart() {
     assert_eq!(s["ttft_ms"]["mean"], 20.0);
     assert_eq!(s["tpot_ms"]["p50"], 10.0);
     assert_eq!(s["tpot_ms"]["max"], 20.0);
+    // Streaming 30 + 30 + 60 ms and waiting 10 + 20 + 30 ms over the 100 ms run.
+    assert!((s["streaming"].as_f64().unwrap() - 1.2).abs() < 1e-9);
+    assert!((s["before_first"].as_f64().unwrap() - 0.6).abs() < 1e-9);
     // A failed request carries no latencies, as in the driver.
     let failed = serde_json::to_value(&reqs[3]).unwrap();
     assert!(failed["ttft_ms"].is_null() && failed["evaluated_tokens"].is_null());
@@ -1176,6 +1179,7 @@ fn fake_openai(
     answers: usize,
     sse: Sse,
     metrics: Option<bool>,
+    owner: &'static str,
 ) -> (String, thread::JoinHandle<Vec<Value>>) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", l.local_addr().unwrap());
@@ -1187,7 +1191,7 @@ fn fake_openai(
                 let got = match line.as_str() {
                     "GET /v1/models HTTP/1.1\r\n" => Some(
                         json!({"object": "list", "data": [{"id": "fake", "object": "model",
-                            "root": "/w", "max_model_len": 8192, "owned_by": "fake"}]})
+                            "root": "/w", "max_model_len": 8192, "owned_by": owner}]})
                         .to_string(),
                     ),
                     "GET /version HTTP/1.1\r\n" => Some(r#"{"version":"9.9"}"#.into()),
@@ -1308,7 +1312,7 @@ fn openai_streams_token_ids_and_refuses_what_the_hash_does_not_name() {
     assert!(err.contains("connecting to 127.0.0.1:1"), "{err}");
     opts.concurrency = vec![1];
 
-    let (url, server) = fake_openai(7, Sse::Clean, Some(false));
+    let (url, server) = fake_openai(7, Sse::Clean, Some(false), "fake");
     opts.url = Some(url);
     // The operator's word never overrides the server's, and is refused before any completion.
     opts.cache_prompt = Some(true);
@@ -1351,12 +1355,16 @@ fn openai_streams_token_ids_and_refuses_what_the_hash_does_not_name() {
         assert_eq!(r["gen_tokens"], turn.max_tokens);
         assert_eq!(r["cached_tokens"], 0);
         assert_eq!(r["http_chunks"], turn.max_tokens);
-        // t_first is the first event, empty text and all, 100 ms before the rest.
-        let (e2e, ttft) = (
-            r["e2e_ms"].as_f64().unwrap(),
-            r["ttft_ms"].as_f64().unwrap(),
+        // t_first is the first event with text, after the empty first event and the 100 ms
+        // before the rest (LARCH_BENCH_TTFT_TEXT=0 would time the empty event).
+        let ttft = r["ttft_ms"].as_f64().unwrap();
+        assert!(ttft >= 90.0, "{r}");
+        // The empty first event itself is kept, on time: 100 ms before the text.
+        let (first, event) = (
+            r["t_first_ms"].as_f64().unwrap(),
+            r["t_first_event_ms"].as_f64().unwrap(),
         );
-        assert!(e2e - ttft >= 60.0, "{r}");
+        assert!(first - event >= 60.0, "{r}");
     }
 
     for (sse, why) in [
@@ -1369,7 +1377,7 @@ fn openai_streams_token_ids_and_refuses_what_the_hash_does_not_name() {
         (Sse::NoUsage, "without usage"),
         (Sse::NoDone, "[DONE]"),
     ] {
-        let (url, server) = fake_openai(7, sse, Some(false));
+        let (url, server) = fake_openai(7, sse, Some(false), "fake");
         opts.url = Some(url);
         assert!(run(&opts).is_err(), "{why}");
         server.join().unwrap();
@@ -1384,7 +1392,7 @@ fn openai_streams_token_ids_and_refuses_what_the_hash_does_not_name() {
     }
 
     // A server that caches prefixes keeps them from one run to the next: one run per start.
-    let (url, server) = fake_openai(7, Sse::Cached, Some(true));
+    let (url, server) = fake_openai(7, Sse::Cached, Some(true), "fake");
     opts.url = Some(url);
     opts.concurrency = vec![1, 2];
     let err = run(&opts).unwrap_err();
@@ -1397,7 +1405,7 @@ fn openai_streams_token_ids_and_refuses_what_the_hash_does_not_name() {
     assert!(requests(&v).iter().all(|r| r["cached_tokens"] == 3), "{v}");
 
     // Where /metrics does not say, nothing runs until the operator states the cache.
-    let (url, server) = fake_openai(7, Sse::NoCachedCount, None);
+    let (url, server) = fake_openai(7, Sse::NoCachedCount, None, "fake");
     opts.url = Some(url);
     let err = run(&opts).unwrap_err();
     assert!(err.contains("--cache-prompt"), "{err}");
@@ -1411,6 +1419,25 @@ fn openai_streams_token_ids_and_refuses_what_the_hash_does_not_name() {
         requests(&v).iter().all(|r| r["cached_tokens"].is_null()),
         "{v}"
     );
+
+    // `larch serve` has no /metrics, and its /v1/models owner says it keeps prompt prefixes, so
+    // the documented command runs against it as it stands, one run per start.
+    let (url, server) = fake_openai(7, Sse::Cached, None, "larch");
+    opts.url = Some(url);
+    // Told it keeps none, nothing runs: every turn would fail on the prefix it shares.
+    opts.cache_prompt = Some(false);
+    let err = run(&opts).unwrap_err();
+    assert!(err.contains("larch serve keeps prompt prefixes"), "{err}");
+    opts.cache_prompt = None;
+    opts.concurrency = vec![1, 2];
+    let err = run(&opts).unwrap_err();
+    assert!(err.contains("prefix cache"), "{err}");
+    opts.concurrency = vec![1];
+    run(&opts).unwrap();
+    server.join().unwrap();
+    let v = result(&opts);
+    assert_eq!(v["cache_prompt"], true);
+    assert_eq!(v["server"]["owned_by"], "larch");
 }
 
 #[test]

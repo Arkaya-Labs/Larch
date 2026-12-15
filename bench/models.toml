@@ -175,3 +175,15 @@ sha256 = "e36621e05ecf7f35b40ed0b774fed9a0875f7862956842c3b3cb22fe2899b713"
 size = 29715747104
 use = []
 revision = "beca70cfdea28322e3ed11e224848936fb0ccfc6"
+# q36: the speed model of the 24 GB Mac benches and the Splash comparisons (Qwen3.6 35B A3B at Q3_K_M: 30 GDN
+# and 10 attention layers). sha256 is the Hugging Face file's, checked against the bytes on the M5 on 12 Dec 2026.
+# Its drafter in those runs is not on the Hub: a DFlash2 checkpoint (no mask embedding) converted to 360,034,432
+# bytes, sha256 4331280e88dba8fbaaf66f029676700c01c651918a021f971f94b345d200a2eb, with the tensor types
+# scripts/dflash_convert.py --quant q4_k writes (56 Q4_K, 2 Q8_0, 38 f32). The converter's default Q8_0 file is
+# about twice the bytes, and on 24 GB serve then plans no draft seat beside its 32,768-token placement context.
+[q36]
+repo = "bartowski/Qwen_Qwen3.6-35B-A3B-GGUF"
+file = "Qwen_Qwen3.6-35B-A3B-Q3_K_M.gguf"
+sha256 = "17350b1355d32397cffe7d4b446fd9361dbb01aa26bbf41fc950aa595033794f"
+size = 17117951616
+use = []

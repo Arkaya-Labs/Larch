@@ -27,7 +27,7 @@ pub mod vision;
 
 pub use chat::{ChatTemplate, Message, ToolCall, ToolMessage};
 pub use config::{Arch, ModelConfig, MoeCfg, RopeCfg};
-pub use dflash::{Ask, DflashDrafter, DraftCache, DraftShape, DraftTree, Proposal};
+pub use dflash::{Ask, DflashDrafter, DraftCache, DraftContext, DraftShape, DraftTree, Proposal};
 pub use experts::Histogram;
 pub use fake::FakeModel;
 pub use inkling::{Inkling, InklingCfg};
@@ -35,10 +35,10 @@ pub use tokcheck::{TokcheckError, tokcheck};
 pub use tokenizer::{Detokenizer, INKLING_TAGS, Tokenizer};
 pub use transformer::{
     ExpertPlan, MMVQ_MAX_ROWS, MTP_GUESSES, MtpCache, MtpDrafter, PREFILL_STREAM_ROWS, PageStats,
-    Placement, QsaPages, RouteCase, StoreStats, Transformer,
+    Placement, QsaPages, RouteCase, StoreStats, Transformer, checks_fold,
 };
 
-use larch_kernels::{Backend, DType, KError, KvPool, Stream, Tensor};
+use larch_kernels::{Backend, Buffer, DType, KError, KvPool, Stream, Tensor};
 
 /// Whether a check step on `backend` computes every row bit-identically to a one-row decode
 /// ([`StepBatch::check`]), so a guessing load's output is its output without guesses. Off on Metal,
@@ -53,6 +53,21 @@ pub fn exact_checks(backend: Backend) -> bool {
     larch_kernels::routes()
         .exact_checks
         .unwrap_or(backend != Backend::Metal)
+}
+
+/// Whether a check step's rows on `backend` attend at decode's split count
+/// ([`StepBatch::attn_splits`]), so a guessing load must hold that count while checks can run:
+/// with [`exact_checks`], or with `LARCH_CHECK_SPAN=0`, a measuring switch that keeps decode's
+/// splits without them. Otherwise a check's rows attend as spans at splits 0, where a backend may
+/// read a span's K and V once for all its rows (Metal's vv_attn_span).
+pub fn checks_take_decode_splits(backend: Backend) -> bool {
+    exact_checks(backend) || !check_spans_shared()
+}
+
+/// `LARCH_CHECK_SPAN` unset or not `0`: checks without [`exact_checks`] attend as spans.
+fn check_spans_shared() -> bool {
+    static SHARED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SHARED.get_or_init(|| !std::env::var("LARCH_CHECK_SPAN").is_ok_and(|v| v == "0"))
 }
 
 /// One step's inputs, built by the executor; every tensor is i32 on the model's device. Rows are the
@@ -94,6 +109,13 @@ pub struct StepBatch<'a> {
     /// tree is at most 32 rows, and a recurrent model takes one only as a tree check
     /// ([`Model::begin_tree_check`]).
     pub tree_mask: Option<Tensor<'a>>,
+    /// A check step ([`StepBatch::check`]) that also feeds prompts: its last `prompt_chunks` prefill
+    /// chunks, its last `prompt_rows` rows, are prompt chunks after its check chunks. They attend and
+    /// recur as a prompt step's chunks do, while every other op runs once over all the step's rows, so
+    /// a prompt's chunk and the running chats' checks share one read of the weights. Only a model with
+    /// [`Model::mixed_checks`] takes one (else `Unsupported`); 0 and 0 for every other step.
+    pub prompt_chunks: u32,
+    pub prompt_rows: u32,
 }
 
 /// The recurrent layers' view of one step (Qwen 3.5's Gated DeltaNet), whose state lives in slots
@@ -328,6 +350,20 @@ pub trait Model: Send {
         Err(KError::Unsupported)
     }
 
+    /// Whether [`Model::snapshot_row`] takes snapshots inside a step.
+    fn row_snapshots(&self) -> bool {
+        false
+    }
+
+    /// Before the next forward pass: the sequence on recurrent-state `slot` also leaves its state
+    /// as of row `row` of its chunk (0-based) in `into`, a slot outside that step, as a
+    /// [`Model::copy_state`] before a step starting after that row would. Not in a step with a
+    /// check, nor a captured one (that forward fails with `InvalidArg`). A model without
+    /// [`Model::row_snapshots`] refuses with `Unsupported`.
+    fn snapshot_row(&mut self, _slot: u32, _row: u32, _into: u32) -> Result<(), KError> {
+        Err(KError::Unsupported)
+    }
+
     /// Copies slot `from` into slot `to`: `to` then runs on from where `from` stands.
     fn copy_state(&mut self, _s: &Stream, _from: u32, _to: u32) -> Result<(), KError> {
         Err(KError::Unsupported)
@@ -341,6 +377,17 @@ pub trait Model: Send {
     /// Writes `slot`'s state into `out` ([`Model::state_size`] bytes, else `InvalidArg`), for a
     /// reload to write back with [`Model::load_state`].
     fn save_state(&self, _s: &Stream, _slot: u32, _out: &mut [u8]) -> Result<(), KError> {
+        Err(KError::Unsupported)
+    }
+
+    /// [`Model::save_state`] without its wait: queues copies of `slot`'s state into bytes
+    /// `0..state_size` of `into`, link memory ([`Buffer::alloc_link`]), in stream order, and
+    /// returns. The bytes are there once the work queued so far is done, for the caller to read on
+    /// the link's host side; work queued after the copies may change the slot meanwhile.
+    /// `Unsupported` where the model or the backend copies no state on the device (the caller
+    /// saves it with [`Model::save_state`]); `InvalidArg` as [`Model::save_state`]'s, or for
+    /// `into` short of [`Model::state_size`] bytes.
+    fn queue_state(&self, _s: &Stream, _slot: u32, _into: &Buffer) -> Result<(), KError> {
         Err(KError::Unsupported)
     }
 
@@ -414,6 +461,12 @@ pub trait Model: Send {
         false
     }
 
+    /// Whether a check step may also feed prompt chunks after its checks
+    /// ([`StepBatch::prompt_chunks`]); false for a model that refuses them.
+    fn mixed_checks(&self) -> bool {
+        false
+    }
+
     /// [`Model::begin_check`] of a draft tree of `parents.len()` rows: row t follows row
     /// `parents[t]` (-1 for row 0, else an earlier row) in place of row t - 1. A model without
     /// [`Model::tree_checks`] takes a chain (parents t - 1) as `begin_check`, else `Unsupported`.
@@ -435,6 +488,15 @@ pub trait Model: Send {
             true => self.end_check(s, slot, kept),
             false => Err(KError::InvalidArg),
         }
+    }
+
+    /// After a step's last [`Model::end_check`] or [`Model::end_tree_check`]: runs any state work
+    /// they queued (a hybrid's batched replays, `LARCH_GDN_BATCH_REPLAY=1`), so none waits for a
+    /// step that is captured, which cannot run it. Every call that reads or writes state settles
+    /// first anyway; nothing for a model that queues none. A hybrid's late folds
+    /// (unless `LARCH_LATE_FOLD=0`, on backends without captures) stay queued for its next step.
+    fn settle_checks(&mut self, _s: &Stream) -> Result<(), KError> {
+        Ok(())
     }
 
     /// Before a graph replay of a guessing load, with the step's slots and rows per sequence: routes

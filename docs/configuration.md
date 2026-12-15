@@ -81,6 +81,7 @@ experiments and benchmarks. Leave them at their defaults.
 | `LARCH_PREFIX_CACHE_BLOCKS` | `larch-agent` | Blocks of 16 tokens kept for the prefix cache. `0` turns it off |
 | `LARCH_FIT_DIAGNOSTICS` | Engine | Set to `1` to print how the model was fitted into GPU memory |
 | `LARCH_KV_SPILL_BYTES` | App, `larch serve`, larch-agent's chat commands | Most bytes of chats' KV cache moved to disk (the data folder's `spill` folder) when GPU memory is short. Default: a quarter of that disk's free space past 10 GiB, at most 32 GiB. `0`, or a value that is not a number, turns it off |
+| `LARCH_KV_DTYPE` | Engine | KV cache pages: `f16`, or `q8_0` (8 bits a value, about 1.9x the tokens in the same memory). Default `f16`, except the app and `larch serve` on a Mac, which use `q8_0`. Backends and models without `q8_0` pages (CUDA, HIP, Qwen 4) use `f16` |
 | `XDG_DATA_HOME` | Linux | Moves the data directory |
 
 Build-time variables (`LARCH_BACKEND`, `LARCH_CUDA_ARCH` and others) are in
