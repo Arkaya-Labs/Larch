@@ -140,7 +140,7 @@ struct kernels {
       qsa_select, qsa_split, qsa_located;
   // Inkling 2's entries (inkling.metal)
   id<MTLComputePipelineState> short_conv, short_conv_rows, short_conv_state, clip_norm, depth_mix, depth_mix_reg, loop_gate, situ_mul, moe_route_sigmoid, attn_rel,
-      attn_rel3, attn_rel_reduce, softcap;
+      attn_rel3, attn_rel_q8, attn_rel3_q8, attn_rel_reduce, softcap;
   id<MTLComputePipelineState> attn_full_sg[2], attn_full_nax;  // head_dim 64 and 72; NAX 64, nil without the tensor API
   // Paged prefill attention on NAX fragments, head_dim exactly 64, 128 and 256 (attn_full_nax.metal); nil without
   // macOS 26.2 and the tensor API, or with LARCH_METAL_ATTN_NAX=0
@@ -1017,6 +1017,8 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
     k.moe_route_sigmoid = pipe("vv_moe_route_sigmoid", 32);
     k.attn_rel = pipe("vv_attn_rel", 32);
     k.attn_rel3 = pipe("vv_attn_rel3", 32);
+    k.attn_rel_q8 = pipe("vv_attn_rel_q8", 32);
+    k.attn_rel3_q8 = pipe("vv_attn_rel3_q8", 32);
     k.attn_rel_reduce = pipe("vv_attn_rel_reduce", 32);
     k.attn_in = pipe("vv_attn_in", 256);
     k.moe_down_tail = pipe("vv_moe_down_tail", 256);  // each
@@ -4963,8 +4965,9 @@ larch_status attn_rel(larch_stream* vs, const larch_tensor* q, const larch_kv_po
     const view mv = c.mask, rq = c.rel_q, rw = c.rel_w, sk = c.sinks;
     writable(a.out);
     if (pool->head_dim > ATTN_MAX_HEAD_DIM) throw unsupported("head_dim > 256");
-    // vv_attn_rel and vv_attn_rel3 read K and V as f16; the CPU reads every pool dtype.
-    if (pool->dtype != LARCH_F16) throw unsupported("pages other than f16");
+    // vv_attn_rel and vv_attn_rel3 read f16 pages, their _q8 forms q8_0 ones; the CPU also reads fp8_e4m3.
+    if (pool->dtype != LARCH_F16 && pool->dtype != LARCH_Q8_0) throw unsupported("pages other than f16 or q8_0");
+    const bool q8 = pool->dtype == LARCH_Q8_0;
     if (rw.cols > ATTN_REL_MAX_NREL)
       throw unsupported("more than " + std::to_string(ATTN_REL_MAX_NREL) + " relative dims");
     if (!a.q.rows) return;
@@ -4988,7 +4991,8 @@ larch_status attn_rel(larch_stream* vs, const larch_tensor* q, const larch_kv_po
                              q_lens_i32 ? 0u : 1u};
     // Three q heads a kv head (inkling2's): vv_attn_rel3 reads each K and V row once for the three.
     const bool three = a.q.shape[1] == 3 * int64_t(pool->n_kv_heads);
-    groups(stream, three ? ks(vs).attn_rel3 : ks(vs).attn_rel,
+    groups(stream,
+           three ? (q8 ? ks(vs).attn_rel3_q8 : ks(vs).attn_rel3) : (q8 ? ks(vs).attn_rel_q8 : ks(vs).attn_rel),
            {input(a.q), input(a.k), input(a.v), input(a.table), input(a.lens), input_or(a.start, at(a.lens)),
             input_or(mv, at(a.lens)), input(rq), input(rw), input(sk), {stream->attn_scratch, 0}},
            args, cpu::mul(three ? int64_t(pool->n_kv_heads) : a.q.shape[1], int64_t(split_count)), 32, a.q.rows);

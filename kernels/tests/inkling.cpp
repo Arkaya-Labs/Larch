@@ -82,6 +82,30 @@ static float half(const uint8_t* p) {
   const float v = e ? std::ldexp(float(m + 1024), e - 25) : std::ldexp(float(m), -24);  // finite halves only
   return h & 0x8000 ? -v : v;
 }
+static uint16_t to_half(float f) {  // round to nearest even, finite inputs in range (tests/qwen4.cpp's)
+  uint32_t x;
+  std::memcpy(&x, &f, 4);
+  const uint32_t ax = x & 0x7fffffff, sign = (x >> 16) & 0x8000;
+  if (ax < 0x38800000) {
+    float a;
+    std::memcpy(&a, &ax, 4);
+    return uint16_t(sign | uint32_t(std::nearbyint(a * 0x1p24f)));
+  }
+  return uint16_t(sign | ((ax + 0xfff + ((ax >> 13) & 1) - 0x38000000) >> 13));
+}
+// q8_0 pages (larch.h larch_kv_pool) as the f16 pages of the values attention reads: each int8 times its block's
+// f16 scale, rounded to f16.
+static bytes decoded(const bytes& q8) {
+  bytes f(q8.size() / 34 * 64);
+  for (size_t b = 0; b < q8.size() / 34; ++b) {
+    const float d = half(&q8[b * 34]);
+    for (size_t i = 0; i < 32; ++i) {
+      const uint16_t h = to_half(float(int8_t(q8[b * 34 + 2 + i])) * d);
+      std::memcpy(&f[(b * 32 + i) * 2], &h, 2);
+    }
+  }
+  return f;
+}
 // A tensor's values as floats, f16 or f32.
 static std::vector<float> values(const larch_tensor& t) {
   const size_t n = elems(t), w = t.dtype == LARCH_F16 ? 2 : 4;
@@ -335,21 +359,30 @@ static void route() {
 }
 
 // attn_rel: one sequence of 10 positions over scattered blocks, 2 q heads over 1 kv head; a span of rows 6 to 9,
-// whole and windowed, against the definition, then each row alone as its own span, bit for bit.
-static void attention(uint32_t window) {
-  constexpr int64_t BT = 4, NB = 8, HD = 8, H = 2, NREL = 4, EXT = 5, LEN = 10, P0 = 6, ROWS = LEN - P0;
+// whole and windowed, against the definition, then each row alone as its own span, bit for bit. Pages of kv: f16
+// (head_dim 8), or q8_0 (head_dim 32, one block a slot), whose definition reads the values the pages decode to.
+static void attention(uint32_t window, larch_dtype kv) {
+  constexpr int64_t BT = 4, NB = 8, H = 2, NREL = 4, EXT = 5, LEN = 10, P0 = 6, ROWS = LEN - P0;
+  const int64_t HD = kv == LARCH_Q8_0 ? 32 : 8, row_bytes = kv == LARCH_Q8_0 ? HD / 32 * 34 : HD * 2;
   constexpr float SCALE = 0.35f;
   const std::vector<int32_t> table = {3, 1, 0, 2};
-  const bytes k = halves(LEN * HD, g), v = halves(LEN * HD, g), q = halves(ROWS * H * HD, g);
+  const bytes k = halves(size_t(LEN * HD), g), v = halves(size_t(LEN * HD), g), q = halves(size_t(ROWS * H * HD), g);
   const std::vector<float> rq = uniform(ROWS * H * NREL, -1, 1), rw = uniform(EXT * NREL, -1, 1),
                            sink = uniform(ROWS * H, -1, 1);
-  larch_kv_pool pool = {buffer(nullptr, NB * BT * HD * 2), buffer(nullptr, NB * BT * HD * 2), uint32_t(NB), uint32_t(BT),
-                        1, 1, uint32_t(HD), LARCH_F16, 0};
+  larch_kv_pool pool = {buffer(nullptr, size_t(NB * BT * row_bytes)), buffer(nullptr, size_t(NB * BT * row_bytes)),
+                        uint32_t(NB), uint32_t(BT), 1, 1, uint32_t(HD), kv, 0};
   std::vector<int32_t> slots(LEN);
   for (int64_t p = 0; p < LEN; ++p) slots[size_t(p)] = int32_t(table[size_t(p / BT)] * BT + p % BT);
   const larch_tensor kt = tensor(LARCH_F16, {LEN, 1, HD}, k.data(), k.size()),
                      vt = tensor(LARCH_F16, {LEN, 1, HD}, v.data(), v.size()), st_ = i32({LEN}, slots);
   OK(larch_kv_write(st, &kt, &vt, &st_, &pool));
+  // Position pp's value d of K or V as attention reads it: as written (f16), or decoded from the pool (q8_0).
+  const bytes kd = kv == LARCH_Q8_0 ? decoded(fetch(pool.k, size_t(NB * BT * row_bytes))) : bytes(),
+              vd = kv == LARCH_Q8_0 ? decoded(fetch(pool.v, size_t(NB * BT * row_bytes))) : bytes();
+  const auto value = [&](const bytes& written, const bytes& dec, int64_t pp, int64_t d) {
+    return kv == LARCH_Q8_0 ? half(&dec[size_t((slots[size_t(pp)] * HD + d) * 2)])
+                            : half(&written[size_t((pp * HD + d) * 2)]);
+  };
   const larch_tensor qt = tensor(LARCH_F16, {ROWS, H, HD}, q.data(), q.size()), bt = i32({1, 4}, table),
                      start = i32({1}, {int32_t(P0)}), lens = i32({1}, {int32_t(ROWS)}), rqt = f32({ROWS, H, NREL}, rq),
                      rwt = f32({EXT, NREL}, rw), skt = f32({ROWS, H}, sink), ot = out(LARCH_F16, {ROWS, H, HD});
@@ -362,7 +395,7 @@ static void attention(uint32_t window) {
       std::vector<double> l;
       for (int64_t pp = window ? std::max<int64_t>(0, p - window + 1) : 0; pp <= p; ++pp) {
         double dot = 0, b = 0;
-        for (int64_t d = 0; d < HD; ++d) dot += double(half(&q[size_t(((j * H + h) * HD + d) * 2)])) * half(&k[size_t((pp * HD + d) * 2)]);
+        for (int64_t d = 0; d < HD; ++d) dot += double(half(&q[size_t(((j * H + h) * HD + d) * 2)])) * value(k, kd, pp, d);
         if (p - pp < EXT)
           for (int64_t i = 0; i < NREL; ++i) b += double(rq[size_t((j * H + h) * NREL + i)]) * rw[size_t((p - pp) * NREL + i)];
         l.push_back(SCALE * dot + (b - sink[size_t(j * H + h)]));
@@ -373,7 +406,7 @@ static void attention(uint32_t window) {
       for (int64_t d = 0; d < HD; ++d) {
         double want = 0;
         const int64_t first = window ? std::max<int64_t>(0, p - window + 1) : 0;
-        for (size_t i = 0; i < l.size(); ++i) want += l[i] / total * half(&v[size_t(((first + int64_t(i)) * HD + d) * 2)]);
+        for (size_t i = 0; i < l.size(); ++i) want += l[i] / total * value(v, vd, first + int64_t(i), d);
         CHECK(near(o[size_t((j * H + h) * HD + d)], want, 2e-3));
       }
     }
@@ -466,8 +499,10 @@ static void all() {
   situ(false);
   situ(true);
   route();
-  attention(0);
-  attention(3);
+  for (larch_dtype kv : {LARCH_F16, LARCH_Q8_0}) {
+    attention(0, kv);
+    attention(3, kv);
+  }
   mask_above_diagonal();
   cap();
 }

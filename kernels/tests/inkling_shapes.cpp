@@ -78,6 +78,17 @@ static bytes fetch(int i, const larch_buffer* b, size_t n) {
   OK(larch_stream_sync(sides[i].st));
   return v;
 }
+static uint16_t to_half(float f) {  // round to nearest even, finite inputs in range (tests/qwen4.cpp's)
+  uint32_t x;
+  std::memcpy(&x, &f, 4);
+  const uint32_t ax = x & 0x7fffffff, sign = (x >> 16) & 0x8000;
+  if (ax < 0x38800000) {
+    float a;
+    std::memcpy(&a, &ax, 4);
+    return uint16_t(sign | uint32_t(std::nearbyint(a * 0x1p24f)));
+  }
+  return uint16_t(sign | ((ax + 0xfff + ((ax >> 13) & 1) - 0x38000000) >> 13));
+}
 static float half_at(const uint8_t* p) {
   uint16_t h;
   std::memcpy(&h, p, 2);
@@ -318,11 +329,28 @@ static void route() {
   near_ref("moe_route_sigmoid weights", w, 1e-6);
 }
 
+// q8_0 pages (larch.h larch_kv_pool) as the f16 pages of their values: each int8 times its block's f16 scale,
+// rounded to f16.
+static bytes decoded(const bytes& q8) {
+  bytes f(q8.size() / 34 * 64);
+  for (size_t b = 0; b < q8.size() / 34; ++b) {
+    const float d = half_at(&q8[b * 34]);
+    for (size_t i = 0; i < 32; ++i) {
+      const uint16_t h = to_half(float(int8_t(q8[b * 34 + 2 + i])) * d);
+      std::memcpy(&f[(b * 32 + i) * 2], &h, 2);
+    }
+  }
+  return f;
+}
+
 // attn_rel over a pool of 16-token blocks, 8 kv heads of 128: a decode row at position 1,500, a 20-row prefill
 // span at 30 to 49, and a 4-row draft tree at 900 (rows 1 and 2 children of row 0, row 3 of row 2), on a window
-// layer (window and extent 1,024) and a full layer (no window, extent 1,024), at automatic and 64 splits.
-static void attention(uint32_t window, uint32_t splits, bool tree) {
+// layer (window and extent 1,024) and a full layer (no window, extent 1,024), at automatic and 64 splits; pages
+// of kv (f16 or q8_0). Over q8_0 pages GPU 0's output must also be its output over f16 pages holding the decoded
+// values, bit for bit.
+static void attention(uint32_t window, uint32_t splits, bool tree, larch_dtype kv) {
   constexpr int64_t BT = 16, KVH = 8, H = 24, HD = 128, NREL = 32, EXT = 1024, MAXB = 96, SEQS = 3, NB = SEQS * MAXB;
+  const int64_t row_bytes = kv == LARCH_Q8_0 ? KVH * HD / 32 * 34 : KVH * HD * 2;
   const std::vector<int32_t> start = {1500, 30, 900}, lens = {1, 20, 4};
   const int64_t rows = 25;
   std::vector<int32_t> table(SEQS * MAXB);
@@ -339,11 +367,11 @@ static void attention(uint32_t window, uint32_t splits, bool tree) {
   larch_kv_pool pool[2];
   for (int i = 0; i < 2; ++i) {
     larch_buffer *k = nullptr, *v = nullptr;
-    OK(larch_buffer_alloc(sides[i].dev, NB * BT * KVH * HD * 2, &k));
-    OK(larch_buffer_alloc(sides[i].dev, NB * BT * KVH * HD * 2, &v));
+    OK(larch_buffer_alloc(sides[i].dev, size_t(NB * BT * row_bytes), &k));
+    OK(larch_buffer_alloc(sides[i].dev, size_t(NB * BT * row_bytes), &v));
     sides[i].owned.push_back(k);
     sides[i].owned.push_back(v);
-    pool[i] = {k, v, uint32_t(NB), uint32_t(BT), 1, uint32_t(KVH), uint32_t(HD), LARCH_F16, 0};
+    pool[i] = {k, v, uint32_t(NB), uint32_t(BT), 1, uint32_t(KVH), uint32_t(HD), kv, 0};
     OK(larch_kv_write(sides[i].st, &kt.t[i], &vt.t[i], &st.t[i], &pool[i]));
   }
   std::vector<int32_t> mask(rows, 0);
@@ -366,9 +394,28 @@ static void attention(uint32_t window, uint32_t splits, bool tree) {
                               &rq.t[i], &rw.t[i], &sk.t[i], window, splits, 1 / std::sqrt(128.0f), &ot.t[i]);
       }))
     return;
-  const std::string what = std::string("attn_rel") + (window ? " window" : " full") + (tree ? " mask" : "") +
-                           (splits ? " 64 splits" : "");
+  const std::string what = std::string("attn_rel") + (kv == LARCH_Q8_0 ? " q8_0" : "") +
+                           (window ? " window" : " full") + (tree ? " mask" : "") + (splits ? " 64 splits" : "");
   near_ref(what.c_str(), ot, 2e-3);
+  if (kv == LARCH_Q8_0) {
+    const size_t n_pages = size_t(NB * BT * row_bytes);
+    const bytes k16 = decoded(fetch(1, pool[1].k, n_pages)), v16 = decoded(fetch(1, pool[1].v, n_pages));
+    larch_buffer *k = nullptr, *v = nullptr;
+    OK(larch_buffer_alloc(sides[1].dev, k16.size(), &k));
+    OK(larch_buffer_alloc(sides[1].dev, v16.size(), &v));
+    sides[1].owned.push_back(k);
+    sides[1].owned.push_back(v);
+    OK(larch_upload(sides[1].st, k, 0, k16.data(), k16.size()));
+    OK(larch_upload(sides[1].st, v, 0, v16.data(), v16.size()));
+    const larch_kv_pool p16 = {k, v, uint32_t(NB), uint32_t(BT), 1, uint32_t(KVH), uint32_t(HD), LARCH_F16, 0};
+    const pair o16 = out(LARCH_F16, {rows, H, HD});
+    OK(larch_attn_rel(sides[1].st, &q.t[1], &p16, &bt.t[1], &sp.t[1], &lp.t[1], tree ? &mp.t[1] : nullptr, &rq.t[1],
+                      &rw.t[1], &sk.t[1], window, splits, 1 / std::sqrt(128.0f), &o16.t[1]));
+    const size_t n_out = size_t(rows * H * HD * 2);
+    const bool eq = fetch(1, ot.t[1].buf, n_out) == fetch(1, o16.t[1].buf, n_out);
+    std::printf("%-28s %s\n", (what + " = f16 of decoded").c_str(), eq ? "bit for bit" : "DIFFERS");
+    CHECK(eq);
+  }
   if (tree) return;
   // larch.h's decode form (q_lens NULL): each sequence's last row as a decode row of seq_len start + len, then a
   // padding row (seq_len 0). Each must be its span row's bytes on GPU 0, and the padding row zeros.
@@ -522,8 +569,10 @@ int main() {
   situ_mul();
   route();
   for (uint32_t window : {1024u, 0u})
-    for (uint32_t splits : {0u, 64u}) attention(window, splits, false);
-  attention(1024, 0, true);
+    for (uint32_t splits : {0u, 64u}) attention(window, splits, false, LARCH_F16);
+  attention(1024, 0, true, LARCH_F16);
+  for (uint32_t window : {1024u, 0u}) attention(window, 0, false, LARCH_Q8_0);
+  attention(1024, 0, true, LARCH_Q8_0);
   softcap();
   f32_ops();
   nvfp4();
