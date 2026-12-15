@@ -829,11 +829,14 @@ impl App {
         if self.inner.has(repo, &remote) {
             return Err(format!("{file} is already downloaded."));
         }
-        // A download left part-way in the library (the installer's first model, stopped by a
-        // dropped connection or sleep) resumes there, not from nothing in the cache.
-        let begun = remote
-            .files()
-            .any(|p| larch_fetch::part_path(&dir.join(p.name())).exists());
+        // A single file left part-way in the library (the installer's first model, stopped by a
+        // dropped connection or sleep) resumes there, not from nothing in the cache. Its bytes are
+        // safe to keep whatever revision wrote them: the resume sends If-Range with the validator
+        // they came with, and the whole is checked against this listing's hash. A split model is
+        // not: its finished parts could be another revision's.
+        let begun = remote.parts.len() == 1
+            && fs::symlink_metadata(larch_fetch::part_path(&dir.join(remote.parts[0].name())))
+                .is_ok_and(|m| m.is_file());
         let cache = (self.inner.hf_cache())
             .filter(|_| library.is_none() && !begun && remote.files().all(Part::caches));
         let plan = match cache.map(|c| writable(&c).map(|()| c.clone()).map_err(|e| (c, e))) {
@@ -1082,11 +1085,22 @@ impl Inner {
                 if stop.load(Ordering::Relaxed) {
                     return Err(Stop::Cancelled);
                 }
+                let hash =
+                    larch_fetch::sha256_file(&dest).map_err(|e| Stop::Failed(e.to_string()))?;
+                // A part of the right size is not this listing's until its hash says so.
+                if p.sha256
+                    .as_deref()
+                    .is_some_and(|h| !h.eq_ignore_ascii_case(&hash))
+                {
+                    return Err(Stop::Failed(format!(
+                        "{} is already in {} but does not match {repo} on Hugging Face. Delete it \
+                         and try again.",
+                        p.name(),
+                        dest.parent().unwrap_or(&dest).display()
+                    )));
+                }
                 progress.received += p.size;
-                (
-                    larch_fetch::sha256_file(&dest).map_err(|e| Stop::Failed(e.to_string()))?,
-                    "main".into(),
-                )
+                (hash, "main".into())
             };
             larch_fetch::index_add(
                 &self.data,

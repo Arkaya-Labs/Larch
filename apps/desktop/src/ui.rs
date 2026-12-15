@@ -1646,9 +1646,11 @@ impl Ecl {
                 let note = p.note.map(|n| format!(" {n}")).unwrap_or_default();
                 // With no model loaded, the download has nothing to stand in for: it loads at once,
                 // as Home's first-model card promised, also when other models are on this computer.
-                let first = self.st.model.is_none()
-                    && self.loading.is_none()
-                    && self.st.health != Health::Loading;
+                let first = loads_download(
+                    self.st.health,
+                    self.st.model.as_deref(),
+                    self.loading.is_some(),
+                );
                 if first {
                     if !note.is_empty() {
                         self.say(note.trim_start().to_owned());
@@ -3544,6 +3546,13 @@ pub fn loads(quant: &str) -> bool {
 pub fn listing<'a>(models: &'a [ModelEntry], path: &str) -> Option<&'a ModelEntry> {
     let copy = |m: &ModelEntry| m.faster.as_ref().and_then(|f| f.copy.as_deref()) == Some(path);
     models.iter().find(|m| m.path == path || copy(m))
+}
+
+/// A finished download loads at once only while the engine is confirmed empty: no model, none
+/// loading, and no Ready whose model the refresh after it has yet to name (a load then would
+/// unload the model that just became ready).
+pub fn loads_download(health: Health, model: Option<&str>, loading: bool) -> bool {
+    health == Health::Empty && model.is_none() && !loading
 }
 
 /// The model a launch loads again (path, name, expected ms): the last one loaded, while it is still
@@ -7783,6 +7792,19 @@ mod tests {
             downloaded: false,
             mmproj: None,
         }
+    }
+
+    /// A download loads by itself only into an empty engine: not over a model that is loading, or
+    /// one whose Ready arrived before the refresh that names it.
+    #[test]
+    fn a_download_loads_only_into_an_empty_engine() {
+        assert!(loads_download(Health::Empty, None, false));
+        assert!(!loads_download(Health::Empty, None, true));
+        assert!(!loads_download(Health::Loading, None, false));
+        // Ready for A, then Done for B before the refresh fills in A's path.
+        assert!(!loads_download(Health::Ready, None, false));
+        assert!(!loads_download(Health::Ready, Some("a.gguf"), false));
+        assert!(!loads_download(Health::Failed, None, false));
     }
 
     /// A launch loads the last model again only while it is listed and runs, timed by its last load.

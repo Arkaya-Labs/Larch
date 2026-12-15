@@ -650,22 +650,8 @@ fn a_broken_download_keeps_its_part_and_resumes() {
     let mut cut = file(a.clone());
     cut.cut = Some(1 << 20);
     hub.route("/org/model/resolve/main/model-Q8_0.gguf", cut);
-    let id = app
-        .download_model("org/model", "model-Q8_0.gguf", None)
-        .unwrap();
-    let Event::DownloadFailed(f) = end(&rx, &id) else {
-        panic!("not failed")
-    };
-    assert!(
-        !f.cancelled && f.message.contains("Try again"),
-        "{}",
-        f.message
-    );
-    let part = dir.0.join("models/model-Q8_0.gguf.part");
-    assert_eq!(fs::read(&part).unwrap(), a[..1 << 20]);
-    assert_eq!(app.list_downloads().unwrap()[0].state, "failed");
-
-    // The retry asks for the rest only, and the hash covers the bytes already there.
+    // The body breaks off: the download tries again by itself, asks for the rest only, and the
+    // hash covers the bytes already in the part.
     let id = app
         .download_model("org/model", "model-Q8_0.gguf", None)
         .unwrap();
@@ -677,6 +663,7 @@ fn a_broken_download_keeps_its_part_and_resumes() {
             Some("bytes=1048576-".to_owned())
         ]
     );
+    let part = dir.0.join("models/model-Q8_0.gguf.part");
     assert_eq!(fs::read(dir.0.join("models/model-Q8_0.gguf")).unwrap(), a);
     assert!(!part.exists());
 
@@ -832,6 +819,65 @@ fn a_part_left_in_the_library_resumes_there_not_in_the_cache() {
         [Some("bytes=1048576-".to_owned())]
     );
     assert!(!repo.join("blobs").exists());
+
+    // A `.part` path that is no file, and a split model's `.part`, leave the download in the
+    // cache: a split model's finished parts in the library could be another revision's.
+    let (b, c) = (bytes(1000, 1), bytes(1000, 2));
+    let split = ["m-Q8_0-00001-of-00002.gguf", "m-Q8_0-00002-of-00002.gguf"];
+    hub.tree(
+        "org/other",
+        json!([
+            entry(split[0], &b, Some(sha(&b))),
+            entry(split[1], &c, Some(sha(&c))),
+            entry("d-Q6_K.gguf", &b, Some(sha(&b))),
+        ]),
+        json!([]),
+    );
+    hub.serve("org/other", split[0], file(b.clone()));
+    hub.serve("org/other", split[1], file(c.clone()));
+    hub.serve("org/other", "d-Q6_K.gguf", file(b.clone()));
+    fs::write(library.join(format!("{}.part", split[1])), &c[..10]).unwrap();
+    fs::create_dir(library.join("d-Q6_K.gguf.part")).unwrap();
+    let cache = repo.parent().unwrap().join("models--org--other");
+    for name in [split[0], "d-Q6_K.gguf"] {
+        let id = app.download_model("org/other", name, None).unwrap();
+        let d = done(&rx, &id);
+        assert!(PathBuf::from(&d.path).starts_with(&cache), "{}", d.path);
+    }
+}
+
+/// A part of a split model already in the library at the right size but with other bytes (another
+/// revision's) is not taken as this listing's: the download says so instead of loading a mix.
+#[test]
+fn a_finished_part_with_another_hash_is_refused() {
+    let hub = Hub::start();
+    let (app, rx, dir) = app(&hub);
+    let (b, c) = (bytes(1000, 1), bytes(1000, 2));
+    let split = ["m-Q8_0-00001-of-00002.gguf", "m-Q8_0-00002-of-00002.gguf"];
+    hub.tree(
+        "org/model",
+        json!([
+            entry(split[0], &b, Some(sha(&b))),
+            entry(split[1], &c, Some(sha(&c))),
+        ]),
+        json!([]),
+    );
+    hub.route(
+        &format!("/org/model/resolve/main/{}", split[0]),
+        file(b.clone()),
+    );
+    hub.route(
+        &format!("/org/model/resolve/main/{}", split[1]),
+        file(c.clone()),
+    );
+    let library = dir.0.join("models");
+    fs::create_dir_all(&library).unwrap();
+    fs::write(library.join(split[1]), bytes(1000, 9)).unwrap();
+    let id = app.download_model("org/model", split[0], None).unwrap();
+    let Event::DownloadFailed(f) = end(&rx, &id) else {
+        panic!("not failed")
+    };
+    assert!(f.message.contains("does not match"), "{}", f.message);
 }
 
 /// A model another tool put in the cache is not downloaded again; a blob already there (a download

@@ -652,24 +652,42 @@ pub fn download_parallel(
     mut progress: impl FnMut(u64, u64) -> bool,
 ) -> Result<String, DownloadError> {
     use DownloadError::*;
-    let one = |progress| {
-        download_with(
-            dest,
-            expected,
-            size,
-            |at, etag| request(at, None, etag),
-            progress,
-        )
+    // One stream, resumed from the `.part` file after a failure trying again can mend.
+    let one = |progress: &mut dyn FnMut(u64, u64) -> bool| {
+        let mut tries = 1;
+        loop {
+            let got = download_with(
+                dest,
+                expected,
+                size,
+                |at, etag| request(at, None, etag),
+                &mut *progress,
+            );
+            match got {
+                Err(e) if transient(&e) && tries < TRIES => {
+                    let until = Instant::now() + back_off(tries);
+                    let have = fs::metadata(part_path(dest)).map_or(0, |m| m.len());
+                    while Instant::now() < until {
+                        if !progress(have, 0) {
+                            return Err(Cancelled);
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    tries += 1;
+                }
+                got => return got,
+            }
+        }
     };
     let present = fs::metadata(part_path(dest)).map_or(0, |m| m.len());
-    let left = size.saturating_sub(if present > size { 0 } else { present });
     // Before a byte is fetched: a model's many GB would otherwise fail near the end of a long wait.
     // A disk whose space cannot be read is not refused.
     if let Some(free) = (dest.parent()).and_then(|d| fs2::available_space(d).ok())
-        && free < left
+        && let Some(need) = space_needed(present, size, free)
     {
-        return Err(NoSpace { need: left, free });
+        return Err(NoSpace { need, free });
     }
+    let left = size.saturating_sub(if present > size { 0 } else { present });
     let _awake = Awake::new();
     if left < 2 * PIECE {
         return one(&mut progress);
@@ -680,33 +698,24 @@ pub fn download_parallel(
     }
     // The first piece says whether the server serves ranges and fixes the validator the rest send.
     let stored = read_etag(dest)?;
-    let mut tries = 1;
-    let first = loop {
-        match request(have, Some(have + PIECE - 1), stored.as_deref()).map_err(Http) {
-            Err(e) if transient(&e) && tries < TRIES => {
-                let until = Instant::now() + back_off(tries);
-                while Instant::now() < until {
-                    if !progress(have, 0) {
-                        return Err(Cancelled);
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                tries += 1;
-            }
-            got => break got?,
-        }
-    };
-    if first.status() != 206 {
-        drop((first, file));
-        return one(&mut progress);
-    }
-    let etag = first.header("etag").map(str::to_owned).or(stored);
     let fetched = AtomicU64::new(0);
     let halt = AtomicBool::new(false);
+    // None: the server ignores ranges, and one stream takes the whole file.
+    let first = || {
+        retrying(&halt, || {
+            let r = request(have, Some(have + PIECE - 1), stored.as_deref()).map_err(Http)?;
+            if r.status() != 206 {
+                return Ok(None);
+            }
+            let etag = r.header("etag").map(str::to_owned);
+            let piece = read_piece(r, have, PIECE, size, &halt, &fetched)?;
+            Ok(Some((etag, piece)))
+        })
+    };
     // Read on its own thread so Cancel and progress hold for this piece as for the rest.
     let (tx, rx) = mpsc::channel();
-    let piece = std::thread::scope(|scope| {
-        scope.spawn(|| tx.send(read_piece(first, have, PIECE, size, &halt, &fetched)));
+    let got = std::thread::scope(|scope| {
+        scope.spawn(|| tx.send(first()));
         loop {
             match rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(piece) => break piece,
@@ -722,6 +731,11 @@ pub fn download_parallel(
             }
         }
     })?;
+    let Some((etag, piece)) = got else {
+        drop(file);
+        return one(&mut progress);
+    };
+    let etag = etag.or(stored);
     save_etag(dest, etag.as_deref(), false)?;
     file.write_all(&piece).map_err(Write)?;
     hash.update(&piece);
@@ -894,13 +908,50 @@ fn finish(
     Ok(digest)
 }
 
-/// Tries a range request gets before its failure ends the download: about half a minute of
-/// waiting in all, which outlasts a Wi-Fi reconnect or a busy CDN.
-const TRIES: u32 = 6;
+/// Tries a piece (or a single stream, from where its `.part` file ends) gets before its failure
+/// ends the download. Each try's [`get`] already rides out a blip of a few seconds (4 requests);
+/// these tries, 2, 4 and 8 s apart, a reconnect of up to about half a minute: at most 16 requests.
+const TRIES: u32 = 4;
 
-/// The wait before try `n + 1`: 1, 2, 4, 8, then 16 s.
+/// The wait before try `n + 1`: 2, 4, then 8 s.
 fn back_off(n: u32) -> Duration {
-    Duration::from_secs(1 << (n - 1).min(4))
+    Duration::from_secs(2 << (n - 1).min(2))
+}
+
+/// `attempt`, tried [`TRIES`] times while it fails in a way trying again can mend, waiting
+/// [`back_off`] between tries; Cancel (`halt`) is heard during the wait.
+fn retrying<T>(
+    halt: &AtomicBool,
+    mut attempt: impl FnMut() -> Result<T, DownloadError>,
+) -> Result<T, DownloadError> {
+    let mut tries = 1;
+    loop {
+        match attempt() {
+            Err(e) if transient(&e) && tries < TRIES => {
+                let until = Instant::now() + back_off(tries);
+                while Instant::now() < until {
+                    if halt.load(Ordering::Relaxed) {
+                        return Err(DownloadError::Cancelled);
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                tries += 1;
+            }
+            got => return got,
+        }
+    }
+}
+
+/// The bytes a download of `size` lacks room for in `free`, or None when it fits: what is still to
+/// fetch past a `.part` file of `present` bytes. A `.part` longer than `size` is a stale one the
+/// download truncates first, so its bytes count as free.
+fn space_needed(present: u64, size: u64, free: u64) -> Option<u64> {
+    let (left, free) = if present > size {
+        (size, free.saturating_add(present))
+    } else {
+        (size - present, free)
+    };
+    (free < left).then_some(left)
 }
 
 /// A failure that trying again can mend: the connection broke, never came up or timed out, or
@@ -962,25 +1013,11 @@ fn fetch_piece(
     halt: &AtomicBool,
     fetched: &AtomicU64,
 ) -> Result<Vec<u8>, DownloadError> {
-    let mut tries = 1;
-    loop {
-        let got = request(start, Some(start + len - 1), etag)
+    retrying(halt, || {
+        request(start, Some(start + len - 1), etag)
             .map_err(DownloadError::Http)
-            .and_then(|r| read_piece(r, start, len, size, halt, fetched));
-        match got {
-            Err(e) if transient(&e) && tries < TRIES => {
-                let until = Instant::now() + back_off(tries);
-                while Instant::now() < until {
-                    if halt.load(Ordering::Relaxed) {
-                        return Err(DownloadError::Cancelled);
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                tries += 1;
-            }
-            got => return got,
-        }
-    }
+            .and_then(|r| read_piece(r, start, len, size, halt, fetched))
+    })
 }
 
 /// The body of a 206 for exactly `start..start + len` of a `size`-byte file.
@@ -1137,6 +1174,20 @@ fn update_index(data: &Path, change: impl FnOnce(&mut Vec<IndexEntry>)) -> Resul
 
 #[cfg(test)]
 mod tests {
+    /// A stale `.part` longer than the file is truncated first, so its bytes count as free.
+    #[test]
+    fn space_counts_a_stale_part_as_free() {
+        use super::space_needed;
+        assert_eq!(space_needed(0, 10, 10), None);
+        assert_eq!(space_needed(0, 10, 9), Some(10));
+        assert_eq!(space_needed(4, 10, 6), None);
+        assert_eq!(space_needed(4, 10, 5), Some(6));
+        // A 12-byte stale part on a disk with 2 free: 14 once it is cut, enough for 10.
+        assert_eq!(space_needed(12, 10, 2), None);
+        assert_eq!(space_needed(12, 10, 0), None);
+        assert_eq!(space_needed(12, 10, -2i64 as u64), None, "no overflow");
+    }
+
     use super::*;
 
     /// huggingface_hub's order of variables, `~` expanded, a relative value passed over.

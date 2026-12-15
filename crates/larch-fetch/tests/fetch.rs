@@ -213,12 +213,14 @@ fn a_half_download_resumes_with_if_range_and_verifies_all_bytes() {
             stream.write_all(&served[start..end]).unwrap();
         }
     });
-    assert!(download(&url, None, &dest, &hash, data.len() as u64, |_, _| true).is_err());
-    assert_eq!(fs::read(&dest).unwrap(), b"old installation");
-    assert_eq!(fs::read(part_path(&dest)).unwrap(), data[..data.len() / 2]);
+    // The torn body is tried again at once, from where the `.part` file ends; the destination
+    // stays the old file until the whole is verified.
     let mut resumed = false;
     download(&url, None, &dest, &hash, data.len() as u64, |have, got| {
         resumed |= have == (data.len() / 2) as u64 && got == 0;
+        if !resumed {
+            assert_eq!(fs::read(&dest).unwrap(), b"old installation");
+        }
         true
     })
     .unwrap();
@@ -449,25 +451,34 @@ fn partial_files_never_follow_symlinks_or_modify_hardlinked_user_files() {
     }
 }
 
-/// A busy server (503) or a dropped connection on a range request is tried again after a short
-/// wait, first piece and later pieces alike, instead of ending a model's download.
-#[test]
-fn a_busy_or_dropped_range_is_tried_again() {
+/// How the test server answers the nth request for a range start: what failed before it served.
+#[derive(Clone, Copy, PartialEq)]
+enum Fault {
+    /// 503 Service Unavailable.
+    Busy,
+    /// The connection closes before any header.
+    Dropped,
+    /// A 206 (or a 200 for a single stream) whose body stops half-way.
+    Torn,
+}
+
+/// A server for `data` that answers the requests starting at each offset in `faults` with those
+/// faults first, in order, then serves; and records every range start asked for.
+fn faulty(
+    data: std::sync::Arc<Vec<u8>>,
+    faults: Vec<(usize, Vec<Fault>)>,
+    ranges: bool,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<usize>>>) {
     use std::sync::{Arc, Mutex};
-    let dir = Temp::new();
-    let dest = dir.0.join("model.gguf");
-    // Three 8 MiB pieces.
-    let data: Arc<Vec<u8>> = Arc::new((0..24 << 20).map(|i| (i % 253) as u8).collect());
-    let hash = hex(&Sha256::digest(&*data));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/file", listener.local_addr().unwrap());
-    // The first answer to each of these starts fails once: 503 for 0, a closed connection for 16 MiB.
-    let failed = Arc::new(Mutex::new(Vec::<usize>::new()));
-    let (served, seen) = (data.clone(), failed.clone());
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let faults = Arc::new(Mutex::new(faults));
+    let log = asked.clone();
     thread::spawn(move || {
         for stream in listener.incoming() {
             let mut stream = stream.unwrap();
-            let (served, seen) = (served.clone(), seen.clone());
+            let (served, faults, log) = (data.clone(), faults.clone(), log.clone());
             thread::spawn(move || {
                 let req = request(&stream);
                 let range = req.split("range: bytes=").nth(1).unwrap();
@@ -475,28 +486,100 @@ fn a_busy_or_dropped_range_is_tried_again() {
                 let (a, b) = range.split_once('-').unwrap();
                 let a: usize = a.parse().unwrap();
                 let b: usize = b.parse().map_or(served.len() - 1, |b: usize| b);
-                let first = {
-                    let mut seen = seen.lock().unwrap();
-                    let first = (a == 0 || a == 16 << 20) && !seen.contains(&a);
-                    if first {
-                        seen.push(a);
-                    }
-                    first
+                log.lock().unwrap().push(a);
+                let fault = {
+                    let mut faults = faults.lock().unwrap();
+                    faults
+                        .iter_mut()
+                        .find(|(at, f)| *at == a && !f.is_empty())
+                        .map(|(_, f)| f.remove(0))
                 };
-                match (first, a) {
-                    (true, 0) => write!(stream, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap(),
-                    (true, _) => {}
-                    _ => {
-                        write!(stream, "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {a}-{b}/{}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n", b + 1 - a, served.len()).unwrap();
-                        stream.write_all(&served[a..=b]).unwrap();
+                let (a, head) = match ranges {
+                    true => (
+                        a,
+                        format!(
+                            "206 Partial Content\r\nContent-Range: bytes {a}-{b}/{}\r\nETag: \"v1\"",
+                            served.len()
+                        ),
+                    ),
+                    false => (0, "200 OK".to_owned()),
+                };
+                let body = &served[a..=if ranges { b } else { served.len() - 1 }];
+                match fault {
+                    Some(Fault::Busy) => {
+                        write!(stream, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    }
+                    Some(Fault::Dropped) => {}
+                    torn => {
+                        write!(
+                            stream,
+                            "HTTP/1.1 {head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        )
+                        .unwrap();
+                        let end = if torn.is_some() {
+                            body.len() / 2
+                        } else {
+                            body.len()
+                        };
+                        let _ = stream.write_all(&body[..end]);
                     }
                 }
             });
         }
     });
+    (url, asked)
+}
+
+/// A busy server, a dropped connection and a body torn off half-way are each tried again after a
+/// short wait, on the first piece and on a later one, instead of ending a model's download.
+#[test]
+fn busy_dropped_and_torn_ranges_are_tried_again() {
+    let dir = Temp::new();
+    let dest = dir.0.join("model.gguf");
+    // Three 8 MiB pieces.
+    let data = std::sync::Arc::new((0..24 << 20).map(|i| (i % 253) as u8).collect::<Vec<u8>>());
+    let hash = hex(&Sha256::digest(&*data));
+    let (url, asked) = faulty(
+        data.clone(),
+        vec![
+            (0, vec![Fault::Busy, Fault::Torn]),
+            (16 << 20, vec![Fault::Dropped, Fault::Torn]),
+        ],
+        true,
+    );
     download(&url, None, &dest, &hash, data.len() as u64, |_, _| true).unwrap();
     assert!(fs::read(&dest).unwrap() == *data);
-    assert_eq!(failed.lock().unwrap().len(), 2, "both failures were seen");
+    let asked = asked.lock().unwrap();
+    assert_eq!(asked.iter().filter(|&&a| a == 0).count(), 3, "{asked:?}");
+    assert_eq!(
+        asked.iter().filter(|&&a| a == 16 << 20).count(),
+        3,
+        "{asked:?}"
+    );
+}
+
+/// A download too small for pieces, and one from a server that ignores ranges, take one stream;
+/// a body torn off there resumes from the `.part` file.
+#[test]
+fn a_torn_single_stream_resumes_from_its_part() {
+    for ranges in [true, false] {
+        let dir = Temp::new();
+        let dest = dir.0.join("model.gguf");
+        let size = if ranges { 4 << 20 } else { 24 << 20 };
+        let data = std::sync::Arc::new((0..size).map(|i| (i % 241) as u8).collect::<Vec<u8>>());
+        let hash = hex(&Sha256::digest(&*data));
+        // Without ranges, the first piece's probe takes the first fault unread: one more tears.
+        let torn = vec![Fault::Torn; if ranges { 1 } else { 2 }];
+        let (url, asked) = faulty(data.clone(), vec![(0, torn)], ranges);
+        download(&url, None, &dest, &hash, data.len() as u64, |_, _| true).unwrap();
+        assert!(fs::read(&dest).unwrap() == *data);
+        let asked = asked.lock().unwrap();
+        // With ranges, the second try asks from where the torn body stopped.
+        if ranges {
+            assert_eq!(*asked, [0, size / 2], "{asked:?}");
+        }
+    }
 }
 
 /// A download larger than the disk's free space is refused before a byte is fetched.
