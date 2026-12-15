@@ -2244,9 +2244,12 @@ fn openai_stream(o: &OpenAi, body: &str, r: &mut Req, now: impl Fn() -> f64) -> 
         // UTF-8 sends its first token's event empty).
         if r.t_first_ms.is_none() && (has_text || !on_text) {
             r.t_first_ms = Some(received);
-            if r.cancel {
-                return Ok(false);
-            }
+        }
+        // A request picked to cancel hangs up at its first event, text or not, whatever TTFT
+        // times: it counts in no latency, and a stream with no text event would run to its end.
+        if r.cancel {
+            r.t_first_event_ms = first_event.filter(|&f| Some(f) != r.t_first_ms);
+            return Ok(false);
         }
     }
     bail!("the stream ended before data: [DONE]")

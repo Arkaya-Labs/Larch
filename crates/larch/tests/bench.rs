@@ -1169,6 +1169,8 @@ enum Sse {
     NoCachedCount,
     /// Only the usage event and `[DONE]`: no `choices[0]` event at all.
     NoChoices,
+    /// As `Clean`, but no event carries text (a server holding back every token's bytes).
+    Textless,
 }
 
 /// A fake OpenAI-compatible server: `/v1/models`, `/version` and `/metrics` saying
@@ -1222,10 +1224,11 @@ fn fake_openai(
             let data = |v: Value| format!("data: {v}\n\n");
             let mut first =
                 data(json!({"choices": [{"index": 0, "text": "", "finish_reason": null}]}));
+            let text = if sse == Sse::Textless { "" } else { "x" };
             let mut rest: String = (1..=n)
                 .map(|i| {
                     let finish = (i == n).then_some("length");
-                    data(json!({"choices": [{"index": 0, "text": "x", "finish_reason": finish}]}))
+                    data(json!({"choices": [{"index": 0, "text": text, "finish_reason": finish}]}))
                 })
                 .collect();
             if sse == Sse::NoChoices {
@@ -1291,6 +1294,26 @@ fn fake_openai(
         bodies
     });
     (url, h)
+}
+
+/// A request picked to cancel hangs up at its first event, whatever TTFT times: one whose events
+/// all carry text, and one whose events never do.
+#[test]
+fn openai_cancel_hangs_up_at_the_first_event_text_or_not() {
+    for sse in [Sse::Clean, Sse::Textless] {
+        let dir = Temp::new();
+        let mut opts = ollama(&dir, Workload::Batch);
+        opts.engine = EngineKind::OpenAi;
+        opts.cancel_rate = 1.0;
+        let (url, server) = fake_openai(7, sse, Some(false), "fake");
+        opts.url = Some(url);
+        bench::run_with(&opts, &vocab(), None, &mut Vec::new()).unwrap();
+        server.join().unwrap();
+        let v = result(&opts);
+        assert_eq!(v["summary"]["cancelled"], 6);
+        assert_eq!(v["summary"]["failures"], 0);
+        assert!(requests(&v).iter().all(|r| r["error"] == "Cancelled"));
+    }
 }
 
 #[test]

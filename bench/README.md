@@ -148,9 +148,10 @@ larch bench -m <dir>/<alias>.gguf --engine openai --url http://127.0.0.1:8000 --
   (per request and in the summary) = client e2e - its `total_duration`.
 - **OpenAI-compatible:** each turn is one streamed `/v1/completions` of `{model: the first /v1/models id, prompt: the
   hashed token ids, max_tokens, temperature 0, ignore_eos, stream, stream_options.include_usage}`: token ids, so no
-  server template or tokenizer touches the prompt; `--natural-eos` sends `ignore_eos: false`. `t_first` is the first
-  event carrying `choices[0]`, even with empty
-  text (servers hold back partial UTF-8). A turn fails unless `usage.prompt_tokens` equals the hashed count and, with
+  server template or tokenizer touches the prompt; `--natural-eos` sends `ignore_eos: false`. `t_first` is TTFT's first
+  (the first `choices[0]` event with text; with none, or under `LARCH_BENCH_TTFT_TEXT=0`, the first `choices[0]`
+  event), and a request `--cancel-rate` picks hangs up at its first `choices[0]` event, text or not. A turn fails
+  unless `usage.prompt_tokens` equals the hashed count and, with
   `ignore_eos`, `completion_tokens` equals `max_tokens`; an error event (or llama-server's `error:` line), a non-200
   status, or a stream without usage or `[DONE]` fails it too. `cached_tokens` is
   `prompt_tokens_details.cached_tokens`, null when absent. `cache_prompt` is the server's own: vLLM's `/metrics`
