@@ -104,6 +104,9 @@ pub struct ChatTemplate {
     pub fallback: bool,
     /// `date_string` for templates that print today's date (Llama 3.x), `%d %b %Y`.
     pub date: String,
+    /// The template sets its thinking by `reasoning_effort` and never reads `enable_thinking`
+    /// (Inkling 2: no effort given is 0.9), so thinking off is `reasoning_effort` "none" there.
+    effort: bool,
 }
 
 /// `src` with Hugging Face's `{% generation %}` and `{% endgeneration %}` (the assistant-token mask
@@ -173,6 +176,7 @@ impl ChatTemplate {
         let days = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() / 86_400);
+        let effort = src.contains("reasoning_effort") && !src.contains("enable_thinking");
         Ok(ChatTemplate {
             env,
             bos: text(tok.bos()),
@@ -183,6 +187,7 @@ impl ChatTemplate {
             // ponytail: UTC date; llama.cpp uses local time, so renders differ between local and UTC
             // midnight. Upgrade: take the date from the caller when bench's prompt-hash check trips.
             date: date_string(days as i64),
+            effort,
         })
     }
 
@@ -322,6 +327,13 @@ impl ChatTemplate {
             // llama.cpp's `common_chat_templates_inputs::enable_thinking` defaults to true.
             enable_thinking => thinking.unwrap_or(true),
             date_string => self.date,
+        };
+        // Thinking off on a template that reads only the effort: llama.cpp passes the template no
+        // effort unless a caller's `chat_template_kwargs` names one, so its `enable_thinking`
+        // turns nothing off there; Inkling 2 then thought at 0.9 under a 20-token title grammar.
+        let ctx = match (self.effort, thinking) {
+            (true, Some(false)) => context! { reasoning_effort => "none", ..ctx },
+            _ => ctx,
         };
         // llama.cpp defines `tools` only when there are some.
         let ctx = if tools.is_empty() {
