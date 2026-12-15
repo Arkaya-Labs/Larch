@@ -1133,6 +1133,28 @@ fn inkling2_template_renders_tools_and_calls() {
     );
 }
 
+/// Inkling 2's template never reads `enable_thinking`: it thinks at `reasoning_effort`, 0.9 when
+/// none is given. Thinking off renders effort "none" (level 0) there; on and unset keep its default.
+#[test]
+fn inkling2_thinking_off_is_effort_none() {
+    let (_, tok) = tokenizer(&bpe_vocab("qwen2"));
+    let t = ChatTemplate::new(&data("inkling2.jinja"), &tok).unwrap();
+    let msgs = [ToolMessage {
+        role: "user".into(),
+        content: "Hi".into(),
+        tool_calls: vec![],
+        tool_call_id: String::new(),
+    }];
+    let level = |thinking| {
+        let text = t.render_tools_thinking(&msgs, &[], true, thinking).unwrap();
+        let at = text.find("Thinking effort level: ").unwrap() + 23;
+        text[at..text[at..].find('<').unwrap() + at].to_string()
+    };
+    assert_eq!(level(Some(false)), "0");
+    assert_eq!(level(Some(true)), "0.9");
+    assert_eq!(level(None), "0.9");
+}
+
 /// `tojson`'s `separators` and `sort_keys`, by keyword and by position (after `ensure_ascii` and
 /// `indent`), as llama.cpp's Jinja takes them: keys in byte order, nested objects too.
 #[test]

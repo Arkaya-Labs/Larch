@@ -1,6 +1,7 @@
 //! Synchronous public facade over the merged engine and model tokenizer.
 
 use std::{
+    borrow::Cow,
     collections::HashMap,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     path::{Path, PathBuf},
@@ -433,7 +434,7 @@ impl Runtime {
         if let Some(g) = &p.grammar {
             request.grammar = Some(Constraint {
                 trigger: g.trigger.clone(),
-                compiled: self.compiled(&g.pattern)?,
+                compiled: self.compiled(&self.framed(g))?,
                 replay: Vec::new(),
             });
         }
@@ -449,6 +450,26 @@ impl Runtime {
             _ => None,
         };
         Ok((self.engine.submit(request)?, next))
+    }
+
+    /// `g`'s pattern as the reply holds it. Every Inkling 2 reply is a list of messages, each opened
+    /// by `<|message_model|>`, so an untriggered pattern that opens none itself (a title, a JSON
+    /// answer; not a required call's, which `toolcall::grammar` writes whole) is held as one text
+    /// message, as llama.cpp's response format is (common/parsers/inkling.cpp): otherwise its first
+    /// token can be no header, and the model, made to start mid-message, wrote junk ("解释解释…").
+    /// The stream drops the message's tags (`TextStream::framed`), so the caller reads the pattern's
+    /// text alone. The thinking message llama.cpp allows first is not: an untriggered grammar asks
+    /// for thinking off ([`GenParams::grammar`]).
+    pub(crate) fn framed<'a>(&self, g: &'a Grammar) -> Cow<'a, str> {
+        use crate::toolcall::{Family, escape, family_for};
+        let header = escape("<|message_model|>");
+        let inkling =
+            family_for(self.engine.deployment().arch.as_str(), None) == Some(Family::Inkling);
+        if !inkling || g.trigger.is_some() || g.pattern.contains(&header) {
+            return Cow::Borrowed(&g.pattern);
+        }
+        let (text, end) = (escape("<|content_text|>"), escape("<|end_message|>"));
+        Cow::Owned(format!("{header}{text}(?:{}){end}", g.pattern))
     }
 
     fn compiled(&self, pattern: &str) -> Result<Arc<Compiled>, EngineError> {
