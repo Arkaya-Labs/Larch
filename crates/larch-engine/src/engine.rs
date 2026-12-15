@@ -1055,6 +1055,8 @@ struct KvStages {
     /// thread owns until its file is flushed, which a reload's fit must not count free.
     lent: usize,
     lent_bytes: u64,
+    /// The bytes [`Self::room`] lets stages lent at once hold: [`KV_STAGES_LENT_BYTES`].
+    cap: u64,
 }
 
 /// A [`kv_stage`] link buffer: the device's side and the host's.
@@ -1067,6 +1069,7 @@ impl Default for KvStages {
             back: channel(),
             lent: 0,
             lent_bytes: 0,
+            cap: KV_STAGES_LENT_BYTES,
         }
     }
 }
@@ -1088,11 +1091,12 @@ impl KvStages {
         self.unlend(stage.0.bytes());
     }
 
-    /// Whether a spill of `need` bytes may stage in link memory beside the stages writing threads
-    /// hold: one always may, more only within [`KV_STAGES_LENT_BYTES`]; else it goes through
-    /// [`kv_to_file`] on the engine thread, which holds no link memory past its write.
-    fn room(&self, need: u64) -> bool {
-        self.lent == 0 || self.lent_bytes.saturating_add(need) <= KV_STAGES_LENT_BYTES
+    /// Whether a stage of `bytes` may be lent beside the stages lent already (to writing threads,
+    /// or staged earlier in this step): one always may, more only within [`Self::cap`]; else its
+    /// spill goes through [`kv_to_file`] on the engine thread, which holds no link memory past its
+    /// write.
+    fn room(&self, bytes: u64) -> bool {
+        self.lent == 0 || self.lent_bytes.saturating_add(bytes) <= self.cap
     }
 
     /// Takes the stages the writing threads gave back: [`KV_STAGES_KEPT`] stay free for later
@@ -1168,8 +1172,10 @@ struct StagedKv {
 
 /// Copies `blocks` of every one of the pool's `layers` into a link buffer (a free one of `stages`,
 /// else a new one) on the device, in stream order, with no wait: one copy of K and one of V a run
-/// of consecutive ids a layer. None where the backend has no link memory or no device copy, for
-/// [`kv_to_file`] instead.
+/// of consecutive ids a layer. The buffer counts as lent ([`KvStages::lend`]) at its own size,
+/// which a reused one may pass the spill's, as soon as it is taken, so the spills of one step stay
+/// within [`KvStages::room`] together; whoever drops the [`StagedKv`] unlends it. None where the
+/// backend has no link memory or no device copy, or there is no room, for [`kv_to_file`] instead.
 fn kv_stage(
     s: &larch_kernels::Stream,
     (k_pool, v_pool): (&Buffer, &Buffer),
@@ -1185,18 +1191,22 @@ fn kv_stage(
         .map(|span| 2 * span_ids(blocks, &order[span.clone()]).1 * block)
         .sum();
     let need = (per * layers) as u64;
-    if !stages.room(need) {
-        return Ok(None);
-    }
-    let at = stages.free.iter().position(|(b, _)| b.bytes() >= need);
+    // The smallest free stage that holds the spill, if room allows its size; else a new one.
+    let at = (stages.free.iter().enumerate())
+        .filter(|(_, (b, _))| b.bytes() >= need && stages.room(b.bytes()))
+        .min_by_key(|(_, (b, _))| b.bytes())
+        .map(|(i, _)| i);
     let stage = match at {
         Some(i) => stages.free.swap_remove(i),
+        None if !stages.room(need) => return Ok(None),
         None => match Buffer::alloc_link(s.device(), need.max(1)) {
-            Ok(made) => made,
-            Err(KError::Unsupported | KError::Oom) => return Ok(None),
+            Ok(made) if stages.room(made.0.bytes()) => made,
+            Ok(_) | Err(KError::Unsupported | KError::Oom) => return Ok(None),
             Err(e) => return Err(e),
         },
     };
+    let bytes = stage.0.bytes();
+    stages.lend(bytes);
     let mut off = 0u64;
     for layer in 0..layers as u64 {
         for span in &spans {
@@ -1208,10 +1218,14 @@ fn kv_stage(
                     Ok(()) => off += n,
                     // No device copy: the first copy fails, so nothing was staged.
                     Err(KError::Unsupported) => {
+                        stages.unlend(bytes);
                         stages.free.push(stage);
                         return Ok(None);
                     }
-                    Err(e) => return Err(e),
+                    Err(e) => {
+                        stages.unlend(bytes);
+                        return Err(e);
+                    }
                 }
             }
         }
@@ -4972,17 +4986,28 @@ impl Engine {
         if kv_spill_async() && !out.is_empty() {
             let t0 = Instant::now();
             let mut sync = Vec::new();
+            // A device error drops the stages of this step's spills, so they are lent no longer.
+            let unlend = |st: &mut KvStages, staged: &[(u64, StagedKv)]| {
+                (staged.iter()).for_each(|(_, kv)| st.unlend(kv.stage.0.bytes()));
+            };
             for (session, blocks) in out {
                 let kv = (&loaded.k, &loaded.v);
-                match kv_stage(&self.s, kv, shape, &blocks, &mut self.kv_stages)? {
-                    Some(st) => staged.push((session, st)),
-                    None => sync.push((session, blocks)),
+                match kv_stage(&self.s, kv, shape, &blocks, &mut self.kv_stages) {
+                    Ok(Some(st)) => staged.push((session, st)),
+                    Ok(None) => sync.push((session, blocks)),
+                    Err(e) => {
+                        unlend(&mut self.kv_stages, &staged);
+                        return Err(e);
+                    }
                 }
             }
             out = sync;
             // One wait for every staged spill, before the step writes their blocks again.
             if !staged.is_empty() {
-                self.s.sync()?;
+                if let Err(e) = self.s.sync() {
+                    unlend(&mut self.kv_stages, &staged);
+                    return Err(e);
+                }
             }
             if diag && !staged.is_empty() {
                 let ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -4993,9 +5018,9 @@ impl Engine {
             let dir = self.opts.kv_spill_dir.as_deref();
             let file = unnamed_file(dir).and_then(|f| Ok((f.try_clone()?, f)));
             let back = self.kv_stages.back.0.clone();
-            // Lent before the thread runs, so its give-back never comes first.
+            // Lent since kv_stage took it, before the thread runs, so its give-back never comes
+            // first.
             let bytes = st.stage.0.bytes();
-            self.kv_stages.lend(bytes);
             let job = file.and_then(|(mine, theirs)| {
                 let job = std::thread::Builder::new()
                     .name("larch-kv-write".into())
@@ -9056,12 +9081,77 @@ mod tests {
                 b
             };
             assert_eq!(read(&mut got), read(&mut want), "{blocks:?}");
-            stages
-                .free
-                .push(stages.back.1.try_recv().expect("the stage comes back"));
+            let back = stages.back.1.try_recv().expect("the stage comes back");
+            stages.returned(&back);
+            stages.free.push(back);
         }
+        assert_eq!((stages.lent, stages.lent_bytes), (0, 0));
         let ghost = kv_stage(&s, (&k, &v), (n_blocks, layers, block), &[40], &mut stages);
         assert!(matches!(ghost, Err(KError::InvalidArg)));
+    }
+
+    /// The spills of one step stage within the lend cap together, each counted at its stage's own
+    /// size: a reused stage bigger than its spill counts whole, and once the cap is reached the
+    /// rest go to [`kv_to_file`]. They used to be lent only after all of them had staged, so a
+    /// step's batch passed the cap, counted at the spills' sizes.
+    #[test]
+    fn one_steps_spills_stage_within_the_lend_cap_at_their_stages_sizes() {
+        let dev = larch_kernels::Device::open(CPU).unwrap();
+        let s = Stream::new(&dev).unwrap();
+        let (block, n_blocks, layers) = (64usize, 40u64, 2usize);
+        let size = layers as u64 * n_blocks * block as u64;
+        let pool = || larch_kernels::Buffer::alloc(&dev, size).unwrap();
+        let (k, v) = (pool(), pool());
+        let shape = (n_blocks, layers, block);
+        let stage =
+            |st: &mut KvStages, blocks: &[u32]| kv_stage(&s, (&k, &v), shape, blocks, st).unwrap();
+        let link = |bytes: u64| larch_kernels::Buffer::alloc_link(&dev, bytes).unwrap();
+        // A spill of one block: 2 x 64 bytes a layer.
+        let need = (2 * block * layers) as u64;
+        let one = link(need).0.bytes();
+
+        // Several spills, each a new stage: as many as the cap holds, then none.
+        let mut st = KvStages {
+            cap: 3 * one,
+            ..KvStages::default()
+        };
+        let staged: Vec<_> = (0..5u32).map(|b| stage(&mut st, &[b])).collect();
+        let kept = staged.iter().filter(|x| x.is_some()).count();
+        assert_eq!(kept, 3, "the cap holds three stages of one block");
+        assert_eq!((st.lent, st.lent_bytes), (3, 3 * one));
+        assert!(staged[3..].iter().all(Option::is_none));
+
+        // A reused stage bigger than its spill counts at its own size.
+        let big = link(8 * need);
+        let big_bytes = big.0.bytes();
+        let mut st = KvStages {
+            cap: big_bytes + one / 2,
+            ..KvStages::default()
+        };
+        st.free.push(big);
+        let first = stage(&mut st, &[1]).expect("the first stages whatever its size");
+        assert_eq!(first.stage.0.bytes(), big_bytes);
+        assert_eq!(st.lent_bytes, big_bytes);
+        assert!(
+            stage(&mut st, &[2]).is_none(),
+            "no room beside the big stage"
+        );
+        // Dropped without a write: whoever drops it unlends it.
+        st.unlend(first.stage.0.bytes());
+        assert_eq!((st.lent, st.lent_bytes), (0, 0));
+
+        // A free stage that would pass the cap is left for a new one of the spill's size.
+        let mut st = KvStages {
+            cap: 2 * one,
+            ..KvStages::default()
+        };
+        let a = stage(&mut st, &[1]).unwrap();
+        st.free.push(link(8 * need));
+        let b = stage(&mut st, &[2]).expect("a new stage of one block fits");
+        assert_eq!(b.stage.0.bytes(), one);
+        assert_eq!((st.lent, st.lent_bytes), (2, 2 * one));
+        assert_eq!(st.free.len(), 1);
+        drop((a, b));
     }
 
     /// Parked KV read back on several threads at once (LARCH_KV_READ_THREADS) lands the same bytes in the same
