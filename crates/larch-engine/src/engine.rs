@@ -5496,6 +5496,9 @@ impl Engine {
             };
             let documents = change.documents;
             let same_model = change.model.is_none();
+            // Another model: a new path, or a custom loader's model, which nothing ties to the
+            // file the options name. The crowd's plan and the drafter switch belong to the old one.
+            let replaced = !same_model || load.is_some();
             // The context clients were told (`/v1/models`, `larch launch`), which a seat or drafter
             // switch's reload of a context left to the load should not take from them.
             let told = (same_model
@@ -5548,7 +5551,7 @@ impl Engine {
             // A crowd's plan belongs to the model whose drafter the switch took off
             // ([`Partial::crowd`]), as that switch does (reset once it loads): another model plans
             // as its cold load would.
-            if !same_model {
+            if replaced {
                 self.partial.crowd = false;
             }
             // The pinned chains and their checkpoints are taken first: the checkpoints go before the
@@ -5668,7 +5671,7 @@ impl Engine {
             });
             self.opts = opts;
             // A drafter the switch took off belongs to the model it came with.
-            if !same_model {
+            if replaced {
                 self.drafter_switch = DrafterSwitch::default();
             }
             self.sched.pin_mark = self.opts.pin_mark.unwrap_or(crate::sched::PIN_MARK);
@@ -16927,6 +16930,67 @@ mod tests {
             assert!(e.loaded.as_ref().unwrap().draft.is_none(), "kept off");
             assert_eq!(e.sched.version, 3);
             assert_eq!(e.sh.adapter_version.load(Ordering::Acquire), 3);
+            std::fs::remove_file(&dflash).unwrap();
+            std::fs::remove_file(&e.opts.model).unwrap();
+        }
+
+        /// A replacement model from a custom loader while the switch has the drafter off for a
+        /// crowd: it is another model, so the switch and the crowd's plan go with the old one, and
+        /// a quiet engine keeps the replacement. The switch used to stay off, and once the engine
+        /// was quiet its way back reloaded the old model's file over the caller's.
+        #[test]
+        fn a_custom_replacement_leaves_the_old_models_switch_behind() {
+            use crate::engine::DEMAND_DOWN_NS;
+            let clock = Arc::new(AtomicU64::new(1));
+            CLOCK.set(Some(clock.clone()));
+            let draft = Some(Drafted::Dflash(0));
+            let made = engine_chats(
+                CPU,
+                0,
+                Arch::Qwen35Moe,
+                0,
+                Box::new(PromptLookup),
+                0,
+                false,
+                draft,
+            );
+            CLOCK.set(None);
+            let (mut e, h) = made.unwrap();
+            let at = |t: u64| clock.store(t, Ordering::Release);
+            std::fs::write(&e.opts.model, tiny::gguf(Arch::Qwen35Moe, 3)).unwrap();
+            let dflash = e.opts.drafter.clone().expect("a drafter");
+            std::fs::write(&dflash, tiny::dflash_gguf(7)).unwrap();
+            plain_reload(&mut e);
+            e.auto = true;
+            // Off for a crowd, as the switch leaves it.
+            e.drafter_switch.off = e.opts.drafter.take().map(|d| (Some(d), None));
+            e.opts.drafter_auto = None;
+            e.loaded.as_mut().unwrap().draft = None;
+            e.partial.crowd = true;
+            let (reply, replaced) = std::sync::mpsc::sync_channel(1);
+            e.reload = Some(crate::engine::PendingReload {
+                change: crate::ReloadChange::default(),
+                load: Some(Box::new(|_, _, _| Ok(Box::new(FakeModel::new(64))))),
+                reply,
+            });
+            assert!(e.rebuild());
+            assert_eq!(replaced.try_recv().unwrap(), Ok(()));
+            assert!(e.drafter_switch.off.is_none(), "the old model's switch");
+            assert!(!e.partial.crowd, "the old model's crowd plan");
+            // Quiet past the time the switch would have come back: the replacement stays.
+            let t = 1_000_000_000;
+            at(t);
+            assert!(e.turn().unwrap());
+            at(t + 2 * DEMAND_DOWN_NS);
+            for _ in 0..3 {
+                assert!(e.turn().unwrap());
+            }
+            assert!(
+                e.graphs_forced_off,
+                "a file reload replaced the custom model"
+            );
+            assert!(e.loaded.as_ref().unwrap().draft.is_none());
+            assert_eq!(h.health().state, HealthState::Ready);
             std::fs::remove_file(&dflash).unwrap();
             std::fs::remove_file(&e.opts.model).unwrap();
         }
