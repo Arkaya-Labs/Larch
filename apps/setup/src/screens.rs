@@ -540,8 +540,9 @@ impl Setup {
                         move |s, r, cx| {
                             let note = r.err().map(|e| {
                                 format!(
-                                    "The model did not download: {}. You can get it later from \
-                                     Models in the app.",
+                                    "The model download failed: {}. Larch itself is installed \
+                                     and works: open it, go to Models, then Discover, and \
+                                     download a model there.",
                                     e.message
                                 )
                             });
@@ -1211,7 +1212,14 @@ impl Setup {
         if app {
             text += &format!("Find Larch in {place} any time.");
         }
-        let mut d = screen(th, if fresh { "Larch is ready" } else { "All done" }, &text);
+        // The only note a finished install carries is a failed model download: said in the title
+        // and a marked box, not a grey line under "ready" that reads as success.
+        let title = match (fresh, note.is_some()) {
+            (_, true) => "Larch is installed, but the model didn't download",
+            (true, false) => "Larch is ready",
+            (false, false) => "All done",
+        };
+        let mut d = screen(th, title, &text);
         if cli_tip {
             d = d.child(
                 div()
@@ -1224,7 +1232,13 @@ impl Setup {
             );
         }
         if let Some(n) = note {
-            d = d.child(small(th, n));
+            d = d.child(
+                card(th)
+                    .border_color(th.lose)
+                    .bg(fade(th.lose, 0.08))
+                    .text_color(th.ink)
+                    .child(n),
+            );
         }
         let mut actions = vec![close(th, if app { Btn::Ghost } else { Btn::Primary }, cx)];
         if app {
