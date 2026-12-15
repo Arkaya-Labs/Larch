@@ -1606,6 +1606,52 @@ fn check_rewinds(arch: Arch, name: &str, fold: bool) {
     }
 }
 
+/// A check that keeps only its first row leaves its sequence in the spare that holds it (checks that
+/// do not fold). A row snapshot of the last row of that sequence's next chunk (a history end's, as
+/// the engine plans it for a turn's first chunk) still holds the state after that row: the snapshot's
+/// slot and the sequence's own read as a run that never guessed reads, byte for byte, and the
+/// sequence runs on as that run does, freeing the spare at its next step.
+#[test]
+fn a_last_row_snapshot_after_a_rejected_guess_holds_its_state() {
+    for (arch, name) in [
+        (Arch::Qwen35Moe, "q35-end-snap"),
+        (Arch::Qwen4, "q4-end-snap"),
+    ] {
+        let path = model_file(arch, name);
+        let dev = Device::open(CPU).unwrap();
+        let mut run = Run::new(&path, &dev, 3).unfolded();
+        std::fs::remove_file(&path).unwrap();
+        let spares = run.model.check_spares_free().expect("checks take spares");
+        let (p, g, next) = (tokens(10, 81), tokens(3, 82), tokens(5, 83));
+        // Slot 1 runs what slot 0 keeps: the prompt, the guess's first row, a chunk of 4, a decode row.
+        run.sequence(1, &p, 10);
+        let mut want = run.step(&[Part::prefill(1, 10, &g[..1])]);
+        want.extend(run.step(&[Part::prefill(1, 11, &next[..4])]));
+        let state = run.model.state_bytes(&run.s, 1).unwrap();
+        want.extend(run.step(&[Part::decode(1, 15, next[4])]));
+        // Slot 0 checks 3 rows and keeps 1, then runs the chunk with its last row snapshot into 2.
+        run.sequence(0, &p, 10);
+        let mut got = check(&mut run, 10, &g, 1, &[]);
+        got.truncate(1);
+        assert_eq!(run.model.check_spares_free(), Some(spares - 1), "{name}");
+        run.model.snapshot_row(0, 3, 2).unwrap();
+        got.extend(run.step(&[Part::prefill(0, 11, &next[..4])]));
+        let snap = run.model.state_bytes(&run.s, 2).unwrap();
+        assert!(
+            snap == state,
+            "{name}: the snapshot is not the state after its row"
+        );
+        let live = run.model.state_bytes(&run.s, 0).unwrap();
+        assert!(
+            live == state,
+            "{name}: the live state is not the state after the chunk"
+        );
+        got.extend(run.step(&[Part::decode(0, 15, next[4])]));
+        same(&want, &got, name);
+        assert_eq!(run.model.check_spares_free(), Some(spares), "{name}");
+    }
+}
+
 /// A draft tree of 6 rows (rows 1 and 3 children of row 0, 2 and 5 of row 1, 4 of row 3) checked in
 /// one step: each row's logits are its branch's alone, bit for bit, on the hybrid (whose checks
 /// fold) and on an attention model. Kept to any branch, with its KV moved to its positions
