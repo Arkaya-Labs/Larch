@@ -1862,7 +1862,7 @@ impl Transformer {
 
     /// Writes each sequence's physical slot, each check's first-row snapshot and, for a moved slot
     /// in a step that is not its check, a snapshot of its last row into its own slot, where it
-    /// lives again after the step. `force` writes the snapshot slots even when none is taken: a replay
+    /// lives again after the step (unless a row snapshot takes that row). `force` writes the snapshot slots even when none is taken: a replay
     /// reads them whatever the step is, and a step before it may have left some. Folding
     /// ([`States::fold`]), a step with a check of more than one row writes each row's parent and
     /// each sequence's kept row instead (none for such a check, the last for the others), as
@@ -1944,9 +1944,11 @@ impl Transformer {
         for (slot, &len) in slots.iter_mut().zip(lens) {
             let (l, len) = (*slot as u32, len as usize);
             let p = st.map[l as usize];
+            let mut last = false;
             for &(_, row, into) in row_snaps.iter().filter(|r| r.0 == l) {
                 snaps[first + row as usize] = into as i32;
                 snapped = true;
+                last |= row as usize + 1 == len;
             }
             match st.checks.iter_mut().find(|c| c.slot == l) {
                 Some(c) => {
@@ -1957,7 +1959,10 @@ impl Transformer {
                     c.row0 = first as u32;
                     c.ran = true;
                 }
-                _ if p != l && len > 0 => {
+                // A row takes one snapshot: where a row snapshot takes the last, the sequence
+                // lives on in the spare it ran in (which holds the same state) until a later step
+                // of it, or a copy onto itself (`copy_slot`) as it sits a step out, takes it home.
+                _ if p != l && len > 0 && !last => {
                     snaps[first + len - 1] = l as i32;
                     snapped = true;
                     st.map[l as usize] = l;
