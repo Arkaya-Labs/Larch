@@ -802,6 +802,8 @@ pub struct Ecl {
     pub sun: Tree,
     pub snip: usize,
     pub server: Option<Result<(u16, String), String>>,
+    /// Settings › Advanced's own state (advanced.rs).
+    pub adv: crate::advanced::Advanced,
     pub focus: FocusHandle,
     /// The welcome or the tour stop on screen (tour.rs).
     pub tour: Option<crate::tour::At>,
@@ -909,6 +911,7 @@ impl Ecl {
         let port_in = field(cx, "8080", false);
         let mcp_in = field(cx, "8090", false);
         let knob_in = field(cx, "", false);
+        let adv = crate::advanced::Advanced::new(cx, th);
         let mcpq_in = field(
             cx,
             "Search the MCP Registry, for example time or github",
@@ -1016,6 +1019,14 @@ impl Ecl {
                 code_mode: false,
                 vision: false,
                 vision_error: None,
+                max_context: None,
+                max_context_pending: false,
+                engine_restarts: 0,
+                last_fault: None,
+                hf_endpoint: String::new(),
+                hf_endpoint_env: false,
+                hf_token: None,
+                hf_token_env: false,
             },
             models: Vec::new(),
             chats: Vec::new(),
@@ -1074,6 +1085,7 @@ impl Ecl {
             sun: Tree::new(Mood::Rest),
             snip: 0,
             server: None,
+            adv,
             focus: cx.focus_handle(),
             tour: None,
             tour_focus: cx.focus_handle(),
@@ -1094,6 +1106,8 @@ impl Ecl {
             && let Some(why) = larch_app::unused_gpu()
         {
             s.say(format!("Models run on the CPU, not your GPU: {why}."));
+            // Kept for Settings › Advanced, which says it for as long as it holds.
+            s.adv.unused_gpu = Some(why);
         }
         // A new install is welcomed once the core runs, so its answer can be saved. `--demo` has
         // no core and saves nothing; Settings › General replays the tour there.

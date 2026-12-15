@@ -3,6 +3,7 @@
 //! `--demo` opens the design's sample data with no engine; `--self-test` checks the core starts.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod advanced;
 mod context_menu;
 mod crew;
 mod dashboard;

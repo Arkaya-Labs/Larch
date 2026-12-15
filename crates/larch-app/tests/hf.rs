@@ -25,7 +25,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 const DEADLINE: Duration = Duration::from_secs(30);
-const AUTH: &str = "This model needs a Hugging Face account: accept its license on huggingface.co and set HF_TOKEN.";
+const AUTH: &str = "This model needs a Hugging Face account: accept its license on huggingface.co and add your token in Settings › Advanced.";
 static NEXT: AtomicU64 = AtomicU64::new(0);
 /// A projector beside a model turns its images on, except on macOS, where the app reads none
 /// (`mmproj_beside`).
