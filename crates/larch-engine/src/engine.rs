@@ -5510,6 +5510,9 @@ impl Engine {
             .then(|| self.window());
             if let Some(path) = change.model {
                 opts = opts.onto(path);
+            } else if load.is_some() {
+                // A custom loader's model is another model even on the same path.
+                opts.forget_sidecars();
             }
             if let Some(context) = change.max_context {
                 opts.max_context = context;
@@ -16991,6 +16994,51 @@ mod tests {
             );
             assert!(e.loaded.as_ref().unwrap().draft.is_none());
             assert_eq!(h.health().state, HealthState::Ready);
+            std::fs::remove_file(&dflash).unwrap();
+            std::fs::remove_file(&e.opts.model).unwrap();
+        }
+
+        /// A replacement model from a custom loader while the old model's automatic drafter is on
+        /// and a projector is set: they belong to the old model, so the replacement loads without
+        /// them, as one from another path does. They used to stay in the options, and the reload
+        /// tried them on the replacement after the old model had gone.
+        #[test]
+        fn a_custom_replacement_leaves_the_old_models_sidecars_behind() {
+            let draft = Some(Drafted::Dflash(0));
+            let made = engine_chats(
+                CPU,
+                0,
+                Arch::Qwen35Moe,
+                0,
+                Box::new(PromptLookup),
+                0,
+                false,
+                draft,
+            );
+            let (mut e, h) = made.unwrap();
+            std::fs::write(&e.opts.model, tiny::gguf(Arch::Qwen35Moe, 3)).unwrap();
+            let dflash = e.opts.drafter.clone().expect("a drafter");
+            std::fs::write(&dflash, tiny::dflash_gguf(7)).unwrap();
+            plain_reload(&mut e);
+            assert!(
+                e.loaded.as_ref().unwrap().draft.is_some(),
+                "the drafter is on"
+            );
+            // The drafter as the automatic choice, and a projector, both the old model's.
+            e.opts.drafter_auto = Some(dflash.clone());
+            e.opts.mmproj = Some(std::env::temp_dir().join("larch-no-such-projector.gguf"));
+            let (reply, replaced) = std::sync::mpsc::sync_channel(1);
+            e.reload = Some(crate::engine::PendingReload {
+                change: crate::ReloadChange::default(),
+                load: Some(Box::new(|_, _, _| Ok(Box::new(FakeModel::new(64))))),
+                reply,
+            });
+            let resumed = e.rebuild();
+            assert_eq!(replaced.try_recv().unwrap(), Ok(()));
+            assert!(resumed);
+            assert_eq!(h.health().state, HealthState::Ready);
+            assert!(e.opts.mmproj.is_none() && e.opts.drafter_auto.is_none());
+            assert!(e.opts.drafter.is_none() && e.loaded.as_ref().unwrap().draft.is_none());
             std::fs::remove_file(&dflash).unwrap();
             std::fs::remove_file(&e.opts.model).unwrap();
         }
