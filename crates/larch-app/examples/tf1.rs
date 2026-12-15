@@ -12,6 +12,8 @@
 //!   notice, tool call or progress event
 //! - `tf1_turn,<turn>,<first output ms>,<first text ms>,<done ms>,<engine ttft ms>,<prompt tokens>,
 //!   <cached tokens>,<completion tokens>,<tok/s>,<finish>`
+//! - `tf1_mem,<after>,<resident MB>,<free level %>` after the load and each turn: this process's
+//!   resident set (`ps`) and macOS's `kern.memorystatus_level` (-1 where either is missing)
 
 use std::{
     collections::HashMap,
@@ -52,6 +54,25 @@ fn ms(since: Instant) -> u128 {
     since.elapsed().as_millis()
 }
 
+/// A command's output as a number, -1 if it fails.
+fn number(program: &str, args: &[&str]) -> i64 {
+    std::process::Command::new(program)
+        .args(args)
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(-1)
+}
+
+fn mem(after: &str) {
+    let pid = std::process::id().to_string();
+    let rss_kb = number("/bin/ps", &["-o", "rss=", "-p", &pid]);
+    let level = number("/usr/sbin/sysctl", &["-n", "kern.memorystatus_level"]);
+    let rss_mb = if rss_kb < 0 { -1 } else { rss_kb / 1024 };
+    println!("tf1_mem,{after},{rss_mb},{level}");
+}
+
 fn main() {
     let model = std::env::args().nth(1).expect("usage: tf1 <model.gguf>");
     let dir = std::env::temp_dir().join(format!("larch-tf1-{}", std::process::id()));
@@ -66,6 +87,7 @@ fn main() {
     let t = Instant::now();
     app.load_model(&model).expect("the model loads");
     println!("tf1_load,{}", ms(t));
+    mem("load");
     let mut chats: HashMap<&str, String> = HashMap::new();
     let mut label = "idle";
     let mut sent = Instant::now();
@@ -185,6 +207,7 @@ fn main() {
         app.agent_send(&id, message, None, None, &[])
             .expect("the message is sent");
         pump(label, sent, Some(&id), None);
+        mem(turn);
     }
     // The last turn's title and memory capture, then the folder goes.
     pump(
