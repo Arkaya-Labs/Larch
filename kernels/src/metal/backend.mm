@@ -4693,6 +4693,8 @@ larch_status qsa_attn_located(larch_stream* vs, const larch_tensor* q, const lar
     const view qv = c.attn.q, ov = c.attn.out, kv = c.attn.k, vv = c.attn.v, tv = c.attn.table, sv = c.attn.start,
                lv = c.attn.lens, locv = c.located;
     writable(ov);
+    // vv_qsa_located reads K and V as f16, as qsa_attn's kernels do; the CPU reads every pool dtype.
+    if (pool->dtype != LARCH_F16) throw unsupported("QSA on pages other than f16");
     if (pool->head_dim > ATTN_MAX_HEAD_DIM) throw unsupported("a head_dim over 256");
     if (top_blocks > (1u << 20) || block > (1u << 20)) throw unsupported("QSA blocks too large");
     if (locv.rs % 4) throw unsupported("a located row stride that is not whole ints");
