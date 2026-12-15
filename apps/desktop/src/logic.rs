@@ -72,14 +72,24 @@ pub fn making_left(frac: f64, secs: f64) -> String {
     }
 }
 
-/// `b` bytes as "13.1 GB".
-/// The weights' share of GPU memory: the file's `weights` bytes, or what a measured `used` leaves
-/// after `chats` when that is less. A model larger than the GPU (Qwen 4 35B's 29.7 GB file on a
-/// 24 GB Mac) keeps part of its experts on the SSD, and its file size read "30.7 of 17.8 GB".
-pub fn resident_weights(weights: u64, chats: u64, used: Option<u64>) -> u64 {
-    used.map_or(weights, |u| weights.min(u.saturating_sub(chats)))
+/// The memory cards' (weights, chats, used): the file's `weights` bytes and the estimated `chats`
+/// (KV) bytes, held to the device's measured `used` when there is one. Where both fit in it they
+/// stand; past it the weights keep what they can of the measure and the chats the rest. A model
+/// larger than the GPU (Qwen 4 35B's 29.7 GB file on a 24 GB Mac) streams experts from the SSD,
+/// and its file size read "30.7 of 17.8 GB"; the chats' figure prices f16 K and V on every layer,
+/// more than a hybrid's or an 8-bit pool's, so it never takes the weights' share.
+pub fn memory_split(weights: u64, chats: u64, used: Option<u64>) -> (u64, u64, u64) {
+    match used {
+        None => (weights, chats, weights + chats),
+        Some(u) if weights.saturating_add(chats) <= u => (weights, chats, u),
+        Some(u) => {
+            let weights = weights.min(u);
+            (weights, u - weights, u)
+        }
+    }
 }
 
+/// `b` bytes as "13.1 GB".
 pub fn gb(b: u64) -> String {
     format!("{:.1} GB", b as f64 / GIB)
 }
@@ -1318,9 +1328,7 @@ pub fn md_blocks(text: &str) -> Vec<Block> {
             continue;
         }
         if let Some(h) = HEADING.captures(t) {
-            // A heading is bold already and draws plain: "## 1. **Shop**" showed its asterisks.
-            let title = h[2].replace("**", "").replace("__", "");
-            out.push(Block::Heading(h[1].len(), title));
+            out.push(Block::Heading(h[1].len(), h[2].to_owned()));
             i += 1;
             continue;
         }
@@ -1628,6 +1636,45 @@ mod tests {
         // A quote cut inside the address still loses it.
         assert_eq!(p("[skow](https://www.e90post.com/forums/mem"), "skow");
         assert_eq!(p("a [1] and [b] stay"), "a [1] and [b] stay");
+    }
+
+    /// A heading's bold marks are not drawn, but its block keeps the raw title, which the
+    /// outline's jump links match.
+    #[test]
+    fn a_bold_heading_keeps_its_outline_link() {
+        let text = "## 1. **Shop**\nOpen daily.\n";
+        let section = Section {
+            title: "1. **Shop**".into(),
+            text: String::new(),
+            level: 2,
+        };
+        assert_eq!(heading_blocks(text, &[section]), vec![Some(0)]);
+        let shown: String = spans("1. **Shop**").into_iter().map(|(s, _)| s).collect();
+        assert_eq!(shown, "1. Shop");
+        let kept: String = spans("__init__ and snake_case")
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect();
+        assert_eq!(kept, "__init__ and snake_case");
+    }
+
+    /// The memory cards hold the file's weights and the estimated chats to what the device
+    /// measures: past it the weights keep their share and the chats the rest, never the reverse.
+    #[test]
+    fn the_memory_split_fits_the_measure() {
+        const G: u64 = 1 << 30;
+        assert_eq!(memory_split(10 * G, 2 * G, None), (10 * G, 2 * G, 12 * G));
+        assert_eq!(
+            memory_split(10 * G, 2 * G, Some(14 * G)),
+            (10 * G, 2 * G, 14 * G)
+        );
+        // A model streaming experts from the SSD: the file is larger than what is held.
+        assert_eq!(memory_split(30 * G, G, Some(18 * G)), (18 * G, 0, 18 * G));
+        // A hybrid whose KV the estimate prices on every layer: the weights stay whole.
+        assert_eq!(
+            memory_split(10 * G, 9 * G, Some(14 * G)),
+            (10 * G, 4 * G, 14 * G)
+        );
     }
 
     #[test]

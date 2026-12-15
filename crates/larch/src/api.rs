@@ -468,8 +468,11 @@ impl Runtime {
         if !inkling || g.trigger.is_some() || g.pattern.contains(&header) {
             return Cow::Borrowed(&g.pattern);
         }
-        let (text, end) = (escape("<|content_text|>"), escape("<|end_message|>"));
-        Cow::Owned(format!("{header}{text}(?:{}){end}", g.pattern))
+        Cow::Owned(larch_engine::grammar::between(
+            &g.pattern,
+            "<|message_model|><|content_text|>",
+            "<|end_message|>",
+        ))
     }
 
     fn compiled(&self, pattern: &str) -> Result<Arc<Compiled>, EngineError> {

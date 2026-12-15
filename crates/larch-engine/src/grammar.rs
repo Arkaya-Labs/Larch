@@ -74,6 +74,54 @@ impl fmt::Display for GrammarError {
 
 impl std::error::Error for GrammarError {}
 
+/// `pattern` held between the literal texts `open` and `close`, as a [`Grammar::pattern`] matched
+/// whole: a model whose answer sits in a message's tags (Inkling 2's
+/// `<|message_model|><|content_text|>...<|end_message|>`) is held to the caller's pattern inside
+/// them. Its `^` and `$` (in any mode) held at the whole output's ends, where the tags now stand,
+/// so they become the answer text's ends: they are dropped, as a whole match already starts and
+/// ends there. A pattern that does not parse, or an empty one, comes back as it is, so its
+/// compile refuses it as before rather than the tags making it valid.
+pub fn between(pattern: &str, open: &str, close: &str) -> String {
+    use regex_syntax::hir::{Capture, Hir, HirKind, Look, Repetition};
+    let Some(hir) = (!pattern.is_empty())
+        .then(|| regex_syntax::parse(pattern).ok())
+        .flatten()
+    else {
+        return pattern.to_owned();
+    };
+    let anchor = |l: Look| {
+        matches!(
+            l,
+            Look::Start | Look::End | Look::StartLF | Look::EndLF | Look::StartCRLF | Look::EndCRLF
+        )
+    };
+    fn unanchored(h: &Hir, anchor: &dyn Fn(Look) -> bool) -> Hir {
+        let all = |hs: &[Hir]| hs.iter().map(|h| unanchored(h, anchor)).collect::<Vec<_>>();
+        match h.kind() {
+            HirKind::Look(l) if anchor(*l) => Hir::empty(),
+            HirKind::Concat(hs) => Hir::concat(all(hs)),
+            HirKind::Alternation(hs) => Hir::alternation(all(hs)),
+            HirKind::Repetition(r) => Hir::repetition(Repetition {
+                sub: Box::new(unanchored(&r.sub, anchor)),
+                ..r.clone()
+            }),
+            HirKind::Capture(c) => Hir::capture(Capture {
+                sub: Box::new(unanchored(&c.sub, anchor)),
+                ..c.clone()
+            }),
+            _ => h.clone(),
+        }
+    }
+    let looks = hir.properties().look_set();
+    let anchored = looks.iter().any(anchor);
+    let inner = match anchored {
+        true => unanchored(&hir, &anchor).to_string(),
+        false => pattern.to_owned(),
+    };
+    let (open, close) = (regex_syntax::escape(open), regex_syntax::escape(close));
+    format!("{open}(?:{inner}){close}")
+}
+
 /// The JSON a schema describes, as a [`Grammar::pattern`]: `type` (and type lists), `properties`
 /// in schema order with `required` (optional ones skippable), `enum`, `const`, `items`,
 /// `anyOf`/`oneOf` and local `$ref`. `additionalProperties` is always false: no other key is
@@ -866,6 +914,32 @@ mod tests {
         assert!(matches!(
             json_schema_regex(&json!({"allOf": [{"type": "integer"}]})),
             Err(GrammarError::Unsupported(_))
+        ));
+    }
+
+    /// A pattern held between a message's tags keeps its anchors at the answer text's ends, and
+    /// an empty or broken one stays refused rather than the tags making it valid.
+    #[test]
+    fn between_tags_anchors_hold_at_the_text() {
+        let (open, close) = ("<|m|><|t|>", "<|e|>");
+        let held = |p: &str, text: &str| {
+            let g = untriggered(&between(p, open, close));
+            matches(&g, &format!("{open}{text}{close}")).unwrap()
+        };
+        for p in ["^foo$", "foo", "(?m)^foo$", r"\Afoo\z", "^(?:foo|bar)$"] {
+            assert!(held(p, "foo"), "{p}");
+            assert!(!held(p, "fooo"), "{p}");
+        }
+        assert!(held("^a+$|^b$", "b") && held("^a+$|^b$", "aaa"));
+        assert_eq!(between("", open, close), "");
+        assert_eq!(between("(", open, close), "(");
+        assert!(matches!(
+            matches(&untriggered(&between("", open, close)), ""),
+            Err(GrammarError::Empty)
+        ));
+        assert!(matches!(
+            matches(&untriggered(&between("(", open, close)), ""),
+            Err(GrammarError::Pattern(_))
         ));
     }
 
