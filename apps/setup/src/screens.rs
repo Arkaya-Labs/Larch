@@ -543,7 +543,7 @@ impl Setup {
                                     "The model download failed: {}. Larch itself is installed \
                                      and works: open it, go to Models, then Discover, and \
                                      download a model there.",
-                                    e.message
+                                    download_cause(&e.message)
                                 )
                             });
                             if note.is_none() {
@@ -1866,6 +1866,31 @@ fn switch(th: &Theme, on_: bool) -> Div {
         .child(div().size(u(16.)).rounded_full().bg(th.card))
 }
 
+/// The cause of a failed model download in words a person can read: the transport's last
+/// reason, without the signed download URL (often over a kilobyte) or larch-setup's
+/// "state:/next:" recovery advice, which is about the install transaction and not the model.
+fn download_cause(message: &str) -> String {
+    let head = message.split("; state:").next().unwrap_or(message);
+    let parts: Vec<&str> = head
+        .split(": ")
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && !p.contains("://"))
+        .collect();
+    let cause = parts
+        .iter()
+        .rev()
+        .find(|p| !p.eq_ignore_ascii_case("network error") && !p.starts_with("Error encountered"))
+        .or(parts.last())
+        .copied()
+        .unwrap_or("unknown error");
+    let cause = cause.trim_end_matches('.');
+    if cause.chars().count() > 160 {
+        format!("{}…", cause.chars().take(160).collect::<String>())
+    } else {
+        cause.to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1883,6 +1908,29 @@ mod tests {
                 .collect(),
             ..Default::default()
         }
+    }
+
+    /// A failed download's note names the cause, not the signed URL or the setup recovery advice.
+    #[test]
+    fn a_failed_download_names_its_cause_without_the_url() {
+        let url = format!(
+            "https://us.aws.cdn.hf.co/xet-bridge-us/69a1?X-Xet-Cas-Uid=public&Policy={}",
+            "x".repeat(1400)
+        );
+        let message = format!(
+            "model download: download request failed: {url}: Network Error: Network Error: Error \
+             encountered in the status line: Connection reset by peer (os error 54); state: inspect \
+             status; any in-flight journal is retained for recovery; next: run larch-setup repair, \
+             or retry the command"
+        );
+        let cause = download_cause(&message);
+        assert_eq!(cause, "Connection reset by peer (os error 54)");
+        assert!(!download_cause(&message).contains("repair"));
+        assert_eq!(
+            download_cause("not enough disk space"),
+            "not enough disk space"
+        );
+        assert!(download_cause(&"y".repeat(500)).chars().count() <= 161);
     }
 
     /// A later row's progress finishes every row before it, and a finished row moves on.
