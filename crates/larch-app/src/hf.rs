@@ -65,7 +65,11 @@ struct At {
 }
 
 impl At {
+    /// The Hub at `endpoint`, in its parsed spelling with no trailing `/`, as `check_hub` saves a
+    /// Hub: `https://HuggingFace.co:443` is `https://huggingface.co`, the Hub a token is saved for.
     fn new(endpoint: String, saved: Option<(String, String)>) -> At {
+        let endpoint = url::Url::parse(&endpoint).map_or(endpoint, String::from);
+        let endpoint = endpoint.trim_end_matches('/').to_owned();
         At {
             agent: agent(&endpoint),
             unfollowed: agent_unfollowed(&endpoint),
@@ -224,7 +228,6 @@ impl Hub {
             .ok()
             .or_else(|| saved.map(str::to_owned))
             .unwrap_or_else(|| DEFAULT_HUB.into());
-        let endpoint = endpoint.trim_end_matches('/').to_owned();
         Hub {
             at: Mutex::new(At::new(endpoint, saved_token(data))),
             trees: Mutex::default(),
@@ -1659,6 +1662,23 @@ mod tests {
             None
         );
         fs::remove_dir_all(data).unwrap();
+    }
+
+    /// A Hub is read in its parsed spelling, as `check_hub` saves one: `LARCH_HF_ENDPOINT` set to
+    /// another spelling of huggingface.co is huggingface.co, and gets the token saved for it.
+    #[test]
+    fn a_hub_is_read_in_its_parsed_spelling() {
+        let saved = Some(("hf_abcdefghijklmnopWXYZ".to_owned(), DEFAULT_HUB.to_owned()));
+        let hf = At::new(DEFAULT_HUB.into(), saved.clone());
+        for typed in [
+            "https://HuggingFace.co",
+            "https://huggingface.co:443",
+            "https://huggingface.co/",
+        ] {
+            let hub = At::new(typed.into(), saved.clone());
+            assert_eq!(hub.endpoint, DEFAULT_HUB, "{typed}");
+            assert_eq!(hub.token(), hf.token(), "{typed}");
+        }
     }
 
     #[test]
