@@ -64,10 +64,10 @@ fixed: fixed [{pp, tg, pl, n_kv, t_pp, speed_pp, t_tg, speed_tg, t, speed}]   (o
 
 TTFT = first - submit, where an OpenAI stream's first is its first event with text (an empty first event, as a
 server may send before any token, is `t_first_event_ms`; `LARCH_BENCH_TTFT_TEXT=0` times it instead, and
-`params.ttft_on_text` says which a result timed). OpenAI-engine results without `ttft_on_text` timed the first
-event with text from 14845f9 (10 Dec 2026), as `bench/results/m18-splash-2026-12-13/`'s do, and the first event,
-text or not, before it (the vLLM rows in `bench/results/fresh-sweep-2026-11-25/`); `baseline.py compare` refuses two OpenAI-engine runs that timed different events, and marks with `*` a first-event TTFT shown
-beside another engine's first-token one. TPOT = (done -
+`params.ttft_on_text` says which a result timed). Without the field, results timed the first event before
+14845f9 (10 Dec 2026; the vLLM rows in `bench/results/fresh-sweep-2026-11-25/`) and the first event with text
+from then on (`bench/results/m18-splash-2026-12-13/`). `baseline.py compare` refuses two OpenAI-engine runs that
+timed different events, and marks with `*` a first-event TTFT shown beside another engine's first-token one. TPOT = (done -
 first) / (generated - 1); e2e = done - submit; percentiles are nearest-rank over the successful requests;
 `agg_tok_s` = generated tokens / (last done - first submit). `fixed` feeds pp + tg tokens per sequence in
 `llama-batched-bench`'s phases (every prompt, then npl-token decode steps), so all three speeds compare with its own.
