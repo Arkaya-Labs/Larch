@@ -542,8 +542,9 @@ fn mutate(
             return Ok(());
         }
         // Deleting setup's own files (an uninstall) needs the run copy as much as replacing them
-        // when the installed setup runs it: it would delete itself, then fail to find itself. Any
-        // other copy (the installer window's program) deletes them in place.
+        // when the installed setup runs it (from PATH, or the installed Larch Setup window): it
+        // would delete itself, then fail to find itself. A copy outside setup's folder (a downloaded
+        // installer window, a test build) deletes them in place.
         let setup = paths.dest("setup", os);
         let exe = fs::canonicalize(env::current_exe()?)?;
         let installed = fs::canonicalize(&setup).is_ok_and(|s| exe.starts_with(s));

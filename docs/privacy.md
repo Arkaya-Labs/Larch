@@ -40,8 +40,8 @@ and `larch serve` all work offline.
 ## What's stored on disk
 
 Your data directory ([where it is](configuration.md#where-data-is-kept)) holds chat transcripts,
-agent memory, the document cache, the agent's audit log, and the MCP servers you added with their
-sign-ins. They aren't encrypted by Larch; they're protected by your user account like your other
+agent memory, the document cache, the agent's audit log, your tasks' goals and results, and the MCP
+servers you added with their sign-ins. They aren't encrypted by Larch; they're protected by your user account like your other
 files. `larch-setup uninstall --purge` deletes them, with your models and settings, and so does
 **Also delete my models, chats and memory** in Larch Setup's Uninstall.
 
