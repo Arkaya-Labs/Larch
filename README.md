@@ -69,23 +69,40 @@ files. The full list, and which sizes fit which cards, is in [Hardware](docs/har
 
 On one RTX 5070 Ti (16 GB), with Llama 3.1 8B and Qwen 2.5 7B at Q4_K_M, Larch served 8 chats at once
 with 17 % more total throughput than llama.cpp and 16 chats with 31 to 36 % more, with 57 to 64 % lower
-p99 time per output token. Over HTTP it served 46 to 76 % more than Ollama at 8 and 16 chats. On
-Qwen 3.5 35B-A3B, a mixture-of-experts model larger than the card, it served 32 % more than llama.cpp
-(with its tuned `--n-cpu-moe 3`) at 1 chat, 26 % more at 4 and 7 % more at 8, with the experts that don't fit read in place from
-system memory.
+p99 time per output token. Over HTTP it served 46 to 76 % more than Ollama at 8 and 16 chats.
 
-It was slower in other cases. With one chat it was even with llama.cpp, and its p99 time to first
-token was 33 to 35 % higher at 1 chat, 17 to 19 % higher at 8 and 7 % higher at 16 on Llama 3.1 8B.
-In llama.cpp's fixed pp512/tg128 benchmark it was 10 to 16 % slower at 8 and 16 sequences. On
-multi-turn chats at 4 and 8 it was 6 to 11 % behind vLLM, which ran AWQ weights rather than the same
-GGUF.
+On the same card it runs Qwen 3.5 35B-A3B, a mixture-of-experts model larger than the card, with the
+experts that don't fit read in place from system memory. At IQ4_XS it served 60 % more than llama.cpp
+at 1 and 4 chats and 55 % more at 8, with llama.cpp given the fewest `--n-cpu-moe` that fit its free
+memory. At Q3_K_M it served 32 % more than llama.cpp with its tuned `--n-cpu-moe 3` at 1 chat, 26 % more
+at 4 and 7 % more at 8.
 
-The 8B and 7B numbers are from 25 November 2026 (Larch `488cd91`, llama.cpp b12723, Ollama 0.40.18,
-vLLM 0.34.0), in [bench/results/fresh-sweep-2026-11-25.md](bench/results/fresh-sweep-2026-11-25.md).
-The 35B numbers are from 26 to 28 November, in
-[bench/results/35b-moe-kernel-2026-11-28.md](bench/results/35b-moe-kernel-2026-11-28.md). Each has the
-method, the commands and the raw data, and [Performance](docs/performance.md) explains how to run the
-same tests on your machine.
+On a 24 GB M5 MacBook Pro, plain `larch serve` ran Qwen 4 35B-A3B at Q3_K_M over 16 conversations at
+129.6 tok/s, 18 % more than Splash 1.8.0's best run side by side (109.5 tok/s), and its median time to
+first token was lower than Splash's at every load.
+
+It was slower in other cases. With one chat it was even with llama.cpp on the 8B and 7B models, and its
+p99 time to first token was 33 to 35 % higher at 1 chat, 17 to 19 % higher at 8 and 7 % higher at 16 on
+Llama 3.1 8B. On Qwen 3.5 35B-A3B at IQ4_XS with 8 chats, its median first token came after 3.5 s
+against llama.cpp's 0.36 s, because Larch queued requests that llama.cpp took all at once. On the Mac,
+Larch served 16 % less than Splash at 1 chat and 13 % less at 4, with a higher time per output token at
+every load (those runs were about 11 hours apart, not side by side). In llama.cpp's fixed pp512/tg128
+benchmark it was 10 to 16 % slower at 8 and 16 sequences. On multi-turn chats at 4 and 8 it was 6 to
+11 % behind vLLM, which ran AWQ weights rather than the same GGUF.
+
+Where each number comes from, with the method, the commands and the raw data:
+
+- 8B and 7B: 25 November 2026 (Larch `488cd91`, llama.cpp b12723, Ollama 0.40.18, vLLM 0.34.0), in
+  [bench/results/fresh-sweep-2026-11-25.md](bench/results/fresh-sweep-2026-11-25.md).
+- Qwen 3.5 35B-A3B at IQ4_XS: 8 and 9 December (Larch `7cc441a`, llama.cpp b12723), in
+  [bench/results/iquants-m17-2026-12-05.md](bench/results/iquants-m17-2026-12-05.md).
+- Qwen 3.5 35B-A3B at Q3_K_M: 26 to 28 November, in
+  [bench/results/35b-moe-kernel-2026-11-28.md](bench/results/35b-moe-kernel-2026-11-28.md).
+- Qwen 4 35B-A3B on the Mac: 13 and 14 December, in
+  [bench/results/m18-splash-2026-12-13.md](bench/results/m18-splash-2026-12-13.md), which also says
+  why its 8-chat lead is provisional.
+
+[Performance](docs/performance.md) explains how to run the same tests on your machine.
 
 ## What isn't there yet
 
