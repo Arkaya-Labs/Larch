@@ -621,8 +621,9 @@ def step_compare(a):
 
 
 def first_event_ttft(d):
-    """Whether a run's TTFT timed the server's first event, text or not (an OpenAI-engine run without
-    params.ttft_on_text), rather than its first token as the other engines and later OpenAI runs do."""
+    """Whether a run's TTFT timed the server's first event, text or not (an OpenAI-engine run that
+    ttft_on_text says timed the first event), rather than its first token as the other engines and later
+    OpenAI runs do."""
     return d["engine"] == "openai" and not ttft_on_text(d)
 
 
@@ -638,14 +639,20 @@ def compare_table(files, runs):
                      f"{q('ttft_ms', 'p50'):9.1f}{mark}{q('ttft_ms', 'p99'):9.1f}{mark}"
                      f"{q('tpot_ms', 'p50'):10.2f}{q('tpot_ms', 'p99'):10.2f}")
     if any(first_event_ttft(d) for d in runs):
-        lines.append("* TTFT to the server's first event, text or not, not the first token (no params.ttft_on_text)")
+        lines.append("* TTFT to the server's first event, text or not, not the first token")
     return lines
 
 
+# 14845f9 made larch bench time an OpenAI stream's TTFT to its first event with text; params.ttft_on_text came later.
+TEXT_TTFT_SINCE = "2026-12-10T17:25:50Z"
+
+
 def ttft_on_text(d):
-    """Whether an OpenAI-engine run's TTFT timed its first event with text (params.ttft_on_text); results
-    from before 15 Dec 2026 have no field and timed the first event, text or not."""
-    return bool(d["params"].get("ttft_on_text", False))
+    """Whether an OpenAI-engine run's TTFT timed its first event with text: params.ttft_on_text where the run
+    has it, else whether it started after 14845f9 (fresh-sweep-2026-11-25's vLLM rows timed the first event)."""
+    if "ttft_on_text" in d["params"]:
+        return bool(d["params"]["ttft_on_text"])
+    return d.get("started_at", "") >= TEXT_TTFT_SINCE
 
 
 def compare_problems(files, runs):
