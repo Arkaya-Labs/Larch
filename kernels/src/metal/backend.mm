@@ -2529,6 +2529,10 @@ void moe_staged(mtl_stream* s, const view& w, const view* u, const view& x, cons
                 const view& o, const id_args& a, arg* sums_out = nullptr, const sh_pass* sh = nullptr,
                 const id_mixed* m = nullptr) {
   writable(o);
+  // mmvq_id_mixed's places, on planes or GGUF rows (the passes' cold offset reads either): a layout pl_cold refuses
+  // is refused here, before anything is kept or encoded.
+  pl_moe_args p = {};
+  pl_cold(p, a, w);
   const kernels& kk = s->dev->k;
   const bool weighted = wt.b != nullptr;
   const int64_t slots = ids.cols, n = o.shape[o.ndim - 1], k = w.cols, pairs = x.rows * slots,
@@ -2604,7 +2608,6 @@ void moe_staged(mtl_stream* s, const view& w, const view* u, const view& x, cons
   const auto grid = [&](uint64_t field) {
     return input(arg{plan, base + uint64_t(pairs) * sizeof(pl_moe_tile) + field, 16});
   };
-  pl_moe_args p = {};
   if (!reuse) {
     pl_group_args ga = pl_grouping(u32(pairs), u32(experts), tile_rows);
     ga.scatter = s->dev->fed.moe_group_scatter ? 1u : 0u;
@@ -2643,7 +2646,6 @@ void moe_staged(mtl_stream* s, const view& w, const view* u, const view& x, cons
     const pl_offsets l = pl_layout(p.fmt, uint64_t(w.rows), uint64_t(k));
     p.plane1 = l.plane1, p.meta = l.meta;
   }
-  pl_cold(p, a, w);  // mmvq_id_mixed's places, on planes or GGUF rows (the passes' cold offset reads either)
   p.sh_first = exact ? 1u : 0u;  // the shared tiles before the routed ones, which the live grids end at
   // A pass of `columns` threadgroups a tile: over the live tiles from the plan's grid entry `live` where there is one
   // (exact), else over pl_max_tiles' grid.
@@ -2855,8 +2857,8 @@ static void id_run(larch_stream* vs, const cpu::mmvq_id_checked& c, const id_mix
   // grouped by the table's experts, as on that tensor, so experts sharing a slot keep their own tiles (and so the
   // column tile or the matrix tile mmvq_id gives them), and each tile reads its expert's place (moe_staged's m).
   // Mixed calls the passes cannot read are UNSUPPORTED, never another kernel's bytes: Q4_K and Q5_K load 16 bytes at
-  // a time (staged_fits' w.off test), from the cold slots too, and pl_cold takes no w_cold that starts before the hot
-  // slots' end. The store's slots and temporary area are whole 16-byte copies, one after the other (store.rs).
+  // a time (staged_fits' w.off test), from the cold slots too, and pl_cold (moe_staged's first step) takes no w_cold
+  // that starts before the hot slots' end. The store's slots and temporary area are whole 16-byte copies, one after the other (store.rs).
   view sw = w;
   if (m) sw.rows = sw.shape[0] = m->experts * n;
   if (!b.b && staged_fits(s, sw, x, ids, o, weighted)) {
@@ -2865,8 +2867,6 @@ static void id_run(larch_stream* vs, const cpu::mmvq_id_checked& c, const id_mix
         throw unsupported("mmvq_id_mixed: staged cold slots off 16-byte alignment");
       if (m->table_rs > UINT32_MAX)  // pl_group_args::table_rs is 32 bits
         throw unsupported("mmvq_id_mixed: staged over a table of entries 4 GiB or more apart");
-      if (m->cold < uint64_t(m->split) * uint64_t(n) * w.rs)  // pl_cold's test, before anything is encoded
-        throw unsupported("mmvq_id_mixed: cold experts before the hot slots' end");
       sw.rows = sw.shape[0] = m->places * n;  // the view of every place, which the tiles address
     }
     moe_staged(s, sw, nullptr, x, ids, wt, o, a, nullptr, nullptr, m);
