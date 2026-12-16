@@ -121,6 +121,42 @@ larch_status hc_post(larch_stream*, const larch_tensor* x, const larch_tensor* y
   });
 }
 
+hc_post_norm_checked check_hc_post_norm(const sizer& bytes, const larch_tensor* x, const larch_tensor* y,
+                                        const larch_tensor* y2_or_null, const larch_tensor* inject,
+                                        const larch_tensor* w, const larch_tensor* out) {
+  hc_post_norm_checked a{check_hc_post(bytes, x, y, inject), {}, check_hc_norm(bytes, x, w, out)};
+  if (y2_or_null) a.post2 = check_hc_post(bytes, x, y2_or_null, inject);
+  need(a.post.b.cols == a.norm.w.cols, "y's width must be w's d");
+  return a;
+}
+
+// The ops it stands for, through the stream's own table, after every check: bit for bit theirs.
+larch_status hc_post_norm(larch_stream* s, const larch_tensor* x, const larch_tensor* y, const larch_tensor* y2_or_null,
+                          const larch_tensor* inject, const larch_tensor* w, float eps, const larch_tensor* out) {
+  larch_status r = run("hc_post_norm", [&] { check_hc_post_norm(buffer_bytes, x, y, y2_or_null, inject, w, out); });
+  if (r == LARCH_OK) r = s->ops->hc_post(s, x, y, inject);
+  if (r == LARCH_OK && y2_or_null) r = s->ops->hc_post(s, x, y2_or_null, inject);
+  return r == LARCH_OK ? s->ops->hc_norm(s, x, w, eps, out) : r;
+}
+
+matmul_checked check_mmvq_silu(const sizer& bytes, const larch_tensor* w, const larch_tensor* x, uint32_t silu_cols,
+                               const larch_tensor* out) {
+  const matmul_checked m = check_mmvq(bytes, w, x, nullptr, out);
+  need(m.c.dtype == LARCH_F16, "out must be f16");
+  need(silu_cols > 0 && silu_cols <= m.c.cols, "silu_cols must be in 1 .. out's width");
+  return m;
+}
+
+larch_status mmvq_silu(larch_stream* s, const larch_tensor* w, const larch_tensor* x, uint32_t silu_cols,
+                       const larch_tensor* out) {
+  larch_status r = run("mmvq_silu", [&] { check_mmvq_silu(buffer_bytes, w, x, silu_cols, out); });
+  if (r == LARCH_OK) r = s->ops->mmvq(s, w, x, nullptr, out);
+  if (r != LARCH_OK) return r;
+  larch_tensor lo = *out;  // its first silu_cols columns: mmvq's 2-d out, with the same strides
+  lo.shape[1] = silu_cols;
+  return s->ops->silu(s, &lo, &lo);
+}
+
 ple_gate_checked check_ple_gate(const sizer& bytes, const larch_tensor* x, const larch_tensor* key,
                                 const larch_tensor* value, const larch_tensor* wk, const larch_tensor* wq,
                                 const larch_tensor* wc, const larch_tensor* out) {

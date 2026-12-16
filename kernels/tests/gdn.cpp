@@ -2,11 +2,13 @@
 // definitions in double, then what draft rollback and chunked prefill rely on, bit for bit: a sequence split over
 // calls gives the outputs and state of one call, and a snapshot is the live state after its row. Then the checks the
 // ops add (the ones on device values on the reference only: a GPU never reads them). On CUDA, the same rules at the
-// 35B's layer shape. On Metal, the tree entries alone (each tree row is its branch run alone, bit for bit).
+// 35B's layer shape. On Metal, the tree entries alone (each tree row is its branch run alone, bit for bit), the
+// fold entries (a late fold is the fold, then the rows) and negative snapshot slots on its few-row path.
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <tuple>
 #include <vector>
 
@@ -276,11 +278,12 @@ struct layer {
     s = {buffer(cs.data(), cs.size()), buffer(ms.data(), ms.size() * 4), SLOTS, 2, 1, KERN, uint32_t(kh),
          uint32_t(vh), uint32_t(hd)};
   }
-  // Rows [r0, r0 + n) as one call of each op, with the snapshots that fall in them.
-  void call(int64_t r0, int64_t n) {
+  // Rows [r0, r0 + n) as one call of each op, with the snapshots that fall in them, or the snapshot slots `given`.
+  void call(int64_t r0, int64_t n, const std::vector<int32_t>* given = nullptr) {
     std::vector<int32_t> snaps(size_t(n), -1);
     for (int i = 0; i < 4; ++i)
       if (SNAP_AT[i] >= r0 && SNAP_AT[i] < r0 + n) snaps[size_t(SNAP_AT[i] - r0)] = 1 + i;
+    if (given) snaps = *given;
     const auto rows = [&](larch_tensor t) {
       t.offset += uint64_t(r0 * t.stride[0]) * (t.dtype == LARCH_F16 ? 2 : 4);
       t.shape[0] = n;
@@ -299,12 +302,25 @@ struct layer {
     v.insert(v.end(), mp, mp + ssm * 4);
     return v;
   }
-  bytes outputs() {
-    bytes v = fetch(conv_out.buf, size_t(R * ch * 2)), o = fetch(out.buf, size_t(R * vh * hd * 2));
+  // Both ops' outputs of rows [0, n).
+  bytes outputs(int64_t n = R) {
+    bytes v = fetch(conv_out.buf, size_t(n * ch * 2)), o = fetch(out.buf, size_t(n * vh * hd * 2));
     v.insert(v.end(), o.begin(), o.end());
     return v;
   }
 };
+
+// Every negative snapshot slot is none (larch.h): 4 rows (a check step's; Metal's few-row path at head_dim 64 and 128,
+// where a tree call keeps a row by a sentinel of its own) with slots -2, -3, -1 and INT32_MIN give the outputs and
+// leave every slot as slots of all -1 do.
+static void negative_snaps_are_no_snaps(int64_t kh, int64_t vh, int64_t hd) {
+  layer none(kh, vh, hd), negative(kh, vh, hd);
+  const std::vector<int32_t> minus_one(4, -1), others{-2, -3, -1, std::numeric_limits<int32_t>::min()};
+  none.call(0, 4, &minus_one);
+  negative.call(0, 4, &others);
+  CHECK(negative.outputs(4) == none.outputs(4));
+  for (int32_t i = 0; i < SLOTS; ++i) CHECK(negative.slot(i) == none.slot(i));
+}
 
 // One call, row by row (each snapshot equal to the live state after its row), and a 5-row check span then the
 // rest: the same outputs and state, bit for bit.
@@ -486,6 +502,171 @@ static void tree_is_its_branches(int64_t KH, int64_t VH, int64_t HD) {
   }
 }
 
+// The fold entries (ABI 15): each sequence's pending rows (rows of an earlier step's inputs, in any order) fold into
+// its slot, then its rows run as the tree entries run them: bit for bit the tree entries over the pending rows alone
+// (a chain a sequence, keeping its last) and then over the rows, the pending rows' conv outputs at their rows of
+// pending_out and its other rows untouched. Calls that take each Metal path: chains of up to a chunk beside a fold
+// alone (no rows) and a sequence of no pending rows; more pending rows than a chunk beside a draft tree; one row a
+// sequence. Then the checks the fold entries add.
+static void fold_is_its_tree_calls(int64_t KH, int64_t VH, int64_t HD) {
+  constexpr int64_t P = 12, R = 8;  // the earlier step's rows, and the most rows of a call
+  const int64_t CH = (2 * KH + VH) * HD, CONV = (KERN - 1) * CH, SSM = VH * HD * HD;
+  const auto state = [&](const bytes& conv, const std::vector<float>& ssm) {
+    return larch_gdn_state{buffer(conv.data(), conv.size()), buffer(ssm.data(), ssm.size() * 4), SLOTS, 2, 1, KERN,
+                           uint32_t(KH), uint32_t(VH), uint32_t(HD)};
+  };
+  const bytes c0 = halves(size_t(2 * SLOTS * CONV), g), px = halves(size_t(P * CH), g),
+              po0 = halves(size_t(P * CH), g), x = halves(size_t(R * CH), g), qkv = halves(size_t(R * CH), g);
+  const std::vector<float> w = uniform(size_t(CH * KERN), -1, 1), m0 = uniform(size_t(2 * SLOTS * SSM), -0.5f, 0.5f);
+  const std::vector<float> pa = uniform(size_t(P * VH), -3, 3), pb = uniform(size_t(P * VH), -2, 2),
+                           alpha = uniform(size_t(R * VH), -3, 3), beta = uniform(size_t(R * VH), -2, 2),
+                           dt = uniform(size_t(VH), -1, 1);
+  std::vector<float> a = uniform(size_t(VH), -1, 1);
+  for (float& e : a) e = -std::exp(e);
+  const larch_tensor wt = f32({CH, KERN}, w), dtt = f32({VH}, dt), aa = f32({VH}, a);
+  const larch_tensor pxt = tensor(LARCH_F16, {P, CH}, px.data(), px.size()), pat = f32({P, VH}, pa),
+                     pbt = f32({P, VH}, pb);
+  struct seq {
+    int32_t slot;
+    std::vector<int32_t> pending, parents;
+    int32_t keep;
+  };
+  struct result {
+    bytes pending_out, conv_out, out, conv, ssm;
+  };
+  const auto first = [](const std::vector<float>& v, int64_t n) {
+    return std::vector<float>(v.begin(), v.begin() + n);
+  };
+  // The sequences' rows (rows 0.. of the inputs above, in order) through one call of each tree entry from state s.
+  const auto rows = [&](larch_gdn_state& s, const std::vector<seq>& seqs, const larch_tensor* pending) {
+    std::vector<int32_t> slots, lens, parents, keeps, plens, prows;
+    for (const seq& q : seqs) {
+      slots.push_back(q.slot);
+      lens.push_back(int32_t(q.parents.size()));
+      parents.insert(parents.end(), q.parents.begin(), q.parents.end());
+      keeps.push_back(q.keep);
+      plens.push_back(int32_t(q.pending.size()));
+      prows.insert(prows.end(), q.pending.begin(), q.pending.end());
+    }
+    const int64_t n = int64_t(parents.size()), seqs_n = int64_t(seqs.size());
+    const larch_tensor xt = tensor(LARCH_F16, {n, CH}, x.data(), size_t(n * CH * 2)),
+                       qt = tensor(LARCH_F16, {n, CH}, qkv.data(), size_t(n * CH * 2)),
+                       at = f32({n, VH}, first(alpha, n * VH)), bt = f32({n, VH}, first(beta, n * VH)),
+                       sl = i32({seqs_n}, slots), ln = i32({seqs_n}, lens), pt = i32({n}, parents),
+                       kt = i32({seqs_n}, keeps), plt = i32({seqs_n}, plens),
+                       prt = i32({int64_t(prows.size())}, prows);
+    const larch_tensor co = tensor(LARCH_F16, {n, CH}, nullptr, size_t(n * CH * 2)),
+                       out = tensor(LARCH_F16, {n, VH * HD}, nullptr, size_t(n * VH * HD * 2));
+    if (pending) {
+      OK(larch_gdn_conv_tree_fold(st, &xt, &wt, &s, &sl, &ln, &pt, &kt, &pxt, &plt, &prt, pending, &co));
+      OK(larch_gdn_tree_fold(st, &qt, &at, &bt, &dtt, &aa, 1e-6f, &s, &sl, &ln, &pt, &kt, pending, &pat, &pbt, &plt,
+                             &prt, &out));
+    } else {
+      OK(larch_gdn_conv_tree(st, &xt, &wt, &s, &sl, &ln, &pt, &kt, &co));
+      OK(larch_gdn_tree(st, &qt, &at, &bt, &dtt, &aa, 1e-6f, &s, &sl, &ln, &pt, &kt, &out));
+    }
+    return std::pair{fetch(co.buf, size_t(n * CH * 2)), fetch(out.buf, size_t(n * VH * HD * 2))};
+  };
+  // The fold entries' call.
+  const auto late = [&](const std::vector<seq>& seqs) {
+    larch_gdn_state s = state(c0, m0);
+    const larch_tensor po = tensor(LARCH_F16, {P, CH}, po0.data(), po0.size());
+    const auto [conv_out, out] = rows(s, seqs, &po);
+    return result{fetch(po.buf, po0.size()), conv_out, out, fetch(s.conv, c0.size()), fetch(s.ssm, m0.size() * 4)};
+  };
+  // The tree entries over each sequence's pending rows alone, then over the rows.
+  const auto twice = [&](const std::vector<seq>& seqs) {
+    larch_gdn_state s = state(c0, m0);
+    std::vector<int32_t> slots, lens, parents, keeps;
+    bytes fx;
+    std::vector<float> fa, fb;
+    for (const seq& q : seqs)
+      if (!q.pending.empty()) {
+        slots.push_back(q.slot);
+        lens.push_back(int32_t(q.pending.size()));
+        keeps.push_back(int32_t(q.pending.size()) - 1);
+        for (size_t i = 0; i < q.pending.size(); ++i) {
+          const int64_t r = q.pending[i];
+          parents.push_back(int32_t(i) - 1);
+          fx.insert(fx.end(), &px[size_t(r * CH * 2)], &px[size_t((r + 1) * CH * 2)]);
+          fa.insert(fa.end(), &pa[size_t(r * VH)], &pa[size_t((r + 1) * VH)]);
+          fb.insert(fb.end(), &pb[size_t(r * VH)], &pb[size_t((r + 1) * VH)]);
+        }
+      }
+    bytes pending_out = po0;
+    if (!slots.empty()) {
+      const int64_t n = int64_t(parents.size()), seqs_n = int64_t(slots.size());
+      const larch_tensor xt = tensor(LARCH_F16, {n, CH}, fx.data(), fx.size()), at = f32({n, VH}, fa),
+                         bt = f32({n, VH}, fb), sl = i32({seqs_n}, slots), ln = i32({seqs_n}, lens),
+                         pt = i32({n}, parents), kt = i32({seqs_n}, keeps);
+      const larch_tensor co = tensor(LARCH_F16, {n, CH}, nullptr, size_t(n * CH * 2)),
+                         out = tensor(LARCH_F16, {n, VH * HD}, nullptr, size_t(n * VH * HD * 2));
+      OK(larch_gdn_conv_tree(st, &xt, &wt, &s, &sl, &ln, &pt, &kt, &co));
+      OK(larch_gdn_tree(st, &co, &at, &bt, &dtt, &aa, 1e-6f, &s, &sl, &ln, &pt, &kt, &out));
+      const bytes conv = fetch(co.buf, size_t(n * CH * 2));
+      size_t i = 0;
+      for (const seq& q : seqs)
+        for (const int32_t r : q.pending)
+          std::memcpy(&pending_out[size_t(r * CH * 2)], &conv[i++ * size_t(CH * 2)], size_t(CH * 2));
+    }
+    const auto [conv_out, out] = rows(s, seqs, nullptr);
+    return result{pending_out, conv_out, out, fetch(s.conv, c0.size()), fetch(s.ssm, m0.size() * 4)};
+  };
+  const std::vector<std::vector<seq>> calls = {
+      {{2, {3, 4, 7}, {-1, 0, 1}, -1}, {0, {0, 1}, {-1, 0}, 1}, {3, {}, {-1, 0}, -1}, {1, {5}, {}, -1}},
+      {{2, {0, 1, 2, 3, 4, 5, 6, 8, 9}, {-1, 0, 0, 2}, 3}, {0, {10, 11}, {-1, 0}, -1}},
+      {{2, {7, 3, 11}, {-1}, 0}, {1, {}, {-1}, -1}},
+  };
+  for (const std::vector<seq>& c : calls) {
+    const result l = late(c), t = twice(c);
+    CHECK(l.pending_out == t.pending_out);
+    CHECK(l.conv_out == t.conv_out && l.out == t.out);
+    CHECK(l.conv == t.conv && l.ssm == t.ssm);
+  }
+
+  // Pending tensors of the wrong dtype, rank or length (every device), and in device values (the reference): a
+  // pending row out of range or named twice, a negative pending_len, and pending_rows not their sum.
+  larch_gdn_state s = state(c0, m0);
+  const larch_tensor xt = tensor(LARCH_F16, {2, CH}, x.data(), size_t(2 * CH * 2)),
+                     at = f32({2, VH}, first(alpha, 2 * VH)), bt = f32({2, VH}, first(beta, 2 * VH)),
+                     sl = i32({2}, {2, 0}), ln = i32({2}, {1, 1}), pt = i32({2}, {-1, -1}),
+                     plt = i32({2}, {2, 1}), prt = i32({3}, {4, 5, 6}),
+                     po = tensor(LARCH_F16, {P, CH}, nullptr, size_t(P * CH * 2)),
+                     co = tensor(LARCH_F16, {2, CH}, nullptr, size_t(2 * CH * 2)),
+                     out = tensor(LARCH_F16, {2, VH * HD}, nullptr, size_t(2 * VH * HD * 2));
+  OK(larch_gdn_conv_tree_fold(st, &xt, &wt, &s, &sl, &ln, &pt, nullptr, &pxt, &plt, &prt, &po, &co));
+  OK(larch_gdn_tree_fold(st, &co, &at, &bt, &dtt, &aa, 1e-6f, &s, &sl, &ln, &pt, nullptr, &po, &pat, &pbt, &plt, &prt,
+                         &out));
+  const auto bad = [&](const larch_tensor& plens, const larch_tensor& prows, const larch_tensor& pin,
+                       const larch_tensor& pout, const larch_tensor& palpha) {
+    BAD(larch_gdn_conv_tree_fold(st, &xt, &wt, &s, &sl, &ln, &pt, nullptr, &pin, &plens, &prows, &pout, &co));
+    BAD(larch_gdn_tree_fold(st, &co, &at, &bt, &dtt, &aa, 1e-6f, &s, &sl, &ln, &pt, nullptr, &pout, &palpha, &pbt,
+                            &plens, &prows, &out));
+  };
+  const larch_tensor po11 = tensor(LARCH_F16, {P - 1, CH}, nullptr, size_t((P - 1) * CH * 2));
+  bad(f32({2}, {2, 1}), prt, pxt, po, pat);
+  bad(i32({3}, {2, 1, 0}), prt, pxt, po, pat);
+  bad(plt, i32({3, 1}, {4, 5, 6}), pxt, po, pat);
+  bad(plt, f32({3}, {4, 5, 6}), pxt, po, pat);
+  bad(plt, prt, f32({P, CH}, std::vector<float>(size_t(P * CH))), po11, f32({P, 1}, std::vector<float>(P)));
+  bad(plt, prt, tensor(LARCH_F16, {P, CH - 1}, nullptr, size_t(P * (CH - 1) * 2)), po11,
+      f32({P - 1, VH}, std::vector<float>(size_t((P - 1) * VH))));
+  BAD(larch_gdn_conv_tree_fold(st, &xt, &wt, &s, &sl, &ln, &pt, nullptr, &pxt, &plt, &prt, nullptr, &co));
+  BAD(larch_gdn_tree_fold(st, &co, &at, &bt, &dtt, &aa, 1e-6f, &s, &sl, &ln, &pt, nullptr, &po, nullptr, &pbt, &plt,
+                          &prt, &out));
+  if (reference)
+    for (const auto& [plens, prows] : {std::pair{std::vector<int32_t>{2, 1}, std::vector<int32_t>{4, 5, 12}},
+                                       std::pair{std::vector<int32_t>{2, 1}, std::vector<int32_t>{4, 5, 4}},
+                                       std::pair{std::vector<int32_t>{-1, 1}, std::vector<int32_t>{4}},
+                                       std::pair{std::vector<int32_t>{2, 1}, std::vector<int32_t>{4, 5, 6, 7}},
+                                       std::pair{std::vector<int32_t>{2, 1}, std::vector<int32_t>{4, 5}}}) {
+      const larch_tensor l = i32({2}, plens), r = i32({int64_t(prows.size())}, prows);
+      BAD(larch_gdn_conv_tree_fold(st, &xt, &wt, &s, &sl, &ln, &pt, nullptr, &pxt, &l, &r, &po, &co));
+      BAD(larch_gdn_tree_fold(st, &co, &at, &bt, &dtt, &aa, 1e-6f, &s, &sl, &ln, &pt, nullptr, &po, &pat, &pbt, &l,
+                              &r, &out));
+    }
+}
+
 // The reference, then with LARCH_TEST_GDN_GPU=1 (ctest's gdn_gpu) the same on GPU 0 where it is CUDA, or the tree
 // entries where it is Metal (whose gdn takes head_dim from 32 only); any other GPU 0, or none: 77.
 int main() {
@@ -494,8 +675,11 @@ int main() {
   conv();
   delta_rule();
   minus_one_snaps_are_no_snaps();
+  big::negative_snaps_are_no_snaps(2, 4, 64);
   tree_is_its_branches(KH, VH, HD);
   tree_is_its_branches(16, 32, 128);  // the 35B's layer
+  fold_is_its_tree_calls(KH, VH, HD);
+  fold_is_its_tree_calls(16, 32, 128);
   larch_device *ref = dev, *gpu = nullptr;
   larch_stream* ref_st = st;
   int rc = 0;
@@ -513,7 +697,11 @@ int main() {
         reference = false;
         tree_is_its_branches(16, 32, 128);
         tree_is_its_branches(2, 4, 64);
-        std::printf("gdn: GPU 0 (%s), tree entries\n", props.name);
+        fold_is_its_tree_calls(16, 32, 128);
+        fold_is_its_tree_calls(2, 4, 64);
+        big::negative_snaps_are_no_snaps(16, 32, 128);
+        big::negative_snaps_are_no_snaps(2, 4, 64);
+        std::printf("gdn: GPU 0 (%s), tree and fold entries, negative snapshot slots\n", props.name);
       }
     } else if (!err && gpu && props.backend == LARCH_BACKEND_CUDA) {
       dev = gpu;
@@ -523,6 +711,7 @@ int main() {
         conv();
         delta_rule();
         minus_one_snaps_are_no_snaps();
+        big::negative_snaps_are_no_snaps(16, 32, 128);
         big::rollback_bits(16, 32, 128);
         big::rollback_bits(2, 4, 64);
         big::rollback_bits(2, 4, 256);

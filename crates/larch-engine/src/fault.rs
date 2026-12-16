@@ -1,7 +1,8 @@
 //! One-shot injection, once per engine thread. Allocation counts span startup's K/V and three
-//! serving buffers, observation growth's three replacement buffers, and reload's five buffers.
-//! Model/kernel-owned allocations are outside this seam. DeviceLost and hang are synthetic host
-//! faults until the kernel lane supplies a debug device op; neither proves CUDA stickiness or TDR.
+//! serving buffers, observation growth's three replacement buffers, reload's five buffers, and the
+//! drafter's ring for a saved draft context. Model/kernel-owned allocations are outside this seam.
+//! DeviceLost and hang are synthetic host faults until the kernel lane supplies a debug device op;
+//! neither proves CUDA stickiness or TDR.
 use larch_kernels::KError;
 use std::cell::RefCell;
 
@@ -82,6 +83,10 @@ pub(crate) mod tests {
     /// Installs a thread-local fixture without mutating the process environment.
     pub(crate) fn set(value: &str) {
         INJECTION.with(|state| *state.borrow_mut() = Injection::parse(value));
+    }
+    /// Whether the fixture's one-shot target has yet to fire.
+    pub(crate) fn armed() -> bool {
+        INJECTION.with(|state| state.borrow().target.is_some())
     }
     #[test]
     fn exact_positive_targets_are_one_shot_and_counter_specific() {
