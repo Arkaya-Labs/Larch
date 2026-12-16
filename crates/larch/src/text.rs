@@ -498,6 +498,11 @@ impl TextStream {
         usage: Usage,
         timings: larch_engine::Timings,
     ) -> Option<TextEvent> {
+        // With thinking off (a budget of 0) Inkling 2's thinking message closes as it opens and
+        // holds no thought: the close goes to the model, not into the thinking shown.
+        let kept = (self.budget == Some(0) && self.reopened())
+            .then(|| self.hidden.as_ref().map(Vec::len))
+            .flatten();
         self.cut |= !close.is_empty();
         // A call the block began and the cut left open would go on after the close as the
         // answer's first words, its opener in the block: the parser saw text and the user saw the
@@ -521,6 +526,9 @@ impl TextStream {
                 self.pending = Some(self.done(Finish::StopSeq, usage, timings));
                 return Some(self.text(delta));
             }
+        }
+        if let (Some(len), Some(hidden)) = (kept, &mut self.hidden) {
+            hidden.truncate(len);
         }
         self.first = Some(match self.first {
             Some(first) => merge(first, (usage, timings)),
@@ -1166,37 +1174,47 @@ pub(crate) mod tests {
 
     /// A budget of 0 on Inkling 2 closes each thinking message as it opens: the request stops at
     /// `<|content_thinking|>` and goes on after the close, so the answer comes without thinking
-    /// while the prompt keeps the conversation's effort.
+    /// while the prompt keeps the conversation's effort. The close goes to the model only: with
+    /// thinking off, its sentence showed in the app as the reply's thinking.
     #[test]
     fn an_inkling_budget_of_0_closes_thinking_as_it_opens() {
         let v = inkling();
+        let close = v.runtime.tokenizer.encode(INKLING_THINKING_CLOSE, false);
         let mut session = v.session(SessionOptions::default());
         let p = GenParams {
             temperature: Some(0.0),
             hide_thinking: true,
+            stream_thinking: true,
             thinking_budget: Some(0),
             max_tokens: 64,
             ..GenParams::default()
         };
-        let (mut text, mut done) = (String::new(), None);
+        let (mut text, mut streamed, mut done) = (String::new(), String::new(), None);
         for event in session.send("q", p).unwrap() {
             match event {
                 TextEvent::Text { delta, .. } => text.push_str(&delta),
+                TextEvent::Thinking { delta } => streamed.push_str(&delta),
                 TextEvent::Done {
-                    thinking, timings, ..
-                } => done = Some((thinking, timings.thinking_cut)),
+                    thinking,
+                    timings,
+                    usage,
+                    ..
+                } => done = Some((thinking, timings, usage)),
                 e => panic!("{e:?}"),
             }
         }
-        let (thinking, cut) = done.unwrap();
-        assert!(cut);
+        let (thinking, timings, usage) = done.unwrap();
+        assert!(timings.thinking_cut);
+        // The continuation read the prompt, the header and tag it stopped at, and the close; the
+        // model went on from the close's `<|end_message|>` to the text message and the call.
+        assert_eq!(
+            timings.continuation_prompt_tokens as usize,
+            usage.prompt_tokens as usize + 2 + close.len()
+        );
         let call = "<|message_model|>get<|content_invoke_tool_json|>{}<|end_message|>";
         assert_eq!(text, format!("<a0>{call}"));
-        let thinking = thinking.unwrap_or_default();
-        assert!(
-            !thinking.contains("<y>") && thinking.ends_with("now."),
-            "{thinking:?}"
-        );
+        assert_eq!(streamed, "");
+        assert_eq!(thinking.unwrap_or_default(), "");
     }
 
     /// After a budget cut, a thinking message Inkling 2 opens again is closed as it opens too,
