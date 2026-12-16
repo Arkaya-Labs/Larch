@@ -859,20 +859,7 @@ fn a_projector_that_does_not_load_says_why() {
     );
     assert!(!why.contains("GGUF") && !why.contains("error"), "{why}");
     assert!(!listed(&app));
-    let png = fs::read(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../larch-model/tests/data/vision/palette.png"),
-    )
-    .unwrap();
-    let info = app.image_add(&png).unwrap();
-    let id = app.new_chat(None).unwrap();
-    let refused = app.agent_send(
-        &id,
-        "what is this?",
-        None,
-        Some(Intent::Chat),
-        &[info.reference],
-    );
-    assert_eq!(refused.unwrap_err(), why);
+    assert_eq!(send_palette(&app).unwrap_err(), why);
 }
 
 /// A tiny Qwen 4 named "Tiny Qwen 4" in its own folder, with the projector `projector` makes for the
@@ -889,14 +876,7 @@ fn qwen4_beside(projector: impl FnOnce(u32) -> Vec<u8>) -> (Temp, App, PathBuf, 
         Some(16384),
         Some("Tiny Qwen 4"),
     );
-    let d = match Gguf::parse(&bytes)
-        .unwrap()
-        .kv
-        .get("qwen4exp.embedding_length")
-    {
-        Some(Value::U32(d)) => *d,
-        v => panic!("embedding length: {v:?}"),
-    };
+    let d = tiny::D as u32;
     fs::write(&model, bytes).unwrap();
     fs::write(models.join("mmproj-F16.gguf"), projector(d)).unwrap();
     (dir, app, model, d)

@@ -1114,7 +1114,8 @@ impl App {
             fit,
             source: String::new(),
             library: String::new(),
-            vision: mmproj_beside(&path).is_some()
+            vision: mmproj_beside(&path, ModelConfig::from_gguf(&g).ok().map(|c| c.d_model))
+                .is_some()
                 && !(self.inner.projector_errors.lock())
                     .unwrap_or_else(PoisonError::into_inner)
                     .contains_key(path.to_string_lossy().as_ref()),
@@ -1182,7 +1183,7 @@ impl App {
         // leaves the model to load alone, as it did before projectors were looked for, and the app
         // says why (`AppState::vision_error`).
         let plain = opts.clone();
-        let beside = projector_beside(Path::new(path));
+        let beside = projector_beside(Path::new(path), model_width(Path::new(path)));
         opts.mmproj = match &beside {
             Some(Ok((p, true))) => Some(p.clone()),
             _ => None,
@@ -3647,8 +3648,8 @@ fn projector_refused(name: &str, e: &larch::LoadError) -> String {
 
 /// The vision projector beside the model at `model` that loads with it here: [`projector_beside`]'s,
 /// when this platform runs its kind.
-fn mmproj_beside(model: &Path) -> Option<PathBuf> {
-    projector_beside(model)?
+fn mmproj_beside(model: &Path, width: Option<u32>) -> Option<PathBuf> {
+    projector_beside(model, width)?
         .ok()
         .filter(|&(_, runs)| runs)
         .map(|(p, _)| p)
@@ -3658,13 +3659,14 @@ fn mmproj_beside(model: &Path) -> Option<PathBuf> {
 /// `mmproj*.gguf` in its folder that [`pick_projector`] pairs with it, or the folder's one projector
 /// beside its one model when that projector's name names no model (`mmproj-model-f16.gguf`, as some
 /// repos ship it). Only a projector larch reads by its header (InternVL's, Qwen3-VL's or Inkling
-/// 2's). One whose rows are not the model's width is `Err`: the engine refuses it at load
-/// (`MISMATCH`), and it is another model's that a generic name paired. A model whose header does
-/// not read here keeps the projector, and its load says why. On a Mac only Inkling 2's runs, the
+/// 2's). One whose rows are not the model's width (`width`, its `d_model`, which the caller has
+/// from the header it already read) is `Err`: the engine refuses it at load (`MISMATCH`), and it is
+/// another model's that a generic name paired. A model whose header does not read here (`width`
+/// None) keeps the projector, and its load says why. On a Mac only Inkling 2's runs, the
 /// one whose image gate has run on Metal (InternVL's and Qwen's encoders have not been checked there).
 // ponytail: Metal has every op InternVL's and Qwen's encoders use; widen this once their image gates
 // (vision.rs's and qwen_vision.rs's) pass on a Mac.
-fn projector_beside(model: &Path) -> Option<Result<(PathBuf, bool), PathBuf>> {
+fn projector_beside(model: &Path, width: Option<u32>) -> Option<Result<(PathBuf, bool), PathBuf>> {
     let base = model.file_name()?.to_str()?;
     let (projectors, models) = ggufs_beside(model);
     let names = || projectors.iter().filter_map(|p| p.file_name()?.to_str());
@@ -3679,7 +3681,7 @@ fn projector_beside(model: &Path) -> Option<Result<(PathBuf, bool), PathBuf>> {
         .iter()
         .find(|p| p.file_name() == Some(name.as_ref()))?;
     let config = vision_projector(path)?;
-    if model_width(model).is_some_and(|d| d != config.proj_dim()) {
+    if width.is_some_and(|d| d != config.proj_dim()) {
         return Some(Err(path.clone()));
     }
     let runs = !cfg!(target_os = "macos") || matches!(config, ProjectorConfig::Inkling(_));
@@ -4518,7 +4520,7 @@ mod tests {
         let model = dir.join("Qwen3.5-0.8B-Q8_0.gguf");
         fs::write(&model, b"GGUF").unwrap();
         fs::write(dir.join("mmproj-F16.gguf"), Projector::qwen(32, 1).gguf()).unwrap();
-        let paired = mmproj_beside(&model);
+        let paired = mmproj_beside(&model, None);
         fs::remove_dir_all(&dir).unwrap();
         if !cfg!(target_os = "macos") {
             assert_eq!(paired, Some(dir.join("mmproj-F16.gguf")));
@@ -4542,7 +4544,7 @@ mod tests {
             Projector::inkling(32, 1).gguf(),
         )
         .unwrap();
-        let paired = mmproj_beside(&model);
+        let paired = mmproj_beside(&model, None);
         fs::remove_dir_all(&dir).unwrap();
         assert_eq!(paired, Some(dir.join("mmproj-F16.gguf")));
     }
@@ -4558,9 +4560,13 @@ mod tests {
         fs::write(&model, tiny::gguf(larch_model::Arch::Llama, 3)).unwrap();
         let projector = dir.join("mmproj-F16.gguf");
         fs::write(&projector, Projector::inkling(32, 1).gguf()).unwrap();
-        let other = (projector_beside(&model), mmproj_beside(&model));
+        let width = model_width(&model);
+        let other = (
+            projector_beside(&model, width),
+            mmproj_beside(&model, width),
+        );
         fs::write(&projector, Projector::inkling(tiny::D as u32, 1).gguf()).unwrap();
-        let own = projector_beside(&model);
+        let own = projector_beside(&model, width);
         fs::remove_dir_all(&dir).unwrap();
         assert_ne!(tiny::D, 32);
         assert_eq!(other, (Some(Err(projector.clone())), None));
