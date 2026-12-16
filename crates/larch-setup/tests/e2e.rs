@@ -461,6 +461,16 @@ fn uninstall_finishes_from_the_installed_setup() {
     let f = Fixture::new();
     f.initial();
     f.good(&["install", "--cli", "--app", "--flavour", FLAVOUR, "--yes"]);
+    // Run from any other copy (the installer window's program), it copies nothing to restart from:
+    // a declined plan (no input is No) leaves no run copy (it clears the install's).
+    let out = f.good(&["uninstall"]);
+    assert_eq!(
+        fs::read_dir(f.root.join(".run")).map_or(0, |d| d.count()),
+        0,
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(f.root.join("receipt.json").exists());
     let out = f
         .command_at(installed_setup(&f), &["uninstall", "--yes"])
         .output()

@@ -541,12 +541,15 @@ fn mutate(
             }
             return Ok(());
         }
-        // Deleting setup's own files (an uninstall) needs the run copy as much as replacing them:
-        // the installed setup running the transaction would delete itself, then fail to find itself.
+        // Deleting setup's own files (an uninstall) needs the run copy as much as replacing them
+        // when the installed setup runs it: it would delete itself, then fail to find itself. Any
+        // other copy (the installer window's program) deletes them in place.
         let setup = paths.dest("setup", os);
+        let exe = fs::canonicalize(env::current_exe()?)?;
+        let installed = fs::canonicalize(&setup).is_ok_and(|s| exe.starts_with(s));
         let changes_setup = plan.steps.iter().any(|s| match s {
             txn::Step::Rename { to, .. } => to == &setup,
-            txn::Step::Delete { path } => path.starts_with(&setup),
+            txn::Step::Delete { path } => installed && path.starts_with(&setup),
             _ => false,
         });
         if !cfg!(windows) && changes_setup && !args.txn_child {
