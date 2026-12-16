@@ -415,6 +415,31 @@ fn purge_asks_once_and_deletes_only_the_files_its_plan_named() {
     }
     assert!(!data.exists(), "data directory left behind");
 }
+/// A models folder that is a symlink keeps its index with the models it leaves outside the data
+/// directory: nothing is deleted through the link.
+#[cfg(unix)]
+#[test]
+fn purge_leaves_a_symlinked_models_folders_index() {
+    let f = Fixture::new();
+    let (data, model, _) = purge_fixture(&f);
+    let outside = f.temp.0.join("outside-models");
+    fs::rename(data.join("models"), &outside).unwrap();
+    std::os::unix::fs::symlink(&outside, data.join("models")).unwrap();
+    let out = f.run(&["uninstall", "--purge", "--yes"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains(&format!(
+        "Left model outside the data directory: {}",
+        model.display()
+    )));
+    for name in ["m3.gguf", "index.json", ".index.lock"] {
+        assert!(
+            outside.join(name).exists(),
+            "{name} deleted through the link"
+        );
+    }
+    assert!(!f.root.exists(), "install root left behind");
+}
 
 #[test]
 fn explicit_selftest_failure_restores_components_receipt_and_offline_manifest() {

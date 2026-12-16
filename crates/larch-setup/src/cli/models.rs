@@ -297,12 +297,14 @@ pub(super) fn purge(roots: &Roots, receipt: Option<&Receipt>, delete: &[PathBuf]
     let (entries, files) = recorded(roots, receipt)?;
     let models = data.join("models");
     let canonical = fs::canonicalize(&data)?;
+    // The folder holding `p` really is in the data directory, not reached through a symlink out of it.
+    let inside = |p: &Path| {
+        p.parent()
+            .and_then(|p| fs::canonicalize(p).ok())
+            .is_some_and(|p| p.starts_with(&canonical))
+    };
     for p in files {
-        let inside = p.starts_with(&models)
-            && p.parent()
-                .and_then(|p| fs::canonicalize(p).ok())
-                .is_some_and(|p| p.starts_with(&canonical));
-        if !inside {
+        if !(p.starts_with(&models) && inside(&p)) {
             eprintln!("Left model outside the data directory: {}", p.display());
             continue;
         }
@@ -330,8 +332,9 @@ pub(super) fn purge(roots: &Roots, receipt: Option<&Receipt>, delete: &[PathBuf]
     let known = known(&data)?;
     let mut other = Vec::new();
     unknown(&data, &known, &mut other)?;
-    // The index and its lock go too (reading the index made the lock), so nothing of Larch's is left.
-    for p in &known {
+    // The index and its lock go too (reading the index made the lock), so nothing of Larch's is left;
+    // a symlinked models folder keeps its index with the models left outside the data directory.
+    for p in known.iter().filter(|p| inside(p)) {
         known_tree(p)?;
     }
     for p in other {
