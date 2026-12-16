@@ -116,7 +116,8 @@ pub struct GenParams {
     pub class: Class,
     /// Sample only output the grammar allows ([`Grammar`]), e.g. a tool call or a JSON answer
     /// ([`json_schema_regex`]); None leaves sampling as it is. An untriggered grammar constrains
-    /// the first token, so a thinking model needs `thinking: Some(false)`. Refused with
+    /// the first token, so a thinking model needs `thinking: Some(false)` (not Inkling 2, whose
+    /// grammar holds a message that is no thinking one: `Runtime::framed`). Refused with
     /// `score_ids`; a bad or empty pattern is `InvalidRequest(GRAMMAR_PATTERN)`, one past the
     /// DFA size limit `InvalidRequest(GRAMMAR_SIZE)`.
     pub grammar: Option<Grammar>,
@@ -451,7 +452,9 @@ impl Runtime {
         // Inkling 2 may open any number of thinking messages, so once its budget is spent the
         // continuation stops at the next one's tag, and the stream closes it at once
         // (`TextStream::close`), as llama.cpp's budget re-arms on each. An untriggered grammar
-        // holds a text message or a call, never a thinking one, so it needs no stop.
+        // holds a text message or a call, never a thinking one, so it needs no stop, and no cut:
+        // a cut after the framed grammar's header closes it as a thinking message, which the
+        // grammar's replay skips, and the answer went on without its header.
         let reopen = self
             .thinking_tag()
             .filter(|_| p.grammar.as_ref().is_none_or(|g| g.trigger.is_some()));
@@ -461,7 +464,7 @@ impl Runtime {
                 request.stop_tokens.push(tag);
                 Some(request.clone())
             }
-            (Some(0), None) if self.thinking_tag().is_some() => None,
+            (Some(_), None) if self.thinking_tag().is_some() => None,
             (Some(budget), _) if budget < request.max_tokens => {
                 let mut next = request.clone();
                 next.stop_tokens.extend(reopen);
@@ -492,8 +495,8 @@ impl Runtime {
     /// message, as llama.cpp's response format is (common/parsers/inkling.cpp): otherwise its first
     /// token can be no header, and the model, made to start mid-message, wrote junk ("解释解释…").
     /// The stream drops the message's tags (`TextStream::framed`), so the caller reads the pattern's
-    /// text alone. The thinking message llama.cpp allows first is not: an untriggered grammar asks
-    /// for thinking off ([`GenParams::grammar`]).
+    /// text alone. The thinking message llama.cpp allows first is not, so the reply holds no
+    /// thinking whatever the effort, and a thinking budget takes no cut (`Runtime::submit`).
     pub(crate) fn framed<'a>(&self, g: &'a Grammar) -> Cow<'a, str> {
         use crate::toolcall::{Family, escape, family_for};
         let header = escape("<|message_model|>");

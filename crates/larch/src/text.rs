@@ -1282,6 +1282,49 @@ pub(crate) mod tests {
         );
     }
 
+    /// An untriggered grammar on Inkling 2 holds one text message, never a thinking one, so a
+    /// budget takes no cut: a one-token budget cut its header, the close made it a thinking
+    /// message the grammar's replay skipped, and the text message came without its header.
+    #[test]
+    fn an_inkling_grammar_takes_no_budget_cut() {
+        // The walk is the framed grammar's text message; `<|content_thinking|>` is there for the
+        // close a cut would feed.
+        let v = inkling_with(&[
+            ("<|message_model|>", 3),
+            ("<|content_text|>", 3),
+            ("<a0>", 4),
+            ("<|end_message|>", 3),
+            ("<|content_thinking|>", 3),
+        ]);
+        let mut session = v.session(SessionOptions::default());
+        let p = GenParams {
+            temperature: Some(0.0),
+            hide_thinking: true,
+            thinking_budget: Some(1),
+            max_tokens: 64,
+            grammar: Some(crate::api::Grammar {
+                trigger: None,
+                pattern: "<a0>".into(),
+            }),
+            ..GenParams::default()
+        };
+        let (mut text, mut done) = (String::new(), None);
+        for event in session.send("q", p).unwrap() {
+            match event {
+                TextEvent::Text { delta, .. } => text.push_str(&delta),
+                TextEvent::Done {
+                    finish,
+                    thinking,
+                    timings,
+                    ..
+                } => done = Some((finish, thinking, timings.thinking_cut)),
+                e => panic!("{e:?}"),
+            }
+        }
+        assert_eq!(text, "<a0>");
+        assert_eq!(done, Some((Finish::Eos, None, false)));
+    }
+
     #[test]
     fn a_canceller_taken_before_a_budget_cut_cancels_the_continuation() {
         let v = thinker();
