@@ -67,7 +67,11 @@ impl Fixture {
         }
     }
     fn command(&self, args: &[&str]) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_larch-setup"));
+        self.command_at(env!("CARGO_BIN_EXE_larch-setup"), args)
+    }
+    /// The same command, run by the setup program at `exe`.
+    fn command_at(&self, exe: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> Command {
+        let mut c = Command::new(exe);
         c.args(args)
             .env("LARCH_INSTALL_ROOT", &self.root)
             .env("LARCH_SETUP_TEST_ROOTS", &self.temp.0)
@@ -438,6 +442,52 @@ fn purge_asks_once_and_deletes_only_the_files_its_plan_named() {
         assert!(!p.exists());
     }
     assert!(!data.exists(), "data directory left behind");
+}
+/// Puts this build of setup where the install put setup's (a fake), so a command runs from the
+/// installed setup, as `larch-setup` on PATH does; an uninstall's Delete steps check no hashes.
+#[cfg(unix)]
+fn installed_setup(f: &Fixture) -> PathBuf {
+    let exe = f.root.join("setup/larch-setup");
+    // A new file, not one written over: macOS kills a program whose signed file changed in place.
+    fs::remove_file(&exe).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_larch-setup"), &exe).unwrap();
+    exe
+}
+/// The installed setup deletes its own folder, so it finishes the uninstall from a copy. (On
+/// Windows the installed setup hands over to its copy and exits; that is not awaited here.)
+#[cfg(unix)]
+#[test]
+fn uninstall_finishes_from_the_installed_setup() {
+    let f = Fixture::new();
+    f.initial();
+    f.good(&["install", "--cli", "--app", "--flavour", FLAVOUR, "--yes"]);
+    let out = f
+        .command_at(installed_setup(&f), &["uninstall", "--yes"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!f.root.exists(), "install root left behind");
+}
+#[cfg(unix)]
+#[test]
+fn purge_finishes_from_the_installed_setup() {
+    let f = Fixture::new();
+    let (data, model, unknown) = purge_fixture(&f);
+    let out = f
+        .command_at(installed_setup(&f), &["uninstall", "--purge", "--yes"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_purged(&f, &data, &model);
+    assert!(unknown.iter().all(|p| p.exists()));
 }
 /// A models folder that is a symlink keeps its index with the models it leaves outside the data
 /// directory: nothing is deleted through the link.
