@@ -88,7 +88,7 @@ Use `X.Y.Z` for the version. Run the local steps from a checkout of the tagged c
    Anyway, and install. Check what was installed, then clear the variable:
 
    ```sh
-   larch-setup status        # in a new terminal: channel: candidate; every component at X.Y.Z
+   larch-setup status        # in a new terminal: Channel: candidate; every component at X.Y.Z
    xattr -p com.apple.quarantine ~/Applications/Larch.app   # must say "No such xattr"
    launchctl unsetenv LARCH_SETUP_CHANNEL
    ```
