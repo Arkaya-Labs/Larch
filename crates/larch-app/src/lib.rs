@@ -873,7 +873,7 @@ impl App {
         // `set_max_context` holds while it takes this one.
         let saved = *lock(&self.inner.max_context_saved);
         let (hf_endpoint, hf_endpoint_env) = self.inner.hub.endpoint_state();
-        let (hf_token, hf_token_env) = self.inner.hub.token_state();
+        let (hf_token, hf_token_hub, hf_token_env) = self.inner.hub.token_state();
         AppState {
             health,
             model: st.model.as_ref().map(|m| m.path.clone()),
@@ -904,6 +904,7 @@ impl App {
             hf_endpoint,
             hf_endpoint_env,
             hf_token,
+            hf_token_hub,
             hf_token_env,
         }
     }

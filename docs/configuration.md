@@ -22,7 +22,7 @@ Inside it:
 | `agent/log/` | The agent's audit log, one `.jsonl` file per day |
 | `doc-cache/` | Documents Larch has read, kept for after a restart. **Settings > Advanced > Disk use** clears it |
 | `settings.json` | The app's model libraries, "Let tasks use the web", and the context window and Hugging Face address saved in **Settings > Advanced** |
-| `hf-token.json` | The Hugging Face token saved in **Settings > Advanced**, readable by you alone (on Linux and macOS) |
+| `hf-token.json` | The Hugging Face token saved in **Settings > Advanced** and the Hub it was saved for, readable by you alone (on Linux and macOS). It is sent to that Hub alone, while it is the one in use |
 | `dashboard/` | The Dashboard's sources, the entries it kept from them and its refreshes. See [Dashboard](dashboard.md#where-it-is-kept) |
 
 Chats, memory and logs can hold anything you or the model wrote. Treat them as private and redact

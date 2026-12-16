@@ -406,12 +406,16 @@ impl Ecl {
             |s, st, cx| {
                 let hub = st.hf_endpoint.clone();
                 s.adv.hub_in.update(cx, |t, cx| t.set_text(&hub, cx));
-                let sends = (st.hf_token.is_some() || st.hf_token_env)
-                    && st.hf_endpoint != "https://huggingface.co";
+                // HF_TOKEN goes to whichever Hub is in use; a saved token only to its own.
+                let sends = st.hf_token_env && st.hf_endpoint != "https://huggingface.co";
+                let elsewhere = !st.hf_token_env
+                    && (st.hf_token_hub.as_ref()).is_some_and(|h| *h != st.hf_endpoint);
                 s.st = st;
                 s.hf_forget();
                 s.say(if sends {
-                    "Hub saved. Search and downloads use it now, and send it your token."
+                    "Hub saved. Search and downloads use it now, and send it HF_TOKEN."
+                } else if elsewhere {
+                    "Hub saved. Search and downloads use it now, without your saved token, which is for another Hub."
                 } else {
                     "Hub saved. Search and downloads use it now."
                 });
@@ -720,6 +724,16 @@ pub fn page(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
         )
     } else {
         let saved = st.hf_token.clone().filter(|_| !a.token_edit);
+        // A saved token is sent only to the Hub it was saved for, which may not be the one below.
+        let for_hub = match st.hf_token_hub.as_ref().filter(|_| saved.is_some()) {
+            Some(hub) if *hub == st.hf_endpoint => format!(
+                "Saved for {hub}, the Hub below, and sent to that Hub alone. Kept in the data folder, readable by you alone."
+            ),
+            Some(hub) => format!(
+                "Saved for {hub}, and sent to that Hub alone: not to the Hub below. Replace it to save a token for the Hub below."
+            ),
+            None => "For gated models whose license you accepted on huggingface.co, or your mirror's own token. Saved for the Hub below and sent to that Hub alone. Kept in the data folder, readable by you alone.".into(),
+        };
         stack()
             .child(match saved {
                 Some(hint) => line()
@@ -765,10 +779,7 @@ pub fn page(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
                         ))
                     }),
             })
-            .child(help(
-                th,
-                "For gated models whose license you accepted on huggingface.co, or your mirror's own token. Kept in the data folder, readable by you alone, and sent only to the Hub below.",
-            ))
+            .child(help(th, for_hub))
     };
     let hub = if st.hf_endpoint_env {
         stack()
@@ -1160,6 +1171,7 @@ mod tests {
             hf_endpoint: "https://mirror.internal.example".into(),
             hf_endpoint_env: false,
             hf_token: Some("hf_…WXYZ".into()),
+            hf_token_hub: Some("https://mirror.internal.example".into()),
             hf_token_env: false,
         };
         let text = diagnostics(

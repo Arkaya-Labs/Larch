@@ -151,6 +151,9 @@ pub struct AppState {
     /// The end of the saved Hugging Face token, to tell it apart (`hf_…abcd`); never the token.
     #[serde(default)]
     pub hf_token: Option<String>,
+    /// The Hub the saved token was saved for: it is sent to that Hub alone, while it is in use.
+    #[serde(default)]
+    pub hf_token_hub: Option<String>,
     /// `HF_TOKEN` is set, and is sent instead of a saved token.
     #[serde(default)]
     pub hf_token_env: bool,

@@ -100,9 +100,15 @@ fn read_saved<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
     }
 }
 
-/// Writes `json` to `path` readable by the user alone, through a synced temporary file.
+/// The temporary file [`write_private`] writes `path` through.
+pub(crate) fn private_temp(path: &Path) -> PathBuf {
+    path.with_extension("json.tmp")
+}
+
+/// Writes `json` to `path` readable by the user alone, through a synced temporary file, which a
+/// failed write deletes: it may hold a secret.
 pub(crate) fn write_private(path: &Path, json: &[u8]) -> Result<(), String> {
-    let temp = path.with_extension("json.tmp");
+    let temp = private_temp(path);
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -116,7 +122,10 @@ pub(crate) fn write_private(path: &Path, json: &[u8]) -> Result<(), String> {
             f.sync_all()
         })
         .and_then(|()| fs::rename(&temp, path))
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+        .map_err(|e| {
+            let _ = fs::remove_file(&temp);
+            format!("cannot write {}: {e}", path.display())
+        })
 }
 
 /// A step tool that runs only while its server (id and install) is still on and trusted, so

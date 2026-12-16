@@ -81,10 +81,10 @@ fn status(status: u16) -> Route {
     }
 }
 
-/// Every request's path and `Range` header.
-type Log = Mutex<Vec<(String, Option<String>)>>;
+/// Every request's path, `Range` header and `Authorization` header.
+type Log = Mutex<Vec<(String, Option<String>, Option<String>)>>;
 
-/// A local Hub; `log` has every request's path and `Range` header.
+/// A local Hub; `log` has every request's path, `Range` header and `Authorization` header.
 struct Hub {
     base: String,
     routes: Arc<Mutex<HashMap<String, Route>>>,
@@ -151,8 +151,17 @@ impl Hub {
     fn ranges(&self, path: &str) -> Vec<Option<String>> {
         let log = self.log.lock().unwrap();
         log.iter()
-            .filter(|(p, _)| p == path)
-            .map(|(_, r)| r.clone())
+            .filter(|(p, ..)| p == path)
+            .map(|(_, r, _)| r.clone())
+            .collect()
+    }
+
+    /// The `Authorization` header of each request for `path`.
+    fn auths(&self, path: &str) -> Vec<Option<String>> {
+        let log = self.log.lock().unwrap();
+        log.iter()
+            .filter(|(p, ..)| p == path)
+            .map(|(.., a)| a.clone())
             .collect()
     }
 }
@@ -162,19 +171,23 @@ fn serve(mut stream: TcpStream, routes: &Mutex<HashMap<String, Route>>, log: &Lo
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
     let path = line.split(' ').nth(1).unwrap_or_default().to_owned();
-    let mut range = None;
+    let (mut range, mut auth) = (None, None);
     loop {
         let mut h = String::new();
         if reader.read_line(&mut h).unwrap() == 0 || h == "\r\n" {
             break;
         }
-        if let Some((k, v)) = h.split_once(':')
-            && k.eq_ignore_ascii_case("range")
-        {
-            range = Some(v.trim().to_owned());
+        if let Some((k, v)) = h.split_once(':') {
+            if k.eq_ignore_ascii_case("range") {
+                range = Some(v.trim().to_owned());
+            } else if k.eq_ignore_ascii_case("authorization") {
+                auth = Some(v.trim().to_owned());
+            }
         }
     }
-    log.lock().unwrap().push((path.clone(), range.clone()));
+    log.lock()
+        .unwrap()
+        .push((path.clone(), range.clone(), auth));
     let route = routes
         .lock()
         .unwrap()
@@ -1237,4 +1250,103 @@ fn a_moe_search_keeps_the_experts_models() {
     let got = app.hf_search("Qwen MoE GGUF", "downloads", 1).unwrap();
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].repo, "org/Qwen3.5-35B-A3B-GGUF");
+}
+
+const TOKEN: &str = "hf_abcdefghijklmnopWXYZ";
+/// A search the local Hubs answer with no repos.
+const SEARCH: &str = "/api/models?filter=gguf&sort=downloads&direction=-1&limit=5&expand%5B%5D=downloads&expand%5B%5D=tags&expand%5B%5D=gguf&expand%5B%5D=pipeline_tag";
+
+/// A listing's next page is fetched only from the Hub itself (its scheme, host and port): a link
+/// to another port, host or scheme ends the listing there, and is sent nothing, the token least.
+#[test]
+fn a_next_page_off_the_hub_is_not_fetched() {
+    let (hub, other) = (Hub::start(), Hub::start());
+    let (app, _rx, _dir) = app(&hub);
+    app.set_hf_token(Some(TOKEN)).unwrap();
+    for h in [&hub, &other] {
+        h.route("/next", file(b"[]".to_vec()));
+    }
+    let a = bytes(100, 1);
+    let port = hub.base.rsplit(':').next().unwrap();
+    for next in [
+        format!("{}/next", other.base),
+        format!("http://localhost:{port}/next"),
+        format!("https://127.0.0.1:{port}/next"),
+    ] {
+        let page = json!([entry("model-Q8_0.gguf", &a, Some(sha(&a)))]);
+        let mut first = file(page.to_string().into_bytes());
+        first
+            .headers
+            .push(("Link".into(), format!("<{next}>; rel=\"next\"")));
+        hub.route("/api/models/org/model/tree/main?recursive=true", first);
+        assert_eq!(app.hf_files("org/model").unwrap().len(), 1, "{next}");
+        assert_eq!(hub.auths("/next"), [], "{next}");
+        assert!(other.log.lock().unwrap().is_empty(), "{next}");
+    }
+}
+
+/// A token saved in Settings goes only to the Hub it was saved for: not to another Hub chosen
+/// after, and again once that Hub is back.
+#[test]
+fn a_saved_token_goes_only_to_its_hub() {
+    // `HF_TOKEN` is sent in its place, to whichever Hub is in use.
+    if std::env::var_os("HF_TOKEN").is_some() {
+        return;
+    }
+    let (a, b) = (Hub::start(), Hub::start());
+    let (app, _rx, _dir) = app(&a);
+    app.set_hf_token(Some(TOKEN)).unwrap();
+    for h in [&a, &b] {
+        h.route(SEARCH, file(b"[]".to_vec()));
+    }
+    app.hf_search("", "downloads", 5).unwrap();
+    app.set_hf_endpoint(&b.base);
+    app.hf_search("", "downloads", 5).unwrap();
+    app.set_hf_endpoint(&a.base);
+    app.hf_search("", "downloads", 5).unwrap();
+    let bearer = Some(format!("Bearer {TOKEN}"));
+    assert_eq!(a.auths(SEARCH), [bearer.clone(), bearer]);
+    assert_eq!(b.auths(SEARCH), [None]);
+    assert_eq!(app.app_state().hf_token_hub, Some(a.base.clone()));
+}
+
+/// A token saved before a saved token named its Hub (an hf-token.json with no `hub`) is
+/// huggingface.co's: it is still shown, and not sent to another Hub.
+#[test]
+fn a_token_saved_without_its_hub_is_huggingface_cos() {
+    if std::env::var_os("HF_TOKEN").is_some() {
+        return;
+    }
+    let hub = Hub::start();
+    let dir = Temp::new();
+    fs::write(
+        dir.0.join("hf-token.json"),
+        json!({ "token": TOKEN }).to_string(),
+    )
+    .unwrap();
+    let app = App::new(dir.0.clone(), CPU, |_| {}).unwrap();
+    app.set_hf_endpoint(&hub.base);
+    hub.route(SEARCH, file(b"[]".to_vec()));
+    app.hf_search("", "downloads", 5).unwrap();
+    assert_eq!(hub.auths(SEARCH), [None]);
+    let st = app.app_state();
+    assert_eq!(st.hf_token.as_deref(), Some("hf_…WXYZ"));
+    assert_eq!(st.hf_token_hub.as_deref(), Some("https://huggingface.co"));
+}
+
+/// A save that fails leaves no temporary copy of the token, and Remove deletes one an earlier
+/// save left.
+#[test]
+fn no_copy_of_the_token_is_left_behind() {
+    let dir = Temp::new();
+    let app = App::new(dir.0.clone(), CPU, |_| {}).unwrap();
+    let (saved, temp) = (dir.0.join("hf-token.json"), dir.0.join("hf-token.json.tmp"));
+    // A folder in the file's place: the save cannot move its temporary file there.
+    fs::create_dir_all(saved.join("x")).unwrap();
+    assert!(app.set_hf_token(Some(TOKEN)).is_err());
+    assert!(!temp.exists(), "a failed save left its temporary file");
+    fs::remove_dir_all(&saved).unwrap();
+    fs::write(&temp, TOKEN).unwrap();
+    app.set_hf_token(None).unwrap();
+    assert!(!temp.exists() && !saved.exists());
 }

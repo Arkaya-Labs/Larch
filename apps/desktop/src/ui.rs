@@ -1034,6 +1034,7 @@ impl Ecl {
                 hf_endpoint: String::new(),
                 hf_endpoint_env: false,
                 hf_token: None,
+                hf_token_hub: None,
                 hf_token_env: false,
             },
             models: Vec::new(),
