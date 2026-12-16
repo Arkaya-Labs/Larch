@@ -609,9 +609,11 @@ PL_ST_WIDE(64, 1)
 // row's sums are its own in any tile, so the outputs keep their bits). One threadgroup of a multiple of 32 threads, at
 // most 1024 (backend.mm: 256; perf.mm: the routes rounded up to a power of two, 32 to 1024). Bindings: ids (i32
 // [pairs], each in [0, experts)), tiles (`pairs` of them, then pl_moe_grids with args.grids), grouped routes (`pairs`),
-// args. experts <= 512, tile_rows >= 1. Threadgroup memory: 12,544 bytes (PL_GROUP_MAX_PAIRS 4096), at any pairs.
+// table (i32 [experts] with args.remap, else any buffer, unread), args. experts <= 512, tile_rows >= 1. Threadgroup
+// memory: 12,544 bytes (PL_GROUP_MAX_PAIRS 4096), at any pairs.
 kernel void vv_pl_moe_group(device const int *ids [[buffer(0)]], device pl_moe_tile *tiles [[buffer(1)]],
-                            device uint *routes [[buffer(2)]], constant pl_group_args &p [[buffer(3)]],
+                            device uint *routes [[buffer(2)]], device const uchar *table [[buffer(3)]],
+                            constant pl_group_args &p [[buffer(4)]],
                             uint t [[thread_index_in_threadgroup]], uint threads [[threads_per_threadgroup]],
                             uint simd_group [[simdgroup_index_in_threadgroup]],
                             uint lane [[thread_index_in_simdgroup]]) {
@@ -662,8 +664,15 @@ kernel void vv_pl_moe_group(device const int *ids [[buffer(0)]], device pl_moe_t
     const uint count = atomic_load_explicit(&counts[e], memory_order_relaxed),
                column = count <= p.column_rows ? 1u : 0u;
     firsts[e] = row_at;
+    // remap: expert e's place in the store (vv_moe_remap's); a tile of no routes is never written, so an expert no
+    // route picks never reads its table entry.
+    uint place = e;
+    if (p.remap && count) {
+      const int s = *reinterpret_cast<device const int *>(table + ulong(e) * p.table_rs);
+      place = s >= 0 ? uint(s) : uint(int(p.split) - 1 - s);
+    }
     for (uint done = 0; done < count; done += rows)
-      tiles[tile_at++] = pl_moe_tile{e, row_at + done, min(rows, count - done), column};
+      tiles[tile_at++] = pl_moe_tile{place, row_at + done, min(rows, count - done), column};
     row_at += count;
   }
   for (uint i = tile_count + t; i < pairs; i += threads) tiles[i] = pl_moe_tile{0u, 0u, 0u, 0u};
