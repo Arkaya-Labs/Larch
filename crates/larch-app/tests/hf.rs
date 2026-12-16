@@ -8,7 +8,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, AtomicUsize, Ordering, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, Ordering::SeqCst},
         mpsc::{Receiver, channel},
     },
     time::{Duration, Instant},
@@ -726,6 +726,70 @@ fn a_download_out_of_tries_keeps_its_part_and_resumes_later() {
     );
     assert_eq!(fs::read(dir.0.join("models/model-Q8_0.gguf")).unwrap(), a);
     assert!(!part.exists());
+}
+
+/// A download whose thread panics (here in a progress event) still ends: it fails with Try again,
+/// keeps what came down in its part and is listed as failed, and the next download of the file is
+/// not refused as already downloading but resumes from the part.
+#[test]
+fn a_panicking_download_fails_keeps_its_part_and_resumes_later() {
+    let hub = Hub::start();
+    let dir = Temp::new();
+    let (tx, rx) = channel();
+    let armed = Arc::new(AtomicBool::new(true));
+    let trip = armed.clone();
+    let app = App::new(dir.0.clone(), CPU, move |e| {
+        if let Event::DownloadProgress(p) = &e
+            && p.received_bytes > 0
+            && trip.swap(false, SeqCst)
+        {
+            panic!("the progress event fails");
+        }
+        let _ = tx.send(e);
+    })
+    .unwrap();
+    app.set_hf_endpoint(&hub.base);
+    app.set_model_dirs(Vec::new());
+    let a = bytes(3 << 20, 7);
+    hub.tree(
+        "org/model",
+        json!([entry("model-Q8_0.gguf", &a, Some(sha(&a)))]),
+        json!([]),
+    );
+    // Slow, so a progress event goes out part-way.
+    let path = "/org/model/resolve/main/model-Q8_0.gguf";
+    let mut slow = file(a.clone());
+    slow.slow = true;
+    hub.route(path, slow);
+    let id = app
+        .download_model("org/model", "model-Q8_0.gguf", None)
+        .unwrap();
+    let Event::DownloadFailed(f) = end(&rx, &id) else {
+        panic!("not failed")
+    };
+    assert!(
+        !f.cancelled && f.message.contains("Try again"),
+        "{}",
+        f.message
+    );
+    assert!(!armed.load(SeqCst), "nothing panicked");
+    assert_eq!(app.list_downloads().unwrap()[0].state, "failed");
+    let part = fs::read(dir.0.join("models/model-Q8_0.gguf.part")).unwrap();
+    assert!(!part.is_empty() && part[..] == a[..part.len()]);
+
+    hub.route(path, file(a.clone()));
+    let id = app
+        .download_model("org/model", "model-Q8_0.gguf", None)
+        .unwrap();
+    assert!(matches!(end(&rx, &id), Event::DownloadDone(_)));
+    assert_eq!(
+        hub.ranges(path),
+        [
+            Some("bytes=0-".to_owned()),
+            Some(format!("bytes={}-", part.len()))
+        ]
+    );
+    assert_eq!(fs::read(dir.0.join("models/model-Q8_0.gguf")).unwrap(), a);
 }
 
 /// A download lands in the library asked for, counts as downloaded in every library, and an unknown

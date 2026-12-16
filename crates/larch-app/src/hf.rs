@@ -937,27 +937,32 @@ impl App {
             total_bytes: remote.file.size_bytes,
             bytes_per_sec: 0.,
         }));
-        let (inner, job_id, owned) = (self.inner.clone(), id.clone(), repo.to_owned());
+        let (inner, job_id, owned, name) = (
+            self.inner.clone(),
+            id.clone(),
+            repo.to_owned(),
+            file.to_owned(),
+        );
         std::thread::Builder::new()
             .name("larch-download".into())
-            .spawn(move || inner.download(&job_id, &owned, remote, plan, &stop))
-            .map_err(|e| {
-                // No thread will end the job: end it here as a failed download ends, or the row the
-                // window already shows reads as downloading for good.
-                let message = format!("The download could not start: {e}");
-                if let Some(j) = lock(&self.inner.hub.jobs)
-                    .iter_mut()
-                    .find(|j| j.info.id == id)
-                {
-                    j.info.state = "failed".into();
-                }
-                (self.inner.emit)(Event::DownloadFailed(DownloadFailed {
-                    id: id.clone(),
-                    repo: repo.into(),
-                    file: file.into(),
-                    message: message.clone(),
-                    cancelled: false,
+            .spawn(move || {
+                let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    inner.download(&job_id, &owned, remote, plan, &stop)
                 }));
+                // A panic (a bug) ends the job too, or it stays running until a restart: refused as
+                // already downloading, its bytes held against other downloads' room. What came
+                // down stays in its `.part` file for the next try.
+                if run.is_err() {
+                    let message =
+                        "The download stopped on an internal error. Try again to resume it.";
+                    inner.fail(&job_id, &owned, &name, message.into());
+                }
+            })
+            .map_err(|e| {
+                // No thread will end the job: end it here, or the row the window already shows
+                // reads as downloading for good.
+                let message = format!("The download could not start: {e}");
+                self.inner.fail(&id, repo, file, message.clone());
                 message
             })?;
         Ok(id)
@@ -1012,6 +1017,25 @@ impl Inner {
             .iter()
             .any(|d| downloaded(d, remote.files()))
             || (self.hf_cache()).is_some_and(|c| cached(&repo_dir(&c, repo), remote.files()))
+    }
+
+    /// Ends running download `id` as a failed download ends, with `message`. One that already
+    /// ended keeps its end.
+    fn fail(&self, id: &str, repo: &str, file: &str, message: String) {
+        let mut jobs = lock(&self.hub.jobs);
+        let Some(j) = (jobs.iter_mut()).find(|j| j.info.id == id && j.info.state == "running")
+        else {
+            return;
+        };
+        j.info.state = "failed".into();
+        drop(jobs);
+        (self.emit)(Event::DownloadFailed(DownloadFailed {
+            id: id.into(),
+            repo: repo.into(),
+            file: file.into(),
+            message,
+            cancelled: false,
+        }));
     }
 
     /// Runs one download on its own thread and sends how it ended.
