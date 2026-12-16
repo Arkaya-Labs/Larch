@@ -1047,10 +1047,10 @@ re!(
     r"(?:^|\n)[ \t]*(?:(?:<tool_call>|<function-call>|<\|python_tag\|>|\[TOOL_CALLS\])\s*(?:(?:[\[{]|<function=)[\s\S]*)?|<function=[^>\n]+>[\s\S]*)$"
 );
 
-/// A step's reasoning as shown and copied: without the calls it ends with, read as the agent
-/// reads them (`larch_agent::parse::terminal_calls`). The model made those calls inside its
-/// think block and they ran as tool steps, so their markup is no reasoning to read. A call the
-/// reasoning goes on past was only considered, and stays.
+/// A step's reasoning without the calls it ends with, read as the agent reads them
+/// (`larch_agent::parse::terminal_calls`): what it shows once those calls ran as tool steps
+/// (`Thread::steps`), as their markup is then no reasoning to read. A call the reasoning goes on
+/// past was only considered, and stays.
 pub fn reasoning_words(text: &str) -> &str {
     use larch_agent::parse::{Family, terminal_calls};
     let end = terminal_calls(Family::Qwen3, text).map_or(text.len(), |(at, _)| at);

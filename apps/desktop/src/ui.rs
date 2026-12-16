@@ -362,6 +362,15 @@ impl Thread {
     }
 
     fn steps(&mut self) -> &mut Vec<Step> {
+        // A call straight after a step's reasoning is the agent running the calls that reasoning
+        // ends with: their markup is no reasoning to read. A trailing call that never ran (words
+        // came after it) stays shown.
+        // shortcut: a call written after `</think>`, or by a retry that thinks nothing, straight
+        // after reasoning that ends on a call it never ran hides that one too; carry the span on
+        // `ToolCall` if that misleads.
+        if let Some(Item::Reasoning { text, .. }) = self.items.last_mut() {
+            *text = logic::reasoning_words(text).to_owned();
+        }
         if !matches!(self.items.last(), Some(Item::Steps(_))) {
             self.items.push(Item::Steps(Vec::new()));
         }
@@ -5865,8 +5874,9 @@ impl Ecl {
         let message = item
             .and_then(|i| self.threads.get(self.open.as_ref()?)?.items.get(i))
             .and_then(|it| match it {
-                Item::User { text, .. } | Item::Text { text, .. } => Some(text.clone()),
-                Item::Reasoning { text, .. } => Some(logic::reasoning_words(text).to_owned()),
+                Item::User { text, .. }
+                | Item::Text { text, .. }
+                | Item::Reasoning { text, .. } => Some(text.clone()),
                 _ => None,
             });
         // Each row copies its text; a row with none is greyed.
@@ -6306,12 +6316,7 @@ impl Ecl {
                                     .text_size(u(13.))
                                     .line_height(u(20.))
                                     .text_color(th.ink3)
-                                    // A call the model made inside its thinking runs as a
-                                    // tool step; its markup is no reasoning to read.
-                                    .child(self.sel.styled(
-                                        (i, 0, 0),
-                                        logic::reasoning_words(text).to_owned(),
-                                    )),
+                                    .child(self.sel.styled((i, 0, 0), text.trim().to_owned())),
                             )
                         })
                 }
@@ -7703,6 +7708,27 @@ mod tests {
             Item::Reasoning { text: r, open: false },
             Item::Text { text, .. },
         ] if r == "Wait, re-read the table." && text == "PA26 and PA27."));
+    }
+
+    /// A call a step's reasoning ends with is hidden only once it runs as the step after it: one
+    /// the model never ran (it answered in words) stays shown.
+    #[test]
+    fn reasoning_hides_a_call_it_ends_with_only_when_it_ran() {
+        let call = "<tool_call>\n<function=web_answer>\n<parameter=question>\nUS economy now\n</parameter>\n</function>\n</tool_call>";
+        let reasoning = |t: &Thread| match &t.items[1] {
+            Item::Reasoning { text, .. } => text.clone(),
+            other => panic!("{other:?}"),
+        };
+        let mut t = Thread::new("Chat");
+        t.items = vec![asked()];
+        t.reasoning(format!("I should look.\n{call}"));
+        t.delta("It is growing.".into());
+        assert!(reasoning(&t).ends_with(call));
+        let mut t = Thread::new("Chat");
+        t.items = vec![asked()];
+        t.reasoning(format!("I should look.\n{call}\n"));
+        t.steps();
+        assert_eq!(reasoning(&t), "I should look.");
     }
 
     /// A restart to update asks only while something is going, and names what it would stop.
