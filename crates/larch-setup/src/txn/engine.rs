@@ -378,7 +378,7 @@ impl Transaction {
     /// Appends `text` to the setup log; a log that cannot be written is reported on stderr only.
     pub(crate) fn log(&self, text: &str) {
         if let Err(e) = crate::log::Log::new(&self.root).line(text) {
-            eprintln!("setup log write failed: {e}");
+            eprintln!("Setup log write failed: {e}");
         }
     }
     fn commit(&self, journal: &Journal) -> Result<()> {

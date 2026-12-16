@@ -285,7 +285,7 @@ fn locks_refuse_without_writes_and_name_the_shared_holder() {
     let guard = Transaction::acquire(&f.root).unwrap();
     let out = f.run(&["repair", "--yes"]);
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("another larch-setup is running"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Another larch-setup is running"));
     assert_eq!(fs::read(f.root.join("setup.log")).unwrap(), log);
     drop(guard);
     let exe = f
@@ -313,9 +313,9 @@ fn locks_refuse_without_writes_and_name_the_shared_holder() {
     writeln!(holder.stdin.take().unwrap(), "exit").unwrap();
     assert!(holder.wait().unwrap().success());
 }
-#[test]
-fn purge_removes_known_data_and_asks_about_unknown_files() {
-    let f = Fixture::new();
+/// Installs, then fills the data directory with a recorded model, the known trees and a file setup
+/// does not recognize; returns the data directory, the model and that file.
+fn purge_fixture(f: &Fixture) -> (PathBuf, PathBuf, PathBuf) {
     f.initial();
     f.good(&["install", "--cli", "--app", "--flavour", FLAVOUR, "--yes"]);
     let data = f.roots.data_dir();
@@ -340,27 +340,50 @@ fn purge_removes_known_data_and_asks_about_unknown_files() {
     }
     let unknown = data.join("user.txt");
     fs::write(&unknown, "keep").unwrap();
+    (data, model, unknown)
+}
+/// The known data goes either way; the uninstall finishes and leaves no install root behind.
+fn assert_purged(f: &Fixture, data: &std::path::Path, model: &std::path::Path) {
+    assert!(!model.exists());
+    for name in ["chat", "agent", "memory", "logs"] {
+        assert!(!data.join(name).exists());
+    }
+    // The index goes with the models: no models folder is left (reading the index would remake it).
+    assert!(!data.join("models").exists());
+    assert!(!f.root.exists(), "install root left behind");
+}
+#[test]
+fn purge_under_yes_keeps_unrecognized_files() {
+    let f = Fixture::new();
+    let (data, model, unknown) = purge_fixture(&f);
+    let out = f.run(&["uninstall", "--purge", "--yes"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(!err.contains("[y/n]"), "--yes asked: {err}");
+    assert!(err.contains(&format!("Keep unrecognized file {}", unknown.display())));
+    assert_purged(&f, &data, &model);
+    assert_eq!(fs::read_to_string(unknown).unwrap(), "keep");
+}
+#[test]
+fn purge_asks_once_and_deletes_only_the_files_its_plan_named() {
+    let f = Fixture::new();
+    let (data, model, unknown) = purge_fixture(&f);
     let mut child = f
-        .command(&["uninstall", "--purge", "--yes"])
+        .command(&["uninstall", "--purge"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    writeln!(child.stdin.take().unwrap(), "n").unwrap();
+    writeln!(child.stdin.take().unwrap(), "y").unwrap();
     let out = child.wait_with_output().unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(String::from_utf8_lossy(&out.stderr).contains("Unrecognized data file"));
-    assert!(!model.exists());
-    for name in ["chat", "agent", "memory", "logs"] {
-        assert!(!data.join(name).exists());
-    }
-    assert_eq!(fs::read_to_string(unknown).unwrap(), "keep");
-    assert!(larch_fetch::index_read(&data).unwrap().is_empty());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert_eq!(err.matches("[y/n]").count(), 1, "{err}");
+    assert!(err.contains(&format!("Delete unrecognized file {}", unknown.display())));
+    assert_purged(&f, &data, &model);
+    assert!(!unknown.exists());
+    assert!(!data.exists(), "data directory left behind");
 }
 
 #[test]
@@ -420,7 +443,7 @@ fn interactive_model_failure_happens_after_commit_and_yes_keeps_data() {
     assert!(!out.status.success());
     let text = String::from_utf8_lossy(&out.stderr);
     assert!(
-        text.contains("components committed; model download failed"),
+        text.contains("Components committed; model download failed"),
         "{text}"
     );
     assert!(text.contains("https://example.invalid/license"));
@@ -544,7 +567,7 @@ fn a_second_setup_process_exits_busy_while_the_first_fetches() {
         if first.try_wait().unwrap().is_some() {
             let out = first.wait_with_output().unwrap();
             let err = String::from_utf8_lossy(&out.stderr);
-            assert!(err.contains("another larch-setup is running"), "{err}");
+            assert!(err.contains("Another larch-setup is running"), "{err}");
             first = spawn();
         }
         assert!(
@@ -557,7 +580,7 @@ fn a_second_setup_process_exits_busy_while_the_first_fetches() {
     let log = fs::read(f.root.join("setup.log")).unwrap();
     let second = f.run(&["update", "--yes"]);
     assert!(!second.status.success());
-    assert!(String::from_utf8_lossy(&second.stderr).contains("another larch-setup is running"));
+    assert!(String::from_utf8_lossy(&second.stderr).contains("Another larch-setup is running"));
     assert_eq!(fs::read(f.root.join("receipt.json")).unwrap(), receipt);
     assert_eq!(fs::read(f.root.join("setup.log")).unwrap(), log);
     drop(server_files);

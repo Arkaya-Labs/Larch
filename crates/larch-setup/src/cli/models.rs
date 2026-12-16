@@ -210,14 +210,15 @@ fn unknown(dir: &Path, known: &BTreeSet<PathBuf>, out: &mut Vec<PathBuf>) -> Res
     }
     Ok(())
 }
-/// Purges recorded model files and known data trees, asking separately about unknown files.
-pub(super) fn purge(roots: &Roots, receipt: Option<&Receipt>) -> Result<()> {
-    let data = roots.data_dir();
-    if !data.exists() {
-        return Ok(());
-    }
+/// The data trees a purge deletes whole, without naming their files.
+const TREES: [&str; 4] = ["chat", "agent", "memory", "logs"];
+/// The index entries, and every recorded model file: the index's and the receipt's.
+fn recorded(
+    roots: &Roots,
+    receipt: Option<&Receipt>,
+) -> Result<(Vec<larch_fetch::IndexEntry>, BTreeSet<PathBuf>)> {
     let entries = index(roots)?;
-    let models = data.join("models");
+    let models = roots.data_dir().join("models");
     let mut files = BTreeSet::new();
     for e in &entries {
         let p = PathBuf::from(&e.file);
@@ -237,6 +238,42 @@ pub(super) fn purge(roots: &Roots, receipt: Option<&Receipt>) -> Result<()> {
             });
         }
     }
+    Ok((entries, files))
+}
+/// What a purge deletes without naming each file: the model index and the data trees.
+fn known(data: &Path) -> BTreeSet<PathBuf> {
+    let models = data.join("models");
+    let mut known = BTreeSet::from([models.join("index.json"), models.join(".index.lock")]);
+    known.extend(TREES.map(|name| data.join(name)));
+    known
+}
+/// The plan's line for a purge: what it deletes from the data directory.
+pub(super) fn purge_line(roots: &Roots) -> Result<String> {
+    Ok(format!(
+        "Delete your data at {}: models {:.2} GB, chats, memory, logs",
+        roots.data_dir().display(),
+        data_size(roots)? as f64 / 1e9
+    ))
+}
+/// Files in the data directory setup does not recognize (not a recorded model, the index or a data
+/// tree), which the plan names before its one question.
+pub(super) fn unrecognized(roots: &Roots, receipt: Option<&Receipt>) -> Result<Vec<PathBuf>> {
+    let data = roots.data_dir();
+    let mut known = known(&data);
+    known.extend(recorded(roots, receipt)?.1);
+    let mut out = Vec::new();
+    unknown(&data, &known, &mut out)?;
+    Ok(out)
+}
+/// Purges recorded model files and the data trees, and of the unrecognized files only those in
+/// `delete`, the ones the plan named and the user agreed to; any other is left and reported.
+pub(super) fn purge(roots: &Roots, receipt: Option<&Receipt>, delete: &[PathBuf]) -> Result<()> {
+    let data = roots.data_dir();
+    if !data.exists() {
+        return Ok(());
+    }
+    let (entries, files) = recorded(roots, receipt)?;
+    let models = data.join("models");
     let canonical = fs::canonicalize(&data)?;
     for p in files {
         let inside = p.starts_with(&models)
@@ -244,11 +281,11 @@ pub(super) fn purge(roots: &Roots, receipt: Option<&Receipt>) -> Result<()> {
                 .and_then(|p| fs::canonicalize(p).ok())
                 .is_some_and(|p| p.starts_with(&canonical));
         if !inside {
-            eprintln!("left model outside the data directory: {}", p.display());
+            eprintln!("Left model outside the data directory: {}", p.display());
             continue;
         }
         if fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir()) {
-            eprintln!("left unexpected model directory: {}", p.display());
+            eprintln!("Left unexpected model directory: {}", p.display());
             continue;
         }
         match fs::remove_file(&p) {
@@ -268,23 +305,21 @@ pub(super) fn purge(roots: &Roots, receipt: Option<&Receipt>) -> Result<()> {
                 .map_err(|e| Error::Refused(format!("model index: {e}")))?;
         }
     }
-    let mut known = BTreeSet::from([models.join("index.json"), models.join(".index.lock")]);
-    for name in ["chat", "agent", "memory", "logs"] {
-        let p = data.join(name);
-        known_tree(&p)?;
-        known.insert(p);
-    }
     let mut other = Vec::new();
-    unknown(&data, &known, &mut other)?;
+    unknown(&data, &known(&data), &mut other)?;
+    // The index and its lock go too (reading the index made the lock), so nothing of Larch's is left.
+    for p in known(&data) {
+        known_tree(&p)?;
+    }
     for p in other {
-        if ask(&format!(
-            "Unrecognized data file {}. Delete this file?",
-            p.display()
-        ))? {
-            fs::remove_file(&p)?;
-            txn::sync_parent(&p)?;
-        } else {
-            eprintln!("left unrecognized data file: {}", p.display());
+        if !delete.contains(&p) {
+            eprintln!("Left unrecognized data file: {}", p.display());
+            continue;
+        }
+        match fs::remove_file(&p) {
+            Ok(()) => txn::sync_parent(&p)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
     }
     files::empty_dirs(&data)?;

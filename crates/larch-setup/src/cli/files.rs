@@ -152,7 +152,7 @@ pub(crate) fn leftovers(root: &Path) -> Result<()> {
         if entry.file_type()?.is_dir() {
             leftovers(&entry.path())?;
         } else {
-            eprintln!("left user or unrecorded file: {}", entry.path().display());
+            eprintln!("Left user or unrecorded file: {}", entry.path().display());
         }
     }
     Ok(())
