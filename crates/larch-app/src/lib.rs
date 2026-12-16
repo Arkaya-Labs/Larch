@@ -3688,9 +3688,9 @@ fn projector_beside(model: &Path) -> Option<Result<(PathBuf, bool), PathBuf>> {
 
 /// The width of the model at `model` (its `d_model`), from its header; None when that does not read.
 fn model_width(model: &Path) -> Option<u32> {
-    let file = File::open(model).ok()?;
-    let len = file.metadata().ok()?.len();
-    let g = Gguf::read(BufReader::new(file), len).ok()?;
+    // Every shard's header, as the listing and the engine read it: a split model's first shard alone
+    // can hold fewer tensors than its layers, which ModelConfig refuses.
+    let (_, g) = ModelFile::open(model).ok()?;
     ModelConfig::from_gguf(&g).ok().map(|c| c.d_model)
 }
 
