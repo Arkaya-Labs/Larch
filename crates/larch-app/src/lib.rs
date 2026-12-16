@@ -174,12 +174,6 @@ fn window(opts: &mut LoadOptions, set: Option<u32>, coding: bool) {
     }
 }
 
-/// The smallest and largest context window Settings saves ([`App::set_max_context`]): the
-/// engine's `max_context` knob range. The engine also holds a window to the model's training
-/// context.
-const CONTEXT_MIN: u32 = 512;
-const CONTEXT_MAX: u32 = 1 << 20;
-
 /// A Hub address Settings saves: https with a host and nothing after its path, or http to this
 /// computer (a local mirror), so a token is never sent in the clear to another machine.
 fn check_hub(url: &str) -> Result<String, String> {
@@ -913,12 +907,16 @@ impl App {
     /// window is not moved to another): `None` grows it to what memory holds, up to the model's
     /// own. The engine still holds it to the model's training context.
     pub fn set_max_context(&self, n: Option<u32>) -> Result<(), String> {
-        if let Some(n) = n
-            && !(CONTEXT_MIN..=CONTEXT_MAX).contains(&n)
-        {
-            return Err(format!(
-                "Use a context window from {CONTEXT_MIN} to {CONTEXT_MAX} tokens."
-            ));
+        if let Some(n) = n {
+            // The engine's `max_context` knob range; the engine also holds a window to the model's
+            // training context.
+            let knob = larch::knob::spec("max_context").map_err(|e| e.to_string())?;
+            if !(knob.min..=knob.max).contains(&f64::from(n)) {
+                return Err(format!(
+                    "Use a context window from {} to {} tokens.",
+                    knob.min, knob.max
+                ));
+            }
         }
         let libs = self
             .inner
@@ -4396,7 +4394,8 @@ mod tests {
             "a load already placed keeps its window"
         );
         assert!(app.set_max_context(Some(100)).is_err());
-        assert!(app.set_max_context(Some(CONTEXT_MAX + 1)).is_err());
+        let max = larch::knob::spec("max_context").unwrap().max as u32;
+        assert!(app.set_max_context(Some(max + 1)).is_err());
         assert_eq!(
             app.app_state().max_context,
             Some(16384),

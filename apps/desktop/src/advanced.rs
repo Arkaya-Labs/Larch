@@ -13,6 +13,7 @@ use larch_app::contract::*;
 use crate::input::TextInput;
 use crate::logic;
 use crate::pages::{click, field, home_short, set, version_line};
+use crate::tasks::thousands;
 use crate::theme::{Theme, fade};
 use crate::ui::*;
 
@@ -100,19 +101,6 @@ fn parse_window(text: &str) -> Result<u32, String> {
         .ok_or_else(|| "Type the window in tokens, as 24576 or 24k.".to_owned())
 }
 
-/// A token count as "32,768".
-fn tokens(n: u32) -> String {
-    let s = n.to_string();
-    let mut out = String::new();
-    for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
-}
-
 /// Bytes as "1.4 GB" or "212 MB".
 fn size(b: u64) -> String {
     const MIB: f64 = 1024. * 1024.;
@@ -172,13 +160,17 @@ pub fn diagnostics(
     ));
     out.push(format!(
         "Context window: {}{}{}",
-        st.max_context.map_or("Auto".into(), tokens),
+        st.max_context
+            .map_or("Auto".into(), |n| thousands(n.into())),
         if st.max_context_pending {
             " (from the next start)"
         } else {
             ""
         },
-        window_now.map_or(String::new(), |n| format!(" · in use {}", tokens(n)))
+        window_now.map_or(String::new(), |n| format!(
+            " · in use {}",
+            thousands(n.into())
+        ))
     ));
     out.push(format!(
         "Vision: {}",
@@ -540,7 +532,7 @@ pub fn page(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
     let window_help = match (choice, window_now(s)) {
         (0, Some(n)) => format!(
             "As much as memory holds, up to the model's own. Now {} tokens for the loaded model.",
-            tokens(n)
+            thousands(n.into())
         ),
         (0, None) => "As much as memory holds, up to the model's own.".to_owned(),
         _ => "Every model loads with this window, or does not load if it does not fit in memory. \
@@ -863,22 +855,13 @@ pub fn page(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
                 ("Other", "", d.other, th.ink3.into(), false),
             ];
             let total: u64 = parts.iter().map(|p| p.2).sum();
-            let bar = div()
-                .w(u(BAR_W))
-                .h(u(10.))
-                .flex()
-                .rounded(u(5.))
-                .overflow_hidden()
-                .bg(th.sunk)
-                .children(parts.iter().filter(|p| p.2 > 0 && total > 0).map(|p| {
-                    div()
-                        .h_full()
-                        .w(u(BAR_W * p.2 as f32 / total as f32))
-                        .bg(p.3)
-                }));
+            let fills: Vec<(f32, Hsla)> = (parts.iter())
+                .filter(|p| p.2 > 0)
+                .map(|p| (p.2 as f32 / total as f32, p.3))
+                .collect();
             stack()
                 .gap(u(10.))
-                .child(bar)
+                .child(bar(th, &fills, 10.).w(u(BAR_W)))
                 .child(help(
                     th,
                     format!("{} in the data folder and Larch's libraries", size(total)),
@@ -1136,9 +1119,9 @@ mod tests {
 
     #[test]
     fn counts_and_sizes_read_as_people_write_them() {
-        assert_eq!(tokens(32768), "32,768");
-        assert_eq!(tokens(512), "512");
-        assert_eq!(tokens(1_048_576), "1,048,576");
+        assert_eq!(thousands(32768), "32,768");
+        assert_eq!(thousands(512), "512");
+        assert_eq!(thousands(1_048_576), "1,048,576");
         assert_eq!(size(0), "0 B");
         assert_eq!(size(10), "1 KB");
         assert_eq!(size(212 * 1024 * 1024), "212 MB");

@@ -7296,6 +7296,9 @@ impl Render for Ecl {
             &self.mcp_name_in,
             &self.mcp_target_in,
             &self.mcp_paste_in,
+            &self.adv.ctx_in,
+            &self.adv.token_in,
+            &self.adv.hub_in,
         ] {
             i.update(cx, |i, _| i.theme = th);
         }
