@@ -538,14 +538,7 @@ impl Setup {
                         vec!["model".into(), "get".into(), file],
                         cx,
                         move |s, r, cx| {
-                            let note = r.err().map(|e| {
-                                format!(
-                                    "The model download failed: {}. Larch itself is installed \
-                                     and works: open it, go to Models, then Discover, and \
-                                     download a model there.",
-                                    download_cause(&e.message)
-                                )
-                            });
+                            let note = r.err().map(|e| download_cause(&e.message));
                             if note.is_none() {
                                 s.run.step("model", total, total);
                             }
@@ -1229,13 +1222,26 @@ impl Setup {
                     .child(mono("larch chat").text_size(u(13.)).text_color(th.ink)),
             );
         }
-        if let Some(n) = note {
+        // The note is the failed download's cause; the box lists it, then what still works and what to do.
+        if let Some(cause) = note {
+            let item = |text: String| {
+                div()
+                    .flex()
+                    .gap(u(8.))
+                    .child("•")
+                    .child(div().flex_1().child(text))
+            };
             d = d.child(
                 card(th)
                     .border_color(th.lose)
                     .bg(fade(th.lose, 0.08))
                     .text_color(th.ink)
-                    .child(n),
+                    .child(item(format!("What went wrong: {cause}.")))
+                    .child(item("Larch itself is installed and works.".into()))
+                    .child(item(
+                        "To get a model, open Larch, go to Models, then Discover, and download one there."
+                            .into(),
+                    )),
             );
         }
         let mut actions = vec![close(th, if app { Btn::Ghost } else { Btn::Primary }, cx)];
