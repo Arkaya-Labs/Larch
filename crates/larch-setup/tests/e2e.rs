@@ -318,7 +318,8 @@ fn locks_refuse_without_writes_and_name_the_shared_holder() {
     assert!(holder.wait().unwrap().success());
 }
 /// The folders and files Larch writes in the data directory, which a purge deletes without naming.
-const LARCH_DIRS: [&str; 8] = [
+const LARCH_DIRS: [&str; 9] = [
+    "faster",
     "chat",
     "agent",
     "memory",
@@ -328,7 +329,9 @@ const LARCH_DIRS: [&str; 8] = [
     "runtime-service",
     "mcp-logs",
 ];
-const LARCH_FILES: [&str; 6] = [
+const LARCH_FILES: [&str; 8] = [
+    "mcp.json.bad",
+    "desktop.json.bad",
     "settings.json",
     "desktop.json",
     "mcp.json",
@@ -365,7 +368,10 @@ fn purge_fixture(f: &Fixture) -> (PathBuf, PathBuf, [PathBuf; 2]) {
     for name in LARCH_FILES {
         fs::write(data.join(name), "fixture").unwrap();
     }
-    let unknown = [data.join("user.txt"), data.join("dashboard/entries.jsonl")];
+    let unknown = [
+        data.join("user.txt"),
+        data.join("dashboard").join("entries.jsonl"),
+    ];
     fs::create_dir_all(data.join("dashboard")).unwrap();
     for p in &unknown {
         fs::write(p, "keep").unwrap();

@@ -213,7 +213,7 @@ fn unknown(dir: &Path, known: &BTreeSet<PathBuf>, out: &mut Vec<PathBuf>) -> Res
 /// What Larch writes in the data directory (the CLI, agent, app and task service), which a purge
 /// deletes whole without naming its files. Not `dashboard`: docs/dashboard.md promises its files are
 /// named in the plan and deleted only on a yes, so they are unrecognized here.
-const TREES: [&str; 12] = [
+const TREES: [&str; 15] = [
     "chat",
     "agent",
     "memory",
@@ -226,6 +226,11 @@ const TREES: [&str; 12] = [
     "mcp.json",
     "mcp-auth.json",
     "mcp-logs",
+    // Copies set aside when they could not be read (mcp.rs, prefs.rs), and "Faster on this
+    // computer"'s model copies (faster.rs), as big as the models.
+    "mcp.json.bad",
+    "desktop.json.bad",
+    "faster",
 ];
 /// The index entries, and every recorded model file: the index's and the receipt's.
 fn recorded(
