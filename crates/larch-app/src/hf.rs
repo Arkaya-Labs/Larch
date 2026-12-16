@@ -128,17 +128,6 @@ struct Plan {
     note: Option<String>,
 }
 
-impl Plan {
-    /// Bytes of `p` already at the place this plan downloads it: whole, or in its partial file.
-    fn present(&self, p: &Part) -> u64 {
-        let dest = match (&self.cache, &p.sha256) {
-            (Some(dir), Some(sha)) => dir.join("blobs").join(sha),
-            _ => self.library.join(p.name()),
-        };
-        present_at(&dest, p)
-    }
-}
-
 /// Bytes of `p` already at `dest`: whole, or in its partial file.
 fn present_at(dest: &Path, p: &Part) -> u64 {
     let len = |path: &Path| fs::metadata(path).map_or(0, |m| m.len());
@@ -904,7 +893,13 @@ impl App {
         // downloads count whatever disk they write to.
         if let Some(free) = larch_fetch::free_space(plan.cache.as_deref().unwrap_or(&plan.library))
         {
-            let missing: u64 = remote.files().map(|p| p.size - plan.present(p)).sum();
+            // No commit yet: a file's download path (`.0`) does not name one.
+            let to = (plan.cache.clone()).map_or(Target::Library(plan.library.clone()), |c| {
+                Target::Cache(c, String::new())
+            });
+            let missing: u64 = (remote.files())
+                .map(|p| p.size - present_at(&to.paths(p).0, p))
+                .sum();
             let running: u64 = (jobs.iter())
                 .filter(|j| j.info.state == "running")
                 .map(|j| j.info.total_bytes.saturating_sub(j.info.received_bytes))

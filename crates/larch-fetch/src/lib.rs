@@ -705,6 +705,17 @@ pub fn download_parallel(
     download_parallel_in(dest, expected, size, &request, &mut progress, one, left).map_err(full)
 }
 
+/// Runs its closure when dropped by a panic, before a scope joins the thread: the panic goes on.
+struct OnPanic<F: Fn()>(F);
+
+impl<F: Fn()> Drop for OnPanic<F> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            (self.0)();
+        }
+    }
+}
+
 /// [`download_parallel`] past its space check: `left` bytes are still to fetch.
 fn download_parallel_in(
     dest: &Path,
@@ -753,19 +764,12 @@ fn download_parallel_in(
             match rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(piece) => break piece,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if halt.load(Ordering::Relaxed) {
-                        continue;
-                    }
                     // A progress that panics halts the reader first, so the scope ends with this
                     // piece's next read, not once the whole piece and its retries are done.
-                    let going = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        progress(have, fetched.load(Ordering::Relaxed))
-                    }))
-                    .unwrap_or_else(|panic| {
-                        halt.store(true, Ordering::Relaxed);
-                        std::panic::resume_unwind(panic)
-                    });
-                    if !going {
+                    let _halt = OnPanic(|| halt.store(true, Ordering::Relaxed));
+                    if !halt.load(Ordering::Relaxed)
+                        && !progress(have, fetched.load(Ordering::Relaxed))
+                    {
                         halt.store(true, Ordering::Relaxed);
                     }
                 }
@@ -810,87 +814,71 @@ fn download_parallel_in(
     let outcome = std::thread::scope(|scope| {
         for _ in 0..PARALLEL {
             scope.spawn(|| {
-                let work = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    loop {
-                        let start = {
-                            let mut l = lock();
-                            while l.next < size
-                                && l.next >= l.written + AHEAD * PIECE
-                                && !halt.load(Ordering::Relaxed)
-                            {
-                                l = wake.wait(l).unwrap_or_else(PoisonError::into_inner);
-                            }
-                            if l.next >= size || halt.load(Ordering::Relaxed) {
-                                return;
-                            }
-                            let start = l.next;
-                            l.next = (start + PIECE).min(size);
-                            start
-                        };
-                        let len = PIECE.min(size - start);
-                        let got = fetch_piece(
-                            &request,
-                            start,
-                            len,
-                            size,
-                            etag.as_deref(),
-                            &halt,
-                            &fetched,
-                        );
-                        lock().done.insert(start, got);
-                        wake.notify_all();
-                    }
-                }));
                 // The piece a panicking worker took never lands: it stops the others and the
-                // writer, and the scope raises its panic as it ends.
-                if let Err(panic) = work {
-                    stop(true);
-                    std::panic::resume_unwind(panic);
+                // writer, and the scope raises its panic as it ends. Declared first, so it runs
+                // after any guard of the line it holds is dropped.
+                let _stop = OnPanic(|| stop(true));
+                loop {
+                    let start = {
+                        let mut l = lock();
+                        while l.next < size
+                            && l.next >= l.written + AHEAD * PIECE
+                            && !halt.load(Ordering::Relaxed)
+                        {
+                            l = wake.wait(l).unwrap_or_else(PoisonError::into_inner);
+                        }
+                        if l.next >= size || halt.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let start = l.next;
+                        l.next = (start + PIECE).min(size);
+                        start
+                    };
+                    let len = PIECE.min(size - start);
+                    let got =
+                        fetch_piece(&request, start, len, size, etag.as_deref(), &halt, &fetched);
+                    lock().done.insert(start, got);
+                    wake.notify_all();
                 }
             });
         }
-        // The writer: each piece in order as it lands, progress at least every 100 ms.
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            loop {
-                if have == size {
-                    break Ok(());
-                }
-                let next = {
-                    let mut l = lock();
-                    if !l.done.contains_key(&have) {
-                        l = wake
-                            .wait_timeout(l, Duration::from_millis(100))
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .0;
-                    }
-                    l.done.remove(&have)
-                };
-                if !progress(have, fetched.load(Ordering::Relaxed)) {
-                    break Err(Cancelled);
-                }
-                let bytes = match next {
-                    // A worker panicked, or Cancel came as the first piece landed: no worker is
-                    // left to bring this piece.
-                    None if halt.load(Ordering::Relaxed) => break Err(Cancelled),
-                    None => continue,
-                    Some(Err(e)) => break Err(e),
-                    Some(Ok(bytes)) => bytes,
-                };
-                if let Err(e) = file.write_all(&bytes) {
-                    break Err(Write(e));
-                }
-                hash.update(&bytes);
-                have += bytes.len() as u64;
-                lock().written = have;
-                wake.notify_all();
-            }
-        }));
         // A writer that panics (in `progress`) stops the workers as a panicking worker does: they
         // would otherwise wait on a full read-ahead window for good, and the scope never ends.
-        let outcome = outcome.unwrap_or_else(|panic| {
-            stop(true);
-            std::panic::resume_unwind(panic)
-        });
+        let _stop = OnPanic(|| stop(true));
+        // The writer: each piece in order as it lands, progress at least every 100 ms.
+        let outcome = loop {
+            if have == size {
+                break Ok(());
+            }
+            let next = {
+                let mut l = lock();
+                if !l.done.contains_key(&have) {
+                    l = wake
+                        .wait_timeout(l, Duration::from_millis(100))
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0;
+                }
+                l.done.remove(&have)
+            };
+            if !progress(have, fetched.load(Ordering::Relaxed)) {
+                break Err(Cancelled);
+            }
+            let bytes = match next {
+                // A worker panicked, or Cancel came as the first piece landed: no worker is
+                // left to bring this piece.
+                None if halt.load(Ordering::Relaxed) => break Err(Cancelled),
+                None => continue,
+                Some(Err(e)) => break Err(e),
+                Some(Ok(bytes)) => bytes,
+            };
+            if let Err(e) = file.write_all(&bytes) {
+                break Err(Write(e));
+            }
+            hash.update(&bytes);
+            have += bytes.len() as u64;
+            lock().written = have;
+            wake.notify_all();
+        };
         stop(outcome.is_err());
         outcome
     });
