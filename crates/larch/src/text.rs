@@ -771,6 +771,13 @@ impl TextStream {
                             None => continue,
                         }
                     }
+                    // A stop on Inkling 2's thinking tag that could not go on (no room for the
+                    // close, or the cap ended on the tag) ends inside a thinking message, at a cap.
+                    let finish = if self.reopened() {
+                        Finish::Length
+                    } else {
+                        finish
+                    };
                     let done = self.done(finish, usage, timings);
                     let delta = self.decoder.finish();
                     if !delta.is_empty() {
@@ -1341,6 +1348,30 @@ pub(crate) mod tests {
         }
         assert_eq!(text, "<a0>");
         assert_eq!(done, Some((Finish::Eos, None, false)));
+    }
+
+    /// A stop on Inkling 2's thinking tag that cannot go on (here the cap ends on it) ends inside
+    /// a thinking message: at the cap, not the end of the turn.
+    #[test]
+    fn an_inkling_thinking_tag_at_the_cap_ends_at_length() {
+        let v = inkling();
+        let mut session = v.session(SessionOptions::default());
+        let p = GenParams {
+            temperature: Some(0.0),
+            hide_thinking: true,
+            thinking_budget: Some(0),
+            max_tokens: 2,
+            ..GenParams::default()
+        };
+        let mut finish = None;
+        for event in session.send("q", p).unwrap() {
+            match event {
+                TextEvent::Text { delta, .. } => assert_eq!(delta, ""),
+                TextEvent::Done { finish: f, .. } => finish = Some(f),
+                e => panic!("{e:?}"),
+            }
+        }
+        assert_eq!(finish, Some(Finish::Length));
     }
 
     #[test]
