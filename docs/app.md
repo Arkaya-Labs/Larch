@@ -42,7 +42,7 @@ When the agent wants to write a file or run a command, the chat pauses and the r
 
 A file Larch wrote shows as a card under the steps that wrote it. Click the card, or the name of a
 file you attached, to open it in a panel beside the chat; in a narrow window the panel lies over the
-chat. The panel is read only for now.
+chat.
 
 | File | How it shows |
 |---|---|
@@ -55,6 +55,15 @@ Nothing is read until you open a file, and the model reads nothing because you o
 file shows its first 2 MB. There are no syntax colours yet. An open file is read again when Larch
 writes to it and when the window comes back to the front. A drawing's own words use your system's
 fonts, and pictures inside an SVG do not show.
+
+**Edit** turns a text file of up to 64 KB into a plain editor, with lines wrapped and no line
+numbers. **Save** (`Ctrl S`) replaces the file through a temporary copy, so a save that fails leaves
+the old file whole, and keeps its line endings. Larch saves only a file that still exists, and never
+one in a `.git` folder or its own data folder. A file that is not exact UTF-8 text, or that mixes
+line endings, stays read only. If the file changed on disk while you were editing, nothing is
+written until you pick **Reload** or **Save mine**. Changes that are not saved are never dropped
+without asking: closing the panel, opening another file, quitting and closing the window all stop
+first. The Tab key does not type a tab.
 
 When GPU memory is short, an idle chat's working memory (its KV cache) moves to unnamed files in the
 `spill` folder of the app's data folder, so its next message does not read the whole chat again.

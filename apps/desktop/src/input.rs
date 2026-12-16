@@ -8,8 +8,8 @@ use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, LayoutId,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
-    SharedString, Style, TextAlign, TextRun, UTF16Selection, Window, WrappedLine, actions, div,
-    fill, point, prelude::*, px, relative, size,
+    ScrollWheelEvent, SharedString, Style, TextAlign, TextRun, UTF16Selection, Window, WrappedLine,
+    actions, div, fill, point, prelude::*, px, relative, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -74,6 +74,12 @@ pub struct TextInput {
     pub secret: bool,
     /// The right-click menu's window point while it is open.
     menu: Option<Point<Pixels>>,
+    /// A multiline field that takes its parent's whole height and scrolls inside it, by the wheel
+    /// too (a file being edited), instead of growing with its text.
+    pub fill: bool,
+    /// The cursor and the text's length when a filling field last brought the cursor into view:
+    /// it follows the cursor only when one changed, so the wheel can scroll away from it.
+    seen: (usize, usize),
 }
 
 /// What a secret field shows: `*` for each byte of the text.
@@ -112,6 +118,8 @@ impl TextInput {
             theme,
             secret: false,
             menu: None,
+            fill: false,
+            seen: (0, 0),
         }
     }
 
@@ -120,6 +128,17 @@ impl TextInput {
         self.text = text.to_owned();
         self.sel = self.text.len()..self.text.len();
         self.marked = None;
+        cx.notify();
+    }
+
+    /// Replaces the text and puts the cursor and the view at its start: a file opened to edit.
+    pub fn set_text_at_start(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.text = text.to_owned();
+        self.sel = 0..0;
+        self.reversed = false;
+        self.marked = None;
+        self.scroll = px(0.);
+        self.seen = (0, self.text.len());
         cx.notify();
     }
 
@@ -446,6 +465,11 @@ impl TextInput {
     fn mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
         self.selecting = false;
     }
+    /// The wheel over a filling field moves its text; the next paint keeps it inside the text.
+    fn wheel(&mut self, e: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.scroll -= e.delta.pixel_delta(self.line_height).y;
+        cx.notify();
+    }
     fn mouse_move(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.selecting {
             self.select_to(self.index_at(e.position), cx);
@@ -744,6 +768,10 @@ impl Element for Field {
             style.size.height = window.line_height().into();
             return (window.request_layout(style, [], cx), ());
         }
+        if i.fill {
+            style.size.height = relative(1.).into();
+            return (window.request_layout(style, [], cx), ());
+        }
         let f = Font::of(window);
         let id = window.request_measured_layout(style, move |known, avail, window, _| {
             let w = known.width.or(match avail.width {
@@ -800,17 +828,21 @@ impl Element for Field {
             i.lines = lines.clone();
             i.line_height = lh;
             i.bounds = Some(b);
-            // Keep the cursor's row in view when the text is taller than the field.
-            if let Some(p) = i.position(cursor) {
+            // Keep the cursor's row in view when the text is taller than the field; a filling
+            // field only when the cursor moved or the text changed, so its wheel can scroll.
+            let now = (cursor, text.len());
+            if (!i.fill || i.seen != now)
+                && let Some(p) = i.position(cursor)
+            {
                 if p.y < i.scroll {
                     i.scroll = p.y;
                 } else if p.y + lh > i.scroll + b.size.height {
                     i.scroll = p.y + lh - b.size.height;
                 }
             }
-            if height(&lines, lh) <= b.size.height {
-                i.scroll = px(0.);
-            }
+            i.seen = now;
+            let most = (height(&lines, lh) - b.size.height).max(px(0.));
+            i.scroll = i.scroll.clamp(px(0.), most);
             // A one-line field does not wrap: its text moves left so the cursor stays in view (a
             // long command or path hid the caret and what was typed past the edge).
             if !multi {
@@ -874,8 +906,14 @@ impl Element for Field {
                 window.paint_quad(q);
             }
             for (_, line, top) in &s.lines {
+                // Only the rows in the field are drawn: a long text costs what is in view.
+                let y = b.top() + *top - scroll;
+                let tall = lh * (line.wrap_boundaries().len() + 1) as f32;
+                if y + tall < b.top() || y > b.bottom() {
+                    continue;
+                }
                 line.paint(
-                    point(b.left() - scroll_x, b.top() + *top - scroll),
+                    point(b.left() - scroll_x, y),
                     lh,
                     TextAlign::Left,
                     None,
@@ -922,6 +960,9 @@ impl Render for TextInput {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_mouse_move(cx.listener(Self::mouse_move))
+            .when(self.fill, |d| {
+                d.h_full().on_scroll_wheel(cx.listener(Self::wheel))
+            })
             .on_action(cx.listener(Self::dismiss))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::right_down))
             .child(Field { input: cx.entity() })

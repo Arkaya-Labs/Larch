@@ -1751,6 +1751,12 @@ impl App {
         Ok(shown(&list))
     }
 
+    /// Saves the user's own edit of the file at `path` (the app's file panel). See
+    /// [`save_file_in`].
+    pub fn save_file(&self, path: &str, text: &str) -> Result<(), String> {
+        save_file_in(&self.inner.data, path, text)
+    }
+
     /// Starts a plain reply, with no tool, on a foreground seat, which never waits; its text and
     /// end arrive as `chat:<id>` events. A cancel that lands before the reply starts is this
     /// call's cancelled error, with no event; one after it ends with `Done { finish: "cancelled" }`.
@@ -4294,6 +4300,31 @@ fn chat_helper(h: &larch_agent::workers::Helper) -> ChatHelper {
     }
 }
 
+/// Writes `text` to the existing file at the full path `path`, as the agent's write_file writes
+/// one: through a temporary file renamed over it, so a failed save leaves the old file whole; the
+/// file's permissions kept; and never inside a `.git` folder or Larch's own data folder (`data`),
+/// nor through a link that leads elsewhere. The user asked for this write themselves, so nothing
+/// is asked and nothing goes in the agent's audit log.
+fn save_file_in(data: &Path, path: &str, text: &str) -> Result<(), String> {
+    let file = Path::new(path);
+    let folder = (file.parent().filter(|_| file.is_absolute()))
+        .ok_or_else(|| format!("'{path}' is not a full path"))?;
+    if !file.is_file() {
+        return Err(format!("'{path}' is no longer a file; nothing was saved"));
+    }
+    let ctx = larch_agent::tool::ToolCtx {
+        allowed: vec![folder.to_path_buf()],
+        data_dir: data.to_path_buf(),
+        source: String::new(),
+    };
+    let tools = larch_agent::tool::Registry::builtin();
+    let write = tools.get("write_file").ok_or("write_file is missing")?;
+    let args = serde_json::json!({ "path": path, "text": text });
+    let args = write.prepare(&args, &ctx).map_err(|e| e.to_string())?;
+    write.call(&args, &ctx).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4315,6 +4346,46 @@ mod tests {
         assert_eq!((ctx, floor), (default, Some(default)));
         let (ctx, floor, default) = at(None, true);
         assert_eq!((ctx, floor), (default, None));
+    }
+
+    /// The file panel's Save replaces an existing file whole, and refuses what write_file
+    /// refuses: a new file, a path that is not full, a `.git` folder and Larch's own data.
+    #[test]
+    fn a_users_save_writes_only_an_existing_file_outside_git_and_the_data_folder() {
+        let dir = std::env::temp_dir().join(format!(
+            "larch-app-save-file-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let (data, work) = (dir.join("data"), dir.join("work"));
+        fs::create_dir_all(data.join("agent")).unwrap();
+        fs::create_dir_all(work.join(".git")).unwrap();
+        let at = |p: PathBuf| p.to_str().unwrap().to_owned();
+        let file = at(work.join("totals.py"));
+        fs::write(&file, "old\n").unwrap();
+        save_file_in(&data, &file, "new\r\ntext\n").unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "new\r\ntext\n");
+        // Nothing but the file is left beside it.
+        assert_eq!(fs::read_dir(&work).unwrap().count(), 2);
+
+        assert!(save_file_in(&data, &at(work.join("new.py")), "x").is_err());
+        assert!(!work.join("new.py").exists());
+        assert!(save_file_in(&data, "totals.py", "x").is_err());
+        for kept in [
+            work.join(".git").join("config"),
+            data.join("agent").join("audit.log"),
+        ] {
+            fs::write(&kept, "kept").unwrap();
+            assert!(
+                save_file_in(&data, &at(kept.clone()), "x").is_err(),
+                "{kept:?}"
+            );
+            assert_eq!(fs::read_to_string(&kept).unwrap(), "kept");
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

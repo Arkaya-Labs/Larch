@@ -19,8 +19,11 @@ before 1.0, a minor version can change interfaces and file formats.
 ### App
 - **Files beside the chat**: a file Larch wrote shows as a card in the chat, and it or a file you
   attached opens in a panel beside the conversation: code and text with line numbers, Markdown,
-  pictures and SVG drawings, and the text read from a PDF. Read only for now; select and copy work.
+  pictures and SVG drawings, and the text read from a PDF. Select and copy work.
   See [The desktop app](docs/app.md#files-beside-the-chat).
+- **Edit a file beside the chat**: **Edit** in the file panel turns a small text file into an editor,
+  and **Save** (`Ctrl S`) writes it back whole, keeping its line endings. A file that changed on disk
+  meanwhile is not overwritten without asking, and unsaved changes are not dropped without asking.
 - **Dashboard** (preview): a month of your money from the statements, bills, receipts, pay slips
   and mail you add: folders of PDF, text and Markdown files, `.eml` and `.mbox` mail exports, and
   Notion through **Connect an app**. Spending by category, income, subscriptions, bills due in 30

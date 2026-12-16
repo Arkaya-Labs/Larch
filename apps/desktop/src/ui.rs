@@ -49,6 +49,7 @@ actions!(
         Dismiss,
         FocusComposer,
         ToggleSidePanel,
+        SaveFile,
         Quit
     ]
 );
@@ -75,6 +76,7 @@ pub fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new(&k("M-."), StopReply, Some("Ecl")),
         KeyBinding::new(&k("M-l"), FocusComposer, Some("Ecl")),
         KeyBinding::new(&k("M-alt-b"), ToggleSidePanel, Some("Ecl")),
+        KeyBinding::new(&k("M-s"), SaveFile, Some("Ecl")),
         KeyBinding::new("escape", Dismiss, Some("Ecl")),
         // App-wide, so it quits wherever the focus is.
         KeyBinding::new(&k("M-q"), Quit, None),
@@ -92,6 +94,7 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("M-6", "Dashboard"),
     ("M-,", "Settings"),
     ("M-Alt-B", "Show or hide a chat's side panel (Advanced)"),
+    ("M-s", "Save the file you are editing beside a chat"),
     ("Tab … Enter", "Dashboard: go to a figure, show its sources"),
     ("M-q", "Quit"),
     ("Esc", "Close a popover or a dialog"),
@@ -991,6 +994,19 @@ impl Ecl {
                 }
             }),
         ];
+        // The title bar's close with an unsaved edit in the file panel asks first, and closes
+        // only on a yes.
+        let me = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |w, cx| {
+            me.update(cx, |s, cx| {
+                let dirty = s.file_dirty(cx);
+                if dirty {
+                    s.ask_unsaved("Close", w, cx, |_, w, _| w.remove_window());
+                }
+                !dirty
+            })
+            .unwrap_or(true)
+        });
         let install = (installed && !demo)
             .then(|| larch_fetch::install_root().ok())
             .flatten()
@@ -1421,6 +1437,9 @@ impl Ecl {
     /// Hands over to Larch Setup, which installs once this app has quit and then opens it again.
     /// Quitting stops replies and task runs, so it asks first while any is going.
     pub fn restart_to_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file_unsaved(cx) {
+            return;
+        }
         let replies = self.threads.values().filter(|t| t.live).count();
         let runs = self.tasks.running();
         let Some(going) = going(replies, runs) else {
@@ -2419,7 +2438,7 @@ impl Ecl {
         };
         let from = std::mem::replace(&mut self.open, to);
         // The file beside the chat was that chat's.
-        self.close_file();
+        self.close_file(cx);
         if left.draft != Draft::default() || !left.images.is_empty() {
             self.drafts.insert(from, left);
         }
@@ -7401,6 +7420,9 @@ impl Render for Ecl {
         for i in &self.task_steps {
             i.update(cx, |i, _| i.theme = th);
         }
+        if let Some(i) = &self.file.editor {
+            i.update(cx, |i, _| i.theme = crate::files::editor_theme(&th));
+        }
         self.half = px(if cfg!(any(target_os = "windows", target_os = "linux")) {
             0.5 / window.scale_factor()
         } else {
@@ -7576,6 +7598,16 @@ impl Render for Ecl {
             .key_context("Ecl")
             .track_focus(&self.focus)
             .on_action(cx.listener(|s, _: &NewChat, w, cx| s.new_chat(w, cx)))
+            .on_action(cx.listener(|s, _: &SaveFile, _, cx| s.save_file(false, cx)))
+            // A quit with an unsaved edit in the file panel asks first; any other goes on to
+            // the app's own handler.
+            .on_action(cx.listener(|s, _: &Quit, w, cx| {
+                if s.file_dirty(cx) {
+                    s.ask_unsaved("Quit", w, cx, |_, _, cx| cx.quit())
+                } else {
+                    cx.propagate()
+                }
+            }))
             .on_action(cx.listener(|s, _: &GoHome, _, cx| s.go(Page::Home, cx)))
             .on_action(cx.listener(|s, _: &GoDashboard, _, cx| s.go(Page::Dashboard, cx)))
             .on_action(cx.listener(|s, _: &GoChats, _, cx| s.go(Page::Chats, cx)))
