@@ -586,7 +586,7 @@ fn a_vision_model_downloads_with_its_projector() {
     let hub = Hub::start();
     let (app, rx, dir) = app(&hub);
     let model = tiny::gguf(Arch::Llama, 3);
-    let projector = tiny::Projector::new(64, 9).gguf();
+    let projector = tiny::Projector::new(tiny::D as u32, 9).gguf();
     // ggml-org's naming: a projector whose name does not start as the model's; a bf16 one the loader
     // would refuse is passed over.
     hub.tree(
@@ -1221,7 +1221,7 @@ fn a_vision_model_in_the_cache_finds_its_projector() {
     let hub = Hub::start();
     let (app, rx, _dir, repo) = cache_app(&hub);
     let model = tiny::gguf(Arch::Llama, 3);
-    let projector = tiny::Projector::new(64, 9).gguf();
+    let projector = tiny::Projector::new(tiny::D as u32, 9).gguf();
     hub.tree(
         "org/model",
         json!([
@@ -1265,7 +1265,7 @@ fn a_split_vision_model_in_a_snapshot_folder_finds_the_root_projector() {
     let hub = Hub::start();
     let (app, rx, _dir, repo) = cache_app(&hub);
     let (one, two) = (tiny::gguf(Arch::Llama, 3), bytes(1000, 4));
-    let projector = tiny::Projector::new(64, 9).gguf();
+    let projector = tiny::Projector::new(tiny::D as u32, 9).gguf();
     let first = "Q4_K_M/gemma-3-4b-it-Q4_K_M-00001-of-00002.gguf";
     let second = "Q4_K_M/gemma-3-4b-it-Q4_K_M-00002-of-00002.gguf";
     hub.tree(

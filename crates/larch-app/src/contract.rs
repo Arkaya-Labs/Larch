@@ -126,7 +126,7 @@ pub struct AppState {
     pub code_mode: bool,
     /// The loaded model reads images: a vision projector (`mmproj*.gguf`) beside it loaded too.
     pub vision: bool,
-    /// Why the vision projector beside the loaded model did not load (it then reads no images).
+    /// The message to show when the loaded model or its projector prevents image uploads.
     #[serde(default)]
     pub vision_error: Option<String>,
     /// The context window settings.json asks every load for (`set_max_context`); `None` grows
