@@ -665,3 +665,49 @@ fn a_panicking_later_request_does_not_hang() {
     assert!(panicked);
     assert_eq!(fs::metadata(part).unwrap().len(), 8 << 20);
 }
+
+/// A progress callback that panics ends the download with that panic: the workers stop instead of
+/// waiting on a full read-ahead window for good (160 MiB is more than the window holds). The
+/// `.part` file keeps the pieces written before it, with the validator a resume sends.
+#[test]
+fn a_panicking_progress_callback_does_not_hang() {
+    let dir = Temp::new();
+    let dest = dir.0.join("model.gguf");
+    let part = part_path(&dest);
+    let mut data = vec![0; 160 << 20];
+    for (i, mib) in data.chunks_mut(1 << 20).enumerate() {
+        mib.fill(i as u8);
+    }
+    let data = std::sync::Arc::new(data);
+    let (url, _) = faulty(data.clone(), Vec::new(), true);
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let r = std::panic::catch_unwind(|| {
+            download_parallel(
+                &dest,
+                None,
+                160 << 20,
+                |start, end: Option<u64>, _: Option<&str>| {
+                    let end = end.map_or(String::new(), |e| e.to_string());
+                    ureq::get(&url)
+                        .set("Range", &format!("bytes={start}-{end}"))
+                        .call()
+                        .map_err(Box::new)
+                },
+                |have, _| {
+                    assert!(have < 8 << 20, "the callback fails");
+                    true
+                },
+            )
+        });
+        tx.send(r.is_err()).unwrap();
+    });
+    let panicked = rx
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("the download never ended");
+    assert!(panicked);
+    assert!(fs::read(&part).unwrap() == data[..8 << 20]);
+    let mut etag = part.into_os_string();
+    etag.push(".etag");
+    assert_eq!(fs::read_to_string(etag).unwrap(), "\"v1\"");
+}

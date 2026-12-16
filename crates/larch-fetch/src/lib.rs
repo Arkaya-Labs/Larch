@@ -840,39 +840,47 @@ fn download_parallel_in(
             });
         }
         // The writer: each piece in order as it lands, progress at least every 100 ms.
-        let outcome = loop {
-            if have == size {
-                break Ok(());
-            }
-            let next = {
-                let mut l = lock();
-                if !l.done.contains_key(&have) {
-                    l = wake
-                        .wait_timeout(l, Duration::from_millis(100))
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .0;
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            loop {
+                if have == size {
+                    break Ok(());
                 }
-                l.done.remove(&have)
-            };
-            if !progress(have, fetched.load(Ordering::Relaxed)) {
-                break Err(Cancelled);
+                let next = {
+                    let mut l = lock();
+                    if !l.done.contains_key(&have) {
+                        l = wake
+                            .wait_timeout(l, Duration::from_millis(100))
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .0;
+                    }
+                    l.done.remove(&have)
+                };
+                if !progress(have, fetched.load(Ordering::Relaxed)) {
+                    break Err(Cancelled);
+                }
+                let bytes = match next {
+                    // A worker panicked, or Cancel came as the first piece landed: no worker is
+                    // left to bring this piece.
+                    None if halt.load(Ordering::Relaxed) => break Err(Cancelled),
+                    None => continue,
+                    Some(Err(e)) => break Err(e),
+                    Some(Ok(bytes)) => bytes,
+                };
+                if let Err(e) = file.write_all(&bytes) {
+                    break Err(Write(e));
+                }
+                hash.update(&bytes);
+                have += bytes.len() as u64;
+                lock().written = have;
+                wake.notify_all();
             }
-            let bytes = match next {
-                // A worker panicked, or Cancel came as the first piece landed: no worker is left
-                // to bring this piece.
-                None if halt.load(Ordering::Relaxed) => break Err(Cancelled),
-                None => continue,
-                Some(Err(e)) => break Err(e),
-                Some(Ok(bytes)) => bytes,
-            };
-            if let Err(e) = file.write_all(&bytes) {
-                break Err(Write(e));
-            }
-            hash.update(&bytes);
-            have += bytes.len() as u64;
-            lock().written = have;
-            wake.notify_all();
-        };
+        }));
+        // A writer that panics (in `progress`) stops the workers as a panicking worker does: they
+        // would otherwise wait on a full read-ahead window for good, and the scope never ends.
+        let outcome = outcome.unwrap_or_else(|panic| {
+            stop(true);
+            std::panic::resume_unwind(panic)
+        });
         stop(outcome.is_err());
         outcome
     });
