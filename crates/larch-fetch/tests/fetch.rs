@@ -460,6 +460,8 @@ enum Fault {
     Dropped,
     /// A 206 (or a 200 for a single stream) whose body stops half-way.
     Torn,
+    /// A whole body, 64 KiB every 100 ms, until the client goes.
+    Slow,
 }
 
 /// A server for `data` that answers the requests starting at each offset in `faults` with those
@@ -510,6 +512,19 @@ fn faulty(
                         write!(stream, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
                     }
                     Some(Fault::Dropped) => {}
+                    Some(Fault::Slow) => {
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 {head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        for chunk in body.chunks(64 << 10) {
+                            if stream.write_all(chunk).is_err() {
+                                break;
+                            }
+                            thread::sleep(std::time::Duration::from_millis(100));
+                        }
+                    }
                     torn => {
                         write!(
                             stream,
@@ -669,6 +684,45 @@ fn a_panicking_later_request_does_not_hang() {
 /// A progress callback that panics ends the download with that panic: the workers stop instead of
 /// waiting on a full read-ahead window for good (160 MiB is more than the window holds). The
 /// `.part` file keeps the pieces written before it, with the validator a resume sends.
+/// A progress callback that panics while the first piece is still coming (slowly: about 13 s for
+/// its 8 MiB) ends the download at once, not when the piece is done.
+#[test]
+fn a_panicking_progress_during_the_first_piece_ends_at_once() {
+    let dir = Temp::new();
+    let dest = dir.0.join("model.gguf");
+    let data = std::sync::Arc::new(vec![7u8; 16 << 20]);
+    let (url, _) = faulty(data, vec![(0, vec![Fault::Slow])], true);
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            download_parallel(
+                &dest,
+                None,
+                16 << 20,
+                |start, end: Option<u64>, _: Option<&str>| {
+                    let end = end.map_or(String::new(), |e| e.to_string());
+                    ureq::get(&url)
+                        .set("Range", &format!("bytes={start}-{end}"))
+                        .call()
+                        .map_err(Box::new)
+                },
+                |_, _| {
+                    // The first call is before any piece; the third comes as the first piece reads.
+                    let n = calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    assert!(n < 2, "the callback fails");
+                    true
+                },
+            )
+        }));
+        tx.send(r.is_err()).unwrap();
+    });
+    let panicked = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the download waited for the whole first piece");
+    assert!(panicked);
+}
+
 #[test]
 fn a_panicking_progress_callback_does_not_hang() {
     let dir = Temp::new();

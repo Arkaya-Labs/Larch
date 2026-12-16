@@ -753,9 +753,19 @@ fn download_parallel_in(
             match rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(piece) => break piece,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if !halt.load(Ordering::Relaxed)
-                        && !progress(have, fetched.load(Ordering::Relaxed))
-                    {
+                    if halt.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    // A progress that panics halts the reader first, so the scope ends with this
+                    // piece's next read, not once the whole piece and its retries are done.
+                    let going = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        progress(have, fetched.load(Ordering::Relaxed))
+                    }))
+                    .unwrap_or_else(|panic| {
+                        halt.store(true, Ordering::Relaxed);
+                        std::panic::resume_unwind(panic)
+                    });
+                    if !going {
                         halt.store(true, Ordering::Relaxed);
                     }
                 }
