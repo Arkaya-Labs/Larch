@@ -4481,6 +4481,36 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// No token is saved while the Hub is plain http to another computer, which is sent none; a
+    /// local mirror on plain http still takes one.
+    #[test]
+    fn no_token_is_saved_for_a_plain_http_hub_elsewhere() {
+        let dir = std::env::temp_dir().join(format!(
+            "larch-app-hf-plain-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let token = "hf_abcdefghijklmnopWXYZ";
+        let app = App::new(dir.clone(), larch_kernels::CPU, |_| {}).unwrap();
+        app.set_hf_endpoint("http://mirror.example/");
+        let e = app.set_hf_token(Some(token)).unwrap_err();
+        assert!(e.contains("https://"), "{e}");
+        assert_eq!(app.app_state().hf_token, None);
+        assert!(!dir.join("hf-token.json").exists());
+        app.set_hf_endpoint("http://localhost:8080");
+        app.set_hf_token(Some(token)).unwrap();
+        assert_eq!(
+            app.app_state().hf_token_hub.as_deref(),
+            Some("http://localhost:8080")
+        );
+        drop(app);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn the_web_switch_is_on_by_default_kept_and_gives_task_steps_the_web_only_while_on() {
         let dir = std::env::temp_dir().join(format!(

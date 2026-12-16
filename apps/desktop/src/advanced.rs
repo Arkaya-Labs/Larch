@@ -413,7 +413,7 @@ impl Ecl {
                 s.st = st;
                 s.hf_forget();
                 s.say(if sends {
-                    "Hub saved. Search and downloads use it now, and send it HF_TOKEN."
+                    "Hub saved. Search and downloads use it now, and send it HF_TOKEN only over https or to this computer."
                 } else if elsewhere {
                     "Hub saved. Search and downloads use it now, without your saved token, which is for another Hub."
                 } else {
@@ -727,12 +727,12 @@ pub fn page(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
         // A saved token is sent only to the Hub it was saved for, which may not be the one below.
         let for_hub = match st.hf_token_hub.as_ref().filter(|_| saved.is_some()) {
             Some(hub) if *hub == st.hf_endpoint => format!(
-                "Saved for {hub}, the Hub below, and sent to that Hub alone. Kept in the data folder, readable by you alone."
+                "Saved for {hub}, the Hub below, and sent to that Hub alone, only over https or to this computer. Kept in the data folder, readable by you alone."
             ),
             Some(hub) => format!(
-                "Saved for {hub}, and sent to that Hub alone: not to the Hub below. Replace it to save a token for the Hub below."
+                "Saved for {hub}, and sent to that Hub alone, only over https or to this computer: not to the Hub below. Replace it to save a token for the Hub below."
             ),
-            None => "For gated models whose license you accepted on huggingface.co, or your mirror's own token. Saved for the Hub below and sent to that Hub alone. Kept in the data folder, readable by you alone.".into(),
+            None => "For gated models whose license you accepted on huggingface.co, or your mirror's own token. Saved for the Hub below and sent to that Hub alone, only over https or to this computer. Kept in the data folder, readable by you alone.".into(),
         };
         stack()
             .child(match saved {

@@ -77,8 +77,8 @@ experiments and benchmarks. Leave them at their defaults.
 | Variable | Used by | Effect |
 |---|---|---|
 | `LARCH_API_KEY` | `larch serve` | Shared key every request must send. Required for a non-loopback `--host` |
-| `HF_TOKEN` | App, model downloads | Hugging Face token, for gated models. Sent only to the Hub, never across a redirect. Used instead of a token saved in **Settings > Advanced** |
-| `LARCH_HF_ENDPOINT` | App, model downloads | A Hugging Face mirror to use instead of `https://huggingface.co`. Used instead of an address saved in **Settings > Advanced** |
+| `HF_TOKEN` | App, model downloads | Hugging Face token, for gated models. Sent only to the Hub, never across a redirect, and not to a Hub on plain http that isn't this computer. Used instead of a token saved in **Settings > Advanced** |
+| `LARCH_HF_ENDPOINT` | App, model downloads | A Hugging Face mirror to use instead of `https://huggingface.co`. Used instead of an address saved in **Settings > Advanced**. A Hub on plain http that isn't this computer is sent no token |
 | `LARCH_SETUP_CHANNEL` | `larch-setup` | Release channel: `stable` (default) or `candidate` |
 | `LARCH_PREFIX_CACHE_BLOCKS` | `larch-agent` | Blocks of 16 tokens kept for the prefix cache. `0` turns it off |
 | `LARCH_FIT_DIAGNOSTICS` | Engine | Set to `1` to print how the model was fitted into GPU memory |

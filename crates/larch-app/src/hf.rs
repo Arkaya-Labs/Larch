@@ -796,7 +796,8 @@ impl App {
     /// Saves `token` as the Hugging Face token for the Hub in use (in `<data>/hf-token.json`,
     /// readable by the user alone, as connector sign-ins are kept), or with `None` deletes the
     /// saved one. Downloads and searches send it to that Hub from now on, and to no other, unless
-    /// `HF_TOKEN` is set.
+    /// `HF_TOKEN` is set. A token is refused unsaved while the Hub is [`At::plain`], which is sent
+    /// none.
     pub fn set_hf_token(&self, token: Option<&str>) -> Result<(), String> {
         let path = self.inner.data.join(TOKEN_FILE);
         let hub = &self.inner.hub;
@@ -807,6 +808,12 @@ impl App {
         // Held across the file and the memory both, so two saves or removals at once end with the
         // same token on disk and in use, saved for the Hub in use.
         let mut at = lock(&hub.at);
+        if token.is_some() && at.plain() {
+            return Err(format!(
+                "{} is plain http to another computer, and Larch sends no token there: set LARCH_HF_ENDPOINT to the Hub's https:// address.",
+                at.endpoint
+            ));
+        }
         match token {
             Some(t) => {
                 let json = serde_json::json!({ "token": t, "hub": at.endpoint }).to_string();
@@ -835,10 +842,9 @@ impl App {
     /// Points the Hugging Face commands at another Hub (`LARCH_HF_ENDPOINT` sets it at start).
     pub fn set_hf_endpoint(&self, url: &str) {
         let hub = &self.inner.hub;
-        let endpoint = url.trim_end_matches('/');
-        let (agent, unfollowed) = (agent(endpoint), agent_unfollowed(endpoint));
+        let new = At::new(url.into(), None);
         let mut at = lock(&hub.at);
-        (at.endpoint, at.agent, at.unfollowed) = (endpoint.into(), agent, unfollowed);
+        (at.endpoint, at.agent, at.unfollowed) = (new.endpoint, new.agent, new.unfollowed);
         drop(at);
         hub.forget();
     }
