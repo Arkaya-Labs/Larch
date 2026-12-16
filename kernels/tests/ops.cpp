@@ -2910,8 +2910,14 @@ int main() {
   else
     std::printf("ops: mixed store against mmvq_id not run on this device (%s): NOT RUN\n", props.name);
   wrong += mixed_store_layouts(ref, false);
-  if (props.backend == LARCH_BACKEND_METAL)  // CUDA's store layouts are its own (larch.h); not run there yet
-    wrong += mixed_store_layouts(dut, std::getenv("LARCH_METAL_MOE_STAGED_ROWS") != nullptr);
+  if (props.backend == LARCH_BACKEND_METAL) {  // CUDA's store layouts are its own (larch.h); not run there yet
+    // The layouts' 4 rows take the staged passes from LARCH_METAL_MOE_STAGED_ROWS = 1 to 4 (staged_fits).
+    const char* from = std::getenv("LARCH_METAL_MOE_STAGED_ROWS");
+    const long rows = from ? std::strtol(from, nullptr, 10) : 0;
+    wrong += mixed_store_layouts(dut, rows >= 1 && rows <= 4);
+  } else {
+    std::printf("ops: mixed store layouts not run on this device (%s): NOT RUN\n", props.name);
+  }
   // Row equality is CUDA's (and wave32 HIP's) gemm_rows_k promise and the CPU's; wave64 HIP stays on hipBLAS. Metal
   // has its own promise, its GEMV up to the same 8 rows, not run here.
   if (props.backend == LARCH_BACKEND_CPU ||

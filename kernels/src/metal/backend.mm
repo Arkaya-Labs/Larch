@@ -2814,9 +2814,8 @@ void moe_planes(mtl_stream* s, const view& w, const view* u, const view& x, cons
   }
 }
 
-// mmvq_id_mixed's places for mmvq_id's kernels (id_run): w spans w_hot's rows through w_cold's, ids are
-// vv_moe_remap's (ids_rs apart), split and cold are id_args'. experts (the table's) picks the kernels as mmvq_id
-// picks them on one tensor of that many experts; places (hot slots plus cold ones) sizes the grouped kernels' lists.
+// mmvq_id_mixed's id_mixed (above moe_staged) for mmvq_id's kernels: experts (the table's) picks the kernels as
+// mmvq_id picks them on one tensor of that many experts; places sizes the grouped kernels' lists.
 // 4 simdgroups per threadgroup over w's columns, by (row, slot) pairs, or by rows when weighted. m: mmvq_id_mixed's
 // places, null for mmvq_id.
 static void id_run(larch_stream* vs, const cpu::mmvq_id_checked& c, const id_mixed* m) {
@@ -2866,6 +2865,8 @@ static void id_run(larch_stream* vs, const cpu::mmvq_id_checked& c, const id_mix
         throw unsupported("mmvq_id_mixed: staged cold slots off 16-byte alignment");
       if (m->table_rs > UINT32_MAX)  // pl_group_args::table_rs is 32 bits
         throw unsupported("mmvq_id_mixed: staged over a table of entries 4 GiB or more apart");
+      if (m->cold < uint64_t(m->split) * uint64_t(n) * w.rs)  // pl_cold's test, before anything is encoded
+        throw unsupported("mmvq_id_mixed: cold experts before the hot slots' end");
       sw.rows = sw.shape[0] = m->places * n;  // the view of every place, which the tiles address
     }
     moe_staged(s, sw, nullptr, x, ids, wt, o, a, nullptr, nullptr, m);
