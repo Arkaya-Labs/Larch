@@ -740,11 +740,12 @@ fn saved_token(data: &Path) -> Option<(String, String)> {
 }
 
 /// An access token as an Authorization header carries one (RFC 7235's token68): letters, digits
-/// and `-._~+/`, then any `=`, 11 to 253 long. Hugging Face's (`hf_…`) and a mirror's own pass;
-/// nothing else (a pasted header, a space, a newline) is ever sent as one.
+/// and `-._~+/`, then any `=`, 11 to 4096 long. Hugging Face's (`hf_…`) and a mirror's own pass,
+/// a JWT among them (JFrog Artifactory's runs past 700); nothing else (a pasted header, a space, a
+/// newline) is ever sent as one.
 fn check_token(token: &str) -> Result<(), String> {
     let body = token.trim_end_matches('=');
-    let ok = (11..=253).contains(&token.len())
+    let ok = (11..=4096).contains(&token.len())
         && !body.is_empty()
         && (body.bytes()).all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b));
     if !ok {
@@ -1496,7 +1497,15 @@ mod tests {
         ] {
             assert!(check_token(t).is_err(), "{t}");
         }
-        assert!(check_token(&"a".repeat(254)).is_err());
+        // A mirror's JWT (JFrog Artifactory's runs past 700 characters) passes, up to 4096.
+        let jwt = format!(
+            "eyJhbGciOiJSUzI1NiJ9.{}.{}",
+            "a".repeat(600),
+            "b-_c".repeat(40)
+        );
+        assert_eq!(check_token(&jwt), Ok(()));
+        assert_eq!(check_token(&"a".repeat(4096)), Ok(()));
+        assert!(check_token(&"a".repeat(4097)).is_err());
         assert_eq!(token_hint("hf_abcdefghijklmnopWXYZ"), "hf_…WXYZ");
         assert_eq!(token_hint("cmVmdGtuOjAxOjE3MzQ1Njc4OTA6YWJj"), "…YWJj");
     }
