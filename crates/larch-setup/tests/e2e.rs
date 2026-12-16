@@ -382,6 +382,20 @@ fn assert_purged(f: &Fixture, data: &std::path::Path, model: &std::path::Path) {
 fn purge_under_yes_keeps_unrecognized_files() {
     let f = Fixture::new();
     let (data, model, unknown) = purge_fixture(&f);
+    // The dry run prints the same purge lines, as text: --json still prints one line.
+    let dry = f.good(&["uninstall", "--purge", "--yes", "--dry-run", "--json"]);
+    assert_eq!(lines(&dry).len(), 1);
+    let text = String::from_utf8_lossy(&dry.stderr);
+    assert!(
+        text.contains(&format!("Delete your data at {}", data.display())),
+        "{text}"
+    );
+    for p in &unknown {
+        assert!(
+            text.contains(&format!("Keep unrecognized file {}", p.display())),
+            "{text}"
+        );
+    }
     let out = f.run(&["uninstall", "--purge", "--yes"]);
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{err}");
@@ -396,6 +410,16 @@ fn purge_under_yes_keeps_unrecognized_files() {
 fn purge_asks_once_and_deletes_only_the_files_its_plan_named() {
     let f = Fixture::new();
     let (data, model, unknown) = purge_fixture(&f);
+    let dry = f.good(&["uninstall", "--purge", "--dry-run"]);
+    let text = String::from_utf8_lossy(&dry.stderr);
+    assert!(!text.contains("[y/n]"), "the dry run asked: {text}");
+    for p in &unknown {
+        assert!(
+            text.contains(&format!("Delete unrecognized file {}", p.display())),
+            "{text}"
+        );
+        assert!(p.exists(), "the dry run deleted {}", p.display());
+    }
     let mut child = f
         .command(&["uninstall", "--purge"])
         .stdin(Stdio::piped())

@@ -528,7 +528,18 @@ fn mutate(
         let paths = files::snapshot(t.root(), roots, &machine.target, &txn, os)?;
         let mut plan = plan::plan(old.as_ref(), &manifest, &req, &choice, &paths, os)?;
         if args.dry_run {
-            return dry_run(args, &plan, &choice, &manifest, machine.memory, roots, root);
+            dry_run(args, &plan, &choice, &manifest, machine.memory, roots, root)?;
+            // The purge lines are the plan's too: text on stderr, so --json is unchanged.
+            if matches!(
+                req,
+                Request::Uninstall {
+                    component: None,
+                    purge: true
+                }
+            ) {
+                models::plan_purge(roots, old.as_ref(), args.yes)?;
+            }
+            return Ok(());
         }
         // Deleting setup's own files (an uninstall) needs the run copy as much as replacing them:
         // the installed setup running the transaction would delete itself, then fail to find itself.
@@ -584,22 +595,8 @@ fn mutate(
         } else {
             false
         };
-        // A purge asks nothing after the plan's one question, so the plan names every file setup does
-        // not recognize; --yes never deletes one of those, as no one has read their names.
         let unrecognized = if purge {
-            eprintln!("{}", models::purge_line(roots)?);
-            let found = models::unrecognized(roots, old.as_ref())?;
-            for p in &found {
-                if args.yes {
-                    eprintln!(
-                        "Keep unrecognized file {}: --yes never deletes one",
-                        p.display()
-                    );
-                } else {
-                    eprintln!("Delete unrecognized file {}", p.display());
-                }
-            }
-            if args.yes { Vec::new() } else { found }
+            models::plan_purge(roots, old.as_ref(), args.yes)?
         } else {
             Vec::new()
         };

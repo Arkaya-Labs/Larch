@@ -269,17 +269,35 @@ fn known(data: &Path) -> Result<BTreeSet<PathBuf>> {
     }));
     Ok(known)
 }
-/// The plan's line for a purge: what it deletes from the data directory.
-pub(super) fn purge_line(roots: &Roots) -> Result<String> {
-    Ok(format!(
+/// Prints the plan's purge lines: what it deletes from the data directory, then each file setup does
+/// not recognize. A purge asks nothing after the plan's one question, so it deletes only these, and
+/// none under --yes, as no one has read their names; returns the ones it deletes.
+pub(super) fn plan_purge(
+    roots: &Roots,
+    receipt: Option<&Receipt>,
+    yes: bool,
+) -> Result<Vec<PathBuf>> {
+    eprintln!(
         "Delete your data at {}: models {:.2} GB, chats, memory, logs",
         roots.data_dir().display(),
         data_size(roots)? as f64 / 1e9
-    ))
+    );
+    let found = unrecognized(roots, receipt)?;
+    for p in &found {
+        if yes {
+            eprintln!(
+                "Keep unrecognized file {}: --yes never deletes one",
+                p.display()
+            );
+        } else {
+            eprintln!("Delete unrecognized file {}", p.display());
+        }
+    }
+    Ok(if yes { Vec::new() } else { found })
 }
 /// Files in the data directory setup does not recognize (not a recorded model, the index or a data
 /// tree), which the plan names before its one question.
-pub(super) fn unrecognized(roots: &Roots, receipt: Option<&Receipt>) -> Result<Vec<PathBuf>> {
+fn unrecognized(roots: &Roots, receipt: Option<&Receipt>) -> Result<Vec<PathBuf>> {
     let data = roots.data_dir();
     let mut known = known(&data)?;
     known.extend(recorded(roots, receipt)?.1);
