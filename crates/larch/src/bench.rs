@@ -460,6 +460,10 @@ pub struct Req {
     pub t_submit_ms: f64,
     /// First token received.
     pub t_first_ms: Option<f64>,
+    /// An OpenAI stream's first choices[0] event, text or not, where `t_first_ms` waited for
+    /// text ([`ttft_on_text`]) and the two differ; absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub t_first_event_ms: Option<f64>,
     /// Terminal event received.
     pub t_done_ms: f64,
     /// First - submit; null on error.
@@ -552,6 +556,16 @@ pub fn summary(reqs: &[Req]) -> Value {
         "tpot_ms": of(|r| r.tpot_ms),
         "e2e_ms": of(|r| r.e2e_ms),
     });
+    // Little's law: the requests in each phase at once, on average over the run. With about the
+    // same tok/s, an engine that streams more requests at once streams each slower (tpot), and
+    // one that holds more waiting answers each later (ttft): these show which trade a run made.
+    if wall_s > 0.0 {
+        let busy = |f: fn(&Req) -> Option<f64>| {
+            ok.iter().filter_map(|r| f(r)).sum::<f64>() / (wall_s * 1000.0)
+        };
+        s["streaming"] = json!(busy(|r| r.t_first_ms.map(|f| r.t_done_ms - f)));
+        s["before_first"] = json!(busy(|r| r.ttft_ms));
+    }
     if !ok.is_empty() && ok.iter().all(|r| r.token_gaps_ms.is_some()) {
         s["token_gap_ms"] = stats(
             ok.iter()
@@ -885,7 +899,7 @@ pub fn run_with(
                 version = probe("/props")?["build_info"].clone();
             }
             // vLLM's `vllm:cache_config_info` gauge carries its prefix-cache setting as a label.
-            let said = get(&host, "/metrics")?.and_then(|m| {
+            let metrics = get(&host, "/metrics")?.and_then(|m| {
                 let line = m
                     .lines()
                     .find(|l| l.starts_with("vllm:cache_config_info{"))?;
@@ -894,13 +908,22 @@ pub fn run_with(
                     .find_map(|l| l.strip_prefix("enable_prefix_caching=\""))?;
                 label.split('"').next()?.to_ascii_lowercase().parse().ok()
             });
-            let cache_prompt = match (said, opts.cache_prompt) {
-                (Some(s), Some(o)) if s != o => {
-                    bail!(
-                        "--cache-prompt {o}: the server's /metrics says enable_prefix_caching {s}"
-                    )
+            let said = match metrics {
+                Some(s) => Some((
+                    s,
+                    format!("the server's /metrics says enable_prefix_caching {s}"),
+                )),
+                // `larch serve` (its `/v1/models` owner) keeps prompt prefixes: a request goes on
+                // from the kept session of the conversation it repeats, and its prefix cache
+                // shares whole blocks across requests, a template's opening included.
+                None if m["owned_by"] == "larch" => {
+                    Some((true, "larch serve keeps prompt prefixes".to_string()))
                 }
-                (Some(s), _) | (None, Some(s)) => s,
+                None => None,
+            };
+            let cache_prompt = match (said, opts.cache_prompt) {
+                (Some((s, why)), Some(o)) if s != o => bail!("--cache-prompt {o}: {why}"),
+                (Some((s, _)), _) | (None, Some(s)) => s,
                 (None, None) => bail!(
                     "the server's /metrics does not say whether it caches prompt prefixes: state it with --cache-prompt true|false"
                 ),
@@ -1264,6 +1287,17 @@ impl Bench<'_> {
         out: &mut impl Write,
     ) -> Result<Value> {
         let reuse = self.workload.reuse();
+        // With reuse a client keeps one conversation, so more clients than the file's
+        // conversations would run fewer conversations than asked (16 on W2's 8 ran 8) and report
+        // them as the larger load. LARCH_BENCH_CORPUS_GUARD=0 lets it run as before.
+        ensure!(
+            !reuse
+                || c <= file.convs.len()
+                || std::env::var("LARCH_BENCH_CORPUS_GUARD").is_ok_and(|v| v == "0"),
+            "{}: concurrency {c} needs {c} conversations, the file has {}",
+            file.name,
+            file.convs.len()
+        );
         let n_conv = if reuse {
             c.min(file.convs.len())
         } else {
@@ -1681,6 +1715,9 @@ impl Bench<'_> {
             }
             Target::OpenAi(o) => {
                 params["n_ctx_seq"] = o.server["max_model_len"].clone();
+                // Which first event TTFT timed ([`ttft_on_text`]): results before 15 Dec 2026 have
+                // no such field and timed the first event, text or not.
+                params["ttft_on_text"] = json!(ttft_on_text());
                 ("openai", String::new())
             }
         };
@@ -2122,6 +2159,9 @@ fn openai_stream(o: &OpenAi, body: &str, r: &mut Req, now: impl Fn() -> f64) -> 
     r.http_chunks = Some(0);
     r.gen_tokens_known = Some(false);
     let (mut last_chunk, mut usage, mut text) = (None, Value::Null, String::new());
+    // The first choices[0] event's time, TTFT's fallback where no event carries text.
+    let mut first_event = None;
+    let on_text = ttft_on_text();
     for line in lines {
         let line = line?;
         // llama-server (cpp-httplib) sends a stream error as an `error:` line; SSE comments,
@@ -2134,6 +2174,10 @@ fn openai_stream(o: &OpenAi, body: &str, r: &mut Req, now: impl Fn() -> f64) -> 
             None => continue,
         };
         if data == "[DONE]" {
+            if r.t_first_ms.is_none() {
+                r.t_first_ms = first_event;
+            }
+            r.t_first_event_ms = first_event.filter(|&f| Some(f) != r.t_first_ms);
             // Without one the turn has no t_first, so its tokens would count with no latency.
             ensure!(
                 r.t_first_ms.is_some(),
@@ -2187,22 +2231,38 @@ fn openai_stream(o: &OpenAi, body: &str, r: &mut Req, now: impl Fn() -> f64) -> 
             continue;
         };
         let received = now();
+        let mut has_text = false;
         if let Some(t) = c["text"].as_str().filter(|t| !t.is_empty()) {
             chunk(r, &mut last_chunk, received);
             text.push_str(t);
+            has_text = true;
         }
         if let Some(f) = c["finish_reason"].as_str() {
             r.finish_reason = Some(f.into());
         }
-        // Servers hold back partial UTF-8, so the first token is the first event, text or not.
-        if r.t_first_ms.is_none() {
+        first_event.get_or_insert(received);
+        // TTFT is the first event with text ([`ttft_on_text`]): a server that opens the stream
+        // with an empty event before any token is sampled would otherwise time that event. With
+        // LARCH_BENCH_TTFT_TEXT=0, the first event, text or not (a server holding back partial
+        // UTF-8 sends its first token's event empty).
+        if r.t_first_ms.is_none() && (has_text || !on_text) {
             r.t_first_ms = Some(received);
-            if r.cancel {
-                return Ok(false);
-            }
+        }
+        // A request picked to cancel hangs up at its first event, text or not, whatever TTFT
+        // times: it counts in no latency, and a stream with no text event would run to its end.
+        if r.cancel {
+            r.t_first_event_ms = first_event.filter(|&f| Some(f) != r.t_first_ms);
+            return Ok(false);
         }
     }
     bail!("the stream ended before data: [DONE]")
+}
+
+/// Whether an OpenAI stream's TTFT waits for the first event with text (LARCH_BENCH_TTFT_TEXT
+/// unset or anything but 0), as Splash's and llama.cpp's own benches time it; 0 times the first
+/// event, text or not. A stream with no text event at all falls back to its first event.
+fn ttft_on_text() -> bool {
+    !std::env::var("LARCH_BENCH_TTFT_TEXT").is_ok_and(|v| v == "0")
 }
 
 /// Counts a nonempty HTTP text chunk received at `t`, and its gap after the one before.
