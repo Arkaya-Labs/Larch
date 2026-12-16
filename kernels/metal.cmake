@@ -252,12 +252,13 @@ if(LARCH_BUILD_TESTS)
     message(STATUS "macOS ${macos_version}: ops_splash_prefill and ops_gdn_chunk run without shader validation, "
       "which hangs the GPU before macOS 27")
   endif()
-  # ops on Splash's prefill tile (LARCH_METAL_PREFILL_TILE, off by default) under shader validation.
+  # ops on Splash's prefill tile (LARCH_METAL_PREFILL_TILE, off by default), under shader validation from
+  # macOS 27.
   add_test(NAME ops_splash_prefill COMMAND "${CMAKE_COMMAND}" -E env "LARCH_METAL_PREFILL_TILE=1"
     ${ops_validation} "$<TARGET_FILE:ops>")
   # ops on vv_gdn_chunk (LARCH_METAL_GDN_SCAN=0; Splash's scan runs by default) and the row-parallel conv
   # (LARCH_METAL_GDN_CONV_ROWS=1, off by default, with LARCH_METAL_GDN_CONV_BLOCKS=0, which would take precedence),
-  # under shader validation.
+  # under shader validation from macOS 27.
   add_test(NAME ops_gdn_chunk COMMAND "${CMAKE_COMMAND}" -E env "LARCH_METAL_GDN_SCAN=0" "LARCH_METAL_GDN_CONV_ROWS=1"
     "LARCH_METAL_GDN_CONV_BLOCKS=0" ${ops_validation} "$<TARGET_FILE:ops>")
   # ops on the earlier prompt-step GDN kernels, vv_gdn_conv and vv_gdn_scan128 (LARCH_METAL_GDN_CONV_BLOCKS=0,
