@@ -8,7 +8,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, AtomicUsize, Ordering, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, Ordering::SeqCst},
         mpsc::{Receiver, channel},
     },
     time::{Duration, Instant},
@@ -650,22 +650,8 @@ fn a_broken_download_keeps_its_part_and_resumes() {
     let mut cut = file(a.clone());
     cut.cut = Some(1 << 20);
     hub.route("/org/model/resolve/main/model-Q8_0.gguf", cut);
-    let id = app
-        .download_model("org/model", "model-Q8_0.gguf", None)
-        .unwrap();
-    let Event::DownloadFailed(f) = end(&rx, &id) else {
-        panic!("not failed")
-    };
-    assert!(
-        !f.cancelled && f.message.contains("Try again"),
-        "{}",
-        f.message
-    );
-    let part = dir.0.join("models/model-Q8_0.gguf.part");
-    assert_eq!(fs::read(&part).unwrap(), a[..1 << 20]);
-    assert_eq!(app.list_downloads().unwrap()[0].state, "failed");
-
-    // The retry asks for the rest only, and the hash covers the bytes already there.
+    // The body breaks off: the download tries again by itself, asks for the rest only, and the
+    // hash covers the bytes already in the part.
     let id = app
         .download_model("org/model", "model-Q8_0.gguf", None)
         .unwrap();
@@ -677,6 +663,7 @@ fn a_broken_download_keeps_its_part_and_resumes() {
             Some("bytes=1048576-".to_owned())
         ]
     );
+    let part = dir.0.join("models/model-Q8_0.gguf.part");
     assert_eq!(fs::read(dir.0.join("models/model-Q8_0.gguf")).unwrap(), a);
     assert!(!part.exists());
 
@@ -690,6 +677,119 @@ fn a_broken_download_keeps_its_part_and_resumes() {
         .unwrap();
     assert!(matches!(end(&rx, &id), Event::DownloadDone(_)));
     assert_eq!(fs::read(dir.0.join("models/model-Q6_K.gguf")).unwrap(), b);
+}
+
+/// A body that breaks off on every try runs out of tries: the download fails with Try again, keeps
+/// what came down in its part and is listed as failed, and a later download resumes from the part.
+#[test]
+fn a_download_out_of_tries_keeps_its_part_and_resumes_later() {
+    let hub = Hub::start();
+    let (app, rx, dir) = app(&hub);
+    let a = bytes(3 << 20, 7);
+    hub.tree(
+        "org/model",
+        json!([entry("model-Q8_0.gguf", &a, Some(sha(&a)))]),
+        json!([]),
+    );
+    // A server that ignores ranges sends from byte 0 every time, so every try breaks off at 1 MiB.
+    let path = "/org/model/resolve/main/model-Q8_0.gguf";
+    let mut cut = file(a.clone());
+    (cut.ranges, cut.cut) = (false, Some(1 << 20));
+    hub.route(path, cut);
+    let id = app
+        .download_model("org/model", "model-Q8_0.gguf", None)
+        .unwrap();
+    let Event::DownloadFailed(f) = end(&rx, &id) else {
+        panic!("not failed")
+    };
+    assert!(
+        !f.cancelled && f.message.contains("Try again"),
+        "{}",
+        f.message
+    );
+    // Every try of larch-fetch's budget (TRIES = 4) was made.
+    let tries = hub.ranges(path).len();
+    assert_eq!(tries, 4, "{:?}", hub.ranges(path));
+    let part = dir.0.join("models/model-Q8_0.gguf.part");
+    assert_eq!(fs::read(&part).unwrap(), a[..1 << 20]);
+    assert_eq!(app.list_downloads().unwrap()[0].state, "failed");
+
+    // The later download asks for the rest only, and the hash covers the bytes already there.
+    hub.route(path, file(a.clone()));
+    let id = app
+        .download_model("org/model", "model-Q8_0.gguf", None)
+        .unwrap();
+    assert!(matches!(end(&rx, &id), Event::DownloadDone(_)));
+    assert_eq!(
+        hub.ranges(path)[tries..],
+        [Some("bytes=1048576-".to_owned())]
+    );
+    assert_eq!(fs::read(dir.0.join("models/model-Q8_0.gguf")).unwrap(), a);
+    assert!(!part.exists());
+}
+
+/// A download whose thread panics (here in a progress event) still ends: it fails with Try again,
+/// keeps what came down in its part and is listed as failed, and the next download of the file is
+/// not refused as already downloading but resumes from the part.
+#[test]
+fn a_panicking_download_fails_keeps_its_part_and_resumes_later() {
+    let hub = Hub::start();
+    let dir = Temp::new();
+    let (tx, rx) = channel();
+    let armed = Arc::new(AtomicBool::new(true));
+    let trip = armed.clone();
+    let app = App::new(dir.0.clone(), CPU, move |e| {
+        if let Event::DownloadProgress(p) = &e
+            && p.received_bytes > 0
+            && trip.swap(false, SeqCst)
+        {
+            panic!("the progress event fails");
+        }
+        let _ = tx.send(e);
+    })
+    .unwrap();
+    app.set_hf_endpoint(&hub.base);
+    app.set_model_dirs(Vec::new());
+    let a = bytes(3 << 20, 7);
+    hub.tree(
+        "org/model",
+        json!([entry("model-Q8_0.gguf", &a, Some(sha(&a)))]),
+        json!([]),
+    );
+    // Slow, so a progress event goes out part-way.
+    let path = "/org/model/resolve/main/model-Q8_0.gguf";
+    let mut slow = file(a.clone());
+    slow.slow = true;
+    hub.route(path, slow);
+    let id = app
+        .download_model("org/model", "model-Q8_0.gguf", None)
+        .unwrap();
+    let Event::DownloadFailed(f) = end(&rx, &id) else {
+        panic!("not failed")
+    };
+    assert!(
+        !f.cancelled && f.message.contains("Try again"),
+        "{}",
+        f.message
+    );
+    assert!(!armed.load(SeqCst), "nothing panicked");
+    assert_eq!(app.list_downloads().unwrap()[0].state, "failed");
+    let part = fs::read(dir.0.join("models/model-Q8_0.gguf.part")).unwrap();
+    assert!(!part.is_empty() && part[..] == a[..part.len()]);
+
+    hub.route(path, file(a.clone()));
+    let id = app
+        .download_model("org/model", "model-Q8_0.gguf", None)
+        .unwrap();
+    assert!(matches!(end(&rx, &id), Event::DownloadDone(_)));
+    assert_eq!(
+        hub.ranges(path),
+        [
+            Some("bytes=0-".to_owned()),
+            Some(format!("bytes={}-", part.len()))
+        ]
+    );
+    assert_eq!(fs::read(dir.0.join("models/model-Q8_0.gguf")).unwrap(), a);
 }
 
 /// A download lands in the library asked for, counts as downloaded in every library, and an unknown
@@ -802,6 +902,124 @@ fn a_download_goes_into_the_hugging_face_cache() {
     assert!(!repo.join("blobs").join(&hash).exists());
     assert!(app.list_models().unwrap().is_empty());
     assert!(!app.hf_files("org/model").unwrap()[0].downloaded);
+}
+
+/// A download left part-way in Larch's library (the installer's first model, stopped by a dropped
+/// connection) resumes there from where it stopped, not from nothing in the Hugging Face cache.
+#[test]
+fn a_part_left_in_the_library_resumes_there_not_in_the_cache() {
+    let hub = Hub::start();
+    let (app, rx, dir, repo) = cache_app(&hub);
+    let model = bytes(3 << 20, 5);
+    hub.tree(
+        "org/model",
+        json!([entry("model-Q4_K_M.gguf", &model, Some(sha(&model)))]),
+        json!([]),
+    );
+    hub.serve("org/model", "model-Q4_K_M.gguf", file(model.clone()));
+    let library = dir.0.join("models");
+    fs::create_dir_all(&library).unwrap();
+    fs::write(library.join("model-Q4_K_M.gguf.part"), &model[..1 << 20]).unwrap();
+    let id = app
+        .download_model("org/model", "model-Q4_K_M.gguf", None)
+        .unwrap();
+    let d = done(&rx, &id);
+    let path = library.join("model-Q4_K_M.gguf");
+    assert_eq!(d.path, path.to_string_lossy());
+    assert_eq!(fs::read(&path).unwrap(), model);
+    assert_eq!(
+        hub.ranges("/org/model/resolve/main/model-Q4_K_M.gguf"),
+        [Some("bytes=1048576-".to_owned())]
+    );
+    assert!(!repo.join("blobs").exists());
+
+    // A `.part` path that is no file, and a split model's `.part`, leave the download in the
+    // cache: a split model's finished parts in the library could be another revision's.
+    let (b, c) = (bytes(1000, 1), bytes(1000, 2));
+    let split = ["m-Q8_0-00001-of-00002.gguf", "m-Q8_0-00002-of-00002.gguf"];
+    hub.tree(
+        "org/other",
+        json!([
+            entry(split[0], &b, Some(sha(&b))),
+            entry(split[1], &c, Some(sha(&c))),
+            entry("d-Q6_K.gguf", &b, Some(sha(&b))),
+        ]),
+        json!([]),
+    );
+    hub.serve("org/other", split[0], file(b.clone()));
+    hub.serve("org/other", split[1], file(c.clone()));
+    hub.serve("org/other", "d-Q6_K.gguf", file(b.clone()));
+    fs::write(library.join(format!("{}.part", split[1])), &c[..10]).unwrap();
+    fs::create_dir(library.join("d-Q6_K.gguf.part")).unwrap();
+    let cache = repo.parent().unwrap().join("models--org--other");
+    for name in [split[0], "d-Q6_K.gguf"] {
+        let id = app.download_model("org/other", name, None).unwrap();
+        let d = done(&rx, &id);
+        assert!(PathBuf::from(&d.path).starts_with(&cache), "{}", d.path);
+    }
+}
+
+/// A model whose parts together outgrow the disk is refused before a byte is fetched, though each
+/// part alone would fit, and the refusal says how much to free.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn a_model_bigger_than_the_disk_is_refused_whole() {
+    let hub = Hub::start();
+    let (app, _rx, dir) = app(&hub);
+    let free = larch_fetch::free_space(&dir.0).unwrap();
+    // Each part 60% of the free space: one fits, both do not.
+    let part = free / 10 * 6;
+    let split = ["m-Q8_0-00001-of-00002.gguf", "m-Q8_0-00002-of-00002.gguf"];
+    let big = |path: &str| {
+        json!({"type": "file", "path": path, "size": 134, "oid": "x",
+            "lfs": {"oid": "0".repeat(64), "size": part, "pointerSize": 134}})
+    };
+    hub.tree(
+        "org/model",
+        json!([big(split[0]), big(split[1])]),
+        json!([]),
+    );
+    let e = app.download_model("org/model", split[0], None).unwrap_err();
+    assert!(e.contains("Free") && e.contains("GB more"), "{e}");
+    assert!(app.list_downloads().unwrap().is_empty());
+    assert!(
+        hub.ranges(&format!("/org/model/resolve/main/{}", split[0]))
+            .is_empty()
+    );
+}
+
+/// A part of a split model already in the library at the right size but with other bytes (another
+/// revision's) is not taken as this listing's: the download says so instead of loading a mix.
+#[test]
+fn a_finished_part_with_another_hash_is_refused() {
+    let hub = Hub::start();
+    let (app, rx, dir) = app(&hub);
+    let (b, c) = (bytes(1000, 1), bytes(1000, 2));
+    let split = ["m-Q8_0-00001-of-00002.gguf", "m-Q8_0-00002-of-00002.gguf"];
+    hub.tree(
+        "org/model",
+        json!([
+            entry(split[0], &b, Some(sha(&b))),
+            entry(split[1], &c, Some(sha(&c))),
+        ]),
+        json!([]),
+    );
+    hub.route(
+        &format!("/org/model/resolve/main/{}", split[0]),
+        file(b.clone()),
+    );
+    hub.route(
+        &format!("/org/model/resolve/main/{}", split[1]),
+        file(c.clone()),
+    );
+    let library = dir.0.join("models");
+    fs::create_dir_all(&library).unwrap();
+    fs::write(library.join(split[1]), bytes(1000, 9)).unwrap();
+    let id = app.download_model("org/model", split[0], None).unwrap();
+    let Event::DownloadFailed(f) = end(&rx, &id) else {
+        panic!("not failed")
+    };
+    assert!(f.message.contains("does not match"), "{}", f.message);
 }
 
 /// A model another tool put in the cache is not downloaded again; a blob already there (a download

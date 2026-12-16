@@ -213,12 +213,14 @@ fn a_half_download_resumes_with_if_range_and_verifies_all_bytes() {
             stream.write_all(&served[start..end]).unwrap();
         }
     });
-    assert!(download(&url, None, &dest, &hash, data.len() as u64, |_, _| true).is_err());
-    assert_eq!(fs::read(&dest).unwrap(), b"old installation");
-    assert_eq!(fs::read(part_path(&dest)).unwrap(), data[..data.len() / 2]);
+    // The torn body is tried again at once, from where the `.part` file ends; the destination
+    // stays the old file until the whole is verified.
     let mut resumed = false;
     download(&url, None, &dest, &hash, data.len() as u64, |have, got| {
         resumed |= have == (data.len() / 2) as u64 && got == 0;
+        if !resumed {
+            assert_eq!(fs::read(&dest).unwrap(), b"old installation");
+        }
         true
     })
     .unwrap();
@@ -447,4 +449,319 @@ fn partial_files_never_follow_symlinks_or_modify_hardlinked_user_files() {
         );
         assert_eq!(fs::read_to_string(user).unwrap(), "keep");
     }
+}
+
+/// How the test server answers the nth request for a range start: what failed before it served.
+#[derive(Clone, Copy, PartialEq)]
+enum Fault {
+    /// 503 Service Unavailable.
+    Busy,
+    /// The connection closes before any header.
+    Dropped,
+    /// A 206 (or a 200 for a single stream) whose body stops half-way.
+    Torn,
+    /// A whole body, 64 KiB every 100 ms, until the client goes.
+    Slow,
+}
+
+/// A server for `data` that answers the requests starting at each offset in `faults` with those
+/// faults first, in order, then serves; and records every range start asked for.
+fn faulty(
+    data: std::sync::Arc<Vec<u8>>,
+    faults: Vec<(usize, Vec<Fault>)>,
+    ranges: bool,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<usize>>>) {
+    use std::sync::{Arc, Mutex};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/file", listener.local_addr().unwrap());
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let faults = Arc::new(Mutex::new(faults));
+    let log = asked.clone();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let (served, faults, log) = (data.clone(), faults.clone(), log.clone());
+            thread::spawn(move || {
+                let req = request(&stream);
+                let range = req.split("range: bytes=").nth(1).unwrap();
+                let range = range.split("\r\n").next().unwrap();
+                let (a, b) = range.split_once('-').unwrap();
+                let a: usize = a.parse().unwrap();
+                let b: usize = b.parse().map_or(served.len() - 1, |b: usize| b);
+                log.lock().unwrap().push(a);
+                let fault = {
+                    let mut faults = faults.lock().unwrap();
+                    faults
+                        .iter_mut()
+                        .find(|(at, f)| *at == a && !f.is_empty())
+                        .map(|(_, f)| f.remove(0))
+                };
+                let (a, head) = match ranges {
+                    true => (
+                        a,
+                        format!(
+                            "206 Partial Content\r\nContent-Range: bytes {a}-{b}/{}\r\nETag: \"v1\"",
+                            served.len()
+                        ),
+                    ),
+                    false => (0, "200 OK".to_owned()),
+                };
+                let body = &served[a..=if ranges { b } else { served.len() - 1 }];
+                match fault {
+                    Some(Fault::Busy) => {
+                        write!(stream, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    }
+                    Some(Fault::Dropped) => {}
+                    Some(Fault::Slow) => {
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 {head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        for chunk in body.chunks(64 << 10) {
+                            if stream.write_all(chunk).is_err() {
+                                break;
+                            }
+                            thread::sleep(std::time::Duration::from_millis(100));
+                        }
+                    }
+                    torn => {
+                        write!(
+                            stream,
+                            "HTTP/1.1 {head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        )
+                        .unwrap();
+                        let end = if torn.is_some() {
+                            body.len() / 2
+                        } else {
+                            body.len()
+                        };
+                        let _ = stream.write_all(&body[..end]);
+                    }
+                }
+            });
+        }
+    });
+    (url, asked)
+}
+
+/// A busy server, a dropped connection and a body torn off half-way are each tried again after a
+/// short wait, on the first piece and on a later one, instead of ending a model's download.
+#[test]
+fn busy_dropped_and_torn_ranges_are_tried_again() {
+    let dir = Temp::new();
+    let dest = dir.0.join("model.gguf");
+    // Three 8 MiB pieces.
+    let data = std::sync::Arc::new((0..24 << 20).map(|i| (i % 253) as u8).collect::<Vec<u8>>());
+    let hash = hex(&Sha256::digest(&*data));
+    let (url, asked) = faulty(
+        data.clone(),
+        vec![
+            (0, vec![Fault::Busy, Fault::Torn]),
+            (16 << 20, vec![Fault::Dropped, Fault::Torn]),
+        ],
+        true,
+    );
+    download(&url, None, &dest, &hash, data.len() as u64, |_, _| true).unwrap();
+    assert!(fs::read(&dest).unwrap() == *data);
+    let asked = asked.lock().unwrap();
+    assert_eq!(asked.iter().filter(|&&a| a == 0).count(), 3, "{asked:?}");
+    assert_eq!(
+        asked.iter().filter(|&&a| a == 16 << 20).count(),
+        3,
+        "{asked:?}"
+    );
+}
+
+/// A download too small for pieces, and one from a server that ignores ranges, take one stream;
+/// a body torn off there resumes from the `.part` file.
+#[test]
+fn a_torn_single_stream_resumes_from_its_part() {
+    for ranges in [true, false] {
+        let dir = Temp::new();
+        let dest = dir.0.join("model.gguf");
+        let size = if ranges { 4 << 20 } else { 24 << 20 };
+        let data = std::sync::Arc::new((0..size).map(|i| (i % 241) as u8).collect::<Vec<u8>>());
+        let hash = hex(&Sha256::digest(&*data));
+        // Without ranges, the first piece's probe takes the first fault unread: one more tears.
+        let torn = vec![Fault::Torn; if ranges { 1 } else { 2 }];
+        let (url, asked) = faulty(data.clone(), vec![(0, torn)], ranges);
+        download(&url, None, &dest, &hash, data.len() as u64, |_, _| true).unwrap();
+        assert!(fs::read(&dest).unwrap() == *data);
+        let asked = asked.lock().unwrap();
+        // With ranges, the second try asks from where the torn body stopped.
+        if ranges {
+            assert_eq!(*asked, [0, size / 2], "{asked:?}");
+        }
+    }
+}
+
+/// A download larger than the disk's free space is refused before a byte is fetched. Not on macOS,
+/// where the free count leaves out purgeable space and a full disk is caught as it fills.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn a_download_bigger_than_the_free_space_is_refused_at_once() {
+    let dir = Temp::new();
+    let dest = dir.0.join("model.gguf");
+    let r = download_parallel(
+        &dest,
+        None,
+        u64::MAX / 2,
+        |_, _, _| panic!("nothing is requested"),
+        |_, _| true,
+    );
+    assert!(matches!(r, Err(DownloadError::NoSpace { .. })), "{r:?}");
+    assert!(!part_path(&dest).exists());
+}
+
+/// A request that panics on the first piece ends the download with that panic, not a wait that
+/// never ends (its reader thread held no sender to drop).
+#[test]
+fn a_panicking_first_request_does_not_hang() {
+    let dir = Temp::new();
+    let dest = dir.0.join("model.gguf");
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let r = std::panic::catch_unwind(|| {
+            download_parallel(
+                &dest,
+                None,
+                32 << 20,
+                |_, _, _| panic!("the request fails"),
+                |_, _| true,
+            )
+        });
+        tx.send(r.is_err()).unwrap();
+    });
+    let panicked = rx
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("the download never ended");
+    assert!(panicked);
+}
+
+/// A request that panics on a later piece ends the download with that panic too, while the other
+/// pieces come in: the piece its worker took never lands, and the writer waited for it for good.
+/// What came down before it stays in the `.part` file.
+#[test]
+fn a_panicking_later_request_does_not_hang() {
+    let dir = Temp::new();
+    let dest = dir.0.join("model.gguf");
+    let part = part_path(&dest);
+    let size: u64 = 32 << 20;
+    let (url, _) = faulty(
+        std::sync::Arc::new(vec![7; size as usize]),
+        Vec::new(),
+        true,
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let r = std::panic::catch_unwind(|| {
+            download_parallel(
+                &dest,
+                None,
+                size,
+                |start, end: Option<u64>, _: Option<&str>| {
+                    assert_ne!(start, 8 << 20, "the request fails");
+                    let end = end.map_or(String::new(), |e| e.to_string());
+                    ureq::get(&url)
+                        .set("Range", &format!("bytes={start}-{end}"))
+                        .call()
+                        .map_err(Box::new)
+                },
+                |_, _| true,
+            )
+        });
+        tx.send(r.is_err()).unwrap();
+    });
+    let panicked = rx
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("the download never ended");
+    assert!(panicked);
+    assert_eq!(fs::metadata(part).unwrap().len(), 8 << 20);
+}
+
+/// A progress callback that panics ends the download with that panic: the workers stop instead of
+/// waiting on a full read-ahead window for good (160 MiB is more than the window holds). The
+/// `.part` file keeps the pieces written before it, with the validator a resume sends.
+/// A progress callback that panics while the first piece is still coming (slowly: about 13 s for
+/// its 8 MiB) ends the download at once, not when the piece is done.
+#[test]
+fn a_panicking_progress_during_the_first_piece_ends_at_once() {
+    let dir = Temp::new();
+    let dest = dir.0.join("model.gguf");
+    let data = std::sync::Arc::new(vec![7u8; 16 << 20]);
+    let (url, _) = faulty(data, vec![(0, vec![Fault::Slow])], true);
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            download_parallel(
+                &dest,
+                None,
+                16 << 20,
+                |start, end: Option<u64>, _: Option<&str>| {
+                    let end = end.map_or(String::new(), |e| e.to_string());
+                    ureq::get(&url)
+                        .set("Range", &format!("bytes={start}-{end}"))
+                        .call()
+                        .map_err(Box::new)
+                },
+                |_, _| {
+                    // The first call is before any piece; the third comes as the first piece reads.
+                    let n = calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    assert!(n < 2, "the callback fails");
+                    true
+                },
+            )
+        }));
+        tx.send(r.is_err()).unwrap();
+    });
+    let panicked = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the download waited for the whole first piece");
+    assert!(panicked);
+}
+
+#[test]
+fn a_panicking_progress_callback_does_not_hang() {
+    let dir = Temp::new();
+    let dest = dir.0.join("model.gguf");
+    let part = part_path(&dest);
+    let mut data = vec![0; 160 << 20];
+    for (i, mib) in data.chunks_mut(1 << 20).enumerate() {
+        mib.fill(i as u8);
+    }
+    let data = std::sync::Arc::new(data);
+    let (url, _) = faulty(data.clone(), Vec::new(), true);
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let r = std::panic::catch_unwind(|| {
+            download_parallel(
+                &dest,
+                None,
+                160 << 20,
+                |start, end: Option<u64>, _: Option<&str>| {
+                    let end = end.map_or(String::new(), |e| e.to_string());
+                    ureq::get(&url)
+                        .set("Range", &format!("bytes={start}-{end}"))
+                        .call()
+                        .map_err(Box::new)
+                },
+                |have, _| {
+                    assert!(have < 8 << 20, "the callback fails");
+                    true
+                },
+            )
+        });
+        tx.send(r.is_err()).unwrap();
+    });
+    let panicked = rx
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("the download never ended");
+    assert!(panicked);
+    assert!(fs::read(&part).unwrap() == data[..8 << 20]);
+    let mut etag = part.into_os_string();
+    etag.push(".etag");
+    assert_eq!(fs::read_to_string(etag).unwrap(), "\"v1\"");
 }

@@ -1305,6 +1305,7 @@ name = "larch-fetch"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "fs2",
  "native-tls",
  "serde",
  "serde_json",

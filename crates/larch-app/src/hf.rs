@@ -128,6 +128,27 @@ struct Plan {
     note: Option<String>,
 }
 
+/// Bytes of `p` already at `dest`: whole, or in its partial file.
+fn present_at(dest: &Path, p: &Part) -> u64 {
+    let len = |path: &Path| fs::metadata(path).map_or(0, |m| m.len());
+    match len(dest) {
+        whole if whole == p.size => p.size,
+        _ => len(&larch_fetch::part_path(dest)).min(p.size),
+    }
+}
+
+/// Why `what` was not downloaded: it needs `need` bytes and its disk has `free`.
+fn no_space(what: &str, need: u64, free: u64) -> String {
+    let gb = |b: u64| b as f64 / 1e9;
+    format!(
+        "{what} needs {:.1} GB of free disk space and this disk has {:.1} GB. Free {:.1} GB more, \
+         then try again.",
+        gb(need),
+        gb(free),
+        gb(need.saturating_sub(free)).max(0.1)
+    )
+}
+
 /// The Hugging Face cache's folder for `repo` (`owner/name`, as [`Hub::list`] checked it).
 fn repo_dir(hub: &Path, repo: &str) -> PathBuf {
     hub.join(format!("models--{}", repo.replace('/', "--")))
@@ -829,8 +850,16 @@ impl App {
         if self.inner.has(repo, &remote) {
             return Err(format!("{file} is already downloaded."));
         }
+        // A single file left part-way in the library (the installer's first model, stopped by a
+        // dropped connection or sleep) resumes there, not from nothing in the cache. Its bytes are
+        // safe to keep whatever revision wrote them: the resume sends If-Range with the validator
+        // they came with, and the whole is checked against this listing's hash. A split model is
+        // not: its finished parts could be another revision's.
+        let begun = remote.parts.len() == 1
+            && fs::symlink_metadata(larch_fetch::part_path(&dir.join(remote.parts[0].name())))
+                .is_ok_and(|m| m.is_file());
         let cache = (self.inner.hf_cache())
-            .filter(|_| library.is_none() && remote.files().all(Part::caches));
+            .filter(|_| library.is_none() && !begun && remote.files().all(Part::caches));
         let plan = match cache.map(|c| writable(&c).map(|()| c.clone()).map_err(|e| (c, e))) {
             Some(Ok(cache)) => Plan {
                 library: dir,
@@ -859,6 +888,26 @@ impl App {
         if busy {
             return Err(format!("{file} is already downloading."));
         }
+        // The whole model, beside what the downloads already running still fetch, before a byte:
+        // checked a file at a time, a split model's last part would be refused hours in. Running
+        // downloads count whatever disk they write to.
+        if let Some(free) = larch_fetch::free_space(plan.cache.as_deref().unwrap_or(&plan.library))
+        {
+            // No commit yet: a file's download path (`.0`) does not name one.
+            let to = (plan.cache.clone()).map_or(Target::Library(plan.library.clone()), |c| {
+                Target::Cache(c, String::new())
+            });
+            let missing: u64 = (remote.files())
+                .map(|p| p.size - present_at(&to.paths(p).0, p))
+                .sum();
+            let running: u64 = (jobs.iter())
+                .filter(|j| j.info.state == "running")
+                .map(|j| j.info.total_bytes.saturating_sub(j.info.received_bytes))
+                .sum();
+            if missing + running > free {
+                return Err(no_space(file, missing + running, free));
+            }
+        }
         let id = hub.next_id.fetch_add(1, Ordering::Relaxed).to_string();
         let stop = Arc::new(AtomicBool::new(false));
         jobs.push(Job {
@@ -883,27 +932,32 @@ impl App {
             total_bytes: remote.file.size_bytes,
             bytes_per_sec: 0.,
         }));
-        let (inner, job_id, owned) = (self.inner.clone(), id.clone(), repo.to_owned());
+        let (inner, job_id, owned, name) = (
+            self.inner.clone(),
+            id.clone(),
+            repo.to_owned(),
+            file.to_owned(),
+        );
         std::thread::Builder::new()
             .name("larch-download".into())
-            .spawn(move || inner.download(&job_id, &owned, remote, plan, &stop))
-            .map_err(|e| {
-                // No thread will end the job: end it here as a failed download ends, or the row the
-                // window already shows reads as downloading for good.
-                let message = format!("The download could not start: {e}");
-                if let Some(j) = lock(&self.inner.hub.jobs)
-                    .iter_mut()
-                    .find(|j| j.info.id == id)
-                {
-                    j.info.state = "failed".into();
-                }
-                (self.inner.emit)(Event::DownloadFailed(DownloadFailed {
-                    id: id.clone(),
-                    repo: repo.into(),
-                    file: file.into(),
-                    message: message.clone(),
-                    cancelled: false,
+            .spawn(move || {
+                let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    inner.download(&job_id, &owned, remote, plan, &stop)
                 }));
+                // A panic (a bug) ends the job too, or it stays running until a restart: refused as
+                // already downloading, its bytes held against other downloads' room. What came
+                // down stays in its `.part` file for the next try.
+                if run.is_err() {
+                    let message =
+                        "The download stopped on an internal error. Try again to resume it.";
+                    inner.fail(&job_id, &owned, &name, message.into());
+                }
+            })
+            .map_err(|e| {
+                // No thread will end the job: end it here, or the row the window already shows
+                // reads as downloading for good.
+                let message = format!("The download could not start: {e}");
+                self.inner.fail(&id, repo, file, message.clone());
                 message
             })?;
         Ok(id)
@@ -935,6 +989,9 @@ struct Progress {
     received: u64,
     /// Bytes fetched in this run (not resumed ones), for the rate.
     fetched: u64,
+    /// Bytes of the files after the one being fetched still to come: a disk that fills up during
+    /// it is short of those too.
+    after: u64,
     started: Instant,
     last: Instant,
 }
@@ -955,6 +1012,25 @@ impl Inner {
             .iter()
             .any(|d| downloaded(d, remote.files()))
             || (self.hf_cache()).is_some_and(|c| cached(&repo_dir(&c, repo), remote.files()))
+    }
+
+    /// Ends running download `id` as a failed download ends, with `message`. One that already
+    /// ended keeps its end.
+    fn fail(&self, id: &str, repo: &str, file: &str, message: String) {
+        let mut jobs = lock(&self.hub.jobs);
+        let Some(j) = (jobs.iter_mut()).find(|j| j.info.id == id && j.info.state == "running")
+        else {
+            return;
+        };
+        j.info.state = "failed".into();
+        drop(jobs);
+        (self.emit)(Event::DownloadFailed(DownloadFailed {
+            id: id.into(),
+            repo: repo.into(),
+            file: file.into(),
+            message,
+            cancelled: false,
+        }));
     }
 
     /// Runs one download on its own thread and sends how it ended.
@@ -1048,6 +1124,7 @@ impl Inner {
         let mut progress = Progress {
             received: 0,
             fetched: 0,
+            after: 0,
             started: now,
             last: now,
         };
@@ -1057,8 +1134,11 @@ impl Inner {
                 .and_then(|()| fs::create_dir_all(dir.join("snapshots")))
                 .map_err(|e| Stop::Failed(format!("cannot write {}: {e}", dir.display())))?;
         }
-        for p in remote.files() {
+        for (i, p) in remote.files().enumerate() {
             let (dest, path) = to.paths(p);
+            progress.after = (remote.files().skip(i + 1))
+                .map(|q| q.size - present_at(&to.paths(q).0, q))
+                .sum();
             if let Target::Cache(dir, commit) = to {
                 // Not indexed: the cache is every tool's, and uninstalling Larch leaves it.
                 let at = (dir.as_path(), commit.as_str());
@@ -1077,11 +1157,22 @@ impl Inner {
                 if stop.load(Ordering::Relaxed) {
                     return Err(Stop::Cancelled);
                 }
+                let hash =
+                    larch_fetch::sha256_file(&dest).map_err(|e| Stop::Failed(e.to_string()))?;
+                // A part of the right size is not this listing's until its hash says so.
+                if p.sha256
+                    .as_deref()
+                    .is_some_and(|h| !h.eq_ignore_ascii_case(&hash))
+                {
+                    return Err(Stop::Failed(format!(
+                        "{} is already in {} but does not match {repo} on Hugging Face. Delete it \
+                         and try again.",
+                        p.name(),
+                        dest.parent().unwrap_or(&dest).display()
+                    )));
+                }
                 progress.received += p.size;
-                (
-                    larch_fetch::sha256_file(&dest).map_err(|e| Stop::Failed(e.to_string()))?,
-                    "main".into(),
-                )
+                (hash, "main".into())
             };
             larch_fetch::index_add(
                 &self.data,
@@ -1236,6 +1327,8 @@ impl Inner {
             E::Save(e) => Stop::Failed(format!("cannot save {}: {e}", dest.display())),
             E::Read(e) => Stop::Failed(format!("The download of {what} stopped: {e}. Try again to resume it.")),
             E::Short => Stop::Failed(format!("The download of {what} stopped early. Try again to resume it.")),
+            // A split model's later parts need the room too.
+            E::NoSpace { need, free } => Stop::Failed(format!("{} What came down so far is kept: the next try resumes it.", no_space(&what, need + progress.after, free))),
             E::Range => Stop::Failed(format!("Hugging Face sent the wrong part of {what}.")),
             E::Oversize => Stop::Failed(format!("Hugging Face sent more of {what} than its size; the download was deleted. Try again.")),
             E::Checksum => {

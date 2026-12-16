@@ -1643,11 +1643,13 @@ impl Ecl {
                         .for_each(|f| f.downloaded = true);
                 }
                 let note = p.note.map(|n| format!(" {n}")).unwrap_or_default();
-                // The first model on this computer has nothing to stand in for: it loads at once,
-                // as Home's first-model card promised.
-                let first = self.models.is_empty()
-                    && self.st.model.is_none()
-                    && self.st.health != Health::Loading;
+                // With no model loaded, the download has nothing to stand in for: it loads at once,
+                // as Home's first-model card promised, also when other models are on this computer.
+                let first = loads_download(
+                    self.st.health,
+                    self.st.model.as_deref(),
+                    self.loading.is_some(),
+                );
                 if first {
                     if !note.is_empty() {
                         self.say(note.trim_start().to_owned());
@@ -3545,17 +3547,33 @@ pub fn listing<'a>(models: &'a [ModelEntry], path: &str) -> Option<&'a ModelEntr
     models.iter().find(|m| m.path == path || copy(m))
 }
 
+/// A finished download loads at once only while the engine is confirmed empty: no model, none
+/// loading, and no Ready whose model the refresh after it has yet to name (a load then would
+/// unload the model that just became ready).
+pub fn loads_download(health: Health, model: Option<&str>, loading: bool) -> bool {
+    health == Health::Empty && model.is_none() && !loading
+}
+
 /// The model a launch loads again (path, name, expected ms): the last one loaded, while it is still
-/// in a library and runs. The expected time is its last load's, else about 1 GB/s from disk plus
-/// the engine's start.
+/// in a library and runs. With none loaded yet, the one model in Larch's own libraries that runs
+/// and is not too big: the installer's download, which nothing else would load. The expected time
+/// is its last load's, else about 1 GB/s from disk plus the engine's start.
 pub fn relaunch(prefs: &Prefs, models: &[ModelEntry]) -> Option<(String, String, f64)> {
-    let last = prefs.last_model.as_ref()?;
-    let m = listing(models, last).filter(|m| m.supported)?;
+    let (last, m) = match &prefs.last_model {
+        Some(last) => (last.clone(), listing(models, last).filter(|m| m.supported)?),
+        None => {
+            let mut own = models.iter().filter(|m| {
+                m.source == "Larch" && m.supported && !matches!(m.fit, Fit::TooBig { .. })
+            });
+            let m = own.next().filter(|_| own.next().is_none())?;
+            (m.path.clone(), m)
+        }
+    };
     let expect = prefs
         .load_ms
-        .get(last)
+        .get(&last)
         .map_or(m.size_bytes as f64 / 1e6 + 3000., |&ms| ms as f64);
-    Some((last.clone(), m.name.clone(), expect))
+    Some((last, m.name.clone(), expect))
 }
 
 /// The file a repo's row offers: the best-liked quant that fits in `have` bytes, single files
@@ -7780,6 +7798,19 @@ mod tests {
         }
     }
 
+    /// A download loads by itself only into an empty engine: not over a model that is loading, or
+    /// one whose Ready arrived before the refresh that names it.
+    #[test]
+    fn a_download_loads_only_into_an_empty_engine() {
+        assert!(loads_download(Health::Empty, None, false));
+        assert!(!loads_download(Health::Empty, None, true));
+        assert!(!loads_download(Health::Loading, None, false));
+        // Ready for A, then Done for B before the refresh fills in A's path.
+        assert!(!loads_download(Health::Ready, None, false));
+        assert!(!loads_download(Health::Ready, Some("a.gguf"), false));
+        assert!(!loads_download(Health::Failed, None, false));
+    }
+
     /// A launch loads the last model again only while it is listed and runs, timed by its last load.
     #[test]
     fn a_launch_reloads_the_last_model_that_still_runs() {
@@ -7799,6 +7830,33 @@ mod tests {
         let mut p = Prefs::default();
         let models = [entry("a.gguf", true), entry("b.gguf", false)];
         assert_eq!(relaunch(&p, &models), None);
+        // Never loaded one: the one runnable model in Larch's own library (the installer's) loads.
+        let own = |path: &str, supported| ModelEntry {
+            source: "Larch".into(),
+            ..entry(path, supported)
+        };
+        let fresh = [
+            own("i.gguf", true),
+            own("x.gguf", false),
+            entry("hf.gguf", true),
+        ];
+        assert_eq!(
+            relaunch(&p, &fresh),
+            Some(("i.gguf".into(), "i.gguf".into(), 8000.))
+        );
+        // Two of its own, or one too big for this computer: which to load is the user's pick.
+        assert_eq!(
+            relaunch(&p, &[own("i.gguf", true), own("j.gguf", true)]),
+            None
+        );
+        let big = ModelEntry {
+            fit: Fit::TooBig {
+                need_bytes: 2,
+                have_bytes: 1,
+            },
+            ..own("i.gguf", true)
+        };
+        assert_eq!(relaunch(&p, &[big]), None);
         p.last_model = Some("a.gguf".into());
         assert_eq!(
             relaunch(&p, &models),

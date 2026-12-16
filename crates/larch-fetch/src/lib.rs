@@ -16,7 +16,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 mod models;
@@ -391,6 +391,9 @@ pub enum DownloadError {
     Cancelled,
     /// The verified partial could not be renamed into place.
     Save(io::Error),
+    /// The disk holding the download has `free` bytes, fewer than the `need` still to fetch, or
+    /// it filled up while writing.
+    NoSpace { need: u64, free: u64 },
 }
 
 impl fmt::Display for DownloadError {
@@ -405,6 +408,11 @@ impl fmt::Display for DownloadError {
             Self::Checksum => f.write_str("download checksum mismatch; partial deleted"),
             Self::Cancelled => f.write_str("download cancelled"),
             Self::Save(e) => write!(f, "cannot save verified download: {e}"),
+            Self::NoSpace { need, free } => write!(
+                f,
+                "not enough disk space: free {} more and try again to resume",
+                shortfall(*need, *free)
+            ),
         }
     }
 }
@@ -644,17 +652,85 @@ pub fn download_parallel(
     mut progress: impl FnMut(u64, u64) -> bool,
 ) -> Result<String, DownloadError> {
     use DownloadError::*;
-    let one = |progress| {
-        download_with(
-            dest,
-            expected,
-            size,
-            |at, etag| request(at, None, etag),
-            progress,
-        )
+    // One stream, resumed from the `.part` file after a failure trying again can mend.
+    let one = |progress: &mut dyn FnMut(u64, u64) -> bool| {
+        let mut tries = 1;
+        loop {
+            let got = download_with(
+                dest,
+                expected,
+                size,
+                |at, etag| request(at, None, etag),
+                &mut *progress,
+            );
+            match got {
+                Err(e) if transient(&e) && tries < TRIES => {
+                    let until = Instant::now() + back_off(tries);
+                    let have = fs::metadata(part_path(dest)).map_or(0, |m| m.len());
+                    while Instant::now() < until {
+                        if !progress(have, 0) {
+                            return Err(Cancelled);
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    tries += 1;
+                }
+                got => return got,
+            }
+        }
     };
     let present = fs::metadata(part_path(dest)).map_or(0, |m| m.len());
-    if size.saturating_sub(if present > size { 0 } else { present }) < 2 * PIECE {
+    // Before a byte is fetched: a model's many GB would otherwise fail near the end of a long wait.
+    // A disk whose space cannot be read is not refused. A caller downloading several files checks
+    // their sum first; this is the backstop for each.
+    let room = || dest.parent().and_then(free_space);
+    if let Some(free) = room()
+        && let Some(need) = space_needed(present, size, free)
+    {
+        return Err(NoSpace { need, free });
+    }
+    let left = size.saturating_sub(if present > size { 0 } else { present });
+    // A disk that fills up while writing (another download, or space the check could not see)
+    // says so in the same words, with what was still to fetch.
+    let full = |e: DownloadError| match e {
+        Write(e) if e.kind() == io::ErrorKind::StorageFull => {
+            let have = fs::metadata(part_path(dest)).map_or(0, |m| m.len());
+            NoSpace {
+                need: size.saturating_sub(have),
+                free: room().unwrap_or(0),
+            }
+        }
+        e => e,
+    };
+    download_parallel_in(dest, expected, size, &request, &mut progress, one, left).map_err(full)
+}
+
+/// Runs its closure when dropped by a panic, before a scope joins the thread: the panic goes on.
+struct OnPanic<F: Fn()>(F);
+
+impl<F: Fn()> Drop for OnPanic<F> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            (self.0)();
+        }
+    }
+}
+
+/// [`download_parallel`] past its space check: `left` bytes are still to fetch.
+fn download_parallel_in(
+    dest: &Path,
+    expected: Option<&str>,
+    size: u64,
+    request: &(
+         impl Fn(u64, Option<u64>, Option<&str>) -> Result<ureq::Response, Box<ureq::Error>> + Sync
+     ),
+    mut progress: &mut dyn FnMut(u64, u64) -> bool,
+    one: impl Fn(&mut dyn FnMut(u64, u64) -> bool) -> Result<String, DownloadError>,
+    left: u64,
+) -> Result<String, DownloadError> {
+    use DownloadError::*;
+    let _awake = Awake::new();
+    if left < 2 * PIECE {
         return one(&mut progress);
     }
     let (mut file, mut have, mut hash) = open_partial(dest, expected, size)?;
@@ -663,22 +739,34 @@ pub fn download_parallel(
     }
     // The first piece says whether the server serves ranges and fixes the validator the rest send.
     let stored = read_etag(dest)?;
-    let first = request(have, Some(have + PIECE - 1), stored.as_deref()).map_err(Http)?;
-    if first.status() != 206 {
-        drop((first, file));
-        return one(&mut progress);
-    }
-    let etag = first.header("etag").map(str::to_owned).or(stored);
     let fetched = AtomicU64::new(0);
     let halt = AtomicBool::new(false);
+    // None: the server ignores ranges, and one stream takes the whole file.
+    let first = || {
+        retrying(&halt, || {
+            let r = request(have, Some(have + PIECE - 1), stored.as_deref()).map_err(Http)?;
+            if r.status() != 206 {
+                return Ok(None);
+            }
+            let etag = r.header("etag").map(str::to_owned);
+            let piece = read_piece(r, have, PIECE, size, &halt, &fetched)?;
+            Ok(Some((etag, piece)))
+        })
+    };
     // Read on its own thread so Cancel and progress hold for this piece as for the rest.
     let (tx, rx) = mpsc::channel();
-    let piece = std::thread::scope(|scope| {
-        scope.spawn(|| tx.send(read_piece(first, have, PIECE, size, &halt, &fetched)));
+    let got = std::thread::scope(|scope| {
+        // `move`: the sender goes with the thread, so a reader that panics disconnects the
+        // channel below instead of leaving it waiting for good.
+        let first = &first;
+        scope.spawn(move || tx.send(first()));
         loop {
             match rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(piece) => break piece,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
+                    // A progress that panics halts the reader first, so the scope ends with this
+                    // piece's next read, not once the whole piece and its retries are done.
+                    let _halt = OnPanic(|| halt.store(true, Ordering::Relaxed));
                     if !halt.load(Ordering::Relaxed)
                         && !progress(have, fetched.load(Ordering::Relaxed))
                     {
@@ -690,6 +778,11 @@ pub fn download_parallel(
             }
         }
     })?;
+    let Some((etag, piece)) = got else {
+        drop(file);
+        return one(&mut progress);
+    };
+    let etag = etag.or(stored);
     save_etag(dest, etag.as_deref(), false)?;
     file.write_all(&piece).map_err(Write)?;
     hash.update(&piece);
@@ -709,9 +802,22 @@ pub fn download_parallel(
     });
     let wake = Condvar::new();
     let lock = || line.lock().unwrap_or_else(PoisonError::into_inner);
+    // Under the line's lock: a worker between its check of `halt` and its wait would otherwise
+    // miss this wake-up and sleep for good, and the scope would never join.
+    let stop = |halted: bool| {
+        {
+            let _line = lock();
+            halt.store(halted, Ordering::Relaxed);
+        }
+        wake.notify_all();
+    };
     let outcome = std::thread::scope(|scope| {
         for _ in 0..PARALLEL {
             scope.spawn(|| {
+                // The piece a panicking worker took never lands: it stops the others and the
+                // writer, and the scope raises its panic as it ends. Declared first, so it runs
+                // after any guard of the line it holds is dropped.
+                let _stop = OnPanic(|| stop(true));
                 loop {
                     let start = {
                         let mut l = lock();
@@ -736,6 +842,9 @@ pub fn download_parallel(
                 }
             });
         }
+        // A writer that panics (in `progress`) stops the workers as a panicking worker does: they
+        // would otherwise wait on a full read-ahead window for good, and the scope never ends.
+        let _stop = OnPanic(|| stop(true));
         // The writer: each piece in order as it lands, progress at least every 100 ms.
         let outcome = loop {
             if have == size {
@@ -755,6 +864,9 @@ pub fn download_parallel(
                 break Err(Cancelled);
             }
             let bytes = match next {
+                // A worker panicked, or Cancel came as the first piece landed: no worker is
+                // left to bring this piece.
+                None if halt.load(Ordering::Relaxed) => break Err(Cancelled),
                 None => continue,
                 Some(Err(e)) => break Err(e),
                 Some(Ok(bytes)) => bytes,
@@ -767,13 +879,7 @@ pub fn download_parallel(
             lock().written = have;
             wake.notify_all();
         };
-        // Under the line's lock: a worker between its check of `halt` and its wait would otherwise
-        // miss this wake-up and sleep for good, and the scope would never join.
-        {
-            let _line = lock();
-            halt.store(outcome.is_err(), Ordering::Relaxed);
-        }
-        wake.notify_all();
+        stop(outcome.is_err());
         outcome
     });
     outcome?;
@@ -862,7 +968,124 @@ fn finish(
     Ok(digest)
 }
 
-/// Bytes `start..start + len` of a `size`-byte file, tried three times when the body breaks off.
+/// Tries a piece (or a single stream, from where its `.part` file ends) gets before its failure
+/// ends the download. Each try's [`get`] already rides out a blip of a few seconds (4 requests);
+/// these tries, 2, 4 and 8 s apart, a reconnect of up to about half a minute: at most 16 requests.
+const TRIES: u32 = 4;
+
+/// The wait before try `n + 1`: 2, 4, then 8 s.
+fn back_off(n: u32) -> Duration {
+    Duration::from_secs(2 << (n - 1).min(2))
+}
+
+/// `attempt`, tried [`TRIES`] times while it fails in a way trying again can mend, waiting
+/// [`back_off`] between tries; Cancel (`halt`) is heard during the wait.
+fn retrying<T>(
+    halt: &AtomicBool,
+    mut attempt: impl FnMut() -> Result<T, DownloadError>,
+) -> Result<T, DownloadError> {
+    let mut tries = 1;
+    loop {
+        match attempt() {
+            Err(e) if transient(&e) && tries < TRIES => {
+                let until = Instant::now() + back_off(tries);
+                while Instant::now() < until {
+                    if halt.load(Ordering::Relaxed) {
+                        return Err(DownloadError::Cancelled);
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                tries += 1;
+            }
+            got => return got,
+        }
+    }
+}
+
+/// Bytes free for a download into `dir`, or into the nearest folder above it that exists. None
+/// when it cannot be read, and on macOS: APFS's free count there leaves out purgeable space
+/// (local snapshots, cached iCloud files) that Finder counts and macOS frees as the disk fills,
+/// so a check against it would refuse downloads that fit. A full disk there is caught as it fills.
+// ponytail: NSURLVolumeAvailableCapacityForImportantUsageKey would count it, behind an Objective-C
+// call; worth it if Mac users report a full disk caught late.
+pub fn free_space(dir: &Path) -> Option<u64> {
+    if cfg!(target_os = "macos") {
+        return None;
+    }
+    let dir = dir.ancestors().find(|d| d.is_dir())?;
+    fs2::available_space(dir).ok()
+}
+
+/// "N GB": what to free so `need` bytes fit in `free`, at least 0.1 GB.
+fn shortfall(need: u64, free: u64) -> String {
+    format!(
+        "{:.1} GB",
+        (need.saturating_sub(free) as f64 / 1e9).max(0.1)
+    )
+}
+
+/// The bytes a download of `size` lacks room for in `free`, or None when it fits: what is still to
+/// fetch past a `.part` file of `present` bytes. A `.part` longer than `size` is a stale one the
+/// download truncates first, so its bytes count as free.
+fn space_needed(present: u64, size: u64, free: u64) -> Option<u64> {
+    let (left, free) = if present > size {
+        (size, free.saturating_add(present))
+    } else {
+        (size - present, free)
+    };
+    (free < left).then_some(left)
+}
+
+/// A failure that trying again can mend: the connection broke, never came up or timed out, or
+/// the server was busy (408, 429, 5xx). One of these among a model's thousands of range requests
+/// used to end the whole download.
+fn transient(e: &DownloadError) -> bool {
+    match e {
+        DownloadError::Read(_) | DownloadError::Short => true,
+        DownloadError::Http(e) => match &**e {
+            ureq::Error::Transport(_) => true,
+            ureq::Error::Status(code, _) => matches!(code, 408 | 429 | 500..=599),
+        },
+        _ => false,
+    }
+}
+
+/// Keeps a Mac out of idle sleep while it lives: a model download outlasts the sleep timer, and
+/// sleep drops its connections. `caffeinate -w` also ends by itself when this process does.
+// ponytail: macOS only; Windows (SetThreadExecutionState) when a Windows download is seen to stop.
+struct Awake(Option<std::process::Child>);
+
+impl Awake {
+    fn new() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            use std::process::{Command, Stdio};
+            Self(
+                Command::new("/usr/bin/caffeinate")
+                    .args(["-i", "-w", &std::process::id().to_string()])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .ok(),
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        Self(None)
+    }
+}
+
+impl Drop for Awake {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.0 {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Bytes `start..start + len` of a `size`-byte file, tried [`TRIES`] times, waiting between tries,
+/// when the request or its body fails in a way trying again can mend.
 fn fetch_piece(
     request: &impl Fn(u64, Option<u64>, Option<&str>) -> Result<ureq::Response, Box<ureq::Error>>,
     start: u64,
@@ -872,16 +1095,11 @@ fn fetch_piece(
     halt: &AtomicBool,
     fetched: &AtomicU64,
 ) -> Result<Vec<u8>, DownloadError> {
-    let mut tries = 0;
-    loop {
-        let got = request(start, Some(start + len - 1), etag)
+    retrying(halt, || {
+        request(start, Some(start + len - 1), etag)
             .map_err(DownloadError::Http)
-            .and_then(|r| read_piece(r, start, len, size, halt, fetched));
-        match got {
-            Err(DownloadError::Read(_) | DownloadError::Short) if tries < 2 => tries += 1,
-            got => return got,
-        }
-    }
+            .and_then(|r| read_piece(r, start, len, size, halt, fetched))
+    })
 }
 
 /// The body of a 206 for exactly `start..start + len` of a `size`-byte file.
@@ -1038,6 +1256,20 @@ fn update_index(data: &Path, change: impl FnOnce(&mut Vec<IndexEntry>)) -> Resul
 
 #[cfg(test)]
 mod tests {
+    /// A stale `.part` longer than the file is truncated first, so its bytes count as free.
+    #[test]
+    fn space_counts_a_stale_part_as_free() {
+        use super::space_needed;
+        assert_eq!(space_needed(0, 10, 10), None);
+        assert_eq!(space_needed(0, 10, 9), Some(10));
+        assert_eq!(space_needed(4, 10, 6), None);
+        assert_eq!(space_needed(4, 10, 5), Some(6));
+        // A 12-byte stale part on a disk with 2 free: 14 once it is cut, enough for 10.
+        assert_eq!(space_needed(12, 10, 2), None);
+        assert_eq!(space_needed(12, 10, 0), None);
+        assert_eq!(space_needed(12, 10, -2i64 as u64), None, "no overflow");
+    }
+
     use super::*;
 
     /// huggingface_hub's order of variables, `~` expanded, a relative value passed over.
