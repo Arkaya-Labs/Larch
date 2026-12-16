@@ -474,8 +474,13 @@ fn uninstall_finishes_from_the_installed_setup() {
     f.good(&["install", "--cli", "--app", "--flavour", FLAVOUR, "--yes"]);
     // Run from a copy outside setup's folder (a downloaded installer window, a test build), it copies
     // nothing to restart from:
-    // a declined plan (no input is No) leaves no run copy (it clears the install's).
+    // a declined plan (no input is No) says so and leaves no run copy (it clears the install's).
     let out = f.good(&["uninstall"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("Apply this plan? [y/n] Nothing changed."),
+        "{err}"
+    );
     assert_eq!(
         fs::read_dir(f.root.join(".run")).map_or(0, |d| d.count()),
         0,

@@ -358,25 +358,23 @@ pub(super) fn purge(roots: &Roots, receipt: Option<&Receipt>, delete: &[PathBuf]
                 .map_err(|e| Error::Refused(format!("model index: {e}")))?;
         }
     }
-    let known = known(&data)?;
-    let mut other = Vec::new();
-    unknown(&data, &known, &mut other)?;
     // The index and its lock go too (reading the index made the lock), so nothing of Larch's is left;
     // a symlinked models folder keeps its index with the models left outside the data directory.
-    for p in known.iter().filter(|p| inside(p)) {
+    for p in known(&data)?.iter().filter(|p| inside(p)) {
         known_tree(p)?;
     }
-    for p in other {
-        if !delete.contains(&p) {
-            eprintln!("Left unrecognized data file: {}", p.display());
-            continue;
-        }
-        match fs::remove_file(&p) {
-            Ok(()) => txn::sync_parent(&p)?,
+    // The files the plan named and the user approved; one that has since become a folder, or is
+    // reached through a symlink out of the data directory, is left, and reported with the rest.
+    for p in delete
+        .iter()
+        .filter(|p| inside(p) && !fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()))
+    {
+        match fs::remove_file(p) {
+            Ok(()) => txn::sync_parent(p)?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
     }
     files::empty_dirs(&data)?;
-    Ok(())
+    files::leftovers(&data)
 }

@@ -527,16 +527,17 @@ fn mutate(
         }
         let paths = files::snapshot(t.root(), roots, &machine.target, &txn, os)?;
         let mut plan = plan::plan(old.as_ref(), &manifest, &req, &choice, &paths, os)?;
+        let purge = matches!(
+            req,
+            Request::Uninstall {
+                component: None,
+                purge: true
+            }
+        );
         if args.dry_run {
             dry_run(args, &plan, &choice, &manifest, machine.memory, roots, root)?;
             // The purge lines are the plan's too: text on stderr, so --json is unchanged.
-            if matches!(
-                req,
-                Request::Uninstall {
-                    component: None,
-                    purge: true
-                }
-            ) {
+            if purge {
                 models::plan_purge(roots, old.as_ref(), args.yes)?;
             }
             return Ok(());
@@ -579,32 +580,22 @@ fn mutate(
                 );
             }
         }
-        let purge = if matches!(
-            req,
-            Request::Uninstall {
-                component: None,
-                purge: true
-            }
-        ) {
-            true
-        } else if matches!(
-            req,
-            Request::Uninstall {
-                component: None,
-                purge: false
-            }
-        ) && !args.yes
-        {
-            models::ask_purge(roots)?
-        } else {
-            false
-        };
+        let purge = purge
+            || (matches!(
+                req,
+                Request::Uninstall {
+                    component: None,
+                    ..
+                }
+            ) && !args.yes
+                && models::ask_purge(roots)?);
         let unrecognized = if purge {
             models::plan_purge(roots, old.as_ref(), args.yes)?
         } else {
             Vec::new()
         };
         if !args.yes && !ask("Apply this plan?")? {
+            eprintln!("Nothing changed.");
             return Ok(());
         }
         let model = if interactive {
