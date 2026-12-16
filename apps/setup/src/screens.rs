@@ -1229,7 +1229,8 @@ impl Setup {
                     .flex()
                     .gap(u(8.))
                     .child("•")
-                    .child(div().flex_1().child(text))
+                    // min_w_0 lets the line wrap inside the box instead of running past it.
+                    .child(div().flex_1().min_w_0().child(text))
             };
             d = d.child(
                 card(th)
