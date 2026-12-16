@@ -370,6 +370,10 @@ impl Thread {
         // `ToolCall` if that misleads.
         if let Some(Item::Reasoning { text, .. }) = self.items.last_mut() {
             *text = logic::reasoning_words(text).to_owned();
+            // Reasoning that was only the call shows no row, as `reasoning` keeps an empty one out.
+            if text.is_empty() {
+                self.items.pop();
+            }
         }
         if !matches!(self.items.last(), Some(Item::Steps(_))) {
             self.items.push(Item::Steps(Vec::new()));
@@ -7729,6 +7733,12 @@ mod tests {
         t.reasoning(format!("I should look.\n{call}\n"));
         t.steps();
         assert_eq!(reasoning(&t), "I should look.");
+        // Reasoning that was only the call leaves no empty row.
+        let mut t = Thread::new("Chat");
+        t.items = vec![asked()];
+        t.reasoning(call.into());
+        t.steps();
+        assert!(matches!(&t.items[..], [_, Item::Steps(_)]));
     }
 
     /// A restart to update asks only while something is going, and names what it would stop.
