@@ -1,0 +1,920 @@
+//! The files of a chat, shown beside it: which ones it has (what the agent wrote and what the user
+//! attached) and one of them, read for the panel. A file is read only when it is opened, off the
+//! UI thread, and one is held at a time; its lines are drawn as they scroll into view. Read only.
+// ponytail: no syntax colours and no file watcher. An open file is read again when a write_file
+// ends or the window comes forward; colours need a highlighter, which the app does not carry yet.
+
+use std::io::Read;
+use std::ops::Range;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use gpui::{
+    AnyElement, AppContext, ClipboardItem, Context, Div, FontWeight, InteractiveElement,
+    IntoElement, ListHorizontalSizingBehavior, ObjectFit, ParentElement, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, StyledImage, UniformListScrollHandle, div, img,
+    prelude::FluentBuilder, uniform_list,
+};
+
+use crate::images;
+use crate::logic;
+use crate::pages::home_short;
+use crate::select::{self, Key};
+use crate::theme::{Theme, fade};
+use crate::ui::*;
+
+/// The most of a text file the panel reads and shows.
+pub const MAX_TEXT: usize = 2 << 20;
+/// A Markdown file this long or longer shows as its source: `ui::markdown` lays a text out whole
+/// on every frame.
+const MAX_MARKDOWN: usize = 64 << 10;
+/// The file panel's width, and the room (the window less the sidebar) it needs beside a chat;
+/// with less it lies over the chat.
+const WIDTH: f32 = 480.;
+pub const ROOM: f32 = 960.;
+/// A line of the file, in the design's pixels.
+const LINE: f32 = 20.;
+
+/// A file of a chat: its full path, and whether the agent wrote it (else the user attached it).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatFile {
+    pub path: String,
+    pub wrote: bool,
+}
+
+/// The file a write_file step wrote: its call ended well and names a full path, as every call
+/// the user was asked about does (`larch_agent`'s `prepare_write`).
+pub fn written(s: &Step) -> Option<&str> {
+    let path = s.args.get("path")?.as_str()?;
+    (s.name == "write_file" && s.st == StepState::Ok && Path::new(path).is_absolute())
+        .then_some(path)
+}
+
+/// The file a saved chat's tool message says write_file wrote ("wrote 12 bytes to /a/b.py"),
+/// since a saved chat keeps a call's result and not its arguments.
+pub fn saved_write(content: &str) -> Option<&str> {
+    let (n, path) = content.strip_prefix("wrote ")?.split_once(" bytes to ")?;
+    let path = path.strip_suffix('\n').unwrap_or(path);
+    (!n.is_empty()
+        && n.bytes().all(|b| b.is_ascii_digit())
+        && !path.contains('\n')
+        && Path::new(path).is_absolute())
+    .then_some(path)
+}
+
+/// The files written in `steps`, each once, in the order first written.
+pub fn written_in(steps: &[Step]) -> Vec<&str> {
+    let mut out: Vec<&str> = Vec::new();
+    for p in steps.iter().filter_map(written) {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// A chat's files: what the agent wrote, in the order first written, then what the user attached
+/// and the agent did not write over.
+pub fn chat_files(items: &[Item], attached: &[String]) -> Vec<ChatFile> {
+    let mut out: Vec<ChatFile> = Vec::new();
+    let steps = items.iter().filter_map(|it| match it {
+        Item::Steps(s) => Some(s),
+        _ => None,
+    });
+    for path in steps.flat_map(|s| s.iter().filter_map(written)) {
+        if !out.iter().any(|f| f.path == path) {
+            out.push(ChatFile {
+                path: path.to_owned(),
+                wrote: true,
+            });
+        }
+    }
+    for path in attached {
+        if !out.iter().any(|f| f.path == *path) {
+            out.push(ChatFile {
+                path: path.clone(),
+                wrote: false,
+            });
+        }
+    }
+    out
+}
+
+/// What the panel shows of a file.
+#[derive(Clone)]
+pub enum Body {
+    /// Its lines, and the index of the widest (the list is as wide as that one).
+    Text {
+        lines: Arc<Vec<SharedString>>,
+        widest: usize,
+    },
+    /// A short Markdown file, drawn as a reply is.
+    Markdown(String),
+    Image(Arc<gpui::Image>),
+    /// Why it is not shown.
+    No(String),
+}
+
+/// A file read for the panel.
+#[derive(Clone)]
+pub struct Shown {
+    pub path: String,
+    /// The file's size on disk and when it last changed, as read.
+    pub bytes: u64,
+    pub modified: Option<SystemTime>,
+    /// Only the first `MAX_TEXT` bytes are shown.
+    pub cut: bool,
+    /// The text is what Larch read from a document (a PDF's pages), not the file's own bytes.
+    pub extracted: bool,
+    pub body: Body,
+}
+
+impl Shown {
+    /// Whether the file on disk is no longer the one read.
+    fn stale(&self) -> bool {
+        let now = std::fs::metadata(&self.path).ok();
+        now.as_ref().map(|m| m.len()) != Some(self.bytes)
+            || now.and_then(|m| m.modified().ok()) != self.modified
+    }
+
+    /// The whole text shown, for Copy; None for an image or a file not shown.
+    fn text(&self) -> Option<String> {
+        match &self.body {
+            Body::Text { lines, .. } => Some(lines.join("\n")),
+            Body::Markdown(t) => Some(t.clone()),
+            Body::Image(_) | Body::No(_) => None,
+        }
+    }
+}
+
+/// `text` as the panel's lines, and the index of the widest by characters.
+pub fn lines_of(text: &str) -> (Vec<SharedString>, usize) {
+    let lines: Vec<SharedString> = text
+        .strip_suffix('\n')
+        .unwrap_or(text)
+        .split('\n')
+        .map(|l| SharedString::from(l.strip_suffix('\r').unwrap_or(l).to_owned()))
+        .collect();
+    let widest = (lines.iter().enumerate())
+        .max_by_key(|(_, l)| l.chars().count())
+        .map_or(0, |(i, _)| i);
+    (lines, widest)
+}
+
+fn is_svg(p: &Path) -> bool {
+    (p.extension().and_then(|e| e.to_str())).is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+}
+
+fn is_markdown(p: &Path) -> bool {
+    (p.extension().and_then(|e| e.to_str()))
+        .is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown"))
+}
+
+/// Reads `path` for the panel. Never fails: what cannot be shown says why (`Body::No`).
+pub fn read(path: &str) -> Shown {
+    let p = Path::new(path);
+    let meta = std::fs::metadata(p);
+    let mut shown = Shown {
+        path: path.to_owned(),
+        bytes: meta.as_ref().map_or(0, |m| m.len()),
+        modified: meta.as_ref().ok().and_then(|m| m.modified().ok()),
+        cut: false,
+        extracted: false,
+        body: Body::No(String::new()),
+    };
+    shown.body = match meta {
+        Err(e) => Body::No(format!("Cannot read this file: {e}")),
+        Ok(m) if m.is_dir() => Body::No("This is a folder.".into()),
+        Ok(_) if is_svg(p) => svg(p, shown.bytes),
+        Ok(_) if images::image_path(p) => picture(p),
+        Ok(_) => match head(p) {
+            Err(e) => Body::No(format!("Cannot read this file: {e}")),
+            Ok((bytes, cut)) => {
+                shown.cut = cut;
+                text_body(p, bytes, cut)
+            }
+        },
+    };
+    shown
+}
+
+/// The first `MAX_TEXT` bytes of the file, and whether it has more.
+fn head(p: &Path) -> std::io::Result<(Vec<u8>, bool)> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(p)?
+        .take(MAX_TEXT as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    let cut = bytes.len() > MAX_TEXT;
+    bytes.truncate(MAX_TEXT);
+    Ok((bytes, cut))
+}
+
+/// What `text_body` says of a file that is not text; `Ecl::open_file` then asks the core for the
+/// text it read from the document, if it is one of the chat's.
+const NOT_TEXT: &str = "This file is not text, so it cannot be shown here.";
+
+fn text_body(p: &Path, mut bytes: Vec<u8>, cut: bool) -> Body {
+    if bytes[..bytes.len().min(8192)].contains(&0) {
+        return Body::No(NOT_TEXT.into());
+    }
+    // A cut may fall inside a line, or inside a character: the last whole line ends the view.
+    if cut && let Some(end) = bytes.iter().rposition(|b| *b == b'\n') {
+        bytes.truncate(end);
+    }
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    if is_markdown(p) && !cut && text.len() < MAX_MARKDOWN {
+        return Body::Markdown(text);
+    }
+    let (lines, widest) = lines_of(&text);
+    Body::Text {
+        lines: Arc::new(lines),
+        widest,
+    }
+}
+
+fn picture(p: &Path) -> Body {
+    let read = images::read_file(p)
+        .and_then(images::readable)
+        .and_then(|(bytes, format)| {
+            if bytes.len() > images::MAX_BYTES {
+                return Err("That image is larger than 32 MB.".into());
+            }
+            images::preview(format, bytes)
+        });
+    match read {
+        Ok(i) => Body::Image(i),
+        Err(e) => Body::No(e),
+    }
+}
+
+/// The longer side of a drawn SVG, in pixels: sharp in the panel on a 2x screen.
+const SVG_SIDE: f32 = 1600.;
+
+/// An SVG drawn as a picture. Larger than `MAX_TEXT` it is not read.
+fn svg(p: &Path, bytes: u64) -> Body {
+    if bytes > MAX_TEXT as u64 {
+        return Body::No("This drawing is larger than 2 MB, so it is not shown here.".into());
+    }
+    let drawn = std::fs::read(p)
+        .map_err(|e| format!("Cannot read this file: {e}"))
+        .and_then(|b| draw_svg(&b).map_err(|e| format!("This drawing cannot be shown: {e}")));
+    match drawn {
+        Ok(png) => Body::Image(Arc::new(gpui::Image::from_bytes(
+            gpui::ImageFormat::Png,
+            png,
+        ))),
+        Err(e) => Body::No(e),
+    }
+}
+
+/// `data`, an SVG, drawn as a PNG with its longer side `SVG_SIDE` at most. Drawn here and not by
+/// gpui's `img`, which swaps a drawing's red and blue (0.2.2 skips the swap its other formats
+/// get) and draws it at its own size, soft when the panel is larger. A file the drawing names
+/// is not read: only what the SVG itself holds is drawn.
+// ponytail: pictures inside a drawing do not show (resvg's raster-images is off, as in gpui).
+fn draw_svg(data: &[u8]) -> Result<Vec<u8>, String> {
+    use resvg::{tiny_skia, usvg};
+    // The system's fonts, for a drawing's words; read once, on the first drawing opened.
+    static FONTS: std::sync::OnceLock<Arc<usvg::fontdb::Database>> = std::sync::OnceLock::new();
+    let fonts = FONTS.get_or_init(|| {
+        let mut db = usvg::fontdb::Database::new();
+        db.load_system_fonts();
+        Arc::new(db)
+    });
+    let mut options = usvg::Options {
+        fontdb: fonts.clone(),
+        ..Default::default()
+    };
+    options.image_href_resolver.resolve_string = Box::new(|_, _| None);
+    let tree = usvg::Tree::from_data(data, &options).map_err(|e| e.to_string())?;
+    let size = tree.size();
+    // At most four times its own size: an icon stays an icon.
+    let scale = (SVG_SIDE / size.width().max(size.height())).min(4.);
+    let (w, h) = (size.width() * scale, size.height() * scale);
+    let mut pixmap = tiny_skia::Pixmap::new(w.ceil() as u32, h.ceil() as u32)
+        .ok_or("it has no size".to_owned())?;
+    resvg::render(
+        &tree,
+        tiny_skia::Transform::from_scale(scale, scale),
+        &mut pixmap.as_mut(),
+    );
+    let rgba: Vec<u8> = (pixmap.pixels().iter())
+        .flat_map(|p| {
+            let c = p.demultiply();
+            [c.red(), c.green(), c.blue(), c.alpha()]
+        })
+        .collect();
+    let image = image::RgbaImage::from_raw(pixmap.width(), pixmap.height(), rgba)
+        .ok_or("it has no size".to_owned())?;
+    let mut png = Vec::new();
+    image
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .map_err(|e| e.to_string())?;
+    Ok(png)
+}
+
+/// The text of `lines` between two ends of a selection, each a line and a byte in it: what Copy
+/// takes from an open file, whichever of its lines are on screen.
+pub fn picked(lines: &[SharedString], from: (usize, usize), to: (usize, usize)) -> String {
+    let cut = |n: usize, at: usize| {
+        let l = lines.get(n).map_or("", |l| l.as_ref());
+        let mut at = at.min(l.len());
+        while !l.is_char_boundary(at) {
+            at -= 1;
+        }
+        (l, at)
+    };
+    let (first, a) = cut(from.0, from.1);
+    let (last, b) = cut(to.0, to.1);
+    if from.0 == to.0 {
+        return first[a..b.max(a)].to_owned();
+    }
+    let mut out = first[a..].to_owned();
+    for l in lines.iter().take(to.0).skip(from.0 + 1) {
+        out.push('\n');
+        out.push_str(l);
+    }
+    out.push('\n');
+    out.push_str(&last[..b]);
+    out
+}
+
+/// Bytes as "812 B", "3.4 KB" or "1.2 MB".
+pub fn size(b: u64) -> String {
+    match b {
+        0..1024 => format!("{b} B"),
+        1024..1_048_576 => format!("{:.1} KB", b as f64 / 1024.),
+        _ => format!("{:.1} MB", b as f64 / 1_048_576.),
+    }
+}
+
+/// A file's extension for its badge: lower case, at most four letters ("py", "json"), or "file".
+fn badge(path: &str) -> String {
+    let ext = Path::new(path).extension().and_then(|e| e.to_str());
+    match ext {
+        Some(e) if !e.is_empty() && e.len() <= 4 => e.to_ascii_lowercase(),
+        _ => "file".into(),
+    }
+}
+
+/// The folder `path` is in, with the home folder written `~`.
+fn folder(path: &str) -> String {
+    let parent = Path::new(path).parent().and_then(|p| p.to_str());
+    home_short(parent.unwrap_or(""))
+}
+
+/// The file open beside the chat, kept on `Ecl` (`file`).
+#[derive(Default)]
+pub struct Panel {
+    /// The path the panel is on; None when no file is open.
+    pub want: Option<String>,
+    /// That file as last read; of another path, or None, while the read runs.
+    pub shown: Option<Shown>,
+    scroll: UniformListScrollHandle,
+}
+
+impl Ecl {
+    /// Opens `path` in the panel beside the chat, reading it off the UI thread.
+    pub fn open_file(&mut self, path: String, cx: &mut Context<Self>) {
+        if self.sel.holds(select::FILE) {
+            self.sel.clear();
+        }
+        if self.file.want.as_deref() != Some(&path) {
+            self.file.scroll = UniformListScrollHandle::new();
+        }
+        self.file.want = Some(path.clone());
+        self.read_file(path, false, cx);
+        cx.notify();
+    }
+
+    /// Closes the panel's file.
+    pub fn close_file(&mut self) {
+        if self.sel.holds(select::FILE) {
+            self.sel.clear();
+        }
+        self.file = Panel::default();
+    }
+
+    /// Reads the open file again if it changed on disk: a write_file ended, or the window came
+    /// forward after another program may have saved it.
+    pub fn refresh_file(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = self.file.want.clone() {
+            self.read_file(path, true, cx);
+        }
+    }
+
+    fn read_file(&mut self, path: String, if_stale: bool, cx: &mut Context<Self>) {
+        let was = (self.file.shown.clone()).filter(|s| if_stale && s.path == path);
+        let (core, chat) = (self.core.clone(), self.open.clone());
+        let task = cx.background_spawn(async move {
+            if was.is_some_and(|s| !s.stale()) {
+                return None;
+            }
+            let mut shown = read(&path);
+            // A PDF or another document of the chat: the text its questions read.
+            if matches!(&shown.body, Body::No(why) if why == NOT_TEXT)
+                && let (Some(core), Some(chat)) = (core, chat)
+                && let Ok(docs) = core.documents(&chat)
+                && let Some(d) = docs.into_iter().find(|d| d.name == path)
+            {
+                let (lines, widest) = lines_of(&d.text);
+                shown.extracted = true;
+                shown.body = Body::Text {
+                    lines: Arc::new(lines),
+                    widest,
+                };
+            }
+            Some(shown)
+        });
+        cx.spawn(async move |this, cx| {
+            let Some(shown) = task.await else { return };
+            this.update(cx, |s, cx| {
+                // Another file, or none, may have been opened while this one was read.
+                if s.file.want.as_deref() == Some(&shown.path) {
+                    s.file.shown = Some(shown);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// What Copy takes when the selection is in the open file's lines: read from the file as
+    /// held, since only the lines on screen are drawn.
+    pub fn file_copied(&self) -> Option<String> {
+        let ((a, i), (b, j)) = self.sel.span(select::FILE)?;
+        match &self.file.shown.as_ref()?.body {
+            Body::Text { lines, .. } => Some(picked(lines, (a.2, i), (b.2, j))),
+            _ => None,
+        }
+    }
+
+    /// Whether the file panel lies over the chat: a file is open and there is no room beside.
+    pub fn file_over(&self) -> bool {
+        self.file.want.is_some() && self.room < ROOM
+    }
+
+    /// A file of the chat as a card that opens it beside the chat.
+    pub fn file_card(
+        &self,
+        th: &Theme,
+        id: String,
+        path: &str,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let on = self.file.want.as_deref() == Some(path);
+        let (th2, to) = (*th, path.to_owned());
+        div()
+            .id(gpui::ElementId::Name(id.into()))
+            .max_w(u(420.))
+            .flex()
+            .items_center()
+            .gap(u(12.))
+            .px(u(12.))
+            .py(u(9.))
+            .rounded(u(12.))
+            .border_1()
+            .border_color(if on { th.accent } else { th.line })
+            .bg(if on { th.cur } else { th.card })
+            .cursor_pointer()
+            .hover(move |s| s.border_color(th2.accent))
+            .on_click(cx.listener(move |s, _, _, cx| s.open_file(to.clone(), cx)))
+            .child(
+                div()
+                    .flex_none()
+                    .size(u(34.))
+                    .rounded(u(8.))
+                    .bg(th.code_bg)
+                    .text_color(th.code_ink)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(mono(badge(path)).text_size(u(11.))),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(logic::base_name(path).to_owned()),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(u(12.))
+                            .text_color(th.ink2)
+                            .child(folder(path)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(u(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(th.accent)
+                    .child(if on { "Open beside" } else { "Open" }),
+            )
+    }
+
+    /// The panel beside the chat with the open file; None when no file is open.
+    pub fn file_panel(&self, th: &Theme, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let path = self.file.want.clone()?;
+        let shown = self.file.shown.as_ref().filter(|s| s.path == path);
+        let th2 = *th;
+        let copy = shown.and_then(Shown::text);
+        let reveal = path.clone();
+        let quiet = |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .flex_none()
+                .px(u(12.))
+                .py(u(5.))
+                .rounded_full()
+                .border_1()
+                .border_color(th2.line)
+                .text_size(u(13.))
+                .cursor_pointer()
+                .hover(move |s| s.bg(th2.card))
+                .child(label)
+        };
+        let head = div()
+            .flex_none()
+            .h(u(52.))
+            .flex()
+            .items_center()
+            .gap(u(8.))
+            .pl(u(16.))
+            .pr(u(10.))
+            .border_b_1()
+            .border_color(th.line)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(logic::base_name(&path).to_owned()),
+            )
+            .when_some(copy, |d, text| {
+                d.child(quiet("file-copy", "Copy").on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))
+                }))
+            })
+            .child(
+                quiet("file-reveal", "Show in folder")
+                    .on_click(move |_, _, cx| cx.reveal_path(Path::new(&reveal))),
+            )
+            .child(
+                div()
+                    .id("file-x")
+                    .flex_none()
+                    .size(u(30.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(u(8.))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(th2.card))
+                    .child(icon("x", 12., th.ink))
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.close_file();
+                        cx.notify()
+                    })),
+            );
+        let under = div()
+            .flex_none()
+            .h(u(34.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(u(10.))
+            .px(u(16.))
+            .border_b_1()
+            .border_color(th.line)
+            .text_size(u(12.))
+            .text_color(th.ink2)
+            .child(
+                mono_box()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(u(11.5))
+                    .child(home_short(&path)),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Read only"),
+            );
+        let (body, left, right) = match shown {
+            None => (self.file_note(th, "Reading…"), String::new(), ""),
+            Some(s) => {
+                let right = match (s.cut, s.extracted) {
+                    (true, _) => "The first 2 MB is shown",
+                    (_, true) => "The text Larch read from this file",
+                    _ => "",
+                };
+                match &s.body {
+                    Body::Text { lines, widest } => (
+                        self.file_lines(th, lines.clone(), *widest, cx),
+                        format!(
+                            "{} line{} · {}",
+                            crate::tasks::thousands(lines.len() as u64),
+                            if lines.len() == 1 { "" } else { "s" },
+                            size(s.bytes)
+                        ),
+                        right,
+                    ),
+                    Body::Markdown(text) => (
+                        selects(
+                            div()
+                                .id("file-page")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .bg(th.app)
+                                .p(u(20.))
+                                .child(markdown(th, &self.sel, select::FILE, text)),
+                            cx,
+                        )
+                        .into_any_element(),
+                        size(s.bytes),
+                        right,
+                    ),
+                    Body::Image(i) => (
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .bg(th.sunk)
+                            .p(u(20.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                img(i.clone())
+                                    .max_w_full()
+                                    .max_h_full()
+                                    .object_fit(ObjectFit::Contain),
+                            )
+                            .into_any_element(),
+                        format!("Image · {}", size(s.bytes)),
+                        right,
+                    ),
+                    Body::No(why) => (self.file_note(th, why), size(s.bytes), right),
+                }
+            }
+        };
+        let foot = div()
+            .flex_none()
+            .h(u(32.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(u(10.))
+            .px(u(16.))
+            .border_t_1()
+            .border_color(th.line)
+            .text_size(u(12.))
+            .text_color(th.ink2)
+            .child(left)
+            .child(right);
+        let panel = div()
+            .id("file-panel")
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(th.side)
+            .border_l_1()
+            .border_color(th.line)
+            // Over a narrow chat, it takes the clicks the chat under it would.
+            .occlude()
+            .child(head)
+            .child(under)
+            .child(body)
+            .child(foot);
+        Some(if self.file_over() {
+            (panel.absolute().top_0().right_0().w(u(WIDTH)).max_w_full()).shadow(shadow(th))
+        } else {
+            panel.flex_none().w(u(WIDTH))
+        })
+    }
+
+    /// The panel's body when there is no file to draw: one line saying why.
+    fn file_note(&self, th: &Theme, text: &str) -> AnyElement {
+        div()
+            .flex_1()
+            .min_h_0()
+            .p(u(24.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(u(13.5))
+            .text_color(th.ink2)
+            .child(self.sel.styled((select::FILE, 0, 0), text.to_owned()))
+            .into_any_element()
+    }
+
+    /// The file's numbered lines on the night sky, as code blocks are. Only the lines in view are
+    /// laid out; each registers for selection as the list draws it.
+    fn file_lines(
+        &self,
+        th: &Theme,
+        lines: Arc<Vec<SharedString>>,
+        widest: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let th2 = *th;
+        // The gutter fits the last line's number: JetBrains Mono is 0.6 em wide at 12 px.
+        let gutter = 7.2 * lines.len().to_string().len() as f32 + 30.;
+        let count = lines.len();
+        let rows = cx.processor(move |s: &mut Ecl, range: Range<usize>, _, _| {
+            range
+                .map(|n| {
+                    let key: Key = (select::FILE, 0, n);
+                    let line = lines[n].clone();
+                    div()
+                        .h(u(LINE))
+                        .flex()
+                        .whitespace_nowrap()
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(u(gutter))
+                                .pr(u(14.))
+                                .flex()
+                                .justify_end()
+                                .text_color(fade(th2.code_ink, 0.55))
+                                .child((n + 1).to_string()),
+                        )
+                        // An empty line still takes a click and a drag across it.
+                        .child(
+                            s.sel
+                                .styled(key, if line.is_empty() { " ".into() } else { line }),
+                        )
+                        .child(div().flex_none().w(u(16.)))
+                })
+                .collect::<Vec<_>>()
+        });
+        selects(
+            div()
+                .id("file-lines")
+                .flex_1()
+                .min_h_0()
+                .bg(th.code_bg)
+                .text_color(th.code_ink)
+                .font_family("JetBrains Mono")
+                .text_size(u(12.))
+                .line_height(u(LINE))
+                .py(u(10.))
+                .child(
+                    uniform_list("file-rows", count, rows)
+                        .size_full()
+                        .with_width_from_item(Some(widest))
+                        .with_horizontal_sizing_behavior(
+                            ListHorizontalSizingBehavior::Unconstrained,
+                        )
+                        .track_scroll(self.file.scroll.clone()),
+                ),
+            cx,
+        )
+        .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn step(name: &str, path: &str, st: StepState) -> Step {
+        Step {
+            name: name.into(),
+            args: json!({ "path": path }),
+            now: String::new(),
+            done: String::new(),
+            sum: String::new(),
+            st,
+            count: 1,
+        }
+    }
+
+    /// A full path whatever the OS: `/a` is not absolute on Windows.
+    fn full(name: &str) -> String {
+        std::env::temp_dir().join(name).display().to_string()
+    }
+
+    #[test]
+    fn a_chats_files_are_what_was_written_then_what_was_attached() {
+        let (py, csv, no) = (full("totals.py"), full("receipts.csv"), full("no.py"));
+        let items = vec![
+            Item::Steps(vec![
+                step("write_file", &py, StepState::Ok),
+                step("read_file", &csv, StepState::Ok),
+                // Declined, failed and still running writes made no file to show.
+                step("write_file", &no, StepState::No),
+                step("write_file", &no, StepState::Fail),
+                step("write_file", &no, StepState::Run),
+                // A path the user was never asked about is not opened.
+                step("write_file", "notes.md", StepState::Ok),
+            ]),
+            Item::Steps(vec![step("write_file", &py, StepState::Ok)]),
+        ];
+        let files = chat_files(&items, &[csv.clone(), py.clone()]);
+        let want = [(py, true), (csv, false)].map(|(path, wrote)| ChatFile { path, wrote });
+        assert_eq!(files, want);
+    }
+
+    #[test]
+    fn a_saved_write_names_its_file() {
+        let p = full("a b.py");
+        assert_eq!(saved_write(&format!("wrote 12 bytes to {p}")), Some(&*p));
+        assert_eq!(saved_write(&format!("wrote 12 bytes to {p}\n")), Some(&*p));
+        for no in [
+            "wrote 12 bytes to notes.md".to_owned(),
+            format!("wrote some bytes to {p}"),
+            format!("wrote 12 bytes to {p}\nand more"),
+            format!("read 12 bytes of {p}"),
+        ] {
+            assert_eq!(saved_write(&no), None, "{no}");
+        }
+    }
+
+    #[test]
+    fn text_splits_into_lines_and_names_the_widest() {
+        let (lines, widest) = lines_of("a\r\n\nlonger\n");
+        assert_eq!(lines, ["a", "", "longer"].map(SharedString::from));
+        assert_eq!(widest, 2);
+        assert_eq!(lines_of("").0.len(), 1);
+    }
+
+    #[test]
+    fn copy_takes_the_selected_lines_from_the_file() {
+        let lines = ["first", "", "thïrd", "last"].map(SharedString::from);
+        assert_eq!(picked(&lines, (0, 1), (0, 4)), "irs");
+        assert_eq!(picked(&lines, (0, 2), (2, 3)), "rst\n\nth");
+        // A drawn empty line is one space wide, and a byte inside a character rounds down.
+        assert_eq!(picked(&lines, (1, 1), (2, 4)), "\nthï");
+        assert_eq!(picked(&lines, (2, 3), (3, 99)), "ïrd\nlast");
+    }
+
+    #[test]
+    fn a_file_reads_as_text_a_cut_text_or_a_reason() {
+        let dir = std::env::temp_dir().join(format!("larch-files-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = |name: &str, bytes: &[u8]| {
+            let p = dir.join(name);
+            std::fs::write(&p, bytes).unwrap();
+            p.display().to_string()
+        };
+        let s = read(&at("a.py", b"x = 1\ny = 2\n"));
+        assert!(matches!(&s.body, Body::Text { lines, .. } if lines.len() == 2));
+        assert!(!s.cut && !s.stale() && s.bytes == 12);
+        assert!(matches!(
+            read(&at("a.md", b"# Hi\n")).body,
+            Body::Markdown(_)
+        ));
+        assert!(matches!(&read(&at("a.bin", b"\x7fELF\0\0")).body, Body::No(w) if w == NOT_TEXT));
+        assert!(matches!(read(&dir.display().to_string()).body, Body::No(_)));
+        assert!(matches!(
+            read(&full("larch-no-such-file")).body,
+            Body::No(_)
+        ));
+        // Past the limit, whole lines up to it, and the cut is said.
+        let long = "0123456789\n".repeat(MAX_TEXT / 11 + 10);
+        let path = at("long.txt", long.as_bytes());
+        let s = read(&path);
+        assert!(s.cut && s.bytes == long.len() as u64);
+        assert!(matches!(&s.body, Body::Text { lines, .. }
+            if lines.len() == MAX_TEXT / 11 && lines.iter().all(|l| l == "0123456789")));
+        // A later save is seen.
+        std::fs::write(&path, b"short\n").unwrap();
+        assert!(s.stale());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_drawing_keeps_its_colours_and_its_shape() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100"><rect width="200" height="100" fill="#ff8000"/></svg>"##;
+        let png = draw_svg(svg).unwrap();
+        let drawn = image::load_from_memory(&png).unwrap().to_rgba8();
+        // Four times its own size at most, and red still red.
+        assert_eq!(drawn.dimensions(), (800, 400));
+        assert_eq!(drawn.get_pixel(400, 200).0, [255, 128, 0, 255]);
+        assert!(draw_svg(b"not a drawing").is_err());
+    }
+
+    #[test]
+    fn sizes_read_in_their_unit() {
+        assert_eq!(size(812), "812 B");
+        assert_eq!(size(3482), "3.4 KB");
+        assert_eq!(size(1_258_291), "1.2 MB");
+    }
+}

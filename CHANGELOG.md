@@ -17,6 +17,10 @@ before 1.0, a minor version can change interfaces and file formats.
   `agent/config.toml` turns it off.
 
 ### App
+- **Files beside the chat**: a file Larch wrote shows as a card in the chat, and it or a file you
+  attached opens in a panel beside the conversation: code and text with line numbers, Markdown,
+  pictures and SVG drawings, and the text read from a PDF. Read only for now; select and copy work.
+  See [The desktop app](docs/app.md#files-beside-the-chat).
 - **Dashboard** (preview): a month of your money from the statements, bills, receipts, pay slips
   and mail you add: folders of PDF, text and Markdown files, `.eml` and `.mbox` mail exports, and
   Notion through **Connect an app**. Spending by category, income, subscriptions, bills due in 30

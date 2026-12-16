@@ -9,6 +9,7 @@ mod crew;
 mod dashboard;
 mod dashboard_model;
 mod demo;
+mod files;
 mod images;
 mod input;
 mod kit;
