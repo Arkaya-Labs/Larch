@@ -357,8 +357,15 @@ impl Hub {
                 ureq::Error::Status(404, _) => format!("Hugging Face has no such model: {repo}."),
                 e => http_error(&hub, Box::new(e), repo),
             })?;
-            // A next page is fetched only from this Hub: a link elsewhere ends the listing.
-            url = (resp.header("link").and_then(next_link)).filter(|n| hub.holds(n));
+            // A next page is fetched only from this Hub. A link elsewhere fails the listing, which
+            // is then not kept: a short one would drop a split model whose later parts are on the
+            // next page, and offer a model without a projector listed there.
+            url = resp.header("link").and_then(next_link);
+            if url.as_deref().is_some_and(|n| !hub.holds(n)) {
+                return Err(format!(
+                    "Hugging Face sent only part of the file list for {repo}: the rest is at another address, which Larch does not fetch."
+                ));
+            }
             let page: Vec<Entry> = serde_json::from_reader(resp.into_reader()).map_err(|e| {
                 format!("Hugging Face sent an unreadable file list for {repo}: {e}")
             })?;

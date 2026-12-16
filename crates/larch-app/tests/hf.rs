@@ -1257,7 +1257,8 @@ const TOKEN: &str = "hf_abcdefghijklmnopWXYZ";
 const SEARCH: &str = "/api/models?filter=gguf&sort=downloads&direction=-1&limit=5&expand%5B%5D=downloads&expand%5B%5D=tags&expand%5B%5D=gguf&expand%5B%5D=pipeline_tag";
 
 /// A listing's next page is fetched only from the Hub itself (its scheme, host and port): a link
-/// to another port, host or scheme ends the listing there, and is sent nothing, the token least.
+/// to another port, host or scheme is sent nothing, the token least, and the listing fails, kept
+/// nowhere, rather than offer models whose later parts or projector were on that page.
 #[test]
 fn a_next_page_off_the_hub_is_not_fetched() {
     let (hub, other) = (Hub::start(), Hub::start());
@@ -1279,7 +1280,11 @@ fn a_next_page_off_the_hub_is_not_fetched() {
             .headers
             .push(("Link".into(), format!("<{next}>; rel=\"next\"")));
         hub.route("/api/models/org/model/tree/main?recursive=true", first);
-        assert_eq!(app.hf_files("org/model").unwrap().len(), 1, "{next}");
+        let short = "Hugging Face sent only part of the file list for org/model: the rest is at another address, which Larch does not fetch.";
+        assert_eq!(app.hf_files("org/model").unwrap_err(), short, "{next}");
+        // Not kept: a download lists the repo again, and fails the same way.
+        let download = app.download_model("org/model", "model-Q8_0.gguf", None);
+        assert_eq!(download.unwrap_err(), short, "{next}");
         assert_eq!(hub.auths("/next"), [], "{next}");
         assert!(other.log.lock().unwrap().is_empty(), "{next}");
     }
