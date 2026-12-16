@@ -124,7 +124,11 @@ pub(super) fn held(
 ) -> Result<GenParams, ToolError> {
     let mut grammar = run::grammar(registry, &[NAME], Some(family), xml, Hold::Required)
         .map_err(|e| ToolError::Invalid(format!("the plan grammar: {e}")))?;
-    if let Some(g) = grammar.as_mut().filter(|_| p.thinking_budget.is_some()) {
+    // Inkling 2 writes no `</think>` (its thinking is a message the framed grammar rules out), and
+    // its steps always carry a budget, 0 with thinking off: there the hold starts at once.
+    if let Some(g) =
+        (grammar.as_mut()).filter(|_| p.thinking_budget.is_some() && family != Family::Inkling)
+    {
         g.trigger = Some("</think>".into());
     }
     Ok(GenParams {
@@ -402,6 +406,15 @@ mod tests {
         };
         assert_eq!(trigger(&thinking).as_deref(), Some("</think>"));
         assert_eq!(trigger(&GenParams::default()), None);
+        // Inkling 2 never writes `</think>`, budget or not: the plan call is held from the start.
+        for budget in [Some(0), Some(512)] {
+            let p = GenParams {
+                thinking_budget: budget,
+                ..GenParams::default()
+            };
+            let held = held(&registry(), Family::Inkling, false, &p).unwrap();
+            assert_eq!(held.grammar.unwrap().trigger, None);
+        }
     }
 
     /// A job's files go `Room::writers` at a time: a big made-up deployment writes eight files in

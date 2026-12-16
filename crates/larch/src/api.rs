@@ -451,7 +451,8 @@ impl Runtime {
         // thinking-budget bench shows the rerun.
         // Inkling 2 may open any number of thinking messages, so once its budget is spent the
         // continuation stops at the next one's tag, and the stream closes it at once
-        // (`TextStream::close`), as llama.cpp's budget re-arms on each. An untriggered grammar
+        // (`TextStream::close`). llama.cpp b12723 instead gives each new thinking message a fresh
+        // budget; larch keeps one budget for the turn. An untriggered grammar
         // holds a text message or a call, never a thinking one, so it needs no stop, and no cut:
         // a cut after the framed grammar's header closes it as a thinking message, which the
         // grammar's replay skips, and the answer went on without its header.
