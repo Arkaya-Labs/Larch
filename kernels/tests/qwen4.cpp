@@ -2,7 +2,8 @@
 // them) against the reference: the hyper-connection norm, mix and update, silu, the n-gram gate, and sparse
 // attention, whose dense rows must be larch_attn's on the same device (bit for bit on the reference; on a GPU within the
 // GPU pass's tolerance, since its larch_attn takes kernels of its own) and whose sparse rows must attend to exactly the
-// blocks the scores pick, and its prefill form at head_dim 256 past 64 rows.
+// blocks the scores pick, and its prefill form at head_dim 256 past 64 rows. On each device, the fused mix steps
+// (larch_hc_post_norm, larch_mmvq_silu) must give the ops they stand for bit for bit.
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -690,8 +691,98 @@ static void sparse_attention_located() {
   refused(size_t((n - 1) * TOP), 0);
 }
 
+// Raw bytes of buffer b's first n bytes, for bitwise comparisons.
+static std::vector<uint8_t> raw(larch_buffer* b, size_t n) {
+  std::vector<uint8_t> v(n);
+  OK(larch_download(st, b, 0, v.data(), n));
+  OK(larch_stream_sync(st));
+  return v;
+}
+
+// The fused mix steps give the ops they stand for bit for bit on this device (a GPU may answer UNSUPPORTED: not run
+// there), and an mmvq of silu's columns read in place, the fused path's up projection, is the mmvq of their
+// contiguous copy.
+static void fused_mix_steps() {
+  rng g(13);
+  bool lacking = false;
+  int refused = 0;
+  // hc_post_norm at d 64 (a value a thread) and 1000 (several a thread, a ragged last pass), with y alone and y then
+  // y2, inject an f16 column view and f32.
+  for (const int64_t d : {int64_t(64), int64_t(1000)}) {
+    const int64_t w = HC * d;
+    const std::vector<float> x = floats(size_t(ROWS * w), g, -2, 2);
+    const larch_tensor wt = f32({HC, d}, floats(size_t(w), g, 0.5f, 1.5f));
+    hvals y = f16({ROWS, d}, g, -1, 1), y2 = f16({ROWS, d}, g, -1, 1), wide = f16({ROWS, 8 + HC}, g, -3, 3);
+    larch_tensor inj16 = wide.t;
+    inj16.offset = 8 * 2;
+    inj16.shape[1] = HC;
+    const larch_tensor inj32 = f32({ROWS, HC}, floats(size_t(ROWS * HC), g, -3, 3));
+    const larch_tensor* const injs[] = {&inj16, &inj32};
+    for (int two = 0; two < 2; ++two)
+      for (const larch_tensor* inj : injs) {
+        const size_t on = size_t(ROWS * w * 2);
+        const larch_tensor xa = f32({ROWS, w}, x), xb = f32({ROWS, w}, x);
+        const larch_tensor oa = tensor(LARCH_F16, {ROWS, w}, nullptr, on);
+        const larch_tensor ob = tensor(LARCH_F16, {ROWS, w}, nullptr, on);
+        OK(larch_hc_post(st, &xa, &y.t, inj));
+        if (two) OK(larch_hc_post(st, &xa, &y2.t, inj));
+        OK(larch_hc_norm(st, &xa, &wt, EPS, &oa));
+        const larch_status r = larch_hc_post_norm(st, &xb, &y.t, two ? &y2.t : nullptr, inj, &wt, EPS, &ob);
+        if (gpu_pass && r == LARCH_ERR_UNSUPPORTED) {
+          lacking = true;
+          continue;
+        }
+        OK(r);
+        CHECK(raw(xa.buf, 2 * on) == raw(xb.buf, 2 * on));
+        CHECK(raw(oa.buf, on) == raw(ob.buf, on));
+      }
+  }
+  // mmvq_silu as Qwen 4's down projection (rank 256 + 4 inject columns) at the row counts mmvq's kernels split at,
+  // then a 64-wide up projection of its 256 silu columns.
+  constexpr int64_t RANK = 256, N = RANK + 4, K = 512, UP = 64;
+  for (const larch_dtype q : QUANTS) {
+    if (lacks_kernels(dev, st, q)) continue;
+    const bytes wd = quant(q, N, K, g), ud = quant(q, UP, RANK, g);
+    larch_tensor wq = tensor(q, {N, K}, wd.data(), wd.size()), uq = tensor(q, {UP, RANK}, ud.data(), ud.size());
+    wq.stride[0] = K / block_of(q);  // in blocks
+    uq.stride[0] = RANK / block_of(q);
+    for (const int64_t m : {1, 2, 3, 5, 8, 9, 16}) {
+      const bytes xd = halves(size_t(m * K), g, -4);
+      const size_t on = size_t(m * N * 2), un = size_t(m * UP * 2);
+      const larch_tensor x = tensor(LARCH_F16, {m, K}, xd.data(), xd.size()),
+                         oa = tensor(LARCH_F16, {m, N}, nullptr, on), ob = tensor(LARCH_F16, {m, N}, nullptr, on);
+      OK(larch_mmvq(st, &wq, &x, nullptr, &oa));
+      larch_tensor lo = oa;
+      lo.shape[1] = RANK;
+      OK(larch_silu(st, &lo, &lo));
+      const larch_status r = larch_mmvq_silu(st, &wq, &x, uint32_t(RANK), &ob);
+      if (gpu_pass && r == LARCH_ERR_UNSUPPORTED) {  // Metal's from 3 rows, where mmvq's matrix tile may store
+        ++refused;
+        continue;
+      }
+      OK(r);
+      const std::vector<uint8_t> want = raw(oa.buf, on), got = raw(ob.buf, on);
+      if (got != want) std::fprintf(stderr, "mmvq_silu: %s, %lld rows: not mmvq then silu\n", DTYPE[q], (long long)m);
+      CHECK(got == want);
+      std::vector<uint8_t> packed;
+      for (int64_t r0 = 0; r0 < m; ++r0)
+        packed.insert(packed.end(), got.begin() + r0 * N * 2, got.begin() + (r0 * N + RANK) * 2);
+      larch_tensor in_place = ob;
+      in_place.shape[1] = RANK;
+      const larch_tensor copy = tensor(LARCH_F16, {m, RANK}, packed.data(), packed.size()),
+                         ua = tensor(LARCH_F16, {m, UP}, nullptr, un), ub = tensor(LARCH_F16, {m, UP}, nullptr, un);
+      OK(larch_mmvq(st, &uq, &copy, nullptr, &ua));
+      OK(larch_mmvq(st, &uq, &in_place, nullptr, &ub));
+      CHECK(raw(ua.buf, un) == raw(ub.buf, un));
+    }
+  }
+  if (lacking) std::printf("qwen4: hc_post_norm answers UNSUPPORTED on this GPU: NOT RUN there\n");
+  if (refused) std::printf("qwen4: mmvq_silu answered UNSUPPORTED at %d shapes on this GPU: NOT RUN there\n", refused);
+}
+
 static void run_all() {
   outputs.clear();
+  fused_mix_steps();
   hyper_connections();
   ngram_gate();
   sparse_attention();

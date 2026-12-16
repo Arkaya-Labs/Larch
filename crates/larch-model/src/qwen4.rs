@@ -21,11 +21,21 @@
 //! - Of the fused entries, the MoE block's run, in their hyper-connected forms (`fused_moe_in`
 //!   without its norm, `fused_moe_down` written for the post); the others add into a residual of
 //!   one stream or norm it, so they are off.
+//! - Under `LARCH_HC_FUSE=1` ([`Qwen4::fuse`]), the mixes take Splash's fused steps
+//!   (runtime/model/Qwen4ExpTarget.cpp, kernels/shared/hyper_connection.metal), each the ops' bytes:
+//!   a block's posts wait for the next mix, whose `larch_hc_post_norm` adds them before it norms (a
+//!   layer's shared and routed experts' outputs both, in the unfused order), and the down projection
+//!   applies silu as it stores (`larch_mmvq_silu`), the up projection reading those columns in place.
+//!   A decode layer's mix launches go from 13 to 8. A layer's feed-forward posts still run on their
+//!   own before the n-gram table's layer, which reads the streams, and after the last layer, whose
+//!   streams the head gathers and the taps read ([`Transformer::defers`]).
 
 use super::qsa_pages::Routed;
+use super::store::Reader;
 use super::*;
 use crate::gguf::Value;
 use std::fs::File;
+use std::sync::Arc;
 
 /// A hyper-connection mix's weights: its norm, f32 `[hc, d]` with 1 / hc folded in, at byte `norm` of
 /// [`Qwen4::buf`]; `down` `[rank (+ hc), hc d]`, whose last `hc` rows are the inject where `inject`;
@@ -38,17 +48,143 @@ pub(super) struct Mix {
     pub inject: bool,
 }
 
+/// A block's output the streams have not taken yet (Splash's deferred combine): `y`, then `y2`, each times
+/// 2 sigmoid(`inject`), which the next mix's `larch_hc_post_norm` adds before it norms.
+struct Post<'a> {
+    y: Tensor<'a>,
+    y2: Option<Tensor<'a>>,
+    inject: Tensor<'a>,
+}
+
 /// The n-gram table's host side: the table in its part `file` from byte `at`, `row` bytes a row of
-/// `dtype`, never on the device; each step's rows read into `bytes` ([`gguf::read_rows`]) and go to
+/// `dtype`, never on the device; each step's rows read into `bytes` ([`read_table_rows`]) and go to
 /// `rows` on the device, `heads` rows a batch row.
 struct PleTable {
     file: File,
+    /// Positional readers that stay up between steps, for a step's few missing rows.
+    readers: RefCell<Reader>,
     at: u64,
     row: u64,
     dtype: DType,
     n: u64,
     bytes: RefCell<Vec<u8>>,
     rows: Buffer,
+    /// Rows read before, kept by [`RowCache`] so a repeated n-gram skips the disk.
+    cache: RefCell<RowCache>,
+}
+
+/// A direct-mapped cache of n-gram table rows: slot `id % slots` holds row `id` (its tag) and its
+/// bytes. Agent prompts repeat tool syntax and shared text, so the same n-grams come back across
+/// steps and chats; a hit costs a copy, a miss a positional read of about 80 us on a 24 GB M5.
+/// The rows are the file's own bytes, so a hit gives the step what a read would.
+// ponytail: direct-mapped, no LRU; revisit if a trace shows hot rows evicting each other.
+struct RowCache {
+    row: usize,
+    tags: Vec<u64>,
+    data: Vec<u8>,
+}
+
+/// The row cache's bytes (rows and tags), as LARCH_PLE_CACHE_MB sets it (0 turns it off).
+const PLE_CACHE_MB: usize = 32;
+
+impl RowCache {
+    fn new(row: usize) -> RowCache {
+        let mb = std::env::var("LARCH_PLE_CACHE_MB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(PLE_CACHE_MB);
+        let slots = (mb << 20) / (row + 8).max(1);
+        RowCache {
+            row,
+            tags: vec![u64::MAX; slots],
+            data: vec![0; slots * row],
+        }
+    }
+
+    fn slot(&self, id: u64) -> Option<usize> {
+        (!self.tags.is_empty()).then(|| (id % self.tags.len() as u64) as usize)
+    }
+
+    /// Row `id`'s bytes, if held.
+    fn get(&self, id: u64) -> Option<&[u8]> {
+        let j = self.slot(id)?;
+        (self.tags[j] == id).then(|| &self.data[j * self.row..(j + 1) * self.row])
+    }
+
+    fn put(&mut self, id: u64, bytes: &[u8]) {
+        if let Some(j) = self.slot(id) {
+            self.tags[j] = id;
+            self.data[j * self.row..(j + 1) * self.row].copy_from_slice(bytes);
+        }
+    }
+}
+
+/// Gathers each of `ids`' `row`-byte rows into `out` (in order): from `cache` where it holds the
+/// row, else read once per distinct id with `read` (ids, out) and kept in the cache.
+fn gather_rows(
+    cache: &mut RowCache,
+    row: usize,
+    ids: &[u64],
+    out: &mut [u8],
+    read: impl FnOnce(&[u64], &mut [u8]) -> Result<(), KError>,
+) -> Result<(), KError> {
+    let mut miss: Vec<u64> = (ids.iter().copied())
+        .filter(|&id| cache.get(id).is_none())
+        .collect();
+    miss.sort_unstable();
+    miss.dedup();
+    let mut got = vec![0u8; miss.len() * row];
+    if !miss.is_empty() {
+        read(&miss, &mut got)?;
+    }
+    for (&id, dst) in ids.iter().zip(out.chunks_exact_mut(row)) {
+        match miss.binary_search(&id) {
+            Ok(k) => dst.copy_from_slice(&got[k * row..(k + 1) * row]),
+            Err(_) => dst.copy_from_slice(cache.get(id).expect("held, else a miss")),
+        }
+    }
+    for (k, &id) in miss.iter().enumerate() {
+        cache.put(id, &got[k * row..(k + 1) * row]);
+    }
+    Ok(())
+}
+
+/// The most missing rows a step reads on the table's persistent readers ([`PleTable::readers`]),
+/// one read per row in flight: a decode or check step's few, which spent more starting threads than
+/// reading. More, a prompt chunk's, go to [`gguf::read_rows`], whose threads each read a run of rows
+/// without a queue hop per row.
+const PLE_POOL_ROWS: usize = 256;
+
+/// Rows `ids` of the table at byte `at` of `file`, `row` bytes each, into `out` in order: up to
+/// [`PLE_POOL_ROWS`] on `readers` (reading `file`'s bytes), more on [`gguf::read_rows`]. A read
+/// that fails or lies past the file's end fails the call (`InvalidArg`), as a short read would not.
+fn read_table_rows(
+    file: &File,
+    readers: &mut Reader,
+    at: u64,
+    row: u64,
+    ids: &[u64],
+    out: &mut [u8],
+) -> Result<(), KError> {
+    let len = usize::try_from(row).map_err(|_| KError::InvalidArg)?;
+    if len == 0 || out.len() != ids.len() * len {
+        return Err(KError::InvalidArg);
+    }
+    if ids.len() > PLE_POOL_ROWS {
+        return gguf::read_rows(file, at, row, ids, out).map_err(|_| KError::InvalidArg);
+    }
+    let pieces = (ids.iter())
+        .map(|&id| id.checked_mul(row).and_then(|o| o.checked_add(at)))
+        .map(|from| from.map(|from| (from, row)))
+        .collect::<Option<Vec<_>>>()
+        .ok_or(KError::InvalidArg)?;
+    readers.read(&pieces, |i, b| {
+        let dst = (out.get_mut(i * len..(i + 1) * len))
+            .filter(|d| d.len() == b.len())
+            .ok_or(KError::InvalidArg)?;
+        dst.copy_from_slice(b);
+        Ok(())
+    })
 }
 
 /// The n-gram table's layer: its projections, norms (f32 `[hc, d]`), the hash and the table.
@@ -129,15 +265,19 @@ pub(super) struct Qwen4 {
     pub qsa: Option<Sparse>,
     /// The rows [`Model::host_rows`] staged for the next pass.
     pub primed: Cell<Option<i64>>,
+    /// `LARCH_HC_FUSE` at load ([`larch_kernels::Routes::hc_fuse`]): the mixes take the fused steps.
+    pub fuse: bool,
     /// The f32 norms and conv kernel.
     pub(super) buf: Buffer,
     /// f32 `[rows, hc d]`: the streams.
     pub(super) xw: Buffer,
     /// f16 `[rows, hc d]` (sized f32: the head's gathered rows pass through it): the normed streams.
     pub(super) xn: Buffer,
-    /// f16 `[rows, hc d]`: the gates.
-    gate: Buffer,
-    /// f16 `[rows, rank + hc]`: the down projection, then its silu `[rows, rank]` in `lo`.
+    /// f16 `[rows, hc d]`: the gates; under [`Qwen4::fuse`], from a feed-forward block's end to the next
+    /// layer's first mix, the shared expert's output `[rows, d]` waiting for its post.
+    pub(super) gate: Buffer,
+    /// f16 `[rows, rank + hc]`: the down projection, then its silu `[rows, rank]` in `lo` (in place under
+    /// [`Qwen4::fuse`] where the fused step runs).
     lo_inj: Buffer,
     lo: Buffer,
     /// i32 `0..max_rows`.
@@ -361,6 +501,7 @@ impl Qwen4 {
             ple,
             qsa,
             primed: Cell::new(None),
+            fuse: larch_kernels::routes().hc_fuse,
             buf,
             xw: alloc(DType::F32.bytes((rows * wide) as u64))?,
             xn: alloc(DType::F32.bytes((rows * wide) as u64))?,
@@ -438,8 +579,8 @@ impl Qwen4 {
     }
 
     /// What [`Model::alloc_checks`] adds for `spares` spares beside the layers' own: their n-gram
-    /// conv history and the record of a step's conv inputs (`REPLAY_ROWS` f16 rows); 0 without
-    /// the n-gram table.
+    /// conv history and the record of a step's conv inputs (`rows` f16 rows); 0 without the
+    /// n-gram table.
     pub fn check_bytes(
         g: &Gguf,
         c: &ModelConfig,
@@ -768,6 +909,10 @@ impl Ple {
         // The table's own part of a split model: a tensor lies in one part.
         let (part, at) = (file.part(g.data_offset + t.offset)).ok_or(LoadError::Io)?;
         let part = part.try_clone().map_err(|_| LoadError::Io)?;
+        let pooled = part.try_clone().map_err(|_| LoadError::Io)?;
+        let read = move |at, buf: &mut [u8]| gguf::read_exact_at(&pooled, at, buf);
+        let readers = Reader::new(gguf::ROW_READERS, "larch-ple", Arc::new(read))
+            .map_err(|_| LoadError::Io)?;
         let staged = row * (rows as u64) * n_heads as u64;
         let dalloc = |b: u64| Buffer::alloc(dev, b.max(1)).map_err(|e| fit_err(dev, b, e));
         Ok(Some(Ple {
@@ -787,12 +932,14 @@ impl Ple {
             dim,
             table: PleTable {
                 file: part,
+                readers: RefCell::new(readers),
                 at,
                 row,
                 dtype,
                 n: dims[0] as u64,
                 bytes: RefCell::new(vec![0; staged as usize]),
                 rows: dalloc(staged)?,
+                cache: RefCell::new(RowCache::new(row as usize)),
             },
             emb: dalloc(DType::F16.bytes((rows * width) as u64))?,
         }))
@@ -890,8 +1037,11 @@ impl Transformer {
             if !bytes.is_empty() {
                 // A file read that fails (a drive gone, a file cut short) fails the step, as a map's
                 // fault would have failed the process.
-                gguf::read_rows(&t.file, t.at, t.row, &ids, bytes)
-                    .map_err(|_| KError::InvalidArg)?;
+                let mut cache = t.cache.borrow_mut();
+                let mut readers = t.readers.borrow_mut();
+                gather_rows(&mut cache, t.row as usize, &ids, bytes, |ids, out| {
+                    read_table_rows(&t.file, &mut readers, t.at, t.row, ids, out)
+                })?;
                 s.upload(&t.rows, 0, bytes)?;
             }
         }
@@ -1035,8 +1185,9 @@ impl Transformer {
     }
 
     /// Mix `m` of the streams `x` (f32 `[n, hc d]`) into `out` (f16 `[n, d]`), through the scratch at
-    /// `xn` and `gate` (f16 `[n, hc d]`); its inject (f16 `[n, hc]`, a view of the scratch) where it has
-    /// one.
+    /// `xn` and `gate` (f16 `[n, hc d]`), after adding `post` to the streams where given; its inject
+    /// (f16 `[n, hc]`, a view of the scratch) where it has one.
+    #[allow(clippy::too_many_arguments)]
     fn hc_mix<'a>(
         &'a self,
         s: &Stream,
@@ -1045,18 +1196,106 @@ impl Transformer {
         xn: &Tensor,
         gate: &Tensor,
         out: &Tensor,
+        post: Option<&Post>,
     ) -> Result<Option<Tensor<'a>>, KError> {
         let q = self.q4()?;
         let (n, d) = (x.shape()[0], i64::from(self.cfg.d_model));
+        let eps = self.cfg.rms_eps;
         let norm = Tensor::new(&q.buf, m.norm, DType::F32, &[q.hc, d])?;
-        ops::hc_norm(s, x, &norm, self.cfg.rms_eps, xn)?;
+        match post {
+            None => ops::hc_norm(s, x, &norm, eps, xn)?,
+            Some(p) => {
+                let (y, y2, inj) = (&p.y, p.y2.as_ref(), &p.inject);
+                match self.fused_call(false, || {
+                    ops::hc_post_norm(s, x, y, y2, inj, &norm, eps, xn)
+                }) {
+                    Err(KError::Unsupported) => {
+                        for y in std::iter::once(y).chain(y2) {
+                            ops::hc_post(s, x, y, inj)?;
+                        }
+                        ops::hc_norm(s, x, &norm, eps, xn)?;
+                    }
+                    r => r?,
+                }
+            }
+        }
         let lo_inj = Tensor::new(&q.lo_inj, 0, DType::F16, &[n, m.down.shape[0]])?;
-        self.linear(s, m.down, None, xn, &lo_inj)?;
-        let lo = Tensor::new(&q.lo, 0, DType::F16, &[n, q.rank])?;
-        ops::silu(s, &lo_inj.cols(0, q.rank)?, &lo)?;
+        // The fused step stands in for `linear`'s mmvq only where both projections take it, so the up
+        // projection reads its columns in place on mmvq too (larch.h's mmvq takes row strides). Not on
+        // planes (LARCH_METAL_DENSE_PLANES), whose tiles read 16-byte aligned rows and have no silu.
+        let native = |w: W| !crate::planes::is_planes(w.dtype);
+        let fused = q.fuse
+            && native(m.down)
+            && native(m.up)
+            && self.takes_mmvq(m.down, n)
+            && self.takes_mmvq(m.up, n);
+        let silu_in_down = fused && {
+            let (w, rank) = (self.t(m.down)?, q.rank as u32);
+            match self.fused_call(true, || ops::mmvq_silu(s, &w, xn, rank, &lo_inj)) {
+                Err(KError::Unsupported) => false,
+                r => r.map(|()| true)?,
+            }
+        };
+        let lo = match silu_in_down {
+            true => lo_inj.cols(0, q.rank)?,
+            false => {
+                self.linear(s, m.down, None, xn, &lo_inj)?;
+                let lo = Tensor::new(&q.lo, 0, DType::F16, &[n, q.rank])?;
+                ops::silu(s, &lo_inj.cols(0, q.rank)?, &lo)?;
+                lo
+            }
+        };
         self.linear(s, m.up, None, &lo, gate)?;
         ops::hc_mix(s, xn, gate, out)?;
         m.inject.then(|| lo_inj.cols(q.rank, q.hc)).transpose()
+    }
+
+    /// Whether layer `i`'s feed-forward block leaves its posts to the next layer's first mix (Splash's
+    /// deferred combine): under [`Qwen4::fuse`], for a trunk layer that is not the last (the head gathers
+    /// the streams' rows and the taps read them) and whose next layer is not the n-gram table's (which
+    /// reads the streams before its mix). The MTP block is past the last trunk layer.
+    fn defers(&self, q: &Qwen4, i: usize) -> bool {
+        q.fuse && i + 1 < self.layers.len() && q.ple.as_ref().is_none_or(|p| p.layer != i + 1)
+    }
+
+    /// The posts layer `i - 1` left to layer `i`'s first mix ([`Transformer::defers`]) for `rows` rows:
+    /// its shared expert's output (in the scratch gate) where it has one, then its block's (in t), by
+    /// its feed-forward mix's inject.
+    fn deferred_post<'a>(
+        &'a self,
+        q: &'a Qwen4,
+        i: usize,
+        rows: i64,
+    ) -> Result<Option<Post<'a>>, KError> {
+        let Some(prev) = i.checked_sub(1).filter(|&p| self.defers(q, p)) else {
+            return Ok(None);
+        };
+        let d = i64::from(self.cfg.d_model);
+        let t = Tensor::new(&self.sc.t, 0, DType::F16, &[rows, d])?;
+        let inject = Tensor::new(&q.lo_inj, 0, DType::F16, &[rows, q.rank + q.hc])?;
+        let inject = inject.cols(q.rank, q.hc)?;
+        Ok(Some(match self.layers[prev].ffn {
+            Ffn::Moe {
+                shared: Some(_), ..
+            } => Post {
+                y: Tensor::new(&q.gate, 0, DType::F16, &[rows, d])?,
+                y2: Some(t),
+                inject,
+            },
+            _ => Post {
+                y: t,
+                y2: None,
+                inject,
+            },
+        }))
+    }
+
+    /// Sets [`Qwen4::fuse`] in place of `LARCH_HC_FUSE`'s, for A/B runs in one process; nothing on
+    /// another model.
+    pub fn set_hc_fuse(&mut self, on: bool) {
+        if let Some(q) = self.q4.as_mut() {
+            q.fuse = on;
+        }
     }
 
     /// The streams of the step's `rows` rows, the scratch's normed streams and gates.
@@ -1108,7 +1347,8 @@ impl Transformer {
             self.ple(s, p, &xw, &xn, &gate, &h, state)?;
         }
         let [attn, ffn] = &q.mixes[i];
-        let inject = self.hc_mix(s, attn, &xw, &xn, &gate, &h)?;
+        let pending = self.deferred_post(q, i, rows)?;
+        let inject = self.hc_mix(s, attn, &xw, &xn, &gate, &h, pending.as_ref())?;
         let inject = inject.ok_or(KError::InvalidArg)?;
         let added = match &l.mixer {
             Mixer::Attn(a) => self.attention(s, b, kv, a, io, &h, &t, &x)?,
@@ -1117,7 +1357,15 @@ impl Transformer {
         if added {
             return Err(KError::InvalidArg);
         }
-        ops::hc_post(s, &xw, &t, &inject)?;
+        // Under fuse the block's post waits for the feed-forward mix, which nothing before it reads.
+        let post = Post {
+            y: t,
+            y2: None,
+            inject,
+        };
+        if !q.fuse {
+            ops::hc_post(s, &xw, &t, &inject)?;
+        }
         let host_h = match (&l.ffn, &sc.route, self.moe) {
             (Ffn::Moe { host: true, .. }, Some(route), Some(m)) => {
                 let used = i64::from(m.used);
@@ -1127,15 +1375,19 @@ impl Transformer {
             _ => None,
         };
         let h = host_h.as_ref().unwrap_or(&h);
-        let inject = self.hc_mix(s, ffn, &xw, &xn, &gate, h)?;
+        let inject = self.hc_mix(s, ffn, &xw, &xn, &gate, h, q.fuse.then_some(&post))?;
         let inject = inject.ok_or(KError::InvalidArg)?;
+        let defers = self.defers(q, i);
         match l.ffn {
             Ffn::Dense { gate, up, down } => {
                 self.dense_ffn(s, gate, up, down, h, &t, None)?;
             }
-            Ffn::Moe { .. } => self.hc_moe(s, i, l.ffn, h, &t, &x, [&xw, &inject])?,
+            Ffn::Moe { .. } => self.hc_moe(s, i, l.ffn, h, &t, &x, [&xw, &inject], defers)?,
         }
-        ops::hc_post(s, &xw, &t, &inject)
+        match defers {
+            true => Ok(()),
+            false => ops::hc_post(s, &xw, &t, &inject),
+        }
     }
 
     /// Layer `i`'s MoE block `ffn` of `h`: the shared expert's output posted to the streams by `post`
@@ -1143,7 +1395,9 @@ impl Transformer {
     /// post. llama.cpp adds the two before the post; the post is linear in them, so each takes its
     /// own. Where they run, the fused entries: `fused_moe_in` without its norm (the mix made `h`),
     /// then `fused_moe_gate_up` and `fused_moe_down` written into `t`. Each gives its ops' bytes, so
-    /// a check, which runs the ops, still matches decode.
+    /// a check, which runs the ops, still matches decode. Where the layer `defers` its posts, the
+    /// shared expert's output waits unposted in the scratch gate instead
+    /// ([`Transformer::deferred_post`]).
     #[allow(clippy::too_many_arguments)]
     fn hc_moe(
         &self,
@@ -1154,6 +1408,7 @@ impl Transformer {
         t: &Tensor,
         x: &Tensor,
         [xw, inject]: [&Tensor; 2],
+        defers: bool,
     ) -> Result<(), KError> {
         let Ffn::Moe {
             router,
@@ -1169,8 +1424,9 @@ impl Transformer {
             return Err(KError::InvalidArg);
         };
         let rows = h.shape()[0];
+        let waiting = Tensor::new(&self.q4()?.gate, 0, DType::F16, &[rows, h.shape()[1]])?;
         let made = match self.moe_in_fusable(i, shared.as_ref(), rows) {
-            true => Some(self.fused_moe_in(s, i, None, h, router, host, shared)?),
+            true => Some(self.fused_moe_in(s, i, None, h, router, host, shared, false)?),
             false => None,
         };
         let route = match made {
@@ -1178,17 +1434,27 @@ impl Transformer {
                 // The shared expert's down, as `shared_ffn` ends: through the scratch gate, since its
                 // activation waits in t.
                 if let Some((w, act, sg)) = &sh {
-                    let y = Tensor::new(&self.sc.gate, 0, DType::F16, &[rows, h.shape()[1]])?;
+                    let y = match defers {
+                        true => waiting,
+                        false => Tensor::new(&self.sc.gate, 0, DType::F16, &[rows, h.shape()[1]])?,
+                    };
                     self.linear(s, *w, None, act, &y)?;
                     ops::sigmoid_mul(s, &y, sg, &y)?;
-                    ops::hc_post(s, xw, &y, inject)?;
+                    if !defers {
+                        ops::hc_post(s, xw, &y, inject)?;
+                    }
                 }
                 Some((ids, weights))
             }
             None => {
                 if let Some(sh) = shared {
-                    self.shared_ffn(s, &sh, h, t)?;
-                    ops::hc_post(s, xw, t, inject)?;
+                    match defers {
+                        true => self.shared_ffn(s, &sh, h, &waiting)?,
+                        false => {
+                            self.shared_ffn(s, &sh, h, t)?;
+                            ops::hc_post(s, xw, t, inject)?;
+                        }
+                    }
                 }
                 None
             }
@@ -1244,7 +1510,7 @@ impl Transformer {
         ops::embed(s, &xw, ids, &xs)?;
         let xn = Tensor::new(&q.gate, 0, DType::F16, &[n, wide])?;
         let gate = Tensor::new(&q.xn, 0, DType::F16, &[n, wide])?;
-        self.hc_mix(s, head, &xs, &xn, &gate, out)?;
+        self.hc_mix(s, head, &xs, &xn, &gate, out, None)?;
         Ok(())
     }
 
@@ -1274,12 +1540,99 @@ impl Transformer {
         let w = |w: W| self.t(w);
         let (wk, wq, wc) = (w(p.norm_key)?, w(p.norm_query)?, w(p.norm_conv)?);
         // A guessing load's conv inputs land in its record, for a check's rewind to replay.
-        let rec = self.ple_record(0, rows)?;
+        let rec = self.ple_step_record(rows)?;
         let gate = rec.as_ref().unwrap_or(gate);
         ops::ple_gate(s, xw, xn, h, &wk, &wq, &wc, self.cfg.rms_eps, gate)?;
         let wide = xw.shape()[1];
         let kernel = Tensor::new(&q.buf, p.conv, DType::F32, &[wide, i64::from(p.kernel)])?;
         self.ple_conv(s, p, &kernel, gate, xn, state)?;
         ops::add(s, xw, xn, xw)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Rows come back in order from the cache or one read per distinct missing id, and a second
+    /// gather of the same ids reads only what the cache lost.
+    #[test]
+    fn gathered_rows_read_each_missing_row_once() {
+        let row = 3;
+        let file = |id: u64| [id as u8, (id * 7) as u8, 9];
+        let mut cache = RowCache {
+            row,
+            tags: vec![u64::MAX; 4],
+            data: vec![0; 12],
+        };
+        let ids = [5, 2, 5, 9, 2];
+        let want: Vec<u8> = ids.iter().flat_map(|&i| file(i)).collect();
+        let mut reads = Vec::new();
+        let mut out = vec![0; ids.len() * row];
+        for _ in 0..2 {
+            out.fill(0);
+            gather_rows(&mut cache, row, &ids, &mut out, |ids, out| {
+                reads.push(ids.to_vec());
+                for (&i, d) in ids.iter().zip(out.chunks_exact_mut(row)) {
+                    d.copy_from_slice(&file(i));
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(out, want);
+        }
+        // 5 and 9 share slot 1 of 4: 9 wins it, so the second gather reads 5 alone.
+        assert_eq!(reads, vec![vec![2, 5, 9], vec![5]]);
+        // No slots: every distinct id read, every time.
+        let mut off = RowCache {
+            row,
+            tags: vec![],
+            data: vec![],
+        };
+        out.fill(0);
+        gather_rows(&mut off, row, &ids, &mut out, |ids, o| {
+            assert_eq!(ids, [2, 5, 9]);
+            o.copy_from_slice(&[2, 14, 9, 5, 35, 9, 9, 63, 9]);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(out, want);
+    }
+
+    /// The table's rows come back in order on its persistent readers and, past
+    /// [`PLE_POOL_ROWS`], on [`gguf::read_rows`]' threads; a row past the file's end fails the
+    /// read on either path, and the readers answer the next one.
+    #[test]
+    fn table_rows_read_in_order_on_both_paths() {
+        let (at, row, n) = (100u64, 72u64, 4096u64);
+        let file: Vec<u8> = (0..at + row * n).map(|i| (i * 7 + i / 251) as u8).collect();
+        let path = std::env::temp_dir().join(format!("larch-ple-rows-{}", std::process::id()));
+        std::fs::write(&path, &file).unwrap();
+        let f = File::open(&path).unwrap();
+        let g = f.try_clone().unwrap();
+        let read = move |at, buf: &mut [u8]| gguf::read_exact_at(&g, at, buf);
+        let mut readers = Reader::new(4, "larch-ple-test", Arc::new(read)).unwrap();
+        let want = |id: u64| &file[(at + id * row) as usize..(at + (id + 1) * row) as usize];
+        for count in [1, 16, PLE_POOL_ROWS, PLE_POOL_ROWS + 1, 3000] {
+            let ids: Vec<u64> = (0..count as u64).map(|i| (i * 2654435761) % n).collect();
+            let mut out = vec![0u8; count * row as usize];
+            read_table_rows(&f, &mut readers, at, row, &ids, &mut out).unwrap();
+            for (&id, got) in ids.iter().zip(out.chunks_exact(row as usize)) {
+                assert_eq!(got, want(id), "{count} rows, id {id}");
+            }
+        }
+        for count in [20, PLE_POOL_ROWS + 1] {
+            let mut ids = vec![0u64; count];
+            ids[17] = n;
+            let mut out = vec![0u8; count * row as usize];
+            let got = read_table_rows(&f, &mut readers, at, row, &ids, &mut out);
+            assert!(got.is_err(), "past the end, {count} rows");
+        }
+        let mut out = vec![0u8; row as usize];
+        read_table_rows(&f, &mut readers, at, row, &[3], &mut out).unwrap();
+        assert_eq!(out, want(3));
+        let mut short = vec![0u8; 2];
+        assert!(read_table_rows(&f, &mut readers, at, row, &[3], &mut short).is_err());
+        std::fs::remove_file(&path).unwrap();
     }
 }

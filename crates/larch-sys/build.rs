@@ -2,7 +2,9 @@
 // Env: LARCH_BACKEND = AUTO (default) | CUDA | HIP | METAL | CPU,
 // LARCH_CUDA = AUTO | ON | OFF (old alias, used only when LARCH_BACKEND is unset),
 // LARCH_CUDA_ARCH (e.g. 120 for fast local builds; the default list is in kernels/CMakeLists.txt),
-// LARCH_HIP_ARCH (e.g. gfx1100; same), LARCH_CMAKE_GENERATOR (e.g. Ninja).
+// LARCH_HIP_ARCH (e.g. gfx1100; same), LARCH_CMAKE_GENERATOR (e.g. Ninja),
+// LARCH_METAL_MPP_MATH (an A/B build's math mode for planes_staged.metal: safe by default, relaxed or fast;
+// kernels/metal.cmake).
 
 // Without the `kernels` feature nothing is built: the crate is OS glue only.
 #![cfg_attr(not(feature = "kernels"), allow(dead_code, unused_imports))]
@@ -48,6 +50,7 @@ fn kernels() {
         "LARCH_CUDA_ARCH",
         "LARCH_HIP_ARCH",
         "LARCH_CMAKE_GENERATOR",
+        "LARCH_METAL_MPP_MATH",
         "CUDACXX",
         "CUDAHOSTCXX",
         "CUDA_PATH",
@@ -69,6 +72,7 @@ fn kernels() {
     for (var, cache) in [
         ("LARCH_CUDA_ARCH", "CMAKE_CUDA_ARCHITECTURES"),
         ("LARCH_HIP_ARCH", "CMAKE_HIP_ARCHITECTURES"),
+        ("LARCH_METAL_MPP_MATH", "LARCH_METAL_MPP_MATH"),
     ] {
         match env::var(var) {
             Ok(arch) => cfg.define(cache, arch),

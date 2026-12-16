@@ -11,6 +11,10 @@ using namespace metal;
 namespace pl {
 
 // ---- formats (quant_formats.h) ----
+// Each format: load(plane0, plane1) a group's payload, loadMeta(meta) its unit's coefficients, chunk(payload, c)
+// chunk c of a loaded payload, loadChunk(plane0, plane1, c) the same chunk read on its own (the matrix tile's lanes,
+// which need one chunk of each of their columns' groups), codes or values of a chunk, coef(meta, j) group j's
+// coefficients.
 
 // s.x scales and m.x offsets pairs 0, 1, s.y and m.y pairs 2, 3.
 struct QuantCoef {
@@ -69,6 +73,9 @@ struct FmtQ4K {
   static Payload load(device const uchar *p0, device const uchar *) { return {*((device const uint4 *)p0)}; }
   static Meta loadMeta(device const uchar *m) { return *((device const uint4 *)m); }
   static Chunk chunk(Payload w, ushort c) { return w.a[c]; }
+  static Chunk loadChunk(device const uchar *p0, device const uchar *, ushort c) {
+    return *((device const uint *)(p0 + 4 * c));
+  }
   static uint4 codes(Chunk q) { return nibble_pairs(q); }
   static QuantCoef coef(Meta hdr, ushort j) { return k4_coef(hdr, j); }
 };
@@ -82,6 +89,9 @@ struct FmtQ5K {
   }
   static Meta loadMeta(device const uchar *m) { return *((device const uint4 *)m); }
   static Chunk chunk(Payload w, ushort c) { return uint2(w.a[c], spread1(w.b >> (16 * (c >> 1))) >> (8 * (c & 1))); }
+  static Chunk loadChunk(device const uchar *p0, device const uchar *p1, ushort c) {
+    return uint2(*((device const uint *)(p0 + 4 * c)), spread1(uint(p1[c])));
+  }
   static uint4 codes(Chunk q) { return nibble_pairs(q.x) | (((uint4(q.y) >> uint4(0, 2, 4, 6)) & 0x00010001u) << 4); }
   static QuantCoef coef(Meta hdr, ushort j) { return k4_coef(hdr, j); }
 };
@@ -102,6 +112,9 @@ struct FmtQ6K {
     return r;
   }
   static Chunk chunk(Payload w, ushort c) { return uint2(w.a[c], spread2(w.b[c >> 1] >> (16 * (c & 1)))); }
+  static Chunk loadChunk(device const uchar *p0, device const uchar *p1, ushort c) {
+    return uint2(*((device const uint *)(p0 + 4 * c)), spread2(uint(*((device const ushort *)(p1 + 2 * c)))));
+  }
   static uint4 codes(Chunk q) { return nibble_pairs(q.x) | (((uint4(q.y) >> uint4(0, 4, 8, 12)) & 0x00030003u) << 4); }
   static QuantCoef coef(Meta mt, ushort j) {
     const float d = float(as_type<half>(ushort(mt.d & 0xFFFF)));
@@ -124,6 +137,9 @@ struct FmtQ3K {
   }
   static Chunk chunk(Payload w, ushort c) {
     return uint2(spread2(w.a[c >> 1] >> (16 * (c & 1))), spread1(w.b >> (16 * (c >> 1))) >> (8 * (c & 1)));
+  }
+  static Chunk loadChunk(device const uchar *p0, device const uchar *p1, ushort c) {
+    return uint2(spread2(uint(*((device const ushort *)(p0 + 2 * c)))), spread1(uint(p1[c])));
   }
   static uint4 codes(Chunk q) {
     return ((uint4(q.x) >> uint4(0, 4, 8, 12)) & 0x00030003u) | (((uint4(q.y) >> uint4(0, 2, 4, 6)) & 0x00010001u) << 2);
@@ -154,6 +170,9 @@ struct FmtQ80 {
   static Chunk chunk(Payload w, ushort c) {
     const uint4 h = c < 2 ? w.a : w.b;
     return (c & 1) ? h.zw : h.xy;
+  }
+  static Chunk loadChunk(device const uchar *p0, device const uchar *, ushort c) {
+    return *((device const uint2 *)(p0 + 8 * c));
   }
   static uint2 values(Chunk q) { return q; }
   static QuantCoef coef(Meta mt, ushort) { return {float2(float(as_type<half>(mt)))}; }
