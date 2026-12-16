@@ -380,6 +380,11 @@ fn assert_purged(f: &Fixture, data: &std::path::Path, model: &std::path::Path) {
     }
     // The index goes with the models: no models folder is left (reading the index would remake it).
     assert!(!data.join("models").exists());
+    // Windows removes the run copy and the root just after setup exits (command::after_exit).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while f.root.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
     assert!(!f.root.exists(), "install root left behind");
 }
 #[test]
@@ -461,7 +466,8 @@ fn uninstall_finishes_from_the_installed_setup() {
     let f = Fixture::new();
     f.initial();
     f.good(&["install", "--cli", "--app", "--flavour", FLAVOUR, "--yes"]);
-    // Run from any other copy (the installer window's program), it copies nothing to restart from:
+    // Run from a copy outside setup's folder (a downloaded installer window, a test build), it copies
+    // nothing to restart from:
     // a declined plan (no input is No) leaves no run copy (it clears the install's).
     let out = f.good(&["uninstall"]);
     assert_eq!(

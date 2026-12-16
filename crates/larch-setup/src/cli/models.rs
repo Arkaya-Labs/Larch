@@ -172,7 +172,7 @@ pub(super) fn data_size(roots: &Roots) -> Result<u64> {
 pub(super) fn ask_purge(roots: &Roots) -> Result<bool> {
     let size = data_size(roots)?;
     ask(&format!(
-        "Also delete your data: models {:.2} GB, chats, memory, logs at {}?",
+        "Also delete your data: models {:.2} GB, chats, memory, logs and Larch's settings at {}?",
         size as f64 / 1e9,
         roots.data_dir().display()
     ))
@@ -278,19 +278,25 @@ pub(super) fn plan_purge(
     yes: bool,
 ) -> Result<Vec<PathBuf>> {
     eprintln!(
-        "Delete your data at {}: models {:.2} GB, chats, memory, logs",
+        "Delete your data at {}: models {:.2} GB, chats, memory, logs and Larch's settings",
         roots.data_dir().display(),
         data_size(roots)? as f64 / 1e9
     );
     let found = unrecognized(roots, receipt)?;
     for p in &found {
+        // A symlink goes as a link: what it points to stays.
+        let kind = if fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
+            "link (not what it points to)"
+        } else {
+            "file"
+        };
         if yes {
             eprintln!(
-                "Keep unrecognized file {}: --yes never deletes one",
+                "Keep unrecognized {kind} {}: --yes never deletes one",
                 p.display()
             );
         } else {
-            eprintln!("Delete unrecognized file {}", p.display());
+            eprintln!("Delete unrecognized {kind} {}", p.display());
         }
     }
     Ok(if yes { Vec::new() } else { found })
