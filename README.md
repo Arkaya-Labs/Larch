@@ -89,8 +89,9 @@ chats, with vLLM on AWQ weights rather than the same GGUF. The Mac cells average
 Splash's at 16 conversations, which is its best run. The Mac runs at 1, 4 and 8 chats were about 11 hours
 apart, so the 8-chat lead is provisional. The Strata row compares engine against engine in llama.cpp's fixed
 pp512/tg128 shape (decode tokens per second), because Strata's server takes no token-id prompts for this
-model. Strata fits 4 sequences only with FP8 K/V (Larch's is f16), and neither engine fits 8 sequences of
-this 16.6 GB file in a 24 GB Mac's GPU budget.
+model. Drafting is off on both: Larch has no drafter for Inkling yet, and Strata's default drafts with
+DFlash 2. Strata fits 4 sequences only with FP8 K/V (Larch's is f16). Neither engine fits 8 sequences of this
+16.6 GB file in a 24 GB Mac's GPU budget: each of Larch's Inkling sequences holds a state slot of about 194 MB.
 
 Where Larch is slower: its first token comes later than llama.cpp's, with p99 33 to 35 % later at 1 chat
 and 17 to 19 % later at 8 on Llama 3.1 8B. On Qwen 3.5 35B-A3B at IQ4_XS with 8 chats, its median first
