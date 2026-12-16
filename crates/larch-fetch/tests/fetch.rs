@@ -624,3 +624,44 @@ fn a_panicking_first_request_does_not_hang() {
         .expect("the download never ended");
     assert!(panicked);
 }
+
+/// A request that panics on a later piece ends the download with that panic too, while the other
+/// pieces come in: the piece its worker took never lands, and the writer waited for it for good.
+/// What came down before it stays in the `.part` file.
+#[test]
+fn a_panicking_later_request_does_not_hang() {
+    let dir = Temp::new();
+    let dest = dir.0.join("model.gguf");
+    let part = part_path(&dest);
+    let size: u64 = 32 << 20;
+    let (url, _) = faulty(
+        std::sync::Arc::new(vec![7; size as usize]),
+        Vec::new(),
+        true,
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let r = std::panic::catch_unwind(|| {
+            download_parallel(
+                &dest,
+                None,
+                size,
+                |start, end: Option<u64>, _: Option<&str>| {
+                    assert_ne!(start, 8 << 20, "the request fails");
+                    let end = end.map_or(String::new(), |e| e.to_string());
+                    ureq::get(&url)
+                        .set("Range", &format!("bytes={start}-{end}"))
+                        .call()
+                        .map_err(Box::new)
+                },
+                |_, _| true,
+            )
+        });
+        tx.send(r.is_err()).unwrap();
+    });
+    let panicked = rx
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("the download never ended");
+    assert!(panicked);
+    assert_eq!(fs::metadata(part).unwrap().len(), 8 << 20);
+}

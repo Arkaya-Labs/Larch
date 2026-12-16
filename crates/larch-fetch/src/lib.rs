@@ -788,30 +788,54 @@ fn download_parallel_in(
     });
     let wake = Condvar::new();
     let lock = || line.lock().unwrap_or_else(PoisonError::into_inner);
+    // Under the line's lock: a worker between its check of `halt` and its wait would otherwise
+    // miss this wake-up and sleep for good, and the scope would never join.
+    let stop = |halted: bool| {
+        {
+            let _line = lock();
+            halt.store(halted, Ordering::Relaxed);
+        }
+        wake.notify_all();
+    };
     let outcome = std::thread::scope(|scope| {
         for _ in 0..PARALLEL {
             scope.spawn(|| {
-                loop {
-                    let start = {
-                        let mut l = lock();
-                        while l.next < size
-                            && l.next >= l.written + AHEAD * PIECE
-                            && !halt.load(Ordering::Relaxed)
-                        {
-                            l = wake.wait(l).unwrap_or_else(PoisonError::into_inner);
-                        }
-                        if l.next >= size || halt.load(Ordering::Relaxed) {
-                            return;
-                        }
-                        let start = l.next;
-                        l.next = (start + PIECE).min(size);
-                        start
-                    };
-                    let len = PIECE.min(size - start);
-                    let got =
-                        fetch_piece(&request, start, len, size, etag.as_deref(), &halt, &fetched);
-                    lock().done.insert(start, got);
-                    wake.notify_all();
+                let work = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    loop {
+                        let start = {
+                            let mut l = lock();
+                            while l.next < size
+                                && l.next >= l.written + AHEAD * PIECE
+                                && !halt.load(Ordering::Relaxed)
+                            {
+                                l = wake.wait(l).unwrap_or_else(PoisonError::into_inner);
+                            }
+                            if l.next >= size || halt.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            let start = l.next;
+                            l.next = (start + PIECE).min(size);
+                            start
+                        };
+                        let len = PIECE.min(size - start);
+                        let got = fetch_piece(
+                            &request,
+                            start,
+                            len,
+                            size,
+                            etag.as_deref(),
+                            &halt,
+                            &fetched,
+                        );
+                        lock().done.insert(start, got);
+                        wake.notify_all();
+                    }
+                }));
+                // The piece a panicking worker took never lands: it stops the others and the
+                // writer, and the scope raises its panic as it ends.
+                if let Err(panic) = work {
+                    stop(true);
+                    std::panic::resume_unwind(panic);
                 }
             });
         }
@@ -834,6 +858,9 @@ fn download_parallel_in(
                 break Err(Cancelled);
             }
             let bytes = match next {
+                // A worker panicked, or Cancel came as the first piece landed: no worker is left
+                // to bring this piece.
+                None if halt.load(Ordering::Relaxed) => break Err(Cancelled),
                 None => continue,
                 Some(Err(e)) => break Err(e),
                 Some(Ok(bytes)) => bytes,
@@ -846,13 +873,7 @@ fn download_parallel_in(
             lock().written = have;
             wake.notify_all();
         };
-        // Under the line's lock: a worker between its check of `halt` and its wait would otherwise
-        // miss this wake-up and sleep for good, and the scope would never join.
-        {
-            let _line = lock();
-            halt.store(outcome.is_err(), Ordering::Relaxed);
-        }
-        wake.notify_all();
+        stop(outcome.is_err());
         outcome
     });
     outcome?;
