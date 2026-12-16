@@ -12,6 +12,8 @@ use regex_automata::dfa::{Automaton, StartKind, dense};
 use regex_automata::nfa::thompson;
 use regex_automata::util::{primitives::StateID, start};
 use regex_automata::{Anchored, MatchKind};
+/// `text` as a pattern that matches it literally, for callers building one.
+pub use regex_syntax::escape;
 use serde_json::{Map, Value};
 
 use crate::sample::{Row, sample, top};

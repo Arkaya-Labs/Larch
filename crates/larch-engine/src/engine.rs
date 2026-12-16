@@ -3881,9 +3881,9 @@ impl Engine {
 
     /// The DeviceSample after each DeploymentSnapshot, with `sample_tick` 0: it is not one of the
     /// sampler's (`lifecycle::sampler`). Read through NVML where the engine opened it; else, on
-    /// CUDA, the VRAM fields from the device props (both Missing if that read fails) and the rest
-    /// Missing, since the device has them; elsewhere every field Unsupported, at T0, so a T0 ring
-    /// knows.
+    /// CUDA and Metal, the VRAM fields from the device props (both Missing if that read fails) and
+    /// the rest Missing on CUDA, since the device has them, and Unsupported on Metal; elsewhere
+    /// every field Unsupported, at T0, so a T0 ring knows.
     fn push_device(&mut self, caps: &Capabilities) {
         let tier =
             if caps.backend == Backend::Cuda && self.value(knob_id::TELEMETRY_TIER) as u32 == 1 {

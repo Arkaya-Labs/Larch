@@ -456,16 +456,15 @@ impl Runtime {
         // holds a text message or a call, never a thinking one, so it needs no stop, and no cut:
         // a cut after the framed grammar's header closes it as a thinking message, which the
         // grammar's replay skips, and the answer went on without its header.
-        let reopen = self
-            .thinking_tag()
-            .filter(|_| p.grammar.as_ref().is_none_or(|g| g.trigger.is_some()));
+        let tag = self.thinking_tag();
+        let reopen = tag.filter(|_| p.grammar.as_ref().is_none_or(|g| g.trigger.is_some()));
         let next = match (p.thinking_budget, reopen) {
             // Spent from the start: every thinking message closes as it opens.
             (Some(0), Some(tag)) => {
                 request.stop_tokens.push(tag);
                 Some(request.clone())
             }
-            (Some(_), None) if self.thinking_tag().is_some() => None,
+            (Some(_), None) if tag.is_some() => None,
             (Some(budget), _) if budget < request.max_tokens => {
                 let mut next = request.clone();
                 next.stop_tokens.extend(reopen);
@@ -477,11 +476,16 @@ impl Runtime {
         Ok((self.engine.submit(request)?, next))
     }
 
+    /// The model is Inkling 2.
+    pub(crate) fn inkling(&self) -> bool {
+        use crate::toolcall::{Family, family_for};
+        family_for(self.engine.deployment().arch.as_str(), None) == Some(Family::Inkling)
+    }
+
     /// Inkling 2's `<|content_thinking|>` id, which opens a thinking message; None on another
     /// model.
     pub(crate) fn thinking_tag(&self) -> Option<u32> {
-        use crate::toolcall::{Family, family_for};
-        if family_for(self.engine.deployment().arch.as_str(), None) != Some(Family::Inkling) {
+        if !self.inkling() {
             return None;
         }
         match self.tokenizer.encode("<|content_thinking|>", false)[..] {
@@ -499,11 +503,8 @@ impl Runtime {
     /// text alone. The thinking message llama.cpp allows first is not, so the reply holds no
     /// thinking whatever the effort, and a thinking budget takes no cut (`Runtime::submit`).
     pub(crate) fn framed<'a>(&self, g: &'a Grammar) -> Cow<'a, str> {
-        use crate::toolcall::{Family, escape, family_for};
-        let header = escape("<|message_model|>");
-        let inkling =
-            family_for(self.engine.deployment().arch.as_str(), None) == Some(Family::Inkling);
-        if !inkling || g.trigger.is_some() || g.pattern.contains(&header) {
+        let header = larch_engine::grammar::escape("<|message_model|>");
+        if !self.inkling() || g.trigger.is_some() || g.pattern.contains(&header) {
             return Cow::Borrowed(&g.pattern);
         }
         Cow::Owned(larch_engine::grammar::between(
