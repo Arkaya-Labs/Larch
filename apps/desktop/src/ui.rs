@@ -7093,7 +7093,7 @@ impl Ecl {
                 .truncate()
                 .cursor_pointer()
                 .hover(move |s| s.text_color(th2.accent))
-                .child(logic::base_name(&path).to_owned())
+                .child(crate::files::middle(logic::base_name(&path), 34))
                 .on_click(cx.listener(move |s, _, _, cx| s.open_file(path.clone(), cx)))
         };
         let panel = div()

@@ -349,6 +349,31 @@ pub fn size(b: u64) -> String {
     }
 }
 
+/// `name` in `n` characters at most: a longer one keeps its start and its end (the extension)
+/// around an ellipsis. gpui's own cut draws no ellipsis, so a name is fitted before it is drawn.
+pub fn middle(name: &str, n: usize) -> String {
+    let len = name.chars().count();
+    if len <= n {
+        return name.to_owned();
+    }
+    let end = (n / 3).min(8);
+    let start: String = name.chars().take(n - 1 - end).collect();
+    let end: String = name.chars().skip(len - end).collect();
+    format!("{start}…{end}")
+}
+
+/// `path` in `n` characters at most: a longer one keeps its end, from a whole folder's name where
+/// one fits, after an ellipsis.
+pub fn tail(path: &str, n: usize) -> String {
+    let len = path.chars().count();
+    if len <= n {
+        return path.to_owned();
+    }
+    let kept: String = path.chars().skip(len - (n - 1)).collect();
+    let whole = kept.find(['/', '\\']).map_or(&*kept, |i| &kept[i..]);
+    format!("…{whole}")
+}
+
 /// A file's extension for its badge: lower case, at most four letters ("py", "json"), or "file".
 fn badge(path: &str) -> String {
     let ext = Path::new(path).extension().and_then(|e| e.to_str());
@@ -503,14 +528,14 @@ impl Ecl {
                         div()
                             .truncate()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(logic::base_name(path).to_owned()),
+                            .child(middle(logic::base_name(path), 26)),
                     )
                     .child(
                         div()
                             .truncate()
                             .text_size(u(12.))
                             .text_color(th.ink2)
-                            .child(folder(path)),
+                            .child(tail(&folder(path), 32)),
                     ),
             )
             .child(
@@ -560,7 +585,7 @@ impl Ecl {
                     .min_w_0()
                     .truncate()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(logic::base_name(&path).to_owned()),
+                    .child(middle(logic::base_name(&path), 24)),
             )
             .when_some(copy, |d, text| {
                 d.child(quiet("file-copy", "Copy").on_click(move |_, _, cx| {
@@ -605,7 +630,7 @@ impl Ecl {
                     .min_w_0()
                     .truncate()
                     .text_size(u(11.5))
-                    .child(home_short(&path)),
+                    .child(tail(&home_short(&path), 48)),
             )
             .child(
                 div()
@@ -909,6 +934,26 @@ mod tests {
         assert_eq!(drawn.dimensions(), (800, 400));
         assert_eq!(drawn.get_pixel(400, 200).0, [255, 128, 0, 255]);
         assert!(draw_svg(b"not a drawing").is_err());
+    }
+
+    #[test]
+    fn long_names_and_paths_are_fitted_before_they_are_drawn() {
+        assert_eq!(middle("totals.py", 26), "totals.py");
+        let long = middle("receipts-for-the-whole-of-2026-final.csv", 26);
+        assert_eq!(long, "receipts-for-the-…inal.csv");
+        assert_eq!(long.chars().count(), 26);
+        assert_eq!(tail("~/Receipts", 32), "~/Receipts");
+        let path = tail("~/Documents/Household/Receipts/2026/totals.py", 32);
+        assert_eq!(path, "…/Receipts/2026/totals.py");
+        // No folder's name fits: the end as it is, and never past the limit.
+        assert_eq!(
+            tail("a-very-long-name-with-no-folder.txt", 12),
+            "…-folder.txt"
+        );
+        assert_eq!(
+            middle("ünïcödé-nämé-thät-ïs-löng.md", 12).chars().count(),
+            12
+        );
     }
 
     #[test]
