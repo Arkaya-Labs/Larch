@@ -3008,7 +3008,7 @@ pub fn connect(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Stateful<Div> {
         "Gives another assistant this one's tools, limited to your documents folder.",
     ][s.snip];
     let copy = code.clone().unwrap_or_default();
-    let server = match &s.server {
+    let server = match s.server_now(cx) {
         None => div(),
         Some(Ok((st, body))) => div()
             .min_w_0()

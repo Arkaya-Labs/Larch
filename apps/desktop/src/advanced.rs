@@ -5,7 +5,7 @@
 use std::path::Path;
 
 use gpui::{
-    AppContext, ClipboardItem, Context, Div, Entity, Hsla, ParentElement, Styled, div,
+    App, AppContext, ClipboardItem, Context, Div, Entity, Hsla, ParentElement, Styled, div,
     prelude::FluentBuilder,
 };
 use larch_app::contract::*;
@@ -43,6 +43,11 @@ pub struct Advanced {
     pub reset_ask: bool,
     /// Why this machine's GPU goes unused, read once at start (`larch_app::unused_gpu`).
     pub unused_gpu: Option<String>,
+    /// Bumped as each save on the tab starts: a state read when the tab opened that answers after
+    /// it is older than the save's and dropped.
+    pub saves: u64,
+    /// Bumped by each disk scan asked for, so only the latest one's figures are shown.
+    pub disks: u64,
 }
 
 impl Advanced {
@@ -64,6 +69,8 @@ impl Advanced {
             diag_open: false,
             reset_ask: false,
             unused_gpu: None,
+            saves: 0,
+            disks: 0,
         }
     }
 }
@@ -243,34 +250,74 @@ impl Ecl {
         if self.core.is_none() {
             return;
         }
+        // The state first, on its own: the disk scan can take a while, and a save made meanwhile
+        // must not be undone by an older state landing after it.
+        let saves = self.adv.saves;
         self.call(
             cx,
-            |c| Ok((c.app_state(), c.disk_use())),
-            |s, (st, disk), cx| {
+            |c| Ok(c.app_state()),
+            move |s, st, cx| {
+                if s.adv.saves != saves {
+                    return;
+                }
                 // The Hub field follows what is in use, unless it is being typed in.
                 if s.adv.hub_in.read(cx).text == s.st.hf_endpoint {
                     let hub = st.hf_endpoint.clone();
                     s.adv.hub_in.update(cx, |t, cx| t.set_text(&hub, cx));
                 }
                 s.st = st;
-                s.adv.disk = Some(disk);
             },
         );
+        self.adv.disks += 1;
+        let disks = self.adv.disks;
+        self.call(
+            cx,
+            |c| Ok(c.disk_use()),
+            move |s, disk, _| {
+                if s.adv.disks == disks {
+                    s.adv.disk = Some(disk);
+                }
+            },
+        );
+    }
+
+    /// Resets the window settings and saves them; if the save fails, the settings saved before
+    /// stay, on screen too, and the toast says why.
+    fn reset_look(&mut self) {
+        let was = self.prefs.clone();
+        self.prefs.reset_look();
+        if self.core.is_some()
+            && let Err(e) = self.prefs.save(&self.data)
+        {
+            self.prefs = was;
+            self.say(format!("Window settings were not reset: {e}"));
+            return;
+        }
+        self.say("Window settings reset.");
     }
 
     /// Checks the local API server on the Connect page's port; its answer shows on both pages.
     pub fn check_server(&mut self, cx: &mut Context<Self>) {
         let p = self.port_in.read(cx).text.clone();
+        self.server_checks += 1;
+        let check = self.server_checks;
         match logic::port(&p) {
-            Err(e) => self.server = Some(Err(e)),
-            Ok(p) => {
+            Err(e) => {
+                self.server = Some(Err(e));
+                self.server_for = p;
+            }
+            Ok(port) => {
                 let task = cx.background_spawn(async move {
-                    larch_app::connections::local_server_status(p, None)
+                    larch_app::connections::local_server_status(port, None)
                 });
                 cx.spawn(async move |this, cx| {
                     let r = task.await;
                     this.update(cx, |s, cx| {
+                        if s.server_checks != check {
+                            return;
+                        }
                         s.server = Some(r.map(|r| (r.status, r.body.to_string())));
+                        s.server_for = p;
                         cx.notify()
                     })
                     .ok();
@@ -280,8 +327,17 @@ impl Ecl {
         }
     }
 
+    /// The last check's answer, while the port field still holds the port it checked; a port
+    /// typed since is not checked yet.
+    pub fn server_now(&self, cx: &App) -> Option<&Result<(u16, String), String>> {
+        self.server
+            .as_ref()
+            .filter(|_| self.port_in.read(cx).text == self.server_for)
+    }
+
     /// Saves the context window and shows the app state that says when it applies.
     fn save_window(&mut self, n: Option<u32>, cx: &mut Context<Self>) {
+        self.adv.saves += 1;
         self.call(
             cx,
             move |c| {
@@ -306,6 +362,7 @@ impl Ecl {
             self.say("Paste a token first.");
             return;
         }
+        self.adv.saves += 1;
         self.call(
             cx,
             move |c| {
@@ -316,12 +373,14 @@ impl Ecl {
                 s.adv.token_in.update(cx, |t, cx| t.set_text("", cx));
                 s.adv.token_edit = false;
                 s.st = st;
+                s.hf_forget();
                 s.say("Token saved.");
             },
         );
     }
 
     fn remove_token(&mut self, cx: &mut Context<Self>) {
+        self.adv.saves += 1;
         self.call(
             cx,
             |c| {
@@ -330,12 +389,14 @@ impl Ecl {
             },
             |s, st, _| {
                 s.st = st;
+                s.hf_forget();
                 s.say("Token removed.");
             },
         );
     }
 
     fn save_hub(&mut self, url: Option<String>, cx: &mut Context<Self>) {
+        self.adv.saves += 1;
         self.call(
             cx,
             move |c| {
@@ -348,6 +409,7 @@ impl Ecl {
                 let sends = (st.hf_token.is_some() || st.hf_token_env)
                     && st.hf_endpoint != "https://huggingface.co";
                 s.st = st;
+                s.hf_forget();
                 s.say(if sends {
                     "Hub saved. Search and downloads use it now, and send it your token."
                 } else {
@@ -358,6 +420,9 @@ impl Ecl {
     }
 
     fn clear_documents(&mut self, cx: &mut Context<Self>) {
+        // Its figures are newer than a scan the tab started before it.
+        self.adv.disks += 1;
+        let disks = self.adv.disks;
         self.call(
             cx,
             |c| {
@@ -368,8 +433,10 @@ impl Ecl {
                 let disk = c.disk_use();
                 Ok((n, before.saturating_sub(disk.doc_cache), disk))
             },
-            |s, (n, freed, disk), _| {
-                s.adv.disk = Some(disk);
+            move |s, (n, freed, disk), _| {
+                if s.adv.disks == disks {
+                    s.adv.disk = Some(disk);
+                }
                 s.say(match n {
                     0 => "No kept documents to clear.".to_owned(),
                     _ => format!(
@@ -397,12 +464,12 @@ impl Ecl {
     }
 
     fn copy_diagnostics(&mut self, cx: &mut Context<Self>) {
-        let text = self.diagnostics_text();
+        let text = self.diagnostics_text(cx);
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.say("Diagnostics copied.");
     }
 
-    fn diagnostics_text(&self) -> String {
+    fn diagnostics_text(&self, cx: &App) -> String {
         let model = (self.st.model.as_ref())
             .and_then(|p| self.models.iter().find(|m| &m.path == p))
             .map(|m| (m.arch.as_str(), m.quant.as_str()));
@@ -412,7 +479,7 @@ impl Ecl {
             model,
             self.adv.unused_gpu.as_deref(),
             window_now(self),
-            self.server.as_ref(),
+            self.server_now(cx),
             self.adv.disk.as_ref(),
         )
     }
@@ -580,7 +647,7 @@ pub fn page(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
     let address = logic::port(&port)
         .ok()
         .map(|p| format!("http://127.0.0.1:{p}"));
-    let (server_color, server_text) = match &s.server {
+    let (server_color, server_text) = match s.server_now(cx) {
         None => (th.ink3, "Not checked yet.".to_owned()),
         Some(Ok((200, _))) => (
             th.keep,
@@ -937,7 +1004,7 @@ pub fn page(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
         ))
         .when(a.diag_open, |d| {
             d.child(
-                mono(s.diagnostics_text())
+                mono(s.diagnostics_text(cx))
                     .max_w(u(760.))
                     .p(u(14.))
                     .rounded(u(10.))
@@ -967,9 +1034,7 @@ pub fn page(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
                 Btn::Danger,
                 click(cx, |s, _| {
                     s.adv.reset_ask = false;
-                    s.prefs.reset_look();
-                    s.save_prefs();
-                    s.say("Window settings reset.");
+                    s.reset_look();
                 }),
             ))
             .child(button(

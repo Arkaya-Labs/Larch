@@ -50,29 +50,35 @@ pub(crate) fn size(path: &Path) -> u64 {
     total
 }
 
-/// The folders counted so far, where they really are, and how much of them lies in the data
-/// folder.
+/// The folders counted so far, where they really are and what each added, and how much of them
+/// lies in the data folder.
 struct Count {
     data: Option<PathBuf>,
-    seen: Vec<PathBuf>,
+    seen: Vec<(PathBuf, u64)>,
     in_data: u64,
 }
 
 impl Count {
-    /// The size of `path` if no folder counted before is the same one, else 0; what lies in the
-    /// data folder is also added to `in_data`, so it is not counted again as other.
+    /// What `path` adds: nothing if it is, or is inside, a folder counted before; else its size
+    /// less the folders counted before that it holds (a library added inside another, counted
+    /// first), so overlapping folders count once in either order. What lies in the data folder is
+    /// also added to `in_data`, so it is not counted again as other.
     fn add(&mut self, path: &Path) -> u64 {
         let Ok(real) = fs::canonicalize(path) else {
             return 0;
         };
-        if self.seen.contains(&real) {
+        if self.seen.iter().any(|(s, _)| real.starts_with(s)) {
             return 0;
         }
-        let n = size(&real);
+        let inner: u64 = (self.seen.iter())
+            .filter(|(s, _)| s.starts_with(&real))
+            .map(|(_, n)| n)
+            .sum();
+        let n = size(&real).saturating_sub(inner);
         if self.data.as_ref().is_some_and(|d| real.starts_with(d)) {
             self.in_data = self.in_data.saturating_add(n);
         }
-        self.seen.push(real);
+        self.seen.push((real, n));
         n
     }
 
@@ -166,6 +172,24 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
         assert_eq!(size(&dir), 64);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A library added inside another is counted once, whichever was added first.
+    #[test]
+    fn a_library_inside_another_counts_once_in_either_order() {
+        let dir = scratch("nested");
+        let (outer, inner) = (dir.join("lib"), dir.join("lib/sub"));
+        write(&outer.join("a.gguf"), 100);
+        write(&inner.join("b.gguf"), 10);
+        let data = dir.join("data");
+        fs::create_dir_all(&data).unwrap();
+        for libs in [
+            [outer.clone(), inner.clone()],
+            [inner.clone(), outer.clone()],
+        ] {
+            assert_eq!(disk_use(&data, &libs).models, 110, "{libs:?}");
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 

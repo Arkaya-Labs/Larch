@@ -62,6 +62,12 @@ pub fn local_server_status(port: u16, api_key: Option<&str>) -> Result<ServerSta
     }
     let body: Value = serde_json::from_slice(&bytes)
         .map_err(|_| "The port did not return JSON. Check that it runs larch serve.".to_owned())?;
+    // Another service's JSON is not larch serve running: its status names a version and a health.
+    if status == 200 && !(body["version"].is_string() && body["health"].is_string()) {
+        return Err(format!(
+            "Port {port} answers, but not as larch serve. Check its port."
+        ));
+    }
     Ok(ServerStatus { status, body })
 }
 
@@ -117,11 +123,31 @@ mod tests {
         );
     }
 
+    /// A 200 is larch serve's status only with its version and health.
+    #[test]
+    fn a_larch_status_is_accepted() {
+        let (port, worker) = serve(
+            "200 OK",
+            r#"{"edition":"open source","version":"0.1.0","health":"ready"}"#,
+        );
+        let value = local_server_status(port, None).unwrap();
+        assert_eq!(
+            (value.status, &value.body["health"]),
+            (200, &"ready".into())
+        );
+        worker.join().unwrap();
+    }
+
     #[test]
     fn redirects_invalid_json_and_oversized_responses_are_refused() {
         for (status, body, reason) in [
             ("302 Found", "{}".to_owned(), "redirected"),
             ("200 OK", "<html>other service</html>".to_owned(), "JSON"),
+            (
+                "200 OK",
+                r#"{"status":"ok"}"#.to_owned(),
+                "not as larch serve",
+            ),
             (
                 "200 OK",
                 " ".repeat(MAX_STATUS_BYTES as usize + 1),

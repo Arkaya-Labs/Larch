@@ -46,6 +46,9 @@ pub(crate) struct Hub {
     inspected: Mutex<HashMap<(String, String), RemoteModel>>,
     /// Whether each repo projector read so far is one the app loads ([`Hub::loads`]).
     projectors: Mutex<HashMap<(String, String), bool>>,
+    /// Bumped by [`Hub::forget`] (a new Hub or token): a listing or header read that started
+    /// before it is not cached, since it may be the previous Hub's answer.
+    epoch: AtomicU64,
     jobs: Mutex<Vec<Job>>,
     next_id: AtomicU64,
 }
@@ -176,6 +179,7 @@ impl Hub {
             trees: Mutex::default(),
             inspected: Mutex::default(),
             projectors: Mutex::default(),
+            epoch: AtomicU64::new(0),
             jobs: Mutex::default(),
             next_id: AtomicU64::new(1),
         }
@@ -196,6 +200,36 @@ impl Hub {
     pub(crate) fn endpoint_state(&self) -> (String, bool) {
         let env = std::env::var_os("LARCH_HF_ENDPOINT").is_some();
         (lock(&self.endpoint).clone(), env)
+    }
+
+    /// Drops what the Hub said before a new Hub or token: listings (a gated repo's files depend
+    /// on the token), headers and projector checks. The epoch moves first, so a read that started
+    /// earlier and lands after the clear is not cached ([`Hub::keep`]).
+    fn forget(&self) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        lock(&self.trees).clear();
+        lock(&self.inspected).clear();
+        lock(&self.projectors).clear();
+    }
+
+    fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
+    }
+
+    /// Caches `value` under `key` in `map` if no [`Hub::forget`] came since `epoch`. The check is
+    /// made holding `map`'s lock, which `forget` takes after moving the epoch: an insert either
+    /// sees the new epoch or lands before the clear.
+    fn keep<K: std::hash::Hash + Eq, V>(
+        &self,
+        map: &Mutex<HashMap<K, V>>,
+        epoch: u64,
+        key: K,
+        value: V,
+    ) {
+        let mut m = lock(map);
+        if self.epoch() == epoch {
+            m.insert(key, value);
+        }
     }
 
     /// One GET, tried again while the Hub or the network says "later" (a dropped or reset
@@ -224,6 +258,7 @@ impl Hub {
     /// Every GGUF in `repo` at `revision` (`main`, or a commit [`Hub::pin`] checked), fetched
     /// fresh, smallest first; `main`'s is kept for [`Hub::remote`].
     fn list_at(&self, repo: &str, revision: &str) -> Result<Vec<Remote>, String> {
+        let epoch = self.epoch();
         let valid = repo.split_once('/').is_some_and(|(owner, name)| {
             [owner, name].iter().all(|s| {
                 !s.is_empty()
@@ -286,7 +321,7 @@ impl Hub {
             }
         }
         if revision == "main" {
-            lock(&self.trees).insert(repo.into(), remotes.clone());
+            self.keep(&self.trees, epoch, repo.into(), remotes.clone());
         }
         Ok(remotes)
     }
@@ -298,11 +333,12 @@ impl Hub {
         if let Some(&ok) = lock(&self.projectors).get(&key) {
             return ok;
         }
+        let epoch = self.epoch();
         let Ok((g, _)) = self.header(repo, path) else {
             return false;
         };
         let ok = crate::reads_images(&g);
-        lock(&self.projectors).insert(key, ok);
+        self.keep(&self.projectors, epoch, key, ok);
         ok
     }
 
@@ -692,12 +728,18 @@ impl App {
     pub fn set_hf_token(&self, token: Option<&str>) -> Result<(), String> {
         let path = self.inner.data.join(TOKEN_FILE);
         let hub = &self.inner.hub;
-        match token.map(str::trim) {
+        let token = token.map(str::trim);
+        if let Some(t) = token {
+            check_token(t)?;
+        }
+        // Held across the file and the memory both, so two saves or removals at once end with the
+        // same token on disk and in use.
+        let mut saved = lock(&hub.token);
+        match token {
             Some(t) => {
-                check_token(t)?;
                 let json = serde_json::json!({ "token": t }).to_string();
                 crate::mcp::write_private(&path, json.as_bytes())?;
-                *lock(&hub.token) = Some(t.to_owned());
+                *saved = Some(t.to_owned());
             }
             None => {
                 match fs::remove_file(&path) {
@@ -706,12 +748,12 @@ impl App {
                     }
                     _ => {}
                 }
-                *lock(&hub.token) = None;
+                *saved = None;
             }
         }
+        drop(saved);
         // A listing read with the old token (or none) may hide a gated repo's files.
-        lock(&hub.trees).clear();
-        lock(&hub.inspected).clear();
+        hub.forget();
         Ok(())
     }
 
@@ -721,8 +763,7 @@ impl App {
         *lock(&hub.endpoint) = url.trim_end_matches('/').into();
         *lock(&hub.agent) = agent(url);
         *lock(&hub.unfollowed) = agent_unfollowed(url);
-        lock(&hub.trees).clear();
-        lock(&hub.inspected).clear();
+        hub.forget();
     }
 
     /// Chat repos with GGUF files matching `query` (all of them when empty), by `sort`:
@@ -837,6 +878,7 @@ impl App {
         if let Some(m) = lock(&hub.inspected).get(&key) {
             return Ok(m.clone());
         }
+        let epoch = hub.epoch();
         let remote = hub.remote(repo, file)?;
         let heads = remote
             .parts
@@ -906,7 +948,7 @@ impl App {
             unloadable: unloadable(loaded),
             arch,
         };
-        lock(&hub.inspected).insert(key, m.clone());
+        hub.keep(&hub.inspected, epoch, key, m.clone());
         Ok(m)
     }
 
@@ -1365,6 +1407,26 @@ impl Inner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// After a new Hub or token, nothing the previous one said is kept: the caches are emptied,
+    /// and a read that started before the change is not cached when it lands.
+    #[test]
+    fn a_new_hub_forgets_the_previous_ones_answers() {
+        let data = std::env::temp_dir().join(format!("larch-hub-epoch-{}", std::process::id()));
+        let hub = Hub::new(None, &data);
+        let key = || ("o/r".to_owned(), "mmproj.gguf".to_owned());
+        hub.keep(&hub.projectors, hub.epoch(), key(), true);
+        let started = hub.epoch();
+        hub.forget();
+        assert!(lock(&hub.projectors).is_empty());
+        hub.keep(&hub.projectors, started, key(), true);
+        assert!(
+            lock(&hub.projectors).is_empty(),
+            "an answer from before is dropped"
+        );
+        hub.keep(&hub.projectors, hub.epoch(), key(), false);
+        assert_eq!(lock(&hub.projectors).get(&key()), Some(&false));
+    }
 
     /// A token is one header value: Hugging Face's or a mirror's own, never a header, a space or
     /// a line break; and it is shown only by its end.

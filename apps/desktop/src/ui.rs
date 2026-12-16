@@ -656,6 +656,9 @@ pub struct Hf {
     /// Bumped by each search: an older one that answers last is dropped, not shown under the
     /// newer one's sort.
     pub searches: u64,
+    /// Bumped when the Hub or token changes ([`Ecl::hf_forget`]): a file list or header asked
+    /// of the previous one that answers after is dropped.
+    pub hub: u64,
 }
 
 /// The window.
@@ -801,7 +804,12 @@ pub struct Ecl {
     pub chats_rev: u64,
     pub sun: Tree,
     pub snip: usize,
+    /// The local server's last answer to a check ([`Ecl::server_now`] shows it only while the
+    /// port field still holds `server_for`, the port it was checked on).
     pub server: Option<Result<(u16, String), String>>,
+    pub server_for: String,
+    /// Bumped by each check, so an earlier check that answers last is dropped.
+    pub server_checks: u64,
     /// Settings › Advanced's own state (advanced.rs).
     pub adv: crate::advanced::Advanced,
     pub focus: FocusHandle,
@@ -1085,6 +1093,8 @@ impl Ecl {
             sun: Tree::new(Mood::Rest),
             snip: 0,
             server: None,
+            server_for: String::new(),
+            server_checks: 0,
             adv,
             focus: cx.focus_handle(),
             tour: None,
@@ -3106,6 +3116,22 @@ impl Ecl {
         self.mcp_act(id, cx, |c, id| c.mcp_cancel_sign_in(id));
     }
 
+    /// Forgets what Discover heard from the Hub, after the Hub or token changed: its results,
+    /// file lists and headers, and the answers still on their way. The next visit searches again.
+    pub fn hf_forget(&mut self) {
+        let hf = &mut self.hf;
+        hf.hub += 1;
+        hf.searches += 1;
+        hf.loading = false;
+        hf.searched = false;
+        hf.results.clear();
+        hf.files.clear();
+        hf.info.clear();
+        hf.bad.clear();
+        hf.queue.clear();
+        hf.open = None;
+    }
+
     pub fn hf_search(&mut self, cx: &mut Context<Self>) {
         let q = self.search.read(cx).text.trim().to_owned();
         let sort = ["downloads", "likes", "lastModified"][self.hf.sort];
@@ -3155,6 +3181,7 @@ impl Ecl {
         let Some(core) = self.core.clone() else {
             return;
         };
+        let hub = self.hf.hub;
         let task = cx.background_spawn(async move {
             let files = core.hf_files(&repo);
             (repo, files)
@@ -3162,6 +3189,9 @@ impl Ecl {
         cx.spawn(async move |this, cx| {
             let (repo, files) = task.await;
             this.update(cx, |s, cx| {
+                if s.hf.hub != hub {
+                    return;
+                }
                 let file = files
                     .as_ref()
                     .ok()
@@ -3198,6 +3228,7 @@ impl Ecl {
             }
             self.hf.reading += 1;
             let core = core.clone();
+            let hub = self.hf.hub;
             let task = cx.background_spawn(async move {
                 let info = core.hf_inspect(&key.0, &key.1);
                 (key, info)
@@ -3206,10 +3237,12 @@ impl Ecl {
                 let (key, info) = task.await;
                 this.update(cx, |s, cx| {
                     s.hf.reading -= 1;
-                    match info {
-                        Ok(i) => s.hf.info.insert(key, i).map(drop),
-                        Err(e) => s.hf.bad.insert(key, e).map(drop),
-                    };
+                    if s.hf.hub == hub {
+                        match info {
+                            Ok(i) => s.hf.info.insert(key, i).map(drop),
+                            Err(e) => s.hf.bad.insert(key, e).map(drop),
+                        };
+                    }
                     s.read_headers(cx);
                     cx.notify();
                 })
