@@ -679,6 +679,55 @@ fn a_broken_download_keeps_its_part_and_resumes() {
     assert_eq!(fs::read(dir.0.join("models/model-Q6_K.gguf")).unwrap(), b);
 }
 
+/// A body that breaks off on every try runs out of tries: the download fails with Try again, keeps
+/// what came down in its part and is listed as failed, and a later download resumes from the part.
+#[test]
+fn a_download_out_of_tries_keeps_its_part_and_resumes_later() {
+    let hub = Hub::start();
+    let (app, rx, dir) = app(&hub);
+    let a = bytes(3 << 20, 7);
+    hub.tree(
+        "org/model",
+        json!([entry("model-Q8_0.gguf", &a, Some(sha(&a)))]),
+        json!([]),
+    );
+    // A server that ignores ranges sends from byte 0 every time, so every try breaks off at 1 MiB.
+    let path = "/org/model/resolve/main/model-Q8_0.gguf";
+    let mut cut = file(a.clone());
+    (cut.ranges, cut.cut) = (false, Some(1 << 20));
+    hub.route(path, cut);
+    let id = app
+        .download_model("org/model", "model-Q8_0.gguf", None)
+        .unwrap();
+    let Event::DownloadFailed(f) = end(&rx, &id) else {
+        panic!("not failed")
+    };
+    assert!(
+        !f.cancelled && f.message.contains("Try again"),
+        "{}",
+        f.message
+    );
+    // Every try of larch-fetch's budget (TRIES = 4) was made.
+    let tries = hub.ranges(path).len();
+    assert_eq!(tries, 4, "{:?}", hub.ranges(path));
+    let part = dir.0.join("models/model-Q8_0.gguf.part");
+    assert_eq!(fs::read(&part).unwrap(), a[..1 << 20]);
+    assert_eq!(app.list_downloads().unwrap()[0].state, "failed");
+
+    // The later download asks for the rest only, and the hash covers the bytes already there.
+    hub.route(path, file(a.clone()));
+    let id = app
+        .download_model("org/model", "model-Q8_0.gguf", None)
+        .unwrap();
+    assert!(matches!(end(&rx, &id), Event::DownloadDone(_)));
+    assert_eq!(
+        hub.ranges(path)[tries..],
+        [Some("bytes=1048576-".to_owned())]
+    );
+    assert_eq!(fs::read(dir.0.join("models/model-Q8_0.gguf")).unwrap(), a);
+    assert!(!part.exists());
+}
+
 /// A download lands in the library asked for, counts as downloaded in every library, and an unknown
 /// library is refused before anything is fetched.
 #[test]
