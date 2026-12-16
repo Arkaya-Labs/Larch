@@ -114,16 +114,21 @@ pub fn agent_unfollowed(endpoint: &str) -> ureq::Agent {
     builder(endpoint).redirects(0).build()
 }
 
+/// Whether `url` names this computer: the host `localhost` or a loopback address, read from the
+/// parsed host, so `http://LOCALHOST`, `http://2130706433` and `http://[0:0:0:0:0:0:0:1]` are
+/// this computer and `https://localhost.example.com` is not.
+pub fn is_local(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
 fn builder(endpoint: &str) -> ureq::AgentBuilder {
-    let host = endpoint
-        .split("://")
-        .nth(1)
-        .unwrap_or(endpoint)
-        .split(['/', '?'])
-        .next()
-        .unwrap_or("");
-    let local =
-        host.starts_with("127.") || host.starts_with("localhost") || host.starts_with("[::1]");
+    // An address that does not parse is not this computer: through the proxy, as before.
+    let local = url::Url::parse(endpoint).is_ok_and(|u| is_local(&u));
     let builder = ureq::AgentBuilder::new()
         .try_proxy_from_env(!local)
         .redirect_auth_headers(ureq::RedirectAuthHeaders::Never)
@@ -1271,6 +1276,36 @@ mod tests {
     }
 
     use super::*;
+
+    /// The proxy is skipped for this computer however its address is spelled, and only for it.
+    #[test]
+    fn this_computer_is_read_from_the_parsed_host() {
+        let local = |u: &str| url::Url::parse(u).is_ok_and(|u| is_local(&u));
+        for u in [
+            "http://localhost:8080",
+            "HTTP://LOCALHOST:8080",
+            "http://LocalHost:8080",
+            "http:localhost:8080",
+            "http://127.0.0.1:8080",
+            "http://127.0.0.2",
+            "http://2130706433:8080",
+            "http://0x7f.1:8080",
+            "http://0177.0.0.1:8080",
+            "http://[::1]:8080",
+            "http://[0:0:0:0:0:0:0:1]:8080",
+        ] {
+            assert!(local(u), "{u} is this computer");
+        }
+        for u in [
+            "https://localhost.evil.com",
+            "https://127.0.0.1.evil.com",
+            "https://huggingface.co",
+            "http://10.0.0.1",
+            "not a url",
+        ] {
+            assert!(!local(u), "{u} is not this computer");
+        }
+    }
 
     /// huggingface_hub's order of variables, `~` expanded, a relative value passed over.
     #[test]

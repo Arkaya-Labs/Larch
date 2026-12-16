@@ -2363,7 +2363,7 @@ fn step_detail(s: &Ecl, record: &Record, th: &Theme, cx: &mut Context<Ecl>) -> D
 }
 
 /// 12,345: a count with its thousands marked.
-fn thousands(n: u64) -> String {
+pub(crate) fn thousands(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {

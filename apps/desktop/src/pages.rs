@@ -1,7 +1,7 @@
 //! Models (Library, Discover, This computer), Tools (MCP, Connect apps) and Settings (with Memory).
 
 use gpui::{
-    AnyElement, App, AppContext, Bounds, Context, Div, FontWeight, InteractiveElement, IntoElement,
+    AnyElement, App, Bounds, Context, Div, FontWeight, InteractiveElement, IntoElement,
     MouseMoveEvent, ParentElement, PathBuilder, PathPromptOptions, Pixels, Rgba, SharedString,
     Stateful, StatefulInteractiveElement, Styled, Window, canvas, div, fill, linear_color_stop,
     linear_gradient, point, prelude::FluentBuilder, px, size,
@@ -16,7 +16,7 @@ use crate::tree::{Mood, Tree, tree};
 use crate::ui::*;
 
 /// A setter for a segmented control or a pill: runs `f` on the window, saves the settings, redraws.
-fn set(
+pub(crate) fn set(
     cx: &Context<Ecl>,
     f: impl Fn(&mut Ecl, usize, &mut Context<Ecl>) + Clone + 'static,
 ) -> impl Fn(usize, &mut Window, &mut App) + Clone + 'static {
@@ -32,7 +32,7 @@ fn set(
     }
 }
 
-fn click(
+pub(crate) fn click(
     cx: &Context<Ecl>,
     f: impl Fn(&mut Ecl, &mut Context<Ecl>) + 'static,
 ) -> impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static {
@@ -190,7 +190,7 @@ pub fn models(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Stateful<Div> {
     }
 }
 
-fn home_short(p: &str) -> String {
+pub(crate) fn home_short(p: &str) -> String {
     let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE"));
     under_home(p, &home.unwrap_or_default())
 }
@@ -3008,7 +3008,7 @@ pub fn connect(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Stateful<Div> {
         "Gives another assistant this one's tools, limited to your documents folder.",
     ][s.snip];
     let copy = code.clone().unwrap_or_default();
-    let server = match &s.server {
+    let server = match s.server_now(cx) {
         None => div(),
         Some(Ok((st, body))) => div()
             .min_w_0()
@@ -3062,26 +3062,7 @@ pub fn connect(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Stateful<Div> {
             "check",
             "Check the server",
             Btn::Outline,
-            click(cx, |s, cx| {
-                let p = s.port_in.read(cx).text.clone();
-                match logic::port(&p) {
-                    Err(e) => s.server = Some(Err(e)),
-                    Ok(p) => {
-                        let task = cx.background_spawn(async move {
-                            larch_app::connections::local_server_status(p, None)
-                        });
-                        cx.spawn(async move |this, cx| {
-                            let r = task.await;
-                            this.update(cx, |s, cx| {
-                                s.server = Some(r.map(|r| (r.status, r.body.to_string())));
-                                cx.notify()
-                            })
-                            .ok();
-                        })
-                        .detach();
-                    }
-                }
-            }),
+            click(cx, Ecl::check_server),
         ))
         .child(server);
     let pick = cx.entity().downgrade();
@@ -3284,7 +3265,7 @@ fn theme_card(
 }
 
 /// The version, and the build Larch Setup picked for this computer.
-fn version_line(s: &Ecl) -> String {
+pub(crate) fn version_line(s: &Ecl) -> String {
     let build = s.install.as_ref().map(|i| match i.flavour.as_str() {
         "cuda" => " · NVIDIA build",
         "hip" => " · AMD build",
@@ -3402,7 +3383,12 @@ pub fn settings(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Stateful<Div> {
                 *l,
                 s.stab == t,
                 48.,
-                click(cx, move |s, _| s.stab = t),
+                click(cx, move |s, cx| {
+                    s.stab = t;
+                    if t == STab::Advanced {
+                        s.open_advanced(cx)
+                    }
+                }),
             )
         }))
         // What the assistant remembers, for those who asked for the details.
@@ -3599,12 +3585,7 @@ pub fn settings(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Stateful<Div> {
             div().flex().flex_col().children(SHORTCUTS.iter().map(|(k, what)| setrow(&th2, what, div().flex().gap(u(6.)).children(k.split(" … ").map(|k| tag(&th2, logic::keys(k, m)))))))
         }
         STab::Memory => memory(s, th, cx),
-        STab::Advanced => div()
-            .flex()
-            .flex_col()
-            .child(setrow(th, "Data folder", mono(s.st.data_dir.clone()).text_size(u(13.5)).text_color(th.ink2)))
-            .child(setrow(th, "Device", div().text_size(u(14.)).text_color(th.ink2).child(if s.st.device.is_empty() { "CPU".to_owned() } else { format!("{}{}", s.st.device, s.gpu_bytes().map_or(String::new(), |b| format!(" · {}", logic::gb(b)))) })))
-            .child(setrow(th, "Code mode", div().text_size(u(14.)).text_color(th.ink2).child(if s.st.code_mode { "Available: changes run and test in a sandbox before you keep them." } else { "Off in this release." }))),
+        STab::Advanced => crate::advanced::page(s, th, cx),
     };
     let out = page(
         div().flex().flex_col().gap(u(20.)).child(tabs).child(body),

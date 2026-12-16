@@ -125,6 +125,28 @@ pub fn path(data: &Path) -> PathBuf {
 }
 
 impl Prefs {
+    /// Settings › Advanced › Reset window settings: the look and the assistant's manners go back
+    /// to their defaults; what the person made or chose to keep (their name, pinned and archived
+    /// chats, reviewed runs, where downloads go, the update check, the tour) and what the app
+    /// measured (load times, tok/s, the last model) stay. Advanced stays on, so the page that
+    /// asked is still there.
+    pub fn reset_look(&mut self) {
+        let d = Prefs::default();
+        self.light = d.light;
+        self.dark = d.dark;
+        self.mode = d.mode;
+        self.side_panel = d.side_panel;
+        self.compact = d.compact;
+        self.text_size = d.text_size;
+        self.motion = d.motion;
+        self.sun = d.sun;
+        self.sun_small = d.sun_small;
+        self.animate = d.animate;
+        self.bubbles = d.bubbles;
+        self.notify = d.notify;
+        self.sound = d.sound;
+    }
+
     /// The saved settings; defaults for a missing file. A file that does not parse is reported and
     /// kept aside, never overwritten in silence; its user is not new, so the welcome stays away.
     pub fn load(data: &Path) -> (Prefs, Option<String>) {
@@ -211,6 +233,42 @@ mod tests {
         assert!(err.unwrap().contains("did not parse"));
         assert!(d.join("desktop.json.bad").exists());
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A reset puts the look back and keeps what the person made and what was measured.
+    #[test]
+    fn a_reset_keeps_the_persons_things() {
+        let mut p = Prefs {
+            advanced: true,
+            dark: Dark::Forest,
+            mode: Mode::Dark,
+            compact: true,
+            text_size: 16,
+            sound: true,
+            notify: false,
+            name: "Ada".into(),
+            pinned: vec!["c1".into()],
+            archived: vec!["c2".into()],
+            last_model: Some("m.gguf".into()),
+            welcomed: 7,
+            updates: false,
+            ..Prefs::default()
+        };
+        p.tok_s.insert("m.gguf".into(), 41.0);
+        p.reset_look();
+        let d = Prefs::default();
+        assert_eq!(
+            (p.dark, p.mode, p.compact, p.text_size),
+            (d.dark, d.mode, d.compact, d.text_size)
+        );
+        assert_eq!((p.sound, p.notify), (d.sound, d.notify));
+        assert!(p.advanced, "the page that asked stays");
+        assert_eq!(p.name, "Ada");
+        assert_eq!((p.pinned.len(), p.archived.len(), p.tok_s.len()), (1, 1, 1));
+        assert_eq!(
+            (p.last_model.as_deref(), p.welcomed, p.updates),
+            (Some("m.gguf"), 7, false)
+        );
     }
 
     /// Settings saved before the side panel could be hidden keep showing it; a hidden one stays

@@ -1,10 +1,12 @@
 //! Models from the Hugging Face Hub: a repo's GGUFs, a remote header read with range requests, and
 //! resumable, verified downloads into the shared Hugging Face cache (the layout huggingface_hub and
 //! llama.cpp read, so a model downloads once for every tool), or into a Larch library the user
-//! picks. The Hub is `LARCH_HF_ENDPOINT` (default
-//! `https://huggingface.co`; tests point it at a local server); `HF_TOKEN`, when set, is sent as a
-//! bearer token (never across a redirect). These commands use only the disk and the network, so they
-//! work with no model loaded and after a GPU fault.
+//! picks. The Hub is `LARCH_HF_ENDPOINT` (tests point it at a local server), else the one saved in
+//! Settings, else `https://huggingface.co`. `HF_TOKEN`, when set, else the token saved in Settings
+//! (`<data>/hf-token.json`) while the Hub it was saved for is in use, is sent as a bearer token to
+//! that Hub alone: only to its scheme, host and port, never across a redirect, and never over plain
+//! http to another computer (an address only `LARCH_HF_ENDPOINT` can name). These commands use
+//! only the disk and the network, so they work with no model loaded and after a GPU fault.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -30,20 +32,95 @@ use crate::{
 };
 
 const TICK: Duration = Duration::from_millis(250);
-const AUTH: &str = "This model needs a Hugging Face account: accept its license on huggingface.co and set HF_TOKEN.";
+const AUTH: &str = "This model needs a Hugging Face account: accept its license on huggingface.co and add your token in Settings › Advanced.";
+/// The file the Hugging Face token saved in Settings is kept in, readable by the user alone.
+const TOKEN_FILE: &str = "hf-token.json";
 
 pub(crate) struct Hub {
-    endpoint: Mutex<String>,
-    agent: Mutex<ureq::Agent>,
-    /// The agent for the one request whose redirect is read, not followed ([`Hub::pin`]).
-    unfollowed: Mutex<ureq::Agent>,
+    /// The Hub in use and the token saved in Settings, changed together under one lock.
+    at: Mutex<At>,
     /// Each repo's GGUFs as last listed, with the part sizes and LFS hashes downloads verify.
     trees: Mutex<HashMap<String, Vec<Remote>>>,
     inspected: Mutex<HashMap<(String, String), RemoteModel>>,
     /// Whether each repo projector read so far is one the app loads ([`Hub::loads`]).
     projectors: Mutex<HashMap<(String, String), bool>>,
+    /// Bumped by [`Hub::forget`] (a new Hub or token): a listing or header read that started
+    /// before it is not cached, since it may be the previous Hub's answer.
+    epoch: AtomicU64,
     jobs: Mutex<Vec<Job>>,
     next_id: AtomicU64,
+}
+
+/// The Hub in use: its address, the agents made for it, and the token saved in Settings with the
+/// Hub it was saved for. An operation copies it out once ([`Hub::at`]) and builds every URL and
+/// request from that copy, so a Hub changed in Settings meanwhile never pairs one Hub's URL with
+/// another's agent or token.
+#[derive(Clone)]
+struct At {
+    endpoint: String,
+    agent: ureq::Agent,
+    /// The agent for the one request whose redirect is read, not followed ([`Hub::pin`]).
+    unfollowed: ureq::Agent,
+    /// The token saved in Settings and the Hub it was saved for ([`saved_token`]).
+    saved: Option<(String, String)>,
+}
+
+impl At {
+    /// The Hub at `endpoint`, in its parsed spelling with no trailing `/`, as `check_hub` saves a
+    /// Hub: `https://HuggingFace.co:443` is `https://huggingface.co`, the Hub a token is saved for.
+    fn new(endpoint: String, saved: Option<(String, String)>) -> At {
+        let endpoint = url::Url::parse(&endpoint).map_or(endpoint, String::from);
+        let endpoint = endpoint.trim_end_matches('/').to_owned();
+        At {
+            agent: agent(&endpoint),
+            unfollowed: agent_unfollowed(&endpoint),
+            endpoint,
+            saved,
+        }
+    }
+
+    /// This Hub is plain http to another computer. It is sent no token, saved or `HF_TOKEN`: a
+    /// token goes over https, or http to this computer, as `check_hub` saves a Hub, and
+    /// `LARCH_HF_ENDPOINT` may name any.
+    fn plain(&self) -> bool {
+        url::Url::parse(&self.endpoint)
+            .is_ok_and(|u| u.scheme() == "http" && !larch_fetch::is_local(&u))
+    }
+
+    /// The token sent to this Hub: none when it is [`At::plain`], else `HF_TOKEN` when it is set,
+    /// else the one saved in Settings while this is the Hub it was saved for.
+    fn token(&self) -> Option<String> {
+        if self.plain() {
+            return None;
+        }
+        env_token().or_else(|| {
+            let (token, hub) = self.saved.as_ref()?;
+            (*hub == self.endpoint).then(|| token.clone())
+        })
+    }
+
+    /// `url` is on this Hub: the endpoint's scheme, host and port.
+    fn holds(&self, url: &str) -> bool {
+        let origin = |u: &str| url::Url::parse(u).ok().map(|u| u.origin());
+        origin(url).is_some_and(|o| o.is_tuple() && Some(o) == origin(&self.endpoint))
+    }
+
+    /// One GET through `agent` (this Hub's, [`At::agent`] or [`At::unfollowed`]), tried again
+    /// while the Hub or the network says "later" ([`larch_fetch::get`]). The token goes only with
+    /// a URL on this Hub ([`At::holds`]).
+    fn get(
+        &self,
+        agent: &ureq::Agent,
+        url: &str,
+        headers: &[(&str, &str)],
+    ) -> Result<ureq::Response, Box<ureq::Error>> {
+        let token = self.token().filter(|_| self.holds(url));
+        larch_fetch::get(agent, url, token.as_deref(), headers)
+    }
+
+    fn resolve_url(&self, repo: &str, revision: &str, path: &str) -> String {
+        format!("{}/{repo}/resolve/{revision}/{path}", self.endpoint)
+    }
 }
 
 #[derive(Clone)]
@@ -167,43 +244,87 @@ enum Stop {
     Failed(String),
 }
 
+/// `HF_TOKEN`, unless it is unset or empty: huggingface_hub takes an empty one as unset too.
+fn env_token() -> Option<String> {
+    std::env::var("HF_TOKEN").ok().filter(|t| !t.is_empty())
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Hub {
-    pub(crate) fn new() -> Hub {
-        let endpoint =
-            std::env::var("LARCH_HF_ENDPOINT").unwrap_or_else(|_| "https://huggingface.co".into());
-        let endpoint = endpoint.trim_end_matches('/').to_owned();
+    /// The Hub `LARCH_HF_ENDPOINT` names, else `saved` (settings.json's), else huggingface.co,
+    /// with the token saved in `data` ([`saved_token`]).
+    pub(crate) fn new(saved: Option<&str>, data: &Path) -> Hub {
+        let endpoint = std::env::var("LARCH_HF_ENDPOINT")
+            .ok()
+            .or_else(|| saved.map(str::to_owned))
+            .unwrap_or_else(|| DEFAULT_HUB.into());
         Hub {
-            agent: Mutex::new(agent(&endpoint)),
-            unfollowed: Mutex::new(agent_unfollowed(&endpoint)),
-            endpoint: Mutex::new(endpoint),
+            at: Mutex::new(At::new(endpoint, saved_token(data))),
             trees: Mutex::default(),
             inspected: Mutex::default(),
             projectors: Mutex::default(),
+            epoch: AtomicU64::new(0),
             jobs: Mutex::default(),
             next_id: AtomicU64::new(1),
         }
     }
 
-    /// One GET, tried again while the Hub or the network says "later" (a dropped or reset
-    /// connection, 429, a 5xx): after 0.5, 1.5 and 4 s, or as Retry-After asks, at most 5 s.
-    fn get(&self, url: &str, range: Option<String>) -> Result<ureq::Response, Box<ureq::Error>> {
-        let range = range.as_deref().map(|r| ("Range", r));
-        let token = std::env::var("HF_TOKEN").ok();
-        larch_fetch::get(&self.agent(), url, token.as_deref(), range.as_slice())
+    /// The Hub in use, copied out of its lock: an operation takes it once, and a guard held
+    /// across a request would make every header read, listing and download start wait for the
+    /// one before it.
+    fn at(&self) -> At {
+        lock(&self.at).clone()
     }
 
-    /// The agent, cloned out of its lock: a guard held across a request made every header read,
-    /// listing and download start wait for the one before it.
-    fn agent(&self) -> ureq::Agent {
-        lock(&self.agent).clone()
+    /// The saved token's hint and the Hub it was saved for, and whether `HF_TOKEN` is set
+    /// instead.
+    pub(crate) fn token_state(&self) -> (Option<String>, Option<String>, bool) {
+        let at = lock(&self.at);
+        let (hint, hub) = at
+            .saved
+            .as_ref()
+            .map(|(t, h)| (token_hint(t), h.clone()))
+            .unzip();
+        (hint, hub, env_token().is_some())
     }
 
-    fn resolve_url(&self, repo: &str, revision: &str, path: &str) -> String {
-        format!("{}/{repo}/resolve/{revision}/{path}", lock(&self.endpoint))
+    /// The Hub in use, and whether `LARCH_HF_ENDPOINT` chose it.
+    pub(crate) fn endpoint_state(&self) -> (String, bool) {
+        let env = std::env::var_os("LARCH_HF_ENDPOINT").is_some();
+        (lock(&self.at).endpoint.clone(), env)
+    }
+
+    /// Drops what the Hub said before a new Hub or token: listings (a gated repo's files depend
+    /// on the token), headers and projector checks. The epoch moves first, so a read that started
+    /// earlier and lands after the clear is not cached ([`Hub::keep`]).
+    fn forget(&self) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        lock(&self.trees).clear();
+        lock(&self.inspected).clear();
+        lock(&self.projectors).clear();
+    }
+
+    fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
+    }
+
+    /// Caches `value` under `key` in `map` if no [`Hub::forget`] came since `epoch`. The check is
+    /// made holding `map`'s lock, which `forget` takes after moving the epoch: an insert either
+    /// sees the new epoch or lands before the clear.
+    fn keep<K: std::hash::Hash + Eq, V>(
+        &self,
+        map: &Mutex<HashMap<K, V>>,
+        epoch: u64,
+        key: K,
+        value: V,
+    ) {
+        let mut m = lock(map);
+        if self.epoch() == epoch {
+            m.insert(key, value);
+        }
     }
 
     /// Every GGUF in `repo`, fetched fresh, smallest first.
@@ -214,6 +335,7 @@ impl Hub {
     /// Every GGUF in `repo` at `revision` (`main`, or a commit [`Hub::pin`] checked), fetched
     /// fresh, smallest first; `main`'s is kept for [`Hub::remote`].
     fn list_at(&self, repo: &str, revision: &str) -> Result<Vec<Remote>, String> {
+        let epoch = self.epoch();
         let valid = repo.split_once('/').is_some_and(|(owner, name)| {
             [owner, name].iter().all(|s| {
                 !s.is_empty()
@@ -241,21 +363,30 @@ impl Hub {
             oid: String,
             size: u64,
         }
+        let hub = self.at();
         let mut url = Some(format!(
             "{}/api/models/{repo}/tree/{revision}?recursive=true",
-            lock(&self.endpoint)
+            hub.endpoint
         ));
         let mut parts = Vec::new();
         while let Some(at) = url.take() {
-            let resp = self.get(&at, None).map_err(|e| match *e {
+            let resp = hub.get(&hub.agent, &at, &[]).map_err(|e| match *e {
                 // The Hub answers 401 for a repo that does not exist, too.
-                ureq::Error::Status(401 | 403, _) => format!(
-                    "Hugging Face has no model {repo} you can open: check its name, or set HF_TOKEN if it is private or gated."
+                ureq::Error::Status(401 | 403, _) if !hub.plain() => format!(
+                    "Hugging Face has no model {repo} you can open: check its name, or add your token in Settings › Advanced if it is private or gated."
                 ),
                 ureq::Error::Status(404, _) => format!("Hugging Face has no such model: {repo}."),
-                e => http_error(Box::new(e), repo),
+                e => http_error(&hub, Box::new(e), repo),
             })?;
+            // A next page is fetched only from this Hub. A link elsewhere fails the listing, which
+            // is then not kept: a short one would drop a split model whose later parts are on the
+            // next page, and offer a model without a projector listed there.
             url = resp.header("link").and_then(next_link);
+            if url.as_deref().is_some_and(|n| !hub.holds(n)) {
+                return Err(format!(
+                    "Hugging Face sent only part of the file list for {repo}: the rest is at another address, which Larch does not fetch."
+                ));
+            }
             let page: Vec<Entry> = serde_json::from_reader(resp.into_reader()).map_err(|e| {
                 format!("Hugging Face sent an unreadable file list for {repo}: {e}")
             })?;
@@ -276,7 +407,7 @@ impl Hub {
             }
         }
         if revision == "main" {
-            lock(&self.trees).insert(repo.into(), remotes.clone());
+            self.keep(&self.trees, epoch, repo.into(), remotes.clone());
         }
         Ok(remotes)
     }
@@ -288,11 +419,12 @@ impl Hub {
         if let Some(&ok) = lock(&self.projectors).get(&key) {
             return ok;
         }
+        let epoch = self.epoch();
         let Ok((g, _)) = self.header(repo, path) else {
             return false;
         };
         let ok = crate::reads_images(&g);
-        lock(&self.projectors).insert(key, ok);
+        self.keep(&self.projectors, epoch, key, ok);
         ok
     }
 
@@ -303,19 +435,18 @@ impl Hub {
     fn pin(&self, repo: &str, remote: &Remote) -> Result<Option<(String, Remote)>, String> {
         let first = &remote.parts[0].path;
         let what = format!("{repo}/{first}");
-        let token = std::env::var("HF_TOKEN").ok();
-        let agent = lock(&self.unfollowed).clone();
-        let mut url = self.resolve_url(repo, "main", first);
+        let hub = self.at();
+        let mut url = hub.resolve_url(repo, "main", first);
         let mut commit = None;
         // A renamed repo redirects to its new name on the Hub itself (a path), followed here; a
         // redirect to another host is the CDN's.
         for _ in 0..3 {
-            let resp = larch_fetch::get(&agent, &url, token.as_deref(), &[("Range", "bytes=0-0")])
-                .map_err(|e| http_error(e, &what))?;
+            let resp = (hub.get(&hub.unfollowed, &url, &[("Range", "bytes=0-0")]))
+                .map_err(|e| http_error(&hub, e, &what))?;
             commit = resp.header("x-repo-commit").map(str::to_owned);
             match resp.header("location") {
                 Some(to) if commit.is_none() && to.starts_with('/') => {
-                    url = format!("{}{to}", lock(&self.endpoint));
+                    url = format!("{}{to}", hub.endpoint);
                 }
                 _ => break,
             }
@@ -350,12 +481,13 @@ impl Hub {
 
     /// The header of one remote GGUF and the file's size.
     fn header(&self, repo: &str, path: &str) -> Result<(Gguf, u64), String> {
-        let url = self.resolve_url(repo, "main", path);
+        let hub = self.at();
+        let url = hub.resolve_url(repo, "main", path);
         let what = format!("{repo}/{path}");
         let mut r = Ranged::new(
             |range| {
-                self.get(&url, Some(range))
-                    .map_err(|e| io::Error::other(http_error(e, &what)))
+                (hub.get(&hub.agent, &url, &[("Range", &range)]))
+                    .map_err(|e| io::Error::other(http_error(&hub, e, &what)))
             },
             "Hugging Face",
             what.clone(),
@@ -382,8 +514,13 @@ fn no_file(repo: &str, file: &str) -> String {
     format!("Hugging Face has no such file: {repo}/{file}.")
 }
 
-fn http_error(e: Box<ureq::Error>, what: &str) -> String {
+/// What `e`, from `hub`, means for `what`.
+fn http_error(hub: &At, e: Box<ureq::Error>, what: &str) -> String {
     match *e {
+        ureq::Error::Status(401 | 403, _) if hub.plain() => format!(
+            "{} asks for a token, and Larch sends none over plain http to another computer: set LARCH_HF_ENDPOINT to the Hub's https:// address.",
+            hub.endpoint
+        ),
         ureq::Error::Status(401 | 403, _) => AUTH.into(),
         ureq::Error::Status(404, _) => format!("Hugging Face has no such file: {what}."),
         ureq::Error::Status(code, _) => format!("Hugging Face answered {code} for {what}."),
@@ -637,15 +774,100 @@ fn place(blob: &Path, path: &Path, new: bool) -> io::Result<()> {
     }
 }
 
+/// The Hub used when neither `LARCH_HF_ENDPOINT` nor Settings names another.
+pub(crate) const DEFAULT_HUB: &str = "https://huggingface.co";
+
+/// The token saved in Settings in `data`, if there is one that reads, and the Hub it was saved
+/// for: huggingface.co for one saved before a saved token named its Hub.
+fn saved_token(data: &Path) -> Option<(String, String)> {
+    let bytes = fs::read(data.join(TOKEN_FILE)).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let token = v["token"].as_str().filter(|t| check_token(t).is_ok())?;
+    let hub = v["hub"].as_str().unwrap_or(DEFAULT_HUB);
+    Some((token.to_owned(), hub.to_owned()))
+}
+
+/// An access token as an Authorization header carries one (RFC 7235's token68): letters, digits
+/// and `-._~+/`, then any `=`, 11 to 4096 long. Hugging Face's (`hf_…`) and a mirror's own pass,
+/// a JWT among them (JFrog Artifactory's runs past 700); nothing else (a pasted header, a space, a
+/// newline) is ever sent as one.
+fn check_token(token: &str) -> Result<(), String> {
+    let body = token.trim_end_matches('=');
+    let ok = (11..=4096).contains(&token.len())
+        && !body.is_empty()
+        && (body.bytes()).all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b));
+    if !ok {
+        return Err(
+            "That doesn't look like an access token: paste the token alone, as Hugging Face \
+             (hf_…) or your mirror shows it."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// The end of a token that passed [`check_token`] (ASCII, more than 4 long), enough to tell two
+/// apart in Settings and never enough to use.
+fn token_hint(token: &str) -> String {
+    let lead = if token.starts_with("hf_") { "hf_" } else { "" };
+    format!("{lead}…{}", &token[token.len().saturating_sub(4)..])
+}
+
 impl App {
+    /// Saves `token` as the Hugging Face token for the Hub in use (in `<data>/hf-token.json`,
+    /// readable by the user alone, as connector sign-ins are kept), or with `None` deletes the
+    /// saved one. Downloads and searches send it to that Hub from now on, and to no other, unless
+    /// `HF_TOKEN` is set. A token is refused unsaved while the Hub is [`At::plain`], which is sent
+    /// none.
+    pub fn set_hf_token(&self, token: Option<&str>) -> Result<(), String> {
+        let path = self.inner.data.join(TOKEN_FILE);
+        let hub = &self.inner.hub;
+        let token = token.map(str::trim);
+        if let Some(t) = token {
+            check_token(t)?;
+        }
+        // Held across the file and the memory both, so two saves or removals at once end with the
+        // same token on disk and in use, saved for the Hub in use.
+        let mut at = lock(&hub.at);
+        if token.is_some() && at.plain() {
+            return Err(format!(
+                "{} is plain http to another computer, and Larch sends no token there: set LARCH_HF_ENDPOINT to the Hub's https:// address.",
+                at.endpoint
+            ));
+        }
+        match token {
+            Some(t) => {
+                let json = serde_json::json!({ "token": t, "hub": at.endpoint }).to_string();
+                crate::mcp::write_private(&path, json.as_bytes())?;
+                at.saved = Some((t.to_owned(), at.endpoint.clone()));
+            }
+            None => {
+                // With the temporary file a save writes through, should one be left.
+                for p in [crate::mcp::private_temp(&path), path] {
+                    match fs::remove_file(&p) {
+                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                            return Err(format!("cannot delete {}: {e}", p.display()));
+                        }
+                        _ => {}
+                    }
+                }
+                at.saved = None;
+            }
+        }
+        drop(at);
+        // A listing read with the old token (or none) may hide a gated repo's files.
+        hub.forget();
+        Ok(())
+    }
+
     /// Points the Hugging Face commands at another Hub (`LARCH_HF_ENDPOINT` sets it at start).
     pub fn set_hf_endpoint(&self, url: &str) {
         let hub = &self.inner.hub;
-        *lock(&hub.endpoint) = url.trim_end_matches('/').into();
-        *lock(&hub.agent) = agent(url);
-        *lock(&hub.unfollowed) = agent_unfollowed(url);
-        lock(&hub.trees).clear();
-        lock(&hub.inspected).clear();
+        let new = At::new(url.into(), None);
+        let mut at = lock(&hub.at);
+        (at.endpoint, at.agent, at.unfollowed) = (new.endpoint, new.agent, new.unfollowed);
+        drop(at);
+        hub.forget();
     }
 
     /// Chat repos with GGUF files matching `query` (all of them when empty), by `sort`:
@@ -664,12 +886,12 @@ impl App {
             .partition(|w| w.eq_ignore_ascii_case("moe"));
         let query = words.join(" ");
         let moe = !moe.is_empty();
-        let hub = &self.inner.hub;
+        let hub = self.inner.hub.at();
         // An MoE search asks for the most the Hub returns, then keeps `limit` of the MoE ones.
         let ask = if moe { 100 } else { limit };
         let mut url = format!(
             "{}/api/models?filter=gguf&sort={sort}&direction=-1&limit={}&expand%5B%5D=downloads&expand%5B%5D=tags&expand%5B%5D=gguf&expand%5B%5D=pipeline_tag",
-            lock(&hub.endpoint),
+            hub.endpoint,
             ask.clamp(1, 100)
         );
         if !query.trim().is_empty() {
@@ -701,9 +923,8 @@ impl App {
             total: Option<u64>,
             context_length: Option<u64>,
         }
-        let resp = hub
-            .get(&url, None)
-            .map_err(|e| http_error(e, "the model search"))?;
+        let resp = (hub.get(&hub.agent, &url, &[]))
+            .map_err(|e| http_error(&hub, e, "the model search"))?;
         let found: Vec<Found> = serde_json::from_reader(resp.into_reader())
             .map_err(|e| format!("Hugging Face sent an unreadable search result: {e}"))?;
         Ok(found
@@ -760,6 +981,7 @@ impl App {
         if let Some(m) = lock(&hub.inspected).get(&key) {
             return Ok(m.clone());
         }
+        let epoch = hub.epoch();
         let remote = hub.remote(repo, file)?;
         let heads = remote
             .parts
@@ -829,7 +1051,7 @@ impl App {
             unloadable: unloadable(loaded),
             arch,
         };
-        lock(&hub.inspected).insert(key, m.clone());
+        hub.keep(&hub.inspected, epoch, key, m.clone());
         Ok(m)
     }
 
@@ -1274,7 +1496,6 @@ impl Inner {
         use larch_fetch::DownloadError as E;
         let path = larch_fetch::part_path(dest);
         let what = format!("{repo}/{}", p.path);
-        let token = std::env::var("HF_TOKEN").ok();
         let (received, fetched) = (progress.received, progress.fetched);
         // ponytail: retain the symbolic revision when the server omits x-repo-commit;
         // require an immutable revision when the Hub contract guarantees one.
@@ -1283,7 +1504,10 @@ impl Inner {
         // straight, since a Hub round trip per 8 MiB piece would cost about as much as the piece.
         // It takes no token, and one the CDN refuses (it expired) sends the next range via resolve.
         let direct = Mutex::new(None::<String>);
-        let url = self.hub.resolve_url(repo, at, &p.path);
+        // Taken once with the URL: a Hub changed in Settings mid-download must not send this part's
+        // remaining ranges through an agent or with a token made for another address.
+        let hub = self.hub.at();
+        let url = hub.resolve_url(repo, at, &p.path);
         let request = |start: u64, end: Option<u64>, etag: Option<&str>| {
             let range = match end {
                 Some(end) => format!("bytes={start}-{end}"),
@@ -1293,17 +1517,16 @@ impl Inner {
             if let Some(etag) = etag {
                 headers.push(("If-Range", etag));
             }
-            let agent = self.hub.agent();
             let cdn = lock(&direct).clone();
             if let Some(cdn) = cdn {
-                match larch_fetch::get(&agent, &cdn, None, &headers) {
+                match larch_fetch::get(&hub.agent, &cdn, None, &headers) {
                     Err(e) if matches!(*e, ureq::Error::Status(401 | 403 | 404 | 410, _)) => {
                         *lock(&direct) = None;
                     }
                     r => return r,
                 }
             }
-            let response = larch_fetch::get(&agent, &url, token.as_deref(), &headers)?;
+            let response = hub.get(&hub.agent, &url, &headers)?;
             if response.get_url() != url {
                 *lock(&direct) = Some(response.get_url().to_owned());
             }
@@ -1322,7 +1545,7 @@ impl Inner {
             !stop.load(Ordering::Relaxed)
         }).map(|hash| (hash, revision.into_inner().unwrap_or_else(PoisonError::into_inner))).map_err(|e| match e {
             E::Cancelled => Stop::Cancelled,
-            E::Http(e) => Stop::Failed(http_error(e, &what)),
+            E::Http(e) => Stop::Failed(http_error(&hub, e, &what)),
             E::Write(e) => Stop::Failed(format!("cannot write {}: {e}", path.display())),
             E::Save(e) => Stop::Failed(format!("cannot save {}: {e}", dest.display())),
             E::Read(e) => Stop::Failed(format!("The download of {what} stopped: {e}. Try again to resume it.")),
@@ -1358,6 +1581,60 @@ impl Inner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// After a new Hub or token, nothing the previous one said is kept: the caches are emptied,
+    /// and a read that started before the change is not cached when it lands.
+    #[test]
+    fn a_new_hub_forgets_the_previous_ones_answers() {
+        let data = std::env::temp_dir().join(format!("larch-hub-epoch-{}", std::process::id()));
+        let hub = Hub::new(None, &data);
+        let key = || ("o/r".to_owned(), "mmproj.gguf".to_owned());
+        hub.keep(&hub.projectors, hub.epoch(), key(), true);
+        let started = hub.epoch();
+        hub.forget();
+        assert!(lock(&hub.projectors).is_empty());
+        hub.keep(&hub.projectors, started, key(), true);
+        assert!(
+            lock(&hub.projectors).is_empty(),
+            "an answer from before is dropped"
+        );
+        hub.keep(&hub.projectors, hub.epoch(), key(), false);
+        assert_eq!(lock(&hub.projectors).get(&key()), Some(&false));
+    }
+
+    /// A token is one header value: Hugging Face's or a mirror's own, never a header, a space or
+    /// a line break; and it is shown only by its end.
+    #[test]
+    fn a_token_is_one_header_value() {
+        for t in [
+            "hf_abcdefghijklmnopWXYZ",
+            "cmVmdGtuOjAxOjE3MzQ1Njc4OTA6YWJj",
+            "eyJ2ZXIiOiIyIn0.a-b_c~d+e/f==",
+        ] {
+            assert_eq!(check_token(t), Ok(()), "{t}");
+        }
+        for t in [
+            "hf_short",
+            "Bearer hf_abcdefghijkl",
+            "hf_abcdefghij\r\nX: y",
+            "abcdefghij=k",
+            "===========",
+            "hf_abcdéfghijkl",
+        ] {
+            assert!(check_token(t).is_err(), "{t}");
+        }
+        // A mirror's JWT (JFrog Artifactory's runs past 700 characters) passes, up to 4096.
+        let jwt = format!(
+            "eyJhbGciOiJSUzI1NiJ9.{}.{}",
+            "a".repeat(600),
+            "b-_c".repeat(40)
+        );
+        assert_eq!(check_token(&jwt), Ok(()));
+        assert_eq!(check_token(&"a".repeat(4096)), Ok(()));
+        assert!(check_token(&"a".repeat(4097)).is_err());
+        assert_eq!(token_hint("hf_abcdefghijklmnopWXYZ"), "hf_…WXYZ");
+        assert_eq!(token_hint("cmVmdGtuOjAxOjE3MzQ1Njc4OTA6YWJj"), "…YWJj");
+    }
 
     #[test]
     fn finished_parts_are_recorded_in_the_model_index() {
@@ -1467,6 +1744,103 @@ mod tests {
     fn hub_architectures_larch_runs() {
         assert!(arch_runs("qwen35") && arch_runs("llama"));
         assert!(!arch_runs("dflash") && !arch_runs("clip") && !arch_runs(""));
+    }
+
+    /// A token goes only with a URL on the Hub: the endpoint's scheme, host and port.
+    #[test]
+    fn only_the_hubs_own_urls_are_on_it() {
+        let hub = At::new(DEFAULT_HUB.into(), None);
+        assert!(hub.holds("https://huggingface.co/api/models?cursor=b"));
+        assert!(hub.holds("https://HuggingFace.co:443/api/models"));
+        for url in [
+            "http://huggingface.co/api/models",
+            "https://huggingface.co:8443/api/models",
+            "https://cdn.huggingface.co/api/models",
+            "https://huggingface.co.example/api/models",
+            "https://example.com/?https://huggingface.co",
+            "/api/models",
+        ] {
+            assert!(!hub.holds(url), "{url}");
+        }
+    }
+
+    /// A token saved before a saved token named its Hub (no `hub` in hf-token.json) is
+    /// huggingface.co's: sent there, and to no other Hub.
+    #[test]
+    fn a_token_saved_without_its_hub_goes_to_huggingface_co() {
+        // `HF_TOKEN` is sent in its place, to whichever Hub is in use.
+        if env_token().is_some() {
+            return;
+        }
+        let data = std::env::temp_dir().join(format!("larch-hf-legacy-{}", std::process::id()));
+        fs::create_dir_all(&data).unwrap();
+        let token = "hf_abcdefghijklmnopWXYZ";
+        fs::write(data.join(TOKEN_FILE), format!(r#"{{"token":"{token}"}}"#)).unwrap();
+        let saved = saved_token(&data);
+        assert_eq!(saved, Some((token.into(), DEFAULT_HUB.into())));
+        let hf = At::new(DEFAULT_HUB.into(), saved.clone());
+        assert_eq!(hf.token().as_deref(), Some(token));
+        assert_eq!(
+            At::new("https://mirror.example".into(), saved).token(),
+            None
+        );
+        fs::remove_dir_all(data).unwrap();
+    }
+
+    /// A Hub is read in its parsed spelling, as `check_hub` saves one: `LARCH_HF_ENDPOINT` set to
+    /// another spelling of huggingface.co is huggingface.co, and gets the token saved for it.
+    #[test]
+    fn a_hub_is_read_in_its_parsed_spelling() {
+        let saved = Some(("hf_abcdefghijklmnopWXYZ".to_owned(), DEFAULT_HUB.to_owned()));
+        let hf = At::new(DEFAULT_HUB.into(), saved.clone());
+        for typed in [
+            "https://HuggingFace.co",
+            "https://huggingface.co:443",
+            "https://huggingface.co/",
+        ] {
+            let hub = At::new(typed.into(), saved.clone());
+            assert_eq!(hub.endpoint, DEFAULT_HUB, "{typed}");
+            assert_eq!(hub.token(), hf.token(), "{typed}");
+        }
+    }
+
+    /// A Hub on plain http to another computer gets no token, saved or `HF_TOKEN`, and its refusal
+    /// says why; plain http to this computer (a local mirror) and https still get one.
+    #[test]
+    fn a_plain_http_hub_elsewhere_gets_no_token() {
+        let at = |hub: &str| {
+            At::new(
+                hub.into(),
+                Some(("hf_abcdefghijklmnopWXYZ".into(), hub.into())),
+            )
+        };
+        for hub in ["http://mirror.example", "http://10.0.0.5:8080"] {
+            assert_eq!(at(hub).token(), None, "{hub}");
+        }
+        for hub in [
+            "http://localhost:8080",
+            "http://127.0.0.1:8080",
+            "https://mirror.example",
+        ] {
+            assert!(at(hub).token().is_some(), "{hub}");
+        }
+        let refused = || {
+            Box::new(ureq::Error::Status(
+                401,
+                ureq::Response::new(401, "", "").unwrap(),
+            ))
+        };
+        let plain = http_error(&at("http://mirror.example"), refused(), "the model search");
+        assert!(
+            plain.starts_with(
+                "http://mirror.example asks for a token, and Larch sends none over plain http"
+            ),
+            "{plain}"
+        );
+        assert_eq!(
+            http_error(&at("https://mirror.example"), refused(), "x"),
+            AUTH
+        );
     }
 
     #[test]

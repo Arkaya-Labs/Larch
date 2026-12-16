@@ -129,6 +129,55 @@ pub struct AppState {
     /// Why the vision projector beside the loaded model did not load (it then reads no images).
     #[serde(default)]
     pub vision_error: Option<String>,
+    /// The context window settings.json asks every load for (`set_max_context`); `None` grows
+    /// it to what memory holds.
+    #[serde(default)]
+    pub max_context: Option<u32>,
+    /// `max_context` changed since the app started: it applies from the next start.
+    #[serde(default)]
+    pub max_context_pending: bool,
+    /// Times the loaded engine restarted after a fault; 0 with no model.
+    #[serde(default)]
+    pub engine_restarts: u32,
+    /// The loaded engine's last fault (`Panic`, `DeviceLost`, …), `None` while it has had none.
+    #[serde(default)]
+    pub last_fault: Option<String>,
+    /// The Hugging Face Hub the model search and downloads use.
+    #[serde(default)]
+    pub hf_endpoint: String,
+    /// `LARCH_HF_ENDPOINT` set the Hub, so the saved one is not used.
+    #[serde(default)]
+    pub hf_endpoint_env: bool,
+    /// The end of the saved Hugging Face token, to tell it apart (`hf_…abcd`); never the token.
+    #[serde(default)]
+    pub hf_token: Option<String>,
+    /// The Hub the saved token was saved for: it is sent to that Hub alone, while it is in use.
+    #[serde(default)]
+    pub hf_token_hub: Option<String>,
+    /// `HF_TOKEN` is set, and is sent instead of a saved token.
+    #[serde(default)]
+    pub hf_token_env: bool,
+}
+
+/// What the data folder and the model libraries take on disk, in bytes, by kind.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiskUse {
+    /// Every file in Larch's model libraries (the Hugging Face cache, shared with other apps, is
+    /// not counted).
+    pub models: u64,
+    /// The faster copies made for this GPU (`<data>/faster`).
+    pub faster: u64,
+    /// Documents kept ready after a restart (`<data>/doc-cache`), which a chat reads again.
+    pub doc_cache: u64,
+    /// Web pages the assistant fetched (`<data>/agent/web`), kept so a cited source can be checked.
+    pub web: u64,
+    /// The assistant's log and traces, and the connectors' logs.
+    pub logs: u64,
+    /// Chats and memory.
+    pub chats: u64,
+    /// The rest of the data folder.
+    pub other: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

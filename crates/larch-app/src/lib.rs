@@ -4,6 +4,7 @@
 pub mod connections;
 pub mod contract;
 mod dashboard;
+mod disk;
 #[doc(hidden)]
 pub use dashboard::{CONNECTION_ITEMS, ConnectedServer, ConnectedServers};
 mod faster;
@@ -41,8 +42,8 @@ use larch_model::{
     projector::ProjectorConfig,
 };
 use larch_records::{
-    Authority, HealthState, KnobReply, KnobRequest, REGISTRY, Read, ReadFrom, Record, RevertTarget,
-    RingHandle,
+    Authority, FaultCode, HealthState, KnobReply, KnobRequest, REGISTRY, Read, ReadFrom, Record,
+    RevertTarget, RingHandle,
 };
 
 use larch_agent::{
@@ -171,6 +172,32 @@ fn window(opts: &mut LoadOptions, set: Option<u32>, coding: bool) {
         None if !coding => opts.context_floor = Some(opts.max_context),
         None => {}
     }
+}
+
+/// A Hub address Settings saves: https with a host and nothing after its path, or http to this
+/// computer (a local mirror), so a token is never sent in the clear to another machine.
+fn check_hub(url: &str) -> Result<String, String> {
+    let bad = || {
+        Err(format!(
+            "{url} is not a Hub address: use https://, as https://huggingface.co."
+        ))
+    };
+    let Ok(u) = url::Url::parse(url) else {
+        return bad();
+    };
+    let scheme_ok = u.scheme() == "https" || (u.scheme() == "http" && larch_fetch::is_local(&u));
+    if !scheme_ok
+        || u.host_str().is_none_or(str::is_empty)
+        || !u.username().is_empty()
+        || u.password().is_some()
+        || u.query().is_some()
+        || u.fragment().is_some()
+    {
+        return bad();
+    }
+    // The parsed spelling (`http://LOCALHOST` reads `http://localhost`, `http://2130706433`
+    // `http://127.0.0.1`), so what is saved, shown and sent is the address this check passed.
+    Ok(u.as_str().trim_end_matches('/').to_owned())
 }
 
 /// Code mode runs its tests and commands only through the sandbox, which Linux, macOS and Windows
@@ -321,6 +348,12 @@ struct Inner {
     /// then stays what it is (8192 keeps the window the app had before it grew to what the memory
     /// holds). Unset, the window grows ([`window`]).
     max_context: Option<u32>,
+    /// The `"max_context"` settings.json holds now ([`App::set_max_context`]), which the next
+    /// start reads; `max_context` stays the one this run loads with.
+    max_context_saved: Mutex<Option<u32>>,
+    /// `"hf_endpoint"` in settings.json: the Hub saved in Settings, `None` for huggingface.co.
+    /// `LARCH_HF_ENDPOINT` wins over it.
+    hf_endpoint: Mutex<Option<String>>,
     /// Worktrees of an earlier run of the app that the sweep at start could not remove; the
     /// next code run's chat is told once.
     orphans: Mutex<Vec<String>>,
@@ -765,6 +798,11 @@ impl App {
         let settings = (file.as_ref().ok())
             .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
             .unwrap_or_default();
+        let max_context = (settings["max_context"].as_u64())
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n > 0);
+        let hf_endpoint = (settings["hf_endpoint"].as_str()).and_then(|u| check_hub(u).ok());
+        let hub = hf::Hub::new(hf_endpoint.as_deref(), &data);
         let mut libraries = vec![data.join("models")];
         for d in settings["libraries"]
             .as_array()
@@ -789,16 +827,16 @@ impl App {
                 device,
                 emit,
                 state: Mutex::default(),
-                hub: hf::Hub::new(),
+                hub,
                 building: Mutex::default(),
                 others: Mutex::new(larch_fetch::other_model_dirs()),
                 gpu: OnceLock::new(),
                 libraries: Mutex::new(libraries),
                 web: Arc::new(AtomicBool::new(tasks_web(&file))),
                 code_mode: settings["code_mode"].as_bool().unwrap_or_default(),
-                max_context: (settings["max_context"].as_u64())
-                    .and_then(|n| u32::try_from(n).ok())
-                    .filter(|&n| n > 0),
+                max_context,
+                max_context_saved: Mutex::new(max_context),
+                hf_endpoint: Mutex::new(hf_endpoint),
                 orphans,
                 tasks: Mutex::default(),
                 projector_errors: Mutex::default(),
@@ -823,6 +861,13 @@ impl App {
             Some(_) => Health::Ready,
         };
         let gpu = self.inner.gpu();
+        let engine = st.model.as_ref().map(|m| m.larch.health());
+        let engine = engine.as_ref();
+        // Copied out, not held: `libraries()` below takes the libraries lock, which
+        // `set_max_context` holds while it takes this one.
+        let saved = *lock(&self.inner.max_context_saved);
+        let (hf_endpoint, hf_endpoint_env) = self.inner.hub.endpoint_state();
+        let (hf_token, hf_token_hub, hf_token_env) = self.inner.hub.token_state();
         AppState {
             health,
             model: st.model.as_ref().map(|m| m.path.clone()),
@@ -844,7 +889,86 @@ impl App {
             code_mode: self.inner.coding_on(),
             vision: st.model.as_ref().is_some_and(|m| m.vision),
             vision_error: st.model.as_ref().and_then(|m| m.vision_error.clone()),
+            max_context: saved,
+            max_context_pending: saved != self.inner.max_context,
+            engine_restarts: engine.map_or(0, |h| h.restarts),
+            last_fault: engine
+                .filter(|h| h.last_fault != FaultCode::None)
+                .map(|h| format!("{:?}", h.last_fault)),
+            hf_endpoint,
+            hf_endpoint_env,
+            hf_token,
+            hf_token_hub,
+            hf_token_env,
         }
+    }
+
+    /// Saves the context window every load asks for, from the next start (a load placed for one
+    /// window is not moved to another): `None` grows it to what memory holds, up to the model's
+    /// own. The engine still holds it to the model's training context.
+    pub fn set_max_context(&self, n: Option<u32>) -> Result<(), String> {
+        if let Some(n) = n {
+            // The engine's `max_context` knob range; the engine also holds a window to the model's
+            // training context.
+            let knob = larch::knob::spec("max_context").map_err(|e| e.to_string())?;
+            if !(knob.min..=knob.max).contains(&f64::from(n)) {
+                return Err(format!(
+                    "Use a context window from {} to {} tokens.",
+                    knob.min, knob.max
+                ));
+            }
+        }
+        let libs = self
+            .inner
+            .libraries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let was = std::mem::replace(&mut *lock(&self.inner.max_context_saved), n);
+        self.inner.save_settings(&libs).inspect_err(|_| {
+            *lock(&self.inner.max_context_saved) = was;
+        })
+    }
+
+    /// Saves the Hugging Face Hub that search and downloads use, and uses it now; `None` goes back
+    /// to huggingface.co. `LARCH_HF_ENDPOINT`, when set, still wins.
+    pub fn save_hf_endpoint(&self, url: Option<&str>) -> Result<(), String> {
+        let url = url.map(|u| check_hub(u.trim())).transpose()?;
+        let libs = self
+            .inner
+            .libraries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let saved = url.clone().filter(|u| u != hf::DEFAULT_HUB);
+        let was = std::mem::replace(&mut *lock(&self.inner.hf_endpoint), saved);
+        self.inner.save_settings(&libs).inspect_err(|_| {
+            *lock(&self.inner.hf_endpoint) = was;
+        })?;
+        if std::env::var_os("LARCH_HF_ENDPOINT").is_none() {
+            self.set_hf_endpoint(url.as_deref().unwrap_or(hf::DEFAULT_HUB));
+        }
+        Ok(())
+    }
+
+    /// Deletes the documents kept ready after a restart (`<data>/doc-cache`), as turning "Keep
+    /// documents ready" off does; a chat reads them again the next time it needs them. Returns how
+    /// many went.
+    pub fn clear_kept_documents(&self) -> Result<usize, String> {
+        let cache = larch_agent::folio::cache::dir(&self.inner.data);
+        match larch_agent::folio::cache::evict(&cache, 0) {
+            // No doc-cache yet: nothing was ever kept. Any other missing file is an error.
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !cache.exists() => Ok(0),
+            Err(e) => Err(format!(
+                "cannot delete the kept documents in {}: {e}",
+                cache.display()
+            )),
+            Ok(n) => Ok(n),
+        }
+    }
+
+    /// What the data folder and Larch's model libraries take on disk, by kind. It reads every
+    /// folder, so call it off the UI thread.
+    pub fn disk_use(&self) -> DiskUse {
+        disk::disk_use(&self.inner.data, &self.inner.libraries())
     }
 
     /// The loaded engine's telemetry ring.
@@ -2279,14 +2403,7 @@ impl App {
         if on {
             return Ok(());
         }
-        let cache = larch_agent::folio::cache::dir(&self.inner.data);
-        match larch_agent::folio::cache::evict(&cache, 0) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(format!(
-                "cannot delete the kept documents in {}: {e}",
-                cache.display()
-            )),
-            _ => Ok(()),
-        }
+        self.clear_kept_documents().map(drop)
     }
 
     /// The chat's documents as its next question reads them (from the agent's extract cache), for
@@ -2379,11 +2496,11 @@ impl Inner {
         Ok(shown)
     }
 
-    /// Writes settings.json: the libraries after the default one, "Let tasks use the web", and the
-    /// code mode setting as it was read. Callers hold the libraries lock, so a
-    /// library change and a switch never write over each other or share the temporary file. It is
-    /// synced, then renamed over settings.json, so a crash leaves the old settings, never a torn file
-    /// that `App::new` reads as none.
+    /// Writes settings.json: the libraries after the default one, "Let tasks use the web", the
+    /// context window and Hub saved in Settings, and the code mode setting as it was read. Callers
+    /// hold the libraries lock, so a library change and a switch never write over each other or
+    /// share the temporary file. It is synced, then renamed over settings.json, so a crash leaves
+    /// the old settings, never a torn file that `App::new` reads as none.
     fn save_settings(&self, libs: &[PathBuf]) -> Result<(), String> {
         let settings = self.data.join(SETTINGS);
         let temp = self.data.join(format!("{SETTINGS}.tmp"));
@@ -2393,8 +2510,11 @@ impl Inner {
         if self.code_mode {
             json["code_mode"] = true.into();
         }
-        if let Some(n) = self.max_context {
+        if let Some(n) = *lock(&self.max_context_saved) {
             json["max_context"] = n.into();
+        }
+        if let Some(u) = &*lock(&self.hf_endpoint) {
+            json["hf_endpoint"] = u.as_str().into();
         }
         write_synced(&settings, &temp, json.to_string().as_bytes())
     }
@@ -4218,6 +4338,175 @@ mod tests {
             DeviceLease::acquire(&dir).is_ok(),
             "the last failed load let it go"
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A Hub is saved as `url` reads it, so larch-fetch's "this computer" test (which skips the
+    /// proxy) sees the same host the check let through over plain http.
+    #[test]
+    fn a_hub_is_saved_in_its_parsed_spelling() {
+        for (typed, saved) in [
+            ("HTTP://LOCALHOST:8080", "http://localhost:8080"),
+            ("http://LocalHost:8080/", "http://localhost:8080"),
+            ("http:localhost:8080", "http://localhost:8080"),
+            ("http://2130706433:8080", "http://127.0.0.1:8080"),
+            ("http://0x7f.1:8080", "http://127.0.0.1:8080"),
+            ("http://0177.0.0.1:8080", "http://127.0.0.1:8080"),
+            ("http://[0:0:0:0:0:0:0:1]:8080", "http://[::1]:8080"),
+            ("https://Mirror.Example/hf/", "https://mirror.example/hf"),
+        ] {
+            assert_eq!(check_hub(typed).as_deref(), Ok(saved), "{typed}");
+        }
+        for typed in [
+            "http://localhost.evil.com",
+            "http://mirror.example",
+            "https://u:p@mirror.example",
+            "https://mirror.example/?q=1",
+            "https://mirror.example/#top",
+            "mirror.example",
+        ] {
+            assert!(check_hub(typed).is_err(), "{typed}");
+        }
+    }
+
+    /// The context window and Hub saved in Settings are kept across a restart; the window waits
+    /// for it, and an out-of-range window or a Hub that is not https is refused unsaved.
+    #[test]
+    fn the_window_and_hub_saved_in_settings_are_kept() {
+        let dir = std::env::temp_dir().join(format!(
+            "larch-app-advanced-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let env_hub = std::env::var_os("LARCH_HF_ENDPOINT").is_some();
+        let app = App::new(dir.clone(), larch_kernels::CPU, |_| {}).unwrap();
+        let st = app.app_state();
+        assert_eq!((st.max_context, st.max_context_pending), (None, false));
+        app.set_max_context(Some(16384)).unwrap();
+        let st = app.app_state();
+        assert_eq!(st.max_context, Some(16384));
+        assert!(
+            st.max_context_pending,
+            "a load already placed keeps its window"
+        );
+        assert!(app.set_max_context(Some(100)).is_err());
+        let max = larch::knob::spec("max_context").unwrap().max as u32;
+        assert!(app.set_max_context(Some(max + 1)).is_err());
+        assert_eq!(
+            app.app_state().max_context,
+            Some(16384),
+            "a refused one changes nothing"
+        );
+        assert!(app.save_hf_endpoint(Some("http://mirror.example")).is_err());
+        assert!(
+            app.save_hf_endpoint(Some("https://u:p@mirror.example"))
+                .is_err()
+        );
+        app.save_hf_endpoint(Some("https://mirror.example/"))
+            .unwrap();
+        if !env_hub {
+            assert_eq!(app.app_state().hf_endpoint, "https://mirror.example");
+        }
+        app.set_tasks_web(false).unwrap();
+        drop(app);
+        let app = App::new(dir.clone(), larch_kernels::CPU, |_| {}).unwrap();
+        let st = app.app_state();
+        assert_eq!(
+            (st.max_context, st.max_context_pending),
+            (Some(16384), false)
+        );
+        assert_eq!(
+            app.inner.max_context,
+            Some(16384),
+            "the next start loads with it"
+        );
+        assert!(!st.tasks_web, "saving one setting keeps the others");
+        if !env_hub {
+            assert_eq!(st.hf_endpoint, "https://mirror.example");
+        }
+        app.set_max_context(None).unwrap();
+        app.save_hf_endpoint(None).unwrap();
+        drop(app);
+        let settings: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.join(SETTINGS)).unwrap()).unwrap();
+        assert!(settings.get("max_context").is_none() && settings.get("hf_endpoint").is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A saved token is kept readable by the user alone and survives a restart; the app state
+    /// shows its last characters, never the token; a malformed one is refused unsaved.
+    #[test]
+    fn a_saved_hub_token_is_kept_private_and_never_shown() {
+        let dir = std::env::temp_dir().join(format!(
+            "larch-app-hf-token-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let token = "hf_abcdefghijklmnopWXYZ";
+        let app = App::new(dir.clone(), larch_kernels::CPU, |_| {}).unwrap();
+        assert_eq!(app.app_state().hf_token, None);
+        assert!(app.set_hf_token(Some("hf_short")).is_err());
+        assert!(app.set_hf_token(Some("Bearer hf_abcdefghijkl")).is_err());
+        assert!(app.set_hf_token(Some("hf_abcdefghij\r\nX: y")).is_err());
+        app.set_hf_token(Some(token)).unwrap();
+        let shown = serde_json::to_string(&app.app_state()).unwrap();
+        assert!(!shown.contains(token), "{shown}");
+        assert_eq!(app.app_state().hf_token.as_deref(), Some("hf_…WXYZ"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dir.join("hf-token.json"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        drop(app);
+        let app = App::new(dir.clone(), larch_kernels::CPU, |_| {}).unwrap();
+        assert_eq!(app.app_state().hf_token.as_deref(), Some("hf_…WXYZ"));
+        app.set_hf_token(None).unwrap();
+        assert_eq!(app.app_state().hf_token, None);
+        assert!(!dir.join("hf-token.json").exists());
+        app.set_hf_token(None).unwrap();
+        drop(app);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// No token is saved while the Hub is plain http to another computer, which is sent none; a
+    /// local mirror on plain http still takes one.
+    #[test]
+    fn no_token_is_saved_for_a_plain_http_hub_elsewhere() {
+        let dir = std::env::temp_dir().join(format!(
+            "larch-app-hf-plain-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let token = "hf_abcdefghijklmnopWXYZ";
+        let app = App::new(dir.clone(), larch_kernels::CPU, |_| {}).unwrap();
+        app.set_hf_endpoint("http://mirror.example/");
+        let e = app.set_hf_token(Some(token)).unwrap_err();
+        assert!(e.contains("https://"), "{e}");
+        assert_eq!(app.app_state().hf_token, None);
+        assert!(!dir.join("hf-token.json").exists());
+        app.set_hf_endpoint("http://localhost:8080");
+        app.set_hf_token(Some(token)).unwrap();
+        assert_eq!(
+            app.app_state().hf_token_hub.as_deref(),
+            Some("http://localhost:8080")
+        );
+        drop(app);
         fs::remove_dir_all(dir).unwrap();
     }
 
