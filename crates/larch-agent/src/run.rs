@@ -2637,8 +2637,14 @@ impl Drop for Turn<'_> {
         let state = std::mem::replace(&mut self.state, State::End);
         // Dropped after the caller read the call and before the answer: the history says the
         // call was stopped, as a cancel before the answer's first token does. The skill, if it
-        // runs, stops as `state` drops.
+        // runs, is told to stop first and is waited for as `state` drops.
         if let State::Ask(ask) = &state {
+            // Its workers stop now, not after the writes below: those sync the transcript, which
+            // can take several of the engine's passes, and every pass until the stop is wasted.
+            // `state` still waits for the skill's thread as it drops.
+            if let Some(running) = &ask.running {
+                running.stop.store(true, Ordering::Relaxed);
+            }
             // A research run's brief stays: a reopened chat shows it, and the model reads it.
             let shown = match ask.call.name == research::TOOL {
                 true => ask.streamed.as_str(),

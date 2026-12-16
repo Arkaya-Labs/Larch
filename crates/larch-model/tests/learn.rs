@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use larch_kernels::{Buffer, CPU, DType, Device, KvPool, Stream, Tensor};
+use larch_kernels::{Backend, Buffer, CPU, DType, Device, KvPool, Stream, Tensor};
 use larch_model::learn::{
     Adapt, CLIP, DeviceSuffix, Init, Job, LearnError, MAX_PERSISTENT_STEPS, Mode, RouterCandidate,
     Row, Select, Suffix, Window, norm,
@@ -75,6 +75,8 @@ fn transformer(path: &Path, device: i32, d: Option<&RouterDeltas>) -> (Vec<f32>,
         attn_splits: 0,
         check: false,
         tree_mask: None,
+        prompt_chunks: 0,
+        prompt_rows: 0,
     };
     let lb = Buffer::alloc(&dev, (n * vocab * 4) as u64).unwrap();
     let ob = Buffer::alloc(&dev, (n * d * 4) as u64).unwrap();
@@ -363,15 +365,18 @@ fn training_lowers_the_loss_within_the_cap() {
     );
 }
 
-/// The device trainer (GPU 0 when the build has one, else the CPU reference device, which runs the
-/// training ops' CPU implementations) against the CPU reference trainer: logits, loss and gradient
+/// The device trainer (GPU 0 when the build has one with training ops, CUDA's, else the CPU
+/// reference device, which runs the training ops' CPU implementations; Metal and HIP have none, as
+/// the ops test's `train` cases say) against the CPU reference trainer: logits, loss and gradient
 /// through both layers, and a two-step job. Both are f32; only summation order differs.
 #[test]
 fn device_trainer_matches_the_reference() {
     let path = fixture("device");
     let suffix = Suffix::load(&path, 0).unwrap();
-    let gpu = larch_kernels::device_count().unwrap() > 0;
-    let dev = Device::open(if gpu { 0 } else { CPU }).unwrap();
+    let gpu = (larch_kernels::device_count().unwrap() > 0)
+        .then(|| Device::open(0).unwrap())
+        .filter(|d| d.props().unwrap().backend == Backend::Cuda);
+    let dev = gpu.unwrap_or_else(|| Device::open(CPU).unwrap());
     let s = Stream::new(&dev).unwrap();
     let m = Transformer::load(&path, &dev, &s, 600).unwrap();
     std::fs::remove_file(&path).unwrap();

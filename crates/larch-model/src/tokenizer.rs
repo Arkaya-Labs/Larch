@@ -52,6 +52,14 @@ pub const INKLING_TAGS: [&str; 7] = [
     "<|end_message|>",
 ];
 
+/// The Qwen formats' tool-call wrapper, which a reply's calls are read by: llama.cpp's
+/// `preserved_tokens` for them (common/parsers/qwen3-coder.cpp). m18's GGUF makes both control
+/// tokens, which show no text, so its calls reached the parser as bare `<function=...>` text and
+/// read as none (24 GB M5, 13 Dec: no Claude Code or Codex tool call through `larch serve`).
+/// [`Tokenizer::from_gguf`] shows them as text in a Qwen architecture's vocabulary, as it does
+/// [`INKLING_TAGS`]; q36's are not control tokens and already show.
+const QWEN_TOOL_TAGS: [&str; 2] = ["<tool_call>", "</tool_call>"];
+
 /// GPT-2's byte-level alphabet: printable Latin-1 stands for itself, the other 68 bytes for U+0100 on.
 static BYTE_CHARS: LazyLock<[char; 256]> = LazyLock::new(|| {
     let mut out = ['\0'; 256];
@@ -234,12 +242,14 @@ impl Tokenizer {
         }
         eog.sort_unstable();
         eog.dedup();
-        let arch = g.get("general.architecture").and_then(Value::as_str);
-        if matches!(arch, Some("inkling2" | "inkling2_loop")) {
-            for (t, k) in text.iter().zip(&mut kind) {
-                if *k == Kind::Control && INKLING_TAGS.contains(&t.as_str()) {
-                    *k = Kind::User;
-                }
+        let shown: &[&str] = match g.get("general.architecture").and_then(Value::as_str) {
+            Some("inkling2" | "inkling2_loop") => &INKLING_TAGS,
+            Some(arch) if arch.starts_with("qwen") => &QWEN_TOOL_TAGS,
+            _ => &[],
+        };
+        for (t, k) in text.iter().zip(&mut kind) {
+            if *k == Kind::Control && shown.contains(&t.as_str()) {
+                *k = Kind::User;
             }
         }
 
