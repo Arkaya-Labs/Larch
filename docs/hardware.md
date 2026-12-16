@@ -34,16 +34,17 @@ the method and raw data.
 On an Apple M5 MacBook Pro (10-core GPU, 24 GB) with macOS 27.0 (build 26A428), plain `larch serve`
 with no settings ran Qwen 4 35B-A3B at Q3_K_M (`m18` in `bench/models.toml`) over 16 conversations
 at 129.6 tok/s on 13 Dec 2026, 18% more than Splash 1.8.0's best run on the same Mac (109.5 tok/s).
-Splash leads at fewer chats:
+Splash led at 1 and 4 chats:
 
-| Chats at once | Larch | Splash 1.8.0 |
-|---|---|---|
-| 1 | 43.5–45.2 tok/s | 50.2–54.2 tok/s |
-| 4 | 78.1 tok/s | 83.6–95.6 tok/s |
-| 8 | 104.5–105.4 tok/s | 92.2–97.7 tok/s |
-| 16 | 129.3–129.8 tok/s | 52.3–109.5 tok/s |
+| Chats at once | Larch | Splash 1.8.0 | Runs |
+|---|---|---|---|
+| 1 | 43.5–45.2 tok/s | 50.2–54.2 tok/s | about 11 hours apart |
+| 4 | 78.1 tok/s | 83.6–95.6 tok/s | about 11 hours apart |
+| 8 | 104.5–105.4 tok/s | 92.2–97.7 tok/s | about 11 hours apart; provisional |
+| 16 conversations (W2's eight, twice) | 129.3–129.8 tok/s | 52.3–109.5 tok/s | side by side |
 
-At 1, 4 and 8 chats the two ran the same day but not side by side. The
+The lead at 8 chats is provisional: run back to back on the earlier Larch build, Splash led there
+(92.2–97.7 against 91.2–92.0 tok/s), and no paired run on this build exists yet. The
 [report](../bench/results/m18-splash-2026-12-13.md) has the method and every run.
 
 Your numbers depend on the prompt length, the answer length, the power limit and what else is using
