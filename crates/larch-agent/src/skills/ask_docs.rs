@@ -2297,6 +2297,7 @@ impl AskDocs {
             // without it.
             let text = a.text.trim();
             if a.timings.thinking_cut
+                && thinking.budget > 0  // 0: Inkling 2 with thinking off, nothing was cut short
                 && !text.contains('[')
                 && text.starts_with(source.not_found.trim_end_matches('.'))
             {
