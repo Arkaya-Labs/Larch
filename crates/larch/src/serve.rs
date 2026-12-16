@@ -363,7 +363,8 @@ struct Server {
     /// `--tool-grammar`: an Auto call is held to its schema in the JSON body too.
     tool_grammar: bool,
     /// The template thinks by default: it renders differently with thinking off. A forced call
-    /// then arms after `</think>`, and a JSON answer renders with thinking off.
+    /// then arms after `</think>`, and a JSON answer renders with thinking off (not on Inkling 2:
+    /// [`Server::thinking_for`]).
     thinks: bool,
     /// `--thinking`: whether a request that does not choose thinks.
     thinking: Option<bool>,
@@ -483,9 +484,15 @@ impl Server {
         let auto = !forced && schema.is_none() && grammar.is_some();
         // An untriggered call would forbid the think block, so it follows it (IR-07b's trigger). A
         // JSON answer stays untriggered, as a triggered grammar re-arms to free text after it: its
-        // prompt renders with thinking off instead.
+        // prompt renders with thinking off instead. Inkling 2 thinks in a message of its own,
+        // which `</think>` never ends: its call, as its JSON answer, is held from the first token
+        // whatever its effort ([`Server::thinking_for`]).
         let grammar = grammar.map(|mut g| {
-            if forced && self.thinks && thinking != Some(false) {
+            if forced
+                && self.thinks
+                && thinking != Some(false)
+                && self.family != Some(Family::Inkling)
+            {
                 g.trigger = Some("</think>".into());
             }
             g
@@ -556,14 +563,13 @@ impl Server {
 
     /// The template's `enable_thinking` for a request that `asked` for thinking or not: a JSON
     /// answer renders with thinking off (its grammar holds from the first token), and a template
-    /// that renders the same either way gets the default. On Inkling 2 a forced call (`mode`) is
-    /// held from the first token too: its thinking is a message the `</think>` trigger never sees,
-    /// so the call's grammar would never arm.
-    fn thinking_for(&self, asked: Option<bool>, json: bool, mode: Option<&Mode>) -> Option<bool> {
-        let forced = mode.is_some_and(|m| *m != Mode::Auto);
-        let held = json || (forced && self.family == Some(Family::Inkling));
+    /// that renders the same either way gets the default. Inkling 2 keeps what it asks: its effort
+    /// sits before the whole chat, so a request that switched it would read the chat again from
+    /// its first token, and its JSON answer and forced call are held from the first token to a
+    /// message that is not a thinking one ([`Server::tools`], `Runtime::framed`).
+    fn thinking_for(&self, asked: Option<bool>, json: bool) -> Option<bool> {
         match self.thinks {
-            true if held => Some(false),
+            true if json && self.family != Some(Family::Inkling) => Some(false),
             true => asked,
             false => None,
         }
@@ -1582,11 +1588,7 @@ fn chat(server: &Server, raw: &[u8], conn: &TcpStream, out: &mut &TcpStream) -> 
             _ => return Err(bad(format!("tool_choice {c} is not supported"))),
         },
     };
-    let thinking = server.thinking_for(
-        req.thinking().or(server.thinking),
-        schema.is_some(),
-        mode.as_ref(),
-    );
+    let thinking = server.thinking_for(req.thinking().or(server.thinking), schema.is_some());
     let shows = server.shows(thinking);
     let (tools, family, grammar, auto) =
         server.tools(req.tools, mode, schema.as_ref(), thinking)?;
@@ -1985,6 +1987,8 @@ fn anthropic_prompt(
     keep: bool,
 ) -> Result<(Rendered, Tools, Thinking), Fail> {
     let (asked, display) = req.thinking()?;
+    let thinking = server.thinking_for(asked.or(server.thinking).or(Some(false)), schema.is_some());
+    let shows = display && server.shows(thinking);
     let tools = req
         .tools
         .into_iter()
@@ -2003,9 +2007,6 @@ fn anthropic_prompt(
         (Some("tool"), Some(name)) => Some(Mode::Named(name.into())),
         _ => return Err(bad(format!("tool_choice {choice} is not supported"))),
     };
-    let asked = asked.or(server.thinking).or(Some(false));
-    let thinking = server.thinking_for(asked, schema.is_some(), mode.as_ref());
-    let shows = display && server.shows(thinking);
     let (tools, family, grammar, auto) = server.tools(tools, mode, schema, thinking)?;
     let mut history = Vec::new();
     if let Some(system) = &req.system {
@@ -2433,7 +2434,7 @@ fn responses(
     };
     let effort = req.reasoning.as_ref().and_then(|r| r["effort"].as_str());
     let asked = effort.map(|e| e != "none").or(server.thinking);
-    let thinking = server.thinking_for(asked, schema.is_some(), mode.as_ref());
+    let thinking = server.thinking_for(asked, schema.is_some());
     let shows = server.shows(thinking);
     let (tools, family, grammar, auto) = server.tools(tools, mode, schema.as_ref(), thinking)?;
     let (grammar, auto) = eos_grammar(req.ignore_eos, grammar, auto)?;
@@ -4183,8 +4184,8 @@ mod tests {
     }
 
     /// Inkling 2 thinks in a message of its own, which `</think>` never closes: a forced or named
-    /// call renders with thinking off and holds from the first token, however a request asks; Auto
-    /// keeps what it asks. Its reasoning items are not replayed in Qwen's `<think>` block.
+    /// call holds from the first token, however a request asks, and keeps the thinking it asks, as
+    /// a JSON answer does. Its reasoning items are not replayed in Qwen's `<think>` block.
     #[test]
     fn a_forced_inkling_call_holds_from_the_first_token() {
         let f = Fixture::with(None, Duration::ZERO, |s| {
@@ -4194,8 +4195,8 @@ mod tests {
         let named = Mode::Named("get_weather".into());
         for mode in [Mode::Required, named] {
             for asked in [None, Some(true), Some(false)] {
-                let thinking = s.thinking_for(asked, false, Some(&mode));
-                assert_eq!(thinking, Some(false), "{mode:?} {asked:?}");
+                let thinking = s.thinking_for(asked, false);
+                assert_eq!(thinking, asked, "{mode:?} {asked:?}");
                 let Ok((_, _, grammar, _)) =
                     s.tools(forced_tools(), Some(mode.clone()), None, thinking)
                 else {
@@ -4204,18 +4205,59 @@ mod tests {
                 assert_eq!(grammar.unwrap().trigger, None, "{mode:?} {asked:?}");
             }
         }
-        assert_eq!(
-            s.thinking_for(Some(true), false, Some(&Mode::Auto)),
-            Some(true)
-        );
-        assert_eq!(s.thinking_for(None, false, None), None);
+        assert_eq!(s.thinking_for(Some(true), true), Some(true));
+        assert_eq!(s.thinking_for(None, false), None);
         assert!(!s.replays_reasoning());
         let qwen = Fixture::with(None, Duration::ZERO, |s| {
             (s.family, s.thinks) = (Some(Family::Qwen3), true);
         });
-        let thinking = qwen.server.thinking_for(None, false, Some(&Mode::Required));
-        assert_eq!(thinking, None);
+        assert_eq!(qwen.server.thinking_for(None, false), None);
+        assert_eq!(qwen.server.thinking_for(Some(true), true), Some(false));
         assert!(qwen.server.replays_reasoning());
+    }
+
+    /// Inkling 2's effort sits before the whole chat, so a request that switched it had the chat
+    /// read again from its first token: a forced call, a JSON answer and an Auto reply over the
+    /// same messages render the same prompt.
+    #[test]
+    fn inkling_forced_json_and_auto_requests_render_one_prompt() {
+        let template = "Thinking effort level: {{ reasoning_effort | default('0.9') }}\n\
+                        {{ messages[-1].content }}{{ bos_token }}";
+        let (larch, _) = crate::text::tests::thinker_and_tokenizer(template);
+        let mut s = Server::new(larch, "inkling".into(), None, None);
+        assert!(
+            s.thinks,
+            "the effort template renders thinking off differently"
+        );
+        s.family = Some(Family::Inkling);
+        let schema = json!({"type": "object"});
+        let message = ToolMessage {
+            role: "user".into(),
+            content: "hi".into(),
+            ..ToolMessage::default()
+        };
+        for asked in [None, Some(true)] {
+            let kinds = [
+                (Mode::Auto, None),
+                (Mode::Required, None),
+                (Mode::Auto, Some(&schema)),
+            ];
+            let prompts: Vec<_> = (kinds.into_iter())
+                .map(|(mode, schema)| {
+                    let thinking = s.thinking_for(asked, schema.is_some());
+                    let Ok((tools, ..)) = s.tools(forced_tools(), Some(mode), schema, thinking)
+                    else {
+                        panic!("{asked:?}: refused");
+                    };
+                    let Ok(r) = render(&s, vec![message.clone()], &tools, thinking, true, &[])
+                    else {
+                        panic!("{asked:?}: no render");
+                    };
+                    r.tokens
+                })
+                .collect();
+            assert!(prompts.iter().all(|p| *p == prompts[0]), "{asked:?}");
+        }
     }
 
     /// The XML body: with thinking on, a forced call arms after `</think>`, and Auto keeps calls
