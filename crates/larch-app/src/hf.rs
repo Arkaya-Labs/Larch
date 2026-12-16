@@ -4,7 +4,8 @@
 //! picks. The Hub is `LARCH_HF_ENDPOINT` (tests point it at a local server), else the one saved in
 //! Settings, else `https://huggingface.co`. `HF_TOKEN`, when set, else the token saved in Settings
 //! (`<data>/hf-token.json`) while the Hub it was saved for is in use, is sent as a bearer token to
-//! that Hub alone: only to its scheme, host and port, never across a redirect. These commands use
+//! that Hub alone: only to its scheme, host and port, never across a redirect, and never over plain
+//! http to another computer (an address only `LARCH_HF_ENDPOINT` can name). These commands use
 //! only the disk and the network, so they work with no model loaded and after a GPU fault.
 
 use std::{
@@ -78,9 +79,20 @@ impl At {
         }
     }
 
-    /// The token sent to this Hub: `HF_TOKEN` when it is set, else the one saved in Settings
-    /// while this is the Hub it was saved for.
+    /// This Hub is plain http to another computer. It is sent no token, saved or `HF_TOKEN`: a
+    /// token goes over https, or http to this computer, as `check_hub` saves a Hub, and
+    /// `LARCH_HF_ENDPOINT` may name any.
+    fn plain(&self) -> bool {
+        url::Url::parse(&self.endpoint)
+            .is_ok_and(|u| u.scheme() == "http" && !larch_fetch::is_local(&u))
+    }
+
+    /// The token sent to this Hub: none when it is [`At::plain`], else `HF_TOKEN` when it is set,
+    /// else the one saved in Settings while this is the Hub it was saved for.
     fn token(&self) -> Option<String> {
+        if self.plain() {
+            return None;
+        }
         env_token().or_else(|| {
             let (token, hub) = self.saved.as_ref()?;
             (*hub == self.endpoint).then(|| token.clone())
@@ -339,11 +351,11 @@ impl Hub {
         while let Some(at) = url.take() {
             let resp = hub.get(&hub.agent, &at, &[]).map_err(|e| match *e {
                 // The Hub answers 401 for a repo that does not exist, too.
-                ureq::Error::Status(401 | 403, _) => format!(
+                ureq::Error::Status(401 | 403, _) if !hub.plain() => format!(
                     "Hugging Face has no model {repo} you can open: check its name, or add your token in Settings › Advanced if it is private or gated."
                 ),
                 ureq::Error::Status(404, _) => format!("Hugging Face has no such model: {repo}."),
-                e => http_error(Box::new(e), repo),
+                e => http_error(&hub, Box::new(e), repo),
             })?;
             // A next page is fetched only from this Hub: a link elsewhere ends the listing.
             url = (resp.header("link").and_then(next_link)).filter(|n| hub.holds(n));
@@ -402,7 +414,7 @@ impl Hub {
         // redirect to another host is the CDN's.
         for _ in 0..3 {
             let resp = (hub.get(&hub.unfollowed, &url, &[("Range", "bytes=0-0")]))
-                .map_err(|e| http_error(e, &what))?;
+                .map_err(|e| http_error(&hub, e, &what))?;
             commit = resp.header("x-repo-commit").map(str::to_owned);
             match resp.header("location") {
                 Some(to) if commit.is_none() && to.starts_with('/') => {
@@ -447,7 +459,7 @@ impl Hub {
         let mut r = Ranged::new(
             |range| {
                 (hub.get(&hub.agent, &url, &[("Range", &range)]))
-                    .map_err(|e| io::Error::other(http_error(e, &what)))
+                    .map_err(|e| io::Error::other(http_error(&hub, e, &what)))
             },
             "Hugging Face",
             what.clone(),
@@ -474,8 +486,13 @@ fn no_file(repo: &str, file: &str) -> String {
     format!("Hugging Face has no such file: {repo}/{file}.")
 }
 
-fn http_error(e: Box<ureq::Error>, what: &str) -> String {
+/// What `e`, from `hub`, means for `what`.
+fn http_error(hub: &At, e: Box<ureq::Error>, what: &str) -> String {
     match *e {
+        ureq::Error::Status(401 | 403, _) if hub.plain() => format!(
+            "{} asks for a token, and Larch sends none over plain http to another computer: set LARCH_HF_ENDPOINT to the Hub's https:// address.",
+            hub.endpoint
+        ),
         ureq::Error::Status(401 | 403, _) => AUTH.into(),
         ureq::Error::Status(404, _) => format!("Hugging Face has no such file: {what}."),
         ureq::Error::Status(code, _) => format!("Hugging Face answered {code} for {what}."),
@@ -872,8 +889,8 @@ impl App {
             total: Option<u64>,
             context_length: Option<u64>,
         }
-        let resp =
-            (hub.get(&hub.agent, &url, &[])).map_err(|e| http_error(e, "the model search"))?;
+        let resp = (hub.get(&hub.agent, &url, &[]))
+            .map_err(|e| http_error(&hub, e, "the model search"))?;
         let found: Vec<Found> = serde_json::from_reader(resp.into_reader())
             .map_err(|e| format!("Hugging Face sent an unreadable search result: {e}"))?;
         Ok(found
@@ -1424,7 +1441,7 @@ impl Inner {
             !stop.load(Ordering::Relaxed)
         }).map(|hash| (hash, revision.into_inner().unwrap_or_else(PoisonError::into_inner))).map_err(|e| match e {
             E::Cancelled => Stop::Cancelled,
-            E::Http(e) => Stop::Failed(http_error(e, &what)),
+            E::Http(e) => Stop::Failed(http_error(&hub, e, &what)),
             E::Write(e) => Stop::Failed(format!("cannot write {}: {e}", path.display())),
             E::Save(e) => Stop::Failed(format!("cannot save {}: {e}", dest.display())),
             E::Read(e) => Stop::Failed(format!("The download of {what} stopped: {e}. Try again to resume it.")),
@@ -1679,6 +1696,45 @@ mod tests {
             assert_eq!(hub.endpoint, DEFAULT_HUB, "{typed}");
             assert_eq!(hub.token(), hf.token(), "{typed}");
         }
+    }
+
+    /// A Hub on plain http to another computer gets no token, saved or `HF_TOKEN`, and its refusal
+    /// says why; plain http to this computer (a local mirror) and https still get one.
+    #[test]
+    fn a_plain_http_hub_elsewhere_gets_no_token() {
+        let at = |hub: &str| {
+            At::new(
+                hub.into(),
+                Some(("hf_abcdefghijklmnopWXYZ".into(), hub.into())),
+            )
+        };
+        for hub in ["http://mirror.example", "http://10.0.0.5:8080"] {
+            assert_eq!(at(hub).token(), None, "{hub}");
+        }
+        for hub in [
+            "http://localhost:8080",
+            "http://127.0.0.1:8080",
+            "https://mirror.example",
+        ] {
+            assert!(at(hub).token().is_some(), "{hub}");
+        }
+        let refused = || {
+            Box::new(ureq::Error::Status(
+                401,
+                ureq::Response::new(401, "", "").unwrap(),
+            ))
+        };
+        let plain = http_error(&at("http://mirror.example"), refused(), "the model search");
+        assert!(
+            plain.starts_with(
+                "http://mirror.example asks for a token, and Larch sends none over plain http"
+            ),
+            "{plain}"
+        );
+        assert_eq!(
+            http_error(&at("https://mirror.example"), refused(), "x"),
+            AUTH
+        );
     }
 
     #[test]
