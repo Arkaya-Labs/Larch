@@ -304,7 +304,7 @@ fn unnoted(family: Family, text: &str, reply: &Parsed) -> String {
         }
         (calls, r.error.clone())
     };
-    match bare(&run::read(Some(family), &out, false)) == bare(reply) {
+    match bare(&run::read(Some(family), &out, None, true)) == bare(reply) {
         true => out.into_owned(),
         false => text.to_owned(),
     }
@@ -576,7 +576,7 @@ mod tests {
     /// A note comes out of either call format; a text that would read as another call stays.
     #[test]
     fn unnoted_takes_out_the_note_alone() {
-        let read = |t: &str| run::read(Some(Family::Qwen3), t, false);
+        let read = |t: &str| run::read(Some(Family::Qwen3), t, None, true);
         let json = "<tool_call>\n{\"name\": \"view\", \"arguments\": {\"path\": \"a.py\", \"note\": \"why \\\"x\\\"\"}}\n</tool_call>";
         let bare =
             "<tool_call>\n{\"name\": \"view\", \"arguments\": {\"path\": \"a.py\"}}\n</tool_call>";

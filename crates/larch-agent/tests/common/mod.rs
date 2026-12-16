@@ -319,6 +319,19 @@ impl Fake {
         Fake::with(max_context, qwen3_gguf(template), 0, &one)
     }
 
+    /// `qwen3` with `<tool_call>` and `</tool_call>` as control tokens, as Qwen 4's (m18) GGUF has
+    /// them; the tokenizer shows them as text in a Qwen vocabulary.
+    pub fn qwen3_control_tags(max_context: u32) -> Fake {
+        let template = include_str!("../../../larch-model/tests/data/qwen3.jinja");
+        let mut g = qwen3_gguf(template);
+        let Some(Value::Arr(types)) = g.kv.get_mut("tokenizer.ggml.token_type") else {
+            panic!("token types")
+        };
+        let n = types.len();
+        types[n - 2..].fill(Value::I32(3));
+        Fake::with(max_context, g, 0, &[])
+    }
+
     /// `qwen3` rendering its prompts with `template`.
     pub fn qwen3_with(max_context: u32, template: &str) -> Fake {
         Fake::with(max_context, qwen3_gguf(template), 0, &[])

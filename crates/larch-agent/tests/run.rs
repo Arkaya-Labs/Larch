@@ -960,6 +960,137 @@ fn thinking_is_never_shown_or_saved() {
     assert!(history.iter().all(|m| !m.content.contains("two and two")));
 }
 
+/// A call the model makes inside its think block, ending the reply there without `</think>`,
+/// runs (Larch app, 14 Dec 2026: a web_answer call showed as reasoning and never ran).
+#[test]
+fn a_call_that_ends_an_unclosed_think_block_runs() {
+    let fake = Fake::new(32768);
+    // The scripted replies are not the grammar's (`tool_grammar` has its own tests).
+    config(&fake, "tool_grammar = false\n");
+    fs::write(fake.files().join("a.txt"), "a\n").unwrap();
+    let opts = AgentOptions {
+        arch: "qwen3".into(),
+        ..fake.opts()
+    };
+    let mut agent = Agent::new(&fake.larch, opts).unwrap();
+    fake.say(
+        "<think>I need the file.\n<tool_call>\n<function=read_file>\n<parameter=path>\na.txt\n</parameter>\n</function>\n</tool_call>",
+    );
+    fake.say("It holds a.");
+    let got = events(agent.turn("read a.txt").unwrap());
+    let kinds = names(&got);
+    assert!(kinds.contains(&"call"), "{got:?}");
+    assert_eq!(text(&got), "It holds a.", "{got:?}");
+    assert_eq!(fake.unsaid(), 0);
+    let history = agent.history();
+    assert!(
+        history
+            .iter()
+            .all(|m| !m.content.contains("ran out of space")),
+        "{history:?}"
+    );
+}
+
+/// A block the token cap cut right after a whole call was still being written: the call may have
+/// been a draft, so it does not run, and the step is retried as out of space.
+#[test]
+fn a_call_a_block_was_cut_after_at_the_cap_does_not_run() {
+    let fake = Fake::new(32768);
+    // No budget: the step's cap is the room of the largest call, 1,024 tokens.
+    config(&fake, "tool_grammar = false\nthinking_budget = 0\n");
+    fs::write(fake.files().join("a.txt"), "a\n").unwrap();
+    let opts = AgentOptions {
+        arch: "qwen3".into(),
+        ..fake.opts()
+    };
+    let mut agent = Agent::new(&fake.larch, opts).unwrap();
+    let call = r#"Maybe I could read it:
+<tool_call>{"name": "read_file", "arguments": {"path": "a.txt"}}</tool_call>"#;
+    let call = fake.tokenizer.encode(call, false);
+    let mut ids = vec![fake.token("<think>")];
+    ids.extend(vec![fake.token("x"); 1024 - 1 - call.len()]);
+    ids.extend(call);
+    fake.say_tokens(&ids);
+    fake.say("It holds a.");
+    let got = events(agent.turn("read a.txt").unwrap());
+    assert!(!names(&got).contains(&"call"), "{got:?}");
+    assert_eq!(text(&got), "It holds a.", "{got:?}");
+    assert_eq!(fake.unsaid(), 0);
+}
+
+/// Only the block the reply ended in is read for a call: a call that ends a block that closed
+/// was considered, even when an empty block follows it to the reply's end.
+#[test]
+fn a_call_in_a_closed_block_does_not_run_when_another_block_is_left_open() {
+    let fake = Fake::new(32768);
+    config(&fake, "tool_grammar = false\n");
+    fs::write(fake.files().join("a.txt"), "a\n").unwrap();
+    let opts = AgentOptions {
+        arch: "qwen3".into(),
+        ..fake.opts()
+    };
+    let mut agent = Agent::new(&fake.larch, opts).unwrap();
+    let call = r#"<tool_call>{"name": "read_file", "arguments": {"path": "a.txt"}}</tool_call>"#;
+    fake.say(&format!("<think>Maybe this.\n{call}</think>\n<think>\n"));
+    fake.say("No file needed.");
+    let got = events(agent.turn("read a.txt").unwrap());
+    assert!(!names(&got).contains(&"call"), "{got:?}");
+    assert_eq!(text(&got), "No file needed.", "{got:?}");
+    assert_eq!(fake.unsaid(), 0);
+}
+
+/// Words the reply showed before a think block it then made a call in stay its words, in the
+/// history that goes back to the model with the call's result.
+#[test]
+fn words_before_a_block_that_ends_on_a_call_stay_in_the_history() {
+    let fake = Fake::new(32768);
+    config(&fake, "tool_grammar = false\n");
+    fs::write(fake.files().join("a.txt"), "a\n").unwrap();
+    let opts = AgentOptions {
+        arch: "qwen3".into(),
+        ..fake.opts()
+    };
+    let mut agent = Agent::new(&fake.larch, opts).unwrap();
+    let call = r#"<tool_call>{"name": "read_file", "arguments": {"path": "a.txt"}}</tool_call>"#;
+    fake.say(&format!("Let me check.\n<think>The file.\n{call}"));
+    fake.say("It holds a.");
+    let got = events(agent.turn("read a.txt").unwrap());
+    assert!(names(&got).contains(&"call"), "{got:?}");
+    assert_eq!(text(&got), "Let me check.\nIt holds a.", "{got:?}");
+    let history = agent.history();
+    let asked = history
+        .iter()
+        .find(|m| m.role == Role::Assistant && !m.tool_calls.is_empty())
+        .unwrap_or_else(|| panic!("{history:?}"));
+    assert_eq!(asked.content, "Let me check.");
+    assert_eq!(asked.tool_calls[0].name, "read_file");
+}
+
+/// With the tool grammar on and the call's tags as control tokens (Qwen 4's GGUF), a call the
+/// model makes inside its think block and ends the reply on runs.
+#[test]
+fn a_call_in_an_open_block_runs_with_the_grammar_and_control_tags() {
+    let fake = Fake::qwen3_control_tags(32768);
+    fs::write(fake.files().join("a.txt"), "a\n").unwrap();
+    let opts = AgentOptions {
+        arch: "qwen3".into(),
+        ..fake.opts()
+    };
+    let mut agent = Agent::new(&fake.larch, opts).unwrap();
+    // The call as the grammar spells it, inside the block, then the end of the reply.
+    let body = "\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"a.txt\"}}\n";
+    let mut ids = vec![fake.token("<think>")];
+    ids.extend(fake.tokenizer.encode("I need the file.\n", false));
+    ids.push(fake.token("<tool_call>"));
+    ids.extend(fake.tokenizer.encode(body, false));
+    ids.extend([fake.token("</tool_call>"), fake.tokenizer.eos().unwrap()]);
+    fake.say_tokens(&ids);
+    fake.say("It holds a.");
+    let got = events(agent.turn("read a.txt").unwrap());
+    assert!(names(&got).contains(&"call"), "{got:?}");
+    assert_eq!(text(&got), "It holds a.", "{got:?}");
+}
+
 /// A think block of `n` tokens, closed.
 fn think(fake: &Fake, n: usize) -> Vec<u32> {
     let mut ids = vec![fake.token("<think>")];
