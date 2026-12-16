@@ -1185,7 +1185,9 @@ impl Setup {
     ) -> Page {
         if uninstall {
             let text = if self.purge {
-                "Your models, chats and memory were deleted too."
+                // The window passes --yes, which keeps the Dashboard's files (docs/dashboard.md).
+                "Your models, chats and memory were deleted too. The Dashboard's files, if any, are \
+                 still in its dashboard folder."
             } else {
                 "Your models, chats and memory are still on this computer, for next time."
             };
@@ -1430,9 +1432,12 @@ impl Setup {
 
     fn uninstall_screen(&self, th: &Theme, plan: Plan, cx: &mut Context<Self>) -> Page {
         let what = if plan.data_size > 0 {
-            format!("{} of models and everything else in", size(plan.data_size))
+            format!(
+                "{} of models and everything else Larch keeps in",
+                size(plan.data_size)
+            )
         } else {
-            "Everything in".to_owned()
+            "Everything Larch keeps in".to_owned()
         };
         let purge = self.purge;
         let body = screen(
@@ -1463,7 +1468,13 @@ impl Setup {
                             div()
                                 .text_size(u(13.))
                                 .text_color(th.ink2)
-                                .child(format!("{what} {}", plan.data.display())),
+                                // The window passes --yes, which keeps the Dashboard's files.
+                                .child(format!(
+                                    "{what} {}, except the Dashboard's files. To delete those too, \
+                                     uninstall with larch-setup uninstall --purge on the command \
+                                     line: it names each one and asks first.",
+                                    plan.data.display()
+                                )),
                         ),
                 )
                 .child(switch(th, purge)),

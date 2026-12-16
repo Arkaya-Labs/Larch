@@ -219,4 +219,4 @@ In the `dashboard` folder of the [data directory](configuration.md#where-data-is
 They hold what your documents say about your money. They aren't encrypted by Larch; they're protected
 by your user account. Close the app and delete the folder to clear the dashboard;
 `larch-setup uninstall --purge` names each of these files in its plan and deletes them only if you answer
-yes; with `--yes` it keeps them.
+yes; with `--yes`, and in Larch Setup's Uninstall, it keeps them.

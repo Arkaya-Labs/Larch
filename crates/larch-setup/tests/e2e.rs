@@ -313,9 +313,29 @@ fn locks_refuse_without_writes_and_name_the_shared_holder() {
     writeln!(holder.stdin.take().unwrap(), "exit").unwrap();
     assert!(holder.wait().unwrap().success());
 }
-/// Installs, then fills the data directory with a recorded model, the known trees and a file setup
-/// does not recognize; returns the data directory, the model and that file.
-fn purge_fixture(f: &Fixture) -> (PathBuf, PathBuf, PathBuf) {
+/// The folders and files Larch writes in the data directory, which a purge deletes without naming.
+const LARCH_DIRS: [&str; 8] = [
+    "chat",
+    "agent",
+    "memory",
+    "logs",
+    "doc-cache",
+    "spill",
+    "runtime-service",
+    "mcp-logs",
+];
+const LARCH_FILES: [&str; 6] = [
+    "settings.json",
+    "desktop.json",
+    "mcp.json",
+    "mcp-auth.json",
+    "models/m4.gguf.part",
+    "models/m4.gguf.part.etag",
+];
+/// Installs, then fills the data directory with a recorded model, Larch's own files and two files
+/// setup does not recognize (one the Dashboard's, which docs/dashboard.md says the plan names);
+/// returns the data directory, the model and those two files.
+fn purge_fixture(f: &Fixture) -> (PathBuf, PathBuf, [PathBuf; 2]) {
     f.initial();
     f.good(&["install", "--cli", "--app", "--flavour", FLAVOUR, "--yes"]);
     let data = f.roots.data_dir();
@@ -334,19 +354,25 @@ fn purge_fixture(f: &Fixture) -> (PathBuf, PathBuf, PathBuf) {
         },
     )
     .unwrap();
-    for name in ["chat", "agent", "memory", "logs"] {
+    for name in LARCH_DIRS {
         fs::create_dir_all(data.join(name)).unwrap();
         fs::write(data.join(name).join("known"), "fixture").unwrap();
     }
-    let unknown = data.join("user.txt");
-    fs::write(&unknown, "keep").unwrap();
+    for name in LARCH_FILES {
+        fs::write(data.join(name), "fixture").unwrap();
+    }
+    let unknown = [data.join("user.txt"), data.join("dashboard/entries.jsonl")];
+    fs::create_dir_all(data.join("dashboard")).unwrap();
+    for p in &unknown {
+        fs::write(p, "keep").unwrap();
+    }
     (data, model, unknown)
 }
 /// The known data goes either way; the uninstall finishes and leaves no install root behind.
 fn assert_purged(f: &Fixture, data: &std::path::Path, model: &std::path::Path) {
     assert!(!model.exists());
-    for name in ["chat", "agent", "memory", "logs"] {
-        assert!(!data.join(name).exists());
+    for name in LARCH_DIRS.iter().chain(&LARCH_FILES) {
+        assert!(!data.join(name).exists(), "{name} left");
     }
     // The index goes with the models: no models folder is left (reading the index would remake it).
     assert!(!data.join("models").exists());
@@ -360,9 +386,11 @@ fn purge_under_yes_keeps_unrecognized_files() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{err}");
     assert!(!err.contains("[y/n]"), "--yes asked: {err}");
-    assert!(err.contains(&format!("Keep unrecognized file {}", unknown.display())));
     assert_purged(&f, &data, &model);
-    assert_eq!(fs::read_to_string(unknown).unwrap(), "keep");
+    for p in unknown {
+        assert!(err.contains(&format!("Keep unrecognized file {}", p.display())));
+        assert_eq!(fs::read_to_string(p).unwrap(), "keep");
+    }
 }
 #[test]
 fn purge_asks_once_and_deletes_only_the_files_its_plan_named() {
@@ -380,9 +408,11 @@ fn purge_asks_once_and_deletes_only_the_files_its_plan_named() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{err}");
     assert_eq!(err.matches("[y/n]").count(), 1, "{err}");
-    assert!(err.contains(&format!("Delete unrecognized file {}", unknown.display())));
     assert_purged(&f, &data, &model);
-    assert!(!unknown.exists());
+    for p in unknown {
+        assert!(err.contains(&format!("Delete unrecognized file {}", p.display())));
+        assert!(!p.exists());
+    }
     assert!(!data.exists(), "data directory left behind");
 }
 

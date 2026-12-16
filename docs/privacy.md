@@ -40,13 +40,15 @@ and `larch serve` all work offline.
 ## What's stored on disk
 
 Your data directory ([where it is](configuration.md#where-data-is-kept)) holds chat transcripts,
-agent memory, the document cache and the agent's audit log. They aren't encrypted by Larch; they're
-protected by your user account like your other files. `larch-setup uninstall --purge` deletes them.
+agent memory, the document cache, the agent's audit log, and the MCP servers you added with their
+sign-ins. They aren't encrypted by Larch; they're protected by your user account like your other
+files. `larch-setup uninstall --purge` deletes them, with your models and settings, and so does
+**Also delete my models, chats and memory** in Larch Setup's Uninstall.
 
 The Dashboard keeps what it read from your statements, bills and mail in the `dashboard` folder
 there: each amount with the line of your document it came from. `--purge` names each of its files in
-the plan and deletes them only if you answer yes, never under `--yes`; delete the folder yourself to clear
-it at once.
+the plan and deletes them only if you answer yes; with `--yes`, and in Larch Setup's Uninstall, it
+keeps them. Delete the folder yourself to clear it at once.
 
 ## The local server
 

@@ -124,7 +124,7 @@ It shows where a file was built; the minisign signature above is what the instal
 | `larch-setup modify --add app` | Adds or removes a component later (`--add`, `--remove`) |
 | `larch-setup repair` | Re-checks every installed file and replaces any that don't match |
 | `larch-setup uninstall` | Removes Larch but keeps your chats, settings and models |
-| `larch-setup uninstall --purge` | Removes those too |
+| `larch-setup uninstall --purge` | Removes those too, with everything else Larch keeps in the data directory. It names the Dashboard's files and any it doesn't recognize, and deletes them only if you answer yes; `--yes` and Larch Setup's Uninstall keep them |
 
 Add `--dry-run` to any of them to see the plan without changing anything.
 

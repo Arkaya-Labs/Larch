@@ -210,8 +210,23 @@ fn unknown(dir: &Path, known: &BTreeSet<PathBuf>, out: &mut Vec<PathBuf>) -> Res
     }
     Ok(())
 }
-/// The data trees a purge deletes whole, without naming their files.
-const TREES: [&str; 4] = ["chat", "agent", "memory", "logs"];
+/// What Larch writes in the data directory (the CLI, agent, app and task service), which a purge
+/// deletes whole without naming its files. Not `dashboard`: docs/dashboard.md promises its files are
+/// named in the plan and deleted only on a yes, so they are unrecognized here.
+const TREES: [&str; 12] = [
+    "chat",
+    "agent",
+    "memory",
+    "logs",
+    "doc-cache",
+    "spill",
+    "runtime-service",
+    "settings.json",
+    "desktop.json",
+    "mcp.json",
+    "mcp-auth.json",
+    "mcp-logs",
+];
 /// The index entries, and every recorded model file: the index's and the receipt's.
 fn recorded(
     roots: &Roots,
@@ -240,12 +255,19 @@ fn recorded(
     }
     Ok((entries, files))
 }
-/// What a purge deletes without naming each file: the model index and the data trees.
-fn known(data: &Path) -> BTreeSet<PathBuf> {
+/// What a purge deletes without naming each file: the model index, the data trees, and a failed
+/// download's `.part` and `.part.etag` (larch_fetch::part_path) anywhere under `models`.
+fn known(data: &Path) -> Result<BTreeSet<PathBuf>> {
     let models = data.join("models");
     let mut known = BTreeSet::from([models.join("index.json"), models.join(".index.lock")]);
     known.extend(TREES.map(|name| data.join(name)));
-    known
+    let mut files = Vec::new();
+    unknown(&models, &known, &mut files)?;
+    known.extend(files.into_iter().filter(|p| {
+        let name = p.to_string_lossy();
+        name.ends_with(".part") || name.ends_with(".part.etag")
+    }));
+    Ok(known)
 }
 /// The plan's line for a purge: what it deletes from the data directory.
 pub(super) fn purge_line(roots: &Roots) -> Result<String> {
@@ -259,7 +281,7 @@ pub(super) fn purge_line(roots: &Roots) -> Result<String> {
 /// tree), which the plan names before its one question.
 pub(super) fn unrecognized(roots: &Roots, receipt: Option<&Receipt>) -> Result<Vec<PathBuf>> {
     let data = roots.data_dir();
-    let mut known = known(&data);
+    let mut known = known(&data)?;
     known.extend(recorded(roots, receipt)?.1);
     let mut out = Vec::new();
     unknown(&data, &known, &mut out)?;
@@ -305,11 +327,12 @@ pub(super) fn purge(roots: &Roots, receipt: Option<&Receipt>, delete: &[PathBuf]
                 .map_err(|e| Error::Refused(format!("model index: {e}")))?;
         }
     }
+    let known = known(&data)?;
     let mut other = Vec::new();
-    unknown(&data, &known(&data), &mut other)?;
+    unknown(&data, &known, &mut other)?;
     // The index and its lock go too (reading the index made the lock), so nothing of Larch's is left.
-    for p in known(&data) {
-        known_tree(&p)?;
+    for p in &known {
+        known_tree(p)?;
     }
     for p in other {
         if !delete.contains(&p) {
